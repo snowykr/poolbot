@@ -1,0 +1,27 @@
+version: '3.8'
+
+services:
+  poolbot-dev:
+    build: 
+      context: .
+      dockerfile: Dockerfile
+    container_name: poolbot-dev
+    restart: unless-stopped
+    volumes:
+      # 로그 데이터를 호스트 시스템과 공유
+      - ./logs:/app/logs
+      # JSON 파일들을 호스트 시스템과 공유
+      - ./json_files:/app/json_files
+      # 환경 변수 파일 마운트 (읽기 전용)
+      - ./.env:/app/.env:ro
+      # 소스 코드 마운트 (개발 중 코드 변경 즉시 반영)
+      - .:/app
+    environment:
+      - TZ=Asia/Seoul  # 서울 시간대 설정
+      - PYTHONUNBUFFERED=1  # 로그 버퍼링 방지
+    working_dir: /app
+    # 호스트의 사용자 ID와 그룹 ID를 컨테이너에 전달 (권한 문제 방지)
+    user: appuser
+    # 개발 중에는 stdin_open, tty를 true로 설정하여 디버깅 용이하게 함
+    stdin_open: true
+    tty: true
