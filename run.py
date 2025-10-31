@@ -315,7 +315,7 @@ async def check_user_permissions(interaction: discord.Interaction) -> bool:
 @app_commands.describe(
     채널="대상 채널을 지정하세요.",
     옵션="삭제 옵션을 선택하세요",
-    시간="시간을 지정하세요. 예: 10분, 1시간, 3시간, 1일, 끄기"
+    시간="시간을 지정하세요. 예: 10분, 1시간, 3시간, 1일, 끄기 (단위 미입력 시 기본 단위 '분' 적용)"
 )
 @app_commands.choices(
     옵션=[
@@ -375,12 +375,13 @@ async def handle_periodic_cleanup(interaction: discord.Interaction, 채널: disc
         # 태스크 시작
         await bot._start_cleanup_task(채널, interval)
         
+        formatted_time = format_time_display(시간)
         await interaction.followup.send(embed=create_embed(
             f"✅ {채널.name} 채널 설정 완료",
             f"주기적 삭제가 설정되었습니다.\n\n"
-            f"• 삭제 주기: {시간}\n"
+            f"• 삭제 주기: {formatted_time}\n"
             f"• 마지막 활동 시간: 기록 없음\n\n"
-            f"채널에 메시지가 없으면 {시간} 후 자동으로 삭제됩니다.",
+            f"채널에 메시지가 없으면 {formatted_time} 후 자동으로 삭제됩니다.",
             discord.Color.green()
         ), ephemeral=True)
 
@@ -597,6 +598,35 @@ def parse_time_string(time_str: str) -> Optional[int]:
     except (ValueError, AttributeError) as e:
         logger.debug(f"시간 파싱 실패: {time_str}, 오류: {e}")
         return None
+
+
+def format_time_display(time_str: str) -> str:
+    """
+    시간 문자열을 표시용으로 포맷팅합니다.
+    단위가 없는 경우 '분'을 추가합니다.
+    
+    Args:
+        time_str: 원본 시간 문자열
+        
+    Returns:
+        str: 포맷팅된 시간 문자열
+    """
+    if not time_str:
+        return time_str
+        
+    time_str_stripped = time_str.strip().lower()
+    
+    if time_str_stripped in ["끄기", "off", "전체", "all"]:
+        return time_str
+    
+    if any(time_str_stripped.endswith(unit) for unit in ["분", "시간", "일", "h", "d"]):
+        return time_str
+    
+    try:
+        int(time_str_stripped)
+        return f"{time_str}분"
+    except ValueError:
+        return time_str
 
 
 # 봇 실행

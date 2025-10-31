@@ -13,8 +13,8 @@ PoolBot은 디스코드 채널에서 오래된 메시지를 자동으로 정리�
 
 ### 사전 요구사항
 
-- Python 3.8 이상
-- pip (Python 패키지 관리자)
+- Python 3.10 이상
+- [uv](https://docs.astral.sh/uv/) (Python 패키지 및 프로젝트 관리자)
 
 ### 1. 저장소 클론
 
@@ -23,30 +23,58 @@ git clone https://github.com/yourusername/poolbot.git
 cd poolbot
 ```
 
-### 2. 가상 환경 설정 및 활성화
+### 2. uv 설치 (설치되지 않은 경우)
 
 ```bash
-python -m venv .venv
-source .venv/bin/activate  # Windows의 경우: .venv\Scripts\activate
+# macOS/Linux
+curl -LsSf https://astral.sh/uv/install.sh | sh
+
+# Windows
+powershell -c "irm https://astral.sh/uv/install.ps1 | iex"
 ```
 
 ### 3. 의존성 설치
 
 ```bash
-pip install -r requirements.txt
+uv sync
 ```
+
+이 명령어는 자동으로 가상 환경을 생성하고 `pyproject.toml`에 정의된 의존성을 설치합니다.
 
 ### 4. 환경 변수 설정
 
-`.env` 파일을 생성하고 다음 내용을 추가하세요:
+`.env.example` 파일을 복사하여 `.env` 파일을 생성하세요:
+
+```bash
+cp .env.example .env
+```
+
+그런 다음 `.env` 파일을 열어 디스코드 봇 토큰을 입력하세요:
 
 ```
 DISCORD_TOKEN=your_discord_bot_token_here
 ```
 
-### 5. 봇 실행
+### 5. 채널 설정 파일 준비 (선택사항)
+
+봇은 자동으로 설정을 저장하지만, 수동으로 설정 파일을 관리하려면 다음과 같이 준비하세요:
 
 ```bash
+cp json_files/channels.json.example json_files/channels.json
+```
+
+`channels.json` 파일은 봇이 자동으로 생성하고 관리하므로, 일반적으로 수동 생성이 필요하지 않습니다. 봇 실행 시 자동으로 생성됩니다.
+
+### 6. 봇 실행
+
+```bash
+uv run run.py
+```
+
+또는 가상 환경을 활성화한 후 실행:
+
+```bash
+source .venv/bin/activate  # Windows의 경우: .venv\Scripts\activate
 python run.py
 ```
 
@@ -73,12 +101,15 @@ docker-compose up -d
    - `10분`
    - `2시간`
    - `1일`
+   - `10` (단위 미입력 시 기본 단위 '분' 적용)
    - `끄기`
 
 ## 기술 스택
 
-- Python 3.8+
-- discord.py
-- APScheduler
-- python-dotenv
-- rich (로깅용)
+- Python 3.10+
+- discord.py 2.6.4
+- APScheduler 3.11.0
+- python-dotenv 1.2.1
+- rich 14.2.0 (로깅용)
+- aiofiles 25.1.0
+- uv (패키지 관리)

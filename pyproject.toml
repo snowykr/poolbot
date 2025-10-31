@@ -1,0 +1,12 @@
+[project]
+name = "poolbot"
+version = "0.1.0"
+description = "Discord bot for poolbitmaru management"
+requires-python = ">=3.10"
+dependencies = [
+    "aiofiles==25.1.0",
+    "APScheduler==3.11.0",
+    "discord.py==2.6.4",
+    "python-dotenv==1.2.1",
+    "rich==14.2.0",
+]

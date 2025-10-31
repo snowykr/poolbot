@@ -1,19 +1,18 @@
-FROM python:3.9-slim
+FROM ghcr.io/astral-sh/uv:python3.10-bookworm-slim
 
 # 작업 디렉토리 설정
 WORKDIR /app
 
-# pip 캐시 디렉토리 설정 및 업그레이드
-ENV PIP_CACHE_DIR=/tmp/pip-cache
-RUN mkdir -p ${PIP_CACHE_DIR} && chmod 777 ${PIP_CACHE_DIR}
+# uv 환경 변수 설정
+ENV UV_SYSTEM_PYTHON=1 \
+    UV_COMPILE_BYTECODE=1 \
+    UV_LINK_MODE=copy
 
-# 필요한 시스템 패키지가 있는 경우 아래 주석을 해제하고 사용:
-# RUN apt-get update && apt-get install -y --no-install-recommends <package-name> \
-#     && rm -rf /var/lib/apt/lists/*
+# 의존성 파일 복사
+COPY pyproject.toml uv.lock ./
 
-# 의존성 설치
-COPY requirements.txt .
-RUN pip install --no-cache-dir -r requirements.txt
+# uv를 사용하여 의존성 설치
+RUN uv sync --frozen --no-dev
 
 # 애플리케이션 코드 복사
 COPY . .

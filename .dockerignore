@@ -23,6 +23,11 @@ wheels/
 # Virtual Environment
 venv/
 ENV/
+.venv/
+
+# uv
+uv.lock
+.uv/
 
 # IDE
 .vscode/
