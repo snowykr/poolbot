@@ -9,10 +9,10 @@ ENV UV_SYSTEM_PYTHON=1 \
     UV_LINK_MODE=copy
 
 # 의존성 파일 복사
-COPY pyproject.toml uv.lock ./
+COPY pyproject.toml ./
 
-# uv를 사용하여 의존성 설치
-RUN uv sync --frozen --no-dev
+# uv를 사용하여 의존성 설치 (lock 파일이 있으면 사용, 없으면 생성)
+RUN uv sync --no-dev
 
 # 애플리케이션 코드 복사
 COPY . .
