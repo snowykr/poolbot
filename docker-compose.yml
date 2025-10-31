@@ -12,8 +12,7 @@ services:
       - ./json_files:/app/json_files
       # 환경 변수 파일 마운트 (읽기 전용)
       - ./.env:/app/.env:ro
-      # 소스 코드 마운트 (개발 중 코드 변경 즉시 반영)
-      - .:/app
+      # 코드 변경 시 docker-compose build 후 재시작 필요
     environment:
       - TZ=Asia/Seoul  # 서울 시간대 설정
       - PYTHONUNBUFFERED=1  # 로그 버퍼링 방지
