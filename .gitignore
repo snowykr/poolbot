@@ -43,6 +43,7 @@ logs/
 # OS files
 .DS_Store
 Thumbs.db
+.claude
 
 # Temporary files
 *.tmp
