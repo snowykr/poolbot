@@ -26,7 +26,6 @@ ENV/
 .venv/
 
 # uv
-uv.lock
 .uv/
 
 # IDE

@@ -3,16 +3,11 @@ FROM ghcr.io/astral-sh/uv:python3.10-bookworm-slim
 # 작업 디렉토리 설정
 WORKDIR /app
 
-# uv 환경 변수 설정
-ENV UV_SYSTEM_PYTHON=1 \
-    UV_COMPILE_BYTECODE=1 \
-    UV_LINK_MODE=copy
+# 의존성 파일 복사 (순서 주의: lock이 캐시 키가 됨)
+COPY pyproject.toml uv.lock ./
 
-# 의존성 파일 복사
-COPY pyproject.toml ./
-
-# uv를 사용하여 의존성 설치 (lock 파일이 있으면 사용, 없으면 생성)
-RUN uv sync --no-dev
+# lock 기반 설치 (재현 가능 빌드)
+RUN uv sync --frozen --no-dev
 
 # 애플리케이션 코드 복사
 COPY . .
@@ -25,5 +20,5 @@ RUN mkdir -p /app/logs /app/json_files && \
 RUN useradd -m appuser && chown -R appuser:appuser /app
 USER appuser
 
-# 실행 명령
-CMD ["python", "run.py"]
+# venv를 자동으로 활성화해 실행
+CMD ["uv", "run", "python", "run.py"]
