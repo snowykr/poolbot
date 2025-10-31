@@ -1,4 +1,4 @@
-.PHONY: build run clean test docker-build docker-up docker-down migrate help
+.PHONY: build run clean test race lint docker-build docker-up docker-down migrate help
 
 # 변수
 BINARY_NAME=poolbot
@@ -31,6 +31,21 @@ test:
 	@echo "Running tests..."
 	@go test -v ./...
 
+# Race 테스트
+race:
+	@echo "Running race detector..."
+	@go test -race ./...
+
+# Lint
+lint:
+	@echo "Running linter..."
+	@if command -v golangci-lint >/dev/null 2>&1; then \
+		golangci-lint run; \
+	else \
+		echo "golangci-lint not installed. Install with: go install github.com/golangci/golangci-lint/cmd/golangci-lint@latest"; \
+		exit 1; \
+	fi
+
 # Docker 빌드
 docker-build:
 	@echo "Building Docker image..."
@@ -51,12 +66,6 @@ docker-down:
 docker-logs:
 	@$(DOCKER_COMPOSE) logs -f
 
-# JSON to SQLite 마이그레이션
-migrate:
-	@echo "Migrating JSON to SQLite..."
-	@mkdir -p data
-	@go run tools/migrate_json_to_sqlite.go json_files/channels.json data/poolbot.db
-	@echo "Migration complete"
 
 # 의존성 다운로드
 deps:
@@ -77,11 +86,12 @@ help:
 	@echo "  make run          - Build and run the application"
 	@echo "  make clean        - Clean build artifacts and database"
 	@echo "  make test         - Run tests"
+	@echo "  make race         - Run tests with race detector"
+	@echo "  make lint         - Run golangci-lint"
 	@echo "  make docker-build - Build Docker image"
 	@echo "  make docker-up    - Start Docker containers"
 	@echo "  make docker-down  - Stop Docker containers"
 	@echo "  make docker-logs  - View Docker logs"
-	@echo "  make migrate      - Migrate JSON data to SQLite"
 	@echo "  make deps         - Download dependencies"
 	@echo "  make tidy         - Tidy dependencies"
 	@echo "  make help         - Show this help message"

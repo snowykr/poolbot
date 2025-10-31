@@ -7,7 +7,7 @@ import (
 	"time"
 
 	"github.com/bwmarrin/discordgo"
-	"github.com/snowykr/poolbot/internal/logger"
+	"poolbot/internal/logger"
 )
 
 var (
@@ -87,7 +87,7 @@ func (b *Bot) handlePoolBotCommand(s *discordgo.Session, i *discordgo.Interactio
 	if !b.checkUserPermissions(i) {
 		b.respondWithEmbed(s, i, "❌ 권한 없음",
 			"이 명령어를 실행할 권한이 없습니다.\n\n필요한 권한: '관리자' or '봇 관리자' or '봇관리자' or '풀봇' 역할",
-			0xFF0000, true)
+			0xED4245, true)
 		return
 	}
 
@@ -115,7 +115,7 @@ func (b *Bot) handlePoolBotCommand(s *discordgo.Session, i *discordgo.Interactio
 
 	channel, err := s.Channel(channelID)
 	if err != nil {
-		b.followUpWithEmbed(s, i, "❌ 오류", "채널을 찾을 수 없습니다.", 0xFF0000)
+		b.followUpWithEmbed(s, i, "❌ 오류", "채널을 찾을 수 없습니다.", 0xED4245)
 		return
 	}
 
@@ -136,21 +136,21 @@ func (b *Bot) handlePeriodicCleanup(s *discordgo.Session, i *discordgo.Interacti
 		}
 
 		b.followUpWithEmbed(s, i, fmt.Sprintf("%s 채널 설정", channel.Name),
-			"✅ 주기적 삭제가 비활성화되었습니다.", 0x00FF00)
+			"✅ 주기적 삭제가 비활성화되었습니다.", 0x57F287)
 		return
 	}
 
 	interval := parseTimeString(timeStr)
 	if interval <= 0 {
 		b.followUpWithEmbed(s, i, "❌ 오류",
-			"잘못된 시간 형식입니다.\n예: 10분, 1시간, 3시간, 1일", 0xFF0000)
+			"잘못된 시간 형식입니다.\n예: 10분, 1시간, 3시간, 1일", 0xED4245)
 		return
 	}
 
 	if err := b.startCleanupTask(channel, interval, nil); err != nil {
 		logger.Error("Failed to start cleanup task: %v", err)
 		b.followUpWithEmbed(s, i, "❌ 오류",
-			"주기적 삭제 설정에 실패했습니다.", 0xFF0000)
+			"주기적 삭제 설정에 실패했습니다.", 0xED4245)
 		return
 	}
 
@@ -158,7 +158,7 @@ func (b *Bot) handlePeriodicCleanup(s *discordgo.Session, i *discordgo.Interacti
 	description := fmt.Sprintf("주기적 삭제가 설정되었습니다.\n\n• 삭제 주기: %s\n• 마지막 활동 시간: 기록 없음\n\n채널에 메시지가 없으면 %s 후 자동으로 삭제됩니다.",
 		formattedTime, formattedTime)
 
-	b.followUpWithEmbed(s, i, fmt.Sprintf("✅ %s 채널 설정 완료", channel.Name), description, 0x00FF00)
+	b.followUpWithEmbed(s, i, fmt.Sprintf("✅ %s 채널 설정 완료", channel.Name), description, 0x57F287)
 }
 
 func (b *Bot) handleImmediateCleanup(s *discordgo.Session, i *discordgo.InteractionCreate, channel *discordgo.Channel, timeStr string) {
@@ -168,7 +168,7 @@ func (b *Bot) handleImmediateCleanup(s *discordgo.Session, i *discordgo.Interact
 		minutes := parseTimeString(timeStr)
 		if minutes <= 0 {
 			b.followUpWithEmbed(s, i, "❌ 잘못된 시간 형식",
-				"올바른 시간 형식을 입력해주세요.\n예: 10분, 1시간, 3시간, 1일", 0xFF0000)
+				"올바른 시간 형식을 입력해주세요.\n예: 10분, 1시간, 3시간, 1일", 0xED4245)
 			return
 		}
 		d := time.Duration(minutes) * time.Minute
@@ -179,7 +179,7 @@ func (b *Bot) handleImmediateCleanup(s *discordgo.Session, i *discordgo.Interact
 	if err != nil {
 		logger.Error("Failed to execute immediate cleanup: %v", err)
 		b.followUpWithEmbed(s, i, "❌ 오류 발생",
-			fmt.Sprintf("메시지 삭제 중 오류가 발생했습니다: %v", err), 0xFF0000)
+			fmt.Sprintf("메시지 삭제 중 오류가 발생했습니다: %v", err), 0xED4245)
 		return
 	}
 
@@ -190,7 +190,7 @@ func (b *Bot) handleImmediateCleanup(s *discordgo.Session, i *discordgo.Interact
 		description = fmt.Sprintf("%s 동안의 메시지 %d개가 삭제되었습니다.", timeStr, deleted)
 	}
 
-	b.followUpWithEmbed(s, i, fmt.Sprintf("✅ %s 채널 청소 완료", channel.Name), description, 0x00FF00)
+	b.followUpWithEmbed(s, i, fmt.Sprintf("✅ %s 채널 청소 완료", channel.Name), description, 0x57F287)
 }
 
 func (b *Bot) handleShowStatus(s *discordgo.Session, i *discordgo.InteractionCreate, channel *discordgo.Channel) {
@@ -198,13 +198,13 @@ func (b *Bot) handleShowStatus(s *discordgo.Session, i *discordgo.InteractionCre
 	if err != nil {
 		logger.Error("Failed to get channel config: %v", err)
 		b.followUpWithEmbed(s, i, "❌ 오류 발생",
-			"상태를 확인하는 중 오류가 발생했습니다.", 0xFF0000)
+			"상태를 확인하는 중 오류가 발생했습니다.", 0xED4245)
 		return
 	}
 
 	if config == nil || !config.Enabled {
 		b.followUpWithEmbed(s, i, fmt.Sprintf("ℹ️ %s 채널 상태", channel.Name),
-			"이 채널에는 주기적 삭제가 설정되어 있지 않습니다.", 0x0000FF)
+			"이 채널에는 주기적 삭제가 설정되어 있지 않습니다.", 0x5865F2)
 		return
 	}
 
@@ -212,8 +212,10 @@ func (b *Bot) handleShowStatus(s *discordgo.Session, i *discordgo.InteractionCre
 
 	var lastActivityStr, timeElapsedStr string
 	if config.LastActivity != nil {
+		// Display in configured timezone
 		lastActivityStr = config.LastActivity.In(b.timezone).Format("2006-01-02 15:04:05")
-		elapsed := b.Now().Sub(*config.LastActivity)
+		// Calculate elapsed time in UTC
+		elapsed := time.Now().UTC().Sub(*config.LastActivity)
 		timeElapsedStr = formatDuration(elapsed)
 	} else {
 		lastActivityStr = "기록 없음"
@@ -224,8 +226,9 @@ func (b *Bot) handleShowStatus(s *discordgo.Session, i *discordgo.InteractionCre
 		intervalStr, lastActivityStr, timeElapsedStr)
 
 	if config.LastActivity != nil {
+		// Calculate next cleanup in UTC
 		nextCleanup := config.LastActivity.Add(time.Duration(config.Interval) * time.Minute)
-		timeUntil := nextCleanup.Sub(b.Now())
+		timeUntil := nextCleanup.Sub(time.Now().UTC())
 
 		if timeUntil > 0 {
 			description += fmt.Sprintf("**• 다음 청소까지 남은 시간**: %s", formatDuration(timeUntil))
@@ -234,7 +237,7 @@ func (b *Bot) handleShowStatus(s *discordgo.Session, i *discordgo.InteractionCre
 		}
 	}
 
-	b.followUpWithEmbed(s, i, fmt.Sprintf("ℹ️ %s 채널 상태", channel.Name), description, 0x0000FF)
+	b.followUpWithEmbed(s, i, fmt.Sprintf("ℹ️ %s 채널 상태", channel.Name), description, 0x5865F2)
 }
 
 func (b *Bot) checkUserPermissions(i *discordgo.InteractionCreate) bool {
@@ -269,7 +272,7 @@ func (b *Bot) respondWithEmbed(s *discordgo.Session, i *discordgo.InteractionCre
 		flags = discordgo.MessageFlagsEphemeral
 	}
 
-	s.InteractionRespond(i.Interaction, &discordgo.InteractionResponse{
+	response := &discordgo.InteractionResponse{
 		Type: discordgo.InteractionResponseChannelMessageWithSource,
 		Data: &discordgo.InteractionResponseData{
 			Embeds: []*discordgo.MessageEmbed{
@@ -281,11 +284,20 @@ func (b *Bot) respondWithEmbed(s *discordgo.Session, i *discordgo.InteractionCre
 			},
 			Flags: flags,
 		},
-	})
+	}
+
+	err := s.InteractionRespond(i.Interaction, response)
+	if err != nil {
+		logger.Warn("Failed to send interaction response, retrying once: %v", err)
+		time.Sleep(RetryDelay)
+		if err := s.InteractionRespond(i.Interaction, response); err != nil {
+			logger.Error("Failed to send interaction response after retry: %v", err)
+		}
+	}
 }
 
 func (b *Bot) followUpWithEmbed(s *discordgo.Session, i *discordgo.InteractionCreate, title, description string, color int) {
-	s.FollowupMessageCreate(i.Interaction, true, &discordgo.WebhookParams{
+	params := &discordgo.WebhookParams{
 		Embeds: []*discordgo.MessageEmbed{
 			{
 				Title:       title,
@@ -294,7 +306,16 @@ func (b *Bot) followUpWithEmbed(s *discordgo.Session, i *discordgo.InteractionCr
 			},
 		},
 		Flags: discordgo.MessageFlagsEphemeral,
-	})
+	}
+
+	_, err := s.FollowupMessageCreate(i.Interaction, true, params)
+	if err != nil {
+		logger.Warn("Failed to send followup message, retrying once: %v", err)
+		time.Sleep(RetryDelay)
+		if _, err := s.FollowupMessageCreate(i.Interaction, true, params); err != nil {
+			logger.Error("Failed to send followup message after retry: %v", err)
+		}
+	}
 }
 
 func parseTimeString(timeStr string) int {

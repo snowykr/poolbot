@@ -6,10 +6,10 @@ import (
 	"os/signal"
 	"syscall"
 
-	"github.com/snowykr/poolbot/internal/bot"
-	"github.com/snowykr/poolbot/internal/config"
-	"github.com/snowykr/poolbot/internal/database"
-	"github.com/snowykr/poolbot/internal/logger"
+	"poolbot/internal/bot"
+	"poolbot/internal/config"
+	"poolbot/internal/database"
+	"poolbot/internal/logger"
 )
 
 func main() {
@@ -19,6 +19,7 @@ func main() {
 	}
 
 	logger.Init(cfg.LogLevel)
+	defer logger.Close()
 	logger.Info("Starting PoolBot...")
 
 	db, err := database.New(cfg.DatabasePath)

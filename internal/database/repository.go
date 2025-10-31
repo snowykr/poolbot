@@ -5,7 +5,7 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/snowykr/poolbot/internal/models"
+	"poolbot/internal/models"
 )
 
 func (d *Database) GetChannelConfig(guildID, channelID string) (*models.Channel, error) {
@@ -53,7 +53,10 @@ func (d *Database) UpsertChannelConfig(config *models.ChannelConfig) error {
 			enabled = excluded.enabled,
 			option = excluded.option,
 			interval = excluded.interval,
-			last_activity = excluded.last_activity,
+			last_activity = CASE 
+				WHEN excluded.last_activity IS NOT NULL THEN excluded.last_activity
+				ELSE channels.last_activity
+			END,
 			updated_at = CURRENT_TIMESTAMP
 	`
 
@@ -80,9 +83,18 @@ func (d *Database) UpdateLastActivity(guildID, channelID string, lastActivity *t
 		WHERE guild_id = ? AND channel_id = ?
 	`
 
-	_, err := d.db.Exec(query, lastActivity, guildID, channelID)
+	result, err := d.db.Exec(query, lastActivity, guildID, channelID)
 	if err != nil {
 		return fmt.Errorf("failed to update last activity: %w", err)
+	}
+
+	rowsAffected, err := result.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("failed to get rows affected: %w", err)
+	}
+
+	if rowsAffected == 0 {
+		return fmt.Errorf("no rows updated for guild_id=%s, channel_id=%s", guildID, channelID)
 	}
 
 	return nil

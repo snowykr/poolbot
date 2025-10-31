@@ -1,10 +1,7 @@
 # Build stage
-FROM golang:1.21-alpine AS builder
+FROM golang:1.25-bookworm AS builder
 
 WORKDIR /build
-
-# Install build dependencies
-RUN apk add --no-cache gcc musl-dev sqlite-dev
 
 # Copy go mod files
 COPY go.mod go.sum ./
@@ -13,29 +10,32 @@ RUN go mod download
 # Copy source code
 COPY . .
 
-# Build the application
+# Build with CGO enabled for sqlite3
 RUN CGO_ENABLED=1 GOOS=linux go build -a -installsuffix cgo -o poolbot ./cmd/poolbot
 
 # Runtime stage
-FROM alpine:latest
+FROM debian:bookworm-slim
 
 WORKDIR /app
 
-# Install runtime dependencies
-RUN apk add --no-cache ca-certificates sqlite-libs tzdata && \
-    adduser -D -u 1000 appuser && \
-    mkdir -p /app/logs /app/data /app/migrations && \
-    chown -R appuser:appuser /app
+# Install ca-certificates for HTTPS and SQLite runtime dependencies
+RUN apt-get update && \
+    apt-get install -y --no-install-recommends ca-certificates sqlite3 && \
+    rm -rf /var/lib/apt/lists/*
 
-# Copy binary and migrations from builder
-COPY --from=builder /build/poolbot /app/
-COPY --from=builder /build/migrations /app/migrations/
+# Copy binary from builder
+COPY --from=builder /build/poolbot .
+
+# Create directories for data and logs
+RUN mkdir -p /app/data /app/logs && \
+    useradd -m -u 1000 appuser && \
+    chown -R appuser:appuser /app
 
 # Switch to non-root user
 USER appuser
 
-# Set timezone
-ENV TZ=Asia/Seoul
+# Volumes for persistence
+VOLUME ["/app/data", "/app/logs"]
 
 # Run the application
-CMD ["/app/poolbot"]
+CMD ["./poolbot"]

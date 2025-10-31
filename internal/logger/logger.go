@@ -1,17 +1,21 @@
 package logger
 
 import (
-	"fmt"
 	"io"
 	"os"
 	"path/filepath"
-	"time"
 
+	"github.com/natefinch/lumberjack"
 	"github.com/sirupsen/logrus"
 )
 
-var log *logrus.Logger
+var (
+	log        *logrus.Logger
+	logRotator *lumberjack.Logger
+)
 
+// Init initializes the logger with the specified log level and configures log rotation.
+// Logs are written to both stdout and a rotating file using lumberjack.
 func Init(level string) {
 	log = logrus.New()
 
@@ -34,52 +38,25 @@ func Init(level string) {
 		return
 	}
 
-	logFileName := filepath.Join(logDir, fmt.Sprintf("%s_log.txt", time.Now().Format("20060102")))
-	logFile, err := os.OpenFile(logFileName, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0666)
-	if err != nil {
-		log.Warnf("Failed to open log file: %v", err)
-		log.SetOutput(os.Stdout)
-		return
+	// Use lumberjack for log rotation
+	logRotator = &lumberjack.Logger{
+		Filename:   filepath.Join(logDir, "poolbot.log"),
+		MaxSize:    100, // megabytes
+		MaxBackups: 3,
+		MaxAge:     7, // days
+		Compress:   true,
 	}
 
-	multiWriter := io.MultiWriter(os.Stdout, logFile)
+	multiWriter := io.MultiWriter(os.Stdout, logRotator)
 	log.SetOutput(multiWriter)
-
-	go cleanupOldLogs(logDir)
 }
 
-func cleanupOldLogs(logDir string) {
-	ticker := time.NewTicker(24 * time.Hour)
-	defer ticker.Stop()
-
-	for range ticker.C {
-		files, err := os.ReadDir(logDir)
-		if err != nil {
-			log.Warnf("Failed to read log directory: %v", err)
-			continue
-		}
-
-		cutoff := time.Now().AddDate(0, 0, -7)
-		for _, file := range files {
-			if file.IsDir() {
-				continue
-			}
-
-			info, err := file.Info()
-			if err != nil {
-				continue
-			}
-
-			if info.ModTime().Before(cutoff) {
-				filePath := filepath.Join(logDir, file.Name())
-				if err := os.Remove(filePath); err != nil {
-					log.Warnf("Failed to remove old log file %s: %v", filePath, err)
-				} else {
-					log.Infof("Removed old log file: %s", file.Name())
-				}
-			}
-		}
+// Close closes the log file and releases resources
+func Close() error {
+	if logRotator != nil {
+		return logRotator.Close()
 	}
+	return nil
 }
 
 func Debug(format string, args ...interface{}) {

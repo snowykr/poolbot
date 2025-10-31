@@ -1,16 +1,18 @@
 package bot
 
 import (
+	"context"
 	"fmt"
 	"sync"
 	"time"
 
 	"github.com/bwmarrin/discordgo"
-	"github.com/snowykr/poolbot/internal/config"
-	"github.com/snowykr/poolbot/internal/database"
-	"github.com/snowykr/poolbot/internal/logger"
+	"poolbot/internal/config"
+	"poolbot/internal/database"
+	"poolbot/internal/logger"
 )
 
+// Bot represents a Discord bot instance that manages channel message cleanup tasks.
 type Bot struct {
 	config          *config.Config
 	db              *database.Database
@@ -20,13 +22,15 @@ type Bot struct {
 	timezone        *time.Location
 }
 
+// CleanupTask represents a scheduled cleanup task for a Discord channel.
 type CleanupTask struct {
 	ChannelID string
 	Interval  int
-	Timer     *time.Timer
-	StopChan  chan struct{}
+	cancel    context.CancelFunc
 }
 
+// New creates a new Bot instance with the given configuration and database.
+// It initializes the Discord session and sets up event handlers.
 func New(cfg *config.Config, db *database.Database) (*Bot, error) {
 	session, err := discordgo.New("Bot " + cfg.DiscordToken)
 	if err != nil {
@@ -56,6 +60,7 @@ func New(cfg *config.Config, db *database.Database) (*Bot, error) {
 	return bot, nil
 }
 
+// Start opens the Discord session and connects the bot to Discord.
 func (b *Bot) Start() error {
 	if err := b.session.Open(); err != nil {
 		return fmt.Errorf("failed to open Discord session: %w", err)
@@ -65,15 +70,22 @@ func (b *Bot) Start() error {
 	return nil
 }
 
+// Stop gracefully shuts down the bot by canceling all cleanup tasks and closing the Discord session.
 func (b *Bot) Stop() {
 	b.cleanupTasksMux.Lock()
+	tasks := make([]*CleanupTask, 0, len(b.cleanupTasks))
 	for _, task := range b.cleanupTasks {
-		close(task.StopChan)
-		if task.Timer != nil {
-			task.Timer.Stop()
+		tasks = append(tasks, task)
+	}
+	b.cleanupTasks = make(map[string]*CleanupTask)
+	b.cleanupTasksMux.Unlock()
+
+	// Cancel all tasks outside the lock
+	for _, task := range tasks {
+		if task.cancel != nil {
+			task.cancel()
 		}
 	}
-	b.cleanupTasksMux.Unlock()
 
 	if b.session != nil {
 		b.session.Close()
@@ -81,6 +93,8 @@ func (b *Bot) Stop() {
 	logger.Info("Bot disconnected from Discord")
 }
 
+// onReady is called when the bot successfully connects to Discord.
+// It registers slash commands and loads persistent channel configurations.
 func (b *Bot) onReady(s *discordgo.Session, event *discordgo.Ready) {
 	logger.Info("Bot logged in: %s (ID: %s)", s.State.User.Username, s.State.User.ID)
 	logger.Info("Number of connected servers: %d", len(event.Guilds))
@@ -132,6 +146,7 @@ func (b *Bot) onMessageCreate(s *discordgo.Session, m *discordgo.MessageCreate) 
 
 	channel, err := s.Channel(m.ChannelID)
 	if err != nil {
+		logger.Error("Failed to get channel: %v", err)
 		return
 	}
 
@@ -142,36 +157,62 @@ func (b *Bot) onMessageCreate(s *discordgo.Session, m *discordgo.MessageCreate) 
 	}
 
 	if config != nil && config.Enabled {
-		now := time.Now().In(b.timezone)
+		logger.Debug("Message received in tracked channel %s, resetting timer", channel.Name)
+		now := time.Now().UTC() // Always store in UTC
 		if err := b.updateLastActivity(channel.GuildID, m.ChannelID, &now); err != nil {
 			logger.Error("Failed to update last activity: %v", err)
 		}
 	}
 }
 
+// removeCleanupTaskLocked removes and returns a task. Must be called with lock held.
+func (b *Bot) removeCleanupTaskLocked(taskKey string) (*CleanupTask, bool) {
+	task, exists := b.cleanupTasks[taskKey]
+	if exists {
+		delete(b.cleanupTasks, taskKey)
+	}
+	return task, exists
+}
+
+// setCleanupTaskLocked sets a task. Must be called with lock held.
+func (b *Bot) setCleanupTaskLocked(taskKey string, task *CleanupTask) {
+	b.cleanupTasks[taskKey] = task
+}
+
 func (b *Bot) updateLastActivity(guildID, channelID string, lastActivity *time.Time) error {
+	logger.Debug("Updating last activity for channel %s to %v", channelID, lastActivity)
+
 	if err := b.db.UpdateLastActivity(guildID, channelID, lastActivity); err != nil {
+		logger.Error("Failed to update last activity in DB: %v", err)
 		return err
 	}
 
-	b.cleanupTasksMux.Lock()
-	defer b.cleanupTasksMux.Unlock()
-
 	taskKey := fmt.Sprintf("%s:%s", guildID, channelID)
-	if task, exists := b.cleanupTasks[taskKey]; exists {
-		close(task.StopChan)
-		if task.Timer != nil {
-			task.Timer.Stop()
-		}
 
-		channel, err := b.session.Channel(channelID)
-		if err != nil {
-			return err
-		}
+	// Read task info under lock, then cancel outside lock
+	b.cleanupTasksMux.Lock()
+	task, exists := b.removeCleanupTaskLocked(taskKey)
+	b.cleanupTasksMux.Unlock()
 
-		if err := b.startCleanupTask(channel, task.Interval, lastActivity); err != nil {
-			return err
-		}
+	if !exists {
+		logger.Debug("No cleanup task found for channel %s", channelID)
+		return nil
+	}
+
+	// Cancel old task outside the lock
+	interval := task.Interval
+	if task.cancel != nil {
+		task.cancel()
+	}
+
+	channel, err := b.session.Channel(channelID)
+	if err != nil {
+		return err
+	}
+
+	logger.Debug("Restarting cleanup task for channel %s with interval %d min", channel.Name, interval)
+	if err := b.startCleanupTask(channel, interval, lastActivity); err != nil {
+		return err
 	}
 
 	return nil

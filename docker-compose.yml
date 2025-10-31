@@ -1,6 +1,6 @@
 services:
   poolbot:
-    build: 
+    build:
       context: .
       dockerfile: Dockerfile
     container_name: poolbot
@@ -14,6 +14,11 @@ services:
       - DATABASE_PATH=/app/data/poolbot.db
       - LOG_LEVEL=info
     working_dir: /app
-    user: appuser
     stdin_open: true
     tty: true
+    healthcheck:
+      test: ["CMD", "pgrep", "-f", "poolbot"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 10s
