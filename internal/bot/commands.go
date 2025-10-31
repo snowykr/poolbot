@@ -1,0 +1,406 @@
+package bot
+
+import (
+	"fmt"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/bwmarrin/discordgo"
+	"github.com/snowykr/poolbot/internal/logger"
+)
+
+var (
+	commands = []*discordgo.ApplicationCommand{
+		{
+			Name:        "풀봇",
+			Description: "채널의 메시지를 관리합니다.",
+			Options: []*discordgo.ApplicationCommandOption{
+				{
+					Type:        discordgo.ApplicationCommandOptionChannel,
+					Name:        "채널",
+					Description: "대상 채널을 지정하세요.",
+					Required:    true,
+					ChannelTypes: []discordgo.ChannelType{
+						discordgo.ChannelTypeGuildText,
+					},
+				},
+				{
+					Type:        discordgo.ApplicationCommandOptionString,
+					Name:        "옵션",
+					Description: "삭제 옵션을 선택하세요",
+					Required:    true,
+					Choices: []*discordgo.ApplicationCommandOptionChoice{
+						{
+							Name:  "주기적 삭제",
+							Value: "주기적 삭제",
+						},
+						{
+							Name:  "즉시 삭제",
+							Value: "즉시 삭제",
+						},
+						{
+							Name:  "상태",
+							Value: "상태",
+						},
+					},
+				},
+				{
+					Type:        discordgo.ApplicationCommandOptionString,
+					Name:        "시간",
+					Description: "시간을 지정하세요. 예: 10분, 1시간, 3시간, 1일, 끄기 (단위 미입력 시 기본 단위 '분' 적용)",
+					Required:    false,
+				},
+			},
+		},
+	}
+)
+
+func (b *Bot) registerCommands() error {
+	logger.Info("Registering slash commands...")
+
+	for _, cmd := range commands {
+		_, err := b.session.ApplicationCommandCreate(b.session.State.User.ID, "", cmd)
+		if err != nil {
+			return fmt.Errorf("failed to create command %s: %w", cmd.Name, err)
+		}
+		logger.Info("Registered command: %s", cmd.Name)
+	}
+
+	return nil
+}
+
+func (b *Bot) onInteractionCreate(s *discordgo.Session, i *discordgo.InteractionCreate) {
+	if i.Type != discordgo.InteractionApplicationCommand {
+		return
+	}
+
+	data := i.ApplicationCommandData()
+
+	switch data.Name {
+	case "풀봇":
+		b.handlePoolBotCommand(s, i)
+	}
+}
+
+func (b *Bot) handlePoolBotCommand(s *discordgo.Session, i *discordgo.InteractionCreate) {
+	if !b.checkUserPermissions(i) {
+		b.respondWithEmbed(s, i, "❌ 권한 없음",
+			"이 명령어를 실행할 권한이 없습니다.\n\n필요한 권한: '관리자' or '봇 관리자' or '봇관리자' or '풀봇' 역할",
+			0xFF0000, true)
+		return
+	}
+
+	s.InteractionRespond(i.Interaction, &discordgo.InteractionResponse{
+		Type: discordgo.InteractionResponseDeferredChannelMessageWithSource,
+		Data: &discordgo.InteractionResponseData{
+			Flags: discordgo.MessageFlagsEphemeral,
+		},
+	})
+
+	data := i.ApplicationCommandData()
+	options := data.Options
+	var channelID, option, timeStr string
+
+	for _, opt := range options {
+		switch opt.Name {
+		case "채널":
+			channelID = opt.ChannelValue(s).ID
+		case "옵션":
+			option = opt.StringValue()
+		case "시간":
+			timeStr = opt.StringValue()
+		}
+	}
+
+	channel, err := s.Channel(channelID)
+	if err != nil {
+		b.followUpWithEmbed(s, i, "❌ 오류", "채널을 찾을 수 없습니다.", 0xFF0000)
+		return
+	}
+
+	switch option {
+	case "주기적 삭제":
+		b.handlePeriodicCleanup(s, i, channel, timeStr)
+	case "즉시 삭제":
+		b.handleImmediateCleanup(s, i, channel, timeStr)
+	case "상태":
+		b.handleShowStatus(s, i, channel)
+	}
+}
+
+func (b *Bot) handlePeriodicCleanup(s *discordgo.Session, i *discordgo.InteractionCreate, channel *discordgo.Channel, timeStr string) {
+	if timeStr == "" || timeStr == "끄기" {
+		if err := b.stopCleanupTask(channel.GuildID, channel.ID); err != nil {
+			logger.Warn("Failed to stop cleanup task: %v", err)
+		}
+
+		b.followUpWithEmbed(s, i, fmt.Sprintf("%s 채널 설정", channel.Name),
+			"✅ 주기적 삭제가 비활성화되었습니다.", 0x00FF00)
+		return
+	}
+
+	interval := parseTimeString(timeStr)
+	if interval <= 0 {
+		b.followUpWithEmbed(s, i, "❌ 오류",
+			"잘못된 시간 형식입니다.\n예: 10분, 1시간, 3시간, 1일", 0xFF0000)
+		return
+	}
+
+	if err := b.startCleanupTask(channel, interval, nil); err != nil {
+		logger.Error("Failed to start cleanup task: %v", err)
+		b.followUpWithEmbed(s, i, "❌ 오류",
+			"주기적 삭제 설정에 실패했습니다.", 0xFF0000)
+		return
+	}
+
+	formattedTime := formatTimeDisplay(timeStr)
+	description := fmt.Sprintf("주기적 삭제가 설정되었습니다.\n\n• 삭제 주기: %s\n• 마지막 활동 시간: 기록 없음\n\n채널에 메시지가 없으면 %s 후 자동으로 삭제됩니다.",
+		formattedTime, formattedTime)
+
+	b.followUpWithEmbed(s, i, fmt.Sprintf("✅ %s 채널 설정 완료", channel.Name), description, 0x00FF00)
+}
+
+func (b *Bot) handleImmediateCleanup(s *discordgo.Session, i *discordgo.InteractionCreate, channel *discordgo.Channel, timeStr string) {
+	var duration *time.Duration
+
+	if timeStr != "" && timeStr != "전체" {
+		minutes := parseTimeString(timeStr)
+		if minutes <= 0 {
+			b.followUpWithEmbed(s, i, "❌ 잘못된 시간 형식",
+				"올바른 시간 형식을 입력해주세요.\n예: 10분, 1시간, 3시간, 1일", 0xFF0000)
+			return
+		}
+		d := time.Duration(minutes) * time.Minute
+		duration = &d
+	}
+
+	deleted, err := b.executeImmediateCleanup(channel, duration)
+	if err != nil {
+		logger.Error("Failed to execute immediate cleanup: %v", err)
+		b.followUpWithEmbed(s, i, "❌ 오류 발생",
+			fmt.Sprintf("메시지 삭제 중 오류가 발생했습니다: %v", err), 0xFF0000)
+		return
+	}
+
+	var description string
+	if timeStr == "" || timeStr == "전체" {
+		description = fmt.Sprintf("모든 메시지 %d개가 삭제되었습니다.", deleted)
+	} else {
+		description = fmt.Sprintf("%s 동안의 메시지 %d개가 삭제되었습니다.", timeStr, deleted)
+	}
+
+	b.followUpWithEmbed(s, i, fmt.Sprintf("✅ %s 채널 청소 완료", channel.Name), description, 0x00FF00)
+}
+
+func (b *Bot) handleShowStatus(s *discordgo.Session, i *discordgo.InteractionCreate, channel *discordgo.Channel) {
+	config, err := b.db.GetChannelConfig(channel.GuildID, channel.ID)
+	if err != nil {
+		logger.Error("Failed to get channel config: %v", err)
+		b.followUpWithEmbed(s, i, "❌ 오류 발생",
+			"상태를 확인하는 중 오류가 발생했습니다.", 0xFF0000)
+		return
+	}
+
+	if config == nil || !config.Enabled {
+		b.followUpWithEmbed(s, i, fmt.Sprintf("ℹ️ %s 채널 상태", channel.Name),
+			"이 채널에는 주기적 삭제가 설정되어 있지 않습니다.", 0x0000FF)
+		return
+	}
+
+	intervalStr := formatInterval(config.Interval)
+
+	var lastActivityStr, timeElapsedStr string
+	if config.LastActivity != nil {
+		lastActivityStr = config.LastActivity.In(b.timezone).Format("2006-01-02 15:04:05")
+		elapsed := b.Now().Sub(*config.LastActivity)
+		timeElapsedStr = formatDuration(elapsed)
+	} else {
+		lastActivityStr = "기록 없음"
+		timeElapsedStr = "알 수 없음"
+	}
+
+	description := fmt.Sprintf("**• 설정된 삭제 주기**: %s\n**• 마지막 활동 시간**: %s\n**• 마지막 활동으로부터 경과**: %s\n\n",
+		intervalStr, lastActivityStr, timeElapsedStr)
+
+	if config.LastActivity != nil {
+		nextCleanup := config.LastActivity.Add(time.Duration(config.Interval) * time.Minute)
+		timeUntil := nextCleanup.Sub(b.Now())
+
+		if timeUntil > 0 {
+			description += fmt.Sprintf("**• 다음 청소까지 남은 시간**: %s", formatDuration(timeUntil))
+		} else {
+			description += "**• 상태**: 곧 청소될 예정입니다."
+		}
+	}
+
+	b.followUpWithEmbed(s, i, fmt.Sprintf("ℹ️ %s 채널 상태", channel.Name), description, 0x0000FF)
+}
+
+func (b *Bot) checkUserPermissions(i *discordgo.InteractionCreate) bool {
+	if i.Member == nil {
+		return false
+	}
+
+	permissions := i.Member.Permissions
+	if permissions&discordgo.PermissionAdministrator != 0 || permissions&discordgo.PermissionManageMessages != 0 {
+		return true
+	}
+
+	requiredRoles := []string{"관리자", "봇 관리자", "봇관리자", "풀봇"}
+	for _, role := range i.Member.Roles {
+		guildRole, err := b.session.State.Role(i.GuildID, role)
+		if err != nil {
+			continue
+		}
+		for _, reqRole := range requiredRoles {
+			if strings.EqualFold(guildRole.Name, reqRole) {
+				return true
+			}
+		}
+	}
+
+	return false
+}
+
+func (b *Bot) respondWithEmbed(s *discordgo.Session, i *discordgo.InteractionCreate, title, description string, color int, ephemeral bool) {
+	flags := discordgo.MessageFlags(0)
+	if ephemeral {
+		flags = discordgo.MessageFlagsEphemeral
+	}
+
+	s.InteractionRespond(i.Interaction, &discordgo.InteractionResponse{
+		Type: discordgo.InteractionResponseChannelMessageWithSource,
+		Data: &discordgo.InteractionResponseData{
+			Embeds: []*discordgo.MessageEmbed{
+				{
+					Title:       title,
+					Description: description,
+					Color:       color,
+				},
+			},
+			Flags: flags,
+		},
+	})
+}
+
+func (b *Bot) followUpWithEmbed(s *discordgo.Session, i *discordgo.InteractionCreate, title, description string, color int) {
+	s.FollowupMessageCreate(i.Interaction, true, &discordgo.WebhookParams{
+		Embeds: []*discordgo.MessageEmbed{
+			{
+				Title:       title,
+				Description: description,
+				Color:       color,
+			},
+		},
+		Flags: discordgo.MessageFlagsEphemeral,
+	})
+}
+
+func parseTimeString(timeStr string) int {
+	timeStr = strings.TrimSpace(strings.ToLower(timeStr))
+
+	if timeStr == "끄기" || timeStr == "off" {
+		return 0
+	}
+
+	if timeStr == "전체" || timeStr == "all" {
+		return 0
+	}
+
+	if strings.HasSuffix(timeStr, "분") {
+		val, err := strconv.Atoi(strings.TrimSuffix(timeStr, "분"))
+		if err == nil {
+			return val
+		}
+	}
+
+	if strings.HasSuffix(timeStr, "시간") {
+		val, err := strconv.Atoi(strings.TrimSuffix(timeStr, "시간"))
+		if err == nil {
+			return val * 60
+		}
+	}
+
+	if strings.HasSuffix(timeStr, "h") {
+		val, err := strconv.Atoi(strings.TrimSuffix(timeStr, "h"))
+		if err == nil {
+			return val * 60
+		}
+	}
+
+	if strings.HasSuffix(timeStr, "일") {
+		val, err := strconv.Atoi(strings.TrimSuffix(timeStr, "일"))
+		if err == nil {
+			return val * 24 * 60
+		}
+	}
+
+	if strings.HasSuffix(timeStr, "d") {
+		val, err := strconv.Atoi(strings.TrimSuffix(timeStr, "d"))
+		if err == nil {
+			return val * 24 * 60
+		}
+	}
+
+	val, err := strconv.Atoi(timeStr)
+	if err == nil {
+		return val
+	}
+
+	return -1
+}
+
+func formatTimeDisplay(timeStr string) string {
+	timeStr = strings.TrimSpace(strings.ToLower(timeStr))
+
+	if timeStr == "끄기" || timeStr == "off" || timeStr == "전체" || timeStr == "all" {
+		return timeStr
+	}
+
+	if strings.HasSuffix(timeStr, "분") || strings.HasSuffix(timeStr, "시간") ||
+		strings.HasSuffix(timeStr, "일") || strings.HasSuffix(timeStr, "h") ||
+		strings.HasSuffix(timeStr, "d") {
+		return timeStr
+	}
+
+	if _, err := strconv.Atoi(timeStr); err == nil {
+		return timeStr + "분"
+	}
+
+	return timeStr
+}
+
+func formatInterval(minutes int) string {
+	if minutes < 60 {
+		return fmt.Sprintf("%d분", minutes)
+	}
+
+	hours := minutes / 60
+	remainingMinutes := minutes % 60
+
+	if remainingMinutes == 0 {
+		return fmt.Sprintf("%d시간", hours)
+	}
+
+	return fmt.Sprintf("%d시간 %d분", hours, remainingMinutes)
+}
+
+func formatDuration(d time.Duration) string {
+	days := int(d.Hours()) / 24
+	hours := int(d.Hours()) % 24
+	minutes := int(d.Minutes()) % 60
+
+	parts := []string{}
+	if days > 0 {
+		parts = append(parts, fmt.Sprintf("%d일", days))
+	}
+	if hours > 0 {
+		parts = append(parts, fmt.Sprintf("%d시간", hours))
+	}
+	if minutes > 0 || len(parts) == 0 {
+		parts = append(parts, fmt.Sprintf("%d분", minutes))
+	}
+
+	return strings.Join(parts, " ")
+}

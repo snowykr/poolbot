@@ -143,3 +143,19 @@ logs/
 
 # json
 channels.json
+
+# Go
+*.exe
+*.exe~
+*.dll
+*.dylib
+*.test
+*.out
+go.work
+vendor/
+
+# Database
+data/
+*.db
+*.db-shm
+*.db-wal

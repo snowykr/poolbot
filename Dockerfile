@@ -1,24 +1,41 @@
-FROM python:3.10-slim
+# Build stage
+FROM golang:1.21-alpine AS builder
+
+WORKDIR /build
+
+# Install build dependencies
+RUN apk add --no-cache gcc musl-dev sqlite-dev
+
+# Copy go mod files
+COPY go.mod go.sum ./
+RUN go mod download
+
+# Copy source code
+COPY . .
+
+# Build the application
+RUN CGO_ENABLED=1 GOOS=linux go build -a -installsuffix cgo -o poolbot ./cmd/poolbot
+
+# Runtime stage
+FROM alpine:latest
 
 WORKDIR /app
 
-# 의존성 파일 복사
-COPY pyproject.toml uv.lock ./
-
-# uv 설치 및 의존성 설치
-RUN pip install --no-cache-dir uv && \
-    uv sync --frozen --no-dev
-
-# 소스 코드 복사
-COPY . .
-
-# 디렉토리 생성 및 사용자 설정
-RUN mkdir -p logs json_files && \
-    useradd -m -u 1000 appuser && \
+# Install runtime dependencies
+RUN apk add --no-cache ca-certificates sqlite-libs tzdata && \
+    adduser -D -u 1000 appuser && \
+    mkdir -p /app/logs /app/data /app/migrations && \
     chown -R appuser:appuser /app
 
-# appuser로 전환
+# Copy binary and migrations from builder
+COPY --from=builder /build/poolbot /app/
+COPY --from=builder /build/migrations /app/migrations/
+
+# Switch to non-root user
 USER appuser
 
-# 실행
-CMD [".venv/bin/python", "run.py"]
+# Set timezone
+ENV TZ=Asia/Seoul
+
+# Run the application
+CMD ["/app/poolbot"]
