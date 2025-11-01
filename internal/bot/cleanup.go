@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/bwmarrin/discordgo"
+	"poolbot/internal/errors"
 	"poolbot/internal/logger"
 	"poolbot/internal/models"
 )
@@ -31,18 +32,41 @@ func (b *Bot) startCleanupTask(channel *discordgo.Channel, interval int, lastAct
 
 	if lastActivity != nil {
 		elapsed := now.Sub(*lastActivity)
-		remaining := time.Duration(interval)*time.Minute - elapsed
+		remaining := time.Duration(interval)*time.Second - elapsed
 		if remaining > 0 {
 			delay = remaining
 		} else {
 			delay = 0
 		}
 	} else {
-		delay = time.Duration(interval) * time.Minute
+		delay = time.Duration(interval) * time.Second
 	}
 
 	logger.Debug("Starting cleanup task for channel %s with delay %v", channel.Name, delay)
 
+	// CRITICAL FIX: Save to database BEFORE starting goroutine
+	// This ensures state persistence before any async operations begin
+	config := &models.ChannelConfig{
+		GuildID:      channel.GuildID,
+		ChannelID:    channel.ID,
+		Enabled:      true,
+		Option:       "periodic",
+		Interval:     interval,
+		LastActivity: lastActivity,
+	}
+
+	if err := b.db.UpsertChannelConfig(config); err != nil {
+		// Wrap database error with proper error type and context
+		dbErr := errors.NewDatabaseQueryError(err, "UpsertChannelConfig")
+		dbErr.Context = map[string]interface{}{
+			"guild_id":   channel.GuildID,
+			"channel_id": channel.ID,
+			"interval":   interval,
+		}
+		return errors.NewTaskStartFailedError(dbErr, channel.ID, channel.GuildID, interval)
+	}
+
+	// Create context and task AFTER successful DB save
 	ctx, cancel := context.WithCancel(context.Background())
 	task := &CleanupTask{
 		ChannelID: channel.ID,
@@ -50,12 +74,25 @@ func (b *Bot) startCleanupTask(channel *discordgo.Channel, interval int, lastAct
 		cancel:    cancel,
 	}
 
+	// Update in-memory state only after DB persistence
 	b.cleanupTasksMux.Lock()
 	b.setCleanupTaskLocked(taskKey, task)
 	b.cleanupTasksMux.Unlock()
 
-	// Start cleanup goroutine
+	// Start cleanup goroutine only after DB and in-memory state are consistent
 	go func() {
+		// Defensive check: Verify DB state exists on goroutine startup
+		// This catches edge cases where DB might have been modified between save and goroutine start
+		if dbConfig, err := b.db.GetChannelConfig(channel.GuildID, channel.ID); err != nil || dbConfig == nil || !dbConfig.Enabled {
+			logger.Error("Cleanup task goroutine started but DB state is invalid for channel %s: err=%v, config=%+v",
+				channel.Name, err, dbConfig)
+			// Clean up in-memory state to match DB
+			b.cleanupTasksMux.Lock()
+			delete(b.cleanupTasks, taskKey)
+			b.cleanupTasksMux.Unlock()
+			return
+		}
+
 		timer := time.NewTimer(delay)
 		defer timer.Stop()
 
@@ -76,19 +113,6 @@ func (b *Bot) startCleanupTask(channel *discordgo.Channel, interval int, lastAct
 			logger.Debug("Cleanup task cancelled for channel %s", channel.Name)
 		}
 	}()
-
-	config := &models.ChannelConfig{
-		GuildID:      channel.GuildID,
-		ChannelID:    channel.ID,
-		Enabled:      true,
-		Option:       "periodic",
-		Interval:     interval,
-		LastActivity: lastActivity,
-	}
-
-	if err := b.db.UpsertChannelConfig(config); err != nil {
-		return fmt.Errorf("failed to save channel config: %w", err)
-	}
 
 	return nil
 }

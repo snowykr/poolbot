@@ -3,6 +3,7 @@ package bot
 import (
 	"context"
 	"fmt"
+	"strings"
 	"sync"
 	"time"
 
@@ -10,6 +11,14 @@ import (
 	"poolbot/internal/config"
 	"poolbot/internal/database"
 	"poolbot/internal/logger"
+)
+
+// Time conversion constants
+const (
+	SecondsPerMinute = 60
+	SecondsPerHour   = 3600
+	SecondsPerDay    = 86400
+	HoursPerDay      = 24
 )
 
 // Bot represents a Discord bot instance that manages channel message cleanup tasks.
@@ -133,7 +142,7 @@ func (b *Bot) loadPersistentData() error {
 			continue
 		}
 
-		logger.Info("Channel loaded: %s (ID: %s), interval: %d min", channel.Name, ch.ChannelID, ch.Interval)
+		logger.Info("Channel loaded: %s (ID: %s), interval: %s", channel.Name, ch.ChannelID, formatIntervalForLog(ch.Interval))
 	}
 
 	return nil
@@ -206,7 +215,7 @@ func (b *Bot) updateLastActivity(guildID, channelID string, lastActivity *time.T
 		if task.cancel != nil {
 			task.cancel()
 		}
-		logger.Debug("Restarting cleanup task for channel %s with interval %d min", channel.Name, interval)
+		logger.Debug("Restarting cleanup task for channel %s with interval %s", channel.Name, formatIntervalForLog(interval))
 	} else {
 		// Task doesn't exist (was suspended or never started)
 		// Get interval from DB config
@@ -219,7 +228,7 @@ func (b *Bot) updateLastActivity(guildID, channelID string, lastActivity *time.T
 			return nil
 		}
 		interval = config.Interval
-		logger.Info("Resuming cleanup task for channel %s with interval %d min", channel.Name, interval)
+		logger.Info("Resuming cleanup task for channel %s with interval %s", channel.Name, formatIntervalForLog(interval))
 	}
 
 	if err := b.startCleanupTask(channel, interval, lastActivity); err != nil {
@@ -231,4 +240,52 @@ func (b *Bot) updateLastActivity(guildID, channelID string, lastActivity *time.T
 
 func (b *Bot) Now() time.Time {
 	return time.Now().In(b.timezone)
+}
+
+// formatIntervalForLog formats interval in seconds for logging
+func formatIntervalForLog(seconds int) string {
+	if seconds < SecondsPerMinute {
+		return fmt.Sprintf("%ds", seconds)
+	}
+
+	minutes := seconds / SecondsPerMinute
+	remainingSeconds := seconds % SecondsPerMinute
+
+	if minutes < SecondsPerMinute {
+		if remainingSeconds == 0 {
+			return fmt.Sprintf("%dm", minutes)
+		}
+		return fmt.Sprintf("%dm %ds", minutes, remainingSeconds)
+	}
+
+	hours := minutes / SecondsPerMinute
+	remainingMinutes := (seconds % SecondsPerHour) / SecondsPerMinute
+	remainingSeconds = seconds % SecondsPerMinute
+
+	if hours < HoursPerDay {
+		if remainingMinutes == 0 && remainingSeconds == 0 {
+			return fmt.Sprintf("%dh", hours)
+		} else if remainingSeconds == 0 {
+			return fmt.Sprintf("%dh %dm", hours, remainingMinutes)
+		}
+		return fmt.Sprintf("%dh %dm %ds", hours, remainingMinutes, remainingSeconds)
+	}
+
+	days := hours / HoursPerDay
+	remainingHours := hours % HoursPerDay
+	remainingMinutes = (seconds % SecondsPerHour) / SecondsPerMinute
+	remainingSeconds = seconds % SecondsPerMinute
+
+	parts := []string{fmt.Sprintf("%dd", days)}
+	if remainingHours > 0 {
+		parts = append(parts, fmt.Sprintf("%dh", remainingHours))
+	}
+	if remainingMinutes > 0 {
+		parts = append(parts, fmt.Sprintf("%dm", remainingMinutes))
+	}
+	if remainingSeconds > 0 {
+		parts = append(parts, fmt.Sprintf("%ds", remainingSeconds))
+	}
+
+	return strings.Join(parts, " ")
 }

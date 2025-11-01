@@ -48,7 +48,7 @@ var (
 				{
 					Type:        discordgo.ApplicationCommandOptionString,
 					Name:        "시간",
-					Description: "시간을 지정하세요. 예: 10분, 1시간, 3시간, 1일, 끄기 (단위 미입력 시 기본 단위 '분' 적용)",
+					Description: "시간을 지정하세요. 예: 30초, 10분, 1시간, 1일, 끄기 (단위 미입력 시 기본 단위 '분' 적용)",
 					Required:    false,
 				},
 			},
@@ -143,7 +143,7 @@ func (b *Bot) handlePeriodicCleanup(s *discordgo.Session, i *discordgo.Interacti
 	interval := parseTimeString(timeStr)
 	if interval <= 0 {
 		b.followUpWithEmbed(s, i, "❌ 오류",
-			"잘못된 시간 형식입니다.\n예: 10분, 1시간, 3시간, 1일", 0xED4245)
+			"잘못된 시간 형식입니다.\n예: 30초, 10분, 1시간, 1일", 0xED4245)
 		return
 	}
 
@@ -165,13 +165,13 @@ func (b *Bot) handleImmediateCleanup(s *discordgo.Session, i *discordgo.Interact
 	var duration *time.Duration
 
 	if timeStr != "" && timeStr != "전체" {
-		minutes := parseTimeString(timeStr)
-		if minutes <= 0 {
+		seconds := parseTimeString(timeStr)
+		if seconds <= 0 {
 			b.followUpWithEmbed(s, i, "❌ 잘못된 시간 형식",
-				"올바른 시간 형식을 입력해주세요.\n예: 10분, 1시간, 3시간, 1일", 0xED4245)
+				"올바른 시간 형식을 입력해주세요.\n예: 30초, 10분, 1시간, 1일", 0xED4245)
 			return
 		}
-		d := time.Duration(minutes) * time.Minute
+		d := time.Duration(seconds) * time.Second
 		duration = &d
 	}
 
@@ -227,7 +227,7 @@ func (b *Bot) handleShowStatus(s *discordgo.Session, i *discordgo.InteractionCre
 
 	if config.LastActivity != nil {
 		// Calculate next cleanup in UTC
-		nextCleanup := config.LastActivity.Add(time.Duration(config.Interval) * time.Minute)
+		nextCleanup := config.LastActivity.Add(time.Duration(config.Interval) * time.Second)
 		timeUntil := nextCleanup.Sub(time.Now().UTC())
 
 		if timeUntil > 0 {
@@ -329,44 +329,70 @@ func parseTimeString(timeStr string) int {
 		return 0
 	}
 
-	if strings.HasSuffix(timeStr, "분") {
-		val, err := strconv.Atoi(strings.TrimSuffix(timeStr, "분"))
+	// Seconds
+	if strings.HasSuffix(timeStr, "초") {
+		val, err := strconv.Atoi(strings.TrimSuffix(timeStr, "초"))
 		if err == nil {
 			return val
 		}
 	}
 
+	if strings.HasSuffix(timeStr, "s") {
+		val, err := strconv.Atoi(strings.TrimSuffix(timeStr, "s"))
+		if err == nil {
+			return val
+		}
+	}
+
+	// Minutes (convert to seconds)
+	if strings.HasSuffix(timeStr, "분") {
+		val, err := strconv.Atoi(strings.TrimSuffix(timeStr, "분"))
+		if err == nil {
+			return val * SecondsPerMinute
+		}
+	}
+
+	if strings.HasSuffix(timeStr, "m") {
+		val, err := strconv.Atoi(strings.TrimSuffix(timeStr, "m"))
+		if err == nil {
+			return val * SecondsPerMinute
+		}
+	}
+
+	// Hours (convert to seconds)
 	if strings.HasSuffix(timeStr, "시간") {
 		val, err := strconv.Atoi(strings.TrimSuffix(timeStr, "시간"))
 		if err == nil {
-			return val * 60
+			return val * SecondsPerHour
 		}
 	}
 
 	if strings.HasSuffix(timeStr, "h") {
 		val, err := strconv.Atoi(strings.TrimSuffix(timeStr, "h"))
 		if err == nil {
-			return val * 60
+			return val * SecondsPerHour
 		}
 	}
 
+	// Days (convert to seconds)
 	if strings.HasSuffix(timeStr, "일") {
 		val, err := strconv.Atoi(strings.TrimSuffix(timeStr, "일"))
 		if err == nil {
-			return val * 24 * 60
+			return val * SecondsPerDay
 		}
 	}
 
 	if strings.HasSuffix(timeStr, "d") {
 		val, err := strconv.Atoi(strings.TrimSuffix(timeStr, "d"))
 		if err == nil {
-			return val * 24 * 60
+			return val * SecondsPerDay
 		}
 	}
 
+	// If no unit specified, treat as minutes (convert to seconds)
 	val, err := strconv.Atoi(timeStr)
 	if err == nil {
-		return val
+		return val * SecondsPerMinute
 	}
 
 	return -1
@@ -379,9 +405,10 @@ func formatTimeDisplay(timeStr string) string {
 		return timeStr
 	}
 
-	if strings.HasSuffix(timeStr, "분") || strings.HasSuffix(timeStr, "시간") ||
-		strings.HasSuffix(timeStr, "일") || strings.HasSuffix(timeStr, "h") ||
-		strings.HasSuffix(timeStr, "d") {
+	if strings.HasSuffix(timeStr, "초") || strings.HasSuffix(timeStr, "분") ||
+		strings.HasSuffix(timeStr, "시간") || strings.HasSuffix(timeStr, "일") ||
+		strings.HasSuffix(timeStr, "s") || strings.HasSuffix(timeStr, "m") ||
+		strings.HasSuffix(timeStr, "h") || strings.HasSuffix(timeStr, "d") {
 		return timeStr
 	}
 
@@ -392,25 +419,58 @@ func formatTimeDisplay(timeStr string) string {
 	return timeStr
 }
 
-func formatInterval(minutes int) string {
+func formatInterval(seconds int) string {
+	if seconds < 60 {
+		return fmt.Sprintf("%d초", seconds)
+	}
+
+	minutes := seconds / 60
+	remainingSeconds := seconds % 60
+
 	if minutes < 60 {
-		return fmt.Sprintf("%d분", minutes)
+		if remainingSeconds == 0 {
+			return fmt.Sprintf("%d분", minutes)
+		}
+		return fmt.Sprintf("%d분 %d초", minutes, remainingSeconds)
 	}
 
 	hours := minutes / 60
 	remainingMinutes := minutes % 60
 
-	if remainingMinutes == 0 {
-		return fmt.Sprintf("%d시간", hours)
+	if hours < 24 {
+		if remainingMinutes == 0 && remainingSeconds == 0 {
+			return fmt.Sprintf("%d시간", hours)
+		} else if remainingSeconds == 0 {
+			return fmt.Sprintf("%d시간 %d분", hours, remainingMinutes)
+		} else if remainingMinutes == 0 {
+			return fmt.Sprintf("%d시간 %d초", hours, remainingSeconds)
+		}
+		return fmt.Sprintf("%d시간 %d분 %d초", hours, remainingMinutes, remainingSeconds)
 	}
 
-	return fmt.Sprintf("%d시간 %d분", hours, remainingMinutes)
+	days := hours / 24
+	remainingHours := hours % 24
+
+	parts := []string{fmt.Sprintf("%d일", days)}
+	if remainingHours > 0 {
+		parts = append(parts, fmt.Sprintf("%d시간", remainingHours))
+	}
+	if remainingMinutes > 0 {
+		parts = append(parts, fmt.Sprintf("%d분", remainingMinutes))
+	}
+	if remainingSeconds > 0 {
+		parts = append(parts, fmt.Sprintf("%d초", remainingSeconds))
+	}
+
+	return strings.Join(parts, " ")
 }
 
 func formatDuration(d time.Duration) string {
-	days := int(d.Hours()) / 24
-	hours := int(d.Hours()) % 24
-	minutes := int(d.Minutes()) % 60
+	totalSeconds := int(d.Seconds())
+	days := totalSeconds / SecondsPerDay
+	hours := (totalSeconds % SecondsPerDay) / SecondsPerHour
+	minutes := (totalSeconds % SecondsPerHour) / SecondsPerMinute
+	seconds := totalSeconds % SecondsPerMinute
 
 	parts := []string{}
 	if days > 0 {
@@ -419,8 +479,11 @@ func formatDuration(d time.Duration) string {
 	if hours > 0 {
 		parts = append(parts, fmt.Sprintf("%d시간", hours))
 	}
-	if minutes > 0 || len(parts) == 0 {
+	if minutes > 0 {
 		parts = append(parts, fmt.Sprintf("%d분", minutes))
+	}
+	if seconds > 0 || len(parts) == 0 {
+		parts = append(parts, fmt.Sprintf("%d초", seconds))
 	}
 
 	return strings.Join(parts, " ")
