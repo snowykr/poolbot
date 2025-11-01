@@ -114,8 +114,7 @@ func (b *Bot) executeCleanup(channel *discordgo.Channel) error {
 		}
 	}
 
-	logger.Info("Scheduled cleanup completed in channel %s", channel.Name)
-
+	// Clear last activity regardless of deletion result
 	if err := b.db.UpdateLastActivity(channel.GuildID, channel.ID, nil); err != nil {
 		logger.Error("Failed to clear last activity: %v", err)
 	}
@@ -138,10 +137,18 @@ func (b *Bot) executeCleanup(channel *discordgo.Channel) error {
 		task.cancel()
 	}
 
-	logger.Debug("Restarting cleanup task for channel %s after cleanup", channel.Name)
-	if err := b.startCleanupTask(channel, interval, nil); err != nil {
-		logger.Error("Failed to restart cleanup task: %v", err)
-		return err
+	// Only restart task if messages were deleted
+	if deleted > 0 {
+		logger.Info("Scheduled cleanup completed in channel %s, deleted %d messages", channel.Name, deleted)
+		logger.Debug("Restarting cleanup task for channel %s after cleanup", channel.Name)
+		if err := b.startCleanupTask(channel, interval, nil); err != nil {
+			logger.Error("Failed to restart cleanup task: %v", err)
+			return err
+		}
+	} else {
+		logger.Info("Scheduled cleanup completed in channel %s, no messages to delete. Task suspended until next message.", channel.Name)
+		// Keep config enabled in DB so new messages will restart the task
+		// Task will be restarted by updateLastActivity when a new message arrives
 	}
 
 	return nil

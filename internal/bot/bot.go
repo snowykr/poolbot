@@ -187,6 +187,11 @@ func (b *Bot) updateLastActivity(guildID, channelID string, lastActivity *time.T
 		return err
 	}
 
+	channel, err := b.session.Channel(channelID)
+	if err != nil {
+		return err
+	}
+
 	taskKey := fmt.Sprintf("%s:%s", guildID, channelID)
 
 	// Read task info under lock, then cancel outside lock
@@ -194,23 +199,29 @@ func (b *Bot) updateLastActivity(guildID, channelID string, lastActivity *time.T
 	task, exists := b.removeCleanupTaskLocked(taskKey)
 	b.cleanupTasksMux.Unlock()
 
-	if !exists {
-		logger.Debug("No cleanup task found for channel %s", channelID)
-		return nil
+	var interval int
+	if exists {
+		// Cancel old task outside the lock
+		interval = task.Interval
+		if task.cancel != nil {
+			task.cancel()
+		}
+		logger.Debug("Restarting cleanup task for channel %s with interval %d min", channel.Name, interval)
+	} else {
+		// Task doesn't exist (was suspended or never started)
+		// Get interval from DB config
+		config, err := b.db.GetChannelConfig(guildID, channelID)
+		if err != nil {
+			return fmt.Errorf("failed to get channel config: %w", err)
+		}
+		if config == nil || !config.Enabled {
+			logger.Debug("No enabled config found for channel %s", channelID)
+			return nil
+		}
+		interval = config.Interval
+		logger.Info("Resuming cleanup task for channel %s with interval %d min", channel.Name, interval)
 	}
 
-	// Cancel old task outside the lock
-	interval := task.Interval
-	if task.cancel != nil {
-		task.cancel()
-	}
-
-	channel, err := b.session.Channel(channelID)
-	if err != nil {
-		return err
-	}
-
-	logger.Debug("Restarting cleanup task for channel %s with interval %d min", channel.Name, interval)
 	if err := b.startCleanupTask(channel, interval, lastActivity); err != nil {
 		return err
 	}
