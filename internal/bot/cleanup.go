@@ -44,6 +44,18 @@ func (b *Bot) startCleanupTask(channel *discordgo.Channel, interval int, lastAct
 
 	logger.Debug("Starting cleanup task for channel %s with delay %v", channel.Name, delay)
 
+	// Get existing config to preserve cleanup mode settings
+	existingConfig, err := b.db.GetChannelConfig(channel.GuildID, channel.ID)
+	if err != nil {
+		// Wrap database error with proper error type and context
+		dbErr := errors.NewDatabaseQueryError(err, "GetChannelConfig")
+		dbErr.Context = map[string]interface{}{
+			"guild_id":   channel.GuildID,
+			"channel_id": channel.ID,
+		}
+		return errors.NewTaskStartFailedError(dbErr, channel.ID, channel.GuildID, interval)
+	}
+
 	// CRITICAL FIX: Save to database BEFORE starting goroutine
 	// This ensures state persistence before any async operations begin
 	config := &models.ChannelConfig{
@@ -53,6 +65,16 @@ func (b *Bot) startCleanupTask(channel *discordgo.Channel, interval int, lastAct
 		Option:       "periodic",
 		Interval:     interval,
 		LastActivity: lastActivity,
+	}
+
+	// Preserve existing cleanup mode settings or use defaults
+	if existingConfig != nil {
+		config.CleanupMode = existingConfig.CleanupMode
+		config.BatchSize = existingConfig.BatchSize
+		config.TimeWindowHours = existingConfig.TimeWindowHours
+	} else {
+		config.CleanupMode = "batch"
+		config.BatchSize = 100
 	}
 
 	if err := b.db.UpsertChannelConfig(config); err != nil {
@@ -118,25 +140,52 @@ func (b *Bot) startCleanupTask(channel *discordgo.Channel, interval int, lastAct
 }
 
 func (b *Bot) executeCleanup(channel *discordgo.Channel) error {
-	messages, err := b.session.ChannelMessages(channel.ID, MessageFetchBatchSize, "", "", "")
+	startTime := time.Now()
+
+	// Get channel config to determine cleanup mode
+	config, err := b.db.GetChannelConfig(channel.GuildID, channel.ID)
 	if err != nil {
-		return fmt.Errorf("failed to fetch messages: %w", err)
+		return fmt.Errorf("failed to get channel config: %w", err)
 	}
 
-	deleted := 0
-	if len(messages) > 0 {
-		messageIDs := make([]string, 0, len(messages))
-		for _, msg := range messages {
-			messageIDs = append(messageIDs, msg.ID)
-		}
-
-		deleted = b.deleteMessages(channel.ID, messageIDs)
-
-		if deleted > 0 {
-			logger.Info("Deleted %d messages in channel %s", deleted, channel.Name)
-			time.Sleep(PageSleep)
-		}
+	if config == nil {
+		return fmt.Errorf("no config found for channel %s", channel.ID)
 	}
+
+	// Default to batch mode if not specified (backward compatibility)
+	cleanupMode := config.CleanupMode
+	if cleanupMode == "" {
+		cleanupMode = "batch"
+	}
+
+	batchSize := config.BatchSize
+	if batchSize <= 0 || batchSize > 100 {
+		batchSize = MessageFetchBatchSize
+	}
+
+	logger.Info("Starting scheduled cleanup for channel %s (mode: %s, batch_size: %d)",
+		channel.Name, cleanupMode, batchSize)
+
+	var deleted int
+
+	switch cleanupMode {
+	case "batch":
+		deleted, err = b.executeBatchCleanup(channel, batchSize)
+	case "full":
+		deleted, err = b.executeFullCleanup(channel)
+	case "time-based":
+		deleted, err = b.executeTimeBasedCleanup(channel, config.TimeWindowHours)
+	default:
+		return fmt.Errorf("unknown cleanup mode: %s", cleanupMode)
+	}
+
+	if err != nil {
+		return fmt.Errorf("failed to execute %s cleanup: %w", cleanupMode, err)
+	}
+
+	duration := time.Since(startTime)
+	logger.Info("Scheduled cleanup completed in channel %s: deleted %d messages in %v (mode: %s)",
+		channel.Name, deleted, duration, cleanupMode)
 
 	// Clear last activity regardless of deletion result
 	if err := b.db.UpdateLastActivity(channel.GuildID, channel.ID, nil); err != nil {
@@ -163,19 +212,144 @@ func (b *Bot) executeCleanup(channel *discordgo.Channel) error {
 
 	// Only restart task if messages were deleted
 	if deleted > 0 {
-		logger.Info("Scheduled cleanup completed in channel %s, deleted %d messages", channel.Name, deleted)
 		logger.Debug("Restarting cleanup task for channel %s after cleanup", channel.Name)
 		if err := b.startCleanupTask(channel, interval, nil); err != nil {
 			logger.Error("Failed to restart cleanup task: %v", err)
 			return err
 		}
 	} else {
-		logger.Info("Scheduled cleanup completed in channel %s, no messages to delete. Task suspended until next message.", channel.Name)
+		logger.Info("No messages to delete. Task suspended until next message.")
 		// Keep config enabled in DB so new messages will restart the task
 		// Task will be restarted by updateLastActivity when a new message arrives
 	}
 
 	return nil
+}
+
+// executeBatchCleanup deletes only the most recent N messages (current behavior)
+func (b *Bot) executeBatchCleanup(channel *discordgo.Channel, batchSize int) (int, error) {
+	messages, err := b.session.ChannelMessages(channel.ID, batchSize, "", "", "")
+	if err != nil {
+		return 0, fmt.Errorf("failed to fetch messages: %w", err)
+	}
+
+	deleted := 0
+	if len(messages) > 0 {
+		messageIDs := make([]string, 0, len(messages))
+		for _, msg := range messages {
+			messageIDs = append(messageIDs, msg.ID)
+		}
+
+		deleted = b.deleteMessages(channel.ID, messageIDs)
+
+		if deleted > 0 {
+			logger.Debug("Batch cleanup: deleted %d messages", deleted)
+			time.Sleep(PageSleep)
+		}
+	}
+
+	return deleted, nil
+}
+
+// executeFullCleanup deletes ALL messages in the channel using pagination
+func (b *Bot) executeFullCleanup(channel *discordgo.Channel) (int, error) {
+	deleted := 0
+	beforeID := ""
+	pageCount := 0
+
+	for {
+		messages, err := b.session.ChannelMessages(channel.ID, MessageFetchBatchSize, beforeID, "", "")
+		if err != nil {
+			return deleted, fmt.Errorf("failed to fetch messages: %w", err)
+		}
+
+		if len(messages) == 0 {
+			break
+		}
+
+		messageIDs := make([]string, 0, len(messages))
+		for _, msg := range messages {
+			messageIDs = append(messageIDs, msg.ID)
+		}
+
+		batchDeleted := b.deleteMessages(channel.ID, messageIDs)
+		deleted += batchDeleted
+		pageCount++
+
+		logger.Debug("Full cleanup: page %d, deleted %d messages (total: %d)",
+			pageCount, batchDeleted, deleted)
+
+		if len(messages) < MessageFetchBatchSize {
+			break
+		}
+
+		beforeID = messages[len(messages)-1].ID
+		time.Sleep(PageSleep)
+	}
+
+	return deleted, nil
+}
+
+// executeTimeBasedCleanup deletes messages within a specified time window
+func (b *Bot) executeTimeBasedCleanup(channel *discordgo.Channel, timeWindowHours *int) (int, error) {
+	if timeWindowHours == nil || *timeWindowHours <= 0 {
+		return 0, fmt.Errorf("invalid time window: must be a positive number of hours")
+	}
+
+	cutoff := time.Now().UTC().Add(-time.Duration(*timeWindowHours) * time.Hour)
+	deleted := 0
+	beforeID := ""
+	pageCount := 0
+
+	logger.Debug("Time-based cleanup: deleting messages from last %d hours (cutoff: %s)",
+		*timeWindowHours, cutoff.Format(time.RFC3339))
+
+	for {
+		messages, err := b.session.ChannelMessages(channel.ID, MessageFetchBatchSize, beforeID, "", "")
+		if err != nil {
+			return deleted, fmt.Errorf("failed to fetch messages: %w", err)
+		}
+
+		if len(messages) == 0 {
+			break
+		}
+
+		messageIDs := make([]string, 0, len(messages))
+		reachedCutoff := false
+
+		for _, msg := range messages {
+			msgTime, err := discordgo.SnowflakeTimestamp(msg.ID)
+			if err != nil {
+				logger.Warn("Failed to parse message timestamp: %v", err)
+				continue
+			}
+
+			if msgTime.Before(cutoff) {
+				reachedCutoff = true
+				break
+			}
+
+			messageIDs = append(messageIDs, msg.ID)
+		}
+
+		if len(messageIDs) > 0 {
+			batchDeleted := b.deleteMessages(channel.ID, messageIDs)
+			deleted += batchDeleted
+			pageCount++
+
+			logger.Debug("Time-based cleanup: page %d, deleted %d messages (total: %d)",
+				pageCount, batchDeleted, deleted)
+		}
+
+		if reachedCutoff || len(messages) < MessageFetchBatchSize {
+			break
+		}
+
+		beforeID = messages[len(messages)-1].ID
+		time.Sleep(PageSleep)
+	}
+
+	return deleted, nil
 }
 
 func (b *Bot) executeImmediateCleanup(channel *discordgo.Channel, duration *time.Duration) (int, error) {

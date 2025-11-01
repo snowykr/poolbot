@@ -10,13 +10,15 @@ import (
 
 func (d *Database) GetChannelConfig(guildID, channelID string) (*models.Channel, error) {
 	query := `
-		SELECT id, guild_id, channel_id, enabled, option, interval, last_activity, created_at, updated_at
+		SELECT id, guild_id, channel_id, enabled, option, interval, last_activity,
+		       cleanup_mode, batch_size, time_window_hours, created_at, updated_at
 		FROM channels
 		WHERE guild_id = ? AND channel_id = ?
 	`
 
 	var ch models.Channel
 	var lastActivity sql.NullTime
+	var timeWindowHours sql.NullInt64
 
 	err := d.db.QueryRow(query, guildID, channelID).Scan(
 		&ch.ID,
@@ -26,6 +28,9 @@ func (d *Database) GetChannelConfig(guildID, channelID string) (*models.Channel,
 		&ch.Option,
 		&ch.Interval,
 		&lastActivity,
+		&ch.CleanupMode,
+		&ch.BatchSize,
+		&timeWindowHours,
 		&ch.CreatedAt,
 		&ch.UpdatedAt,
 	)
@@ -41,24 +46,49 @@ func (d *Database) GetChannelConfig(guildID, channelID string) (*models.Channel,
 		ch.LastActivity = &lastActivity.Time
 	}
 
+	if timeWindowHours.Valid {
+		hours := int(timeWindowHours.Int64)
+		ch.TimeWindowHours = &hours
+	}
+
 	return &ch, nil
 }
 
 func (d *Database) UpsertChannelConfig(config *models.ChannelConfig) error {
+	// Set default values if not specified
+	cleanupMode := config.CleanupMode
+	if cleanupMode == "" {
+		cleanupMode = "batch"
+	}
+
+	batchSize := config.BatchSize
+	if batchSize <= 0 {
+		batchSize = 100
+	}
+
 	query := `
-		INSERT INTO channels (guild_id, channel_id, enabled, option, interval, last_activity)
-		VALUES (?, ?, ?, ?, ?, ?)
-		ON CONFLICT(guild_id, channel_id) 
-		DO UPDATE SET 
+		INSERT INTO channels (guild_id, channel_id, enabled, option, interval, last_activity,
+		                      cleanup_mode, batch_size, time_window_hours)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT(guild_id, channel_id)
+		DO UPDATE SET
 			enabled = excluded.enabled,
 			option = excluded.option,
 			interval = excluded.interval,
-			last_activity = CASE 
+			last_activity = CASE
 				WHEN excluded.last_activity IS NOT NULL THEN excluded.last_activity
 				ELSE channels.last_activity
 			END,
+			cleanup_mode = excluded.cleanup_mode,
+			batch_size = excluded.batch_size,
+			time_window_hours = excluded.time_window_hours,
 			updated_at = CURRENT_TIMESTAMP
 	`
+
+	var timeWindowHours interface{}
+	if config.TimeWindowHours != nil {
+		timeWindowHours = *config.TimeWindowHours
+	}
 
 	_, err := d.db.Exec(query,
 		config.GuildID,
@@ -67,6 +97,9 @@ func (d *Database) UpsertChannelConfig(config *models.ChannelConfig) error {
 		config.Option,
 		config.Interval,
 		config.LastActivity,
+		cleanupMode,
+		batchSize,
+		timeWindowHours,
 	)
 
 	if err != nil {
@@ -122,7 +155,8 @@ func (d *Database) RemoveChannelConfig(guildID, channelID string) error {
 
 func (d *Database) GetAllEnabledChannels() ([]*models.Channel, error) {
 	query := `
-		SELECT id, guild_id, channel_id, enabled, option, interval, last_activity, created_at, updated_at
+		SELECT id, guild_id, channel_id, enabled, option, interval, last_activity,
+		       cleanup_mode, batch_size, time_window_hours, created_at, updated_at
 		FROM channels
 		WHERE enabled = 1
 	`
@@ -137,6 +171,7 @@ func (d *Database) GetAllEnabledChannels() ([]*models.Channel, error) {
 	for rows.Next() {
 		var ch models.Channel
 		var lastActivity sql.NullTime
+		var timeWindowHours sql.NullInt64
 
 		err := rows.Scan(
 			&ch.ID,
@@ -146,6 +181,9 @@ func (d *Database) GetAllEnabledChannels() ([]*models.Channel, error) {
 			&ch.Option,
 			&ch.Interval,
 			&lastActivity,
+			&ch.CleanupMode,
+			&ch.BatchSize,
+			&timeWindowHours,
 			&ch.CreatedAt,
 			&ch.UpdatedAt,
 		)
@@ -155,6 +193,11 @@ func (d *Database) GetAllEnabledChannels() ([]*models.Channel, error) {
 
 		if lastActivity.Valid {
 			ch.LastActivity = &lastActivity.Time
+		}
+
+		if timeWindowHours.Valid {
+			hours := int(timeWindowHours.Int64)
+			ch.TimeWindowHours = &hours
 		}
 
 		channels = append(channels, &ch)

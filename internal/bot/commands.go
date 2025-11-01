@@ -8,6 +8,7 @@ import (
 
 	"github.com/bwmarrin/discordgo"
 	"poolbot/internal/logger"
+	"poolbot/internal/models"
 )
 
 var (
@@ -43,6 +44,10 @@ var (
 							Name:  "상태",
 							Value: "상태",
 						},
+						{
+							Name:  "청소 모드 설정",
+							Value: "청소 모드 설정",
+						},
 					},
 				},
 				{
@@ -50,6 +55,41 @@ var (
 					Name:        "시간",
 					Description: "시간을 지정하세요. 예: 30초, 10분, 1시간, 1일, 끄기 (단위 미입력 시 기본 단위 '분' 적용)",
 					Required:    false,
+				},
+				{
+					Type:        discordgo.ApplicationCommandOptionString,
+					Name:        "청소모드",
+					Description: "청소 모드를 선택하세요 (배치/전체/시간기반)",
+					Required:    false,
+					Choices: []*discordgo.ApplicationCommandOptionChoice{
+						{
+							Name:  "배치 (최근 N개 메시지만 삭제)",
+							Value: "batch",
+						},
+						{
+							Name:  "전체 (채널의 모든 메시지 삭제)",
+							Value: "full",
+						},
+						{
+							Name:  "시간 기반 (최근 N시간 메시지 삭제)",
+							Value: "time-based",
+						},
+					},
+				},
+				{
+					Type:        discordgo.ApplicationCommandOptionInteger,
+					Name:        "배치크기",
+					Description: "배치 모드에서 삭제할 메시지 수 (1-100, 기본값: 100)",
+					Required:    false,
+					MinValue:    func() *float64 { v := 1.0; return &v }(),
+					MaxValue:    100,
+				},
+				{
+					Type:        discordgo.ApplicationCommandOptionInteger,
+					Name:        "시간창",
+					Description: "시간 기반 모드에서 삭제할 메시지의 시간 범위 (시간 단위)",
+					Required:    false,
+					MinValue:    func() *float64 { v := 1.0; return &v }(),
 				},
 			},
 		},
@@ -100,7 +140,8 @@ func (b *Bot) handlePoolBotCommand(s *discordgo.Session, i *discordgo.Interactio
 
 	data := i.ApplicationCommandData()
 	options := data.Options
-	var channelID, option, timeStr string
+	var channelID, option, timeStr, cleanupMode string
+	var batchSize, timeWindow int64
 
 	for _, opt := range options {
 		switch opt.Name {
@@ -110,6 +151,12 @@ func (b *Bot) handlePoolBotCommand(s *discordgo.Session, i *discordgo.Interactio
 			option = opt.StringValue()
 		case "시간":
 			timeStr = opt.StringValue()
+		case "청소모드":
+			cleanupMode = opt.StringValue()
+		case "배치크기":
+			batchSize = opt.IntValue()
+		case "시간창":
+			timeWindow = opt.IntValue()
 		}
 	}
 
@@ -126,6 +173,8 @@ func (b *Bot) handlePoolBotCommand(s *discordgo.Session, i *discordgo.Interactio
 		b.handleImmediateCleanup(s, i, channel, timeStr)
 	case "상태":
 		b.handleShowStatus(s, i, channel)
+	case "청소 모드 설정":
+		b.handleCleanupModeConfig(s, i, channel, cleanupMode, int(batchSize), int(timeWindow))
 	}
 }
 
@@ -210,6 +259,28 @@ func (b *Bot) handleShowStatus(s *discordgo.Session, i *discordgo.InteractionCre
 
 	intervalStr := formatInterval(config.Interval)
 
+	// Format cleanup mode information
+	cleanupMode := config.CleanupMode
+	if cleanupMode == "" {
+		cleanupMode = "batch"
+	}
+
+	var cleanupModeStr string
+	switch cleanupMode {
+	case "batch":
+		cleanupModeStr = fmt.Sprintf("배치 (최근 %d개)", config.BatchSize)
+	case "full":
+		cleanupModeStr = "전체 (모든 메시지)"
+	case "time-based":
+		if config.TimeWindowHours != nil {
+			cleanupModeStr = fmt.Sprintf("시간 기반 (최근 %d시간)", *config.TimeWindowHours)
+		} else {
+			cleanupModeStr = "시간 기반 (설정 오류)"
+		}
+	default:
+		cleanupModeStr = cleanupMode
+	}
+
 	var lastActivityStr, timeElapsedStr string
 	if config.LastActivity != nil {
 		// Display in configured timezone
@@ -222,8 +293,8 @@ func (b *Bot) handleShowStatus(s *discordgo.Session, i *discordgo.InteractionCre
 		timeElapsedStr = "알 수 없음"
 	}
 
-	description := fmt.Sprintf("**• 설정된 삭제 주기**: %s\n**• 마지막 활동 시간**: %s\n**• 마지막 활동으로부터 경과**: %s\n\n",
-		intervalStr, lastActivityStr, timeElapsedStr)
+	description := fmt.Sprintf("**• 설정된 삭제 주기**: %s\n**• 청소 모드**: %s\n**• 마지막 활동 시간**: %s\n**• 마지막 활동으로부터 경과**: %s\n\n",
+		intervalStr, cleanupModeStr, lastActivityStr, timeElapsedStr)
 
 	if config.LastActivity != nil {
 		// Calculate next cleanup in UTC
@@ -238,6 +309,94 @@ func (b *Bot) handleShowStatus(s *discordgo.Session, i *discordgo.InteractionCre
 	}
 
 	b.followUpWithEmbed(s, i, fmt.Sprintf("ℹ️ %s 채널 상태", channel.Name), description, 0x5865F2)
+}
+
+func (b *Bot) handleCleanupModeConfig(s *discordgo.Session, i *discordgo.InteractionCreate, channel *discordgo.Channel, cleanupMode string, batchSize, timeWindow int) {
+	// Get existing config
+	config, err := b.db.GetChannelConfig(channel.GuildID, channel.ID)
+	if err != nil {
+		logger.Error("Failed to get channel config: %v", err)
+		b.followUpWithEmbed(s, i, "❌ 오류 발생",
+			"설정을 가져오는 중 오류가 발생했습니다.", 0xED4245)
+		return
+	}
+
+	// Validate cleanup mode
+	if cleanupMode == "" {
+		b.followUpWithEmbed(s, i, "❌ 오류",
+			"청소 모드를 선택해주세요 (배치/전체/시간기반).", 0xED4245)
+		return
+	}
+
+	if cleanupMode != "batch" && cleanupMode != "full" && cleanupMode != "time-based" {
+		b.followUpWithEmbed(s, i, "❌ 오류",
+			"올바르지 않은 청소 모드입니다. batch, full, 또는 time-based를 선택하세요.", 0xED4245)
+		return
+	}
+
+	// Validate parameters based on cleanup mode
+	if cleanupMode == "time-based" && timeWindow <= 0 {
+		b.followUpWithEmbed(s, i, "❌ 오류",
+			"시간 기반 모드를 사용하려면 '시간창' 옵션을 지정해야 합니다.", 0xED4245)
+		return
+	}
+
+	// Set defaults
+	if batchSize <= 0 {
+		batchSize = 100
+	}
+
+	// Create or update config
+	var newConfig *models.ChannelConfig
+	if config != nil {
+		newConfig = &models.ChannelConfig{
+			GuildID:      channel.GuildID,
+			ChannelID:    channel.ID,
+			Enabled:      config.Enabled,
+			Option:       config.Option,
+			Interval:     config.Interval,
+			LastActivity: config.LastActivity,
+			CleanupMode:  cleanupMode,
+			BatchSize:    batchSize,
+		}
+	} else {
+		newConfig = &models.ChannelConfig{
+			GuildID:     channel.GuildID,
+			ChannelID:   channel.ID,
+			Enabled:     false,
+			Option:      "periodic",
+			Interval:    60,
+			CleanupMode: cleanupMode,
+			BatchSize:   batchSize,
+		}
+	}
+
+	if cleanupMode == "time-based" && timeWindow > 0 {
+		newConfig.TimeWindowHours = &timeWindow
+	}
+
+	if err := b.db.UpsertChannelConfig(newConfig); err != nil {
+		logger.Error("Failed to update cleanup mode: %v", err)
+		b.followUpWithEmbed(s, i, "❌ 오류",
+			"청소 모드 설정 중 오류가 발생했습니다.", 0xED4245)
+		return
+	}
+
+	// Format success message
+	var modeDescription string
+	switch cleanupMode {
+	case "batch":
+		modeDescription = fmt.Sprintf("배치 모드 (주기마다 최근 %d개 메시지 삭제)", batchSize)
+	case "full":
+		modeDescription = "전체 모드 (주기마다 채널의 모든 메시지 삭제)"
+	case "time-based":
+		modeDescription = fmt.Sprintf("시간 기반 모드 (주기마다 최근 %d시간의 메시지 삭제)", timeWindow)
+	}
+
+	description := fmt.Sprintf("청소 모드가 설정되었습니다.\n\n• 청소 모드: %s\n\n주기적 삭제가 활성화되어 있다면 다음 청소부터 적용됩니다.",
+		modeDescription)
+
+	b.followUpWithEmbed(s, i, fmt.Sprintf("✅ %s 채널 청소 모드 설정", channel.Name), description, 0x57F287)
 }
 
 func (b *Bot) checkUserPermissions(i *discordgo.InteractionCreate) bool {
