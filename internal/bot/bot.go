@@ -12,6 +12,13 @@ import (
 	"poolbot/internal/logger"
 )
 
+// ActivityState tracks in-memory activity state for a channel
+type ActivityState struct {
+	lastActivity time.Time // Current last activity timestamp (in-memory)
+	lastDBSync   time.Time // Last time we synced to database
+	dirty        bool      // Whether state has changed since last DB sync
+}
+
 // Bot represents a Discord bot instance that manages channel message cleanup tasks.
 type Bot struct {
 	config          *config.Config
@@ -20,6 +27,11 @@ type Bot struct {
 	cleanupTasks    map[string]*CleanupTask
 	cleanupTasksMux sync.RWMutex
 	timezone        *time.Location
+	// In-memory activity tracking
+	activityStates    map[string]*ActivityState
+	activityStatesMux sync.RWMutex
+	// Background sync control
+	syncCancel context.CancelFunc
 }
 
 // CleanupTask represents a scheduled cleanup task for a Discord channel.
@@ -46,11 +58,12 @@ func New(cfg *config.Config, db *database.Database) (*Bot, error) {
 	}
 
 	bot := &Bot{
-		config:       cfg,
-		db:           db,
-		session:      session,
-		cleanupTasks: make(map[string]*CleanupTask),
-		timezone:     tz,
+		config:         cfg,
+		db:             db,
+		session:        session,
+		cleanupTasks:   make(map[string]*CleanupTask),
+		timezone:       tz,
+		activityStates: make(map[string]*ActivityState),
 	}
 
 	session.AddHandler(bot.onReady)
@@ -66,12 +79,24 @@ func (b *Bot) Start() error {
 		return fmt.Errorf("failed to open Discord session: %w", err)
 	}
 
+	// Start background sync worker
+	b.startBackgroundSync()
+
 	logger.Info("Bot connected to Discord")
 	return nil
 }
 
 // Stop gracefully shuts down the bot by canceling all cleanup tasks and closing the Discord session.
 func (b *Bot) Stop() {
+	// Cancel background sync worker first
+	if b.syncCancel != nil {
+		b.syncCancel()
+	}
+
+	// Flush all pending activity updates to database
+	logger.Info("Flushing pending activity updates to database...")
+	b.flushAllActivityStates()
+
 	b.cleanupTasksMux.Lock()
 	tasks := make([]*CleanupTask, 0, len(b.cleanupTasks))
 	for _, task := range b.cleanupTasks {
@@ -180,19 +205,44 @@ func (b *Bot) setCleanupTaskLocked(taskKey string, task *CleanupTask) {
 }
 
 func (b *Bot) updateLastActivity(guildID, channelID string, lastActivity *time.Time) error {
-	logger.Debug("Updating last activity for channel %s to %v", channelID, lastActivity)
-
-	if err := b.db.UpdateLastActivity(guildID, channelID, lastActivity); err != nil {
-		logger.Error("Failed to update last activity in DB: %v", err)
-		return err
+	if lastActivity == nil {
+		return fmt.Errorf("lastActivity cannot be nil")
 	}
 
+	taskKey := fmt.Sprintf("%s:%s", guildID, channelID)
+
+	// Update in-memory state (fast, no I/O)
+	b.activityStatesMux.Lock()
+	state, exists := b.activityStates[taskKey]
+	if !exists {
+		state = &ActivityState{
+			lastActivity: *lastActivity,
+			lastDBSync:   time.Time{}, // Never synced
+			dirty:        true,
+		}
+		b.activityStates[taskKey] = state
+	} else {
+		state.lastActivity = *lastActivity
+		state.dirty = true
+	}
+	previousActivity := state.lastActivity
+	b.activityStatesMux.Unlock()
+
+	logger.Debug("Updated in-memory activity for channel %s to %v", channelID, lastActivity)
+
+	// Determine if we need to restart the timer
+	needsRestart := b.shouldRestartTimer(taskKey, previousActivity, *lastActivity)
+
+	if !needsRestart {
+		logger.Debug("Timer restart not needed for channel %s (change too small)", channelID)
+		return nil
+	}
+
+	// Get channel info
 	channel, err := b.session.Channel(channelID)
 	if err != nil {
 		return err
 	}
-
-	taskKey := fmt.Sprintf("%s:%s", guildID, channelID)
 
 	// Read task info under lock, then cancel outside lock
 	b.cleanupTasksMux.Lock()
@@ -220,6 +270,11 @@ func (b *Bot) updateLastActivity(guildID, channelID string, lastActivity *time.T
 		}
 		interval = config.Interval
 		logger.Info("Resuming cleanup task for channel %s with interval %d min", channel.Name, interval)
+
+		// First message after idle - sync to DB immediately
+		if err := b.syncActivityStateToDB(guildID, channelID, lastActivity); err != nil {
+			logger.Error("Failed to sync initial activity to DB: %v", err)
+		}
 	}
 
 	if err := b.startCleanupTask(channel, interval, lastActivity); err != nil {
@@ -227,6 +282,114 @@ func (b *Bot) updateLastActivity(guildID, channelID string, lastActivity *time.T
 	}
 
 	return nil
+}
+
+// shouldRestartTimer determines if timer restart is needed based on threshold
+func (b *Bot) shouldRestartTimer(taskKey string, oldActivity, newActivity time.Time) bool {
+	b.cleanupTasksMux.RLock()
+	task, exists := b.cleanupTasks[taskKey]
+	b.cleanupTasksMux.RUnlock()
+
+	if !exists {
+		// No task running, needs restart
+		return true
+	}
+
+	// Calculate if the change is significant enough
+	intervalDuration := time.Duration(task.Interval) * time.Minute
+	timeDiff := newActivity.Sub(oldActivity)
+
+	// Only restart if the time difference is greater than threshold% of interval
+	threshold := float64(b.config.TimerResetThresholdPercent) / 100.0
+	thresholdDuration := time.Duration(float64(intervalDuration) * threshold)
+
+	return timeDiff >= thresholdDuration
+}
+
+// syncActivityStateToDB persists a single activity state to database
+func (b *Bot) syncActivityStateToDB(guildID, channelID string, lastActivity *time.Time) error {
+	if err := b.db.UpdateLastActivity(guildID, channelID, lastActivity); err != nil {
+		return err
+	}
+
+	taskKey := fmt.Sprintf("%s:%s", guildID, channelID)
+	b.activityStatesMux.Lock()
+	if state, exists := b.activityStates[taskKey]; exists {
+		state.lastDBSync = time.Now().UTC()
+		state.dirty = false
+	}
+	b.activityStatesMux.Unlock()
+
+	logger.Debug("Synced activity state to DB for channel %s", channelID)
+	return nil
+}
+
+// flushAllActivityStates writes all dirty activity states to database
+func (b *Bot) flushAllActivityStates() {
+	b.activityStatesMux.RLock()
+	dirtyStates := make(map[string]*ActivityState)
+	for key, state := range b.activityStates {
+		if state.dirty {
+			dirtyStates[key] = state
+		}
+	}
+	b.activityStatesMux.RUnlock()
+
+	if len(dirtyStates) == 0 {
+		logger.Debug("No dirty activity states to flush")
+		return
+	}
+
+	logger.Info("Flushing %d dirty activity states to database", len(dirtyStates))
+
+	for key, state := range dirtyStates {
+		// Parse taskKey to extract guildID and channelID
+		// taskKey format: "guildID:channelID"
+		parts := splitTaskKey(key)
+		if len(parts) != 2 {
+			logger.Error("Invalid task key format: %s", key)
+			continue
+		}
+
+		guildID, channelID := parts[0], parts[1]
+		if err := b.syncActivityStateToDB(guildID, channelID, &state.lastActivity); err != nil {
+			logger.Error("Failed to flush activity state for %s: %v", key, err)
+		}
+	}
+}
+
+// startBackgroundSync starts a goroutine that periodically flushes dirty states to DB
+func (b *Bot) startBackgroundSync() {
+	ctx, cancel := context.WithCancel(context.Background())
+	b.syncCancel = cancel
+
+	go func() {
+		flushInterval := time.Duration(b.config.ActivityFlushIntervalSeconds) * time.Second
+		ticker := time.NewTicker(flushInterval)
+		defer ticker.Stop()
+
+		logger.Info("Background activity sync worker started (interval: %v)", flushInterval)
+
+		for {
+			select {
+			case <-ticker.C:
+				b.flushAllActivityStates()
+			case <-ctx.Done():
+				logger.Info("Background activity sync worker stopped")
+				return
+			}
+		}
+	}()
+}
+
+// splitTaskKey splits "guildID:channelID" format
+func splitTaskKey(taskKey string) []string {
+	for i := 0; i < len(taskKey); i++ {
+		if taskKey[i] == ':' {
+			return []string{taskKey[:i], taskKey[i+1:]}
+		}
+	}
+	return []string{taskKey}
 }
 
 func (b *Bot) Now() time.Time {

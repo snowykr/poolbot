@@ -11,10 +11,12 @@ import (
 
 // Config holds all application configuration values loaded from environment variables.
 type Config struct {
-	DiscordToken string
-	DatabasePath string
-	LogLevel     string
-	Timezone     string
+	DiscordToken                string
+	DatabasePath                string
+	LogLevel                    string
+	Timezone                    string
+	ActivityFlushIntervalSeconds int
+	TimerResetThresholdPercent   int
 }
 
 // Load reads configuration from .env files and environment variables.
@@ -73,10 +75,30 @@ func Load() (*Config, error) {
 		timezone = "Asia/Seoul"
 	}
 
+	activityFlushInterval := 30 // default: 30 seconds
+	if val := os.Getenv("ACTIVITY_FLUSH_INTERVAL_SECONDS"); val != "" {
+		if parsed, err := fmt.Sscanf(val, "%d", &activityFlushInterval); err == nil && parsed == 1 {
+			if activityFlushInterval < 1 {
+				activityFlushInterval = 30
+			}
+		}
+	}
+
+	timerResetThreshold := 10 // default: 10%
+	if val := os.Getenv("TIMER_RESET_THRESHOLD_PERCENT"); val != "" {
+		if parsed, err := fmt.Sscanf(val, "%d", &timerResetThreshold); err == nil && parsed == 1 {
+			if timerResetThreshold < 1 || timerResetThreshold > 100 {
+				timerResetThreshold = 10
+			}
+		}
+	}
+
 	return &Config{
-		DiscordToken: token,
-		DatabasePath: dbPath,
-		LogLevel:     logLevel,
-		Timezone:     timezone,
+		DiscordToken:                 token,
+		DatabasePath:                 dbPath,
+		LogLevel:                     logLevel,
+		Timezone:                     timezone,
+		ActivityFlushIntervalSeconds: activityFlushInterval,
+		TimerResetThresholdPercent:   timerResetThreshold,
 	}, nil
 }

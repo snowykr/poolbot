@@ -61,6 +61,13 @@ func (b *Bot) startCleanupTask(channel *discordgo.Channel, interval int, lastAct
 
 		select {
 		case <-timer.C:
+			// Flush activity state to DB before cleanup (for crash recovery)
+			if lastActivity != nil {
+				if err := b.syncActivityStateToDB(channel.GuildID, channel.ID, lastActivity); err != nil {
+					logger.Error("Failed to sync activity before cleanup: %v", err)
+				}
+			}
+
 			logger.Info("Executing scheduled cleanup for channel %s", channel.Name)
 			if err := b.executeCleanup(channel); err != nil {
 				logger.Error("Failed to execute cleanup for channel %s: %v", channel.Name, err)
@@ -114,12 +121,17 @@ func (b *Bot) executeCleanup(channel *discordgo.Channel) error {
 		}
 	}
 
-	// Clear last activity regardless of deletion result
+	// Clear last activity in DB and in-memory state
 	if err := b.db.UpdateLastActivity(channel.GuildID, channel.ID, nil); err != nil {
 		logger.Error("Failed to clear last activity: %v", err)
 	}
 
 	taskKey := fmt.Sprintf("%s:%s", channel.GuildID, channel.ID)
+
+	// Clear in-memory activity state
+	b.activityStatesMux.Lock()
+	delete(b.activityStates, taskKey)
+	b.activityStatesMux.Unlock()
 
 	// Read task info under lock, then cancel outside lock
 	b.cleanupTasksMux.Lock()
@@ -249,6 +261,11 @@ func (b *Bot) stopCleanupTask(guildID, channelID string) error {
 	if exists && task.cancel != nil {
 		task.cancel()
 	}
+
+	// Clear in-memory activity state
+	b.activityStatesMux.Lock()
+	delete(b.activityStates, taskKey)
+	b.activityStatesMux.Unlock()
 
 	if err := b.db.RemoveChannelConfig(guildID, channelID); err != nil {
 		return err
