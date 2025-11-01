@@ -329,7 +329,7 @@ func parseTimeString(timeStr string) int {
 		return 0
 	}
 
-	// 초 단위
+	// Seconds
 	if strings.HasSuffix(timeStr, "초") {
 		val, err := strconv.Atoi(strings.TrimSuffix(timeStr, "초"))
 		if err == nil {
@@ -344,55 +344,55 @@ func parseTimeString(timeStr string) int {
 		}
 	}
 
-	// 분 단위 (초로 변환)
+	// Minutes (convert to seconds)
 	if strings.HasSuffix(timeStr, "분") {
 		val, err := strconv.Atoi(strings.TrimSuffix(timeStr, "분"))
 		if err == nil {
-			return val * 60
+			return val * SecondsPerMinute
 		}
 	}
 
 	if strings.HasSuffix(timeStr, "m") {
 		val, err := strconv.Atoi(strings.TrimSuffix(timeStr, "m"))
 		if err == nil {
-			return val * 60
+			return val * SecondsPerMinute
 		}
 	}
 
-	// 시간 단위 (초로 변환)
+	// Hours (convert to seconds)
 	if strings.HasSuffix(timeStr, "시간") {
 		val, err := strconv.Atoi(strings.TrimSuffix(timeStr, "시간"))
 		if err == nil {
-			return val * 3600
+			return val * SecondsPerHour
 		}
 	}
 
 	if strings.HasSuffix(timeStr, "h") {
 		val, err := strconv.Atoi(strings.TrimSuffix(timeStr, "h"))
 		if err == nil {
-			return val * 3600
+			return val * SecondsPerHour
 		}
 	}
 
-	// 일 단위 (초로 변환)
+	// Days (convert to seconds)
 	if strings.HasSuffix(timeStr, "일") {
 		val, err := strconv.Atoi(strings.TrimSuffix(timeStr, "일"))
 		if err == nil {
-			return val * 86400
+			return val * SecondsPerDay
 		}
 	}
 
 	if strings.HasSuffix(timeStr, "d") {
 		val, err := strconv.Atoi(strings.TrimSuffix(timeStr, "d"))
 		if err == nil {
-			return val * 86400
+			return val * SecondsPerDay
 		}
 	}
 
-	// 단위 없으면 분으로 간주 (초로 변환)
+	// If no unit specified, treat as minutes (convert to seconds)
 	val, err := strconv.Atoi(timeStr)
 	if err == nil {
-		return val * 60 // 분을 초로 변환
+		return val * SecondsPerMinute
 	}
 
 	return -1
@@ -467,10 +467,10 @@ func formatInterval(seconds int) string {
 
 func formatDuration(d time.Duration) string {
 	totalSeconds := int(d.Seconds())
-	days := totalSeconds / 86400
-	hours := (totalSeconds % 86400) / 3600
-	minutes := (totalSeconds % 3600) / 60
-	seconds := totalSeconds % 60
+	days := totalSeconds / SecondsPerDay
+	hours := (totalSeconds % SecondsPerDay) / SecondsPerHour
+	minutes := (totalSeconds % SecondsPerHour) / SecondsPerMinute
+	seconds := totalSeconds % SecondsPerMinute
 
 	parts := []string{}
 	if days > 0 {

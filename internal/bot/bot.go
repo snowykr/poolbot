@@ -13,6 +13,14 @@ import (
 	"poolbot/internal/logger"
 )
 
+// Time conversion constants
+const (
+	SecondsPerMinute = 60
+	SecondsPerHour   = 3600
+	SecondsPerDay    = 86400
+	HoursPerDay      = 24
+)
+
 // Bot represents a Discord bot instance that manages channel message cleanup tasks.
 type Bot struct {
 	config          *config.Config
@@ -236,24 +244,25 @@ func (b *Bot) Now() time.Time {
 
 // formatIntervalForLog formats interval in seconds for logging
 func formatIntervalForLog(seconds int) string {
-	if seconds < 60 {
+	if seconds < SecondsPerMinute {
 		return fmt.Sprintf("%ds", seconds)
 	}
 
-	minutes := seconds / 60
-	remainingSeconds := seconds % 60
+	minutes := seconds / SecondsPerMinute
+	remainingSeconds := seconds % SecondsPerMinute
 
-	if minutes < 60 {
+	if minutes < SecondsPerMinute {
 		if remainingSeconds == 0 {
 			return fmt.Sprintf("%dm", minutes)
 		}
 		return fmt.Sprintf("%dm %ds", minutes, remainingSeconds)
 	}
 
-	hours := minutes / 60
-	remainingMinutes := minutes % 60
+	hours := minutes / SecondsPerMinute
+	remainingMinutes := (seconds % SecondsPerHour) / SecondsPerMinute
+	remainingSeconds = seconds % SecondsPerMinute
 
-	if hours < 24 {
+	if hours < HoursPerDay {
 		if remainingMinutes == 0 && remainingSeconds == 0 {
 			return fmt.Sprintf("%dh", hours)
 		} else if remainingSeconds == 0 {
@@ -262,8 +271,10 @@ func formatIntervalForLog(seconds int) string {
 		return fmt.Sprintf("%dh %dm %ds", hours, remainingMinutes, remainingSeconds)
 	}
 
-	days := hours / 24
-	remainingHours := hours % 24
+	days := hours / HoursPerDay
+	remainingHours := hours % HoursPerDay
+	remainingMinutes = (seconds % SecondsPerHour) / SecondsPerMinute
+	remainingSeconds = seconds % SecondsPerMinute
 
 	parts := []string{fmt.Sprintf("%dd", days)}
 	if remainingHours > 0 {
