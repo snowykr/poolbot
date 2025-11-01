@@ -64,15 +64,15 @@ var (
 					Choices: []*discordgo.ApplicationCommandOptionChoice{
 						{
 							Name:  "배치 (최근 N개 메시지만 삭제)",
-							Value: "batch",
+							Value: models.CleanupModeBatch,
 						},
 						{
 							Name:  "전체 (채널의 모든 메시지 삭제)",
-							Value: "full",
+							Value: models.CleanupModeFull,
 						},
 						{
 							Name:  "시간 기반 (최근 N시간 메시지 삭제)",
-							Value: "time-based",
+							Value: models.CleanupModeTimeBased,
 						},
 					},
 				},
@@ -262,16 +262,16 @@ func (b *Bot) handleShowStatus(s *discordgo.Session, i *discordgo.InteractionCre
 	// Format cleanup mode information
 	cleanupMode := config.CleanupMode
 	if cleanupMode == "" {
-		cleanupMode = "batch"
+		cleanupMode = models.CleanupModeBatch
 	}
 
 	var cleanupModeStr string
 	switch cleanupMode {
-	case "batch":
+	case models.CleanupModeBatch:
 		cleanupModeStr = fmt.Sprintf("배치 (최근 %d개)", config.BatchSize)
-	case "full":
+	case models.CleanupModeFull:
 		cleanupModeStr = "전체 (모든 메시지)"
-	case "time-based":
+	case models.CleanupModeTimeBased:
 		if config.TimeWindowHours != nil {
 			cleanupModeStr = fmt.Sprintf("시간 기반 (최근 %d시간)", *config.TimeWindowHours)
 		} else {
@@ -328,14 +328,14 @@ func (b *Bot) handleCleanupModeConfig(s *discordgo.Session, i *discordgo.Interac
 		return
 	}
 
-	if cleanupMode != "batch" && cleanupMode != "full" && cleanupMode != "time-based" {
+	if cleanupMode != models.CleanupModeBatch && cleanupMode != models.CleanupModeFull && cleanupMode != models.CleanupModeTimeBased {
 		b.followUpWithEmbed(s, i, "❌ 오류",
 			"올바르지 않은 청소 모드입니다. batch, full, 또는 time-based를 선택하세요.", 0xED4245)
 		return
 	}
 
 	// Validate parameters based on cleanup mode
-	if cleanupMode == "time-based" && timeWindow <= 0 {
+	if cleanupMode == models.CleanupModeTimeBased && timeWindow <= 0 {
 		b.followUpWithEmbed(s, i, "❌ 오류",
 			"시간 기반 모드를 사용하려면 '시간창' 옵션을 지정해야 합니다.", 0xED4245)
 		return
@@ -371,7 +371,7 @@ func (b *Bot) handleCleanupModeConfig(s *discordgo.Session, i *discordgo.Interac
 		}
 	}
 
-	if cleanupMode == "time-based" && timeWindow > 0 {
+	if cleanupMode == models.CleanupModeTimeBased && timeWindow > 0 {
 		newConfig.TimeWindowHours = &timeWindow
 	}
 
@@ -385,11 +385,11 @@ func (b *Bot) handleCleanupModeConfig(s *discordgo.Session, i *discordgo.Interac
 	// Format success message
 	var modeDescription string
 	switch cleanupMode {
-	case "batch":
+	case models.CleanupModeBatch:
 		modeDescription = fmt.Sprintf("배치 모드 (주기마다 최근 %d개 메시지 삭제)", batchSize)
-	case "full":
+	case models.CleanupModeFull:
 		modeDescription = "전체 모드 (주기마다 채널의 모든 메시지 삭제)"
-	case "time-based":
+	case models.CleanupModeTimeBased:
 		modeDescription = fmt.Sprintf("시간 기반 모드 (주기마다 최근 %d시간의 메시지 삭제)", timeWindow)
 	}
 

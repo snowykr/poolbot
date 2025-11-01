@@ -58,11 +58,11 @@ func (d *Database) UpsertChannelConfig(config *models.ChannelConfig) error {
 	// Set default values if not specified
 	cleanupMode := config.CleanupMode
 	if cleanupMode == "" {
-		cleanupMode = "batch"
+		cleanupMode = models.CleanupModeBatch
 	}
 
 	batchSize := config.BatchSize
-	if batchSize <= 0 {
+	if batchSize <= 0 || batchSize > 100 {
 		batchSize = 100
 	}
 

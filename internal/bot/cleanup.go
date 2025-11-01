@@ -73,7 +73,7 @@ func (b *Bot) startCleanupTask(channel *discordgo.Channel, interval int, lastAct
 		config.BatchSize = existingConfig.BatchSize
 		config.TimeWindowHours = existingConfig.TimeWindowHours
 	} else {
-		config.CleanupMode = "batch"
+		config.CleanupMode = models.CleanupModeBatch
 		config.BatchSize = 100
 	}
 
@@ -145,17 +145,19 @@ func (b *Bot) executeCleanup(channel *discordgo.Channel) error {
 	// Get channel config to determine cleanup mode
 	config, err := b.db.GetChannelConfig(channel.GuildID, channel.ID)
 	if err != nil {
+		// Database error occurred
 		return fmt.Errorf("failed to get channel config: %w", err)
 	}
 
 	if config == nil {
+		// Config not found in database (should not happen for scheduled cleanups)
 		return fmt.Errorf("no config found for channel %s", channel.ID)
 	}
 
 	// Default to batch mode if not specified (backward compatibility)
 	cleanupMode := config.CleanupMode
 	if cleanupMode == "" {
-		cleanupMode = "batch"
+		cleanupMode = models.CleanupModeBatch
 	}
 
 	batchSize := config.BatchSize
@@ -169,11 +171,11 @@ func (b *Bot) executeCleanup(channel *discordgo.Channel) error {
 	var deleted int
 
 	switch cleanupMode {
-	case "batch":
+	case models.CleanupModeBatch:
 		deleted, err = b.executeBatchCleanup(channel, batchSize)
-	case "full":
+	case models.CleanupModeFull:
 		deleted, err = b.executeFullCleanup(channel)
-	case "time-based":
+	case models.CleanupModeTimeBased:
 		deleted, err = b.executeTimeBasedCleanup(channel, config.TimeWindowHours)
 	default:
 		return fmt.Errorf("unknown cleanup mode: %s", cleanupMode)
@@ -320,13 +322,14 @@ func (b *Bot) executeTimeBasedCleanup(channel *discordgo.Channel, timeWindowHour
 		for _, msg := range messages {
 			msgTime, err := discordgo.SnowflakeTimestamp(msg.ID)
 			if err != nil {
-				logger.Warn("Failed to parse message timestamp: %v", err)
+				logger.Warn("Failed to parse message timestamp for %s: %v", msg.ID, err)
 				continue
 			}
 
 			if msgTime.Before(cutoff) {
 				reachedCutoff = true
-				break
+				// Don't break here - continue processing to check if there are newer messages
+				continue
 			}
 
 			messageIDs = append(messageIDs, msg.ID)

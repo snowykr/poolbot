@@ -4,6 +4,13 @@ import (
 	"time"
 )
 
+const (
+	// Cleanup modes
+	CleanupModeBatch     = "batch"      // Delete only the most recent N messages per cleanup cycle
+	CleanupModeFull      = "full"       // Delete ALL messages in the channel
+	CleanupModeTimeBased = "time-based" // Delete messages from the last N hours
+)
+
 type Channel struct {
 	ID              int64      `db:"id"`
 	GuildID         string     `db:"guild_id"`
