@@ -32,14 +32,14 @@ func (b *Bot) startCleanupTask(channel *discordgo.Channel, interval int, lastAct
 
 	if lastActivity != nil {
 		elapsed := now.Sub(*lastActivity)
-		remaining := time.Duration(interval)*time.Minute - elapsed
+		remaining := time.Duration(interval)*time.Second - elapsed
 		if remaining > 0 {
 			delay = remaining
 		} else {
 			delay = 0
 		}
 	} else {
-		delay = time.Duration(interval) * time.Minute
+		delay = time.Duration(interval) * time.Second
 	}
 
 	logger.Debug("Starting cleanup task for channel %s with delay %v", channel.Name, delay)
