@@ -330,7 +330,7 @@ func (b *Bot) handleCleanupModeConfig(s *discordgo.Session, i *discordgo.Interac
 
 	if cleanupMode != models.CleanupModeBatch && cleanupMode != models.CleanupModeFull && cleanupMode != models.CleanupModeTimeBased {
 		b.followUpWithEmbed(s, i, "❌ 오류",
-			"올바르지 않은 청소 모드입니다. batch, full, 또는 time-based를 선택하세요.", 0xED4245)
+			"올바르지 않은 청소 모드입니다. 배치, 전체, 또는 시간기반을 선택하세요.", 0xED4245)
 		return
 	}
 
@@ -342,6 +342,8 @@ func (b *Bot) handleCleanupModeConfig(s *discordgo.Session, i *discordgo.Interac
 	}
 
 	// Set defaults
+	// Note: Discord command interface enforces MaxValue: 100, but we also validate
+	// upper bounds in the repository layer (repository.go:65) as defense-in-depth
 	if batchSize <= 0 {
 		batchSize = 100
 	}

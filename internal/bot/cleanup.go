@@ -228,7 +228,17 @@ func (b *Bot) executeCleanup(channel *discordgo.Channel) error {
 	return nil
 }
 
-// executeBatchCleanup deletes only the most recent N messages (current behavior)
+// executeBatchCleanup deletes only the most recent N messages per cleanup cycle.
+// This mode is optimal for high-frequency cleanup (e.g., every few minutes) as it
+// minimizes API usage by fetching and deleting only a single batch of messages.
+//
+// Parameters:
+//   - channel: The Discord channel to clean up
+//   - batchSize: Number of recent messages to delete (1-100)
+//
+// Returns:
+//   - int: Number of messages successfully deleted
+//   - error: Error if message fetching or deletion fails
 func (b *Bot) executeBatchCleanup(channel *discordgo.Channel, batchSize int) (int, error) {
 	messages, err := b.session.ChannelMessages(channel.ID, batchSize, "", "", "")
 	if err != nil {
@@ -253,7 +263,20 @@ func (b *Bot) executeBatchCleanup(channel *discordgo.Channel, batchSize int) (in
 	return deleted, nil
 }
 
-// executeFullCleanup deletes ALL messages in the channel using pagination
+// executeFullCleanup deletes ALL messages in the channel using pagination.
+// This mode performs a complete channel sweep similar to immediate cleanup, suitable
+// for low-frequency cleanup (e.g., daily/weekly). Uses pagination to process all messages
+// while respecting Discord rate limits.
+//
+// Warning: This mode can be expensive for channels with thousands of messages, potentially
+// requiring many API calls and significant time to complete.
+//
+// Parameters:
+//   - channel: The Discord channel to clean up
+//
+// Returns:
+//   - int: Total number of messages successfully deleted
+//   - error: Error if message fetching or deletion fails during pagination
 func (b *Bot) executeFullCleanup(channel *discordgo.Channel) (int, error) {
 	deleted := 0
 	beforeID := ""
@@ -292,7 +315,21 @@ func (b *Bot) executeFullCleanup(channel *discordgo.Channel) (int, error) {
 	return deleted, nil
 }
 
-// executeTimeBasedCleanup deletes messages within a specified time window
+// executeTimeBasedCleanup deletes messages within a specified time window.
+// This hybrid mode deletes all messages from the last N hours, balancing thoroughness
+// with performance. Uses pagination to process messages until all messages in a batch
+// are older than the cutoff time.
+//
+// The function handles out-of-order messages correctly by only stopping when ALL messages
+// in a batch are older than the cutoff, preventing premature termination.
+//
+// Parameters:
+//   - channel: The Discord channel to clean up
+//   - timeWindowHours: Pointer to the number of hours to look back (must be positive)
+//
+// Returns:
+//   - int: Total number of messages successfully deleted within the time window
+//   - error: Error if timeWindowHours is invalid or if message fetching/deletion fails
 func (b *Bot) executeTimeBasedCleanup(channel *discordgo.Channel, timeWindowHours *int) (int, error) {
 	if timeWindowHours == nil || *timeWindowHours <= 0 {
 		return 0, fmt.Errorf("invalid time window: must be a positive number of hours")
@@ -317,7 +354,7 @@ func (b *Bot) executeTimeBasedCleanup(channel *discordgo.Channel, timeWindowHour
 		}
 
 		messageIDs := make([]string, 0, len(messages))
-		reachedCutoff := false
+		allMessagesOld := true
 
 		for _, msg := range messages {
 			msgTime, err := discordgo.SnowflakeTimestamp(msg.ID)
@@ -327,11 +364,10 @@ func (b *Bot) executeTimeBasedCleanup(channel *discordgo.Channel, timeWindowHour
 			}
 
 			if msgTime.Before(cutoff) {
-				reachedCutoff = true
-				// Don't break here - continue processing to check if there are newer messages
-				continue
+				continue // Skip this old message
 			}
 
+			allMessagesOld = false
 			messageIDs = append(messageIDs, msg.ID)
 		}
 
@@ -344,7 +380,9 @@ func (b *Bot) executeTimeBasedCleanup(channel *discordgo.Channel, timeWindowHour
 				pageCount, batchDeleted, deleted)
 		}
 
-		if reachedCutoff || len(messages) < MessageFetchBatchSize {
+		// Only stop if ALL messages in this batch were older than the cutoff
+		// This ensures we don't miss newer messages that might appear later in the batch
+		if allMessagesOld || len(messages) < MessageFetchBatchSize {
 			break
 		}
 
