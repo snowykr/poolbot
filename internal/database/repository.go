@@ -62,8 +62,8 @@ func (d *Database) UpsertChannelConfig(config *models.ChannelConfig) error {
 	}
 
 	batchSize := config.BatchSize
-	if batchSize <= 0 || batchSize > 100 {
-		batchSize = 100
+	if batchSize <= 0 || batchSize > models.MaxBatchSize {
+		batchSize = models.MaxBatchSize
 	}
 
 	query := `

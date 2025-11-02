@@ -9,6 +9,9 @@ const (
 	CleanupModeBatch     = "batch"      // Delete only the most recent N messages per cleanup cycle
 	CleanupModeFull      = "full"       // Delete ALL messages in the channel
 	CleanupModeTimeBased = "time-based" // Delete messages from the last N hours
+
+	// Discord API constraints
+	MaxBatchSize = 100 // Maximum number of messages that can be bulk deleted per Discord API call
 )
 
 type Channel struct {

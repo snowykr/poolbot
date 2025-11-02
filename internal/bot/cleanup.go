@@ -45,6 +45,25 @@ func (b *Bot) startCleanupTask(channel *discordgo.Channel, interval int, lastAct
 	logger.Debug("Starting cleanup task for channel %s with delay %v", channel.Name, delay)
 
 	// Get existing config to preserve cleanup mode settings
+	//
+	// RACE CONDITION NOTE:
+	// There is a potential time-of-check-time-of-use (TOCTOU) race between reading
+	// existingConfig here and upserting the new config below. If another goroutine
+	// modifies the cleanup mode settings between these operations, the changes may be
+	// overwritten by this function's upsert.
+	//
+	// Risk Assessment:
+	// - Impact: LOW - Cleanup mode changes are infrequent (typically user-initiated)
+	// - Likelihood: LOW - Task restarts are also infrequent
+	// - Mitigation: Last write wins; task restarts will eventually converge to correct state
+	//
+	// This behavior is considered acceptable because:
+	// 1. Config changes are rare user actions, not high-frequency operations
+	// 2. The database is the source of truth; next cleanup cycle will use correct config
+	// 3. Adding database transactions would add significant complexity for minimal benefit
+	// 4. Defensive checks in the goroutine (lines 108-116) detect and handle inconsistencies
+	//
+	// Alternative: Use database transaction with SELECT FOR UPDATE to prevent concurrent modifications
 	existingConfig, err := b.db.GetChannelConfig(channel.GuildID, channel.ID)
 	if err != nil {
 		// Wrap database error with proper error type and context
@@ -74,7 +93,7 @@ func (b *Bot) startCleanupTask(channel *discordgo.Channel, interval int, lastAct
 		config.TimeWindowHours = existingConfig.TimeWindowHours
 	} else {
 		config.CleanupMode = models.CleanupModeBatch
-		config.BatchSize = 100
+		config.BatchSize = models.MaxBatchSize
 	}
 
 	if err := b.db.UpsertChannelConfig(config); err != nil {
@@ -145,13 +164,20 @@ func (b *Bot) executeCleanup(channel *discordgo.Channel) error {
 	// Get channel config to determine cleanup mode
 	config, err := b.db.GetChannelConfig(channel.GuildID, channel.ID)
 	if err != nil {
-		// Database error occurred
-		return fmt.Errorf("failed to get channel config: %w", err)
+		// Wrap database error with proper error type and context
+		dbErr := errors.NewDatabaseQueryError(err, "GetChannelConfig")
+		dbErr.Context = map[string]interface{}{
+			"guild_id":   channel.GuildID,
+			"channel_id": channel.ID,
+			"channel_name": channel.Name,
+		}
+		return dbErr
 	}
 
 	if config == nil {
 		// Config not found in database (should not happen for scheduled cleanups)
-		return fmt.Errorf("no config found for channel %s", channel.ID)
+		// This indicates a data consistency issue
+		return errors.NewDatabaseNotFoundError("channels", channel.ID)
 	}
 
 	// Default to batch mode if not specified (backward compatibility)
@@ -161,7 +187,7 @@ func (b *Bot) executeCleanup(channel *discordgo.Channel) error {
 	}
 
 	batchSize := config.BatchSize
-	if batchSize <= 0 || batchSize > 100 {
+	if batchSize <= 0 || batchSize > models.MaxBatchSize {
 		batchSize = MessageFetchBatchSize
 	}
 
@@ -178,11 +204,20 @@ func (b *Bot) executeCleanup(channel *discordgo.Channel) error {
 	case models.CleanupModeTimeBased:
 		deleted, err = b.executeTimeBasedCleanup(channel, config.TimeWindowHours)
 	default:
-		return fmt.Errorf("unknown cleanup mode: %s", cleanupMode)
+		// Invalid cleanup mode - this is a validation/config error
+		return errors.NewInvalidInputError("cleanup_mode", cleanupMode,
+			"one of: batch, full, time-based")
 	}
 
 	if err != nil {
-		return fmt.Errorf("failed to execute %s cleanup: %w", cleanupMode, err)
+		// Wrap the error from cleanup execution with task context
+		taskErr := errors.NewTaskFailedError(err, fmt.Sprintf("%s:%s", channel.GuildID, channel.ID))
+		taskErr.Context = map[string]interface{}{
+			"channel_name": channel.Name,
+			"cleanup_mode": cleanupMode,
+			"operation":    "executeCleanup",
+		}
+		return taskErr
 	}
 
 	duration := time.Since(startTime)
@@ -270,6 +305,25 @@ func (b *Bot) executeBatchCleanup(channel *discordgo.Channel, batchSize int) (in
 //
 // Warning: This mode can be expensive for channels with thousands of messages, potentially
 // requiring many API calls and significant time to complete.
+//
+// PAGINATION BEHAVIOR NOTE:
+// Discord's ChannelMessages API uses message IDs for pagination (not timestamps).
+// Messages are returned in reverse chronological order (newest first).
+//
+// Potential Issue: If new messages arrive during pagination, they may be missed
+// - Example scenario:
+//   1. Cleanup starts, fetches messages 1-100 (most recent)
+//   2. User sends new message 101 while cleanup is processing
+//   3. Cleanup continues with beforeID=100 (last message from first batch)
+//   4. Message 101 is not included in remaining pages
+//
+// Risk Assessment:
+// - Risk Level: LOW - Acceptable for periodic cleanup
+// - Reason: Periodic cleanup runs regularly (every N seconds/minutes)
+// - Result: Missed messages will be caught in the next cleanup cycle
+// - This behavior is expected and documented for periodic cleanup operations
+//
+// Alternative: Use timestamp-based pagination (not supported by Discord API)
 //
 // Parameters:
 //   - channel: The Discord channel to clean up
