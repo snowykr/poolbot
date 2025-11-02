@@ -275,7 +275,7 @@ func (b *Bot) executeBatchCleanup(channel *discordgo.Channel, batchSize int) (in
 // requiring many API calls and significant time to complete.
 //
 // CIRCUIT BREAKER:
-// To prevent runaway cleanup operations, this function has a safety limit of 10,000 messages.
+// To prevent runaway cleanup operations, this function has a safety limit (MaxMessagesToDelete constant).
 // If the limit is reached, the cleanup stops and logs a warning. This protects against:
 // - Accidental full cleanup on very large channels
 // - Excessive API usage
@@ -307,16 +307,15 @@ func (b *Bot) executeBatchCleanup(channel *discordgo.Channel, batchSize int) (in
 //   - int: Total number of messages successfully deleted
 //   - error: Error if message fetching or deletion fails during pagination
 func (b *Bot) executeFullCleanup(channel *discordgo.Channel) (int, error) {
-	const maxMessagesToDelete = 10000 // Circuit breaker limit
 	deleted := 0
 	beforeID := ""
 	pageCount := 0
 
 	for {
 		// Circuit breaker: stop if we've reached the safety limit
-		if deleted >= maxMessagesToDelete {
+		if deleted >= MaxMessagesToDelete {
 			logger.Warn("Full cleanup reached safety limit of %d messages for channel %s. Stopping cleanup.",
-				maxMessagesToDelete, channel.Name)
+				MaxMessagesToDelete, channel.Name)
 			break
 		}
 
@@ -368,8 +367,8 @@ func (b *Bot) executeFullCleanup(channel *discordgo.Channel) (int, error) {
 //   - int: Total number of messages successfully deleted within the time window
 //   - error: Error if timeWindowHours is invalid or if message fetching/deletion fails
 func (b *Bot) executeTimeBasedCleanup(channel *discordgo.Channel, timeWindowHours *int) (int, error) {
-	if timeWindowHours == nil || *timeWindowHours <= 0 {
-		return 0, fmt.Errorf("시간 기반 모드를 사용하려면 '시간창' 옵션을 지정해야 합니다")
+	if timeWindowHours == nil || *timeWindowHours <= 0 || *timeWindowHours > 336 {
+		return 0, fmt.Errorf("invalid time window: must be between 1 and 336 hours (timeWindowHours=%v)", timeWindowHours)
 	}
 
 	cutoff := time.Now().UTC().Add(-time.Duration(*timeWindowHours) * time.Hour)
