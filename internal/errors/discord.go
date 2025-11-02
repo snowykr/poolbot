@@ -15,12 +15,12 @@ type DiscordAPIError struct {
 	Timestamp time.Time              `json:"timestamp"`
 	Context   map[string]interface{} `json:"context,omitempty"`
 	// Discord-specific fields
-	ChannelID   string `json:"channel_id,omitempty"`
-	GuildID     string `json:"guild_id,omitempty"`
-	MessageID   string `json:"message_id,omitempty"`
-	Endpoint    string `json:"endpoint,omitempty"`
-	HTTPStatus  int    `json:"http_status,omitempty"`
-	RetryAfter  int    `json:"retry_after,omitempty"` // seconds
+	ChannelID  string `json:"channel_id,omitempty"`
+	GuildID    string `json:"guild_id,omitempty"`
+	MessageID  string `json:"message_id,omitempty"`
+	Endpoint   string `json:"endpoint,omitempty"`
+	HTTPStatus int    `json:"http_status,omitempty"`
+	RetryAfter int    `json:"retry_after,omitempty"` // seconds
 }
 
 // Error implements the error interface
