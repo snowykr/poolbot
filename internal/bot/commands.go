@@ -90,6 +90,7 @@ var (
 					Description: "시간 기반 모드에서 삭제할 메시지의 시간 범위 (시간 단위)",
 					Required:    false,
 					MinValue:    func() *float64 { v := 1.0; return &v }(),
+					MaxValue:    336, // 14 days - matches Discord bulk delete limit
 				},
 			},
 		},

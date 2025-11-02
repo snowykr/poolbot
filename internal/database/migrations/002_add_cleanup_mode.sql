@@ -23,10 +23,12 @@ CREATE TABLE IF NOT EXISTS channels_new (
     last_activity DATETIME,
     cleanup_mode TEXT NOT NULL DEFAULT 'batch' CHECK(cleanup_mode IN ('batch', 'full', 'time-based')),
     batch_size INTEGER NOT NULL DEFAULT 100 CHECK(batch_size > 0 AND batch_size <= 100),
-    time_window_hours INTEGER CHECK(time_window_hours IS NULL OR time_window_hours > 0),
+    time_window_hours INTEGER CHECK(time_window_hours IS NULL OR (time_window_hours > 0 AND time_window_hours <= 336)),
     created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
     updated_at DATETIME DEFAULT CURRENT_TIMESTAMP,
-    UNIQUE(guild_id, channel_id)
+    UNIQUE(guild_id, channel_id),
+    -- Ensure time-based mode has a valid time_window_hours value
+    CHECK((cleanup_mode != 'time-based') OR (time_window_hours IS NOT NULL AND time_window_hours > 0))
 );
 
 -- Copy data from old table to new table
