@@ -17,6 +17,15 @@ var (
 			Description: "채널의 메시지를 관리합니다.",
 			Options: []*discordgo.ApplicationCommandOption{
 				{
+					Type:        discordgo.ApplicationCommandOptionString,
+					Name:        "기능",
+					Description: "사용할 기능을 선택하세요.",
+					Required:    false,
+					Choices: []*discordgo.ApplicationCommandOptionChoice{
+						{Name: "삭제", Value: "삭제"},
+					},
+				},
+				{
 					Type:        discordgo.ApplicationCommandOptionChannel,
 					Name:        "채널",
 					Description: "대상 채널을 지정하세요.",
@@ -100,10 +109,12 @@ func (b *Bot) handlePoolBotCommand(s *discordgo.Session, i *discordgo.Interactio
 
 	data := i.ApplicationCommandData()
 	options := data.Options
-	var channelID, option, timeStr string
+	var channelID, option, timeStr, feature string
 
 	for _, opt := range options {
 		switch opt.Name {
+		case "기능":
+			feature = opt.StringValue()
 		case "채널":
 			channelID = opt.ChannelValue(s).ID
 		case "옵션":
@@ -116,6 +127,16 @@ func (b *Bot) handlePoolBotCommand(s *discordgo.Session, i *discordgo.Interactio
 	channel, err := s.Channel(channelID)
 	if err != nil {
 		b.followUpWithEmbed(s, i, "❌ 오류", "채널을 찾을 수 없습니다.", 0xED4245)
+		return
+	}
+
+	// 기능 기본값은 '삭제'
+	if feature == "" {
+		feature = "삭제"
+	}
+	// 현재는 '삭제' 기능만 지원
+	if feature != "삭제" {
+		b.followUpWithEmbed(s, i, "❌ 미지원 기능", fmt.Sprintf("현재 지원하지 않는 기능입니다: %s", feature), 0xED4245)
 		return
 	}
 
