@@ -5,7 +5,7 @@ CREATE TABLE IF NOT EXISTS channels (
     channel_id TEXT NOT NULL,
     enabled BOOLEAN NOT NULL DEFAULT 1,
     option TEXT NOT NULL DEFAULT 'periodic',
-    interval INTEGER NOT NULL DEFAULT 60,
+    interval INTEGER NOT NULL DEFAULT 3600,
     last_activity DATETIME,
     created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
     updated_at DATETIME DEFAULT CURRENT_TIMESTAMP,
