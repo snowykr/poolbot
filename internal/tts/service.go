@@ -18,10 +18,11 @@ import (
 	"sync"
 	"time"
 
-	"github.com/bwmarrin/discordgo"
-	"golang.org/x/time/rate"
 	"poolbot/internal/database"
 	"poolbot/internal/logger"
+
+	"github.com/bwmarrin/discordgo"
+	"golang.org/x/time/rate"
 )
 
 // Service manages TTS functionality for Discord guilds
@@ -164,7 +165,7 @@ func (s *Service) SynthesizeSpeech(guildID, userID, text string) error {
 	voiceID, err := s.getUserVoiceID(userID, guildID)
 	if err != nil {
 		logger.Warn("Failed to get user voice preference, using default: %v", err)
-		voiceID = VoiceIDMap["male1"]
+		voiceID = VoiceIDMap["male1"] // TODO: 음성 ID가 존재하지 않는 경우에 대한 예외처리 또는 사전 해결 필요
 	}
 
 	// Create ElevenLabs client
@@ -226,6 +227,7 @@ func (s *Service) waitForReady(vc *VoiceConnection, timeout time.Duration) error
 
 // checkRateLimit checks if user has exceeded rate limit
 // Rate limit: 3 messages per 10 seconds per user
+// TODO: find out some better ways to control rate limits
 func (s *Service) checkRateLimit(userID string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -245,7 +247,7 @@ func (s *Service) checkRateLimit(userID string) error {
 }
 
 // streamToDiscord streams Opus audio frames to Discord voice connection
-// ElevenLabs now provides Opus directly (as of March 2025), so no encoding needed!
+// ElevenLabs provides Opus directly.
 func (s *Service) streamToDiscord(vc *VoiceConnection, opusFrames [][]byte) error {
 	vc.mu.Lock()
 	defer vc.mu.Unlock()
@@ -328,7 +330,7 @@ func (s *Service) getUserVoiceID(userID, guildID string) (string, error) {
 
 	voiceID := VoiceIDMap["male1"] // default
 	if voice != nil {
-		if id, exists := VoiceIDMap[voice.Voice]; exists {
+		if id, exists := VoiceIDMap[voice.Voice]; exists { // TODO: 음성 ID가 존재하지 않는 경우에 대한 예외처리 또는 사전 해결 필요
 			voiceID = id
 		}
 	}

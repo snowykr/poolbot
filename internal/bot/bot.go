@@ -7,11 +7,12 @@ import (
 	"sync"
 	"time"
 
-	"github.com/bwmarrin/discordgo"
 	"poolbot/internal/config"
 	"poolbot/internal/database"
 	"poolbot/internal/logger"
 	"poolbot/internal/tts"
+
+	"github.com/bwmarrin/discordgo"
 )
 
 // Time conversion constants
@@ -199,6 +200,7 @@ func (b *Bot) onMessageCreate(s *discordgo.Session, m *discordgo.MessageCreate) 
 
 	if enabled && m.Content != "" {
 		// Validate message length
+		// TODO: The message length validation uses len(m.Content) which counts bytes, not characters. For Unicode text, this can be misleading.
 		if len(m.Content) > MaxTTSLength {
 			logger.Warn("TTS message from %s exceeds max length: %d > %d", m.Author.Username, len(m.Content), MaxTTSLength)
 			// Add warning reaction
@@ -211,6 +213,7 @@ func (b *Bot) onMessageCreate(s *discordgo.Session, m *discordgo.MessageCreate) 
 		logger.Info("TTS message from %s in channel %s: %s", m.Author.Username, channel.Name, m.Content)
 
 		// Process TTS in background
+		// TODO: Handle errors more
 		go func() {
 			if err := b.ttsService.SynthesizeSpeech(channel.GuildID, m.Author.ID, m.Content); err != nil {
 				logger.Error("Failed to synthesize speech: %v", err)

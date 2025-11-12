@@ -9,8 +9,9 @@ import (
 	"sync"
 	"sync/atomic"
 
-	"github.com/gorilla/websocket"
 	"poolbot/internal/logger"
+
+	"github.com/gorilla/websocket"
 )
 
 // ElevenLabs voice IDs mapping
@@ -78,6 +79,7 @@ func NewElevenLabsClient(apiKey, voiceID string) (*ElevenLabsClient, error) {
 }
 
 // Connect establishes websocket connection to ElevenLabs
+// TODO: check if there can be race condition here
 func (c *ElevenLabsClient) Connect() error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -86,9 +88,8 @@ func (c *ElevenLabsClient) Connect() error {
 		return fmt.Errorf("already connected")
 	}
 
-	// Request Opus format directly - Discord's native format!
+	// Request Opus format directly - Discord's native format
 	// opus_48000_64 = 48kHz Opus @ 64kbps (optimal for voice)
-	// Added in ElevenLabs API March 2025
 	url := fmt.Sprintf("wss://api.elevenlabs.io/v1/text-to-speech/%s/stream-input?model_id=eleven_multilingual_v2&output_format=opus_48000_64", c.voiceID)
 
 	header := make(map[string][]string)
