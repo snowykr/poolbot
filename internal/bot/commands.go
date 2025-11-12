@@ -8,6 +8,7 @@ import (
 
 	"github.com/bwmarrin/discordgo"
 	"poolbot/internal/logger"
+	"poolbot/internal/models"
 )
 
 var (
@@ -607,7 +608,7 @@ func formatDuration(d time.Duration) string {
 	return strings.Join(parts, " ")
 }
 
-// TTS 채널 설정 핸들러 (스텁)
+// TTS 채널 설정 핸들러
 func (b *Bot) handleTTSChannel(s *discordgo.Session, i *discordgo.InteractionCreate, options []*discordgo.ApplicationCommandInteractionDataOption) {
 	if err := b.respondInteractionDeferred(s, i); err != nil {
 		b.respondWithEmbed(s, i, "❌ 오류", "명령어 처리 중 오류가 발생했습니다.", 0xED4245, true)
@@ -627,12 +628,58 @@ func (b *Bot) handleTTSChannel(s *discordgo.Session, i *discordgo.InteractionCre
 		return
 	}
 
-	// TODO: TTS 채널 설정 기능 구현
-	description := fmt.Sprintf("**선택한 채널**: %s\n\n⚠️ TTS 기능은 현재 개발 중입니다.\n향후 이 채널에서 TTS가 활성화될 예정입니다.", channel.Mention())
-	b.followUpWithEmbed(s, i, "🔊 TTS 채널 설정 (준비 중)", description, 0xFEE75C)
+	// Check if it's a text channel
+	if channel.Type != discordgo.ChannelTypeGuildText {
+		b.followUpWithEmbed(s, i, "❌ 오류", "텍스트 채널만 TTS 채널로 설정할 수 있습니다.", 0xED4245)
+		return
+	}
+
+	guildID := i.GuildID
+
+	// Check if user is in a voice channel
+	voiceState, err := s.State.VoiceState(guildID, i.Member.User.ID)
+	if err != nil || voiceState == nil {
+		b.followUpWithEmbed(s, i, "❌ 오류", "음성 채널에 먼저 접속해주세요.", 0xED4245)
+		return
+	}
+
+	voiceChannelID := voiceState.ChannelID
+
+	// Join voice channel
+	if err := b.ttsService.JoinVoiceChannel(s, guildID, voiceChannelID); err != nil {
+		logger.Error("Failed to join voice channel: %v", err)
+		b.followUpWithEmbed(s, i, "❌ 오류", "음성 채널 접속에 실패했습니다.", 0xED4245)
+		return
+	}
+
+	// Enable TTS for the text channel
+	config := &models.TTSChannelConfig{
+		GuildID:   guildID,
+		ChannelID: channelID,
+		Enabled:   true,
+	}
+
+	if err := b.db.UpsertTTSChannel(config); err != nil {
+		logger.Error("Failed to save TTS channel config: %v", err)
+		b.followUpWithEmbed(s, i, "❌ 오류", "TTS 설정 저장에 실패했습니다.", 0xED4245)
+		return
+	}
+
+	voiceChannel, err := s.Channel(voiceChannelID)
+	if err != nil {
+		logger.Warn("Failed to get voice channel name: %v", err)
+	}
+
+	voiceChannelName := voiceChannelID
+	if voiceChannel != nil {
+		voiceChannelName = voiceChannel.Name
+	}
+
+	description := fmt.Sprintf("**텍스트 채널**: %s\n**음성 채널**: %s\n\n✅ 이제 이 텍스트 채널의 메시지가 음성으로 읽혀집니다!", channel.Mention(), voiceChannelName)
+	b.followUpWithEmbed(s, i, "🔊 TTS 활성화", description, 0x57F287)
 }
 
-// TTS 목소리 설정 핸들러 (스텁)
+// TTS 목소리 설정 핸들러
 func (b *Bot) handleTTSVoice(s *discordgo.Session, i *discordgo.InteractionCreate, options []*discordgo.ApplicationCommandInteractionDataOption) {
 	if err := b.respondInteractionDeferred(s, i); err != nil {
 		b.respondWithEmbed(s, i, "❌ 오류", "명령어 처리 중 오류가 발생했습니다.", 0xED4245, true)
@@ -650,16 +697,25 @@ func (b *Bot) handleTTSVoice(s *discordgo.Session, i *discordgo.InteractionCreat
 	voiceName := ""
 	switch voice {
 	case "male1":
-		voiceName = "남자1"
+		voiceName = "남자1 (Adam)"
 	case "male2":
-		voiceName = "남자2"
+		voiceName = "남자2 (Arnold)"
 	case "female1":
-		voiceName = "여자1"
+		voiceName = "여자1 (Bella)"
 	case "female2":
-		voiceName = "여자2"
+		voiceName = "여자2 (Rachel)"
 	}
 
-	// TODO: 사용자별 TTS 목소리 설정 기능 구현
-	description := fmt.Sprintf("**선택한 목소리**: %s\n\n⚠️ TTS 기능은 현재 개발 중입니다.\n향후 당신의 메시지는 이 목소리로 읽혀질 예정입니다.", voiceName)
-	b.followUpWithEmbed(s, i, "🎤 TTS 목소리 설정 (준비 중)", description, 0xFEE75C)
+	guildID := i.GuildID
+	userID := i.Member.User.ID
+
+	// Save user's voice preference
+	if err := b.db.UpsertUserVoice(userID, guildID, voice); err != nil {
+		logger.Error("Failed to save user voice preference: %v", err)
+		b.followUpWithEmbed(s, i, "❌ 오류", "음성 설정 저장에 실패했습니다.", 0xED4245)
+		return
+	}
+
+	description := fmt.Sprintf("**선택한 목소리**: %s\n\n✅ 이제 당신의 메시지는 이 목소리로 읽혀집니다!", voiceName)
+	b.followUpWithEmbed(s, i, "🎤 TTS 목소리 설정", description, 0x57F287)
 }

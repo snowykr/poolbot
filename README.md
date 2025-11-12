@@ -10,10 +10,12 @@ PoolBot은 디스코드 채널에서 오래된 메시지를 자동으로 정리�
 - **다양한 시간 단위 지원**: 초, 분, 시간, 일 단위로 설정 가능
 - **채널별 개별 설정**: 각 채널마다 다른 설정으로 운영 가능
 
-### TTS (Text-to-Speech) 기능 ⚠️ 개발 중
+### TTS (Text-to-Speech) 기능
 - **TTS 채널 설정**: 특정 채널에서 TTS 기능 활성화 (관리자 전용)
+- **음성 채널 자동 연결**: TTS 채널 설정 시 자동으로 음성 채널에 참여
 - **개인별 목소리 설정**: 사용자마다 자신의 목소리 선택 가능 (남자1/남자2/여자1/여자2)
-- 향후 TTS 엔진 통합 예정
+- **실시간 음성 변환**: ElevenLabs API를 통한 고품질 TTS 엔진 통합
+- **Websocket 스트리밍**: 낮은 지연시간의 실시간 음성 스트리밍
 
 ## 설치 및 실행 방법
 
@@ -65,7 +67,15 @@ DATABASE_SSLMODE=disable
 # Application Configuration
 LOG_LEVEL=info
 TZ=Asia/Seoul
+
+# ElevenLabs TTS Configuration
+ELEVENLABS_API_KEY=your_elevenlabs_api_key_here
 ```
+
+**ElevenLabs API Key 발급 방법:**
+1. [ElevenLabs](https://elevenlabs.io/)에 가입합니다.
+2. Dashboard에서 API Key를 생성합니다.
+3. 생성된 API Key를 `.env` 파일의 `ELEVENLABS_API_KEY`에 입력합니다.
 
 **참고:**
 - poolbot과 poolbot_postgresql 컨테이너는 격리된 Docker 네트워크에서만 통신하므로, 같은 비밀번호를 두 컨테이너 모두에 설정하면 됩니다.
@@ -265,13 +275,13 @@ docker-compose up -d
 /풀봇 삭제 채널:#general 옵션:주기적 삭제 시간:끄기
 ```
 
-### 🔊 TTS 명령어 ⚠️ 개발 중
+### 🔊 TTS 명령어
 
 **TTS 채널 설정 (관리자 전용):**
 ```
 /풀봇 tts 채널 채널:[채널 선택]
 ```
-특정 채널에서 TTS 기능을 활성화합니다.
+특정 텍스트 채널에서 TTS 기능을 활성화합니다. 이 명령어를 실행할 때는 반드시 **음성 채널에 먼저 접속**해 있어야 합니다. 봇이 자동으로 당신이 있는 음성 채널에 참여합니다.
 
 **TTS 목소리 설정 (모든 사용자):**
 ```
@@ -281,19 +291,28 @@ docker-compose up -d
 
 **사용 예시:**
 ```
-/풀봇 tts 채널 채널:#voice-chat
-/풀봇 tts 목소리 선택:남자1
-/풀봇 tts 목소리 선택:여자2
+1. 먼저 음성 채널에 접속합니다
+2. /풀봇 tts 채널 채널:#general
+3. /풀봇 tts 목소리 선택:남자1
+4. #general 채널에 메시지를 입력하면 음성으로 읽힙니다
 ```
 
-> **참고**: TTS 기능은 현재 개발 중이며, 명령어는 작동하지만 실제 음성 재생 기능은 향후 업데이트에서 추가될 예정입니다.
+**목소리 옵션:**
+- **남자1 (Adam)**: ElevenLabs의 Adam 목소리
+- **남자2 (Arnold)**: ElevenLabs의 Arnold 목소리
+- **여자1 (Bella)**: ElevenLabs의 Bella 목소리
+- **여자2 (Rachel)**: ElevenLabs의 Rachel 목소리
+
+> **참고**: TTS 기능을 사용하려면 `.env` 파일에 유효한 `ELEVENLABS_API_KEY`가 설정되어 있어야 합니다.
 
 
 ## 기술 스택
 
-- **언어**: Go 1.25.3+ (Pure Go, CGO 불필요)
+- **언어**: Go 1.24+ (Pure Go, CGO 불필요)
 - **Discord 라이브러리**: discordgo v0.29.0
 - **데이터베이스**: PostgreSQL 16 (pgx/v5 드라이버)
+- **TTS 엔진**: ElevenLabs API (Websocket 스트리밍)
+- **Websocket**: gorilla/websocket v1.5.3
 - **로깅**: logrus v1.9.3 + lumberjack (자동 로그 로테이션)
 - **환경변수**: godotenv v1.5.1
 - **컨테이너**: Docker & Docker Compose (Multi-stage build)
@@ -459,6 +478,9 @@ poolbot/
 │   │   ├── commands.go         # 슬래시 커맨드 핸들러
 │   │   ├── cleanup.go          # 메시지 정리 작업
 │   │   └── constants.go        # 상수 정의
+│   ├── tts/
+│   │   ├── elevenlabs.go       # ElevenLabs Websocket 클라이언트
+│   │   └── service.go          # TTS 서비스 관리
 │   ├── config/
 │   │   └── config.go           # 환경 변수 로딩
 │   ├── database/

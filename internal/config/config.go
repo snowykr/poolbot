@@ -20,6 +20,7 @@ type Config struct {
 	DatabaseSSLMode  string
 	LogLevel         string
 	Timezone         string
+	ElevenLabsAPIKey string
 }
 
 // DatabaseDSN returns the PostgreSQL connection string.
@@ -109,6 +110,8 @@ func Load() (*Config, error) {
 		timezone = "Asia/Seoul"
 	}
 
+	elevenLabsAPIKey := os.Getenv("ELEVENLABS_API_KEY")
+
 	return &Config{
 		DiscordToken:     token,
 		DatabaseHost:     dbHost,
@@ -119,5 +122,6 @@ func Load() (*Config, error) {
 		DatabaseSSLMode:  dbSSLMode,
 		LogLevel:         logLevel,
 		Timezone:         timezone,
+		ElevenLabsAPIKey: elevenLabsAPIKey,
 	}, nil
 }

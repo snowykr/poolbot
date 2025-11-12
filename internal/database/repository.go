@@ -171,3 +171,105 @@ func (d *Database) GetAllEnabledChannels() ([]*models.Channel, error) {
 
 	return channels, nil
 }
+
+// GetTTSChannel gets TTS channel configuration
+func (d *Database) GetTTSChannel(guildID, channelID string) (*models.TTSChannel, error) {
+	query := `
+		SELECT id, guild_id, channel_id, enabled, created_at, updated_at
+		FROM tts_channels
+		WHERE guild_id = $1 AND channel_id = $2
+	`
+
+	var ch models.TTSChannel
+
+	err := d.db.QueryRow(query, guildID, channelID).Scan(
+		&ch.ID,
+		&ch.GuildID,
+		&ch.ChannelID,
+		&ch.Enabled,
+		&ch.CreatedAt,
+		&ch.UpdatedAt,
+	)
+
+	if err == sql.ErrNoRows {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("failed to get TTS channel: %w", err)
+	}
+
+	return &ch, nil
+}
+
+// UpsertTTSChannel inserts or updates TTS channel configuration
+func (d *Database) UpsertTTSChannel(config *models.TTSChannelConfig) error {
+	query := `
+		INSERT INTO tts_channels (guild_id, channel_id, enabled)
+		VALUES ($1, $2, $3)
+		ON CONFLICT(guild_id, channel_id)
+		DO UPDATE SET
+			enabled = excluded.enabled,
+			updated_at = CURRENT_TIMESTAMP
+	`
+
+	_, err := d.db.Exec(query,
+		config.GuildID,
+		config.ChannelID,
+		config.Enabled,
+	)
+
+	if err != nil {
+		return fmt.Errorf("failed to upsert TTS channel: %w", err)
+	}
+
+	return nil
+}
+
+// GetUserVoice gets user's voice preference
+func (d *Database) GetUserVoice(userID, guildID string) (*models.TTSUserVoice, error) {
+	query := `
+		SELECT id, user_id, guild_id, voice, created_at, updated_at
+		FROM tts_user_voices
+		WHERE user_id = $1 AND guild_id = $2
+	`
+
+	var voice models.TTSUserVoice
+
+	err := d.db.QueryRow(query, userID, guildID).Scan(
+		&voice.ID,
+		&voice.UserID,
+		&voice.GuildID,
+		&voice.Voice,
+		&voice.CreatedAt,
+		&voice.UpdatedAt,
+	)
+
+	if err == sql.ErrNoRows {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("failed to get user voice: %w", err)
+	}
+
+	return &voice, nil
+}
+
+// UpsertUserVoice inserts or updates user's voice preference
+func (d *Database) UpsertUserVoice(userID, guildID, voice string) error {
+	query := `
+		INSERT INTO tts_user_voices (user_id, guild_id, voice)
+		VALUES ($1, $2, $3)
+		ON CONFLICT(user_id, guild_id)
+		DO UPDATE SET
+			voice = excluded.voice,
+			updated_at = CURRENT_TIMESTAMP
+	`
+
+	_, err := d.db.Exec(query, userID, guildID, voice)
+
+	if err != nil {
+		return fmt.Errorf("failed to upsert user voice: %w", err)
+	}
+
+	return nil
+}

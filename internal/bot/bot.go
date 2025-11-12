@@ -11,6 +11,7 @@ import (
 	"poolbot/internal/config"
 	"poolbot/internal/database"
 	"poolbot/internal/logger"
+	"poolbot/internal/tts"
 )
 
 // Time conversion constants
@@ -29,6 +30,7 @@ type Bot struct {
 	cleanupTasks    map[string]*CleanupTask
 	cleanupTasksMux sync.RWMutex
 	timezone        *time.Location
+	ttsService      *tts.Service
 }
 
 // CleanupTask represents a scheduled cleanup task for a Discord channel.
@@ -46,7 +48,7 @@ func New(cfg *config.Config, db *database.Database) (*Bot, error) {
 		return nil, fmt.Errorf("failed to create Discord session: %w", err)
 	}
 
-	session.Identify.Intents = discordgo.IntentsGuilds | discordgo.IntentsGuildMessages
+	session.Identify.Intents = discordgo.IntentsGuilds | discordgo.IntentsGuildMessages | discordgo.IntentsGuildVoiceStates
 
 	tz, err := time.LoadLocation(cfg.Timezone)
 	if err != nil {
@@ -54,12 +56,16 @@ func New(cfg *config.Config, db *database.Database) (*Bot, error) {
 		tz = time.UTC
 	}
 
+	// Initialize TTS service
+	ttsService := tts.NewService(cfg.ElevenLabsAPIKey, db)
+
 	bot := &Bot{
 		config:       cfg,
 		db:           db,
 		session:      session,
 		cleanupTasks: make(map[string]*CleanupTask),
 		timezone:     tz,
+		ttsService:   ttsService,
 	}
 
 	session.AddHandler(bot.onReady)
@@ -94,6 +100,11 @@ func (b *Bot) Stop() {
 		if task.cancel != nil {
 			task.cancel()
 		}
+	}
+
+	// Close TTS service
+	if b.ttsService != nil {
+		b.ttsService.Close()
 	}
 
 	if b.session != nil {
@@ -159,6 +170,7 @@ func (b *Bot) onMessageCreate(s *discordgo.Session, m *discordgo.MessageCreate) 
 		return
 	}
 
+	// Handle cleanup tasks
 	config, err := b.db.GetChannelConfig(channel.GuildID, m.ChannelID)
 	if err != nil {
 		logger.Error("Failed to get channel config: %v", err)
@@ -171,6 +183,22 @@ func (b *Bot) onMessageCreate(s *discordgo.Session, m *discordgo.MessageCreate) 
 		if err := b.updateLastActivity(channel.GuildID, m.ChannelID, &now); err != nil {
 			logger.Error("Failed to update last activity: %v", err)
 		}
+	}
+
+	// Handle TTS
+	enabled, err := b.ttsService.IsChannelEnabled(channel.GuildID, m.ChannelID)
+	if err != nil {
+		logger.Error("Failed to check TTS channel status: %v", err)
+		return
+	}
+
+	if enabled && m.Content != "" {
+		logger.Info("TTS message from %s in channel %s: %s", m.Author.Username, channel.Name, m.Content)
+		go func() {
+			if err := b.ttsService.SynthesizeSpeech(channel.GuildID, m.Author.ID, m.Content); err != nil {
+				logger.Error("Failed to synthesize speech: %v", err)
+			}
+		}()
 	}
 }
 
