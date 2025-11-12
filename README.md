@@ -308,7 +308,7 @@ docker-compose up -d
 
 ## 기술 스택
 
-- **언어**: Go 1.24+ (Pure Go, CGO 불필요)
+- **언어**: Go 1.25.3+ (Pure Go, CGO 불필요)
 - **Discord 라이브러리**: discordgo v0.29.0
 - **데이터베이스**: PostgreSQL 16 (pgx/v5 드라이버)
 - **TTS 엔진**: ElevenLabs API (Websocket 스트리밍)
