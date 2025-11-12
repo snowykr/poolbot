@@ -22,6 +22,11 @@ const (
 	HoursPerDay      = 24
 )
 
+// TTS constants
+const (
+	MaxTTSLength = 500 // Maximum characters for TTS messages
+)
+
 // Bot represents a Discord bot instance that manages channel message cleanup tasks.
 type Bot struct {
 	config          *config.Config
@@ -193,6 +198,16 @@ func (b *Bot) onMessageCreate(s *discordgo.Session, m *discordgo.MessageCreate) 
 	}
 
 	if enabled && m.Content != "" {
+		// Validate message length
+		if len(m.Content) > MaxTTSLength {
+			logger.Warn("TTS message from %s exceeds max length: %d > %d", m.Author.Username, len(m.Content), MaxTTSLength)
+			// Add warning reaction
+			if err := s.MessageReactionAdd(m.ChannelID, m.ID, "⚠️"); err != nil {
+				logger.Warn("Failed to add warning reaction: %v", err)
+			}
+			return
+		}
+
 		logger.Info("TTS message from %s in channel %s: %s", m.Author.Username, channel.Name, m.Content)
 
 		// Process TTS in background
@@ -200,9 +215,17 @@ func (b *Bot) onMessageCreate(s *discordgo.Session, m *discordgo.MessageCreate) 
 			if err := b.ttsService.SynthesizeSpeech(channel.GuildID, m.Author.ID, m.Content); err != nil {
 				logger.Error("Failed to synthesize speech: %v", err)
 
-				// Add reaction to indicate failure
-				if err := s.MessageReactionAdd(m.ChannelID, m.ID, "❌"); err != nil {
-					logger.Warn("Failed to add error reaction: %v", err)
+				// Check if it's a rate limit error
+				if strings.Contains(err.Error(), "rate limit") {
+					// Add rate limit reaction
+					if err := s.MessageReactionAdd(m.ChannelID, m.ID, "⏱️"); err != nil {
+						logger.Warn("Failed to add rate limit reaction: %v", err)
+					}
+				} else {
+					// Add general error reaction
+					if err := s.MessageReactionAdd(m.ChannelID, m.ID, "❌"); err != nil {
+						logger.Warn("Failed to add error reaction: %v", err)
+					}
 				}
 			} else {
 				// Add reaction to indicate success

@@ -3,8 +3,10 @@ package tts
 import (
 	"fmt"
 	"sync"
+	"time"
 
 	"github.com/bwmarrin/discordgo"
+	"golang.org/x/time/rate"
 	"poolbot/internal/database"
 	"poolbot/internal/logger"
 )
@@ -14,7 +16,15 @@ type Service struct {
 	apiKey           string
 	db               *database.Database
 	voiceConnections map[string]*VoiceConnection // guildID -> VoiceConnection
+	rateLimiters     map[string]*rate.Limiter    // userID -> rate limiter
+	voiceCache       map[string]cacheEntry       // userID:guildID -> voiceID cache
 	mu               sync.RWMutex
+}
+
+// cacheEntry represents a cached voice preference with expiry
+type cacheEntry struct {
+	voiceID   string
+	expiresAt time.Time
 }
 
 // VoiceConnection represents an active voice connection in a guild
@@ -42,6 +52,8 @@ func NewService(apiKey string, db *database.Database) *Service {
 		apiKey:           apiKey,
 		db:               db,
 		voiceConnections: make(map[string]*VoiceConnection),
+		rateLimiters:     make(map[string]*rate.Limiter),
+		voiceCache:       make(map[string]cacheEntry),
 	}
 }
 
@@ -114,13 +126,23 @@ func (s *Service) SynthesizeSpeech(guildID, userID, text string) error {
 		return fmt.Errorf("ElevenLabs API key is not configured")
 	}
 
+	// Check rate limit
+	if err := s.checkRateLimit(userID); err != nil {
+		return fmt.Errorf("rate limit exceeded: %w", err)
+	}
+
 	// Get voice connection
 	vc, exists := s.GetVoiceConnection(guildID)
 	if !exists {
 		return fmt.Errorf("not connected to any voice channel in guild %s", guildID)
 	}
 
-	// Get user's voice preference
+	// Wait for voice connection to be ready
+	if err := s.waitForReady(vc, 5*time.Second); err != nil {
+		return fmt.Errorf("voice connection not ready: %w", err)
+	}
+
+	// Get user's voice preference (with caching)
 	voiceID, err := s.getUserVoiceID(userID, guildID)
 	if err != nil {
 		logger.Warn("Failed to get user voice preference, using default: %v", err)
@@ -169,6 +191,41 @@ func (s *Service) SynthesizeSpeech(guildID, userID, text string) error {
 	return nil
 }
 
+// waitForReady waits for voice connection to be ready with timeout
+func (s *Service) waitForReady(vc *VoiceConnection, timeout time.Duration) error {
+	deadline := time.Now().Add(timeout)
+
+	for time.Now().Before(deadline) {
+		if vc.VoiceConn != nil && vc.VoiceConn.Ready {
+			logger.Debug("Voice connection ready")
+			return nil
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+
+	return fmt.Errorf("voice connection ready timeout after %v", timeout)
+}
+
+// checkRateLimit checks if user has exceeded rate limit
+// Rate limit: 3 messages per 10 seconds per user
+func (s *Service) checkRateLimit(userID string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	limiter, exists := s.rateLimiters[userID]
+	if !exists {
+		// Create new rate limiter: 3 messages per 10 seconds (burst of 3)
+		limiter = rate.NewLimiter(rate.Every(10*time.Second/3), 3)
+		s.rateLimiters[userID] = limiter
+	}
+
+	if !limiter.Allow() {
+		return fmt.Errorf("user %s exceeded rate limit (3 messages per 10 seconds)", userID)
+	}
+
+	return nil
+}
+
 // streamToDiscord streams Opus audio frames to Discord voice connection
 // ElevenLabs now provides Opus directly (as of March 2025), so no encoding needed!
 func (s *Service) streamToDiscord(vc *VoiceConnection, opusFrames [][]byte) error {
@@ -180,10 +237,8 @@ func (s *Service) streamToDiscord(vc *VoiceConnection, opusFrames [][]byte) erro
 		return fmt.Errorf("voice connection is nil")
 	}
 
-	// Check if voice connection is ready
+	// Double-check ready state (should already be ready from waitForReady)
 	if !vc.VoiceConn.Ready {
-		logger.Warn("Voice connection not ready, waiting...")
-		// TODO: Wait for ready signal with timeout
 		return fmt.Errorf("voice connection not ready")
 	}
 
@@ -193,23 +248,33 @@ func (s *Service) streamToDiscord(vc *VoiceConnection, opusFrames [][]byte) erro
 
 	logger.Info("Streaming %d Opus frames to Discord (48kHz, 64kbps)", len(opusFrames))
 
-	// Send Opus frames to Discord
-	// ElevenLabs provides frames in the correct format for Discord (Opus @ 48kHz)
+	// Send Opus frames to Discord at proper rate
+	// Opus frames are typically 20ms each
+	frameDuration := 20 * time.Millisecond
+	ticker := time.NewTicker(frameDuration)
+	defer ticker.Stop()
+
 	sentFrames := 0
 	droppedFrames := 0
 
-	for _, frame := range opusFrames {
+	for i, frame := range opusFrames {
 		if len(frame) == 0 {
 			continue
 		}
 
+		// Wait for next frame time (rate limiting)
+		if i > 0 {
+			<-ticker.C
+		}
+
+		// Blocking send with timeout
 		select {
 		case vc.VoiceConn.OpusSend <- frame:
 			sentFrames++
-		default:
-			// OpusSend channel is full - drop frame
+		case <-time.After(100 * time.Millisecond):
+			// Frame send timeout - skip frame
 			droppedFrames++
-			logger.Warn("OpusSend channel full, dropping frame %d", droppedFrames)
+			logger.Warn("Frame send timeout, dropping frame %d", i)
 		}
 	}
 
@@ -222,23 +287,43 @@ func (s *Service) streamToDiscord(vc *VoiceConnection, opusFrames [][]byte) erro
 	return nil
 }
 
-// getUserVoiceID gets the user's preferred voice ID
+// getUserVoiceID gets the user's preferred voice ID (with caching)
 func (s *Service) getUserVoiceID(userID, guildID string) (string, error) {
+	cacheKey := userID + ":" + guildID
+
+	// Check cache first
+	s.mu.RLock()
+	entry, exists := s.voiceCache[cacheKey]
+	s.mu.RUnlock()
+
+	if exists && time.Now().Before(entry.expiresAt) {
+		// Cache hit
+		logger.Debug("Voice preference cache hit for user %s", userID)
+		return entry.voiceID, nil
+	}
+
+	// Cache miss or expired - query database
 	voice, err := s.db.GetUserVoice(userID, guildID)
 	if err != nil {
 		return "", err
 	}
 
-	if voice == nil {
-		// Return default voice
-		return VoiceIDMap["male1"], nil
+	voiceID := VoiceIDMap["male1"] // default
+	if voice != nil {
+		if id, exists := VoiceIDMap[voice.Voice]; exists {
+			voiceID = id
+		}
 	}
 
-	voiceID, exists := VoiceIDMap[voice.Voice]
-	if !exists {
-		return VoiceIDMap["male1"], nil
+	// Update cache (5 minute TTL)
+	s.mu.Lock()
+	s.voiceCache[cacheKey] = cacheEntry{
+		voiceID:   voiceID,
+		expiresAt: time.Now().Add(5 * time.Minute),
 	}
+	s.mu.Unlock()
 
+	logger.Debug("Voice preference cached for user %s: %s", userID, voiceID)
 	return voiceID, nil
 }
 

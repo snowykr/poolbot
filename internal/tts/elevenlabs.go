@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"sync"
+	"sync/atomic"
 
 	"github.com/gorilla/websocket"
 	"poolbot/internal/logger"
@@ -24,8 +25,8 @@ var VoiceIDMap = map[string]string{
 type ElevenLabsClient struct {
 	apiKey  string
 	voiceID string
-	conn    *websocket.Conn
-	mu      sync.Mutex
+	conn    atomic.Value // stores *websocket.Conn
+	mu      sync.Mutex   // protects writes only
 	ctx     context.Context
 	cancel  context.CancelFunc
 }
@@ -78,7 +79,7 @@ func (c *ElevenLabsClient) Connect() error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
-	if c.conn != nil {
+	if c.getConn() != nil {
 		return fmt.Errorf("already connected")
 	}
 
@@ -96,7 +97,7 @@ func (c *ElevenLabsClient) Connect() error {
 		return fmt.Errorf("failed to connect to ElevenLabs: %w", err)
 	}
 
-	c.conn = conn
+	c.conn.Store(conn)
 	logger.Info("Connected to ElevenLabs TTS websocket (Opus 48kHz @ 64kbps)")
 
 	// Send initial configuration
@@ -111,12 +112,20 @@ func (c *ElevenLabsClient) Connect() error {
 		},
 	}
 
-	if err := c.conn.WriteJSON(config); err != nil {
-		c.conn.Close()
-		c.conn = nil
+	if err := conn.WriteJSON(config); err != nil {
+		conn.Close()
+		c.conn.Store((*websocket.Conn)(nil))
 		return fmt.Errorf("failed to send initial config: %w", err)
 	}
 
+	return nil
+}
+
+// getConn safely gets the connection (race-safe)
+func (c *ElevenLabsClient) getConn() *websocket.Conn {
+	if conn := c.conn.Load(); conn != nil {
+		return conn.(*websocket.Conn)
+	}
 	return nil
 }
 
@@ -125,7 +134,8 @@ func (c *ElevenLabsClient) SendText(text string) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
-	if c.conn == nil {
+	conn := c.getConn()
+	if conn == nil {
 		return fmt.Errorf("not connected")
 	}
 
@@ -134,7 +144,7 @@ func (c *ElevenLabsClient) SendText(text string) error {
 		"try_trigger_generation": true,
 	}
 
-	if err := c.conn.WriteJSON(req); err != nil {
+	if err := conn.WriteJSON(req); err != nil {
 		return fmt.Errorf("failed to send text: %w", err)
 	}
 
@@ -147,7 +157,8 @@ func (c *ElevenLabsClient) SendEOS() error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
-	if c.conn == nil {
+	conn := c.getConn()
+	if conn == nil {
 		return fmt.Errorf("not connected")
 	}
 
@@ -155,7 +166,7 @@ func (c *ElevenLabsClient) SendEOS() error {
 		"text": "",
 	}
 
-	if err := c.conn.WriteJSON(eos); err != nil {
+	if err := conn.WriteJSON(eos); err != nil {
 		return fmt.Errorf("failed to send EOS: %w", err)
 	}
 
@@ -165,14 +176,15 @@ func (c *ElevenLabsClient) SendEOS() error {
 
 // ReadAudio reads audio data from the websocket
 // Returns audio bytes, isFinal flag, and error
-// NOTE: This method is NOT thread-safe. Call from a single goroutine only.
+// NOTE: This method is thread-safe. Call from a single goroutine only (gorilla/websocket requirement).
 func (c *ElevenLabsClient) ReadAudio() ([]byte, bool, error) {
-	// Don't lock here - gorilla/websocket requires single reader goroutine
-	if c.conn == nil {
+	// Use atomic load - safe from race condition with Close()
+	conn := c.getConn()
+	if conn == nil {
 		return nil, false, fmt.Errorf("not connected")
 	}
 
-	_, message, err := c.conn.ReadMessage()
+	_, message, err := conn.ReadMessage()
 	if err != nil {
 		if websocket.IsUnexpectedCloseError(err, websocket.CloseGoingAway, websocket.CloseAbnormalClosure) {
 			logger.Error("Websocket error: %v", err)
@@ -245,9 +257,10 @@ func (c *ElevenLabsClient) Close() error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
-	if c.conn != nil {
-		err := c.conn.Close()
-		c.conn = nil
+	conn := c.getConn()
+	if conn != nil {
+		err := conn.Close()
+		c.conn.Store((*websocket.Conn)(nil))
 		logger.Info("Closed ElevenLabs websocket connection")
 		return err
 	}
