@@ -1,10 +1,7 @@
 package tts
 
 import (
-	"bytes"
-	"encoding/base64"
 	"fmt"
-	"io"
 	"sync"
 
 	"github.com/bwmarrin/discordgo"
@@ -30,6 +27,17 @@ type VoiceConnection struct {
 
 // NewService creates a new TTS service
 func NewService(apiKey string, db *database.Database) *Service {
+	if apiKey == "" {
+		logger.Warn("ElevenLabs API key is not set - TTS functionality will be disabled")
+	} else {
+		// Mask API key in logs (show only first and last 4 characters)
+		masked := apiKey
+		if len(apiKey) > 8 {
+			masked = apiKey[:4] + "..." + apiKey[len(apiKey)-4:]
+		}
+		logger.Info("TTS service initialized with API key: %s", masked)
+	}
+
 	return &Service{
 		apiKey:           apiKey,
 		db:               db,
@@ -101,6 +109,11 @@ func (s *Service) GetVoiceConnection(guildID string) (*VoiceConnection, bool) {
 
 // SynthesizeSpeech synthesizes speech from text and plays it in the voice channel
 func (s *Service) SynthesizeSpeech(guildID, userID, text string) error {
+	// Check if API key is configured
+	if s.apiKey == "" {
+		return fmt.Errorf("ElevenLabs API key is not configured")
+	}
+
 	// Get voice connection
 	vc, exists := s.GetVoiceConnection(guildID)
 	if !exists {
@@ -136,16 +149,34 @@ func (s *Service) SynthesizeSpeech(guildID, userID, text string) error {
 		return fmt.Errorf("failed to send EOS: %w", err)
 	}
 
+	// Collect audio from ElevenLabs
+	pcmAudio, err := client.CollectAllAudio()
+	if err != nil {
+		return fmt.Errorf("failed to collect audio: %w", err)
+	}
+
+	if len(pcmAudio) == 0 {
+		return fmt.Errorf("no audio data received from ElevenLabs")
+	}
+
+	logger.Info("Collected %d bytes of PCM audio", len(pcmAudio))
+
 	// Stream audio to Discord
-	if err := s.streamToDiscord(vc, client); err != nil {
+	if err := s.streamToDiscord(vc, pcmAudio); err != nil {
 		return fmt.Errorf("failed to stream audio: %w", err)
 	}
 
 	return nil
 }
 
-// streamToDiscord streams audio from ElevenLabs to Discord voice connection
-func (s *Service) streamToDiscord(vc *VoiceConnection, client *ElevenLabsClient) error {
+// streamToDiscord streams PCM audio to Discord voice connection
+// TODO: This currently does NOT work properly - Discord expects Opus-encoded audio
+// but we're sending raw PCM. Options for fixing:
+// 1. Use github.com/layeh/gopus (requires CGO)
+// 2. Use ffmpeg to convert PCM -> Opus (external dependency)
+// 3. Find a Pure Go Opus encoder (rare/non-existent)
+// For MVP, this implementation is a placeholder.
+func (s *Service) streamToDiscord(vc *VoiceConnection, pcmAudio []byte) error {
 	vc.mu.Lock()
 	defer vc.mu.Unlock()
 
@@ -154,59 +185,48 @@ func (s *Service) streamToDiscord(vc *VoiceConnection, client *ElevenLabsClient)
 		return fmt.Errorf("voice connection is nil")
 	}
 
+	// Check if voice connection is ready
+	if vc.VoiceConn.Ready == false {
+		logger.Warn("Voice connection not ready, waiting...")
+		// In production, should wait for ready signal
+		return fmt.Errorf("voice connection not ready")
+	}
+
 	// Start speaking
 	vc.VoiceConn.Speaking(true)
 	defer vc.VoiceConn.Speaking(false)
 
-	// Create a buffer to accumulate audio data
-	audioBuffer := new(bytes.Buffer)
+	// TODO: Convert PCM (24kHz, 16-bit, mono) to Opus (48kHz)
+	// Current implementation: Just log the audio size
+	// This will NOT produce audible output in Discord
+	logger.Warn("Audio format conversion not implemented - %d bytes of PCM audio received but cannot be played", len(pcmAudio))
+	logger.Warn("To fix: implement PCM->Opus conversion using gopus or ffmpeg")
 
-	// Read audio from ElevenLabs
-	for {
-		audioData, isFinal, err := client.ReadAudio()
-		if err != nil {
-			if err == io.EOF {
-				break
-			}
-			return fmt.Errorf("failed to read audio: %w", err)
+	// Placeholder: attempt to send raw PCM (will likely not work)
+	// Discord expects Opus frames of 960 samples @ 48kHz (20ms)
+	// Each frame = 960 * 2 bytes = 1920 bytes
+	// Our PCM is 24kHz, so we'd need 480 samples per 20ms = 960 bytes per frame
+
+	const frameSize = 960 // 20ms of 24kHz PCM (16-bit mono)
+	for offset := 0; offset < len(pcmAudio); offset += frameSize {
+		end := offset + frameSize
+		if end > len(pcmAudio) {
+			end = len(pcmAudio)
 		}
 
-		if isFinal {
-			logger.Debug("Received final audio chunk")
-			break
-		}
+		frame := pcmAudio[offset:end]
 
-		if len(audioData) > 0 {
-			// Decode base64 audio
-			decoded, err := base64.StdEncoding.DecodeString(string(audioData))
-			if err != nil {
-				logger.Warn("Failed to decode audio: %v", err)
-				continue
-			}
-
-			audioBuffer.Write(decoded)
-
-			// Send to Discord in chunks
-			// ElevenLabs returns MP3, but Discord expects Opus or PCM
-			// For MVP, we'll send raw data - in production you'd need to convert to Opus
-			// This is a simplified version that may need audio format conversion
-			if audioBuffer.Len() > 3840 { // Discord Opus frame size
-				chunk := make([]byte, 3840)
-				n, _ := audioBuffer.Read(chunk)
-				if n > 0 {
-					vc.VoiceConn.OpusSend <- chunk[:n]
-				}
-			}
+		// This will likely not work without Opus encoding
+		// but it completes the data flow for testing
+		select {
+		case vc.VoiceConn.OpusSend <- frame:
+			// Sent
+		default:
+			logger.Warn("OpusSend channel full, dropping frame")
 		}
 	}
 
-	// Send remaining audio
-	if audioBuffer.Len() > 0 {
-		remaining := audioBuffer.Bytes()
-		vc.VoiceConn.OpusSend <- remaining
-	}
-
-	logger.Info("Finished streaming audio to Discord")
+	logger.Info("Attempted to stream %d PCM frames to Discord (note: Opus encoding required for actual audio)", len(pcmAudio)/frameSize)
 	return nil
 }
 

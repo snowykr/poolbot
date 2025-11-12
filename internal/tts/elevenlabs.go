@@ -1,8 +1,8 @@
 package tts
 
 import (
-	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -32,8 +32,8 @@ type ElevenLabsClient struct {
 
 // ElevenLabsRequest represents the text input message format
 type ElevenLabsRequest struct {
-	Text           string `json:"text"`
-	VoiceSettings  *VoiceSettings `json:"voice_settings,omitempty"`
+	Text             string            `json:"text"`
+	VoiceSettings    *VoiceSettings    `json:"voice_settings,omitempty"`
 	GenerationConfig *GenerationConfig `json:"generation_config,omitempty"`
 }
 
@@ -50,8 +50,8 @@ type GenerationConfig struct {
 
 // ElevenLabsResponse represents the response format
 type ElevenLabsResponse struct {
-	Audio          string `json:"audio,omitempty"`
-	IsFinal        bool   `json:"isFinal,omitempty"`
+	Audio               string    `json:"audio,omitempty"`
+	IsFinal             bool      `json:"isFinal,omitempty"`
 	NormalizedAlignment *struct{} `json:"normalizedAlignment,omitempty"`
 }
 
@@ -82,7 +82,9 @@ func (c *ElevenLabsClient) Connect() error {
 		return fmt.Errorf("already connected")
 	}
 
-	url := fmt.Sprintf("wss://api.elevenlabs.io/v1/text-to-speech/%s/stream-input?model_id=eleven_multilingual_v2", c.voiceID)
+	// Request PCM format for easier processing
+	// pcm_24000 = 24kHz 16-bit PCM (mono)
+	url := fmt.Sprintf("wss://api.elevenlabs.io/v1/text-to-speech/%s/stream-input?model_id=eleven_multilingual_v2&output_format=pcm_24000", c.voiceID)
 
 	header := make(map[string][]string)
 	header["xi-api-key"] = []string{c.apiKey}
@@ -94,7 +96,7 @@ func (c *ElevenLabsClient) Connect() error {
 	}
 
 	c.conn = conn
-	logger.Info("Connected to ElevenLabs TTS websocket")
+	logger.Info("Connected to ElevenLabs TTS websocket (PCM 24kHz)")
 
 	// Send initial configuration
 	config := map[string]interface{}{
@@ -127,7 +129,7 @@ func (c *ElevenLabsClient) SendText(text string) error {
 	}
 
 	req := map[string]interface{}{
-		"text": text,
+		"text":                   text,
 		"try_trigger_generation": true,
 	}
 
@@ -162,16 +164,14 @@ func (c *ElevenLabsClient) SendEOS() error {
 
 // ReadAudio reads audio data from the websocket
 // Returns audio bytes, isFinal flag, and error
+// NOTE: This method is NOT thread-safe. Call from a single goroutine only.
 func (c *ElevenLabsClient) ReadAudio() ([]byte, bool, error) {
-	c.mu.Lock()
-	conn := c.conn
-	c.mu.Unlock()
-
-	if conn == nil {
+	// Don't lock here - gorilla/websocket requires single reader goroutine
+	if c.conn == nil {
 		return nil, false, fmt.Errorf("not connected")
 	}
 
-	_, message, err := conn.ReadMessage()
+	_, message, err := c.conn.ReadMessage()
 	if err != nil {
 		if websocket.IsUnexpectedCloseError(err, websocket.CloseGoingAway, websocket.CloseAbnormalClosure) {
 			logger.Error("Websocket error: %v", err)
@@ -190,49 +190,45 @@ func (c *ElevenLabsClient) ReadAudio() ([]byte, bool, error) {
 		return nil, true, nil
 	}
 
-	// Decode base64 audio data
+	// Decode base64 audio data (PCM format)
 	if response.Audio == "" {
 		return nil, false, nil
 	}
 
-	// Audio is base64 encoded
-	audioData := []byte(response.Audio)
+	// Decode base64 PCM data
+	audioData, err := base64.StdEncoding.DecodeString(response.Audio)
+	if err != nil {
+		return nil, false, fmt.Errorf("failed to decode audio: %w", err)
+	}
 
 	return audioData, false, nil
 }
 
-// StreamAudio streams audio data to the provided writer
-func (c *ElevenLabsClient) StreamAudio(w io.Writer) error {
+// CollectAllAudio collects all audio data until the final message
+// Returns all PCM audio data concatenated
+func (c *ElevenLabsClient) CollectAllAudio() ([]byte, error) {
+	var allAudio []byte
+
 	for {
 		select {
 		case <-c.ctx.Done():
-			return c.ctx.Err()
+			return nil, c.ctx.Err()
 		default:
 			audioData, isFinal, err := c.ReadAudio()
 			if err != nil {
 				if err == io.EOF {
-					return nil
+					return allAudio, nil
 				}
-				return err
+				return nil, err
 			}
 
 			if isFinal {
-				logger.Debug("Audio stream completed")
-				return nil
+				logger.Debug("Audio collection completed, total bytes: %d", len(allAudio))
+				return allAudio, nil
 			}
 
 			if len(audioData) > 0 {
-				// Decode base64
-				decoded := make([]byte, len(audioData)*3/4)
-				n, err := io.ReadFull(bytes.NewReader(audioData), decoded)
-				if err != nil && err != io.ErrUnexpectedEOF {
-					logger.Warn("Failed to decode audio data: %v", err)
-					continue
-				}
-
-				if _, err := w.Write(decoded[:n]); err != nil {
-					return fmt.Errorf("failed to write audio: %w", err)
-				}
+				allAudio = append(allAudio, audioData...)
 			}
 		}
 	}

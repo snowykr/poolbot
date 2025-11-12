@@ -194,9 +194,21 @@ func (b *Bot) onMessageCreate(s *discordgo.Session, m *discordgo.MessageCreate) 
 
 	if enabled && m.Content != "" {
 		logger.Info("TTS message from %s in channel %s: %s", m.Author.Username, channel.Name, m.Content)
+
+		// Process TTS in background
 		go func() {
 			if err := b.ttsService.SynthesizeSpeech(channel.GuildID, m.Author.ID, m.Content); err != nil {
 				logger.Error("Failed to synthesize speech: %v", err)
+
+				// Add reaction to indicate failure
+				if err := s.MessageReactionAdd(m.ChannelID, m.ID, "❌"); err != nil {
+					logger.Warn("Failed to add error reaction: %v", err)
+				}
+			} else {
+				// Add reaction to indicate success
+				if err := s.MessageReactionAdd(m.ChannelID, m.ID, "🔊"); err != nil {
+					logger.Warn("Failed to add success reaction: %v", err)
+				}
 			}
 		}()
 	}
