@@ -110,49 +110,23 @@ var (
 )
 
 func (b *Bot) registerCommands() error {
-	logger.Info("Registering slash commands...")
+	logger.Info("Registering slash commands via bulk overwrite...")
 
-	// 글로벌 명령어 삭제
-	logger.Info("Removing old global commands...")
-	existingCommands, err := b.session.ApplicationCommands(b.session.State.User.ID, "")
+	// Bulk overwrite: 모든 명령어를 한 번의 API 호출로 등록/업데이트
+	// 기존 명령어는 자동으로 교체되며, 배열에 없는 명령어는 삭제됨
+	registeredCommands, err := b.session.ApplicationCommandBulkOverwrite(
+		b.session.State.User.ID,
+		"", // 빈 문자열 = 전역 명령어
+		commands,
+	)
+
 	if err != nil {
-		logger.Warn("Failed to fetch existing global commands: %v", err)
-	} else {
-		for _, cmd := range existingCommands {
-			err := b.session.ApplicationCommandDelete(b.session.State.User.ID, "", cmd.ID)
-			if err != nil {
-				logger.Warn("Failed to delete global command %s: %v", cmd.Name, err)
-			} else {
-				logger.Info("Deleted old global command: %s", cmd.Name)
-			}
-		}
+		return fmt.Errorf("failed to bulk overwrite commands: %w", err)
 	}
 
-	// 모든 서버의 명령어 삭제
-	logger.Info("Removing old guild commands...")
-	for _, guild := range b.session.State.Guilds {
-		guildCommands, err := b.session.ApplicationCommands(b.session.State.User.ID, guild.ID)
-		if err != nil {
-			logger.Warn("Failed to fetch commands for guild %s: %v", guild.ID, err)
-			continue
-		}
-		for _, cmd := range guildCommands {
-			err := b.session.ApplicationCommandDelete(b.session.State.User.ID, guild.ID, cmd.ID)
-			if err != nil {
-				logger.Warn("Failed to delete guild command %s in %s: %v", cmd.Name, guild.Name, err)
-			} else {
-				logger.Info("Deleted old guild command: %s (Guild: %s)", cmd.Name, guild.Name)
-			}
-		}
-	}
-
-	// 새 명령어를 글로벌로 등록
-	for _, cmd := range commands {
-		_, err := b.session.ApplicationCommandCreate(b.session.State.User.ID, "", cmd)
-		if err != nil {
-			return fmt.Errorf("failed to create command %s: %w", cmd.Name, err)
-		}
-		logger.Info("Registered command: %s", cmd.Name)
+	logger.Info("Successfully registered %d command(s)", len(registeredCommands))
+	for _, cmd := range registeredCommands {
+		logger.Debug("Registered command: %s (ID: %s)", cmd.Name, cmd.ID)
 	}
 
 	return nil
