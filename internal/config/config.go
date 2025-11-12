@@ -11,10 +11,21 @@ import (
 
 // Config holds all application configuration values loaded from environment variables.
 type Config struct {
-	DiscordToken string
-	DatabasePath string
-	LogLevel     string
-	Timezone     string
+	DiscordToken     string
+	DatabaseHost     string
+	DatabasePort     string
+	DatabaseUser     string
+	DatabasePassword string
+	DatabaseName     string
+	DatabaseSSLMode  string
+	LogLevel         string
+	Timezone         string
+}
+
+// DatabaseDSN returns the PostgreSQL connection string.
+func (c *Config) DatabaseDSN() string {
+	return fmt.Sprintf("host=%s port=%s user=%s password=%s dbname=%s sslmode=%s",
+		c.DatabaseHost, c.DatabasePort, c.DatabaseUser, c.DatabasePassword, c.DatabaseName, c.DatabaseSSLMode)
 }
 
 // Load reads configuration from .env files and environment variables.
@@ -58,9 +69,34 @@ func Load() (*Config, error) {
 		return nil, fmt.Errorf("DISCORD_TOKEN environment variable is required")
 	}
 
-	dbPath := os.Getenv("DATABASE_PATH")
-	if dbPath == "" {
-		dbPath = "./data/poolbot.db"
+	dbHost := os.Getenv("DATABASE_HOST")
+	if dbHost == "" {
+		dbHost = "localhost"
+	}
+
+	dbPort := os.Getenv("DATABASE_PORT")
+	if dbPort == "" {
+		dbPort = "5432"
+	}
+
+	dbUser := os.Getenv("DATABASE_USER")
+	if dbUser == "" {
+		dbUser = "poolbot"
+	}
+
+	dbPassword := os.Getenv("DATABASE_PASSWORD")
+	if dbPassword == "" {
+		dbPassword = "poolbot_password"
+	}
+
+	dbName := os.Getenv("DATABASE_NAME")
+	if dbName == "" {
+		dbName = "poolbot"
+	}
+
+	dbSSLMode := os.Getenv("DATABASE_SSLMODE")
+	if dbSSLMode == "" {
+		dbSSLMode = "disable"
 	}
 
 	logLevel := os.Getenv("LOG_LEVEL")
@@ -74,9 +110,14 @@ func Load() (*Config, error) {
 	}
 
 	return &Config{
-		DiscordToken: token,
-		DatabasePath: dbPath,
-		LogLevel:     logLevel,
-		Timezone:     timezone,
+		DiscordToken:     token,
+		DatabaseHost:     dbHost,
+		DatabasePort:     dbPort,
+		DatabaseUser:     dbUser,
+		DatabasePassword: dbPassword,
+		DatabaseName:     dbName,
+		DatabaseSSLMode:  dbSSLMode,
+		LogLevel:         logLevel,
+		Timezone:         timezone,
 	}, nil
 }

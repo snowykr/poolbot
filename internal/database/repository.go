@@ -12,7 +12,7 @@ func (d *Database) GetChannelConfig(guildID, channelID string) (*models.Channel,
 	query := `
 		SELECT id, guild_id, channel_id, enabled, option, interval, last_activity, created_at, updated_at
 		FROM channels
-		WHERE guild_id = ? AND channel_id = ?
+		WHERE guild_id = $1 AND channel_id = $2
 	`
 
 	var ch models.Channel
@@ -47,13 +47,13 @@ func (d *Database) GetChannelConfig(guildID, channelID string) (*models.Channel,
 func (d *Database) UpsertChannelConfig(config *models.ChannelConfig) error {
 	query := `
 		INSERT INTO channels (guild_id, channel_id, enabled, option, interval, last_activity)
-		VALUES (?, ?, ?, ?, ?, ?)
-		ON CONFLICT(guild_id, channel_id) 
-		DO UPDATE SET 
+		VALUES ($1, $2, $3, $4, $5, $6)
+		ON CONFLICT(guild_id, channel_id)
+		DO UPDATE SET
 			enabled = excluded.enabled,
 			option = excluded.option,
 			interval = excluded.interval,
-			last_activity = CASE 
+			last_activity = CASE
 				WHEN excluded.last_activity IS NOT NULL THEN excluded.last_activity
 				ELSE channels.last_activity
 			END,
@@ -78,9 +78,9 @@ func (d *Database) UpsertChannelConfig(config *models.ChannelConfig) error {
 
 func (d *Database) UpdateLastActivity(guildID, channelID string, lastActivity *time.Time) error {
 	query := `
-		UPDATE channels 
-		SET last_activity = ?, updated_at = CURRENT_TIMESTAMP
-		WHERE guild_id = ? AND channel_id = ?
+		UPDATE channels
+		SET last_activity = $1, updated_at = CURRENT_TIMESTAMP
+		WHERE guild_id = $2 AND channel_id = $3
 	`
 
 	result, err := d.db.Exec(query, lastActivity, guildID, channelID)
@@ -101,7 +101,7 @@ func (d *Database) UpdateLastActivity(guildID, channelID string, lastActivity *t
 }
 
 func (d *Database) RemoveChannelConfig(guildID, channelID string) error {
-	query := `DELETE FROM channels WHERE guild_id = ? AND channel_id = ?`
+	query := `DELETE FROM channels WHERE guild_id = $1 AND channel_id = $2`
 
 	result, err := d.db.Exec(query, guildID, channelID)
 	if err != nil {
@@ -124,14 +124,19 @@ func (d *Database) GetAllEnabledChannels() ([]*models.Channel, error) {
 	query := `
 		SELECT id, guild_id, channel_id, enabled, option, interval, last_activity, created_at, updated_at
 		FROM channels
-		WHERE enabled = 1
+		WHERE enabled = true
 	`
 
 	rows, err := d.db.Query(query)
 	if err != nil {
 		return nil, fmt.Errorf("failed to get enabled channels: %w", err)
 	}
-	defer rows.Close()
+	defer func() {
+		if err := rows.Close(); err != nil {
+			// rows.Close() errors are typically non-critical in read operations
+			// The main function error will be returned if data retrieval failed
+		}
+	}()
 
 	var channels []*models.Channel
 	for rows.Next() {

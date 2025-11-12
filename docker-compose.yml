@@ -1,18 +1,47 @@
 services:
+  poolbot_postgresql:
+    image: postgres:16-alpine
+    container_name: poolbot_postgresql
+    restart: unless-stopped
+    environment:
+      - POSTGRES_USER=${DATABASE_USER:-poolbot}
+      - POSTGRES_PASSWORD=${DATABASE_PASSWORD:-poolbot_password}
+      - POSTGRES_DB=${DATABASE_NAME:-poolbot}
+      - TZ=Asia/Seoul
+    volumes:
+      - ./data/postgres:/var/lib/postgresql/data
+    networks:
+      - poolbot_network
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${DATABASE_USER:-poolbot} -d ${DATABASE_NAME:-poolbot}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+
   poolbot:
     build:
       context: .
       dockerfile: Dockerfile
     container_name: poolbot
     restart: unless-stopped
+    depends_on:
+      poolbot_postgresql:
+        condition: service_healthy
     volumes:
       - ./logs:/app/logs
-      - ./data:/app/data
       - ./.env:/app/.env:ro
     environment:
       - TZ=Asia/Seoul
-      - DATABASE_PATH=/app/data/poolbot.db
+      - DATABASE_HOST=poolbot_postgresql
+      - DATABASE_PORT=${DATABASE_PORT:-5432}
+      - DATABASE_USER=${DATABASE_USER:-poolbot}
+      - DATABASE_PASSWORD=${DATABASE_PASSWORD:-poolbot_password}
+      - DATABASE_NAME=${DATABASE_NAME:-poolbot}
+      - DATABASE_SSLMODE=${DATABASE_SSLMODE:-disable}
       - LOG_LEVEL=info
+    networks:
+      - poolbot_network
     working_dir: /app
     stdin_open: true
     tty: true
@@ -22,3 +51,7 @@ services:
       timeout: 10s
       retries: 3
       start_period: 10s
+
+networks:
+  poolbot_network:
+    driver: bridge
