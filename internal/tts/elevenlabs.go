@@ -82,9 +82,10 @@ func (c *ElevenLabsClient) Connect() error {
 		return fmt.Errorf("already connected")
 	}
 
-	// Request PCM format for easier processing
-	// pcm_24000 = 24kHz 16-bit PCM (mono)
-	url := fmt.Sprintf("wss://api.elevenlabs.io/v1/text-to-speech/%s/stream-input?model_id=eleven_multilingual_v2&output_format=pcm_24000", c.voiceID)
+	// Request Opus format directly - Discord's native format!
+	// opus_48000_64 = 48kHz Opus @ 64kbps (optimal for voice)
+	// Added in ElevenLabs API March 2025
+	url := fmt.Sprintf("wss://api.elevenlabs.io/v1/text-to-speech/%s/stream-input?model_id=eleven_multilingual_v2&output_format=opus_48000_64", c.voiceID)
 
 	header := make(map[string][]string)
 	header["xi-api-key"] = []string{c.apiKey}
@@ -96,7 +97,7 @@ func (c *ElevenLabsClient) Connect() error {
 	}
 
 	c.conn = conn
-	logger.Info("Connected to ElevenLabs TTS websocket (PCM 24kHz)")
+	logger.Info("Connected to ElevenLabs TTS websocket (Opus 48kHz @ 64kbps)")
 
 	// Send initial configuration
 	config := map[string]interface{}{
@@ -190,24 +191,26 @@ func (c *ElevenLabsClient) ReadAudio() ([]byte, bool, error) {
 		return nil, true, nil
 	}
 
-	// Decode base64 audio data (PCM format)
+	// Decode base64 audio data (Opus format - ready for Discord!)
 	if response.Audio == "" {
 		return nil, false, nil
 	}
 
-	// Decode base64 PCM data
-	audioData, err := base64.StdEncoding.DecodeString(response.Audio)
+	// Decode base64 Opus data
+	// This is already in the correct format for Discord (Opus @ 48kHz)
+	opusData, err := base64.StdEncoding.DecodeString(response.Audio)
 	if err != nil {
 		return nil, false, fmt.Errorf("failed to decode audio: %w", err)
 	}
 
-	return audioData, false, nil
+	return opusData, false, nil
 }
 
 // CollectAllAudio collects all audio data until the final message
-// Returns all PCM audio data concatenated
-func (c *ElevenLabsClient) CollectAllAudio() ([]byte, error) {
-	var allAudio []byte
+// Returns all Opus audio frames concatenated
+// Note: Opus frames from ElevenLabs are already properly formatted for Discord
+func (c *ElevenLabsClient) CollectAllAudio() ([][]byte, error) {
+	var opusFrames [][]byte
 
 	for {
 		select {
@@ -217,18 +220,19 @@ func (c *ElevenLabsClient) CollectAllAudio() ([]byte, error) {
 			audioData, isFinal, err := c.ReadAudio()
 			if err != nil {
 				if err == io.EOF {
-					return allAudio, nil
+					return opusFrames, nil
 				}
 				return nil, err
 			}
 
 			if isFinal {
-				logger.Debug("Audio collection completed, total bytes: %d", len(allAudio))
-				return allAudio, nil
+				logger.Debug("Audio collection completed, total frames: %d", len(opusFrames))
+				return opusFrames, nil
 			}
 
 			if len(audioData) > 0 {
-				allAudio = append(allAudio, audioData...)
+				// Each chunk is a complete Opus frame
+				opusFrames = append(opusFrames, audioData)
 			}
 		}
 	}

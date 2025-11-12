@@ -15,7 +15,7 @@ PoolBot은 디스코드 채널에서 오래된 메시지를 자동으로 정리�
 - **음성 채널 자동 연결**: TTS 채널 설정 시 자동으로 음성 채널에 참여
 - **개인별 목소리 설정**: 사용자마다 자신의 목소리 선택 가능 (남자1/남자2/여자1/여자2)
 - **실시간 음성 변환**: ElevenLabs API를 통한 고품질 TTS 엔진 통합
-- **Websocket 스트리밍**: 낮은 지연시간의 실시간 음성 스트리밍
+- **Websocket 스트리밍**: Opus 포맷으로 낮은 지연시간의 실시간 음성 스트리밍 (Pure Go)
 
 ## 설치 및 실행 방법
 
@@ -311,8 +311,9 @@ docker-compose up -d
 - **언어**: Go 1.25.3+ (Pure Go, CGO 불필요)
 - **Discord 라이브러리**: discordgo v0.29.0
 - **데이터베이스**: PostgreSQL 16 (pgx/v5 드라이버)
-- **TTS 엔진**: ElevenLabs API (Websocket 스트리밍)
+- **TTS 엔진**: ElevenLabs API (Opus @ 48kHz websocket 스트리밍)
 - **Websocket**: gorilla/websocket v1.5.3
+- **오디오 포맷**: Opus 64kbps (Discord 네이티브 지원, 인코딩 불필요)
 - **로깅**: logrus v1.9.3 + lumberjack (자동 로그 로테이션)
 - **환경변수**: godotenv v1.5.1
 - **컨테이너**: Docker & Docker Compose (Multi-stage build)

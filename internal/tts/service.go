@@ -149,46 +149,41 @@ func (s *Service) SynthesizeSpeech(guildID, userID, text string) error {
 		return fmt.Errorf("failed to send EOS: %w", err)
 	}
 
-	// Collect audio from ElevenLabs
-	pcmAudio, err := client.CollectAllAudio()
+	// Collect Opus audio frames from ElevenLabs
+	opusFrames, err := client.CollectAllAudio()
 	if err != nil {
 		return fmt.Errorf("failed to collect audio: %w", err)
 	}
 
-	if len(pcmAudio) == 0 {
+	if len(opusFrames) == 0 {
 		return fmt.Errorf("no audio data received from ElevenLabs")
 	}
 
-	logger.Info("Collected %d bytes of PCM audio", len(pcmAudio))
+	logger.Info("Collected %d Opus frames from ElevenLabs", len(opusFrames))
 
-	// Stream audio to Discord
-	if err := s.streamToDiscord(vc, pcmAudio); err != nil {
+	// Stream Opus frames to Discord
+	if err := s.streamToDiscord(vc, opusFrames); err != nil {
 		return fmt.Errorf("failed to stream audio: %w", err)
 	}
 
 	return nil
 }
 
-// streamToDiscord streams PCM audio to Discord voice connection
-// TODO: This currently does NOT work properly - Discord expects Opus-encoded audio
-// but we're sending raw PCM. Options for fixing:
-// 1. Use github.com/layeh/gopus (requires CGO)
-// 2. Use ffmpeg to convert PCM -> Opus (external dependency)
-// 3. Find a Pure Go Opus encoder (rare/non-existent)
-// For MVP, this implementation is a placeholder.
-func (s *Service) streamToDiscord(vc *VoiceConnection, pcmAudio []byte) error {
+// streamToDiscord streams Opus audio frames to Discord voice connection
+// ElevenLabs now provides Opus directly (as of March 2025), so no encoding needed!
+func (s *Service) streamToDiscord(vc *VoiceConnection, opusFrames [][]byte) error {
 	vc.mu.Lock()
 	defer vc.mu.Unlock()
 
-	// Wait for voice connection to be ready
+	// Validate voice connection
 	if vc.VoiceConn == nil {
 		return fmt.Errorf("voice connection is nil")
 	}
 
 	// Check if voice connection is ready
-	if vc.VoiceConn.Ready == false {
+	if !vc.VoiceConn.Ready {
 		logger.Warn("Voice connection not ready, waiting...")
-		// In production, should wait for ready signal
+		// TODO: Wait for ready signal with timeout
 		return fmt.Errorf("voice connection not ready")
 	}
 
@@ -196,37 +191,34 @@ func (s *Service) streamToDiscord(vc *VoiceConnection, pcmAudio []byte) error {
 	vc.VoiceConn.Speaking(true)
 	defer vc.VoiceConn.Speaking(false)
 
-	// TODO: Convert PCM (24kHz, 16-bit, mono) to Opus (48kHz)
-	// Current implementation: Just log the audio size
-	// This will NOT produce audible output in Discord
-	logger.Warn("Audio format conversion not implemented - %d bytes of PCM audio received but cannot be played", len(pcmAudio))
-	logger.Warn("To fix: implement PCM->Opus conversion using gopus or ffmpeg")
+	logger.Info("Streaming %d Opus frames to Discord (48kHz, 64kbps)", len(opusFrames))
 
-	// Placeholder: attempt to send raw PCM (will likely not work)
-	// Discord expects Opus frames of 960 samples @ 48kHz (20ms)
-	// Each frame = 960 * 2 bytes = 1920 bytes
-	// Our PCM is 24kHz, so we'd need 480 samples per 20ms = 960 bytes per frame
+	// Send Opus frames to Discord
+	// ElevenLabs provides frames in the correct format for Discord (Opus @ 48kHz)
+	sentFrames := 0
+	droppedFrames := 0
 
-	const frameSize = 960 // 20ms of 24kHz PCM (16-bit mono)
-	for offset := 0; offset < len(pcmAudio); offset += frameSize {
-		end := offset + frameSize
-		if end > len(pcmAudio) {
-			end = len(pcmAudio)
+	for _, frame := range opusFrames {
+		if len(frame) == 0 {
+			continue
 		}
 
-		frame := pcmAudio[offset:end]
-
-		// This will likely not work without Opus encoding
-		// but it completes the data flow for testing
 		select {
 		case vc.VoiceConn.OpusSend <- frame:
-			// Sent
+			sentFrames++
 		default:
-			logger.Warn("OpusSend channel full, dropping frame")
+			// OpusSend channel is full - drop frame
+			droppedFrames++
+			logger.Warn("OpusSend channel full, dropping frame %d", droppedFrames)
 		}
 	}
 
-	logger.Info("Attempted to stream %d PCM frames to Discord (note: Opus encoding required for actual audio)", len(pcmAudio)/frameSize)
+	logger.Info("Finished streaming audio to Discord: %d frames sent, %d frames dropped", sentFrames, droppedFrames)
+
+	if droppedFrames > 0 {
+		logger.Warn("Audio quality may be degraded due to %d dropped frames", droppedFrames)
+	}
+
 	return nil
 }
 
