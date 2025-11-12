@@ -609,6 +609,12 @@ func formatDuration(d time.Duration) string {
 }
 
 // TTS 채널 설정 핸들러
+//
+// KNOWN ISSUE: 이 기능은 현재 Discord 암호화 모드 비호환성으로 인해 작동하지 않습니다.
+// 봇이 음성 채널에 접속을 시도하지만 4016 에러(Unknown encryption mode)로 실패합니다.
+// discordgo v0.29.0은 deprecated된 xsalsa20_poly1305를 사용하지만,
+// Discord는 aead_xchacha20_poly1305_rtpsize를 요구합니다.
+// 공식 수정이 나올 때까지 음성 기능은 사용할 수 없습니다.
 func (b *Bot) handleTTSChannel(s *discordgo.Session, i *discordgo.InteractionCreate, options []*discordgo.ApplicationCommandInteractionDataOption) {
 	if err := b.respondInteractionDeferred(s, i); err != nil {
 		b.respondWithEmbed(s, i, "❌ 오류", "명령어 처리 중 오류가 발생했습니다.", 0xED4245, true)
@@ -680,6 +686,10 @@ func (b *Bot) handleTTSChannel(s *discordgo.Session, i *discordgo.InteractionCre
 }
 
 // TTS 목소리 설정 핸들러
+//
+// NOTE: 이 함수는 목소리 선호도를 DB에 저장하는 것까지는 정상 작동하지만,
+// 실제 TTS 재생은 음성 연결 문제(4016 에러)로 인해 작동하지 않습니다.
+// 사용자는 설정을 완료할 수 있으나 음성은 재생되지 않습니다.
 func (b *Bot) handleTTSVoice(s *discordgo.Session, i *discordgo.InteractionCreate, options []*discordgo.ApplicationCommandInteractionDataOption) {
 	if err := b.respondInteractionDeferred(s, i); err != nil {
 		b.respondWithEmbed(s, i, "❌ 오류", "명령어 처리 중 오류가 발생했습니다.", 0xED4245, true)

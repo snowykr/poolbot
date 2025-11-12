@@ -1,3 +1,16 @@
+// Package tts provides Text-to-Speech functionality for Discord guilds using ElevenLabs.
+//
+// CRITICAL LIMITATION (2025-11-12):
+// discordgo는 Discord가 요구하는 최신 암호화 모드(aead_aes256_gcm_rtpsize,
+// aead_xchacha20_poly1305_rtpsize)를 지원하지 않아 음성 기능이 작동하지 않거나
+// 불안정한 상태입니다.
+//
+// 이 문제는 아직 해결되지 않았다. 해결된 공식 배포가 나오면 해결할 예정이다.
+//
+// Error: websocket: close 4016: Unknown encryption mode
+// Cause: discordgo v0.29.0 uses deprecated xsalsa20_poly1305 encryption mode
+// Impact: Voice connections fail with 100% failure rate
+// Status: Waiting for official discordgo fix (see docs/voice-encryption-issue-resolution.md)
 package tts
 
 import (
@@ -58,6 +71,11 @@ func NewService(apiKey string, db *database.Database) *Service {
 }
 
 // JoinVoiceChannel joins a voice channel in a guild
+//
+// WARNING: This function currently fails due to Discord encryption mode incompatibility.
+// Discord returns error 4016 (Unknown encryption mode) because discordgo v0.29.0 uses
+// deprecated xsalsa20_poly1305 instead of required aead_xchacha20_poly1305_rtpsize.
+// Voice connection will enter reconnection loop and timeout after 5 seconds.
 func (s *Service) JoinVoiceChannel(session *discordgo.Session, guildID, channelID string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()

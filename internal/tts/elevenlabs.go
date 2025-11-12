@@ -22,6 +22,9 @@ var VoiceIDMap = map[string]string{
 }
 
 // ElevenLabsClient represents a websocket client for ElevenLabs TTS API
+//
+// NOTE: ElevenLabs API 자체는 정상 작동하며 Opus 오디오를 성공적으로 생성합니다.
+// 문제는 Discord 음성 연결(discordgo)에서 발생하므로 이 클라이언트의 코드는 정상입니다.
 type ElevenLabsClient struct {
 	apiKey  string
 	voiceID string
