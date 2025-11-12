@@ -86,7 +86,7 @@ func Load() (*Config, error) {
 
 	dbPassword := os.Getenv("DATABASE_PASSWORD")
 	if dbPassword == "" {
-		dbPassword = "poolbot_password"
+		return nil, fmt.Errorf("DATABASE_PASSWORD environment variable is required")
 	}
 
 	dbName := os.Getenv("DATABASE_NAME")
