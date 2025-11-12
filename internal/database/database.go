@@ -4,32 +4,23 @@ import (
 	"database/sql"
 	"embed"
 	"fmt"
-	"os"
-	"path/filepath"
 
-	_ "github.com/mattn/go-sqlite3"
+	_ "github.com/jackc/pgx/v5/stdlib"
 	"poolbot/internal/logger"
 )
 
 //go:embed migrations/*.sql
 var migrationsFS embed.FS
 
-// Database wraps a SQLite database connection with application-specific methods.
+// Database wraps a PostgreSQL database connection with application-specific methods.
 type Database struct {
 	db *sql.DB
 }
 
-// New creates a new Database instance and opens a connection to the SQLite database.
-// It configures SQLite with WAL mode, busy timeout, and foreign keys enabled.
-func New(dbPath string) (*Database, error) {
-	dbDir := filepath.Dir(dbPath)
-	if err := os.MkdirAll(dbDir, 0755); err != nil {
-		return nil, fmt.Errorf("failed to create database directory: %w", err)
-	}
-
-	// Add SQLite pragmas for stability and performance
-	dsn := fmt.Sprintf("%s?_busy_timeout=5000&_journal_mode=WAL&_foreign_keys=on", dbPath)
-	db, err := sql.Open("sqlite3", dsn)
+// New creates a new Database instance and opens a connection to the PostgreSQL database.
+// It configures connection pooling and verifies connectivity.
+func New(dsn string) (*Database, error) {
+	db, err := sql.Open("pgx", dsn)
 	if err != nil {
 		return nil, fmt.Errorf("failed to open database: %w", err)
 	}
@@ -38,9 +29,11 @@ func New(dbPath string) (*Database, error) {
 		return nil, fmt.Errorf("failed to ping database: %w", err)
 	}
 
-	db.SetMaxOpenConns(1)
+	// Set reasonable connection pool limits
+	db.SetMaxOpenConns(25)
+	db.SetMaxIdleConns(5)
 
-	logger.Info("Database connection established: %s", dbPath)
+	logger.Info("Database connection established to PostgreSQL")
 
 	return &Database{db: db}, nil
 }
@@ -65,6 +58,7 @@ func (d *Database) Migrate() error {
 		file    string
 	}{
 		{1, "migrations/001_initial_schema.sql"},
+		{2, "migrations/002_add_tts_tables.sql"},
 	}
 
 	appliedCount := 0
@@ -108,7 +102,7 @@ func (d *Database) createMigrationsTable() error {
 	query := `
 		CREATE TABLE IF NOT EXISTS schema_migrations (
 			version INTEGER PRIMARY KEY,
-			applied_at DATETIME DEFAULT CURRENT_TIMESTAMP
+			applied_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
 		)
 	`
 	_, err := d.db.Exec(query)
@@ -120,7 +114,7 @@ func (d *Database) createMigrationsTable() error {
 
 func (d *Database) isMigrationApplied(version int) (bool, error) {
 	var count int
-	err := d.db.QueryRow("SELECT COUNT(*) FROM schema_migrations WHERE version = ?", version).Scan(&count)
+	err := d.db.QueryRow("SELECT COUNT(*) FROM schema_migrations WHERE version = $1", version).Scan(&count)
 	if err != nil {
 		return false, fmt.Errorf("failed to check migration status: %w", err)
 	}
@@ -128,7 +122,7 @@ func (d *Database) isMigrationApplied(version int) (bool, error) {
 }
 
 func (d *Database) markMigrationApplied(version int) error {
-	_, err := d.db.Exec("INSERT INTO schema_migrations (version) VALUES (?)", version)
+	_, err := d.db.Exec("INSERT INTO schema_migrations (version) VALUES ($1)", version)
 	if err != nil {
 		return fmt.Errorf("failed to mark migration as applied: %w", err)
 	}

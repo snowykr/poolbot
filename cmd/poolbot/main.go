@@ -19,14 +19,22 @@ func main() {
 	}
 
 	logger.Init(cfg.LogLevel)
-	defer logger.Close()
+	defer func() {
+		if err := logger.Close(); err != nil {
+			log.Printf("Failed to close logger: %v", err)
+		}
+	}()
 	logger.Info("Starting PoolBot...")
 
-	db, err := database.New(cfg.DatabasePath)
+	db, err := database.New(cfg.DatabaseDSN())
 	if err != nil {
 		logger.Fatal("Failed to initialize database: %v", err)
 	}
-	defer db.Close()
+	defer func() {
+		if err := db.Close(); err != nil {
+			logger.Error("Failed to close database: %v", err)
+		}
+	}()
 
 	if err := db.Migrate(); err != nil {
 		logger.Fatal("Failed to run migrations: %v", err)

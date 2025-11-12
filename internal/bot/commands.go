@@ -14,42 +14,95 @@ var (
 	commands = []*discordgo.ApplicationCommand{
 		{
 			Name:        "풀봇",
-			Description: "채널의 메시지를 관리합니다.",
+			Description: "채널의 메시지를 관리하고 TTS 기능을 설정합니다.",
 			Options: []*discordgo.ApplicationCommandOption{
+				// 삭제 서브커맨드
 				{
-					Type:        discordgo.ApplicationCommandOptionChannel,
-					Name:        "채널",
-					Description: "대상 채널을 지정하세요.",
-					Required:    true,
-					ChannelTypes: []discordgo.ChannelType{
-						discordgo.ChannelTypeGuildText,
+					Type:        discordgo.ApplicationCommandOptionSubCommand,
+					Name:        "삭제",
+					Description: "채널의 메시지를 삭제합니다.",
+					Options: []*discordgo.ApplicationCommandOption{
+						{
+							Type:        discordgo.ApplicationCommandOptionChannel,
+							Name:        "채널",
+							Description: "대상 채널을 지정하세요.",
+							Required:    true,
+							ChannelTypes: []discordgo.ChannelType{
+								discordgo.ChannelTypeGuildText,
+							},
+						},
+						{
+							Type:        discordgo.ApplicationCommandOptionString,
+							Name:        "옵션",
+							Description: "삭제 옵션을 선택하세요",
+							Required:    true,
+							Choices: []*discordgo.ApplicationCommandOptionChoice{
+								{
+									Name:  "주기적 삭제",
+									Value: "주기적 삭제",
+								},
+								{
+									Name:  "즉시 삭제",
+									Value: "즉시 삭제",
+								},
+								{
+									Name:  "상태",
+									Value: "상태",
+								},
+							},
+						},
+						{
+							Type:        discordgo.ApplicationCommandOptionString,
+							Name:        "시간",
+							Description: "시간을 지정하세요. 예: 30초, 10분, 1시간, 1일, 끄기 (단위 미입력 시 기본 단위 '분' 적용)",
+							Required:    false,
+						},
 					},
 				},
+				// TTS 서브커맨드 그룹
 				{
-					Type:        discordgo.ApplicationCommandOptionString,
-					Name:        "옵션",
-					Description: "삭제 옵션을 선택하세요",
-					Required:    true,
-					Choices: []*discordgo.ApplicationCommandOptionChoice{
+					Type:        discordgo.ApplicationCommandOptionSubCommandGroup,
+					Name:        "tts",
+					Description: "TTS 기능을 설정합니다.",
+					Options: []*discordgo.ApplicationCommandOption{
+						// TTS 채널 서브커맨드
 						{
-							Name:  "주기적 삭제",
-							Value: "주기적 삭제",
+							Type:        discordgo.ApplicationCommandOptionSubCommand,
+							Name:        "채널",
+							Description: "TTS가 활성화될 채널을 설정합니다. (관리자 전용)",
+							Options: []*discordgo.ApplicationCommandOption{
+								{
+									Type:        discordgo.ApplicationCommandOptionChannel,
+									Name:        "채널",
+									Description: "TTS를 활성화할 채널을 선택하세요.",
+									Required:    true,
+									ChannelTypes: []discordgo.ChannelType{
+										discordgo.ChannelTypeGuildText,
+									},
+								},
+							},
 						},
+						// TTS 목소리 서브커맨드
 						{
-							Name:  "즉시 삭제",
-							Value: "즉시 삭제",
-						},
-						{
-							Name:  "상태",
-							Value: "상태",
+							Type:        discordgo.ApplicationCommandOptionSubCommand,
+							Name:        "목소리",
+							Description: "TTS 목소리를 선택합니다.",
+							Options: []*discordgo.ApplicationCommandOption{
+								{
+									Type:        discordgo.ApplicationCommandOptionString,
+									Name:        "선택",
+									Description: "사용할 목소리를 선택하세요.",
+									Required:    true,
+									Choices: []*discordgo.ApplicationCommandOptionChoice{
+										{Name: "남자1", Value: "male1"},
+										{Name: "남자2", Value: "male2"},
+										{Name: "여자1", Value: "female1"},
+										{Name: "여자2", Value: "female2"},
+									},
+								},
+							},
 						},
 					},
-				},
-				{
-					Type:        discordgo.ApplicationCommandOptionString,
-					Name:        "시간",
-					Description: "시간을 지정하세요. 예: 30초, 10분, 1시간, 1일, 끄기 (단위 미입력 시 기본 단위 '분' 적용)",
-					Required:    false,
 				},
 			},
 		},
@@ -57,14 +110,23 @@ var (
 )
 
 func (b *Bot) registerCommands() error {
-	logger.Info("Registering slash commands...")
+	logger.Info("Registering slash commands via bulk overwrite...")
 
-	for _, cmd := range commands {
-		_, err := b.session.ApplicationCommandCreate(b.session.State.User.ID, "", cmd)
-		if err != nil {
-			return fmt.Errorf("failed to create command %s: %w", cmd.Name, err)
-		}
-		logger.Info("Registered command: %s", cmd.Name)
+	// Bulk overwrite: 모든 명령어를 한 번의 API 호출로 등록/업데이트
+	// 기존 명령어는 자동으로 교체되며, 배열에 없는 명령어는 삭제됨
+	registeredCommands, err := b.session.ApplicationCommandBulkOverwrite(
+		b.session.State.User.ID,
+		"", // 빈 문자열 = 전역 명령어
+		commands,
+	)
+
+	if err != nil {
+		return fmt.Errorf("failed to bulk overwrite commands: %w", err)
+	}
+
+	logger.Info("Successfully registered %d command(s)", len(registeredCommands))
+	for _, cmd := range registeredCommands {
+		logger.Debug("Registered command: %s (ID: %s)", cmd.Name, cmd.ID)
 	}
 
 	return nil
@@ -84,22 +146,58 @@ func (b *Bot) onInteractionCreate(s *discordgo.Session, i *discordgo.Interaction
 }
 
 func (b *Bot) handlePoolBotCommand(s *discordgo.Session, i *discordgo.InteractionCreate) {
-	if !b.checkUserPermissions(i) {
-		b.respondWithEmbed(s, i, "❌ 권한 없음",
-			"이 명령어를 실행할 권한이 없습니다.\n\n필요한 권한: '관리자' or '봇 관리자' or '봇관리자' or '풀봇' 역할",
-			0xED4245, true)
+	data := i.ApplicationCommandData()
+	options := data.Options
+
+	if len(options) == 0 {
+		b.respondWithEmbed(s, i, "❌ 오류", "명령어 옵션이 없습니다.", 0xED4245, true)
 		return
 	}
 
-	s.InteractionRespond(i.Interaction, &discordgo.InteractionResponse{
-		Type: discordgo.InteractionResponseDeferredChannelMessageWithSource,
-		Data: &discordgo.InteractionResponseData{
-			Flags: discordgo.MessageFlagsEphemeral,
-		},
-	})
+	// 서브커맨드 또는 서브커맨드 그룹 파싱
+	switch options[0].Name {
+	case "삭제":
+		// 삭제 명령어는 관리자 권한 필요
+		if !b.checkUserPermissions(i) {
+			b.respondWithEmbed(s, i, "❌ 권한 없음",
+				"이 명령어를 실행할 권한이 없습니다.\n\n필요한 권한: '관리자' or '봇 관리자' or '봇관리자' or '풀봇' 역할",
+				0xED4245, true)
+			return
+		}
+		b.handleDeleteCommand(s, i, options[0].Options)
 
-	data := i.ApplicationCommandData()
-	options := data.Options
+	case "tts":
+		// TTS 서브커맨드 그룹 처리
+		if len(options[0].Options) == 0 {
+			b.respondWithEmbed(s, i, "❌ 오류", "TTS 명령어 옵션이 없습니다.", 0xED4245, true)
+			return
+		}
+
+		switch options[0].Options[0].Name {
+		case "채널":
+			// TTS 채널 설정은 관리자 권한 필요
+			if !b.checkUserPermissions(i) {
+				b.respondWithEmbed(s, i, "❌ 권한 없음",
+					"이 명령어를 실행할 권한이 없습니다.\n\n필요한 권한: '관리자' or '봇 관리자' or '봇관리자' or '풀봇' 역할",
+					0xED4245, true)
+				return
+			}
+			b.handleTTSChannel(s, i, options[0].Options[0].Options)
+
+		case "목소리":
+			// TTS 목소리 설정은 모든 사용자 가능
+			b.handleTTSVoice(s, i, options[0].Options[0].Options)
+		}
+	}
+}
+
+func (b *Bot) handleDeleteCommand(s *discordgo.Session, i *discordgo.InteractionCreate, options []*discordgo.ApplicationCommandInteractionDataOption) {
+	// Defer 응답
+	if err := b.respondInteractionDeferred(s, i); err != nil {
+		b.respondWithEmbed(s, i, "❌ 오류", "명령어 처리 중 오류가 발생했습니다.", 0xED4245, true)
+		return
+	}
+
 	var channelID, option, timeStr string
 
 	for _, opt := range options {
@@ -296,6 +394,26 @@ func (b *Bot) respondWithEmbed(s *discordgo.Session, i *discordgo.InteractionCre
 	}
 }
 
+func (b *Bot) respondInteractionDeferred(s *discordgo.Session, i *discordgo.InteractionCreate) error {
+	response := &discordgo.InteractionResponse{
+		Type: discordgo.InteractionResponseDeferredChannelMessageWithSource,
+		Data: &discordgo.InteractionResponseData{
+			Flags: discordgo.MessageFlagsEphemeral,
+		},
+	}
+
+	err := s.InteractionRespond(i.Interaction, response)
+	if err != nil {
+		logger.Warn("Failed to send deferred response, retrying once: %v", err)
+		time.Sleep(RetryDelay)
+		if err := s.InteractionRespond(i.Interaction, response); err != nil {
+			logger.Error("Failed to send deferred response after retry: %v", err)
+			return err
+		}
+	}
+	return nil
+}
+
 func (b *Bot) followUpWithEmbed(s *discordgo.Session, i *discordgo.InteractionCreate, title, description string, color int) {
 	params := &discordgo.WebhookParams{
 		Embeds: []*discordgo.MessageEmbed{
@@ -487,4 +605,61 @@ func formatDuration(d time.Duration) string {
 	}
 
 	return strings.Join(parts, " ")
+}
+
+// TTS 채널 설정 핸들러 (스텁)
+func (b *Bot) handleTTSChannel(s *discordgo.Session, i *discordgo.InteractionCreate, options []*discordgo.ApplicationCommandInteractionDataOption) {
+	if err := b.respondInteractionDeferred(s, i); err != nil {
+		b.respondWithEmbed(s, i, "❌ 오류", "명령어 처리 중 오류가 발생했습니다.", 0xED4245, true)
+		return
+	}
+
+	var channelID string
+	for _, opt := range options {
+		if opt.Name == "채널" {
+			channelID = opt.ChannelValue(s).ID
+		}
+	}
+
+	channel, err := s.Channel(channelID)
+	if err != nil {
+		b.followUpWithEmbed(s, i, "❌ 오류", "채널을 찾을 수 없습니다.", 0xED4245)
+		return
+	}
+
+	// TODO: TTS 채널 설정 기능 구현
+	description := fmt.Sprintf("**선택한 채널**: %s\n\n⚠️ TTS 기능은 현재 개발 중입니다.\n향후 이 채널에서 TTS가 활성화될 예정입니다.", channel.Mention())
+	b.followUpWithEmbed(s, i, "🔊 TTS 채널 설정 (준비 중)", description, 0xFEE75C)
+}
+
+// TTS 목소리 설정 핸들러 (스텁)
+func (b *Bot) handleTTSVoice(s *discordgo.Session, i *discordgo.InteractionCreate, options []*discordgo.ApplicationCommandInteractionDataOption) {
+	if err := b.respondInteractionDeferred(s, i); err != nil {
+		b.respondWithEmbed(s, i, "❌ 오류", "명령어 처리 중 오류가 발생했습니다.", 0xED4245, true)
+		return
+	}
+
+	var voice string
+	for _, opt := range options {
+		if opt.Name == "선택" {
+			voice = opt.StringValue()
+		}
+	}
+
+	// voice 값에 따라 한글 이름 매핑
+	voiceName := ""
+	switch voice {
+	case "male1":
+		voiceName = "남자1"
+	case "male2":
+		voiceName = "남자2"
+	case "female1":
+		voiceName = "여자1"
+	case "female2":
+		voiceName = "여자2"
+	}
+
+	// TODO: 사용자별 TTS 목소리 설정 기능 구현
+	description := fmt.Sprintf("**선택한 목소리**: %s\n\n⚠️ TTS 기능은 현재 개발 중입니다.\n향후 당신의 메시지는 이 목소리로 읽혀질 예정입니다.", voiceName)
+	b.followUpWithEmbed(s, i, "🎤 TTS 목소리 설정 (준비 중)", description, 0xFEE75C)
 }

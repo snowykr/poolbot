@@ -44,6 +44,7 @@ logs/
 .DS_Store
 Thumbs.db
 .claude
+.mcp.json
 
 # Temporary files
 *.tmp
