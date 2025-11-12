@@ -38,7 +38,17 @@ cd poolbot
 cp .env.example .env
 ```
 
-그런 다음 `.env` 파일을 열어 디스코드 봇 토큰과 PostgreSQL 연결 정보를 입력하세요:
+**보안을 위해 무작위 데이터베이스 비밀번호를 생성하세요:**
+
+```bash
+# 무작위 비밀번호 생성 (32자)
+openssl rand -base64 32
+
+# 또는 한 번에 .env 파일에 설정
+echo "DATABASE_PASSWORD=$(openssl rand -base64 32)" >> .env
+```
+
+그런 다음 `.env` 파일을 열어 디스코드 봇 토큰과 생성된 비밀번호를 포함한 PostgreSQL 연결 정보를 입력하세요:
 
 ```env
 # Discord Bot Token
@@ -48,7 +58,7 @@ DISCORD_TOKEN=your_discord_bot_token_here
 DATABASE_HOST=poolbot_postgresql  # Docker 사용 시
 DATABASE_PORT=5432
 DATABASE_USER=poolbot
-DATABASE_PASSWORD=poolbot_password
+DATABASE_PASSWORD=<생성된 무작위 비밀번호를 여기에 입력>
 DATABASE_NAME=poolbot
 DATABASE_SSLMODE=disable
 
@@ -56,6 +66,11 @@ DATABASE_SSLMODE=disable
 LOG_LEVEL=info
 TZ=Asia/Seoul
 ```
+
+**참고:**
+- poolbot과 poolbot_postgresql 컨테이너는 격리된 Docker 네트워크에서만 통신하므로, 같은 비밀번호를 두 컨테이너 모두에 설정하면 됩니다.
+- `DATABASE_SSLMODE=disable`는 Docker 환경에서 권장됩니다. 두 컨테이너가 격리된 브리지 네트워크 내에서만 통신하므로 SSL 암호화가 불필요하며, 오히려 성능 오버헤드만 추가됩니다.
+- 외부 PostgreSQL 서버(AWS RDS, Google Cloud SQL 등)를 사용하는 경우에만 `DATABASE_SSLMODE=require`로 변경하세요.
 
 ### 3-A. Docker를 사용한 실행 (권장)
 
