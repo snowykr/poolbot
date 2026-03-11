@@ -100,6 +100,33 @@ func (d *Database) UpdateLastActivity(guildID, channelID string, lastActivity *t
 	return nil
 }
 
+func (d *Database) ClearLastActivityIfMatches(guildID, channelID string, expected *time.Time) (bool, error) {
+	if expected != nil {
+		normalized := expected.UTC().Truncate(time.Microsecond)
+		expected = &normalized
+	}
+
+	query := `
+		UPDATE channels
+		SET last_activity = NULL, updated_at = CURRENT_TIMESTAMP
+		WHERE guild_id = $1
+		  AND channel_id = $2
+		  AND last_activity IS NOT DISTINCT FROM $3
+	`
+
+	result, err := d.db.Exec(query, guildID, channelID, expected)
+	if err != nil {
+		return false, fmt.Errorf("failed to conditionally clear last activity: %w", err)
+	}
+
+	rowsAffected, err := result.RowsAffected()
+	if err != nil {
+		return false, fmt.Errorf("failed to get rows affected: %w", err)
+	}
+
+	return rowsAffected > 0, nil
+}
+
 func (d *Database) RemoveChannelConfig(guildID, channelID string) error {
 	query := `DELETE FROM channels WHERE guild_id = $1 AND channel_id = $2`
 
