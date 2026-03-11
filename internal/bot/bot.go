@@ -167,7 +167,7 @@ func (b *Bot) onMessageCreate(s *discordgo.Session, m *discordgo.MessageCreate) 
 
 	if config != nil && config.Enabled {
 		logger.Debug("Message received in tracked channel %s, resetting timer", channel.Name)
-		now := time.Now().UTC() // Always store in UTC
+		now := normalizeTimestamp(time.Now())
 		if err := b.updateLastActivity(channel.GuildID, m.ChannelID, &now); err != nil {
 			logger.Error("Failed to update last activity: %v", err)
 		}

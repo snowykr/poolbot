@@ -2,6 +2,7 @@ package bot
 
 import (
 	"context"
+	stdErrors "errors"
 	"fmt"
 	"time"
 
@@ -10,6 +11,8 @@ import (
 	"poolbot/internal/logger"
 	"poolbot/internal/models"
 )
+
+var errPartialDelete = stdErrors.New("partial delete in periodic purge")
 
 func (b *Bot) startCleanupTask(channel *discordgo.Channel, interval int, lastActivity *time.Time) error {
 	taskKey := fmt.Sprintf("%s:%s", channel.GuildID, channel.ID)
@@ -98,9 +101,22 @@ func (b *Bot) startCleanupTask(channel *discordgo.Channel, interval int, lastAct
 
 		select {
 		case <-timer.C:
-			logger.Info("Executing scheduled cleanup for channel %s", channel.Name)
-			if err := b.executeCleanup(channel); err != nil {
-				logger.Error("Failed to execute cleanup for channel %s: %v", channel.Name, err)
+			purgeCutoff := time.Now().UTC().Truncate(time.Millisecond)
+			for {
+				logger.Info("Executing scheduled cleanup for channel %s", channel.Name)
+				if err := b.executeCleanup(channel, taskKey, task, ctx, lastActivity, purgeCutoff); err != nil {
+					logger.Error("Failed to execute cleanup for channel %s: %v", channel.Name, err)
+					if stdErrors.Is(err, errPartialDelete) {
+						b.discardCurrentCleanupTask(taskKey, task)
+						return
+					}
+					if !waitForCleanupRetry(ctx, PageSleep) {
+						logger.Debug("Cleanup task cancelled for channel %s", channel.Name)
+						return
+					}
+					continue
+				}
+				return
 			}
 		case <-ctx.Done():
 			// Drain timer if not fired
@@ -117,62 +133,51 @@ func (b *Bot) startCleanupTask(channel *discordgo.Channel, interval int, lastAct
 	return nil
 }
 
-func (b *Bot) executeCleanup(channel *discordgo.Channel) error {
-	messages, err := b.session.ChannelMessages(channel.ID, MessageFetchBatchSize, "", "", "")
+func (b *Bot) executeCleanup(channel *discordgo.Channel, taskKey string, task *CleanupTask, ctx context.Context, armedLastActivity *time.Time, purgeCutoff time.Time) error {
+	shouldContinue, err := b.shouldContinueCleanupRun(channel.GuildID, channel.ID, taskKey, task, ctx, armedLastActivity)
 	if err != nil {
-		return fmt.Errorf("failed to fetch messages: %w", err)
+		return err
 	}
-
-	deleted := 0
-	if len(messages) > 0 {
-		messageIDs := make([]string, 0, len(messages))
-		for _, msg := range messages {
-			messageIDs = append(messageIDs, msg.ID)
-		}
-
-		deleted = b.deleteMessages(channel.ID, messageIDs)
-
-		if deleted > 0 {
-			logger.Info("Deleted %d messages in channel %s", deleted, channel.Name)
-			time.Sleep(PageSleep)
-		}
-	}
-
-	// Clear last activity regardless of deletion result
-	if err := b.db.UpdateLastActivity(channel.GuildID, channel.ID, nil); err != nil {
-		logger.Error("Failed to clear last activity: %v", err)
-	}
-
-	taskKey := fmt.Sprintf("%s:%s", channel.GuildID, channel.ID)
-
-	// Read task info under lock, then cancel outside lock
-	b.cleanupTasksMux.Lock()
-	task, exists := b.removeCleanupTaskLocked(taskKey)
-	b.cleanupTasksMux.Unlock()
-
-	if !exists {
-		logger.Warn("No cleanup task found for channel %s after cleanup", channel.Name)
+	if !shouldContinue {
 		return nil
 	}
 
-	// Cancel old task outside the lock
-	interval := task.Interval
-	if task.cancel != nil {
-		task.cancel()
+	deleted, err := runPeriodicPurge(
+		func(beforeID string) ([]*discordgo.Message, error) {
+			return b.session.ChannelMessages(channel.ID, MessageFetchBatchSize, beforeID, "", "")
+		},
+		func(messageIDs []string) int {
+			return b.deleteMessages(channel.ID, messageIDs)
+		},
+		func() (bool, error) {
+			return b.shouldContinueCleanupRun(channel.GuildID, channel.ID, taskKey, task, ctx, armedLastActivity)
+		},
+		purgeCutoff,
+		time.Sleep,
+	)
+	if err != nil {
+		return err
 	}
 
-	// Only restart task if messages were deleted
+	if !b.isCleanupTaskCurrent(taskKey, task) {
+		return nil
+	}
+
+	cleared, err := b.db.ClearLastActivityIfMatches(channel.GuildID, channel.ID, armedLastActivity)
+	if err != nil {
+		return fmt.Errorf("failed to clear last activity: %w", err)
+	}
+	if !cleared {
+		logger.Debug("Skipping cleanup finalization for channel %s because activity changed during purge", channel.Name)
+		return nil
+	}
+
+	b.discardCurrentCleanupTask(taskKey, task)
+
 	if deleted > 0 {
 		logger.Info("Scheduled cleanup completed in channel %s, deleted %d messages", channel.Name, deleted)
-		logger.Debug("Restarting cleanup task for channel %s after cleanup", channel.Name)
-		if err := b.startCleanupTask(channel, interval, nil); err != nil {
-			logger.Error("Failed to restart cleanup task: %v", err)
-			return err
-		}
 	} else {
 		logger.Info("Scheduled cleanup completed in channel %s, no messages to delete. Task suspended until next message.", channel.Name)
-		// Keep config enabled in DB so new messages will restart the task
-		// Task will be restarted by updateLastActivity when a new message arrives
 	}
 
 	return nil
@@ -226,6 +231,152 @@ func (b *Bot) executeImmediateCleanup(channel *discordgo.Channel, duration *time
 	}
 
 	return deleted, nil
+}
+
+func runPeriodicPurge(
+	fetchPage func(beforeID string) ([]*discordgo.Message, error),
+	deletePage func(messageIDs []string) int,
+	shouldContinue func() (bool, error),
+	cutoff time.Time,
+	sleep func(time.Duration),
+) (int, error) {
+	deleted := 0
+	beforeID := ""
+
+	for {
+		shouldContinueRun, err := shouldContinue()
+		if err != nil {
+			return deleted, err
+		}
+		if !shouldContinueRun {
+			return deleted, nil
+		}
+
+		messages, err := fetchPage(beforeID)
+		if err != nil {
+			return deleted, fmt.Errorf("failed to fetch messages: %w", err)
+		}
+
+		if len(messages) == 0 {
+			return deleted, nil
+		}
+
+		messageIDs := filterMessageIDsBeforeCutoff(messages, cutoff)
+		if len(messageIDs) > 0 {
+			pageDeleted := deletePage(messageIDs)
+			deleted += pageDeleted
+			if pageDeleted != len(messageIDs) {
+				return deleted, fmt.Errorf("%w: deleted %d of %d messages", errPartialDelete, pageDeleted, len(messageIDs))
+			}
+		}
+
+		if len(messages) < MessageFetchBatchSize {
+			return deleted, nil
+		}
+
+		beforeID = messages[len(messages)-1].ID
+
+		shouldContinueRun, err = shouldContinue()
+		if err != nil {
+			return deleted, err
+		}
+		if !shouldContinueRun {
+			return deleted, nil
+		}
+
+		sleep(PageSleep)
+	}
+}
+
+func filterMessageIDsBeforeCutoff(messages []*discordgo.Message, cutoff time.Time) []string {
+	messageIDs := make([]string, 0, len(messages))
+	for _, msg := range messages {
+		msgTime, err := discordgo.SnowflakeTimestamp(msg.ID)
+		if err != nil {
+			continue
+		}
+		if !msgTime.Before(cutoff) {
+			continue
+		}
+		messageIDs = append(messageIDs, msg.ID)
+	}
+
+	return messageIDs
+}
+
+func (b *Bot) shouldContinueCleanupRun(guildID, channelID, taskKey string, task *CleanupTask, ctx context.Context, armedLastActivity *time.Time) (bool, error) {
+	select {
+	case <-ctx.Done():
+		return false, nil
+	default:
+	}
+
+	if !b.isCleanupTaskCurrent(taskKey, task) {
+		return false, nil
+	}
+
+	config, err := b.db.GetChannelConfig(guildID, channelID)
+	if err != nil {
+		return false, fmt.Errorf("failed to get channel config during cleanup run: %w", err)
+	}
+	if config == nil || !config.Enabled {
+		return false, nil
+	}
+
+	return timestampsEqual(config.LastActivity, armedLastActivity), nil
+}
+
+func (b *Bot) isCleanupTaskCurrent(taskKey string, task *CleanupTask) bool {
+	b.cleanupTasksMux.RLock()
+	defer b.cleanupTasksMux.RUnlock()
+
+	currentTask, exists := b.cleanupTasks[taskKey]
+	return exists && currentTask == task
+}
+
+func (b *Bot) discardCurrentCleanupTask(taskKey string, task *CleanupTask) {
+	b.cleanupTasksMux.Lock()
+	currentTask, exists := b.cleanupTasks[taskKey]
+	if !exists || currentTask != task {
+		b.cleanupTasksMux.Unlock()
+		return
+	}
+	delete(b.cleanupTasks, taskKey)
+	b.cleanupTasksMux.Unlock()
+
+	if task.cancel != nil {
+		task.cancel()
+	}
+}
+
+func timestampsEqual(a, b *time.Time) bool {
+	if a == nil || b == nil {
+		return a == nil && b == nil
+	}
+
+	return normalizeTimestamp(*a).Equal(normalizeTimestamp(*b))
+}
+
+func normalizeTimestamp(ts time.Time) time.Time {
+	return ts.UTC().Truncate(time.Microsecond)
+}
+
+func waitForCleanupRetry(ctx context.Context, delay time.Duration) bool {
+	retryTimer := time.NewTimer(delay)
+	defer retryTimer.Stop()
+
+	select {
+	case <-retryTimer.C:
+		return true
+	case <-ctx.Done():
+		if !retryTimer.Stop() {
+			select {
+			case <-retryTimer.C:
+			default:
+			}
+		}
+		return false
+	}
 }
 
 // deleteMessages attempts bulk delete first, falls back to individual deletion on failure.
