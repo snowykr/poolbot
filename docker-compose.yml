@@ -45,12 +45,12 @@ services:
     working_dir: /app
     stdin_open: true
     tty: true
-    healthcheck:
-      test: ["CMD", "pgrep", "-f", "poolbot"]
-      interval: 30s
-      timeout: 10s
-      retries: 3
-      start_period: 10s
+    # healthcheck:
+      # test: ["CMD", "pgrep", "-f", "poolbot"]
+      # interval: 30s
+      # timeout: 10s
+      # retries: 3
+      # start_period: 10s
 
 networks:
   poolbot_network:
