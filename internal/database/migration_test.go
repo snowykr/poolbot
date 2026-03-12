@@ -97,8 +97,26 @@ type postgresTestContainer struct {
 	dsn string
 }
 
+func requireDockerPostgres(t *testing.T) {
+	t.Helper()
+
+	if testing.Short() {
+		t.Skip("skipping Docker-backed Postgres migration test in short mode")
+	}
+
+	if _, err := exec.LookPath("docker"); err != nil {
+		t.Skipf("skipping Docker-backed Postgres migration test: docker not found: %v", err)
+	}
+
+	cmd := exec.Command("docker", "info")
+	if output, err := cmd.CombinedOutput(); err != nil {
+		t.Skipf("skipping Docker-backed Postgres migration test: docker unavailable: %v\n%s", err, strings.TrimSpace(string(output)))
+	}
+}
+
 func newPostgresTestContainer(t *testing.T) postgresTestContainer {
 	t.Helper()
+	requireDockerPostgres(t)
 
 	name := fmt.Sprintf("poolbot-db-test-%d", time.Now().UnixNano())
 	password := randomTestPassword(t)
