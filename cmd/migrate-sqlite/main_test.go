@@ -163,6 +163,74 @@ func TestUpsertChannelsSkipsOlderSnapshot(t *testing.T) {
 	}
 }
 
+func TestUpsertTTSChannelsSkipsOlderSnapshotAfterNewerImport(t *testing.T) {
+	db := setupSQLiteTTSUpsertDB(t)
+
+	createdAt := time.Date(2024, 4, 1, 10, 0, 0, 0, time.UTC)
+	oldUpdated := time.Date(2024, 4, 2, 10, 0, 0, 0, time.UTC)
+	insertRawTTSChannel(t, db, "guild-1", "channel-1", false, createdAt, oldUpdated)
+
+	newUpdated := time.Date(2024, 4, 3, 10, 0, 0, 0, time.UTC)
+	upsertTTSChannelsInTx(t, db, []ttsChannelRecord{{
+		GuildID:   "guild-1",
+		ChannelID: "channel-1",
+		Enabled:   true,
+		CreatedAt: createdAt,
+		UpdatedAt: newUpdated,
+	}})
+
+	olderUpdated := time.Date(2024, 4, 2, 12, 0, 0, 0, time.UTC)
+	upsertTTSChannelsInTx(t, db, []ttsChannelRecord{{
+		GuildID:   "guild-1",
+		ChannelID: "channel-1",
+		Enabled:   false,
+		CreatedAt: createdAt,
+		UpdatedAt: olderUpdated,
+	}})
+
+	enabled, updatedAt := fetchTTSChannelFields(t, db, "guild-1", "channel-1")
+	if !enabled {
+		t.Fatal("expected newer enabled value to remain after older import")
+	}
+	if !updatedAt.Equal(newUpdated) {
+		t.Fatalf("expected updated_at %s, got %s", newUpdated.Format(time.RFC3339Nano), updatedAt.Format(time.RFC3339Nano))
+	}
+}
+
+func TestUpsertTTSUserVoicesSkipsOlderSnapshotAfterNewerImport(t *testing.T) {
+	db := setupSQLiteTTSUpsertDB(t)
+
+	createdAt := time.Date(2024, 5, 1, 10, 0, 0, 0, time.UTC)
+	oldUpdated := time.Date(2024, 5, 2, 10, 0, 0, 0, time.UTC)
+	insertRawTTSUserVoice(t, db, "user-1", "guild-1", "male1", createdAt, oldUpdated)
+
+	newUpdated := time.Date(2024, 5, 3, 10, 0, 0, 0, time.UTC)
+	upsertTTSUserVoicesInTx(t, db, []ttsUserVoiceRecord{{
+		UserID:    "user-1",
+		GuildID:   "guild-1",
+		Voice:     "female2",
+		CreatedAt: createdAt,
+		UpdatedAt: newUpdated,
+	}})
+
+	olderUpdated := time.Date(2024, 5, 2, 12, 0, 0, 0, time.UTC)
+	upsertTTSUserVoicesInTx(t, db, []ttsUserVoiceRecord{{
+		UserID:    "user-1",
+		GuildID:   "guild-1",
+		Voice:     "male2",
+		CreatedAt: createdAt,
+		UpdatedAt: olderUpdated,
+	}})
+
+	voice, updatedAt := fetchTTSUserVoiceFields(t, db, "user-1", "guild-1")
+	if voice != "female2" {
+		t.Fatalf("expected newer voice to remain, got %q", voice)
+	}
+	if !updatedAt.Equal(newUpdated) {
+		t.Fatalf("expected updated_at %s, got %s", newUpdated.Format(time.RFC3339Nano), updatedAt.Format(time.RFC3339Nano))
+	}
+}
+
 func setupSQLiteChannelsDB(t *testing.T) *sql.DB {
 	t.Helper()
 
@@ -221,6 +289,43 @@ func setupSQLiteUpsertDB(t *testing.T) *sql.DB {
 	`)
 	if err != nil {
 		t.Fatalf("failed to create channels table: %v", err)
+	}
+
+	return db
+}
+
+func setupSQLiteTTSUpsertDB(t *testing.T) *sql.DB {
+	t.Helper()
+
+	dbPath := filepath.Join(t.TempDir(), "tts-upsert.db")
+	db, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatalf("failed to open sqlite db: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = db.Close()
+	})
+
+	_, err = db.Exec(`
+		CREATE TABLE tts_channels (
+			guild_id TEXT NOT NULL,
+			channel_id TEXT NOT NULL,
+			enabled INTEGER,
+			created_at TEXT,
+			updated_at TEXT,
+			PRIMARY KEY (guild_id, channel_id)
+		);
+		CREATE TABLE tts_user_voices (
+			user_id TEXT NOT NULL,
+			guild_id TEXT NOT NULL,
+			voice TEXT,
+			created_at TEXT,
+			updated_at TEXT,
+			PRIMARY KEY (user_id, guild_id)
+		)
+	`)
+	if err != nil {
+		t.Fatalf("failed to create tts tables: %v", err)
 	}
 
 	return db
@@ -348,6 +453,76 @@ func upsertChannelsInTx(t *testing.T, db *sql.DB, records []channelRecord) {
 	}
 }
 
+func upsertTTSChannelsInTx(t *testing.T, db *sql.DB, records []ttsChannelRecord) {
+	t.Helper()
+
+	tx, err := db.Begin()
+	if err != nil {
+		t.Fatalf("failed to begin transaction: %v", err)
+	}
+	defer func() {
+		_ = tx.Rollback()
+	}()
+
+	if err := upsertTTSChannels(tx, records); err != nil {
+		t.Fatalf("upsertTTSChannels returned error: %v", err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatalf("failed to commit transaction: %v", err)
+	}
+}
+
+func upsertTTSUserVoicesInTx(t *testing.T, db *sql.DB, records []ttsUserVoiceRecord) {
+	t.Helper()
+
+	tx, err := db.Begin()
+	if err != nil {
+		t.Fatalf("failed to begin transaction: %v", err)
+	}
+	defer func() {
+		_ = tx.Rollback()
+	}()
+
+	if err := upsertTTSUserVoices(tx, records); err != nil {
+		t.Fatalf("upsertTTSUserVoices returned error: %v", err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatalf("failed to commit transaction: %v", err)
+	}
+}
+
+func insertRawTTSChannel(t *testing.T, db *sql.DB, guildID string, channelID string, enabled bool, createdAt time.Time, updatedAt time.Time) {
+	t.Helper()
+
+	_, err := db.Exec(
+		`INSERT INTO tts_channels (guild_id, channel_id, enabled, created_at, updated_at) VALUES (?, ?, ?, ?, ?)`,
+		guildID,
+		channelID,
+		boolToInt(enabled),
+		createdAt.Format(time.RFC3339Nano),
+		updatedAt.Format(time.RFC3339Nano),
+	)
+	if err != nil {
+		t.Fatalf("failed to insert raw tts channel: %v", err)
+	}
+}
+
+func insertRawTTSUserVoice(t *testing.T, db *sql.DB, userID string, guildID string, voice string, createdAt time.Time, updatedAt time.Time) {
+	t.Helper()
+
+	_, err := db.Exec(
+		`INSERT INTO tts_user_voices (user_id, guild_id, voice, created_at, updated_at) VALUES (?, ?, ?, ?, ?)`,
+		userID,
+		guildID,
+		voice,
+		createdAt.Format(time.RFC3339Nano),
+		updatedAt.Format(time.RFC3339Nano),
+	)
+	if err != nil {
+		t.Fatalf("failed to insert raw tts voice: %v", err)
+	}
+}
+
 func fetchChannelFields(t *testing.T, db *sql.DB, guildID string, channelID string) (string, time.Time, *time.Time) {
 	t.Helper()
 
@@ -377,6 +552,50 @@ func fetchChannelFields(t *testing.T, db *sql.DB, guildID string, channelID stri
 		t.Fatalf("failed to parse last_activity: %v", err)
 	}
 	return option, updatedAt, &lastActivity
+}
+
+func fetchTTSChannelFields(t *testing.T, db *sql.DB, guildID string, channelID string) (bool, time.Time) {
+	t.Helper()
+
+	var enabled int
+	var updatedAtRaw string
+	row := db.QueryRow(
+		`SELECT enabled, updated_at FROM tts_channels WHERE guild_id = ? AND channel_id = ?`,
+		guildID,
+		channelID,
+	)
+	if err := row.Scan(&enabled, &updatedAtRaw); err != nil {
+		t.Fatalf("failed to fetch tts channel fields: %v", err)
+	}
+
+	updatedAt, err := parseTimeValueForTest(updatedAtRaw)
+	if err != nil {
+		t.Fatalf("failed to parse tts channel updated_at: %v", err)
+	}
+
+	return enabled != 0, updatedAt
+}
+
+func fetchTTSUserVoiceFields(t *testing.T, db *sql.DB, userID string, guildID string) (string, time.Time) {
+	t.Helper()
+
+	var voice string
+	var updatedAtRaw string
+	row := db.QueryRow(
+		`SELECT voice, updated_at FROM tts_user_voices WHERE user_id = ? AND guild_id = ?`,
+		userID,
+		guildID,
+	)
+	if err := row.Scan(&voice, &updatedAtRaw); err != nil {
+		t.Fatalf("failed to fetch tts voice fields: %v", err)
+	}
+
+	updatedAt, err := parseTimeValueForTest(updatedAtRaw)
+	if err != nil {
+		t.Fatalf("failed to parse tts voice updated_at: %v", err)
+	}
+
+	return voice, updatedAt
 }
 
 func parseTimeValueForTest(value string) (time.Time, error) {

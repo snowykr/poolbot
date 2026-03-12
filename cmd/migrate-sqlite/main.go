@@ -1,3 +1,4 @@
+// Package main migrates legacy SQLite data into PostgreSQL.
 package main
 
 import (
@@ -75,7 +76,9 @@ func run() error {
 	if err != nil {
 		return err
 	}
-	defer sourceDB.Close()
+	defer func() {
+		_ = sourceDB.Close()
+	}()
 
 	channels, err := loadChannels(sourceDB)
 	if err != nil {
@@ -114,7 +117,9 @@ func run() error {
 	if err != nil {
 		return err
 	}
-	defer targetDB.Close()
+	defer func() {
+		_ = targetDB.Close()
+	}()
 
 	if err := targetDB.Migrate(); err != nil {
 		return err
@@ -132,13 +137,7 @@ func run() error {
 		}
 	}()
 
-	if err := upsertChannels(tx, channels); err != nil {
-		return err
-	}
-	if err := upsertTTSChannels(tx, ttsChannels); err != nil {
-		return err
-	}
-	if err := upsertTTSUserVoices(tx, ttsUserVoices); err != nil {
+	if err := importRecords(tx, channels, ttsChannels, ttsUserVoices); err != nil {
 		return err
 	}
 
@@ -212,7 +211,7 @@ func openSQLite(path string) (*sql.DB, error) {
 	}
 
 	if err := db.Ping(); err != nil {
-		db.Close()
+		_ = db.Close()
 		return nil, fmt.Errorf("failed to ping SQLite database: %w", err)
 	}
 
@@ -243,7 +242,9 @@ func loadChannels(db *sql.DB) ([]channelRecord, error) {
 	if err != nil {
 		return nil, fmt.Errorf("failed to read channels from SQLite: %w", err)
 	}
-	defer rows.Close()
+	defer func() {
+		_ = rows.Close()
+	}()
 
 	var records []channelRecord
 	for rows.Next() {
@@ -332,7 +333,9 @@ func loadTTSChannels(db *sql.DB) ([]ttsChannelRecord, bool, error) {
 	if err != nil {
 		return nil, false, fmt.Errorf("failed to read tts_channels from SQLite: %w", err)
 	}
-	defer rows.Close()
+	defer func() {
+		_ = rows.Close()
+	}()
 
 	var records []ttsChannelRecord
 	for rows.Next() {
@@ -397,7 +400,9 @@ func loadTTSUserVoices(db *sql.DB) ([]ttsUserVoiceRecord, bool, error) {
 	if err != nil {
 		return nil, false, fmt.Errorf("failed to read tts_user_voices from SQLite: %w", err)
 	}
-	defer rows.Close()
+	defer func() {
+		_ = rows.Close()
+	}()
 
 	var records []ttsUserVoiceRecord
 	for rows.Next() {
@@ -469,7 +474,9 @@ func upsertChannels(tx *sql.Tx, records []channelRecord) error {
 	if err != nil {
 		return fmt.Errorf("failed to prepare channels upsert: %w", err)
 	}
-	defer stmt.Close()
+	defer func() {
+		_ = stmt.Close()
+	}()
 
 	for _, record := range records {
 		if _, err := stmt.Exec(
@@ -483,6 +490,47 @@ func upsertChannels(tx *sql.Tx, records []channelRecord) error {
 			record.UpdatedAt,
 		); err != nil {
 			return fmt.Errorf("failed to upsert channel %s/%s: %w", record.GuildID, record.ChannelID, err)
+		}
+	}
+
+	return nil
+}
+
+func importRecords(tx *sql.Tx, channels []channelRecord, ttsChannels []ttsChannelRecord, ttsUserVoices []ttsUserVoiceRecord) (err error) {
+	if err = setMigrationTimestampTriggers(tx, false); err != nil {
+		return err
+	}
+	defer func() {
+		restoreErr := setMigrationTimestampTriggers(tx, true)
+		if err == nil && restoreErr != nil {
+			err = restoreErr
+		}
+	}()
+
+	if err = upsertChannels(tx, channels); err != nil {
+		return err
+	}
+	if err = upsertTTSChannels(tx, ttsChannels); err != nil {
+		return err
+	}
+	return upsertTTSUserVoices(tx, ttsUserVoices)
+}
+
+func setMigrationTimestampTriggers(tx *sql.Tx, enabled bool) error {
+	action := "DISABLE"
+	if enabled {
+		action = "ENABLE"
+	}
+
+	statements := []string{
+		fmt.Sprintf("ALTER TABLE channels %s TRIGGER update_channels_timestamp", action),
+		fmt.Sprintf("ALTER TABLE tts_channels %s TRIGGER update_tts_channels_timestamp", action),
+		fmt.Sprintf("ALTER TABLE tts_user_voices %s TRIGGER update_tts_user_voices_timestamp", action),
+	}
+
+	for _, statement := range statements {
+		if _, err := tx.Exec(statement); err != nil {
+			return fmt.Errorf("failed to %s migration timestamp trigger: %w", strings.ToLower(action), err)
 		}
 	}
 
@@ -505,13 +553,19 @@ func upsertTTSChannels(tx *sql.Tx, records []ttsChannelRecord) error {
 		VALUES ($1, $2, $3, $4, $5)
 		ON CONFLICT (guild_id, channel_id) DO UPDATE SET
 			enabled = EXCLUDED.enabled,
-			created_at = LEAST(tts_channels.created_at, EXCLUDED.created_at)
+			created_at = CASE
+				WHEN tts_channels.created_at < EXCLUDED.created_at THEN tts_channels.created_at
+				ELSE EXCLUDED.created_at
+			END,
+			updated_at = EXCLUDED.updated_at
 		WHERE EXCLUDED.updated_at > tts_channels.updated_at
 	`)
 	if err != nil {
 		return fmt.Errorf("failed to prepare tts_channels upsert: %w", err)
 	}
-	defer stmt.Close()
+	defer func() {
+		_ = stmt.Close()
+	}()
 
 	for _, record := range records {
 		if _, err := stmt.Exec(
@@ -544,13 +598,19 @@ func upsertTTSUserVoices(tx *sql.Tx, records []ttsUserVoiceRecord) error {
 		VALUES ($1, $2, $3, $4, $5)
 		ON CONFLICT (user_id, guild_id) DO UPDATE SET
 			voice = EXCLUDED.voice,
-			created_at = LEAST(tts_user_voices.created_at, EXCLUDED.created_at)
+			created_at = CASE
+				WHEN tts_user_voices.created_at < EXCLUDED.created_at THEN tts_user_voices.created_at
+				ELSE EXCLUDED.created_at
+			END,
+			updated_at = EXCLUDED.updated_at
 		WHERE EXCLUDED.updated_at > tts_user_voices.updated_at
 	`)
 	if err != nil {
 		return fmt.Errorf("failed to prepare tts_user_voices upsert: %w", err)
 	}
-	defer stmt.Close()
+	defer func() {
+		_ = stmt.Close()
+	}()
 
 	for _, record := range records {
 		if _, err := stmt.Exec(
