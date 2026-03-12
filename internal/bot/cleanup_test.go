@@ -422,10 +422,18 @@ func TestTimerWorkerUsesCutoffBasedTTL(t *testing.T) {
 func TestTimerWorkerStopsOnCancel(t *testing.T) {
 	b := newTestBot()
 	channel := &discordgo.Channel{ID: "channel-1", GuildID: "guild-1", Name: "timer-room"}
+	taskKey := fmt.Sprintf("%s:%s", channel.GuildID, channel.ID)
 	fetchStarted := make(chan struct{})
-	stopped := make(chan struct{})
+	done := make(chan struct{})
 	waitCalls := 0
 	fetchCalls := 0
+	ctx, cancel := context.WithCancel(context.Background())
+	task := &CleanupTask{
+		ChannelID: channel.ID,
+		Interval:  600,
+		Mode:      CleanupModeTimer,
+		cancel:    cancel,
+	}
 
 	b.getChannelConfigFn = func(guildID, channelID string) (*models.Channel, error) {
 		return &models.Channel{GuildID: guildID, ChannelID: channelID, Enabled: true, Option: CleanupModeTimer, Interval: 600}, nil
@@ -436,7 +444,6 @@ func TestTimerWorkerStopsOnCancel(t *testing.T) {
 			return true
 		}
 		<-ctx.Done()
-		close(stopped)
 		return false
 	}
 	b.fetchChannelMessagesPageFn = func(channelID, beforeID string) ([]*discordgo.Message, error) {
@@ -447,9 +454,14 @@ func TestTimerWorkerStopsOnCancel(t *testing.T) {
 		return nil, nil
 	}
 
-	if err := b.startTimerCleanupTask(channel, 600, 0); err != nil {
-		t.Fatalf("startTimerCleanupTask returned error: %v", err)
-	}
+	b.cleanupTasksMux.Lock()
+	b.setCleanupTaskLocked(taskKey, task)
+	b.cleanupTasksMux.Unlock()
+
+	go func() {
+		defer close(done)
+		b.runTimerCleanupLoop(ctx, channel, taskKey, task, 600*time.Second, 0, time.Minute)
+	}()
 
 	select {
 	case <-fetchStarted:
@@ -460,12 +472,15 @@ func TestTimerWorkerStopsOnCancel(t *testing.T) {
 	b.cancelCleanupTaskRuntime(channel.GuildID, channel.ID)
 
 	select {
-	case <-stopped:
+	case <-done:
 	case <-time.After(time.Second):
 		t.Fatal("expected timer worker to stop after cancellation")
 	}
 
-	if _, exists := b.cleanupTasks[fmt.Sprintf("%s:%s", channel.GuildID, channel.ID)]; exists {
+	b.cleanupTasksMux.RLock()
+	_, exists := b.cleanupTasks[taskKey]
+	b.cleanupTasksMux.RUnlock()
+	if exists {
 		t.Fatal("expected cancelled timer task to be removed from registry")
 	}
 	if fetchCalls != 1 {
