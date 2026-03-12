@@ -9,6 +9,7 @@ import (
 	"poolbot/internal/models"
 )
 
+// GetChannelConfig returns the stored cleanup configuration for a channel.
 func (d *Database) GetChannelConfig(guildID, channelID string) (*models.Channel, error) {
 	query := `
 		SELECT id, guild_id, channel_id, enabled, option, interval, last_activity, created_at, updated_at
@@ -45,6 +46,7 @@ func (d *Database) GetChannelConfig(guildID, channelID string) (*models.Channel,
 	return &ch, nil
 }
 
+// UpsertChannelConfig inserts or updates a channel cleanup configuration.
 func (d *Database) UpsertChannelConfig(config *models.ChannelConfig) error {
 	query := `
 		INSERT INTO channels (guild_id, channel_id, enabled, option, interval, last_activity)
@@ -77,6 +79,7 @@ func (d *Database) UpsertChannelConfig(config *models.ChannelConfig) error {
 	return nil
 }
 
+// ReplaceChannelConfig replaces a channel cleanup configuration with normalized values.
 func (d *Database) ReplaceChannelConfig(config *models.ChannelConfig, now time.Time) error {
 	if config == nil {
 		return fmt.Errorf("channel config is nil")
@@ -138,6 +141,7 @@ func (d *Database) ReplaceChannelConfig(config *models.ChannelConfig, now time.T
 	return nil
 }
 
+// UpdateLastActivity updates the last activity timestamp for a channel.
 func (d *Database) UpdateLastActivity(guildID, channelID string, lastActivity *time.Time) error {
 	query := `
 		UPDATE channels
@@ -162,6 +166,7 @@ func (d *Database) UpdateLastActivity(guildID, channelID string, lastActivity *t
 	return nil
 }
 
+// UpdateLastActivityIfInactiveAndEnabled updates last activity for active inactive-mode rows only.
 func (d *Database) UpdateLastActivityIfInactiveAndEnabled(guildID, channelID string, lastActivity *time.Time) (bool, error) {
 	query := `
 		UPDATE channels
@@ -185,6 +190,7 @@ func (d *Database) UpdateLastActivityIfInactiveAndEnabled(guildID, channelID str
 	return rowsAffected > 0, nil
 }
 
+// ClearLastActivityIfMatches clears last activity when the stored value matches the expected snapshot.
 func (d *Database) ClearLastActivityIfMatches(guildID, channelID string, expected *time.Time) (bool, error) {
 	if expected != nil {
 		normalized := expected.UTC().Truncate(time.Microsecond)
@@ -212,6 +218,7 @@ func (d *Database) ClearLastActivityIfMatches(guildID, channelID string, expecte
 	return rowsAffected > 0, nil
 }
 
+// RemoveChannelConfig deletes a stored cleanup configuration for a channel.
 func (d *Database) RemoveChannelConfig(guildID, channelID string) error {
 	query := `DELETE FROM channels WHERE guild_id = $1 AND channel_id = $2`
 
@@ -227,6 +234,7 @@ func (d *Database) RemoveChannelConfig(guildID, channelID string) error {
 	return nil
 }
 
+// GetAllEnabledChannels returns every enabled channel cleanup configuration.
 func (d *Database) GetAllEnabledChannels() ([]*models.Channel, error) {
 	query := `
 		SELECT id, guild_id, channel_id, enabled, option, interval, last_activity, created_at, updated_at
@@ -239,10 +247,7 @@ func (d *Database) GetAllEnabledChannels() ([]*models.Channel, error) {
 		return nil, fmt.Errorf("failed to get enabled channels: %w", err)
 	}
 	defer func() {
-		if err := rows.Close(); err != nil {
-			// rows.Close() errors are typically non-critical in read operations
-			// The main function error will be returned if data retrieval failed
-		}
+		_ = rows.Close()
 	}()
 
 	var channels []*models.Channel
