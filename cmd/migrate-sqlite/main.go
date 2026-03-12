@@ -233,7 +233,7 @@ func loadChannels(db *sql.DB) ([]channelRecord, error) {
 			guild_id,
 			channel_id,
 			COALESCE(enabled, 1) AS enabled,
-			COALESCE(option, 'periodic') AS option,
+			option,
 			COALESCE(CAST(interval AS INTEGER), 3600) AS interval,
 			last_activity,
 			COALESCE(created_at, CURRENT_TIMESTAMP) AS created_at,
@@ -249,6 +249,7 @@ func loadChannels(db *sql.DB) ([]channelRecord, error) {
 	for rows.Next() {
 		var record channelRecord
 		var enabledValue any
+		var optionValue any
 		var intervalValue any
 		var lastActivityValue any
 		var createdAtValue any
@@ -258,7 +259,7 @@ func loadChannels(db *sql.DB) ([]channelRecord, error) {
 			&record.GuildID,
 			&record.ChannelID,
 			&enabledValue,
-			&record.Option,
+			&optionValue,
 			&intervalValue,
 			&lastActivityValue,
 			&createdAtValue,
@@ -272,9 +273,17 @@ func loadChannels(db *sql.DB) ([]channelRecord, error) {
 			return nil, fmt.Errorf("failed to normalize channels.enabled: %w", err)
 		}
 
+		record.Option, err = normalizeChannelOption(optionValue)
+		if err != nil {
+			return nil, fmt.Errorf("failed to normalize channels.option: %w", err)
+		}
+
 		record.Interval, err = normalizeInt(intervalValue)
 		if err != nil {
 			return nil, fmt.Errorf("failed to normalize channels.interval: %w", err)
+		}
+		if err := validateChannelInterval(record.Option, record.Interval); err != nil {
+			return nil, fmt.Errorf("failed to validate channels.interval: %w", err)
 		}
 
 		record.LastActivity, err = normalizeNullableTime(lastActivityValue)
@@ -426,12 +435,7 @@ func loadTTSUserVoices(db *sql.DB) ([]ttsUserVoiceRecord, bool, error) {
 	return records, true, nil
 }
 
-func upsertChannels(tx *sql.Tx, records []channelRecord) error {
-	if len(records) == 0 {
-		return nil
-	}
-
-	stmt, err := tx.Prepare(`
+const channelsUpsertQuery = `
 		INSERT INTO channels (
 			guild_id,
 			channel_id,
@@ -447,13 +451,21 @@ func upsertChannels(tx *sql.Tx, records []channelRecord) error {
 			enabled = EXCLUDED.enabled,
 			option = EXCLUDED.option,
 			interval = EXCLUDED.interval,
-			last_activity = CASE
-				WHEN EXCLUDED.last_activity IS NOT NULL THEN EXCLUDED.last_activity
-				ELSE channels.last_activity
+			last_activity = EXCLUDED.last_activity,
+			created_at = CASE
+				WHEN channels.created_at < EXCLUDED.created_at THEN channels.created_at
+				ELSE EXCLUDED.created_at
 			END,
-			created_at = LEAST(channels.created_at, EXCLUDED.created_at)
+			updated_at = EXCLUDED.updated_at
 		WHERE EXCLUDED.updated_at > channels.updated_at
-	`)
+	`
+
+func upsertChannels(tx *sql.Tx, records []channelRecord) error {
+	if len(records) == 0 {
+		return nil
+	}
+
+	stmt, err := tx.Prepare(channelsUpsertQuery)
 	if err != nil {
 		return fmt.Errorf("failed to prepare channels upsert: %w", err)
 	}
@@ -590,6 +602,53 @@ func normalizeBool(value any) (bool, error) {
 	default:
 		return false, fmt.Errorf("unsupported boolean type %T", value)
 	}
+}
+
+func normalizeChannelOption(value any) (string, error) {
+	if value == nil {
+		return "inactive", nil
+	}
+
+	switch v := value.(type) {
+	case string:
+		return normalizeChannelOptionString(v)
+	case []byte:
+		return normalizeChannelOptionString(string(v))
+	default:
+		return "", fmt.Errorf("unsupported channels.option type %T", value)
+	}
+}
+
+func normalizeChannelOptionString(raw string) (string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", errors.New("channels.option is empty")
+	}
+
+	normalized := strings.ToLower(trimmed)
+	switch normalized {
+	case "periodic":
+		return "inactive", nil
+	case "inactive", "timer":
+		return normalized, nil
+	default:
+		return "", fmt.Errorf("unsupported channels.option value %q", raw)
+	}
+}
+
+func validateChannelInterval(option string, interval int) error {
+	switch option {
+	case "inactive":
+		if interval <= 0 {
+			return fmt.Errorf("inactive cleanup interval must be greater than 0: %d", interval)
+		}
+	case "timer":
+		if interval < 60 {
+			return fmt.Errorf("timer cleanup interval must be at least 60 seconds: %d", interval)
+		}
+	}
+
+	return nil
 }
 
 func normalizeInt(value any) (int, error) {
