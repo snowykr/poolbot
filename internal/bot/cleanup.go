@@ -84,7 +84,7 @@ func (b *Bot) restartInactiveCleanupRuntimeIfCurrent(channel *discordgo.Channel,
 		expectedTask.cancel()
 	}
 
-	b.launchInactiveCleanupRuntime(channel, taskKey, task, ctx, lastActivity)
+	b.launchInactiveCleanupRuntime(ctx, channel, taskKey, task, lastActivity)
 	return true, nil
 }
 
@@ -101,11 +101,11 @@ func (b *Bot) installInactiveCleanupRuntime(channel *discordgo.Channel, taskKey 
 	b.setCleanupTaskLocked(taskKey, task)
 	b.cleanupTasksMux.Unlock()
 
-	b.launchInactiveCleanupRuntime(channel, taskKey, task, ctx, lastActivity)
+	b.launchInactiveCleanupRuntime(ctx, channel, taskKey, task, lastActivity)
 	return nil
 }
 
-func (b *Bot) launchInactiveCleanupRuntime(channel *discordgo.Channel, taskKey string, task *CleanupTask, ctx context.Context, lastActivity *time.Time) {
+func (b *Bot) launchInactiveCleanupRuntime(ctx context.Context, channel *discordgo.Channel, taskKey string, task *CleanupTask, lastActivity *time.Time) {
 	delay := computeInactiveCleanupDelay(task.Interval, lastActivity)
 	logger.Debug("Starting cleanup task for channel %s with delay %v", channel.Name, delay)
 
@@ -135,7 +135,7 @@ func (b *Bot) launchInactiveCleanupRuntime(channel *discordgo.Channel, taskKey s
 			purgeCutoff := time.Now().UTC().Truncate(time.Millisecond)
 			for {
 				logger.Info("Executing scheduled cleanup for channel %s", channel.Name)
-				if err := b.executeInactiveCleanup(channel, taskKey, task, ctx, lastActivity, purgeCutoff); err != nil {
+				if err := b.executeInactiveCleanup(ctx, channel, taskKey, task, lastActivity, purgeCutoff); err != nil {
 					logger.Error("Failed to execute cleanup for channel %s: %v", channel.Name, err)
 					if stdErrors.Is(err, errPartialDelete) {
 						b.discardCurrentCleanupTask(taskKey, task)
@@ -210,7 +210,7 @@ func (b *Bot) runTimerCleanupLoop(ctx context.Context, channel *discordgo.Channe
 			return
 		}
 
-		keepRunning, err := b.runTimerCleanupSweep(channel, taskKey, task, ctx, ttl)
+		keepRunning, err := b.runTimerCleanupSweep(ctx, channel, taskKey, task, ttl)
 		if err != nil {
 			if !b.isCleanupTaskCurrent(taskKey, task) {
 				logger.Debug("Timer cleanup task replaced for channel %s", channel.Name)
@@ -233,8 +233,8 @@ func (b *Bot) runTimerCleanupLoop(ctx context.Context, channel *discordgo.Channe
 	}
 }
 
-func (b *Bot) runTimerCleanupSweep(channel *discordgo.Channel, taskKey string, task *CleanupTask, ctx context.Context, ttl time.Duration) (bool, error) {
-	shouldContinue, err := b.shouldContinueTimerCleanupRun(channel.GuildID, channel.ID, taskKey, task, ctx)
+func (b *Bot) runTimerCleanupSweep(ctx context.Context, channel *discordgo.Channel, taskKey string, task *CleanupTask, ttl time.Duration) (bool, error) {
+	shouldContinue, err := b.shouldContinueTimerCleanupRun(ctx, channel.GuildID, channel.ID, taskKey, task)
 	if err != nil {
 		return true, err
 	}
@@ -251,7 +251,7 @@ func (b *Bot) runTimerCleanupSweep(channel *discordgo.Channel, taskKey string, t
 			return b.deleteChannelMessages(channel.ID, messageIDs)
 		},
 		func() (bool, error) {
-			return b.shouldContinueTimerCleanupRun(channel.GuildID, channel.ID, taskKey, task, ctx)
+			return b.shouldContinueTimerCleanupRun(ctx, channel.GuildID, channel.ID, taskKey, task)
 		},
 		cutoff,
 		func(delay time.Duration) {
@@ -261,7 +261,7 @@ func (b *Bot) runTimerCleanupSweep(channel *discordgo.Channel, taskKey string, t
 		return true, err
 	}
 
-	shouldContinue, err = b.shouldContinueTimerCleanupRun(channel.GuildID, channel.ID, taskKey, task, ctx)
+	shouldContinue, err = b.shouldContinueTimerCleanupRun(ctx, channel.GuildID, channel.ID, taskKey, task)
 	if err != nil {
 		return true, err
 	}
@@ -281,7 +281,7 @@ func (b *Bot) cancelCleanupTaskRuntime(guildID, channelID string) {
 	}
 }
 
-func (b *Bot) shouldContinueTimerCleanupRun(guildID, channelID, taskKey string, task *CleanupTask, ctx context.Context) (bool, error) {
+func (b *Bot) shouldContinueTimerCleanupRun(ctx context.Context, guildID, channelID, taskKey string, task *CleanupTask) (bool, error) {
 	select {
 	case <-ctx.Done():
 		return false, nil
@@ -312,8 +312,8 @@ func (b *Bot) shouldContinueTimerCleanupRun(guildID, channelID, taskKey string, 
 	return true, nil
 }
 
-func (b *Bot) executeInactiveCleanup(channel *discordgo.Channel, taskKey string, task *CleanupTask, ctx context.Context, armedLastActivity *time.Time, purgeCutoff time.Time) error {
-	shouldContinue, err := b.shouldContinueCleanupRun(channel.GuildID, channel.ID, taskKey, task, ctx, armedLastActivity)
+func (b *Bot) executeInactiveCleanup(ctx context.Context, channel *discordgo.Channel, taskKey string, task *CleanupTask, armedLastActivity *time.Time, purgeCutoff time.Time) error {
+	shouldContinue, err := b.shouldContinueCleanupRun(ctx, channel.GuildID, channel.ID, taskKey, task, armedLastActivity)
 	if err != nil {
 		return err
 	}
@@ -330,7 +330,7 @@ func (b *Bot) executeInactiveCleanup(channel *discordgo.Channel, taskKey string,
 			return b.deleteMessages(channel.ID, messageIDs)
 		},
 		func() (bool, error) {
-			return b.shouldContinueCleanupRun(channel.GuildID, channel.ID, taskKey, task, ctx, armedLastActivity)
+			return b.shouldContinueCleanupRun(ctx, channel.GuildID, channel.ID, taskKey, task, armedLastActivity)
 		},
 		purgeCutoff,
 		time.Sleep,
@@ -484,7 +484,7 @@ func filterMessageIDsBeforeCutoff(messages []*discordgo.Message, cutoff time.Tim
 	return messageIDs
 }
 
-func (b *Bot) shouldContinueCleanupRun(guildID, channelID, taskKey string, task *CleanupTask, ctx context.Context, armedLastActivity *time.Time) (bool, error) {
+func (b *Bot) shouldContinueCleanupRun(ctx context.Context, guildID, channelID, taskKey string, task *CleanupTask, armedLastActivity *time.Time) (bool, error) {
 	select {
 	case <-ctx.Done():
 		return false, nil

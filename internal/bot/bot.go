@@ -115,7 +115,9 @@ func (b *Bot) Stop() {
 	}
 
 	if b.session != nil {
-		b.session.Close()
+		if err := b.session.Close(); err != nil {
+			logger.Error("Failed to close Discord session: %v", err)
+		}
 	}
 	logger.Info("Bot disconnected from Discord")
 }
@@ -485,6 +487,7 @@ func (b *Bot) updateLastActivity(guildID, channelID string, lastActivity *time.T
 	return nil
 }
 
+// Now returns the current time in the bot's configured timezone.
 func (b *Bot) Now() time.Time {
 	return time.Now().In(b.timezone)
 }

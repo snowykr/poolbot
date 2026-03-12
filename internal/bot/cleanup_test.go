@@ -407,7 +407,7 @@ func TestTimerWorkerUsesCutoffBasedTTL(t *testing.T) {
 		return len(messageIDs)
 	}
 
-	keepRunning, err := b.runTimerCleanupSweep(channel, taskKey, task, context.Background(), ttl)
+	keepRunning, err := b.runTimerCleanupSweep(context.Background(), channel, taskKey, task, ttl)
 	if err != nil {
 		t.Fatalf("runTimerCleanupSweep returned error: %v", err)
 	}
@@ -574,7 +574,7 @@ func TestShouldContinueCleanupRunStopsAfterModeChange(t *testing.T) {
 		return &models.Channel{GuildID: guildID, ChannelID: channelID, Enabled: true, Option: CleanupModeTimer, Interval: 600}, nil
 	}
 
-	shouldContinue, err := b.shouldContinueCleanupRun("guild-1", "channel-1", taskKey, task, context.Background(), &armedAt)
+	shouldContinue, err := b.shouldContinueCleanupRun(context.Background(), "guild-1", "channel-1", taskKey, task, &armedAt)
 	if err != nil {
 		t.Fatalf("shouldContinueCleanupRun returned error: %v", err)
 	}
@@ -622,7 +622,7 @@ func TestExecuteInactiveCleanupRemovesStaleTaskWhenModeChanges(t *testing.T) {
 		return &models.Channel{GuildID: guildID, ChannelID: channelID, Enabled: true, Option: CleanupModeTimer, Interval: 600}, nil
 	}
 
-	err := b.executeInactiveCleanup(&discordgo.Channel{ID: "channel-1", GuildID: "guild-1", Name: "room"}, taskKey, task, context.Background(), &armedAt, armedAt)
+	err := b.executeInactiveCleanup(context.Background(), &discordgo.Channel{ID: "channel-1", GuildID: "guild-1", Name: "room"}, taskKey, task, &armedAt, armedAt)
 	if err != nil {
 		t.Fatalf("executeInactiveCleanup returned error: %v", err)
 	}
