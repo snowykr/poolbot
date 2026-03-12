@@ -426,6 +426,82 @@ func TestUpdateLastActivityKeepsInactiveTaskWhenChannelLookupFails(t *testing.T)
 	}
 }
 
+func TestUpdateLastActivitySkipsRestartWhenTaskAppearsDuringLookup(t *testing.T) {
+	lookupStarted := make(chan struct{})
+	allowLookup := make(chan struct{})
+	cancelled := 0
+	inactiveStarts := 0
+	insertedTask := &CleanupTask{
+		ChannelID: "channel-1",
+		Interval:  600,
+		Mode:      CleanupModeInactive,
+		cancel: func() {
+			cancelled++
+		},
+	}
+
+	b := newTestBot()
+	b.updateInactiveLastActivityIfCurrentFn = func(string, string, *time.Time) (bool, error) {
+		return true, nil
+	}
+	b.getChannelConfigFn = func(guildID, channelID string) (*models.Channel, error) {
+		return &models.Channel{GuildID: guildID, ChannelID: channelID, Enabled: true, Option: CleanupModeInactive, Interval: 300}, nil
+	}
+	b.getCachedChannelFn = func(channelID string) (*discordgo.Channel, error) {
+		select {
+		case <-lookupStarted:
+		default:
+			close(lookupStarted)
+		}
+		<-allowLookup
+		return &discordgo.Channel{ID: channelID, GuildID: "guild-1", Name: "inactive-room"}, nil
+	}
+	b.getChannelFn = func(channelID string) (*discordgo.Channel, error) {
+		t.Fatalf("unexpected API lookup for %s", channelID)
+		return nil, nil
+	}
+	b.startInactiveCleanupWorkerFn = func(*discordgo.Channel, int, *time.Time) error {
+		inactiveStarts++
+		return nil
+	}
+
+	now := time.Date(2026, time.March, 12, 0, 45, 0, 0, time.UTC)
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- b.updateLastActivity("guild-1", "channel-1", &now)
+	}()
+
+	select {
+	case <-lookupStarted:
+	case <-time.After(time.Second):
+		t.Fatal("expected channel lookup to start")
+	}
+
+	b.cleanupTasksMux.Lock()
+	b.cleanupTasks["guild-1:channel-1"] = insertedTask
+	b.cleanupTasksMux.Unlock()
+	close(allowLookup)
+
+	select {
+	case err := <-errCh:
+		if err != nil {
+			t.Fatalf("updateLastActivity returned error: %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("expected updateLastActivity to return")
+	}
+
+	if cancelled != 0 {
+		t.Fatalf("expected inserted task not to be cancelled, got %d cancellations", cancelled)
+	}
+	if inactiveStarts != 0 {
+		t.Fatalf("expected no inactive restart, got %d starts", inactiveStarts)
+	}
+	if task := b.cleanupTasks["guild-1:channel-1"]; task != insertedTask {
+		t.Fatalf("expected inserted task to remain registered, got %p", task)
+	}
+}
+
 func TestTimerWorkerStartupStagger(t *testing.T) {
 	channels := []*models.Channel{
 		{GuildID: "guild-1", ChannelID: "timer-1", Enabled: true, Option: CleanupModeTimer, Interval: 600},

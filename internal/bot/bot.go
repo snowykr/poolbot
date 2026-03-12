@@ -454,7 +454,7 @@ func (b *Bot) updateLastActivity(guildID, channelID string, lastActivity *time.T
 			logger.Debug("Skipping inactive cleanup restart for channel %s because runtime mode changed to %s", channelID, currentTask.Mode)
 			return nil
 		}
-		if task != nil && currentTask != task {
+		if currentTask != task {
 			b.cleanupTasksMux.Unlock()
 			logger.Debug("Skipping inactive cleanup restart for channel %s because runtime task changed during lookup", channelID)
 			return nil
