@@ -4,6 +4,7 @@ import (
 	"time"
 )
 
+// Channel stores a persisted channel cleanup configuration.
 type Channel struct {
 	ID           int64      `db:"id"`
 	GuildID      string     `db:"guild_id"`
@@ -16,6 +17,7 @@ type Channel struct {
 	UpdatedAt    time.Time  `db:"updated_at"`
 }
 
+// ChannelConfig stores runtime input used to configure channel cleanup.
 type ChannelConfig struct {
 	GuildID      string
 	ChannelID    string

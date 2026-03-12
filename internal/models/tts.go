@@ -4,7 +4,7 @@ import (
 	"time"
 )
 
-// TTSChannel은 TTS가 활성화된 채널 정보를 저장하는 DB 모델
+// TTSChannel stores the database model for a TTS-enabled channel.
 type TTSChannel struct {
 	ID        int64     `db:"id"`
 	GuildID   string    `db:"guild_id"`
@@ -14,14 +14,14 @@ type TTSChannel struct {
 	UpdatedAt time.Time `db:"updated_at"`
 }
 
-// TTSChannelConfig는 TTS 채널 설정을 위한 런타임 모델
+// TTSChannelConfig stores runtime input for TTS channel configuration.
 type TTSChannelConfig struct {
 	GuildID   string
 	ChannelID string
 	Enabled   bool
 }
 
-// TTSUserVoice는 사용자별 TTS 목소리 설정을 저장하는 DB 모델
+// TTSUserVoice stores the database model for a user's TTS voice selection.
 type TTSUserVoice struct {
 	ID        int64     `db:"id"`
 	UserID    string    `db:"user_id"`
