@@ -2,9 +2,12 @@ package main
 
 import (
 	"database/sql"
+	"fmt"
 	"path/filepath"
 	"testing"
 	"time"
+
+	"poolbot/internal/models"
 )
 
 func TestLoadChannelsDefaultsToInactive(t *testing.T) {
@@ -88,6 +91,18 @@ func TestLoadChannelsRejectsInvalidInactiveInterval(t *testing.T) {
 	_, err := loadChannels(db)
 	if err == nil {
 		t.Fatal("expected loadChannels to error on non-positive inactive interval")
+	}
+}
+
+func TestValidateChannelIntervalRejectsSubMinuteTimerTTL(t *testing.T) {
+	err := validateChannelInterval("timer", models.TimerCleanupMinimumIntervalSeconds-1)
+	if err == nil {
+		t.Fatal("expected validateChannelInterval to reject sub-minute timer interval")
+	}
+
+	want := fmt.Sprintf("timer cleanup interval must be at least %d seconds", models.TimerCleanupMinimumIntervalSeconds)
+	if err.Error() != fmt.Sprintf("%s: %d", want, models.TimerCleanupMinimumIntervalSeconds-1) {
+		t.Fatalf("expected error %q, got %q", fmt.Sprintf("%s: %d", want, models.TimerCleanupMinimumIntervalSeconds-1), err.Error())
 	}
 }
 

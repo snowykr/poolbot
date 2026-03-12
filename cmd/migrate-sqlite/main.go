@@ -15,6 +15,7 @@ import (
 	"github.com/joho/godotenv"
 	_ "modernc.org/sqlite"
 	pooldatabase "poolbot/internal/database"
+	"poolbot/internal/models"
 )
 
 type options struct {
@@ -703,8 +704,8 @@ func validateChannelInterval(option string, interval int) error {
 			return fmt.Errorf("inactive cleanup interval must be greater than 0: %d", interval)
 		}
 	case "timer":
-		if interval < 60 {
-			return fmt.Errorf("timer cleanup interval must be at least 60 seconds: %d", interval)
+		if interval < models.TimerCleanupMinimumIntervalSeconds {
+			return fmt.Errorf("timer cleanup interval must be at least %d seconds: %d", models.TimerCleanupMinimumIntervalSeconds, interval)
 		}
 	}
 

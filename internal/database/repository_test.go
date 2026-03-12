@@ -2,6 +2,7 @@ package database
 
 import (
 	"database/sql"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -176,7 +177,7 @@ func TestReplaceChannelConfigRejectsInvalidIntervals(t *testing.T) {
 		wantMessage string
 	}{
 		{name: "inactive requires positive interval", option: "inactive", interval: 0, wantMessage: "inactive cleanup interval must be greater than 0"},
-		{name: "timer requires minimum ttl", option: "timer", interval: 59, wantMessage: "timer cleanup interval must be at least 60 seconds"},
+		{name: "timer requires minimum ttl", option: "timer", interval: models.TimerCleanupMinimumIntervalSeconds - 1, wantMessage: fmt.Sprintf("timer cleanup interval must be at least %d seconds", models.TimerCleanupMinimumIntervalSeconds)},
 	}
 
 	for _, test := range tests {

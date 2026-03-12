@@ -107,8 +107,8 @@ func (d *Database) ReplaceChannelConfig(config *models.ChannelConfig, now time.T
 		}
 		lastActivity = &normalizedNow
 	case "timer":
-		if config.Interval < 60 {
-			return fmt.Errorf("timer cleanup interval must be at least 60 seconds: %d", config.Interval)
+		if config.Interval < models.TimerCleanupMinimumIntervalSeconds {
+			return fmt.Errorf("timer cleanup interval must be at least %d seconds: %d", models.TimerCleanupMinimumIntervalSeconds, config.Interval)
 		}
 		lastActivity = nil
 	default:
