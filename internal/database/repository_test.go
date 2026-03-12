@@ -5,6 +5,8 @@ import (
 	"testing"
 	"time"
 
+	"poolbot/internal/models"
+
 	_ "modernc.org/sqlite"
 )
 
@@ -13,7 +15,7 @@ func TestClearLastActivityIfMatches(t *testing.T) {
 		db := newTestDatabase(t)
 		stored := time.Date(2026, time.March, 11, 16, 0, 0, 123456000, time.UTC)
 		expected := time.Date(2026, time.March, 11, 16, 0, 0, 123456789, time.UTC)
-		insertChannel(t, db.db, &stored)
+		insertChannel(t, db.db, "inactive", 600, &stored)
 
 		cleared, err := db.ClearLastActivityIfMatches("guild-1", "channel-1", &expected)
 		if err != nil {
@@ -30,7 +32,7 @@ func TestClearLastActivityIfMatches(t *testing.T) {
 		db := newTestDatabase(t)
 		stored := time.Date(2026, time.March, 11, 16, 0, 0, 0, time.UTC)
 		expected := stored.Add(-time.Minute)
-		insertChannel(t, db.db, &stored)
+		insertChannel(t, db.db, "inactive", 600, &stored)
 
 		cleared, err := db.ClearLastActivityIfMatches("guild-1", "channel-1", &expected)
 		if err != nil {
@@ -45,7 +47,7 @@ func TestClearLastActivityIfMatches(t *testing.T) {
 
 	t.Run("nil snapshot matches nil value", func(t *testing.T) {
 		db := newTestDatabase(t)
-		insertChannel(t, db.db, nil)
+		insertChannel(t, db.db, "timer", 600, nil)
 
 		cleared, err := db.ClearLastActivityIfMatches("guild-1", "channel-1", nil)
 		if err != nil {
@@ -57,6 +59,327 @@ func TestClearLastActivityIfMatches(t *testing.T) {
 
 		assertLastActivity(t, db.db, nil)
 	})
+}
+
+func TestReplaceChannelConfigClearsLastActivity(t *testing.T) {
+	t.Run("inactive to timer clears stale timestamp", func(t *testing.T) {
+		db := newTestDatabase(t)
+		stored := time.Date(2026, time.March, 11, 16, 0, 0, 123000000, time.UTC)
+		insertChannel(t, db.db, "inactive", 600, &stored)
+
+		err := db.ReplaceChannelConfig(&models.ChannelConfig{
+			GuildID:   "guild-1",
+			ChannelID: "channel-1",
+			Enabled:   true,
+			Option:    "timer",
+			Interval:  300,
+		}, time.Date(2026, time.March, 11, 17, 30, 0, 456789123, time.UTC))
+		if err != nil {
+			t.Fatalf("ReplaceChannelConfig returned error: %v", err)
+		}
+
+		assertChannelRow(t, db.db, &channelRow{
+			Enabled:      true,
+			Option:       "timer",
+			Interval:     300,
+			LastActivity: nil,
+		})
+	})
+
+	t.Run("off removes inactive row", func(t *testing.T) {
+		db := newTestDatabase(t)
+		stored := time.Date(2026, time.March, 11, 16, 0, 0, 0, time.UTC)
+		insertChannel(t, db.db, "inactive", 600, &stored)
+
+		err := db.ReplaceChannelConfig(&models.ChannelConfig{
+			GuildID:   "guild-1",
+			ChannelID: "channel-1",
+			Enabled:   false,
+			Option:    "off",
+		}, time.Now())
+		if err != nil {
+			t.Fatalf("ReplaceChannelConfig returned error: %v", err)
+		}
+
+		assertChannelRow(t, db.db, nil)
+	})
+
+	t.Run("off removes timer row", func(t *testing.T) {
+		db := newTestDatabase(t)
+		insertChannel(t, db.db, "timer", 300, nil)
+
+		err := db.ReplaceChannelConfig(&models.ChannelConfig{
+			GuildID:   "guild-1",
+			ChannelID: "channel-1",
+			Enabled:   true,
+			Option:    "off",
+		}, time.Now())
+		if err != nil {
+			t.Fatalf("ReplaceChannelConfig returned error: %v", err)
+		}
+
+		assertChannelRow(t, db.db, nil)
+	})
+}
+
+func TestTimerModeClearsLastActivity(t *testing.T) {
+	db := newTestDatabase(t)
+
+	err := db.ReplaceChannelConfig(&models.ChannelConfig{
+		GuildID:   "guild-1",
+		ChannelID: "channel-1",
+		Enabled:   true,
+		Option:    "timer",
+		Interval:  900,
+	}, time.Date(2026, time.March, 11, 18, 0, 0, 987654321, time.UTC))
+	if err != nil {
+		t.Fatalf("ReplaceChannelConfig returned error: %v", err)
+	}
+
+	assertChannelRow(t, db.db, &channelRow{
+		Enabled:      true,
+		Option:       "timer",
+		Interval:     900,
+		LastActivity: nil,
+	})
+}
+
+func TestTimerTTLChangeKeepsLastActivityNil(t *testing.T) {
+	db := newTestDatabase(t)
+	insertChannel(t, db.db, "timer", 600, nil)
+
+	err := db.ReplaceChannelConfig(&models.ChannelConfig{
+		GuildID:   "guild-1",
+		ChannelID: "channel-1",
+		Enabled:   true,
+		Option:    "timer",
+		Interval:  1200,
+	}, time.Date(2026, time.March, 11, 18, 15, 0, 321654987, time.UTC))
+	if err != nil {
+		t.Fatalf("ReplaceChannelConfig returned error: %v", err)
+	}
+
+	assertChannelRow(t, db.db, &channelRow{
+		Enabled:      true,
+		Option:       "timer",
+		Interval:     1200,
+		LastActivity: nil,
+	})
+}
+
+func TestUpsertChannelConfigPreservesLastActivity(t *testing.T) {
+	db := newTestDatabase(t)
+	stored := time.Date(2026, time.March, 11, 16, 0, 0, 123456000, time.UTC)
+	insertChannel(t, db.db, "inactive", 600, &stored)
+
+	err := db.UpsertChannelConfig(&models.ChannelConfig{
+		GuildID:   "guild-1",
+		ChannelID: "channel-1",
+		Enabled:   true,
+		Option:    "inactive",
+		Interval:  900,
+	})
+	if err != nil {
+		t.Fatalf("UpsertChannelConfig returned error: %v", err)
+	}
+
+	assertChannelRow(t, db.db, &channelRow{
+		Enabled:      true,
+		Option:       "inactive",
+		Interval:     900,
+		LastActivity: &stored,
+	})
+}
+
+func TestInactiveEnableSetsCurrentLastActivity(t *testing.T) {
+	t.Run("fresh inactive enable writes normalized current timestamp", func(t *testing.T) {
+		db := newTestDatabase(t)
+		now := time.Date(2026, time.March, 11, 18, 30, 0, 987654321, time.FixedZone("KST", 9*60*60))
+		expected := now.UTC().Truncate(time.Millisecond)
+
+		err := db.ReplaceChannelConfig(&models.ChannelConfig{
+			GuildID:   "guild-1",
+			ChannelID: "channel-1",
+			Enabled:   true,
+			Option:    "inactive",
+			Interval:  600,
+		}, now)
+		if err != nil {
+			t.Fatalf("ReplaceChannelConfig returned error: %v", err)
+		}
+
+		assertChannelRow(t, db.db, &channelRow{
+			Enabled:      true,
+			Option:       "inactive",
+			Interval:     600,
+			LastActivity: &expected,
+		})
+	})
+
+	t.Run("inactive interval change refreshes timestamp", func(t *testing.T) {
+		db := newTestDatabase(t)
+		stored := time.Date(2026, time.March, 11, 16, 0, 0, 0, time.UTC)
+		insertChannel(t, db.db, "inactive", 600, &stored)
+		now := time.Date(2026, time.March, 11, 19, 0, 0, 111222333, time.UTC)
+		expected := now.UTC().Truncate(time.Millisecond)
+
+		err := db.ReplaceChannelConfig(&models.ChannelConfig{
+			GuildID:   "guild-1",
+			ChannelID: "channel-1",
+			Enabled:   true,
+			Option:    "inactive",
+			Interval:  1200,
+		}, now)
+		if err != nil {
+			t.Fatalf("ReplaceChannelConfig returned error: %v", err)
+		}
+
+		assertChannelRow(t, db.db, &channelRow{
+			Enabled:      true,
+			Option:       "inactive",
+			Interval:     1200,
+			LastActivity: &expected,
+		})
+	})
+
+	t.Run("timer to inactive sets current timestamp", func(t *testing.T) {
+		db := newTestDatabase(t)
+		insertChannel(t, db.db, "timer", 600, nil)
+		now := time.Date(2026, time.March, 11, 20, 0, 0, 444555666, time.UTC)
+		expected := now.UTC().Truncate(time.Millisecond)
+
+		err := db.ReplaceChannelConfig(&models.ChannelConfig{
+			GuildID:   "guild-1",
+			ChannelID: "channel-1",
+			Enabled:   true,
+			Option:    "inactive",
+			Interval:  300,
+		}, now)
+		if err != nil {
+			t.Fatalf("ReplaceChannelConfig returned error: %v", err)
+		}
+
+		assertChannelRow(t, db.db, &channelRow{
+			Enabled:      true,
+			Option:       "inactive",
+			Interval:     300,
+			LastActivity: &expected,
+		})
+	})
+}
+
+func TestUpdateLastActivityIfInactiveAndEnabled(t *testing.T) {
+	t.Run("updates active inactive row", func(t *testing.T) {
+		db := newTestDatabase(t)
+		stored := time.Date(2026, time.March, 11, 16, 0, 0, 0, time.UTC)
+		updatedAt := time.Date(2026, time.March, 11, 17, 0, 0, 123456000, time.UTC)
+		insertChannel(t, db.db, "inactive", 600, &stored)
+
+		updated, err := db.UpdateLastActivityIfInactiveAndEnabled("guild-1", "channel-1", &updatedAt)
+		if err != nil {
+			t.Fatalf("UpdateLastActivityIfInactiveAndEnabled returned error: %v", err)
+		}
+		if !updated {
+			t.Fatal("expected conditional inactive update to succeed")
+		}
+
+		assertLastActivity(t, db.db, &updatedAt)
+	})
+
+	t.Run("skips timer row", func(t *testing.T) {
+		db := newTestDatabase(t)
+		insertChannel(t, db.db, "timer", 600, nil)
+		now := time.Date(2026, time.March, 11, 18, 0, 0, 0, time.UTC)
+
+		updated, err := db.UpdateLastActivityIfInactiveAndEnabled("guild-1", "channel-1", &now)
+		if err != nil {
+			t.Fatalf("UpdateLastActivityIfInactiveAndEnabled returned error: %v", err)
+		}
+		if updated {
+			t.Fatal("expected timer row not to be updated")
+		}
+
+		assertLastActivity(t, db.db, nil)
+	})
+
+	t.Run("supports legacy periodic rows", func(t *testing.T) {
+		db := newTestDatabase(t)
+		stored := time.Date(2026, time.March, 11, 16, 0, 0, 0, time.UTC)
+		now := time.Date(2026, time.March, 11, 18, 0, 0, 0, time.UTC)
+		insertChannel(t, db.db, "periodic", 600, &stored)
+
+		updated, err := db.UpdateLastActivityIfInactiveAndEnabled("guild-1", "channel-1", &now)
+		if err != nil {
+			t.Fatalf("UpdateLastActivityIfInactiveAndEnabled returned error: %v", err)
+		}
+		if !updated {
+			t.Fatal("expected legacy periodic row to be updated")
+		}
+
+		assertLastActivity(t, db.db, &now)
+	})
+
+	t.Run("skips disabled row", func(t *testing.T) {
+		db := newTestDatabase(t)
+		if _, err := db.db.Exec(`
+			INSERT INTO channels (guild_id, channel_id, enabled, option, interval, last_activity)
+			VALUES (?, ?, ?, ?, ?, ?)
+		`, "guild-1", "channel-1", false, "inactive", 600, nil); err != nil {
+			t.Fatalf("failed to insert disabled channel: %v", err)
+		}
+		now := time.Date(2026, time.March, 11, 18, 0, 0, 0, time.UTC)
+
+		updated, err := db.UpdateLastActivityIfInactiveAndEnabled("guild-1", "channel-1", &now)
+		if err != nil {
+			t.Fatalf("UpdateLastActivityIfInactiveAndEnabled returned error: %v", err)
+		}
+		if updated {
+			t.Fatal("expected disabled row not to be updated")
+		}
+
+		assertLastActivity(t, db.db, nil)
+	})
+
+	t.Run("skips missing row", func(t *testing.T) {
+		db := newTestDatabase(t)
+		now := time.Date(2026, time.March, 11, 18, 0, 0, 0, time.UTC)
+
+		updated, err := db.UpdateLastActivityIfInactiveAndEnabled("guild-1", "channel-1", &now)
+		if err != nil {
+			t.Fatalf("UpdateLastActivityIfInactiveAndEnabled returned error: %v", err)
+		}
+		if updated {
+			t.Fatal("expected missing row not to be updated")
+		}
+	})
+}
+
+func TestRemoveChannelConfig(t *testing.T) {
+	t.Run("removes existing row", func(t *testing.T) {
+		db := newTestDatabase(t)
+		insertChannel(t, db.db, "inactive", 600, nil)
+
+		if err := db.RemoveChannelConfig("guild-1", "channel-1"); err != nil {
+			t.Fatalf("RemoveChannelConfig returned error: %v", err)
+		}
+
+		assertChannelRow(t, db.db, nil)
+	})
+
+	t.Run("missing row is idempotent", func(t *testing.T) {
+		db := newTestDatabase(t)
+
+		if err := db.RemoveChannelConfig("guild-1", "channel-1"); err != nil {
+			t.Fatalf("RemoveChannelConfig returned error: %v", err)
+		}
+	})
+}
+
+type channelRow struct {
+	Enabled      bool
+	Option       string
+	Interval     int
+	LastActivity *time.Time
 }
 
 func newTestDatabase(t *testing.T) *Database {
@@ -72,6 +395,7 @@ func newTestDatabase(t *testing.T) *Database {
 
 	if _, err := db.Exec(`
 		CREATE TABLE channels (
+			id INTEGER PRIMARY KEY AUTOINCREMENT,
 			guild_id TEXT NOT NULL,
 			channel_id TEXT NOT NULL,
 			enabled BOOLEAN NOT NULL,
@@ -80,7 +404,7 @@ func newTestDatabase(t *testing.T) *Database {
 			last_activity TIMESTAMP NULL,
 			created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
 			updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-			PRIMARY KEY (guild_id, channel_id)
+			UNIQUE (guild_id, channel_id)
 		)
 	`); err != nil {
 		t.Fatalf("failed to create channels table: %v", err)
@@ -89,14 +413,66 @@ func newTestDatabase(t *testing.T) *Database {
 	return &Database{db: db}
 }
 
-func insertChannel(t *testing.T, db *sql.DB, lastActivity *time.Time) {
+func insertChannel(t *testing.T, db *sql.DB, option string, interval int, lastActivity *time.Time) {
 	t.Helper()
 
 	if _, err := db.Exec(`
 		INSERT INTO channels (guild_id, channel_id, enabled, option, interval, last_activity)
 		VALUES (?, ?, ?, ?, ?, ?)
-	`, "guild-1", "channel-1", true, "periodic", 600, lastActivity); err != nil {
+	`, "guild-1", "channel-1", true, option, interval, lastActivity); err != nil {
 		t.Fatalf("failed to insert channel: %v", err)
+	}
+}
+
+func assertChannelRow(t *testing.T, db *sql.DB, expected *channelRow) {
+	t.Helper()
+
+	var (
+		enabled      bool
+		option       string
+		interval     int
+		lastActivity sql.NullTime
+	)
+
+	err := db.QueryRow(`
+		SELECT enabled, option, interval, last_activity
+		FROM channels
+		WHERE guild_id = ? AND channel_id = ?
+	`, "guild-1", "channel-1").Scan(&enabled, &option, &interval, &lastActivity)
+	if expected == nil {
+		if err == sql.ErrNoRows {
+			return
+		}
+		if err != nil {
+			t.Fatalf("failed to query channel row: %v", err)
+		}
+		t.Fatal("expected channel row to be removed")
+	}
+	if err != nil {
+		t.Fatalf("failed to query channel row: %v", err)
+	}
+
+	if enabled != expected.Enabled {
+		t.Fatalf("expected enabled=%t, got %t", expected.Enabled, enabled)
+	}
+	if option != expected.Option {
+		t.Fatalf("expected option=%q, got %q", expected.Option, option)
+	}
+	if interval != expected.Interval {
+		t.Fatalf("expected interval=%d, got %d", expected.Interval, interval)
+	}
+
+	if expected.LastActivity == nil {
+		if lastActivity.Valid {
+			t.Fatalf("expected nil last_activity, got %v", lastActivity.Time.UTC())
+		}
+		return
+	}
+	if !lastActivity.Valid {
+		t.Fatal("expected non-nil last_activity, got nil")
+	}
+	if !lastActivity.Time.UTC().Equal(expected.LastActivity.UTC()) {
+		t.Fatalf("expected last_activity %v, got %v", expected.LastActivity.UTC(), lastActivity.Time.UTC())
 	}
 }
 

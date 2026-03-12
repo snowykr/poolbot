@@ -59,6 +59,7 @@ func (d *Database) Migrate() error {
 	}{
 		{1, "migrations/001_initial_schema.sql"},
 		{2, "migrations/002_add_tts_tables.sql"},
+		{3, "migrations/003_cleanup_mode_canonicalization.sql"},
 	}
 
 	appliedCount := 0

@@ -3,6 +3,7 @@ package database
 import (
 	"database/sql"
 	"fmt"
+	"strings"
 	"time"
 
 	"poolbot/internal/models"
@@ -76,6 +77,61 @@ func (d *Database) UpsertChannelConfig(config *models.ChannelConfig) error {
 	return nil
 }
 
+func (d *Database) ReplaceChannelConfig(config *models.ChannelConfig, now time.Time) error {
+	if config == nil {
+		return fmt.Errorf("channel config is nil")
+	}
+
+	option := strings.TrimSpace(strings.ToLower(config.Option))
+	normalizedNow := now.UTC().Truncate(time.Millisecond)
+	if !config.Enabled || option == "off" {
+		if _, err := d.db.Exec(
+			`DELETE FROM channels WHERE guild_id = $1 AND channel_id = $2`,
+			config.GuildID,
+			config.ChannelID,
+		); err != nil {
+			return fmt.Errorf("failed to replace channel config: %w", err)
+		}
+
+		return nil
+	}
+
+	var lastActivity *time.Time
+	switch option {
+	case "inactive":
+		lastActivity = &normalizedNow
+	case "timer":
+		lastActivity = nil
+	default:
+		return fmt.Errorf("unsupported channel config option: %q", config.Option)
+	}
+
+	query := `
+		INSERT INTO channels (guild_id, channel_id, enabled, option, interval, last_activity)
+		VALUES ($1, $2, $3, $4, $5, $6)
+		ON CONFLICT(guild_id, channel_id)
+		DO UPDATE SET
+			enabled = excluded.enabled,
+			option = excluded.option,
+			interval = excluded.interval,
+			last_activity = excluded.last_activity,
+			updated_at = CURRENT_TIMESTAMP
+	`
+
+	if _, err := d.db.Exec(query,
+		config.GuildID,
+		config.ChannelID,
+		true,
+		option,
+		config.Interval,
+		lastActivity,
+	); err != nil {
+		return fmt.Errorf("failed to replace channel config: %w", err)
+	}
+
+	return nil
+}
+
 func (d *Database) UpdateLastActivity(guildID, channelID string, lastActivity *time.Time) error {
 	query := `
 		UPDATE channels
@@ -98,6 +154,29 @@ func (d *Database) UpdateLastActivity(guildID, channelID string, lastActivity *t
 	}
 
 	return nil
+}
+
+func (d *Database) UpdateLastActivityIfInactiveAndEnabled(guildID, channelID string, lastActivity *time.Time) (bool, error) {
+	query := `
+		UPDATE channels
+		SET last_activity = $1, updated_at = CURRENT_TIMESTAMP
+		WHERE guild_id = $2
+		  AND channel_id = $3
+		  AND enabled = true
+		  AND LOWER(TRIM(option)) IN ('inactive', 'periodic')
+	`
+
+	result, err := d.db.Exec(query, lastActivity, guildID, channelID)
+	if err != nil {
+		return false, fmt.Errorf("failed to conditionally update last activity: %w", err)
+	}
+
+	rowsAffected, err := result.RowsAffected()
+	if err != nil {
+		return false, fmt.Errorf("failed to get rows affected: %w", err)
+	}
+
+	return rowsAffected > 0, nil
 }
 
 func (d *Database) ClearLastActivityIfMatches(guildID, channelID string, expected *time.Time) (bool, error) {
@@ -135,13 +214,8 @@ func (d *Database) RemoveChannelConfig(guildID, channelID string) error {
 		return fmt.Errorf("failed to remove channel config: %w", err)
 	}
 
-	rowsAffected, err := result.RowsAffected()
-	if err != nil {
+	if _, err := result.RowsAffected(); err != nil {
 		return fmt.Errorf("failed to get rows affected: %w", err)
-	}
-
-	if rowsAffected == 0 {
-		return fmt.Errorf("channel config not found")
 	}
 
 	return nil
