@@ -58,6 +58,48 @@ func TestMigratePeriodicToInactive(t *testing.T) {
 	assertMigrationApplied(t, db.DB(), 3)
 }
 
+func TestMigratePeriodicToInactiveNormalizesCaseAndWhitespace(t *testing.T) {
+	tc := newPostgresTestContainer(t)
+	legacyDB := tc.open(t)
+	defer func() {
+		_ = legacyDB.Close()
+	}()
+
+	applyEmbeddedMigration(t, legacyDB, "migrations/001_initial_schema.sql")
+	createSchemaMigrationsTable(t, legacyDB)
+	markMigrationAppliedForTest(t, legacyDB, 1)
+
+	if _, err := legacyDB.Exec(`
+		INSERT INTO channels (guild_id, channel_id, option, interval)
+		VALUES ($1, $2, $3, $4)
+	`, "guild-legacy", "channel-legacy", "  PeRiOdIc ", 600); err != nil {
+		t.Fatalf("failed to insert legacy channel config: %v", err)
+	}
+
+	db, err := New(tc.dsn)
+	if err != nil {
+		t.Fatalf("failed to open database wrapper: %v", err)
+	}
+	defer func() {
+		_ = db.Close()
+	}()
+
+	if err := db.Migrate(); err != nil {
+		t.Fatalf("Migrate returned error: %v", err)
+	}
+
+	var option string
+	if err := db.DB().QueryRow(`
+		SELECT option FROM channels WHERE guild_id = $1 AND channel_id = $2
+	`, "guild-legacy", "channel-legacy").Scan(&option); err != nil {
+		t.Fatalf("failed to read migrated channel config: %v", err)
+	}
+
+	if option != "inactive" {
+		t.Fatalf("expected migrated option to be inactive, got %q", option)
+	}
+}
+
 func TestMigrationsApplyCanonicalCleanupDefault(t *testing.T) {
 	tc := newPostgresTestContainer(t)
 	db, err := New(tc.dsn)
