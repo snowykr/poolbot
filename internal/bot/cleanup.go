@@ -62,6 +62,7 @@ func (b *Bot) restartInactiveCleanupRuntimeIfCurrent(channel *discordgo.Channel,
 		ChannelID: channel.ID,
 		Interval:  interval,
 		Mode:      CleanupModeInactive,
+		armedAt:   normalizeTimePtr(lastActivity),
 		cancel:    cancel,
 	}
 
@@ -94,6 +95,7 @@ func (b *Bot) installInactiveCleanupRuntime(channel *discordgo.Channel, taskKey 
 		ChannelID: channel.ID,
 		Interval:  interval,
 		Mode:      CleanupModeInactive,
+		armedAt:   normalizeTimePtr(lastActivity),
 		cancel:    cancel,
 	}
 
@@ -544,6 +546,15 @@ func timestampsEqual(a, b *time.Time) bool {
 	}
 
 	return normalizeTimestamp(*a).Equal(normalizeTimestamp(*b))
+}
+
+func normalizeTimePtr(ts *time.Time) *time.Time {
+	if ts == nil {
+		return nil
+	}
+
+	normalized := normalizeTimestamp(*ts)
+	return &normalized
 }
 
 func computeTimerSweepInterval(ttl time.Duration) time.Duration {

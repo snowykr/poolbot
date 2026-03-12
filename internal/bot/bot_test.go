@@ -157,7 +157,7 @@ func TestLoadPersistentDataSkipsInvalidIntervalBeforeChannelFetch(t *testing.T) 
 		interval int
 	}{
 		{name: "inactive interval must be positive", option: CleanupModeInactive, interval: 0},
-		{name: "timer interval must be at least one minute", option: CleanupModeTimer, interval: 59},
+		{name: "timer interval must be at least one minute", option: CleanupModeTimer, interval: models.TimerCleanupMinimumIntervalSeconds - 1},
 	}
 
 	for _, test := range tests {
@@ -193,6 +193,18 @@ func TestLoadPersistentDataSkipsInvalidIntervalBeforeChannelFetch(t *testing.T) 
 				t.Fatalf("loadPersistentData returned error: %v", err)
 			}
 		})
+	}
+}
+
+func TestNormalizePersistedCleanupConfigRejectsSubMinuteTimerTTL(t *testing.T) {
+	_, err := normalizePersistedCleanupConfig(CleanupModeTimer, models.TimerCleanupMinimumIntervalSeconds-1)
+	if err == nil {
+		t.Fatal("expected normalizePersistedCleanupConfig to reject sub-minute timer interval")
+	}
+
+	want := fmt.Sprintf("timer cleanup interval must be at least %d seconds: %d", models.TimerCleanupMinimumIntervalSeconds, models.TimerCleanupMinimumIntervalSeconds-1)
+	if err.Error() != want {
+		t.Fatalf("expected error %q, got %q", want, err.Error())
 	}
 }
 
@@ -426,15 +438,17 @@ func TestUpdateLastActivityKeepsInactiveTaskWhenChannelLookupFails(t *testing.T)
 	}
 }
 
-func TestUpdateLastActivitySkipsRestartWhenTaskAppearsDuringLookup(t *testing.T) {
+func TestUpdateLastActivityRearmsStaleTaskThatAppearsDuringLookup(t *testing.T) {
 	lookupStarted := make(chan struct{})
 	allowLookup := make(chan struct{})
 	cancelled := 0
-	inactiveStarts := 0
+	now := time.Now().UTC().Add(5 * time.Minute).Truncate(time.Microsecond)
+	staleArmedAt := now.Add(-15 * time.Minute)
 	insertedTask := &CleanupTask{
 		ChannelID: "channel-1",
-		Interval:  600,
+		Interval:  300,
 		Mode:      CleanupModeInactive,
+		armedAt:   normalizeTimePtr(&staleArmedAt),
 		cancel: func() {
 			cancelled++
 		},
@@ -460,12 +474,90 @@ func TestUpdateLastActivitySkipsRestartWhenTaskAppearsDuringLookup(t *testing.T)
 		t.Fatalf("unexpected API lookup for %s", channelID)
 		return nil, nil
 	}
-	b.startInactiveCleanupWorkerFn = func(*discordgo.Channel, int, *time.Time) error {
-		inactiveStarts++
-		return nil
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- b.updateLastActivity("guild-1", "channel-1", &now)
+	}()
+
+	select {
+	case <-lookupStarted:
+	case <-time.After(time.Second):
+		t.Fatal("expected channel lookup to start")
 	}
 
-	now := time.Date(2026, time.March, 12, 0, 45, 0, 0, time.UTC)
+	b.cleanupTasksMux.Lock()
+	b.cleanupTasks["guild-1:channel-1"] = insertedTask
+	b.cleanupTasksMux.Unlock()
+	close(allowLookup)
+
+	select {
+	case err := <-errCh:
+		if err != nil {
+			t.Fatalf("updateLastActivity returned error: %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("expected updateLastActivity to return")
+	}
+
+	if cancelled != 1 {
+		t.Fatalf("expected stale inserted task to be cancelled once, got %d cancellations", cancelled)
+	}
+	b.cleanupTasksMux.RLock()
+	task := b.cleanupTasks["guild-1:channel-1"]
+	b.cleanupTasksMux.RUnlock()
+	if task == nil {
+		t.Fatal("expected replacement inactive task to be registered")
+	}
+	if task == insertedTask {
+		t.Fatal("expected stale inserted task to be replaced")
+	}
+	if task.Mode != CleanupModeInactive {
+		t.Fatalf("expected replacement task mode %q, got %q", CleanupModeInactive, task.Mode)
+	}
+	if task.Interval != 300 {
+		t.Fatalf("expected replacement task interval 300, got %d", task.Interval)
+	}
+	if !timestampsEqual(task.armedAt, &now) {
+		t.Fatalf("expected replacement task to arm to %v, got %v", normalizeTimestamp(now), task.armedAt)
+	}
+}
+
+func TestUpdateLastActivityKeepsMatchingTaskThatAppearsDuringLookup(t *testing.T) {
+	lookupStarted := make(chan struct{})
+	allowLookup := make(chan struct{})
+	cancelled := 0
+	now := time.Now().UTC().Add(5 * time.Minute).Add(123456 * time.Microsecond).Truncate(time.Microsecond)
+	insertedTask := &CleanupTask{
+		ChannelID: "channel-1",
+		Interval:  300,
+		Mode:      CleanupModeInactive,
+		armedAt:   normalizeTimePtr(&now),
+		cancel: func() {
+			cancelled++
+		},
+	}
+
+	b := newTestBot()
+	b.updateInactiveLastActivityIfCurrentFn = func(string, string, *time.Time) (bool, error) {
+		return true, nil
+	}
+	b.getChannelConfigFn = func(guildID, channelID string) (*models.Channel, error) {
+		return &models.Channel{GuildID: guildID, ChannelID: channelID, Enabled: true, Option: CleanupModeInactive, Interval: 300}, nil
+	}
+	b.getCachedChannelFn = func(channelID string) (*discordgo.Channel, error) {
+		select {
+		case <-lookupStarted:
+		default:
+			close(lookupStarted)
+		}
+		<-allowLookup
+		return &discordgo.Channel{ID: channelID, GuildID: "guild-1", Name: "inactive-room"}, nil
+	}
+	b.getChannelFn = func(channelID string) (*discordgo.Channel, error) {
+		t.Fatalf("unexpected API lookup for %s", channelID)
+		return nil, nil
+	}
+
 	errCh := make(chan error, 1)
 	go func() {
 		errCh <- b.updateLastActivity("guild-1", "channel-1", &now)
@@ -492,13 +584,13 @@ func TestUpdateLastActivitySkipsRestartWhenTaskAppearsDuringLookup(t *testing.T)
 	}
 
 	if cancelled != 0 {
-		t.Fatalf("expected inserted task not to be cancelled, got %d cancellations", cancelled)
+		t.Fatalf("expected matching inserted task not to be cancelled, got %d cancellations", cancelled)
 	}
-	if inactiveStarts != 0 {
-		t.Fatalf("expected no inactive restart, got %d starts", inactiveStarts)
-	}
-	if task := b.cleanupTasks["guild-1:channel-1"]; task != insertedTask {
-		t.Fatalf("expected inserted task to remain registered, got %p", task)
+	b.cleanupTasksMux.RLock()
+	task := b.cleanupTasks["guild-1:channel-1"]
+	b.cleanupTasksMux.RUnlock()
+	if task != insertedTask {
+		t.Fatalf("expected matching inserted task to remain registered, got %p", task)
 	}
 }
 

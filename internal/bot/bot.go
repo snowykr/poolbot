@@ -53,6 +53,7 @@ type CleanupTask struct {
 	ChannelID string
 	Interval  int
 	Mode      string
+	armedAt   *time.Time
 	cancel    context.CancelFunc
 }
 
@@ -236,11 +237,11 @@ func normalizePersistedCleanupConfig(rawMode string, interval int) (string, erro
 			return "", fmt.Errorf("inactive cleanup interval must be greater than 0: %d", interval)
 		}
 	case CleanupModeTimer:
-		if interval < SecondsPerMinute {
-			return "", fmt.Errorf("timer cleanup interval must be at least %d seconds: %d", SecondsPerMinute, interval)
+		if interval < models.TimerCleanupMinimumIntervalSeconds {
+			return "", fmt.Errorf("timer cleanup interval must be at least %d seconds: %d", models.TimerCleanupMinimumIntervalSeconds, interval)
 		}
 	default:
-		return "", fmt.Errorf("unknown cleanup mode: %s", normalizedMode)
+		return "", fmt.Errorf("unknown cleanup mode: %q", normalizedMode)
 	}
 
 	return normalizedMode, nil
@@ -300,7 +301,7 @@ func (b *Bot) startCleanupWorkerForMode(mode string, channel *discordgo.Channel,
 	case CleanupModeTimer:
 		return b.dispatchTimerCleanupWorker(channel, interval, firstSweepDelay)
 	default:
-		return fmt.Errorf("unknown cleanup mode: %s", mode)
+		return fmt.Errorf("unknown cleanup mode: %q", mode)
 	}
 }
 
@@ -458,9 +459,18 @@ func (b *Bot) updateLastActivity(guildID, channelID string, lastActivity *time.T
 			return nil
 		}
 		if currentTask != observedTask {
-			b.cleanupTasksMux.Unlock()
-			logger.Debug("Skipping inactive cleanup restart for channel %s because runtime task changed during lookup", channelID)
-			return nil
+			if observedTask == nil {
+				if timestampsEqual(currentTask.armedAt, lastActivity) {
+					b.cleanupTasksMux.Unlock()
+					logger.Debug("Skipping inactive cleanup restart for channel %s because runtime task already matches the latest activity snapshot", channelID)
+					return nil
+				}
+				observedTask = currentTask
+			} else {
+				b.cleanupTasksMux.Unlock()
+				logger.Debug("Skipping inactive cleanup restart for channel %s because runtime task changed during lookup", channelID)
+				return nil
+			}
 		}
 	} else if observedTask != nil {
 		b.cleanupTasksMux.Unlock()
