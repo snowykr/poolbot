@@ -5,6 +5,7 @@ import (
 	"embed"
 	"fmt"
 
+	// Register the pgx driver for database/sql connections.
 	_ "github.com/jackc/pgx/v5/stdlib"
 	"poolbot/internal/logger"
 )
