@@ -26,6 +26,6 @@ func NormalizeCleanupMode(raw string) (string, error) {
 	case CleanupModeInactive, CleanupModeTimer:
 		return normalized, nil
 	default:
-		return "", fmt.Errorf("unknown cleanup mode: %s", normalized)
+		return "", fmt.Errorf("unknown cleanup mode: %q", normalized)
 	}
 }

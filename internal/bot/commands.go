@@ -350,7 +350,7 @@ func parseAutoCleanupTime(mode string, timeStr string) (int, bool, string) {
 		return 0, false, autoCleanupInvalidTimeMessage
 	}
 
-	if mode == CleanupModeTimer && interval < SecondsPerMinute {
+	if mode == CleanupModeTimer && interval < models.TimerCleanupMinimumIntervalSeconds {
 		return 0, false, timerCleanupMinimumTTLMessage
 	}
 
@@ -439,7 +439,7 @@ func isAutoCleanupIntervalValid(mode string, interval int) bool {
 	if interval <= 0 {
 		return false
 	}
-	if mode == CleanupModeTimer && interval < SecondsPerMinute {
+	if mode == CleanupModeTimer && interval < models.TimerCleanupMinimumIntervalSeconds {
 		return false
 	}
 	return true

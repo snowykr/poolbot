@@ -895,6 +895,19 @@ func TestNormalizeCleanupModeTrimsAndLowercases(t *testing.T) {
 func TestNormalizeCleanupModeRejectsUnknown(t *testing.T) {
 	if _, err := NormalizeCleanupMode("unknown"); err == nil {
 		t.Fatal("expected error for unknown cleanup mode")
+	} else if err.Error() != `unknown cleanup mode: "unknown"` {
+		t.Fatalf("expected quoted unknown cleanup mode error, got %q", err.Error())
+	}
+}
+
+func TestNormalizeCleanupModeQuotesWhitespaceNormalizedUnknown(t *testing.T) {
+	_, err := NormalizeCleanupMode("  Mystery Mode\t")
+	if err == nil {
+		t.Fatal("expected error for unknown cleanup mode")
+	}
+
+	if err.Error() != `unknown cleanup mode: "mystery mode"` {
+		t.Fatalf("expected quoted normalized cleanup mode error, got %q", err.Error())
 	}
 }
 
