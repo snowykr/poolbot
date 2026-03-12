@@ -99,8 +99,14 @@ func (d *Database) ReplaceChannelConfig(config *models.ChannelConfig, now time.T
 	var lastActivity *time.Time
 	switch option {
 	case "inactive":
+		if config.Interval <= 0 {
+			return fmt.Errorf("inactive cleanup interval must be greater than 0: %d", config.Interval)
+		}
 		lastActivity = &normalizedNow
 	case "timer":
+		if config.Interval < 60 {
+			return fmt.Errorf("timer cleanup interval must be at least 60 seconds: %d", config.Interval)
+		}
 		lastActivity = nil
 	default:
 		return fmt.Errorf("unsupported channel config option: %q", config.Option)

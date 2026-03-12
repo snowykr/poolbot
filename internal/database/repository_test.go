@@ -2,6 +2,7 @@ package database
 
 import (
 	"database/sql"
+	"strings"
 	"testing"
 	"time"
 
@@ -165,6 +166,40 @@ func TestTimerTTLChangeKeepsLastActivityNil(t *testing.T) {
 		Interval:     1200,
 		LastActivity: nil,
 	})
+}
+
+func TestReplaceChannelConfigRejectsInvalidIntervals(t *testing.T) {
+	tests := []struct {
+		name        string
+		option      string
+		interval    int
+		wantMessage string
+	}{
+		{name: "inactive requires positive interval", option: "inactive", interval: 0, wantMessage: "inactive cleanup interval must be greater than 0"},
+		{name: "timer requires minimum ttl", option: "timer", interval: 59, wantMessage: "timer cleanup interval must be at least 60 seconds"},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			db := newTestDatabase(t)
+
+			err := db.ReplaceChannelConfig(&models.ChannelConfig{
+				GuildID:   "guild-1",
+				ChannelID: "channel-1",
+				Enabled:   true,
+				Option:    test.option,
+				Interval:  test.interval,
+			}, time.Now())
+			if err == nil {
+				t.Fatal("expected ReplaceChannelConfig to reject invalid interval")
+			}
+			if !strings.Contains(err.Error(), test.wantMessage) {
+				t.Fatalf("expected error containing %q, got %v", test.wantMessage, err)
+			}
+
+			assertChannelRow(t, db.db, nil)
+		})
+	}
 }
 
 func TestUpsertChannelConfigPreservesLastActivity(t *testing.T) {
