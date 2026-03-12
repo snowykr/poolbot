@@ -12,22 +12,46 @@ import (
 	"poolbot/internal/models"
 )
 
-var errPartialDelete = stdErrors.New("partial delete in periodic purge")
+var errPartialDelete = stdErrors.New("partial delete in cutoff purge")
 
-func (b *Bot) startCleanupTask(channel *discordgo.Channel, interval int, lastActivity *time.Time) error {
-	taskKey := fmt.Sprintf("%s:%s", channel.GuildID, channel.ID)
+const (
+	minTimerSweepEvery   = time.Minute
+	maxTimerSweepEvery   = 5 * time.Minute
+	timerRetryBaseDelay  = 30 * time.Second
+	maxTimerRetryDelay   = 5 * time.Minute
+	timerStartupStep     = 250 * time.Millisecond
+	maxTimerStartupDelay = 5 * time.Second
+)
 
-	// Cancel existing task if any
-	b.cleanupTasksMux.Lock()
-	if existingTask, exists := b.cleanupTasks[taskKey]; exists {
-		delete(b.cleanupTasks, taskKey)
-		b.cleanupTasksMux.Unlock()
-		if existingTask.cancel != nil {
-			existingTask.cancel()
-		}
-	} else {
-		b.cleanupTasksMux.Unlock()
+func (b *Bot) startInactiveCleanupTask(channel *discordgo.Channel, interval int, lastActivity *time.Time) error {
+	// CRITICAL FIX: Save to database BEFORE starting goroutine
+	// This ensures state persistence before any async operations begin
+	config := &models.ChannelConfig{
+		GuildID:      channel.GuildID,
+		ChannelID:    channel.ID,
+		Enabled:      true,
+		Option:       CleanupModeInactive,
+		Interval:     interval,
+		LastActivity: lastActivity,
 	}
+
+	if err := b.db.UpsertChannelConfig(config); err != nil {
+		// Wrap database error with proper error type and context
+		dbErr := errors.NewDatabaseQueryError(err, "UpsertChannelConfig")
+		dbErr.Context = map[string]interface{}{
+			"guild_id":   channel.GuildID,
+			"channel_id": channel.ID,
+			"interval":   interval,
+		}
+		return errors.NewTaskStartFailedError(dbErr, channel.ID, channel.GuildID, interval)
+	}
+
+	return b.startInactiveCleanupRuntime(channel, interval, lastActivity)
+}
+
+func (b *Bot) startInactiveCleanupRuntime(channel *discordgo.Channel, interval int, lastActivity *time.Time) error {
+	taskKey := fmt.Sprintf("%s:%s", channel.GuildID, channel.ID)
+	b.cancelCleanupTaskRuntime(channel.GuildID, channel.ID)
 
 	// Calculate delay in UTC since lastActivity is stored in UTC
 	now := time.Now().UTC()
@@ -47,33 +71,12 @@ func (b *Bot) startCleanupTask(channel *discordgo.Channel, interval int, lastAct
 
 	logger.Debug("Starting cleanup task for channel %s with delay %v", channel.Name, delay)
 
-	// CRITICAL FIX: Save to database BEFORE starting goroutine
-	// This ensures state persistence before any async operations begin
-	config := &models.ChannelConfig{
-		GuildID:      channel.GuildID,
-		ChannelID:    channel.ID,
-		Enabled:      true,
-		Option:       "periodic",
-		Interval:     interval,
-		LastActivity: lastActivity,
-	}
-
-	if err := b.db.UpsertChannelConfig(config); err != nil {
-		// Wrap database error with proper error type and context
-		dbErr := errors.NewDatabaseQueryError(err, "UpsertChannelConfig")
-		dbErr.Context = map[string]interface{}{
-			"guild_id":   channel.GuildID,
-			"channel_id": channel.ID,
-			"interval":   interval,
-		}
-		return errors.NewTaskStartFailedError(dbErr, channel.ID, channel.GuildID, interval)
-	}
-
 	// Create context and task AFTER successful DB save
 	ctx, cancel := context.WithCancel(context.Background())
 	task := &CleanupTask{
 		ChannelID: channel.ID,
 		Interval:  interval,
+		Mode:      CleanupModeInactive,
 		cancel:    cancel,
 	}
 
@@ -86,13 +89,18 @@ func (b *Bot) startCleanupTask(channel *discordgo.Channel, interval int, lastAct
 	go func() {
 		// Defensive check: Verify DB state exists on goroutine startup
 		// This catches edge cases where DB might have been modified between save and goroutine start
-		if dbConfig, err := b.db.GetChannelConfig(channel.GuildID, channel.ID); err != nil || dbConfig == nil || !dbConfig.Enabled {
+		dbConfig, err := b.getChannelConfig(channel.GuildID, channel.ID)
+		if err != nil || dbConfig == nil || !dbConfig.Enabled {
 			logger.Error("Cleanup task goroutine started but DB state is invalid for channel %s: err=%v, config=%+v",
 				channel.Name, err, dbConfig)
-			// Clean up in-memory state to match DB
-			b.cleanupTasksMux.Lock()
-			delete(b.cleanupTasks, taskKey)
-			b.cleanupTasksMux.Unlock()
+			b.discardCurrentCleanupTask(taskKey, task)
+			return
+		}
+		normalizedMode, err := normalizePersistedCleanupConfig(dbConfig.Option, dbConfig.Interval)
+		if err != nil || normalizedMode != CleanupModeInactive {
+			logger.Warn("Inactive cleanup task goroutine started with non-inactive DB state for channel %s: err=%v, mode=%v",
+				channel.Name, err, dbConfig.Option)
+			b.discardCurrentCleanupTask(taskKey, task)
 			return
 		}
 
@@ -104,7 +112,7 @@ func (b *Bot) startCleanupTask(channel *discordgo.Channel, interval int, lastAct
 			purgeCutoff := time.Now().UTC().Truncate(time.Millisecond)
 			for {
 				logger.Info("Executing scheduled cleanup for channel %s", channel.Name)
-				if err := b.executeCleanup(channel, taskKey, task, ctx, lastActivity, purgeCutoff); err != nil {
+				if err := b.executeInactiveCleanup(channel, taskKey, task, ctx, lastActivity, purgeCutoff); err != nil {
 					logger.Error("Failed to execute cleanup for channel %s: %v", channel.Name, err)
 					if stdErrors.Is(err, errPartialDelete) {
 						b.discardCurrentCleanupTask(taskKey, task)
@@ -133,16 +141,152 @@ func (b *Bot) startCleanupTask(channel *discordgo.Channel, interval int, lastAct
 	return nil
 }
 
-func (b *Bot) executeCleanup(channel *discordgo.Channel, taskKey string, task *CleanupTask, ctx context.Context, armedLastActivity *time.Time, purgeCutoff time.Time) error {
+func (b *Bot) startTimerCleanupTask(channel *discordgo.Channel, interval int, firstSweepDelay time.Duration) error {
+	taskKey := fmt.Sprintf("%s:%s", channel.GuildID, channel.ID)
+	b.cancelCleanupTaskRuntime(channel.GuildID, channel.ID)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	task := &CleanupTask{
+		ChannelID: channel.ID,
+		Interval:  interval,
+		Mode:      CleanupModeTimer,
+		cancel:    cancel,
+	}
+
+	b.cleanupTasksMux.Lock()
+	b.setCleanupTaskLocked(taskKey, task)
+	b.cleanupTasksMux.Unlock()
+
+	ttl := time.Duration(interval) * time.Second
+	sweepEvery := computeTimerSweepInterval(ttl)
+	go b.runTimerCleanupLoop(ctx, channel, taskKey, task, ttl, firstSweepDelay, sweepEvery)
+
+	return nil
+}
+
+func (b *Bot) runTimerCleanupLoop(ctx context.Context, channel *discordgo.Channel, taskKey string, task *CleanupTask, ttl, firstSweepDelay, sweepEvery time.Duration) {
+	nextDelay := firstSweepDelay
+	failures := 0
+
+	for {
+		if !b.waitForCleanupDelay(ctx, nextDelay) {
+			logger.Debug("Timer cleanup task cancelled for channel %s", channel.Name)
+			return
+		}
+
+		keepRunning, err := b.runTimerCleanupSweep(channel, taskKey, task, ctx, ttl)
+		if err != nil {
+			if !b.isCleanupTaskCurrent(taskKey, task) {
+				logger.Debug("Timer cleanup task replaced for channel %s", channel.Name)
+				return
+			}
+
+			failures++
+			nextDelay = computeTimerRetryDelay(failures)
+			logger.Warn("Timer cleanup sweep failed for channel %s, retrying in %v: %v", channel.Name, nextDelay, err)
+			continue
+		}
+		if !keepRunning {
+			b.discardCurrentCleanupTask(taskKey, task)
+			logger.Debug("Timer cleanup task stopped for channel %s", channel.Name)
+			return
+		}
+
+		failures = 0
+		nextDelay = sweepEvery
+	}
+}
+
+func (b *Bot) runTimerCleanupSweep(channel *discordgo.Channel, taskKey string, task *CleanupTask, ctx context.Context, ttl time.Duration) (bool, error) {
+	shouldContinue, err := b.shouldContinueTimerCleanupRun(channel.GuildID, channel.ID, taskKey, task, ctx)
+	if err != nil {
+		return true, err
+	}
+	if !shouldContinue {
+		return false, nil
+	}
+
+	cutoff := computeTimerCutoff(b.timerNow(), ttl)
+	if _, err := runCutoffPurge(
+		func(beforeID string) ([]*discordgo.Message, error) {
+			return b.fetchChannelMessagesPage(channel.ID, beforeID)
+		},
+		func(messageIDs []string) int {
+			return b.deleteChannelMessages(channel.ID, messageIDs)
+		},
+		func() (bool, error) {
+			return b.shouldContinueTimerCleanupRun(channel.GuildID, channel.ID, taskKey, task, ctx)
+		},
+		cutoff,
+		func(delay time.Duration) {
+			time.Sleep(delay)
+		},
+	); err != nil {
+		return true, err
+	}
+
+	shouldContinue, err = b.shouldContinueTimerCleanupRun(channel.GuildID, channel.ID, taskKey, task, ctx)
+	if err != nil {
+		return true, err
+	}
+
+	return shouldContinue, nil
+}
+
+func (b *Bot) cancelCleanupTaskRuntime(guildID, channelID string) {
+	taskKey := fmt.Sprintf("%s:%s", guildID, channelID)
+
+	b.cleanupTasksMux.Lock()
+	task, exists := b.removeCleanupTaskLocked(taskKey)
+	b.cleanupTasksMux.Unlock()
+
+	if exists && task.cancel != nil {
+		task.cancel()
+	}
+}
+
+func (b *Bot) shouldContinueTimerCleanupRun(guildID, channelID, taskKey string, task *CleanupTask, ctx context.Context) (bool, error) {
+	select {
+	case <-ctx.Done():
+		return false, nil
+	default:
+	}
+
+	if !b.isCleanupTaskCurrent(taskKey, task) {
+		return false, nil
+	}
+
+	config, err := b.getChannelConfig(guildID, channelID)
+	if err != nil {
+		return false, fmt.Errorf("failed to get channel config during timer cleanup run: %w", err)
+	}
+	if config == nil || !config.Enabled {
+		return false, nil
+	}
+
+	mode, err := normalizePersistedCleanupConfig(config.Option, config.Interval)
+	if err != nil {
+		logger.Warn("Stopping timer cleanup for channel %s due to invalid persisted config: %v", channelID, err)
+		return false, nil
+	}
+	if mode != CleanupModeTimer || config.Interval != task.Interval {
+		return false, nil
+	}
+
+	return true, nil
+}
+
+func (b *Bot) executeInactiveCleanup(channel *discordgo.Channel, taskKey string, task *CleanupTask, ctx context.Context, armedLastActivity *time.Time, purgeCutoff time.Time) error {
 	shouldContinue, err := b.shouldContinueCleanupRun(channel.GuildID, channel.ID, taskKey, task, ctx, armedLastActivity)
 	if err != nil {
 		return err
 	}
 	if !shouldContinue {
+		b.discardCurrentCleanupTask(taskKey, task)
 		return nil
 	}
 
-	deleted, err := runPeriodicPurge(
+	deleted, err := runCutoffPurge(
 		func(beforeID string) ([]*discordgo.Message, error) {
 			return b.session.ChannelMessages(channel.ID, MessageFetchBatchSize, beforeID, "", "")
 		},
@@ -233,7 +377,7 @@ func (b *Bot) executeImmediateCleanup(channel *discordgo.Channel, duration *time
 	return deleted, nil
 }
 
-func runPeriodicPurge(
+func runCutoffPurge(
 	fetchPage func(beforeID string) ([]*discordgo.Message, error),
 	deletePage func(messageIDs []string) int,
 	shouldContinue func() (bool, error),
@@ -315,11 +459,20 @@ func (b *Bot) shouldContinueCleanupRun(guildID, channelID, taskKey string, task 
 		return false, nil
 	}
 
-	config, err := b.db.GetChannelConfig(guildID, channelID)
+	config, err := b.getChannelConfig(guildID, channelID)
 	if err != nil {
 		return false, fmt.Errorf("failed to get channel config during cleanup run: %w", err)
 	}
 	if config == nil || !config.Enabled {
+		return false, nil
+	}
+
+	normalizedMode, err := normalizePersistedCleanupConfig(config.Option, config.Interval)
+	if err != nil {
+		logger.Warn("Stopping inactive cleanup for channel %s due to invalid persisted config: %v", channelID, err)
+		return false, nil
+	}
+	if normalizedMode != CleanupModeInactive || config.Interval != task.Interval {
 		return false, nil
 	}
 
@@ -355,6 +508,54 @@ func timestampsEqual(a, b *time.Time) bool {
 	}
 
 	return normalizeTimestamp(*a).Equal(normalizeTimestamp(*b))
+}
+
+func computeTimerSweepInterval(ttl time.Duration) time.Duration {
+	sweepEvery := ttl / 10
+	if sweepEvery < minTimerSweepEvery {
+		return minTimerSweepEvery
+	}
+	if sweepEvery > maxTimerSweepEvery {
+		return maxTimerSweepEvery
+	}
+
+	return sweepEvery
+}
+
+func computeTimerStartupStagger(timerChannelIndex int) time.Duration {
+	if timerChannelIndex <= 0 {
+		return 0
+	}
+
+	stagger := time.Duration(timerChannelIndex) * timerStartupStep
+	if stagger > maxTimerStartupDelay {
+		return maxTimerStartupDelay
+	}
+
+	return stagger
+}
+
+func computeTimerRetryDelay(failures int) time.Duration {
+	if failures <= 0 {
+		return timerRetryBaseDelay
+	}
+
+	delay := timerRetryBaseDelay
+	for i := 0; i < failures; i++ {
+		if delay >= maxTimerRetryDelay {
+			return maxTimerRetryDelay
+		}
+		delay *= 2
+		if delay >= maxTimerRetryDelay {
+			return maxTimerRetryDelay
+		}
+	}
+
+	return delay
+}
+
+func computeTimerCutoff(now time.Time, ttl time.Duration) time.Time {
+	return now.UTC().Add(-ttl).Truncate(time.Millisecond)
 }
 
 func normalizeTimestamp(ts time.Time) time.Time {
@@ -416,17 +617,16 @@ func (b *Bot) deleteMessages(channelID string, messageIDs []string) int {
 func (b *Bot) stopCleanupTask(guildID, channelID string) error {
 	taskKey := fmt.Sprintf("%s:%s", guildID, channelID)
 
-	// Remove task under lock, cancel outside lock
+	if err := b.removeChannelConfig(guildID, channelID); err != nil {
+		return err
+	}
+
 	b.cleanupTasksMux.Lock()
 	task, exists := b.removeCleanupTaskLocked(taskKey)
 	b.cleanupTasksMux.Unlock()
 
 	if exists && task.cancel != nil {
 		task.cancel()
-	}
-
-	if err := b.db.RemoveChannelConfig(guildID, channelID); err != nil {
-		return err
 	}
 
 	return nil
