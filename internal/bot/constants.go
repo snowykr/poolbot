@@ -3,12 +3,15 @@ package bot
 import "time"
 
 const (
-	// Message fetching and deletion constants
-	MessageFetchBatchSize = 100                    // Number of messages to fetch per API call
-	SingleDeleteSleep     = 100 * time.Millisecond // Delay between individual message deletions
-	PageSleep             = 1 * time.Second        // Delay between pagination requests
+	// MessageFetchBatchSize is the number of messages to fetch per API call.
+	MessageFetchBatchSize = 100
+	// SingleDeleteSleep is the delay between individual message deletions.
+	SingleDeleteSleep = 100 * time.Millisecond
+	// PageSleep is the delay between pagination requests.
+	PageSleep = 1 * time.Second
 
-	// Retry configuration
-	MaxDiscordRetries = 1                      // Maximum number of retries for Discord API calls
-	RetryDelay        = 100 * time.Millisecond // Delay before retrying failed Discord API calls
+	// MaxDiscordRetries is the maximum number of retries for Discord API calls.
+	MaxDiscordRetries = 1
+	// RetryDelay is the delay before retrying failed Discord API calls.
+	RetryDelay = 100 * time.Millisecond
 )

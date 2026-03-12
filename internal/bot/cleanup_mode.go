@@ -6,11 +6,14 @@ import (
 )
 
 const (
-	CleanupModeInactive       = "inactive"
+	// CleanupModeInactive removes messages after a period of inactivity.
+	CleanupModeInactive = "inactive"
+	// CleanupModeTimer removes messages after a fixed TTL.
 	CleanupModeTimer          = "timer"
 	legacyCleanupModePeriodic = "periodic"
 )
 
+// NormalizeCleanupMode normalizes supported cleanup mode values and legacy aliases.
 func NormalizeCleanupMode(raw string) (string, error) {
 	normalized := strings.TrimSpace(strings.ToLower(raw))
 	if normalized == "" {
