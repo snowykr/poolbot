@@ -7,7 +7,7 @@ import (
 	"github.com/bwmarrin/discordgo"
 )
 
-func TestHandleTimerCleanupRejectsSubMinuteTTL(t *testing.T) {
+func TestParseAutoCleanupTimeRejectsSubMinuteTimerTTL(t *testing.T) {
 	inputs := []string{"59s", "30초", "1초"}
 
 	for _, input := range inputs {

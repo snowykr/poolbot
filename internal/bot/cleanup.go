@@ -52,26 +52,11 @@ func (b *Bot) startInactiveCleanupTask(channel *discordgo.Channel, interval int,
 func (b *Bot) startInactiveCleanupRuntime(channel *discordgo.Channel, interval int, lastActivity *time.Time) error {
 	taskKey := fmt.Sprintf("%s:%s", channel.GuildID, channel.ID)
 	b.cancelCleanupTaskRuntime(channel.GuildID, channel.ID)
+	return b.installInactiveCleanupRuntime(channel, taskKey, interval, lastActivity)
+}
 
-	// Calculate delay in UTC since lastActivity is stored in UTC
-	now := time.Now().UTC()
-	var delay time.Duration
-
-	if lastActivity != nil {
-		elapsed := now.Sub(*lastActivity)
-		remaining := time.Duration(interval)*time.Second - elapsed
-		if remaining > 0 {
-			delay = remaining
-		} else {
-			delay = 0
-		}
-	} else {
-		delay = time.Duration(interval) * time.Second
-	}
-
-	logger.Debug("Starting cleanup task for channel %s with delay %v", channel.Name, delay)
-
-	// Create context and task AFTER successful DB save
+func (b *Bot) restartInactiveCleanupRuntimeIfCurrent(channel *discordgo.Channel, interval int, lastActivity *time.Time, expectedTask *CleanupTask) (bool, error) {
+	taskKey := fmt.Sprintf("%s:%s", channel.GuildID, channel.ID)
 	ctx, cancel := context.WithCancel(context.Background())
 	task := &CleanupTask{
 		ChannelID: channel.ID,
@@ -80,12 +65,50 @@ func (b *Bot) startInactiveCleanupRuntime(channel *discordgo.Channel, interval i
 		cancel:    cancel,
 	}
 
-	// Update in-memory state only after DB persistence
+	b.cleanupTasksMux.Lock()
+	currentTask, exists := b.cleanupTasks[taskKey]
+	switch {
+	case expectedTask == nil && exists:
+		b.cleanupTasksMux.Unlock()
+		cancel()
+		return false, nil
+	case expectedTask != nil && (!exists || currentTask != expectedTask || currentTask.Mode != CleanupModeInactive):
+		b.cleanupTasksMux.Unlock()
+		cancel()
+		return false, nil
+	}
+	b.setCleanupTaskLocked(taskKey, task)
+	b.cleanupTasksMux.Unlock()
+
+	if expectedTask != nil && expectedTask.cancel != nil {
+		expectedTask.cancel()
+	}
+
+	b.launchInactiveCleanupRuntime(channel, taskKey, task, ctx, lastActivity)
+	return true, nil
+}
+
+func (b *Bot) installInactiveCleanupRuntime(channel *discordgo.Channel, taskKey string, interval int, lastActivity *time.Time) error {
+	ctx, cancel := context.WithCancel(context.Background())
+	task := &CleanupTask{
+		ChannelID: channel.ID,
+		Interval:  interval,
+		Mode:      CleanupModeInactive,
+		cancel:    cancel,
+	}
+
 	b.cleanupTasksMux.Lock()
 	b.setCleanupTaskLocked(taskKey, task)
 	b.cleanupTasksMux.Unlock()
 
-	// Start cleanup goroutine only after DB and in-memory state are consistent
+	b.launchInactiveCleanupRuntime(channel, taskKey, task, ctx, lastActivity)
+	return nil
+}
+
+func (b *Bot) launchInactiveCleanupRuntime(channel *discordgo.Channel, taskKey string, task *CleanupTask, ctx context.Context, lastActivity *time.Time) {
+	delay := computeInactiveCleanupDelay(task.Interval, lastActivity)
+	logger.Debug("Starting cleanup task for channel %s with delay %v", channel.Name, delay)
+
 	go func() {
 		// Defensive check: Verify DB state exists on goroutine startup
 		// This catches edge cases where DB might have been modified between save and goroutine start
@@ -118,7 +141,7 @@ func (b *Bot) startInactiveCleanupRuntime(channel *discordgo.Channel, interval i
 						b.discardCurrentCleanupTask(taskKey, task)
 						return
 					}
-					if !waitForCleanupRetry(ctx, PageSleep) {
+					if !b.waitForCleanupDelay(ctx, PageSleep) {
 						logger.Debug("Cleanup task cancelled for channel %s", channel.Name)
 						return
 					}
@@ -137,8 +160,21 @@ func (b *Bot) startInactiveCleanupRuntime(channel *discordgo.Channel, interval i
 			logger.Debug("Cleanup task cancelled for channel %s", channel.Name)
 		}
 	}()
+}
 
-	return nil
+func computeInactiveCleanupDelay(interval int, lastActivity *time.Time) time.Duration {
+	if lastActivity == nil {
+		return time.Duration(interval) * time.Second
+	}
+
+	now := time.Now().UTC()
+	elapsed := now.Sub(*lastActivity)
+	remaining := time.Duration(interval)*time.Second - elapsed
+	if remaining > 0 {
+		return remaining
+	}
+
+	return 0
 }
 
 func (b *Bot) startTimerCleanupTask(channel *discordgo.Channel, interval int, firstSweepDelay time.Duration) error {

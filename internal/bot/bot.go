@@ -429,7 +429,7 @@ func (b *Bot) updateLastActivity(guildID, channelID string, lastActivity *time.T
 	}
 
 	taskKey := fmt.Sprintf("%s:%s", guildID, channelID)
-	var taskToCancel *CleanupTask
+	var observedTask *CleanupTask
 	b.cleanupTasksMux.Lock()
 	task, exists := b.cleanupTasks[taskKey]
 	if exists {
@@ -438,6 +438,7 @@ func (b *Bot) updateLastActivity(guildID, channelID string, lastActivity *time.T
 			logger.Debug("Skipping inactive cleanup restart for channel %s because current runtime mode is %s", channelID, task.Mode)
 			return nil
 		}
+		observedTask = task
 	}
 	b.cleanupTasksMux.Unlock()
 
@@ -454,25 +455,31 @@ func (b *Bot) updateLastActivity(guildID, channelID string, lastActivity *time.T
 			logger.Debug("Skipping inactive cleanup restart for channel %s because runtime mode changed to %s", channelID, currentTask.Mode)
 			return nil
 		}
-		if currentTask != task {
+		if currentTask != observedTask {
 			b.cleanupTasksMux.Unlock()
 			logger.Debug("Skipping inactive cleanup restart for channel %s because runtime task changed during lookup", channelID)
 			return nil
 		}
-		delete(b.cleanupTasks, taskKey)
-		taskToCancel = currentTask
+	} else if observedTask != nil {
+		b.cleanupTasksMux.Unlock()
+		logger.Debug("Skipping inactive cleanup restart for channel %s because runtime task disappeared during lookup", channelID)
+		return nil
 	}
 	b.cleanupTasksMux.Unlock()
 
-	if taskToCancel != nil && taskToCancel.cancel != nil {
-		taskToCancel.cancel()
+	started, err := b.restartInactiveCleanupRuntimeIfCurrent(channel, config.Interval, lastActivity, observedTask)
+	if err != nil {
+		return err
+	}
+	if !started {
+		logger.Debug("Skipping inactive cleanup restart for channel %s because runtime ownership changed before restart", channelID)
+		return nil
+	}
+
+	if observedTask != nil {
 		logger.Debug("Restarting inactive cleanup task for channel %s with interval %s", channel.Name, formatIntervalForLog(config.Interval))
 	} else {
 		logger.Info("Resuming inactive cleanup task for channel %s with interval %s", channel.Name, formatIntervalForLog(config.Interval))
-	}
-
-	if err := b.startInactiveCleanupRuntime(channel, config.Interval, lastActivity); err != nil {
-		return err
 	}
 
 	return nil

@@ -533,6 +533,37 @@ func TestModeSwitchReplacesExistingCleanupTask(t *testing.T) {
 	}
 }
 
+func TestRestartInactiveCleanupRuntimeIfCurrentSkipsNewerTimerTask(t *testing.T) {
+	b := newTestBot()
+	channel := &discordgo.Channel{ID: "channel-1", GuildID: "guild-1", Name: "room"}
+	taskKey := fmt.Sprintf("%s:%s", channel.GuildID, channel.ID)
+	cancelled := 0
+	observedTask := &CleanupTask{
+		ChannelID: channel.ID,
+		Interval:  300,
+		Mode:      CleanupModeInactive,
+		cancel: func() {
+			cancelled++
+		},
+	}
+	replacementTask := &CleanupTask{ChannelID: channel.ID, Interval: 600, Mode: CleanupModeTimer}
+	b.cleanupTasks[taskKey] = replacementTask
+
+	started, err := b.restartInactiveCleanupRuntimeIfCurrent(channel, 300, nil, observedTask)
+	if err != nil {
+		t.Fatalf("restartInactiveCleanupRuntimeIfCurrent returned error: %v", err)
+	}
+	if started {
+		t.Fatal("expected restart to be skipped when a newer timer task owns the slot")
+	}
+	if cancelled != 0 {
+		t.Fatalf("expected observed task not to be cancelled, got %d cancellations", cancelled)
+	}
+	if task := b.cleanupTasks[taskKey]; task != replacementTask {
+		t.Fatalf("expected replacement timer task to remain registered, got %p", task)
+	}
+}
+
 func TestShouldContinueCleanupRunStopsAfterModeChange(t *testing.T) {
 	b := newTestBot()
 	taskKey := "guild-1:channel-1"
