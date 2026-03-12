@@ -168,6 +168,13 @@ func (d *Database) UpdateLastActivity(guildID, channelID string, lastActivity *t
 
 // UpdateLastActivityIfInactiveAndEnabled updates last activity for active inactive-mode rows only.
 func (d *Database) UpdateLastActivityIfInactiveAndEnabled(guildID, channelID string, lastActivity *time.Time) (bool, error) {
+	if lastActivity == nil {
+		return false, nil
+	}
+
+	normalized := lastActivity.UTC().Truncate(time.Microsecond)
+	lastActivity = &normalized
+
 	query := `
 		UPDATE channels
 		SET last_activity = $1, updated_at = CURRENT_TIMESTAMP
@@ -175,6 +182,7 @@ func (d *Database) UpdateLastActivityIfInactiveAndEnabled(guildID, channelID str
 		  AND channel_id = $3
 		  AND enabled = true
 		  AND LOWER(TRIM(option)) IN ('inactive', 'periodic')
+		  AND (last_activity IS NULL OR last_activity < $1)
 	`
 
 	result, err := d.db.Exec(query, lastActivity, guildID, channelID)

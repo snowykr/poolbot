@@ -108,26 +108,37 @@ func (b *Bot) installInactiveCleanupRuntime(channel *discordgo.Channel, taskKey 
 }
 
 func (b *Bot) launchInactiveCleanupRuntime(ctx context.Context, channel *discordgo.Channel, taskKey string, task *CleanupTask, lastActivity *time.Time) {
-	delay := computeInactiveCleanupDelay(task.Interval, lastActivity)
-	logger.Debug("Starting cleanup task for channel %s with delay %v", channel.Name, delay)
-
 	go func() {
-		// Defensive check: Verify DB state exists on goroutine startup
-		// This catches edge cases where DB might have been modified between save and goroutine start
-		dbConfig, err := b.getChannelConfig(channel.GuildID, channel.ID)
-		if err != nil || dbConfig == nil || !dbConfig.Enabled {
-			logger.Error("Cleanup task goroutine started but DB state is invalid for channel %s: err=%v, config=%+v",
-				channel.Name, err, dbConfig)
-			b.discardCurrentCleanupTask(taskKey, task)
-			return
+		for {
+			dbConfig, err := b.getChannelConfig(channel.GuildID, channel.ID)
+			if err != nil {
+				logger.Warn("Retrying inactive cleanup startup validation for channel %s after config lookup failed: %v", channel.Name, err)
+				if !b.waitForCleanupDelay(ctx, PageSleep) {
+					logger.Debug("Cleanup task cancelled for channel %s", channel.Name)
+					return
+				}
+				continue
+			}
+			if dbConfig == nil || !dbConfig.Enabled {
+				logger.Error("Cleanup task goroutine started but DB state is invalid for channel %s: config=%+v",
+					channel.Name, dbConfig)
+				b.discardCurrentCleanupTask(taskKey, task)
+				return
+			}
+
+			normalizedMode, err := normalizePersistedCleanupConfig(dbConfig.Option, dbConfig.Interval)
+			if err != nil || normalizedMode != CleanupModeInactive {
+				logger.Warn("Inactive cleanup task goroutine started with non-inactive DB state for channel %s: err=%v, mode=%v",
+					channel.Name, err, dbConfig.Option)
+				b.discardCurrentCleanupTask(taskKey, task)
+				return
+			}
+
+			break
 		}
-		normalizedMode, err := normalizePersistedCleanupConfig(dbConfig.Option, dbConfig.Interval)
-		if err != nil || normalizedMode != CleanupModeInactive {
-			logger.Warn("Inactive cleanup task goroutine started with non-inactive DB state for channel %s: err=%v, mode=%v",
-				channel.Name, err, dbConfig.Option)
-			b.discardCurrentCleanupTask(taskKey, task)
-			return
-		}
+
+		delay := computeInactiveCleanupDelay(task.Interval, lastActivity)
+		logger.Debug("Starting cleanup task for channel %s with delay %v", channel.Name, delay)
 
 		timer := time.NewTimer(delay)
 		defer timer.Stop()

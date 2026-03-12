@@ -305,6 +305,22 @@ func TestInactiveEnableSetsCurrentLastActivity(t *testing.T) {
 }
 
 func TestUpdateLastActivityIfInactiveAndEnabled(t *testing.T) {
+	t.Run("updates nil last activity", func(t *testing.T) {
+		db := newTestDatabase(t)
+		now := time.Date(2026, time.March, 11, 17, 0, 0, 123456000, time.UTC)
+		insertChannel(t, db.db, "inactive", 600, nil)
+
+		updated, err := db.UpdateLastActivityIfInactiveAndEnabled("guild-1", "channel-1", &now)
+		if err != nil {
+			t.Fatalf("UpdateLastActivityIfInactiveAndEnabled returned error: %v", err)
+		}
+		if !updated {
+			t.Fatal("expected nil last_activity to be updated")
+		}
+
+		assertLastActivity(t, db.db, &now)
+	})
+
 	t.Run("updates active inactive row", func(t *testing.T) {
 		db := newTestDatabase(t)
 		stored := time.Date(2026, time.March, 11, 16, 0, 0, 0, time.UTC)
@@ -320,6 +336,56 @@ func TestUpdateLastActivityIfInactiveAndEnabled(t *testing.T) {
 		}
 
 		assertLastActivity(t, db.db, &updatedAt)
+	})
+
+	t.Run("skips equal timestamp", func(t *testing.T) {
+		db := newTestDatabase(t)
+		stored := time.Date(2026, time.March, 11, 17, 0, 0, 123456000, time.UTC)
+		insertChannel(t, db.db, "inactive", 600, &stored)
+
+		updated, err := db.UpdateLastActivityIfInactiveAndEnabled("guild-1", "channel-1", &stored)
+		if err != nil {
+			t.Fatalf("UpdateLastActivityIfInactiveAndEnabled returned error: %v", err)
+		}
+		if updated {
+			t.Fatal("expected equal timestamp not to update")
+		}
+
+		assertLastActivity(t, db.db, &stored)
+	})
+
+	t.Run("skips older timestamp", func(t *testing.T) {
+		db := newTestDatabase(t)
+		stored := time.Date(2026, time.March, 11, 17, 0, 0, 123456000, time.UTC)
+		older := stored.Add(-time.Minute)
+		insertChannel(t, db.db, "inactive", 600, &stored)
+
+		updated, err := db.UpdateLastActivityIfInactiveAndEnabled("guild-1", "channel-1", &older)
+		if err != nil {
+			t.Fatalf("UpdateLastActivityIfInactiveAndEnabled returned error: %v", err)
+		}
+		if updated {
+			t.Fatal("expected older timestamp not to update")
+		}
+
+		assertLastActivity(t, db.db, &stored)
+	})
+
+	t.Run("skips same effective timestamp after normalization", func(t *testing.T) {
+		db := newTestDatabase(t)
+		stored := time.Date(2026, time.March, 11, 17, 0, 0, 123456000, time.UTC)
+		incoming := time.Date(2026, time.March, 12, 2, 0, 0, 123456789, time.FixedZone("KST", 9*60*60))
+		insertChannel(t, db.db, "inactive", 600, &stored)
+
+		updated, err := db.UpdateLastActivityIfInactiveAndEnabled("guild-1", "channel-1", &incoming)
+		if err != nil {
+			t.Fatalf("UpdateLastActivityIfInactiveAndEnabled returned error: %v", err)
+		}
+		if updated {
+			t.Fatal("expected normalized equal timestamp not to update")
+		}
+
+		assertLastActivity(t, db.db, &stored)
 	})
 
 	t.Run("skips timer row", func(t *testing.T) {

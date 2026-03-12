@@ -447,7 +447,8 @@ func (b *Bot) updateLastActivity(guildID, channelID string, lastActivity *time.T
 
 	channel, err := b.lookupCleanupChannel(channelID)
 	if err != nil {
-		return err
+		logger.Warn("Falling back to ID-only inactive cleanup channel for %s due to lookup failure: %v", channelID, err)
+		channel = &discordgo.Channel{ID: channelID, GuildID: guildID}
 	}
 
 	b.cleanupTasksMux.Lock()
@@ -459,23 +460,15 @@ func (b *Bot) updateLastActivity(guildID, channelID string, lastActivity *time.T
 			return nil
 		}
 		if currentTask != observedTask {
-			if observedTask == nil {
-				if timestampsEqual(currentTask.armedAt, lastActivity) {
-					b.cleanupTasksMux.Unlock()
-					logger.Debug("Skipping inactive cleanup restart for channel %s because runtime task already matches the latest activity snapshot", channelID)
-					return nil
-				}
-				observedTask = currentTask
-			} else {
+			if !shouldReplaceInactiveTask(currentTask, lastActivity) {
 				b.cleanupTasksMux.Unlock()
 				logger.Debug("Skipping inactive cleanup restart for channel %s because runtime task changed during lookup", channelID)
 				return nil
 			}
+			observedTask = currentTask
 		}
 	} else if observedTask != nil {
-		b.cleanupTasksMux.Unlock()
-		logger.Debug("Skipping inactive cleanup restart for channel %s because runtime task disappeared during lookup", channelID)
-		return nil
+		observedTask = nil
 	}
 	b.cleanupTasksMux.Unlock()
 
@@ -495,6 +488,20 @@ func (b *Bot) updateLastActivity(guildID, channelID string, lastActivity *time.T
 	}
 
 	return nil
+}
+
+func shouldReplaceInactiveTask(currentTask *CleanupTask, lastActivity *time.Time) bool {
+	if timestampsEqual(currentTask.armedAt, lastActivity) {
+		return false
+	}
+	if currentTask.armedAt == nil {
+		return lastActivity != nil
+	}
+	if lastActivity == nil {
+		return false
+	}
+
+	return normalizeTimestamp(*currentTask.armedAt).Before(normalizeTimestamp(*lastActivity))
 }
 
 // Now returns the current time in the bot's configured timezone.
