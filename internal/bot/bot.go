@@ -11,6 +11,7 @@ import (
 	"poolbot/internal/config"
 	"poolbot/internal/database"
 	"poolbot/internal/logger"
+	"poolbot/internal/models"
 )
 
 // Time conversion constants
@@ -29,12 +30,29 @@ type Bot struct {
 	cleanupTasks    map[string]*CleanupTask
 	cleanupTasksMux sync.RWMutex
 	timezone        *time.Location
+
+	getAllEnabledChannelsFn               func() ([]*models.Channel, error)
+	getChannelConfigFn                    func(guildID, channelID string) (*models.Channel, error)
+	getCachedChannelFn                    func(channelID string) (*discordgo.Channel, error)
+	getChannelFn                          func(channelID string) (*discordgo.Channel, error)
+	startInactiveCleanupWorkerFn          func(channel *discordgo.Channel, interval int, lastActivity *time.Time) error
+	startTimerCleanupWorkerFn             func(channel *discordgo.Channel, interval int, firstSweepDelay time.Duration) error
+	refreshInactiveLastActivityFn         func(guildID, channelID string, lastActivity *time.Time) error
+	updateInactiveLastActivityIfCurrentFn func(guildID, channelID string, lastActivity *time.Time) (bool, error)
+	replaceChannelConfigFn                func(config *models.ChannelConfig, now time.Time) error
+	removeChannelConfigFn                 func(guildID, channelID string) error
+	fetchChannelMessagesPageFn            func(channelID, beforeID string) ([]*discordgo.Message, error)
+	deleteChannelMessagesFn               func(channelID string, messageIDs []string) int
+	timerNowFn                            func() time.Time
+	cleanupWaitFn                         func(ctx context.Context, delay time.Duration) bool
+	followUpWithEmbedFn                   func(s *discordgo.Session, i *discordgo.InteractionCreate, title, description string, color int)
 }
 
 // CleanupTask represents a scheduled cleanup task for a Discord channel.
 type CleanupTask struct {
 	ChannelID string
 	Interval  int
+	Mode      string
 	cancel    context.CancelFunc
 }
 
@@ -118,15 +136,22 @@ func (b *Bot) onReady(s *discordgo.Session, event *discordgo.Ready) {
 }
 
 func (b *Bot) loadPersistentData() error {
-	channels, err := b.db.GetAllEnabledChannels()
+	channels, err := b.getAllEnabledChannels()
 	if err != nil {
 		return fmt.Errorf("failed to get enabled channels: %w", err)
 	}
 
 	logger.Info("Found %d enabled channels in configuration", len(channels))
+	timerChannelIndex := 0
 
 	for _, ch := range channels {
-		channel, err := b.session.Channel(ch.ChannelID)
+		normalizedMode, err := normalizePersistedCleanupConfig(ch.Option, ch.Interval)
+		if err != nil {
+			logger.Warn("Skipping invalid cleanup config for channel ID %s: %v", ch.ChannelID, err)
+			continue
+		}
+
+		channel, err := b.lookupCleanupChannel(ch.ChannelID)
 		if err != nil {
 			logger.Warn("Channel ID %s not found, skipping: %v", ch.ChannelID, err)
 			continue
@@ -137,12 +162,20 @@ func (b *Bot) loadPersistentData() error {
 			continue
 		}
 
-		if err := b.startCleanupTask(channel, ch.Interval, ch.LastActivity); err != nil {
+		firstSweepDelay := time.Duration(0)
+		if normalizedMode == CleanupModeTimer {
+			firstSweepDelay = computeTimerStartupStagger(timerChannelIndex)
+		}
+
+		if err := b.startCleanupWorkerForMode(normalizedMode, channel, ch.Interval, ch.LastActivity, firstSweepDelay); err != nil {
 			logger.Error("Failed to start cleanup task for channel %s: %v", channel.Name, err)
 			continue
 		}
+		if normalizedMode == CleanupModeTimer {
+			timerChannelIndex++
+		}
 
-		logger.Info("Channel loaded: %s (ID: %s), interval: %s", channel.Name, ch.ChannelID, formatIntervalForLog(ch.Interval))
+		logger.Info("Channel loaded: %s (ID: %s), mode: %s, interval: %s", channel.Name, ch.ChannelID, normalizedMode, formatIntervalForLog(ch.Interval))
 	}
 
 	return nil
@@ -153,25 +186,200 @@ func (b *Bot) onMessageCreate(s *discordgo.Session, m *discordgo.MessageCreate) 
 		return
 	}
 
-	channel, err := s.Channel(m.ChannelID)
-	if err != nil {
-		logger.Error("Failed to get channel: %v", err)
-		return
+	guildID := m.GuildID
+	if guildID == "" {
+		channel, err := b.getChannel(m.ChannelID)
+		if err != nil {
+			logger.Error("Failed to get channel: %v", err)
+			return
+		}
+		guildID = channel.GuildID
 	}
 
-	config, err := b.db.GetChannelConfig(channel.GuildID, m.ChannelID)
+	config, err := b.getChannelConfig(guildID, m.ChannelID)
 	if err != nil {
 		logger.Error("Failed to get channel config: %v", err)
 		return
 	}
 
 	if config != nil && config.Enabled {
-		logger.Debug("Message received in tracked channel %s, resetting timer", channel.Name)
-		now := normalizeTimestamp(time.Now())
-		if err := b.updateLastActivity(channel.GuildID, m.ChannelID, &now); err != nil {
-			logger.Error("Failed to update last activity: %v", err)
+		normalizedMode, err := normalizePersistedCleanupConfig(config.Option, config.Interval)
+		if err != nil {
+			logger.Warn("Skipping message activity handling for channel ID %s: %v", m.ChannelID, err)
+			return
+		}
+
+		switch normalizedMode {
+		case CleanupModeInactive:
+			logger.Debug("Message received in inactive cleanup channel %s, resetting timer", m.ChannelID)
+			now := normalizeTimestamp(time.Now())
+			if err := b.refreshInactiveLastActivity(guildID, m.ChannelID, &now); err != nil {
+				logger.Error("Failed to update last activity: %v", err)
+			}
+		case CleanupModeTimer:
+			logger.Debug("Message received in timer cleanup channel %s, leaving timer worker unchanged", m.ChannelID)
 		}
 	}
+}
+
+func normalizePersistedCleanupConfig(rawMode string, interval int) (string, error) {
+	normalizedMode, err := NormalizeCleanupMode(rawMode)
+	if err != nil {
+		return "", err
+	}
+
+	switch normalizedMode {
+	case CleanupModeInactive:
+		if interval <= 0 {
+			return "", fmt.Errorf("inactive cleanup interval must be greater than 0: %d", interval)
+		}
+	case CleanupModeTimer:
+		if interval < SecondsPerMinute {
+			return "", fmt.Errorf("timer cleanup interval must be at least %d seconds: %d", SecondsPerMinute, interval)
+		}
+	default:
+		return "", fmt.Errorf("unknown cleanup mode: %s", normalizedMode)
+	}
+
+	return normalizedMode, nil
+}
+
+func (b *Bot) getAllEnabledChannels() ([]*models.Channel, error) {
+	if b.getAllEnabledChannelsFn != nil {
+		return b.getAllEnabledChannelsFn()
+	}
+
+	return b.db.GetAllEnabledChannels()
+}
+
+func (b *Bot) getChannelConfig(guildID, channelID string) (*models.Channel, error) {
+	if b.getChannelConfigFn != nil {
+		return b.getChannelConfigFn(guildID, channelID)
+	}
+
+	return b.db.GetChannelConfig(guildID, channelID)
+}
+
+func (b *Bot) getCachedChannel(channelID string) (*discordgo.Channel, error) {
+	if b.getCachedChannelFn != nil {
+		return b.getCachedChannelFn(channelID)
+	}
+	if b.session == nil || b.session.State == nil {
+		return nil, fmt.Errorf("discord state is unavailable")
+	}
+
+	return b.session.State.Channel(channelID)
+}
+
+func (b *Bot) getChannel(channelID string) (*discordgo.Channel, error) {
+	if b.getChannelFn != nil {
+		return b.getChannelFn(channelID)
+	}
+	if b.session == nil {
+		return nil, fmt.Errorf("discord session is unavailable")
+	}
+
+	return b.session.Channel(channelID)
+}
+
+func (b *Bot) lookupCleanupChannel(channelID string) (*discordgo.Channel, error) {
+	channel, err := b.getCachedChannel(channelID)
+	if err == nil && channel != nil {
+		return channel, nil
+	}
+
+	return b.getChannel(channelID)
+}
+
+func (b *Bot) startCleanupWorkerForMode(mode string, channel *discordgo.Channel, interval int, lastActivity *time.Time, firstSweepDelay time.Duration) error {
+	switch mode {
+	case CleanupModeInactive:
+		return b.dispatchInactiveCleanupWorker(channel, interval, lastActivity)
+	case CleanupModeTimer:
+		return b.dispatchTimerCleanupWorker(channel, interval, firstSweepDelay)
+	default:
+		return fmt.Errorf("unknown cleanup mode: %s", mode)
+	}
+}
+
+func (b *Bot) dispatchInactiveCleanupWorker(channel *discordgo.Channel, interval int, lastActivity *time.Time) error {
+	if b.startInactiveCleanupWorkerFn != nil {
+		return b.startInactiveCleanupWorkerFn(channel, interval, lastActivity)
+	}
+
+	return b.startInactiveCleanupTask(channel, interval, lastActivity)
+}
+
+func (b *Bot) dispatchTimerCleanupWorker(channel *discordgo.Channel, interval int, firstSweepDelay time.Duration) error {
+	if b.startTimerCleanupWorkerFn != nil {
+		return b.startTimerCleanupWorkerFn(channel, interval, firstSweepDelay)
+	}
+
+	return b.startTimerCleanupTask(channel, interval, firstSweepDelay)
+}
+
+func (b *Bot) refreshInactiveLastActivity(guildID, channelID string, lastActivity *time.Time) error {
+	if b.refreshInactiveLastActivityFn != nil {
+		return b.refreshInactiveLastActivityFn(guildID, channelID, lastActivity)
+	}
+
+	return b.updateLastActivity(guildID, channelID, lastActivity)
+}
+
+func (b *Bot) updateInactiveLastActivityIfCurrent(guildID, channelID string, lastActivity *time.Time) (bool, error) {
+	if b.updateInactiveLastActivityIfCurrentFn != nil {
+		return b.updateInactiveLastActivityIfCurrentFn(guildID, channelID, lastActivity)
+	}
+
+	return b.db.UpdateLastActivityIfInactiveAndEnabled(guildID, channelID, lastActivity)
+}
+
+func (b *Bot) replaceChannelConfig(config *models.ChannelConfig, now time.Time) error {
+	if b.replaceChannelConfigFn != nil {
+		return b.replaceChannelConfigFn(config, now)
+	}
+
+	return b.db.ReplaceChannelConfig(config, now)
+}
+
+func (b *Bot) removeChannelConfig(guildID, channelID string) error {
+	if b.removeChannelConfigFn != nil {
+		return b.removeChannelConfigFn(guildID, channelID)
+	}
+
+	return b.db.RemoveChannelConfig(guildID, channelID)
+}
+
+func (b *Bot) fetchChannelMessagesPage(channelID, beforeID string) ([]*discordgo.Message, error) {
+	if b.fetchChannelMessagesPageFn != nil {
+		return b.fetchChannelMessagesPageFn(channelID, beforeID)
+	}
+
+	return b.session.ChannelMessages(channelID, MessageFetchBatchSize, beforeID, "", "")
+}
+
+func (b *Bot) deleteChannelMessages(channelID string, messageIDs []string) int {
+	if b.deleteChannelMessagesFn != nil {
+		return b.deleteChannelMessagesFn(channelID, messageIDs)
+	}
+
+	return b.deleteMessages(channelID, messageIDs)
+}
+
+func (b *Bot) timerNow() time.Time {
+	if b.timerNowFn != nil {
+		return b.timerNowFn()
+	}
+
+	return time.Now()
+}
+
+func (b *Bot) waitForCleanupDelay(ctx context.Context, delay time.Duration) bool {
+	if b.cleanupWaitFn != nil {
+		return b.cleanupWaitFn(ctx, delay)
+	}
+
+	return waitForCleanupRetry(ctx, delay)
 }
 
 // removeCleanupTaskLocked removes and returns a task. Must be called with lock held.
@@ -191,47 +399,79 @@ func (b *Bot) setCleanupTaskLocked(taskKey string, task *CleanupTask) {
 func (b *Bot) updateLastActivity(guildID, channelID string, lastActivity *time.Time) error {
 	logger.Debug("Updating last activity for channel %s to %v", channelID, lastActivity)
 
-	if err := b.db.UpdateLastActivity(guildID, channelID, lastActivity); err != nil {
+	updated, err := b.updateInactiveLastActivityIfCurrent(guildID, channelID, lastActivity)
+	if err != nil {
 		logger.Error("Failed to update last activity in DB: %v", err)
 		return err
 	}
+	if !updated {
+		logger.Debug("Skipping inactive cleanup restart for channel %s because config is no longer inactive", channelID)
+		return nil
+	}
 
-	channel, err := b.session.Channel(channelID)
+	config, err := b.getChannelConfig(guildID, channelID)
+	if err != nil {
+		return fmt.Errorf("failed to get channel config: %w", err)
+	}
+	if config == nil || !config.Enabled {
+		logger.Debug("No enabled config found for channel %s after last activity update", channelID)
+		return nil
+	}
+
+	normalizedMode, err := normalizePersistedCleanupConfig(config.Option, config.Interval)
+	if err != nil {
+		logger.Warn("Skipping inactive cleanup restart for channel %s due to invalid config: %v", channelID, err)
+		return nil
+	}
+	if normalizedMode != CleanupModeInactive {
+		logger.Debug("Skipping inactive cleanup restart for channel %s because config mode is %s", channelID, normalizedMode)
+		return nil
+	}
+
+	taskKey := fmt.Sprintf("%s:%s", guildID, channelID)
+	var taskToCancel *CleanupTask
+	b.cleanupTasksMux.Lock()
+	task, exists := b.cleanupTasks[taskKey]
+	if exists {
+		if task.Mode != CleanupModeInactive {
+			b.cleanupTasksMux.Unlock()
+			logger.Debug("Skipping inactive cleanup restart for channel %s because current runtime mode is %s", channelID, task.Mode)
+			return nil
+		}
+	}
+	b.cleanupTasksMux.Unlock()
+
+	channel, err := b.lookupCleanupChannel(channelID)
 	if err != nil {
 		return err
 	}
 
-	taskKey := fmt.Sprintf("%s:%s", guildID, channelID)
-
-	// Read task info under lock, then cancel outside lock
 	b.cleanupTasksMux.Lock()
-	task, exists := b.removeCleanupTaskLocked(taskKey)
-	b.cleanupTasksMux.Unlock()
-
-	var interval int
+	currentTask, exists := b.cleanupTasks[taskKey]
 	if exists {
-		// Cancel old task outside the lock
-		interval = task.Interval
-		if task.cancel != nil {
-			task.cancel()
-		}
-		logger.Debug("Restarting cleanup task for channel %s with interval %s", channel.Name, formatIntervalForLog(interval))
-	} else {
-		// Task doesn't exist (was suspended or never started)
-		// Get interval from DB config
-		config, err := b.db.GetChannelConfig(guildID, channelID)
-		if err != nil {
-			return fmt.Errorf("failed to get channel config: %w", err)
-		}
-		if config == nil || !config.Enabled {
-			logger.Debug("No enabled config found for channel %s", channelID)
+		if currentTask.Mode != CleanupModeInactive {
+			b.cleanupTasksMux.Unlock()
+			logger.Debug("Skipping inactive cleanup restart for channel %s because runtime mode changed to %s", channelID, currentTask.Mode)
 			return nil
 		}
-		interval = config.Interval
-		logger.Info("Resuming cleanup task for channel %s with interval %s", channel.Name, formatIntervalForLog(interval))
+		if task != nil && currentTask != task {
+			b.cleanupTasksMux.Unlock()
+			logger.Debug("Skipping inactive cleanup restart for channel %s because runtime task changed during lookup", channelID)
+			return nil
+		}
+		delete(b.cleanupTasks, taskKey)
+		taskToCancel = currentTask
+	}
+	b.cleanupTasksMux.Unlock()
+
+	if taskToCancel != nil && taskToCancel.cancel != nil {
+		taskToCancel.cancel()
+		logger.Debug("Restarting inactive cleanup task for channel %s with interval %s", channel.Name, formatIntervalForLog(config.Interval))
+	} else {
+		logger.Info("Resuming inactive cleanup task for channel %s with interval %s", channel.Name, formatIntervalForLog(config.Interval))
 	}
 
-	if err := b.startCleanupTask(channel, interval, lastActivity); err != nil {
+	if err := b.startInactiveCleanupRuntime(channel, config.Interval, lastActivity); err != nil {
 		return err
 	}
 
