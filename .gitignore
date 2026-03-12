@@ -45,6 +45,7 @@ logs/
 Thumbs.db
 .claude
 .mcp.json
+.sisyphus/
 
 # Temporary files
 *.tmp
