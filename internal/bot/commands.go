@@ -8,6 +8,16 @@ import (
 
 	"github.com/bwmarrin/discordgo"
 	"poolbot/internal/logger"
+	"poolbot/internal/models"
+)
+
+const (
+	autoCleanupTimeRequiredMessage = "자동 삭제에는 시간을 입력하거나 '끄기'를 사용하세요."
+	timerCleanupMinimumTTLMessage  = "타이머 삭제는 최소 1분부터 설정할 수 있습니다."
+	autoCleanupInvalidTimeMessage  = "잘못된 시간 형식입니다.\n예: 30초, 10분, 1시간, 1일"
+	autoCleanupDisabledMessage     = "✅ 자동 삭제가 비활성화되었습니다."
+	autoCleanupDisabledStatus      = "이 채널에는 자동 삭제가 설정되어 있지 않습니다."
+	autoCleanupInvalidConfigStatus = "자동 삭제 설정이 손상되었습니다. 다시 설정해 주세요."
 )
 
 var (
@@ -38,8 +48,12 @@ var (
 							Required:    true,
 							Choices: []*discordgo.ApplicationCommandOptionChoice{
 								{
-									Name:  "주기적 삭제",
-									Value: "주기적 삭제",
+									Name:  "비활성시 삭제",
+									Value: "비활성시 삭제",
+								},
+								{
+									Name:  "타이머 삭제",
+									Value: "타이머 삭제",
 								},
 								{
 									Name:  "즉시 삭제",
@@ -218,8 +232,10 @@ func (b *Bot) handleDeleteCommand(s *discordgo.Session, i *discordgo.Interaction
 	}
 
 	switch option {
-	case "주기적 삭제":
-		b.handlePeriodicCleanup(s, i, channel, timeStr)
+	case "비활성시 삭제":
+		b.handleInactiveCleanup(s, i, channel, timeStr)
+	case "타이머 삭제":
+		b.handleTimerCleanup(s, i, channel, timeStr)
 	case "즉시 삭제":
 		b.handleImmediateCleanup(s, i, channel, timeStr)
 	case "상태":
@@ -227,36 +243,118 @@ func (b *Bot) handleDeleteCommand(s *discordgo.Session, i *discordgo.Interaction
 	}
 }
 
-func (b *Bot) handlePeriodicCleanup(s *discordgo.Session, i *discordgo.InteractionCreate, channel *discordgo.Channel, timeStr string) {
-	if timeStr == "" || timeStr == "끄기" {
+func (b *Bot) handleInactiveCleanup(s *discordgo.Session, i *discordgo.InteractionCreate, channel *discordgo.Channel, timeStr string) {
+	interval, disable, validationMessage := parseAutoCleanupTime(CleanupModeInactive, timeStr)
+	if validationMessage != "" {
+		b.followUpWithEmbed(s, i, "❌ 오류", validationMessage, 0xED4245)
+		return
+	}
+
+	if disable {
 		if err := b.stopCleanupTask(channel.GuildID, channel.ID); err != nil {
-			logger.Warn("Failed to stop cleanup task: %v", err)
+			logger.Error("Failed to disable inactive cleanup: %v", err)
+			b.followUpWithEmbed(s, i, "❌ 오류",
+				"비활성시 삭제 비활성화에 실패했습니다.", 0xED4245)
+			return
 		}
 
 		b.followUpWithEmbed(s, i, fmt.Sprintf("%s 채널 설정", channel.Name),
-			"✅ 주기적 삭제가 비활성화되었습니다.", 0x57F287)
+			autoCleanupDisabledMessage, 0x57F287)
 		return
 	}
 
-	interval := parseTimeString(timeStr)
-	if interval <= 0 {
-		b.followUpWithEmbed(s, i, "❌ 오류",
-			"잘못된 시간 형식입니다.\n예: 30초, 10분, 1시간, 1일", 0xED4245)
-		return
-	}
-
-	if err := b.startCleanupTask(channel, interval, nil); err != nil {
+	if err := b.applyAutoCleanupConfig(channel, CleanupModeInactive, interval); err != nil {
 		logger.Error("Failed to start cleanup task: %v", err)
 		b.followUpWithEmbed(s, i, "❌ 오류",
-			"주기적 삭제 설정에 실패했습니다.", 0xED4245)
+			"비활성시 삭제 설정에 실패했습니다.", 0xED4245)
 		return
 	}
 
 	formattedTime := formatTimeDisplay(timeStr)
-	description := fmt.Sprintf("주기적 삭제가 설정되었습니다.\n\n• 삭제 주기: %s\n• 마지막 활동 시간: 기록 없음\n\n채널에 메시지가 없으면 %s 후 자동으로 삭제됩니다.",
-		formattedTime, formattedTime)
+	description := buildInactiveEnableDescription(formattedTime)
 
 	b.followUpWithEmbed(s, i, fmt.Sprintf("✅ %s 채널 설정 완료", channel.Name), description, 0x57F287)
+}
+
+func (b *Bot) handleTimerCleanup(s *discordgo.Session, i *discordgo.InteractionCreate, channel *discordgo.Channel, timeStr string) {
+	interval, disable, validationMessage := parseAutoCleanupTime(CleanupModeTimer, timeStr)
+	if validationMessage != "" {
+		b.followUpWithEmbed(s, i, "❌ 오류", validationMessage, 0xED4245)
+		return
+	}
+
+	if disable {
+		if err := b.stopCleanupTask(channel.GuildID, channel.ID); err != nil {
+			logger.Error("Failed to disable timer cleanup: %v", err)
+			b.followUpWithEmbed(s, i, "❌ 오류",
+				"타이머 삭제 비활성화에 실패했습니다.", 0xED4245)
+			return
+		}
+
+		b.followUpWithEmbed(s, i, fmt.Sprintf("%s 채널 설정", channel.Name),
+			autoCleanupDisabledMessage, 0x57F287)
+		return
+	}
+
+	if err := b.applyAutoCleanupConfig(channel, CleanupModeTimer, interval); err != nil {
+		logger.Error("Failed to configure timer cleanup: %v", err)
+		b.followUpWithEmbed(s, i, "❌ 오류",
+			"타이머 삭제 설정에 실패했습니다.", 0xED4245)
+		return
+	}
+
+	formattedTime := formatTimeDisplay(timeStr)
+	sweepEvery := computeTimerSweepInterval(time.Duration(interval) * time.Second)
+	description := buildTimerEnableDescription(formattedTime, sweepEvery)
+	b.followUpWithEmbed(s, i, fmt.Sprintf("✅ %s 채널 설정 완료", channel.Name), description, 0x57F287)
+}
+
+func (b *Bot) applyAutoCleanupConfig(channel *discordgo.Channel, mode string, interval int) error {
+	now := time.Now().UTC().Truncate(time.Millisecond)
+	config := &models.ChannelConfig{
+		GuildID:   channel.GuildID,
+		ChannelID: channel.ID,
+		Enabled:   true,
+		Option:    mode,
+		Interval:  interval,
+	}
+
+	if err := b.replaceChannelConfig(config, now); err != nil {
+		return err
+	}
+
+	if mode == CleanupModeInactive {
+		lastActivity := now
+		return b.startInactiveCleanupRuntime(channel, interval, &lastActivity)
+	}
+
+	return b.dispatchTimerCleanupWorker(channel, interval, 0)
+}
+
+func parseAutoCleanupTime(mode string, timeStr string) (int, bool, string) {
+	normalizedTime := strings.TrimSpace(strings.ToLower(timeStr))
+	if normalizedTime == "" {
+		return 0, false, autoCleanupTimeRequiredMessage
+	}
+
+	if normalizedTime == "끄기" {
+		return 0, true, ""
+	}
+
+	if normalizedTime == "전체" || normalizedTime == "all" || normalizedTime == "off" {
+		return 0, false, autoCleanupTimeRequiredMessage
+	}
+
+	interval := parseTimeString(normalizedTime)
+	if interval <= 0 {
+		return 0, false, autoCleanupInvalidTimeMessage
+	}
+
+	if mode == CleanupModeTimer && interval < SecondsPerMinute {
+		return 0, false, timerCleanupMinimumTTLMessage
+	}
+
+	return interval, false, ""
 }
 
 func (b *Bot) handleImmediateCleanup(s *discordgo.Session, i *discordgo.InteractionCreate, channel *discordgo.Channel, timeStr string) {
@@ -300,33 +398,76 @@ func (b *Bot) handleShowStatus(s *discordgo.Session, i *discordgo.InteractionCre
 		return
 	}
 
+	now := b.timerNow()
+	description := buildCleanupStatusDescription(config, b.timezone, now)
+	b.followUpWithEmbed(s, i, fmt.Sprintf("ℹ️ %s 채널 상태", channel.Name), description, 0x5865F2)
+}
+
+func buildInactiveEnableDescription(formattedTime string) string {
+	return fmt.Sprintf("비활성시 삭제가 설정되었습니다.\n\n• 비활성 기준 시간: %s\n\n마지막 활동 후 %s 뒤에 메시지를 정리합니다.",
+		formattedTime, formattedTime)
+}
+
+func buildTimerEnableDescription(formattedTime string, sweepEvery time.Duration) string {
+	sweepInterval := formatInterval(int(sweepEvery.Seconds()))
+	return fmt.Sprintf("타이머 삭제가 설정되었습니다.\n\n• 메시지 보관 시간: %s\n• 삭제 검사 주기: %s\n\n각 메시지는 작성 후 %s이 지나면 자동으로 삭제됩니다.",
+		formattedTime, sweepInterval, formattedTime)
+}
+
+func buildCleanupStatusDescription(config *models.Channel, timezone *time.Location, now time.Time) string {
 	if config == nil || !config.Enabled {
-		b.followUpWithEmbed(s, i, fmt.Sprintf("ℹ️ %s 채널 상태", channel.Name),
-			"이 채널에는 주기적 삭제가 설정되어 있지 않습니다.", 0x5865F2)
-		return
+		return autoCleanupDisabledStatus
 	}
 
-	intervalStr := formatInterval(config.Interval)
+	normalizedMode, err := NormalizeCleanupMode(config.Option)
+	if err != nil || !isAutoCleanupIntervalValid(normalizedMode, config.Interval) {
+		return autoCleanupInvalidConfigStatus
+	}
+
+	if normalizedMode == CleanupModeInactive {
+		return buildInactiveStatusDescription(config.Interval, config.LastActivity, timezone, now)
+	}
+
+	if normalizedMode == CleanupModeTimer {
+		return buildTimerStatusDescription(config.Interval)
+	}
+
+	return autoCleanupInvalidConfigStatus
+}
+
+func isAutoCleanupIntervalValid(mode string, interval int) bool {
+	if interval <= 0 {
+		return false
+	}
+	if mode == CleanupModeTimer && interval < SecondsPerMinute {
+		return false
+	}
+	return true
+}
+
+func buildInactiveStatusDescription(intervalSeconds int, lastActivity *time.Time, timezone *time.Location, now time.Time) string {
+	if timezone == nil {
+		timezone = time.UTC
+	}
+
+	intervalStr := formatInterval(intervalSeconds)
 
 	var lastActivityStr, timeElapsedStr string
-	if config.LastActivity != nil {
-		// Display in configured timezone
-		lastActivityStr = config.LastActivity.In(b.timezone).Format("2006-01-02 15:04:05")
-		// Calculate elapsed time in UTC
-		elapsed := time.Now().UTC().Sub(*config.LastActivity)
+	if lastActivity != nil {
+		lastActivityStr = lastActivity.In(timezone).Format("2006-01-02 15:04:05")
+		elapsed := now.UTC().Sub(*lastActivity)
 		timeElapsedStr = formatDuration(elapsed)
 	} else {
 		lastActivityStr = "기록 없음"
 		timeElapsedStr = "알 수 없음"
 	}
 
-	description := fmt.Sprintf("**• 설정된 삭제 주기**: %s\n**• 마지막 활동 시간**: %s\n**• 마지막 활동으로부터 경과**: %s\n\n",
+	description := fmt.Sprintf("**• 비활성 기준 시간**: %s\n**• 마지막 활동 시간**: %s\n**• 마지막 활동으로부터 경과**: %s\n\n",
 		intervalStr, lastActivityStr, timeElapsedStr)
 
-	if config.LastActivity != nil {
-		// Calculate next cleanup in UTC
-		nextCleanup := config.LastActivity.Add(time.Duration(config.Interval) * time.Second)
-		timeUntil := nextCleanup.Sub(time.Now().UTC())
+	if lastActivity != nil {
+		nextCleanup := lastActivity.Add(time.Duration(intervalSeconds) * time.Second)
+		timeUntil := nextCleanup.Sub(now.UTC())
 
 		if timeUntil > 0 {
 			description += fmt.Sprintf("**• 다음 청소까지 남은 시간**: %s", formatDuration(timeUntil))
@@ -335,7 +476,16 @@ func (b *Bot) handleShowStatus(s *discordgo.Session, i *discordgo.InteractionCre
 		}
 	}
 
-	b.followUpWithEmbed(s, i, fmt.Sprintf("ℹ️ %s 채널 상태", channel.Name), description, 0x5865F2)
+	return description
+}
+
+func buildTimerStatusDescription(intervalSeconds int) string {
+	ttlStr := formatInterval(intervalSeconds)
+	sweepEvery := computeTimerSweepInterval(time.Duration(intervalSeconds) * time.Second)
+	sweepInterval := formatInterval(int(sweepEvery.Seconds()))
+
+	return fmt.Sprintf("**• 메시지 보관 시간**: %s\n**• 삭제 검사 주기**: %s\n\n각 메시지는 작성 후 %s이 지나면 자동으로 삭제됩니다.",
+		ttlStr, sweepInterval, ttlStr)
 }
 
 func (b *Bot) checkUserPermissions(i *discordgo.InteractionCreate) bool {
@@ -415,6 +565,11 @@ func (b *Bot) respondInteractionDeferred(s *discordgo.Session, i *discordgo.Inte
 }
 
 func (b *Bot) followUpWithEmbed(s *discordgo.Session, i *discordgo.InteractionCreate, title, description string, color int) {
+	if b.followUpWithEmbedFn != nil {
+		b.followUpWithEmbedFn(s, i, title, description, color)
+		return
+	}
+
 	params := &discordgo.WebhookParams{
 		Embeds: []*discordgo.MessageEmbed{
 			{
