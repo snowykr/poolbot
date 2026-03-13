@@ -1,6 +1,7 @@
 package main
 
 import (
+	"fmt"
 	"log"
 	"os"
 	"os/signal"
@@ -12,49 +13,103 @@ import (
 	"poolbot/internal/logger"
 )
 
-func main() {
-	cfg, err := config.Load()
+type databaseRunner interface {
+	Migrate() error
+	Close() error
+}
+
+type botRunner interface {
+	Start() error
+	Stop()
+}
+
+type runtimeDeps struct {
+	loadConfig   func() (*config.Config, error)
+	initLogger   func(level string)
+	closeLogger  func() error
+	loggerInfo   func(format string, args ...interface{})
+	loggerError  func(format string, args ...interface{})
+	newDatabase  func(dsn string) (databaseRunner, error)
+	newBot       func(cfg *config.Config, db databaseRunner) (botRunner, error)
+	notifySignal func(c chan<- os.Signal, sig ...os.Signal)
+}
+
+func defaultRuntimeDeps() runtimeDeps {
+	return runtimeDeps{
+		loadConfig:  config.Load,
+		initLogger:  logger.Init,
+		closeLogger: logger.Close,
+		loggerInfo:  logger.Info,
+		loggerError: logger.Error,
+		newDatabase: func(dsn string) (databaseRunner, error) {
+			return database.New(dsn)
+		},
+		newBot: func(cfg *config.Config, db databaseRunner) (botRunner, error) {
+			realDB, ok := db.(*database.Database)
+			if !ok {
+				return nil, fmt.Errorf("unexpected database type %T", db)
+			}
+			return bot.New(cfg, realDB)
+		},
+		notifySignal: signal.Notify,
+	}
+}
+
+func runApp(deps runtimeDeps, signalCh <-chan os.Signal) error {
+	cfg, err := deps.loadConfig()
 	if err != nil {
-		log.Fatalf("Failed to load config: %v", err)
+		return fmt.Errorf("failed to load config: %w", err)
 	}
 
-	logger.Init(cfg.LogLevel)
+	deps.initLogger(cfg.LogLevel)
 	defer func() {
-		if err := logger.Close(); err != nil {
+		if err := deps.closeLogger(); err != nil {
 			log.Printf("Failed to close logger: %v", err)
 		}
 	}()
-	logger.Info("Starting PoolBot...")
+	deps.loggerInfo("Starting PoolBot...")
 
-	db, err := database.New(cfg.DatabaseDSN())
+	db, err := deps.newDatabase(cfg.DatabaseDSN())
 	if err != nil {
-		logger.Fatal("Failed to initialize database: %v", err)
+		deps.loggerError("Failed to initialize database: %v", err)
+		return fmt.Errorf("failed to initialize database: %w", err)
 	}
 	defer func() {
 		if err := db.Close(); err != nil {
-			logger.Error("Failed to close database: %v", err)
+			deps.loggerError("Failed to close database: %v", err)
 		}
 	}()
 
 	if err := db.Migrate(); err != nil {
-		logger.Fatal("Failed to run migrations: %v", err)
+		deps.loggerError("Failed to run migrations: %v", err)
+		return fmt.Errorf("failed to run migrations: %w", err)
 	}
 
-	poolBot, err := bot.New(cfg, db)
+	poolBot, err := deps.newBot(cfg, db)
 	if err != nil {
-		logger.Fatal("Failed to create bot: %v", err)
+		deps.loggerError("Failed to create bot: %v", err)
+		return fmt.Errorf("failed to create bot: %w", err)
 	}
 
 	if err := poolBot.Start(); err != nil {
-		logger.Fatal("Failed to start bot: %v", err)
+		deps.loggerError("Failed to start bot: %v", err)
+		return fmt.Errorf("failed to start bot: %w", err)
 	}
 	defer poolBot.Stop()
 
-	logger.Info("Bot is now running. Press CTRL+C to exit.")
+	deps.loggerInfo("Bot is now running. Press CTRL+C to exit.")
+	<-signalCh
+	deps.loggerInfo("Shutting down gracefully...")
 
+	return nil
+}
+
+func main() {
 	sc := make(chan os.Signal, 1)
-	signal.Notify(sc, syscall.SIGINT, syscall.SIGTERM, os.Interrupt)
-	<-sc
+	deps := defaultRuntimeDeps()
+	deps.notifySignal(sc, syscall.SIGINT, syscall.SIGTERM, os.Interrupt)
 
-	logger.Info("Shutting down gracefully...")
+	if err := runApp(deps, sc); err != nil {
+		log.Fatalf("%v", err)
+	}
 }

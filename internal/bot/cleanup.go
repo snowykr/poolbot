@@ -463,7 +463,7 @@ func (b *Bot) executeImmediateCleanup(channel *discordgo.Channel, duration *time
 	}
 
 	for {
-		messages, err := b.session.ChannelMessages(channel.ID, MessageFetchBatchSize, beforeID, "", "")
+		messages, err := b.fetchChannelMessagesPage(channel.ID, beforeID)
 		if err != nil {
 			return deleted, fmt.Errorf("failed to fetch messages: %w", err)
 		}
@@ -490,7 +490,7 @@ func (b *Bot) executeImmediateCleanup(channel *discordgo.Channel, duration *time
 			break
 		}
 
-		deleted += b.deleteMessages(channel.ID, messageIDs)
+		deleted += b.deleteChannelMessages(channel.ID, messageIDs)
 
 		if len(messages) < MessageFetchBatchSize {
 			break
@@ -723,7 +723,7 @@ func (b *Bot) deleteMessages(channelID string, messageIDs []string) int {
 	}
 
 	if len(messageIDs) == 1 {
-		if err := b.session.ChannelMessageDelete(channelID, messageIDs[0]); err != nil {
+		if err := b.deleteSingleMessage(channelID, messageIDs[0]); err != nil {
 			logger.Warn("Failed to delete message: %v", err)
 			return 0
 		}
@@ -731,12 +731,12 @@ func (b *Bot) deleteMessages(channelID string, messageIDs []string) int {
 	}
 
 	// Try bulk delete first
-	if err := b.session.ChannelMessagesBulkDelete(channelID, messageIDs); err != nil {
+	if err := b.bulkDeleteMessages(channelID, messageIDs); err != nil {
 		logger.Warn("Failed to bulk delete messages, falling back to individual deletion: %v", err)
 		// Fallback to individual deletion
 		deleted := 0
 		for _, msgID := range messageIDs {
-			if err := b.session.ChannelMessageDelete(channelID, msgID); err != nil {
+			if err := b.deleteSingleMessage(channelID, msgID); err != nil {
 				logger.Warn("Failed to delete message: %v", err)
 			} else {
 				deleted++

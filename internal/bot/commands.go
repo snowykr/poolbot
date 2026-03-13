@@ -128,7 +128,7 @@ func (b *Bot) registerCommands() error {
 
 	// Bulk overwrite: 모든 명령어를 한 번의 API 호출로 등록/업데이트
 	// 기존 명령어는 자동으로 교체되며, 배열에 없는 명령어는 삭제됨
-	registeredCommands, err := b.session.ApplicationCommandBulkOverwrite(
+	registeredCommands, err := b.bulkOverwriteCommands(
 		b.session.State.User.ID,
 		"", // 빈 문자열 = 전역 명령어
 		commands,
@@ -217,7 +217,7 @@ func (b *Bot) handleDeleteCommand(s *discordgo.Session, i *discordgo.Interaction
 	for _, opt := range options {
 		switch opt.Name {
 		case "채널":
-			channelID = opt.ChannelValue(s).ID
+			channelID = opt.ChannelValue(nil).ID
 		case "옵션":
 			option = opt.StringValue()
 		case "시간":
@@ -225,7 +225,7 @@ func (b *Bot) handleDeleteCommand(s *discordgo.Session, i *discordgo.Interaction
 		}
 	}
 
-	channel, err := s.Channel(channelID)
+	channel, err := b.getChannel(channelID)
 	if err != nil {
 		b.followUpWithEmbed(s, i, "❌ 오류", "채널을 찾을 수 없습니다.", 0xED4245)
 		return
@@ -325,7 +325,7 @@ func (b *Bot) applyAutoCleanupConfig(channel *discordgo.Channel, mode string, in
 
 	if mode == CleanupModeInactive {
 		lastActivity := now
-		return b.startInactiveCleanupRuntime(channel, interval, &lastActivity)
+		return b.dispatchInactiveCleanupRuntime(channel, interval, &lastActivity)
 	}
 
 	return b.dispatchTimerCleanupWorker(channel, interval, 0)
@@ -371,7 +371,7 @@ func (b *Bot) handleImmediateCleanup(s *discordgo.Session, i *discordgo.Interact
 		duration = &d
 	}
 
-	deleted, err := b.executeImmediateCleanup(channel, duration)
+	deleted, err := b.executeImmediateCleanupNow(channel, duration)
 	if err != nil {
 		logger.Error("Failed to execute immediate cleanup: %v", err)
 		b.followUpWithEmbed(s, i, "❌ 오류 발생",
@@ -390,7 +390,7 @@ func (b *Bot) handleImmediateCleanup(s *discordgo.Session, i *discordgo.Interact
 }
 
 func (b *Bot) handleShowStatus(s *discordgo.Session, i *discordgo.InteractionCreate, channel *discordgo.Channel) {
-	config, err := b.db.GetChannelConfig(channel.GuildID, channel.ID)
+	config, err := b.getChannelConfig(channel.GuildID, channel.ID)
 	if err != nil {
 		logger.Error("Failed to get channel config: %v", err)
 		b.followUpWithEmbed(s, i, "❌ 오류 발생",
@@ -500,7 +500,7 @@ func (b *Bot) checkUserPermissions(i *discordgo.InteractionCreate) bool {
 
 	requiredRoles := []string{"관리자", "봇 관리자", "봇관리자", "풀봇"}
 	for _, role := range i.Member.Roles {
-		guildRole, err := b.session.State.Role(i.GuildID, role)
+		guildRole, err := b.getRole(i.GuildID, role)
 		if err != nil {
 			continue
 		}
@@ -534,11 +534,11 @@ func (b *Bot) respondWithEmbed(s *discordgo.Session, i *discordgo.InteractionCre
 		},
 	}
 
-	err := s.InteractionRespond(i.Interaction, response)
+	err := b.respondToInteraction(s, i, response)
 	if err != nil {
 		logger.Warn("Failed to send interaction response, retrying once: %v", err)
 		time.Sleep(RetryDelay)
-		if err := s.InteractionRespond(i.Interaction, response); err != nil {
+		if err := b.respondToInteraction(s, i, response); err != nil {
 			logger.Error("Failed to send interaction response after retry: %v", err)
 		}
 	}
@@ -552,11 +552,11 @@ func (b *Bot) respondInteractionDeferred(s *discordgo.Session, i *discordgo.Inte
 		},
 	}
 
-	err := s.InteractionRespond(i.Interaction, response)
+	err := b.respondToInteraction(s, i, response)
 	if err != nil {
 		logger.Warn("Failed to send deferred response, retrying once: %v", err)
 		time.Sleep(RetryDelay)
-		if err := s.InteractionRespond(i.Interaction, response); err != nil {
+		if err := b.respondToInteraction(s, i, response); err != nil {
 			logger.Error("Failed to send deferred response after retry: %v", err)
 			return err
 		}
@@ -581,11 +581,11 @@ func (b *Bot) followUpWithEmbed(s *discordgo.Session, i *discordgo.InteractionCr
 		Flags: discordgo.MessageFlagsEphemeral,
 	}
 
-	_, err := s.FollowupMessageCreate(i.Interaction, true, params)
+	_, err := b.createFollowupMessage(s, i, true, params)
 	if err != nil {
 		logger.Warn("Failed to send followup message, retrying once: %v", err)
 		time.Sleep(RetryDelay)
-		if _, err := s.FollowupMessageCreate(i.Interaction, true, params); err != nil {
+		if _, err := b.createFollowupMessage(s, i, true, params); err != nil {
 			logger.Error("Failed to send followup message after retry: %v", err)
 		}
 	}
@@ -772,11 +772,11 @@ func (b *Bot) handleTTSChannel(s *discordgo.Session, i *discordgo.InteractionCre
 	var channelID string
 	for _, opt := range options {
 		if opt.Name == "채널" {
-			channelID = opt.ChannelValue(s).ID
+			channelID = opt.ChannelValue(nil).ID
 		}
 	}
 
-	channel, err := s.Channel(channelID)
+	channel, err := b.getChannel(channelID)
 	if err != nil {
 		b.followUpWithEmbed(s, i, "❌ 오류", "채널을 찾을 수 없습니다.", 0xED4245)
 		return

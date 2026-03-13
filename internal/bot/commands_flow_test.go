@@ -1,0 +1,796 @@
+package bot
+
+import (
+	"fmt"
+	"testing"
+	"time"
+
+	"github.com/bwmarrin/discordgo"
+	"poolbot/internal/models"
+)
+
+func newInteraction(commandName string, options []*discordgo.ApplicationCommandInteractionDataOption) *discordgo.InteractionCreate {
+	return &discordgo.InteractionCreate{Interaction: &discordgo.Interaction{
+		ID:        "interaction-1",
+		AppID:     "app-1",
+		Token:     "token-1",
+		Type:      discordgo.InteractionApplicationCommand,
+		GuildID:   "guild-1",
+		ChannelID: "channel-1",
+		Member:    &discordgo.Member{User: &discordgo.User{ID: "user-1"}},
+		Data: discordgo.ApplicationCommandInteractionData{
+			Name:    commandName,
+			Options: options,
+		},
+	}}
+}
+
+func newChannelOption(name, channelID string) *discordgo.ApplicationCommandInteractionDataOption {
+	return &discordgo.ApplicationCommandInteractionDataOption{
+		Name:  name,
+		Type:  discordgo.ApplicationCommandOptionChannel,
+		Value: channelID,
+	}
+}
+
+func newStringOption(name, value string) *discordgo.ApplicationCommandInteractionDataOption {
+	return &discordgo.ApplicationCommandInteractionDataOption{
+		Name:  name,
+		Type:  discordgo.ApplicationCommandOptionString,
+		Value: value,
+	}
+}
+
+func newSubcommandOption(name string, options ...*discordgo.ApplicationCommandInteractionDataOption) *discordgo.ApplicationCommandInteractionDataOption {
+	return &discordgo.ApplicationCommandInteractionDataOption{
+		Name:    name,
+		Type:    discordgo.ApplicationCommandOptionSubCommand,
+		Options: options,
+	}
+}
+
+func newSubcommandGroupOption(name string, options ...*discordgo.ApplicationCommandInteractionDataOption) *discordgo.ApplicationCommandInteractionDataOption {
+	return &discordgo.ApplicationCommandInteractionDataOption{
+		Name:    name,
+		Type:    discordgo.ApplicationCommandOptionSubCommandGroup,
+		Options: options,
+	}
+}
+
+func newSessionWithUser(userID string) *discordgo.Session {
+	return &discordgo.Session{State: &discordgo.State{Ready: discordgo.Ready{User: &discordgo.User{ID: userID, Username: "poolbot"}}}}
+}
+
+func TestRespondWithEmbedRetriesOnceAndSetsEphemeralFlag(t *testing.T) {
+	b := newTestBot()
+	i := newInteraction("풀봇", nil)
+
+	var responses []*discordgo.InteractionResponse
+	callCount := 0
+	b.interactionRespondFn = func(_ *discordgo.Session, _ *discordgo.InteractionCreate, response *discordgo.InteractionResponse) error {
+		callCount++
+		responses = append(responses, response)
+		if callCount == 1 {
+			return fmt.Errorf("temporary failure")
+		}
+		return nil
+	}
+
+	b.respondWithEmbed(nil, i, "title", "desc", 0x123456, true)
+
+	if callCount != 2 {
+		t.Fatalf("expected 2 response attempts, got %d", callCount)
+	}
+	if len(responses) != 2 {
+		t.Fatalf("expected 2 captured responses, got %d", len(responses))
+	}
+	if responses[0].Type != discordgo.InteractionResponseChannelMessageWithSource {
+		t.Fatalf("expected channel message response, got %v", responses[0].Type)
+	}
+	if responses[0].Data.Flags != discordgo.MessageFlagsEphemeral {
+		t.Fatalf("expected ephemeral flag, got %v", responses[0].Data.Flags)
+	}
+	if responses[0].Data.Embeds[0].Title != "title" || responses[0].Data.Embeds[0].Description != "desc" {
+		t.Fatalf("unexpected embed payload: %+v", responses[0].Data.Embeds[0])
+	}
+}
+
+func TestRespondInteractionDeferredReturnsErrorAfterRetry(t *testing.T) {
+	b := newTestBot()
+	i := newInteraction("풀봇", nil)
+
+	callCount := 0
+	b.interactionRespondFn = func(_ *discordgo.Session, _ *discordgo.InteractionCreate, response *discordgo.InteractionResponse) error {
+		callCount++
+		if response.Type != discordgo.InteractionResponseDeferredChannelMessageWithSource {
+			t.Fatalf("expected deferred response type, got %v", response.Type)
+		}
+		if response.Data.Flags != discordgo.MessageFlagsEphemeral {
+			t.Fatalf("expected deferred response to be ephemeral, got %v", response.Data.Flags)
+		}
+		return fmt.Errorf("still failing")
+	}
+
+	err := b.respondInteractionDeferred(nil, i)
+	if err == nil {
+		t.Fatal("expected deferred response error after retry")
+	}
+	if callCount != 2 {
+		t.Fatalf("expected 2 deferred response attempts, got %d", callCount)
+	}
+}
+
+func TestFollowUpWithEmbedRetriesOnceAndUsesEphemeralWebhookParams(t *testing.T) {
+	b := newTestBot()
+	i := newInteraction("풀봇", nil)
+
+	callCount := 0
+	var paramsSeen []*discordgo.WebhookParams
+	b.createFollowupMessageFn = func(_ *discordgo.Session, _ *discordgo.InteractionCreate, wait bool, params *discordgo.WebhookParams) (*discordgo.Message, error) {
+		callCount++
+		if !wait {
+			t.Fatal("expected followup to request wait=true")
+		}
+		paramsSeen = append(paramsSeen, params)
+		if callCount == 1 {
+			return nil, fmt.Errorf("temporary followup failure")
+		}
+		return &discordgo.Message{ID: "message-1"}, nil
+	}
+
+	b.followUpWithEmbed(nil, i, "done", "ok", 0x57F287)
+
+	if callCount != 2 {
+		t.Fatalf("expected 2 followup attempts, got %d", callCount)
+	}
+	if len(paramsSeen) != 2 {
+		t.Fatalf("expected 2 captured followups, got %d", len(paramsSeen))
+	}
+	if paramsSeen[0].Flags != discordgo.MessageFlagsEphemeral {
+		t.Fatalf("expected followup to be ephemeral, got %v", paramsSeen[0].Flags)
+	}
+	if paramsSeen[0].Embeds[0].Title != "done" || paramsSeen[0].Embeds[0].Description != "ok" {
+		t.Fatalf("unexpected followup embed payload: %+v", paramsSeen[0].Embeds[0])
+	}
+}
+
+func TestOnInteractionCreateIgnoresUnsupportedInteractionTypes(t *testing.T) {
+	b := newTestBot()
+	called := false
+	b.interactionRespondFn = func(_ *discordgo.Session, _ *discordgo.InteractionCreate, _ *discordgo.InteractionResponse) error {
+		called = true
+		return nil
+	}
+
+	i := &discordgo.InteractionCreate{Interaction: &discordgo.Interaction{Type: discordgo.InteractionMessageComponent}}
+	b.onInteractionCreate(nil, i)
+
+	if called {
+		t.Fatal("expected non-command interaction to be ignored")
+	}
+}
+
+func TestOnInteractionCreateRoutesDeleteStatusFlow(t *testing.T) {
+	b := newTestBot()
+	session := newSessionWithUser("app-1")
+	now := time.Date(2026, time.March, 13, 10, 0, 0, 0, time.UTC)
+	channel := &discordgo.Channel{ID: "channel-1", GuildID: "guild-1", Name: "general"}
+	config := &models.Channel{Enabled: true, Option: CleanupModeTimer, Interval: 600}
+
+	deferredCalls := 0
+	var followupTitle, followupDescription string
+	b.interactionRespondFn = func(_ *discordgo.Session, _ *discordgo.InteractionCreate, response *discordgo.InteractionResponse) error {
+		deferredCalls++
+		if response.Type != discordgo.InteractionResponseDeferredChannelMessageWithSource {
+			t.Fatalf("expected deferred response, got %v", response.Type)
+		}
+		return nil
+	}
+	b.getChannelFn = func(channelID string) (*discordgo.Channel, error) {
+		if channelID != channel.ID {
+			t.Fatalf("expected channel lookup for %s, got %s", channel.ID, channelID)
+		}
+		return channel, nil
+	}
+	b.getChannelConfigFn = func(guildID, channelID string) (*models.Channel, error) {
+		if guildID != channel.GuildID || channelID != channel.ID {
+			t.Fatalf("unexpected config lookup for %s/%s", guildID, channelID)
+		}
+		return config, nil
+	}
+	b.timerNowFn = func() time.Time { return now }
+	b.followUpWithEmbedFn = func(_ *discordgo.Session, _ *discordgo.InteractionCreate, title, description string, _ int) {
+		followupTitle = title
+		followupDescription = description
+	}
+
+	i := newInteraction("풀봇", []*discordgo.ApplicationCommandInteractionDataOption{
+		newSubcommandOption("삭제",
+			newChannelOption("채널", channel.ID),
+			newStringOption("옵션", "상태"),
+		),
+	})
+	i.Member.Permissions = discordgo.PermissionAdministrator
+
+	b.onInteractionCreate(session, i)
+
+	if deferredCalls != 1 {
+		t.Fatalf("expected 1 deferred response, got %d", deferredCalls)
+	}
+	if followupTitle != "ℹ️ general 채널 상태" {
+		t.Fatalf("expected status followup title, got %q", followupTitle)
+	}
+	if followupDescription != "**• 메시지 보관 시간**: 10분\n**• 삭제 검사 주기**: 1분\n\n각 메시지는 작성 후 10분이 지나면 자동으로 삭제됩니다." {
+		t.Fatalf("unexpected status description: %q", followupDescription)
+	}
+}
+
+func TestOnInteractionCreateUnknownCommandDoesNothing(t *testing.T) {
+	b := newTestBot()
+	called := false
+	b.interactionRespondFn = func(_ *discordgo.Session, _ *discordgo.InteractionCreate, _ *discordgo.InteractionResponse) error {
+		called = true
+		return nil
+	}
+
+	b.onInteractionCreate(nil, newInteraction("다른명령", nil))
+
+	if called {
+		t.Fatal("expected unknown command to be ignored")
+	}
+}
+
+func TestHandlePoolBotCommandRejectsDeleteWithoutPermission(t *testing.T) {
+	b := newTestBot()
+	i := newInteraction("풀봇", []*discordgo.ApplicationCommandInteractionDataOption{
+		newSubcommandOption("삭제"),
+	})
+
+	var gotTitle, gotDescription string
+	b.interactionRespondFn = func(_ *discordgo.Session, _ *discordgo.InteractionCreate, response *discordgo.InteractionResponse) error {
+		gotTitle = response.Data.Embeds[0].Title
+		gotDescription = response.Data.Embeds[0].Description
+		return nil
+	}
+
+	b.handlePoolBotCommand(nil, i)
+
+	if gotTitle != "❌ 권한 없음" {
+		t.Fatalf("expected permission denial title, got %q", gotTitle)
+	}
+	if gotDescription == "" {
+		t.Fatal("expected permission denial description")
+	}
+}
+
+func TestHandlePoolBotCommandRoutesTTSVoiceWithoutPermissionCheck(t *testing.T) {
+	b := newTestBot()
+	i := newInteraction("풀봇", []*discordgo.ApplicationCommandInteractionDataOption{
+		newSubcommandGroupOption("tts", newSubcommandOption("목소리", newStringOption("선택", "male1"))),
+	})
+
+	deferredCalls := 0
+	var followupTitle, followupDescription string
+	b.interactionRespondFn = func(_ *discordgo.Session, _ *discordgo.InteractionCreate, response *discordgo.InteractionResponse) error {
+		deferredCalls++
+		if response.Type != discordgo.InteractionResponseDeferredChannelMessageWithSource {
+			t.Fatalf("expected deferred response, got %v", response.Type)
+		}
+		return nil
+	}
+	b.followUpWithEmbedFn = func(_ *discordgo.Session, _ *discordgo.InteractionCreate, title, description string, _ int) {
+		followupTitle = title
+		followupDescription = description
+	}
+
+	b.handlePoolBotCommand(nil, i)
+
+	if deferredCalls != 1 {
+		t.Fatalf("expected 1 deferred response, got %d", deferredCalls)
+	}
+	if followupTitle != "🎤 TTS 목소리 설정 (준비 중)" {
+		t.Fatalf("expected voice followup title, got %q", followupTitle)
+	}
+	if followupDescription == "" || followupDescription == "**선택한 목소리**: \n\n⚠️ TTS 기능은 현재 개발 중입니다.\n향후 당신의 메시지는 이 목소리로 읽혀질 예정입니다." {
+		t.Fatalf("expected mapped voice description, got %q", followupDescription)
+	}
+}
+
+func TestCheckUserPermissionsAllowsManageMessages(t *testing.T) {
+	b := newTestBot()
+	i := newInteraction("풀봇", nil)
+	i.Member.Permissions = discordgo.PermissionManageMessages
+
+	if !b.checkUserPermissions(i) {
+		t.Fatal("expected manage messages permission to allow command")
+	}
+}
+
+func TestCheckUserPermissionsAllowsNamedRole(t *testing.T) {
+	b := newTestBot()
+	i := newInteraction("풀봇", nil)
+	i.Member.Roles = []string{"role-1"}
+	b.getRoleFn = func(guildID, roleID string) (*discordgo.Role, error) {
+		if guildID != "guild-1" || roleID != "role-1" {
+			t.Fatalf("unexpected role lookup for %s/%s", guildID, roleID)
+		}
+		return &discordgo.Role{Name: "풀봇"}, nil
+	}
+
+	if !b.checkUserPermissions(i) {
+		t.Fatal("expected matching role to allow command")
+	}
+}
+
+func TestCheckUserPermissionsFallsBackToGuildRolesOnCacheMiss(t *testing.T) {
+	b := newTestBot()
+	b.session = &discordgo.Session{}
+	i := newInteraction("풀봇", nil)
+	i.Member.Roles = []string{"role-1"}
+	b.getGuildRolesFn = func(guildID string) ([]*discordgo.Role, error) {
+		if guildID != "guild-1" {
+			t.Fatalf("unexpected guild roles lookup for %s", guildID)
+		}
+		return []*discordgo.Role{{ID: "role-1", Name: "풀봇"}}, nil
+	}
+
+	if !b.checkUserPermissions(i) {
+		t.Fatal("expected guild roles fallback to allow command when state cache misses")
+	}
+}
+
+func TestHandleDeleteCommandReportsChannelLookupFailure(t *testing.T) {
+	b := newTestBot()
+	session := newSessionWithUser("app-1")
+	i := newInteraction("풀봇", nil)
+
+	deferredCalls := 0
+	var followupTitle, followupDescription string
+	b.interactionRespondFn = func(_ *discordgo.Session, _ *discordgo.InteractionCreate, _ *discordgo.InteractionResponse) error {
+		deferredCalls++
+		return nil
+	}
+	b.getChannelFn = func(string) (*discordgo.Channel, error) {
+		return nil, fmt.Errorf("missing channel")
+	}
+	b.followUpWithEmbedFn = func(_ *discordgo.Session, _ *discordgo.InteractionCreate, title, description string, _ int) {
+		followupTitle = title
+		followupDescription = description
+	}
+
+	b.handleDeleteCommand(session, i, []*discordgo.ApplicationCommandInteractionDataOption{
+		newChannelOption("채널", "channel-1"),
+		newStringOption("옵션", "상태"),
+	})
+
+	if deferredCalls != 1 {
+		t.Fatalf("expected 1 deferred response, got %d", deferredCalls)
+	}
+	if followupTitle != "❌ 오류" || followupDescription != "채널을 찾을 수 없습니다." {
+		t.Fatalf("unexpected channel lookup error followup: %q / %q", followupTitle, followupDescription)
+	}
+}
+
+func TestHandleInactiveCleanupSuccess(t *testing.T) {
+	b := newTestBot()
+	channel := &discordgo.Channel{ID: "channel-1", GuildID: "guild-1", Name: "general"}
+
+	var savedConfig *models.ChannelConfig
+	started := 0
+	var title, description string
+	b.replaceChannelConfigFn = func(config *models.ChannelConfig, _ time.Time) error {
+		savedConfig = config
+		return nil
+	}
+	b.startInactiveCleanupRuntimeFn = func(startedChannel *discordgo.Channel, interval int, lastActivity *time.Time) error {
+		started++
+		if startedChannel != channel {
+			t.Fatalf("expected inactive worker to use target channel")
+		}
+		if interval != 600 || lastActivity == nil {
+			t.Fatalf("unexpected inactive worker args: interval=%d lastActivity=%v", interval, lastActivity)
+		}
+		return nil
+	}
+	b.followUpWithEmbedFn = func(_ *discordgo.Session, _ *discordgo.InteractionCreate, gotTitle, gotDescription string, _ int) {
+		title = gotTitle
+		description = gotDescription
+	}
+
+	b.handleInactiveCleanup(nil, nil, channel, "10분")
+
+	if savedConfig == nil || savedConfig.Option != CleanupModeInactive || savedConfig.Interval != 600 {
+		t.Fatalf("unexpected inactive cleanup config: %+v", savedConfig)
+	}
+	if started != 1 {
+		t.Fatalf("expected 1 inactive runtime start, got %d", started)
+	}
+	if title != "✅ general 채널 설정 완료" || description == "" {
+		t.Fatalf("unexpected inactive success followup: %q / %q", title, description)
+	}
+}
+
+func TestHandleInactiveCleanupDisableSuccess(t *testing.T) {
+	b := newTestBot()
+	channel := &discordgo.Channel{ID: "channel-1", GuildID: "guild-1", Name: "general"}
+
+	removed := 0
+	var title, description string
+	b.removeChannelConfigFn = func(guildID, channelID string) error {
+		removed++
+		if guildID != channel.GuildID || channelID != channel.ID {
+			t.Fatalf("unexpected remove args: %s/%s", guildID, channelID)
+		}
+		return nil
+	}
+	b.followUpWithEmbedFn = func(_ *discordgo.Session, _ *discordgo.InteractionCreate, gotTitle, gotDescription string, _ int) {
+		title = gotTitle
+		description = gotDescription
+	}
+
+	b.handleInactiveCleanup(nil, nil, channel, "끄기")
+
+	if removed != 1 {
+		t.Fatalf("expected 1 cleanup removal, got %d", removed)
+	}
+	if title != "general 채널 설정" {
+		t.Fatalf("unexpected inactive disable title: %q", title)
+	}
+	if description != autoCleanupDisabledMessage {
+		t.Fatalf("unexpected inactive disable description: %q", description)
+	}
+}
+
+func TestHandleTimerCleanupSuccess(t *testing.T) {
+	b := newTestBot()
+	channel := &discordgo.Channel{ID: "channel-1", GuildID: "guild-1", Name: "general"}
+
+	var savedConfig *models.ChannelConfig
+	started := 0
+	var title, description string
+	b.replaceChannelConfigFn = func(config *models.ChannelConfig, _ time.Time) error {
+		savedConfig = config
+		return nil
+	}
+	b.startTimerCleanupWorkerFn = func(startedChannel *discordgo.Channel, interval int, firstSweepDelay time.Duration) error {
+		started++
+		if startedChannel != channel {
+			t.Fatalf("expected timer worker to use target channel")
+		}
+		if interval != 600 || firstSweepDelay != 0 {
+			t.Fatalf("unexpected timer worker args: interval=%d delay=%v", interval, firstSweepDelay)
+		}
+		return nil
+	}
+	b.followUpWithEmbedFn = func(_ *discordgo.Session, _ *discordgo.InteractionCreate, gotTitle, gotDescription string, _ int) {
+		title = gotTitle
+		description = gotDescription
+	}
+
+	b.handleTimerCleanup(nil, nil, channel, "10분")
+
+	if savedConfig == nil || savedConfig.Option != CleanupModeTimer || savedConfig.Interval != 600 {
+		t.Fatalf("unexpected timer cleanup config: %+v", savedConfig)
+	}
+	if started != 1 {
+		t.Fatalf("expected 1 timer runtime start, got %d", started)
+	}
+	if title != "✅ general 채널 설정 완료" || description == "" {
+		t.Fatalf("unexpected timer success followup: %q / %q", title, description)
+	}
+}
+
+func TestHandleTimerCleanupDisableSuccess(t *testing.T) {
+	b := newTestBot()
+	channel := &discordgo.Channel{ID: "channel-1", GuildID: "guild-1", Name: "general"}
+
+	removed := 0
+	var title, description string
+	b.removeChannelConfigFn = func(guildID, channelID string) error {
+		removed++
+		if guildID != channel.GuildID || channelID != channel.ID {
+			t.Fatalf("unexpected remove args: %s/%s", guildID, channelID)
+		}
+		return nil
+	}
+	b.followUpWithEmbedFn = func(_ *discordgo.Session, _ *discordgo.InteractionCreate, gotTitle, gotDescription string, _ int) {
+		title = gotTitle
+		description = gotDescription
+	}
+
+	b.handleTimerCleanup(nil, nil, channel, "끄기")
+
+	if removed != 1 {
+		t.Fatalf("expected 1 cleanup removal, got %d", removed)
+	}
+	if title != "general 채널 설정" {
+		t.Fatalf("unexpected timer disable title: %q", title)
+	}
+	if description != autoCleanupDisabledMessage {
+		t.Fatalf("unexpected timer disable description: %q", description)
+	}
+}
+
+func TestHandleShowStatusReportsLookupFailure(t *testing.T) {
+	b := newTestBot()
+	channel := &discordgo.Channel{ID: "channel-1", GuildID: "guild-1", Name: "general"}
+
+	var title, description string
+	b.getChannelConfigFn = func(string, string) (*models.Channel, error) {
+		return nil, fmt.Errorf("db unavailable")
+	}
+	b.followUpWithEmbedFn = func(_ *discordgo.Session, _ *discordgo.InteractionCreate, gotTitle, gotDescription string, _ int) {
+		title = gotTitle
+		description = gotDescription
+	}
+
+	b.handleShowStatus(nil, nil, channel)
+
+	if title != "❌ 오류 발생" || description != "상태를 확인하는 중 오류가 발생했습니다." {
+		t.Fatalf("unexpected status failure followup: %q / %q", title, description)
+	}
+}
+
+func TestHandleImmediateCleanupRejectsInvalidTime(t *testing.T) {
+	b := newTestBot()
+	channel := &discordgo.Channel{ID: "channel-1", GuildID: "guild-1", Name: "general"}
+
+	var title, description string
+	b.followUpWithEmbedFn = func(_ *discordgo.Session, _ *discordgo.InteractionCreate, gotTitle, gotDescription string, _ int) {
+		title = gotTitle
+		description = gotDescription
+	}
+
+	b.handleImmediateCleanup(nil, nil, channel, "잘못된값")
+
+	if title != "❌ 잘못된 시간 형식" || description == "" {
+		t.Fatalf("unexpected invalid time followup: %q / %q", title, description)
+	}
+}
+
+func TestHandleImmediateCleanupReportsDeletedAllMessages(t *testing.T) {
+	b := newTestBot()
+	channel := &discordgo.Channel{ID: "channel-1", GuildID: "guild-1", Name: "general"}
+
+	var title, description string
+	b.executeImmediateCleanupFn = func(gotChannel *discordgo.Channel, duration *time.Duration) (int, error) {
+		if gotChannel != channel {
+			t.Fatal("expected immediate cleanup to use target channel")
+		}
+		if duration != nil {
+			t.Fatalf("expected nil duration for full cleanup, got %v", *duration)
+		}
+		return 3, nil
+	}
+	b.followUpWithEmbedFn = func(_ *discordgo.Session, _ *discordgo.InteractionCreate, gotTitle, gotDescription string, _ int) {
+		title = gotTitle
+		description = gotDescription
+	}
+
+	b.handleImmediateCleanup(nil, nil, channel, "전체")
+
+	if title != "✅ general 채널 청소 완료" {
+		t.Fatalf("unexpected immediate cleanup title: %q", title)
+	}
+	if description != "모든 메시지 3개가 삭제되었습니다." {
+		t.Fatalf("unexpected immediate cleanup description: %q", description)
+	}
+}
+
+func TestExecuteImmediateCleanupUsesHooksAndDurationFilter(t *testing.T) {
+	b := newTestBot()
+	channel := &discordgo.Channel{ID: "channel-1"}
+	now := time.Now().UTC()
+	older := snowflakeID(now.Add(-2 * time.Hour))
+	newer := snowflakeID(now.Add(-30 * time.Minute))
+
+	fetchCalls := 0
+	var deletedIDs []string
+	b.fetchChannelMessagesPageFn = func(channelID, beforeID string) ([]*discordgo.Message, error) {
+		fetchCalls++
+		if channelID != channel.ID {
+			t.Fatalf("expected fetch for channel %s, got %s", channel.ID, channelID)
+		}
+		if beforeID != "" {
+			t.Fatalf("expected single-page cleanup, got beforeID %q", beforeID)
+		}
+		return []*discordgo.Message{{ID: newer}, {ID: older}}, nil
+	}
+	b.deleteChannelMessagesFn = func(channelID string, messageIDs []string) int {
+		if channelID != channel.ID {
+			t.Fatalf("expected delete for channel %s, got %s", channel.ID, channelID)
+		}
+		deletedIDs = append(deletedIDs, messageIDs...)
+		return len(messageIDs)
+	}
+
+	duration := time.Hour
+	deleted, err := b.executeImmediateCleanup(channel, &duration)
+	if err != nil {
+		t.Fatalf("executeImmediateCleanup returned error: %v", err)
+	}
+	if fetchCalls != 1 {
+		t.Fatalf("expected 1 fetch call, got %d", fetchCalls)
+	}
+	if deleted != 1 {
+		t.Fatalf("expected 1 deletion, got %d", deleted)
+	}
+	if len(deletedIDs) != 1 || deletedIDs[0] != newer {
+		t.Fatalf("expected only newer message to be deleted, got %v", deletedIDs)
+	}
+}
+
+func TestExecuteImmediateCleanupReturnsFetchError(t *testing.T) {
+	b := newTestBot()
+	channel := &discordgo.Channel{ID: "channel-1"}
+	b.fetchChannelMessagesPageFn = func(channelID, beforeID string) ([]*discordgo.Message, error) {
+		if channelID != channel.ID {
+			t.Fatalf("expected fetch for channel %s, got %s", channel.ID, channelID)
+		}
+		if beforeID != "" {
+			t.Fatalf("expected first page fetch, got beforeID %q", beforeID)
+		}
+		return nil, fmt.Errorf("discord unavailable")
+	}
+
+	deleted, err := b.executeImmediateCleanup(channel, nil)
+	if err == nil {
+		t.Fatal("expected fetch error")
+	}
+	if deleted != 0 {
+		t.Fatalf("expected 0 deletions on fetch error, got %d", deleted)
+	}
+	if got := err.Error(); got != "failed to fetch messages: discord unavailable" {
+		t.Fatalf("unexpected fetch error: %v", err)
+	}
+}
+
+func TestDeleteMessagesFallsBackToIndividualDeletes(t *testing.T) {
+	b := newTestBot()
+	bulkCalls := 0
+	var singleDeletes []string
+	b.bulkDeleteMessagesFn = func(channelID string, messageIDs []string) error {
+		bulkCalls++
+		if channelID != "channel-1" {
+			t.Fatalf("unexpected bulk delete channel %q", channelID)
+		}
+		if len(messageIDs) != 2 {
+			t.Fatalf("expected 2 bulk delete IDs, got %d", len(messageIDs))
+		}
+		return fmt.Errorf("bulk delete failed")
+	}
+	b.deleteSingleMessageFn = func(channelID, messageID string) error {
+		if channelID != "channel-1" {
+			t.Fatalf("unexpected single delete channel %q", channelID)
+		}
+		singleDeletes = append(singleDeletes, messageID)
+		if messageID == "message-2" {
+			return fmt.Errorf("single delete failed")
+		}
+		return nil
+	}
+
+	deleted := b.deleteMessages("channel-1", []string{"message-1", "message-2"})
+
+	if bulkCalls != 1 {
+		t.Fatalf("expected 1 bulk delete attempt, got %d", bulkCalls)
+	}
+	if deleted != 1 {
+		t.Fatalf("expected 1 successful fallback deletion, got %d", deleted)
+	}
+	if len(singleDeletes) != 2 {
+		t.Fatalf("expected 2 single delete attempts, got %d", len(singleDeletes))
+	}
+}
+
+func TestRegisterCommandsUsesBulkOverwriteHelper(t *testing.T) {
+	b := newTestBot()
+	b.session = newSessionWithUser("app-1")
+
+	called := 0
+	b.bulkOverwriteCommandsFn = func(applicationID, guildID string, gotCommands []*discordgo.ApplicationCommand) ([]*discordgo.ApplicationCommand, error) {
+		called++
+		if applicationID != "app-1" {
+			t.Fatalf("expected app ID app-1, got %q", applicationID)
+		}
+		if guildID != "" {
+			t.Fatalf("expected global command registration, got guild ID %q", guildID)
+		}
+		if len(gotCommands) != 1 || gotCommands[0].Name != "풀봇" {
+			t.Fatalf("unexpected command payload: %+v", gotCommands)
+		}
+		return []*discordgo.ApplicationCommand{{ID: "command-1", Name: "풀봇"}}, nil
+	}
+
+	if err := b.registerCommands(); err != nil {
+		t.Fatalf("registerCommands returned error: %v", err)
+	}
+	if called != 1 {
+		t.Fatalf("expected 1 bulk overwrite call, got %d", called)
+	}
+}
+
+func TestOnReadyLoadsPersistentDataEvenWhenRegisterCommandsFails(t *testing.T) {
+	b := newTestBot()
+	b.session = newSessionWithUser("app-1")
+
+	registerCalls := 0
+	loadCalls := 0
+	b.bulkOverwriteCommandsFn = func(string, string, []*discordgo.ApplicationCommand) ([]*discordgo.ApplicationCommand, error) {
+		registerCalls++
+		return nil, fmt.Errorf("discord unavailable")
+	}
+	b.getAllEnabledChannelsFn = func() ([]*models.Channel, error) {
+		loadCalls++
+		return nil, nil
+	}
+
+	b.onReady(b.session, &discordgo.Ready{})
+
+	if registerCalls != 1 {
+		t.Fatalf("expected 1 register call, got %d", registerCalls)
+	}
+	if loadCalls != 1 {
+		t.Fatalf("expected 1 loadPersistentData call, got %d", loadCalls)
+	}
+}
+
+func TestStartUsesSessionOpenHook(t *testing.T) {
+	b := newTestBot()
+	openCalls := 0
+	b.sessionOpenFn = func() error {
+		openCalls++
+		return nil
+	}
+
+	if err := b.Start(); err != nil {
+		t.Fatalf("Start returned error: %v", err)
+	}
+	if openCalls != 1 {
+		t.Fatalf("expected 1 open call, got %d", openCalls)
+	}
+}
+
+func TestStartReturnsSessionOpenError(t *testing.T) {
+	b := newTestBot()
+	openCalls := 0
+	b.sessionOpenFn = func() error {
+		openCalls++
+		return fmt.Errorf("gateway offline")
+	}
+
+	err := b.Start()
+	if err == nil {
+		t.Fatal("expected start error")
+	}
+	if err.Error() != "failed to open Discord session: gateway offline" {
+		t.Fatalf("unexpected start error: %v", err)
+	}
+	if openCalls != 1 {
+		t.Fatalf("expected 1 open call, got %d", openCalls)
+	}
+}
+
+func TestStopCancelsCleanupTasksAndClosesSession(t *testing.T) {
+	b := newTestBot()
+	cancelCalls := 0
+	closeCalls := 0
+	b.cleanupTasks["guild-1:channel-1"] = &CleanupTask{cancel: func() { cancelCalls++ }}
+	b.cleanupTasks["guild-1:channel-2"] = &CleanupTask{cancel: func() { cancelCalls++ }}
+	b.sessionCloseFn = func() error {
+		closeCalls++
+		return nil
+	}
+
+	b.Stop()
+
+	if cancelCalls != 2 {
+		t.Fatalf("expected 2 cleanup task cancels, got %d", cancelCalls)
+	}
+	if closeCalls != 1 {
+		t.Fatalf("expected 1 session close call, got %d", closeCalls)
+	}
+	if len(b.cleanupTasks) != 0 {
+		t.Fatalf("expected cleanup task registry to be cleared, got %d entries", len(b.cleanupTasks))
+	}
+}

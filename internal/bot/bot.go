@@ -42,7 +42,9 @@ type Bot struct {
 	getChannelConfigFn                    func(guildID, channelID string) (*models.Channel, error)
 	getCachedChannelFn                    func(channelID string) (*discordgo.Channel, error)
 	getChannelFn                          func(channelID string) (*discordgo.Channel, error)
+	getGuildRolesFn                       func(guildID string) ([]*discordgo.Role, error)
 	startInactiveCleanupWorkerFn          func(channel *discordgo.Channel, interval int, lastActivity *time.Time) error
+	startInactiveCleanupRuntimeFn         func(channel *discordgo.Channel, interval int, lastActivity *time.Time) error
 	startTimerCleanupWorkerFn             func(channel *discordgo.Channel, interval int, firstSweepDelay time.Duration) error
 	refreshInactiveLastActivityFn         func(guildID, channelID string, lastActivity *time.Time) error
 	updateInactiveLastActivityIfCurrentFn func(guildID, channelID string, lastActivity *time.Time) (*models.InactiveRearmDecision, error)
@@ -50,9 +52,18 @@ type Bot struct {
 	removeChannelConfigFn                 func(guildID, channelID string) error
 	fetchChannelMessagesPageFn            func(channelID, beforeID string) ([]*discordgo.Message, error)
 	deleteChannelMessagesFn               func(channelID string, messageIDs []string) int
+	deleteSingleMessageFn                 func(channelID, messageID string) error
+	bulkDeleteMessagesFn                  func(channelID string, messageIDs []string) error
 	timerNowFn                            func() time.Time
 	cleanupWaitFn                         func(ctx context.Context, delay time.Duration) bool
 	followUpWithEmbedFn                   func(s *discordgo.Session, i *discordgo.InteractionCreate, title, description string, color int)
+	interactionRespondFn                  func(s *discordgo.Session, i *discordgo.InteractionCreate, response *discordgo.InteractionResponse) error
+	createFollowupMessageFn               func(s *discordgo.Session, i *discordgo.InteractionCreate, wait bool, params *discordgo.WebhookParams) (*discordgo.Message, error)
+	getRoleFn                             func(guildID, roleID string) (*discordgo.Role, error)
+	bulkOverwriteCommandsFn               func(applicationID, guildID string, commands []*discordgo.ApplicationCommand) ([]*discordgo.ApplicationCommand, error)
+	executeImmediateCleanupFn             func(channel *discordgo.Channel, duration *time.Duration) (int, error)
+	sessionOpenFn                         func() error
+	sessionCloseFn                        func() error
 }
 
 // CleanupTask represents a scheduled cleanup task for a Discord channel.
@@ -101,6 +112,15 @@ func New(cfg *config.Config, db *database.Database) (*Bot, error) {
 
 // Start opens the Discord session and connects the bot to Discord.
 func (b *Bot) Start() error {
+	if b.sessionOpenFn != nil {
+		if err := b.sessionOpenFn(); err != nil {
+			return fmt.Errorf("failed to open Discord session: %w", err)
+		}
+
+		logger.Info("Bot connected to Discord")
+		return nil
+	}
+
 	if err := b.session.Open(); err != nil {
 		return fmt.Errorf("failed to open Discord session: %w", err)
 	}
@@ -130,7 +150,11 @@ func (b *Bot) Stop() {
 		}
 	}
 
-	if b.session != nil {
+	if b.sessionCloseFn != nil {
+		if err := b.sessionCloseFn(); err != nil {
+			logger.Error("Failed to close Discord session: %v", err)
+		}
+	} else if b.session != nil {
 		if err := b.session.Close(); err != nil {
 			logger.Error("Failed to close Discord session: %v", err)
 		}
@@ -362,6 +386,14 @@ func (b *Bot) dispatchInactiveCleanupWorker(channel *discordgo.Channel, interval
 	return b.startInactiveCleanupTask(channel, interval, lastActivity)
 }
 
+func (b *Bot) dispatchInactiveCleanupRuntime(channel *discordgo.Channel, interval int, lastActivity *time.Time) error {
+	if b.startInactiveCleanupRuntimeFn != nil {
+		return b.startInactiveCleanupRuntimeFn(channel, interval, lastActivity)
+	}
+
+	return b.startInactiveCleanupRuntime(channel, interval, lastActivity)
+}
+
 func (b *Bot) dispatchTimerCleanupWorker(channel *discordgo.Channel, interval int, firstSweepDelay time.Duration) error {
 	if b.startTimerCleanupWorkerFn != nil {
 		return b.startTimerCleanupWorkerFn(channel, interval, firstSweepDelay)
@@ -418,6 +450,22 @@ func (b *Bot) deleteChannelMessages(channelID string, messageIDs []string) int {
 	return b.deleteMessages(channelID, messageIDs)
 }
 
+func (b *Bot) deleteSingleMessage(channelID, messageID string) error {
+	if b.deleteSingleMessageFn != nil {
+		return b.deleteSingleMessageFn(channelID, messageID)
+	}
+
+	return b.session.ChannelMessageDelete(channelID, messageID)
+}
+
+func (b *Bot) bulkDeleteMessages(channelID string, messageIDs []string) error {
+	if b.bulkDeleteMessagesFn != nil {
+		return b.bulkDeleteMessagesFn(channelID, messageIDs)
+	}
+
+	return b.session.ChannelMessagesBulkDelete(channelID, messageIDs)
+}
+
 func (b *Bot) timerNow() time.Time {
 	if b.timerNowFn != nil {
 		return b.timerNowFn()
@@ -432,6 +480,73 @@ func (b *Bot) waitForCleanupDelay(ctx context.Context, delay time.Duration) bool
 	}
 
 	return waitForCleanupRetry(ctx, delay)
+}
+
+func (b *Bot) getRole(guildID, roleID string) (*discordgo.Role, error) {
+	if b.getRoleFn != nil {
+		return b.getRoleFn(guildID, roleID)
+	}
+	if b.session == nil {
+		return nil, fmt.Errorf("discord session is unavailable")
+	}
+
+	if b.session.State != nil {
+		role, err := b.session.State.Role(guildID, roleID)
+		if err == nil {
+			return role, nil
+		}
+	}
+
+	var roles []*discordgo.Role
+	var err error
+	if b.getGuildRolesFn != nil {
+		roles, err = b.getGuildRolesFn(guildID)
+	} else {
+		roles, err = b.session.GuildRoles(guildID)
+	}
+	if err != nil {
+		return nil, err
+	}
+
+	for _, role := range roles {
+		if role != nil && role.ID == roleID {
+			return role, nil
+		}
+	}
+
+	return nil, fmt.Errorf("role %s not found in guild %s", roleID, guildID)
+}
+
+func (b *Bot) respondToInteraction(s *discordgo.Session, i *discordgo.InteractionCreate, response *discordgo.InteractionResponse) error {
+	if b.interactionRespondFn != nil {
+		return b.interactionRespondFn(s, i, response)
+	}
+
+	return s.InteractionRespond(i.Interaction, response)
+}
+
+func (b *Bot) createFollowupMessage(s *discordgo.Session, i *discordgo.InteractionCreate, wait bool, params *discordgo.WebhookParams) (*discordgo.Message, error) {
+	if b.createFollowupMessageFn != nil {
+		return b.createFollowupMessageFn(s, i, wait, params)
+	}
+
+	return s.FollowupMessageCreate(i.Interaction, wait, params)
+}
+
+func (b *Bot) bulkOverwriteCommands(applicationID, guildID string, commands []*discordgo.ApplicationCommand) ([]*discordgo.ApplicationCommand, error) {
+	if b.bulkOverwriteCommandsFn != nil {
+		return b.bulkOverwriteCommandsFn(applicationID, guildID, commands)
+	}
+
+	return b.session.ApplicationCommandBulkOverwrite(applicationID, guildID, commands)
+}
+
+func (b *Bot) executeImmediateCleanupNow(channel *discordgo.Channel, duration *time.Duration) (int, error) {
+	if b.executeImmediateCleanupFn != nil {
+		return b.executeImmediateCleanupFn(channel, duration)
+	}
+
+	return b.executeImmediateCleanup(channel, duration)
 }
 
 func (b *Bot) backgroundContext() context.Context {
