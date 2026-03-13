@@ -1004,6 +1004,105 @@ func TestTimerWorkerDoesNotOverlapSweeps(t *testing.T) {
 	}
 }
 
+func TestStartTimerCleanupTaskSkipsRegistrationWhenLifecycleCancelled(t *testing.T) {
+	b := newTestBot()
+	b.lifecycleCancel()
+
+	channel := &discordgo.Channel{ID: "channel-1", GuildID: "guild-1", Name: "timer-room"}
+	if err := b.startTimerCleanupTask(channel, 600, 0); err != nil {
+		t.Fatalf("startTimerCleanupTask returned error: %v", err)
+	}
+
+	b.cleanupTasksMux.RLock()
+	_, exists := b.cleanupTasks["guild-1:channel-1"]
+	b.cleanupTasksMux.RUnlock()
+	if exists {
+		t.Fatal("expected canceled lifecycle not to leave a timer runtime registered")
+	}
+}
+
+func TestStartInactiveCleanupRuntimeSkipsRegistrationWhenLifecycleCancelled(t *testing.T) {
+	b := newTestBot()
+	b.lifecycleCancel()
+
+	channel := &discordgo.Channel{ID: "channel-1", GuildID: "guild-1", Name: "inactive-room"}
+	lastActivity := time.Now().UTC()
+	if err := b.startInactiveCleanupRuntime(channel, 300, &lastActivity); err != nil {
+		t.Fatalf("startInactiveCleanupRuntime returned error: %v", err)
+	}
+
+	b.cleanupTasksMux.RLock()
+	_, exists := b.cleanupTasks["guild-1:channel-1"]
+	b.cleanupTasksMux.RUnlock()
+	if exists {
+		t.Fatal("expected canceled lifecycle not to leave an inactive runtime registered")
+	}
+}
+
+func TestApplyAutoCleanupConfigDoesNotRegisterRuntimeAfterStop(t *testing.T) {
+	tests := []struct {
+		name     string
+		mode     string
+		interval int
+	}{
+		{name: "inactive", mode: CleanupModeInactive, interval: 300},
+		{name: "timer", mode: CleanupModeTimer, interval: 600},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			b := newTestBot()
+			b.replaceChannelConfigFn = func(config *models.ChannelConfig, now time.Time) error {
+				return nil
+			}
+			b.Stop()
+
+			channel := &discordgo.Channel{ID: "channel-1", GuildID: "guild-1", Name: "room"}
+			if err := b.applyAutoCleanupConfig(channel, test.mode, test.interval); err != nil {
+				t.Fatalf("applyAutoCleanupConfig returned error: %v", err)
+			}
+
+			b.cleanupTasksMux.RLock()
+			_, exists := b.cleanupTasks["guild-1:channel-1"]
+			b.cleanupTasksMux.RUnlock()
+			if exists {
+				t.Fatal("expected stopped bot not to register a cleanup runtime from command path")
+			}
+		})
+	}
+}
+
+func TestUpdateLastActivityDoesNotRegisterRuntimeAfterStop(t *testing.T) {
+	b := newTestBot()
+	b.Stop()
+
+	b.updateInactiveLastActivityIfCurrentFn = func(string, string, *time.Time) (*models.InactiveRearmDecision, error) {
+		return inactiveRearmDecision(300), nil
+	}
+	b.getChannelConfigFn = func(guildID, channelID string) (*models.Channel, error) {
+		return &models.Channel{GuildID: guildID, ChannelID: channelID, Enabled: true, Option: CleanupModeInactive, Interval: 300}, nil
+	}
+	b.getCachedChannelFn = func(channelID string) (*discordgo.Channel, error) {
+		return &discordgo.Channel{ID: channelID, GuildID: "guild-1", Name: "inactive-room"}, nil
+	}
+	b.getChannelFn = func(string) (*discordgo.Channel, error) {
+		t.Fatal("API lookup should not be needed when cache has the channel")
+		return nil, nil
+	}
+
+	now := time.Now().UTC().Truncate(time.Microsecond)
+	if err := b.updateLastActivity("guild-1", "channel-1", &now); err != nil {
+		t.Fatalf("updateLastActivity returned error: %v", err)
+	}
+
+	b.cleanupTasksMux.RLock()
+	_, exists := b.cleanupTasks["guild-1:channel-1"]
+	b.cleanupTasksMux.RUnlock()
+	if exists {
+		t.Fatal("expected stopped bot not to register a cleanup runtime from message path")
+	}
+}
+
 func TestNormalizeCleanupMode(t *testing.T) {
 	tests := []struct {
 		name     string

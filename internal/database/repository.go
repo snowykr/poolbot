@@ -167,13 +167,24 @@ func (d *Database) UpdateLastActivity(guildID, channelID string, lastActivity *t
 }
 
 // UpdateLastActivityIfInactiveAndEnabled updates last activity for active inactive-mode rows only.
-func (d *Database) UpdateLastActivityIfInactiveAndEnabled(guildID, channelID string, lastActivity *time.Time) (bool, error) {
+func (d *Database) UpdateLastActivityIfInactiveAndEnabled(guildID, channelID string, lastActivity *time.Time) (*models.InactiveRearmDecision, error) {
 	if lastActivity == nil {
-		return false, nil
+		return nil, nil
 	}
 
 	normalized := lastActivity.UTC().Truncate(time.Microsecond)
 	lastActivity = &normalized
+
+	tx, err := d.db.Begin()
+	if err != nil {
+		return nil, fmt.Errorf("failed to begin conditional last activity update: %w", err)
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			_ = tx.Rollback()
+		}
+	}()
 
 	query := `
 		UPDATE channels
@@ -185,17 +196,41 @@ func (d *Database) UpdateLastActivityIfInactiveAndEnabled(guildID, channelID str
 		  AND (last_activity IS NULL OR last_activity < $1)
 	`
 
-	result, err := d.db.Exec(query, lastActivity, guildID, channelID)
+	result, err := tx.Exec(query, lastActivity, guildID, channelID)
 	if err != nil {
-		return false, fmt.Errorf("failed to conditionally update last activity: %w", err)
+		return nil, fmt.Errorf("failed to conditionally update last activity: %w", err)
 	}
 
 	rowsAffected, err := result.RowsAffected()
 	if err != nil {
-		return false, fmt.Errorf("failed to get rows affected: %w", err)
+		return nil, fmt.Errorf("failed to get rows affected for conditional last activity update: %w", err)
+	}
+	if rowsAffected == 0 {
+		if err := tx.Commit(); err != nil {
+			return nil, fmt.Errorf("failed to finalize no-op last activity update: %w", err)
+		}
+		committed = true
+		return nil, nil
 	}
 
-	return rowsAffected > 0, nil
+	var decision models.InactiveRearmDecision
+	err = tx.QueryRow(
+		`SELECT option, interval FROM channels WHERE guild_id = $1 AND channel_id = $2`,
+		guildID,
+		channelID,
+	).Scan(&decision.Option, &decision.Interval)
+	if err == sql.ErrNoRows {
+		return nil, fmt.Errorf("failed to load rearm decision after last activity update: missing row")
+	}
+	if err != nil {
+		return nil, fmt.Errorf("failed to load rearm decision after last activity update: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, fmt.Errorf("failed to commit conditional last activity update: %w", err)
+	}
+	committed = true
+
+	return &decision, nil
 }
 
 // ClearLastActivityIfMatches clears last activity when the stored value matches the expected snapshot.

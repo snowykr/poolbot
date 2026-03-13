@@ -310,12 +310,15 @@ func TestUpdateLastActivityIfInactiveAndEnabled(t *testing.T) {
 		now := time.Date(2026, time.March, 11, 17, 0, 0, 123456000, time.UTC)
 		insertChannel(t, db.db, "inactive", 600, nil)
 
-		updated, err := db.UpdateLastActivityIfInactiveAndEnabled("guild-1", "channel-1", &now)
+		decision, err := db.UpdateLastActivityIfInactiveAndEnabled("guild-1", "channel-1", &now)
 		if err != nil {
 			t.Fatalf("UpdateLastActivityIfInactiveAndEnabled returned error: %v", err)
 		}
-		if !updated {
+		if decision == nil {
 			t.Fatal("expected nil last_activity to be updated")
+		}
+		if decision.Option != "inactive" || decision.Interval != 600 {
+			t.Fatalf("expected inactive rearm decision with interval 600, got %+v", decision)
 		}
 
 		assertLastActivity(t, db.db, &now)
@@ -327,12 +330,15 @@ func TestUpdateLastActivityIfInactiveAndEnabled(t *testing.T) {
 		updatedAt := time.Date(2026, time.March, 11, 17, 0, 0, 123456000, time.UTC)
 		insertChannel(t, db.db, "inactive", 600, &stored)
 
-		updated, err := db.UpdateLastActivityIfInactiveAndEnabled("guild-1", "channel-1", &updatedAt)
+		decision, err := db.UpdateLastActivityIfInactiveAndEnabled("guild-1", "channel-1", &updatedAt)
 		if err != nil {
 			t.Fatalf("UpdateLastActivityIfInactiveAndEnabled returned error: %v", err)
 		}
-		if !updated {
+		if decision == nil {
 			t.Fatal("expected conditional inactive update to succeed")
+		}
+		if decision.Option != "inactive" || decision.Interval != 600 {
+			t.Fatalf("expected inactive rearm decision with interval 600, got %+v", decision)
 		}
 
 		assertLastActivity(t, db.db, &updatedAt)
@@ -343,11 +349,11 @@ func TestUpdateLastActivityIfInactiveAndEnabled(t *testing.T) {
 		stored := time.Date(2026, time.March, 11, 17, 0, 0, 123456000, time.UTC)
 		insertChannel(t, db.db, "inactive", 600, &stored)
 
-		updated, err := db.UpdateLastActivityIfInactiveAndEnabled("guild-1", "channel-1", &stored)
+		decision, err := db.UpdateLastActivityIfInactiveAndEnabled("guild-1", "channel-1", &stored)
 		if err != nil {
 			t.Fatalf("UpdateLastActivityIfInactiveAndEnabled returned error: %v", err)
 		}
-		if updated {
+		if decision != nil {
 			t.Fatal("expected equal timestamp not to update")
 		}
 
@@ -360,11 +366,11 @@ func TestUpdateLastActivityIfInactiveAndEnabled(t *testing.T) {
 		older := stored.Add(-time.Minute)
 		insertChannel(t, db.db, "inactive", 600, &stored)
 
-		updated, err := db.UpdateLastActivityIfInactiveAndEnabled("guild-1", "channel-1", &older)
+		decision, err := db.UpdateLastActivityIfInactiveAndEnabled("guild-1", "channel-1", &older)
 		if err != nil {
 			t.Fatalf("UpdateLastActivityIfInactiveAndEnabled returned error: %v", err)
 		}
-		if updated {
+		if decision != nil {
 			t.Fatal("expected older timestamp not to update")
 		}
 
@@ -377,11 +383,11 @@ func TestUpdateLastActivityIfInactiveAndEnabled(t *testing.T) {
 		incoming := time.Date(2026, time.March, 12, 2, 0, 0, 123456789, time.FixedZone("KST", 9*60*60))
 		insertChannel(t, db.db, "inactive", 600, &stored)
 
-		updated, err := db.UpdateLastActivityIfInactiveAndEnabled("guild-1", "channel-1", &incoming)
+		decision, err := db.UpdateLastActivityIfInactiveAndEnabled("guild-1", "channel-1", &incoming)
 		if err != nil {
 			t.Fatalf("UpdateLastActivityIfInactiveAndEnabled returned error: %v", err)
 		}
-		if updated {
+		if decision != nil {
 			t.Fatal("expected normalized equal timestamp not to update")
 		}
 
@@ -393,11 +399,11 @@ func TestUpdateLastActivityIfInactiveAndEnabled(t *testing.T) {
 		insertChannel(t, db.db, "timer", 600, nil)
 		now := time.Date(2026, time.March, 11, 18, 0, 0, 0, time.UTC)
 
-		updated, err := db.UpdateLastActivityIfInactiveAndEnabled("guild-1", "channel-1", &now)
+		decision, err := db.UpdateLastActivityIfInactiveAndEnabled("guild-1", "channel-1", &now)
 		if err != nil {
 			t.Fatalf("UpdateLastActivityIfInactiveAndEnabled returned error: %v", err)
 		}
-		if updated {
+		if decision != nil {
 			t.Fatal("expected timer row not to be updated")
 		}
 
@@ -410,12 +416,15 @@ func TestUpdateLastActivityIfInactiveAndEnabled(t *testing.T) {
 		now := time.Date(2026, time.March, 11, 18, 0, 0, 0, time.UTC)
 		insertChannel(t, db.db, "periodic", 600, &stored)
 
-		updated, err := db.UpdateLastActivityIfInactiveAndEnabled("guild-1", "channel-1", &now)
+		decision, err := db.UpdateLastActivityIfInactiveAndEnabled("guild-1", "channel-1", &now)
 		if err != nil {
 			t.Fatalf("UpdateLastActivityIfInactiveAndEnabled returned error: %v", err)
 		}
-		if !updated {
+		if decision == nil {
 			t.Fatal("expected legacy periodic row to be updated")
+		}
+		if decision.Option != "periodic" || decision.Interval != 600 {
+			t.Fatalf("expected periodic rearm decision with interval 600, got %+v", decision)
 		}
 
 		assertLastActivity(t, db.db, &now)
@@ -431,11 +440,11 @@ func TestUpdateLastActivityIfInactiveAndEnabled(t *testing.T) {
 		}
 		now := time.Date(2026, time.March, 11, 18, 0, 0, 0, time.UTC)
 
-		updated, err := db.UpdateLastActivityIfInactiveAndEnabled("guild-1", "channel-1", &now)
+		decision, err := db.UpdateLastActivityIfInactiveAndEnabled("guild-1", "channel-1", &now)
 		if err != nil {
 			t.Fatalf("UpdateLastActivityIfInactiveAndEnabled returned error: %v", err)
 		}
-		if updated {
+		if decision != nil {
 			t.Fatal("expected disabled row not to be updated")
 		}
 
@@ -446,11 +455,11 @@ func TestUpdateLastActivityIfInactiveAndEnabled(t *testing.T) {
 		db := newTestDatabase(t)
 		now := time.Date(2026, time.March, 11, 18, 0, 0, 0, time.UTC)
 
-		updated, err := db.UpdateLastActivityIfInactiveAndEnabled("guild-1", "channel-1", &now)
+		decision, err := db.UpdateLastActivityIfInactiveAndEnabled("guild-1", "channel-1", &now)
 		if err != nil {
 			t.Fatalf("UpdateLastActivityIfInactiveAndEnabled returned error: %v", err)
 		}
-		if updated {
+		if decision != nil {
 			t.Fatal("expected missing row not to be updated")
 		}
 	})
