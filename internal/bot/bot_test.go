@@ -301,6 +301,109 @@ func TestLoadPersistentDataRestoresMissingTimerWorkerAfterTransientLookupFailure
 	b.cancelCleanupTaskRuntime(channel.GuildID, channel.ID)
 }
 
+func TestLoadPersistentDataPreservesReservedTimerStaggerForDeferredRestore(t *testing.T) {
+	restoredChannel := &discordgo.Channel{ID: "timer-2", GuildID: "guild-1", Name: "timer-2"}
+	immediateLookup := map[string]*discordgo.Channel{
+		"timer-1": {ID: "timer-1", GuildID: "guild-1", Name: "timer-1"},
+		"timer-3": {ID: "timer-3", GuildID: "guild-1", Name: "timer-3"},
+	}
+	channels := []*models.Channel{
+		{GuildID: "guild-1", ChannelID: "timer-1", Enabled: true, Option: CleanupModeTimer, Interval: 600},
+		{GuildID: "guild-1", ChannelID: restoredChannel.ID, Enabled: true, Option: CleanupModeTimer, Interval: 600},
+		{GuildID: "guild-1", ChannelID: "timer-3", Enabled: true, Option: CleanupModeTimer, Interval: 600},
+	}
+
+	immediateDelays := make([]time.Duration, 0, 2)
+	restoreDelays := make(chan time.Duration, 2)
+	var restoreLookupCalls atomic.Int32
+	waitCalls := 0
+
+	b := newTestBot()
+	b.getAllEnabledChannelsFn = func() ([]*models.Channel, error) {
+		return channels, nil
+	}
+	b.getChannelConfigFn = func(guildID, channelID string) (*models.Channel, error) {
+		return &models.Channel{GuildID: guildID, ChannelID: channelID, Enabled: true, Option: CleanupModeTimer, Interval: 600}, nil
+	}
+	b.getCachedChannelFn = func(channelID string) (*discordgo.Channel, error) {
+		if channel, ok := immediateLookup[channelID]; ok {
+			return channel, nil
+		}
+		if channelID == restoredChannel.ID {
+			return nil, fmt.Errorf("cache miss")
+		}
+		return nil, fmt.Errorf("unexpected channel lookup: %s", channelID)
+	}
+	b.getChannelFn = func(channelID string) (*discordgo.Channel, error) {
+		if channelID != restoredChannel.ID {
+			return nil, fmt.Errorf("unexpected API lookup: %s", channelID)
+		}
+		if restoreLookupCalls.Add(1) < 3 {
+			return nil, fmt.Errorf("temporary api failure")
+		}
+		return restoredChannel, nil
+	}
+	b.startTimerCleanupWorkerFn = func(channel *discordgo.Channel, interval int, firstSweepDelay time.Duration) error {
+		if interval != 600 {
+			t.Fatalf("expected timer interval 600 for %s, got %d", channel.ID, interval)
+		}
+		immediateDelays = append(immediateDelays, firstSweepDelay)
+		return nil
+	}
+	b.cleanupWaitFn = func(_ context.Context, delay time.Duration) bool {
+		waitCalls++
+		switch waitCalls {
+		case 1:
+			restoreDelays <- delay
+			return true
+		case 2:
+			restoreDelays <- delay
+			return false
+		default:
+			return false
+		}
+	}
+
+	if err := b.loadPersistentData(); err != nil {
+		t.Fatalf("loadPersistentData returned error: %v", err)
+	}
+
+	expectedImmediate := []time.Duration{0, 500 * time.Millisecond}
+	if len(immediateDelays) != len(expectedImmediate) {
+		t.Fatalf("expected %d immediate timer starts, got %d", len(expectedImmediate), len(immediateDelays))
+	}
+	for i, delay := range expectedImmediate {
+		if immediateDelays[i] != delay {
+			t.Fatalf("expected immediate delay %v at index %d, got %v", delay, i, immediateDelays[i])
+		}
+	}
+
+	select {
+	case delay := <-restoreDelays:
+		if delay != timerRetryBaseDelay {
+			t.Fatalf("expected restore retry delay %v, got %v", timerRetryBaseDelay, delay)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("expected deferred restore retry delay")
+	}
+
+	select {
+	case delay := <-restoreDelays:
+		if delay != 250*time.Millisecond {
+			t.Fatalf("expected deferred restore to keep reserved startup stagger, got %v", delay)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("expected deferred restore startup delay")
+	}
+
+	b.cleanupTasksMux.RLock()
+	_, exists := b.cleanupTasks[fmt.Sprintf("%s:%s", restoredChannel.GuildID, restoredChannel.ID)]
+	b.cleanupTasksMux.RUnlock()
+	if exists {
+		t.Fatal("expected deferred restore task to stop after cleanupWaitFn returned false")
+	}
+}
+
 func TestLoadPersistentDataSkipsTerminalTimerLookupFailureWithoutRestore(t *testing.T) {
 	tests := []struct {
 		name string
@@ -1346,7 +1449,7 @@ func TestRunTimerStartupRestoreStopsForTerminalConfigStates(t *testing.T) {
 			done := make(chan struct{})
 			go func() {
 				defer close(done)
-				b.runTimerStartupRestore(ctx, "guild-1", "channel-1")
+				b.runTimerStartupRestore(ctx, "guild-1", "channel-1", 0)
 			}()
 
 			select {
@@ -1397,7 +1500,7 @@ func TestRunTimerStartupRestoreStopsForTerminalLookupErrors(t *testing.T) {
 			done := make(chan struct{})
 			go func() {
 				defer close(done)
-				b.runTimerStartupRestore(ctx, "guild-1", "channel-1")
+				b.runTimerStartupRestore(ctx, "guild-1", "channel-1", 0)
 			}()
 
 			select {
@@ -1457,7 +1560,7 @@ func TestRunTimerStartupRestoreRetriesRecoverableLookupErrors(t *testing.T) {
 			done := make(chan struct{})
 			go func() {
 				defer close(done)
-				b.runTimerStartupRestore(ctx, "guild-1", "channel-1")
+				b.runTimerStartupRestore(ctx, "guild-1", "channel-1", 0)
 			}()
 
 			select {
@@ -1545,7 +1648,7 @@ func TestRunTimerStartupRestoreStopsOnCancellation(t *testing.T) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		b.runTimerStartupRestore(ctx, "guild-1", "channel-1")
+		b.runTimerStartupRestore(ctx, "guild-1", "channel-1", 0)
 	}()
 
 	select {
@@ -1601,7 +1704,7 @@ func TestRunTimerStartupRestoreDoesNotInstallAfterStopDuringLookup(t *testing.T)
 
 	go func() {
 		defer close(done)
-		b.runTimerStartupRestore(b.backgroundContext(), "guild-1", "channel-1")
+		b.runTimerStartupRestore(b.backgroundContext(), "guild-1", "channel-1", 0)
 	}()
 
 	select {

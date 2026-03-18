@@ -200,8 +200,10 @@ func (b *Bot) loadPersistentData() error {
 					logger.Warn("Channel ID %s is permanently unavailable during startup, skipping timer runtime restore: %v", ch.ChannelID, err)
 					continue
 				}
+				firstSweepDelay := computeTimerStartupStagger(timerChannelIndex)
+				timerChannelIndex++
 				logger.Warn("Channel ID %s unavailable during startup, scheduling timer runtime restore: %v", ch.ChannelID, err)
-				b.launchTimerStartupRestore(ch.GuildID, ch.ChannelID)
+				b.launchTimerStartupRestore(ch.GuildID, ch.ChannelID, firstSweepDelay)
 				continue
 			}
 			logger.Warn("Channel ID %s not found, skipping: %v", ch.ChannelID, err)
@@ -557,11 +559,11 @@ func (b *Bot) backgroundContext() context.Context {
 	return context.Background()
 }
 
-func (b *Bot) launchTimerStartupRestore(guildID, channelID string) {
-	go b.runTimerStartupRestore(b.backgroundContext(), guildID, channelID)
+func (b *Bot) launchTimerStartupRestore(guildID, channelID string, firstSweepDelay time.Duration) {
+	go b.runTimerStartupRestore(b.backgroundContext(), guildID, channelID, firstSweepDelay)
 }
 
-func (b *Bot) runTimerStartupRestore(ctx context.Context, guildID, channelID string) {
+func (b *Bot) runTimerStartupRestore(ctx context.Context, guildID, channelID string, firstSweepDelay time.Duration) {
 	failures := 0
 	taskKey := fmt.Sprintf("%s:%s", guildID, channelID)
 
@@ -628,7 +630,7 @@ func (b *Bot) runTimerStartupRestore(ctx context.Context, guildID, channelID str
 			return
 		}
 
-		if b.restoreTimerCleanupRuntimeIfMissing(ctx, channel, config.Interval, 0) {
+		if b.restoreTimerCleanupRuntimeIfMissing(ctx, channel, config.Interval, firstSweepDelay) {
 			logger.Info("Restored missing timer cleanup task for channel %s", channel.Name)
 		}
 		return
