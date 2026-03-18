@@ -231,7 +231,7 @@ func TestInactiveEnableSetsCurrentLastActivity(t *testing.T) {
 	t.Run("fresh inactive enable writes normalized current timestamp", func(t *testing.T) {
 		db := newTestDatabase(t)
 		now := time.Date(2026, time.March, 11, 18, 30, 0, 987654321, time.FixedZone("KST", 9*60*60))
-		expected := now.UTC().Truncate(time.Millisecond)
+		expected := now.UTC().Truncate(time.Microsecond)
 
 		err := db.ReplaceChannelConfig(&models.ChannelConfig{
 			GuildID:   "guild-1",
@@ -257,7 +257,7 @@ func TestInactiveEnableSetsCurrentLastActivity(t *testing.T) {
 		stored := time.Date(2026, time.March, 11, 16, 0, 0, 0, time.UTC)
 		insertChannel(t, db.db, "inactive", 600, &stored)
 		now := time.Date(2026, time.March, 11, 19, 0, 0, 111222333, time.UTC)
-		expected := now.UTC().Truncate(time.Millisecond)
+		expected := now.UTC().Truncate(time.Microsecond)
 
 		err := db.ReplaceChannelConfig(&models.ChannelConfig{
 			GuildID:   "guild-1",
@@ -282,7 +282,7 @@ func TestInactiveEnableSetsCurrentLastActivity(t *testing.T) {
 		db := newTestDatabase(t)
 		insertChannel(t, db.db, "timer", 600, nil)
 		now := time.Date(2026, time.March, 11, 20, 0, 0, 444555666, time.UTC)
-		expected := now.UTC().Truncate(time.Millisecond)
+		expected := now.UTC().Truncate(time.Microsecond)
 
 		err := db.ReplaceChannelConfig(&models.ChannelConfig{
 			GuildID:   "guild-1",
@@ -301,6 +301,61 @@ func TestInactiveEnableSetsCurrentLastActivity(t *testing.T) {
 			Interval:     300,
 			LastActivity: &expected,
 		})
+	})
+
+	t.Run("replace-path timestamp clears with normalized snapshot", func(t *testing.T) {
+		db := newTestDatabase(t)
+		now := time.Date(2026, time.March, 11, 18, 30, 0, 987654321, time.UTC)
+
+		err := db.ReplaceChannelConfig(&models.ChannelConfig{
+			GuildID:   "guild-1",
+			ChannelID: "channel-1",
+			Enabled:   true,
+			Option:    "inactive",
+			Interval:  600,
+		}, now)
+		if err != nil {
+			t.Fatalf("ReplaceChannelConfig returned error: %v", err)
+		}
+
+		expected := time.Date(2026, time.March, 12, 3, 30, 0, 987654999, time.FixedZone("KST", 9*60*60))
+		cleared, err := db.ClearLastActivityIfMatches("guild-1", "channel-1", &expected)
+		if err != nil {
+			t.Fatalf("ClearLastActivityIfMatches returned error: %v", err)
+		}
+		if !cleared {
+			t.Fatal("expected replace-path timestamp to clear with normalized snapshot")
+		}
+
+		assertLastActivity(t, db.db, nil)
+	})
+
+	t.Run("replace-path timestamp advances with newer normalized activity", func(t *testing.T) {
+		db := newTestDatabase(t)
+		now := time.Date(2026, time.March, 11, 18, 30, 0, 987654321, time.UTC)
+
+		err := db.ReplaceChannelConfig(&models.ChannelConfig{
+			GuildID:   "guild-1",
+			ChannelID: "channel-1",
+			Enabled:   true,
+			Option:    "inactive",
+			Interval:  600,
+		}, now)
+		if err != nil {
+			t.Fatalf("ReplaceChannelConfig returned error: %v", err)
+		}
+
+		updatedAt := time.Date(2026, time.March, 11, 18, 31, 0, 123456789, time.UTC)
+		decision, err := db.UpdateLastActivityIfInactiveAndEnabled("guild-1", "channel-1", &updatedAt)
+		if err != nil {
+			t.Fatalf("UpdateLastActivityIfInactiveAndEnabled returned error: %v", err)
+		}
+		if decision == nil {
+			t.Fatal("expected replace-path timestamp to advance with newer activity")
+		}
+
+		expected := updatedAt.UTC().Truncate(time.Microsecond)
+		assertLastActivity(t, db.db, &expected)
 	})
 }
 

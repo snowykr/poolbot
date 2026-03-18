@@ -86,7 +86,7 @@ func (d *Database) ReplaceChannelConfig(config *models.ChannelConfig, now time.T
 	}
 
 	option := strings.TrimSpace(strings.ToLower(config.Option))
-	normalizedNow := now.UTC().Truncate(time.Millisecond)
+	normalizedNow := normalizeLastActivityTimestamp(now)
 	if !config.Enabled || option == "off" {
 		if _, err := d.db.Exec(
 			`DELETE FROM channels WHERE guild_id = $1 AND channel_id = $2`,
@@ -172,7 +172,7 @@ func (d *Database) UpdateLastActivityIfInactiveAndEnabled(guildID, channelID str
 		return nil, nil
 	}
 
-	normalized := lastActivity.UTC().Truncate(time.Microsecond)
+	normalized := normalizeLastActivityTimestamp(*lastActivity)
 	lastActivity = &normalized
 
 	tx, err := d.db.Begin()
@@ -236,7 +236,7 @@ func (d *Database) UpdateLastActivityIfInactiveAndEnabled(guildID, channelID str
 // ClearLastActivityIfMatches clears last activity when the stored value matches the expected snapshot.
 func (d *Database) ClearLastActivityIfMatches(guildID, channelID string, expected *time.Time) (bool, error) {
 	if expected != nil {
-		normalized := expected.UTC().Truncate(time.Microsecond)
+		normalized := normalizeLastActivityTimestamp(*expected)
 		expected = &normalized
 	}
 
@@ -259,6 +259,10 @@ func (d *Database) ClearLastActivityIfMatches(guildID, channelID string, expecte
 	}
 
 	return rowsAffected > 0, nil
+}
+
+func normalizeLastActivityTimestamp(ts time.Time) time.Time {
+	return ts.UTC().Truncate(time.Microsecond)
 }
 
 // RemoveChannelConfig deletes a stored cleanup configuration for a channel.

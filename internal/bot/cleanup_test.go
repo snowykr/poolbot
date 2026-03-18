@@ -1153,6 +1153,44 @@ func TestApplyAutoCleanupConfigDoesNotRegisterRuntimeAfterStop(t *testing.T) {
 	}
 }
 
+func TestApplyAutoCleanupConfigReusesNormalizedInactiveTimestamp(t *testing.T) {
+	b := newTestBot()
+	channel := &discordgo.Channel{ID: "channel-1", GuildID: "guild-1", Name: "room"}
+
+	var persistedAt time.Time
+	var armedAt *time.Time
+	b.replaceChannelConfigFn = func(config *models.ChannelConfig, now time.Time) error {
+		if config.Option != CleanupModeInactive {
+			t.Fatalf("expected inactive config option, got %s", config.Option)
+		}
+		persistedAt = now
+		return nil
+	}
+	b.startInactiveCleanupRuntimeFn = func(startedChannel *discordgo.Channel, interval int, lastActivity *time.Time) error {
+		if startedChannel != channel {
+			t.Fatal("expected inactive runtime to use original channel")
+		}
+		if interval != 300 {
+			t.Fatalf("expected inactive runtime interval 300, got %d", interval)
+		}
+		armedAt = lastActivity
+		return nil
+	}
+
+	if err := b.applyAutoCleanupConfig(channel, CleanupModeInactive, 300); err != nil {
+		t.Fatalf("applyAutoCleanupConfig returned error: %v", err)
+	}
+	if armedAt == nil {
+		t.Fatal("expected inactive runtime to receive a last-activity timestamp")
+	}
+	if !persistedAt.Equal(*armedAt) {
+		t.Fatalf("expected persistence/runtime timestamps to match, got %v and %v", persistedAt, *armedAt)
+	}
+	if !persistedAt.Equal(normalizeTimestamp(persistedAt)) {
+		t.Fatalf("expected persisted timestamp to be microsecond-normalized, got %v", persistedAt)
+	}
+}
+
 func TestUpdateLastActivityDoesNotRegisterRuntimeAfterStop(t *testing.T) {
 	b := newTestBot()
 	b.Stop()

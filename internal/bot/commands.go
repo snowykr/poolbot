@@ -310,7 +310,7 @@ func (b *Bot) handleTimerCleanup(s *discordgo.Session, i *discordgo.InteractionC
 }
 
 func (b *Bot) applyAutoCleanupConfig(channel *discordgo.Channel, mode string, interval int) error {
-	now := time.Now().UTC().Truncate(time.Millisecond)
+	now := normalizeTimestamp(time.Now())
 	config := &models.ChannelConfig{
 		GuildID:   channel.GuildID,
 		ChannelID: channel.ID,
