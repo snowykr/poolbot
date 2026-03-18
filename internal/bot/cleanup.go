@@ -132,6 +132,41 @@ func (b *Bot) installInactiveCleanupRuntime(channel *discordgo.Channel, taskKey 
 	return nil
 }
 
+func (b *Bot) restoreInactiveCleanupRuntimeIfMissing(parent context.Context, channel *discordgo.Channel, interval int, lastActivity *time.Time) bool {
+	taskKey := fmt.Sprintf("%s:%s", channel.GuildID, channel.ID)
+	ctx, cancel := b.newCleanupTaskContext(parent)
+	task := &CleanupTask{
+		ChannelID: channel.ID,
+		Interval:  interval,
+		Mode:      CleanupModeInactive,
+		armedAt:   normalizeTimePtr(lastActivity),
+		cancel:    cancel,
+	}
+
+	b.cleanupTasksMux.Lock()
+	if ctx.Err() != nil {
+		b.cleanupTasksMux.Unlock()
+		cancel()
+		return false
+	}
+	if _, exists := b.cleanupTasks[taskKey]; exists {
+		b.cleanupTasksMux.Unlock()
+		cancel()
+		return false
+	}
+	b.setCleanupTaskLocked(taskKey, task)
+	if ctx.Err() != nil {
+		delete(b.cleanupTasks, taskKey)
+		b.cleanupTasksMux.Unlock()
+		cancel()
+		return false
+	}
+	b.cleanupTasksMux.Unlock()
+
+	b.launchInactiveCleanupRuntime(ctx, channel, taskKey, task, lastActivity)
+	return true
+}
+
 func (b *Bot) launchInactiveCleanupRuntime(ctx context.Context, channel *discordgo.Channel, taskKey string, task *CleanupTask, lastActivity *time.Time) {
 	go func() {
 		for {

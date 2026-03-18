@@ -206,12 +206,30 @@ func (b *Bot) loadPersistentData() error {
 				b.launchTimerStartupRestore(ch.GuildID, ch.ChannelID, firstSweepDelay)
 				continue
 			}
-			logger.Warn("Channel ID %s not found, skipping: %v", ch.ChannelID, err)
+			if isTerminalChannelLookupError(err) {
+				logger.Warn("Channel ID %s is permanently unavailable during startup, skipping inactive runtime restore: %v", ch.ChannelID, err)
+				continue
+			}
+			logger.Warn("Channel ID %s unavailable during startup, scheduling inactive runtime restore: %v", ch.ChannelID, err)
+			b.launchInactiveStartupRestore(ch.GuildID, ch.ChannelID, ch.Interval, ch.LastActivity)
 			continue
 		}
 
 		if !ch.Enabled {
 			logger.Debug("Channel %s (ID: %s) is disabled, skipping", channel.Name, ch.ChannelID)
+			continue
+		}
+
+		if normalizedMode == CleanupModeInactive {
+			started, restoreErr := b.restoreInactiveStartupRuntime(b.backgroundContext(), channel, ch.Interval, ch.LastActivity)
+			if restoreErr != nil {
+				logger.Warn("Failed to validate inactive cleanup startup restore for channel %s, scheduling retry: %v", ch.ChannelID, restoreErr)
+				b.launchInactiveStartupRestore(ch.GuildID, ch.ChannelID, ch.Interval, ch.LastActivity)
+				continue
+			}
+			if started {
+				logger.Info("Channel loaded: %s (ID: %s), mode: %s, interval: %s", channel.Name, ch.ChannelID, normalizedMode, formatIntervalForLog(ch.Interval))
+			}
 			continue
 		}
 
@@ -557,6 +575,100 @@ func (b *Bot) backgroundContext() context.Context {
 	}
 
 	return context.Background()
+}
+
+func (b *Bot) currentInactiveStartupRestoreConfig(guildID, channelID string, snapshotInterval int, snapshotLastActivity *time.Time) (*models.Channel, bool, error) {
+	config, err := b.getChannelConfig(guildID, channelID)
+	if err != nil {
+		return nil, false, fmt.Errorf("failed to get channel config during inactive startup restore: %w", err)
+	}
+	if config == nil || !config.Enabled {
+		return nil, false, nil
+	}
+
+	normalizedMode, err := normalizePersistedCleanupConfig(config.Option, config.Interval)
+	if err != nil {
+		logger.Warn("Stopping inactive cleanup startup restore for channel %s due to invalid config: %v", channelID, err)
+		return nil, false, nil
+	}
+	if normalizedMode != CleanupModeInactive || config.Interval != snapshotInterval {
+		return nil, false, nil
+	}
+	if !timestampsEqual(config.LastActivity, snapshotLastActivity) {
+		return nil, false, nil
+	}
+
+	return config, true, nil
+}
+
+func (b *Bot) restoreInactiveStartupRuntime(parent context.Context, channel *discordgo.Channel, snapshotInterval int, snapshotLastActivity *time.Time) (bool, error) {
+	config, matches, err := b.currentInactiveStartupRestoreConfig(channel.GuildID, channel.ID, snapshotInterval, snapshotLastActivity)
+	if err != nil {
+		return false, err
+	}
+	if !matches {
+		return false, nil
+	}
+
+	return b.restoreInactiveCleanupRuntimeIfMissing(parent, channel, config.Interval, config.LastActivity), nil
+}
+
+func (b *Bot) launchInactiveStartupRestore(guildID, channelID string, interval int, lastActivity *time.Time) {
+	go b.runInactiveStartupRestore(b.backgroundContext(), guildID, channelID, interval, normalizeTimePtr(lastActivity))
+}
+
+func (b *Bot) runInactiveStartupRestore(ctx context.Context, guildID, channelID string, snapshotInterval int, snapshotLastActivity *time.Time) {
+	failures := 0
+	taskKey := fmt.Sprintf("%s:%s", guildID, channelID)
+
+	for {
+		config, matches, err := b.currentInactiveStartupRestoreConfig(guildID, channelID, snapshotInterval, snapshotLastActivity)
+		if err != nil {
+			delay := computeTimerRetryDelay(failures)
+			failures++
+			logger.Warn("Retrying inactive cleanup startup restore for channel %s after config lookup failed: %v", channelID, err)
+			if !b.waitForCleanupDelay(ctx, delay) {
+				return
+			}
+			continue
+		}
+		if !matches {
+			logger.Debug("Stopping inactive cleanup startup restore for channel %s because live config no longer matches startup snapshot", channelID)
+			return
+		}
+
+		b.cleanupTasksMux.RLock()
+		_, exists := b.cleanupTasks[taskKey]
+		b.cleanupTasksMux.RUnlock()
+		if exists {
+			logger.Debug("Skipping inactive cleanup startup restore for channel %s because runtime already exists", channelID)
+			return
+		}
+
+		channel, err := b.lookupCleanupChannel(channelID)
+		if err != nil {
+			if isTerminalChannelLookupError(err) {
+				logger.Warn("Stopping inactive cleanup startup restore for channel %s after terminal lookup failure: %v", channelID, err)
+				return
+			}
+			delay := computeTimerRetryDelay(failures)
+			failures++
+			logger.Warn("Retrying inactive cleanup startup restore for channel %s after channel lookup failed: %v", channelID, err)
+			if !b.waitForCleanupDelay(ctx, delay) {
+				return
+			}
+			continue
+		}
+
+		if ctx.Err() != nil {
+			return
+		}
+
+		if b.restoreInactiveCleanupRuntimeIfMissing(ctx, channel, config.Interval, config.LastActivity) {
+			logger.Info("Restored missing inactive cleanup task for channel %s", channel.Name)
+		}
+		return
+	}
 }
 
 func (b *Bot) launchTimerStartupRestore(guildID, channelID string, firstSweepDelay time.Duration) {
