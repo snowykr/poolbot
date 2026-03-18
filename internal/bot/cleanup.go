@@ -533,6 +533,14 @@ func runCutoffPurge(
 
 		messageIDs := filterMessageIDsBeforeCutoff(messages, cutoff)
 		if len(messageIDs) > 0 {
+			shouldContinueRun, err = shouldContinue()
+			if err != nil {
+				return deleted, err
+			}
+			if !shouldContinueRun {
+				return deleted, nil
+			}
+
 			pageDeleted := deletePage(messageIDs)
 			deleted += pageDeleted
 			if pageDeleted != len(messageIDs) {

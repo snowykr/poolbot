@@ -671,8 +671,9 @@ func TestUpdateLastActivityRearmsLegacyPeriodicDecision(t *testing.T) {
 	b.updateInactiveLastActivityIfCurrentFn = func(string, string, *time.Time) (*models.InactiveRearmDecision, error) {
 		return &models.InactiveRearmDecision{Option: "periodic", Interval: 300}, nil
 	}
+	now := time.Now().UTC().Add(5 * time.Minute).Truncate(time.Microsecond)
 	b.getChannelConfigFn = func(guildID, channelID string) (*models.Channel, error) {
-		return &models.Channel{GuildID: guildID, ChannelID: channelID, Enabled: true, Option: CleanupModeInactive, Interval: 300}, nil
+		return &models.Channel{GuildID: guildID, ChannelID: channelID, Enabled: true, Option: CleanupModeInactive, Interval: 300, LastActivity: &now}, nil
 	}
 	b.getCachedChannelFn = func(channelID string) (*discordgo.Channel, error) {
 		return &discordgo.Channel{ID: channelID, GuildID: "guild-1", Name: "legacy-room"}, nil
@@ -682,7 +683,6 @@ func TestUpdateLastActivityRearmsLegacyPeriodicDecision(t *testing.T) {
 		return nil, nil
 	}
 
-	now := time.Date(2026, time.March, 12, 0, 45, 0, 0, time.UTC)
 	if err := b.updateLastActivity("guild-1", "channel-1", &now); err != nil {
 		t.Fatalf("updateLastActivity returned error: %v", err)
 	}
@@ -722,8 +722,9 @@ func TestUpdateLastActivityRearmsInactiveTaskWhenChannelLookupFails(t *testing.T
 	b.updateInactiveLastActivityIfCurrentFn = func(string, string, *time.Time) (*models.InactiveRearmDecision, error) {
 		return inactiveRearmDecision(300), nil
 	}
+	now := time.Now().UTC().Add(5 * time.Minute).Truncate(time.Microsecond)
 	b.getChannelConfigFn = func(guildID, channelID string) (*models.Channel, error) {
-		return &models.Channel{GuildID: guildID, ChannelID: channelID, Enabled: true, Option: CleanupModeInactive, Interval: 300}, nil
+		return &models.Channel{GuildID: guildID, ChannelID: channelID, Enabled: true, Option: CleanupModeInactive, Interval: 300, LastActivity: &now}, nil
 	}
 	b.getCachedChannelFn = func(string) (*discordgo.Channel, error) {
 		return nil, fmt.Errorf("cache miss")
@@ -732,7 +733,6 @@ func TestUpdateLastActivityRearmsInactiveTaskWhenChannelLookupFails(t *testing.T
 		return nil, fmt.Errorf("api unavailable")
 	}
 
-	now := time.Date(2026, time.March, 12, 0, 30, 0, 0, time.UTC)
 	if err := b.updateLastActivity("guild-1", "channel-1", &now); err != nil {
 		t.Fatalf("updateLastActivity returned error: %v", err)
 	}

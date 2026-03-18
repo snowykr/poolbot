@@ -209,6 +209,46 @@ func TestRunCutoffPurgeStopsWhenRunIsCancelledBetweenPages(t *testing.T) {
 	}
 }
 
+func TestRunCutoffPurgeSkipsDeleteWhenRunStopsAfterFetch(t *testing.T) {
+	cutoff := time.Date(2026, time.March, 11, 16, 0, 0, 0, time.UTC)
+	page := []*discordgo.Message{{ID: snowflakeID(cutoff.Add(-time.Second))}}
+	shouldRun := true
+	fetchCalls := 0
+	deleteCalls := 0
+
+	deleted, err := runCutoffPurge(
+		func(beforeID string) ([]*discordgo.Message, error) {
+			fetchCalls++
+			if beforeID != "" {
+				return nil, fmt.Errorf("unexpected beforeID: %s", beforeID)
+			}
+			shouldRun = false
+			return page, nil
+		},
+		func(messageIDs []string) int {
+			deleteCalls++
+			return len(messageIDs)
+		},
+		func() (bool, error) {
+			return shouldRun, nil
+		},
+		cutoff,
+		func(time.Duration) {},
+	)
+	if err != nil {
+		t.Fatalf("runCutoffPurge returned error: %v", err)
+	}
+	if deleted != 0 {
+		t.Fatalf("expected 0 deletions, got %d", deleted)
+	}
+	if fetchCalls != 1 {
+		t.Fatalf("expected 1 fetch call, got %d", fetchCalls)
+	}
+	if deleteCalls != 0 {
+		t.Fatalf("expected deletePage not to be called, got %d calls", deleteCalls)
+	}
+}
+
 func TestFilterMessageIDsBeforeCutoff(t *testing.T) {
 	cutoff := time.Date(2026, time.March, 11, 16, 0, 0, 0, time.UTC)
 	older := snowflakeID(cutoff.Add(-time.Second))
@@ -416,6 +456,47 @@ func TestTimerWorkerUsesCutoffBasedTTL(t *testing.T) {
 	}
 	if len(deletedIDs) != 1 || deletedIDs[0] != older {
 		t.Fatalf("expected only pre-cutoff message to be deleted, got %v", deletedIDs)
+	}
+}
+
+func TestRunTimerCleanupSweepSkipsDeleteWhenDisabledAfterFetch(t *testing.T) {
+	b := newTestBot()
+	channel := &discordgo.Channel{ID: "channel-1", GuildID: "guild-1", Name: "timer-room"}
+	now := time.Date(2026, time.March, 11, 16, 0, 0, 0, time.UTC)
+	ttl := 10 * time.Minute
+	cutoff := computeTimerCutoff(now, ttl)
+	older := snowflakeID(cutoff.Add(-time.Second))
+	taskKey := fmt.Sprintf("%s:%s", channel.GuildID, channel.ID)
+	task := &CleanupTask{ChannelID: channel.ID, Interval: int(ttl / time.Second), Mode: CleanupModeTimer}
+	b.cleanupTasks[taskKey] = task
+	enabled := true
+	var deletedIDs []string
+
+	b.timerNowFn = func() time.Time { return now }
+	b.getChannelConfigFn = func(guildID, channelID string) (*models.Channel, error) {
+		return &models.Channel{GuildID: guildID, ChannelID: channelID, Enabled: enabled, Option: CleanupModeTimer, Interval: int(ttl / time.Second)}, nil
+	}
+	b.fetchChannelMessagesPageFn = func(channelID, beforeID string) ([]*discordgo.Message, error) {
+		if beforeID != "" {
+			return nil, fmt.Errorf("unexpected beforeID %q", beforeID)
+		}
+		enabled = false
+		return []*discordgo.Message{{ID: older}}, nil
+	}
+	b.deleteChannelMessagesFn = func(channelID string, messageIDs []string) int {
+		deletedIDs = append(deletedIDs, messageIDs...)
+		return len(messageIDs)
+	}
+
+	keepRunning, err := b.runTimerCleanupSweep(context.Background(), channel, taskKey, task, ttl)
+	if err != nil {
+		t.Fatalf("runTimerCleanupSweep returned error: %v", err)
+	}
+	if keepRunning {
+		t.Fatal("expected timer worker to stop after config becomes disabled")
+	}
+	if len(deletedIDs) != 0 {
+		t.Fatalf("expected no deletions after disablement, got %v", deletedIDs)
 	}
 }
 
