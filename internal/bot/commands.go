@@ -12,13 +12,16 @@ import (
 )
 
 const (
-	autoCleanupTimeRequiredMessage = "자동 삭제에는 시간을 입력하거나 '끄기'를 사용하세요."
-	timerCleanupMinimumTTLMessage  = "타이머 삭제는 최소 1분부터 설정할 수 있습니다."
-	autoCleanupInvalidTimeMessage  = "잘못된 시간 형식입니다.\n예: 30초, 10분, 1시간, 1일"
-	autoCleanupDisabledMessage     = "✅ 자동 삭제가 비활성화되었습니다."
-	autoCleanupDisabledStatus      = "이 채널에는 자동 삭제가 설정되어 있지 않습니다."
-	autoCleanupInvalidConfigStatus = "자동 삭제 설정이 손상되었습니다. 다시 설정해 주세요."
+	autoCleanupTimeRequiredMessage  = "자동 삭제에는 시간을 입력하거나 '끄기'를 사용하세요."
+	timerCleanupMinimumTTLMessage   = "타이머 삭제는 최소 1분부터 설정할 수 있습니다."
+	autoCleanupInvalidTimeMessage   = "잘못된 시간 형식입니다.\n예: 30초, 10분, 1시간, 1일"
+	autoCleanupDisabledMessage      = "✅ 자동 삭제가 비활성화되었습니다."
+	autoCleanupDisabledStatus       = "이 채널에는 자동 삭제가 설정되어 있지 않습니다."
+	autoCleanupInvalidConfigStatus  = "자동 삭제 설정이 손상되었습니다. 다시 설정해 주세요."
+	autoCleanupUnknownOptionMessage = "알 수 없는 삭제 옵션입니다. 다시 시도해 주세요."
 )
+
+const legacyDeleteOptionPeriodic = "주기적 삭제"
 
 var (
 	commands = []*discordgo.ApplicationCommand{
@@ -234,12 +237,16 @@ func (b *Bot) handleDeleteCommand(s *discordgo.Session, i *discordgo.Interaction
 	switch option {
 	case "비활성시 삭제":
 		b.handleInactiveCleanup(s, i, channel, timeStr)
+	case legacyDeleteOptionPeriodic:
+		b.handleInactiveCleanup(s, i, channel, timeStr)
 	case "타이머 삭제":
 		b.handleTimerCleanup(s, i, channel, timeStr)
 	case "즉시 삭제":
 		b.handleImmediateCleanup(s, i, channel, timeStr)
 	case "상태":
 		b.handleShowStatus(s, i, channel)
+	default:
+		b.followUpWithEmbed(s, i, "❌ 오류", autoCleanupUnknownOptionMessage, 0xED4245)
 	}
 }
 
@@ -357,18 +364,34 @@ func parseAutoCleanupTime(mode string, timeStr string) (int, bool, string) {
 	return interval, false, ""
 }
 
-func (b *Bot) handleImmediateCleanup(s *discordgo.Session, i *discordgo.InteractionCreate, channel *discordgo.Channel, timeStr string) {
-	var duration *time.Duration
+func normalizeImmediateCleanupInput(timeStr string) (*time.Duration, string, bool) {
+	if timeStr == "" {
+		return nil, "", true
+	}
 
-	if timeStr != "" && timeStr != "전체" {
-		seconds := parseTimeString(timeStr)
-		if seconds <= 0 {
-			b.followUpWithEmbed(s, i, "❌ 잘못된 시간 형식",
-				"올바른 시간 형식을 입력해주세요.\n예: 30초, 10분, 1시간, 1일", 0xED4245)
-			return
-		}
-		d := time.Duration(seconds) * time.Second
-		duration = &d
+	normalizedTime := strings.TrimSpace(strings.ToLower(timeStr))
+	if normalizedTime == "" {
+		return nil, "", false
+	}
+	if normalizedTime == "전체" || normalizedTime == "all" {
+		return nil, "", true
+	}
+
+	seconds := parseTimeString(normalizedTime)
+	if seconds <= 0 {
+		return nil, "", false
+	}
+
+	duration := time.Duration(seconds) * time.Second
+	return &duration, formatTimeDisplay(normalizedTime), true
+}
+
+func (b *Bot) handleImmediateCleanup(s *discordgo.Session, i *discordgo.InteractionCreate, channel *discordgo.Channel, timeStr string) {
+	duration, formattedTime, ok := normalizeImmediateCleanupInput(timeStr)
+	if !ok {
+		b.followUpWithEmbed(s, i, "❌ 잘못된 시간 형식",
+			"올바른 시간 형식을 입력해주세요.\n예: 30초, 10분, 1시간, 1일", 0xED4245)
+		return
 	}
 
 	deleted, err := b.executeImmediateCleanupNow(channel, duration)
@@ -380,10 +403,10 @@ func (b *Bot) handleImmediateCleanup(s *discordgo.Session, i *discordgo.Interact
 	}
 
 	var description string
-	if timeStr == "" || timeStr == "전체" {
+	if duration == nil {
 		description = fmt.Sprintf("모든 메시지 %d개가 삭제되었습니다.", deleted)
 	} else {
-		description = fmt.Sprintf("%s 동안의 메시지 %d개가 삭제되었습니다.", timeStr, deleted)
+		description = fmt.Sprintf("%s 동안의 메시지 %d개가 삭제되었습니다.", formattedTime, deleted)
 	}
 
 	b.followUpWithEmbed(s, i, fmt.Sprintf("✅ %s 채널 청소 완료", channel.Name), description, 0x57F287)

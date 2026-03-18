@@ -639,7 +639,7 @@ func TestLoadPersistentDataPreservesReservedTimerStaggerForDeferredRestore(t *te
 	}
 }
 
-func TestLoadPersistentDataSkipsTerminalTimerLookupFailureWithoutRestore(t *testing.T) {
+func TestLoadPersistentDataRetiresTerminalTimerLookupFailure(t *testing.T) {
 	tests := []struct {
 		name string
 		err  error
@@ -651,6 +651,7 @@ func TestLoadPersistentDataSkipsTerminalTimerLookupFailureWithoutRestore(t *test
 		t.Run(test.name, func(t *testing.T) {
 			b := newTestBot()
 			lookupCalls := 0
+			removed := 0
 			b.getAllEnabledChannelsFn = func() ([]*models.Channel, error) {
 				return []*models.Channel{{
 					GuildID:   "guild-1",
@@ -663,9 +664,22 @@ func TestLoadPersistentDataSkipsTerminalTimerLookupFailureWithoutRestore(t *test
 			b.getCachedChannelFn = func(string) (*discordgo.Channel, error) {
 				return nil, fmt.Errorf("cache miss")
 			}
+			b.getChannelConfigFn = func(guildID, channelID string) (*models.Channel, error) {
+				if removed > 0 {
+					return nil, nil
+				}
+				return &models.Channel{GuildID: guildID, ChannelID: channelID, Enabled: true, Option: CleanupModeTimer, Interval: 600}, nil
+			}
 			b.getChannelFn = func(string) (*discordgo.Channel, error) {
 				lookupCalls++
 				return nil, test.err
+			}
+			b.removeChannelConfigFn = func(guildID, channelID string) error {
+				removed++
+				if guildID != "guild-1" || channelID != "channel-1" {
+					return fmt.Errorf("unexpected remove args: %s/%s", guildID, channelID)
+				}
+				return nil
 			}
 			b.cleanupWaitFn = func(context.Context, time.Duration) bool {
 				t.Fatal("terminal timer lookup failure should not schedule startup restore retries")
@@ -682,6 +696,9 @@ func TestLoadPersistentDataSkipsTerminalTimerLookupFailureWithoutRestore(t *test
 			if lookupCalls != 1 {
 				t.Fatalf("expected one API lookup attempt, got %d", lookupCalls)
 			}
+			if removed != 1 {
+				t.Fatalf("expected terminal timer lookup failure to retire config once, got %d", removed)
+			}
 
 			b.cleanupTasksMux.RLock()
 			_, exists := b.cleanupTasks["guild-1:channel-1"]
@@ -690,6 +707,56 @@ func TestLoadPersistentDataSkipsTerminalTimerLookupFailureWithoutRestore(t *test
 				t.Fatal("expected terminal timer lookup failure not to register a cleanup runtime")
 			}
 		})
+	}
+}
+
+func TestLoadPersistentDataContinuesAfterTerminalTimerRetirementFailure(t *testing.T) {
+	b := newTestBot()
+	started := 0
+	b.getAllEnabledChannelsFn = func() ([]*models.Channel, error) {
+		return []*models.Channel{
+			{GuildID: "guild-1", ChannelID: "channel-1", Enabled: true, Option: CleanupModeTimer, Interval: 600},
+			{GuildID: "guild-1", ChannelID: "channel-2", Enabled: true, Option: CleanupModeTimer, Interval: 600},
+		}, nil
+	}
+	b.getCachedChannelFn = func(string) (*discordgo.Channel, error) {
+		return nil, fmt.Errorf("cache miss")
+	}
+	b.getChannelConfigFn = func(guildID, channelID string) (*models.Channel, error) {
+		if channelID == "channel-1" {
+			return nil, fmt.Errorf("db unavailable")
+		}
+		return &models.Channel{GuildID: guildID, ChannelID: channelID, Enabled: true, Option: CleanupModeTimer, Interval: 600}, nil
+	}
+	b.getChannelFn = func(channelID string) (*discordgo.Channel, error) {
+		if channelID == "channel-1" {
+			return nil, terminalChannelLookupError(http.StatusNotFound, 10003, "Unknown Channel")
+		}
+		if channelID == "channel-2" {
+			return &discordgo.Channel{ID: "channel-2", GuildID: "guild-1", Name: "general"}, nil
+		}
+		return nil, fmt.Errorf("unexpected channel lookup: %s", channelID)
+	}
+	b.startTimerCleanupWorkerFn = func(channel *discordgo.Channel, interval int, firstSweepDelay time.Duration) error {
+		started++
+		if channel.ID != "channel-2" {
+			return fmt.Errorf("unexpected started channel: %s", channel.ID)
+		}
+		if interval != 600 || firstSweepDelay != 0 {
+			return fmt.Errorf("unexpected timer worker args: interval=%d delay=%v", interval, firstSweepDelay)
+		}
+		return nil
+	}
+	b.cleanupWaitFn = func(context.Context, time.Duration) bool {
+		t.Fatal("terminal retirement failure should not schedule startup restore retries during initial scan")
+		return false
+	}
+
+	if err := b.loadPersistentData(); err != nil {
+		t.Fatalf("loadPersistentData returned error: %v", err)
+	}
+	if started != 1 {
+		t.Fatalf("expected later timer channel to still start, got %d starts", started)
 	}
 }
 
@@ -1721,7 +1788,11 @@ func TestRunTimerStartupRestoreStopsForTerminalLookupErrors(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			b := newTestBot()
 			lookupCalls := 0
+			removed := 0
 			b.getChannelConfigFn = func(string, string) (*models.Channel, error) {
+				if removed > 0 {
+					return nil, nil
+				}
 				return &models.Channel{GuildID: "guild-1", ChannelID: "channel-1", Enabled: true, Option: CleanupModeTimer, Interval: 600}, nil
 			}
 			b.getCachedChannelFn = func(string) (*discordgo.Channel, error) {
@@ -1730,6 +1801,13 @@ func TestRunTimerStartupRestoreStopsForTerminalLookupErrors(t *testing.T) {
 			b.getChannelFn = func(string) (*discordgo.Channel, error) {
 				lookupCalls++
 				return nil, test.err
+			}
+			b.removeChannelConfigFn = func(guildID, channelID string) error {
+				removed++
+				if guildID != "guild-1" || channelID != "channel-1" {
+					return fmt.Errorf("unexpected remove args: %s/%s", guildID, channelID)
+				}
+				return nil
 			}
 			b.cleanupWaitFn = func(context.Context, time.Duration) bool {
 				t.Fatal("terminal lookup errors should not back off and retry")
@@ -1751,6 +1829,9 @@ func TestRunTimerStartupRestoreStopsForTerminalLookupErrors(t *testing.T) {
 			}
 			if lookupCalls != 1 {
 				t.Fatalf("expected one lookup attempt for terminal error, got %d", lookupCalls)
+			}
+			if removed != 1 {
+				t.Fatalf("expected terminal lookup error to retire config once, got %d", removed)
 			}
 
 			b.cleanupTasksMux.RLock()

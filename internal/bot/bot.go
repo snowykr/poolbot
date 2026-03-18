@@ -197,7 +197,16 @@ func (b *Bot) loadPersistentData() error {
 		if err != nil {
 			if normalizedMode == CleanupModeTimer {
 				if isTerminalChannelLookupError(err) {
-					logger.Warn("Channel ID %s is permanently unavailable during startup, skipping timer runtime restore: %v", ch.ChannelID, err)
+					retired, retireErr := b.retirePersistedTimerCleanupConfig(ch.GuildID, ch.ChannelID, ch.Interval)
+					if retireErr != nil {
+						logger.Warn("Failed to retire timer cleanup config for permanently unavailable channel %s during startup: %v", ch.ChannelID, retireErr)
+						continue
+					}
+					if retired {
+						logger.Warn("Channel ID %s is permanently unavailable during startup, retired timer cleanup config: %v", ch.ChannelID, err)
+					} else {
+						logger.Warn("Channel ID %s is permanently unavailable during startup, skipping timer runtime restore: %v", ch.ChannelID, err)
+					}
 					continue
 				}
 				firstSweepDelay := computeTimerStartupStagger(timerChannelIndex)
@@ -726,7 +735,21 @@ func (b *Bot) runTimerStartupRestore(ctx context.Context, guildID, channelID str
 		channel, err := b.lookupCleanupChannel(channelID)
 		if err != nil {
 			if isTerminalChannelLookupError(err) {
-				logger.Warn("Stopping timer cleanup startup restore for channel %s after terminal lookup failure: %v", channelID, err)
+				retired, retireErr := b.retirePersistedTimerCleanupConfig(guildID, channelID, config.Interval)
+				if retireErr != nil {
+					delay := computeTimerRetryDelay(failures)
+					failures++
+					logger.Warn("Retrying timer cleanup startup restore for channel %s after terminal lookup retirement failed: %v", channelID, retireErr)
+					if !b.waitForCleanupDelay(ctx, delay) {
+						return
+					}
+					continue
+				}
+				if retired {
+					logger.Warn("Stopping timer cleanup startup restore for channel %s after terminal lookup failure and retiring persisted config: %v", channelID, err)
+				} else {
+					logger.Warn("Stopping timer cleanup startup restore for channel %s after terminal lookup failure: %v", channelID, err)
+				}
 				return
 			}
 			delay := computeTimerRetryDelay(failures)

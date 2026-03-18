@@ -371,6 +371,101 @@ func TestHandleDeleteCommandReportsChannelLookupFailure(t *testing.T) {
 	}
 }
 
+func TestHandleDeleteCommandReportsUnknownOptionAfterDefer(t *testing.T) {
+	b := newTestBot()
+	session := newSessionWithUser("app-1")
+	i := newInteraction("풀봇", nil)
+	channel := &discordgo.Channel{ID: "channel-1", GuildID: "guild-1", Name: "general"}
+
+	deferredCalls := 0
+	var followupTitle, followupDescription string
+	b.interactionRespondFn = func(_ *discordgo.Session, _ *discordgo.InteractionCreate, _ *discordgo.InteractionResponse) error {
+		deferredCalls++
+		return nil
+	}
+	b.getChannelFn = func(channelID string) (*discordgo.Channel, error) {
+		if channelID != channel.ID {
+			return nil, fmt.Errorf("unexpected channel lookup: %s", channelID)
+		}
+		return channel, nil
+	}
+	b.followUpWithEmbedFn = func(_ *discordgo.Session, _ *discordgo.InteractionCreate, title, description string, _ int) {
+		followupTitle = title
+		followupDescription = description
+	}
+
+	b.handleDeleteCommand(session, i, []*discordgo.ApplicationCommandInteractionDataOption{
+		newChannelOption("채널", channel.ID),
+		newStringOption("옵션", "알수없음"),
+	})
+
+	if deferredCalls != 1 {
+		t.Fatalf("expected 1 deferred response, got %d", deferredCalls)
+	}
+	if followupTitle != "❌ 오류" || followupDescription != autoCleanupUnknownOptionMessage {
+		t.Fatalf("unexpected unknown option followup: %q / %q", followupTitle, followupDescription)
+	}
+}
+
+func TestHandleDeleteCommandRoutesLegacyPeriodicOptionToInactiveCleanup(t *testing.T) {
+	b := newTestBot()
+	session := newSessionWithUser("app-1")
+	i := newInteraction("풀봇", nil)
+	channel := &discordgo.Channel{ID: "channel-1", GuildID: "guild-1", Name: "general"}
+
+	deferredCalls := 0
+	var savedConfig *models.ChannelConfig
+	started := 0
+	var title, description string
+	b.interactionRespondFn = func(_ *discordgo.Session, _ *discordgo.InteractionCreate, _ *discordgo.InteractionResponse) error {
+		deferredCalls++
+		return nil
+	}
+	b.getChannelFn = func(channelID string) (*discordgo.Channel, error) {
+		if channelID != channel.ID {
+			return nil, fmt.Errorf("unexpected channel lookup: %s", channelID)
+		}
+		return channel, nil
+	}
+	b.replaceChannelConfigFn = func(config *models.ChannelConfig, _ time.Time) error {
+		savedConfig = config
+		return nil
+	}
+	b.startInactiveCleanupRuntimeFn = func(startedChannel *discordgo.Channel, interval int, lastActivity *time.Time) error {
+		started++
+		if startedChannel != channel {
+			t.Fatalf("expected inactive worker to use target channel")
+		}
+		if interval != 600 || lastActivity == nil {
+			t.Fatalf("unexpected inactive worker args: interval=%d lastActivity=%v", interval, lastActivity)
+		}
+		return nil
+	}
+	b.followUpWithEmbedFn = func(_ *discordgo.Session, _ *discordgo.InteractionCreate, gotTitle, gotDescription string, _ int) {
+		title = gotTitle
+		description = gotDescription
+	}
+
+	b.handleDeleteCommand(session, i, []*discordgo.ApplicationCommandInteractionDataOption{
+		newChannelOption("채널", channel.ID),
+		newStringOption("옵션", legacyDeleteOptionPeriodic),
+		newStringOption("시간", "10분"),
+	})
+
+	if deferredCalls != 1 {
+		t.Fatalf("expected 1 deferred response, got %d", deferredCalls)
+	}
+	if savedConfig == nil || savedConfig.Option != CleanupModeInactive || savedConfig.Interval != 600 {
+		t.Fatalf("unexpected inactive cleanup config: %+v", savedConfig)
+	}
+	if started != 1 {
+		t.Fatalf("expected 1 inactive runtime start, got %d", started)
+	}
+	if title != "✅ general 채널 설정 완료" || description == "" {
+		t.Fatalf("unexpected legacy inactive success followup: %q / %q", title, description)
+	}
+}
+
 func TestHandleInactiveCleanupSuccess(t *testing.T) {
 	b := newTestBot()
 	channel := &discordgo.Channel{ID: "channel-1", GuildID: "guild-1", Name: "general"}
@@ -407,6 +502,23 @@ func TestHandleInactiveCleanupSuccess(t *testing.T) {
 	}
 	if title != "✅ general 채널 설정 완료" || description == "" {
 		t.Fatalf("unexpected inactive success followup: %q / %q", title, description)
+	}
+}
+
+func TestHandleInactiveCleanupRequiresTime(t *testing.T) {
+	b := newTestBot()
+	channel := &discordgo.Channel{ID: "channel-1", GuildID: "guild-1", Name: "general"}
+
+	var title, description string
+	b.followUpWithEmbedFn = func(_ *discordgo.Session, _ *discordgo.InteractionCreate, gotTitle, gotDescription string, _ int) {
+		title = gotTitle
+		description = gotDescription
+	}
+
+	b.handleInactiveCleanup(nil, nil, channel, "")
+
+	if title != "❌ 오류" || description != autoCleanupTimeRequiredMessage {
+		t.Fatalf("unexpected inactive required-time followup: %q / %q", title, description)
 	}
 }
 
@@ -480,6 +592,23 @@ func TestHandleTimerCleanupSuccess(t *testing.T) {
 	}
 }
 
+func TestHandleTimerCleanupRequiresTime(t *testing.T) {
+	b := newTestBot()
+	channel := &discordgo.Channel{ID: "channel-1", GuildID: "guild-1", Name: "general"}
+
+	var title, description string
+	b.followUpWithEmbedFn = func(_ *discordgo.Session, _ *discordgo.InteractionCreate, gotTitle, gotDescription string, _ int) {
+		title = gotTitle
+		description = gotDescription
+	}
+
+	b.handleTimerCleanup(nil, nil, channel, "")
+
+	if title != "❌ 오류" || description != autoCleanupTimeRequiredMessage {
+		t.Fatalf("unexpected timer required-time followup: %q / %q", title, description)
+	}
+}
+
 func TestHandleTimerCleanupDisableSuccess(t *testing.T) {
 	b := newTestBot()
 	channel := &discordgo.Channel{ID: "channel-1", GuildID: "guild-1", Name: "general"}
@@ -548,6 +677,27 @@ func TestHandleImmediateCleanupRejectsInvalidTime(t *testing.T) {
 	}
 }
 
+func TestHandleImmediateCleanupRejectsWhitespaceOnlyInput(t *testing.T) {
+	b := newTestBot()
+	channel := &discordgo.Channel{ID: "channel-1", GuildID: "guild-1", Name: "general"}
+
+	var title, description string
+	b.executeImmediateCleanupFn = func(*discordgo.Channel, *time.Duration) (int, error) {
+		t.Fatal("whitespace-only immediate cleanup input should not execute deletion")
+		return 0, nil
+	}
+	b.followUpWithEmbedFn = func(_ *discordgo.Session, _ *discordgo.InteractionCreate, gotTitle, gotDescription string, _ int) {
+		title = gotTitle
+		description = gotDescription
+	}
+
+	b.handleImmediateCleanup(nil, nil, channel, "   ")
+
+	if title != "❌ 잘못된 시간 형식" || description == "" {
+		t.Fatalf("unexpected whitespace-only immediate cleanup followup: %q / %q", title, description)
+	}
+}
+
 func TestHandleImmediateCleanupReportsDeletedAllMessages(t *testing.T) {
 	b := newTestBot()
 	channel := &discordgo.Channel{ID: "channel-1", GuildID: "guild-1", Name: "general"}
@@ -574,6 +724,64 @@ func TestHandleImmediateCleanupReportsDeletedAllMessages(t *testing.T) {
 	}
 	if description != "모든 메시지 3개가 삭제되었습니다." {
 		t.Fatalf("unexpected immediate cleanup description: %q", description)
+	}
+}
+
+func TestHandleImmediateCleanupAcceptsAllAliasForFullDelete(t *testing.T) {
+	b := newTestBot()
+	channel := &discordgo.Channel{ID: "channel-1", GuildID: "guild-1", Name: "general"}
+
+	var title, description string
+	b.executeImmediateCleanupFn = func(gotChannel *discordgo.Channel, duration *time.Duration) (int, error) {
+		if gotChannel != channel {
+			t.Fatal("expected immediate cleanup to use target channel")
+		}
+		if duration != nil {
+			t.Fatalf("expected nil duration for all alias, got %v", *duration)
+		}
+		return 2, nil
+	}
+	b.followUpWithEmbedFn = func(_ *discordgo.Session, _ *discordgo.InteractionCreate, gotTitle, gotDescription string, _ int) {
+		title = gotTitle
+		description = gotDescription
+	}
+
+	b.handleImmediateCleanup(nil, nil, channel, "all")
+
+	if title != "✅ general 채널 청소 완료" {
+		t.Fatalf("unexpected immediate cleanup title for all alias: %q", title)
+	}
+	if description != "모든 메시지 2개가 삭제되었습니다." {
+		t.Fatalf("unexpected immediate cleanup description for all alias: %q", description)
+	}
+}
+
+func TestHandleImmediateCleanupFormatsUnitlessMinutesInFollowup(t *testing.T) {
+	b := newTestBot()
+	channel := &discordgo.Channel{ID: "channel-1", GuildID: "guild-1", Name: "general"}
+
+	var title, description string
+	b.executeImmediateCleanupFn = func(gotChannel *discordgo.Channel, duration *time.Duration) (int, error) {
+		if gotChannel != channel {
+			t.Fatal("expected immediate cleanup to use target channel")
+		}
+		if duration == nil || *duration != 10*time.Minute {
+			t.Fatalf("expected 10 minute duration, got %v", duration)
+		}
+		return 4, nil
+	}
+	b.followUpWithEmbedFn = func(_ *discordgo.Session, _ *discordgo.InteractionCreate, gotTitle, gotDescription string, _ int) {
+		title = gotTitle
+		description = gotDescription
+	}
+
+	b.handleImmediateCleanup(nil, nil, channel, "10")
+
+	if title != "✅ general 채널 청소 완료" {
+		t.Fatalf("unexpected immediate cleanup title for unitless time: %q", title)
+	}
+	if description != "10분 동안의 메시지 4개가 삭제되었습니다." {
+		t.Fatalf("unexpected immediate cleanup description for unitless time: %q", description)
 	}
 }
 

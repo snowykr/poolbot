@@ -78,6 +78,41 @@ func TestAutoCleanupRejectsAllToken(t *testing.T) {
 	}
 }
 
+func TestAutoCleanupRequiresTimeForEmptyOrWhitespace(t *testing.T) {
+	modes := []string{CleanupModeInactive, CleanupModeTimer}
+	inputs := []string{"", "   "}
+
+	for _, mode := range modes {
+		for _, input := range inputs {
+			t.Run(mode+"_"+fmt.Sprintf("%q", input), func(t *testing.T) {
+				interval, disable, message := parseAutoCleanupTime(mode, input)
+				if interval != 0 {
+					t.Fatalf("expected no interval for %q mode %q, got %d", input, mode, interval)
+				}
+				if disable {
+					t.Fatalf("expected %q not to disable mode %q", input, mode)
+				}
+				if message != autoCleanupTimeRequiredMessage {
+					t.Fatalf("expected message %q, got %q", autoCleanupTimeRequiredMessage, message)
+				}
+			})
+		}
+	}
+}
+
+func TestInactiveCleanupValidationRejectsOffAlias(t *testing.T) {
+	interval, disable, message := parseAutoCleanupTime(CleanupModeInactive, "off")
+	if interval != 0 {
+		t.Fatalf("expected no interval for off alias, got %d", interval)
+	}
+	if disable {
+		t.Fatal("expected off alias not to disable inactive cleanup")
+	}
+	if message != autoCleanupTimeRequiredMessage {
+		t.Fatalf("expected message %q, got %q", autoCleanupTimeRequiredMessage, message)
+	}
+}
+
 func TestHandleInactiveCleanupDisableReportsFailure(t *testing.T) {
 	b := newTestBot()
 	channel := &discordgo.Channel{ID: "channel-1", GuildID: "guild-1", Name: "general"}

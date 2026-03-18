@@ -383,6 +383,17 @@ func (b *Bot) runTimerCleanupSweep(ctx context.Context, channel *discordgo.Chann
 			time.Sleep(delay)
 		},
 	); err != nil {
+		if isTerminalChannelLookupError(err) {
+			retired, retireErr := b.retireTerminalTimerCleanupTask(channel.GuildID, channel.ID, taskKey, task)
+			if retireErr != nil {
+				return true, retireErr
+			}
+			if retired {
+				logger.Warn("Stopping timer cleanup for channel %s after terminal fetch failure: %v", channel.Name, err)
+			}
+			return false, nil
+		}
+
 		return true, err
 	}
 
@@ -392,6 +403,39 @@ func (b *Bot) runTimerCleanupSweep(ctx context.Context, channel *discordgo.Chann
 	}
 
 	return shouldContinue, nil
+}
+
+func (b *Bot) retireTerminalTimerCleanupTask(guildID, channelID, taskKey string, task *CleanupTask) (bool, error) {
+	if !b.isCleanupTaskCurrent(taskKey, task) {
+		return false, nil
+	}
+
+	return b.retirePersistedTimerCleanupConfig(guildID, channelID, task.Interval)
+}
+
+func (b *Bot) retirePersistedTimerCleanupConfig(guildID, channelID string, expectedInterval int) (bool, error) {
+	config, err := b.getChannelConfig(guildID, channelID)
+	if err != nil {
+		return false, fmt.Errorf("failed to load timer config before retirement: %w", err)
+	}
+	if config == nil || !config.Enabled {
+		return false, nil
+	}
+
+	normalizedMode, err := normalizePersistedCleanupConfig(config.Option, config.Interval)
+	if err != nil {
+		logger.Warn("Stopping timer cleanup for channel %s due to invalid persisted config during terminal retirement: %v", channelID, err)
+		return false, nil
+	}
+	if normalizedMode != CleanupModeTimer || config.Interval != expectedInterval {
+		return false, nil
+	}
+
+	if err := b.removeChannelConfig(guildID, channelID); err != nil {
+		return false, fmt.Errorf("failed to retire timer cleanup config: %w", err)
+	}
+
+	return true, nil
 }
 
 func (b *Bot) cancelCleanupTaskRuntime(guildID, channelID string) {
