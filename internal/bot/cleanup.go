@@ -210,6 +210,20 @@ func (b *Bot) launchInactiveCleanupRuntime(ctx context.Context, channel *discord
 			for {
 				logger.Info("Executing scheduled cleanup for channel %s", channel.Name)
 				if err := b.executeInactiveCleanup(ctx, channel, taskKey, task, lastActivity, purgeCutoff); err != nil {
+					if isTerminalChannelLookupError(err) {
+						retired, retireErr := b.retireTerminalInactiveCleanupTask(channel.GuildID, channel.ID, taskKey, task)
+						if retireErr == nil {
+							if retired {
+								logger.Warn("Stopping inactive cleanup for channel %s after terminal fetch failure and retiring persisted config: %v", channel.Name, err)
+							} else {
+								logger.Warn("Stopping inactive cleanup for channel %s after terminal fetch failure: %v", channel.Name, err)
+							}
+							b.discardCurrentCleanupTask(taskKey, task)
+							return
+						}
+						err = retireErr
+					}
+
 					logger.Error("Failed to execute cleanup for channel %s: %v", channel.Name, err)
 					if stdErrors.Is(err, errPartialDelete) {
 						b.discardCurrentCleanupTask(taskKey, task)
@@ -414,28 +428,29 @@ func (b *Bot) retireTerminalTimerCleanupTask(guildID, channelID, taskKey string,
 }
 
 func (b *Bot) retirePersistedTimerCleanupConfig(guildID, channelID string, expectedInterval int) (bool, error) {
-	config, err := b.getChannelConfig(guildID, channelID)
+	retired, err := b.removeChannelConfigIfMatches(guildID, channelID, CleanupModeTimer, expectedInterval, nil)
 	if err != nil {
-		return false, fmt.Errorf("failed to load timer config before retirement: %w", err)
-	}
-	if config == nil || !config.Enabled {
-		return false, nil
-	}
-
-	normalizedMode, err := normalizePersistedCleanupConfig(config.Option, config.Interval)
-	if err != nil {
-		logger.Warn("Stopping timer cleanup for channel %s due to invalid persisted config during terminal retirement: %v", channelID, err)
-		return false, nil
-	}
-	if normalizedMode != CleanupModeTimer || config.Interval != expectedInterval {
-		return false, nil
-	}
-
-	if err := b.removeChannelConfig(guildID, channelID); err != nil {
 		return false, fmt.Errorf("failed to retire timer cleanup config: %w", err)
 	}
 
-	return true, nil
+	return retired, nil
+}
+
+func (b *Bot) retireTerminalInactiveCleanupTask(guildID, channelID, taskKey string, task *CleanupTask) (bool, error) {
+	if !b.isCleanupTaskCurrent(taskKey, task) {
+		return false, nil
+	}
+
+	return b.retirePersistedInactiveCleanupConfig(guildID, channelID, task.Interval, task.armedAt)
+}
+
+func (b *Bot) retirePersistedInactiveCleanupConfig(guildID, channelID string, expectedInterval int, expectedLastActivity *time.Time) (bool, error) {
+	retired, err := b.removeChannelConfigIfMatches(guildID, channelID, CleanupModeInactive, expectedInterval, expectedLastActivity)
+	if err != nil {
+		return false, fmt.Errorf("failed to retire inactive cleanup config: %w", err)
+	}
+
+	return retired, nil
 }
 
 func (b *Bot) cancelCleanupTaskRuntime(guildID, channelID string) {
@@ -493,7 +508,7 @@ func (b *Bot) executeInactiveCleanup(ctx context.Context, channel *discordgo.Cha
 
 	deleted, err := runCutoffPurge(
 		func(beforeID string) ([]*discordgo.Message, error) {
-			return b.session.ChannelMessages(channel.ID, MessageFetchBatchSize, beforeID, "", "")
+			return b.fetchChannelMessagesPage(channel.ID, beforeID)
 		},
 		func(messageIDs []string) int {
 			return b.deleteMessages(channel.ID, messageIDs)

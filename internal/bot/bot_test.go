@@ -665,21 +665,24 @@ func TestLoadPersistentDataRetiresTerminalTimerLookupFailure(t *testing.T) {
 				return nil, fmt.Errorf("cache miss")
 			}
 			b.getChannelConfigFn = func(guildID, channelID string) (*models.Channel, error) {
-				if removed > 0 {
-					return nil, nil
-				}
 				return &models.Channel{GuildID: guildID, ChannelID: channelID, Enabled: true, Option: CleanupModeTimer, Interval: 600}, nil
 			}
 			b.getChannelFn = func(string) (*discordgo.Channel, error) {
 				lookupCalls++
 				return nil, test.err
 			}
-			b.removeChannelConfigFn = func(guildID, channelID string) error {
+			b.removeChannelConfigIfMatchesFn = func(guildID, channelID, expectedMode string, expectedInterval int, expectedLastActivity *time.Time) (bool, error) {
 				removed++
 				if guildID != "guild-1" || channelID != "channel-1" {
-					return fmt.Errorf("unexpected remove args: %s/%s", guildID, channelID)
+					return false, fmt.Errorf("unexpected remove args: %s/%s", guildID, channelID)
 				}
-				return nil
+				if expectedMode != CleanupModeTimer || expectedInterval != 600 {
+					return false, fmt.Errorf("unexpected retirement args: mode=%s interval=%d", expectedMode, expectedInterval)
+				}
+				if expectedLastActivity != nil {
+					return false, fmt.Errorf("expected timer retirement not to match last activity, got %v", expectedLastActivity)
+				}
+				return true, nil
 			}
 			b.cleanupWaitFn = func(context.Context, time.Duration) bool {
 				t.Fatal("terminal timer lookup failure should not schedule startup restore retries")
@@ -723,10 +726,13 @@ func TestLoadPersistentDataContinuesAfterTerminalTimerRetirementFailure(t *testi
 		return nil, fmt.Errorf("cache miss")
 	}
 	b.getChannelConfigFn = func(guildID, channelID string) (*models.Channel, error) {
-		if channelID == "channel-1" {
-			return nil, fmt.Errorf("db unavailable")
-		}
 		return &models.Channel{GuildID: guildID, ChannelID: channelID, Enabled: true, Option: CleanupModeTimer, Interval: 600}, nil
+	}
+	b.removeChannelConfigIfMatchesFn = func(guildID, channelID, expectedMode string, expectedInterval int, expectedLastActivity *time.Time) (bool, error) {
+		if channelID == "channel-1" {
+			return false, fmt.Errorf("db unavailable")
+		}
+		return true, nil
 	}
 	b.getChannelFn = func(channelID string) (*discordgo.Channel, error) {
 		if channelID == "channel-1" {
@@ -1789,25 +1795,28 @@ func TestRunTimerStartupRestoreStopsForTerminalLookupErrors(t *testing.T) {
 			b := newTestBot()
 			lookupCalls := 0
 			removed := 0
-			b.getChannelConfigFn = func(string, string) (*models.Channel, error) {
-				if removed > 0 {
-					return nil, nil
-				}
-				return &models.Channel{GuildID: "guild-1", ChannelID: "channel-1", Enabled: true, Option: CleanupModeTimer, Interval: 600}, nil
-			}
 			b.getCachedChannelFn = func(string) (*discordgo.Channel, error) {
 				return nil, fmt.Errorf("cache miss")
+			}
+			b.getChannelConfigFn = func(guildID, channelID string) (*models.Channel, error) {
+				return &models.Channel{GuildID: guildID, ChannelID: channelID, Enabled: true, Option: CleanupModeTimer, Interval: 600}, nil
 			}
 			b.getChannelFn = func(string) (*discordgo.Channel, error) {
 				lookupCalls++
 				return nil, test.err
 			}
-			b.removeChannelConfigFn = func(guildID, channelID string) error {
+			b.removeChannelConfigIfMatchesFn = func(guildID, channelID, expectedMode string, expectedInterval int, expectedLastActivity *time.Time) (bool, error) {
 				removed++
 				if guildID != "guild-1" || channelID != "channel-1" {
-					return fmt.Errorf("unexpected remove args: %s/%s", guildID, channelID)
+					return false, fmt.Errorf("unexpected remove args: %s/%s", guildID, channelID)
 				}
-				return nil
+				if expectedMode != CleanupModeTimer || expectedInterval != 600 {
+					return false, fmt.Errorf("unexpected retirement args: mode=%s interval=%d", expectedMode, expectedInterval)
+				}
+				if expectedLastActivity != nil {
+					return false, fmt.Errorf("expected timer retirement not to match last activity, got %v", expectedLastActivity)
+				}
+				return true, nil
 			}
 			b.cleanupWaitFn = func(context.Context, time.Duration) bool {
 				t.Fatal("terminal lookup errors should not back off and retry")

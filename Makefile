@@ -23,7 +23,6 @@ run: build
 clean:
 	@echo "Cleaning..."
 	@rm -f $(BINARY_NAME)
-	@rm -rf data/*.db data/*.db-shm data/*.db-wal
 	@echo "Clean complete"
 
 # 테스트

@@ -50,6 +50,7 @@ type Bot struct {
 	updateInactiveLastActivityIfCurrentFn func(guildID, channelID string, lastActivity *time.Time) (*models.InactiveRearmDecision, error)
 	replaceChannelConfigFn                func(config *models.ChannelConfig, now time.Time) error
 	removeChannelConfigFn                 func(guildID, channelID string) error
+	removeChannelConfigIfMatchesFn        func(guildID, channelID, expectedMode string, expectedInterval int, expectedLastActivity *time.Time) (bool, error)
 	fetchChannelMessagesPageFn            func(channelID, beforeID string) ([]*discordgo.Message, error)
 	deleteChannelMessagesFn               func(channelID string, messageIDs []string) int
 	deleteSingleMessageFn                 func(channelID, messageID string) error
@@ -461,6 +462,14 @@ func (b *Bot) removeChannelConfig(guildID, channelID string) error {
 	}
 
 	return b.db.RemoveChannelConfig(guildID, channelID)
+}
+
+func (b *Bot) removeChannelConfigIfMatches(guildID, channelID, expectedMode string, expectedInterval int, expectedLastActivity *time.Time) (bool, error) {
+	if b.removeChannelConfigIfMatchesFn != nil {
+		return b.removeChannelConfigIfMatchesFn(guildID, channelID, expectedMode, expectedInterval, expectedLastActivity)
+	}
+
+	return b.db.RemoveChannelConfigIfMatches(guildID, channelID, expectedMode, expectedInterval, expectedLastActivity)
 }
 
 func (b *Bot) fetchChannelMessagesPage(channelID, beforeID string) ([]*discordgo.Message, error) {

@@ -267,6 +267,49 @@ func normalizeLastActivityTimestamp(ts time.Time) time.Time {
 	return ts.UTC().Truncate(time.Microsecond)
 }
 
+// RemoveChannelConfigIfMatches deletes a stored config only if the current row still matches the expected cleanup state.
+func (d *Database) RemoveChannelConfigIfMatches(guildID, channelID, expectedMode string, expectedInterval int, expectedLastActivity *time.Time) (bool, error) {
+	normalizedMode := strings.TrimSpace(strings.ToLower(expectedMode))
+	optionPredicate := ""
+	switch normalizedMode {
+	case "inactive":
+		optionPredicate = "LOWER(TRIM(option)) IN ('inactive', 'periodic')"
+	case "timer":
+		optionPredicate = "LOWER(TRIM(option)) = 'timer'"
+	default:
+		return false, fmt.Errorf("unsupported channel config option: %q", expectedMode)
+	}
+
+	query := fmt.Sprintf(`
+		DELETE FROM channels
+		WHERE guild_id = $1
+		  AND channel_id = $2
+		  AND enabled = true
+		  AND interval = $3
+		  AND %s
+	`, optionPredicate)
+	args := []any{guildID, channelID, expectedInterval}
+
+	if expectedLastActivity != nil {
+		normalized := normalizeLastActivityTimestamp(*expectedLastActivity)
+		expectedLastActivity = &normalized
+		query += " AND last_activity IS NOT DISTINCT FROM $4"
+		args = append(args, expectedLastActivity)
+	}
+
+	result, err := d.db.Exec(query, args...)
+	if err != nil {
+		return false, fmt.Errorf("failed to conditionally remove channel config: %w", err)
+	}
+
+	rowsAffected, err := result.RowsAffected()
+	if err != nil {
+		return false, fmt.Errorf("failed to get rows affected: %w", err)
+	}
+
+	return rowsAffected > 0, nil
+}
+
 // RemoveChannelConfig deletes a stored cleanup configuration for a channel.
 func (d *Database) RemoveChannelConfig(guildID, channelID string) error {
 	query := `DELETE FROM channels WHERE guild_id = $1 AND channel_id = $2`

@@ -8,8 +8,6 @@ import (
 	"time"
 
 	"poolbot/internal/models"
-
-	_ "modernc.org/sqlite"
 )
 
 func TestClearLastActivityIfMatches(t *testing.T) {
@@ -487,12 +485,7 @@ func TestUpdateLastActivityIfInactiveAndEnabled(t *testing.T) {
 
 	t.Run("skips disabled row", func(t *testing.T) {
 		db := newTestDatabase(t)
-		if _, err := db.db.Exec(`
-			INSERT INTO channels (guild_id, channel_id, enabled, option, interval, last_activity)
-			VALUES (?, ?, ?, ?, ?, ?)
-		`, "guild-1", "channel-1", false, "inactive", 600, nil); err != nil {
-			t.Fatalf("failed to insert disabled channel: %v", err)
-		}
+		insertPostgresChannel(t, db.db, false, "inactive", 600, nil)
 		now := time.Date(2026, time.March, 11, 18, 0, 0, 0, time.UTC)
 
 		decision, err := db.UpdateLastActivityIfInactiveAndEnabled("guild-1", "channel-1", &now)
@@ -541,6 +534,102 @@ func TestRemoveChannelConfig(t *testing.T) {
 	})
 }
 
+func TestRemoveChannelConfigIfMatches(t *testing.T) {
+	t.Run("removes matching inactive row", func(t *testing.T) {
+		db := newTestDatabase(t)
+		armedAt := time.Date(2026, time.March, 11, 16, 0, 0, 123456000, time.UTC)
+		insertChannel(t, db.db, "inactive", 600, &armedAt)
+
+		removed, err := db.RemoveChannelConfigIfMatches("guild-1", "channel-1", "inactive", 600, &armedAt)
+		if err != nil {
+			t.Fatalf("RemoveChannelConfigIfMatches returned error: %v", err)
+		}
+		if !removed {
+			t.Fatal("expected matching inactive row to be removed")
+		}
+
+		assertChannelRow(t, db.db, nil)
+	})
+
+	t.Run("removes matching legacy periodic row", func(t *testing.T) {
+		db := newTestDatabase(t)
+		armedAt := time.Date(2026, time.March, 11, 16, 5, 0, 0, time.UTC)
+		insertChannel(t, db.db, "periodic", 600, &armedAt)
+
+		removed, err := db.RemoveChannelConfigIfMatches("guild-1", "channel-1", "inactive", 600, &armedAt)
+		if err != nil {
+			t.Fatalf("RemoveChannelConfigIfMatches returned error: %v", err)
+		}
+		if !removed {
+			t.Fatal("expected matching legacy periodic row to be removed")
+		}
+
+		assertChannelRow(t, db.db, nil)
+	})
+
+	t.Run("removes matching timer row without last activity snapshot", func(t *testing.T) {
+		db := newTestDatabase(t)
+		insertChannel(t, db.db, "timer", 900, nil)
+
+		removed, err := db.RemoveChannelConfigIfMatches("guild-1", "channel-1", "timer", 900, nil)
+		if err != nil {
+			t.Fatalf("RemoveChannelConfigIfMatches returned error: %v", err)
+		}
+		if !removed {
+			t.Fatal("expected matching timer row to be removed")
+		}
+
+		assertChannelRow(t, db.db, nil)
+	})
+
+	t.Run("skips changed inactive snapshot", func(t *testing.T) {
+		db := newTestDatabase(t)
+		stored := time.Date(2026, time.March, 11, 16, 10, 0, 123456000, time.UTC)
+		updated := stored.Add(time.Minute)
+		insertChannel(t, db.db, "inactive", 600, &updated)
+
+		removed, err := db.RemoveChannelConfigIfMatches("guild-1", "channel-1", "inactive", 600, &stored)
+		if err != nil {
+			t.Fatalf("RemoveChannelConfigIfMatches returned error: %v", err)
+		}
+		if removed {
+			t.Fatal("expected changed inactive snapshot not to be removed")
+		}
+
+		assertChannelRow(t, db.db, &channelRow{Enabled: true, Option: "inactive", Interval: 600, LastActivity: &updated})
+	})
+
+	t.Run("skips changed timer interval", func(t *testing.T) {
+		db := newTestDatabase(t)
+		insertChannel(t, db.db, "timer", 600, nil)
+
+		removed, err := db.RemoveChannelConfigIfMatches("guild-1", "channel-1", "timer", 300, nil)
+		if err != nil {
+			t.Fatalf("RemoveChannelConfigIfMatches returned error: %v", err)
+		}
+		if removed {
+			t.Fatal("expected changed timer interval not to be removed")
+		}
+
+		assertChannelRow(t, db.db, &channelRow{Enabled: true, Option: "timer", Interval: 600, LastActivity: nil})
+	})
+
+	t.Run("skips disabled row", func(t *testing.T) {
+		db := newTestDatabase(t)
+		insertPostgresChannel(t, db.db, false, "inactive", 600, nil)
+
+		removed, err := db.RemoveChannelConfigIfMatches("guild-1", "channel-1", "inactive", 600, nil)
+		if err != nil {
+			t.Fatalf("RemoveChannelConfigIfMatches returned error: %v", err)
+		}
+		if removed {
+			t.Fatal("expected disabled row not to be removed")
+		}
+
+		assertChannelRow(t, db.db, &channelRow{Enabled: false, Option: "inactive", Interval: 600, LastActivity: nil})
+	})
+}
+
 type channelRow struct {
 	Enabled      bool
 	Option       string
@@ -551,43 +640,26 @@ type channelRow struct {
 func newTestDatabase(t *testing.T) *Database {
 	t.Helper()
 
-	db, err := sql.Open("sqlite", ":memory:")
+	tc := newPostgresTestContainer(t)
+	db, err := New(tc.dsn)
 	if err != nil {
-		t.Fatalf("failed to open sqlite database: %v", err)
+		t.Fatalf("failed to open postgres test database: %v", err)
 	}
 	t.Cleanup(func() {
 		_ = db.Close()
 	})
 
-	if _, err := db.Exec(`
-		CREATE TABLE channels (
-			id INTEGER PRIMARY KEY AUTOINCREMENT,
-			guild_id TEXT NOT NULL,
-			channel_id TEXT NOT NULL,
-			enabled BOOLEAN NOT NULL,
-			option TEXT NOT NULL,
-			interval INTEGER NOT NULL,
-			last_activity TIMESTAMP NULL,
-			created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-			updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-			UNIQUE (guild_id, channel_id)
-		)
-	`); err != nil {
-		t.Fatalf("failed to create channels table: %v", err)
+	if err := db.Migrate(); err != nil {
+		t.Fatalf("failed to migrate postgres test database: %v", err)
 	}
 
-	return &Database{db: db}
+	return db
 }
 
 func insertChannel(t *testing.T, db *sql.DB, option string, interval int, lastActivity *time.Time) {
 	t.Helper()
 
-	if _, err := db.Exec(`
-		INSERT INTO channels (guild_id, channel_id, enabled, option, interval, last_activity)
-		VALUES (?, ?, ?, ?, ?, ?)
-	`, "guild-1", "channel-1", true, option, interval, lastActivity); err != nil {
-		t.Fatalf("failed to insert channel: %v", err)
-	}
+	insertPostgresChannel(t, db, true, option, interval, lastActivity)
 }
 
 func assertChannelRow(t *testing.T, db *sql.DB, expected *channelRow) {
@@ -603,7 +675,7 @@ func assertChannelRow(t *testing.T, db *sql.DB, expected *channelRow) {
 	err := db.QueryRow(`
 		SELECT enabled, option, interval, last_activity
 		FROM channels
-		WHERE guild_id = ? AND channel_id = ?
+		WHERE guild_id = $1 AND channel_id = $2
 	`, "guild-1", "channel-1").Scan(&enabled, &option, &interval, &lastActivity)
 	if expected == nil {
 		if err == sql.ErrNoRows {
@@ -646,7 +718,7 @@ func assertLastActivity(t *testing.T, db *sql.DB, expected *time.Time) {
 	t.Helper()
 
 	var lastActivity sql.NullTime
-	if err := db.QueryRow(`SELECT last_activity FROM channels WHERE guild_id = ? AND channel_id = ?`, "guild-1", "channel-1").Scan(&lastActivity); err != nil {
+	if err := db.QueryRow(`SELECT last_activity FROM channels WHERE guild_id = $1 AND channel_id = $2`, "guild-1", "channel-1").Scan(&lastActivity); err != nil {
 		t.Fatalf("failed to query last_activity: %v", err)
 	}
 

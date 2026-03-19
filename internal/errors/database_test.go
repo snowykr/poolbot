@@ -8,7 +8,7 @@ import (
 func TestDatabaseError(t *testing.T) {
 	t.Run("NewDatabaseConnectionError", func(t *testing.T) {
 		cause := errors.New("connection refused")
-		err := NewDatabaseConnectionError(cause, "/data/poolbot.db")
+		err := NewDatabaseConnectionError(cause, "postgres://poolbot@localhost:5432/poolbot")
 
 		if err.Code != ErrDatabaseConnection {
 			t.Errorf("Expected code %s, got %s", ErrDatabaseConnection, err.Code)
@@ -19,7 +19,7 @@ func TestDatabaseError(t *testing.T) {
 		if err.Unwrap() != cause {
 			t.Errorf("Expected cause %v, got %v", cause, err.Unwrap())
 		}
-		if err.Context["db_path"] != "/data/poolbot.db" {
+		if err.Context["db_path"] != "postgres://poolbot@localhost:5432/poolbot" {
 			t.Errorf("Expected db_path context, got %v", err.Context["db_path"])
 		}
 	})
