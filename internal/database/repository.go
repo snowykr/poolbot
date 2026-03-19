@@ -214,6 +214,8 @@ func (d *Database) UpdateLastActivityIfInactiveAndEnabled(guildID, channelID str
 	}
 
 	var decision models.InactiveRearmDecision
+	// This follow-up read intentionally stays in the same PostgreSQL transaction.
+	// Once the update above affects the row, same-row writers stay blocked until this transaction ends.
 	err = tx.QueryRow(
 		`SELECT option, interval FROM channels WHERE guild_id = $1 AND channel_id = $2`,
 		guildID,
