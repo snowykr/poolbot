@@ -1004,7 +1004,7 @@ func TestTimerWorkerRetriesWithBackoff(t *testing.T) {
 	}
 
 	gotDelays := []time.Duration{<-delays, <-delays, <-delays}
-	expected := []time.Duration{0, time.Minute, 2 * time.Minute}
+	expected := []time.Duration{0, timerRetryBaseDelay, 2 * timerRetryBaseDelay}
 	for i, want := range expected {
 		if gotDelays[i] != want {
 			t.Fatalf("expected delay %v at index %d, got %v", want, i, gotDelays[i])
@@ -1021,6 +1021,87 @@ func TestTimerWorkerRetriesWithBackoff(t *testing.T) {
 	case <-stopped:
 	case <-time.After(time.Second):
 		t.Fatal("expected timer worker to stop after cancelling retry loop")
+	}
+}
+
+func TestComputeTimerRetryDelay(t *testing.T) {
+	tests := []struct {
+		name     string
+		failures int
+		want     time.Duration
+	}{
+		{name: "base delay for zero failures", failures: 0, want: timerRetryBaseDelay},
+		{name: "first retry doubles once", failures: 1, want: 2 * timerRetryBaseDelay},
+		{name: "caps at max retry delay", failures: 4, want: maxTimerRetryDelay},
+		{name: "stays capped after max", failures: 10, want: maxTimerRetryDelay},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			if got := computeTimerRetryDelay(test.failures); got != test.want {
+				t.Fatalf("expected delay %v for failures=%d, got %v", test.want, test.failures, got)
+			}
+		})
+	}
+}
+
+func TestTimerWorkerResetsRetryDelayAfterSuccessfulSweep(t *testing.T) {
+	b := newTestBot()
+	channel := &discordgo.Channel{ID: "channel-1", GuildID: "guild-1", Name: "timer-room"}
+	delays := make(chan time.Duration, 4)
+	readyToCancel := make(chan struct{})
+	stopped := make(chan struct{})
+	waitCalls := 0
+	fetchCalls := 0
+
+	b.getChannelConfigFn = func(guildID, channelID string) (*models.Channel, error) {
+		return &models.Channel{GuildID: guildID, ChannelID: channelID, Enabled: true, Option: CleanupModeTimer, Interval: 600}, nil
+	}
+	b.cleanupWaitFn = func(ctx context.Context, delay time.Duration) bool {
+		waitCalls++
+		delays <- delay
+		if waitCalls == 4 {
+			close(readyToCancel)
+			<-ctx.Done()
+			close(stopped)
+			return false
+		}
+		return true
+	}
+	b.fetchChannelMessagesPageFn = func(channelID, beforeID string) ([]*discordgo.Message, error) {
+		fetchCalls++
+		switch fetchCalls {
+		case 1, 3:
+			return nil, fmt.Errorf("transient fetch failure %d", fetchCalls)
+		default:
+			return nil, nil
+		}
+	}
+
+	if err := b.startTimerCleanupTask(channel, 600, 0); err != nil {
+		t.Fatalf("startTimerCleanupTask returned error: %v", err)
+	}
+
+	select {
+	case <-readyToCancel:
+	case <-time.After(time.Second):
+		t.Fatal("expected timer worker to reach reset-after-success retry state")
+	}
+
+	gotDelays := []time.Duration{<-delays, <-delays, <-delays, <-delays}
+	expected := []time.Duration{0, timerRetryBaseDelay, time.Minute, timerRetryBaseDelay}
+	for i, want := range expected {
+		if gotDelays[i] != want {
+			t.Fatalf("expected delay %v at index %d, got %v", want, i, gotDelays[i])
+		}
+	}
+
+	b.cancelCleanupTaskRuntime(channel.GuildID, channel.ID)
+
+	select {
+	case <-stopped:
+	case <-time.After(time.Second):
+		t.Fatal("expected timer worker to stop after cancellation")
 	}
 }
 
@@ -1180,7 +1261,7 @@ func TestTimerWorkerKeepsRetryingMissingAccessFetchErrors(t *testing.T) {
 	}
 
 	gotDelays := []time.Duration{<-delays, <-delays}
-	expected := []time.Duration{0, time.Minute}
+	expected := []time.Duration{0, timerRetryBaseDelay}
 	for i, want := range expected {
 		if gotDelays[i] != want {
 			t.Fatalf("expected delay %v at index %d, got %v", want, i, gotDelays[i])

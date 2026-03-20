@@ -356,8 +356,8 @@ func (b *Bot) runTimerCleanupLoop(ctx context.Context, channel *discordgo.Channe
 				return
 			}
 
-			failures++
 			nextDelay = computeTimerRetryDelay(failures)
+			failures++
 			logger.Warn("Timer cleanup sweep failed for channel %s, retrying in %v: %v", channel.Name, nextDelay, err)
 			continue
 		}

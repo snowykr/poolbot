@@ -3,12 +3,64 @@ package database
 import (
 	"database/sql"
 	"fmt"
+	"os"
+	"os/exec"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"poolbot/internal/models"
 )
+
+var (
+	repositoryHarnessOnce    sync.Once
+	repositoryHarness        *repositoryTestHarness
+	repositoryHarnessErr     error
+	repositoryHarnessCleanup func()
+)
+
+type repositoryTestHarness struct {
+	dsn string
+}
+
+func TestMain(m *testing.M) {
+	code := m.Run()
+	if repositoryHarnessCleanup != nil {
+		repositoryHarnessCleanup()
+	}
+	os.Exit(code)
+}
+
+func TestRepositoryHarnessResetPreservesMigrations(t *testing.T) {
+	db := newTestDatabase(t)
+	insertChannel(t, db.db, "inactive", 600, nil)
+	assertChannelRow(t, db.db, &channelRow{Enabled: true, Option: "inactive", Interval: 600, LastActivity: nil})
+
+	versionsBefore := countAppliedMigrations(t, db.db)
+	if versionsBefore == 0 {
+		t.Fatal("expected shared repository harness to have applied migrations")
+	}
+
+	resetRepositoryTestDatabase(t, db.db)
+
+	assertChannelRow(t, db.db, nil)
+	if versionsAfter := countAppliedMigrations(t, db.db); versionsAfter != versionsBefore {
+		t.Fatalf("expected reset to preserve applied migrations count %d, got %d", versionsBefore, versionsAfter)
+	}
+}
+
+func TestRepositoryHarnessSharesLifecycle(t *testing.T) {
+	first := repositoryTestHarnessFor(t)
+	second := repositoryTestHarnessFor(t)
+
+	if first != second {
+		t.Fatal("expected repository harness to reuse one shared lifecycle owner")
+	}
+	if first.dsn != second.dsn {
+		t.Fatalf("expected shared repository harness DSN %q, got %q", first.dsn, second.dsn)
+	}
+}
 
 func TestClearLastActivityIfMatches(t *testing.T) {
 	t.Run("matching timestamp clears value", func(t *testing.T) {
@@ -640,8 +692,8 @@ type channelRow struct {
 func newTestDatabase(t *testing.T) *Database {
 	t.Helper()
 
-	tc := newPostgresTestContainer(t)
-	db, err := New(tc.dsn)
+	harness := repositoryTestHarnessFor(t)
+	db, err := New(harness.dsn)
 	if err != nil {
 		t.Fatalf("failed to open postgres test database: %v", err)
 	}
@@ -649,11 +701,104 @@ func newTestDatabase(t *testing.T) *Database {
 		_ = db.Close()
 	})
 
-	if err := db.Migrate(); err != nil {
-		t.Fatalf("failed to migrate postgres test database: %v", err)
-	}
+	resetRepositoryTestDatabase(t, db.db)
 
 	return db
+}
+
+func repositoryTestHarnessFor(t *testing.T) *repositoryTestHarness {
+	t.Helper()
+	requireDockerPostgres(t)
+
+	repositoryHarnessOnce.Do(func() {
+		tc, cleanup := newSharedRepositoryTestContainer(t)
+		repositoryHarnessCleanup = cleanup
+
+		db, err := New(tc.dsn)
+		if err != nil {
+			repositoryHarnessErr = fmt.Errorf("failed to open shared repository test database: %w", err)
+			return
+		}
+		defer func() {
+			_ = db.Close()
+		}()
+
+		if err := db.Migrate(); err != nil {
+			repositoryHarnessErr = fmt.Errorf("failed to migrate shared repository test database: %w", err)
+			return
+		}
+
+		repositoryHarness = &repositoryTestHarness{dsn: tc.dsn}
+	})
+
+	if repositoryHarnessErr != nil {
+		t.Fatal(repositoryHarnessErr)
+	}
+	if repositoryHarness == nil {
+		t.Fatal("expected shared repository test harness to be initialized")
+	}
+
+	return repositoryHarness
+}
+
+func newSharedRepositoryTestContainer(t *testing.T) (postgresTestContainer, func()) {
+	t.Helper()
+
+	name := fmt.Sprintf("poolbot-db-test-shared-%d", time.Now().UnixNano())
+	password := randomTestPassword(t)
+	runDockerCommand(t, "run", "-d", "--rm", "--name", name, "-e", "POSTGRES_DB=poolbot_test", "-e", "POSTGRES_USER=poolbot", "-e", "POSTGRES_PASSWORD="+password, "-p", "127.0.0.1::5432", "postgres:16-alpine")
+
+	hostPort := strings.TrimSpace(runDockerCommand(t, "inspect", "-f", `{{(index (index .NetworkSettings.Ports "5432/tcp") 0).HostPort}}`, name))
+	if hostPort == "" {
+		t.Fatal("failed to resolve mapped postgres port for shared repository test container")
+	}
+
+	tc := postgresTestContainer{
+		dsn: fmt.Sprintf("postgres://poolbot:%s@127.0.0.1:%s/poolbot_test?sslmode=disable", password, hostPort),
+	}
+
+	deadline := time.Now().Add(60 * time.Second)
+	var lastErr error
+	for time.Now().Before(deadline) {
+		db, err := sql.Open("pgx", tc.dsn)
+		if err == nil {
+			lastErr = db.Ping()
+			_ = db.Close()
+			if lastErr == nil {
+				cleanup := func() {
+					cmd := exec.Command("docker", "rm", "-f", name)
+					_, _ = cmd.CombinedOutput()
+				}
+				return tc, cleanup
+			}
+		} else {
+			lastErr = err
+		}
+
+		time.Sleep(500 * time.Millisecond)
+	}
+
+	t.Fatalf("shared repository test container did not become ready: %v", lastErr)
+	return postgresTestContainer{}, nil
+}
+
+func resetRepositoryTestDatabase(t *testing.T, db *sql.DB) {
+	t.Helper()
+
+	if _, err := db.Exec(`TRUNCATE TABLE channels, tts_channels, tts_user_voices RESTART IDENTITY CASCADE`); err != nil {
+		t.Fatalf("failed to reset shared repository test database: %v", err)
+	}
+}
+
+func countAppliedMigrations(t *testing.T, db *sql.DB) int {
+	t.Helper()
+
+	var count int
+	if err := db.QueryRow(`SELECT COUNT(*) FROM schema_migrations`).Scan(&count); err != nil {
+		t.Fatalf("failed to query applied migrations count: %v", err)
+	}
+
+	return count
 }
 
 func insertChannel(t *testing.T, db *sql.DB, option string, interval int, lastActivity *time.Time) {
