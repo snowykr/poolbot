@@ -679,11 +679,20 @@ func TestLoadPersistentDataPreservesReservedTimerStaggerForDeferredRestore(t *te
 		t.Fatal("expected deferred restore startup delay")
 	}
 
-	b.cleanupTasksMux.RLock()
-	_, exists := b.cleanupTasks[fmt.Sprintf("%s:%s", restoredChannel.GuildID, restoredChannel.ID)]
-	b.cleanupTasksMux.RUnlock()
-	if exists {
-		t.Fatal("expected deferred restore task to stop after cleanupWaitFn returned false")
+	taskKey := fmt.Sprintf("%s:%s", restoredChannel.GuildID, restoredChannel.ID)
+	deadline := time.After(time.Second)
+	for {
+		b.cleanupTasksMux.RLock()
+		_, exists := b.cleanupTasks[taskKey]
+		b.cleanupTasksMux.RUnlock()
+		if !exists {
+			break
+		}
+		select {
+		case <-deadline:
+			t.Fatal("expected deferred restore task to stop after cleanupWaitFn returned false")
+		case <-time.After(10 * time.Millisecond):
+		}
 	}
 }
 
