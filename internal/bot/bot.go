@@ -65,6 +65,7 @@ type Bot struct {
 	executeImmediateCleanupFn             func(channel *discordgo.Channel, duration *time.Duration) (int, error)
 	sessionOpenFn                         func() error
 	sessionCloseFn                        func() error
+	afterConditionalCleanupTaskSetFn      func(taskKey string, task *CleanupTask)
 }
 
 // CleanupTask represents a scheduled cleanup task for a Discord channel.
@@ -191,6 +192,11 @@ func (b *Bot) loadPersistentData() error {
 		normalizedMode, err := normalizePersistedCleanupConfig(ch.Option, ch.Interval)
 		if err != nil {
 			logger.Warn("Skipping invalid cleanup config for channel ID %s: %v", ch.ChannelID, err)
+			continue
+		}
+
+		if normalizedMode == CleanupModeInactive && ch.LastActivity == nil {
+			logger.Debug("Skipping suspended inactive cleanup runtime restore for channel ID %s", ch.ChannelID)
 			continue
 		}
 
@@ -596,6 +602,10 @@ func (b *Bot) backgroundContext() context.Context {
 }
 
 func (b *Bot) currentInactiveStartupRestoreConfig(guildID, channelID string, snapshotInterval int, snapshotLastActivity *time.Time) (*models.Channel, bool, error) {
+	if snapshotLastActivity == nil {
+		return nil, false, nil
+	}
+
 	config, err := b.getChannelConfig(guildID, channelID)
 	if err != nil {
 		return nil, false, fmt.Errorf("failed to get channel config during inactive startup restore: %w", err)
@@ -612,6 +622,9 @@ func (b *Bot) currentInactiveStartupRestoreConfig(guildID, channelID string, sna
 	if normalizedMode != CleanupModeInactive || config.Interval != snapshotInterval {
 		return nil, false, nil
 	}
+	if config.LastActivity == nil {
+		return nil, false, nil
+	}
 	if !timestampsEqual(config.LastActivity, snapshotLastActivity) {
 		return nil, false, nil
 	}
@@ -620,6 +633,10 @@ func (b *Bot) currentInactiveStartupRestoreConfig(guildID, channelID string, sna
 }
 
 func (b *Bot) restoreInactiveStartupRuntime(parent context.Context, channel *discordgo.Channel, snapshotInterval int, snapshotLastActivity *time.Time) (bool, error) {
+	if snapshotLastActivity == nil {
+		return false, nil
+	}
+
 	config, matches, err := b.currentInactiveStartupRestoreConfig(channel.GuildID, channel.ID, snapshotInterval, snapshotLastActivity)
 	if err != nil {
 		return false, err
@@ -636,6 +653,10 @@ func (b *Bot) launchInactiveStartupRestore(guildID, channelID string, interval i
 }
 
 func (b *Bot) runInactiveStartupRestore(ctx context.Context, guildID, channelID string, snapshotInterval int, snapshotLastActivity *time.Time) {
+	if snapshotLastActivity == nil {
+		return
+	}
+
 	failures := 0
 	taskKey := fmt.Sprintf("%s:%s", guildID, channelID)
 
