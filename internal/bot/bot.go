@@ -151,9 +151,7 @@ func (b *Bot) Stop() {
 
 	// Cancel all tasks outside the lock
 	for _, task := range tasks {
-		if task.cancel != nil {
-			task.cancel()
-		}
+		cancelObservedCleanupTask(task)
 	}
 
 	if b.sessionCloseFn != nil {
@@ -208,7 +206,7 @@ func (b *Bot) loadPersistentData() error {
 		if err != nil {
 			if normalizedMode == CleanupModeTimer {
 				if isTerminalChannelLookupError(err) {
-					retired, retireErr := b.retirePersistedTimerCleanupConfig(ch.GuildID, ch.ChannelID, ch.Interval)
+					retired, retireErr := b.retirePersistedTimerCleanupConfigWithGeneration(ch.GuildID, ch.ChannelID, ch.Interval, ch.ConfigGeneration)
 					if retireErr != nil {
 						logger.Warn("Failed to retire timer cleanup config for permanently unavailable channel %s during startup: %v", ch.ChannelID, retireErr)
 						continue
@@ -267,7 +265,7 @@ func (b *Bot) loadPersistentData() error {
 			firstSweepDelay = computeTimerStartupStagger(timerChannelIndex)
 		}
 
-		if err := b.startCleanupWorkerForMode(normalizedMode, channel, ch.Interval, ch.LastActivity, firstSweepDelay); err != nil {
+		if err := b.startCleanupWorkerForMode(normalizedMode, channel, ch.Interval, ch.LastActivity, firstSweepDelay, ch.ConfigGeneration); err != nil {
 			logger.Error("Failed to start cleanup task for channel %s: %v", channel.Name, err)
 			continue
 		}
@@ -416,12 +414,12 @@ func isTerminalChannelLookupError(err error) bool {
 	}
 }
 
-func (b *Bot) startCleanupWorkerForMode(mode string, channel *discordgo.Channel, interval int, lastActivity *time.Time, firstSweepDelay time.Duration) error {
+func (b *Bot) startCleanupWorkerForMode(mode string, channel *discordgo.Channel, interval int, lastActivity *time.Time, firstSweepDelay time.Duration, generationHint int64) error {
 	switch mode {
 	case CleanupModeInactive:
 		return b.dispatchInactiveCleanupWorker(channel, interval, lastActivity)
 	case CleanupModeTimer:
-		return b.dispatchTimerCleanupWorker(channel, interval, firstSweepDelay)
+		return b.dispatchTimerCleanupWorkerWithGeneration(channel, interval, firstSweepDelay, generationHint)
 	default:
 		return fmt.Errorf("unknown cleanup mode: %q", mode)
 	}
@@ -451,20 +449,20 @@ func (b *Bot) dispatchInactiveCleanupRuntimeForCommand(channel *discordgo.Channe
 	return b.startInactiveCleanupRuntimeWithObservedOwner(channel, interval, lastActivity, observedOwner)
 }
 
-func (b *Bot) dispatchTimerCleanupWorker(channel *discordgo.Channel, interval int, firstSweepDelay time.Duration) error {
+func (b *Bot) dispatchTimerCleanupWorkerWithGeneration(channel *discordgo.Channel, interval int, firstSweepDelay time.Duration, generationHint int64) error {
 	if b.startTimerCleanupWorkerFn != nil {
 		return b.startTimerCleanupWorkerFn(channel, interval, firstSweepDelay)
 	}
 
-	return b.startTimerCleanupTask(channel, interval, firstSweepDelay)
+	return b.startTimerCleanupTaskWithGenerationHint(channel, interval, firstSweepDelay, nil, generationHint)
 }
 
-func (b *Bot) dispatchTimerCleanupWorkerForCommand(channel *discordgo.Channel, interval int, firstSweepDelay time.Duration, observedOwner *CleanupTask) error {
+func (b *Bot) dispatchTimerCleanupWorkerForCommand(channel *discordgo.Channel, interval int, firstSweepDelay time.Duration, observedOwner *CleanupTask, generationHint int64) error {
 	if observedOwner == nil {
-		return b.dispatchTimerCleanupWorker(channel, interval, firstSweepDelay)
+		return b.dispatchTimerCleanupWorkerWithGeneration(channel, interval, firstSweepDelay, generationHint)
 	}
 
-	return b.startTimerCleanupTaskWithObservedOwner(channel, interval, firstSweepDelay, observedOwner)
+	return b.startTimerCleanupTaskWithGenerationHint(channel, interval, firstSweepDelay, observedOwner, generationHint)
 }
 
 func (b *Bot) refreshInactiveLastActivity(guildID, channelID string, lastActivity *time.Time) error {
@@ -826,7 +824,7 @@ func (b *Bot) runTimerStartupRestore(ctx context.Context, guildID, channelID str
 		channel, err := b.lookupCleanupChannel(channelID)
 		if err != nil {
 			if isTerminalChannelLookupError(err) {
-				retired, retireErr := b.retirePersistedTimerCleanupConfig(guildID, channelID, config.Interval)
+				retired, retireErr := b.retirePersistedTimerCleanupConfigWithGeneration(guildID, channelID, config.Interval, config.ConfigGeneration)
 				if retireErr != nil {
 					delay := computeTimerRetryDelay(failures)
 					failures++
@@ -856,7 +854,7 @@ func (b *Bot) runTimerStartupRestore(ctx context.Context, guildID, channelID str
 			return
 		}
 
-		if b.restoreTimerCleanupRuntimeIfMissing(ctx, channel, config.Interval, firstSweepDelay) {
+		if b.restoreTimerCleanupRuntimeIfMissing(ctx, channel, config.Interval, firstSweepDelay, config.ConfigGeneration) {
 			logger.Info("Restored missing timer cleanup task for channel %s", channel.Name)
 		}
 		return
@@ -929,7 +927,7 @@ func (b *Bot) updateLastActivity(guildID, channelID string, lastActivity *time.T
 			return nil
 		}
 		if currentTask != observedTask {
-			if !shouldReplaceInactiveTask(currentTask, lastActivity) {
+			if !shouldReplaceInactiveTask(currentTask, decision.Interval, lastActivity) {
 				b.cleanupTasksMux.Unlock()
 				logger.Debug("Skipping inactive cleanup restart for channel %s because runtime task changed during lookup", channelID)
 				return nil
@@ -959,7 +957,10 @@ func (b *Bot) updateLastActivity(guildID, channelID string, lastActivity *time.T
 	return nil
 }
 
-func shouldReplaceInactiveTask(currentTask *CleanupTask, lastActivity *time.Time) bool {
+func shouldReplaceInactiveTask(currentTask *CleanupTask, expectedInterval int, lastActivity *time.Time) bool {
+	if currentTask.Interval != expectedInterval {
+		return false
+	}
 	if timestampsEqual(currentTask.armedAt, lastActivity) {
 		return false
 	}

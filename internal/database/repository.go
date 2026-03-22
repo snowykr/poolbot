@@ -12,7 +12,7 @@ import (
 // GetChannelConfig returns the stored cleanup configuration for a channel.
 func (d *Database) GetChannelConfig(guildID, channelID string) (*models.Channel, error) {
 	query := `
-		SELECT id, guild_id, channel_id, enabled, option, interval, last_activity, created_at, updated_at
+		SELECT id, guild_id, channel_id, enabled, option, interval, config_generation, last_activity, created_at, updated_at
 		FROM channels
 		WHERE guild_id = $1 AND channel_id = $2
 	`
@@ -27,6 +27,7 @@ func (d *Database) GetChannelConfig(guildID, channelID string) (*models.Channel,
 		&ch.Enabled,
 		&ch.Option,
 		&ch.Interval,
+		&ch.ConfigGeneration,
 		&lastActivity,
 		&ch.CreatedAt,
 		&ch.UpdatedAt,
@@ -56,25 +57,30 @@ func (d *Database) UpsertChannelConfig(config *models.ChannelConfig) error {
 			enabled = excluded.enabled,
 			option = excluded.option,
 			interval = excluded.interval,
+			config_generation = channels.config_generation + 1,
 			last_activity = CASE
 				WHEN excluded.last_activity IS NOT NULL THEN excluded.last_activity
 				ELSE channels.last_activity
 			END,
 			updated_at = CURRENT_TIMESTAMP
+		RETURNING config_generation
 	`
 
-	_, err := d.db.Exec(query,
+	var generation int64
+	err := d.db.QueryRow(query,
 		config.GuildID,
 		config.ChannelID,
 		config.Enabled,
 		config.Option,
 		config.Interval,
 		config.LastActivity,
-	)
+	).Scan(&generation)
 
 	if err != nil {
 		return fmt.Errorf("failed to upsert channel config: %w", err)
 	}
+
+	config.ConfigGeneration = int64Ptr(generation)
 
 	return nil
 }
@@ -123,20 +129,25 @@ func (d *Database) ReplaceChannelConfig(config *models.ChannelConfig, now time.T
 			enabled = excluded.enabled,
 			option = excluded.option,
 			interval = excluded.interval,
+			config_generation = channels.config_generation + 1,
 			last_activity = excluded.last_activity,
 			updated_at = CURRENT_TIMESTAMP
+		RETURNING config_generation
 	`
 
-	if _, err := d.db.Exec(query,
+	var generation int64
+	if err := d.db.QueryRow(query,
 		config.GuildID,
 		config.ChannelID,
 		true,
 		option,
 		config.Interval,
 		lastActivity,
-	); err != nil {
+	).Scan(&generation); err != nil {
 		return fmt.Errorf("failed to replace channel config: %w", err)
 	}
+
+	config.ConfigGeneration = int64Ptr(generation)
 
 	return nil
 }
@@ -267,8 +278,16 @@ func normalizeLastActivityTimestamp(ts time.Time) time.Time {
 	return ts.UTC().Truncate(time.Microsecond)
 }
 
+func int64Ptr(value int64) *int64 {
+	return &value
+}
+
 // RemoveChannelConfigIfMatches deletes a stored config only if the current row still matches the expected cleanup state.
-func (d *Database) RemoveChannelConfigIfMatches(guildID, channelID, expectedMode string, expectedInterval int, expectedLastActivity *time.Time) (bool, error) {
+func (d *Database) RemoveChannelConfigIfMatches(guildID, channelID, expectedMode string, expectedInterval int, expectedLastActivity *time.Time, expectedTimerGeneration ...int64) (bool, error) {
+	if len(expectedTimerGeneration) > 1 {
+		return false, fmt.Errorf("expected at most one timer generation, got %d", len(expectedTimerGeneration))
+	}
+
 	normalizedMode := strings.TrimSpace(strings.ToLower(expectedMode))
 	optionPredicate := ""
 	switch normalizedMode {
@@ -295,6 +314,10 @@ func (d *Database) RemoveChannelConfigIfMatches(guildID, channelID, expectedMode
 		expectedLastActivity = &normalized
 		query += " AND last_activity IS NOT DISTINCT FROM $4"
 		args = append(args, expectedLastActivity)
+	}
+	if normalizedMode == "timer" && len(expectedTimerGeneration) == 1 {
+		query += fmt.Sprintf(" AND config_generation = $%d", len(args)+1)
+		args = append(args, expectedTimerGeneration[0])
 	}
 
 	result, err := d.db.Exec(query, args...)
@@ -329,7 +352,7 @@ func (d *Database) RemoveChannelConfig(guildID, channelID string) error {
 // GetAllEnabledChannels returns every enabled channel cleanup configuration.
 func (d *Database) GetAllEnabledChannels() ([]*models.Channel, error) {
 	query := `
-		SELECT id, guild_id, channel_id, enabled, option, interval, last_activity, created_at, updated_at
+		SELECT id, guild_id, channel_id, enabled, option, interval, config_generation, last_activity, created_at, updated_at
 		FROM channels
 		WHERE enabled = true
 	`
@@ -354,6 +377,7 @@ func (d *Database) GetAllEnabledChannels() ([]*models.Channel, error) {
 			&ch.Enabled,
 			&ch.Option,
 			&ch.Interval,
+			&ch.ConfigGeneration,
 			&lastActivity,
 			&ch.CreatedAt,
 			&ch.UpdatedAt,

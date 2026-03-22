@@ -56,6 +56,7 @@ func TestMigratePeriodicToInactive(t *testing.T) {
 
 	assertMigrationApplied(t, db.DB(), 2)
 	assertMigrationApplied(t, db.DB(), 3)
+	assertMigrationApplied(t, db.DB(), 4)
 }
 
 func TestMigratePeriodicToInactiveNormalizesCaseAndWhitespace(t *testing.T) {
@@ -133,6 +134,7 @@ func TestMigrationsApplyCanonicalCleanupDefault(t *testing.T) {
 	}
 
 	assertMigrationApplied(t, db.DB(), 3)
+	assertMigrationApplied(t, db.DB(), 4)
 }
 
 type postgresTestContainer struct {
