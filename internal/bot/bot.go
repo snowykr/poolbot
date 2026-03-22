@@ -46,6 +46,8 @@ type Bot struct {
 	startInactiveCleanupWorkerFn          func(channel *discordgo.Channel, interval int, lastActivity *time.Time) error
 	startInactiveCleanupRuntimeFn         func(channel *discordgo.Channel, interval int, lastActivity *time.Time) error
 	startTimerCleanupWorkerFn             func(channel *discordgo.Channel, interval int, firstSweepDelay time.Duration) error
+	launchInactiveStartupRestoreFn        func(guildID, channelID string, interval int, lastActivity *time.Time)
+	launchTimerStartupRestoreFn           func(guildID, channelID string, firstSweepDelay time.Duration)
 	refreshInactiveLastActivityFn         func(guildID, channelID string, lastActivity *time.Time) error
 	updateInactiveLastActivityIfCurrentFn func(guildID, channelID string, lastActivity *time.Time) (*models.InactiveRearmDecision, error)
 	replaceChannelConfigFn                func(config *models.ChannelConfig, now time.Time) error
@@ -56,7 +58,9 @@ type Bot struct {
 	deleteSingleMessageFn                 func(channelID, messageID string) error
 	bulkDeleteMessagesFn                  func(channelID string, messageIDs []string) error
 	timerNowFn                            func() time.Time
+	cleanupNowFn                          func() time.Time
 	cleanupWaitFn                         func(ctx context.Context, delay time.Duration) bool
+	afterInactiveStartupDelayComputedFn   func(taskKey string, task *CleanupTask, delay time.Duration)
 	followUpWithEmbedFn                   func(s *discordgo.Session, i *discordgo.InteractionCreate, title, description string, color int)
 	interactionRespondFn                  func(s *discordgo.Session, i *discordgo.InteractionCreate, response *discordgo.InteractionResponse) error
 	createFollowupMessageFn               func(s *discordgo.Session, i *discordgo.InteractionCreate, wait bool, params *discordgo.WebhookParams) (*discordgo.Message, error)
@@ -223,7 +227,16 @@ func (b *Bot) loadPersistentData() error {
 				continue
 			}
 			if isTerminalChannelLookupError(err) {
-				logger.Warn("Channel ID %s is permanently unavailable during startup, skipping inactive runtime restore: %v", ch.ChannelID, err)
+				retired, retireErr := b.retirePersistedInactiveCleanupConfig(ch.GuildID, ch.ChannelID, ch.Interval, ch.LastActivity)
+				if retireErr != nil {
+					logger.Warn("Failed to retire inactive cleanup config for permanently unavailable channel %s during startup: %v", ch.ChannelID, retireErr)
+					continue
+				}
+				if retired {
+					logger.Warn("Channel ID %s is permanently unavailable during startup, retired inactive cleanup config: %v", ch.ChannelID, err)
+				} else {
+					logger.Warn("Channel ID %s is permanently unavailable during startup, skipping inactive runtime restore: %v", ch.ChannelID, err)
+				}
 				continue
 			}
 			logger.Warn("Channel ID %s unavailable during startup, scheduling inactive runtime restore: %v", ch.ChannelID, err)
@@ -430,12 +443,28 @@ func (b *Bot) dispatchInactiveCleanupRuntime(channel *discordgo.Channel, interva
 	return b.startInactiveCleanupRuntime(channel, interval, lastActivity)
 }
 
+func (b *Bot) dispatchInactiveCleanupRuntimeForCommand(channel *discordgo.Channel, interval int, lastActivity *time.Time, observedOwner *CleanupTask) error {
+	if observedOwner == nil {
+		return b.dispatchInactiveCleanupRuntime(channel, interval, lastActivity)
+	}
+
+	return b.startInactiveCleanupRuntimeWithObservedOwner(channel, interval, lastActivity, observedOwner)
+}
+
 func (b *Bot) dispatchTimerCleanupWorker(channel *discordgo.Channel, interval int, firstSweepDelay time.Duration) error {
 	if b.startTimerCleanupWorkerFn != nil {
 		return b.startTimerCleanupWorkerFn(channel, interval, firstSweepDelay)
 	}
 
 	return b.startTimerCleanupTask(channel, interval, firstSweepDelay)
+}
+
+func (b *Bot) dispatchTimerCleanupWorkerForCommand(channel *discordgo.Channel, interval int, firstSweepDelay time.Duration, observedOwner *CleanupTask) error {
+	if observedOwner == nil {
+		return b.dispatchTimerCleanupWorker(channel, interval, firstSweepDelay)
+	}
+
+	return b.startTimerCleanupTaskWithObservedOwner(channel, interval, firstSweepDelay, observedOwner)
 }
 
 func (b *Bot) refreshInactiveLastActivity(guildID, channelID string, lastActivity *time.Time) error {
@@ -516,6 +545,14 @@ func (b *Bot) timerNow() time.Time {
 	}
 
 	return time.Now()
+}
+
+func (b *Bot) cleanupNow() time.Time {
+	if b.cleanupNowFn != nil {
+		return b.cleanupNowFn()
+	}
+
+	return time.Now().UTC()
 }
 
 func (b *Bot) waitForCleanupDelay(ctx context.Context, delay time.Duration) bool {
@@ -649,6 +686,11 @@ func (b *Bot) restoreInactiveStartupRuntime(parent context.Context, channel *dis
 }
 
 func (b *Bot) launchInactiveStartupRestore(guildID, channelID string, interval int, lastActivity *time.Time) {
+	if b.launchInactiveStartupRestoreFn != nil {
+		b.launchInactiveStartupRestoreFn(guildID, channelID, interval, normalizeTimePtr(lastActivity))
+		return
+	}
+
 	go b.runInactiveStartupRestore(b.backgroundContext(), guildID, channelID, interval, normalizeTimePtr(lastActivity))
 }
 
@@ -687,7 +729,21 @@ func (b *Bot) runInactiveStartupRestore(ctx context.Context, guildID, channelID 
 		channel, err := b.lookupCleanupChannel(channelID)
 		if err != nil {
 			if isTerminalChannelLookupError(err) {
-				logger.Warn("Stopping inactive cleanup startup restore for channel %s after terminal lookup failure: %v", channelID, err)
+				retired, retireErr := b.retirePersistedInactiveCleanupConfig(guildID, channelID, config.Interval, config.LastActivity)
+				if retireErr != nil {
+					delay := computeTimerRetryDelay(failures)
+					failures++
+					logger.Warn("Retrying inactive cleanup startup restore for channel %s after terminal lookup retirement failed: %v", channelID, retireErr)
+					if !b.waitForCleanupDelay(ctx, delay) {
+						return
+					}
+					continue
+				}
+				if retired {
+					logger.Warn("Stopping inactive cleanup startup restore for channel %s after terminal lookup failure and retiring persisted config: %v", channelID, err)
+				} else {
+					logger.Warn("Stopping inactive cleanup startup restore for channel %s after terminal lookup failure: %v", channelID, err)
+				}
 				return
 			}
 			delay := computeTimerRetryDelay(failures)
@@ -711,6 +767,11 @@ func (b *Bot) runInactiveStartupRestore(ctx context.Context, guildID, channelID 
 }
 
 func (b *Bot) launchTimerStartupRestore(guildID, channelID string, firstSweepDelay time.Duration) {
+	if b.launchTimerStartupRestoreFn != nil {
+		b.launchTimerStartupRestoreFn(guildID, channelID, firstSweepDelay)
+		return
+	}
+
 	go b.runTimerStartupRestore(b.backgroundContext(), guildID, channelID, firstSweepDelay)
 }
 

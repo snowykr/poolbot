@@ -1486,10 +1486,13 @@ func TestInactiveStartupValidationRetriesTransientConfigLookupErrors(t *testing.
 func TestInactiveStartupValidationUsesCurrentDeadlineAfterRetry(t *testing.T) {
 	b := newTestBot()
 	channel := &discordgo.Channel{ID: "channel-1", GuildID: "guild-1", Name: "inactive-room"}
-	lastActivity := normalizeTimestamp(time.Now().UTC())
-	validatedAt := make(chan time.Time, 1)
-	cleanupStarted := make(chan time.Duration, 1)
+	lastActivity := normalizeTimestamp(time.Date(2026, time.March, 21, 10, 0, 0, 0, time.UTC))
+	currentNow := lastActivity
+	computedDelay := make(chan time.Duration, 1)
 	lookupCalls := 0
+	b.cleanupNowFn = func() time.Time {
+		return currentNow
+	}
 
 	b.getChannelConfigFn = func(guildID, channelID string) (*models.Channel, error) {
 		lookupCalls++
@@ -1499,21 +1502,26 @@ func TestInactiveStartupValidationUsesCurrentDeadlineAfterRetry(t *testing.T) {
 		case 2:
 			return nil, fmt.Errorf("temporary db error")
 		case 3:
-			validatedAt <- time.Now()
 			return &models.Channel{GuildID: guildID, ChannelID: channelID, Enabled: true, Option: CleanupModeInactive, Interval: 1, LastActivity: &lastActivity}, nil
-		case 4:
-			cleanupStarted <- time.Since(<-validatedAt)
-			return &models.Channel{GuildID: guildID, ChannelID: channelID, Enabled: true, Option: CleanupModeTimer, Interval: 600}, nil
 		default:
-			return &models.Channel{GuildID: guildID, ChannelID: channelID, Enabled: true, Option: CleanupModeTimer, Interval: 600}, nil
+			return nil, fmt.Errorf("unexpected extra config lookup %d", lookupCalls)
 		}
 	}
 	b.cleanupWaitFn = func(ctx context.Context, delay time.Duration) bool {
 		if delay != PageSleep {
 			t.Fatalf("expected startup retry delay %v, got %v", PageSleep, delay)
 		}
-		time.Sleep(1100 * time.Millisecond)
+		currentNow = currentNow.Add(1100 * time.Millisecond)
 		return true
+	}
+	b.afterInactiveStartupDelayComputedFn = func(taskKey string, task *CleanupTask, delay time.Duration) {
+		select {
+		case computedDelay <- delay:
+		default:
+		}
+		if task.cancel != nil {
+			task.cancel()
+		}
 	}
 
 	if err := b.startInactiveCleanupRuntime(channel, 1, &lastActivity); err != nil {
@@ -1521,12 +1529,12 @@ func TestInactiveStartupValidationUsesCurrentDeadlineAfterRetry(t *testing.T) {
 	}
 
 	select {
-	case elapsed := <-cleanupStarted:
-		if elapsed > 250*time.Millisecond {
-			t.Fatalf("expected cleanup to start immediately after retry success, got %v", elapsed)
+	case delay := <-computedDelay:
+		if delay != 0 {
+			t.Fatalf("expected retry success to recompute cleanup delay to 0, got %v", delay)
 		}
-	case <-time.After(3 * time.Second):
-		t.Fatal("expected cleanup to start after retry success")
+	case <-time.After(time.Second):
+		t.Fatal("expected retry success to compute a new cleanup delay")
 	}
 }
 

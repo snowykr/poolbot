@@ -318,6 +318,8 @@ func (b *Bot) handleTimerCleanup(s *discordgo.Session, i *discordgo.InteractionC
 
 func (b *Bot) applyAutoCleanupConfig(channel *discordgo.Channel, mode string, interval int) error {
 	now := normalizeTimestamp(time.Now())
+	taskKey := fmt.Sprintf("%s:%s", channel.GuildID, channel.ID)
+	observedOwner := b.currentCleanupTask(taskKey)
 	config := &models.ChannelConfig{
 		GuildID:   channel.GuildID,
 		ChannelID: channel.ID,
@@ -332,10 +334,10 @@ func (b *Bot) applyAutoCleanupConfig(channel *discordgo.Channel, mode string, in
 
 	if mode == CleanupModeInactive {
 		lastActivity := now
-		return b.dispatchInactiveCleanupRuntime(channel, interval, &lastActivity)
+		return b.dispatchInactiveCleanupRuntimeForCommand(channel, interval, &lastActivity, observedOwner)
 	}
 
-	return b.dispatchTimerCleanupWorker(channel, interval, 0)
+	return b.dispatchTimerCleanupWorkerForCommand(channel, interval, 0, observedOwner)
 }
 
 func parseAutoCleanupTime(mode string, timeStr string) (int, bool, string) {
