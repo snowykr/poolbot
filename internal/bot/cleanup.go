@@ -27,8 +27,22 @@ const (
 
 var timerCleanupTaskGenerations sync.Map
 
+// startInactiveCleanupTask starts an inactive cleanup task for a channel.
+//
+// WARNING: This function performs an unconditional UpsertChannelConfig before
+// validation. If called during startup replay, a race condition could occur
+// where stale config overwrites newer admin changes made between
+// getAllEnabledChannels() and task start.
+//
+// Current usage:
+//   - NOT used in startup replay for inactive mode (uses restoreInactiveStartupRuntime)
+//   - NOT used in command handlers (uses ReplaceChannelConfig + dispatchInactiveCleanupRuntimeForCommand)
+//   - Only used in test mocks and potentially future paths
+//
+// If using this function in new paths, ensure config validation happens before
+// UpsertChannelConfig, or use ReplaceChannelConfig for normalized updates.
 func (b *Bot) startInactiveCleanupTask(channel *discordgo.Channel, interval int, lastActivity *time.Time) error {
-	// CRITICAL FIX: Save to database BEFORE starting goroutine
+	// Save to database BEFORE starting goroutine
 	// This ensures state persistence before any async operations begin
 	config := &models.ChannelConfig{
 		GuildID:      channel.GuildID,
