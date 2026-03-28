@@ -341,12 +341,13 @@ func (b *Bot) applyAutoCleanupConfig(channel *discordgo.Channel, mode string, in
 	if config.ConfigGeneration != nil {
 		persistedGeneration = *config.ConfigGeneration
 	}
+	overlappingStopObserved := b.cleanupStopInProgress(taskKey)
 
 	if err := b.dispatchCommandCleanupRuntimeForCommand(channel, mode, interval, requestedLastActivity, observedOwner, persistedGeneration); err != nil {
 		return err
 	}
 
-	return b.ensureCommandCleanupRuntimeForCommand(channel, mode, interval, requestedLastActivity, observedOwner, persistedGeneration)
+	return b.ensureCommandCleanupRuntimeForCommand(channel, mode, interval, requestedLastActivity, observedOwner, persistedGeneration, overlappingStopObserved)
 }
 
 func (b *Bot) dispatchCommandCleanupRuntimeForCommand(channel *discordgo.Channel, mode string, interval int, lastActivity *time.Time, observedOwner *CleanupTask, generationHint int64) error {
@@ -394,14 +395,14 @@ func (b *Bot) persistedCommandCleanupConfigMatches(guildID, channelID, mode stri
 	}
 }
 
-func (b *Bot) ensureCommandCleanupRuntimeForCommand(channel *discordgo.Channel, mode string, interval int, lastActivity *time.Time, observedOwner *CleanupTask, generation int64) error {
+func (b *Bot) ensureCommandCleanupRuntimeForCommand(channel *discordgo.Channel, mode string, interval int, lastActivity *time.Time, observedOwner *CleanupTask, generation int64, overlappingStopObserved bool) error {
 	taskKey := fmt.Sprintf("%s:%s", channel.GuildID, channel.ID)
 	if b.currentCommandCleanupRuntimeMatches(taskKey, mode, interval, lastActivity, generation) {
 		return nil
 	}
 
 	stopWasInProgress := b.cleanupStopInProgress(taskKey)
-	if b.cleanupStopInProgress(taskKey) {
+	if stopWasInProgress {
 		if !b.waitForCleanupTaskStopResolution(b.backgroundContext(), taskKey, nil) {
 			return nil
 		}
@@ -410,7 +411,10 @@ func (b *Bot) ensureCommandCleanupRuntimeForCommand(channel *discordgo.Channel, 
 	if b.currentCommandCleanupRuntimeMatches(taskKey, mode, interval, lastActivity, generation) {
 		return nil
 	}
-	if !stopWasInProgress {
+	if !overlappingStopObserved && !stopWasInProgress {
+		return nil
+	}
+	if b.backgroundContext().Err() != nil {
 		return nil
 	}
 	currentTask := b.currentCleanupTask(taskKey)
@@ -423,6 +427,9 @@ func (b *Bot) ensureCommandCleanupRuntimeForCommand(channel *discordgo.Channel, 
 	}
 
 	if b.currentCommandCleanupRuntimeMatches(taskKey, mode, interval, lastActivity, generation) {
+		return nil
+	}
+	if b.getChannelConfigFn == nil && b.db == nil {
 		return nil
 	}
 

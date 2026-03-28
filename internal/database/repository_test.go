@@ -882,6 +882,72 @@ func TestRemoveChannelConfigIfMatchesInactiveDeletesOnMatchingGeneration(t *test
 	assertChannelRow(t, db.db, nil)
 }
 
+func TestRemoveChannelConfigIfGenerationMatches(t *testing.T) {
+	t.Run("removes matching enabled generation", func(t *testing.T) {
+		db := newTestDatabase(t)
+		insertChannel(t, db.db, "timer", 900, nil)
+
+		const storedGeneration int64 = 7
+		if _, err := db.db.Exec(`
+			UPDATE channels
+			SET config_generation = $3
+			WHERE guild_id = $1 AND channel_id = $2
+		`, "guild-1", "channel-1", storedGeneration); err != nil {
+			t.Fatalf("failed to seed config_generation: %v", err)
+		}
+
+		removed, err := db.RemoveChannelConfigIfGenerationMatches("guild-1", "channel-1", storedGeneration)
+		if err != nil {
+			t.Fatalf("RemoveChannelConfigIfGenerationMatches returned error: %v", err)
+		}
+		if !removed {
+			t.Fatal("expected matching generation to remove row")
+		}
+
+		assertChannelRow(t, db.db, nil)
+	})
+
+	t.Run("skips stale generation", func(t *testing.T) {
+		db := newTestDatabase(t)
+		insertChannel(t, db.db, "timer", 900, nil)
+
+		const storedGeneration int64 = 7
+		const staleGeneration int64 = 6
+		if _, err := db.db.Exec(`
+			UPDATE channels
+			SET config_generation = $3
+			WHERE guild_id = $1 AND channel_id = $2
+		`, "guild-1", "channel-1", storedGeneration); err != nil {
+			t.Fatalf("failed to seed config_generation: %v", err)
+		}
+
+		removed, err := db.RemoveChannelConfigIfGenerationMatches("guild-1", "channel-1", staleGeneration)
+		if err != nil {
+			t.Fatalf("RemoveChannelConfigIfGenerationMatches returned error: %v", err)
+		}
+		if removed {
+			t.Fatal("expected stale generation not to remove row")
+		}
+
+		assertChannelRow(t, db.db, &channelRow{Enabled: true, Option: "timer", Interval: 900, LastActivity: nil, ConfigGeneration: int64Ptr(storedGeneration)})
+	})
+
+	t.Run("skips disabled row", func(t *testing.T) {
+		db := newTestDatabase(t)
+		insertPostgresChannel(t, db.db, false, "timer", 900, nil)
+
+		removed, err := db.RemoveChannelConfigIfGenerationMatches("guild-1", "channel-1", 1)
+		if err != nil {
+			t.Fatalf("RemoveChannelConfigIfGenerationMatches returned error: %v", err)
+		}
+		if removed {
+			t.Fatal("expected disabled row not to be removed")
+		}
+
+		assertChannelRow(t, db.db, &channelRow{Enabled: false, Option: "timer", Interval: 900, LastActivity: nil, ConfigGeneration: int64Ptr(1)})
+	})
+}
+
 type channelRow struct {
 	Enabled          bool
 	Option           string

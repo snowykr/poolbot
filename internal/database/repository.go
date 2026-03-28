@@ -306,6 +306,30 @@ func (d *Database) RemoveChannelConfigIfMatches(guildID, channelID, expectedMode
 	return rowsAffected > 0, nil
 }
 
+// RemoveChannelConfigIfGenerationMatches deletes an enabled config only when the current row generation still matches.
+func (d *Database) RemoveChannelConfigIfGenerationMatches(guildID, channelID string, expectedConfigGeneration int64) (bool, error) {
+	if expectedConfigGeneration < 1 {
+		expectedConfigGeneration = 1
+	}
+
+	result, err := d.db.Exec(
+		`DELETE FROM channels WHERE guild_id = $1 AND channel_id = $2 AND enabled = true AND config_generation = $3`,
+		guildID,
+		channelID,
+		expectedConfigGeneration,
+	)
+	if err != nil {
+		return false, fmt.Errorf("failed to conditionally remove channel config by generation: %w", err)
+	}
+
+	rowsAffected, err := result.RowsAffected()
+	if err != nil {
+		return false, fmt.Errorf("failed to get rows affected: %w", err)
+	}
+
+	return rowsAffected > 0, nil
+}
+
 // RemoveChannelConfig deletes a stored cleanup configuration for a channel.
 func (d *Database) RemoveChannelConfig(guildID, channelID string) error {
 	query := `DELETE FROM channels WHERE guild_id = $1 AND channel_id = $2`

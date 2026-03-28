@@ -41,40 +41,41 @@ type Bot struct {
 	lifecycleCtx               context.Context
 	lifecycleCancel            context.CancelFunc
 
-	getAllEnabledChannelsFn               func() ([]*models.Channel, error)
-	getChannelConfigFn                    func(guildID, channelID string) (*models.Channel, error)
-	getCachedChannelFn                    func(channelID string) (*discordgo.Channel, error)
-	getChannelFn                          func(channelID string) (*discordgo.Channel, error)
-	getGuildRolesFn                       func(guildID string) ([]*discordgo.Role, error)
-	startInactiveCleanupWorkerFn          func(channel *discordgo.Channel, interval int, lastActivity *time.Time) error
-	startInactiveCleanupRuntimeFn         func(channel *discordgo.Channel, interval int, lastActivity *time.Time) error
-	startTimerCleanupWorkerFn             func(channel *discordgo.Channel, interval int, firstSweepDelay time.Duration) error
-	launchInactiveStartupRestoreFn        func(guildID, channelID string, interval int, lastActivity *time.Time)
-	launchTimerStartupRestoreFn           func(guildID, channelID string, firstSweepDelay time.Duration)
-	refreshInactiveLastActivityFn         func(guildID, channelID string, lastActivity *time.Time) error
-	updateInactiveLastActivityIfCurrentFn func(guildID, channelID string, lastActivity *time.Time) (*models.InactiveRearmDecision, error)
-	replaceChannelConfigFn                func(config *models.ChannelConfig, now time.Time) error
-	removeChannelConfigFn                 func(guildID, channelID string) error
-	removeChannelConfigIfMatchesFn        func(guildID, channelID, expectedMode string, expectedInterval int, expectedLastActivity *time.Time) (bool, error)
-	fetchChannelMessagesPageFn            func(channelID, beforeID string) ([]*discordgo.Message, error)
-	deleteChannelMessagesFn               func(channelID string, messageIDs []string) int
-	deleteSingleMessageFn                 func(channelID, messageID string) error
-	bulkDeleteMessagesFn                  func(channelID string, messageIDs []string) error
-	timerNowFn                            func() time.Time
-	cleanupNowFn                          func() time.Time
-	cleanupWaitFn                         func(ctx context.Context, delay time.Duration) bool
-	afterInactiveStartupDelayComputedFn   func(taskKey string, task *CleanupTask, delay time.Duration)
-	afterInactiveStartupLookupFn          func(guildID, channelID string, channel *discordgo.Channel)
-	followUpWithEmbedFn                   func(s *discordgo.Session, i *discordgo.InteractionCreate, title, description string, color int)
-	interactionRespondFn                  func(s *discordgo.Session, i *discordgo.InteractionCreate, response *discordgo.InteractionResponse) error
-	createFollowupMessageFn               func(s *discordgo.Session, i *discordgo.InteractionCreate, wait bool, params *discordgo.WebhookParams) (*discordgo.Message, error)
-	getRoleFn                             func(guildID, roleID string) (*discordgo.Role, error)
-	bulkOverwriteCommandsFn               func(applicationID, guildID string, commands []*discordgo.ApplicationCommand) ([]*discordgo.ApplicationCommand, error)
-	executeImmediateCleanupFn             func(channel *discordgo.Channel, duration *time.Duration) (int, error)
-	sessionOpenFn                         func() error
-	sessionCloseFn                        func() error
-	afterBeginCleanupStopFn               func(taskKey string)
-	afterConditionalCleanupTaskSetFn      func(taskKey string, task *CleanupTask)
+	getAllEnabledChannelsFn                  func() ([]*models.Channel, error)
+	getChannelConfigFn                       func(guildID, channelID string) (*models.Channel, error)
+	getCachedChannelFn                       func(channelID string) (*discordgo.Channel, error)
+	getChannelFn                             func(channelID string) (*discordgo.Channel, error)
+	getGuildRolesFn                          func(guildID string) ([]*discordgo.Role, error)
+	startInactiveCleanupWorkerFn             func(channel *discordgo.Channel, interval int, lastActivity *time.Time) error
+	startInactiveCleanupRuntimeFn            func(channel *discordgo.Channel, interval int, lastActivity *time.Time) error
+	startTimerCleanupWorkerFn                func(channel *discordgo.Channel, interval int, firstSweepDelay time.Duration) error
+	launchInactiveStartupRestoreFn           func(guildID, channelID string, interval int, lastActivity *time.Time)
+	launchTimerStartupRestoreFn              func(guildID, channelID string, firstSweepDelay time.Duration)
+	refreshInactiveLastActivityFn            func(guildID, channelID string, lastActivity *time.Time) error
+	updateInactiveLastActivityIfCurrentFn    func(guildID, channelID string, lastActivity *time.Time) (*models.InactiveRearmDecision, error)
+	replaceChannelConfigFn                   func(config *models.ChannelConfig, now time.Time) error
+	removeChannelConfigFn                    func(guildID, channelID string) error
+	removeChannelConfigIfMatchesFn           func(guildID, channelID, expectedMode string, expectedInterval int, expectedLastActivity *time.Time) (bool, error)
+	removeChannelConfigIfGenerationMatchesFn func(guildID, channelID string, expectedConfigGeneration int64) (bool, error)
+	fetchChannelMessagesPageFn               func(channelID, beforeID string) ([]*discordgo.Message, error)
+	deleteChannelMessagesFn                  func(channelID string, messageIDs []string) int
+	deleteSingleMessageFn                    func(channelID, messageID string) error
+	bulkDeleteMessagesFn                     func(channelID string, messageIDs []string) error
+	timerNowFn                               func() time.Time
+	cleanupNowFn                             func() time.Time
+	cleanupWaitFn                            func(ctx context.Context, delay time.Duration) bool
+	afterInactiveStartupDelayComputedFn      func(taskKey string, task *CleanupTask, delay time.Duration)
+	afterInactiveStartupLookupFn             func(guildID, channelID string, channel *discordgo.Channel)
+	followUpWithEmbedFn                      func(s *discordgo.Session, i *discordgo.InteractionCreate, title, description string, color int)
+	interactionRespondFn                     func(s *discordgo.Session, i *discordgo.InteractionCreate, response *discordgo.InteractionResponse) error
+	createFollowupMessageFn                  func(s *discordgo.Session, i *discordgo.InteractionCreate, wait bool, params *discordgo.WebhookParams) (*discordgo.Message, error)
+	getRoleFn                                func(guildID, roleID string) (*discordgo.Role, error)
+	bulkOverwriteCommandsFn                  func(applicationID, guildID string, commands []*discordgo.ApplicationCommand) ([]*discordgo.ApplicationCommand, error)
+	executeImmediateCleanupFn                func(channel *discordgo.Channel, duration *time.Duration) (int, error)
+	sessionOpenFn                            func() error
+	sessionCloseFn                           func() error
+	afterBeginCleanupStopFn                  func(taskKey string)
+	afterConditionalCleanupTaskSetFn         func(taskKey string, task *CleanupTask)
 }
 
 // CleanupTask represents a scheduled cleanup task for a Discord channel.
@@ -550,6 +551,17 @@ func (b *Bot) removeChannelConfig(guildID, channelID string) error {
 	}
 
 	return b.db.RemoveChannelConfig(guildID, channelID)
+}
+
+func (b *Bot) removeChannelConfigIfGenerationMatches(guildID, channelID string, expectedConfigGeneration int64) (bool, error) {
+	if b.removeChannelConfigIfGenerationMatchesFn != nil {
+		return b.removeChannelConfigIfGenerationMatchesFn(guildID, channelID, expectedConfigGeneration)
+	}
+	if b.db == nil {
+		return false, nil
+	}
+
+	return b.db.RemoveChannelConfigIfGenerationMatches(guildID, channelID, expectedConfigGeneration)
 }
 
 func (b *Bot) fetchChannelMessagesPage(channelID, beforeID string) ([]*discordgo.Message, error) {

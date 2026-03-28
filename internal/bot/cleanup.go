@@ -888,6 +888,12 @@ func (b *Bot) runTimerCleanupLoop(ctx context.Context, channel *discordgo.Channe
 				logger.Debug("Timer cleanup task replaced for channel %s", channel.Name)
 				return
 			}
+			if stdErrors.Is(err, errPartialDelete) {
+				failures = 0
+				nextDelay = sweepEvery
+				logger.Warn("Timer cleanup sweep partially deleted messages for channel %s, resuming normal cadence in %v: %v", channel.Name, nextDelay, err)
+				continue
+			}
 
 			nextDelay = computeTimerRetryDelay(failures)
 			failures++
@@ -1053,11 +1059,10 @@ func (b *Bot) cancelCleanupTaskRuntime(guildID, channelID string) {
 }
 
 type cleanupStopConfigSnapshot struct {
-	mode               string
-	interval           int
-	lastActivity       *time.Time
-	inactiveGeneration int64
-	timerGeneration    int64
+	mode             string
+	interval         int
+	lastActivity     *time.Time
+	configGeneration int64
 }
 
 func (b *Bot) observeCleanupStopConfigSnapshot(guildID, channelID string) (*cleanupStopConfigSnapshot, bool, error) {
@@ -1073,20 +1078,19 @@ func (b *Bot) observeCleanupStopConfigSnapshot(guildID, channelID string) (*clea
 		return nil, true, nil
 	}
 
-	mode, err := normalizePersistedCleanupConfig(config.Option, config.Interval)
-	if err != nil {
-		return nil, true, nil
+	snapshot := &cleanupStopConfigSnapshot{
+		interval:         config.Interval,
+		configGeneration: normalizeTimerGeneration(config.ConfigGeneration),
 	}
 
-	snapshot := &cleanupStopConfigSnapshot{
-		mode:     mode,
-		interval: config.Interval,
+	mode, err := normalizePersistedCleanupConfig(config.Option, config.Interval)
+	if err != nil {
+		return snapshot, true, nil
 	}
+
+	snapshot.mode = mode
 	if mode == CleanupModeInactive {
 		snapshot.lastActivity = normalizeTimePtr(config.LastActivity)
-		snapshot.inactiveGeneration = normalizeInactiveCleanupGeneration(config.ConfigGeneration)
-	} else {
-		snapshot.timerGeneration = normalizeTimerGeneration(config.ConfigGeneration)
 	}
 
 	return snapshot, true, nil
@@ -1127,12 +1131,34 @@ func (b *Bot) removePersistedCleanupStopSnapshot(guildID, channelID string, snap
 
 	switch snapshot.mode {
 	case CleanupModeInactive:
-		return b.retirePersistedInactiveCleanupConfigWithGeneration(guildID, channelID, snapshot.interval, snapshot.lastActivity, snapshot.inactiveGeneration)
+		return b.retirePersistedInactiveCleanupConfigWithGeneration(guildID, channelID, snapshot.interval, snapshot.lastActivity, snapshot.configGeneration)
 	case CleanupModeTimer:
-		return b.retirePersistedTimerCleanupConfigWithGeneration(guildID, channelID, snapshot.interval, snapshot.timerGeneration)
+		return b.retirePersistedTimerCleanupConfigWithGeneration(guildID, channelID, snapshot.interval, snapshot.configGeneration)
 	default:
 		return false, nil
 	}
+}
+
+func (b *Bot) removePersistedInvalidCleanupStopSnapshot(guildID, channelID string, snapshot *cleanupStopConfigSnapshot) (bool, error) {
+	if snapshot == nil || snapshot.mode != "" {
+		return false, nil
+	}
+
+	removed, err := b.removeChannelConfigIfGenerationMatches(guildID, channelID, snapshot.configGeneration)
+	if err != nil {
+		return false, fmt.Errorf("failed to retire invalid cleanup config: %w", err)
+	}
+
+	return removed, nil
+}
+
+func (b *Bot) invalidCleanupStopMissLeavesNoPersistedConfig(guildID, channelID string) bool {
+	config, err := b.getChannelConfig(guildID, channelID)
+	if err != nil {
+		return false
+	}
+
+	return config == nil || !config.Enabled
 }
 
 func (b *Bot) cleanupStopSnapshotMatchesCurrentConfig(guildID, channelID string, snapshot *cleanupStopConfigSnapshot) (bool, error) {
@@ -1157,7 +1183,7 @@ func (b *Bot) cleanupStopSnapshotMatchesCurrentConfig(guildID, channelID string,
 	}
 
 	if snapshot.mode == CleanupModeInactive {
-		_, matches, err := b.currentInactiveSnapshotConfig(guildID, channelID, snapshot.interval, snapshot.lastActivity, snapshot.inactiveGeneration)
+		_, matches, err := b.currentInactiveSnapshotConfig(guildID, channelID, snapshot.interval, snapshot.lastActivity, snapshot.configGeneration)
 		if err != nil {
 			return false, err
 		}
@@ -1165,7 +1191,7 @@ func (b *Bot) cleanupStopSnapshotMatchesCurrentConfig(guildID, channelID string,
 		return matches, nil
 	}
 
-	return normalizeTimerGeneration(config.ConfigGeneration) == snapshot.timerGeneration, nil
+	return normalizeTimerGeneration(config.ConfigGeneration) == snapshot.configGeneration, nil
 }
 
 func (b *Bot) maybeRestoreCleanupRuntimeAfterStopFailure(guildID, channelID, taskKey string, removedTask *CleanupTask, snapshot *cleanupStopConfigSnapshot) {
@@ -1182,7 +1208,7 @@ func (b *Bot) maybeRestoreCleanupRuntimeAfterStopFailure(guildID, channelID, tas
 
 		switch snapshot.mode {
 		case CleanupModeInactive:
-			b.launchInactiveStartupRestoreWithGeneration(guildID, channelID, snapshot.interval, snapshot.lastActivity, snapshot.inactiveGeneration)
+			b.launchInactiveStartupRestoreWithGeneration(guildID, channelID, snapshot.interval, snapshot.lastActivity, snapshot.configGeneration)
 		case CleanupModeTimer:
 			b.launchTimerStartupRestore(guildID, channelID, 0)
 		}
@@ -1691,6 +1717,23 @@ func (b *Bot) stopCleanupTask(guildID, channelID string) (err error) {
 	}
 
 	if snapshot == nil {
+		removedTask, _ := b.removeObservedCleanupTask(taskKey, observedTask)
+		cancelObservedCleanupTask(removedTask)
+		return nil
+	}
+	if snapshot.mode == "" {
+		removedConfig, err := b.removePersistedInvalidCleanupStopSnapshot(guildID, channelID, snapshot)
+		if err != nil {
+			return err
+		}
+		if !removedConfig {
+			if b.invalidCleanupStopMissLeavesNoPersistedConfig(guildID, channelID) {
+				removedTask, _ := b.removeObservedCleanupTask(taskKey, observedTask)
+				cancelObservedCleanupTask(removedTask)
+			}
+			return nil
+		}
+
 		removedTask, _ := b.removeObservedCleanupTask(taskKey, observedTask)
 		cancelObservedCleanupTask(removedTask)
 		return nil
