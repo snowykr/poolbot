@@ -332,14 +332,9 @@ func (b *Bot) applyAutoCleanupConfig(channel *discordgo.Channel, mode string, in
 		return err
 	}
 
+	var requestedLastActivity *time.Time
 	if mode == CleanupModeInactive {
-		lastActivity := now
-		persistedGeneration := defaultTimerGeneration
-		if config.ConfigGeneration != nil {
-			persistedGeneration = *config.ConfigGeneration
-		}
-
-		return b.dispatchInactiveCleanupRuntimeForCommand(channel, interval, &lastActivity, observedOwner, persistedGeneration)
+		requestedLastActivity = &now
 	}
 
 	persistedGeneration := defaultTimerGeneration
@@ -347,7 +342,99 @@ func (b *Bot) applyAutoCleanupConfig(channel *discordgo.Channel, mode string, in
 		persistedGeneration = *config.ConfigGeneration
 	}
 
-	return b.dispatchTimerCleanupWorkerForCommand(channel, interval, 0, observedOwner, persistedGeneration)
+	if err := b.dispatchCommandCleanupRuntimeForCommand(channel, mode, interval, requestedLastActivity, observedOwner, persistedGeneration); err != nil {
+		return err
+	}
+
+	return b.ensureCommandCleanupRuntimeForCommand(channel, mode, interval, requestedLastActivity, observedOwner, persistedGeneration)
+}
+
+func (b *Bot) dispatchCommandCleanupRuntimeForCommand(channel *discordgo.Channel, mode string, interval int, lastActivity *time.Time, observedOwner *CleanupTask, generationHint int64) error {
+	if mode == CleanupModeInactive {
+		return b.dispatchInactiveCleanupRuntimeForCommand(channel, interval, lastActivity, observedOwner, generationHint)
+	}
+	if mode == CleanupModeTimer {
+		return b.dispatchTimerCleanupWorkerForCommand(channel, interval, 0, observedOwner, generationHint)
+	}
+
+	return fmt.Errorf("unknown cleanup mode: %q", mode)
+}
+
+func (b *Bot) currentCommandCleanupRuntimeMatches(taskKey, mode string, interval int, lastActivity *time.Time, generation int64) bool {
+	currentTask := b.currentCleanupTask(taskKey)
+
+	switch mode {
+	case CleanupModeInactive:
+		return matchesInactiveCleanupTask(currentTask, interval, lastActivity, generation)
+	case CleanupModeTimer:
+		return matchesTimerCleanupTask(currentTask, interval, generation)
+	default:
+		return false
+	}
+}
+
+func (b *Bot) persistedCommandCleanupConfigMatches(guildID, channelID, mode string, interval int, lastActivity *time.Time, generation int64) (bool, error) {
+	switch mode {
+	case CleanupModeInactive:
+		_, matches, err := b.currentInactiveSnapshotConfig(guildID, channelID, interval, lastActivity, generation)
+		if err != nil {
+			return false, err
+		}
+
+		return matches, nil
+	case CleanupModeTimer:
+		matches, checked := b.isExpectedTimerCleanupConfig(guildID, channelID, interval, generation)
+		if !checked {
+			return false, nil
+		}
+
+		return matches, nil
+	default:
+		return false, fmt.Errorf("unknown cleanup mode: %q", mode)
+	}
+}
+
+func (b *Bot) ensureCommandCleanupRuntimeForCommand(channel *discordgo.Channel, mode string, interval int, lastActivity *time.Time, observedOwner *CleanupTask, generation int64) error {
+	taskKey := fmt.Sprintf("%s:%s", channel.GuildID, channel.ID)
+	if b.currentCommandCleanupRuntimeMatches(taskKey, mode, interval, lastActivity, generation) {
+		return nil
+	}
+
+	stopWasInProgress := b.cleanupStopInProgress(taskKey)
+	if b.cleanupStopInProgress(taskKey) {
+		if !b.waitForCleanupTaskStopResolution(b.backgroundContext(), taskKey, nil) {
+			return nil
+		}
+	}
+
+	if b.currentCommandCleanupRuntimeMatches(taskKey, mode, interval, lastActivity, generation) {
+		return nil
+	}
+	if !stopWasInProgress {
+		return nil
+	}
+	currentTask := b.currentCleanupTask(taskKey)
+	if currentTask != nil && currentTask != observedOwner {
+		return nil
+	}
+
+	if err := b.dispatchCommandCleanupRuntimeForCommand(channel, mode, interval, lastActivity, currentTask, generation); err != nil {
+		return err
+	}
+
+	if b.currentCommandCleanupRuntimeMatches(taskKey, mode, interval, lastActivity, generation) {
+		return nil
+	}
+
+	matchesPersistedConfig, err := b.persistedCommandCleanupConfigMatches(channel.GuildID, channel.ID, mode, interval, lastActivity, generation)
+	if err != nil {
+		return err
+	}
+	if !matchesPersistedConfig {
+		return nil
+	}
+
+	return fmt.Errorf("cleanup runtime for channel %s did not converge to requested %s config", channel.ID, mode)
 }
 
 func parseAutoCleanupTime(mode string, timeStr string) (int, bool, string) {

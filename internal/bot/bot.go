@@ -33,6 +33,7 @@ type Bot struct {
 	db                         *database.Database
 	session                    *discordgo.Session
 	cleanupTasks               map[string]*CleanupTask
+	cleanupTaskStops           map[string]int
 	cleanupTasksMux            sync.RWMutex
 	inactiveStartupRestores    map[string]*inactiveStartupRestoreState
 	inactiveStartupRestoresMux sync.Mutex
@@ -72,6 +73,7 @@ type Bot struct {
 	executeImmediateCleanupFn             func(channel *discordgo.Channel, duration *time.Duration) (int, error)
 	sessionOpenFn                         func() error
 	sessionCloseFn                        func() error
+	afterBeginCleanupStopFn               func(taskKey string)
 	afterConditionalCleanupTaskSetFn      func(taskKey string, task *CleanupTask)
 }
 
@@ -155,6 +157,7 @@ func New(cfg *config.Config, db *database.Database) (*Bot, error) {
 		db:                      db,
 		session:                 session,
 		cleanupTasks:            make(map[string]*CleanupTask),
+		cleanupTaskStops:        make(map[string]int),
 		inactiveStartupRestores: make(map[string]*inactiveStartupRestoreState),
 		timezone:                tz,
 		lifecycleCtx:            lifecycleCtx,
@@ -547,14 +550,6 @@ func (b *Bot) removeChannelConfig(guildID, channelID string) error {
 	}
 
 	return b.db.RemoveChannelConfig(guildID, channelID)
-}
-
-func (b *Bot) removeChannelConfigIfMatches(guildID, channelID, expectedMode string, expectedInterval int, expectedLastActivity *time.Time) (bool, error) {
-	if b.removeChannelConfigIfMatchesFn != nil {
-		return b.removeChannelConfigIfMatchesFn(guildID, channelID, expectedMode, expectedInterval, expectedLastActivity)
-	}
-
-	return b.db.RemoveChannelConfigIfMatches(guildID, channelID, expectedMode, expectedInterval, expectedLastActivity)
 }
 
 func (b *Bot) fetchChannelMessagesPage(channelID, beforeID string) ([]*discordgo.Message, error) {

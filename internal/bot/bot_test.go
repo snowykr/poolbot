@@ -4662,5 +4662,5 @@ func inactiveRearmDecision(interval int) *models.InactiveRearmDecision {
 
 func newTestBot() *Bot {
 	ctx, cancel := context.WithCancel(context.Background())
-	return &Bot{cleanupTasks: make(map[string]*CleanupTask), lifecycleCtx: ctx, lifecycleCancel: cancel}
+	return &Bot{cleanupTasks: make(map[string]*CleanupTask), cleanupTaskStops: make(map[string]int), lifecycleCtx: ctx, lifecycleCancel: cancel}
 }
