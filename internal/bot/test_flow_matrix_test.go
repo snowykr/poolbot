@@ -1,0 +1,124 @@
+package bot
+
+import (
+	"fmt"
+	"os"
+	"path/filepath"
+	"regexp"
+	"runtime"
+	"strings"
+	"testing"
+)
+
+func TestFlowMatrixMarkdownTableStructure(t *testing.T) {
+	t.Run("rejects leading empty column regression", func(t *testing.T) {
+		content := strings.Join([]string{
+			"| Phase | Area | Scenario | Expected Outcome |",
+			"| --- | --- | --- | --- |",
+			"|| 1A | Interaction response | initial embed response | responds correctly |",
+		}, "\n")
+
+		err := validateMarkdownTableStructure(content)
+		if err == nil {
+			t.Fatal("expected malformed table row to fail validation")
+		}
+		if !strings.Contains(err.Error(), "expected 4 columns, got 5") {
+			t.Fatalf("expected column mismatch error, got %v", err)
+		}
+	})
+
+	t.Run("checked-in matrix stays well formed", func(t *testing.T) {
+		content, err := os.ReadFile(flowMatrixPath(t))
+		if err != nil {
+			t.Fatalf("read flow matrix: %v", err)
+		}
+
+		if err := validateMarkdownTableStructure(string(content)); err != nil {
+			t.Fatalf("validate flow matrix: %v", err)
+		}
+	})
+}
+
+func flowMatrixPath(t *testing.T) string {
+	t.Helper()
+
+	_, file, _, ok := runtime.Caller(0)
+	if !ok {
+		t.Fatal("resolve test file path")
+	}
+
+	return filepath.Join(filepath.Dir(file), "..", "..", "test-flow-matrix.md")
+}
+
+func validateMarkdownTableStructure(content string) error {
+	lines := nonEmptyLines(content)
+	if len(lines) < 3 {
+		return fmt.Errorf("expected markdown table with header, separator, and at least one row")
+	}
+
+	headerCells, err := parseMarkdownTableRow(lines[0])
+	if err != nil {
+		return fmt.Errorf("header: %w", err)
+	}
+	if len(headerCells) == 0 {
+		return fmt.Errorf("header: expected at least one column")
+	}
+
+	separatorCells, err := parseMarkdownTableRow(lines[1])
+	if err != nil {
+		return fmt.Errorf("separator: %w", err)
+	}
+	if len(separatorCells) != len(headerCells) {
+		return fmt.Errorf("separator: expected %d columns, got %d", len(headerCells), len(separatorCells))
+	}
+
+	separatorPattern := regexp.MustCompile(`^:?-{3,}:?$`)
+	for i, cell := range separatorCells {
+		if !separatorPattern.MatchString(strings.TrimSpace(cell)) {
+			return fmt.Errorf("separator: column %d is not a markdown separator: %q", i+1, cell)
+		}
+	}
+
+	for i, line := range lines[2:] {
+		cells, err := parseMarkdownTableRow(line)
+		if err != nil {
+			return fmt.Errorf("row %d: %w", i+3, err)
+		}
+		if len(cells) != len(headerCells) {
+			return fmt.Errorf("row %d: expected %d columns, got %d: %q", i+3, len(headerCells), len(cells), line)
+		}
+	}
+
+	return nil
+}
+
+func nonEmptyLines(content string) []string {
+	lines := strings.Split(content, "\n")
+	result := make([]string, 0, len(lines))
+	for _, line := range lines {
+		if strings.TrimSpace(line) == "" {
+			continue
+		}
+		result = append(result, line)
+	}
+	return result
+}
+
+func parseMarkdownTableRow(line string) ([]string, error) {
+	trimmed := strings.TrimSpace(line)
+	if !strings.HasPrefix(trimmed, "|") || !strings.HasSuffix(trimmed, "|") {
+		return nil, fmt.Errorf("expected row to start and end with '|': %q", line)
+	}
+
+	parts := strings.Split(trimmed, "|")
+	if len(parts) < 3 {
+		return nil, fmt.Errorf("expected at least one table column: %q", line)
+	}
+
+	parts = parts[1 : len(parts)-1]
+	for i := range parts {
+		parts[i] = strings.TrimSpace(parts[i])
+	}
+
+	return parts, nil
+}
