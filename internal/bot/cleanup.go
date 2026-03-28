@@ -27,6 +27,15 @@ const (
 
 var timerCleanupTaskGenerations sync.Map
 
+type inactiveCleanupTaskGenerationStateValue int
+
+const (
+	inactiveCleanupTaskGenerationDifferentIdentity inactiveCleanupTaskGenerationStateValue = iota
+	inactiveCleanupTaskGenerationStale
+	inactiveCleanupTaskGenerationEqual
+	inactiveCleanupTaskGenerationFresh
+)
+
 // startInactiveCleanupTask starts an inactive cleanup task for a channel.
 //
 // WARNING: This function performs an unconditional UpsertChannelConfig before
@@ -68,10 +77,14 @@ func (b *Bot) startInactiveCleanupTask(channel *discordgo.Channel, interval int,
 }
 
 func (b *Bot) startInactiveCleanupRuntime(channel *discordgo.Channel, interval int, lastActivity *time.Time) error {
-	return b.startInactiveCleanupRuntimeWithObservedOwner(channel, interval, lastActivity, nil)
+	return b.startInactiveCleanupRuntimeWithGenerationHint(channel, interval, lastActivity, nil, defaultTimerGeneration)
 }
 
 func (b *Bot) startInactiveCleanupRuntimeWithObservedOwner(channel *discordgo.Channel, interval int, lastActivity *time.Time, observedOwner *CleanupTask) error {
+	return b.startInactiveCleanupRuntimeWithGenerationHint(channel, interval, lastActivity, observedOwner, defaultTimerGeneration)
+}
+
+func (b *Bot) startInactiveCleanupRuntimeWithGenerationHint(channel *discordgo.Channel, interval int, lastActivity *time.Time, observedOwner *CleanupTask, generationHint int64) error {
 	taskKey := fmt.Sprintf("%s:%s", channel.GuildID, channel.ID)
 	snapshotLastActivity := normalizeTimePtr(lastActivity)
 	if snapshotLastActivity == nil {
@@ -81,6 +94,11 @@ func (b *Bot) startInactiveCleanupRuntimeWithObservedOwner(channel *discordgo.Ch
 	for {
 		config, matches, err := b.validateInactiveCleanupStartConfig(channel.GuildID, channel.ID, interval, snapshotLastActivity)
 		if err != nil {
+			targetGeneration := normalizeInactiveCleanupGeneration(generationHint)
+			if targetGeneration == defaultTimerGeneration && observedOwner != nil {
+				targetGeneration = inactiveCleanupTaskGeneration(observedOwner)
+			}
+
 			currentTask := b.currentCleanupTask(taskKey)
 			installMode := cleanupTaskInstallIfEmpty
 			var expectedTask *CleanupTask
@@ -90,7 +108,8 @@ func (b *Bot) startInactiveCleanupRuntimeWithObservedOwner(channel *discordgo.Ch
 					return nil
 				}
 			} else {
-				if matchesInactiveCleanupTask(currentTask, interval, snapshotLastActivity) {
+				switch inactiveCleanupTaskGenerationState(currentTask, interval, snapshotLastActivity, targetGeneration) {
+				case inactiveCleanupTaskGenerationEqual, inactiveCleanupTaskGenerationFresh:
 					return nil
 				}
 				switch currentTask {
@@ -109,13 +128,7 @@ func (b *Bot) startInactiveCleanupRuntimeWithObservedOwner(channel *discordgo.Ch
 				installMode,
 				expectedTask,
 				func(cancel context.CancelFunc) *CleanupTask {
-					return &CleanupTask{
-						ChannelID: channel.ID,
-						Interval:  interval,
-						Mode:      CleanupModeInactive,
-						armedAt:   snapshotLastActivity,
-						cancel:    cancel,
-					}
+					return newInactiveCleanupTask(channel.ID, interval, snapshotLastActivity, targetGeneration, cancel)
 				},
 			)
 			if !installed {
@@ -133,8 +146,10 @@ func (b *Bot) startInactiveCleanupRuntimeWithObservedOwner(channel *discordgo.Ch
 		}
 
 		armedAt := normalizeTimePtr(config.LastActivity)
+		configGeneration := normalizeInactiveCleanupGeneration(config.ConfigGeneration)
 		currentTask := b.currentCleanupTask(taskKey)
-		if matchesInactiveCleanupTask(currentTask, config.Interval, armedAt) {
+		switch inactiveCleanupTaskGenerationState(currentTask, config.Interval, armedAt, configGeneration) {
+		case inactiveCleanupTaskGenerationEqual, inactiveCleanupTaskGenerationFresh:
 			return nil
 		}
 
@@ -149,13 +164,7 @@ func (b *Bot) startInactiveCleanupRuntimeWithObservedOwner(channel *discordgo.Ch
 			installMode,
 			currentTask,
 			func(cancel context.CancelFunc) *CleanupTask {
-				return &CleanupTask{
-					ChannelID: channel.ID,
-					Interval:  config.Interval,
-					Mode:      CleanupModeInactive,
-					armedAt:   armedAt,
-					cancel:    cancel,
-				}
+				return newInactiveCleanupTask(channel.ID, config.Interval, armedAt, configGeneration, cancel)
 			},
 		)
 		if !installed {
@@ -334,8 +343,64 @@ func (b *Bot) isExpectedTimerCleanupConfig(guildID, channelID string, expectedIn
 	return normalizeTimerGeneration(config.ConfigGeneration) == normalizeTimerGeneration(expectedGeneration), true
 }
 
-func matchesInactiveCleanupTask(task *CleanupTask, interval int, armedAt *time.Time) bool {
-	return task != nil && task.Mode == CleanupModeInactive && task.Interval == interval && timestampsEqual(task.armedAt, armedAt)
+func normalizeInactiveCleanupGeneration(generation int64) int64 {
+	return normalizeTimerGeneration(generation)
+}
+
+func inactiveCleanupTaskGeneration(task *CleanupTask) int64 {
+	if task == nil || task.Mode != CleanupModeInactive {
+		return 0
+	}
+
+	return normalizeInactiveCleanupGeneration(task.generation)
+}
+
+func newInactiveCleanupTask(channelID string, interval int, armedAt *time.Time, generation int64, cancel context.CancelFunc) *CleanupTask {
+	return &CleanupTask{
+		ChannelID:  channelID,
+		Interval:   interval,
+		Mode:       CleanupModeInactive,
+		armedAt:    normalizeTimePtr(armedAt),
+		generation: normalizeInactiveCleanupGeneration(generation),
+		cancel:     cancel,
+	}
+}
+
+func inactiveCleanupTaskGenerationState(task *CleanupTask, interval int, armedAt *time.Time, generation int64) inactiveCleanupTaskGenerationStateValue {
+	if task == nil || task.Mode != CleanupModeInactive || task.Interval != interval || !timestampsEqual(task.armedAt, armedAt) {
+		return inactiveCleanupTaskGenerationDifferentIdentity
+	}
+
+	taskGeneration := inactiveCleanupTaskGeneration(task)
+	targetGeneration := normalizeInactiveCleanupGeneration(generation)
+	switch {
+	case taskGeneration < targetGeneration:
+		return inactiveCleanupTaskGenerationStale
+	case taskGeneration > targetGeneration:
+		return inactiveCleanupTaskGenerationFresh
+	default:
+		return inactiveCleanupTaskGenerationEqual
+	}
+}
+
+func matchesInactiveCleanupTask(task *CleanupTask, interval int, armedAt *time.Time, generation int64) bool {
+	return inactiveCleanupTaskGenerationState(task, interval, armedAt, generation) == inactiveCleanupTaskGenerationEqual
+}
+
+func (b *Bot) inactiveCleanupConfigMatchesCurrent(guildID, channelID string, interval int, lastActivity *time.Time, generation int64) (bool, error) {
+	if lastActivity == nil {
+		return false, nil
+	}
+	if b.getChannelConfigFn == nil && b.db == nil {
+		return true, nil
+	}
+
+	_, matches, err := b.currentInactiveSnapshotConfig(guildID, channelID, interval, lastActivity, generation)
+	if err != nil {
+		return false, err
+	}
+
+	return matches, nil
 }
 
 func normalizeTimerGeneration(generation int64) int64 {
@@ -393,16 +458,19 @@ func matchesTimerCleanupTask(task *CleanupTask, interval int, generation int64) 
 	return task != nil && task.Mode == CleanupModeTimer && task.Interval == interval && timerCleanupTaskGeneration(task) == normalizeTimerGeneration(generation)
 }
 
-func (b *Bot) restartInactiveCleanupRuntimeIfCurrent(channel *discordgo.Channel, interval int, lastActivity *time.Time, expectedTask *CleanupTask) (bool, error) {
+func (b *Bot) restartInactiveCleanupRuntimeIfCurrent(channel *discordgo.Channel, interval int, lastActivity *time.Time, generation int64, expectedTask *CleanupTask) (bool, error) {
 	taskKey := fmt.Sprintf("%s:%s", channel.GuildID, channel.ID)
-	ctx, cancel := b.newCleanupTaskContext(b.backgroundContext())
-	task := &CleanupTask{
-		ChannelID: channel.ID,
-		Interval:  interval,
-		Mode:      CleanupModeInactive,
-		armedAt:   normalizeTimePtr(lastActivity),
-		cancel:    cancel,
+	matches, err := b.inactiveCleanupConfigMatchesCurrent(channel.GuildID, channel.ID, interval, lastActivity, generation)
+	if err != nil {
+		return false, err
 	}
+	if !matches {
+		return false, nil
+	}
+
+	ctx, cancel := b.newCleanupTaskContext(b.backgroundContext())
+	task := newInactiveCleanupTask(channel.ID, interval, lastActivity, generation, cancel)
+	var displacedTask *CleanupTask
 
 	b.cleanupTasksMux.Lock()
 	currentTask, exists := b.cleanupTasks[taskKey]
@@ -412,6 +480,11 @@ func (b *Bot) restartInactiveCleanupRuntimeIfCurrent(channel *discordgo.Channel,
 		cancel()
 		return false, nil
 	case expectedTask == nil && exists:
+		if inactiveCleanupTaskGenerationState(currentTask, interval, lastActivity, generation) == inactiveCleanupTaskGenerationEqual {
+			b.cleanupTasksMux.Unlock()
+			cancel()
+			return false, nil
+		}
 		b.cleanupTasksMux.Unlock()
 		cancel()
 		return false, nil
@@ -419,37 +492,48 @@ func (b *Bot) restartInactiveCleanupRuntimeIfCurrent(channel *discordgo.Channel,
 		b.cleanupTasksMux.Unlock()
 		cancel()
 		return false, nil
+	case expectedTask != nil:
+		switch inactiveCleanupTaskGenerationState(currentTask, interval, lastActivity, generation) {
+		case inactiveCleanupTaskGenerationEqual, inactiveCleanupTaskGenerationFresh:
+			b.cleanupTasksMux.Unlock()
+			cancel()
+			return false, nil
+		}
 	}
+	displacedTask = currentTask
 	b.setCleanupTaskLocked(taskKey, task)
 	if b.afterConditionalCleanupTaskSetFn != nil {
 		b.afterConditionalCleanupTaskSetFn(taskKey, task)
 	}
 	if ctx.Err() != nil {
-		delete(b.cleanupTasks, taskKey)
+		if displacedTask != nil {
+			b.setCleanupTaskLocked(taskKey, displacedTask)
+		} else {
+			delete(b.cleanupTasks, taskKey)
+		}
 		b.cleanupTasksMux.Unlock()
 		cancel()
 		return false, nil
 	}
 	b.cleanupTasksMux.Unlock()
 
-	if expectedTask != nil && expectedTask.cancel != nil {
-		expectedTask.cancel()
+	if displacedTask != nil && displacedTask.cancel != nil {
+		displacedTask.cancel()
 	}
 
 	b.launchInactiveCleanupRuntime(ctx, channel, taskKey, task)
 	return true, nil
 }
 
-func (b *Bot) restoreInactiveCleanupRuntimeIfMissing(parent context.Context, channel *discordgo.Channel, interval int, lastActivity *time.Time) bool {
+func (b *Bot) restoreInactiveCleanupRuntimeIfMissing(parent context.Context, channel *discordgo.Channel, interval int, lastActivity *time.Time, generation int64) bool {
 	taskKey := fmt.Sprintf("%s:%s", channel.GuildID, channel.ID)
-	ctx, cancel := b.newCleanupTaskContext(parent)
-	task := &CleanupTask{
-		ChannelID: channel.ID,
-		Interval:  interval,
-		Mode:      CleanupModeInactive,
-		armedAt:   normalizeTimePtr(lastActivity),
-		cancel:    cancel,
+	matches, err := b.inactiveCleanupConfigMatchesCurrent(channel.GuildID, channel.ID, interval, lastActivity, generation)
+	if err != nil || !matches {
+		return false
 	}
+
+	ctx, cancel := b.newCleanupTaskContext(parent)
+	task := newInactiveCleanupTask(channel.ID, interval, lastActivity, generation, cancel)
 
 	b.cleanupTasksMux.Lock()
 	if ctx.Err() != nil {
@@ -457,7 +541,12 @@ func (b *Bot) restoreInactiveCleanupRuntimeIfMissing(parent context.Context, cha
 		cancel()
 		return false
 	}
-	if _, exists := b.cleanupTasks[taskKey]; exists {
+	if currentTask, exists := b.cleanupTasks[taskKey]; exists {
+		if inactiveCleanupTaskGenerationState(currentTask, interval, lastActivity, generation) == inactiveCleanupTaskGenerationEqual {
+			b.cleanupTasksMux.Unlock()
+			cancel()
+			return false
+		}
 		b.cleanupTasksMux.Unlock()
 		cancel()
 		return false
@@ -518,7 +607,6 @@ func (b *Bot) launchInactiveCleanupRuntime(ctx context.Context, channel *discord
 				b.discardCurrentCleanupTask(taskKey, task)
 				return
 			}
-
 			break
 		}
 
@@ -857,11 +945,42 @@ func (b *Bot) retireTerminalInactiveCleanupTask(guildID, channelID, taskKey stri
 		return false, nil
 	}
 
-	return b.retirePersistedInactiveCleanupConfig(guildID, channelID, task.Interval, task.armedAt)
+	return b.retirePersistedInactiveCleanupConfigWithGeneration(guildID, channelID, task.Interval, task.armedAt, inactiveCleanupTaskGeneration(task))
 }
 
 func (b *Bot) retirePersistedInactiveCleanupConfig(guildID, channelID string, expectedInterval int, expectedLastActivity *time.Time) (bool, error) {
 	retired, err := b.removeChannelConfigIfMatches(guildID, channelID, CleanupModeInactive, expectedInterval, expectedLastActivity)
+	if err != nil {
+		return false, fmt.Errorf("failed to retire inactive cleanup config: %w", err)
+	}
+
+	return retired, nil
+}
+
+func (b *Bot) retirePersistedInactiveCleanupConfigWithGeneration(guildID, channelID string, expectedInterval int, expectedLastActivity *time.Time, expectedGeneration int64) (bool, error) {
+	expectedGeneration = normalizeInactiveCleanupGeneration(expectedGeneration)
+
+	if b.removeChannelConfigIfMatchesFn != nil {
+		matches, err := b.inactiveCleanupConfigMatchesCurrent(guildID, channelID, expectedInterval, expectedLastActivity, expectedGeneration)
+		if err != nil {
+			return false, fmt.Errorf("failed to retire inactive cleanup config: %w", err)
+		}
+		if !matches {
+			return false, nil
+		}
+
+		retired, err := b.removeChannelConfigIfMatchesFn(guildID, channelID, CleanupModeInactive, expectedInterval, expectedLastActivity)
+		if err != nil {
+			return false, fmt.Errorf("failed to retire inactive cleanup config: %w", err)
+		}
+
+		return retired, nil
+	}
+	if b.db == nil {
+		return false, nil
+	}
+
+	retired, err := b.db.RemoveChannelConfigIfMatches(guildID, channelID, CleanupModeInactive, expectedInterval, expectedLastActivity, expectedGeneration)
 	if err != nil {
 		return false, fmt.Errorf("failed to retire inactive cleanup config: %w", err)
 	}
@@ -885,10 +1004,11 @@ func (b *Bot) cancelCleanupTaskRuntime(guildID, channelID string) {
 }
 
 type cleanupStopConfigSnapshot struct {
-	mode            string
-	interval        int
-	lastActivity    *time.Time
-	timerGeneration int64
+	mode               string
+	interval           int
+	lastActivity       *time.Time
+	inactiveGeneration int64
+	timerGeneration    int64
 }
 
 func (b *Bot) observeCleanupStopConfigSnapshot(guildID, channelID string) (*cleanupStopConfigSnapshot, bool, error) {
@@ -915,6 +1035,7 @@ func (b *Bot) observeCleanupStopConfigSnapshot(guildID, channelID string) (*clea
 	}
 	if mode == CleanupModeInactive {
 		snapshot.lastActivity = normalizeTimePtr(config.LastActivity)
+		snapshot.inactiveGeneration = normalizeInactiveCleanupGeneration(config.ConfigGeneration)
 	} else {
 		snapshot.timerGeneration = normalizeTimerGeneration(config.ConfigGeneration)
 	}
@@ -957,7 +1078,7 @@ func (b *Bot) removePersistedCleanupStopSnapshot(guildID, channelID string, snap
 
 	switch snapshot.mode {
 	case CleanupModeInactive:
-		return b.removeChannelConfigIfMatches(guildID, channelID, CleanupModeInactive, snapshot.interval, snapshot.lastActivity)
+		return b.retirePersistedInactiveCleanupConfigWithGeneration(guildID, channelID, snapshot.interval, snapshot.lastActivity, snapshot.inactiveGeneration)
 	case CleanupModeTimer:
 		return b.retirePersistedTimerCleanupConfigWithGeneration(guildID, channelID, snapshot.interval, snapshot.timerGeneration)
 	default:
@@ -987,7 +1108,12 @@ func (b *Bot) cleanupStopSnapshotMatchesCurrentConfig(guildID, channelID string,
 	}
 
 	if snapshot.mode == CleanupModeInactive {
-		return timestampsEqual(config.LastActivity, snapshot.lastActivity), nil
+		_, matches, err := b.currentInactiveSnapshotConfig(guildID, channelID, snapshot.interval, snapshot.lastActivity, snapshot.inactiveGeneration)
+		if err != nil {
+			return false, err
+		}
+
+		return matches, nil
 	}
 
 	return normalizeTimerGeneration(config.ConfigGeneration) == snapshot.timerGeneration, nil
@@ -1008,7 +1134,7 @@ func (b *Bot) maybeRestoreCleanupRuntimeAfterStopFailure(guildID, channelID, tas
 
 	switch snapshot.mode {
 	case CleanupModeInactive:
-		b.launchInactiveStartupRestore(guildID, channelID, snapshot.interval, snapshot.lastActivity)
+		b.launchInactiveStartupRestoreWithGeneration(guildID, channelID, snapshot.interval, snapshot.lastActivity, snapshot.inactiveGeneration)
 	case CleanupModeTimer:
 		b.launchTimerStartupRestore(guildID, channelID, 0)
 	}
@@ -1112,7 +1238,12 @@ func (b *Bot) executeInactiveCleanup(ctx context.Context, channel *discordgo.Cha
 		return err
 	}
 
-	if !b.isCleanupTaskCurrent(taskKey, task) {
+	shouldContinue, err = b.shouldContinueCleanupRun(ctx, channel.GuildID, channel.ID, taskKey, task, armedLastActivity)
+	if err != nil {
+		return err
+	}
+	if !shouldContinue {
+		b.discardCurrentCleanupTask(taskKey, task)
 		return nil
 	}
 
@@ -1290,6 +1421,9 @@ func (b *Bot) shouldContinueCleanupRun(ctx context.Context, guildID, channelID, 
 		return false, nil
 	}
 	if normalizedMode != CleanupModeInactive || config.Interval != task.Interval {
+		return false, nil
+	}
+	if normalizeInactiveCleanupGeneration(config.ConfigGeneration) != inactiveCleanupTaskGeneration(task) {
 		return false, nil
 	}
 

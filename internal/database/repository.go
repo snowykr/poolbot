@@ -186,62 +186,31 @@ func (d *Database) UpdateLastActivityIfInactiveAndEnabled(guildID, channelID str
 	normalized := normalizeLastActivityTimestamp(*lastActivity)
 	lastActivity = &normalized
 
-	tx, err := d.db.Begin()
-	if err != nil {
-		return nil, fmt.Errorf("failed to begin conditional last activity update: %w", err)
-	}
-	committed := false
-	defer func() {
-		if !committed {
-			_ = tx.Rollback()
-		}
-	}()
-
 	query := `
 		UPDATE channels
-		SET last_activity = $1, updated_at = CURRENT_TIMESTAMP
+		SET last_activity = $1,
+		    config_generation = config_generation + 1,
+		    updated_at = CURRENT_TIMESTAMP
 		WHERE guild_id = $2
 		  AND channel_id = $3
 		  AND enabled = true
 		  AND LOWER(TRIM(option)) IN ('inactive', 'periodic')
 		  AND (last_activity IS NULL OR last_activity < $1)
+		RETURNING 'inactive', interval, config_generation
 	`
 
-	result, err := tx.Exec(query, lastActivity, guildID, channelID)
+	var decision models.InactiveRearmDecision
+	err := d.db.QueryRow(query, lastActivity, guildID, channelID).Scan(
+		&decision.Option,
+		&decision.Interval,
+		&decision.ConfigGeneration,
+	)
+	if err == sql.ErrNoRows {
+		return nil, nil
+	}
 	if err != nil {
 		return nil, fmt.Errorf("failed to conditionally update last activity: %w", err)
 	}
-
-	rowsAffected, err := result.RowsAffected()
-	if err != nil {
-		return nil, fmt.Errorf("failed to get rows affected for conditional last activity update: %w", err)
-	}
-	if rowsAffected == 0 {
-		if err := tx.Commit(); err != nil {
-			return nil, fmt.Errorf("failed to finalize no-op last activity update: %w", err)
-		}
-		committed = true
-		return nil, nil
-	}
-
-	var decision models.InactiveRearmDecision
-	// This follow-up read intentionally stays in the same PostgreSQL transaction.
-	// Once the update above affects the row, same-row writers stay blocked until this transaction ends.
-	err = tx.QueryRow(
-		`SELECT option, interval FROM channels WHERE guild_id = $1 AND channel_id = $2`,
-		guildID,
-		channelID,
-	).Scan(&decision.Option, &decision.Interval)
-	if err == sql.ErrNoRows {
-		return nil, fmt.Errorf("failed to load rearm decision after last activity update: missing row")
-	}
-	if err != nil {
-		return nil, fmt.Errorf("failed to load rearm decision after last activity update: %w", err)
-	}
-	if err := tx.Commit(); err != nil {
-		return nil, fmt.Errorf("failed to commit conditional last activity update: %w", err)
-	}
-	committed = true
 
 	return &decision, nil
 }
@@ -283,9 +252,9 @@ func int64Ptr(value int64) *int64 {
 }
 
 // RemoveChannelConfigIfMatches deletes a stored config only if the current row still matches the expected cleanup state.
-func (d *Database) RemoveChannelConfigIfMatches(guildID, channelID, expectedMode string, expectedInterval int, expectedLastActivity *time.Time, expectedTimerGeneration ...int64) (bool, error) {
-	if len(expectedTimerGeneration) > 1 {
-		return false, fmt.Errorf("expected at most one timer generation, got %d", len(expectedTimerGeneration))
+func (d *Database) RemoveChannelConfigIfMatches(guildID, channelID, expectedMode string, expectedInterval int, expectedLastActivity *time.Time, expectedConfigGeneration ...int64) (bool, error) {
+	if len(expectedConfigGeneration) > 1 {
+		return false, fmt.Errorf("expected at most one config generation, got %d", len(expectedConfigGeneration))
 	}
 
 	normalizedMode := strings.TrimSpace(strings.ToLower(expectedMode))
@@ -315,9 +284,13 @@ func (d *Database) RemoveChannelConfigIfMatches(guildID, channelID, expectedMode
 		query += " AND last_activity IS NOT DISTINCT FROM $4"
 		args = append(args, expectedLastActivity)
 	}
-	if normalizedMode == "timer" && len(expectedTimerGeneration) == 1 {
+	if len(expectedConfigGeneration) == 1 {
+		normalizedExpectedGeneration := expectedConfigGeneration[0]
+		if normalizedExpectedGeneration < 1 {
+			normalizedExpectedGeneration = 1
+		}
 		query += fmt.Sprintf(" AND config_generation = $%d", len(args)+1)
-		args = append(args, expectedTimerGeneration[0])
+		args = append(args, normalizedExpectedGeneration)
 	}
 
 	result, err := d.db.Exec(query, args...)

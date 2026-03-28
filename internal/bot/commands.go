@@ -334,7 +334,12 @@ func (b *Bot) applyAutoCleanupConfig(channel *discordgo.Channel, mode string, in
 
 	if mode == CleanupModeInactive {
 		lastActivity := now
-		return b.dispatchInactiveCleanupRuntimeForCommand(channel, interval, &lastActivity, observedOwner)
+		persistedGeneration := defaultTimerGeneration
+		if config.ConfigGeneration != nil {
+			persistedGeneration = *config.ConfigGeneration
+		}
+
+		return b.dispatchInactiveCleanupRuntimeForCommand(channel, interval, &lastActivity, observedOwner, persistedGeneration)
 	}
 
 	persistedGeneration := defaultTimerGeneration

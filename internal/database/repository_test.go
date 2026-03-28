@@ -97,6 +97,39 @@ func TestClearLastActivityIfMatches(t *testing.T) {
 		assertLastActivity(t, db.db, &stored)
 	})
 
+	t.Run("matching timestamp clears regardless of config generation", func(t *testing.T) {
+		db := newTestDatabase(t)
+		stored := time.Date(2026, time.March, 11, 16, 0, 0, 654321000, time.UTC)
+		expected := time.Date(2026, time.March, 11, 16, 0, 0, 654321999, time.UTC)
+		insertChannel(t, db.db, "inactive", 600, &stored)
+
+		const advancedGeneration int64 = 9
+		if _, err := db.db.Exec(`
+				UPDATE channels
+				SET config_generation = $3
+				WHERE guild_id = $1 AND channel_id = $2
+			`, "guild-1", "channel-1", advancedGeneration); err != nil {
+			t.Fatalf("failed to seed inactive config_generation: %v", err)
+		}
+
+		cleared, err := db.ClearLastActivityIfMatches("guild-1", "channel-1", &expected)
+		if err != nil {
+			t.Fatalf("ClearLastActivityIfMatches returned error: %v", err)
+		}
+		if !cleared {
+			t.Fatal("expected clear to keep matching only the original last_activity snapshot")
+		}
+
+		assertLastActivity(t, db.db, nil)
+		assertChannelRow(t, db.db, &channelRow{
+			Enabled:          true,
+			Option:           "inactive",
+			Interval:         600,
+			LastActivity:     nil,
+			ConfigGeneration: int64Ptr(advancedGeneration),
+		})
+	})
+
 	t.Run("nil snapshot matches nil value", func(t *testing.T) {
 		db := newTestDatabase(t)
 		insertChannel(t, db.db, "timer", 600, nil)
@@ -403,6 +436,12 @@ func TestInactiveEnableSetsCurrentLastActivity(t *testing.T) {
 		if decision == nil {
 			t.Fatal("expected replace-path timestamp to advance with newer activity")
 		}
+		if decision.Option != "inactive" {
+			t.Fatalf("expected normalized inactive rearm decision, got %+v", decision)
+		}
+		if decision.ConfigGeneration != 2 {
+			t.Fatalf("expected replace-path timestamp to advance generation to 2, got %+v", decision)
+		}
 
 		expected := updatedAt.UTC().Truncate(time.Microsecond)
 		assertLastActivity(t, db.db, &expected)
@@ -425,15 +464,26 @@ func TestUpdateLastActivityIfInactiveAndEnabled(t *testing.T) {
 		if decision.Option != "inactive" || decision.Interval != 600 {
 			t.Fatalf("expected inactive rearm decision with interval 600, got %+v", decision)
 		}
+		if decision.ConfigGeneration != 2 {
+			t.Fatalf("expected inactive rearm decision generation 2, got %+v", decision)
+		}
 
 		assertLastActivity(t, db.db, &now)
 	})
 
-	t.Run("updates active inactive row", func(t *testing.T) {
+	t.Run("updates active inactive row and returns advanced generation", func(t *testing.T) {
 		db := newTestDatabase(t)
 		stored := time.Date(2026, time.March, 11, 16, 0, 0, 0, time.UTC)
 		updatedAt := time.Date(2026, time.March, 11, 17, 0, 0, 123456000, time.UTC)
 		insertChannel(t, db.db, "inactive", 600, &stored)
+		const startingGeneration int64 = 7
+		if _, err := db.db.Exec(`
+				UPDATE channels
+				SET config_generation = $3
+				WHERE guild_id = $1 AND channel_id = $2
+			`, "guild-1", "channel-1", startingGeneration); err != nil {
+			t.Fatalf("failed to seed inactive config_generation: %v", err)
+		}
 
 		decision, err := db.UpdateLastActivityIfInactiveAndEnabled("guild-1", "channel-1", &updatedAt)
 		if err != nil {
@@ -445,8 +495,17 @@ func TestUpdateLastActivityIfInactiveAndEnabled(t *testing.T) {
 		if decision.Option != "inactive" || decision.Interval != 600 {
 			t.Fatalf("expected inactive rearm decision with interval 600, got %+v", decision)
 		}
+		if decision.ConfigGeneration != startingGeneration+1 {
+			t.Fatalf("expected inactive rearm decision generation %d, got %+v", startingGeneration+1, decision)
+		}
 
-		assertLastActivity(t, db.db, &updatedAt)
+		assertChannelRow(t, db.db, &channelRow{
+			Enabled:          true,
+			Option:           "inactive",
+			Interval:         600,
+			LastActivity:     &updatedAt,
+			ConfigGeneration: int64Ptr(startingGeneration + 1),
+		})
 	})
 
 	t.Run("skips equal timestamp", func(t *testing.T) {
@@ -528,8 +587,11 @@ func TestUpdateLastActivityIfInactiveAndEnabled(t *testing.T) {
 		if decision == nil {
 			t.Fatal("expected legacy periodic row to be updated")
 		}
-		if decision.Option != "periodic" || decision.Interval != 600 {
-			t.Fatalf("expected periodic rearm decision with interval 600, got %+v", decision)
+		if decision.Option != "inactive" || decision.Interval != 600 {
+			t.Fatalf("expected normalized inactive rearm decision with interval 600, got %+v", decision)
+		}
+		if decision.ConfigGeneration != 2 {
+			t.Fatalf("expected normalized inactive rearm decision generation 2, got %+v", decision)
 		}
 
 		assertLastActivity(t, db.db, &now)
@@ -651,6 +713,38 @@ func TestRemoveChannelConfigIfMatches(t *testing.T) {
 		assertChannelRow(t, db.db, &channelRow{Enabled: true, Option: "inactive", Interval: 600, LastActivity: &updated})
 	})
 
+	t.Run("inactive generation mismatch keeps row", func(t *testing.T) {
+		db := newTestDatabase(t)
+		armedAt := time.Date(2026, time.March, 11, 16, 10, 0, 123456000, time.UTC)
+		insertChannel(t, db.db, "inactive", 600, &armedAt)
+
+		const storedGeneration int64 = 7
+		const staleGeneration int64 = 6
+		if _, err := db.db.Exec(`
+				UPDATE channels
+				SET config_generation = $3
+				WHERE guild_id = $1 AND channel_id = $2
+			`, "guild-1", "channel-1", storedGeneration); err != nil {
+			t.Fatalf("failed to seed inactive config_generation: %v", err)
+		}
+
+		removed, err := db.RemoveChannelConfigIfMatches("guild-1", "channel-1", "inactive", 600, &armedAt, staleGeneration)
+		if err != nil {
+			t.Fatalf("RemoveChannelConfigIfMatches returned error: %v", err)
+		}
+		if removed {
+			t.Fatal("expected stale inactive generation not to remove row")
+		}
+
+		assertChannelRow(t, db.db, &channelRow{
+			Enabled:          true,
+			Option:           "inactive",
+			Interval:         600,
+			LastActivity:     &armedAt,
+			ConfigGeneration: int64Ptr(storedGeneration),
+		})
+	})
+
 	t.Run("skips changed timer interval", func(t *testing.T) {
 		db := newTestDatabase(t)
 		insertChannel(t, db.db, "timer", 600, nil)
@@ -731,11 +825,69 @@ func TestRemoveChannelConfigIfMatchesTimerDeletesOnMatchingGeneration(t *testing
 	assertChannelRow(t, db.db, nil)
 }
 
+func TestRemoveChannelConfigIfMatchesInactiveRequiresGenerationMatch(t *testing.T) {
+	db := newTestDatabase(t)
+	armedAt := time.Date(2026, time.March, 11, 16, 10, 0, 123456000, time.UTC)
+	insertChannel(t, db.db, "inactive", 600, &armedAt)
+
+	const storedGeneration int64 = 7
+	const staleGeneration int64 = 6
+	if _, err := db.db.Exec(`
+		UPDATE channels
+		SET config_generation = $3
+		WHERE guild_id = $1 AND channel_id = $2
+	`, "guild-1", "channel-1", storedGeneration); err != nil {
+		t.Fatalf("failed to seed inactive config_generation: %v", err)
+	}
+
+	removed, err := db.RemoveChannelConfigIfMatches("guild-1", "channel-1", "inactive", 600, &armedAt, staleGeneration)
+	if err != nil {
+		t.Fatalf("RemoveChannelConfigIfMatches returned error: %v", err)
+	}
+	if removed {
+		t.Fatal("expected stale inactive generation not to remove row")
+	}
+
+	assertChannelRow(t, db.db, &channelRow{
+		Enabled:          true,
+		Option:           "inactive",
+		Interval:         600,
+		LastActivity:     &armedAt,
+		ConfigGeneration: int64Ptr(storedGeneration),
+	})
+}
+
+func TestRemoveChannelConfigIfMatchesInactiveDeletesOnMatchingGeneration(t *testing.T) {
+	db := newTestDatabase(t)
+	armedAt := time.Date(2026, time.March, 11, 16, 10, 0, 123456000, time.UTC)
+	insertChannel(t, db.db, "inactive", 600, &armedAt)
+
+	const storedGeneration int64 = 7
+	if _, err := db.db.Exec(`
+		UPDATE channels
+		SET config_generation = $3
+		WHERE guild_id = $1 AND channel_id = $2
+	`, "guild-1", "channel-1", storedGeneration); err != nil {
+		t.Fatalf("failed to seed inactive config_generation: %v", err)
+	}
+
+	removed, err := db.RemoveChannelConfigIfMatches("guild-1", "channel-1", "inactive", 600, &armedAt, storedGeneration)
+	if err != nil {
+		t.Fatalf("RemoveChannelConfigIfMatches returned error: %v", err)
+	}
+	if !removed {
+		t.Fatal("expected matching inactive generation to remove row")
+	}
+
+	assertChannelRow(t, db.db, nil)
+}
+
 type channelRow struct {
-	Enabled      bool
-	Option       string
-	Interval     int
-	LastActivity *time.Time
+	Enabled          bool
+	Option           string
+	Interval         int
+	LastActivity     *time.Time
+	ConfigGeneration *int64
 }
 
 func newTestDatabase(t *testing.T) *Database {
@@ -860,17 +1012,18 @@ func assertChannelRow(t *testing.T, db *sql.DB, expected *channelRow) {
 	t.Helper()
 
 	var (
-		enabled      bool
-		option       string
-		interval     int
-		lastActivity sql.NullTime
+		enabled          bool
+		option           string
+		interval         int
+		configGeneration int64
+		lastActivity     sql.NullTime
 	)
 
 	err := db.QueryRow(`
-		SELECT enabled, option, interval, last_activity
+		SELECT enabled, option, interval, config_generation, last_activity
 		FROM channels
 		WHERE guild_id = $1 AND channel_id = $2
-	`, "guild-1", "channel-1").Scan(&enabled, &option, &interval, &lastActivity)
+	`, "guild-1", "channel-1").Scan(&enabled, &option, &interval, &configGeneration, &lastActivity)
 	if expected == nil {
 		if err == sql.ErrNoRows {
 			return
@@ -892,6 +1045,9 @@ func assertChannelRow(t *testing.T, db *sql.DB, expected *channelRow) {
 	}
 	if interval != expected.Interval {
 		t.Fatalf("expected interval=%d, got %d", expected.Interval, interval)
+	}
+	if expected.ConfigGeneration != nil && configGeneration != *expected.ConfigGeneration {
+		t.Fatalf("expected config_generation=%d, got %d", *expected.ConfigGeneration, configGeneration)
 	}
 
 	if expected.LastActivity == nil {

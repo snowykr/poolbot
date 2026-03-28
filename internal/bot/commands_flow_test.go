@@ -811,21 +811,24 @@ func TestApplyAutoCleanupConfigReplacesObservedTimerOwnerOnTransientInactiveVali
 	b.cancelCleanupTaskRuntime(channel.GuildID, channel.ID)
 }
 
-func TestApplyAutoCleanupConfigReplacesObservedInactiveOwnerOnTransientInactiveValidationFailure(t *testing.T) {
+func TestApplyAutoCleanupConfigReplacesObservedInactiveOwnerOnTransientInactiveValidationFailureWithPersistedGeneration(t *testing.T) {
 	b := newTestBot()
 	channel := &discordgo.Channel{ID: "channel-1", GuildID: "guild-1", Name: "inactive-room"}
 	taskKey := fmt.Sprintf("%s:%s", channel.GuildID, channel.ID)
+	observedGeneration := int64(1)
+	persistedGeneration := int64(2)
 	observedArmedAt := time.Date(2026, time.March, 12, 8, 0, 0, 0, time.UTC)
 	observedCancelled := 0
 	observedTask := &CleanupTask{
 		ChannelID: channel.ID,
-		Interval:  600,
+		Interval:  300,
 		Mode:      CleanupModeInactive,
 		armedAt:   normalizeTimePtr(&observedArmedAt),
 		cancel: func() {
 			observedCancelled++
 		},
 	}
+	observedTask.generation = observedGeneration
 	b.cleanupTasks[taskKey] = observedTask
 
 	lookupCalls := 0
@@ -841,6 +844,7 @@ func TestApplyAutoCleanupConfigReplacesObservedInactiveOwnerOnTransientInactiveV
 		if config.LastActivity != nil {
 			t.Fatalf("expected inactive config write not to persist last activity directly, got %v", config.LastActivity)
 		}
+		config.ConfigGeneration = &persistedGeneration
 		return nil
 	}
 	b.getChannelConfigFn = func(string, string) (*models.Channel, error) {
@@ -893,6 +897,9 @@ func TestApplyAutoCleanupConfigReplacesObservedInactiveOwnerOnTransientInactiveV
 	}
 	if !timestampsEqual(task.armedAt, &requestedAt) {
 		t.Fatalf("expected replacement inactive runtime to preserve requested snapshot %v, got %v", requestedAt, task.armedAt)
+	}
+	if got := inactiveCleanupTaskGeneration(task); got != persistedGeneration {
+		t.Fatalf("expected replacement inactive runtime generation %d, got %d", persistedGeneration, got)
 	}
 
 	b.cancelCleanupTaskRuntime(channel.GuildID, channel.ID)
@@ -1218,10 +1225,11 @@ func TestApplyAutoCleanupConfigReplacesObservedSameIntervalTimerOwnerOnTransient
 	b.cancelCleanupTaskRuntime(channel.GuildID, channel.ID)
 }
 
-func TestApplyAutoCleanupConfigInstallsRuntimeWhenTransientValidationFailsAndSlotIsEmpty(t *testing.T) {
+func TestApplyAutoCleanupConfigInstallsInactiveRuntimeWhenTransientValidationFailsAndSlotIsEmptyWithPersistedGeneration(t *testing.T) {
 	b := newTestBot()
 	channel := &discordgo.Channel{ID: "channel-1", GuildID: "guild-1", Name: "inactive-room"}
 	taskKey := fmt.Sprintf("%s:%s", channel.GuildID, channel.ID)
+	persistedGeneration := int64(2)
 	lookupCalls := 0
 	waitObserved := make(chan struct{}, 1)
 	var requestedAt time.Time
@@ -1233,6 +1241,7 @@ func TestApplyAutoCleanupConfigInstallsRuntimeWhenTransientValidationFailsAndSlo
 		if !config.Enabled || config.Option != CleanupModeInactive || config.Interval != 300 {
 			t.Fatalf("unexpected inactive config write: %+v", config)
 		}
+		config.ConfigGeneration = &persistedGeneration
 		return nil
 	}
 	b.getChannelConfigFn = func(string, string) (*models.Channel, error) {
@@ -1281,6 +1290,9 @@ func TestApplyAutoCleanupConfigInstallsRuntimeWhenTransientValidationFailsAndSlo
 	}
 	if !timestampsEqual(task.armedAt, &requestedAt) {
 		t.Fatalf("expected fallback inactive runtime to preserve requested snapshot %v, got %v", requestedAt, task.armedAt)
+	}
+	if got := inactiveCleanupTaskGeneration(task); got != persistedGeneration {
+		t.Fatalf("expected fallback inactive runtime generation %d, got %d", persistedGeneration, got)
 	}
 
 	b.cancelCleanupTaskRuntime(channel.GuildID, channel.ID)
