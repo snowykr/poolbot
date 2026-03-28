@@ -59,30 +59,35 @@ func Close() error {
 	return nil
 }
 
+// Debug logs a formatted debug-level message.
 func Debug(format string, args ...interface{}) {
 	if log != nil {
 		log.Debugf(format, args...)
 	}
 }
 
+// Info logs a formatted info-level message.
 func Info(format string, args ...interface{}) {
 	if log != nil {
 		log.Infof(format, args...)
 	}
 }
 
+// Warn logs a formatted warning-level message.
 func Warn(format string, args ...interface{}) {
 	if log != nil {
 		log.Warnf(format, args...)
 	}
 }
 
+// Error logs a formatted error-level message.
 func Error(format string, args ...interface{}) {
 	if log != nil {
 		log.Errorf(format, args...)
 	}
 }
 
+// Fatal logs a formatted fatal-level message and exits.
 func Fatal(format string, args ...interface{}) {
 	if log != nil {
 		log.Fatalf(format, args...)

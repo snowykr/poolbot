@@ -15,8 +15,8 @@ type DatabaseError struct {
 	Timestamp time.Time              `json:"timestamp"`
 	Context   map[string]interface{} `json:"context,omitempty"`
 	// Database-specific fields
-	Query     string `json:"query,omitempty"`
-	Table     string `json:"table,omitempty"`
+	Query string `json:"query,omitempty"`
+	Table string `json:"table,omitempty"`
 }
 
 // Error implements the error interface

@@ -5,6 +5,7 @@ import (
 	"embed"
 	"fmt"
 
+	// Register the pgx driver for database/sql connections.
 	_ "github.com/jackc/pgx/v5/stdlib"
 	"poolbot/internal/logger"
 )
@@ -59,6 +60,8 @@ func (d *Database) Migrate() error {
 	}{
 		{1, "migrations/001_initial_schema.sql"},
 		{2, "migrations/002_add_tts_tables.sql"},
+		{3, "migrations/003_cleanup_mode_canonicalization.sql"},
+		{4, "migrations/004_add_channel_config_generation.sql"},
 	}
 
 	appliedCount := 0

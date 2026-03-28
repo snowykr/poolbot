@@ -12,43 +12,43 @@ type ErrorCode string
 // Error categories and codes
 const (
 	// Database error codes
-	ErrDatabaseConnection   ErrorCode = "DB_CONNECTION"
-	ErrDatabaseTransaction  ErrorCode = "DB_TRANSACTION"
-	ErrDatabaseQuery        ErrorCode = "DB_QUERY"
-	ErrDatabaseMigration    ErrorCode = "DB_MIGRATION"
-	ErrDatabaseNotFound     ErrorCode = "DB_NOT_FOUND"
-	ErrDatabaseConstraint   ErrorCode = "DB_CONSTRAINT"
+	ErrDatabaseConnection  ErrorCode = "DB_CONNECTION"
+	ErrDatabaseTransaction ErrorCode = "DB_TRANSACTION"
+	ErrDatabaseQuery       ErrorCode = "DB_QUERY"
+	ErrDatabaseMigration   ErrorCode = "DB_MIGRATION"
+	ErrDatabaseNotFound    ErrorCode = "DB_NOT_FOUND"
+	ErrDatabaseConstraint  ErrorCode = "DB_CONSTRAINT"
 
 	// Discord API error codes
-	ErrDiscordRateLimit     ErrorCode = "DISCORD_RATE_LIMIT"
-	ErrDiscordPermission    ErrorCode = "DISCORD_PERMISSION"
-	ErrDiscordNetwork       ErrorCode = "DISCORD_NETWORK"
-	ErrDiscordInvalidToken  ErrorCode = "DISCORD_INVALID_TOKEN"
+	ErrDiscordRateLimit       ErrorCode = "DISCORD_RATE_LIMIT"
+	ErrDiscordPermission      ErrorCode = "DISCORD_PERMISSION"
+	ErrDiscordNetwork         ErrorCode = "DISCORD_NETWORK"
+	ErrDiscordInvalidToken    ErrorCode = "DISCORD_INVALID_TOKEN"
 	ErrDiscordChannelNotFound ErrorCode = "DISCORD_CHANNEL_NOT_FOUND"
-	ErrDiscordMessageFetch  ErrorCode = "DISCORD_MESSAGE_FETCH"
-	ErrDiscordMessageDelete ErrorCode = "DISCORD_MESSAGE_DELETE"
-	ErrDiscordSessionOpen   ErrorCode = "DISCORD_SESSION_OPEN"
+	ErrDiscordMessageFetch    ErrorCode = "DISCORD_MESSAGE_FETCH"
+	ErrDiscordMessageDelete   ErrorCode = "DISCORD_MESSAGE_DELETE"
+	ErrDiscordSessionOpen     ErrorCode = "DISCORD_SESSION_OPEN"
 
 	// Config error codes
-	ErrConfigInvalid        ErrorCode = "CONFIG_INVALID"
-	ErrConfigMissing        ErrorCode = "CONFIG_MISSING"
-	ErrConfigParse          ErrorCode = "CONFIG_PARSE"
-	ErrConfigTimezone       ErrorCode = "CONFIG_TIMEZONE"
+	ErrConfigInvalid  ErrorCode = "CONFIG_INVALID"
+	ErrConfigMissing  ErrorCode = "CONFIG_MISSING"
+	ErrConfigParse    ErrorCode = "CONFIG_PARSE"
+	ErrConfigTimezone ErrorCode = "CONFIG_TIMEZONE"
 
 	// Task error codes
-	ErrTaskAlreadyRunning   ErrorCode = "TASK_ALREADY_RUNNING"
-	ErrTaskNotFound         ErrorCode = "TASK_NOT_FOUND"
-	ErrTaskCancelled        ErrorCode = "TASK_CANCELLED"
-	ErrTaskFailed           ErrorCode = "TASK_FAILED"
-	ErrTaskStartFailed      ErrorCode = "TASK_START_FAILED"
-	ErrTaskStopFailed       ErrorCode = "TASK_STOP_FAILED"
+	ErrTaskAlreadyRunning ErrorCode = "TASK_ALREADY_RUNNING"
+	ErrTaskNotFound       ErrorCode = "TASK_NOT_FOUND"
+	ErrTaskCancelled      ErrorCode = "TASK_CANCELLED"
+	ErrTaskFailed         ErrorCode = "TASK_FAILED"
+	ErrTaskStartFailed    ErrorCode = "TASK_START_FAILED"
+	ErrTaskStopFailed     ErrorCode = "TASK_STOP_FAILED"
 
 	// Validation error codes
-	ErrInvalidInterval      ErrorCode = "INVALID_INTERVAL"
-	ErrInvalidChannelID     ErrorCode = "INVALID_CHANNEL_ID"
-	ErrInvalidGuildID       ErrorCode = "INVALID_GUILD_ID"
-	ErrInvalidDuration      ErrorCode = "INVALID_DURATION"
-	ErrInvalidInput         ErrorCode = "INVALID_INPUT"
+	ErrInvalidInterval  ErrorCode = "INVALID_INTERVAL"
+	ErrInvalidChannelID ErrorCode = "INVALID_CHANNEL_ID"
+	ErrInvalidGuildID   ErrorCode = "INVALID_GUILD_ID"
+	ErrInvalidDuration  ErrorCode = "INVALID_DURATION"
+	ErrInvalidInput     ErrorCode = "INVALID_INPUT"
 )
 
 // ErrorCategory represents the classification of an error

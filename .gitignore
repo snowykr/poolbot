@@ -22,9 +22,6 @@ poolbot
 
 # Database files
 data/
-*.db
-*.db-shm
-*.db-wal
 
 # Logs
 logs/
@@ -45,6 +42,7 @@ logs/
 Thumbs.db
 .claude
 .mcp.json
+.sisyphus/
 
 # Temporary files
 *.tmp

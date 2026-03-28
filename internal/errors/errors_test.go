@@ -169,7 +169,7 @@ func TestIsCritical(t *testing.T) {
 		},
 		{
 			name:     "critical DatabaseError",
-			err:      NewDatabaseConnectionError(errors.New("test"), "/data/db.sqlite"),
+			err:      NewDatabaseConnectionError(errors.New("test"), "postgres://poolbot@localhost:5432/poolbot"),
 			expected: true,
 		},
 		{

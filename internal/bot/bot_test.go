@@ -1,0 +1,4666 @@
+package bot
+
+import (
+	"context"
+	"fmt"
+	"net/http"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/bwmarrin/discordgo"
+	"poolbot/internal/models"
+)
+
+func terminalChannelLookupError(statusCode int, code int, message string) error {
+	return &discordgo.RESTError{
+		Response: &http.Response{StatusCode: statusCode},
+		Message:  &discordgo.APIErrorMessage{Code: code, Message: message},
+	}
+}
+
+func TestLoadPersistentDataRestoresInactiveRuntimeWithoutPersistenceWrite(t *testing.T) {
+	lastActivity := normalizeTimestamp(time.Now())
+	channel := &discordgo.Channel{ID: "channel-1", GuildID: "guild-1", Name: "inactive-room"}
+	taskKey := fmt.Sprintf("%s:%s", channel.GuildID, channel.ID)
+
+	b := newTestBot()
+	b.getAllEnabledChannelsFn = func() ([]*models.Channel, error) {
+		return []*models.Channel{{
+			GuildID:      channel.GuildID,
+			ChannelID:    channel.ID,
+			Enabled:      true,
+			Option:       CleanupModeInactive,
+			Interval:     300,
+			LastActivity: &lastActivity,
+		}}, nil
+	}
+	b.getChannelConfigFn = func(guildID, channelID string) (*models.Channel, error) {
+		return &models.Channel{GuildID: guildID, ChannelID: channelID, Enabled: true, Option: CleanupModeInactive, Interval: 300, LastActivity: &lastActivity}, nil
+	}
+	b.getCachedChannelFn = func(channelID string) (*discordgo.Channel, error) {
+		if channelID != channel.ID {
+			return nil, fmt.Errorf("unexpected channel lookup: %s", channelID)
+		}
+		return channel, nil
+	}
+	b.getChannelFn = func(channelID string) (*discordgo.Channel, error) {
+		return nil, fmt.Errorf("unexpected API fetch for %s", channelID)
+	}
+	b.startInactiveCleanupWorkerFn = func(*discordgo.Channel, int, *time.Time) error {
+		t.Fatal("startup restore should not use the persistence-writing inactive worker path")
+		return nil
+	}
+	b.startTimerCleanupWorkerFn = func(*discordgo.Channel, int, time.Duration) error {
+		t.Fatal("timer worker should not start for inactive mode")
+		return nil
+	}
+
+	if err := b.loadPersistentData(); err != nil {
+		t.Fatalf("loadPersistentData returned error: %v", err)
+	}
+
+	b.cleanupTasksMux.RLock()
+	task := b.cleanupTasks[taskKey]
+	b.cleanupTasksMux.RUnlock()
+	if task == nil {
+		t.Fatal("expected inactive startup restore to register a runtime")
+	}
+	if task.Mode != CleanupModeInactive {
+		t.Fatalf("expected inactive task mode %q, got %q", CleanupModeInactive, task.Mode)
+	}
+	if task.Interval != 300 {
+		t.Fatalf("expected inactive task interval 300, got %d", task.Interval)
+	}
+	if !timestampsEqual(task.armedAt, &lastActivity) {
+		t.Fatalf("expected armed timestamp %v, got %v", lastActivity, task.armedAt)
+	}
+
+	b.cancelCleanupTaskRuntime(channel.GuildID, channel.ID)
+}
+
+func TestLoadPersistentDataSkipsSuspendedInactiveRuntime(t *testing.T) {
+	b := newTestBot()
+	b.getAllEnabledChannelsFn = func() ([]*models.Channel, error) {
+		return []*models.Channel{{
+			GuildID:   "guild-1",
+			ChannelID: "channel-1",
+			Enabled:   true,
+			Option:    CleanupModeInactive,
+			Interval:  300,
+		}}, nil
+	}
+	b.getChannelConfigFn = func(string, string) (*models.Channel, error) {
+		t.Fatal("suspended inactive startup should not re-read config")
+		return nil, nil
+	}
+	b.getCachedChannelFn = func(string) (*discordgo.Channel, error) {
+		t.Fatal("suspended inactive startup should not look up the channel")
+		return nil, nil
+	}
+	b.getChannelFn = func(string) (*discordgo.Channel, error) {
+		t.Fatal("suspended inactive startup should not fall back to API lookup")
+		return nil, nil
+	}
+	b.cleanupWaitFn = func(context.Context, time.Duration) bool {
+		t.Fatal("suspended inactive startup should not schedule restore retries")
+		return false
+	}
+	b.startInactiveCleanupWorkerFn = func(*discordgo.Channel, int, *time.Time) error {
+		t.Fatal("suspended inactive startup should not use inactive worker path")
+		return nil
+	}
+	b.startTimerCleanupWorkerFn = func(*discordgo.Channel, int, time.Duration) error {
+		t.Fatal("suspended inactive startup should not use timer worker path")
+		return nil
+	}
+
+	if err := b.loadPersistentData(); err != nil {
+		t.Fatalf("loadPersistentData returned error: %v", err)
+	}
+
+	b.cleanupTasksMux.RLock()
+	_, exists := b.cleanupTasks["guild-1:channel-1"]
+	b.cleanupTasksMux.RUnlock()
+	if exists {
+		t.Fatal("expected suspended inactive startup not to register a runtime")
+	}
+}
+
+func TestLoadPersistentDataStartsTimerWorker(t *testing.T) {
+	channel := &discordgo.Channel{ID: "channel-2", GuildID: "guild-1", Name: "timer-room"}
+
+	timerStarts := 0
+	inactiveStarts := 0
+
+	b := newTestBot()
+	b.getAllEnabledChannelsFn = func() ([]*models.Channel, error) {
+		return []*models.Channel{{
+			GuildID:   channel.GuildID,
+			ChannelID: channel.ID,
+			Enabled:   true,
+			Option:    CleanupModeTimer,
+			Interval:  600,
+		}}, nil
+	}
+	b.getCachedChannelFn = func(channelID string) (*discordgo.Channel, error) {
+		if channelID != channel.ID {
+			return nil, fmt.Errorf("unexpected channel lookup: %s", channelID)
+		}
+		return channel, nil
+	}
+	b.startInactiveCleanupWorkerFn = func(*discordgo.Channel, int, *time.Time) error {
+		inactiveStarts++
+		return nil
+	}
+	b.startTimerCleanupWorkerFn = func(started *discordgo.Channel, interval int, firstSweepDelay time.Duration) error {
+		timerStarts++
+		if started != channel {
+			t.Fatalf("expected timer worker channel %p, got %p", channel, started)
+		}
+		if interval != 600 {
+			t.Fatalf("expected interval 600, got %d", interval)
+		}
+		if firstSweepDelay != 0 {
+			t.Fatalf("expected zero startup delay, got %v", firstSweepDelay)
+		}
+		return nil
+	}
+
+	if err := b.loadPersistentData(); err != nil {
+		t.Fatalf("loadPersistentData returned error: %v", err)
+	}
+	if timerStarts != 1 {
+		t.Fatalf("expected 1 timer worker start, got %d", timerStarts)
+	}
+	if inactiveStarts != 0 {
+		t.Fatalf("expected no inactive worker starts, got %d", inactiveStarts)
+	}
+}
+
+func TestLoadPersistentDataSkipsInactiveRestoreWhenLiveConfigDivergesFromSnapshot(t *testing.T) {
+	snapshotLastActivity := normalizeTimestamp(time.Now().Add(-5 * time.Minute))
+	updatedLastActivity := normalizeTimestamp(snapshotLastActivity.Add(30 * time.Second))
+	channel := &discordgo.Channel{ID: "channel-1", GuildID: "guild-1", Name: "inactive-room"}
+	taskKey := fmt.Sprintf("%s:%s", channel.GuildID, channel.ID)
+
+	tests := []struct {
+		name       string
+		liveConfig *models.Channel
+	}{
+		{name: "disabled", liveConfig: &models.Channel{GuildID: channel.GuildID, ChannelID: channel.ID, Enabled: false, Option: CleanupModeInactive, Interval: 300, LastActivity: &snapshotLastActivity}},
+		{name: "interval changed", liveConfig: &models.Channel{GuildID: channel.GuildID, ChannelID: channel.ID, Enabled: true, Option: CleanupModeInactive, Interval: 600, LastActivity: &snapshotLastActivity}},
+		{name: "mode changed", liveConfig: &models.Channel{GuildID: channel.GuildID, ChannelID: channel.ID, Enabled: true, Option: CleanupModeTimer, Interval: 600}},
+		{name: "last activity changed", liveConfig: &models.Channel{GuildID: channel.GuildID, ChannelID: channel.ID, Enabled: true, Option: CleanupModeInactive, Interval: 300, LastActivity: &updatedLastActivity}},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			b := newTestBot()
+			b.getAllEnabledChannelsFn = func() ([]*models.Channel, error) {
+				return []*models.Channel{{
+					GuildID:      channel.GuildID,
+					ChannelID:    channel.ID,
+					Enabled:      true,
+					Option:       CleanupModeInactive,
+					Interval:     300,
+					LastActivity: &snapshotLastActivity,
+				}}, nil
+			}
+			b.getChannelConfigFn = func(string, string) (*models.Channel, error) {
+				return test.liveConfig, nil
+			}
+			b.getCachedChannelFn = func(channelID string) (*discordgo.Channel, error) {
+				if channelID != channel.ID {
+					return nil, fmt.Errorf("unexpected channel lookup: %s", channelID)
+				}
+				return channel, nil
+			}
+			b.getChannelFn = func(channelID string) (*discordgo.Channel, error) {
+				return nil, fmt.Errorf("unexpected API fetch for %s", channelID)
+			}
+			b.startInactiveCleanupWorkerFn = func(*discordgo.Channel, int, *time.Time) error {
+				t.Fatal("stale inactive startup snapshot should not use inactive worker path")
+				return nil
+			}
+
+			if err := b.loadPersistentData(); err != nil {
+				t.Fatalf("loadPersistentData returned error: %v", err)
+			}
+
+			b.cleanupTasksMux.RLock()
+			_, exists := b.cleanupTasks[taskKey]
+			b.cleanupTasksMux.RUnlock()
+			if exists {
+				t.Fatal("expected divergent live config to prevent inactive startup restore")
+			}
+		})
+	}
+}
+
+func TestLoadPersistentDataRestoresInactiveRuntimeAfterTransientLookupFailure(t *testing.T) {
+	lastActivity := normalizeTimestamp(time.Now())
+	channel := &discordgo.Channel{ID: "inactive-restore", GuildID: "guild-1", Name: "inactive-restore"}
+	lookupCalls := 0
+	restoreScheduled := make(chan struct {
+		guildID      string
+		channelID    string
+		interval     int
+		lastActivity *time.Time
+	}, 1)
+
+	b := newTestBot()
+	b.getAllEnabledChannelsFn = func() ([]*models.Channel, error) {
+		return []*models.Channel{{
+			GuildID:      channel.GuildID,
+			ChannelID:    channel.ID,
+			Enabled:      true,
+			Option:       CleanupModeInactive,
+			Interval:     300,
+			LastActivity: &lastActivity,
+		}}, nil
+	}
+	b.getCachedChannelFn = func(string) (*discordgo.Channel, error) {
+		return nil, fmt.Errorf("cache miss")
+	}
+	b.getChannelFn = func(channelID string) (*discordgo.Channel, error) {
+		lookupCalls++
+		if channelID != channel.ID {
+			return nil, fmt.Errorf("unexpected channel lookup: %s", channelID)
+		}
+		return nil, fmt.Errorf("temporary api failure")
+	}
+	b.cleanupWaitFn = func(ctx context.Context, delay time.Duration) bool {
+		t.Fatal("loadPersistentData should only schedule inactive startup restore on recoverable lookup failure")
+		return false
+	}
+	b.launchInactiveStartupRestoreFn = func(guildID, channelID string, interval int, snapshotLastActivity *time.Time) {
+		select {
+		case restoreScheduled <- struct {
+			guildID      string
+			channelID    string
+			interval     int
+			lastActivity *time.Time
+		}{guildID: guildID, channelID: channelID, interval: interval, lastActivity: snapshotLastActivity}:
+		default:
+		}
+	}
+	b.startInactiveCleanupWorkerFn = func(*discordgo.Channel, int, *time.Time) error {
+		t.Fatal("inactive startup restore retry should not use inactive worker path")
+		return nil
+	}
+
+	if err := b.loadPersistentData(); err != nil {
+		t.Fatalf("loadPersistentData returned error: %v", err)
+	}
+	if lookupCalls != 1 {
+		t.Fatalf("expected one immediate inactive lookup attempt before deferring restore, got %d", lookupCalls)
+	}
+
+	select {
+	case scheduled := <-restoreScheduled:
+		if scheduled.guildID != channel.GuildID || scheduled.channelID != channel.ID {
+			t.Fatalf("unexpected inactive restore schedule target: %s/%s", scheduled.guildID, scheduled.channelID)
+		}
+		if scheduled.interval != 300 {
+			t.Fatalf("expected inactive restore interval 300, got %d", scheduled.interval)
+		}
+		if !timestampsEqual(scheduled.lastActivity, &lastActivity) {
+			t.Fatalf("expected inactive restore snapshot %v, got %v", lastActivity, scheduled.lastActivity)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("expected loadPersistentData to defer inactive startup restore")
+	}
+}
+
+func TestLoadPersistentDataRetiresTerminalInactiveLookupFailure(t *testing.T) {
+	tests := []struct {
+		name string
+		err  error
+	}{
+		{name: "unknown channel", err: terminalChannelLookupError(http.StatusNotFound, 10003, "Unknown Channel")},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			b := newTestBot()
+			lastActivity := normalizeTimestamp(time.Now())
+			lookupCalls := 0
+			removed := 0
+			b.getAllEnabledChannelsFn = func() ([]*models.Channel, error) {
+				return []*models.Channel{{
+					GuildID:      "guild-1",
+					ChannelID:    "channel-1",
+					Enabled:      true,
+					Option:       CleanupModeInactive,
+					Interval:     300,
+					LastActivity: &lastActivity,
+				}}, nil
+			}
+			b.getCachedChannelFn = func(string) (*discordgo.Channel, error) {
+				return nil, fmt.Errorf("cache miss")
+			}
+			b.getChannelFn = func(string) (*discordgo.Channel, error) {
+				lookupCalls++
+				return nil, test.err
+			}
+			b.removeChannelConfigIfMatchesFn = func(guildID, channelID, expectedMode string, expectedInterval int, expectedLastActivity *time.Time) (bool, error) {
+				removed++
+				if guildID != "guild-1" || channelID != "channel-1" {
+					return false, fmt.Errorf("unexpected remove args: %s/%s", guildID, channelID)
+				}
+				if expectedMode != CleanupModeInactive || expectedInterval != 300 {
+					return false, fmt.Errorf("unexpected retirement args: mode=%s interval=%d", expectedMode, expectedInterval)
+				}
+				if !timestampsEqual(expectedLastActivity, &lastActivity) {
+					return false, fmt.Errorf("expected inactive retirement to match last activity %v, got %v", lastActivity, expectedLastActivity)
+				}
+				return true, nil
+			}
+			b.launchInactiveStartupRestoreFn = func(string, string, int, *time.Time) {
+				t.Fatal("terminal inactive lookup failure should not schedule deferred restore")
+			}
+			b.cleanupWaitFn = func(context.Context, time.Duration) bool {
+				t.Fatal("terminal inactive lookup failure should not schedule startup restore retries")
+				return false
+			}
+			b.startInactiveCleanupWorkerFn = func(*discordgo.Channel, int, *time.Time) error {
+				t.Fatal("inactive worker should not start when terminal lookup fails")
+				return nil
+			}
+
+			if err := b.loadPersistentData(); err != nil {
+				t.Fatalf("loadPersistentData returned error: %v", err)
+			}
+			if lookupCalls != 1 {
+				t.Fatalf("expected one API lookup attempt, got %d", lookupCalls)
+			}
+			if removed != 1 {
+				t.Fatalf("expected terminal inactive lookup failure to retire config once, got %d", removed)
+			}
+
+			b.cleanupTasksMux.RLock()
+			_, exists := b.cleanupTasks["guild-1:channel-1"]
+			b.cleanupTasksMux.RUnlock()
+			if exists {
+				t.Fatal("expected terminal inactive lookup failure not to register a cleanup runtime")
+			}
+		})
+	}
+}
+
+func TestLoadPersistentDataSkipsTerminalInactiveRetirementWhenGenerationAdvanced(t *testing.T) {
+	b := newTestBot()
+	lastActivity := normalizeTimestamp(time.Now())
+	const snapshotGeneration int64 = 3
+	const advancedGeneration int64 = 4
+	lookupCalls := 0
+	configChecks := 0
+	removeCalls := 0
+
+	b.getAllEnabledChannelsFn = func() ([]*models.Channel, error) {
+		return []*models.Channel{{
+			GuildID:          "guild-1",
+			ChannelID:        "channel-1",
+			Enabled:          true,
+			Option:           CleanupModeInactive,
+			Interval:         300,
+			LastActivity:     &lastActivity,
+			ConfigGeneration: snapshotGeneration,
+		}}, nil
+	}
+	b.getCachedChannelFn = func(string) (*discordgo.Channel, error) {
+		return nil, fmt.Errorf("cache miss")
+	}
+	b.getChannelFn = func(string) (*discordgo.Channel, error) {
+		lookupCalls++
+		return nil, terminalChannelLookupError(http.StatusNotFound, 10003, "Unknown Channel")
+	}
+	b.getChannelConfigFn = func(guildID, channelID string) (*models.Channel, error) {
+		configChecks++
+		return &models.Channel{
+			GuildID:          guildID,
+			ChannelID:        channelID,
+			Enabled:          true,
+			Option:           CleanupModeInactive,
+			Interval:         300,
+			LastActivity:     &lastActivity,
+			ConfigGeneration: advancedGeneration,
+		}, nil
+	}
+	b.removeChannelConfigIfMatchesFn = func(string, string, string, int, *time.Time) (bool, error) {
+		removeCalls++
+		return true, nil
+	}
+	b.launchInactiveStartupRestoreFn = func(string, string, int, *time.Time) {
+		t.Fatal("terminal inactive lookup failure should not schedule deferred restore")
+	}
+	b.cleanupWaitFn = func(context.Context, time.Duration) bool {
+		t.Fatal("terminal inactive lookup failure should not schedule startup restore retries")
+		return false
+	}
+	b.startInactiveCleanupWorkerFn = func(*discordgo.Channel, int, *time.Time) error {
+		t.Fatal("inactive worker should not start when terminal lookup fails")
+		return nil
+	}
+
+	if err := b.loadPersistentData(); err != nil {
+		t.Fatalf("loadPersistentData returned error: %v", err)
+	}
+	if lookupCalls != 1 {
+		t.Fatalf("expected one API lookup attempt, got %d", lookupCalls)
+	}
+	if configChecks != 1 {
+		t.Fatalf("expected generation-aware inactive retirement to re-check live config once, got %d", configChecks)
+	}
+	if removeCalls != 0 {
+		t.Fatalf("expected advanced inactive generation not to be retired, got %d removal attempts", removeCalls)
+	}
+}
+
+func TestLoadPersistentDataDoesNotRetryInactiveTerminalRetirementErrorsInline(t *testing.T) {
+	b := newTestBot()
+	failedLastActivity := normalizeTimestamp(time.Now())
+	restoredLastActivity := normalizeTimestamp(failedLastActivity.Add(5 * time.Minute))
+	restoredChannel := &discordgo.Channel{ID: "channel-2", GuildID: "guild-1", Name: "inactive-restore"}
+	removeCalls := 0
+
+	b.getAllEnabledChannelsFn = func() ([]*models.Channel, error) {
+		return []*models.Channel{
+			{GuildID: "guild-1", ChannelID: "channel-1", Enabled: true, Option: CleanupModeInactive, Interval: 300, LastActivity: &failedLastActivity},
+			{GuildID: restoredChannel.GuildID, ChannelID: restoredChannel.ID, Enabled: true, Option: CleanupModeInactive, Interval: 300, LastActivity: &restoredLastActivity},
+		}, nil
+	}
+	b.getChannelConfigFn = func(guildID, channelID string) (*models.Channel, error) {
+		switch {
+		case guildID == "guild-1" && channelID == "channel-1":
+			return &models.Channel{GuildID: guildID, ChannelID: channelID, Enabled: true, Option: CleanupModeInactive, Interval: 300, LastActivity: &failedLastActivity}, nil
+		case guildID == restoredChannel.GuildID && channelID == restoredChannel.ID:
+			return &models.Channel{GuildID: guildID, ChannelID: channelID, Enabled: true, Option: CleanupModeInactive, Interval: 300, LastActivity: &restoredLastActivity}, nil
+		default:
+			return nil, fmt.Errorf("unexpected config lookup: %s/%s", guildID, channelID)
+		}
+	}
+	b.getCachedChannelFn = func(channelID string) (*discordgo.Channel, error) {
+		if channelID == restoredChannel.ID {
+			return restoredChannel, nil
+		}
+		return nil, fmt.Errorf("cache miss")
+	}
+	b.getChannelFn = func(channelID string) (*discordgo.Channel, error) {
+		if channelID != "channel-1" {
+			return nil, fmt.Errorf("unexpected channel lookup: %s", channelID)
+		}
+		return nil, terminalChannelLookupError(http.StatusNotFound, 10003, "Unknown Channel")
+	}
+	b.removeChannelConfigIfMatchesFn = func(guildID, channelID, expectedMode string, expectedInterval int, expectedLastActivity *time.Time) (bool, error) {
+		removeCalls++
+		if guildID != "guild-1" || channelID != "channel-1" {
+			return false, fmt.Errorf("unexpected remove args: %s/%s", guildID, channelID)
+		}
+		if expectedMode != CleanupModeInactive || expectedInterval != 300 {
+			return false, fmt.Errorf("unexpected retirement args: mode=%s interval=%d", expectedMode, expectedInterval)
+		}
+		if !timestampsEqual(expectedLastActivity, &failedLastActivity) {
+			return false, fmt.Errorf("expected inactive retirement to match last activity %v, got %v", failedLastActivity, expectedLastActivity)
+		}
+		return false, fmt.Errorf("db unavailable")
+	}
+	b.launchInactiveStartupRestoreFn = func(string, string, int, *time.Time) {
+		t.Fatal("terminal retirement DB errors during initial inactive scan should not defer restore")
+	}
+	b.cleanupWaitFn = func(context.Context, time.Duration) bool {
+		t.Fatal("terminal retirement DB errors during initial inactive scan should not retry inline")
+		return false
+	}
+	b.startInactiveCleanupWorkerFn = func(*discordgo.Channel, int, *time.Time) error {
+		t.Fatal("inactive startup restore should not use persistence-writing worker path")
+		return nil
+	}
+
+	if err := b.loadPersistentData(); err != nil {
+		t.Fatalf("loadPersistentData returned error: %v", err)
+	}
+	if removeCalls != 1 {
+		t.Fatalf("expected one conditional retirement attempt, got %d", removeCalls)
+	}
+
+	b.cleanupTasksMux.RLock()
+	task := b.cleanupTasks[fmt.Sprintf("%s:%s", restoredChannel.GuildID, restoredChannel.ID)]
+	b.cleanupTasksMux.RUnlock()
+	if task == nil {
+		t.Fatal("expected later inactive channel to still restore after terminal retirement DB error")
+	}
+	if task.Mode != CleanupModeInactive {
+		t.Fatalf("expected restored task mode %q, got %q", CleanupModeInactive, task.Mode)
+	}
+	if !timestampsEqual(task.armedAt, &restoredLastActivity) {
+		t.Fatalf("expected restored task to arm at %v, got %v", restoredLastActivity, task.armedAt)
+	}
+
+	b.cancelCleanupTaskRuntime(restoredChannel.GuildID, restoredChannel.ID)
+}
+
+func TestLoadPersistentDataStopsOnInactiveTerminalRetirementMiss(t *testing.T) {
+	b := newTestBot()
+	lastActivity := normalizeTimestamp(time.Now())
+	removeCalls := 0
+	b.getAllEnabledChannelsFn = func() ([]*models.Channel, error) {
+		return []*models.Channel{{
+			GuildID:      "guild-1",
+			ChannelID:    "channel-1",
+			Enabled:      true,
+			Option:       CleanupModeInactive,
+			Interval:     300,
+			LastActivity: &lastActivity,
+		}}, nil
+	}
+	b.getCachedChannelFn = func(string) (*discordgo.Channel, error) {
+		return nil, fmt.Errorf("cache miss")
+	}
+	b.getChannelFn = func(string) (*discordgo.Channel, error) {
+		return nil, terminalChannelLookupError(http.StatusNotFound, 10003, "Unknown Channel")
+	}
+	b.removeChannelConfigIfMatchesFn = func(guildID, channelID, expectedMode string, expectedInterval int, expectedLastActivity *time.Time) (bool, error) {
+		removeCalls++
+		if guildID != "guild-1" || channelID != "channel-1" {
+			return false, fmt.Errorf("unexpected remove args: %s/%s", guildID, channelID)
+		}
+		if expectedMode != CleanupModeInactive || expectedInterval != 300 {
+			return false, fmt.Errorf("unexpected retirement args: mode=%s interval=%d", expectedMode, expectedInterval)
+		}
+		if !timestampsEqual(expectedLastActivity, &lastActivity) {
+			return false, fmt.Errorf("expected inactive retirement to match last activity %v, got %v", lastActivity, expectedLastActivity)
+		}
+		return false, nil
+	}
+	b.launchInactiveStartupRestoreFn = func(string, string, int, *time.Time) {
+		t.Fatal("terminal inactive retirement miss should not schedule deferred restore")
+	}
+	b.cleanupWaitFn = func(context.Context, time.Duration) bool {
+		t.Fatal("terminal inactive retirement miss should not schedule startup restore retries")
+		return false
+	}
+	b.startInactiveCleanupWorkerFn = func(*discordgo.Channel, int, *time.Time) error {
+		t.Fatal("inactive worker should not start when terminal lookup retirement misses")
+		return nil
+	}
+
+	if err := b.loadPersistentData(); err != nil {
+		t.Fatalf("loadPersistentData returned error: %v", err)
+	}
+	if removeCalls != 1 {
+		t.Fatalf("expected terminal inactive lookup miss to attempt one retirement, got %d", removeCalls)
+	}
+
+	b.cleanupTasksMux.RLock()
+	_, exists := b.cleanupTasks["guild-1:channel-1"]
+	b.cleanupTasksMux.RUnlock()
+	if exists {
+		t.Fatal("expected terminal inactive retirement miss not to register a cleanup runtime")
+	}
+}
+
+func TestLoadPersistentDataDoesNotClobberExistingRuntimeDuringInactiveRestore(t *testing.T) {
+	lastActivity := normalizeTimestamp(time.Now())
+	channel := &discordgo.Channel{ID: "channel-1", GuildID: "guild-1", Name: "inactive-room"}
+	taskKey := fmt.Sprintf("%s:%s", channel.GuildID, channel.ID)
+	cancelled := 0
+	existingTask := &CleanupTask{
+		ChannelID: channel.ID,
+		Interval:  600,
+		Mode:      CleanupModeTimer,
+		cancel: func() {
+			cancelled++
+		},
+	}
+
+	b := newTestBot()
+	b.cleanupTasks[taskKey] = existingTask
+	b.getAllEnabledChannelsFn = func() ([]*models.Channel, error) {
+		return []*models.Channel{{
+			GuildID:      channel.GuildID,
+			ChannelID:    channel.ID,
+			Enabled:      true,
+			Option:       CleanupModeInactive,
+			Interval:     300,
+			LastActivity: &lastActivity,
+		}}, nil
+	}
+	b.getChannelConfigFn = func(guildID, channelID string) (*models.Channel, error) {
+		return &models.Channel{GuildID: guildID, ChannelID: channelID, Enabled: true, Option: CleanupModeInactive, Interval: 300, LastActivity: &lastActivity}, nil
+	}
+	b.getCachedChannelFn = func(channelID string) (*discordgo.Channel, error) {
+		if channelID != channel.ID {
+			return nil, fmt.Errorf("unexpected channel lookup: %s", channelID)
+		}
+		return channel, nil
+	}
+	b.getChannelFn = func(string) (*discordgo.Channel, error) {
+		t.Fatal("API lookup should not be needed when cached channel lookup succeeds")
+		return nil, nil
+	}
+	b.startInactiveCleanupWorkerFn = func(*discordgo.Channel, int, *time.Time) error {
+		t.Fatal("inactive startup restore should not use inactive worker path")
+		return nil
+	}
+
+	if err := b.loadPersistentData(); err != nil {
+		t.Fatalf("loadPersistentData returned error: %v", err)
+	}
+	if cancelled != 0 {
+		t.Fatalf("expected existing runtime not to be cancelled, got %d cancellations", cancelled)
+	}
+	if task := b.cleanupTasks[taskKey]; task != existingTask {
+		t.Fatalf("expected existing runtime %p to remain registered, got %p", existingTask, task)
+	}
+}
+
+func TestLoadPersistentDataSkipsUnknownMode(t *testing.T) {
+	b := newTestBot()
+	b.getAllEnabledChannelsFn = func() ([]*models.Channel, error) {
+		return []*models.Channel{{
+			GuildID:   "guild-1",
+			ChannelID: "channel-unknown",
+			Enabled:   true,
+			Option:    "mystery",
+			Interval:  300,
+		}}, nil
+	}
+	b.getCachedChannelFn = func(channelID string) (*discordgo.Channel, error) {
+		t.Fatalf("channel lookup should not happen for invalid mode %s", channelID)
+		return nil, nil
+	}
+	b.getChannelFn = func(channelID string) (*discordgo.Channel, error) {
+		t.Fatalf("API fetch should not happen for invalid mode %s", channelID)
+		return nil, nil
+	}
+	b.startInactiveCleanupWorkerFn = func(*discordgo.Channel, int, *time.Time) error {
+		t.Fatal("inactive worker should not start for invalid mode")
+		return nil
+	}
+	b.startTimerCleanupWorkerFn = func(*discordgo.Channel, int, time.Duration) error {
+		t.Fatal("timer worker should not start for invalid mode")
+		return nil
+	}
+
+	if err := b.loadPersistentData(); err != nil {
+		t.Fatalf("loadPersistentData returned error: %v", err)
+	}
+}
+
+func TestLoadPersistentDataSkipsInvalidIntervalBeforeChannelFetch(t *testing.T) {
+	tests := []struct {
+		name     string
+		option   string
+		interval int
+	}{
+		{name: "inactive interval must be positive", option: CleanupModeInactive, interval: 0},
+		{name: "timer interval must be at least one minute", option: CleanupModeTimer, interval: models.TimerCleanupMinimumIntervalSeconds - 1},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			b := newTestBot()
+			b.getAllEnabledChannelsFn = func() ([]*models.Channel, error) {
+				return []*models.Channel{{
+					GuildID:   "guild-1",
+					ChannelID: "channel-invalid",
+					Enabled:   true,
+					Option:    test.option,
+					Interval:  test.interval,
+				}}, nil
+			}
+			b.getCachedChannelFn = func(channelID string) (*discordgo.Channel, error) {
+				t.Fatalf("cached channel lookup should not happen for %s", channelID)
+				return nil, nil
+			}
+			b.getChannelFn = func(channelID string) (*discordgo.Channel, error) {
+				t.Fatalf("API fetch should not happen for %s", channelID)
+				return nil, nil
+			}
+			b.startInactiveCleanupWorkerFn = func(*discordgo.Channel, int, *time.Time) error {
+				t.Fatal("inactive worker should not start for invalid interval")
+				return nil
+			}
+			b.startTimerCleanupWorkerFn = func(*discordgo.Channel, int, time.Duration) error {
+				t.Fatal("timer worker should not start for invalid interval")
+				return nil
+			}
+
+			if err := b.loadPersistentData(); err != nil {
+				t.Fatalf("loadPersistentData returned error: %v", err)
+			}
+		})
+	}
+}
+
+func TestLoadPersistentDataRestoresMissingTimerWorkerAfterTransientLookupFailure(t *testing.T) {
+	channel := &discordgo.Channel{ID: "timer-restore", GuildID: "guild-1", Name: "timer-restore"}
+	var scheduledDelay time.Duration
+	scheduled := false
+	lookupCalls := 0
+
+	b := newTestBot()
+	b.getAllEnabledChannelsFn = func() ([]*models.Channel, error) {
+		return []*models.Channel{{
+			GuildID:   channel.GuildID,
+			ChannelID: channel.ID,
+			Enabled:   true,
+			Option:    CleanupModeTimer,
+			Interval:  600,
+		}}, nil
+	}
+	b.getCachedChannelFn = func(string) (*discordgo.Channel, error) {
+		return nil, fmt.Errorf("cache miss")
+	}
+	b.getChannelFn = func(channelID string) (*discordgo.Channel, error) {
+		lookupCalls++
+		if channelID != channel.ID {
+			return nil, fmt.Errorf("unexpected channel lookup: %s", channelID)
+		}
+		return nil, fmt.Errorf("temporary api failure")
+	}
+	b.cleanupWaitFn = func(ctx context.Context, delay time.Duration) bool {
+		t.Fatal("loadPersistentData should only schedule timer startup restore on recoverable lookup failure")
+		return false
+	}
+	b.launchTimerStartupRestoreFn = func(guildID, channelID string, firstSweepDelay time.Duration) {
+		if guildID != channel.GuildID || channelID != channel.ID {
+			t.Fatalf("unexpected timer restore schedule target: %s/%s", guildID, channelID)
+		}
+		scheduled = true
+		scheduledDelay = firstSweepDelay
+	}
+
+	if err := b.loadPersistentData(); err != nil {
+		t.Fatalf("loadPersistentData returned error: %v", err)
+	}
+	if lookupCalls != 1 {
+		t.Fatalf("expected one immediate timer lookup attempt before deferring restore, got %d", lookupCalls)
+	}
+	if !scheduled {
+		t.Fatal("expected recoverable timer lookup failure to schedule deferred restore")
+	}
+	if scheduledDelay != 0 {
+		t.Fatalf("expected deferred single timer restore to keep first sweep delay 0, got %v", scheduledDelay)
+	}
+}
+
+func TestLoadPersistentDataPreservesReservedTimerStaggerForDeferredRestore(t *testing.T) {
+	restoredChannel := &discordgo.Channel{ID: "timer-2", GuildID: "guild-1", Name: "timer-2"}
+	immediateLookup := map[string]*discordgo.Channel{
+		"timer-1": {ID: "timer-1", GuildID: "guild-1", Name: "timer-1"},
+		"timer-3": {ID: "timer-3", GuildID: "guild-1", Name: "timer-3"},
+	}
+	channels := []*models.Channel{
+		{GuildID: "guild-1", ChannelID: "timer-1", Enabled: true, Option: CleanupModeTimer, Interval: 600},
+		{GuildID: "guild-1", ChannelID: restoredChannel.ID, Enabled: true, Option: CleanupModeTimer, Interval: 600},
+		{GuildID: "guild-1", ChannelID: "timer-3", Enabled: true, Option: CleanupModeTimer, Interval: 600},
+	}
+
+	immediateDelays := make([]time.Duration, 0, 2)
+	var restoreLookupCalls atomic.Int32
+	var deferredRestoreDelay time.Duration
+
+	b := newTestBot()
+	b.getAllEnabledChannelsFn = func() ([]*models.Channel, error) {
+		return channels, nil
+	}
+	b.getCachedChannelFn = func(channelID string) (*discordgo.Channel, error) {
+		if channel, ok := immediateLookup[channelID]; ok {
+			return channel, nil
+		}
+		if channelID == restoredChannel.ID {
+			return nil, fmt.Errorf("cache miss")
+		}
+		return nil, fmt.Errorf("unexpected channel lookup: %s", channelID)
+	}
+	b.getChannelFn = func(channelID string) (*discordgo.Channel, error) {
+		if channelID != restoredChannel.ID {
+			return nil, fmt.Errorf("unexpected API lookup: %s", channelID)
+		}
+		if restoreLookupCalls.Add(1) < 2 {
+			return nil, fmt.Errorf("temporary api failure")
+		}
+		return restoredChannel, nil
+	}
+	b.startTimerCleanupWorkerFn = func(channel *discordgo.Channel, interval int, firstSweepDelay time.Duration) error {
+		if interval != 600 {
+			t.Fatalf("expected timer interval 600 for %s, got %d", channel.ID, interval)
+		}
+		immediateDelays = append(immediateDelays, firstSweepDelay)
+		return nil
+	}
+	b.cleanupWaitFn = func(_ context.Context, delay time.Duration) bool {
+		t.Fatal("loadPersistentData should only reserve deferred timer stagger, not run retry waits inline")
+		return false
+	}
+	b.launchTimerStartupRestoreFn = func(guildID, channelID string, firstSweepDelay time.Duration) {
+		if guildID != restoredChannel.GuildID || channelID != restoredChannel.ID {
+			t.Fatalf("unexpected deferred timer restore target: %s/%s", guildID, channelID)
+		}
+		deferredRestoreDelay = firstSweepDelay
+	}
+
+	if err := b.loadPersistentData(); err != nil {
+		t.Fatalf("loadPersistentData returned error: %v", err)
+	}
+
+	expectedImmediate := []time.Duration{0, 500 * time.Millisecond}
+	if len(immediateDelays) != len(expectedImmediate) {
+		t.Fatalf("expected %d immediate timer starts, got %d", len(expectedImmediate), len(immediateDelays))
+	}
+	for i, delay := range expectedImmediate {
+		if immediateDelays[i] != delay {
+			t.Fatalf("expected immediate delay %v at index %d, got %v", delay, i, immediateDelays[i])
+		}
+	}
+
+	if deferredRestoreDelay != 250*time.Millisecond {
+		t.Fatalf("expected deferred restore to keep reserved startup stagger, got %v", deferredRestoreDelay)
+	}
+
+}
+
+func TestLoadPersistentDataRetiresTerminalTimerLookupFailure(t *testing.T) {
+	tests := []struct {
+		name string
+		err  error
+	}{
+		{name: "unknown channel", err: terminalChannelLookupError(http.StatusNotFound, 10003, "Unknown Channel")},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			b := newTestBot()
+			lookupCalls := 0
+			removed := 0
+			b.getAllEnabledChannelsFn = func() ([]*models.Channel, error) {
+				return []*models.Channel{{
+					GuildID:   "guild-1",
+					ChannelID: "channel-1",
+					Enabled:   true,
+					Option:    CleanupModeTimer,
+					Interval:  600,
+				}}, nil
+			}
+			b.getCachedChannelFn = func(string) (*discordgo.Channel, error) {
+				return nil, fmt.Errorf("cache miss")
+			}
+			b.getChannelConfigFn = func(guildID, channelID string) (*models.Channel, error) {
+				return &models.Channel{GuildID: guildID, ChannelID: channelID, Enabled: true, Option: CleanupModeTimer, Interval: 600}, nil
+			}
+			b.getChannelFn = func(string) (*discordgo.Channel, error) {
+				lookupCalls++
+				return nil, test.err
+			}
+			b.removeChannelConfigIfMatchesFn = func(guildID, channelID, expectedMode string, expectedInterval int, expectedLastActivity *time.Time) (bool, error) {
+				removed++
+				if guildID != "guild-1" || channelID != "channel-1" {
+					return false, fmt.Errorf("unexpected remove args: %s/%s", guildID, channelID)
+				}
+				if expectedMode != CleanupModeTimer || expectedInterval != 600 {
+					return false, fmt.Errorf("unexpected retirement args: mode=%s interval=%d", expectedMode, expectedInterval)
+				}
+				if expectedLastActivity != nil {
+					return false, fmt.Errorf("expected timer retirement not to match last activity, got %v", expectedLastActivity)
+				}
+				return true, nil
+			}
+			b.cleanupWaitFn = func(context.Context, time.Duration) bool {
+				t.Fatal("terminal timer lookup failure should not schedule startup restore retries")
+				return false
+			}
+			b.startTimerCleanupWorkerFn = func(*discordgo.Channel, int, time.Duration) error {
+				t.Fatal("timer worker should not start when terminal lookup fails")
+				return nil
+			}
+
+			if err := b.loadPersistentData(); err != nil {
+				t.Fatalf("loadPersistentData returned error: %v", err)
+			}
+			if lookupCalls != 1 {
+				t.Fatalf("expected one API lookup attempt, got %d", lookupCalls)
+			}
+			if removed != 1 {
+				t.Fatalf("expected terminal timer lookup failure to retire config once, got %d", removed)
+			}
+
+			b.cleanupTasksMux.RLock()
+			_, exists := b.cleanupTasks["guild-1:channel-1"]
+			b.cleanupTasksMux.RUnlock()
+			if exists {
+				t.Fatal("expected terminal timer lookup failure not to register a cleanup runtime")
+			}
+		})
+	}
+}
+
+func TestLoadPersistentDataContinuesAfterTerminalTimerRetirementFailure(t *testing.T) {
+	b := newTestBot()
+	started := 0
+	b.getAllEnabledChannelsFn = func() ([]*models.Channel, error) {
+		return []*models.Channel{
+			{GuildID: "guild-1", ChannelID: "channel-1", Enabled: true, Option: CleanupModeTimer, Interval: 600},
+			{GuildID: "guild-1", ChannelID: "channel-2", Enabled: true, Option: CleanupModeTimer, Interval: 600},
+		}, nil
+	}
+	b.getCachedChannelFn = func(string) (*discordgo.Channel, error) {
+		return nil, fmt.Errorf("cache miss")
+	}
+	b.getChannelConfigFn = func(guildID, channelID string) (*models.Channel, error) {
+		return &models.Channel{GuildID: guildID, ChannelID: channelID, Enabled: true, Option: CleanupModeTimer, Interval: 600}, nil
+	}
+	b.removeChannelConfigIfMatchesFn = func(guildID, channelID, expectedMode string, expectedInterval int, expectedLastActivity *time.Time) (bool, error) {
+		if channelID == "channel-1" {
+			return false, fmt.Errorf("db unavailable")
+		}
+		return true, nil
+	}
+	b.getChannelFn = func(channelID string) (*discordgo.Channel, error) {
+		if channelID == "channel-1" {
+			return nil, terminalChannelLookupError(http.StatusNotFound, 10003, "Unknown Channel")
+		}
+		if channelID == "channel-2" {
+			return &discordgo.Channel{ID: "channel-2", GuildID: "guild-1", Name: "general"}, nil
+		}
+		return nil, fmt.Errorf("unexpected channel lookup: %s", channelID)
+	}
+	b.startTimerCleanupWorkerFn = func(channel *discordgo.Channel, interval int, firstSweepDelay time.Duration) error {
+		started++
+		if channel.ID != "channel-2" {
+			return fmt.Errorf("unexpected started channel: %s", channel.ID)
+		}
+		if interval != 600 || firstSweepDelay != 0 {
+			return fmt.Errorf("unexpected timer worker args: interval=%d delay=%v", interval, firstSweepDelay)
+		}
+		return nil
+	}
+	b.cleanupWaitFn = func(context.Context, time.Duration) bool {
+		t.Fatal("terminal retirement failure should not schedule startup restore retries during initial scan")
+		return false
+	}
+
+	if err := b.loadPersistentData(); err != nil {
+		t.Fatalf("loadPersistentData returned error: %v", err)
+	}
+	if started != 1 {
+		t.Fatalf("expected later timer channel to still start, got %d starts", started)
+	}
+}
+
+func TestLoadPersistentDataRetriesRecoverableTimerLookupFailure(t *testing.T) {
+	tests := []struct {
+		name string
+		err  error
+	}{
+		{name: "missing access", err: terminalChannelLookupError(http.StatusForbidden, 50001, "Missing Access")},
+		{name: "forbidden without Discord code", err: &discordgo.RESTError{Response: &http.Response{StatusCode: http.StatusForbidden}}},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			b := newTestBot()
+			var lookupCalls atomic.Int32
+			waitObserved := make(chan time.Duration, 1)
+			b.getAllEnabledChannelsFn = func() ([]*models.Channel, error) {
+				return []*models.Channel{{
+					GuildID:   "guild-1",
+					ChannelID: "channel-1",
+					Enabled:   true,
+					Option:    CleanupModeTimer,
+					Interval:  600,
+				}}, nil
+			}
+			b.getChannelConfigFn = func(guildID, channelID string) (*models.Channel, error) {
+				return &models.Channel{GuildID: guildID, ChannelID: channelID, Enabled: true, Option: CleanupModeTimer, Interval: 600}, nil
+			}
+			b.getCachedChannelFn = func(string) (*discordgo.Channel, error) {
+				return nil, fmt.Errorf("cache miss")
+			}
+			b.getChannelFn = func(string) (*discordgo.Channel, error) {
+				lookupCalls.Add(1)
+				return nil, test.err
+			}
+			b.cleanupWaitFn = func(ctx context.Context, delay time.Duration) bool {
+				select {
+				case waitObserved <- delay:
+				default:
+				}
+				return false
+			}
+			b.startTimerCleanupWorkerFn = func(*discordgo.Channel, int, time.Duration) error {
+				t.Fatal("timer worker should not start while lookup remains inaccessible")
+				return nil
+			}
+
+			if err := b.loadPersistentData(); err != nil {
+				t.Fatalf("loadPersistentData returned error: %v", err)
+			}
+			if got := lookupCalls.Load(); got < 1 {
+				t.Fatalf("expected at least one immediate API lookup attempt, got %d", got)
+			}
+
+			select {
+			case delay := <-waitObserved:
+				if delay != timerRetryBaseDelay {
+					t.Fatalf("expected retry delay %v, got %v", timerRetryBaseDelay, delay)
+				}
+			case <-time.After(time.Second):
+				t.Fatal("expected recoverable lookup failure to schedule startup restore retry")
+			}
+		})
+	}
+}
+
+func TestNormalizePersistedCleanupConfigRejectsSubMinuteTimerTTL(t *testing.T) {
+	_, err := normalizePersistedCleanupConfig(CleanupModeTimer, models.TimerCleanupMinimumIntervalSeconds-1)
+	if err == nil {
+		t.Fatal("expected normalizePersistedCleanupConfig to reject sub-minute timer interval")
+	}
+
+	want := fmt.Sprintf("timer cleanup interval must be at least %d seconds: %d", models.TimerCleanupMinimumIntervalSeconds, models.TimerCleanupMinimumIntervalSeconds-1)
+	if err.Error() != want {
+		t.Fatalf("expected error %q, got %q", want, err.Error())
+	}
+}
+
+func TestOnMessageCreateUpdatesInactiveLastActivity(t *testing.T) {
+	updates := 0
+
+	b := newTestBot()
+	b.getChannelConfigFn = func(guildID, channelID string) (*models.Channel, error) {
+		if guildID != "guild-1" || channelID != "channel-1" {
+			return nil, fmt.Errorf("unexpected config lookup: %s/%s", guildID, channelID)
+		}
+		return &models.Channel{
+			GuildID:   guildID,
+			ChannelID: channelID,
+			Enabled:   true,
+			Option:    CleanupModeInactive,
+			Interval:  300,
+		}, nil
+	}
+	b.getChannelFn = func(channelID string) (*discordgo.Channel, error) {
+		t.Fatalf("channel fetch should not be needed when GuildID is present for %s", channelID)
+		return nil, nil
+	}
+	b.refreshInactiveLastActivityFn = func(guildID, channelID string, lastActivity *time.Time) error {
+		updates++
+		if guildID != "guild-1" || channelID != "channel-1" {
+			t.Fatalf("unexpected last activity update: %s/%s", guildID, channelID)
+		}
+		if lastActivity == nil {
+			t.Fatal("expected last activity timestamp")
+		}
+		if lastActivity.Location() != time.UTC {
+			t.Fatalf("expected UTC timestamp, got %s", lastActivity.Location())
+		}
+		if lastActivity.Nanosecond()%1000 != 0 {
+			t.Fatalf("expected microsecond precision timestamp, got %d", lastActivity.Nanosecond())
+		}
+		return nil
+	}
+
+	b.onMessageCreate(nil, &discordgo.MessageCreate{Message: &discordgo.Message{
+		GuildID:   "guild-1",
+		ChannelID: "channel-1",
+		Author:    &discordgo.User{ID: "user-1"},
+	}})
+
+	if updates != 1 {
+		t.Fatalf("expected 1 last activity update, got %d", updates)
+	}
+}
+
+func TestOnMessageCreateSkipsTimerLastActivity(t *testing.T) {
+	b := newTestBot()
+	b.getChannelConfigFn = func(guildID, channelID string) (*models.Channel, error) {
+		return &models.Channel{
+			GuildID:   guildID,
+			ChannelID: channelID,
+			Enabled:   true,
+			Option:    CleanupModeTimer,
+			Interval:  600,
+		}, nil
+	}
+	b.refreshInactiveLastActivityFn = func(string, string, *time.Time) error {
+		t.Fatal("timer mode should not update last activity")
+		return nil
+	}
+
+	b.onMessageCreate(nil, &discordgo.MessageCreate{Message: &discordgo.Message{
+		GuildID:   "guild-1",
+		ChannelID: "channel-1",
+		Author:    &discordgo.User{ID: "user-1"},
+	}})
+}
+
+func TestOnMessageCreateDoesNotRestartTimerWorker(t *testing.T) {
+	cancelled := 0
+	existingTask := &CleanupTask{
+		ChannelID: "channel-1",
+		Interval:  600,
+		cancel: func() {
+			cancelled++
+		},
+	}
+
+	b := newTestBot()
+	b.cleanupTasks["guild-1:channel-1"] = existingTask
+	b.getChannelConfigFn = func(guildID, channelID string) (*models.Channel, error) {
+		return &models.Channel{
+			GuildID:   guildID,
+			ChannelID: channelID,
+			Enabled:   true,
+			Option:    CleanupModeTimer,
+			Interval:  600,
+		}, nil
+	}
+	b.refreshInactiveLastActivityFn = func(string, string, *time.Time) error {
+		t.Fatal("timer mode should not restart cleanup through last activity updates")
+		return nil
+	}
+
+	b.onMessageCreate(nil, &discordgo.MessageCreate{Message: &discordgo.Message{
+		GuildID:   "guild-1",
+		ChannelID: "channel-1",
+		Author:    &discordgo.User{ID: "user-1"},
+	}})
+
+	if cancelled != 0 {
+		t.Fatalf("expected timer task to stay running, got %d cancellations", cancelled)
+	}
+	task, exists := b.cleanupTasks["guild-1:channel-1"]
+	if !exists {
+		t.Fatal("expected existing timer task to remain registered")
+	}
+	if task != existingTask {
+		t.Fatalf("expected timer task pointer %p, got %p", existingTask, task)
+	}
+}
+
+func TestUpdateLastActivitySkipsRestartWhenConditionalUpdateFails(t *testing.T) {
+	cancelled := 0
+	existingTask := &CleanupTask{
+		ChannelID: "channel-1",
+		Interval:  600,
+		Mode:      CleanupModeTimer,
+		cancel: func() {
+			cancelled++
+		},
+	}
+
+	b := newTestBot()
+	b.cleanupTasks["guild-1:channel-1"] = existingTask
+	b.updateInactiveLastActivityIfCurrentFn = func(guildID, channelID string, lastActivity *time.Time) (*models.InactiveRearmDecision, error) {
+		if guildID != "guild-1" || channelID != "channel-1" || lastActivity == nil {
+			t.Fatalf("unexpected conditional update call: %s/%s %v", guildID, channelID, lastActivity)
+		}
+		return nil, nil
+	}
+	b.getChannelConfigFn = func(string, string) (*models.Channel, error) {
+		t.Fatal("config lookup should not happen when conditional update fails")
+		return nil, nil
+	}
+	b.getCachedChannelFn = func(string) (*discordgo.Channel, error) {
+		t.Fatal("channel lookup should not happen when conditional update fails")
+		return nil, nil
+	}
+
+	now := time.Date(2026, time.March, 12, 0, 0, 0, 0, time.UTC)
+	if err := b.updateLastActivity("guild-1", "channel-1", &now); err != nil {
+		t.Fatalf("updateLastActivity returned error: %v", err)
+	}
+	if cancelled != 0 {
+		t.Fatalf("expected timer task to remain untouched, got %d cancellations", cancelled)
+	}
+	if task := b.cleanupTasks["guild-1:channel-1"]; task != existingTask {
+		t.Fatalf("expected existing timer task to remain registered, got %p", task)
+	}
+}
+
+func TestUpdateLastActivitySchedulesRecoveryWhenCurrentRuntimeIsTimer(t *testing.T) {
+	cancelled := 0
+	releaseWait := make(chan struct{})
+	waitStarted := make(chan struct{}, 1)
+	rearmGeneration := int64(7)
+	now := time.Date(2026, time.March, 12, 0, 0, 0, 0, time.UTC)
+	existingTask := &CleanupTask{
+		ChannelID: "channel-1",
+		Interval:  600,
+		Mode:      CleanupModeTimer,
+		cancel: func() {
+			cancelled++
+		},
+	}
+
+	b := newTestBot()
+	b.cleanupTasks["guild-1:channel-1"] = existingTask
+	b.updateInactiveLastActivityIfCurrentFn = func(string, string, *time.Time) (*models.InactiveRearmDecision, error) {
+		return &models.InactiveRearmDecision{Option: CleanupModeInactive, Interval: 300, ConfigGeneration: rearmGeneration}, nil
+	}
+	b.getChannelConfigFn = func(guildID, channelID string) (*models.Channel, error) {
+		select {
+		case waitStarted <- struct{}{}:
+		default:
+		}
+		return &models.Channel{GuildID: guildID, ChannelID: channelID, Enabled: true, Option: CleanupModeInactive, Interval: 300, LastActivity: &now, ConfigGeneration: rearmGeneration}, nil
+	}
+	b.cleanupWaitFn = func(context.Context, time.Duration) bool {
+		<-releaseWait
+		return false
+	}
+	b.getCachedChannelFn = func(string) (*discordgo.Channel, error) {
+		t.Fatal("channel lookup should not happen when a timer task is already running")
+		return nil, nil
+	}
+
+	if err := b.updateLastActivity("guild-1", "channel-1", &now); err != nil {
+		t.Fatalf("updateLastActivity returned error: %v", err)
+	}
+	if cancelled != 0 {
+		t.Fatalf("expected timer task not to be cancelled, got %d cancellations", cancelled)
+	}
+	if task := b.cleanupTasks["guild-1:channel-1"]; task != existingTask {
+		t.Fatalf("expected existing timer task to remain registered, got %p", task)
+	}
+	select {
+	case <-waitStarted:
+	case <-time.After(time.Second):
+		t.Fatal("expected inactive recovery to be scheduled")
+	}
+
+	b.inactiveStartupRestoresMux.Lock()
+	restoreState := b.inactiveStartupRestores["guild-1:channel-1"]
+	b.inactiveStartupRestoresMux.Unlock()
+	if restoreState == nil {
+		t.Fatal("expected inactive recovery state to be registered")
+	}
+	if restoreState.active.interval != 300 {
+		t.Fatalf("expected recovery interval 300, got %d", restoreState.active.interval)
+	}
+	if !timestampsEqual(restoreState.active.lastActivity, &now) {
+		t.Fatalf("expected recovery snapshot %v, got %v", now, restoreState.active.lastActivity)
+	}
+	if restoreState.active.generation != rearmGeneration {
+		t.Fatalf("expected recovery generation %d, got %d", rearmGeneration, restoreState.active.generation)
+	}
+
+	close(releaseWait)
+}
+
+func TestUpdateLastActivitySchedulesRecoveryWhenLiveConfigRevalidationFails(t *testing.T) {
+	cancelled := 0
+	releaseWait := make(chan struct{})
+	waitStarted := make(chan struct{}, 1)
+	previousGeneration := int64(4)
+	rearmGeneration := int64(9)
+	previousLastActivity := normalizeTimestamp(time.Now().UTC().Add(-10 * time.Minute))
+	now := normalizeTimestamp(time.Now().UTC().Add(5 * time.Minute))
+	existingTask := &CleanupTask{
+		ChannelID:  "channel-1",
+		Interval:   300,
+		Mode:       CleanupModeInactive,
+		armedAt:    normalizeTimePtr(&previousLastActivity),
+		generation: previousGeneration,
+		cancel: func() {
+			cancelled++
+		},
+	}
+
+	b := newTestBot()
+	b.cleanupTasks["guild-1:channel-1"] = existingTask
+	b.updateInactiveLastActivityIfCurrentFn = func(string, string, *time.Time) (*models.InactiveRearmDecision, error) {
+		return &models.InactiveRearmDecision{Option: CleanupModeInactive, Interval: 300, ConfigGeneration: rearmGeneration}, nil
+	}
+	b.getCachedChannelFn = func(channelID string) (*discordgo.Channel, error) {
+		return &discordgo.Channel{ID: channelID, GuildID: "guild-1", Name: "inactive-room"}, nil
+	}
+	b.getChannelFn = func(string) (*discordgo.Channel, error) {
+		t.Fatal("API lookup should not be needed when cache has the channel")
+		return nil, nil
+	}
+	b.getChannelConfigFn = func(string, string) (*models.Channel, error) {
+		return nil, fmt.Errorf("temporary db error")
+	}
+	b.cleanupWaitFn = func(context.Context, time.Duration) bool {
+		select {
+		case waitStarted <- struct{}{}:
+		default:
+		}
+		<-releaseWait
+		return false
+	}
+
+	if err := b.updateLastActivity("guild-1", "channel-1", &now); err != nil {
+		t.Fatalf("updateLastActivity returned error: %v", err)
+	}
+	if cancelled != 0 {
+		t.Fatalf("expected existing inactive task not to be cancelled, got %d cancellations", cancelled)
+	}
+	if task := b.cleanupTasks["guild-1:channel-1"]; task != existingTask {
+		t.Fatalf("expected existing inactive task to remain registered, got %p", task)
+	}
+	select {
+	case <-waitStarted:
+	case <-time.After(time.Second):
+		t.Fatal("expected inactive recovery to be scheduled after revalidation failure")
+	}
+
+	b.inactiveStartupRestoresMux.Lock()
+	restoreState := b.inactiveStartupRestores["guild-1:channel-1"]
+	b.inactiveStartupRestoresMux.Unlock()
+	if restoreState == nil {
+		t.Fatal("expected inactive recovery state to be registered")
+	}
+	if restoreState.active.interval != 300 {
+		t.Fatalf("expected recovery interval 300, got %d", restoreState.active.interval)
+	}
+	if !timestampsEqual(restoreState.active.lastActivity, &now) {
+		t.Fatalf("expected recovery snapshot %v, got %v", now, restoreState.active.lastActivity)
+	}
+	if restoreState.active.generation != rearmGeneration {
+		t.Fatalf("expected recovery generation %d, got %d", rearmGeneration, restoreState.active.generation)
+	}
+
+	close(releaseWait)
+}
+
+func TestUpdateLastActivitySchedulesRecoveryWhenRuntimeOwnershipChangesBeforeRestart(t *testing.T) {
+	const rearmGeneration int64 = 11
+	now := normalizeTimestamp(time.Date(2026, time.March, 12, 1, 0, 0, 0, time.UTC))
+	taskKey := "guild-1:channel-1"
+	observedCancelled := 0
+	timerCancelled := 0
+	releaseWait := make(chan struct{})
+	waitStarted := make(chan struct{}, 1)
+	var configLookups int32
+
+	observedTask := &CleanupTask{
+		ChannelID:  "channel-1",
+		Interval:   300,
+		Mode:       CleanupModeInactive,
+		armedAt:    normalizeTimePtr(&now),
+		generation: rearmGeneration - 1,
+		cancel: func() {
+			observedCancelled++
+		},
+	}
+	timerTask := &CleanupTask{
+		ChannelID: "channel-1",
+		Interval:  600,
+		Mode:      CleanupModeTimer,
+		cancel: func() {
+			timerCancelled++
+		},
+	}
+
+	b := newTestBot()
+	b.cleanupTasks[taskKey] = observedTask
+	b.updateInactiveLastActivityIfCurrentFn = func(string, string, *time.Time) (*models.InactiveRearmDecision, error) {
+		return &models.InactiveRearmDecision{Option: CleanupModeInactive, Interval: 300, ConfigGeneration: rearmGeneration}, nil
+	}
+	b.getCachedChannelFn = func(channelID string) (*discordgo.Channel, error) {
+		return &discordgo.Channel{ID: channelID, GuildID: "guild-1", Name: "inactive-room"}, nil
+	}
+	b.getChannelFn = func(string) (*discordgo.Channel, error) {
+		t.Fatal("API lookup should not be needed when cache has the channel")
+		return nil, nil
+	}
+	b.getChannelConfigFn = func(guildID, channelID string) (*models.Channel, error) {
+		if guildID != "guild-1" || channelID != "channel-1" {
+			return nil, fmt.Errorf("unexpected config lookup: %s/%s", guildID, channelID)
+		}
+		if atomic.AddInt32(&configLookups, 1) == 2 {
+			b.cleanupTasksMux.Lock()
+			b.cleanupTasks[taskKey] = timerTask
+			b.cleanupTasksMux.Unlock()
+		}
+		return &models.Channel{GuildID: guildID, ChannelID: channelID, Enabled: true, Option: CleanupModeInactive, Interval: 300, LastActivity: &now, ConfigGeneration: rearmGeneration}, nil
+	}
+	b.cleanupWaitFn = func(context.Context, time.Duration) bool {
+		select {
+		case waitStarted <- struct{}{}:
+		default:
+		}
+		<-releaseWait
+		return false
+	}
+
+	if err := b.updateLastActivity("guild-1", "channel-1", &now); err != nil {
+		t.Fatalf("updateLastActivity returned error: %v", err)
+	}
+	if observedCancelled != 0 {
+		t.Fatalf("expected observed inactive task not to be cancelled, got %d cancellations", observedCancelled)
+	}
+	if timerCancelled != 0 {
+		t.Fatalf("expected timer task not to be cancelled, got %d cancellations", timerCancelled)
+	}
+	if task := b.cleanupTasks[taskKey]; task != timerTask {
+		t.Fatalf("expected timer task to remain registered after restart miss, got %p", task)
+	}
+	select {
+	case <-waitStarted:
+	case <-time.After(time.Second):
+		t.Fatal("expected inactive recovery to be scheduled after runtime ownership changed before restart")
+	}
+
+	b.inactiveStartupRestoresMux.Lock()
+	restoreState := b.inactiveStartupRestores[taskKey]
+	b.inactiveStartupRestoresMux.Unlock()
+	if restoreState == nil {
+		t.Fatal("expected inactive recovery state to be registered after restart miss")
+	}
+	if restoreState.active.generation != rearmGeneration {
+		t.Fatalf("expected recovery generation %d, got %d", rearmGeneration, restoreState.active.generation)
+	}
+	if !timestampsEqual(restoreState.active.lastActivity, &now) {
+		t.Fatalf("expected recovery snapshot %v, got %v", now, restoreState.active.lastActivity)
+	}
+
+	close(releaseWait)
+}
+
+func TestUpdateLastActivitySkipsRecoveryWhenEqualInactiveRuntimeWinsBeforeRestart(t *testing.T) {
+	const rearmGeneration int64 = 11
+	now := normalizeTimestamp(time.Date(2026, time.March, 12, 1, 0, 0, 0, time.UTC))
+	taskKey := "guild-1:channel-1"
+	observedCancelled := 0
+	launchCalls := 0
+	var configLookups int32
+
+	observedTask := &CleanupTask{
+		ChannelID:  "channel-1",
+		Interval:   300,
+		Mode:       CleanupModeInactive,
+		armedAt:    normalizeTimePtr(&now),
+		generation: rearmGeneration - 1,
+		cancel: func() {
+			observedCancelled++
+		},
+	}
+	replacementTask := &CleanupTask{
+		ChannelID:  "channel-1",
+		Interval:   300,
+		Mode:       CleanupModeInactive,
+		armedAt:    normalizeTimePtr(&now),
+		generation: rearmGeneration,
+		cancel:     func() {},
+	}
+
+	b := newTestBot()
+	b.cleanupTasks[taskKey] = observedTask
+	b.updateInactiveLastActivityIfCurrentFn = func(string, string, *time.Time) (*models.InactiveRearmDecision, error) {
+		return &models.InactiveRearmDecision{Option: CleanupModeInactive, Interval: 300, ConfigGeneration: rearmGeneration}, nil
+	}
+	b.launchInactiveStartupRestoreFn = func(string, string, int, *time.Time) {
+		launchCalls++
+	}
+	b.getCachedChannelFn = func(channelID string) (*discordgo.Channel, error) {
+		return &discordgo.Channel{ID: channelID, GuildID: "guild-1", Name: "inactive-room"}, nil
+	}
+	b.getChannelFn = func(string) (*discordgo.Channel, error) {
+		t.Fatal("API lookup should not be needed when cache has the channel")
+		return nil, nil
+	}
+	b.getChannelConfigFn = func(guildID, channelID string) (*models.Channel, error) {
+		if guildID != "guild-1" || channelID != "channel-1" {
+			return nil, fmt.Errorf("unexpected config lookup: %s/%s", guildID, channelID)
+		}
+		if atomic.AddInt32(&configLookups, 1) == 2 {
+			b.cleanupTasksMux.Lock()
+			b.cleanupTasks[taskKey] = replacementTask
+			b.cleanupTasksMux.Unlock()
+		}
+		return &models.Channel{GuildID: guildID, ChannelID: channelID, Enabled: true, Option: CleanupModeInactive, Interval: 300, LastActivity: &now, ConfigGeneration: rearmGeneration}, nil
+	}
+
+	if err := b.updateLastActivity("guild-1", "channel-1", &now); err != nil {
+		t.Fatalf("updateLastActivity returned error: %v", err)
+	}
+	if observedCancelled != 0 {
+		t.Fatalf("expected observed inactive task not to be cancelled, got %d cancellations", observedCancelled)
+	}
+	if launchCalls != 0 {
+		t.Fatalf("expected no recovery launch when an equal inactive runtime already satisfies the snapshot, got %d launches", launchCalls)
+	}
+	if task := b.cleanupTasks[taskKey]; task != replacementTask {
+		t.Fatalf("expected equal inactive replacement task to remain registered, got %p", task)
+	}
+}
+
+func TestUpdateLastActivitySkipsRecoveryWhenSnapshotChangesBeforeRecoveryScheduling(t *testing.T) {
+	const snapshotGeneration int64 = 11
+	const advancedGeneration int64 = 12
+	now := normalizeTimestamp(time.Date(2026, time.March, 12, 1, 0, 0, 0, time.UTC))
+	taskKey := "guild-1:channel-1"
+	launchCalls := 0
+	var configLookups int32
+
+	observedTask := &CleanupTask{
+		ChannelID:  "channel-1",
+		Interval:   300,
+		Mode:       CleanupModeInactive,
+		armedAt:    normalizeTimePtr(&now),
+		generation: snapshotGeneration - 1,
+		cancel:     func() {},
+	}
+	timerTask := &CleanupTask{ChannelID: "channel-1", Interval: 600, Mode: CleanupModeTimer}
+
+	b := newTestBot()
+	b.cleanupTasks[taskKey] = observedTask
+	b.updateInactiveLastActivityIfCurrentFn = func(string, string, *time.Time) (*models.InactiveRearmDecision, error) {
+		return &models.InactiveRearmDecision{Option: CleanupModeInactive, Interval: 300, ConfigGeneration: snapshotGeneration}, nil
+	}
+	b.launchInactiveStartupRestoreFn = func(string, string, int, *time.Time) {
+		launchCalls++
+	}
+	b.getCachedChannelFn = func(channelID string) (*discordgo.Channel, error) {
+		return &discordgo.Channel{ID: channelID, GuildID: "guild-1", Name: "inactive-room"}, nil
+	}
+	b.getChannelFn = func(string) (*discordgo.Channel, error) {
+		t.Fatal("API lookup should not be needed when cache has the channel")
+		return nil, nil
+	}
+	b.getChannelConfigFn = func(guildID, channelID string) (*models.Channel, error) {
+		if guildID != "guild-1" || channelID != "channel-1" {
+			return nil, fmt.Errorf("unexpected config lookup: %s/%s", guildID, channelID)
+		}
+		switch atomic.AddInt32(&configLookups, 1) {
+		case 2:
+			b.cleanupTasksMux.Lock()
+			b.cleanupTasks[taskKey] = timerTask
+			b.cleanupTasksMux.Unlock()
+			fallthrough
+		case 1:
+			return &models.Channel{GuildID: guildID, ChannelID: channelID, Enabled: true, Option: CleanupModeInactive, Interval: 300, LastActivity: &now, ConfigGeneration: snapshotGeneration}, nil
+		default:
+			return &models.Channel{GuildID: guildID, ChannelID: channelID, Enabled: true, Option: CleanupModeInactive, Interval: 300, LastActivity: &now, ConfigGeneration: advancedGeneration}, nil
+		}
+	}
+
+	if err := b.updateLastActivity("guild-1", "channel-1", &now); err != nil {
+		t.Fatalf("updateLastActivity returned error: %v", err)
+	}
+	if launchCalls != 0 {
+		t.Fatalf("expected no recovery launch after snapshot changed, got %d launches", launchCalls)
+	}
+	if task := b.cleanupTasks[taskKey]; task != timerTask {
+		t.Fatalf("expected timer task to remain registered after snapshot changed, got %p", task)
+	}
+	if restoreState := b.inactiveStartupRestores[taskKey]; restoreState != nil {
+		t.Fatal("expected no inactive recovery state to be registered after snapshot changed")
+	}
+}
+
+func TestUpdateLastActivityUsesDecisionGenerationForRestartedInactiveTask(t *testing.T) {
+	cancelled := 0
+	rearmGeneration := int64(9)
+	previousGeneration := int64(4)
+	previousLastActivity := normalizeTimestamp(time.Now().UTC().Add(-10 * time.Minute))
+	now := normalizeTimestamp(time.Now().UTC().Add(5 * time.Minute))
+	existingTask := &CleanupTask{
+		ChannelID:  "channel-1",
+		Interval:   300,
+		Mode:       CleanupModeInactive,
+		armedAt:    normalizeTimePtr(&previousLastActivity),
+		generation: previousGeneration,
+		cancel: func() {
+			cancelled++
+		},
+	}
+
+	b := newTestBot()
+	b.cleanupTasks["guild-1:channel-1"] = existingTask
+	b.updateInactiveLastActivityIfCurrentFn = func(string, string, *time.Time) (*models.InactiveRearmDecision, error) {
+		return &models.InactiveRearmDecision{Option: CleanupModeInactive, Interval: 300, ConfigGeneration: rearmGeneration}, nil
+	}
+	b.getChannelConfigFn = func(guildID, channelID string) (*models.Channel, error) {
+		return &models.Channel{GuildID: guildID, ChannelID: channelID, Enabled: true, Option: CleanupModeInactive, Interval: 300, LastActivity: &now, ConfigGeneration: rearmGeneration}, nil
+	}
+	b.getCachedChannelFn = func(channelID string) (*discordgo.Channel, error) {
+		return &discordgo.Channel{ID: channelID, GuildID: "guild-1", Name: "inactive-room"}, nil
+	}
+	b.getChannelFn = func(string) (*discordgo.Channel, error) {
+		t.Fatal("API lookup should not be needed when cache has the channel")
+		return nil, nil
+	}
+
+	if err := b.updateLastActivity("guild-1", "channel-1", &now); err != nil {
+		t.Fatalf("updateLastActivity returned error: %v", err)
+	}
+	if cancelled != 1 {
+		t.Fatalf("expected existing inactive task to be cancelled once, got %d cancellations", cancelled)
+	}
+
+	b.cleanupTasksMux.RLock()
+	task := b.cleanupTasks["guild-1:channel-1"]
+	b.cleanupTasksMux.RUnlock()
+	if task == nil {
+		t.Fatal("expected restarted inactive task to remain registered")
+	}
+	if task == existingTask {
+		t.Fatal("expected restarted inactive task to replace the previous runtime")
+	}
+	if task.Mode != CleanupModeInactive {
+		t.Fatalf("expected restarted task mode %q, got %q", CleanupModeInactive, task.Mode)
+	}
+	if !timestampsEqual(task.armedAt, &now) {
+		t.Fatalf("expected restarted task to arm at %v, got %v", now, task.armedAt)
+	}
+	if got := inactiveCleanupTaskGeneration(task); got != rearmGeneration {
+		t.Fatalf("expected restarted task generation %d, got %d", rearmGeneration, got)
+	}
+
+	b.cancelCleanupTaskRuntime("guild-1", "channel-1")
+}
+
+func TestUpdateLastActivitySkipsRestartWhenRearmDecisionInvalid(t *testing.T) {
+	cancelled := 0
+	existingTask := &CleanupTask{
+		ChannelID: "channel-1",
+		Interval:  300,
+		Mode:      CleanupModeInactive,
+		cancel: func() {
+			cancelled++
+		},
+	}
+
+	b := newTestBot()
+	b.cleanupTasks["guild-1:channel-1"] = existingTask
+	b.updateInactiveLastActivityIfCurrentFn = func(string, string, *time.Time) (*models.InactiveRearmDecision, error) {
+		return &models.InactiveRearmDecision{Option: CleanupModeInactive, Interval: 0}, nil
+	}
+	b.getCachedChannelFn = func(string) (*discordgo.Channel, error) {
+		t.Fatal("channel lookup should not happen for invalid rearm decision")
+		return nil, nil
+	}
+
+	now := time.Date(2026, time.March, 12, 0, 0, 0, 0, time.UTC)
+	if err := b.updateLastActivity("guild-1", "channel-1", &now); err != nil {
+		t.Fatalf("updateLastActivity returned error: %v", err)
+	}
+	if cancelled != 0 {
+		t.Fatalf("expected invalid rearm decision not to cancel runtime, got %d cancellations", cancelled)
+	}
+	if task := b.cleanupTasks["guild-1:channel-1"]; task != existingTask {
+		t.Fatalf("expected existing inactive task to remain registered, got %p", task)
+	}
+}
+
+func TestUpdateLastActivityRearmsLegacyPeriodicDecision(t *testing.T) {
+	cancelled := 0
+	existingTask := &CleanupTask{
+		ChannelID: "channel-1",
+		Interval:  300,
+		Mode:      CleanupModeInactive,
+		cancel: func() {
+			cancelled++
+		},
+	}
+
+	b := newTestBot()
+	b.cleanupTasks["guild-1:channel-1"] = existingTask
+	b.updateInactiveLastActivityIfCurrentFn = func(string, string, *time.Time) (*models.InactiveRearmDecision, error) {
+		return &models.InactiveRearmDecision{Option: "periodic", Interval: 300}, nil
+	}
+	now := time.Now().UTC().Add(5 * time.Minute).Truncate(time.Microsecond)
+	b.getChannelConfigFn = func(guildID, channelID string) (*models.Channel, error) {
+		return &models.Channel{GuildID: guildID, ChannelID: channelID, Enabled: true, Option: CleanupModeInactive, Interval: 300, LastActivity: &now}, nil
+	}
+	b.getCachedChannelFn = func(channelID string) (*discordgo.Channel, error) {
+		return &discordgo.Channel{ID: channelID, GuildID: "guild-1", Name: "legacy-room"}, nil
+	}
+	b.getChannelFn = func(string) (*discordgo.Channel, error) {
+		t.Fatal("API lookup should not be needed when cache has the channel")
+		return nil, nil
+	}
+
+	if err := b.updateLastActivity("guild-1", "channel-1", &now); err != nil {
+		t.Fatalf("updateLastActivity returned error: %v", err)
+	}
+	if cancelled != 1 {
+		t.Fatalf("expected legacy periodic decision to restart inactive runtime once, got %d cancellations", cancelled)
+	}
+
+	b.cleanupTasksMux.RLock()
+	task := b.cleanupTasks["guild-1:channel-1"]
+	b.cleanupTasksMux.RUnlock()
+	if task == nil {
+		t.Fatal("expected restarted inactive task to remain registered")
+	}
+	if task.Mode != CleanupModeInactive {
+		t.Fatalf("expected restarted task mode %q, got %q", CleanupModeInactive, task.Mode)
+	}
+	if !timestampsEqual(task.armedAt, &now) {
+		t.Fatalf("expected restarted task to arm at %v, got %v", normalizeTimestamp(now), task.armedAt)
+	}
+
+	b.cancelCleanupTaskRuntime("guild-1", "channel-1")
+}
+
+func TestUpdateLastActivityRearmsInactiveTaskWhenChannelLookupFails(t *testing.T) {
+	cancelled := 0
+	existingTask := &CleanupTask{
+		ChannelID: "channel-1",
+		Interval:  300,
+		Mode:      CleanupModeInactive,
+		cancel: func() {
+			cancelled++
+		},
+	}
+
+	b := newTestBot()
+	b.cleanupTasks["guild-1:channel-1"] = existingTask
+	b.updateInactiveLastActivityIfCurrentFn = func(string, string, *time.Time) (*models.InactiveRearmDecision, error) {
+		return inactiveRearmDecision(300), nil
+	}
+	now := time.Now().UTC().Add(5 * time.Minute).Truncate(time.Microsecond)
+	b.getChannelConfigFn = func(guildID, channelID string) (*models.Channel, error) {
+		return &models.Channel{GuildID: guildID, ChannelID: channelID, Enabled: true, Option: CleanupModeInactive, Interval: 300, LastActivity: &now}, nil
+	}
+	b.getCachedChannelFn = func(string) (*discordgo.Channel, error) {
+		return nil, fmt.Errorf("cache miss")
+	}
+	b.getChannelFn = func(string) (*discordgo.Channel, error) {
+		return nil, fmt.Errorf("api unavailable")
+	}
+
+	if err := b.updateLastActivity("guild-1", "channel-1", &now); err != nil {
+		t.Fatalf("updateLastActivity returned error: %v", err)
+	}
+	if cancelled != 1 {
+		t.Fatalf("expected existing inactive task to be cancelled once, got %d cancellations", cancelled)
+	}
+	b.cleanupTasksMux.RLock()
+	task := b.cleanupTasks["guild-1:channel-1"]
+	b.cleanupTasksMux.RUnlock()
+	if task == nil {
+		t.Fatal("expected replacement inactive task to be registered")
+	}
+	if task == existingTask {
+		t.Fatal("expected existing inactive task to be replaced")
+	}
+	if task.ChannelID != "channel-1" {
+		t.Fatalf("expected replacement task channel ID channel-1, got %s", task.ChannelID)
+	}
+	if task.Mode != CleanupModeInactive {
+		t.Fatalf("expected replacement task mode %q, got %q", CleanupModeInactive, task.Mode)
+	}
+	if !timestampsEqual(task.armedAt, &now) {
+		t.Fatalf("expected replacement task to arm to %v, got %v", normalizeTimestamp(now), task.armedAt)
+	}
+	b.cancelCleanupTaskRuntime("guild-1", "channel-1")
+}
+
+func TestUpdateLastActivityRearmsStaleTaskThatAppearsDuringLookup(t *testing.T) {
+	lookupStarted := make(chan struct{})
+	allowLookup := make(chan struct{})
+	cancelled := 0
+	now := time.Now().UTC().Add(5 * time.Minute).Truncate(time.Microsecond)
+	staleArmedAt := now.Add(-15 * time.Minute)
+	insertedTask := &CleanupTask{
+		ChannelID: "channel-1",
+		Interval:  300,
+		Mode:      CleanupModeInactive,
+		armedAt:   normalizeTimePtr(&staleArmedAt),
+		cancel: func() {
+			cancelled++
+		},
+	}
+
+	b := newTestBot()
+	b.updateInactiveLastActivityIfCurrentFn = func(string, string, *time.Time) (*models.InactiveRearmDecision, error) {
+		return inactiveRearmDecision(300), nil
+	}
+	b.getChannelConfigFn = func(guildID, channelID string) (*models.Channel, error) {
+		return &models.Channel{GuildID: guildID, ChannelID: channelID, Enabled: true, Option: CleanupModeInactive, Interval: 300, LastActivity: &now}, nil
+	}
+	b.getCachedChannelFn = func(channelID string) (*discordgo.Channel, error) {
+		select {
+		case <-lookupStarted:
+		default:
+			close(lookupStarted)
+		}
+		<-allowLookup
+		return &discordgo.Channel{ID: channelID, GuildID: "guild-1", Name: "inactive-room"}, nil
+	}
+	b.getChannelFn = func(channelID string) (*discordgo.Channel, error) {
+		t.Fatalf("unexpected API lookup for %s", channelID)
+		return nil, nil
+	}
+
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- b.updateLastActivity("guild-1", "channel-1", &now)
+	}()
+
+	select {
+	case <-lookupStarted:
+	case <-time.After(time.Second):
+		t.Fatal("expected channel lookup to start")
+	}
+
+	b.cleanupTasksMux.Lock()
+	b.cleanupTasks["guild-1:channel-1"] = insertedTask
+	b.cleanupTasksMux.Unlock()
+	close(allowLookup)
+
+	select {
+	case err := <-errCh:
+		if err != nil {
+			t.Fatalf("updateLastActivity returned error: %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("expected updateLastActivity to return")
+	}
+
+	if cancelled != 1 {
+		t.Fatalf("expected stale inserted task to be cancelled once, got %d cancellations", cancelled)
+	}
+	b.cleanupTasksMux.RLock()
+	task := b.cleanupTasks["guild-1:channel-1"]
+	b.cleanupTasksMux.RUnlock()
+	if task == nil {
+		t.Fatal("expected replacement inactive task to be registered")
+	}
+	if task == insertedTask {
+		t.Fatal("expected stale inserted task to be replaced")
+	}
+	if task.Mode != CleanupModeInactive {
+		t.Fatalf("expected replacement task mode %q, got %q", CleanupModeInactive, task.Mode)
+	}
+	if task.Interval != 300 {
+		t.Fatalf("expected replacement task interval 300, got %d", task.Interval)
+	}
+	if !timestampsEqual(task.armedAt, &now) {
+		t.Fatalf("expected replacement task to arm to %v, got %v", normalizeTimestamp(now), task.armedAt)
+	}
+	b.cancelCleanupTaskRuntime("guild-1", "channel-1")
+}
+
+func TestUpdateLastActivityKeepsMatchingTaskThatAppearsDuringLookup(t *testing.T) {
+	lookupStarted := make(chan struct{})
+	allowLookup := make(chan struct{})
+	cancelled := 0
+	now := time.Now().UTC().Add(5 * time.Minute).Add(123456 * time.Microsecond).Truncate(time.Microsecond)
+	insertedTask := &CleanupTask{
+		ChannelID: "channel-1",
+		Interval:  300,
+		Mode:      CleanupModeInactive,
+		armedAt:   normalizeTimePtr(&now),
+		cancel: func() {
+			cancelled++
+		},
+	}
+
+	b := newTestBot()
+	b.updateInactiveLastActivityIfCurrentFn = func(string, string, *time.Time) (*models.InactiveRearmDecision, error) {
+		return inactiveRearmDecision(300), nil
+	}
+	b.getChannelConfigFn = func(guildID, channelID string) (*models.Channel, error) {
+		return &models.Channel{GuildID: guildID, ChannelID: channelID, Enabled: true, Option: CleanupModeInactive, Interval: 300, LastActivity: &now}, nil
+	}
+	b.getCachedChannelFn = func(channelID string) (*discordgo.Channel, error) {
+		select {
+		case <-lookupStarted:
+		default:
+			close(lookupStarted)
+		}
+		<-allowLookup
+		return &discordgo.Channel{ID: channelID, GuildID: "guild-1", Name: "inactive-room"}, nil
+	}
+	b.getChannelFn = func(channelID string) (*discordgo.Channel, error) {
+		t.Fatalf("unexpected API lookup for %s", channelID)
+		return nil, nil
+	}
+
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- b.updateLastActivity("guild-1", "channel-1", &now)
+	}()
+
+	select {
+	case <-lookupStarted:
+	case <-time.After(time.Second):
+		t.Fatal("expected channel lookup to start")
+	}
+
+	b.cleanupTasksMux.Lock()
+	b.cleanupTasks["guild-1:channel-1"] = insertedTask
+	b.cleanupTasksMux.Unlock()
+	close(allowLookup)
+
+	select {
+	case err := <-errCh:
+		if err != nil {
+			t.Fatalf("updateLastActivity returned error: %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("expected updateLastActivity to return")
+	}
+
+	if cancelled != 0 {
+		t.Fatalf("expected matching inserted task not to be cancelled, got %d cancellations", cancelled)
+	}
+	b.cleanupTasksMux.RLock()
+	task := b.cleanupTasks["guild-1:channel-1"]
+	b.cleanupTasksMux.RUnlock()
+	if task != insertedTask {
+		t.Fatalf("expected matching inserted task to remain registered, got %p", task)
+	}
+}
+
+func TestUpdateLastActivityKeepsNewerTaskThatAppearsDuringLookup(t *testing.T) {
+	lookupStarted := make(chan struct{})
+	allowLookup := make(chan struct{})
+	cancelled := 0
+	now := time.Now().UTC().Add(5 * time.Minute).Truncate(time.Microsecond)
+	newerArmedAt := now.Add(15 * time.Minute)
+	insertedTask := &CleanupTask{
+		ChannelID: "channel-1",
+		Interval:  300,
+		Mode:      CleanupModeInactive,
+		armedAt:   normalizeTimePtr(&newerArmedAt),
+		cancel: func() {
+			cancelled++
+		},
+	}
+
+	b := newTestBot()
+	b.updateInactiveLastActivityIfCurrentFn = func(string, string, *time.Time) (*models.InactiveRearmDecision, error) {
+		return inactiveRearmDecision(300), nil
+	}
+	b.getChannelConfigFn = func(guildID, channelID string) (*models.Channel, error) {
+		return &models.Channel{GuildID: guildID, ChannelID: channelID, Enabled: true, Option: CleanupModeInactive, Interval: 300}, nil
+	}
+	b.getCachedChannelFn = func(channelID string) (*discordgo.Channel, error) {
+		select {
+		case <-lookupStarted:
+		default:
+			close(lookupStarted)
+		}
+		<-allowLookup
+		return &discordgo.Channel{ID: channelID, GuildID: "guild-1", Name: "inactive-room"}, nil
+	}
+	b.getChannelFn = func(channelID string) (*discordgo.Channel, error) {
+		t.Fatalf("unexpected API lookup for %s", channelID)
+		return nil, nil
+	}
+
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- b.updateLastActivity("guild-1", "channel-1", &now)
+	}()
+
+	select {
+	case <-lookupStarted:
+	case <-time.After(time.Second):
+		t.Fatal("expected channel lookup to start")
+	}
+
+	b.cleanupTasksMux.Lock()
+	b.cleanupTasks["guild-1:channel-1"] = insertedTask
+	b.cleanupTasksMux.Unlock()
+	close(allowLookup)
+
+	select {
+	case err := <-errCh:
+		if err != nil {
+			t.Fatalf("updateLastActivity returned error: %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("expected updateLastActivity to return")
+	}
+
+	if cancelled != 0 {
+		t.Fatalf("expected newer inserted task not to be cancelled, got %d cancellations", cancelled)
+	}
+	b.cleanupTasksMux.RLock()
+	task := b.cleanupTasks["guild-1:channel-1"]
+	b.cleanupTasksMux.RUnlock()
+	if task != insertedTask {
+		t.Fatalf("expected newer inserted task to remain registered, got %p", task)
+	}
+	b.cancelCleanupTaskRuntime("guild-1", "channel-1")
+}
+
+func TestUpdateLastActivityRearmsWhenObservedTaskDisappearsDuringLookup(t *testing.T) {
+	lookupStarted := make(chan struct{})
+	allowLookup := make(chan struct{})
+	cancelled := 0
+	now := time.Now().UTC().Add(5 * time.Minute).Truncate(time.Microsecond)
+	existingTask := &CleanupTask{
+		ChannelID: "channel-1",
+		Interval:  300,
+		Mode:      CleanupModeInactive,
+		armedAt:   normalizeTimePtr(&now),
+		cancel: func() {
+			cancelled++
+		},
+	}
+
+	b := newTestBot()
+	b.cleanupTasks["guild-1:channel-1"] = existingTask
+	b.updateInactiveLastActivityIfCurrentFn = func(string, string, *time.Time) (*models.InactiveRearmDecision, error) {
+		return inactiveRearmDecision(300), nil
+	}
+	b.getChannelConfigFn = func(guildID, channelID string) (*models.Channel, error) {
+		return &models.Channel{GuildID: guildID, ChannelID: channelID, Enabled: true, Option: CleanupModeInactive, Interval: 300, LastActivity: &now}, nil
+	}
+	b.getCachedChannelFn = func(channelID string) (*discordgo.Channel, error) {
+		select {
+		case <-lookupStarted:
+		default:
+			close(lookupStarted)
+		}
+		<-allowLookup
+		return &discordgo.Channel{ID: channelID, GuildID: "guild-1", Name: "inactive-room"}, nil
+	}
+	b.getChannelFn = func(channelID string) (*discordgo.Channel, error) {
+		t.Fatalf("unexpected API lookup for %s", channelID)
+		return nil, nil
+	}
+
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- b.updateLastActivity("guild-1", "channel-1", &now)
+	}()
+
+	select {
+	case <-lookupStarted:
+	case <-time.After(time.Second):
+		t.Fatal("expected channel lookup to start")
+	}
+
+	b.cleanupTasksMux.Lock()
+	delete(b.cleanupTasks, "guild-1:channel-1")
+	b.cleanupTasksMux.Unlock()
+	close(allowLookup)
+
+	select {
+	case err := <-errCh:
+		if err != nil {
+			t.Fatalf("updateLastActivity returned error: %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("expected updateLastActivity to return")
+	}
+
+	if cancelled != 0 {
+		t.Fatalf("expected disappeared task not to be cancelled again, got %d cancellations", cancelled)
+	}
+	b.cleanupTasksMux.RLock()
+	task := b.cleanupTasks["guild-1:channel-1"]
+	b.cleanupTasksMux.RUnlock()
+	if task == nil {
+		t.Fatal("expected replacement inactive task to be registered")
+	}
+	if task == existingTask {
+		t.Fatal("expected disappeared task to be replaced")
+	}
+	if task.Mode != CleanupModeInactive {
+		t.Fatalf("expected replacement task mode %q, got %q", CleanupModeInactive, task.Mode)
+	}
+	if !timestampsEqual(task.armedAt, &now) {
+		t.Fatalf("expected replacement task to arm to %v, got %v", normalizeTimestamp(now), task.armedAt)
+	}
+	b.cancelCleanupTaskRuntime("guild-1", "channel-1")
+}
+
+func TestUpdateLastActivityKeepsNewerReplacementTaskDuringLookup(t *testing.T) {
+	lookupStarted := make(chan struct{})
+	allowLookup := make(chan struct{})
+	observedCancelled := 0
+	replacementCancelled := 0
+	now := time.Now().UTC().Add(5 * time.Minute).Truncate(time.Microsecond)
+	currentArmedAt := now.Add(15 * time.Minute)
+	observedTask := &CleanupTask{
+		ChannelID: "channel-1",
+		Interval:  300,
+		Mode:      CleanupModeInactive,
+		armedAt:   normalizeTimePtr(&now),
+		cancel: func() {
+			observedCancelled++
+		},
+	}
+	replacementTask := &CleanupTask{
+		ChannelID: "channel-1",
+		Interval:  300,
+		Mode:      CleanupModeInactive,
+		armedAt:   normalizeTimePtr(&currentArmedAt),
+		cancel: func() {
+			replacementCancelled++
+		},
+	}
+
+	b := newTestBot()
+	b.cleanupTasks["guild-1:channel-1"] = observedTask
+	b.updateInactiveLastActivityIfCurrentFn = func(string, string, *time.Time) (*models.InactiveRearmDecision, error) {
+		return inactiveRearmDecision(300), nil
+	}
+	b.getChannelConfigFn = func(guildID, channelID string) (*models.Channel, error) {
+		return &models.Channel{GuildID: guildID, ChannelID: channelID, Enabled: true, Option: CleanupModeInactive, Interval: 300, LastActivity: &now}, nil
+	}
+	b.getCachedChannelFn = func(channelID string) (*discordgo.Channel, error) {
+		select {
+		case <-lookupStarted:
+		default:
+			close(lookupStarted)
+		}
+		<-allowLookup
+		return &discordgo.Channel{ID: channelID, GuildID: "guild-1", Name: "inactive-room"}, nil
+	}
+	b.getChannelFn = func(channelID string) (*discordgo.Channel, error) {
+		t.Fatalf("unexpected API lookup for %s", channelID)
+		return nil, nil
+	}
+
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- b.updateLastActivity("guild-1", "channel-1", &now)
+	}()
+
+	select {
+	case <-lookupStarted:
+	case <-time.After(time.Second):
+		t.Fatal("expected channel lookup to start")
+	}
+
+	b.cleanupTasksMux.Lock()
+	b.cleanupTasks["guild-1:channel-1"] = replacementTask
+	b.cleanupTasksMux.Unlock()
+	close(allowLookup)
+
+	select {
+	case err := <-errCh:
+		if err != nil {
+			t.Fatalf("updateLastActivity returned error: %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("expected updateLastActivity to return")
+	}
+
+	if observedCancelled != 0 {
+		t.Fatalf("expected originally observed task not to be cancelled by older caller, got %d cancellations", observedCancelled)
+	}
+	if replacementCancelled != 0 {
+		t.Fatalf("expected newer replacement task not to be cancelled, got %d cancellations", replacementCancelled)
+	}
+	b.cleanupTasksMux.RLock()
+	task := b.cleanupTasks["guild-1:channel-1"]
+	b.cleanupTasksMux.RUnlock()
+	if task != replacementTask {
+		t.Fatalf("expected newer replacement task to remain registered, got %p", task)
+	}
+	b.cancelCleanupTaskRuntime("guild-1", "channel-1")
+}
+
+func TestUpdateLastActivityKeepsNewerIntervalMismatchedInactiveTaskWhenConfigChangesDuringLookup(t *testing.T) {
+	lookupStarted := make(chan struct{})
+	allowLookup := make(chan struct{})
+	replacedCancelled := 0
+	observedGeneration := int64(2)
+	advancedGeneration := int64(3)
+	t4 := time.Now().UTC().Add(10 * time.Minute).Truncate(time.Microsecond)
+	t3 := time.Now().UTC().Add(5 * time.Minute).Truncate(time.Microsecond)
+	t2 := t3.Add(-5 * time.Minute)
+	t1 := t2.Add(-5 * time.Minute)
+	observedTask := &CleanupTask{
+		ChannelID:  "channel-1",
+		Interval:   300,
+		Mode:       CleanupModeInactive,
+		armedAt:    normalizeTimePtr(&t1),
+		generation: observedGeneration,
+	}
+	intervalMismatchedTask := &CleanupTask{
+		ChannelID:  "channel-1",
+		Interval:   600,
+		Mode:       CleanupModeInactive,
+		armedAt:    normalizeTimePtr(&t4),
+		generation: advancedGeneration,
+		cancel: func() {
+			replacedCancelled++
+		},
+	}
+	liveConfig := &models.Channel{GuildID: "guild-1", ChannelID: "channel-1", Enabled: true, Option: CleanupModeInactive, Interval: 300, LastActivity: &t3, ConfigGeneration: observedGeneration}
+
+	b := newTestBot()
+	b.cleanupTasks["guild-1:channel-1"] = observedTask
+	b.updateInactiveLastActivityIfCurrentFn = func(string, string, *time.Time) (*models.InactiveRearmDecision, error) {
+		return &models.InactiveRearmDecision{Option: CleanupModeInactive, Interval: 300, ConfigGeneration: observedGeneration}, nil
+	}
+	b.getChannelConfigFn = func(guildID, channelID string) (*models.Channel, error) {
+		return liveConfig, nil
+	}
+	b.getCachedChannelFn = func(channelID string) (*discordgo.Channel, error) {
+		select {
+		case <-lookupStarted:
+		default:
+			close(lookupStarted)
+		}
+		<-allowLookup
+		return &discordgo.Channel{ID: channelID, GuildID: "guild-1", Name: "inactive-room"}, nil
+	}
+	b.getChannelFn = func(channelID string) (*discordgo.Channel, error) {
+		t.Fatalf("unexpected API lookup for %s", channelID)
+		return nil, nil
+	}
+
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- b.updateLastActivity("guild-1", "channel-1", &t3)
+	}()
+
+	select {
+	case <-lookupStarted:
+	case <-time.After(time.Second):
+		t.Fatal("expected channel lookup to start")
+	}
+
+	b.cleanupTasksMux.Lock()
+	b.cleanupTasks["guild-1:channel-1"] = intervalMismatchedTask
+	b.cleanupTasksMux.Unlock()
+	liveConfig = &models.Channel{GuildID: "guild-1", ChannelID: "channel-1", Enabled: true, Option: CleanupModeInactive, Interval: 600, LastActivity: &t4, ConfigGeneration: advancedGeneration}
+	close(allowLookup)
+
+	select {
+	case err := <-errCh:
+		if err != nil {
+			t.Fatalf("updateLastActivity returned error: %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("expected updateLastActivity to return")
+	}
+
+	if replacedCancelled != 0 {
+		t.Fatalf("expected newer interval-mismatched task not to be cancelled, got %d cancellations", replacedCancelled)
+	}
+	b.cleanupTasksMux.RLock()
+	task := b.cleanupTasks["guild-1:channel-1"]
+	b.cleanupTasksMux.RUnlock()
+	if task == nil {
+		t.Fatal("expected newer inactive task to remain registered")
+	}
+	if task != intervalMismatchedTask {
+		t.Fatalf("expected newer interval-mismatched task to remain registered, got %p", task)
+	}
+	if task.Mode != CleanupModeInactive {
+		t.Fatalf("expected newer task mode %q, got %q", CleanupModeInactive, task.Mode)
+	}
+	if task.Interval != 600 {
+		t.Fatalf("expected newer task interval 600, got %d", task.Interval)
+	}
+	if !timestampsEqual(task.armedAt, &t4) {
+		t.Fatalf("expected newer task to remain armed at %v, got %v", t4, task.armedAt)
+	}
+	if got := inactiveCleanupTaskGeneration(task); got != advancedGeneration {
+		t.Fatalf("expected newer task generation %d to remain registered, got %d", advancedGeneration, got)
+	}
+	b.cancelCleanupTaskRuntime("guild-1", "channel-1")
+}
+
+func TestUpdateLastActivityReplacesOlderInactiveTaskWhenIntervalMatchesDuringLookup(t *testing.T) {
+	lookupStarted := make(chan struct{})
+	allowLookup := make(chan struct{})
+	staleCancelled := 0
+	t1 := normalizeTimestamp(time.Now().UTC().Add(-10 * time.Minute))
+	t2 := t1.Add(5 * time.Minute)
+	t3 := t2.Add(5 * time.Minute)
+	observedTask := &CleanupTask{
+		ChannelID: "channel-1",
+		Interval:  300,
+		Mode:      CleanupModeInactive,
+		armedAt:   normalizeTimePtr(&t1),
+	}
+	staleTask := &CleanupTask{
+		ChannelID: "channel-1",
+		Interval:  300,
+		Mode:      CleanupModeInactive,
+		armedAt:   normalizeTimePtr(&t2),
+		cancel: func() {
+			staleCancelled++
+		},
+	}
+
+	b := newTestBot()
+	b.cleanupTasks["guild-1:channel-1"] = observedTask
+	b.updateInactiveLastActivityIfCurrentFn = func(string, string, *time.Time) (*models.InactiveRearmDecision, error) {
+		return inactiveRearmDecision(300), nil
+	}
+	b.getChannelConfigFn = func(guildID, channelID string) (*models.Channel, error) {
+		return &models.Channel{GuildID: guildID, ChannelID: channelID, Enabled: true, Option: CleanupModeInactive, Interval: 300, LastActivity: &t3}, nil
+	}
+	b.getCachedChannelFn = func(channelID string) (*discordgo.Channel, error) {
+		select {
+		case <-lookupStarted:
+		default:
+			close(lookupStarted)
+		}
+		<-allowLookup
+		return &discordgo.Channel{ID: channelID, GuildID: "guild-1", Name: "inactive-room"}, nil
+	}
+	b.getChannelFn = func(channelID string) (*discordgo.Channel, error) {
+		t.Fatalf("unexpected API lookup for %s", channelID)
+		return nil, nil
+	}
+
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- b.updateLastActivity("guild-1", "channel-1", &t3)
+	}()
+
+	select {
+	case <-lookupStarted:
+	case <-time.After(time.Second):
+		t.Fatal("expected channel lookup to start")
+	}
+
+	b.cleanupTasksMux.Lock()
+	b.cleanupTasks["guild-1:channel-1"] = staleTask
+	b.cleanupTasksMux.Unlock()
+	close(allowLookup)
+
+	select {
+	case err := <-errCh:
+		if err != nil {
+			t.Fatalf("updateLastActivity returned error: %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("expected updateLastActivity to return")
+	}
+
+	if staleCancelled != 1 {
+		t.Fatalf("expected stale same-interval task to be cancelled once, got %d cancellations", staleCancelled)
+	}
+	b.cleanupTasksMux.RLock()
+	task := b.cleanupTasks["guild-1:channel-1"]
+	b.cleanupTasksMux.RUnlock()
+	if task == nil {
+		t.Fatal("expected replacement inactive task to be registered")
+	}
+	if task == staleTask {
+		t.Fatal("expected stale same-interval task to be replaced")
+	}
+	if task.Mode != CleanupModeInactive {
+		t.Fatalf("expected replacement task mode %q, got %q", CleanupModeInactive, task.Mode)
+	}
+	if task.Interval != 300 {
+		t.Fatalf("expected replacement task interval 300, got %d", task.Interval)
+	}
+	if !timestampsEqual(task.armedAt, &t3) {
+		t.Fatalf("expected replacement task to arm at %v, got %v", t3, task.armedAt)
+	}
+	b.cancelCleanupTaskRuntime("guild-1", "channel-1")
+}
+
+func TestUpdateLastActivityRearmsStaleReplacementTaskDuringLookup(t *testing.T) {
+	lookupStarted := make(chan struct{})
+	allowLookup := make(chan struct{})
+	replacementCancelled := 0
+	now := time.Now().UTC().Add(5 * time.Minute).Truncate(time.Microsecond)
+	observedArmedAt := now.Add(-30 * time.Minute)
+	replacementArmedAt := now.Add(-15 * time.Minute)
+	observedTask := &CleanupTask{
+		ChannelID: "channel-1",
+		Interval:  300,
+		Mode:      CleanupModeInactive,
+		armedAt:   normalizeTimePtr(&observedArmedAt),
+	}
+	replacementTask := &CleanupTask{
+		ChannelID: "channel-1",
+		Interval:  300,
+		Mode:      CleanupModeInactive,
+		armedAt:   normalizeTimePtr(&replacementArmedAt),
+		cancel: func() {
+			replacementCancelled++
+		},
+	}
+
+	b := newTestBot()
+	b.cleanupTasks["guild-1:channel-1"] = observedTask
+	b.updateInactiveLastActivityIfCurrentFn = func(string, string, *time.Time) (*models.InactiveRearmDecision, error) {
+		return inactiveRearmDecision(300), nil
+	}
+	b.getChannelConfigFn = func(guildID, channelID string) (*models.Channel, error) {
+		return &models.Channel{GuildID: guildID, ChannelID: channelID, Enabled: true, Option: CleanupModeInactive, Interval: 300, LastActivity: &now}, nil
+	}
+	b.getCachedChannelFn = func(channelID string) (*discordgo.Channel, error) {
+		select {
+		case <-lookupStarted:
+		default:
+			close(lookupStarted)
+		}
+		<-allowLookup
+		return &discordgo.Channel{ID: channelID, GuildID: "guild-1", Name: "inactive-room"}, nil
+	}
+	b.getChannelFn = func(channelID string) (*discordgo.Channel, error) {
+		t.Fatalf("unexpected API lookup for %s", channelID)
+		return nil, nil
+	}
+
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- b.updateLastActivity("guild-1", "channel-1", &now)
+	}()
+
+	select {
+	case <-lookupStarted:
+	case <-time.After(time.Second):
+		t.Fatal("expected channel lookup to start")
+	}
+
+	b.cleanupTasksMux.Lock()
+	b.cleanupTasks["guild-1:channel-1"] = replacementTask
+	b.cleanupTasksMux.Unlock()
+	close(allowLookup)
+
+	select {
+	case err := <-errCh:
+		if err != nil {
+			t.Fatalf("updateLastActivity returned error: %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("expected updateLastActivity to return")
+	}
+
+	if replacementCancelled != 1 {
+		t.Fatalf("expected stale replacement task to be cancelled once, got %d cancellations", replacementCancelled)
+	}
+	deadline := time.After(time.Second)
+	for {
+		b.cleanupTasksMux.RLock()
+		task := b.cleanupTasks["guild-1:channel-1"]
+		b.cleanupTasksMux.RUnlock()
+		if task != nil && task != replacementTask {
+			if task.Mode != CleanupModeInactive {
+				t.Fatalf("expected replacement task mode %q, got %q", CleanupModeInactive, task.Mode)
+			}
+			if !timestampsEqual(task.armedAt, &now) {
+				t.Fatalf("expected replacement task to arm to %v, got %v", normalizeTimestamp(now), task.armedAt)
+			}
+			break
+		}
+		select {
+		case <-deadline:
+			if task == nil {
+				t.Fatal("expected replacement inactive task to be registered")
+			}
+			t.Fatal("expected stale replacement task to be replaced")
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+	b.cancelCleanupTaskRuntime("guild-1", "channel-1")
+}
+
+func TestTimerWorkerStartupStagger(t *testing.T) {
+	inactiveLastActivity := normalizeTimestamp(time.Now())
+	channels := []*models.Channel{
+		{GuildID: "guild-1", ChannelID: "timer-1", Enabled: true, Option: CleanupModeTimer, Interval: 600},
+		{GuildID: "guild-1", ChannelID: "inactive-1", Enabled: true, Option: CleanupModeInactive, Interval: 300, LastActivity: &inactiveLastActivity},
+		{GuildID: "guild-1", ChannelID: "timer-2", Enabled: true, Option: CleanupModeTimer, Interval: 600},
+		{GuildID: "guild-1", ChannelID: "timer-3", Enabled: true, Option: CleanupModeTimer, Interval: 600},
+	}
+
+	lookup := map[string]*discordgo.Channel{
+		"timer-1":    {ID: "timer-1", GuildID: "guild-1", Name: "timer-1"},
+		"inactive-1": {ID: "inactive-1", GuildID: "guild-1", Name: "inactive-1"},
+		"timer-2":    {ID: "timer-2", GuildID: "guild-1", Name: "timer-2"},
+		"timer-3":    {ID: "timer-3", GuildID: "guild-1", Name: "timer-3"},
+	}
+
+	var timerDelays []time.Duration
+
+	b := newTestBot()
+	b.getAllEnabledChannelsFn = func() ([]*models.Channel, error) {
+		return channels, nil
+	}
+	b.getCachedChannelFn = func(channelID string) (*discordgo.Channel, error) {
+		channel, ok := lookup[channelID]
+		if !ok {
+			return nil, fmt.Errorf("unexpected channel lookup: %s", channelID)
+		}
+		return channel, nil
+	}
+	b.getChannelConfigFn = func(guildID, channelID string) (*models.Channel, error) {
+		if channelID == "inactive-1" {
+			return &models.Channel{GuildID: guildID, ChannelID: channelID, Enabled: true, Option: CleanupModeInactive, Interval: 300, LastActivity: &inactiveLastActivity}, nil
+		}
+		return &models.Channel{GuildID: guildID, ChannelID: channelID, Enabled: true, Option: CleanupModeTimer, Interval: 600}, nil
+	}
+	b.startTimerCleanupWorkerFn = func(channel *discordgo.Channel, interval int, firstSweepDelay time.Duration) error {
+		timerDelays = append(timerDelays, firstSweepDelay)
+		if interval != 600 {
+			t.Fatalf("expected timer interval 600 for %s, got %d", channel.ID, interval)
+		}
+		return nil
+	}
+
+	if err := b.loadPersistentData(); err != nil {
+		t.Fatalf("loadPersistentData returned error: %v", err)
+	}
+
+	expected := []time.Duration{0, 250 * time.Millisecond, 500 * time.Millisecond}
+	if len(timerDelays) != len(expected) {
+		t.Fatalf("expected %d timer starts, got %d", len(expected), len(timerDelays))
+	}
+	for i, delay := range expected {
+		if timerDelays[i] != delay {
+			t.Fatalf("expected delay %v at index %d, got %v", delay, i, timerDelays[i])
+		}
+	}
+
+	if got := computeTimerStartupStagger(30); got != 5*time.Second {
+		t.Fatalf("expected startup stagger to cap at 5s, got %v", got)
+	}
+
+	b.cancelCleanupTaskRuntime("guild-1", "inactive-1")
+}
+
+func TestRunTimerStartupRestoreStopsForTerminalConfigStates(t *testing.T) {
+	tests := []struct {
+		name   string
+		config *models.Channel
+	}{
+		{name: "missing config", config: nil},
+		{name: "disabled config", config: &models.Channel{GuildID: "guild-1", ChannelID: "channel-1", Enabled: false, Option: CleanupModeTimer, Interval: 600}},
+		{name: "wrong mode", config: &models.Channel{GuildID: "guild-1", ChannelID: "channel-1", Enabled: true, Option: CleanupModeInactive, Interval: 300}},
+		{name: "invalid interval", config: &models.Channel{GuildID: "guild-1", ChannelID: "channel-1", Enabled: true, Option: CleanupModeTimer, Interval: models.TimerCleanupMinimumIntervalSeconds - 1}},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			b := newTestBot()
+			b.getChannelConfigFn = func(string, string) (*models.Channel, error) {
+				return test.config, nil
+			}
+			b.getCachedChannelFn = func(string) (*discordgo.Channel, error) {
+				t.Fatal("channel lookup should not happen for terminal timer restore states")
+				return nil, nil
+			}
+			b.getChannelFn = func(string) (*discordgo.Channel, error) {
+				t.Fatal("API lookup should not happen for terminal timer restore states")
+				return nil, nil
+			}
+			b.cleanupWaitFn = func(context.Context, time.Duration) bool {
+				t.Fatal("timer startup restore should not retry terminal config states")
+				return false
+			}
+
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				b.runTimerStartupRestore(ctx, "guild-1", "channel-1", 0)
+			}()
+
+			select {
+			case <-done:
+			case <-time.After(time.Second):
+				t.Fatal("expected timer startup restore to stop for terminal state")
+			}
+
+			b.cleanupTasksMux.RLock()
+			_, exists := b.cleanupTasks["guild-1:channel-1"]
+			b.cleanupTasksMux.RUnlock()
+			if exists {
+				t.Fatal("expected terminal timer restore state not to install a runtime")
+			}
+		})
+	}
+}
+
+func TestRunTimerStartupRestoreStopsForTerminalLookupErrors(t *testing.T) {
+	tests := []struct {
+		name string
+		err  error
+	}{
+		{name: "unknown channel", err: terminalChannelLookupError(http.StatusNotFound, 10003, "Unknown Channel")},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			b := newTestBot()
+			lookupCalls := 0
+			removed := 0
+			b.getCachedChannelFn = func(string) (*discordgo.Channel, error) {
+				return nil, fmt.Errorf("cache miss")
+			}
+			b.getChannelConfigFn = func(guildID, channelID string) (*models.Channel, error) {
+				return &models.Channel{GuildID: guildID, ChannelID: channelID, Enabled: true, Option: CleanupModeTimer, Interval: 600}, nil
+			}
+			b.getChannelFn = func(string) (*discordgo.Channel, error) {
+				lookupCalls++
+				return nil, test.err
+			}
+			b.removeChannelConfigIfMatchesFn = func(guildID, channelID, expectedMode string, expectedInterval int, expectedLastActivity *time.Time) (bool, error) {
+				removed++
+				if guildID != "guild-1" || channelID != "channel-1" {
+					return false, fmt.Errorf("unexpected remove args: %s/%s", guildID, channelID)
+				}
+				if expectedMode != CleanupModeTimer || expectedInterval != 600 {
+					return false, fmt.Errorf("unexpected retirement args: mode=%s interval=%d", expectedMode, expectedInterval)
+				}
+				if expectedLastActivity != nil {
+					return false, fmt.Errorf("expected timer retirement not to match last activity, got %v", expectedLastActivity)
+				}
+				return true, nil
+			}
+			b.cleanupWaitFn = func(context.Context, time.Duration) bool {
+				t.Fatal("terminal lookup errors should not back off and retry")
+				return false
+			}
+
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				b.runTimerStartupRestore(ctx, "guild-1", "channel-1", 0)
+			}()
+
+			select {
+			case <-done:
+			case <-time.After(time.Second):
+				t.Fatal("expected timer startup restore to stop for terminal lookup error")
+			}
+			if lookupCalls != 1 {
+				t.Fatalf("expected one lookup attempt for terminal error, got %d", lookupCalls)
+			}
+			if removed != 1 {
+				t.Fatalf("expected terminal lookup error to retire config once, got %d", removed)
+			}
+
+			b.cleanupTasksMux.RLock()
+			_, exists := b.cleanupTasks["guild-1:channel-1"]
+			b.cleanupTasksMux.RUnlock()
+			if exists {
+				t.Fatal("expected terminal lookup error not to install a timer runtime")
+			}
+		})
+	}
+}
+
+func TestRunTimerStartupRestoreRetiresTerminalLookupFailureWithCurrentGeneration(t *testing.T) {
+	b := newTestBot()
+	lookupCalls := 0
+	removeCalls := 0
+	mismatchPathUsed := 0
+
+	b.getCachedChannelFn = func(string) (*discordgo.Channel, error) {
+		return nil, fmt.Errorf("cache miss")
+	}
+	b.getChannelConfigFn = func(guildID, channelID string) (*models.Channel, error) {
+		return &models.Channel{
+			GuildID:          guildID,
+			ChannelID:        channelID,
+			Enabled:          true,
+			Option:           CleanupModeTimer,
+			Interval:         600,
+			ConfigGeneration: 2,
+		}, nil
+	}
+	b.getChannelFn = func(string) (*discordgo.Channel, error) {
+		lookupCalls++
+		return nil, terminalChannelLookupError(http.StatusNotFound, 10003, "Unknown Channel")
+	}
+	b.removeChannelConfigIfMatchesFn = func(guildID, channelID, expectedMode string, expectedInterval int, expectedLastActivity *time.Time) (bool, error) {
+		removeCalls++
+		if guildID != "guild-1" || channelID != "channel-1" {
+			return false, fmt.Errorf("unexpected remove args: %s/%s", guildID, channelID)
+		}
+		if expectedMode != CleanupModeTimer || expectedInterval != 600 {
+			return false, fmt.Errorf("unexpected retirement args: mode=%s interval=%d", expectedMode, expectedInterval)
+		}
+		if expectedLastActivity != nil {
+			mismatchPathUsed++
+			return false, nil
+		}
+		return true, nil
+	}
+	b.cleanupWaitFn = func(context.Context, time.Duration) bool {
+		t.Fatal("terminal lookup errors should not back off and retry")
+		return false
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		b.runTimerStartupRestore(ctx, "guild-1", "channel-1", 0)
+	}()
+
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("expected timer startup restore to stop for terminal lookup error")
+	}
+	if lookupCalls != 1 {
+		t.Fatalf("expected one lookup attempt for terminal error, got %d", lookupCalls)
+	}
+	if removeCalls != 1 {
+		t.Fatalf("expected one retirement attempt, got %d", removeCalls)
+	}
+	if mismatchPathUsed != 0 {
+		t.Fatal("expected timer startup retirement to use the current persisted generation")
+	}
+}
+
+func TestRunTimerStartupRestoreRetriesRecoverableLookupErrors(t *testing.T) {
+	tests := []struct {
+		name string
+		err  error
+	}{
+		{name: "missing access", err: terminalChannelLookupError(http.StatusForbidden, 50001, "Missing Access")},
+		{name: "forbidden without Discord code", err: &discordgo.RESTError{Response: &http.Response{StatusCode: http.StatusForbidden}}},
+		{name: "server error", err: &discordgo.RESTError{Response: &http.Response{StatusCode: http.StatusInternalServerError}}},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			b := newTestBot()
+			var lookupCalls atomic.Int32
+			waitObserved := make(chan time.Duration, 1)
+			b.getChannelConfigFn = func(string, string) (*models.Channel, error) {
+				return &models.Channel{GuildID: "guild-1", ChannelID: "channel-1", Enabled: true, Option: CleanupModeTimer, Interval: 600}, nil
+			}
+			b.getCachedChannelFn = func(string) (*discordgo.Channel, error) {
+				return nil, fmt.Errorf("cache miss")
+			}
+			b.getChannelFn = func(string) (*discordgo.Channel, error) {
+				lookupCalls.Add(1)
+				return nil, test.err
+			}
+			b.cleanupWaitFn = func(ctx context.Context, delay time.Duration) bool {
+				select {
+				case waitObserved <- delay:
+				default:
+				}
+				return false
+			}
+
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				b.runTimerStartupRestore(ctx, "guild-1", "channel-1", 0)
+			}()
+
+			select {
+			case delay := <-waitObserved:
+				if delay != timerRetryBaseDelay {
+					t.Fatalf("expected retry delay %v, got %v", timerRetryBaseDelay, delay)
+				}
+			case <-time.After(time.Second):
+				t.Fatal("expected recoverable lookup error to enter retry wait")
+			}
+
+			select {
+			case <-done:
+			case <-time.After(time.Second):
+				t.Fatal("expected timer startup restore to exit after cleanupWaitFn returned false")
+			}
+			if got := lookupCalls.Load(); got != 1 {
+				t.Fatalf("expected one lookup attempt before retry wait, got %d", got)
+			}
+		})
+	}
+}
+
+func TestIsTerminalChannelLookupErrorFallsBackToHTTPStatus(t *testing.T) {
+	tests := []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{
+			name: "not found without Discord code",
+			err:  &discordgo.RESTError{Response: &http.Response{StatusCode: http.StatusNotFound}},
+			want: true,
+		},
+		{
+			name: "forbidden without Discord code",
+			err:  &discordgo.RESTError{Response: &http.Response{StatusCode: http.StatusForbidden}},
+			want: false,
+		},
+		{
+			name: "server error remains retryable",
+			err:  &discordgo.RESTError{Response: &http.Response{StatusCode: http.StatusInternalServerError}},
+			want: false,
+		},
+		{
+			name: "non-rest error remains retryable",
+			err:  fmt.Errorf("temporary api failure"),
+			want: false,
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			if got := isTerminalChannelLookupError(test.err); got != test.want {
+				t.Fatalf("expected %v, got %v", test.want, got)
+			}
+		})
+	}
+}
+
+func TestRunTimerStartupRestoreStopsOnCancellation(t *testing.T) {
+	b := newTestBot()
+	waitObserved := make(chan time.Duration, 1)
+	getConfigCalls := 0
+	b.getChannelConfigFn = func(string, string) (*models.Channel, error) {
+		getConfigCalls++
+		return &models.Channel{GuildID: "guild-1", ChannelID: "channel-1", Enabled: true, Option: CleanupModeTimer, Interval: 600}, nil
+	}
+	b.getCachedChannelFn = func(string) (*discordgo.Channel, error) {
+		return nil, fmt.Errorf("temporary cache failure")
+	}
+	b.getChannelFn = func(string) (*discordgo.Channel, error) {
+		return nil, fmt.Errorf("temporary api failure")
+	}
+	b.cleanupWaitFn = func(ctx context.Context, delay time.Duration) bool {
+		select {
+		case waitObserved <- delay:
+		default:
+		}
+		<-ctx.Done()
+		return false
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		b.runTimerStartupRestore(ctx, "guild-1", "channel-1", 0)
+	}()
+
+	select {
+	case delay := <-waitObserved:
+		if delay != timerRetryBaseDelay {
+			t.Fatalf("expected timer startup restore to back off by %v, got %v", timerRetryBaseDelay, delay)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("expected timer startup restore to enter retry wait")
+	}
+
+	cancel()
+
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("expected timer startup restore to stop after cancellation")
+	}
+
+	if getConfigCalls == 0 {
+		t.Fatal("expected timer startup restore to read config before cancellation")
+	}
+	b.cleanupTasksMux.RLock()
+	_, exists := b.cleanupTasks["guild-1:channel-1"]
+	b.cleanupTasksMux.RUnlock()
+	if exists {
+		t.Fatal("expected cancelled timer startup restore not to install a runtime")
+	}
+}
+
+func TestRunTimerStartupRestoreKeepsOccupiedDifferentModeRuntime(t *testing.T) {
+	b := newTestBot()
+	taskKey := "guild-1:channel-1"
+	occupiedCancelled := 0
+	occupiedTask := &CleanupTask{
+		ChannelID: "channel-1",
+		Interval:  300,
+		Mode:      CleanupModeInactive,
+		cancel: func() {
+			occupiedCancelled++
+		},
+	}
+	b.cleanupTasks[taskKey] = occupiedTask
+	waitObserved := make(chan time.Duration, 1)
+	b.getChannelConfigFn = func(string, string) (*models.Channel, error) {
+		return &models.Channel{GuildID: "guild-1", ChannelID: "channel-1", Enabled: true, Option: CleanupModeTimer, Interval: 600}, nil
+	}
+	b.getCachedChannelFn = func(string) (*discordgo.Channel, error) {
+		t.Fatal("occupied timer startup restore should not look up the channel before retrying")
+		return nil, nil
+	}
+	b.getChannelFn = func(string) (*discordgo.Channel, error) {
+		t.Fatal("occupied timer startup restore should not fall back to API lookup before retrying")
+		return nil, nil
+	}
+	b.cleanupWaitFn = func(ctx context.Context, delay time.Duration) bool {
+		select {
+		case waitObserved <- delay:
+		default:
+		}
+		return false
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		b.runTimerStartupRestore(ctx, "guild-1", "channel-1", 0)
+	}()
+
+	select {
+	case delay := <-waitObserved:
+		if delay != timerRetryBaseDelay {
+			t.Fatalf("expected occupied-slot retry delay %v, got %v", timerRetryBaseDelay, delay)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("expected occupied timer startup restore to enter retry wait")
+	}
+
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("expected timer startup restore to stop after cleanupWaitFn returned false")
+	}
+	if occupiedCancelled != 0 {
+		t.Fatalf("expected occupied different-mode runtime not to be cancelled, got %d cancellations", occupiedCancelled)
+	}
+	b.cleanupTasksMux.RLock()
+	task := b.cleanupTasks[taskKey]
+	b.cleanupTasksMux.RUnlock()
+	if task != occupiedTask {
+		t.Fatalf("expected occupied different-mode runtime to remain registered, got %p", task)
+	}
+}
+
+func TestRunInactiveStartupRestoreRetriesUntilDifferentModeOwnerClears(t *testing.T) {
+	b := newTestBot()
+	channel := &discordgo.Channel{ID: "channel-1", GuildID: "guild-1", Name: "inactive-room"}
+	taskKey := fmt.Sprintf("%s:%s", channel.GuildID, channel.ID)
+	lastActivity := normalizeTimestamp(time.Now())
+	occupiedCancelled := 0
+	waitCalls := 0
+	occupiedTask := &CleanupTask{
+		ChannelID: channel.ID,
+		Interval:  600,
+		Mode:      CleanupModeTimer,
+		cancel: func() {
+			occupiedCancelled++
+		},
+	}
+	b.cleanupTasks[taskKey] = occupiedTask
+	b.getChannelConfigFn = func(guildID, channelID string) (*models.Channel, error) {
+		return &models.Channel{GuildID: guildID, ChannelID: channelID, Enabled: true, Option: CleanupModeInactive, Interval: 300, LastActivity: &lastActivity}, nil
+	}
+	b.getCachedChannelFn = func(channelID string) (*discordgo.Channel, error) {
+		if channelID != channel.ID {
+			return nil, fmt.Errorf("unexpected channel lookup: %s", channelID)
+		}
+		return channel, nil
+	}
+	b.getChannelFn = func(string) (*discordgo.Channel, error) {
+		t.Fatal("API lookup should not be needed when cached channel lookup succeeds")
+		return nil, nil
+	}
+	b.fetchChannelMessagesPageFn = func(string, string) ([]*discordgo.Message, error) {
+		return nil, nil
+	}
+	b.deleteChannelMessagesFn = func(string, []string) int {
+		return 0
+	}
+	b.cleanupWaitFn = func(ctx context.Context, delay time.Duration) bool {
+		waitCalls++
+		if waitCalls != 1 {
+			t.Fatalf("expected exactly one retry wait before inactive restore, got %d", waitCalls)
+		}
+		b.cleanupTasksMux.Lock()
+		delete(b.cleanupTasks, taskKey)
+		b.cleanupTasksMux.Unlock()
+		return true
+	}
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		b.runInactiveStartupRestore(context.Background(), channel.GuildID, channel.ID, 300, &lastActivity, defaultTimerGeneration)
+	}()
+
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("expected inactive startup restore to finish after occupied timer owner clears")
+	}
+	if occupiedCancelled != 0 {
+		t.Fatalf("expected occupied timer owner not to be cancelled directly, got %d cancellations", occupiedCancelled)
+	}
+	if waitCalls != 1 {
+		t.Fatalf("expected one retry wait, got %d", waitCalls)
+	}
+	b.cleanupTasksMux.RLock()
+	task := b.cleanupTasks[taskKey]
+	b.cleanupTasksMux.RUnlock()
+	if task == nil {
+		t.Fatal("expected inactive runtime to install after occupied timer owner clears")
+	}
+	if task.Mode != CleanupModeInactive {
+		t.Fatalf("expected installed task mode %q, got %q", CleanupModeInactive, task.Mode)
+	}
+	if task.Interval != 300 {
+		t.Fatalf("expected installed task interval 300, got %d", task.Interval)
+	}
+	if !timestampsEqual(task.armedAt, &lastActivity) {
+		t.Fatalf("expected installed task snapshot %v, got %v", lastActivity, task.armedAt)
+	}
+	b.cancelCleanupTaskRuntime(channel.GuildID, channel.ID)
+}
+
+func TestRunInactiveStartupRestoreStopsWhenSnapshotChangesWhileWaitingForDifferentModeOwner(t *testing.T) {
+	b := newTestBot()
+	channel := &discordgo.Channel{ID: "channel-1", GuildID: "guild-1", Name: "inactive-room"}
+	taskKey := fmt.Sprintf("%s:%s", channel.GuildID, channel.ID)
+	lastActivity := normalizeTimestamp(time.Now())
+	liveConfig := &models.Channel{GuildID: channel.GuildID, ChannelID: channel.ID, Enabled: true, Option: CleanupModeInactive, Interval: 300, LastActivity: &lastActivity}
+	waitCalls := 0
+	b.cleanupTasks[taskKey] = &CleanupTask{ChannelID: channel.ID, Interval: 600, Mode: CleanupModeTimer}
+	b.getChannelConfigFn = func(guildID, channelID string) (*models.Channel, error) {
+		return liveConfig, nil
+	}
+	b.getCachedChannelFn = func(string) (*discordgo.Channel, error) {
+		t.Fatal("snapshot mismatch should stop restore before channel lookup")
+		return nil, nil
+	}
+	b.getChannelFn = func(string) (*discordgo.Channel, error) {
+		t.Fatal("snapshot mismatch should stop restore before API lookup")
+		return nil, nil
+	}
+	b.cleanupWaitFn = func(ctx context.Context, delay time.Duration) bool {
+		waitCalls++
+		if waitCalls != 1 {
+			t.Fatalf("expected exactly one retry wait before snapshot mismatch stop, got %d", waitCalls)
+		}
+		newerActivity := lastActivity.Add(time.Minute)
+		liveConfig = &models.Channel{GuildID: channel.GuildID, ChannelID: channel.ID, Enabled: true, Option: CleanupModeInactive, Interval: 300, LastActivity: &newerActivity}
+		b.cleanupTasksMux.Lock()
+		delete(b.cleanupTasks, taskKey)
+		b.cleanupTasksMux.Unlock()
+		return true
+	}
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		b.runInactiveStartupRestore(context.Background(), channel.GuildID, channel.ID, 300, &lastActivity, defaultTimerGeneration)
+	}()
+
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("expected inactive startup restore to stop after snapshot mismatch")
+	}
+	if waitCalls != 1 {
+		t.Fatalf("expected one retry wait before snapshot mismatch stop, got %d", waitCalls)
+	}
+	b.cleanupTasksMux.RLock()
+	_, exists := b.cleanupTasks[taskKey]
+	b.cleanupTasksMux.RUnlock()
+	if exists {
+		t.Fatal("expected snapshot mismatch not to install an inactive runtime")
+	}
+}
+
+func TestRunInactiveStartupRestoreStopsWhenGenerationChangesWhileWaitingForDifferentModeOwner(t *testing.T) {
+	b := newTestBot()
+	channel := &discordgo.Channel{ID: "channel-1", GuildID: "guild-1", Name: "inactive-room"}
+	taskKey := fmt.Sprintf("%s:%s", channel.GuildID, channel.ID)
+	lastActivity := normalizeTimestamp(time.Now())
+	const snapshotGeneration int64 = 1
+	const advancedGeneration int64 = 2
+	liveConfig := &models.Channel{GuildID: channel.GuildID, ChannelID: channel.ID, Enabled: true, Option: CleanupModeInactive, Interval: 300, LastActivity: &lastActivity, ConfigGeneration: snapshotGeneration}
+	waitCalls := 0
+	b.cleanupTasks[taskKey] = &CleanupTask{ChannelID: channel.ID, Interval: 600, Mode: CleanupModeTimer}
+	b.getChannelConfigFn = func(guildID, channelID string) (*models.Channel, error) {
+		return liveConfig, nil
+	}
+	b.getCachedChannelFn = func(string) (*discordgo.Channel, error) {
+		t.Fatal("generation mismatch should stop restore before channel lookup")
+		return nil, nil
+	}
+	b.getChannelFn = func(string) (*discordgo.Channel, error) {
+		t.Fatal("generation mismatch should stop restore before API lookup")
+		return nil, nil
+	}
+	b.cleanupWaitFn = func(ctx context.Context, delay time.Duration) bool {
+		waitCalls++
+		if waitCalls != 1 {
+			t.Fatalf("expected exactly one retry wait before generation mismatch stop, got %d", waitCalls)
+		}
+		liveConfig = &models.Channel{GuildID: channel.GuildID, ChannelID: channel.ID, Enabled: true, Option: CleanupModeInactive, Interval: 300, LastActivity: &lastActivity, ConfigGeneration: advancedGeneration}
+		b.cleanupTasksMux.Lock()
+		delete(b.cleanupTasks, taskKey)
+		b.cleanupTasksMux.Unlock()
+		return true
+	}
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		b.runInactiveStartupRestore(context.Background(), channel.GuildID, channel.ID, 300, &lastActivity, snapshotGeneration)
+	}()
+
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("expected inactive startup restore to stop after generation mismatch")
+	}
+	if waitCalls != 1 {
+		t.Fatalf("expected one retry wait before generation mismatch stop, got %d", waitCalls)
+	}
+	b.cleanupTasksMux.RLock()
+	_, exists := b.cleanupTasks[taskKey]
+	b.cleanupTasksMux.RUnlock()
+	if exists {
+		t.Fatal("expected generation mismatch not to install an inactive runtime")
+	}
+}
+
+func TestRunTimerStartupRestoreDoesNotInstallAfterStopDuringLookup(t *testing.T) {
+	b := newTestBot()
+	lookupStarted := make(chan struct{})
+	releaseLookup := make(chan struct{})
+	done := make(chan struct{})
+
+	b.getChannelConfigFn = func(string, string) (*models.Channel, error) {
+		return &models.Channel{GuildID: "guild-1", ChannelID: "channel-1", Enabled: true, Option: CleanupModeTimer, Interval: 600}, nil
+	}
+	b.getCachedChannelFn = func(channelID string) (*discordgo.Channel, error) {
+		select {
+		case <-lookupStarted:
+		default:
+			close(lookupStarted)
+		}
+		<-releaseLookup
+		return &discordgo.Channel{ID: channelID, GuildID: "guild-1", Name: "timer-room"}, nil
+	}
+	b.getChannelFn = func(string) (*discordgo.Channel, error) {
+		t.Fatal("API lookup should not be needed when cached channel lookup succeeds")
+		return nil, nil
+	}
+
+	go func() {
+		defer close(done)
+		b.runTimerStartupRestore(b.backgroundContext(), "guild-1", "channel-1", 0)
+	}()
+
+	select {
+	case <-lookupStarted:
+	case <-time.After(time.Second):
+		t.Fatal("expected timer startup restore to begin channel lookup")
+	}
+
+	b.Stop()
+	close(releaseLookup)
+
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("expected timer startup restore to stop after shutdown")
+	}
+
+	b.cleanupTasksMux.RLock()
+	_, exists := b.cleanupTasks["guild-1:channel-1"]
+	b.cleanupTasksMux.RUnlock()
+	if exists {
+		t.Fatal("expected shutdown during restore lookup not to install a timer runtime")
+	}
+}
+
+func TestRunTimerStartupRestorePreservesGenerationWhenValidationReadFailsAfterLookup(t *testing.T) {
+	b := newTestBot()
+	lookupCalls := 0
+	waitObserved := make(chan struct{}, 1)
+
+	b.getChannelConfigFn = func(guildID, channelID string) (*models.Channel, error) {
+		lookupCalls++
+		switch lookupCalls {
+		case 1:
+			return &models.Channel{
+				GuildID:          guildID,
+				ChannelID:        channelID,
+				Enabled:          true,
+				Option:           CleanupModeTimer,
+				Interval:         600,
+				ConfigGeneration: 2,
+			}, nil
+		case 2:
+			return nil, fmt.Errorf("temporary db error")
+		default:
+			return nil, fmt.Errorf("unexpected config lookup %d", lookupCalls)
+		}
+	}
+	b.getCachedChannelFn = func(channelID string) (*discordgo.Channel, error) {
+		return &discordgo.Channel{ID: channelID, GuildID: "guild-1", Name: "timer-room"}, nil
+	}
+	b.getChannelFn = func(string) (*discordgo.Channel, error) {
+		t.Fatal("API lookup should not be needed when cached channel lookup succeeds")
+		return nil, nil
+	}
+	b.cleanupWaitFn = func(ctx context.Context, delay time.Duration) bool {
+		if delay != time.Hour {
+			t.Fatalf("expected restored timer runtime to preserve first sweep delay %v, got %v", time.Hour, delay)
+		}
+		select {
+		case waitObserved <- struct{}{}:
+		default:
+		}
+		<-ctx.Done()
+		return false
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		b.runTimerStartupRestore(ctx, "guild-1", "channel-1", time.Hour)
+	}()
+
+	select {
+	case <-waitObserved:
+	case <-time.After(time.Second):
+		t.Fatal("expected timer startup restore to launch a replacement runtime")
+	}
+
+	b.cleanupTasksMux.RLock()
+	task := b.cleanupTasks["guild-1:channel-1"]
+	b.cleanupTasksMux.RUnlock()
+	if task == nil {
+		t.Fatal("expected timer startup restore to install a runtime after transient validation failure")
+	}
+	if got := timerCleanupTaskGeneration(task); got != 2 {
+		t.Fatalf("expected restored timer runtime generation 2, got %d", got)
+	}
+
+	b.cancelCleanupTaskRuntime("guild-1", "channel-1")
+
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("expected timer startup restore goroutine to return")
+	}
+}
+
+func TestRestoreTimerCleanupRuntimeIfMissingSkipsCancelledParentContext(t *testing.T) {
+	b := newTestBot()
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	started := b.restoreTimerCleanupRuntimeIfMissing(ctx, &discordgo.Channel{ID: "channel-1", GuildID: "guild-1", Name: "timer-room"}, 600, 0, defaultTimerGeneration)
+	if started {
+		t.Fatal("expected restore helper to reject cancelled parent context")
+	}
+
+	b.cleanupTasksMux.RLock()
+	_, exists := b.cleanupTasks["guild-1:channel-1"]
+	b.cleanupTasksMux.RUnlock()
+	if exists {
+		t.Fatal("expected cancelled parent context not to leave a timer runtime registered")
+	}
+}
+
+func TestRunInactiveStartupRestoreRetriesConfigLookupErrors(t *testing.T) {
+	b := newTestBot()
+	lastActivity := normalizeTimestamp(time.Now())
+	channel := &discordgo.Channel{ID: "channel-1", GuildID: "guild-1", Name: "inactive-room"}
+	taskKey := fmt.Sprintf("%s:%s", channel.GuildID, channel.ID)
+	waitObserved := make(chan time.Duration, 1)
+	configCalls := 0
+
+	b.getChannelConfigFn = func(guildID, channelID string) (*models.Channel, error) {
+		configCalls++
+		if configCalls == 1 {
+			return nil, fmt.Errorf("temporary db error")
+		}
+		return &models.Channel{GuildID: guildID, ChannelID: channelID, Enabled: true, Option: CleanupModeInactive, Interval: 300, LastActivity: &lastActivity}, nil
+	}
+	b.getCachedChannelFn = func(channelID string) (*discordgo.Channel, error) {
+		if channelID != channel.ID {
+			return nil, fmt.Errorf("unexpected channel lookup: %s", channelID)
+		}
+		return channel, nil
+	}
+	b.getChannelFn = func(string) (*discordgo.Channel, error) {
+		t.Fatal("API lookup should not be needed when cached channel lookup succeeds")
+		return nil, nil
+	}
+	b.cleanupWaitFn = func(ctx context.Context, delay time.Duration) bool {
+		select {
+		case waitObserved <- delay:
+		default:
+		}
+		return true
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go b.runInactiveStartupRestore(ctx, channel.GuildID, channel.ID, 300, &lastActivity, defaultTimerGeneration)
+
+	select {
+	case delay := <-waitObserved:
+		if delay != timerRetryBaseDelay {
+			t.Fatalf("expected config retry delay %v, got %v", timerRetryBaseDelay, delay)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("expected inactive startup restore to back off after config lookup failure")
+	}
+
+	deadline := time.After(time.Second)
+	for {
+		b.cleanupTasksMux.RLock()
+		task := b.cleanupTasks[taskKey]
+		b.cleanupTasksMux.RUnlock()
+		if task != nil {
+			if task.Mode != CleanupModeInactive {
+				t.Fatalf("expected inactive task mode %q, got %q", CleanupModeInactive, task.Mode)
+			}
+			b.cancelCleanupTaskRuntime(channel.GuildID, channel.ID)
+			return
+		}
+		select {
+		case <-deadline:
+			t.Fatal("expected inactive runtime to restore after config lookup retry")
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+}
+
+func TestRunInactiveStartupRestoreSkipsSuspendedInactiveSnapshot(t *testing.T) {
+	b := newTestBot()
+	b.getChannelConfigFn = func(string, string) (*models.Channel, error) {
+		t.Fatal("suspended inactive snapshot should not re-read config")
+		return nil, nil
+	}
+	b.getCachedChannelFn = func(string) (*discordgo.Channel, error) {
+		t.Fatal("suspended inactive snapshot should not look up the channel")
+		return nil, nil
+	}
+	b.getChannelFn = func(string) (*discordgo.Channel, error) {
+		t.Fatal("suspended inactive snapshot should not fall back to API lookup")
+		return nil, nil
+	}
+	b.cleanupWaitFn = func(context.Context, time.Duration) bool {
+		t.Fatal("suspended inactive snapshot should not wait and retry")
+		return false
+	}
+
+	b.runInactiveStartupRestore(context.Background(), "guild-1", "channel-1", 300, nil, defaultTimerGeneration)
+
+	b.cleanupTasksMux.RLock()
+	_, exists := b.cleanupTasks["guild-1:channel-1"]
+	b.cleanupTasksMux.RUnlock()
+	if exists {
+		t.Fatal("expected suspended inactive startup restore not to register a runtime")
+	}
+}
+
+func TestRunInactiveStartupRestoreRetiresTerminalLookupFailure(t *testing.T) {
+	tests := []struct {
+		name string
+		err  error
+	}{
+		{name: "unknown channel", err: terminalChannelLookupError(http.StatusNotFound, 10003, "Unknown Channel")},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			b := newTestBot()
+			lastActivity := normalizeTimestamp(time.Now())
+			lookupCalls := 0
+			removed := 0
+			b.getChannelConfigFn = func(guildID, channelID string) (*models.Channel, error) {
+				return &models.Channel{GuildID: guildID, ChannelID: channelID, Enabled: true, Option: CleanupModeInactive, Interval: 300, LastActivity: &lastActivity}, nil
+			}
+			b.getCachedChannelFn = func(string) (*discordgo.Channel, error) {
+				return nil, fmt.Errorf("cache miss")
+			}
+			b.getChannelFn = func(string) (*discordgo.Channel, error) {
+				lookupCalls++
+				return nil, test.err
+			}
+			b.removeChannelConfigIfMatchesFn = func(guildID, channelID, expectedMode string, expectedInterval int, expectedLastActivity *time.Time) (bool, error) {
+				removed++
+				if guildID != "guild-1" || channelID != "channel-1" {
+					return false, fmt.Errorf("unexpected remove args: %s/%s", guildID, channelID)
+				}
+				if expectedMode != CleanupModeInactive || expectedInterval != 300 {
+					return false, fmt.Errorf("unexpected retirement args: mode=%s interval=%d", expectedMode, expectedInterval)
+				}
+				if !timestampsEqual(expectedLastActivity, &lastActivity) {
+					return false, fmt.Errorf("expected inactive retirement to match last activity %v, got %v", lastActivity, expectedLastActivity)
+				}
+				return true, nil
+			}
+			b.cleanupWaitFn = func(context.Context, time.Duration) bool {
+				t.Fatal("terminal inactive lookup retirement should not back off and retry")
+				return false
+			}
+
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				b.runInactiveStartupRestore(ctx, "guild-1", "channel-1", 300, &lastActivity, defaultTimerGeneration)
+			}()
+
+			select {
+			case <-done:
+			case <-time.After(time.Second):
+				t.Fatal("expected inactive startup restore to stop for terminal lookup error")
+			}
+			if lookupCalls != 1 {
+				t.Fatalf("expected one lookup attempt for terminal error, got %d", lookupCalls)
+			}
+			if removed != 1 {
+				t.Fatalf("expected terminal inactive lookup error to retire config once, got %d", removed)
+			}
+
+			b.cleanupTasksMux.RLock()
+			_, exists := b.cleanupTasks["guild-1:channel-1"]
+			b.cleanupTasksMux.RUnlock()
+			if exists {
+				t.Fatal("expected terminal inactive lookup error not to install a runtime")
+			}
+		})
+	}
+}
+
+func TestRunInactiveStartupRestoreSkipsTerminalRetirementWhenGenerationAdvancesBeforeRetire(t *testing.T) {
+	b := newTestBot()
+	lastActivity := normalizeTimestamp(time.Now())
+	const snapshotGeneration int64 = 5
+	const advancedGeneration int64 = 6
+	lookupCalls := 0
+	configChecks := 0
+	removeCalls := 0
+
+	b.getChannelConfigFn = func(guildID, channelID string) (*models.Channel, error) {
+		configChecks++
+		generation := snapshotGeneration
+		if configChecks >= 3 {
+			generation = advancedGeneration
+		}
+		return &models.Channel{
+			GuildID:          guildID,
+			ChannelID:        channelID,
+			Enabled:          true,
+			Option:           CleanupModeInactive,
+			Interval:         300,
+			LastActivity:     &lastActivity,
+			ConfigGeneration: generation,
+		}, nil
+	}
+	b.getCachedChannelFn = func(string) (*discordgo.Channel, error) {
+		return nil, fmt.Errorf("cache miss")
+	}
+	b.getChannelFn = func(string) (*discordgo.Channel, error) {
+		lookupCalls++
+		return nil, terminalChannelLookupError(http.StatusNotFound, 10003, "Unknown Channel")
+	}
+	b.removeChannelConfigIfMatchesFn = func(string, string, string, int, *time.Time) (bool, error) {
+		removeCalls++
+		return true, nil
+	}
+	b.cleanupWaitFn = func(context.Context, time.Duration) bool {
+		t.Fatal("generation-aware inactive retirement miss should not back off and retry")
+		return false
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		b.runInactiveStartupRestore(ctx, "guild-1", "channel-1", 300, &lastActivity, snapshotGeneration)
+	}()
+
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("expected inactive startup restore to stop after generation advanced before terminal retirement")
+	}
+	if lookupCalls != 1 {
+		t.Fatalf("expected one lookup attempt for terminal error, got %d", lookupCalls)
+	}
+	if configChecks != 3 {
+		t.Fatalf("expected generation-aware retirement to revalidate config before removal, got %d config checks", configChecks)
+	}
+	if removeCalls != 0 {
+		t.Fatalf("expected advanced inactive generation not to be retired, got %d removal attempts", removeCalls)
+	}
+
+	b.cleanupTasksMux.RLock()
+	_, exists := b.cleanupTasks["guild-1:channel-1"]
+	b.cleanupTasksMux.RUnlock()
+	if exists {
+		t.Fatal("expected generation-advanced terminal retirement path not to install a runtime")
+	}
+}
+
+func TestRunInactiveStartupRestoreRetriesWhenTerminalLookupRetirementFails(t *testing.T) {
+	b := newTestBot()
+	lastActivity := normalizeTimestamp(time.Now())
+	lookupCalls := 0
+	removeCalls := 0
+	waitObserved := make(chan time.Duration, 1)
+	b.getChannelConfigFn = func(guildID, channelID string) (*models.Channel, error) {
+		return &models.Channel{GuildID: guildID, ChannelID: channelID, Enabled: true, Option: CleanupModeInactive, Interval: 300, LastActivity: &lastActivity}, nil
+	}
+	b.getCachedChannelFn = func(string) (*discordgo.Channel, error) {
+		return nil, fmt.Errorf("cache miss")
+	}
+	b.getChannelFn = func(string) (*discordgo.Channel, error) {
+		lookupCalls++
+		return nil, terminalChannelLookupError(http.StatusNotFound, 10003, "Unknown Channel")
+	}
+	b.removeChannelConfigIfMatchesFn = func(guildID, channelID, expectedMode string, expectedInterval int, expectedLastActivity *time.Time) (bool, error) {
+		removeCalls++
+		if guildID != "guild-1" || channelID != "channel-1" {
+			return false, fmt.Errorf("unexpected remove args: %s/%s", guildID, channelID)
+		}
+		if expectedMode != CleanupModeInactive || expectedInterval != 300 {
+			return false, fmt.Errorf("unexpected retirement args: mode=%s interval=%d", expectedMode, expectedInterval)
+		}
+		if !timestampsEqual(expectedLastActivity, &lastActivity) {
+			return false, fmt.Errorf("expected inactive retirement to match last activity %v, got %v", lastActivity, expectedLastActivity)
+		}
+		return false, fmt.Errorf("db unavailable")
+	}
+	b.cleanupWaitFn = func(ctx context.Context, delay time.Duration) bool {
+		select {
+		case waitObserved <- delay:
+		default:
+		}
+		return false
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		b.runInactiveStartupRestore(ctx, "guild-1", "channel-1", 300, &lastActivity, defaultTimerGeneration)
+	}()
+
+	select {
+	case delay := <-waitObserved:
+		if delay != timerRetryBaseDelay {
+			t.Fatalf("expected retry delay %v, got %v", timerRetryBaseDelay, delay)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("expected inactive startup retirement failure to back off and retry")
+	}
+
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("expected inactive startup restore to stop after wait cancellation")
+	}
+	if lookupCalls != 1 {
+		t.Fatalf("expected one lookup attempt before retry wait, got %d", lookupCalls)
+	}
+	if removeCalls != 1 {
+		t.Fatalf("expected one retirement attempt before retry wait, got %d", removeCalls)
+	}
+
+	b.cleanupTasksMux.RLock()
+	_, exists := b.cleanupTasks["guild-1:channel-1"]
+	b.cleanupTasksMux.RUnlock()
+	if exists {
+		t.Fatal("expected terminal inactive retirement failure not to install a runtime")
+	}
+}
+
+func TestRunInactiveStartupRestoreStopsOnInactiveTerminalRetirementMiss(t *testing.T) {
+	b := newTestBot()
+	lastActivity := normalizeTimestamp(time.Now())
+	taskKey := "guild-1:channel-1"
+	removedCancelled := 0
+	observedTask := &CleanupTask{
+		ChannelID: "channel-1",
+		Interval:  300,
+		Mode:      CleanupModeInactive,
+		cancel: func() {
+			removedCancelled++
+		},
+	}
+	b.cleanupTasks[taskKey] = observedTask
+	lookupCalls := 0
+	removeCalls := 0
+	b.getChannelConfigFn = func(guildID, channelID string) (*models.Channel, error) {
+		return &models.Channel{GuildID: guildID, ChannelID: channelID, Enabled: true, Option: CleanupModeInactive, Interval: 300, LastActivity: &lastActivity}, nil
+	}
+	b.getCachedChannelFn = func(string) (*discordgo.Channel, error) {
+		return nil, fmt.Errorf("cache miss")
+	}
+	b.getChannelFn = func(string) (*discordgo.Channel, error) {
+		lookupCalls++
+		return nil, terminalChannelLookupError(http.StatusNotFound, 10003, "Unknown Channel")
+	}
+	b.removeChannelConfigIfMatchesFn = func(guildID, channelID, expectedMode string, expectedInterval int, expectedLastActivity *time.Time) (bool, error) {
+		removeCalls++
+		if guildID != "guild-1" || channelID != "channel-1" {
+			return false, fmt.Errorf("unexpected remove args: %s/%s", guildID, channelID)
+		}
+		if expectedMode != CleanupModeInactive || expectedInterval != 300 {
+			return false, fmt.Errorf("unexpected retirement args: mode=%s interval=%d", expectedMode, expectedInterval)
+		}
+		if !timestampsEqual(expectedLastActivity, &lastActivity) {
+			return false, fmt.Errorf("expected inactive retirement to match last activity %v, got %v", lastActivity, expectedLastActivity)
+		}
+		return false, nil
+	}
+	b.cleanupWaitFn = func(context.Context, time.Duration) bool {
+		t.Fatal("terminal inactive retirement miss should not back off and retry")
+		return false
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		b.runInactiveStartupRestore(ctx, "guild-1", "channel-1", 300, &lastActivity, defaultTimerGeneration)
+	}()
+
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("expected inactive startup restore to stop after retirement miss")
+	}
+	if lookupCalls != 1 {
+		t.Fatalf("expected one lookup attempt for terminal error, got %d", lookupCalls)
+	}
+	if removeCalls != 1 {
+		t.Fatalf("expected one retirement attempt for miss, got %d", removeCalls)
+	}
+	if removedCancelled != 1 {
+		t.Fatalf("expected observed inactive task to be cancelled once, got %d", removedCancelled)
+	}
+
+	b.cleanupTasksMux.RLock()
+	_, exists := b.cleanupTasks[taskKey]
+	b.cleanupTasksMux.RUnlock()
+	if exists {
+		t.Fatal("expected terminal inactive retirement miss to clear the observed stale runtime")
+	}
+}
+
+func TestRunInactiveStartupRestoreDoesNotDiscardNewerInactiveOwnerAfterTerminalLookupFailure(t *testing.T) {
+	b := newTestBot()
+	lastActivity := normalizeTimestamp(time.Now())
+	taskKey := "guild-1:channel-1"
+	observedCancelled := 0
+	newerCancelled := 0
+	observedTask := &CleanupTask{
+		ChannelID: "channel-1",
+		Interval:  300,
+		Mode:      CleanupModeInactive,
+		cancel: func() {
+			observedCancelled++
+		},
+	}
+	newerTask := &CleanupTask{
+		ChannelID: "channel-1",
+		Interval:  300,
+		Mode:      CleanupModeInactive,
+		cancel: func() {
+			newerCancelled++
+		},
+	}
+	b.cleanupTasks[taskKey] = observedTask
+
+	lookupCalls := 0
+	removeCalls := 0
+	b.getChannelConfigFn = func(guildID, channelID string) (*models.Channel, error) {
+		return &models.Channel{GuildID: guildID, ChannelID: channelID, Enabled: true, Option: CleanupModeInactive, Interval: 300, LastActivity: &lastActivity}, nil
+	}
+	b.getCachedChannelFn = func(string) (*discordgo.Channel, error) {
+		return nil, fmt.Errorf("cache miss")
+	}
+	b.getChannelFn = func(string) (*discordgo.Channel, error) {
+		lookupCalls++
+		return nil, terminalChannelLookupError(http.StatusNotFound, 10003, "Unknown Channel")
+	}
+	b.removeChannelConfigIfMatchesFn = func(guildID, channelID, expectedMode string, expectedInterval int, expectedLastActivity *time.Time) (bool, error) {
+		removeCalls++
+		if guildID != "guild-1" || channelID != "channel-1" {
+			return false, fmt.Errorf("unexpected remove args: %s/%s", guildID, channelID)
+		}
+		if expectedMode != CleanupModeInactive || expectedInterval != 300 {
+			return false, fmt.Errorf("unexpected retirement args: mode=%s interval=%d", expectedMode, expectedInterval)
+		}
+		if !timestampsEqual(expectedLastActivity, &lastActivity) {
+			return false, fmt.Errorf("expected inactive retirement to match last activity %v, got %v", lastActivity, expectedLastActivity)
+		}
+		b.cleanupTasksMux.Lock()
+		b.cleanupTasks[taskKey] = newerTask
+		b.cleanupTasksMux.Unlock()
+		return true, nil
+	}
+	b.cleanupWaitFn = func(context.Context, time.Duration) bool {
+		t.Fatal("terminal inactive retirement should not back off and retry")
+		return false
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		b.runInactiveStartupRestore(ctx, "guild-1", "channel-1", 300, &lastActivity, defaultTimerGeneration)
+	}()
+
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("expected inactive startup restore to stop for terminal lookup error")
+	}
+	if lookupCalls != 1 {
+		t.Fatalf("expected one lookup attempt for terminal error, got %d", lookupCalls)
+	}
+	if removeCalls != 1 {
+		t.Fatalf("expected one retirement attempt after terminal error, got %d", removeCalls)
+	}
+	if observedCancelled != 0 {
+		t.Fatalf("expected observed task not to be cancelled after ownership changed, got %d cancellations", observedCancelled)
+	}
+	if newerCancelled != 0 {
+		t.Fatalf("expected newer task not to be cancelled, got %d cancellations", newerCancelled)
+	}
+
+	b.cleanupTasksMux.RLock()
+	task := b.cleanupTasks[taskKey]
+	b.cleanupTasksMux.RUnlock()
+	if task != newerTask {
+		t.Fatalf("expected newer inactive owner to remain registered, got %p", task)
+	}
+	b.cancelCleanupTaskRuntime("guild-1", "channel-1")
+}
+
+func TestRestoreInactiveCleanupRuntimeIfMissingSkipsCancelledParentContext(t *testing.T) {
+	b := newTestBot()
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	lastActivity := normalizeTimestamp(time.Now())
+
+	started := b.restoreInactiveCleanupRuntimeIfMissing(ctx, &discordgo.Channel{ID: "channel-1", GuildID: "guild-1", Name: "inactive-room"}, 300, &lastActivity, defaultTimerGeneration)
+	if started {
+		t.Fatal("expected inactive restore helper to reject cancelled parent context")
+	}
+
+	b.cleanupTasksMux.RLock()
+	_, exists := b.cleanupTasks["guild-1:channel-1"]
+	b.cleanupTasksMux.RUnlock()
+	if exists {
+		t.Fatal("expected cancelled parent context not to leave an inactive runtime registered")
+	}
+}
+
+func TestRestoreInactiveCleanupRuntimeIfMissingRejectsStaleGenerationAfterConfigAdvances(t *testing.T) {
+	b := newTestBot()
+	channel := &discordgo.Channel{ID: "channel-1", GuildID: "guild-1", Name: "inactive-room"}
+	lastActivity := normalizeTimestamp(time.Date(2026, time.March, 13, 11, 0, 0, 0, time.UTC))
+	const staleGeneration int64 = 5
+	const advancedGeneration int64 = 6
+
+	b.getChannelConfigFn = func(guildID, channelID string) (*models.Channel, error) {
+		return &models.Channel{GuildID: guildID, ChannelID: channelID, Enabled: true, Option: CleanupModeInactive, Interval: 300, LastActivity: &lastActivity, ConfigGeneration: advancedGeneration}, nil
+	}
+
+	started := b.restoreInactiveCleanupRuntimeIfMissing(context.Background(), channel, 300, &lastActivity, staleGeneration)
+	if started {
+		t.Fatal("expected stale-generation inactive restore to stop when live config generation advanced")
+	}
+
+	b.cleanupTasksMux.RLock()
+	_, exists := b.cleanupTasks[fmt.Sprintf("%s:%s", channel.GuildID, channel.ID)]
+	b.cleanupTasksMux.RUnlock()
+	if exists {
+		t.Fatal("expected stale-generation inactive restore not to install a runtime")
+	}
+}
+
+func TestRestoreInactiveCleanupRuntimeIfMissingTreatsEqualGenerationDuplicateAsNoOp(t *testing.T) {
+	b := newTestBot()
+	channel := &discordgo.Channel{ID: "channel-1", GuildID: "guild-1", Name: "inactive-room"}
+	taskKey := fmt.Sprintf("%s:%s", channel.GuildID, channel.ID)
+	lastActivity := normalizeTimestamp(time.Date(2026, time.March, 13, 11, 0, 0, 0, time.UTC))
+	const generation int64 = 7
+	existingTask := &CleanupTask{
+		ChannelID:  channel.ID,
+		Interval:   300,
+		Mode:       CleanupModeInactive,
+		armedAt:    normalizeTimePtr(&lastActivity),
+		generation: generation,
+		cancel:     func() {},
+	}
+	b.cleanupTasks[taskKey] = existingTask
+	b.getChannelConfigFn = func(guildID, channelID string) (*models.Channel, error) {
+		return &models.Channel{GuildID: guildID, ChannelID: channelID, Enabled: true, Option: CleanupModeInactive, Interval: 300, LastActivity: &lastActivity, ConfigGeneration: generation}, nil
+	}
+
+	started := b.restoreInactiveCleanupRuntimeIfMissing(context.Background(), channel, 300, &lastActivity, generation)
+	if started {
+		t.Fatal("expected equal-generation duplicate inactive restore to be a no-op")
+	}
+
+	b.cleanupTasksMux.RLock()
+	task := b.cleanupTasks[taskKey]
+	b.cleanupTasksMux.RUnlock()
+	if task != existingTask {
+		t.Fatalf("expected equal-generation inactive runtime %p to remain registered, got %p", existingTask, task)
+	}
+	if got := inactiveCleanupTaskGeneration(task); got != generation {
+		t.Fatalf("expected equal-generation inactive restore to preserve generation %d, got %d", generation, got)
+	}
+}
+
+func TestRunInactiveStartupRestoreStopsWhenGenerationAdvancesAfterLookupBeforeInstall(t *testing.T) {
+	b := newTestBot()
+	channel := &discordgo.Channel{ID: "channel-1", GuildID: "guild-1", Name: "inactive-room"}
+	const snapshotGeneration int64 = 1
+	const advancedGeneration int64 = 2
+	lastActivity := normalizeTimestamp(time.Now())
+	liveConfig := &models.Channel{GuildID: channel.GuildID, ChannelID: channel.ID, Enabled: true, Option: CleanupModeInactive, Interval: 300, LastActivity: &lastActivity, ConfigGeneration: snapshotGeneration}
+	lookupCalls := 0
+	hookCalls := 0
+
+	b.getChannelConfigFn = func(guildID, channelID string) (*models.Channel, error) {
+		return liveConfig, nil
+	}
+	b.getCachedChannelFn = func(channelID string) (*discordgo.Channel, error) {
+		lookupCalls++
+		if channelID != channel.ID {
+			return nil, fmt.Errorf("unexpected channel lookup: %s", channelID)
+		}
+		return channel, nil
+	}
+	b.getChannelFn = func(string) (*discordgo.Channel, error) {
+		t.Fatal("API lookup should not be needed when cached channel lookup succeeds")
+		return nil, nil
+	}
+	b.afterInactiveStartupLookupFn = func(guildID, channelID string, lookedUpChannel *discordgo.Channel) {
+		hookCalls++
+		if guildID != channel.GuildID || channelID != channel.ID {
+			t.Fatalf("unexpected post-lookup hook target: %s/%s", guildID, channelID)
+		}
+		if lookedUpChannel != channel {
+			t.Fatalf("expected post-lookup hook channel %p, got %p", channel, lookedUpChannel)
+		}
+		liveConfig = &models.Channel{GuildID: channel.GuildID, ChannelID: channel.ID, Enabled: true, Option: CleanupModeInactive, Interval: 300, LastActivity: &lastActivity, ConfigGeneration: advancedGeneration}
+	}
+	b.cleanupWaitFn = func(context.Context, time.Duration) bool {
+		t.Fatal("generation advance after lookup should stop restore instead of retrying")
+		return false
+	}
+
+	b.runInactiveStartupRestore(context.Background(), channel.GuildID, channel.ID, 300, &lastActivity, snapshotGeneration)
+
+	if lookupCalls != 1 {
+		t.Fatalf("expected one cached channel lookup before generation advanced, got %d", lookupCalls)
+	}
+	if hookCalls != 1 {
+		t.Fatalf("expected one post-lookup hook call before generation advanced, got %d", hookCalls)
+	}
+	b.cleanupTasksMux.RLock()
+	_, exists := b.cleanupTasks[fmt.Sprintf("%s:%s", channel.GuildID, channel.ID)]
+	b.cleanupTasksMux.RUnlock()
+	if exists {
+		t.Fatal("expected generation advance after lookup before install not to register an inactive runtime")
+	}
+}
+
+func TestRunInactiveStartupRestoreRetriesWhenRuntimeOwnershipChangesDuringFinalInstall(t *testing.T) {
+	b := newTestBot()
+	channel := &discordgo.Channel{ID: "channel-1", GuildID: "guild-1", Name: "inactive-room"}
+	taskKey := fmt.Sprintf("%s:%s", channel.GuildID, channel.ID)
+	const snapshotGeneration int64 = 5
+	lastActivity := normalizeTimestamp(time.Now())
+	timerTask := &CleanupTask{ChannelID: channel.ID, Interval: 600, Mode: CleanupModeTimer}
+	waitStarted := make(chan struct{}, 1)
+	hookCalled := 0
+
+	b.getChannelConfigFn = func(guildID, channelID string) (*models.Channel, error) {
+		if guildID != channel.GuildID || channelID != channel.ID {
+			return nil, fmt.Errorf("unexpected config lookup: %s/%s", guildID, channelID)
+		}
+		return &models.Channel{GuildID: guildID, ChannelID: channelID, Enabled: true, Option: CleanupModeInactive, Interval: 300, LastActivity: &lastActivity, ConfigGeneration: snapshotGeneration}, nil
+	}
+	b.getCachedChannelFn = func(channelID string) (*discordgo.Channel, error) {
+		if channelID != channel.ID {
+			return nil, fmt.Errorf("unexpected channel lookup: %s", channelID)
+		}
+		return channel, nil
+	}
+	b.getChannelFn = func(string) (*discordgo.Channel, error) {
+		t.Fatal("API lookup should not be needed when cached channel lookup succeeds")
+		return nil, nil
+	}
+	b.afterInactiveStartupLookupFn = func(guildID, channelID string, lookedUpChannel *discordgo.Channel) {
+		hookCalled++
+		if guildID != channel.GuildID || channelID != channel.ID {
+			t.Fatalf("unexpected post-lookup hook target: %s/%s", guildID, channelID)
+		}
+		if lookedUpChannel != channel {
+			t.Fatalf("expected post-lookup hook channel %p, got %p", channel, lookedUpChannel)
+		}
+		b.cleanupTasksMux.Lock()
+		b.cleanupTasks[taskKey] = timerTask
+		b.cleanupTasksMux.Unlock()
+	}
+	b.cleanupWaitFn = func(context.Context, time.Duration) bool {
+		select {
+		case waitStarted <- struct{}{}:
+		default:
+		}
+		return false
+	}
+
+	b.runInactiveStartupRestore(context.Background(), channel.GuildID, channel.ID, 300, &lastActivity, snapshotGeneration)
+
+	if hookCalled != 1 {
+		t.Fatalf("expected one post-lookup hook call before ownership changed, got %d", hookCalled)
+	}
+	select {
+	case <-waitStarted:
+	case <-time.After(time.Second):
+		t.Fatal("expected startup restore to retry after runtime ownership changed during final install")
+	}
+	if task := b.cleanupTasks[taskKey]; task != timerTask {
+		t.Fatalf("expected timer task to remain registered after retry handoff, got %p", task)
+	}
+}
+
+func TestRunInactiveStartupRestoreStopsWhenEqualInactiveRuntimeWinsFinalInstallRace(t *testing.T) {
+	b := newTestBot()
+	channel := &discordgo.Channel{ID: "channel-1", GuildID: "guild-1", Name: "inactive-room"}
+	taskKey := fmt.Sprintf("%s:%s", channel.GuildID, channel.ID)
+	const snapshotGeneration int64 = 5
+	lastActivity := normalizeTimestamp(time.Now())
+	replacementTask := &CleanupTask{
+		ChannelID:  channel.ID,
+		Interval:   300,
+		Mode:       CleanupModeInactive,
+		armedAt:    normalizeTimePtr(&lastActivity),
+		generation: snapshotGeneration,
+		cancel:     func() {},
+	}
+	hookCalled := 0
+
+	b.getChannelConfigFn = func(guildID, channelID string) (*models.Channel, error) {
+		if guildID != channel.GuildID || channelID != channel.ID {
+			return nil, fmt.Errorf("unexpected config lookup: %s/%s", guildID, channelID)
+		}
+		return &models.Channel{GuildID: guildID, ChannelID: channelID, Enabled: true, Option: CleanupModeInactive, Interval: 300, LastActivity: &lastActivity, ConfigGeneration: snapshotGeneration}, nil
+	}
+	b.getCachedChannelFn = func(channelID string) (*discordgo.Channel, error) {
+		if channelID != channel.ID {
+			return nil, fmt.Errorf("unexpected channel lookup: %s", channelID)
+		}
+		return channel, nil
+	}
+	b.getChannelFn = func(string) (*discordgo.Channel, error) {
+		t.Fatal("API lookup should not be needed when cached channel lookup succeeds")
+		return nil, nil
+	}
+	b.afterInactiveStartupLookupFn = func(guildID, channelID string, lookedUpChannel *discordgo.Channel) {
+		hookCalled++
+		b.cleanupTasksMux.Lock()
+		b.cleanupTasks[taskKey] = replacementTask
+		b.cleanupTasksMux.Unlock()
+	}
+	b.cleanupWaitFn = func(context.Context, time.Duration) bool {
+		t.Fatal("equal inactive runtime winning the final install race should stop restore without retrying")
+		return false
+	}
+
+	b.runInactiveStartupRestore(context.Background(), channel.GuildID, channel.ID, 300, &lastActivity, snapshotGeneration)
+
+	if hookCalled != 1 {
+		t.Fatalf("expected one post-lookup hook call before equal runtime won, got %d", hookCalled)
+	}
+	if task := b.cleanupTasks[taskKey]; task != replacementTask {
+		t.Fatalf("expected equal inactive runtime to remain registered, got %p", task)
+	}
+}
+
+func TestRunInactiveStartupRestoreStopsWhenSnapshotChangesAfterFinalInstallMiss(t *testing.T) {
+	b := newTestBot()
+	channel := &discordgo.Channel{ID: "channel-1", GuildID: "guild-1", Name: "inactive-room"}
+	taskKey := fmt.Sprintf("%s:%s", channel.GuildID, channel.ID)
+	const snapshotGeneration int64 = 5
+	const advancedGeneration int64 = 6
+	lastActivity := normalizeTimestamp(time.Now())
+	timerTask := &CleanupTask{ChannelID: channel.ID, Interval: 600, Mode: CleanupModeTimer}
+	var configLookups int32
+
+	b.getChannelConfigFn = func(guildID, channelID string) (*models.Channel, error) {
+		if guildID != channel.GuildID || channelID != channel.ID {
+			return nil, fmt.Errorf("unexpected config lookup: %s/%s", guildID, channelID)
+		}
+		switch atomic.AddInt32(&configLookups, 1) {
+		case 4:
+			return &models.Channel{GuildID: guildID, ChannelID: channelID, Enabled: true, Option: CleanupModeInactive, Interval: 300, LastActivity: &lastActivity, ConfigGeneration: advancedGeneration}, nil
+		default:
+			return &models.Channel{GuildID: guildID, ChannelID: channelID, Enabled: true, Option: CleanupModeInactive, Interval: 300, LastActivity: &lastActivity, ConfigGeneration: snapshotGeneration}, nil
+		}
+	}
+	b.getCachedChannelFn = func(channelID string) (*discordgo.Channel, error) {
+		if channelID != channel.ID {
+			return nil, fmt.Errorf("unexpected channel lookup: %s", channelID)
+		}
+		return channel, nil
+	}
+	b.getChannelFn = func(string) (*discordgo.Channel, error) {
+		t.Fatal("API lookup should not be needed when cached channel lookup succeeds")
+		return nil, nil
+	}
+	b.afterInactiveStartupLookupFn = func(string, string, *discordgo.Channel) {
+		b.cleanupTasksMux.Lock()
+		b.cleanupTasks[taskKey] = timerTask
+		b.cleanupTasksMux.Unlock()
+	}
+	b.cleanupWaitFn = func(context.Context, time.Duration) bool {
+		t.Fatal("snapshot change after final install miss should stop restore without retrying")
+		return false
+	}
+
+	b.runInactiveStartupRestore(context.Background(), channel.GuildID, channel.ID, 300, &lastActivity, snapshotGeneration)
+
+	if task := b.cleanupTasks[taskKey]; task != timerTask {
+		t.Fatalf("expected timer task to remain registered after snapshot changed, got %p", task)
+	}
+}
+
+func TestLaunchInactiveStartupRestoreCoalescesPendingPerChannel(t *testing.T) {
+	channel := &discordgo.Channel{ID: "channel-1", GuildID: "guild-1"}
+	taskKey := fmt.Sprintf("%s:%s", channel.GuildID, channel.ID)
+	lastActivity := normalizeTimestamp(time.Now())
+	waitStarted := make(chan struct{}, 3)
+	waitCompleted := make(chan struct{}, 1)
+	var configLookups int32
+	releaseWait := make(chan struct{})
+
+	b := newTestBot()
+	b.cleanupTasks[taskKey] = &CleanupTask{ChannelID: channel.ID, Interval: 600, Mode: CleanupModeTimer}
+	b.getChannelConfigFn = func(guildID, channelID string) (*models.Channel, error) {
+		atomic.AddInt32(&configLookups, 1)
+		return &models.Channel{GuildID: guildID, ChannelID: channelID, Enabled: true, Option: CleanupModeInactive, Interval: 300, LastActivity: &lastActivity}, nil
+	}
+	b.cleanupWaitFn = func(ctx context.Context, delay time.Duration) bool {
+		select {
+		case waitStarted <- struct{}{}:
+		default:
+		}
+		<-releaseWait
+		select {
+		case waitCompleted <- struct{}{}:
+		default:
+		}
+		return false
+	}
+	b.getCachedChannelFn = func(string) (*discordgo.Channel, error) {
+		t.Fatal("occupied startup restore should not look up the channel before retrying")
+		return nil, nil
+	}
+	b.getChannelFn = func(string) (*discordgo.Channel, error) {
+		t.Fatal("occupied startup restore should not fall back to API lookup before retrying")
+		return nil, nil
+	}
+
+	b.launchInactiveStartupRestore(channel.GuildID, channel.ID, 300, &lastActivity)
+
+	select {
+	case <-waitStarted:
+	case <-time.After(time.Second):
+		t.Fatal("expected first inactive startup restore to enter retry wait")
+	}
+
+	b.launchInactiveStartupRestore(channel.GuildID, channel.ID, 300, &lastActivity)
+
+	select {
+	case <-waitStarted:
+		t.Fatal("expected duplicate inactive startup restore launch to be coalesced")
+	case <-time.After(100 * time.Millisecond):
+	}
+
+	if got := atomic.LoadInt32(&configLookups); got != 1 {
+		t.Fatalf("expected one config lookup for coalesced launch, got %d", got)
+	}
+
+	close(releaseWait)
+	select {
+	case <-waitCompleted:
+	case <-time.After(time.Second):
+		t.Fatal("expected wait to complete after release")
+	}
+
+	releaseWait = make(chan struct{})
+	b.launchInactiveStartupRestore(channel.GuildID, channel.ID, 300, &lastActivity)
+
+	select {
+	case <-waitStarted:
+	case <-time.After(time.Second):
+		t.Fatal("expected inactive startup restore to launch again after prior attempt finished")
+	}
+
+	if got := atomic.LoadInt32(&configLookups); got != 2 {
+		t.Fatalf("expected second launch after completion to perform another config lookup, got %d", got)
+	}
+
+	close(releaseWait)
+}
+
+func TestLaunchInactiveStartupRestoreCoalescesPendingPerChannelPromotesNewerSnapshot(t *testing.T) {
+	channel := &discordgo.Channel{ID: "channel-1", GuildID: "guild-1"}
+	taskKey := fmt.Sprintf("%s:%s", channel.GuildID, channel.ID)
+	firstSnapshot := normalizeTimestamp(time.Now())
+	secondSnapshot := normalizeTimestamp(firstSnapshot.Add(time.Minute))
+	restoreCalls := make(chan struct {
+		interval     int
+		lastActivity *time.Time
+	}, 3)
+	launchStarted := make(chan struct{}, 1)
+	releaseLaunch := make(chan struct{})
+	launchDone := make(chan struct{})
+	var launchCalls int32
+
+	b := newTestBot()
+	b.launchInactiveStartupRestoreFn = func(guildID, channelID string, interval int, snapshotLastActivity *time.Time) {
+		restoreCalls <- struct {
+			interval     int
+			lastActivity *time.Time
+		}{interval: interval, lastActivity: snapshotLastActivity}
+		if atomic.AddInt32(&launchCalls, 1) != 1 {
+			return
+		}
+		select {
+		case launchStarted <- struct{}{}:
+		default:
+		}
+		<-releaseLaunch
+	}
+
+	go func() {
+		b.launchInactiveStartupRestore(channel.GuildID, channel.ID, 300, &firstSnapshot)
+		close(launchDone)
+	}()
+
+	select {
+	case <-launchStarted:
+	case <-time.After(time.Second):
+		t.Fatal("expected first inactive startup restore launch to start")
+	}
+
+	b.launchInactiveStartupRestore(channel.GuildID, channel.ID, 300, &firstSnapshot)
+	b.launchInactiveStartupRestore(channel.GuildID, channel.ID, 300, &secondSnapshot)
+
+	b.inactiveStartupRestoresMux.Lock()
+	state := b.inactiveStartupRestores[taskKey]
+	b.inactiveStartupRestoresMux.Unlock()
+	if state == nil {
+		t.Fatal("expected active inactive startup restore state while first launch is still running")
+	}
+	if !state.active.equal(newInactiveStartupRestoreSnapshot(300, &firstSnapshot)) {
+		t.Fatalf("expected active snapshot %v, got %+v", firstSnapshot, state.active)
+	}
+	if state.pending == nil {
+		t.Fatal("expected newer snapshot to be queued while older launch is in flight")
+	}
+	if !state.pending.equal(newInactiveStartupRestoreSnapshot(300, &secondSnapshot)) {
+		t.Fatalf("expected pending snapshot %v, got %+v", secondSnapshot, *state.pending)
+	}
+
+	close(releaseLaunch)
+	select {
+	case <-launchDone:
+	case <-time.After(time.Second):
+		t.Fatal("expected blocked inactive startup restore sequence to finish")
+	}
+
+	firstLaunch := <-restoreCalls
+	secondLaunch := <-restoreCalls
+	if !timestampsEqual(firstLaunch.lastActivity, &firstSnapshot) {
+		t.Fatalf("expected first launch snapshot %v, got %v", firstSnapshot, firstLaunch.lastActivity)
+	}
+	if !timestampsEqual(secondLaunch.lastActivity, &secondSnapshot) {
+		t.Fatalf("expected queued relaunch snapshot %v, got %v", secondSnapshot, secondLaunch.lastActivity)
+	}
+	select {
+	case extraLaunch := <-restoreCalls:
+		t.Fatalf("expected only active launch plus one promoted relaunch, got extra launch %+v", extraLaunch)
+	default:
+	}
+
+	if got := atomic.LoadInt32(&launchCalls); got != 2 {
+		t.Fatalf("expected newer snapshot promotion to relaunch once after completion, got %d launch calls", got)
+	}
+
+	b.inactiveStartupRestoresMux.Lock()
+	_, exists := b.inactiveStartupRestores[taskKey]
+	b.inactiveStartupRestoresMux.Unlock()
+	if exists {
+		t.Fatal("expected inactive startup restore state to clear after promoted relaunch finishes")
+	}
+}
+
+func TestLaunchInactiveStartupRestoreCoalescesPendingPerChannelPromotesNewerSnapshotGeneration(t *testing.T) {
+	channel := &discordgo.Channel{ID: "channel-1", GuildID: "guild-1"}
+	taskKey := fmt.Sprintf("%s:%s", channel.GuildID, channel.ID)
+	snapshot := normalizeTimestamp(time.Now())
+	const firstGeneration int64 = 1
+	const secondGeneration int64 = 2
+	launchGenerations := make(chan int64, 3)
+	launchStarted := make(chan struct{}, 1)
+	releaseLaunch := make(chan struct{})
+	launchDone := make(chan struct{})
+	var launchCalls int32
+
+	b := newTestBot()
+	b.launchInactiveStartupRestoreFn = func(guildID, channelID string, interval int, snapshotLastActivity *time.Time) {
+		b.inactiveStartupRestoresMux.Lock()
+		state := b.inactiveStartupRestores[taskKey]
+		activeGeneration := int64(0)
+		if state != nil {
+			activeGeneration = state.active.generation
+		}
+		b.inactiveStartupRestoresMux.Unlock()
+		launchGenerations <- activeGeneration
+		if atomic.AddInt32(&launchCalls, 1) != 1 {
+			return
+		}
+		select {
+		case launchStarted <- struct{}{}:
+		default:
+		}
+		<-releaseLaunch
+	}
+
+	go func() {
+		b.launchInactiveStartupRestoreWithGeneration(channel.GuildID, channel.ID, 300, &snapshot, firstGeneration)
+		close(launchDone)
+	}()
+
+	select {
+	case <-launchStarted:
+	case <-time.After(time.Second):
+		t.Fatal("expected first inactive startup restore launch to start")
+	}
+
+	b.launchInactiveStartupRestoreWithGeneration(channel.GuildID, channel.ID, 300, &snapshot, firstGeneration)
+	b.launchInactiveStartupRestoreWithGeneration(channel.GuildID, channel.ID, 300, &snapshot, secondGeneration)
+
+	b.inactiveStartupRestoresMux.Lock()
+	state := b.inactiveStartupRestores[taskKey]
+	b.inactiveStartupRestoresMux.Unlock()
+	if state == nil {
+		t.Fatal("expected active inactive startup restore state while first launch is still running")
+	}
+	if !state.active.equal(newInactiveStartupRestoreSnapshotWithGeneration(300, &snapshot, firstGeneration)) {
+		t.Fatalf("expected active snapshot generation %d, got %+v", firstGeneration, state.active)
+	}
+	if state.pending == nil {
+		t.Fatal("expected newer generation snapshot to be queued while older launch is in flight")
+	}
+	if !state.pending.equal(newInactiveStartupRestoreSnapshotWithGeneration(300, &snapshot, secondGeneration)) {
+		t.Fatalf("expected pending snapshot generation %d, got %+v", secondGeneration, *state.pending)
+	}
+
+	close(releaseLaunch)
+	select {
+	case <-launchDone:
+	case <-time.After(time.Second):
+		t.Fatal("expected blocked inactive startup restore sequence to finish")
+	}
+
+	firstLaunchGeneration := <-launchGenerations
+	secondLaunchGeneration := <-launchGenerations
+	if firstLaunchGeneration != firstGeneration {
+		t.Fatalf("expected first launch generation %d, got %d", firstGeneration, firstLaunchGeneration)
+	}
+	if secondLaunchGeneration != secondGeneration {
+		t.Fatalf("expected promoted relaunch generation %d, got %d", secondGeneration, secondLaunchGeneration)
+	}
+	select {
+	case extraLaunchGeneration := <-launchGenerations:
+		t.Fatalf("expected only active launch plus one promoted relaunch, got extra generation %d", extraLaunchGeneration)
+	default:
+	}
+
+	if got := atomic.LoadInt32(&launchCalls); got != 2 {
+		t.Fatalf("expected newer generation promotion to relaunch once after completion, got %d launch calls", got)
+	}
+
+	b.inactiveStartupRestoresMux.Lock()
+	_, exists := b.inactiveStartupRestores[taskKey]
+	b.inactiveStartupRestoresMux.Unlock()
+	if exists {
+		t.Fatal("expected inactive startup restore state to clear after promoted relaunch finishes")
+	}
+}
+
+func TestLaunchInactiveStartupRestoreSkipsPendingGenerationAfterFresherGenerationAlreadyRan(t *testing.T) {
+	channel := &discordgo.Channel{ID: "channel-1", GuildID: "guild-1"}
+	taskKey := fmt.Sprintf("%s:%s", channel.GuildID, channel.ID)
+	snapshot := normalizeTimestamp(time.Now())
+	const firstGeneration int64 = 1
+	const pendingGeneration int64 = 2
+	const fresherGeneration int64 = 3
+	launchGenerations := make(chan int64, 2)
+	launchStarted := make(chan struct{}, 1)
+	releaseLaunch := make(chan struct{})
+	launchDone := make(chan struct{})
+	var launchCalls int32
+
+	b := newTestBot()
+	b.launchInactiveStartupRestoreFn = func(guildID, channelID string, interval int, snapshotLastActivity *time.Time) {
+		b.inactiveStartupRestoresMux.Lock()
+		state := b.inactiveStartupRestores[taskKey]
+		activeGeneration := int64(0)
+		if state != nil {
+			activeGeneration = state.active.generation
+		}
+		b.inactiveStartupRestoresMux.Unlock()
+		launchGenerations <- activeGeneration
+		if atomic.AddInt32(&launchCalls, 1) != 1 {
+			return
+		}
+		select {
+		case launchStarted <- struct{}{}:
+		default:
+		}
+		<-releaseLaunch
+	}
+
+	go func() {
+		b.launchInactiveStartupRestoreWithGeneration(channel.GuildID, channel.ID, 300, &snapshot, firstGeneration)
+		close(launchDone)
+	}()
+
+	select {
+	case <-launchStarted:
+	case <-time.After(time.Second):
+		t.Fatal("expected first inactive startup restore launch to start")
+	}
+
+	b.launchInactiveStartupRestoreWithGeneration(channel.GuildID, channel.ID, 300, &snapshot, pendingGeneration)
+
+	b.inactiveStartupRestoresMux.Lock()
+	state := b.inactiveStartupRestores[taskKey]
+	b.inactiveStartupRestoresMux.Unlock()
+	if state == nil || state.pending == nil {
+		t.Fatal("expected pending generation snapshot while first launch is still running")
+	}
+	if !state.pending.equal(newInactiveStartupRestoreSnapshotWithGeneration(300, &snapshot, pendingGeneration)) {
+		t.Fatalf("expected pending snapshot generation %d, got %+v", pendingGeneration, *state.pending)
+	}
+
+	b.cleanupTasksMux.Lock()
+	b.cleanupTasks[taskKey] = newInactiveCleanupTask(channel.ID, 300, &snapshot, fresherGeneration, func() {})
+	b.cleanupTasksMux.Unlock()
+
+	close(releaseLaunch)
+	select {
+	case <-launchDone:
+	case <-time.After(time.Second):
+		t.Fatal("expected blocked inactive startup restore sequence to finish")
+	}
+
+	firstLaunchGeneration := <-launchGenerations
+	if firstLaunchGeneration != firstGeneration {
+		t.Fatalf("expected first launch generation %d, got %d", firstGeneration, firstLaunchGeneration)
+	}
+	select {
+	case extraLaunchGeneration := <-launchGenerations:
+		t.Fatalf("expected fresher inactive runtime to suppress pending relaunch, got generation %d", extraLaunchGeneration)
+	case <-time.After(100 * time.Millisecond):
+	}
+
+	if got := atomic.LoadInt32(&launchCalls); got != 1 {
+		t.Fatalf("expected fresher inactive runtime to prevent stale pending relaunch, got %d launch calls", got)
+	}
+
+	b.inactiveStartupRestoresMux.Lock()
+	_, exists := b.inactiveStartupRestores[taskKey]
+	b.inactiveStartupRestoresMux.Unlock()
+	if exists {
+		t.Fatal("expected inactive startup restore state to clear after skipping stale pending relaunch")
+	}
+
+	b.cleanupTasksMux.RLock()
+	task := b.cleanupTasks[taskKey]
+	b.cleanupTasksMux.RUnlock()
+	if got := inactiveCleanupTaskGeneration(task); got != fresherGeneration {
+		t.Fatalf("expected fresher inactive runtime generation %d, got %d", fresherGeneration, got)
+	}
+	b.cancelCleanupTaskRuntime(channel.GuildID, channel.ID)
+}
+
+func TestLaunchInactiveStartupRestorePromotedPendingSnapshotReplacesStaleInactiveRuntime(t *testing.T) {
+	channel := &discordgo.Channel{ID: "channel-1", GuildID: "guild-1", Name: "inactive-room"}
+	taskKey := fmt.Sprintf("%s:%s", channel.GuildID, channel.ID)
+	snapshot := normalizeTimestamp(time.Now())
+	const firstGeneration int64 = 1
+	const secondGeneration int64 = 2
+	firstInstalled := make(chan struct{}, 1)
+	secondInstalled := make(chan struct{}, 1)
+	releaseFirstInstall := make(chan struct{})
+	var releaseOnce sync.Once
+	var configMu sync.Mutex
+	var installCalls int32
+	liveConfig := &models.Channel{
+		GuildID:          channel.GuildID,
+		ChannelID:        channel.ID,
+		Enabled:          true,
+		Option:           CleanupModeInactive,
+		Interval:         300,
+		LastActivity:     &snapshot,
+		ConfigGeneration: firstGeneration,
+	}
+
+	b := newTestBot()
+	b.getChannelConfigFn = func(guildID, channelID string) (*models.Channel, error) {
+		configMu.Lock()
+		defer configMu.Unlock()
+		if guildID != channel.GuildID || channelID != channel.ID {
+			return nil, fmt.Errorf("unexpected config lookup: %s/%s", guildID, channelID)
+		}
+		configCopy := *liveConfig
+		return &configCopy, nil
+	}
+	b.getCachedChannelFn = func(channelID string) (*discordgo.Channel, error) {
+		if channelID != channel.ID {
+			return nil, fmt.Errorf("unexpected channel lookup: %s", channelID)
+		}
+		return channel, nil
+	}
+	b.getChannelFn = func(string) (*discordgo.Channel, error) {
+		t.Fatal("API lookup should not be needed when cached channel lookup succeeds")
+		return nil, nil
+	}
+	b.afterConditionalCleanupTaskSetFn = func(installedTaskKey string, task *CleanupTask) {
+		if installedTaskKey != taskKey {
+			t.Errorf("unexpected installed task key: %s", installedTaskKey)
+			return
+		}
+		switch atomic.AddInt32(&installCalls, 1) {
+		case 1:
+			if got := inactiveCleanupTaskGeneration(task); got != firstGeneration {
+				t.Errorf("expected first installed runtime generation %d, got %d", firstGeneration, got)
+			}
+			select {
+			case firstInstalled <- struct{}{}:
+			default:
+			}
+			<-releaseFirstInstall
+		case 2:
+			if got := inactiveCleanupTaskGeneration(task); got != secondGeneration {
+				t.Errorf("expected replacement runtime generation %d, got %d", secondGeneration, got)
+			}
+			select {
+			case secondInstalled <- struct{}{}:
+			default:
+			}
+		}
+	}
+	defer releaseOnce.Do(func() { close(releaseFirstInstall) })
+
+	go b.launchInactiveStartupRestoreWithGeneration(channel.GuildID, channel.ID, 300, &snapshot, firstGeneration)
+
+	select {
+	case <-firstInstalled:
+	case <-time.After(time.Second):
+		t.Fatal("expected first inactive startup restore to install the initial runtime")
+	}
+
+	configMu.Lock()
+	liveConfig = &models.Channel{
+		GuildID:          channel.GuildID,
+		ChannelID:        channel.ID,
+		Enabled:          true,
+		Option:           CleanupModeInactive,
+		Interval:         300,
+		LastActivity:     &snapshot,
+		ConfigGeneration: secondGeneration,
+	}
+	configMu.Unlock()
+
+	b.launchInactiveStartupRestoreWithGeneration(channel.GuildID, channel.ID, 300, &snapshot, secondGeneration)
+	releaseOnce.Do(func() { close(releaseFirstInstall) })
+
+	select {
+	case <-secondInstalled:
+	case <-time.After(time.Second):
+		t.Fatal("expected promoted pending startup restore to replace the stale inactive runtime")
+	}
+
+	b.cleanupTasksMux.RLock()
+	task := b.cleanupTasks[taskKey]
+	b.cleanupTasksMux.RUnlock()
+	if task == nil {
+		t.Fatal("expected replacement inactive runtime to remain registered")
+	}
+	if got := inactiveCleanupTaskGeneration(task); got != secondGeneration {
+		t.Fatalf("expected replacement inactive runtime generation %d, got %d", secondGeneration, got)
+	}
+
+	b.cancelCleanupTaskRuntime(channel.GuildID, channel.ID)
+}
+
+func TestLaunchInactiveStartupRestoreCoalescesPendingPerChannelPromotesIntervalOnlySnapshotChange(t *testing.T) {
+	channel := &discordgo.Channel{ID: "channel-1", GuildID: "guild-1"}
+	taskKey := fmt.Sprintf("%s:%s", channel.GuildID, channel.ID)
+	snapshot := normalizeTimestamp(time.Now())
+	restoreCalls := make(chan struct {
+		interval     int
+		lastActivity *time.Time
+	}, 3)
+	launchStarted := make(chan struct{}, 1)
+	releaseLaunch := make(chan struct{})
+	launchDone := make(chan struct{})
+	var launchCalls int32
+
+	b := newTestBot()
+	b.launchInactiveStartupRestoreFn = func(guildID, channelID string, interval int, snapshotLastActivity *time.Time) {
+		restoreCalls <- struct {
+			interval     int
+			lastActivity *time.Time
+		}{interval: interval, lastActivity: snapshotLastActivity}
+		if atomic.AddInt32(&launchCalls, 1) != 1 {
+			return
+		}
+		select {
+		case launchStarted <- struct{}{}:
+		default:
+		}
+		<-releaseLaunch
+	}
+
+	go func() {
+		b.launchInactiveStartupRestore(channel.GuildID, channel.ID, 300, &snapshot)
+		close(launchDone)
+	}()
+
+	select {
+	case <-launchStarted:
+	case <-time.After(time.Second):
+		t.Fatal("expected first inactive startup restore launch to start")
+	}
+
+	b.launchInactiveStartupRestore(channel.GuildID, channel.ID, 300, &snapshot)
+	b.launchInactiveStartupRestore(channel.GuildID, channel.ID, 600, &snapshot)
+
+	b.inactiveStartupRestoresMux.Lock()
+	state := b.inactiveStartupRestores[taskKey]
+	b.inactiveStartupRestoresMux.Unlock()
+	if state == nil {
+		t.Fatal("expected active inactive startup restore state while first launch is still running")
+	}
+	if !state.active.equal(newInactiveStartupRestoreSnapshot(300, &snapshot)) {
+		t.Fatalf("expected active snapshot interval 300 at %v, got %+v", snapshot, state.active)
+	}
+	if state.pending == nil {
+		t.Fatal("expected interval-only snapshot change to be queued while first launch is in flight")
+	}
+	if !state.pending.equal(newInactiveStartupRestoreSnapshot(600, &snapshot)) {
+		t.Fatalf("expected pending interval-only snapshot %+v, got %+v", newInactiveStartupRestoreSnapshot(600, &snapshot), *state.pending)
+	}
+
+	close(releaseLaunch)
+	select {
+	case <-launchDone:
+	case <-time.After(time.Second):
+		t.Fatal("expected blocked inactive startup restore sequence to finish")
+	}
+
+	firstLaunch := <-restoreCalls
+	secondLaunch := <-restoreCalls
+	if firstLaunch.interval != 300 {
+		t.Fatalf("expected first launch interval 300, got %d", firstLaunch.interval)
+	}
+	if secondLaunch.interval != 600 {
+		t.Fatalf("expected queued interval-only relaunch interval 600, got %d", secondLaunch.interval)
+	}
+	if !timestampsEqual(firstLaunch.lastActivity, &snapshot) {
+		t.Fatalf("expected first launch snapshot %v, got %v", snapshot, firstLaunch.lastActivity)
+	}
+	if !timestampsEqual(secondLaunch.lastActivity, &snapshot) {
+		t.Fatalf("expected interval-only relaunch snapshot %v, got %v", snapshot, secondLaunch.lastActivity)
+	}
+	select {
+	case extraLaunch := <-restoreCalls:
+		t.Fatalf("expected only active launch plus one interval-only relaunch, got extra launch %+v", extraLaunch)
+	default:
+	}
+
+	if got := atomic.LoadInt32(&launchCalls); got != 2 {
+		t.Fatalf("expected interval-only snapshot promotion to relaunch once after completion, got %d launch calls", got)
+	}
+
+	b.inactiveStartupRestoresMux.Lock()
+	_, exists := b.inactiveStartupRestores[taskKey]
+	b.inactiveStartupRestoresMux.Unlock()
+	if exists {
+		t.Fatal("expected inactive startup restore state to clear after interval-only relaunch finishes")
+	}
+}
+
+func inactiveRearmDecision(interval int) *models.InactiveRearmDecision {
+	return &models.InactiveRearmDecision{Option: CleanupModeInactive, Interval: interval, ConfigGeneration: defaultTimerGeneration}
+}
+
+func newTestBot() *Bot {
+	ctx, cancel := context.WithCancel(context.Background())
+	return &Bot{cleanupTasks: make(map[string]*CleanupTask), cleanupTaskStops: make(map[string]int), lifecycleCtx: ctx, lifecycleCancel: cancel}
+}

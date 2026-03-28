@@ -54,7 +54,7 @@ Represents errors during database operations.
 import "poolbot/internal/errors"
 
 // Connection error
-err := errors.NewDatabaseConnectionError(cause, "/data/poolbot.db")
+err := errors.NewDatabaseConnectionError(cause, "postgres://poolbot@localhost:5432/poolbot")
 if errors.IsCritical(err) {
     log.Fatal(err)
 }
