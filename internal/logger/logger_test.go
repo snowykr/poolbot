@@ -9,6 +9,28 @@ import (
 	"github.com/sirupsen/logrus"
 )
 
+func countOpenFileDescriptorsForPath(t *testing.T, targetPath string) int {
+	t.Helper()
+
+	entries, err := os.ReadDir("/proc/self/fd")
+	if err != nil {
+		t.Skipf("/proc/self/fd is unavailable: %v", err)
+	}
+
+	count := 0
+	for _, entry := range entries {
+		linkTarget, err := os.Readlink(filepath.Join("/proc/self/fd", entry.Name()))
+		if err != nil {
+			continue
+		}
+		if linkTarget == targetPath {
+			count++
+		}
+	}
+
+	return count
+}
+
 func withLoggerWorkingDir(t *testing.T, dir string) {
 	t.Helper()
 	prev, err := os.Getwd()
@@ -67,6 +89,98 @@ func TestInitFallsBackToStdoutWhenLogDirCannotBeCreated(t *testing.T) {
 	}
 	if log.Out != os.Stdout {
 		t.Fatalf("expected stdout fallback output, got %T", log.Out)
+	}
+}
+
+func TestInitClosesPreviousRotatorBeforeFallbackReinit(t *testing.T) {
+	prevDir, err := os.Getwd()
+	if err != nil {
+		t.Fatalf("failed to get working directory: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := os.Chdir(prevDir); err != nil {
+			t.Fatalf("failed to restore working directory: %v", err)
+		}
+		if err := Close(); err != nil {
+			t.Fatalf("failed to close logger during cleanup: %v", err)
+		}
+	})
+
+	firstDir := t.TempDir()
+	if err := os.Chdir(firstDir); err != nil {
+		t.Fatalf("failed to change working directory to first temp dir: %v", err)
+	}
+	Init("debug")
+	Info("open first rotator")
+
+	firstLogPath := filepath.Join(firstDir, "logs", "poolbot.log")
+	if refs := countOpenFileDescriptorsForPath(t, firstLogPath); refs == 0 {
+		t.Fatalf("expected first rotator to hold an open descriptor for %s", firstLogPath)
+	}
+
+	secondDir := t.TempDir()
+	blockingPath := filepath.Join(secondDir, "logs")
+	if err := os.WriteFile(blockingPath, []byte("blocker"), 0644); err != nil {
+		t.Fatalf("failed to create blocking path: %v", err)
+	}
+	if err := os.Chdir(secondDir); err != nil {
+		t.Fatalf("failed to change working directory to second temp dir: %v", err)
+	}
+	Init("debug")
+
+	if refs := countOpenFileDescriptorsForPath(t, firstLogPath); refs != 0 {
+		t.Fatalf("expected previous rotator fd to be closed on fallback re-init, got %d open refs for %s", refs, firstLogPath)
+	}
+	if logRotator != nil {
+		t.Fatal("expected fallback re-init to leave logRotator nil")
+	}
+	if log.Out != os.Stdout {
+		t.Fatalf("expected stdout fallback output after re-init, got %T", log.Out)
+	}
+}
+
+func TestInitClosesPreviousRotatorBeforeSuccessfulReinit(t *testing.T) {
+	prevDir, err := os.Getwd()
+	if err != nil {
+		t.Fatalf("failed to get working directory: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := os.Chdir(prevDir); err != nil {
+			t.Fatalf("failed to restore working directory: %v", err)
+		}
+		if err := Close(); err != nil {
+			t.Fatalf("failed to close logger during cleanup: %v", err)
+		}
+	})
+
+	firstDir := t.TempDir()
+	if err := os.Chdir(firstDir); err != nil {
+		t.Fatalf("failed to change working directory to first temp dir: %v", err)
+	}
+	Init("debug")
+	Info("open first rotator")
+
+	firstLogPath := filepath.Join(firstDir, "logs", "poolbot.log")
+	if refs := countOpenFileDescriptorsForPath(t, firstLogPath); refs == 0 {
+		t.Fatalf("expected first rotator to hold an open descriptor for %s", firstLogPath)
+	}
+
+	secondDir := t.TempDir()
+	if err := os.Chdir(secondDir); err != nil {
+		t.Fatalf("failed to change working directory to second temp dir: %v", err)
+	}
+	Init("debug")
+	Info("open second rotator")
+
+	if refs := countOpenFileDescriptorsForPath(t, firstLogPath); refs != 0 {
+		t.Fatalf("expected previous rotator fd to be closed on successful re-init, got %d open refs for %s", refs, firstLogPath)
+	}
+	secondLogPath := filepath.Join(secondDir, "logs", "poolbot.log")
+	if refs := countOpenFileDescriptorsForPath(t, secondLogPath); refs == 0 {
+		t.Fatalf("expected second rotator to hold an open descriptor for %s", secondLogPath)
+	}
+	if logRotator == nil {
+		t.Fatal("expected successful re-init to keep logRotator configured")
 	}
 }
 

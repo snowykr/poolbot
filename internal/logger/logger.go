@@ -38,8 +38,12 @@ func Init(level string) {
 		newLog.Warnf("Failed to create log directory: %v", err)
 		newLog.SetOutput(os.Stdout)
 		logMu.Lock()
+		previousRotator := logRotator
 		log = newLog
 		logRotator = nil
+		if previousRotator != nil {
+			_ = previousRotator.Close()
+		}
 		logMu.Unlock()
 		return
 	}
@@ -57,8 +61,12 @@ func Init(level string) {
 	newLog.SetOutput(multiWriter)
 
 	logMu.Lock()
+	previousRotator := logRotator
 	log = newLog
 	logRotator = newLogRotator
+	if previousRotator != nil {
+		_ = previousRotator.Close()
+	}
 	logMu.Unlock()
 }
 
