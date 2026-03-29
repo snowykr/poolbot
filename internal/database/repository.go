@@ -1,7 +1,9 @@
 package database
 
 import (
+	"crypto/rand"
 	"database/sql"
+	"encoding/hex"
 	"fmt"
 	"strings"
 	"time"
@@ -115,6 +117,9 @@ func (d *Database) ReplaceChannelConfig(config *models.ChannelConfig, now time.T
 	case "timer":
 		if config.Interval < models.TimerCleanupMinimumIntervalSeconds {
 			return fmt.Errorf("timer cleanup interval must be at least %d seconds: %d", models.TimerCleanupMinimumIntervalSeconds, config.Interval)
+		}
+		if config.Interval > models.TimerCleanupMaximumIntervalSeconds {
+			return fmt.Errorf("timer cleanup interval must be at most %d seconds: %d", models.TimerCleanupMaximumIntervalSeconds, config.Interval)
 		}
 		lastActivity = nil
 	default:
@@ -395,4 +400,526 @@ func (d *Database) GetAllEnabledChannels() ([]*models.Channel, error) {
 	}
 
 	return channels, nil
+}
+
+// UpsertMessageExpiry inserts or replaces the stored expiry schedule for a message.
+func (d *Database) UpsertMessageExpiry(expiry *models.MessageExpiry) error {
+	if expiry == nil {
+		return fmt.Errorf("message expiry is nil")
+	}
+
+	query := `
+		INSERT INTO message_expiries (
+			guild_id,
+			channel_id,
+			message_id,
+			source,
+			created_at,
+			expires_at,
+			available_at,
+			config_generation,
+			attempts,
+			state,
+			lease_token,
+			lease_until,
+			worker_id,
+			last_error
+		)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 0, 'pending', NULL, NULL, NULL, NULL)
+		ON CONFLICT (message_id)
+		DO UPDATE SET
+			guild_id = excluded.guild_id,
+			channel_id = excluded.channel_id,
+			source = excluded.source,
+			created_at = excluded.created_at,
+			expires_at = excluded.expires_at,
+			available_at = excluded.available_at,
+			config_generation = excluded.config_generation,
+			attempts = 0,
+			state = 'pending',
+			lease_token = NULL,
+			lease_until = NULL,
+			worker_id = NULL,
+			last_error = NULL,
+			updated_at = CURRENT_TIMESTAMP
+		RETURNING id, guild_id, channel_id, message_id, source, created_at, expires_at, available_at, config_generation, attempts, state, lease_token, lease_until, worker_id, last_error, inserted_at, updated_at
+	`
+
+	if err := scanMessageExpiry(d.db.QueryRow(
+		query,
+		expiry.GuildID,
+		expiry.ChannelID,
+		expiry.MessageID,
+		expiry.Source,
+		expiry.CreatedAt,
+		expiry.ExpiresAt,
+		expiry.AvailableAt,
+		expiry.ConfigGeneration,
+	), expiry); err != nil {
+		return fmt.Errorf("failed to upsert message expiry: %w", err)
+	}
+
+	return nil
+}
+
+// InsertMissingMessageExpiry inserts an expiry row only when the message is not already queued.
+func (d *Database) InsertMissingMessageExpiry(expiry *models.MessageExpiry) (bool, error) {
+	if expiry == nil {
+		return false, fmt.Errorf("message expiry is nil")
+	}
+
+	result, err := d.db.Exec(`
+		INSERT INTO message_expiries (
+			guild_id,
+			channel_id,
+			message_id,
+			source,
+			created_at,
+			expires_at,
+			available_at,
+			config_generation,
+			attempts,
+			state,
+			lease_token,
+			lease_until,
+			worker_id,
+			last_error
+		)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 0, 'pending', NULL, NULL, NULL, NULL)
+		ON CONFLICT (message_id) DO NOTHING
+	`,
+		expiry.GuildID,
+		expiry.ChannelID,
+		expiry.MessageID,
+		expiry.Source,
+		expiry.CreatedAt,
+		expiry.ExpiresAt,
+		expiry.AvailableAt,
+		expiry.ConfigGeneration,
+	)
+	if err != nil {
+		return false, fmt.Errorf("failed to insert missing message expiry: %w", err)
+	}
+
+	rowsAffected, err := result.RowsAffected()
+	if err != nil {
+		return false, fmt.Errorf("failed to get rows affected: %w", err)
+	}
+
+	return rowsAffected > 0, nil
+}
+
+// InsertMissingMessageExpiryIfTimerConfigMatches inserts an expiry row only if the live timer config still matches.
+func (d *Database) InsertMissingMessageExpiryIfTimerConfigMatches(expiry *models.MessageExpiry, expectedInterval int, expectedConfigGeneration int64) (bool, error) {
+	if expiry == nil {
+		return false, fmt.Errorf("message expiry is nil")
+	}
+
+	result, err := d.db.Exec(`
+		INSERT INTO message_expiries (
+			guild_id,
+			channel_id,
+			message_id,
+			source,
+			created_at,
+			expires_at,
+			available_at,
+			config_generation,
+			attempts,
+			state,
+			lease_token,
+			lease_until,
+			worker_id,
+			last_error
+		)
+		SELECT $1, $2, $3, $4, $5, $6, $7, $8, 0, 'pending', NULL, NULL, NULL, NULL
+		WHERE EXISTS (
+			SELECT 1
+			FROM channels
+			WHERE guild_id = $1
+			  AND channel_id = $2
+			  AND enabled = true
+			  AND LOWER(TRIM(option)) = 'timer'
+			  AND interval = $9
+			  AND config_generation = $10
+		)
+		ON CONFLICT (message_id) DO NOTHING
+	`,
+		expiry.GuildID,
+		expiry.ChannelID,
+		expiry.MessageID,
+		expiry.Source,
+		expiry.CreatedAt,
+		expiry.ExpiresAt,
+		expiry.AvailableAt,
+		expiry.ConfigGeneration,
+		expectedInterval,
+		expectedConfigGeneration,
+	)
+	if err != nil {
+		return false, fmt.Errorf("failed to guarded-insert missing message expiry: %w", err)
+	}
+
+	rowsAffected, err := result.RowsAffected()
+	if err != nil {
+		return false, fmt.Errorf("failed to get rows affected: %w", err)
+	}
+
+	return rowsAffected > 0, nil
+}
+
+// ClaimDueMessageExpiries leases due expiry rows for a worker to process.
+func (d *Database) ClaimDueMessageExpiries(workerID string) ([]*models.MessageExpiry, error) {
+	leaseToken, err := newMessageExpiryLeaseToken()
+	if err != nil {
+		return nil, fmt.Errorf("failed to claim due message expiries: %w", err)
+	}
+
+	query := `
+		WITH due AS (
+			SELECT id
+			FROM message_expiries
+			WHERE state = 'pending'
+			  AND available_at <= clock_timestamp()
+			  AND expires_at <= clock_timestamp()
+			ORDER BY expires_at, id
+			LIMIT 500
+			FOR UPDATE SKIP LOCKED
+		), claimed AS (
+			UPDATE message_expiries AS message_expiries
+			SET state = 'leased',
+			    lease_token = $1,
+			    worker_id = $2,
+			    lease_until = clock_timestamp() + interval '15 seconds',
+			    attempts = message_expiries.attempts + 1,
+			    updated_at = CURRENT_TIMESTAMP
+			FROM due
+			WHERE message_expiries.id = due.id
+			RETURNING message_expiries.id, message_expiries.guild_id, message_expiries.channel_id, message_expiries.message_id, message_expiries.source, message_expiries.created_at, message_expiries.expires_at, message_expiries.available_at, message_expiries.config_generation, message_expiries.attempts, message_expiries.state, message_expiries.lease_token, message_expiries.lease_until, message_expiries.worker_id, message_expiries.last_error, message_expiries.inserted_at, message_expiries.updated_at
+		)
+		SELECT id, guild_id, channel_id, message_id, source, created_at, expires_at, available_at, config_generation, attempts, state, lease_token, lease_until, worker_id, last_error, inserted_at, updated_at
+		FROM claimed
+		ORDER BY expires_at, id
+	`
+
+	rows, err := d.db.Query(query, leaseToken, workerID)
+	if err != nil {
+		return nil, fmt.Errorf("failed to claim due message expiries: %w", err)
+	}
+	defer func() {
+		_ = rows.Close()
+	}()
+
+	var claimed []*models.MessageExpiry
+	for rows.Next() {
+		expiry := &models.MessageExpiry{}
+		if err := scanMessageExpiry(rows, expiry); err != nil {
+			return nil, fmt.Errorf("failed to scan claimed message expiry: %w", err)
+		}
+		claimed = append(claimed, expiry)
+	}
+
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("failed to iterate claimed message expiries: %w", err)
+	}
+
+	return claimed, nil
+}
+
+// DeleteClaimedMessageExpiries permanently removes claimed expiry rows that were handled successfully.
+func (d *Database) DeleteClaimedMessageExpiries(claimed []*models.MessageExpiry) (int64, error) {
+	query, args, err := buildMessageExpiryLeaseMatchCTE(claimed, `
+		DELETE FROM message_expiries AS message_expiries
+		USING claimed
+		WHERE message_expiries.id = claimed.id
+		  AND message_expiries.lease_token = claimed.lease_token
+	`)
+	if err != nil {
+		return 0, fmt.Errorf("failed to delete claimed message expiries: %w", err)
+	}
+	if query == "" {
+		return 0, nil
+	}
+
+	result, err := d.db.Exec(query, args...)
+	if err != nil {
+		return 0, fmt.Errorf("failed to delete claimed message expiries: %w", err)
+	}
+
+	rowsAffected, err := result.RowsAffected()
+	if err != nil {
+		return 0, fmt.Errorf("failed to get rows affected: %w", err)
+	}
+
+	return rowsAffected, nil
+}
+
+// ReleaseClaimedMessageExpiries returns claimed expiry rows to pending with a retry delay.
+func (d *Database) ReleaseClaimedMessageExpiries(claimed []*models.MessageExpiry, retryDelay time.Duration, lastError string) (int64, error) {
+	query, args, err := buildMessageExpiryLeaseMatchCTE(claimed, `
+		UPDATE message_expiries AS message_expiries
+		SET state = 'pending',
+		    lease_token = NULL,
+		    lease_until = NULL,
+		    worker_id = NULL,
+		    available_at = clock_timestamp() + ($%d * interval '1 microsecond'),
+		    last_error = $%d,
+		    updated_at = CURRENT_TIMESTAMP
+		FROM claimed
+		WHERE message_expiries.id = claimed.id
+		  AND message_expiries.lease_token = claimed.lease_token
+	`, retryDelay.Microseconds(), lastError)
+	if err != nil {
+		return 0, fmt.Errorf("failed to release claimed message expiries: %w", err)
+	}
+	if query == "" {
+		return 0, nil
+	}
+
+	result, err := d.db.Exec(query, args...)
+	if err != nil {
+		return 0, fmt.Errorf("failed to release claimed message expiries: %w", err)
+	}
+
+	rowsAffected, err := result.RowsAffected()
+	if err != nil {
+		return 0, fmt.Errorf("failed to get rows affected: %w", err)
+	}
+
+	return rowsAffected, nil
+}
+
+// MarkClaimedMessageExpiriesFailed marks claimed expiry rows as permanently failed.
+func (d *Database) MarkClaimedMessageExpiriesFailed(claimed []*models.MessageExpiry, lastError string) (int64, error) {
+	query, args, err := buildMessageExpiryLeaseMatchCTE(claimed, `
+		UPDATE message_expiries AS message_expiries
+		SET state = 'failed',
+		    lease_token = NULL,
+		    lease_until = NULL,
+		    worker_id = NULL,
+		    last_error = $%d,
+		    updated_at = CURRENT_TIMESTAMP
+		FROM claimed
+		WHERE message_expiries.id = claimed.id
+		  AND message_expiries.lease_token = claimed.lease_token
+	`, lastError)
+	if err != nil {
+		return 0, fmt.Errorf("failed to mark claimed message expiries failed: %w", err)
+	}
+	if query == "" {
+		return 0, nil
+	}
+
+	result, err := d.db.Exec(query, args...)
+	if err != nil {
+		return 0, fmt.Errorf("failed to mark claimed message expiries failed: %w", err)
+	}
+
+	rowsAffected, err := result.RowsAffected()
+	if err != nil {
+		return 0, fmt.Errorf("failed to get rows affected: %w", err)
+	}
+
+	return rowsAffected, nil
+}
+
+// InvalidatePendingMessageExpiriesForChannel removes pending expiry rows for a channel.
+func (d *Database) InvalidatePendingMessageExpiriesForChannel(guildID, channelID string) (int64, error) {
+	result, err := d.db.Exec(`
+		DELETE FROM message_expiries
+		WHERE guild_id = $1
+		  AND channel_id = $2
+		  AND state = 'pending'
+	`, guildID, channelID)
+	if err != nil {
+		return 0, fmt.Errorf("failed to invalidate pending message expiries for channel: %w", err)
+	}
+
+	rowsAffected, err := result.RowsAffected()
+	if err != nil {
+		return 0, fmt.Errorf("failed to get rows affected: %w", err)
+	}
+
+	return rowsAffected, nil
+}
+
+// RecomputePendingMessageExpiriesForChannel updates pending expiry rows for a channel to a new timer config.
+func (d *Database) RecomputePendingMessageExpiriesForChannel(guildID, channelID string, interval time.Duration, configGeneration int64) (int64, error) {
+	result, err := d.db.Exec(`
+		UPDATE message_expiries
+		SET expires_at = created_at + ($3 * interval '1 microsecond'),
+		    available_at = created_at + ($3 * interval '1 microsecond'),
+		    config_generation = $4,
+		    updated_at = CURRENT_TIMESTAMP
+		WHERE guild_id = $1
+		  AND channel_id = $2
+		  AND state = 'pending'
+	`, guildID, channelID, interval.Microseconds(), configGeneration)
+	if err != nil {
+		return 0, fmt.Errorf("failed to recompute pending message expiries for channel: %w", err)
+	}
+
+	rowsAffected, err := result.RowsAffected()
+	if err != nil {
+		return 0, fmt.Errorf("failed to get rows affected: %w", err)
+	}
+
+	return rowsAffected, nil
+}
+
+// RequeueMessageExpiriesForChannel reapplies a timer config to both pending and leased expiry rows for a channel.
+func (d *Database) RequeueMessageExpiriesForChannel(guildID, channelID string, interval time.Duration, configGeneration int64) (int64, error) {
+	result, err := d.db.Exec(`
+		UPDATE message_expiries
+		SET expires_at = created_at + ($3 * interval '1 microsecond'),
+		    available_at = created_at + ($3 * interval '1 microsecond'),
+		    config_generation = $4,
+		    attempts = CASE WHEN state = 'leased' THEN 0 ELSE attempts END,
+		    state = 'pending',
+		    lease_token = NULL,
+		    lease_until = NULL,
+		    worker_id = NULL,
+		    last_error = CASE WHEN state = 'leased' THEN NULL ELSE last_error END,
+		    updated_at = CURRENT_TIMESTAMP
+		WHERE guild_id = $1
+		  AND channel_id = $2
+		  AND state IN ('pending', 'leased')
+	`, guildID, channelID, interval.Microseconds(), configGeneration)
+	if err != nil {
+		return 0, fmt.Errorf("failed to requeue message expiries for channel: %w", err)
+	}
+
+	rowsAffected, err := result.RowsAffected()
+	if err != nil {
+		return 0, fmt.Errorf("failed to get rows affected: %w", err)
+	}
+
+	return rowsAffected, nil
+}
+
+// ReapExpiredMessageExpiryLeases returns expired leases to the pending queue.
+func (d *Database) ReapExpiredMessageExpiryLeases() (int64, error) {
+	result, err := d.db.Exec(`
+		UPDATE message_expiries
+		SET state = 'pending',
+		    lease_token = NULL,
+		    lease_until = NULL,
+		    worker_id = NULL,
+		    available_at = clock_timestamp(),
+		    updated_at = CURRENT_TIMESTAMP
+		WHERE state = 'leased'
+		  AND lease_until < clock_timestamp()
+	`)
+	if err != nil {
+		return 0, fmt.Errorf("failed to reap expired message expiry leases: %w", err)
+	}
+
+	rowsAffected, err := result.RowsAffected()
+	if err != nil {
+		return 0, fmt.Errorf("failed to get rows affected: %w", err)
+	}
+
+	return rowsAffected, nil
+}
+
+type rowScanner interface {
+	Scan(dest ...any) error
+}
+
+func scanMessageExpiry(scanner rowScanner, expiry *models.MessageExpiry) error {
+	var leaseToken sql.NullString
+	var leaseUntil sql.NullTime
+	var workerID sql.NullString
+	var lastError sql.NullString
+
+	if err := scanner.Scan(
+		&expiry.ID,
+		&expiry.GuildID,
+		&expiry.ChannelID,
+		&expiry.MessageID,
+		&expiry.Source,
+		&expiry.CreatedAt,
+		&expiry.ExpiresAt,
+		&expiry.AvailableAt,
+		&expiry.ConfigGeneration,
+		&expiry.Attempts,
+		&expiry.State,
+		&leaseToken,
+		&leaseUntil,
+		&workerID,
+		&lastError,
+		&expiry.InsertedAt,
+		&expiry.UpdatedAt,
+	); err != nil {
+		return err
+	}
+
+	expiry.LeaseToken = nil
+	if leaseToken.Valid {
+		expiry.LeaseToken = &leaseToken.String
+	}
+
+	expiry.LeaseUntil = nil
+	if leaseUntil.Valid {
+		expiry.LeaseUntil = &leaseUntil.Time
+	}
+
+	expiry.WorkerID = nil
+	if workerID.Valid {
+		expiry.WorkerID = &workerID.String
+	}
+
+	expiry.LastError = nil
+	if lastError.Valid {
+		expiry.LastError = &lastError.String
+	}
+
+	return nil
+}
+
+func newMessageExpiryLeaseToken() (string, error) {
+	bytes := make([]byte, 16)
+	if _, err := rand.Read(bytes); err != nil {
+		return "", err
+	}
+
+	return hex.EncodeToString(bytes), nil
+}
+
+func buildMessageExpiryLeaseMatchCTE(claimed []*models.MessageExpiry, statement string, extraArgs ...any) (string, []any, error) {
+	if len(claimed) == 0 {
+		return "", nil, nil
+	}
+
+	args := make([]any, 0, len(claimed)*2+len(extraArgs))
+	values := make([]string, 0, len(claimed))
+	for _, expiry := range claimed {
+		if expiry == nil {
+			return "", nil, fmt.Errorf("claimed message expiry is nil")
+		}
+		if expiry.LeaseToken == nil || strings.TrimSpace(*expiry.LeaseToken) == "" {
+			return "", nil, fmt.Errorf("claimed message expiry %d has empty lease token", expiry.ID)
+		}
+
+		args = append(args, expiry.ID, *expiry.LeaseToken)
+		values = append(values, fmt.Sprintf("($%d::bigint, $%d::text)", len(args)-1, len(args)))
+	}
+
+	formattedStatement := statement
+	if len(extraArgs) > 0 {
+		placeholderBase := len(args) + 1
+		formatArgs := make([]any, 0, len(extraArgs))
+		for i := range extraArgs {
+			formatArgs = append(formatArgs, placeholderBase+i)
+		}
+		formattedStatement = fmt.Sprintf(statement, formatArgs...)
+		args = append(args, extraArgs...)
+	}
+
+	query := fmt.Sprintf(`
+		WITH claimed(id, lease_token) AS (VALUES %s)
+		%s
+	`, strings.Join(values, ", "), formattedStatement)
+
+	return query, args, nil
 }
