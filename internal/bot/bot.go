@@ -425,6 +425,7 @@ func (b *Bot) onMessageCreate(s *discordgo.Session, m *discordgo.MessageCreate) 
 	config, err := b.getChannelConfig(guildID, m.ChannelID)
 	if err != nil {
 		logger.Error("Failed to get channel config: %v", err)
+		b.launchTimerStartupRestore(guildID, m.ChannelID, 0)
 		return
 	}
 
@@ -962,6 +963,7 @@ func (b *Bot) enqueueTimerExpiryForFollowup(i *discordgo.InteractionCreate, para
 	config, err := b.getChannelConfig(guildID, channelID)
 	if err != nil {
 		logger.Error("Failed to get channel config for followup %s in channel %s: %v", message.ID, channelID, err)
+		b.launchTimerStartupRestore(guildID, channelID, 0)
 		return
 	}
 	if config == nil || !config.Enabled {
@@ -1490,6 +1492,9 @@ func (b *Bot) runTimerQueueRecovery(ctx context.Context, guildID, channelID stri
 	}
 }
 
+// Deprecated: runTimerStartupRestore preserves the legacy timer startup/restore
+// loop. Production timer recovery now goes through launchTimerStartupRestore,
+// which coalesces work into runTimerQueueRecovery and the expiry worker.
 func (b *Bot) runTimerStartupRestore(ctx context.Context, guildID, channelID string, firstSweepDelay time.Duration) {
 	failures := 0
 	taskKey := fmt.Sprintf("%s:%s", guildID, channelID)

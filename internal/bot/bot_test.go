@@ -1699,6 +1699,42 @@ func TestOnMessageCreateEnqueueFailureLaunchesTimerQueueRecovery(t *testing.T) {
 	}
 }
 
+func TestOnMessageCreateConfigLookupFailureLaunchesTimerQueueRecovery(t *testing.T) {
+	launches := 0
+
+	b := newTestBot()
+	b.getChannelConfigFn = func(guildID, channelID string) (*models.Channel, error) {
+		if guildID != "guild-1" || channelID != "channel-1" {
+			return nil, fmt.Errorf("unexpected config lookup: %s/%s", guildID, channelID)
+		}
+		return nil, fmt.Errorf("temporary db error")
+	}
+	b.insertMissingMessageExpiryIfTimerConfigMatchesFn = func(*models.MessageExpiry, int, int64) (bool, error) {
+		t.Fatal("config lookup failure should trigger queue recovery before guarded enqueue")
+		return false, nil
+	}
+	b.launchTimerStartupRestoreFn = func(guildID, channelID string, firstSweepDelay time.Duration) {
+		launches++
+		if guildID != "guild-1" || channelID != "channel-1" {
+			t.Fatalf("unexpected recovery launch target: %s/%s", guildID, channelID)
+		}
+		if firstSweepDelay != 0 {
+			t.Fatalf("expected immediate timer queue recovery launch, got %v", firstSweepDelay)
+		}
+	}
+
+	b.onMessageCreate(nil, &discordgo.MessageCreate{Message: &discordgo.Message{
+		GuildID:   "guild-1",
+		ChannelID: "channel-1",
+		ID:        snowflakeID(time.Date(2026, time.March, 15, 12, 40, 0, 0, time.UTC)),
+		Author:    &discordgo.User{ID: "user-1"},
+	}})
+
+	if launches != 1 {
+		t.Fatalf("expected config lookup failure to launch one timer queue recovery, got %d", launches)
+	}
+}
+
 func TestOnMessageCreateConfigChangeBeforeGuardedInsertLaunchesTimerQueueRecovery(t *testing.T) {
 	messageTime := time.Date(2026, time.March, 15, 12, 34, 56, 0, time.UTC)
 	messageID := snowflakeID(messageTime)
@@ -2111,6 +2147,49 @@ func TestCreateFollowupMessageConfigChangeBeforeGuardedInsertLaunchesTimerQueueR
 	}
 	if lookupCalls != 2 {
 		t.Fatalf("expected one snapshot lookup and one drift revalidation, got %d", lookupCalls)
+	}
+}
+
+func TestCreateFollowupMessageConfigLookupFailureLaunchesTimerQueueRecovery(t *testing.T) {
+	messageID := snowflakeID(time.Date(2026, time.March, 16, 10, 5, 0, 0, time.UTC))
+	launches := 0
+
+	b := newTestBot()
+	b.createFollowupMessageFn = func(_ *discordgo.Session, _ *discordgo.InteractionCreate, _ bool, _ *discordgo.WebhookParams) (*discordgo.Message, error) {
+		return &discordgo.Message{ID: messageID}, nil
+	}
+	b.getChannelConfigFn = func(guildID, channelID string) (*models.Channel, error) {
+		if guildID != "guild-1" || channelID != "channel-1" {
+			return nil, fmt.Errorf("unexpected config lookup: %s/%s", guildID, channelID)
+		}
+		return nil, fmt.Errorf("temporary db error")
+	}
+	b.insertMissingMessageExpiryIfTimerConfigMatchesFn = func(*models.MessageExpiry, int, int64) (bool, error) {
+		t.Fatal("config lookup failure should trigger queue recovery before guarded followup enqueue")
+		return false, nil
+	}
+	b.launchTimerStartupRestoreFn = func(guildID, channelID string, firstSweepDelay time.Duration) {
+		launches++
+		if guildID != "guild-1" || channelID != "channel-1" {
+			t.Fatalf("unexpected recovery launch target: %s/%s", guildID, channelID)
+		}
+		if firstSweepDelay != 0 {
+			t.Fatalf("expected immediate timer queue recovery launch, got %v", firstSweepDelay)
+		}
+	}
+
+	message, err := b.createFollowupMessage(nil, &discordgo.InteractionCreate{Interaction: &discordgo.Interaction{
+		GuildID:   "guild-1",
+		ChannelID: "channel-1",
+	}}, true, &discordgo.WebhookParams{})
+	if err != nil {
+		t.Fatalf("createFollowupMessage returned error: %v", err)
+	}
+	if message == nil || message.ID != messageID {
+		t.Fatalf("expected created followup message %s, got %+v", messageID, message)
+	}
+	if launches != 1 {
+		t.Fatalf("expected config lookup failure to launch one timer queue recovery, got %d", launches)
 	}
 }
 
