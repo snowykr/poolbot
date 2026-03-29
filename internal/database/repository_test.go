@@ -457,14 +457,14 @@ func TestReplaceTimerConfigAndRequeueMessageExpiriesUpdatesConfigAndRequeuesRows
 	if deleting == nil {
 		t.Fatal("expected deleting row to remain queued")
 	}
-	if deleting.State != models.MessageExpiryStateDeleting || deleting.ConfigGeneration != 1 {
-		t.Fatalf("expected deleting row to remain unchanged by atomic requeue, got %+v", deleting)
+	if deleting.State != models.MessageExpiryStatePending || deleting.ConfigGeneration != 2 {
+		t.Fatalf("expected deleting row to be safely requeued with generation 2, got %+v", deleting)
 	}
-	if deleting.LeaseToken == nil || *deleting.LeaseToken != deletingToken || deleting.LeaseUntil == nil || !deleting.LeaseUntil.Equal(deletingLeaseUntil) || deleting.WorkerID == nil || *deleting.WorkerID != deletingWorker {
-		t.Fatalf("expected deleting row to preserve delete authorization ownership, got %+v", deleting)
+	if deleting.ExpiresAt != deleting.CreatedAt.Add(5*time.Minute) || deleting.AvailableAt != deleting.CreatedAt.Add(5*time.Minute) {
+		t.Fatalf("expected deleting row due time to be recomputed from created_at, got %+v", deleting)
 	}
-	if deleting.LastError == nil || *deleting.LastError != lastError || deleting.Attempts != 4 {
-		t.Fatalf("expected deleting row to preserve metadata, got %+v", deleting)
+	if deleting.Attempts != 0 || deleting.LeaseToken != nil || deleting.LeaseUntil != nil || deleting.WorkerID != nil || deleting.LastError != nil {
+		t.Fatalf("expected deleting row to clear stale delete lease state on requeue, got %+v", deleting)
 	}
 }
 
@@ -2413,8 +2413,8 @@ func TestRequeueMessageExpiriesForChannel(t *testing.T) {
 	if err != nil {
 		t.Fatalf("RequeueMessageExpiriesForChannel returned error: %v", err)
 	}
-	if affected != 2 {
-		t.Fatalf("expected 2 requeued rows, got %d", affected)
+	if affected != 3 {
+		t.Fatalf("expected 3 requeued rows, got %d", affected)
 	}
 
 	rowA := queryMessageExpiryByMessageID(t, db.db, "requeue-pending-a")
@@ -2449,11 +2449,17 @@ func TestRequeueMessageExpiriesForChannel(t *testing.T) {
 	if deleting == nil {
 		t.Fatal("expected deleting row to exist")
 	}
-	if deleting.State != models.MessageExpiryStateDeleting || deleting.ConfigGeneration != 1 {
-		t.Fatalf("expected deleting row to remain untouched by requeue, got %+v", deleting)
+	if deleting.State != models.MessageExpiryStatePending || deleting.ConfigGeneration != 9 {
+		t.Fatalf("expected deleting row to be safely requeued, got %+v", deleting)
 	}
-	if deleting.LeaseToken == nil || *deleting.LeaseToken != deletingToken || deleting.WorkerID == nil || *deleting.WorkerID != deletingWorker {
-		t.Fatalf("expected deleting row to preserve ownership across requeue, got %+v", deleting)
+	if !deleting.ExpiresAt.Equal(deleting.CreatedAt.Add(5*time.Minute)) || !deleting.AvailableAt.Equal(deleting.CreatedAt.Add(5*time.Minute)) {
+		t.Fatalf("expected requeued deleting row to use created_at + 5m, got %+v", deleting)
+	}
+	if deleting.LeaseToken != nil || deleting.LeaseUntil != nil || deleting.WorkerID != nil {
+		t.Fatalf("expected requeued deleting row to clear stale delete lease fields, got %+v", deleting)
+	}
+	if deleting.Attempts != 0 || deleting.LastError != nil {
+		t.Fatalf("expected requeued deleting row to reset retry metadata, got %+v", deleting)
 	}
 
 	deleted, err := db.DeleteClaimedMessageExpiries([]*models.MessageExpiry{{ID: claimedID, LeaseToken: &leaseToken}})
@@ -2471,11 +2477,22 @@ func TestRequeueMessageExpiriesForChannel(t *testing.T) {
 	if err != nil {
 		t.Fatalf("DeleteClaimedMessageExpiries returned error: %v", err)
 	}
-	if deleted != 1 {
-		t.Fatalf("expected authorized deleting row delete to survive requeue, got %d", deleted)
+	if deleted != 0 {
+		t.Fatalf("expected stale deleting lease token delete to affect 0 rows after requeue, got %d", deleted)
 	}
-	if row := queryMessageExpiryByMessageID(t, db.db, "requeue-deleting"); row != nil {
-		t.Fatalf("expected deleting row to be removable after requeue, got %+v", row)
+	if row := queryMessageExpiryByMessageID(t, db.db, "requeue-deleting"); row == nil || row.State != models.MessageExpiryStatePending {
+		t.Fatalf("expected requeued deleting row to remain pending after stale delete attempt, got %+v", row)
+	}
+
+	released, err := db.ReleaseClaimedMessageExpiries([]*models.MessageExpiry{{ID: deletingID, LeaseToken: &deletingToken}}, time.Second, "stale delete retry")
+	if err != nil {
+		t.Fatalf("ReleaseClaimedMessageExpiries returned error: %v", err)
+	}
+	if released != 0 {
+		t.Fatalf("expected stale deleting lease token release to affect 0 rows after requeue, got %d", released)
+	}
+	if row := queryMessageExpiryByMessageID(t, db.db, "requeue-deleting"); row == nil || row.State != models.MessageExpiryStatePending || row.LastError != nil {
+		t.Fatalf("expected requeued deleting row to remain unchanged after stale release attempt, got %+v", row)
 	}
 
 	other := queryMessageExpiryByMessageID(t, db.db, "requeue-other-channel")

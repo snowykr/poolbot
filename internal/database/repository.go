@@ -221,16 +221,16 @@ func (d *Database) ReplaceTimerConfigAndRequeueMessageExpiries(config *models.Ch
 		SET expires_at = created_at + ($3 * interval '1 microsecond'),
 		    available_at = created_at + ($3 * interval '1 microsecond'),
 		    config_generation = $4,
-		    attempts = CASE WHEN state = 'leased' THEN 0 ELSE attempts END,
+		    attempts = CASE WHEN state IN ('leased', 'deleting') THEN 0 ELSE attempts END,
 		    state = 'pending',
 		    lease_token = NULL,
 		    lease_until = NULL,
 		    worker_id = NULL,
-		    last_error = CASE WHEN state = 'leased' THEN NULL ELSE last_error END,
+		    last_error = CASE WHEN state IN ('leased', 'deleting') THEN NULL ELSE last_error END,
 		    updated_at = CURRENT_TIMESTAMP
 		WHERE guild_id = $1
 		  AND channel_id = $2
-		  AND state IN ('pending', 'leased')
+		  AND state IN ('pending', 'leased', 'deleting')
 	`, config.GuildID, config.ChannelID, (time.Duration(config.Interval) * time.Second).Microseconds(), generation)
 	if err != nil {
 		return fmt.Errorf("failed to atomically requeue message expiries for channel: %w", err)
@@ -925,16 +925,16 @@ func (d *Database) RequeueMessageExpiriesForChannel(guildID, channelID string, i
 		SET expires_at = created_at + ($3 * interval '1 microsecond'),
 		    available_at = created_at + ($3 * interval '1 microsecond'),
 		    config_generation = $4,
-		    attempts = CASE WHEN state = 'leased' THEN 0 ELSE attempts END,
+		    attempts = CASE WHEN state IN ('leased', 'deleting') THEN 0 ELSE attempts END,
 		    state = 'pending',
 		    lease_token = NULL,
 		    lease_until = NULL,
 		    worker_id = NULL,
-		    last_error = CASE WHEN state = 'leased' THEN NULL ELSE last_error END,
+		    last_error = CASE WHEN state IN ('leased', 'deleting') THEN NULL ELSE last_error END,
 		    updated_at = CURRENT_TIMESTAMP
 		WHERE guild_id = $1
 		  AND channel_id = $2
-		  AND state IN ('pending', 'leased')
+		  AND state IN ('pending', 'leased', 'deleting')
 	`, guildID, channelID, interval.Microseconds(), configGeneration)
 	if err != nil {
 		return 0, fmt.Errorf("failed to requeue message expiries for channel: %w", err)
