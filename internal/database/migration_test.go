@@ -57,6 +57,7 @@ func TestMigratePeriodicToInactive(t *testing.T) {
 	assertMigrationApplied(t, db.DB(), 2)
 	assertMigrationApplied(t, db.DB(), 3)
 	assertMigrationApplied(t, db.DB(), 4)
+	assertMigrationApplied(t, db.DB(), 5)
 }
 
 func TestMigratePeriodicToInactiveNormalizesCaseAndWhitespace(t *testing.T) {
@@ -135,6 +136,174 @@ func TestMigrationsApplyCanonicalCleanupDefault(t *testing.T) {
 
 	assertMigrationApplied(t, db.DB(), 3)
 	assertMigrationApplied(t, db.DB(), 4)
+	assertMigrationApplied(t, db.DB(), 5)
+}
+
+func TestMessageExpiryMigrationCreatesSchema(t *testing.T) {
+	tc := newPostgresTestContainer(t)
+	db, err := New(tc.dsn)
+	if err != nil {
+		t.Fatalf("failed to open database wrapper: %v", err)
+	}
+	defer func() {
+		_ = db.Close()
+	}()
+
+	if err := db.Migrate(); err != nil {
+		t.Fatalf("Migrate returned error: %v", err)
+	}
+
+	rows, err := db.DB().Query(`
+		SELECT column_name
+		FROM information_schema.columns
+		WHERE table_schema = 'public' AND table_name = 'message_expiries'
+		ORDER BY ordinal_position
+	`)
+	if err != nil {
+		t.Fatalf("failed to query message_expiries columns: %v", err)
+	}
+	defer func() {
+		_ = rows.Close()
+	}()
+
+	var columns []string
+	for rows.Next() {
+		var column string
+		if err := rows.Scan(&column); err != nil {
+			t.Fatalf("failed to scan message_expiries column: %v", err)
+		}
+		columns = append(columns, column)
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatalf("failed while reading message_expiries columns: %v", err)
+	}
+
+	wantColumns := []string{
+		"id",
+		"guild_id",
+		"channel_id",
+		"message_id",
+		"source",
+		"created_at",
+		"expires_at",
+		"available_at",
+		"config_generation",
+		"attempts",
+		"state",
+		"lease_token",
+		"lease_until",
+		"worker_id",
+		"last_error",
+		"inserted_at",
+		"updated_at",
+	}
+
+	if len(columns) != len(wantColumns) {
+		t.Fatalf("expected %d message_expiries columns, got %d: %v", len(wantColumns), len(columns), columns)
+	}
+	for i, want := range wantColumns {
+		if columns[i] != want {
+			t.Fatalf("expected message_expiries column %d to be %q, got %q", i, want, columns[i])
+		}
+	}
+
+	assertMigrationApplied(t, db.DB(), 5)
+}
+
+func TestMessageExpiryIndexMigrationCreatesPlannedIndexes(t *testing.T) {
+	tc := newPostgresTestContainer(t)
+	db, err := New(tc.dsn)
+	if err != nil {
+		t.Fatalf("failed to open database wrapper: %v", err)
+	}
+	defer func() {
+		_ = db.Close()
+	}()
+
+	if err := db.Migrate(); err != nil {
+		t.Fatalf("Migrate returned error: %v", err)
+	}
+
+	indexDefs := map[string]string{}
+	rows, err := db.DB().Query(`
+		SELECT indexname, indexdef
+		FROM pg_indexes
+		WHERE schemaname = 'public' AND tablename = 'message_expiries'
+	`)
+	if err != nil {
+		t.Fatalf("failed to query message_expiries indexes: %v", err)
+	}
+	defer func() {
+		_ = rows.Close()
+	}()
+
+	for rows.Next() {
+		var name string
+		var def string
+		if err := rows.Scan(&name, &def); err != nil {
+			t.Fatalf("failed to scan message_expiries index: %v", err)
+		}
+		indexDefs[name] = def
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatalf("failed while reading message_expiries indexes: %v", err)
+	}
+
+	assertIndexDefinitionContains(t, indexDefs, "message_expiries_message_id_key", "UNIQUE")
+	assertIndexDefinitionContains(t, indexDefs, "message_expiries_message_id_key", "(message_id)")
+	assertIndexDefinitionContains(t, indexDefs, "idx_message_expiries_pending_available_expires_id", "(available_at, expires_at, id)")
+	assertIndexDefinitionContains(t, indexDefs, "idx_message_expiries_pending_available_expires_id", "WHERE (state = 'pending'::text)")
+	assertIndexDefinitionContains(t, indexDefs, "idx_message_expiries_leased_lease_until", "(lease_until)")
+	assertIndexDefinitionContains(t, indexDefs, "idx_message_expiries_leased_lease_until", "WHERE (state = 'leased'::text)")
+	assertIndexDefinitionContains(t, indexDefs, "idx_message_expiries_channel_expires_at", "(channel_id, expires_at)")
+}
+
+func TestMessageExpiryUniqueMessageID(t *testing.T) {
+	tc := newPostgresTestContainer(t)
+	db, err := New(tc.dsn)
+	if err != nil {
+		t.Fatalf("failed to open database wrapper: %v", err)
+	}
+	defer func() {
+		_ = db.Close()
+	}()
+
+	if err := db.Migrate(); err != nil {
+		t.Fatalf("Migrate returned error: %v", err)
+	}
+
+	createdAt := time.Date(2026, time.March, 28, 12, 0, 0, 0, time.UTC)
+	if _, err := db.DB().Exec(`
+		INSERT INTO message_expiries (
+			guild_id, channel_id, message_id, source, created_at, expires_at, available_at, config_generation
+		) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+	`, "guild-1", "channel-1", "message-1", "user_message", createdAt, createdAt.Add(5*time.Minute), createdAt.Add(5*time.Minute), 1); err != nil {
+		t.Fatalf("failed to insert first message expiry row: %v", err)
+	}
+
+	_, err = db.DB().Exec(`
+		INSERT INTO message_expiries (
+			guild_id, channel_id, message_id, source, created_at, expires_at, available_at, config_generation
+		) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+	`, "guild-1", "channel-2", "message-1", "bot_followup", createdAt, createdAt.Add(10*time.Minute), createdAt.Add(10*time.Minute), 2)
+	if err == nil {
+		t.Fatal("expected duplicate message_id insert to fail")
+	}
+	if !strings.Contains(err.Error(), "message_expiries_message_id_key") {
+		t.Fatalf("expected duplicate message_id error to reference unique constraint, got %v", err)
+	}
+}
+
+func assertIndexDefinitionContains(t *testing.T, indexDefs map[string]string, indexName string, want string) {
+	t.Helper()
+
+	indexDef, ok := indexDefs[indexName]
+	if !ok {
+		t.Fatalf("expected index %q to exist, found %v", indexName, indexDefs)
+	}
+	if !strings.Contains(indexDef, want) {
+		t.Fatalf("expected index %q definition to contain %q, got %q", indexName, want, indexDef)
+	}
 }
 
 type postgresTestContainer struct {
