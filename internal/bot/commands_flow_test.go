@@ -968,7 +968,7 @@ func TestTimerDisableInvalidatesPendingRows(t *testing.T) {
 			t.Fatalf("stopCleanupTask returned error: %v", err)
 		}
 		if invalidateCalls != 1 {
-			t.Fatalf("expected 1 pending-row invalidation on timer disable, got %d", invalidateCalls)
+			t.Fatalf("expected 1 queue invalidation on timer disable, got %d", invalidateCalls)
 		}
 	})
 
@@ -1021,7 +1021,7 @@ func TestTimerDisableInvalidatesPendingRows(t *testing.T) {
 			t.Fatalf("applyAutoCleanupConfig returned error: %v", err)
 		}
 		if invalidateCalls != 1 {
-			t.Fatalf("expected 1 pending-row invalidation on timer mode switch, got %d", invalidateCalls)
+			t.Fatalf("expected 1 queue invalidation on timer mode switch, got %d", invalidateCalls)
 		}
 		if recomputeCalls != 0 {
 			t.Fatalf("expected no timer recompute on mode switch, got %d", recomputeCalls)

@@ -728,8 +728,15 @@ func (d *Database) AuthorizeClaimedMessageExpiriesForDelete(claimed []*models.Me
 			SET state = 'deleting',
 			    lease_until = clock_timestamp() + ($%d * interval '1 microsecond'),
 			    updated_at = CURRENT_TIMESTAMP
-			FROM claimed
+			FROM claimed, channels
 			WHERE message_expiries.id = claimed.id
+			  AND channels.guild_id = message_expiries.guild_id
+			  AND channels.channel_id = message_expiries.channel_id
+			  AND channels.enabled = true
+			  AND LOWER(TRIM(channels.option)) = 'timer'
+			  AND channels.interval > 0
+			  AND message_expiries.expires_at = message_expiries.created_at + (channels.interval * interval '1 second')
+			  AND message_expiries.config_generation = channels.config_generation
 			  AND message_expiries.lease_token = claimed.lease_token
 			  AND message_expiries.state = 'leased'
 			RETURNING message_expiries.id, message_expiries.guild_id, message_expiries.channel_id, message_expiries.message_id, message_expiries.source, message_expiries.created_at, message_expiries.expires_at, message_expiries.available_at, message_expiries.config_generation, message_expiries.attempts, message_expiries.state, message_expiries.lease_token, message_expiries.lease_until, message_expiries.worker_id, message_expiries.last_error, message_expiries.inserted_at, message_expiries.updated_at
@@ -868,13 +875,11 @@ func (d *Database) MarkClaimedMessageExpiriesFailed(claimed []*models.MessageExp
 	return rowsAffected, nil
 }
 
-// InvalidatePendingMessageExpiriesForChannel removes pending expiry rows for a channel.
 func (d *Database) InvalidatePendingMessageExpiriesForChannel(guildID, channelID string) (int64, error) {
 	result, err := d.db.Exec(`
 		DELETE FROM message_expiries
 		WHERE guild_id = $1
 		  AND channel_id = $2
-		  AND state = 'pending'
 	`, guildID, channelID)
 	if err != nil {
 		return 0, fmt.Errorf("failed to invalidate pending message expiries for channel: %w", err)

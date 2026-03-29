@@ -303,11 +303,8 @@ func (b *Bot) loadPersistentData() error {
 		}
 
 		if normalizedMode == CleanupModeTimer {
-			if err := b.backfillMissingTimerMessageExpiries(ch); err != nil {
-				logger.Warn("Failed to backfill timer expiry queue for channel ID %s during startup: %v", ch.ChannelID, err)
-				b.launchTimerStartupRestore(ch.GuildID, ch.ChannelID, 0)
-			}
-			logger.Info("Channel loaded: ID=%s, mode: %s, interval: %s (handled by expiry worker)", ch.ChannelID, normalizedMode, formatIntervalForLog(ch.Interval))
+			b.launchTimerStartupRestore(ch.GuildID, ch.ChannelID, 0)
+			logger.Info("Channel loaded: ID=%s, mode: %s, interval: %s (scheduled expiry queue recovery)", ch.ChannelID, normalizedMode, formatIntervalForLog(ch.Interval))
 			continue
 		}
 
