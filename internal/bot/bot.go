@@ -56,6 +56,7 @@ type Bot struct {
 	recomputePendingMessageExpiriesForChannelFn      func(guildID, channelID string, interval time.Duration, configGeneration int64) (int64, error)
 	requeueMessageExpiriesForChannelFn               func(guildID, channelID string, interval time.Duration, configGeneration int64) (int64, error)
 	claimDueMessageExpiriesFn                        func(ctx context.Context, workerID string) ([]*models.MessageExpiry, error)
+	authorizeClaimedMessageExpiriesForDeleteFn       func(ctx context.Context, claimed []*models.MessageExpiry) ([]*models.MessageExpiry, error)
 	deleteClaimedMessageExpiriesFn                   func(ctx context.Context, claimed []*models.MessageExpiry) (int64, error)
 	releaseClaimedMessageExpiriesFn                  func(ctx context.Context, claimed []*models.MessageExpiry, retryDelay time.Duration, lastError string) (int64, error)
 	markClaimedMessageExpiriesFailedFn               func(ctx context.Context, claimed []*models.MessageExpiry, lastError string) (int64, error)

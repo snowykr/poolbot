@@ -210,19 +210,27 @@ func (b *Bot) deleteReadyClaimedMessageExpiryBatch(ctx context.Context, batch []
 		return nil
 	}
 
-	messageIDs := make([]string, 0, len(batch))
-	for _, expiry := range batch {
+	authorized, err := b.authorizeClaimedMessageExpiriesForDelete(ctx, batch)
+	if err != nil {
+		return err
+	}
+	if len(authorized) == 0 {
+		return nil
+	}
+
+	messageIDs := make([]string, 0, len(authorized))
+	for _, expiry := range authorized {
 		messageIDs = append(messageIDs, expiry.MessageID)
 	}
 
-	results := b.deleteChannelMessagesDetailed(batch[0].ChannelID, messageIDs)
+	results := b.deleteChannelMessagesDetailed(authorized[0].ChannelID, messageIDs)
 	deleteByMessageID := make(map[string]messageDeleteResult, len(results))
 	for _, result := range results {
 		deleteByMessageID[result.messageID] = result
 	}
 
 	var successful []*models.MessageExpiry
-	for _, expiry := range batch {
+	for _, expiry := range authorized {
 		result, ok := deleteByMessageID[expiry.MessageID]
 		if !ok {
 			result = messageDeleteResult{
@@ -503,6 +511,20 @@ func (b *Bot) deleteClaimedMessageExpiries(ctx context.Context, claimed []*model
 	}
 
 	return b.db.DeleteClaimedMessageExpiries(claimed)
+}
+
+func (b *Bot) authorizeClaimedMessageExpiriesForDelete(ctx context.Context, claimed []*models.MessageExpiry) ([]*models.MessageExpiry, error) {
+	if b.authorizeClaimedMessageExpiriesForDeleteFn != nil {
+		return b.authorizeClaimedMessageExpiriesForDeleteFn(ctx, claimed)
+	}
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	if b.db == nil {
+		return nil, fmt.Errorf("database is unavailable")
+	}
+
+	return b.db.AuthorizeClaimedMessageExpiriesForDelete(claimed)
 }
 
 func (b *Bot) releaseClaimedMessageExpiries(ctx context.Context, claimed []*models.MessageExpiry, retryDelay time.Duration, lastError string) (int64, error) {

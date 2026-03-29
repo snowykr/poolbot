@@ -12,8 +12,9 @@ import (
 )
 
 const (
-	messageExpiryClaimLimit    = 100
-	messageExpiryLeaseDuration = 2 * time.Minute
+	messageExpiryClaimLimit          = 100
+	messageExpiryLeaseDuration       = 2 * time.Minute
+	messageExpiryDeleteLeaseDuration = 10 * time.Minute
 )
 
 // GetChannelConfig returns the stored cleanup configuration for a channel.
@@ -719,6 +720,54 @@ func (d *Database) ClaimDueMessageExpiries(workerID string) ([]*models.MessageEx
 	return claimed, nil
 }
 
+// AuthorizeClaimedMessageExpiriesForDelete moves still-owned leased rows into deleting so Discord deletion can proceed safely.
+func (d *Database) AuthorizeClaimedMessageExpiriesForDelete(claimed []*models.MessageExpiry) ([]*models.MessageExpiry, error) {
+	query, args, err := buildMessageExpiryLeaseMatchCTE(claimed, `
+		, authorized AS (
+			UPDATE message_expiries AS message_expiries
+			SET state = 'deleting',
+			    lease_until = clock_timestamp() + ($%d * interval '1 microsecond'),
+			    updated_at = CURRENT_TIMESTAMP
+			FROM claimed
+			WHERE message_expiries.id = claimed.id
+			  AND message_expiries.lease_token = claimed.lease_token
+			  AND message_expiries.state = 'leased'
+			RETURNING message_expiries.id, message_expiries.guild_id, message_expiries.channel_id, message_expiries.message_id, message_expiries.source, message_expiries.created_at, message_expiries.expires_at, message_expiries.available_at, message_expiries.config_generation, message_expiries.attempts, message_expiries.state, message_expiries.lease_token, message_expiries.lease_until, message_expiries.worker_id, message_expiries.last_error, message_expiries.inserted_at, message_expiries.updated_at
+		)
+		SELECT id, guild_id, channel_id, message_id, source, created_at, expires_at, available_at, config_generation, attempts, state, lease_token, lease_until, worker_id, last_error, inserted_at, updated_at
+		FROM authorized
+		ORDER BY expires_at, id
+	`, messageExpiryDeleteLeaseDuration.Microseconds())
+	if err != nil {
+		return nil, fmt.Errorf("failed to authorize claimed message expiries for delete: %w", err)
+	}
+	if query == "" {
+		return nil, nil
+	}
+
+	rows, err := d.db.Query(query, args...)
+	if err != nil {
+		return nil, fmt.Errorf("failed to authorize claimed message expiries for delete: %w", err)
+	}
+	defer func() {
+		_ = rows.Close()
+	}()
+
+	authorized := make([]*models.MessageExpiry, 0, len(claimed))
+	for rows.Next() {
+		expiry := &models.MessageExpiry{}
+		if err := scanMessageExpiry(rows, expiry); err != nil {
+			return nil, fmt.Errorf("failed to scan authorized message expiry: %w", err)
+		}
+		authorized = append(authorized, expiry)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("failed to iterate authorized message expiries: %w", err)
+	}
+
+	return authorized, nil
+}
+
 // DeleteClaimedMessageExpiries permanently removes claimed expiry rows that were handled successfully.
 func (d *Database) DeleteClaimedMessageExpiries(claimed []*models.MessageExpiry) (int64, error) {
 	query, args, err := buildMessageExpiryLeaseMatchCTE(claimed, `
@@ -726,6 +775,7 @@ func (d *Database) DeleteClaimedMessageExpiries(claimed []*models.MessageExpiry)
 		USING claimed
 		WHERE message_expiries.id = claimed.id
 		  AND message_expiries.lease_token = claimed.lease_token
+		  AND message_expiries.state IN ('leased', 'deleting')
 	`)
 	if err != nil {
 		return 0, fmt.Errorf("failed to delete claimed message expiries: %w", err)
@@ -761,6 +811,7 @@ func (d *Database) ReleaseClaimedMessageExpiries(claimed []*models.MessageExpiry
 		FROM claimed
 		WHERE message_expiries.id = claimed.id
 		  AND message_expiries.lease_token = claimed.lease_token
+		  AND message_expiries.state IN ('leased', 'deleting')
 	`, retryDelay.Microseconds(), lastError)
 	if err != nil {
 		return 0, fmt.Errorf("failed to release claimed message expiries: %w", err)
@@ -795,6 +846,7 @@ func (d *Database) MarkClaimedMessageExpiriesFailed(claimed []*models.MessageExp
 		FROM claimed
 		WHERE message_expiries.id = claimed.id
 		  AND message_expiries.lease_token = claimed.lease_token
+		  AND message_expiries.state IN ('leased', 'deleting')
 	`, lastError)
 	if err != nil {
 		return 0, fmt.Errorf("failed to mark claimed message expiries failed: %w", err)
@@ -900,7 +952,7 @@ func (d *Database) ReapExpiredMessageExpiryLeases() (int64, error) {
 		    worker_id = NULL,
 		    available_at = clock_timestamp(),
 		    updated_at = CURRENT_TIMESTAMP
-		WHERE state = 'leased'
+		WHERE state IN ('leased', 'deleting')
 		  AND lease_until < clock_timestamp()
 	`)
 	if err != nil {

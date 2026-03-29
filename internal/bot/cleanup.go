@@ -1706,7 +1706,7 @@ func (b *Bot) deleteMessagesDetailed(channelID string, messageIDs []string) []me
 
 	if len(messageIDs) == 1 {
 		result := b.deleteSingleMessageDetailed(channelID, messageIDs[0])
-		if result.err != nil {
+		if result.outcome == messageDeleteOutcomeRetry || result.outcome == messageDeleteOutcomeFailed {
 			logger.Warn("Failed to delete message: %v", result.err)
 		}
 		return []messageDeleteResult{result}
@@ -1719,7 +1719,7 @@ func (b *Bot) deleteMessagesDetailed(channelID string, messageIDs []string) []me
 		results := make([]messageDeleteResult, 0, len(messageIDs))
 		for _, msgID := range messageIDs {
 			result := b.deleteSingleMessageDetailed(channelID, msgID)
-			if result.err != nil {
+			if result.outcome == messageDeleteOutcomeRetry || result.outcome == messageDeleteOutcomeFailed {
 				logger.Warn("Failed to delete message: %v", result.err)
 			}
 			results = append(results, result)

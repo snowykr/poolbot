@@ -4,11 +4,15 @@ import (
 	"context"
 	stdErrors "errors"
 	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/bwmarrin/discordgo"
+	"poolbot/internal/logger"
 	"poolbot/internal/models"
 )
 
@@ -74,6 +78,50 @@ func TestRunCutoffPurgeContinuesPastPostCutoffPage(t *testing.T) {
 		if deletedIDs[i] != msg.ID {
 			t.Fatalf("expected deleted ID %s at index %d, got %s", msg.ID, i, deletedIDs[i])
 		}
+	}
+}
+
+func TestDeleteMessagesDetailedDoesNotWarnForUnknownMessageOutcome(t *testing.T) {
+	tempDir := t.TempDir()
+	previousWD, err := os.Getwd()
+	if err != nil {
+		t.Fatalf("failed to get working directory: %v", err)
+	}
+	if err := os.Chdir(tempDir); err != nil {
+		t.Fatalf("failed to change working directory: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := os.Chdir(previousWD); err != nil {
+			t.Fatalf("failed to restore working directory: %v", err)
+		}
+		if err := logger.Close(); err != nil {
+			t.Fatalf("failed to close logger: %v", err)
+		}
+	})
+
+	logger.Init("debug")
+	b := newTestBot()
+	b.deleteSingleMessageFn = func(channelID, messageID string) error {
+		return terminalChannelLookupError(404, 10008, "Unknown Message")
+	}
+
+	results := b.deleteMessagesDetailed("channel-1", []string{"message-1"})
+	if len(results) != 1 {
+		t.Fatalf("expected 1 delete result, got %d", len(results))
+	}
+	if results[0].outcome != messageDeleteOutcomeUnknown {
+		t.Fatalf("expected unknown-message delete outcome, got %+v", results[0])
+	}
+
+	logBytes, err := os.ReadFile(filepath.Join(tempDir, "logs", "poolbot.log"))
+	if err != nil {
+		if os.IsNotExist(err) {
+			return
+		}
+		t.Fatalf("failed to read log file: %v", err)
+	}
+	if strings.Contains(string(logBytes), "Failed to delete message") {
+		t.Fatalf("expected semantically successful unknown-message delete not to log warn, got %q", string(logBytes))
 	}
 }
 

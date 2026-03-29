@@ -5886,5 +5886,8 @@ func newTestBot() *Bot {
 		requeueMessageExpiriesForChannelFn: func(string, string, time.Duration, int64) (int64, error) {
 			return 0, nil
 		},
+		authorizeClaimedMessageExpiriesForDeleteFn: func(ctx context.Context, claimed []*models.MessageExpiry) ([]*models.MessageExpiry, error) {
+			return claimed, nil
+		},
 	}
 }

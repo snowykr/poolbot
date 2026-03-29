@@ -12,6 +12,8 @@ const (
 	MessageExpiryStatePending = "pending"
 	// MessageExpiryStateLeased means the expiry is currently leased by a worker.
 	MessageExpiryStateLeased = "leased"
+	// MessageExpiryStateDeleting means the expiry has been authorized for delete and is awaiting finalization.
+	MessageExpiryStateDeleting = "deleting"
 	// MessageExpiryStateFailed means the expiry hit a permanent failure and stopped retrying.
 	MessageExpiryStateFailed = "failed"
 )

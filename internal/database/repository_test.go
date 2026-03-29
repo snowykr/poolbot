@@ -383,6 +383,25 @@ func TestReplaceTimerConfigAndRequeueMessageExpiriesUpdatesConfigAndRequeuesRows
 		WorkerID:         &workerID,
 		LastError:        &lastError,
 	})
+	deletingToken := "deleting-token"
+	deletingWorker := "worker-deleting"
+	deletingLeaseUntil := createdAt.Add(6 * time.Minute)
+	insertMessageExpiryRow(t, db.db, &models.MessageExpiry{
+		GuildID:          "guild-1",
+		ChannelID:        "channel-1",
+		MessageID:        "deleting-row",
+		Source:           models.MessageExpirySourceUserMessage,
+		CreatedAt:        createdAt.Add(2 * time.Minute),
+		ExpiresAt:        createdAt.Add(12 * time.Minute),
+		AvailableAt:      createdAt.Add(12 * time.Minute),
+		ConfigGeneration: 1,
+		Attempts:         4,
+		State:            models.MessageExpiryStateDeleting,
+		LeaseToken:       &deletingToken,
+		LeaseUntil:       &deletingLeaseUntil,
+		WorkerID:         &deletingWorker,
+		LastError:        &lastError,
+	})
 
 	config := &models.ChannelConfig{
 		GuildID:   "guild-1",
@@ -432,6 +451,20 @@ func TestReplaceTimerConfigAndRequeueMessageExpiriesUpdatesConfigAndRequeuesRows
 	}
 	if leased.Attempts != 0 || leased.LeaseToken != nil || leased.LeaseUntil != nil || leased.WorkerID != nil || leased.LastError != nil {
 		t.Fatalf("expected leased row to clear lease state on requeue, got %+v", leased)
+	}
+
+	deleting := queryMessageExpiryByMessageID(t, db.db, "deleting-row")
+	if deleting == nil {
+		t.Fatal("expected deleting row to remain queued")
+	}
+	if deleting.State != models.MessageExpiryStateDeleting || deleting.ConfigGeneration != 1 {
+		t.Fatalf("expected deleting row to remain unchanged by atomic requeue, got %+v", deleting)
+	}
+	if deleting.LeaseToken == nil || *deleting.LeaseToken != deletingToken || deleting.LeaseUntil == nil || !deleting.LeaseUntil.Equal(deletingLeaseUntil) || deleting.WorkerID == nil || *deleting.WorkerID != deletingWorker {
+		t.Fatalf("expected deleting row to preserve delete authorization ownership, got %+v", deleting)
+	}
+	if deleting.LastError == nil || *deleting.LastError != lastError || deleting.Attempts != 4 {
+		t.Fatalf("expected deleting row to preserve metadata, got %+v", deleting)
 	}
 }
 
@@ -1764,7 +1797,8 @@ func TestDeleteClaimedMessageExpiries(t *testing.T) {
 		seedDueMessageExpiry(t, db.db, "delete-success")
 
 		claimed := claimSingleMessageExpiry(t, db, "worker-delete")
-		affected, err := db.DeleteClaimedMessageExpiries([]*models.MessageExpiry{claimed})
+		authorized := authorizeSingleMessageExpiryForDelete(t, db, claimed)
+		affected, err := db.DeleteClaimedMessageExpiries([]*models.MessageExpiry{authorized})
 		if err != nil {
 			t.Fatalf("DeleteClaimedMessageExpiries returned error: %v", err)
 		}
@@ -1781,6 +1815,7 @@ func TestDeleteClaimedMessageExpiries(t *testing.T) {
 		seedDueMessageExpiry(t, db.db, "delete-mismatch")
 
 		claimed := claimSingleMessageExpiry(t, db, "worker-delete")
+		_ = authorizeSingleMessageExpiryForDelete(t, db, claimed)
 		staleToken := "stale-token"
 		staleClaim := *claimed
 		staleClaim.LeaseToken = &staleToken
@@ -1794,8 +1829,106 @@ func TestDeleteClaimedMessageExpiries(t *testing.T) {
 		}
 
 		stored := queryMessageExpiryByMessageID(t, db.db, "delete-mismatch")
-		if stored == nil || stored.State != models.MessageExpiryStateLeased {
-			t.Fatalf("expected row to remain leased after stale delete, got %+v", stored)
+		if stored == nil || stored.State != models.MessageExpiryStateDeleting {
+			t.Fatalf("expected row to remain deleting after stale delete, got %+v", stored)
+		}
+	})
+}
+
+func TestAuthorizeClaimedMessageExpiriesForDelete(t *testing.T) {
+	t.Run("marks matching leased rows deleting", func(t *testing.T) {
+		db := newTestDatabase(t)
+		seedDueMessageExpiry(t, db.db, "authorize-success")
+
+		claimed := claimSingleMessageExpiry(t, db, "worker-authorize")
+		authorized, err := db.AuthorizeClaimedMessageExpiriesForDelete([]*models.MessageExpiry{claimed})
+		if err != nil {
+			t.Fatalf("AuthorizeClaimedMessageExpiriesForDelete returned error: %v", err)
+		}
+		if len(authorized) != 1 || authorized[0].ID != claimed.ID {
+			t.Fatalf("expected matching claim to authorize, got %+v", authorized)
+		}
+		if authorized[0].State != models.MessageExpiryStateDeleting {
+			t.Fatalf("expected authorized row state deleting, got %+v", authorized[0])
+		}
+
+		stored := queryMessageExpiryByMessageID(t, db.db, "authorize-success")
+		if stored == nil || stored.State != models.MessageExpiryStateDeleting {
+			t.Fatalf("expected stored row to transition to deleting, got %+v", stored)
+		}
+		if stored.LeaseUntil == nil || stored.LeaseUntil.Before(time.Now().Add(9*time.Minute)) {
+			t.Fatalf("expected authorize to refresh deleting lease into the future, got %+v", stored)
+		}
+	})
+
+	t.Run("refreshes lease so reaper cannot reclaim an in-flight deleting row", func(t *testing.T) {
+		db := newTestDatabase(t)
+		seedDueMessageExpiry(t, db.db, "authorize-refresh")
+
+		claimed := claimSingleMessageExpiry(t, db, "worker-authorize")
+		if _, err := db.db.Exec(`
+			UPDATE message_expiries
+			SET lease_until = clock_timestamp() - interval '1 second'
+			WHERE id = $1
+		`, claimed.ID); err != nil {
+			t.Fatalf("failed to force near-expired lease: %v", err)
+		}
+
+		authorized, err := db.AuthorizeClaimedMessageExpiriesForDelete([]*models.MessageExpiry{claimed})
+		if err != nil {
+			t.Fatalf("AuthorizeClaimedMessageExpiriesForDelete returned error: %v", err)
+		}
+		if len(authorized) != 1 {
+			t.Fatalf("expected 1 authorized row, got %+v", authorized)
+		}
+		if authorized[0].LeaseUntil == nil || authorized[0].LeaseUntil.Before(time.Now().Add(9*time.Minute)) {
+			t.Fatalf("expected authorize to extend lease for in-flight delete, got %+v", authorized[0])
+		}
+
+		affected, err := db.ReapExpiredMessageExpiryLeases()
+		if err != nil {
+			t.Fatalf("ReapExpiredMessageExpiryLeases returned error: %v", err)
+		}
+		if affected != 0 {
+			t.Fatalf("expected refreshed deleting lease not to be reaped, got %d", affected)
+		}
+
+		stored := queryMessageExpiryByMessageID(t, db.db, "authorize-refresh")
+		if stored == nil || stored.State != models.MessageExpiryStateDeleting {
+			t.Fatalf("expected refreshed row to remain deleting after reap, got %+v", stored)
+		}
+	})
+
+	t.Run("returns only currently owned subset", func(t *testing.T) {
+		db := newTestDatabase(t)
+		seedDueMessageExpiry(t, db.db, "authorize-owned")
+		seedDueMessageExpiry(t, db.db, "authorize-stale")
+
+		claimed, err := db.ClaimDueMessageExpiries("worker-authorize")
+		if err != nil {
+			t.Fatalf("ClaimDueMessageExpiries returned error: %v", err)
+		}
+		if len(claimed) != 2 {
+			t.Fatalf("expected 2 claimed rows, got %d", len(claimed))
+		}
+
+		staleToken := "stale-token"
+		mixed := []*models.MessageExpiry{claimed[0], {ID: claimed[1].ID, LeaseToken: &staleToken}}
+		authorized, err := db.AuthorizeClaimedMessageExpiriesForDelete(mixed)
+		if err != nil {
+			t.Fatalf("AuthorizeClaimedMessageExpiriesForDelete returned error: %v", err)
+		}
+		if len(authorized) != 1 || authorized[0].ID != claimed[0].ID {
+			t.Fatalf("expected only owned subset to authorize, got %+v", authorized)
+		}
+
+		owned := queryMessageExpiryByMessageID(t, db.db, "authorize-owned")
+		if owned == nil || owned.State != models.MessageExpiryStateDeleting {
+			t.Fatalf("expected owned row to transition to deleting, got %+v", owned)
+		}
+		stale := queryMessageExpiryByMessageID(t, db.db, "authorize-stale")
+		if stale == nil || stale.State != models.MessageExpiryStateLeased {
+			t.Fatalf("expected stale row to remain leased, got %+v", stale)
 		}
 	})
 }
@@ -1831,6 +1964,37 @@ func TestReleaseClaimedMessageExpiries(t *testing.T) {
 		assertTimeBetween(t, stored.AvailableAt, before.Add(2*time.Second), time.Now().Add(3*time.Second))
 	})
 
+	t.Run("returns authorized deleting rows to pending with retry delay and error", func(t *testing.T) {
+		db := newTestDatabase(t)
+		seedDueMessageExpiry(t, db.db, "release-deleting")
+
+		claimed := claimSingleMessageExpiry(t, db, "worker-release")
+		authorized := authorizeSingleMessageExpiryForDelete(t, db, claimed)
+		before := time.Now()
+		affected, err := db.ReleaseClaimedMessageExpiries([]*models.MessageExpiry{authorized}, 3*time.Second, "temporary delete failure")
+		if err != nil {
+			t.Fatalf("ReleaseClaimedMessageExpiries returned error: %v", err)
+		}
+		if affected != 1 {
+			t.Fatalf("expected 1 released deleting row, got %d", affected)
+		}
+
+		stored := queryMessageExpiryByMessageID(t, db.db, "release-deleting")
+		if stored == nil {
+			t.Fatal("expected released deleting row to remain in queue")
+		}
+		if stored.State != models.MessageExpiryStatePending {
+			t.Fatalf("expected released deleting row to be pending, got %+v", stored)
+		}
+		if stored.LeaseToken != nil || stored.LeaseUntil != nil || stored.WorkerID != nil {
+			t.Fatalf("expected deleting release to clear lease fields, got %+v", stored)
+		}
+		if stored.LastError == nil || *stored.LastError != "temporary delete failure" {
+			t.Fatalf("expected deleting release to store last error, got %+v", stored)
+		}
+		assertTimeBetween(t, stored.AvailableAt, before.Add(3*time.Second), time.Now().Add(4*time.Second))
+	})
+
 	t.Run("lease token mismatch affects zero rows", func(t *testing.T) {
 		db := newTestDatabase(t)
 		seedDueMessageExpiry(t, db.db, "release-mismatch")
@@ -1856,31 +2020,62 @@ func TestReleaseClaimedMessageExpiries(t *testing.T) {
 }
 
 func TestMarkClaimedMessageExpiriesFailed(t *testing.T) {
-	db := newTestDatabase(t)
-	seedDueMessageExpiry(t, db.db, "failed-claim")
+	t.Run("marks leased rows failed", func(t *testing.T) {
+		db := newTestDatabase(t)
+		seedDueMessageExpiry(t, db.db, "failed-claim")
 
-	claimed := claimSingleMessageExpiry(t, db, "worker-fail")
-	affected, err := db.MarkClaimedMessageExpiriesFailed([]*models.MessageExpiry{claimed}, "missing permissions")
-	if err != nil {
-		t.Fatalf("MarkClaimedMessageExpiriesFailed returned error: %v", err)
-	}
-	if affected != 1 {
-		t.Fatalf("expected 1 failed row, got %d", affected)
-	}
+		claimed := claimSingleMessageExpiry(t, db, "worker-fail")
+		affected, err := db.MarkClaimedMessageExpiriesFailed([]*models.MessageExpiry{claimed}, "missing permissions")
+		if err != nil {
+			t.Fatalf("MarkClaimedMessageExpiriesFailed returned error: %v", err)
+		}
+		if affected != 1 {
+			t.Fatalf("expected 1 failed row, got %d", affected)
+		}
 
-	stored := queryMessageExpiryByMessageID(t, db.db, "failed-claim")
-	if stored == nil {
-		t.Fatal("expected failed row to remain stored")
-	}
-	if stored.State != models.MessageExpiryStateFailed {
-		t.Fatalf("expected state=failed, got %+v", stored)
-	}
-	if stored.LeaseToken != nil || stored.LeaseUntil != nil || stored.WorkerID != nil {
-		t.Fatalf("expected fail path to clear lease fields, got %+v", stored)
-	}
-	if stored.LastError == nil || *stored.LastError != "missing permissions" {
-		t.Fatalf("expected fail path to retain last error, got %+v", stored)
-	}
+		stored := queryMessageExpiryByMessageID(t, db.db, "failed-claim")
+		if stored == nil {
+			t.Fatal("expected failed row to remain stored")
+		}
+		if stored.State != models.MessageExpiryStateFailed {
+			t.Fatalf("expected state=failed, got %+v", stored)
+		}
+		if stored.LeaseToken != nil || stored.LeaseUntil != nil || stored.WorkerID != nil {
+			t.Fatalf("expected fail path to clear lease fields, got %+v", stored)
+		}
+		if stored.LastError == nil || *stored.LastError != "missing permissions" {
+			t.Fatalf("expected fail path to retain last error, got %+v", stored)
+		}
+	})
+
+	t.Run("marks authorized deleting rows failed", func(t *testing.T) {
+		db := newTestDatabase(t)
+		seedDueMessageExpiry(t, db.db, "failed-deleting")
+
+		claimed := claimSingleMessageExpiry(t, db, "worker-fail")
+		authorized := authorizeSingleMessageExpiryForDelete(t, db, claimed)
+		affected, err := db.MarkClaimedMessageExpiriesFailed([]*models.MessageExpiry{authorized}, "discord delete permanently failed")
+		if err != nil {
+			t.Fatalf("MarkClaimedMessageExpiriesFailed returned error: %v", err)
+		}
+		if affected != 1 {
+			t.Fatalf("expected 1 failed deleting row, got %d", affected)
+		}
+
+		stored := queryMessageExpiryByMessageID(t, db.db, "failed-deleting")
+		if stored == nil {
+			t.Fatal("expected failed deleting row to remain stored")
+		}
+		if stored.State != models.MessageExpiryStateFailed {
+			t.Fatalf("expected deleting row state=failed, got %+v", stored)
+		}
+		if stored.LeaseToken != nil || stored.LeaseUntil != nil || stored.WorkerID != nil {
+			t.Fatalf("expected deleting fail path to clear lease fields, got %+v", stored)
+		}
+		if stored.LastError == nil || *stored.LastError != "discord delete permanently failed" {
+			t.Fatalf("expected deleting fail path to retain last error, got %+v", stored)
+		}
+	})
 }
 
 func TestInvalidatePendingMessageExpiriesForChannel(t *testing.T) {
@@ -2088,6 +2283,24 @@ func TestRequeueMessageExpiriesForChannel(t *testing.T) {
 		LeaseUntil:       &leaseUntil,
 		WorkerID:         &workerID,
 	})
+	deletingToken := "lease-deleting"
+	deletingWorker := "worker-deleting"
+	deletingLeaseUntil := time.Now().Add(15 * time.Second)
+	deletingID := insertMessageExpiryRow(t, db.db, &models.MessageExpiry{
+		GuildID:          "guild-1",
+		ChannelID:        "channel-1",
+		MessageID:        "requeue-deleting",
+		Source:           models.MessageExpirySourceUserMessage,
+		CreatedAt:        createdB.Add(30 * time.Second),
+		ExpiresAt:        createdB.Add(11 * time.Minute),
+		AvailableAt:      createdB.Add(11 * time.Minute),
+		ConfigGeneration: 1,
+		Attempts:         3,
+		State:            models.MessageExpiryStateDeleting,
+		LeaseToken:       &deletingToken,
+		LeaseUntil:       &deletingLeaseUntil,
+		WorkerID:         &deletingWorker,
+	})
 	insertMessageExpiryRow(t, db.db, &models.MessageExpiry{
 		GuildID:          "guild-1",
 		ChannelID:        "channel-2",
@@ -2136,6 +2349,17 @@ func TestRequeueMessageExpiriesForChannel(t *testing.T) {
 		t.Fatalf("expected requeued leased row attempts to reset, got %+v", leased)
 	}
 
+	deleting := queryMessageExpiryByMessageID(t, db.db, "requeue-deleting")
+	if deleting == nil {
+		t.Fatal("expected deleting row to exist")
+	}
+	if deleting.State != models.MessageExpiryStateDeleting || deleting.ConfigGeneration != 1 {
+		t.Fatalf("expected deleting row to remain untouched by requeue, got %+v", deleting)
+	}
+	if deleting.LeaseToken == nil || *deleting.LeaseToken != deletingToken || deleting.WorkerID == nil || *deleting.WorkerID != deletingWorker {
+		t.Fatalf("expected deleting row to preserve ownership across requeue, got %+v", deleting)
+	}
+
 	deleted, err := db.DeleteClaimedMessageExpiries([]*models.MessageExpiry{{ID: claimedID, LeaseToken: &leaseToken}})
 	if err != nil {
 		t.Fatalf("DeleteClaimedMessageExpiries returned error: %v", err)
@@ -2145,6 +2369,17 @@ func TestRequeueMessageExpiriesForChannel(t *testing.T) {
 	}
 	if row := queryMessageExpiryByMessageID(t, db.db, "requeue-leased"); row == nil || row.State != models.MessageExpiryStatePending {
 		t.Fatalf("expected requeued leased row to remain pending after stale delete attempt, got %+v", row)
+	}
+
+	deleted, err = db.DeleteClaimedMessageExpiries([]*models.MessageExpiry{{ID: deletingID, LeaseToken: &deletingToken}})
+	if err != nil {
+		t.Fatalf("DeleteClaimedMessageExpiries returned error: %v", err)
+	}
+	if deleted != 1 {
+		t.Fatalf("expected authorized deleting row delete to survive requeue, got %d", deleted)
+	}
+	if row := queryMessageExpiryByMessageID(t, db.db, "requeue-deleting"); row != nil {
+		t.Fatalf("expected deleting row to be removable after requeue, got %+v", row)
 	}
 
 	other := queryMessageExpiryByMessageID(t, db.db, "requeue-other-channel")
@@ -2192,14 +2427,32 @@ func TestReapExpiredMessageExpiryLeases(t *testing.T) {
 		LeaseUntil:       &activeLeaseUntil,
 		WorkerID:         &activeWorker,
 	})
+	expiredDeletingToken := "expired-deleting"
+	expiredDeletingWorker := "worker-expired-deleting"
+	expiredDeletingLeaseUntil := time.Now().Add(-3 * time.Second)
+	insertMessageExpiryRow(t, db.db, &models.MessageExpiry{
+		GuildID:          "guild-1",
+		ChannelID:        "channel-1",
+		MessageID:        "reap-expired-deleting",
+		Source:           models.MessageExpirySourceUserMessage,
+		CreatedAt:        now,
+		ExpiresAt:        now,
+		AvailableAt:      now,
+		ConfigGeneration: 1,
+		Attempts:         2,
+		State:            models.MessageExpiryStateDeleting,
+		LeaseToken:       &expiredDeletingToken,
+		LeaseUntil:       &expiredDeletingLeaseUntil,
+		WorkerID:         &expiredDeletingWorker,
+	})
 
 	before := time.Now()
 	affected, err := db.ReapExpiredMessageExpiryLeases()
 	if err != nil {
 		t.Fatalf("ReapExpiredMessageExpiryLeases returned error: %v", err)
 	}
-	if affected != 1 {
-		t.Fatalf("expected 1 reaped row, got %d", affected)
+	if affected != 2 {
+		t.Fatalf("expected 2 reaped rows, got %d", affected)
 	}
 
 	expired := queryMessageExpiryByMessageID(t, db.db, "reap-expired")
@@ -2213,6 +2466,17 @@ func TestReapExpiredMessageExpiryLeases(t *testing.T) {
 		t.Fatalf("expected reaper to clear lease fields, got %+v", expired)
 	}
 	assertTimeBetween(t, expired.AvailableAt, before.Add(-time.Second), time.Now().Add(time.Second))
+
+	expiredDeleting := queryMessageExpiryByMessageID(t, db.db, "reap-expired-deleting")
+	if expiredDeleting == nil {
+		t.Fatal("expected expired deleting row to remain in queue")
+	}
+	if expiredDeleting.State != models.MessageExpiryStatePending {
+		t.Fatalf("expected expired deleting row to return to pending, got %+v", expiredDeleting)
+	}
+	if expiredDeleting.LeaseToken != nil || expiredDeleting.LeaseUntil != nil || expiredDeleting.WorkerID != nil {
+		t.Fatalf("expected expired deleting row to clear lease fields, got %+v", expiredDeleting)
+	}
 
 	active := queryMessageExpiryByMessageID(t, db.db, "reap-active")
 	if active == nil || active.State != models.MessageExpiryStateLeased {
@@ -2240,6 +2504,20 @@ func claimSingleMessageExpiry(t *testing.T, db *Database, workerID string) *mode
 	}
 
 	return claimed[0]
+}
+
+func authorizeSingleMessageExpiryForDelete(t *testing.T, db *Database, claimed *models.MessageExpiry) *models.MessageExpiry {
+	t.Helper()
+
+	authorized, err := db.AuthorizeClaimedMessageExpiriesForDelete([]*models.MessageExpiry{claimed})
+	if err != nil {
+		t.Fatalf("AuthorizeClaimedMessageExpiriesForDelete returned error: %v", err)
+	}
+	if len(authorized) != 1 {
+		t.Fatalf("expected one authorized row, got %d", len(authorized))
+	}
+
+	return authorized[0]
 }
 
 func seedDueMessageExpiry(t *testing.T, db *sql.DB, messageID string) int64 {

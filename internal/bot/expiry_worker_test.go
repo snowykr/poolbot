@@ -616,6 +616,84 @@ func TestExpiryWorkerRetriesTemporaryPermissionDeleteFailures(t *testing.T) {
 	}
 }
 
+func TestExpiryWorkerSkipsDiscordDeleteWhenClaimLosesAuthorizationBeforeDelete(t *testing.T) {
+	now := normalizeTimestamp(time.Date(2026, time.March, 28, 12, 55, 0, 0, time.UTC))
+	b := newTestBot()
+	b.cleanupNowFn = func() time.Time { return now }
+	leaseToken := "lease-a"
+	claimed := []*models.MessageExpiry{{ID: 1, ChannelID: "channel-1", MessageID: "101", ExpiresAt: now.Add(-time.Second), Attempts: 1, LeaseToken: &leaseToken}}
+
+	deleteCalls := 0
+	b.deleteChannelMessagesDetailedFn = func(channelID string, messageIDs []string) []messageDeleteResult {
+		deleteCalls++
+		return []messageDeleteResult{{messageID: "101", outcome: messageDeleteOutcomeDeleted}}
+	}
+	b.authorizeClaimedMessageExpiriesForDeleteFn = func(context.Context, []*models.MessageExpiry) ([]*models.MessageExpiry, error) {
+		return nil, nil
+	}
+	b.deleteClaimedMessageExpiriesFn = func(context.Context, []*models.MessageExpiry) (int64, error) {
+		t.Fatal("authorization miss should skip final delete")
+		return 0, nil
+	}
+	b.releaseClaimedMessageExpiriesFn = func(context.Context, []*models.MessageExpiry, time.Duration, string) (int64, error) {
+		t.Fatal("authorization miss should not release rows")
+		return 0, nil
+	}
+	b.markClaimedMessageExpiriesFailedFn = func(context.Context, []*models.MessageExpiry, string) (int64, error) {
+		t.Fatal("authorization miss should not fail rows")
+		return 0, nil
+	}
+
+	if err := b.processClaimedMessageExpiries(context.Background(), claimed); err != nil {
+		t.Fatalf("processClaimedMessageExpiries returned error: %v", err)
+	}
+	if deleteCalls != 0 {
+		t.Fatalf("expected authorization miss to skip Discord delete, got %d delete calls", deleteCalls)
+	}
+}
+
+func TestExpiryWorkerDeletesOnlyAuthorizedSubsetOfMixedBatch(t *testing.T) {
+	now := normalizeTimestamp(time.Date(2026, time.March, 28, 12, 56, 0, 0, time.UTC))
+	b := newTestBot()
+	b.cleanupNowFn = func() time.Time { return now }
+	leaseToken := "lease-a"
+	claimed := []*models.MessageExpiry{
+		{ID: 1, ChannelID: "channel-1", MessageID: "101", ExpiresAt: now.Add(-2 * time.Second), Attempts: 1, LeaseToken: &leaseToken},
+		{ID: 2, ChannelID: "channel-1", MessageID: "102", ExpiresAt: now.Add(-time.Second), Attempts: 1, LeaseToken: &leaseToken},
+	}
+	authorized := []*models.MessageExpiry{claimed[1]}
+
+	var deletedIDs []string
+	b.deleteChannelMessagesDetailedFn = func(channelID string, messageIDs []string) []messageDeleteResult {
+		deletedIDs = append([]string(nil), messageIDs...)
+		return []messageDeleteResult{{messageID: "102", outcome: messageDeleteOutcomeDeleted}}
+	}
+	b.authorizeClaimedMessageExpiriesForDeleteFn = func(context.Context, []*models.MessageExpiry) ([]*models.MessageExpiry, error) {
+		return authorized, nil
+	}
+	b.deleteClaimedMessageExpiriesFn = func(ctx context.Context, finalized []*models.MessageExpiry) (int64, error) {
+		if len(finalized) != 1 || finalized[0].ID != 2 {
+			t.Fatalf("expected only authorized row to finalize, got %+v", finalized)
+		}
+		return 1, nil
+	}
+	b.releaseClaimedMessageExpiriesFn = func(context.Context, []*models.MessageExpiry, time.Duration, string) (int64, error) {
+		t.Fatal("mixed authorization should not release rows")
+		return 0, nil
+	}
+	b.markClaimedMessageExpiriesFailedFn = func(context.Context, []*models.MessageExpiry, string) (int64, error) {
+		t.Fatal("mixed authorization should not fail rows")
+		return 0, nil
+	}
+
+	if err := b.processClaimedMessageExpiries(context.Background(), claimed); err != nil {
+		t.Fatalf("processClaimedMessageExpiries returned error: %v", err)
+	}
+	if len(deletedIDs) != 1 || deletedIDs[0] != "102" {
+		t.Fatalf("expected only authorized subset to be sent to Discord delete, got %v", deletedIDs)
+	}
+}
+
 func TestExpiryWorkerSkipsStaleGeneration(t *testing.T) {
 	now := normalizeTimestamp(time.Date(2026, time.March, 28, 13, 0, 0, 0, time.UTC))
 	b := newTestBot()

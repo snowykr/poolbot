@@ -58,6 +58,8 @@ func TestMigratePeriodicToInactive(t *testing.T) {
 	assertMigrationApplied(t, db.DB(), 3)
 	assertMigrationApplied(t, db.DB(), 4)
 	assertMigrationApplied(t, db.DB(), 5)
+	assertMigrationApplied(t, db.DB(), 6)
+	assertMigrationApplied(t, db.DB(), 7)
 }
 
 func TestMigratePeriodicToInactiveNormalizesCaseAndWhitespace(t *testing.T) {
@@ -137,6 +139,8 @@ func TestMigrationsApplyCanonicalCleanupDefault(t *testing.T) {
 	assertMigrationApplied(t, db.DB(), 3)
 	assertMigrationApplied(t, db.DB(), 4)
 	assertMigrationApplied(t, db.DB(), 5)
+	assertMigrationApplied(t, db.DB(), 6)
+	assertMigrationApplied(t, db.DB(), 7)
 }
 
 func TestMigrateAddsAndBackfillsChannelConfigGeneration(t *testing.T) {
@@ -207,6 +211,7 @@ func TestMigrateAddsAndBackfillsChannelConfigGeneration(t *testing.T) {
 	assertMigrationApplied(t, db.DB(), 4)
 	assertMigrationApplied(t, db.DB(), 5)
 	assertMigrationApplied(t, db.DB(), 6)
+	assertMigrationApplied(t, db.DB(), 7)
 }
 
 func TestMessageExpiryMigrationCreatesSchema(t *testing.T) {
@@ -278,6 +283,8 @@ func TestMessageExpiryMigrationCreatesSchema(t *testing.T) {
 	}
 
 	assertMigrationApplied(t, db.DB(), 5)
+	assertMigrationApplied(t, db.DB(), 6)
+	assertMigrationApplied(t, db.DB(), 7)
 }
 
 func TestMessageExpiryIndexMigrationCreatesPlannedIndexes(t *testing.T) {
@@ -325,9 +332,37 @@ func TestMessageExpiryIndexMigrationCreatesPlannedIndexes(t *testing.T) {
 	assertIndexDefinitionContains(t, indexDefs, "idx_message_expiries_pending_available_expires_id", "WHERE (state = 'pending'::text)")
 	assertIndexDefinitionContains(t, indexDefs, "idx_message_expiries_pending_due_at_id", "GREATEST(available_at, expires_at)")
 	assertIndexDefinitionContains(t, indexDefs, "idx_message_expiries_pending_due_at_id", "WHERE (state = 'pending'::text)")
-	assertIndexDefinitionContains(t, indexDefs, "idx_message_expiries_leased_lease_until", "(lease_until)")
-	assertIndexDefinitionContains(t, indexDefs, "idx_message_expiries_leased_lease_until", "WHERE (state = 'leased'::text)")
+	assertIndexDefinitionContains(t, indexDefs, "idx_message_expiries_active_lease_until", "(lease_until)")
+	assertIndexDefinitionContains(t, indexDefs, "idx_message_expiries_active_lease_until", "WHERE (state = ANY (ARRAY['leased'::text, 'deleting'::text]))")
 	assertIndexDefinitionContains(t, indexDefs, "idx_message_expiries_channel_expires_at", "(channel_id, expires_at)")
+	assertMigrationApplied(t, db.DB(), 7)
+}
+
+func TestMessageExpiryDeletingStateMigrationAllowsAuthorizedDeleteState(t *testing.T) {
+	tc := newPostgresTestContainer(t)
+	db, err := New(tc.dsn)
+	if err != nil {
+		t.Fatalf("failed to open database wrapper: %v", err)
+	}
+	defer func() {
+		_ = db.Close()
+	}()
+
+	if err := db.Migrate(); err != nil {
+		t.Fatalf("Migrate returned error: %v", err)
+	}
+
+	createdAt := time.Date(2026, time.March, 28, 12, 0, 0, 0, time.UTC)
+	leaseUntil := createdAt.Add(2 * time.Minute)
+	if _, err := db.DB().Exec(`
+		INSERT INTO message_expiries (
+			guild_id, channel_id, message_id, source, created_at, expires_at, available_at, config_generation, state, lease_token, lease_until, worker_id
+		) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+	`, "guild-1", "channel-1", "message-deleting", "user_message", createdAt, createdAt.Add(time.Minute), createdAt.Add(time.Minute), 1, "deleting", "lease-token", leaseUntil, "worker-1"); err != nil {
+		t.Fatalf("expected deleting state insert to succeed after migration, got %v", err)
+	}
+
+	assertMigrationApplied(t, db.DB(), 7)
 }
 
 func TestMessageExpiryUniqueMessageID(t *testing.T) {
