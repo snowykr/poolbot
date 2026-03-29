@@ -875,6 +875,7 @@ func (d *Database) MarkClaimedMessageExpiriesFailed(claimed []*models.MessageExp
 	return rowsAffected, nil
 }
 
+// InvalidatePendingMessageExpiriesForChannel removes a channel's expiry rows during timer queue teardown.
 func (d *Database) InvalidatePendingMessageExpiriesForChannel(guildID, channelID string) (int64, error) {
 	result, err := d.db.Exec(`
 		DELETE FROM message_expiries
