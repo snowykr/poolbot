@@ -415,10 +415,6 @@ func (b *Bot) runPersistentDataRecovery(ctx context.Context) {
 }
 
 func (b *Bot) onMessageCreate(s *discordgo.Session, m *discordgo.MessageCreate) {
-	if m.Author.Bot {
-		return
-	}
-
 	guildID := m.GuildID
 	if guildID == "" {
 		channel, err := b.getChannel(m.ChannelID)
@@ -436,6 +432,7 @@ func (b *Bot) onMessageCreate(s *discordgo.Session, m *discordgo.MessageCreate) 
 	}
 
 	if config != nil && config.Enabled {
+		isBotAuthor := m.Author.Bot
 		normalizedMode, err := normalizePersistedCleanupConfig(config.Option, config.Interval)
 		if err != nil {
 			logger.Warn("Skipping message activity handling for channel ID %s: %v", m.ChannelID, err)
@@ -444,6 +441,9 @@ func (b *Bot) onMessageCreate(s *discordgo.Session, m *discordgo.MessageCreate) 
 
 		switch normalizedMode {
 		case CleanupModeInactive:
+			if isBotAuthor {
+				return
+			}
 			logger.Debug("Message received in inactive cleanup channel %s, resetting timer", m.ChannelID)
 			now := normalizeTimestamp(time.Now())
 			if err := b.refreshInactiveLastActivity(guildID, m.ChannelID, &now); err != nil {

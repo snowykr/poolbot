@@ -1909,18 +1909,79 @@ func TestOnMessageCreateSkipsInactive(t *testing.T) {
 	}})
 }
 
-func TestOnMessageCreateSkipsBot(t *testing.T) {
+func TestOnMessageCreateEnqueueTimerExpiryForBotAuthor(t *testing.T) {
+	messageTime := time.Date(2026, time.March, 15, 12, 34, 56, 123000000, time.UTC)
+	messageID := snowflakeID(messageTime)
+	configGeneration := int64(13)
+	inserts := 0
+
 	b := newTestBot()
-	b.getChannelConfigFn = func(string, string) (*models.Channel, error) {
-		t.Fatal("bot-authored messages should return before config lookup")
-		return nil, nil
+	b.getChannelConfigFn = func(guildID, channelID string) (*models.Channel, error) {
+		return &models.Channel{
+			GuildID:          guildID,
+			ChannelID:        channelID,
+			Enabled:          true,
+			Option:           CleanupModeTimer,
+			Interval:         300,
+			ConfigGeneration: configGeneration,
+		}, nil
 	}
-	b.upsertMessageExpiryFn = func(*models.MessageExpiry) error {
-		t.Fatal("bot-authored messages should not enqueue timer expiry rows")
-		return nil
+	b.insertMissingMessageExpiryIfTimerConfigMatchesFn = func(expiry *models.MessageExpiry, expectedInterval int, expectedConfigGeneration int64) (bool, error) {
+		inserts++
+		if expiry == nil {
+			t.Fatal("expected message expiry payload")
+		}
+		if expiry.GuildID != "guild-1" || expiry.ChannelID != "channel-1" || expiry.MessageID != messageID {
+			t.Fatalf("unexpected expiry identity: %+v", expiry)
+		}
+		if expiry.Source != models.MessageExpirySourceUserMessage {
+			t.Fatalf("expected gateway message source, got %+v", expiry)
+		}
+		if expectedInterval != 300 || expectedConfigGeneration != configGeneration {
+			t.Fatalf("unexpected guarded insert snapshot interval=%d generation=%d", expectedInterval, expectedConfigGeneration)
+		}
+		expectedCreatedAt := normalizeTimestamp(messageTime)
+		if !expiry.CreatedAt.Equal(expectedCreatedAt) {
+			t.Fatalf("expected created_at %v, got %+v", expectedCreatedAt, expiry)
+		}
+		return true, nil
 	}
 	b.refreshInactiveLastActivityFn = func(string, string, *time.Time) error {
-		t.Fatal("bot-authored messages should not update last activity")
+		t.Fatal("timer mode should not update last activity for bot-authored messages")
+		return nil
+	}
+
+	b.onMessageCreate(nil, &discordgo.MessageCreate{Message: &discordgo.Message{
+		GuildID:   "guild-1",
+		ChannelID: "channel-1",
+		ID:        messageID,
+		Author:    &discordgo.User{ID: "bot-1", Bot: true},
+	}})
+
+	if inserts != 1 {
+		t.Fatalf("expected exactly one guarded expiry insert for bot-authored timer message, got %d", inserts)
+	}
+}
+
+func TestOnMessageCreateSkipsBotInactiveActivity(t *testing.T) {
+	b := newTestBot()
+	lookups := 0
+	b.getChannelConfigFn = func(guildID, channelID string) (*models.Channel, error) {
+		lookups++
+		return &models.Channel{
+			GuildID:   guildID,
+			ChannelID: channelID,
+			Enabled:   true,
+			Option:    CleanupModeInactive,
+			Interval:  300,
+		}, nil
+	}
+	b.insertMissingMessageExpiryIfTimerConfigMatchesFn = func(*models.MessageExpiry, int, int64) (bool, error) {
+		t.Fatal("inactive bot-authored messages should not enqueue timer expiry rows")
+		return false, nil
+	}
+	b.refreshInactiveLastActivityFn = func(string, string, *time.Time) error {
+		t.Fatal("bot-authored inactive messages should not update last activity")
 		return nil
 	}
 
@@ -1930,6 +1991,10 @@ func TestOnMessageCreateSkipsBot(t *testing.T) {
 		ID:        snowflakeID(time.Date(2026, time.March, 15, 12, 34, 56, 0, time.UTC)),
 		Author:    &discordgo.User{ID: "bot-1", Bot: true},
 	}})
+
+	if lookups != 1 {
+		t.Fatalf("expected one config lookup to classify bot-authored message mode, got %d", lookups)
+	}
 }
 
 func TestCreateFollowupMessageEnqueueTimerExpiry(t *testing.T) {
