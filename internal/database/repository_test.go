@@ -1414,6 +1414,9 @@ func TestClaimDueMessageExpiries(t *testing.T) {
 			if expiry.LeaseUntil == nil || !expiry.LeaseUntil.After(time.Now()) {
 				t.Fatalf("expected lease_until in the future, got %+v", expiry)
 			}
+			if !expiry.LeaseUntil.After(time.Now().Add(time.Minute)) {
+				t.Fatalf("expected lease_until to provide at least one minute of headroom, got %+v", expiry)
+			}
 		}
 		if claimed[0].LeaseToken == nil || claimed[1].LeaseToken == nil || *claimed[0].LeaseToken != *claimed[1].LeaseToken {
 			t.Fatalf("expected claim batch to share one lease token, got %+v and %+v", claimed[0].LeaseToken, claimed[1].LeaseToken)
@@ -1495,10 +1498,10 @@ func TestClaimDueMessageExpiries(t *testing.T) {
 		}
 	})
 
-	t.Run("limits each claim call to five hundred rows", func(t *testing.T) {
+	t.Run("limits each claim call to one hundred rows", func(t *testing.T) {
 		db := newTestDatabase(t)
 		now := time.Now().Add(-2 * time.Minute)
-		for i := range 501 {
+		for i := range 101 {
 			insertMessageExpiryRow(t, db.db, &models.MessageExpiry{
 				GuildID:          "guild-1",
 				ChannelID:        "channel-1",
@@ -1516,8 +1519,8 @@ func TestClaimDueMessageExpiries(t *testing.T) {
 		if err != nil {
 			t.Fatalf("ClaimDueMessageExpiries returned error: %v", err)
 		}
-		if len(claimed) != 500 {
-			t.Fatalf("expected first claim to return 500 rows, got %d", len(claimed))
+		if len(claimed) != 100 {
+			t.Fatalf("expected first claim to return 100 rows, got %d", len(claimed))
 		}
 
 		remainder, err := db.ClaimDueMessageExpiries("worker-b")

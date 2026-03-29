@@ -11,6 +11,11 @@ import (
 	"poolbot/internal/models"
 )
 
+const (
+	messageExpiryClaimLimit    = 100
+	messageExpiryLeaseDuration = 2 * time.Minute
+)
+
 // GetChannelConfig returns the stored cleanup configuration for a channel.
 func (d *Database) GetChannelConfig(guildID, channelID string) (*models.Channel, error) {
 	query := `
@@ -583,14 +588,14 @@ func (d *Database) ClaimDueMessageExpiries(workerID string) ([]*models.MessageEx
 			  AND available_at <= clock_timestamp()
 			  AND expires_at <= clock_timestamp()
 			ORDER BY expires_at, id
-			LIMIT 500
+			LIMIT $3
 			FOR UPDATE SKIP LOCKED
 		), claimed AS (
 			UPDATE message_expiries AS message_expiries
 			SET state = 'leased',
 			    lease_token = $1,
 			    worker_id = $2,
-			    lease_until = clock_timestamp() + interval '15 seconds',
+			    lease_until = clock_timestamp() + ($4 * interval '1 microsecond'),
 			    attempts = message_expiries.attempts + 1,
 			    updated_at = CURRENT_TIMESTAMP
 			FROM due
@@ -602,7 +607,7 @@ func (d *Database) ClaimDueMessageExpiries(workerID string) ([]*models.MessageEx
 		ORDER BY expires_at, id
 	`
 
-	rows, err := d.db.Query(query, leaseToken, workerID)
+	rows, err := d.db.Query(query, leaseToken, workerID, messageExpiryClaimLimit, messageExpiryLeaseDuration.Microseconds())
 	if err != nil {
 		return nil, fmt.Errorf("failed to claim due message expiries: %w", err)
 	}
