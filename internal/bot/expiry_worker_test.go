@@ -166,6 +166,12 @@ func TestExpiryWorkerWaitsForNextDue(t *testing.T) {
 	}
 }
 
+func TestComputeExpiryRetryDelayCapsLargeAttemptCounts(t *testing.T) {
+	if got := computeExpiryRetryDelay(1000); got != ExpiryRetryMaxDelay {
+		t.Fatalf("expected retry delay to cap at %v for huge attempt counts, got %v", ExpiryRetryMaxDelay, got)
+	}
+}
+
 func TestExpiryWorkerReapsStaleLeases(t *testing.T) {
 	start := normalizeTimestamp(time.Date(2026, time.March, 28, 11, 0, 0, 0, time.UTC))
 	now := start

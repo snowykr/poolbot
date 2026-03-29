@@ -72,6 +72,7 @@ type Bot struct {
 	refreshInactiveLastActivityFn                    func(guildID, channelID string, lastActivity *time.Time) error
 	updateInactiveLastActivityIfCurrentFn            func(guildID, channelID string, lastActivity *time.Time) (*models.InactiveRearmDecision, error)
 	replaceChannelConfigFn                           func(config *models.ChannelConfig, now time.Time) error
+	replaceTimerConfigAndRequeueMessageExpiriesFn    func(config *models.ChannelConfig, now time.Time) error
 	removeChannelConfigFn                            func(guildID, channelID string) error
 	removeChannelConfigIfMatchesFn                   func(guildID, channelID, expectedMode string, expectedInterval int, expectedLastActivity *time.Time) (bool, error)
 	removeChannelConfigIfGenerationMatchesFn         func(guildID, channelID string, expectedConfigGeneration int64) (bool, error)
@@ -448,32 +449,7 @@ func (b *Bot) onMessageCreate(s *discordgo.Session, m *discordgo.MessageCreate) 
 				logger.Error("Failed to update last activity: %v", err)
 			}
 		case CleanupModeTimer:
-			createdAt, err := discordgo.SnowflakeTimestamp(m.ID)
-			if err != nil {
-				logger.Warn("Skipping timer expiry enqueue for message %s in channel %s due to invalid snowflake timestamp: %v", m.ID, m.ChannelID, err)
-				return
-			}
-
-			createdAt = normalizeTimestamp(createdAt)
-			ttl := time.Duration(config.Interval) * time.Second
-			expiresAt := createdAt.Add(ttl)
-			expiry := &models.MessageExpiry{
-				GuildID:          guildID,
-				ChannelID:        m.ChannelID,
-				MessageID:        m.ID,
-				Source:           models.MessageExpirySourceUserMessage,
-				CreatedAt:        createdAt,
-				ExpiresAt:        expiresAt,
-				AvailableAt:      expiresAt,
-				ConfigGeneration: config.ConfigGeneration,
-			}
-			if err := b.upsertMessageExpiry(expiry); err != nil {
-				logger.Error("Failed to enqueue timer expiry for message %s in channel %s: %v", m.ID, m.ChannelID, err)
-				b.launchTimerStartupRestore(guildID, m.ChannelID, 0)
-				return
-			}
-
-			logger.Debug("Enqueued timer expiry for message %s in channel %s at %s", m.ID, m.ChannelID, expiresAt.Format(time.RFC3339Nano))
+			b.enqueueGuardedTimerExpiry(guildID, m.ChannelID, m.ID, models.MessageExpirySourceUserMessage, config.Interval, config.ConfigGeneration)
 		}
 	}
 }
@@ -522,17 +498,6 @@ func (b *Bot) getChannelConfig(guildID, channelID string) (*models.Channel, erro
 	return b.db.GetChannelConfig(guildID, channelID)
 }
 
-func (b *Bot) upsertMessageExpiry(expiry *models.MessageExpiry) error {
-	if b.upsertMessageExpiryFn != nil {
-		return b.upsertMessageExpiryFn(expiry)
-	}
-	if b.db == nil {
-		return fmt.Errorf("database is unavailable")
-	}
-
-	return b.db.UpsertMessageExpiry(expiry)
-}
-
 func (b *Bot) insertMissingMessageExpiryIfTimerConfigMatches(expiry *models.MessageExpiry, expectedInterval int, expectedConfigGeneration int64) (bool, error) {
 	if b.insertMissingMessageExpiryIfTimerConfigMatchesFn != nil {
 		return b.insertMissingMessageExpiryIfTimerConfigMatchesFn(expiry, expectedInterval, expectedConfigGeneration)
@@ -544,12 +509,46 @@ func (b *Bot) insertMissingMessageExpiryIfTimerConfigMatches(expiry *models.Mess
 	return b.db.InsertMissingMessageExpiryIfTimerConfigMatches(expiry, expectedInterval, expectedConfigGeneration)
 }
 
-func (b *Bot) backfillMissingTimerMessageExpiries(config *models.Channel) error {
-	return b.scanExistingTimerMessagesForConfig(config, false)
+func (b *Bot) enqueueGuardedTimerExpiry(guildID, channelID, messageID, source string, interval int, configGeneration int64) {
+	createdAt, err := discordgo.SnowflakeTimestamp(messageID)
+	if err != nil {
+		logger.Warn("Skipping timer expiry enqueue for message %s in channel %s due to invalid snowflake timestamp: %v", messageID, channelID, err)
+		return
+	}
+
+	createdAt = normalizeTimestamp(createdAt)
+	ttl := time.Duration(interval) * time.Second
+	expiresAt := createdAt.Add(ttl)
+	expectedGeneration := normalizeTimerGeneration(configGeneration)
+	expiry := &models.MessageExpiry{
+		GuildID:          guildID,
+		ChannelID:        channelID,
+		MessageID:        messageID,
+		Source:           source,
+		CreatedAt:        createdAt,
+		ExpiresAt:        expiresAt,
+		AvailableAt:      expiresAt,
+		ConfigGeneration: expectedGeneration,
+	}
+	inserted, err := b.insertMissingMessageExpiryIfTimerConfigMatches(expiry, interval, expectedGeneration)
+	if err != nil {
+		logger.Error("Failed to enqueue timer expiry for message %s in channel %s: %v", messageID, channelID, err)
+		b.launchTimerStartupRestore(guildID, channelID, 0)
+		return
+	}
+	if !inserted {
+		if matches, checked := b.isExpectedTimerCleanupConfig(guildID, channelID, interval, expectedGeneration); !checked || !matches {
+			logger.Warn("Timer config changed while enqueuing message %s in channel %s; scheduling timer queue recovery", messageID, channelID)
+			b.launchTimerStartupRestore(guildID, channelID, 0)
+		}
+		return
+	}
+
+	logger.Debug("Enqueued timer expiry for message %s in channel %s at %s", messageID, channelID, expiresAt.Format(time.RFC3339Nano))
 }
 
-func (b *Bot) reconcileExistingTimerMessages(config *models.Channel) error {
-	return b.scanExistingTimerMessagesForConfig(config, true)
+func (b *Bot) backfillMissingTimerMessageExpiries(config *models.Channel) error {
+	return b.scanExistingTimerMessagesForConfig(config, false)
 }
 
 func (b *Bot) scanExistingTimerMessagesForConfig(config *models.Channel, deleteOverdue bool) error {
@@ -624,6 +623,10 @@ func (b *Bot) scanExistingTimerMessagesForConfig(config *models.Channel, deleteO
 			}, snapshotInterval, generation); err != nil {
 				return fmt.Errorf("failed to insert missing timer expiry for message %s: %w", message.ID, err)
 			}
+		}
+
+		if matches, checked := b.isExpectedTimerCleanupConfig(config.GuildID, config.ChannelID, snapshotInterval, generation); checked && !matches {
+			return nil
 		}
 
 		if len(messages) < MessageFetchBatchSize {
@@ -772,6 +775,29 @@ func (b *Bot) replaceChannelConfig(config *models.ChannelConfig, now time.Time) 
 	}
 
 	return b.db.ReplaceChannelConfig(config, now)
+}
+
+func (b *Bot) replaceTimerConfigAndRequeueMessageExpiries(config *models.ChannelConfig, now time.Time) error {
+	if b.replaceTimerConfigAndRequeueMessageExpiriesFn != nil {
+		return b.replaceTimerConfigAndRequeueMessageExpiriesFn(config, now)
+	}
+	if b.db != nil {
+		return b.db.ReplaceTimerConfigAndRequeueMessageExpiries(config, now)
+	}
+	if err := b.replaceChannelConfig(config, now); err != nil {
+		return err
+	}
+
+	persistedGeneration := defaultTimerGeneration
+	if config != nil && config.ConfigGeneration != nil {
+		persistedGeneration = *config.ConfigGeneration
+	}
+	_, err := b.requeueMessageExpiriesForChannel(config.GuildID, config.ChannelID, time.Duration(config.Interval)*time.Second, persistedGeneration)
+	if err != nil {
+		return err
+	}
+
+	return nil
 }
 
 func (b *Bot) removeChannelConfig(guildID, channelID string) error {
@@ -953,32 +979,7 @@ func (b *Bot) enqueueTimerExpiryForFollowup(i *discordgo.InteractionCreate, para
 		return
 	}
 
-	createdAt, err := discordgo.SnowflakeTimestamp(message.ID)
-	if err != nil {
-		logger.Warn("Skipping timer expiry enqueue for followup %s in channel %s due to invalid snowflake timestamp: %v", message.ID, channelID, err)
-		return
-	}
-
-	createdAt = normalizeTimestamp(createdAt)
-	ttl := time.Duration(config.Interval) * time.Second
-	expiresAt := createdAt.Add(ttl)
-	expiry := &models.MessageExpiry{
-		GuildID:          guildID,
-		ChannelID:        channelID,
-		MessageID:        message.ID,
-		Source:           models.MessageExpirySourceBotFollowup,
-		CreatedAt:        createdAt,
-		ExpiresAt:        expiresAt,
-		AvailableAt:      expiresAt,
-		ConfigGeneration: config.ConfigGeneration,
-	}
-	if err := b.upsertMessageExpiry(expiry); err != nil {
-		logger.Error("Failed to enqueue timer expiry for followup %s in channel %s: %v", message.ID, channelID, err)
-		b.launchTimerStartupRestore(guildID, channelID, 0)
-		return
-	}
-
-	logger.Debug("Enqueued timer expiry for followup %s in channel %s at %s", message.ID, channelID, expiresAt.Format(time.RFC3339Nano))
+	b.enqueueGuardedTimerExpiry(guildID, channelID, message.ID, models.MessageExpirySourceBotFollowup, config.Interval, config.ConfigGeneration)
 }
 
 func (b *Bot) bulkOverwriteCommands(applicationID, guildID string, commands []*discordgo.ApplicationCommand) ([]*discordgo.ApplicationCommand, error) {

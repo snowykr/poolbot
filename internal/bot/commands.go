@@ -341,8 +341,32 @@ func (b *Bot) applyAutoCleanupConfig(channel *discordgo.Channel, mode string, in
 		Interval:  interval,
 	}
 
-	if err := b.replaceChannelConfig(config, now); err != nil {
-		return err
+	previousModeHint := ""
+	if observedOwner != nil {
+		previousModeHint = observedOwner.Mode
+	}
+	previousMode := previousModeHint
+	hadTimerConfig := previousMode == CleanupModeTimer
+	if previousConfig != nil && previousConfig.Enabled {
+		normalizedMode, err := normalizePersistedCleanupConfig(previousConfig.Option, previousConfig.Interval)
+		if err == nil {
+			hadTimerConfig = normalizedMode == CleanupModeTimer
+		}
+	}
+
+	timerQueueReconciled := false
+	if mode == CleanupModeTimer && (!previousSnapshotKnown || hadTimerConfig) {
+		if err := b.replaceTimerConfigAndRequeueMessageExpiries(config, now); err != nil {
+			return err
+		}
+		if !previousSnapshotKnown {
+			b.launchTimerStartupRestore(channel.GuildID, channel.ID, 0)
+		}
+		timerQueueReconciled = true
+	} else {
+		if err := b.replaceChannelConfig(config, now); err != nil {
+			return err
+		}
 	}
 
 	var requestedLastActivity *time.Time
@@ -354,12 +378,10 @@ func (b *Bot) applyAutoCleanupConfig(channel *discordgo.Channel, mode string, in
 	if config.ConfigGeneration != nil {
 		persistedGeneration = *config.ConfigGeneration
 	}
-	previousModeHint := ""
-	if observedOwner != nil {
-		previousModeHint = observedOwner.Mode
-	}
-	if err := b.reconcileTimerQueueForConfigChange(channel, previousConfig, previousSnapshotKnown, previousModeHint, mode, interval, persistedGeneration); err != nil {
-		return err
+	if !timerQueueReconciled {
+		if err := b.reconcileTimerQueueForConfigChange(channel, previousConfig, previousSnapshotKnown, previousModeHint, mode, interval, persistedGeneration); err != nil {
+			return err
+		}
 	}
 	overlappingStopObserved := b.cleanupStopInProgress(taskKey)
 
@@ -387,18 +409,7 @@ func (b *Bot) reconcileTimerQueueForConfigChange(channel *discordgo.Channel, pre
 
 	if newMode == CleanupModeTimer {
 		if previousSnapshotKnown && !hadTimerConfig {
-			err := b.reconcileExistingTimerMessages(&models.Channel{
-				GuildID:          channel.GuildID,
-				ChannelID:        channel.ID,
-				Enabled:          true,
-				Option:           CleanupModeTimer,
-				Interval:         newInterval,
-				ConfigGeneration: normalizeTimerGeneration(newGeneration),
-			})
-			if err != nil {
-				return fmt.Errorf("failed to reconcile timer expiry queue for channel %s after config update: %w", channel.ID, err)
-			}
-
+			b.launchTimerStartupRestore(channel.GuildID, channel.ID, 0)
 			return nil
 		}
 

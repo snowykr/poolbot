@@ -5,7 +5,6 @@ import (
 	"database/sql"
 	stdErrors "errors"
 	"fmt"
-	"math"
 	"net/http"
 	"sort"
 	"strconv"
@@ -445,13 +444,19 @@ func computeExpiryRetryDelay(attempts int) time.Duration {
 	if attempts < 1 {
 		attempts = 1
 	}
-	multiplier := math.Pow(2, float64(attempts-1))
-	delay := time.Duration(float64(ExpiryRetryInitialDelay) * multiplier)
+
+	delay := ExpiryRetryInitialDelay
+	for attempt := 1; attempt < attempts; attempt++ {
+		if delay >= ExpiryRetryMaxDelay {
+			return ExpiryRetryMaxDelay
+		}
+		if delay > ExpiryRetryMaxDelay/2 {
+			return ExpiryRetryMaxDelay
+		}
+		delay *= 2
+	}
 	if delay > ExpiryRetryMaxDelay {
 		return ExpiryRetryMaxDelay
-	}
-	if delay < ExpiryRetryInitialDelay {
-		return ExpiryRetryInitialDelay
 	}
 	return delay
 }

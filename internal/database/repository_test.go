@@ -311,6 +311,130 @@ func TestReplaceChannelConfigRejectsInvalidIntervals(t *testing.T) {
 	}
 }
 
+func TestReplaceTimerConfigAndRequeueMessageExpiriesRollsBackOnRequeueFailure(t *testing.T) {
+	db := newTestDatabase(t)
+	insertChannel(t, db.db, "timer", 600, nil)
+
+	if _, err := db.db.Exec(`ALTER TABLE message_expiries RENAME TO message_expiries_hidden`); err != nil {
+		t.Fatalf("failed to hide message_expiries table: %v", err)
+	}
+	defer func() {
+		if _, err := db.db.Exec(`ALTER TABLE message_expiries_hidden RENAME TO message_expiries`); err != nil {
+			t.Fatalf("failed to restore message_expiries table: %v", err)
+		}
+	}()
+
+	err := db.ReplaceTimerConfigAndRequeueMessageExpiries(&models.ChannelConfig{
+		GuildID:   "guild-1",
+		ChannelID: "channel-1",
+		Enabled:   true,
+		Option:    "timer",
+		Interval:  300,
+	}, time.Date(2026, time.March, 11, 18, 30, 0, 0, time.UTC))
+	if err == nil {
+		t.Fatal("expected atomic timer config requeue to fail when message_expiries is unavailable")
+	}
+
+	assertChannelRow(t, db.db, &channelRow{
+		Enabled:          true,
+		Option:           "timer",
+		Interval:         600,
+		LastActivity:     nil,
+		ConfigGeneration: int64Ptr(1),
+	})
+}
+
+func TestReplaceTimerConfigAndRequeueMessageExpiriesUpdatesConfigAndRequeuesRows(t *testing.T) {
+	db := newTestDatabase(t)
+	insertChannel(t, db.db, "timer", 600, nil)
+
+	createdAt := time.Date(2026, time.March, 11, 18, 0, 0, 0, time.UTC)
+	leaseToken := "lease-token"
+	workerID := "worker-1"
+	lastError := "temporary failure"
+	leaseUntil := createdAt.Add(5 * time.Minute)
+
+	insertMessageExpiryRow(t, db.db, &models.MessageExpiry{
+		GuildID:          "guild-1",
+		ChannelID:        "channel-1",
+		MessageID:        "pending-row",
+		Source:           models.MessageExpirySourceUserMessage,
+		CreatedAt:        createdAt,
+		ExpiresAt:        createdAt.Add(10 * time.Minute),
+		AvailableAt:      createdAt.Add(10 * time.Minute),
+		ConfigGeneration: 1,
+		Attempts:         2,
+		State:            models.MessageExpiryStatePending,
+		LastError:        &lastError,
+	})
+	insertMessageExpiryRow(t, db.db, &models.MessageExpiry{
+		GuildID:          "guild-1",
+		ChannelID:        "channel-1",
+		MessageID:        "leased-row",
+		Source:           models.MessageExpirySourceBotFollowup,
+		CreatedAt:        createdAt.Add(time.Minute),
+		ExpiresAt:        createdAt.Add(11 * time.Minute),
+		AvailableAt:      createdAt.Add(11 * time.Minute),
+		ConfigGeneration: 1,
+		Attempts:         3,
+		State:            models.MessageExpiryStateLeased,
+		LeaseToken:       &leaseToken,
+		LeaseUntil:       &leaseUntil,
+		WorkerID:         &workerID,
+		LastError:        &lastError,
+	})
+
+	config := &models.ChannelConfig{
+		GuildID:   "guild-1",
+		ChannelID: "channel-1",
+		Enabled:   true,
+		Option:    "timer",
+		Interval:  300,
+	}
+	if err := db.ReplaceTimerConfigAndRequeueMessageExpiries(config, time.Date(2026, time.March, 11, 18, 30, 0, 0, time.UTC)); err != nil {
+		t.Fatalf("ReplaceTimerConfigAndRequeueMessageExpiries returned error: %v", err)
+	}
+
+	assertChannelRow(t, db.db, &channelRow{
+		Enabled:          true,
+		Option:           "timer",
+		Interval:         300,
+		LastActivity:     nil,
+		ConfigGeneration: int64Ptr(2),
+	})
+	if config.ConfigGeneration == nil || *config.ConfigGeneration != 2 {
+		t.Fatalf("expected config generation 2 after atomic timer update, got %+v", config)
+	}
+
+	pending := queryMessageExpiryByMessageID(t, db.db, "pending-row")
+	if pending == nil {
+		t.Fatal("expected pending row to remain queued")
+	}
+	if pending.State != models.MessageExpiryStatePending || pending.ConfigGeneration != 2 {
+		t.Fatalf("expected pending row to be requeued with generation 2, got %+v", pending)
+	}
+	if pending.ExpiresAt != pending.CreatedAt.Add(5*time.Minute) || pending.AvailableAt != pending.CreatedAt.Add(5*time.Minute) {
+		t.Fatalf("expected pending row due time to be recomputed from created_at, got %+v", pending)
+	}
+	if pending.Attempts != 2 || pending.LastError == nil || *pending.LastError != lastError {
+		t.Fatalf("expected pending row to preserve attempts/error metadata, got %+v", pending)
+	}
+
+	leased := queryMessageExpiryByMessageID(t, db.db, "leased-row")
+	if leased == nil {
+		t.Fatal("expected leased row to remain queued")
+	}
+	if leased.State != models.MessageExpiryStatePending || leased.ConfigGeneration != 2 {
+		t.Fatalf("expected leased row to return to pending with generation 2, got %+v", leased)
+	}
+	if leased.ExpiresAt != leased.CreatedAt.Add(5*time.Minute) || leased.AvailableAt != leased.CreatedAt.Add(5*time.Minute) {
+		t.Fatalf("expected leased row due time to be recomputed from created_at, got %+v", leased)
+	}
+	if leased.Attempts != 0 || leased.LeaseToken != nil || leased.LeaseUntil != nil || leased.WorkerID != nil || leased.LastError != nil {
+		t.Fatalf("expected leased row to clear lease state on requeue, got %+v", leased)
+	}
+}
+
 func TestUpsertChannelConfigPreservesLastActivity(t *testing.T) {
 	db := newTestDatabase(t)
 	stored := time.Date(2026, time.March, 11, 16, 0, 0, 123456000, time.UTC)
@@ -1253,6 +1377,46 @@ func TestInsertMissingMessageExpiryIfTimerConfigMatches(t *testing.T) {
 		}
 	})
 
+	t.Run("persists expected generation when payload differs", func(t *testing.T) {
+		db := newTestDatabase(t)
+		insertChannel(t, db.db, "timer", 600, nil)
+		const generation int64 = 7
+		if _, err := db.db.Exec(`
+			UPDATE channels
+			SET config_generation = $3
+			WHERE guild_id = $1 AND channel_id = $2
+		`, "guild-1", "channel-1", generation); err != nil {
+			t.Fatalf("failed to seed timer config_generation: %v", err)
+		}
+
+		createdAt := time.Date(2026, time.March, 14, 16, 30, 0, 0, time.UTC)
+		expiresAt := createdAt.Add(10 * time.Minute)
+		inserted, err := db.InsertMissingMessageExpiryIfTimerConfigMatches(&models.MessageExpiry{
+			GuildID:          "guild-1",
+			ChannelID:        "channel-1",
+			MessageID:        "guarded-insert-normalized-generation",
+			Source:           models.MessageExpirySourceUserMessage,
+			CreatedAt:        createdAt,
+			ExpiresAt:        expiresAt,
+			AvailableAt:      expiresAt,
+			ConfigGeneration: generation + 10,
+		}, 600, generation)
+		if err != nil {
+			t.Fatalf("InsertMissingMessageExpiryIfTimerConfigMatches returned error: %v", err)
+		}
+		if !inserted {
+			t.Fatal("expected guarded insert to succeed for matching timer config snapshot")
+		}
+
+		stored := queryMessageExpiryByMessageID(t, db.db, "guarded-insert-normalized-generation")
+		if stored == nil {
+			t.Fatal("expected guarded insert row to persist")
+		}
+		if stored.ConfigGeneration != generation {
+			t.Fatalf("expected stored config generation %d, got %+v", generation, stored)
+		}
+	})
+
 	for _, tc := range []struct {
 		name        string
 		mutate      func(t *testing.T, db *Database)
@@ -1342,6 +1506,7 @@ func TestClaimDueMessageExpiries(t *testing.T) {
 	t.Run("claims due rows in expires_at and id order", func(t *testing.T) {
 		db := newTestDatabase(t)
 		base := time.Date(2026, time.March, 12, 12, 0, 0, 0, time.UTC)
+		dbNow := queryDatabaseClock(t, db.db)
 
 		insertMessageExpiryRow(t, db.db, &models.MessageExpiry{
 			GuildID:          "guild-1",
@@ -1349,8 +1514,8 @@ func TestClaimDueMessageExpiries(t *testing.T) {
 			MessageID:        "future-message",
 			Source:           models.MessageExpirySourceUserMessage,
 			CreatedAt:        base.Add(-1 * time.Minute),
-			ExpiresAt:        time.Now().Add(1 * time.Minute),
-			AvailableAt:      time.Now().Add(-1 * time.Second),
+			ExpiresAt:        dbNow.Add(10 * time.Minute),
+			AvailableAt:      dbNow.Add(-1 * time.Minute),
 			ConfigGeneration: 1,
 			State:            models.MessageExpiryStatePending,
 		})
@@ -1360,8 +1525,8 @@ func TestClaimDueMessageExpiries(t *testing.T) {
 			MessageID:        "due-first",
 			Source:           models.MessageExpirySourceUserMessage,
 			CreatedAt:        base,
-			ExpiresAt:        time.Now().Add(-3 * time.Minute),
-			AvailableAt:      time.Now().Add(-2 * time.Minute),
+			ExpiresAt:        dbNow.Add(-10 * time.Minute),
+			AvailableAt:      dbNow.Add(-9 * time.Minute),
 			ConfigGeneration: 1,
 			State:            models.MessageExpiryStatePending,
 		})
@@ -1371,8 +1536,8 @@ func TestClaimDueMessageExpiries(t *testing.T) {
 			MessageID:        "due-second",
 			Source:           models.MessageExpirySourceBotFollowup,
 			CreatedAt:        base.Add(10 * time.Second),
-			ExpiresAt:        time.Now().Add(-2 * time.Minute),
-			AvailableAt:      time.Now().Add(-2 * time.Minute),
+			ExpiresAt:        dbNow.Add(-8 * time.Minute),
+			AvailableAt:      dbNow.Add(-8 * time.Minute),
 			ConfigGeneration: 1,
 			State:            models.MessageExpiryStatePending,
 		})
@@ -1382,8 +1547,8 @@ func TestClaimDueMessageExpiries(t *testing.T) {
 			MessageID:        "delayed-retry",
 			Source:           models.MessageExpirySourceUserMessage,
 			CreatedAt:        base.Add(20 * time.Second),
-			ExpiresAt:        time.Now().Add(-2 * time.Minute),
-			AvailableAt:      time.Now().Add(2 * time.Minute),
+			ExpiresAt:        dbNow.Add(-8 * time.Minute),
+			AvailableAt:      dbNow.Add(10 * time.Minute),
 			ConfigGeneration: 1,
 			State:            models.MessageExpiryStatePending,
 		})
@@ -1399,6 +1564,7 @@ func TestClaimDueMessageExpiries(t *testing.T) {
 			t.Fatalf("expected claim order [%d %d], got [%d %d]", firstID, secondID, claimed[0].ID, claimed[1].ID)
 		}
 		for _, expiry := range claimed {
+			afterClaim := queryDatabaseClock(t, db.db)
 			if expiry.State != models.MessageExpiryStateLeased {
 				t.Fatalf("expected claimed state leased, got %+v", expiry)
 			}
@@ -1411,10 +1577,10 @@ func TestClaimDueMessageExpiries(t *testing.T) {
 			if expiry.WorkerID == nil || *expiry.WorkerID != "worker-a" {
 				t.Fatalf("expected worker_id=worker-a, got %+v", expiry)
 			}
-			if expiry.LeaseUntil == nil || !expiry.LeaseUntil.After(time.Now()) {
+			if expiry.LeaseUntil == nil || !expiry.LeaseUntil.After(afterClaim) {
 				t.Fatalf("expected lease_until in the future, got %+v", expiry)
 			}
-			if !expiry.LeaseUntil.After(time.Now().Add(time.Minute)) {
+			if !expiry.LeaseUntil.After(afterClaim.Add(time.Minute)) {
 				t.Fatalf("expected lease_until to provide at least one minute of headroom, got %+v", expiry)
 			}
 		}
@@ -1529,6 +1695,65 @@ func TestClaimDueMessageExpiries(t *testing.T) {
 		}
 		if len(remainder) != 1 {
 			t.Fatalf("expected second claim to return 1 row, got %d", len(remainder))
+		}
+	})
+}
+
+func TestNextPendingMessageExpiryDueAtQuery(t *testing.T) {
+	t.Run("returns nil for empty queue", func(t *testing.T) {
+		db := newTestDatabase(t)
+
+		dueAt := queryNextPendingMessageExpiryDueAt(t, db.db)
+		if dueAt != nil {
+			t.Fatalf("expected nil due time for empty queue, got %v", *dueAt)
+		}
+	})
+
+	t.Run("orders by greatest available and expires", func(t *testing.T) {
+		db := newTestDatabase(t)
+		base := time.Date(2026, time.March, 12, 12, 0, 0, 0, time.UTC)
+
+		insertMessageExpiryRow(t, db.db, &models.MessageExpiry{
+			GuildID:          "guild-1",
+			ChannelID:        "channel-1",
+			MessageID:        "later-retry",
+			Source:           models.MessageExpirySourceUserMessage,
+			CreatedAt:        base,
+			ExpiresAt:        base.Add(2 * time.Minute),
+			AvailableAt:      base.Add(7 * time.Minute),
+			ConfigGeneration: 1,
+			State:            models.MessageExpiryStatePending,
+		})
+		insertMessageExpiryRow(t, db.db, &models.MessageExpiry{
+			GuildID:          "guild-1",
+			ChannelID:        "channel-1",
+			MessageID:        "next-due",
+			Source:           models.MessageExpirySourceBotFollowup,
+			CreatedAt:        base.Add(time.Minute),
+			ExpiresAt:        base.Add(3 * time.Minute),
+			AvailableAt:      base.Add(4 * time.Minute),
+			ConfigGeneration: 1,
+			State:            models.MessageExpiryStatePending,
+		})
+		insertMessageExpiryRow(t, db.db, &models.MessageExpiry{
+			GuildID:          "guild-1",
+			ChannelID:        "channel-1",
+			MessageID:        "failed-row",
+			Source:           models.MessageExpirySourceUserMessage,
+			CreatedAt:        base.Add(2 * time.Minute),
+			ExpiresAt:        base.Add(time.Minute),
+			AvailableAt:      base.Add(time.Minute),
+			ConfigGeneration: 1,
+			State:            models.MessageExpiryStateFailed,
+		})
+
+		dueAt := queryNextPendingMessageExpiryDueAt(t, db.db)
+		if dueAt == nil {
+			t.Fatal("expected pending queue to return next due time")
+		}
+		expected := base.Add(4 * time.Minute).UTC().Truncate(time.Microsecond)
+		if !dueAt.Equal(expected) {
+			t.Fatalf("expected next due time %v, got %v", expected, *dueAt)
 		}
 	})
 }
@@ -2297,4 +2522,37 @@ func assertLastActivity(t *testing.T, db *sql.DB, expected *time.Time) {
 	if !lastActivity.Time.UTC().Equal(expected.UTC()) {
 		t.Fatalf("expected last_activity %v, got %v", expected.UTC(), lastActivity.Time.UTC())
 	}
+}
+
+func queryDatabaseClock(t *testing.T, db *sql.DB) time.Time {
+	t.Helper()
+
+	var dbNow time.Time
+	if err := db.QueryRow(`SELECT clock_timestamp()`).Scan(&dbNow); err != nil {
+		t.Fatalf("failed to query database clock: %v", err)
+	}
+
+	return dbNow.UTC()
+}
+
+func queryNextPendingMessageExpiryDueAt(t *testing.T, db *sql.DB) *time.Time {
+	t.Helper()
+
+	var dueAt time.Time
+	err := db.QueryRow(`
+		SELECT GREATEST(available_at, expires_at) AS due_at
+		FROM message_expiries
+		WHERE state = 'pending'
+		ORDER BY GREATEST(available_at, expires_at), id
+		LIMIT 1
+	`).Scan(&dueAt)
+	if err != nil {
+		if err == sql.ErrNoRows {
+			return nil
+		}
+		t.Fatalf("failed to query next pending message expiry due time: %v", err)
+	}
+
+	normalized := dueAt.UTC().Truncate(time.Microsecond)
+	return &normalized
 }

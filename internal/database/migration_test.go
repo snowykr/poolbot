@@ -139,6 +139,76 @@ func TestMigrationsApplyCanonicalCleanupDefault(t *testing.T) {
 	assertMigrationApplied(t, db.DB(), 5)
 }
 
+func TestMigrateAddsAndBackfillsChannelConfigGeneration(t *testing.T) {
+	tc := newPostgresTestContainer(t)
+	legacyDB := tc.open(t)
+	defer func() {
+		_ = legacyDB.Close()
+	}()
+
+	applyEmbeddedMigration(t, legacyDB, "migrations/001_initial_schema.sql")
+	applyEmbeddedMigration(t, legacyDB, "migrations/002_add_tts_tables.sql")
+	applyEmbeddedMigration(t, legacyDB, "migrations/003_cleanup_mode_canonicalization.sql")
+	createSchemaMigrationsTable(t, legacyDB)
+	markMigrationAppliedForTest(t, legacyDB, 1)
+	markMigrationAppliedForTest(t, legacyDB, 2)
+	markMigrationAppliedForTest(t, legacyDB, 3)
+
+	if _, err := legacyDB.Exec(`
+		INSERT INTO channels (guild_id, channel_id, enabled, option, interval)
+		VALUES ($1, $2, $3, $4, $5)
+	`, "guild-legacy", "channel-legacy", true, "inactive", 600); err != nil {
+		t.Fatalf("failed to insert pre-004 channel config: %v", err)
+	}
+
+	db, err := New(tc.dsn)
+	if err != nil {
+		t.Fatalf("failed to open database wrapper: %v", err)
+	}
+	defer func() {
+		_ = db.Close()
+	}()
+
+	if err := db.Migrate(); err != nil {
+		t.Fatalf("Migrate returned error: %v", err)
+	}
+
+	var configGeneration int64
+	if err := db.DB().QueryRow(`
+		SELECT config_generation
+		FROM channels
+		WHERE guild_id = $1 AND channel_id = $2
+	`, "guild-legacy", "channel-legacy").Scan(&configGeneration); err != nil {
+		t.Fatalf("failed to read migrated config_generation: %v", err)
+	}
+	if configGeneration != 1 {
+		t.Fatalf("expected migrated config_generation to backfill to 1, got %d", configGeneration)
+	}
+
+	if _, err := db.DB().Exec(`
+		INSERT INTO channels (guild_id, channel_id, enabled, option, interval)
+		VALUES ($1, $2, $3, $4, $5)
+	`, "guild-new", "channel-new", true, "inactive", 300); err != nil {
+		t.Fatalf("failed to insert post-migration channel config: %v", err)
+	}
+
+	var defaultGeneration int64
+	if err := db.DB().QueryRow(`
+		SELECT config_generation
+		FROM channels
+		WHERE guild_id = $1 AND channel_id = $2
+	`, "guild-new", "channel-new").Scan(&defaultGeneration); err != nil {
+		t.Fatalf("failed to read default config_generation: %v", err)
+	}
+	if defaultGeneration != 1 {
+		t.Fatalf("expected default config_generation to be 1, got %d", defaultGeneration)
+	}
+
+	assertMigrationApplied(t, db.DB(), 4)
+	assertMigrationApplied(t, db.DB(), 5)
+	assertMigrationApplied(t, db.DB(), 6)
+}
+
 func TestMessageExpiryMigrationCreatesSchema(t *testing.T) {
 	tc := newPostgresTestContainer(t)
 	db, err := New(tc.dsn)
@@ -253,6 +323,8 @@ func TestMessageExpiryIndexMigrationCreatesPlannedIndexes(t *testing.T) {
 	assertIndexDefinitionContains(t, indexDefs, "message_expiries_message_id_key", "(message_id)")
 	assertIndexDefinitionContains(t, indexDefs, "idx_message_expiries_pending_available_expires_id", "(available_at, expires_at, id)")
 	assertIndexDefinitionContains(t, indexDefs, "idx_message_expiries_pending_available_expires_id", "WHERE (state = 'pending'::text)")
+	assertIndexDefinitionContains(t, indexDefs, "idx_message_expiries_pending_due_at_id", "GREATEST(available_at, expires_at)")
+	assertIndexDefinitionContains(t, indexDefs, "idx_message_expiries_pending_due_at_id", "WHERE (state = 'pending'::text)")
 	assertIndexDefinitionContains(t, indexDefs, "idx_message_expiries_leased_lease_until", "(lease_until)")
 	assertIndexDefinitionContains(t, indexDefs, "idx_message_expiries_leased_lease_until", "WHERE (state = 'leased'::text)")
 	assertIndexDefinitionContains(t, indexDefs, "idx_message_expiries_channel_expires_at", "(channel_id, expires_at)")

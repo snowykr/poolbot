@@ -162,6 +162,91 @@ func (d *Database) ReplaceChannelConfig(config *models.ChannelConfig, now time.T
 	return nil
 }
 
+// ReplaceTimerConfigAndRequeueMessageExpiries atomically persists a timer config update and requeues active expiry rows.
+func (d *Database) ReplaceTimerConfigAndRequeueMessageExpiries(config *models.ChannelConfig, now time.Time) error {
+	if config == nil {
+		return fmt.Errorf("channel config is nil")
+	}
+	option := strings.TrimSpace(strings.ToLower(config.Option))
+	if !config.Enabled || option != "timer" {
+		return fmt.Errorf("timer config is required for atomic timer requeue: enabled=%t option=%q", config.Enabled, config.Option)
+	}
+	if config.Interval < models.TimerCleanupMinimumIntervalSeconds {
+		return fmt.Errorf("timer cleanup interval must be at least %d seconds: %d", models.TimerCleanupMinimumIntervalSeconds, config.Interval)
+	}
+	if config.Interval > models.TimerCleanupMaximumIntervalSeconds {
+		return fmt.Errorf("timer cleanup interval must be at most %d seconds: %d", models.TimerCleanupMaximumIntervalSeconds, config.Interval)
+	}
+
+	tx, err := d.db.Begin()
+	if err != nil {
+		return fmt.Errorf("failed to begin atomic timer config requeue transaction: %w", err)
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			_ = tx.Rollback()
+		}
+	}()
+
+	query := `
+		INSERT INTO channels (guild_id, channel_id, enabled, option, interval, last_activity)
+		VALUES ($1, $2, $3, $4, $5, $6)
+		ON CONFLICT(guild_id, channel_id)
+		DO UPDATE SET
+			enabled = excluded.enabled,
+			option = excluded.option,
+			interval = excluded.interval,
+			config_generation = channels.config_generation + 1,
+			last_activity = excluded.last_activity,
+			updated_at = CURRENT_TIMESTAMP
+		RETURNING config_generation
+	`
+
+	var generation int64
+	if err := tx.QueryRow(query,
+		config.GuildID,
+		config.ChannelID,
+		true,
+		option,
+		config.Interval,
+		nil,
+	).Scan(&generation); err != nil {
+		return fmt.Errorf("failed to replace timer config atomically: %w", err)
+	}
+
+	result, err := tx.Exec(`
+		UPDATE message_expiries
+		SET expires_at = created_at + ($3 * interval '1 microsecond'),
+		    available_at = created_at + ($3 * interval '1 microsecond'),
+		    config_generation = $4,
+		    attempts = CASE WHEN state = 'leased' THEN 0 ELSE attempts END,
+		    state = 'pending',
+		    lease_token = NULL,
+		    lease_until = NULL,
+		    worker_id = NULL,
+		    last_error = CASE WHEN state = 'leased' THEN NULL ELSE last_error END,
+		    updated_at = CURRENT_TIMESTAMP
+		WHERE guild_id = $1
+		  AND channel_id = $2
+		  AND state IN ('pending', 'leased')
+	`, config.GuildID, config.ChannelID, (time.Duration(config.Interval) * time.Second).Microseconds(), generation)
+	if err != nil {
+		return fmt.Errorf("failed to atomically requeue message expiries for channel: %w", err)
+	}
+	if _, err := result.RowsAffected(); err != nil {
+		return fmt.Errorf("failed to get atomically requeued rows affected: %w", err)
+	}
+
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("failed to commit atomic timer config requeue transaction: %w", err)
+	}
+	committed = true
+	config.ConfigGeneration = int64Ptr(generation)
+
+	return nil
+}
+
 // UpdateLastActivity updates the last activity timestamp for a channel.
 func (d *Database) UpdateLastActivity(guildID, channelID string, lastActivity *time.Time) error {
 	query := `
@@ -519,6 +604,9 @@ func (d *Database) InsertMissingMessageExpiryIfTimerConfigMatches(expiry *models
 	if expiry == nil {
 		return false, fmt.Errorf("message expiry is nil")
 	}
+	if expectedConfigGeneration < 1 {
+		expectedConfigGeneration = 1
+	}
 
 	result, err := d.db.Exec(`
 		INSERT INTO message_expiries (
@@ -557,7 +645,7 @@ func (d *Database) InsertMissingMessageExpiryIfTimerConfigMatches(expiry *models
 		expiry.CreatedAt,
 		expiry.ExpiresAt,
 		expiry.AvailableAt,
-		expiry.ConfigGeneration,
+		expectedConfigGeneration,
 		expectedInterval,
 		expectedConfigGeneration,
 	)

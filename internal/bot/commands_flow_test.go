@@ -723,14 +723,9 @@ func TestTimerConfigChangeRequeuesActiveRows(t *testing.T) {
 	}
 }
 
-func TestTimerEnableReconcilesExistingMessages(t *testing.T) {
+func TestTimerEnableSchedulesQueueRecoveryForExistingMessages(t *testing.T) {
 	b := newTestBot()
 	channel := &discordgo.Channel{ID: "channel-1", GuildID: "guild-1", Name: "general"}
-	now := normalizeTimestamp(time.Date(2026, time.March, 29, 10, 0, 0, 0, time.UTC))
-	overdueMessageTime := now.Add(-11 * time.Minute)
-	futureMessageTime := now.Add(-2 * time.Minute)
-	overdueMessageID := snowflakeID(overdueMessageTime)
-	futureMessageID := snowflakeID(futureMessageTime)
 	newGeneration := int64(5)
 	currentConfig := &models.Channel{
 		GuildID:          channel.GuildID,
@@ -740,12 +735,8 @@ func TestTimerEnableReconcilesExistingMessages(t *testing.T) {
 		Interval:         300,
 		ConfigGeneration: 4,
 	}
-	fetchCalls := 0
-	recomputeCalls := 0
-	deletedMessageIDs := make([]string, 0, 1)
-	insertedMessageIDs := make([]string, 0, 1)
+	recoveryCalls := 0
 
-	b.cleanupNowFn = func() time.Time { return now }
 	b.getChannelConfigFn = func(guildID, channelID string) (*models.Channel, error) {
 		if guildID != channel.GuildID || channelID != channel.ID {
 			return nil, fmt.Errorf("unexpected config lookup: %s/%s", guildID, channelID)
@@ -769,77 +760,37 @@ func TestTimerEnableReconcilesExistingMessages(t *testing.T) {
 		config.ConfigGeneration = &newGeneration
 		return nil
 	}
-	b.fetchChannelMessagesPageFn = func(channelID, beforeID string) ([]*discordgo.Message, error) {
-		fetchCalls++
-		if channelID != channel.ID {
-			return nil, fmt.Errorf("unexpected reconciliation fetch channel %s", channelID)
+	b.launchTimerStartupRestoreFn = func(guildID, channelID string, firstSweepDelay time.Duration) {
+		recoveryCalls++
+		if guildID != channel.GuildID || channelID != channel.ID {
+			t.Fatalf("unexpected timer queue recovery target: %s/%s", guildID, channelID)
 		}
-		if beforeID != "" {
-			return nil, fmt.Errorf("expected single-page reconciliation, got beforeID=%s", beforeID)
+		if firstSweepDelay != 0 {
+			t.Fatalf("expected immediate timer queue recovery launch, got %v", firstSweepDelay)
 		}
-
-		return []*discordgo.Message{
-			{ID: overdueMessageID, ChannelID: channelID, Author: &discordgo.User{ID: "user-1"}},
-			{ID: futureMessageID, ChannelID: channelID, Author: &discordgo.User{ID: "user-2"}},
-		}, nil
 	}
-	b.deleteSingleMessageFn = func(channelID, messageID string) error {
-		if channelID != channel.ID {
-			t.Fatalf("unexpected delete channel %s", channelID)
-		}
-		deletedMessageIDs = append(deletedMessageIDs, messageID)
-		if messageID != overdueMessageID {
-			t.Fatalf("expected only overdue message %s to delete immediately, got %s", overdueMessageID, messageID)
-		}
-
+	b.fetchChannelMessagesPageFn = func(string, string) ([]*discordgo.Message, error) {
+		t.Fatal("timer enable should schedule queue recovery instead of synchronously scanning channel history")
+		return nil, nil
+	}
+	b.deleteSingleMessageFn = func(string, string) error {
+		t.Fatal("timer enable should not synchronously delete overdue messages during command handling")
 		return nil
 	}
-	b.insertMissingMessageExpiryIfTimerConfigMatchesFn = func(expiry *models.MessageExpiry, expectedInterval int, expectedConfigGeneration int64) (bool, error) {
-		if expiry == nil {
-			t.Fatal("expected guarded insert payload")
-		}
-		if expectedInterval != 600 {
-			t.Fatalf("expected guarded insert interval 600, got %d", expectedInterval)
-		}
-		if expectedConfigGeneration != newGeneration {
-			t.Fatalf("expected guarded insert generation %d, got %d", newGeneration, expectedConfigGeneration)
-		}
-		if expiry.MessageID != futureMessageID {
-			t.Fatalf("expected only future message %s to enqueue, got %s", futureMessageID, expiry.MessageID)
-		}
-		expectedCreatedAt := normalizeTimestamp(futureMessageTime)
-		if !expiry.CreatedAt.Equal(expectedCreatedAt) {
-			t.Fatalf("expected created_at %v, got %+v", expectedCreatedAt, expiry)
-		}
-		expectedExpiresAt := expectedCreatedAt.Add(10 * time.Minute)
-		if !expiry.ExpiresAt.Equal(expectedExpiresAt) || !expiry.AvailableAt.Equal(expectedExpiresAt) {
-			t.Fatalf("expected expiry/availability at %v, got %+v", expectedExpiresAt, expiry)
-		}
-		if expiry.ConfigGeneration != newGeneration {
-			t.Fatalf("expected config generation %d, got %d", newGeneration, expiry.ConfigGeneration)
-		}
-		insertedMessageIDs = append(insertedMessageIDs, expiry.MessageID)
-		return true, nil
+	b.insertMissingMessageExpiryIfTimerConfigMatchesFn = func(*models.MessageExpiry, int, int64) (bool, error) {
+		t.Fatal("timer enable should not synchronously enqueue existing messages during command handling")
+		return false, nil
 	}
 	b.recomputePendingMessageExpiriesForChannelFn = func(string, string, time.Duration, int64) (int64, error) {
-		recomputeCalls++
+		t.Fatal("fresh timer enable should not recompute pending rows")
 		return 0, nil
 	}
 
 	if err := b.applyAutoCleanupConfig(channel, CleanupModeTimer, 600); err != nil {
 		t.Fatalf("applyAutoCleanupConfig returned error: %v", err)
 	}
-	if fetchCalls != 1 {
-		t.Fatalf("expected 1 reconciliation fetch, got %d", fetchCalls)
-	}
-	if recomputeCalls != 0 {
-		t.Fatalf("expected no pending-row recompute on fresh timer enable, got %d", recomputeCalls)
-	}
-	if len(deletedMessageIDs) != 1 || deletedMessageIDs[0] != overdueMessageID {
-		t.Fatalf("expected overdue delete [%s], got %v", overdueMessageID, deletedMessageIDs)
-	}
-	if len(insertedMessageIDs) != 1 || insertedMessageIDs[0] != futureMessageID {
-		t.Fatalf("expected future enqueue [%s], got %v", futureMessageID, insertedMessageIDs)
+	if recoveryCalls != 1 {
+		t.Fatalf("expected 1 timer queue recovery launch, got %d", recoveryCalls)
 	}
 }
 
@@ -924,6 +875,7 @@ func TestTimerConfigChangeRequeuesActiveRowsWhenPreviousSnapshotLookupFails(t *t
 	newGeneration := int64(6)
 	lookupCalls := 0
 	requeueCalls := 0
+	recoveryCalls := 0
 
 	b.getChannelConfigFn = func(guildID, channelID string) (*models.Channel, error) {
 		lookupCalls++
@@ -952,6 +904,15 @@ func TestTimerConfigChangeRequeuesActiveRowsWhenPreviousSnapshotLookupFails(t *t
 		}
 		return 0, nil
 	}
+	b.launchTimerStartupRestoreFn = func(guildID, channelID string, firstSweepDelay time.Duration) {
+		recoveryCalls++
+		if guildID != channel.GuildID || channelID != channel.ID {
+			t.Fatalf("unexpected timer queue recovery target: %s/%s", guildID, channelID)
+		}
+		if firstSweepDelay != 0 {
+			t.Fatalf("expected immediate timer queue recovery launch, got %v", firstSweepDelay)
+		}
+	}
 
 	if err := b.applyAutoCleanupConfig(channel, CleanupModeTimer, 300); err != nil {
 		t.Fatalf("applyAutoCleanupConfig returned error: %v", err)
@@ -961,6 +922,9 @@ func TestTimerConfigChangeRequeuesActiveRowsWhenPreviousSnapshotLookupFails(t *t
 	}
 	if requeueCalls != 1 {
 		t.Fatalf("expected 1 active-row requeue after unknown snapshot lookup failure, got %d", requeueCalls)
+	}
+	if recoveryCalls != 1 {
+		t.Fatalf("expected 1 queue recovery launch after unknown snapshot lookup failure, got %d", recoveryCalls)
 	}
 }
 
@@ -1071,6 +1035,7 @@ func TestApplyAutoCleanupConfigReplacesObservedInactiveOwnerOnTransientTimerVali
 	taskKey := fmt.Sprintf("%s:%s", channel.GuildID, channel.ID)
 	observedArmedAt := time.Date(2026, time.March, 12, 8, 0, 0, 0, time.UTC)
 	observedCancelled := 0
+	recoveryCalls := 0
 	observedTask := &CleanupTask{
 		ChannelID: channel.ID,
 		Interval:  300,
@@ -1099,12 +1064,24 @@ func TestApplyAutoCleanupConfigReplacesObservedInactiveOwnerOnTransientTimerVali
 		lookupCalls++
 		return nil, fmt.Errorf("temporary db error")
 	}
+	b.launchTimerStartupRestoreFn = func(guildID, channelID string, firstSweepDelay time.Duration) {
+		recoveryCalls++
+		if guildID != channel.GuildID || channelID != channel.ID {
+			t.Fatalf("unexpected timer queue recovery target: %s/%s", guildID, channelID)
+		}
+		if firstSweepDelay != 0 {
+			t.Fatalf("expected immediate timer queue recovery launch, got %v", firstSweepDelay)
+		}
+	}
 
 	if err := b.applyAutoCleanupConfig(channel, CleanupModeTimer, 600); err != nil {
 		t.Fatalf("applyAutoCleanupConfig returned error: %v", err)
 	}
 	if lookupCalls != 0 {
 		t.Fatalf("expected timer mode to skip legacy validation lookups, got %d", lookupCalls)
+	}
+	if recoveryCalls != 1 {
+		t.Fatalf("expected 1 timer queue recovery launch, got %d", recoveryCalls)
 	}
 	if observedCancelled != 1 {
 		t.Fatalf("expected observed inactive owner to be cancelled once, got %d cancellations", observedCancelled)
@@ -1439,6 +1416,7 @@ func TestApplyAutoCleanupConfigDoesNotReplaceNewerTimerOwnerOnTransientValidatio
 	channel := &discordgo.Channel{ID: "channel-1", GuildID: "guild-1", Name: "timer-room"}
 	taskKey := fmt.Sprintf("%s:%s", channel.GuildID, channel.ID)
 	observedCancelled := 0
+	recoveryCalls := 0
 	observedTask := &CleanupTask{
 		ChannelID: channel.ID,
 		Interval:  300,
@@ -1455,11 +1433,23 @@ func TestApplyAutoCleanupConfigDoesNotReplaceNewerTimerOwnerOnTransientValidatio
 		}
 		return nil
 	}
+	b.launchTimerStartupRestoreFn = func(guildID, channelID string, firstSweepDelay time.Duration) {
+		recoveryCalls++
+		if guildID != channel.GuildID || channelID != channel.ID {
+			t.Fatalf("unexpected timer queue recovery target: %s/%s", guildID, channelID)
+		}
+		if firstSweepDelay != 0 {
+			t.Fatalf("expected immediate timer queue recovery launch, got %v", firstSweepDelay)
+		}
+	}
 
 	if err := b.applyAutoCleanupConfig(channel, CleanupModeTimer, 600); err != nil {
 		t.Fatalf("applyAutoCleanupConfig returned error: %v", err)
 	}
 
+	if recoveryCalls != 1 {
+		t.Fatalf("expected 1 timer queue recovery launch, got %d", recoveryCalls)
+	}
 	if observedCancelled != 1 {
 		t.Fatalf("expected observed legacy owner to be cancelled once, got %d cancellations", observedCancelled)
 	}
