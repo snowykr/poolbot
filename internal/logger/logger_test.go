@@ -3,6 +3,7 @@ package logger
 import (
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 
 	"github.com/sirupsen/logrus"
@@ -73,5 +74,40 @@ func TestCloseHandlesNilRotator(t *testing.T) {
 	logRotator = nil
 	if err := Close(); err != nil {
 		t.Fatalf("expected nil rotator close to succeed, got %v", err)
+	}
+}
+
+func TestInitAndCloseAreSafeDuringConcurrentLogging(t *testing.T) {
+	withLoggerWorkingDir(t, t.TempDir())
+
+	Init("debug")
+
+	stop := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+				Debug("concurrent debug log")
+			}
+		}
+	}()
+
+	for i := 0; i < 50; i++ {
+		if err := Close(); err != nil {
+			t.Fatalf("Close returned error during iteration %d: %v", i, err)
+		}
+		Init("debug")
+	}
+
+	close(stop)
+	wg.Wait()
+
+	if err := Close(); err != nil {
+		t.Fatalf("final Close returned error: %v", err)
 	}
 }
