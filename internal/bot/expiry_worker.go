@@ -134,36 +134,12 @@ func (b *Bot) processClaimedMessageExpiries(ctx context.Context, claimed []*mode
 
 	batches := groupClaimedMessageExpiryBatches(currentClaims)
 	for _, batch := range batches {
-		remaining := batch
-		for len(remaining) > 0 {
-			if err := ctx.Err(); err != nil {
-				return err
-			}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 
-			readyBatch, futureBatch := b.partitionReadyClaimedMessageExpiryBatch(remaining)
-			if len(readyBatch) == 0 {
-				shouldWait, retryDelay := b.waitUntilClaimBatchDue(remaining)
-				if shouldWait && retryDelay > 0 {
-					if !b.waitForCleanupDelay(ctx, retryDelay) {
-						return ctx.Err()
-					}
-					readyBatch, futureBatch = b.partitionReadyClaimedMessageExpiryBatch(remaining)
-					if len(readyBatch) == 0 {
-						_, retryDelay = b.waitUntilClaimBatchDue(remaining)
-					}
-				}
-				if len(readyBatch) == 0 {
-					if _, err := b.releaseClaimedMessageExpiries(ctx, remaining, retryDelay, fmt.Sprintf("claimed before expires_at; retrying in %s", retryDelay)); err != nil {
-						return err
-					}
-					break
-				}
-			}
-
-			if err := b.deleteReadyClaimedMessageExpiryBatch(ctx, readyBatch); err != nil {
-				return err
-			}
-			remaining = futureBatch
+		if err := b.deleteReadyClaimedMessageExpiryBatch(ctx, batch); err != nil {
+			return err
 		}
 	}
 
@@ -186,23 +162,6 @@ func (b *Bot) partitionClaimedMessageExpiriesByCurrentTimerConfig(claimed []*mod
 	}
 
 	return current, stale, nil
-}
-
-func (b *Bot) partitionReadyClaimedMessageExpiryBatch(batch []*models.MessageExpiry) ([]*models.MessageExpiry, []*models.MessageExpiry) {
-	if len(batch) == 0 {
-		return nil, nil
-	}
-
-	now := b.cleanupNow()
-	splitAt := len(batch)
-	for i, expiry := range batch {
-		if expiry.ExpiresAt.After(now) {
-			splitAt = i
-			break
-		}
-	}
-
-	return batch[:splitAt], batch[splitAt:]
 }
 
 func (b *Bot) deleteReadyClaimedMessageExpiryBatch(ctx context.Context, batch []*models.MessageExpiry) error {
@@ -345,30 +304,6 @@ func groupClaimedMessageExpiryBatches(claimed []*models.MessageExpiry) [][]*mode
 	}
 
 	return batches
-}
-
-func (b *Bot) waitUntilClaimBatchDue(batch []*models.MessageExpiry) (bool, time.Duration) {
-	if len(batch) == 0 {
-		return false, 0
-	}
-
-	now := b.cleanupNow()
-	earliest := batch[0].ExpiresAt
-	for _, expiry := range batch[1:] {
-		if expiry.ExpiresAt.Before(earliest) {
-			earliest = expiry.ExpiresAt
-		}
-	}
-	if !earliest.After(now) {
-		return false, 0
-	}
-
-	waitDelay := earliest.Sub(now)
-	if waitDelay > ExpiryBatchingMaxDelay {
-		return false, waitDelay
-	}
-
-	return true, waitDelay
 }
 
 func classifyMessageDeleteError(err error) messageDeleteClassification {
