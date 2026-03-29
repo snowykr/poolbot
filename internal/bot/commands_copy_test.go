@@ -26,7 +26,7 @@ func TestShowStatusForInactiveMode(t *testing.T) {
 	}
 }
 
-func TestShowStatusForTimerMode(t *testing.T) {
+func TestTimerStatusTextNoSweepCadence(t *testing.T) {
 	config := &models.Channel{
 		Enabled:  true,
 		Option:   CleanupModeTimer,
@@ -34,12 +34,20 @@ func TestShowStatusForTimerMode(t *testing.T) {
 	}
 
 	got := buildCleanupStatusDescription(config, time.UTC, time.Now())
-	want := "**• 메시지 보관 시간**: 10분\n**• 삭제 검사 주기**: 1분\n\n각 메시지는 작성 후 10분이 지나면 자동으로 삭제됩니다."
+	want := "**• 메시지 보관 시간**: 10분\n\n각 메시지는 저장된 만료 시각에 맞춰 가능한 한 가깝게 삭제됩니다."
 	if got != want {
 		t.Fatalf("expected timer status %q, got %q", want, got)
 	}
 	if strings.Contains(got, "마지막 활동") {
 		t.Fatalf("expected timer status to omit last activity details, got %q", got)
+	}
+	if strings.Contains(got, "주기") || strings.Contains(got, "스윕") {
+		t.Fatalf("expected timer status to avoid sweep cadence copy, got %q", got)
+	}
+
+	enableText := buildTimerEnableDescription("10분")
+	if strings.Contains(enableText, "주기") || strings.Contains(enableText, "스윕") {
+		t.Fatalf("expected timer enable copy to avoid sweep cadence text, got %q", enableText)
 	}
 }
 

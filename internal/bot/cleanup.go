@@ -1210,7 +1210,7 @@ func (b *Bot) maybeRestoreCleanupRuntimeAfterStopFailure(guildID, channelID, tas
 		case CleanupModeInactive:
 			b.launchInactiveStartupRestoreWithGeneration(guildID, channelID, snapshot.interval, snapshot.lastActivity, snapshot.configGeneration)
 		case CleanupModeTimer:
-			b.launchTimerStartupRestore(guildID, channelID, 0)
+			logger.Debug("Skipping legacy timer runtime restore after stop failure for channel %s; expiry worker owns timer execution", channelID)
 		}
 		return
 	}
@@ -1232,7 +1232,7 @@ func (b *Bot) maybeRestoreCleanupRuntimeAfterStopFailure(guildID, channelID, tas
 		}
 		b.launchInactiveStartupRestoreWithGeneration(guildID, channelID, config.Interval, config.LastActivity, config.ConfigGeneration)
 	case CleanupModeTimer:
-		b.launchTimerStartupRestore(guildID, channelID, 0)
+		logger.Debug("Skipping legacy timer runtime restore after stop failure for channel %s; expiry worker owns timer execution", channelID)
 	}
 }
 
@@ -1248,6 +1248,11 @@ func (b *Bot) stopCleanupTaskWithoutSnapshot(guildID, channelID, taskKey string,
 
 	if err := b.removeChannelConfig(guildID, channelID); err != nil {
 		return err
+	}
+	if observedTask != nil && observedTask.Mode == CleanupModeTimer {
+		if _, err := b.invalidatePendingMessageExpiriesForChannel(guildID, channelID); err != nil {
+			return fmt.Errorf("failed to invalidate timer expiry queue after disable: %w", err)
+		}
 	}
 
 	removedTask, _ := b.removeObservedCleanupTask(taskKey, observedTask)
@@ -1659,35 +1664,92 @@ func waitForCleanupRetry(ctx context.Context, delay time.Duration) bool {
 // deleteMessages attempts bulk delete first, falls back to individual deletion on failure.
 // Returns the number of successfully deleted messages.
 func (b *Bot) deleteMessages(channelID string, messageIDs []string) int {
+	results := b.deleteMessagesDetailed(channelID, messageIDs)
+	deleted := 0
+	for _, result := range results {
+		if result.outcome == messageDeleteOutcomeDeleted || result.outcome == messageDeleteOutcomeUnknown {
+			deleted++
+		}
+	}
+
+	return deleted
+}
+
+type messageDeleteOutcome string
+
+const (
+	messageDeleteOutcomeDeleted messageDeleteOutcome = "deleted"
+	messageDeleteOutcomeUnknown messageDeleteOutcome = "unknown"
+	messageDeleteOutcomeRetry   messageDeleteOutcome = "retry"
+	messageDeleteOutcomeFailed  messageDeleteOutcome = "failed"
+)
+
+type messageDeleteResult struct {
+	messageID   string
+	outcome     messageDeleteOutcome
+	err         error
+	retryDelay  time.Duration
+	errorReason string
+}
+
+func (b *Bot) deleteChannelMessagesDetailed(channelID string, messageIDs []string) []messageDeleteResult {
+	if b.deleteChannelMessagesDetailedFn != nil {
+		return b.deleteChannelMessagesDetailedFn(channelID, messageIDs)
+	}
+	return b.deleteMessagesDetailed(channelID, messageIDs)
+}
+
+func (b *Bot) deleteMessagesDetailed(channelID string, messageIDs []string) []messageDeleteResult {
 	if len(messageIDs) == 0 {
-		return 0
+		return nil
 	}
 
 	if len(messageIDs) == 1 {
-		if err := b.deleteSingleMessage(channelID, messageIDs[0]); err != nil {
-			logger.Warn("Failed to delete message: %v", err)
-			return 0
+		result := b.deleteSingleMessageDetailed(channelID, messageIDs[0])
+		if result.err != nil {
+			logger.Warn("Failed to delete message: %v", result.err)
 		}
-		return 1
+		return []messageDeleteResult{result}
 	}
 
 	// Try bulk delete first
 	if err := b.bulkDeleteMessages(channelID, messageIDs); err != nil {
 		logger.Warn("Failed to bulk delete messages, falling back to individual deletion: %v", err)
 		// Fallback to individual deletion
-		deleted := 0
+		results := make([]messageDeleteResult, 0, len(messageIDs))
 		for _, msgID := range messageIDs {
-			if err := b.deleteSingleMessage(channelID, msgID); err != nil {
-				logger.Warn("Failed to delete message: %v", err)
-			} else {
-				deleted++
+			result := b.deleteSingleMessageDetailed(channelID, msgID)
+			if result.err != nil {
+				logger.Warn("Failed to delete message: %v", result.err)
 			}
+			results = append(results, result)
 			time.Sleep(SingleDeleteSleep)
 		}
-		return deleted
+		return results
 	}
 
-	return len(messageIDs)
+	results := make([]messageDeleteResult, 0, len(messageIDs))
+	for _, messageID := range messageIDs {
+		results = append(results, messageDeleteResult{messageID: messageID, outcome: messageDeleteOutcomeDeleted})
+	}
+
+	return results
+}
+
+func (b *Bot) deleteSingleMessageDetailed(channelID, messageID string) messageDeleteResult {
+	err := b.deleteSingleMessage(channelID, messageID)
+	if err == nil {
+		return messageDeleteResult{messageID: messageID, outcome: messageDeleteOutcomeDeleted}
+	}
+
+	classification := classifyMessageDeleteError(err)
+	return messageDeleteResult{
+		messageID:   messageID,
+		outcome:     classification.outcome,
+		err:         err,
+		retryDelay:  classification.retryDelay,
+		errorReason: classification.reason,
+	}
 }
 
 func (b *Bot) stopCleanupTask(guildID, channelID string) (err error) {
@@ -1745,6 +1807,11 @@ func (b *Bot) stopCleanupTask(guildID, channelID string) (err error) {
 	}
 	if !removedConfig {
 		return nil
+	}
+	if snapshot.mode == CleanupModeTimer {
+		if _, err := b.invalidatePendingMessageExpiriesForChannel(guildID, channelID); err != nil {
+			return fmt.Errorf("failed to invalidate timer expiry queue after disable: %w", err)
+		}
 	}
 
 	removedTask, _ := b.removeObservedCleanupTask(taskKey, observedTask)
