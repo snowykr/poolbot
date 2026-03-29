@@ -1,0 +1,757 @@
+package bot
+
+import (
+	"context"
+	"fmt"
+	"net/http"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/bwmarrin/discordgo"
+	"poolbot/internal/models"
+)
+
+func TestExpiryWorkerLifecycleStartsOnceAndStops(t *testing.T) {
+	b := newTestBot()
+	session := &discordgo.Session{State: &discordgo.State{Ready: discordgo.Ready{User: &discordgo.User{ID: "bot-1", Username: "poolbot"}}}}
+	b.session = session
+	b.bulkOverwriteCommandsFn = func(string, string, []*discordgo.ApplicationCommand) ([]*discordgo.ApplicationCommand, error) {
+		return []*discordgo.ApplicationCommand{}, nil
+	}
+	b.getAllEnabledChannelsFn = func() ([]*models.Channel, error) {
+		return nil, nil
+	}
+
+	started := make(chan struct{})
+	stopped := make(chan struct{})
+	var stopOnce sync.Once
+	var nextDueCalls int32
+	b.nextPendingMessageExpiryDueAtFn = func(ctx context.Context) (*time.Time, error) {
+		atomic.AddInt32(&nextDueCalls, 1)
+		select {
+		case <-started:
+		default:
+			close(started)
+		}
+		<-ctx.Done()
+		stopOnce.Do(func() { close(stopped) })
+		return nil, ctx.Err()
+	}
+	b.claimDueMessageExpiriesFn = func(context.Context, string) ([]*models.MessageExpiry, error) {
+		t.Fatal("worker should not claim rows in lifecycle start/stop test")
+		return nil, nil
+	}
+	b.reapExpiredMessageExpiryLeasesFn = func(context.Context) (int64, error) {
+		return 0, nil
+	}
+
+	b.onReady(session, &discordgo.Ready{})
+
+	select {
+	case <-started:
+	case <-time.After(time.Second):
+		t.Fatal("expected expiry worker to start after ready")
+	}
+
+	b.onReady(session, &discordgo.Ready{})
+	time.Sleep(25 * time.Millisecond)
+
+	if got := atomic.LoadInt32(&nextDueCalls); got != 1 {
+		t.Fatalf("expected expiry worker to start exactly once, got %d loop starts", got)
+	}
+
+	b.Stop()
+
+	select {
+	case <-stopped:
+	case <-time.After(time.Second):
+		t.Fatal("expected expiry worker to stop after bot shutdown")
+	}
+}
+
+func TestOnReadyStartsExpiryWorkerEvenWhenLoadPersistentDataFails(t *testing.T) {
+	b := newTestBot()
+	session := &discordgo.Session{State: &discordgo.State{Ready: discordgo.Ready{User: &discordgo.User{ID: "bot-1", Username: "poolbot"}}}}
+	b.session = session
+	b.bulkOverwriteCommandsFn = func(string, string, []*discordgo.ApplicationCommand) ([]*discordgo.ApplicationCommand, error) {
+		return []*discordgo.ApplicationCommand{}, nil
+	}
+	b.getAllEnabledChannelsFn = func() ([]*models.Channel, error) {
+		return nil, fmt.Errorf("temporary startup restore failure")
+	}
+
+	started := make(chan struct{})
+	stopped := make(chan struct{})
+	var stopOnce sync.Once
+	b.nextPendingMessageExpiryDueAtFn = func(ctx context.Context) (*time.Time, error) {
+		select {
+		case <-started:
+		default:
+			close(started)
+		}
+		<-ctx.Done()
+		stopOnce.Do(func() { close(stopped) })
+		return nil, ctx.Err()
+	}
+	b.claimDueMessageExpiriesFn = func(context.Context, string) ([]*models.MessageExpiry, error) {
+		t.Fatal("worker should not claim rows in startup robustness test")
+		return nil, nil
+	}
+	b.reapExpiredMessageExpiryLeasesFn = func(context.Context) (int64, error) {
+		return 0, nil
+	}
+
+	b.onReady(session, &discordgo.Ready{})
+
+	select {
+	case <-started:
+	case <-time.After(time.Second):
+		t.Fatal("expected expiry worker to start even when loadPersistentData fails")
+	}
+
+	b.Stop()
+
+	select {
+	case <-stopped:
+	case <-time.After(time.Second):
+		t.Fatal("expected expiry worker to stop after bot shutdown")
+	}
+}
+
+func TestExpiryWorkerWaitsForNextDue(t *testing.T) {
+	testCases := []struct {
+		name     string
+		nextDue  time.Duration
+		expected time.Duration
+	}{
+		{name: "caps long waits at five hundred milliseconds", nextDue: 5 * time.Second, expected: 500 * time.Millisecond},
+		{name: "uses exact wait before cap", nextDue: 200 * time.Millisecond, expected: 200 * time.Millisecond},
+		{name: "floors short waits at fifty milliseconds", nextDue: 10 * time.Millisecond, expected: 50 * time.Millisecond},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			now := normalizeTimestamp(time.Date(2026, time.March, 28, 10, 0, 0, 0, time.UTC))
+			b := newTestBot()
+			b.cleanupNowFn = func() time.Time { return now }
+			b.nextPendingMessageExpiryDueAtFn = func(context.Context) (*time.Time, error) {
+				dueAt := now.Add(tc.nextDue)
+				return &dueAt, nil
+			}
+			b.claimDueMessageExpiriesFn = func(context.Context, string) ([]*models.MessageExpiry, error) {
+				t.Fatal("worker should not claim rows when next due time is in the future")
+				return nil, nil
+			}
+			b.reapExpiredMessageExpiryLeasesFn = func(context.Context) (int64, error) {
+				return 0, nil
+			}
+
+			waitCalls := 0
+			b.cleanupWaitFn = func(ctx context.Context, delay time.Duration) bool {
+				waitCalls++
+				if delay != tc.expected {
+					t.Fatalf("expected wait %v, got %v", tc.expected, delay)
+				}
+				return false
+			}
+
+			b.runExpiryWorker(context.Background(), "worker-test")
+
+			if waitCalls != 1 {
+				t.Fatalf("expected 1 wait call, got %d", waitCalls)
+			}
+		})
+	}
+}
+
+func TestExpiryWorkerReapsStaleLeases(t *testing.T) {
+	start := normalizeTimestamp(time.Date(2026, time.March, 28, 11, 0, 0, 0, time.UTC))
+	now := start
+	b := newTestBot()
+	b.cleanupNowFn = func() time.Time { return now }
+	b.nextPendingMessageExpiryDueAtFn = func(context.Context) (*time.Time, error) {
+		return nil, nil
+	}
+	b.claimDueMessageExpiriesFn = func(context.Context, string) ([]*models.MessageExpiry, error) {
+		t.Fatal("worker should not claim rows when no due work exists")
+		return nil, nil
+	}
+
+	reapCalls := 0
+	var reapedAt []time.Time
+	b.reapExpiredMessageExpiryLeasesFn = func(context.Context) (int64, error) {
+		reapCalls++
+		reapedAt = append(reapedAt, now)
+		return 1, nil
+	}
+	b.cleanupWaitFn = func(ctx context.Context, delay time.Duration) bool {
+		if reapCalls > 0 {
+			return false
+		}
+		now = now.Add(delay)
+		return true
+	}
+
+	b.runExpiryWorker(context.Background(), "worker-test")
+
+	if reapCalls != 1 {
+		t.Fatalf("expected 1 stale-lease reap call, got %d", reapCalls)
+	}
+	if len(reapedAt) != 1 {
+		t.Fatalf("expected 1 reap timestamp, got %d", len(reapedAt))
+	}
+	expectedReapAt := start.Add(15 * time.Second)
+	if !reapedAt[0].Equal(expectedReapAt) {
+		t.Fatalf("expected stale-lease reap at %v, got %v", expectedReapAt, reapedAt[0])
+	}
+}
+
+func TestExpiryWorkerDeletesDueRows(t *testing.T) {
+	now := normalizeTimestamp(time.Date(2026, time.March, 28, 12, 0, 0, 0, time.UTC))
+	b := newTestBot()
+	b.cleanupNowFn = func() time.Time { return now }
+
+	leaseTokenA := "lease-a"
+	leaseTokenB := "lease-b"
+	claimed := []*models.MessageExpiry{
+		{ID: 1, ChannelID: "channel-2", MessageID: "201", ExpiresAt: now.Add(-time.Second), Attempts: 1, LeaseToken: &leaseTokenB},
+		{ID: 2, ChannelID: "channel-1", MessageID: "101", ExpiresAt: now.Add(-3 * time.Second), Attempts: 1, LeaseToken: &leaseTokenA},
+		{ID: 3, ChannelID: "channel-1", MessageID: "102", ExpiresAt: now.Add(-2 * time.Second), Attempts: 1, LeaseToken: &leaseTokenA},
+	}
+
+	var deleteCalls []struct {
+		channelID  string
+		messageIDs []string
+	}
+	b.bulkDeleteMessagesFn = func(channelID string, messageIDs []string) error {
+		ids := append([]string(nil), messageIDs...)
+		deleteCalls = append(deleteCalls, struct {
+			channelID  string
+			messageIDs []string
+		}{channelID: channelID, messageIDs: ids})
+		return nil
+	}
+	b.deleteSingleMessageFn = func(channelID, messageID string) error {
+		deleteCalls = append(deleteCalls, struct {
+			channelID  string
+			messageIDs []string
+		}{channelID: channelID, messageIDs: []string{messageID}})
+		return nil
+	}
+
+	var finalized [][]int64
+	b.deleteClaimedMessageExpiriesFn = func(ctx context.Context, claimed []*models.MessageExpiry) (int64, error) {
+		ids := make([]int64, 0, len(claimed))
+		for _, expiry := range claimed {
+			ids = append(ids, expiry.ID)
+		}
+		finalized = append(finalized, ids)
+		return int64(len(claimed)), nil
+	}
+	b.releaseClaimedMessageExpiriesFn = func(context.Context, []*models.MessageExpiry, time.Duration, string) (int64, error) {
+		t.Fatal("worker should not release due rows on successful delete")
+		return 0, nil
+	}
+	b.markClaimedMessageExpiriesFailedFn = func(context.Context, []*models.MessageExpiry, string) (int64, error) {
+		t.Fatal("worker should not fail due rows on successful delete")
+		return 0, nil
+	}
+
+	if err := b.processClaimedMessageExpiries(context.Background(), claimed); err != nil {
+		t.Fatalf("processClaimedMessageExpiries returned error: %v", err)
+	}
+
+	if len(deleteCalls) != 2 {
+		t.Fatalf("expected 2 grouped delete calls, got %d", len(deleteCalls))
+	}
+	if deleteCalls[0].channelID != "channel-1" || len(deleteCalls[0].messageIDs) != 2 || deleteCalls[0].messageIDs[0] != "101" || deleteCalls[0].messageIDs[1] != "102" {
+		t.Fatalf("expected first delete call to batch channel-1 messages in expiry order, got %+v", deleteCalls[0])
+	}
+	if deleteCalls[1].channelID != "channel-2" || len(deleteCalls[1].messageIDs) != 1 || deleteCalls[1].messageIDs[0] != "201" {
+		t.Fatalf("expected second delete call to target channel-2, got %+v", deleteCalls[1])
+	}
+	if len(finalized) != 2 {
+		t.Fatalf("expected 2 finalize calls, got %d", len(finalized))
+	}
+}
+
+func TestExpiryWorkerDeletesDueRowsInBatchesOf100(t *testing.T) {
+	now := normalizeTimestamp(time.Date(2026, time.March, 28, 12, 5, 0, 0, time.UTC))
+	b := newTestBot()
+	b.cleanupNowFn = func() time.Time { return now }
+	leaseToken := "lease-a"
+
+	claimed := make([]*models.MessageExpiry, 0, 205)
+	for i := 0; i < 205; i++ {
+		claimed = append(claimed, &models.MessageExpiry{
+			ID:         int64(i + 1),
+			ChannelID:  "channel-1",
+			MessageID:  fmt.Sprintf("msg-%03d", i+1),
+			ExpiresAt:  now.Add(-time.Duration(i+1) * time.Second),
+			Attempts:   1,
+			LeaseToken: &leaseToken,
+		})
+	}
+
+	var batchSizes []int
+	b.bulkDeleteMessagesFn = func(channelID string, messageIDs []string) error {
+		batchSizes = append(batchSizes, len(messageIDs))
+		return nil
+	}
+	b.deleteClaimedMessageExpiriesFn = func(ctx context.Context, claimed []*models.MessageExpiry) (int64, error) {
+		return int64(len(claimed)), nil
+	}
+	b.releaseClaimedMessageExpiriesFn = func(context.Context, []*models.MessageExpiry, time.Duration, string) (int64, error) {
+		t.Fatal("batched successful deletes should not release rows")
+		return 0, nil
+	}
+	b.markClaimedMessageExpiriesFailedFn = func(context.Context, []*models.MessageExpiry, string) (int64, error) {
+		t.Fatal("batched successful deletes should not fail rows")
+		return 0, nil
+	}
+
+	if err := b.processClaimedMessageExpiries(context.Background(), claimed); err != nil {
+		t.Fatalf("processClaimedMessageExpiries returned error: %v", err)
+	}
+	if len(batchSizes) != 3 {
+		t.Fatalf("expected 3 delete batches, got %d", len(batchSizes))
+	}
+	if batchSizes[0] != 100 || batchSizes[1] != 100 || batchSizes[2] != 5 {
+		t.Fatalf("expected delete batches [100 100 5], got %v", batchSizes)
+	}
+}
+
+func TestExpiryWorkerTreatsUnknownMessageAsSuccess(t *testing.T) {
+	now := normalizeTimestamp(time.Date(2026, time.March, 28, 12, 15, 0, 0, time.UTC))
+	b := newTestBot()
+	b.cleanupNowFn = func() time.Time { return now }
+	leaseToken := "lease-a"
+	claimed := []*models.MessageExpiry{{ID: 1, ChannelID: "channel-1", MessageID: "101", ExpiresAt: now.Add(-time.Second), Attempts: 1, LeaseToken: &leaseToken}}
+
+	b.deleteSingleMessageFn = func(channelID, messageID string) error {
+		return terminalChannelLookupError(http.StatusNotFound, 10008, "Unknown Message")
+	}
+
+	finalized := 0
+	b.deleteClaimedMessageExpiriesFn = func(ctx context.Context, claimed []*models.MessageExpiry) (int64, error) {
+		finalized += len(claimed)
+		return int64(len(claimed)), nil
+	}
+	b.releaseClaimedMessageExpiriesFn = func(context.Context, []*models.MessageExpiry, time.Duration, string) (int64, error) {
+		t.Fatal("unknown message should finalize instead of releasing")
+		return 0, nil
+	}
+	b.markClaimedMessageExpiriesFailedFn = func(context.Context, []*models.MessageExpiry, string) (int64, error) {
+		t.Fatal("unknown message should finalize instead of failing")
+		return 0, nil
+	}
+
+	if err := b.processClaimedMessageExpiries(context.Background(), claimed); err != nil {
+		t.Fatalf("processClaimedMessageExpiries returned error: %v", err)
+	}
+	if finalized != 1 {
+		t.Fatalf("expected unknown-message row to finalize once, got %d", finalized)
+	}
+}
+
+func TestExpiryWorkerRetriesOn429(t *testing.T) {
+	now := normalizeTimestamp(time.Date(2026, time.March, 28, 12, 30, 0, 0, time.UTC))
+	b := newTestBot()
+	b.cleanupNowFn = func() time.Time { return now }
+	leaseToken := "lease-a"
+	claimed := []*models.MessageExpiry{{ID: 1, ChannelID: "channel-1", MessageID: "101", ExpiresAt: now.Add(-time.Second), Attempts: 3, LeaseToken: &leaseToken}}
+
+	b.deleteSingleMessageFn = func(channelID, messageID string) error {
+		return &discordgo.RESTError{
+			Response: &http.Response{StatusCode: http.StatusTooManyRequests, Header: http.Header{"Retry-After": []string{"2.5"}}},
+			Message:  &discordgo.APIErrorMessage{Code: 0, Message: "rate limited"},
+		}
+	}
+
+	var releasedDelay time.Duration
+	var releasedError string
+	b.releaseClaimedMessageExpiriesFn = func(ctx context.Context, claimed []*models.MessageExpiry, retryDelay time.Duration, lastError string) (int64, error) {
+		releasedDelay = retryDelay
+		releasedError = lastError
+		return int64(len(claimed)), nil
+	}
+	b.deleteClaimedMessageExpiriesFn = func(context.Context, []*models.MessageExpiry) (int64, error) {
+		t.Fatal("429 should not finalize claimed rows")
+		return 0, nil
+	}
+	b.markClaimedMessageExpiriesFailedFn = func(context.Context, []*models.MessageExpiry, string) (int64, error) {
+		t.Fatal("429 should not mark claimed rows failed")
+		return 0, nil
+	}
+
+	if err := b.processClaimedMessageExpiries(context.Background(), claimed); err != nil {
+		t.Fatalf("processClaimedMessageExpiries returned error: %v", err)
+	}
+	if releasedDelay != 2500*time.Millisecond {
+		t.Fatalf("expected release delay from Retry-After header, got %v", releasedDelay)
+	}
+	if releasedError == "" {
+		t.Fatal("expected release to preserve last error")
+	}
+}
+
+func TestExpiryWorkerRetriesWithoutRetryHeader(t *testing.T) {
+	now := normalizeTimestamp(time.Date(2026, time.March, 28, 12, 35, 0, 0, time.UTC))
+	b := newTestBot()
+	b.cleanupNowFn = func() time.Time { return now }
+	leaseToken := "lease-a"
+	claimed := []*models.MessageExpiry{{ID: 1, ChannelID: "channel-1", MessageID: "101", ExpiresAt: now.Add(-time.Second), Attempts: 3, LeaseToken: &leaseToken}}
+
+	b.deleteSingleMessageFn = func(channelID, messageID string) error {
+		return &discordgo.RESTError{
+			Response: &http.Response{StatusCode: http.StatusTooManyRequests, Header: http.Header{}},
+			Message:  &discordgo.APIErrorMessage{Code: 0, Message: "rate limited"},
+		}
+	}
+
+	var releasedDelay time.Duration
+	var releasedError string
+	b.releaseClaimedMessageExpiriesFn = func(ctx context.Context, claimed []*models.MessageExpiry, retryDelay time.Duration, lastError string) (int64, error) {
+		releasedDelay = retryDelay
+		releasedError = lastError
+		return int64(len(claimed)), nil
+	}
+	b.deleteClaimedMessageExpiriesFn = func(context.Context, []*models.MessageExpiry) (int64, error) {
+		t.Fatal("429 without retry headers should not finalize claimed rows")
+		return 0, nil
+	}
+	b.markClaimedMessageExpiriesFailedFn = func(context.Context, []*models.MessageExpiry, string) (int64, error) {
+		t.Fatal("429 without retry headers should not mark claimed rows failed")
+		return 0, nil
+	}
+
+	if err := b.processClaimedMessageExpiries(context.Background(), claimed); err != nil {
+		t.Fatalf("processClaimedMessageExpiries returned error: %v", err)
+	}
+	if releasedDelay != computeExpiryRetryDelay(claimed[0].Attempts) {
+		t.Fatalf("expected fallback exponential retry delay %v, got %v", computeExpiryRetryDelay(claimed[0].Attempts), releasedDelay)
+	}
+	if releasedError == "" {
+		t.Fatal("expected release to preserve last error")
+	}
+}
+
+func TestExpiryWorkerRetriesOnServerError(t *testing.T) {
+	now := normalizeTimestamp(time.Date(2026, time.March, 28, 12, 40, 0, 0, time.UTC))
+	b := newTestBot()
+	b.cleanupNowFn = func() time.Time { return now }
+	leaseToken := "lease-a"
+	claimed := []*models.MessageExpiry{{ID: 1, ChannelID: "channel-1", MessageID: "101", ExpiresAt: now.Add(-time.Second), Attempts: 2, LeaseToken: &leaseToken}}
+
+	b.deleteSingleMessageFn = func(channelID, messageID string) error {
+		return &discordgo.RESTError{
+			Response: &http.Response{StatusCode: http.StatusBadGateway},
+			Message:  &discordgo.APIErrorMessage{Code: 0, Message: "bad gateway"},
+		}
+	}
+
+	var releasedDelay time.Duration
+	var releasedError string
+	b.releaseClaimedMessageExpiriesFn = func(ctx context.Context, claimed []*models.MessageExpiry, retryDelay time.Duration, lastError string) (int64, error) {
+		releasedDelay = retryDelay
+		releasedError = lastError
+		return int64(len(claimed)), nil
+	}
+	b.deleteClaimedMessageExpiriesFn = func(context.Context, []*models.MessageExpiry) (int64, error) {
+		t.Fatal("5xx delete failure should not finalize claimed rows")
+		return 0, nil
+	}
+	b.markClaimedMessageExpiriesFailedFn = func(context.Context, []*models.MessageExpiry, string) (int64, error) {
+		t.Fatal("5xx delete failure should not mark claimed rows failed")
+		return 0, nil
+	}
+
+	if err := b.processClaimedMessageExpiries(context.Background(), claimed); err != nil {
+		t.Fatalf("processClaimedMessageExpiries returned error: %v", err)
+	}
+	if releasedDelay != computeExpiryRetryDelay(claimed[0].Attempts) {
+		t.Fatalf("expected fallback exponential retry delay %v, got %v", computeExpiryRetryDelay(claimed[0].Attempts), releasedDelay)
+	}
+	if releasedError == "" {
+		t.Fatal("expected release to preserve last error")
+	}
+}
+
+func TestExpiryWorkerRetriesWhenDeleteResultMissing(t *testing.T) {
+	now := normalizeTimestamp(time.Date(2026, time.March, 28, 12, 42, 0, 0, time.UTC))
+	b := newTestBot()
+	b.cleanupNowFn = func() time.Time { return now }
+	leaseToken := "lease-a"
+	claimed := []*models.MessageExpiry{{ID: 1, ChannelID: "channel-1", MessageID: "101", ExpiresAt: now.Add(-time.Second), Attempts: 4, LeaseToken: &leaseToken}}
+
+	b.deleteChannelMessagesDetailedFn = func(channelID string, messageIDs []string) []messageDeleteResult {
+		if channelID != "channel-1" {
+			t.Fatalf("unexpected channelID %q", channelID)
+		}
+		if len(messageIDs) != 1 || messageIDs[0] != "101" {
+			t.Fatalf("unexpected delete message IDs: %v", messageIDs)
+		}
+		return nil
+	}
+
+	var releasedDelay time.Duration
+	var releasedError string
+	b.releaseClaimedMessageExpiriesFn = func(ctx context.Context, claimed []*models.MessageExpiry, retryDelay time.Duration, lastError string) (int64, error) {
+		releasedDelay = retryDelay
+		releasedError = lastError
+		return int64(len(claimed)), nil
+	}
+	b.deleteClaimedMessageExpiriesFn = func(context.Context, []*models.MessageExpiry) (int64, error) {
+		t.Fatal("missing delete result should not finalize claimed rows")
+		return 0, nil
+	}
+	b.markClaimedMessageExpiriesFailedFn = func(context.Context, []*models.MessageExpiry, string) (int64, error) {
+		t.Fatal("missing delete result should not mark claimed rows failed")
+		return 0, nil
+	}
+
+	if err := b.processClaimedMessageExpiries(context.Background(), claimed); err != nil {
+		t.Fatalf("processClaimedMessageExpiries returned error: %v", err)
+	}
+	if releasedDelay != computeExpiryRetryDelay(claimed[0].Attempts) {
+		t.Fatalf("expected missing-result fallback retry delay %v, got %v", computeExpiryRetryDelay(claimed[0].Attempts), releasedDelay)
+	}
+	if releasedError != "delete wrapper returned no result" {
+		t.Fatalf("expected missing-result error reason, got %q", releasedError)
+	}
+}
+
+func TestExpiryWorkerMarksUnknownChannelDeleteFailuresPermanent(t *testing.T) {
+	now := normalizeTimestamp(time.Date(2026, time.March, 28, 12, 45, 0, 0, time.UTC))
+	b := newTestBot()
+	b.cleanupNowFn = func() time.Time { return now }
+	leaseToken := "lease-a"
+	claimed := []*models.MessageExpiry{{ID: 1, ChannelID: "channel-1", MessageID: "101", ExpiresAt: now.Add(-time.Second), Attempts: 1, LeaseToken: &leaseToken}}
+
+	b.deleteSingleMessageFn = func(channelID, messageID string) error {
+		return terminalChannelLookupError(http.StatusNotFound, 10003, "Unknown Channel")
+	}
+
+	failed := 0
+	b.markClaimedMessageExpiriesFailedFn = func(ctx context.Context, claimed []*models.MessageExpiry, lastError string) (int64, error) {
+		failed += len(claimed)
+		if lastError == "" {
+			t.Fatal("expected permanent failure to preserve last error")
+		}
+		return int64(len(claimed)), nil
+	}
+	b.deleteClaimedMessageExpiriesFn = func(context.Context, []*models.MessageExpiry) (int64, error) {
+		t.Fatal("permanent delete failure should not finalize rows")
+		return 0, nil
+	}
+	b.releaseClaimedMessageExpiriesFn = func(context.Context, []*models.MessageExpiry, time.Duration, string) (int64, error) {
+		t.Fatal("permanent delete failure should not release rows")
+		return 0, nil
+	}
+
+	if err := b.processClaimedMessageExpiries(context.Background(), claimed); err != nil {
+		t.Fatalf("processClaimedMessageExpiries returned error: %v", err)
+	}
+	if failed != 1 {
+		t.Fatalf("expected permanent delete failure to mark one row failed, got %d", failed)
+	}
+}
+
+func TestExpiryWorkerRetriesTemporaryPermissionDeleteFailures(t *testing.T) {
+	tests := []struct {
+		name string
+		err  error
+	}{
+		{name: "missing access", err: terminalChannelLookupError(http.StatusForbidden, 50001, "Missing Access")},
+		{name: "missing permissions", err: terminalChannelLookupError(http.StatusForbidden, 50013, "Missing Permissions")},
+		{name: "generic forbidden", err: &discordgo.RESTError{Response: &http.Response{StatusCode: http.StatusForbidden}}},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			now := normalizeTimestamp(time.Date(2026, time.March, 28, 12, 50, 0, 0, time.UTC))
+			b := newTestBot()
+			b.cleanupNowFn = func() time.Time { return now }
+			leaseToken := "lease-a"
+			claimed := []*models.MessageExpiry{{ID: 1, ChannelID: "channel-1", MessageID: "101", ExpiresAt: now.Add(-time.Second), Attempts: 2, LeaseToken: &leaseToken}}
+
+			b.deleteSingleMessageFn = func(channelID, messageID string) error {
+				return test.err
+			}
+
+			var releasedDelay time.Duration
+			var releasedError string
+			b.releaseClaimedMessageExpiriesFn = func(ctx context.Context, claimed []*models.MessageExpiry, retryDelay time.Duration, lastError string) (int64, error) {
+				releasedDelay = retryDelay
+				releasedError = lastError
+				return int64(len(claimed)), nil
+			}
+			b.deleteClaimedMessageExpiriesFn = func(context.Context, []*models.MessageExpiry) (int64, error) {
+				t.Fatal("temporary permission delete failures should not finalize rows")
+				return 0, nil
+			}
+			b.markClaimedMessageExpiriesFailedFn = func(context.Context, []*models.MessageExpiry, string) (int64, error) {
+				t.Fatal("temporary permission delete failures should not mark rows failed")
+				return 0, nil
+			}
+
+			if err := b.processClaimedMessageExpiries(context.Background(), claimed); err != nil {
+				t.Fatalf("processClaimedMessageExpiries returned error: %v", err)
+			}
+			if releasedDelay != computeExpiryRetryDelay(claimed[0].Attempts) {
+				t.Fatalf("expected permission retry delay %v, got %v", computeExpiryRetryDelay(claimed[0].Attempts), releasedDelay)
+			}
+			if releasedError == "" {
+				t.Fatal("expected permission retry to preserve last error")
+			}
+		})
+	}
+}
+
+func TestExpiryWorkerSkipsStaleGeneration(t *testing.T) {
+	now := normalizeTimestamp(time.Date(2026, time.March, 28, 13, 0, 0, 0, time.UTC))
+	b := newTestBot()
+	b.cleanupNowFn = func() time.Time { return now }
+	leaseToken := "lease-a"
+	claimed := []*models.MessageExpiry{{
+		ID:               1,
+		GuildID:          "guild-1",
+		ChannelID:        "channel-1",
+		MessageID:        "101",
+		CreatedAt:        now.Add(-10 * time.Minute),
+		ExpiresAt:        now.Add(-5 * time.Minute),
+		ConfigGeneration: 4,
+		Attempts:         1,
+		LeaseToken:       &leaseToken,
+	}}
+
+	b.getChannelConfigFn = func(guildID, channelID string) (*models.Channel, error) {
+		if guildID != "guild-1" || channelID != "channel-1" {
+			return nil, fmt.Errorf("unexpected config lookup: %s/%s", guildID, channelID)
+		}
+		return &models.Channel{
+			GuildID:          guildID,
+			ChannelID:        channelID,
+			Enabled:          true,
+			Option:           CleanupModeTimer,
+			Interval:         300,
+			ConfigGeneration: 5,
+		}, nil
+	}
+
+	deleteCalls := 0
+	b.deleteSingleMessageFn = func(channelID, messageID string) error {
+		deleteCalls++
+		return nil
+	}
+	b.bulkDeleteMessagesFn = func(channelID string, messageIDs []string) error {
+		deleteCalls++
+		return nil
+	}
+
+	finalized := 0
+	b.deleteClaimedMessageExpiriesFn = func(ctx context.Context, claimed []*models.MessageExpiry) (int64, error) {
+		finalized += len(claimed)
+		if len(claimed) != 1 || claimed[0].ID != 1 {
+			t.Fatalf("expected stale claim to finalize directly, got %+v", claimed)
+		}
+		return int64(len(claimed)), nil
+	}
+	b.releaseClaimedMessageExpiriesFn = func(context.Context, []*models.MessageExpiry, time.Duration, string) (int64, error) {
+		t.Fatal("stale claimed rows should finalize instead of releasing")
+		return 0, nil
+	}
+	b.markClaimedMessageExpiriesFailedFn = func(context.Context, []*models.MessageExpiry, string) (int64, error) {
+		t.Fatal("stale claimed rows should finalize instead of failing")
+		return 0, nil
+	}
+
+	if err := b.processClaimedMessageExpiries(context.Background(), claimed); err != nil {
+		t.Fatalf("processClaimedMessageExpiries returned error: %v", err)
+	}
+	if deleteCalls != 0 {
+		t.Fatalf("expected stale claimed rows to skip Discord deletion, got %d delete calls", deleteCalls)
+	}
+	if finalized != 1 {
+		t.Fatalf("expected stale claimed rows to finalize once, got %d", finalized)
+	}
+}
+
+func TestExpiryWorkerDoesNotDeleteLaterExpiryBeforeDue(t *testing.T) {
+	now := normalizeTimestamp(time.Date(2026, time.March, 28, 13, 30, 0, 0, time.UTC))
+	b := newTestBot()
+	b.cleanupNowFn = func() time.Time { return now }
+	leaseToken := "lease-a"
+	claimed := []*models.MessageExpiry{
+		{ID: 1, ChannelID: "channel-1", MessageID: "101", ExpiresAt: now.Add(-2 * time.Second), Attempts: 1, LeaseToken: &leaseToken},
+		{ID: 2, ChannelID: "channel-1", MessageID: "102", ExpiresAt: now.Add(2 * time.Second), Attempts: 2, LeaseToken: &leaseToken},
+	}
+
+	deleteCalls := 0
+	var deletedIDs []string
+	b.deleteChannelMessagesDetailedFn = func(channelID string, messageIDs []string) []messageDeleteResult {
+		deleteCalls++
+		if channelID != "channel-1" {
+			t.Fatalf("unexpected delete channel %s", channelID)
+		}
+		deletedIDs = append([]string(nil), messageIDs...)
+		results := make([]messageDeleteResult, 0, len(messageIDs))
+		for _, messageID := range messageIDs {
+			results = append(results, messageDeleteResult{messageID: messageID, outcome: messageDeleteOutcomeDeleted})
+		}
+		return results
+	}
+
+	var finalized []int64
+	b.deleteClaimedMessageExpiriesFn = func(ctx context.Context, claimed []*models.MessageExpiry) (int64, error) {
+		for _, expiry := range claimed {
+			finalized = append(finalized, expiry.ID)
+		}
+		return int64(len(claimed)), nil
+	}
+	released := 0
+	var releasedIDs []int64
+	var releasedDelay time.Duration
+	b.releaseClaimedMessageExpiriesFn = func(ctx context.Context, claimed []*models.MessageExpiry, retryDelay time.Duration, lastError string) (int64, error) {
+		released += len(claimed)
+		releasedDelay = retryDelay
+		for _, expiry := range claimed {
+			releasedIDs = append(releasedIDs, expiry.ID)
+		}
+		if lastError == "" {
+			t.Fatal("expected future claimed row release to preserve a reason")
+		}
+		return int64(len(claimed)), nil
+	}
+	b.markClaimedMessageExpiriesFailedFn = func(context.Context, []*models.MessageExpiry, string) (int64, error) {
+		t.Fatal("future claimed rows should be released, not failed")
+		return 0, nil
+	}
+	b.cleanupWaitFn = func(_ context.Context, delay time.Duration) bool {
+		if delay != 2*time.Second {
+			t.Fatalf("expected worker to wait until later expiry, got %v", delay)
+		}
+		return true
+	}
+
+	if err := b.processClaimedMessageExpiries(context.Background(), claimed); err != nil {
+		t.Fatalf("processClaimedMessageExpiries returned error: %v", err)
+	}
+	if deleteCalls != 1 {
+		t.Fatalf("expected exactly one delete call for already-due rows, got %d", deleteCalls)
+	}
+	if len(deletedIDs) != 1 || deletedIDs[0] != "101" {
+		t.Fatalf("expected only due message 101 to delete immediately, got %v", deletedIDs)
+	}
+	if len(finalized) != 1 || finalized[0] != 1 {
+		t.Fatalf("expected only due row to finalize, got %v", finalized)
+	}
+	if released != 1 || len(releasedIDs) != 1 || releasedIDs[0] != 2 {
+		t.Fatalf("expected only later row to release, got count=%d ids=%v", released, releasedIDs)
+	}
+	if releasedDelay != 2*time.Second {
+		t.Fatalf("expected later row release delay 2s, got %v", releasedDelay)
+	}
+}
