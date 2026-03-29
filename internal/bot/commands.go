@@ -322,7 +322,8 @@ func (b *Bot) applyAutoCleanupConfig(channel *discordgo.Channel, mode string, in
 	observedOwner := b.currentCleanupTask(taskKey)
 	var previousConfig *models.Channel
 	previousSnapshotKnown := observedOwner != nil
-	if observedOwner == nil {
+	persistedSnapshotLoaded := false
+	if (observedOwner == nil || mode == CleanupModeTimer) && (b.getChannelConfigFn != nil || b.db != nil) {
 		var err error
 		previousConfig, err = b.getChannelConfig(channel.GuildID, channel.ID)
 		if err != nil {
@@ -331,6 +332,7 @@ func (b *Bot) applyAutoCleanupConfig(channel *discordgo.Channel, mode string, in
 			previousSnapshotKnown = false
 		} else {
 			previousSnapshotKnown = true
+			persistedSnapshotLoaded = true
 		}
 	}
 	config := &models.ChannelConfig{
@@ -345,12 +347,15 @@ func (b *Bot) applyAutoCleanupConfig(channel *discordgo.Channel, mode string, in
 	if observedOwner != nil {
 		previousModeHint = observedOwner.Mode
 	}
-	previousMode := previousModeHint
-	hadTimerConfig := previousMode == CleanupModeTimer
-	if previousConfig != nil && previousConfig.Enabled {
-		normalizedMode, err := normalizePersistedCleanupConfig(previousConfig.Option, previousConfig.Interval)
-		if err == nil {
-			hadTimerConfig = normalizedMode == CleanupModeTimer
+	hadTimerConfig := previousModeHint == CleanupModeTimer
+	if persistedSnapshotLoaded {
+		if previousConfig != nil && previousConfig.Enabled {
+			normalizedMode, err := normalizePersistedCleanupConfig(previousConfig.Option, previousConfig.Interval)
+			if err == nil {
+				hadTimerConfig = normalizedMode == CleanupModeTimer
+			}
+		} else {
+			hadTimerConfig = false
 		}
 	}
 

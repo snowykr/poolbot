@@ -928,6 +928,71 @@ func TestTimerConfigChangeRequeuesActiveRowsWhenPreviousSnapshotLookupFails(t *t
 	}
 }
 
+func TestTimerConfigChangeRequeuesActiveRowsWhenObservedOwnerIsStaleInactive(t *testing.T) {
+	b := newTestBot()
+	channel := &discordgo.Channel{ID: "channel-1", GuildID: "guild-1", Name: "general"}
+	taskKey := fmt.Sprintf("%s:%s", channel.GuildID, channel.ID)
+	b.cleanupTasks[taskKey] = &CleanupTask{ChannelID: channel.ID, Interval: 300, Mode: CleanupModeInactive}
+
+	newGeneration := int64(5)
+	lookupCalls := 0
+	atomicReplaceCalls := 0
+	regularReplaceCalls := 0
+	recoveryCalls := 0
+
+	b.getChannelConfigFn = func(guildID, channelID string) (*models.Channel, error) {
+		lookupCalls++
+		if guildID != channel.GuildID || channelID != channel.ID {
+			return nil, fmt.Errorf("unexpected config lookup: %s/%s", guildID, channelID)
+		}
+		return &models.Channel{
+			GuildID:          guildID,
+			ChannelID:        channelID,
+			Enabled:          true,
+			Option:           CleanupModeTimer,
+			Interval:         600,
+			ConfigGeneration: 4,
+		}, nil
+	}
+	b.replaceTimerConfigAndRequeueMessageExpiriesFn = func(config *models.ChannelConfig, _ time.Time) error {
+		atomicReplaceCalls++
+		if config.Option != CleanupModeTimer || config.Interval != 300 {
+			return fmt.Errorf("unexpected atomic replacement config: %+v", config)
+		}
+		config.ConfigGeneration = &newGeneration
+		return nil
+	}
+	b.replaceChannelConfigFn = func(config *models.ChannelConfig, _ time.Time) error {
+		regularReplaceCalls++
+		return fmt.Errorf("stale observed owner should not bypass atomic timer requeue: %+v", config)
+	}
+	b.launchTimerStartupRestoreFn = func(guildID, channelID string, firstSweepDelay time.Duration) {
+		recoveryCalls++
+		if guildID != channel.GuildID || channelID != channel.ID {
+			t.Fatalf("unexpected timer queue recovery target: %s/%s", guildID, channelID)
+		}
+		if firstSweepDelay != 0 {
+			t.Fatalf("expected immediate timer queue recovery launch, got %v", firstSweepDelay)
+		}
+	}
+
+	if err := b.applyAutoCleanupConfig(channel, CleanupModeTimer, 300); err != nil {
+		t.Fatalf("applyAutoCleanupConfig returned error: %v", err)
+	}
+	if lookupCalls != 1 {
+		t.Fatalf("expected 1 persisted config lookup, got %d", lookupCalls)
+	}
+	if atomicReplaceCalls != 1 {
+		t.Fatalf("expected 1 atomic timer replacement, got %d", atomicReplaceCalls)
+	}
+	if regularReplaceCalls != 0 {
+		t.Fatalf("expected stale observed owner not to use plain config replace, got %d", regularReplaceCalls)
+	}
+	if recoveryCalls != 0 {
+		t.Fatalf("expected existing timer config change to requeue in place without startup recovery, got %d launches", recoveryCalls)
+	}
+}
+
 func TestTimerDisableInvalidatesPendingRows(t *testing.T) {
 	t.Run("disable removes pending timer rows", func(t *testing.T) {
 		b := newTestBot()
@@ -1077,8 +1142,8 @@ func TestApplyAutoCleanupConfigReplacesObservedInactiveOwnerOnTransientTimerVali
 	if err := b.applyAutoCleanupConfig(channel, CleanupModeTimer, 600); err != nil {
 		t.Fatalf("applyAutoCleanupConfig returned error: %v", err)
 	}
-	if lookupCalls != 0 {
-		t.Fatalf("expected timer mode to skip legacy validation lookups, got %d", lookupCalls)
+	if lookupCalls != 1 {
+		t.Fatalf("expected timer mode to re-read persisted config once before choosing queue recovery, got %d", lookupCalls)
 	}
 	if recoveryCalls != 1 {
 		t.Fatalf("expected 1 timer queue recovery launch, got %d", recoveryCalls)
@@ -1292,6 +1357,7 @@ func TestApplyAutoCleanupConfigReplacesObservedTimerOwnerOnTransientTimerValidat
 	b.cleanupTasks[taskKey] = observedTask
 
 	lookupCalls := 0
+	recoveryCalls := 0
 	b.replaceChannelConfigFn = func(config *models.ChannelConfig, now time.Time) error {
 		if config.GuildID != channel.GuildID || config.ChannelID != channel.ID {
 			t.Fatalf("unexpected config write target: %+v", config)
@@ -1308,12 +1374,24 @@ func TestApplyAutoCleanupConfigReplacesObservedTimerOwnerOnTransientTimerValidat
 		lookupCalls++
 		return nil, fmt.Errorf("temporary db error")
 	}
+	b.launchTimerStartupRestoreFn = func(guildID, channelID string, firstSweepDelay time.Duration) {
+		recoveryCalls++
+		if guildID != channel.GuildID || channelID != channel.ID {
+			t.Fatalf("unexpected timer queue recovery target: %s/%s", guildID, channelID)
+		}
+		if firstSweepDelay != 0 {
+			t.Fatalf("expected immediate timer queue recovery launch, got %v", firstSweepDelay)
+		}
+	}
 
 	if err := b.applyAutoCleanupConfig(channel, CleanupModeTimer, 600); err != nil {
 		t.Fatalf("applyAutoCleanupConfig returned error: %v", err)
 	}
-	if lookupCalls != 0 {
-		t.Fatalf("expected timer mode to skip legacy validation lookups, got %d", lookupCalls)
+	if lookupCalls != 1 {
+		t.Fatalf("expected timer mode to re-read persisted config once before choosing queue recovery, got %d", lookupCalls)
+	}
+	if recoveryCalls != 1 {
+		t.Fatalf("expected timer mode to launch one queue recovery after snapshot lookup failure, got %d", recoveryCalls)
 	}
 	if observedCancelled != 1 {
 		t.Fatalf("expected observed timer owner to be cancelled once, got %d cancellations", observedCancelled)
@@ -1481,6 +1559,7 @@ func TestApplyAutoCleanupConfigReplacesObservedSameIntervalTimerOwnerOnTransient
 	b.cleanupTasks[taskKey] = observedTask
 
 	lookupCalls := 0
+	recoveryCalls := 0
 	b.replaceChannelConfigFn = func(config *models.ChannelConfig, now time.Time) error {
 		if config.GuildID != channel.GuildID || config.ChannelID != channel.ID {
 			t.Fatalf("unexpected config write target: %+v", config)
@@ -1495,12 +1574,24 @@ func TestApplyAutoCleanupConfigReplacesObservedSameIntervalTimerOwnerOnTransient
 		lookupCalls++
 		return nil, fmt.Errorf("temporary db error")
 	}
+	b.launchTimerStartupRestoreFn = func(guildID, channelID string, firstSweepDelay time.Duration) {
+		recoveryCalls++
+		if guildID != channel.GuildID || channelID != channel.ID {
+			t.Fatalf("unexpected timer queue recovery target: %s/%s", guildID, channelID)
+		}
+		if firstSweepDelay != 0 {
+			t.Fatalf("expected immediate timer queue recovery launch, got %v", firstSweepDelay)
+		}
+	}
 
 	if err := b.applyAutoCleanupConfig(channel, CleanupModeTimer, 600); err != nil {
 		t.Fatalf("applyAutoCleanupConfig returned error: %v", err)
 	}
-	if lookupCalls != 0 {
-		t.Fatalf("expected timer mode to skip legacy validation lookups, got %d", lookupCalls)
+	if lookupCalls != 1 {
+		t.Fatalf("expected timer mode to re-read persisted config once before choosing queue recovery, got %d", lookupCalls)
+	}
+	if recoveryCalls != 1 {
+		t.Fatalf("expected timer mode to launch one queue recovery after snapshot lookup failure, got %d", recoveryCalls)
 	}
 	if observedCancelled != 1 {
 		t.Fatalf("expected observed timer owner to be cancelled once, got %d cancellations", observedCancelled)
