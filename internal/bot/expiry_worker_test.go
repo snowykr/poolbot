@@ -679,7 +679,74 @@ func TestExpiryWorkerSkipsStaleGeneration(t *testing.T) {
 	}
 }
 
-func TestExpiryWorkerDoesNotDeleteLaterExpiryBeforeDue(t *testing.T) {
+func TestExpiryWorkerWaitsBrieflyForNearlyDueExpiry(t *testing.T) {
+	now := normalizeTimestamp(time.Date(2026, time.March, 28, 13, 30, 0, 0, time.UTC))
+	b := newTestBot()
+	b.cleanupNowFn = func() time.Time { return now }
+	leaseToken := "lease-a"
+	claimed := []*models.MessageExpiry{
+		{ID: 1, ChannelID: "channel-1", MessageID: "101", ExpiresAt: now.Add(-2 * time.Second), Attempts: 1, LeaseToken: &leaseToken},
+		{ID: 2, ChannelID: "channel-1", MessageID: "102", ExpiresAt: now.Add(200 * time.Millisecond), Attempts: 2, LeaseToken: &leaseToken},
+	}
+
+	deleteCalls := 0
+	var deletedIDs []string
+	b.deleteChannelMessagesDetailedFn = func(channelID string, messageIDs []string) []messageDeleteResult {
+		deleteCalls++
+		if channelID != "channel-1" {
+			t.Fatalf("unexpected delete channel %s", channelID)
+		}
+		deletedIDs = append([]string(nil), messageIDs...)
+		results := make([]messageDeleteResult, 0, len(messageIDs))
+		for _, messageID := range messageIDs {
+			results = append(results, messageDeleteResult{messageID: messageID, outcome: messageDeleteOutcomeDeleted})
+		}
+		return results
+	}
+
+	var finalized []int64
+	b.deleteClaimedMessageExpiriesFn = func(ctx context.Context, claimed []*models.MessageExpiry) (int64, error) {
+		for _, expiry := range claimed {
+			finalized = append(finalized, expiry.ID)
+		}
+		return int64(len(claimed)), nil
+	}
+	b.releaseClaimedMessageExpiriesFn = func(context.Context, []*models.MessageExpiry, time.Duration, string) (int64, error) {
+		t.Fatal("nearly-due row should be waited on and finalized, not released")
+		return 0, nil
+	}
+	b.markClaimedMessageExpiriesFailedFn = func(context.Context, []*models.MessageExpiry, string) (int64, error) {
+		t.Fatal("nearly-due row should not be marked failed")
+		return 0, nil
+	}
+	waitCalls := 0
+	b.cleanupWaitFn = func(_ context.Context, delay time.Duration) bool {
+		waitCalls++
+		if delay != 200*time.Millisecond {
+			t.Fatalf("expected worker to wait only until nearly-due expiry, got %v", delay)
+		}
+		now = now.Add(delay)
+		return true
+	}
+
+	if err := b.processClaimedMessageExpiries(context.Background(), claimed); err != nil {
+		t.Fatalf("processClaimedMessageExpiries returned error: %v", err)
+	}
+	if waitCalls != 1 {
+		t.Fatalf("expected exactly one short wait, got %d", waitCalls)
+	}
+	if deleteCalls != 2 {
+		t.Fatalf("expected two delete calls after short wait, got %d", deleteCalls)
+	}
+	if len(deletedIDs) != 1 || deletedIDs[0] != "102" {
+		t.Fatalf("expected second delete call to target nearly-due message 102, got %v", deletedIDs)
+	}
+	if len(finalized) != 2 || finalized[0] != 1 || finalized[1] != 2 {
+		t.Fatalf("expected both rows to finalize in order, got %v", finalized)
+	}
+}
+
+func TestExpiryWorkerDoesNotHoldLeasePastBatchingMaxDelay(t *testing.T) {
 	now := normalizeTimestamp(time.Date(2026, time.March, 28, 13, 30, 0, 0, time.UTC))
 	b := newTestBot()
 	b.cleanupNowFn = func() time.Time { return now }
@@ -730,10 +797,8 @@ func TestExpiryWorkerDoesNotDeleteLaterExpiryBeforeDue(t *testing.T) {
 		return 0, nil
 	}
 	b.cleanupWaitFn = func(_ context.Context, delay time.Duration) bool {
-		if delay != 2*time.Second {
-			t.Fatalf("expected worker to wait until later expiry, got %v", delay)
-		}
-		return true
+		t.Fatalf("worker should not hold the lease for %v when retry delay exceeds batching max", delay)
+		return false
 	}
 
 	if err := b.processClaimedMessageExpiries(context.Background(), claimed); err != nil {

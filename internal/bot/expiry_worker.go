@@ -143,20 +143,21 @@ func (b *Bot) processClaimedMessageExpiries(ctx context.Context, claimed []*mode
 
 			readyBatch, futureBatch := b.partitionReadyClaimedMessageExpiryBatch(remaining)
 			if len(readyBatch) == 0 {
-				ready, waitDelay := b.waitUntilClaimBatchDue(remaining)
-				if !ready {
-					if waitDelay > 0 {
-						if !b.waitForCleanupDelay(ctx, waitDelay) {
-							return ctx.Err()
-						}
-						readyBatch, futureBatch = b.partitionReadyClaimedMessageExpiryBatch(remaining)
+				shouldWait, retryDelay := b.waitUntilClaimBatchDue(remaining)
+				if shouldWait && retryDelay > 0 {
+					if !b.waitForCleanupDelay(ctx, retryDelay) {
+						return ctx.Err()
 					}
+					readyBatch, futureBatch = b.partitionReadyClaimedMessageExpiryBatch(remaining)
 					if len(readyBatch) == 0 {
-						if _, err := b.releaseClaimedMessageExpiries(ctx, remaining, waitDelay, fmt.Sprintf("claimed before expires_at; retrying in %s", waitDelay)); err != nil {
-							return err
-						}
-						break
+						_, retryDelay = b.waitUntilClaimBatchDue(remaining)
 					}
+				}
+				if len(readyBatch) == 0 {
+					if _, err := b.releaseClaimedMessageExpiries(ctx, remaining, retryDelay, fmt.Sprintf("claimed before expires_at; retrying in %s", retryDelay)); err != nil {
+						return err
+					}
+					break
 				}
 			}
 
@@ -341,7 +342,7 @@ func groupClaimedMessageExpiryBatches(claimed []*models.MessageExpiry) [][]*mode
 
 func (b *Bot) waitUntilClaimBatchDue(batch []*models.MessageExpiry) (bool, time.Duration) {
 	if len(batch) == 0 {
-		return true, 0
+		return false, 0
 	}
 
 	now := b.cleanupNow()
@@ -352,7 +353,7 @@ func (b *Bot) waitUntilClaimBatchDue(batch []*models.MessageExpiry) (bool, time.
 		}
 	}
 	if !earliest.After(now) {
-		return true, 0
+		return false, 0
 	}
 
 	waitDelay := earliest.Sub(now)
@@ -360,7 +361,7 @@ func (b *Bot) waitUntilClaimBatchDue(batch []*models.MessageExpiry) (bool, time.
 		return false, waitDelay
 	}
 
-	return false, waitDelay
+	return true, waitDelay
 }
 
 func classifyMessageDeleteError(err error) messageDeleteClassification {
