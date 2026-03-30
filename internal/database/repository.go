@@ -248,6 +248,7 @@ func (d *Database) ReplaceTimerConfigAndRequeueMessageExpiries(config *models.Ch
 	return nil
 }
 
+// RemoveChannelConfigAndInvalidateMessageExpiries removes a channel config and its queued expiry rows in one transaction.
 func (d *Database) RemoveChannelConfigAndInvalidateMessageExpiries(guildID, channelID string) error {
 	tx, err := d.db.Begin()
 	if err != nil {
@@ -284,6 +285,7 @@ func (d *Database) RemoveChannelConfigAndInvalidateMessageExpiries(guildID, chan
 	return nil
 }
 
+// RemoveTimerConfigIfMatchesAndInvalidateMessageExpiries removes a matching timer config and its queued expiry rows in one transaction.
 func (d *Database) RemoveTimerConfigIfMatchesAndInvalidateMessageExpiries(guildID, channelID string, expectedInterval int, expectedConfigGeneration int64) (bool, error) {
 	if expectedConfigGeneration < 1 {
 		expectedConfigGeneration = 1
