@@ -2207,9 +2207,9 @@ func TestDeleteClaimedMessageExpiries(t *testing.T) {
 
 		claimed := claimSingleMessageExpiry(t, db, "worker-delete")
 		authorized := authorizeSingleMessageExpiryForDelete(t, db, claimed)
-		affected, err := db.InvalidatePendingMessageExpiriesForChannel("guild-1", "channel-1")
+		affected, err := db.InvalidateMessageExpiriesForChannel("guild-1", "channel-1")
 		if err != nil {
-			t.Fatalf("InvalidatePendingMessageExpiriesForChannel returned error: %v", err)
+			t.Fatalf("InvalidateMessageExpiriesForChannel returned error: %v", err)
 		}
 		if affected != 1 {
 			t.Fatalf("expected timer teardown to remove 1 authorized row, got %d", affected)
@@ -2520,7 +2520,7 @@ func TestMarkClaimedMessageExpiriesFailed(t *testing.T) {
 	})
 }
 
-func TestInvalidatePendingMessageExpiriesForChannel(t *testing.T) {
+func TestInvalidateMessageExpiriesForChannel(t *testing.T) {
 	db := newTestDatabase(t)
 	now := time.Now().Add(-1 * time.Minute)
 	insertMessageExpiryRow(t, db.db, &models.MessageExpiry{
@@ -2593,9 +2593,9 @@ func TestInvalidatePendingMessageExpiriesForChannel(t *testing.T) {
 		State:            models.MessageExpiryStatePending,
 	})
 
-	affected, err := db.InvalidatePendingMessageExpiriesForChannel("guild-1", "channel-1")
+	affected, err := db.InvalidateMessageExpiriesForChannel("guild-1", "channel-1")
 	if err != nil {
-		t.Fatalf("InvalidatePendingMessageExpiriesForChannel returned error: %v", err)
+		t.Fatalf("InvalidateMessageExpiriesForChannel returned error: %v", err)
 	}
 	if affected != 4 {
 		t.Fatalf("expected 4 invalidated queued rows, got %d", affected)

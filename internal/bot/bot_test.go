@@ -6248,7 +6248,7 @@ func newTestBot() *Bot {
 		insertMissingMessageExpiryIfTimerConfigMatchesFn: func(*models.MessageExpiry, int, int64) (bool, error) {
 			return false, nil
 		},
-		invalidatePendingMessageExpiriesForChannelFn: func(string, string) (int64, error) {
+		invalidateMessageExpiriesForChannelFn: func(string, string) (int64, error) {
 			return 0, nil
 		},
 		recomputePendingMessageExpiriesForChannelFn: func(string, string, time.Duration, int64) (int64, error) {

@@ -1068,7 +1068,7 @@ func TestTimerDisableInvalidatesPendingRows(t *testing.T) {
 			config.ConfigGeneration = &newGeneration
 			return nil
 		}
-		b.invalidatePendingMessageExpiriesForChannelFn = func(guildID, channelID string) (int64, error) {
+		b.invalidateMessageExpiriesForChannelFn = func(guildID, channelID string) (int64, error) {
 			invalidateCalls++
 			if guildID != channel.GuildID || channelID != channel.ID {
 				return 0, fmt.Errorf("unexpected invalidate target: %s/%s", guildID, channelID)
@@ -1163,7 +1163,7 @@ func TestApplyAutoCleanupConfigInactiveReloadsPersistedTimerSnapshotBeforeQueueT
 		return nil
 	}
 	invalidateCalls := 0
-	b.invalidatePendingMessageExpiriesForChannelFn = func(guildID, channelID string) (int64, error) {
+	b.invalidateMessageExpiriesForChannelFn = func(guildID, channelID string) (int64, error) {
 		invalidateCalls++
 		if guildID != channel.GuildID || channelID != channel.ID {
 			return 0, fmt.Errorf("unexpected invalidate target: %s/%s", guildID, channelID)
@@ -1239,7 +1239,7 @@ func TestApplyAutoCleanupConfigInactiveInvalidatesTimerQueueWhenSnapshotLookupFa
 		return nil
 	}
 	invalidateCalls := 0
-	b.invalidatePendingMessageExpiriesForChannelFn = func(guildID, channelID string) (int64, error) {
+	b.invalidateMessageExpiriesForChannelFn = func(guildID, channelID string) (int64, error) {
 		invalidateCalls++
 		if guildID != channel.GuildID || channelID != channel.ID {
 			return 0, fmt.Errorf("unexpected invalidate target: %s/%s", guildID, channelID)

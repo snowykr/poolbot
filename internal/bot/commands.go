@@ -437,7 +437,7 @@ func (b *Bot) reconcileTimerQueueForConfigChange(channel *discordgo.Channel, pre
 		return nil
 	}
 
-	_, err := b.invalidatePendingMessageExpiriesForChannel(channel.GuildID, channel.ID)
+	_, err := b.invalidateMessageExpiriesForChannel(channel.GuildID, channel.ID)
 	if err != nil {
 		return fmt.Errorf("failed to invalidate timer expiry queue for channel %s after timer disable: %w", channel.ID, err)
 	}

@@ -141,8 +141,9 @@ func TestExpiryWorkerWaitsForNextDue(t *testing.T) {
 				dueAt := now.Add(tc.nextDue)
 				return &dueAt, nil
 			}
+			claimCalls := 0
 			b.claimDueMessageExpiriesFn = func(context.Context, string) ([]*models.MessageExpiry, error) {
-				t.Fatal("worker should not claim rows when next due time is in the future")
+				claimCalls++
 				return nil, nil
 			}
 			b.reapExpiredMessageExpiryLeasesFn = func(context.Context) (int64, error) {
@@ -163,7 +164,79 @@ func TestExpiryWorkerWaitsForNextDue(t *testing.T) {
 			if waitCalls != 1 {
 				t.Fatalf("expected 1 wait call, got %d", waitCalls)
 			}
+			if claimCalls != 1 {
+				t.Fatalf("expected 1 claim attempt before waiting, got %d", claimCalls)
+			}
 		})
+	}
+}
+
+func TestExpiryWorkerClaimsRowsEvenWhenLocalClockLagsNextDueAt(t *testing.T) {
+	now := normalizeTimestamp(time.Date(2026, time.March, 28, 10, 5, 0, 0, time.UTC))
+	dueAt := now.Add(200 * time.Millisecond)
+	b := newTestBot()
+	b.cleanupNowFn = func() time.Time { return now }
+	b.nextPendingMessageExpiryDueAtFn = func(context.Context) (*time.Time, error) {
+		return &dueAt, nil
+	}
+	b.reapExpiredMessageExpiryLeasesFn = func(context.Context) (int64, error) {
+		return 0, nil
+	}
+
+	leaseToken := "lease-a"
+	claimed := []*models.MessageExpiry{{
+		ID:         1,
+		GuildID:    "guild-1",
+		ChannelID:  "channel-1",
+		MessageID:  "101",
+		ExpiresAt:  dueAt,
+		Attempts:   1,
+		LeaseToken: &leaseToken,
+	}}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	claimCalls := 0
+	b.claimDueMessageExpiriesFn = func(context.Context, string) ([]*models.MessageExpiry, error) {
+		claimCalls++
+		return claimed, nil
+	}
+	b.deleteChannelMessagesDetailedFn = func(channelID string, messageIDs []string) []messageDeleteResult {
+		if channelID != "channel-1" {
+			t.Fatalf("unexpected delete channel %q", channelID)
+		}
+		if len(messageIDs) != 1 || messageIDs[0] != "101" {
+			t.Fatalf("unexpected delete message IDs: %v", messageIDs)
+		}
+		return []messageDeleteResult{{messageID: "101", outcome: messageDeleteOutcomeDeleted}}
+	}
+	finalized := 0
+	b.deleteClaimedMessageExpiriesFn = func(ctx context.Context, claimed []*models.MessageExpiry) (int64, error) {
+		finalized += len(claimed)
+		cancel()
+		return int64(len(claimed)), nil
+	}
+	b.releaseClaimedMessageExpiriesFn = func(context.Context, []*models.MessageExpiry, time.Duration, string) (int64, error) {
+		t.Fatal("clock-skew claim should not release rows")
+		return 0, nil
+	}
+	b.markClaimedMessageExpiriesFailedFn = func(context.Context, []*models.MessageExpiry, string) (int64, error) {
+		t.Fatal("clock-skew claim should not fail rows")
+		return 0, nil
+	}
+	b.cleanupWaitFn = func(context.Context, time.Duration) bool {
+		t.Fatal("worker should claim DB-due rows before waiting on local time")
+		return false
+	}
+
+	b.runExpiryWorker(ctx, "worker-test")
+
+	if claimCalls != 1 {
+		t.Fatalf("expected exactly one claim attempt before cancellation, got %d", claimCalls)
+	}
+	if finalized != 1 {
+		t.Fatalf("expected claimed row to finalize once, got %d", finalized)
 	}
 }
 
@@ -360,6 +433,34 @@ func TestExpiryWorkerTreatsUnknownMessageAsSuccess(t *testing.T) {
 	}
 	if finalized != 1 {
 		t.Fatalf("expected unknown-message row to finalize once, got %d", finalized)
+	}
+}
+
+func TestClassifyMessageDeleteErrorTreatsAmbiguous404AsPermanent(t *testing.T) {
+	tests := []struct {
+		name string
+		err  error
+	}{
+		{
+			name: "nil discord payload",
+			err:  &discordgo.RESTError{Response: &http.Response{StatusCode: http.StatusNotFound}},
+		},
+		{
+			name: "zero discord code",
+			err: &discordgo.RESTError{
+				Response: &http.Response{StatusCode: http.StatusNotFound},
+				Message:  &discordgo.APIErrorMessage{Code: 0, Message: "not found"},
+			},
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			classification := classifyMessageDeleteError(test.err)
+			if classification.outcome != messageDeleteOutcomeFailed {
+				t.Fatalf("expected ambiguous 404 to be permanent failure, got %v", classification.outcome)
+			}
+		})
 	}
 }
 

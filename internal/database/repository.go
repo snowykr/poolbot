@@ -987,15 +987,15 @@ func (d *Database) MarkClaimedMessageExpiriesFailed(claimed []*models.MessageExp
 	return rowsAffected, nil
 }
 
-// InvalidatePendingMessageExpiriesForChannel removes a channel's expiry rows during timer queue teardown.
-func (d *Database) InvalidatePendingMessageExpiriesForChannel(guildID, channelID string) (int64, error) {
+// InvalidateMessageExpiriesForChannel removes a channel's expiry rows during timer queue teardown.
+func (d *Database) InvalidateMessageExpiriesForChannel(guildID, channelID string) (int64, error) {
 	result, err := d.db.Exec(`
 		DELETE FROM message_expiries
 		WHERE guild_id = $1
 		  AND channel_id = $2
 	`, guildID, channelID)
 	if err != nil {
-		return 0, fmt.Errorf("failed to invalidate pending message expiries for channel: %w", err)
+		return 0, fmt.Errorf("failed to invalidate message expiries for channel: %w", err)
 	}
 
 	rowsAffected, err := result.RowsAffected()

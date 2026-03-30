@@ -75,7 +75,7 @@ func (b *Bot) runExpiryWorker(ctx context.Context, workerID string) {
 		}
 
 		now = b.cleanupNow()
-		if nextDueAt != nil && !nextDueAt.After(now) {
+		if nextDueAt != nil {
 			claimed, err := b.claimDueMessageExpiries(ctx, workerID)
 			if err != nil {
 				if ctx.Err() != nil {
@@ -377,10 +377,7 @@ func isUnknownMessageDeleteError(restErr *discordgo.RESTError) bool {
 	if restErr == nil {
 		return false
 	}
-	if restErr.Message != nil && restErr.Message.Code == discordErrCodeUnknownMessage {
-		return true
-	}
-	return restErr.Response != nil && restErr.Response.StatusCode == http.StatusNotFound && (restErr.Message == nil || restErr.Message.Code == 0)
+	return restErr.Message != nil && restErr.Message.Code == discordErrCodeUnknownMessage
 }
 
 func isPermanentMessageDeleteError(restErr *discordgo.RESTError) bool {

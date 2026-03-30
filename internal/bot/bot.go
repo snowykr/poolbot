@@ -56,7 +56,7 @@ type Bot struct {
 	upsertMessageExpiryFn                                    func(expiry *models.MessageExpiry) error
 	insertMissingMessageExpiryFn                             func(expiry *models.MessageExpiry) (bool, error)
 	insertMissingMessageExpiryIfTimerConfigMatchesFn         func(expiry *models.MessageExpiry, expectedInterval int, expectedConfigGeneration int64) (bool, error)
-	invalidatePendingMessageExpiriesForChannelFn             func(guildID, channelID string) (int64, error)
+	invalidateMessageExpiriesForChannelFn                    func(guildID, channelID string) (int64, error)
 	recomputePendingMessageExpiriesForChannelFn              func(guildID, channelID string, interval time.Duration, configGeneration int64) (int64, error)
 	requeueMessageExpiriesForChannelFn                       func(guildID, channelID string, interval time.Duration, configGeneration int64) (int64, error)
 	claimDueMessageExpiriesFn                                func(ctx context.Context, workerID string) ([]*models.MessageExpiry, error)
@@ -850,15 +850,15 @@ func (b *Bot) scanExistingTimerMessagesForConfig(config *models.Channel, deleteO
 	}
 }
 
-func (b *Bot) invalidatePendingMessageExpiriesForChannel(guildID, channelID string) (int64, error) {
-	if b.invalidatePendingMessageExpiriesForChannelFn != nil {
-		return b.invalidatePendingMessageExpiriesForChannelFn(guildID, channelID)
+func (b *Bot) invalidateMessageExpiriesForChannel(guildID, channelID string) (int64, error) {
+	if b.invalidateMessageExpiriesForChannelFn != nil {
+		return b.invalidateMessageExpiriesForChannelFn(guildID, channelID)
 	}
 	if b.db == nil {
 		return 0, fmt.Errorf("database is unavailable")
 	}
 
-	return b.db.InvalidatePendingMessageExpiriesForChannel(guildID, channelID)
+	return b.db.InvalidateMessageExpiriesForChannel(guildID, channelID)
 }
 
 func (b *Bot) requeueMessageExpiriesForChannel(guildID, channelID string, interval time.Duration, configGeneration int64) (int64, error) {
@@ -1028,7 +1028,7 @@ func (b *Bot) removeChannelConfigAndInvalidateMessageExpiries(guildID, channelID
 	if err := b.removeChannelConfig(guildID, channelID); err != nil {
 		return err
 	}
-	if _, err := b.invalidatePendingMessageExpiriesForChannel(guildID, channelID); err != nil {
+	if _, err := b.invalidateMessageExpiriesForChannel(guildID, channelID); err != nil {
 		return fmt.Errorf("failed to invalidate timer expiry queue after disable: %w", err)
 	}
 
@@ -1059,7 +1059,7 @@ func (b *Bot) removeTimerConfigIfMatchesAndInvalidateMessageExpiries(guildID, ch
 	if err != nil || !removed {
 		return removed, err
 	}
-	if _, err := b.invalidatePendingMessageExpiriesForChannel(guildID, channelID); err != nil {
+	if _, err := b.invalidateMessageExpiriesForChannel(guildID, channelID); err != nil {
 		return false, fmt.Errorf("failed to invalidate timer expiry queue after disable: %w", err)
 	}
 
