@@ -693,8 +693,15 @@ func (d *Database) InsertMissingMessageExpiryIfTimerConfigMatches(expiry *models
 	if expiry == nil {
 		return false, fmt.Errorf("message expiry is nil")
 	}
+	normalizedExpiryGeneration := expiry.ConfigGeneration
+	if normalizedExpiryGeneration < 1 {
+		normalizedExpiryGeneration = 1
+	}
 	if expectedConfigGeneration < 1 {
 		expectedConfigGeneration = 1
+	}
+	if normalizedExpiryGeneration != expectedConfigGeneration {
+		return false, fmt.Errorf("message expiry config generation %d does not match expected timer config generation %d", normalizedExpiryGeneration, expectedConfigGeneration)
 	}
 
 	result, err := d.db.Exec(`
@@ -749,7 +756,7 @@ func (d *Database) InsertMissingMessageExpiryIfTimerConfigMatches(expiry *models
 		expiry.CreatedAt,
 		expiry.ExpiresAt,
 		expiry.AvailableAt,
-		expectedConfigGeneration,
+		normalizedExpiryGeneration,
 		expectedInterval,
 		expectedConfigGeneration,
 	)

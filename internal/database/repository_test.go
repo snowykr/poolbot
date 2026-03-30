@@ -1643,7 +1643,7 @@ func TestInsertMissingMessageExpiryIfTimerConfigMatches(t *testing.T) {
 		}
 	})
 
-	t.Run("persists expected generation when payload differs", func(t *testing.T) {
+	t.Run("rejects mismatched payload generation", func(t *testing.T) {
 		db := newTestDatabase(t)
 		insertChannel(t, db.db, "timer", 600, nil)
 		const generation int64 = 7
@@ -1667,19 +1667,50 @@ func TestInsertMissingMessageExpiryIfTimerConfigMatches(t *testing.T) {
 			AvailableAt:      expiresAt,
 			ConfigGeneration: generation + 10,
 		}, 600, generation)
+		if err == nil {
+			t.Fatal("expected guarded insert to reject mismatched payload generation")
+		}
+		if inserted {
+			t.Fatal("expected guarded insert to fail for mismatched payload generation")
+		}
+		if !strings.Contains(err.Error(), "does not match expected timer config generation") {
+			t.Fatalf("expected explicit generation mismatch error, got %v", err)
+		}
+
+		if row := queryMessageExpiryByMessageID(t, db.db, "guarded-insert-normalized-generation"); row != nil {
+			t.Fatalf("expected mismatched guarded insert not to persist a row, got %+v", row)
+		}
+	})
+
+	t.Run("accepts normalized default generation when payload and expectation agree", func(t *testing.T) {
+		db := newTestDatabase(t)
+		insertChannel(t, db.db, "timer", 600, nil)
+
+		createdAt := time.Date(2026, time.March, 14, 16, 35, 0, 0, time.UTC)
+		expiresAt := createdAt.Add(10 * time.Minute)
+		inserted, err := db.InsertMissingMessageExpiryIfTimerConfigMatches(&models.MessageExpiry{
+			GuildID:          "guild-1",
+			ChannelID:        "channel-1",
+			MessageID:        "guarded-insert-default-generation",
+			Source:           models.MessageExpirySourceUserMessage,
+			CreatedAt:        createdAt,
+			ExpiresAt:        expiresAt,
+			AvailableAt:      expiresAt,
+			ConfigGeneration: 0,
+		}, 600, 1)
 		if err != nil {
 			t.Fatalf("InsertMissingMessageExpiryIfTimerConfigMatches returned error: %v", err)
 		}
 		if !inserted {
-			t.Fatal("expected guarded insert to succeed for matching timer config snapshot")
+			t.Fatal("expected guarded insert to accept normalized default generation")
 		}
 
-		stored := queryMessageExpiryByMessageID(t, db.db, "guarded-insert-normalized-generation")
+		stored := queryMessageExpiryByMessageID(t, db.db, "guarded-insert-default-generation")
 		if stored == nil {
-			t.Fatal("expected guarded insert row to persist")
+			t.Fatal("expected normalized guarded insert row to persist")
 		}
-		if stored.ConfigGeneration != generation {
-			t.Fatalf("expected stored config generation %d, got %+v", generation, stored)
+		if stored.ConfigGeneration != 1 {
+			t.Fatalf("expected stored config generation 1 after normalization, got %+v", stored)
 		}
 	})
 
