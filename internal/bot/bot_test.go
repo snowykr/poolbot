@@ -1699,8 +1699,9 @@ func TestOnMessageCreateEnqueueFailureLaunchesTimerQueueRecovery(t *testing.T) {
 	}
 }
 
-func TestOnMessageCreateConfigLookupFailureLaunchesTimerQueueRecovery(t *testing.T) {
-	launches := 0
+func TestOnMessageCreateConfigLookupFailureLaunchesPersistentDataRecovery(t *testing.T) {
+	var loadCalls atomic.Int32
+	recoveryStarted := make(chan struct{}, 1)
 
 	b := newTestBot()
 	b.getChannelConfigFn = func(guildID, channelID string) (*models.Channel, error) {
@@ -1709,18 +1710,20 @@ func TestOnMessageCreateConfigLookupFailureLaunchesTimerQueueRecovery(t *testing
 		}
 		return nil, fmt.Errorf("temporary db error")
 	}
+	b.getAllEnabledChannelsFn = func() ([]*models.Channel, error) {
+		loadCalls.Add(1)
+		select {
+		case recoveryStarted <- struct{}{}:
+		default:
+		}
+		return nil, nil
+	}
 	b.insertMissingMessageExpiryIfTimerConfigMatchesFn = func(*models.MessageExpiry, int, int64) (bool, error) {
-		t.Fatal("config lookup failure should trigger queue recovery before guarded enqueue")
+		t.Fatal("config lookup failure should trigger persistent-data recovery before guarded enqueue")
 		return false, nil
 	}
 	b.launchTimerStartupRestoreFn = func(guildID, channelID string, firstSweepDelay time.Duration) {
-		launches++
-		if guildID != "guild-1" || channelID != "channel-1" {
-			t.Fatalf("unexpected recovery launch target: %s/%s", guildID, channelID)
-		}
-		if firstSweepDelay != 0 {
-			t.Fatalf("expected immediate timer queue recovery launch, got %v", firstSweepDelay)
-		}
+		t.Fatal("config lookup failure should not directly launch timer queue recovery")
 	}
 
 	b.onMessageCreate(nil, &discordgo.MessageCreate{Message: &discordgo.Message{
@@ -1730,8 +1733,21 @@ func TestOnMessageCreateConfigLookupFailureLaunchesTimerQueueRecovery(t *testing
 		Author:    &discordgo.User{ID: "user-1"},
 	}})
 
-	if launches != 1 {
-		t.Fatalf("expected config lookup failure to launch one timer queue recovery, got %d", launches)
+	select {
+	case <-recoveryStarted:
+	case <-time.After(time.Second):
+		t.Fatal("expected config lookup failure to launch persistent-data recovery")
+	}
+
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		if loadCalls.Load() == 1 {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if got := loadCalls.Load(); got != 1 {
+		t.Fatalf("expected one persistent-data recovery load, got %d", got)
 	}
 }
 
@@ -1860,7 +1876,7 @@ func TestOnMessageCreateSkipsInactive(t *testing.T) {
 	}})
 }
 
-func TestOnMessageCreateEnqueueTimerExpiryForBotAuthor(t *testing.T) {
+func TestOnMessageCreateSkipsBotTimerEnqueue(t *testing.T) {
 	messageTime := time.Date(2026, time.March, 15, 12, 34, 56, 123000000, time.UTC)
 	messageID := snowflakeID(messageTime)
 	configGeneration := int64(13)
@@ -1909,8 +1925,8 @@ func TestOnMessageCreateEnqueueTimerExpiryForBotAuthor(t *testing.T) {
 		Author:    &discordgo.User{ID: "bot-1", Bot: true},
 	}})
 
-	if inserts != 1 {
-		t.Fatalf("expected exactly one guarded expiry insert for bot-authored timer message, got %d", inserts)
+	if inserts != 0 {
+		t.Fatalf("expected bot-authored timer message to skip guarded expiry insert, got %d", inserts)
 	}
 }
 

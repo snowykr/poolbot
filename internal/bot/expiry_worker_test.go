@@ -565,7 +565,7 @@ func TestExpiryWorkerMarksUnknownChannelDeleteFailuresPermanent(t *testing.T) {
 	}
 }
 
-func TestExpiryWorkerRetriesTemporaryPermissionDeleteFailures(t *testing.T) {
+func TestExpiryWorkerMarksPermissionDeleteFailuresPermanent(t *testing.T) {
 	tests := []struct {
 		name string
 		err  error
@@ -587,30 +587,28 @@ func TestExpiryWorkerRetriesTemporaryPermissionDeleteFailures(t *testing.T) {
 				return test.err
 			}
 
-			var releasedDelay time.Duration
-			var releasedError string
-			b.releaseClaimedMessageExpiriesFn = func(ctx context.Context, claimed []*models.MessageExpiry, retryDelay time.Duration, lastError string) (int64, error) {
-				releasedDelay = retryDelay
-				releasedError = lastError
-				return int64(len(claimed)), nil
-			}
+			failed := 0
 			b.deleteClaimedMessageExpiriesFn = func(context.Context, []*models.MessageExpiry) (int64, error) {
-				t.Fatal("temporary permission delete failures should not finalize rows")
+				t.Fatal("permission delete failures should not finalize rows")
 				return 0, nil
 			}
-			b.markClaimedMessageExpiriesFailedFn = func(context.Context, []*models.MessageExpiry, string) (int64, error) {
-				t.Fatal("temporary permission delete failures should not mark rows failed")
+			b.releaseClaimedMessageExpiriesFn = func(context.Context, []*models.MessageExpiry, time.Duration, string) (int64, error) {
+				t.Fatal("permission delete failures should not release rows")
 				return 0, nil
+			}
+			b.markClaimedMessageExpiriesFailedFn = func(ctx context.Context, claimed []*models.MessageExpiry, lastError string) (int64, error) {
+				failed += len(claimed)
+				if lastError == "" {
+					t.Fatal("expected permission failure to preserve last error")
+				}
+				return int64(len(claimed)), nil
 			}
 
 			if err := b.processClaimedMessageExpiries(context.Background(), claimed); err != nil {
 				t.Fatalf("processClaimedMessageExpiries returned error: %v", err)
 			}
-			if releasedDelay != computeExpiryRetryDelay(claimed[0].Attempts) {
-				t.Fatalf("expected permission retry delay %v, got %v", computeExpiryRetryDelay(claimed[0].Attempts), releasedDelay)
-			}
-			if releasedError == "" {
-				t.Fatal("expected permission retry to preserve last error")
+			if failed != 1 {
+				t.Fatalf("expected permission failure to mark one row failed, got %d", failed)
 			}
 		})
 	}

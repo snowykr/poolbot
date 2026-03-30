@@ -725,7 +725,22 @@ func (d *Database) InsertMissingMessageExpiryIfTimerConfigMatches(expiry *models
 			  AND interval = $9
 			  AND config_generation = $10
 		)
-		ON CONFLICT (message_id) DO NOTHING
+		ON CONFLICT (message_id) DO UPDATE
+		SET guild_id = EXCLUDED.guild_id,
+		    channel_id = EXCLUDED.channel_id,
+		    source = EXCLUDED.source,
+		    created_at = EXCLUDED.created_at,
+		    expires_at = EXCLUDED.expires_at,
+		    available_at = EXCLUDED.available_at,
+		    config_generation = EXCLUDED.config_generation,
+		    attempts = 0,
+		    state = 'pending',
+		    lease_token = NULL,
+		    lease_until = NULL,
+		    worker_id = NULL,
+		    last_error = NULL,
+		    updated_at = CURRENT_TIMESTAMP
+		WHERE message_expiries.state = 'failed'
 	`,
 		expiry.GuildID,
 		expiry.ChannelID,

@@ -1683,6 +1683,70 @@ func TestInsertMissingMessageExpiryIfTimerConfigMatches(t *testing.T) {
 		}
 	})
 
+	t.Run("revives failed row when timer config snapshot still matches", func(t *testing.T) {
+		db := newTestDatabase(t)
+		insertChannel(t, db.db, "timer", 600, nil)
+		const generation int64 = 7
+		if _, err := db.db.Exec(`
+			UPDATE channels
+			SET config_generation = $3
+			WHERE guild_id = $1 AND channel_id = $2
+		`, "guild-1", "channel-1", generation); err != nil {
+			t.Fatalf("failed to seed timer config_generation: %v", err)
+		}
+
+		originalCreatedAt := time.Date(2026, time.March, 14, 16, 45, 0, 0, time.UTC)
+		insertMessageExpiryRow(t, db.db, &models.MessageExpiry{
+			GuildID:          "guild-1",
+			ChannelID:        "channel-1",
+			MessageID:        "guarded-insert-revive-failed",
+			Source:           models.MessageExpirySourceUserMessage,
+			CreatedAt:        originalCreatedAt,
+			ExpiresAt:        originalCreatedAt.Add(10 * time.Minute),
+			AvailableAt:      originalCreatedAt.Add(20 * time.Minute),
+			ConfigGeneration: generation,
+			Attempts:         4,
+			State:            models.MessageExpiryStateFailed,
+			LastError:        stringPtr("missing access"),
+		})
+
+		revivedCreatedAt := time.Date(2026, time.March, 14, 17, 0, 0, 0, time.UTC)
+		revivedExpiresAt := revivedCreatedAt.Add(10 * time.Minute)
+		inserted, err := db.InsertMissingMessageExpiryIfTimerConfigMatches(&models.MessageExpiry{
+			GuildID:          "guild-1",
+			ChannelID:        "channel-1",
+			MessageID:        "guarded-insert-revive-failed",
+			Source:           models.MessageExpirySourceBotFollowup,
+			CreatedAt:        revivedCreatedAt,
+			ExpiresAt:        revivedExpiresAt,
+			AvailableAt:      revivedExpiresAt,
+			ConfigGeneration: generation,
+		}, 600, generation)
+		if err != nil {
+			t.Fatalf("InsertMissingMessageExpiryIfTimerConfigMatches returned error: %v", err)
+		}
+		if !inserted {
+			t.Fatal("expected guarded insert to revive failed row for matching timer config snapshot")
+		}
+
+		stored := queryMessageExpiryByMessageID(t, db.db, "guarded-insert-revive-failed")
+		if stored == nil {
+			t.Fatal("expected revived guarded insert row to persist")
+		}
+		if stored.State != models.MessageExpiryStatePending || stored.Attempts != 0 {
+			t.Fatalf("expected revived row to reset to pending with attempts=0, got %+v", stored)
+		}
+		if stored.LastError != nil || stored.LeaseToken != nil || stored.LeaseUntil != nil || stored.WorkerID != nil {
+			t.Fatalf("expected revived row to clear failure and lease fields, got %+v", stored)
+		}
+		if stored.Source != models.MessageExpirySourceBotFollowup {
+			t.Fatalf("expected revived row source to update, got %+v", stored)
+		}
+		if !stored.CreatedAt.Equal(revivedCreatedAt) || !stored.ExpiresAt.Equal(revivedExpiresAt) || !stored.AvailableAt.Equal(revivedExpiresAt) {
+			t.Fatalf("expected revived row timing fields to update, got %+v", stored)
+		}
+	})
+
 	for _, tc := range []struct {
 		name        string
 		mutate      func(t *testing.T, db *Database)

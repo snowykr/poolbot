@@ -346,14 +346,14 @@ func isPermanentMessageDeleteError(restErr *discordgo.RESTError) bool {
 	}
 	if restErr.Message != nil {
 		switch restErr.Message.Code {
-		case discordErrCodeUnknownChannel:
+		case discordErrCodeUnknownChannel, discordErrCodeMissingAccess, discordErrCodeMissingPerms:
 			return true
 		}
 	}
 	if restErr.Response == nil {
 		return false
 	}
-	return restErr.Response.StatusCode == http.StatusNotFound
+	return restErr.Response.StatusCode == http.StatusNotFound || restErr.Response.StatusCode == http.StatusForbidden
 }
 
 func retryAfterFromRESTError(restErr *discordgo.RESTError) (time.Duration, bool) {
