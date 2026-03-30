@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -1194,14 +1195,13 @@ func TestApplyAutoCleanupConfigInactiveInvalidatesTimerQueueWhenSnapshotLookupFa
 
 	const newGeneration int64 = 9
 	var configMu sync.Mutex
-	var lookupCalls int
+	var lookupCalls atomic.Int32
 	var currentConfig *models.Channel
 	b.getChannelConfigFn = func(guildID, channelID string) (*models.Channel, error) {
 		if guildID != channel.GuildID || channelID != channel.ID {
 			return nil, fmt.Errorf("unexpected config lookup: %s/%s", guildID, channelID)
 		}
-		lookupCalls++
-		if lookupCalls == 1 {
+		if lookupCalls.Add(1) == 1 {
 			return nil, fmt.Errorf("temporary db error")
 		}
 		configMu.Lock()
@@ -1253,8 +1253,8 @@ func TestApplyAutoCleanupConfigInactiveInvalidatesTimerQueueWhenSnapshotLookupFa
 	if invalidateCalls != 1 {
 		t.Fatalf("expected inactive apply to conservatively invalidate timer queue after snapshot lookup failure, got %d invalidations", invalidateCalls)
 	}
-	if lookupCalls < 2 {
-		t.Fatalf("expected runtime validation lookup after initial snapshot failure, got %d lookups", lookupCalls)
+	if got := lookupCalls.Load(); got < 2 {
+		t.Fatalf("expected runtime validation lookup after initial snapshot failure, got %d lookups", got)
 	}
 
 	b.cancelCleanupTaskRuntime(channel.GuildID, channel.ID)
@@ -1278,7 +1278,7 @@ func TestApplyAutoCleanupConfigReplacesObservedInactiveOwnerOnTransientTimerVali
 	}
 	b.cleanupTasks[taskKey] = observedTask
 
-	lookupCalls := 0
+	var lookupCalls atomic.Int32
 	b.replaceChannelConfigFn = func(config *models.ChannelConfig, now time.Time) error {
 		if config.GuildID != channel.GuildID || config.ChannelID != channel.ID {
 			t.Fatalf("unexpected config write target: %+v", config)
@@ -1292,7 +1292,7 @@ func TestApplyAutoCleanupConfigReplacesObservedInactiveOwnerOnTransientTimerVali
 		return nil
 	}
 	b.getChannelConfigFn = func(string, string) (*models.Channel, error) {
-		lookupCalls++
+		lookupCalls.Add(1)
 		return nil, fmt.Errorf("temporary db error")
 	}
 	b.launchTimerStartupRestoreFn = func(guildID, channelID string, firstSweepDelay time.Duration) {
@@ -1308,8 +1308,8 @@ func TestApplyAutoCleanupConfigReplacesObservedInactiveOwnerOnTransientTimerVali
 	if err := b.applyAutoCleanupConfig(channel, CleanupModeTimer, 600); err != nil {
 		t.Fatalf("applyAutoCleanupConfig returned error: %v", err)
 	}
-	if lookupCalls != 1 {
-		t.Fatalf("expected timer mode to re-read persisted config once before choosing queue recovery, got %d", lookupCalls)
+	if got := lookupCalls.Load(); got != 1 {
+		t.Fatalf("expected timer mode to re-read persisted config once before choosing queue recovery, got %d", got)
 	}
 	if recoveryCalls != 1 {
 		t.Fatalf("expected 1 timer queue recovery launch, got %d", recoveryCalls)
@@ -1343,7 +1343,7 @@ func TestApplyAutoCleanupConfigReplacesObservedTimerOwnerOnTransientInactiveVali
 	}
 	b.cleanupTasks[taskKey] = observedTask
 
-	lookupCalls := 0
+	var lookupCalls atomic.Int32
 	var requestedAt time.Time
 	b.replaceChannelConfigFn = func(config *models.ChannelConfig, now time.Time) error {
 		requestedAt = now
@@ -1359,7 +1359,7 @@ func TestApplyAutoCleanupConfigReplacesObservedTimerOwnerOnTransientInactiveVali
 		return nil
 	}
 	b.getChannelConfigFn = func(string, string) (*models.Channel, error) {
-		lookupCalls++
+		lookupCalls.Add(1)
 		return nil, fmt.Errorf("temporary db error")
 	}
 	waitObserved := make(chan struct{}, 1)
@@ -1384,8 +1384,8 @@ func TestApplyAutoCleanupConfigReplacesObservedTimerOwnerOnTransientInactiveVali
 	case <-time.After(time.Second):
 		t.Fatal("expected replacement inactive runtime to reach startup retry wait")
 	}
-	if lookupCalls != 2 {
-		t.Fatalf("expected direct validation and startup validation lookups, got %d", lookupCalls)
+	if got := lookupCalls.Load(); got != 2 {
+		t.Fatalf("expected direct validation and startup validation lookups, got %d", got)
 	}
 	if observedCancelled != 1 {
 		t.Fatalf("expected observed timer owner to be cancelled once, got %d cancellations", observedCancelled)
@@ -1433,7 +1433,7 @@ func TestApplyAutoCleanupConfigReplacesObservedInactiveOwnerOnTransientInactiveV
 	observedTask.generation = observedGeneration
 	b.cleanupTasks[taskKey] = observedTask
 
-	lookupCalls := 0
+	var lookupCalls atomic.Int32
 	var requestedAt time.Time
 	b.replaceChannelConfigFn = func(config *models.ChannelConfig, now time.Time) error {
 		requestedAt = now
@@ -1450,7 +1450,7 @@ func TestApplyAutoCleanupConfigReplacesObservedInactiveOwnerOnTransientInactiveV
 		return nil
 	}
 	b.getChannelConfigFn = func(string, string) (*models.Channel, error) {
-		lookupCalls++
+		lookupCalls.Add(1)
 		return nil, fmt.Errorf("temporary db error")
 	}
 	waitObserved := make(chan struct{}, 1)
@@ -1475,8 +1475,8 @@ func TestApplyAutoCleanupConfigReplacesObservedInactiveOwnerOnTransientInactiveV
 	case <-time.After(time.Second):
 		t.Fatal("expected replacement inactive runtime to reach startup retry wait")
 	}
-	if lookupCalls != 3 {
-		t.Fatalf("expected pre-change snapshot, direct validation, and startup validation lookups, got %d", lookupCalls)
+	if got := lookupCalls.Load(); got != 3 {
+		t.Fatalf("expected pre-change snapshot, direct validation, and startup validation lookups, got %d", got)
 	}
 	if observedCancelled != 1 {
 		t.Fatalf("expected observed inactive owner to be cancelled once, got %d cancellations", observedCancelled)
@@ -1522,7 +1522,7 @@ func TestApplyAutoCleanupConfigReplacesObservedTimerOwnerOnTransientTimerValidat
 	}
 	b.cleanupTasks[taskKey] = observedTask
 
-	lookupCalls := 0
+	var lookupCalls atomic.Int32
 	recoveryCalls := 0
 	b.replaceChannelConfigFn = func(config *models.ChannelConfig, now time.Time) error {
 		if config.GuildID != channel.GuildID || config.ChannelID != channel.ID {
@@ -1537,7 +1537,7 @@ func TestApplyAutoCleanupConfigReplacesObservedTimerOwnerOnTransientTimerValidat
 		return nil
 	}
 	b.getChannelConfigFn = func(string, string) (*models.Channel, error) {
-		lookupCalls++
+		lookupCalls.Add(1)
 		return nil, fmt.Errorf("temporary db error")
 	}
 	b.launchTimerStartupRestoreFn = func(guildID, channelID string, firstSweepDelay time.Duration) {
@@ -1553,8 +1553,8 @@ func TestApplyAutoCleanupConfigReplacesObservedTimerOwnerOnTransientTimerValidat
 	if err := b.applyAutoCleanupConfig(channel, CleanupModeTimer, 600); err != nil {
 		t.Fatalf("applyAutoCleanupConfig returned error: %v", err)
 	}
-	if lookupCalls != 1 {
-		t.Fatalf("expected timer mode to re-read persisted config once before choosing queue recovery, got %d", lookupCalls)
+	if got := lookupCalls.Load(); got != 1 {
+		t.Fatalf("expected timer mode to re-read persisted config once before choosing queue recovery, got %d", got)
 	}
 	if recoveryCalls != 1 {
 		t.Fatalf("expected timer mode to launch one queue recovery after snapshot lookup failure, got %d", recoveryCalls)
@@ -1724,7 +1724,7 @@ func TestApplyAutoCleanupConfigReplacesObservedSameIntervalTimerOwnerOnTransient
 	setTimerCleanupTaskGeneration(observedTask, observedGeneration)
 	b.cleanupTasks[taskKey] = observedTask
 
-	lookupCalls := 0
+	var lookupCalls atomic.Int32
 	recoveryCalls := 0
 	b.replaceChannelConfigFn = func(config *models.ChannelConfig, now time.Time) error {
 		if config.GuildID != channel.GuildID || config.ChannelID != channel.ID {
@@ -1737,7 +1737,7 @@ func TestApplyAutoCleanupConfigReplacesObservedSameIntervalTimerOwnerOnTransient
 		return nil
 	}
 	b.getChannelConfigFn = func(string, string) (*models.Channel, error) {
-		lookupCalls++
+		lookupCalls.Add(1)
 		return nil, fmt.Errorf("temporary db error")
 	}
 	b.launchTimerStartupRestoreFn = func(guildID, channelID string, firstSweepDelay time.Duration) {
@@ -1753,8 +1753,8 @@ func TestApplyAutoCleanupConfigReplacesObservedSameIntervalTimerOwnerOnTransient
 	if err := b.applyAutoCleanupConfig(channel, CleanupModeTimer, 600); err != nil {
 		t.Fatalf("applyAutoCleanupConfig returned error: %v", err)
 	}
-	if lookupCalls != 1 {
-		t.Fatalf("expected timer mode to re-read persisted config once before choosing queue recovery, got %d", lookupCalls)
+	if got := lookupCalls.Load(); got != 1 {
+		t.Fatalf("expected timer mode to re-read persisted config once before choosing queue recovery, got %d", got)
 	}
 	if recoveryCalls != 1 {
 		t.Fatalf("expected timer mode to launch one queue recovery after snapshot lookup failure, got %d", recoveryCalls)
@@ -1778,7 +1778,7 @@ func TestApplyAutoCleanupConfigInstallsInactiveRuntimeWhenTransientValidationFai
 	channel := &discordgo.Channel{ID: "channel-1", GuildID: "guild-1", Name: "inactive-room"}
 	taskKey := fmt.Sprintf("%s:%s", channel.GuildID, channel.ID)
 	persistedGeneration := int64(2)
-	lookupCalls := 0
+	var lookupCalls atomic.Int32
 	waitObserved := make(chan struct{}, 1)
 	var requestedAt time.Time
 	b.replaceChannelConfigFn = func(config *models.ChannelConfig, now time.Time) error {
@@ -1793,7 +1793,7 @@ func TestApplyAutoCleanupConfigInstallsInactiveRuntimeWhenTransientValidationFai
 		return nil
 	}
 	b.getChannelConfigFn = func(string, string) (*models.Channel, error) {
-		lookupCalls++
+		lookupCalls.Add(1)
 		return nil, fmt.Errorf("temporary db error")
 	}
 	b.cleanupWaitFn = func(ctx context.Context, delay time.Duration) bool {
@@ -1820,8 +1820,8 @@ func TestApplyAutoCleanupConfigInstallsInactiveRuntimeWhenTransientValidationFai
 	if requestedAt.IsZero() {
 		t.Fatal("expected inactive config write to capture the requested snapshot before fallback install")
 	}
-	if lookupCalls != 3 {
-		t.Fatalf("expected pre-change snapshot, direct validation, and startup validation lookups, got %d", lookupCalls)
+	if got := lookupCalls.Load(); got != 3 {
+		t.Fatalf("expected pre-change snapshot, direct validation, and startup validation lookups, got %d", got)
 	}
 
 	b.cleanupTasksMux.RLock()
