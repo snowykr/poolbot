@@ -38,6 +38,8 @@ type Bot struct {
 	cleanupTasksMux             sync.RWMutex
 	inactiveStartupRestores     map[string]*inactiveStartupRestoreState
 	inactiveStartupRestoresMux  sync.Mutex
+	messageCreateRecoveries     map[string]*messageCreateRecoveryState
+	messageCreateRecoveriesMux  sync.Mutex
 	persistentDataRecoveries    map[string]*persistentDataRecoveryState
 	persistentDataRecoveriesMux sync.Mutex
 	timerQueueRecoveries        map[string]*timerQueueRecoveryState
@@ -124,6 +126,16 @@ type inactiveStartupRestoreState struct {
 	pending *inactiveStartupRestoreSnapshot
 }
 
+type messageCreateRecoverySnapshot struct {
+	messageID  string
+	occurredAt *time.Time
+}
+
+type messageCreateRecoveryState struct {
+	active  messageCreateRecoverySnapshot
+	pending *messageCreateRecoverySnapshot
+}
+
 type persistentDataRecoveryState struct{}
 
 type timerQueueRecoveryState struct {
@@ -166,6 +178,45 @@ func (s inactiveStartupRestoreSnapshot) supersedes(other inactiveStartupRestoreS
 	return s.lastActivity.After(*other.lastActivity)
 }
 
+func newMessageCreateRecoverySnapshot(messageID string) messageCreateRecoverySnapshot {
+	messageID = strings.TrimSpace(messageID)
+	if messageID == "" {
+		return messageCreateRecoverySnapshot{}
+	}
+
+	occurredAt, err := discordgo.SnowflakeTimestamp(messageID)
+	if err != nil {
+		return messageCreateRecoverySnapshot{messageID: messageID}
+	}
+	occurredAt = normalizeTimestamp(occurredAt)
+
+	return messageCreateRecoverySnapshot{
+		messageID:  messageID,
+		occurredAt: &occurredAt,
+	}
+}
+
+func (s messageCreateRecoverySnapshot) equal(other messageCreateRecoverySnapshot) bool {
+	return s.messageID == other.messageID && timestampsEqual(s.occurredAt, other.occurredAt)
+}
+
+func (s messageCreateRecoverySnapshot) supersedes(other messageCreateRecoverySnapshot) bool {
+	if s.equal(other) {
+		return false
+	}
+	if s.occurredAt == nil {
+		return false
+	}
+	if other.occurredAt == nil {
+		return true
+	}
+	if s.occurredAt.After(*other.occurredAt) {
+		return true
+	}
+
+	return s.occurredAt.Equal(*other.occurredAt) && s.messageID != other.messageID
+}
+
 // New creates a new Bot instance with the given configuration and database.
 // It initializes the Discord session and sets up event handlers.
 func New(cfg *config.Config, db *database.Database) (*Bot, error) {
@@ -191,6 +242,7 @@ func New(cfg *config.Config, db *database.Database) (*Bot, error) {
 		cleanupTasks:                make(map[string]*CleanupTask),
 		cleanupTaskStops:            make(map[string]int),
 		inactiveStartupRestores:     make(map[string]*inactiveStartupRestoreState),
+		messageCreateRecoveries:     make(map[string]*messageCreateRecoveryState),
 		persistentDataRecoveries:    make(map[string]*persistentDataRecoveryState),
 		timerQueueRecoveries:        make(map[string]*timerQueueRecoveryState),
 		timerQueueRecoveryLaunchSem: make(chan struct{}, timerQueueRecoveryMaxConcurrentLaunches),
@@ -416,6 +468,141 @@ func (b *Bot) runPersistentDataRecovery(ctx context.Context) {
 	}
 }
 
+func (b *Bot) launchMessageCreateRecovery(guildID, channelID, messageID string) {
+	taskKey := fmt.Sprintf("%s:%s", guildID, channelID)
+	snapshot := newMessageCreateRecoverySnapshot(messageID)
+	if !b.tryBeginMessageCreateRecovery(taskKey, snapshot) {
+		logger.Debug("Coalescing live message recovery launch for channel %s", channelID)
+		return
+	}
+
+	go func(snapshot messageCreateRecoverySnapshot) {
+		b.runMessageCreateRecovery(b.backgroundContext(), taskKey, guildID, channelID, snapshot)
+		b.completeMessageCreateRecovery(taskKey, guildID, channelID)
+	}(snapshot)
+}
+
+func (b *Bot) tryBeginMessageCreateRecovery(taskKey string, snapshot messageCreateRecoverySnapshot) bool {
+	b.messageCreateRecoveriesMux.Lock()
+	defer b.messageCreateRecoveriesMux.Unlock()
+
+	if b.messageCreateRecoveries == nil {
+		b.messageCreateRecoveries = make(map[string]*messageCreateRecoveryState)
+	}
+	state, exists := b.messageCreateRecoveries[taskKey]
+	if !exists {
+		b.messageCreateRecoveries[taskKey] = &messageCreateRecoveryState{active: snapshot}
+		return true
+	}
+	if state.active.equal(snapshot) {
+		return false
+	}
+	if state.pending != nil {
+		if state.pending.equal(snapshot) || !snapshot.supersedes(*state.pending) {
+			return false
+		}
+	} else if !snapshot.supersedes(state.active) {
+		return false
+	}
+
+	pending := snapshot
+	state.pending = &pending
+	return false
+}
+
+func (b *Bot) completeMessageCreateRecovery(taskKey, guildID, channelID string) {
+	nextSnapshot := b.finishMessageCreateRecovery(taskKey)
+	if nextSnapshot == nil {
+		return
+	}
+
+	go func(snapshot messageCreateRecoverySnapshot) {
+		b.runMessageCreateRecovery(b.backgroundContext(), taskKey, guildID, channelID, snapshot)
+		b.completeMessageCreateRecovery(taskKey, guildID, channelID)
+	}(*nextSnapshot)
+}
+
+func (b *Bot) discardPendingMessageCreateRecovery(taskKey string) {
+	b.messageCreateRecoveriesMux.Lock()
+	defer b.messageCreateRecoveriesMux.Unlock()
+
+	state, exists := b.messageCreateRecoveries[taskKey]
+	if !exists {
+		return
+	}
+	state.pending = nil
+}
+
+func (b *Bot) finishMessageCreateRecovery(taskKey string) *messageCreateRecoverySnapshot {
+	b.messageCreateRecoveriesMux.Lock()
+	defer b.messageCreateRecoveriesMux.Unlock()
+
+	state, exists := b.messageCreateRecoveries[taskKey]
+	if !exists {
+		return nil
+	}
+	if state.pending != nil {
+		nextSnapshot := *state.pending
+		state.active = nextSnapshot
+		state.pending = nil
+		return &nextSnapshot
+	}
+
+	delete(b.messageCreateRecoveries, taskKey)
+	return nil
+}
+
+func (b *Bot) runMessageCreateRecovery(ctx context.Context, taskKey, guildID, channelID string, snapshot messageCreateRecoverySnapshot) {
+	failures := 0
+
+	for {
+		config, err := b.getChannelConfig(guildID, channelID)
+		if err != nil {
+			delay := computeTimerRetryDelay(failures)
+			failures++
+			logger.Warn("Retrying live message recovery for channel %s after config lookup failed: %v", channelID, err)
+			if !b.waitForCleanupDelay(ctx, delay) {
+				return
+			}
+			continue
+		}
+		if config == nil || !config.Enabled {
+			return
+		}
+
+		normalizedMode, err := normalizePersistedCleanupConfig(config.Option, config.Interval)
+		if err != nil {
+			logger.Warn("Skipping live message recovery for channel %s due to invalid config: %v", channelID, err)
+			return
+		}
+
+		switch normalizedMode {
+		case CleanupModeInactive:
+			lastActivity := normalizeTimePtr(snapshot.occurredAt)
+			if lastActivity == nil {
+				now := normalizeTimestamp(b.cleanupNow())
+				lastActivity = &now
+			}
+			if err := b.refreshInactiveLastActivity(guildID, channelID, lastActivity); err != nil {
+				delay := computeTimerRetryDelay(failures)
+				failures++
+				logger.Warn("Retrying live message recovery for channel %s after last activity update failed: %v", channelID, err)
+				if !b.waitForCleanupDelay(ctx, delay) {
+					return
+				}
+				continue
+			}
+			return
+		case CleanupModeTimer:
+			b.discardPendingMessageCreateRecovery(taskKey)
+			b.launchTimerStartupRestore(guildID, channelID, 0)
+			return
+		default:
+			return
+		}
+	}
+}
+
 func (b *Bot) onMessageCreate(s *discordgo.Session, m *discordgo.MessageCreate) {
 	guildID := m.GuildID
 	if guildID == "" {
@@ -426,16 +613,18 @@ func (b *Bot) onMessageCreate(s *discordgo.Session, m *discordgo.MessageCreate) 
 		}
 		guildID = channel.GuildID
 	}
+	isBotAuthor := m.Author != nil && m.Author.Bot
 
 	config, err := b.getChannelConfig(guildID, m.ChannelID)
 	if err != nil {
 		logger.Error("Failed to get channel config: %v", err)
-		b.launchPersistentDataRecovery()
+		if !isBotAuthor {
+			b.launchMessageCreateRecovery(guildID, m.ChannelID, m.ID)
+		}
 		return
 	}
 
 	if config != nil && config.Enabled {
-		isBotAuthor := m.Author.Bot
 		normalizedMode, err := normalizePersistedCleanupConfig(config.Option, config.Interval)
 		if err != nil {
 			logger.Warn("Skipping message activity handling for channel ID %s: %v", m.ChannelID, err)
@@ -558,6 +747,20 @@ func (b *Bot) backfillMissingTimerMessageExpiries(config *models.Channel) error 
 	return b.scanExistingTimerMessagesForConfig(config, false)
 }
 
+func (b *Bot) backfilledMessageExpirySource(message *discordgo.Message) string {
+	if message == nil || message.Author == nil || !message.Author.Bot {
+		return models.MessageExpirySourceUserMessage
+	}
+	if b.session == nil || b.session.State == nil || b.session.State.User == nil {
+		return models.MessageExpirySourceUserMessage
+	}
+	if strings.TrimSpace(b.session.State.User.ID) == "" || message.Author.ID != b.session.State.User.ID {
+		return models.MessageExpirySourceUserMessage
+	}
+
+	return models.MessageExpirySourceBotFollowup
+}
+
 func (b *Bot) scanExistingTimerMessagesForConfig(config *models.Channel, deleteOverdue bool) error {
 	if config == nil || !config.Enabled {
 		return nil
@@ -622,7 +825,7 @@ func (b *Bot) scanExistingTimerMessagesForConfig(config *models.Channel, deleteO
 				GuildID:          config.GuildID,
 				ChannelID:        config.ChannelID,
 				MessageID:        message.ID,
-				Source:           models.MessageExpirySourceUserMessage,
+				Source:           b.backfilledMessageExpirySource(message),
 				CreatedAt:        createdAt,
 				ExpiresAt:        expiresAt,
 				AvailableAt:      expiresAt,
