@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -758,6 +759,97 @@ func TestExpiryWorkerSkipsStaleGeneration(t *testing.T) {
 	}
 	if finalized != 1 {
 		t.Fatalf("expected stale claimed rows to finalize once, got %d", finalized)
+	}
+}
+
+func TestPartitionClaimedMessageExpiriesCachesChannelConfigPerChannel(t *testing.T) {
+	now := normalizeTimestamp(time.Date(2026, time.March, 28, 13, 5, 0, 0, time.UTC))
+	claimed := []*models.MessageExpiry{
+		{ID: 1, GuildID: "guild-1", ChannelID: "channel-1", MessageID: "101", CreatedAt: now.Add(-10 * time.Minute), ExpiresAt: now.Add(-5 * time.Minute), ConfigGeneration: 7},
+		{ID: 2, GuildID: "guild-1", ChannelID: "channel-1", MessageID: "102", CreatedAt: now.Add(-9 * time.Minute), ExpiresAt: now.Add(-4 * time.Minute), ConfigGeneration: 7},
+		{ID: 3, GuildID: "guild-1", ChannelID: "channel-2", MessageID: "201", CreatedAt: now.Add(-8 * time.Minute), ExpiresAt: now.Add(-3 * time.Minute), ConfigGeneration: 7},
+	}
+
+	b := newTestBot()
+	lookupCounts := map[string]int{}
+	b.getChannelConfigFn = func(guildID, channelID string) (*models.Channel, error) {
+		lookupCounts[channelID]++
+		switch channelID {
+		case "channel-1":
+			return &models.Channel{GuildID: guildID, ChannelID: channelID, Enabled: true, Option: CleanupModeTimer, Interval: 300, ConfigGeneration: 7}, nil
+		case "channel-2":
+			return &models.Channel{GuildID: guildID, ChannelID: channelID, Enabled: false, Option: CleanupModeTimer, Interval: 300, ConfigGeneration: 7}, nil
+		default:
+			return nil, fmt.Errorf("unexpected config lookup: %s/%s", guildID, channelID)
+		}
+	}
+
+	current, stale, err := b.partitionClaimedMessageExpiriesByCurrentTimerConfig(claimed)
+	if err != nil {
+		t.Fatalf("partitionClaimedMessageExpiriesByCurrentTimerConfig returned error: %v", err)
+	}
+	if lookupCounts["channel-1"] != 1 {
+		t.Fatalf("expected one config lookup for channel-1, got %d", lookupCounts["channel-1"])
+	}
+	if lookupCounts["channel-2"] != 1 {
+		t.Fatalf("expected one config lookup for channel-2, got %d", lookupCounts["channel-2"])
+	}
+	if len(current) != 2 || current[0].ID != 1 || current[1].ID != 2 {
+		t.Fatalf("expected channel-1 rows to remain current, got %+v", current)
+	}
+	if len(stale) != 1 || stale[0].ID != 3 {
+		t.Fatalf("expected disabled channel-2 row to be stale, got %+v", stale)
+	}
+}
+
+func TestPartitionClaimedMessageExpiriesReturnsErrorForNilEntry(t *testing.T) {
+	b := newTestBot()
+	b.getChannelConfigFn = func(string, string) (*models.Channel, error) {
+		t.Fatal("nil claimed rows should fail before config lookup")
+		return nil, nil
+	}
+
+	current, stale, err := b.partitionClaimedMessageExpiriesByCurrentTimerConfig([]*models.MessageExpiry{nil})
+	if err == nil {
+		t.Fatal("expected nil claimed row to return an error")
+	}
+	if !strings.Contains(err.Error(), "claimed message expiry is nil") {
+		t.Fatalf("expected nil claimed row error, got %v", err)
+	}
+	if current != nil || stale != nil {
+		t.Fatalf("expected nil claimed row to abort without partitions, got current=%+v stale=%+v", current, stale)
+	}
+}
+
+func TestPartitionClaimedMessageExpiriesCachesNilChannelConfigPerChannel(t *testing.T) {
+	now := normalizeTimestamp(time.Date(2026, time.March, 28, 13, 10, 0, 0, time.UTC))
+	claimed := []*models.MessageExpiry{
+		{ID: 1, GuildID: "guild-1", ChannelID: "channel-missing", MessageID: "101", CreatedAt: now.Add(-10 * time.Minute), ExpiresAt: now.Add(-5 * time.Minute), ConfigGeneration: 7},
+		{ID: 2, GuildID: "guild-1", ChannelID: "channel-missing", MessageID: "102", CreatedAt: now.Add(-9 * time.Minute), ExpiresAt: now.Add(-4 * time.Minute), ConfigGeneration: 7},
+	}
+
+	b := newTestBot()
+	lookupCalls := 0
+	b.getChannelConfigFn = func(guildID, channelID string) (*models.Channel, error) {
+		lookupCalls++
+		if guildID != "guild-1" || channelID != "channel-missing" {
+			return nil, fmt.Errorf("unexpected config lookup: %s/%s", guildID, channelID)
+		}
+		return nil, nil
+	}
+
+	current, stale, err := b.partitionClaimedMessageExpiriesByCurrentTimerConfig(claimed)
+	if err != nil {
+		t.Fatalf("partitionClaimedMessageExpiriesByCurrentTimerConfig returned error: %v", err)
+	}
+	if lookupCalls != 1 {
+		t.Fatalf("expected one nil-config lookup for repeated channel, got %d", lookupCalls)
+	}
+	if len(current) != 0 {
+		t.Fatalf("expected no current rows for missing channel config, got %+v", current)
+	}
+	if len(stale) != 2 || stale[0].ID != 1 || stale[1].ID != 2 {
+		t.Fatalf("expected both rows to be stale for missing channel config, got %+v", stale)
 	}
 }
 

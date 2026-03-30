@@ -149,8 +149,32 @@ func (b *Bot) processClaimedMessageExpiries(ctx context.Context, claimed []*mode
 func (b *Bot) partitionClaimedMessageExpiriesByCurrentTimerConfig(claimed []*models.MessageExpiry) ([]*models.MessageExpiry, []*models.MessageExpiry, error) {
 	current := make([]*models.MessageExpiry, 0, len(claimed))
 	stale := make([]*models.MessageExpiry, 0)
+	type channelConfigKey struct {
+		guildID   string
+		channelID string
+	}
+	configCache := make(map[channelConfigKey]*models.Channel)
+	configLoaded := make(map[channelConfigKey]bool)
 	for _, expiry := range claimed {
-		matches, err := b.claimedMessageExpiryMatchesCurrentTimerConfig(expiry)
+		if expiry == nil {
+			return nil, nil, fmt.Errorf("claimed message expiry is nil")
+		}
+
+		var config *models.Channel
+		if b.getChannelConfigFn != nil || b.db != nil {
+			key := channelConfigKey{guildID: expiry.GuildID, channelID: expiry.ChannelID}
+			if !configLoaded[key] {
+				loadedConfig, err := b.getChannelConfig(expiry.GuildID, expiry.ChannelID)
+				if err != nil {
+					return nil, nil, fmt.Errorf("failed to get current channel config for claimed message expiry %d: %w", expiry.ID, err)
+				}
+				configCache[key] = loadedConfig
+				configLoaded[key] = true
+			}
+			config = configCache[key]
+		}
+
+		matches, err := b.claimedMessageExpiryMatchesTimerConfig(expiry, config)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -226,17 +250,12 @@ func (b *Bot) deleteReadyClaimedMessageExpiryBatch(ctx context.Context, batch []
 	return nil
 }
 
-func (b *Bot) claimedMessageExpiryMatchesCurrentTimerConfig(expiry *models.MessageExpiry) (bool, error) {
+func (b *Bot) claimedMessageExpiryMatchesTimerConfig(expiry *models.MessageExpiry, config *models.Channel) (bool, error) {
 	if expiry == nil {
 		return false, fmt.Errorf("claimed message expiry is nil")
 	}
 	if b.getChannelConfigFn == nil && b.db == nil {
 		return true, nil
-	}
-
-	config, err := b.getChannelConfig(expiry.GuildID, expiry.ChannelID)
-	if err != nil {
-		return false, fmt.Errorf("failed to get current channel config for claimed message expiry %d: %w", expiry.ID, err)
 	}
 	if config == nil || !config.Enabled {
 		return false, nil
