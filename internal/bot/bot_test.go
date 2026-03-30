@@ -1268,6 +1268,80 @@ func TestLoadPersistentDataMultipleTimerConfigsUseExpiryWorkerOnly(t *testing.T)
 	}
 }
 
+func TestLoadPersistentDataBoundsConcurrentTimerQueueRecoveryLaunches(t *testing.T) {
+	channelCount := timerQueueRecoveryMaxConcurrentLaunches + 2
+	channels := make([]*models.Channel, 0, channelCount)
+	for i := 0; i < channelCount; i++ {
+		channels = append(channels, &models.Channel{
+			GuildID:   "guild-1",
+			ChannelID: fmt.Sprintf("timer-%d", i+1),
+			Enabled:   true,
+			Option:    CleanupModeTimer,
+			Interval:  600,
+		})
+	}
+
+	b := newTestBot()
+	b.getAllEnabledChannelsFn = func() ([]*models.Channel, error) {
+		return channels, nil
+	}
+
+	var current int32
+	var maxObserved int32
+	started := make(chan struct{}, channelCount)
+	blocked := make(chan struct{})
+	b.getChannelConfigFn = func(guildID, channelID string) (*models.Channel, error) {
+		active := atomic.AddInt32(&current, 1)
+		for {
+			observed := atomic.LoadInt32(&maxObserved)
+			if active <= observed || atomic.CompareAndSwapInt32(&maxObserved, observed, active) {
+				break
+			}
+		}
+		started <- struct{}{}
+		<-blocked
+		atomic.AddInt32(&current, -1)
+		return &models.Channel{GuildID: guildID, ChannelID: channelID, Enabled: true, Option: CleanupModeTimer, Interval: 600}, nil
+	}
+	b.startTimerCleanupWorkerFn = func(*discordgo.Channel, int, time.Duration) error {
+		t.Fatal("timer queue recovery must not revive legacy timer sweep execution")
+		return nil
+	}
+
+	loadDone := make(chan error, 1)
+	go func() {
+		loadDone <- b.loadPersistentData()
+	}()
+
+	for i := 0; i < timerQueueRecoveryMaxConcurrentLaunches; i++ {
+		select {
+		case <-started:
+		case <-time.After(time.Second):
+			t.Fatalf("expected timer queue recovery %d to start", i+1)
+		}
+	}
+	select {
+	case <-started:
+		t.Fatalf("expected timer queue recovery launches to cap at %d concurrent runs", timerQueueRecoveryMaxConcurrentLaunches)
+	case <-time.After(50 * time.Millisecond):
+	}
+
+	close(blocked)
+
+	select {
+	case err := <-loadDone:
+		if err != nil {
+			t.Fatalf("loadPersistentData returned error: %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("expected bounded timer queue recoveries to finish")
+	}
+
+	if got := atomic.LoadInt32(&maxObserved); got != timerQueueRecoveryMaxConcurrentLaunches {
+		t.Fatalf("expected max %d concurrent timer queue recoveries, got %d", timerQueueRecoveryMaxConcurrentLaunches, got)
+	}
+}
+
 func TestLoadPersistentDataRetiresTerminalTimerLookupFailure(t *testing.T) {
 	tests := []struct {
 		name string
@@ -5938,11 +6012,12 @@ func inactiveRearmDecision(interval int) *models.InactiveRearmDecision {
 func newTestBot() *Bot {
 	ctx, cancel := context.WithCancel(context.Background())
 	return &Bot{
-		cleanupTasks:         make(map[string]*CleanupTask),
-		cleanupTaskStops:     make(map[string]int),
-		timerQueueRecoveries: make(map[string]*timerQueueRecoveryState),
-		lifecycleCtx:         ctx,
-		lifecycleCancel:      cancel,
+		cleanupTasks:                make(map[string]*CleanupTask),
+		cleanupTaskStops:            make(map[string]int),
+		timerQueueRecoveries:        make(map[string]*timerQueueRecoveryState),
+		timerQueueRecoveryLaunchSem: make(chan struct{}, timerQueueRecoveryMaxConcurrentLaunches),
+		lifecycleCtx:                ctx,
+		lifecycleCancel:             cancel,
 		fetchChannelMessagesPageFn: func(string, string) ([]*discordgo.Message, error) {
 			return nil, nil
 		},

@@ -24,7 +24,8 @@ const (
 )
 
 const (
-	discordErrCodeUnknownChannel = 10003
+	discordErrCodeUnknownChannel            = 10003
+	timerQueueRecoveryMaxConcurrentLaunches = 4
 )
 
 // Bot represents a Discord bot instance that manages channel message cleanup tasks.
@@ -41,6 +42,7 @@ type Bot struct {
 	persistentDataRecoveriesMux sync.Mutex
 	timerQueueRecoveries        map[string]*timerQueueRecoveryState
 	timerQueueRecoveriesMux     sync.Mutex
+	timerQueueRecoveryLaunchSem chan struct{}
 	expiryWorkerMux             sync.Mutex
 	expiryWorkerStarted         bool
 	timezone                    *time.Location
@@ -183,17 +185,18 @@ func New(cfg *config.Config, db *database.Database) (*Bot, error) {
 	lifecycleCtx, lifecycleCancel := context.WithCancel(context.Background())
 
 	bot := &Bot{
-		config:                   cfg,
-		db:                       db,
-		session:                  session,
-		cleanupTasks:             make(map[string]*CleanupTask),
-		cleanupTaskStops:         make(map[string]int),
-		inactiveStartupRestores:  make(map[string]*inactiveStartupRestoreState),
-		persistentDataRecoveries: make(map[string]*persistentDataRecoveryState),
-		timerQueueRecoveries:     make(map[string]*timerQueueRecoveryState),
-		timezone:                 tz,
-		lifecycleCtx:             lifecycleCtx,
-		lifecycleCancel:          lifecycleCancel,
+		config:                      cfg,
+		db:                          db,
+		session:                     session,
+		cleanupTasks:                make(map[string]*CleanupTask),
+		cleanupTaskStops:            make(map[string]int),
+		inactiveStartupRestores:     make(map[string]*inactiveStartupRestoreState),
+		persistentDataRecoveries:    make(map[string]*persistentDataRecoveryState),
+		timerQueueRecoveries:        make(map[string]*timerQueueRecoveryState),
+		timerQueueRecoveryLaunchSem: make(chan struct{}, timerQueueRecoveryMaxConcurrentLaunches),
+		timezone:                    tz,
+		lifecycleCtx:                lifecycleCtx,
+		lifecycleCancel:             lifecycleCancel,
 	}
 
 	session.AddHandler(bot.onReady)
@@ -1400,9 +1403,27 @@ func (b *Bot) launchTimerStartupRestore(guildID, channelID string, firstSweepDel
 		return
 	}
 
+	b.launchTimerQueueRecovery(taskKey, guildID, channelID)
+}
+
+func (b *Bot) timerQueueRecoveryLaunchLimiter() chan struct{} {
+	if b.timerQueueRecoveryLaunchSem == nil {
+		b.timerQueueRecoveryLaunchSem = make(chan struct{}, timerQueueRecoveryMaxConcurrentLaunches)
+	}
+
+	return b.timerQueueRecoveryLaunchSem
+}
+
+func (b *Bot) launchTimerQueueRecovery(taskKey, guildID, channelID string) {
 	go func() {
+		limiter := b.timerQueueRecoveryLaunchLimiter()
+		limiter <- struct{}{}
+		defer func() {
+			<-limiter
+			b.completeTimerQueueRecovery(taskKey, guildID, channelID)
+		}()
+
 		b.runTimerQueueRecovery(b.backgroundContext(), guildID, channelID)
-		b.completeTimerQueueRecovery(taskKey, guildID, channelID)
 	}()
 }
 
@@ -1433,10 +1454,7 @@ func (b *Bot) completeTimerQueueRecovery(taskKey, guildID, channelID string) {
 			continue
 		}
 
-		go func() {
-			b.runTimerQueueRecovery(b.backgroundContext(), guildID, channelID)
-			b.completeTimerQueueRecovery(taskKey, guildID, channelID)
-		}()
+		b.launchTimerQueueRecovery(taskKey, guildID, channelID)
 		return
 	}
 }
