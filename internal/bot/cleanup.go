@@ -1237,7 +1237,8 @@ func (b *Bot) maybeRestoreCleanupRuntimeAfterStopFailure(guildID, channelID, tas
 }
 
 func (b *Bot) stopCleanupTaskWithoutSnapshot(guildID, channelID, taskKey string, observedTask *CleanupTask) error {
-	if b.removeChannelConfigFn == nil && b.db == nil {
+	hasAtomicTimerTeardown := observedTask != nil && observedTask.Mode == CleanupModeTimer && b.removeChannelConfigAndInvalidateMessageExpiriesFn != nil
+	if b.removeChannelConfigFn == nil && b.db == nil && !hasAtomicTimerTeardown {
 		removedTask, _ := b.removeObservedCleanupTask(taskKey, observedTask)
 		cancelObservedCleanupTask(removedTask)
 		return nil
@@ -1246,12 +1247,13 @@ func (b *Bot) stopCleanupTaskWithoutSnapshot(guildID, channelID, taskKey string,
 	b.beginCleanupStop(taskKey)
 	defer b.endCleanupStop(taskKey)
 
-	if err := b.removeChannelConfig(guildID, channelID); err != nil {
-		return err
-	}
 	if observedTask != nil && observedTask.Mode == CleanupModeTimer {
-		if _, err := b.invalidatePendingMessageExpiriesForChannel(guildID, channelID); err != nil {
-			return fmt.Errorf("failed to invalidate timer expiry queue after disable: %w", err)
+		if err := b.removeChannelConfigAndInvalidateMessageExpiries(guildID, channelID); err != nil {
+			return err
+		}
+	} else {
+		if err := b.removeChannelConfig(guildID, channelID); err != nil {
+			return err
 		}
 	}
 
@@ -1801,17 +1803,25 @@ func (b *Bot) stopCleanupTask(guildID, channelID string) (err error) {
 		return nil
 	}
 
+	if snapshot.mode == CleanupModeTimer {
+		removedConfig, err := b.removeTimerConfigIfMatchesAndInvalidateMessageExpiries(guildID, channelID, snapshot.interval, snapshot.configGeneration)
+		if err != nil {
+			return err
+		}
+		if !removedConfig {
+			return nil
+		}
+		removedTask, _ := b.removeObservedCleanupTask(taskKey, observedTask)
+		cancelObservedCleanupTask(removedTask)
+		return nil
+	}
+
 	removedConfig, err := b.removePersistedCleanupStopSnapshot(guildID, channelID, snapshot)
 	if err != nil {
 		return err
 	}
 	if !removedConfig {
 		return nil
-	}
-	if snapshot.mode == CleanupModeTimer {
-		if _, err := b.invalidatePendingMessageExpiriesForChannel(guildID, channelID); err != nil {
-			return fmt.Errorf("failed to invalidate timer expiry queue after disable: %w", err)
-		}
 	}
 
 	removedTask, _ := b.removeObservedCleanupTask(taskKey, observedTask)

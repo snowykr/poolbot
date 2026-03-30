@@ -248,6 +248,92 @@ func (d *Database) ReplaceTimerConfigAndRequeueMessageExpiries(config *models.Ch
 	return nil
 }
 
+func (d *Database) RemoveChannelConfigAndInvalidateMessageExpiries(guildID, channelID string) error {
+	tx, err := d.db.Begin()
+	if err != nil {
+		return fmt.Errorf("failed to begin atomic config remove and expiry invalidation transaction: %w", err)
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			_ = tx.Rollback()
+		}
+	}()
+
+	result, err := tx.Exec(`DELETE FROM channels WHERE guild_id = $1 AND channel_id = $2`, guildID, channelID)
+	if err != nil {
+		return fmt.Errorf("failed to atomically remove channel config: %w", err)
+	}
+	if _, err := result.RowsAffected(); err != nil {
+		return fmt.Errorf("failed to get atomically removed channel config rows affected: %w", err)
+	}
+
+	result, err = tx.Exec(`DELETE FROM message_expiries WHERE guild_id = $1 AND channel_id = $2`, guildID, channelID)
+	if err != nil {
+		return fmt.Errorf("failed to atomically invalidate message expiries for channel: %w", err)
+	}
+	if _, err := result.RowsAffected(); err != nil {
+		return fmt.Errorf("failed to get atomically invalidated message expiry rows affected: %w", err)
+	}
+
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("failed to commit atomic config remove and expiry invalidation transaction: %w", err)
+	}
+	committed = true
+
+	return nil
+}
+
+func (d *Database) RemoveTimerConfigIfMatchesAndInvalidateMessageExpiries(guildID, channelID string, expectedInterval int, expectedConfigGeneration int64) (bool, error) {
+	if expectedConfigGeneration < 1 {
+		expectedConfigGeneration = 1
+	}
+
+	tx, err := d.db.Begin()
+	if err != nil {
+		return false, fmt.Errorf("failed to begin atomic timer config remove and expiry invalidation transaction: %w", err)
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			_ = tx.Rollback()
+		}
+	}()
+
+	result, err := tx.Exec(
+		`DELETE FROM channels WHERE guild_id = $1 AND channel_id = $2 AND enabled = true AND LOWER(TRIM(option)) = 'timer' AND interval = $3 AND config_generation = $4`,
+		guildID,
+		channelID,
+		expectedInterval,
+		expectedConfigGeneration,
+	)
+	if err != nil {
+		return false, fmt.Errorf("failed to atomically remove matching timer config: %w", err)
+	}
+	rowsAffected, err := result.RowsAffected()
+	if err != nil {
+		return false, fmt.Errorf("failed to get atomically removed matching timer config rows affected: %w", err)
+	}
+	if rowsAffected == 0 {
+		return false, nil
+	}
+
+	result, err = tx.Exec(`DELETE FROM message_expiries WHERE guild_id = $1 AND channel_id = $2`, guildID, channelID)
+	if err != nil {
+		return false, fmt.Errorf("failed to atomically invalidate message expiries for matching timer config: %w", err)
+	}
+	if _, err := result.RowsAffected(); err != nil {
+		return false, fmt.Errorf("failed to get atomically invalidated matching timer expiry rows affected: %w", err)
+	}
+
+	if err := tx.Commit(); err != nil {
+		return false, fmt.Errorf("failed to commit atomic timer config remove and expiry invalidation transaction: %w", err)
+	}
+	committed = true
+
+	return true, nil
+}
+
 // UpdateLastActivity updates the last activity timestamp for a channel.
 func (d *Database) UpdateLastActivity(guildID, channelID string, lastActivity *time.Time) error {
 	query := `
@@ -670,13 +756,15 @@ func (d *Database) ClaimDueMessageExpiries(workerID string) ([]*models.MessageEx
 	}
 
 	query := `
-		WITH due AS (
+		WITH claim_now AS (
+			SELECT clock_timestamp() AS value
+		), due AS (
 			SELECT id
 			FROM message_expiries
+			CROSS JOIN claim_now
 			WHERE state = 'pending'
-			  AND available_at <= clock_timestamp()
-			  AND expires_at <= clock_timestamp()
-			ORDER BY expires_at, id
+			  AND GREATEST(available_at, expires_at) <= claim_now.value
+			ORDER BY GREATEST(available_at, expires_at), id
 			LIMIT $3
 			FOR UPDATE SKIP LOCKED
 		), claimed AS (
@@ -684,7 +772,7 @@ func (d *Database) ClaimDueMessageExpiries(workerID string) ([]*models.MessageEx
 			SET state = 'leased',
 			    lease_token = $1,
 			    worker_id = $2,
-			    lease_until = clock_timestamp() + ($4 * interval '1 microsecond'),
+			    lease_until = (SELECT value FROM claim_now) + ($4 * interval '1 microsecond'),
 			    attempts = message_expiries.attempts + 1,
 			    updated_at = CURRENT_TIMESTAMP
 			FROM due
@@ -693,7 +781,7 @@ func (d *Database) ClaimDueMessageExpiries(workerID string) ([]*models.MessageEx
 		)
 		SELECT id, guild_id, channel_id, message_id, source, created_at, expires_at, available_at, config_generation, attempts, state, lease_token, lease_until, worker_id, last_error, inserted_at, updated_at
 		FROM claimed
-		ORDER BY expires_at, id
+		ORDER BY GREATEST(available_at, expires_at), id
 	`
 
 	rows, err := d.db.Query(query, leaseToken, workerID, messageExpiryClaimLimit, messageExpiryLeaseDuration.Microseconds())

@@ -468,6 +468,239 @@ func TestReplaceTimerConfigAndRequeueMessageExpiriesUpdatesConfigAndRequeuesRows
 	}
 }
 
+func TestRemoveChannelConfigAndInvalidateMessageExpiriesRollsBackOnExpiryDeleteFailure(t *testing.T) {
+	db := newTestDatabase(t)
+	insertChannel(t, db.db, "timer", 600, nil)
+	insertMessageExpiryRow(t, db.db, &models.MessageExpiry{
+		GuildID:          "guild-1",
+		ChannelID:        "channel-1",
+		MessageID:        "atomic-disable-rollback",
+		Source:           models.MessageExpirySourceUserMessage,
+		CreatedAt:        time.Now().Add(-time.Minute),
+		ExpiresAt:        time.Now().Add(-time.Minute),
+		AvailableAt:      time.Now().Add(-time.Minute),
+		ConfigGeneration: 1,
+		State:            models.MessageExpiryStatePending,
+	})
+
+	if _, err := db.db.Exec(`ALTER TABLE message_expiries RENAME TO message_expiries_hidden`); err != nil {
+		t.Fatalf("failed to hide message_expiries table: %v", err)
+	}
+	defer func() {
+		if _, err := db.db.Exec(`ALTER TABLE message_expiries_hidden RENAME TO message_expiries`); err != nil {
+			t.Fatalf("failed to restore message_expiries table: %v", err)
+		}
+	}()
+
+	err := db.RemoveChannelConfigAndInvalidateMessageExpiries("guild-1", "channel-1")
+	if err == nil {
+		t.Fatal("expected atomic config remove and expiry invalidation to fail when message_expiries is unavailable")
+	}
+
+	assertChannelRow(t, db.db, &channelRow{
+		Enabled:          true,
+		Option:           "timer",
+		Interval:         600,
+		LastActivity:     nil,
+		ConfigGeneration: int64Ptr(1),
+	})
+	var count int
+	if err := db.db.QueryRow(`SELECT COUNT(*) FROM message_expiries_hidden WHERE guild_id = $1 AND channel_id = $2`, "guild-1", "channel-1").Scan(&count); err != nil {
+		t.Fatalf("failed to count hidden message_expiries rows: %v", err)
+	}
+	if count != 1 {
+		t.Fatalf("expected hidden message_expiries rows to remain after rollback, got %d", count)
+	}
+}
+
+func TestRemoveChannelConfigAndInvalidateMessageExpiriesDeletesConfigAndQueueTogether(t *testing.T) {
+	db := newTestDatabase(t)
+	now := time.Now().Add(-time.Minute)
+	insertChannel(t, db.db, "timer", 600, nil)
+	leaseToken := "atomic-disable-lease"
+	workerID := "worker-1"
+	leaseUntil := time.Now().Add(10 * time.Second)
+	insertMessageExpiryRow(t, db.db, &models.MessageExpiry{
+		GuildID:          "guild-1",
+		ChannelID:        "channel-1",
+		MessageID:        "atomic-disable-pending",
+		Source:           models.MessageExpirySourceUserMessage,
+		CreatedAt:        now,
+		ExpiresAt:        now,
+		AvailableAt:      now,
+		ConfigGeneration: 1,
+		State:            models.MessageExpiryStatePending,
+	})
+	insertMessageExpiryRow(t, db.db, &models.MessageExpiry{
+		GuildID:          "guild-1",
+		ChannelID:        "channel-1",
+		MessageID:        "atomic-disable-other-state",
+		Source:           models.MessageExpirySourceBotFollowup,
+		CreatedAt:        now,
+		ExpiresAt:        now,
+		AvailableAt:      now,
+		ConfigGeneration: 1,
+		State:            models.MessageExpiryStateDeleting,
+	})
+	insertMessageExpiryRow(t, db.db, &models.MessageExpiry{
+		GuildID:          "guild-1",
+		ChannelID:        "channel-1",
+		MessageID:        "atomic-disable-leased",
+		Source:           models.MessageExpirySourceUserMessage,
+		CreatedAt:        now,
+		ExpiresAt:        now,
+		AvailableAt:      now,
+		ConfigGeneration: 1,
+		Attempts:         1,
+		State:            models.MessageExpiryStateLeased,
+		LeaseToken:       &leaseToken,
+		LeaseUntil:       &leaseUntil,
+		WorkerID:         &workerID,
+	})
+	insertMessageExpiryRow(t, db.db, &models.MessageExpiry{
+		GuildID:          "guild-1",
+		ChannelID:        "channel-2",
+		MessageID:        "atomic-disable-other-channel",
+		Source:           models.MessageExpirySourceUserMessage,
+		CreatedAt:        now,
+		ExpiresAt:        now,
+		AvailableAt:      now,
+		ConfigGeneration: 1,
+		State:            models.MessageExpiryStatePending,
+	})
+
+	if err := db.RemoveChannelConfigAndInvalidateMessageExpiries("guild-1", "channel-1"); err != nil {
+		t.Fatalf("RemoveChannelConfigAndInvalidateMessageExpiries returned error: %v", err)
+	}
+	assertChannelRow(t, db.db, nil)
+	if row := queryMessageExpiryByMessageID(t, db.db, "atomic-disable-pending"); row != nil {
+		t.Fatalf("expected pending row to be deleted, got %+v", row)
+	}
+	if row := queryMessageExpiryByMessageID(t, db.db, "atomic-disable-other-state"); row != nil {
+		t.Fatalf("expected deleting row to be deleted, got %+v", row)
+	}
+	if row := queryMessageExpiryByMessageID(t, db.db, "atomic-disable-leased"); row != nil {
+		t.Fatalf("expected leased row to be deleted, got %+v", row)
+	}
+	if row := queryMessageExpiryByMessageID(t, db.db, "atomic-disable-other-channel"); row == nil {
+		t.Fatal("expected other channel row to remain")
+	}
+}
+
+func TestRemoveTimerConfigIfMatchesAndInvalidateMessageExpiries(t *testing.T) {
+	t.Run("matching generation deletes config and queue", func(t *testing.T) {
+		db := newTestDatabase(t)
+		now := time.Now().Add(-time.Minute)
+		insertChannel(t, db.db, "timer", 600, nil)
+		insertMessageExpiryRow(t, db.db, &models.MessageExpiry{
+			GuildID:          "guild-1",
+			ChannelID:        "channel-1",
+			MessageID:        "guarded-disable-row",
+			Source:           models.MessageExpirySourceUserMessage,
+			CreatedAt:        now,
+			ExpiresAt:        now,
+			AvailableAt:      now,
+			ConfigGeneration: 1,
+			State:            models.MessageExpiryStatePending,
+		})
+
+		removed, err := db.RemoveTimerConfigIfMatchesAndInvalidateMessageExpiries("guild-1", "channel-1", 600, 1)
+		if err != nil {
+			t.Fatalf("RemoveTimerConfigIfMatchesAndInvalidateMessageExpiries returned error: %v", err)
+		}
+		if !removed {
+			t.Fatal("expected matching timer config to be removed")
+		}
+		assertChannelRow(t, db.db, nil)
+		if row := queryMessageExpiryByMessageID(t, db.db, "guarded-disable-row"); row != nil {
+			t.Fatalf("expected guarded row to be deleted, got %+v", row)
+		}
+	})
+
+	t.Run("stale generation removes neither config nor queue", func(t *testing.T) {
+		db := newTestDatabase(t)
+		now := time.Now().Add(-time.Minute)
+		insertChannel(t, db.db, "timer", 600, nil)
+		insertMessageExpiryRow(t, db.db, &models.MessageExpiry{
+			GuildID:          "guild-1",
+			ChannelID:        "channel-1",
+			MessageID:        "guarded-disable-stale",
+			Source:           models.MessageExpirySourceUserMessage,
+			CreatedAt:        now,
+			ExpiresAt:        now,
+			AvailableAt:      now,
+			ConfigGeneration: 1,
+			State:            models.MessageExpiryStatePending,
+		})
+
+		removed, err := db.RemoveTimerConfigIfMatchesAndInvalidateMessageExpiries("guild-1", "channel-1", 600, 2)
+		if err != nil {
+			t.Fatalf("RemoveTimerConfigIfMatchesAndInvalidateMessageExpiries returned error: %v", err)
+		}
+		if removed {
+			t.Fatal("expected stale generation not to remove timer config")
+		}
+		assertChannelRow(t, db.db, &channelRow{
+			Enabled:          true,
+			Option:           "timer",
+			Interval:         600,
+			LastActivity:     nil,
+			ConfigGeneration: int64Ptr(1),
+		})
+		if row := queryMessageExpiryByMessageID(t, db.db, "guarded-disable-stale"); row == nil {
+			t.Fatal("expected expiry row to remain on guarded miss")
+		}
+	})
+
+	t.Run("matching config rolls back when expiry delete fails", func(t *testing.T) {
+		db := newTestDatabase(t)
+		insertChannel(t, db.db, "timer", 600, nil)
+		insertMessageExpiryRow(t, db.db, &models.MessageExpiry{
+			GuildID:          "guild-1",
+			ChannelID:        "channel-1",
+			MessageID:        "guarded-disable-rollback",
+			Source:           models.MessageExpirySourceUserMessage,
+			CreatedAt:        time.Now().Add(-time.Minute),
+			ExpiresAt:        time.Now().Add(-time.Minute),
+			AvailableAt:      time.Now().Add(-time.Minute),
+			ConfigGeneration: 1,
+			State:            models.MessageExpiryStatePending,
+		})
+
+		if _, err := db.db.Exec(`ALTER TABLE message_expiries RENAME TO message_expiries_hidden`); err != nil {
+			t.Fatalf("failed to hide message_expiries table: %v", err)
+		}
+		defer func() {
+			if _, err := db.db.Exec(`ALTER TABLE message_expiries_hidden RENAME TO message_expiries`); err != nil {
+				t.Fatalf("failed to restore message_expiries table: %v", err)
+			}
+		}()
+
+		removed, err := db.RemoveTimerConfigIfMatchesAndInvalidateMessageExpiries("guild-1", "channel-1", 600, 1)
+		if err == nil {
+			t.Fatal("expected guarded atomic timer teardown to fail when message_expiries is unavailable")
+		}
+		if removed {
+			t.Fatal("expected guarded atomic timer teardown not to report removal on rollback")
+		}
+
+		assertChannelRow(t, db.db, &channelRow{
+			Enabled:          true,
+			Option:           "timer",
+			Interval:         600,
+			LastActivity:     nil,
+			ConfigGeneration: int64Ptr(1),
+		})
+		var count int
+		if err := db.db.QueryRow(`SELECT COUNT(*) FROM message_expiries_hidden WHERE guild_id = $1 AND channel_id = $2`, "guild-1", "channel-1").Scan(&count); err != nil {
+			t.Fatalf("failed to count hidden guarded rollback rows: %v", err)
+		}
+		if count != 1 {
+			t.Fatalf("expected hidden guarded rollback rows to remain after rollback, got %d", count)
+		}
+	})
+}
+
 func TestUpsertChannelConfigPreservesLastActivity(t *testing.T) {
 	db := newTestDatabase(t)
 	stored := time.Date(2026, time.March, 11, 16, 0, 0, 123456000, time.UTC)
@@ -1536,7 +1769,7 @@ func TestInsertMissingMessageExpiryIfTimerConfigMatches(t *testing.T) {
 }
 
 func TestClaimDueMessageExpiries(t *testing.T) {
-	t.Run("claims due rows in expires_at and id order", func(t *testing.T) {
+	t.Run("claims due rows in due_at and id order", func(t *testing.T) {
 		db := newTestDatabase(t)
 		base := time.Date(2026, time.March, 12, 12, 0, 0, 0, time.UTC)
 		dbNow := queryDatabaseClock(t, db.db)
@@ -1555,22 +1788,22 @@ func TestClaimDueMessageExpiries(t *testing.T) {
 		firstID := insertMessageExpiryRow(t, db.db, &models.MessageExpiry{
 			GuildID:          "guild-1",
 			ChannelID:        "channel-1",
-			MessageID:        "due-first",
+			MessageID:        "due-first-by-due-at",
 			Source:           models.MessageExpirySourceUserMessage,
 			CreatedAt:        base,
-			ExpiresAt:        dbNow.Add(-10 * time.Minute),
-			AvailableAt:      dbNow.Add(-9 * time.Minute),
+			ExpiresAt:        dbNow.Add(-4 * time.Minute),
+			AvailableAt:      dbNow.Add(-7 * time.Minute),
 			ConfigGeneration: 1,
 			State:            models.MessageExpiryStatePending,
 		})
 		secondID := insertMessageExpiryRow(t, db.db, &models.MessageExpiry{
 			GuildID:          "guild-1",
 			ChannelID:        "channel-1",
-			MessageID:        "due-second",
+			MessageID:        "due-second-by-due-at",
 			Source:           models.MessageExpirySourceBotFollowup,
 			CreatedAt:        base.Add(10 * time.Second),
 			ExpiresAt:        dbNow.Add(-8 * time.Minute),
-			AvailableAt:      dbNow.Add(-8 * time.Minute),
+			AvailableAt:      dbNow.Add(-3 * time.Minute),
 			ConfigGeneration: 1,
 			State:            models.MessageExpiryStatePending,
 		})
@@ -1628,6 +1861,45 @@ func TestClaimDueMessageExpiries(t *testing.T) {
 		delayed := queryMessageExpiryByMessageID(t, db.db, "delayed-retry")
 		if delayed == nil || delayed.State != models.MessageExpiryStatePending {
 			t.Fatalf("expected delayed retry row to remain pending, got %+v", delayed)
+		}
+	})
+
+	t.Run("breaks due time ties by id", func(t *testing.T) {
+		db := newTestDatabase(t)
+		dbNow := queryDatabaseClock(t, db.db)
+
+		firstID := insertMessageExpiryRow(t, db.db, &models.MessageExpiry{
+			GuildID:          "guild-1",
+			ChannelID:        "channel-1",
+			MessageID:        "same-due-first-id",
+			Source:           models.MessageExpirySourceUserMessage,
+			CreatedAt:        dbNow.Add(-10 * time.Minute),
+			ExpiresAt:        dbNow.Add(-5 * time.Minute),
+			AvailableAt:      dbNow.Add(-7 * time.Minute),
+			ConfigGeneration: 1,
+			State:            models.MessageExpiryStatePending,
+		})
+		secondID := insertMessageExpiryRow(t, db.db, &models.MessageExpiry{
+			GuildID:          "guild-1",
+			ChannelID:        "channel-1",
+			MessageID:        "same-due-second-id",
+			Source:           models.MessageExpirySourceBotFollowup,
+			CreatedAt:        dbNow.Add(-9 * time.Minute),
+			ExpiresAt:        dbNow.Add(-6 * time.Minute),
+			AvailableAt:      dbNow.Add(-5 * time.Minute),
+			ConfigGeneration: 1,
+			State:            models.MessageExpiryStatePending,
+		})
+
+		claimed, err := db.ClaimDueMessageExpiries("worker-a")
+		if err != nil {
+			t.Fatalf("ClaimDueMessageExpiries returned error: %v", err)
+		}
+		if len(claimed) != 2 {
+			t.Fatalf("expected 2 claimed rows, got %d", len(claimed))
+		}
+		if claimed[0].ID != firstID || claimed[1].ID != secondID {
+			t.Fatalf("expected equal due times to claim in id order [%d %d], got [%d %d]", firstID, secondID, claimed[0].ID, claimed[1].ID)
 		}
 	})
 

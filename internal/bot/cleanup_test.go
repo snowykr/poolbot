@@ -2169,6 +2169,49 @@ func TestStopCleanupTaskWithoutSnapshotKeepsRuntimeWhenConfigDeleteFails(t *test
 	}
 }
 
+func TestStopCleanupTaskWithoutSnapshotKeepsTimerRuntimeWhenAtomicTeardownFails(t *testing.T) {
+	b := newTestBot()
+	taskKey := "guild-1:channel-1"
+	atomicTeardownCalls := 0
+	teardownErr := stdErrors.New("atomic teardown failed")
+	var cancelled int32
+	existingTask := &CleanupTask{
+		ChannelID:  "channel-1",
+		Interval:   600,
+		Mode:       CleanupModeTimer,
+		generation: 4,
+		cancel: func() {
+			atomic.AddInt32(&cancelled, 1)
+		},
+	}
+	b.cleanupTasks[taskKey] = existingTask
+	b.removeChannelConfigAndInvalidateMessageExpiriesFn = func(guildID, channelID string) error {
+		atomicTeardownCalls++
+		if guildID != "guild-1" || channelID != "channel-1" {
+			return fmt.Errorf("unexpected atomic teardown target: %s/%s", guildID, channelID)
+		}
+		return teardownErr
+	}
+
+	err := b.stopCleanupTaskWithoutSnapshot("guild-1", "channel-1", taskKey, existingTask)
+	if !stdErrors.Is(err, teardownErr) {
+		t.Fatalf("expected stopCleanupTaskWithoutSnapshot to return atomic teardown error %v, got %v", teardownErr, err)
+	}
+	if atomicTeardownCalls != 1 {
+		t.Fatalf("expected 1 atomic teardown call, got %d", atomicTeardownCalls)
+	}
+
+	b.cleanupTasksMux.RLock()
+	currentTask, exists := b.cleanupTasks[taskKey]
+	b.cleanupTasksMux.RUnlock()
+	if !exists || currentTask != existingTask {
+		t.Fatalf("expected timer runtime to remain registered after atomic teardown failure, got exists=%v task=%p", exists, currentTask)
+	}
+	if got := atomic.LoadInt32(&cancelled); got != 0 {
+		t.Fatalf("expected timer runtime to stay active when atomic teardown fails, got %d cancellations", got)
+	}
+}
+
 func TestStopCleanupTaskCancelsRuntimeBeforeBlockedConfigDeleteReturns(t *testing.T) {
 	b := newTestBot()
 	taskKey := "guild-1:channel-1"
@@ -4614,6 +4657,111 @@ func TestStopCleanupTaskTimerStopFailureDoesNotRestoreLegacySweep(t *testing.T) 
 	b.cleanupTasksMux.RUnlock()
 	if currentTask != nil {
 		t.Fatalf("expected timer stop failure not to restore runtime, got %+v", currentTask)
+	}
+}
+
+func TestStopCleanupTaskTimerAtomicTeardownFailureKeepsRuntimeRegistered(t *testing.T) {
+	b := newTestBot()
+	channel := &discordgo.Channel{ID: "channel-1", GuildID: "guild-1", Name: "timer-room"}
+	taskKey := fmt.Sprintf("%s:%s", channel.GuildID, channel.ID)
+	const generation int64 = 7
+	teardownErr := stdErrors.New("atomic teardown failed")
+	cancelled := 0
+	existingTask := &CleanupTask{
+		ChannelID:  channel.ID,
+		Interval:   600,
+		Mode:       CleanupModeTimer,
+		generation: generation,
+		cancel: func() {
+			cancelled++
+		},
+	}
+	b.cleanupTasks[taskKey] = existingTask
+	b.getChannelConfigFn = func(guildID, channelID string) (*models.Channel, error) {
+		return &models.Channel{
+			GuildID:          guildID,
+			ChannelID:        channelID,
+			Enabled:          true,
+			Option:           CleanupModeTimer,
+			Interval:         600,
+			ConfigGeneration: generation,
+		}, nil
+	}
+	b.removeTimerConfigIfMatchesAndInvalidateMessageExpiriesFn = func(guildID, channelID string, expectedInterval int, expectedConfigGeneration int64) (bool, error) {
+		if guildID != channel.GuildID || channelID != channel.ID {
+			return false, fmt.Errorf("unexpected atomic teardown args: %s/%s", guildID, channelID)
+		}
+		if expectedInterval != 600 || expectedConfigGeneration != generation {
+			return false, fmt.Errorf("unexpected atomic teardown snapshot: interval=%d generation=%d", expectedInterval, expectedConfigGeneration)
+		}
+		return false, teardownErr
+	}
+
+	err := b.stopCleanupTask(channel.GuildID, channel.ID)
+	if !stdErrors.Is(err, teardownErr) {
+		t.Fatalf("expected stopCleanupTask to return atomic teardown error %v, got %v", teardownErr, err)
+	}
+	if cancelled != 0 {
+		t.Fatalf("expected timer runtime not to be cancelled on atomic teardown failure, got %d cancellations", cancelled)
+	}
+
+	b.cleanupTasksMux.RLock()
+	currentTask, exists := b.cleanupTasks[taskKey]
+	b.cleanupTasksMux.RUnlock()
+	if !exists || currentTask != existingTask {
+		t.Fatalf("expected original timer runtime to remain registered after atomic teardown failure, got exists=%v task=%p", exists, currentTask)
+	}
+}
+
+func TestStopCleanupTaskTimerAtomicTeardownGuardMissKeepsRuntimeRegistered(t *testing.T) {
+	b := newTestBot()
+	channel := &discordgo.Channel{ID: "channel-1", GuildID: "guild-1", Name: "timer-room"}
+	taskKey := fmt.Sprintf("%s:%s", channel.GuildID, channel.ID)
+	const generation int64 = 7
+	cancelled := 0
+	existingTask := &CleanupTask{
+		ChannelID:  channel.ID,
+		Interval:   600,
+		Mode:       CleanupModeTimer,
+		generation: generation,
+		cancel: func() {
+			cancelled++
+		},
+	}
+	b.cleanupTasks[taskKey] = existingTask
+	b.getChannelConfigFn = func(guildID, channelID string) (*models.Channel, error) {
+		return &models.Channel{
+			GuildID:          guildID,
+			ChannelID:        channelID,
+			Enabled:          true,
+			Option:           CleanupModeTimer,
+			Interval:         600,
+			ConfigGeneration: generation,
+		}, nil
+	}
+	b.removeTimerConfigIfMatchesAndInvalidateMessageExpiriesFn = func(guildID, channelID string, expectedInterval int, expectedConfigGeneration int64) (bool, error) {
+		if guildID != channel.GuildID || channelID != channel.ID {
+			return false, fmt.Errorf("unexpected atomic teardown args: %s/%s", guildID, channelID)
+		}
+		if expectedInterval != 600 || expectedConfigGeneration != generation {
+			return false, fmt.Errorf("unexpected atomic teardown snapshot: interval=%d generation=%d", expectedInterval, expectedConfigGeneration)
+		}
+		return false, nil
+	}
+
+	err := b.stopCleanupTask(channel.GuildID, channel.ID)
+	if err != nil {
+		t.Fatalf("expected stopCleanupTask to return nil on atomic teardown guarded miss, got %v", err)
+	}
+	if cancelled != 0 {
+		t.Fatalf("expected timer runtime not to be cancelled on atomic teardown guarded miss, got %d cancellations", cancelled)
+	}
+
+	b.cleanupTasksMux.RLock()
+	currentTask, exists := b.cleanupTasks[taskKey]
+	b.cleanupTasksMux.RUnlock()
+	if !exists || currentTask != existingTask {
+		t.Fatalf("expected original timer runtime to remain registered after atomic teardown guarded miss, got exists=%v task=%p", exists, currentTask)
 	}
 }
 

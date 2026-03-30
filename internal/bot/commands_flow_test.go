@@ -997,7 +997,7 @@ func TestTimerDisableInvalidatesPendingRows(t *testing.T) {
 	t.Run("disable removes pending timer rows", func(t *testing.T) {
 		b := newTestBot()
 		channel := &discordgo.Channel{ID: "channel-1", GuildID: "guild-1", Name: "general"}
-		invalidateCalls := 0
+		atomicTeardownCalls := 0
 
 		b.getChannelConfigFn = func(guildID, channelID string) (*models.Channel, error) {
 			if guildID != channel.GuildID || channelID != channel.ID {
@@ -1021,19 +1021,22 @@ func TestTimerDisableInvalidatesPendingRows(t *testing.T) {
 			}
 			return true, nil
 		}
-		b.invalidatePendingMessageExpiriesForChannelFn = func(guildID, channelID string) (int64, error) {
-			invalidateCalls++
+		b.removeTimerConfigIfMatchesAndInvalidateMessageExpiriesFn = func(guildID, channelID string, expectedInterval int, expectedConfigGeneration int64) (bool, error) {
+			atomicTeardownCalls++
 			if guildID != channel.GuildID || channelID != channel.ID {
-				return 0, fmt.Errorf("unexpected invalidate target: %s/%s", guildID, channelID)
+				return false, fmt.Errorf("unexpected atomic teardown target: %s/%s", guildID, channelID)
 			}
-			return 3, nil
+			if expectedInterval != 600 || expectedConfigGeneration != 8 {
+				return false, fmt.Errorf("unexpected atomic teardown snapshot: interval=%d generation=%d", expectedInterval, expectedConfigGeneration)
+			}
+			return true, nil
 		}
 
 		if err := b.stopCleanupTask(channel.GuildID, channel.ID); err != nil {
 			t.Fatalf("stopCleanupTask returned error: %v", err)
 		}
-		if invalidateCalls != 1 {
-			t.Fatalf("expected 1 queue invalidation on timer disable, got %d", invalidateCalls)
+		if atomicTeardownCalls != 1 {
+			t.Fatalf("expected 1 atomic timer teardown on disable, got %d", atomicTeardownCalls)
 		}
 	})
 
