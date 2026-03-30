@@ -615,6 +615,125 @@ func TestExpiryWorkerMarksPermissionDeleteFailuresPermanent(t *testing.T) {
 	}
 }
 
+func TestExpiryWorkerBatchesRetryUpdatesByDelayAndReason(t *testing.T) {
+	now := normalizeTimestamp(time.Date(2026, time.March, 28, 13, 0, 0, 0, time.UTC))
+	b := newTestBot()
+	b.cleanupNowFn = func() time.Time { return now }
+	leaseToken := "lease-a"
+	claimed := []*models.MessageExpiry{
+		{ID: 1, ChannelID: "channel-1", MessageID: "101", ExpiresAt: now.Add(-3 * time.Second), Attempts: 2, LeaseToken: &leaseToken},
+		{ID: 2, ChannelID: "channel-1", MessageID: "102", ExpiresAt: now.Add(-2 * time.Second), Attempts: 2, LeaseToken: &leaseToken},
+		{ID: 3, ChannelID: "channel-1", MessageID: "103", ExpiresAt: now.Add(-time.Second), Attempts: 4, LeaseToken: &leaseToken},
+	}
+
+	b.deleteChannelMessagesDetailedFn = func(channelID string, messageIDs []string) []messageDeleteResult {
+		if channelID != "channel-1" {
+			t.Fatalf("unexpected channelID %q", channelID)
+		}
+		return []messageDeleteResult{
+			{messageID: "101", outcome: messageDeleteOutcomeRetry, retryDelay: 3 * time.Second, errorReason: "rate limited"},
+			{messageID: "102", outcome: messageDeleteOutcomeRetry, retryDelay: 3 * time.Second, errorReason: "rate limited"},
+			{messageID: "103", outcome: messageDeleteOutcomeRetry, retryDelay: 5 * time.Second, errorReason: "server error"},
+		}
+	}
+
+	type releaseCall struct {
+		ids        []int64
+		retryDelay time.Duration
+		lastError  string
+	}
+	var releaseCalls []releaseCall
+	b.releaseClaimedMessageExpiriesFn = func(ctx context.Context, claimed []*models.MessageExpiry, retryDelay time.Duration, lastError string) (int64, error) {
+		ids := make([]int64, 0, len(claimed))
+		for _, expiry := range claimed {
+			ids = append(ids, expiry.ID)
+		}
+		releaseCalls = append(releaseCalls, releaseCall{ids: ids, retryDelay: retryDelay, lastError: lastError})
+		return int64(len(claimed)), nil
+	}
+	b.deleteClaimedMessageExpiriesFn = func(context.Context, []*models.MessageExpiry) (int64, error) {
+		t.Fatal("retrying rows should not finalize")
+		return 0, nil
+	}
+	b.markClaimedMessageExpiriesFailedFn = func(context.Context, []*models.MessageExpiry, string) (int64, error) {
+		t.Fatal("retrying rows should not mark failed")
+		return 0, nil
+	}
+
+	if err := b.processClaimedMessageExpiries(context.Background(), claimed); err != nil {
+		t.Fatalf("processClaimedMessageExpiries returned error: %v", err)
+	}
+
+	if len(releaseCalls) != 2 {
+		t.Fatalf("expected 2 batched release calls, got %d", len(releaseCalls))
+	}
+	if releaseCalls[0].retryDelay != 3*time.Second || releaseCalls[0].lastError != "rate limited" || len(releaseCalls[0].ids) != 2 || releaseCalls[0].ids[0] != 1 || releaseCalls[0].ids[1] != 2 {
+		t.Fatalf("unexpected first batched release call: %+v", releaseCalls[0])
+	}
+	if releaseCalls[1].retryDelay != 5*time.Second || releaseCalls[1].lastError != "server error" || len(releaseCalls[1].ids) != 1 || releaseCalls[1].ids[0] != 3 {
+		t.Fatalf("unexpected second batched release call: %+v", releaseCalls[1])
+	}
+}
+
+func TestExpiryWorkerBatchesPermanentFailureUpdatesByReason(t *testing.T) {
+	now := normalizeTimestamp(time.Date(2026, time.March, 28, 13, 5, 0, 0, time.UTC))
+	b := newTestBot()
+	b.cleanupNowFn = func() time.Time { return now }
+	leaseToken := "lease-a"
+	claimed := []*models.MessageExpiry{
+		{ID: 1, ChannelID: "channel-1", MessageID: "101", ExpiresAt: now.Add(-3 * time.Second), Attempts: 1, LeaseToken: &leaseToken},
+		{ID: 2, ChannelID: "channel-1", MessageID: "102", ExpiresAt: now.Add(-2 * time.Second), Attempts: 1, LeaseToken: &leaseToken},
+		{ID: 3, ChannelID: "channel-1", MessageID: "103", ExpiresAt: now.Add(-time.Second), Attempts: 1, LeaseToken: &leaseToken},
+	}
+
+	b.deleteChannelMessagesDetailedFn = func(channelID string, messageIDs []string) []messageDeleteResult {
+		if channelID != "channel-1" {
+			t.Fatalf("unexpected channelID %q", channelID)
+		}
+		return []messageDeleteResult{
+			{messageID: "101", outcome: messageDeleteOutcomeFailed, errorReason: "missing access"},
+			{messageID: "102", outcome: messageDeleteOutcomeFailed, errorReason: "missing access"},
+			{messageID: "103", outcome: messageDeleteOutcomeFailed, errorReason: "missing permissions"},
+		}
+	}
+
+	type failCall struct {
+		ids       []int64
+		lastError string
+	}
+	var failCalls []failCall
+	b.markClaimedMessageExpiriesFailedFn = func(ctx context.Context, claimed []*models.MessageExpiry, lastError string) (int64, error) {
+		ids := make([]int64, 0, len(claimed))
+		for _, expiry := range claimed {
+			ids = append(ids, expiry.ID)
+		}
+		failCalls = append(failCalls, failCall{ids: ids, lastError: lastError})
+		return int64(len(claimed)), nil
+	}
+	b.deleteClaimedMessageExpiriesFn = func(context.Context, []*models.MessageExpiry) (int64, error) {
+		t.Fatal("failed rows should not finalize")
+		return 0, nil
+	}
+	b.releaseClaimedMessageExpiriesFn = func(context.Context, []*models.MessageExpiry, time.Duration, string) (int64, error) {
+		t.Fatal("failed rows should not release")
+		return 0, nil
+	}
+
+	if err := b.processClaimedMessageExpiries(context.Background(), claimed); err != nil {
+		t.Fatalf("processClaimedMessageExpiries returned error: %v", err)
+	}
+
+	if len(failCalls) != 2 {
+		t.Fatalf("expected 2 batched failed-update calls, got %d", len(failCalls))
+	}
+	if failCalls[0].lastError != "missing access" || len(failCalls[0].ids) != 2 || failCalls[0].ids[0] != 1 || failCalls[0].ids[1] != 2 {
+		t.Fatalf("unexpected first batched failed-update call: %+v", failCalls[0])
+	}
+	if failCalls[1].lastError != "missing permissions" || len(failCalls[1].ids) != 1 || failCalls[1].ids[0] != 3 {
+		t.Fatalf("unexpected second batched failed-update call: %+v", failCalls[1])
+	}
+}
+
 func TestExpiryWorkerSkipsDiscordDeleteWhenClaimLosesAuthorizationBeforeDelete(t *testing.T) {
 	now := normalizeTimestamp(time.Date(2026, time.March, 28, 12, 55, 0, 0, time.UTC))
 	b := newTestBot()

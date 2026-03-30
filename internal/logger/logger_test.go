@@ -10,6 +10,19 @@ import (
 	"github.com/sirupsen/logrus"
 )
 
+type reentrantCloseWriter struct {
+	t      *testing.T
+	closed chan struct{}
+}
+
+func (w *reentrantCloseWriter) Write(p []byte) (int, error) {
+	defer close(w.closed)
+	if err := Close(); err != nil {
+		w.t.Errorf("Close returned error from reentrant writer: %v", err)
+	}
+	return len(p), nil
+}
+
 func countOpenFileDescriptorsForPath(t *testing.T, targetPath string) int {
 	t.Helper()
 
@@ -226,5 +239,35 @@ func TestInitAndCloseAreSafeDuringConcurrentLogging(t *testing.T) {
 
 	if err := Close(); err != nil {
 		t.Fatalf("final Close returned error: %v", err)
+	}
+}
+
+func TestDebugDoesNotHoldLoggerLockDuringWrite(t *testing.T) {
+	log = logrus.New()
+	logRotator = nil
+	log.SetLevel(logrus.DebugLevel)
+	closed := make(chan struct{})
+	log.SetOutput(&reentrantCloseWriter{t: t, closed: closed})
+	t.Cleanup(func() {
+		log = nil
+		logRotator = nil
+	})
+
+	done := make(chan struct{})
+	go func() {
+		Debug("reentrant close")
+		close(done)
+	}()
+
+	select {
+	case <-closed:
+	case <-time.After(200 * time.Millisecond):
+		t.Fatal("expected logger write to complete without deadlocking on Close")
+	}
+
+	select {
+	case <-done:
+	case <-time.After(200 * time.Millisecond):
+		t.Fatal("expected Debug to return without deadlocking")
 	}
 }

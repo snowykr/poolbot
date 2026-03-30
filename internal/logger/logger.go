@@ -35,8 +35,8 @@ func Init(level string) {
 
 	logDir := "./logs"
 	if err := os.MkdirAll(logDir, 0755); err != nil {
-		newLog.Warnf("Failed to create log directory: %v", err)
 		newLog.SetOutput(os.Stdout)
+		newLog.Warnf("Failed to create log directory: %v", err)
 		logMu.Lock()
 		previousRotator := logRotator
 		log = newLog
@@ -70,6 +70,13 @@ func Init(level string) {
 	logMu.Unlock()
 }
 
+func currentLogger() *logrus.Logger {
+	logMu.RLock()
+	current := log
+	logMu.RUnlock()
+	return current
+}
+
 // Close closes the log file and releases resources
 func Close() error {
 	logMu.Lock()
@@ -86,50 +93,35 @@ func Close() error {
 
 // Debug logs a formatted debug-level message.
 func Debug(format string, args ...interface{}) {
-	logMu.RLock()
-	defer logMu.RUnlock()
-
-	if log != nil {
-		log.Debugf(format, args...)
+	if current := currentLogger(); current != nil {
+		current.Debugf(format, args...)
 	}
 }
 
 // Info logs a formatted info-level message.
 func Info(format string, args ...interface{}) {
-	logMu.RLock()
-	defer logMu.RUnlock()
-
-	if log != nil {
-		log.Infof(format, args...)
+	if current := currentLogger(); current != nil {
+		current.Infof(format, args...)
 	}
 }
 
 // Warn logs a formatted warning-level message.
 func Warn(format string, args ...interface{}) {
-	logMu.RLock()
-	defer logMu.RUnlock()
-
-	if log != nil {
-		log.Warnf(format, args...)
+	if current := currentLogger(); current != nil {
+		current.Warnf(format, args...)
 	}
 }
 
 // Error logs a formatted error-level message.
 func Error(format string, args ...interface{}) {
-	logMu.RLock()
-	defer logMu.RUnlock()
-
-	if log != nil {
-		log.Errorf(format, args...)
+	if current := currentLogger(); current != nil {
+		current.Errorf(format, args...)
 	}
 }
 
 // Fatal logs a formatted fatal-level message and exits.
 func Fatal(format string, args ...interface{}) {
-	logMu.RLock()
-	defer logMu.RUnlock()
-
-	if log != nil {
-		log.Fatalf(format, args...)
+	if current := currentLogger(); current != nil {
+		current.Fatalf(format, args...)
 	}
 }

@@ -323,13 +323,16 @@ func (b *Bot) applyAutoCleanupConfig(channel *discordgo.Channel, mode string, in
 	var previousConfig *models.Channel
 	previousSnapshotKnown := observedOwner != nil
 	persistedSnapshotLoaded := false
-	if (observedOwner == nil || mode == CleanupModeTimer) && (b.getChannelConfigFn != nil || b.db != nil) {
+	previousSnapshotLookupFailed := false
+	shouldLoadPersistedSnapshot := observedOwner == nil || mode == CleanupModeTimer || observedOwner.Mode != CleanupModeTimer
+	if shouldLoadPersistedSnapshot && (b.getChannelConfigFn != nil || b.db != nil) {
 		var err error
 		previousConfig, err = b.getChannelConfig(channel.GuildID, channel.ID)
 		if err != nil {
 			logger.Warn("Proceeding with cleanup config apply for channel %s without previous config snapshot: %v", channel.ID, err)
 			previousConfig = nil
 			previousSnapshotKnown = false
+			previousSnapshotLookupFailed = true
 		} else {
 			previousSnapshotKnown = true
 			persistedSnapshotLoaded = true
@@ -384,7 +387,7 @@ func (b *Bot) applyAutoCleanupConfig(channel *discordgo.Channel, mode string, in
 		persistedGeneration = *config.ConfigGeneration
 	}
 	if !timerQueueReconciled {
-		if err := b.reconcileTimerQueueForConfigChange(channel, previousConfig, previousSnapshotKnown, previousModeHint, mode, interval, persistedGeneration); err != nil {
+		if err := b.reconcileTimerQueueForConfigChange(channel, previousConfig, previousSnapshotKnown, previousSnapshotLookupFailed, previousModeHint, mode, interval, persistedGeneration); err != nil {
 			return err
 		}
 	}
@@ -397,7 +400,7 @@ func (b *Bot) applyAutoCleanupConfig(channel *discordgo.Channel, mode string, in
 	return b.ensureCommandCleanupRuntimeForCommand(channel, mode, interval, requestedLastActivity, observedOwner, persistedGeneration, overlappingStopObserved)
 }
 
-func (b *Bot) reconcileTimerQueueForConfigChange(channel *discordgo.Channel, previousConfig *models.Channel, previousSnapshotKnown bool, previousModeHint, newMode string, newInterval int, newGeneration int64) error {
+func (b *Bot) reconcileTimerQueueForConfigChange(channel *discordgo.Channel, previousConfig *models.Channel, previousSnapshotKnown bool, previousSnapshotLookupFailed bool, previousModeHint, newMode string, newInterval int, newGeneration int64) error {
 	if channel == nil {
 		return nil
 	}
@@ -430,7 +433,7 @@ func (b *Bot) reconcileTimerQueueForConfigChange(channel *discordgo.Channel, pre
 		return nil
 	}
 
-	if previousMode != CleanupModeTimer {
+	if previousMode != CleanupModeTimer && !previousSnapshotLookupFailed {
 		return nil
 	}
 

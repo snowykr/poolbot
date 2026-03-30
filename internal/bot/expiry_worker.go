@@ -212,7 +212,16 @@ func (b *Bot) deleteReadyClaimedMessageExpiryBatch(ctx context.Context, batch []
 		deleteByMessageID[result.messageID] = result
 	}
 
+	type retryGroupKey struct {
+		retryDelay  time.Duration
+		errorReason string
+	}
+
 	var successful []*models.MessageExpiry
+	retryGroups := make(map[retryGroupKey][]*models.MessageExpiry)
+	retryOrder := make([]retryGroupKey, 0)
+	failedGroups := make(map[string][]*models.MessageExpiry)
+	failedOrder := make([]string, 0)
 	for _, expiry := range authorized {
 		result, ok := deleteByMessageID[expiry.MessageID]
 		if !ok {
@@ -231,13 +240,28 @@ func (b *Bot) deleteReadyClaimedMessageExpiryBatch(ctx context.Context, batch []
 			if retryDelay <= 0 {
 				retryDelay = computeExpiryRetryDelay(expiry.Attempts)
 			}
-			if _, err := b.releaseClaimedMessageExpiries(ctx, []*models.MessageExpiry{expiry}, retryDelay, result.errorReason); err != nil {
-				return err
+			key := retryGroupKey{retryDelay: retryDelay, errorReason: result.errorReason}
+			if _, seen := retryGroups[key]; !seen {
+				retryOrder = append(retryOrder, key)
 			}
+			retryGroups[key] = append(retryGroups[key], expiry)
 		case messageDeleteOutcomeFailed:
-			if _, err := b.markClaimedMessageExpiriesFailed(ctx, []*models.MessageExpiry{expiry}, result.errorReason); err != nil {
-				return err
+			if _, seen := failedGroups[result.errorReason]; !seen {
+				failedOrder = append(failedOrder, result.errorReason)
 			}
+			failedGroups[result.errorReason] = append(failedGroups[result.errorReason], expiry)
+		}
+	}
+
+	for _, key := range retryOrder {
+		if _, err := b.releaseClaimedMessageExpiries(ctx, retryGroups[key], key.retryDelay, key.errorReason); err != nil {
+			return err
+		}
+	}
+
+	for _, errorReason := range failedOrder {
+		if _, err := b.markClaimedMessageExpiriesFailed(ctx, failedGroups[errorReason], errorReason); err != nil {
+			return err
 		}
 	}
 
