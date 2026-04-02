@@ -13,10 +13,13 @@ import (
 type reentrantCloseWriter struct {
 	t      *testing.T
 	closed chan struct{}
+	once   sync.Once
 }
 
 func (w *reentrantCloseWriter) Write(p []byte) (int, error) {
-	defer close(w.closed)
+	defer w.once.Do(func() {
+		close(w.closed)
+	})
 	if err := Close(); err != nil {
 		w.t.Errorf("Close returned error from reentrant writer: %v", err)
 	}
@@ -270,4 +273,37 @@ func TestDebugDoesNotHoldLoggerLockDuringWrite(t *testing.T) {
 	case <-time.After(200 * time.Millisecond):
 		t.Fatal("expected Debug to return without deadlocking")
 	}
+}
+
+func TestReentrantCloseWriterAllowsMultipleWrites(t *testing.T) {
+	closed := make(chan struct{})
+	writer := &reentrantCloseWriter{t: t, closed: closed}
+
+	assertNoPanic := func(name string, fn func()) {
+		t.Helper()
+		defer func() {
+			if recovered := recover(); recovered != nil {
+				t.Fatalf("%s panicked: %v", name, recovered)
+			}
+		}()
+		fn()
+	}
+
+	assertNoPanic("first write", func() {
+		if _, err := writer.Write([]byte("first")); err != nil {
+			t.Fatalf("first write returned error: %v", err)
+		}
+	})
+
+	select {
+	case <-closed:
+	default:
+		t.Fatal("expected first write to signal closed channel")
+	}
+
+	assertNoPanic("second write", func() {
+		if _, err := writer.Write([]byte("second")); err != nil {
+			t.Fatalf("second write returned error: %v", err)
+		}
+	})
 }
