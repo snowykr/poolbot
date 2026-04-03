@@ -381,6 +381,110 @@ func TestExpiryWorkerReapsStaleLeases(t *testing.T) {
 	}
 }
 
+func TestExpiryWorkerBacksOffIdlePollingWhenQueueStaysEmpty(t *testing.T) {
+	now := normalizeTimestamp(time.Date(2026, time.March, 28, 11, 30, 0, 0, time.UTC))
+	b := newTestBot()
+	b.cleanupNowFn = func() time.Time { return now }
+	queryCalls := 0
+	b.nextPendingMessageExpiryDueAtFn = func(context.Context) (*time.Time, error) {
+		queryCalls++
+		return nil, nil
+	}
+	b.claimDueMessageExpiriesFn = func(context.Context, string) ([]*models.MessageExpiry, error) {
+		t.Fatal("worker should not claim rows when no pending work exists")
+		return nil, nil
+	}
+	b.reapExpiredMessageExpiryLeasesFn = func(context.Context) (int64, error) {
+		return 0, nil
+	}
+
+	waits := make([]time.Duration, 0, 3)
+	b.cleanupWaitFn = func(ctx context.Context, delay time.Duration) bool {
+		waits = append(waits, delay)
+		now = now.Add(delay)
+		return len(waits) < 3
+	}
+
+	b.runExpiryWorker(context.Background(), "worker-test")
+
+	if len(waits) != 3 {
+		t.Fatalf("expected 3 idle wait intervals, got %d", len(waits))
+	}
+	if queryCalls != 3 {
+		t.Fatalf("expected 3 idle queue queries, got %d", queryCalls)
+	}
+	if waits[1] <= waits[0] || waits[2] <= waits[1] {
+		t.Fatalf("expected idle queue waits to back off, got %v", waits)
+	}
+}
+
+func TestComputeExpiryWorkerIdlePollDelayCapsAtMax(t *testing.T) {
+	tests := []struct {
+		name     string
+		previous time.Duration
+		want     time.Duration
+	}{
+		{name: "starts at base poll delay", previous: 0, want: expiryWorkerMaxPollDelay},
+		{name: "doubles from base", previous: expiryWorkerMaxPollDelay, want: 2 * expiryWorkerMaxPollDelay},
+		{name: "doubles intermediate", previous: 2 * expiryWorkerMaxPollDelay, want: 4 * expiryWorkerMaxPollDelay},
+		{name: "caps at max idle delay", previous: 8 * expiryWorkerMaxPollDelay, want: expiryWorkerMaxIdlePollDelay},
+		{name: "stays capped", previous: expiryWorkerMaxIdlePollDelay, want: expiryWorkerMaxIdlePollDelay},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := computeExpiryWorkerIdlePollDelay(tt.previous); got != tt.want {
+				t.Fatalf("computeExpiryWorkerIdlePollDelay(%v) = %v, want %v", tt.previous, got, tt.want)
+			}
+		})
+	}
+}
+
+func TestExpiryWorkerClipsIdleWaitToNextReapAt(t *testing.T) {
+	start := normalizeTimestamp(time.Date(2026, time.March, 28, 11, 0, 0, 0, time.UTC))
+	now := start
+	b := newTestBot()
+	b.cleanupNowFn = func() time.Time { return now }
+	b.nextPendingMessageExpiryDueAtFn = func(context.Context) (*time.Time, error) {
+		return nil, nil
+	}
+	b.claimDueMessageExpiriesFn = func(context.Context, string) ([]*models.MessageExpiry, error) {
+		t.Fatal("worker should not claim rows when no pending work exists")
+		return nil, nil
+	}
+
+	reapCalls := 0
+	b.reapExpiredMessageExpiryLeasesFn = func(context.Context) (int64, error) {
+		reapCalls++
+		return 0, nil
+	}
+
+	waits := make([]time.Duration, 0, 6)
+	b.cleanupWaitFn = func(ctx context.Context, delay time.Duration) bool {
+		if reapCalls > 0 {
+			return false
+		}
+		waits = append(waits, delay)
+		now = now.Add(delay)
+		return true
+	}
+
+	b.runExpiryWorker(context.Background(), "worker-test")
+
+	expected := []time.Duration{500 * time.Millisecond, time.Second, 2 * time.Second, 4 * time.Second, 5 * time.Second, 2500 * time.Millisecond}
+	if len(waits) != len(expected) {
+		t.Fatalf("expected %d idle waits before reap, got %d (%v)", len(expected), len(waits), waits)
+	}
+	for i, want := range expected {
+		if waits[i] != want {
+			t.Fatalf("expected wait %d to be %v, got %v (all waits: %v)", i, want, waits[i], waits)
+		}
+	}
+	if reapCalls != 1 {
+		t.Fatalf("expected exactly 1 reap after clipped idle waits, got %d", reapCalls)
+	}
+}
+
 func TestExpiryWorkerDeletesDueRows(t *testing.T) {
 	now := normalizeTimestamp(time.Date(2026, time.March, 28, 12, 0, 0, 0, time.UTC))
 	b := newTestBot()

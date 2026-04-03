@@ -22,6 +22,7 @@ import (
 const (
 	expiryWorkerMinPollDelay     = 50 * time.Millisecond
 	expiryWorkerMaxPollDelay     = 500 * time.Millisecond
+	expiryWorkerMaxIdlePollDelay = 5 * time.Second
 	expiryWorkerReapInterval     = 15 * time.Second
 	discordErrCodeUnknownMessage = 10008
 	discordErrCodeMissingAccess  = 50001
@@ -60,6 +61,7 @@ func (b *Bot) startExpiryWorker() {
 
 func (b *Bot) runExpiryWorker(ctx context.Context, workerID string) {
 	nextReapAt := b.cleanupNow().Add(expiryWorkerReapInterval)
+	idlePollDelay := time.Duration(0)
 
 	for {
 		if ctx.Err() != nil {
@@ -79,6 +81,7 @@ func (b *Bot) runExpiryWorker(ctx context.Context, workerID string) {
 
 		nextDueAt, err := b.nextPendingMessageExpiryDueAt(ctx)
 		if err != nil {
+			idlePollDelay = 0
 			if ctx.Err() != nil {
 				return
 			}
@@ -91,6 +94,7 @@ func (b *Bot) runExpiryWorker(ctx context.Context, workerID string) {
 
 		now = b.cleanupNow()
 		if nextDueAt != nil {
+			idlePollDelay = 0
 			claimed, err := b.claimDueMessageExpiries(ctx, workerID)
 			if err != nil {
 				if ctx.Err() != nil {
@@ -114,6 +118,19 @@ func (b *Bot) runExpiryWorker(ctx context.Context, workerID string) {
 				}
 				continue
 			}
+		}
+
+		if nextDueAt == nil {
+			idlePollDelay = computeExpiryWorkerIdlePollDelay(idlePollDelay)
+			delay := idlePollDelay
+			untilReap := nextReapAt.Sub(now)
+			if untilReap > 0 && untilReap < delay {
+				delay = untilReap
+			}
+			if !b.waitForCleanupDelay(ctx, delay) {
+				return
+			}
+			continue
 		}
 
 		delay := computeExpiryWorkerPollDelay(now, nextDueAt)
@@ -470,6 +487,19 @@ func computeExpiryWorkerPollDelay(now time.Time, nextDueAt *time.Time) time.Dura
 	}
 	if delay < expiryWorkerMinPollDelay {
 		return expiryWorkerMinPollDelay
+	}
+
+	return delay
+}
+
+func computeExpiryWorkerIdlePollDelay(previous time.Duration) time.Duration {
+	if previous < expiryWorkerMaxPollDelay {
+		return expiryWorkerMaxPollDelay
+	}
+
+	delay := previous * 2
+	if delay > expiryWorkerMaxIdlePollDelay {
+		return expiryWorkerMaxIdlePollDelay
 	}
 
 	return delay

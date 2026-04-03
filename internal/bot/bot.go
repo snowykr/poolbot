@@ -851,15 +851,13 @@ func (b *Bot) scanExistingTimerMessagesForConfig(config *models.Channel, deleteO
 			}
 		}
 
-		if !deleteOverdue || !deleteOnly {
-			matches, err := b.validateExpectedTimerCleanupConfigForBackfill(config.GuildID, config.ChannelID, snapshotInterval, generation)
-			if err != nil {
-				if deleteOverdue {
-					return fmt.Errorf("failed to verify timer cleanup config after processing backfill page for channel %s: %w", config.ChannelID, err)
-				}
-			} else if !matches {
-				return nil
+		matches, err := b.validateExpectedTimerCleanupConfigForBackfill(config.GuildID, config.ChannelID, snapshotInterval, generation)
+		if err != nil {
+			if deleteOverdue {
+				return fmt.Errorf("failed to verify timer cleanup config after processing backfill page for channel %s: %w", config.ChannelID, err)
 			}
+		} else if !matches {
+			return nil
 		}
 
 		if len(messages) < MessageFetchBatchSize {
@@ -1709,8 +1707,6 @@ func (b *Bot) runInactiveStartupRestore(ctx context.Context, guildID, channelID 
 }
 
 func (b *Bot) launchTimerStartupRestore(guildID, channelID string, firstSweepDelay time.Duration) {
-	_ = firstSweepDelay
-
 	taskKey := fmt.Sprintf("%s:%s", guildID, channelID)
 	if !b.tryBeginTimerQueueRecovery(taskKey, guildID, channelID) {
 		logger.Debug("Coalescing timer expiry queue recovery launch for channel %s", channelID)
