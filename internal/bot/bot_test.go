@@ -2513,25 +2513,18 @@ func TestOnMessageCreateSkipsBotTimerEnqueue(t *testing.T) {
 	}
 }
 
-func TestOnMessageCreateSkipsBotInactiveActivity(t *testing.T) {
+func TestOnMessageCreateSkipsBotMessagesBeforeConfigLookup(t *testing.T) {
 	b := newTestBot()
-	lookups := 0
-	b.getChannelConfigFn = func(guildID, channelID string) (*models.Channel, error) {
-		lookups++
-		return &models.Channel{
-			GuildID:   guildID,
-			ChannelID: channelID,
-			Enabled:   true,
-			Option:    CleanupModeInactive,
-			Interval:  300,
-		}, nil
+	b.getChannelConfigFn = func(string, string) (*models.Channel, error) {
+		t.Fatal("bot-authored gateway messages should skip config lookup")
+		return nil, nil
 	}
 	b.insertMissingMessageExpiryIfTimerConfigMatchesFn = func(*models.MessageExpiry, int, int64) (bool, error) {
-		t.Fatal("inactive bot-authored messages should not enqueue timer expiry rows")
+		t.Fatal("bot-authored gateway messages should not enqueue timer expiry rows")
 		return false, nil
 	}
 	b.refreshInactiveLastActivityFn = func(string, string, *time.Time) error {
-		t.Fatal("bot-authored inactive messages should not update last activity")
+		t.Fatal("bot-authored gateway messages should not update last activity")
 		return nil
 	}
 
@@ -2541,9 +2534,39 @@ func TestOnMessageCreateSkipsBotInactiveActivity(t *testing.T) {
 		ID:        snowflakeID(time.Date(2026, time.March, 15, 12, 34, 56, 0, time.UTC)),
 		Author:    &discordgo.User{ID: "bot-1", Bot: true},
 	}})
+}
 
-	if lookups != 1 {
-		t.Fatalf("expected one config lookup to classify bot-authored message mode, got %d", lookups)
+func TestOnMessageCreateBotMessageWithoutGuildIDResolvesChannelThenSkipsConfigLookup(t *testing.T) {
+	b := newTestBot()
+	channelLookups := 0
+	b.getChannelFn = func(channelID string) (*discordgo.Channel, error) {
+		channelLookups++
+		if channelID != "channel-1" {
+			t.Fatalf("unexpected channel lookup: %s", channelID)
+		}
+		return &discordgo.Channel{ID: channelID, GuildID: "guild-1"}, nil
+	}
+	b.getChannelConfigFn = func(string, string) (*models.Channel, error) {
+		t.Fatal("bot-authored gateway messages should skip config lookup after guild resolution")
+		return nil, nil
+	}
+	b.insertMissingMessageExpiryIfTimerConfigMatchesFn = func(*models.MessageExpiry, int, int64) (bool, error) {
+		t.Fatal("bot-authored gateway messages should not enqueue timer expiry rows")
+		return false, nil
+	}
+	b.refreshInactiveLastActivityFn = func(string, string, *time.Time) error {
+		t.Fatal("bot-authored gateway messages should not update last activity")
+		return nil
+	}
+
+	b.onMessageCreate(nil, &discordgo.MessageCreate{Message: &discordgo.Message{
+		ChannelID: "channel-1",
+		ID:        snowflakeID(time.Date(2026, time.March, 15, 12, 35, 56, 0, time.UTC)),
+		Author:    &discordgo.User{ID: "bot-1", Bot: true},
+	}})
+
+	if channelLookups != 1 {
+		t.Fatalf("expected one guild-resolution channel lookup, got %d", channelLookups)
 	}
 }
 

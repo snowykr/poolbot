@@ -636,13 +636,14 @@ func (b *Bot) onMessageCreate(s *discordgo.Session, m *discordgo.MessageCreate) 
 		}
 	}
 	isBotAuthor := m.Author != nil && m.Author.Bot
+	if isBotAuthor {
+		return
+	}
 
 	config, err := b.getChannelConfig(guildID, m.ChannelID)
 	if err != nil {
 		logger.Error("Failed to get channel config: %v", err)
-		if !isBotAuthor {
-			b.launchMessageCreateRecovery(guildID, m.ChannelID, m.ID)
-		}
+		b.launchMessageCreateRecovery(guildID, m.ChannelID, m.ID)
 		return
 	}
 
@@ -655,18 +656,12 @@ func (b *Bot) onMessageCreate(s *discordgo.Session, m *discordgo.MessageCreate) 
 
 		switch normalizedMode {
 		case CleanupModeInactive:
-			if isBotAuthor {
-				return
-			}
 			logger.Debug("Message received in inactive cleanup channel %s, resetting timer", m.ChannelID)
 			now := normalizeTimestamp(time.Now())
 			if err := b.refreshInactiveLastActivity(guildID, m.ChannelID, &now); err != nil {
 				logger.Error("Failed to update last activity: %v", err)
 			}
 		case CleanupModeTimer:
-			if isBotAuthor {
-				return
-			}
 			b.enqueueGuardedTimerExpiry(guildID, m.ChannelID, m.ID, models.MessageExpirySourceUserMessage, config.Interval, config.ConfigGeneration)
 		}
 	}
