@@ -5762,6 +5762,156 @@ func TestStopClearsOverflowTimerQueueRecoveryState(t *testing.T) {
 	}
 }
 
+type observedCancelContext struct {
+	done                      chan struct{}
+	releaseFirstPostCancelErr chan struct{}
+	postCancelErrCalls        chan int
+	cancelOnce                sync.Once
+	cancelled                 atomic.Bool
+	errCalls                  atomic.Int32
+}
+
+func newObservedCancelContext() *observedCancelContext {
+	return &observedCancelContext{
+		done:                      make(chan struct{}),
+		releaseFirstPostCancelErr: make(chan struct{}),
+		postCancelErrCalls:        make(chan int, 8),
+	}
+}
+
+func (c *observedCancelContext) Deadline() (time.Time, bool) {
+	return time.Time{}, false
+}
+
+func (c *observedCancelContext) Done() <-chan struct{} {
+	return c.done
+}
+
+func (c *observedCancelContext) Err() error {
+	if !c.cancelled.Load() {
+		return nil
+	}
+
+	call := int(c.errCalls.Add(1))
+	if call == 1 {
+		c.postCancelErrCalls <- call
+		<-c.releaseFirstPostCancelErr
+		return context.Canceled
+	}
+	c.postCancelErrCalls <- call
+	return context.Canceled
+}
+
+func (c *observedCancelContext) Value(any) any {
+	return nil
+}
+
+func (c *observedCancelContext) cancel() {
+	c.cancelOnce.Do(func() {
+		c.cancelled.Store(true)
+		close(c.done)
+	})
+}
+
+func assertTimerQueueRecoveryLaunchWorkerExitsOnShutdown(t *testing.T, shutdown func(*Bot)) {
+	t.Helper()
+
+	b := newTestBot()
+	observedCtx := newObservedCancelContext()
+	b.lifecycleCtx = observedCtx
+	b.lifecycleCancel = observedCtx.cancel
+	b.timerQueueRecoveryLaunchQueue = make(chan timerQueueRecoveryLaunchRequest)
+
+	const guildID = "guild-1"
+	const channelID = "channel-1"
+	const taskKey = guildID + ":" + channelID
+
+	if !b.tryBeginTimerQueueRecovery(taskKey, guildID, channelID) {
+		t.Fatal("expected initial timer queue recovery state to be created")
+	}
+
+	recoveryEntered := make(chan struct{})
+	releaseRecovery := make(chan struct{})
+	var recoveryEntryOnce sync.Once
+	b.getChannelConfigFn = func(string, string) (*models.Channel, error) {
+		recoveryEntryOnce.Do(func() {
+			close(recoveryEntered)
+		})
+		<-releaseRecovery
+		return nil, nil
+	}
+
+	workerDone := make(chan struct{})
+	go func() {
+		b.runTimerQueueRecoveryLaunchWorker()
+		close(workerDone)
+	}()
+
+	request := timerQueueRecoveryLaunchRequest{taskKey: taskKey, guildID: guildID, channelID: channelID}
+	requestSent := make(chan struct{})
+	go func() {
+		b.timerQueueRecoveryLaunchQueue <- request
+		close(requestSent)
+	}()
+
+	select {
+	case <-requestSent:
+	case <-time.After(time.Second):
+		t.Fatal("expected timer queue recovery launch worker to receive request")
+	}
+
+	select {
+	case <-recoveryEntered:
+	case <-time.After(time.Second):
+		t.Fatal("expected timer queue recovery to start before shutdown")
+	}
+
+	b.tryBeginTimerQueueRecovery(taskKey, guildID, channelID)
+
+	shutdown(b)
+	b.tryBeginTimerQueueRecovery(taskKey, guildID, channelID)
+	b.tryBeginTimerQueueRecovery(taskKey, guildID, channelID)
+
+	close(releaseRecovery)
+
+	select {
+	case call := <-observedCtx.postCancelErrCalls:
+		if call != 1 {
+			t.Fatalf("expected first post-cancel timer queue recovery attempt, got call %d", call)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("expected cancelled timer queue recovery attempt after pending rerun")
+	}
+
+	b.tryBeginTimerQueueRecovery(taskKey, guildID, channelID)
+	b.tryBeginTimerQueueRecovery(taskKey, guildID, channelID)
+	close(observedCtx.releaseFirstPostCancelErr)
+
+	select {
+	case call := <-observedCtx.postCancelErrCalls:
+		t.Fatalf("expected launch worker to stop after first post-cancel recovery attempt, got extra call %d", call)
+	case <-time.After(50 * time.Millisecond):
+	}
+
+	select {
+	case <-workerDone:
+	case <-time.After(200 * time.Millisecond):
+		t.Fatal("expected timer queue recovery launch worker to exit promptly after shutdown")
+	}
+}
+
+func TestRunTimerQueueRecoveryLaunchWorkerExitsAfterLifecycleCancelWhilePendingIsRearmed(t *testing.T) {
+	assertTimerQueueRecoveryLaunchWorkerExitsOnShutdown(t, func(b *Bot) {
+		b.lifecycleCancel()
+	})
+}
+
+func TestRunTimerQueueRecoveryLaunchWorkerExitsAfterStopWhilePendingIsRearmed(t *testing.T) {
+	assertTimerQueueRecoveryLaunchWorkerExitsOnShutdown(t, func(b *Bot) {
+		b.Stop()
+	})
+}
+
 func TestRunTimerQueueRecoveryRetiresTerminalBackfillFailure(t *testing.T) {
 	b := newTestBot()
 	retireCalls := 0

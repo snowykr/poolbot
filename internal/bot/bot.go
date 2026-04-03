@@ -1773,6 +1773,9 @@ func (b *Bot) runTimerQueueRecoveryLaunchWorker() {
 			b.signalTimerQueueRecoveryDispatch()
 			for {
 				b.runTimerQueueRecovery(ctx, request.guildID, request.channelID)
+				if ctx.Err() != nil {
+					return
+				}
 				if !b.finishTimerQueueRecovery(request.taskKey) {
 					break
 				}
