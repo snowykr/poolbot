@@ -749,6 +749,13 @@ func (b *Bot) enqueueGuardedTimerExpiry(guildID, channelID, messageID, source st
 		b.launchTimerStartupRestore(guildID, channelID, 0)
 		return
 	}
+	if inserted && (b.getChannelConfigFn != nil || b.db != nil) {
+		if matches, checked := b.isExpectedTimerCleanupConfig(guildID, channelID, interval, expectedGeneration); !checked || !matches {
+			logger.Warn("Timer config changed after enqueuing message %s in channel %s; scheduling timer queue recovery", messageID, channelID)
+			b.launchTimerStartupRestore(guildID, channelID, 0)
+			return
+		}
+	}
 	if !inserted {
 		if matches, checked := b.isExpectedTimerCleanupConfig(guildID, channelID, interval, expectedGeneration); !checked || !matches {
 			logger.Warn("Timer config changed while enqueuing message %s in channel %s; scheduling timer queue recovery", messageID, channelID)
@@ -793,10 +800,7 @@ func (b *Bot) scanExistingTimerMessagesForConfig(config *models.Channel, deleteO
 	for {
 		messages, err := b.fetchChannelMessagesPage(config.ChannelID, beforeID)
 		if err != nil {
-			if deleteOverdue {
-				return fmt.Errorf("failed to fetch timer channel messages for timer enable reconciliation: %w", err)
-			}
-			return fmt.Errorf("failed to fetch timer channel messages for startup backfill: %w", err)
+			return fmt.Errorf("failed to fetch timer channel messages while scanning existing timer messages: %w", err)
 		}
 		if len(messages) == 0 {
 			return nil
@@ -878,6 +882,7 @@ func (b *Bot) deleteOverdueTimerMessagesForConfig(config *models.Channel, messag
 		return nil
 	}
 
+	overdueIDs := make([]string, 0, len(messages))
 	deleting := false
 	for _, message := range messages {
 		if message == nil || strings.TrimSpace(message.ID) == "" {
@@ -889,8 +894,30 @@ func (b *Bot) deleteOverdueTimerMessagesForConfig(config *models.Channel, messag
 			}
 			deleting = true
 		}
+		overdueIDs = append(overdueIDs, message.ID)
+	}
+	if len(overdueIDs) == 0 {
+		return nil
+	}
 
-		result := b.deleteSingleMessageDetailed(config.ChannelID, message.ID)
+	var results []messageDeleteResult
+	if b.deleteChannelMessagesDetailedFn != nil || b.session != nil {
+		results = b.deleteChannelMessagesDetailed(config.ChannelID, overdueIDs)
+	} else {
+		results = make([]messageDeleteResult, 0, len(overdueIDs))
+		for _, messageID := range overdueIDs {
+			results = append(results, b.deleteSingleMessageDetailed(config.ChannelID, messageID))
+		}
+	}
+	resultsByMessageID := make(map[string]messageDeleteResult, len(results))
+	for _, result := range results {
+		resultsByMessageID[result.messageID] = result
+	}
+	for _, messageID := range overdueIDs {
+		result, ok := resultsByMessageID[messageID]
+		if !ok {
+			return fmt.Errorf("failed to delete overdue timer message %s: no delete result returned", messageID)
+		}
 		switch result.outcome {
 		case messageDeleteOutcomeDeleted, messageDeleteOutcomeUnknown:
 			continue
@@ -903,9 +930,9 @@ func (b *Bot) deleteOverdueTimerMessagesForConfig(config *models.Channel, messag
 				reason = string(result.outcome)
 			}
 
-			return fmt.Errorf("failed to delete overdue timer message %s: %s", message.ID, reason)
+			return fmt.Errorf("failed to delete overdue timer message %s: %s", messageID, reason)
 		default:
-			return fmt.Errorf("failed to delete overdue timer message %s: unknown delete outcome %q", message.ID, result.outcome)
+			return fmt.Errorf("failed to delete overdue timer message %s: unknown delete outcome %q", messageID, result.outcome)
 		}
 	}
 

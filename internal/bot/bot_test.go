@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"runtime"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -428,6 +429,35 @@ func TestBackfillMissingTimerMessageExpiriesDeletesAlreadyExpiredMessages(t *tes
 	}
 }
 
+func TestBackfillMissingTimerMessageExpiriesUsesGenericFetchErrorContext(t *testing.T) {
+	lookupErr := stdErrors.New("temporary discord fetch error")
+	b := newTestBot()
+	b.fetchChannelMessagesPageFn = func(channelID, beforeID string) ([]*discordgo.Message, error) {
+		if channelID != "channel-1" || beforeID != "" {
+			return nil, fmt.Errorf("unexpected backfill fetch args: channel=%s beforeID=%s", channelID, beforeID)
+		}
+		return nil, lookupErr
+	}
+
+	err := b.backfillMissingTimerMessageExpiries(&models.Channel{
+		GuildID:          "guild-1",
+		ChannelID:        "channel-1",
+		Enabled:          true,
+		Option:           CleanupModeTimer,
+		Interval:         600,
+		ConfigGeneration: 7,
+	})
+	if !stdErrors.Is(err, lookupErr) {
+		t.Fatalf("expected wrapped fetch error %v, got %v", lookupErr, err)
+	}
+	if !strings.Contains(err.Error(), "failed to fetch timer channel messages while scanning existing timer messages") {
+		t.Fatalf("expected generic scan fetch context, got %v", err)
+	}
+	if strings.Contains(err.Error(), "timer enable reconciliation") {
+		t.Fatalf("expected fetch error context not to claim timer enable reconciliation, got %v", err)
+	}
+}
+
 func TestBackfillMissingTimerMessageExpiriesAbortsOverdueDeletesWhenConfigRecheckFails(t *testing.T) {
 	now := normalizeTimestamp(time.Date(2026, time.March, 28, 12, 0, 0, 0, time.UTC))
 	lookupErr := stdErrors.New("temporary db error")
@@ -554,6 +584,64 @@ func TestBackfillMissingTimerMessageExpiriesChecksConfigOncePerOverduePage(t *te
 		if deletedMessageIDs[i] != message.ID {
 			t.Fatalf("expected overdue delete %s at index %d, got %v", message.ID, i, deletedMessageIDs)
 		}
+	}
+}
+
+func TestDeleteOverdueTimerMessagesForConfigUsesDetailedBatchDeleteForOverdueTail(t *testing.T) {
+	configGeneration := int64(7)
+	config := &models.Channel{
+		GuildID:          "guild-1",
+		ChannelID:        "channel-1",
+		Enabled:          true,
+		Option:           CleanupModeTimer,
+		Interval:         600,
+		ConfigGeneration: configGeneration,
+	}
+	now := normalizeTimestamp(time.Date(2026, time.March, 28, 12, 0, 0, 0, time.UTC))
+	recentID := snowflakeID(now.Add(-2 * time.Minute))
+	overdueID1 := snowflakeID(now.Add(-11 * time.Minute))
+	overdueID2 := snowflakeID(now.Add(-12 * time.Minute))
+	messages := []*discordgo.Message{
+		{ID: recentID, ChannelID: "channel-1", Author: &discordgo.User{ID: "user-recent"}},
+		{ID: overdueID1, ChannelID: "channel-1", Author: &discordgo.User{ID: "user-old-1"}},
+		{ID: overdueID2, ChannelID: "channel-1", Author: &discordgo.User{ID: "user-old-2"}},
+	}
+
+	b := newTestBot()
+	b.getChannelConfigFn = func(guildID, channelID string) (*models.Channel, error) {
+		if guildID != config.GuildID || channelID != config.ChannelID {
+			return nil, fmt.Errorf("unexpected config lookup %s/%s", guildID, channelID)
+		}
+		return &models.Channel{
+			GuildID:          guildID,
+			ChannelID:        channelID,
+			Enabled:          true,
+			Option:           CleanupModeTimer,
+			Interval:         600,
+			ConfigGeneration: configGeneration,
+		}, nil
+	}
+	detailedCalls := 0
+	b.deleteChannelMessagesDetailedFn = func(channelID string, messageIDs []string) []messageDeleteResult {
+		detailedCalls++
+		if channelID != "channel-1" {
+			t.Fatalf("unexpected batch delete channel %s", channelID)
+		}
+		if len(messageIDs) != 2 || messageIDs[0] != overdueID1 || messageIDs[1] != overdueID2 {
+			t.Fatalf("expected overdue tail [%s %s], got %v", overdueID1, overdueID2, messageIDs)
+		}
+		return []messageDeleteResult{{messageID: overdueID1, outcome: messageDeleteOutcomeDeleted}, {messageID: overdueID2, outcome: messageDeleteOutcomeDeleted}}
+	}
+	b.deleteSingleMessageFn = func(channelID, messageID string) error {
+		t.Fatalf("expected overdue deletes to go through detailed batch helper, got single delete for %s/%s", channelID, messageID)
+		return nil
+	}
+
+	if err := b.deleteOverdueTimerMessagesForConfig(config, messages, overdueID1, 600, configGeneration); err != nil {
+		t.Fatalf("deleteOverdueTimerMessagesForConfig returned error: %v", err)
+	}
+	if detailedCalls != 1 {
+		t.Fatalf("expected exactly one detailed batch delete call, got %d", detailedCalls)
 	}
 }
 
@@ -2518,6 +2606,49 @@ func TestOnMessageCreateConfigChangeBeforeGuardedInsertLaunchesTimerQueueRecover
 	}
 	if lookupCalls != 2 {
 		t.Fatalf("expected one snapshot lookup and one drift revalidation, got %d", lookupCalls)
+	}
+}
+
+func TestEnqueueGuardedTimerExpiryInsertedRowStillLaunchesRecoveryWhenConfigChanged(t *testing.T) {
+	messageTime := time.Date(2026, time.March, 15, 12, 34, 56, 0, time.UTC)
+	messageID := snowflakeID(messageTime)
+	lookupCalls := 0
+	launches := 0
+
+	b := newTestBot()
+	b.insertMissingMessageExpiryIfTimerConfigMatchesFn = func(expiry *models.MessageExpiry, expectedInterval int, expectedConfigGeneration int64) (bool, error) {
+		if expiry == nil || expiry.MessageID != messageID {
+			t.Fatalf("unexpected guarded insert payload: %+v", expiry)
+		}
+		if expectedInterval != 300 || expectedConfigGeneration != 9 {
+			t.Fatalf("unexpected guarded insert snapshot interval=%d generation=%d", expectedInterval, expectedConfigGeneration)
+		}
+		return true, nil
+	}
+	b.getChannelConfigFn = func(guildID, channelID string) (*models.Channel, error) {
+		lookupCalls++
+		if guildID != "guild-1" || channelID != "channel-1" {
+			return nil, fmt.Errorf("unexpected config lookup: %s/%s", guildID, channelID)
+		}
+		return &models.Channel{GuildID: guildID, ChannelID: channelID, Enabled: true, Option: CleanupModeTimer, Interval: 600, ConfigGeneration: 10}, nil
+	}
+	b.launchTimerStartupRestoreFn = func(guildID, channelID string, firstSweepDelay time.Duration) {
+		launches++
+		if guildID != "guild-1" || channelID != "channel-1" {
+			t.Fatalf("unexpected recovery launch target: %s/%s", guildID, channelID)
+		}
+		if firstSweepDelay != 0 {
+			t.Fatalf("expected immediate timer queue recovery launch, got %v", firstSweepDelay)
+		}
+	}
+
+	b.enqueueGuardedTimerExpiry("guild-1", "channel-1", messageID, models.MessageExpirySourceUserMessage, 300, 9)
+
+	if launches != 1 {
+		t.Fatalf("expected inserted stale row to trigger one timer queue recovery launch, got %d", launches)
+	}
+	if lookupCalls != 1 {
+		t.Fatalf("expected one live config revalidation after guarded insert, got %d", lookupCalls)
 	}
 }
 
