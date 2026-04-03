@@ -47,6 +47,7 @@ type Bot struct {
 	timerQueueRecoveryLaunchSem chan struct{}
 	expiryWorkerMux             sync.Mutex
 	expiryWorkerStarted         bool
+	expiryWorkerID              string
 	timezone                    *time.Location
 	lifecycleCtx                context.Context
 	lifecycleCancel             context.CancelFunc
@@ -744,7 +745,7 @@ func (b *Bot) enqueueGuardedTimerExpiry(guildID, channelID, messageID, source st
 }
 
 func (b *Bot) backfillMissingTimerMessageExpiries(config *models.Channel) error {
-	return b.scanExistingTimerMessagesForConfig(config, false)
+	return b.scanExistingTimerMessagesForConfig(config, true)
 }
 
 func (b *Bot) backfilledMessageExpirySource(message *discordgo.Message) string {
@@ -768,6 +769,7 @@ func (b *Bot) scanExistingTimerMessagesForConfig(config *models.Channel, deleteO
 
 	interval := time.Duration(config.Interval) * time.Second
 	beforeID := ""
+	deleteOnly := false
 	ctx := b.backgroundContext()
 	snapshotInterval := config.Interval
 	generation := normalizeTimerGeneration(config.ConfigGeneration)
@@ -783,55 +785,49 @@ func (b *Bot) scanExistingTimerMessagesForConfig(config *models.Channel, deleteO
 		if len(messages) == 0 {
 			return nil
 		}
-		for _, message := range messages {
-			if message == nil || strings.TrimSpace(message.ID) == "" {
-				continue
+		if deleteOnly {
+			if err := b.deleteOverdueTimerMessagesForConfig(config, messages, messages[0].ID, snapshotInterval, generation); err != nil {
+				return err
 			}
-
-			createdAt, err := discordgo.SnowflakeTimestamp(message.ID)
-			if err != nil {
-				logger.Warn("Skipping timer startup backfill for message %s in channel %s due to invalid snowflake timestamp: %v", message.ID, config.ChannelID, err)
-				continue
-			}
-
-			createdAt = normalizeTimestamp(createdAt)
-
-			expiresAt := createdAt.Add(interval)
-			if deleteOverdue && !expiresAt.After(normalizeTimestamp(b.cleanupNow())) {
-				if matches, checked := b.isExpectedTimerCleanupConfig(config.GuildID, config.ChannelID, snapshotInterval, generation); checked && !matches {
-					return nil
-				}
-
-				result := b.deleteSingleMessageDetailed(config.ChannelID, message.ID)
-				switch result.outcome {
-				case messageDeleteOutcomeDeleted, messageDeleteOutcomeUnknown:
+		} else {
+			now := normalizeTimestamp(b.cleanupNow())
+			for _, message := range messages {
+				if message == nil || strings.TrimSpace(message.ID) == "" {
 					continue
-				case messageDeleteOutcomeRetry, messageDeleteOutcomeFailed:
-					reason := strings.TrimSpace(result.errorReason)
-					if reason == "" && result.err != nil {
-						reason = result.err.Error()
-					}
-					if reason == "" {
-						reason = string(result.outcome)
-					}
-
-					return fmt.Errorf("failed to delete overdue timer message %s: %s", message.ID, reason)
-				default:
-					return fmt.Errorf("failed to delete overdue timer message %s: unknown delete outcome %q", message.ID, result.outcome)
 				}
-			}
 
-			if _, err := b.insertMissingMessageExpiryIfTimerConfigMatches(&models.MessageExpiry{
-				GuildID:          config.GuildID,
-				ChannelID:        config.ChannelID,
-				MessageID:        message.ID,
-				Source:           b.backfilledMessageExpirySource(message),
-				CreatedAt:        createdAt,
-				ExpiresAt:        expiresAt,
-				AvailableAt:      expiresAt,
-				ConfigGeneration: generation,
-			}, snapshotInterval, generation); err != nil {
-				return fmt.Errorf("failed to insert missing timer expiry for message %s: %w", message.ID, err)
+				createdAt, err := discordgo.SnowflakeTimestamp(message.ID)
+				if err != nil {
+					logger.Warn("Skipping timer startup backfill for message %s in channel %s due to invalid snowflake timestamp: %v", message.ID, config.ChannelID, err)
+					continue
+				}
+
+				createdAt = normalizeTimestamp(createdAt)
+
+				expiresAt := createdAt.Add(interval)
+				if !expiresAt.After(now) {
+					if !deleteOverdue {
+						return nil
+					}
+					if err := b.deleteOverdueTimerMessagesForConfig(config, messages, message.ID, snapshotInterval, generation); err != nil {
+						return err
+					}
+					deleteOnly = true
+					break
+				}
+
+				if _, err := b.insertMissingMessageExpiryIfTimerConfigMatches(&models.MessageExpiry{
+					GuildID:          config.GuildID,
+					ChannelID:        config.ChannelID,
+					MessageID:        message.ID,
+					Source:           b.backfilledMessageExpirySource(message),
+					CreatedAt:        createdAt,
+					ExpiresAt:        expiresAt,
+					AvailableAt:      expiresAt,
+					ConfigGeneration: generation,
+				}, snapshotInterval, generation); err != nil {
+					return fmt.Errorf("failed to insert missing timer expiry for message %s: %w", message.ID, err)
+				}
 			}
 		}
 
@@ -848,6 +844,45 @@ func (b *Bot) scanExistingTimerMessagesForConfig(config *models.Channel, deleteO
 			return ctx.Err()
 		}
 	}
+}
+
+func (b *Bot) deleteOverdueTimerMessagesForConfig(config *models.Channel, messages []*discordgo.Message, firstOverdueMessageID string, expectedInterval int, expectedGeneration int64) error {
+	deleting := false
+	for _, message := range messages {
+		if message == nil || strings.TrimSpace(message.ID) == "" {
+			continue
+		}
+		if !deleting {
+			if message.ID != firstOverdueMessageID {
+				continue
+			}
+			deleting = true
+		}
+
+		if matches, checked := b.isExpectedTimerCleanupConfig(config.GuildID, config.ChannelID, expectedInterval, expectedGeneration); checked && !matches {
+			return nil
+		}
+
+		result := b.deleteSingleMessageDetailed(config.ChannelID, message.ID)
+		switch result.outcome {
+		case messageDeleteOutcomeDeleted, messageDeleteOutcomeUnknown:
+			continue
+		case messageDeleteOutcomeRetry, messageDeleteOutcomeFailed:
+			reason := strings.TrimSpace(result.errorReason)
+			if reason == "" && result.err != nil {
+				reason = result.err.Error()
+			}
+			if reason == "" {
+				reason = string(result.outcome)
+			}
+
+			return fmt.Errorf("failed to delete overdue timer message %s: %s", message.ID, reason)
+		default:
+			return fmt.Errorf("failed to delete overdue timer message %s: unknown delete outcome %q", message.ID, result.outcome)
+		}
+	}
+
+	return nil
 }
 
 func (b *Bot) invalidateMessageExpiriesForChannel(guildID, channelID string) (int64, error) {

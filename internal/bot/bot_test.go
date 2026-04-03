@@ -226,6 +226,7 @@ func TestBackfillMissingTimerMessageExpiriesInsertsVisibleMessages(t *testing.T)
 		}, nil
 	}
 	insertedMessageIDs := make([]string, 0, 2)
+	deletedMessageIDs := make([]string, 0, 1)
 	b.insertMissingMessageExpiryFn = func(*models.MessageExpiry) (bool, error) {
 		t.Fatal("startup backfill should use the guarded timer-config insert path")
 		return false, nil
@@ -274,6 +275,13 @@ func TestBackfillMissingTimerMessageExpiriesInsertsVisibleMessages(t *testing.T)
 		insertedMessageIDs = append(insertedMessageIDs, expiry.MessageID)
 		return true, nil
 	}
+	b.deleteSingleMessageFn = func(channelID, messageID string) error {
+		if channelID != "channel-1" {
+			return fmt.Errorf("unexpected delete channel %s", channelID)
+		}
+		deletedMessageIDs = append(deletedMessageIDs, messageID)
+		return nil
+	}
 	b.startTimerCleanupWorkerFn = func(*discordgo.Channel, int, time.Duration) error {
 		t.Fatal("timer startup backfill must not revive legacy timer sweep execution")
 		return nil
@@ -289,11 +297,14 @@ func TestBackfillMissingTimerMessageExpiriesInsertsVisibleMessages(t *testing.T)
 	if fetchCalls != 1 {
 		t.Fatalf("expected 1 startup backfill page fetch, got %d", fetchCalls)
 	}
-	if len(insertedMessageIDs) != 3 {
-		t.Fatalf("expected 3 missing-row inserts for recent and expired visible messages, got %d", len(insertedMessageIDs))
+	if len(insertedMessageIDs) != 2 {
+		t.Fatalf("expected 2 missing-row inserts for non-expired visible messages, got %d", len(insertedMessageIDs))
 	}
-	if insertedMessageIDs[0] != recentUserID || insertedMessageIDs[1] != recentBotID || insertedMessageIDs[2] != oldUserID {
-		t.Fatalf("expected backfill inserts [%s %s %s], got %v", recentUserID, recentBotID, oldUserID, insertedMessageIDs)
+	if insertedMessageIDs[0] != recentUserID || insertedMessageIDs[1] != recentBotID {
+		t.Fatalf("expected backfill inserts [%s %s], got %v", recentUserID, recentBotID, insertedMessageIDs)
+	}
+	if len(deletedMessageIDs) != 1 || deletedMessageIDs[0] != oldUserID {
+		t.Fatalf("expected overdue backfill delete [%s], got %v", oldUserID, deletedMessageIDs)
 	}
 }
 
@@ -356,7 +367,7 @@ func TestBackfilledMessageExpirySourceTreatsBotMessageAsUserWhenSessionUnavailab
 	}
 }
 
-func TestBackfillMissingTimerMessageExpiriesIncludesAlreadyExpiredMessages(t *testing.T) {
+func TestBackfillMissingTimerMessageExpiriesDeletesAlreadyExpiredMessages(t *testing.T) {
 	now := normalizeTimestamp(time.Date(2026, time.March, 28, 12, 0, 0, 0, time.UTC))
 	expiredMessageTime := now.Add(-11 * time.Minute)
 	expiredMessageID := snowflakeID(expiredMessageTime)
@@ -383,27 +394,17 @@ func TestBackfillMissingTimerMessageExpiriesIncludesAlreadyExpiredMessages(t *te
 		}
 		return []*discordgo.Message{{ID: expiredMessageID, ChannelID: channelID, Author: &discordgo.User{ID: "user-1"}}}, nil
 	}
-	inserted := 0
-	b.insertMissingMessageExpiryIfTimerConfigMatchesFn = func(expiry *models.MessageExpiry, expectedInterval int, expectedConfigGeneration int64) (bool, error) {
-		if expiry == nil {
-			t.Fatal("expected backfill expiry payload")
+	b.insertMissingMessageExpiryIfTimerConfigMatchesFn = func(*models.MessageExpiry, int, int64) (bool, error) {
+		t.Fatal("expired recovery should delete overdue messages instead of enqueueing them")
+		return false, nil
+	}
+	deletedMessageIDs := make([]string, 0, 1)
+	b.deleteSingleMessageFn = func(channelID, messageID string) error {
+		if channelID != "channel-1" {
+			return fmt.Errorf("unexpected delete channel %s", channelID)
 		}
-		if expiry.MessageID != expiredMessageID {
-			t.Fatalf("unexpected backfill message ID %s", expiry.MessageID)
-		}
-		expectedCreatedAt := normalizeTimestamp(expiredMessageTime)
-		if !expiry.CreatedAt.Equal(expectedCreatedAt) {
-			t.Fatalf("expected created_at %v, got %+v", expectedCreatedAt, expiry)
-		}
-		expectedExpiresAt := expectedCreatedAt.Add(10 * time.Minute)
-		if !expiry.ExpiresAt.Equal(expectedExpiresAt) || !expiry.AvailableAt.Equal(expectedExpiresAt) {
-			t.Fatalf("expected expired row to be due at %v, got %+v", expectedExpiresAt, expiry)
-		}
-		if expectedInterval != 600 || expectedConfigGeneration != configGeneration {
-			t.Fatalf("unexpected guarded insert args: interval=%d generation=%d", expectedInterval, expectedConfigGeneration)
-		}
-		inserted++
-		return true, nil
+		deletedMessageIDs = append(deletedMessageIDs, messageID)
+		return nil
 	}
 	b.startTimerCleanupWorkerFn = func(*discordgo.Channel, int, time.Duration) error {
 		t.Fatal("timer startup backfill must not revive legacy timer sweep execution")
@@ -420,8 +421,265 @@ func TestBackfillMissingTimerMessageExpiriesIncludesAlreadyExpiredMessages(t *te
 	if fetchCalls != 1 {
 		t.Fatalf("expected 1 startup backfill page fetch, got %d", fetchCalls)
 	}
-	if inserted != 1 {
-		t.Fatalf("expected 1 missing-row insert for already-expired message, got %d", inserted)
+	if len(deletedMessageIDs) != 1 || deletedMessageIDs[0] != expiredMessageID {
+		t.Fatalf("expected 1 overdue delete for already-expired message, got %v", deletedMessageIDs)
+	}
+}
+
+func TestBackfillMissingTimerMessageExpiriesContinuesDeletingOlderPagesAfterOverdueTail(t *testing.T) {
+	now := normalizeTimestamp(time.Date(2026, time.March, 28, 12, 0, 0, 0, time.UTC))
+	configGeneration := int64(7)
+	config := &models.Channel{
+		GuildID:          "guild-1",
+		ChannelID:        "channel-1",
+		Enabled:          true,
+		Option:           CleanupModeTimer,
+		Interval:         600,
+		ConfigGeneration: configGeneration,
+	}
+
+	firstPage := make([]*discordgo.Message, 0, MessageFetchBatchSize)
+	for i := 0; i < MessageFetchBatchSize; i++ {
+		messageTime := now.Add(-time.Duration(i+1) * time.Second)
+		firstPage = append(firstPage, &discordgo.Message{
+			ID:        snowflakeID(messageTime),
+			ChannelID: "channel-1",
+			Author:    &discordgo.User{ID: fmt.Sprintf("user-%d", i+1)},
+		})
+	}
+	recentSecondPageTime := now.Add(-2 * time.Minute)
+	secondPage := make([]*discordgo.Message, 0, MessageFetchBatchSize)
+	secondPage = append(secondPage, &discordgo.Message{ID: snowflakeID(recentSecondPageTime), ChannelID: "channel-1", Author: &discordgo.User{ID: "user-recent"}})
+	for i := 0; i < MessageFetchBatchSize-1; i++ {
+		messageTime := now.Add(-(11*time.Minute + time.Duration(i)*time.Second))
+		secondPage = append(secondPage, &discordgo.Message{
+			ID:        snowflakeID(messageTime),
+			ChannelID: "channel-1",
+			Author:    &discordgo.User{ID: fmt.Sprintf("user-old-%d", i+1)},
+		})
+	}
+	thirdPage := []*discordgo.Message{
+		{ID: snowflakeID(now.Add(-13 * time.Minute)), ChannelID: "channel-1", Author: &discordgo.User{ID: "user-old-c"}},
+		{ID: snowflakeID(now.Add(-14 * time.Minute)), ChannelID: "channel-1", Author: &discordgo.User{ID: "user-old-d"}},
+	}
+
+	b := newTestBot()
+	b.cleanupNowFn = func() time.Time { return now }
+	fetchCalls := 0
+	b.fetchChannelMessagesPageFn = func(channelID, beforeID string) ([]*discordgo.Message, error) {
+		fetchCalls++
+		if channelID != "channel-1" {
+			return nil, fmt.Errorf("unexpected backfill channel %s", channelID)
+		}
+		switch fetchCalls {
+		case 1:
+			if beforeID != "" {
+				return nil, fmt.Errorf("expected first fetch without cursor, got beforeID=%s", beforeID)
+			}
+			return firstPage, nil
+		case 2:
+			expectedBeforeID := firstPage[len(firstPage)-1].ID
+			if beforeID != expectedBeforeID {
+				return nil, fmt.Errorf("expected second fetch cursor %s, got %s", expectedBeforeID, beforeID)
+			}
+			return secondPage, nil
+		case 3:
+			expectedBeforeID := secondPage[len(secondPage)-1].ID
+			if beforeID != expectedBeforeID {
+				return nil, fmt.Errorf("expected third fetch cursor %s, got %s", expectedBeforeID, beforeID)
+			}
+			return thirdPage, nil
+		default:
+			return nil, fmt.Errorf("backfill should stop after deleting all overdue pages, but fetched page %d", fetchCalls)
+		}
+	}
+	inserted := 0
+	b.insertMissingMessageExpiryIfTimerConfigMatchesFn = func(expiry *models.MessageExpiry, expectedInterval int, expectedConfigGeneration int64) (bool, error) {
+		if expiry == nil {
+			t.Fatal("expected backfill expiry payload")
+		}
+		if expectedInterval != 600 || expectedConfigGeneration != configGeneration {
+			t.Fatalf("unexpected guarded insert args: interval=%d generation=%d", expectedInterval, expectedConfigGeneration)
+		}
+		inserted++
+		return true, nil
+	}
+	deletedMessageIDs := make([]string, 0, MessageFetchBatchSize+1)
+	b.deleteSingleMessageFn = func(channelID, messageID string) error {
+		if channelID != "channel-1" {
+			return fmt.Errorf("unexpected delete channel %s", channelID)
+		}
+		deletedMessageIDs = append(deletedMessageIDs, messageID)
+		return nil
+	}
+	waitCalls := 0
+	b.cleanupWaitFn = func(context.Context, time.Duration) bool {
+		waitCalls++
+		if waitCalls > 2 {
+			t.Fatalf("expected delete-only continuation to wait only between fetched pages, got %d waits", waitCalls)
+		}
+		return true
+	}
+
+	if err := b.backfillMissingTimerMessageExpiries(config); err != nil {
+		t.Fatalf("backfillMissingTimerMessageExpiries returned error: %v", err)
+	}
+	if fetchCalls != 3 {
+		t.Fatalf("expected 3 startup backfill page fetches to drain overdue backlog, got %d", fetchCalls)
+	}
+	if inserted != MessageFetchBatchSize+1 {
+		t.Fatalf("expected %d non-expired inserts before delete-only mode, got %d", MessageFetchBatchSize+1, inserted)
+	}
+	expectedDeleted := make([]string, 0, MessageFetchBatchSize+1)
+	for _, msg := range secondPage[1:] {
+		expectedDeleted = append(expectedDeleted, msg.ID)
+	}
+	expectedDeleted = append(expectedDeleted, thirdPage[0].ID, thirdPage[1].ID)
+	if len(deletedMessageIDs) != len(expectedDeleted) {
+		t.Fatalf("expected %d overdue deletes, got %v", len(expectedDeleted), deletedMessageIDs)
+	}
+	for i, expectedID := range expectedDeleted {
+		if deletedMessageIDs[i] != expectedID {
+			t.Fatalf("expected overdue delete %s at index %d, got %v", expectedID, i, deletedMessageIDs)
+		}
+	}
+	if waitCalls != 2 {
+		t.Fatalf("expected exactly 2 inter-page waits while draining overdue backlog, got %d", waitCalls)
+	}
+}
+
+func TestBackfillMissingTimerMessageExpiriesStopsDeleteOnlyContinuationWhenConfigChanges(t *testing.T) {
+	now := normalizeTimestamp(time.Date(2026, time.March, 28, 12, 0, 0, 0, time.UTC))
+	configGeneration := int64(7)
+	config := &models.Channel{
+		GuildID:          "guild-1",
+		ChannelID:        "channel-1",
+		Enabled:          true,
+		Option:           CleanupModeTimer,
+		Interval:         600,
+		ConfigGeneration: configGeneration,
+	}
+
+	firstPage := make([]*discordgo.Message, 0, MessageFetchBatchSize)
+	for i := 0; i < MessageFetchBatchSize; i++ {
+		messageTime := now.Add(-time.Duration(i+1) * time.Second)
+		firstPage = append(firstPage, &discordgo.Message{
+			ID:        snowflakeID(messageTime),
+			ChannelID: "channel-1",
+			Author:    &discordgo.User{ID: fmt.Sprintf("user-%d", i+1)},
+		})
+	}
+	secondPage := make([]*discordgo.Message, 0, MessageFetchBatchSize)
+	secondPage = append(secondPage, &discordgo.Message{ID: snowflakeID(now.Add(-2 * time.Minute)), ChannelID: "channel-1", Author: &discordgo.User{ID: "user-recent"}})
+	for i := 0; i < MessageFetchBatchSize-1; i++ {
+		messageTime := now.Add(-(11*time.Minute + time.Duration(i)*time.Second))
+		secondPage = append(secondPage, &discordgo.Message{
+			ID:        snowflakeID(messageTime),
+			ChannelID: "channel-1",
+			Author:    &discordgo.User{ID: fmt.Sprintf("user-old-%d", i+1)},
+		})
+	}
+	thirdPage := []*discordgo.Message{
+		{ID: snowflakeID(now.Add(-13 * time.Minute)), ChannelID: "channel-1", Author: &discordgo.User{ID: "user-old-c"}},
+		{ID: snowflakeID(now.Add(-14 * time.Minute)), ChannelID: "channel-1", Author: &discordgo.User{ID: "user-old-d"}},
+	}
+
+	b := newTestBot()
+	b.cleanupNowFn = func() time.Time { return now }
+	fetchCalls := 0
+	configChanged := false
+	b.fetchChannelMessagesPageFn = func(channelID, beforeID string) ([]*discordgo.Message, error) {
+		fetchCalls++
+		if channelID != "channel-1" {
+			return nil, fmt.Errorf("unexpected backfill channel %s", channelID)
+		}
+		switch fetchCalls {
+		case 1:
+			if beforeID != "" {
+				return nil, fmt.Errorf("expected first fetch without cursor, got beforeID=%s", beforeID)
+			}
+			return firstPage, nil
+		case 2:
+			expectedBeforeID := firstPage[len(firstPage)-1].ID
+			if beforeID != expectedBeforeID {
+				return nil, fmt.Errorf("expected second fetch cursor %s, got %s", expectedBeforeID, beforeID)
+			}
+			return secondPage, nil
+		case 3:
+			expectedBeforeID := secondPage[len(secondPage)-1].ID
+			if beforeID != expectedBeforeID {
+				return nil, fmt.Errorf("expected third fetch cursor %s, got %s", expectedBeforeID, beforeID)
+			}
+			configChanged = true
+			return thirdPage, nil
+		default:
+			return nil, fmt.Errorf("expected config drift to stop delete-only continuation before fetch %d", fetchCalls)
+		}
+	}
+	b.getChannelConfigFn = func(guildID, channelID string) (*models.Channel, error) {
+		if guildID != "guild-1" || channelID != "channel-1" {
+			return nil, fmt.Errorf("unexpected config lookup %s/%s", guildID, channelID)
+		}
+		if configChanged {
+			return &models.Channel{
+				GuildID:          guildID,
+				ChannelID:        channelID,
+				Enabled:          true,
+				Option:           CleanupModeInactive,
+				Interval:         300,
+				ConfigGeneration: configGeneration + 1,
+			}, nil
+		}
+		return &models.Channel{
+			GuildID:          guildID,
+			ChannelID:        channelID,
+			Enabled:          true,
+			Option:           CleanupModeTimer,
+			Interval:         600,
+			ConfigGeneration: configGeneration,
+		}, nil
+	}
+	inserted := 0
+	b.insertMissingMessageExpiryIfTimerConfigMatchesFn = func(*models.MessageExpiry, int, int64) (bool, error) {
+		inserted++
+		return true, nil
+	}
+	deletedMessageIDs := make([]string, 0, MessageFetchBatchSize-1)
+	b.deleteSingleMessageFn = func(channelID, messageID string) error {
+		if channelID != "channel-1" {
+			return fmt.Errorf("unexpected delete channel %s", channelID)
+		}
+		deletedMessageIDs = append(deletedMessageIDs, messageID)
+		return nil
+	}
+	waitCalls := 0
+	b.cleanupWaitFn = func(context.Context, time.Duration) bool {
+		waitCalls++
+		if waitCalls > 2 {
+			t.Fatalf("expected at most 2 waits before config drift stops delete-only continuation, got %d", waitCalls)
+		}
+		return true
+	}
+
+	if err := b.backfillMissingTimerMessageExpiries(config); err != nil {
+		t.Fatalf("backfillMissingTimerMessageExpiries returned error: %v", err)
+	}
+	if fetchCalls != 3 {
+		t.Fatalf("expected 3 page fetches before config drift halted delete-only continuation, got %d", fetchCalls)
+	}
+	if inserted != MessageFetchBatchSize+1 {
+		t.Fatalf("expected %d non-expired inserts before config drift, got %d", MessageFetchBatchSize+1, inserted)
+	}
+	if len(deletedMessageIDs) != len(secondPage)-1 {
+		t.Fatalf("expected only second-page overdue deletes before config drift, got %v", deletedMessageIDs)
+	}
+	for i, msg := range secondPage[1:] {
+		if deletedMessageIDs[i] != msg.ID {
+			t.Fatalf("expected delete-only continuation to stop before third-page delete; got %v", deletedMessageIDs)
+		}
+	}
+	if waitCalls != 2 {
+		t.Fatalf("expected exactly 2 inter-page waits before config drift stop, got %d", waitCalls)
 	}
 }
 
@@ -511,7 +769,7 @@ func TestBackfillMissingTimerMessageExpiriesStopsBeforeNextPageWhenConfigChanges
 	inserted := 0
 	firstPage := make([]*discordgo.Message, 0, MessageFetchBatchSize)
 	for i := 0; i < MessageFetchBatchSize; i++ {
-		messageTime := now.Add(-time.Duration(i+1) * time.Minute)
+		messageTime := now.Add(-time.Duration(i+1) * time.Second)
 		firstPage = append(firstPage, &discordgo.Message{
 			ID:        snowflakeID(messageTime),
 			ChannelID: "channel-1",
