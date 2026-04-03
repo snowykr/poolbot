@@ -60,7 +60,7 @@ type Bot struct {
 	getChannelConfigFn                                       func(guildID, channelID string) (*models.Channel, error)
 	upsertMessageExpiryFn                                    func(expiry *models.MessageExpiry) error
 	insertMissingMessageExpiryFn                             func(expiry *models.MessageExpiry) (bool, error)
-	insertMissingMessageExpiryIfTimerConfigMatchesFn         func(expiry *models.MessageExpiry, expectedInterval int, expectedConfigGeneration int64) (bool, error)
+	ensureMessageExpiryIfTimerConfigMatchesFn                func(expiry *models.MessageExpiry, expectedInterval int, expectedConfigGeneration int64) (bool, error)
 	invalidateMessageExpiriesForChannelFn                    func(guildID, channelID string) (int64, error)
 	recomputePendingMessageExpiriesForChannelFn              func(guildID, channelID string, interval time.Duration, configGeneration int64) (int64, error)
 	requeueMessageExpiriesForChannelFn                       func(guildID, channelID string, interval time.Duration, configGeneration int64) (int64, error)
@@ -723,15 +723,15 @@ func (b *Bot) getChannelConfig(guildID, channelID string) (*models.Channel, erro
 	return b.db.GetChannelConfig(guildID, channelID)
 }
 
-func (b *Bot) insertMissingMessageExpiryIfTimerConfigMatches(expiry *models.MessageExpiry, expectedInterval int, expectedConfigGeneration int64) (bool, error) {
-	if b.insertMissingMessageExpiryIfTimerConfigMatchesFn != nil {
-		return b.insertMissingMessageExpiryIfTimerConfigMatchesFn(expiry, expectedInterval, expectedConfigGeneration)
+func (b *Bot) ensureMessageExpiryIfTimerConfigMatches(expiry *models.MessageExpiry, expectedInterval int, expectedConfigGeneration int64) (bool, error) {
+	if b.ensureMessageExpiryIfTimerConfigMatchesFn != nil {
+		return b.ensureMessageExpiryIfTimerConfigMatchesFn(expiry, expectedInterval, expectedConfigGeneration)
 	}
 	if b.db == nil {
 		return false, fmt.Errorf("database is unavailable")
 	}
 
-	return b.db.InsertMissingMessageExpiryIfTimerConfigMatches(expiry, expectedInterval, expectedConfigGeneration)
+	return b.db.EnsureMessageExpiryIfTimerConfigMatches(expiry, expectedInterval, expectedConfigGeneration)
 }
 
 func (b *Bot) enqueueGuardedTimerExpiry(guildID, channelID, messageID, source string, interval int, configGeneration int64) {
@@ -755,20 +755,20 @@ func (b *Bot) enqueueGuardedTimerExpiry(guildID, channelID, messageID, source st
 		AvailableAt:      expiresAt,
 		ConfigGeneration: expectedGeneration,
 	}
-	inserted, err := b.insertMissingMessageExpiryIfTimerConfigMatches(expiry, interval, expectedGeneration)
+	changed, err := b.ensureMessageExpiryIfTimerConfigMatches(expiry, interval, expectedGeneration)
 	if err != nil {
 		logger.Error("Failed to enqueue timer expiry for message %s in channel %s: %v", messageID, channelID, err)
 		b.launchTimerStartupRestore(guildID, channelID, 0)
 		return
 	}
-	if inserted && (b.getChannelConfigFn != nil || b.db != nil) {
+	if changed && (b.getChannelConfigFn != nil || b.db != nil) {
 		if matches, checked := b.isExpectedTimerCleanupConfig(guildID, channelID, interval, expectedGeneration); !checked || !matches {
 			logger.Warn("Timer config changed after enqueuing message %s in channel %s; scheduling timer queue recovery", messageID, channelID)
 			b.launchTimerStartupRestore(guildID, channelID, 0)
 			return
 		}
 	}
-	if !inserted {
+	if !changed {
 		if matches, checked := b.isExpectedTimerCleanupConfig(guildID, channelID, interval, expectedGeneration); !checked || !matches {
 			logger.Warn("Timer config changed while enqueuing message %s in channel %s; scheduling timer queue recovery", messageID, channelID)
 			b.launchTimerStartupRestore(guildID, channelID, 0)
@@ -848,7 +848,7 @@ func (b *Bot) scanExistingTimerMessagesForConfig(config *models.Channel, deleteO
 					break
 				}
 
-				if _, err := b.insertMissingMessageExpiryIfTimerConfigMatches(&models.MessageExpiry{
+				if _, err := b.ensureMessageExpiryIfTimerConfigMatches(&models.MessageExpiry{
 					GuildID:          config.GuildID,
 					ChannelID:        config.ChannelID,
 					MessageID:        message.ID,
@@ -858,7 +858,7 @@ func (b *Bot) scanExistingTimerMessagesForConfig(config *models.Channel, deleteO
 					AvailableAt:      expiresAt,
 					ConfigGeneration: generation,
 				}, snapshotInterval, generation); err != nil {
-					return fmt.Errorf("failed to insert missing timer expiry for message %s: %w", message.ID, err)
+					return fmt.Errorf("failed to ensure timer expiry for message %s: %w", message.ID, err)
 				}
 			}
 		}

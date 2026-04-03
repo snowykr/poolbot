@@ -778,7 +778,7 @@ func TestTimerEnableSchedulesQueueRecoveryForExistingMessages(t *testing.T) {
 		t.Fatal("timer enable should not synchronously delete overdue messages during command handling")
 		return nil
 	}
-	b.insertMissingMessageExpiryIfTimerConfigMatchesFn = func(*models.MessageExpiry, int, int64) (bool, error) {
+	b.ensureMessageExpiryIfTimerConfigMatchesFn = func(*models.MessageExpiry, int, int64) (bool, error) {
 		t.Fatal("timer enable should not synchronously enqueue existing messages during command handling")
 		return false, nil
 	}
@@ -856,7 +856,7 @@ func TestTimerEnableReconciliationStopsWhenConfigChangesBeforeDelete(t *testing.
 		t.Fatal("reconciliation should stop before deleting when timer config changes mid-scan")
 		return nil
 	}
-	b.insertMissingMessageExpiryIfTimerConfigMatchesFn = func(*models.MessageExpiry, int, int64) (bool, error) {
+	b.ensureMessageExpiryIfTimerConfigMatchesFn = func(*models.MessageExpiry, int, int64) (bool, error) {
 		t.Fatal("reconciliation should not enqueue overdue messages once config changes mid-scan")
 		return false, nil
 	}

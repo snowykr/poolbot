@@ -688,8 +688,11 @@ func (d *Database) InsertMissingMessageExpiry(expiry *models.MessageExpiry) (boo
 	return rowsAffected > 0, nil
 }
 
-// InsertMissingMessageExpiryIfTimerConfigMatches inserts an expiry row only if the live timer config still matches.
-func (d *Database) InsertMissingMessageExpiryIfTimerConfigMatches(expiry *models.MessageExpiry, expectedInterval int, expectedConfigGeneration int64) (bool, error) {
+// EnsureMessageExpiryIfTimerConfigMatches attempts to ensure the timer-config-matching expiry row is current.
+//
+// It returns true only when it inserts a new row or refreshes an existing failed/stale row. It returns false
+// when the live timer config no longer matches or when the existing row is already current and unchanged.
+func (d *Database) EnsureMessageExpiryIfTimerConfigMatches(expiry *models.MessageExpiry, expectedInterval int, expectedConfigGeneration int64) (bool, error) {
 	if expiry == nil {
 		return false, fmt.Errorf("message expiry is nil")
 	}
@@ -762,7 +765,7 @@ func (d *Database) InsertMissingMessageExpiryIfTimerConfigMatches(expiry *models
 		expectedConfigGeneration,
 	)
 	if err != nil {
-		return false, fmt.Errorf("failed to guarded-insert missing message expiry: %w", err)
+		return false, fmt.Errorf("failed to ensure guarded message expiry: %w", err)
 	}
 
 	rowsAffected, err := result.RowsAffected()

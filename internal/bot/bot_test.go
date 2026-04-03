@@ -234,7 +234,7 @@ func TestBackfillMissingTimerMessageExpiriesInsertsVisibleMessages(t *testing.T)
 		t.Fatal("startup backfill should use the guarded timer-config insert path")
 		return false, nil
 	}
-	b.insertMissingMessageExpiryIfTimerConfigMatchesFn = func(expiry *models.MessageExpiry, expectedInterval int, expectedConfigGeneration int64) (bool, error) {
+	b.ensureMessageExpiryIfTimerConfigMatchesFn = func(expiry *models.MessageExpiry, expectedInterval int, expectedConfigGeneration int64) (bool, error) {
 		if expiry == nil {
 			t.Fatal("expected backfill expiry payload")
 		}
@@ -334,7 +334,7 @@ func TestBackfillMissingTimerMessageExpiriesKeepsOtherBotsAsUserMessages(t *test
 		}
 		return []*discordgo.Message{{ID: otherBotID, ChannelID: channelID, Author: &discordgo.User{ID: "other-bot", Bot: true}}}, nil
 	}
-	b.insertMissingMessageExpiryIfTimerConfigMatchesFn = func(expiry *models.MessageExpiry, expectedInterval int, expectedConfigGeneration int64) (bool, error) {
+	b.ensureMessageExpiryIfTimerConfigMatchesFn = func(expiry *models.MessageExpiry, expectedInterval int, expectedConfigGeneration int64) (bool, error) {
 		if expiry == nil {
 			t.Fatal("expected backfill expiry payload")
 		}
@@ -397,7 +397,7 @@ func TestBackfillMissingTimerMessageExpiriesDeletesAlreadyExpiredMessages(t *tes
 		}
 		return []*discordgo.Message{{ID: expiredMessageID, ChannelID: channelID, Author: &discordgo.User{ID: "user-1"}}}, nil
 	}
-	b.insertMissingMessageExpiryIfTimerConfigMatchesFn = func(*models.MessageExpiry, int, int64) (bool, error) {
+	b.ensureMessageExpiryIfTimerConfigMatchesFn = func(*models.MessageExpiry, int, int64) (bool, error) {
 		t.Fatal("expired recovery should delete overdue messages instead of enqueueing them")
 		return false, nil
 	}
@@ -860,7 +860,7 @@ func TestBackfillMissingTimerMessageExpiriesContinuesDeletingOlderPagesAfterOver
 		}
 	}
 	inserted := 0
-	b.insertMissingMessageExpiryIfTimerConfigMatchesFn = func(expiry *models.MessageExpiry, expectedInterval int, expectedConfigGeneration int64) (bool, error) {
+	b.ensureMessageExpiryIfTimerConfigMatchesFn = func(expiry *models.MessageExpiry, expectedInterval int, expectedConfigGeneration int64) (bool, error) {
 		if expiry == nil {
 			t.Fatal("expected backfill expiry payload")
 		}
@@ -1006,7 +1006,7 @@ func TestBackfillMissingTimerMessageExpiriesStopsDeleteOnlyContinuationWhenConfi
 		}, nil
 	}
 	inserted := 0
-	b.insertMissingMessageExpiryIfTimerConfigMatchesFn = func(*models.MessageExpiry, int, int64) (bool, error) {
+	b.ensureMessageExpiryIfTimerConfigMatchesFn = func(*models.MessageExpiry, int, int64) (bool, error) {
 		inserted++
 		return true, nil
 	}
@@ -1148,7 +1148,7 @@ func TestBackfillMissingTimerMessageExpiriesStopsDeleteOnlyContinuationOnFullPag
 		}, nil
 	}
 	inserted := 0
-	b.insertMissingMessageExpiryIfTimerConfigMatchesFn = func(*models.MessageExpiry, int, int64) (bool, error) {
+	b.ensureMessageExpiryIfTimerConfigMatchesFn = func(*models.MessageExpiry, int, int64) (bool, error) {
 		inserted++
 		return true, nil
 	}
@@ -1252,7 +1252,7 @@ func TestBackfillMissingTimerMessageExpiriesSkipsInsertWhenGuardedConfigNoLonger
 				return false, nil
 			}
 			guardedCalls := 0
-			b.insertMissingMessageExpiryIfTimerConfigMatchesFn = func(expiry *models.MessageExpiry, expectedInterval int, expectedConfigGeneration int64) (bool, error) {
+			b.ensureMessageExpiryIfTimerConfigMatchesFn = func(expiry *models.MessageExpiry, expectedInterval int, expectedConfigGeneration int64) (bool, error) {
 				guardedCalls++
 				return tc.guardedInsert(expiry, expectedInterval, expectedConfigGeneration)
 			}
@@ -1310,7 +1310,7 @@ func TestBackfillMissingTimerMessageExpiriesStopsBeforeNextPageWhenConfigChanges
 		}
 		return firstPage, nil
 	}
-	b.insertMissingMessageExpiryIfTimerConfigMatchesFn = func(expiry *models.MessageExpiry, expectedInterval int, expectedConfigGeneration int64) (bool, error) {
+	b.ensureMessageExpiryIfTimerConfigMatchesFn = func(expiry *models.MessageExpiry, expectedInterval int, expectedConfigGeneration int64) (bool, error) {
 		if expiry == nil {
 			t.Fatal("expected backfill expiry payload")
 		}
@@ -2509,7 +2509,7 @@ func TestOnMessageCreateEnqueueTimerExpiry(t *testing.T) {
 		t.Fatal("timer live enqueue should use guarded insert instead of unguarded upsert")
 		return nil
 	}
-	b.insertMissingMessageExpiryIfTimerConfigMatchesFn = func(expiry *models.MessageExpiry, expectedInterval int, expectedConfigGeneration int64) (bool, error) {
+	b.ensureMessageExpiryIfTimerConfigMatchesFn = func(expiry *models.MessageExpiry, expectedInterval int, expectedConfigGeneration int64) (bool, error) {
 		inserts++
 		if expiry == nil {
 			t.Fatal("expected message expiry payload")
@@ -2604,7 +2604,7 @@ func TestOnMessageCreateEnqueueFailureLaunchesTimerQueueRecovery(t *testing.T) {
 		t.Fatal("timer live enqueue should use guarded insert instead of unguarded upsert")
 		return nil
 	}
-	b.insertMissingMessageExpiryIfTimerConfigMatchesFn = func(*models.MessageExpiry, int, int64) (bool, error) {
+	b.ensureMessageExpiryIfTimerConfigMatchesFn = func(*models.MessageExpiry, int, int64) (bool, error) {
 		return false, fmt.Errorf("database unavailable")
 	}
 	b.launchTimerStartupRestoreFn = func(guildID, channelID string, firstSweepDelay time.Duration) {
@@ -2653,7 +2653,7 @@ func TestOnMessageCreateConfigLookupFailureRecoversAffectedTimerChannelOnly(t *t
 		t.Fatal("timer recovery should not update inactive last activity")
 		return nil
 	}
-	b.insertMissingMessageExpiryIfTimerConfigMatchesFn = func(*models.MessageExpiry, int, int64) (bool, error) {
+	b.ensureMessageExpiryIfTimerConfigMatchesFn = func(*models.MessageExpiry, int, int64) (bool, error) {
 		t.Fatal("message-create config lookup recovery should reconcile via channel recovery, not guarded enqueue")
 		return false, nil
 	}
@@ -2857,7 +2857,7 @@ func TestOnMessageCreateConfigChangeBeforeGuardedInsertLaunchesTimerQueueRecover
 		t.Fatal("timer live enqueue should not fall back to unguarded upsert on config drift")
 		return nil
 	}
-	b.insertMissingMessageExpiryIfTimerConfigMatchesFn = func(expiry *models.MessageExpiry, expectedInterval int, expectedConfigGeneration int64) (bool, error) {
+	b.ensureMessageExpiryIfTimerConfigMatchesFn = func(expiry *models.MessageExpiry, expectedInterval int, expectedConfigGeneration int64) (bool, error) {
 		inserts++
 		if expiry == nil || expiry.MessageID != messageID {
 			t.Fatalf("unexpected guarded insert payload: %+v", expiry)
@@ -2902,7 +2902,7 @@ func TestEnqueueGuardedTimerExpiryInsertedRowStillLaunchesRecoveryWhenConfigChan
 	launches := 0
 
 	b := newTestBot()
-	b.insertMissingMessageExpiryIfTimerConfigMatchesFn = func(expiry *models.MessageExpiry, expectedInterval int, expectedConfigGeneration int64) (bool, error) {
+	b.ensureMessageExpiryIfTimerConfigMatchesFn = func(expiry *models.MessageExpiry, expectedInterval int, expectedConfigGeneration int64) (bool, error) {
 		if expiry == nil || expiry.MessageID != messageID {
 			t.Fatalf("unexpected guarded insert payload: %+v", expiry)
 		}
@@ -3023,7 +3023,7 @@ func TestOnMessageCreateEnqueuesThirdPartyBotTimerExpiry(t *testing.T) {
 			ConfigGeneration: configGeneration,
 		}, nil
 	}
-	b.insertMissingMessageExpiryIfTimerConfigMatchesFn = func(expiry *models.MessageExpiry, expectedInterval int, expectedConfigGeneration int64) (bool, error) {
+	b.ensureMessageExpiryIfTimerConfigMatchesFn = func(expiry *models.MessageExpiry, expectedInterval int, expectedConfigGeneration int64) (bool, error) {
 		inserts++
 		if expiry == nil {
 			t.Fatal("expected message expiry payload")
@@ -3068,7 +3068,7 @@ func TestOnMessageCreateSkipsSelfAuthoredBotTimerExpiry(t *testing.T) {
 		configLookups++
 		return &models.Channel{GuildID: guildID, ChannelID: channelID, Enabled: true, Option: CleanupModeTimer, Interval: 300}, nil
 	}
-	b.insertMissingMessageExpiryIfTimerConfigMatchesFn = func(expiry *models.MessageExpiry, expectedInterval int, expectedConfigGeneration int64) (bool, error) {
+	b.ensureMessageExpiryIfTimerConfigMatchesFn = func(expiry *models.MessageExpiry, expectedInterval int, expectedConfigGeneration int64) (bool, error) {
 		t.Fatalf("self-authored bot gateway messages should not enqueue timer expiry rows: %+v", expiry)
 		return false, nil
 	}
@@ -3096,7 +3096,7 @@ func TestOnMessageCreateSkipsSelfAuthoredBotTimerExpiryUsingHandlerSession(t *te
 		configLookups++
 		return &models.Channel{GuildID: guildID, ChannelID: channelID, Enabled: true, Option: CleanupModeTimer, Interval: 300}, nil
 	}
-	b.insertMissingMessageExpiryIfTimerConfigMatchesFn = func(expiry *models.MessageExpiry, expectedInterval int, expectedConfigGeneration int64) (bool, error) {
+	b.ensureMessageExpiryIfTimerConfigMatchesFn = func(expiry *models.MessageExpiry, expectedInterval int, expectedConfigGeneration int64) (bool, error) {
 		t.Fatalf("self-authored bot gateway messages should not enqueue timer expiry rows when handler session identifies the bot: %+v", expiry)
 		return false, nil
 	}
@@ -3134,7 +3134,7 @@ func TestOnMessageCreateBotInactiveMessageSkipsLastActivityUpdate(t *testing.T) 
 			Interval:  300,
 		}, nil
 	}
-	b.insertMissingMessageExpiryIfTimerConfigMatchesFn = func(*models.MessageExpiry, int, int64) (bool, error) {
+	b.ensureMessageExpiryIfTimerConfigMatchesFn = func(*models.MessageExpiry, int, int64) (bool, error) {
 		t.Fatal("bot-authored inactive messages should not enqueue timer expiry rows")
 		return false, nil
 	}
@@ -3182,7 +3182,7 @@ func TestOnMessageCreateSelfBotTimerMessageWithoutGuildIDResolvesChannelThenSkip
 			Interval:  300,
 		}, nil
 	}
-	b.insertMissingMessageExpiryIfTimerConfigMatchesFn = func(expiry *models.MessageExpiry, expectedInterval int, expectedConfigGeneration int64) (bool, error) {
+	b.ensureMessageExpiryIfTimerConfigMatchesFn = func(expiry *models.MessageExpiry, expectedInterval int, expectedConfigGeneration int64) (bool, error) {
 		t.Fatalf("self-authored bot gateway messages should not enqueue timer expiry rows after guild resolution: %+v", expiry)
 		return false, nil
 	}
@@ -3245,7 +3245,7 @@ func TestCreateFollowupMessageEnqueueTimerExpiry(t *testing.T) {
 		t.Fatal("followup enqueue should use guarded insert instead of unguarded upsert")
 		return nil
 	}
-	b.insertMissingMessageExpiryIfTimerConfigMatchesFn = func(expiry *models.MessageExpiry, expectedInterval int, expectedConfigGeneration int64) (bool, error) {
+	b.ensureMessageExpiryIfTimerConfigMatchesFn = func(expiry *models.MessageExpiry, expectedInterval int, expectedConfigGeneration int64) (bool, error) {
 		inserts++
 		if expiry == nil {
 			t.Fatal("expected followup expiry payload")
@@ -3316,7 +3316,7 @@ func TestCreateFollowupMessageEnqueueFailureLaunchesTimerQueueRecovery(t *testin
 		t.Fatal("followup enqueue should use guarded insert instead of unguarded upsert")
 		return nil
 	}
-	b.insertMissingMessageExpiryIfTimerConfigMatchesFn = func(*models.MessageExpiry, int, int64) (bool, error) {
+	b.ensureMessageExpiryIfTimerConfigMatchesFn = func(*models.MessageExpiry, int, int64) (bool, error) {
 		return false, fmt.Errorf("database unavailable")
 	}
 	b.launchTimerStartupRestoreFn = func(guildID, channelID string, firstSweepDelay time.Duration) {
@@ -3366,7 +3366,7 @@ func TestCreateFollowupMessageConfigChangeBeforeGuardedInsertLaunchesTimerQueueR
 		t.Fatal("followup enqueue should not fall back to unguarded upsert on config drift")
 		return nil
 	}
-	b.insertMissingMessageExpiryIfTimerConfigMatchesFn = func(expiry *models.MessageExpiry, expectedInterval int, expectedConfigGeneration int64) (bool, error) {
+	b.ensureMessageExpiryIfTimerConfigMatchesFn = func(expiry *models.MessageExpiry, expectedInterval int, expectedConfigGeneration int64) (bool, error) {
 		inserts++
 		if expiry == nil || expiry.MessageID != messageID {
 			t.Fatalf("unexpected guarded insert payload: %+v", expiry)
@@ -3421,7 +3421,7 @@ func TestCreateFollowupMessageConfigLookupFailureLaunchesTimerQueueRecovery(t *t
 		}
 		return nil, fmt.Errorf("temporary db error")
 	}
-	b.insertMissingMessageExpiryIfTimerConfigMatchesFn = func(*models.MessageExpiry, int, int64) (bool, error) {
+	b.ensureMessageExpiryIfTimerConfigMatchesFn = func(*models.MessageExpiry, int, int64) (bool, error) {
 		t.Fatal("config lookup failure should trigger queue recovery before guarded followup enqueue")
 		return false, nil
 	}
@@ -7878,7 +7878,7 @@ func newTestBot() *Bot {
 		insertMissingMessageExpiryFn: func(*models.MessageExpiry) (bool, error) {
 			return false, nil
 		},
-		insertMissingMessageExpiryIfTimerConfigMatchesFn: func(*models.MessageExpiry, int, int64) (bool, error) {
+		ensureMessageExpiryIfTimerConfigMatchesFn: func(*models.MessageExpiry, int, int64) (bool, error) {
 			return false, nil
 		},
 		invalidateMessageExpiriesForChannelFn: func(string, string) (int64, error) {

@@ -1605,8 +1605,8 @@ func TestInsertMissingMessageExpiry(t *testing.T) {
 	}
 }
 
-func TestInsertMissingMessageExpiryIfTimerConfigMatches(t *testing.T) {
-	t.Run("inserts when timer config snapshot still matches", func(t *testing.T) {
+func TestEnsureMessageExpiryIfTimerConfigMatches(t *testing.T) {
+	t.Run("ensures a new row when timer config snapshot still matches", func(t *testing.T) {
 		db := newTestDatabase(t)
 		insertChannel(t, db.db, "timer", 600, nil)
 		const generation int64 = 7
@@ -1620,7 +1620,7 @@ func TestInsertMissingMessageExpiryIfTimerConfigMatches(t *testing.T) {
 
 		createdAt := time.Date(2026, time.March, 14, 16, 0, 0, 0, time.UTC)
 		expiresAt := createdAt.Add(10 * time.Minute)
-		inserted, err := db.InsertMissingMessageExpiryIfTimerConfigMatches(&models.MessageExpiry{
+		ensured, err := db.EnsureMessageExpiryIfTimerConfigMatches(&models.MessageExpiry{
 			GuildID:          "guild-1",
 			ChannelID:        "channel-1",
 			MessageID:        "guarded-insert-match",
@@ -1631,15 +1631,15 @@ func TestInsertMissingMessageExpiryIfTimerConfigMatches(t *testing.T) {
 			ConfigGeneration: generation,
 		}, 600, generation)
 		if err != nil {
-			t.Fatalf("InsertMissingMessageExpiryIfTimerConfigMatches returned error: %v", err)
+			t.Fatalf("EnsureMessageExpiryIfTimerConfigMatches returned error: %v", err)
 		}
-		if !inserted {
-			t.Fatal("expected guarded insert to succeed for matching timer config snapshot")
+		if !ensured {
+			t.Fatal("expected guarded ensure to succeed for matching timer config snapshot")
 		}
 
 		stored := queryMessageExpiryByMessageID(t, db.db, "guarded-insert-match")
 		if stored == nil {
-			t.Fatal("expected guarded insert row to persist")
+			t.Fatal("expected guarded ensure row to persist")
 		}
 	})
 
@@ -1657,7 +1657,7 @@ func TestInsertMissingMessageExpiryIfTimerConfigMatches(t *testing.T) {
 
 		createdAt := time.Date(2026, time.March, 14, 16, 30, 0, 0, time.UTC)
 		expiresAt := createdAt.Add(10 * time.Minute)
-		inserted, err := db.InsertMissingMessageExpiryIfTimerConfigMatches(&models.MessageExpiry{
+		ensured, err := db.EnsureMessageExpiryIfTimerConfigMatches(&models.MessageExpiry{
 			GuildID:          "guild-1",
 			ChannelID:        "channel-1",
 			MessageID:        "guarded-insert-normalized-generation",
@@ -1668,17 +1668,17 @@ func TestInsertMissingMessageExpiryIfTimerConfigMatches(t *testing.T) {
 			ConfigGeneration: generation + 10,
 		}, 600, generation)
 		if err == nil {
-			t.Fatal("expected guarded insert to reject mismatched payload generation")
+			t.Fatal("expected guarded ensure to reject mismatched payload generation")
 		}
-		if inserted {
-			t.Fatal("expected guarded insert to fail for mismatched payload generation")
+		if ensured {
+			t.Fatal("expected guarded ensure to fail for mismatched payload generation")
 		}
 		if !strings.Contains(err.Error(), "does not match expected timer config generation") {
 			t.Fatalf("expected explicit generation mismatch error, got %v", err)
 		}
 
 		if row := queryMessageExpiryByMessageID(t, db.db, "guarded-insert-normalized-generation"); row != nil {
-			t.Fatalf("expected mismatched guarded insert not to persist a row, got %+v", row)
+			t.Fatalf("expected mismatched guarded ensure not to persist a row, got %+v", row)
 		}
 	})
 
@@ -1688,7 +1688,7 @@ func TestInsertMissingMessageExpiryIfTimerConfigMatches(t *testing.T) {
 
 		createdAt := time.Date(2026, time.March, 14, 16, 35, 0, 0, time.UTC)
 		expiresAt := createdAt.Add(10 * time.Minute)
-		inserted, err := db.InsertMissingMessageExpiryIfTimerConfigMatches(&models.MessageExpiry{
+		ensured, err := db.EnsureMessageExpiryIfTimerConfigMatches(&models.MessageExpiry{
 			GuildID:          "guild-1",
 			ChannelID:        "channel-1",
 			MessageID:        "guarded-insert-default-generation",
@@ -1699,15 +1699,15 @@ func TestInsertMissingMessageExpiryIfTimerConfigMatches(t *testing.T) {
 			ConfigGeneration: 0,
 		}, 600, 1)
 		if err != nil {
-			t.Fatalf("InsertMissingMessageExpiryIfTimerConfigMatches returned error: %v", err)
+			t.Fatalf("EnsureMessageExpiryIfTimerConfigMatches returned error: %v", err)
 		}
-		if !inserted {
-			t.Fatal("expected guarded insert to accept normalized default generation")
+		if !ensured {
+			t.Fatal("expected guarded ensure to accept normalized default generation")
 		}
 
 		stored := queryMessageExpiryByMessageID(t, db.db, "guarded-insert-default-generation")
 		if stored == nil {
-			t.Fatal("expected normalized guarded insert row to persist")
+			t.Fatal("expected normalized guarded ensure row to persist")
 		}
 		if stored.ConfigGeneration != 1 {
 			t.Fatalf("expected stored config generation 1 after normalization, got %+v", stored)
@@ -1743,7 +1743,7 @@ func TestInsertMissingMessageExpiryIfTimerConfigMatches(t *testing.T) {
 
 		revivedCreatedAt := time.Date(2026, time.March, 14, 17, 0, 0, 0, time.UTC)
 		revivedExpiresAt := revivedCreatedAt.Add(10 * time.Minute)
-		inserted, err := db.InsertMissingMessageExpiryIfTimerConfigMatches(&models.MessageExpiry{
+		ensured, err := db.EnsureMessageExpiryIfTimerConfigMatches(&models.MessageExpiry{
 			GuildID:          "guild-1",
 			ChannelID:        "channel-1",
 			MessageID:        "guarded-insert-revive-failed",
@@ -1754,15 +1754,15 @@ func TestInsertMissingMessageExpiryIfTimerConfigMatches(t *testing.T) {
 			ConfigGeneration: generation,
 		}, 600, generation)
 		if err != nil {
-			t.Fatalf("InsertMissingMessageExpiryIfTimerConfigMatches returned error: %v", err)
+			t.Fatalf("EnsureMessageExpiryIfTimerConfigMatches returned error: %v", err)
 		}
-		if !inserted {
-			t.Fatal("expected guarded insert to revive failed row for matching timer config snapshot")
+		if !ensured {
+			t.Fatal("expected guarded ensure to revive failed row for matching timer config snapshot")
 		}
 
 		stored := queryMessageExpiryByMessageID(t, db.db, "guarded-insert-revive-failed")
 		if stored == nil {
-			t.Fatal("expected revived guarded insert row to persist")
+			t.Fatal("expected revived guarded ensure row to persist")
 		}
 		if stored.State != models.MessageExpiryStatePending || stored.Attempts != 0 {
 			t.Fatalf("expected revived row to reset to pending with attempts=0, got %+v", stored)
@@ -1808,7 +1808,7 @@ func TestInsertMissingMessageExpiryIfTimerConfigMatches(t *testing.T) {
 
 		freshCreatedAt := time.Date(2026, time.March, 14, 17, 5, 0, 0, time.UTC)
 		freshExpiresAt := freshCreatedAt.Add(5 * time.Minute)
-		inserted, err := db.InsertMissingMessageExpiryIfTimerConfigMatches(&models.MessageExpiry{
+		ensured, err := db.EnsureMessageExpiryIfTimerConfigMatches(&models.MessageExpiry{
 			GuildID:          "guild-1",
 			ChannelID:        "channel-1",
 			MessageID:        "guarded-insert-rewrite-stale-pending",
@@ -1819,10 +1819,10 @@ func TestInsertMissingMessageExpiryIfTimerConfigMatches(t *testing.T) {
 			ConfigGeneration: currentGeneration,
 		}, 300, currentGeneration)
 		if err != nil {
-			t.Fatalf("InsertMissingMessageExpiryIfTimerConfigMatches returned error: %v", err)
+			t.Fatalf("EnsureMessageExpiryIfTimerConfigMatches returned error: %v", err)
 		}
-		if !inserted {
-			t.Fatal("expected guarded insert to rewrite stale pending row for current timer snapshot")
+		if !ensured {
+			t.Fatal("expected guarded ensure to rewrite stale pending row for current timer snapshot")
 		}
 
 		stored := queryMessageExpiryByMessageID(t, db.db, "guarded-insert-rewrite-stale-pending")
@@ -1840,6 +1840,65 @@ func TestInsertMissingMessageExpiryIfTimerConfigMatches(t *testing.T) {
 		}
 		if !stored.CreatedAt.Equal(freshCreatedAt) || !stored.ExpiresAt.Equal(freshExpiresAt) || !stored.AvailableAt.Equal(freshExpiresAt) {
 			t.Fatalf("expected rewritten row timing fields to update, got %+v", stored)
+		}
+	})
+
+	t.Run("returns false when current row is already up to date", func(t *testing.T) {
+		db := newTestDatabase(t)
+		insertChannel(t, db.db, "timer", 600, nil)
+		const generation int64 = 7
+		if _, err := db.db.Exec(`
+			UPDATE channels
+			SET config_generation = $3
+			WHERE guild_id = $1 AND channel_id = $2
+		`, "guild-1", "channel-1", generation); err != nil {
+			t.Fatalf("failed to seed timer config_generation: %v", err)
+		}
+
+		createdAt := time.Date(2026, time.March, 14, 17, 10, 0, 0, time.UTC)
+		expiresAt := createdAt.Add(10 * time.Minute)
+		insertMessageExpiryRow(t, db.db, &models.MessageExpiry{
+			GuildID:          "guild-1",
+			ChannelID:        "channel-1",
+			MessageID:        "guarded-insert-current-row",
+			Source:           models.MessageExpirySourceUserMessage,
+			CreatedAt:        createdAt,
+			ExpiresAt:        expiresAt,
+			AvailableAt:      expiresAt,
+			ConfigGeneration: generation,
+			Attempts:         0,
+			State:            models.MessageExpiryStatePending,
+		})
+
+		changed, err := db.EnsureMessageExpiryIfTimerConfigMatches(&models.MessageExpiry{
+			GuildID:          "guild-1",
+			ChannelID:        "channel-1",
+			MessageID:        "guarded-insert-current-row",
+			Source:           models.MessageExpirySourceBotFollowup,
+			CreatedAt:        createdAt.Add(5 * time.Minute),
+			ExpiresAt:        expiresAt.Add(5 * time.Minute),
+			AvailableAt:      expiresAt.Add(5 * time.Minute),
+			ConfigGeneration: generation,
+		}, 600, generation)
+		if err != nil {
+			t.Fatalf("EnsureMessageExpiryIfTimerConfigMatches returned error: %v", err)
+		}
+		if changed {
+			t.Fatal("expected guarded ensure to report no change when the current row is already up to date")
+		}
+
+		stored := queryMessageExpiryByMessageID(t, db.db, "guarded-insert-current-row")
+		if stored == nil {
+			t.Fatal("expected existing current row to remain present")
+		}
+		if stored.Source != models.MessageExpirySourceUserMessage {
+			t.Fatalf("expected existing current row to remain unchanged, got %+v", stored)
+		}
+		if !stored.CreatedAt.Equal(createdAt) || !stored.ExpiresAt.Equal(expiresAt) || !stored.AvailableAt.Equal(expiresAt) {
+			t.Fatalf("expected existing current row timing fields to remain unchanged, got %+v", stored)
+		}
+		if stored.ConfigGeneration != generation || stored.State != models.MessageExpiryStatePending || stored.Attempts != 0 {
+			t.Fatalf("expected existing current row state to remain unchanged, got %+v", stored)
 		}
 	})
 
@@ -1903,7 +1962,7 @@ func TestInsertMissingMessageExpiryIfTimerConfigMatches(t *testing.T) {
 
 			createdAt := time.Date(2026, time.March, 14, 17, 0, 0, 0, time.UTC)
 			expiresAt := createdAt.Add(10 * time.Minute)
-			inserted, err := db.InsertMissingMessageExpiryIfTimerConfigMatches(&models.MessageExpiry{
+			ensured, err := db.EnsureMessageExpiryIfTimerConfigMatches(&models.MessageExpiry{
 				GuildID:          "guild-1",
 				ChannelID:        "channel-1",
 				MessageID:        "guarded-insert-stale",
@@ -1914,14 +1973,14 @@ func TestInsertMissingMessageExpiryIfTimerConfigMatches(t *testing.T) {
 				ConfigGeneration: snapshotGeneration,
 			}, 600, snapshotGeneration)
 			if err != nil {
-				t.Fatalf("InsertMissingMessageExpiryIfTimerConfigMatches returned error: %v", err)
+				t.Fatalf("EnsureMessageExpiryIfTimerConfigMatches returned error: %v", err)
 			}
-			if inserted {
-				t.Fatal("expected guarded insert to skip stale startup snapshot")
+			if ensured {
+				t.Fatal("expected guarded ensure to skip stale startup snapshot")
 			}
 
 			if row := queryMessageExpiryByMessageID(t, db.db, "guarded-insert-stale"); row != nil {
-				t.Fatalf("expected stale guarded insert not to persist a row, got %+v", row)
+				t.Fatalf("expected stale guarded ensure not to persist a row, got %+v", row)
 			}
 			assertChannelRow(t, db.db, tc.expectedRow)
 		})
