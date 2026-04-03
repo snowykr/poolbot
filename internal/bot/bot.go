@@ -898,15 +898,43 @@ func (b *Bot) deleteOverdueTimerMessagesForConfig(config *models.Channel, messag
 		return nil
 	}
 
-	var results []messageDeleteResult
-	if b.deleteChannelMessagesDetailedFn != nil || b.session != nil {
-		results = b.deleteChannelMessagesDetailed(config.ChannelID, overdueIDs)
-	} else {
-		results = make([]messageDeleteResult, 0, len(overdueIDs))
-		for _, messageID := range overdueIDs {
-			results = append(results, b.deleteSingleMessageDetailed(config.ChannelID, messageID))
+	if b.deleteChannelMessagesDetailedFn != nil {
+		return verifyOverdueTimerDeleteResults(overdueIDs, b.deleteChannelMessagesDetailed(config.ChannelID, overdueIDs))
+	}
+	if b.session != nil && len(overdueIDs) > 1 {
+		err := b.bulkDeleteMessages(config.ChannelID, overdueIDs)
+		if err == nil {
+			return nil
+		}
+		logger.Warn("Failed to bulk delete overdue timer messages for channel %s, falling back to individual deletion: %v", config.ChannelID, err)
+		return b.deleteOverdueTimerMessagesIndividually(config, overdueIDs, expectedInterval, expectedGeneration, true)
+	}
+
+	return b.deleteOverdueTimerMessagesIndividually(config, overdueIDs, expectedInterval, expectedGeneration, false)
+}
+
+func (b *Bot) deleteOverdueTimerMessagesIndividually(config *models.Channel, overdueIDs []string, expectedInterval int, expectedGeneration int64, sleepBetweenDeletes bool) error {
+	for i, messageID := range overdueIDs {
+		matches, err := b.validateExpectedTimerCleanupConfigForBackfill(config.GuildID, config.ChannelID, expectedInterval, expectedGeneration)
+		if err != nil {
+			return fmt.Errorf("failed to verify timer cleanup config before deleting overdue timer message %s for channel %s: %w", messageID, config.ChannelID, err)
+		}
+		if !matches {
+			return nil
+		}
+
+		if err := verifyOverdueTimerDeleteResults([]string{messageID}, []messageDeleteResult{b.deleteSingleMessageDetailed(config.ChannelID, messageID)}); err != nil {
+			return err
+		}
+		if sleepBetweenDeletes && i < len(overdueIDs)-1 {
+			time.Sleep(SingleDeleteSleep)
 		}
 	}
+
+	return nil
+}
+
+func verifyOverdueTimerDeleteResults(overdueIDs []string, results []messageDeleteResult) error {
 	resultsByMessageID := make(map[string]messageDeleteResult, len(results))
 	for _, result := range results {
 		resultsByMessageID[result.messageID] = result

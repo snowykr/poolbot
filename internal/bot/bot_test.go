@@ -574,8 +574,8 @@ func TestBackfillMissingTimerMessageExpiriesRechecksConfigBeforeAndAfterOverdueP
 	if err != nil {
 		t.Fatalf("backfillMissingTimerMessageExpiries returned error: %v", err)
 	}
-	if lookupCalls != 2 {
-		t.Fatalf("expected exactly 2 config rechecks for the overdue delete page, got %d", lookupCalls)
+	if lookupCalls < 2 {
+		t.Fatalf("expected at least 2 config rechecks for the overdue delete page, got %d", lookupCalls)
 	}
 	if len(deletedMessageIDs) != len(overdueMessages) {
 		t.Fatalf("expected %d overdue deletes, got %v", len(overdueMessages), deletedMessageIDs)
@@ -642,6 +642,153 @@ func TestDeleteOverdueTimerMessagesForConfigUsesDetailedBatchDeleteForOverdueTai
 	}
 	if detailedCalls != 1 {
 		t.Fatalf("expected exactly one detailed batch delete call, got %d", detailedCalls)
+	}
+}
+
+func TestDeleteOverdueTimerMessagesForConfigStopsFallbackSingleDeletesWhenConfigChangesMidBatch(t *testing.T) {
+	configGeneration := int64(7)
+	config := &models.Channel{
+		GuildID:          "guild-1",
+		ChannelID:        "channel-1",
+		Enabled:          true,
+		Option:           CleanupModeTimer,
+		Interval:         600,
+		ConfigGeneration: configGeneration,
+	}
+	now := normalizeTimestamp(time.Date(2026, time.March, 28, 12, 0, 0, 0, time.UTC))
+	overdueID1 := snowflakeID(now.Add(-11 * time.Minute))
+	overdueID2 := snowflakeID(now.Add(-12 * time.Minute))
+	messages := []*discordgo.Message{
+		{ID: overdueID1, ChannelID: "channel-1", Author: &discordgo.User{ID: "user-old-1"}},
+		{ID: overdueID2, ChannelID: "channel-1", Author: &discordgo.User{ID: "user-old-2"}},
+	}
+
+	b := newTestBot()
+	b.session = &discordgo.Session{}
+	configChanged := false
+	lookupCalls := 0
+	b.getChannelConfigFn = func(guildID, channelID string) (*models.Channel, error) {
+		lookupCalls++
+		if guildID != config.GuildID || channelID != config.ChannelID {
+			return nil, fmt.Errorf("unexpected config lookup %s/%s", guildID, channelID)
+		}
+		if configChanged {
+			return &models.Channel{
+				GuildID:          guildID,
+				ChannelID:        channelID,
+				Enabled:          false,
+				Option:           CleanupModeTimer,
+				Interval:         600,
+				ConfigGeneration: configGeneration + 1,
+			}, nil
+		}
+		return &models.Channel{
+			GuildID:          guildID,
+			ChannelID:        channelID,
+			Enabled:          true,
+			Option:           CleanupModeTimer,
+			Interval:         600,
+			ConfigGeneration: configGeneration,
+		}, nil
+	}
+	bulkCalls := 0
+	b.bulkDeleteMessagesFn = func(channelID string, messageIDs []string) error {
+		bulkCalls++
+		if channelID != "channel-1" {
+			return fmt.Errorf("unexpected bulk delete channel %s", channelID)
+		}
+		if len(messageIDs) != 2 || messageIDs[0] != overdueID1 || messageIDs[1] != overdueID2 {
+			return fmt.Errorf("unexpected bulk delete ids %v", messageIDs)
+		}
+		return fmt.Errorf("bulk delete failed")
+	}
+	deletedMessageIDs := make([]string, 0, 2)
+	b.deleteSingleMessageFn = func(channelID, messageID string) error {
+		if channelID != "channel-1" {
+			return fmt.Errorf("unexpected single delete channel %s", channelID)
+		}
+		deletedMessageIDs = append(deletedMessageIDs, messageID)
+		if messageID == overdueID1 {
+			configChanged = true
+		}
+		return nil
+	}
+
+	if err := b.deleteOverdueTimerMessagesForConfig(config, messages, overdueID1, 600, configGeneration); err != nil {
+		t.Fatalf("deleteOverdueTimerMessagesForConfig returned error: %v", err)
+	}
+	if bulkCalls != 1 {
+		t.Fatalf("expected one bulk delete attempt before fallback, got %d", bulkCalls)
+	}
+	if len(deletedMessageIDs) != 1 || deletedMessageIDs[0] != overdueID1 {
+		t.Fatalf("expected config drift to stop fallback after first single delete, got %v", deletedMessageIDs)
+	}
+	if lookupCalls < 2 {
+		t.Fatalf("expected config revalidation before fallback single deletes, got %d lookups", lookupCalls)
+	}
+}
+
+func TestDeleteOverdueTimerMessagesForConfigCompletesFallbackSingleDeletesWhenConfigStaysStable(t *testing.T) {
+	configGeneration := int64(7)
+	config := &models.Channel{
+		GuildID:          "guild-1",
+		ChannelID:        "channel-1",
+		Enabled:          true,
+		Option:           CleanupModeTimer,
+		Interval:         600,
+		ConfigGeneration: configGeneration,
+	}
+	now := normalizeTimestamp(time.Date(2026, time.March, 28, 12, 0, 0, 0, time.UTC))
+	overdueID1 := snowflakeID(now.Add(-11 * time.Minute))
+	overdueID2 := snowflakeID(now.Add(-12 * time.Minute))
+	messages := []*discordgo.Message{
+		{ID: overdueID1, ChannelID: "channel-1", Author: &discordgo.User{ID: "user-old-1"}},
+		{ID: overdueID2, ChannelID: "channel-1", Author: &discordgo.User{ID: "user-old-2"}},
+	}
+
+	b := newTestBot()
+	b.session = &discordgo.Session{}
+	b.getChannelConfigFn = func(guildID, channelID string) (*models.Channel, error) {
+		if guildID != config.GuildID || channelID != config.ChannelID {
+			return nil, fmt.Errorf("unexpected config lookup %s/%s", guildID, channelID)
+		}
+		return &models.Channel{
+			GuildID:          guildID,
+			ChannelID:        channelID,
+			Enabled:          true,
+			Option:           CleanupModeTimer,
+			Interval:         600,
+			ConfigGeneration: configGeneration,
+		}, nil
+	}
+	bulkCalls := 0
+	b.bulkDeleteMessagesFn = func(channelID string, messageIDs []string) error {
+		bulkCalls++
+		if channelID != "channel-1" {
+			return fmt.Errorf("unexpected bulk delete channel %s", channelID)
+		}
+		if len(messageIDs) != 2 || messageIDs[0] != overdueID1 || messageIDs[1] != overdueID2 {
+			return fmt.Errorf("unexpected bulk delete ids %v", messageIDs)
+		}
+		return fmt.Errorf("bulk delete failed")
+	}
+	deletedMessageIDs := make([]string, 0, len(messages))
+	b.deleteSingleMessageFn = func(channelID, messageID string) error {
+		if channelID != "channel-1" {
+			return fmt.Errorf("unexpected single delete channel %s", channelID)
+		}
+		deletedMessageIDs = append(deletedMessageIDs, messageID)
+		return nil
+	}
+
+	if err := b.deleteOverdueTimerMessagesForConfig(config, messages, overdueID1, 600, configGeneration); err != nil {
+		t.Fatalf("deleteOverdueTimerMessagesForConfig returned error: %v", err)
+	}
+	if bulkCalls != 1 {
+		t.Fatalf("expected one bulk delete attempt before fallback, got %d", bulkCalls)
+	}
+	if len(deletedMessageIDs) != 2 || deletedMessageIDs[0] != overdueID1 || deletedMessageIDs[1] != overdueID2 {
+		t.Fatalf("expected stable fallback single deletes [%s %s], got %v", overdueID1, overdueID2, deletedMessageIDs)
 	}
 }
 
