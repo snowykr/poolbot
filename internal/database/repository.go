@@ -748,6 +748,7 @@ func (d *Database) InsertMissingMessageExpiryIfTimerConfigMatches(expiry *models
 		    last_error = NULL,
 		    updated_at = CURRENT_TIMESTAMP
 		WHERE message_expiries.state = 'failed'
+		   OR (message_expiries.state = 'pending' AND message_expiries.config_generation <> EXCLUDED.config_generation)
 	`,
 		expiry.GuildID,
 		expiry.ChannelID,

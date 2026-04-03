@@ -1778,6 +1778,71 @@ func TestInsertMissingMessageExpiryIfTimerConfigMatches(t *testing.T) {
 		}
 	})
 
+	t.Run("rewrites stale pending row when current timer snapshot matches", func(t *testing.T) {
+		db := newTestDatabase(t)
+		insertChannel(t, db.db, "timer", 300, nil)
+		const currentGeneration int64 = 8
+		if _, err := db.db.Exec(`
+			UPDATE channels
+			SET config_generation = $3
+			WHERE guild_id = $1 AND channel_id = $2
+		`, "guild-1", "channel-1", currentGeneration); err != nil {
+			t.Fatalf("failed to seed current timer config_generation: %v", err)
+		}
+
+		staleCreatedAt := time.Date(2026, time.March, 14, 16, 50, 0, 0, time.UTC)
+		staleExpiresAt := staleCreatedAt.Add(10 * time.Minute)
+		insertMessageExpiryRow(t, db.db, &models.MessageExpiry{
+			GuildID:          "guild-1",
+			ChannelID:        "channel-1",
+			MessageID:        "guarded-insert-rewrite-stale-pending",
+			Source:           models.MessageExpirySourceUserMessage,
+			CreatedAt:        staleCreatedAt,
+			ExpiresAt:        staleExpiresAt,
+			AvailableAt:      staleExpiresAt,
+			ConfigGeneration: currentGeneration - 1,
+			Attempts:         2,
+			State:            models.MessageExpiryStatePending,
+			LastError:        stringPtr("stale pending"),
+		})
+
+		freshCreatedAt := time.Date(2026, time.March, 14, 17, 5, 0, 0, time.UTC)
+		freshExpiresAt := freshCreatedAt.Add(5 * time.Minute)
+		inserted, err := db.InsertMissingMessageExpiryIfTimerConfigMatches(&models.MessageExpiry{
+			GuildID:          "guild-1",
+			ChannelID:        "channel-1",
+			MessageID:        "guarded-insert-rewrite-stale-pending",
+			Source:           models.MessageExpirySourceBotFollowup,
+			CreatedAt:        freshCreatedAt,
+			ExpiresAt:        freshExpiresAt,
+			AvailableAt:      freshExpiresAt,
+			ConfigGeneration: currentGeneration,
+		}, 300, currentGeneration)
+		if err != nil {
+			t.Fatalf("InsertMissingMessageExpiryIfTimerConfigMatches returned error: %v", err)
+		}
+		if !inserted {
+			t.Fatal("expected guarded insert to rewrite stale pending row for current timer snapshot")
+		}
+
+		stored := queryMessageExpiryByMessageID(t, db.db, "guarded-insert-rewrite-stale-pending")
+		if stored == nil {
+			t.Fatal("expected rewritten stale pending row to persist")
+		}
+		if stored.ConfigGeneration != currentGeneration || stored.State != models.MessageExpiryStatePending || stored.Attempts != 0 {
+			t.Fatalf("expected rewritten row to reset to current pending state, got %+v", stored)
+		}
+		if stored.LastError != nil || stored.LeaseToken != nil || stored.LeaseUntil != nil || stored.WorkerID != nil {
+			t.Fatalf("expected rewritten row to clear failure and lease metadata, got %+v", stored)
+		}
+		if stored.Source != models.MessageExpirySourceBotFollowup {
+			t.Fatalf("expected rewritten row source to update, got %+v", stored)
+		}
+		if !stored.CreatedAt.Equal(freshCreatedAt) || !stored.ExpiresAt.Equal(freshExpiresAt) || !stored.AvailableAt.Equal(freshExpiresAt) {
+			t.Fatalf("expected rewritten row timing fields to update, got %+v", stored)
+		}
+	})
+
 	for _, tc := range []struct {
 		name        string
 		mutate      func(t *testing.T, db *Database)
