@@ -24,58 +24,90 @@ const (
 )
 
 const (
-	discordErrCodeUnknownChannel = 10003
+	discordErrCodeUnknownChannel            = 10003
+	timerQueueRecoveryMaxConcurrentLaunches = 4
+	timerQueueRecoveryMaxQueuedLaunches     = 128
 )
 
 // Bot represents a Discord bot instance that manages channel message cleanup tasks.
 type Bot struct {
-	config                     *config.Config
-	db                         *database.Database
-	session                    *discordgo.Session
-	cleanupTasks               map[string]*CleanupTask
-	cleanupTaskStops           map[string]int
-	cleanupTasksMux            sync.RWMutex
-	inactiveStartupRestores    map[string]*inactiveStartupRestoreState
-	inactiveStartupRestoresMux sync.Mutex
-	timezone                   *time.Location
-	lifecycleCtx               context.Context
-	lifecycleCancel            context.CancelFunc
+	config                         *config.Config
+	db                             *database.Database
+	session                        *discordgo.Session
+	cleanupTasks                   map[string]*CleanupTask
+	cleanupTaskStops               map[string]int
+	cleanupTasksMux                sync.RWMutex
+	inactiveStartupRestores        map[string]*inactiveStartupRestoreState
+	inactiveStartupRestoresMux     sync.Mutex
+	messageCreateRecoveries        map[string]*messageCreateRecoveryState
+	messageCreateRecoveriesMux     sync.Mutex
+	persistentDataRecoveries       map[string]*persistentDataRecoveryState
+	persistentDataRecoveriesMux    sync.Mutex
+	timerQueueRecoveries           map[string]*timerQueueRecoveryState
+	timerQueueRecoveriesMux        sync.Mutex
+	timerQueueRecoveryLaunchQueue  chan timerQueueRecoveryLaunchRequest
+	timerQueueRecoveryLaunchOnce   sync.Once
+	timerQueueRecoveryDispatchSig  chan struct{}
+	timerQueueRecoveryDispatchOnce sync.Once
+	expiryWorkerMux                sync.Mutex
+	expiryWorkerStarted            bool
+	expiryWorkerID                 string
+	timezone                       *time.Location
+	lifecycleCtx                   context.Context
+	lifecycleCancel                context.CancelFunc
 
-	getAllEnabledChannelsFn                  func() ([]*models.Channel, error)
-	getChannelConfigFn                       func(guildID, channelID string) (*models.Channel, error)
-	getCachedChannelFn                       func(channelID string) (*discordgo.Channel, error)
-	getChannelFn                             func(channelID string) (*discordgo.Channel, error)
-	getGuildRolesFn                          func(guildID string) ([]*discordgo.Role, error)
-	startInactiveCleanupWorkerFn             func(channel *discordgo.Channel, interval int, lastActivity *time.Time) error
-	startInactiveCleanupRuntimeFn            func(channel *discordgo.Channel, interval int, lastActivity *time.Time) error
-	startTimerCleanupWorkerFn                func(channel *discordgo.Channel, interval int, firstSweepDelay time.Duration) error
-	launchInactiveStartupRestoreFn           func(guildID, channelID string, interval int, lastActivity *time.Time)
-	launchTimerStartupRestoreFn              func(guildID, channelID string, firstSweepDelay time.Duration)
-	refreshInactiveLastActivityFn            func(guildID, channelID string, lastActivity *time.Time) error
-	updateInactiveLastActivityIfCurrentFn    func(guildID, channelID string, lastActivity *time.Time) (*models.InactiveRearmDecision, error)
-	replaceChannelConfigFn                   func(config *models.ChannelConfig, now time.Time) error
-	removeChannelConfigFn                    func(guildID, channelID string) error
-	removeChannelConfigIfMatchesFn           func(guildID, channelID, expectedMode string, expectedInterval int, expectedLastActivity *time.Time) (bool, error)
-	removeChannelConfigIfGenerationMatchesFn func(guildID, channelID string, expectedConfigGeneration int64) (bool, error)
-	fetchChannelMessagesPageFn               func(channelID, beforeID string) ([]*discordgo.Message, error)
-	deleteChannelMessagesFn                  func(channelID string, messageIDs []string) int
-	deleteSingleMessageFn                    func(channelID, messageID string) error
-	bulkDeleteMessagesFn                     func(channelID string, messageIDs []string) error
-	timerNowFn                               func() time.Time
-	cleanupNowFn                             func() time.Time
-	cleanupWaitFn                            func(ctx context.Context, delay time.Duration) bool
-	afterInactiveStartupDelayComputedFn      func(taskKey string, task *CleanupTask, delay time.Duration)
-	afterInactiveStartupLookupFn             func(guildID, channelID string, channel *discordgo.Channel)
-	followUpWithEmbedFn                      func(s *discordgo.Session, i *discordgo.InteractionCreate, title, description string, color int)
-	interactionRespondFn                     func(s *discordgo.Session, i *discordgo.InteractionCreate, response *discordgo.InteractionResponse) error
-	createFollowupMessageFn                  func(s *discordgo.Session, i *discordgo.InteractionCreate, wait bool, params *discordgo.WebhookParams) (*discordgo.Message, error)
-	getRoleFn                                func(guildID, roleID string) (*discordgo.Role, error)
-	bulkOverwriteCommandsFn                  func(applicationID, guildID string, commands []*discordgo.ApplicationCommand) ([]*discordgo.ApplicationCommand, error)
-	executeImmediateCleanupFn                func(channel *discordgo.Channel, duration *time.Duration) (int, error)
-	sessionOpenFn                            func() error
-	sessionCloseFn                           func() error
-	afterBeginCleanupStopFn                  func(taskKey string)
-	afterConditionalCleanupTaskSetFn         func(taskKey string, task *CleanupTask)
+	getAllEnabledChannelsFn                                  func() ([]*models.Channel, error)
+	getChannelConfigFn                                       func(guildID, channelID string) (*models.Channel, error)
+	upsertMessageExpiryFn                                    func(expiry *models.MessageExpiry) error
+	insertMissingMessageExpiryFn                             func(expiry *models.MessageExpiry) (bool, error)
+	ensureMessageExpiryIfTimerConfigMatchesFn                func(expiry *models.MessageExpiry, expectedInterval int, expectedConfigGeneration int64) (bool, error)
+	invalidateMessageExpiriesForChannelFn                    func(guildID, channelID string) (int64, error)
+	recomputePendingMessageExpiriesForChannelFn              func(guildID, channelID string, interval time.Duration, configGeneration int64) (int64, error)
+	requeueMessageExpiriesForChannelFn                       func(guildID, channelID string, interval time.Duration, configGeneration int64) (int64, error)
+	claimDueMessageExpiriesFn                                func(ctx context.Context, workerID string) ([]*models.MessageExpiry, error)
+	authorizeClaimedMessageExpiriesForDeleteFn               func(ctx context.Context, claimed []*models.MessageExpiry) ([]*models.MessageExpiry, error)
+	deleteClaimedMessageExpiriesFn                           func(ctx context.Context, claimed []*models.MessageExpiry) (int64, error)
+	releaseClaimedMessageExpiriesFn                          func(ctx context.Context, claimed []*models.MessageExpiry, retryDelay time.Duration, lastError string) (int64, error)
+	markClaimedMessageExpiriesFailedFn                       func(ctx context.Context, claimed []*models.MessageExpiry, lastError string) (int64, error)
+	reapExpiredMessageExpiryLeasesFn                         func(ctx context.Context) (int64, error)
+	nextPendingMessageExpiryDueAtFn                          func(ctx context.Context) (*time.Time, error)
+	getCachedChannelFn                                       func(channelID string) (*discordgo.Channel, error)
+	getChannelFn                                             func(channelID string) (*discordgo.Channel, error)
+	getGuildRolesFn                                          func(guildID string) ([]*discordgo.Role, error)
+	startInactiveCleanupWorkerFn                             func(channel *discordgo.Channel, interval int, lastActivity *time.Time) error
+	startInactiveCleanupRuntimeFn                            func(channel *discordgo.Channel, interval int, lastActivity *time.Time) error
+	startTimerCleanupWorkerFn                                func(channel *discordgo.Channel, interval int, firstSweepDelay time.Duration) error
+	launchInactiveStartupRestoreFn                           func(guildID, channelID string, interval int, lastActivity *time.Time)
+	launchTimerStartupRestoreFn                              func(guildID, channelID string, firstSweepDelay time.Duration)
+	refreshInactiveLastActivityFn                            func(guildID, channelID string, lastActivity *time.Time) error
+	updateInactiveLastActivityIfCurrentFn                    func(guildID, channelID string, lastActivity *time.Time) (*models.InactiveRearmDecision, error)
+	replaceChannelConfigFn                                   func(config *models.ChannelConfig, now time.Time) error
+	replaceTimerConfigAndRequeueMessageExpiriesFn            func(config *models.ChannelConfig, now time.Time) error
+	removeChannelConfigFn                                    func(guildID, channelID string) error
+	removeChannelConfigAndInvalidateMessageExpiriesFn        func(guildID, channelID string) error
+	removeChannelConfigIfMatchesFn                           func(guildID, channelID, expectedMode string, expectedInterval int, expectedLastActivity *time.Time) (bool, error)
+	removeChannelConfigIfGenerationMatchesFn                 func(guildID, channelID string, expectedConfigGeneration int64) (bool, error)
+	removeTimerConfigIfMatchesAndInvalidateMessageExpiriesFn func(guildID, channelID string, expectedInterval int, expectedConfigGeneration int64) (bool, error)
+	fetchChannelMessagesPageFn                               func(channelID, beforeID string) ([]*discordgo.Message, error)
+	deleteChannelMessagesFn                                  func(channelID string, messageIDs []string) int
+	deleteChannelMessagesDetailedFn                          func(channelID string, messageIDs []string) []messageDeleteResult
+	deleteSingleMessageFn                                    func(channelID, messageID string) error
+	bulkDeleteMessagesFn                                     func(channelID string, messageIDs []string) error
+	timerNowFn                                               func() time.Time
+	cleanupNowFn                                             func() time.Time
+	cleanupWaitFn                                            func(ctx context.Context, delay time.Duration) bool
+	afterInactiveStartupDelayComputedFn                      func(taskKey string, task *CleanupTask, delay time.Duration)
+	afterInactiveStartupLookupFn                             func(guildID, channelID string, channel *discordgo.Channel)
+	followUpWithEmbedFn                                      func(s *discordgo.Session, i *discordgo.InteractionCreate, title, description string, color int)
+	interactionRespondFn                                     func(s *discordgo.Session, i *discordgo.InteractionCreate, response *discordgo.InteractionResponse) error
+	createFollowupMessageFn                                  func(s *discordgo.Session, i *discordgo.InteractionCreate, wait bool, params *discordgo.WebhookParams) (*discordgo.Message, error)
+	getRoleFn                                                func(guildID, roleID string) (*discordgo.Role, error)
+	bulkOverwriteCommandsFn                                  func(applicationID, guildID string, commands []*discordgo.ApplicationCommand) ([]*discordgo.ApplicationCommand, error)
+	executeImmediateCleanupFn                                func(channel *discordgo.Channel, duration *time.Duration) (int, error)
+	sessionOpenFn                                            func() error
+	sessionCloseFn                                           func() error
+	afterBeginCleanupStopFn                                  func(taskKey string)
+	afterConditionalCleanupTaskSetFn                         func(taskKey string, task *CleanupTask)
 }
 
 // CleanupTask represents a scheduled cleanup task for a Discord channel.
@@ -97,6 +129,30 @@ type inactiveStartupRestoreSnapshot struct {
 type inactiveStartupRestoreState struct {
 	active  inactiveStartupRestoreSnapshot
 	pending *inactiveStartupRestoreSnapshot
+}
+
+type messageCreateRecoverySnapshot struct {
+	messageID  string
+	occurredAt *time.Time
+}
+
+type messageCreateRecoveryState struct {
+	active  messageCreateRecoverySnapshot
+	pending *messageCreateRecoverySnapshot
+}
+
+type persistentDataRecoveryState struct{}
+
+type timerQueueRecoveryState struct {
+	pending   bool
+	scheduled bool
+	request   timerQueueRecoveryLaunchRequest
+}
+
+type timerQueueRecoveryLaunchRequest struct {
+	taskKey   string
+	guildID   string
+	channelID string
 }
 
 func newInactiveStartupRestoreSnapshot(interval int, lastActivity *time.Time) inactiveStartupRestoreSnapshot {
@@ -135,6 +191,45 @@ func (s inactiveStartupRestoreSnapshot) supersedes(other inactiveStartupRestoreS
 	return s.lastActivity.After(*other.lastActivity)
 }
 
+func newMessageCreateRecoverySnapshot(messageID string) messageCreateRecoverySnapshot {
+	messageID = strings.TrimSpace(messageID)
+	if messageID == "" {
+		return messageCreateRecoverySnapshot{}
+	}
+
+	occurredAt, err := discordgo.SnowflakeTimestamp(messageID)
+	if err != nil {
+		return messageCreateRecoverySnapshot{messageID: messageID}
+	}
+	occurredAt = normalizeTimestamp(occurredAt)
+
+	return messageCreateRecoverySnapshot{
+		messageID:  messageID,
+		occurredAt: &occurredAt,
+	}
+}
+
+func (s messageCreateRecoverySnapshot) equal(other messageCreateRecoverySnapshot) bool {
+	return s.messageID == other.messageID && timestampsEqual(s.occurredAt, other.occurredAt)
+}
+
+func (s messageCreateRecoverySnapshot) supersedes(other messageCreateRecoverySnapshot) bool {
+	if s.equal(other) {
+		return false
+	}
+	if s.occurredAt == nil {
+		return false
+	}
+	if other.occurredAt == nil {
+		return true
+	}
+	if s.occurredAt.After(*other.occurredAt) {
+		return true
+	}
+
+	return s.occurredAt.Equal(*other.occurredAt) && s.messageID != other.messageID
+}
+
 // New creates a new Bot instance with the given configuration and database.
 // It initializes the Discord session and sets up event handlers.
 func New(cfg *config.Config, db *database.Database) (*Bot, error) {
@@ -154,15 +249,20 @@ func New(cfg *config.Config, db *database.Database) (*Bot, error) {
 	lifecycleCtx, lifecycleCancel := context.WithCancel(context.Background())
 
 	bot := &Bot{
-		config:                  cfg,
-		db:                      db,
-		session:                 session,
-		cleanupTasks:            make(map[string]*CleanupTask),
-		cleanupTaskStops:        make(map[string]int),
-		inactiveStartupRestores: make(map[string]*inactiveStartupRestoreState),
-		timezone:                tz,
-		lifecycleCtx:            lifecycleCtx,
-		lifecycleCancel:         lifecycleCancel,
+		config:                        cfg,
+		db:                            db,
+		session:                       session,
+		cleanupTasks:                  make(map[string]*CleanupTask),
+		cleanupTaskStops:              make(map[string]int),
+		inactiveStartupRestores:       make(map[string]*inactiveStartupRestoreState),
+		messageCreateRecoveries:       make(map[string]*messageCreateRecoveryState),
+		persistentDataRecoveries:      make(map[string]*persistentDataRecoveryState),
+		timerQueueRecoveries:          make(map[string]*timerQueueRecoveryState),
+		timerQueueRecoveryLaunchQueue: make(chan timerQueueRecoveryLaunchRequest, timerQueueRecoveryMaxQueuedLaunches),
+		timerQueueRecoveryDispatchSig: make(chan struct{}, 1),
+		timezone:                      tz,
+		lifecycleCtx:                  lifecycleCtx,
+		lifecycleCancel:               lifecycleCancel,
 	}
 
 	session.AddHandler(bot.onReady)
@@ -205,6 +305,10 @@ func (b *Bot) Stop() {
 	b.cleanupTasks = make(map[string]*CleanupTask)
 	b.cleanupTasksMux.Unlock()
 
+	b.timerQueueRecoveriesMux.Lock()
+	b.timerQueueRecoveries = make(map[string]*timerQueueRecoveryState)
+	b.timerQueueRecoveriesMux.Unlock()
+
 	// Cancel all tasks outside the lock
 	for _, task := range tasks {
 		cancelObservedCleanupTask(task)
@@ -234,7 +338,10 @@ func (b *Bot) onReady(s *discordgo.Session, event *discordgo.Ready) {
 
 	if err := b.loadPersistentData(); err != nil {
 		logger.Error("Failed to load persistent data: %v", err)
+		b.launchPersistentDataRecovery()
 	}
+
+	b.startExpiryWorker()
 }
 
 func (b *Bot) loadPersistentData() error {
@@ -244,11 +351,23 @@ func (b *Bot) loadPersistentData() error {
 	}
 
 	logger.Info("Found %d enabled channels in configuration", len(channels))
-	timerChannelIndex := 0
 
 	for _, ch := range channels {
 		normalizedMode, err := normalizePersistedCleanupConfig(ch.Option, ch.Interval)
 		if err != nil {
+			if strings.EqualFold(strings.TrimSpace(ch.Option), CleanupModeTimer) && ch.Interval > models.TimerCleanupMaximumIntervalSeconds {
+				retired, retireErr := b.retirePersistedTimerCleanupConfigWithGeneration(ch.GuildID, ch.ChannelID, ch.Interval, ch.ConfigGeneration)
+				if retireErr != nil {
+					logger.Warn("Failed to retire timer cleanup config for channel ID %s during startup: %v", ch.ChannelID, retireErr)
+					continue
+				}
+				if retired {
+					logger.Warn("Channel ID %s has a legacy timer cleanup interval above the supported maximum, retired during startup: %v", ch.ChannelID, err)
+				} else {
+					logger.Warn("Channel ID %s has a legacy timer cleanup interval above the supported maximum, skipping startup restore: %v", ch.ChannelID, err)
+				}
+				continue
+			}
 			logger.Warn("Skipping invalid cleanup config for channel ID %s: %v", ch.ChannelID, err)
 			continue
 		}
@@ -258,28 +377,14 @@ func (b *Bot) loadPersistentData() error {
 			continue
 		}
 
+		if normalizedMode == CleanupModeTimer {
+			b.launchTimerStartupRestore(ch.GuildID, ch.ChannelID, 0)
+			logger.Info("Channel loaded: ID=%s, mode: %s, interval: %s (scheduled expiry queue recovery)", ch.ChannelID, normalizedMode, formatIntervalForLog(ch.Interval))
+			continue
+		}
+
 		channel, err := b.lookupCleanupChannel(ch.ChannelID)
 		if err != nil {
-			if normalizedMode == CleanupModeTimer {
-				if isTerminalChannelLookupError(err) {
-					retired, retireErr := b.retirePersistedTimerCleanupConfigWithGeneration(ch.GuildID, ch.ChannelID, ch.Interval, ch.ConfigGeneration)
-					if retireErr != nil {
-						logger.Warn("Failed to retire timer cleanup config for permanently unavailable channel %s during startup: %v", ch.ChannelID, retireErr)
-						continue
-					}
-					if retired {
-						logger.Warn("Channel ID %s is permanently unavailable during startup, retired timer cleanup config: %v", ch.ChannelID, err)
-					} else {
-						logger.Warn("Channel ID %s is permanently unavailable during startup, skipping timer runtime restore: %v", ch.ChannelID, err)
-					}
-					continue
-				}
-				firstSweepDelay := computeTimerStartupStagger(timerChannelIndex)
-				timerChannelIndex++
-				logger.Warn("Channel ID %s unavailable during startup, scheduling timer runtime restore: %v", ch.ChannelID, err)
-				b.launchTimerStartupRestore(ch.GuildID, ch.ChannelID, firstSweepDelay)
-				continue
-			}
 			if isTerminalChannelLookupError(err) {
 				retired, retireErr := b.retirePersistedInactiveCleanupConfigWithGeneration(ch.GuildID, ch.ChannelID, ch.Interval, ch.LastActivity, ch.ConfigGeneration)
 				if retireErr != nil {
@@ -316,17 +421,9 @@ func (b *Bot) loadPersistentData() error {
 			continue
 		}
 
-		firstSweepDelay := time.Duration(0)
-		if normalizedMode == CleanupModeTimer {
-			firstSweepDelay = computeTimerStartupStagger(timerChannelIndex)
-		}
-
-		if err := b.startCleanupWorkerForMode(normalizedMode, channel, ch.Interval, ch.LastActivity, firstSweepDelay, ch.ConfigGeneration); err != nil {
+		if err := b.startCleanupWorkerForMode(normalizedMode, channel, ch.Interval, ch.LastActivity, 0, ch.ConfigGeneration); err != nil {
 			logger.Error("Failed to start cleanup task for channel %s: %v", channel.Name, err)
 			continue
-		}
-		if normalizedMode == CleanupModeTimer {
-			timerChannelIndex++
 		}
 
 		logger.Info("Channel loaded: %s (ID: %s), mode: %s, interval: %s", channel.Name, ch.ChannelID, normalizedMode, formatIntervalForLog(ch.Interval))
@@ -335,11 +432,196 @@ func (b *Bot) loadPersistentData() error {
 	return nil
 }
 
-func (b *Bot) onMessageCreate(s *discordgo.Session, m *discordgo.MessageCreate) {
-	if m.Author.Bot {
+func (b *Bot) launchPersistentDataRecovery() {
+	const taskKey = "persistent-data-startup"
+
+	if !b.tryBeginPersistentDataRecovery(taskKey) {
+		logger.Debug("Coalescing persistent data startup recovery launch")
 		return
 	}
 
+	go func() {
+		b.runPersistentDataRecovery(b.backgroundContext())
+		b.completePersistentDataRecovery(taskKey)
+	}()
+}
+
+func (b *Bot) tryBeginPersistentDataRecovery(taskKey string) bool {
+	b.persistentDataRecoveriesMux.Lock()
+	defer b.persistentDataRecoveriesMux.Unlock()
+
+	if b.persistentDataRecoveries == nil {
+		b.persistentDataRecoveries = make(map[string]*persistentDataRecoveryState)
+	}
+	if _, exists := b.persistentDataRecoveries[taskKey]; exists {
+		return false
+	}
+
+	b.persistentDataRecoveries[taskKey] = &persistentDataRecoveryState{}
+	return true
+}
+
+func (b *Bot) completePersistentDataRecovery(taskKey string) {
+	b.persistentDataRecoveriesMux.Lock()
+	defer b.persistentDataRecoveriesMux.Unlock()
+
+	delete(b.persistentDataRecoveries, taskKey)
+}
+
+func (b *Bot) runPersistentDataRecovery(ctx context.Context) {
+	failures := 0
+
+	for {
+		if err := b.loadPersistentData(); err != nil {
+			delay := computeTimerRetryDelay(failures)
+			failures++
+			logger.Warn("Retrying startup persistent data load after failure: %v", err)
+			if !b.waitForCleanupDelay(ctx, delay) {
+				return
+			}
+			continue
+		}
+
+		return
+	}
+}
+
+func (b *Bot) launchMessageCreateRecovery(guildID, channelID, messageID string) {
+	taskKey := fmt.Sprintf("%s:%s", guildID, channelID)
+	snapshot := newMessageCreateRecoverySnapshot(messageID)
+	if !b.tryBeginMessageCreateRecovery(taskKey, snapshot) {
+		logger.Debug("Coalescing live message recovery launch for channel %s", channelID)
+		return
+	}
+
+	go func(snapshot messageCreateRecoverySnapshot) {
+		b.runMessageCreateRecovery(b.backgroundContext(), taskKey, guildID, channelID, snapshot)
+		b.completeMessageCreateRecovery(taskKey, guildID, channelID)
+	}(snapshot)
+}
+
+func (b *Bot) tryBeginMessageCreateRecovery(taskKey string, snapshot messageCreateRecoverySnapshot) bool {
+	b.messageCreateRecoveriesMux.Lock()
+	defer b.messageCreateRecoveriesMux.Unlock()
+
+	if b.messageCreateRecoveries == nil {
+		b.messageCreateRecoveries = make(map[string]*messageCreateRecoveryState)
+	}
+	state, exists := b.messageCreateRecoveries[taskKey]
+	if !exists {
+		b.messageCreateRecoveries[taskKey] = &messageCreateRecoveryState{active: snapshot}
+		return true
+	}
+	if state.active.equal(snapshot) {
+		return false
+	}
+	if state.pending != nil {
+		if state.pending.equal(snapshot) || !snapshot.supersedes(*state.pending) {
+			return false
+		}
+	} else if !snapshot.supersedes(state.active) {
+		return false
+	}
+
+	pending := snapshot
+	state.pending = &pending
+	return false
+}
+
+func (b *Bot) completeMessageCreateRecovery(taskKey, guildID, channelID string) {
+	nextSnapshot := b.finishMessageCreateRecovery(taskKey)
+	if nextSnapshot == nil {
+		return
+	}
+
+	go func(snapshot messageCreateRecoverySnapshot) {
+		b.runMessageCreateRecovery(b.backgroundContext(), taskKey, guildID, channelID, snapshot)
+		b.completeMessageCreateRecovery(taskKey, guildID, channelID)
+	}(*nextSnapshot)
+}
+
+func (b *Bot) discardPendingMessageCreateRecovery(taskKey string) {
+	b.messageCreateRecoveriesMux.Lock()
+	defer b.messageCreateRecoveriesMux.Unlock()
+
+	state, exists := b.messageCreateRecoveries[taskKey]
+	if !exists {
+		return
+	}
+	state.pending = nil
+}
+
+func (b *Bot) finishMessageCreateRecovery(taskKey string) *messageCreateRecoverySnapshot {
+	b.messageCreateRecoveriesMux.Lock()
+	defer b.messageCreateRecoveriesMux.Unlock()
+
+	state, exists := b.messageCreateRecoveries[taskKey]
+	if !exists {
+		return nil
+	}
+	if state.pending != nil {
+		nextSnapshot := *state.pending
+		state.active = nextSnapshot
+		state.pending = nil
+		return &nextSnapshot
+	}
+
+	delete(b.messageCreateRecoveries, taskKey)
+	return nil
+}
+
+func (b *Bot) runMessageCreateRecovery(ctx context.Context, taskKey, guildID, channelID string, snapshot messageCreateRecoverySnapshot) {
+	failures := 0
+
+	for {
+		config, err := b.getChannelConfig(guildID, channelID)
+		if err != nil {
+			delay := computeTimerRetryDelay(failures)
+			failures++
+			logger.Warn("Retrying live message recovery for channel %s after config lookup failed: %v", channelID, err)
+			if !b.waitForCleanupDelay(ctx, delay) {
+				return
+			}
+			continue
+		}
+		if config == nil || !config.Enabled {
+			return
+		}
+
+		normalizedMode, err := normalizePersistedCleanupConfig(config.Option, config.Interval)
+		if err != nil {
+			logger.Warn("Skipping live message recovery for channel %s due to invalid config: %v", channelID, err)
+			return
+		}
+
+		switch normalizedMode {
+		case CleanupModeInactive:
+			lastActivity := normalizeTimePtr(snapshot.occurredAt)
+			if lastActivity == nil {
+				now := normalizeTimestamp(b.cleanupNow())
+				lastActivity = &now
+			}
+			if err := b.refreshInactiveLastActivity(guildID, channelID, lastActivity); err != nil {
+				delay := computeTimerRetryDelay(failures)
+				failures++
+				logger.Warn("Retrying live message recovery for channel %s after last activity update failed: %v", channelID, err)
+				if !b.waitForCleanupDelay(ctx, delay) {
+					return
+				}
+				continue
+			}
+			return
+		case CleanupModeTimer:
+			b.discardPendingMessageCreateRecovery(taskKey)
+			b.launchTimerStartupRestore(guildID, channelID, 0)
+			return
+		default:
+			return
+		}
+	}
+}
+
+func (b *Bot) onMessageCreate(s *discordgo.Session, m *discordgo.MessageCreate) {
 	guildID := m.GuildID
 	if guildID == "" {
 		channel, err := b.getChannel(m.ChannelID)
@@ -348,11 +630,29 @@ func (b *Bot) onMessageCreate(s *discordgo.Session, m *discordgo.MessageCreate) 
 			return
 		}
 		guildID = channel.GuildID
+		if guildID == "" {
+			logger.Warn("Skipping message activity handling for channel %s because guild ID is unavailable", m.ChannelID)
+			return
+		}
+	}
+	isBotAuthor := m.Author != nil && m.Author.Bot
+	if isBotAuthor {
+		selfUserID := ""
+		if s != nil && s.State != nil && s.State.User != nil {
+			selfUserID = strings.TrimSpace(s.State.User.ID)
+		}
+		if selfUserID == "" && b.session != nil && b.session.State != nil && b.session.State.User != nil {
+			selfUserID = strings.TrimSpace(b.session.State.User.ID)
+		}
+		if selfUserID != "" && m.Author.ID == selfUserID {
+			return
+		}
 	}
 
 	config, err := b.getChannelConfig(guildID, m.ChannelID)
 	if err != nil {
 		logger.Error("Failed to get channel config: %v", err)
+		b.launchMessageCreateRecovery(guildID, m.ChannelID, m.ID)
 		return
 	}
 
@@ -365,13 +665,16 @@ func (b *Bot) onMessageCreate(s *discordgo.Session, m *discordgo.MessageCreate) 
 
 		switch normalizedMode {
 		case CleanupModeInactive:
+			if isBotAuthor {
+				return
+			}
 			logger.Debug("Message received in inactive cleanup channel %s, resetting timer", m.ChannelID)
 			now := normalizeTimestamp(time.Now())
 			if err := b.refreshInactiveLastActivity(guildID, m.ChannelID, &now); err != nil {
 				logger.Error("Failed to update last activity: %v", err)
 			}
 		case CleanupModeTimer:
-			logger.Debug("Message received in timer cleanup channel %s, leaving timer worker unchanged", m.ChannelID)
+			b.enqueueGuardedTimerExpiry(guildID, m.ChannelID, m.ID, models.MessageExpirySourceUserMessage, config.Interval, config.ConfigGeneration)
 		}
 	}
 }
@@ -390,6 +693,9 @@ func normalizePersistedCleanupConfig(rawMode string, interval int) (string, erro
 	case CleanupModeTimer:
 		if interval < models.TimerCleanupMinimumIntervalSeconds {
 			return "", fmt.Errorf("timer cleanup interval must be at least %d seconds: %d", models.TimerCleanupMinimumIntervalSeconds, interval)
+		}
+		if interval > models.TimerCleanupMaximumIntervalSeconds {
+			return "", fmt.Errorf("timer cleanup interval must be at most %d seconds: %d", models.TimerCleanupMaximumIntervalSeconds, interval)
 		}
 	default:
 		return "", fmt.Errorf("unknown cleanup mode: %q", normalizedMode)
@@ -410,8 +716,311 @@ func (b *Bot) getChannelConfig(guildID, channelID string) (*models.Channel, erro
 	if b.getChannelConfigFn != nil {
 		return b.getChannelConfigFn(guildID, channelID)
 	}
+	if b.db == nil {
+		return nil, nil
+	}
 
 	return b.db.GetChannelConfig(guildID, channelID)
+}
+
+func (b *Bot) ensureMessageExpiryIfTimerConfigMatches(expiry *models.MessageExpiry, expectedInterval int, expectedConfigGeneration int64) (bool, error) {
+	if b.ensureMessageExpiryIfTimerConfigMatchesFn != nil {
+		return b.ensureMessageExpiryIfTimerConfigMatchesFn(expiry, expectedInterval, expectedConfigGeneration)
+	}
+	if b.db == nil {
+		return false, fmt.Errorf("database is unavailable")
+	}
+
+	return b.db.EnsureMessageExpiryIfTimerConfigMatches(expiry, expectedInterval, expectedConfigGeneration)
+}
+
+func (b *Bot) enqueueGuardedTimerExpiry(guildID, channelID, messageID, source string, interval int, configGeneration int64) {
+	createdAt, err := discordgo.SnowflakeTimestamp(messageID)
+	if err != nil {
+		logger.Warn("Skipping timer expiry enqueue for message %s in channel %s due to invalid snowflake timestamp: %v", messageID, channelID, err)
+		return
+	}
+
+	createdAt = normalizeTimestamp(createdAt)
+	ttl := time.Duration(interval) * time.Second
+	expiresAt := createdAt.Add(ttl)
+	expectedGeneration := normalizeTimerGeneration(configGeneration)
+	expiry := &models.MessageExpiry{
+		GuildID:          guildID,
+		ChannelID:        channelID,
+		MessageID:        messageID,
+		Source:           source,
+		CreatedAt:        createdAt,
+		ExpiresAt:        expiresAt,
+		AvailableAt:      expiresAt,
+		ConfigGeneration: expectedGeneration,
+	}
+	changed, err := b.ensureMessageExpiryIfTimerConfigMatches(expiry, interval, expectedGeneration)
+	if err != nil {
+		logger.Error("Failed to enqueue timer expiry for message %s in channel %s: %v", messageID, channelID, err)
+		b.launchTimerStartupRestore(guildID, channelID, 0)
+		return
+	}
+	if changed && (b.getChannelConfigFn != nil || b.db != nil) {
+		if matches, checked := b.isExpectedTimerCleanupConfig(guildID, channelID, interval, expectedGeneration); !checked || !matches {
+			logger.Warn("Timer config changed after enqueuing message %s in channel %s; scheduling timer queue recovery", messageID, channelID)
+			b.launchTimerStartupRestore(guildID, channelID, 0)
+			return
+		}
+	}
+	if !changed {
+		if matches, checked := b.isExpectedTimerCleanupConfig(guildID, channelID, interval, expectedGeneration); !checked || !matches {
+			logger.Warn("Timer config changed while enqueuing message %s in channel %s; scheduling timer queue recovery", messageID, channelID)
+			b.launchTimerStartupRestore(guildID, channelID, 0)
+		}
+		return
+	}
+
+	logger.Debug("Enqueued timer expiry for message %s in channel %s at %s", messageID, channelID, expiresAt.Format(time.RFC3339Nano))
+}
+
+func (b *Bot) backfillMissingTimerMessageExpiries(config *models.Channel) error {
+	return b.scanExistingTimerMessagesForConfig(config, true)
+}
+
+func (b *Bot) backfilledMessageExpirySource(message *discordgo.Message) string {
+	if message == nil || message.Author == nil || !message.Author.Bot {
+		return models.MessageExpirySourceUserMessage
+	}
+	if b.session == nil || b.session.State == nil || b.session.State.User == nil {
+		return models.MessageExpirySourceUserMessage
+	}
+	if strings.TrimSpace(b.session.State.User.ID) == "" || message.Author.ID != b.session.State.User.ID {
+		return models.MessageExpirySourceUserMessage
+	}
+
+	return models.MessageExpirySourceBotFollowup
+}
+
+func (b *Bot) scanExistingTimerMessagesForConfig(config *models.Channel, deleteOverdue bool) error {
+	if config == nil || !config.Enabled {
+		return nil
+	}
+
+	interval := time.Duration(config.Interval) * time.Second
+	beforeID := ""
+	deleteOnly := false
+	ctx := b.backgroundContext()
+	snapshotInterval := config.Interval
+	generation := normalizeTimerGeneration(config.ConfigGeneration)
+
+	for {
+		messages, err := b.fetchChannelMessagesPage(config.ChannelID, beforeID)
+		if err != nil {
+			return fmt.Errorf("failed to fetch timer channel messages while scanning existing timer messages: %w", err)
+		}
+		if len(messages) == 0 {
+			return nil
+		}
+		if deleteOnly {
+			if err := b.deleteOverdueTimerMessagesForConfig(config, messages, messages[0].ID, snapshotInterval, generation); err != nil {
+				return err
+			}
+		} else {
+			now := normalizeTimestamp(b.cleanupNow())
+			for _, message := range messages {
+				if message == nil || strings.TrimSpace(message.ID) == "" {
+					continue
+				}
+
+				createdAt, err := discordgo.SnowflakeTimestamp(message.ID)
+				if err != nil {
+					logger.Warn("Skipping timer startup backfill for message %s in channel %s due to invalid snowflake timestamp: %v", message.ID, config.ChannelID, err)
+					continue
+				}
+
+				createdAt = normalizeTimestamp(createdAt)
+
+				expiresAt := createdAt.Add(interval)
+				if !expiresAt.After(now) {
+					if !deleteOverdue {
+						return nil
+					}
+					if err := b.deleteOverdueTimerMessagesForConfig(config, messages, message.ID, snapshotInterval, generation); err != nil {
+						return err
+					}
+					deleteOnly = true
+					break
+				}
+
+				if _, err := b.ensureMessageExpiryIfTimerConfigMatches(&models.MessageExpiry{
+					GuildID:          config.GuildID,
+					ChannelID:        config.ChannelID,
+					MessageID:        message.ID,
+					Source:           b.backfilledMessageExpirySource(message),
+					CreatedAt:        createdAt,
+					ExpiresAt:        expiresAt,
+					AvailableAt:      expiresAt,
+					ConfigGeneration: generation,
+				}, snapshotInterval, generation); err != nil {
+					return fmt.Errorf("failed to ensure timer expiry for message %s: %w", message.ID, err)
+				}
+			}
+		}
+
+		matches, err := b.validateExpectedTimerCleanupConfigForBackfill(config.GuildID, config.ChannelID, snapshotInterval, generation)
+		if err != nil {
+			if deleteOverdue {
+				return fmt.Errorf("failed to verify timer cleanup config after processing backfill page for channel %s: %w", config.ChannelID, err)
+			}
+		} else if !matches {
+			return nil
+		}
+
+		if len(messages) < MessageFetchBatchSize {
+			return nil
+		}
+
+		beforeID = messages[len(messages)-1].ID
+		if !b.waitForCleanupDelay(ctx, PageSleep) {
+			return ctx.Err()
+		}
+	}
+}
+
+func (b *Bot) deleteOverdueTimerMessagesForConfig(config *models.Channel, messages []*discordgo.Message, firstOverdueMessageID string, expectedInterval int, expectedGeneration int64) error {
+	matches, err := b.validateExpectedTimerCleanupConfigForBackfill(config.GuildID, config.ChannelID, expectedInterval, expectedGeneration)
+	if err != nil {
+		return fmt.Errorf("failed to verify timer cleanup config before deleting overdue messages for channel %s: %w", config.ChannelID, err)
+	}
+	if !matches {
+		return nil
+	}
+
+	overdueIDs := make([]string, 0, len(messages))
+	deleting := false
+	for _, message := range messages {
+		if message == nil || strings.TrimSpace(message.ID) == "" {
+			continue
+		}
+		if !deleting {
+			if message.ID != firstOverdueMessageID {
+				continue
+			}
+			deleting = true
+		}
+		overdueIDs = append(overdueIDs, message.ID)
+	}
+	if len(overdueIDs) == 0 {
+		return nil
+	}
+
+	if b.deleteChannelMessagesDetailedFn != nil {
+		return verifyOverdueTimerDeleteResults(overdueIDs, b.deleteChannelMessagesDetailed(config.ChannelID, overdueIDs))
+	}
+	if b.session != nil && len(overdueIDs) > 1 {
+		err := b.bulkDeleteMessages(config.ChannelID, overdueIDs)
+		if err == nil {
+			return nil
+		}
+		logger.Warn("Failed to bulk delete overdue timer messages for channel %s, falling back to individual deletion: %v", config.ChannelID, err)
+		return b.deleteOverdueTimerMessagesIndividually(config, overdueIDs, expectedInterval, expectedGeneration, true)
+	}
+
+	return b.deleteOverdueTimerMessagesIndividually(config, overdueIDs, expectedInterval, expectedGeneration, false)
+}
+
+func (b *Bot) deleteOverdueTimerMessagesIndividually(config *models.Channel, overdueIDs []string, expectedInterval int, expectedGeneration int64, sleepBetweenDeletes bool) error {
+	for i, messageID := range overdueIDs {
+		matches, err := b.validateExpectedTimerCleanupConfigForBackfill(config.GuildID, config.ChannelID, expectedInterval, expectedGeneration)
+		if err != nil {
+			return fmt.Errorf("failed to verify timer cleanup config before deleting overdue timer message %s for channel %s: %w", messageID, config.ChannelID, err)
+		}
+		if !matches {
+			return nil
+		}
+
+		if err := verifyOverdueTimerDeleteResults([]string{messageID}, []messageDeleteResult{b.deleteSingleMessageDetailed(config.ChannelID, messageID)}); err != nil {
+			return err
+		}
+		if sleepBetweenDeletes && i < len(overdueIDs)-1 {
+			time.Sleep(SingleDeleteSleep)
+		}
+	}
+
+	return nil
+}
+
+func verifyOverdueTimerDeleteResults(overdueIDs []string, results []messageDeleteResult) error {
+	resultsByMessageID := make(map[string]messageDeleteResult, len(results))
+	for _, result := range results {
+		resultsByMessageID[result.messageID] = result
+	}
+	for _, messageID := range overdueIDs {
+		result, ok := resultsByMessageID[messageID]
+		if !ok {
+			return fmt.Errorf("failed to delete overdue timer message %s: no delete result returned", messageID)
+		}
+		switch result.outcome {
+		case messageDeleteOutcomeDeleted, messageDeleteOutcomeUnknown:
+			continue
+		case messageDeleteOutcomeRetry, messageDeleteOutcomeFailed:
+			reason := strings.TrimSpace(result.errorReason)
+			if reason == "" && result.err != nil {
+				reason = result.err.Error()
+			}
+			if reason == "" {
+				reason = string(result.outcome)
+			}
+
+			return fmt.Errorf("failed to delete overdue timer message %s: %s", messageID, reason)
+		default:
+			return fmt.Errorf("failed to delete overdue timer message %s: unknown delete outcome %q", messageID, result.outcome)
+		}
+	}
+
+	return nil
+}
+
+func (b *Bot) validateExpectedTimerCleanupConfigForBackfill(guildID, channelID string, expectedInterval int, expectedGeneration int64) (bool, error) {
+	if b.getChannelConfigFn == nil && b.db == nil {
+		return true, nil
+	}
+
+	config, err := b.getChannelConfig(guildID, channelID)
+	if err != nil {
+		return false, err
+	}
+	if config == nil || !config.Enabled {
+		return false, nil
+	}
+
+	mode, err := normalizePersistedCleanupConfig(config.Option, config.Interval)
+	if err != nil {
+		return false, nil
+	}
+	if mode != CleanupModeTimer || config.Interval != expectedInterval {
+		return false, nil
+	}
+
+	return normalizeTimerGeneration(config.ConfigGeneration) == normalizeTimerGeneration(expectedGeneration), nil
+}
+
+func (b *Bot) invalidateMessageExpiriesForChannel(guildID, channelID string) (int64, error) {
+	if b.invalidateMessageExpiriesForChannelFn != nil {
+		return b.invalidateMessageExpiriesForChannelFn(guildID, channelID)
+	}
+	if b.db == nil {
+		return 0, fmt.Errorf("database is unavailable")
+	}
+
+	return b.db.InvalidateMessageExpiriesForChannel(guildID, channelID)
+}
+
+func (b *Bot) requeueMessageExpiriesForChannel(guildID, channelID string, interval time.Duration, configGeneration int64) (int64, error) {
+	if b.requeueMessageExpiriesForChannelFn != nil {
+		return b.requeueMessageExpiriesForChannelFn(guildID, channelID, interval, configGeneration)
+	}
+	if b.db == nil {
+		return 0, fmt.Errorf("database is unavailable")
+	}
+
+	return b.db.RequeueMessageExpiriesForChannel(guildID, channelID, interval, configGeneration)
 }
 
 func (b *Bot) getCachedChannel(channelID string) (*discordgo.Channel, error) {
@@ -475,7 +1084,7 @@ func (b *Bot) startCleanupWorkerForMode(mode string, channel *discordgo.Channel,
 	case CleanupModeInactive:
 		return b.dispatchInactiveCleanupWorker(channel, interval, lastActivity)
 	case CleanupModeTimer:
-		return b.dispatchTimerCleanupWorkerWithGeneration(channel, interval, firstSweepDelay, generationHint)
+		return nil
 	default:
 		return fmt.Errorf("unknown cleanup mode: %q", mode)
 	}
@@ -505,22 +1114,6 @@ func (b *Bot) dispatchInactiveCleanupRuntimeForCommand(channel *discordgo.Channe
 	return b.startInactiveCleanupRuntimeWithGenerationHint(channel, interval, lastActivity, observedOwner, generationHint)
 }
 
-func (b *Bot) dispatchTimerCleanupWorkerWithGeneration(channel *discordgo.Channel, interval int, firstSweepDelay time.Duration, generationHint int64) error {
-	if b.startTimerCleanupWorkerFn != nil {
-		return b.startTimerCleanupWorkerFn(channel, interval, firstSweepDelay)
-	}
-
-	return b.startTimerCleanupTaskWithGenerationHint(channel, interval, firstSweepDelay, nil, generationHint)
-}
-
-func (b *Bot) dispatchTimerCleanupWorkerForCommand(channel *discordgo.Channel, interval int, firstSweepDelay time.Duration, observedOwner *CleanupTask, generationHint int64) error {
-	if observedOwner == nil {
-		return b.dispatchTimerCleanupWorkerWithGeneration(channel, interval, firstSweepDelay, generationHint)
-	}
-
-	return b.startTimerCleanupTaskWithGenerationHint(channel, interval, firstSweepDelay, observedOwner, generationHint)
-}
-
 func (b *Bot) refreshInactiveLastActivity(guildID, channelID string, lastActivity *time.Time) error {
 	if b.refreshInactiveLastActivityFn != nil {
 		return b.refreshInactiveLastActivityFn(guildID, channelID, lastActivity)
@@ -545,12 +1138,52 @@ func (b *Bot) replaceChannelConfig(config *models.ChannelConfig, now time.Time) 
 	return b.db.ReplaceChannelConfig(config, now)
 }
 
+func (b *Bot) replaceTimerConfigAndRequeueMessageExpiries(config *models.ChannelConfig, now time.Time) error {
+	if b.replaceTimerConfigAndRequeueMessageExpiriesFn != nil {
+		return b.replaceTimerConfigAndRequeueMessageExpiriesFn(config, now)
+	}
+	if b.db != nil {
+		return b.db.ReplaceTimerConfigAndRequeueMessageExpiries(config, now)
+	}
+	if err := b.replaceChannelConfig(config, now); err != nil {
+		return err
+	}
+
+	persistedGeneration := defaultTimerGeneration
+	if config != nil && config.ConfigGeneration != nil {
+		persistedGeneration = *config.ConfigGeneration
+	}
+	_, err := b.requeueMessageExpiriesForChannel(config.GuildID, config.ChannelID, time.Duration(config.Interval)*time.Second, persistedGeneration)
+	if err != nil {
+		return err
+	}
+
+	return nil
+}
+
 func (b *Bot) removeChannelConfig(guildID, channelID string) error {
 	if b.removeChannelConfigFn != nil {
 		return b.removeChannelConfigFn(guildID, channelID)
 	}
 
 	return b.db.RemoveChannelConfig(guildID, channelID)
+}
+
+func (b *Bot) removeChannelConfigAndInvalidateMessageExpiries(guildID, channelID string) error {
+	if b.removeChannelConfigAndInvalidateMessageExpiriesFn != nil {
+		return b.removeChannelConfigAndInvalidateMessageExpiriesFn(guildID, channelID)
+	}
+	if b.db != nil {
+		return b.db.RemoveChannelConfigAndInvalidateMessageExpiries(guildID, channelID)
+	}
+	if err := b.removeChannelConfig(guildID, channelID); err != nil {
+		return err
+	}
+	if _, err := b.invalidateMessageExpiriesForChannel(guildID, channelID); err != nil {
+		return fmt.Errorf("failed to invalidate timer expiry queue after disable: %w", err)
+	}
+
+	return nil
 }
 
 func (b *Bot) removeChannelConfigIfGenerationMatches(guildID, channelID string, expectedConfigGeneration int64) (bool, error) {
@@ -562,6 +1195,26 @@ func (b *Bot) removeChannelConfigIfGenerationMatches(guildID, channelID string, 
 	}
 
 	return b.db.RemoveChannelConfigIfGenerationMatches(guildID, channelID, expectedConfigGeneration)
+}
+
+func (b *Bot) removeTimerConfigIfMatchesAndInvalidateMessageExpiries(guildID, channelID string, expectedInterval int, expectedConfigGeneration int64) (bool, error) {
+	expectedConfigGeneration = normalizeTimerGeneration(expectedConfigGeneration)
+	if b.removeTimerConfigIfMatchesAndInvalidateMessageExpiriesFn != nil {
+		return b.removeTimerConfigIfMatchesAndInvalidateMessageExpiriesFn(guildID, channelID, expectedInterval, expectedConfigGeneration)
+	}
+	if b.db != nil {
+		return b.db.RemoveTimerConfigIfMatchesAndInvalidateMessageExpiries(guildID, channelID, expectedInterval, expectedConfigGeneration)
+	}
+
+	removed, err := b.retirePersistedTimerCleanupConfigWithGeneration(guildID, channelID, expectedInterval, expectedConfigGeneration)
+	if err != nil || !removed {
+		return removed, err
+	}
+	if _, err := b.invalidateMessageExpiriesForChannel(guildID, channelID); err != nil {
+		return false, fmt.Errorf("failed to invalidate timer expiry queue after disable: %w", err)
+	}
+
+	return true, nil
 }
 
 func (b *Bot) fetchChannelMessagesPage(channelID, beforeID string) ([]*discordgo.Message, error) {
@@ -664,11 +1317,72 @@ func (b *Bot) respondToInteraction(s *discordgo.Session, i *discordgo.Interactio
 }
 
 func (b *Bot) createFollowupMessage(s *discordgo.Session, i *discordgo.InteractionCreate, wait bool, params *discordgo.WebhookParams) (*discordgo.Message, error) {
+	var (
+		message *discordgo.Message
+		err     error
+	)
+
 	if b.createFollowupMessageFn != nil {
-		return b.createFollowupMessageFn(s, i, wait, params)
+		message, err = b.createFollowupMessageFn(s, i, wait, params)
+	} else {
+		message, err = s.FollowupMessageCreate(i.Interaction, wait, params)
+	}
+	if err != nil {
+		return nil, err
 	}
 
-	return s.FollowupMessageCreate(i.Interaction, wait, params)
+	b.enqueueTimerExpiryForFollowup(i, params, message)
+
+	return message, nil
+}
+
+func (b *Bot) enqueueTimerExpiryForFollowup(i *discordgo.InteractionCreate, params *discordgo.WebhookParams, message *discordgo.Message) {
+	if message == nil || i == nil || i.Interaction == nil {
+		return
+	}
+	if params != nil && params.Flags&discordgo.MessageFlagsEphemeral != 0 {
+		return
+	}
+
+	guildID := i.GuildID
+	channelID := i.ChannelID
+	if channelID == "" {
+		logger.Warn("Skipping timer expiry enqueue for followup %s because interaction channel ID is missing", message.ID)
+		return
+	}
+	if guildID == "" {
+		channel, err := b.getChannel(channelID)
+		if err != nil {
+			logger.Warn("Skipping timer expiry enqueue for followup %s in channel %s because guild lookup failed: %v", message.ID, channelID, err)
+			return
+		}
+		guildID = channel.GuildID
+		if guildID == "" {
+			logger.Warn("Skipping timer expiry enqueue for followup %s in channel %s because guild ID is unavailable", message.ID, channelID)
+			return
+		}
+	}
+
+	config, err := b.getChannelConfig(guildID, channelID)
+	if err != nil {
+		logger.Error("Failed to get channel config for followup %s in channel %s: %v", message.ID, channelID, err)
+		b.launchTimerStartupRestore(guildID, channelID, 0)
+		return
+	}
+	if config == nil || !config.Enabled {
+		return
+	}
+
+	normalizedMode, err := normalizePersistedCleanupConfig(config.Option, config.Interval)
+	if err != nil {
+		logger.Warn("Skipping timer expiry enqueue for followup %s in channel %s: %v", message.ID, channelID, err)
+		return
+	}
+	if normalizedMode != CleanupModeTimer {
+		return
+	}
+
+	b.enqueueGuardedTimerExpiry(guildID, channelID, message.ID, models.MessageExpirySourceBotFollowup, config.Interval, config.ConfigGeneration)
 }
 
 func (b *Bot) bulkOverwriteCommands(applicationID, guildID string, commands []*discordgo.ApplicationCommand) ([]*discordgo.ApplicationCommand, error) {
@@ -1033,14 +1747,316 @@ func (b *Bot) runInactiveStartupRestore(ctx context.Context, guildID, channelID 
 }
 
 func (b *Bot) launchTimerStartupRestore(guildID, channelID string, firstSweepDelay time.Duration) {
-	if b.launchTimerStartupRestoreFn != nil {
-		b.launchTimerStartupRestoreFn(guildID, channelID, firstSweepDelay)
+	taskKey := fmt.Sprintf("%s:%s", guildID, channelID)
+	if !b.tryBeginTimerQueueRecovery(taskKey, guildID, channelID) {
+		logger.Debug("Coalescing timer expiry queue recovery launch for channel %s", channelID)
 		return
 	}
 
-	go b.runTimerStartupRestore(b.backgroundContext(), guildID, channelID, firstSweepDelay)
+	if b.launchTimerStartupRestoreFn != nil {
+		b.launchTimerStartupRestoreFn(guildID, channelID, firstSweepDelay)
+		b.completeTimerQueueRecovery(taskKey, guildID, channelID)
+		return
+	}
+
+	b.launchTimerQueueRecovery(taskKey, guildID, channelID)
 }
 
+func (b *Bot) startTimerQueueRecoveryLaunchWorkers() {
+	b.timerQueueRecoveryLaunchOnce.Do(func() {
+		for i := 0; i < timerQueueRecoveryMaxConcurrentLaunches; i++ {
+			go b.runTimerQueueRecoveryLaunchWorker()
+		}
+	})
+}
+
+func (b *Bot) startTimerQueueRecoveryDispatchWorker() {
+	b.timerQueueRecoveryDispatchOnce.Do(func() {
+		go b.runTimerQueueRecoveryDispatchWorker()
+	})
+}
+
+func (b *Bot) launchTimerQueueRecovery(taskKey, guildID, channelID string) {
+	b.startTimerQueueRecoveryLaunchWorkers()
+	b.startTimerQueueRecoveryDispatchWorker()
+
+	request := timerQueueRecoveryLaunchRequest{
+		taskKey:   taskKey,
+		guildID:   guildID,
+		channelID: channelID,
+	}
+
+	scheduled, canceled := b.tryScheduleTimerQueueRecovery(b.backgroundContext(), request)
+	if canceled {
+		b.completeTimerQueueRecovery(taskKey, guildID, channelID)
+		return
+	}
+	if scheduled {
+		return
+	}
+
+	b.signalTimerQueueRecoveryDispatch()
+}
+
+func (b *Bot) runTimerQueueRecoveryLaunchWorker() {
+	ctx := b.backgroundContext()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case request := <-b.timerQueueRecoveryLaunchQueue:
+			b.signalTimerQueueRecoveryDispatch()
+			for {
+				b.runTimerQueueRecovery(ctx, request.guildID, request.channelID)
+				if ctx.Err() != nil {
+					return
+				}
+				if !b.finishTimerQueueRecovery(request.taskKey) {
+					break
+				}
+			}
+		}
+	}
+}
+
+func (b *Bot) tryBeginTimerQueueRecovery(taskKey, guildID, channelID string) bool {
+	b.timerQueueRecoveriesMux.Lock()
+	defer b.timerQueueRecoveriesMux.Unlock()
+
+	if b.timerQueueRecoveries == nil {
+		b.timerQueueRecoveries = make(map[string]*timerQueueRecoveryState)
+	}
+	if state, exists := b.timerQueueRecoveries[taskKey]; exists {
+		state.pending = true
+		return false
+	}
+
+	b.timerQueueRecoveries[taskKey] = &timerQueueRecoveryState{
+		request: timerQueueRecoveryLaunchRequest{
+			taskKey:   taskKey,
+			guildID:   guildID,
+			channelID: channelID,
+		},
+	}
+	return true
+}
+
+func (b *Bot) tryScheduleTimerQueueRecovery(ctx context.Context, request timerQueueRecoveryLaunchRequest) (scheduled bool, canceled bool) {
+	if !b.reserveTimerQueueRecoverySchedule(request) {
+		return true, false
+	}
+
+	select {
+	case <-ctx.Done():
+		b.releaseTimerQueueRecoverySchedule(request.taskKey)
+		return false, true
+	case b.timerQueueRecoveryLaunchQueue <- request:
+		return true, false
+	default:
+		b.releaseTimerQueueRecoverySchedule(request.taskKey)
+		return false, false
+	}
+}
+
+func (b *Bot) reserveTimerQueueRecoverySchedule(request timerQueueRecoveryLaunchRequest) bool {
+	b.timerQueueRecoveriesMux.Lock()
+	defer b.timerQueueRecoveriesMux.Unlock()
+
+	state, exists := b.timerQueueRecoveries[request.taskKey]
+	if !exists || state == nil || state.scheduled {
+		return false
+	}
+
+	state.request = request
+	state.scheduled = true
+	return true
+}
+
+func (b *Bot) releaseTimerQueueRecoverySchedule(taskKey string) {
+	b.timerQueueRecoveriesMux.Lock()
+	defer b.timerQueueRecoveriesMux.Unlock()
+
+	state, exists := b.timerQueueRecoveries[taskKey]
+	if !exists || state == nil {
+		return
+	}
+
+	state.scheduled = false
+}
+
+func (b *Bot) signalTimerQueueRecoveryDispatch() {
+	if b.timerQueueRecoveryDispatchSig == nil {
+		return
+	}
+
+	select {
+	case b.timerQueueRecoveryDispatchSig <- struct{}{}:
+	default:
+	}
+}
+
+func (b *Bot) runTimerQueueRecoveryDispatchWorker() {
+	ctx := b.backgroundContext()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-b.timerQueueRecoveryDispatchSig:
+			for {
+				request, ok := b.nextUnscheduledTimerQueueRecovery()
+				if !ok {
+					break
+				}
+
+				scheduled, canceled := b.tryScheduleTimerQueueRecovery(ctx, request)
+				if canceled {
+					b.completeTimerQueueRecovery(request.taskKey, request.guildID, request.channelID)
+					continue
+				}
+				if !scheduled {
+					break
+				}
+			}
+		}
+	}
+}
+
+func (b *Bot) nextUnscheduledTimerQueueRecovery() (timerQueueRecoveryLaunchRequest, bool) {
+	b.timerQueueRecoveriesMux.Lock()
+	defer b.timerQueueRecoveriesMux.Unlock()
+
+	for _, state := range b.timerQueueRecoveries {
+		if state == nil || state.scheduled || state.request.taskKey == "" {
+			continue
+		}
+
+		return state.request, true
+	}
+
+	return timerQueueRecoveryLaunchRequest{}, false
+}
+
+func (b *Bot) completeTimerQueueRecovery(taskKey, guildID, channelID string) {
+	for {
+		if !b.finishTimerQueueRecovery(taskKey) {
+			return
+		}
+
+		if b.launchTimerStartupRestoreFn != nil {
+			b.launchTimerStartupRestoreFn(guildID, channelID, 0)
+			continue
+		}
+
+		b.launchTimerQueueRecovery(taskKey, guildID, channelID)
+		return
+	}
+}
+
+func (b *Bot) finishTimerQueueRecovery(taskKey string) bool {
+	b.timerQueueRecoveriesMux.Lock()
+	defer b.timerQueueRecoveriesMux.Unlock()
+
+	state, exists := b.timerQueueRecoveries[taskKey]
+	if !exists {
+		return false
+	}
+	if state.pending {
+		state.pending = false
+		return true
+	}
+
+	delete(b.timerQueueRecoveries, taskKey)
+	return false
+}
+
+func (b *Bot) runTimerQueueRecovery(ctx context.Context, guildID, channelID string) {
+	failures := 0
+
+	for {
+		if ctx.Err() != nil {
+			return
+		}
+
+		config, err := b.getChannelConfig(guildID, channelID)
+		if err != nil {
+			delay := computeTimerRetryDelay(failures)
+			failures++
+			logger.Warn("Retrying timer expiry queue recovery for channel %s after config lookup failed: %v", channelID, err)
+			if !b.waitForCleanupDelay(ctx, delay) {
+				return
+			}
+			continue
+		}
+		if config == nil || !config.Enabled {
+			logger.Debug("Stopping timer expiry queue recovery for channel %s because config is missing or disabled", channelID)
+			return
+		}
+
+		normalizedMode, err := normalizePersistedCleanupConfig(config.Option, config.Interval)
+		if err != nil {
+			if strings.EqualFold(strings.TrimSpace(config.Option), CleanupModeTimer) && config.Interval > models.TimerCleanupMaximumIntervalSeconds {
+				retired, retireErr := b.retirePersistedTimerCleanupConfigWithGeneration(guildID, channelID, config.Interval, config.ConfigGeneration)
+				if retireErr != nil {
+					logger.Warn("Stopping timer expiry queue recovery for channel %s after legacy interval retirement failed: %v", channelID, retireErr)
+					return
+				}
+				if retired {
+					logger.Warn("Stopping timer expiry queue recovery for channel %s after retiring legacy interval above the supported maximum: %v", channelID, err)
+				} else {
+					logger.Warn("Stopping timer expiry queue recovery for channel %s after legacy interval was already retired or changed: %v", channelID, err)
+				}
+				return
+			}
+
+			logger.Warn("Stopping timer expiry queue recovery for channel %s due to invalid config: %v", channelID, err)
+			return
+		}
+		if normalizedMode != CleanupModeTimer {
+			logger.Debug("Stopping timer expiry queue recovery for channel %s because mode is %s", channelID, normalizedMode)
+			return
+		}
+		if ctx.Err() != nil {
+			return
+		}
+
+		if err := b.backfillMissingTimerMessageExpiries(config); err != nil {
+			if isTerminalChannelLookupError(err) {
+				retired, retireErr := b.retirePersistedTimerCleanupConfigWithGeneration(guildID, channelID, config.Interval, config.ConfigGeneration)
+				if retireErr != nil {
+					delay := computeTimerRetryDelay(failures)
+					failures++
+					logger.Warn("Retrying timer expiry queue recovery for channel %s after terminal backfill retirement failed: %v", channelID, retireErr)
+					if !b.waitForCleanupDelay(ctx, delay) {
+						return
+					}
+					continue
+				}
+				if retired {
+					logger.Warn("Stopping timer expiry queue recovery for channel %s after terminal backfill failure and retiring persisted config: %v", channelID, err)
+				} else {
+					logger.Warn("Stopping timer expiry queue recovery for channel %s after terminal backfill failure: %v", channelID, err)
+				}
+				return
+			}
+
+			delay := computeTimerRetryDelay(failures)
+			failures++
+			logger.Warn("Retrying timer expiry queue recovery for channel %s after backfill failed: %v", channelID, err)
+			if !b.waitForCleanupDelay(ctx, delay) {
+				return
+			}
+			continue
+		}
+
+		return
+	}
+}
+
+// Deprecated: runTimerStartupRestore preserves the legacy timer startup/restore
+// loop. Production timer recovery now goes through launchTimerStartupRestore,
+// which coalesces work into runTimerQueueRecovery and the expiry worker.
 func (b *Bot) runTimerStartupRestore(ctx context.Context, guildID, channelID string, firstSweepDelay time.Duration) {
 	failures := 0
 	taskKey := fmt.Sprintf("%s:%s", guildID, channelID)
@@ -1063,6 +2079,19 @@ func (b *Bot) runTimerStartupRestore(ctx context.Context, guildID, channelID str
 
 		normalizedMode, err := normalizePersistedCleanupConfig(config.Option, config.Interval)
 		if err != nil {
+			if strings.EqualFold(strings.TrimSpace(config.Option), CleanupModeTimer) && config.Interval > models.TimerCleanupMaximumIntervalSeconds {
+				retired, retireErr := b.retirePersistedTimerCleanupConfigWithGeneration(guildID, channelID, config.Interval, config.ConfigGeneration)
+				if retireErr != nil {
+					logger.Warn("Stopping timer cleanup startup restore for channel %s after legacy interval retirement failed: %v", channelID, retireErr)
+					return
+				}
+				if retired {
+					logger.Warn("Stopping timer cleanup startup restore for channel %s after retiring legacy interval above the supported maximum: %v", channelID, err)
+				} else {
+					logger.Warn("Stopping timer cleanup startup restore for channel %s after legacy interval was already retired or changed: %v", channelID, err)
+				}
+				return
+			}
 			logger.Warn("Stopping timer cleanup startup restore for channel %s due to invalid config: %v", channelID, err)
 			return
 		}

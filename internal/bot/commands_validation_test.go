@@ -26,6 +26,35 @@ func TestParseAutoCleanupTimeRejectsSubMinuteTimerTTL(t *testing.T) {
 	}
 }
 
+func TestParseAutoCleanupTimeTimerRange(t *testing.T) {
+	tests := []struct {
+		name         string
+		input        string
+		wantInterval int
+		wantMessage  string
+	}{
+		{name: "accepts minimum timer", input: "60s", wantInterval: 60},
+		{name: "accepts maximum timer", input: "10m", wantInterval: 600},
+		{name: "rejects below minimum", input: "59s", wantMessage: timerCleanupMinimumTTLMessage},
+		{name: "rejects above maximum", input: "11m", wantMessage: timerCleanupMaximumTTLMessage},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			interval, disable, message := parseAutoCleanupTime(CleanupModeTimer, test.input)
+			if interval != test.wantInterval {
+				t.Fatalf("expected interval %d, got %d", test.wantInterval, interval)
+			}
+			if disable {
+				t.Fatalf("expected %q not to disable timer cleanup", test.input)
+			}
+			if message != test.wantMessage {
+				t.Fatalf("expected message %q, got %q", test.wantMessage, message)
+			}
+		})
+	}
+}
+
 func TestTimerCleanupValidation(t *testing.T) {
 	tests := []struct {
 		name         string

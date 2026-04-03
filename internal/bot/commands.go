@@ -14,6 +14,7 @@ import (
 const (
 	autoCleanupTimeRequiredMessage  = "자동 삭제에는 시간을 입력하거나 '끄기'를 사용하세요."
 	timerCleanupMinimumTTLMessage   = "타이머 삭제는 최소 1분부터 설정할 수 있습니다."
+	timerCleanupMaximumTTLMessage   = "타이머 삭제는 최대 10분까지 설정할 수 있습니다."
 	autoCleanupInvalidTimeMessage   = "잘못된 시간 형식입니다.\n예: 30초, 10분, 1시간, 1일"
 	autoCleanupDisabledMessage      = "✅ 자동 삭제가 비활성화되었습니다."
 	autoCleanupDisabledStatus       = "이 채널에는 자동 삭제가 설정되어 있지 않습니다."
@@ -311,8 +312,7 @@ func (b *Bot) handleTimerCleanup(s *discordgo.Session, i *discordgo.InteractionC
 	}
 
 	formattedTime := formatTimeDisplay(timeStr)
-	sweepEvery := computeTimerSweepInterval(time.Duration(interval) * time.Second)
-	description := buildTimerEnableDescription(formattedTime, sweepEvery)
+	description := buildTimerEnableDescription(formattedTime)
 	b.followUpWithEmbed(s, i, fmt.Sprintf("✅ %s 채널 설정 완료", channel.Name), description, 0x57F287)
 }
 
@@ -320,6 +320,24 @@ func (b *Bot) applyAutoCleanupConfig(channel *discordgo.Channel, mode string, in
 	now := normalizeTimestamp(time.Now())
 	taskKey := fmt.Sprintf("%s:%s", channel.GuildID, channel.ID)
 	observedOwner := b.currentCleanupTask(taskKey)
+	var previousConfig *models.Channel
+	previousSnapshotKnown := observedOwner != nil
+	persistedSnapshotLoaded := false
+	previousSnapshotLookupFailed := false
+	shouldLoadPersistedSnapshot := observedOwner == nil || mode == CleanupModeTimer || observedOwner.Mode != CleanupModeTimer
+	if shouldLoadPersistedSnapshot && (b.getChannelConfigFn != nil || b.db != nil) {
+		var err error
+		previousConfig, err = b.getChannelConfig(channel.GuildID, channel.ID)
+		if err != nil {
+			logger.Warn("Proceeding with cleanup config apply for channel %s without previous config snapshot: %v", channel.ID, err)
+			previousConfig = nil
+			previousSnapshotKnown = false
+			previousSnapshotLookupFailed = true
+		} else {
+			previousSnapshotKnown = true
+			persistedSnapshotLoaded = true
+		}
+	}
 	config := &models.ChannelConfig{
 		GuildID:   channel.GuildID,
 		ChannelID: channel.ID,
@@ -328,8 +346,35 @@ func (b *Bot) applyAutoCleanupConfig(channel *discordgo.Channel, mode string, in
 		Interval:  interval,
 	}
 
-	if err := b.replaceChannelConfig(config, now); err != nil {
-		return err
+	previousModeHint := ""
+	if observedOwner != nil {
+		previousModeHint = observedOwner.Mode
+	}
+	hadTimerConfig := previousModeHint == CleanupModeTimer
+	if persistedSnapshotLoaded {
+		if previousConfig != nil && previousConfig.Enabled {
+			normalizedMode, err := normalizePersistedCleanupConfig(previousConfig.Option, previousConfig.Interval)
+			if err == nil {
+				hadTimerConfig = normalizedMode == CleanupModeTimer
+			}
+		} else {
+			hadTimerConfig = false
+		}
+	}
+
+	timerQueueReconciled := false
+	if mode == CleanupModeTimer && (!previousSnapshotKnown || hadTimerConfig) {
+		if err := b.replaceTimerConfigAndRequeueMessageExpiries(config, now); err != nil {
+			return err
+		}
+		if !previousSnapshotKnown {
+			b.launchTimerStartupRestore(channel.GuildID, channel.ID, 0)
+		}
+		timerQueueReconciled = true
+	} else {
+		if err := b.replaceChannelConfig(config, now); err != nil {
+			return err
+		}
 	}
 
 	var requestedLastActivity *time.Time
@@ -341,6 +386,11 @@ func (b *Bot) applyAutoCleanupConfig(channel *discordgo.Channel, mode string, in
 	if config.ConfigGeneration != nil {
 		persistedGeneration = *config.ConfigGeneration
 	}
+	if !timerQueueReconciled {
+		if err := b.reconcileTimerQueueForConfigChange(channel, previousConfig, previousSnapshotKnown, previousSnapshotLookupFailed, previousModeHint, mode, interval, persistedGeneration); err != nil {
+			return err
+		}
+	}
 	overlappingStopObserved := b.cleanupStopInProgress(taskKey)
 
 	if err := b.dispatchCommandCleanupRuntimeForCommand(channel, mode, interval, requestedLastActivity, observedOwner, persistedGeneration); err != nil {
@@ -350,12 +400,60 @@ func (b *Bot) applyAutoCleanupConfig(channel *discordgo.Channel, mode string, in
 	return b.ensureCommandCleanupRuntimeForCommand(channel, mode, interval, requestedLastActivity, observedOwner, persistedGeneration, overlappingStopObserved)
 }
 
+func (b *Bot) reconcileTimerQueueForConfigChange(channel *discordgo.Channel, previousConfig *models.Channel, previousSnapshotKnown bool, previousSnapshotLookupFailed bool, previousModeHint, newMode string, newInterval int, newGeneration int64) error {
+	if channel == nil {
+		return nil
+	}
+
+	previousMode := previousModeHint
+	hadTimerConfig := previousMode == CleanupModeTimer
+	if previousConfig != nil && previousConfig.Enabled {
+		normalizedMode, err := normalizePersistedCleanupConfig(previousConfig.Option, previousConfig.Interval)
+		if err == nil {
+			previousMode = normalizedMode
+			hadTimerConfig = normalizedMode == CleanupModeTimer
+		}
+	}
+
+	if newMode == CleanupModeTimer {
+		if previousSnapshotKnown && !hadTimerConfig {
+			b.launchTimerStartupRestore(channel.GuildID, channel.ID, 0)
+			return nil
+		}
+
+		_, err := b.requeueMessageExpiriesForChannel(
+			channel.GuildID,
+			channel.ID,
+			time.Duration(newInterval)*time.Second,
+			normalizeTimerGeneration(newGeneration),
+		)
+		if err != nil {
+			return fmt.Errorf("failed to reconcile timer expiry queue for channel %s after config update: %w", channel.ID, err)
+		}
+		return nil
+	}
+
+	if previousMode != CleanupModeTimer && !previousSnapshotLookupFailed {
+		return nil
+	}
+
+	_, err := b.invalidateMessageExpiriesForChannel(channel.GuildID, channel.ID)
+	if err != nil {
+		return fmt.Errorf("failed to invalidate timer expiry queue for channel %s after timer disable: %w", channel.ID, err)
+	}
+
+	return nil
+}
+
 func (b *Bot) dispatchCommandCleanupRuntimeForCommand(channel *discordgo.Channel, mode string, interval int, lastActivity *time.Time, observedOwner *CleanupTask, generationHint int64) error {
 	if mode == CleanupModeInactive {
 		return b.dispatchInactiveCleanupRuntimeForCommand(channel, interval, lastActivity, observedOwner, generationHint)
 	}
 	if mode == CleanupModeTimer {
-		return b.dispatchTimerCleanupWorkerForCommand(channel, interval, 0, observedOwner, generationHint)
+		taskKey := fmt.Sprintf("%s:%s", channel.GuildID, channel.ID)
+		removedTask, _ := b.removeObservedCleanupTask(taskKey, observedOwner)
+		cancelObservedCleanupTask(removedTask)
+		return nil
 	}
 
 	return fmt.Errorf("unknown cleanup mode: %q", mode)
@@ -368,7 +466,7 @@ func (b *Bot) currentCommandCleanupRuntimeMatches(taskKey, mode string, interval
 	case CleanupModeInactive:
 		return matchesInactiveCleanupTask(currentTask, interval, lastActivity, generation)
 	case CleanupModeTimer:
-		return matchesTimerCleanupTask(currentTask, interval, generation)
+		return currentTask == nil
 	default:
 		return false
 	}
@@ -466,6 +564,9 @@ func parseAutoCleanupTime(mode string, timeStr string) (int, bool, string) {
 	if mode == CleanupModeTimer && interval < models.TimerCleanupMinimumIntervalSeconds {
 		return 0, false, timerCleanupMinimumTTLMessage
 	}
+	if mode == CleanupModeTimer && interval > models.TimerCleanupMaximumIntervalSeconds {
+		return 0, false, timerCleanupMaximumTTLMessage
+	}
 
 	return interval, false, ""
 }
@@ -537,10 +638,9 @@ func buildInactiveEnableDescription(formattedTime string) string {
 		formattedTime, formattedTime)
 }
 
-func buildTimerEnableDescription(formattedTime string, sweepEvery time.Duration) string {
-	sweepInterval := formatInterval(int(sweepEvery.Seconds()))
-	return fmt.Sprintf("타이머 삭제가 설정되었습니다.\n\n• 메시지 보관 시간: %s\n• 삭제 검사 주기: %s\n\n각 메시지는 작성 후 %s이 지나면 자동으로 삭제됩니다.",
-		formattedTime, sweepInterval, formattedTime)
+func buildTimerEnableDescription(formattedTime string) string {
+	return fmt.Sprintf("타이머 삭제가 설정되었습니다.\n\n• 메시지 보관 시간: %s\n\n각 메시지는 저장된 만료 시각에 맞춰 가능한 한 가깝게 삭제됩니다.",
+		formattedTime)
 }
 
 func buildCleanupStatusDescription(config *models.Channel, timezone *time.Location, now time.Time) string {
@@ -568,7 +668,7 @@ func isAutoCleanupIntervalValid(mode string, interval int) bool {
 	if interval <= 0 {
 		return false
 	}
-	if mode == CleanupModeTimer && interval < models.TimerCleanupMinimumIntervalSeconds {
+	if mode == CleanupModeTimer && (interval < models.TimerCleanupMinimumIntervalSeconds || interval > models.TimerCleanupMaximumIntervalSeconds) {
 		return false
 	}
 	return true
@@ -610,11 +710,8 @@ func buildInactiveStatusDescription(intervalSeconds int, lastActivity *time.Time
 
 func buildTimerStatusDescription(intervalSeconds int) string {
 	ttlStr := formatInterval(intervalSeconds)
-	sweepEvery := computeTimerSweepInterval(time.Duration(intervalSeconds) * time.Second)
-	sweepInterval := formatInterval(int(sweepEvery.Seconds()))
-
-	return fmt.Sprintf("**• 메시지 보관 시간**: %s\n**• 삭제 검사 주기**: %s\n\n각 메시지는 작성 후 %s이 지나면 자동으로 삭제됩니다.",
-		ttlStr, sweepInterval, ttlStr)
+	return fmt.Sprintf("**• 메시지 보관 시간**: %s\n\n각 메시지는 저장된 만료 시각에 맞춰 가능한 한 가깝게 삭제됩니다.",
+		ttlStr)
 }
 
 func (b *Bot) checkUserPermissions(i *discordgo.InteractionCreate) bool {
