@@ -69,6 +69,10 @@ func (b *Bot) hasExpiryWorkerStorage() bool {
 
 	return b.nextPendingMessageExpiryDueAtFn != nil &&
 		b.claimDueMessageExpiriesFn != nil &&
+		b.authorizeClaimedMessageExpiriesForDeleteFn != nil &&
+		b.deleteClaimedMessageExpiriesFn != nil &&
+		b.releaseClaimedMessageExpiriesFn != nil &&
+		b.markClaimedMessageExpiriesFailedFn != nil &&
 		b.reapExpiredMessageExpiryLeasesFn != nil
 }
 

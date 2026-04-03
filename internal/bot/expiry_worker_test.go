@@ -14,8 +14,24 @@ import (
 	"poolbot/internal/models"
 )
 
+func wireNoopExpiryWorkerProcessingHooks(b *Bot) {
+	b.authorizeClaimedMessageExpiriesForDeleteFn = func(_ context.Context, claimed []*models.MessageExpiry) ([]*models.MessageExpiry, error) {
+		return claimed, nil
+	}
+	b.deleteClaimedMessageExpiriesFn = func(context.Context, []*models.MessageExpiry) (int64, error) {
+		return 0, nil
+	}
+	b.releaseClaimedMessageExpiriesFn = func(context.Context, []*models.MessageExpiry, time.Duration, string) (int64, error) {
+		return 0, nil
+	}
+	b.markClaimedMessageExpiriesFailedFn = func(context.Context, []*models.MessageExpiry, string) (int64, error) {
+		return 0, nil
+	}
+}
+
 func TestExpiryWorkerLifecycleStartsOnceAndStops(t *testing.T) {
 	b := newTestBot()
+	wireNoopExpiryWorkerProcessingHooks(b)
 	session := &discordgo.Session{State: &discordgo.State{Ready: discordgo.Ready{User: &discordgo.User{ID: "bot-1", Username: "poolbot"}}}}
 	b.session = session
 	b.bulkOverwriteCommandsFn = func(string, string, []*discordgo.ApplicationCommand) ([]*discordgo.ApplicationCommand, error) {
@@ -74,6 +90,7 @@ func TestExpiryWorkerLifecycleStartsOnceAndStops(t *testing.T) {
 
 func TestOnReadyStartsExpiryWorkerEvenWhenLoadPersistentDataFails(t *testing.T) {
 	b := newTestBot()
+	wireNoopExpiryWorkerProcessingHooks(b)
 	session := &discordgo.Session{State: &discordgo.State{Ready: discordgo.Ready{User: &discordgo.User{ID: "bot-1", Username: "poolbot"}}}}
 	b.session = session
 	b.bulkOverwriteCommandsFn = func(string, string, []*discordgo.ApplicationCommand) ([]*discordgo.ApplicationCommand, error) {
@@ -154,8 +171,112 @@ func TestOnReadySkipsExpiryWorkerWithoutDatabaseOrCoreHooks(t *testing.T) {
 	}
 }
 
+func TestHasExpiryWorkerStorageRequiresCompleteProcessingHooksWithoutDatabase(t *testing.T) {
+	b := &Bot{}
+	b.nextPendingMessageExpiryDueAtFn = func(context.Context) (*time.Time, error) {
+		return nil, nil
+	}
+	b.claimDueMessageExpiriesFn = func(context.Context, string) ([]*models.MessageExpiry, error) {
+		return nil, nil
+	}
+	b.reapExpiredMessageExpiryLeasesFn = func(context.Context) (int64, error) {
+		return 0, nil
+	}
+
+	if b.hasExpiryWorkerStorage() {
+		t.Fatal("expected expiry worker storage to remain unavailable when delete/release/failure hooks are missing and database is nil")
+	}
+}
+
+func TestHasExpiryWorkerStorageAllowsCompleteHookSetWithoutDatabase(t *testing.T) {
+	b := &Bot{}
+	b.nextPendingMessageExpiryDueAtFn = func(context.Context) (*time.Time, error) {
+		return nil, nil
+	}
+	b.claimDueMessageExpiriesFn = func(context.Context, string) ([]*models.MessageExpiry, error) {
+		return nil, nil
+	}
+	b.authorizeClaimedMessageExpiriesForDeleteFn = func(context.Context, []*models.MessageExpiry) ([]*models.MessageExpiry, error) {
+		return nil, nil
+	}
+	b.deleteClaimedMessageExpiriesFn = func(context.Context, []*models.MessageExpiry) (int64, error) {
+		return 0, nil
+	}
+	b.releaseClaimedMessageExpiriesFn = func(context.Context, []*models.MessageExpiry, time.Duration, string) (int64, error) {
+		return 0, nil
+	}
+	b.markClaimedMessageExpiriesFailedFn = func(context.Context, []*models.MessageExpiry, string) (int64, error) {
+		return 0, nil
+	}
+	b.reapExpiredMessageExpiryLeasesFn = func(context.Context) (int64, error) {
+		return 0, nil
+	}
+
+	if !b.hasExpiryWorkerStorage() {
+		t.Fatal("expected expiry worker storage to be available when all persistence hooks are provided without a database")
+	}
+}
+
+func TestHasExpiryWorkerStorageRequiresEachProcessingHookWithoutDatabase(t *testing.T) {
+	testCases := []struct {
+		name string
+		omit func(*Bot)
+	}{
+		{
+			name: "missing authorize hook",
+			omit: func(b *Bot) { b.authorizeClaimedMessageExpiriesForDeleteFn = nil },
+		},
+		{
+			name: "missing delete hook",
+			omit: func(b *Bot) { b.deleteClaimedMessageExpiriesFn = nil },
+		},
+		{
+			name: "missing release hook",
+			omit: func(b *Bot) { b.releaseClaimedMessageExpiriesFn = nil },
+		},
+		{
+			name: "missing mark failed hook",
+			omit: func(b *Bot) { b.markClaimedMessageExpiriesFailedFn = nil },
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			b := &Bot{}
+			b.nextPendingMessageExpiryDueAtFn = func(context.Context) (*time.Time, error) {
+				return nil, nil
+			}
+			b.claimDueMessageExpiriesFn = func(context.Context, string) ([]*models.MessageExpiry, error) {
+				return nil, nil
+			}
+			b.authorizeClaimedMessageExpiriesForDeleteFn = func(context.Context, []*models.MessageExpiry) ([]*models.MessageExpiry, error) {
+				return nil, nil
+			}
+			b.deleteClaimedMessageExpiriesFn = func(context.Context, []*models.MessageExpiry) (int64, error) {
+				return 0, nil
+			}
+			b.releaseClaimedMessageExpiriesFn = func(context.Context, []*models.MessageExpiry, time.Duration, string) (int64, error) {
+				return 0, nil
+			}
+			b.markClaimedMessageExpiriesFailedFn = func(context.Context, []*models.MessageExpiry, string) (int64, error) {
+				return 0, nil
+			}
+			b.reapExpiredMessageExpiryLeasesFn = func(context.Context) (int64, error) {
+				return 0, nil
+			}
+
+			tc.omit(b)
+
+			if b.hasExpiryWorkerStorage() {
+				t.Fatal("expected expiry worker storage to remain unavailable when any required processing hook is missing and database is nil")
+			}
+		})
+	}
+}
+
 func TestStartExpiryWorkerUsesOpaqueWorkerID(t *testing.T) {
 	b := newTestBot()
+	wireNoopExpiryWorkerProcessingHooks(b)
 	now := normalizeTimestamp(time.Date(2026, time.March, 30, 9, 0, 0, 0, time.UTC))
 	originalGenerator := expiryWorkerIDGenerator
 	expiryWorkerIDGenerator = newExpiryWorkerID
@@ -200,6 +321,7 @@ func TestStartExpiryWorkerUsesOpaqueWorkerID(t *testing.T) {
 
 func TestStartExpiryWorkerFallsBackWhenIDGenerationFails(t *testing.T) {
 	b := newTestBot()
+	wireNoopExpiryWorkerProcessingHooks(b)
 	now := normalizeTimestamp(time.Date(2026, time.March, 30, 9, 0, 0, 0, time.UTC))
 	originalGenerator := expiryWorkerIDGenerator
 	expiryWorkerIDGenerator = func() (string, error) {
