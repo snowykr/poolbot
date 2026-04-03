@@ -2,7 +2,9 @@ package bot
 
 import (
 	"context"
+	"crypto/rand"
 	"database/sql"
+	"encoding/hex"
 	stdErrors "errors"
 	"fmt"
 	"net/http"
@@ -26,6 +28,8 @@ const (
 	discordErrCodeMissingPerms   = 50013
 )
 
+var expiryWorkerIDGenerator = newExpiryWorkerID
+
 func (b *Bot) startExpiryWorker() {
 	ctx := b.backgroundContext()
 	if ctx.Err() != nil {
@@ -37,10 +41,21 @@ func (b *Bot) startExpiryWorker() {
 		b.expiryWorkerMux.Unlock()
 		return
 	}
+	workerID := strings.TrimSpace(b.expiryWorkerID)
+	if workerID == "" {
+		generatedWorkerID, err := expiryWorkerIDGenerator()
+		if err != nil {
+			logger.Warn("Failed to generate opaque expiry worker ID, falling back to timestamp-based ID: %v", err)
+			workerID = fmt.Sprintf("expiry-worker-%d", time.Now().UTC().UnixNano())
+		} else {
+			workerID = generatedWorkerID
+		}
+		b.expiryWorkerID = workerID
+	}
 	b.expiryWorkerStarted = true
 	b.expiryWorkerMux.Unlock()
 
-	go b.runExpiryWorker(ctx, fmt.Sprintf("expiry-worker-%p", b))
+	go b.runExpiryWorker(ctx, workerID)
 }
 
 func (b *Bot) runExpiryWorker(ctx context.Context, workerID string) {
@@ -472,6 +487,15 @@ func (b *Bot) claimDueMessageExpiries(ctx context.Context, workerID string) ([]*
 	}
 
 	return b.db.ClaimDueMessageExpiries(workerID)
+}
+
+func newExpiryWorkerID() (string, error) {
+	bytes := make([]byte, 16)
+	if _, err := rand.Read(bytes); err != nil {
+		return "", err
+	}
+
+	return "expiry-worker-" + hex.EncodeToString(bytes), nil
 }
 
 func (b *Bot) deleteClaimedMessageExpiries(ctx context.Context, claimed []*models.MessageExpiry) (int64, error) {

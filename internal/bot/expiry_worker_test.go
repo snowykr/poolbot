@@ -121,6 +121,99 @@ func TestOnReadyStartsExpiryWorkerEvenWhenLoadPersistentDataFails(t *testing.T) 
 	}
 }
 
+func TestStartExpiryWorkerUsesOpaqueWorkerID(t *testing.T) {
+	b := newTestBot()
+	now := normalizeTimestamp(time.Date(2026, time.March, 30, 9, 0, 0, 0, time.UTC))
+	originalGenerator := expiryWorkerIDGenerator
+	expiryWorkerIDGenerator = newExpiryWorkerID
+	t.Cleanup(func() { expiryWorkerIDGenerator = originalGenerator })
+	b.cleanupNowFn = func() time.Time { return now }
+	b.reapExpiredMessageExpiryLeasesFn = func(context.Context) (int64, error) {
+		return 0, nil
+	}
+
+	workerIDCh := make(chan string, 1)
+	b.nextPendingMessageExpiryDueAtFn = func(context.Context) (*time.Time, error) {
+		dueAt := now
+		return &dueAt, nil
+	}
+	b.claimDueMessageExpiriesFn = func(_ context.Context, workerID string) ([]*models.MessageExpiry, error) {
+		select {
+		case workerIDCh <- workerID:
+		default:
+		}
+		b.Stop()
+		return nil, nil
+	}
+	b.cleanupWaitFn = func(ctx context.Context, _ time.Duration) bool {
+		<-ctx.Done()
+		return false
+	}
+
+	b.startExpiryWorker()
+
+	select {
+	case workerID := <-workerIDCh:
+		if !strings.HasPrefix(workerID, "expiry-worker-") {
+			t.Fatalf("expected opaque worker ID prefix, got %q", workerID)
+		}
+		if strings.Contains(workerID, "0x") {
+			t.Fatalf("expected worker ID not to expose a pointer address, got %q", workerID)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("expected expiry worker to claim with an initialized worker ID")
+	}
+}
+
+func TestStartExpiryWorkerFallsBackWhenIDGenerationFails(t *testing.T) {
+	b := newTestBot()
+	now := normalizeTimestamp(time.Date(2026, time.March, 30, 9, 0, 0, 0, time.UTC))
+	originalGenerator := expiryWorkerIDGenerator
+	expiryWorkerIDGenerator = func() (string, error) {
+		return "", fmt.Errorf("entropy unavailable")
+	}
+	t.Cleanup(func() { expiryWorkerIDGenerator = originalGenerator })
+	b.cleanupNowFn = func() time.Time { return now }
+	b.reapExpiredMessageExpiryLeasesFn = func(context.Context) (int64, error) {
+		return 0, nil
+	}
+
+	workerIDCh := make(chan string, 1)
+	b.nextPendingMessageExpiryDueAtFn = func(context.Context) (*time.Time, error) {
+		dueAt := now
+		return &dueAt, nil
+	}
+	b.claimDueMessageExpiriesFn = func(_ context.Context, workerID string) ([]*models.MessageExpiry, error) {
+		select {
+		case workerIDCh <- workerID:
+		default:
+		}
+		b.Stop()
+		return nil, nil
+	}
+	b.cleanupWaitFn = func(ctx context.Context, _ time.Duration) bool {
+		<-ctx.Done()
+		return false
+	}
+
+	b.startExpiryWorker()
+
+	select {
+	case workerID := <-workerIDCh:
+		if !strings.HasPrefix(workerID, "expiry-worker-") {
+			t.Fatalf("expected fallback worker ID prefix, got %q", workerID)
+		}
+		if workerID == "expiry-worker-" {
+			t.Fatalf("expected fallback worker ID to include a timestamp suffix, got %q", workerID)
+		}
+		if strings.Contains(workerID, "0x") {
+			t.Fatalf("expected fallback worker ID not to expose a pointer address, got %q", workerID)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("expected expiry worker to start with fallback worker ID")
+	}
+}
+
 func TestExpiryWorkerWaitsForNextDue(t *testing.T) {
 	testCases := []struct {
 		name     string
