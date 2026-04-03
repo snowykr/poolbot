@@ -4,12 +4,14 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"sync"
 
 	"github.com/natefinch/lumberjack"
 	"github.com/sirupsen/logrus"
 )
 
 var (
+	logMu      sync.RWMutex
 	log        *logrus.Logger
 	logRotator *lumberjack.Logger
 )
@@ -17,15 +19,15 @@ var (
 // Init initializes the logger with the specified log level and configures log rotation.
 // Logs are written to both stdout and a rotating file using lumberjack.
 func Init(level string) {
-	log = logrus.New()
+	newLog := logrus.New()
 
 	logLevel, err := logrus.ParseLevel(level)
 	if err != nil {
 		logLevel = logrus.InfoLevel
 	}
-	log.SetLevel(logLevel)
+	newLog.SetLevel(logLevel)
 
-	log.SetFormatter(&logrus.TextFormatter{
+	newLog.SetFormatter(&logrus.TextFormatter{
 		FullTimestamp:   true,
 		TimestampFormat: "2006-01-02 15:04:05",
 		ForceColors:     true,
@@ -33,13 +35,21 @@ func Init(level string) {
 
 	logDir := "./logs"
 	if err := os.MkdirAll(logDir, 0755); err != nil {
-		log.Warnf("Failed to create log directory: %v", err)
-		log.SetOutput(os.Stdout)
+		newLog.SetOutput(os.Stdout)
+		newLog.Warnf("Failed to create log directory: %v", err)
+		logMu.Lock()
+		previousRotator := logRotator
+		log = newLog
+		logRotator = nil
+		if previousRotator != nil {
+			_ = previousRotator.Close()
+		}
+		logMu.Unlock()
 		return
 	}
 
 	// Use lumberjack for log rotation
-	logRotator = &lumberjack.Logger{
+	newLogRotator := &lumberjack.Logger{
 		Filename:   filepath.Join(logDir, "poolbot.log"),
 		MaxSize:    100, // megabytes
 		MaxBackups: 3,
@@ -47,49 +57,71 @@ func Init(level string) {
 		Compress:   true,
 	}
 
-	multiWriter := io.MultiWriter(os.Stdout, logRotator)
-	log.SetOutput(multiWriter)
+	multiWriter := io.MultiWriter(os.Stdout, newLogRotator)
+	newLog.SetOutput(multiWriter)
+
+	logMu.Lock()
+	previousRotator := logRotator
+	log = newLog
+	logRotator = newLogRotator
+	if previousRotator != nil {
+		_ = previousRotator.Close()
+	}
+	logMu.Unlock()
+}
+
+func currentLogger() *logrus.Logger {
+	logMu.RLock()
+	current := log
+	logMu.RUnlock()
+	return current
 }
 
 // Close closes the log file and releases resources
 func Close() error {
+	logMu.Lock()
+	defer logMu.Unlock()
+
+	log = nil
 	if logRotator != nil {
-		return logRotator.Close()
+		err := logRotator.Close()
+		logRotator = nil
+		return err
 	}
 	return nil
 }
 
 // Debug logs a formatted debug-level message.
 func Debug(format string, args ...interface{}) {
-	if log != nil {
-		log.Debugf(format, args...)
+	if current := currentLogger(); current != nil {
+		current.Debugf(format, args...)
 	}
 }
 
 // Info logs a formatted info-level message.
 func Info(format string, args ...interface{}) {
-	if log != nil {
-		log.Infof(format, args...)
+	if current := currentLogger(); current != nil {
+		current.Infof(format, args...)
 	}
 }
 
 // Warn logs a formatted warning-level message.
 func Warn(format string, args ...interface{}) {
-	if log != nil {
-		log.Warnf(format, args...)
+	if current := currentLogger(); current != nil {
+		current.Warnf(format, args...)
 	}
 }
 
 // Error logs a formatted error-level message.
 func Error(format string, args ...interface{}) {
-	if log != nil {
-		log.Errorf(format, args...)
+	if current := currentLogger(); current != nil {
+		current.Errorf(format, args...)
 	}
 }
 
 // Fatal logs a formatted fatal-level message and exits.
 func Fatal(format string, args ...interface{}) {
-	if log != nil {
-		log.Fatalf(format, args...)
+	if current := currentLogger(); current != nil {
+		current.Fatalf(format, args...)
 	}
 }

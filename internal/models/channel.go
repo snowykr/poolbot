@@ -7,6 +7,9 @@ import (
 // TimerCleanupMinimumIntervalSeconds is the minimum supported timer cleanup TTL in seconds.
 const TimerCleanupMinimumIntervalSeconds = 60
 
+// TimerCleanupMaximumIntervalSeconds is the maximum supported timer cleanup TTL in seconds.
+const TimerCleanupMaximumIntervalSeconds = 600
+
 // Channel stores a persisted channel cleanup configuration.
 type Channel struct {
 	ID               int64      `db:"id"`

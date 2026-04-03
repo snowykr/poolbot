@@ -62,6 +62,9 @@ func (d *Database) Migrate() error {
 		{2, "migrations/002_add_tts_tables.sql"},
 		{3, "migrations/003_cleanup_mode_canonicalization.sql"},
 		{4, "migrations/004_add_channel_config_generation.sql"},
+		{5, "migrations/005_create_message_expiries.sql"},
+		{6, "migrations/006_add_message_expiries_pending_due_index.sql"},
+		{7, "migrations/007_add_message_expiries_deleting_state.sql"},
 	}
 
 	appliedCount := 0
