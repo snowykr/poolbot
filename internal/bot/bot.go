@@ -847,8 +847,15 @@ func (b *Bot) scanExistingTimerMessagesForConfig(config *models.Channel, deleteO
 			}
 		}
 
-		if matches, checked := b.isExpectedTimerCleanupConfig(config.GuildID, config.ChannelID, snapshotInterval, generation); checked && !matches {
-			return nil
+		if !deleteOverdue || !deleteOnly {
+			matches, err := b.validateExpectedTimerCleanupConfigForBackfill(config.GuildID, config.ChannelID, snapshotInterval, generation)
+			if err != nil {
+				if deleteOverdue {
+					return fmt.Errorf("failed to verify timer cleanup config after processing backfill page for channel %s: %w", config.ChannelID, err)
+				}
+			} else if !matches {
+				return nil
+			}
 		}
 
 		if len(messages) < MessageFetchBatchSize {
@@ -863,6 +870,14 @@ func (b *Bot) scanExistingTimerMessagesForConfig(config *models.Channel, deleteO
 }
 
 func (b *Bot) deleteOverdueTimerMessagesForConfig(config *models.Channel, messages []*discordgo.Message, firstOverdueMessageID string, expectedInterval int, expectedGeneration int64) error {
+	matches, err := b.validateExpectedTimerCleanupConfigForBackfill(config.GuildID, config.ChannelID, expectedInterval, expectedGeneration)
+	if err != nil {
+		return fmt.Errorf("failed to verify timer cleanup config before deleting overdue messages for channel %s: %w", config.ChannelID, err)
+	}
+	if !matches {
+		return nil
+	}
+
 	deleting := false
 	for _, message := range messages {
 		if message == nil || strings.TrimSpace(message.ID) == "" {
@@ -873,10 +888,6 @@ func (b *Bot) deleteOverdueTimerMessagesForConfig(config *models.Channel, messag
 				continue
 			}
 			deleting = true
-		}
-
-		if matches, checked := b.isExpectedTimerCleanupConfig(config.GuildID, config.ChannelID, expectedInterval, expectedGeneration); checked && !matches {
-			return nil
 		}
 
 		result := b.deleteSingleMessageDetailed(config.ChannelID, message.ID)
@@ -899,6 +910,30 @@ func (b *Bot) deleteOverdueTimerMessagesForConfig(config *models.Channel, messag
 	}
 
 	return nil
+}
+
+func (b *Bot) validateExpectedTimerCleanupConfigForBackfill(guildID, channelID string, expectedInterval int, expectedGeneration int64) (bool, error) {
+	if b.getChannelConfigFn == nil && b.db == nil {
+		return true, nil
+	}
+
+	config, err := b.getChannelConfig(guildID, channelID)
+	if err != nil {
+		return false, err
+	}
+	if config == nil || !config.Enabled {
+		return false, nil
+	}
+
+	mode, err := normalizePersistedCleanupConfig(config.Option, config.Interval)
+	if err != nil {
+		return false, nil
+	}
+	if mode != CleanupModeTimer || config.Interval != expectedInterval {
+		return false, nil
+	}
+
+	return normalizeTimerGeneration(config.ConfigGeneration) == normalizeTimerGeneration(expectedGeneration), nil
 }
 
 func (b *Bot) invalidateMessageExpiriesForChannel(guildID, channelID string) (int64, error) {

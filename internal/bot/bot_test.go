@@ -2,6 +2,7 @@ package bot
 
 import (
 	"context"
+	stdErrors "errors"
 	"fmt"
 	"net/http"
 	"runtime"
@@ -424,6 +425,135 @@ func TestBackfillMissingTimerMessageExpiriesDeletesAlreadyExpiredMessages(t *tes
 	}
 	if len(deletedMessageIDs) != 1 || deletedMessageIDs[0] != expiredMessageID {
 		t.Fatalf("expected 1 overdue delete for already-expired message, got %v", deletedMessageIDs)
+	}
+}
+
+func TestBackfillMissingTimerMessageExpiriesAbortsOverdueDeletesWhenConfigRecheckFails(t *testing.T) {
+	now := normalizeTimestamp(time.Date(2026, time.March, 28, 12, 0, 0, 0, time.UTC))
+	lookupErr := stdErrors.New("temporary db error")
+	configGeneration := int64(7)
+	config := &models.Channel{
+		GuildID:          "guild-1",
+		ChannelID:        "channel-1",
+		Enabled:          true,
+		Option:           CleanupModeTimer,
+		Interval:         600,
+		ConfigGeneration: configGeneration,
+	}
+	overdueMessages := []*discordgo.Message{
+		{ID: snowflakeID(now.Add(-11 * time.Minute)), ChannelID: "channel-1", Author: &discordgo.User{ID: "user-1"}},
+		{ID: snowflakeID(now.Add(-12 * time.Minute)), ChannelID: "channel-1", Author: &discordgo.User{ID: "user-2"}},
+		{ID: snowflakeID(now.Add(-13 * time.Minute)), ChannelID: "channel-1", Author: &discordgo.User{ID: "user-3"}},
+	}
+
+	b := newTestBot()
+	b.cleanupNowFn = func() time.Time { return now }
+	b.fetchChannelMessagesPageFn = func(channelID, beforeID string) ([]*discordgo.Message, error) {
+		if channelID != "channel-1" || beforeID != "" {
+			return nil, fmt.Errorf("unexpected backfill fetch args: channel=%s beforeID=%s", channelID, beforeID)
+		}
+		return overdueMessages, nil
+	}
+	lookupCalls := 0
+	b.getChannelConfigFn = func(guildID, channelID string) (*models.Channel, error) {
+		lookupCalls++
+		if guildID != "guild-1" || channelID != "channel-1" {
+			return nil, fmt.Errorf("unexpected config lookup %s/%s", guildID, channelID)
+		}
+		return nil, lookupErr
+	}
+	deletedMessageIDs := make([]string, 0, len(overdueMessages))
+	b.deleteSingleMessageFn = func(channelID, messageID string) error {
+		if channelID != "channel-1" {
+			return fmt.Errorf("unexpected delete channel %s", channelID)
+		}
+		deletedMessageIDs = append(deletedMessageIDs, messageID)
+		return nil
+	}
+	b.cleanupWaitFn = func(context.Context, time.Duration) bool {
+		t.Fatal("overdue delete guard failure should abort before any wait")
+		return false
+	}
+
+	err := b.backfillMissingTimerMessageExpiries(config)
+	if !stdErrors.Is(err, lookupErr) {
+		t.Fatalf("expected lookup error %v, got %v", lookupErr, err)
+	}
+	if lookupCalls != 1 {
+		t.Fatalf("expected 1 config recheck attempt before overdue deletes, got %d", lookupCalls)
+	}
+	if len(deletedMessageIDs) != 0 {
+		t.Fatalf("expected no overdue deletes after config recheck failure, got %v", deletedMessageIDs)
+	}
+}
+
+func TestBackfillMissingTimerMessageExpiriesChecksConfigOncePerOverduePage(t *testing.T) {
+	now := normalizeTimestamp(time.Date(2026, time.March, 28, 12, 0, 0, 0, time.UTC))
+	configGeneration := int64(7)
+	config := &models.Channel{
+		GuildID:          "guild-1",
+		ChannelID:        "channel-1",
+		Enabled:          true,
+		Option:           CleanupModeTimer,
+		Interval:         600,
+		ConfigGeneration: configGeneration,
+	}
+	overdueMessages := []*discordgo.Message{
+		{ID: snowflakeID(now.Add(-11 * time.Minute)), ChannelID: "channel-1", Author: &discordgo.User{ID: "user-1"}},
+		{ID: snowflakeID(now.Add(-12 * time.Minute)), ChannelID: "channel-1", Author: &discordgo.User{ID: "user-2"}},
+		{ID: snowflakeID(now.Add(-13 * time.Minute)), ChannelID: "channel-1", Author: &discordgo.User{ID: "user-3"}},
+	}
+
+	b := newTestBot()
+	b.cleanupNowFn = func() time.Time { return now }
+	b.fetchChannelMessagesPageFn = func(channelID, beforeID string) ([]*discordgo.Message, error) {
+		if channelID != "channel-1" || beforeID != "" {
+			return nil, fmt.Errorf("unexpected backfill fetch args: channel=%s beforeID=%s", channelID, beforeID)
+		}
+		return overdueMessages, nil
+	}
+	lookupCalls := 0
+	b.getChannelConfigFn = func(guildID, channelID string) (*models.Channel, error) {
+		lookupCalls++
+		if guildID != "guild-1" || channelID != "channel-1" {
+			return nil, fmt.Errorf("unexpected config lookup %s/%s", guildID, channelID)
+		}
+		return &models.Channel{
+			GuildID:          guildID,
+			ChannelID:        channelID,
+			Enabled:          true,
+			Option:           CleanupModeTimer,
+			Interval:         600,
+			ConfigGeneration: configGeneration,
+		}, nil
+	}
+	deletedMessageIDs := make([]string, 0, len(overdueMessages))
+	b.deleteSingleMessageFn = func(channelID, messageID string) error {
+		if channelID != "channel-1" {
+			return fmt.Errorf("unexpected delete channel %s", channelID)
+		}
+		deletedMessageIDs = append(deletedMessageIDs, messageID)
+		return nil
+	}
+	b.cleanupWaitFn = func(context.Context, time.Duration) bool {
+		t.Fatal("single-page overdue delete should not wait")
+		return false
+	}
+
+	err := b.backfillMissingTimerMessageExpiries(config)
+	if err != nil {
+		t.Fatalf("backfillMissingTimerMessageExpiries returned error: %v", err)
+	}
+	if lookupCalls != 1 {
+		t.Fatalf("expected exactly 1 config recheck for the overdue delete page, got %d", lookupCalls)
+	}
+	if len(deletedMessageIDs) != len(overdueMessages) {
+		t.Fatalf("expected %d overdue deletes, got %v", len(overdueMessages), deletedMessageIDs)
+	}
+	for i, message := range overdueMessages {
+		if deletedMessageIDs[i] != message.ID {
+			t.Fatalf("expected overdue delete %s at index %d, got %v", message.ID, i, deletedMessageIDs)
+		}
 	}
 }
 
