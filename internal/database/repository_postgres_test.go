@@ -15,6 +15,14 @@ type queryRower interface {
 	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
 }
 
+type ttsChannelRow struct {
+	guildID    string
+	channelID  *string
+	botRoleID  *string
+	chatRoleID *string
+	enabled    bool
+}
+
 func TestPostgresLastActivityLockProof(t *testing.T) {
 	tc := newPostgresTestContainer(t)
 	db, err := New(tc.dsn)
@@ -386,6 +394,89 @@ func insertPostgresChannel(t *testing.T, db *sql.DB, enabled bool, option string
 	`, "guild-1", "channel-1", enabled, option, interval, lastActivity); err != nil {
 		t.Fatalf("failed to insert postgres channel row: %v", err)
 	}
+}
+
+func insertPostgresTTSChannelConfig(t *testing.T, db *sql.DB, row *ttsChannelRow) {
+	t.Helper()
+
+	if row == nil {
+		t.Fatal("expected TTS channel row input")
+	}
+
+	if _, err := db.Exec(`
+		INSERT INTO tts_channels (guild_id, channel_id, bot_role_id, chat_role_id, enabled)
+		VALUES ($1, $2, $3, $4, $5)
+	`, row.guildID, row.channelID, row.botRoleID, row.chatRoleID, row.enabled); err != nil {
+		t.Fatalf("failed to insert postgres TTS channel row for guild %s: %v", row.guildID, err)
+	}
+}
+
+func assertTTSChannelConfig(t *testing.T, got *models.TTSChannel, want *ttsChannelRow) {
+	t.Helper()
+
+	if want == nil {
+		if got != nil {
+			t.Fatalf("expected nil TTS channel config, got %+v", got)
+		}
+		return
+	}
+	if got == nil {
+		t.Fatal("expected non-nil TTS channel config")
+	}
+
+	if got.GuildID != want.guildID {
+		t.Fatalf("expected guild_id=%q, got %q", want.guildID, got.GuildID)
+	}
+	if !stringPtrsEqual(got.ChannelID, want.channelID) {
+		t.Fatalf("expected channel_id=%v, got %v", want.channelID, got.ChannelID)
+	}
+	if !stringPtrsEqual(got.BotRoleID, want.botRoleID) {
+		t.Fatalf("expected bot_role_id=%v, got %v", want.botRoleID, got.BotRoleID)
+	}
+	if !stringPtrsEqual(got.ChatRoleID, want.chatRoleID) {
+		t.Fatalf("expected chat_role_id=%v, got %v", want.chatRoleID, got.ChatRoleID)
+	}
+	if got.Enabled != want.enabled {
+		t.Fatalf("expected enabled=%t, got %t", want.enabled, got.Enabled)
+	}
+	if got.ID == 0 {
+		t.Fatal("expected persisted TTS channel config to have non-zero ID")
+	}
+	if got.CreatedAt.IsZero() {
+		t.Fatal("expected persisted TTS channel config to have created_at")
+	}
+	if got.UpdatedAt.IsZero() {
+		t.Fatal("expected persisted TTS channel config to have updated_at")
+	}
+}
+
+func insertPostgresTTSRoleGrant(t *testing.T, db *sql.DB, grant *models.TTSRoleGrant) {
+	t.Helper()
+
+	if grant == nil {
+		t.Fatal("expected TTS role grant input")
+	}
+	state := strings.TrimSpace(grant.State)
+	if state == "" {
+		state = models.TTSRoleGrantStateTracked
+	}
+
+	if _, err := db.Exec(`
+		INSERT INTO tts_role_grants (guild_id, user_id, role_id, state)
+		VALUES ($1, $2, $3, $4)
+	`, grant.GuildID, grant.UserID, grant.RoleID, state); err != nil {
+		t.Fatalf("failed to insert postgres TTS role grant for guild %s user %s role %s: %v", grant.GuildID, grant.UserID, grant.RoleID, err)
+	}
+}
+
+func assertExactTTSChannelRowCount(t *testing.T, db *sql.DB, query string, want int) {
+	t.Helper()
+	assertExactRowCount(t, db, query, want)
+}
+
+func assertExactTTSRoleGrantRowCount(t *testing.T, db *sql.DB, query string, want int) {
+	t.Helper()
+	assertExactRowCount(t, db, query, want)
 }
 
 func assertPostgresChannelRow(t *testing.T, db *sql.DB, expected *postgresChannelRow) {

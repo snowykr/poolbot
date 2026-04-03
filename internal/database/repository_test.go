@@ -86,6 +86,184 @@ func TestRepositoryHarnessSharesLifecycle(t *testing.T) {
 	}
 }
 
+func TestUpsertTTSAccessConfig(t *testing.T) {
+	db := newTestDatabase(t)
+
+	initial := &models.TTSChannelConfig{
+		GuildID:    "guild-1",
+		ChannelID:  stringPtr("channel-1"),
+		BotRoleID:  stringPtr("bot-role-1"),
+		ChatRoleID: nil,
+		Enabled:    true,
+	}
+	if err := db.ReplaceTTSChannelConfig(initial); err != nil {
+		t.Fatalf("ReplaceTTSChannelConfig returned error for initial config: %v", err)
+	}
+
+	updated := &models.TTSChannelConfig{
+		GuildID:    "guild-1",
+		ChannelID:  nil,
+		BotRoleID:  stringPtr("bot-role-2"),
+		ChatRoleID: stringPtr("chat-role-2"),
+		Enabled:    false,
+	}
+	if err := db.ReplaceTTSChannelConfig(updated); err != nil {
+		t.Fatalf("ReplaceTTSChannelConfig returned error for updated config: %v", err)
+	}
+
+	stored, err := db.GetTTSChannelConfig("guild-1")
+	if err != nil {
+		t.Fatalf("GetTTSChannelConfig returned error: %v", err)
+	}
+	assertTTSChannelConfig(t, stored, &ttsChannelRow{
+		guildID:    "guild-1",
+		channelID:  nil,
+		botRoleID:  stringPtr("bot-role-2"),
+		chatRoleID: stringPtr("chat-role-2"),
+		enabled:    false,
+	})
+
+	configs, err := db.ListAllTTSChannelConfigs()
+	if err != nil {
+		t.Fatalf("ListAllTTSChannelConfigs returned error: %v", err)
+	}
+	if len(configs) != 1 {
+		t.Fatalf("expected one TTS config row after replace, got %d", len(configs))
+	}
+	assertTTSChannelConfig(t, configs[0], &ttsChannelRow{
+		guildID:    "guild-1",
+		channelID:  nil,
+		botRoleID:  stringPtr("bot-role-2"),
+		chatRoleID: stringPtr("chat-role-2"),
+		enabled:    false,
+	})
+
+	assertExactTTSChannelRowCount(t, db.db, `SELECT COUNT(*) FROM tts_channels`, 1)
+}
+
+func TestGetTTSChannelConfigReturnsGuildScopedRow(t *testing.T) {
+	db := newTestDatabase(t)
+
+	insertPostgresTTSChannelConfig(t, db.db, &ttsChannelRow{
+		guildID:    "guild-1",
+		channelID:  stringPtr("channel-1"),
+		botRoleID:  stringPtr("bot-role-1"),
+		chatRoleID: stringPtr("chat-role-1"),
+		enabled:    true,
+	})
+	insertPostgresTTSChannelConfig(t, db.db, &ttsChannelRow{
+		guildID:    "guild-2",
+		channelID:  stringPtr("channel-2"),
+		botRoleID:  nil,
+		chatRoleID: stringPtr("chat-role-2"),
+		enabled:    false,
+	})
+
+	stored, err := db.GetTTSChannelConfig("guild-2")
+	if err != nil {
+		t.Fatalf("GetTTSChannelConfig returned error: %v", err)
+	}
+	assertTTSChannelConfig(t, stored, &ttsChannelRow{
+		guildID:    "guild-2",
+		channelID:  stringPtr("channel-2"),
+		botRoleID:  nil,
+		chatRoleID: stringPtr("chat-role-2"),
+		enabled:    false,
+	})
+
+	missing, err := db.GetTTSChannelConfig("missing-guild")
+	if err != nil {
+		t.Fatalf("GetTTSChannelConfig returned error for missing guild: %v", err)
+	}
+	if missing != nil {
+		t.Fatalf("expected missing guild to return nil config, got %+v", missing)
+	}
+}
+
+func TestReplaceTrackedTTSRoleGrant(t *testing.T) {
+	db := newTestDatabase(t)
+
+	grant := &models.TTSRoleGrant{GuildID: "guild-1", UserID: "user-1", RoleID: "role-1", State: models.TTSRoleGrantStatePending}
+	if err := db.UpsertTTSRoleGrant(grant); err != nil {
+		t.Fatalf("UpsertTTSRoleGrant returned error for initial grant: %v", err)
+	}
+
+	if _, err := db.db.Exec(`
+		UPDATE tts_role_grants
+		SET updated_at = created_at - interval '1 hour'
+		WHERE guild_id = $1 AND user_id = $2 AND role_id = $3
+	`, grant.GuildID, grant.UserID, grant.RoleID); err != nil {
+		t.Fatalf("failed to age tracked TTS role grant: %v", err)
+	}
+
+	grant.State = models.TTSRoleGrantStateTracked
+	if err := db.UpsertTTSRoleGrant(grant); err != nil {
+		t.Fatalf("UpsertTTSRoleGrant returned error for replacement grant: %v", err)
+	}
+
+	grants, err := db.ListTTSRoleGrants("guild-1")
+	if err != nil {
+		t.Fatalf("ListTTSRoleGrants returned error: %v", err)
+	}
+	if len(grants) != 1 {
+		t.Fatalf("expected one tracked TTS role grant, got %d", len(grants))
+	}
+	if grants[0].GuildID != grant.GuildID || grants[0].UserID != grant.UserID || grants[0].RoleID != grant.RoleID {
+		t.Fatalf("expected tracked grant %+v, got %+v", grant, grants[0])
+	}
+	if grants[0].State != models.TTSRoleGrantStateTracked {
+		t.Fatalf("expected replacement upsert to persist tracked state, got %+v", grants[0])
+	}
+	if grants[0].UpdatedAt.Before(grants[0].CreatedAt) {
+		t.Fatalf("expected replacement upsert to refresh updated_at, got created_at=%v updated_at=%v", grants[0].CreatedAt, grants[0].UpdatedAt)
+	}
+
+	assertExactTTSRoleGrantRowCount(t, db.db, `SELECT COUNT(*) FROM tts_role_grants WHERE guild_id = 'guild-1'`, 1)
+}
+
+func TestListAllTTSRoleGrantGuildIDs(t *testing.T) {
+	db := newTestDatabase(t)
+
+	insertPostgresTTSRoleGrant(t, db.db, &models.TTSRoleGrant{GuildID: "guild-2", UserID: "user-1", RoleID: "role-1", State: models.TTSRoleGrantStateTracked})
+	insertPostgresTTSRoleGrant(t, db.db, &models.TTSRoleGrant{GuildID: "guild-1", UserID: "user-2", RoleID: "role-1", State: models.TTSRoleGrantStatePending})
+	insertPostgresTTSRoleGrant(t, db.db, &models.TTSRoleGrant{GuildID: "guild-1", UserID: "user-3", RoleID: "role-2", State: models.TTSRoleGrantStateTracked})
+
+	guildIDs, err := db.ListAllTTSRoleGrantGuildIDs()
+	if err != nil {
+		t.Fatalf("ListAllTTSRoleGrantGuildIDs returned error: %v", err)
+	}
+	if len(guildIDs) != 2 || guildIDs[0] != "guild-1" || guildIDs[1] != "guild-2" {
+		t.Fatalf("expected sorted distinct grant guild IDs, got %v", guildIDs)
+	}
+}
+
+func TestDeleteTTSRoleGrant(t *testing.T) {
+	db := newTestDatabase(t)
+
+	insertPostgresTTSRoleGrant(t, db.db, &models.TTSRoleGrant{GuildID: "guild-1", UserID: "user-1", RoleID: "role-1"})
+	insertPostgresTTSRoleGrant(t, db.db, &models.TTSRoleGrant{GuildID: "guild-1", UserID: "user-1", RoleID: "role-2"})
+	insertPostgresTTSRoleGrant(t, db.db, &models.TTSRoleGrant{GuildID: "guild-2", UserID: "user-1", RoleID: "role-1"})
+
+	if err := db.DeleteTTSRoleGrant("guild-1", "user-1", "role-1"); err != nil {
+		t.Fatalf("DeleteTTSRoleGrant returned error: %v", err)
+	}
+
+	grants, err := db.ListTTSRoleGrants("guild-1")
+	if err != nil {
+		t.Fatalf("ListTTSRoleGrants returned error: %v", err)
+	}
+	if len(grants) != 1 {
+		t.Fatalf("expected one remaining guild-1 tracked grant, got %d", len(grants))
+	}
+	if grants[0].RoleID != "role-2" {
+		t.Fatalf("expected guild-1 role-2 grant to remain, got %+v", grants[0])
+	}
+
+	assertExactTTSRoleGrantRowCount(t, db.db, `SELECT COUNT(*) FROM tts_role_grants WHERE guild_id = 'guild-1' AND user_id = 'user-1' AND role_id = 'role-1'`, 0)
+	assertExactTTSRoleGrantRowCount(t, db.db, `SELECT COUNT(*) FROM tts_role_grants WHERE guild_id = 'guild-1' AND user_id = 'user-1' AND role_id = 'role-2'`, 1)
+	assertExactTTSRoleGrantRowCount(t, db.db, `SELECT COUNT(*) FROM tts_role_grants WHERE guild_id = 'guild-2' AND user_id = 'user-1' AND role_id = 'role-1'`, 1)
+}
+
 func TestClearLastActivityIfMatches(t *testing.T) {
 	t.Run("matching timestamp clears value", func(t *testing.T) {
 		db := newTestDatabase(t)
@@ -3344,7 +3522,7 @@ func newSharedRepositoryTestContainer(t *testing.T) (postgresTestContainer, func
 func resetRepositoryTestDatabase(t *testing.T, db *sql.DB) {
 	t.Helper()
 
-	if _, err := db.Exec(`TRUNCATE TABLE channels, message_expiries, tts_channels, tts_user_voices RESTART IDENTITY CASCADE`); err != nil {
+	if _, err := db.Exec(`TRUNCATE TABLE channels, message_expiries, tts_channels, tts_role_grants, tts_user_voices RESTART IDENTITY CASCADE`); err != nil {
 		t.Fatalf("failed to reset shared repository test database: %v", err)
 	}
 }

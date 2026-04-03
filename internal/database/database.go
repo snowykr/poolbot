@@ -65,6 +65,8 @@ func (d *Database) Migrate() error {
 		{5, "migrations/005_create_message_expiries.sql"},
 		{6, "migrations/006_add_message_expiries_pending_due_index.sql"},
 		{7, "migrations/007_add_message_expiries_deleting_state.sql"},
+		{8, "migrations/008_add_tts_access_config_and_role_grants.sql"},
+		{9, "migrations/009_add_tts_role_grant_state.sql"},
 	}
 
 	appliedCount := 0

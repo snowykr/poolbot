@@ -120,6 +120,32 @@ var (
 								},
 							},
 						},
+						{
+							Type:        discordgo.ApplicationCommandOptionSubCommand,
+							Name:        "봇역할",
+							Description: "TTS가 활성화될 봇 역할을 설정합니다.",
+							Options: []*discordgo.ApplicationCommandOption{
+								{
+									Type:        discordgo.ApplicationCommandOptionRole,
+									Name:        "역할",
+									Description: "사용할 봇 역할을 선택하세요.",
+									Required:    true,
+								},
+							},
+						},
+						{
+							Type:        discordgo.ApplicationCommandOptionSubCommand,
+							Name:        "채팅역할",
+							Description: "TTS 채팅 역할을 설정합니다.",
+							Options: []*discordgo.ApplicationCommandOption{
+								{
+									Type:        discordgo.ApplicationCommandOptionRole,
+									Name:        "역할",
+									Description: "사용할 채팅 역할을 선택하세요.",
+									Required:    true,
+								},
+							},
+						},
 					},
 				},
 			},
@@ -201,6 +227,24 @@ func (b *Bot) handlePoolBotCommand(s *discordgo.Session, i *discordgo.Interactio
 				return
 			}
 			b.handleTTSChannel(s, i, options[0].Options[0].Options)
+
+		case "봇역할":
+			if !b.checkUserPermissions(i) {
+				b.respondWithEmbed(s, i, "❌ 권한 없음",
+					"이 명령어를 실행할 권한이 없습니다.\n\n필요한 권한: '관리자' or '봇 관리자' or '봇관리자' or '풀봇' 역할",
+					0xED4245, true)
+				return
+			}
+			b.handleTTSBotRole(s, i, options[0].Options[0].Options)
+
+		case "채팅역할":
+			if !b.checkUserPermissions(i) {
+				b.respondWithEmbed(s, i, "❌ 권한 없음",
+					"이 명령어를 실행할 권한이 없습니다.\n\n필요한 권한: '관리자' or '봇 관리자' or '봇관리자' or '풀봇' 역할",
+					0xED4245, true)
+				return
+			}
+			b.handleTTSChatRole(s, i, options[0].Options[0].Options)
 
 		case "목소리":
 			// TTS 목소리 설정은 모든 사용자 가능
@@ -988,7 +1032,15 @@ func formatDuration(d time.Duration) string {
 	return strings.Join(parts, " ")
 }
 
-// TTS 채널 설정 핸들러 (스텁)
+func (b *Bot) triggerTTSAccessReconcileAfterConfigSave(guildID string) {
+	guildID = strings.TrimSpace(guildID)
+	if guildID == "" {
+		return
+	}
+
+	b.scheduleGuildTTSAccessReconcile(guildID)
+}
+
 func (b *Bot) handleTTSChannel(s *discordgo.Session, i *discordgo.InteractionCreate, options []*discordgo.ApplicationCommandInteractionDataOption) {
 	if err := b.respondInteractionDeferred(s, i); err != nil {
 		b.respondWithEmbed(s, i, "❌ 오류", "명령어 처리 중 오류가 발생했습니다.", 0xED4245, true)
@@ -1008,9 +1060,189 @@ func (b *Bot) handleTTSChannel(s *discordgo.Session, i *discordgo.InteractionCre
 		return
 	}
 
-	// TODO: TTS 채널 설정 기능 구현
-	description := fmt.Sprintf("**선택한 채널**: %s\n\n⚠️ TTS 기능은 현재 개발 중입니다.\n향후 이 채널에서 TTS가 활성화될 예정입니다.", channel.Mention())
-	b.followUpWithEmbed(s, i, "🔊 TTS 채널 설정 (준비 중)", description, 0xFEE75C)
+	existingConfig, err := b.getTTSChannelConfig(channel.GuildID)
+	if err != nil {
+		logger.Error("Failed to load TTS channel config for guild %s: %v", channel.GuildID, err)
+		b.followUpWithEmbed(s, i, "❌ 오류", "TTS 채널 설정을 불러오는 중 오류가 발생했습니다.", 0xED4245)
+		return
+	}
+
+	selectedChannelID := channel.ID
+	config := &models.TTSChannelConfig{
+		GuildID:   channel.GuildID,
+		ChannelID: &selectedChannelID,
+		Enabled:   true,
+	}
+	if existingConfig != nil {
+		config.BotRoleID = existingConfig.BotRoleID
+		config.ChatRoleID = existingConfig.ChatRoleID
+	}
+
+	if err := b.replaceTTSChannelConfig(config); err != nil {
+		logger.Error("Failed to save TTS channel config for guild %s: %v", channel.GuildID, err)
+		b.followUpWithEmbed(s, i, "❌ 오류", "TTS 채널 설정을 저장하지 못했습니다.", 0xED4245)
+		return
+	}
+	b.triggerTTSAccessReconcileAfterConfigSave(channel.GuildID)
+
+	description := fmt.Sprintf("**선택한 채널**: %s", channel.Mention())
+	if config.BotRoleID != nil && config.ChatRoleID != nil {
+		description += "\n**설정 상태**: 완료\n\n봇 역할과 채팅 역할까지 모두 설정되어 있습니다."
+	} else {
+		missing := make([]string, 0, 2)
+		if config.BotRoleID == nil {
+			missing = append(missing, "봇 역할")
+		}
+		if config.ChatRoleID == nil {
+			missing = append(missing, "채팅 역할")
+		}
+		description += fmt.Sprintf("\n**설정 상태**: 역할 설정 대기 중\n\n아직 %s가 설정되지 않았습니다. 나중에 설정해도 됩니다.", strings.Join(missing, " 및 "))
+	}
+
+	b.followUpWithEmbed(s, i, "🔊 TTS 채널 설정 완료", description, 0x57F287)
+}
+
+func (b *Bot) handleTTSBotRole(s *discordgo.Session, i *discordgo.InteractionCreate, options []*discordgo.ApplicationCommandInteractionDataOption) {
+	if err := b.respondInteractionDeferred(s, i); err != nil {
+		b.respondWithEmbed(s, i, "❌ 오류", "명령어 처리 중 오류가 발생했습니다.", 0xED4245, true)
+		return
+	}
+	guildID := strings.TrimSpace(i.GuildID)
+	if guildID == "" {
+		b.followUpWithEmbed(s, i, "❌ 오류", "서버 정보를 찾을 수 없습니다.", 0xED4245)
+		return
+	}
+
+	var roleID string
+	for _, opt := range options {
+		if opt.Name == "역할" {
+			roleID = opt.Value.(string)
+		}
+	}
+
+	existingConfig, err := b.getTTSChannelConfig(guildID)
+	if err != nil {
+		logger.Error("Failed to load TTS channel config for guild %s: %v", guildID, err)
+		b.followUpWithEmbed(s, i, "❌ 오류", "TTS 채널 설정을 불러오는 중 오류가 발생했습니다.", 0xED4245)
+		return
+	}
+
+	selectedRoleID := roleID
+	config := &models.TTSChannelConfig{
+		GuildID:   guildID,
+		BotRoleID: &selectedRoleID,
+		Enabled:   true,
+	}
+	if existingConfig != nil {
+		config.ChannelID = existingConfig.ChannelID
+		config.ChatRoleID = existingConfig.ChatRoleID
+	}
+
+	if err := b.replaceTTSChannelConfig(config); err != nil {
+		logger.Error("Failed to save TTS bot role config for guild %s: %v", guildID, err)
+		b.followUpWithEmbed(s, i, "❌ 오류", "TTS 봇 역할 설정을 저장하지 못했습니다.", 0xED4245)
+		return
+	}
+	b.triggerTTSAccessReconcileAfterConfigSave(guildID)
+
+	description := fmt.Sprintf("**선택한 봇 역할**: <@&%s>", roleID)
+	if config.ChannelID != nil && config.ChatRoleID != nil {
+		description += "\n**설정 상태**: 완료\n\n채널과 채팅 역할까지 모두 설정되어 있습니다."
+	} else {
+		missing := make([]string, 0, 2)
+		if config.ChannelID == nil {
+			missing = append(missing, "TTS 채널")
+		}
+		if config.ChatRoleID == nil {
+			missing = append(missing, "채팅 역할")
+		}
+		description += fmt.Sprintf("\n**설정 상태**: 역할 설정 대기 중\n\n아직 %s가 설정되지 않았습니다. 나중에 설정해도 됩니다.", strings.Join(missing, " 및 "))
+	}
+
+	b.followUpWithEmbed(s, i, "🛡️ TTS 봇 역할 설정 완료", description, 0x57F287)
+}
+
+func (b *Bot) handleTTSChatRole(s *discordgo.Session, i *discordgo.InteractionCreate, options []*discordgo.ApplicationCommandInteractionDataOption) {
+	if err := b.respondInteractionDeferred(s, i); err != nil {
+		b.respondWithEmbed(s, i, "❌ 오류", "명령어 처리 중 오류가 발생했습니다.", 0xED4245, true)
+		return
+	}
+	guildID := strings.TrimSpace(i.GuildID)
+	if guildID == "" {
+		b.followUpWithEmbed(s, i, "❌ 오류", "서버 정보를 찾을 수 없습니다.", 0xED4245)
+		return
+	}
+
+	var selectedRole *discordgo.Role
+	for _, opt := range options {
+		if opt.Name == "역할" {
+			selectedRole = opt.RoleValue(s, guildID)
+		}
+	}
+	if selectedRole == nil {
+		b.followUpWithEmbed(s, i, "❌ 오류", "역할을 찾을 수 없습니다.", 0xED4245)
+		return
+	}
+
+	hasManageRoles, assignable, err := b.canAssignRole(s, guildID, selectedRole)
+	if err != nil {
+		logger.Error("Failed to validate TTS chat role %s for guild %s: %v", selectedRole.ID, guildID, err)
+		b.followUpWithEmbed(s, i, "❌ 오류", "채팅 역할을 검증하는 중 오류가 발생했습니다.", 0xED4245)
+		return
+	}
+	if !hasManageRoles {
+		b.followUpWithEmbed(s, i, "❌ 오류", "봇에 역할 관리 권한이 없어 채팅 역할로 설정할 수 없습니다.", 0xED4245)
+		return
+	}
+	if selectedRole.Managed {
+		b.followUpWithEmbed(s, i, "❌ 오류", "선택한 역할은 관리형 역할이라 채팅 역할로 설정할 수 없습니다.", 0xED4245)
+		return
+	}
+	if !assignable {
+		b.followUpWithEmbed(s, i, "❌ 오류", "선택한 역할이 봇의 최고 역할보다 높거나 같아 채팅 역할로 설정할 수 없습니다.", 0xED4245)
+		return
+	}
+
+	existingConfig, err := b.getTTSChannelConfig(guildID)
+	if err != nil {
+		logger.Error("Failed to load TTS channel config for guild %s: %v", guildID, err)
+		b.followUpWithEmbed(s, i, "❌ 오류", "TTS 채널 설정을 불러오는 중 오류가 발생했습니다.", 0xED4245)
+		return
+	}
+
+	selectedRoleID := selectedRole.ID
+	config := &models.TTSChannelConfig{
+		GuildID:    guildID,
+		ChatRoleID: &selectedRoleID,
+		Enabled:    true,
+	}
+	if existingConfig != nil {
+		config.ChannelID = existingConfig.ChannelID
+		config.BotRoleID = existingConfig.BotRoleID
+	}
+
+	if err := b.replaceTTSChannelConfig(config); err != nil {
+		logger.Error("Failed to save TTS chat role config for guild %s: %v", guildID, err)
+		b.followUpWithEmbed(s, i, "❌ 오류", "TTS 채팅 역할 설정을 저장하지 못했습니다.", 0xED4245)
+		return
+	}
+	b.triggerTTSAccessReconcileAfterConfigSave(guildID)
+
+	description := fmt.Sprintf("**선택한 채팅 역할**: <@&%s>", selectedRole.ID)
+	if config.ChannelID != nil && config.BotRoleID != nil {
+		description += "\n**설정 상태**: 완료\n\n채널과 봇 역할까지 모두 설정되어 있습니다."
+	} else {
+		missing := make([]string, 0, 2)
+		if config.ChannelID == nil {
+			missing = append(missing, "TTS 채널")
+		}
+		if config.BotRoleID == nil {
+			missing = append(missing, "봇 역할")
+		}
+		description += fmt.Sprintf("\n**설정 상태**: 역할 설정 대기 중\n\n아직 %s가 설정되지 않았습니다. 나중에 설정해도 됩니다.", strings.Join(missing, " 및 "))
+	}
+
+	b.followUpWithEmbed(s, i, "💬 TTS 채팅 역할 설정 완료", description, 0x57F287)
 }
 
 // TTS 목소리 설정 핸들러 (스텁)
