@@ -3060,6 +3060,64 @@ func TestOnMessageCreateEnqueuesThirdPartyBotTimerExpiry(t *testing.T) {
 	}
 }
 
+func TestOnMessageCreateSkipsSelfAuthoredBotTimerExpiry(t *testing.T) {
+	b := newTestBot()
+	b.session = &discordgo.Session{State: &discordgo.State{Ready: discordgo.Ready{User: &discordgo.User{ID: "bot-1"}}}}
+	configLookups := 0
+	b.getChannelConfigFn = func(guildID, channelID string) (*models.Channel, error) {
+		configLookups++
+		return &models.Channel{GuildID: guildID, ChannelID: channelID, Enabled: true, Option: CleanupModeTimer, Interval: 300}, nil
+	}
+	b.insertMissingMessageExpiryIfTimerConfigMatchesFn = func(expiry *models.MessageExpiry, expectedInterval int, expectedConfigGeneration int64) (bool, error) {
+		t.Fatalf("self-authored bot gateway messages should not enqueue timer expiry rows: %+v", expiry)
+		return false, nil
+	}
+	b.refreshInactiveLastActivityFn = func(string, string, *time.Time) error {
+		t.Fatal("timer mode should not update last activity for self-authored bot messages")
+		return nil
+	}
+
+	b.onMessageCreate(nil, &discordgo.MessageCreate{Message: &discordgo.Message{
+		GuildID:   "guild-1",
+		ChannelID: "channel-1",
+		ID:        snowflakeID(time.Date(2026, time.March, 15, 12, 34, 56, 123000000, time.UTC)),
+		Author:    &discordgo.User{ID: "bot-1", Bot: true},
+	}})
+
+	if configLookups != 0 {
+		t.Fatalf("expected self-authored bot timer message to skip config lookup, got %d", configLookups)
+	}
+}
+
+func TestOnMessageCreateSkipsSelfAuthoredBotTimerExpiryUsingHandlerSession(t *testing.T) {
+	b := newTestBot()
+	configLookups := 0
+	b.getChannelConfigFn = func(guildID, channelID string) (*models.Channel, error) {
+		configLookups++
+		return &models.Channel{GuildID: guildID, ChannelID: channelID, Enabled: true, Option: CleanupModeTimer, Interval: 300}, nil
+	}
+	b.insertMissingMessageExpiryIfTimerConfigMatchesFn = func(expiry *models.MessageExpiry, expectedInterval int, expectedConfigGeneration int64) (bool, error) {
+		t.Fatalf("self-authored bot gateway messages should not enqueue timer expiry rows when handler session identifies the bot: %+v", expiry)
+		return false, nil
+	}
+	b.refreshInactiveLastActivityFn = func(string, string, *time.Time) error {
+		t.Fatal("timer mode should not update last activity for self-authored bot messages")
+		return nil
+	}
+
+	session := &discordgo.Session{State: &discordgo.State{Ready: discordgo.Ready{User: &discordgo.User{ID: "bot-1"}}}}
+	b.onMessageCreate(session, &discordgo.MessageCreate{Message: &discordgo.Message{
+		GuildID:   "guild-1",
+		ChannelID: "channel-1",
+		ID:        snowflakeID(time.Date(2026, time.March, 15, 12, 34, 56, 123000000, time.UTC)),
+		Author:    &discordgo.User{ID: "bot-1", Bot: true},
+	}})
+
+	if configLookups != 0 {
+		t.Fatalf("expected self-authored bot timer message to skip config lookup when handler session identifies the bot, got %d", configLookups)
+	}
+}
+
 func TestOnMessageCreateBotInactiveMessageSkipsLastActivityUpdate(t *testing.T) {
 	b := newTestBot()
 	configLookups := 0
@@ -3097,13 +3155,13 @@ func TestOnMessageCreateBotInactiveMessageSkipsLastActivityUpdate(t *testing.T) 
 	}
 }
 
-func TestOnMessageCreateBotTimerMessageWithoutGuildIDResolvesChannelThenEnqueues(t *testing.T) {
+func TestOnMessageCreateSelfBotTimerMessageWithoutGuildIDResolvesChannelThenSkipsTimerExpiry(t *testing.T) {
 	b := newTestBot()
+	b.session = &discordgo.Session{State: &discordgo.State{Ready: discordgo.Ready{User: &discordgo.User{ID: "bot-1"}}}}
 	messageTime := time.Date(2026, time.March, 15, 12, 35, 56, 0, time.UTC)
 	messageID := snowflakeID(messageTime)
 	channelLookups := 0
 	configLookups := 0
-	inserts := 0
 	b.getChannelFn = func(channelID string) (*discordgo.Channel, error) {
 		channelLookups++
 		if channelID != "channel-1" {
@@ -3125,23 +3183,11 @@ func TestOnMessageCreateBotTimerMessageWithoutGuildIDResolvesChannelThenEnqueues
 		}, nil
 	}
 	b.insertMissingMessageExpiryIfTimerConfigMatchesFn = func(expiry *models.MessageExpiry, expectedInterval int, expectedConfigGeneration int64) (bool, error) {
-		inserts++
-		if expiry == nil {
-			t.Fatal("expected bot timer expiry payload")
-		}
-		if expiry.GuildID != "guild-1" || expiry.ChannelID != "channel-1" || expiry.MessageID != messageID {
-			t.Fatalf("unexpected expiry identity: %+v", expiry)
-		}
-		if expiry.Source != models.MessageExpirySourceUserMessage {
-			t.Fatalf("expected third-party bot gateway message source, got %+v", expiry)
-		}
-		if expectedInterval != 300 || expectedConfigGeneration != defaultTimerGeneration {
-			t.Fatalf("unexpected guarded insert snapshot interval=%d generation=%d", expectedInterval, expectedConfigGeneration)
-		}
-		return true, nil
+		t.Fatalf("self-authored bot gateway messages should not enqueue timer expiry rows after guild resolution: %+v", expiry)
+		return false, nil
 	}
 	b.refreshInactiveLastActivityFn = func(string, string, *time.Time) error {
-		t.Fatal("bot-authored timer messages should not update last activity")
+		t.Fatal("self-authored bot timer messages should not update last activity")
 		return nil
 	}
 
@@ -3154,11 +3200,8 @@ func TestOnMessageCreateBotTimerMessageWithoutGuildIDResolvesChannelThenEnqueues
 	if channelLookups != 1 {
 		t.Fatalf("expected one guild-resolution channel lookup, got %d", channelLookups)
 	}
-	if configLookups != 2 {
-		t.Fatalf("expected handler lookup plus post-enqueue config recheck after guild resolution, got %d", configLookups)
-	}
-	if inserts != 1 {
-		t.Fatalf("expected one guarded expiry insert after guild resolution, got %d", inserts)
+	if configLookups != 0 {
+		t.Fatalf("expected self-authored bot timer message to skip config lookup after guild resolution, got %d", configLookups)
 	}
 }
 

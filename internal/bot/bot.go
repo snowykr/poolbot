@@ -636,6 +636,18 @@ func (b *Bot) onMessageCreate(s *discordgo.Session, m *discordgo.MessageCreate) 
 		}
 	}
 	isBotAuthor := m.Author != nil && m.Author.Bot
+	if isBotAuthor {
+		selfUserID := ""
+		if s != nil && s.State != nil && s.State.User != nil {
+			selfUserID = strings.TrimSpace(s.State.User.ID)
+		}
+		if selfUserID == "" && b.session != nil && b.session.State != nil && b.session.State.User != nil {
+			selfUserID = strings.TrimSpace(b.session.State.User.ID)
+		}
+		if selfUserID != "" && m.Author.ID == selfUserID {
+			return
+		}
+	}
 
 	config, err := b.getChannelConfig(guildID, m.ChannelID)
 	if err != nil {
