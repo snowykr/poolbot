@@ -121,6 +121,39 @@ func TestOnReadyStartsExpiryWorkerEvenWhenLoadPersistentDataFails(t *testing.T) 
 	}
 }
 
+func TestOnReadySkipsExpiryWorkerWithoutDatabaseOrCoreHooks(t *testing.T) {
+	b := newTestBot()
+	session := &discordgo.Session{State: &discordgo.State{Ready: discordgo.Ready{User: &discordgo.User{ID: "bot-1", Username: "poolbot"}}}}
+	b.session = session
+	b.bulkOverwriteCommandsFn = func(string, string, []*discordgo.ApplicationCommand) ([]*discordgo.ApplicationCommand, error) {
+		return []*discordgo.ApplicationCommand{}, nil
+	}
+	b.getAllEnabledChannelsFn = func() ([]*models.Channel, error) {
+		return nil, nil
+	}
+
+	waitCalled := make(chan time.Duration, 1)
+	b.cleanupWaitFn = func(context.Context, time.Duration) bool {
+		select {
+		case waitCalled <- expiryWorkerMaxPollDelay:
+		default:
+		}
+		return false
+	}
+
+	b.onReady(session, &discordgo.Ready{})
+
+	select {
+	case <-waitCalled:
+		t.Fatal("expected expiry worker not to start without database or core hooks")
+	case <-time.After(150 * time.Millisecond):
+	}
+
+	if b.expiryWorkerStarted {
+		t.Fatal("expected expiry worker to remain stopped without database or core hooks")
+	}
+}
+
 func TestStartExpiryWorkerUsesOpaqueWorkerID(t *testing.T) {
 	b := newTestBot()
 	now := normalizeTimestamp(time.Date(2026, time.March, 30, 9, 0, 0, 0, time.UTC))
@@ -1107,6 +1140,64 @@ func TestExpiryWorkerDeletesOnlyAuthorizedSubsetOfMixedBatch(t *testing.T) {
 	}
 	if len(deletedIDs) != 1 || deletedIDs[0] != "102" {
 		t.Fatalf("expected only authorized subset to be sent to Discord delete, got %v", deletedIDs)
+	}
+}
+
+func TestExpiryWorkerRevalidatesAuthorizationImmediatelyBeforeDiscordDelete(t *testing.T) {
+	now := normalizeTimestamp(time.Date(2026, time.March, 28, 12, 57, 0, 0, time.UTC))
+	b := newTestBot()
+	b.cleanupNowFn = func() time.Time { return now }
+	leaseToken := "lease-a"
+	claimed := []*models.MessageExpiry{{ID: 1, ChannelID: "channel-1", MessageID: "101", ExpiresAt: now.Add(-time.Second), Attempts: 1, LeaseToken: &leaseToken}}
+
+	authorizeCalls := 0
+	b.authorizeClaimedMessageExpiriesForDeleteFn = func(_ context.Context, rows []*models.MessageExpiry) ([]*models.MessageExpiry, error) {
+		authorizeCalls++
+		if len(rows) != 1 || rows[0].ID != 1 {
+			t.Fatalf("unexpected authorization rows on call %d: %+v", authorizeCalls, rows)
+		}
+		if authorizeCalls == 1 {
+			return rows, nil
+		}
+		if authorizeCalls == 2 {
+			return nil, nil
+		}
+		t.Fatalf("unexpected authorization call count %d", authorizeCalls)
+		return nil, nil
+	}
+
+	deleteCalls := 0
+	b.deleteChannelMessagesDetailedFn = func(channelID string, messageIDs []string) []messageDeleteResult {
+		deleteCalls++
+		if channelID != "channel-1" {
+			t.Fatalf("unexpected delete channel %q", channelID)
+		}
+		if len(messageIDs) != 1 || messageIDs[0] != "101" {
+			t.Fatalf("unexpected delete message IDs: %v", messageIDs)
+		}
+		return []messageDeleteResult{{messageID: "101", outcome: messageDeleteOutcomeDeleted}}
+	}
+	b.deleteClaimedMessageExpiriesFn = func(context.Context, []*models.MessageExpiry) (int64, error) {
+		t.Fatal("revalidation miss should skip final delete")
+		return 0, nil
+	}
+	b.releaseClaimedMessageExpiriesFn = func(context.Context, []*models.MessageExpiry, time.Duration, string) (int64, error) {
+		t.Fatal("revalidation miss should not release rows")
+		return 0, nil
+	}
+	b.markClaimedMessageExpiriesFailedFn = func(context.Context, []*models.MessageExpiry, string) (int64, error) {
+		t.Fatal("revalidation miss should not fail rows")
+		return 0, nil
+	}
+
+	if err := b.processClaimedMessageExpiries(context.Background(), claimed); err != nil {
+		t.Fatalf("processClaimedMessageExpiries returned error: %v", err)
+	}
+	if authorizeCalls != 2 {
+		t.Fatalf("expected authorization to be rechecked before delete, got %d calls", authorizeCalls)
+	}
+	if deleteCalls != 0 {
+		t.Fatalf("expected revalidation miss to skip Discord delete, got %d delete calls", deleteCalls)
 	}
 }
 

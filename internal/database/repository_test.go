@@ -2357,6 +2357,36 @@ func TestAuthorizeClaimedMessageExpiriesForDelete(t *testing.T) {
 		}
 	})
 
+	t.Run("re-authorizes still-owned deleting rows", func(t *testing.T) {
+		db := newTestDatabase(t)
+		seedDueMessageExpiry(t, db.db, "authorize-revalidate")
+
+		claimed := claimSingleMessageExpiry(t, db, "worker-authorize")
+		authorized, err := db.AuthorizeClaimedMessageExpiriesForDelete([]*models.MessageExpiry{claimed})
+		if err != nil {
+			t.Fatalf("first AuthorizeClaimedMessageExpiriesForDelete returned error: %v", err)
+		}
+		if len(authorized) != 1 || authorized[0].ID != claimed.ID {
+			t.Fatalf("expected first authorize to return claimed row, got %+v", authorized)
+		}
+
+		reauthorized, err := db.AuthorizeClaimedMessageExpiriesForDelete(authorized)
+		if err != nil {
+			t.Fatalf("second AuthorizeClaimedMessageExpiriesForDelete returned error: %v", err)
+		}
+		if len(reauthorized) != 1 || reauthorized[0].ID != claimed.ID {
+			t.Fatalf("expected re-authorization to keep owned deleting row, got %+v", reauthorized)
+		}
+		if reauthorized[0].State != models.MessageExpiryStateDeleting {
+			t.Fatalf("expected re-authorized row state deleting, got %+v", reauthorized[0])
+		}
+
+		stored := queryMessageExpiryByMessageID(t, db.db, "authorize-revalidate")
+		if stored == nil || stored.State != models.MessageExpiryStateDeleting {
+			t.Fatalf("expected stored row to remain deleting after re-authorization, got %+v", stored)
+		}
+	})
+
 	t.Run("returns only currently owned subset", func(t *testing.T) {
 		db := newTestDatabase(t)
 		seedDueMessageExpiry(t, db.db, "authorize-owned")

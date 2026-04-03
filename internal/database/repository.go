@@ -833,7 +833,7 @@ func (d *Database) ClaimDueMessageExpiries(workerID string) ([]*models.MessageEx
 	return claimed, nil
 }
 
-// AuthorizeClaimedMessageExpiriesForDelete moves still-owned leased rows into deleting so Discord deletion can proceed safely.
+// AuthorizeClaimedMessageExpiriesForDelete moves or refreshes still-owned rows into deleting so Discord deletion can proceed safely.
 func (d *Database) AuthorizeClaimedMessageExpiriesForDelete(claimed []*models.MessageExpiry) ([]*models.MessageExpiry, error) {
 	query, args, err := buildMessageExpiryLeaseMatchCTE(claimed, `
 		, authorized AS (
@@ -851,7 +851,7 @@ func (d *Database) AuthorizeClaimedMessageExpiriesForDelete(claimed []*models.Me
 			  AND message_expiries.expires_at = message_expiries.created_at + (channels.interval * interval '1 second')
 			  AND message_expiries.config_generation = channels.config_generation
 			  AND message_expiries.lease_token = claimed.lease_token
-			  AND message_expiries.state = 'leased'
+			  AND message_expiries.state IN ('leased', 'deleting')
 			RETURNING message_expiries.id, message_expiries.guild_id, message_expiries.channel_id, message_expiries.message_id, message_expiries.source, message_expiries.created_at, message_expiries.expires_at, message_expiries.available_at, message_expiries.config_generation, message_expiries.attempts, message_expiries.state, message_expiries.lease_token, message_expiries.lease_until, message_expiries.worker_id, message_expiries.last_error, message_expiries.inserted_at, message_expiries.updated_at
 		)
 		SELECT id, guild_id, channel_id, message_id, source, created_at, expires_at, available_at, config_generation, attempts, state, lease_token, lease_until, worker_id, last_error, inserted_at, updated_at

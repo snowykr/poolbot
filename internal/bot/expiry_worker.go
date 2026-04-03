@@ -36,6 +36,9 @@ func (b *Bot) startExpiryWorker() {
 	if ctx.Err() != nil {
 		return
 	}
+	if !b.hasExpiryWorkerStorage() {
+		return
+	}
 
 	b.expiryWorkerMux.Lock()
 	if b.expiryWorkerStarted {
@@ -57,6 +60,16 @@ func (b *Bot) startExpiryWorker() {
 	b.expiryWorkerMux.Unlock()
 
 	go b.runExpiryWorker(ctx, workerID)
+}
+
+func (b *Bot) hasExpiryWorkerStorage() bool {
+	if b.db != nil {
+		return true
+	}
+
+	return b.nextPendingMessageExpiryDueAtFn != nil &&
+		b.claimDueMessageExpiriesFn != nil &&
+		b.reapExpiredMessageExpiryLeasesFn != nil
 }
 
 func (b *Bot) runExpiryWorker(ctx context.Context, workerID string) {
@@ -226,6 +239,14 @@ func (b *Bot) deleteReadyClaimedMessageExpiryBatch(ctx context.Context, batch []
 	}
 
 	authorized, err := b.authorizeClaimedMessageExpiriesForDelete(ctx, batch)
+	if err != nil {
+		return err
+	}
+	if len(authorized) == 0 {
+		return nil
+	}
+
+	authorized, err = b.authorizeClaimedMessageExpiriesForDelete(ctx, authorized)
 	if err != nil {
 		return err
 	}
