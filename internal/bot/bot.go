@@ -26,31 +26,33 @@ const (
 const (
 	discordErrCodeUnknownChannel            = 10003
 	timerQueueRecoveryMaxConcurrentLaunches = 4
+	timerQueueRecoveryMaxQueuedLaunches     = 128
 )
 
 // Bot represents a Discord bot instance that manages channel message cleanup tasks.
 type Bot struct {
-	config                      *config.Config
-	db                          *database.Database
-	session                     *discordgo.Session
-	cleanupTasks                map[string]*CleanupTask
-	cleanupTaskStops            map[string]int
-	cleanupTasksMux             sync.RWMutex
-	inactiveStartupRestores     map[string]*inactiveStartupRestoreState
-	inactiveStartupRestoresMux  sync.Mutex
-	messageCreateRecoveries     map[string]*messageCreateRecoveryState
-	messageCreateRecoveriesMux  sync.Mutex
-	persistentDataRecoveries    map[string]*persistentDataRecoveryState
-	persistentDataRecoveriesMux sync.Mutex
-	timerQueueRecoveries        map[string]*timerQueueRecoveryState
-	timerQueueRecoveriesMux     sync.Mutex
-	timerQueueRecoveryLaunchSem chan struct{}
-	expiryWorkerMux             sync.Mutex
-	expiryWorkerStarted         bool
-	expiryWorkerID              string
-	timezone                    *time.Location
-	lifecycleCtx                context.Context
-	lifecycleCancel             context.CancelFunc
+	config                        *config.Config
+	db                            *database.Database
+	session                       *discordgo.Session
+	cleanupTasks                  map[string]*CleanupTask
+	cleanupTaskStops              map[string]int
+	cleanupTasksMux               sync.RWMutex
+	inactiveStartupRestores       map[string]*inactiveStartupRestoreState
+	inactiveStartupRestoresMux    sync.Mutex
+	messageCreateRecoveries       map[string]*messageCreateRecoveryState
+	messageCreateRecoveriesMux    sync.Mutex
+	persistentDataRecoveries      map[string]*persistentDataRecoveryState
+	persistentDataRecoveriesMux   sync.Mutex
+	timerQueueRecoveries          map[string]*timerQueueRecoveryState
+	timerQueueRecoveriesMux       sync.Mutex
+	timerQueueRecoveryLaunchQueue chan timerQueueRecoveryLaunchRequest
+	timerQueueRecoveryLaunchOnce  sync.Once
+	expiryWorkerMux               sync.Mutex
+	expiryWorkerStarted           bool
+	expiryWorkerID                string
+	timezone                      *time.Location
+	lifecycleCtx                  context.Context
+	lifecycleCancel               context.CancelFunc
 
 	getAllEnabledChannelsFn                                  func() ([]*models.Channel, error)
 	getChannelConfigFn                                       func(guildID, channelID string) (*models.Channel, error)
@@ -141,6 +143,12 @@ type persistentDataRecoveryState struct{}
 
 type timerQueueRecoveryState struct {
 	pending bool
+}
+
+type timerQueueRecoveryLaunchRequest struct {
+	taskKey   string
+	guildID   string
+	channelID string
 }
 
 func newInactiveStartupRestoreSnapshot(interval int, lastActivity *time.Time) inactiveStartupRestoreSnapshot {
@@ -237,19 +245,19 @@ func New(cfg *config.Config, db *database.Database) (*Bot, error) {
 	lifecycleCtx, lifecycleCancel := context.WithCancel(context.Background())
 
 	bot := &Bot{
-		config:                      cfg,
-		db:                          db,
-		session:                     session,
-		cleanupTasks:                make(map[string]*CleanupTask),
-		cleanupTaskStops:            make(map[string]int),
-		inactiveStartupRestores:     make(map[string]*inactiveStartupRestoreState),
-		messageCreateRecoveries:     make(map[string]*messageCreateRecoveryState),
-		persistentDataRecoveries:    make(map[string]*persistentDataRecoveryState),
-		timerQueueRecoveries:        make(map[string]*timerQueueRecoveryState),
-		timerQueueRecoveryLaunchSem: make(chan struct{}, timerQueueRecoveryMaxConcurrentLaunches),
-		timezone:                    tz,
-		lifecycleCtx:                lifecycleCtx,
-		lifecycleCancel:             lifecycleCancel,
+		config:                        cfg,
+		db:                            db,
+		session:                       session,
+		cleanupTasks:                  make(map[string]*CleanupTask),
+		cleanupTaskStops:              make(map[string]int),
+		inactiveStartupRestores:       make(map[string]*inactiveStartupRestoreState),
+		messageCreateRecoveries:       make(map[string]*messageCreateRecoveryState),
+		persistentDataRecoveries:      make(map[string]*persistentDataRecoveryState),
+		timerQueueRecoveries:          make(map[string]*timerQueueRecoveryState),
+		timerQueueRecoveryLaunchQueue: make(chan timerQueueRecoveryLaunchRequest, timerQueueRecoveryMaxQueuedLaunches),
+		timezone:                      tz,
+		lifecycleCtx:                  lifecycleCtx,
+		lifecycleCancel:               lifecycleCancel,
 	}
 
 	session.AddHandler(bot.onReady)
@@ -613,6 +621,10 @@ func (b *Bot) onMessageCreate(s *discordgo.Session, m *discordgo.MessageCreate) 
 			return
 		}
 		guildID = channel.GuildID
+		if guildID == "" {
+			logger.Warn("Skipping message activity handling for channel %s because guild ID is unavailable", m.ChannelID)
+			return
+		}
 	}
 	isBotAuthor := m.Author != nil && m.Author.Bot
 
@@ -1241,6 +1253,10 @@ func (b *Bot) enqueueTimerExpiryForFollowup(i *discordgo.InteractionCreate, para
 			return
 		}
 		guildID = channel.GuildID
+		if guildID == "" {
+			logger.Warn("Skipping timer expiry enqueue for followup %s in channel %s because guild ID is unavailable", message.ID, channelID)
+			return
+		}
 	}
 
 	config, err := b.getChannelConfig(guildID, channelID)
@@ -1644,25 +1660,46 @@ func (b *Bot) launchTimerStartupRestore(guildID, channelID string, firstSweepDel
 	b.launchTimerQueueRecovery(taskKey, guildID, channelID)
 }
 
-func (b *Bot) timerQueueRecoveryLaunchLimiter() chan struct{} {
-	if b.timerQueueRecoveryLaunchSem == nil {
-		b.timerQueueRecoveryLaunchSem = make(chan struct{}, timerQueueRecoveryMaxConcurrentLaunches)
-	}
-
-	return b.timerQueueRecoveryLaunchSem
+func (b *Bot) startTimerQueueRecoveryLaunchWorkers() {
+	b.timerQueueRecoveryLaunchOnce.Do(func() {
+		for i := 0; i < timerQueueRecoveryMaxConcurrentLaunches; i++ {
+			go b.runTimerQueueRecoveryLaunchWorker()
+		}
+	})
 }
 
 func (b *Bot) launchTimerQueueRecovery(taskKey, guildID, channelID string) {
-	go func() {
-		limiter := b.timerQueueRecoveryLaunchLimiter()
-		limiter <- struct{}{}
-		defer func() {
-			<-limiter
-			b.completeTimerQueueRecovery(taskKey, guildID, channelID)
-		}()
+	b.startTimerQueueRecoveryLaunchWorkers()
 
-		b.runTimerQueueRecovery(b.backgroundContext(), guildID, channelID)
-	}()
+	request := timerQueueRecoveryLaunchRequest{
+		taskKey:   taskKey,
+		guildID:   guildID,
+		channelID: channelID,
+	}
+
+	select {
+	case <-b.backgroundContext().Done():
+		b.completeTimerQueueRecovery(taskKey, guildID, channelID)
+	case b.timerQueueRecoveryLaunchQueue <- request:
+	}
+}
+
+func (b *Bot) runTimerQueueRecoveryLaunchWorker() {
+	ctx := b.backgroundContext()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case request := <-b.timerQueueRecoveryLaunchQueue:
+			for {
+				b.runTimerQueueRecovery(ctx, request.guildID, request.channelID)
+				if !b.finishTimerQueueRecovery(request.taskKey) {
+					break
+				}
+			}
+		}
+	}
 }
 
 func (b *Bot) tryBeginTimerQueueRecovery(taskKey string) bool {
@@ -1718,6 +1755,10 @@ func (b *Bot) runTimerQueueRecovery(ctx context.Context, guildID, channelID stri
 	failures := 0
 
 	for {
+		if ctx.Err() != nil {
+			return
+		}
+
 		config, err := b.getChannelConfig(guildID, channelID)
 		if err != nil {
 			delay := computeTimerRetryDelay(failures)
@@ -1754,6 +1795,9 @@ func (b *Bot) runTimerQueueRecovery(ctx context.Context, guildID, channelID stri
 		}
 		if normalizedMode != CleanupModeTimer {
 			logger.Debug("Stopping timer expiry queue recovery for channel %s because mode is %s", channelID, normalizedMode)
+			return
+		}
+		if ctx.Err() != nil {
 			return
 		}
 
