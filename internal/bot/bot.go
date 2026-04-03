@@ -31,28 +31,30 @@ const (
 
 // Bot represents a Discord bot instance that manages channel message cleanup tasks.
 type Bot struct {
-	config                        *config.Config
-	db                            *database.Database
-	session                       *discordgo.Session
-	cleanupTasks                  map[string]*CleanupTask
-	cleanupTaskStops              map[string]int
-	cleanupTasksMux               sync.RWMutex
-	inactiveStartupRestores       map[string]*inactiveStartupRestoreState
-	inactiveStartupRestoresMux    sync.Mutex
-	messageCreateRecoveries       map[string]*messageCreateRecoveryState
-	messageCreateRecoveriesMux    sync.Mutex
-	persistentDataRecoveries      map[string]*persistentDataRecoveryState
-	persistentDataRecoveriesMux   sync.Mutex
-	timerQueueRecoveries          map[string]*timerQueueRecoveryState
-	timerQueueRecoveriesMux       sync.Mutex
-	timerQueueRecoveryLaunchQueue chan timerQueueRecoveryLaunchRequest
-	timerQueueRecoveryLaunchOnce  sync.Once
-	expiryWorkerMux               sync.Mutex
-	expiryWorkerStarted           bool
-	expiryWorkerID                string
-	timezone                      *time.Location
-	lifecycleCtx                  context.Context
-	lifecycleCancel               context.CancelFunc
+	config                         *config.Config
+	db                             *database.Database
+	session                        *discordgo.Session
+	cleanupTasks                   map[string]*CleanupTask
+	cleanupTaskStops               map[string]int
+	cleanupTasksMux                sync.RWMutex
+	inactiveStartupRestores        map[string]*inactiveStartupRestoreState
+	inactiveStartupRestoresMux     sync.Mutex
+	messageCreateRecoveries        map[string]*messageCreateRecoveryState
+	messageCreateRecoveriesMux     sync.Mutex
+	persistentDataRecoveries       map[string]*persistentDataRecoveryState
+	persistentDataRecoveriesMux    sync.Mutex
+	timerQueueRecoveries           map[string]*timerQueueRecoveryState
+	timerQueueRecoveriesMux        sync.Mutex
+	timerQueueRecoveryLaunchQueue  chan timerQueueRecoveryLaunchRequest
+	timerQueueRecoveryLaunchOnce   sync.Once
+	timerQueueRecoveryDispatchSig  chan struct{}
+	timerQueueRecoveryDispatchOnce sync.Once
+	expiryWorkerMux                sync.Mutex
+	expiryWorkerStarted            bool
+	expiryWorkerID                 string
+	timezone                       *time.Location
+	lifecycleCtx                   context.Context
+	lifecycleCancel                context.CancelFunc
 
 	getAllEnabledChannelsFn                                  func() ([]*models.Channel, error)
 	getChannelConfigFn                                       func(guildID, channelID string) (*models.Channel, error)
@@ -142,7 +144,9 @@ type messageCreateRecoveryState struct {
 type persistentDataRecoveryState struct{}
 
 type timerQueueRecoveryState struct {
-	pending bool
+	pending   bool
+	scheduled bool
+	request   timerQueueRecoveryLaunchRequest
 }
 
 type timerQueueRecoveryLaunchRequest struct {
@@ -255,6 +259,7 @@ func New(cfg *config.Config, db *database.Database) (*Bot, error) {
 		persistentDataRecoveries:      make(map[string]*persistentDataRecoveryState),
 		timerQueueRecoveries:          make(map[string]*timerQueueRecoveryState),
 		timerQueueRecoveryLaunchQueue: make(chan timerQueueRecoveryLaunchRequest, timerQueueRecoveryMaxQueuedLaunches),
+		timerQueueRecoveryDispatchSig: make(chan struct{}, 1),
 		timezone:                      tz,
 		lifecycleCtx:                  lifecycleCtx,
 		lifecycleCancel:               lifecycleCancel,
@@ -299,6 +304,10 @@ func (b *Bot) Stop() {
 	}
 	b.cleanupTasks = make(map[string]*CleanupTask)
 	b.cleanupTasksMux.Unlock()
+
+	b.timerQueueRecoveriesMux.Lock()
+	b.timerQueueRecoveries = make(map[string]*timerQueueRecoveryState)
+	b.timerQueueRecoveriesMux.Unlock()
 
 	// Cancel all tasks outside the lock
 	for _, task := range tasks {
@@ -1646,7 +1655,7 @@ func (b *Bot) launchTimerStartupRestore(guildID, channelID string, firstSweepDel
 	_ = firstSweepDelay
 
 	taskKey := fmt.Sprintf("%s:%s", guildID, channelID)
-	if !b.tryBeginTimerQueueRecovery(taskKey) {
+	if !b.tryBeginTimerQueueRecovery(taskKey, guildID, channelID) {
 		logger.Debug("Coalescing timer expiry queue recovery launch for channel %s", channelID)
 		return
 	}
@@ -1668,8 +1677,15 @@ func (b *Bot) startTimerQueueRecoveryLaunchWorkers() {
 	})
 }
 
+func (b *Bot) startTimerQueueRecoveryDispatchWorker() {
+	b.timerQueueRecoveryDispatchOnce.Do(func() {
+		go b.runTimerQueueRecoveryDispatchWorker()
+	})
+}
+
 func (b *Bot) launchTimerQueueRecovery(taskKey, guildID, channelID string) {
 	b.startTimerQueueRecoveryLaunchWorkers()
+	b.startTimerQueueRecoveryDispatchWorker()
 
 	request := timerQueueRecoveryLaunchRequest{
 		taskKey:   taskKey,
@@ -1677,11 +1693,16 @@ func (b *Bot) launchTimerQueueRecovery(taskKey, guildID, channelID string) {
 		channelID: channelID,
 	}
 
-	select {
-	case <-b.backgroundContext().Done():
+	scheduled, canceled := b.tryScheduleTimerQueueRecovery(b.backgroundContext(), request)
+	if canceled {
 		b.completeTimerQueueRecovery(taskKey, guildID, channelID)
-	case b.timerQueueRecoveryLaunchQueue <- request:
+		return
 	}
+	if scheduled {
+		return
+	}
+
+	b.signalTimerQueueRecoveryDispatch()
 }
 
 func (b *Bot) runTimerQueueRecoveryLaunchWorker() {
@@ -1692,6 +1713,7 @@ func (b *Bot) runTimerQueueRecoveryLaunchWorker() {
 		case <-ctx.Done():
 			return
 		case request := <-b.timerQueueRecoveryLaunchQueue:
+			b.signalTimerQueueRecoveryDispatch()
 			for {
 				b.runTimerQueueRecovery(ctx, request.guildID, request.channelID)
 				if !b.finishTimerQueueRecovery(request.taskKey) {
@@ -1702,7 +1724,7 @@ func (b *Bot) runTimerQueueRecoveryLaunchWorker() {
 	}
 }
 
-func (b *Bot) tryBeginTimerQueueRecovery(taskKey string) bool {
+func (b *Bot) tryBeginTimerQueueRecovery(taskKey, guildID, channelID string) bool {
 	b.timerQueueRecoveriesMux.Lock()
 	defer b.timerQueueRecoveriesMux.Unlock()
 
@@ -1714,8 +1736,110 @@ func (b *Bot) tryBeginTimerQueueRecovery(taskKey string) bool {
 		return false
 	}
 
-	b.timerQueueRecoveries[taskKey] = &timerQueueRecoveryState{}
+	b.timerQueueRecoveries[taskKey] = &timerQueueRecoveryState{
+		request: timerQueueRecoveryLaunchRequest{
+			taskKey:   taskKey,
+			guildID:   guildID,
+			channelID: channelID,
+		},
+	}
 	return true
+}
+
+func (b *Bot) tryScheduleTimerQueueRecovery(ctx context.Context, request timerQueueRecoveryLaunchRequest) (scheduled bool, canceled bool) {
+	if !b.reserveTimerQueueRecoverySchedule(request) {
+		return true, false
+	}
+
+	select {
+	case <-ctx.Done():
+		b.releaseTimerQueueRecoverySchedule(request.taskKey)
+		return false, true
+	case b.timerQueueRecoveryLaunchQueue <- request:
+		return true, false
+	default:
+		b.releaseTimerQueueRecoverySchedule(request.taskKey)
+		return false, false
+	}
+}
+
+func (b *Bot) reserveTimerQueueRecoverySchedule(request timerQueueRecoveryLaunchRequest) bool {
+	b.timerQueueRecoveriesMux.Lock()
+	defer b.timerQueueRecoveriesMux.Unlock()
+
+	state, exists := b.timerQueueRecoveries[request.taskKey]
+	if !exists || state == nil || state.scheduled {
+		return false
+	}
+
+	state.request = request
+	state.scheduled = true
+	return true
+}
+
+func (b *Bot) releaseTimerQueueRecoverySchedule(taskKey string) {
+	b.timerQueueRecoveriesMux.Lock()
+	defer b.timerQueueRecoveriesMux.Unlock()
+
+	state, exists := b.timerQueueRecoveries[taskKey]
+	if !exists || state == nil {
+		return
+	}
+
+	state.scheduled = false
+}
+
+func (b *Bot) signalTimerQueueRecoveryDispatch() {
+	if b.timerQueueRecoveryDispatchSig == nil {
+		return
+	}
+
+	select {
+	case b.timerQueueRecoveryDispatchSig <- struct{}{}:
+	default:
+	}
+}
+
+func (b *Bot) runTimerQueueRecoveryDispatchWorker() {
+	ctx := b.backgroundContext()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-b.timerQueueRecoveryDispatchSig:
+			for {
+				request, ok := b.nextUnscheduledTimerQueueRecovery()
+				if !ok {
+					break
+				}
+
+				scheduled, canceled := b.tryScheduleTimerQueueRecovery(ctx, request)
+				if canceled {
+					b.completeTimerQueueRecovery(request.taskKey, request.guildID, request.channelID)
+					continue
+				}
+				if !scheduled {
+					break
+				}
+			}
+		}
+	}
+}
+
+func (b *Bot) nextUnscheduledTimerQueueRecovery() (timerQueueRecoveryLaunchRequest, bool) {
+	b.timerQueueRecoveriesMux.Lock()
+	defer b.timerQueueRecoveriesMux.Unlock()
+
+	for _, state := range b.timerQueueRecoveries {
+		if state == nil || state.scheduled || state.request.taskKey == "" {
+			continue
+		}
+
+		return state.request, true
+	}
+
+	return timerQueueRecoveryLaunchRequest{}, false
 }
 
 func (b *Bot) completeTimerQueueRecovery(taskKey, guildID, channelID string) {

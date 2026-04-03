@@ -5208,6 +5208,276 @@ func TestLaunchTimerStartupRestoreRerunsPendingRecoveryWhenQueueIsSaturated(t *t
 	t.Fatalf("expected timer queue recoveries to drain after saturated reruns, %d remaining", remaining)
 }
 
+func TestLaunchTimerStartupRestoreReturnsPromptlyWhenRecoveryQueueIsFull(t *testing.T) {
+	primaryChannels := []string{"channel-a", "channel-b", "channel-c", "channel-d"}
+	started := make(chan string, len(primaryChannels))
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	releaseWorkers := func() {
+		releaseOnce.Do(func() {
+			close(release)
+		})
+	}
+	t.Cleanup(releaseWorkers)
+
+	b := newTestBot()
+	var countsMux sync.Mutex
+	counts := make(map[string]int)
+	b.getChannelConfigFn = func(guildID, channelID string) (*models.Channel, error) {
+		return &models.Channel{
+			GuildID:          guildID,
+			ChannelID:        channelID,
+			Enabled:          true,
+			Option:           CleanupModeTimer,
+			Interval:         600,
+			ConfigGeneration: 5,
+		}, nil
+	}
+	b.fetchChannelMessagesPageFn = func(channelID, beforeID string) ([]*discordgo.Message, error) {
+		countsMux.Lock()
+		counts[channelID]++
+		call := counts[channelID]
+		countsMux.Unlock()
+
+		for _, primary := range primaryChannels {
+			if channelID == primary && call == 1 {
+				started <- channelID
+				<-release
+				break
+			}
+		}
+
+		return nil, nil
+	}
+
+	for _, channelID := range primaryChannels {
+		b.launchTimerStartupRestore("guild-1", channelID, 0)
+	}
+
+	for i := 0; i < len(primaryChannels); i++ {
+		select {
+		case <-started:
+		case <-time.After(time.Second):
+			t.Fatal("expected primary timer recoveries to start promptly")
+		}
+	}
+
+	for i := 0; i < timerQueueRecoveryMaxQueuedLaunches; i++ {
+		b.launchTimerStartupRestore("guild-1", fmt.Sprintf("queued-%03d", i), 0)
+	}
+
+	overflowDone := make(chan struct{})
+	go func() {
+		b.launchTimerStartupRestore("guild-1", "overflow", 0)
+		close(overflowDone)
+	}()
+
+	select {
+	case <-overflowDone:
+	case <-time.After(100 * time.Millisecond):
+		t.Fatal("expected overflow timer recovery launch not to block when recovery queue is full")
+	}
+
+	releaseWorkers()
+
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		countsMux.Lock()
+		overflowRuns := counts["overflow"]
+		countsMux.Unlock()
+		if overflowRuns > 0 {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	countsMux.Lock()
+	overflowRuns := counts["overflow"]
+	countsMux.Unlock()
+	t.Fatalf("expected overflow timer recovery to run after queue saturation cleared, got %d runs", overflowRuns)
+}
+
+func TestLaunchTimerStartupRestoreRerunsPendingOverflowRecoveryAfterQueueSaturation(t *testing.T) {
+	primaryChannels := []string{"channel-a", "channel-b", "channel-c", "channel-d"}
+	started := make(chan string, len(primaryChannels))
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	releaseWorkers := func() {
+		releaseOnce.Do(func() {
+			close(release)
+		})
+	}
+	t.Cleanup(releaseWorkers)
+
+	b := newTestBot()
+	var countsMux sync.Mutex
+	counts := make(map[string]int)
+	b.getChannelConfigFn = func(guildID, channelID string) (*models.Channel, error) {
+		return &models.Channel{
+			GuildID:          guildID,
+			ChannelID:        channelID,
+			Enabled:          true,
+			Option:           CleanupModeTimer,
+			Interval:         600,
+			ConfigGeneration: 5,
+		}, nil
+	}
+	b.fetchChannelMessagesPageFn = func(channelID, beforeID string) ([]*discordgo.Message, error) {
+		countsMux.Lock()
+		counts[channelID]++
+		call := counts[channelID]
+		countsMux.Unlock()
+
+		for _, primary := range primaryChannels {
+			if channelID == primary && call == 1 {
+				started <- channelID
+				<-release
+				break
+			}
+		}
+
+		return nil, nil
+	}
+
+	for _, channelID := range primaryChannels {
+		b.launchTimerStartupRestore("guild-1", channelID, 0)
+	}
+
+	for i := 0; i < len(primaryChannels); i++ {
+		select {
+		case <-started:
+		case <-time.After(time.Second):
+			t.Fatal("expected primary timer recoveries to start promptly")
+		}
+	}
+
+	for i := 0; i < timerQueueRecoveryMaxQueuedLaunches; i++ {
+		b.launchTimerStartupRestore("guild-1", fmt.Sprintf("queued-%03d", i), 0)
+	}
+
+	b.launchTimerStartupRestore("guild-1", "overflow", 0)
+	b.launchTimerStartupRestore("guild-1", "overflow", 0)
+
+	releaseWorkers()
+
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		countsMux.Lock()
+		overflowRuns := counts["overflow"]
+		countsMux.Unlock()
+		if overflowRuns >= 2 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	countsMux.Lock()
+	overflowRuns := counts["overflow"]
+	countsMux.Unlock()
+	if overflowRuns != 2 {
+		t.Fatalf("expected exactly two overflow recovery runs after pending rerun, got %d", overflowRuns)
+	}
+
+	deadline = time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		b.timerQueueRecoveriesMux.Lock()
+		_, exists := b.timerQueueRecoveries["guild-1:overflow"]
+		b.timerQueueRecoveriesMux.Unlock()
+		if !exists {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	b.timerQueueRecoveriesMux.Lock()
+	_, exists := b.timerQueueRecoveries["guild-1:overflow"]
+	b.timerQueueRecoveriesMux.Unlock()
+	if exists {
+		t.Fatal("expected overflow recovery state to clear after pending rerun finishes")
+	}
+}
+
+func TestStopClearsOverflowTimerQueueRecoveryState(t *testing.T) {
+	primaryChannels := []string{"channel-a", "channel-b", "channel-c", "channel-d"}
+	started := make(chan string, len(primaryChannels))
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	releaseWorkers := func() {
+		releaseOnce.Do(func() {
+			close(release)
+		})
+	}
+	t.Cleanup(releaseWorkers)
+
+	b := newTestBot()
+	b.getChannelConfigFn = func(guildID, channelID string) (*models.Channel, error) {
+		return &models.Channel{
+			GuildID:          guildID,
+			ChannelID:        channelID,
+			Enabled:          true,
+			Option:           CleanupModeTimer,
+			Interval:         600,
+			ConfigGeneration: 5,
+		}, nil
+	}
+	b.fetchChannelMessagesPageFn = func(channelID, beforeID string) ([]*discordgo.Message, error) {
+		for _, primary := range primaryChannels {
+			if channelID == primary {
+				started <- channelID
+				<-release
+				break
+			}
+		}
+
+		return nil, nil
+	}
+
+	for _, channelID := range primaryChannels {
+		b.launchTimerStartupRestore("guild-1", channelID, 0)
+	}
+
+	for i := 0; i < len(primaryChannels); i++ {
+		select {
+		case <-started:
+		case <-time.After(time.Second):
+			t.Fatal("expected primary timer recoveries to start promptly")
+		}
+	}
+
+	for i := 0; i < timerQueueRecoveryMaxQueuedLaunches; i++ {
+		b.launchTimerStartupRestore("guild-1", fmt.Sprintf("queued-%03d", i), 0)
+	}
+	b.launchTimerStartupRestore("guild-1", "overflow", 0)
+
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		b.timerQueueRecoveriesMux.Lock()
+		_, exists := b.timerQueueRecoveries["guild-1:overflow"]
+		b.timerQueueRecoveriesMux.Unlock()
+		if exists {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	b.timerQueueRecoveriesMux.Lock()
+	_, exists := b.timerQueueRecoveries["guild-1:overflow"]
+	b.timerQueueRecoveriesMux.Unlock()
+	if !exists {
+		t.Fatal("expected overflow timer recovery state to be registered before stop")
+	}
+
+	b.Stop()
+	releaseWorkers()
+
+	b.timerQueueRecoveriesMux.Lock()
+	remaining := len(b.timerQueueRecoveries)
+	b.timerQueueRecoveriesMux.Unlock()
+	if remaining != 0 {
+		t.Fatalf("expected stop to clear timer queue recovery state, got %d entries", remaining)
+	}
+}
+
 func TestRunTimerQueueRecoveryRetiresTerminalBackfillFailure(t *testing.T) {
 	b := newTestBot()
 	retireCalls := 0
@@ -6747,6 +7017,7 @@ func newTestBot() *Bot {
 		messageCreateRecoveries:       make(map[string]*messageCreateRecoveryState),
 		timerQueueRecoveries:          make(map[string]*timerQueueRecoveryState),
 		timerQueueRecoveryLaunchQueue: make(chan timerQueueRecoveryLaunchRequest, timerQueueRecoveryMaxQueuedLaunches),
+		timerQueueRecoveryDispatchSig: make(chan struct{}, 1),
 		lifecycleCtx:                  ctx,
 		lifecycleCancel:               cancel,
 		fetchChannelMessagesPageFn: func(string, string) ([]*discordgo.Message, error) {
