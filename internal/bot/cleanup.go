@@ -977,6 +977,14 @@ func (b *Bot) retirePersistedTimerCleanupConfig(guildID, channelID string, expec
 
 func (b *Bot) retirePersistedTimerCleanupConfigWithGeneration(guildID, channelID string, expectedInterval int, expectedGeneration int64) (bool, error) {
 	expectedGeneration = normalizeTimerGeneration(expectedGeneration)
+	if b.removeTimerConfigIfMatchesAndInvalidateMessageExpiriesFn != nil || b.db != nil {
+		retired, err := b.removeTimerConfigIfMatchesAndInvalidateMessageExpiries(guildID, channelID, expectedInterval, expectedGeneration)
+		if err != nil {
+			return false, fmt.Errorf("failed to retire timer cleanup config: %w", err)
+		}
+
+		return retired, nil
+	}
 
 	var (
 		retired bool
