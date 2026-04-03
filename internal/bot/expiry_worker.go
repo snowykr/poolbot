@@ -246,6 +246,9 @@ func (b *Bot) deleteReadyClaimedMessageExpiryBatch(ctx context.Context, batch []
 		return nil
 	}
 
+	// Re-authorize immediately before the Discord delete so we refresh the deleting
+	// lease and drop any rows that lost ownership between the initial claim check
+	// and the external side effect.
 	authorized, err = b.authorizeClaimedMessageExpiriesForDelete(ctx, authorized)
 	if err != nil {
 		return err
