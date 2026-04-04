@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/bwmarrin/discordgo"
+	"poolbot/internal/database"
 	"poolbot/internal/models"
 )
 
@@ -699,6 +700,48 @@ func TestHandleTTSBotRoleTriggersReconcileAfterSave(t *testing.T) {
 	}
 }
 
+func TestHandleTTSBotRoleShowsDistinctRoleValidationError(t *testing.T) {
+	b := newTestBot()
+	session := newSessionWithUser("app-1")
+	selectedRoleID := "role-bot"
+	deferredCalls := 0
+	var title, description string
+	b.interactionRespondFn = func(_ *discordgo.Session, _ *discordgo.InteractionCreate, response *discordgo.InteractionResponse) error {
+		deferredCalls++
+		if response.Type != discordgo.InteractionResponseDeferredChannelMessageWithSource {
+			t.Fatalf("expected deferred response, got %v", response.Type)
+		}
+		return nil
+	}
+	b.upsertTTSBotRoleIDFn = func(guildID, roleID string) error {
+		if guildID != "guild-1" || roleID != selectedRoleID {
+			t.Fatalf("unexpected field upsert args: %s/%s", guildID, roleID)
+		}
+		return database.ErrTTSAccessRoleIDsMustDiffer
+	}
+	b.scheduleGuildTTSAccessReconcileFn = func(string) {
+		t.Fatal("distinct-role validation failure should not trigger reconcile")
+	}
+	b.followUpWithEmbedFn = func(_ *discordgo.Session, _ *discordgo.InteractionCreate, gotTitle, gotDescription string, _ int) {
+		title = gotTitle
+		description = gotDescription
+	}
+
+	b.handleTTSBotRole(session, newInteraction("풀봇", nil), []*discordgo.ApplicationCommandInteractionDataOption{
+		newRoleOption("역할", selectedRoleID),
+	})
+
+	if deferredCalls != 1 {
+		t.Fatalf("expected 1 deferred response, got %d", deferredCalls)
+	}
+	if title != "❌ 오류" {
+		t.Fatalf("expected error title, got %q", title)
+	}
+	if !strings.Contains(description, "같은 역할") {
+		t.Fatalf("expected distinct-role validation message, got %q", description)
+	}
+}
+
 func TestHandleTTSBotRoleUsesInteractionGuildIDWithoutChannelLookup(t *testing.T) {
 	b := newTestBot()
 	session := newSessionWithUser("app-1")
@@ -1024,6 +1067,55 @@ func TestHandleTTSChatRoleTriggersReconcileAfterSave(t *testing.T) {
 	}
 	if !strings.Contains(description, "**설정 상태**: 완료") {
 		t.Fatalf("expected complete-config message, got %q", description)
+	}
+}
+
+func TestHandleTTSChatRoleShowsDistinctRoleValidationError(t *testing.T) {
+	b := newTestBot()
+	selectedRoleID := "role-chat"
+	session := &discordgo.Session{State: discordgo.NewState()}
+	session.State.User = &discordgo.User{ID: "bot-user", Username: "poolbot"}
+	if err := session.State.GuildAdd(&discordgo.Guild{ID: "guild-1", Roles: []*discordgo.Role{{ID: "role-bot-high", Position: 10, Permissions: discordgo.PermissionManageRoles}, {ID: selectedRoleID, Position: 9}}}); err != nil {
+		t.Fatalf("failed to seed guild role state: %v", err)
+	}
+	if err := session.State.MemberAdd(&discordgo.Member{GuildID: "guild-1", User: &discordgo.User{ID: "bot-user"}, Roles: []string{"role-bot-high"}}); err != nil {
+		t.Fatalf("failed to seed bot member state: %v", err)
+	}
+	deferredCalls := 0
+	var title, description string
+	b.interactionRespondFn = func(_ *discordgo.Session, _ *discordgo.InteractionCreate, response *discordgo.InteractionResponse) error {
+		deferredCalls++
+		if response.Type != discordgo.InteractionResponseDeferredChannelMessageWithSource {
+			t.Fatalf("expected deferred response, got %v", response.Type)
+		}
+		return nil
+	}
+	b.upsertTTSChatRoleIDFn = func(guildID, roleID string) error {
+		if guildID != "guild-1" || roleID != selectedRoleID {
+			t.Fatalf("unexpected field upsert args: %s/%s", guildID, roleID)
+		}
+		return database.ErrTTSAccessRoleIDsMustDiffer
+	}
+	b.scheduleGuildTTSAccessReconcileFn = func(string) {
+		t.Fatal("distinct-role validation failure should not trigger reconcile")
+	}
+	b.followUpWithEmbedFn = func(_ *discordgo.Session, _ *discordgo.InteractionCreate, gotTitle, gotDescription string, _ int) {
+		title = gotTitle
+		description = gotDescription
+	}
+
+	b.handleTTSChatRole(session, newInteraction("풀봇", nil), []*discordgo.ApplicationCommandInteractionDataOption{
+		newRoleOption("역할", selectedRoleID),
+	})
+
+	if deferredCalls != 1 {
+		t.Fatalf("expected 1 deferred response, got %d", deferredCalls)
+	}
+	if title != "❌ 오류" {
+		t.Fatalf("expected error title, got %q", title)
+	}
+	if !strings.Contains(description, "같은 역할") {
+		t.Fatalf("expected distinct-role validation message, got %q", description)
 	}
 }
 

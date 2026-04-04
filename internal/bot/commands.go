@@ -1,12 +1,14 @@
 package bot
 
 import (
+	"errors"
 	"fmt"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/bwmarrin/discordgo"
+	"poolbot/internal/database"
 	"poolbot/internal/logger"
 	"poolbot/internal/models"
 )
@@ -1131,6 +1133,10 @@ func (b *Bot) handleTTSBotRole(s *discordgo.Session, i *discordgo.InteractionCre
 
 	selectedRoleID := roleID
 	if err := b.upsertTTSBotRoleID(guildID, selectedRoleID); err != nil {
+		if errors.Is(err, database.ErrTTSAccessRoleIDsMustDiffer) {
+			b.followUpWithEmbed(s, i, "❌ 오류", "봇 역할과 채팅 역할은 같은 역할로 설정할 수 없습니다.", 0xED4245)
+			return
+		}
 		logger.Error("Failed to save TTS bot role config for guild %s: %v", guildID, err)
 		b.followUpWithEmbed(s, i, "❌ 오류", "TTS 봇 역할 설정을 저장하지 못했습니다.", 0xED4245)
 		return
@@ -1207,6 +1213,10 @@ func (b *Bot) handleTTSChatRole(s *discordgo.Session, i *discordgo.InteractionCr
 
 	selectedRoleID := selectedRole.ID
 	if err := b.upsertTTSChatRoleID(guildID, selectedRoleID); err != nil {
+		if errors.Is(err, database.ErrTTSAccessRoleIDsMustDiffer) {
+			b.followUpWithEmbed(s, i, "❌ 오류", "봇 역할과 채팅 역할은 같은 역할로 설정할 수 없습니다.", 0xED4245)
+			return
+		}
 		logger.Error("Failed to save TTS chat role config for guild %s: %v", guildID, err)
 		b.followUpWithEmbed(s, i, "❌ 오류", "TTS 채팅 역할 설정을 저장하지 못했습니다.", 0xED4245)
 		return

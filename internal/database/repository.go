@@ -4,6 +4,7 @@ import (
 	"crypto/rand"
 	"database/sql"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -16,6 +17,25 @@ const (
 	messageExpiryLeaseDuration       = 2 * time.Minute
 	messageExpiryDeleteLeaseDuration = 10 * time.Minute
 )
+
+// ErrTTSAccessRoleIDsMustDiffer reports that the qualifying bot role and managed chat role resolve to the same role ID.
+var ErrTTSAccessRoleIDsMustDiffer = errors.New("TTS bot role ID and chat role ID must differ")
+
+func validateDistinctTTSAccessRoleIDs(botRoleID, chatRoleID *string) error {
+	botRole := ""
+	if botRoleID != nil {
+		botRole = strings.TrimSpace(*botRoleID)
+	}
+	chatRole := ""
+	if chatRoleID != nil {
+		chatRole = strings.TrimSpace(*chatRoleID)
+	}
+	if botRole != "" && chatRole != "" && botRole == chatRole {
+		return ErrTTSAccessRoleIDsMustDiffer
+	}
+
+	return nil
+}
 
 // GetChannelConfig returns the stored cleanup configuration for a channel.
 func (d *Database) GetChannelConfig(guildID, channelID string) (*models.Channel, error) {
@@ -511,6 +531,9 @@ func (d *Database) ReplaceTTSChannelConfig(config *models.TTSChannelConfig) erro
 	if config == nil {
 		return fmt.Errorf("TTS channel config is nil")
 	}
+	if err := validateDistinctTTSAccessRoleIDs(config.BotRoleID, config.ChatRoleID); err != nil {
+		return err
+	}
 
 	query := `
 		INSERT INTO tts_channels (guild_id, channel_id, bot_role_id, chat_role_id, enabled)
@@ -558,6 +581,17 @@ func (d *Database) UpsertTTSChannelID(guildID, channelID string) error {
 
 // UpsertTTSBotRoleID updates only the qualifying bot role for one guild.
 func (d *Database) UpsertTTSBotRoleID(guildID, roleID string) error {
+	config, err := d.GetTTSChannelConfig(guildID)
+	if err != nil {
+		return fmt.Errorf("failed to validate TTS bot role ID: %w", err)
+	}
+	selectedRoleID := strings.TrimSpace(roleID)
+	if config != nil {
+		if err := validateDistinctTTSAccessRoleIDs(&selectedRoleID, config.ChatRoleID); err != nil {
+			return err
+		}
+	}
+
 	query := `
 		INSERT INTO tts_channels (guild_id, bot_role_id, enabled)
 		VALUES ($1, $2, TRUE)
@@ -577,6 +611,17 @@ func (d *Database) UpsertTTSBotRoleID(guildID, roleID string) error {
 
 // UpsertTTSChatRoleID updates only the managed chat role for one guild.
 func (d *Database) UpsertTTSChatRoleID(guildID, roleID string) error {
+	config, err := d.GetTTSChannelConfig(guildID)
+	if err != nil {
+		return fmt.Errorf("failed to validate TTS chat role ID: %w", err)
+	}
+	selectedRoleID := strings.TrimSpace(roleID)
+	if config != nil {
+		if err := validateDistinctTTSAccessRoleIDs(config.BotRoleID, &selectedRoleID); err != nil {
+			return err
+		}
+	}
+
 	query := `
 		INSERT INTO tts_channels (guild_id, chat_role_id, enabled)
 		VALUES ($1, $2, TRUE)

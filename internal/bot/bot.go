@@ -728,7 +728,7 @@ func (b *Bot) onGuildCreate(_ *discordgo.Session, guild *discordgo.GuildCreate) 
 		return
 	}
 
-	b.scheduleGuildTTSAccessStartupReconcile(guild.ID)
+	b.scheduleGuildTTSAccessReconcile(guild.ID)
 }
 
 func normalizePersistedCleanupConfig(rawMode string, interval int) (string, error) {
@@ -964,6 +964,7 @@ func (b *Bot) reconcileGuildTTSAccessWithCleanupMode(guildID string, allowTracke
 	for userID := range desiredMembers {
 		desiredUsers[userID] = struct{}{}
 	}
+	existingChatRoleGrantByUser := make(map[string]*models.TTSRoleGrant, len(trackedGrants))
 
 	for _, grant := range trackedGrants {
 		if grant == nil {
@@ -983,6 +984,9 @@ func (b *Bot) reconcileGuildTTSAccessWithCleanupMode(guildID string, allowTracke
 		if grantState != models.TTSRoleGrantStatePending && grantState != models.TTSRoleGrantStateTracked {
 			return fmt.Errorf("tracked TTS role grant for guild %s has invalid state %q", guildID, grantState)
 		}
+		if active && grantRoleID == chatRoleID {
+			existingChatRoleGrantByUser[grantUserID] = grant
+		}
 	}
 
 	if active {
@@ -991,17 +995,8 @@ func (b *Bot) reconcileGuildTTSAccessWithCleanupMode(guildID string, allowTracke
 				return fmt.Errorf("failed to resolve cached member %s in guild %s", userID, guildID)
 			}
 
-			var existingGrant *models.TTSRoleGrant
+			existingGrant := existingChatRoleGrantByUser[userID]
 			createdPendingGrant := false
-			for _, grant := range trackedGrants {
-				if grant == nil {
-					continue
-				}
-				if strings.TrimSpace(grant.UserID) == userID && strings.TrimSpace(grant.RoleID) == chatRoleID {
-					existingGrant = grant
-					break
-				}
-			}
 
 			if memberHasRole(member, chatRoleID) {
 				if existingGrant != nil && existingGrant.State == models.TTSRoleGrantStatePending {
@@ -1021,6 +1016,7 @@ func (b *Bot) reconcileGuildTTSAccessWithCleanupMode(guildID string, allowTracke
 					continue
 				}
 				trackedGrants = append(trackedGrants, existingGrant)
+				existingChatRoleGrantByUser[userID] = existingGrant
 				createdPendingGrant = true
 			} else if existingGrant.State != models.TTSRoleGrantStatePending {
 				if err := b.upsertTTSRoleGrant(&models.TTSRoleGrant{GuildID: guildID, UserID: userID, RoleID: chatRoleID, State: models.TTSRoleGrantStatePending}); err != nil {
@@ -1036,6 +1032,7 @@ func (b *Bot) reconcileGuildTTSAccessWithCleanupMode(guildID string, allowTracke
 					if err := b.deleteTTSRoleGrant(guildID, userID, chatRoleID); err != nil {
 						return fmt.Errorf("failed to delete pending TTS role grant %s for user %s in guild %s after add failure: %w", chatRoleID, userID, guildID, err)
 					}
+					delete(existingChatRoleGrantByUser, userID)
 					for idx, grant := range trackedGrants {
 						if grant == existingGrant {
 							trackedGrants = append(trackedGrants[:idx], trackedGrants[idx+1:]...)
@@ -1054,6 +1051,7 @@ func (b *Bot) reconcileGuildTTSAccessWithCleanupMode(guildID string, allowTracke
 				if err := b.deleteTTSRoleGrant(guildID, userID, chatRoleID); err != nil {
 					return fmt.Errorf("failed to delete pending TTS role grant %s for user %s in guild %s after tracked promotion failure: %w", chatRoleID, userID, guildID, err)
 				}
+				delete(existingChatRoleGrantByUser, userID)
 				for idx, grant := range trackedGrants {
 					if grant == existingGrant {
 						trackedGrants = append(trackedGrants[:idx], trackedGrants[idx+1:]...)
@@ -1323,7 +1321,7 @@ func activeTTSAccessRoleIDs(config *models.TTSChannel) (bool, string, string) {
 	channelID := strings.TrimSpace(*config.ChannelID)
 	botRoleID := strings.TrimSpace(*config.BotRoleID)
 	chatRoleID := strings.TrimSpace(*config.ChatRoleID)
-	if channelID == "" || botRoleID == "" || chatRoleID == "" {
+	if channelID == "" || botRoleID == "" || chatRoleID == "" || botRoleID == chatRoleID {
 		return false, "", ""
 	}
 

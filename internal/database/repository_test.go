@@ -2,6 +2,7 @@ package database
 
 import (
 	"database/sql"
+	stdErrors "errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -199,6 +200,51 @@ func TestUpsertTTSConfigFieldsCreateGuildScopedRow(t *testing.T) {
 		chatRoleID: stringPtr("chat-role-1"),
 		enabled:    true,
 	})
+}
+
+func TestReplaceTTSChannelConfigRejectsMatchingBotAndChatRoles(t *testing.T) {
+	db := newTestDatabase(t)
+
+	err := db.ReplaceTTSChannelConfig(&models.TTSChannelConfig{
+		GuildID:    "guild-1",
+		ChannelID:  stringPtr("channel-1"),
+		BotRoleID:  stringPtr("role-shared"),
+		ChatRoleID: stringPtr("role-shared"),
+		Enabled:    true,
+	})
+	if !stdErrors.Is(err, ErrTTSAccessRoleIDsMustDiffer) {
+		t.Fatalf("expected ErrTTSAccessRoleIDsMustDiffer, got %v", err)
+	}
+}
+
+func TestUpsertTTSBotRoleIDRejectsMatchingExistingChatRole(t *testing.T) {
+	db := newTestDatabase(t)
+	insertPostgresTTSChannelConfig(t, db.db, &ttsChannelRow{
+		guildID:    "guild-1",
+		channelID:  stringPtr("channel-1"),
+		chatRoleID: stringPtr("role-shared"),
+		enabled:    true,
+	})
+
+	err := db.UpsertTTSBotRoleID("guild-1", "role-shared")
+	if !stdErrors.Is(err, ErrTTSAccessRoleIDsMustDiffer) {
+		t.Fatalf("expected ErrTTSAccessRoleIDsMustDiffer, got %v", err)
+	}
+}
+
+func TestUpsertTTSChatRoleIDRejectsMatchingExistingBotRole(t *testing.T) {
+	db := newTestDatabase(t)
+	insertPostgresTTSChannelConfig(t, db.db, &ttsChannelRow{
+		guildID:   "guild-1",
+		channelID: stringPtr("channel-1"),
+		botRoleID: stringPtr("role-shared"),
+		enabled:   true,
+	})
+
+	err := db.UpsertTTSChatRoleID("guild-1", "role-shared")
+	if !stdErrors.Is(err, ErrTTSAccessRoleIDsMustDiffer) {
+		t.Fatalf("expected ErrTTSAccessRoleIDsMustDiffer, got %v", err)
+	}
 }
 
 func TestGetTTSChannelConfigReturnsGuildScopedRow(t *testing.T) {

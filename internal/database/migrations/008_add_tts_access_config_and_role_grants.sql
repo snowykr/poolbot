@@ -1,20 +1,17 @@
 WITH ranked_tts_channels AS (
     SELECT id,
            ROW_NUMBER() OVER (
-               PARTITION BY guild_id
-               ORDER BY updated_at DESC, id DESC
+                PARTITION BY guild_id
+                ORDER BY updated_at DESC, id DESC
            ) AS row_number
     FROM tts_channels
-), deleted_duplicate_tts_channels AS (
-    DELETE FROM tts_channels
-    WHERE id IN (
-        SELECT id
-        FROM ranked_tts_channels
-        WHERE row_number > 1
-    )
-    RETURNING id
 )
-SELECT COUNT(*) FROM deleted_duplicate_tts_channels;
+DELETE FROM tts_channels
+WHERE id IN (
+    SELECT id
+    FROM ranked_tts_channels
+    WHERE row_number > 1
+);
 
 ALTER TABLE tts_channels
 ALTER COLUMN channel_id DROP NOT NULL;
