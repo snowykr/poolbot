@@ -221,28 +221,27 @@ func (b *Bot) handlePoolBotCommand(s *discordgo.Session, i *discordgo.Interactio
 
 		switch options[0].Options[0].Name {
 		case "채널":
-			// TTS 채널 설정은 관리자 권한 필요
-			if !b.checkUserPermissions(i) {
+			if !b.checkTTSConfigPermissions(i) {
 				b.respondWithEmbed(s, i, "❌ 권한 없음",
-					"이 명령어를 실행할 권한이 없습니다.\n\n필요한 권한: '관리자' or '봇 관리자' or '봇관리자' or '풀봇' 역할",
+					"이 명령어를 실행할 권한이 없습니다.\n\n필요한 권한: '관리자' 또는 '역할 관리'",
 					0xED4245, true)
 				return
 			}
 			b.handleTTSChannel(s, i, options[0].Options[0].Options)
 
 		case "봇역할":
-			if !b.checkUserPermissions(i) {
+			if !b.checkTTSConfigPermissions(i) {
 				b.respondWithEmbed(s, i, "❌ 권한 없음",
-					"이 명령어를 실행할 권한이 없습니다.\n\n필요한 권한: '관리자' or '봇 관리자' or '봇관리자' or '풀봇' 역할",
+					"이 명령어를 실행할 권한이 없습니다.\n\n필요한 권한: '관리자' 또는 '역할 관리'",
 					0xED4245, true)
 				return
 			}
 			b.handleTTSBotRole(s, i, options[0].Options[0].Options)
 
 		case "채팅역할":
-			if !b.checkUserPermissions(i) {
+			if !b.checkTTSConfigPermissions(i) {
 				b.respondWithEmbed(s, i, "❌ 권한 없음",
-					"이 명령어를 실행할 권한이 없습니다.\n\n필요한 권한: '관리자' or '봇 관리자' or '봇관리자' or '풀봇' 역할",
+					"이 명령어를 실행할 권한이 없습니다.\n\n필요한 권한: '관리자' 또는 '역할 관리'",
 					0xED4245, true)
 				return
 			}
@@ -786,6 +785,52 @@ func (b *Bot) checkUserPermissions(i *discordgo.InteractionCreate) bool {
 	return false
 }
 
+func (b *Bot) checkTTSConfigPermissions(i *discordgo.InteractionCreate) bool {
+	if i == nil || i.Member == nil {
+		return false
+	}
+
+	permissions := i.Member.Permissions
+	return permissions&discordgo.PermissionAdministrator != 0 || permissions&discordgo.PermissionManageRoles != 0
+}
+
+func (b *Bot) interactionMemberCanManageRole(session *discordgo.Session, i *discordgo.InteractionCreate, role *discordgo.Role) (bool, error) {
+	if i == nil || i.Member == nil {
+		return false, nil
+	}
+	if role == nil {
+		return false, fmt.Errorf("role is nil")
+	}
+
+	guildID := strings.TrimSpace(i.GuildID)
+	if guildID == "" {
+		return false, nil
+	}
+
+	if i.Member.Permissions&discordgo.PermissionAdministrator != 0 {
+		return true, nil
+	}
+	if i.Member.Permissions&discordgo.PermissionManageRoles == 0 {
+		return false, nil
+	}
+
+	highestPosition := -1
+	for _, memberRoleID := range i.Member.Roles {
+		memberRole, err := b.getRoleFromSession(session, guildID, memberRoleID)
+		if err != nil {
+			return false, fmt.Errorf("failed to resolve requesting member role %s in guild %s: %w", memberRoleID, guildID, err)
+		}
+		if memberRole != nil && memberRole.Position > highestPosition {
+			highestPosition = memberRole.Position
+		}
+	}
+	if highestPosition < 0 {
+		return false, fmt.Errorf("requesting member has no resolvable roles in guild %s", guildID)
+	}
+
+	return role.Position < highestPosition, nil
+}
+
 func (b *Bot) respondWithEmbed(s *discordgo.Session, i *discordgo.InteractionCreate, title, description string, color int, ephemeral bool) {
 	flags := discordgo.MessageFlags(0)
 	if ephemeral {
@@ -1060,8 +1105,18 @@ func (b *Bot) handleTTSChannel(s *discordgo.Session, i *discordgo.InteractionCre
 	var channelID string
 	for _, opt := range options {
 		if opt.Name == "채널" {
-			channelID = opt.ChannelValue(nil).ID
+			value, ok := opt.Value.(string)
+			if !ok {
+				b.followUpWithEmbed(s, i, "❌ 오류", "채널을 찾을 수 없습니다.", 0xED4245)
+				return
+			}
+			channelID = strings.TrimSpace(value)
+			break
 		}
+	}
+	if channelID == "" {
+		b.followUpWithEmbed(s, i, "❌ 오류", "채널을 찾을 수 없습니다.", 0xED4245)
+		return
 	}
 
 	channel, err := b.getChannel(channelID)
@@ -1228,6 +1283,16 @@ func (b *Bot) handleTTSChatRole(s *discordgo.Session, i *discordgo.InteractionCr
 	}
 	if !assignable {
 		b.followUpWithEmbed(s, i, "❌ 오류", "선택한 역할이 봇의 최고 역할보다 높거나 같아 채팅 역할로 설정할 수 없습니다.", 0xED4245)
+		return
+	}
+	requesterCanManageRole, err := b.interactionMemberCanManageRole(s, i, selectedRole)
+	if err != nil {
+		logger.Error("Failed to validate requesting member hierarchy for TTS chat role %s in guild %s: %v", selectedRole.ID, guildID, err)
+		b.followUpWithEmbed(s, i, "❌ 오류", "요청자의 역할 권한을 검증하는 중 오류가 발생했습니다.", 0xED4245)
+		return
+	}
+	if !requesterCanManageRole {
+		b.followUpWithEmbed(s, i, "❌ 오류", "선택한 역할이 요청자의 최고 역할보다 높거나 같아 채팅 역할로 설정할 수 없습니다.", 0xED4245)
 		return
 	}
 
