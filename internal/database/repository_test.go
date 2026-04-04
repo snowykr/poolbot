@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgconn"
 	"poolbot/internal/models"
 )
 
@@ -287,6 +288,22 @@ func TestErrTTSAccessRoleIDsMustDifferUsesLowercaseMessage(t *testing.T) {
 	if got := ErrTTSAccessRoleIDsMustDiffer.Error(); got != "tts bot role id and chat role id must differ" {
 		t.Fatalf("expected lowercase Go error string, got %q", got)
 	}
+}
+
+func TestMapTTSAccessRoleConstraintError(t *testing.T) {
+	t.Run("maps distinct-role check constraint", func(t *testing.T) {
+		err := mapTTSAccessRoleConstraintError(&pgconn.PgError{ConstraintName: ttsChannelsDistinctRolesConstraintName})
+		if !stdErrors.Is(err, ErrTTSAccessRoleIDsMustDiffer) {
+			t.Fatalf("expected ErrTTSAccessRoleIDsMustDiffer, got %v", err)
+		}
+	})
+
+	t.Run("ignores unrelated errors", func(t *testing.T) {
+		expected := mapTTSAccessRoleConstraintError(&pgconn.PgError{ConstraintName: "other_constraint"})
+		if expected != nil {
+			t.Fatalf("expected nil mapping for unrelated constraint, got %v", expected)
+		}
+	})
 }
 
 func TestNullableStringPtrTreatsBlankStringsAsNil(t *testing.T) {

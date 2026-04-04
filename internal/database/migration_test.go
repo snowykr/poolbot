@@ -611,6 +611,163 @@ func TestMigrateAddsTTSRoleGrantStateWithTrackedDefault(t *testing.T) {
 	assertMigrationApplied(t, db.DB(), 9)
 }
 
+func TestMigrateAddsDistinctTTSAccessRoleConstraint(t *testing.T) {
+	tc := newPostgresTestContainer(t)
+	legacyDB := tc.open(t)
+	defer func() {
+		_ = legacyDB.Close()
+	}()
+
+	applyEmbeddedMigration(t, legacyDB, "migrations/001_initial_schema.sql")
+	applyEmbeddedMigration(t, legacyDB, "migrations/002_add_tts_tables.sql")
+	applyEmbeddedMigration(t, legacyDB, "migrations/003_cleanup_mode_canonicalization.sql")
+	applyEmbeddedMigration(t, legacyDB, "migrations/004_add_channel_config_generation.sql")
+	applyEmbeddedMigration(t, legacyDB, "migrations/005_create_message_expiries.sql")
+	applyEmbeddedMigration(t, legacyDB, "migrations/006_add_message_expiries_pending_due_index.sql")
+	applyEmbeddedMigration(t, legacyDB, "migrations/007_add_message_expiries_deleting_state.sql")
+	applyEmbeddedMigration(t, legacyDB, "migrations/008_add_tts_access_config_and_role_grants.sql")
+	applyEmbeddedMigration(t, legacyDB, "migrations/009_add_tts_role_grant_state.sql")
+	createSchemaMigrationsTable(t, legacyDB)
+	markMigrationAppliedForTest(t, legacyDB, 1)
+	markMigrationAppliedForTest(t, legacyDB, 2)
+	markMigrationAppliedForTest(t, legacyDB, 3)
+	markMigrationAppliedForTest(t, legacyDB, 4)
+	markMigrationAppliedForTest(t, legacyDB, 5)
+	markMigrationAppliedForTest(t, legacyDB, 6)
+	markMigrationAppliedForTest(t, legacyDB, 7)
+	markMigrationAppliedForTest(t, legacyDB, 8)
+	markMigrationAppliedForTest(t, legacyDB, 9)
+
+	if _, err := legacyDB.Exec(`
+		INSERT INTO tts_channels (guild_id, channel_id, bot_role_id, chat_role_id, enabled)
+		VALUES ($1, $2, $3, $4, $5)
+	`, "guild-1", "tts-text", "shared-role", "shared-role", true); err != nil {
+		t.Fatalf("failed to insert pre-010 invalid TTS role row: %v", err)
+	}
+
+	db, err := New(tc.dsn)
+	if err != nil {
+		t.Fatalf("failed to open database wrapper: %v", err)
+	}
+	defer func() {
+		_ = db.Close()
+	}()
+
+	if err := db.Migrate(); err != nil {
+		t.Fatalf("Migrate returned error: %v", err)
+	}
+
+	var botRoleID sql.NullString
+	var chatRoleID sql.NullString
+	if err := db.DB().QueryRow(`
+		SELECT bot_role_id, chat_role_id
+		FROM tts_channels
+		WHERE guild_id = $1
+	`, "guild-1").Scan(&botRoleID, &chatRoleID); err != nil {
+		t.Fatalf("failed to read migrated distinct-role row: %v", err)
+	}
+	if !botRoleID.Valid || botRoleID.String != "shared-role" {
+		t.Fatalf("expected migration to preserve bot_role_id shared-role, got valid=%t value=%q", botRoleID.Valid, botRoleID.String)
+	}
+	if chatRoleID.Valid {
+		t.Fatalf("expected migration to clear conflicting chat_role_id, got %q", chatRoleID.String)
+	}
+
+	assertExactRowCount(t, db.DB(), `
+		SELECT COUNT(*)
+		FROM pg_constraint
+		WHERE conrelid = 'tts_channels'::regclass
+		  AND conname = 'tts_channels_bot_chat_role_ids_must_differ'
+	`, 1)
+
+	if _, err := db.DB().Exec(`
+		UPDATE tts_channels
+		SET chat_role_id = $2
+		WHERE guild_id = $1
+	`, "guild-1", "shared-role"); err == nil {
+		t.Fatal("expected distinct-role check constraint to reject identical bot/chat role IDs")
+	} else if !strings.Contains(err.Error(), "tts_channels_bot_chat_role_ids_must_differ") {
+		t.Fatalf("expected check constraint error to reference distinct-role constraint, got %v", err)
+	}
+
+	assertMigrationApplied(t, db.DB(), 10)
+}
+
+func TestMigrateAddsDistinctTTSAccessRoleConstraintForTrimEqualLegacyValues(t *testing.T) {
+	tc := newPostgresTestContainer(t)
+	legacyDB := tc.open(t)
+	defer func() {
+		_ = legacyDB.Close()
+	}()
+
+	applyEmbeddedMigration(t, legacyDB, "migrations/001_initial_schema.sql")
+	applyEmbeddedMigration(t, legacyDB, "migrations/002_add_tts_tables.sql")
+	applyEmbeddedMigration(t, legacyDB, "migrations/003_cleanup_mode_canonicalization.sql")
+	applyEmbeddedMigration(t, legacyDB, "migrations/004_add_channel_config_generation.sql")
+	applyEmbeddedMigration(t, legacyDB, "migrations/005_create_message_expiries.sql")
+	applyEmbeddedMigration(t, legacyDB, "migrations/006_add_message_expiries_pending_due_index.sql")
+	applyEmbeddedMigration(t, legacyDB, "migrations/007_add_message_expiries_deleting_state.sql")
+	applyEmbeddedMigration(t, legacyDB, "migrations/008_add_tts_access_config_and_role_grants.sql")
+	applyEmbeddedMigration(t, legacyDB, "migrations/009_add_tts_role_grant_state.sql")
+	createSchemaMigrationsTable(t, legacyDB)
+	markMigrationAppliedForTest(t, legacyDB, 1)
+	markMigrationAppliedForTest(t, legacyDB, 2)
+	markMigrationAppliedForTest(t, legacyDB, 3)
+	markMigrationAppliedForTest(t, legacyDB, 4)
+	markMigrationAppliedForTest(t, legacyDB, 5)
+	markMigrationAppliedForTest(t, legacyDB, 6)
+	markMigrationAppliedForTest(t, legacyDB, 7)
+	markMigrationAppliedForTest(t, legacyDB, 8)
+	markMigrationAppliedForTest(t, legacyDB, 9)
+
+	if _, err := legacyDB.Exec(`
+		INSERT INTO tts_channels (guild_id, channel_id, bot_role_id, chat_role_id, enabled)
+		VALUES ($1, $2, $3, $4, $5)
+	`, "guild-trim", "tts-text", "  shared-role  ", "shared-role", true); err != nil {
+		t.Fatalf("failed to insert pre-010 trim-equal TTS role row: %v", err)
+	}
+
+	db, err := New(tc.dsn)
+	if err != nil {
+		t.Fatalf("failed to open database wrapper: %v", err)
+	}
+	defer func() {
+		_ = db.Close()
+	}()
+
+	if err := db.Migrate(); err != nil {
+		t.Fatalf("Migrate returned error: %v", err)
+	}
+
+	var botRoleID sql.NullString
+	var chatRoleID sql.NullString
+	if err := db.DB().QueryRow(`
+		SELECT bot_role_id, chat_role_id
+		FROM tts_channels
+		WHERE guild_id = $1
+	`, "guild-trim").Scan(&botRoleID, &chatRoleID); err != nil {
+		t.Fatalf("failed to read migrated trim-equal row: %v", err)
+	}
+	if !botRoleID.Valid || botRoleID.String != "  shared-role  " {
+		t.Fatalf("expected migration to preserve original padded bot_role_id, got valid=%t value=%q", botRoleID.Valid, botRoleID.String)
+	}
+	if chatRoleID.Valid {
+		t.Fatalf("expected migration to clear trim-equal conflicting chat_role_id, got %q", chatRoleID.String)
+	}
+
+	if _, err := db.DB().Exec(`
+		UPDATE tts_channels
+		SET chat_role_id = $2
+		WHERE guild_id = $1
+	`, "guild-trim", "shared-role"); err == nil {
+		t.Fatal("expected distinct-role check constraint to reject trim-equal bot/chat role IDs")
+	} else if !strings.Contains(err.Error(), "tts_channels_bot_chat_role_ids_must_differ") {
+		t.Fatalf("expected trim-equal check constraint error to reference distinct-role constraint, got %v", err)
+	}
+
+	assertMigrationApplied(t, db.DB(), 10)
+}
+
 func assertIndexDefinitionContains(t *testing.T, indexDefs map[string]string, indexName string, want string) {
 	t.Helper()
 

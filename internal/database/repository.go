@@ -9,13 +9,15 @@ import (
 	"strings"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgconn"
 	"poolbot/internal/models"
 )
 
 const (
-	messageExpiryClaimLimit          = 100
-	messageExpiryLeaseDuration       = 2 * time.Minute
-	messageExpiryDeleteLeaseDuration = 10 * time.Minute
+	messageExpiryClaimLimit                = 100
+	messageExpiryLeaseDuration             = 2 * time.Minute
+	messageExpiryDeleteLeaseDuration       = 10 * time.Minute
+	ttsChannelsDistinctRolesConstraintName = "tts_channels_bot_chat_role_ids_must_differ"
 )
 
 // ErrTTSAccessRoleIDsMustDiffer reports that the qualifying bot role and managed chat role resolve to the same role ID.
@@ -48,6 +50,19 @@ func normalizeTrimmedOptionalString(value *string) *string {
 	}
 
 	return &trimmed
+}
+
+func mapTTSAccessRoleConstraintError(err error) error {
+	if err == nil {
+		return nil
+	}
+
+	var pgErr *pgconn.PgError
+	if errors.As(err, &pgErr) && pgErr != nil && pgErr.ConstraintName == ttsChannelsDistinctRolesConstraintName {
+		return ErrTTSAccessRoleIDsMustDiffer
+	}
+
+	return nil
 }
 
 // GetChannelConfig returns the stored cleanup configuration for a channel.
@@ -570,6 +585,9 @@ func (d *Database) ReplaceTTSChannelConfig(config *models.TTSChannelConfig) erro
 		normalizedChatRoleID,
 		config.Enabled,
 	); err != nil {
+		if mappedErr := mapTTSAccessRoleConstraintError(err); mappedErr != nil {
+			return mappedErr
+		}
 		return fmt.Errorf("failed to replace TTS channel config: %w", err)
 	}
 
@@ -621,6 +639,9 @@ func (d *Database) UpsertTTSBotRoleID(guildID, roleID string) error {
 	`
 
 	if _, err := d.db.Exec(query, guildID, selectedRoleID); err != nil {
+		if mappedErr := mapTTSAccessRoleConstraintError(err); mappedErr != nil {
+			return mappedErr
+		}
 		return fmt.Errorf("failed to upsert TTS bot role ID: %w", err)
 	}
 
@@ -651,6 +672,9 @@ func (d *Database) UpsertTTSChatRoleID(guildID, roleID string) error {
 	`
 
 	if _, err := d.db.Exec(query, guildID, selectedRoleID); err != nil {
+		if mappedErr := mapTTSAccessRoleConstraintError(err); mappedErr != nil {
+			return mappedErr
+		}
 		return fmt.Errorf("failed to upsert TTS chat role ID: %w", err)
 	}
 

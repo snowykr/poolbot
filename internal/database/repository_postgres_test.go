@@ -3,6 +3,7 @@ package database
 import (
 	"context"
 	"database/sql"
+	stdErrors "errors"
 	"fmt"
 	"strings"
 	"testing"
@@ -302,6 +303,104 @@ func TestPostgresInactiveRearmDecisionDirectMethodPath(t *testing.T) {
 	})
 }
 
+func TestPostgresConcurrentTTSRoleUpsertsMapDistinctRoleConstraint(t *testing.T) {
+	tc := newPostgresTestContainer(t)
+	botDB, err := New(tc.dsn)
+	if err != nil {
+		t.Fatalf("failed to open bot database wrapper: %v", err)
+	}
+	defer func() {
+		_ = botDB.Close()
+	}()
+	chatDB, err := New(tc.dsn)
+	if err != nil {
+		t.Fatalf("failed to open chat database wrapper: %v", err)
+	}
+	defer func() {
+		_ = chatDB.Close()
+	}()
+
+	if err := botDB.Migrate(); err != nil {
+		t.Fatalf("Migrate returned error: %v", err)
+	}
+	botDB.DB().SetMaxOpenConns(1)
+	botDB.DB().SetMaxIdleConns(1)
+	chatDB.DB().SetMaxOpenConns(1)
+	chatDB.DB().SetMaxIdleConns(1)
+
+	insertPostgresTTSChannelConfig(t, botDB.DB(), &ttsChannelRow{
+		guildID:   "guild-1",
+		channelID: stringPtr("tts-text"),
+		enabled:   true,
+	})
+
+	ctx := context.Background()
+	holderDB := tc.open(t)
+	defer func() {
+		_ = holderDB.Close()
+	}()
+	observerDB := tc.open(t)
+	defer func() {
+		_ = observerDB.Close()
+	}()
+
+	holderConn := mustConn(ctx, t, holderDB)
+	defer func() {
+		_ = holderConn.Close()
+	}()
+
+	if _, err := holderConn.ExecContext(ctx, `SELECT pg_advisory_lock(2955616684)`); err != nil {
+		t.Fatalf("failed to acquire TTS advisory barrier lock: %v", err)
+	}
+	defer func() {
+		_, _ = holderConn.ExecContext(context.Background(), `SELECT pg_advisory_unlock(2955616684)`)
+	}()
+
+	installPostgresTTSChannelsUpdateBarrier(t, botDB.DB())
+
+	botPID := backendPID(ctx, t, botDB.DB())
+	chatPID := backendPID(ctx, t, chatDB.DB())
+	if botPID == chatPID {
+		t.Fatalf("expected distinct postgres sessions for concurrent TTS upserts, got shared pid %d", botPID)
+	}
+
+	botErrCh := make(chan error, 1)
+	go func() {
+		botErrCh <- botDB.UpsertTTSBotRoleID("guild-1", "shared-role")
+	}()
+
+	waitForSessionWaitOnQuery(ctx, t, observerDB, botPID, "INSERT INTO tts_channels")
+
+	chatErrCh := make(chan error, 1)
+	go func() {
+		chatErrCh <- chatDB.UpsertTTSChatRoleID("guild-1", "shared-role")
+	}()
+
+	waitForBlockingPID(ctx, t, observerDB, chatPID, botPID)
+
+	if _, err := holderConn.ExecContext(ctx, `SELECT pg_advisory_unlock(2955616684)`); err != nil {
+		t.Fatalf("failed to release TTS advisory barrier lock: %v", err)
+	}
+
+	if err := <-botErrCh; err != nil {
+		t.Fatalf("expected first concurrent bot-role upsert to succeed, got %v", err)
+	}
+	if err := <-chatErrCh; !stdErrors.Is(err, ErrTTSAccessRoleIDsMustDiffer) {
+		t.Fatalf("expected concurrent chat-role upsert to map constraint violation to ErrTTSAccessRoleIDsMustDiffer, got %v", err)
+	}
+
+	config, err := botDB.GetTTSChannelConfig("guild-1")
+	if err != nil {
+		t.Fatalf("failed to load final TTS config after concurrent upserts: %v", err)
+	}
+	assertTTSChannelConfig(t, config, &ttsChannelRow{
+		guildID:   "guild-1",
+		channelID: stringPtr("tts-text"),
+		botRoleID: stringPtr("shared-role"),
+		enabled:   true,
+	})
+}
+
 type inactiveDecisionResult struct {
 	decision *models.InactiveRearmDecision
 	err      error
@@ -360,6 +459,11 @@ func waitForBlockingPID(ctx context.Context, t *testing.T, observer *sql.DB, blo
 
 func waitForSessionWaitOnUpdate(ctx context.Context, t *testing.T, observer *sql.DB, pid int) {
 	t.Helper()
+	waitForSessionWaitOnQuery(ctx, t, observer, pid, "UPDATE channels")
+}
+
+func waitForSessionWaitOnQuery(ctx context.Context, t *testing.T, observer *sql.DB, pid int, queryFragment string) {
+	t.Helper()
 
 	deadline := time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
@@ -375,14 +479,14 @@ func waitForSessionWaitOnUpdate(ctx context.Context, t *testing.T, observer *sql
 			t.Fatalf("failed to query pg_stat_activity: %v", err)
 		}
 
-		if waitType == "Lock" && strings.Contains(query, "UPDATE channels") {
+		if waitType == "Lock" && strings.Contains(query, queryFragment) {
 			return
 		}
 
 		time.Sleep(10 * time.Millisecond)
 	}
 
-	t.Fatalf("timed out waiting for pid %d to block while running UPDATE channels", pid)
+	t.Fatalf("timed out waiting for pid %d to block while running query containing %q", pid, queryFragment)
 }
 
 func insertPostgresChannel(t *testing.T, db *sql.DB, enabled bool, option string, interval int, lastActivity *time.Time) {
@@ -554,6 +658,42 @@ func installPostgresUpdateBarrier(t *testing.T, db *sql.DB) {
 				return
 			}
 			t.Fatalf("failed to remove postgres update barrier trigger: %v", err)
+		}
+	})
+}
+
+func installPostgresTTSChannelsUpdateBarrier(t *testing.T, db *sql.DB) {
+	t.Helper()
+
+	if _, err := db.Exec(`
+		CREATE OR REPLACE FUNCTION poolbot_test_block_after_tts_channels_update()
+		RETURNS TRIGGER AS $$
+		BEGIN
+			PERFORM pg_advisory_lock(2955616684);
+			PERFORM pg_advisory_unlock(2955616684);
+			RETURN NEW;
+		END;
+		$$ LANGUAGE plpgsql;
+
+		DROP TRIGGER IF EXISTS poolbot_test_block_after_tts_channels_update ON tts_channels;
+		CREATE TRIGGER poolbot_test_block_after_tts_channels_update
+		AFTER UPDATE ON tts_channels
+		FOR EACH ROW
+		WHEN (NEW.guild_id = 'guild-1')
+		EXECUTE FUNCTION poolbot_test_block_after_tts_channels_update();
+	`); err != nil {
+		t.Fatalf("failed to install postgres TTS update barrier trigger: %v", err)
+	}
+
+	t.Cleanup(func() {
+		if _, err := db.Exec(`
+			DROP TRIGGER IF EXISTS poolbot_test_block_after_tts_channels_update ON tts_channels;
+			DROP FUNCTION IF EXISTS poolbot_test_block_after_tts_channels_update();
+		`); err != nil {
+			if strings.Contains(err.Error(), "database is closed") {
+				return
+			}
+			t.Fatalf("failed to remove postgres TTS update barrier trigger: %v", err)
 		}
 	})
 }
