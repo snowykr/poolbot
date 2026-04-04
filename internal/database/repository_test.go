@@ -244,6 +244,45 @@ func TestReplaceTTSChannelConfigTrimsStoredRoleIDs(t *testing.T) {
 	})
 }
 
+func TestReplaceTTSChannelConfigNormalizesBlankChannelIDToNull(t *testing.T) {
+	db := newTestDatabase(t)
+
+	err := db.ReplaceTTSChannelConfig(&models.TTSChannelConfig{
+		GuildID:    "guild-1",
+		ChannelID:  stringPtr("  \t  "),
+		BotRoleID:  stringPtr("bot-role-1"),
+		ChatRoleID: stringPtr("chat-role-1"),
+		Enabled:    true,
+	})
+	if err != nil {
+		t.Fatalf("ReplaceTTSChannelConfig returned error: %v", err)
+	}
+
+	stored, err := db.GetTTSChannelConfig("guild-1")
+	if err != nil {
+		t.Fatalf("GetTTSChannelConfig returned error: %v", err)
+	}
+	assertTTSChannelConfig(t, stored, &ttsChannelRow{
+		guildID:    "guild-1",
+		channelID:  nil,
+		botRoleID:  stringPtr("bot-role-1"),
+		chatRoleID: stringPtr("chat-role-1"),
+		enabled:    true,
+	})
+
+	var rawChannelID sql.NullString
+	if err := db.db.QueryRow(`
+		SELECT channel_id
+		FROM tts_channels
+		WHERE guild_id = $1
+	`, "guild-1").Scan(&rawChannelID); err != nil {
+		t.Fatalf("failed to read raw TTS channel row: %v", err)
+	}
+	if rawChannelID.Valid {
+		t.Fatalf("expected blank ReplaceTTSChannelConfig channel_id to persist as NULL, got %q", rawChannelID.String)
+	}
+}
+
 func TestErrTTSAccessRoleIDsMustDifferUsesLowercaseMessage(t *testing.T) {
 	if got := ErrTTSAccessRoleIDsMustDiffer.Error(); got != "tts bot role id and chat role id must differ" {
 		t.Fatalf("expected lowercase Go error string, got %q", got)
@@ -289,6 +328,45 @@ func TestUpsertTTSBotRoleIDRejectsMatchingExistingChatRole(t *testing.T) {
 	}
 }
 
+func TestUpsertTTSChannelIDNormalizesBlankChannelIDToNull(t *testing.T) {
+	db := newTestDatabase(t)
+	insertPostgresTTSChannelConfig(t, db.db, &ttsChannelRow{
+		guildID:    "guild-1",
+		channelID:  stringPtr("channel-1"),
+		botRoleID:  stringPtr("bot-role-1"),
+		chatRoleID: stringPtr("chat-role-1"),
+		enabled:    true,
+	})
+
+	if err := db.UpsertTTSChannelID("guild-1", "  \n\t  "); err != nil {
+		t.Fatalf("UpsertTTSChannelID returned error: %v", err)
+	}
+
+	stored, err := db.GetTTSChannelConfig("guild-1")
+	if err != nil {
+		t.Fatalf("GetTTSChannelConfig returned error: %v", err)
+	}
+	assertTTSChannelConfig(t, stored, &ttsChannelRow{
+		guildID:    "guild-1",
+		channelID:  nil,
+		botRoleID:  stringPtr("bot-role-1"),
+		chatRoleID: stringPtr("chat-role-1"),
+		enabled:    true,
+	})
+
+	var rawChannelID sql.NullString
+	if err := db.db.QueryRow(`
+		SELECT channel_id
+		FROM tts_channels
+		WHERE guild_id = $1
+	`, "guild-1").Scan(&rawChannelID); err != nil {
+		t.Fatalf("failed to read raw TTS channel row: %v", err)
+	}
+	if rawChannelID.Valid {
+		t.Fatalf("expected blank UpsertTTSChannelID channel_id to persist as NULL, got %q", rawChannelID.String)
+	}
+}
+
 func TestUpsertTTSBotRoleIDTrimsStoredRoleID(t *testing.T) {
 	db := newTestDatabase(t)
 	insertPostgresTTSChannelConfig(t, db.db, &ttsChannelRow{
@@ -313,6 +391,45 @@ func TestUpsertTTSBotRoleIDTrimsStoredRoleID(t *testing.T) {
 		chatRoleID: stringPtr("chat-role-1"),
 		enabled:    true,
 	})
+}
+
+func TestUpsertTTSBotRoleIDNormalizesBlankRoleIDToNull(t *testing.T) {
+	db := newTestDatabase(t)
+	insertPostgresTTSChannelConfig(t, db.db, &ttsChannelRow{
+		guildID:    "guild-1",
+		channelID:  stringPtr("channel-1"),
+		botRoleID:  stringPtr("bot-role-1"),
+		chatRoleID: stringPtr("chat-role-1"),
+		enabled:    true,
+	})
+
+	if err := db.UpsertTTSBotRoleID("guild-1", "  \t  "); err != nil {
+		t.Fatalf("UpsertTTSBotRoleID returned error: %v", err)
+	}
+
+	stored, err := db.GetTTSChannelConfig("guild-1")
+	if err != nil {
+		t.Fatalf("GetTTSChannelConfig returned error: %v", err)
+	}
+	assertTTSChannelConfig(t, stored, &ttsChannelRow{
+		guildID:    "guild-1",
+		channelID:  stringPtr("channel-1"),
+		botRoleID:  nil,
+		chatRoleID: stringPtr("chat-role-1"),
+		enabled:    true,
+	})
+
+	var rawBotRoleID sql.NullString
+	if err := db.db.QueryRow(`
+		SELECT bot_role_id
+		FROM tts_channels
+		WHERE guild_id = $1
+	`, "guild-1").Scan(&rawBotRoleID); err != nil {
+		t.Fatalf("failed to read raw TTS channel row: %v", err)
+	}
+	if rawBotRoleID.Valid {
+		t.Fatalf("expected blank UpsertTTSBotRoleID bot_role_id to persist as NULL, got %q", rawBotRoleID.String)
+	}
 }
 
 func TestUpsertTTSChatRoleIDRejectsMatchingExistingBotRole(t *testing.T) {
@@ -354,6 +471,45 @@ func TestUpsertTTSChatRoleIDTrimsStoredRoleID(t *testing.T) {
 		chatRoleID: stringPtr("chat-role-2"),
 		enabled:    true,
 	})
+}
+
+func TestUpsertTTSChatRoleIDNormalizesBlankRoleIDToNull(t *testing.T) {
+	db := newTestDatabase(t)
+	insertPostgresTTSChannelConfig(t, db.db, &ttsChannelRow{
+		guildID:    "guild-1",
+		channelID:  stringPtr("channel-1"),
+		botRoleID:  stringPtr("bot-role-1"),
+		chatRoleID: stringPtr("chat-role-1"),
+		enabled:    true,
+	})
+
+	if err := db.UpsertTTSChatRoleID("guild-1", "  \t  "); err != nil {
+		t.Fatalf("UpsertTTSChatRoleID returned error: %v", err)
+	}
+
+	stored, err := db.GetTTSChannelConfig("guild-1")
+	if err != nil {
+		t.Fatalf("GetTTSChannelConfig returned error: %v", err)
+	}
+	assertTTSChannelConfig(t, stored, &ttsChannelRow{
+		guildID:    "guild-1",
+		channelID:  stringPtr("channel-1"),
+		botRoleID:  stringPtr("bot-role-1"),
+		chatRoleID: nil,
+		enabled:    true,
+	})
+
+	var rawChatRoleID sql.NullString
+	if err := db.db.QueryRow(`
+		SELECT chat_role_id
+		FROM tts_channels
+		WHERE guild_id = $1
+	`, "guild-1").Scan(&rawChatRoleID); err != nil {
+		t.Fatalf("failed to read raw TTS channel row: %v", err)
+	}
+	if rawChatRoleID.Valid {
+		t.Fatalf("expected blank UpsertTTSChatRoleID chat_role_id to persist as NULL, got %q", rawChatRoleID.String)
+	}
 }
 
 func TestGetTTSChannelConfigReturnsGuildScopedRow(t *testing.T) {

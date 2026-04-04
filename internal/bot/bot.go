@@ -1101,8 +1101,12 @@ func (b *Bot) reconcileGuildTTSAccessWithCleanupMode(guildID string, allowTracke
 		}
 
 		if err := b.removeMemberRole(guildID, grantUserID, grantRoleID); err != nil {
-			logger.Warn("Failed to remove tracked TTS role %s from user %s in guild %s during reconcile: %v", grantRoleID, grantUserID, guildID, err)
-			continue
+			if isTerminalTTSRoleRemovalError(err) {
+				logger.Warn("Failed to remove tracked TTS role %s from user %s in guild %s during reconcile because Discord reported terminal state; deleting tracked grant anyway: %v", grantRoleID, grantUserID, guildID, err)
+			} else {
+				logger.Warn("Failed to remove tracked TTS role %s from user %s in guild %s during reconcile: %v", grantRoleID, grantUserID, guildID, err)
+				continue
+			}
 		}
 		if err := b.deleteTTSRoleGrant(guildID, grantUserID, grantRoleID); err != nil {
 			return fmt.Errorf("failed to delete tracked TTS role grant %s for user %s in guild %s: %w", grantRoleID, grantUserID, guildID, err)
@@ -1917,6 +1921,20 @@ func isTerminalChannelLookupError(err error) bool {
 
 	switch restErr.Response.StatusCode {
 	case 404:
+		return true
+	default:
+		return false
+	}
+}
+
+func isTerminalTTSRoleRemovalError(err error) bool {
+	var restErr *discordgo.RESTError
+	if !stdErrors.As(err, &restErr) || restErr == nil || restErr.Message == nil {
+		return false
+	}
+
+	switch restErr.Message.Code {
+	case discordgo.ErrCodeUnknownMember, discordgo.ErrCodeUnknownRole:
 		return true
 	default:
 		return false

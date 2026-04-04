@@ -544,6 +544,7 @@ func (d *Database) ReplaceTTSChannelConfig(config *models.TTSChannelConfig) erro
 	if config == nil {
 		return fmt.Errorf("TTS channel config is nil")
 	}
+	normalizedChannelID := normalizeTrimmedOptionalString(config.ChannelID)
 	normalizedBotRoleID := normalizeTrimmedOptionalString(config.BotRoleID)
 	normalizedChatRoleID := normalizeTrimmedOptionalString(config.ChatRoleID)
 	if err := validateDistinctTTSAccessRoleIDs(normalizedBotRoleID, normalizedChatRoleID); err != nil {
@@ -564,7 +565,7 @@ func (d *Database) ReplaceTTSChannelConfig(config *models.TTSChannelConfig) erro
 
 	if _, err := d.db.Exec(query,
 		config.GuildID,
-		config.ChannelID,
+		normalizedChannelID,
 		normalizedBotRoleID,
 		normalizedChatRoleID,
 		config.Enabled,
@@ -577,6 +578,8 @@ func (d *Database) ReplaceTTSChannelConfig(config *models.TTSChannelConfig) erro
 
 // UpsertTTSChannelID updates only the configured TTS channel for one guild.
 func (d *Database) UpsertTTSChannelID(guildID, channelID string) error {
+	normalizedChannelID := normalizeTrimmedOptionalString(&channelID)
+
 	query := `
 		INSERT INTO tts_channels (guild_id, channel_id, enabled)
 		VALUES ($1, $2, TRUE)
@@ -587,7 +590,7 @@ func (d *Database) UpsertTTSChannelID(guildID, channelID string) error {
 			updated_at = CURRENT_TIMESTAMP
 	`
 
-	if _, err := d.db.Exec(query, guildID, channelID); err != nil {
+	if _, err := d.db.Exec(query, guildID, normalizedChannelID); err != nil {
 		return fmt.Errorf("failed to upsert TTS channel ID: %w", err)
 	}
 
@@ -600,9 +603,9 @@ func (d *Database) UpsertTTSBotRoleID(guildID, roleID string) error {
 	if err != nil {
 		return fmt.Errorf("failed to validate TTS bot role ID: %w", err)
 	}
-	selectedRoleID := strings.TrimSpace(roleID)
+	selectedRoleID := normalizeTrimmedOptionalString(&roleID)
 	if config != nil {
-		if err := validateDistinctTTSAccessRoleIDs(&selectedRoleID, config.ChatRoleID); err != nil {
+		if err := validateDistinctTTSAccessRoleIDs(selectedRoleID, config.ChatRoleID); err != nil {
 			return err
 		}
 	}
@@ -630,9 +633,9 @@ func (d *Database) UpsertTTSChatRoleID(guildID, roleID string) error {
 	if err != nil {
 		return fmt.Errorf("failed to validate TTS chat role ID: %w", err)
 	}
-	selectedRoleID := strings.TrimSpace(roleID)
+	selectedRoleID := normalizeTrimmedOptionalString(&roleID)
 	if config != nil {
-		if err := validateDistinctTTSAccessRoleIDs(config.BotRoleID, &selectedRoleID); err != nil {
+		if err := validateDistinctTTSAccessRoleIDs(config.BotRoleID, selectedRoleID); err != nil {
 			return err
 		}
 	}

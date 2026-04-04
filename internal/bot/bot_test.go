@@ -468,6 +468,80 @@ func TestReconcileTTSAccessTreatsIdenticalBotAndChatRoleConfigAsInactive(t *test
 	}
 }
 
+func TestReconcileTTSAccessDeletesTrackedGrantAfterTerminalCleanupFailure(t *testing.T) {
+	tests := []struct {
+		name string
+		err  error
+	}{
+		{
+			name: "unknown member",
+			err: &discordgo.RESTError{
+				Response: &http.Response{StatusCode: http.StatusNotFound},
+				Message:  &discordgo.APIErrorMessage{Code: discordgo.ErrCodeUnknownMember, Message: "Unknown Member"},
+			},
+		},
+		{
+			name: "unknown role",
+			err: &discordgo.RESTError{
+				Response: &http.Response{StatusCode: http.StatusNotFound},
+				Message:  &discordgo.APIErrorMessage{Code: discordgo.ErrCodeUnknownRole, Message: "Unknown Role"},
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			b := newTestBot()
+			b.getTTSChannelConfigFn = func(guildID string) (*models.TTSChannel, error) {
+				if guildID != "guild-1" {
+					t.Fatalf("unexpected guild lookup %s", guildID)
+				}
+				return nil, nil
+			}
+			b.listTTSRoleGrantsFn = func(guildID string) ([]*models.TTSRoleGrant, error) {
+				if guildID != "guild-1" {
+					t.Fatalf("unexpected tracked-grant lookup %s", guildID)
+				}
+				return []*models.TTSRoleGrant{{GuildID: guildID, UserID: "tracked-user", RoleID: "role-chat", State: models.TTSRoleGrantStateTracked}}, nil
+			}
+			removeCalls := 0
+			b.removeMemberRoleFn = func(guildID, userID, roleID string) error {
+				removeCalls++
+				if guildID != "guild-1" || userID != "tracked-user" || roleID != "role-chat" {
+					t.Fatalf("unexpected cleanup args: %s/%s/%s", guildID, userID, roleID)
+				}
+				return tt.err
+			}
+			deleted := false
+			b.deleteTTSRoleGrantFn = func(guildID, userID, roleID string) error {
+				if guildID != "guild-1" || userID != "tracked-user" || roleID != "role-chat" {
+					t.Fatalf("unexpected tracked-grant delete args: %s/%s/%s", guildID, userID, roleID)
+				}
+				deleted = true
+				return nil
+			}
+			b.addMemberRoleFn = func(guildID, userID, roleID string) error {
+				t.Fatalf("cleanup path should not add roles: %s/%s/%s", guildID, userID, roleID)
+				return nil
+			}
+			b.upsertTTSRoleGrantFn = func(grant *models.TTSRoleGrant) error {
+				t.Fatalf("cleanup path should not upsert grants: %+v", grant)
+				return nil
+			}
+
+			if err := b.reconcileGuildTTSAccess("guild-1"); err != nil {
+				t.Fatalf("reconcileGuildTTSAccess returned error: %v", err)
+			}
+			if removeCalls != 1 {
+				t.Fatalf("expected one tracked role removal attempt, got %d", removeCalls)
+			}
+			if !deleted {
+				t.Fatal("expected terminal cleanup failure to still delete the tracked grant row")
+			}
+		})
+	}
+}
+
 func TestOnVoiceStateUpdateReconcilesEligibleChannel(t *testing.T) {
 	b := newTestBot()
 
