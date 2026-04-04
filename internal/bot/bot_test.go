@@ -595,6 +595,87 @@ func TestOnVoiceStateUpdateReconcilesEligibleChannel(t *testing.T) {
 	}
 }
 
+func TestOnVoiceStateUpdateSkipsSameChannelNonMembershipUpdates(t *testing.T) {
+	b := newTestBot()
+
+	called := false
+	b.scheduleGuildTTSAccessReconcileFn = func(guildID string) {
+		called = true
+		if guildID != "guild-1" {
+			t.Fatalf("expected guild-1 reconcile scheduling, got %s", guildID)
+		}
+	}
+
+	b.onVoiceStateUpdate(nil, &discordgo.VoiceStateUpdate{
+		VoiceState:   &discordgo.VoiceState{GuildID: "guild-1", ChannelID: "voice-1", UserID: "user-1"},
+		BeforeUpdate: &discordgo.VoiceState{GuildID: "guild-1", ChannelID: "voice-1", UserID: "user-1"},
+	})
+
+	if called {
+		t.Fatal("expected same-channel voice-state update to skip reconcile scheduling")
+	}
+}
+
+func TestOnVoiceStateUpdateSchedulesMembershipChanges(t *testing.T) {
+	tests := []struct {
+		name        string
+		voiceState  *discordgo.VoiceStateUpdate
+		expectCalls int
+	}{
+		{
+			name: "join schedules reconcile",
+			voiceState: &discordgo.VoiceStateUpdate{
+				VoiceState:   &discordgo.VoiceState{GuildID: "guild-1", ChannelID: "voice-1", UserID: "user-1"},
+				BeforeUpdate: &discordgo.VoiceState{GuildID: "guild-1", ChannelID: "", UserID: "user-1"},
+			},
+			expectCalls: 1,
+		},
+		{
+			name: "leave schedules reconcile",
+			voiceState: &discordgo.VoiceStateUpdate{
+				VoiceState:   &discordgo.VoiceState{GuildID: "guild-1", ChannelID: "", UserID: "user-1"},
+				BeforeUpdate: &discordgo.VoiceState{GuildID: "guild-1", ChannelID: "voice-1", UserID: "user-1"},
+			},
+			expectCalls: 1,
+		},
+		{
+			name: "move schedules reconcile",
+			voiceState: &discordgo.VoiceStateUpdate{
+				VoiceState:   &discordgo.VoiceState{GuildID: "guild-1", ChannelID: "voice-2", UserID: "user-1"},
+				BeforeUpdate: &discordgo.VoiceState{GuildID: "guild-1", ChannelID: "voice-1", UserID: "user-1"},
+			},
+			expectCalls: 1,
+		},
+		{
+			name: "missing before-update still schedules conservatively",
+			voiceState: &discordgo.VoiceStateUpdate{
+				VoiceState: &discordgo.VoiceState{GuildID: "guild-1", ChannelID: "voice-1", UserID: "user-1"},
+			},
+			expectCalls: 1,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			b := newTestBot()
+
+			calls := 0
+			b.scheduleGuildTTSAccessReconcileFn = func(guildID string) {
+				calls++
+				if guildID != "guild-1" {
+					t.Fatalf("expected guild-1 reconcile scheduling, got %s", guildID)
+				}
+			}
+
+			b.onVoiceStateUpdate(nil, tt.voiceState)
+
+			if calls != tt.expectCalls {
+				t.Fatalf("expected %d reconcile schedules, got %d", tt.expectCalls, calls)
+			}
+		})
+	}
+}
+
 func TestOnVoiceStateUpdateCoalescesConcurrentEvents(t *testing.T) {
 	b := newTestBot()
 

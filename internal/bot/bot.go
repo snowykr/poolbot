@@ -721,6 +721,9 @@ func (b *Bot) onVoiceStateUpdate(_ *discordgo.Session, voiceState *discordgo.Voi
 	if voiceState == nil {
 		return
 	}
+	if voiceState.BeforeUpdate != nil && voiceState.BeforeUpdate.ChannelID == voiceState.ChannelID {
+		return
+	}
 
 	b.scheduleGuildTTSAccessReconcile(voiceState.GuildID)
 }
