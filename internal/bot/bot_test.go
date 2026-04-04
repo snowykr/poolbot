@@ -1426,6 +1426,154 @@ func TestLoadPersistentTTSAccessDataDeletesTrackedGrantAfterUnknownGuildCleanupF
 	}
 }
 
+func TestReconcileTTSAccessTreatsMissingActiveUnknownGuildAsInactiveForCleanup(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			t.Fatalf("expected GET for guild lookup, got %s", r.Method)
+		}
+		if r.URL.Path != "/guilds/missing-guild" {
+			t.Fatalf("unexpected guild lookup path: %s", r.URL.Path)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusNotFound)
+		if err := json.NewEncoder(w).Encode(map[string]any{"message": "Unknown Guild", "code": discordgo.ErrCodeUnknownGuild}); err != nil {
+			t.Fatalf("failed to encode unknown guild response: %v", err)
+		}
+	}))
+	defer server.Close()
+
+	originalGuildsEndpoint := discordgo.EndpointGuilds
+	defer func() { discordgo.EndpointGuilds = originalGuildsEndpoint }()
+	discordgo.EndpointGuilds = server.URL + "/guilds/"
+
+	session, err := discordgo.New("Bot token")
+	if err != nil {
+		t.Fatalf("discordgo.New returned error: %v", err)
+	}
+	session.Client = server.Client()
+	session.State = discordgo.NewState()
+
+	b := newTestBot()
+	b.session = session
+
+	channelID := "tts-channel"
+	botRoleID := "role-bot"
+	chatRoleID := "role-chat"
+	b.getTTSChannelConfigFn = func(guildID string) (*models.TTSChannel, error) {
+		if guildID != "missing-guild" {
+			t.Fatalf("unexpected TTS config lookup guild %s", guildID)
+		}
+		return &models.TTSChannel{GuildID: guildID, ChannelID: &channelID, BotRoleID: &botRoleID, ChatRoleID: &chatRoleID, Enabled: true}, nil
+	}
+	b.listTTSRoleGrantsFn = func(guildID string) ([]*models.TTSRoleGrant, error) {
+		if guildID != "missing-guild" {
+			t.Fatalf("unexpected tracked-grant lookup guild %s", guildID)
+		}
+		return []*models.TTSRoleGrant{{GuildID: guildID, UserID: "tracked-user", RoleID: chatRoleID, State: models.TTSRoleGrantStateTracked}}, nil
+	}
+	removeCalls := 0
+	b.removeMemberRoleFn = func(guildID, userID, roleID string) error {
+		removeCalls++
+		if guildID != "missing-guild" || userID != "tracked-user" || roleID != chatRoleID {
+			t.Fatalf("unexpected remove args: %s/%s/%s", guildID, userID, roleID)
+		}
+		return &discordgo.RESTError{
+			Response: &http.Response{StatusCode: http.StatusNotFound},
+			Message:  &discordgo.APIErrorMessage{Code: discordgo.ErrCodeUnknownGuild, Message: "Unknown Guild"},
+		}
+	}
+	deleted := false
+	b.deleteTTSRoleGrantFn = func(guildID, userID, roleID string) error {
+		if guildID != "missing-guild" || userID != "tracked-user" || roleID != chatRoleID {
+			t.Fatalf("unexpected delete args: %s/%s/%s", guildID, userID, roleID)
+		}
+		deleted = true
+		return nil
+	}
+	b.addMemberRoleFn = func(guildID, userID, roleID string) error {
+		t.Fatalf("missing unknown guild should not add roles: %s/%s/%s", guildID, userID, roleID)
+		return nil
+	}
+	b.upsertTTSRoleGrantFn = func(grant *models.TTSRoleGrant) error {
+		t.Fatalf("missing unknown guild should not upsert grants: %+v", grant)
+		return nil
+	}
+
+	if err := b.reconcileGuildTTSAccessWithCleanupMode("missing-guild", false); err != nil {
+		t.Fatalf("reconcileGuildTTSAccessWithCleanupMode returned error: %v", err)
+	}
+	if removeCalls != 1 {
+		t.Fatalf("expected one tracked-grant cleanup attempt, got %d", removeCalls)
+	}
+	if !deleted {
+		t.Fatal("expected reconcile to delete the stale tracked grant for an unknown active guild")
+	}
+}
+
+func TestReconcileTTSAccessKeepsActiveConfigWhenGuildFetchSucceedsAfterCacheMiss(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			t.Fatalf("expected GET for guild lookup, got %s", r.Method)
+		}
+		if r.URL.Path != "/guilds/guild-1" {
+			t.Fatalf("unexpected guild lookup path: %s", r.URL.Path)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		if err := json.NewEncoder(w).Encode(&discordgo.Guild{ID: "guild-1"}); err != nil {
+			t.Fatalf("failed to encode guild response: %v", err)
+		}
+	}))
+	defer server.Close()
+
+	originalGuildsEndpoint := discordgo.EndpointGuilds
+	defer func() { discordgo.EndpointGuilds = originalGuildsEndpoint }()
+	discordgo.EndpointGuilds = server.URL + "/guilds/"
+
+	session, err := discordgo.New("Bot token")
+	if err != nil {
+		t.Fatalf("discordgo.New returned error: %v", err)
+	}
+	session.Client = server.Client()
+	session.State = discordgo.NewState()
+
+	b := newTestBot()
+	b.session = session
+
+	channelID := "tts-channel"
+	botRoleID := "role-bot"
+	chatRoleID := "role-chat"
+	b.getTTSChannelConfigFn = func(guildID string) (*models.TTSChannel, error) {
+		return &models.TTSChannel{GuildID: guildID, ChannelID: &channelID, BotRoleID: &botRoleID, ChatRoleID: &chatRoleID, Enabled: true}, nil
+	}
+	b.listTTSRoleGrantsFn = func(string) ([]*models.TTSRoleGrant, error) {
+		return []*models.TTSRoleGrant{{GuildID: "guild-1", UserID: "tracked-user", RoleID: chatRoleID, State: models.TTSRoleGrantStateTracked}}, nil
+	}
+	b.addMemberRoleFn = func(guildID, userID, roleID string) error {
+		t.Fatalf("reachable guild cache miss should not add roles: %s/%s/%s", guildID, userID, roleID)
+		return nil
+	}
+	b.upsertTTSRoleGrantFn = func(grant *models.TTSRoleGrant) error {
+		t.Fatalf("reachable guild cache miss should not upsert grants: %+v", grant)
+		return nil
+	}
+	b.removeMemberRoleFn = func(guildID, userID, roleID string) error {
+		t.Fatalf("reachable guild cache miss should not remove roles: %s/%s/%s", guildID, userID, roleID)
+		return nil
+	}
+	b.deleteTTSRoleGrantFn = func(guildID, userID, roleID string) error {
+		t.Fatalf("reachable guild cache miss should not delete grants: %s/%s/%s", guildID, userID, roleID)
+		return nil
+	}
+
+	err = b.reconcileGuildTTSAccessWithCleanupMode("guild-1", false)
+	if err == nil {
+		t.Fatal("expected reconcile to fail closed when guild state cache is missing but guild still exists")
+	}
+	if !strings.Contains(err.Error(), "cached guild state is unavailable for TTS reconciliation for guild guild-1") {
+		t.Fatalf("expected cached guild state error, got %v", err)
+	}
+}
+
 func TestRunPersistentDataRecoveryRetriesTTSAccessLoad(t *testing.T) {
 	b := newTestBot()
 	var cleanupLoads int32

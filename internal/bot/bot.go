@@ -29,6 +29,8 @@ const (
 	timerQueueRecoveryMaxQueuedLaunches     = 128
 )
 
+var errTTSAccessCachedGuildStateUnavailable = stdErrors.New("cached guild state is unavailable for TTS reconciliation")
+
 // Bot represents a Discord bot instance that manages channel message cleanup tasks.
 type Bot struct {
 	config                         *config.Config
@@ -962,7 +964,11 @@ func (b *Bot) reconcileGuildTTSAccessWithCleanupMode(guildID string, allowTracke
 	if active {
 		desiredMembers, memberResolutionIncomplete, err = b.computeDesiredTTSAccessMembers(guildID, botRoleID)
 		if err != nil {
-			return err
+			if b.shouldTreatMissingTTSAccessGuildAsInactive(guildID, err) {
+				active = false
+			} else {
+				return err
+			}
 		}
 		if memberResolutionIncomplete {
 			allowTrackedGrantCleanup = false
@@ -1182,6 +1188,15 @@ func (b *Bot) getGuildFromSession(session *discordgo.Session, guildID string) (*
 	return session.Guild(guildID)
 }
 
+func (b *Bot) shouldTreatMissingTTSAccessGuildAsInactive(guildID string, err error) bool {
+	if !stdErrors.Is(err, errTTSAccessCachedGuildStateUnavailable) {
+		return false
+	}
+
+	_, guildErr := b.getGuildFromSession(nil, guildID)
+	return isDiscordRESTErrorCode(guildErr, discordgo.ErrCodeUnknownGuild)
+}
+
 func (b *Bot) getGuildRolesFromSession(session *discordgo.Session, guildID string) ([]*discordgo.Role, error) {
 	if guild, err := b.getGuildFromSession(session, guildID); err == nil && guild != nil && len(guild.Roles) > 0 {
 		return guild.Roles, nil
@@ -1351,7 +1366,7 @@ func (b *Bot) computeDesiredTTSAccessMembers(guildID, qualifyingRoleID string) (
 
 	guild, err := b.session.State.Guild(guildID)
 	if err != nil {
-		return nil, false, fmt.Errorf("failed to read cached guild state for guild %s: %w", guildID, err)
+		return nil, false, fmt.Errorf("%w for guild %s: %v", errTTSAccessCachedGuildStateUnavailable, guildID, err)
 	}
 
 	channelOccupants := make(map[string]map[string]*discordgo.Member)
@@ -1928,17 +1943,22 @@ func isTerminalChannelLookupError(err error) bool {
 }
 
 func isTerminalTTSRoleRemovalError(err error) bool {
+	return isDiscordRESTErrorCode(err, discordgo.ErrCodeUnknownGuild, discordgo.ErrCodeUnknownMember, discordgo.ErrCodeUnknownRole)
+}
+
+func isDiscordRESTErrorCode(err error, codes ...int) bool {
 	var restErr *discordgo.RESTError
 	if !stdErrors.As(err, &restErr) || restErr == nil || restErr.Message == nil {
 		return false
 	}
 
-	switch restErr.Message.Code {
-	case discordgo.ErrCodeUnknownGuild, discordgo.ErrCodeUnknownMember, discordgo.ErrCodeUnknownRole:
-		return true
-	default:
-		return false
+	for _, code := range codes {
+		if restErr.Message.Code == code {
+			return true
+		}
 	}
+
+	return false
 }
 
 func (b *Bot) startCleanupWorkerForMode(mode string, channel *discordgo.Channel, interval int, lastActivity *time.Time, firstSweepDelay time.Duration, generationHint int64) error {
