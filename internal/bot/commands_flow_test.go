@@ -899,6 +899,63 @@ func TestHandleTTSBotRoleRejectsInvalidRoleOption(t *testing.T) {
 	}
 }
 
+func TestHandleTTSChatRoleRejectsInvalidRoleOption(t *testing.T) {
+	b := newTestBot()
+	session := newSessionWithUser("app-1")
+	deferredCalls := 0
+	upsertCalls := 0
+	reconcileCalls := 0
+	title := ""
+	description := ""
+	b.interactionRespondFn = func(_ *discordgo.Session, _ *discordgo.InteractionCreate, response *discordgo.InteractionResponse) error {
+		deferredCalls++
+		if response.Type != discordgo.InteractionResponseDeferredChannelMessageWithSource {
+			t.Fatalf("expected deferred response, got %v", response.Type)
+		}
+		return nil
+	}
+	b.upsertTTSChatRoleIDFn = func(guildID, roleID string) error {
+		upsertCalls++
+		return nil
+	}
+	b.scheduleGuildTTSAccessReconcileFn = func(string) {
+		reconcileCalls++
+	}
+	b.followUpWithEmbedFn = func(_ *discordgo.Session, _ *discordgo.InteractionCreate, gotTitle, gotDescription string, _ int) {
+		title = gotTitle
+		description = gotDescription
+	}
+
+	i := newInteraction("풀봇", nil)
+	i.GuildID = "guild-1"
+	i.ChannelID = "missing-channel"
+	invalidOption := &discordgo.ApplicationCommandInteractionDataOption{Name: "역할", Type: discordgo.ApplicationCommandOptionRole, Value: 123}
+
+	defer func() {
+		if recovered := recover(); recovered != nil {
+			t.Fatalf("handleTTSChatRole should not panic on invalid role option payload: %v", recovered)
+		}
+	}()
+
+	b.handleTTSChatRole(session, i, []*discordgo.ApplicationCommandInteractionDataOption{invalidOption})
+
+	if deferredCalls != 1 {
+		t.Fatalf("expected 1 deferred response, got %d", deferredCalls)
+	}
+	if upsertCalls != 0 {
+		t.Fatalf("expected invalid role option to skip persistence, got %d calls", upsertCalls)
+	}
+	if reconcileCalls != 0 {
+		t.Fatalf("expected invalid role option to skip reconcile, got %d calls", reconcileCalls)
+	}
+	if title != "❌ 오류" {
+		t.Fatalf("expected error title for invalid role option, got %q", title)
+	}
+	if description != "역할을 찾을 수 없습니다." {
+		t.Fatalf("expected invalid role option message, got %q", description)
+	}
+}
+
 func TestHandleTTSBotRoleSchedulesReconcileEvenWhenReloadFails(t *testing.T) {
 	b := newTestBot()
 	session := newSessionWithUser("app-1")

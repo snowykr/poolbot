@@ -1184,7 +1184,23 @@ func (b *Bot) handleTTSChatRole(s *discordgo.Session, i *discordgo.InteractionCr
 	var selectedRole *discordgo.Role
 	for _, opt := range options {
 		if opt.Name == "역할" {
-			selectedRole = opt.RoleValue(s, guildID)
+			value, ok := opt.Value.(string)
+			if !ok {
+				b.followUpWithEmbed(s, i, "❌ 오류", "역할을 찾을 수 없습니다.", 0xED4245)
+				return
+			}
+			roleID := strings.TrimSpace(value)
+			if roleID == "" {
+				b.followUpWithEmbed(s, i, "❌ 오류", "역할을 찾을 수 없습니다.", 0xED4245)
+				return
+			}
+			resolvedRole, err := b.getRoleFromSession(s, guildID, roleID)
+			if err != nil {
+				b.followUpWithEmbed(s, i, "❌ 오류", "역할을 찾을 수 없습니다.", 0xED4245)
+				return
+			}
+			selectedRole = resolvedRole
+			break
 		}
 	}
 	if selectedRole == nil {

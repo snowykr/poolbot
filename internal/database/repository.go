@@ -19,7 +19,7 @@ const (
 )
 
 // ErrTTSAccessRoleIDsMustDiffer reports that the qualifying bot role and managed chat role resolve to the same role ID.
-var ErrTTSAccessRoleIDsMustDiffer = errors.New("TTS bot role ID and chat role ID must differ")
+var ErrTTSAccessRoleIDsMustDiffer = errors.New("tts bot role id and chat role id must differ")
 
 func validateDistinctTTSAccessRoleIDs(botRoleID, chatRoleID *string) error {
 	botRole := ""
@@ -35,6 +35,19 @@ func validateDistinctTTSAccessRoleIDs(botRoleID, chatRoleID *string) error {
 	}
 
 	return nil
+}
+
+func normalizeTrimmedOptionalString(value *string) *string {
+	if value == nil {
+		return nil
+	}
+
+	trimmed := strings.TrimSpace(*value)
+	if trimmed == "" {
+		return nil
+	}
+
+	return &trimmed
 }
 
 // GetChannelConfig returns the stored cleanup configuration for a channel.
@@ -531,7 +544,9 @@ func (d *Database) ReplaceTTSChannelConfig(config *models.TTSChannelConfig) erro
 	if config == nil {
 		return fmt.Errorf("TTS channel config is nil")
 	}
-	if err := validateDistinctTTSAccessRoleIDs(config.BotRoleID, config.ChatRoleID); err != nil {
+	normalizedBotRoleID := normalizeTrimmedOptionalString(config.BotRoleID)
+	normalizedChatRoleID := normalizeTrimmedOptionalString(config.ChatRoleID)
+	if err := validateDistinctTTSAccessRoleIDs(normalizedBotRoleID, normalizedChatRoleID); err != nil {
 		return err
 	}
 
@@ -550,8 +565,8 @@ func (d *Database) ReplaceTTSChannelConfig(config *models.TTSChannelConfig) erro
 	if _, err := d.db.Exec(query,
 		config.GuildID,
 		config.ChannelID,
-		config.BotRoleID,
-		config.ChatRoleID,
+		normalizedBotRoleID,
+		normalizedChatRoleID,
 		config.Enabled,
 	); err != nil {
 		return fmt.Errorf("failed to replace TTS channel config: %w", err)
@@ -602,7 +617,7 @@ func (d *Database) UpsertTTSBotRoleID(guildID, roleID string) error {
 			updated_at = CURRENT_TIMESTAMP
 	`
 
-	if _, err := d.db.Exec(query, guildID, roleID); err != nil {
+	if _, err := d.db.Exec(query, guildID, selectedRoleID); err != nil {
 		return fmt.Errorf("failed to upsert TTS bot role ID: %w", err)
 	}
 
@@ -632,7 +647,7 @@ func (d *Database) UpsertTTSChatRoleID(guildID, roleID string) error {
 			updated_at = CURRENT_TIMESTAMP
 	`
 
-	if _, err := d.db.Exec(query, guildID, roleID); err != nil {
+	if _, err := d.db.Exec(query, guildID, selectedRoleID); err != nil {
 		return fmt.Errorf("failed to upsert TTS chat role ID: %w", err)
 	}
 

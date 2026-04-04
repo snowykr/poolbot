@@ -993,7 +993,7 @@ func TestLoadPersistentTTSAccessDataReconcilesStartupState(t *testing.T) {
 	}
 }
 
-func TestLoadPersistentTTSAccessDataReconcilesStartupStateWithoutCachedMembers(t *testing.T) {
+func TestLoadPersistentTTSAccessDataDefersSparseStartupStateWithoutCachedMembers(t *testing.T) {
 	b := newTestBot()
 	b.session = newTTSReconcileSession(t, "guild-1", nil,
 		[]*discordgo.VoiceState{
@@ -1002,19 +1002,9 @@ func TestLoadPersistentTTSAccessDataReconcilesStartupStateWithoutCachedMembers(t
 		},
 	)
 
-	members := map[string]*discordgo.Member{
-		"bot-holder": {GuildID: "guild-1", User: &discordgo.User{ID: "bot-holder"}, Roles: []string{"role-bot"}},
-		"listener":   {GuildID: "guild-1", User: &discordgo.User{ID: "listener"}, Roles: nil},
-	}
 	b.getGuildMemberFn = func(guildID, userID string) (*discordgo.Member, error) {
-		if guildID != "guild-1" {
-			t.Fatalf("unexpected fallback member guild %s", guildID)
-		}
-		member := members[userID]
-		if member == nil {
-			return nil, fmt.Errorf("unexpected fallback member lookup %s", userID)
-		}
-		return member, nil
+		t.Fatalf("startup sparse-cache reconcile should not fetch members over REST: %s/%s", guildID, userID)
+		return nil, nil
 	}
 
 	channelID := "tts-channel"
@@ -1062,11 +1052,11 @@ func TestLoadPersistentTTSAccessDataReconcilesStartupStateWithoutCachedMembers(t
 		t.Fatalf("loadPersistentTTSAccessData returned error: %v", err)
 	}
 
-	if len(addedRoles) != 2 || addedRoles["bot-holder"] != chatRoleID || addedRoles["listener"] != chatRoleID {
-		t.Fatalf("expected startup sparse-cache reconcile to grant both voice occupants, got %v", addedRoles)
+	if len(addedRoles) != 0 {
+		t.Fatalf("expected startup sparse-cache reconcile to defer grants until member hydration, got %v", addedRoles)
 	}
-	if len(trackedUpserts) != 2 || trackedUpserts["bot-holder"] != chatRoleID || trackedUpserts["listener"] != chatRoleID {
-		t.Fatalf("expected startup sparse-cache reconcile to track both grants, got %v", trackedUpserts)
+	if len(trackedUpserts) != 0 {
+		t.Fatalf("expected startup sparse-cache reconcile to defer tracked grants until member hydration, got %v", trackedUpserts)
 	}
 }
 
@@ -1755,7 +1745,7 @@ func TestLoadPersistentTTSAccessDataRecoversPersistedPendingGrantOnStartup(t *te
 	}
 }
 
-func TestReconcileTTSAccessFallsBackToGuildMemberWhenCacheMissing(t *testing.T) {
+func TestReconcileTTSAccessDefersWhenCacheMissing(t *testing.T) {
 	b := newTestBot()
 	b.session = newTTSReconcileSession(t, "guild-1", nil,
 		[]*discordgo.VoiceState{
@@ -1764,19 +1754,9 @@ func TestReconcileTTSAccessFallsBackToGuildMemberWhenCacheMissing(t *testing.T) 
 		},
 	)
 
-	members := map[string]*discordgo.Member{
-		"bot-holder": {GuildID: "guild-1", User: &discordgo.User{ID: "bot-holder"}, Roles: []string{"role-bot"}},
-		"listener":   {GuildID: "guild-1", User: &discordgo.User{ID: "listener"}, Roles: nil},
-	}
 	b.getGuildMemberFn = func(guildID, userID string) (*discordgo.Member, error) {
-		if guildID != "guild-1" {
-			t.Fatalf("unexpected fallback member guild %s", guildID)
-		}
-		member := members[userID]
-		if member == nil {
-			return nil, fmt.Errorf("unexpected fallback member lookup %s", userID)
-		}
-		return member, nil
+		t.Fatalf("sparse-cache reconcile should not fetch members over REST: %s/%s", guildID, userID)
+		return nil, nil
 	}
 
 	channelID := "tts-channel"
@@ -1812,11 +1792,52 @@ func TestReconcileTTSAccessFallsBackToGuildMemberWhenCacheMissing(t *testing.T) 
 		t.Fatalf("reconcileGuildTTSAccess returned error: %v", err)
 	}
 
-	if len(addedRoles) != 2 || addedRoles["bot-holder"] != chatRoleID || addedRoles["listener"] != chatRoleID {
-		t.Fatalf("expected sparse-cache reconcile to grant both desired occupants, got %v", addedRoles)
+	if len(addedRoles) != 0 {
+		t.Fatalf("expected sparse-cache reconcile to defer grants until member hydration, got %v", addedRoles)
 	}
-	if len(trackedUpserts) != 2 || trackedUpserts["bot-holder"] != chatRoleID || trackedUpserts["listener"] != chatRoleID {
-		t.Fatalf("expected sparse-cache reconcile to track both grants, got %v", trackedUpserts)
+	if len(trackedUpserts) != 0 {
+		t.Fatalf("expected sparse-cache reconcile to defer tracked grants until member hydration, got %v", trackedUpserts)
+	}
+}
+
+func TestReconcileTTSAccessDoesNotRemoveTrackedGrantsWhenMemberResolutionIsIncomplete(t *testing.T) {
+	b := newTestBot()
+	b.session = newTTSReconcileSession(t, "guild-1", nil,
+		[]*discordgo.VoiceState{{GuildID: "guild-1", UserID: "tracked-user", ChannelID: "voice-1"}},
+	)
+	b.getGuildMemberFn = func(guildID, userID string) (*discordgo.Member, error) {
+		t.Fatalf("incomplete member resolution should not fetch over REST: %s/%s", guildID, userID)
+		return nil, nil
+	}
+
+	channelID := "tts-channel"
+	botRoleID := "role-bot"
+	chatRoleID := "role-chat"
+	b.getTTSChannelConfigFn = func(guildID string) (*models.TTSChannel, error) {
+		return &models.TTSChannel{GuildID: guildID, ChannelID: &channelID, BotRoleID: &botRoleID, ChatRoleID: &chatRoleID, Enabled: true}, nil
+	}
+	b.listTTSRoleGrantsFn = func(guildID string) ([]*models.TTSRoleGrant, error) {
+		return []*models.TTSRoleGrant{{GuildID: guildID, UserID: "tracked-user", RoleID: chatRoleID, State: models.TTSRoleGrantStateTracked}}, nil
+	}
+	b.addMemberRoleFn = func(guildID, userID, roleID string) error {
+		t.Fatalf("incomplete member resolution should not add roles: %s/%s/%s", guildID, userID, roleID)
+		return nil
+	}
+	b.upsertTTSRoleGrantFn = func(grant *models.TTSRoleGrant) error {
+		t.Fatalf("incomplete member resolution should not mutate grants: %+v", grant)
+		return nil
+	}
+	b.removeMemberRoleFn = func(guildID, userID, roleID string) error {
+		t.Fatalf("incomplete member resolution should not remove tracked grants: %s/%s/%s", guildID, userID, roleID)
+		return nil
+	}
+	b.deleteTTSRoleGrantFn = func(guildID, userID, roleID string) error {
+		t.Fatalf("incomplete member resolution should not delete tracked grants: %s/%s/%s", guildID, userID, roleID)
+		return nil
+	}
+
+	if err := b.reconcileGuildTTSAccess("guild-1"); err != nil {
+		t.Fatalf("reconcileGuildTTSAccess returned error: %v", err)
 	}
 }
 

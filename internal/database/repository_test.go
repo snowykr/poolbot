@@ -217,6 +217,39 @@ func TestReplaceTTSChannelConfigRejectsMatchingBotAndChatRoles(t *testing.T) {
 	}
 }
 
+func TestReplaceTTSChannelConfigTrimsStoredRoleIDs(t *testing.T) {
+	db := newTestDatabase(t)
+
+	err := db.ReplaceTTSChannelConfig(&models.TTSChannelConfig{
+		GuildID:    "guild-1",
+		ChannelID:  stringPtr("channel-1"),
+		BotRoleID:  stringPtr("  bot-role-1  "),
+		ChatRoleID: stringPtr("  chat-role-1  "),
+		Enabled:    true,
+	})
+	if err != nil {
+		t.Fatalf("ReplaceTTSChannelConfig returned error: %v", err)
+	}
+
+	stored, err := db.GetTTSChannelConfig("guild-1")
+	if err != nil {
+		t.Fatalf("GetTTSChannelConfig returned error: %v", err)
+	}
+	assertTTSChannelConfig(t, stored, &ttsChannelRow{
+		guildID:    "guild-1",
+		channelID:  stringPtr("channel-1"),
+		botRoleID:  stringPtr("bot-role-1"),
+		chatRoleID: stringPtr("chat-role-1"),
+		enabled:    true,
+	})
+}
+
+func TestErrTTSAccessRoleIDsMustDifferUsesLowercaseMessage(t *testing.T) {
+	if got := ErrTTSAccessRoleIDsMustDiffer.Error(); got != "tts bot role id and chat role id must differ" {
+		t.Fatalf("expected lowercase Go error string, got %q", got)
+	}
+}
+
 func TestUpsertTTSBotRoleIDRejectsMatchingExistingChatRole(t *testing.T) {
 	db := newTestDatabase(t)
 	insertPostgresTTSChannelConfig(t, db.db, &ttsChannelRow{
@@ -232,6 +265,32 @@ func TestUpsertTTSBotRoleIDRejectsMatchingExistingChatRole(t *testing.T) {
 	}
 }
 
+func TestUpsertTTSBotRoleIDTrimsStoredRoleID(t *testing.T) {
+	db := newTestDatabase(t)
+	insertPostgresTTSChannelConfig(t, db.db, &ttsChannelRow{
+		guildID:    "guild-1",
+		channelID:  stringPtr("channel-1"),
+		chatRoleID: stringPtr("chat-role-1"),
+		enabled:    true,
+	})
+
+	if err := db.UpsertTTSBotRoleID("guild-1", "  bot-role-2  "); err != nil {
+		t.Fatalf("UpsertTTSBotRoleID returned error: %v", err)
+	}
+
+	stored, err := db.GetTTSChannelConfig("guild-1")
+	if err != nil {
+		t.Fatalf("GetTTSChannelConfig returned error: %v", err)
+	}
+	assertTTSChannelConfig(t, stored, &ttsChannelRow{
+		guildID:    "guild-1",
+		channelID:  stringPtr("channel-1"),
+		botRoleID:  stringPtr("bot-role-2"),
+		chatRoleID: stringPtr("chat-role-1"),
+		enabled:    true,
+	})
+}
+
 func TestUpsertTTSChatRoleIDRejectsMatchingExistingBotRole(t *testing.T) {
 	db := newTestDatabase(t)
 	insertPostgresTTSChannelConfig(t, db.db, &ttsChannelRow{
@@ -245,6 +304,32 @@ func TestUpsertTTSChatRoleIDRejectsMatchingExistingBotRole(t *testing.T) {
 	if !stdErrors.Is(err, ErrTTSAccessRoleIDsMustDiffer) {
 		t.Fatalf("expected ErrTTSAccessRoleIDsMustDiffer, got %v", err)
 	}
+}
+
+func TestUpsertTTSChatRoleIDTrimsStoredRoleID(t *testing.T) {
+	db := newTestDatabase(t)
+	insertPostgresTTSChannelConfig(t, db.db, &ttsChannelRow{
+		guildID:   "guild-1",
+		channelID: stringPtr("channel-1"),
+		botRoleID: stringPtr("bot-role-1"),
+		enabled:   true,
+	})
+
+	if err := db.UpsertTTSChatRoleID("guild-1", "  chat-role-2  "); err != nil {
+		t.Fatalf("UpsertTTSChatRoleID returned error: %v", err)
+	}
+
+	stored, err := db.GetTTSChannelConfig("guild-1")
+	if err != nil {
+		t.Fatalf("GetTTSChannelConfig returned error: %v", err)
+	}
+	assertTTSChannelConfig(t, stored, &ttsChannelRow{
+		guildID:    "guild-1",
+		channelID:  stringPtr("channel-1"),
+		botRoleID:  stringPtr("bot-role-1"),
+		chatRoleID: stringPtr("chat-role-2"),
+		enabled:    true,
+	})
 }
 
 func TestGetTTSChannelConfigReturnsGuildScopedRow(t *testing.T) {
