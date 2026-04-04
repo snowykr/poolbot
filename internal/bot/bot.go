@@ -728,6 +728,11 @@ func (b *Bot) onGuildCreate(_ *discordgo.Session, guild *discordgo.GuildCreate) 
 		return
 	}
 
+	if guild.Unavailable || guild.VoiceStates == nil {
+		b.scheduleGuildTTSAccessStartupReconcile(guild.ID)
+		return
+	}
+
 	b.scheduleGuildTTSAccessReconcile(guild.ID)
 }
 
@@ -1391,10 +1396,6 @@ func (b *Bot) computeDesiredTTSAccessMembers(guildID, qualifyingRoleID string) (
 }
 
 func (b *Bot) cachedGuildMember(guildID string, voiceState *discordgo.VoiceState) (*discordgo.Member, error) {
-	session := b.resolveDiscordSession(nil)
-	if session == nil || session.State == nil {
-		return nil, fmt.Errorf("discord session state is unavailable for guild %s TTS reconciliation", guildID)
-	}
 	if voiceState == nil {
 		return nil, fmt.Errorf("voice state is nil while reconciling guild %s", guildID)
 	}
@@ -1404,15 +1405,54 @@ func (b *Bot) cachedGuildMember(guildID string, voiceState *discordgo.VoiceState
 		return nil, fmt.Errorf("voice state is missing user ID in guild %s", guildID)
 	}
 
-	member, err := session.State.Member(guildID, userID)
-	if err == nil {
-		return member, nil
+	session := b.resolveDiscordSession(nil)
+	if session != nil && session.State != nil {
+		member, err := session.State.Member(guildID, userID)
+		if err == nil && member != nil {
+			return member, nil
+		}
 	}
-	if voiceState.Member != nil {
+	if voiceState.Member != nil && voiceState.Member.GuildID == "" {
+		voiceState.Member.GuildID = guildID
+	}
+	if voiceState.Member != nil && len(voiceState.Member.Roles) > 0 {
 		return voiceState.Member, nil
 	}
+	if session == nil {
+		if voiceState.Member != nil && len(voiceState.Member.Roles) > 0 {
+			return voiceState.Member, nil
+		}
+		return nil, fmt.Errorf("discord session is unavailable for guild %s TTS reconciliation", guildID)
+	}
 
-	return nil, nil
+	member, err := b.getGuildMemberFromSession(session, guildID, userID)
+	if err != nil {
+		var restErr *discordgo.RESTError
+		if stdErrors.As(err, &restErr) && restErr != nil && restErr.Message != nil && restErr.Message.Code == discordgo.ErrCodeUnknownMember {
+			if voiceState.Member != nil && len(voiceState.Member.Roles) > 0 {
+				return voiceState.Member, nil
+			}
+			return nil, nil
+		}
+		if voiceState.Member != nil && len(voiceState.Member.Roles) > 0 {
+			return voiceState.Member, nil
+		}
+		return nil, fmt.Errorf("failed to fetch member %s for guild %s during TTS reconciliation: %w", userID, guildID, err)
+	}
+	if member == nil {
+		if voiceState.Member != nil && len(voiceState.Member.Roles) > 0 {
+			return voiceState.Member, nil
+		}
+		return nil, nil
+	}
+	if member.GuildID == "" {
+		member.GuildID = guildID
+	}
+	if session.State != nil {
+		_ = session.State.MemberAdd(member)
+	}
+
+	return member, nil
 }
 
 func memberHasRole(member *discordgo.Member, roleID string) bool {
