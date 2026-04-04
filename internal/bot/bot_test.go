@@ -543,6 +543,36 @@ func TestOnVoiceStateUpdateCoalescesConcurrentEvents(t *testing.T) {
 	}
 }
 
+func TestGuildTTSAccessReconcileCoalescesStartupSafeRunIntoDestructiveRerun(t *testing.T) {
+	b := newTestBot()
+
+	if !b.tryBeginGuildTTSAccessReconcile("guild-1", false) {
+		t.Fatal("expected startup-safe reconcile to begin")
+	}
+	if b.tryBeginGuildTTSAccessReconcile("guild-1", true) {
+		t.Fatal("expected destructive reconcile request to coalesce while startup-safe run is active")
+	}
+
+	shouldRerun, allowTrackedGrantCleanup := b.finishGuildTTSAccessReconcile("guild-1")
+	if !shouldRerun {
+		t.Fatal("expected coalesced rerun after startup-safe reconcile")
+	}
+	if !allowTrackedGrantCleanup {
+		t.Fatal("expected live destructive reconcile request to preserve cleanup capability on rerun")
+	}
+
+	shouldRerun, allowTrackedGrantCleanup = b.finishGuildTTSAccessReconcile("guild-1")
+	if shouldRerun || allowTrackedGrantCleanup {
+		t.Fatalf("expected reconcile state to clear after queued rerun, got rerun=%t cleanup=%t", shouldRerun, allowTrackedGrantCleanup)
+	}
+
+	b.guildTTSAccessReconcilesMux.Lock()
+	defer b.guildTTSAccessReconcilesMux.Unlock()
+	if len(b.guildTTSAccessReconciles) != 0 {
+		t.Fatalf("expected no remaining guild TTS reconcile state, got %+v", b.guildTTSAccessReconciles)
+	}
+}
+
 func TestOnVoiceStateUpdateIgnoresBlankGuildID(t *testing.T) {
 	b := newTestBot()
 	b.reconcileGuildTTSAccessFn = func(string) error {
@@ -644,12 +674,14 @@ func TestLoadPersistentTTSAccessDataReconcilesStartupState(t *testing.T) {
 	}
 
 	scheduledGuilds := make([]string, 0, 1)
-	b.scheduleGuildTTSAccessReconcileFn = func(guildID string) {
+	reconcileStartup := func(guildID string) {
 		scheduledGuilds = append(scheduledGuilds, guildID)
-		if err := b.reconcileGuildTTSAccess(guildID); err != nil {
+		if err := b.reconcileGuildTTSAccessWithCleanupMode(guildID, false); err != nil {
 			t.Fatalf("startup TTS reconcile returned error: %v", err)
 		}
 	}
+	b.scheduleGuildTTSAccessReconcileFn = reconcileStartup
+	b.scheduleGuildTTSAccessStartupReconcileFn = reconcileStartup
 	addedRoles := make(map[string]string)
 	b.addMemberRoleFn = func(guildID, userID, roleID string) error {
 		if guildID != "guild-1" || roleID != chatRoleID {
@@ -727,11 +759,13 @@ func TestLoadPersistentTTSAccessDataReconcilesStartupStateWithoutCachedMembers(t
 	}
 
 	addedRoles := make(map[string]string)
-	b.scheduleGuildTTSAccessReconcileFn = func(guildID string) {
-		if err := b.reconcileGuildTTSAccess(guildID); err != nil {
+	reconcileStartup := func(guildID string) {
+		if err := b.reconcileGuildTTSAccessWithCleanupMode(guildID, false); err != nil {
 			t.Fatalf("startup sparse-cache reconcile returned error: %v", err)
 		}
 	}
+	b.scheduleGuildTTSAccessReconcileFn = reconcileStartup
+	b.scheduleGuildTTSAccessStartupReconcileFn = reconcileStartup
 	b.addMemberRoleFn = func(guildID, userID, roleID string) error {
 		addedRoles[userID] = roleID
 		return nil
@@ -764,6 +798,60 @@ func TestLoadPersistentTTSAccessDataReconcilesStartupStateWithoutCachedMembers(t
 	}
 }
 
+func TestLoadPersistentTTSAccessDataDoesNotRemoveTrackedGrantsWhenVoiceStateCacheIsCold(t *testing.T) {
+	b := newTestBot()
+	b.session = newTTSReconcileSession(t, "guild-1", nil, nil)
+
+	channelID := "tts-channel"
+	botRoleID := "role-bot"
+	chatRoleID := "role-chat"
+	b.listAllTTSChannelConfigsFn = func() ([]*models.TTSChannel, error) {
+		return []*models.TTSChannel{{GuildID: "guild-1", ChannelID: &channelID, BotRoleID: &botRoleID, ChatRoleID: &chatRoleID, Enabled: true}}, nil
+	}
+	b.listAllTTSRoleGrantGuildIDsFn = func() ([]string, error) {
+		return []string{"guild-1"}, nil
+	}
+	b.getTTSChannelConfigFn = func(guildID string) (*models.TTSChannel, error) {
+		if guildID != "guild-1" {
+			t.Fatalf("unexpected TTS config lookup guild %s", guildID)
+		}
+		return &models.TTSChannel{GuildID: guildID, ChannelID: &channelID, BotRoleID: &botRoleID, ChatRoleID: &chatRoleID, Enabled: true}, nil
+	}
+	b.listTTSRoleGrantsFn = func(guildID string) ([]*models.TTSRoleGrant, error) {
+		if guildID != "guild-1" {
+			t.Fatalf("unexpected tracked-grant lookup guild %s", guildID)
+		}
+		return []*models.TTSRoleGrant{{GuildID: guildID, UserID: "tracked-user", RoleID: chatRoleID, State: models.TTSRoleGrantStateTracked}}, nil
+	}
+	reconcileStartup := func(guildID string) {
+		if err := b.reconcileGuildTTSAccessWithCleanupMode(guildID, false); err != nil {
+			t.Fatalf("startup cold-cache reconcile returned error: %v", err)
+		}
+	}
+	b.scheduleGuildTTSAccessReconcileFn = reconcileStartup
+	b.scheduleGuildTTSAccessStartupReconcileFn = reconcileStartup
+	b.addMemberRoleFn = func(guildID, userID, roleID string) error {
+		t.Fatalf("cold startup cache should not grant roles without voice-state evidence: %s/%s/%s", guildID, userID, roleID)
+		return nil
+	}
+	b.upsertTTSRoleGrantFn = func(grant *models.TTSRoleGrant) error {
+		t.Fatalf("cold startup cache should not mutate tracked grants: %+v", grant)
+		return nil
+	}
+	b.removeMemberRoleFn = func(guildID, userID, roleID string) error {
+		t.Fatalf("cold startup cache must not strip tracked grants: %s/%s/%s", guildID, userID, roleID)
+		return nil
+	}
+	b.deleteTTSRoleGrantFn = func(guildID, userID, roleID string) error {
+		t.Fatalf("cold startup cache must not delete tracked grants: %s/%s/%s", guildID, userID, roleID)
+		return nil
+	}
+
+	if err := b.loadPersistentTTSAccessData(); err != nil {
+		t.Fatalf("loadPersistentTTSAccessData returned error: %v", err)
+	}
+}
+
 func TestStartupTTSReconcileRemovesTrackedGrantsForIncompleteConfig(t *testing.T) {
 	b := newTestBot()
 	b.session = newTTSReconcileSession(t, "guild-1",
@@ -788,11 +876,13 @@ func TestStartupTTSReconcileRemovesTrackedGrantsForIncompleteConfig(t *testing.T
 		}
 		return []*models.TTSRoleGrant{{GuildID: guildID, UserID: "tracked-user", RoleID: "role-chat"}}, nil
 	}
-	b.scheduleGuildTTSAccessReconcileFn = func(guildID string) {
-		if err := b.reconcileGuildTTSAccess(guildID); err != nil {
+	reconcileStartup := func(guildID string) {
+		if err := b.reconcileGuildTTSAccessWithCleanupMode(guildID, false); err != nil {
 			t.Fatalf("startup incomplete-config reconcile returned error: %v", err)
 		}
 	}
+	b.scheduleGuildTTSAccessReconcileFn = reconcileStartup
+	b.scheduleGuildTTSAccessStartupReconcileFn = reconcileStartup
 	b.addMemberRoleFn = func(guildID, userID, roleID string) error {
 		t.Fatalf("incomplete startup config should not grant roles: %s/%s/%s", guildID, userID, roleID)
 		return nil
@@ -1277,11 +1367,13 @@ func TestLoadPersistentTTSAccessDataRecoversPersistedPendingGrantOnStartup(t *te
 	}
 	grants := []*models.TTSRoleGrant{{GuildID: "guild-1", UserID: "listener", RoleID: chatRoleID, State: models.TTSRoleGrantStatePending}}
 	b.listTTSRoleGrantsFn = func(string) ([]*models.TTSRoleGrant, error) { return grants, nil }
-	b.scheduleGuildTTSAccessReconcileFn = func(guildID string) {
-		if err := b.reconcileGuildTTSAccess(guildID); err != nil {
+	reconcileStartup := func(guildID string) {
+		if err := b.reconcileGuildTTSAccessWithCleanupMode(guildID, false); err != nil {
 			t.Fatalf("startup pending reconcile returned error: %v", err)
 		}
 	}
+	b.scheduleGuildTTSAccessReconcileFn = reconcileStartup
+	b.scheduleGuildTTSAccessStartupReconcileFn = reconcileStartup
 	b.addMemberRoleFn = func(guildID, userID, roleID string) error {
 		if userID != "bot-holder" {
 			t.Fatalf("startup recovery should not re-add pending listener role, got add %s/%s/%s", guildID, userID, roleID)

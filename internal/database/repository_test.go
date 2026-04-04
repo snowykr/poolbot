@@ -141,6 +141,66 @@ func TestUpsertTTSAccessConfig(t *testing.T) {
 	assertExactTTSChannelRowCount(t, db.db, `SELECT COUNT(*) FROM tts_channels`, 1)
 }
 
+func TestUpsertTTSConfigFieldsPreserveOtherValues(t *testing.T) {
+	db := newTestDatabase(t)
+
+	if err := db.ReplaceTTSChannelConfig(&models.TTSChannelConfig{
+		GuildID:    "guild-1",
+		ChannelID:  stringPtr("channel-1"),
+		BotRoleID:  stringPtr("bot-role-1"),
+		ChatRoleID: stringPtr("chat-role-1"),
+		Enabled:    true,
+	}); err != nil {
+		t.Fatalf("ReplaceTTSChannelConfig returned error for seed config: %v", err)
+	}
+
+	if err := db.UpsertTTSChannelID("guild-1", "channel-2"); err != nil {
+		t.Fatalf("UpsertTTSChannelID returned error: %v", err)
+	}
+	if err := db.UpsertTTSBotRoleID("guild-1", "bot-role-2"); err != nil {
+		t.Fatalf("UpsertTTSBotRoleID returned error: %v", err)
+	}
+	if err := db.UpsertTTSChatRoleID("guild-1", "chat-role-2"); err != nil {
+		t.Fatalf("UpsertTTSChatRoleID returned error: %v", err)
+	}
+
+	stored, err := db.GetTTSChannelConfig("guild-1")
+	if err != nil {
+		t.Fatalf("GetTTSChannelConfig returned error: %v", err)
+	}
+	assertTTSChannelConfig(t, stored, &ttsChannelRow{
+		guildID:    "guild-1",
+		channelID:  stringPtr("channel-2"),
+		botRoleID:  stringPtr("bot-role-2"),
+		chatRoleID: stringPtr("chat-role-2"),
+		enabled:    true,
+	})
+	assertExactTTSChannelRowCount(t, db.db, `SELECT COUNT(*) FROM tts_channels WHERE guild_id = 'guild-1'`, 1)
+}
+
+func TestUpsertTTSConfigFieldsCreateGuildScopedRow(t *testing.T) {
+	db := newTestDatabase(t)
+
+	if err := db.UpsertTTSBotRoleID("guild-1", "bot-role-1"); err != nil {
+		t.Fatalf("UpsertTTSBotRoleID returned error for empty guild row: %v", err)
+	}
+	if err := db.UpsertTTSChatRoleID("guild-1", "chat-role-1"); err != nil {
+		t.Fatalf("UpsertTTSChatRoleID returned error for existing guild row: %v", err)
+	}
+
+	stored, err := db.GetTTSChannelConfig("guild-1")
+	if err != nil {
+		t.Fatalf("GetTTSChannelConfig returned error: %v", err)
+	}
+	assertTTSChannelConfig(t, stored, &ttsChannelRow{
+		guildID:    "guild-1",
+		channelID:  nil,
+		botRoleID:  stringPtr("bot-role-1"),
+		chatRoleID: stringPtr("chat-role-1"),
+		enabled:    true,
+	})
+}
+
 func TestGetTTSChannelConfigReturnsGuildScopedRow(t *testing.T) {
 	db := newTestDatabase(t)
 
@@ -2713,7 +2773,7 @@ func TestReleaseClaimedMessageExpiries(t *testing.T) {
 		seedDueMessageExpiry(t, db.db, "release-success")
 
 		claimed := claimSingleMessageExpiry(t, db, "worker-release")
-		before := time.Now()
+		before := queryDatabaseClock(t, db.db)
 		affected, err := db.ReleaseClaimedMessageExpiries([]*models.MessageExpiry{claimed}, 2*time.Second, "rate limited")
 		if err != nil {
 			t.Fatalf("ReleaseClaimedMessageExpiries returned error: %v", err)
@@ -2735,7 +2795,8 @@ func TestReleaseClaimedMessageExpiries(t *testing.T) {
 		if stored.LastError == nil || *stored.LastError != "rate limited" {
 			t.Fatalf("expected release to store last error, got %+v", stored)
 		}
-		assertTimeBetween(t, stored.AvailableAt, before.Add(2*time.Second), time.Now().Add(3*time.Second))
+		after := queryDatabaseClock(t, db.db)
+		assertTimeBetween(t, stored.AvailableAt, before.Add(2*time.Second), after.Add(3*time.Second))
 	})
 
 	t.Run("returns authorized deleting rows to pending with retry delay and error", func(t *testing.T) {
@@ -2744,7 +2805,7 @@ func TestReleaseClaimedMessageExpiries(t *testing.T) {
 
 		claimed := claimSingleMessageExpiry(t, db, "worker-release")
 		authorized := authorizeSingleMessageExpiryForDelete(t, db, claimed)
-		before := time.Now()
+		before := queryDatabaseClock(t, db.db)
 		affected, err := db.ReleaseClaimedMessageExpiries([]*models.MessageExpiry{authorized}, 3*time.Second, "temporary delete failure")
 		if err != nil {
 			t.Fatalf("ReleaseClaimedMessageExpiries returned error: %v", err)
@@ -2766,7 +2827,8 @@ func TestReleaseClaimedMessageExpiries(t *testing.T) {
 		if stored.LastError == nil || *stored.LastError != "temporary delete failure" {
 			t.Fatalf("expected deleting release to store last error, got %+v", stored)
 		}
-		assertTimeBetween(t, stored.AvailableAt, before.Add(3*time.Second), time.Now().Add(4*time.Second))
+		after := queryDatabaseClock(t, db.db)
+		assertTimeBetween(t, stored.AvailableAt, before.Add(3*time.Second), after.Add(4*time.Second))
 	})
 
 	t.Run("lease token mismatch affects zero rows", func(t *testing.T) {
@@ -3335,7 +3397,7 @@ func authorizeSingleMessageExpiryForDelete(t *testing.T, db *Database, claimed *
 func seedDueMessageExpiry(t *testing.T, db *sql.DB, messageID string) int64 {
 	t.Helper()
 
-	createdAt := time.Now().Add(-10 * time.Minute)
+	createdAt := queryDatabaseClock(t, db).Add(-10 * time.Minute)
 	expiresAt := createdAt.Add(10 * time.Minute)
 	if _, err := db.Exec(`
 		INSERT INTO channels (guild_id, channel_id, enabled, option, interval, last_activity)

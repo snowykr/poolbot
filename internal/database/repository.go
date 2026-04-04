@@ -537,6 +537,63 @@ func (d *Database) ReplaceTTSChannelConfig(config *models.TTSChannelConfig) erro
 	return nil
 }
 
+// UpsertTTSChannelID updates only the configured TTS channel for one guild.
+func (d *Database) UpsertTTSChannelID(guildID, channelID string) error {
+	query := `
+		INSERT INTO tts_channels (guild_id, channel_id, enabled)
+		VALUES ($1, $2, TRUE)
+		ON CONFLICT(guild_id)
+		DO UPDATE SET
+			channel_id = EXCLUDED.channel_id,
+			enabled = TRUE,
+			updated_at = CURRENT_TIMESTAMP
+	`
+
+	if _, err := d.db.Exec(query, guildID, channelID); err != nil {
+		return fmt.Errorf("failed to upsert TTS channel ID: %w", err)
+	}
+
+	return nil
+}
+
+// UpsertTTSBotRoleID updates only the qualifying bot role for one guild.
+func (d *Database) UpsertTTSBotRoleID(guildID, roleID string) error {
+	query := `
+		INSERT INTO tts_channels (guild_id, bot_role_id, enabled)
+		VALUES ($1, $2, TRUE)
+		ON CONFLICT(guild_id)
+		DO UPDATE SET
+			bot_role_id = EXCLUDED.bot_role_id,
+			enabled = TRUE,
+			updated_at = CURRENT_TIMESTAMP
+	`
+
+	if _, err := d.db.Exec(query, guildID, roleID); err != nil {
+		return fmt.Errorf("failed to upsert TTS bot role ID: %w", err)
+	}
+
+	return nil
+}
+
+// UpsertTTSChatRoleID updates only the managed chat role for one guild.
+func (d *Database) UpsertTTSChatRoleID(guildID, roleID string) error {
+	query := `
+		INSERT INTO tts_channels (guild_id, chat_role_id, enabled)
+		VALUES ($1, $2, TRUE)
+		ON CONFLICT(guild_id)
+		DO UPDATE SET
+			chat_role_id = EXCLUDED.chat_role_id,
+			enabled = TRUE,
+			updated_at = CURRENT_TIMESTAMP
+	`
+
+	if _, err := d.db.Exec(query, guildID, roleID); err != nil {
+		return fmt.Errorf("failed to upsert TTS chat role ID: %w", err)
+	}
+
+	return nil
+}
+
 // ListTTSRoleGrants returns the tracked bot-managed TTS chat-role grants for one guild.
 func (d *Database) ListTTSRoleGrants(guildID string) ([]*models.TTSRoleGrant, error) {
 	rows, err := d.db.Query(`

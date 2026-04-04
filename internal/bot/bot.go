@@ -64,6 +64,9 @@ type Bot struct {
 	listAllTTSChannelConfigsFn                               func() ([]*models.TTSChannel, error)
 	listAllTTSRoleGrantGuildIDsFn                            func() ([]string, error)
 	replaceTTSChannelConfigFn                                func(config *models.TTSChannelConfig) error
+	upsertTTSChannelIDFn                                     func(guildID, channelID string) error
+	upsertTTSBotRoleIDFn                                     func(guildID, roleID string) error
+	upsertTTSChatRoleIDFn                                    func(guildID, roleID string) error
 	listTTSRoleGrantsFn                                      func(guildID string) ([]*models.TTSRoleGrant, error)
 	upsertTTSRoleGrantFn                                     func(grant *models.TTSRoleGrant) error
 	deleteTTSRoleGrantFn                                     func(guildID, userID, roleID string) error
@@ -121,6 +124,7 @@ type Bot struct {
 	loadPersistentTTSAccessDataFn                            func() error
 	reconcileGuildTTSAccessFn                                func(guildID string) error
 	scheduleGuildTTSAccessReconcileFn                        func(guildID string)
+	scheduleGuildTTSAccessStartupReconcileFn                 func(guildID string)
 	afterBeginCleanupStopFn                                  func(taskKey string)
 	afterConditionalCleanupTaskSetFn                         func(taskKey string, task *CleanupTask)
 }
@@ -157,7 +161,8 @@ type messageCreateRecoveryState struct {
 }
 
 type guildTTSAccessReconcileState struct {
-	pending bool
+	pending                         bool
+	pendingAllowTrackedGrantCleanup bool
 }
 
 type persistentDataRecoveryState struct{}
@@ -804,6 +809,39 @@ func (b *Bot) replaceTTSChannelConfig(config *models.TTSChannelConfig) error {
 	return b.db.ReplaceTTSChannelConfig(config)
 }
 
+func (b *Bot) upsertTTSChannelID(guildID, channelID string) error {
+	if b.upsertTTSChannelIDFn != nil {
+		return b.upsertTTSChannelIDFn(guildID, channelID)
+	}
+	if b.db == nil {
+		return fmt.Errorf("database is unavailable")
+	}
+
+	return b.db.UpsertTTSChannelID(guildID, channelID)
+}
+
+func (b *Bot) upsertTTSBotRoleID(guildID, roleID string) error {
+	if b.upsertTTSBotRoleIDFn != nil {
+		return b.upsertTTSBotRoleIDFn(guildID, roleID)
+	}
+	if b.db == nil {
+		return fmt.Errorf("database is unavailable")
+	}
+
+	return b.db.UpsertTTSBotRoleID(guildID, roleID)
+}
+
+func (b *Bot) upsertTTSChatRoleID(guildID, roleID string) error {
+	if b.upsertTTSChatRoleIDFn != nil {
+		return b.upsertTTSChatRoleIDFn(guildID, roleID)
+	}
+	if b.db == nil {
+		return fmt.Errorf("database is unavailable")
+	}
+
+	return b.db.UpsertTTSChatRoleID(guildID, roleID)
+}
+
 func (b *Bot) listTTSRoleGrants(guildID string) ([]*models.TTSRoleGrant, error) {
 	if b.listTTSRoleGrantsFn != nil {
 		return b.listTTSRoleGrantsFn(guildID)
@@ -863,7 +901,7 @@ func (b *Bot) loadPersistentTTSAccessData() error {
 		}
 
 		scheduledGuilds[guildID] = struct{}{}
-		b.scheduleGuildTTSAccessReconcile(guildID)
+		b.scheduleGuildTTSAccessStartupReconcile(guildID)
 	}
 	for _, guildID := range grantGuildIDs {
 		guildID = strings.TrimSpace(guildID)
@@ -873,13 +911,17 @@ func (b *Bot) loadPersistentTTSAccessData() error {
 		if _, ok := scheduledGuilds[guildID]; ok {
 			continue
 		}
-		b.scheduleGuildTTSAccessReconcile(guildID)
+		b.scheduleGuildTTSAccessStartupReconcile(guildID)
 	}
 
 	return nil
 }
 
 func (b *Bot) reconcileGuildTTSAccess(guildID string) error {
+	return b.reconcileGuildTTSAccessWithCleanupMode(guildID, true)
+}
+
+func (b *Bot) reconcileGuildTTSAccessWithCleanupMode(guildID string, allowTrackedGrantCleanup bool) error {
 	if b.reconcileGuildTTSAccessFn != nil {
 		return b.reconcileGuildTTSAccessFn(guildID)
 	}
@@ -1035,6 +1077,10 @@ func (b *Bot) reconcileGuildTTSAccess(guildID string) error {
 			if _, ok := desiredUsers[grantUserID]; ok {
 				continue
 			}
+		}
+
+		if active && !allowTrackedGrantCleanup {
+			continue
 		}
 
 		if err := b.removeMemberRole(guildID, grantUserID, grantRoleID); err != nil {
@@ -1385,6 +1431,20 @@ func (b *Bot) scheduleGuildTTSAccessReconcile(guildID string) {
 		return
 	}
 
+	b.scheduleGuildTTSAccessReconcileWithCleanupMode(guildID, true)
+}
+
+func (b *Bot) scheduleGuildTTSAccessStartupReconcile(guildID string) {
+	if b.scheduleGuildTTSAccessStartupReconcileFn != nil {
+		b.scheduleGuildTTSAccessStartupReconcileFn(guildID)
+		return
+	}
+
+	b.scheduleGuildTTSAccessReconcileWithCleanupMode(guildID, false)
+}
+
+func (b *Bot) scheduleGuildTTSAccessReconcileWithCleanupMode(guildID string, allowTrackedGrantCleanup bool) {
+
 	guildID = strings.TrimSpace(guildID)
 	if guildID == "" {
 		return
@@ -1394,20 +1454,20 @@ func (b *Bot) scheduleGuildTTSAccessReconcile(guildID string) {
 	if ctx.Err() != nil {
 		return
 	}
-	if !b.tryBeginGuildTTSAccessReconcile(guildID) {
+	if !b.tryBeginGuildTTSAccessReconcile(guildID, allowTrackedGrantCleanup) {
 		return
 	}
 
 	go func() {
 		defer b.completeGuildTTSAccessReconcile(guildID)
 
-		if err := b.reconcileGuildTTSAccess(guildID); err != nil && ctx.Err() == nil {
+		if err := b.reconcileGuildTTSAccessWithCleanupMode(guildID, allowTrackedGrantCleanup); err != nil && ctx.Err() == nil {
 			logger.Warn("Failed to reconcile TTS access for guild %s: %v", guildID, err)
 		}
 	}()
 }
 
-func (b *Bot) tryBeginGuildTTSAccessReconcile(guildID string) bool {
+func (b *Bot) tryBeginGuildTTSAccessReconcile(guildID string, allowTrackedGrantCleanup bool) bool {
 	b.guildTTSAccessReconcilesMux.Lock()
 	defer b.guildTTSAccessReconcilesMux.Unlock()
 
@@ -1416,6 +1476,7 @@ func (b *Bot) tryBeginGuildTTSAccessReconcile(guildID string) bool {
 	}
 	if state, exists := b.guildTTSAccessReconciles[guildID]; exists {
 		state.pending = true
+		state.pendingAllowTrackedGrantCleanup = state.pendingAllowTrackedGrantCleanup || allowTrackedGrantCleanup
 		return false
 	}
 
@@ -1426,32 +1487,34 @@ func (b *Bot) tryBeginGuildTTSAccessReconcile(guildID string) bool {
 func (b *Bot) completeGuildTTSAccessReconcile(guildID string) {
 	ctx := b.backgroundContext()
 	for {
-		shouldRerun := b.finishGuildTTSAccessReconcile(guildID)
+		shouldRerun, allowTrackedGrantCleanup := b.finishGuildTTSAccessReconcile(guildID)
 		if !shouldRerun || ctx.Err() != nil {
 			return
 		}
 
-		if err := b.reconcileGuildTTSAccess(guildID); err != nil && ctx.Err() == nil {
+		if err := b.reconcileGuildTTSAccessWithCleanupMode(guildID, allowTrackedGrantCleanup); err != nil && ctx.Err() == nil {
 			logger.Warn("Failed to reconcile TTS access for guild %s: %v", guildID, err)
 		}
 	}
 }
 
-func (b *Bot) finishGuildTTSAccessReconcile(guildID string) bool {
+func (b *Bot) finishGuildTTSAccessReconcile(guildID string) (bool, bool) {
 	b.guildTTSAccessReconcilesMux.Lock()
 	defer b.guildTTSAccessReconcilesMux.Unlock()
 
 	state, exists := b.guildTTSAccessReconciles[guildID]
 	if !exists {
-		return false
+		return false, false
 	}
 	if state.pending {
+		allowTrackedGrantCleanup := state.pendingAllowTrackedGrantCleanup
 		state.pending = false
-		return true
+		state.pendingAllowTrackedGrantCleanup = false
+		return true, allowTrackedGrantCleanup
 	}
 
 	delete(b.guildTTSAccessReconciles, guildID)
-	return false
+	return false, false
 }
 
 func (b *Bot) ensureMessageExpiryIfTimerConfigMatches(expiry *models.MessageExpiry, expectedInterval int, expectedConfigGeneration int64) (bool, error) {

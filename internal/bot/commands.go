@@ -1041,6 +1041,10 @@ func (b *Bot) triggerTTSAccessReconcileAfterConfigSave(guildID string) {
 	b.scheduleGuildTTSAccessReconcile(guildID)
 }
 
+func appendTTSConfigReloadFallbackNotice(description string) string {
+	return description + "\n\n설정 저장은 완료되었습니다. 현재 전체 설정 상태를 다시 확인하지 못했지만, 동기화가 예약되었습니다."
+}
+
 func (b *Bot) handleTTSChannel(s *discordgo.Session, i *discordgo.InteractionCreate, options []*discordgo.ApplicationCommandInteractionDataOption) {
 	if err := b.respondInteractionDeferred(s, i); err != nil {
 		b.respondWithEmbed(s, i, "❌ 오류", "명령어 처리 중 오류가 발생했습니다.", 0xED4245, true)
@@ -1060,33 +1064,26 @@ func (b *Bot) handleTTSChannel(s *discordgo.Session, i *discordgo.InteractionCre
 		return
 	}
 
-	existingConfig, err := b.getTTSChannelConfig(channel.GuildID)
-	if err != nil {
-		logger.Error("Failed to load TTS channel config for guild %s: %v", channel.GuildID, err)
-		b.followUpWithEmbed(s, i, "❌ 오류", "TTS 채널 설정을 불러오는 중 오류가 발생했습니다.", 0xED4245)
-		return
-	}
-
 	selectedChannelID := channel.ID
-	config := &models.TTSChannelConfig{
-		GuildID:   channel.GuildID,
-		ChannelID: &selectedChannelID,
-		Enabled:   true,
-	}
-	if existingConfig != nil {
-		config.BotRoleID = existingConfig.BotRoleID
-		config.ChatRoleID = existingConfig.ChatRoleID
-	}
-
-	if err := b.replaceTTSChannelConfig(config); err != nil {
+	if err := b.upsertTTSChannelID(channel.GuildID, selectedChannelID); err != nil {
 		logger.Error("Failed to save TTS channel config for guild %s: %v", channel.GuildID, err)
 		b.followUpWithEmbed(s, i, "❌ 오류", "TTS 채널 설정을 저장하지 못했습니다.", 0xED4245)
 		return
 	}
 	b.triggerTTSAccessReconcileAfterConfigSave(channel.GuildID)
+	config, err := b.getTTSChannelConfig(channel.GuildID)
+	configSnapshotKnown := err == nil && config != nil
+	if err != nil {
+		logger.Warn("Failed to reload TTS channel config for guild %s after save, continuing with fallback response: %v", channel.GuildID, err)
+	}
+	if config == nil {
+		config = &models.TTSChannel{GuildID: channel.GuildID, ChannelID: &selectedChannelID, Enabled: true}
+	}
 
 	description := fmt.Sprintf("**선택한 채널**: %s", channel.Mention())
-	if config.BotRoleID != nil && config.ChatRoleID != nil {
+	if !configSnapshotKnown {
+		description = appendTTSConfigReloadFallbackNotice(description)
+	} else if config.BotRoleID != nil && config.ChatRoleID != nil {
 		description += "\n**설정 상태**: 완료\n\n봇 역할과 채팅 역할까지 모두 설정되어 있습니다."
 	} else {
 		missing := make([]string, 0, 2)
@@ -1114,39 +1111,44 @@ func (b *Bot) handleTTSBotRole(s *discordgo.Session, i *discordgo.InteractionCre
 	}
 
 	var roleID string
+	roleFound := false
 	for _, opt := range options {
 		if opt.Name == "역할" {
-			roleID = opt.Value.(string)
+			roleFound = true
+			value, ok := opt.Value.(string)
+			if !ok {
+				b.followUpWithEmbed(s, i, "❌ 오류", "역할을 찾을 수 없습니다.", 0xED4245)
+				return
+			}
+			roleID = strings.TrimSpace(value)
+			break
 		}
 	}
-
-	existingConfig, err := b.getTTSChannelConfig(guildID)
-	if err != nil {
-		logger.Error("Failed to load TTS channel config for guild %s: %v", guildID, err)
-		b.followUpWithEmbed(s, i, "❌ 오류", "TTS 채널 설정을 불러오는 중 오류가 발생했습니다.", 0xED4245)
+	if !roleFound || roleID == "" {
+		b.followUpWithEmbed(s, i, "❌ 오류", "역할을 찾을 수 없습니다.", 0xED4245)
 		return
 	}
 
 	selectedRoleID := roleID
-	config := &models.TTSChannelConfig{
-		GuildID:   guildID,
-		BotRoleID: &selectedRoleID,
-		Enabled:   true,
-	}
-	if existingConfig != nil {
-		config.ChannelID = existingConfig.ChannelID
-		config.ChatRoleID = existingConfig.ChatRoleID
-	}
-
-	if err := b.replaceTTSChannelConfig(config); err != nil {
+	if err := b.upsertTTSBotRoleID(guildID, selectedRoleID); err != nil {
 		logger.Error("Failed to save TTS bot role config for guild %s: %v", guildID, err)
 		b.followUpWithEmbed(s, i, "❌ 오류", "TTS 봇 역할 설정을 저장하지 못했습니다.", 0xED4245)
 		return
 	}
 	b.triggerTTSAccessReconcileAfterConfigSave(guildID)
+	config, err := b.getTTSChannelConfig(guildID)
+	configSnapshotKnown := err == nil && config != nil
+	if err != nil {
+		logger.Warn("Failed to reload TTS channel config for guild %s after save, continuing with fallback response: %v", guildID, err)
+	}
+	if config == nil {
+		config = &models.TTSChannel{GuildID: guildID, BotRoleID: &selectedRoleID, Enabled: true}
+	}
 
 	description := fmt.Sprintf("**선택한 봇 역할**: <@&%s>", roleID)
-	if config.ChannelID != nil && config.ChatRoleID != nil {
+	if !configSnapshotKnown {
+		description = appendTTSConfigReloadFallbackNotice(description)
+	} else if config.ChannelID != nil && config.ChatRoleID != nil {
 		description += "\n**설정 상태**: 완료\n\n채널과 채팅 역할까지 모두 설정되어 있습니다."
 	} else {
 		missing := make([]string, 0, 2)
@@ -1203,33 +1205,26 @@ func (b *Bot) handleTTSChatRole(s *discordgo.Session, i *discordgo.InteractionCr
 		return
 	}
 
-	existingConfig, err := b.getTTSChannelConfig(guildID)
-	if err != nil {
-		logger.Error("Failed to load TTS channel config for guild %s: %v", guildID, err)
-		b.followUpWithEmbed(s, i, "❌ 오류", "TTS 채널 설정을 불러오는 중 오류가 발생했습니다.", 0xED4245)
-		return
-	}
-
 	selectedRoleID := selectedRole.ID
-	config := &models.TTSChannelConfig{
-		GuildID:    guildID,
-		ChatRoleID: &selectedRoleID,
-		Enabled:    true,
-	}
-	if existingConfig != nil {
-		config.ChannelID = existingConfig.ChannelID
-		config.BotRoleID = existingConfig.BotRoleID
-	}
-
-	if err := b.replaceTTSChannelConfig(config); err != nil {
+	if err := b.upsertTTSChatRoleID(guildID, selectedRoleID); err != nil {
 		logger.Error("Failed to save TTS chat role config for guild %s: %v", guildID, err)
 		b.followUpWithEmbed(s, i, "❌ 오류", "TTS 채팅 역할 설정을 저장하지 못했습니다.", 0xED4245)
 		return
 	}
 	b.triggerTTSAccessReconcileAfterConfigSave(guildID)
+	config, err := b.getTTSChannelConfig(guildID)
+	configSnapshotKnown := err == nil && config != nil
+	if err != nil {
+		logger.Warn("Failed to reload TTS channel config for guild %s after save, continuing with fallback response: %v", guildID, err)
+	}
+	if config == nil {
+		config = &models.TTSChannel{GuildID: guildID, ChatRoleID: &selectedRoleID, Enabled: true}
+	}
 
 	description := fmt.Sprintf("**선택한 채팅 역할**: <@&%s>", selectedRole.ID)
-	if config.ChannelID != nil && config.BotRoleID != nil {
+	if !configSnapshotKnown {
+		description = appendTTSConfigReloadFallbackNotice(description)
+	} else if config.ChannelID != nil && config.BotRoleID != nil {
 		description += "\n**설정 상태**: 완료\n\n채널과 봇 역할까지 모두 설정되어 있습니다."
 	} else {
 		missing := make([]string, 0, 2)
