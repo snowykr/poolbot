@@ -5053,6 +5053,16 @@ func TestOnMessageCreateConfigLookupFailureRecoversAffectedTimerChannelOnly(t *t
 	if got := configLookups.Load(); got != 2 {
 		t.Fatalf("expected one failed lookup and one scoped recovery lookup, got %d", got)
 	}
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		b.messageCreateRecoveriesMux.Lock()
+		_, exists := b.messageCreateRecoveries["guild-1:channel-1"]
+		b.messageCreateRecoveriesMux.Unlock()
+		if !exists {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
 	b.messageCreateRecoveriesMux.Lock()
 	defer b.messageCreateRecoveriesMux.Unlock()
 	if recoveryState := b.messageCreateRecoveries["guild-1:channel-1"]; recoveryState != nil {
