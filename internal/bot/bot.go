@@ -1934,7 +1934,7 @@ func isTerminalTTSRoleRemovalError(err error) bool {
 	}
 
 	switch restErr.Message.Code {
-	case discordgo.ErrCodeUnknownMember, discordgo.ErrCodeUnknownRole:
+	case discordgo.ErrCodeUnknownGuild, discordgo.ErrCodeUnknownMember, discordgo.ErrCodeUnknownRole:
 		return true
 	default:
 		return false

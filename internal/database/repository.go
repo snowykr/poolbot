@@ -542,7 +542,7 @@ func (d *Database) ListAllTTSRoleGrantGuildIDs() ([]string, error) {
 // ReplaceTTSChannelConfig overwrites the guild-scoped TTS access configuration for one guild.
 func (d *Database) ReplaceTTSChannelConfig(config *models.TTSChannelConfig) error {
 	if config == nil {
-		return fmt.Errorf("TTS channel config is nil")
+		return fmt.Errorf("tts channel config is nil")
 	}
 	normalizedChannelID := normalizeTrimmedOptionalString(config.ChannelID)
 	normalizedBotRoleID := normalizeTrimmedOptionalString(config.BotRoleID)
@@ -691,7 +691,7 @@ func (d *Database) ListTTSRoleGrants(guildID string) ([]*models.TTSRoleGrant, er
 // UpsertTTSRoleGrant inserts or refreshes one tracked bot-managed TTS chat-role grant.
 func (d *Database) UpsertTTSRoleGrant(grant *models.TTSRoleGrant) error {
 	if grant == nil {
-		return fmt.Errorf("TTS role grant is nil")
+		return fmt.Errorf("tts role grant is nil")
 	}
 	if strings.TrimSpace(grant.State) == "" {
 		grant.State = models.TTSRoleGrantStateTracked

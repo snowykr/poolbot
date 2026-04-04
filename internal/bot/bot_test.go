@@ -474,6 +474,13 @@ func TestReconcileTTSAccessDeletesTrackedGrantAfterTerminalCleanupFailure(t *tes
 		err  error
 	}{
 		{
+			name: "unknown guild",
+			err: &discordgo.RESTError{
+				Response: &http.Response{StatusCode: http.StatusNotFound},
+				Message:  &discordgo.APIErrorMessage{Code: discordgo.ErrCodeUnknownGuild, Message: "Unknown Guild"},
+			},
+		},
+		{
 			name: "unknown member",
 			err: &discordgo.RESTError{
 				Response: &http.Response{StatusCode: http.StatusNotFound},
@@ -1350,6 +1357,72 @@ func TestStartupTTSReconcileRemovesTrackedGrantsForIncompleteConfig(t *testing.T
 	}
 	if len(deletedGrants) != 1 || deletedGrants["tracked-user"] != "role-chat" {
 		t.Fatalf("expected incomplete startup config to delete only tracked grants, got %v", deletedGrants)
+	}
+}
+
+func TestLoadPersistentTTSAccessDataDeletesTrackedGrantAfterUnknownGuildCleanupFailure(t *testing.T) {
+	b := newTestBot()
+	b.listAllTTSChannelConfigsFn = func() ([]*models.TTSChannel, error) {
+		return nil, nil
+	}
+	b.listAllTTSRoleGrantGuildIDsFn = func() ([]string, error) {
+		return []string{"missing-guild"}, nil
+	}
+	b.getTTSChannelConfigFn = func(guildID string) (*models.TTSChannel, error) {
+		if guildID != "missing-guild" {
+			t.Fatalf("unexpected TTS config lookup guild %s", guildID)
+		}
+		return nil, nil
+	}
+	b.listTTSRoleGrantsFn = func(guildID string) ([]*models.TTSRoleGrant, error) {
+		if guildID != "missing-guild" {
+			t.Fatalf("unexpected tracked-grant lookup guild %s", guildID)
+		}
+		return []*models.TTSRoleGrant{{GuildID: guildID, UserID: "tracked-user", RoleID: "role-chat", State: models.TTSRoleGrantStateTracked}}, nil
+	}
+	reconcileStartup := func(guildID string) {
+		if err := b.reconcileGuildTTSAccessWithCleanupMode(guildID, false); err != nil {
+			t.Fatalf("startup unknown-guild reconcile returned error: %v", err)
+		}
+	}
+	b.scheduleGuildTTSAccessReconcileFn = reconcileStartup
+	b.scheduleGuildTTSAccessStartupReconcileFn = reconcileStartup
+	removeCalls := 0
+	b.removeMemberRoleFn = func(guildID, userID, roleID string) error {
+		removeCalls++
+		if guildID != "missing-guild" || userID != "tracked-user" || roleID != "role-chat" {
+			t.Fatalf("unexpected unknown-guild cleanup args: %s/%s/%s", guildID, userID, roleID)
+		}
+		return &discordgo.RESTError{
+			Response: &http.Response{StatusCode: http.StatusNotFound},
+			Message:  &discordgo.APIErrorMessage{Code: discordgo.ErrCodeUnknownGuild, Message: "Unknown Guild"},
+		}
+	}
+	deleted := false
+	b.deleteTTSRoleGrantFn = func(guildID, userID, roleID string) error {
+		if guildID != "missing-guild" || userID != "tracked-user" || roleID != "role-chat" {
+			t.Fatalf("unexpected unknown-guild tracked-grant delete args: %s/%s/%s", guildID, userID, roleID)
+		}
+		deleted = true
+		return nil
+	}
+	b.addMemberRoleFn = func(guildID, userID, roleID string) error {
+		t.Fatalf("startup unknown-guild cleanup should not add roles: %s/%s/%s", guildID, userID, roleID)
+		return nil
+	}
+	b.upsertTTSRoleGrantFn = func(grant *models.TTSRoleGrant) error {
+		t.Fatalf("startup unknown-guild cleanup should not upsert grants: %+v", grant)
+		return nil
+	}
+
+	if err := b.loadPersistentTTSAccessData(); err != nil {
+		t.Fatalf("loadPersistentTTSAccessData returned error: %v", err)
+	}
+	if removeCalls != 1 {
+		t.Fatalf("expected one unknown-guild cleanup attempt, got %d", removeCalls)
+	}
+	if !deleted {
+		t.Fatal("expected startup unknown-guild cleanup failure to still delete stale tracked grant")
 	}
 }
 
