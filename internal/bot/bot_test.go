@@ -421,18 +421,25 @@ func TestReconcileTTSAccessSkipsManualUntrackedRoleHolders(t *testing.T) {
 func TestOnVoiceStateUpdateReconcilesEligibleChannel(t *testing.T) {
 	b := newTestBot()
 
-	reconciled := make(chan string, 2)
-	b.reconcileGuildTTSAccessFn = func(guildID string) error {
-		reconciled <- guildID
+	type reconcileCall struct {
+		guildID                  string
+		allowTrackedGrantCleanup bool
+	}
+	reconciled := make(chan reconcileCall, 2)
+	b.reconcileGuildTTSAccessFn = func(guildID string, allowTrackedGrantCleanup bool) error {
+		reconciled <- reconcileCall{guildID: guildID, allowTrackedGrantCleanup: allowTrackedGrantCleanup}
 		return nil
 	}
 
 	b.onVoiceStateUpdate(nil, &discordgo.VoiceStateUpdate{VoiceState: &discordgo.VoiceState{GuildID: "guild-1"}})
 
 	select {
-	case guildID := <-reconciled:
-		if guildID != "guild-1" {
-			t.Fatalf("expected guild-1 reconcile, got %s", guildID)
+	case call := <-reconciled:
+		if call.guildID != "guild-1" {
+			t.Fatalf("expected guild-1 reconcile, got %s", call.guildID)
+		}
+		if !call.allowTrackedGrantCleanup {
+			t.Fatal("expected live voice-state reconcile to preserve destructive cleanup mode")
 		}
 	case <-time.After(time.Second):
 		t.Fatal("expected voice state update to schedule reconciliation")
@@ -465,9 +472,12 @@ func TestOnVoiceStateUpdateCoalescesConcurrentEvents(t *testing.T) {
 	releaseFirst := make(chan struct{})
 	var reconcileCalls int32
 
-	b.reconcileGuildTTSAccessFn = func(guildID string) error {
+	b.reconcileGuildTTSAccessFn = func(guildID string, allowTrackedGrantCleanup bool) error {
 		if guildID != "guild-1" {
 			t.Fatalf("unexpected reconcile guild %s", guildID)
+		}
+		if !allowTrackedGrantCleanup {
+			t.Fatal("expected live voice-state reconcile to retain destructive cleanup mode")
 		}
 
 		switch atomic.AddInt32(&reconcileCalls, 1) {
@@ -543,6 +553,37 @@ func TestOnVoiceStateUpdateCoalescesConcurrentEvents(t *testing.T) {
 	}
 }
 
+func TestReconcileTTSAccessHookReceivesCleanupMode(t *testing.T) {
+	b := newTestBot()
+
+	type reconcileCall struct {
+		guildID                  string
+		allowTrackedGrantCleanup bool
+	}
+	var calls []reconcileCall
+	b.reconcileGuildTTSAccessFn = func(guildID string, allowTrackedGrantCleanup bool) error {
+		calls = append(calls, reconcileCall{guildID: guildID, allowTrackedGrantCleanup: allowTrackedGrantCleanup})
+		return nil
+	}
+
+	if err := b.reconcileGuildTTSAccessWithCleanupMode("guild-startup", false); err != nil {
+		t.Fatalf("reconcileGuildTTSAccessWithCleanupMode returned error: %v", err)
+	}
+	if err := b.reconcileGuildTTSAccess("guild-live"); err != nil {
+		t.Fatalf("reconcileGuildTTSAccess returned error: %v", err)
+	}
+
+	if len(calls) != 2 {
+		t.Fatalf("expected two injected reconcile calls, got %d", len(calls))
+	}
+	if calls[0].guildID != "guild-startup" || calls[0].allowTrackedGrantCleanup {
+		t.Fatalf("expected startup-safe reconcile hook call, got %+v", calls[0])
+	}
+	if calls[1].guildID != "guild-live" || !calls[1].allowTrackedGrantCleanup {
+		t.Fatalf("expected live destructive reconcile hook call, got %+v", calls[1])
+	}
+}
+
 func TestGuildTTSAccessReconcileCoalescesStartupSafeRunIntoDestructiveRerun(t *testing.T) {
 	b := newTestBot()
 
@@ -573,9 +614,133 @@ func TestGuildTTSAccessReconcileCoalescesStartupSafeRunIntoDestructiveRerun(t *t
 	}
 }
 
+func TestGuildTTSAccessReconcileCoalescesDestructiveRunIntoStartupSafeRerun(t *testing.T) {
+	b := newTestBot()
+
+	if !b.tryBeginGuildTTSAccessReconcile("guild-1", true) {
+		t.Fatal("expected destructive reconcile to begin")
+	}
+	if b.tryBeginGuildTTSAccessReconcile("guild-1", false) {
+		t.Fatal("expected startup-safe reconcile request to coalesce while destructive run is active")
+	}
+
+	shouldRerun, allowTrackedGrantCleanup := b.finishGuildTTSAccessReconcile("guild-1")
+	if !shouldRerun {
+		t.Fatal("expected coalesced rerun after destructive reconcile")
+	}
+	if !allowTrackedGrantCleanup {
+		t.Fatal("expected destructive cleanup capability to survive startup-safe coalescing")
+	}
+
+	shouldRerun, allowTrackedGrantCleanup = b.finishGuildTTSAccessReconcile("guild-1")
+	if shouldRerun || allowTrackedGrantCleanup {
+		t.Fatalf("expected reconcile state to clear after queued rerun, got rerun=%t cleanup=%t", shouldRerun, allowTrackedGrantCleanup)
+	}
+
+	b.guildTTSAccessReconcilesMux.Lock()
+	defer b.guildTTSAccessReconcilesMux.Unlock()
+	if len(b.guildTTSAccessReconciles) != 0 {
+		t.Fatalf("expected no remaining guild TTS reconcile state, got %+v", b.guildTTSAccessReconciles)
+	}
+}
+
+func TestOnGuildCreateStartupSafeRunIsUpgradedByLiveVoiceStateEvent(t *testing.T) {
+	b := newTestBot()
+
+	firstStarted := make(chan struct{})
+	secondStarted := make(chan struct{}, 1)
+	releaseFirst := make(chan struct{})
+	var reconcileCalls int32
+
+	b.reconcileGuildTTSAccessFn = func(guildID string, allowTrackedGrantCleanup bool) error {
+		if guildID != "guild-1" {
+			t.Fatalf("unexpected reconcile guild %s", guildID)
+		}
+
+		switch atomic.AddInt32(&reconcileCalls, 1) {
+		case 1:
+			if allowTrackedGrantCleanup {
+				t.Fatal("expected GuildCreate-triggered reconcile to start in startup-safe cleanup mode")
+			}
+			close(firstStarted)
+			<-releaseFirst
+		case 2:
+			if !allowTrackedGrantCleanup {
+				t.Fatal("expected live voice-state event to upgrade queued rerun to destructive cleanup mode")
+			}
+			select {
+			case secondStarted <- struct{}{}:
+			default:
+			}
+		default:
+			return fmt.Errorf("unexpected extra reconcile run")
+		}
+
+		return nil
+	}
+
+	b.onGuildCreate(nil, &discordgo.GuildCreate{Guild: &discordgo.Guild{ID: "guild-1"}})
+
+	select {
+	case <-firstStarted:
+	case <-time.After(time.Second):
+		t.Fatal("expected GuildCreate event to start startup-safe reconcile")
+	}
+
+	b.onVoiceStateUpdate(nil, &discordgo.VoiceStateUpdate{VoiceState: &discordgo.VoiceState{GuildID: "guild-1"}})
+
+	select {
+	case <-secondStarted:
+		t.Fatal("expected live voice-state event to coalesce while startup-safe reconcile is active")
+	default:
+	}
+
+	b.guildTTSAccessReconcilesMux.Lock()
+	state := b.guildTTSAccessReconciles["guild-1"]
+	b.guildTTSAccessReconcilesMux.Unlock()
+	if state == nil {
+		t.Fatal("expected in-flight guild reconcile state to exist")
+	}
+	if !state.pending {
+		t.Fatal("expected live voice-state event to queue a rerun while startup-safe reconcile is active")
+	}
+	if !state.pendingAllowTrackedGrantCleanup {
+		t.Fatal("expected queued rerun to preserve destructive cleanup capability after live voice-state event")
+	}
+
+	close(releaseFirst)
+
+	select {
+	case <-secondStarted:
+	case <-time.After(time.Second):
+		t.Fatal("expected upgraded destructive rerun after startup-safe reconcile finishes")
+	}
+
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		b.guildTTSAccessReconcilesMux.Lock()
+		_, exists := b.guildTTSAccessReconciles["guild-1"]
+		b.guildTTSAccessReconcilesMux.Unlock()
+		if !exists {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	b.guildTTSAccessReconcilesMux.Lock()
+	_, exists := b.guildTTSAccessReconciles["guild-1"]
+	b.guildTTSAccessReconcilesMux.Unlock()
+	if exists {
+		t.Fatal("expected guild reconcile state to clear after upgraded rerun finishes")
+	}
+	if got := atomic.LoadInt32(&reconcileCalls); got != 2 {
+		t.Fatalf("expected exactly two reconciles for GuildCreate plus live voice-state burst, got %d", got)
+	}
+}
+
 func TestOnVoiceStateUpdateIgnoresBlankGuildID(t *testing.T) {
 	b := newTestBot()
-	b.reconcileGuildTTSAccessFn = func(string) error {
+	b.reconcileGuildTTSAccessFn = func(string, bool) error {
 		t.Fatal("blank guild ID should not reconcile")
 		return nil
 	}
@@ -849,6 +1014,88 @@ func TestLoadPersistentTTSAccessDataDoesNotRemoveTrackedGrantsWhenVoiceStateCach
 
 	if err := b.loadPersistentTTSAccessData(); err != nil {
 		t.Fatalf("loadPersistentTTSAccessData returned error: %v", err)
+	}
+}
+
+func TestOnGuildCreateReconcilesHydratedVoiceStateAfterColdStartup(t *testing.T) {
+	b := newTestBot()
+	b.session = newTTSReconcileSession(t, "guild-1",
+		[]*discordgo.Member{
+			{GuildID: "guild-1", User: &discordgo.User{ID: "bot-holder"}, Roles: []string{"role-bot"}},
+			{GuildID: "guild-1", User: &discordgo.User{ID: "listener"}, Roles: nil},
+		},
+		nil,
+	)
+
+	channelID := "tts-channel"
+	botRoleID := "role-bot"
+	chatRoleID := "role-chat"
+	b.listAllTTSChannelConfigsFn = func() ([]*models.TTSChannel, error) {
+		return []*models.TTSChannel{{GuildID: "guild-1", ChannelID: &channelID, BotRoleID: &botRoleID, ChatRoleID: &chatRoleID, Enabled: true}}, nil
+	}
+	b.getTTSChannelConfigFn = func(guildID string) (*models.TTSChannel, error) {
+		if guildID != "guild-1" {
+			t.Fatalf("unexpected TTS config lookup guild %s", guildID)
+		}
+		return &models.TTSChannel{GuildID: guildID, ChannelID: &channelID, BotRoleID: &botRoleID, ChatRoleID: &chatRoleID, Enabled: true}, nil
+	}
+	b.listTTSRoleGrantsFn = func(string) ([]*models.TTSRoleGrant, error) {
+		return nil, nil
+	}
+
+	reconcileStartup := func(guildID string) {
+		if err := b.reconcileGuildTTSAccessWithCleanupMode(guildID, false); err != nil {
+			t.Fatalf("startup-safe hydrate reconcile returned error: %v", err)
+		}
+	}
+	b.scheduleGuildTTSAccessReconcileFn = reconcileStartup
+	b.scheduleGuildTTSAccessStartupReconcileFn = reconcileStartup
+	addedRoles := make(map[string]string)
+	b.addMemberRoleFn = func(guildID, userID, roleID string) error {
+		if guildID != "guild-1" || roleID != chatRoleID {
+			t.Fatalf("unexpected guild-create add args: %s/%s/%s", guildID, userID, roleID)
+		}
+		addedRoles[userID] = roleID
+		return nil
+	}
+	trackedUpserts := make(map[string]string)
+	b.upsertTTSRoleGrantFn = func(grant *models.TTSRoleGrant) error {
+		if grant.State == models.TTSRoleGrantStateTracked {
+			trackedUpserts[grant.UserID] = grant.RoleID
+		}
+		return nil
+	}
+	b.removeMemberRoleFn = func(guildID, userID, roleID string) error {
+		t.Fatalf("guild-create hydration should not remove roles: %s/%s/%s", guildID, userID, roleID)
+		return nil
+	}
+	b.deleteTTSRoleGrantFn = func(guildID, userID, roleID string) error {
+		t.Fatalf("guild-create hydration should not delete grants: %s/%s/%s", guildID, userID, roleID)
+		return nil
+	}
+
+	if err := b.loadPersistentTTSAccessData(); err != nil {
+		t.Fatalf("loadPersistentTTSAccessData returned error: %v", err)
+	}
+	if len(addedRoles) != 0 {
+		t.Fatalf("expected cold startup reconcile to defer grants until guild hydration, got %v", addedRoles)
+	}
+
+	hydratedVoiceStates := []*discordgo.VoiceState{
+		{GuildID: "guild-1", UserID: "bot-holder", ChannelID: "voice-1"},
+		{GuildID: "guild-1", UserID: "listener", ChannelID: "voice-1"},
+	}
+	if err := b.session.State.GuildAdd(&discordgo.Guild{ID: "guild-1", VoiceStates: hydratedVoiceStates}); err != nil {
+		t.Fatalf("failed to hydrate guild state: %v", err)
+	}
+
+	b.onGuildCreate(b.session, &discordgo.GuildCreate{Guild: &discordgo.Guild{ID: "guild-1", VoiceStates: hydratedVoiceStates}})
+
+	if len(addedRoles) != 2 || addedRoles["bot-holder"] != chatRoleID || addedRoles["listener"] != chatRoleID {
+		t.Fatalf("expected guild-create hydration to grant chat role to both voice occupants, got %v", addedRoles)
+	}
+	if len(trackedUpserts) != 2 || trackedUpserts["bot-holder"] != chatRoleID || trackedUpserts["listener"] != chatRoleID {
+		t.Fatalf("expected guild-create hydration to track both grants, got %v", trackedUpserts)
 	}
 }
 

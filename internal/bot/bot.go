@@ -122,7 +122,7 @@ type Bot struct {
 	sessionOpenFn                                            func() error
 	sessionCloseFn                                           func() error
 	loadPersistentTTSAccessDataFn                            func() error
-	reconcileGuildTTSAccessFn                                func(guildID string) error
+	reconcileGuildTTSAccessFn                                func(guildID string, allowTrackedGrantCleanup bool) error
 	scheduleGuildTTSAccessReconcileFn                        func(guildID string)
 	scheduleGuildTTSAccessStartupReconcileFn                 func(guildID string)
 	afterBeginCleanupStopFn                                  func(taskKey string)
@@ -161,6 +161,7 @@ type messageCreateRecoveryState struct {
 }
 
 type guildTTSAccessReconcileState struct {
+	activeAllowTrackedGrantCleanup  bool
 	pending                         bool
 	pendingAllowTrackedGrantCleanup bool
 }
@@ -293,6 +294,7 @@ func New(cfg *config.Config, db *database.Database) (*Bot, error) {
 	session.AddHandler(bot.onReady)
 	session.AddHandler(bot.onMessageCreate)
 	session.AddHandler(bot.onVoiceStateUpdate)
+	session.AddHandler(bot.onGuildCreate)
 	session.AddHandler(bot.onInteractionCreate)
 
 	return bot, nil
@@ -721,6 +723,14 @@ func (b *Bot) onVoiceStateUpdate(_ *discordgo.Session, voiceState *discordgo.Voi
 	b.scheduleGuildTTSAccessReconcile(voiceState.GuildID)
 }
 
+func (b *Bot) onGuildCreate(_ *discordgo.Session, guild *discordgo.GuildCreate) {
+	if guild == nil || guild.Guild == nil {
+		return
+	}
+
+	b.scheduleGuildTTSAccessStartupReconcile(guild.ID)
+}
+
 func normalizePersistedCleanupConfig(rawMode string, interval int) (string, error) {
 	normalizedMode, err := NormalizeCleanupMode(rawMode)
 	if err != nil {
@@ -923,7 +933,7 @@ func (b *Bot) reconcileGuildTTSAccess(guildID string) error {
 
 func (b *Bot) reconcileGuildTTSAccessWithCleanupMode(guildID string, allowTrackedGrantCleanup bool) error {
 	if b.reconcileGuildTTSAccessFn != nil {
-		return b.reconcileGuildTTSAccessFn(guildID)
+		return b.reconcileGuildTTSAccessFn(guildID, allowTrackedGrantCleanup)
 	}
 
 	guildID = strings.TrimSpace(guildID)
@@ -1480,7 +1490,7 @@ func (b *Bot) tryBeginGuildTTSAccessReconcile(guildID string, allowTrackedGrantC
 		return false
 	}
 
-	b.guildTTSAccessReconciles[guildID] = &guildTTSAccessReconcileState{}
+	b.guildTTSAccessReconciles[guildID] = &guildTTSAccessReconcileState{activeAllowTrackedGrantCleanup: allowTrackedGrantCleanup}
 	return true
 }
 
@@ -1507,7 +1517,8 @@ func (b *Bot) finishGuildTTSAccessReconcile(guildID string) (bool, bool) {
 		return false, false
 	}
 	if state.pending {
-		allowTrackedGrantCleanup := state.pendingAllowTrackedGrantCleanup
+		allowTrackedGrantCleanup := state.activeAllowTrackedGrantCleanup || state.pendingAllowTrackedGrantCleanup
+		state.activeAllowTrackedGrantCleanup = allowTrackedGrantCleanup
 		state.pending = false
 		state.pendingAllowTrackedGrantCleanup = false
 		return true, allowTrackedGrantCleanup
