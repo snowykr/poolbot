@@ -1047,6 +1047,10 @@ func appendTTSConfigReloadFallbackNotice(description string) string {
 	return description + "\n\n설정 저장은 완료되었습니다. 현재 전체 설정 상태를 다시 확인하지 못했지만, 동기화가 예약되었습니다."
 }
 
+func hasConfiguredTTSValue(value *string) bool {
+	return value != nil && strings.TrimSpace(*value) != ""
+}
+
 func (b *Bot) handleTTSChannel(s *discordgo.Session, i *discordgo.InteractionCreate, options []*discordgo.ApplicationCommandInteractionDataOption) {
 	if err := b.respondInteractionDeferred(s, i); err != nil {
 		b.respondWithEmbed(s, i, "❌ 오류", "명령어 처리 중 오류가 발생했습니다.", 0xED4245, true)
@@ -1085,14 +1089,14 @@ func (b *Bot) handleTTSChannel(s *discordgo.Session, i *discordgo.InteractionCre
 	description := fmt.Sprintf("**선택한 채널**: %s", channel.Mention())
 	if !configSnapshotKnown {
 		description = appendTTSConfigReloadFallbackNotice(description)
-	} else if config.BotRoleID != nil && config.ChatRoleID != nil {
+	} else if hasConfiguredTTSValue(config.BotRoleID) && hasConfiguredTTSValue(config.ChatRoleID) {
 		description += "\n**설정 상태**: 완료\n\n봇 역할과 채팅 역할까지 모두 설정되어 있습니다."
 	} else {
 		missing := make([]string, 0, 2)
-		if config.BotRoleID == nil {
+		if !hasConfiguredTTSValue(config.BotRoleID) {
 			missing = append(missing, "봇 역할")
 		}
-		if config.ChatRoleID == nil {
+		if !hasConfiguredTTSValue(config.ChatRoleID) {
 			missing = append(missing, "채팅 역할")
 		}
 		description += fmt.Sprintf("\n**설정 상태**: 역할 설정 대기 중\n\n아직 %s가 설정되지 않았습니다. 나중에 설정해도 됩니다.", strings.Join(missing, " 및 "))
@@ -1154,14 +1158,14 @@ func (b *Bot) handleTTSBotRole(s *discordgo.Session, i *discordgo.InteractionCre
 	description := fmt.Sprintf("**선택한 봇 역할**: <@&%s>", roleID)
 	if !configSnapshotKnown {
 		description = appendTTSConfigReloadFallbackNotice(description)
-	} else if config.ChannelID != nil && config.ChatRoleID != nil {
+	} else if hasConfiguredTTSValue(config.ChannelID) && hasConfiguredTTSValue(config.ChatRoleID) {
 		description += "\n**설정 상태**: 완료\n\n채널과 채팅 역할까지 모두 설정되어 있습니다."
 	} else {
 		missing := make([]string, 0, 2)
-		if config.ChannelID == nil {
+		if !hasConfiguredTTSValue(config.ChannelID) {
 			missing = append(missing, "TTS 채널")
 		}
-		if config.ChatRoleID == nil {
+		if !hasConfiguredTTSValue(config.ChatRoleID) {
 			missing = append(missing, "채팅 역할")
 		}
 		description += fmt.Sprintf("\n**설정 상태**: 역할 설정 대기 중\n\n아직 %s가 설정되지 않았습니다. 나중에 설정해도 됩니다.", strings.Join(missing, " 및 "))
@@ -1250,14 +1254,14 @@ func (b *Bot) handleTTSChatRole(s *discordgo.Session, i *discordgo.InteractionCr
 	description := fmt.Sprintf("**선택한 채팅 역할**: <@&%s>", selectedRole.ID)
 	if !configSnapshotKnown {
 		description = appendTTSConfigReloadFallbackNotice(description)
-	} else if config.ChannelID != nil && config.BotRoleID != nil {
+	} else if hasConfiguredTTSValue(config.ChannelID) && hasConfiguredTTSValue(config.BotRoleID) {
 		description += "\n**설정 상태**: 완료\n\n채널과 봇 역할까지 모두 설정되어 있습니다."
 	} else {
 		missing := make([]string, 0, 2)
-		if config.ChannelID == nil {
+		if !hasConfiguredTTSValue(config.ChannelID) {
 			missing = append(missing, "TTS 채널")
 		}
-		if config.BotRoleID == nil {
+		if !hasConfiguredTTSValue(config.BotRoleID) {
 			missing = append(missing, "봇 역할")
 		}
 		description += fmt.Sprintf("\n**설정 상태**: 역할 설정 대기 중\n\n아직 %s가 설정되지 않았습니다. 나중에 설정해도 됩니다.", strings.Join(missing, " 및 "))
