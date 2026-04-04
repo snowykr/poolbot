@@ -4040,6 +4040,7 @@ func waitForDatabaseClockAfter(t *testing.T, db *sql.DB, threshold time.Time) ti
 		if time.Now().After(deadline) {
 			t.Fatalf("database clock did not advance past %v before deadline", threshold)
 		}
+		time.Sleep(10 * time.Millisecond)
 	}
 }
 
