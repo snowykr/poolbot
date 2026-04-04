@@ -1467,7 +1467,7 @@ func nullableStringPtr(value sql.NullString) *string {
 		return nil
 	}
 
-	return &value.String
+	return normalizeTrimmedOptionalString(&value.String)
 }
 
 func newMessageExpiryLeaseToken() (string, error) {

@@ -250,6 +250,30 @@ func TestErrTTSAccessRoleIDsMustDifferUsesLowercaseMessage(t *testing.T) {
 	}
 }
 
+func TestNullableStringPtrTreatsBlankStringsAsNil(t *testing.T) {
+	t.Run("invalid stays nil", func(t *testing.T) {
+		if got := nullableStringPtr(sql.NullString{}); got != nil {
+			t.Fatalf("expected nil for invalid null string, got %q", *got)
+		}
+	})
+
+	t.Run("whitespace trims to nil", func(t *testing.T) {
+		if got := nullableStringPtr(sql.NullString{Valid: true, String: "  \t\n  "}); got != nil {
+			t.Fatalf("expected whitespace-only string to normalize to nil, got %q", *got)
+		}
+	})
+
+	t.Run("non-empty preserves trimmed value", func(t *testing.T) {
+		got := nullableStringPtr(sql.NullString{Valid: true, String: "  role-1  "})
+		if got == nil {
+			t.Fatal("expected non-empty string to remain configured")
+		}
+		if *got != "role-1" {
+			t.Fatalf("expected trimmed configured value, got %q", *got)
+		}
+	})
+}
+
 func TestUpsertTTSBotRoleIDRejectsMatchingExistingChatRole(t *testing.T) {
 	db := newTestDatabase(t)
 	insertPostgresTTSChannelConfig(t, db.db, &ttsChannelRow{
