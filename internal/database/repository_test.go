@@ -576,13 +576,16 @@ func TestReplaceTrackedTTSRoleGrant(t *testing.T) {
 		t.Fatalf("UpsertTTSRoleGrant returned error for initial grant: %v", err)
 	}
 
-	if _, err := db.db.Exec(`
-		UPDATE tts_role_grants
-		SET updated_at = created_at - interval '1 hour'
-		WHERE guild_id = $1 AND user_id = $2 AND role_id = $3
-	`, grant.GuildID, grant.UserID, grant.RoleID); err != nil {
-		t.Fatalf("failed to age tracked TTS role grant: %v", err)
+	beforeReplace, err := db.ListTTSRoleGrants("guild-1")
+	if err != nil {
+		t.Fatalf("ListTTSRoleGrants returned error before replacement upsert: %v", err)
 	}
+	if len(beforeReplace) != 1 {
+		t.Fatalf("expected one tracked TTS role grant before replacement, got %d", len(beforeReplace))
+	}
+	initialUpdatedAt := beforeReplace[0].UpdatedAt
+
+	time.Sleep(20 * time.Millisecond)
 
 	grant.State = models.TTSRoleGrantStateTracked
 	if err := db.UpsertTTSRoleGrant(grant); err != nil {
@@ -602,8 +605,8 @@ func TestReplaceTrackedTTSRoleGrant(t *testing.T) {
 	if grants[0].State != models.TTSRoleGrantStateTracked {
 		t.Fatalf("expected replacement upsert to persist tracked state, got %+v", grants[0])
 	}
-	if grants[0].UpdatedAt.Before(grants[0].CreatedAt) {
-		t.Fatalf("expected replacement upsert to refresh updated_at, got created_at=%v updated_at=%v", grants[0].CreatedAt, grants[0].UpdatedAt)
+	if !grants[0].UpdatedAt.After(initialUpdatedAt) {
+		t.Fatalf("expected replacement upsert to advance updated_at beyond %v, got %v", initialUpdatedAt, grants[0].UpdatedAt)
 	}
 
 	assertExactTTSRoleGrantRowCount(t, db.db, `SELECT COUNT(*) FROM tts_role_grants WHERE guild_id = 'guild-1'`, 1)
