@@ -24,6 +24,11 @@ type ttsChannelRow struct {
 	enabled    bool
 }
 
+const (
+	postgresChannelsUpdateBarrierLockID    = 2955616683
+	postgresTTSChannelsUpdateBarrierLockID = 2955616684
+)
+
 func TestPostgresLastActivityLockProof(t *testing.T) {
 	tc := newPostgresTestContainer(t)
 	db, err := New(tc.dsn)
@@ -184,11 +189,11 @@ func TestPostgresInactiveRearmDecisionDirectMethodPath(t *testing.T) {
 			_ = writerConn.Close()
 		}()
 
-		if _, err := holderConn.ExecContext(ctx, `SELECT pg_advisory_lock(2955616683)`); err != nil {
+		if _, err := holderConn.ExecContext(ctx, fmt.Sprintf(`SELECT pg_advisory_lock(%d)`, postgresChannelsUpdateBarrierLockID)); err != nil {
 			t.Fatalf("failed to acquire advisory barrier lock: %v", err)
 		}
 		defer func() {
-			_, _ = holderConn.ExecContext(context.Background(), `SELECT pg_advisory_unlock(2955616683)`)
+			_, _ = holderConn.ExecContext(context.Background(), fmt.Sprintf(`SELECT pg_advisory_unlock(%d)`, postgresChannelsUpdateBarrierLockID))
 		}()
 
 		installPostgresUpdateBarrier(t, db.DB())
@@ -245,7 +250,7 @@ func TestPostgresInactiveRearmDecisionDirectMethodPath(t *testing.T) {
 			t.Fatalf("expected lock timeout error from conflicting writer, got %v", writerErr)
 		}
 
-		if _, err := holderConn.ExecContext(ctx, `SELECT pg_advisory_unlock(2955616683)`); err != nil {
+		if _, err := holderConn.ExecContext(ctx, fmt.Sprintf(`SELECT pg_advisory_unlock(%d)`, postgresChannelsUpdateBarrierLockID)); err != nil {
 			t.Fatalf("failed to release advisory barrier lock: %v", err)
 		}
 
@@ -349,11 +354,11 @@ func TestPostgresConcurrentTTSRoleUpsertsMapDistinctRoleConstraint(t *testing.T)
 		_ = holderConn.Close()
 	}()
 
-	if _, err := holderConn.ExecContext(ctx, `SELECT pg_advisory_lock(2955616684)`); err != nil {
+	if _, err := holderConn.ExecContext(ctx, fmt.Sprintf(`SELECT pg_advisory_lock(%d)`, postgresTTSChannelsUpdateBarrierLockID)); err != nil {
 		t.Fatalf("failed to acquire TTS advisory barrier lock: %v", err)
 	}
 	defer func() {
-		_, _ = holderConn.ExecContext(context.Background(), `SELECT pg_advisory_unlock(2955616684)`)
+		_, _ = holderConn.ExecContext(context.Background(), fmt.Sprintf(`SELECT pg_advisory_unlock(%d)`, postgresTTSChannelsUpdateBarrierLockID))
 	}()
 
 	installPostgresTTSChannelsUpdateBarrier(t, botDB.DB())
@@ -378,7 +383,7 @@ func TestPostgresConcurrentTTSRoleUpsertsMapDistinctRoleConstraint(t *testing.T)
 
 	waitForBlockingPID(ctx, t, observerDB, chatPID, botPID)
 
-	if _, err := holderConn.ExecContext(ctx, `SELECT pg_advisory_unlock(2955616684)`); err != nil {
+	if _, err := holderConn.ExecContext(ctx, fmt.Sprintf(`SELECT pg_advisory_unlock(%d)`, postgresTTSChannelsUpdateBarrierLockID)); err != nil {
 		t.Fatalf("failed to release TTS advisory barrier lock: %v", err)
 	}
 
@@ -629,12 +634,12 @@ func assertPostgresChannelRow(t *testing.T, db *sql.DB, expected *postgresChanne
 func installPostgresUpdateBarrier(t *testing.T, db *sql.DB) {
 	t.Helper()
 
-	if _, err := db.Exec(`
+	if _, err := db.Exec(fmt.Sprintf(`
 		CREATE OR REPLACE FUNCTION poolbot_test_block_after_channels_update()
 		RETURNS TRIGGER AS $$
 		BEGIN
-			PERFORM pg_advisory_lock(2955616683);
-			PERFORM pg_advisory_unlock(2955616683);
+			PERFORM pg_advisory_lock(%d);
+			PERFORM pg_advisory_unlock(%d);
 			RETURN NEW;
 		END;
 		$$ LANGUAGE plpgsql;
@@ -645,7 +650,7 @@ func installPostgresUpdateBarrier(t *testing.T, db *sql.DB) {
 		FOR EACH ROW
 		WHEN (NEW.guild_id = 'guild-1' AND NEW.channel_id = 'channel-1')
 		EXECUTE FUNCTION poolbot_test_block_after_channels_update();
-	`); err != nil {
+	`, postgresChannelsUpdateBarrierLockID, postgresChannelsUpdateBarrierLockID)); err != nil {
 		t.Fatalf("failed to install postgres update barrier trigger: %v", err)
 	}
 
@@ -665,12 +670,12 @@ func installPostgresUpdateBarrier(t *testing.T, db *sql.DB) {
 func installPostgresTTSChannelsUpdateBarrier(t *testing.T, db *sql.DB) {
 	t.Helper()
 
-	if _, err := db.Exec(`
+	if _, err := db.Exec(fmt.Sprintf(`
 		CREATE OR REPLACE FUNCTION poolbot_test_block_after_tts_channels_update()
 		RETURNS TRIGGER AS $$
 		BEGIN
-			PERFORM pg_advisory_lock(2955616684);
-			PERFORM pg_advisory_unlock(2955616684);
+			PERFORM pg_advisory_lock(%d);
+			PERFORM pg_advisory_unlock(%d);
 			RETURN NEW;
 		END;
 		$$ LANGUAGE plpgsql;
@@ -681,7 +686,7 @@ func installPostgresTTSChannelsUpdateBarrier(t *testing.T, db *sql.DB) {
 		FOR EACH ROW
 		WHEN (NEW.guild_id = 'guild-1')
 		EXECUTE FUNCTION poolbot_test_block_after_tts_channels_update();
-	`); err != nil {
+	`, postgresTTSChannelsUpdateBarrierLockID, postgresTTSChannelsUpdateBarrierLockID)); err != nil {
 		t.Fatalf("failed to install postgres TTS update barrier trigger: %v", err)
 	}
 
