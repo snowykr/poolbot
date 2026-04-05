@@ -725,7 +725,7 @@ func (d *Database) UpsertTTSRoleGrant(grant *models.TTSRoleGrant) error {
 		INSERT INTO tts_role_grants (guild_id, user_id, role_id, state)
 		VALUES ($1, $2, $3, $4)
 		ON CONFLICT(guild_id, user_id, role_id)
-		DO UPDATE SET state = excluded.state, updated_at = CURRENT_TIMESTAMP
+		DO UPDATE SET state = excluded.state
 	`
 
 	if _, err := d.db.Exec(query, grant.GuildID, grant.UserID, grant.RoleID, grant.State); err != nil {
