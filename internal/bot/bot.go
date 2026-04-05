@@ -67,7 +67,7 @@ type Bot struct {
 	listAllTTSRoleGrantGuildIDsFn                            func() ([]string, error)
 	replaceTTSChannelConfigFn                                func(config *models.TTSChannelConfig) error
 	upsertTTSChannelIDFn                                     func(guildID, channelID string) error
-	upsertTTSBotRoleIDFn                                     func(guildID, roleID string) error
+	upsertTTSExternalBotUserIDFn                             func(guildID, userID string) error
 	upsertTTSChatRoleIDFn                                    func(guildID, roleID string) error
 	listTTSRoleGrantsFn                                      func(guildID string) ([]*models.TTSRoleGrant, error)
 	upsertTTSRoleGrantFn                                     func(grant *models.TTSRoleGrant) error
@@ -294,6 +294,7 @@ func New(cfg *config.Config, db *database.Database) (*Bot, error) {
 	}
 
 	session.AddHandler(bot.onReady)
+	session.AddHandler(bot.onResumed)
 	session.AddHandler(bot.onMessageCreate)
 	session.AddHandler(bot.onVoiceStateUpdate)
 	session.AddHandler(bot.onGuildCreate)
@@ -376,6 +377,18 @@ func (b *Bot) onReady(s *discordgo.Session, event *discordgo.Ready) {
 	}
 
 	b.startExpiryWorker()
+}
+
+func (b *Bot) onResumed(_ *discordgo.Session, event *discordgo.Resumed) {
+	traceCount := 0
+	if event != nil {
+		traceCount = len(event.Trace)
+	}
+	logger.Info("Bot resumed Discord gateway session (trace entries: %d)", traceCount)
+
+	if err := b.loadPersistentTTSAccessData(); err != nil {
+		logger.Error("Failed to reload persistent TTS access data after resume: %v", err)
+	}
 }
 
 func (b *Bot) loadPersistentData() error {
@@ -718,17 +731,46 @@ func (b *Bot) onMessageCreate(s *discordgo.Session, m *discordgo.MessageCreate) 
 }
 
 func (b *Bot) onVoiceStateUpdate(_ *discordgo.Session, voiceState *discordgo.VoiceStateUpdate) {
-	if voiceState == nil {
+	guildID, membershipChanged := liveTTSAccessVoiceStateTransition(voiceState)
+	if !membershipChanged {
 		return
 	}
-	if voiceState.BeforeUpdate != nil && voiceState.BeforeUpdate.ChannelID == voiceState.ChannelID {
-		return
-	}
-	if !b.shouldScheduleLiveGuildTTSAccessReconcile(voiceState.GuildID) {
+	if !b.shouldScheduleLiveGuildTTSAccessReconcile(guildID) {
 		return
 	}
 
-	b.scheduleGuildTTSAccessReconcile(voiceState.GuildID)
+	b.scheduleGuildTTSAccessReconcile(guildID)
+}
+
+func liveTTSAccessVoiceStateTransition(voiceState *discordgo.VoiceStateUpdate) (string, bool) {
+	if voiceState == nil {
+		return "", false
+	}
+
+	guildID := ""
+	currentChannelID := ""
+	if voiceState.VoiceState != nil {
+		guildID = strings.TrimSpace(voiceState.GuildID)
+		currentChannelID = strings.TrimSpace(voiceState.ChannelID)
+	}
+
+	previousChannelID := ""
+	if voiceState.BeforeUpdate != nil {
+		if guildID == "" {
+			guildID = strings.TrimSpace(voiceState.BeforeUpdate.GuildID)
+		}
+		previousChannelID = strings.TrimSpace(voiceState.BeforeUpdate.ChannelID)
+	}
+
+	if guildID == "" {
+		return "", false
+	}
+
+	if voiceState.BeforeUpdate != nil && previousChannelID == currentChannelID {
+		return guildID, false
+	}
+
+	return guildID, true
 }
 
 func (b *Bot) onGuildCreate(_ *discordgo.Session, guild *discordgo.GuildCreate) {
@@ -736,12 +778,7 @@ func (b *Bot) onGuildCreate(_ *discordgo.Session, guild *discordgo.GuildCreate) 
 		return
 	}
 
-	if guild.Unavailable || guild.VoiceStates == nil {
-		b.scheduleGuildTTSAccessStartupReconcile(guild.ID)
-		return
-	}
-
-	b.scheduleGuildTTSAccessReconcile(guild.ID)
+	b.scheduleGuildTTSAccessSnapshotReconcile(guild.ID, guild.Guild)
 }
 
 func (b *Bot) shouldScheduleLiveGuildTTSAccessReconcile(guildID string) bool {
@@ -756,7 +793,7 @@ func (b *Bot) shouldScheduleLiveGuildTTSAccessReconcile(guildID string) bool {
 		return true
 	}
 
-	active, _, _ := activeTTSAccessRoleIDs(config)
+	active, _, _ := activeTTSAccessConfigIDs(config)
 	return active
 }
 
@@ -859,15 +896,15 @@ func (b *Bot) upsertTTSChannelID(guildID, channelID string) error {
 	return b.db.UpsertTTSChannelID(guildID, channelID)
 }
 
-func (b *Bot) upsertTTSBotRoleID(guildID, roleID string) error {
-	if b.upsertTTSBotRoleIDFn != nil {
-		return b.upsertTTSBotRoleIDFn(guildID, roleID)
+func (b *Bot) upsertTTSExternalBotUserID(guildID, userID string) error {
+	if b.upsertTTSExternalBotUserIDFn != nil {
+		return b.upsertTTSExternalBotUserIDFn(guildID, userID)
 	}
 	if b.db == nil {
 		return fmt.Errorf("database is unavailable")
 	}
 
-	return b.db.UpsertTTSBotRoleID(guildID, roleID)
+	return b.db.UpsertTTSExternalBotUserID(guildID, userID)
 }
 
 func (b *Bot) upsertTTSChatRoleID(guildID, roleID string) error {
@@ -940,7 +977,7 @@ func (b *Bot) loadPersistentTTSAccessData() error {
 		}
 
 		scheduledGuilds[guildID] = struct{}{}
-		b.scheduleGuildTTSAccessStartupReconcile(guildID)
+		b.scheduleGuildTTSAccessSnapshotReconcile(guildID, nil)
 	}
 	for _, guildID := range grantGuildIDs {
 		guildID = strings.TrimSpace(guildID)
@@ -950,7 +987,7 @@ func (b *Bot) loadPersistentTTSAccessData() error {
 		if _, ok := scheduledGuilds[guildID]; ok {
 			continue
 		}
-		b.scheduleGuildTTSAccessStartupReconcile(guildID)
+		b.scheduleGuildTTSAccessSnapshotReconcile(guildID, nil)
 	}
 
 	return nil
@@ -996,12 +1033,12 @@ func (b *Bot) reconcileGuildTTSAccessWithContext(ctx context.Context, guildID st
 		return fmt.Errorf("failed to list tracked TTS role grants for guild %s: %w", guildID, err)
 	}
 
-	active, botRoleID, chatRoleID := activeTTSAccessRoleIDs(config)
+	active, externalBotUserID, chatRoleID := activeTTSAccessConfigIDs(config)
 	desiredMembers := make(map[string]*discordgo.Member)
 	unresolvedDesiredUsers := make(map[string]struct{})
 	memberResolutionIncomplete := false
 	if active {
-		desiredMembers, unresolvedDesiredUsers, memberResolutionIncomplete, err = b.computeDesiredTTSAccessMembers(ctx, guildID, botRoleID)
+		desiredMembers, unresolvedDesiredUsers, memberResolutionIncomplete, err = b.computeDesiredTTSAccessMembers(ctx, guildID, externalBotUserID)
 		if err != nil {
 			if b.shouldTreatMissingTTSAccessGuildAsInactive(guildID, err) {
 				active = false
@@ -1018,6 +1055,7 @@ func (b *Bot) reconcileGuildTTSAccessWithContext(ctx context.Context, guildID st
 	for userID := range desiredMembers {
 		desiredUsers[userID] = struct{}{}
 	}
+	trackedGrantCleanupAllowed := !active || allowTrackedGrantCleanup
 	existingChatRoleGrantByUser := make(map[string]*models.TTSRoleGrant, len(trackedGrants))
 
 	for _, grant := range trackedGrants {
@@ -1141,19 +1179,11 @@ func (b *Bot) reconcileGuildTTSAccessWithContext(ctx context.Context, guildID st
 			return fmt.Errorf("tracked TTS role grant for guild %s is missing user or role ID", guildID)
 		}
 
-		if grant.State == models.TTSRoleGrantStateTracked && active && grantRoleID == chatRoleID {
-			if _, ok := desiredUsers[grantUserID]; ok {
-				continue
-			}
+		if trackedTTSRoleGrantMatchesCurrentDesiredUsers(grantUserID, grantRoleID, chatRoleID, desiredUsers) {
+			continue
 		}
 
-		if grant.State == models.TTSRoleGrantStatePending && active && grantRoleID == chatRoleID {
-			if _, ok := desiredUsers[grantUserID]; ok {
-				continue
-			}
-		}
-
-		if active && !allowTrackedGrantCleanup {
+		if !trackedGrantCleanupAllowed {
 			continue
 		}
 
@@ -1174,6 +1204,21 @@ func (b *Bot) reconcileGuildTTSAccessWithContext(ctx context.Context, guildID st
 	}
 
 	return nil
+}
+
+func trackedTTSRoleGrantMatchesCurrentDesiredUsers(grantUserID, grantRoleID, chatRoleID string, desiredUsers map[string]struct{}) bool {
+	grantUserID = strings.TrimSpace(grantUserID)
+	grantRoleID = strings.TrimSpace(grantRoleID)
+	chatRoleID = strings.TrimSpace(chatRoleID)
+	if grantUserID == "" || grantRoleID == "" || chatRoleID == "" || len(desiredUsers) == 0 {
+		return false
+	}
+	if grantRoleID != chatRoleID {
+		return false
+	}
+
+	_, ok := desiredUsers[grantUserID]
+	return ok
 }
 
 func (b *Bot) resolveDiscordSession(session *discordgo.Session) *discordgo.Session {
@@ -1400,24 +1445,28 @@ func (b *Bot) getRoleFromSession(session *discordgo.Session, guildID, roleID str
 	return nil, fmt.Errorf("role %s not found in guild %s", roleID, guildID)
 }
 
-func activeTTSAccessRoleIDs(config *models.TTSChannel) (bool, string, string) {
-	if config == nil || !config.Enabled || config.ChannelID == nil || config.BotRoleID == nil || config.ChatRoleID == nil {
+func activeTTSAccessConfigIDs(config *models.TTSChannel) (bool, string, string) {
+	if config == nil || !config.Enabled || config.ChannelID == nil || config.ExternalBotUserID == nil || config.ChatRoleID == nil {
 		return false, "", ""
 	}
 
 	channelID := strings.TrimSpace(*config.ChannelID)
-	botRoleID := strings.TrimSpace(*config.BotRoleID)
+	externalBotUserID := strings.TrimSpace(*config.ExternalBotUserID)
 	chatRoleID := strings.TrimSpace(*config.ChatRoleID)
-	if channelID == "" || botRoleID == "" || chatRoleID == "" || botRoleID == chatRoleID {
+	if channelID == "" || externalBotUserID == "" || chatRoleID == "" {
 		return false, "", ""
 	}
 
-	return true, botRoleID, chatRoleID
+	return true, externalBotUserID, chatRoleID
 }
 
-func (b *Bot) computeDesiredTTSAccessMembers(ctx context.Context, guildID, qualifyingRoleID string) (map[string]*discordgo.Member, map[string]struct{}, bool, error) {
+func (b *Bot) computeDesiredTTSAccessMembers(ctx context.Context, guildID, externalBotUserID string) (map[string]*discordgo.Member, map[string]struct{}, bool, error) {
 	if ctx == nil {
 		ctx = context.Background()
+	}
+	externalBotUserID = strings.TrimSpace(externalBotUserID)
+	if externalBotUserID == "" {
+		return make(map[string]*discordgo.Member), make(map[string]struct{}), false, nil
 	}
 	if b.session == nil {
 		return nil, nil, false, fmt.Errorf("discord session is unavailable for guild %s TTS reconciliation", guildID)
@@ -1431,9 +1480,12 @@ func (b *Bot) computeDesiredTTSAccessMembers(ctx context.Context, guildID, quali
 		return nil, nil, false, fmt.Errorf("%w for guild %s: %v", errTTSAccessCachedGuildStateUnavailable, guildID, err)
 	}
 
-	channelOccupants := make(map[string]map[string]*discordgo.Member)
-	channelUnresolvedOccupants := make(map[string]map[string]struct{})
-	qualifyingChannels := make(map[string]struct{})
+	allHumanOccupants := make(map[string]*discordgo.Member)
+	allHumanUnresolvedOccupants := make(map[string]struct{})
+	channelHumanOccupants := make(map[string]map[string]*discordgo.Member)
+	channelHumanUnresolvedOccupants := make(map[string]map[string]struct{})
+	rolelessHumanOccupants := make(map[string]struct{})
+	botChannelID := ""
 	memberResolutionIncomplete := false
 	for _, voiceState := range guild.VoiceStates {
 		if err := ctx.Err(); err != nil {
@@ -1457,40 +1509,60 @@ func (b *Bot) computeDesiredTTSAccessMembers(ctx context.Context, guildID, quali
 			memberResolutionIncomplete = true
 			continue
 		}
-		if !unresolved && len(member.Roles) == 0 {
+		rolelessCachedMember := !unresolved && len(member.Roles) == 0
+		if rolelessCachedMember {
 			memberResolutionIncomplete = true
 		}
+		if userID == externalBotUserID {
+			botChannelID = channelID
+			continue
+		}
+		if member.User == nil || strings.TrimSpace(member.User.ID) == "" {
+			memberResolutionIncomplete = true
+			continue
+		}
+		if member.User.Bot {
+			continue
+		}
 
-		occupants := channelOccupants[channelID]
+		if rolelessCachedMember {
+			rolelessHumanOccupants[userID] = struct{}{}
+		} else {
+			allHumanOccupants[userID] = member
+		}
+		occupants := channelHumanOccupants[channelID]
 		if occupants == nil {
 			occupants = make(map[string]*discordgo.Member)
-			channelOccupants[channelID] = occupants
+			channelHumanOccupants[channelID] = occupants
 		}
 		occupants[userID] = member
 		if unresolved {
 			memberResolutionIncomplete = true
-			unresolvedOccupants := channelUnresolvedOccupants[channelID]
+			allHumanUnresolvedOccupants[userID] = struct{}{}
+			unresolvedOccupants := channelHumanUnresolvedOccupants[channelID]
 			if unresolvedOccupants == nil {
 				unresolvedOccupants = make(map[string]struct{})
-				channelUnresolvedOccupants[channelID] = unresolvedOccupants
+				channelHumanUnresolvedOccupants[channelID] = unresolvedOccupants
 			}
 			unresolvedOccupants[userID] = struct{}{}
 		}
+	}
 
-		if !unresolved && memberHasRole(member, qualifyingRoleID) {
-			qualifyingChannels[channelID] = struct{}{}
+	if botChannelID == "" {
+		for userID := range rolelessHumanOccupants {
+			delete(allHumanOccupants, userID)
+			delete(allHumanUnresolvedOccupants, userID)
 		}
+		return allHumanOccupants, allHumanUnresolvedOccupants, memberResolutionIncomplete, nil
 	}
 
 	desiredMembers := make(map[string]*discordgo.Member)
 	unresolvedDesiredUsers := make(map[string]struct{})
-	for channelID := range qualifyingChannels {
-		for userID, member := range channelOccupants[channelID] {
-			desiredMembers[userID] = member
-			if unresolvedOccupants := channelUnresolvedOccupants[channelID]; unresolvedOccupants != nil {
-				if _, unresolved := unresolvedOccupants[userID]; unresolved {
-					unresolvedDesiredUsers[userID] = struct{}{}
-				}
+	for userID, member := range channelHumanOccupants[botChannelID] {
+		desiredMembers[userID] = member
+		if unresolvedOccupants := channelHumanUnresolvedOccupants[botChannelID]; unresolvedOccupants != nil {
+			if _, unresolved := unresolvedOccupants[userID]; unresolved {
+				unresolvedDesiredUsers[userID] = struct{}{}
 			}
 		}
 	}
@@ -1587,6 +1659,44 @@ func (b *Bot) scheduleGuildTTSAccessStartupReconcile(guildID string) {
 	}
 
 	b.scheduleGuildTTSAccessReconcileWithCleanupMode(guildID, false)
+}
+
+func (b *Bot) scheduleGuildTTSAccessSnapshotReconcile(guildID string, snapshot *discordgo.Guild) {
+	if b.hasHydratedTTSAccessVoiceSnapshot(guildID, snapshot) {
+		b.scheduleGuildTTSAccessReconcile(guildID)
+		return
+	}
+
+	b.scheduleGuildTTSAccessStartupReconcile(guildID)
+}
+
+func (b *Bot) hasHydratedTTSAccessVoiceSnapshot(guildID string, snapshot *discordgo.Guild) bool {
+	guildID = strings.TrimSpace(guildID)
+	if guildID == "" {
+		return false
+	}
+
+	if hydratedTTSAccessVoiceSnapshot(snapshot, guildID) {
+		return true
+	}
+	if b.session == nil || b.session.State == nil {
+		return false
+	}
+
+	guild, err := b.session.State.Guild(guildID)
+	if err != nil {
+		return false
+	}
+
+	return hydratedTTSAccessVoiceSnapshot(guild, guildID)
+}
+
+func hydratedTTSAccessVoiceSnapshot(guild *discordgo.Guild, guildID string) bool {
+	if guild == nil || strings.TrimSpace(guild.ID) != guildID || guild.Unavailable {
+		return false
+	}
+
+	return guild.VoiceStates != nil
 }
 
 func (b *Bot) scheduleGuildTTSAccessReconcileWithCleanupMode(guildID string, allowTrackedGrantCleanup bool) {
