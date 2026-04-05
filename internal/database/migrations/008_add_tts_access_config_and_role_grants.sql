@@ -17,7 +17,7 @@ ALTER TABLE tts_channels
 ALTER COLUMN channel_id DROP NOT NULL;
 
 ALTER TABLE tts_channels
-ADD COLUMN IF NOT EXISTS bot_role_id TEXT;
+ADD COLUMN IF NOT EXISTS external_tts_bot_user_id TEXT;
 
 ALTER TABLE tts_channels
 ADD COLUMN IF NOT EXISTS chat_role_id TEXT;

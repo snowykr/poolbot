@@ -13,23 +13,23 @@ const (
 
 // TTSChannel stores the database model for a TTS-enabled channel.
 type TTSChannel struct {
-	ID         int64     `db:"id"`
-	GuildID    string    `db:"guild_id"`
-	ChannelID  *string   `db:"channel_id"`
-	BotRoleID  *string   `db:"bot_role_id"`
-	ChatRoleID *string   `db:"chat_role_id"`
-	Enabled    bool      `db:"enabled"`
-	CreatedAt  time.Time `db:"created_at"`
-	UpdatedAt  time.Time `db:"updated_at"`
+	ID                int64     `db:"id"`
+	GuildID           string    `db:"guild_id"`
+	ChannelID         *string   `db:"channel_id"`
+	ExternalBotUserID *string   `db:"external_tts_bot_user_id"`
+	ChatRoleID        *string   `db:"chat_role_id"`
+	Enabled           bool      `db:"enabled"`
+	CreatedAt         time.Time `db:"created_at"`
+	UpdatedAt         time.Time `db:"updated_at"`
 }
 
 // TTSChannelConfig stores runtime input for TTS channel configuration.
 type TTSChannelConfig struct {
-	GuildID    string
-	ChannelID  *string
-	BotRoleID  *string
-	ChatRoleID *string
-	Enabled    bool
+	GuildID           string
+	ChannelID         *string
+	ExternalBotUserID *string
+	ChatRoleID        *string
+	Enabled           bool
 }
 
 // TTSRoleGrant stores a bot-managed chat-role grant owned by the TTS access system.

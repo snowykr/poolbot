@@ -4,40 +4,18 @@ import (
 	"crypto/rand"
 	"database/sql"
 	"encoding/hex"
-	"errors"
 	"fmt"
 	"strings"
 	"time"
 
-	"github.com/jackc/pgx/v5/pgconn"
 	"poolbot/internal/models"
 )
 
 const (
-	messageExpiryClaimLimit                = 100
-	messageExpiryLeaseDuration             = 2 * time.Minute
-	messageExpiryDeleteLeaseDuration       = 10 * time.Minute
-	ttsChannelsDistinctRolesConstraintName = "tts_channels_bot_chat_role_ids_must_differ"
+	messageExpiryClaimLimit          = 100
+	messageExpiryLeaseDuration       = 2 * time.Minute
+	messageExpiryDeleteLeaseDuration = 10 * time.Minute
 )
-
-// ErrTTSAccessRoleIDsMustDiffer reports that the qualifying bot role and managed chat role resolve to the same role ID.
-var ErrTTSAccessRoleIDsMustDiffer = errors.New("tts bot role id and chat role id must differ")
-
-func validateDistinctTTSAccessRoleIDs(botRoleID, chatRoleID *string) error {
-	botRole := ""
-	if botRoleID != nil {
-		botRole = strings.TrimSpace(*botRoleID)
-	}
-	chatRole := ""
-	if chatRoleID != nil {
-		chatRole = strings.TrimSpace(*chatRoleID)
-	}
-	if botRole != "" && chatRole != "" && botRole == chatRole {
-		return ErrTTSAccessRoleIDsMustDiffer
-	}
-
-	return nil
-}
 
 func normalizeTrimmedOptionalString(value *string) *string {
 	if value == nil {
@@ -50,19 +28,6 @@ func normalizeTrimmedOptionalString(value *string) *string {
 	}
 
 	return &trimmed
-}
-
-func mapTTSAccessRoleConstraintError(err error) error {
-	if err == nil {
-		return nil
-	}
-
-	var pgErr *pgconn.PgError
-	if errors.As(err, &pgErr) && pgErr != nil && pgErr.ConstraintName == ttsChannelsDistinctRolesConstraintName {
-		return ErrTTSAccessRoleIDsMustDiffer
-	}
-
-	return nil
 }
 
 // GetChannelConfig returns the stored cleanup configuration for a channel.
@@ -478,7 +443,7 @@ func (d *Database) ClearLastActivityIfMatches(guildID, channelID string, expecte
 // GetTTSChannelConfig returns the guild-scoped TTS access configuration for one guild.
 func (d *Database) GetTTSChannelConfig(guildID string) (*models.TTSChannel, error) {
 	query := `
-		SELECT id, guild_id, channel_id, bot_role_id, chat_role_id, enabled, created_at, updated_at
+		SELECT id, guild_id, channel_id, external_tts_bot_user_id, chat_role_id, enabled, created_at, updated_at
 		FROM tts_channels
 		WHERE guild_id = $1
 	`
@@ -498,7 +463,7 @@ func (d *Database) GetTTSChannelConfig(guildID string) (*models.TTSChannel, erro
 // ListAllTTSChannelConfigs returns every stored guild-scoped TTS access configuration.
 func (d *Database) ListAllTTSChannelConfigs() ([]*models.TTSChannel, error) {
 	rows, err := d.db.Query(`
-		SELECT id, guild_id, channel_id, bot_role_id, chat_role_id, enabled, created_at, updated_at
+		SELECT id, guild_id, channel_id, external_tts_bot_user_id, chat_role_id, enabled, created_at, updated_at
 		FROM tts_channels
 		ORDER BY guild_id, id
 	`)
@@ -560,19 +525,16 @@ func (d *Database) ReplaceTTSChannelConfig(config *models.TTSChannelConfig) erro
 		return fmt.Errorf("tts channel config is nil")
 	}
 	normalizedChannelID := normalizeTrimmedOptionalString(config.ChannelID)
-	normalizedBotRoleID := normalizeTrimmedOptionalString(config.BotRoleID)
+	normalizedExternalBotUserID := normalizeTrimmedOptionalString(config.ExternalBotUserID)
 	normalizedChatRoleID := normalizeTrimmedOptionalString(config.ChatRoleID)
-	if err := validateDistinctTTSAccessRoleIDs(normalizedBotRoleID, normalizedChatRoleID); err != nil {
-		return err
-	}
 
 	query := `
-		INSERT INTO tts_channels (guild_id, channel_id, bot_role_id, chat_role_id, enabled)
+		INSERT INTO tts_channels (guild_id, channel_id, external_tts_bot_user_id, chat_role_id, enabled)
 		VALUES ($1, $2, $3, $4, $5)
 		ON CONFLICT(guild_id)
 		DO UPDATE SET
 			channel_id = excluded.channel_id,
-			bot_role_id = excluded.bot_role_id,
+			external_tts_bot_user_id = excluded.external_tts_bot_user_id,
 			chat_role_id = excluded.chat_role_id,
 			enabled = excluded.enabled,
 			updated_at = CURRENT_TIMESTAMP
@@ -581,13 +543,10 @@ func (d *Database) ReplaceTTSChannelConfig(config *models.TTSChannelConfig) erro
 	if _, err := d.db.Exec(query,
 		config.GuildID,
 		normalizedChannelID,
-		normalizedBotRoleID,
+		normalizedExternalBotUserID,
 		normalizedChatRoleID,
 		config.Enabled,
 	); err != nil {
-		if mappedErr := mapTTSAccessRoleConstraintError(err); mappedErr != nil {
-			return mappedErr
-		}
 		return fmt.Errorf("failed to replace TTS channel config: %w", err)
 	}
 
@@ -615,34 +574,22 @@ func (d *Database) UpsertTTSChannelID(guildID, channelID string) error {
 	return nil
 }
 
-// UpsertTTSBotRoleID updates only the qualifying bot role for one guild.
-func (d *Database) UpsertTTSBotRoleID(guildID, roleID string) error {
-	config, err := d.GetTTSChannelConfig(guildID)
-	if err != nil {
-		return fmt.Errorf("failed to validate TTS bot role ID: %w", err)
-	}
-	selectedRoleID := normalizeTrimmedOptionalString(&roleID)
-	if config != nil {
-		if err := validateDistinctTTSAccessRoleIDs(selectedRoleID, config.ChatRoleID); err != nil {
-			return err
-		}
-	}
+// UpsertTTSExternalBotUserID updates only the configured external TTS bot user for one guild.
+func (d *Database) UpsertTTSExternalBotUserID(guildID, userID string) error {
+	selectedUserID := normalizeTrimmedOptionalString(&userID)
 
 	query := `
-		INSERT INTO tts_channels (guild_id, bot_role_id, enabled)
+		INSERT INTO tts_channels (guild_id, external_tts_bot_user_id, enabled)
 		VALUES ($1, $2, TRUE)
 		ON CONFLICT(guild_id)
 		DO UPDATE SET
-			bot_role_id = EXCLUDED.bot_role_id,
+			external_tts_bot_user_id = EXCLUDED.external_tts_bot_user_id,
 			enabled = TRUE,
 			updated_at = CURRENT_TIMESTAMP
 	`
 
-	if _, err := d.db.Exec(query, guildID, selectedRoleID); err != nil {
-		if mappedErr := mapTTSAccessRoleConstraintError(err); mappedErr != nil {
-			return mappedErr
-		}
-		return fmt.Errorf("failed to upsert TTS bot role ID: %w", err)
+	if _, err := d.db.Exec(query, guildID, selectedUserID); err != nil {
+		return fmt.Errorf("failed to upsert TTS external bot user ID: %w", err)
 	}
 
 	return nil
@@ -650,16 +597,7 @@ func (d *Database) UpsertTTSBotRoleID(guildID, roleID string) error {
 
 // UpsertTTSChatRoleID updates only the managed chat role for one guild.
 func (d *Database) UpsertTTSChatRoleID(guildID, roleID string) error {
-	config, err := d.GetTTSChannelConfig(guildID)
-	if err != nil {
-		return fmt.Errorf("failed to validate TTS chat role ID: %w", err)
-	}
 	selectedRoleID := normalizeTrimmedOptionalString(&roleID)
-	if config != nil {
-		if err := validateDistinctTTSAccessRoleIDs(config.BotRoleID, selectedRoleID); err != nil {
-			return err
-		}
-	}
 
 	query := `
 		INSERT INTO tts_channels (guild_id, chat_role_id, enabled)
@@ -672,9 +610,6 @@ func (d *Database) UpsertTTSChatRoleID(guildID, roleID string) error {
 	`
 
 	if _, err := d.db.Exec(query, guildID, selectedRoleID); err != nil {
-		if mappedErr := mapTTSAccessRoleConstraintError(err); mappedErr != nil {
-			return mappedErr
-		}
 		return fmt.Errorf("failed to upsert TTS chat role ID: %w", err)
 	}
 
@@ -1466,14 +1401,14 @@ func scanMessageExpiry(scanner rowScanner, expiry *models.MessageExpiry) error {
 
 func scanTTSChannel(scanner rowScanner, channel *models.TTSChannel) error {
 	var channelID sql.NullString
-	var botRoleID sql.NullString
+	var externalBotUserID sql.NullString
 	var chatRoleID sql.NullString
 
 	if err := scanner.Scan(
 		&channel.ID,
 		&channel.GuildID,
 		&channelID,
-		&botRoleID,
+		&externalBotUserID,
 		&chatRoleID,
 		&channel.Enabled,
 		&channel.CreatedAt,
@@ -1483,7 +1418,7 @@ func scanTTSChannel(scanner rowScanner, channel *models.TTSChannel) error {
 	}
 
 	channel.ChannelID = nullableStringPtr(channelID)
-	channel.BotRoleID = nullableStringPtr(botRoleID)
+	channel.ExternalBotUserID = nullableStringPtr(externalBotUserID)
 	channel.ChatRoleID = nullableStringPtr(chatRoleID)
 
 	return nil
