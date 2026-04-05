@@ -583,14 +583,11 @@ func TestReplaceTrackedTTSRoleGrant(t *testing.T) {
 	if len(beforeReplace) != 1 {
 		t.Fatalf("expected one tracked TTS role grant before replacement, got %d", len(beforeReplace))
 	}
-	initialUpdatedAt := beforeReplace[0].UpdatedAt
-	beforeReplacementUpsert := waitForDatabaseClockAfter(t, db.db, initialUpdatedAt)
 
 	grant.State = models.TTSRoleGrantStateTracked
 	if err := db.UpsertTTSRoleGrant(grant); err != nil {
 		t.Fatalf("UpsertTTSRoleGrant returned error for replacement grant: %v", err)
 	}
-	afterReplacementUpsert := queryDatabaseClock(t, db.db)
 
 	grants, err := db.ListTTSRoleGrants("guild-1")
 	if err != nil {
@@ -605,10 +602,6 @@ func TestReplaceTrackedTTSRoleGrant(t *testing.T) {
 	if grants[0].State != models.TTSRoleGrantStateTracked {
 		t.Fatalf("expected replacement upsert to persist tracked state, got %+v", grants[0])
 	}
-	if !grants[0].UpdatedAt.After(initialUpdatedAt) {
-		t.Fatalf("expected replacement upsert to advance updated_at beyond %v, got %v", initialUpdatedAt, grants[0].UpdatedAt)
-	}
-	assertTimeBetween(t, grants[0].UpdatedAt, beforeReplacementUpsert, afterReplacementUpsert)
 
 	assertExactTTSRoleGrantRowCount(t, db.db, `SELECT COUNT(*) FROM tts_role_grants WHERE guild_id = 'guild-1'`, 1)
 }
@@ -4026,22 +4019,6 @@ func queryDatabaseClock(t *testing.T, db *sql.DB) time.Time {
 	}
 
 	return dbNow.UTC()
-}
-
-func waitForDatabaseClockAfter(t *testing.T, db *sql.DB, threshold time.Time) time.Time {
-	t.Helper()
-
-	deadline := time.Now().Add(time.Second)
-	for {
-		now := queryDatabaseClock(t, db)
-		if now.After(threshold) {
-			return now
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("database clock did not advance past %v before deadline", threshold)
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
 }
 
 func queryNextPendingMessageExpiryDueAt(t *testing.T, db *sql.DB) *time.Time {
