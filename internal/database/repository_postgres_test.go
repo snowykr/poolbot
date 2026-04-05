@@ -3,7 +3,6 @@ package database
 import (
 	"context"
 	"database/sql"
-	stdErrors "errors"
 	"fmt"
 	"strings"
 	"testing"
@@ -17,11 +16,11 @@ type queryRower interface {
 }
 
 type ttsChannelRow struct {
-	guildID    string
-	channelID  *string
-	botRoleID  *string
-	chatRoleID *string
-	enabled    bool
+	guildID           string
+	channelID         *string
+	externalBotUserID *string
+	chatRoleID        *string
+	enabled           bool
 }
 
 const (
@@ -308,7 +307,7 @@ func TestPostgresInactiveRearmDecisionDirectMethodPath(t *testing.T) {
 	})
 }
 
-func TestPostgresConcurrentTTSRoleUpsertsMapDistinctRoleConstraint(t *testing.T) {
+func TestPostgresConcurrentTTSExternalBotUserAndChatRoleUpsertsBothPersist(t *testing.T) {
 	tc := newPostgresTestContainer(t)
 	botDB, err := New(tc.dsn)
 	if err != nil {
@@ -371,7 +370,7 @@ func TestPostgresConcurrentTTSRoleUpsertsMapDistinctRoleConstraint(t *testing.T)
 
 	botErrCh := make(chan error, 1)
 	go func() {
-		botErrCh <- botDB.UpsertTTSBotRoleID("guild-1", "shared-role")
+		botErrCh <- botDB.UpsertTTSExternalBotUserID("guild-1", "external-bot-user")
 	}()
 
 	waitForSessionWaitOnQuery(ctx, t, observerDB, botPID, "INSERT INTO tts_channels")
@@ -388,10 +387,10 @@ func TestPostgresConcurrentTTSRoleUpsertsMapDistinctRoleConstraint(t *testing.T)
 	}
 
 	if err := <-botErrCh; err != nil {
-		t.Fatalf("expected first concurrent bot-role upsert to succeed, got %v", err)
+		t.Fatalf("expected first concurrent external-bot-user upsert to succeed, got %v", err)
 	}
-	if err := <-chatErrCh; !stdErrors.Is(err, ErrTTSAccessRoleIDsMustDiffer) {
-		t.Fatalf("expected concurrent chat-role upsert to map constraint violation to ErrTTSAccessRoleIDsMustDiffer, got %v", err)
+	if err := <-chatErrCh; err != nil {
+		t.Fatalf("expected concurrent chat-role upsert to succeed, got %v", err)
 	}
 
 	config, err := botDB.GetTTSChannelConfig("guild-1")
@@ -399,10 +398,11 @@ func TestPostgresConcurrentTTSRoleUpsertsMapDistinctRoleConstraint(t *testing.T)
 		t.Fatalf("failed to load final TTS config after concurrent upserts: %v", err)
 	}
 	assertTTSChannelConfig(t, config, &ttsChannelRow{
-		guildID:   "guild-1",
-		channelID: stringPtr("tts-text"),
-		botRoleID: stringPtr("shared-role"),
-		enabled:   true,
+		guildID:           "guild-1",
+		channelID:         stringPtr("tts-text"),
+		externalBotUserID: stringPtr("external-bot-user"),
+		chatRoleID:        stringPtr("shared-role"),
+		enabled:           true,
 	})
 }
 
@@ -513,9 +513,9 @@ func insertPostgresTTSChannelConfig(t *testing.T, db *sql.DB, row *ttsChannelRow
 	}
 
 	if _, err := db.Exec(`
-		INSERT INTO tts_channels (guild_id, channel_id, bot_role_id, chat_role_id, enabled)
+		INSERT INTO tts_channels (guild_id, channel_id, external_tts_bot_user_id, chat_role_id, enabled)
 		VALUES ($1, $2, $3, $4, $5)
-	`, row.guildID, row.channelID, row.botRoleID, row.chatRoleID, row.enabled); err != nil {
+	`, row.guildID, row.channelID, row.externalBotUserID, row.chatRoleID, row.enabled); err != nil {
 		t.Fatalf("failed to insert postgres TTS channel row for guild %s: %v", row.guildID, err)
 	}
 }
@@ -539,8 +539,8 @@ func assertTTSChannelConfig(t *testing.T, got *models.TTSChannel, want *ttsChann
 	if !stringPtrsEqual(got.ChannelID, want.channelID) {
 		t.Fatalf("expected channel_id=%v, got %v", want.channelID, got.ChannelID)
 	}
-	if !stringPtrsEqual(got.BotRoleID, want.botRoleID) {
-		t.Fatalf("expected bot_role_id=%v, got %v", want.botRoleID, got.BotRoleID)
+	if !stringPtrsEqual(got.ExternalBotUserID, want.externalBotUserID) {
+		t.Fatalf("expected external_tts_bot_user_id=%v, got %v", want.externalBotUserID, got.ExternalBotUserID)
 	}
 	if !stringPtrsEqual(got.ChatRoleID, want.chatRoleID) {
 		t.Fatalf("expected chat_role_id=%v, got %v", want.chatRoleID, got.ChatRoleID)
