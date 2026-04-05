@@ -814,7 +814,7 @@ func (b *Bot) interactionMemberCanManageRole(session *discordgo.Session, i *disc
 		return false, nil
 	}
 
-	highestPosition := -1
+	highestPosition := 0
 	for _, memberRoleID := range i.Member.Roles {
 		memberRole, err := b.getRoleFromSession(session, guildID, memberRoleID)
 		if err != nil {
@@ -823,9 +823,6 @@ func (b *Bot) interactionMemberCanManageRole(session *discordgo.Session, i *disc
 		if memberRole != nil && memberRole.Position > highestPosition {
 			highestPosition = memberRole.Position
 		}
-	}
-	if highestPosition < 0 {
-		return false, fmt.Errorf("requesting member has no resolvable roles in guild %s", guildID)
 	}
 
 	return role.Position < highestPosition, nil
