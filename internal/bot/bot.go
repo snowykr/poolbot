@@ -1143,15 +1143,24 @@ func (b *Bot) currentBotMember(session *discordgo.Session, guildID string) (*dis
 	}
 
 	botUserID := strings.TrimSpace(session.State.User.ID)
-	if member, err := session.State.Member(guildID, botUserID); err == nil && member != nil {
+	var cachedMember *discordgo.Member
+	if member, err := session.State.Member(guildID, botUserID); err == nil && member != nil && len(member.Roles) > 0 {
 		return member, nil
+	} else if err == nil && member != nil {
+		cachedMember = member
 	}
 	if guild, err := session.State.Guild(guildID); err == nil && guild != nil {
 		for _, member := range guild.Members {
-			if member != nil && member.User != nil && strings.TrimSpace(member.User.ID) == botUserID {
+			if member != nil && member.User != nil && strings.TrimSpace(member.User.ID) == botUserID && len(member.Roles) > 0 {
 				return member, nil
 			}
+			if cachedMember == nil && member != nil && member.User != nil && strings.TrimSpace(member.User.ID) == botUserID {
+				cachedMember = member
+			}
 		}
+	}
+	if cachedMember != nil && b.getGuildMemberFn == nil && (session.Client == nil || session.Ratelimiter == nil) {
+		return cachedMember, nil
 	}
 
 	member, err := b.getGuildMemberFromSession(session, guildID, botUserID)
@@ -1290,7 +1299,7 @@ func (b *Bot) canAssignRole(session *discordgo.Session, guildID string, role *di
 		return true, false, nil
 	}
 
-	highestPosition := -1
+	highestPosition := 0
 	for _, memberRoleID := range member.Roles {
 		memberRole, err := b.getRoleFromSession(session, guildID, memberRoleID)
 		if err != nil {
@@ -1299,10 +1308,6 @@ func (b *Bot) canAssignRole(session *discordgo.Session, guildID string, role *di
 		if memberRole != nil && memberRole.Position > highestPosition {
 			highestPosition = memberRole.Position
 		}
-	}
-
-	if highestPosition < 0 {
-		return true, false, fmt.Errorf("bot has no assignable roles in guild %s", guildID)
 	}
 
 	return true, role.Position < highestPosition, nil

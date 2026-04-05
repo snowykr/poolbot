@@ -2516,6 +2516,74 @@ func TestCanAssignRoleFallsBackWithoutCachedGuildState(t *testing.T) {
 	}
 }
 
+func TestCanAssignRoleFallsBackWhenCachedBotMemberHasNoRoles(t *testing.T) {
+	session := &discordgo.Session{State: discordgo.NewState()}
+	session.State.User = &discordgo.User{ID: "bot-user", Username: "poolbot"}
+	if err := session.State.GuildAdd(&discordgo.Guild{ID: "guild-1", Roles: []*discordgo.Role{
+		{ID: "guild-1", Permissions: 0},
+		{ID: "role-bot-high", Position: 10, Permissions: discordgo.PermissionManageRoles},
+		{ID: "role-chat", Position: 9},
+	}}); err != nil {
+		t.Fatalf("GuildAdd returned error: %v", err)
+	}
+	if err := session.State.MemberAdd(&discordgo.Member{GuildID: "guild-1", User: &discordgo.User{ID: "bot-user"}}); err != nil {
+		t.Fatalf("MemberAdd returned error: %v", err)
+	}
+
+	b := newTestBot()
+	b.session = session
+	fallbackCalls := 0
+	b.getGuildMemberFn = func(guildID, userID string) (*discordgo.Member, error) {
+		fallbackCalls++
+		if guildID != "guild-1" || userID != "bot-user" {
+			return nil, fmt.Errorf("unexpected fallback lookup: %s/%s", guildID, userID)
+		}
+		return &discordgo.Member{GuildID: guildID, User: &discordgo.User{ID: userID}, Roles: []string{"role-bot-high"}}, nil
+	}
+
+	hasManageRoles, assignable, err := b.canAssignRole(session, "guild-1", &discordgo.Role{ID: "role-chat", Position: 9})
+	if err != nil {
+		t.Fatalf("canAssignRole returned error: %v", err)
+	}
+	if !hasManageRoles {
+		t.Fatal("expected sparse cached bot member to fall back to hydrated member for Manage Roles validation")
+	}
+	if !assignable {
+		t.Fatal("expected hydrated fallback member to allow assigning a lower role")
+	}
+	if fallbackCalls != 1 {
+		t.Fatalf("expected exactly one fallback guild member lookup, got %d", fallbackCalls)
+	}
+}
+
+func TestCanAssignRoleTreatsEveryoneRoleAsHierarchyFloor(t *testing.T) {
+	session := &discordgo.Session{State: discordgo.NewState()}
+	session.State.User = &discordgo.User{ID: "bot-user", Username: "poolbot"}
+	if err := session.State.GuildAdd(&discordgo.Guild{ID: "guild-1", Roles: []*discordgo.Role{
+		{ID: "guild-1", Position: 0, Permissions: discordgo.PermissionManageRoles},
+		{ID: "role-chat", Position: 1},
+	}}); err != nil {
+		t.Fatalf("GuildAdd returned error: %v", err)
+	}
+	if err := session.State.MemberAdd(&discordgo.Member{GuildID: "guild-1", User: &discordgo.User{ID: "bot-user"}, Roles: []string{}}); err != nil {
+		t.Fatalf("MemberAdd returned error: %v", err)
+	}
+
+	b := newTestBot()
+	b.session = session
+
+	hasManageRoles, assignable, err := b.canAssignRole(session, "guild-1", &discordgo.Role{ID: "role-chat", Position: 1})
+	if err != nil {
+		t.Fatalf("canAssignRole returned error: %v", err)
+	}
+	if !hasManageRoles {
+		t.Fatal("expected @everyone permissions to satisfy Manage Roles validation")
+	}
+	if assignable {
+		t.Fatal("expected role above @everyone position to remain unassignable")
+	}
+}
+
 func TestLoadPersistentDataRestoresInactiveRuntimeWithoutPersistenceWrite(t *testing.T) {
 	lastActivity := normalizeTimestamp(time.Now())
 	channel := &discordgo.Channel{ID: "channel-1", GuildID: "guild-1", Name: "inactive-room"}
