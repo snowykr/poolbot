@@ -724,6 +724,9 @@ func (b *Bot) onVoiceStateUpdate(_ *discordgo.Session, voiceState *discordgo.Voi
 	if voiceState.BeforeUpdate != nil && voiceState.BeforeUpdate.ChannelID == voiceState.ChannelID {
 		return
 	}
+	if !b.shouldScheduleLiveGuildTTSAccessReconcile(voiceState.GuildID) {
+		return
+	}
 
 	b.scheduleGuildTTSAccessReconcile(voiceState.GuildID)
 }
@@ -739,6 +742,22 @@ func (b *Bot) onGuildCreate(_ *discordgo.Session, guild *discordgo.GuildCreate) 
 	}
 
 	b.scheduleGuildTTSAccessReconcile(guild.ID)
+}
+
+func (b *Bot) shouldScheduleLiveGuildTTSAccessReconcile(guildID string) bool {
+	guildID = strings.TrimSpace(guildID)
+	if guildID == "" {
+		return false
+	}
+
+	config, err := b.getTTSChannelConfig(guildID)
+	if err != nil {
+		logger.Warn("Failed to load TTS access config for guild %s before live voice-state reconcile; scheduling conservatively: %v", guildID, err)
+		return true
+	}
+
+	active, _, _ := activeTTSAccessRoleIDs(config)
+	return active
 }
 
 func normalizePersistedCleanupConfig(rawMode string, interval int) (string, error) {
@@ -942,6 +961,16 @@ func (b *Bot) reconcileGuildTTSAccess(guildID string) error {
 }
 
 func (b *Bot) reconcileGuildTTSAccessWithCleanupMode(guildID string, allowTrackedGrantCleanup bool) error {
+	return b.reconcileGuildTTSAccessWithContext(b.backgroundContext(), guildID, allowTrackedGrantCleanup)
+}
+
+func (b *Bot) reconcileGuildTTSAccessWithContext(ctx context.Context, guildID string, allowTrackedGrantCleanup bool) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if b.reconcileGuildTTSAccessFn != nil {
 		return b.reconcileGuildTTSAccessFn(guildID, allowTrackedGrantCleanup)
 	}
@@ -951,11 +980,17 @@ func (b *Bot) reconcileGuildTTSAccessWithCleanupMode(guildID string, allowTracke
 		return nil
 	}
 
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	config, err := b.getTTSChannelConfig(guildID)
 	if err != nil {
 		return fmt.Errorf("failed to get TTS access config for guild %s: %w", guildID, err)
 	}
 
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	trackedGrants, err := b.listTTSRoleGrants(guildID)
 	if err != nil {
 		return fmt.Errorf("failed to list tracked TTS role grants for guild %s: %w", guildID, err)
@@ -963,9 +998,10 @@ func (b *Bot) reconcileGuildTTSAccessWithCleanupMode(guildID string, allowTracke
 
 	active, botRoleID, chatRoleID := activeTTSAccessRoleIDs(config)
 	desiredMembers := make(map[string]*discordgo.Member)
+	unresolvedDesiredUsers := make(map[string]struct{})
 	memberResolutionIncomplete := false
 	if active {
-		desiredMembers, memberResolutionIncomplete, err = b.computeDesiredTTSAccessMembers(guildID, botRoleID)
+		desiredMembers, unresolvedDesiredUsers, memberResolutionIncomplete, err = b.computeDesiredTTSAccessMembers(ctx, guildID, botRoleID)
 		if err != nil {
 			if b.shouldTreatMissingTTSAccessGuildAsInactive(guildID, err) {
 				active = false
@@ -1009,8 +1045,14 @@ func (b *Bot) reconcileGuildTTSAccessWithCleanupMode(guildID string, allowTracke
 
 	if active {
 		for userID, member := range desiredMembers {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
 			if member == nil {
 				return fmt.Errorf("failed to resolve cached member %s in guild %s", userID, guildID)
+			}
+			if _, unresolved := unresolvedDesiredUsers[userID]; unresolved {
+				continue
 			}
 
 			existingGrant := existingChatRoleGrantByUser[userID]
@@ -1044,6 +1086,9 @@ func (b *Bot) reconcileGuildTTSAccessWithCleanupMode(guildID string, allowTracke
 				existingGrant.State = models.TTSRoleGrantStatePending
 			}
 
+			if err := ctx.Err(); err != nil {
+				return err
+			}
 			if err := b.addMemberRole(guildID, userID, chatRoleID); err != nil {
 				logger.Warn("Failed to add TTS chat role %s to user %s in guild %s during reconcile: %v", chatRoleID, userID, guildID, err)
 				if createdPendingGrant {
@@ -1083,6 +1128,9 @@ func (b *Bot) reconcileGuildTTSAccessWithCleanupMode(guildID string, allowTracke
 	}
 
 	for _, grant := range trackedGrants {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		if grant == nil {
 			continue
 		}
@@ -1109,6 +1157,9 @@ func (b *Bot) reconcileGuildTTSAccessWithCleanupMode(guildID string, allowTracke
 			continue
 		}
 
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		if err := b.removeMemberRole(guildID, grantUserID, grantRoleID); err != nil {
 			if isTerminalTTSRoleRemovalError(err) {
 				logger.Warn("Failed to remove tracked TTS role %s from user %s in guild %s during reconcile because Discord reported terminal state; deleting tracked grant anyway: %v", grantRoleID, grantUserID, guildID, err)
@@ -1364,23 +1415,30 @@ func activeTTSAccessRoleIDs(config *models.TTSChannel) (bool, string, string) {
 	return true, botRoleID, chatRoleID
 }
 
-func (b *Bot) computeDesiredTTSAccessMembers(guildID, qualifyingRoleID string) (map[string]*discordgo.Member, bool, error) {
+func (b *Bot) computeDesiredTTSAccessMembers(ctx context.Context, guildID, qualifyingRoleID string) (map[string]*discordgo.Member, map[string]struct{}, bool, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if b.session == nil {
-		return nil, false, fmt.Errorf("discord session is unavailable for guild %s TTS reconciliation", guildID)
+		return nil, nil, false, fmt.Errorf("discord session is unavailable for guild %s TTS reconciliation", guildID)
 	}
 	if b.session.State == nil {
-		return nil, false, fmt.Errorf("discord session state is unavailable for guild %s TTS reconciliation", guildID)
+		return nil, nil, false, fmt.Errorf("discord session state is unavailable for guild %s TTS reconciliation", guildID)
 	}
 
 	guild, err := b.session.State.Guild(guildID)
 	if err != nil {
-		return nil, false, fmt.Errorf("%w for guild %s: %v", errTTSAccessCachedGuildStateUnavailable, guildID, err)
+		return nil, nil, false, fmt.Errorf("%w for guild %s: %v", errTTSAccessCachedGuildStateUnavailable, guildID, err)
 	}
 
 	channelOccupants := make(map[string]map[string]*discordgo.Member)
+	channelUnresolvedOccupants := make(map[string]map[string]struct{})
 	qualifyingChannels := make(map[string]struct{})
 	memberResolutionIncomplete := false
 	for _, voiceState := range guild.VoiceStates {
+		if err := ctx.Err(); err != nil {
+			return nil, nil, false, err
+		}
 		if voiceState == nil {
 			continue
 		}
@@ -1391,13 +1449,16 @@ func (b *Bot) computeDesiredTTSAccessMembers(guildID, qualifyingRoleID string) (
 			continue
 		}
 
-		member, err := b.cachedGuildMember(guildID, voiceState)
+		member, unresolved, err := b.cachedGuildMember(guildID, voiceState)
 		if err != nil {
-			return nil, false, err
+			return nil, nil, false, err
 		}
 		if member == nil {
 			memberResolutionIncomplete = true
 			continue
+		}
+		if !unresolved && len(member.Roles) == 0 {
+			memberResolutionIncomplete = true
 		}
 
 		occupants := channelOccupants[channelID]
@@ -1406,30 +1467,45 @@ func (b *Bot) computeDesiredTTSAccessMembers(guildID, qualifyingRoleID string) (
 			channelOccupants[channelID] = occupants
 		}
 		occupants[userID] = member
+		if unresolved {
+			memberResolutionIncomplete = true
+			unresolvedOccupants := channelUnresolvedOccupants[channelID]
+			if unresolvedOccupants == nil {
+				unresolvedOccupants = make(map[string]struct{})
+				channelUnresolvedOccupants[channelID] = unresolvedOccupants
+			}
+			unresolvedOccupants[userID] = struct{}{}
+		}
 
-		if memberHasRole(member, qualifyingRoleID) {
+		if !unresolved && memberHasRole(member, qualifyingRoleID) {
 			qualifyingChannels[channelID] = struct{}{}
 		}
 	}
 
 	desiredMembers := make(map[string]*discordgo.Member)
+	unresolvedDesiredUsers := make(map[string]struct{})
 	for channelID := range qualifyingChannels {
 		for userID, member := range channelOccupants[channelID] {
 			desiredMembers[userID] = member
+			if unresolvedOccupants := channelUnresolvedOccupants[channelID]; unresolvedOccupants != nil {
+				if _, unresolved := unresolvedOccupants[userID]; unresolved {
+					unresolvedDesiredUsers[userID] = struct{}{}
+				}
+			}
 		}
 	}
 
-	return desiredMembers, memberResolutionIncomplete, nil
+	return desiredMembers, unresolvedDesiredUsers, memberResolutionIncomplete, nil
 }
 
-func (b *Bot) cachedGuildMember(guildID string, voiceState *discordgo.VoiceState) (*discordgo.Member, error) {
+func (b *Bot) cachedGuildMember(guildID string, voiceState *discordgo.VoiceState) (*discordgo.Member, bool, error) {
 	if voiceState == nil {
-		return nil, fmt.Errorf("voice state is nil while reconciling guild %s", guildID)
+		return nil, false, fmt.Errorf("voice state is nil while reconciling guild %s", guildID)
 	}
 
 	userID := strings.TrimSpace(voiceState.UserID)
 	if userID == "" {
-		return nil, fmt.Errorf("voice state is missing user ID in guild %s", guildID)
+		return nil, false, fmt.Errorf("voice state is missing user ID in guild %s", guildID)
 	}
 
 	session := b.resolveDiscordSession(nil)
@@ -1437,54 +1513,30 @@ func (b *Bot) cachedGuildMember(guildID string, voiceState *discordgo.VoiceState
 	if session != nil && session.State != nil {
 		member, err := session.State.Member(guildID, userID)
 		if err == nil && member != nil {
-			if len(member.Roles) > 0 {
-				return member, nil
-			}
 			cachedMember = member
 		}
 	}
 	fallbackMember := cloneVoiceStateMember(voiceState.Member, guildID)
-	if fallbackMember != nil && len(fallbackMember.Roles) > 0 {
-		return fallbackMember, nil
+	if cachedMember != nil {
+		if fallbackMember != nil && len(fallbackMember.Roles) > 0 {
+			return fallbackMember, false, nil
+		}
+		return cachedMember, false, nil
 	}
-	if cachedMember != nil && b.getGuildMemberFn == nil && (session == nil || session.Client == nil || session.Ratelimiter == nil) {
-		return cachedMember, nil
+	if fallbackMember != nil && len(fallbackMember.Roles) > 0 {
+		return fallbackMember, false, nil
 	}
 	if session == nil {
 		if fallbackMember != nil && len(fallbackMember.Roles) > 0 {
-			return fallbackMember, nil
+			return fallbackMember, false, nil
 		}
-		return nil, fmt.Errorf("discord session is unavailable for guild %s TTS reconciliation", guildID)
+		return nil, false, fmt.Errorf("discord session is unavailable for guild %s TTS reconciliation", guildID)
+	}
+	if fallbackMember != nil {
+		return fallbackMember, true, nil
 	}
 
-	member, err := b.getGuildMemberFromSession(session, guildID, userID)
-	if err != nil {
-		var restErr *discordgo.RESTError
-		if stdErrors.As(err, &restErr) && restErr != nil && restErr.Message != nil && restErr.Message.Code == discordgo.ErrCodeUnknownMember {
-			if fallbackMember != nil && len(fallbackMember.Roles) > 0 {
-				return fallbackMember, nil
-			}
-			return nil, nil
-		}
-		if fallbackMember != nil && len(fallbackMember.Roles) > 0 {
-			return fallbackMember, nil
-		}
-		return nil, fmt.Errorf("failed to fetch member %s for guild %s during TTS reconciliation: %w", userID, guildID, err)
-	}
-	if member == nil {
-		if fallbackMember != nil && len(fallbackMember.Roles) > 0 {
-			return fallbackMember, nil
-		}
-		return nil, nil
-	}
-	if member.GuildID == "" {
-		member.GuildID = guildID
-	}
-	if session.State != nil {
-		_ = session.State.MemberAdd(member)
-	}
-
-	return member, nil
+	return nil, true, nil
 }
 
 func cloneVoiceStateMember(member *discordgo.Member, guildID string) *discordgo.Member {
@@ -1552,13 +1604,13 @@ func (b *Bot) scheduleGuildTTSAccessReconcileWithCleanupMode(guildID string, all
 		return
 	}
 
-	go func() {
-		defer b.completeGuildTTSAccessReconcile(guildID)
+	go func(ctx context.Context) {
+		defer b.completeGuildTTSAccessReconcile(ctx, guildID)
 
-		if err := b.reconcileGuildTTSAccessWithCleanupMode(guildID, allowTrackedGrantCleanup); err != nil && ctx.Err() == nil {
+		if err := b.reconcileGuildTTSAccessWithContext(ctx, guildID, allowTrackedGrantCleanup); err != nil && ctx.Err() == nil {
 			logger.Warn("Failed to reconcile TTS access for guild %s: %v", guildID, err)
 		}
-	}()
+	}(ctx)
 }
 
 func (b *Bot) tryBeginGuildTTSAccessReconcile(guildID string, allowTrackedGrantCleanup bool) bool {
@@ -1578,15 +1630,17 @@ func (b *Bot) tryBeginGuildTTSAccessReconcile(guildID string, allowTrackedGrantC
 	return true
 }
 
-func (b *Bot) completeGuildTTSAccessReconcile(guildID string) {
-	ctx := b.backgroundContext()
+func (b *Bot) completeGuildTTSAccessReconcile(ctx context.Context, guildID string) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	for {
 		shouldRerun, allowTrackedGrantCleanup := b.finishGuildTTSAccessReconcile(guildID)
 		if !shouldRerun || ctx.Err() != nil {
 			return
 		}
 
-		if err := b.reconcileGuildTTSAccessWithCleanupMode(guildID, allowTrackedGrantCleanup); err != nil && ctx.Err() == nil {
+		if err := b.reconcileGuildTTSAccessWithContext(ctx, guildID, allowTrackedGrantCleanup); err != nil && ctx.Err() == nil {
 			logger.Warn("Failed to reconcile TTS access for guild %s: %v", guildID, err)
 		}
 	}
