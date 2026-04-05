@@ -4,18 +4,66 @@ import (
 	"crypto/rand"
 	"database/sql"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgconn"
 	"poolbot/internal/models"
 )
 
 const (
-	messageExpiryClaimLimit          = 100
-	messageExpiryLeaseDuration       = 2 * time.Minute
-	messageExpiryDeleteLeaseDuration = 10 * time.Minute
+	messageExpiryClaimLimit                = 100
+	messageExpiryLeaseDuration             = 2 * time.Minute
+	messageExpiryDeleteLeaseDuration       = 10 * time.Minute
+	ttsChannelsDistinctRolesConstraintName = "tts_channels_bot_chat_role_ids_must_differ"
 )
+
+// ErrTTSAccessRoleIDsMustDiffer reports that the qualifying bot role and managed chat role resolve to the same role ID.
+var ErrTTSAccessRoleIDsMustDiffer = errors.New("tts bot role id and chat role id must differ")
+
+func validateDistinctTTSAccessRoleIDs(botRoleID, chatRoleID *string) error {
+	botRole := ""
+	if botRoleID != nil {
+		botRole = strings.TrimSpace(*botRoleID)
+	}
+	chatRole := ""
+	if chatRoleID != nil {
+		chatRole = strings.TrimSpace(*chatRoleID)
+	}
+	if botRole != "" && chatRole != "" && botRole == chatRole {
+		return ErrTTSAccessRoleIDsMustDiffer
+	}
+
+	return nil
+}
+
+func normalizeTrimmedOptionalString(value *string) *string {
+	if value == nil {
+		return nil
+	}
+
+	trimmed := strings.TrimSpace(*value)
+	if trimmed == "" {
+		return nil
+	}
+
+	return &trimmed
+}
+
+func mapTTSAccessRoleConstraintError(err error) error {
+	if err == nil {
+		return nil
+	}
+
+	var pgErr *pgconn.PgError
+	if errors.As(err, &pgErr) && pgErr != nil && pgErr.ConstraintName == ttsChannelsDistinctRolesConstraintName {
+		return ErrTTSAccessRoleIDsMustDiffer
+	}
+
+	return nil
+}
 
 // GetChannelConfig returns the stored cleanup configuration for a channel.
 func (d *Database) GetChannelConfig(guildID, channelID string) (*models.Channel, error) {
@@ -425,6 +473,278 @@ func (d *Database) ClearLastActivityIfMatches(guildID, channelID string, expecte
 	}
 
 	return rowsAffected > 0, nil
+}
+
+// GetTTSChannelConfig returns the guild-scoped TTS access configuration for one guild.
+func (d *Database) GetTTSChannelConfig(guildID string) (*models.TTSChannel, error) {
+	query := `
+		SELECT id, guild_id, channel_id, bot_role_id, chat_role_id, enabled, created_at, updated_at
+		FROM tts_channels
+		WHERE guild_id = $1
+	`
+
+	config := &models.TTSChannel{}
+	if err := scanTTSChannel(d.db.QueryRow(query, guildID), config); err != nil {
+		if err == sql.ErrNoRows {
+			return nil, nil
+		}
+
+		return nil, fmt.Errorf("failed to get TTS channel config: %w", err)
+	}
+
+	return config, nil
+}
+
+// ListAllTTSChannelConfigs returns every stored guild-scoped TTS access configuration.
+func (d *Database) ListAllTTSChannelConfigs() ([]*models.TTSChannel, error) {
+	rows, err := d.db.Query(`
+		SELECT id, guild_id, channel_id, bot_role_id, chat_role_id, enabled, created_at, updated_at
+		FROM tts_channels
+		ORDER BY guild_id, id
+	`)
+	if err != nil {
+		return nil, fmt.Errorf("failed to list TTS channel configs: %w", err)
+	}
+	defer func() {
+		_ = rows.Close()
+	}()
+
+	configs := make([]*models.TTSChannel, 0)
+	for rows.Next() {
+		config := &models.TTSChannel{}
+		if err := scanTTSChannel(rows, config); err != nil {
+			return nil, fmt.Errorf("failed to scan TTS channel config: %w", err)
+		}
+
+		configs = append(configs, config)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("failed to iterate TTS channel configs: %w", err)
+	}
+
+	return configs, nil
+}
+
+// ListAllTTSRoleGrantGuildIDs returns distinct guild IDs that still hold durable TTS role-grant ownership rows.
+func (d *Database) ListAllTTSRoleGrantGuildIDs() ([]string, error) {
+	rows, err := d.db.Query(`
+		SELECT DISTINCT guild_id
+		FROM tts_role_grants
+		ORDER BY guild_id
+	`)
+	if err != nil {
+		return nil, fmt.Errorf("failed to list TTS role grant guild IDs: %w", err)
+	}
+	defer func() {
+		_ = rows.Close()
+	}()
+
+	guildIDs := make([]string, 0)
+	for rows.Next() {
+		var guildID string
+		if err := rows.Scan(&guildID); err != nil {
+			return nil, fmt.Errorf("failed to scan TTS role grant guild ID: %w", err)
+		}
+		guildIDs = append(guildIDs, guildID)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("failed to iterate TTS role grant guild IDs: %w", err)
+	}
+
+	return guildIDs, nil
+}
+
+// ReplaceTTSChannelConfig overwrites the guild-scoped TTS access configuration for one guild.
+func (d *Database) ReplaceTTSChannelConfig(config *models.TTSChannelConfig) error {
+	if config == nil {
+		return fmt.Errorf("tts channel config is nil")
+	}
+	normalizedChannelID := normalizeTrimmedOptionalString(config.ChannelID)
+	normalizedBotRoleID := normalizeTrimmedOptionalString(config.BotRoleID)
+	normalizedChatRoleID := normalizeTrimmedOptionalString(config.ChatRoleID)
+	if err := validateDistinctTTSAccessRoleIDs(normalizedBotRoleID, normalizedChatRoleID); err != nil {
+		return err
+	}
+
+	query := `
+		INSERT INTO tts_channels (guild_id, channel_id, bot_role_id, chat_role_id, enabled)
+		VALUES ($1, $2, $3, $4, $5)
+		ON CONFLICT(guild_id)
+		DO UPDATE SET
+			channel_id = excluded.channel_id,
+			bot_role_id = excluded.bot_role_id,
+			chat_role_id = excluded.chat_role_id,
+			enabled = excluded.enabled,
+			updated_at = CURRENT_TIMESTAMP
+	`
+
+	if _, err := d.db.Exec(query,
+		config.GuildID,
+		normalizedChannelID,
+		normalizedBotRoleID,
+		normalizedChatRoleID,
+		config.Enabled,
+	); err != nil {
+		if mappedErr := mapTTSAccessRoleConstraintError(err); mappedErr != nil {
+			return mappedErr
+		}
+		return fmt.Errorf("failed to replace TTS channel config: %w", err)
+	}
+
+	return nil
+}
+
+// UpsertTTSChannelID updates only the configured TTS channel for one guild.
+func (d *Database) UpsertTTSChannelID(guildID, channelID string) error {
+	normalizedChannelID := normalizeTrimmedOptionalString(&channelID)
+
+	query := `
+		INSERT INTO tts_channels (guild_id, channel_id, enabled)
+		VALUES ($1, $2, TRUE)
+		ON CONFLICT(guild_id)
+		DO UPDATE SET
+			channel_id = EXCLUDED.channel_id,
+			enabled = TRUE,
+			updated_at = CURRENT_TIMESTAMP
+	`
+
+	if _, err := d.db.Exec(query, guildID, normalizedChannelID); err != nil {
+		return fmt.Errorf("failed to upsert TTS channel ID: %w", err)
+	}
+
+	return nil
+}
+
+// UpsertTTSBotRoleID updates only the qualifying bot role for one guild.
+func (d *Database) UpsertTTSBotRoleID(guildID, roleID string) error {
+	config, err := d.GetTTSChannelConfig(guildID)
+	if err != nil {
+		return fmt.Errorf("failed to validate TTS bot role ID: %w", err)
+	}
+	selectedRoleID := normalizeTrimmedOptionalString(&roleID)
+	if config != nil {
+		if err := validateDistinctTTSAccessRoleIDs(selectedRoleID, config.ChatRoleID); err != nil {
+			return err
+		}
+	}
+
+	query := `
+		INSERT INTO tts_channels (guild_id, bot_role_id, enabled)
+		VALUES ($1, $2, TRUE)
+		ON CONFLICT(guild_id)
+		DO UPDATE SET
+			bot_role_id = EXCLUDED.bot_role_id,
+			enabled = TRUE,
+			updated_at = CURRENT_TIMESTAMP
+	`
+
+	if _, err := d.db.Exec(query, guildID, selectedRoleID); err != nil {
+		if mappedErr := mapTTSAccessRoleConstraintError(err); mappedErr != nil {
+			return mappedErr
+		}
+		return fmt.Errorf("failed to upsert TTS bot role ID: %w", err)
+	}
+
+	return nil
+}
+
+// UpsertTTSChatRoleID updates only the managed chat role for one guild.
+func (d *Database) UpsertTTSChatRoleID(guildID, roleID string) error {
+	config, err := d.GetTTSChannelConfig(guildID)
+	if err != nil {
+		return fmt.Errorf("failed to validate TTS chat role ID: %w", err)
+	}
+	selectedRoleID := normalizeTrimmedOptionalString(&roleID)
+	if config != nil {
+		if err := validateDistinctTTSAccessRoleIDs(config.BotRoleID, selectedRoleID); err != nil {
+			return err
+		}
+	}
+
+	query := `
+		INSERT INTO tts_channels (guild_id, chat_role_id, enabled)
+		VALUES ($1, $2, TRUE)
+		ON CONFLICT(guild_id)
+		DO UPDATE SET
+			chat_role_id = EXCLUDED.chat_role_id,
+			enabled = TRUE,
+			updated_at = CURRENT_TIMESTAMP
+	`
+
+	if _, err := d.db.Exec(query, guildID, selectedRoleID); err != nil {
+		if mappedErr := mapTTSAccessRoleConstraintError(err); mappedErr != nil {
+			return mappedErr
+		}
+		return fmt.Errorf("failed to upsert TTS chat role ID: %w", err)
+	}
+
+	return nil
+}
+
+// ListTTSRoleGrants returns the tracked bot-managed TTS chat-role grants for one guild.
+func (d *Database) ListTTSRoleGrants(guildID string) ([]*models.TTSRoleGrant, error) {
+	rows, err := d.db.Query(`
+		SELECT guild_id, user_id, role_id, state, created_at, updated_at
+		FROM tts_role_grants
+		WHERE guild_id = $1
+		ORDER BY user_id, role_id
+	`, guildID)
+	if err != nil {
+		return nil, fmt.Errorf("failed to list TTS role grants: %w", err)
+	}
+	defer func() {
+		_ = rows.Close()
+	}()
+
+	grants := make([]*models.TTSRoleGrant, 0)
+	for rows.Next() {
+		grant := &models.TTSRoleGrant{}
+		if err := rows.Scan(&grant.GuildID, &grant.UserID, &grant.RoleID, &grant.State, &grant.CreatedAt, &grant.UpdatedAt); err != nil {
+			return nil, fmt.Errorf("failed to scan TTS role grant: %w", err)
+		}
+
+		grants = append(grants, grant)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("failed to iterate TTS role grants: %w", err)
+	}
+
+	return grants, nil
+}
+
+// UpsertTTSRoleGrant inserts or refreshes one tracked bot-managed TTS chat-role grant.
+func (d *Database) UpsertTTSRoleGrant(grant *models.TTSRoleGrant) error {
+	if grant == nil {
+		return fmt.Errorf("tts role grant is nil")
+	}
+	if strings.TrimSpace(grant.State) == "" {
+		grant.State = models.TTSRoleGrantStateTracked
+	}
+
+	query := `
+		INSERT INTO tts_role_grants (guild_id, user_id, role_id, state)
+		VALUES ($1, $2, $3, $4)
+		ON CONFLICT(guild_id, user_id, role_id)
+		DO UPDATE SET state = excluded.state, updated_at = CURRENT_TIMESTAMP
+	`
+
+	if _, err := d.db.Exec(query, grant.GuildID, grant.UserID, grant.RoleID, grant.State); err != nil {
+		return fmt.Errorf("failed to upsert TTS role grant: %w", err)
+	}
+
+	return nil
+}
+
+// DeleteTTSRoleGrant removes one tracked bot-managed TTS chat-role grant by exact key.
+func (d *Database) DeleteTTSRoleGrant(guildID, userID, roleID string) error {
+	if _, err := d.db.Exec(`
+		DELETE FROM tts_role_grants
+		WHERE guild_id = $1 AND user_id = $2 AND role_id = $3
+	`, guildID, userID, roleID); err != nil {
+		return fmt.Errorf("failed to delete TTS role grant: %w", err)
+	}
+
+	return nil
 }
 
 func normalizeLastActivityTimestamp(ts time.Time) time.Time {
@@ -1142,6 +1462,39 @@ func scanMessageExpiry(scanner rowScanner, expiry *models.MessageExpiry) error {
 	}
 
 	return nil
+}
+
+func scanTTSChannel(scanner rowScanner, channel *models.TTSChannel) error {
+	var channelID sql.NullString
+	var botRoleID sql.NullString
+	var chatRoleID sql.NullString
+
+	if err := scanner.Scan(
+		&channel.ID,
+		&channel.GuildID,
+		&channelID,
+		&botRoleID,
+		&chatRoleID,
+		&channel.Enabled,
+		&channel.CreatedAt,
+		&channel.UpdatedAt,
+	); err != nil {
+		return err
+	}
+
+	channel.ChannelID = nullableStringPtr(channelID)
+	channel.BotRoleID = nullableStringPtr(botRoleID)
+	channel.ChatRoleID = nullableStringPtr(chatRoleID)
+
+	return nil
+}
+
+func nullableStringPtr(value sql.NullString) *string {
+	if !value.Valid {
+		return nil
+	}
+
+	return normalizeTrimmedOptionalString(&value.String)
 }
 
 func newMessageExpiryLeaseToken() (string, error) {

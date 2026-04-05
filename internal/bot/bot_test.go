@@ -2,10 +2,15 @@ package bot
 
 import (
 	"context"
+	"encoding/json"
 	stdErrors "errors"
 	"fmt"
 	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -13,6 +18,8 @@ import (
 	"time"
 
 	"github.com/bwmarrin/discordgo"
+	"poolbot/internal/config"
+	"poolbot/internal/logger"
 	"poolbot/internal/models"
 )
 
@@ -20,6 +27,2392 @@ func terminalChannelLookupError(statusCode int, code int, message string) error 
 	return &discordgo.RESTError{
 		Response: &http.Response{StatusCode: statusCode},
 		Message:  &discordgo.APIErrorMessage{Code: code, Message: message},
+	}
+}
+
+func TestNewEnablesGuildVoiceStateIntent(t *testing.T) {
+	b, err := New(&config.Config{DiscordToken: "token", Timezone: "UTC"}, nil)
+	if err != nil {
+		t.Fatalf("New returned error: %v", err)
+	}
+
+	intents := b.session.Identify.Intents
+	if intents&discordgo.IntentsGuildVoiceStates == 0 {
+		t.Fatalf("expected guild voice state intent to be enabled, got intents=%d", intents)
+	}
+	if intents&discordgo.IntentsGuildMembers != 0 {
+		t.Fatalf("expected guild members intent to remain disabled, got intents=%d", intents)
+	}
+}
+
+func TestBotExposesTTSAccessFunctionHooks(t *testing.T) {
+	configResult := &models.TTSChannel{GuildID: "guild-1", Enabled: true}
+	configListResult := []*models.TTSChannel{{GuildID: "guild-1", Enabled: true}}
+	grantListResult := []*models.TTSRoleGrant{{GuildID: "guild-1", UserID: "user-1", RoleID: "role-1"}}
+	replaceConfig := &models.TTSChannelConfig{GuildID: "guild-1", Enabled: true}
+	grant := &models.TTSRoleGrant{GuildID: "guild-1", UserID: "user-1", RoleID: "role-1"}
+
+	b := newTestBot()
+	getConfigCalls := 0
+	listConfigCalls := 0
+	replaceConfigCalls := 0
+	listGrantCalls := 0
+	upsertGrantCalls := 0
+	deleteGrantCalls := 0
+	b.getTTSChannelConfigFn = func(guildID string) (*models.TTSChannel, error) {
+		getConfigCalls++
+		if guildID != "guild-1" {
+			t.Fatalf("unexpected getTTSChannelConfig guild %s", guildID)
+		}
+		return configResult, nil
+	}
+	b.listAllTTSChannelConfigsFn = func() ([]*models.TTSChannel, error) {
+		listConfigCalls++
+		return configListResult, nil
+	}
+	b.replaceTTSChannelConfigFn = func(config *models.TTSChannelConfig) error {
+		replaceConfigCalls++
+		if config != replaceConfig {
+			t.Fatalf("expected replace config pointer %p, got %p", replaceConfig, config)
+		}
+		return nil
+	}
+	b.listTTSRoleGrantsFn = func(guildID string) ([]*models.TTSRoleGrant, error) {
+		listGrantCalls++
+		if guildID != "guild-1" {
+			t.Fatalf("unexpected listTTSRoleGrants guild %s", guildID)
+		}
+		return grantListResult, nil
+	}
+	b.upsertTTSRoleGrantFn = func(actual *models.TTSRoleGrant) error {
+		upsertGrantCalls++
+		if actual != grant {
+			t.Fatalf("expected upsert grant pointer %p, got %p", grant, actual)
+		}
+		return nil
+	}
+	b.deleteTTSRoleGrantFn = func(guildID, userID, roleID string) error {
+		deleteGrantCalls++
+		if guildID != "guild-1" || userID != "user-1" || roleID != "role-1" {
+			t.Fatalf("unexpected delete grant args: %s/%s/%s", guildID, userID, roleID)
+		}
+		return nil
+	}
+
+	gotConfig, err := b.getTTSChannelConfig("guild-1")
+	if err != nil {
+		t.Fatalf("getTTSChannelConfig returned error: %v", err)
+	}
+	if gotConfig != configResult {
+		t.Fatalf("expected injected getTTSChannelConfig result %p, got %p", configResult, gotConfig)
+	}
+
+	gotConfigs, err := b.listAllTTSChannelConfigs()
+	if err != nil {
+		t.Fatalf("listAllTTSChannelConfigs returned error: %v", err)
+	}
+	if !slices.Equal(gotConfigs, configListResult) {
+		t.Fatalf("expected injected TTS config list %v, got %v", configListResult, gotConfigs)
+	}
+
+	if err := b.replaceTTSChannelConfig(replaceConfig); err != nil {
+		t.Fatalf("replaceTTSChannelConfig returned error: %v", err)
+	}
+
+	gotGrants, err := b.listTTSRoleGrants("guild-1")
+	if err != nil {
+		t.Fatalf("listTTSRoleGrants returned error: %v", err)
+	}
+	if !slices.Equal(gotGrants, grantListResult) {
+		t.Fatalf("expected injected TTS grant list %v, got %v", grantListResult, gotGrants)
+	}
+
+	if err := b.upsertTTSRoleGrant(grant); err != nil {
+		t.Fatalf("upsertTTSRoleGrant returned error: %v", err)
+	}
+	if err := b.deleteTTSRoleGrant("guild-1", "user-1", "role-1"); err != nil {
+		t.Fatalf("deleteTTSRoleGrant returned error: %v", err)
+	}
+
+	if getConfigCalls != 1 || listConfigCalls != 1 || replaceConfigCalls != 1 || listGrantCalls != 1 || upsertGrantCalls != 1 || deleteGrantCalls != 1 {
+		t.Fatalf("expected each injected TTS hook once, got get=%d listConfigs=%d replace=%d listGrants=%d upsert=%d delete=%d", getConfigCalls, listConfigCalls, replaceConfigCalls, listGrantCalls, upsertGrantCalls, deleteGrantCalls)
+	}
+}
+
+func TestAddMemberRoleUsesInjectedFunction(t *testing.T) {
+	b := newTestBot()
+	called := 0
+	expectedErr := stdErrors.New("boom")
+	b.addMemberRoleFn = func(guildID, userID, roleID string) error {
+		called++
+		if guildID != "guild-1" || userID != "user-1" || roleID != "role-1" {
+			t.Fatalf("unexpected addMemberRole args: %s/%s/%s", guildID, userID, roleID)
+		}
+		return expectedErr
+	}
+
+	if err := b.addMemberRole("guild-1", "user-1", "role-1"); !stdErrors.Is(err, expectedErr) {
+		t.Fatalf("addMemberRole returned %v, want %v", err, expectedErr)
+	}
+	if called != 1 {
+		t.Fatalf("expected injected addMemberRole function once, got %d", called)
+	}
+}
+
+func TestRemoveMemberRoleFallsBackToSession(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodDelete {
+			t.Fatalf("expected DELETE request, got %s", r.Method)
+		}
+		if !strings.Contains(r.URL.Path, "/guilds/guild-1/members/user-1/roles/role-1") {
+			t.Fatalf("unexpected request path: %s", r.URL.Path)
+		}
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer server.Close()
+
+	originalGuildsEndpoint := discordgo.EndpointGuilds
+	defer func() { discordgo.EndpointGuilds = originalGuildsEndpoint }()
+	discordgo.EndpointGuilds = server.URL + "/guilds/"
+
+	session, err := discordgo.New("Bot token")
+	if err != nil {
+		t.Fatalf("discordgo.New returned error: %v", err)
+	}
+	session.Client = server.Client()
+
+	b := newTestBot()
+	b.session = session
+
+	if err := b.removeMemberRole("guild-1", "user-1", "role-1"); err != nil {
+		t.Fatalf("removeMemberRole returned error: %v", err)
+	}
+}
+
+func TestOnReadyKeepsCleanupLoadAndAddsTTSStartupHook(t *testing.T) {
+	b := newTestBot()
+	defer b.lifecycleCancel()
+
+	order := make([]string, 0, 3)
+	b.getAllEnabledChannelsFn = func() ([]*models.Channel, error) {
+		order = append(order, "cleanup")
+		return nil, nil
+	}
+	b.loadPersistentTTSAccessDataFn = func() error {
+		order = append(order, "tts")
+		return nil
+	}
+	b.bulkOverwriteCommandsFn = func(applicationID, guildID string, commands []*discordgo.ApplicationCommand) ([]*discordgo.ApplicationCommand, error) {
+		order = append(order, "commands")
+		if applicationID != "bot-user" {
+			t.Fatalf("expected application ID bot-user, got %s", applicationID)
+		}
+		if guildID != "" {
+			t.Fatalf("expected global command registration, got guild ID %q", guildID)
+		}
+		if len(commands) == 0 {
+			t.Fatal("expected slash commands to be registered")
+		}
+		return commands, nil
+	}
+	b.nextPendingMessageExpiryDueAtFn = func(context.Context) (*time.Time, error) {
+		return nil, nil
+	}
+	b.claimDueMessageExpiriesFn = func(context.Context, string) ([]*models.MessageExpiry, error) {
+		return nil, nil
+	}
+	b.authorizeClaimedMessageExpiriesForDeleteFn = func(ctx context.Context, claimed []*models.MessageExpiry) ([]*models.MessageExpiry, error) {
+		return claimed, nil
+	}
+	b.deleteClaimedMessageExpiriesFn = func(context.Context, []*models.MessageExpiry) (int64, error) {
+		return 0, nil
+	}
+	b.releaseClaimedMessageExpiriesFn = func(context.Context, []*models.MessageExpiry, time.Duration, string) (int64, error) {
+		return 0, nil
+	}
+	b.markClaimedMessageExpiriesFailedFn = func(context.Context, []*models.MessageExpiry, string) (int64, error) {
+		return 0, nil
+	}
+	b.reapExpiredMessageExpiryLeasesFn = func(context.Context) (int64, error) {
+		return 0, nil
+	}
+	b.cleanupWaitFn = func(ctx context.Context, delay time.Duration) bool {
+		<-ctx.Done()
+		return false
+	}
+
+	session := &discordgo.Session{State: &discordgo.State{Ready: discordgo.Ready{User: &discordgo.User{ID: "bot-user", Username: "poolbot"}}}}
+	b.session = session
+
+	b.onReady(session, &discordgo.Ready{Guilds: []*discordgo.Guild{{ID: "guild-1"}}})
+
+	if !slices.Equal(order, []string{"commands", "cleanup", "tts"}) {
+		t.Fatalf("expected onReady order [commands cleanup tts], got %v", order)
+	}
+
+	b.expiryWorkerMux.Lock()
+	started := b.expiryWorkerStarted
+	b.expiryWorkerMux.Unlock()
+	if !started {
+		t.Fatal("expected onReady to keep expiry worker startup after TTS hook")
+	}
+}
+
+func TestReconcileTTSAccessGrantsEligibleMembers(t *testing.T) {
+	b := newTestBot()
+	b.session = newTTSReconcileSession(t, "guild-1",
+		[]*discordgo.Member{
+			{GuildID: "guild-1", User: &discordgo.User{ID: "bot-holder"}, Roles: []string{"role-bot"}},
+			{GuildID: "guild-1", User: &discordgo.User{ID: "listener"}, Roles: nil},
+		},
+		[]*discordgo.VoiceState{
+			{GuildID: "guild-1", UserID: "bot-holder", ChannelID: "voice-1"},
+			{GuildID: "guild-1", UserID: "listener", ChannelID: "voice-1"},
+		},
+	)
+
+	channelID := "tts-channel"
+	botRoleID := "role-bot"
+	chatRoleID := "role-chat"
+	b.getTTSChannelConfigFn = func(guildID string) (*models.TTSChannel, error) {
+		if guildID != "guild-1" {
+			t.Fatalf("unexpected config guild: %s", guildID)
+		}
+		return &models.TTSChannel{GuildID: guildID, ChannelID: &channelID, BotRoleID: &botRoleID, ChatRoleID: &chatRoleID, Enabled: true}, nil
+	}
+	b.listTTSRoleGrantsFn = func(guildID string) ([]*models.TTSRoleGrant, error) {
+		if guildID != "guild-1" {
+			t.Fatalf("unexpected grants guild: %s", guildID)
+		}
+		return nil, nil
+	}
+
+	addCalls := make(map[string]string)
+	b.addMemberRoleFn = func(guildID, userID, roleID string) error {
+		if guildID != "guild-1" || roleID != chatRoleID {
+			t.Fatalf("unexpected add args: %s/%s/%s", guildID, userID, roleID)
+		}
+		addCalls[userID] = roleID
+		return nil
+	}
+	upserts := make(map[string]string)
+	b.upsertTTSRoleGrantFn = func(grant *models.TTSRoleGrant) error {
+		upserts[grant.UserID] = grant.RoleID
+		return nil
+	}
+	b.removeMemberRoleFn = func(guildID, userID, roleID string) error {
+		t.Fatalf("unexpected removeMemberRole call: %s/%s/%s", guildID, userID, roleID)
+		return nil
+	}
+	b.deleteTTSRoleGrantFn = func(guildID, userID, roleID string) error {
+		t.Fatalf("unexpected deleteTTSRoleGrant call: %s/%s/%s", guildID, userID, roleID)
+		return nil
+	}
+
+	if err := b.reconcileGuildTTSAccess("guild-1"); err != nil {
+		t.Fatalf("reconcileGuildTTSAccess returned error: %v", err)
+	}
+
+	if len(addCalls) != 2 || addCalls["bot-holder"] != chatRoleID || addCalls["listener"] != chatRoleID {
+		t.Fatalf("expected chat role add for both qualifying occupants, got %v", addCalls)
+	}
+	if len(upserts) != 2 || upserts["bot-holder"] != chatRoleID || upserts["listener"] != chatRoleID {
+		t.Fatalf("expected tracked grants for both qualifying occupants, got %v", upserts)
+	}
+}
+
+func TestReconcileTTSAccessRemovesTrackedIneligibleMembers(t *testing.T) {
+	b := newTestBot()
+	b.session = newTTSReconcileSession(t, "guild-1",
+		[]*discordgo.Member{{GuildID: "guild-1", User: &discordgo.User{ID: "eligible"}, Roles: []string{"role-bot"}}},
+		[]*discordgo.VoiceState{{GuildID: "guild-1", UserID: "eligible", ChannelID: "voice-1"}},
+	)
+
+	channelID := "tts-channel"
+	botRoleID := "role-bot"
+	chatRoleID := "role-chat-new"
+	b.getTTSChannelConfigFn = func(guildID string) (*models.TTSChannel, error) {
+		return &models.TTSChannel{GuildID: guildID, ChannelID: &channelID, BotRoleID: &botRoleID, ChatRoleID: &chatRoleID, Enabled: true}, nil
+	}
+	b.listTTSRoleGrantsFn = func(guildID string) ([]*models.TTSRoleGrant, error) {
+		return []*models.TTSRoleGrant{
+			{GuildID: guildID, UserID: "eligible", RoleID: "role-chat-old"},
+			{GuildID: guildID, UserID: "ineligible", RoleID: "role-chat-new"},
+		}, nil
+	}
+
+	addCalls := make(map[string]string)
+	b.addMemberRoleFn = func(guildID, userID, roleID string) error {
+		addCalls[userID] = roleID
+		return nil
+	}
+	upserts := make(map[string]string)
+	b.upsertTTSRoleGrantFn = func(grant *models.TTSRoleGrant) error {
+		upserts[grant.UserID] = grant.RoleID
+		return nil
+	}
+	removeCalls := make(map[string]string)
+	b.removeMemberRoleFn = func(guildID, userID, roleID string) error {
+		removeCalls[userID] = roleID
+		return nil
+	}
+	deletes := make(map[string]string)
+	b.deleteTTSRoleGrantFn = func(guildID, userID, roleID string) error {
+		deletes[userID] = roleID
+		return nil
+	}
+
+	if err := b.reconcileGuildTTSAccess("guild-1"); err != nil {
+		t.Fatalf("reconcileGuildTTSAccess returned error: %v", err)
+	}
+
+	if len(addCalls) != 1 || addCalls["eligible"] != chatRoleID {
+		t.Fatalf("expected eligible member to gain current tracked chat role, got %v", addCalls)
+	}
+	if len(upserts) != 1 || upserts["eligible"] != chatRoleID {
+		t.Fatalf("expected only current eligible grant to be tracked, got %v", upserts)
+	}
+	if len(removeCalls) != 2 || removeCalls["eligible"] != "role-chat-old" || removeCalls["ineligible"] != "role-chat-new" {
+		t.Fatalf("expected tracked stale grants removed by recorded role ID, got %v", removeCalls)
+	}
+	if len(deletes) != 2 || deletes["eligible"] != "role-chat-old" || deletes["ineligible"] != "role-chat-new" {
+		t.Fatalf("expected tracked grant deletes to match removals, got %v", deletes)
+	}
+}
+
+func TestReconcileTTSAccessSkipsManualUntrackedRoleHolders(t *testing.T) {
+	b := newTestBot()
+	b.session = newTTSReconcileSession(t, "guild-1",
+		[]*discordgo.Member{{GuildID: "guild-1", User: &discordgo.User{ID: "manual-holder"}, Roles: []string{"role-bot", "role-chat"}}},
+		[]*discordgo.VoiceState{{GuildID: "guild-1", UserID: "manual-holder", ChannelID: "voice-1"}},
+	)
+
+	channelID := "tts-channel"
+	botRoleID := "role-bot"
+	chatRoleID := "role-chat"
+	b.getTTSChannelConfigFn = func(guildID string) (*models.TTSChannel, error) {
+		return &models.TTSChannel{GuildID: guildID, ChannelID: &channelID, BotRoleID: &botRoleID, ChatRoleID: &chatRoleID, Enabled: true}, nil
+	}
+	b.listTTSRoleGrantsFn = func(guildID string) ([]*models.TTSRoleGrant, error) {
+		return nil, nil
+	}
+	b.addMemberRoleFn = func(guildID, userID, roleID string) error {
+		t.Fatalf("manual untracked holder should not be re-added: %s/%s/%s", guildID, userID, roleID)
+		return nil
+	}
+	b.upsertTTSRoleGrantFn = func(grant *models.TTSRoleGrant) error {
+		t.Fatalf("manual untracked holder should not be claimed: %+v", grant)
+		return nil
+	}
+	b.removeMemberRoleFn = func(guildID, userID, roleID string) error {
+		t.Fatalf("manual untracked holder should not be removed: %s/%s/%s", guildID, userID, roleID)
+		return nil
+	}
+	b.deleteTTSRoleGrantFn = func(guildID, userID, roleID string) error {
+		t.Fatalf("manual untracked holder should not have tracked grant deleted: %s/%s/%s", guildID, userID, roleID)
+		return nil
+	}
+
+	if err := b.reconcileGuildTTSAccess("guild-1"); err != nil {
+		t.Fatalf("reconcileGuildTTSAccess returned error: %v", err)
+	}
+}
+
+func TestReconcileTTSAccessTreatsIdenticalBotAndChatRoleConfigAsInactive(t *testing.T) {
+	b := newTestBot()
+	sharedRoleID := "role-shared"
+	channelID := "tts-channel"
+	listener := &discordgo.Member{GuildID: "guild-1", User: &discordgo.User{ID: "listener"}, Roles: []string{sharedRoleID}}
+	b.session = newTTSReconcileSession(t, "guild-1",
+		[]*discordgo.Member{listener},
+		[]*discordgo.VoiceState{{GuildID: "guild-1", UserID: "listener", ChannelID: "voice-1"}},
+	)
+	b.getTTSChannelConfigFn = func(guildID string) (*models.TTSChannel, error) {
+		return &models.TTSChannel{GuildID: guildID, ChannelID: &channelID, BotRoleID: &sharedRoleID, ChatRoleID: &sharedRoleID, Enabled: true}, nil
+	}
+	grants := []*models.TTSRoleGrant{{GuildID: "guild-1", UserID: "listener", RoleID: sharedRoleID, State: models.TTSRoleGrantStateTracked}}
+	b.listTTSRoleGrantsFn = func(string) ([]*models.TTSRoleGrant, error) {
+		return grants, nil
+	}
+	removed := false
+	b.removeMemberRoleFn = func(guildID, userID, roleID string) error {
+		if guildID != "guild-1" || userID != "listener" || roleID != sharedRoleID {
+			t.Fatalf("unexpected remove args: %s/%s/%s", guildID, userID, roleID)
+		}
+		removed = true
+		listener.Roles = nil
+		return nil
+	}
+	b.deleteTTSRoleGrantFn = func(guildID, userID, roleID string) error {
+		grants = nil
+		return nil
+	}
+	b.addMemberRoleFn = func(guildID, userID, roleID string) error {
+		t.Fatalf("identical bot/chat role config must not grant roles: %s/%s/%s", guildID, userID, roleID)
+		return nil
+	}
+	b.upsertTTSRoleGrantFn = func(grant *models.TTSRoleGrant) error {
+		t.Fatalf("identical bot/chat role config must not upsert grants: %+v", grant)
+		return nil
+	}
+
+	if err := b.reconcileGuildTTSAccess("guild-1"); err != nil {
+		t.Fatalf("reconcileGuildTTSAccess returned error: %v", err)
+	}
+
+	if !removed {
+		t.Fatal("expected identical bot/chat role config to disable gating and clean up tracked grant")
+	}
+	if len(grants) != 0 {
+		t.Fatalf("expected identical-role tracked grant to be deleted, got %+v", grants)
+	}
+}
+
+func TestReconcileTTSAccessDeletesTrackedGrantAfterTerminalCleanupFailure(t *testing.T) {
+	tests := []struct {
+		name string
+		err  error
+	}{
+		{
+			name: "unknown guild",
+			err: &discordgo.RESTError{
+				Response: &http.Response{StatusCode: http.StatusNotFound},
+				Message:  &discordgo.APIErrorMessage{Code: discordgo.ErrCodeUnknownGuild, Message: "Unknown Guild"},
+			},
+		},
+		{
+			name: "unknown member",
+			err: &discordgo.RESTError{
+				Response: &http.Response{StatusCode: http.StatusNotFound},
+				Message:  &discordgo.APIErrorMessage{Code: discordgo.ErrCodeUnknownMember, Message: "Unknown Member"},
+			},
+		},
+		{
+			name: "unknown role",
+			err: &discordgo.RESTError{
+				Response: &http.Response{StatusCode: http.StatusNotFound},
+				Message:  &discordgo.APIErrorMessage{Code: discordgo.ErrCodeUnknownRole, Message: "Unknown Role"},
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			b := newTestBot()
+			b.getTTSChannelConfigFn = func(guildID string) (*models.TTSChannel, error) {
+				if guildID != "guild-1" {
+					t.Fatalf("unexpected guild lookup %s", guildID)
+				}
+				return nil, nil
+			}
+			b.listTTSRoleGrantsFn = func(guildID string) ([]*models.TTSRoleGrant, error) {
+				if guildID != "guild-1" {
+					t.Fatalf("unexpected tracked-grant lookup %s", guildID)
+				}
+				return []*models.TTSRoleGrant{{GuildID: guildID, UserID: "tracked-user", RoleID: "role-chat", State: models.TTSRoleGrantStateTracked}}, nil
+			}
+			removeCalls := 0
+			b.removeMemberRoleFn = func(guildID, userID, roleID string) error {
+				removeCalls++
+				if guildID != "guild-1" || userID != "tracked-user" || roleID != "role-chat" {
+					t.Fatalf("unexpected cleanup args: %s/%s/%s", guildID, userID, roleID)
+				}
+				return tt.err
+			}
+			deleted := false
+			b.deleteTTSRoleGrantFn = func(guildID, userID, roleID string) error {
+				if guildID != "guild-1" || userID != "tracked-user" || roleID != "role-chat" {
+					t.Fatalf("unexpected tracked-grant delete args: %s/%s/%s", guildID, userID, roleID)
+				}
+				deleted = true
+				return nil
+			}
+			b.addMemberRoleFn = func(guildID, userID, roleID string) error {
+				t.Fatalf("cleanup path should not add roles: %s/%s/%s", guildID, userID, roleID)
+				return nil
+			}
+			b.upsertTTSRoleGrantFn = func(grant *models.TTSRoleGrant) error {
+				t.Fatalf("cleanup path should not upsert grants: %+v", grant)
+				return nil
+			}
+
+			if err := b.reconcileGuildTTSAccess("guild-1"); err != nil {
+				t.Fatalf("reconcileGuildTTSAccess returned error: %v", err)
+			}
+			if removeCalls != 1 {
+				t.Fatalf("expected one tracked role removal attempt, got %d", removeCalls)
+			}
+			if !deleted {
+				t.Fatal("expected terminal cleanup failure to still delete the tracked grant row")
+			}
+		})
+	}
+}
+
+func TestOnVoiceStateUpdateReconcilesEligibleChannel(t *testing.T) {
+	b := newTestBot()
+
+	type reconcileCall struct {
+		guildID                  string
+		allowTrackedGrantCleanup bool
+	}
+	reconciled := make(chan reconcileCall, 2)
+	b.reconcileGuildTTSAccessFn = func(guildID string, allowTrackedGrantCleanup bool) error {
+		reconciled <- reconcileCall{guildID: guildID, allowTrackedGrantCleanup: allowTrackedGrantCleanup}
+		return nil
+	}
+
+	b.onVoiceStateUpdate(nil, &discordgo.VoiceStateUpdate{VoiceState: &discordgo.VoiceState{GuildID: "guild-1"}})
+
+	select {
+	case call := <-reconciled:
+		if call.guildID != "guild-1" {
+			t.Fatalf("expected guild-1 reconcile, got %s", call.guildID)
+		}
+		if !call.allowTrackedGrantCleanup {
+			t.Fatal("expected live voice-state reconcile to preserve destructive cleanup mode")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("expected voice state update to schedule reconciliation")
+	}
+
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		b.guildTTSAccessReconcilesMux.Lock()
+		_, exists := b.guildTTSAccessReconciles["guild-1"]
+		b.guildTTSAccessReconcilesMux.Unlock()
+		if !exists {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	b.guildTTSAccessReconcilesMux.Lock()
+	_, exists := b.guildTTSAccessReconciles["guild-1"]
+	b.guildTTSAccessReconcilesMux.Unlock()
+	if exists {
+		t.Fatal("expected guild reconcile state to clear after reconciliation finishes")
+	}
+}
+
+func TestOnVoiceStateUpdateSkipsSameChannelNonMembershipUpdates(t *testing.T) {
+	b := newTestBot()
+
+	called := false
+	b.scheduleGuildTTSAccessReconcileFn = func(guildID string) {
+		called = true
+		if guildID != "guild-1" {
+			t.Fatalf("expected guild-1 reconcile scheduling, got %s", guildID)
+		}
+	}
+
+	b.onVoiceStateUpdate(nil, &discordgo.VoiceStateUpdate{
+		VoiceState:   &discordgo.VoiceState{GuildID: "guild-1", ChannelID: "voice-1", UserID: "user-1"},
+		BeforeUpdate: &discordgo.VoiceState{GuildID: "guild-1", ChannelID: "voice-1", UserID: "user-1"},
+	})
+
+	if called {
+		t.Fatal("expected same-channel voice-state update to skip reconcile scheduling")
+	}
+}
+
+func TestOnVoiceStateUpdateSchedulesMembershipChanges(t *testing.T) {
+	tests := []struct {
+		name        string
+		voiceState  *discordgo.VoiceStateUpdate
+		expectCalls int
+	}{
+		{
+			name: "join schedules reconcile",
+			voiceState: &discordgo.VoiceStateUpdate{
+				VoiceState:   &discordgo.VoiceState{GuildID: "guild-1", ChannelID: "voice-1", UserID: "user-1"},
+				BeforeUpdate: &discordgo.VoiceState{GuildID: "guild-1", ChannelID: "", UserID: "user-1"},
+			},
+			expectCalls: 1,
+		},
+		{
+			name: "leave schedules reconcile",
+			voiceState: &discordgo.VoiceStateUpdate{
+				VoiceState:   &discordgo.VoiceState{GuildID: "guild-1", ChannelID: "", UserID: "user-1"},
+				BeforeUpdate: &discordgo.VoiceState{GuildID: "guild-1", ChannelID: "voice-1", UserID: "user-1"},
+			},
+			expectCalls: 1,
+		},
+		{
+			name: "move schedules reconcile",
+			voiceState: &discordgo.VoiceStateUpdate{
+				VoiceState:   &discordgo.VoiceState{GuildID: "guild-1", ChannelID: "voice-2", UserID: "user-1"},
+				BeforeUpdate: &discordgo.VoiceState{GuildID: "guild-1", ChannelID: "voice-1", UserID: "user-1"},
+			},
+			expectCalls: 1,
+		},
+		{
+			name: "missing before-update still schedules conservatively",
+			voiceState: &discordgo.VoiceStateUpdate{
+				VoiceState: &discordgo.VoiceState{GuildID: "guild-1", ChannelID: "voice-1", UserID: "user-1"},
+			},
+			expectCalls: 1,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			b := newTestBot()
+
+			calls := 0
+			b.scheduleGuildTTSAccessReconcileFn = func(guildID string) {
+				calls++
+				if guildID != "guild-1" {
+					t.Fatalf("expected guild-1 reconcile scheduling, got %s", guildID)
+				}
+			}
+
+			b.onVoiceStateUpdate(nil, tt.voiceState)
+
+			if calls != tt.expectCalls {
+				t.Fatalf("expected %d reconcile schedules, got %d", tt.expectCalls, calls)
+			}
+		})
+	}
+}
+
+func TestOnVoiceStateUpdateCoalescesConcurrentEvents(t *testing.T) {
+	b := newTestBot()
+
+	firstStarted := make(chan struct{})
+	secondStarted := make(chan struct{}, 1)
+	releaseFirst := make(chan struct{})
+	var reconcileCalls int32
+
+	b.reconcileGuildTTSAccessFn = func(guildID string, allowTrackedGrantCleanup bool) error {
+		if guildID != "guild-1" {
+			t.Fatalf("unexpected reconcile guild %s", guildID)
+		}
+		if !allowTrackedGrantCleanup {
+			t.Fatal("expected live voice-state reconcile to retain destructive cleanup mode")
+		}
+
+		switch atomic.AddInt32(&reconcileCalls, 1) {
+		case 1:
+			close(firstStarted)
+			<-releaseFirst
+		case 2:
+			select {
+			case secondStarted <- struct{}{}:
+			default:
+			}
+		default:
+			return fmt.Errorf("unexpected extra reconcile run")
+		}
+
+		return nil
+	}
+
+	b.onVoiceStateUpdate(nil, &discordgo.VoiceStateUpdate{VoiceState: &discordgo.VoiceState{GuildID: "guild-1"}})
+
+	select {
+	case <-firstStarted:
+	case <-time.After(time.Second):
+		t.Fatal("expected first voice-state reconcile to start")
+	}
+
+	b.onVoiceStateUpdate(nil, &discordgo.VoiceStateUpdate{VoiceState: &discordgo.VoiceState{GuildID: "guild-1"}})
+	b.onVoiceStateUpdate(nil, &discordgo.VoiceStateUpdate{VoiceState: &discordgo.VoiceState{GuildID: "guild-1"}})
+
+	select {
+	case <-secondStarted:
+		t.Fatal("expected concurrent voice-state events to coalesce while first reconcile is active")
+	default:
+	}
+
+	b.guildTTSAccessReconcilesMux.Lock()
+	state := b.guildTTSAccessReconciles["guild-1"]
+	b.guildTTSAccessReconcilesMux.Unlock()
+	if state == nil {
+		t.Fatal("expected in-flight guild reconcile state to exist")
+	}
+	if !state.pending {
+		t.Fatal("expected one pending guild reconcile rerun while first reconcile is active")
+	}
+
+	close(releaseFirst)
+
+	select {
+	case <-secondStarted:
+	case <-time.After(time.Second):
+		t.Fatal("expected coalesced guild reconcile rerun after first reconcile finishes")
+	}
+
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		b.guildTTSAccessReconcilesMux.Lock()
+		_, exists := b.guildTTSAccessReconciles["guild-1"]
+		b.guildTTSAccessReconcilesMux.Unlock()
+		if !exists {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	b.guildTTSAccessReconcilesMux.Lock()
+	_, exists := b.guildTTSAccessReconciles["guild-1"]
+	b.guildTTSAccessReconcilesMux.Unlock()
+	if exists {
+		t.Fatal("expected guild reconcile state to clear after coalesced rerun finishes")
+	}
+	if got := atomic.LoadInt32(&reconcileCalls); got != 2 {
+		t.Fatalf("expected exactly two reconciles for coalesced burst, got %d", got)
+	}
+}
+
+func TestReconcileTTSAccessHookReceivesCleanupMode(t *testing.T) {
+	b := newTestBot()
+
+	type reconcileCall struct {
+		guildID                  string
+		allowTrackedGrantCleanup bool
+	}
+	var calls []reconcileCall
+	b.reconcileGuildTTSAccessFn = func(guildID string, allowTrackedGrantCleanup bool) error {
+		calls = append(calls, reconcileCall{guildID: guildID, allowTrackedGrantCleanup: allowTrackedGrantCleanup})
+		return nil
+	}
+
+	if err := b.reconcileGuildTTSAccessWithCleanupMode("guild-startup", false); err != nil {
+		t.Fatalf("reconcileGuildTTSAccessWithCleanupMode returned error: %v", err)
+	}
+	if err := b.reconcileGuildTTSAccess("guild-live"); err != nil {
+		t.Fatalf("reconcileGuildTTSAccess returned error: %v", err)
+	}
+
+	if len(calls) != 2 {
+		t.Fatalf("expected two injected reconcile calls, got %d", len(calls))
+	}
+	if calls[0].guildID != "guild-startup" || calls[0].allowTrackedGrantCleanup {
+		t.Fatalf("expected startup-safe reconcile hook call, got %+v", calls[0])
+	}
+	if calls[1].guildID != "guild-live" || !calls[1].allowTrackedGrantCleanup {
+		t.Fatalf("expected live destructive reconcile hook call, got %+v", calls[1])
+	}
+}
+
+func TestGuildTTSAccessReconcileCoalescesStartupSafeRunIntoDestructiveRerun(t *testing.T) {
+	b := newTestBot()
+
+	if !b.tryBeginGuildTTSAccessReconcile("guild-1", false) {
+		t.Fatal("expected startup-safe reconcile to begin")
+	}
+	if b.tryBeginGuildTTSAccessReconcile("guild-1", true) {
+		t.Fatal("expected destructive reconcile request to coalesce while startup-safe run is active")
+	}
+
+	shouldRerun, allowTrackedGrantCleanup := b.finishGuildTTSAccessReconcile("guild-1")
+	if !shouldRerun {
+		t.Fatal("expected coalesced rerun after startup-safe reconcile")
+	}
+	if !allowTrackedGrantCleanup {
+		t.Fatal("expected live destructive reconcile request to preserve cleanup capability on rerun")
+	}
+
+	shouldRerun, allowTrackedGrantCleanup = b.finishGuildTTSAccessReconcile("guild-1")
+	if shouldRerun || allowTrackedGrantCleanup {
+		t.Fatalf("expected reconcile state to clear after queued rerun, got rerun=%t cleanup=%t", shouldRerun, allowTrackedGrantCleanup)
+	}
+
+	b.guildTTSAccessReconcilesMux.Lock()
+	defer b.guildTTSAccessReconcilesMux.Unlock()
+	if len(b.guildTTSAccessReconciles) != 0 {
+		t.Fatalf("expected no remaining guild TTS reconcile state, got %+v", b.guildTTSAccessReconciles)
+	}
+}
+
+func TestGuildTTSAccessReconcileCoalescesDestructiveRunIntoStartupSafeRerun(t *testing.T) {
+	b := newTestBot()
+
+	if !b.tryBeginGuildTTSAccessReconcile("guild-1", true) {
+		t.Fatal("expected destructive reconcile to begin")
+	}
+	if b.tryBeginGuildTTSAccessReconcile("guild-1", false) {
+		t.Fatal("expected startup-safe reconcile request to coalesce while destructive run is active")
+	}
+
+	shouldRerun, allowTrackedGrantCleanup := b.finishGuildTTSAccessReconcile("guild-1")
+	if !shouldRerun {
+		t.Fatal("expected coalesced rerun after destructive reconcile")
+	}
+	if !allowTrackedGrantCleanup {
+		t.Fatal("expected destructive cleanup capability to survive startup-safe coalescing")
+	}
+
+	shouldRerun, allowTrackedGrantCleanup = b.finishGuildTTSAccessReconcile("guild-1")
+	if shouldRerun || allowTrackedGrantCleanup {
+		t.Fatalf("expected reconcile state to clear after queued rerun, got rerun=%t cleanup=%t", shouldRerun, allowTrackedGrantCleanup)
+	}
+
+	b.guildTTSAccessReconcilesMux.Lock()
+	defer b.guildTTSAccessReconcilesMux.Unlock()
+	if len(b.guildTTSAccessReconciles) != 0 {
+		t.Fatalf("expected no remaining guild TTS reconcile state, got %+v", b.guildTTSAccessReconciles)
+	}
+}
+
+func TestOnGuildCreateStartupSafeRunCoalescesLiveVoiceStateEvent(t *testing.T) {
+	b := newTestBot()
+
+	firstStarted := make(chan struct{})
+	secondStarted := make(chan struct{}, 1)
+	releaseFirst := make(chan struct{})
+	var reconcileCalls int32
+
+	b.reconcileGuildTTSAccessFn = func(guildID string, allowTrackedGrantCleanup bool) error {
+		if guildID != "guild-1" {
+			t.Fatalf("unexpected reconcile guild %s", guildID)
+		}
+
+		switch atomic.AddInt32(&reconcileCalls, 1) {
+		case 1:
+			if allowTrackedGrantCleanup {
+				t.Fatal("expected GuildCreate-triggered reconcile to start in startup-safe mode when hydration is unknown")
+			}
+			close(firstStarted)
+			<-releaseFirst
+		case 2:
+			if !allowTrackedGrantCleanup {
+				t.Fatal("expected live voice-state event rerun to preserve destructive cleanup mode")
+			}
+			select {
+			case secondStarted <- struct{}{}:
+			default:
+			}
+		default:
+			return fmt.Errorf("unexpected extra reconcile run")
+		}
+
+		return nil
+	}
+
+	b.onGuildCreate(nil, &discordgo.GuildCreate{Guild: &discordgo.Guild{ID: "guild-1"}})
+
+	select {
+	case <-firstStarted:
+	case <-time.After(time.Second):
+		t.Fatal("expected GuildCreate event to start startup-safe reconcile")
+	}
+
+	b.onVoiceStateUpdate(nil, &discordgo.VoiceStateUpdate{VoiceState: &discordgo.VoiceState{GuildID: "guild-1"}})
+
+	select {
+	case <-secondStarted:
+		t.Fatal("expected live voice-state event to coalesce while startup-safe reconcile is active")
+	default:
+	}
+
+	b.guildTTSAccessReconcilesMux.Lock()
+	state := b.guildTTSAccessReconciles["guild-1"]
+	b.guildTTSAccessReconcilesMux.Unlock()
+	if state == nil {
+		t.Fatal("expected in-flight guild reconcile state to exist")
+	}
+	if !state.pending {
+		t.Fatal("expected live voice-state event to queue a rerun while guild-create reconcile is active")
+	}
+	if !state.pendingAllowTrackedGrantCleanup {
+		t.Fatal("expected queued rerun to preserve destructive cleanup capability after live voice-state event")
+	}
+
+	close(releaseFirst)
+
+	select {
+	case <-secondStarted:
+	case <-time.After(time.Second):
+		t.Fatal("expected destructive rerun after guild-create reconcile finishes")
+	}
+
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		b.guildTTSAccessReconcilesMux.Lock()
+		_, exists := b.guildTTSAccessReconciles["guild-1"]
+		b.guildTTSAccessReconcilesMux.Unlock()
+		if !exists {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	b.guildTTSAccessReconcilesMux.Lock()
+	_, exists := b.guildTTSAccessReconciles["guild-1"]
+	b.guildTTSAccessReconcilesMux.Unlock()
+	if exists {
+		t.Fatal("expected guild reconcile state to clear after upgraded rerun finishes")
+	}
+	if got := atomic.LoadInt32(&reconcileCalls); got != 2 {
+		t.Fatalf("expected exactly two reconciles for GuildCreate plus live voice-state burst, got %d", got)
+	}
+}
+
+func TestOnGuildCreateCleansUpTrackedGrantAfterHydratedState(t *testing.T) {
+	b := newTestBot()
+	channelID := "tts-channel"
+	botRoleID := "role-bot"
+	chatRoleID := "role-chat"
+	b.session = newTTSReconcileSession(t, "guild-1",
+		[]*discordgo.Member{{GuildID: "guild-1", User: &discordgo.User{ID: "tracked-user"}, Roles: []string{chatRoleID}}},
+		nil,
+	)
+	b.getTTSChannelConfigFn = func(guildID string) (*models.TTSChannel, error) {
+		return &models.TTSChannel{GuildID: guildID, ChannelID: &channelID, BotRoleID: &botRoleID, ChatRoleID: &chatRoleID, Enabled: true}, nil
+	}
+	grants := []*models.TTSRoleGrant{{GuildID: "guild-1", UserID: "tracked-user", RoleID: chatRoleID, State: models.TTSRoleGrantStateTracked}}
+	b.listTTSRoleGrantsFn = func(string) ([]*models.TTSRoleGrant, error) {
+		return grants, nil
+	}
+	b.scheduleGuildTTSAccessStartupReconcileFn = func(guildID string) {
+		if err := b.reconcileGuildTTSAccessWithCleanupMode(guildID, false); err != nil {
+			t.Fatalf("startup-safe guild-create reconcile returned error: %v", err)
+		}
+	}
+	b.scheduleGuildTTSAccessReconcileFn = func(guildID string) {
+		if err := b.reconcileGuildTTSAccess(guildID); err != nil {
+			t.Fatalf("destructive guild-create reconcile returned error: %v", err)
+		}
+	}
+	removed := false
+	b.removeMemberRoleFn = func(guildID, userID, roleID string) error {
+		if guildID != "guild-1" || userID != "tracked-user" || roleID != chatRoleID {
+			t.Fatalf("unexpected guild-create cleanup args: %s/%s/%s", guildID, userID, roleID)
+		}
+		removed = true
+		return nil
+	}
+	b.deleteTTSRoleGrantFn = func(guildID, userID, roleID string) error {
+		grants = nil
+		return nil
+	}
+	b.addMemberRoleFn = func(guildID, userID, roleID string) error {
+		t.Fatalf("quiet hydrated guild-create should not add roles: %s/%s/%s", guildID, userID, roleID)
+		return nil
+	}
+	b.upsertTTSRoleGrantFn = func(grant *models.TTSRoleGrant) error {
+		t.Fatalf("quiet hydrated guild-create should not upsert grants: %+v", grant)
+		return nil
+	}
+
+	b.onGuildCreate(b.session, &discordgo.GuildCreate{Guild: &discordgo.Guild{ID: "guild-1", VoiceStates: []*discordgo.VoiceState{}}})
+
+	if !removed {
+		t.Fatal("expected hydrated guild-create reconcile to clean up stale tracked grant")
+	}
+	if len(grants) != 0 {
+		t.Fatalf("expected hydrated guild-create reconcile to delete stale grant, got %+v", grants)
+	}
+}
+
+func TestOnVoiceStateUpdateIgnoresBlankGuildID(t *testing.T) {
+	b := newTestBot()
+	b.reconcileGuildTTSAccessFn = func(string, bool) error {
+		t.Fatal("blank guild ID should not reconcile")
+		return nil
+	}
+
+	b.onVoiceStateUpdate(nil, &discordgo.VoiceStateUpdate{VoiceState: &discordgo.VoiceState{GuildID: "  "}})
+	b.onVoiceStateUpdate(nil, nil)
+
+	time.Sleep(50 * time.Millisecond)
+
+	b.guildTTSAccessReconcilesMux.Lock()
+	defer b.guildTTSAccessReconcilesMux.Unlock()
+	if len(b.guildTTSAccessReconciles) != 0 {
+		t.Fatalf("expected no guild reconcile state for blank guild ID, got %+v", b.guildTTSAccessReconciles)
+	}
+}
+
+func TestReconcileTTSAccessIgnoresPartialConfig(t *testing.T) {
+	b := newTestBot()
+	channelID := "tts-channel"
+	botRoleID := "role-bot"
+	b.getTTSChannelConfigFn = func(guildID string) (*models.TTSChannel, error) {
+		return &models.TTSChannel{GuildID: guildID, ChannelID: &channelID, BotRoleID: &botRoleID, ChatRoleID: nil, Enabled: true}, nil
+	}
+	b.listTTSRoleGrantsFn = func(guildID string) ([]*models.TTSRoleGrant, error) {
+		return []*models.TTSRoleGrant{
+			{GuildID: guildID, UserID: "user-1", RoleID: "role-chat-old"},
+			{GuildID: guildID, UserID: "user-2", RoleID: "role-chat-other"},
+		}, nil
+	}
+	b.addMemberRoleFn = func(guildID, userID, roleID string) error {
+		t.Fatalf("partial config should not add roles: %s/%s/%s", guildID, userID, roleID)
+		return nil
+	}
+	b.upsertTTSRoleGrantFn = func(grant *models.TTSRoleGrant) error {
+		t.Fatalf("partial config should not upsert tracked grants: %+v", grant)
+		return nil
+	}
+	removeCalls := make(map[string]string)
+	b.removeMemberRoleFn = func(guildID, userID, roleID string) error {
+		removeCalls[userID] = roleID
+		return nil
+	}
+	deletes := make(map[string]string)
+	b.deleteTTSRoleGrantFn = func(guildID, userID, roleID string) error {
+		deletes[userID] = roleID
+		return nil
+	}
+
+	if err := b.reconcileGuildTTSAccess("guild-1"); err != nil {
+		t.Fatalf("reconcileGuildTTSAccess returned error: %v", err)
+	}
+
+	if len(removeCalls) != 2 || removeCalls["user-1"] != "role-chat-old" || removeCalls["user-2"] != "role-chat-other" {
+		t.Fatalf("expected partial config to reconcile tracked grants as empty desired set, got removals %v", removeCalls)
+	}
+	if len(deletes) != 2 || deletes["user-1"] != "role-chat-old" || deletes["user-2"] != "role-chat-other" {
+		t.Fatalf("expected partial config tracked deletes to match removals, got %v", deletes)
+	}
+}
+
+func TestLoadPersistentTTSAccessDataReconcilesStartupState(t *testing.T) {
+	b := newTestBot()
+	b.session = newTTSReconcileSession(t, "guild-1",
+		[]*discordgo.Member{
+			{GuildID: "guild-1", User: &discordgo.User{ID: "bot-holder"}, Roles: []string{"role-bot"}},
+			{GuildID: "guild-1", User: &discordgo.User{ID: "listener"}, Roles: nil},
+		},
+		[]*discordgo.VoiceState{
+			{GuildID: "guild-1", UserID: "bot-holder", ChannelID: "voice-1"},
+			{GuildID: "guild-1", UserID: "listener", ChannelID: "voice-1"},
+		},
+	)
+
+	channelID := "tts-channel"
+	botRoleID := "role-bot"
+	chatRoleID := "role-chat"
+	b.listAllTTSChannelConfigsFn = func() ([]*models.TTSChannel, error) {
+		blankGuild := "  "
+		return []*models.TTSChannel{
+			nil,
+			{GuildID: blankGuild, Enabled: true},
+			{GuildID: "guild-1", ChannelID: &channelID, BotRoleID: &botRoleID, ChatRoleID: &chatRoleID, Enabled: true},
+		}, nil
+	}
+	b.getTTSChannelConfigFn = func(guildID string) (*models.TTSChannel, error) {
+		if guildID != "guild-1" {
+			t.Fatalf("unexpected TTS config lookup guild %s", guildID)
+		}
+		return &models.TTSChannel{GuildID: guildID, ChannelID: &channelID, BotRoleID: &botRoleID, ChatRoleID: &chatRoleID, Enabled: true}, nil
+	}
+	b.listTTSRoleGrantsFn = func(guildID string) ([]*models.TTSRoleGrant, error) {
+		if guildID != "guild-1" {
+			t.Fatalf("unexpected tracked-grant lookup guild %s", guildID)
+		}
+		return nil, nil
+	}
+
+	scheduledGuilds := make([]string, 0, 1)
+	reconcileStartup := func(guildID string) {
+		scheduledGuilds = append(scheduledGuilds, guildID)
+		if err := b.reconcileGuildTTSAccessWithCleanupMode(guildID, false); err != nil {
+			t.Fatalf("startup TTS reconcile returned error: %v", err)
+		}
+	}
+	b.scheduleGuildTTSAccessReconcileFn = reconcileStartup
+	b.scheduleGuildTTSAccessStartupReconcileFn = reconcileStartup
+	addedRoles := make(map[string]string)
+	b.addMemberRoleFn = func(guildID, userID, roleID string) error {
+		if guildID != "guild-1" || roleID != chatRoleID {
+			t.Fatalf("unexpected startup add args: %s/%s/%s", guildID, userID, roleID)
+		}
+		addedRoles[userID] = roleID
+		return nil
+	}
+	trackedUpserts := make(map[string]string)
+	b.upsertTTSRoleGrantFn = func(grant *models.TTSRoleGrant) error {
+		if grant.State == models.TTSRoleGrantStateTracked {
+			trackedUpserts[grant.UserID] = grant.RoleID
+		}
+		return nil
+	}
+	b.removeMemberRoleFn = func(guildID, userID, roleID string) error {
+		t.Fatalf("startup reconcile should not remove roles for eligible occupants: %s/%s/%s", guildID, userID, roleID)
+		return nil
+	}
+	b.deleteTTSRoleGrantFn = func(guildID, userID, roleID string) error {
+		t.Fatalf("startup reconcile should not delete tracked grants for eligible occupants: %s/%s/%s", guildID, userID, roleID)
+		return nil
+	}
+
+	if err := b.loadPersistentTTSAccessData(); err != nil {
+		t.Fatalf("loadPersistentTTSAccessData returned error: %v", err)
+	}
+
+	if !slices.Equal(scheduledGuilds, []string{"guild-1"}) {
+		t.Fatalf("expected only the valid guild to be scheduled at startup, got %v", scheduledGuilds)
+	}
+	if len(addedRoles) != 2 || addedRoles["bot-holder"] != chatRoleID || addedRoles["listener"] != chatRoleID {
+		t.Fatalf("expected startup reconcile to grant chat role to both voice occupants, got %v", addedRoles)
+	}
+	if len(trackedUpserts) != 2 || trackedUpserts["bot-holder"] != chatRoleID || trackedUpserts["listener"] != chatRoleID {
+		t.Fatalf("expected startup reconcile to track both startup grants, got %v", trackedUpserts)
+	}
+}
+
+func TestLoadPersistentTTSAccessDataUsesRESTFallbackForSparseStartupState(t *testing.T) {
+	b := newTestBot()
+	b.session = newTTSReconcileSession(t, "guild-1", nil,
+		[]*discordgo.VoiceState{
+			{GuildID: "guild-1", UserID: "bot-holder", ChannelID: "voice-1"},
+			{GuildID: "guild-1", UserID: "listener", ChannelID: "voice-1"},
+		},
+	)
+
+	fetchedMembers := make(map[string]int)
+	b.getGuildMemberFn = func(guildID, userID string) (*discordgo.Member, error) {
+		if guildID != "guild-1" {
+			t.Fatalf("unexpected REST member lookup guild: %s", guildID)
+		}
+		fetchedMembers[userID]++
+		switch userID {
+		case "bot-holder":
+			return &discordgo.Member{GuildID: guildID, User: &discordgo.User{ID: userID}, Roles: []string{"role-bot"}}, nil
+		case "listener":
+			return &discordgo.Member{GuildID: guildID, User: &discordgo.User{ID: userID}, Roles: nil}, nil
+		default:
+			t.Fatalf("unexpected REST member lookup user: %s", userID)
+			return nil, nil
+		}
+	}
+
+	channelID := "tts-channel"
+	botRoleID := "role-bot"
+	chatRoleID := "role-chat"
+	b.listAllTTSChannelConfigsFn = func() ([]*models.TTSChannel, error) {
+		return []*models.TTSChannel{{GuildID: "guild-1", ChannelID: &channelID, BotRoleID: &botRoleID, ChatRoleID: &chatRoleID, Enabled: true}}, nil
+	}
+	b.getTTSChannelConfigFn = func(guildID string) (*models.TTSChannel, error) {
+		return &models.TTSChannel{GuildID: guildID, ChannelID: &channelID, BotRoleID: &botRoleID, ChatRoleID: &chatRoleID, Enabled: true}, nil
+	}
+	b.listTTSRoleGrantsFn = func(string) ([]*models.TTSRoleGrant, error) {
+		return nil, nil
+	}
+
+	addedRoles := make(map[string]string)
+	reconcileStartup := func(guildID string) {
+		if err := b.reconcileGuildTTSAccessWithCleanupMode(guildID, false); err != nil {
+			t.Fatalf("startup sparse-cache reconcile returned error: %v", err)
+		}
+	}
+	b.scheduleGuildTTSAccessReconcileFn = reconcileStartup
+	b.scheduleGuildTTSAccessStartupReconcileFn = reconcileStartup
+	b.addMemberRoleFn = func(guildID, userID, roleID string) error {
+		addedRoles[userID] = roleID
+		return nil
+	}
+	trackedUpserts := make(map[string]string)
+	b.upsertTTSRoleGrantFn = func(grant *models.TTSRoleGrant) error {
+		if grant.State == models.TTSRoleGrantStateTracked {
+			trackedUpserts[grant.UserID] = grant.RoleID
+		}
+		return nil
+	}
+	b.removeMemberRoleFn = func(guildID, userID, roleID string) error {
+		t.Fatalf("startup sparse-cache reconcile should not remove roles: %s/%s/%s", guildID, userID, roleID)
+		return nil
+	}
+	b.deleteTTSRoleGrantFn = func(guildID, userID, roleID string) error {
+		t.Fatalf("startup sparse-cache reconcile should not delete grants: %s/%s/%s", guildID, userID, roleID)
+		return nil
+	}
+
+	if err := b.loadPersistentTTSAccessData(); err != nil {
+		t.Fatalf("loadPersistentTTSAccessData returned error: %v", err)
+	}
+
+	if fetchedMembers["bot-holder"] != 1 || fetchedMembers["listener"] != 1 {
+		t.Fatalf("expected one REST member lookup per sparse voice occupant, got %v", fetchedMembers)
+	}
+	if len(addedRoles) != 2 || addedRoles["bot-holder"] != chatRoleID || addedRoles["listener"] != chatRoleID {
+		t.Fatalf("expected startup sparse-cache reconcile to grant chat role after REST fallback, got %v", addedRoles)
+	}
+	if len(trackedUpserts) != 2 || trackedUpserts["bot-holder"] != chatRoleID || trackedUpserts["listener"] != chatRoleID {
+		t.Fatalf("expected startup sparse-cache reconcile to track granted roles after REST fallback, got %v", trackedUpserts)
+	}
+}
+
+func TestLoadPersistentTTSAccessDataDoesNotRemoveTrackedGrantsWhenVoiceStateCacheIsCold(t *testing.T) {
+	b := newTestBot()
+	b.session = newTTSReconcileSession(t, "guild-1", nil, nil)
+
+	channelID := "tts-channel"
+	botRoleID := "role-bot"
+	chatRoleID := "role-chat"
+	b.listAllTTSChannelConfigsFn = func() ([]*models.TTSChannel, error) {
+		return []*models.TTSChannel{{GuildID: "guild-1", ChannelID: &channelID, BotRoleID: &botRoleID, ChatRoleID: &chatRoleID, Enabled: true}}, nil
+	}
+	b.listAllTTSRoleGrantGuildIDsFn = func() ([]string, error) {
+		return []string{"guild-1"}, nil
+	}
+	b.getTTSChannelConfigFn = func(guildID string) (*models.TTSChannel, error) {
+		if guildID != "guild-1" {
+			t.Fatalf("unexpected TTS config lookup guild %s", guildID)
+		}
+		return &models.TTSChannel{GuildID: guildID, ChannelID: &channelID, BotRoleID: &botRoleID, ChatRoleID: &chatRoleID, Enabled: true}, nil
+	}
+	b.listTTSRoleGrantsFn = func(guildID string) ([]*models.TTSRoleGrant, error) {
+		if guildID != "guild-1" {
+			t.Fatalf("unexpected tracked-grant lookup guild %s", guildID)
+		}
+		return []*models.TTSRoleGrant{{GuildID: guildID, UserID: "tracked-user", RoleID: chatRoleID, State: models.TTSRoleGrantStateTracked}}, nil
+	}
+	reconcileStartup := func(guildID string) {
+		if err := b.reconcileGuildTTSAccessWithCleanupMode(guildID, false); err != nil {
+			t.Fatalf("startup cold-cache reconcile returned error: %v", err)
+		}
+	}
+	b.scheduleGuildTTSAccessReconcileFn = reconcileStartup
+	b.scheduleGuildTTSAccessStartupReconcileFn = reconcileStartup
+	b.addMemberRoleFn = func(guildID, userID, roleID string) error {
+		t.Fatalf("cold startup cache should not grant roles without voice-state evidence: %s/%s/%s", guildID, userID, roleID)
+		return nil
+	}
+	b.upsertTTSRoleGrantFn = func(grant *models.TTSRoleGrant) error {
+		t.Fatalf("cold startup cache should not mutate tracked grants: %+v", grant)
+		return nil
+	}
+	b.removeMemberRoleFn = func(guildID, userID, roleID string) error {
+		t.Fatalf("cold startup cache must not strip tracked grants: %s/%s/%s", guildID, userID, roleID)
+		return nil
+	}
+	b.deleteTTSRoleGrantFn = func(guildID, userID, roleID string) error {
+		t.Fatalf("cold startup cache must not delete tracked grants: %s/%s/%s", guildID, userID, roleID)
+		return nil
+	}
+
+	if err := b.loadPersistentTTSAccessData(); err != nil {
+		t.Fatalf("loadPersistentTTSAccessData returned error: %v", err)
+	}
+}
+
+func TestOnGuildCreateReconcilesHydratedVoiceStateAfterColdStartup(t *testing.T) {
+	b := newTestBot()
+	b.session = newTTSReconcileSession(t, "guild-1",
+		[]*discordgo.Member{
+			{GuildID: "guild-1", User: &discordgo.User{ID: "bot-holder"}, Roles: []string{"role-bot"}},
+			{GuildID: "guild-1", User: &discordgo.User{ID: "listener"}, Roles: nil},
+		},
+		nil,
+	)
+
+	channelID := "tts-channel"
+	botRoleID := "role-bot"
+	chatRoleID := "role-chat"
+	b.listAllTTSChannelConfigsFn = func() ([]*models.TTSChannel, error) {
+		return []*models.TTSChannel{{GuildID: "guild-1", ChannelID: &channelID, BotRoleID: &botRoleID, ChatRoleID: &chatRoleID, Enabled: true}}, nil
+	}
+	b.getTTSChannelConfigFn = func(guildID string) (*models.TTSChannel, error) {
+		if guildID != "guild-1" {
+			t.Fatalf("unexpected TTS config lookup guild %s", guildID)
+		}
+		return &models.TTSChannel{GuildID: guildID, ChannelID: &channelID, BotRoleID: &botRoleID, ChatRoleID: &chatRoleID, Enabled: true}, nil
+	}
+	b.listTTSRoleGrantsFn = func(string) ([]*models.TTSRoleGrant, error) {
+		return nil, nil
+	}
+
+	reconcileStartup := func(guildID string) {
+		if err := b.reconcileGuildTTSAccessWithCleanupMode(guildID, false); err != nil {
+			t.Fatalf("startup-safe hydrate reconcile returned error: %v", err)
+		}
+	}
+	b.scheduleGuildTTSAccessReconcileFn = reconcileStartup
+	b.scheduleGuildTTSAccessStartupReconcileFn = reconcileStartup
+	addedRoles := make(map[string]string)
+	b.addMemberRoleFn = func(guildID, userID, roleID string) error {
+		if guildID != "guild-1" || roleID != chatRoleID {
+			t.Fatalf("unexpected guild-create add args: %s/%s/%s", guildID, userID, roleID)
+		}
+		addedRoles[userID] = roleID
+		return nil
+	}
+	trackedUpserts := make(map[string]string)
+	b.upsertTTSRoleGrantFn = func(grant *models.TTSRoleGrant) error {
+		if grant.State == models.TTSRoleGrantStateTracked {
+			trackedUpserts[grant.UserID] = grant.RoleID
+		}
+		return nil
+	}
+	b.removeMemberRoleFn = func(guildID, userID, roleID string) error {
+		t.Fatalf("guild-create hydration should not remove roles: %s/%s/%s", guildID, userID, roleID)
+		return nil
+	}
+	b.deleteTTSRoleGrantFn = func(guildID, userID, roleID string) error {
+		t.Fatalf("guild-create hydration should not delete grants: %s/%s/%s", guildID, userID, roleID)
+		return nil
+	}
+
+	if err := b.loadPersistentTTSAccessData(); err != nil {
+		t.Fatalf("loadPersistentTTSAccessData returned error: %v", err)
+	}
+	if len(addedRoles) != 0 {
+		t.Fatalf("expected cold startup reconcile to defer grants until guild hydration, got %v", addedRoles)
+	}
+
+	hydratedVoiceStates := []*discordgo.VoiceState{
+		{GuildID: "guild-1", UserID: "bot-holder", ChannelID: "voice-1"},
+		{GuildID: "guild-1", UserID: "listener", ChannelID: "voice-1"},
+	}
+	if err := b.session.State.GuildAdd(&discordgo.Guild{ID: "guild-1", VoiceStates: hydratedVoiceStates}); err != nil {
+		t.Fatalf("failed to hydrate guild state: %v", err)
+	}
+
+	b.onGuildCreate(b.session, &discordgo.GuildCreate{Guild: &discordgo.Guild{ID: "guild-1", VoiceStates: hydratedVoiceStates}})
+
+	if len(addedRoles) != 2 || addedRoles["bot-holder"] != chatRoleID || addedRoles["listener"] != chatRoleID {
+		t.Fatalf("expected guild-create hydration to grant chat role to both voice occupants, got %v", addedRoles)
+	}
+	if len(trackedUpserts) != 2 || trackedUpserts["bot-holder"] != chatRoleID || trackedUpserts["listener"] != chatRoleID {
+		t.Fatalf("expected guild-create hydration to track both grants, got %v", trackedUpserts)
+	}
+}
+
+func TestStartupTTSReconcileRemovesTrackedGrantsForIncompleteConfig(t *testing.T) {
+	b := newTestBot()
+	b.session = newTTSReconcileSession(t, "guild-1",
+		[]*discordgo.Member{{GuildID: "guild-1", User: &discordgo.User{ID: "manual-holder"}, Roles: []string{"role-chat"}}},
+		nil,
+	)
+
+	channelID := "tts-channel"
+	botRoleID := "role-bot"
+	b.listAllTTSChannelConfigsFn = func() ([]*models.TTSChannel, error) {
+		return []*models.TTSChannel{{GuildID: "guild-1", ChannelID: &channelID, BotRoleID: &botRoleID, Enabled: true}}, nil
+	}
+	b.getTTSChannelConfigFn = func(guildID string) (*models.TTSChannel, error) {
+		if guildID != "guild-1" {
+			t.Fatalf("unexpected TTS config lookup guild %s", guildID)
+		}
+		return &models.TTSChannel{GuildID: guildID, ChannelID: &channelID, BotRoleID: &botRoleID, Enabled: true}, nil
+	}
+	b.listTTSRoleGrantsFn = func(guildID string) ([]*models.TTSRoleGrant, error) {
+		if guildID != "guild-1" {
+			t.Fatalf("unexpected tracked-grant lookup guild %s", guildID)
+		}
+		return []*models.TTSRoleGrant{{GuildID: guildID, UserID: "tracked-user", RoleID: "role-chat"}}, nil
+	}
+	reconcileStartup := func(guildID string) {
+		if err := b.reconcileGuildTTSAccessWithCleanupMode(guildID, false); err != nil {
+			t.Fatalf("startup incomplete-config reconcile returned error: %v", err)
+		}
+	}
+	b.scheduleGuildTTSAccessReconcileFn = reconcileStartup
+	b.scheduleGuildTTSAccessStartupReconcileFn = reconcileStartup
+	b.addMemberRoleFn = func(guildID, userID, roleID string) error {
+		t.Fatalf("incomplete startup config should not grant roles: %s/%s/%s", guildID, userID, roleID)
+		return nil
+	}
+	b.upsertTTSRoleGrantFn = func(grant *models.TTSRoleGrant) error {
+		t.Fatalf("incomplete startup config should not claim grants: %+v", grant)
+		return nil
+	}
+	removeCalls := make(map[string]string)
+	b.removeMemberRoleFn = func(guildID, userID, roleID string) error {
+		if guildID != "guild-1" {
+			t.Fatalf("unexpected remove guild %s", guildID)
+		}
+		removeCalls[userID] = roleID
+		return nil
+	}
+	deletedGrants := make(map[string]string)
+	b.deleteTTSRoleGrantFn = func(guildID, userID, roleID string) error {
+		if guildID != "guild-1" {
+			t.Fatalf("unexpected delete guild %s", guildID)
+		}
+		deletedGrants[userID] = roleID
+		return nil
+	}
+
+	if err := b.loadPersistentTTSAccessData(); err != nil {
+		t.Fatalf("loadPersistentTTSAccessData returned error: %v", err)
+	}
+
+	if len(removeCalls) != 1 || removeCalls["tracked-user"] != "role-chat" {
+		t.Fatalf("expected incomplete startup config to remove only tracked grants, got %v", removeCalls)
+	}
+	if len(deletedGrants) != 1 || deletedGrants["tracked-user"] != "role-chat" {
+		t.Fatalf("expected incomplete startup config to delete only tracked grants, got %v", deletedGrants)
+	}
+}
+
+func TestLoadPersistentTTSAccessDataDeletesTrackedGrantAfterUnknownGuildCleanupFailure(t *testing.T) {
+	b := newTestBot()
+	b.listAllTTSChannelConfigsFn = func() ([]*models.TTSChannel, error) {
+		return nil, nil
+	}
+	b.listAllTTSRoleGrantGuildIDsFn = func() ([]string, error) {
+		return []string{"missing-guild"}, nil
+	}
+	b.getTTSChannelConfigFn = func(guildID string) (*models.TTSChannel, error) {
+		if guildID != "missing-guild" {
+			t.Fatalf("unexpected TTS config lookup guild %s", guildID)
+		}
+		return nil, nil
+	}
+	b.listTTSRoleGrantsFn = func(guildID string) ([]*models.TTSRoleGrant, error) {
+		if guildID != "missing-guild" {
+			t.Fatalf("unexpected tracked-grant lookup guild %s", guildID)
+		}
+		return []*models.TTSRoleGrant{{GuildID: guildID, UserID: "tracked-user", RoleID: "role-chat", State: models.TTSRoleGrantStateTracked}}, nil
+	}
+	reconcileStartup := func(guildID string) {
+		if err := b.reconcileGuildTTSAccessWithCleanupMode(guildID, false); err != nil {
+			t.Fatalf("startup unknown-guild reconcile returned error: %v", err)
+		}
+	}
+	b.scheduleGuildTTSAccessReconcileFn = reconcileStartup
+	b.scheduleGuildTTSAccessStartupReconcileFn = reconcileStartup
+	removeCalls := 0
+	b.removeMemberRoleFn = func(guildID, userID, roleID string) error {
+		removeCalls++
+		if guildID != "missing-guild" || userID != "tracked-user" || roleID != "role-chat" {
+			t.Fatalf("unexpected unknown-guild cleanup args: %s/%s/%s", guildID, userID, roleID)
+		}
+		return &discordgo.RESTError{
+			Response: &http.Response{StatusCode: http.StatusNotFound},
+			Message:  &discordgo.APIErrorMessage{Code: discordgo.ErrCodeUnknownGuild, Message: "Unknown Guild"},
+		}
+	}
+	deleted := false
+	b.deleteTTSRoleGrantFn = func(guildID, userID, roleID string) error {
+		if guildID != "missing-guild" || userID != "tracked-user" || roleID != "role-chat" {
+			t.Fatalf("unexpected unknown-guild tracked-grant delete args: %s/%s/%s", guildID, userID, roleID)
+		}
+		deleted = true
+		return nil
+	}
+	b.addMemberRoleFn = func(guildID, userID, roleID string) error {
+		t.Fatalf("startup unknown-guild cleanup should not add roles: %s/%s/%s", guildID, userID, roleID)
+		return nil
+	}
+	b.upsertTTSRoleGrantFn = func(grant *models.TTSRoleGrant) error {
+		t.Fatalf("startup unknown-guild cleanup should not upsert grants: %+v", grant)
+		return nil
+	}
+
+	if err := b.loadPersistentTTSAccessData(); err != nil {
+		t.Fatalf("loadPersistentTTSAccessData returned error: %v", err)
+	}
+	if removeCalls != 1 {
+		t.Fatalf("expected one unknown-guild cleanup attempt, got %d", removeCalls)
+	}
+	if !deleted {
+		t.Fatal("expected startup unknown-guild cleanup failure to still delete stale tracked grant")
+	}
+}
+
+func TestReconcileTTSAccessTreatsMissingActiveUnknownGuildAsInactiveForCleanup(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			t.Fatalf("expected GET for guild lookup, got %s", r.Method)
+		}
+		if r.URL.Path != "/guilds/missing-guild" {
+			t.Fatalf("unexpected guild lookup path: %s", r.URL.Path)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusNotFound)
+		if err := json.NewEncoder(w).Encode(map[string]any{"message": "Unknown Guild", "code": discordgo.ErrCodeUnknownGuild}); err != nil {
+			t.Fatalf("failed to encode unknown guild response: %v", err)
+		}
+	}))
+	defer server.Close()
+
+	originalGuildsEndpoint := discordgo.EndpointGuilds
+	defer func() { discordgo.EndpointGuilds = originalGuildsEndpoint }()
+	discordgo.EndpointGuilds = server.URL + "/guilds/"
+
+	session, err := discordgo.New("Bot token")
+	if err != nil {
+		t.Fatalf("discordgo.New returned error: %v", err)
+	}
+	session.Client = server.Client()
+	session.State = discordgo.NewState()
+
+	b := newTestBot()
+	b.session = session
+
+	channelID := "tts-channel"
+	botRoleID := "role-bot"
+	chatRoleID := "role-chat"
+	b.getTTSChannelConfigFn = func(guildID string) (*models.TTSChannel, error) {
+		if guildID != "missing-guild" {
+			t.Fatalf("unexpected TTS config lookup guild %s", guildID)
+		}
+		return &models.TTSChannel{GuildID: guildID, ChannelID: &channelID, BotRoleID: &botRoleID, ChatRoleID: &chatRoleID, Enabled: true}, nil
+	}
+	b.listTTSRoleGrantsFn = func(guildID string) ([]*models.TTSRoleGrant, error) {
+		if guildID != "missing-guild" {
+			t.Fatalf("unexpected tracked-grant lookup guild %s", guildID)
+		}
+		return []*models.TTSRoleGrant{{GuildID: guildID, UserID: "tracked-user", RoleID: chatRoleID, State: models.TTSRoleGrantStateTracked}}, nil
+	}
+	removeCalls := 0
+	b.removeMemberRoleFn = func(guildID, userID, roleID string) error {
+		removeCalls++
+		if guildID != "missing-guild" || userID != "tracked-user" || roleID != chatRoleID {
+			t.Fatalf("unexpected remove args: %s/%s/%s", guildID, userID, roleID)
+		}
+		return &discordgo.RESTError{
+			Response: &http.Response{StatusCode: http.StatusNotFound},
+			Message:  &discordgo.APIErrorMessage{Code: discordgo.ErrCodeUnknownGuild, Message: "Unknown Guild"},
+		}
+	}
+	deleted := false
+	b.deleteTTSRoleGrantFn = func(guildID, userID, roleID string) error {
+		if guildID != "missing-guild" || userID != "tracked-user" || roleID != chatRoleID {
+			t.Fatalf("unexpected delete args: %s/%s/%s", guildID, userID, roleID)
+		}
+		deleted = true
+		return nil
+	}
+	b.addMemberRoleFn = func(guildID, userID, roleID string) error {
+		t.Fatalf("missing unknown guild should not add roles: %s/%s/%s", guildID, userID, roleID)
+		return nil
+	}
+	b.upsertTTSRoleGrantFn = func(grant *models.TTSRoleGrant) error {
+		t.Fatalf("missing unknown guild should not upsert grants: %+v", grant)
+		return nil
+	}
+
+	if err := b.reconcileGuildTTSAccessWithCleanupMode("missing-guild", false); err != nil {
+		t.Fatalf("reconcileGuildTTSAccessWithCleanupMode returned error: %v", err)
+	}
+	if removeCalls != 1 {
+		t.Fatalf("expected one tracked-grant cleanup attempt, got %d", removeCalls)
+	}
+	if !deleted {
+		t.Fatal("expected reconcile to delete the stale tracked grant for an unknown active guild")
+	}
+}
+
+func TestReconcileTTSAccessKeepsActiveConfigWhenGuildFetchSucceedsAfterCacheMiss(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			t.Fatalf("expected GET for guild lookup, got %s", r.Method)
+		}
+		if r.URL.Path != "/guilds/guild-1" {
+			t.Fatalf("unexpected guild lookup path: %s", r.URL.Path)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		if err := json.NewEncoder(w).Encode(&discordgo.Guild{ID: "guild-1"}); err != nil {
+			t.Fatalf("failed to encode guild response: %v", err)
+		}
+	}))
+	defer server.Close()
+
+	originalGuildsEndpoint := discordgo.EndpointGuilds
+	defer func() { discordgo.EndpointGuilds = originalGuildsEndpoint }()
+	discordgo.EndpointGuilds = server.URL + "/guilds/"
+
+	session, err := discordgo.New("Bot token")
+	if err != nil {
+		t.Fatalf("discordgo.New returned error: %v", err)
+	}
+	session.Client = server.Client()
+	session.State = discordgo.NewState()
+
+	b := newTestBot()
+	b.session = session
+
+	channelID := "tts-channel"
+	botRoleID := "role-bot"
+	chatRoleID := "role-chat"
+	b.getTTSChannelConfigFn = func(guildID string) (*models.TTSChannel, error) {
+		return &models.TTSChannel{GuildID: guildID, ChannelID: &channelID, BotRoleID: &botRoleID, ChatRoleID: &chatRoleID, Enabled: true}, nil
+	}
+	b.listTTSRoleGrantsFn = func(string) ([]*models.TTSRoleGrant, error) {
+		return []*models.TTSRoleGrant{{GuildID: "guild-1", UserID: "tracked-user", RoleID: chatRoleID, State: models.TTSRoleGrantStateTracked}}, nil
+	}
+	b.addMemberRoleFn = func(guildID, userID, roleID string) error {
+		t.Fatalf("reachable guild cache miss should not add roles: %s/%s/%s", guildID, userID, roleID)
+		return nil
+	}
+	b.upsertTTSRoleGrantFn = func(grant *models.TTSRoleGrant) error {
+		t.Fatalf("reachable guild cache miss should not upsert grants: %+v", grant)
+		return nil
+	}
+	b.removeMemberRoleFn = func(guildID, userID, roleID string) error {
+		t.Fatalf("reachable guild cache miss should not remove roles: %s/%s/%s", guildID, userID, roleID)
+		return nil
+	}
+	b.deleteTTSRoleGrantFn = func(guildID, userID, roleID string) error {
+		t.Fatalf("reachable guild cache miss should not delete grants: %s/%s/%s", guildID, userID, roleID)
+		return nil
+	}
+
+	err = b.reconcileGuildTTSAccessWithCleanupMode("guild-1", false)
+	if err == nil {
+		t.Fatal("expected reconcile to fail closed when guild state cache is missing but guild still exists")
+	}
+	if !strings.Contains(err.Error(), "cached guild state is unavailable for TTS reconciliation for guild guild-1") {
+		t.Fatalf("expected cached guild state error, got %v", err)
+	}
+}
+
+func TestRunPersistentDataRecoveryRetriesTTSAccessLoad(t *testing.T) {
+	b := newTestBot()
+	var cleanupLoads int32
+	var ttsLoads int32
+	waitStarted := make(chan struct{}, 1)
+	releaseWait := make(chan struct{})
+	done := make(chan struct{})
+
+	b.getAllEnabledChannelsFn = func() ([]*models.Channel, error) {
+		atomic.AddInt32(&cleanupLoads, 1)
+		return nil, nil
+	}
+	b.loadPersistentTTSAccessDataFn = func() error {
+		call := atomic.AddInt32(&ttsLoads, 1)
+		if call == 1 {
+			return fmt.Errorf("temporary TTS startup failure")
+		}
+		return nil
+	}
+	b.cleanupWaitFn = func(ctx context.Context, delay time.Duration) bool {
+		select {
+		case waitStarted <- struct{}{}:
+		default:
+		}
+		select {
+		case <-releaseWait:
+			return true
+		case <-ctx.Done():
+			return false
+		}
+	}
+
+	go func() {
+		defer close(done)
+		b.runPersistentDataRecovery(context.Background())
+	}()
+
+	select {
+	case <-waitStarted:
+	case <-time.After(time.Second):
+		t.Fatal("expected TTS startup load failure to trigger persistent-data retry")
+	}
+
+	close(releaseWait)
+
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("expected persistent-data recovery to finish after TTS startup retry succeeded")
+	}
+
+	if got := atomic.LoadInt32(&cleanupLoads); got != 2 {
+		t.Fatalf("expected cleanup startup load to retry alongside TTS access load, got %d attempts", got)
+	}
+	if got := atomic.LoadInt32(&ttsLoads); got != 2 {
+		t.Fatalf("expected TTS startup load to retry once after failure, got %d attempts", got)
+	}
+}
+
+func TestReconcileTTSAccessLogsAndKeepsTrackedGrantOnRemoveFailure(t *testing.T) {
+	b := newTestBot()
+	b.getTTSChannelConfigFn = func(guildID string) (*models.TTSChannel, error) {
+		return nil, nil
+	}
+	b.listTTSRoleGrantsFn = func(guildID string) ([]*models.TTSRoleGrant, error) {
+		return []*models.TTSRoleGrant{
+			{GuildID: guildID, UserID: "retry-user", RoleID: "role-chat-retry"},
+			{GuildID: guildID, UserID: "cleanup-user", RoleID: "role-chat-cleanup"},
+		}, nil
+	}
+
+	removeCalls := make(map[string]string)
+	b.removeMemberRoleFn = func(guildID, userID, roleID string) error {
+		removeCalls[userID] = roleID
+		if userID == "retry-user" {
+			return fmt.Errorf("discord remove failed")
+		}
+		return nil
+	}
+	deletedGrants := make(map[string]string)
+	b.deleteTTSRoleGrantFn = func(guildID, userID, roleID string) error {
+		deletedGrants[userID] = roleID
+		return nil
+	}
+
+	logOutput := captureBotTestLogs(t, func() {
+		if err := b.reconcileGuildTTSAccess("guild-1"); err != nil {
+			t.Fatalf("reconcileGuildTTSAccess returned error: %v", err)
+		}
+	})
+
+	if len(removeCalls) != 2 || removeCalls["retry-user"] != "role-chat-retry" || removeCalls["cleanup-user"] != "role-chat-cleanup" {
+		t.Fatalf("expected reconcile to continue tracked removals after one failure, got %v", removeCalls)
+	}
+	if len(deletedGrants) != 1 || deletedGrants["cleanup-user"] != "role-chat-cleanup" {
+		t.Fatalf("expected failed tracked removal to keep its grant row for retry, got %v", deletedGrants)
+	}
+	if !strings.Contains(logOutput, "Failed to remove tracked TTS role role-chat-retry from user retry-user in guild guild-1 during reconcile") {
+		t.Fatalf("expected remove failure to be logged, got %q", logOutput)
+	}
+}
+
+func TestReconcileTTSAccessSkipsGrantInsertOnAddFailure(t *testing.T) {
+	b := newTestBot()
+	b.session = newTTSReconcileSession(t, "guild-1",
+		[]*discordgo.Member{
+			{GuildID: "guild-1", User: &discordgo.User{ID: "bot-holder"}, Roles: []string{"role-bot"}},
+			{GuildID: "guild-1", User: &discordgo.User{ID: "listener"}, Roles: nil},
+		},
+		[]*discordgo.VoiceState{
+			{GuildID: "guild-1", UserID: "bot-holder", ChannelID: "voice-1"},
+			{GuildID: "guild-1", UserID: "listener", ChannelID: "voice-1"},
+		},
+	)
+
+	channelID := "tts-channel"
+	botRoleID := "role-bot"
+	chatRoleID := "role-chat"
+	b.getTTSChannelConfigFn = func(guildID string) (*models.TTSChannel, error) {
+		return &models.TTSChannel{GuildID: guildID, ChannelID: &channelID, BotRoleID: &botRoleID, ChatRoleID: &chatRoleID, Enabled: true}, nil
+	}
+	b.listTTSRoleGrantsFn = func(guildID string) ([]*models.TTSRoleGrant, error) {
+		return nil, nil
+	}
+
+	addCalls := make(map[string]string)
+	b.addMemberRoleFn = func(guildID, userID, roleID string) error {
+		addCalls[userID] = roleID
+		if userID == "listener" {
+			return fmt.Errorf("discord add failed")
+		}
+		return nil
+	}
+	trackedUpserts := make(map[string]string)
+	b.upsertTTSRoleGrantFn = func(grant *models.TTSRoleGrant) error {
+		if grant.State == models.TTSRoleGrantStateTracked {
+			trackedUpserts[grant.UserID] = grant.RoleID
+		}
+		return nil
+	}
+	b.removeMemberRoleFn = func(guildID, userID, roleID string) error {
+		t.Fatalf("add-failure reconcile should not remove roles: %s/%s/%s", guildID, userID, roleID)
+		return nil
+	}
+	b.deleteTTSRoleGrantFn = func(guildID, userID, roleID string) error {
+		if guildID != "guild-1" || userID != "listener" || roleID != chatRoleID {
+			t.Fatalf("unexpected add-failure pending grant delete: %s/%s/%s", guildID, userID, roleID)
+		}
+		return nil
+	}
+
+	logOutput := captureBotTestLogs(t, func() {
+		if err := b.reconcileGuildTTSAccess("guild-1"); err != nil {
+			t.Fatalf("reconcileGuildTTSAccess returned error: %v", err)
+		}
+	})
+
+	if len(addCalls) != 2 || addCalls["bot-holder"] != chatRoleID || addCalls["listener"] != chatRoleID {
+		t.Fatalf("expected reconcile to attempt both desired grants, got %v", addCalls)
+	}
+	if len(trackedUpserts) != 1 || trackedUpserts["bot-holder"] != chatRoleID {
+		t.Fatalf("expected tracked grant promotion only after successful add, got %v", trackedUpserts)
+	}
+	if !strings.Contains(logOutput, "Failed to add TTS chat role role-chat to user listener in guild guild-1 during reconcile") {
+		t.Fatalf("expected add failure to be logged, got %q", logOutput)
+	}
+}
+
+func TestReconcileTTSAccessSkipsDiscordAddWhenPendingGrantWriteFails(t *testing.T) {
+	b := newTestBot()
+	b.session = newTTSReconcileSession(t, "guild-1",
+		[]*discordgo.Member{
+			{GuildID: "guild-1", User: &discordgo.User{ID: "bot-holder"}, Roles: []string{"role-bot"}},
+			{GuildID: "guild-1", User: &discordgo.User{ID: "listener"}, Roles: nil},
+		},
+		[]*discordgo.VoiceState{
+			{GuildID: "guild-1", UserID: "bot-holder", ChannelID: "voice-1"},
+			{GuildID: "guild-1", UserID: "listener", ChannelID: "voice-1"},
+		},
+	)
+
+	channelID := "tts-channel"
+	botRoleID := "role-bot"
+	chatRoleID := "role-chat"
+	b.getTTSChannelConfigFn = func(guildID string) (*models.TTSChannel, error) {
+		return &models.TTSChannel{GuildID: guildID, ChannelID: &channelID, BotRoleID: &botRoleID, ChatRoleID: &chatRoleID, Enabled: true}, nil
+	}
+	b.listTTSRoleGrantsFn = func(guildID string) ([]*models.TTSRoleGrant, error) {
+		return nil, nil
+	}
+
+	addCalls := make(map[string]string)
+	b.addMemberRoleFn = func(guildID, userID, roleID string) error {
+		addCalls[userID] = roleID
+		return nil
+	}
+	removeCalls := make(map[string]string)
+	b.removeMemberRoleFn = func(guildID, userID, roleID string) error {
+		removeCalls[userID] = roleID
+		return nil
+	}
+	b.upsertTTSRoleGrantFn = func(grant *models.TTSRoleGrant) error {
+		if grant.UserID == "listener" && grant.State == models.TTSRoleGrantStatePending {
+			return fmt.Errorf("database write failed")
+		}
+		return nil
+	}
+	b.deleteTTSRoleGrantFn = func(guildID, userID, roleID string) error {
+		t.Fatalf("grant-upsert rollback should not delete tracked grants: %s/%s/%s", guildID, userID, roleID)
+		return nil
+	}
+
+	logOutput := captureBotTestLogs(t, func() {
+		if err := b.reconcileGuildTTSAccess("guild-1"); err != nil {
+			t.Fatalf("reconcileGuildTTSAccess returned error: %v", err)
+		}
+	})
+
+	if len(addCalls) != 1 || addCalls["bot-holder"] != chatRoleID {
+		t.Fatalf("expected reconcile to skip Discord add when pending write fails, got %v", addCalls)
+	}
+	if len(removeCalls) != 0 {
+		t.Fatalf("expected pending write failure to avoid rollback path entirely, got %v", removeCalls)
+	}
+	if !strings.Contains(logOutput, "Failed to persist pending TTS role grant for user listener in guild guild-1 before Discord add") {
+		t.Fatalf("expected pending-write failure log, got %q", logOutput)
+	}
+}
+
+func TestReconcileTTSAccessRecoversPersistedPendingGrantAfterRollbackFailure(t *testing.T) {
+	b := newTestBot()
+	listener := &discordgo.Member{GuildID: "guild-1", User: &discordgo.User{ID: "listener"}, Roles: nil}
+	botHolder := &discordgo.Member{GuildID: "guild-1", User: &discordgo.User{ID: "bot-holder"}, Roles: []string{"role-bot", "role-chat"}}
+	b.session = newTTSReconcileSession(t, "guild-1",
+		[]*discordgo.Member{botHolder, listener},
+		[]*discordgo.VoiceState{
+			{GuildID: "guild-1", UserID: "bot-holder", ChannelID: "voice-1"},
+			{GuildID: "guild-1", UserID: "listener", ChannelID: "voice-1"},
+		},
+	)
+
+	channelID := "tts-channel"
+	botRoleID := "role-bot"
+	chatRoleID := "role-chat"
+	b.getTTSChannelConfigFn = func(guildID string) (*models.TTSChannel, error) {
+		return &models.TTSChannel{GuildID: guildID, ChannelID: &channelID, BotRoleID: &botRoleID, ChatRoleID: &chatRoleID, Enabled: true}, nil
+	}
+	grants := []*models.TTSRoleGrant{}
+	b.listTTSRoleGrantsFn = func(string) ([]*models.TTSRoleGrant, error) {
+		return grants, nil
+	}
+
+	b.addMemberRoleFn = func(guildID, userID, roleID string) error {
+		if userID == "listener" && !memberHasRole(listener, roleID) {
+			listener.Roles = append(listener.Roles, roleID)
+		}
+		return nil
+	}
+	b.removeMemberRoleFn = func(guildID, userID, roleID string) error {
+		if userID == "listener" {
+			return fmt.Errorf("discord rollback failed")
+		}
+		return nil
+	}
+	upsertCalls := 0
+	b.upsertTTSRoleGrantFn = func(grant *models.TTSRoleGrant) error {
+		if grant.UserID == "listener" {
+			upsertCalls++
+			if upsertCalls == 2 {
+				return fmt.Errorf("database write failed")
+			}
+		}
+		copied := *grant
+		replaced := false
+		for idx, existing := range grants {
+			if existing.GuildID == copied.GuildID && existing.UserID == copied.UserID && existing.RoleID == copied.RoleID {
+				grants[idx] = &copied
+				replaced = true
+				break
+			}
+		}
+		if !replaced {
+			grants = append(grants, &copied)
+		}
+		return nil
+	}
+	b.deleteTTSRoleGrantFn = func(guildID, userID, roleID string) error {
+		filtered := grants[:0]
+		for _, grant := range grants {
+			if grant.GuildID == guildID && grant.UserID == userID && grant.RoleID == roleID {
+				continue
+			}
+			filtered = append(filtered, grant)
+		}
+		grants = filtered
+		return nil
+	}
+
+	logOutput := captureBotTestLogs(t, func() {
+		if err := b.reconcileGuildTTSAccess("guild-1"); err != nil {
+			t.Fatalf("first reconcile returned error: %v", err)
+		}
+		if err := b.reconcileGuildTTSAccess("guild-1"); err != nil {
+			t.Fatalf("second reconcile returned error: %v", err)
+		}
+	})
+
+	if !memberHasRole(listener, chatRoleID) {
+		t.Fatal("expected listener to retain chat role after rollback failure so recovery can re-track it")
+	}
+	if upsertCalls != 3 {
+		t.Fatalf("expected pending insert, failed tracked promote, and recovery promote, got %d upsert attempts", upsertCalls)
+	}
+	if !strings.Contains(logOutput, "Failed to roll back TTS chat role role-chat for user listener in guild guild-1 after tracked grant write failure") {
+		t.Fatalf("expected rollback failure to be logged, got %q", logOutput)
+	}
+	listenerGrantTracked := false
+	for _, grant := range grants {
+		if grant != nil && grant.UserID == "listener" && grant.RoleID == chatRoleID && grant.State == models.TTSRoleGrantStateTracked {
+			listenerGrantTracked = true
+		}
+	}
+	if !listenerGrantTracked {
+		t.Fatalf("expected persisted pending grant to be promoted to tracked, got %+v", grants)
+	}
+}
+
+func TestReconcileTTSAccessRetriesPersistedPendingGrantWhenRoleMissing(t *testing.T) {
+	b := newTestBot()
+	listener := &discordgo.Member{GuildID: "guild-1", User: &discordgo.User{ID: "listener"}, Roles: nil}
+	botHolder := &discordgo.Member{GuildID: "guild-1", User: &discordgo.User{ID: "bot-holder"}, Roles: []string{"role-bot", "role-chat"}}
+	b.session = newTTSReconcileSession(t, "guild-1",
+		[]*discordgo.Member{botHolder, listener},
+		[]*discordgo.VoiceState{{GuildID: "guild-1", UserID: "bot-holder", ChannelID: "voice-1"}, {GuildID: "guild-1", UserID: "listener", ChannelID: "voice-1"}},
+	)
+
+	channelID := "tts-channel"
+	botRoleID := "role-bot"
+	chatRoleID := "role-chat"
+	b.getTTSChannelConfigFn = func(guildID string) (*models.TTSChannel, error) {
+		return &models.TTSChannel{GuildID: guildID, ChannelID: &channelID, BotRoleID: &botRoleID, ChatRoleID: &chatRoleID, Enabled: true}, nil
+	}
+	grants := []*models.TTSRoleGrant{{GuildID: "guild-1", UserID: "listener", RoleID: chatRoleID, State: models.TTSRoleGrantStatePending}}
+	b.listTTSRoleGrantsFn = func(string) ([]*models.TTSRoleGrant, error) { return grants, nil }
+
+	addCalls := 0
+	b.addMemberRoleFn = func(guildID, userID, roleID string) error {
+		addCalls++
+		listener.Roles = append(listener.Roles, roleID)
+		return nil
+	}
+	b.upsertTTSRoleGrantFn = func(grant *models.TTSRoleGrant) error {
+		grants[0] = &models.TTSRoleGrant{GuildID: grant.GuildID, UserID: grant.UserID, RoleID: grant.RoleID, State: grant.State}
+		return nil
+	}
+	b.removeMemberRoleFn = func(string, string, string) error {
+		t.Fatal("pending desired user without role should not remove role")
+		return nil
+	}
+	b.deleteTTSRoleGrantFn = func(string, string, string) error {
+		t.Fatal("pending desired user without role should not delete grant")
+		return nil
+	}
+
+	if err := b.reconcileGuildTTSAccess("guild-1"); err != nil {
+		t.Fatalf("reconcileGuildTTSAccess returned error: %v", err)
+	}
+	if addCalls != 1 {
+		t.Fatalf("expected one retry add for persisted pending grant, got %d", addCalls)
+	}
+	if len(grants) != 1 || grants[0].State != models.TTSRoleGrantStateTracked {
+		t.Fatalf("expected pending grant to promote to tracked after role add, got %+v", grants)
+	}
+}
+
+func TestReconcileTTSAccessDeletesPersistedPendingGrantWhenUserBecomesIneligible(t *testing.T) {
+	b := newTestBot()
+	listener := &discordgo.Member{GuildID: "guild-1", User: &discordgo.User{ID: "listener"}, Roles: []string{"role-chat"}}
+	b.session = newTTSReconcileSession(t, "guild-1", []*discordgo.Member{listener}, nil)
+
+	channelID := "tts-channel"
+	botRoleID := "role-bot"
+	chatRoleID := "role-chat"
+	b.getTTSChannelConfigFn = func(guildID string) (*models.TTSChannel, error) {
+		return &models.TTSChannel{GuildID: guildID, ChannelID: &channelID, BotRoleID: &botRoleID, ChatRoleID: &chatRoleID, Enabled: true}, nil
+	}
+	grants := []*models.TTSRoleGrant{{GuildID: "guild-1", UserID: "listener", RoleID: chatRoleID, State: models.TTSRoleGrantStatePending}}
+	b.listTTSRoleGrantsFn = func(string) ([]*models.TTSRoleGrant, error) {
+		return grants, nil
+	}
+	removed := false
+	b.removeMemberRoleFn = func(guildID, userID, roleID string) error {
+		removed = true
+		listener.Roles = nil
+		return nil
+	}
+	b.addMemberRoleFn = func(guildID, userID, roleID string) error {
+		t.Fatalf("ineligible pending-grant reconcile should not add roles: %s/%s/%s", guildID, userID, roleID)
+		return nil
+	}
+	b.upsertTTSRoleGrantFn = func(grant *models.TTSRoleGrant) error {
+		t.Fatalf("ineligible pending-grant reconcile should not upsert grants: %+v", grant)
+		return nil
+	}
+	b.deleteTTSRoleGrantFn = func(guildID, userID, roleID string) error {
+		grants = nil
+		return nil
+	}
+
+	if err := b.reconcileGuildTTSAccess("guild-1"); err != nil {
+		t.Fatalf("reconcileGuildTTSAccess returned error: %v", err)
+	}
+
+	if !removed {
+		t.Fatal("expected pending untracked bot-owned role to be removed when user is no longer eligible")
+	}
+	if memberHasRole(listener, chatRoleID) {
+		t.Fatal("expected pending role cleanup to remove the lingering chat role")
+	}
+	if len(grants) != 0 {
+		t.Fatalf("expected pending grant row to be deleted after cleanup, got %+v", grants)
+	}
+}
+
+func TestLoadPersistentTTSAccessDataRecoversPersistedPendingGrantOnStartup(t *testing.T) {
+	b := newTestBot()
+	listener := &discordgo.Member{GuildID: "guild-1", User: &discordgo.User{ID: "listener"}, Roles: []string{"role-chat"}}
+	botHolder := &discordgo.Member{GuildID: "guild-1", User: &discordgo.User{ID: "bot-holder"}, Roles: []string{"role-bot"}}
+	b.session = newTTSReconcileSession(t, "guild-1",
+		[]*discordgo.Member{botHolder, listener},
+		[]*discordgo.VoiceState{{GuildID: "guild-1", UserID: "bot-holder", ChannelID: "voice-1"}, {GuildID: "guild-1", UserID: "listener", ChannelID: "voice-1"}},
+	)
+	channelID := "tts-channel"
+	botRoleID := "role-bot"
+	chatRoleID := "role-chat"
+	botHolder.Roles = append(botHolder.Roles, chatRoleID)
+	b.listAllTTSChannelConfigsFn = func() ([]*models.TTSChannel, error) {
+		return []*models.TTSChannel{{GuildID: "guild-1", ChannelID: &channelID, BotRoleID: &botRoleID, ChatRoleID: &chatRoleID, Enabled: true}}, nil
+	}
+	b.listAllTTSRoleGrantGuildIDsFn = func() ([]string, error) {
+		return []string{"guild-1"}, nil
+	}
+	b.getTTSChannelConfigFn = func(guildID string) (*models.TTSChannel, error) {
+		return &models.TTSChannel{GuildID: guildID, ChannelID: &channelID, BotRoleID: &botRoleID, ChatRoleID: &chatRoleID, Enabled: true}, nil
+	}
+	grants := []*models.TTSRoleGrant{{GuildID: "guild-1", UserID: "listener", RoleID: chatRoleID, State: models.TTSRoleGrantStatePending}}
+	b.listTTSRoleGrantsFn = func(string) ([]*models.TTSRoleGrant, error) { return grants, nil }
+	reconcileStartup := func(guildID string) {
+		if err := b.reconcileGuildTTSAccessWithCleanupMode(guildID, false); err != nil {
+			t.Fatalf("startup pending reconcile returned error: %v", err)
+		}
+	}
+	b.scheduleGuildTTSAccessReconcileFn = reconcileStartup
+	b.scheduleGuildTTSAccessStartupReconcileFn = reconcileStartup
+	b.addMemberRoleFn = func(guildID, userID, roleID string) error {
+		if userID != "bot-holder" {
+			t.Fatalf("startup recovery should not re-add pending listener role, got add %s/%s/%s", guildID, userID, roleID)
+		}
+		return nil
+	}
+	b.removeMemberRoleFn = func(string, string, string) error {
+		t.Fatal("startup recovery should not remove desired pending role")
+		return nil
+	}
+	b.deleteTTSRoleGrantFn = func(string, string, string) error {
+		t.Fatal("startup recovery should not delete desired pending grant")
+		return nil
+	}
+	b.upsertTTSRoleGrantFn = func(grant *models.TTSRoleGrant) error {
+		grants[0] = &models.TTSRoleGrant{GuildID: grant.GuildID, UserID: grant.UserID, RoleID: grant.RoleID, State: grant.State}
+		return nil
+	}
+
+	if err := b.loadPersistentTTSAccessData(); err != nil {
+		t.Fatalf("loadPersistentTTSAccessData returned error: %v", err)
+	}
+	if len(grants) != 1 || grants[0].State != models.TTSRoleGrantStateTracked {
+		t.Fatalf("expected startup to promote persisted pending grant to tracked, got %+v", grants)
+	}
+}
+
+func TestReconcileTTSAccessUsesRESTFallbackWhenCacheMissing(t *testing.T) {
+	b := newTestBot()
+	b.session = newTTSReconcileSession(t, "guild-1", nil,
+		[]*discordgo.VoiceState{
+			{GuildID: "guild-1", UserID: "bot-holder", ChannelID: "voice-1"},
+			{GuildID: "guild-1", UserID: "listener", ChannelID: "voice-1"},
+		},
+	)
+
+	fetchedMembers := make(map[string]int)
+	b.getGuildMemberFn = func(guildID, userID string) (*discordgo.Member, error) {
+		if guildID != "guild-1" {
+			t.Fatalf("unexpected REST member lookup guild: %s", guildID)
+		}
+		fetchedMembers[userID]++
+		switch userID {
+		case "bot-holder":
+			return &discordgo.Member{GuildID: guildID, User: &discordgo.User{ID: userID}, Roles: []string{"role-bot"}}, nil
+		case "listener":
+			return &discordgo.Member{GuildID: guildID, User: &discordgo.User{ID: userID}, Roles: nil}, nil
+		default:
+			t.Fatalf("unexpected REST member lookup user: %s", userID)
+			return nil, nil
+		}
+	}
+
+	channelID := "tts-channel"
+	botRoleID := "role-bot"
+	chatRoleID := "role-chat"
+	b.getTTSChannelConfigFn = func(guildID string) (*models.TTSChannel, error) {
+		return &models.TTSChannel{GuildID: guildID, ChannelID: &channelID, BotRoleID: &botRoleID, ChatRoleID: &chatRoleID, Enabled: true}, nil
+	}
+	b.listTTSRoleGrantsFn = func(string) ([]*models.TTSRoleGrant, error) {
+		return nil, nil
+	}
+
+	addedRoles := make(map[string]string)
+	b.addMemberRoleFn = func(guildID, userID, roleID string) error {
+		addedRoles[userID] = roleID
+		return nil
+	}
+	trackedUpserts := make(map[string]string)
+	b.upsertTTSRoleGrantFn = func(grant *models.TTSRoleGrant) error {
+		trackedUpserts[grant.UserID] = grant.RoleID
+		return nil
+	}
+	b.removeMemberRoleFn = func(guildID, userID, roleID string) error {
+		t.Fatalf("sparse-cache reconcile should not remove roles: %s/%s/%s", guildID, userID, roleID)
+		return nil
+	}
+	b.deleteTTSRoleGrantFn = func(guildID, userID, roleID string) error {
+		t.Fatalf("sparse-cache reconcile should not delete grants: %s/%s/%s", guildID, userID, roleID)
+		return nil
+	}
+
+	if err := b.reconcileGuildTTSAccess("guild-1"); err != nil {
+		t.Fatalf("reconcileGuildTTSAccess returned error: %v", err)
+	}
+
+	if fetchedMembers["bot-holder"] != 1 || fetchedMembers["listener"] != 1 {
+		t.Fatalf("expected one REST member lookup per sparse voice occupant, got %v", fetchedMembers)
+	}
+	if len(addedRoles) != 2 || addedRoles["bot-holder"] != chatRoleID || addedRoles["listener"] != chatRoleID {
+		t.Fatalf("expected sparse-cache reconcile to grant chat role after REST fallback, got %v", addedRoles)
+	}
+	if len(trackedUpserts) != 2 || trackedUpserts["bot-holder"] != chatRoleID || trackedUpserts["listener"] != chatRoleID {
+		t.Fatalf("expected sparse-cache reconcile to track granted roles after REST fallback, got %v", trackedUpserts)
+	}
+}
+
+func TestReconcileTTSAccessDoesNotRemoveTrackedGrantsWhenMemberResolutionIsIncomplete(t *testing.T) {
+	b := newTestBot()
+	b.session = newTTSReconcileSession(t, "guild-1", nil,
+		[]*discordgo.VoiceState{{GuildID: "guild-1", UserID: "tracked-user", ChannelID: "voice-1"}},
+	)
+	restCalls := 0
+	b.getGuildMemberFn = func(guildID, userID string) (*discordgo.Member, error) {
+		restCalls++
+		if guildID != "guild-1" || userID != "tracked-user" {
+			t.Fatalf("unexpected incomplete-resolution REST lookup: %s/%s", guildID, userID)
+		}
+		return nil, nil
+	}
+
+	channelID := "tts-channel"
+	botRoleID := "role-bot"
+	chatRoleID := "role-chat"
+	b.getTTSChannelConfigFn = func(guildID string) (*models.TTSChannel, error) {
+		return &models.TTSChannel{GuildID: guildID, ChannelID: &channelID, BotRoleID: &botRoleID, ChatRoleID: &chatRoleID, Enabled: true}, nil
+	}
+	b.listTTSRoleGrantsFn = func(guildID string) ([]*models.TTSRoleGrant, error) {
+		return []*models.TTSRoleGrant{{GuildID: guildID, UserID: "tracked-user", RoleID: chatRoleID, State: models.TTSRoleGrantStateTracked}}, nil
+	}
+	b.addMemberRoleFn = func(guildID, userID, roleID string) error {
+		t.Fatalf("incomplete member resolution should not add roles: %s/%s/%s", guildID, userID, roleID)
+		return nil
+	}
+	b.upsertTTSRoleGrantFn = func(grant *models.TTSRoleGrant) error {
+		t.Fatalf("incomplete member resolution should not mutate grants: %+v", grant)
+		return nil
+	}
+	b.removeMemberRoleFn = func(guildID, userID, roleID string) error {
+		t.Fatalf("incomplete member resolution should not remove tracked grants: %s/%s/%s", guildID, userID, roleID)
+		return nil
+	}
+	b.deleteTTSRoleGrantFn = func(guildID, userID, roleID string) error {
+		t.Fatalf("incomplete member resolution should not delete tracked grants: %s/%s/%s", guildID, userID, roleID)
+		return nil
+	}
+
+	if err := b.reconcileGuildTTSAccess("guild-1"); err != nil {
+		t.Fatalf("reconcileGuildTTSAccess returned error: %v", err)
+	}
+	if restCalls != 1 {
+		t.Fatalf("expected a single REST fallback attempt for incomplete member resolution, got %d", restCalls)
+	}
+}
+
+func TestReconcileTTSAccessDoesNotTrustSparseVoiceStateMemberAfterUnknownMemberFallback(t *testing.T) {
+	b := newTestBot()
+	b.session = newTTSReconcileSession(t, "guild-1", nil,
+		[]*discordgo.VoiceState{{
+			GuildID:   "guild-1",
+			UserID:    "tracked-user",
+			ChannelID: "voice-1",
+			Member:    &discordgo.Member{User: &discordgo.User{ID: "tracked-user"}},
+		}},
+	)
+	restCalls := 0
+	b.getGuildMemberFn = func(guildID, userID string) (*discordgo.Member, error) {
+		restCalls++
+		if guildID != "guild-1" || userID != "tracked-user" {
+			t.Fatalf("unexpected sparse-member REST lookup: %s/%s", guildID, userID)
+		}
+		return nil, &discordgo.RESTError{
+			Response: &http.Response{StatusCode: http.StatusNotFound},
+			Message:  &discordgo.APIErrorMessage{Code: discordgo.ErrCodeUnknownMember, Message: "Unknown Member"},
+		}
+	}
+
+	channelID := "tts-channel"
+	botRoleID := "role-bot"
+	chatRoleID := "role-chat"
+	b.getTTSChannelConfigFn = func(guildID string) (*models.TTSChannel, error) {
+		return &models.TTSChannel{GuildID: guildID, ChannelID: &channelID, BotRoleID: &botRoleID, ChatRoleID: &chatRoleID, Enabled: true}, nil
+	}
+	b.listTTSRoleGrantsFn = func(guildID string) ([]*models.TTSRoleGrant, error) {
+		return []*models.TTSRoleGrant{{GuildID: guildID, UserID: "tracked-user", RoleID: chatRoleID, State: models.TTSRoleGrantStateTracked}}, nil
+	}
+	b.addMemberRoleFn = func(guildID, userID, roleID string) error {
+		t.Fatalf("sparse voice-state member should not trigger grants after unknown-member fallback: %s/%s/%s", guildID, userID, roleID)
+		return nil
+	}
+	b.upsertTTSRoleGrantFn = func(grant *models.TTSRoleGrant) error {
+		t.Fatalf("sparse voice-state member should not mutate grants after unknown-member fallback: %+v", grant)
+		return nil
+	}
+	b.removeMemberRoleFn = func(guildID, userID, roleID string) error {
+		t.Fatalf("sparse voice-state member should not trigger cleanup after unknown-member fallback: %s/%s/%s", guildID, userID, roleID)
+		return nil
+	}
+	b.deleteTTSRoleGrantFn = func(guildID, userID, roleID string) error {
+		t.Fatalf("sparse voice-state member should not delete grants after unknown-member fallback: %s/%s/%s", guildID, userID, roleID)
+		return nil
+	}
+
+	if err := b.reconcileGuildTTSAccess("guild-1"); err != nil {
+		t.Fatalf("reconcileGuildTTSAccess returned error: %v", err)
+	}
+	if restCalls != 1 {
+		t.Fatalf("expected a single REST fallback attempt for sparse voice-state member, got %d", restCalls)
+	}
+}
+
+func TestCachedGuildMemberRejectsSparseVoiceStateMemberWhenSessionUnavailable(t *testing.T) {
+	b := newTestBot()
+	member, err := b.cachedGuildMember("guild-1", &discordgo.VoiceState{
+		GuildID:   "guild-1",
+		UserID:    "user-1",
+		ChannelID: "voice-1",
+		Member:    &discordgo.Member{User: &discordgo.User{ID: "user-1"}},
+	})
+	if err == nil {
+		t.Fatal("expected sparse member without session to fail closed")
+	}
+	if member != nil {
+		t.Fatalf("expected no member when sparse voice-state member lacks roles, got %+v", member)
+	}
+}
+
+func TestCachedGuildMemberDoesNotMutateVoiceStateMember(t *testing.T) {
+	b := newTestBot()
+	voiceStateMember := &discordgo.Member{User: &discordgo.User{ID: "user-1"}, Roles: []string{"role-1"}}
+	voiceState := &discordgo.VoiceState{
+		GuildID:   "guild-1",
+		UserID:    "user-1",
+		ChannelID: "voice-1",
+		Member:    voiceStateMember,
+	}
+
+	member, err := b.cachedGuildMember("guild-1", voiceState)
+	if err != nil {
+		t.Fatalf("cachedGuildMember returned error: %v", err)
+	}
+	if member == nil {
+		t.Fatal("expected member copy for sparse voice-state member with roles")
+	}
+	if member == voiceStateMember {
+		t.Fatal("expected cachedGuildMember to avoid returning the cached voice-state member directly")
+	}
+	if member.GuildID != "guild-1" {
+		t.Fatalf("expected returned member guild ID guild-1, got %q", member.GuildID)
+	}
+	if voiceStateMember.GuildID != "" {
+		t.Fatalf("expected cached voice-state member to remain unmodified, got guild ID %q", voiceStateMember.GuildID)
+	}
+}
+
+func TestCanAssignRoleFallsBackWithoutCachedGuildState(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/guilds/guild-1":
+			if r.Method != http.MethodGet {
+				t.Fatalf("expected GET for guild fallback, got %s", r.Method)
+			}
+			if err := json.NewEncoder(w).Encode(&discordgo.Guild{ID: "guild-1", OwnerID: "owner-1"}); err != nil {
+				t.Fatalf("failed to encode guild response: %v", err)
+			}
+		case "/guilds/guild-1/members/bot-user":
+			if r.Method != http.MethodGet {
+				t.Fatalf("expected GET for member fallback, got %s", r.Method)
+			}
+			if err := json.NewEncoder(w).Encode(&discordgo.Member{GuildID: "guild-1", User: &discordgo.User{ID: "bot-user"}, Roles: []string{"role-bot-high"}}); err != nil {
+				t.Fatalf("failed to encode member response: %v", err)
+			}
+		case "/guilds/guild-1/roles":
+			if r.Method != http.MethodGet {
+				t.Fatalf("expected GET for roles fallback, got %s", r.Method)
+			}
+			roles := []*discordgo.Role{
+				{ID: "guild-1", Permissions: 0},
+				{ID: "role-bot-high", Position: 10, Permissions: discordgo.PermissionManageRoles},
+				{ID: "role-chat", Position: 9},
+			}
+			if err := json.NewEncoder(w).Encode(roles); err != nil {
+				t.Fatalf("failed to encode roles response: %v", err)
+			}
+		default:
+			t.Fatalf("unexpected fallback request path: %s", r.URL.Path)
+		}
+	}))
+	defer server.Close()
+
+	originalGuildsEndpoint := discordgo.EndpointGuilds
+	defer func() { discordgo.EndpointGuilds = originalGuildsEndpoint }()
+	discordgo.EndpointGuilds = server.URL + "/guilds/"
+
+	session, err := discordgo.New("Bot token")
+	if err != nil {
+		t.Fatalf("discordgo.New returned error: %v", err)
+	}
+	session.Client = server.Client()
+	session.State = discordgo.NewState()
+	session.State.User = &discordgo.User{ID: "bot-user", Username: "poolbot"}
+
+	b := newTestBot()
+	b.session = session
+
+	hasManageRoles, assignable, err := b.canAssignRole(session, "guild-1", &discordgo.Role{ID: "role-chat", Position: 9})
+	if err != nil {
+		t.Fatalf("canAssignRole returned error: %v", err)
+	}
+	if !hasManageRoles {
+		t.Fatal("expected fallback validation to resolve Manage Roles permission without cached guild state")
+	}
+	if !assignable {
+		t.Fatal("expected fallback validation to allow role below bot hierarchy without cached guild state")
 	}
 }
 
@@ -2687,6 +5080,16 @@ func TestOnMessageCreateConfigLookupFailureRecoversAffectedTimerChannelOnly(t *t
 	}
 	if got := configLookups.Load(); got != 2 {
 		t.Fatalf("expected one failed lookup and one scoped recovery lookup, got %d", got)
+	}
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		b.messageCreateRecoveriesMux.Lock()
+		_, exists := b.messageCreateRecoveries["guild-1:channel-1"]
+		b.messageCreateRecoveriesMux.Unlock()
+		if !exists {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
 	b.messageCreateRecoveriesMux.Lock()
 	defer b.messageCreateRecoveriesMux.Unlock()
@@ -7861,11 +10264,68 @@ func inactiveRearmDecision(interval int) *models.InactiveRearmDecision {
 	return &models.InactiveRearmDecision{Option: CleanupModeInactive, Interval: interval, ConfigGeneration: defaultTimerGeneration}
 }
 
+func newTTSReconcileSession(t *testing.T, guildID string, members []*discordgo.Member, voiceStates []*discordgo.VoiceState) *discordgo.Session {
+	t.Helper()
+
+	session := &discordgo.Session{State: discordgo.NewState()}
+	if err := session.State.GuildAdd(&discordgo.Guild{ID: guildID, VoiceStates: voiceStates}); err != nil {
+		t.Fatalf("failed to seed guild state: %v", err)
+	}
+	for _, member := range members {
+		if member == nil {
+			continue
+		}
+		if member.GuildID == "" {
+			member.GuildID = guildID
+		}
+		if err := session.State.MemberAdd(member); err != nil {
+			t.Fatalf("failed to seed member state for %s: %v", member.User.ID, err)
+		}
+	}
+
+	return session
+}
+
+func captureBotTestLogs(t *testing.T, fn func()) string {
+	t.Helper()
+
+	wd, err := os.Getwd()
+	if err != nil {
+		t.Fatalf("failed to get working directory: %v", err)
+	}
+	tempDir := t.TempDir()
+	if err := os.Chdir(tempDir); err != nil {
+		t.Fatalf("failed to change working directory: %v", err)
+	}
+	defer func() {
+		if err := os.Chdir(wd); err != nil {
+			t.Fatalf("failed to restore working directory: %v", err)
+		}
+	}()
+
+	logger.Init("debug")
+	defer func() {
+		if err := logger.Close(); err != nil {
+			t.Fatalf("failed to close logger: %v", err)
+		}
+	}()
+
+	fn()
+
+	content, err := os.ReadFile(filepath.Join(tempDir, "logs", "poolbot.log"))
+	if err != nil {
+		t.Fatalf("failed to read captured log output: %v", err)
+	}
+
+	return string(content)
+}
+
 func newTestBot() *Bot {
 	ctx, cancel := context.WithCancel(context.Background())
 	return &Bot{
 		cleanupTasks:                  make(map[string]*CleanupTask),
 		cleanupTaskStops:              make(map[string]int),
+		guildTTSAccessReconciles:      make(map[string]*guildTTSAccessReconcileState),
 		messageCreateRecoveries:       make(map[string]*messageCreateRecoveryState),
 		timerQueueRecoveries:          make(map[string]*timerQueueRecoveryState),
 		timerQueueRecoveryLaunchQueue: make(chan timerQueueRecoveryLaunchRequest, timerQueueRecoveryMaxQueuedLaunches),

@@ -33,6 +33,12 @@
 | 3 | Config lifecycle | missing required env | `Load` rejects missing `DISCORD_TOKEN` |
 | 3 | Config lifecycle | default values | `Load` applies DB/log/timezone defaults |
 | 3 | Config lifecycle | `.env` in working directory | `Load` reads required values from local `.env` |
+| 3B | TTS role gating | `/풀봇 tts 봇역할` command save and validation | saves bot role id; does not require manageable role (persistence-only); schedules startup reconcile |
+| 3B | TTS role gating | `/풀봇 tts 채팅역할` command save and hierarchy check | rejects roles the bot cannot manage; requires bot to sit higher in role hierarchy and have Manage Roles permission |
+| 3B | TTS role gating | partial config saved but incomplete | config persists when channel/bot/chat role(s) missing; remains inactive until all three are configured |
+| 3B | TTS role gating | startup reconcile restores access | on startup the bot runs per-guild reconcile to grant roles to eligible voice occupants and remove tracked grants for inactive configs |
+| 3B | TTS role gating | live role membership resync boundary | live Discord role membership changes are only reflected after a voice-state, config-change, or startup reconcile; no privileged member-intent live resync |
+| 3B | TTS role gating | tracked vs manual role preservation | only bot-tracked grants are auto-removed; manually assigned chat-role holders are preserved |
 | 3 | Logger lifecycle | invalid level | `Init` falls back to info level |
 | 3 | Logger lifecycle | log directory failure | `Init` falls back to stdout when log dir creation fails |
 | 3 | Logger lifecycle | nil close | `Close` succeeds with nil rotator |
