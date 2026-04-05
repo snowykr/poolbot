@@ -10,7 +10,6 @@ import (
 	"time"
 
 	"github.com/bwmarrin/discordgo"
-	"poolbot/internal/database"
 	"poolbot/internal/models"
 )
 
@@ -54,6 +53,14 @@ func newRoleOption(name, roleID string) *discordgo.ApplicationCommandInteraction
 	}
 }
 
+func newUserOption(name, userID string) *discordgo.ApplicationCommandInteractionDataOption {
+	return &discordgo.ApplicationCommandInteractionDataOption{
+		Name:  name,
+		Type:  discordgo.ApplicationCommandOptionUser,
+		Value: userID,
+	}
+}
+
 func newSubcommandOption(name string, options ...*discordgo.ApplicationCommandInteractionDataOption) *discordgo.ApplicationCommandInteractionDataOption {
 	return &discordgo.ApplicationCommandInteractionDataOption{
 		Name:    name,
@@ -72,6 +79,19 @@ func newSubcommandGroupOption(name string, options ...*discordgo.ApplicationComm
 
 func newSessionWithUser(userID string) *discordgo.Session {
 	return &discordgo.Session{State: &discordgo.State{Ready: discordgo.Ready{User: &discordgo.User{ID: userID, Username: "poolbot"}}}}
+}
+
+func newInteractionWithResolved(commandName string, options []*discordgo.ApplicationCommandInteractionDataOption, users map[string]*discordgo.User, members map[string]*discordgo.Member) *discordgo.InteractionCreate {
+	i := newInteraction(commandName, options)
+	i.Data = discordgo.ApplicationCommandInteractionData{
+		Name:    commandName,
+		Options: options,
+		Resolved: &discordgo.ApplicationCommandInteractionDataResolved{
+			Users:   users,
+			Members: members,
+		},
+	}
+	return i
 }
 
 func TestRespondWithEmbedRetriesOnceAndSetsEphemeralFlag(t *testing.T) {
@@ -309,11 +329,11 @@ func TestHandleTTSChannelTriggersReconcileAfterSave(t *testing.T) {
 	botRoleID := "role-bot"
 	chatRoleID := "role-chat"
 	storedConfig := &models.TTSChannel{
-		GuildID:    channel.GuildID,
-		ChannelID:  stringPtr("old-channel"),
-		BotRoleID:  &botRoleID,
-		ChatRoleID: &chatRoleID,
-		Enabled:    true,
+		GuildID:           channel.GuildID,
+		ChannelID:         stringPtr("old-channel"),
+		ExternalBotUserID: &botRoleID,
+		ChatRoleID:        &chatRoleID,
+		Enabled:           true,
 	}
 
 	deferredCalls := 0
@@ -346,7 +366,7 @@ func TestHandleTTSChannelTriggersReconcileAfterSave(t *testing.T) {
 		if guildID != channel.GuildID || channelID != channel.ID {
 			t.Fatalf("unexpected field upsert args: %s/%s", guildID, channelID)
 		}
-		storedConfig = &models.TTSChannel{GuildID: guildID, ChannelID: &channelID, BotRoleID: &botRoleID, ChatRoleID: &chatRoleID, Enabled: true}
+		storedConfig = &models.TTSChannel{GuildID: guildID, ChannelID: &channelID, ExternalBotUserID: &botRoleID, ChatRoleID: &chatRoleID, Enabled: true}
 		return nil
 	}
 	b.replaceTTSChannelConfigFn = func(*models.TTSChannelConfig) error {
@@ -378,8 +398,8 @@ func TestHandleTTSChannelTriggersReconcileAfterSave(t *testing.T) {
 	if storedConfig.ChannelID == nil || *storedConfig.ChannelID != channel.ID {
 		t.Fatalf("unexpected saved channel: %+v", storedConfig.ChannelID)
 	}
-	if storedConfig.BotRoleID == nil || *storedConfig.BotRoleID != botRoleID {
-		t.Fatalf("expected bot role to be preserved, got %+v", storedConfig.BotRoleID)
+	if storedConfig.ExternalBotUserID == nil || *storedConfig.ExternalBotUserID != botRoleID {
+		t.Fatalf("expected external bot user ID to be preserved, got %+v", storedConfig.ExternalBotUserID)
 	}
 	if storedConfig.ChatRoleID == nil || *storedConfig.ChatRoleID != chatRoleID {
 		t.Fatalf("expected chat role to be preserved, got %+v", storedConfig.ChatRoleID)
@@ -406,11 +426,11 @@ func TestHandleTTSChannelReportsIncompleteAccessSetup(t *testing.T) {
 	channel := &discordgo.Channel{ID: "channel-1", GuildID: "guild-1", Name: "general"}
 	chatRoleID := "role-chat"
 	storedConfig := &models.TTSChannel{
-		GuildID:    channel.GuildID,
-		ChannelID:  stringPtr("old-channel"),
-		BotRoleID:  nil,
-		ChatRoleID: &chatRoleID,
-		Enabled:    true,
+		GuildID:           channel.GuildID,
+		ChannelID:         stringPtr("old-channel"),
+		ExternalBotUserID: nil,
+		ChatRoleID:        &chatRoleID,
+		Enabled:           true,
 	}
 
 	deferredCalls := 0
@@ -462,8 +482,8 @@ func TestHandleTTSChannelReportsIncompleteAccessSetup(t *testing.T) {
 	if upsertCalls != 1 {
 		t.Fatalf("expected one field-scoped channel upsert, got %d", upsertCalls)
 	}
-	if storedConfig.BotRoleID != nil {
-		t.Fatalf("expected bot role to remain unset, got %+v", storedConfig.BotRoleID)
+	if storedConfig.ExternalBotUserID != nil {
+		t.Fatalf("expected external bot user ID to remain unset, got %+v", storedConfig.ExternalBotUserID)
 	}
 	if storedConfig.ChatRoleID == nil || *storedConfig.ChatRoleID != chatRoleID {
 		t.Fatalf("expected chat role to be preserved, got %+v", storedConfig.ChatRoleID)
@@ -474,7 +494,7 @@ func TestHandleTTSChannelReportsIncompleteAccessSetup(t *testing.T) {
 	if !strings.Contains(description, "**설정 상태**: 역할 설정 대기 중") {
 		t.Fatalf("expected incomplete-config message, got %q", description)
 	}
-	if !strings.Contains(description, "봇 역할") {
+	if !strings.Contains(description, "외부 봇") {
 		t.Fatalf("expected missing-role details, got %q", description)
 	}
 }
@@ -485,11 +505,11 @@ func TestHandleTTSChannelTreatsWhitespaceRoleIDsAsUnset(t *testing.T) {
 	chatRoleID := "role-chat"
 	whitespaceBotRoleID := "  \t  "
 	storedConfig := &models.TTSChannel{
-		GuildID:    channel.GuildID,
-		ChannelID:  stringPtr("old-channel"),
-		BotRoleID:  &whitespaceBotRoleID,
-		ChatRoleID: &chatRoleID,
-		Enabled:    true,
+		GuildID:           channel.GuildID,
+		ChannelID:         stringPtr("old-channel"),
+		ExternalBotUserID: &whitespaceBotRoleID,
+		ChatRoleID:        &chatRoleID,
+		Enabled:           true,
 	}
 
 	var description string
@@ -515,7 +535,7 @@ func TestHandleTTSChannelTreatsWhitespaceRoleIDsAsUnset(t *testing.T) {
 		if guildID != channel.GuildID || channelID != channel.ID {
 			t.Fatalf("unexpected field upsert args: %s/%s", guildID, channelID)
 		}
-		storedConfig = &models.TTSChannel{GuildID: guildID, ChannelID: &channelID, BotRoleID: &whitespaceBotRoleID, ChatRoleID: &chatRoleID, Enabled: true}
+		storedConfig = &models.TTSChannel{GuildID: guildID, ChannelID: &channelID, ExternalBotUserID: &whitespaceBotRoleID, ChatRoleID: &chatRoleID, Enabled: true}
 		return nil
 	}
 	b.followUpWithEmbedFn = func(_ *discordgo.Session, _ *discordgo.InteractionCreate, _ string, gotDescription string, _ int) {
@@ -527,12 +547,12 @@ func TestHandleTTSChannelTreatsWhitespaceRoleIDsAsUnset(t *testing.T) {
 	})
 
 	if strings.Contains(description, "**설정 상태**: 완료") {
-		t.Fatalf("expected whitespace bot role to remain incomplete, got %q", description)
+		t.Fatalf("expected whitespace external bot to remain incomplete, got %q", description)
 	}
 	if !strings.Contains(description, "**설정 상태**: 역할 설정 대기 중") {
-		t.Fatalf("expected waiting state for whitespace bot role, got %q", description)
+		t.Fatalf("expected waiting state for whitespace external bot, got %q", description)
 	}
-	if !strings.Contains(description, "봇 역할") {
+	if !strings.Contains(description, "외부 봇") {
 		t.Fatalf("expected missing bot role details, got %q", description)
 	}
 }
@@ -716,13 +736,13 @@ func TestHandleTTSBotRoleTriggersReconcileAfterSave(t *testing.T) {
 	botRoleID := "role-bot-old"
 	chatRoleID := "role-chat"
 	storedConfig := &models.TTSChannel{
-		GuildID:    channel.GuildID,
-		ChannelID:  stringPtr("old-channel"),
-		BotRoleID:  &botRoleID,
-		ChatRoleID: &chatRoleID,
-		Enabled:    true,
+		GuildID:           channel.GuildID,
+		ChannelID:         stringPtr("old-channel"),
+		ExternalBotUserID: &botRoleID,
+		ChatRoleID:        &chatRoleID,
+		Enabled:           true,
 	}
-	selectedRoleID := "role-bot-new"
+	selectedUserID := "user-bot-new"
 
 	deferredCalls := 0
 	upsertCalls := 0
@@ -748,13 +768,13 @@ func TestHandleTTSBotRoleTriggersReconcileAfterSave(t *testing.T) {
 		}
 		return storedConfig, nil
 	}
-	b.upsertTTSBotRoleIDFn = func(guildID, roleID string) error {
+	b.upsertTTSExternalBotUserIDFn = func(guildID, userID string) error {
 		callOrder = append(callOrder, "save")
 		upsertCalls++
-		if guildID != channel.GuildID || roleID != selectedRoleID {
-			t.Fatalf("unexpected field upsert args: %s/%s", guildID, roleID)
+		if guildID != channel.GuildID || userID != selectedUserID {
+			t.Fatalf("unexpected field upsert args: %s/%s", guildID, userID)
 		}
-		storedConfig = &models.TTSChannel{GuildID: guildID, ChannelID: stringPtr("old-channel"), BotRoleID: &roleID, ChatRoleID: &chatRoleID, Enabled: true}
+		storedConfig = &models.TTSChannel{GuildID: guildID, ChannelID: stringPtr("old-channel"), ExternalBotUserID: &userID, ChatRoleID: &chatRoleID, Enabled: true}
 		return nil
 	}
 	b.replaceTTSChannelConfigFn = func(*models.TTSChannelConfig) error {
@@ -770,8 +790,14 @@ func TestHandleTTSBotRoleTriggersReconcileAfterSave(t *testing.T) {
 		description = gotDescription
 	}
 
-	b.handleTTSBotRole(session, newInteraction("풀봇", nil), []*discordgo.ApplicationCommandInteractionDataOption{
-		newRoleOption("역할", selectedRoleID),
+	b.handleTTSBotRole(session, newInteractionWithResolved("풀봇", []*discordgo.ApplicationCommandInteractionDataOption{
+		newSubcommandOption("봇", newUserOption("외부봇", selectedUserID)),
+	}, map[string]*discordgo.User{
+		selectedUserID: {ID: selectedUserID, Username: "external-bot", Bot: true},
+	}, map[string]*discordgo.Member{
+		selectedUserID: {User: &discordgo.User{ID: selectedUserID}},
+	}), []*discordgo.ApplicationCommandInteractionDataOption{
+		newUserOption("외부봇", selectedUserID),
 	})
 
 	if deferredCalls != 1 {
@@ -783,8 +809,8 @@ func TestHandleTTSBotRoleTriggersReconcileAfterSave(t *testing.T) {
 	if storedConfig.GuildID != channel.GuildID {
 		t.Fatalf("unexpected saved guild: %s", storedConfig.GuildID)
 	}
-	if storedConfig.BotRoleID == nil || *storedConfig.BotRoleID != selectedRoleID {
-		t.Fatalf("expected bot role to be updated, got %+v", storedConfig.BotRoleID)
+	if storedConfig.ExternalBotUserID == nil || *storedConfig.ExternalBotUserID != selectedUserID {
+		t.Fatalf("expected external bot user ID to be updated, got %+v", storedConfig.ExternalBotUserID)
 	}
 	if storedConfig.ChannelID == nil || *storedConfig.ChannelID != "old-channel" {
 		t.Fatalf("expected channel to be preserved, got %+v", storedConfig.ChannelID)
@@ -801,10 +827,10 @@ func TestHandleTTSBotRoleTriggersReconcileAfterSave(t *testing.T) {
 	if !storedConfig.Enabled {
 		t.Fatal("expected TTS config to remain enabled")
 	}
-	if title != "🛡️ TTS 봇 역할 설정 완료" {
+	if title != "🛡️ TTS 외부 봇 설정 완료" {
 		t.Fatalf("unexpected success title: %q", title)
 	}
-	if !strings.Contains(description, "**선택한 봇 역할**: <@&role-bot-new>") {
+	if !strings.Contains(description, "**선택한 외부 봇**: <@user-bot-new>") {
 		t.Fatalf("expected selected role mention in description, got %q", description)
 	}
 	if !strings.Contains(description, "**설정 상태**: 완료") {
@@ -815,15 +841,15 @@ func TestHandleTTSBotRoleTriggersReconcileAfterSave(t *testing.T) {
 func TestHandleTTSBotRoleTreatsWhitespaceChannelIDAsUnset(t *testing.T) {
 	b := newTestBot()
 	session := newSessionWithUser("app-1")
-	selectedRoleID := "role-bot-new"
+	selectedUserID := "user-bot-new"
 	chatRoleID := "role-chat"
 	whitespaceChannelID := "  \t  "
 	storedConfig := &models.TTSChannel{
-		GuildID:    "guild-1",
-		ChannelID:  &whitespaceChannelID,
-		BotRoleID:  stringPtr("role-bot-old"),
-		ChatRoleID: &chatRoleID,
-		Enabled:    true,
+		GuildID:           "guild-1",
+		ChannelID:         &whitespaceChannelID,
+		ExternalBotUserID: stringPtr("role-bot-old"),
+		ChatRoleID:        &chatRoleID,
+		Enabled:           true,
 	}
 
 	var description string
@@ -839,21 +865,27 @@ func TestHandleTTSBotRoleTreatsWhitespaceChannelIDAsUnset(t *testing.T) {
 		}
 		return storedConfig, nil
 	}
-	b.upsertTTSBotRoleIDFn = func(guildID, roleID string) error {
-		if guildID != "guild-1" || roleID != selectedRoleID {
-			t.Fatalf("unexpected field upsert args: %s/%s", guildID, roleID)
+	b.upsertTTSExternalBotUserIDFn = func(guildID, userID string) error {
+		if guildID != "guild-1" || userID != selectedUserID {
+			t.Fatalf("unexpected field upsert args: %s/%s", guildID, userID)
 		}
-		storedConfig = &models.TTSChannel{GuildID: guildID, ChannelID: &whitespaceChannelID, BotRoleID: &roleID, ChatRoleID: &chatRoleID, Enabled: true}
+		storedConfig = &models.TTSChannel{GuildID: guildID, ChannelID: &whitespaceChannelID, ExternalBotUserID: &userID, ChatRoleID: &chatRoleID, Enabled: true}
 		return nil
 	}
 	b.followUpWithEmbedFn = func(_ *discordgo.Session, _ *discordgo.InteractionCreate, _ string, gotDescription string, _ int) {
 		description = gotDescription
 	}
 
-	i := newInteraction("풀봇", nil)
+	i := newInteractionWithResolved("풀봇", []*discordgo.ApplicationCommandInteractionDataOption{
+		newSubcommandOption("봇", newUserOption("외부봇", selectedUserID)),
+	}, map[string]*discordgo.User{
+		selectedUserID: {ID: selectedUserID, Username: "external-bot", Bot: true},
+	}, map[string]*discordgo.Member{
+		selectedUserID: {User: &discordgo.User{ID: selectedUserID}},
+	})
 	i.GuildID = "guild-1"
 	b.handleTTSBotRole(session, i, []*discordgo.ApplicationCommandInteractionDataOption{
-		newRoleOption("역할", selectedRoleID),
+		newUserOption("외부봇", selectedUserID),
 	})
 
 	if strings.Contains(description, "**설정 상태**: 완료") {
@@ -867,52 +899,10 @@ func TestHandleTTSBotRoleTreatsWhitespaceChannelIDAsUnset(t *testing.T) {
 	}
 }
 
-func TestHandleTTSBotRoleShowsDistinctRoleValidationError(t *testing.T) {
-	b := newTestBot()
-	session := newSessionWithUser("app-1")
-	selectedRoleID := "role-bot"
-	deferredCalls := 0
-	var title, description string
-	b.interactionRespondFn = func(_ *discordgo.Session, _ *discordgo.InteractionCreate, response *discordgo.InteractionResponse) error {
-		deferredCalls++
-		if response.Type != discordgo.InteractionResponseDeferredChannelMessageWithSource {
-			t.Fatalf("expected deferred response, got %v", response.Type)
-		}
-		return nil
-	}
-	b.upsertTTSBotRoleIDFn = func(guildID, roleID string) error {
-		if guildID != "guild-1" || roleID != selectedRoleID {
-			t.Fatalf("unexpected field upsert args: %s/%s", guildID, roleID)
-		}
-		return database.ErrTTSAccessRoleIDsMustDiffer
-	}
-	b.scheduleGuildTTSAccessReconcileFn = func(string) {
-		t.Fatal("distinct-role validation failure should not trigger reconcile")
-	}
-	b.followUpWithEmbedFn = func(_ *discordgo.Session, _ *discordgo.InteractionCreate, gotTitle, gotDescription string, _ int) {
-		title = gotTitle
-		description = gotDescription
-	}
-
-	b.handleTTSBotRole(session, newInteraction("풀봇", nil), []*discordgo.ApplicationCommandInteractionDataOption{
-		newRoleOption("역할", selectedRoleID),
-	})
-
-	if deferredCalls != 1 {
-		t.Fatalf("expected 1 deferred response, got %d", deferredCalls)
-	}
-	if title != "❌ 오류" {
-		t.Fatalf("expected error title, got %q", title)
-	}
-	if !strings.Contains(description, "같은 역할") {
-		t.Fatalf("expected distinct-role validation message, got %q", description)
-	}
-}
-
 func TestHandleTTSBotRoleUsesInteractionGuildIDWithoutChannelLookup(t *testing.T) {
 	b := newTestBot()
 	session := newSessionWithUser("app-1")
-	selectedRoleID := "role-bot-new"
+	selectedUserID := "user-bot-new"
 	deferredCalls := 0
 	upsertCalls := 0
 	b.interactionRespondFn = func(_ *discordgo.Session, _ *discordgo.InteractionCreate, response *discordgo.InteractionResponse) error {
@@ -932,10 +922,10 @@ func TestHandleTTSBotRoleUsesInteractionGuildIDWithoutChannelLookup(t *testing.T
 		}
 		return nil, nil
 	}
-	b.upsertTTSBotRoleIDFn = func(guildID, roleID string) error {
+	b.upsertTTSExternalBotUserIDFn = func(guildID, userID string) error {
 		upsertCalls++
-		if guildID != "guild-1" || roleID != selectedRoleID {
-			t.Fatalf("unexpected field upsert args: %s/%s", guildID, roleID)
+		if guildID != "guild-1" || userID != selectedUserID {
+			t.Fatalf("unexpected field upsert args: %s/%s", guildID, userID)
 		}
 		return nil
 	}
@@ -945,11 +935,17 @@ func TestHandleTTSBotRoleUsesInteractionGuildIDWithoutChannelLookup(t *testing.T
 	}
 	b.followUpWithEmbedFn = func(_ *discordgo.Session, _ *discordgo.InteractionCreate, _ string, _ string, _ int) {}
 
-	i := newInteraction("풀봇", nil)
+	i := newInteractionWithResolved("풀봇", []*discordgo.ApplicationCommandInteractionDataOption{
+		newSubcommandOption("봇", newUserOption("외부봇", selectedUserID)),
+	}, map[string]*discordgo.User{
+		selectedUserID: {ID: selectedUserID, Username: "external-bot", Bot: true},
+	}, map[string]*discordgo.Member{
+		selectedUserID: {User: &discordgo.User{ID: selectedUserID}},
+	})
 	i.GuildID = "guild-1"
 	i.ChannelID = "missing-channel"
 	b.handleTTSBotRole(session, i, []*discordgo.ApplicationCommandInteractionDataOption{
-		newRoleOption("역할", selectedRoleID),
+		newUserOption("외부봇", selectedUserID),
 	})
 
 	if deferredCalls != 1 {
@@ -963,8 +959,8 @@ func TestHandleTTSBotRoleUsesInteractionGuildIDWithoutChannelLookup(t *testing.T
 func TestHandleTTSBotRoleUsesFieldScopedUpsert(t *testing.T) {
 	b := newTestBot()
 	session := newSessionWithUser("app-1")
-	selectedRoleID := "role-bot-new"
-	storedConfig := &models.TTSChannel{GuildID: "guild-1", BotRoleID: &selectedRoleID, Enabled: true}
+	selectedUserID := "user-bot-new"
+	storedConfig := &models.TTSChannel{GuildID: "guild-1", ExternalBotUserID: &selectedUserID, Enabled: true}
 	deferredCalls := 0
 	upsertCalls := 0
 	b.interactionRespondFn = func(_ *discordgo.Session, _ *discordgo.InteractionCreate, response *discordgo.InteractionResponse) error {
@@ -980,12 +976,12 @@ func TestHandleTTSBotRoleUsesFieldScopedUpsert(t *testing.T) {
 		}
 		return storedConfig, nil
 	}
-	b.upsertTTSBotRoleIDFn = func(guildID, roleID string) error {
+	b.upsertTTSExternalBotUserIDFn = func(guildID, userID string) error {
 		upsertCalls++
-		if guildID != "guild-1" || roleID != selectedRoleID {
-			t.Fatalf("unexpected field upsert args: %s/%s", guildID, roleID)
+		if guildID != "guild-1" || userID != selectedUserID {
+			t.Fatalf("unexpected field upsert args: %s/%s", guildID, userID)
 		}
-		storedConfig = &models.TTSChannel{GuildID: guildID, BotRoleID: &roleID, Enabled: true}
+		storedConfig = &models.TTSChannel{GuildID: guildID, ExternalBotUserID: &userID, Enabled: true}
 		return nil
 	}
 	b.replaceTTSChannelConfigFn = func(*models.TTSChannelConfig) error {
@@ -994,11 +990,17 @@ func TestHandleTTSBotRoleUsesFieldScopedUpsert(t *testing.T) {
 	}
 	b.followUpWithEmbedFn = func(_ *discordgo.Session, _ *discordgo.InteractionCreate, _ string, _ string, _ int) {}
 
-	i := newInteraction("풀봇", nil)
+	i := newInteractionWithResolved("풀봇", []*discordgo.ApplicationCommandInteractionDataOption{
+		newSubcommandOption("봇", newUserOption("외부봇", selectedUserID)),
+	}, map[string]*discordgo.User{
+		selectedUserID: {ID: selectedUserID, Username: "external-bot", Bot: true},
+	}, map[string]*discordgo.Member{
+		selectedUserID: {User: &discordgo.User{ID: selectedUserID}},
+	})
 	i.GuildID = "guild-1"
 	i.ChannelID = "missing-channel"
 	b.handleTTSBotRole(session, i, []*discordgo.ApplicationCommandInteractionDataOption{
-		newRoleOption("역할", selectedRoleID),
+		newUserOption("외부봇", selectedUserID),
 	})
 
 	if deferredCalls != 1 {
@@ -1009,7 +1011,7 @@ func TestHandleTTSBotRoleUsesFieldScopedUpsert(t *testing.T) {
 	}
 }
 
-func TestHandleTTSBotRoleRejectsInvalidRoleOption(t *testing.T) {
+func TestHandleTTSBotRoleRejectsInvalidUserOption(t *testing.T) {
 	b := newTestBot()
 	session := newSessionWithUser("app-1")
 	deferredCalls := 0
@@ -1024,7 +1026,7 @@ func TestHandleTTSBotRoleRejectsInvalidRoleOption(t *testing.T) {
 		}
 		return nil
 	}
-	b.upsertTTSBotRoleIDFn = func(guildID, roleID string) error {
+	b.upsertTTSExternalBotUserIDFn = func(guildID, userID string) error {
 		upsertCalls++
 		return nil
 	}
@@ -1036,14 +1038,20 @@ func TestHandleTTSBotRoleRejectsInvalidRoleOption(t *testing.T) {
 		description = gotDescription
 	}
 
-	i := newInteraction("풀봇", nil)
+	invalidOption := &discordgo.ApplicationCommandInteractionDataOption{Name: "외부봇", Type: discordgo.ApplicationCommandOptionUser, Value: 123}
+	i := newInteractionWithResolved("풀봇", []*discordgo.ApplicationCommandInteractionDataOption{
+		invalidOption,
+	}, map[string]*discordgo.User{
+		"user-1": {ID: "user-1", Username: "external-bot", Bot: true},
+	}, map[string]*discordgo.Member{
+		"user-1": {User: &discordgo.User{ID: "user-1"}},
+	})
 	i.GuildID = "guild-1"
 	i.ChannelID = "missing-channel"
-	invalidOption := &discordgo.ApplicationCommandInteractionDataOption{Name: "역할", Type: discordgo.ApplicationCommandOptionRole, Value: 123}
 
 	defer func() {
 		if recovered := recover(); recovered != nil {
-			t.Fatalf("handleTTSBotRole should not panic on invalid role option payload: %v", recovered)
+			t.Fatalf("handleTTSBotRole should not panic on invalid user option payload: %v", recovered)
 		}
 	}()
 
@@ -1053,16 +1061,130 @@ func TestHandleTTSBotRoleRejectsInvalidRoleOption(t *testing.T) {
 		t.Fatalf("expected 1 deferred response, got %d", deferredCalls)
 	}
 	if upsertCalls != 0 {
-		t.Fatalf("expected invalid role option to skip persistence, got %d calls", upsertCalls)
+		t.Fatalf("expected invalid user option to skip persistence, got %d calls", upsertCalls)
 	}
 	if reconcileCalls != 0 {
-		t.Fatalf("expected invalid role option to skip reconcile, got %d calls", reconcileCalls)
+		t.Fatalf("expected invalid user option to skip reconcile, got %d calls", reconcileCalls)
 	}
 	if title != "❌ 오류" {
-		t.Fatalf("expected error title for invalid role option, got %q", title)
+		t.Fatalf("expected error title for invalid user option, got %q", title)
 	}
-	if description != "역할을 찾을 수 없습니다." {
-		t.Fatalf("expected invalid role option message, got %q", description)
+	if description != "외부 봇을 찾을 수 없습니다." {
+		t.Fatalf("expected invalid user option message, got %q", description)
+	}
+}
+
+func TestHandleTTSBotRoleRejectsNonMemberUser(t *testing.T) {
+	b := newTestBot()
+	session := newSessionWithUser("app-1")
+	deferredCalls := 0
+	upsertCalls := 0
+	reconcileCalls := 0
+	title := ""
+	description := ""
+	b.interactionRespondFn = func(_ *discordgo.Session, _ *discordgo.InteractionCreate, response *discordgo.InteractionResponse) error {
+		deferredCalls++
+		if response.Type != discordgo.InteractionResponseDeferredChannelMessageWithSource {
+			t.Fatalf("expected deferred response, got %v", response.Type)
+		}
+		return nil
+	}
+	b.upsertTTSExternalBotUserIDFn = func(guildID, userID string) error {
+		upsertCalls++
+		return nil
+	}
+	b.scheduleGuildTTSAccessReconcileFn = func(string) {
+		reconcileCalls++
+	}
+	b.followUpWithEmbedFn = func(_ *discordgo.Session, _ *discordgo.InteractionCreate, gotTitle, gotDescription string, _ int) {
+		title = gotTitle
+		description = gotDescription
+	}
+
+	i := newInteractionWithResolved("풀봇", []*discordgo.ApplicationCommandInteractionDataOption{
+		newSubcommandOption("봇", newUserOption("외부봇", "user-bot-new")),
+	}, map[string]*discordgo.User{
+		"user-bot-new": {ID: "user-bot-new", Username: "external-bot", Bot: true},
+	}, map[string]*discordgo.Member{})
+	i.GuildID = "guild-1"
+	i.ChannelID = "missing-channel"
+
+	b.handleTTSBotRole(session, i, []*discordgo.ApplicationCommandInteractionDataOption{
+		newUserOption("외부봇", "user-bot-new"),
+	})
+
+	if deferredCalls != 1 {
+		t.Fatalf("expected 1 deferred response, got %d", deferredCalls)
+	}
+	if upsertCalls != 0 {
+		t.Fatalf("expected non-member user to skip persistence, got %d calls", upsertCalls)
+	}
+	if reconcileCalls != 0 {
+		t.Fatalf("expected non-member user to skip reconcile, got %d calls", reconcileCalls)
+	}
+	if title != "❌ 오류" {
+		t.Fatalf("expected error title for non-member user, got %q", title)
+	}
+	if description != "선택한 계정은 서버 멤버가 아닙니다." {
+		t.Fatalf("expected non-member rejection message, got %q", description)
+	}
+}
+
+func TestHandleTTSBotRoleRejectsNonBotUser(t *testing.T) {
+	b := newTestBot()
+	session := newSessionWithUser("app-1")
+	deferredCalls := 0
+	upsertCalls := 0
+	reconcileCalls := 0
+	title := ""
+	description := ""
+	b.interactionRespondFn = func(_ *discordgo.Session, _ *discordgo.InteractionCreate, response *discordgo.InteractionResponse) error {
+		deferredCalls++
+		if response.Type != discordgo.InteractionResponseDeferredChannelMessageWithSource {
+			t.Fatalf("expected deferred response, got %v", response.Type)
+		}
+		return nil
+	}
+	b.upsertTTSExternalBotUserIDFn = func(guildID, userID string) error {
+		upsertCalls++
+		return nil
+	}
+	b.scheduleGuildTTSAccessReconcileFn = func(string) {
+		reconcileCalls++
+	}
+	b.followUpWithEmbedFn = func(_ *discordgo.Session, _ *discordgo.InteractionCreate, gotTitle, gotDescription string, _ int) {
+		title = gotTitle
+		description = gotDescription
+	}
+
+	i := newInteractionWithResolved("풀봇", []*discordgo.ApplicationCommandInteractionDataOption{
+		newSubcommandOption("봇", newUserOption("외부봇", "user-human-new")),
+	}, map[string]*discordgo.User{
+		"user-human-new": {ID: "user-human-new", Username: "human", Bot: false},
+	}, map[string]*discordgo.Member{
+		"user-human-new": {User: &discordgo.User{ID: "user-human-new"}},
+	})
+	i.GuildID = "guild-1"
+	i.ChannelID = "missing-channel"
+
+	b.handleTTSBotRole(session, i, []*discordgo.ApplicationCommandInteractionDataOption{
+		newUserOption("외부봇", "user-human-new"),
+	})
+
+	if deferredCalls != 1 {
+		t.Fatalf("expected 1 deferred response, got %d", deferredCalls)
+	}
+	if upsertCalls != 0 {
+		t.Fatalf("expected non-bot user to skip persistence, got %d calls", upsertCalls)
+	}
+	if reconcileCalls != 0 {
+		t.Fatalf("expected non-bot user to skip reconcile, got %d calls", reconcileCalls)
+	}
+	if title != "❌ 오류" {
+		t.Fatalf("expected error title for non-bot user, got %q", title)
+	}
+	if description != "선택한 계정은 봇 계정이 아닙니다." {
+		t.Fatalf("expected non-bot rejection message, got %q", description)
 	}
 }
 
@@ -1126,7 +1248,7 @@ func TestHandleTTSChatRoleRejectsInvalidRoleOption(t *testing.T) {
 func TestHandleTTSBotRoleSchedulesReconcileEvenWhenReloadFails(t *testing.T) {
 	b := newTestBot()
 	session := newSessionWithUser("app-1")
-	selectedRoleID := "role-bot-new"
+	selectedUserID := "user-bot-new"
 	deferredCalls := 0
 	upsertCalls := 0
 	reconcileGuildID := ""
@@ -1139,10 +1261,10 @@ func TestHandleTTSBotRoleSchedulesReconcileEvenWhenReloadFails(t *testing.T) {
 		}
 		return nil
 	}
-	b.upsertTTSBotRoleIDFn = func(guildID, roleID string) error {
+	b.upsertTTSExternalBotUserIDFn = func(guildID, userID string) error {
 		upsertCalls++
-		if guildID != "guild-1" || roleID != selectedRoleID {
-			t.Fatalf("unexpected field upsert args: %s/%s", guildID, roleID)
+		if guildID != "guild-1" || userID != selectedUserID {
+			t.Fatalf("unexpected field upsert args: %s/%s", guildID, userID)
 		}
 		return nil
 	}
@@ -1157,11 +1279,17 @@ func TestHandleTTSBotRoleSchedulesReconcileEvenWhenReloadFails(t *testing.T) {
 		description = gotDescription
 	}
 
-	i := newInteraction("풀봇", nil)
+	i := newInteractionWithResolved("풀봇", []*discordgo.ApplicationCommandInteractionDataOption{
+		newSubcommandOption("봇", newUserOption("외부봇", selectedUserID)),
+	}, map[string]*discordgo.User{
+		selectedUserID: {ID: selectedUserID, Username: "external-bot", Bot: true},
+	}, map[string]*discordgo.Member{
+		selectedUserID: {User: &discordgo.User{ID: selectedUserID}},
+	})
 	i.GuildID = "guild-1"
 	i.ChannelID = "missing-channel"
 	b.handleTTSBotRole(session, i, []*discordgo.ApplicationCommandInteractionDataOption{
-		newRoleOption("역할", selectedRoleID),
+		newUserOption("외부봇", selectedUserID),
 	})
 
 	if deferredCalls != 1 {
@@ -1173,7 +1301,7 @@ func TestHandleTTSBotRoleSchedulesReconcileEvenWhenReloadFails(t *testing.T) {
 	if reconcileGuildID != "guild-1" {
 		t.Fatalf("expected reconcile for guild-1, got %q", reconcileGuildID)
 	}
-	if title != "🛡️ TTS 봇 역할 설정 완료" {
+	if title != "🛡️ TTS 외부 봇 설정 완료" {
 		t.Fatalf("expected success title after reload failure, got %q", title)
 	}
 	if !strings.Contains(description, "설정 저장은 완료되었습니다") {
@@ -1190,11 +1318,11 @@ func TestHandleTTSChatRoleTriggersReconcileAfterSave(t *testing.T) {
 	botRoleID := "role-bot"
 	chatRoleID := "role-chat-old"
 	storedConfig := &models.TTSChannel{
-		GuildID:    channel.GuildID,
-		ChannelID:  stringPtr("old-channel"),
-		BotRoleID:  &botRoleID,
-		ChatRoleID: &chatRoleID,
-		Enabled:    true,
+		GuildID:           channel.GuildID,
+		ChannelID:         stringPtr("old-channel"),
+		ExternalBotUserID: &botRoleID,
+		ChatRoleID:        &chatRoleID,
+		Enabled:           true,
 	}
 	selectedRoleID := "role-chat-new"
 	session := &discordgo.Session{State: discordgo.NewState()}
@@ -1236,7 +1364,7 @@ func TestHandleTTSChatRoleTriggersReconcileAfterSave(t *testing.T) {
 		if guildID != channel.GuildID || roleID != selectedRoleID {
 			t.Fatalf("unexpected field upsert args: %s/%s", guildID, roleID)
 		}
-		storedConfig = &models.TTSChannel{GuildID: guildID, ChannelID: stringPtr("old-channel"), BotRoleID: &botRoleID, ChatRoleID: &roleID, Enabled: true}
+		storedConfig = &models.TTSChannel{GuildID: guildID, ChannelID: stringPtr("old-channel"), ExternalBotUserID: &botRoleID, ChatRoleID: &roleID, Enabled: true}
 		return nil
 	}
 	b.replaceTTSChannelConfigFn = func(*models.TTSChannelConfig) error {
@@ -1275,8 +1403,8 @@ func TestHandleTTSChatRoleTriggersReconcileAfterSave(t *testing.T) {
 	if storedConfig.ChannelID == nil || *storedConfig.ChannelID != "old-channel" {
 		t.Fatalf("expected channel to be preserved, got %+v", storedConfig.ChannelID)
 	}
-	if storedConfig.BotRoleID == nil || *storedConfig.BotRoleID != botRoleID {
-		t.Fatalf("expected bot role to be preserved, got %+v", storedConfig.BotRoleID)
+	if storedConfig.ExternalBotUserID == nil || *storedConfig.ExternalBotUserID != botRoleID {
+		t.Fatalf("expected external bot user ID to be preserved, got %+v", storedConfig.ExternalBotUserID)
 	}
 	if reconcileGuildID != channel.GuildID {
 		t.Fatalf("expected reconcile for guild %s, got %q", channel.GuildID, reconcileGuildID)
@@ -1304,11 +1432,11 @@ func TestHandleTTSChatRoleTreatsWhitespaceChannelIDAsUnset(t *testing.T) {
 	botRoleID := "role-bot"
 	whitespaceChannelID := "  \t  "
 	storedConfig := &models.TTSChannel{
-		GuildID:    "guild-1",
-		ChannelID:  &whitespaceChannelID,
-		BotRoleID:  &botRoleID,
-		ChatRoleID: stringPtr("role-chat-old"),
-		Enabled:    true,
+		GuildID:           "guild-1",
+		ChannelID:         &whitespaceChannelID,
+		ExternalBotUserID: &botRoleID,
+		ChatRoleID:        stringPtr("role-chat-old"),
+		Enabled:           true,
 	}
 	session := &discordgo.Session{State: discordgo.NewState()}
 	session.State.User = &discordgo.User{ID: "bot-user", Username: "poolbot"}
@@ -1336,7 +1464,7 @@ func TestHandleTTSChatRoleTreatsWhitespaceChannelIDAsUnset(t *testing.T) {
 		if guildID != "guild-1" || roleID != selectedRoleID {
 			t.Fatalf("unexpected field upsert args: %s/%s", guildID, roleID)
 		}
-		storedConfig = &models.TTSChannel{GuildID: guildID, ChannelID: &whitespaceChannelID, BotRoleID: &botRoleID, ChatRoleID: &roleID, Enabled: true}
+		storedConfig = &models.TTSChannel{GuildID: guildID, ChannelID: &whitespaceChannelID, ExternalBotUserID: &botRoleID, ChatRoleID: &roleID, Enabled: true}
 		return nil
 	}
 	b.followUpWithEmbedFn = func(_ *discordgo.Session, _ *discordgo.InteractionCreate, _ string, gotDescription string, _ int) {
@@ -1359,59 +1487,6 @@ func TestHandleTTSChatRoleTreatsWhitespaceChannelIDAsUnset(t *testing.T) {
 	}
 	if !strings.Contains(description, "TTS 채널") {
 		t.Fatalf("expected missing channel details, got %q", description)
-	}
-}
-
-func TestHandleTTSChatRoleShowsDistinctRoleValidationError(t *testing.T) {
-	b := newTestBot()
-	selectedRoleID := "role-chat"
-	session := &discordgo.Session{State: discordgo.NewState()}
-	session.State.User = &discordgo.User{ID: "bot-user", Username: "poolbot"}
-	if err := session.State.GuildAdd(&discordgo.Guild{ID: "guild-1", Roles: []*discordgo.Role{{ID: "role-bot-high", Position: 10, Permissions: discordgo.PermissionManageRoles}, {ID: "role-requester-high", Position: 10, Permissions: discordgo.PermissionManageRoles}, {ID: selectedRoleID, Position: 9}}}); err != nil {
-		t.Fatalf("failed to seed guild role state: %v", err)
-	}
-	if err := session.State.MemberAdd(&discordgo.Member{GuildID: "guild-1", User: &discordgo.User{ID: "bot-user"}, Roles: []string{"role-bot-high"}}); err != nil {
-		t.Fatalf("failed to seed bot member state: %v", err)
-	}
-	deferredCalls := 0
-	var title, description string
-	b.interactionRespondFn = func(_ *discordgo.Session, _ *discordgo.InteractionCreate, response *discordgo.InteractionResponse) error {
-		deferredCalls++
-		if response.Type != discordgo.InteractionResponseDeferredChannelMessageWithSource {
-			t.Fatalf("expected deferred response, got %v", response.Type)
-		}
-		return nil
-	}
-	b.upsertTTSChatRoleIDFn = func(guildID, roleID string) error {
-		if guildID != "guild-1" || roleID != selectedRoleID {
-			t.Fatalf("unexpected field upsert args: %s/%s", guildID, roleID)
-		}
-		return database.ErrTTSAccessRoleIDsMustDiffer
-	}
-	b.scheduleGuildTTSAccessReconcileFn = func(string) {
-		t.Fatal("distinct-role validation failure should not trigger reconcile")
-	}
-	b.followUpWithEmbedFn = func(_ *discordgo.Session, _ *discordgo.InteractionCreate, gotTitle, gotDescription string, _ int) {
-		title = gotTitle
-		description = gotDescription
-	}
-
-	i := newInteraction("풀봇", nil)
-	i.GuildID = "guild-1"
-	i.Member.Permissions = discordgo.PermissionManageRoles
-	i.Member.Roles = []string{"role-requester-high"}
-	b.handleTTSChatRole(session, i, []*discordgo.ApplicationCommandInteractionDataOption{
-		newRoleOption("역할", selectedRoleID),
-	})
-
-	if deferredCalls != 1 {
-		t.Fatalf("expected 1 deferred response, got %d", deferredCalls)
-	}
-	if title != "❌ 오류" {
-		t.Fatalf("expected error title, got %q", title)
-	}
-	if !strings.Contains(description, "같은 역할") {
-		t.Fatalf("expected distinct-role validation message, got %q", description)
 	}
 }
 
@@ -1867,19 +1942,19 @@ func TestHandleTTSChatRoleTreatsMissingBotRolesAsEveryoneBaseline(t *testing.T) 
 		description = gotDescription
 	}
 	b.getChannelFn = func(string) (*discordgo.Channel, error) {
-		t.Fatal("missing bot roles should fail before channel lookup")
+		t.Fatal("missing external bot should fail before channel lookup")
 		return nil, nil
 	}
 	b.getTTSChannelConfigFn = func(string) (*models.TTSChannel, error) {
-		t.Fatal("missing bot roles should fail before config lookup")
+		t.Fatal("missing external bot should fail before config lookup")
 		return nil, nil
 	}
 	b.replaceTTSChannelConfigFn = func(*models.TTSChannelConfig) error {
-		t.Fatal("missing bot roles should not persist chat role")
+		t.Fatal("missing external bot should not persist chat role")
 		return nil
 	}
 	b.scheduleGuildTTSAccessReconcileFn = func(string) {
-		t.Fatal("missing bot roles should not trigger reconcile")
+		t.Fatal("missing external bot should not trigger reconcile")
 	}
 
 	b.handleTTSChatRole(session, newInteraction("풀봇", nil), []*discordgo.ApplicationCommandInteractionDataOption{
@@ -1938,7 +2013,7 @@ func TestHandlePoolBotCommandRejectsTTSChannelWithoutPermission(t *testing.T) {
 func TestHandlePoolBotCommandRejectsTTSBotRoleWithoutPermission(t *testing.T) {
 	b := newTestBot()
 	i := newInteraction("풀봇", []*discordgo.ApplicationCommandInteractionDataOption{
-		newSubcommandGroupOption("tts", newSubcommandOption("봇역할", newRoleOption("역할", "role-1"))),
+		newSubcommandGroupOption("tts", newSubcommandOption("봇", newUserOption("외부봇", "user-1"))),
 	})
 
 	var gotTitle, gotDescription string
@@ -1948,15 +2023,15 @@ func TestHandlePoolBotCommandRejectsTTSBotRoleWithoutPermission(t *testing.T) {
 		return nil
 	}
 	b.getChannelFn = func(string) (*discordgo.Channel, error) {
-		t.Fatal("permission denial should happen before TTS bot-role channel lookup")
+		t.Fatal("permission denial should happen before TTS external-bot channel lookup")
 		return nil, nil
 	}
 	b.getTTSChannelConfigFn = func(string) (*models.TTSChannel, error) {
-		t.Fatal("permission denial should happen before TTS bot-role config lookup")
+		t.Fatal("permission denial should happen before TTS external-bot config lookup")
 		return nil, nil
 	}
 	b.replaceTTSChannelConfigFn = func(*models.TTSChannelConfig) error {
-		t.Fatal("permission denial should happen before TTS bot-role save")
+		t.Fatal("permission denial should happen before TTS external-bot save")
 		return nil
 	}
 
@@ -2092,10 +2167,13 @@ func TestRegisterCommandsIncludesTTSRoleSubcommands(t *testing.T) {
 		subcommands[option.Name] = option
 	}
 
-	for _, name := range []string{"채널", "목소리", "봇역할", "채팅역할"} {
+	for _, name := range []string{"채널", "목소리", "봇", "채팅역할"} {
 		if _, ok := subcommands[name]; !ok {
 			t.Fatalf("expected tts subcommand %q to exist", name)
 		}
+	}
+	if _, ok := subcommands["봇역할"]; ok {
+		t.Fatal("did not expect legacy 봇역할 subcommand to remain registered")
 	}
 
 	channelCommand := subcommands["채널"]
@@ -2114,19 +2192,25 @@ func TestRegisterCommandsIncludesTTSRoleSubcommands(t *testing.T) {
 		t.Fatalf("expected 목소리 option to remain a string option, got %v", voiceCommand.Options[0].Type)
 	}
 
-	for _, name := range []string{"봇역할", "채팅역할"} {
+	for _, name := range []string{"봇", "채팅역할"} {
 		command := subcommands[name]
 		if command.Type != discordgo.ApplicationCommandOptionSubCommand {
 			t.Fatalf("expected %s to be a subcommand, got %v", name, command.Type)
 		}
 		if len(command.Options) != 1 {
-			t.Fatalf("expected %s to have one role option, got %d", name, len(command.Options))
+			t.Fatalf("expected %s to have one option, got %d", name, len(command.Options))
 		}
 		roleOption := command.Options[0]
-		if roleOption.Type != discordgo.ApplicationCommandOptionRole {
+		if name == "봇" && roleOption.Type != discordgo.ApplicationCommandOptionUser {
+			t.Fatalf("expected %s option to use user type, got %v", name, roleOption.Type)
+		}
+		if name == "채팅역할" && roleOption.Type != discordgo.ApplicationCommandOptionRole {
 			t.Fatalf("expected %s option to use role type, got %v", name, roleOption.Type)
 		}
-		if roleOption.Name != "역할" || !roleOption.Required {
+		if name == "봇" && (roleOption.Name != "외부봇" || !roleOption.Required) {
+			t.Fatalf("unexpected %s user option shape: %+v", name, roleOption)
+		}
+		if name == "채팅역할" && (roleOption.Name != "역할" || !roleOption.Required) {
 			t.Fatalf("unexpected %s role option shape: %+v", name, roleOption)
 		}
 	}
