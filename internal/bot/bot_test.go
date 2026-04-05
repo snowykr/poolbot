@@ -2326,6 +2326,34 @@ func TestCachedGuildMemberRejectsSparseVoiceStateMemberWhenSessionUnavailable(t 
 	}
 }
 
+func TestCachedGuildMemberDoesNotMutateVoiceStateMember(t *testing.T) {
+	b := newTestBot()
+	voiceStateMember := &discordgo.Member{User: &discordgo.User{ID: "user-1"}, Roles: []string{"role-1"}}
+	voiceState := &discordgo.VoiceState{
+		GuildID:   "guild-1",
+		UserID:    "user-1",
+		ChannelID: "voice-1",
+		Member:    voiceStateMember,
+	}
+
+	member, err := b.cachedGuildMember("guild-1", voiceState)
+	if err != nil {
+		t.Fatalf("cachedGuildMember returned error: %v", err)
+	}
+	if member == nil {
+		t.Fatal("expected member copy for sparse voice-state member with roles")
+	}
+	if member == voiceStateMember {
+		t.Fatal("expected cachedGuildMember to avoid returning the cached voice-state member directly")
+	}
+	if member.GuildID != "guild-1" {
+		t.Fatalf("expected returned member guild ID guild-1, got %q", member.GuildID)
+	}
+	if voiceStateMember.GuildID != "" {
+		t.Fatalf("expected cached voice-state member to remain unmodified, got guild ID %q", voiceStateMember.GuildID)
+	}
+}
+
 func TestCanAssignRoleFallsBackWithoutCachedGuildState(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {

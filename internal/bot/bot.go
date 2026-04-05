@@ -1434,15 +1434,13 @@ func (b *Bot) cachedGuildMember(guildID string, voiceState *discordgo.VoiceState
 			return member, nil
 		}
 	}
-	if voiceState.Member != nil && voiceState.Member.GuildID == "" {
-		voiceState.Member.GuildID = guildID
-	}
-	if voiceState.Member != nil && len(voiceState.Member.Roles) > 0 {
-		return voiceState.Member, nil
+	fallbackMember := cloneVoiceStateMember(voiceState.Member, guildID)
+	if fallbackMember != nil && len(fallbackMember.Roles) > 0 {
+		return fallbackMember, nil
 	}
 	if session == nil {
-		if voiceState.Member != nil && len(voiceState.Member.Roles) > 0 {
-			return voiceState.Member, nil
+		if fallbackMember != nil && len(fallbackMember.Roles) > 0 {
+			return fallbackMember, nil
 		}
 		return nil, fmt.Errorf("discord session is unavailable for guild %s TTS reconciliation", guildID)
 	}
@@ -1451,19 +1449,19 @@ func (b *Bot) cachedGuildMember(guildID string, voiceState *discordgo.VoiceState
 	if err != nil {
 		var restErr *discordgo.RESTError
 		if stdErrors.As(err, &restErr) && restErr != nil && restErr.Message != nil && restErr.Message.Code == discordgo.ErrCodeUnknownMember {
-			if voiceState.Member != nil && len(voiceState.Member.Roles) > 0 {
-				return voiceState.Member, nil
+			if fallbackMember != nil && len(fallbackMember.Roles) > 0 {
+				return fallbackMember, nil
 			}
 			return nil, nil
 		}
-		if voiceState.Member != nil && len(voiceState.Member.Roles) > 0 {
-			return voiceState.Member, nil
+		if fallbackMember != nil && len(fallbackMember.Roles) > 0 {
+			return fallbackMember, nil
 		}
 		return nil, fmt.Errorf("failed to fetch member %s for guild %s during TTS reconciliation: %w", userID, guildID, err)
 	}
 	if member == nil {
-		if voiceState.Member != nil && len(voiceState.Member.Roles) > 0 {
-			return voiceState.Member, nil
+		if fallbackMember != nil && len(fallbackMember.Roles) > 0 {
+			return fallbackMember, nil
 		}
 		return nil, nil
 	}
@@ -1475,6 +1473,19 @@ func (b *Bot) cachedGuildMember(guildID string, voiceState *discordgo.VoiceState
 	}
 
 	return member, nil
+}
+
+func cloneVoiceStateMember(member *discordgo.Member, guildID string) *discordgo.Member {
+	if member == nil {
+		return nil
+	}
+
+	clonedMember := *member
+	if clonedMember.GuildID == "" {
+		clonedMember.GuildID = guildID
+	}
+
+	return &clonedMember
 }
 
 func memberHasRole(member *discordgo.Member, roleID string) bool {
