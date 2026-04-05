@@ -33,7 +33,7 @@
 | 3 | Config lifecycle | missing required env | `Load` rejects missing `DISCORD_TOKEN` |
 | 3 | Config lifecycle | default values | `Load` applies DB/log/timezone defaults |
 | 3 | Config lifecycle | `.env` in working directory | `Load` reads required values from local `.env` |
-| 3B | TTS role gating | `/풀봇 tts 봇역할` command save and validation | saves bot role id; does not require manageable role (persistence-only); schedules startup reconcile |
+| 3B | TTS role gating | `/풀봇 tts 봇` command save and validation | saves external bot user id; requires the selected account to be a server member and a bot account; schedules startup reconcile |
 | 3B | TTS role gating | `/풀봇 tts 채팅역할` command save and hierarchy check | rejects roles the bot cannot manage; requires bot to sit higher in role hierarchy and have Manage Roles permission |
 | 3B | TTS role gating | partial config saved but incomplete | config persists when channel/bot/chat role(s) missing; remains inactive until all three are configured |
 | 3B | TTS role gating | startup reconcile restores access | on startup the bot runs per-guild reconcile to grant roles to eligible voice occupants and remove tracked grants for inactive configs |
