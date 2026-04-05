@@ -1428,15 +1428,22 @@ func (b *Bot) cachedGuildMember(guildID string, voiceState *discordgo.VoiceState
 	}
 
 	session := b.resolveDiscordSession(nil)
+	var cachedMember *discordgo.Member
 	if session != nil && session.State != nil {
 		member, err := session.State.Member(guildID, userID)
 		if err == nil && member != nil {
-			return member, nil
+			if len(member.Roles) > 0 {
+				return member, nil
+			}
+			cachedMember = member
 		}
 	}
 	fallbackMember := cloneVoiceStateMember(voiceState.Member, guildID)
 	if fallbackMember != nil && len(fallbackMember.Roles) > 0 {
 		return fallbackMember, nil
+	}
+	if cachedMember != nil && b.getGuildMemberFn == nil && (session == nil || session.Client == nil || session.Ratelimiter == nil) {
+		return cachedMember, nil
 	}
 	if session == nil {
 		if fallbackMember != nil && len(fallbackMember.Roles) > 0 {

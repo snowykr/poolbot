@@ -2206,6 +2206,80 @@ func TestReconcileTTSAccessUsesRESTFallbackWhenCacheMissing(t *testing.T) {
 	}
 }
 
+func TestReconcileTTSAccessUsesRESTFallbackWhenCachedMemberHasNoRoles(t *testing.T) {
+	b := newTestBot()
+	b.session = newTTSReconcileSession(t, "guild-1",
+		[]*discordgo.Member{
+			{GuildID: "guild-1", User: &discordgo.User{ID: "bot-holder"}},
+			{GuildID: "guild-1", User: &discordgo.User{ID: "listener"}},
+		},
+		[]*discordgo.VoiceState{
+			{GuildID: "guild-1", UserID: "bot-holder", ChannelID: "voice-1"},
+			{GuildID: "guild-1", UserID: "listener", ChannelID: "voice-1"},
+		},
+	)
+
+	fetchedMembers := make(map[string]int)
+	b.getGuildMemberFn = func(guildID, userID string) (*discordgo.Member, error) {
+		if guildID != "guild-1" {
+			t.Fatalf("unexpected REST member lookup guild: %s", guildID)
+		}
+		fetchedMembers[userID]++
+		switch userID {
+		case "bot-holder":
+			return &discordgo.Member{GuildID: guildID, User: &discordgo.User{ID: userID}, Roles: []string{"role-bot"}}, nil
+		case "listener":
+			return &discordgo.Member{GuildID: guildID, User: &discordgo.User{ID: userID}, Roles: nil}, nil
+		default:
+			t.Fatalf("unexpected REST member lookup user: %s", userID)
+			return nil, nil
+		}
+	}
+
+	channelID := "tts-channel"
+	botRoleID := "role-bot"
+	chatRoleID := "role-chat"
+	b.getTTSChannelConfigFn = func(guildID string) (*models.TTSChannel, error) {
+		return &models.TTSChannel{GuildID: guildID, ChannelID: &channelID, BotRoleID: &botRoleID, ChatRoleID: &chatRoleID, Enabled: true}, nil
+	}
+	b.listTTSRoleGrantsFn = func(string) ([]*models.TTSRoleGrant, error) {
+		return nil, nil
+	}
+
+	addedRoles := make(map[string]string)
+	b.addMemberRoleFn = func(guildID, userID, roleID string) error {
+		addedRoles[userID] = roleID
+		return nil
+	}
+	trackedUpserts := make(map[string]string)
+	b.upsertTTSRoleGrantFn = func(grant *models.TTSRoleGrant) error {
+		trackedUpserts[grant.UserID] = grant.RoleID
+		return nil
+	}
+	b.removeMemberRoleFn = func(guildID, userID, roleID string) error {
+		t.Fatalf("sparse cached-member reconcile should not remove roles: %s/%s/%s", guildID, userID, roleID)
+		return nil
+	}
+	b.deleteTTSRoleGrantFn = func(guildID, userID, roleID string) error {
+		t.Fatalf("sparse cached-member reconcile should not delete grants: %s/%s/%s", guildID, userID, roleID)
+		return nil
+	}
+
+	if err := b.reconcileGuildTTSAccess("guild-1"); err != nil {
+		t.Fatalf("reconcileGuildTTSAccess returned error: %v", err)
+	}
+
+	if fetchedMembers["bot-holder"] != 1 || fetchedMembers["listener"] != 1 {
+		t.Fatalf("expected one REST member lookup per sparse cached occupant, got %v", fetchedMembers)
+	}
+	if len(addedRoles) != 2 || addedRoles["bot-holder"] != chatRoleID || addedRoles["listener"] != chatRoleID {
+		t.Fatalf("expected sparse cached-member reconcile to grant chat role after REST fallback, got %v", addedRoles)
+	}
+	if len(trackedUpserts) != 2 || trackedUpserts["bot-holder"] != chatRoleID || trackedUpserts["listener"] != chatRoleID {
+		t.Fatalf("expected sparse cached-member reconcile to track granted roles after REST fallback, got %v", trackedUpserts)
+	}
+}
+
 func TestReconcileTTSAccessDoesNotRemoveTrackedGrantsWhenMemberResolutionIsIncomplete(t *testing.T) {
 	b := newTestBot()
 	b.session = newTTSReconcileSession(t, "guild-1", nil,
@@ -2323,6 +2397,32 @@ func TestCachedGuildMemberRejectsSparseVoiceStateMemberWhenSessionUnavailable(t 
 	}
 	if member != nil {
 		t.Fatalf("expected no member when sparse voice-state member lacks roles, got %+v", member)
+	}
+}
+
+func TestCachedGuildMemberPreservesSparseCachedMemberWhenNoRESTFallbackAvailable(t *testing.T) {
+	b := newTestBot()
+	b.session = newTTSReconcileSession(t, "guild-1",
+		[]*discordgo.Member{{GuildID: "guild-1", User: &discordgo.User{ID: "user-1"}}},
+		nil,
+	)
+
+	member, err := b.cachedGuildMember("guild-1", &discordgo.VoiceState{
+		GuildID:   "guild-1",
+		UserID:    "user-1",
+		ChannelID: "voice-1",
+	})
+	if err != nil {
+		t.Fatalf("cachedGuildMember returned error: %v", err)
+	}
+	if member == nil {
+		t.Fatal("expected sparse cached member when no REST fallback is available")
+	}
+	if member.User == nil || member.User.ID != "user-1" {
+		t.Fatalf("expected sparse cached member for user-1, got %+v", member)
+	}
+	if len(member.Roles) != 0 {
+		t.Fatalf("expected preserved sparse cached member to remain role-less, got %+v", member)
 	}
 }
 
