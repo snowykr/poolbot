@@ -234,7 +234,7 @@ func (b *Bot) handlePoolBotCommand(s *discordgo.Session, i *discordgo.Interactio
 					0xED4245, true)
 				return
 			}
-			b.handleTTSBotRole(s, i, options[0].Options[0].Options)
+			b.handleTTSExternalBotUser(s, i, options[0].Options[0].Options)
 
 		case "채팅역할":
 			if !b.checkTTSConfigPermissions(i) {
@@ -1155,7 +1155,7 @@ func (b *Bot) handleTTSChannel(s *discordgo.Session, i *discordgo.InteractionCre
 	b.followUpWithEmbed(s, i, "🔊 TTS 채널 설정 완료", description, 0x57F287)
 }
 
-func (b *Bot) handleTTSBotRole(s *discordgo.Session, i *discordgo.InteractionCreate, options []*discordgo.ApplicationCommandInteractionDataOption) {
+func (b *Bot) handleTTSExternalBotUser(s *discordgo.Session, i *discordgo.InteractionCreate, options []*discordgo.ApplicationCommandInteractionDataOption) {
 	if err := b.respondInteractionDeferred(s, i); err != nil {
 		b.respondWithEmbed(s, i, "❌ 오류", "명령어 처리 중 오류가 발생했습니다.", 0xED4245, true)
 		return
