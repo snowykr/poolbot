@@ -644,7 +644,7 @@ func TestMigrateMovesLegacyBotRoleIDToExternalBotUserID(t *testing.T) {
 	if _, err := legacyDB.Exec(`
 		INSERT INTO tts_channels (guild_id, channel_id, bot_role_id, chat_role_id, enabled)
 		VALUES ($1, $2, $3, $4, $5)
-	`, "guild-1", "tts-text", "shared-role", "shared-role", true); err != nil {
+	`, "guild-1", "tts-text", "legacy-bot-user", "shared-role", true); err != nil {
 		t.Fatalf("failed to insert pre-010 legacy TTS row: %v", err)
 	}
 
@@ -669,7 +669,7 @@ func TestMigrateMovesLegacyBotRoleIDToExternalBotUserID(t *testing.T) {
 	`, "guild-1").Scan(&externalBotUserID, &chatRoleID); err != nil {
 		t.Fatalf("failed to read migrated external-bot row: %v", err)
 	}
-	if !externalBotUserID.Valid || externalBotUserID.String != "shared-role" {
+	if !externalBotUserID.Valid || externalBotUserID.String != "legacy-bot-user" {
 		t.Fatalf("expected migration to preserve legacy bot_role_id as external_tts_bot_user_id, got valid=%t value=%q", externalBotUserID.Valid, externalBotUserID.String)
 	}
 	if !chatRoleID.Valid || chatRoleID.String != "shared-role" {
@@ -693,6 +693,98 @@ func TestMigrateMovesLegacyBotRoleIDToExternalBotUserID(t *testing.T) {
 	}
 
 	assertMigrationApplied(t, db.DB(), 10)
+	assertMigrationApplied(t, db.DB(), 11)
+}
+
+func TestMigrateEnforcesDistinctExternalBotUserAndChatRoleIDs(t *testing.T) {
+	tc := newPostgresTestContainer(t)
+	db, err := New(tc.dsn)
+	if err != nil {
+		t.Fatalf("failed to open database wrapper: %v", err)
+	}
+	defer func() {
+		_ = db.Close()
+	}()
+
+	if err := db.Migrate(); err != nil {
+		t.Fatalf("Migrate returned error: %v", err)
+	}
+
+	if _, err := db.DB().Exec(`
+		INSERT INTO tts_channels (guild_id, external_tts_bot_user_id, chat_role_id, enabled)
+		VALUES ($1, $2, $3, TRUE)
+	`, "guild-1", " \tshared-id\n", "shared-id"); err == nil {
+		t.Fatal("expected migrate to enforce distinct normalized external bot user and chat role IDs")
+	}
+}
+
+func TestMigrateClearsConflictingLegacyBotRoleIDBeforeDistinctConstraint(t *testing.T) {
+	tc := newPostgresTestContainer(t)
+	legacyDB := tc.open(t)
+	defer func() {
+		_ = legacyDB.Close()
+	}()
+
+	applyEmbeddedMigration(t, legacyDB, "migrations/001_initial_schema.sql")
+	applyEmbeddedMigration(t, legacyDB, "migrations/002_add_tts_tables.sql")
+	applyEmbeddedMigration(t, legacyDB, "migrations/003_cleanup_mode_canonicalization.sql")
+	applyEmbeddedMigration(t, legacyDB, "migrations/004_add_channel_config_generation.sql")
+	applyEmbeddedMigration(t, legacyDB, "migrations/005_create_message_expiries.sql")
+	applyEmbeddedMigration(t, legacyDB, "migrations/006_add_message_expiries_pending_due_index.sql")
+	applyEmbeddedMigration(t, legacyDB, "migrations/007_add_message_expiries_deleting_state.sql")
+	applyEmbeddedMigration(t, legacyDB, "migrations/008_add_tts_access_config_and_role_grants.sql")
+	applyEmbeddedMigration(t, legacyDB, "migrations/009_add_tts_role_grant_state.sql")
+	if _, err := legacyDB.Exec(`ALTER TABLE tts_channels ADD COLUMN bot_role_id TEXT`); err != nil {
+		t.Fatalf("failed to restore legacy bot_role_id column for conflict fixture: %v", err)
+	}
+	createSchemaMigrationsTable(t, legacyDB)
+	markMigrationAppliedForTest(t, legacyDB, 1)
+	markMigrationAppliedForTest(t, legacyDB, 2)
+	markMigrationAppliedForTest(t, legacyDB, 3)
+	markMigrationAppliedForTest(t, legacyDB, 4)
+	markMigrationAppliedForTest(t, legacyDB, 5)
+	markMigrationAppliedForTest(t, legacyDB, 6)
+	markMigrationAppliedForTest(t, legacyDB, 7)
+	markMigrationAppliedForTest(t, legacyDB, 8)
+	markMigrationAppliedForTest(t, legacyDB, 9)
+
+	if _, err := legacyDB.Exec(`
+		INSERT INTO tts_channels (guild_id, channel_id, bot_role_id, chat_role_id, enabled)
+		VALUES ($1, $2, $3, $4, $5)
+	`, "guild-1", "tts-text", "shared-role", "shared-role", true); err != nil {
+		t.Fatalf("failed to insert conflicting pre-010 legacy TTS row: %v", err)
+	}
+
+	db, err := New(tc.dsn)
+	if err != nil {
+		t.Fatalf("failed to open database wrapper: %v", err)
+	}
+	defer func() {
+		_ = db.Close()
+	}()
+
+	if err := db.Migrate(); err != nil {
+		t.Fatalf("Migrate returned error: %v", err)
+	}
+
+	var externalBotUserID sql.NullString
+	var chatRoleID sql.NullString
+	if err := db.DB().QueryRow(`
+		SELECT external_tts_bot_user_id, chat_role_id
+		FROM tts_channels
+		WHERE guild_id = $1
+	`, "guild-1").Scan(&externalBotUserID, &chatRoleID); err != nil {
+		t.Fatalf("failed to read migrated conflicting external-bot row: %v", err)
+	}
+	if externalBotUserID.Valid {
+		t.Fatalf("expected conflicting migrated external_tts_bot_user_id to be cleared, got %q", externalBotUserID.String)
+	}
+	if !chatRoleID.Valid || chatRoleID.String != "shared-role" {
+		t.Fatalf("expected conflicting migrated chat_role_id to be preserved, got valid=%t value=%q", chatRoleID.Valid, chatRoleID.String)
+	}
+
+	assertMigrationApplied(t, db.DB(), 10)
+	assertMigrationApplied(t, db.DB(), 11)
 }
 
 func assertIndexDefinitionContains(t *testing.T, indexDefs map[string]string, indexName string, want string) {

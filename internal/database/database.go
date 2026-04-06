@@ -67,7 +67,8 @@ func (d *Database) Migrate() error {
 		{7, "migrations/007_add_message_expiries_deleting_state.sql"},
 		{8, "migrations/008_add_tts_access_config_and_role_grants.sql"},
 		{9, "migrations/009_add_tts_role_grant_state.sql"},
-		{10, "migrations/010_add_tts_distinct_role_check.sql"},
+		{10, "migrations/010_move_legacy_bot_role_to_external_tts_bot_user_id.sql"},
+		{11, "migrations/011_add_tts_external_bot_user_chat_role_distinct_check.sql"},
 	}
 
 	appliedCount := 0
