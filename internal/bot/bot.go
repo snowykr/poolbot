@@ -1036,18 +1036,14 @@ func (b *Bot) reconcileGuildTTSAccessWithContext(ctx context.Context, guildID st
 	active, externalBotUserID, chatRoleID := activeTTSAccessConfigIDs(config)
 	desiredMembers := make(map[string]*discordgo.Member)
 	unresolvedDesiredUsers := make(map[string]struct{})
-	memberResolutionIncomplete := false
 	if active {
-		desiredMembers, unresolvedDesiredUsers, memberResolutionIncomplete, err = b.computeDesiredTTSAccessMembers(ctx, guildID, externalBotUserID)
+		desiredMembers, unresolvedDesiredUsers, _, err = b.computeDesiredTTSAccessMembers(ctx, guildID, externalBotUserID)
 		if err != nil {
 			if b.shouldTreatMissingTTSAccessGuildAsInactive(guildID, err) {
 				active = false
 			} else {
 				return err
 			}
-		}
-		if memberResolutionIncomplete {
-			allowTrackedGrantCleanup = false
 		}
 	}
 
@@ -1180,6 +1176,9 @@ func (b *Bot) reconcileGuildTTSAccessWithContext(ctx context.Context, guildID st
 		}
 
 		if trackedTTSRoleGrantMatchesCurrentDesiredUsers(grantUserID, grantRoleID, chatRoleID, desiredUsers) {
+			continue
+		}
+		if _, unresolved := unresolvedDesiredUsers[grantUserID]; unresolved {
 			continue
 		}
 
@@ -1507,6 +1506,13 @@ func (b *Bot) computeDesiredTTSAccessMembers(ctx context.Context, guildID, exter
 		}
 		if member == nil {
 			memberResolutionIncomplete = true
+			allHumanUnresolvedOccupants[userID] = struct{}{}
+			unresolvedOccupants := channelHumanUnresolvedOccupants[channelID]
+			if unresolvedOccupants == nil {
+				unresolvedOccupants = make(map[string]struct{})
+				channelHumanUnresolvedOccupants[channelID] = unresolvedOccupants
+			}
+			unresolvedOccupants[userID] = struct{}{}
 			continue
 		}
 		rolelessCachedMember := !unresolved && len(member.Roles) == 0
@@ -1519,6 +1525,13 @@ func (b *Bot) computeDesiredTTSAccessMembers(ctx context.Context, guildID, exter
 		}
 		if member.User == nil || strings.TrimSpace(member.User.ID) == "" {
 			memberResolutionIncomplete = true
+			allHumanUnresolvedOccupants[userID] = struct{}{}
+			unresolvedOccupants := channelHumanUnresolvedOccupants[channelID]
+			if unresolvedOccupants == nil {
+				unresolvedOccupants = make(map[string]struct{})
+				channelHumanUnresolvedOccupants[channelID] = unresolvedOccupants
+			}
+			unresolvedOccupants[userID] = struct{}{}
 			continue
 		}
 		if member.User.Bot {
@@ -1551,7 +1564,7 @@ func (b *Bot) computeDesiredTTSAccessMembers(ctx context.Context, guildID, exter
 	if botChannelID == "" {
 		for userID := range rolelessHumanOccupants {
 			delete(allHumanOccupants, userID)
-			delete(allHumanUnresolvedOccupants, userID)
+			allHumanUnresolvedOccupants[userID] = struct{}{}
 		}
 		return allHumanOccupants, allHumanUnresolvedOccupants, memberResolutionIncomplete, nil
 	}

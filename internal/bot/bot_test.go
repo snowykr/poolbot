@@ -676,7 +676,7 @@ func TestReconcileTTSAccessSkipsManualUntrackedRoleHolders(t *testing.T) {
 	}
 }
 
-func TestReconcileTTSAccessBotChannelDefersCleanupWithHydratedZeroRoleListener(t *testing.T) {
+func TestReconcileTTSAccessBotChannelCleansUpUnrelatedTrackedGrantWithHydratedZeroRoleListener(t *testing.T) {
 	b := newTestBot()
 	b.session = newTTSReconcileSession(t, "guild-1",
 		[]*discordgo.Member{
@@ -729,11 +729,11 @@ func TestReconcileTTSAccessBotChannelDefersCleanupWithHydratedZeroRoleListener(t
 	if len(upserts) != 1 || upserts["listener"] != chatRoleID {
 		t.Fatalf("expected hydrated zero-role listener to still be tracked, got %v", upserts)
 	}
-	if len(removed) != 0 {
-		t.Fatalf("expected hydrated zero-role listener to suppress tracked-grant cleanup for this pass, got removals %v", removed)
+	if len(removed) != 1 || removed["stale-user"] != chatRoleID {
+		t.Fatalf("expected hydrated zero-role listener to preserve its own flow while cleaning unrelated stale grant, got removals %v", removed)
 	}
-	if len(deleted) != 0 {
-		t.Fatalf("expected hydrated zero-role listener to suppress tracked-grant deletes for this pass, got %v", deleted)
+	if len(deleted) != 1 || deleted["stale-user"] != chatRoleID {
+		t.Fatalf("expected hydrated zero-role listener to preserve its own flow while deleting unrelated stale grant, got %v", deleted)
 	}
 }
 
@@ -3409,6 +3409,41 @@ func TestReconcileTTSAccessDoesNotRemoveTrackedGrantsWhenMemberResolutionIsIncom
 	if restCalls != 0 {
 		t.Fatalf("expected incomplete member resolution to avoid REST fallback, got %d", restCalls)
 	}
+}
+
+func TestReconcileTTSAccessCleansUpTrackedGrantsWhenRolelessMemberIsOtherwiseResolved(t *testing.T) {
+	b := newTestBot()
+	chatRoleID := "role-chat"
+	externalBotUserID := "bot-holder"
+	channelID := "tts-channel"
+	b.getTTSChannelConfigFn = func(guildID string) (*models.TTSChannel, error) {
+		if guildID != "guild-1" {
+			t.Fatalf("unexpected TTS config lookup guild %s", guildID)
+		}
+		return &models.TTSChannel{GuildID: guildID, ChannelID: &channelID, ExternalBotUserID: &externalBotUserID, ChatRoleID: &chatRoleID, Enabled: true}, nil
+	}
+
+	ttsState := newLiveTTSAccessState(t, "guild-1", externalBotUserID, chatRoleID,
+		[]*discordgo.Member{
+			{User: &discordgo.User{ID: externalBotUserID, Bot: true}, Roles: []string{"role-bot"}},
+			{User: &discordgo.User{ID: "roleless-listener"}, Roles: nil},
+			{User: &discordgo.User{ID: "stale-user"}, Roles: []string{chatRoleID}},
+		},
+		[]*discordgo.VoiceState{
+			{GuildID: "guild-1", UserID: externalBotUserID, ChannelID: "voice-1"},
+			{GuildID: "guild-1", UserID: "roleless-listener", ChannelID: "voice-1"},
+		},
+		[]*models.TTSRoleGrant{{GuildID: "guild-1", UserID: "stale-user", RoleID: chatRoleID, State: models.TTSRoleGrantStateTracked}},
+	)
+	b.session = ttsState.session
+	ttsState.bind(t, b)
+
+	if err := b.reconcileGuildTTSAccess("guild-1"); err != nil {
+		t.Fatalf("reconcileGuildTTSAccess returned error: %v", err)
+	}
+
+	ttsState.assertTrackedUsers(t, "roleless-listener")
+	ttsState.assertUsersWithChatRole(t, chatRoleID, "roleless-listener")
 }
 
 func TestReconcileTTSAccessDoesNotTrustSparseVoiceStateMemberWithoutRESTFallback(t *testing.T) {
