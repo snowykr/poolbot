@@ -177,7 +177,7 @@ func (d *Database) ReplaceChannelConfig(config *models.ChannelConfig, now time.T
 }
 
 // ReplaceTimerConfigAndRequeueMessageExpiries atomically persists a timer config update and requeues active expiry rows.
-func (d *Database) ReplaceTimerConfigAndRequeueMessageExpiries(config *models.ChannelConfig, now time.Time) error {
+func (d *Database) ReplaceTimerConfigAndRequeueMessageExpiries(config *models.ChannelConfig) error {
 	if config == nil {
 		return fmt.Errorf("channel config is nil")
 	}

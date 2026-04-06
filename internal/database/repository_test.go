@@ -824,7 +824,7 @@ func TestReplaceTimerConfigAndRequeueMessageExpiriesRollsBackOnRequeueFailure(t 
 		Enabled:   true,
 		Option:    "timer",
 		Interval:  300,
-	}, time.Date(2026, time.March, 11, 18, 30, 0, 0, time.UTC))
+	})
 	if err == nil {
 		t.Fatal("expected atomic timer config requeue to fail when message_expiries is unavailable")
 	}
@@ -904,7 +904,7 @@ func TestReplaceTimerConfigAndRequeueMessageExpiriesUpdatesConfigAndRequeuesRows
 		Option:    "timer",
 		Interval:  300,
 	}
-	if err := db.ReplaceTimerConfigAndRequeueMessageExpiries(config, time.Date(2026, time.March, 11, 18, 30, 0, 0, time.UTC)); err != nil {
+	if err := db.ReplaceTimerConfigAndRequeueMessageExpiries(config); err != nil {
 		t.Fatalf("ReplaceTimerConfigAndRequeueMessageExpiries returned error: %v", err)
 	}
 

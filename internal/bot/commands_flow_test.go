@@ -2879,7 +2879,7 @@ func TestTimerConfigChangeRequeuesActiveRowsWhenObservedOwnerIsStaleInactive(t *
 			ConfigGeneration: 4,
 		}, nil
 	}
-	b.replaceTimerConfigAndRequeueMessageExpiriesFn = func(config *models.ChannelConfig, _ time.Time) error {
+	b.replaceTimerConfigAndRequeueMessageExpiriesFn = func(config *models.ChannelConfig) error {
 		atomicReplaceCalls++
 		if config.Option != CleanupModeTimer || config.Interval != 300 {
 			return fmt.Errorf("unexpected atomic replacement config: %+v", config)

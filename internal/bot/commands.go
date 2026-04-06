@@ -407,7 +407,7 @@ func (b *Bot) applyAutoCleanupConfig(channel *discordgo.Channel, mode string, in
 
 	timerQueueReconciled := false
 	if mode == CleanupModeTimer && (!previousSnapshotKnown || hadTimerConfig) {
-		if err := b.replaceTimerConfigAndRequeueMessageExpiries(config, now); err != nil {
+		if err := b.replaceTimerConfigAndRequeueMessageExpiries(config); err != nil {
 			return err
 		}
 		if !previousSnapshotKnown {

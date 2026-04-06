@@ -97,7 +97,7 @@ type Bot struct {
 	refreshInactiveLastActivityFn                            func(guildID, channelID string, lastActivity *time.Time) error
 	updateInactiveLastActivityIfCurrentFn                    func(guildID, channelID string, lastActivity *time.Time) (*models.InactiveRearmDecision, error)
 	replaceChannelConfigFn                                   func(config *models.ChannelConfig, now time.Time) error
-	replaceTimerConfigAndRequeueMessageExpiriesFn            func(config *models.ChannelConfig, now time.Time) error
+	replaceTimerConfigAndRequeueMessageExpiriesFn            func(config *models.ChannelConfig) error
 	removeChannelConfigFn                                    func(guildID, channelID string) error
 	removeChannelConfigAndInvalidateMessageExpiriesFn        func(guildID, channelID string) error
 	removeChannelConfigIfMatchesFn                           func(guildID, channelID, expectedMode string, expectedInterval int, expectedLastActivity *time.Time) (bool, error)
@@ -1579,6 +1579,13 @@ func (b *Bot) computeDesiredTTSAccessMembers(ctx context.Context, guildID, exter
 			}
 		}
 	}
+	if unresolvedOccupants := channelHumanUnresolvedOccupants[botChannelID]; unresolvedOccupants != nil {
+		for userID := range unresolvedOccupants {
+			if _, alreadyDesired := desiredMembers[userID]; !alreadyDesired {
+				unresolvedDesiredUsers[userID] = struct{}{}
+			}
+		}
+	}
 
 	return desiredMembers, unresolvedDesiredUsers, memberResolutionIncomplete, nil
 }
@@ -2223,13 +2230,14 @@ func (b *Bot) replaceChannelConfig(config *models.ChannelConfig, now time.Time) 
 	return b.db.ReplaceChannelConfig(config, now)
 }
 
-func (b *Bot) replaceTimerConfigAndRequeueMessageExpiries(config *models.ChannelConfig, now time.Time) error {
+func (b *Bot) replaceTimerConfigAndRequeueMessageExpiries(config *models.ChannelConfig) error {
 	if b.replaceTimerConfigAndRequeueMessageExpiriesFn != nil {
-		return b.replaceTimerConfigAndRequeueMessageExpiriesFn(config, now)
+		return b.replaceTimerConfigAndRequeueMessageExpiriesFn(config)
 	}
 	if b.db != nil {
-		return b.db.ReplaceTimerConfigAndRequeueMessageExpiries(config, now)
+		return b.db.ReplaceTimerConfigAndRequeueMessageExpiries(config)
 	}
+	now := time.Now().UTC()
 	if err := b.replaceChannelConfig(config, now); err != nil {
 		return err
 	}
