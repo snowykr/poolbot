@@ -1479,11 +1479,16 @@ func (b *Bot) computeDesiredTTSAccessMembers(ctx context.Context, guildID, exter
 		return nil, nil, false, fmt.Errorf("%w for guild %s: %v", errTTSAccessCachedGuildStateUnavailable, guildID, err)
 	}
 
+	// Intended TTS access model:
+	// 1) Idle (configured external bot is not in voice): all human voice participants are eligible.
+	// 2) External bot present in voice: eligibility narrows to humans in that same voice channel.
+	// 3) External bot leaves voice: eligibility expands back to all human voice participants.
+	// 4) When a human user leaves voice entirely, they become ineligible and their tracked access is revoked.
+	// 5) Users with unresolved member state stay out of grant/cleanup decisions until hydration catches up.
 	allHumanOccupants := make(map[string]*discordgo.Member)
 	allHumanUnresolvedOccupants := make(map[string]struct{})
 	channelHumanOccupants := make(map[string]map[string]*discordgo.Member)
 	channelHumanUnresolvedOccupants := make(map[string]map[string]struct{})
-	rolelessHumanOccupants := make(map[string]struct{})
 	botChannelID := ""
 	memberResolutionIncomplete := false
 	for _, voiceState := range guild.VoiceStates {
@@ -1497,6 +1502,10 @@ func (b *Bot) computeDesiredTTSAccessMembers(ctx context.Context, guildID, exter
 		userID := strings.TrimSpace(voiceState.UserID)
 		channelID := strings.TrimSpace(voiceState.ChannelID)
 		if userID == "" || channelID == "" {
+			continue
+		}
+		if userID == externalBotUserID {
+			botChannelID = channelID
 			continue
 		}
 
@@ -1515,14 +1524,6 @@ func (b *Bot) computeDesiredTTSAccessMembers(ctx context.Context, guildID, exter
 			unresolvedOccupants[userID] = struct{}{}
 			continue
 		}
-		rolelessCachedMember := !unresolved && len(member.Roles) == 0
-		if rolelessCachedMember {
-			memberResolutionIncomplete = true
-		}
-		if userID == externalBotUserID {
-			botChannelID = channelID
-			continue
-		}
 		if member.User == nil || strings.TrimSpace(member.User.ID) == "" {
 			memberResolutionIncomplete = true
 			allHumanUnresolvedOccupants[userID] = struct{}{}
@@ -1538,11 +1539,7 @@ func (b *Bot) computeDesiredTTSAccessMembers(ctx context.Context, guildID, exter
 			continue
 		}
 
-		if rolelessCachedMember {
-			rolelessHumanOccupants[userID] = struct{}{}
-		} else {
-			allHumanOccupants[userID] = member
-		}
+		allHumanOccupants[userID] = member
 		occupants := channelHumanOccupants[channelID]
 		if occupants == nil {
 			occupants = make(map[string]*discordgo.Member)
@@ -1562,10 +1559,6 @@ func (b *Bot) computeDesiredTTSAccessMembers(ctx context.Context, guildID, exter
 	}
 
 	if botChannelID == "" {
-		for userID := range rolelessHumanOccupants {
-			delete(allHumanOccupants, userID)
-			allHumanUnresolvedOccupants[userID] = struct{}{}
-		}
 		return allHumanOccupants, allHumanUnresolvedOccupants, memberResolutionIncomplete, nil
 	}
 
