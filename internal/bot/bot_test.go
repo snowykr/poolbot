@@ -1090,27 +1090,126 @@ func TestOnVoiceStateUpdateSkipsGuildWithoutActiveTTSAccessConfig(t *testing.T) 
 	b.onVoiceStateUpdate(nil, &discordgo.VoiceStateUpdate{VoiceState: &discordgo.VoiceState{GuildID: "guild-1", ChannelID: "voice-1", UserID: "user-1"}})
 }
 
-func TestOnVoiceStateUpdateSchedulesConservativelyWhenTTSConfigLookupFails(t *testing.T) {
+func TestOnVoiceStateUpdateRetriesLiveReconcileWhenTTSConfigLookupFails(t *testing.T) {
 	b := newTestBot()
+	defer b.lifecycleCancel()
+	var lookups atomic.Int32
+	var waits atomic.Int32
+	reconciled := make(chan struct{}, 1)
 	b.getTTSChannelConfigFn = func(guildID string) (*models.TTSChannel, error) {
 		if guildID != "guild-1" {
 			t.Fatalf("unexpected TTS config lookup guild %s", guildID)
 		}
-		return nil, fmt.Errorf("boom")
-	}
-	calls := 0
-	b.scheduleGuildTTSAccessReconcileFn = func(guildID string) {
-		calls++
-		if guildID != "guild-1" {
-			t.Fatalf("unexpected reconcile schedule guild %s", guildID)
+		switch lookups.Add(1) {
+		case 1, 2:
+			return nil, fmt.Errorf("boom")
+		case 3:
+			return nil, nil
+		default:
+			t.Fatalf("unexpected extra TTS config lookup")
+			return nil, nil
 		}
+	}
+	b.listTTSRoleGrantsFn = func(guildID string) ([]*models.TTSRoleGrant, error) {
+		if guildID != "guild-1" {
+			t.Fatalf("unexpected listTTSRoleGrants guild %s", guildID)
+		}
+		select {
+		case reconciled <- struct{}{}:
+		default:
+		}
+		return nil, nil
+	}
+	b.cleanupWaitFn = func(ctx context.Context, delay time.Duration) bool {
+		waits.Add(1)
+		if delay != computeTimerRetryDelay(0) {
+			t.Fatalf("expected first retry delay %v, got %v", computeTimerRetryDelay(0), delay)
+		}
+		return true
 	}
 
 	b.onVoiceStateUpdate(nil, &discordgo.VoiceStateUpdate{VoiceState: &discordgo.VoiceState{GuildID: "guild-1", ChannelID: "voice-1", UserID: "user-1"}})
 
-	if calls != 1 {
-		t.Fatalf("expected lookup failure to preserve conservative live scheduling, got %d calls", calls)
+	select {
+	case <-reconciled:
+	case <-time.After(time.Second):
+		t.Fatal("expected live reconcile to succeed after bounded retry")
 	}
+
+	if got := lookups.Load(); got != 3 {
+		t.Fatalf("expected preflight lookup, one failed reconcile lookup, and one successful retry lookup, got %d", got)
+	}
+	if got := waits.Load(); got != 1 {
+		t.Fatalf("expected exactly one retry wait before successful reconcile, got %d", got)
+	}
+}
+
+func TestOnVoiceStateUpdateBurstCoalescesLookupFailureRetry(t *testing.T) {
+	b := newTestBot()
+	defer b.lifecycleCancel()
+	var lookups atomic.Int32
+	waitStarted := make(chan struct{})
+	releaseWait := make(chan struct{})
+	var waitOnce sync.Once
+	b.getTTSChannelConfigFn = func(guildID string) (*models.TTSChannel, error) {
+		if guildID != "guild-1" {
+			t.Fatalf("unexpected TTS config lookup guild %s", guildID)
+		}
+		lookups.Add(1)
+		return nil, fmt.Errorf("boom")
+	}
+	b.cleanupWaitFn = func(ctx context.Context, delay time.Duration) bool {
+		if delay != computeTimerRetryDelay(0) {
+			t.Fatalf("expected first retry delay %v, got %v", computeTimerRetryDelay(0), delay)
+		}
+		waitOnce.Do(func() { close(waitStarted) })
+		<-releaseWait
+		return false
+	}
+
+	voiceState := &discordgo.VoiceStateUpdate{VoiceState: &discordgo.VoiceState{GuildID: "guild-1", ChannelID: "voice-1", UserID: "user-1"}}
+	b.onVoiceStateUpdate(nil, voiceState)
+
+	select {
+	case <-waitStarted:
+	case <-time.After(time.Second):
+		t.Fatal("expected retry loop to begin waiting after first reconcile lookup failure")
+	}
+
+	for range 3 {
+		b.onVoiceStateUpdate(nil, voiceState)
+	}
+
+	if got := lookups.Load(); got != 2 {
+		t.Fatalf("expected only preflight lookup and one in-flight reconcile lookup during burst, got %d", got)
+	}
+
+	b.guildTTSAccessReconcilesMux.Lock()
+	remaining := len(b.guildTTSAccessReconciles)
+	state := b.guildTTSAccessReconciles["guild-1"]
+	b.guildTTSAccessReconcilesMux.Unlock()
+	if remaining != 1 {
+		t.Fatalf("expected one in-flight guild TTS reconcile state during retry window, got %d entries", remaining)
+	}
+	if state == nil || !state.pending || !state.pendingAllowTrackedGrantCleanup {
+		t.Fatalf("expected burst events to coalesce into one destructive pending rerun, got %+v", state)
+	}
+
+	b.Stop()
+	close(releaseWait)
+
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		b.guildTTSAccessReconcilesMux.Lock()
+		_, exists := b.guildTTSAccessReconciles["guild-1"]
+		b.guildTTSAccessReconcilesMux.Unlock()
+		if !exists {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	t.Fatal("expected retry state to clear after lifecycle cancellation")
 }
 
 func TestOnVoiceStateUpdateCoalescesConcurrentEvents(t *testing.T) {
@@ -1762,14 +1861,10 @@ func TestStopClearsGuildTTSAccessReconcileStateWhileQueuedRerunPending(t *testin
 
 func TestOnGuildCreateStartupSafeRunCoalescesLiveVoiceStateEvent(t *testing.T) {
 	b := newTestBot()
-	channelID := "tts-channel"
-	botRoleID := "bot-holder"
-	chatRoleID := "role-chat"
+	var liveLookups atomic.Int32
 	b.getTTSChannelConfigFn = func(guildID string) (*models.TTSChannel, error) {
-		if guildID != "guild-1" {
-			t.Fatalf("unexpected TTS config lookup guild %s", guildID)
-		}
-		return &models.TTSChannel{GuildID: guildID, ChannelID: &channelID, ExternalBotUserID: &botRoleID, ChatRoleID: &chatRoleID, Enabled: true}, nil
+		liveLookups.Add(1)
+		return nil, fmt.Errorf("live lookup should be bypassed while startup-safe reconcile is active")
 	}
 
 	firstStarted := make(chan struct{})
@@ -1813,6 +1908,9 @@ func TestOnGuildCreateStartupSafeRunCoalescesLiveVoiceStateEvent(t *testing.T) {
 	}
 
 	b.onVoiceStateUpdate(nil, &discordgo.VoiceStateUpdate{VoiceState: &discordgo.VoiceState{GuildID: "guild-1"}})
+	if got := liveLookups.Load(); got != 0 {
+		t.Fatalf("expected live event during startup-safe reconcile to avoid extra config lookup, got %d lookups", got)
+	}
 
 	select {
 	case <-secondStarted:

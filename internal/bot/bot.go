@@ -27,6 +27,7 @@ const (
 	discordErrCodeUnknownChannel            = 10003
 	timerQueueRecoveryMaxConcurrentLaunches = 4
 	timerQueueRecoveryMaxQueuedLaunches     = 128
+	maxLiveTTSAccessConfigLookupRetries     = 4
 )
 
 var errTTSAccessCachedGuildStateUnavailable = stdErrors.New("cached guild state is unavailable for TTS reconciliation")
@@ -180,6 +181,25 @@ type timerQueueRecoveryLaunchRequest struct {
 	taskKey   string
 	guildID   string
 	channelID string
+}
+
+type retryableTTSAccessConfigLookupError struct {
+	guildID string
+	err     error
+}
+
+func (e *retryableTTSAccessConfigLookupError) Error() string {
+	if e == nil {
+		return "retryable TTS access config lookup error"
+	}
+	return fmt.Sprintf("failed to get TTS access config for guild %s: %v", e.guildID, e.err)
+}
+
+func (e *retryableTTSAccessConfigLookupError) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	return e.err
 }
 
 func newInactiveStartupRestoreSnapshot(interval int, lastActivity *time.Time) inactiveStartupRestoreSnapshot {
@@ -735,11 +755,7 @@ func (b *Bot) onVoiceStateUpdate(_ *discordgo.Session, voiceState *discordgo.Voi
 	if !membershipChanged {
 		return
 	}
-	if !b.shouldScheduleLiveGuildTTSAccessReconcile(guildID) {
-		return
-	}
-
-	b.scheduleGuildTTSAccessReconcile(guildID)
+	b.tryScheduleLiveGuildTTSAccessReconcile(guildID)
 }
 
 func liveTTSAccessVoiceStateTransition(voiceState *discordgo.VoiceStateUpdate) (string, bool) {
@@ -781,20 +797,42 @@ func (b *Bot) onGuildCreate(_ *discordgo.Session, guild *discordgo.GuildCreate) 
 	b.scheduleGuildTTSAccessSnapshotReconcile(guild.ID, guild.Guild)
 }
 
-func (b *Bot) shouldScheduleLiveGuildTTSAccessReconcile(guildID string) bool {
+func (b *Bot) tryScheduleLiveGuildTTSAccessReconcile(guildID string) {
 	guildID = strings.TrimSpace(guildID)
 	if guildID == "" {
-		return false
+		return
+	}
+	if b.hasInFlightGuildTTSAccessReconcile(guildID) {
+		b.scheduleGuildTTSAccessReconcile(guildID)
+		return
+	}
+
+	shouldSchedule, err := b.shouldScheduleLiveGuildTTSAccessReconcile(guildID)
+	if err != nil {
+		logger.Warn("Failed to load TTS access config for guild %s before live voice-state reconcile; scheduling retry with backoff: %v", guildID, err)
+		b.scheduleGuildTTSAccessReconcile(guildID)
+		return
+	}
+	if !shouldSchedule {
+		return
+	}
+
+	b.scheduleGuildTTSAccessReconcile(guildID)
+}
+
+func (b *Bot) shouldScheduleLiveGuildTTSAccessReconcile(guildID string) (bool, error) {
+	guildID = strings.TrimSpace(guildID)
+	if guildID == "" {
+		return false, nil
 	}
 
 	config, err := b.getTTSChannelConfig(guildID)
 	if err != nil {
-		logger.Warn("Failed to load TTS access config for guild %s before live voice-state reconcile; scheduling conservatively: %v", guildID, err)
-		return true
+		return false, err
 	}
 
 	active, _, _ := activeTTSAccessConfigIDs(config)
-	return active
+	return active, nil
 }
 
 func normalizePersistedCleanupConfig(rawMode string, interval int) (string, error) {
@@ -1022,7 +1060,7 @@ func (b *Bot) reconcileGuildTTSAccessWithContext(ctx context.Context, guildID st
 	}
 	config, err := b.getTTSChannelConfig(guildID)
 	if err != nil {
-		return fmt.Errorf("failed to get TTS access config for guild %s: %w", guildID, err)
+		return &retryableTTSAccessConfigLookupError{guildID: guildID, err: err}
 	}
 
 	if err := ctx.Err(); err != nil {
@@ -1730,10 +1768,52 @@ func (b *Bot) scheduleGuildTTSAccessReconcileWithCleanupMode(guildID string, all
 	go func(ctx context.Context) {
 		defer b.completeGuildTTSAccessReconcile(ctx, guildID)
 
-		if err := b.reconcileGuildTTSAccessWithContext(ctx, guildID, allowTrackedGrantCleanup); err != nil && ctx.Err() == nil {
+		if err := b.runGuildTTSAccessReconcile(ctx, guildID, allowTrackedGrantCleanup); err != nil && ctx.Err() == nil {
 			logger.Warn("Failed to reconcile TTS access for guild %s: %v", guildID, err)
 		}
 	}(ctx)
+}
+
+func (b *Bot) hasInFlightGuildTTSAccessReconcile(guildID string) bool {
+	guildID = strings.TrimSpace(guildID)
+	if guildID == "" {
+		return false
+	}
+
+	b.guildTTSAccessReconcilesMux.Lock()
+	defer b.guildTTSAccessReconcilesMux.Unlock()
+
+	_, exists := b.guildTTSAccessReconciles[guildID]
+	return exists
+}
+
+func (b *Bot) runGuildTTSAccessReconcile(ctx context.Context, guildID string, allowTrackedGrantCleanup bool) error {
+	failures := 0
+
+	for {
+		err := b.reconcileGuildTTSAccessWithContext(ctx, guildID, allowTrackedGrantCleanup)
+		if err == nil || ctx.Err() != nil || !allowTrackedGrantCleanup {
+			return err
+		}
+
+		var retryableErr *retryableTTSAccessConfigLookupError
+		if !stdErrors.As(err, &retryableErr) {
+			return err
+		}
+		if failures >= maxLiveTTSAccessConfigLookupRetries {
+			return err
+		}
+
+		delay := computeTimerRetryDelay(failures)
+		failures++
+		logger.Warn("Retrying live TTS access reconcile for guild %s after config lookup failed: %v", guildID, retryableErr.Unwrap())
+		if !b.waitForCleanupDelay(ctx, delay) {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			return err
+		}
+	}
 }
 
 func (b *Bot) tryBeginGuildTTSAccessReconcile(guildID string, allowTrackedGrantCleanup bool) bool {
@@ -1763,7 +1843,7 @@ func (b *Bot) completeGuildTTSAccessReconcile(ctx context.Context, guildID strin
 			return
 		}
 
-		if err := b.reconcileGuildTTSAccessWithContext(ctx, guildID, allowTrackedGrantCleanup); err != nil && ctx.Err() == nil {
+		if err := b.runGuildTTSAccessReconcile(ctx, guildID, allowTrackedGrantCleanup); err != nil && ctx.Err() == nil {
 			logger.Warn("Failed to reconcile TTS access for guild %s: %v", guildID, err)
 		}
 	}
