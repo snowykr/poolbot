@@ -191,8 +191,11 @@ func TestPostgresInactiveRearmDecisionDirectMethodPath(t *testing.T) {
 		if _, err := holderConn.ExecContext(ctx, fmt.Sprintf(`SELECT pg_advisory_lock(%d)`, postgresChannelsUpdateBarrierLockID)); err != nil {
 			t.Fatalf("failed to acquire advisory barrier lock: %v", err)
 		}
+		lockHeld := true
 		defer func() {
-			_, _ = holderConn.ExecContext(context.Background(), fmt.Sprintf(`SELECT pg_advisory_unlock(%d)`, postgresChannelsUpdateBarrierLockID))
+			if lockHeld {
+				releasePostgresAdvisoryLock(context.Background(), t, holderConn, postgresChannelsUpdateBarrierLockID)
+			}
 		}()
 
 		installPostgresUpdateBarrier(t, db.DB())
@@ -249,9 +252,8 @@ func TestPostgresInactiveRearmDecisionDirectMethodPath(t *testing.T) {
 			t.Fatalf("expected lock timeout error from conflicting writer, got %v", writerErr)
 		}
 
-		if _, err := holderConn.ExecContext(ctx, fmt.Sprintf(`SELECT pg_advisory_unlock(%d)`, postgresChannelsUpdateBarrierLockID)); err != nil {
-			t.Fatalf("failed to release advisory barrier lock: %v", err)
-		}
+		releasePostgresAdvisoryLock(ctx, t, holderConn, postgresChannelsUpdateBarrierLockID)
+		lockHeld = false
 
 		result := <-decisionCh
 		if result.err != nil {
@@ -356,8 +358,11 @@ func TestPostgresConcurrentTTSExternalBotUserAndChatRoleUpsertsBothPersist(t *te
 	if _, err := holderConn.ExecContext(ctx, fmt.Sprintf(`SELECT pg_advisory_lock(%d)`, postgresTTSChannelsUpdateBarrierLockID)); err != nil {
 		t.Fatalf("failed to acquire TTS advisory barrier lock: %v", err)
 	}
+	lockHeld := true
 	defer func() {
-		_, _ = holderConn.ExecContext(context.Background(), fmt.Sprintf(`SELECT pg_advisory_unlock(%d)`, postgresTTSChannelsUpdateBarrierLockID))
+		if lockHeld {
+			releasePostgresAdvisoryLock(context.Background(), t, holderConn, postgresTTSChannelsUpdateBarrierLockID)
+		}
 	}()
 
 	installPostgresTTSChannelsUpdateBarrier(t, botDB.DB())
@@ -382,9 +387,8 @@ func TestPostgresConcurrentTTSExternalBotUserAndChatRoleUpsertsBothPersist(t *te
 
 	waitForBlockingPID(ctx, t, observerDB, chatPID, botPID)
 
-	if _, err := holderConn.ExecContext(ctx, fmt.Sprintf(`SELECT pg_advisory_unlock(%d)`, postgresTTSChannelsUpdateBarrierLockID)); err != nil {
-		t.Fatalf("failed to release TTS advisory barrier lock: %v", err)
-	}
+	releasePostgresAdvisoryLock(ctx, t, holderConn, postgresTTSChannelsUpdateBarrierLockID)
+	lockHeld = false
 
 	if err := <-botErrCh; err != nil {
 		t.Fatalf("expected first concurrent external-bot-user upsert to succeed, got %v", err)
@@ -438,6 +442,18 @@ func backendPID(ctx context.Context, t *testing.T, q queryRower) int {
 	}
 
 	return pid
+}
+
+func releasePostgresAdvisoryLock(ctx context.Context, t *testing.T, q queryRower, lockID int) {
+	t.Helper()
+
+	var released bool
+	if err := q.QueryRowContext(ctx, fmt.Sprintf(`SELECT pg_advisory_unlock(%d)`, lockID)).Scan(&released); err != nil {
+		t.Fatalf("failed to release advisory lock %d: %v", lockID, err)
+	}
+	if !released {
+		t.Fatalf("expected advisory lock %d to be held before release", lockID)
+	}
 }
 
 func waitForBlockingPID(ctx context.Context, t *testing.T, observer *sql.DB, blockedPID, blockerPID int) {
