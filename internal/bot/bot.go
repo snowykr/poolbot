@@ -4,6 +4,7 @@ import (
 	"context"
 	stdErrors "errors"
 	"fmt"
+	"net/http"
 	"strings"
 	"sync"
 	"time"
@@ -42,6 +43,9 @@ type Bot struct {
 	cleanupTasksMux                sync.RWMutex
 	guildTTSAccessReconciles       map[string]*guildTTSAccessReconcileState
 	guildTTSAccessReconcilesMux    sync.Mutex
+	ttsAccessInterestedGuilds      map[string]ttsAccessInterestedGuildState
+	ttsAccessInterestedGuildsReady bool
+	ttsAccessInterestedGuildsMux   sync.RWMutex
 	inactiveStartupRestores        map[string]*inactiveStartupRestoreState
 	inactiveStartupRestoresMux     sync.Mutex
 	messageCreateRecoveries        map[string]*messageCreateRecoveryState
@@ -167,6 +171,11 @@ type guildTTSAccessReconcileState struct {
 	activeAllowTrackedGrantCleanup  bool
 	pending                         bool
 	pendingAllowTrackedGrantCleanup bool
+}
+
+type ttsAccessInterestedGuildState struct {
+	hasConfig       bool
+	hasTrackedGrant bool
 }
 
 type persistentDataRecoveryState struct{}
@@ -302,6 +311,7 @@ func New(cfg *config.Config, db *database.Database) (*Bot, error) {
 		cleanupTasks:                  make(map[string]*CleanupTask),
 		cleanupTaskStops:              make(map[string]int),
 		guildTTSAccessReconciles:      make(map[string]*guildTTSAccessReconcileState),
+		ttsAccessInterestedGuilds:     make(map[string]ttsAccessInterestedGuildState),
 		inactiveStartupRestores:       make(map[string]*inactiveStartupRestoreState),
 		messageCreateRecoveries:       make(map[string]*messageCreateRecoveryState),
 		persistentDataRecoveries:      make(map[string]*persistentDataRecoveryState),
@@ -363,6 +373,11 @@ func (b *Bot) Stop() {
 	b.guildTTSAccessReconcilesMux.Lock()
 	b.guildTTSAccessReconciles = make(map[string]*guildTTSAccessReconcileState)
 	b.guildTTSAccessReconcilesMux.Unlock()
+
+	b.ttsAccessInterestedGuildsMux.Lock()
+	b.ttsAccessInterestedGuilds = make(map[string]ttsAccessInterestedGuildState)
+	b.ttsAccessInterestedGuildsReady = false
+	b.ttsAccessInterestedGuildsMux.Unlock()
 
 	// Cancel all tasks outside the lock
 	for _, task := range tasks {
@@ -793,8 +808,12 @@ func (b *Bot) onGuildCreate(_ *discordgo.Session, guild *discordgo.GuildCreate) 
 	if guild == nil || guild.Guild == nil {
 		return
 	}
+	guildID := strings.TrimSpace(guild.ID)
+	if !b.shouldScheduleGuildCreateTTSAccessReconcile(guildID) {
+		return
+	}
 
-	b.scheduleGuildTTSAccessSnapshotReconcile(guild.ID, guild.Guild)
+	b.scheduleGuildTTSAccessSnapshotReconcile(guildID, guild.Guild)
 }
 
 func (b *Bot) tryScheduleLiveGuildTTSAccessReconcile(guildID string) {
@@ -912,48 +931,238 @@ func (b *Bot) listAllTTSRoleGrantGuildIDs() ([]string, error) {
 	return b.db.ListAllTTSRoleGrantGuildIDs()
 }
 
+func buildTTSAccessInterestedGuilds(configs []*models.TTSChannel, grantGuildIDs []string) map[string]ttsAccessInterestedGuildState {
+	interestedGuilds := make(map[string]ttsAccessInterestedGuildState)
+	for _, config := range configs {
+		if config == nil {
+			continue
+		}
+
+		guildID := strings.TrimSpace(config.GuildID)
+		if guildID == "" {
+			continue
+		}
+
+		state := interestedGuilds[guildID]
+		state.hasConfig = true
+		interestedGuilds[guildID] = state
+	}
+	for _, guildID := range grantGuildIDs {
+		guildID = strings.TrimSpace(guildID)
+		if guildID == "" {
+			continue
+		}
+
+		state := interestedGuilds[guildID]
+		state.hasTrackedGrant = true
+		interestedGuilds[guildID] = state
+	}
+
+	return interestedGuilds
+}
+
+func (b *Bot) beginTTSAccessInterestedGuildsReload() {
+	b.ttsAccessInterestedGuildsMux.Lock()
+	b.ttsAccessInterestedGuilds = make(map[string]ttsAccessInterestedGuildState)
+	b.ttsAccessInterestedGuildsReady = false
+	b.ttsAccessInterestedGuildsMux.Unlock()
+}
+
+func (b *Bot) replaceTTSAccessInterestedGuilds(interestedGuilds map[string]ttsAccessInterestedGuildState) {
+	if interestedGuilds == nil {
+		interestedGuilds = make(map[string]ttsAccessInterestedGuildState)
+	}
+
+	b.ttsAccessInterestedGuildsMux.Lock()
+	for guildID, currentState := range b.ttsAccessInterestedGuilds {
+		state := interestedGuilds[guildID]
+		state.hasConfig = state.hasConfig || currentState.hasConfig
+		state.hasTrackedGrant = state.hasTrackedGrant || currentState.hasTrackedGrant
+		interestedGuilds[guildID] = state
+	}
+	b.ttsAccessInterestedGuilds = interestedGuilds
+	b.ttsAccessInterestedGuildsReady = true
+	b.ttsAccessInterestedGuildsMux.Unlock()
+}
+
+func (b *Bot) hasReadyTTSAccessInterestedGuilds() bool {
+	b.ttsAccessInterestedGuildsMux.RLock()
+	defer b.ttsAccessInterestedGuildsMux.RUnlock()
+
+	return b.ttsAccessInterestedGuildsReady
+}
+
+func (b *Bot) markTTSAccessGuildHasConfig(guildID string) {
+	guildID = strings.TrimSpace(guildID)
+	if guildID == "" {
+		return
+	}
+
+	b.ttsAccessInterestedGuildsMux.Lock()
+	if b.ttsAccessInterestedGuilds == nil {
+		b.ttsAccessInterestedGuilds = make(map[string]ttsAccessInterestedGuildState)
+	}
+	state := b.ttsAccessInterestedGuilds[guildID]
+	state.hasConfig = true
+	b.ttsAccessInterestedGuilds[guildID] = state
+	b.ttsAccessInterestedGuildsMux.Unlock()
+}
+
+func (b *Bot) markTTSAccessGuildHasTrackedGrant(guildID string) {
+	guildID = strings.TrimSpace(guildID)
+	if guildID == "" {
+		return
+	}
+
+	b.ttsAccessInterestedGuildsMux.Lock()
+	if b.ttsAccessInterestedGuilds == nil {
+		b.ttsAccessInterestedGuilds = make(map[string]ttsAccessInterestedGuildState)
+	}
+	state := b.ttsAccessInterestedGuilds[guildID]
+	state.hasTrackedGrant = true
+	b.ttsAccessInterestedGuilds[guildID] = state
+	b.ttsAccessInterestedGuildsMux.Unlock()
+}
+
+func (b *Bot) setTTSAccessGuildTrackedGrantInterest(guildID string, hasTrackedGrant bool) {
+	guildID = strings.TrimSpace(guildID)
+	if guildID == "" {
+		return
+	}
+
+	b.ttsAccessInterestedGuildsMux.Lock()
+	if b.ttsAccessInterestedGuilds == nil {
+		b.ttsAccessInterestedGuilds = make(map[string]ttsAccessInterestedGuildState)
+	}
+	state := b.ttsAccessInterestedGuilds[guildID]
+	state.hasTrackedGrant = hasTrackedGrant
+	if !state.hasConfig && !state.hasTrackedGrant {
+		delete(b.ttsAccessInterestedGuilds, guildID)
+	} else {
+		b.ttsAccessInterestedGuilds[guildID] = state
+	}
+	b.ttsAccessInterestedGuildsMux.Unlock()
+}
+
+func (b *Bot) refreshTTSAccessGuildTrackedGrantInterest(guildID string) error {
+	guildID = strings.TrimSpace(guildID)
+	if guildID == "" {
+		return nil
+	}
+
+	grants, err := b.listTTSRoleGrants(guildID)
+	if err != nil {
+		return err
+	}
+
+	hasTrackedGrant := false
+	for _, grant := range grants {
+		if grant == nil {
+			continue
+		}
+		hasTrackedGrant = true
+		break
+	}
+
+	b.setTTSAccessGuildTrackedGrantInterest(guildID, hasTrackedGrant)
+	return nil
+}
+
+func (b *Bot) shouldScheduleGuildCreateTTSAccessReconcile(guildID string) bool {
+	guildID = strings.TrimSpace(guildID)
+	if guildID == "" {
+		return false
+	}
+
+	b.ttsAccessInterestedGuildsMux.RLock()
+	defer b.ttsAccessInterestedGuildsMux.RUnlock()
+
+	if !b.ttsAccessInterestedGuildsReady {
+		return true
+	}
+
+	state := b.ttsAccessInterestedGuilds[guildID]
+	return state.hasConfig || state.hasTrackedGrant
+}
+
 func (b *Bot) replaceTTSChannelConfig(config *models.TTSChannelConfig) error {
 	if b.replaceTTSChannelConfigFn != nil {
-		return b.replaceTTSChannelConfigFn(config)
+		if err := b.replaceTTSChannelConfigFn(config); err != nil {
+			return err
+		}
+		if config != nil {
+			b.markTTSAccessGuildHasConfig(config.GuildID)
+		}
+		return nil
 	}
 	if b.db == nil {
 		return fmt.Errorf("database is unavailable")
 	}
 
-	return b.db.ReplaceTTSChannelConfig(config)
+	if err := b.db.ReplaceTTSChannelConfig(config); err != nil {
+		return err
+	}
+	if config != nil {
+		b.markTTSAccessGuildHasConfig(config.GuildID)
+	}
+	return nil
 }
 
 func (b *Bot) upsertTTSChannelID(guildID, channelID string) error {
 	if b.upsertTTSChannelIDFn != nil {
-		return b.upsertTTSChannelIDFn(guildID, channelID)
+		if err := b.upsertTTSChannelIDFn(guildID, channelID); err != nil {
+			return err
+		}
+		b.markTTSAccessGuildHasConfig(guildID)
+		return nil
 	}
 	if b.db == nil {
 		return fmt.Errorf("database is unavailable")
 	}
 
-	return b.db.UpsertTTSChannelID(guildID, channelID)
+	if err := b.db.UpsertTTSChannelID(guildID, channelID); err != nil {
+		return err
+	}
+	b.markTTSAccessGuildHasConfig(guildID)
+	return nil
 }
 
 func (b *Bot) upsertTTSExternalBotUserID(guildID, userID string) error {
 	if b.upsertTTSExternalBotUserIDFn != nil {
-		return b.upsertTTSExternalBotUserIDFn(guildID, userID)
+		if err := b.upsertTTSExternalBotUserIDFn(guildID, userID); err != nil {
+			return err
+		}
+		b.markTTSAccessGuildHasConfig(guildID)
+		return nil
 	}
 	if b.db == nil {
 		return fmt.Errorf("database is unavailable")
 	}
 
-	return b.db.UpsertTTSExternalBotUserID(guildID, userID)
+	if err := b.db.UpsertTTSExternalBotUserID(guildID, userID); err != nil {
+		return err
+	}
+	b.markTTSAccessGuildHasConfig(guildID)
+	return nil
 }
 
 func (b *Bot) upsertTTSChatRoleID(guildID, roleID string) error {
 	if b.upsertTTSChatRoleIDFn != nil {
-		return b.upsertTTSChatRoleIDFn(guildID, roleID)
+		if err := b.upsertTTSChatRoleIDFn(guildID, roleID); err != nil {
+			return err
+		}
+		b.markTTSAccessGuildHasConfig(guildID)
+		return nil
 	}
 	if b.db == nil {
 		return fmt.Errorf("database is unavailable")
 	}
 
-	return b.db.UpsertTTSChatRoleID(guildID, roleID)
+	if err := b.db.UpsertTTSChatRoleID(guildID, roleID); err != nil {
+		return err
+	}
+	b.markTTSAccessGuildHasConfig(guildID)
+	return nil
 }
 
 func (b *Bot) listTTSRoleGrants(guildID string) ([]*models.TTSRoleGrant, error) {
@@ -969,30 +1178,59 @@ func (b *Bot) listTTSRoleGrants(guildID string) ([]*models.TTSRoleGrant, error) 
 
 func (b *Bot) upsertTTSRoleGrant(grant *models.TTSRoleGrant) error {
 	if b.upsertTTSRoleGrantFn != nil {
-		return b.upsertTTSRoleGrantFn(grant)
+		if err := b.upsertTTSRoleGrantFn(grant); err != nil {
+			return err
+		}
+		if grant != nil {
+			b.markTTSAccessGuildHasTrackedGrant(grant.GuildID)
+		}
+		return nil
 	}
 	if b.db == nil {
 		return fmt.Errorf("database is unavailable")
 	}
 
-	return b.db.UpsertTTSRoleGrant(grant)
+	if err := b.db.UpsertTTSRoleGrant(grant); err != nil {
+		return err
+	}
+	if grant != nil {
+		b.markTTSAccessGuildHasTrackedGrant(grant.GuildID)
+	}
+	return nil
 }
 
 func (b *Bot) deleteTTSRoleGrant(guildID, userID, roleID string) error {
 	if b.deleteTTSRoleGrantFn != nil {
-		return b.deleteTTSRoleGrantFn(guildID, userID, roleID)
+		if err := b.deleteTTSRoleGrantFn(guildID, userID, roleID); err != nil {
+			return err
+		}
+		if b.hasReadyTTSAccessInterestedGuilds() {
+			if err := b.refreshTTSAccessGuildTrackedGrantInterest(guildID); err != nil {
+				logger.Warn("Failed to refresh TTS grant interest for guild %s after tracked-grant delete: %v", guildID, err)
+			}
+		}
+		return nil
 	}
 	if b.db == nil {
 		return fmt.Errorf("database is unavailable")
 	}
 
-	return b.db.DeleteTTSRoleGrant(guildID, userID, roleID)
+	if err := b.db.DeleteTTSRoleGrant(guildID, userID, roleID); err != nil {
+		return err
+	}
+	if b.hasReadyTTSAccessInterestedGuilds() {
+		if err := b.refreshTTSAccessGuildTrackedGrantInterest(guildID); err != nil {
+			logger.Warn("Failed to refresh TTS grant interest for guild %s after tracked-grant delete: %v", guildID, err)
+		}
+	}
+	return nil
 }
 
 func (b *Bot) loadPersistentTTSAccessData() error {
 	if b.loadPersistentTTSAccessDataFn != nil {
 		return b.loadPersistentTTSAccessDataFn()
 	}
+	b.beginTTSAccessInterestedGuildsReload()
 
 	configs, err := b.listAllTTSChannelConfigs()
 	if err != nil {
@@ -1002,6 +1240,7 @@ func (b *Bot) loadPersistentTTSAccessData() error {
 	if err != nil {
 		return fmt.Errorf("failed to list TTS role grant guild IDs: %w", err)
 	}
+	b.replaceTTSAccessInterestedGuilds(buildTTSAccessInterestedGuilds(configs, grantGuildIDs))
 
 	scheduledGuilds := make(map[string]struct{})
 	for _, config := range configs {
@@ -2226,7 +2465,16 @@ func isTerminalChannelLookupError(err error) bool {
 }
 
 func isTerminalTTSRoleRemovalError(err error) bool {
-	return isDiscordRESTErrorCode(err, discordgo.ErrCodeUnknownGuild, discordgo.ErrCodeUnknownMember, discordgo.ErrCodeUnknownRole)
+	if isDiscordRESTErrorCode(err, discordgo.ErrCodeUnknownGuild, discordgo.ErrCodeUnknownMember, discordgo.ErrCodeUnknownRole) {
+		return true
+	}
+
+	var restErr *discordgo.RESTError
+	if !stdErrors.As(err, &restErr) || restErr == nil || restErr.Response == nil {
+		return false
+	}
+
+	return restErr.Response.StatusCode == http.StatusNotFound
 }
 
 func isDiscordRESTErrorCode(err error, codes ...int) bool {

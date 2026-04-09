@@ -763,6 +763,10 @@ func TestReconcileTTSAccessDeletesTrackedGrantAfterTerminalCleanupFailure(t *tes
 				Message:  &discordgo.APIErrorMessage{Code: discordgo.ErrCodeUnknownRole, Message: "Unknown Role"},
 			},
 		},
+		{
+			name: "http 404 without discord code",
+			err:  &discordgo.RESTError{Response: &http.Response{StatusCode: http.StatusNotFound}},
+		},
 	}
 
 	for _, tt := range tests {
@@ -813,6 +817,43 @@ func TestReconcileTTSAccessDeletesTrackedGrantAfterTerminalCleanupFailure(t *tes
 			}
 			if !deleted {
 				t.Fatal("expected terminal cleanup failure to still delete the tracked grant row")
+			}
+		})
+	}
+}
+
+func TestIsTerminalTTSRoleRemovalErrorFallsBackToHTTPStatus(t *testing.T) {
+	tests := []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{
+			name: "not found without Discord code",
+			err:  &discordgo.RESTError{Response: &http.Response{StatusCode: http.StatusNotFound}},
+			want: true,
+		},
+		{
+			name: "forbidden without Discord code",
+			err:  &discordgo.RESTError{Response: &http.Response{StatusCode: http.StatusForbidden}},
+			want: false,
+		},
+		{
+			name: "server error remains retryable",
+			err:  &discordgo.RESTError{Response: &http.Response{StatusCode: http.StatusInternalServerError}},
+			want: false,
+		},
+		{
+			name: "non-rest error remains retryable",
+			err:  fmt.Errorf("temporary api failure"),
+			want: false,
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			if got := isTerminalTTSRoleRemovalError(test.err); got != test.want {
+				t.Fatalf("expected %v, got %v", test.want, got)
 			}
 		})
 	}
@@ -2613,6 +2654,258 @@ func TestOnGuildCreateReconcilesHydratedVoiceStateAfterColdStartup(t *testing.T)
 	}
 	if len(trackedUpserts) != 1 || trackedUpserts["listener"] != chatRoleID {
 		t.Fatalf("expected hydrated active reconcile to track only the human bot-channel occupant, got %v", trackedUpserts)
+	}
+}
+
+func TestOnGuildCreateSkipsTTSReconcileWithoutPersistedInterestAfterLoad(t *testing.T) {
+	b := newTestBot()
+	b.listAllTTSChannelConfigsFn = func() ([]*models.TTSChannel, error) {
+		return nil, nil
+	}
+	b.listAllTTSRoleGrantGuildIDsFn = func() ([]string, error) {
+		return nil, nil
+	}
+
+	scheduled := 0
+	b.scheduleGuildTTSAccessReconcileFn = func(string) {
+		scheduled++
+	}
+	b.scheduleGuildTTSAccessStartupReconcileFn = func(string) {
+		scheduled++
+	}
+
+	if err := b.loadPersistentTTSAccessData(); err != nil {
+		t.Fatalf("loadPersistentTTSAccessData returned error: %v", err)
+	}
+
+	b.onGuildCreate(nil, &discordgo.GuildCreate{Guild: &discordgo.Guild{ID: "guild-1"}})
+
+	if scheduled != 0 {
+		t.Fatalf("expected no guild-create TTS reconcile without persisted interest, got %d schedules", scheduled)
+	}
+}
+
+func TestOnGuildCreateSchedulesTTSReconcileWithPersistedConfigInterestAfterLoad(t *testing.T) {
+	b := newTestBot()
+	b.listAllTTSChannelConfigsFn = func() ([]*models.TTSChannel, error) {
+		return []*models.TTSChannel{{GuildID: "guild-1", Enabled: true}}, nil
+	}
+	b.listAllTTSRoleGrantGuildIDsFn = func() ([]string, error) {
+		return nil, nil
+	}
+
+	scheduled := 0
+	b.scheduleGuildTTSAccessReconcileFn = func(guildID string) {
+		if guildID != "guild-1" {
+			t.Fatalf("unexpected guild reconcile schedule for %s", guildID)
+		}
+		scheduled++
+	}
+	b.scheduleGuildTTSAccessStartupReconcileFn = func(guildID string) {
+		if guildID != "guild-1" {
+			t.Fatalf("unexpected guild startup schedule for %s", guildID)
+		}
+		scheduled++
+	}
+
+	if err := b.loadPersistentTTSAccessData(); err != nil {
+		t.Fatalf("loadPersistentTTSAccessData returned error: %v", err)
+	}
+	scheduled = 0
+
+	b.onGuildCreate(nil, &discordgo.GuildCreate{Guild: &discordgo.Guild{ID: "guild-1"}})
+
+	if scheduled != 1 {
+		t.Fatalf("expected exactly one guild-create TTS reconcile for persisted config interest, got %d", scheduled)
+	}
+}
+
+func TestOnGuildCreateSchedulesTTSReconcileWithPersistedTrackedGrantInterestAfterLoad(t *testing.T) {
+	b := newTestBot()
+	b.listAllTTSChannelConfigsFn = func() ([]*models.TTSChannel, error) {
+		return nil, nil
+	}
+	b.listAllTTSRoleGrantGuildIDsFn = func() ([]string, error) {
+		return []string{"guild-1"}, nil
+	}
+
+	scheduled := 0
+	b.scheduleGuildTTSAccessReconcileFn = func(guildID string) {
+		if guildID != "guild-1" {
+			t.Fatalf("unexpected guild reconcile schedule for %s", guildID)
+		}
+		scheduled++
+	}
+	b.scheduleGuildTTSAccessStartupReconcileFn = func(guildID string) {
+		if guildID != "guild-1" {
+			t.Fatalf("unexpected guild startup schedule for %s", guildID)
+		}
+		scheduled++
+	}
+
+	if err := b.loadPersistentTTSAccessData(); err != nil {
+		t.Fatalf("loadPersistentTTSAccessData returned error: %v", err)
+	}
+	scheduled = 0
+
+	b.onGuildCreate(nil, &discordgo.GuildCreate{Guild: &discordgo.Guild{ID: "guild-1"}})
+
+	if scheduled != 1 {
+		t.Fatalf("expected exactly one guild-create TTS reconcile for persisted tracked-grant interest, got %d", scheduled)
+	}
+}
+
+func TestOnGuildCreateFailsOpenBeforePersistentInterestLoads(t *testing.T) {
+	b := newTestBot()
+	scheduled := 0
+	b.scheduleGuildTTSAccessReconcileFn = func(string) {
+		scheduled++
+	}
+	b.scheduleGuildTTSAccessStartupReconcileFn = func(string) {
+		scheduled++
+	}
+
+	b.onGuildCreate(nil, &discordgo.GuildCreate{Guild: &discordgo.Guild{ID: "guild-1"}})
+
+	if scheduled != 1 {
+		t.Fatalf("expected guild-create to fail open before persisted interest is loaded, got %d schedules", scheduled)
+	}
+}
+
+func TestLoadPersistentTTSAccessDataPreservesConfigWriteDuringReload(t *testing.T) {
+	b := newTestBot()
+	loadStarted := make(chan struct{})
+	allowLoadToFinish := make(chan struct{})
+	loadDone := make(chan error, 1)
+
+	b.listAllTTSChannelConfigsFn = func() ([]*models.TTSChannel, error) {
+		close(loadStarted)
+		<-allowLoadToFinish
+		return nil, nil
+	}
+	b.listAllTTSRoleGrantGuildIDsFn = func() ([]string, error) {
+		return nil, nil
+	}
+	b.upsertTTSChannelIDFn = func(guildID, channelID string) error {
+		if guildID != "guild-1" || channelID != "channel-1" {
+			t.Fatalf("unexpected upsert args during reload: %s/%s", guildID, channelID)
+		}
+		return nil
+	}
+
+	go func() {
+		loadDone <- b.loadPersistentTTSAccessData()
+	}()
+
+	<-loadStarted
+	if err := b.upsertTTSChannelID("guild-1", "channel-1"); err != nil {
+		t.Fatalf("upsertTTSChannelID returned error during reload: %v", err)
+	}
+	close(allowLoadToFinish)
+
+	if err := <-loadDone; err != nil {
+		t.Fatalf("loadPersistentTTSAccessData returned error: %v", err)
+	}
+
+	scheduled := 0
+	b.scheduleGuildTTSAccessReconcileFn = func(guildID string) {
+		if guildID != "guild-1" {
+			t.Fatalf("unexpected guild reconcile schedule for %s", guildID)
+		}
+		scheduled++
+	}
+	b.scheduleGuildTTSAccessStartupReconcileFn = func(guildID string) {
+		if guildID != "guild-1" {
+			t.Fatalf("unexpected guild startup schedule for %s", guildID)
+		}
+		scheduled++
+	}
+
+	b.onGuildCreate(nil, &discordgo.GuildCreate{Guild: &discordgo.Guild{ID: "guild-1"}})
+
+	if scheduled != 1 {
+		t.Fatalf("expected guild-create reconcile to preserve config interest written during reload, got %d schedules", scheduled)
+	}
+}
+
+func TestLoadPersistentTTSAccessDataPreservesTrackedGrantWriteDuringReload(t *testing.T) {
+	b := newTestBot()
+	loadStarted := make(chan struct{})
+	allowLoadToFinish := make(chan struct{})
+	loadDone := make(chan error, 1)
+
+	b.listAllTTSChannelConfigsFn = func() ([]*models.TTSChannel, error) {
+		close(loadStarted)
+		<-allowLoadToFinish
+		return nil, nil
+	}
+	b.listAllTTSRoleGrantGuildIDsFn = func() ([]string, error) {
+		return nil, nil
+	}
+	b.upsertTTSRoleGrantFn = func(grant *models.TTSRoleGrant) error {
+		if grant == nil || grant.GuildID != "guild-1" || grant.UserID != "user-1" || grant.RoleID != "role-1" {
+			t.Fatalf("unexpected tracked grant during reload: %+v", grant)
+		}
+		return nil
+	}
+
+	go func() {
+		loadDone <- b.loadPersistentTTSAccessData()
+	}()
+
+	<-loadStarted
+	if err := b.upsertTTSRoleGrant(&models.TTSRoleGrant{GuildID: "guild-1", UserID: "user-1", RoleID: "role-1", State: models.TTSRoleGrantStateTracked}); err != nil {
+		t.Fatalf("upsertTTSRoleGrant returned error during reload: %v", err)
+	}
+	close(allowLoadToFinish)
+
+	if err := <-loadDone; err != nil {
+		t.Fatalf("loadPersistentTTSAccessData returned error: %v", err)
+	}
+
+	scheduled := 0
+	b.scheduleGuildTTSAccessReconcileFn = func(guildID string) {
+		if guildID != "guild-1" {
+			t.Fatalf("unexpected guild reconcile schedule for %s", guildID)
+		}
+		scheduled++
+	}
+	b.scheduleGuildTTSAccessStartupReconcileFn = func(guildID string) {
+		if guildID != "guild-1" {
+			t.Fatalf("unexpected guild startup schedule for %s", guildID)
+		}
+		scheduled++
+	}
+
+	b.onGuildCreate(nil, &discordgo.GuildCreate{Guild: &discordgo.Guild{ID: "guild-1"}})
+
+	if scheduled != 1 {
+		t.Fatalf("expected guild-create reconcile to preserve tracked-grant interest written during reload, got %d schedules", scheduled)
+	}
+}
+
+func TestOnGuildCreateFailsOpenAfterPersistentInterestReloadError(t *testing.T) {
+	b := newTestBot()
+	b.listAllTTSChannelConfigsFn = func() ([]*models.TTSChannel, error) {
+		return nil, fmt.Errorf("boom")
+	}
+
+	if err := b.loadPersistentTTSAccessData(); err == nil {
+		t.Fatal("expected persistent interest reload to fail")
+	}
+
+	scheduled := 0
+	b.scheduleGuildTTSAccessReconcileFn = func(string) {
+		scheduled++
+	}
+	b.scheduleGuildTTSAccessStartupReconcileFn = func(string) {
+		scheduled++
+	}
+
+	b.onGuildCreate(nil, &discordgo.GuildCreate{Guild: &discordgo.Guild{ID: "guild-1"}})
+
+	if scheduled != 1 {
+		t.Fatalf("expected guild-create to fail open after persistent interest reload error, got %d schedules", scheduled)
 	}
 }
 
