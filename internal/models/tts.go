@@ -11,7 +11,7 @@ const (
 	TTSRoleGrantStateTracked = "tracked"
 )
 
-// TTSChannel stores the database model for a TTS-enabled channel.
+// TTSChannel stores the persisted guild-scoped TTS access configuration.
 type TTSChannel struct {
 	ID                int64     `db:"id"`
 	GuildID           string    `db:"guild_id"`
