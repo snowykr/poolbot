@@ -1889,9 +1889,6 @@ func (b *Bot) cachedGuildMember(guildID string, voiceState *discordgo.VoiceState
 		return fallbackMember, false, nil
 	}
 	if session == nil {
-		if fallbackMember != nil && len(fallbackMember.Roles) > 0 {
-			return fallbackMember, false, nil
-		}
 		return nil, false, fmt.Errorf("discord session is unavailable for guild %s TTS reconciliation", guildID)
 	}
 	if fallbackMember != nil {
