@@ -1238,6 +1238,64 @@ func TestOnVoiceStateUpdateSchedulesTrackedGrantCleanupWithPersistedTrackedGrant
 	}
 }
 
+func TestOnVoiceStateUpdateFailsOpenAfterFieldScopedConfigRefreshFailure(t *testing.T) {
+	b := newTestBot()
+	b.listAllTTSChannelConfigsFn = func() ([]*models.TTSChannel, error) {
+		return nil, nil
+	}
+	b.listAllTTSRoleGrantGuildIDsFn = func() ([]string, error) {
+		return nil, nil
+	}
+	if err := b.loadPersistentTTSAccessData(); err != nil {
+		t.Fatalf("loadPersistentTTSAccessData returned error: %v", err)
+	}
+
+	chatRoleID := "role-chat"
+	channelID := "tts-channel"
+	externalBotUserID := "tts-bot"
+	configLookups := 0
+	b.upsertTTSChatRoleIDFn = func(guildID, roleID string) error {
+		if guildID != "guild-1" || roleID != chatRoleID {
+			t.Fatalf("unexpected field upsert args: %s/%s", guildID, roleID)
+		}
+		return nil
+	}
+	b.getTTSChannelConfigFn = func(guildID string) (*models.TTSChannel, error) {
+		if guildID != "guild-1" {
+			t.Fatalf("unexpected TTS config lookup guild %s", guildID)
+		}
+		configLookups++
+		if configLookups == 1 {
+			return nil, fmt.Errorf("refresh failed")
+		}
+		return &models.TTSChannel{GuildID: guildID, ChannelID: &channelID, ExternalBotUserID: &externalBotUserID, ChatRoleID: &chatRoleID, Enabled: true}, nil
+	}
+	b.listTTSRoleGrantsFn = func(guildID string) ([]*models.TTSRoleGrant, error) {
+		t.Fatalf("expected active config retry path to avoid tracked-grant lookup for %s", guildID)
+		return nil, nil
+	}
+	scheduled := 0
+	b.scheduleGuildTTSAccessReconcileFn = func(guildID string) {
+		if guildID != "guild-1" {
+			t.Fatalf("unexpected guild reconcile schedule for %s", guildID)
+		}
+		scheduled++
+	}
+
+	if err := b.upsertTTSChatRoleID("guild-1", chatRoleID); err != nil {
+		t.Fatalf("upsertTTSChatRoleID returned error: %v", err)
+	}
+
+	b.onVoiceStateUpdate(nil, &discordgo.VoiceStateUpdate{VoiceState: &discordgo.VoiceState{GuildID: "guild-1", ChannelID: "voice-1", UserID: "user-1"}})
+
+	if scheduled != 1 {
+		t.Fatalf("expected live voice-state update to fail open after field-scoped config refresh failure, got %d schedules", scheduled)
+	}
+	if configLookups != 2 {
+		t.Fatalf("expected exactly 2 config lookups (failed refresh + live retry), got %d", configLookups)
+	}
+}
+
 func TestOnVoiceStateUpdateRetriesLiveReconcileWhenTTSConfigLookupFails(t *testing.T) {
 	b := newTestBot()
 	defer b.lifecycleCancel()
@@ -2865,6 +2923,61 @@ func TestOnGuildCreateSchedulesTTSReconcileWithPersistedTrackedGrantInterestAfte
 	}
 }
 
+func TestOnGuildCreateFailsOpenAfterFieldScopedConfigRefreshFailure(t *testing.T) {
+	b := newTestBot()
+	b.listAllTTSChannelConfigsFn = func() ([]*models.TTSChannel, error) {
+		return nil, nil
+	}
+	b.listAllTTSRoleGrantGuildIDsFn = func() ([]string, error) {
+		return nil, nil
+	}
+	if err := b.loadPersistentTTSAccessData(); err != nil {
+		t.Fatalf("loadPersistentTTSAccessData returned error: %v", err)
+	}
+
+	chatRoleID := "role-chat"
+	b.upsertTTSChatRoleIDFn = func(guildID, roleID string) error {
+		if guildID != "guild-1" || roleID != chatRoleID {
+			t.Fatalf("unexpected field upsert args: %s/%s", guildID, roleID)
+		}
+		return nil
+	}
+	configLookups := 0
+	b.getTTSChannelConfigFn = func(guildID string) (*models.TTSChannel, error) {
+		if guildID != "guild-1" {
+			t.Fatalf("unexpected TTS config lookup guild %s", guildID)
+		}
+		configLookups++
+		return nil, fmt.Errorf("refresh failed")
+	}
+	scheduled := 0
+	b.scheduleGuildTTSAccessReconcileFn = func(guildID string) {
+		if guildID != "guild-1" {
+			t.Fatalf("unexpected guild reconcile schedule for %s", guildID)
+		}
+		scheduled++
+	}
+	b.scheduleGuildTTSAccessStartupReconcileFn = func(guildID string) {
+		if guildID != "guild-1" {
+			t.Fatalf("unexpected guild startup schedule for %s", guildID)
+		}
+		scheduled++
+	}
+
+	if err := b.upsertTTSChatRoleID("guild-1", chatRoleID); err != nil {
+		t.Fatalf("upsertTTSChatRoleID returned error: %v", err)
+	}
+
+	b.onGuildCreate(nil, &discordgo.GuildCreate{Guild: &discordgo.Guild{ID: "guild-1"}})
+
+	if scheduled != 1 {
+		t.Fatalf("expected guild-create to fail open after field-scoped config refresh failure, got %d schedules", scheduled)
+	}
+	if configLookups != 1 {
+		t.Fatalf("expected exactly 1 config lookup for the failed post-write refresh, got %d", configLookups)
+	}
+}
+
 func TestOnGuildCreateFailsOpenBeforePersistentInterestLoads(t *testing.T) {
 	b := newTestBot()
 	scheduled := 0
@@ -3129,6 +3242,116 @@ func TestLoadPersistentTTSAccessDataPreservesTrackedGrantWriteDuringReload(t *te
 
 	if scheduled != 1 {
 		t.Fatalf("expected guild-create reconcile to preserve tracked-grant interest written during reload, got %d schedules", scheduled)
+	}
+}
+
+func TestLoadPersistentTTSAccessDataPreservesStaleConfigInterestWriteDuringReload(t *testing.T) {
+	b := newTestBot()
+	loadStarted := make(chan struct{})
+	allowLoadToFinish := make(chan struct{})
+	loadDone := make(chan error, 1)
+
+	b.listAllTTSChannelConfigsFn = func() ([]*models.TTSChannel, error) {
+		close(loadStarted)
+		<-allowLoadToFinish
+		return nil, nil
+	}
+	b.listAllTTSRoleGrantGuildIDsFn = func() ([]string, error) {
+		return nil, nil
+	}
+	b.upsertTTSChatRoleIDFn = func(guildID, roleID string) error {
+		if guildID != "guild-1" || roleID != "role-1" {
+			t.Fatalf("unexpected chat-role upsert during reload: %s/%s", guildID, roleID)
+		}
+		return nil
+	}
+	b.getTTSChannelConfigFn = func(guildID string) (*models.TTSChannel, error) {
+		if guildID != "guild-1" {
+			t.Fatalf("unexpected TTS config lookup guild during stale write reload: %s", guildID)
+		}
+		return nil, fmt.Errorf("refresh failed")
+	}
+
+	go func() {
+		loadDone <- b.loadPersistentTTSAccessData()
+	}()
+
+	<-loadStarted
+	if err := b.upsertTTSChatRoleID("guild-1", "role-1"); err != nil {
+		t.Fatalf("upsertTTSChatRoleID returned error during reload: %v", err)
+	}
+	close(allowLoadToFinish)
+
+	if err := <-loadDone; err != nil {
+		t.Fatalf("loadPersistentTTSAccessData returned error: %v", err)
+	}
+
+	scheduled := 0
+	b.scheduleGuildTTSAccessReconcileFn = func(guildID string) {
+		if guildID != "guild-1" {
+			t.Fatalf("unexpected guild reconcile schedule for %s", guildID)
+		}
+		scheduled++
+	}
+	b.scheduleGuildTTSAccessStartupReconcileFn = func(guildID string) {
+		if guildID != "guild-1" {
+			t.Fatalf("unexpected guild startup schedule for %s", guildID)
+		}
+		scheduled++
+	}
+
+	b.onGuildCreate(nil, &discordgo.GuildCreate{Guild: &discordgo.Guild{ID: "guild-1"}})
+
+	if scheduled != 1 {
+		t.Fatalf("expected guild-create reconcile to preserve stale config interest written during reload, got %d schedules", scheduled)
+	}
+}
+
+func TestSetTTSAccessGuildTrackedGrantInterestDoesNotDropStaleConfigInterest(t *testing.T) {
+	b := newTestBot()
+	b.ttsAccessInterestedGuildsReady = true
+	b.markTTSAccessGuildConfigInterestStale("guild-1")
+
+	b.setTTSAccessGuildTrackedGrantInterest("guild-1", false)
+
+	if !b.shouldScheduleGuildCreateTTSAccessReconcile("guild-1") {
+		t.Fatal("expected stale config interest to keep guild-create scheduling enabled after tracked-grant cleanup")
+	}
+	b.ttsAccessInterestedGuildsMux.RLock()
+	state, ok := b.ttsAccessInterestedGuilds["guild-1"]
+	b.ttsAccessInterestedGuildsMux.RUnlock()
+	if !ok {
+		t.Fatal("expected stale config interest entry to remain in cache")
+	}
+	if !state.configInterestStale {
+		t.Fatal("expected stale config interest flag to remain set")
+	}
+}
+
+func TestReplaceTTSChannelConfigClearsStaleConfigInterest(t *testing.T) {
+	b := newTestBot()
+	b.ttsAccessInterestedGuildsReady = true
+	b.markTTSAccessGuildConfigInterestStale("guild-1")
+	b.replaceTTSChannelConfigFn = func(config *models.TTSChannelConfig) error {
+		if config == nil || config.GuildID != "guild-1" {
+			t.Fatalf("unexpected replace config args: %+v", config)
+		}
+		return nil
+	}
+	channelID := "channel-1"
+
+	if err := b.replaceTTSChannelConfig(&models.TTSChannelConfig{GuildID: "guild-1", ChannelID: &channelID, Enabled: true}); err != nil {
+		t.Fatalf("replaceTTSChannelConfig returned error: %v", err)
+	}
+
+	if b.shouldScheduleGuildCreateTTSAccessReconcile("guild-1") {
+		t.Fatal("expected successful partial config write to clear stale fail-open state")
+	}
+	b.ttsAccessInterestedGuildsMux.RLock()
+	_, ok := b.ttsAccessInterestedGuilds["guild-1"]
+	b.ttsAccessInterestedGuildsMux.RUnlock()
+	if ok {
+		t.Fatal("expected known-uninterested guild to be removed from ready cache after stale state clears")
 	}
 }
 

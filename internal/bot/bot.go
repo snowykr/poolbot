@@ -176,6 +176,7 @@ type guildTTSAccessReconcileState struct {
 type ttsAccessInterestedGuildState struct {
 	hasConfig             bool
 	hasTrackedGrant       bool
+	configInterestStale   bool
 	configInterestTouched bool
 	grantInterestTouched  bool
 }
@@ -875,7 +876,7 @@ func (b *Bot) shouldScheduleLiveGuildTTSAccessReconcile(guildID string) (bool, e
 	interestedState := b.ttsAccessInterestedGuilds[guildID]
 	interestedReady := b.ttsAccessInterestedGuildsReady
 	b.ttsAccessInterestedGuildsMux.RUnlock()
-	if interestedReady && !interestedState.hasConfig && !interestedState.hasTrackedGrant {
+	if interestedReady && !interestedState.configInterestStale && !interestedState.hasConfig && !interestedState.hasTrackedGrant {
 		return false, nil
 	}
 
@@ -1026,6 +1027,7 @@ func (b *Bot) replaceTTSAccessInterestedGuilds(interestedGuilds map[string]ttsAc
 		state := interestedGuilds[guildID]
 		if currentState.configInterestTouched {
 			state.hasConfig = currentState.hasConfig
+			state.configInterestStale = currentState.configInterestStale
 		}
 		if currentState.grantInterestTouched {
 			state.hasTrackedGrant = currentState.hasTrackedGrant
@@ -1051,9 +1053,10 @@ func (b *Bot) setTTSAccessGuildConfigInterest(guildID string, hasConfig bool) {
 	}
 	state := b.ttsAccessInterestedGuilds[guildID]
 	state.hasConfig = hasConfig
+	state.configInterestStale = false
 	state.configInterestTouched = true
 	ready := b.ttsAccessInterestedGuildsReady
-	if !state.hasConfig && !state.hasTrackedGrant {
+	if !state.hasConfig && !state.hasTrackedGrant && !state.configInterestStale {
 		if !ready {
 			b.ttsAccessInterestedGuilds[guildID] = state
 		} else {
@@ -1082,6 +1085,23 @@ func (b *Bot) markTTSAccessGuildHasTrackedGrant(guildID string) {
 	b.ttsAccessInterestedGuildsMux.Unlock()
 }
 
+func (b *Bot) markTTSAccessGuildConfigInterestStale(guildID string) {
+	guildID = strings.TrimSpace(guildID)
+	if guildID == "" {
+		return
+	}
+
+	b.ttsAccessInterestedGuildsMux.Lock()
+	if b.ttsAccessInterestedGuilds == nil {
+		b.ttsAccessInterestedGuilds = make(map[string]ttsAccessInterestedGuildState)
+	}
+	state := b.ttsAccessInterestedGuilds[guildID]
+	state.configInterestStale = true
+	state.configInterestTouched = true
+	b.ttsAccessInterestedGuilds[guildID] = state
+	b.ttsAccessInterestedGuildsMux.Unlock()
+}
+
 func (b *Bot) setTTSAccessGuildTrackedGrantInterest(guildID string, hasTrackedGrant bool) {
 	guildID = strings.TrimSpace(guildID)
 	if guildID == "" {
@@ -1096,7 +1116,7 @@ func (b *Bot) setTTSAccessGuildTrackedGrantInterest(guildID string, hasTrackedGr
 	state.hasTrackedGrant = hasTrackedGrant
 	state.grantInterestTouched = true
 	ready := b.ttsAccessInterestedGuildsReady
-	if !state.hasConfig && !state.hasTrackedGrant {
+	if !state.hasConfig && !state.hasTrackedGrant && !state.configInterestStale {
 		if !ready {
 			b.ttsAccessInterestedGuilds[guildID] = state
 		} else {
@@ -1161,7 +1181,7 @@ func (b *Bot) shouldScheduleGuildCreateTTSAccessReconcile(guildID string) bool {
 	}
 
 	state := b.ttsAccessInterestedGuilds[guildID]
-	return state.hasConfig || state.hasTrackedGrant
+	return state.configInterestStale || state.hasConfig || state.hasTrackedGrant
 }
 
 func (b *Bot) replaceTTSChannelConfig(config *models.TTSChannelConfig) error {
@@ -1194,6 +1214,7 @@ func (b *Bot) upsertTTSChannelID(guildID, channelID string) error {
 		if err := b.upsertTTSChannelIDFn(guildID, channelID); err != nil {
 			return err
 		}
+		b.markTTSAccessGuildConfigInterestStale(guildID)
 		if err := b.refreshTTSAccessGuildConfigInterest(guildID); err != nil {
 			logger.Warn("Failed to refresh TTS config interest for guild %s after channel write: %v", guildID, err)
 		}
@@ -1206,6 +1227,7 @@ func (b *Bot) upsertTTSChannelID(guildID, channelID string) error {
 	if err := b.db.UpsertTTSChannelID(guildID, channelID); err != nil {
 		return err
 	}
+	b.markTTSAccessGuildConfigInterestStale(guildID)
 	if err := b.refreshTTSAccessGuildConfigInterest(guildID); err != nil {
 		logger.Warn("Failed to refresh TTS config interest for guild %s after channel write: %v", guildID, err)
 	}
@@ -1217,6 +1239,7 @@ func (b *Bot) upsertTTSExternalBotUserID(guildID, userID string) error {
 		if err := b.upsertTTSExternalBotUserIDFn(guildID, userID); err != nil {
 			return err
 		}
+		b.markTTSAccessGuildConfigInterestStale(guildID)
 		if err := b.refreshTTSAccessGuildConfigInterest(guildID); err != nil {
 			logger.Warn("Failed to refresh TTS config interest for guild %s after external bot write: %v", guildID, err)
 		}
@@ -1229,6 +1252,7 @@ func (b *Bot) upsertTTSExternalBotUserID(guildID, userID string) error {
 	if err := b.db.UpsertTTSExternalBotUserID(guildID, userID); err != nil {
 		return err
 	}
+	b.markTTSAccessGuildConfigInterestStale(guildID)
 	if err := b.refreshTTSAccessGuildConfigInterest(guildID); err != nil {
 		logger.Warn("Failed to refresh TTS config interest for guild %s after external bot write: %v", guildID, err)
 	}
@@ -1240,6 +1264,7 @@ func (b *Bot) upsertTTSChatRoleID(guildID, roleID string) error {
 		if err := b.upsertTTSChatRoleIDFn(guildID, roleID); err != nil {
 			return err
 		}
+		b.markTTSAccessGuildConfigInterestStale(guildID)
 		if err := b.refreshTTSAccessGuildConfigInterest(guildID); err != nil {
 			logger.Warn("Failed to refresh TTS config interest for guild %s after chat-role write: %v", guildID, err)
 		}
@@ -1252,6 +1277,7 @@ func (b *Bot) upsertTTSChatRoleID(guildID, roleID string) error {
 	if err := b.db.UpsertTTSChatRoleID(guildID, roleID); err != nil {
 		return err
 	}
+	b.markTTSAccessGuildConfigInterestStale(guildID)
 	if err := b.refreshTTSAccessGuildConfigInterest(guildID); err != nil {
 		logger.Warn("Failed to refresh TTS config interest for guild %s after chat-role write: %v", guildID, err)
 	}
