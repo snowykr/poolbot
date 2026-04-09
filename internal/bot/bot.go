@@ -197,6 +197,12 @@ type retryableTTSAccessConfigLookupError struct {
 	err     error
 }
 
+type retryableTTSRoleGrantCleanupError struct {
+	guildID                string
+	err                    error
+	skippedTrackedGrantIDs map[string]struct{}
+}
+
 func (e *retryableTTSAccessConfigLookupError) Error() string {
 	if e == nil {
 		return "retryable TTS access config lookup error"
@@ -209,6 +215,24 @@ func (e *retryableTTSAccessConfigLookupError) Unwrap() error {
 		return nil
 	}
 	return e.err
+}
+
+func (e *retryableTTSRoleGrantCleanupError) Error() string {
+	if e == nil {
+		return "retryable TTS role grant cleanup error"
+	}
+	return fmt.Sprintf("failed to clean up tracked TTS role grant for guild %s: %v", e.guildID, e.err)
+}
+
+func (e *retryableTTSRoleGrantCleanupError) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	return e.err
+}
+
+func trackedTTSRoleGrantKey(userID, roleID string) string {
+	return strings.TrimSpace(userID) + "\x00" + strings.TrimSpace(roleID)
 }
 
 func newInactiveStartupRestoreSnapshot(interval int, lastActivity *time.Time) inactiveStartupRestoreSnapshot {
@@ -1301,6 +1325,10 @@ func (b *Bot) reconcileGuildTTSAccessWithCleanupMode(guildID string, allowTracke
 }
 
 func (b *Bot) reconcileGuildTTSAccessWithContext(ctx context.Context, guildID string, allowTrackedGrantCleanup bool) error {
+	return b.reconcileGuildTTSAccessWithContextAndSkipSet(ctx, guildID, allowTrackedGrantCleanup, nil)
+}
+
+func (b *Bot) reconcileGuildTTSAccessWithContextAndSkipSet(ctx context.Context, guildID string, allowTrackedGrantCleanup bool, skippedTrackedGrantIDs map[string]struct{}) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -1353,6 +1381,8 @@ func (b *Bot) reconcileGuildTTSAccessWithContext(ctx context.Context, guildID st
 	trackedGrantCleanupAllowed := !active || allowTrackedGrantCleanup
 	existingChatRoleGrantByUser := make(map[string]*models.TTSRoleGrant, len(trackedGrants))
 
+	var retryableCleanupErr error
+	nonRetryableCleanupGrantIDs := make(map[string]struct{})
 	for _, grant := range trackedGrants {
 		if grant == nil {
 			continue
@@ -1470,6 +1500,7 @@ func (b *Bot) reconcileGuildTTSAccessWithContext(ctx context.Context, guildID st
 
 		grantUserID := strings.TrimSpace(grant.UserID)
 		grantRoleID := strings.TrimSpace(grant.RoleID)
+		grantKey := trackedTTSRoleGrantKey(grantUserID, grantRoleID)
 		if grantUserID == "" || grantRoleID == "" {
 			return fmt.Errorf("tracked TTS role grant for guild %s is missing user or role ID", guildID)
 		}
@@ -1484,6 +1515,9 @@ func (b *Bot) reconcileGuildTTSAccessWithContext(ctx context.Context, guildID st
 		if !trackedGrantCleanupAllowed {
 			continue
 		}
+		if _, skipped := skippedTrackedGrantIDs[grantKey]; skipped {
+			continue
+		}
 
 		if err := ctx.Err(); err != nil {
 			return err
@@ -1491,14 +1525,28 @@ func (b *Bot) reconcileGuildTTSAccessWithContext(ctx context.Context, guildID st
 		if err := b.removeMemberRole(guildID, grantUserID, grantRoleID); err != nil {
 			if isTerminalTTSRoleRemovalError(err) {
 				logger.Warn("Failed to remove tracked TTS role %s from user %s in guild %s during reconcile because Discord reported terminal state; deleting tracked grant anyway: %v", grantRoleID, grantUserID, guildID, err)
+			} else if isRetryableTTSRoleRemovalError(err) {
+				logger.Warn("Failed to remove tracked TTS role %s from user %s in guild %s during reconcile; keeping tracked grant for bounded retry: %v", grantRoleID, grantUserID, guildID, err)
+				if retryableCleanupErr == nil {
+					retryableCleanupErr = &retryableTTSRoleGrantCleanupError{guildID: guildID, err: err}
+				}
+				continue
 			} else {
-				logger.Warn("Failed to remove tracked TTS role %s from user %s in guild %s during reconcile: %v", grantRoleID, grantUserID, guildID, err)
+				logger.Warn("Failed to remove tracked TTS role %s from user %s in guild %s during reconcile; keeping tracked grant until a future config or permission change: %v", grantRoleID, grantUserID, guildID, err)
+				nonRetryableCleanupGrantIDs[grantKey] = struct{}{}
 				continue
 			}
 		}
 		if err := b.deleteTTSRoleGrant(guildID, grantUserID, grantRoleID); err != nil {
 			return fmt.Errorf("failed to delete tracked TTS role grant %s for user %s in guild %s: %w", grantRoleID, grantUserID, guildID, err)
 		}
+	}
+
+	if retryableCleanupErr != nil {
+		if retryableCleanup, ok := retryableCleanupErr.(*retryableTTSRoleGrantCleanupError); ok {
+			retryableCleanup.skippedTrackedGrantIDs = nonRetryableCleanupGrantIDs
+		}
+		return retryableCleanupErr
 	}
 
 	return nil
@@ -2047,16 +2095,28 @@ func (b *Bot) hasInFlightGuildTTSAccessReconcile(guildID string) bool {
 
 func (b *Bot) runGuildTTSAccessReconcile(ctx context.Context, guildID string, allowTrackedGrantCleanup bool) error {
 	failures := 0
+	skippedTrackedGrantIDs := make(map[string]struct{})
 
 	for {
-		err := b.reconcileGuildTTSAccessWithContext(ctx, guildID, allowTrackedGrantCleanup)
-		if err == nil || ctx.Err() != nil || !allowTrackedGrantCleanup {
+		err := b.reconcileGuildTTSAccessWithContextAndSkipSet(ctx, guildID, allowTrackedGrantCleanup, skippedTrackedGrantIDs)
+		if err == nil || ctx.Err() != nil {
 			return err
 		}
 
 		var retryableErr *retryableTTSAccessConfigLookupError
-		if !stdErrors.As(err, &retryableErr) {
-			return err
+		if stdErrors.As(err, &retryableErr) {
+			if !allowTrackedGrantCleanup {
+				return err
+			}
+		} else {
+			var retryableCleanupErr *retryableTTSRoleGrantCleanupError
+			if !stdErrors.As(err, &retryableCleanupErr) {
+				return err
+			}
+			for grantKey := range retryableCleanupErr.skippedTrackedGrantIDs {
+				skippedTrackedGrantIDs[grantKey] = struct{}{}
+			}
+			retryableErr = &retryableTTSAccessConfigLookupError{guildID: retryableCleanupErr.guildID, err: retryableCleanupErr.Unwrap()}
 		}
 		if failures >= maxLiveTTSAccessConfigLookupRetries {
 			return err
@@ -2064,7 +2124,7 @@ func (b *Bot) runGuildTTSAccessReconcile(ctx context.Context, guildID string, al
 
 		delay := computeTimerRetryDelay(failures)
 		failures++
-		logger.Warn("Retrying live TTS access reconcile for guild %s after config lookup failed: %v", guildID, retryableErr.Unwrap())
+		logger.Warn("Retrying live TTS access reconcile for guild %s after retryable failure: %v", guildID, retryableErr.Unwrap())
 		if !b.waitForCleanupDelay(ctx, delay) {
 			if ctx.Err() != nil {
 				return ctx.Err()
@@ -2494,6 +2554,24 @@ func isTerminalTTSRoleRemovalError(err error) bool {
 	}
 
 	return restErr.Response.StatusCode == http.StatusNotFound
+}
+
+func isRetryableTTSRoleRemovalError(err error) bool {
+	if err == nil || isTerminalTTSRoleRemovalError(err) {
+		return false
+	}
+
+	var restErr *discordgo.RESTError
+	if !stdErrors.As(err, &restErr) || restErr == nil || restErr.Response == nil {
+		return true
+	}
+
+	switch restErr.Response.StatusCode {
+	case http.StatusRequestTimeout, http.StatusTooManyRequests:
+		return true
+	default:
+		return restErr.Response.StatusCode >= http.StatusInternalServerError
+	}
 }
 
 func isDiscordRESTErrorCode(err error, codes ...int) bool {

@@ -3354,22 +3354,27 @@ func TestRunPersistentDataRecoveryRetriesTTSAccessLoad(t *testing.T) {
 	}
 }
 
-func TestReconcileTTSAccessLogsAndKeepsTrackedGrantOnRemoveFailure(t *testing.T) {
+func TestRunGuildTTSAccessRetriesTransientTrackedGrantCleanupFailure(t *testing.T) {
 	b := newTestBot()
 	b.getTTSChannelConfigFn = func(guildID string) (*models.TTSChannel, error) {
 		return nil, nil
 	}
+	grants := []*models.TTSRoleGrant{
+		{GuildID: "guild-1", UserID: "retry-user", RoleID: "role-chat-retry"},
+		{GuildID: "guild-1", UserID: "cleanup-user", RoleID: "role-chat-cleanup"},
+	}
 	b.listTTSRoleGrantsFn = func(guildID string) ([]*models.TTSRoleGrant, error) {
-		return []*models.TTSRoleGrant{
-			{GuildID: guildID, UserID: "retry-user", RoleID: "role-chat-retry"},
-			{GuildID: guildID, UserID: "cleanup-user", RoleID: "role-chat-cleanup"},
-		}, nil
+		return grants, nil
 	}
 
-	removeCalls := make(map[string]string)
+	removeCalls := make(map[string]int)
 	b.removeMemberRoleFn = func(guildID, userID, roleID string) error {
-		removeCalls[userID] = roleID
+		removeCalls[userID]++
 		if userID == "retry-user" {
+			if removeCalls[userID] == 1 {
+				return fmt.Errorf("discord remove failed")
+			}
+		} else if userID != "cleanup-user" {
 			return fmt.Errorf("discord remove failed")
 		}
 		return nil
@@ -3377,18 +3382,117 @@ func TestReconcileTTSAccessLogsAndKeepsTrackedGrantOnRemoveFailure(t *testing.T)
 	deletedGrants := make(map[string]string)
 	b.deleteTTSRoleGrantFn = func(guildID, userID, roleID string) error {
 		deletedGrants[userID] = roleID
+		filtered := grants[:0]
+		for _, grant := range grants {
+			if grant == nil || grant.UserID == userID && grant.RoleID == roleID {
+				continue
+			}
+			filtered = append(filtered, grant)
+		}
+		grants = filtered
 		return nil
 	}
-
-	if err := b.reconcileGuildTTSAccess("guild-1"); err != nil {
-		t.Fatalf("reconcileGuildTTSAccess returned error: %v", err)
+	waitCalls := 0
+	b.cleanupWaitFn = func(ctx context.Context, delay time.Duration) bool {
+		waitCalls++
+		if delay != computeTimerRetryDelay(0) {
+			t.Fatalf("expected first retry delay %v, got %v", computeTimerRetryDelay(0), delay)
+		}
+		return true
 	}
 
-	if len(removeCalls) != 2 || removeCalls["retry-user"] != "role-chat-retry" || removeCalls["cleanup-user"] != "role-chat-cleanup" {
-		t.Fatalf("expected reconcile to continue tracked removals after one failure, got %v", removeCalls)
+	if err := b.runGuildTTSAccessReconcile(context.Background(), "guild-1", false); err != nil {
+		t.Fatalf("runGuildTTSAccessReconcile returned error: %v", err)
 	}
-	if len(deletedGrants) != 1 || deletedGrants["cleanup-user"] != "role-chat-cleanup" {
-		t.Fatalf("expected failed tracked removal to keep its grant row for retry, got %v", deletedGrants)
+
+	if len(removeCalls) != 2 || removeCalls["retry-user"] != 2 || removeCalls["cleanup-user"] != 1 {
+		t.Fatalf("expected retry-user cleanup to retry once and cleanup-user to run once, got %v", removeCalls)
+	}
+	if waitCalls != 1 {
+		t.Fatalf("expected one retry wait after transient cleanup failure, got %d", waitCalls)
+	}
+	if len(deletedGrants) != 2 || deletedGrants["cleanup-user"] != "role-chat-cleanup" || deletedGrants["retry-user"] != "role-chat-retry" {
+		t.Fatalf("expected both tracked grants to be deleted after retryable cleanup recovered, got %v", deletedGrants)
+	}
+	if len(grants) != 0 {
+		t.Fatalf("expected cleanup retry to drain tracked grants, got %+v", grants)
+	}
+}
+
+func TestRunGuildTTSAccessRetrySkipsPermanentCleanupFailuresAfterFirstPass(t *testing.T) {
+	b := newTestBot()
+	b.getTTSChannelConfigFn = func(guildID string) (*models.TTSChannel, error) {
+		return nil, nil
+	}
+	grants := []*models.TTSRoleGrant{
+		{GuildID: "guild-1", UserID: "retry-user", RoleID: "role-chat-retry"},
+		{GuildID: "guild-1", UserID: "permanent-user", RoleID: "role-chat-permanent"},
+		{GuildID: "guild-1", UserID: "cleanup-user", RoleID: "role-chat-cleanup"},
+	}
+	b.listTTSRoleGrantsFn = func(guildID string) ([]*models.TTSRoleGrant, error) {
+		return grants, nil
+	}
+
+	removeCalls := make(map[string]int)
+	b.removeMemberRoleFn = func(guildID, userID, roleID string) error {
+		removeCalls[userID]++
+		switch userID {
+		case "retry-user":
+			if removeCalls[userID] == 1 {
+				return fmt.Errorf("discord remove failed")
+			}
+			return nil
+		case "permanent-user":
+			return &discordgo.RESTError{
+				Response: &http.Response{StatusCode: http.StatusForbidden},
+				Message:  &discordgo.APIErrorMessage{Code: discordgo.ErrCodeMissingPermissions, Message: "Missing Permissions"},
+			}
+		case "cleanup-user":
+			return nil
+		default:
+			return fmt.Errorf("unexpected user %s", userID)
+		}
+	}
+	deletedGrants := make(map[string]string)
+	b.deleteTTSRoleGrantFn = func(guildID, userID, roleID string) error {
+		deletedGrants[userID] = roleID
+		filtered := grants[:0]
+		for _, grant := range grants {
+			if grant == nil || grant.UserID == userID && grant.RoleID == roleID {
+				continue
+			}
+			filtered = append(filtered, grant)
+		}
+		grants = filtered
+		return nil
+	}
+	waitCalls := 0
+	b.cleanupWaitFn = func(ctx context.Context, delay time.Duration) bool {
+		waitCalls++
+		if delay != computeTimerRetryDelay(0) {
+			t.Fatalf("expected first retry delay %v, got %v", computeTimerRetryDelay(0), delay)
+		}
+		return true
+	}
+
+	if err := b.runGuildTTSAccessReconcile(context.Background(), "guild-1", false); err != nil {
+		t.Fatalf("runGuildTTSAccessReconcile returned error: %v", err)
+	}
+
+	if len(removeCalls) != 3 || removeCalls["retry-user"] != 2 || removeCalls["permanent-user"] != 1 || removeCalls["cleanup-user"] != 1 {
+		t.Fatalf("expected retry to skip permanent cleanup after first pass, got %v", removeCalls)
+	}
+	if waitCalls != 1 {
+		t.Fatalf("expected one retry wait after mixed cleanup failures, got %d", waitCalls)
+	}
+	if len(deletedGrants) != 2 || deletedGrants["retry-user"] != "role-chat-retry" || deletedGrants["cleanup-user"] != "role-chat-cleanup" {
+		t.Fatalf("expected retryable and clean grants to be deleted, got %v", deletedGrants)
+	}
+	if _, deletedPermanent := deletedGrants["permanent-user"]; deletedPermanent {
+		t.Fatalf("expected permanent cleanup failure to keep its grant, got %v", deletedGrants)
+	}
+	if len(grants) != 1 || grants[0].UserID != "permanent-user" {
+		t.Fatalf("expected only permanent grant to remain tracked, got %+v", grants)
 	}
 }
 
