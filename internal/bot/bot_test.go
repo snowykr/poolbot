@@ -1131,6 +1131,37 @@ func TestOnVoiceStateUpdateSkipsGuildWithoutActiveTTSAccessConfig(t *testing.T) 
 	b.onVoiceStateUpdate(nil, &discordgo.VoiceStateUpdate{VoiceState: &discordgo.VoiceState{GuildID: "guild-1", ChannelID: "voice-1", UserID: "user-1"}})
 }
 
+func TestOnVoiceStateUpdateSchedulesTrackedGrantCleanupWithoutActiveTTSConfig(t *testing.T) {
+	b := newTestBot()
+	b.getTTSChannelConfigFn = func(guildID string) (*models.TTSChannel, error) {
+		if guildID != "guild-1" {
+			t.Fatalf("unexpected TTS config lookup guild %s", guildID)
+		}
+		channelID := "tts-channel"
+		return &models.TTSChannel{GuildID: guildID, ChannelID: &channelID, Enabled: true}, nil
+	}
+	b.listTTSRoleGrantsFn = func(guildID string) ([]*models.TTSRoleGrant, error) {
+		if guildID != "guild-1" {
+			t.Fatalf("unexpected tracked-grant lookup guild %s", guildID)
+		}
+		return []*models.TTSRoleGrant{{GuildID: guildID, UserID: "tracked-user", RoleID: "role-chat", State: models.TTSRoleGrantStateTracked}}, nil
+	}
+
+	called := false
+	b.scheduleGuildTTSAccessReconcileFn = func(guildID string) {
+		called = true
+		if guildID != "guild-1" {
+			t.Fatalf("expected tracked-grant cleanup scheduling for guild-1, got %s", guildID)
+		}
+	}
+
+	b.onVoiceStateUpdate(nil, &discordgo.VoiceStateUpdate{VoiceState: &discordgo.VoiceState{GuildID: "guild-1", ChannelID: "voice-1", UserID: "user-1"}})
+
+	if !called {
+		t.Fatal("expected inactive TTS config with tracked grants to still schedule live reconcile cleanup")
+	}
+}
+
 func TestOnVoiceStateUpdateRetriesLiveReconcileWhenTTSConfigLookupFails(t *testing.T) {
 	b := newTestBot()
 	defer b.lifecycleCancel()

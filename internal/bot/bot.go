@@ -851,7 +851,21 @@ func (b *Bot) shouldScheduleLiveGuildTTSAccessReconcile(guildID string) (bool, e
 	}
 
 	active, _, _ := activeTTSAccessConfigIDs(config)
-	return active, nil
+	if active {
+		return true, nil
+	}
+
+	grants, err := b.listTTSRoleGrants(guildID)
+	if err != nil {
+		return false, err
+	}
+	for _, grant := range grants {
+		if grant != nil {
+			return true, nil
+		}
+	}
+
+	return false, nil
 }
 
 func normalizePersistedCleanupConfig(rawMode string, interval int) (string, error) {
