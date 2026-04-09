@@ -1162,6 +1162,79 @@ func TestOnVoiceStateUpdateSchedulesTrackedGrantCleanupWithoutActiveTTSConfig(t 
 	}
 }
 
+func TestOnVoiceStateUpdateSkipsLivePreflightWithoutPersistedInterestAfterLoad(t *testing.T) {
+	b := newTestBot()
+	b.listAllTTSChannelConfigsFn = func() ([]*models.TTSChannel, error) {
+		return nil, nil
+	}
+	b.listAllTTSRoleGrantGuildIDsFn = func() ([]string, error) {
+		return nil, nil
+	}
+	b.getTTSChannelConfigFn = func(guildID string) (*models.TTSChannel, error) {
+		t.Fatalf("expected no live TTS config lookup for uninterested guild %s after persisted interest load", guildID)
+		return nil, nil
+	}
+	b.listTTSRoleGrantsFn = func(guildID string) ([]*models.TTSRoleGrant, error) {
+		t.Fatalf("expected no tracked-grant lookup for uninterested guild %s after persisted interest load", guildID)
+		return nil, nil
+	}
+	scheduled := 0
+	b.scheduleGuildTTSAccessReconcileFn = func(string) {
+		scheduled++
+	}
+
+	if err := b.loadPersistentTTSAccessData(); err != nil {
+		t.Fatalf("loadPersistentTTSAccessData returned error: %v", err)
+	}
+
+	b.onVoiceStateUpdate(nil, &discordgo.VoiceStateUpdate{VoiceState: &discordgo.VoiceState{GuildID: "guild-1", ChannelID: "voice-1", UserID: "user-1"}})
+
+	if scheduled != 0 {
+		t.Fatalf("expected no live reconcile scheduling for uninterested guild after persisted interest load, got %d", scheduled)
+	}
+}
+
+func TestOnVoiceStateUpdateSchedulesTrackedGrantCleanupWithPersistedTrackedGrantInterestAfterLoad(t *testing.T) {
+	b := newTestBot()
+	b.listAllTTSChannelConfigsFn = func() ([]*models.TTSChannel, error) {
+		return nil, nil
+	}
+	b.listAllTTSRoleGrantGuildIDsFn = func() ([]string, error) {
+		return []string{"guild-1"}, nil
+	}
+	b.getTTSChannelConfigFn = func(guildID string) (*models.TTSChannel, error) {
+		if guildID != "guild-1" {
+			t.Fatalf("unexpected TTS config lookup guild %s", guildID)
+		}
+		channelID := "tts-channel"
+		return &models.TTSChannel{GuildID: guildID, ChannelID: &channelID, Enabled: true}, nil
+	}
+	b.listTTSRoleGrantsFn = func(guildID string) ([]*models.TTSRoleGrant, error) {
+		if guildID != "guild-1" {
+			t.Fatalf("unexpected tracked-grant lookup guild %s", guildID)
+		}
+		return []*models.TTSRoleGrant{{GuildID: guildID, UserID: "tracked-user", RoleID: "role-chat", State: models.TTSRoleGrantStateTracked}}, nil
+	}
+	scheduled := 0
+	b.scheduleGuildTTSAccessReconcileFn = func(guildID string) {
+		if guildID != "guild-1" {
+			t.Fatalf("unexpected guild reconcile schedule for %s", guildID)
+		}
+		scheduled++
+	}
+
+	if err := b.loadPersistentTTSAccessData(); err != nil {
+		t.Fatalf("loadPersistentTTSAccessData returned error: %v", err)
+	}
+	scheduled = 0
+
+	b.onVoiceStateUpdate(nil, &discordgo.VoiceStateUpdate{VoiceState: &discordgo.VoiceState{GuildID: "guild-1", ChannelID: "voice-1", UserID: "user-1"}})
+
+	if scheduled != 1 {
+		t.Fatalf("expected tracked-grant interest to keep live cleanup scheduling after persisted interest load, got %d", scheduled)
+	}
+}
+
 func TestOnVoiceStateUpdateRetriesLiveReconcileWhenTTSConfigLookupFails(t *testing.T) {
 	b := newTestBot()
 	defer b.lifecycleCancel()

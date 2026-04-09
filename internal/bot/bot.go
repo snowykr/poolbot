@@ -845,6 +845,14 @@ func (b *Bot) shouldScheduleLiveGuildTTSAccessReconcile(guildID string) (bool, e
 		return false, nil
 	}
 
+	b.ttsAccessInterestedGuildsMux.RLock()
+	interestedState := b.ttsAccessInterestedGuilds[guildID]
+	interestedReady := b.ttsAccessInterestedGuildsReady
+	b.ttsAccessInterestedGuildsMux.RUnlock()
+	if interestedReady && !interestedState.hasConfig && !interestedState.hasTrackedGrant {
+		return false, nil
+	}
+
 	config, err := b.getTTSChannelConfig(guildID)
 	if err != nil {
 		return false, err
