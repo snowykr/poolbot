@@ -1278,6 +1278,10 @@ func (b *Bot) handleTTSChatRole(s *discordgo.Session, i *discordgo.InteractionCr
 		b.followUpWithEmbed(s, i, "❌ 오류", "역할을 찾을 수 없습니다.", 0xED4245)
 		return
 	}
+	if strings.TrimSpace(selectedRole.ID) == guildID {
+		b.followUpWithEmbed(s, i, "❌ 오류", "선택한 역할은 @everyone 역할이라 채팅 역할로 설정할 수 없습니다.", 0xED4245)
+		return
+	}
 
 	hasManageRoles, assignable, err := b.canAssignRole(s, guildID, selectedRole)
 	if err != nil {

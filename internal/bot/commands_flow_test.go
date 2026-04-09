@@ -1678,6 +1678,63 @@ func TestHandleTTSChatRoleSchedulesReconcileEvenWhenReloadFails(t *testing.T) {
 	}
 }
 
+func TestHandleTTSChatRoleRejectsEveryoneRole(t *testing.T) {
+	b := newTestBot()
+	session := &discordgo.Session{State: discordgo.NewState()}
+	session.State.User = &discordgo.User{ID: "bot-user", Username: "poolbot"}
+	if err := session.State.GuildAdd(&discordgo.Guild{ID: "guild-1", Roles: []*discordgo.Role{{ID: "guild-1", Position: 0, Permissions: discordgo.PermissionManageRoles}, {ID: "role-bot-high", Position: 10, Permissions: discordgo.PermissionManageRoles}, {ID: "role-requester-high", Position: 10, Permissions: discordgo.PermissionManageRoles}}}); err != nil {
+		t.Fatalf("failed to seed guild role state: %v", err)
+	}
+	if err := session.State.MemberAdd(&discordgo.Member{GuildID: "guild-1", User: &discordgo.User{ID: "bot-user"}, Roles: []string{"role-bot-high"}}); err != nil {
+		t.Fatalf("failed to seed bot member state: %v", err)
+	}
+
+	deferredCalls := 0
+	var title, description string
+	b.interactionRespondFn = func(_ *discordgo.Session, _ *discordgo.InteractionCreate, response *discordgo.InteractionResponse) error {
+		deferredCalls++
+		if response.Type != discordgo.InteractionResponseDeferredChannelMessageWithSource {
+			t.Fatalf("expected deferred response, got %v", response.Type)
+		}
+		return nil
+	}
+	b.followUpWithEmbedFn = func(_ *discordgo.Session, _ *discordgo.InteractionCreate, gotTitle, gotDescription string, _ int) {
+		title = gotTitle
+		description = gotDescription
+	}
+	b.upsertTTSChatRoleIDFn = func(string, string) error {
+		t.Fatal("@everyone role should not be persisted")
+		return nil
+	}
+	b.getTTSChannelConfigFn = func(string) (*models.TTSChannel, error) {
+		t.Fatal("@everyone role should fail before config lookup")
+		return nil, nil
+	}
+	b.scheduleGuildTTSAccessReconcileFn = func(string) {
+		t.Fatal("@everyone role should not trigger reconcile")
+	}
+
+	i := newInteraction("풀봇", nil)
+	i.GuildID = "guild-1"
+	i.ChannelID = "missing-channel"
+	i.Member.Permissions = discordgo.PermissionManageRoles
+	i.Member.Roles = []string{"role-requester-high"}
+
+	b.handleTTSChatRole(session, i, []*discordgo.ApplicationCommandInteractionDataOption{
+		newRoleOption("역할", "guild-1"),
+	})
+
+	if deferredCalls != 1 {
+		t.Fatalf("expected 1 deferred response, got %d", deferredCalls)
+	}
+	if title != "❌ 오류" {
+		t.Fatalf("expected error title, got %q", title)
+	}
+	if !strings.Contains(description, "@everyone") {
+		t.Fatalf("expected @everyone rejection message, got %q", description)
+	}
+}
+
 func TestHandleTTSChatRoleRejectsRoleAboveBot(t *testing.T) {
 	b := newTestBot()
 	selectedRoleID := "role-chat-high"
