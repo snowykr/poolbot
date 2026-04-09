@@ -652,8 +652,12 @@ func (d *Database) UpsertTTSRoleGrant(grant *models.TTSRoleGrant) error {
 	if grant == nil {
 		return fmt.Errorf("tts role grant is nil")
 	}
-	if strings.TrimSpace(grant.State) == "" {
+	grant.State = strings.TrimSpace(grant.State)
+	if grant.State == "" {
 		grant.State = models.TTSRoleGrantStateTracked
+	}
+	if grant.State != models.TTSRoleGrantStatePending && grant.State != models.TTSRoleGrantStateTracked {
+		return fmt.Errorf("invalid tts role grant state %q", grant.State)
 	}
 
 	query := `

@@ -3973,3 +3973,120 @@ func queryNextPendingMessageExpiryDueAt(t *testing.T, db *sql.DB) *time.Time {
 	normalized := dueAt.UTC().Truncate(time.Microsecond)
 	return &normalized
 }
+
+func TestUpsertTTSRoleGrantTrimsWhitespaceFromState(t *testing.T) {
+	db := newTestDatabase(t)
+
+	grant := &models.TTSRoleGrant{
+		GuildID: "guild-1",
+		UserID:  "user-1",
+		RoleID:  "role-1",
+		State:   "  tracked  ",
+	}
+
+	if err := db.UpsertTTSRoleGrant(grant); err != nil {
+		t.Fatalf("UpsertTTSRoleGrant returned error: %v", err)
+	}
+
+	if grant.State != "tracked" {
+		t.Fatalf("expected grant.State to be 'tracked', got %q", grant.State)
+	}
+
+	grants, err := db.ListTTSRoleGrants("guild-1")
+	if err != nil {
+		t.Fatalf("ListTTSRoleGrants returned error: %v", err)
+	}
+	if len(grants) != 1 {
+		t.Fatalf("expected 1 grant, got %d", len(grants))
+	}
+	if grants[0].State != "tracked" {
+		t.Fatalf("expected database state to be 'tracked', got %q", grants[0].State)
+	}
+}
+
+func TestUpsertTTSRoleGrantNormalizesWhitespaceOnlyToDefault(t *testing.T) {
+	db := newTestDatabase(t)
+
+	grant := &models.TTSRoleGrant{
+		GuildID: "guild-1",
+		UserID:  "user-1",
+		RoleID:  "role-1",
+		State:   "   \t\n  ",
+	}
+
+	if err := db.UpsertTTSRoleGrant(grant); err != nil {
+		t.Fatalf("UpsertTTSRoleGrant returned error: %v", err)
+	}
+
+	if grant.State != models.TTSRoleGrantStateTracked {
+		t.Fatalf("expected grant.State to be %q, got %q", models.TTSRoleGrantStateTracked, grant.State)
+	}
+
+	grants, err := db.ListTTSRoleGrants("guild-1")
+	if err != nil {
+		t.Fatalf("ListTTSRoleGrants returned error: %v", err)
+	}
+	if len(grants) != 1 {
+		t.Fatalf("expected 1 grant, got %d", len(grants))
+	}
+	if grants[0].State != models.TTSRoleGrantStateTracked {
+		t.Fatalf("expected database state to be %q, got %q", models.TTSRoleGrantStateTracked, grants[0].State)
+	}
+}
+
+func TestUpsertTTSRoleGrantPreservesPendingStateWithWhitespace(t *testing.T) {
+	db := newTestDatabase(t)
+
+	grant := &models.TTSRoleGrant{
+		GuildID: "guild-1",
+		UserID:  "user-1",
+		RoleID:  "role-1",
+		State:   "  pending  ",
+	}
+
+	if err := db.UpsertTTSRoleGrant(grant); err != nil {
+		t.Fatalf("UpsertTTSRoleGrant returned error: %v", err)
+	}
+
+	if grant.State != "pending" {
+		t.Fatalf("expected grant.State to be 'pending', got %q", grant.State)
+	}
+
+	grants, err := db.ListTTSRoleGrants("guild-1")
+	if err != nil {
+		t.Fatalf("ListTTSRoleGrants returned error: %v", err)
+	}
+	if len(grants) != 1 {
+		t.Fatalf("expected 1 grant, got %d", len(grants))
+	}
+	if grants[0].State != models.TTSRoleGrantStatePending {
+		t.Fatalf("expected database state to be %q, got %q", models.TTSRoleGrantStatePending, grants[0].State)
+	}
+}
+
+func TestUpsertTTSRoleGrantRejectsInvalidState(t *testing.T) {
+	db := newTestDatabase(t)
+
+	grant := &models.TTSRoleGrant{
+		GuildID: "guild-1",
+		UserID:  "user-1",
+		RoleID:  "role-1",
+		State:   "  invalid  ",
+	}
+
+	err := db.UpsertTTSRoleGrant(grant)
+	if err == nil {
+		t.Fatal("expected UpsertTTSRoleGrant to reject invalid state")
+	}
+	if !strings.Contains(err.Error(), `invalid tts role grant state "invalid"`) {
+		t.Fatalf("expected clear invalid-state error, got %v", err)
+	}
+
+	grants, listErr := db.ListTTSRoleGrants("guild-1")
+	if listErr != nil {
+		t.Fatalf("ListTTSRoleGrants returned error: %v", listErr)
+	}
+	if len(grants) != 0 {
+		t.Fatalf("expected invalid-state upsert to persist no rows, got %+v", grants)
+	}
+}
