@@ -1467,7 +1467,7 @@ func (b *Bot) reconcileGuildTTSAccessWithContextAndSkipSet(ctx context.Context, 
 		if grantUserID == "" || grantRoleID == "" {
 			return fmt.Errorf("tracked TTS role grant for guild %s is missing user or role ID", guildID)
 		}
-		if grantState != models.TTSRoleGrantStatePending && grantState != models.TTSRoleGrantStateTracked {
+		if grantState != models.TTSRoleGrantStatePending && grantState != models.TTSRoleGrantStateTracked && grantState != models.TTSRoleGrantStateUnconfirmed {
 			return fmt.Errorf("tracked TTS role grant for guild %s has invalid state %q", guildID, grantState)
 		}
 		if active && grantRoleID == chatRoleID {
@@ -1501,14 +1501,14 @@ func (b *Bot) reconcileGuildTTSAccessWithContextAndSkipSet(ctx context.Context, 
 			}
 
 			if existingGrant == nil {
-				existingGrant = &models.TTSRoleGrant{GuildID: guildID, UserID: userID, RoleID: chatRoleID, State: models.TTSRoleGrantStatePending}
+				existingGrant = &models.TTSRoleGrant{GuildID: guildID, UserID: userID, RoleID: chatRoleID, State: models.TTSRoleGrantStateUnconfirmed}
 				if err := b.upsertTTSRoleGrant(existingGrant); err != nil {
-					logger.Warn("Failed to persist pending TTS role grant for user %s in guild %s before Discord add: %v", userID, guildID, err)
+					logger.Warn("Failed to persist unconfirmed TTS role grant for user %s in guild %s before Discord add: %v", userID, guildID, err)
 					continue
 				}
 				trackedGrants = append(trackedGrants, existingGrant)
 				existingChatRoleGrantByUser[userID] = existingGrant
-			} else if existingGrant.State != models.TTSRoleGrantStatePending {
+			} else if existingGrant.State == models.TTSRoleGrantStateTracked {
 				if err := b.upsertTTSRoleGrant(&models.TTSRoleGrant{GuildID: guildID, UserID: userID, RoleID: chatRoleID, State: models.TTSRoleGrantStatePending}); err != nil {
 					logger.Warn("Failed to mark TTS role grant pending for user %s in guild %s before Discord add: %v", userID, guildID, err)
 					continue
@@ -1523,7 +1523,7 @@ func (b *Bot) reconcileGuildTTSAccessWithContextAndSkipSet(ctx context.Context, 
 				logger.Warn("Failed to add TTS chat role %s to user %s in guild %s during reconcile: %v", chatRoleID, userID, guildID, err)
 				if !shouldPreservePendingTTSRoleGrantOnAddError(err) {
 					if err := b.deleteTTSRoleGrant(guildID, userID, chatRoleID); err != nil {
-						return fmt.Errorf("failed to clear pending TTS role grant %s for user %s in guild %s after definitive add failure: %w", chatRoleID, userID, guildID, err)
+						return fmt.Errorf("failed to clear TTS role grant ownership %s for user %s in guild %s after definitive add failure: %w", chatRoleID, userID, guildID, err)
 					}
 					delete(existingChatRoleGrantByUser, userID)
 					for idx, grant := range trackedGrants {
@@ -1539,10 +1539,17 @@ func (b *Bot) reconcileGuildTTSAccessWithContextAndSkipSet(ctx context.Context, 
 				logger.Warn("Failed to track TTS role grant for user %s in guild %s during reconcile; attempting role rollback: %v", userID, guildID, err)
 				if rollbackErr := b.removeMemberRole(guildID, userID, chatRoleID); rollbackErr != nil {
 					logger.Warn("Failed to roll back TTS chat role %s for user %s in guild %s after tracked grant write failure: %v", chatRoleID, userID, guildID, rollbackErr)
+					if existingGrant.State == models.TTSRoleGrantStateUnconfirmed {
+						if pendingErr := b.upsertTTSRoleGrant(&models.TTSRoleGrant{GuildID: guildID, UserID: userID, RoleID: chatRoleID, State: models.TTSRoleGrantStatePending}); pendingErr != nil {
+							logger.Warn("Failed to preserve confirmed pending TTS role grant for user %s in guild %s after rollback failure: %v", userID, guildID, pendingErr)
+						} else {
+							existingGrant.State = models.TTSRoleGrantStatePending
+						}
+					}
 					continue
 				}
 				if err := b.deleteTTSRoleGrant(guildID, userID, chatRoleID); err != nil {
-					return fmt.Errorf("failed to delete pending TTS role grant %s for user %s in guild %s after tracked promotion failure: %w", chatRoleID, userID, guildID, err)
+					return fmt.Errorf("failed to delete TTS role grant ownership %s for user %s in guild %s after tracked promotion failure: %w", chatRoleID, userID, guildID, err)
 				}
 				delete(existingChatRoleGrantByUser, userID)
 				for idx, grant := range trackedGrants {
@@ -1583,6 +1590,12 @@ func (b *Bot) reconcileGuildTTSAccessWithContextAndSkipSet(ctx context.Context, 
 			continue
 		}
 		if _, skipped := skippedTrackedGrantIDs[grantKey]; skipped {
+			continue
+		}
+		if grant.State == models.TTSRoleGrantStateUnconfirmed {
+			if err := b.deleteTTSRoleGrant(guildID, grantUserID, grantRoleID); err != nil {
+				return fmt.Errorf("failed to delete unconfirmed TTS role grant %s for user %s in guild %s: %w", grantRoleID, grantUserID, guildID, err)
+			}
 			continue
 		}
 
