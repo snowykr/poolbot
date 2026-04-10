@@ -499,7 +499,7 @@ func TestGetTTSChannelConfigReturnsGuildScopedRow(t *testing.T) {
 	}
 }
 
-func TestReplaceTrackedTTSRoleGrant(t *testing.T) {
+func TestUpsertTTSRoleGrantUpdatesExistingGrantState(t *testing.T) {
 	db := newTestDatabase(t)
 
 	grant := &models.TTSRoleGrant{GuildID: "guild-1", UserID: "user-1", RoleID: "role-1", State: models.TTSRoleGrantStatePending}
@@ -507,17 +507,17 @@ func TestReplaceTrackedTTSRoleGrant(t *testing.T) {
 		t.Fatalf("UpsertTTSRoleGrant returned error for initial grant: %v", err)
 	}
 
-	beforeReplace, err := db.ListTTSRoleGrants("guild-1")
+	beforeUpdate, err := db.ListTTSRoleGrants("guild-1")
 	if err != nil {
-		t.Fatalf("ListTTSRoleGrants returned error before replacement upsert: %v", err)
+		t.Fatalf("ListTTSRoleGrants returned error before existing-grant upsert: %v", err)
 	}
-	if len(beforeReplace) != 1 {
-		t.Fatalf("expected one tracked TTS role grant before replacement, got %d", len(beforeReplace))
+	if len(beforeUpdate) != 1 {
+		t.Fatalf("expected one TTS role grant before existing-grant upsert, got %d", len(beforeUpdate))
 	}
 
 	grant.State = models.TTSRoleGrantStateTracked
 	if err := db.UpsertTTSRoleGrant(grant); err != nil {
-		t.Fatalf("UpsertTTSRoleGrant returned error for replacement grant: %v", err)
+		t.Fatalf("UpsertTTSRoleGrant returned error while updating existing grant state: %v", err)
 	}
 
 	grants, err := db.ListTTSRoleGrants("guild-1")
@@ -525,13 +525,13 @@ func TestReplaceTrackedTTSRoleGrant(t *testing.T) {
 		t.Fatalf("ListTTSRoleGrants returned error: %v", err)
 	}
 	if len(grants) != 1 {
-		t.Fatalf("expected one tracked TTS role grant, got %d", len(grants))
+		t.Fatalf("expected exactly one TTS role grant after existing-grant upsert, got %d", len(grants))
 	}
 	if grants[0].GuildID != grant.GuildID || grants[0].UserID != grant.UserID || grants[0].RoleID != grant.RoleID {
 		t.Fatalf("expected tracked grant %+v, got %+v", grant, grants[0])
 	}
 	if grants[0].State != models.TTSRoleGrantStateTracked {
-		t.Fatalf("expected replacement upsert to persist tracked state, got %+v", grants[0])
+		t.Fatalf("expected existing-grant upsert to persist tracked state, got %+v", grants[0])
 	}
 
 	assertExactTTSRoleGrantRowCount(t, db.db, `SELECT COUNT(*) FROM tts_role_grants WHERE guild_id = 'guild-1'`, 1)
