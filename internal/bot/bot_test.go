@@ -4940,6 +4940,77 @@ func TestReconcileTTSAccessKeepsUnresolvedBotChannelUsersOutOfCleanupDecisions(t
 	}
 }
 
+func TestComputeDesiredTTSAccessMembersIncludesOffChannelUnresolvedUsersInCleanupDeferral(t *testing.T) {
+	b := newTestBot()
+	const guildID = "guild-1"
+	const externalBotUserID = "bot-holder"
+	b.session = newTTSReconcileSession(t, guildID,
+		[]*discordgo.Member{{GuildID: guildID, User: &discordgo.User{ID: externalBotUserID, Bot: true}, Roles: []string{"role-bot"}}},
+		[]*discordgo.VoiceState{
+			{GuildID: guildID, UserID: externalBotUserID, ChannelID: "voice-1"},
+			{GuildID: guildID, UserID: "unresolved-other-channel-user", ChannelID: "voice-2"},
+		},
+	)
+
+	desiredMembers, unresolvedDesiredUsers, memberResolutionIncomplete, err := b.computeDesiredTTSAccessMembers(context.Background(), guildID, externalBotUserID)
+	if err != nil {
+		t.Fatalf("computeDesiredTTSAccessMembers returned error: %v", err)
+	}
+	if !memberResolutionIncomplete {
+		t.Fatal("expected off-channel unresolved voice occupant to mark member resolution incomplete")
+	}
+	if len(desiredMembers) != 0 {
+		t.Fatalf("expected no desired human members when only the external bot is resolved in its channel, got %v", desiredMembers)
+	}
+	if _, unresolved := unresolvedDesiredUsers["unresolved-other-channel-user"]; !unresolved {
+		t.Fatalf("expected off-channel unresolved voice occupant to be kept out of cleanup decisions, got %v", unresolvedDesiredUsers)
+	}
+}
+
+func TestReconcileTTSAccessKeepsUnresolvedOffChannelUsersOutOfCleanupDecisions(t *testing.T) {
+	b := newTestBot()
+	externalBotUserID := "bot-holder"
+	chatRoleID := "role-chat"
+	channelID := "tts-channel"
+	b.session = newTTSReconcileSession(t, "guild-1",
+		[]*discordgo.Member{{GuildID: "guild-1", User: &discordgo.User{ID: externalBotUserID, Bot: true}, Roles: []string{"role-bot"}}},
+		[]*discordgo.VoiceState{
+			{GuildID: "guild-1", UserID: externalBotUserID, ChannelID: "voice-1"},
+			{GuildID: "guild-1", UserID: "tracked-user", ChannelID: "voice-2"},
+		},
+	)
+	b.getGuildMemberFn = func(guildID, userID string) (*discordgo.Member, error) {
+		t.Fatalf("off-channel unresolved user should not trigger REST fallback: %s/%s", guildID, userID)
+		return nil, nil
+	}
+	b.getTTSChannelConfigFn = func(guildID string) (*models.TTSChannel, error) {
+		return &models.TTSChannel{GuildID: guildID, ChannelID: &channelID, ExternalBotUserID: &externalBotUserID, ChatRoleID: &chatRoleID, Enabled: true}, nil
+	}
+	b.listTTSRoleGrantsFn = func(guildID string) ([]*models.TTSRoleGrant, error) {
+		return []*models.TTSRoleGrant{{GuildID: guildID, UserID: "tracked-user", RoleID: chatRoleID, State: models.TTSRoleGrantStateTracked}}, nil
+	}
+	b.addMemberRoleFn = func(guildID, userID, roleID string) error {
+		t.Fatalf("off-channel unresolved user should not trigger grants: %s/%s/%s", guildID, userID, roleID)
+		return nil
+	}
+	b.upsertTTSRoleGrantFn = func(grant *models.TTSRoleGrant) error {
+		t.Fatalf("off-channel unresolved user should not mutate grants: %+v", grant)
+		return nil
+	}
+	b.removeMemberRoleFn = func(guildID, userID, roleID string) error {
+		t.Fatalf("off-channel unresolved user should not trigger cleanup: %s/%s/%s", guildID, userID, roleID)
+		return nil
+	}
+	b.deleteTTSRoleGrantFn = func(guildID, userID, roleID string) error {
+		t.Fatalf("off-channel unresolved user should not delete tracked grants: %s/%s/%s", guildID, userID, roleID)
+		return nil
+	}
+
+	if err := b.reconcileGuildTTSAccess("guild-1"); err != nil {
+		t.Fatalf("reconcileGuildTTSAccess returned error: %v", err)
+	}
+}
+
 func TestComputeDesiredTTSAccessMembersKeepsRolelessBotChannelMemberEligible(t *testing.T) {
 	b := newTestBot()
 	const guildID = "guild-1"

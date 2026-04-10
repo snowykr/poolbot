@@ -1993,6 +1993,11 @@ func (b *Bot) computeDesiredTTSAccessMembers(ctx context.Context, guildID, exter
 			}
 		}
 	}
+	for userID := range allHumanUnresolvedOccupants {
+		if _, alreadyDesired := desiredMembers[userID]; !alreadyDesired {
+			unresolvedDesiredUsers[userID] = struct{}{}
+		}
+	}
 
 	return desiredMembers, unresolvedDesiredUsers, memberResolutionIncomplete, nil
 }
