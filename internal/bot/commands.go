@@ -25,6 +25,9 @@ const (
 const legacyDeleteOptionPeriodic = "주기적 삭제"
 
 var (
+	deleteCommandRoleNames = []string{"관리자", "봇 관리자", "봇관리자", "풀봇"}
+	ttsConfigRoleNames     = []string{"관리자", "풀봇", "봇", "봇 관리자", "봇관리자"}
+
 	commands = []*discordgo.ApplicationCommand{
 		{
 			Name:        "풀봇",
@@ -87,7 +90,7 @@ var (
 						{
 							Type:        discordgo.ApplicationCommandOptionSubCommand,
 							Name:        "채널",
-							Description: "TTS가 활성화될 채널을 설정합니다. (관리자 전용)",
+							Description: "TTS가 활성화될 채널을 설정합니다. (서버 관리자 또는 관리자/풀봇/봇/봇 관리자/봇관리자 역할 전용)",
 							Options: []*discordgo.ApplicationCommandOption{
 								{
 									Type:        discordgo.ApplicationCommandOptionChannel,
@@ -123,7 +126,7 @@ var (
 						{
 							Type:        discordgo.ApplicationCommandOptionSubCommand,
 							Name:        "봇",
-							Description: "TTS가 연동할 외부 봇 계정을 설정합니다.",
+							Description: "TTS가 연동할 외부 봇 계정을 설정합니다. (서버 관리자 또는 관리자/풀봇/봇/봇 관리자/봇관리자 역할 전용)",
 							Options: []*discordgo.ApplicationCommandOption{
 								{
 									Type:        discordgo.ApplicationCommandOptionUser,
@@ -136,7 +139,7 @@ var (
 						{
 							Type:        discordgo.ApplicationCommandOptionSubCommand,
 							Name:        "채팅역할",
-							Description: "TTS 채팅 역할을 설정합니다.",
+							Description: "TTS 채팅 역할을 설정합니다. (서버 관리자 또는 관리자/풀봇/봇/봇 관리자/봇관리자 역할 전용)",
 							Options: []*discordgo.ApplicationCommandOption{
 								{
 									Type:        discordgo.ApplicationCommandOptionRole,
@@ -221,7 +224,7 @@ func (b *Bot) handlePoolBotCommand(s *discordgo.Session, i *discordgo.Interactio
 		case "채널":
 			if !b.checkTTSConfigPermissions(i) {
 				b.respondWithEmbed(s, i, "❌ 권한 없음",
-					"이 명령어를 실행할 권한이 없습니다.\n\n필요한 권한: '관리자' 또는 '역할 관리'",
+					"이 명령어를 실행할 권한이 없습니다.\n\n필요한 권한: '관리자' or '풀봇' or '봇' or '봇 관리자' or '봇관리자' 역할",
 					0xED4245, true)
 				return
 			}
@@ -230,7 +233,7 @@ func (b *Bot) handlePoolBotCommand(s *discordgo.Session, i *discordgo.Interactio
 		case "봇":
 			if !b.checkTTSConfigPermissions(i) {
 				b.respondWithEmbed(s, i, "❌ 권한 없음",
-					"이 명령어를 실행할 권한이 없습니다.\n\n필요한 권한: '관리자' 또는 '역할 관리'",
+					"이 명령어를 실행할 권한이 없습니다.\n\n필요한 권한: '관리자' or '풀봇' or '봇' or '봇 관리자' or '봇관리자' 역할",
 					0xED4245, true)
 				return
 			}
@@ -239,7 +242,7 @@ func (b *Bot) handlePoolBotCommand(s *discordgo.Session, i *discordgo.Interactio
 		case "채팅역할":
 			if !b.checkTTSConfigPermissions(i) {
 				b.respondWithEmbed(s, i, "❌ 권한 없음",
-					"이 명령어를 실행할 권한이 없습니다.\n\n필요한 권한: '관리자' 또는 '역할 관리'",
+					"이 명령어를 실행할 권한이 없습니다.\n\n필요한 권한: '관리자' or '풀봇' or '봇' or '봇 관리자' or '봇관리자' 역할",
 					0xED4245, true)
 				return
 			}
@@ -767,20 +770,7 @@ func (b *Bot) checkUserPermissions(i *discordgo.InteractionCreate) bool {
 		return true
 	}
 
-	requiredRoles := []string{"관리자", "봇 관리자", "봇관리자", "풀봇"}
-	for _, role := range i.Member.Roles {
-		guildRole, err := b.getRole(i.GuildID, role)
-		if err != nil {
-			continue
-		}
-		for _, reqRole := range requiredRoles {
-			if strings.EqualFold(guildRole.Name, reqRole) {
-				return true
-			}
-		}
-	}
-
-	return false
+	return b.memberHasNamedRole(i.GuildID, i.Member.Roles, deleteCommandRoleNames)
 }
 
 func (b *Bot) checkTTSConfigPermissions(i *discordgo.InteractionCreate) bool {
@@ -789,10 +779,30 @@ func (b *Bot) checkTTSConfigPermissions(i *discordgo.InteractionCreate) bool {
 	}
 
 	permissions := i.Member.Permissions
-	return permissions&discordgo.PermissionAdministrator != 0 || permissions&discordgo.PermissionManageRoles != 0
+	if permissions&discordgo.PermissionAdministrator != 0 {
+		return true
+	}
+
+	return b.memberHasNamedRole(i.GuildID, i.Member.Roles, ttsConfigRoleNames)
 }
 
-func (b *Bot) interactionMemberCanManageRole(session *discordgo.Session, i *discordgo.InteractionCreate, role *discordgo.Role) (bool, error) {
+func (b *Bot) memberHasNamedRole(guildID string, memberRoleIDs []string, requiredRoles []string) bool {
+	for _, roleID := range memberRoleIDs {
+		guildRole, err := b.getRole(guildID, roleID)
+		if err != nil {
+			continue
+		}
+		for _, requiredRole := range requiredRoles {
+			if strings.EqualFold(guildRole.Name, requiredRole) {
+				return true
+			}
+		}
+	}
+
+	return false
+}
+
+func (b *Bot) interactionMemberCanTargetRole(session *discordgo.Session, i *discordgo.InteractionCreate, role *discordgo.Role) (bool, error) {
 	if i == nil || i.Member == nil {
 		return false, nil
 	}
@@ -807,9 +817,6 @@ func (b *Bot) interactionMemberCanManageRole(session *discordgo.Session, i *disc
 
 	if i.Member.Permissions&discordgo.PermissionAdministrator != 0 {
 		return true, nil
-	}
-	if i.Member.Permissions&discordgo.PermissionManageRoles == 0 {
-		return false, nil
 	}
 
 	highestPosition := 0
@@ -1301,13 +1308,13 @@ func (b *Bot) handleTTSChatRole(s *discordgo.Session, i *discordgo.InteractionCr
 		b.followUpWithEmbed(s, i, "❌ 오류", "선택한 역할이 봇의 최고 역할보다 높거나 같아 채팅 역할로 설정할 수 없습니다.", 0xED4245)
 		return
 	}
-	requesterCanManageRole, err := b.interactionMemberCanManageRole(s, i, selectedRole)
+	requesterCanTargetRole, err := b.interactionMemberCanTargetRole(s, i, selectedRole)
 	if err != nil {
 		logger.Error("Failed to validate requesting member hierarchy for TTS chat role %s in guild %s: %v", selectedRole.ID, guildID, err)
 		b.followUpWithEmbed(s, i, "❌ 오류", "요청자의 역할 권한을 검증하는 중 오류가 발생했습니다.", 0xED4245)
 		return
 	}
-	if !requesterCanManageRole {
+	if !requesterCanTargetRole {
 		b.followUpWithEmbed(s, i, "❌ 오류", "선택한 역할이 요청자의 최고 역할보다 높거나 같아 채팅 역할로 설정할 수 없습니다.", 0xED4245)
 		return
 	}
