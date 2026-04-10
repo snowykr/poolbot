@@ -11,6 +11,7 @@ import (
 	"time"
 
 	_ "github.com/jackc/pgx/v5/stdlib"
+	"poolbot/internal/models"
 )
 
 func TestMigratePeriodicToInactive(t *testing.T) {
@@ -401,6 +402,515 @@ func TestMessageExpiryUniqueMessageID(t *testing.T) {
 	}
 }
 
+func TestMigrateApplies008TTSAccessConfig(t *testing.T) {
+	tc := newPostgresTestContainer(t)
+	db, err := New(tc.dsn)
+	if err != nil {
+		t.Fatalf("failed to open database wrapper: %v", err)
+	}
+	defer func() {
+		_ = db.Close()
+	}()
+
+	if err := db.Migrate(); err != nil {
+		t.Fatalf("Migrate returned error: %v", err)
+	}
+
+	applyEmbeddedMigration(t, db.DB(), "migrations/008_add_tts_access_config_and_role_grants.sql")
+
+	columns := loadColumnMetadataByName(t, db.DB(), "tts_channels")
+	assertColumnNullable(t, columns, "channel_id", true)
+	assertColumnNullable(t, columns, "external_tts_bot_user_id", true)
+	assertColumnNullable(t, columns, "chat_role_id", true)
+
+	assertExactRowCount(t, db.DB(), `
+		SELECT COUNT(*)
+		FROM pg_indexes
+		WHERE schemaname = 'public'
+		  AND tablename = 'tts_channels'
+		  AND indexname = 'idx_tts_channels_guild_id_unique'
+	`, 1)
+	assertExactRowCount(t, db.DB(), `
+		SELECT COUNT(*)
+		FROM pg_indexes
+		WHERE schemaname = 'public'
+		  AND tablename = 'tts_channels'
+		  AND indexname = 'idx_tts_channels_guild_channel'
+	`, 0)
+	assertExactRowCount(t, db.DB(), `
+		SELECT COUNT(*)
+		FROM pg_constraint
+		WHERE conrelid = 'tts_channels'::regclass
+		  AND conname = 'tts_channels_guild_id_channel_id_key'
+	`, 0)
+
+	grantColumns := loadColumnMetadataByName(t, db.DB(), "tts_role_grants")
+	assertColumnNullable(t, grantColumns, "guild_id", false)
+	assertColumnNullable(t, grantColumns, "user_id", false)
+	assertColumnNullable(t, grantColumns, "role_id", false)
+	assertColumnNullable(t, grantColumns, "created_at", true)
+	assertColumnNullable(t, grantColumns, "updated_at", true)
+
+	assertExactRowCount(t, db.DB(), `
+		SELECT COUNT(*)
+		FROM pg_constraint
+		WHERE conrelid = 'tts_role_grants'::regclass
+		  AND contype = 'p'
+	`, 1)
+	assertExactRowCount(t, db.DB(), `
+		SELECT COUNT(*)
+		FROM pg_trigger
+		WHERE tgrelid = 'tts_role_grants'::regclass
+		  AND tgname = 'update_tts_role_grants_timestamp'
+		  AND NOT tgisinternal
+	`, 1)
+
+	assertMigrationApplied(t, db.DB(), 8)
+}
+
+func TestMigratePreservesLatestLegacyTTSChannelPerGuild(t *testing.T) {
+	tc := newPostgresTestContainer(t)
+	legacyDB := tc.open(t)
+	defer func() {
+		_ = legacyDB.Close()
+	}()
+
+	applyEmbeddedMigration(t, legacyDB, "migrations/001_initial_schema.sql")
+	applyEmbeddedMigration(t, legacyDB, "migrations/002_add_tts_tables.sql")
+	createSchemaMigrationsTable(t, legacyDB)
+	markMigrationAppliedForTest(t, legacyDB, 1)
+	markMigrationAppliedForTest(t, legacyDB, 2)
+
+	baseTime := time.Date(2026, time.April, 4, 10, 0, 0, 0, time.UTC)
+	insertLegacyTTSChannel(t, legacyDB, "guild-a", "channel-old", baseTime.Add(-2*time.Hour), baseTime.Add(-2*time.Hour))
+	insertLegacyTTSChannel(t, legacyDB, "guild-a", "channel-new", baseTime.Add(-time.Hour), baseTime.Add(-time.Hour))
+	insertLegacyTTSChannel(t, legacyDB, "guild-b", "channel-first", baseTime.Add(-30*time.Minute), baseTime)
+	winningID := insertLegacyTTSChannel(t, legacyDB, "guild-b", "channel-winning", baseTime.Add(-15*time.Minute), baseTime)
+
+	db, err := New(tc.dsn)
+	if err != nil {
+		t.Fatalf("failed to open database wrapper: %v", err)
+	}
+	defer func() {
+		_ = db.Close()
+	}()
+
+	if err := db.Migrate(); err != nil {
+		t.Fatalf("Migrate returned error: %v", err)
+	}
+
+	assertExactRowCount(t, db.DB(), `SELECT COUNT(*) FROM tts_channels WHERE guild_id = 'guild-a'`, 1)
+	assertExactRowCount(t, db.DB(), `SELECT COUNT(*) FROM tts_channels WHERE guild_id = 'guild-b'`, 1)
+
+	var guildAChannelID string
+	var guildAExternalBotUserID sql.NullString
+	var guildAChatRoleID sql.NullString
+	if err := db.DB().QueryRow(`
+		SELECT channel_id, external_tts_bot_user_id, chat_role_id
+		FROM tts_channels
+		WHERE guild_id = $1
+	`, "guild-a").Scan(&guildAChannelID, &guildAExternalBotUserID, &guildAChatRoleID); err != nil {
+		t.Fatalf("failed to read migrated guild-a row: %v", err)
+	}
+	if guildAChannelID != "channel-new" {
+		t.Fatalf("expected guild-a to keep latest updated row channel-new, got %q", guildAChannelID)
+	}
+	if guildAExternalBotUserID.Valid {
+		t.Fatalf("expected guild-a external_tts_bot_user_id to be NULL after migration, got %q", guildAExternalBotUserID.String)
+	}
+	if guildAChatRoleID.Valid {
+		t.Fatalf("expected guild-a chat_role_id to be NULL after migration, got %q", guildAChatRoleID.String)
+	}
+
+	var guildBID int64
+	var guildBChannelID string
+	if err := db.DB().QueryRow(`
+		SELECT id, channel_id
+		FROM tts_channels
+		WHERE guild_id = $1
+	`, "guild-b").Scan(&guildBID, &guildBChannelID); err != nil {
+		t.Fatalf("failed to read migrated guild-b row: %v", err)
+	}
+	if guildBID != winningID {
+		t.Fatalf("expected guild-b to keep highest id %d when updated_at ties, got %d", winningID, guildBID)
+	}
+	if guildBChannelID != "channel-winning" {
+		t.Fatalf("expected guild-b to keep tie-break winner channel-winning, got %q", guildBChannelID)
+	}
+
+	assertExactRowCount(t, db.DB(), `SELECT COUNT(*) FROM tts_role_grants`, 0)
+	assertMigrationApplied(t, db.DB(), 8)
+}
+
+func TestMigrateAddsTTSRoleGrantStateWithTrackedDefault(t *testing.T) {
+	tc := newPostgresTestContainer(t)
+	legacyDB := tc.open(t)
+	defer func() {
+		_ = legacyDB.Close()
+	}()
+
+	applyEmbeddedMigration(t, legacyDB, "migrations/001_initial_schema.sql")
+	applyEmbeddedMigration(t, legacyDB, "migrations/002_add_tts_tables.sql")
+	applyEmbeddedMigration(t, legacyDB, "migrations/003_cleanup_mode_canonicalization.sql")
+	applyEmbeddedMigration(t, legacyDB, "migrations/004_add_channel_config_generation.sql")
+	applyEmbeddedMigration(t, legacyDB, "migrations/005_create_message_expiries.sql")
+	applyEmbeddedMigration(t, legacyDB, "migrations/006_add_message_expiries_pending_due_index.sql")
+	applyEmbeddedMigration(t, legacyDB, "migrations/007_add_message_expiries_deleting_state.sql")
+	applyEmbeddedMigration(t, legacyDB, "migrations/008_add_tts_access_config_and_role_grants.sql")
+	createSchemaMigrationsTable(t, legacyDB)
+	markMigrationAppliedForTest(t, legacyDB, 1)
+	markMigrationAppliedForTest(t, legacyDB, 2)
+	markMigrationAppliedForTest(t, legacyDB, 3)
+	markMigrationAppliedForTest(t, legacyDB, 4)
+	markMigrationAppliedForTest(t, legacyDB, 5)
+	markMigrationAppliedForTest(t, legacyDB, 6)
+	markMigrationAppliedForTest(t, legacyDB, 7)
+	markMigrationAppliedForTest(t, legacyDB, 8)
+
+	if _, err := legacyDB.Exec(`
+		INSERT INTO tts_role_grants (guild_id, user_id, role_id)
+		VALUES ($1, $2, $3)
+	`, "guild-1", "user-1", "role-1"); err != nil {
+		t.Fatalf("failed to insert pre-009 tts_role_grants row: %v", err)
+	}
+
+	db, err := New(tc.dsn)
+	if err != nil {
+		t.Fatalf("failed to open database wrapper: %v", err)
+	}
+	defer func() {
+		_ = db.Close()
+	}()
+
+	if err := db.Migrate(); err != nil {
+		t.Fatalf("Migrate returned error: %v", err)
+	}
+
+	grantColumns := loadColumnMetadataByName(t, db.DB(), "tts_role_grants")
+	assertColumnNullable(t, grantColumns, "state", false)
+
+	var state string
+	if err := db.DB().QueryRow(`
+		SELECT state
+		FROM tts_role_grants
+		WHERE guild_id = $1 AND user_id = $2 AND role_id = $3
+	`, "guild-1", "user-1", "role-1").Scan(&state); err != nil {
+		t.Fatalf("failed to read migrated tts_role_grants state: %v", err)
+	}
+	if state != models.TTSRoleGrantStateTracked {
+		t.Fatalf("expected migrated tracked-grant state to default to %q, got %q", models.TTSRoleGrantStateTracked, state)
+	}
+
+	assertExactRowCount(t, db.DB(), `
+		SELECT COUNT(*)
+		FROM pg_constraint
+		WHERE conrelid = 'tts_role_grants'::regclass
+		  AND conname = 'tts_role_grants_state_check'
+	`, 1)
+
+	assertMigrationApplied(t, db.DB(), 9)
+}
+
+func TestMigrateMovesLegacyBotRoleIDToExternalBotUserID(t *testing.T) {
+	tc := newPostgresTestContainer(t)
+	legacyDB := tc.open(t)
+	defer func() {
+		_ = legacyDB.Close()
+	}()
+
+	applyEmbeddedMigration(t, legacyDB, "migrations/001_initial_schema.sql")
+	applyEmbeddedMigration(t, legacyDB, "migrations/002_add_tts_tables.sql")
+	applyEmbeddedMigration(t, legacyDB, "migrations/003_cleanup_mode_canonicalization.sql")
+	applyEmbeddedMigration(t, legacyDB, "migrations/004_add_channel_config_generation.sql")
+	applyEmbeddedMigration(t, legacyDB, "migrations/005_create_message_expiries.sql")
+	applyEmbeddedMigration(t, legacyDB, "migrations/006_add_message_expiries_pending_due_index.sql")
+	applyEmbeddedMigration(t, legacyDB, "migrations/007_add_message_expiries_deleting_state.sql")
+	applyEmbeddedMigration(t, legacyDB, "migrations/008_add_tts_access_config_and_role_grants.sql")
+	applyEmbeddedMigration(t, legacyDB, "migrations/009_add_tts_role_grant_state.sql")
+	if _, err := legacyDB.Exec(`ALTER TABLE tts_channels ADD COLUMN bot_role_id TEXT`); err != nil {
+		t.Fatalf("failed to restore legacy bot_role_id column for pre-010 fixture: %v", err)
+	}
+	createSchemaMigrationsTable(t, legacyDB)
+	markMigrationAppliedForTest(t, legacyDB, 1)
+	markMigrationAppliedForTest(t, legacyDB, 2)
+	markMigrationAppliedForTest(t, legacyDB, 3)
+	markMigrationAppliedForTest(t, legacyDB, 4)
+	markMigrationAppliedForTest(t, legacyDB, 5)
+	markMigrationAppliedForTest(t, legacyDB, 6)
+	markMigrationAppliedForTest(t, legacyDB, 7)
+	markMigrationAppliedForTest(t, legacyDB, 8)
+	markMigrationAppliedForTest(t, legacyDB, 9)
+
+	if _, err := legacyDB.Exec(`
+		INSERT INTO tts_channels (guild_id, channel_id, bot_role_id, chat_role_id, enabled)
+		VALUES ($1, $2, $3, $4, $5)
+	`, "guild-1", "tts-text", "legacy-bot-user", "shared-role", true); err != nil {
+		t.Fatalf("failed to insert pre-010 legacy TTS row: %v", err)
+	}
+
+	db, err := New(tc.dsn)
+	if err != nil {
+		t.Fatalf("failed to open database wrapper: %v", err)
+	}
+	defer func() {
+		_ = db.Close()
+	}()
+
+	if err := db.Migrate(); err != nil {
+		t.Fatalf("Migrate returned error: %v", err)
+	}
+
+	var externalBotUserID sql.NullString
+	var chatRoleID sql.NullString
+	if err := db.DB().QueryRow(`
+		SELECT external_tts_bot_user_id, chat_role_id
+		FROM tts_channels
+		WHERE guild_id = $1
+	`, "guild-1").Scan(&externalBotUserID, &chatRoleID); err != nil {
+		t.Fatalf("failed to read migrated external-bot row: %v", err)
+	}
+	if !externalBotUserID.Valid || externalBotUserID.String != "legacy-bot-user" {
+		t.Fatalf("expected migration to preserve legacy bot_role_id as external_tts_bot_user_id, got valid=%t value=%q", externalBotUserID.Valid, externalBotUserID.String)
+	}
+	if !chatRoleID.Valid || chatRoleID.String != "shared-role" {
+		t.Fatalf("expected migration to preserve chat_role_id, got valid=%t value=%q", chatRoleID.Valid, chatRoleID.String)
+	}
+
+	assertExactRowCount(t, db.DB(), `
+		SELECT COUNT(*)
+		FROM information_schema.columns
+		WHERE table_schema = 'public'
+		  AND table_name = 'tts_channels'
+		  AND column_name = 'bot_role_id'
+	`, 0)
+
+	if _, err := db.DB().Exec(`
+		UPDATE tts_channels
+		SET external_tts_bot_user_id = $2
+		WHERE guild_id = $1
+	`, "guild-1", "new-external-bot"); err != nil {
+		t.Fatalf("expected migrated external bot user ID column to remain writable, got %v", err)
+	}
+
+	assertMigrationApplied(t, db.DB(), 10)
+	assertMigrationApplied(t, db.DB(), 11)
+}
+
+func TestMigrateEnforcesDistinctExternalBotUserAndChatRoleIDs(t *testing.T) {
+	tc := newPostgresTestContainer(t)
+	db, err := New(tc.dsn)
+	if err != nil {
+		t.Fatalf("failed to open database wrapper: %v", err)
+	}
+	defer func() {
+		_ = db.Close()
+	}()
+
+	if err := db.Migrate(); err != nil {
+		t.Fatalf("Migrate returned error: %v", err)
+	}
+
+	if _, err := db.DB().Exec(`
+		INSERT INTO tts_channels (guild_id, external_tts_bot_user_id, chat_role_id, enabled)
+		VALUES ($1, $2, $3, TRUE)
+	`, "guild-1", " \tshared-id\n", "shared-id"); err == nil {
+		t.Fatal("expected migrate to enforce distinct normalized external bot user and chat role IDs")
+	}
+}
+
+func TestMigrateAllowsUnconfirmedTTSRoleGrantState(t *testing.T) {
+	tc := newPostgresTestContainer(t)
+	legacyDB := tc.open(t)
+	defer func() {
+		_ = legacyDB.Close()
+	}()
+
+	applyEmbeddedMigration(t, legacyDB, "migrations/001_initial_schema.sql")
+	applyEmbeddedMigration(t, legacyDB, "migrations/002_add_tts_tables.sql")
+	applyEmbeddedMigration(t, legacyDB, "migrations/003_cleanup_mode_canonicalization.sql")
+	applyEmbeddedMigration(t, legacyDB, "migrations/004_add_channel_config_generation.sql")
+	applyEmbeddedMigration(t, legacyDB, "migrations/005_create_message_expiries.sql")
+	applyEmbeddedMigration(t, legacyDB, "migrations/006_add_message_expiries_pending_due_index.sql")
+	applyEmbeddedMigration(t, legacyDB, "migrations/007_add_message_expiries_deleting_state.sql")
+	applyEmbeddedMigration(t, legacyDB, "migrations/008_add_tts_access_config_and_role_grants.sql")
+	applyEmbeddedMigration(t, legacyDB, "migrations/009_add_tts_role_grant_state.sql")
+	applyEmbeddedMigration(t, legacyDB, "migrations/010_move_legacy_bot_role_to_external_tts_bot_user_id.sql")
+	applyEmbeddedMigration(t, legacyDB, "migrations/011_add_tts_external_bot_user_chat_role_distinct_check.sql")
+	createSchemaMigrationsTable(t, legacyDB)
+	for version := range 11 {
+		markMigrationAppliedForTest(t, legacyDB, version+1)
+	}
+
+	db, err := New(tc.dsn)
+	if err != nil {
+		t.Fatalf("failed to open database wrapper: %v", err)
+	}
+	defer func() {
+		_ = db.Close()
+	}()
+
+	if err := db.Migrate(); err != nil {
+		t.Fatalf("Migrate returned error: %v", err)
+	}
+
+	if _, err := db.DB().Exec(`
+		INSERT INTO tts_role_grants (guild_id, user_id, role_id, state)
+		VALUES ($1, $2, $3, $4)
+	`, "guild-1", "user-1", "role-1", models.TTSRoleGrantStateUnconfirmed); err != nil {
+		t.Fatalf("expected migrated constraint to allow unconfirmed TTS role grant state: %v", err)
+	}
+
+	assertMigrationApplied(t, db.DB(), 12)
+}
+
+func TestMigrateRewritesLegacyPendingTTSRoleGrantStateToUnconfirmed(t *testing.T) {
+	tc := newPostgresTestContainer(t)
+	legacyDB := tc.open(t)
+	defer func() {
+		_ = legacyDB.Close()
+	}()
+
+	applyEmbeddedMigration(t, legacyDB, "migrations/001_initial_schema.sql")
+	applyEmbeddedMigration(t, legacyDB, "migrations/002_add_tts_tables.sql")
+	applyEmbeddedMigration(t, legacyDB, "migrations/003_cleanup_mode_canonicalization.sql")
+	applyEmbeddedMigration(t, legacyDB, "migrations/004_add_channel_config_generation.sql")
+	applyEmbeddedMigration(t, legacyDB, "migrations/005_create_message_expiries.sql")
+	applyEmbeddedMigration(t, legacyDB, "migrations/006_add_message_expiries_pending_due_index.sql")
+	applyEmbeddedMigration(t, legacyDB, "migrations/007_add_message_expiries_deleting_state.sql")
+	applyEmbeddedMigration(t, legacyDB, "migrations/008_add_tts_access_config_and_role_grants.sql")
+	applyEmbeddedMigration(t, legacyDB, "migrations/009_add_tts_role_grant_state.sql")
+	applyEmbeddedMigration(t, legacyDB, "migrations/010_move_legacy_bot_role_to_external_tts_bot_user_id.sql")
+	applyEmbeddedMigration(t, legacyDB, "migrations/011_add_tts_external_bot_user_chat_role_distinct_check.sql")
+	applyEmbeddedMigration(t, legacyDB, "migrations/012_add_tts_role_grant_unconfirmed_state.sql")
+	createSchemaMigrationsTable(t, legacyDB)
+	for version := range 12 {
+		markMigrationAppliedForTest(t, legacyDB, version+1)
+	}
+
+	if _, err := legacyDB.Exec(`
+		INSERT INTO tts_role_grants (guild_id, user_id, role_id, state)
+		VALUES ($1, $2, $3, $4), ($5, $6, $7, $8)
+	`, "guild-1", "pending-user", "role-chat", models.TTSRoleGrantStatePending, "guild-1", "tracked-user", "role-chat", models.TTSRoleGrantStateTracked); err != nil {
+		t.Fatalf("failed to seed legacy tts_role_grants rows before migration 013: %v", err)
+	}
+
+	db, err := New(tc.dsn)
+	if err != nil {
+		t.Fatalf("failed to open database wrapper: %v", err)
+	}
+	defer func() {
+		_ = db.Close()
+	}()
+
+	if err := db.Migrate(); err != nil {
+		t.Fatalf("Migrate returned error: %v", err)
+	}
+
+	rows, err := db.DB().Query(`
+		SELECT user_id, state
+		FROM tts_role_grants
+		WHERE guild_id = $1 AND role_id = $2
+		ORDER BY user_id
+	`, "guild-1", "role-chat")
+	if err != nil {
+		t.Fatalf("failed to query migrated tts_role_grants rows: %v", err)
+	}
+	defer func() {
+		_ = rows.Close()
+	}()
+
+	states := make(map[string]string)
+	for rows.Next() {
+		var userID string
+		var state string
+		if err := rows.Scan(&userID, &state); err != nil {
+			t.Fatalf("failed to scan migrated tts_role_grants row: %v", err)
+		}
+		states[userID] = state
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatalf("failed while reading migrated tts_role_grants rows: %v", err)
+	}
+
+	if states["pending-user"] != models.TTSRoleGrantStateUnconfirmed {
+		t.Fatalf("expected legacy pending row to migrate to %q, got %q", models.TTSRoleGrantStateUnconfirmed, states["pending-user"])
+	}
+	if states["tracked-user"] != models.TTSRoleGrantStateTracked {
+		t.Fatalf("expected tracked row to remain %q, got %q", models.TTSRoleGrantStateTracked, states["tracked-user"])
+	}
+
+	assertMigrationApplied(t, db.DB(), 13)
+}
+
+func TestMigrateClearsConflictingLegacyBotRoleIDBeforeDistinctConstraint(t *testing.T) {
+	tc := newPostgresTestContainer(t)
+	legacyDB := tc.open(t)
+	defer func() {
+		_ = legacyDB.Close()
+	}()
+
+	applyEmbeddedMigration(t, legacyDB, "migrations/001_initial_schema.sql")
+	applyEmbeddedMigration(t, legacyDB, "migrations/002_add_tts_tables.sql")
+	applyEmbeddedMigration(t, legacyDB, "migrations/003_cleanup_mode_canonicalization.sql")
+	applyEmbeddedMigration(t, legacyDB, "migrations/004_add_channel_config_generation.sql")
+	applyEmbeddedMigration(t, legacyDB, "migrations/005_create_message_expiries.sql")
+	applyEmbeddedMigration(t, legacyDB, "migrations/006_add_message_expiries_pending_due_index.sql")
+	applyEmbeddedMigration(t, legacyDB, "migrations/007_add_message_expiries_deleting_state.sql")
+	applyEmbeddedMigration(t, legacyDB, "migrations/008_add_tts_access_config_and_role_grants.sql")
+	applyEmbeddedMigration(t, legacyDB, "migrations/009_add_tts_role_grant_state.sql")
+	if _, err := legacyDB.Exec(`ALTER TABLE tts_channels ADD COLUMN bot_role_id TEXT`); err != nil {
+		t.Fatalf("failed to restore legacy bot_role_id column for conflict fixture: %v", err)
+	}
+	createSchemaMigrationsTable(t, legacyDB)
+	markMigrationAppliedForTest(t, legacyDB, 1)
+	markMigrationAppliedForTest(t, legacyDB, 2)
+	markMigrationAppliedForTest(t, legacyDB, 3)
+	markMigrationAppliedForTest(t, legacyDB, 4)
+	markMigrationAppliedForTest(t, legacyDB, 5)
+	markMigrationAppliedForTest(t, legacyDB, 6)
+	markMigrationAppliedForTest(t, legacyDB, 7)
+	markMigrationAppliedForTest(t, legacyDB, 8)
+	markMigrationAppliedForTest(t, legacyDB, 9)
+
+	if _, err := legacyDB.Exec(`
+		INSERT INTO tts_channels (guild_id, channel_id, bot_role_id, chat_role_id, enabled)
+		VALUES ($1, $2, $3, $4, $5)
+	`, "guild-1", "tts-text", "shared-role", "shared-role", true); err != nil {
+		t.Fatalf("failed to insert conflicting pre-010 legacy TTS row: %v", err)
+	}
+
+	db, err := New(tc.dsn)
+	if err != nil {
+		t.Fatalf("failed to open database wrapper: %v", err)
+	}
+	defer func() {
+		_ = db.Close()
+	}()
+
+	if err := db.Migrate(); err != nil {
+		t.Fatalf("Migrate returned error: %v", err)
+	}
+
+	var externalBotUserID sql.NullString
+	var chatRoleID sql.NullString
+	if err := db.DB().QueryRow(`
+		SELECT external_tts_bot_user_id, chat_role_id
+		FROM tts_channels
+		WHERE guild_id = $1
+	`, "guild-1").Scan(&externalBotUserID, &chatRoleID); err != nil {
+		t.Fatalf("failed to read migrated conflicting external-bot row: %v", err)
+	}
+	if externalBotUserID.Valid {
+		t.Fatalf("expected conflicting migrated external_tts_bot_user_id to be cleared, got %q", externalBotUserID.String)
+	}
+	if !chatRoleID.Valid || chatRoleID.String != "shared-role" {
+		t.Fatalf("expected conflicting migrated chat_role_id to be preserved, got valid=%t value=%q", chatRoleID.Valid, chatRoleID.String)
+	}
+
+	assertMigrationApplied(t, db.DB(), 10)
+	assertMigrationApplied(t, db.DB(), 11)
+}
+
 func assertIndexDefinitionContains(t *testing.T, indexDefs map[string]string, indexName string, want string) {
 	t.Helper()
 
@@ -411,6 +921,92 @@ func assertIndexDefinitionContains(t *testing.T, indexDefs map[string]string, in
 	if !strings.Contains(indexDef, want) {
 		t.Fatalf("expected index %q definition to contain %q, got %q", indexName, want, indexDef)
 	}
+}
+
+type columnMetadata struct {
+	IsNullable bool
+}
+
+func loadColumnMetadataByName(t *testing.T, db *sql.DB, tableName string) map[string]columnMetadata {
+	t.Helper()
+
+	rows, err := db.Query(`
+		SELECT column_name, is_nullable
+		FROM information_schema.columns
+		WHERE table_schema = 'public' AND table_name = $1
+	`, tableName)
+	if err != nil {
+		t.Fatalf("failed to query %s column metadata: %v", tableName, err)
+	}
+	defer func() {
+		_ = rows.Close()
+	}()
+
+	columns := make(map[string]columnMetadata)
+	for rows.Next() {
+		var columnName string
+		var isNullable string
+		if err := rows.Scan(&columnName, &isNullable); err != nil {
+			t.Fatalf("failed to scan %s column metadata: %v", tableName, err)
+		}
+		columns[columnName] = columnMetadata{IsNullable: isNullable == "YES"}
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatalf("failed while reading %s column metadata: %v", tableName, err)
+	}
+	if len(columns) == 0 {
+		t.Fatalf("expected table %s to have columns, found none", tableName)
+	}
+
+	return columns
+}
+
+func assertColumnNullable(t *testing.T, columns map[string]columnMetadata, columnName string, wantNullable bool) {
+	t.Helper()
+
+	metadata, ok := columns[columnName]
+	if !ok {
+		t.Fatalf("expected column %q to exist, found %v", columnName, mapsKeys(columns))
+	}
+	if metadata.IsNullable != wantNullable {
+		t.Fatalf("expected column %q nullable=%t, got %t", columnName, wantNullable, metadata.IsNullable)
+	}
+}
+
+func assertExactRowCount(t *testing.T, db *sql.DB, query string, want int) {
+	t.Helper()
+
+	var got int
+	if err := db.QueryRow(query).Scan(&got); err != nil {
+		t.Fatalf("failed to execute row count query %q: %v", strings.TrimSpace(query), err)
+	}
+	if got != want {
+		t.Fatalf("expected row count %d for query %q, got %d", want, strings.TrimSpace(query), got)
+	}
+}
+
+func insertLegacyTTSChannel(t *testing.T, db *sql.DB, guildID string, channelID string, createdAt time.Time, updatedAt time.Time) int64 {
+	t.Helper()
+
+	var id int64
+	if err := db.QueryRow(`
+		INSERT INTO tts_channels (guild_id, channel_id, enabled, created_at, updated_at)
+		VALUES ($1, $2, $3, $4, $5)
+		RETURNING id
+	`, guildID, channelID, true, createdAt, updatedAt).Scan(&id); err != nil {
+		t.Fatalf("failed to insert legacy tts_channels row for guild %s channel %s: %v", guildID, channelID, err)
+	}
+
+	return id
+}
+
+func mapsKeys[V any](values map[string]V) []string {
+	keys := make([]string, 0, len(values))
+	for key := range values {
+		keys = append(keys, key)
+	}
+
+	return keys
 }
 
 type postgresTestContainer struct {
