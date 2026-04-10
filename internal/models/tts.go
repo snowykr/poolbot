@@ -9,6 +9,8 @@ const (
 	TTSRoleGrantStatePending = "pending"
 	// TTSRoleGrantStateTracked marks a bot-owned grant that is durably tracked and eligible for cleanup.
 	TTSRoleGrantStateTracked = "tracked"
+	// TTSRoleGrantStateUnconfirmed marks an ambiguous grant whose ownership must not be inferred from passive role presence.
+	TTSRoleGrantStateUnconfirmed = "unconfirmed"
 )
 
 // TTSChannel stores the persisted guild-scoped TTS access configuration.

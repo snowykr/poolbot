@@ -4064,6 +4064,36 @@ func TestUpsertTTSRoleGrantPreservesPendingStateWithWhitespace(t *testing.T) {
 	}
 }
 
+func TestUpsertTTSRoleGrantPreservesUnconfirmedStateWithWhitespace(t *testing.T) {
+	db := newTestDatabase(t)
+
+	grant := &models.TTSRoleGrant{
+		GuildID: "guild-1",
+		UserID:  "user-1",
+		RoleID:  "role-1",
+		State:   "  unconfirmed  ",
+	}
+
+	if err := db.UpsertTTSRoleGrant(grant); err != nil {
+		t.Fatalf("UpsertTTSRoleGrant returned error: %v", err)
+	}
+
+	if grant.State != models.TTSRoleGrantStateUnconfirmed {
+		t.Fatalf("expected grant.State to be %q, got %q", models.TTSRoleGrantStateUnconfirmed, grant.State)
+	}
+
+	grants, err := db.ListTTSRoleGrants("guild-1")
+	if err != nil {
+		t.Fatalf("ListTTSRoleGrants returned error: %v", err)
+	}
+	if len(grants) != 1 {
+		t.Fatalf("expected 1 grant, got %d", len(grants))
+	}
+	if grants[0].State != models.TTSRoleGrantStateUnconfirmed {
+		t.Fatalf("expected database state to be %q, got %q", models.TTSRoleGrantStateUnconfirmed, grants[0].State)
+	}
+}
+
 func TestUpsertTTSRoleGrantRejectsInvalidState(t *testing.T) {
 	db := newTestDatabase(t)
 
