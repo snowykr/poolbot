@@ -1181,7 +1181,7 @@ func (b *Bot) handleTTSChannel(s *discordgo.Session, i *discordgo.InteractionCre
 		if !hasConfiguredTTSValue(config.ChatRoleID) {
 			missing = append(missing, "채팅 역할")
 		}
-		description += fmt.Sprintf("\n**설정 상태**: 역할 설정 대기 중\n\n아직 %s가 설정되지 않았습니다. 나중에 설정해도 됩니다.", strings.Join(missing, " 및 "))
+		description += fmt.Sprintf("\n**설정 상태**: 역할 설정 대기 중\n\n아직 %s 설정이 완료되지 않았습니다. 나중에 설정해도 됩니다.", strings.Join(missing, " 및 "))
 	}
 
 	b.followUpWithEmbed(s, i, "🔊 TTS 채널 설정 완료", description, 0x57F287)
@@ -1267,7 +1267,7 @@ func (b *Bot) handleTTSExternalBotUser(s *discordgo.Session, i *discordgo.Intera
 		if !hasConfiguredTTSValue(config.ChatRoleID) {
 			missing = append(missing, "채팅 역할")
 		}
-		description += fmt.Sprintf("\n**설정 상태**: 역할 설정 대기 중\n\n아직 %s가 설정되지 않았습니다. 나중에 설정해도 됩니다.", strings.Join(missing, " 및 "))
+		description += fmt.Sprintf("\n**설정 상태**: 역할 설정 대기 중\n\n아직 %s 설정이 완료되지 않았습니다. 나중에 설정해도 됩니다.", strings.Join(missing, " 및 "))
 	}
 
 	b.followUpWithEmbed(s, i, "🛡️ TTS 외부 봇 설정 완료", description, 0x57F287)
@@ -1373,7 +1373,7 @@ func (b *Bot) handleTTSChatRole(s *discordgo.Session, i *discordgo.InteractionCr
 		if !hasConfiguredTTSValue(config.ExternalBotUserID) {
 			missing = append(missing, "외부 봇")
 		}
-		description += fmt.Sprintf("\n**설정 상태**: 역할 설정 대기 중\n\n아직 %s가 설정되지 않았습니다. 나중에 설정해도 됩니다.", strings.Join(missing, " 및 "))
+		description += fmt.Sprintf("\n**설정 상태**: 역할 설정 대기 중\n\n아직 %s 설정이 완료되지 않았습니다. 나중에 설정해도 됩니다.", strings.Join(missing, " 및 "))
 	}
 
 	b.followUpWithEmbed(s, i, "💬 TTS 채팅 역할 설정 완료", description, 0x57F287)
