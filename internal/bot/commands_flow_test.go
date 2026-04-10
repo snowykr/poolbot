@@ -2065,6 +2065,9 @@ func TestHandlePoolBotCommandRejectsTTSChannelWithoutPermission(t *testing.T) {
 	if gotDescription == "" {
 		t.Fatal("expected permission denial description")
 	}
+	if !strings.Contains(gotDescription, "서버 관리자(Administrator)") {
+		t.Fatalf("expected TTS channel denial message to mention administrator permission, got %q", gotDescription)
+	}
 }
 
 func TestHandlePoolBotCommandRejectsTTSExternalBotUserWithoutPermission(t *testing.T) {
@@ -2099,6 +2102,9 @@ func TestHandlePoolBotCommandRejectsTTSExternalBotUserWithoutPermission(t *testi
 	}
 	if gotDescription == "" {
 		t.Fatal("expected permission denial description")
+	}
+	if !strings.Contains(gotDescription, "서버 관리자(Administrator)") {
+		t.Fatalf("expected TTS external-bot denial message to mention administrator permission, got %q", gotDescription)
 	}
 }
 
@@ -2135,6 +2141,9 @@ func TestHandlePoolBotCommandRejectsTTSChatRoleWithoutPermission(t *testing.T) {
 	if gotDescription == "" {
 		t.Fatal("expected permission denial description")
 	}
+	if !strings.Contains(gotDescription, "서버 관리자(Administrator)") {
+		t.Fatalf("expected TTS chat-role denial message to mention administrator permission, got %q", gotDescription)
+	}
 }
 
 func TestHandlePoolBotCommandRejectsTTSChatRoleWithManageMessagesOnly(t *testing.T) {
@@ -2162,6 +2171,9 @@ func TestHandlePoolBotCommandRejectsTTSChatRoleWithManageMessagesOnly(t *testing
 	}
 	if !strings.Contains(gotDescription, "'풀봇'") {
 		t.Fatalf("expected role-based requirement in denial message, got %q", gotDescription)
+	}
+	if !strings.Contains(gotDescription, "서버 관리자(Administrator)") {
+		t.Fatalf("expected administrator path in denial message, got %q", gotDescription)
 	}
 	if strings.Contains(gotDescription, "역할 관리") {
 		t.Fatalf("expected denial message to avoid Manage Roles wording, got %q", gotDescription)
@@ -2366,6 +2378,50 @@ func TestCheckTTSConfigPermissionsAllowsNamedRole(t *testing.T) {
 
 	if !b.checkTTSConfigPermissions(i) {
 		t.Fatal("expected configured 운영 role to allow TTS config command")
+	}
+}
+
+func TestBuildRolePermissionDeniedMessageIncludesAdministratorAndRoles(t *testing.T) {
+	got := buildRolePermissionDeniedMessage("서버 관리자(Administrator)", ttsConfigRoleNames)
+	want := "이 명령어를 실행할 권한이 없습니다.\n\n필요한 권한: 서버 관리자(Administrator) 또는 '관리자' or '풀봇' or '봇' or '봇 관리자' or '봇관리자' 역할"
+
+	if got != want {
+		t.Fatalf("unexpected permission message:\nwant: %q\ngot:  %q", want, got)
+	}
+}
+
+func TestBuildRolePermissionDeniedMessageHandlesEmptyInputs(t *testing.T) {
+	tests := []struct {
+		name               string
+		administratorLabel string
+		roleNames          []string
+		want               string
+	}{
+		{
+			name:               "administrator only",
+			administratorLabel: "서버 관리자(Administrator)",
+			want:               "이 명령어를 실행할 권한이 없습니다.\n\n필요한 권한: 서버 관리자(Administrator)",
+		},
+		{
+			name:      "roles only",
+			roleNames: []string{"풀봇", "", "  봇 관리자  "},
+			want:      "이 명령어를 실행할 권한이 없습니다.\n\n필요한 권한: '풀봇' or '봇 관리자' 역할",
+		},
+		{
+			name:               "empty inputs",
+			administratorLabel: "  ",
+			roleNames:          []string{"", "  "},
+			want:               "이 명령어를 실행할 권한이 없습니다.",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := buildRolePermissionDeniedMessage(tt.administratorLabel, tt.roleNames)
+			if got != tt.want {
+				t.Fatalf("unexpected permission message:\nwant: %q\ngot:  %q", tt.want, got)
+			}
+		})
 	}
 }
 

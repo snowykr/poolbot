@@ -25,8 +25,9 @@ const (
 const legacyDeleteOptionPeriodic = "주기적 삭제"
 
 var (
-	deleteCommandRoleNames = []string{"관리자", "봇 관리자", "봇관리자", "풀봇"}
-	ttsConfigRoleNames     = []string{"관리자", "풀봇", "봇", "봇 관리자", "봇관리자"}
+	deleteCommandRoleNames           = []string{"관리자", "봇 관리자", "봇관리자", "풀봇"}
+	ttsConfigRoleNames               = []string{"관리자", "풀봇", "봇", "봇 관리자", "봇관리자"}
+	ttsConfigPermissionDeniedMessage = buildRolePermissionDeniedMessage("서버 관리자(Administrator)", ttsConfigRoleNames)
 
 	commands = []*discordgo.ApplicationCommand{
 		{
@@ -224,7 +225,7 @@ func (b *Bot) handlePoolBotCommand(s *discordgo.Session, i *discordgo.Interactio
 		case "채널":
 			if !b.checkTTSConfigPermissions(i) {
 				b.respondWithEmbed(s, i, "❌ 권한 없음",
-					"이 명령어를 실행할 권한이 없습니다.\n\n필요한 권한: '관리자' or '풀봇' or '봇' or '봇 관리자' or '봇관리자' 역할",
+					ttsConfigPermissionDeniedMessage,
 					0xED4245, true)
 				return
 			}
@@ -233,7 +234,7 @@ func (b *Bot) handlePoolBotCommand(s *discordgo.Session, i *discordgo.Interactio
 		case "봇":
 			if !b.checkTTSConfigPermissions(i) {
 				b.respondWithEmbed(s, i, "❌ 권한 없음",
-					"이 명령어를 실행할 권한이 없습니다.\n\n필요한 권한: '관리자' or '풀봇' or '봇' or '봇 관리자' or '봇관리자' 역할",
+					ttsConfigPermissionDeniedMessage,
 					0xED4245, true)
 				return
 			}
@@ -242,7 +243,7 @@ func (b *Bot) handlePoolBotCommand(s *discordgo.Session, i *discordgo.Interactio
 		case "채팅역할":
 			if !b.checkTTSConfigPermissions(i) {
 				b.respondWithEmbed(s, i, "❌ 권한 없음",
-					"이 명령어를 실행할 권한이 없습니다.\n\n필요한 권한: '관리자' or '풀봇' or '봇' or '봇 관리자' or '봇관리자' 역할",
+					ttsConfigPermissionDeniedMessage,
 					0xED4245, true)
 				return
 			}
@@ -784,6 +785,30 @@ func (b *Bot) checkTTSConfigPermissions(i *discordgo.InteractionCreate) bool {
 	}
 
 	return b.memberHasNamedRole(i.GuildID, i.Member.Roles, ttsConfigRoleNames)
+}
+
+func buildRolePermissionDeniedMessage(administratorLabel string, roleNames []string) string {
+	administratorLabel = strings.TrimSpace(administratorLabel)
+	quotedRoles := make([]string, 0, len(roleNames))
+	for _, roleName := range roleNames {
+		roleName = strings.TrimSpace(roleName)
+		if roleName == "" {
+			continue
+		}
+		quotedRoles = append(quotedRoles, fmt.Sprintf("'%s'", roleName))
+	}
+
+	roleRequirement := strings.Join(quotedRoles, " or ")
+	switch {
+	case administratorLabel != "" && roleRequirement != "":
+		return fmt.Sprintf("이 명령어를 실행할 권한이 없습니다.\n\n필요한 권한: %s 또는 %s 역할", administratorLabel, roleRequirement)
+	case administratorLabel != "":
+		return fmt.Sprintf("이 명령어를 실행할 권한이 없습니다.\n\n필요한 권한: %s", administratorLabel)
+	case roleRequirement != "":
+		return fmt.Sprintf("이 명령어를 실행할 권한이 없습니다.\n\n필요한 권한: %s 역할", roleRequirement)
+	default:
+		return "이 명령어를 실행할 권한이 없습니다."
+	}
 }
 
 func (b *Bot) memberHasNamedRole(guildID string, memberRoleIDs []string, requiredRoles []string) bool {
