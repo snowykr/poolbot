@@ -48,6 +48,7 @@ func TestBotExposesTTSAccessFunctionHooks(t *testing.T) {
 	grantListResult := []*models.TTSRoleGrant{{GuildID: "guild-1", UserID: "user-1", RoleID: "role-1"}}
 	replaceConfig := &models.TTSChannelConfig{GuildID: "guild-1", Enabled: true}
 	grant := &models.TTSRoleGrant{GuildID: "guild-1", UserID: "user-1", RoleID: "role-1"}
+	voiceKey := "kr-default"
 
 	b := newTestBot()
 	getConfigCalls := 0
@@ -56,6 +57,7 @@ func TestBotExposesTTSAccessFunctionHooks(t *testing.T) {
 	listGrantCalls := 0
 	upsertGrantCalls := 0
 	deleteGrantCalls := 0
+	upsertVoiceCalls := 0
 	b.getTTSChannelConfigFn = func(guildID string) (*models.TTSChannel, error) {
 		getConfigCalls++
 		if guildID != "guild-1" {
@@ -85,6 +87,13 @@ func TestBotExposesTTSAccessFunctionHooks(t *testing.T) {
 		upsertGrantCalls++
 		if actual != grant {
 			t.Fatalf("expected upsert grant pointer %p, got %p", grant, actual)
+		}
+		return nil
+	}
+	b.upsertTTSUserVoiceFn = func(guildID, userID, gotVoiceKey string) error {
+		upsertVoiceCalls++
+		if guildID != "guild-1" || userID != "user-1" || gotVoiceKey != voiceKey {
+			t.Fatalf("unexpected upsert voice args: %s/%s/%s", guildID, userID, gotVoiceKey)
 		}
 		return nil
 	}
@@ -127,12 +136,15 @@ func TestBotExposesTTSAccessFunctionHooks(t *testing.T) {
 	if err := b.upsertTTSRoleGrant(grant); err != nil {
 		t.Fatalf("upsertTTSRoleGrant returned error: %v", err)
 	}
+	if err := b.upsertTTSUserVoice("guild-1", "user-1", voiceKey); err != nil {
+		t.Fatalf("upsertTTSUserVoice returned error: %v", err)
+	}
 	if err := b.deleteTTSRoleGrant("guild-1", "user-1", "role-1"); err != nil {
 		t.Fatalf("deleteTTSRoleGrant returned error: %v", err)
 	}
 
-	if getConfigCalls != 1 || listConfigCalls != 1 || replaceConfigCalls != 1 || listGrantCalls != 2 || upsertGrantCalls != 1 || deleteGrantCalls != 1 {
-		t.Fatalf("expected deleteTTSRoleGrant to refresh tracked-grant interest via a second list call, got get=%d listConfigs=%d replace=%d listGrants=%d upsert=%d delete=%d", getConfigCalls, listConfigCalls, replaceConfigCalls, listGrantCalls, upsertGrantCalls, deleteGrantCalls)
+	if getConfigCalls != 2 || listConfigCalls != 1 || replaceConfigCalls != 1 || listGrantCalls != 2 || upsertGrantCalls != 1 || upsertVoiceCalls != 1 || deleteGrantCalls != 1 {
+		t.Fatalf("expected voice and grant wrappers to be wired, got get=%d listConfigs=%d replace=%d listGrants=%d upsertGrant=%d upsertVoice=%d delete=%d", getConfigCalls, listConfigCalls, replaceConfigCalls, listGrantCalls, upsertGrantCalls, upsertVoiceCalls, deleteGrantCalls)
 	}
 }
 
@@ -3057,6 +3069,206 @@ func TestLoadPersistentTTSAccessDataPreservesActiveConfigWriteDuringReload(t *te
 
 	if scheduled != 1 {
 		t.Fatalf("expected guild-create reconcile to preserve active config interest written during reload, got %d schedules", scheduled)
+	}
+}
+
+func TestUpsertTTSExternalBotUserIDCancelsSelfModeTTSSessionAndDisconnects(t *testing.T) {
+	b := newTestBot()
+	b.config = &config.Config{TTSPlaybackIdleTimeout: time.Hour, TTSQueueCapacityPerGuild: 2}
+	b.session = &discordgo.Session{State: &discordgo.State{Ready: discordgo.Ready{User: &discordgo.User{ID: "poolbot", Username: "PoolBot"}}}}
+
+	selectedBotUserID := "poolbot"
+	b.getTTSChannelConfigFn = func(guildID string) (*models.TTSChannel, error) {
+		if guildID != "guild-1" {
+			t.Fatalf("unexpected guild lookup: %s", guildID)
+		}
+		return &models.TTSChannel{GuildID: guildID, ExternalBotUserID: &selectedBotUserID, ConfigGeneration: 1, Enabled: true}, nil
+	}
+	b.upsertTTSExternalBotUserIDFn = func(guildID, userID string) error {
+		if guildID != "guild-1" || userID != "external-bot" {
+			t.Fatalf("unexpected selected-bot upsert args: %s/%s", guildID, userID)
+		}
+		selectedBotUserID = userID
+		return nil
+	}
+
+	conn := &fakeTTSVoiceConnection{guildID: "guild-1", channelID: "voice-1"}
+	started := make(chan struct{}, 1)
+	cancelled := make(chan struct{}, 1)
+	b.runTTSPlaybackJobFn = func(ctx context.Context, control *ttsSessionPlaybackControl, job *ttsIngressJob) error {
+		control.SetConnected(conn)
+		select {
+		case started <- struct{}{}:
+		default:
+		}
+		<-ctx.Done()
+		select {
+		case cancelled <- struct{}{}:
+		default:
+		}
+		return ctx.Err()
+	}
+
+	manager := b.getTTSSessionManager()
+
+	if err := manager.Enqueue(&ttsIngressJob{GuildID: "guild-1", MessageID: "job-1", AuthorID: "user-1", TargetVoiceChannelID: "voice-1", VoiceKey: "kr-default", ConfigGeneration: 1, NormalizedText: "첫번째"}); err != nil {
+		t.Fatalf("enqueue job-1 returned error: %v", err)
+	}
+	select {
+	case <-started:
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for self-mode playback to start")
+	}
+	if err := manager.Enqueue(&ttsIngressJob{GuildID: "guild-1", MessageID: "job-2", AuthorID: "user-2", TargetVoiceChannelID: "voice-1", VoiceKey: "kr-default", ConfigGeneration: 1, NormalizedText: "두번째"}); err != nil {
+		t.Fatalf("enqueue job-2 returned error: %v", err)
+	}
+
+	if err := b.upsertTTSExternalBotUserID("guild-1", "external-bot"); err != nil {
+		t.Fatalf("upsertTTSExternalBotUserID returned error: %v", err)
+	}
+
+	select {
+	case <-cancelled:
+	case <-time.After(time.Second):
+		t.Fatal("expected self-mode session context to be cancelled after switching to external bot")
+	}
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		_, _, _, _, ok := manager.sessionSnapshot("guild-1")
+		if !ok {
+			if conn.disconnectCalls.Load() != 1 {
+				t.Fatalf("expected one voice disconnect after external-bot switch, got %d", conn.disconnectCalls.Load())
+			}
+			if got := manager.CurrentTargetVoiceChannelID("guild-1"); got != "" {
+				t.Fatalf("expected no locked voice channel after cancellation, got %q", got)
+			}
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatal("expected external-bot switch to clear the in-memory TTS session")
+}
+
+func TestReplaceTTSChannelConfigCancelsSelfModeTTSSessionAndDisconnects(t *testing.T) {
+	b := newTestBot()
+	b.config = &config.Config{TTSPlaybackIdleTimeout: time.Hour, TTSQueueCapacityPerGuild: 2}
+	b.session = &discordgo.Session{State: &discordgo.State{Ready: discordgo.Ready{User: &discordgo.User{ID: "poolbot", Username: "PoolBot"}}}}
+
+	selectedBotUserID := "poolbot"
+	chatRoleID := "role-chat"
+	b.getTTSChannelConfigFn = func(guildID string) (*models.TTSChannel, error) {
+		return &models.TTSChannel{GuildID: guildID, ExternalBotUserID: &selectedBotUserID, ChatRoleID: &chatRoleID, ConfigGeneration: 1, Enabled: true}, nil
+	}
+	b.replaceTTSChannelConfigFn = func(config *models.TTSChannelConfig) error {
+		if config == nil {
+			t.Fatal("expected replacement config")
+		}
+		selectedBotUserID = *config.ExternalBotUserID
+		return nil
+	}
+
+	conn := &fakeTTSVoiceConnection{guildID: "guild-1", channelID: "voice-1"}
+	started := make(chan struct{}, 1)
+	cancelled := make(chan struct{}, 1)
+	b.runTTSPlaybackJobFn = func(ctx context.Context, control *ttsSessionPlaybackControl, job *ttsIngressJob) error {
+		control.SetConnected(conn)
+		select {
+		case started <- struct{}{}:
+		default:
+		}
+		<-ctx.Done()
+		select {
+		case cancelled <- struct{}{}:
+		default:
+		}
+		return ctx.Err()
+	}
+
+	manager := b.getTTSSessionManager()
+	if err := manager.Enqueue(&ttsIngressJob{GuildID: "guild-1", MessageID: "job-1", AuthorID: "user-1", TargetVoiceChannelID: "voice-1", VoiceKey: "kr-default", ConfigGeneration: 1, NormalizedText: "첫번째"}); err != nil {
+		t.Fatalf("enqueue job-1 returned error: %v", err)
+	}
+	select {
+	case <-started:
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for self-mode playback to start")
+	}
+
+	externalBotUserID := "external-bot"
+	if err := b.replaceTTSChannelConfig(&models.TTSChannelConfig{GuildID: "guild-1", ExternalBotUserID: &externalBotUserID, ChatRoleID: &chatRoleID, Enabled: true}); err != nil {
+		t.Fatalf("replaceTTSChannelConfig returned error: %v", err)
+	}
+
+	select {
+	case <-cancelled:
+	case <-time.After(time.Second):
+		t.Fatal("expected replaceTTSChannelConfig to cancel active self-mode session")
+	}
+	if conn.disconnectCalls.Load() != 1 {
+		t.Fatalf("expected one voice disconnect after replaceTTSChannelConfig, got %d", conn.disconnectCalls.Load())
+	}
+}
+
+func TestBotStopCancelsTTSSessionWorkersAndDisconnectsVoice(t *testing.T) {
+	b := newTestBot()
+	b.config = &config.Config{TTSPlaybackIdleTimeout: time.Hour, TTSQueueCapacityPerGuild: 2}
+	b.session = &discordgo.Session{State: &discordgo.State{Ready: discordgo.Ready{User: &discordgo.User{ID: "poolbot", Username: "PoolBot"}}}}
+	selectedBotUserID := "poolbot"
+	b.getTTSChannelConfigFn = func(guildID string) (*models.TTSChannel, error) {
+		return &models.TTSChannel{GuildID: guildID, ExternalBotUserID: &selectedBotUserID, ConfigGeneration: 1, Enabled: true}, nil
+	}
+
+	conn := &fakeTTSVoiceConnection{guildID: "guild-1", channelID: "voice-1"}
+	started := make(chan struct{}, 1)
+	cancelled := make(chan struct{}, 1)
+	b.runTTSPlaybackJobFn = func(ctx context.Context, control *ttsSessionPlaybackControl, job *ttsIngressJob) error {
+		control.SetConnected(conn)
+		select {
+		case started <- struct{}{}:
+		default:
+		}
+		<-ctx.Done()
+		select {
+		case cancelled <- struct{}{}:
+		default:
+		}
+		return ctx.Err()
+	}
+
+	closed := false
+	b.sessionCloseFn = func() error {
+		closed = true
+		return nil
+	}
+
+	manager := b.getTTSSessionManager()
+	if err := manager.Enqueue(&ttsIngressJob{GuildID: "guild-1", MessageID: "job-1", AuthorID: "user-1", TargetVoiceChannelID: "voice-1", VoiceKey: "kr-default", ConfigGeneration: 1, NormalizedText: "첫번째"}); err != nil {
+		t.Fatalf("enqueue job-1 returned error: %v", err)
+	}
+	select {
+	case <-started:
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for active TTS session before stop")
+	}
+	if err := manager.Enqueue(&ttsIngressJob{GuildID: "guild-1", MessageID: "job-2", AuthorID: "user-2", TargetVoiceChannelID: "voice-1", VoiceKey: "kr-default", ConfigGeneration: 1, NormalizedText: "두번째"}); err != nil {
+		t.Fatalf("enqueue job-2 returned error: %v", err)
+	}
+
+	b.Stop()
+
+	select {
+	case <-cancelled:
+	case <-time.After(time.Second):
+		t.Fatal("expected Bot.Stop to cancel active guild TTS workers")
+	}
+	if !closed {
+		t.Fatal("expected Bot.Stop to close the Discord session")
+	}
+	if conn.disconnectCalls.Load() != 1 {
+		t.Fatalf("expected Bot.Stop to disconnect active TTS voice connection once, got %d", conn.disconnectCalls.Load())
+	}
+	if got := manager.CurrentTargetVoiceChannelID("guild-1"); got != "" {
+		t.Fatalf("expected no locked voice channel after Bot.Stop, got %q", got)
 	}
 }
 
