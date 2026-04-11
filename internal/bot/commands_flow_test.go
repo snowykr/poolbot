@@ -325,6 +325,7 @@ func TestHandlePoolBotCommandRejectsDeleteWithoutPermission(t *testing.T) {
 
 func TestHandleTTSChannelTriggersReconcileAfterSave(t *testing.T) {
 	b := newTestBot()
+	b.session = newSessionWithUser("app-1")
 	channel := &discordgo.Channel{ID: "channel-1", GuildID: "guild-1", Name: "general"}
 	externalBotUserID := "role-bot"
 	chatRoleID := "role-chat"
@@ -416,7 +417,10 @@ func TestHandleTTSChannelTriggersReconcileAfterSave(t *testing.T) {
 	if title != "🔊 TTS 채널 설정 완료" {
 		t.Fatalf("unexpected success title: %q", title)
 	}
-	if !strings.Contains(description, "**설정 상태**: 완료") {
+	if !strings.Contains(description, "**재생 모드**: 현재 선택된 TTS 봇은 <@role-bot> 입니다. Melo TTS와 PoolBot 음성 참여는 비활성화되어 있습니다. PoolBot으로 재생하려면 `/풀봇 tts 봇`에서 PoolBot 자신을 다시 선택하세요.") {
+		t.Fatalf("expected external-bot playback warning, got %q", description)
+	}
+	if !strings.Contains(description, "**접근 제어 상태**: 완료") {
 		t.Fatalf("expected complete-config message, got %q", description)
 	}
 }
@@ -491,7 +495,10 @@ func TestHandleTTSChannelReportsIncompleteAccessSetup(t *testing.T) {
 	if title != "🔊 TTS 채널 설정 완료" {
 		t.Fatalf("unexpected success title: %q", title)
 	}
-	if !strings.Contains(description, "**설정 상태**: 역할 설정 대기 중") {
+	if !strings.Contains(description, "**재생 모드**: 아직 활성화되지 않았습니다. `/풀봇 tts 봇`에서 PoolBot을 선택해야 Melo TTS와 PoolBot 음성 참여가 활성화됩니다.") {
+		t.Fatalf("expected playback-not-ready message, got %q", description)
+	}
+	if !strings.Contains(description, "**접근 제어 상태**: 역할 설정 대기 중") {
 		t.Fatalf("expected incomplete-config message, got %q", description)
 	}
 	if !strings.Contains(description, "선택된 TTS 봇") {
@@ -546,10 +553,13 @@ func TestHandleTTSChannelTreatsWhitespaceRoleIDsAsUnset(t *testing.T) {
 		newChannelOption("채널", channel.ID),
 	})
 
-	if strings.Contains(description, "**설정 상태**: 완료") {
+	if !strings.Contains(description, "**재생 모드**: 아직 활성화되지 않았습니다. `/풀봇 tts 봇`에서 PoolBot을 선택해야 Melo TTS와 PoolBot 음성 참여가 활성화됩니다.") {
+		t.Fatalf("expected playback-not-ready message for blank selected bot, got %q", description)
+	}
+	if strings.Contains(description, "**접근 제어 상태**: 완료") {
 		t.Fatalf("expected whitespace external bot to remain incomplete, got %q", description)
 	}
-	if !strings.Contains(description, "**설정 상태**: 역할 설정 대기 중") {
+	if !strings.Contains(description, "**접근 제어 상태**: 역할 설정 대기 중") {
 		t.Fatalf("expected waiting state for whitespace external bot, got %q", description)
 	}
 	if !strings.Contains(description, "선택된 TTS 봇") {
@@ -899,6 +909,65 @@ func TestHandleTTSExternalBotUserTreatsPoolBotSelfAsMeloMode(t *testing.T) {
 	}
 	if !strings.Contains(description, "**접근 제어 상태**: 완료") {
 		t.Fatalf("expected complete access-control copy, got %q", description)
+	}
+}
+
+func TestHandleTTSExternalBotUserUsesResolvedBotIdentityForPlaybackMode(t *testing.T) {
+	b := newTestBot()
+	b.session = newSessionWithUser("runtime-bot")
+	session := newSessionWithUser("interaction-bot")
+	selectedUserID := "interaction-bot"
+	chatRoleID := "role-chat"
+	storedConfig := &models.TTSChannel{
+		GuildID:           "guild-1",
+		ChannelID:         stringPtr("old-channel"),
+		ExternalBotUserID: stringPtr("external-bot-old"),
+		ChatRoleID:        &chatRoleID,
+		Enabled:           true,
+	}
+
+	var description string
+	b.interactionRespondFn = func(_ *discordgo.Session, _ *discordgo.InteractionCreate, response *discordgo.InteractionResponse) error {
+		if response.Type != discordgo.InteractionResponseDeferredChannelMessageWithSource {
+			t.Fatalf("expected deferred response, got %v", response.Type)
+		}
+		return nil
+	}
+	b.getTTSChannelConfigFn = func(guildID string) (*models.TTSChannel, error) {
+		if guildID != "guild-1" {
+			t.Fatalf("unexpected config lookup guild: %s", guildID)
+		}
+		return storedConfig, nil
+	}
+	b.upsertTTSExternalBotUserIDFn = func(guildID, userID string) error {
+		if guildID != "guild-1" || userID != selectedUserID {
+			t.Fatalf("unexpected field upsert args: %s/%s", guildID, userID)
+		}
+		storedConfig = &models.TTSChannel{GuildID: guildID, ChannelID: stringPtr("old-channel"), ExternalBotUserID: &userID, ChatRoleID: &chatRoleID, Enabled: true}
+		return nil
+	}
+	b.scheduleGuildTTSAccessReconcileFn = func(string) {}
+	b.followUpWithEmbedFn = func(_ *discordgo.Session, _ *discordgo.InteractionCreate, _ string, gotDescription string, _ int) {
+		description = gotDescription
+	}
+
+	i := newInteractionWithResolved("풀봇", []*discordgo.ApplicationCommandInteractionDataOption{
+		newSubcommandOption("봇", newUserOption("봇", selectedUserID)),
+	}, map[string]*discordgo.User{
+		selectedUserID: {ID: selectedUserID, Username: "poolbot", Bot: true},
+	}, map[string]*discordgo.Member{
+		selectedUserID: {User: &discordgo.User{ID: selectedUserID}},
+	})
+	i.GuildID = "guild-1"
+	b.handleTTSExternalBotUser(session, i, []*discordgo.ApplicationCommandInteractionDataOption{
+		newUserOption("봇", selectedUserID),
+	})
+
+	if strings.Contains(description, "Melo TTS가 활성화되어 있습니다") {
+		t.Fatalf("expected playback mode to use resolved runtime identity, got %q", description)
+	}
+	if !strings.Contains(description, "**재생 모드**: Melo TTS와 PoolBot 음성 참여가 비활성화됩니다. 선택한 봇이 TTS 봇입니다.") {
+		t.Fatalf("expected external-bot playback copy, got %q", description)
 	}
 }
 
@@ -1485,7 +1554,10 @@ func TestHandleTTSChatRoleTriggersReconcileAfterSave(t *testing.T) {
 	if !strings.Contains(description, "**선택한 채팅 역할**: <@&role-chat-new>") {
 		t.Fatalf("expected selected role mention in description, got %q", description)
 	}
-	if !strings.Contains(description, "**설정 상태**: 완료") {
+	if !strings.Contains(description, "**재생 모드**: 현재 선택된 TTS 봇은 <@role-bot> 입니다. Melo TTS와 PoolBot 음성 참여는 비활성화되어 있습니다. PoolBot으로 재생하려면 `/풀봇 tts 봇`에서 PoolBot 자신을 다시 선택하세요.") {
+		t.Fatalf("expected external-bot playback warning, got %q", description)
+	}
+	if !strings.Contains(description, "**접근 제어 상태**: 완료") {
 		t.Fatalf("expected complete-config message, got %q", description)
 	}
 }
@@ -1543,10 +1615,13 @@ func TestHandleTTSChatRoleTreatsWhitespaceChannelIDAsUnset(t *testing.T) {
 		newRoleOption("역할", selectedRoleID),
 	})
 
-	if strings.Contains(description, "**설정 상태**: 완료") {
+	if !strings.Contains(description, "**재생 모드**: 현재 선택된 TTS 봇은 <@role-bot> 입니다. Melo TTS와 PoolBot 음성 참여는 비활성화되어 있습니다. PoolBot으로 재생하려면 `/풀봇 tts 봇`에서 PoolBot 자신을 다시 선택하세요.") {
+		t.Fatalf("expected external-bot playback warning, got %q", description)
+	}
+	if strings.Contains(description, "**접근 제어 상태**: 완료") {
 		t.Fatalf("expected whitespace channel id to remain incomplete, got %q", description)
 	}
-	if !strings.Contains(description, "**설정 상태**: 역할 설정 대기 중") {
+	if !strings.Contains(description, "**접근 제어 상태**: 역할 설정 대기 중") {
 		t.Fatalf("expected waiting state for whitespace channel id, got %q", description)
 	}
 	if !strings.Contains(description, "TTS 채널") {
@@ -4917,6 +4992,24 @@ func TestStartReturnsSessionOpenError(t *testing.T) {
 	}
 	if openCalls != 1 {
 		t.Fatalf("expected 1 open call, got %d", openCalls)
+	}
+}
+
+func TestStartAnnotatesDisallowedIntentError(t *testing.T) {
+	b := newTestBot()
+	b.sessionOpenFn = func() error {
+		return fmt.Errorf("websocket: close 4014: Disallowed intent(s)")
+	}
+
+	err := b.Start()
+	if err == nil {
+		t.Fatal("expected start error")
+	}
+	if !strings.Contains(err.Error(), "Enable Message Content Intent") {
+		t.Fatalf("expected disallowed intent guidance, got %v", err)
+	}
+	if !strings.Contains(err.Error(), "4014") {
+		t.Fatalf("expected original gateway error details to be preserved, got %v", err)
 	}
 }
 

@@ -96,12 +96,12 @@ var (
 						{
 							Type:        discordgo.ApplicationCommandOptionSubCommand,
 							Name:        "채널",
-							Description: "TTS가 활성화될 채널을 설정합니다. (서버 관리자 또는 관리자/풀봇/봇/봇 관리자/봇관리자 역할 전용)",
+							Description: "TTS 메시지를 읽을 텍스트 채널을 설정합니다. (서버 관리자 또는 관리자/풀봇/봇/봇 관리자/봇관리자 역할 전용)",
 							Options: []*discordgo.ApplicationCommandOption{
 								{
 									Type:        discordgo.ApplicationCommandOptionChannel,
 									Name:        "채널",
-									Description: "TTS를 활성화할 채널을 선택하세요.",
+									Description: "TTS 메시지를 읽을 텍스트 채널을 선택하세요.",
 									Required:    true,
 									ChannelTypes: []discordgo.ChannelType{
 										discordgo.ChannelTypeGuildText,
@@ -129,12 +129,12 @@ var (
 						{
 							Type:        discordgo.ApplicationCommandOptionSubCommand,
 							Name:        "봇",
-							Description: "TTS가 사용할 봇 계정을 설정합니다. (서버 관리자 또는 관리자/풀봇/봇/봇 관리자/봇관리자 역할 전용)",
+							Description: "TTS 재생을 담당할 봇 계정을 설정합니다. PoolBot을 선택하면 Melo TTS가 활성화됩니다. (서버 관리자 또는 관리자/풀봇/봇/봇 관리자/봇관리자 역할 전용)",
 							Options: []*discordgo.ApplicationCommandOption{
 								{
 									Type:        discordgo.ApplicationCommandOptionUser,
 									Name:        "봇",
-									Description: "사용할 봇 계정을 선택하세요.",
+									Description: "TTS 재생을 담당할 봇 계정을 선택하세요. PoolBot을 선택하면 Melo TTS가 활성화됩니다.",
 									Required:    true,
 								},
 							},
@@ -1125,6 +1125,26 @@ func hasConfiguredTTSValue(value *string) bool {
 	return value != nil && strings.TrimSpace(*value) != ""
 }
 
+func (b *Bot) ttsPlaybackModeDescription(session *discordgo.Session, config *models.TTSChannel) string {
+	selectedBotUserID := ""
+	if config != nil {
+		selectedBotUserID = normalizeOptionalString(config.ExternalBotUserID)
+	}
+	if selectedBotUserID == "" {
+		return "**재생 모드**: 아직 활성화되지 않았습니다. `/풀봇 tts 봇`에서 PoolBot을 선택해야 Melo TTS와 PoolBot 음성 참여가 활성화됩니다."
+	}
+
+	selfUserID := b.currentBotUserID(session)
+	if selfUserID != "" && selectedBotUserID == selfUserID {
+		return "**재생 모드**: Melo TTS가 활성화되어 있습니다. PoolBot이 TTS 봇으로 동작합니다."
+	}
+	if selfUserID == "" {
+		return fmt.Sprintf("**재생 모드**: 현재 선택된 TTS 봇은 <@%s> 입니다. PoolBot으로 Melo TTS를 사용하려면 `/풀봇 tts 봇`에서 PoolBot 자신을 선택하세요.", selectedBotUserID)
+	}
+
+	return fmt.Sprintf("**재생 모드**: 현재 선택된 TTS 봇은 <@%s> 입니다. Melo TTS와 PoolBot 음성 참여는 비활성화되어 있습니다. PoolBot으로 재생하려면 `/풀봇 tts 봇`에서 PoolBot 자신을 다시 선택하세요.", selectedBotUserID)
+}
+
 func (b *Bot) handleTTSChannel(s *discordgo.Session, i *discordgo.InteractionCreate, options []*discordgo.ApplicationCommandInteractionDataOption) {
 	if err := b.respondInteractionDeferred(s, i); err != nil {
 		b.respondWithEmbed(s, i, "❌ 오류", "명령어 처리 중 오류가 발생했습니다.", 0xED4245, true)
@@ -1173,17 +1193,20 @@ func (b *Bot) handleTTSChannel(s *discordgo.Session, i *discordgo.InteractionCre
 	description := fmt.Sprintf("**선택한 채널**: %s", channel.Mention())
 	if !configSnapshotKnown {
 		description = appendTTSConfigReloadFallbackNotice(description)
-	} else if hasConfiguredTTSValue(config.ExternalBotUserID) && hasConfiguredTTSValue(config.ChatRoleID) {
-		description += "\n**설정 상태**: 완료\n\n선택된 TTS 봇과 채팅 역할까지 모두 설정되어 있습니다."
 	} else {
-		missing := make([]string, 0, 2)
-		if !hasConfiguredTTSValue(config.ExternalBotUserID) {
-			missing = append(missing, "선택된 TTS 봇")
+		description += "\n" + b.ttsPlaybackModeDescription(s, config)
+		if hasConfiguredTTSValue(config.ExternalBotUserID) && hasConfiguredTTSValue(config.ChatRoleID) {
+			description += "\n**접근 제어 상태**: 완료\n\n선택된 TTS 봇과 채팅 역할까지 모두 설정되어 있습니다."
+		} else {
+			missing := make([]string, 0, 2)
+			if !hasConfiguredTTSValue(config.ExternalBotUserID) {
+				missing = append(missing, "선택된 TTS 봇")
+			}
+			if !hasConfiguredTTSValue(config.ChatRoleID) {
+				missing = append(missing, "채팅 역할")
+			}
+			description += fmt.Sprintf("\n**접근 제어 상태**: 역할 설정 대기 중\n\n아직 %s 설정이 완료되지 않았습니다. 나중에 설정해도 됩니다.", strings.Join(missing, " 및 "))
 		}
-		if !hasConfiguredTTSValue(config.ChatRoleID) {
-			missing = append(missing, "채팅 역할")
-		}
-		description += fmt.Sprintf("\n**설정 상태**: 역할 설정 대기 중\n\n아직 %s 설정이 완료되지 않았습니다. 나중에 설정해도 됩니다.", strings.Join(missing, " 및 "))
 	}
 
 	b.followUpWithEmbed(s, i, "🔊 TTS 채널 설정 완료", description, 0x57F287)
@@ -1240,13 +1263,7 @@ func (b *Bot) handleTTSExternalBotUser(s *discordgo.Session, i *discordgo.Intera
 		return
 	}
 
-	currentBotUserID := ""
-	if s != nil && s.State != nil && s.State.User != nil {
-		currentBotUserID = strings.TrimSpace(s.State.User.ID)
-	}
-	if currentBotUserID == "" && b.session != nil && b.session.State != nil && b.session.State.User != nil {
-		currentBotUserID = strings.TrimSpace(b.session.State.User.ID)
-	}
+	currentBotUserID := b.currentBotUserID(s)
 
 	selectedUserID := userID
 	if err := b.upsertTTSExternalBotUserID(guildID, selectedUserID); err != nil {
@@ -1378,17 +1395,20 @@ func (b *Bot) handleTTSChatRole(s *discordgo.Session, i *discordgo.InteractionCr
 	description := fmt.Sprintf("**선택한 채팅 역할**: <@&%s>", selectedRole.ID)
 	if !configSnapshotKnown {
 		description = appendTTSConfigReloadFallbackNotice(description)
-	} else if hasConfiguredTTSValue(config.ChannelID) && hasConfiguredTTSValue(config.ExternalBotUserID) {
-		description += "\n**설정 상태**: 완료\n\n채널과 선택된 TTS 봇까지 모두 설정되어 있습니다."
 	} else {
-		missing := make([]string, 0, 2)
-		if !hasConfiguredTTSValue(config.ChannelID) {
-			missing = append(missing, "TTS 채널")
+		description += "\n" + b.ttsPlaybackModeDescription(s, config)
+		if hasConfiguredTTSValue(config.ChannelID) && hasConfiguredTTSValue(config.ExternalBotUserID) {
+			description += "\n**접근 제어 상태**: 완료\n\n채널과 선택된 TTS 봇까지 모두 설정되어 있습니다."
+		} else {
+			missing := make([]string, 0, 2)
+			if !hasConfiguredTTSValue(config.ChannelID) {
+				missing = append(missing, "TTS 채널")
+			}
+			if !hasConfiguredTTSValue(config.ExternalBotUserID) {
+				missing = append(missing, "선택된 TTS 봇")
+			}
+			description += fmt.Sprintf("\n**접근 제어 상태**: 역할 설정 대기 중\n\n아직 %s 설정이 완료되지 않았습니다. 나중에 설정해도 됩니다.", strings.Join(missing, " 및 "))
 		}
-		if !hasConfiguredTTSValue(config.ExternalBotUserID) {
-			missing = append(missing, "선택된 TTS 봇")
-		}
-		description += fmt.Sprintf("\n**설정 상태**: 역할 설정 대기 중\n\n아직 %s 설정이 완료되지 않았습니다. 나중에 설정해도 됩니다.", strings.Join(missing, " 및 "))
 	}
 
 	b.followUpWithEmbed(s, i, "💬 TTS 채팅 역할 설정 완료", description, 0x57F287)
