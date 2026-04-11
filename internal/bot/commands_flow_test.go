@@ -494,8 +494,8 @@ func TestHandleTTSChannelReportsIncompleteAccessSetup(t *testing.T) {
 	if !strings.Contains(description, "**설정 상태**: 역할 설정 대기 중") {
 		t.Fatalf("expected incomplete-config message, got %q", description)
 	}
-	if !strings.Contains(description, "외부 봇") {
-		t.Fatalf("expected missing-role details, got %q", description)
+	if !strings.Contains(description, "선택된 TTS 봇") {
+		t.Fatalf("expected missing selected-bot details, got %q", description)
 	}
 }
 
@@ -552,8 +552,8 @@ func TestHandleTTSChannelTreatsWhitespaceRoleIDsAsUnset(t *testing.T) {
 	if !strings.Contains(description, "**설정 상태**: 역할 설정 대기 중") {
 		t.Fatalf("expected waiting state for whitespace external bot, got %q", description)
 	}
-	if !strings.Contains(description, "외부 봇") {
-		t.Fatalf("expected missing external bot details, got %q", description)
+	if !strings.Contains(description, "선택된 TTS 봇") {
+		t.Fatalf("expected missing selected-bot details, got %q", description)
 	}
 }
 
@@ -791,13 +791,13 @@ func TestHandleTTSExternalBotUserTriggersReconcileAfterSave(t *testing.T) {
 	}
 
 	b.handleTTSExternalBotUser(session, newInteractionWithResolved("풀봇", []*discordgo.ApplicationCommandInteractionDataOption{
-		newSubcommandOption("봇", newUserOption("외부봇", selectedUserID)),
+		newSubcommandOption("봇", newUserOption("봇", selectedUserID)),
 	}, map[string]*discordgo.User{
 		selectedUserID: {ID: selectedUserID, Username: "external-bot", Bot: true},
 	}, map[string]*discordgo.Member{
 		selectedUserID: {User: &discordgo.User{ID: selectedUserID}},
 	}), []*discordgo.ApplicationCommandInteractionDataOption{
-		newUserOption("외부봇", selectedUserID),
+		newUserOption("봇", selectedUserID),
 	})
 
 	if deferredCalls != 1 {
@@ -827,14 +827,78 @@ func TestHandleTTSExternalBotUserTriggersReconcileAfterSave(t *testing.T) {
 	if !storedConfig.Enabled {
 		t.Fatal("expected TTS config to remain enabled")
 	}
-	if title != "🛡️ TTS 외부 봇 설정 완료" {
+	if title != "🛡️ TTS 봇 설정 완료" {
 		t.Fatalf("unexpected success title: %q", title)
 	}
-	if !strings.Contains(description, "**선택한 외부 봇**: <@user-bot-new>") {
+	if !strings.Contains(description, "**선택한 봇**: <@user-bot-new>") {
 		t.Fatalf("expected selected role mention in description, got %q", description)
 	}
-	if !strings.Contains(description, "**설정 상태**: 완료") {
+	if !strings.Contains(description, "**재생 모드**: Melo TTS와 PoolBot 음성 참여가 비활성화됩니다. 선택한 봇이 TTS 봇입니다.") {
+		t.Fatalf("expected external-bot playback copy, got %q", description)
+	}
+	if !strings.Contains(description, "**접근 제어 상태**: 완료") {
 		t.Fatalf("expected complete-config message, got %q", description)
+	}
+}
+
+func TestHandleTTSExternalBotUserTreatsPoolBotSelfAsMeloMode(t *testing.T) {
+	b := newTestBot()
+	session := newSessionWithUser("app-1")
+	selectedUserID := "app-1"
+	chatRoleID := "role-chat"
+	storedConfig := &models.TTSChannel{
+		GuildID:           "guild-1",
+		ChannelID:         stringPtr("old-channel"),
+		ExternalBotUserID: stringPtr("role-bot-old"),
+		ChatRoleID:        &chatRoleID,
+		Enabled:           true,
+	}
+
+	var title, description string
+	b.interactionRespondFn = func(_ *discordgo.Session, _ *discordgo.InteractionCreate, response *discordgo.InteractionResponse) error {
+		if response.Type != discordgo.InteractionResponseDeferredChannelMessageWithSource {
+			t.Fatalf("expected deferred response, got %v", response.Type)
+		}
+		return nil
+	}
+	b.getTTSChannelConfigFn = func(guildID string) (*models.TTSChannel, error) {
+		if guildID != "guild-1" {
+			t.Fatalf("unexpected config lookup guild: %s", guildID)
+		}
+		return storedConfig, nil
+	}
+	b.upsertTTSExternalBotUserIDFn = func(guildID, userID string) error {
+		if guildID != "guild-1" || userID != selectedUserID {
+			t.Fatalf("unexpected field upsert args: %s/%s", guildID, userID)
+		}
+		storedConfig = &models.TTSChannel{GuildID: guildID, ChannelID: stringPtr("old-channel"), ExternalBotUserID: &userID, ChatRoleID: &chatRoleID, Enabled: true}
+		return nil
+	}
+	b.followUpWithEmbedFn = func(_ *discordgo.Session, _ *discordgo.InteractionCreate, gotTitle, gotDescription string, _ int) {
+		title = gotTitle
+		description = gotDescription
+	}
+
+	i := newInteractionWithResolved("풀봇", []*discordgo.ApplicationCommandInteractionDataOption{
+		newSubcommandOption("봇", newUserOption("봇", selectedUserID)),
+	}, map[string]*discordgo.User{
+		selectedUserID: {ID: selectedUserID, Username: "poolbot", Bot: true},
+	}, map[string]*discordgo.Member{
+		selectedUserID: {User: &discordgo.User{ID: selectedUserID}},
+	})
+	i.GuildID = "guild-1"
+	b.handleTTSExternalBotUser(session, i, []*discordgo.ApplicationCommandInteractionDataOption{
+		newUserOption("봇", selectedUserID),
+	})
+
+	if title != "🛡️ TTS 봇 설정 완료" {
+		t.Fatalf("unexpected success title: %q", title)
+	}
+	if !strings.Contains(description, "**재생 모드**: Melo TTS가 활성화되어 있습니다. PoolBot이 TTS 봇으로 동작합니다.") {
+		t.Fatalf("expected self-mode playback copy, got %q", description)
+	}
+	if !strings.Contains(description, "**접근 제어 상태**: 완료") {
+		t.Fatalf("expected complete access-control copy, got %q", description)
 	}
 }
 
@@ -877,7 +941,7 @@ func TestHandleTTSExternalBotUserTreatsWhitespaceChannelIDAsUnset(t *testing.T) 
 	}
 
 	i := newInteractionWithResolved("풀봇", []*discordgo.ApplicationCommandInteractionDataOption{
-		newSubcommandOption("봇", newUserOption("외부봇", selectedUserID)),
+		newSubcommandOption("봇", newUserOption("봇", selectedUserID)),
 	}, map[string]*discordgo.User{
 		selectedUserID: {ID: selectedUserID, Username: "external-bot", Bot: true},
 	}, map[string]*discordgo.Member{
@@ -885,13 +949,13 @@ func TestHandleTTSExternalBotUserTreatsWhitespaceChannelIDAsUnset(t *testing.T) 
 	})
 	i.GuildID = "guild-1"
 	b.handleTTSExternalBotUser(session, i, []*discordgo.ApplicationCommandInteractionDataOption{
-		newUserOption("외부봇", selectedUserID),
+		newUserOption("봇", selectedUserID),
 	})
 
-	if strings.Contains(description, "**설정 상태**: 완료") {
+	if strings.Contains(description, "**접근 제어 상태**: 완료") {
 		t.Fatalf("expected whitespace channel id to remain incomplete, got %q", description)
 	}
-	if !strings.Contains(description, "**설정 상태**: 역할 설정 대기 중") {
+	if !strings.Contains(description, "**접근 제어 상태**: 역할 설정 대기 중") {
 		t.Fatalf("expected waiting state for whitespace channel id, got %q", description)
 	}
 	if !strings.Contains(description, "TTS 채널") {
@@ -936,7 +1000,7 @@ func TestHandleTTSExternalBotUserUsesInteractionGuildIDWithoutChannelLookup(t *t
 	b.followUpWithEmbedFn = func(_ *discordgo.Session, _ *discordgo.InteractionCreate, _ string, _ string, _ int) {}
 
 	i := newInteractionWithResolved("풀봇", []*discordgo.ApplicationCommandInteractionDataOption{
-		newSubcommandOption("봇", newUserOption("외부봇", selectedUserID)),
+		newSubcommandOption("봇", newUserOption("봇", selectedUserID)),
 	}, map[string]*discordgo.User{
 		selectedUserID: {ID: selectedUserID, Username: "external-bot", Bot: true},
 	}, map[string]*discordgo.Member{
@@ -945,7 +1009,7 @@ func TestHandleTTSExternalBotUserUsesInteractionGuildIDWithoutChannelLookup(t *t
 	i.GuildID = "guild-1"
 	i.ChannelID = "missing-channel"
 	b.handleTTSExternalBotUser(session, i, []*discordgo.ApplicationCommandInteractionDataOption{
-		newUserOption("외부봇", selectedUserID),
+		newUserOption("봇", selectedUserID),
 	})
 
 	if deferredCalls != 1 {
@@ -991,7 +1055,7 @@ func TestHandleTTSExternalBotUserUsesFieldScopedUpsert(t *testing.T) {
 	b.followUpWithEmbedFn = func(_ *discordgo.Session, _ *discordgo.InteractionCreate, _ string, _ string, _ int) {}
 
 	i := newInteractionWithResolved("풀봇", []*discordgo.ApplicationCommandInteractionDataOption{
-		newSubcommandOption("봇", newUserOption("외부봇", selectedUserID)),
+		newSubcommandOption("봇", newUserOption("봇", selectedUserID)),
 	}, map[string]*discordgo.User{
 		selectedUserID: {ID: selectedUserID, Username: "external-bot", Bot: true},
 	}, map[string]*discordgo.Member{
@@ -1000,7 +1064,7 @@ func TestHandleTTSExternalBotUserUsesFieldScopedUpsert(t *testing.T) {
 	i.GuildID = "guild-1"
 	i.ChannelID = "missing-channel"
 	b.handleTTSExternalBotUser(session, i, []*discordgo.ApplicationCommandInteractionDataOption{
-		newUserOption("외부봇", selectedUserID),
+		newUserOption("봇", selectedUserID),
 	})
 
 	if deferredCalls != 1 {
@@ -1038,7 +1102,7 @@ func TestHandleTTSExternalBotUserRejectsInvalidUserOption(t *testing.T) {
 		description = gotDescription
 	}
 
-	invalidOption := &discordgo.ApplicationCommandInteractionDataOption{Name: "외부봇", Type: discordgo.ApplicationCommandOptionUser, Value: 123}
+	invalidOption := &discordgo.ApplicationCommandInteractionDataOption{Name: "봇", Type: discordgo.ApplicationCommandOptionUser, Value: 123}
 	i := newInteractionWithResolved("풀봇", []*discordgo.ApplicationCommandInteractionDataOption{
 		invalidOption,
 	}, map[string]*discordgo.User{
@@ -1069,7 +1133,7 @@ func TestHandleTTSExternalBotUserRejectsInvalidUserOption(t *testing.T) {
 	if title != "❌ 오류" {
 		t.Fatalf("expected error title for invalid user option, got %q", title)
 	}
-	if description != "외부 봇을 찾을 수 없습니다." {
+	if description != "봇을 찾을 수 없습니다." {
 		t.Fatalf("expected invalid user option message, got %q", description)
 	}
 }
@@ -1102,7 +1166,7 @@ func TestHandleTTSExternalBotUserRejectsNonMemberUser(t *testing.T) {
 	}
 
 	i := newInteractionWithResolved("풀봇", []*discordgo.ApplicationCommandInteractionDataOption{
-		newSubcommandOption("봇", newUserOption("외부봇", "user-bot-new")),
+		newSubcommandOption("봇", newUserOption("봇", "user-bot-new")),
 	}, map[string]*discordgo.User{
 		"user-bot-new": {ID: "user-bot-new", Username: "external-bot", Bot: true},
 	}, map[string]*discordgo.Member{})
@@ -1110,7 +1174,7 @@ func TestHandleTTSExternalBotUserRejectsNonMemberUser(t *testing.T) {
 	i.ChannelID = "missing-channel"
 
 	b.handleTTSExternalBotUser(session, i, []*discordgo.ApplicationCommandInteractionDataOption{
-		newUserOption("외부봇", "user-bot-new"),
+		newUserOption("봇", "user-bot-new"),
 	})
 
 	if deferredCalls != 1 {
@@ -1158,7 +1222,7 @@ func TestHandleTTSExternalBotUserRejectsNonBotUser(t *testing.T) {
 	}
 
 	i := newInteractionWithResolved("풀봇", []*discordgo.ApplicationCommandInteractionDataOption{
-		newSubcommandOption("봇", newUserOption("외부봇", "user-human-new")),
+		newSubcommandOption("봇", newUserOption("봇", "user-human-new")),
 	}, map[string]*discordgo.User{
 		"user-human-new": {ID: "user-human-new", Username: "human", Bot: false},
 	}, map[string]*discordgo.Member{
@@ -1168,7 +1232,7 @@ func TestHandleTTSExternalBotUserRejectsNonBotUser(t *testing.T) {
 	i.ChannelID = "missing-channel"
 
 	b.handleTTSExternalBotUser(session, i, []*discordgo.ApplicationCommandInteractionDataOption{
-		newUserOption("외부봇", "user-human-new"),
+		newUserOption("봇", "user-human-new"),
 	})
 
 	if deferredCalls != 1 {
@@ -1280,7 +1344,7 @@ func TestHandleTTSExternalBotUserSchedulesReconcileEvenWhenReloadFails(t *testin
 	}
 
 	i := newInteractionWithResolved("풀봇", []*discordgo.ApplicationCommandInteractionDataOption{
-		newSubcommandOption("봇", newUserOption("외부봇", selectedUserID)),
+		newSubcommandOption("봇", newUserOption("봇", selectedUserID)),
 	}, map[string]*discordgo.User{
 		selectedUserID: {ID: selectedUserID, Username: "external-bot", Bot: true},
 	}, map[string]*discordgo.Member{
@@ -1289,7 +1353,7 @@ func TestHandleTTSExternalBotUserSchedulesReconcileEvenWhenReloadFails(t *testin
 	i.GuildID = "guild-1"
 	i.ChannelID = "missing-channel"
 	b.handleTTSExternalBotUser(session, i, []*discordgo.ApplicationCommandInteractionDataOption{
-		newUserOption("외부봇", selectedUserID),
+		newUserOption("봇", selectedUserID),
 	})
 
 	if deferredCalls != 1 {
@@ -1301,13 +1365,13 @@ func TestHandleTTSExternalBotUserSchedulesReconcileEvenWhenReloadFails(t *testin
 	if reconcileGuildID != "guild-1" {
 		t.Fatalf("expected reconcile for guild-1, got %q", reconcileGuildID)
 	}
-	if title != "🛡️ TTS 외부 봇 설정 완료" {
+	if title != "🛡️ TTS 봇 설정 완료" {
 		t.Fatalf("expected success title after reload failure, got %q", title)
 	}
 	if !strings.Contains(description, "설정 저장은 완료되었습니다") {
 		t.Fatalf("expected neutral fallback description after reload failure, got %q", description)
 	}
-	if strings.Contains(description, "**설정 상태**") {
+	if strings.Contains(description, "**접근 제어 상태**") {
 		t.Fatalf("expected reload-failure fallback to avoid inferred setup state, got %q", description)
 	}
 }
@@ -2073,7 +2137,7 @@ func TestHandlePoolBotCommandRejectsTTSChannelWithoutPermission(t *testing.T) {
 func TestHandlePoolBotCommandRejectsTTSExternalBotUserWithoutPermission(t *testing.T) {
 	b := newTestBot()
 	i := newInteraction("풀봇", []*discordgo.ApplicationCommandInteractionDataOption{
-		newSubcommandGroupOption("tts", newSubcommandOption("봇", newUserOption("외부봇", "user-1"))),
+		newSubcommandGroupOption("tts", newSubcommandOption("봇", newUserOption("봇", "user-1"))),
 	})
 
 	var gotTitle, gotDescription string
@@ -2183,10 +2247,11 @@ func TestHandlePoolBotCommandRejectsTTSChatRoleWithManageMessagesOnly(t *testing
 func TestHandlePoolBotCommandRoutesTTSVoiceWithoutPermissionCheck(t *testing.T) {
 	b := newTestBot()
 	i := newInteraction("풀봇", []*discordgo.ApplicationCommandInteractionDataOption{
-		newSubcommandGroupOption("tts", newSubcommandOption("목소리", newStringOption("선택", "male1"))),
+		newSubcommandGroupOption("tts", newSubcommandOption("목소리", newStringOption("선택", "kr-default"))),
 	})
 
 	deferredCalls := 0
+	upsertCalls := 0
 	var followupTitle, followupDescription string
 	b.interactionRespondFn = func(_ *discordgo.Session, _ *discordgo.InteractionCreate, response *discordgo.InteractionResponse) error {
 		deferredCalls++
@@ -2199,16 +2264,26 @@ func TestHandlePoolBotCommandRoutesTTSVoiceWithoutPermissionCheck(t *testing.T) 
 		followupTitle = title
 		followupDescription = description
 	}
+	b.upsertTTSUserVoiceFn = func(guildID, userID, voiceKey string) error {
+		upsertCalls++
+		if guildID != "guild-1" || userID != "user-1" || voiceKey != "kr-default" {
+			t.Fatalf("unexpected voice upsert args: %s/%s/%s", guildID, userID, voiceKey)
+		}
+		return nil
+	}
 
 	b.handlePoolBotCommand(nil, i)
 
 	if deferredCalls != 1 {
 		t.Fatalf("expected 1 deferred response, got %d", deferredCalls)
 	}
-	if followupTitle != "🎤 TTS 목소리 설정 (준비 중)" {
+	if upsertCalls != 1 {
+		t.Fatalf("expected one voice upsert call, got %d", upsertCalls)
+	}
+	if followupTitle != "🎤 TTS 목소리 설정 완료" {
 		t.Fatalf("expected voice followup title, got %q", followupTitle)
 	}
-	if followupDescription == "" || followupDescription == "**선택한 목소리**: \n\n⚠️ TTS 기능은 현재 개발 중입니다.\n향후 당신의 메시지는 이 목소리로 읽혀질 예정입니다." {
+	if followupDescription == "" || followupDescription != "**선택한 목소리**: 기본한국어 (`kr-default`)\n\n설정이 저장되었습니다." {
 		t.Fatalf("expected mapped voice description, got %q", followupDescription)
 	}
 }
@@ -2263,6 +2338,9 @@ func TestRegisterCommandsIncludesTTSRoleSubcommands(t *testing.T) {
 	if voiceCommand.Options[0].Type != discordgo.ApplicationCommandOptionString {
 		t.Fatalf("expected 목소리 option to remain a string option, got %v", voiceCommand.Options[0].Type)
 	}
+	if len(voiceCommand.Options[0].Choices) != 1 || voiceCommand.Options[0].Choices[0].Name != "기본한국어" || voiceCommand.Options[0].Choices[0].Value != "kr-default" {
+		t.Fatalf("expected exactly one default voice choice, got %+v", voiceCommand.Options[0].Choices)
+	}
 
 	for _, name := range []string{"봇", "채팅역할"} {
 		command := subcommands[name]
@@ -2279,7 +2357,7 @@ func TestRegisterCommandsIncludesTTSRoleSubcommands(t *testing.T) {
 		if name == "채팅역할" && roleOption.Type != discordgo.ApplicationCommandOptionRole {
 			t.Fatalf("expected %s option to use role type, got %v", name, roleOption.Type)
 		}
-		if name == "봇" && (roleOption.Name != "외부봇" || !roleOption.Required) {
+		if name == "봇" && (roleOption.Name != "봇" || !roleOption.Required) {
 			t.Fatalf("unexpected %s user option shape: %+v", name, roleOption)
 		}
 		if name == "채팅역할" && (roleOption.Name != "역할" || !roleOption.Required) {
