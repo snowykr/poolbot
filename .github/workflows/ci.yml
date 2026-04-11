@@ -58,3 +58,60 @@ jobs:
 
       - name: Lint
         run: make lint
+
+  docker-runtime-qa:
+    name: Docker Runtime QA
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Prepare compose env file
+        run: cp .env.example .env
+
+      - name: Render compose config
+        run: docker compose config
+
+      - name: Build PoolBot and Melo images
+        run: docker compose build poolbot poolbot_melotts
+
+      - name: Start PostgreSQL and Melo sidecar
+        run: docker compose up -d poolbot_postgresql poolbot_melotts
+
+      - name: Wait for Melo sidecar readiness
+        run: |
+          docker compose exec -T poolbot_melotts python - <<'PY'
+          import sys
+          import time
+          import urllib.request
+
+          deadline = time.time() + 180
+          url = 'http://localhost:8080/readyz'
+
+          while time.time() < deadline:
+              try:
+                  with urllib.request.urlopen(url) as resp:
+                      if resp.status == 200:
+                          sys.exit(0)
+              except Exception:
+                  pass
+              time.sleep(2)
+
+          sys.exit(1)
+          PY
+
+      - name: Verify libopus is present in runtime image
+        run: docker compose run --rm poolbot ffmpeg -hide_banner -encoders | grep libopus
+
+      - name: Show compose service status
+        if: always()
+        run: docker compose ps
+
+      - name: Show sidecar logs on failure
+        if: failure()
+        run: docker compose logs poolbot_melotts
+
+      - name: Tear down compose services
+        if: always()
+        run: docker compose down -v
