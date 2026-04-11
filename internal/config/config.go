@@ -5,21 +5,30 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
+	"time"
 
 	"github.com/joho/godotenv"
 )
 
 // Config holds all application configuration values loaded from environment variables.
 type Config struct {
-	DiscordToken     string
-	DatabaseHost     string
-	DatabasePort     string
-	DatabaseUser     string
-	DatabasePassword string
-	DatabaseName     string
-	DatabaseSSLMode  string
-	LogLevel         string
-	Timezone         string
+	DiscordToken             string
+	DatabaseHost             string
+	DatabasePort             string
+	DatabaseUser             string
+	DatabasePassword         string
+	DatabaseName             string
+	DatabaseSSLMode          string
+	LogLevel                 string
+	Timezone                 string
+	MeloTTSBaseURL           string
+	MeloTTSReadyTimeout      time.Duration
+	MeloTTSSynthTimeout      time.Duration
+	OpusEncoderTimeout       time.Duration
+	TTSPlaybackIdleTimeout   time.Duration
+	TTSQueueCapacityPerGuild int
+	TTSDefaultVoiceKey       string
 }
 
 // DatabaseDSN returns the PostgreSQL connection string.
@@ -109,15 +118,85 @@ func Load() (*Config, error) {
 		timezone = "Asia/Seoul"
 	}
 
+	meloTTSBaseURL := os.Getenv("MELO_TTS_BASE_URL")
+	if meloTTSBaseURL == "" {
+		meloTTSBaseURL = "http://localhost:8080"
+	}
+
+	meloTTSReadyTimeout, err := loadDurationEnv("MELO_TTS_READY_TIMEOUT", 60*time.Second)
+	if err != nil {
+		return nil, err
+	}
+
+	meloTTSSynthTimeout, err := loadDurationEnv("MELO_TTS_SYNTH_TIMEOUT", 30*time.Second)
+	if err != nil {
+		return nil, err
+	}
+
+	opusEncoderTimeout, err := loadDurationEnv("OPUS_ENCODER_TIMEOUT", 10*time.Second)
+	if err != nil {
+		return nil, err
+	}
+
+	ttsPlaybackIdleTimeout, err := loadDurationEnv("TTS_PLAYBACK_IDLE_TIMEOUT", 20*time.Second)
+	if err != nil {
+		return nil, err
+	}
+
+	ttsQueueCapacityPerGuild, err := loadIntEnv("TTS_QUEUE_CAPACITY_PER_GUILD", 32)
+	if err != nil {
+		return nil, err
+	}
+
+	ttsDefaultVoiceKey := os.Getenv("TTS_DEFAULT_VOICE_KEY")
+	if ttsDefaultVoiceKey == "" {
+		ttsDefaultVoiceKey = "kr-default"
+	}
+
 	return &Config{
-		DiscordToken:     token,
-		DatabaseHost:     dbHost,
-		DatabasePort:     dbPort,
-		DatabaseUser:     dbUser,
-		DatabasePassword: dbPassword,
-		DatabaseName:     dbName,
-		DatabaseSSLMode:  dbSSLMode,
-		LogLevel:         logLevel,
-		Timezone:         timezone,
+		DiscordToken:             token,
+		DatabaseHost:             dbHost,
+		DatabasePort:             dbPort,
+		DatabaseUser:             dbUser,
+		DatabasePassword:         dbPassword,
+		DatabaseName:             dbName,
+		DatabaseSSLMode:          dbSSLMode,
+		LogLevel:                 logLevel,
+		Timezone:                 timezone,
+		MeloTTSBaseURL:           meloTTSBaseURL,
+		MeloTTSReadyTimeout:      meloTTSReadyTimeout,
+		MeloTTSSynthTimeout:      meloTTSSynthTimeout,
+		OpusEncoderTimeout:       opusEncoderTimeout,
+		TTSPlaybackIdleTimeout:   ttsPlaybackIdleTimeout,
+		TTSQueueCapacityPerGuild: ttsQueueCapacityPerGuild,
+		TTSDefaultVoiceKey:       ttsDefaultVoiceKey,
 	}, nil
+}
+
+func loadDurationEnv(key string, defaultValue time.Duration) (time.Duration, error) {
+	value := os.Getenv(key)
+	if value == "" {
+		return defaultValue, nil
+	}
+
+	parsed, err := time.ParseDuration(value)
+	if err != nil {
+		return 0, fmt.Errorf("%s environment variable must be a valid duration: %w", key, err)
+	}
+
+	return parsed, nil
+}
+
+func loadIntEnv(key string, defaultValue int) (int, error) {
+	value := os.Getenv(key)
+	if value == "" {
+		return defaultValue, nil
+	}
+
+	parsed, err := strconv.Atoi(value)
+	if err != nil {
+		return 0, fmt.Errorf("%s environment variable must be a valid integer: %w", key, err)
+	}
+
+	return parsed, nil
 }

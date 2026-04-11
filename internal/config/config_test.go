@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 )
 
 func withWorkingDir(t *testing.T, dir string) {
@@ -66,6 +67,13 @@ func TestLoadAppliesDefaultsForOptionalValues(t *testing.T) {
 	t.Setenv("DATABASE_SSLMODE", "")
 	t.Setenv("LOG_LEVEL", "")
 	t.Setenv("TZ", "")
+	t.Setenv("MELO_TTS_BASE_URL", "")
+	t.Setenv("MELO_TTS_READY_TIMEOUT", "")
+	t.Setenv("MELO_TTS_SYNTH_TIMEOUT", "")
+	t.Setenv("OPUS_ENCODER_TIMEOUT", "")
+	t.Setenv("TTS_PLAYBACK_IDLE_TIMEOUT", "")
+	t.Setenv("TTS_QUEUE_CAPACITY_PER_GUILD", "")
+	t.Setenv("TTS_DEFAULT_VOICE_KEY", "")
 
 	cfg, err := Load()
 	if err != nil {
@@ -80,6 +88,18 @@ func TestLoadAppliesDefaultsForOptionalValues(t *testing.T) {
 	if cfg.LogLevel != "info" || cfg.Timezone != "Asia/Seoul" {
 		t.Fatalf("unexpected log/timezone defaults: %+v", cfg)
 	}
+	if cfg.MeloTTSBaseURL != "http://localhost:8080" {
+		t.Fatalf("unexpected Melo base URL default: %+v", cfg)
+	}
+	if cfg.MeloTTSReadyTimeout != 60*time.Second || cfg.MeloTTSSynthTimeout != 30*time.Second {
+		t.Fatalf("unexpected Melo timeout defaults: %+v", cfg)
+	}
+	if cfg.OpusEncoderTimeout != 10*time.Second || cfg.TTSPlaybackIdleTimeout != 20*time.Second {
+		t.Fatalf("unexpected playback timeout defaults: %+v", cfg)
+	}
+	if cfg.TTSQueueCapacityPerGuild != 32 || cfg.TTSDefaultVoiceKey != "kr-default" {
+		t.Fatalf("unexpected TTS playback defaults: %+v", cfg)
+	}
 	if got := cfg.DatabaseDSN(); got != "host=localhost port=5432 user=poolbot password=secret dbname=poolbot sslmode=disable" {
 		t.Fatalf("unexpected DSN %q", got)
 	}
@@ -91,9 +111,10 @@ func TestLoadReadsEnvFileFromWorkingDirectory(t *testing.T) {
 	unsetEnvForLoad(t, "DISCORD_TOKEN")
 	unsetEnvForLoad(t, "DATABASE_PASSWORD")
 	unsetEnvForLoad(t, "LOG_LEVEL")
+	unsetEnvForLoad(t, "MELO_TTS_SYNTH_TIMEOUT")
 
 	envPath := filepath.Join(dir, ".env")
-	if err := os.WriteFile(envPath, []byte("DISCORD_TOKEN=from-env\nDATABASE_PASSWORD=from-file\nLOG_LEVEL=debug\n"), 0644); err != nil {
+	if err := os.WriteFile(envPath, []byte("DISCORD_TOKEN=from-env\nDATABASE_PASSWORD=from-file\nLOG_LEVEL=debug\nMELO_TTS_SYNTH_TIMEOUT=45s\n"), 0644); err != nil {
 		t.Fatalf("failed to write temp env file: %v", err)
 	}
 
@@ -104,4 +125,38 @@ func TestLoadReadsEnvFileFromWorkingDirectory(t *testing.T) {
 	if cfg.DiscordToken != "from-env" || cfg.DatabasePassword != "from-file" || cfg.LogLevel != "debug" {
 		t.Fatalf("unexpected config loaded from env file: %+v", cfg)
 	}
+	if cfg.MeloTTSSynthTimeout != 45*time.Second {
+		t.Fatalf("unexpected synth timeout loaded from env file: %+v", cfg)
+	}
+}
+
+func TestLoadRejectsInvalidDurationAndIntegerValues(t *testing.T) {
+	withWorkingDir(t, t.TempDir())
+	t.Setenv("DISCORD_TOKEN", "token")
+	t.Setenv("DATABASE_PASSWORD", "secret")
+
+	t.Run("duration", func(t *testing.T) {
+		t.Setenv("MELO_TTS_READY_TIMEOUT", "not-a-duration")
+
+		_, err := Load()
+		if err == nil {
+			t.Fatal("expected invalid duration error")
+		}
+		if err.Error() != "MELO_TTS_READY_TIMEOUT environment variable must be a valid duration: time: invalid duration \"not-a-duration\"" {
+			t.Fatalf("unexpected error: %v", err)
+		}
+	})
+
+	t.Run("integer", func(t *testing.T) {
+		t.Setenv("MELO_TTS_READY_TIMEOUT", "")
+		t.Setenv("TTS_QUEUE_CAPACITY_PER_GUILD", "not-an-int")
+
+		_, err := Load()
+		if err == nil {
+			t.Fatal("expected invalid integer error")
+		}
+		if err.Error() != "TTS_QUEUE_CAPACITY_PER_GUILD environment variable must be a valid integer: strconv.Atoi: parsing \"not-an-int\": invalid syntax" {
+			t.Fatalf("unexpected error: %v", err)
+		}
+	})
 }
