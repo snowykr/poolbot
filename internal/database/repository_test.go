@@ -96,7 +96,7 @@ func TestReplaceTTSChannelConfig(t *testing.T) {
 		ChatRoleID:        nil,
 		Enabled:           true,
 	}
-	if err := db.ReplaceTTSChannelConfig(initial); err != nil {
+	if _, err := db.ReplaceTTSChannelConfig(initial); err != nil {
 		t.Fatalf("ReplaceTTSChannelConfig returned error for initial config: %v", err)
 	}
 
@@ -107,7 +107,7 @@ func TestReplaceTTSChannelConfig(t *testing.T) {
 		ChatRoleID:        stringPtr("chat-role-2"),
 		Enabled:           false,
 	}
-	if err := db.ReplaceTTSChannelConfig(updated); err != nil {
+	if _, err := db.ReplaceTTSChannelConfig(updated); err != nil {
 		t.Fatalf("ReplaceTTSChannelConfig returned error for updated config: %v", err)
 	}
 
@@ -144,7 +144,7 @@ func TestReplaceTTSChannelConfig(t *testing.T) {
 func TestUpsertTTSConfigFieldsPreserveOtherValues(t *testing.T) {
 	db := newTestDatabase(t)
 
-	if err := db.ReplaceTTSChannelConfig(&models.TTSChannelConfig{
+	if _, err := db.ReplaceTTSChannelConfig(&models.TTSChannelConfig{
 		GuildID:           "guild-1",
 		ChannelID:         stringPtr("channel-1"),
 		ExternalBotUserID: stringPtr("external-bot-user-1"),
@@ -154,13 +154,13 @@ func TestUpsertTTSConfigFieldsPreserveOtherValues(t *testing.T) {
 		t.Fatalf("ReplaceTTSChannelConfig returned error for seed config: %v", err)
 	}
 
-	if err := db.UpsertTTSChannelID("guild-1", "channel-2"); err != nil {
+	if _, err := db.UpsertTTSChannelID("guild-1", "channel-2"); err != nil {
 		t.Fatalf("UpsertTTSChannelID returned error: %v", err)
 	}
-	if err := db.UpsertTTSExternalBotUserID("guild-1", "external-bot-user-2"); err != nil {
+	if _, err := db.UpsertTTSExternalBotUserID("guild-1", "external-bot-user-2"); err != nil {
 		t.Fatalf("UpsertTTSExternalBotUserID returned error: %v", err)
 	}
-	if err := db.UpsertTTSChatRoleID("guild-1", "chat-role-2"); err != nil {
+	if _, err := db.UpsertTTSChatRoleID("guild-1", "chat-role-2"); err != nil {
 		t.Fatalf("UpsertTTSChatRoleID returned error: %v", err)
 	}
 
@@ -181,10 +181,10 @@ func TestUpsertTTSConfigFieldsPreserveOtherValues(t *testing.T) {
 func TestUpsertTTSConfigFieldsCreateGuildScopedRow(t *testing.T) {
 	db := newTestDatabase(t)
 
-	if err := db.UpsertTTSExternalBotUserID("guild-1", "external-bot-user-1"); err != nil {
+	if _, err := db.UpsertTTSExternalBotUserID("guild-1", "external-bot-user-1"); err != nil {
 		t.Fatalf("UpsertTTSExternalBotUserID returned error for empty guild row: %v", err)
 	}
-	if err := db.UpsertTTSChatRoleID("guild-1", "chat-role-1"); err != nil {
+	if _, err := db.UpsertTTSChatRoleID("guild-1", "chat-role-1"); err != nil {
 		t.Fatalf("UpsertTTSChatRoleID returned error for existing guild row: %v", err)
 	}
 
@@ -204,7 +204,7 @@ func TestUpsertTTSConfigFieldsCreateGuildScopedRow(t *testing.T) {
 func TestReplaceTTSChannelConfigTrimsStoredIDs(t *testing.T) {
 	db := newTestDatabase(t)
 
-	err := db.ReplaceTTSChannelConfig(&models.TTSChannelConfig{
+	_, err := db.ReplaceTTSChannelConfig(&models.TTSChannelConfig{
 		GuildID:           "guild-1",
 		ChannelID:         stringPtr("channel-1"),
 		ExternalBotUserID: stringPtr("  external-bot-user-1  "),
@@ -231,7 +231,7 @@ func TestReplaceTTSChannelConfigTrimsStoredIDs(t *testing.T) {
 func TestReplaceTTSChannelConfigNormalizesBlankChannelIDToNull(t *testing.T) {
 	db := newTestDatabase(t)
 
-	err := db.ReplaceTTSChannelConfig(&models.TTSChannelConfig{
+	_, err := db.ReplaceTTSChannelConfig(&models.TTSChannelConfig{
 		GuildID:           "guild-1",
 		ChannelID:         stringPtr("  \t  "),
 		ExternalBotUserID: stringPtr("external-bot-user-1"),
@@ -301,7 +301,7 @@ func TestUpsertTTSChannelIDNormalizesBlankChannelIDToNull(t *testing.T) {
 		enabled:           true,
 	})
 
-	if err := db.UpsertTTSChannelID("guild-1", "  \n\t  "); err != nil {
+	if _, err := db.UpsertTTSChannelID("guild-1", "  \n\t  "); err != nil {
 		t.Fatalf("UpsertTTSChannelID returned error: %v", err)
 	}
 
@@ -339,7 +339,7 @@ func TestUpsertTTSExternalBotUserIDTrimsStoredUserID(t *testing.T) {
 		enabled:    true,
 	})
 
-	if err := db.UpsertTTSExternalBotUserID("guild-1", "  external-bot-user-2  "); err != nil {
+	if _, err := db.UpsertTTSExternalBotUserID("guild-1", "  external-bot-user-2  "); err != nil {
 		t.Fatalf("UpsertTTSExternalBotUserID returned error: %v", err)
 	}
 
@@ -366,7 +366,7 @@ func TestUpsertTTSExternalBotUserIDNormalizesBlankUserIDToNull(t *testing.T) {
 		enabled:           true,
 	})
 
-	if err := db.UpsertTTSExternalBotUserID("guild-1", "  \t  "); err != nil {
+	if _, err := db.UpsertTTSExternalBotUserID("guild-1", "  \t  "); err != nil {
 		t.Fatalf("UpsertTTSExternalBotUserID returned error: %v", err)
 	}
 
@@ -404,7 +404,7 @@ func TestUpsertTTSChatRoleIDTrimsStoredRoleID(t *testing.T) {
 		enabled:           true,
 	})
 
-	if err := db.UpsertTTSChatRoleID("guild-1", "  chat-role-2  "); err != nil {
+	if _, err := db.UpsertTTSChatRoleID("guild-1", "  chat-role-2  "); err != nil {
 		t.Fatalf("UpsertTTSChatRoleID returned error: %v", err)
 	}
 
@@ -431,7 +431,7 @@ func TestUpsertTTSChatRoleIDNormalizesBlankRoleIDToNull(t *testing.T) {
 		enabled:           true,
 	})
 
-	if err := db.UpsertTTSChatRoleID("guild-1", "  \t  "); err != nil {
+	if _, err := db.UpsertTTSChatRoleID("guild-1", "  \t  "); err != nil {
 		t.Fatalf("UpsertTTSChatRoleID returned error: %v", err)
 	}
 

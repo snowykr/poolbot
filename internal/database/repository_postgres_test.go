@@ -20,6 +20,7 @@ type ttsChannelRow struct {
 	channelID         *string
 	externalBotUserID *string
 	chatRoleID        *string
+	configGeneration  *int64
 	enabled           bool
 }
 
@@ -375,14 +376,16 @@ func TestPostgresConcurrentTTSExternalBotUserAndChatRoleUpsertsBothPersist(t *te
 
 	botErrCh := make(chan error, 1)
 	go func() {
-		botErrCh <- botDB.UpsertTTSExternalBotUserID("guild-1", "external-bot-user")
+		_, err := botDB.UpsertTTSExternalBotUserID("guild-1", "external-bot-user")
+		botErrCh <- err
 	}()
 
 	waitForSessionWaitOnQuery(ctx, t, observerDB, botPID, "INSERT INTO tts_channels")
 
 	chatErrCh := make(chan error, 1)
 	go func() {
-		chatErrCh <- chatDB.UpsertTTSChatRoleID("guild-1", "shared-role")
+		_, err := chatDB.UpsertTTSChatRoleID("guild-1", "shared-role")
+		chatErrCh <- err
 	}()
 
 	waitForBlockingPID(ctx, t, observerDB, chatPID, botPID)
@@ -560,6 +563,9 @@ func assertTTSChannelConfig(t *testing.T, got *models.TTSChannel, want *ttsChann
 	}
 	if !stringPtrsEqual(got.ChatRoleID, want.chatRoleID) {
 		t.Fatalf("expected chat_role_id=%v, got %v", want.chatRoleID, got.ChatRoleID)
+	}
+	if want.configGeneration != nil && got.ConfigGeneration != *want.configGeneration {
+		t.Fatalf("expected config_generation=%d, got %d", *want.configGeneration, got.ConfigGeneration)
 	}
 	if got.Enabled != want.enabled {
 		t.Fatalf("expected enabled=%t, got %t", want.enabled, got.Enabled)
