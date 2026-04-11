@@ -1,0 +1,452 @@
+package bot
+
+import (
+	"slices"
+	"testing"
+	"time"
+
+	"github.com/bwmarrin/discordgo"
+	"poolbot/internal/config"
+	"poolbot/internal/models"
+)
+
+func TestOnMessageCreateAdmitsTTSWhenPoolBotSelected(t *testing.T) {
+	b, session := newTTSIngressTestBot(t)
+	ttsChannelID := "tts-text"
+	selectedBotUserID := "poolbot"
+	voiceKey := "kr-default"
+	configGeneration := int64(7)
+	roleID := "1001"
+	mentionedUserID := "2002"
+	mentionedChannelID := "3003"
+
+	setTTSIngressGuildRoles(t, session, "guild-1", []*discordgo.Role{{ID: roleID, Name: "운영진"}})
+	b.getChannelConfigFn = func(string, string) (*models.Channel, error) { return nil, nil }
+	b.getTTSChannelConfigFn = func(guildID string) (*models.TTSChannel, error) {
+		return &models.TTSChannel{GuildID: guildID, ChannelID: &ttsChannelID, ExternalBotUserID: &selectedBotUserID, ConfigGeneration: configGeneration, Enabled: true}, nil
+	}
+	b.getTTSUserVoiceFn = func(guildID, userID string) (*models.TTSUserVoice, error) {
+		return &models.TTSUserVoice{GuildID: guildID, UserID: userID, VoiceKey: voiceKey}, nil
+	}
+	b.getCachedChannelFn = func(channelID string) (*discordgo.Channel, error) {
+		switch channelID {
+		case "tts-text":
+			return &discordgo.Channel{ID: channelID, GuildID: "guild-1", Type: discordgo.ChannelTypeGuildText}, nil
+		case "voice-1":
+			return &discordgo.Channel{ID: channelID, GuildID: "guild-1", Type: discordgo.ChannelTypeGuildVoice}, nil
+		case "3003":
+			return &discordgo.Channel{ID: channelID, GuildID: "guild-1", Type: discordgo.ChannelTypeGuildText, Name: "공지방"}, nil
+		default:
+			return nil, nil
+		}
+	}
+	var jobs []*ttsIngressJob
+	b.enqueueTTSIngressJobFn = func(job *ttsIngressJob) error {
+		jobs = append(jobs, job)
+		return nil
+	}
+
+	b.onMessageCreate(session, &discordgo.MessageCreate{Message: &discordgo.Message{
+		ID:              snowflakeID(time.Date(2026, time.April, 10, 10, 0, 0, 0, time.UTC)),
+		GuildID:         "guild-1",
+		ChannelID:       "tts-text",
+		Content:         "안녕 https://pool.bot `print(1)` <#3003> <@&1001> <@2002> 😀 <:wave:123>",
+		Author:          &discordgo.User{ID: "user-1", Username: "author"},
+		Mentions:        []*discordgo.User{{ID: mentionedUserID, Username: "둘리유저"}},
+		MentionRoles:    []string{roleID},
+		MentionChannels: []*discordgo.Channel{{ID: mentionedChannelID, Name: "공지방"}},
+	}})
+
+	if len(jobs) != 1 {
+		t.Fatalf("expected exactly one TTS ingress job, got %d", len(jobs))
+	}
+	job := jobs[0]
+	if job.GuildID != "guild-1" || job.TextChannelID != "tts-text" || job.AuthorID != "user-1" {
+		t.Fatalf("unexpected admitted job identity: %+v", job)
+	}
+	if job.TargetVoiceChannelID != "voice-1" {
+		t.Fatalf("expected snapshotted voice channel voice-1, got %+v", job)
+	}
+	if job.ConfigGeneration != configGeneration {
+		t.Fatalf("expected config generation %d, got %+v", configGeneration, job)
+	}
+	if job.VoiceKey != voiceKey {
+		t.Fatalf("expected stored voice key %q, got %+v", voiceKey, job)
+	}
+	if job.NormalizedText != "안녕 링크 코드 공지방 채널 운영진 역할 둘리님" {
+		t.Fatalf("unexpected normalized text: %q", job.NormalizedText)
+	}
+}
+
+func TestOnMessageCreateAdmitsTTSJobAfterCleanup(t *testing.T) {
+	b, session := newTTSIngressTestBot(t)
+	ttsChannelID := "tts-text"
+	selectedBotUserID := "poolbot"
+	order := make([]string, 0, 2)
+
+	b.getChannelConfigFn = func(guildID, channelID string) (*models.Channel, error) {
+		return &models.Channel{GuildID: guildID, ChannelID: channelID, Enabled: true, Option: CleanupModeInactive, Interval: 300}, nil
+	}
+	b.refreshInactiveLastActivityFn = func(guildID, channelID string, lastActivity *time.Time) error {
+		order = append(order, "cleanup")
+		if lastActivity == nil {
+			t.Fatal("expected cleanup last-activity snapshot")
+		}
+		return nil
+	}
+	b.getTTSChannelConfigFn = func(guildID string) (*models.TTSChannel, error) {
+		return &models.TTSChannel{GuildID: guildID, ChannelID: &ttsChannelID, ExternalBotUserID: &selectedBotUserID, Enabled: true}, nil
+	}
+	b.getCachedChannelFn = func(channelID string) (*discordgo.Channel, error) {
+		switch channelID {
+		case "tts-text":
+			return &discordgo.Channel{ID: channelID, GuildID: "guild-1", Type: discordgo.ChannelTypeGuildText}, nil
+		case "voice-1":
+			return &discordgo.Channel{ID: channelID, GuildID: "guild-1", Type: discordgo.ChannelTypeGuildVoice}, nil
+		default:
+			return nil, nil
+		}
+	}
+	b.enqueueTTSIngressJobFn = func(job *ttsIngressJob) error {
+		order = append(order, "tts")
+		if job == nil || job.TargetVoiceChannelID != "voice-1" {
+			t.Fatalf("unexpected admitted job: %+v", job)
+		}
+		return nil
+	}
+
+	b.onMessageCreate(session, &discordgo.MessageCreate{Message: &discordgo.Message{
+		ID:        snowflakeID(time.Date(2026, time.April, 10, 10, 5, 0, 0, time.UTC)),
+		GuildID:   "guild-1",
+		ChannelID: "tts-text",
+		Content:   "안녕하세요",
+		Author:    &discordgo.User{ID: "user-1", Username: "author"},
+	}})
+
+	if !slices.Equal(order, []string{"cleanup", "tts"}) {
+		t.Fatalf("expected cleanup then TTS ingress order, got %v", order)
+	}
+}
+
+func TestTTSNormalizeMessageContent(t *testing.T) {
+	b, session := newTTSIngressTestBot(t)
+	setTTSIngressGuildRoles(t, session, "guild-1", []*discordgo.Role{{ID: "1001", Name: "운영진"}})
+	b.getCachedChannelFn = func(channelID string) (*discordgo.Channel, error) {
+		if channelID == "3003" {
+			return &discordgo.Channel{ID: channelID, GuildID: "guild-1", Type: discordgo.ChannelTypeGuildText, Name: "공지방"}, nil
+		}
+		return nil, nil
+	}
+
+	normalized := b.normalizeTTSMessageContent("guild-1", &discordgo.Message{
+		Content:         "  테스트 https://pool.bot ```code``` <#3003> <@&1001> <@2002> 😀 <:wave:123>  ",
+		Mentions:        []*discordgo.User{{ID: "2002", Username: "둘리유저"}},
+		MentionRoles:    []string{"1001"},
+		MentionChannels: []*discordgo.Channel{{ID: "3003", Name: "공지방"}},
+	})
+
+	if normalized != "테스트 링크 코드 공지방 채널 운영진 역할 둘리님" {
+		t.Fatalf("unexpected normalized content: %q", normalized)
+	}
+}
+
+func TestTTSNormalizationFallbackTokens(t *testing.T) {
+	b := newTestBot()
+	b.config = &config.Config{TTSDefaultVoiceKey: "kr-default"}
+
+	normalized := b.normalizeTTSMessageContent("guild-1", &discordgo.Message{
+		Content:      "<#3003> <@&1001> <@2002>",
+		Mentions:     []*discordgo.User{{ID: "2002"}},
+		MentionRoles: []string{"1001"},
+	})
+
+	if normalized != "채널 역할 사용자님" {
+		t.Fatalf("expected fallback tokens, got %q", normalized)
+	}
+}
+
+func TestTTSIngressVoiceKeyForUserFallsBackForUnsupportedStoredVoiceKey(t *testing.T) {
+	b := newTestBot()
+	b.config = &config.Config{TTSDefaultVoiceKey: "kr-default"}
+	b.getTTSUserVoiceFn = func(guildID, userID string) (*models.TTSUserVoice, error) {
+		return &models.TTSUserVoice{GuildID: guildID, UserID: userID, VoiceKey: "kr-custom"}, nil
+	}
+
+	voiceKey, err := b.ttsIngressVoiceKeyForUser("guild-1", "user-1")
+	if err != nil {
+		t.Fatalf("ttsIngressVoiceKeyForUser returned error: %v", err)
+	}
+	if voiceKey != "kr-default" {
+		t.Fatalf("expected unsupported stored voice key to fall back to kr-default, got %q", voiceKey)
+	}
+}
+
+func TestTTSIngressVoiceKeyForUserFallsBackForUnsupportedConfiguredDefault(t *testing.T) {
+	b := newTestBot()
+	b.config = &config.Config{TTSDefaultVoiceKey: "kr-custom"}
+	b.getTTSUserVoiceFn = func(guildID, userID string) (*models.TTSUserVoice, error) {
+		return nil, nil
+	}
+
+	voiceKey, err := b.ttsIngressVoiceKeyForUser("guild-1", "user-1")
+	if err != nil {
+		t.Fatalf("ttsIngressVoiceKeyForUser returned error: %v", err)
+	}
+	if voiceKey != "kr-default" {
+		t.Fatalf("expected unsupported configured default voice key to fall back to kr-default, got %q", voiceKey)
+	}
+}
+
+func TestOnMessageCreateIgnoresDMForTTS(t *testing.T) {
+	b, session := newTTSIngressTestBot(t)
+	called := false
+	b.enqueueTTSIngressJobFn = func(job *ttsIngressJob) error {
+		called = true
+		return nil
+	}
+	b.getChannelFn = func(channelID string) (*discordgo.Channel, error) {
+		return &discordgo.Channel{ID: channelID, Type: discordgo.ChannelTypeDM}, nil
+	}
+
+	b.onMessageCreate(session, &discordgo.MessageCreate{Message: &discordgo.Message{
+		ChannelID: "dm-1",
+		Content:   "안녕",
+		Author:    &discordgo.User{ID: "user-1", Username: "author"},
+	}})
+
+	if called {
+		t.Fatal("expected DM message to be ignored for TTS ingress")
+	}
+}
+
+func TestOnMessageCreateIgnoresThreadForTTS(t *testing.T) {
+	b, session := newTTSIngressTestBot(t)
+	ttsChannelID := "thread-1"
+	selectedBotUserID := "poolbot"
+	called := false
+
+	b.getChannelConfigFn = func(string, string) (*models.Channel, error) { return nil, nil }
+	b.getTTSChannelConfigFn = func(guildID string) (*models.TTSChannel, error) {
+		return &models.TTSChannel{GuildID: guildID, ChannelID: &ttsChannelID, ExternalBotUserID: &selectedBotUserID, Enabled: true}, nil
+	}
+	b.getCachedChannelFn = func(channelID string) (*discordgo.Channel, error) {
+		switch channelID {
+		case "thread-1":
+			return &discordgo.Channel{ID: channelID, GuildID: "guild-1", Type: discordgo.ChannelTypeGuildPublicThread}, nil
+		case "voice-1":
+			return &discordgo.Channel{ID: channelID, GuildID: "guild-1", Type: discordgo.ChannelTypeGuildVoice}, nil
+		default:
+			return nil, nil
+		}
+	}
+	b.enqueueTTSIngressJobFn = func(job *ttsIngressJob) error {
+		called = true
+		return nil
+	}
+
+	b.onMessageCreate(session, &discordgo.MessageCreate{Message: &discordgo.Message{
+		GuildID:   "guild-1",
+		ChannelID: "thread-1",
+		Content:   "안녕",
+		Author:    &discordgo.User{ID: "user-1", Username: "author"},
+	}})
+
+	if called {
+		t.Fatal("expected thread message to be ignored for TTS ingress")
+	}
+}
+
+func TestOnMessageCreateIgnoresStageChannelAuthor(t *testing.T) {
+	b, session := newTTSIngressTestBot(t)
+	ttsChannelID := "tts-text"
+	selectedBotUserID := "poolbot"
+	b.getChannelConfigFn = func(string, string) (*models.Channel, error) { return nil, nil }
+	b.getTTSChannelConfigFn = func(guildID string) (*models.TTSChannel, error) {
+		return &models.TTSChannel{GuildID: guildID, ChannelID: &ttsChannelID, ExternalBotUserID: &selectedBotUserID, Enabled: true}, nil
+	}
+	b.getCachedChannelFn = func(channelID string) (*discordgo.Channel, error) {
+		switch channelID {
+		case "tts-text":
+			return &discordgo.Channel{ID: channelID, GuildID: "guild-1", Type: discordgo.ChannelTypeGuildText}, nil
+		case "voice-1":
+			return &discordgo.Channel{ID: channelID, GuildID: "guild-1", Type: discordgo.ChannelTypeGuildStageVoice}, nil
+		default:
+			return nil, nil
+		}
+	}
+
+	job, reason, err := b.buildTTSIngressJob(session, &discordgo.MessageCreate{Message: &discordgo.Message{
+		GuildID:   "guild-1",
+		ChannelID: "tts-text",
+		Content:   "안녕",
+		Author:    &discordgo.User{ID: "user-1", Username: "author"},
+	}})
+	if err != nil {
+		t.Fatalf("buildTTSIngressJob returned error: %v", err)
+	}
+	if job != nil || reason != ttsIngressDropReasonStageVoice {
+		t.Fatalf("expected stage-channel drop, got job=%+v reason=%s", job, reason)
+	}
+}
+
+func TestOnMessageCreateIgnoresAttachmentOnlyTTSMessage(t *testing.T) {
+	b, session := newTTSIngressTestBot(t)
+	ttsChannelID := "tts-text"
+	selectedBotUserID := "poolbot"
+	b.getChannelConfigFn = func(string, string) (*models.Channel, error) { return nil, nil }
+	b.getTTSChannelConfigFn = func(guildID string) (*models.TTSChannel, error) {
+		return &models.TTSChannel{GuildID: guildID, ChannelID: &ttsChannelID, ExternalBotUserID: &selectedBotUserID, Enabled: true}, nil
+	}
+	b.getCachedChannelFn = func(channelID string) (*discordgo.Channel, error) {
+		switch channelID {
+		case "tts-text":
+			return &discordgo.Channel{ID: channelID, GuildID: "guild-1", Type: discordgo.ChannelTypeGuildText}, nil
+		case "voice-1":
+			return &discordgo.Channel{ID: channelID, GuildID: "guild-1", Type: discordgo.ChannelTypeGuildVoice}, nil
+		default:
+			return nil, nil
+		}
+	}
+
+	job, reason, err := b.buildTTSIngressJob(session, &discordgo.MessageCreate{Message: &discordgo.Message{
+		GuildID:     "guild-1",
+		ChannelID:   "tts-text",
+		Content:     " ",
+		Author:      &discordgo.User{ID: "user-1", Username: "author"},
+		Attachments: []*discordgo.MessageAttachment{{ID: "attachment-1"}},
+	}})
+	if err != nil {
+		t.Fatalf("buildTTSIngressJob returned error: %v", err)
+	}
+	if job != nil || reason != ttsIngressDropReasonAttachmentOnly {
+		t.Fatalf("expected attachment-only drop, got job=%+v reason=%s", job, reason)
+	}
+}
+
+func TestOnMessageCreateRejectsCrossChannelTTSConflict(t *testing.T) {
+	b, session := newTTSIngressTestBot(t)
+	ttsChannelID := "tts-text"
+	selectedBotUserID := "poolbot"
+	b.getChannelConfigFn = func(string, string) (*models.Channel, error) { return nil, nil }
+	b.getTTSChannelConfigFn = func(guildID string) (*models.TTSChannel, error) {
+		return &models.TTSChannel{GuildID: guildID, ChannelID: &ttsChannelID, ExternalBotUserID: &selectedBotUserID, Enabled: true}, nil
+	}
+	b.currentTTSTargetVoiceChannelIDFn = func(guildID string) string { return "voice-2" }
+	b.getCachedChannelFn = func(channelID string) (*discordgo.Channel, error) {
+		switch channelID {
+		case "tts-text":
+			return &discordgo.Channel{ID: channelID, GuildID: "guild-1", Type: discordgo.ChannelTypeGuildText}, nil
+		case "voice-1":
+			return &discordgo.Channel{ID: channelID, GuildID: "guild-1", Type: discordgo.ChannelTypeGuildVoice}, nil
+		default:
+			return nil, nil
+		}
+	}
+
+	job, reason, err := b.buildTTSIngressJob(session, &discordgo.MessageCreate{Message: &discordgo.Message{
+		GuildID:   "guild-1",
+		ChannelID: "tts-text",
+		Content:   "안녕",
+		Author:    &discordgo.User{ID: "user-1", Username: "author"},
+	}})
+	if err != nil {
+		t.Fatalf("buildTTSIngressJob returned error: %v", err)
+	}
+	if job != nil || reason != ttsIngressDropReasonVoiceChannelConflict {
+		t.Fatalf("expected cross-channel conflict drop, got job=%+v reason=%s", job, reason)
+	}
+}
+
+func TestOnMessageCreateDropsWhenVoiceStateUnavailable(t *testing.T) {
+	b := newTestBot()
+	b.config = &config.Config{TTSDefaultVoiceKey: "kr-default"}
+	session := newTTSReconcileSession(t, "guild-1",
+		[]*discordgo.Member{{GuildID: "guild-1", User: &discordgo.User{ID: "user-1", Username: "author"}}},
+		[]*discordgo.VoiceState{{GuildID: "guild-1", UserID: "user-1", ChannelID: ""}},
+	)
+	session.State.User = &discordgo.User{ID: "poolbot", Username: "PoolBot"}
+	b.session = session
+	ttsChannelID := "tts-text"
+	selectedBotUserID := "poolbot"
+	b.getChannelConfigFn = func(string, string) (*models.Channel, error) { return nil, nil }
+	b.getTTSChannelConfigFn = func(guildID string) (*models.TTSChannel, error) {
+		return &models.TTSChannel{GuildID: guildID, ChannelID: &ttsChannelID, ExternalBotUserID: &selectedBotUserID, Enabled: true}, nil
+	}
+	b.getCachedChannelFn = func(channelID string) (*discordgo.Channel, error) {
+		if channelID == "tts-text" {
+			return &discordgo.Channel{ID: channelID, GuildID: "guild-1", Type: discordgo.ChannelTypeGuildText}, nil
+		}
+		return nil, nil
+	}
+
+	job, reason, err := b.buildTTSIngressJob(session, &discordgo.MessageCreate{Message: &discordgo.Message{
+		GuildID:   "guild-1",
+		ChannelID: "tts-text",
+		Content:   "안녕",
+		Author:    &discordgo.User{ID: "user-1", Username: "author"},
+	}})
+	if err != nil {
+		t.Fatalf("buildTTSIngressJob returned error: %v", err)
+	}
+	if job != nil || reason != ttsIngressDropReasonVoiceStateUnavailable {
+		t.Fatalf("expected voice-state-unavailable drop, got job=%+v reason=%s", job, reason)
+	}
+}
+
+func TestOnMessageCreateDropsTTSWhenExternalBotSelected(t *testing.T) {
+	b, session := newTTSIngressTestBot(t)
+	ttsChannelID := "tts-text"
+	selectedBotUserID := "external-bot"
+	b.getChannelConfigFn = func(string, string) (*models.Channel, error) { return nil, nil }
+	b.getTTSChannelConfigFn = func(guildID string) (*models.TTSChannel, error) {
+		return &models.TTSChannel{GuildID: guildID, ChannelID: &ttsChannelID, ExternalBotUserID: &selectedBotUserID, Enabled: true}, nil
+	}
+	b.getCachedChannelFn = func(channelID string) (*discordgo.Channel, error) {
+		switch channelID {
+		case "tts-text":
+			return &discordgo.Channel{ID: channelID, GuildID: "guild-1", Type: discordgo.ChannelTypeGuildText}, nil
+		case "voice-1":
+			return &discordgo.Channel{ID: channelID, GuildID: "guild-1", Type: discordgo.ChannelTypeGuildVoice}, nil
+		default:
+			return nil, nil
+		}
+	}
+
+	job, reason, err := b.buildTTSIngressJob(session, &discordgo.MessageCreate{Message: &discordgo.Message{
+		GuildID:   "guild-1",
+		ChannelID: "tts-text",
+		Content:   "안녕",
+		Author:    &discordgo.User{ID: "user-1", Username: "author"},
+	}})
+	if err != nil {
+		t.Fatalf("buildTTSIngressJob returned error: %v", err)
+	}
+	if job != nil || reason != ttsIngressDropReasonSelectedBotExternal {
+		t.Fatalf("expected external-bot drop, got job=%+v reason=%s", job, reason)
+	}
+}
+
+func newTTSIngressTestBot(t *testing.T) (*Bot, *discordgo.Session) {
+	t.Helper()
+	b := newTestBot()
+	b.config = &config.Config{TTSDefaultVoiceKey: "kr-default"}
+	session := newTTSReconcileSession(t, "guild-1",
+		[]*discordgo.Member{
+			{GuildID: "guild-1", User: &discordgo.User{ID: "user-1", Username: "author"}},
+			{GuildID: "guild-1", User: &discordgo.User{ID: "2002", Username: "둘리유저"}, Nick: "둘리"},
+		},
+		[]*discordgo.VoiceState{{GuildID: "guild-1", UserID: "user-1", ChannelID: "voice-1"}},
+	)
+	session.State.User = &discordgo.User{ID: "poolbot", Username: "PoolBot"}
+	b.session = session
+	return b, session
+}
+
+func setTTSIngressGuildRoles(t *testing.T, session *discordgo.Session, guildID string, roles []*discordgo.Role) {
+	t.Helper()
+	guild, err := session.State.Guild(guildID)
+	if err != nil {
+		t.Fatalf("failed to load guild %s from session state: %v", guildID, err)
+	}
+	guild.Roles = roles
+}
