@@ -797,7 +797,113 @@ func (b *Bot) onVoiceStateUpdate(_ *discordgo.Session, voiceState *discordgo.Voi
 	if !membershipChanged {
 		return
 	}
-	b.tryScheduleLiveGuildTTSAccessReconcile(guildID)
+	b.tryHydrateAndScheduleLiveGuildTTSAccessReconcile(guildID, voiceState)
+}
+
+func (b *Bot) tryHydrateAndScheduleLiveGuildTTSAccessReconcile(guildID string, voiceState *discordgo.VoiceStateUpdate) {
+	guildID = strings.TrimSpace(guildID)
+	if guildID == "" {
+		return
+	}
+	if b.hasInFlightGuildTTSAccessReconcile(guildID) {
+		if b.shouldHydrateDuringInFlightLiveTTSAccessReconcile(guildID) {
+			b.hydrateLiveTTSAccessVoiceStateMember(voiceState)
+		}
+		b.scheduleGuildTTSAccessReconcile(guildID)
+		return
+	}
+
+	shouldSchedule, err := b.shouldScheduleLiveGuildTTSAccessReconcile(guildID)
+	if err != nil {
+		logger.Warn("Failed to load TTS access config for guild %s before live voice-state reconcile; scheduling retry with backoff: %v", guildID, err)
+		b.scheduleGuildTTSAccessReconcile(guildID)
+		return
+	}
+	if !shouldSchedule {
+		return
+	}
+
+	b.hydrateLiveTTSAccessVoiceStateMember(voiceState)
+	b.scheduleGuildTTSAccessReconcile(guildID)
+}
+
+func (b *Bot) shouldHydrateDuringInFlightLiveTTSAccessReconcile(guildID string) bool {
+	guildID = strings.TrimSpace(guildID)
+	if guildID == "" {
+		return false
+	}
+
+	b.guildTTSAccessReconcilesMux.Lock()
+	reconcileState := b.guildTTSAccessReconciles[guildID]
+	b.guildTTSAccessReconcilesMux.Unlock()
+	if reconcileState == nil {
+		return false
+	}
+
+	b.ttsAccessInterestedGuildsMux.RLock()
+	interestedState := b.ttsAccessInterestedGuilds[guildID]
+	interestedReady := b.ttsAccessInterestedGuildsReady
+	b.ttsAccessInterestedGuildsMux.RUnlock()
+	if reconcileState.activeAllowTrackedGrantCleanup {
+		if !interestedReady {
+			return true
+		}
+		return interestedState.configInterestStale || interestedState.hasConfig || interestedState.hasTrackedGrant
+	}
+	if !interestedReady {
+		return true
+	}
+
+	return interestedState.configInterestStale || interestedState.hasConfig || interestedState.hasTrackedGrant
+}
+
+func (b *Bot) hydrateLiveTTSAccessVoiceStateMember(voiceState *discordgo.VoiceStateUpdate) {
+	if voiceState == nil || voiceState.VoiceState == nil {
+		return
+	}
+
+	guildID := strings.TrimSpace(voiceState.GuildID)
+	userID := strings.TrimSpace(voiceState.UserID)
+	channelID := strings.TrimSpace(voiceState.ChannelID)
+	if guildID == "" || userID == "" || channelID == "" {
+		return
+	}
+
+	session := b.resolveDiscordSession(nil)
+	if session == nil || session.State == nil {
+		return
+	}
+	if member, err := session.State.Member(guildID, userID); err == nil && member != nil && len(member.Roles) > 0 {
+		return
+	}
+
+	fallbackMember := cloneVoiceStateMember(voiceState.Member, guildID)
+	if fallbackMember != nil && len(fallbackMember.Roles) > 0 {
+		if err := session.State.MemberAdd(fallbackMember); err != nil {
+			logger.Warn("Failed to seed live TTS voice-state member %s in guild %s from event snapshot: %v", userID, guildID, err)
+		}
+		return
+	}
+	if fallbackMember != nil && !hasResolvedVoiceStateMemberIdentity(fallbackMember) {
+		return
+	}
+
+	hydratedMember, err := b.getGuildMemberFromSession(session, guildID, userID)
+	if err != nil {
+		if !isDiscordRESTErrorCode(err, discordgo.ErrCodeUnknownMember) {
+			logger.Warn("Failed to hydrate live TTS voice-state member %s in guild %s before reconcile: %v", userID, guildID, err)
+		}
+		return
+	}
+	if hydratedMember == nil || hydratedMember.User == nil || strings.TrimSpace(hydratedMember.User.ID) == "" {
+		return
+	}
+	if hydratedMember.GuildID == "" {
+		hydratedMember.GuildID = guildID
+	}
+	if err := session.State.MemberAdd(hydratedMember); err != nil {
+		logger.Warn("Failed to cache hydrated live TTS voice-state member %s in guild %s: %v", userID, guildID, err)
+	}
 }
 
 func liveTTSAccessVoiceStateTransition(voiceState *discordgo.VoiceStateUpdate) (string, bool) {
@@ -841,29 +947,6 @@ func (b *Bot) onGuildCreate(_ *discordgo.Session, guild *discordgo.GuildCreate) 
 	}
 
 	b.scheduleGuildTTSAccessSnapshotReconcile(guildID, guild.Guild)
-}
-
-func (b *Bot) tryScheduleLiveGuildTTSAccessReconcile(guildID string) {
-	guildID = strings.TrimSpace(guildID)
-	if guildID == "" {
-		return
-	}
-	if b.hasInFlightGuildTTSAccessReconcile(guildID) {
-		b.scheduleGuildTTSAccessReconcile(guildID)
-		return
-	}
-
-	shouldSchedule, err := b.shouldScheduleLiveGuildTTSAccessReconcile(guildID)
-	if err != nil {
-		logger.Warn("Failed to load TTS access config for guild %s before live voice-state reconcile; scheduling retry with backoff: %v", guildID, err)
-		b.scheduleGuildTTSAccessReconcile(guildID)
-		return
-	}
-	if !shouldSchedule {
-		return
-	}
-
-	b.scheduleGuildTTSAccessReconcile(guildID)
 }
 
 func (b *Bot) shouldScheduleLiveGuildTTSAccessReconcile(guildID string) (bool, error) {
@@ -2046,6 +2129,9 @@ func (b *Bot) cachedGuildMember(guildID string, voiceState *discordgo.VoiceState
 	if session == nil {
 		return nil, false, fmt.Errorf("discord session is unavailable for guild %s TTS reconciliation", guildID)
 	}
+	if hasResolvedVoiceStateMemberIdentity(fallbackMember) {
+		return fallbackMember, true, nil
+	}
 	if fallbackMember != nil {
 		return fallbackMember, true, nil
 	}
@@ -2064,6 +2150,10 @@ func cloneVoiceStateMember(member *discordgo.Member, guildID string) *discordgo.
 	}
 
 	return &clonedMember
+}
+
+func hasResolvedVoiceStateMemberIdentity(member *discordgo.Member) bool {
+	return member != nil && member.User != nil && strings.TrimSpace(member.User.ID) != ""
 }
 
 func memberHasRole(member *discordgo.Member, roleID string) bool {

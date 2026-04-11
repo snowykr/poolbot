@@ -1117,6 +1117,7 @@ func TestOnVoiceStateUpdateSchedulesMembershipChanges(t *testing.T) {
 
 func TestOnVoiceStateUpdateSkipsGuildWithoutActiveTTSAccessConfig(t *testing.T) {
 	b := newTestBot()
+	b.session = newTTSReconcileSession(t, "guild-1", nil, nil)
 	b.getTTSChannelConfigFn = func(guildID string) (*models.TTSChannel, error) {
 		if guildID != "guild-1" {
 			t.Fatalf("unexpected TTS config lookup guild %s", guildID)
@@ -1127,8 +1128,12 @@ func TestOnVoiceStateUpdateSkipsGuildWithoutActiveTTSAccessConfig(t *testing.T) 
 	b.scheduleGuildTTSAccessReconcileFn = func(guildID string) {
 		t.Fatalf("expected inactive TTS config to skip live reconcile scheduling for %s", guildID)
 	}
+	b.getGuildMemberFn = func(guildID, userID string) (*discordgo.Member, error) {
+		t.Fatalf("expected inactive TTS config to skip live hydration lookup for %s/%s", guildID, userID)
+		return nil, nil
+	}
 
-	b.onVoiceStateUpdate(nil, &discordgo.VoiceStateUpdate{VoiceState: &discordgo.VoiceState{GuildID: "guild-1", ChannelID: "voice-1", UserID: "user-1"}})
+	b.onVoiceStateUpdate(nil, &discordgo.VoiceStateUpdate{VoiceState: &discordgo.VoiceState{GuildID: "guild-1", ChannelID: "voice-1", UserID: "user-1", Member: &discordgo.Member{User: &discordgo.User{ID: "user-1"}}}})
 }
 
 func TestOnVoiceStateUpdateSchedulesTrackedGrantCleanupWithoutActiveTTSConfig(t *testing.T) {
@@ -1164,6 +1169,7 @@ func TestOnVoiceStateUpdateSchedulesTrackedGrantCleanupWithoutActiveTTSConfig(t 
 
 func TestOnVoiceStateUpdateSkipsLivePreflightWithoutPersistedInterestAfterLoad(t *testing.T) {
 	b := newTestBot()
+	b.session = newTTSReconcileSession(t, "guild-1", nil, nil)
 	b.listAllTTSChannelConfigsFn = func() ([]*models.TTSChannel, error) {
 		channelID := "tts-channel"
 		return []*models.TTSChannel{{GuildID: "guild-1", ChannelID: &channelID, Enabled: true}}, nil
@@ -1179,6 +1185,10 @@ func TestOnVoiceStateUpdateSkipsLivePreflightWithoutPersistedInterestAfterLoad(t
 		t.Fatalf("expected no tracked-grant lookup for uninterested guild %s after persisted interest load", guildID)
 		return nil, nil
 	}
+	b.getGuildMemberFn = func(guildID, userID string) (*discordgo.Member, error) {
+		t.Fatalf("expected no live hydration lookup for uninterested guild %s/%s after persisted interest load", guildID, userID)
+		return nil, nil
+	}
 	b.scheduleGuildTTSAccessReconcileFn = func(string) {}
 	b.scheduleGuildTTSAccessStartupReconcileFn = func(string) {}
 	scheduled := 0
@@ -1190,7 +1200,7 @@ func TestOnVoiceStateUpdateSkipsLivePreflightWithoutPersistedInterestAfterLoad(t
 		scheduled++
 	}
 
-	b.onVoiceStateUpdate(nil, &discordgo.VoiceStateUpdate{VoiceState: &discordgo.VoiceState{GuildID: "guild-1", ChannelID: "voice-1", UserID: "user-1"}})
+	b.onVoiceStateUpdate(nil, &discordgo.VoiceStateUpdate{VoiceState: &discordgo.VoiceState{GuildID: "guild-1", ChannelID: "voice-1", UserID: "user-1", Member: &discordgo.Member{User: &discordgo.User{ID: "user-1"}}}})
 
 	if scheduled != 0 {
 		t.Fatalf("expected incomplete persisted config without tracked grants to skip live reconcile scheduling after persisted interest load, got %d", scheduled)
@@ -5050,7 +5060,7 @@ func TestReconcileTTSAccessGrantsRolelessBotChannelMemberWhenCachedMemberIsAutho
 	ttsState.assertUsersWithChatRole(t, chatRoleID, "roleless-listener")
 }
 
-func TestReconcileTTSAccessDoesNotTrustSparseVoiceStateMemberWithoutRESTFallback(t *testing.T) {
+func TestReconcileTTSAccessDefersSparseRolelessVoiceStateMemberDuringReconcile(t *testing.T) {
 	b := newTestBot()
 	b.session = newTTSReconcileSession(t, "guild-1", nil,
 		[]*discordgo.VoiceState{{
@@ -5078,23 +5088,28 @@ func TestReconcileTTSAccessDoesNotTrustSparseVoiceStateMemberWithoutRESTFallback
 	b.getTTSChannelConfigFn = func(guildID string) (*models.TTSChannel, error) {
 		return &models.TTSChannel{GuildID: guildID, ChannelID: &channelID, ExternalBotUserID: &botRoleID, ChatRoleID: &chatRoleID, Enabled: true}, nil
 	}
-	b.listTTSRoleGrantsFn = func(guildID string) ([]*models.TTSRoleGrant, error) {
-		return []*models.TTSRoleGrant{{GuildID: guildID, UserID: "tracked-user", RoleID: chatRoleID, State: models.TTSRoleGrantStateTracked}}, nil
-	}
+	b.listTTSRoleGrantsFn = func(string) ([]*models.TTSRoleGrant, error) { return nil, nil }
+	added := false
 	b.addMemberRoleFn = func(guildID, userID, roleID string) error {
-		t.Fatalf("sparse voice-state member should not trigger grants after unknown-member fallback: %s/%s/%s", guildID, userID, roleID)
+		if guildID != "guild-1" || userID != "tracked-user" || roleID != chatRoleID {
+			t.Fatalf("unexpected sparse voice-state add args: %s/%s/%s", guildID, userID, roleID)
+		}
+		added = true
 		return nil
 	}
+	tracked := false
 	b.upsertTTSRoleGrantFn = func(grant *models.TTSRoleGrant) error {
-		t.Fatalf("sparse voice-state member should not mutate grants after unknown-member fallback: %+v", grant)
+		if grant.UserID == "tracked-user" && grant.RoleID == chatRoleID && grant.State == models.TTSRoleGrantStateTracked {
+			tracked = true
+		}
 		return nil
 	}
 	b.removeMemberRoleFn = func(guildID, userID, roleID string) error {
-		t.Fatalf("sparse voice-state member should not trigger cleanup after unknown-member fallback: %s/%s/%s", guildID, userID, roleID)
+		t.Fatalf("sparse voice-state member should not trigger cleanup: %s/%s/%s", guildID, userID, roleID)
 		return nil
 	}
 	b.deleteTTSRoleGrantFn = func(guildID, userID, roleID string) error {
-		t.Fatalf("sparse voice-state member should not delete grants after unknown-member fallback: %s/%s/%s", guildID, userID, roleID)
+		t.Fatalf("sparse voice-state member should not delete grants: %s/%s/%s", guildID, userID, roleID)
 		return nil
 	}
 
@@ -5104,6 +5119,360 @@ func TestReconcileTTSAccessDoesNotTrustSparseVoiceStateMemberWithoutRESTFallback
 	if restCalls != 0 {
 		t.Fatalf("expected sparse voice-state reconcile to avoid REST fallback, got %d calls", restCalls)
 	}
+	if added || tracked {
+		t.Fatalf("expected sparse roleless voice-state member to remain deferred, added=%t tracked=%t", added, tracked)
+	}
+}
+
+func TestReconcileTTSAccessKeepsTrackedGrantForSparseRolelessOffChannelMemberDeferred(t *testing.T) {
+	b := newTestBot()
+	externalBotUserID := "bot-holder"
+	chatRoleID := "role-chat"
+	channelID := "tts-channel"
+	b.session = newTTSReconcileSession(t, "guild-1", nil,
+		[]*discordgo.VoiceState{
+			{GuildID: "guild-1", UserID: externalBotUserID, ChannelID: "voice-1"},
+			{GuildID: "guild-1", UserID: "tracked-user", ChannelID: "voice-2", Member: &discordgo.Member{User: &discordgo.User{ID: "tracked-user"}}},
+		},
+	)
+	restCalls := 0
+	b.getGuildMemberFn = func(guildID, userID string) (*discordgo.Member, error) {
+		restCalls++
+		t.Fatalf("sparse off-channel roleless member should not trigger REST fallback: %s/%s", guildID, userID)
+		return nil, nil
+	}
+	b.getTTSChannelConfigFn = func(guildID string) (*models.TTSChannel, error) {
+		return &models.TTSChannel{GuildID: guildID, ChannelID: &channelID, ExternalBotUserID: &externalBotUserID, ChatRoleID: &chatRoleID, Enabled: true}, nil
+	}
+	b.listTTSRoleGrantsFn = func(guildID string) ([]*models.TTSRoleGrant, error) {
+		return []*models.TTSRoleGrant{{GuildID: guildID, UserID: "tracked-user", RoleID: chatRoleID, State: models.TTSRoleGrantStateTracked}}, nil
+	}
+	b.addMemberRoleFn = func(guildID, userID, roleID string) error {
+		t.Fatalf("sparse off-channel roleless member should not trigger grants: %s/%s/%s", guildID, userID, roleID)
+		return nil
+	}
+	b.upsertTTSRoleGrantFn = func(grant *models.TTSRoleGrant) error {
+		t.Fatalf("sparse off-channel roleless member should not mutate grants: %+v", grant)
+		return nil
+	}
+	removed := false
+	b.removeMemberRoleFn = func(guildID, userID, roleID string) error {
+		if guildID != "guild-1" || userID != "tracked-user" || roleID != chatRoleID {
+			t.Fatalf("unexpected sparse off-channel cleanup args: %s/%s/%s", guildID, userID, roleID)
+		}
+		removed = true
+		return nil
+	}
+	deleted := false
+	b.deleteTTSRoleGrantFn = func(guildID, userID, roleID string) error {
+		if guildID != "guild-1" || userID != "tracked-user" || roleID != chatRoleID {
+			t.Fatalf("unexpected sparse off-channel tracked delete args: %s/%s/%s", guildID, userID, roleID)
+		}
+		deleted = true
+		return nil
+	}
+
+	if err := b.reconcileGuildTTSAccess("guild-1"); err != nil {
+		t.Fatalf("reconcileGuildTTSAccess returned error: %v", err)
+	}
+	if restCalls != 0 {
+		t.Fatalf("expected sparse off-channel reconcile to avoid REST fallback, got %d calls", restCalls)
+	}
+	if removed || deleted {
+		t.Fatalf("expected sparse off-channel roleless tracked grant to remain deferred, removed=%t deleted=%t", removed, deleted)
+	}
+}
+
+func TestOnVoiceStateUpdateHydratesSparseRolelessJoinForImmediateGrant(t *testing.T) {
+	b := newTestBot()
+	chatRoleID := "role-chat"
+	externalBotUserID := "bot-holder"
+	channelID := "tts-channel"
+	b.getTTSChannelConfigFn = func(guildID string) (*models.TTSChannel, error) {
+		if guildID != "guild-1" {
+			t.Fatalf("unexpected TTS config lookup guild %s", guildID)
+		}
+		return &models.TTSChannel{GuildID: guildID, ChannelID: &channelID, ExternalBotUserID: &externalBotUserID, ChatRoleID: &chatRoleID, Enabled: true}, nil
+	}
+
+	state := newLiveTTSAccessState(t, "guild-1", externalBotUserID, chatRoleID,
+		[]*discordgo.Member{{GuildID: "guild-1", User: &discordgo.User{ID: externalBotUserID, Bot: true}, Roles: []string{"role-bot"}}},
+		[]*discordgo.VoiceState{
+			{GuildID: "guild-1", UserID: externalBotUserID, ChannelID: "voice-1"},
+			{GuildID: "guild-1", UserID: "roleless-listener", ChannelID: "voice-1", Member: &discordgo.Member{User: &discordgo.User{ID: "roleless-listener"}}},
+		},
+		nil,
+	)
+	b.session = state.session
+	state.bind(t, b)
+	hydrationCalls := 0
+	b.getGuildMemberFn = func(guildID, userID string) (*discordgo.Member, error) {
+		hydrationCalls++
+		if guildID != "guild-1" || userID != "roleless-listener" {
+			t.Fatalf("unexpected live hydration lookup: %s/%s", guildID, userID)
+		}
+		return &discordgo.Member{GuildID: guildID, User: &discordgo.User{ID: userID}, Roles: nil}, nil
+	}
+	b.scheduleGuildTTSAccessReconcileFn = func(guildID string) {
+		if err := b.reconcileGuildTTSAccess(guildID); err != nil {
+			t.Fatalf("live hydrated reconcile returned error: %v", err)
+		}
+	}
+
+	b.onVoiceStateUpdate(nil, &discordgo.VoiceStateUpdate{
+		VoiceState:   &discordgo.VoiceState{GuildID: "guild-1", UserID: "roleless-listener", ChannelID: "voice-1", Member: &discordgo.Member{User: &discordgo.User{ID: "roleless-listener"}}},
+		BeforeUpdate: &discordgo.VoiceState{GuildID: "guild-1", UserID: "roleless-listener", ChannelID: ""},
+	})
+
+	if hydrationCalls != 1 {
+		t.Fatalf("expected one targeted live hydration lookup, got %d", hydrationCalls)
+	}
+	state.assertTrackedUsers(t, "roleless-listener")
+	state.assertUsersWithChatRole(t, chatRoleID, "roleless-listener")
+}
+
+func TestOnVoiceStateUpdateHydratesSparseManualGrantWithoutClaimingOwnership(t *testing.T) {
+	b := newTestBot()
+	chatRoleID := "role-chat"
+	externalBotUserID := "bot-holder"
+	channelID := "tts-channel"
+	b.getTTSChannelConfigFn = func(guildID string) (*models.TTSChannel, error) {
+		if guildID != "guild-1" {
+			t.Fatalf("unexpected TTS config lookup guild %s", guildID)
+		}
+		return &models.TTSChannel{GuildID: guildID, ChannelID: &channelID, ExternalBotUserID: &externalBotUserID, ChatRoleID: &chatRoleID, Enabled: true}, nil
+	}
+
+	state := newLiveTTSAccessState(t, "guild-1", externalBotUserID, chatRoleID,
+		[]*discordgo.Member{{GuildID: "guild-1", User: &discordgo.User{ID: externalBotUserID, Bot: true}, Roles: []string{"role-bot"}}},
+		[]*discordgo.VoiceState{
+			{GuildID: "guild-1", UserID: externalBotUserID, ChannelID: "voice-1"},
+			{GuildID: "guild-1", UserID: "manual-holder", ChannelID: "voice-1", Member: &discordgo.Member{User: &discordgo.User{ID: "manual-holder"}}},
+		},
+		nil,
+	)
+	b.session = state.session
+	state.bind(t, b)
+	hydrationCalls := 0
+	b.getGuildMemberFn = func(guildID, userID string) (*discordgo.Member, error) {
+		hydrationCalls++
+		if guildID != "guild-1" || userID != "manual-holder" {
+			t.Fatalf("unexpected manual-holder live hydration lookup: %s/%s", guildID, userID)
+		}
+		return &discordgo.Member{GuildID: guildID, User: &discordgo.User{ID: userID}, Roles: []string{chatRoleID}}, nil
+	}
+	addCalls := 0
+	b.addMemberRoleFn = func(guildID, userID, roleID string) error {
+		addCalls++
+		return setSessionMemberRole(state.session, guildID, userID, roleID, true)
+	}
+	b.scheduleGuildTTSAccessReconcileFn = func(guildID string) {
+		if err := b.reconcileGuildTTSAccess(guildID); err != nil {
+			t.Fatalf("live hydrated manual-grant reconcile returned error: %v", err)
+		}
+	}
+
+	b.onVoiceStateUpdate(nil, &discordgo.VoiceStateUpdate{
+		VoiceState:   &discordgo.VoiceState{GuildID: "guild-1", UserID: "manual-holder", ChannelID: "voice-1", Member: &discordgo.Member{User: &discordgo.User{ID: "manual-holder"}}},
+		BeforeUpdate: &discordgo.VoiceState{GuildID: "guild-1", UserID: "manual-holder", ChannelID: ""},
+	})
+
+	if hydrationCalls != 1 {
+		t.Fatalf("expected one targeted live hydration lookup for manual-holder, got %d", hydrationCalls)
+	}
+	if addCalls != 0 {
+		t.Fatalf("expected hydrated manual grant to avoid Discord add attempts, got %d", addCalls)
+	}
+	state.assertTrackedUsers(t)
+	state.assertUsersWithChatRole(t, chatRoleID, "manual-holder")
+}
+
+func TestOnVoiceStateUpdateLeavesSparseRolelessJoinDeferredWhenHydrationReturnsUnknownMember(t *testing.T) {
+	b := newTestBot()
+	chatRoleID := "role-chat"
+	externalBotUserID := "bot-holder"
+	channelID := "tts-channel"
+	b.getTTSChannelConfigFn = func(guildID string) (*models.TTSChannel, error) {
+		if guildID != "guild-1" {
+			t.Fatalf("unexpected TTS config lookup guild %s", guildID)
+		}
+		return &models.TTSChannel{GuildID: guildID, ChannelID: &channelID, ExternalBotUserID: &externalBotUserID, ChatRoleID: &chatRoleID, Enabled: true}, nil
+	}
+
+	state := newLiveTTSAccessState(t, "guild-1", externalBotUserID, chatRoleID,
+		[]*discordgo.Member{{GuildID: "guild-1", User: &discordgo.User{ID: externalBotUserID, Bot: true}, Roles: []string{"role-bot"}}},
+		[]*discordgo.VoiceState{
+			{GuildID: "guild-1", UserID: externalBotUserID, ChannelID: "voice-1"},
+			{GuildID: "guild-1", UserID: "roleless-listener", ChannelID: "voice-1", Member: &discordgo.Member{User: &discordgo.User{ID: "roleless-listener"}}},
+		},
+		nil,
+	)
+	b.session = state.session
+	state.bind(t, b)
+	hydrationCalls := 0
+	b.getGuildMemberFn = func(guildID, userID string) (*discordgo.Member, error) {
+		hydrationCalls++
+		if guildID != "guild-1" || userID != "roleless-listener" {
+			t.Fatalf("unexpected live hydration lookup: %s/%s", guildID, userID)
+		}
+		return nil, &discordgo.RESTError{Response: &http.Response{StatusCode: http.StatusNotFound}, Message: &discordgo.APIErrorMessage{Code: discordgo.ErrCodeUnknownMember, Message: "Unknown Member"}}
+	}
+	b.scheduleGuildTTSAccessReconcileFn = func(guildID string) {
+		if err := b.reconcileGuildTTSAccess(guildID); err != nil {
+			t.Fatalf("live unknown-member reconcile returned error: %v", err)
+		}
+	}
+
+	b.onVoiceStateUpdate(nil, &discordgo.VoiceStateUpdate{
+		VoiceState:   &discordgo.VoiceState{GuildID: "guild-1", UserID: "roleless-listener", ChannelID: "voice-1", Member: &discordgo.Member{User: &discordgo.User{ID: "roleless-listener"}}},
+		BeforeUpdate: &discordgo.VoiceState{GuildID: "guild-1", UserID: "roleless-listener", ChannelID: ""},
+	})
+
+	if hydrationCalls != 1 {
+		t.Fatalf("expected one targeted live hydration lookup on unknown member, got %d", hydrationCalls)
+	}
+	state.assertTrackedUsers(t)
+	state.assertUsersWithChatRole(t, chatRoleID)
+}
+
+func TestOnVoiceStateUpdateHydratesSparseJoinWhileLiveReconcileIsInFlight(t *testing.T) {
+	b := newTestBot()
+	b.session = newTTSReconcileSession(t, "guild-1", nil, nil)
+	b.setTTSAccessGuildConfigInterest("guild-1", true)
+	if !b.tryBeginGuildTTSAccessReconcile("guild-1", true) {
+		t.Fatal("expected in-flight live reconcile state to begin")
+	}
+
+	hydrationCalls := 0
+	b.getGuildMemberFn = func(guildID, userID string) (*discordgo.Member, error) {
+		hydrationCalls++
+		if guildID != "guild-1" || userID != "roleless-listener" {
+			t.Fatalf("unexpected in-flight hydration lookup: %s/%s", guildID, userID)
+		}
+		return &discordgo.Member{GuildID: guildID, User: &discordgo.User{ID: userID}, Roles: nil}, nil
+	}
+	scheduleCalls := 0
+	b.scheduleGuildTTSAccessReconcileFn = func(guildID string) {
+		scheduleCalls++
+		if guildID != "guild-1" {
+			t.Fatalf("unexpected queued reconcile guild %s", guildID)
+		}
+	}
+
+	b.onVoiceStateUpdate(nil, &discordgo.VoiceStateUpdate{
+		VoiceState:   &discordgo.VoiceState{GuildID: "guild-1", UserID: "roleless-listener", ChannelID: "voice-1", Member: &discordgo.Member{User: &discordgo.User{ID: "roleless-listener"}}},
+		BeforeUpdate: &discordgo.VoiceState{GuildID: "guild-1", UserID: "roleless-listener", ChannelID: ""},
+	})
+
+	if hydrationCalls != 1 {
+		t.Fatalf("expected one in-flight live hydration lookup, got %d", hydrationCalls)
+	}
+	if scheduleCalls != 1 {
+		t.Fatalf("expected one queued live reconcile schedule, got %d", scheduleCalls)
+	}
+	member, err := b.session.State.Member("guild-1", "roleless-listener")
+	if err != nil || member == nil {
+		t.Fatalf("expected hydrated member cached during in-flight reconcile, got member=%+v err=%v", member, err)
+	}
+}
+
+func TestOnVoiceStateUpdateHydratesSparseJoinWhileStartupSafeReconcileIsInFlight(t *testing.T) {
+	b := newTestBot()
+	b.session = newTTSReconcileSession(t, "guild-1", nil, nil)
+	if !b.tryBeginGuildTTSAccessReconcile("guild-1", false) {
+		t.Fatal("expected in-flight startup-safe reconcile state to begin")
+	}
+
+	hydrationCalls := 0
+	b.getGuildMemberFn = func(guildID, userID string) (*discordgo.Member, error) {
+		hydrationCalls++
+		if guildID != "guild-1" || userID != "roleless-listener" {
+			t.Fatalf("unexpected startup-safe in-flight hydration lookup: %s/%s", guildID, userID)
+		}
+		return &discordgo.Member{GuildID: guildID, User: &discordgo.User{ID: userID}, Roles: nil}, nil
+	}
+	scheduleCalls := 0
+	b.scheduleGuildTTSAccessReconcileFn = func(guildID string) {
+		scheduleCalls++
+		if guildID != "guild-1" {
+			t.Fatalf("unexpected queued reconcile guild %s", guildID)
+		}
+	}
+
+	b.onVoiceStateUpdate(nil, &discordgo.VoiceStateUpdate{
+		VoiceState:   &discordgo.VoiceState{GuildID: "guild-1", UserID: "roleless-listener", ChannelID: "voice-1", Member: &discordgo.Member{User: &discordgo.User{ID: "roleless-listener"}}},
+		BeforeUpdate: &discordgo.VoiceState{GuildID: "guild-1", UserID: "roleless-listener", ChannelID: ""},
+	})
+
+	if hydrationCalls != 1 {
+		t.Fatalf("expected one startup-safe in-flight live hydration lookup, got %d", hydrationCalls)
+	}
+	if scheduleCalls != 1 {
+		t.Fatalf("expected one queued live reconcile schedule from startup-safe in-flight state, got %d", scheduleCalls)
+	}
+	member, err := b.session.State.Member("guild-1", "roleless-listener")
+	if err != nil || member == nil {
+		t.Fatalf("expected hydrated member cached during startup-safe in-flight reconcile, got member=%+v err=%v", member, err)
+	}
+}
+
+func TestOnVoiceStateUpdateHydratesSparseCachedManualGrantHolderBeforeReconcile(t *testing.T) {
+	b := newTestBot()
+	chatRoleID := "role-chat"
+	externalBotUserID := "bot-holder"
+	channelID := "tts-channel"
+	b.getTTSChannelConfigFn = func(guildID string) (*models.TTSChannel, error) {
+		if guildID != "guild-1" {
+			t.Fatalf("unexpected TTS config lookup guild %s", guildID)
+		}
+		return &models.TTSChannel{GuildID: guildID, ChannelID: &channelID, ExternalBotUserID: &externalBotUserID, ChatRoleID: &chatRoleID, Enabled: true}, nil
+	}
+
+	state := newLiveTTSAccessState(t, "guild-1", externalBotUserID, chatRoleID,
+		[]*discordgo.Member{
+			{GuildID: "guild-1", User: &discordgo.User{ID: externalBotUserID, Bot: true}, Roles: []string{"role-bot"}},
+			{GuildID: "guild-1", User: &discordgo.User{ID: "manual-holder"}, Roles: nil},
+		},
+		[]*discordgo.VoiceState{
+			{GuildID: "guild-1", UserID: externalBotUserID, ChannelID: "voice-1"},
+			{GuildID: "guild-1", UserID: "manual-holder", ChannelID: "voice-1", Member: &discordgo.Member{User: &discordgo.User{ID: "manual-holder"}}},
+		},
+		nil,
+	)
+	b.session = state.session
+	state.bind(t, b)
+	hydrationCalls := 0
+	b.getGuildMemberFn = func(guildID, userID string) (*discordgo.Member, error) {
+		hydrationCalls++
+		if guildID != "guild-1" || userID != "manual-holder" {
+			t.Fatalf("unexpected sparse cached hydration lookup: %s/%s", guildID, userID)
+		}
+		return &discordgo.Member{GuildID: guildID, User: &discordgo.User{ID: userID}, Roles: []string{chatRoleID}}, nil
+	}
+	addCalls := 0
+	b.addMemberRoleFn = func(guildID, userID, roleID string) error {
+		addCalls++
+		return setSessionMemberRole(state.session, guildID, userID, roleID, true)
+	}
+	b.scheduleGuildTTSAccessReconcileFn = func(guildID string) {
+		if err := b.reconcileGuildTTSAccess(guildID); err != nil {
+			t.Fatalf("live sparse-cached manual-grant reconcile returned error: %v", err)
+		}
+	}
+
+	b.onVoiceStateUpdate(nil, &discordgo.VoiceStateUpdate{
+		VoiceState:   &discordgo.VoiceState{GuildID: "guild-1", UserID: "manual-holder", ChannelID: "voice-1", Member: &discordgo.Member{User: &discordgo.User{ID: "manual-holder"}}},
+		BeforeUpdate: &discordgo.VoiceState{GuildID: "guild-1", UserID: "manual-holder", ChannelID: ""},
+	})
+
+	if hydrationCalls != 1 {
+		t.Fatalf("expected one hydration lookup for sparse cached manual-holder, got %d", hydrationCalls)
+	}
+	if addCalls != 0 {
+		t.Fatalf("expected sparse cached manual grant to avoid Discord add attempts, got %d", addCalls)
+	}
+	state.assertTrackedUsers(t)
+	state.assertUsersWithChatRole(t, chatRoleID, "manual-holder")
 }
 
 func TestReconcileTTSAccessKeepsUnresolvedBotChannelUsersOutOfCleanupDecisions(t *testing.T) {
@@ -5344,6 +5713,30 @@ func TestCachedGuildMemberRejectsSparseVoiceStateMemberWhenSessionUnavailable(t 
 	}
 	if member != nil {
 		t.Fatalf("expected no member when sparse voice-state member lacks roles, got %+v", member)
+	}
+}
+
+func TestCachedGuildMemberTreatsIdentityOnlyVoiceStateMemberAsUnresolvedWhenSessionIsAvailable(t *testing.T) {
+	b := newTestBot()
+	b.session = newTTSReconcileSession(t, "guild-1", nil, nil)
+
+	member, unresolved, err := b.cachedGuildMember("guild-1", &discordgo.VoiceState{
+		GuildID:   "guild-1",
+		UserID:    "user-1",
+		ChannelID: "voice-1",
+		Member:    &discordgo.Member{User: &discordgo.User{ID: "user-1"}},
+	})
+	if err != nil {
+		t.Fatalf("cachedGuildMember returned error: %v", err)
+	}
+	if member == nil {
+		t.Fatal("expected roleless voice-state member to be preserved when session is available")
+	}
+	if !unresolved {
+		t.Fatal("expected identity-only roleless voice-state member to remain unresolved")
+	}
+	if member.User == nil || member.User.ID != "user-1" {
+		t.Fatalf("expected roleless voice-state member for user-1, got %+v", member)
 	}
 }
 
