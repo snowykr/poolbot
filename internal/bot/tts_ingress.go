@@ -75,7 +75,7 @@ func (b *Bot) handleTTSIngress(s *discordgo.Session, m *discordgo.MessageCreate)
 	}
 	if job == nil {
 		logger.Debug("Dropped TTS ingress for message %s in guild %s: %s", ttsIngressMessageID(m), ttsIngressMessageGuildID(m), dropReason)
-		logTTSEvent(ttsLogLevelInfo, ttsLogEventAdmission, ttsLogOutcomeDrop, string(dropReason), ttsMessageLogFields(m))
+		logTTSEvent(ttsLogLevelInfo, ttsLogEventAdmission, ttsLogOutcomeDrop, string(dropReason), b.ttsIngressDropLogFields(s, m, dropReason))
 		return
 	}
 	if err := b.enqueueTTSIngressJob(job); err != nil {
@@ -381,6 +381,32 @@ func (b *Bot) currentBotUserID(session *discordgo.Session) string {
 	}
 
 	return ""
+}
+
+func (b *Bot) ttsIngressDropLogFields(session *discordgo.Session, message *discordgo.MessageCreate, dropReason ttsIngressDropReason) map[string]string {
+	fields := ttsMessageLogFields(message)
+	switch dropReason {
+	case ttsIngressDropReasonSelectedBotExternal, ttsIngressDropReasonSelectedBotUnconfigured, ttsIngressDropReasonBotIdentityUnavailable:
+		if selfUserID := b.currentBotUserID(session); selfUserID != "" {
+			fields["self_bot_user_id"] = selfUserID
+		}
+		guildID := ttsIngressMessageGuildID(message)
+		if guildID == "" {
+			return fields
+		}
+		config, err := b.getTTSChannelConfig(guildID)
+		if err != nil || config == nil {
+			return fields
+		}
+		if selectedBotUserID := normalizeOptionalString(config.ExternalBotUserID); selectedBotUserID != "" {
+			fields["selected_bot_user_id"] = selectedBotUserID
+		}
+		if configuredTextChannelID := normalizeOptionalString(config.ChannelID); configuredTextChannelID != "" {
+			fields["configured_tts_channel_id"] = configuredTextChannelID
+		}
+	}
+
+	return fields
 }
 
 func ttsIngressFindVoiceState(voiceStates []*discordgo.VoiceState, userID string) *discordgo.VoiceState {

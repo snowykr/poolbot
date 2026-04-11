@@ -333,7 +333,7 @@ func New(cfg *config.Config, db *database.Database) (*Bot, error) {
 		return nil, fmt.Errorf("failed to create Discord session: %w", err)
 	}
 
-	session.Identify.Intents = discordgo.IntentsGuilds | discordgo.IntentsGuildMessages | discordgo.IntentsGuildVoiceStates
+	session.Identify.Intents = discordgo.IntentsGuilds | discordgo.IntentsGuildMessages | discordgo.IntentsGuildVoiceStates | discordgo.IntentsMessageContent
 
 	tz, err := time.LoadLocation(cfg.Timezone)
 	if err != nil {
@@ -376,7 +376,7 @@ func New(cfg *config.Config, db *database.Database) (*Bot, error) {
 func (b *Bot) Start() error {
 	if b.sessionOpenFn != nil {
 		if err := b.sessionOpenFn(); err != nil {
-			return fmt.Errorf("failed to open Discord session: %w", err)
+			return fmt.Errorf("failed to open Discord session: %w", annotateDiscordSessionOpenError(err))
 		}
 
 		logger.Info("Bot connected to Discord")
@@ -384,11 +384,24 @@ func (b *Bot) Start() error {
 	}
 
 	if err := b.session.Open(); err != nil {
-		return fmt.Errorf("failed to open Discord session: %w", err)
+		return fmt.Errorf("failed to open Discord session: %w", annotateDiscordSessionOpenError(err))
 	}
 
 	logger.Info("Bot connected to Discord")
 	return nil
+}
+
+func annotateDiscordSessionOpenError(err error) error {
+	if err == nil {
+		return nil
+	}
+
+	message := strings.ToLower(err.Error())
+	if strings.Contains(message, "4014") && strings.Contains(message, "disallowed intent") {
+		return fmt.Errorf("%w (Discord rejected the requested gateway intents. Enable Message Content Intent for this bot in the Discord Developer Portal, save the setting, and restart PoolBot)", err)
+	}
+
+	return err
 }
 
 // Stop gracefully shuts down the bot by canceling all cleanup tasks and closing the Discord session.

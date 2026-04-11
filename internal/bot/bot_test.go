@@ -27,15 +27,21 @@ func terminalChannelLookupError(statusCode int, code int, message string) error 
 	}
 }
 
-func TestNewEnablesGuildVoiceStateIntent(t *testing.T) {
+func TestNewEnablesRequiredGuildAndTTSIntents(t *testing.T) {
 	b, err := New(&config.Config{DiscordToken: "token", Timezone: "UTC"}, nil)
 	if err != nil {
 		t.Fatalf("New returned error: %v", err)
 	}
 
 	intents := b.session.Identify.Intents
+	if intents&discordgo.IntentsGuildMessages == 0 {
+		t.Fatalf("expected guild message intent to be enabled, got intents=%d", intents)
+	}
 	if intents&discordgo.IntentsGuildVoiceStates == 0 {
 		t.Fatalf("expected guild voice state intent to be enabled, got intents=%d", intents)
+	}
+	if intents&discordgo.IntentsMessageContent == 0 {
+		t.Fatalf("expected message content intent to be enabled, got intents=%d", intents)
 	}
 	if intents&discordgo.IntentsGuildMembers != 0 {
 		t.Fatalf("expected guild members intent to remain disabled, got intents=%d", intents)

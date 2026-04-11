@@ -393,6 +393,38 @@ func TestOnMessageCreateDropsWhenVoiceStateUnavailable(t *testing.T) {
 	}
 }
 
+func TestOnMessageCreateDropsTTSWhenSelectedBotUnconfigured(t *testing.T) {
+	b, session := newTTSIngressTestBot(t)
+	ttsChannelID := "tts-text"
+	b.getChannelConfigFn = func(string, string) (*models.Channel, error) { return nil, nil }
+	b.getTTSChannelConfigFn = func(guildID string) (*models.TTSChannel, error) {
+		return &models.TTSChannel{GuildID: guildID, ChannelID: &ttsChannelID, Enabled: true}, nil
+	}
+	b.getCachedChannelFn = func(channelID string) (*discordgo.Channel, error) {
+		switch channelID {
+		case "tts-text":
+			return &discordgo.Channel{ID: channelID, GuildID: "guild-1", Type: discordgo.ChannelTypeGuildText}, nil
+		case "voice-1":
+			return &discordgo.Channel{ID: channelID, GuildID: "guild-1", Type: discordgo.ChannelTypeGuildVoice}, nil
+		default:
+			return nil, nil
+		}
+	}
+
+	job, reason, err := b.buildTTSIngressJob(session, &discordgo.MessageCreate{Message: &discordgo.Message{
+		GuildID:   "guild-1",
+		ChannelID: "tts-text",
+		Content:   "안녕",
+		Author:    &discordgo.User{ID: "user-1", Username: "author"},
+	}})
+	if err != nil {
+		t.Fatalf("buildTTSIngressJob returned error: %v", err)
+	}
+	if job != nil || reason != ttsIngressDropReasonSelectedBotUnconfigured {
+		t.Fatalf("expected selected-bot-unconfigured drop, got job=%+v reason=%s", job, reason)
+	}
+}
+
 func TestOnMessageCreateDropsTTSWhenExternalBotSelected(t *testing.T) {
 	b, session := newTTSIngressTestBot(t)
 	ttsChannelID := "tts-text"
@@ -423,6 +455,32 @@ func TestOnMessageCreateDropsTTSWhenExternalBotSelected(t *testing.T) {
 	}
 	if job != nil || reason != ttsIngressDropReasonSelectedBotExternal {
 		t.Fatalf("expected external-bot drop, got job=%+v reason=%s", job, reason)
+	}
+}
+
+func TestTTSIngressDropLogFieldsIncludeSelectedBotContext(t *testing.T) {
+	b, session := newTTSIngressTestBot(t)
+	ttsChannelID := "tts-text"
+	selectedBotUserID := "external-bot"
+	b.getTTSChannelConfigFn = func(guildID string) (*models.TTSChannel, error) {
+		return &models.TTSChannel{GuildID: guildID, ChannelID: &ttsChannelID, ExternalBotUserID: &selectedBotUserID, Enabled: true}, nil
+	}
+
+	fields := b.ttsIngressDropLogFields(session, &discordgo.MessageCreate{Message: &discordgo.Message{
+		ID:        "message-1",
+		GuildID:   "guild-1",
+		ChannelID: "tts-text",
+		Author:    &discordgo.User{ID: "user-1", Username: "author"},
+	}}, ttsIngressDropReasonSelectedBotExternal)
+
+	if fields["selected_bot_user_id"] != selectedBotUserID {
+		t.Fatalf("expected selected bot user ID in drop log fields, got %+v", fields)
+	}
+	if fields["self_bot_user_id"] != "poolbot" {
+		t.Fatalf("expected self bot user ID in drop log fields, got %+v", fields)
+	}
+	if fields["configured_tts_channel_id"] != ttsChannelID {
+		t.Fatalf("expected configured TTS channel ID in drop log fields, got %+v", fields)
 	}
 }
 
