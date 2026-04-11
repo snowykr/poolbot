@@ -9,7 +9,7 @@
 | 1B | Permission gate | delete without permission | delete command returns permission-denied embed and skips handler execution |
 | 1B | Permission gate | manage-messages permission | `checkUserPermissions` allows moderator permission |
 | 1B | Permission gate | named role permission | `checkUserPermissions` allows configured role names |
-| 1B | TTS routing | voice subcommand | TTS voice path bypasses admin-only gate and returns follow-up |
+| 1B | TTS routing | `/풀봇 tts 목소리` | TTS voice path bypasses admin-only gate and persists the single default voice choice (`기본한국어` -> `kr-default`) |
 | 1C | Immediate cleanup | invalid time input | `handleImmediateCleanup` reports validation error |
 | 1C | Immediate cleanup | full cleanup | `handleImmediateCleanup` reports full-delete success count |
 | 1C | Immediate cleanup | duration filter | `executeImmediateCleanup` deletes only messages within duration window |
@@ -33,12 +33,26 @@
 | 3 | Config lifecycle | missing required env | `Load` rejects missing `DISCORD_TOKEN` |
 | 3 | Config lifecycle | default values | `Load` applies DB/log/timezone defaults |
 | 3 | Config lifecycle | `.env` in working directory | `Load` reads required values from local `.env` |
-| 3B | TTS role gating | `/풀봇 tts 봇` command save and validation | saves external bot user id; requires the selected account to be a server member and a bot account; schedules startup reconcile |
+| 3B | TTS role gating | `/풀봇 tts 봇` command save and validation | saves the selected TTS bot user id; accepts PoolBot self or an external bot through the same validation path; requires the selected account to be a server member and a bot account; schedules startup reconcile |
 | 3B | TTS role gating | `/풀봇 tts 채팅역할` command save and hierarchy check | rejects roles the bot cannot manage; requires bot to sit higher in role hierarchy and have Manage Roles permission |
 | 3B | TTS role gating | partial config saved but incomplete | config persists when channel/bot/chat role(s) missing; remains inactive until all three are configured |
 | 3B | TTS role gating | startup reconcile restores access | on startup the bot runs per-guild reconcile to grant roles to eligible voice occupants and remove tracked grants for inactive configs |
 | 3B | TTS role gating | live role membership resync boundary | live Discord role membership changes are only reflected after a voice-state, config-change, or startup reconcile; no privileged member-intent live resync |
 | 3B | TTS role gating | tracked vs manual role preservation | only bot-tracked grants are auto-removed; manually assigned chat-role holders are preserved |
+| 4A | TTS mode selection | `/풀봇 tts 봇` selects PoolBot self | selected-bot write keeps PoolBot as the active TTS bot, Melo playback mode stays enabled, and later ingress/playback use self-mode revalidation |
+| 4A | TTS mode selection | `/풀봇 tts 봇` selects external bot | selected-bot write switches playback mode away from PoolBot self, cancels in-memory self-mode sessions, and disables PoolBot voice participation |
+| 4A | TTS ingress/runtime | valid guild-text admission after cleanup | `onMessageCreate` finishes cleanup bookkeeping first, then admits a self-mode guild-text TTS job with snapshotted voice/config state |
+| 4A | TTS ingress/runtime | DM/thread/forum/stage/attachment-only rejection | admission fails closed for unsupported surfaces and non-readable payloads without remote Discord lookups |
+| 4A | TTS ingress/runtime | queue full drop | guild-local admission drops with the structured `queue_full` reason when the in-memory queue is at capacity |
+| 4A | TTS ingress/runtime | restart does not replay queued speech | queued speech remains in-memory only and is discarded on bot/session-manager shutdown |
+| 4B | TTS playback revalidation | author-left drop | playback revalidation drops with the structured `author_left` reason when the author is no longer in a voice channel |
+| 4B | TTS playback revalidation | author-moved drop | playback revalidation drops with the structured `author_moved` reason when the author leaves the snapshotted target channel |
+| 4B | TTS playback revalidation | config-generation mismatch drop | playback revalidation drops with the structured `config_generation_mismatch` reason when live TTS config diverges from the queued snapshot |
+| 4B | TTS playback revalidation | selected-bot-not-self drop | playback revalidation drops with the structured `selected_bot_not_self` reason when PoolBot is no longer the selected TTS bot |
+| 4B | TTS playback runtime | sidecar-not-ready drop | playback fails closed before connect/synth with the structured `sidecar_not_ready` reason when `/readyz` does not become ready in time |
+| 4B | TTS playback runtime | synth success/failure and ffmpeg failure | playback emits structured `synth_success`, `synth_failure`, and `ffmpeg_failure` reasons around the sidecar/encoder path |
+| 4B | TTS playback runtime | connect failure and playback completion | voice join/connect failures emit `connect_failure`, while successful streaming emits `playback_completion` with packet counts |
+| 4B | TTS playback runtime | idle disconnect | an otherwise idle guild playback session disconnects and clears its lock with the structured `idle_disconnect` reason |
 | 3 | Logger lifecycle | invalid level | `Init` falls back to info level |
 | 3 | Logger lifecycle | log directory failure | `Init` falls back to stdout when log dir creation fails |
 | 3 | Logger lifecycle | nil close | `Close` succeeds with nil rotator |

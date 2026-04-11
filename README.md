@@ -1,6 +1,6 @@
 # PoolBot - 디스코드 채널 관리 봇
 
-PoolBot은 디스코드 채널에서 오래된 메시지를 자동으로 정리해주는 봇입니다. 비활성시 삭제나 타이머 삭제로 자동 정리를 설정하고, 필요할 때 즉시 삭제로 과거 메시지를 한 번에 정리할 수 있습니다. 또한 TTS(Text-to-Speech) 기능 추가를 준비 중입니다.
+PoolBot은 디스코드 채널에서 오래된 메시지를 자동으로 정리해주는 봇입니다. 비활성시 삭제나 타이머 삭제로 자동 정리를 설정하고, 필요할 때 즉시 삭제로 과거 메시지를 한 번에 정리할 수 있습니다. 또한 TTS(Text-to-Speech) 설정을 지원합니다.
 
 ## 주요 기능
 
@@ -11,10 +11,11 @@ PoolBot은 디스코드 채널에서 오래된 메시지를 자동으로 정리�
 - **채널별 개별 설정**: 채널마다 다른 설정 적용, 자동 삭제 옵션은 채널당 하나만 활성
 - **다양한 시간 단위 지원**: 초, 분, 시간, 일 단위로 설정 가능
 
-### TTS (Text-to-Speech) 기능 ⚠️ 개발 중
+### TTS (Text-to-Speech) 기능
 - **TTS 채널 설정**: 특정 채널에서 TTS 기능 활성화 (서버 관리자 또는 관리자/풀봇/봇/봇 관리자/봇관리자 역할 전용)
-- **개인별 목소리 설정**: 사용자마다 자신의 목소리 선택 가능 (남자1/남자2/여자1/여자2)
-- 향후 TTS 엔진 통합 예정
+- **기본 목소리 설정**: 사용자마다 `기본한국어`(`kr-default`) 한 가지 목소리 선택 가능
+- **선택된 TTS 봇 설정**: PoolBot 자신 또는 다른 봇 계정을 활성 TTS 봇으로 선택 가능
+- **실제 Melo 재생 경로**: PoolBot self 모드에서는 `poolbot_melotts` 사이드카와 `ffmpeg/libopus`를 통해 Discord 음성 채널에 바로 재생
 
 ## 설치 및 실행 방법
 
@@ -75,37 +76,70 @@ TZ=Asia/Seoul
 
 ### 3-A. Docker를 사용한 실행 (권장)
 
-Docker Compose를 사용하면 PostgreSQL과 봇이 자동으로 설정됩니다:
+`docker compose`를 사용하면 PostgreSQL, Melo TTS 사이드카, PoolBot 런타임을 같은 네트워크에서 실행할 수 있습니다:
 
 ```bash
-# Build and start (PostgreSQL + PoolBot)
-docker-compose up -d
+# .env 준비
+cp .env.example .env
+
+# Compose 설정 확인
+docker compose config
+
+# 런타임 이미지 빌드
+docker compose build poolbot poolbot_melotts
+
+# PostgreSQL + Melo TTS 사이드카 먼저 기동
+docker compose up -d poolbot_postgresql poolbot_melotts
+
+# Melo 준비 상태 확인 (/readyz 가 200 이 될 때까지 대기)
+docker compose exec -T poolbot_melotts python - <<'PY'
+import sys, time, urllib.request
+deadline = time.time() + 180
+url = 'http://localhost:8080/readyz'
+while time.time() < deadline:
+    try:
+        with urllib.request.urlopen(url) as resp:
+            if resp.status == 200:
+                print('melotts ready')
+                sys.exit(0)
+    except Exception:
+        pass
+    time.sleep(2)
+print('melotts not ready before timeout')
+sys.exit(1)
+PY
+
+# PoolBot 런타임까지 포함해 전체 기동
+docker compose up -d
 
 # View logs
-docker-compose logs -f poolbot
+docker compose logs -f poolbot
 
-# View PostgreSQL logs
-docker-compose logs -f poolbot_postgresql
+# View Melo sidecar logs
+docker compose logs -f poolbot_melotts
 
 # Stop all containers
-docker-compose down
+docker compose down
 
 # Stop and remove volumes (데이터 삭제 주의!)
-docker-compose down -v
+docker compose down -v
 ```
 
 **Docker Compose 실행 흐름:**
 1. `poolbot_postgresql` 컨테이너 시작 (PostgreSQL 16 Alpine)
-2. PostgreSQL 헬스체크 대기 (최대 50초)
-3. `poolbot` 컨테이너 시작
-4. 데이터베이스 연결 및 마이그레이션 자동 실행
-5. Discord 봇 시작
+2. `poolbot_melotts` 컨테이너가 Korean Melo 모델을 preload 하고 `/readyz` 를 노출
+3. PostgreSQL 헬스체크 통과 후 `poolbot` 컨테이너 시작
+4. PoolBot이 데이터베이스 연결 및 마이그레이션을 수행
+5. TTS 재생 시점에만 PoolBot이 Melo sidecar 준비 상태를 대기하고 음성 채널에 접속
 
 ### 3-B. 로컬에서 직접 실행
 
-로컬 PostgreSQL 서버가 필요합니다:
+로컬 PostgreSQL 서버와 로컬 또는 Compose 기반 Melo sidecar가 필요합니다:
 
 ```bash
+# .env 준비
+cp .env.example .env
+
 # PostgreSQL 서버 시작 (macOS 예시)
 brew services start postgresql@16
 
@@ -118,10 +152,14 @@ DATABASE_PORT=5432
 DATABASE_USER=your_username
 DATABASE_PASSWORD=your_password
 DATABASE_NAME=poolbot
+MELO_TTS_BASE_URL=http://localhost:8080
 
 # 의존성 설치 및 빌드
 go mod download
-go build -o poolbot ./cmd/poolbot
+make build
+
+# 로컬 Melo sidecar 대신 Compose sidecar만 사용할 경우
+docker compose up -d poolbot_melotts
 
 # 봇 실행
 ./poolbot
@@ -131,10 +169,13 @@ go build -o poolbot ./cmd/poolbot
 
 ```bash
 # Docker 컨테이너 상태 확인
-docker-compose ps
+docker compose ps
 
 # PoolBot 로그 확인
-docker-compose logs -f poolbot
+docker compose logs -f poolbot
+
+# Melo sidecar 로그 확인
+docker compose logs -f poolbot_melotts
 
 # PostgreSQL 연결 확인
 docker exec poolbot_postgresql pg_isready -U poolbot
@@ -142,15 +183,43 @@ docker exec poolbot_postgresql pg_isready -U poolbot
 
 **Makefile 명령어:**
 ```bash
-make build        # Build the application
-make run          # Build and run
-make test         # Run tests
-make race         # Run tests with race detector
-make lint         # Run linter (requires golangci-lint)
-make docker-build # Build Docker image
-make docker-up    # Start containers
-make clean        # Clean build artifacts
-make help         # Show all available commands
+make build        # Go 빌드
+make test         # 전체 테스트
+make race         # race detector 테스트
+make lint         # golangci-lint 실행
+make docker-build # docker compose build 실행
+make docker-up    # docker compose up -d 실행
+make docker-down  # docker compose down 실행
+make docker-logs  # 컨테이너 로그 확인
+```
+
+### 4-A. 저장소 기준 검증 명령
+
+Task 9 기준의 저장소 검증은 아래 순서를 그대로 사용합니다.
+
+```bash
+make build
+make test
+make race
+make lint
+docker compose config
+docker compose build poolbot poolbot_melotts
+docker compose up -d poolbot_postgresql poolbot_melotts
+docker compose exec -T poolbot_melotts python - <<'PY'
+import sys, time, urllib.request
+deadline = time.time() + 180
+url = 'http://localhost:8080/readyz'
+while time.time() < deadline:
+    try:
+        with urllib.request.urlopen(url) as resp:
+            if resp.status == 200:
+                sys.exit(0)
+    except Exception:
+        pass
+    time.sleep(2)
+sys.exit(1)
+PY
+docker compose run --rm poolbot ffmpeg -hide_banner -encoders | grep libopus
 ```
 
 ## PostgreSQL 데이터베이스 관리
@@ -223,10 +292,10 @@ docker exec -i poolbot_postgresql psql -U poolbot -d poolbot < backup.sql
 
 ```bash
 # 컨테이너와 볼륨 모두 삭제 (데이터 완전 삭제)
-docker-compose down -v
+docker compose down -v
 
 # 다시 시작 (새로운 데이터베이스)
-docker-compose up -d
+docker compose up -d
 ```
 
 ## 사용 방법
@@ -275,7 +344,7 @@ docker-compose up -d
 /풀봇 삭제 채널:#general 옵션:비활성시 삭제 시간:끄기
 ```
 
-### 🔊 TTS 명령어 ⚠️ 개발 중
+### 🔊 TTS 명령어
 
 **TTS 채널 설정 (서버 관리자 또는 관리자/풀봇/봇/봇 관리자/봇관리자 역할 전용):**
 ```
@@ -285,36 +354,35 @@ docker-compose up -d
 
 **TTS 목소리 설정 (모든 사용자):**
 ```
-/풀봇 tts 목소리 선택:[남자1/남자2/여자1/여자2]
+/풀봇 tts 목소리 선택:[기본한국어]
 ```
-자신의 메시지가 읽힐 때 사용할 목소리를 선택합니다.
+자신의 메시지가 읽힐 때 사용할 기본 Melo 목소리를 저장합니다. 현재 선택지는 `기본한국어` 하나뿐입니다.
 
 **사용 예시:**
 ```
 /풀봇 tts 채널 채널:#voice-chat
-/풀봇 tts 목소리 선택:남자1
-/풀봇 tts 목소리 선택:여자2
+/풀봇 tts 목소리 선택:기본한국어
 ```
 
-> **참고**: TTS 기능은 현재 개발 중이며, 명령어는 작동하지만 실제 음성 재생 기능은 향후 업데이트에서 추가될 예정입니다.
+> **참고**: 이 문서에서 말하는 “재생 모드”는 TTS 봇 선택에 따른 동작 상태이고, “접근 제어 상태”는 채널/봇/채팅역할 구성이 완성됐는지를 뜻합니다. 둘은 별개입니다.
 
-### 🔐 TTS 접근 게이팅 (외부 봇 + 역할 기반 접근 제어)
+### 🔐 TTS 접근 게이팅 (선택된 TTS 봇 + 역할 기반 접근 제어)
 
 새로운 TTS 접근 제어 관련 명령어:
 
 ```
-/풀봇 tts 봇 외부봇:[봇 계정 선택]
+/풀봇 tts 봇 봇:[봇 계정 선택]
 /풀봇 tts 채팅역할 역할:[역할 선택]
 ```
 
 설명 및 운영 규칙:
 
-- `/풀봇 tts 봇`은 구성에서 외부 봇 계정(external bot user) ID를 저장합니다. 선택한 계정은 서버 멤버여야 하고 실제 Discord 봇 계정이어야 합니다. 명령 성공 후에는 startup/config reconcile이 예약되어 실제 권한 동기화가 시도됩니다.
+- `/풀봇 tts 봇`은 구성에서 선택된 TTS 봇 계정 ID를 저장합니다. PoolBot 자신을 선택하면 Melo TTS가 활성화되고 PoolBot이 TTS 봇으로 동작합니다. 다른 봇을 선택하면 Melo TTS와 PoolBot의 음성 참여가 비활성화되고, 선택한 봇이 TTS 봇이 됩니다. 선택한 계정은 서버 멤버여야 하고 실제 Discord 봇 계정이어야 합니다. 명령 성공 후에는 startup/config reconcile이 예약되어 실제 권한 동기화가 시도됩니다.
 - `/풀봇 tts 채널`, `/풀봇 tts 봇`, `/풀봇 tts 채팅역할`은 서버 관리자 권한 또는 `관리자`, `풀봇`, `봇`, `봇 관리자`, `봇관리자` 역할을 가진 운영자만 사용할 수 있습니다.
 - `/풀봇 tts 채팅역할`은 채팅 역할(chat role) ID를 저장하며, 이 명령은 봇이 해당 역할을 관리할 수 있는지 확인합니다. 즉, 봇은 서버에서 `Manage Roles` 권한을 가지고 있어야 하고, 봇의 최상위 역할이 설정된 채팅 역할보다 높은 위치에 있어야 합니다. 관리 불가능한 역할은 거부됩니다.
 - 봇이 역할을 멤버에게 부여하려면 런타임에 봇 계정이 `Manage Roles` 권한을 가지고 있어야 합니다. 권한이 없거나 역할 계층이 적절하지 않으면 해당 채팅 역할 설정은 저장되지 않습니다.
-- 부분 구성(예: 채널 ID만 설정되거나 역할 ID만 설정된 경우)은 데이터베이스에 그대로 저장됩니다. 그러나 채널 ID, 외부 봇 사용자 ID, 채팅 역할 ID 세 가지가 모두 갖춰지기 전에는 역할 부여 및 해제 기능은 비활성 상태로 남습니다. 즉, 불완전한 구성은 보존되지만 동작하지 않습니다.
-- 시작 시 복구(startup reconciliation): 봇은 시작 과정에서 모든 저장된 TTS 구성에 대해 조정 작업을 실행합니다. 외부 TTS 봇이 아직 어떤 음성 채널에도 들어가 있지 않은 idle 상태라면, 현재 서버의 모든 음성 채널에 참가 중인 일반 사용자들에게 채팅 역할을 부여합니다. 외부 TTS 봇이 특정 음성 채널에 들어가 있으면, 그 시점부터는 해당 봇과 같은 음성 채널에 있는 일반 사용자만 채팅 역할을 유지하거나 새로 받습니다. 봇이 음성 채널에서 나가면 다시 idle 상태로 돌아가며 전체 음성 참가자 기준으로 접근 권한이 확장됩니다. 일반 사용자가 음성 채널에서 나가거나 더 이상 대상 음성 채널에 속하지 않게 되면 해당 사용자의 추적된 채팅 역할은 회수됩니다. 다만 디스코드 멤버 정보가 sparse/incomplete 상태라면, 해당 사용자는 hydration이 따라잡을 때까지 역할 부여와 회수 판단에서 모두 제외됩니다. 이 재동기화는 구성 변경이나 음성 상태 변경 이벤트에서도 트리거됩니다.
+- 부분 구성(예: 채널 ID만 설정되거나 역할 ID만 설정된 경우)은 데이터베이스에 그대로 저장됩니다. 그러나 채널 ID, 선택된 TTS 봇 사용자 ID, 채팅 역할 ID 세 가지가 모두 갖춰지기 전에는 역할 부여 및 해제 기능은 비활성 상태로 남습니다. 즉, 불완전한 구성은 보존되지만 동작하지 않습니다.
+- 시작 시 복구(startup reconciliation): 봇은 시작 과정에서 모든 저장된 TTS 구성에 대해 조정 작업을 실행합니다. 선택된 TTS 봇이 PoolBot 자신이면 Melo TTS 활성 모드로 간주하고, 외부 봇이면 선택된 봇이 음성 참여의 기준이 됩니다. 봇이 아직 어떤 음성 채널에도 들어가 있지 않은 idle 상태라면, 현재 서버의 모든 음성 채널에 참가 중인 일반 사용자들에게 채팅 역할을 부여합니다. 선택된 TTS 봇이 특정 음성 채널에 들어가 있으면, 그 시점부터는 해당 봇과 같은 음성 채널에 있는 일반 사용자만 채팅 역할을 유지하거나 새로 받습니다. 봇이 음성 채널에서 나가면 다시 idle 상태로 돌아가며 전체 음성 참가자 기준으로 접근 권한이 확장됩니다. 일반 사용자가 음성 채널에서 나가거나 더 이상 대상 음성 채널에 속하지 않게 되면 해당 사용자의 추적된 채팅 역할은 회수됩니다. 다만 디스코드 멤버 정보가 sparse/incomplete 상태라면, 해당 사용자는 hydration이 따라잡을 때까지 역할 부여와 회수 판단에서 모두 제외됩니다. 이 재동기화는 구성 변경이나 음성 상태 변경 이벤트에서도 트리거됩니다.
 - 실시간 Discord 멤버 역할 변경 반영 경계: 디스코드의 라이브 멤버-인텐트 기반 실시간 전체 멤버 재동기화는 제공하지 않습니다. 즉, 누군가 서버에서 수동으로 역할을 추가하거나 제거한 사항은 즉시 모든 내부 추적 상태에 반영되지 않습니다. 변경 내용은 음성 상태(voice-state) 이벤트, TTS 구성 변경, 또는 봇 시작 시의 재동기화에서만 반영됩니다.
 - 트래킹된 부여(tracked grants) 안전 규칙: 봇이 자동으로 관리한 역할 부여만 봇의 추적 항목으로 등록됩니다. 수동으로 관리자나 다른 도구가 부여한 채팅 역할은 보호되며, 봇의 자동 정리 루틴에서 제거되지 않습니다. 또한 역할 제거는 트래킹 레코드에 의해 엄격하게 특정 `(guild_id, user_id, role_id)` 키로만 수행됩니다.
 
@@ -322,7 +390,16 @@ docker-compose up -d
 
 1) 서버에 PoolBot을 초대할 때 봇에게 `Manage Roles` 권한을 부여하세요.
 2) PoolBot이 관리하려는 채팅 역할은 봇의 역할보다 낮은 계층에 두세요.
-3) `/풀봇 tts 채널`, `/풀봇 tts 봇`, `/풀봇 tts 채팅역할`을 차례로 설정하면 설정이 완전할 때 자동으로 음성 참가자에게 채팅 역할이 부여됩니다. 외부 TTS 봇이 음성 채널에 없으면 모든 음성 채널 참가자가 대상이고, 외부 TTS 봇이 특정 음성 채널에 들어가면 그 채널 참가자만 대상으로 좁혀집니다. 외부 TTS 봇이 다시 음성 채널에서 나가면 전체 음성 참가자 기준으로 다시 확장됩니다. 일반 사용자가 음성 채널에서 나가면 그 사용자의 채팅 역할은 회수됩니다. `/풀봇 tts 봇`에는 서버에 있는 외부 봇 계정을 선택해야 합니다. 설정이 부분적이면 구성은 저장되지만 역할은 부여되지 않습니다.
+3) `/풀봇 tts 채널`, `/풀봇 tts 봇`, `/풀봇 tts 채팅역할`을 차례로 설정하면 설정이 완전할 때 자동으로 음성 참가자에게 채팅 역할이 부여됩니다. 선택된 TTS 봇이 음성 채널에 없으면 모든 음성 채널 참가자가 대상이고, 선택된 TTS 봇이 특정 음성 채널에 들어가면 그 채널 참가자만 대상으로 좁혀집니다. 선택된 TTS 봇이 다시 음성 채널에서 나가면 전체 음성 참가자 기준으로 다시 확장됩니다. 일반 사용자가 음성 채널에서 나가면 그 사용자의 채팅 역할은 회수됩니다. `/풀봇 tts 봇`에는 서버에 있는 봇 계정을 선택해야 합니다. 설정이 부분적이면 구성은 저장되지만 역할은 부여되지 않습니다. 즉, 접근 제어가 미완성이어도 선택된 봇 자체는 저장되며, 재생 모드 여부와는 별개입니다.
+
+### 🔊 현재 TTS 재생 의미론
+
+- `/풀봇 tts 봇`에서 **PoolBot 자신**을 선택하면 Melo 재생 모드가 활성화됩니다. 이 모드에서만 PoolBot이 음성 채널에 참가하고, `poolbot_melotts` 사이드카에 합성 요청을 보내고, `ffmpeg`로 Opus 인코딩 후 Discord에 재생합니다.
+- `/풀봇 tts 봇`에서 **다른 봇 계정**을 선택하면 PoolBot의 Melo 재생과 음성 채널 참여는 비활성화됩니다. 접근 제어 설정은 유지되지만 PoolBot은 더 이상 TTS 오디오를 재생하지 않습니다.
+- TTS 메시지는 길드 텍스트 채널 중 `/풀봇 tts 채널`로 지정된 채널에서만 받아들입니다.
+- 재생 대상은 **일반 음성 채널(Guild Voice)** 에 현재 접속 중인 작성자만 허용합니다. DM, thread/forum post, Stage 채널 작성자, 첨부파일만 있는 메시지는 읽지 않습니다.
+- 재생 큐는 길드별 메모리 큐이며, 프로세스 재시작 후 이전 대기 음성은 다시 재생하지 않습니다.
+- 접근 제어 완성도(채널/봇/채팅역할 3요소 충족)와 재생 모드(PoolBot self 선택 여부)는 별개입니다. 즉, 채팅 역할 구성이 아직 덜 끝나도 PoolBot self 모드 자체는 Melo 재생을 허용할 수 있습니다.
 
 
 
@@ -333,7 +410,7 @@ docker-compose up -d
 - **데이터베이스**: PostgreSQL 16 (pgx/v5 드라이버)
 - **로깅**: logrus v1.9.3 + lumberjack (자동 로그 로테이션)
 - **환경변수**: godotenv v1.5.1
-- **컨테이너**: Docker & Docker Compose (Multi-stage build)
+- **컨테이너**: Docker + `docker compose` (Multi-stage build)
 
 ### 아키텍처
 
@@ -350,7 +427,7 @@ docker-compose up -d
 │  │   Bot Logic  │    │ - User:      │  │
 │  │ - Message    │    │   poolbot    │  │
 │  │   Cleanup    │    │ - DB:        │  │
-│  │ - TTS (Dev)  │    │   poolbot    │  │
+│  │ - TTS Runtime │    │   poolbot    │  │
 │  └──────────────┘    └──────────────┘  │
 │         ↓                   ↓          │
 │      ./logs          ./data/postgres   │
@@ -406,17 +483,17 @@ docker-compose up -d
 **해결 방법:**
 ```bash
 # PostgreSQL 컨테이너 상태 확인
-docker-compose ps
+docker compose ps
 
 # PostgreSQL 로그 확인
-docker-compose logs poolbot_postgresql
+docker compose logs poolbot_postgresql
 
 # PostgreSQL 헬스체크 확인
 docker exec poolbot_postgresql pg_isready -U poolbot
 
 # 컨테이너 재시작
-docker-compose restart poolbot_postgresql
-docker-compose restart poolbot
+docker compose restart poolbot_postgresql
+docker compose restart poolbot
 ```
 
 ### 마이그레이션 실패
@@ -429,8 +506,8 @@ docker-compose restart poolbot
 docker exec poolbot_postgresql psql -U poolbot -d poolbot -c "SELECT * FROM schema_migrations;"
 
 # 마이그레이션 수동 적용이 필요한 경우, 데이터베이스 초기화
-docker-compose down -v
-docker-compose up -d
+docker compose down -v
+docker compose up -d
 ```
 
 ### 봇이 Discord에 연결되지 않음
@@ -443,7 +520,7 @@ docker-compose up -d
 cat .env | grep DISCORD_TOKEN
 
 # 봇 로그 확인
-docker-compose logs poolbot
+docker compose logs poolbot
 
 # 네트워크 연결 확인
 docker network inspect poolbot_poolbot_network
@@ -462,8 +539,8 @@ ls -la data/
 sudo chown -R $USER:$USER data/postgres
 
 # 컨테이너 재시작
-docker-compose down
-docker-compose up -d
+docker compose down
+docker compose up -d
 ```
 
 ### 포트 충돌
@@ -495,7 +572,10 @@ poolbot/
 │   │   ├── bot.go              # Discord 봇 로직
 │   │   ├── commands.go         # 슬래시 커맨드 핸들러
 │   │   ├── cleanup.go          # 메시지 정리 작업
-│   │   └── constants.go        # 상수 정의
+│   │   ├── tts_ingress.go      # TTS admission / normalization
+│   │   ├── tts_session_manager.go # 길드별 TTS 큐/세션 관리
+│   │   ├── tts_playback.go     # Melo synth + ffmpeg + Discord 재생
+│   │   └── voice_adapter.go    # Discord voice seam
 │   ├── config/
 │   │   └── config.go           # 환경 변수 로딩
 │   ├── database/
@@ -503,7 +583,9 @@ poolbot/
 │   │   ├── repository.go       # 쿼리 메서드
 │   │   └── migrations/
 │   │       ├── 001_initial_schema.sql
-│   │       └── 002_add_tts_tables.sql
+│   │       ├── ...
+│   │       ├── 014_add_tts_channel_config_generation.sql
+│   │       └── 015_migrate_tts_user_voice_to_voice_key.sql
 │   ├── models/
 │   │   ├── channel.go          # 채널 모델
 │   │   └── tts.go             # TTS 모델
@@ -514,7 +596,9 @@ poolbot/
 │   └── postgres/              # PostgreSQL 데이터 (Docker 볼륨)
 ├── logs/
 │   └── poolbot.log           # 애플리케이션 로그
-├── docker-compose.yml        # Docker Compose 설정
+├── docker-compose.yml        # PoolBot + PostgreSQL + Melo sidecar 구성
+├── services/
+│   └── melotts/             # Python Melo TTS HTTP sidecar
 ├── Dockerfile               # 멀티스테이지 빌드
 ├── .env                     # 환경 변수 (gitignore)
 ├── go.mod                   # Go 모듈 정의
