@@ -302,7 +302,8 @@ docker compose up -d
 
 1. 디스코드 서버에 봇을 초대합니다.
 2. 봇을 사용할 관리자에게 역할을 설정합니다. (`풀봇`, `봇 관리자`, `봇관리자` 역할, 또는 서버 관리자 권한)
-3. 디스코드 채널에서 다음 명령어를 사용하세요:
+3. Discord Developer Portal에서 이 봇의 Gateway Intent 설정을 확인합니다. PoolBot의 TTS는 일반 텍스트 메시지 본문을 읽어야 하므로, 최소한 **Message Content Intent** 가 켜져 있어야 합니다. 이 설정이 꺼져 있으면 봇 시작 시 `websocket: close 4014: Disallowed intent(s)` 오류와 함께 Discord 세션 연결이 거부될 수 있습니다.
+4. 디스코드 채널에서 다음 명령어를 사용하세요:
 
 ### 📝 메시지 삭제 명령어 (관리자 전용)
 
@@ -350,7 +351,13 @@ docker compose up -d
 ```
 /풀봇 tts 채널 채널:[채널 선택]
 ```
-특정 채널에서 TTS 기능을 활성화합니다.
+PoolBot이 읽을 텍스트 채널을 저장합니다. 이 명령만으로는 PoolBot 재생 모드가 켜지지 않으며, PoolBot으로 Melo TTS를 재생하려면 아래의 `/풀봇 tts 봇` 명령으로 PoolBot 자신도 선택해야 합니다.
+
+**TTS 봇 설정 (서버 관리자 또는 관리자/풀봇/봇/봇 관리자/봇관리자 역할 전용):**
+```
+/풀봇 tts 봇 봇:[봇 계정 선택]
+```
+PoolBot 자신을 선택하면 Melo TTS와 PoolBot 음성 참여가 활성화됩니다. 다른 봇을 선택하면 PoolBot은 음성 채널에 참가하지 않고 Melo 재생도 수행하지 않습니다.
 
 **TTS 목소리 설정 (모든 사용자):**
 ```
@@ -361,6 +368,7 @@ docker compose up -d
 **사용 예시:**
 ```
 /풀봇 tts 채널 채널:#voice-chat
+/풀봇 tts 봇 봇:@PoolBot
 /풀봇 tts 목소리 선택:기본한국어
 ```
 
@@ -400,6 +408,8 @@ docker compose up -d
 - 재생 대상은 **일반 음성 채널(Guild Voice)** 에 현재 접속 중인 작성자만 허용합니다. DM, thread/forum post, Stage 채널 작성자, 첨부파일만 있는 메시지는 읽지 않습니다.
 - 재생 큐는 길드별 메모리 큐이며, 프로세스 재시작 후 이전 대기 음성은 다시 재생하지 않습니다.
 - 접근 제어 완성도(채널/봇/채팅역할 3요소 충족)와 재생 모드(PoolBot self 선택 여부)는 별개입니다. 즉, 채팅 역할 구성이 아직 덜 끝나도 PoolBot self 모드 자체는 Melo 재생을 허용할 수 있습니다.
+- 런타임 로그에 `event="tts_admission" outcome="drop" reason="selected_bot_external"` 가 보이면, 현재 길드 설정의 선택된 TTS 봇이 PoolBot 자신이 아니라는 뜻입니다. `/풀봇 tts 봇` 에서 PoolBot 자신을 다시 선택했는지, 그리고 저장된 선택값이 실제 실행 중인 PoolBot 계정과 일치하는지 먼저 확인하세요.
+- 런타임 로그에 `event="tts_admission" outcome="drop" reason="normalized_empty"` 가 일반 텍스트 메시지에서도 반복된다면, Discord가 메시지 본문을 비워서 전달하고 있을 가능성이 큽니다. 이 경우 Bot 코드가 `Message Content Intent` 를 요청하고 있어야 하며, Discord Developer Portal에서도 해당 intent가 활성화되어 있어야 합니다.
 
 
 
