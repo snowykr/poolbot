@@ -1138,6 +1138,7 @@ func TestOnVoiceStateUpdateSkipsGuildWithoutActiveTTSAccessConfig(t *testing.T) 
 
 func TestOnVoiceStateUpdateSchedulesTrackedGrantCleanupWithoutActiveTTSConfig(t *testing.T) {
 	b := newTestBot()
+	b.session = newTTSReconcileSession(t, "guild-1", nil, nil)
 	b.getTTSChannelConfigFn = func(guildID string) (*models.TTSChannel, error) {
 		if guildID != "guild-1" {
 			t.Fatalf("unexpected TTS config lookup guild %s", guildID)
@@ -1151,6 +1152,10 @@ func TestOnVoiceStateUpdateSchedulesTrackedGrantCleanupWithoutActiveTTSConfig(t 
 		}
 		return []*models.TTSRoleGrant{{GuildID: guildID, UserID: "tracked-user", RoleID: "role-chat", State: models.TTSRoleGrantStateTracked}}, nil
 	}
+	b.getGuildMemberFn = func(guildID, userID string) (*discordgo.Member, error) {
+		t.Fatalf("expected cleanup-only tracked-grant reconcile to skip live hydration lookup for %s/%s", guildID, userID)
+		return nil, nil
+	}
 
 	called := false
 	b.scheduleGuildTTSAccessReconcileFn = func(guildID string) {
@@ -1160,7 +1165,7 @@ func TestOnVoiceStateUpdateSchedulesTrackedGrantCleanupWithoutActiveTTSConfig(t 
 		}
 	}
 
-	b.onVoiceStateUpdate(nil, &discordgo.VoiceStateUpdate{VoiceState: &discordgo.VoiceState{GuildID: "guild-1", ChannelID: "voice-1", UserID: "user-1"}})
+	b.onVoiceStateUpdate(nil, &discordgo.VoiceStateUpdate{VoiceState: &discordgo.VoiceState{GuildID: "guild-1", ChannelID: "voice-1", UserID: "user-1", Member: &discordgo.Member{User: &discordgo.User{ID: "user-1"}}}})
 
 	if !called {
 		t.Fatal("expected inactive TTS config with tracked grants to still schedule live reconcile cleanup")
@@ -5438,7 +5443,7 @@ func TestShouldHydrateDuringInFlightLiveTTSAccessReconcileUsesInterestedGuildSna
 			name:            "tracked grant interest",
 			interestedState: ttsAccessInterestedGuildState{hasTrackedGrant: true},
 			interestedReady: true,
-			want:            true,
+			want:            false,
 		},
 		{
 			name:            "no tracked interest",
@@ -5524,6 +5529,44 @@ func TestShouldHydrateDuringInFlightLiveTTSAccessReconcileDoesNotRaceWithFinish(
 		if err != nil {
 			t.Fatal(err)
 		}
+	}
+}
+
+func TestOnVoiceStateUpdateSkipsHydrationWhileTrackedGrantCleanupReconcileIsInFlight(t *testing.T) {
+	b := newTestBot()
+	b.session = newTTSReconcileSession(t, "guild-1", nil, nil)
+	b.setTTSAccessGuildTrackedGrantInterest("guild-1", true)
+	b.ttsAccessInterestedGuildsReady = true
+	if !b.tryBeginGuildTTSAccessReconcile("guild-1", true) {
+		t.Fatal("expected in-flight tracked-grant cleanup reconcile state to begin")
+	}
+
+	hydrationCalls := 0
+	b.getGuildMemberFn = func(guildID, userID string) (*discordgo.Member, error) {
+		hydrationCalls++
+		return &discordgo.Member{GuildID: guildID, User: &discordgo.User{ID: userID}}, nil
+	}
+	scheduleCalls := 0
+	b.scheduleGuildTTSAccessReconcileFn = func(guildID string) {
+		scheduleCalls++
+		if guildID != "guild-1" {
+			t.Fatalf("unexpected queued reconcile guild %s", guildID)
+		}
+	}
+
+	b.onVoiceStateUpdate(nil, &discordgo.VoiceStateUpdate{
+		VoiceState:   &discordgo.VoiceState{GuildID: "guild-1", UserID: "roleless-listener", ChannelID: "voice-1", Member: &discordgo.Member{User: &discordgo.User{ID: "roleless-listener"}}},
+		BeforeUpdate: &discordgo.VoiceState{GuildID: "guild-1", UserID: "roleless-listener", ChannelID: ""},
+	})
+
+	if hydrationCalls != 0 {
+		t.Fatalf("expected tracked-grant-only in-flight cleanup to skip hydration, got %d lookups", hydrationCalls)
+	}
+	if scheduleCalls != 1 {
+		t.Fatalf("expected one queued tracked-grant cleanup reconcile, got %d", scheduleCalls)
+	}
+	if _, err := b.session.State.Member("guild-1", "roleless-listener"); err == nil {
+		t.Fatal("expected tracked-grant-only in-flight cleanup to avoid caching hydrated member state")
 	}
 }
 
