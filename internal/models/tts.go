@@ -20,6 +20,7 @@ type TTSChannel struct {
 	ChannelID         *string   `db:"channel_id"`
 	ExternalBotUserID *string   `db:"external_tts_bot_user_id"`
 	ChatRoleID        *string   `db:"chat_role_id"`
+	ConfigGeneration  int64     `db:"config_generation"`
 	Enabled           bool      `db:"enabled"`
 	CreatedAt         time.Time `db:"created_at"`
 	UpdatedAt         time.Time `db:"updated_at"`
@@ -31,6 +32,7 @@ type TTSChannelConfig struct {
 	ChannelID         *string
 	ExternalBotUserID *string
 	ChatRoleID        *string
+	ConfigGeneration  int64
 	Enabled           bool
 }
 
@@ -49,7 +51,7 @@ type TTSUserVoice struct {
 	ID        int64     `db:"id"`
 	UserID    string    `db:"user_id"`
 	GuildID   string    `db:"guild_id"`
-	Voice     string    `db:"voice"` // male1, male2, female1, female2
+	VoiceKey  string    `db:"voice_key"`
 	CreatedAt time.Time `db:"created_at"`
 	UpdatedAt time.Time `db:"updated_at"`
 }

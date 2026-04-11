@@ -71,6 +71,8 @@ func (d *Database) Migrate() error {
 		{11, "migrations/011_add_tts_external_bot_user_chat_role_distinct_check.sql"},
 		{12, "migrations/012_add_tts_role_grant_unconfirmed_state.sql"},
 		{13, "migrations/013_backfill_legacy_pending_tts_role_grants.sql"},
+		{14, "migrations/014_add_tts_channel_config_generation.sql"},
+		{15, "migrations/015_migrate_tts_user_voice_to_voice_key.sql"},
 	}
 
 	appliedCount := 0

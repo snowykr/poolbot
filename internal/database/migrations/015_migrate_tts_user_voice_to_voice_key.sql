@@ -1,0 +1,17 @@
+ALTER TABLE tts_user_voices
+ADD COLUMN IF NOT EXISTS voice_key TEXT;
+
+UPDATE tts_user_voices
+SET voice_key = 'kr-default';
+
+ALTER TABLE tts_user_voices
+ALTER COLUMN voice_key SET DEFAULT 'kr-default';
+
+ALTER TABLE tts_user_voices
+ALTER COLUMN voice_key SET NOT NULL;
+
+ALTER TABLE tts_user_voices
+DROP CONSTRAINT IF EXISTS tts_user_voices_voice_check;
+
+ALTER TABLE tts_user_voices
+DROP COLUMN IF EXISTS voice;

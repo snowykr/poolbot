@@ -911,6 +911,220 @@ func TestMigrateClearsConflictingLegacyBotRoleIDBeforeDistinctConstraint(t *test
 	assertMigrationApplied(t, db.DB(), 11)
 }
 
+func TestMigrateAddsTTSChannelConfigGenerationForPlaybackSafety(t *testing.T) {
+	tc := newPostgresTestContainer(t)
+	legacyDB := tc.open(t)
+	defer func() {
+		_ = legacyDB.Close()
+	}()
+
+	applyEmbeddedMigration(t, legacyDB, "migrations/001_initial_schema.sql")
+	applyEmbeddedMigration(t, legacyDB, "migrations/002_add_tts_tables.sql")
+	applyEmbeddedMigration(t, legacyDB, "migrations/003_cleanup_mode_canonicalization.sql")
+	applyEmbeddedMigration(t, legacyDB, "migrations/004_add_channel_config_generation.sql")
+	applyEmbeddedMigration(t, legacyDB, "migrations/005_create_message_expiries.sql")
+	applyEmbeddedMigration(t, legacyDB, "migrations/006_add_message_expiries_pending_due_index.sql")
+	applyEmbeddedMigration(t, legacyDB, "migrations/007_add_message_expiries_deleting_state.sql")
+	applyEmbeddedMigration(t, legacyDB, "migrations/008_add_tts_access_config_and_role_grants.sql")
+	applyEmbeddedMigration(t, legacyDB, "migrations/009_add_tts_role_grant_state.sql")
+	applyEmbeddedMigration(t, legacyDB, "migrations/010_move_legacy_bot_role_to_external_tts_bot_user_id.sql")
+	applyEmbeddedMigration(t, legacyDB, "migrations/011_add_tts_external_bot_user_chat_role_distinct_check.sql")
+	applyEmbeddedMigration(t, legacyDB, "migrations/012_add_tts_role_grant_unconfirmed_state.sql")
+	applyEmbeddedMigration(t, legacyDB, "migrations/013_backfill_legacy_pending_tts_role_grants.sql")
+	createSchemaMigrationsTable(t, legacyDB)
+	for version := range 13 {
+		markMigrationAppliedForTest(t, legacyDB, version+1)
+	}
+
+	if _, err := legacyDB.Exec(`
+		INSERT INTO tts_channels (guild_id, channel_id, external_tts_bot_user_id, chat_role_id, enabled)
+		VALUES ($1, $2, $3, $4, $5)
+	`, "guild-legacy", "tts-text", "tts-bot-user", "tts-chat-role", true); err != nil {
+		t.Fatalf("failed to seed pre-014 tts_channels row: %v", err)
+	}
+
+	db, err := New(tc.dsn)
+	if err != nil {
+		t.Fatalf("failed to open database wrapper: %v", err)
+	}
+	defer func() {
+		_ = db.Close()
+	}()
+
+	if err := db.Migrate(); err != nil {
+		t.Fatalf("Migrate returned error: %v", err)
+	}
+
+	columns := loadColumnMetadataByName(t, db.DB(), "tts_channels")
+	assertColumnNullable(t, columns, "config_generation", false)
+
+	var channelID sql.NullString
+	var externalBotUserID sql.NullString
+	var chatRoleID sql.NullString
+	var configGeneration int64
+	if err := db.DB().QueryRow(`
+		SELECT channel_id, external_tts_bot_user_id, chat_role_id, config_generation
+		FROM tts_channels
+		WHERE guild_id = $1
+	`, "guild-legacy").Scan(&channelID, &externalBotUserID, &chatRoleID, &configGeneration); err != nil {
+		t.Fatalf("failed to read migrated tts_channels row: %v", err)
+	}
+	if !channelID.Valid || channelID.String != "tts-text" {
+		t.Fatalf("expected migrated channel_id to remain %q, got valid=%t value=%q", "tts-text", channelID.Valid, channelID.String)
+	}
+	if !externalBotUserID.Valid || externalBotUserID.String != "tts-bot-user" {
+		t.Fatalf("expected migrated external_tts_bot_user_id to remain %q, got valid=%t value=%q", "tts-bot-user", externalBotUserID.Valid, externalBotUserID.String)
+	}
+	if !chatRoleID.Valid || chatRoleID.String != "tts-chat-role" {
+		t.Fatalf("expected migrated chat_role_id to remain %q, got valid=%t value=%q", "tts-chat-role", chatRoleID.Valid, chatRoleID.String)
+	}
+	if configGeneration != 1 {
+		t.Fatalf("expected migrated config_generation to backfill to 1, got %d", configGeneration)
+	}
+
+	if _, err := db.DB().Exec(`
+		INSERT INTO tts_channels (guild_id, channel_id, enabled)
+		VALUES ($1, $2, $3)
+	`, "guild-new", "tts-fresh", true); err != nil {
+		t.Fatalf("failed to insert post-014 tts_channels row: %v", err)
+	}
+
+	var defaultGeneration int64
+	if err := db.DB().QueryRow(`
+		SELECT config_generation
+		FROM tts_channels
+		WHERE guild_id = $1
+	`, "guild-new").Scan(&defaultGeneration); err != nil {
+		t.Fatalf("failed to read default tts_channels config_generation: %v", err)
+	}
+	if defaultGeneration != 1 {
+		t.Fatalf("expected default config_generation to be 1, got %d", defaultGeneration)
+	}
+
+	assertMigrationApplied(t, db.DB(), 14)
+	assertMigrationApplied(t, db.DB(), 15)
+}
+
+func TestMigrateReplacesLegacyTTSUserVoiceWithVoiceKey(t *testing.T) {
+	tc := newPostgresTestContainer(t)
+	legacyDB := tc.open(t)
+	defer func() {
+		_ = legacyDB.Close()
+	}()
+
+	applyEmbeddedMigration(t, legacyDB, "migrations/001_initial_schema.sql")
+	applyEmbeddedMigration(t, legacyDB, "migrations/002_add_tts_tables.sql")
+	applyEmbeddedMigration(t, legacyDB, "migrations/003_cleanup_mode_canonicalization.sql")
+	applyEmbeddedMigration(t, legacyDB, "migrations/004_add_channel_config_generation.sql")
+	applyEmbeddedMigration(t, legacyDB, "migrations/005_create_message_expiries.sql")
+	applyEmbeddedMigration(t, legacyDB, "migrations/006_add_message_expiries_pending_due_index.sql")
+	applyEmbeddedMigration(t, legacyDB, "migrations/007_add_message_expiries_deleting_state.sql")
+	applyEmbeddedMigration(t, legacyDB, "migrations/008_add_tts_access_config_and_role_grants.sql")
+	applyEmbeddedMigration(t, legacyDB, "migrations/009_add_tts_role_grant_state.sql")
+	applyEmbeddedMigration(t, legacyDB, "migrations/010_move_legacy_bot_role_to_external_tts_bot_user_id.sql")
+	applyEmbeddedMigration(t, legacyDB, "migrations/011_add_tts_external_bot_user_chat_role_distinct_check.sql")
+	applyEmbeddedMigration(t, legacyDB, "migrations/012_add_tts_role_grant_unconfirmed_state.sql")
+	applyEmbeddedMigration(t, legacyDB, "migrations/013_backfill_legacy_pending_tts_role_grants.sql")
+	applyEmbeddedMigration(t, legacyDB, "migrations/014_add_tts_channel_config_generation.sql")
+	createSchemaMigrationsTable(t, legacyDB)
+	for version := range 14 {
+		markMigrationAppliedForTest(t, legacyDB, version+1)
+	}
+
+	if _, err := legacyDB.Exec(`
+		INSERT INTO tts_user_voices (user_id, guild_id, voice)
+		VALUES ($1, $2, $3), ($4, $5, $6)
+	`, "user-1", "guild-1", "male1", "user-2", "guild-1", "female2"); err != nil {
+		t.Fatalf("failed to seed pre-015 tts_user_voices rows: %v", err)
+	}
+
+	db, err := New(tc.dsn)
+	if err != nil {
+		t.Fatalf("failed to open database wrapper: %v", err)
+	}
+	defer func() {
+		_ = db.Close()
+	}()
+
+	if err := db.Migrate(); err != nil {
+		t.Fatalf("Migrate returned error: %v", err)
+	}
+
+	columns := loadColumnMetadataByName(t, db.DB(), "tts_user_voices")
+	assertColumnNullable(t, columns, "voice_key", false)
+	if _, ok := columns["voice"]; ok {
+		t.Fatalf("expected legacy voice column to be removed after migration 015, found columns %v", mapsKeys(columns))
+	}
+
+	rows, err := db.DB().Query(`
+		SELECT user_id, voice_key
+		FROM tts_user_voices
+		WHERE guild_id = $1
+		ORDER BY user_id
+	`, "guild-1")
+	if err != nil {
+		t.Fatalf("failed to query migrated tts_user_voices rows: %v", err)
+	}
+	defer func() {
+		_ = rows.Close()
+	}()
+
+	voiceKeys := make(map[string]string)
+	for rows.Next() {
+		var userID string
+		var voiceKey string
+		if err := rows.Scan(&userID, &voiceKey); err != nil {
+			t.Fatalf("failed to scan migrated tts_user_voices row: %v", err)
+		}
+		voiceKeys[userID] = voiceKey
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatalf("failed while reading migrated tts_user_voices rows: %v", err)
+	}
+
+	if voiceKeys["user-1"] != "kr-default" {
+		t.Fatalf("expected user-1 voice_key to backfill to %q, got %q", "kr-default", voiceKeys["user-1"])
+	}
+	if voiceKeys["user-2"] != "kr-default" {
+		t.Fatalf("expected user-2 voice_key to backfill to %q, got %q", "kr-default", voiceKeys["user-2"])
+	}
+
+	if _, err := db.DB().Exec(`
+		INSERT INTO tts_user_voices (user_id, guild_id)
+		VALUES ($1, $2)
+	`, "user-3", "guild-1"); err != nil {
+		t.Fatalf("expected voice_key default insert to succeed after migration 015: %v", err)
+	}
+
+	var defaultVoiceKey string
+	if err := db.DB().QueryRow(`
+		SELECT voice_key
+		FROM tts_user_voices
+		WHERE user_id = $1 AND guild_id = $2
+	`, "user-3", "guild-1").Scan(&defaultVoiceKey); err != nil {
+		t.Fatalf("failed to read default voice_key row: %v", err)
+	}
+	if defaultVoiceKey != "kr-default" {
+		t.Fatalf("expected default voice_key to be %q, got %q", "kr-default", defaultVoiceKey)
+	}
+
+	if _, err := db.DB().Exec(`
+		INSERT INTO tts_user_voices (user_id, guild_id, voice_key)
+		VALUES ($1, $2, $3)
+	`, "user-4", "guild-1", "kr-custom"); err != nil {
+		t.Fatalf("expected arbitrary voice_key insert to succeed after fixed-choice voice removal: %v", err)
+	}
+
+	if _, err := db.DB().Exec(`
+		INSERT INTO tts_user_voices (user_id, guild_id, voice_key)
+		VALUES ($1, $2, $3)
+	`, "user-4", "guild-1", "kr-other"); err == nil {
+		t.Fatal("expected unique (user_id, guild_id) constraint to remain in place after migration 015")
+	}
+
+	assertMigrationApplied(t, db.DB(), 15)
+}
+
 func assertIndexDefinitionContains(t *testing.T, indexDefs map[string]string, indexName string, want string) {
 	t.Helper()
 
