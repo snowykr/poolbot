@@ -5416,6 +5416,117 @@ func TestOnVoiceStateUpdateHydratesSparseJoinWhileStartupSafeReconcileIsInFlight
 	}
 }
 
+func TestShouldHydrateDuringInFlightLiveTTSAccessReconcileUsesInterestedGuildSnapshot(t *testing.T) {
+	tests := []struct {
+		name            string
+		interestedState ttsAccessInterestedGuildState
+		interestedReady bool
+		want            bool
+	}{
+		{
+			name:            "interest data not ready",
+			interestedReady: false,
+			want:            true,
+		},
+		{
+			name:            "stale config interest",
+			interestedState: ttsAccessInterestedGuildState{configInterestStale: true},
+			interestedReady: true,
+			want:            true,
+		},
+		{
+			name:            "tracked grant interest",
+			interestedState: ttsAccessInterestedGuildState{hasTrackedGrant: true},
+			interestedReady: true,
+			want:            true,
+		},
+		{
+			name:            "no tracked interest",
+			interestedReady: true,
+			want:            false,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			for _, allowTrackedGrantCleanup := range []bool{false, true} {
+				name := "startup-safe"
+				if allowTrackedGrantCleanup {
+					name = "destructive"
+				}
+				t.Run(name, func(t *testing.T) {
+					b := newTestBot()
+					b.ttsAccessInterestedGuilds = map[string]ttsAccessInterestedGuildState{"guild-1": tt.interestedState}
+					b.ttsAccessInterestedGuildsReady = tt.interestedReady
+					if !b.tryBeginGuildTTSAccessReconcile("guild-1", allowTrackedGrantCleanup) {
+						t.Fatal("expected in-flight reconcile state to begin")
+					}
+
+					if got := b.shouldHydrateDuringInFlightLiveTTSAccessReconcile("guild-1"); got != tt.want {
+						t.Fatalf("shouldHydrateDuringInFlightLiveTTSAccessReconcile() = %t, want %t", got, tt.want)
+					}
+				})
+			}
+		})
+	}
+}
+
+func TestShouldHydrateDuringInFlightLiveTTSAccessReconcileDoesNotRaceWithFinish(t *testing.T) {
+	b := newTestBot()
+	b.ttsAccessInterestedGuilds = map[string]ttsAccessInterestedGuildState{
+		"guild-1": {hasTrackedGrant: true},
+	}
+	b.ttsAccessInterestedGuildsReady = true
+	if !b.tryBeginGuildTTSAccessReconcile("guild-1", false) {
+		t.Fatal("expected initial in-flight reconcile state to begin")
+	}
+
+	start := make(chan struct{})
+	errCh := make(chan error, 2)
+	var wg sync.WaitGroup
+	wg.Add(2)
+
+	go func() {
+		defer wg.Done()
+		<-start
+		for range 20000 {
+			_ = b.shouldHydrateDuringInFlightLiveTTSAccessReconcile("guild-1")
+			runtime.Gosched()
+		}
+	}()
+
+	go func() {
+		defer wg.Done()
+		<-start
+		for i := range 20000 {
+			if b.tryBeginGuildTTSAccessReconcile("guild-1", i%2 == 0) {
+				errCh <- fmt.Errorf("unexpected new reconcile state at iteration %d", i)
+				return
+			}
+			shouldRerun, _ := b.finishGuildTTSAccessReconcile("guild-1")
+			if !shouldRerun {
+				errCh <- fmt.Errorf("expected queued rerun at iteration %d", i)
+				return
+			}
+			runtime.Gosched()
+		}
+
+		shouldRerun, allowTrackedGrantCleanup := b.finishGuildTTSAccessReconcile("guild-1")
+		if shouldRerun || allowTrackedGrantCleanup {
+			errCh <- fmt.Errorf("expected final reconcile completion to clear state, got rerun=%t cleanup=%t", shouldRerun, allowTrackedGrantCleanup)
+		}
+	}()
+
+	close(start)
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
 func TestOnVoiceStateUpdateHydratesSparseCachedManualGrantHolderBeforeReconcile(t *testing.T) {
 	b := newTestBot()
 	chatRoleID := "role-chat"

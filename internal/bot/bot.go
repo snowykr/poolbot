@@ -834,9 +834,9 @@ func (b *Bot) shouldHydrateDuringInFlightLiveTTSAccessReconcile(guildID string) 
 	}
 
 	b.guildTTSAccessReconcilesMux.Lock()
-	reconcileState := b.guildTTSAccessReconciles[guildID]
+	_, inFlight := b.guildTTSAccessReconciles[guildID]
 	b.guildTTSAccessReconcilesMux.Unlock()
-	if reconcileState == nil {
+	if !inFlight {
 		return false
 	}
 
@@ -844,12 +844,6 @@ func (b *Bot) shouldHydrateDuringInFlightLiveTTSAccessReconcile(guildID string) 
 	interestedState := b.ttsAccessInterestedGuilds[guildID]
 	interestedReady := b.ttsAccessInterestedGuildsReady
 	b.ttsAccessInterestedGuildsMux.RUnlock()
-	if reconcileState.activeAllowTrackedGrantCleanup {
-		if !interestedReady {
-			return true
-		}
-		return interestedState.configInterestStale || interestedState.hasConfig || interestedState.hasTrackedGrant
-	}
 	if !interestedReady {
 		return true
 	}
