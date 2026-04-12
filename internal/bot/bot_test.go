@@ -28,7 +28,7 @@ func terminalChannelLookupError(statusCode int, code int, message string) error 
 }
 
 func TestNewEnablesRequiredGuildAndTTSIntents(t *testing.T) {
-	b, err := New(&config.Config{DiscordToken: "token", Timezone: "UTC"}, nil)
+	b, err := New(&config.Config{DiscordToken: "token", Timezone: "UTC", DiscordLogLevel: "warning"}, nil)
 	if err != nil {
 		t.Fatalf("New returned error: %v", err)
 	}
@@ -45,6 +45,32 @@ func TestNewEnablesRequiredGuildAndTTSIntents(t *testing.T) {
 	}
 	if intents&discordgo.IntentsGuildMembers != 0 {
 		t.Fatalf("expected guild members intent to remain disabled, got intents=%d", intents)
+	}
+	if b.session.LogLevel != discordgo.LogWarning {
+		t.Fatalf("expected discordgo log level warning, got %d", b.session.LogLevel)
+	}
+}
+
+func TestShouldSuppressDiscordgoLogSuppressesLowValueInfoNoise(t *testing.T) {
+	tests := []struct {
+		name     string
+		level    int
+		message  string
+		expected bool
+	}{
+		{name: "suppress called info", level: discordgo.LogInformational, message: "called", expected: true},
+		{name: "suppress done info", level: discordgo.LogInformational, message: "done", expected: true},
+		{name: "suppress exiting info", level: discordgo.LogInformational, message: "exiting", expected: true},
+		{name: "keep informative voice log", level: discordgo.LogInformational, message: "connecting to voice endpoint wss://example.discord.media", expected: false},
+		{name: "keep debug logs untouched", level: discordgo.LogDebug, message: "called", expected: false},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := shouldSuppressDiscordgoLog(tt.level, tt.message); got != tt.expected {
+				t.Fatalf("shouldSuppressDiscordgoLog(%d, %q) = %t, want %t", tt.level, tt.message, got, tt.expected)
+			}
+		})
 	}
 }
 
@@ -2622,7 +2648,7 @@ func TestLoadPersistentTTSAccessDataBotPresentNarrowsToBotChannelAndRepairsTrack
 	}
 }
 
-func TestLoadPersistentTTSAccessDataDefersSparseStartupStateWithoutRESTFallback(t *testing.T) {
+func TestLoadPersistentTTSAccessDataHydratesSparseStartupStateViaGuildMemberFallback(t *testing.T) {
 	b := newTestBot()
 	b.session = newTTSReconcileSession(t, "guild-1", nil,
 		[]*discordgo.VoiceState{
@@ -2639,7 +2665,7 @@ func TestLoadPersistentTTSAccessDataDefersSparseStartupStateWithoutRESTFallback(
 		fetchedMembers[userID]++
 		switch userID {
 		case "bot-holder":
-			return &discordgo.Member{GuildID: guildID, User: &discordgo.User{ID: userID}, Roles: []string{"role-bot"}}, nil
+			return &discordgo.Member{GuildID: guildID, User: &discordgo.User{ID: userID, Bot: true}, Roles: []string{"role-bot"}}, nil
 		case "listener":
 			return &discordgo.Member{GuildID: guildID, User: &discordgo.User{ID: userID}, Roles: nil}, nil
 		default:
@@ -2693,14 +2719,14 @@ func TestLoadPersistentTTSAccessDataDefersSparseStartupStateWithoutRESTFallback(
 		t.Fatalf("loadPersistentTTSAccessData returned error: %v", err)
 	}
 
-	if len(fetchedMembers) != 0 {
-		t.Fatalf("expected sparse startup reconcile to avoid REST member lookups, got %v", fetchedMembers)
+	if len(fetchedMembers) != 1 || fetchedMembers["listener"] != 1 {
+		t.Fatalf("expected sparse startup reconcile to hydrate the sparse listener, got %v", fetchedMembers)
 	}
-	if len(addedRoles) != 0 {
-		t.Fatalf("expected sparse startup reconcile to defer grants until member roles are hydrated, got %v", addedRoles)
+	if len(addedRoles) != 1 || addedRoles["listener"] != chatRoleID {
+		t.Fatalf("expected sparse startup reconcile to grant the hydrated listener, got %v", addedRoles)
 	}
-	if len(trackedUpserts) != 0 {
-		t.Fatalf("expected sparse startup reconcile to avoid tracked-grant writes before hydration, got %v", trackedUpserts)
+	if len(trackedUpserts) != 1 || trackedUpserts["listener"] != chatRoleID {
+		t.Fatalf("expected sparse startup reconcile to track the hydrated listener grant, got %v", trackedUpserts)
 	}
 }
 
@@ -5041,7 +5067,7 @@ func TestReconcileTTSAccessRetriesPersistedUnconfirmedGrantWhenRoleMissing(t *te
 	}
 }
 
-func TestReconcileTTSAccessDefersWhenCacheMissingWithoutRESTFallback(t *testing.T) {
+func TestReconcileTTSAccessHydratesSparseVoiceOccupantsViaGuildMemberFallback(t *testing.T) {
 	b := newTestBot()
 	b.session = newTTSReconcileSession(t, "guild-1", nil,
 		[]*discordgo.VoiceState{
@@ -5058,7 +5084,7 @@ func TestReconcileTTSAccessDefersWhenCacheMissingWithoutRESTFallback(t *testing.
 		fetchedMembers[userID]++
 		switch userID {
 		case "bot-holder":
-			return &discordgo.Member{GuildID: guildID, User: &discordgo.User{ID: userID}, Roles: []string{"role-bot"}}, nil
+			return &discordgo.Member{GuildID: guildID, User: &discordgo.User{ID: userID, Bot: true}, Roles: []string{"role-bot"}}, nil
 		case "listener":
 			return &discordgo.Member{GuildID: guildID, User: &discordgo.User{ID: userID}, Roles: nil}, nil
 		default:
@@ -5068,7 +5094,7 @@ func TestReconcileTTSAccessDefersWhenCacheMissingWithoutRESTFallback(t *testing.
 	}
 
 	channelID := "tts-channel"
-	botRoleID := "role-bot"
+	botRoleID := "bot-holder"
 	chatRoleID := "role-chat"
 	b.getTTSChannelConfigFn = func(guildID string) (*models.TTSChannel, error) {
 		return &models.TTSChannel{GuildID: guildID, ChannelID: &channelID, ExternalBotUserID: &botRoleID, ChatRoleID: &chatRoleID, Enabled: true}, nil
@@ -5100,14 +5126,14 @@ func TestReconcileTTSAccessDefersWhenCacheMissingWithoutRESTFallback(t *testing.
 		t.Fatalf("reconcileGuildTTSAccess returned error: %v", err)
 	}
 
-	if len(fetchedMembers) != 0 {
-		t.Fatalf("expected cache-miss reconcile to avoid REST member lookups, got %v", fetchedMembers)
+	if len(fetchedMembers) != 1 || fetchedMembers["listener"] != 1 {
+		t.Fatalf("expected cache-miss reconcile to hydrate the sparse listener, got %v", fetchedMembers)
 	}
-	if len(addedRoles) != 0 {
-		t.Fatalf("expected cache-miss reconcile to defer grants until member roles are hydrated, got %v", addedRoles)
+	if len(addedRoles) != 1 || addedRoles["listener"] != chatRoleID {
+		t.Fatalf("expected cache-miss reconcile to grant the hydrated listener, got %v", addedRoles)
 	}
-	if len(trackedUpserts) != 0 {
-		t.Fatalf("expected cache-miss reconcile to avoid tracked-grant writes before hydration, got %v", trackedUpserts)
+	if len(trackedUpserts) != 1 || trackedUpserts["listener"] != chatRoleID {
+		t.Fatalf("expected cache-miss reconcile to track the hydrated listener grant, got %v", trackedUpserts)
 	}
 }
 
@@ -5228,8 +5254,8 @@ func TestReconcileTTSAccessDoesNotRemoveTrackedGrantsWhenMemberResolutionIsIncom
 	if err := b.reconcileGuildTTSAccess("guild-1"); err != nil {
 		t.Fatalf("reconcileGuildTTSAccess returned error: %v", err)
 	}
-	if restCalls != 0 {
-		t.Fatalf("expected incomplete member resolution to avoid REST fallback, got %d", restCalls)
+	if restCalls != 1 {
+		t.Fatalf("expected incomplete member resolution to try one guild-member fallback, got %d", restCalls)
 	}
 }
 
@@ -5268,7 +5294,7 @@ func TestReconcileTTSAccessGrantsRolelessBotChannelMemberWhenCachedMemberIsAutho
 	ttsState.assertUsersWithChatRole(t, chatRoleID, "roleless-listener")
 }
 
-func TestReconcileTTSAccessDoesNotTrustSparseVoiceStateMemberWithoutRESTFallback(t *testing.T) {
+func TestReconcileTTSAccessKeepsSparseVoiceStateMemberUnresolvedAfterUnknownMemberFallback(t *testing.T) {
 	b := newTestBot()
 	b.session = newTTSReconcileSession(t, "guild-1", nil,
 		[]*discordgo.VoiceState{{
@@ -5319,8 +5345,8 @@ func TestReconcileTTSAccessDoesNotTrustSparseVoiceStateMemberWithoutRESTFallback
 	if err := b.reconcileGuildTTSAccess("guild-1"); err != nil {
 		t.Fatalf("reconcileGuildTTSAccess returned error: %v", err)
 	}
-	if restCalls != 0 {
-		t.Fatalf("expected sparse voice-state reconcile to avoid REST fallback, got %d calls", restCalls)
+	if restCalls != 1 {
+		t.Fatalf("expected sparse voice-state reconcile to try one guild-member fallback lookup, got %d calls", restCalls)
 	}
 }
 
@@ -5336,8 +5362,12 @@ func TestReconcileTTSAccessKeepsUnresolvedBotChannelUsersOutOfCleanupDecisions(t
 			{GuildID: "guild-1", UserID: "tracked-user", ChannelID: "voice-1"},
 		},
 	)
+	restCalls := 0
 	b.getGuildMemberFn = func(guildID, userID string) (*discordgo.Member, error) {
-		t.Fatalf("bot-channel unresolved user should not trigger REST fallback: %s/%s", guildID, userID)
+		restCalls++
+		if guildID != "guild-1" || userID != "tracked-user" {
+			t.Fatalf("unexpected bot-channel fallback lookup: %s/%s", guildID, userID)
+		}
 		return nil, nil
 	}
 	b.getTTSChannelConfigFn = func(guildID string) (*models.TTSChannel, error) {
@@ -5365,6 +5395,9 @@ func TestReconcileTTSAccessKeepsUnresolvedBotChannelUsersOutOfCleanupDecisions(t
 
 	if err := b.reconcileGuildTTSAccess("guild-1"); err != nil {
 		t.Fatalf("reconcileGuildTTSAccess returned error: %v", err)
+	}
+	if restCalls != 1 {
+		t.Fatalf("expected bot-channel unresolved user to try one guild-member fallback, got %d", restCalls)
 	}
 }
 
@@ -5407,8 +5440,12 @@ func TestReconcileTTSAccessKeepsUnresolvedOffChannelUsersOutOfCleanupDecisions(t
 			{GuildID: "guild-1", UserID: "tracked-user", ChannelID: "voice-2"},
 		},
 	)
+	restCalls := 0
 	b.getGuildMemberFn = func(guildID, userID string) (*discordgo.Member, error) {
-		t.Fatalf("off-channel unresolved user should not trigger REST fallback: %s/%s", guildID, userID)
+		restCalls++
+		if guildID != "guild-1" || userID != "tracked-user" {
+			t.Fatalf("unexpected off-channel fallback lookup: %s/%s", guildID, userID)
+		}
 		return nil, nil
 	}
 	b.getTTSChannelConfigFn = func(guildID string) (*models.TTSChannel, error) {
@@ -5436,6 +5473,9 @@ func TestReconcileTTSAccessKeepsUnresolvedOffChannelUsersOutOfCleanupDecisions(t
 
 	if err := b.reconcileGuildTTSAccess("guild-1"); err != nil {
 		t.Fatalf("reconcileGuildTTSAccess returned error: %v", err)
+	}
+	if restCalls != 1 {
+		t.Fatalf("expected off-channel unresolved user to try one guild-member fallback, got %d", restCalls)
 	}
 }
 

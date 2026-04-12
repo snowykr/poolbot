@@ -85,7 +85,7 @@ func TestLoadAppliesDefaultsForOptionalValues(t *testing.T) {
 	if cfg.DatabaseName != "poolbot" || cfg.DatabaseSSLMode != "disable" {
 		t.Fatalf("unexpected database name/sslmode defaults: %+v", cfg)
 	}
-	if cfg.LogLevel != "info" || cfg.Timezone != "Asia/Seoul" {
+	if cfg.LogLevel != "info" || cfg.DiscordLogLevel != "info" || cfg.Timezone != "Asia/Seoul" {
 		t.Fatalf("unexpected log/timezone defaults: %+v", cfg)
 	}
 	if cfg.MeloTTSBaseURL != "http://localhost:8080" {
@@ -114,7 +114,7 @@ func TestLoadReadsEnvFileFromWorkingDirectory(t *testing.T) {
 	unsetEnvForLoad(t, "MELO_TTS_SYNTH_TIMEOUT")
 
 	envPath := filepath.Join(dir, ".env")
-	if err := os.WriteFile(envPath, []byte("DISCORD_TOKEN=from-env\nDATABASE_PASSWORD=from-file\nLOG_LEVEL=debug\nMELO_TTS_SYNTH_TIMEOUT=45s\n"), 0644); err != nil {
+	if err := os.WriteFile(envPath, []byte("DISCORD_TOKEN=from-env\nDATABASE_PASSWORD=from-file\nLOG_LEVEL=debug\nDISCORD_LOG_LEVEL=warning\nMELO_TTS_SYNTH_TIMEOUT=45s\n"), 0644); err != nil {
 		t.Fatalf("failed to write temp env file: %v", err)
 	}
 
@@ -122,7 +122,7 @@ func TestLoadReadsEnvFileFromWorkingDirectory(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Load returned error: %v", err)
 	}
-	if cfg.DiscordToken != "from-env" || cfg.DatabasePassword != "from-file" || cfg.LogLevel != "debug" {
+	if cfg.DiscordToken != "from-env" || cfg.DatabasePassword != "from-file" || cfg.LogLevel != "debug" || cfg.DiscordLogLevel != "warning" {
 		t.Fatalf("unexpected config loaded from env file: %+v", cfg)
 	}
 	if cfg.MeloTTSSynthTimeout != 45*time.Second {

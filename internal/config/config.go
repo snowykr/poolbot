@@ -21,6 +21,7 @@ type Config struct {
 	DatabaseName             string
 	DatabaseSSLMode          string
 	LogLevel                 string
+	DiscordLogLevel          string
 	Timezone                 string
 	MeloTTSBaseURL           string
 	MeloTTSReadyTimeout      time.Duration
@@ -113,6 +114,11 @@ func Load() (*Config, error) {
 		logLevel = "info"
 	}
 
+	discordLogLevel := os.Getenv("DISCORD_LOG_LEVEL")
+	if discordLogLevel == "" {
+		discordLogLevel = logLevel
+	}
+
 	timezone := os.Getenv("TZ")
 	if timezone == "" {
 		timezone = "Asia/Seoul"
@@ -162,6 +168,7 @@ func Load() (*Config, error) {
 		DatabaseName:             dbName,
 		DatabaseSSLMode:          dbSSLMode,
 		LogLevel:                 logLevel,
+		DiscordLogLevel:          discordLogLevel,
 		Timezone:                 timezone,
 		MeloTTSBaseURL:           meloTTSBaseURL,
 		MeloTTSReadyTimeout:      meloTTSReadyTimeout,

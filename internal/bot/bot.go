@@ -332,6 +332,7 @@ func New(cfg *config.Config, db *database.Database) (*Bot, error) {
 	if err != nil {
 		return nil, fmt.Errorf("failed to create Discord session: %w", err)
 	}
+	configureDiscordgoLogging(session, cfg)
 
 	session.Identify.Intents = discordgo.IntentsGuilds | discordgo.IntentsGuildMessages | discordgo.IntentsGuildVoiceStates | discordgo.IntentsMessageContent
 
@@ -402,6 +403,79 @@ func annotateDiscordSessionOpenError(err error) error {
 	}
 
 	return err
+}
+
+func configureDiscordgoLogging(session *discordgo.Session, cfg *config.Config) {
+	if session == nil {
+		return
+	}
+	level := discordgoLogLevel("info")
+	if cfg != nil {
+		level = discordgoLogLevel(cfg.DiscordLogLevel)
+	}
+	session.LogLevel = level
+	discordgo.Logger = func(msgL, caller int, format string, a ...interface{}) {
+		message := strings.TrimSpace(fmt.Sprintf(format, a...))
+		if message == "" || shouldSuppressDiscordgoLog(msgL, message) {
+			return
+		}
+		prefix := fmt.Sprintf("discordgo[%s]", discordgoLogLevelName(msgL))
+		switch msgL {
+		case discordgo.LogError:
+			logger.Error("%s %s", prefix, message)
+		case discordgo.LogWarning:
+			logger.Warn("%s %s", prefix, message)
+		case discordgo.LogInformational:
+			logger.Info("%s %s", prefix, message)
+		case discordgo.LogDebug:
+			logger.Debug("%s %s", prefix, message)
+		default:
+			logger.Info("%s %s", prefix, message)
+		}
+	}
+}
+
+func shouldSuppressDiscordgoLog(level int, message string) bool {
+	if level != discordgo.LogInformational {
+		return false
+	}
+	trimmed := strings.TrimSpace(message)
+	switch trimmed {
+	case "called", "done", "exiting":
+		return true
+	default:
+		return false
+	}
+}
+
+func discordgoLogLevel(value string) int {
+	switch strings.ToLower(strings.TrimSpace(value)) {
+	case "debug", "trace":
+		return discordgo.LogDebug
+	case "info", "":
+		return discordgo.LogInformational
+	case "warn", "warning":
+		return discordgo.LogWarning
+	case "error", "fatal", "panic":
+		return discordgo.LogError
+	default:
+		return discordgo.LogInformational
+	}
+}
+
+func discordgoLogLevelName(level int) string {
+	switch level {
+	case discordgo.LogError:
+		return "error"
+	case discordgo.LogWarning:
+		return "warn"
+	case discordgo.LogInformational:
+		return "info"
+	case discordgo.LogDebug:
+		return "debug"
+	default:
+		return fmt.Sprintf("level-%d", level)
+	}
 }
 
 // Stop gracefully shuts down the bot by canceling all cleanup tasks and closing the Discord session.
@@ -2179,11 +2253,37 @@ func (b *Bot) cachedGuildMember(guildID string, voiceState *discordgo.VoiceState
 	if session == nil {
 		return nil, false, fmt.Errorf("discord session is unavailable for guild %s TTS reconciliation", guildID)
 	}
+	if b.canHydrateSparseGuildMember(session) {
+		member, err := b.getGuildMemberFromSession(session, guildID, userID)
+		if err != nil {
+			if isDiscordRESTErrorCode(err, discordgo.ErrCodeUnknownMember) {
+				if fallbackMember != nil {
+					return fallbackMember, true, nil
+				}
+				return nil, true, nil
+			}
+			return nil, false, fmt.Errorf("hydrate sparse guild member %s in guild %s: %w", userID, guildID, err)
+		}
+		if member != nil {
+			return member, false, nil
+		}
+	}
 	if fallbackMember != nil {
 		return fallbackMember, true, nil
 	}
 
 	return nil, true, nil
+}
+
+func (b *Bot) canHydrateSparseGuildMember(session *discordgo.Session) bool {
+	if b.getGuildMemberFn != nil {
+		return true
+	}
+	if session == nil {
+		return false
+	}
+
+	return session.Client != nil && session.Ratelimiter != nil
 }
 
 func cloneVoiceStateMember(member *discordgo.Member, guildID string) *discordgo.Member {
