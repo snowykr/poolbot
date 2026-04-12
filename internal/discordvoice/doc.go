@@ -1,16 +1,15 @@
 // Package discordvoice isolates PoolBot's Discord voice transport strategy.
 //
-// The repo keeps github.com/bwmarrin/discordgo v0.29.0 for the general Discord
-// REST and gateway APIs, but voice transport is intentionally fenced behind this
-// package and internal/bot/voice_adapter.go. The local seam exists because the
-// upstream v0.29.0 voice implementation still uses the legacy default voice
-// gateway/encryption flow (`voice.go` negotiates `xsalsa20_poly1305` without the
-// newer Discord voice gateway versioning), while the patch basis we need for the
-// Melo playback path is the modernized voice overhaul discussed in
-// https://github.com/bwmarrin/discordgo/pull/1593.
+// The repo keeps the general Discord integration behind github.com/bwmarrin/discordgo
+// imports, but the current go.mod temporarily replaces that module with a
+// pinned remote fork revision (currently github.com/snowykr/discordgo-fork)
+// to pick up DAVE/E2EE voice support for
+// Discord voice channels that now reject the legacy transport with close code
+// 4017 (`E2EE/DAVE protocol required`).
 //
-// Keeping the voice strategy repo-local avoids a floating fork dependency,
-// keeps Docker/CI builds credential-free, and confines future voice transport
-// patching to one internal boundary instead of leaking fork details through the
-// rest of the bot runtime.
+// Voice transport is still intentionally fenced behind this package and
+// internal/bot/voice_adapter.go so the fork dependency remains a tactical swap.
+// That keeps future rollback or upstream migration localized to one internal
+// boundary instead of leaking voice-library details through the rest of the bot
+// runtime.
 package discordvoice
