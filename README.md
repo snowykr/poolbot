@@ -17,6 +17,13 @@ PoolBot은 디스코드 채널에서 오래된 메시지를 자동으로 정리�
 - **선택된 TTS 봇 설정**: PoolBot 자신 또는 다른 봇 계정을 활성 TTS 봇으로 선택 가능
 - **실제 Melo 재생 경로**: PoolBot self 모드에서는 `poolbot_melotts` 사이드카와 `ffmpeg/libopus`를 통해 Discord 음성 채널에 바로 재생
 
+## 임시 의존성 공지
+
+- 이 저장소는 현재 Discord 음성 채널의 DAVE/E2EE 요구사항 때문에 공식 `github.com/bwmarrin/discordgo v0.29.0` 대신, `go.mod`의 `replace` 지시어로 **`github.com/snowykr/discordgo-fork`** 의 고정 커밋 버전을 임시 사용합니다.
+- 코드의 import 경로는 계속 `github.com/bwmarrin/discordgo` 를 유지하고, 모듈 해석만 포크로 우회합니다.
+- 목적은 PoolBot self TTS 음성 연결의 `4017: E2EE/DAVE protocol required` 문제를 임시로 우회하는 것입니다.
+- upstream `discordgo` 가 안정적인 DAVE 지원을 공식 릴리스하면, 이 `replace` 지시어는 제거하는 것이 목표입니다.
+
 ## 설치 및 실행 방법
 
 ### 사전 요구사항
@@ -24,6 +31,8 @@ PoolBot은 디스코드 채널에서 오래된 메시지를 자동으로 정리�
 - Go 1.25.3+
 - Docker & Docker Compose (권장)
 - PostgreSQL 16+ (로컬 실행 시)
+- Go 모듈을 다운로드할 수 있는 네트워크 접근 (임시 `discordgo` 포크 포함)
+- 선택 사항: `DISCORD_LOG_LEVEL` 환경변수로 forked `discordgo` 의 voice/DAVE/UDP 로그 상세도를 제어할 수 있습니다. 기본값은 Compose 기준 `info` 입니다. 상세 sender/UDP debug 로그가 필요하면 `DISCORD_LOG_LEVEL=debug` 와 `LOG_LEVEL=debug` 를 함께 사용하세요.
 
 ### 1. 저장소 클론
 
@@ -156,6 +165,7 @@ MELO_TTS_BASE_URL=http://localhost:8080
 
 # 의존성 설치 및 빌드
 go mod download
+go mod tidy
 make build
 
 # 로컬 Melo sidecar 대신 Compose sidecar만 사용할 경우
@@ -198,6 +208,7 @@ make docker-logs  # 컨테이너 로그 확인
 Task 9 기준의 저장소 검증은 아래 순서를 그대로 사용합니다.
 
 ```bash
+go mod tidy
 make build
 make test
 make race
@@ -404,6 +415,7 @@ PoolBot 자신을 선택하면 Melo TTS와 PoolBot 음성 참여가 활성화됩
 
 - `/풀봇 tts 봇`에서 **PoolBot 자신**을 선택하면 Melo 재생 모드가 활성화됩니다. 이 모드에서만 PoolBot이 음성 채널에 참가하고, `poolbot_melotts` 사이드카에 합성 요청을 보내고, `ffmpeg`로 Opus 인코딩 후 Discord에 재생합니다.
 - `/풀봇 tts 봇`에서 **다른 봇 계정**을 선택하면 PoolBot의 Melo 재생과 음성 채널 참여는 비활성화됩니다. 접근 제어 설정은 유지되지만 PoolBot은 더 이상 TTS 오디오를 재생하지 않습니다.
+- 현재 self TTS 음성 연결은 `go.mod` 의 임시 `discordgo` 포크 교체에 의존합니다. DAVE 지원이 upstream 공식 릴리스로 대체되기 전까지는 이 포크가 운영 전제입니다.
 - TTS 메시지는 길드 텍스트 채널 중 `/풀봇 tts 채널`로 지정된 채널에서만 받아들입니다.
 - 재생 대상은 **일반 음성 채널(Guild Voice)** 에 현재 접속 중인 작성자만 허용합니다. DM, thread/forum post, Stage 채널 작성자, 첨부파일만 있는 메시지는 읽지 않습니다.
 - 재생 큐는 길드별 메모리 큐이며, 프로세스 재시작 후 이전 대기 음성은 다시 재생하지 않습니다.
@@ -416,7 +428,7 @@ PoolBot 자신을 선택하면 Melo TTS와 PoolBot 음성 참여가 활성화됩
 ## 기술 스택
 
 - **언어**: Go 1.25.3+ (Pure Go, CGO 불필요)
-- **Discord 라이브러리**: discordgo v0.29.0
+- **Discord 라이브러리**: `github.com/bwmarrin/discordgo v0.29.0` + 임시 `replace` → `github.com/snowykr/discordgo-fork`
 - **데이터베이스**: PostgreSQL 16 (pgx/v5 드라이버)
 - **로깅**: logrus v1.9.3 + lumberjack (자동 로그 로테이션)
 - **환경변수**: godotenv v1.5.1
