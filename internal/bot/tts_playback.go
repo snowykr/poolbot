@@ -14,6 +14,9 @@ import (
 )
 
 const ttsPlaybackFrameDuration = 20 * time.Millisecond
+const ttsPlaybackFirstSendTimeout = 5 * time.Second
+
+var ttsPlaybackFrameWait = waitForTTSPlaybackFrame
 
 var (
 	errTTSPlaybackSidecarNotReady        = stdErrors.New("tts playback sidecar not ready")
@@ -122,13 +125,21 @@ func (b *Bot) runTTSPlaybackJob(ctx context.Context, control *ttsSessionPlayback
 		logTTSEvent(ttsLogLevelWarn, ttsLogEventPlayback, ttsLogOutcomeDrop, ttsPlaybackFailureReason(err), ttsPlaybackLogFields(job, map[string]string{"error": err.Error()}))
 		return err
 	}
-	if err := conn.Speaking(true); err != nil {
-		logTTSEvent(ttsLogLevelWarn, ttsLogEventPlayback, ttsLogOutcomeFailure, ttsLogReasonSpeakFailure, ttsPlaybackLogFields(job, map[string]string{"error": err.Error()}))
-		return fmt.Errorf("%w: %w", errTTSPlaybackSpeakFailed, err)
+	handlesOwnSpeaking := false
+	if managedConn, ok := conn.(internalSpeakingVoiceConnection); ok && managedConn.HandlesOwnSpeaking() {
+		handlesOwnSpeaking = true
+	}
+	if !handlesOwnSpeaking {
+		if err := conn.Speaking(true); err != nil {
+			logTTSEvent(ttsLogLevelWarn, ttsLogEventPlayback, ttsLogOutcomeFailure, ttsLogReasonSpeakFailure, ttsPlaybackLogFields(job, map[string]string{"error": err.Error()}))
+			return fmt.Errorf("%w: %w", errTTSPlaybackSpeakFailed, err)
+		}
 	}
 	control.SetPlaying()
 	defer func() {
-		_ = conn.Speaking(false)
+		if !handlesOwnSpeaking {
+			_ = conn.Speaking(false)
+		}
 		control.SetConnected(conn)
 	}()
 
@@ -138,16 +149,33 @@ func (b *Bot) runTTSPlaybackJob(ctx context.Context, control *ttsSessionPlayback
 			continue
 		}
 		if sentPackets > 0 {
-			if err := waitForTTSPlaybackFrame(ctx, ttsPlaybackFrameDuration); err != nil {
+			if err := ttsPlaybackFrameWait(ctx, ttsPlaybackFrameDuration); err != nil {
 				logTTSEvent(ttsLogLevelWarn, ttsLogEventPlayback, ttsLogOutcomeFailure, ttsPlaybackFailureReason(err), ttsPlaybackLogFields(job, map[string]string{"error": err.Error()}))
 				return err
 			}
 		}
-		if err := conn.SendOpusFrame(ctx, packet); err != nil {
+		sendCtx := ctx
+		var cancel context.CancelFunc
+		if sentPackets == 0 {
+			sendCtx, cancel = context.WithTimeout(ctx, ttsPlaybackFirstSendTimeout)
+		}
+		if err := conn.SendOpusFrame(sendCtx, packet); err != nil {
+			if cancel != nil {
+				cancel()
+			}
 			logTTSEvent(ttsLogLevelWarn, ttsLogEventPlayback, ttsLogOutcomeFailure, ttsLogReasonSendFailure, ttsPlaybackLogFields(job, map[string]string{"error": err.Error(), "packet_index": fmt.Sprintf("%d", index)}))
 			return fmt.Errorf("send opus packet %d: %w", index, err)
 		}
+		if cancel != nil {
+			cancel()
+		}
 		sentPackets++
+	}
+	if sentPackets > 0 {
+		if err := ttsPlaybackFrameWait(ctx, ttsPlaybackFrameDuration); err != nil {
+			logTTSEvent(ttsLogLevelWarn, ttsLogEventPlayback, ttsLogOutcomeFailure, ttsPlaybackFailureReason(err), ttsPlaybackLogFields(job, map[string]string{"error": err.Error()}))
+			return err
+		}
 	}
 	logTTSEvent(ttsLogLevelInfo, ttsLogEventPlayback, ttsLogOutcomeSuccess, ttsLogReasonPlaybackCompletion, ttsPlaybackLogFields(job, map[string]string{"packets_sent": fmt.Sprintf("%d", sentPackets)}))
 

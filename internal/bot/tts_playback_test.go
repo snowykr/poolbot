@@ -4,21 +4,17 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
-	"encoding/json"
 	stdErrors "errors"
-	"io"
 	"math"
-	"net"
 	"os/exec"
+	"reflect"
 	"slices"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/bwmarrin/discordgo"
-	"github.com/gorilla/websocket"
 	"poolbot/internal/config"
-	"poolbot/internal/discordvoice"
 	"poolbot/internal/models"
 	"poolbot/internal/tts"
 )
@@ -58,61 +54,22 @@ func runDiscordVoiceTransportProof(t *testing.T) {
 	if len(packets) < 2 {
 		t.Fatalf("expected multiple opus packets from canned WAV, got %d", len(packets))
 	}
-
-	ws := newPlaybackProofVoiceWebsocket()
-	ws.enqueueVoiceEvent(t, playbackProofGatewayOpHello, playbackProofGatewayHelloData{HeartbeatInterval: 60000})
-	ws.onWriteJSON = func(payload []byte) {
-		event := decodePlaybackProofGatewayWrite(t, payload)
-		switch event.Op {
-		case playbackProofGatewayOpIdentify:
-			ws.enqueueVoiceEvent(t, playbackProofGatewayOpReady, playbackProofGatewayReadyData{
-				SSRC: 42,
-				IP:   "127.0.0.1",
-				Port: 5000,
-				Modes: []string{
-					"aead_xchacha20_poly1305_rtpsize",
-					"aead_aes256_gcm_rtpsize",
-				},
-			})
-		case playbackProofGatewayOpSelectProtocol:
-			var op playbackProofGatewaySelectProtocolOp
-			if err := json.Unmarshal(payload, &op); err != nil {
-				t.Fatalf("unmarshal select protocol payload: %v", err)
-			}
-			ws.enqueueVoiceEvent(t, playbackProofGatewayOpSessionDescription, playbackProofGatewaySessionDescriptionData{
-				Mode:      op.Data.Data.Mode,
-				SecretKey: bytes.Repeat([]byte{1}, 32),
-			})
-		}
-	}
-
-	udp := &playbackProofUDPConn{discoveryResponse: buildPlaybackProofUDPDiscoveryResponse(t, "203.0.113.7", 65000)}
-	oldDialVoiceGateway := discordvoice.TestingDialVoiceGateway()
-	oldOpenVoiceUDP := discordvoice.TestingOpenVoiceUDPConnection()
-	t.Cleanup(func() {
-		discordvoice.SetTestingDialVoiceGateway(oldDialVoiceGateway)
-		discordvoice.SetTestingOpenVoiceUDPConnection(oldOpenVoiceUDP)
-	})
-	discordvoice.SetTestingDialVoiceGateway(func(ctx context.Context, gatewayURL string, dialer *websocket.Dialer) (discordvoice.TestingVoiceWebsocketConn, error) {
-		return ws, nil
-	})
-	discordvoice.SetTestingOpenVoiceUDPConnection(func(host string, port int) (discordvoice.TestingVoiceUDPConn, error) {
-		if host != "127.0.0.1" || port != 5000 {
-			t.Fatalf("unexpected UDP target %s:%d", host, port)
-		}
-		return udp, nil
-	})
+	opusSend := make(chan []byte, len(packets))
+	voice := &discordgo.VoiceConnection{GuildID: "guild-1", OpusSend: opusSend}
+	setPlaybackProofVoiceDeadChannel(t, voice, make(chan struct{}))
 
 	session := &playbackProofJoinSession{}
-	session.joinManualFunc = func(guildID, channelID string, mute, deaf bool) error {
-		session.emitVoiceState(&discordgo.VoiceStateUpdate{VoiceState: &discordgo.VoiceState{
-			GuildID:   guildID,
-			UserID:    "poolbot",
-			ChannelID: channelID,
-			SessionID: "session-1",
-		}})
-		session.emitVoiceServer(&discordgo.VoiceServerUpdate{GuildID: guildID, Endpoint: "us-west456.discord.media:80", Token: "voice-token"})
-		return nil
+	session.joinVoiceFunc = func(ctx context.Context, guildID, channelID string, mute, deaf bool) (*discordgo.VoiceConnection, error) {
+		if ctx == nil {
+			t.Fatal("expected non-nil voice join context")
+		}
+		if guildID != "guild-1" || channelID != "voice-1" {
+			t.Fatalf("unexpected voice join args: %s/%s", guildID, channelID)
+		}
+		if mute || deaf {
+			t.Fatalf("unexpected mute/deaf flags: %t/%t", mute, deaf)
+		}
+		return voice, nil
 	}
 
 	adapter := &discordVoiceAdapter{session: session}
@@ -122,7 +79,7 @@ func runDiscordVoiceTransportProof(t *testing.T) {
 	}
 	joinCalls := session.snapshotJoinCalls()
 	if len(joinCalls) == 0 {
-		t.Fatal("expected at least one manual voice join call")
+		t.Fatal("expected at least one fork-backed voice join call")
 	}
 
 	sendCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
@@ -133,29 +90,22 @@ func runDiscordVoiceTransportProof(t *testing.T) {
 		}
 	}
 
-	udpWrites := udp.snapshotWrites()
-	if len(udpWrites) < 2 {
-		t.Fatalf("expected discovery + audio UDP writes, got %d", len(udpWrites))
-	}
-	var audioWrites [][]byte
-	for _, packet := range udpWrites[1:] {
-		if len(packet) > 12 && packet[1] == 0x78 {
-			audioWrites = append(audioWrites, packet)
+	forwarded := make([][]byte, 0, len(packets))
+	for range packets {
+		select {
+		case packet := <-opusSend:
+			forwarded = append(forwarded, packet)
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for opus packet on fork voice connection")
 		}
 	}
-	if len(audioWrites) != len(packets) {
-		t.Fatalf("expected %d RTP audio packets, got %d", len(packets), len(audioWrites))
+	if len(forwarded) != len(packets) {
+		t.Fatalf("expected %d forwarded opus packets, got %d", len(packets), len(forwarded))
 	}
-	for i, packet := range audioWrites {
-		if len(packet) <= 12 {
-			t.Fatalf("audio packet %d too short: %d", i, len(packet))
+	for i := range packets {
+		if !bytes.Equal(forwarded[i], packets[i]) {
+			t.Fatalf("forwarded packet %d = %x, want %x", i, forwarded[i], packets[i])
 		}
-		if got, want := packet[1], byte(0x78); got != want {
-			t.Fatalf("audio packet %d payload type = %#x, want %#x", i, got, want)
-		}
-	}
-	if err := conn.Disconnect(); err != nil {
-		t.Fatalf("Disconnect returned error: %v", err)
 	}
 }
 
@@ -189,6 +139,15 @@ func TestTTSPlaybackManagerOpusPacketization(t *testing.T) {
 
 func TestRunTTSPlaybackJobStreamsOpusPacketsThroughVoiceConnection(t *testing.T) {
 	b, synth, adapter, conn, currentConfig := newPlaybackTestBot(t)
+	oldFrameWait := ttsPlaybackFrameWait
+	waitCalls := 0
+	ttsPlaybackFrameWait = func(ctx context.Context, delay time.Duration) error {
+		waitCalls++
+		return nil
+	}
+	t.Cleanup(func() {
+		ttsPlaybackFrameWait = oldFrameWait
+	})
 	b.encodeTTSAudioFn = func(ctx context.Context, wav []byte) ([]byte, error) {
 		return append(buildTestOggPage(1, 0, 0, []byte{3}, []byte{0x01, 0x02, 0x03}), buildTestOggPage(1, 1, 0, []byte{2}, []byte{0x04, 0x05})...), nil
 	}
@@ -211,6 +170,9 @@ func TestRunTTSPlaybackJobStreamsOpusPacketsThroughVoiceConnection(t *testing.T)
 	}
 	if len(conn.frames) != 2 {
 		t.Fatalf("expected two opus packets, got %d", len(conn.frames))
+	}
+	if waitCalls != 2 {
+		t.Fatalf("expected frame wait before second packet and once after final packet, got %d", waitCalls)
 	}
 	if len(conn.speakingStates) != 2 || !conn.speakingStates[0] || conn.speakingStates[1] {
 		t.Fatalf("expected speaking true/false toggle, got %v", conn.speakingStates)
@@ -251,11 +213,15 @@ func TestRunTTSPlaybackJobSkipsOggOpusHeaderPacketsBeforeSending(t *testing.T) {
 		return []byte("ignored"), nil
 	}
 	b.parseTTSOpusPacketsFn = func(ogg []byte) ([][]byte, error) {
+		headPacket := []byte("OpusHead")
+		tagPacket := []byte("OpusTags")
+		audioPacket1 := []byte{0x01, 0x02, 0x03}
+		audioPacket2 := []byte{0x04, 0x05}
 		return [][]byte{
-			[]byte("OpusHead"),
-			[]byte("OpusTags"),
-			[]byte{0x01, 0x02, 0x03},
-			[]byte{0x04, 0x05},
+			headPacket,
+			tagPacket,
+			audioPacket1,
+			audioPacket2,
 		}, nil
 	}
 
@@ -327,6 +293,32 @@ func TestRunTTSPlaybackJobClearsSessionAndDisconnectsOnFFmpegFailure(t *testing.
 	}
 	if conn.disconnectCalls != 1 {
 		t.Fatalf("expected disconnect on terminal ffmpeg failure, got %d", conn.disconnectCalls)
+	}
+}
+
+func TestRunTTSPlaybackJobClearsSessionWhenFirstPacketSendTimesOut(t *testing.T) {
+	conn := &playbackInternalSpeakingConnection{playbackVoiceConnection: playbackVoiceConnection{guildID: "guild-1", channelID: "voice-1"}}
+	conn.sendFrameFn = func(ctx context.Context, frame []byte) error {
+		<-ctx.Done()
+		return ctx.Err()
+	}
+	b, _, _, currentConfig := newPlaybackTestBotWithConnection(t, conn)
+	manager := b.getTTSSessionManager()
+	t.Cleanup(manager.Shutdown)
+
+	if err := manager.Enqueue(&ttsIngressJob{GuildID: "guild-1", MessageID: "job-send-timeout", AuthorID: "author-1", TargetVoiceChannelID: "voice-1", VoiceKey: "kr-default", ConfigGeneration: currentConfig.ConfigGeneration, NormalizedText: "안녕하세요"}); err != nil {
+		t.Fatalf("enqueue returned error: %v", err)
+	}
+	awaitPlaybackSessionClear(t, manager, "guild-1")
+
+	if conn.disconnectCalls != 1 {
+		t.Fatalf("expected disconnect on terminal send timeout, got %d", conn.disconnectCalls)
+	}
+	if len(conn.frames) != 0 {
+		t.Fatalf("expected timed out first send to avoid enqueuing frames, got %d", len(conn.frames))
+	}
+	if len(conn.speakingStates) != 0 {
+		t.Fatalf("expected no explicit speaking toggles for internal-speaking connection, got %v", conn.speakingStates)
 	}
 }
 
@@ -621,6 +613,13 @@ func TestRunTTSPlaybackJobDropsWhenTargetVoiceChannelIsStageChannel(t *testing.T
 
 func newPlaybackTestBot(t *testing.T) (*Bot, *stubTTSSynthClient, *stubVoiceAdapter, *playbackVoiceConnection, *models.TTSChannel) {
 	t.Helper()
+	conn := &playbackVoiceConnection{guildID: "guild-1", channelID: "voice-1"}
+	b, synth, adapter, currentConfig := newPlaybackTestBotWithConnection(t, conn)
+	return b, synth, adapter, conn, currentConfig
+}
+
+func newPlaybackTestBotWithConnection(t *testing.T, conn voiceConnection) (*Bot, *stubTTSSynthClient, *stubVoiceAdapter, *models.TTSChannel) {
+	t.Helper()
 	b := newTestBot()
 	b.config = &config.Config{
 		MeloTTSBaseURL:         "http://melotts.local",
@@ -649,11 +648,10 @@ func newPlaybackTestBot(t *testing.T) (*Bot, *stubTTSSynthClient, *stubVoiceAdap
 
 	synth := &stubTTSSynthClient{audio: []byte("RIFF....WAVE")}
 	b.newTTSSynthClientFn = func() ttsSynthClient { return synth }
-	conn := &playbackVoiceConnection{guildID: "guild-1", channelID: "voice-1"}
 	adapter := &stubVoiceAdapter{conn: conn}
 	b.newTTSVoiceAdapterFn = func(session *discordgo.Session) voiceAdapter { return adapter }
 
-	return b, synth, adapter, conn, config
+	return b, synth, adapter, config
 }
 
 func awaitPlaybackState(t *testing.T, manager *ttsSessionManager, guildID string, expected ttsSessionState) {
@@ -706,7 +704,7 @@ func (c *stubTTSSynthClient) Synthesize(context.Context, tts.SynthesizeRequest) 
 
 type stubVoiceAdapter struct {
 	joinCalls int
-	conn      *playbackVoiceConnection
+	conn      voiceConnection
 	err       error
 }
 
@@ -724,6 +722,7 @@ type playbackVoiceConnection struct {
 	speakingStates  []bool
 	frames          [][]byte
 	disconnectCalls int
+	sendFrameFn     func(context.Context, []byte) error
 }
 
 func (c *playbackVoiceConnection) GuildID() string   { return c.guildID }
@@ -732,13 +731,24 @@ func (c *playbackVoiceConnection) Speaking(state bool) error {
 	c.speakingStates = append(c.speakingStates, state)
 	return nil
 }
-func (c *playbackVoiceConnection) SendOpusFrame(_ context.Context, frame []byte) error {
+func (c *playbackVoiceConnection) SendOpusFrame(ctx context.Context, frame []byte) error {
+	if c.sendFrameFn != nil {
+		return c.sendFrameFn(ctx, frame)
+	}
 	c.frames = append(c.frames, append([]byte(nil), frame...))
 	return nil
 }
 func (c *playbackVoiceConnection) Disconnect() error {
 	c.disconnectCalls++
 	return nil
+}
+
+type playbackInternalSpeakingConnection struct {
+	playbackVoiceConnection
+}
+
+func (c *playbackInternalSpeakingConnection) HandlesOwnSpeaking() bool {
+	return true
 }
 
 func playbackProofCommandContext(t *testing.T) func(context.Context, string, ...string) *exec.Cmd {
@@ -761,56 +771,10 @@ func playbackProofCommandContext(t *testing.T) func(context.Context, string, ...
 	}
 }
 
-const (
-	playbackProofGatewayOpIdentify           = 0
-	playbackProofGatewayOpSelectProtocol     = 1
-	playbackProofGatewayOpReady              = 2
-	playbackProofGatewayOpHeartbeat          = 3
-	playbackProofGatewayOpSessionDescription = 4
-	playbackProofGatewayOpSpeaking           = 5
-	playbackProofGatewayOpHello              = 8
-)
-
-type playbackProofGatewayEnvelope struct {
-	Op   int             `json:"op"`
-	Data json.RawMessage `json:"d"`
-}
-
-type playbackProofGatewayHelloData struct {
-	HeartbeatInterval time.Duration `json:"heartbeat_interval"`
-}
-
-type playbackProofGatewayReadyData struct {
-	SSRC  uint32   `json:"ssrc"`
-	IP    string   `json:"ip"`
-	Port  int      `json:"port"`
-	Modes []string `json:"modes"`
-}
-
-type playbackProofGatewaySessionDescriptionData struct {
-	Mode      string `json:"mode"`
-	SecretKey []byte `json:"secret_key"`
-}
-
-type playbackProofGatewaySelectProtocolOp struct {
-	Op   int `json:"op"`
-	Data struct {
-		Protocol string `json:"protocol"`
-		Data     struct {
-			Address string `json:"address"`
-			Port    uint16 `json:"port"`
-			Mode    string `json:"mode"`
-		} `json:"data"`
-	} `json:"d"`
-}
-
 type playbackProofJoinSession struct {
-	mu               sync.Mutex
-	joinCalls        []playbackProofJoinCall
-	joinManualFunc   func(guildID, channelID string, mute, deaf bool) error
-	voiceStateHooks  map[int]func(*discordgo.Session, *discordgo.VoiceStateUpdate)
-	voiceServerHooks map[int]func(*discordgo.Session, *discordgo.VoiceServerUpdate)
-	nextHookID       int
+	mu            sync.Mutex
+	joinCalls     []playbackProofJoinCall
+	joinVoiceFunc func(ctx context.Context, guildID, channelID string, mute, deaf bool) (*discordgo.VoiceConnection, error)
 }
 
 type playbackProofJoinCall struct {
@@ -820,54 +784,15 @@ type playbackProofJoinCall struct {
 	deaf      bool
 }
 
-func (s *playbackProofJoinSession) AddHandler(handler interface{}) func() {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	id := s.nextHookID
-	s.nextHookID++
-	if s.voiceStateHooks == nil {
-		s.voiceStateHooks = make(map[int]func(*discordgo.Session, *discordgo.VoiceStateUpdate))
-	}
-	if s.voiceServerHooks == nil {
-		s.voiceServerHooks = make(map[int]func(*discordgo.Session, *discordgo.VoiceServerUpdate))
-	}
-	switch h := handler.(type) {
-	case func(*discordgo.Session, *discordgo.VoiceStateUpdate):
-		s.voiceStateHooks[id] = h
-	case func(*discordgo.Session, *discordgo.VoiceServerUpdate):
-		s.voiceServerHooks[id] = h
-	default:
-		return func() {}
-	}
-	return func() {
-		s.mu.Lock()
-		defer s.mu.Unlock()
-		delete(s.voiceStateHooks, id)
-		delete(s.voiceServerHooks, id)
-	}
-}
-
-func (s *playbackProofJoinSession) ChannelVoiceJoinManual(guildID, channelID string, mute, deaf bool) error {
+func (s *playbackProofJoinSession) ChannelVoiceJoin(ctx context.Context, guildID, channelID string, mute, deaf bool) (*discordgo.VoiceConnection, error) {
 	s.mu.Lock()
 	s.joinCalls = append(s.joinCalls, playbackProofJoinCall{guildID: guildID, channelID: channelID, mute: mute, deaf: deaf})
-	joinManualFunc := s.joinManualFunc
+	joinVoiceFunc := s.joinVoiceFunc
 	s.mu.Unlock()
-	if joinManualFunc != nil {
-		return joinManualFunc(guildID, channelID, mute, deaf)
+	if joinVoiceFunc != nil {
+		return joinVoiceFunc(ctx, guildID, channelID, mute, deaf)
 	}
-	return nil
-}
-
-func (s *playbackProofJoinSession) emitVoiceState(update *discordgo.VoiceStateUpdate) {
-	for _, hook := range s.snapshotVoiceStateHooks() {
-		hook(nil, update)
-	}
-}
-
-func (s *playbackProofJoinSession) emitVoiceServer(update *discordgo.VoiceServerUpdate) {
-	for _, hook := range s.snapshotVoiceServerHooks() {
-		hook(nil, update)
-	}
+	return nil, nil
 }
 
 func (s *playbackProofJoinSession) snapshotJoinCalls() []playbackProofJoinCall {
@@ -876,149 +801,13 @@ func (s *playbackProofJoinSession) snapshotJoinCalls() []playbackProofJoinCall {
 	return append([]playbackProofJoinCall(nil), s.joinCalls...)
 }
 
-func (s *playbackProofJoinSession) snapshotVoiceStateHooks() []func(*discordgo.Session, *discordgo.VoiceStateUpdate) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	values := make([]func(*discordgo.Session, *discordgo.VoiceStateUpdate), 0, len(s.voiceStateHooks))
-	for _, hook := range s.voiceStateHooks {
-		values = append(values, hook)
-	}
-	return values
-}
-
-func (s *playbackProofJoinSession) snapshotVoiceServerHooks() []func(*discordgo.Session, *discordgo.VoiceServerUpdate) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	values := make([]func(*discordgo.Session, *discordgo.VoiceServerUpdate), 0, len(s.voiceServerHooks))
-	for _, hook := range s.voiceServerHooks {
-		values = append(values, hook)
-	}
-	return values
-}
-
-type playbackProofVoiceWebsocket struct {
-	mu          sync.Mutex
-	incoming    chan playbackProofVoiceMessage
-	writeJSONs  [][]byte
-	writeFrames [][]byte
-	onWriteJSON func(payload []byte)
-	closed      bool
-	closeCalls  int
-}
-
-type playbackProofVoiceMessage struct {
-	messageType int
-	payload     []byte
-}
-
-func newPlaybackProofVoiceWebsocket() *playbackProofVoiceWebsocket {
-	return &playbackProofVoiceWebsocket{incoming: make(chan playbackProofVoiceMessage, 16)}
-}
-
-func (w *playbackProofVoiceWebsocket) enqueueVoiceEvent(t *testing.T, op int, data any) {
+func setPlaybackProofVoiceDeadChannel(t *testing.T, voice *discordgo.VoiceConnection, dead <-chan struct{}) {
 	t.Helper()
-	payload, err := json.Marshal(struct {
-		Op   int `json:"op"`
-		Data any `json:"d"`
-	}{Op: op, Data: data})
-	if err != nil {
-		t.Fatalf("marshal voice event: %v", err)
+	field := reflect.ValueOf(voice).Elem().FieldByName("Dead")
+	if !field.IsValid() || !field.CanSet() || field.Kind() != reflect.Chan {
+		t.Fatal("voice connection Dead field is not settable in playback proof")
 	}
-	w.incoming <- playbackProofVoiceMessage{messageType: websocket.TextMessage, payload: payload}
-}
-
-func (w *playbackProofVoiceWebsocket) ReadMessage() (int, []byte, error) {
-	msg, ok := <-w.incoming
-	if !ok {
-		return 0, nil, io.EOF
-	}
-	return msg.messageType, append([]byte(nil), msg.payload...), nil
-}
-
-func (w *playbackProofVoiceWebsocket) WriteJSON(v any) error {
-	payload, err := json.Marshal(v)
-	if err != nil {
-		return err
-	}
-	w.mu.Lock()
-	w.writeJSONs = append(w.writeJSONs, payload)
-	cb := w.onWriteJSON
-	w.mu.Unlock()
-	if cb != nil {
-		cb(payload)
-	}
-	return nil
-}
-
-func (w *playbackProofVoiceWebsocket) WriteMessage(messageType int, data []byte) error {
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	w.writeFrames = append(w.writeFrames, append([]byte(nil), data...))
-	return nil
-}
-
-func (w *playbackProofVoiceWebsocket) Close() error {
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	if !w.closed {
-		w.closed = true
-		close(w.incoming)
-	}
-	w.closeCalls++
-	return nil
-}
-
-type playbackProofUDPConn struct {
-	mu                sync.Mutex
-	discoveryResponse []byte
-	writes            [][]byte
-	closed            int
-}
-
-func (c *playbackProofUDPConn) Write(p []byte) (int, error) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.writes = append(c.writes, append([]byte(nil), p...))
-	return len(p), nil
-}
-
-func (c *playbackProofUDPConn) ReadFromUDP(p []byte) (int, *net.UDPAddr, error) {
-	copy(p, c.discoveryResponse)
-	return len(c.discoveryResponse), &net.UDPAddr{}, nil
-}
-
-func (c *playbackProofUDPConn) Close() error {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.closed++
-	return nil
-}
-
-func (c *playbackProofUDPConn) snapshotWrites() [][]byte {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	result := make([][]byte, len(c.writes))
-	for i := range c.writes {
-		result[i] = append([]byte(nil), c.writes[i]...)
-	}
-	return result
-}
-
-func buildPlaybackProofUDPDiscoveryResponse(t *testing.T, ip string, port uint16) []byte {
-	t.Helper()
-	buf := make([]byte, 74)
-	copy(buf[8:], []byte(ip))
-	binary.BigEndian.PutUint16(buf[72:], port)
-	return buf
-}
-
-func decodePlaybackProofGatewayWrite(t *testing.T, payload []byte) playbackProofGatewayEnvelope {
-	t.Helper()
-	var envelope playbackProofGatewayEnvelope
-	if err := json.Unmarshal(payload, &envelope); err != nil {
-		t.Fatalf("unmarshal gateway write: %v", err)
-	}
-	return envelope
+	field.Set(reflect.ValueOf(dead))
 }
 
 func buildTestToneWAV(t *testing.T, duration time.Duration) []byte {

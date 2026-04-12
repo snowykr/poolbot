@@ -19,6 +19,10 @@ type voiceConnection interface {
 	Disconnect() error
 }
 
+type internalSpeakingVoiceConnection interface {
+	HandlesOwnSpeaking() bool
+}
+
 type discordVoiceAdapter struct {
 	session discordvoice.Session
 }
