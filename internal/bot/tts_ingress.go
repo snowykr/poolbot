@@ -17,13 +17,15 @@ const (
 )
 
 var (
-	ttsIngressCodeBlockPattern      = regexp.MustCompile("(?s)```.*?```")
-	ttsIngressInlineCodePattern     = regexp.MustCompile("`[^`]+`")
-	ttsIngressURLPattern            = regexp.MustCompile(`(?i)\b(?:https?://|www\.)\S+`)
-	ttsIngressChannelMentionPattern = regexp.MustCompile(`<#(\d+)>`)
-	ttsIngressRoleMentionPattern    = regexp.MustCompile(`<@&(\d+)>`)
-	ttsIngressUserMentionPattern    = regexp.MustCompile(`<@!?(\d+)>`)
-	ttsIngressCustomEmojiPattern    = regexp.MustCompile(`<a?:[A-Za-z0-9_]+:\d+>`)
+	ttsIngressCodeBlockPattern              = regexp.MustCompile("(?s)```.*?```")
+	ttsIngressInlineCodePattern             = regexp.MustCompile("`[^`]+`")
+	ttsIngressURLPattern                    = regexp.MustCompile(`(?i)\b(?:https?://|www\.)\S+`)
+	ttsIngressChannelMentionPattern         = regexp.MustCompile(`<#(\d+)>`)
+	ttsIngressRoleMentionPattern            = regexp.MustCompile(`<@&(\d+)>`)
+	ttsIngressUserMentionPattern            = regexp.MustCompile(`<@!?(\d+)>`)
+	ttsIngressCustomEmojiPattern            = regexp.MustCompile(`<a?:[A-Za-z0-9_]+:\d+>`)
+	ttsIngressJamoSequencePattern           = regexp.MustCompile(`[ㄱ-ㅎㅏ-ㅣ]+`)
+	ttsIngressUnsupportedPunctuationPattern = regexp.MustCompile(`[$&+;<=@>` + "`" + `{|}]`)
 )
 
 type ttsIngressDropReason string
@@ -229,6 +231,8 @@ func (b *Bot) normalizeTTSMessageContent(guildID string, message *discordgo.Mess
 	normalized = b.replaceTTSUserMentions(guildID, normalized, message)
 	normalized = ttsIngressCustomEmojiPattern.ReplaceAllString(normalized, " ")
 	normalized = stripTTSUnicodeEmoji(normalized)
+	normalized = normalizeTTSHangulJamoSequences(normalized)
+	normalized = stripTTSUnsupportedPunctuation(normalized)
 	normalized = strings.Join(strings.Fields(normalized), " ")
 	normalized = strings.TrimSpace(normalized)
 
@@ -476,6 +480,116 @@ func stripTTSUnicodeEmoji(content string) string {
 	}
 
 	return builder.String()
+}
+
+func normalizeTTSHangulJamoSequences(content string) string {
+	if content == "" {
+		return ""
+	}
+
+	return ttsIngressJamoSequencePattern.ReplaceAllStringFunc(content, func(raw string) string {
+		runes := []rune(raw)
+		if len(runes) == 0 {
+			return raw
+		}
+
+		var builder strings.Builder
+		builder.Grow(len(raw) * 3)
+		for _, r := range runes {
+			switch r {
+			case 'ㄱ':
+				builder.WriteString("기")
+			case 'ㄲ':
+				builder.WriteString("끼")
+			case 'ㄴ':
+				builder.WriteString("니")
+			case 'ㅋ':
+				builder.WriteString("키")
+			case 'ㅌ':
+				builder.WriteString("티")
+			case 'ㄷ':
+				builder.WriteString("디")
+			case 'ㄸ':
+				builder.WriteString("띠")
+			case 'ㄹ':
+				builder.WriteString("리")
+			case 'ㅁ':
+				builder.WriteString("미")
+			case 'ㅂ':
+				builder.WriteString("비")
+			case 'ㅃ':
+				builder.WriteString("삐")
+			case 'ㅍ':
+				builder.WriteString("피")
+			case 'ㅅ':
+				builder.WriteString("시")
+			case 'ㅆ':
+				builder.WriteString("씨")
+			case 'ㅈ':
+				builder.WriteString("지")
+			case 'ㅉ':
+				builder.WriteString("찌")
+			case 'ㅊ':
+				builder.WriteString("치")
+			case 'ㅎ':
+				builder.WriteString("히")
+			case 'ㅇ':
+				builder.WriteString("이")
+			case 'ㅏ':
+				builder.WriteString("아")
+			case 'ㅐ':
+				builder.WriteString("애")
+			case 'ㅑ':
+				builder.WriteString("야")
+			case 'ㅒ':
+				builder.WriteString("얘")
+			case 'ㅓ':
+				builder.WriteString("어")
+			case 'ㅔ':
+				builder.WriteString("에")
+			case 'ㅕ':
+				builder.WriteString("여")
+			case 'ㅖ':
+				builder.WriteString("예")
+			case 'ㅗ':
+				builder.WriteString("오")
+			case 'ㅘ':
+				builder.WriteString("와")
+			case 'ㅙ':
+				builder.WriteString("왜")
+			case 'ㅚ':
+				builder.WriteString("외")
+			case 'ㅛ':
+				builder.WriteString("요")
+			case 'ㅜ':
+				builder.WriteString("우")
+			case 'ㅝ':
+				builder.WriteString("워")
+			case 'ㅞ':
+				builder.WriteString("웨")
+			case 'ㅟ':
+				builder.WriteString("위")
+			case 'ㅠ':
+				builder.WriteString("유")
+			case 'ㅡ':
+				builder.WriteString("으")
+			case 'ㅢ':
+				builder.WriteString("의")
+			case 'ㅣ':
+				builder.WriteString("이")
+			default:
+				builder.WriteRune(r)
+			}
+		}
+		return builder.String()
+	})
+}
+
+func stripTTSUnsupportedPunctuation(content string) string {
+	if content == "" {
+		return ""
+	}
+	return ttsIngressUnsupportedPunctuationPattern.ReplaceAllString(content, " ")
 }
 
 func isTTSUnicodeEmojiRune(r rune) bool {

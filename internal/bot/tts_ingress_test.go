@@ -165,6 +165,72 @@ func TestTTSNormalizationFallbackTokens(t *testing.T) {
 	}
 }
 
+func TestTTSNormalizeMessageContentMapsHangulJamoSequences(t *testing.T) {
+	b := newTestBot()
+	b.config = &config.Config{TTSDefaultVoiceKey: "kr-default"}
+
+	normalized := b.normalizeTTSMessageContent("guild-1", &discordgo.Message{Content: "ㅋㅋㅋㅋㅋㅋ ㅠㅠ ㅎㅎㅎ"})
+
+	if normalized != "키키키키키키 유유 히히히" {
+		t.Fatalf("unexpected normalized laughter content: %q", normalized)
+	}
+}
+
+func TestTTSNormalizeMessageContentExpandsMixedHangulJamoSequence(t *testing.T) {
+	b := newTestBot()
+	b.config = &config.Config{TTSDefaultVoiceKey: "kr-default"}
+
+	normalized := b.normalizeTTSMessageContent("guild-1", &discordgo.Message{Content: "ㅋㅎㅜ"})
+
+	if normalized != "키히우" {
+		t.Fatalf("unexpected mixed jamo normalization: %q", normalized)
+	}
+}
+
+func TestTTSNormalizeMessageContentNormalizesSingleHangulJamo(t *testing.T) {
+	b := newTestBot()
+	b.config = &config.Config{TTSDefaultVoiceKey: "kr-default"}
+
+	normalized := b.normalizeTTSMessageContent("guild-1", &discordgo.Message{Content: "ㅋ"})
+
+	if normalized != "키" {
+		t.Fatalf("unexpected single jamo normalization: %q", normalized)
+	}
+}
+
+func TestTTSNormalizeMessageContentStripsUnsupportedPunctuation(t *testing.T) {
+	b := newTestBot()
+	b.config = &config.Config{TTSDefaultVoiceKey: "kr-default"}
+
+	normalized := b.normalizeTTSMessageContent("guild-1", &discordgo.Message{Content: "안녕;하세요 안녕@하세요 안녕{하세요"})
+
+	if normalized != "안녕 하세요 안녕 하세요 안녕 하세요" {
+		t.Fatalf("unexpected unsupported punctuation normalization: %q", normalized)
+	}
+}
+
+func TestTTSNormalizeMessageContentKeepsSupportedPunctuation(t *testing.T) {
+	b := newTestBot()
+	b.config = &config.Config{TTSDefaultVoiceKey: "kr-default"}
+
+	normalized := b.normalizeTTSMessageContent("guild-1", &discordgo.Message{Content: "안녕! 괜찮아? (정상)"})
+
+	if normalized != "안녕! 괜찮아? (정상)" {
+		t.Fatalf("unexpected supported punctuation normalization: %q", normalized)
+	}
+}
+
+func TestTTSNormalizeMessageContentDropsUnsupportedPunctuationOnlyMessage(t *testing.T) {
+	b := newTestBot()
+	b.config = &config.Config{TTSDefaultVoiceKey: "kr-default"}
+
+	normalized := b.normalizeTTSMessageContent("guild-1", &discordgo.Message{Content: ";@@&&"})
+
+	if normalized != "" {
+		t.Fatalf("expected unsupported punctuation-only message to normalize empty, got %q", normalized)
+	}
+}
+
 func TestTTSIngressVoiceKeyForUserFallsBackForUnsupportedStoredVoiceKey(t *testing.T) {
 	b := newTestBot()
 	b.config = &config.Config{TTSDefaultVoiceKey: "kr-default"}
