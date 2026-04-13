@@ -73,6 +73,7 @@ func (d *Database) Migrate() error {
 		{13, "migrations/013_backfill_legacy_pending_tts_role_grants.sql"},
 		{14, "migrations/014_add_tts_channel_config_generation.sql"},
 		{15, "migrations/015_migrate_tts_user_voice_to_voice_key.sql"},
+		{16, "migrations/016_set_tts_user_voice_default_to_melo.sql"},
 	}
 
 	appliedCount := 0

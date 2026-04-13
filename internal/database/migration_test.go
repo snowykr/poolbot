@@ -1082,11 +1082,11 @@ func TestMigrateReplacesLegacyTTSUserVoiceWithVoiceKey(t *testing.T) {
 		t.Fatalf("failed while reading migrated tts_user_voices rows: %v", err)
 	}
 
-	if voiceKeys["user-1"] != "kr-default" {
-		t.Fatalf("expected user-1 voice_key to backfill to %q, got %q", "kr-default", voiceKeys["user-1"])
+	if voiceKeys["user-1"] != "melo-female" {
+		t.Fatalf("expected user-1 legacy default voice_key to migrate to %q, got %q", "melo-female", voiceKeys["user-1"])
 	}
-	if voiceKeys["user-2"] != "kr-default" {
-		t.Fatalf("expected user-2 voice_key to backfill to %q, got %q", "kr-default", voiceKeys["user-2"])
+	if voiceKeys["user-2"] != "melo-female" {
+		t.Fatalf("expected user-2 legacy default voice_key to migrate to %q, got %q", "melo-female", voiceKeys["user-2"])
 	}
 
 	if _, err := db.DB().Exec(`
@@ -1104,8 +1104,8 @@ func TestMigrateReplacesLegacyTTSUserVoiceWithVoiceKey(t *testing.T) {
 	`, "user-3", "guild-1").Scan(&defaultVoiceKey); err != nil {
 		t.Fatalf("failed to read default voice_key row: %v", err)
 	}
-	if defaultVoiceKey != "kr-default" {
-		t.Fatalf("expected default voice_key to be %q, got %q", "kr-default", defaultVoiceKey)
+	if defaultVoiceKey != "melo-female" {
+		t.Fatalf("expected default voice_key to be %q, got %q", "melo-female", defaultVoiceKey)
 	}
 
 	if _, err := db.DB().Exec(`
@@ -1122,7 +1122,7 @@ func TestMigrateReplacesLegacyTTSUserVoiceWithVoiceKey(t *testing.T) {
 		t.Fatal("expected unique (user_id, guild_id) constraint to remain in place after migration 015")
 	}
 
-	assertMigrationApplied(t, db.DB(), 15)
+	assertMigrationApplied(t, db.DB(), 16)
 }
 
 func assertIndexDefinitionContains(t *testing.T, indexDefs map[string]string, indexName string, want string) {
