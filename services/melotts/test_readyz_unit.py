@@ -3,7 +3,10 @@ from __future__ import annotations
 import unittest
 from importlib import import_module
 
-readiness_module = import_module("services.melotts.readiness")
+try:
+    readiness_module = import_module("services.melotts.readiness")
+except ModuleNotFoundError:
+    readiness_module = import_module("readiness")
 MELO_VOICE_KEY = "melo-female"
 build_readiness_payload = readiness_module.build_readiness_payload
 readiness_status_code_for_voice = readiness_module.readiness_status_code_for_voice
