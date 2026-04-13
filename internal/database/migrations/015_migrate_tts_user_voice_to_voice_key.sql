@@ -2,10 +2,10 @@ ALTER TABLE tts_user_voices
 ADD COLUMN IF NOT EXISTS voice_key TEXT;
 
 UPDATE tts_user_voices
-SET voice_key = 'kr-default';
+SET voice_key = 'edge-female';
 
 ALTER TABLE tts_user_voices
-ALTER COLUMN voice_key SET DEFAULT 'kr-default';
+ALTER COLUMN voice_key SET DEFAULT 'edge-female';
 
 ALTER TABLE tts_user_voices
 ALTER COLUMN voice_key SET NOT NULL;

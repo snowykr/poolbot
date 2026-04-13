@@ -330,16 +330,18 @@ func TestRunTTSPlaybackJobClearsSessionWhenFirstPacketSendTimesOut(t *testing.T)
 	}
 }
 
-func TestPlaybackRoutesSupportedVoicesWithoutFallback(t *testing.T) {
+func TestPlaybackRoutesSupportedVoicesWithoutGoSideFallbackLoop(t *testing.T) {
 	tests := []struct {
 		name         string
 		jobVoiceKey  string
 		wantVoiceKey string
 	}{
+		{name: "empty resolves to edge female", jobVoiceKey: "", wantVoiceKey: tts.VoiceKeyEdgeFemale},
+		{name: "invalid resolves to edge female", jobVoiceKey: "kr-custom", wantVoiceKey: tts.VoiceKeyEdgeFemale},
 		{name: "legacy alias resolves to edge female", jobVoiceKey: tts.LegacyVoiceKeyKRDefault, wantVoiceKey: tts.VoiceKeyEdgeFemale},
 		{name: "edge female stays edge female", jobVoiceKey: tts.VoiceKeyEdgeFemale, wantVoiceKey: tts.VoiceKeyEdgeFemale},
 		{name: "edge male stays edge male", jobVoiceKey: tts.VoiceKeyEdgeMale, wantVoiceKey: tts.VoiceKeyEdgeMale},
-		{name: "melo female stays melo female", jobVoiceKey: tts.VoiceKeyMeloFemale, wantVoiceKey: tts.VoiceKeyMeloFemale},
+		{name: "gtts ko stays gtts ko", jobVoiceKey: tts.VoiceKeyGTTSKo, wantVoiceKey: tts.VoiceKeyGTTSKo},
 	}
 
 	for _, tc := range tests {
@@ -378,7 +380,7 @@ func TestPlaybackSynthFailure(t *testing.T) {
 	}
 }
 
-func TestPlaybackDoesNotFallbackAcrossVoicesAfterSynthFailure(t *testing.T) {
+func TestPlaybackDoesNotLoopAcrossVoicesAfterSynthFailure(t *testing.T) {
 	tests := []struct {
 		name         string
 		requestedKey string
@@ -386,7 +388,7 @@ func TestPlaybackDoesNotFallbackAcrossVoicesAfterSynthFailure(t *testing.T) {
 	}{
 		{name: "edge female", requestedKey: tts.VoiceKeyEdgeFemale, wantVoiceKey: tts.VoiceKeyEdgeFemale},
 		{name: "edge male", requestedKey: tts.VoiceKeyEdgeMale, wantVoiceKey: tts.VoiceKeyEdgeMale},
-		{name: "melo female", requestedKey: tts.VoiceKeyMeloFemale, wantVoiceKey: tts.VoiceKeyMeloFemale},
+		{name: "gtts ko", requestedKey: tts.VoiceKeyGTTSKo, wantVoiceKey: tts.VoiceKeyGTTSKo},
 	}
 
 	for _, tc := range tests {
@@ -434,6 +436,42 @@ func TestPlaybackDoesNotFallbackAcrossVoicesAfterSynthFailure(t *testing.T) {
 				t.Fatalf("expected no speaking toggle when synth fails, got %v", speakingStates)
 			}
 		})
+	}
+}
+
+func TestPlaybackDoesNotRetryAcrossVoicesAfterFFmpegFailure(t *testing.T) {
+	b, synth, adapter, conn, currentConfig := newPlaybackTestBot(t)
+	b.encodeTTSAudioFn = func(ctx context.Context, wav []byte) ([]byte, error) {
+		return nil, stdErrors.New("ffmpeg exploded")
+	}
+
+	manager := b.getTTSSessionManager()
+	t.Cleanup(manager.Shutdown)
+
+	if err := manager.Enqueue(&ttsIngressJob{GuildID: "guild-1", MessageID: "job-no-retry-ffmpeg", AuthorID: "author-1", TargetVoiceChannelID: "voice-1", VoiceKey: tts.VoiceKeyGTTSKo, ConfigGeneration: currentConfig.ConfigGeneration, NormalizedText: "안녕하세요"}); err != nil {
+		t.Fatalf("enqueue returned error: %v", err)
+	}
+	awaitPlaybackSessionClear(t, manager, "guild-1")
+
+	waitReadyCalls, waitReadyVoices, synthCalls, requests := synth.snapshot()
+	if waitReadyCalls != 1 || synthCalls != 1 {
+		t.Fatalf("expected exactly one ready check and one synth attempt, got %d/%d", waitReadyCalls, synthCalls)
+	}
+	if len(waitReadyVoices) != 1 || waitReadyVoices[0] != tts.VoiceKeyGTTSKo {
+		t.Fatalf("expected a single ready check for %q, got %#v", tts.VoiceKeyGTTSKo, waitReadyVoices)
+	}
+	if len(requests) != 1 || requests[0].VoiceKey != tts.VoiceKeyGTTSKo {
+		t.Fatalf("expected a single synth request for %q, got %#v", tts.VoiceKeyGTTSKo, requests)
+	}
+	if adapter.joinCallCount() != 1 {
+		t.Fatalf("expected one voice join before ffmpeg failure, got %d", adapter.joinCallCount())
+	}
+	frames, _, disconnectCalls := conn.snapshot()
+	if len(frames) != 0 {
+		t.Fatalf("expected no opus frames after ffmpeg failure, got %d", len(frames))
+	}
+	if disconnectCalls != 1 {
+		t.Fatalf("expected disconnect on terminal ffmpeg failure, got %d", disconnectCalls)
 	}
 }
 
@@ -534,7 +572,7 @@ func TestTTSPlaybackManagerShutdownCancelsInFlightPlayback(t *testing.T) {
 
 func TestTTSPlaybackManagerTimesOutWaitingForSidecarReady(t *testing.T) {
 	b, synth, adapter, _, currentConfig := newPlaybackTestBot(t)
-	synth.waitReadyErr = tts.ErrSidecarNotReady
+	synth.waitReadyErr = tts.ErrSynthServiceNotReady
 
 	manager := b.getTTSSessionManager()
 	t.Cleanup(manager.Shutdown)
@@ -601,7 +639,7 @@ func TestTTSPlaybackManagerDropsStageChannel(t *testing.T) {
 
 func TestRunTTSPlaybackJobClearsSessionWhenSidecarNotReady(t *testing.T) {
 	b, synth, adapter, conn, currentConfig := newPlaybackTestBot(t)
-	synth.waitReadyErr = tts.ErrSidecarNotReady
+	synth.waitReadyErr = tts.ErrSynthServiceNotReady
 
 	manager := b.getTTSSessionManager()
 	t.Cleanup(manager.Shutdown)
@@ -745,9 +783,9 @@ func newPlaybackTestBotWithConnection(t *testing.T, conn voiceConnection) (*Bot,
 	t.Helper()
 	b := newTestBot()
 	b.config = &config.Config{
-		MeloTTSBaseURL:         "http://melotts.local",
-		MeloTTSReadyTimeout:    50 * time.Millisecond,
-		MeloTTSSynthTimeout:    time.Second,
+		TTSSynthBaseURL:        "http://tts-server.local",
+		TTSReadyTimeout:        50 * time.Millisecond,
+		TTSSynthTimeout:        time.Second,
 		OpusEncoderTimeout:     time.Second,
 		TTSPlaybackIdleTimeout: time.Hour,
 	}
@@ -844,6 +882,8 @@ func (c *stubTTSSynthClient) snapshot() (int, []string, int, []tts.SynthesizeReq
 
 func assertPlaybackVoiceKey(t *testing.T, jobVoiceKey, wantVoiceKey string) {
 	t.Helper()
+	// Go playback is pass-through here: it should make one synth request to the sidecar
+	// and must not add its own provider fallback loop.
 	b, synth, adapter, conn, currentConfig := newPlaybackTestBot(t)
 
 	manager := b.getTTSSessionManager()

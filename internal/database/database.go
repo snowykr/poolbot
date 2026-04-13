@@ -54,6 +54,10 @@ func (d *Database) Migrate() error {
 		return err
 	}
 
+	if err := d.ensureCompatibleLocalMigrationHistory(); err != nil {
+		return err
+	}
+
 	migrations := []struct {
 		version int
 		file    string
@@ -73,7 +77,6 @@ func (d *Database) Migrate() error {
 		{13, "migrations/013_backfill_legacy_pending_tts_role_grants.sql"},
 		{14, "migrations/014_add_tts_channel_config_generation.sql"},
 		{15, "migrations/015_migrate_tts_user_voice_to_voice_key.sql"},
-		{16, "migrations/016_set_tts_user_voice_default_to_melo.sql"},
 	}
 
 	appliedCount := 0
@@ -113,6 +116,49 @@ func (d *Database) Migrate() error {
 	return nil
 }
 
+const incompatibleLocalMigrationHistoryResetGuidance = "reset/recreate the local database so it can be rebuilt from the current migration chain"
+
+func (d *Database) ensureCompatibleLocalMigrationHistory() error {
+	hasUnexpectedLegacyVersion, err := d.isMigrationApplied(16)
+	if err != nil {
+		return err
+	}
+	if hasUnexpectedLegacyVersion {
+		return fmt.Errorf("detected unsupported local schema_migrations history for the current migration chain; %s", incompatibleLocalMigrationHistoryResetGuidance)
+	}
+
+	hasMigration15, err := d.isMigrationApplied(15)
+	if err != nil {
+		return err
+	}
+	if !hasMigration15 {
+		return nil
+	}
+
+	hasTTSUserVoicesTable, err := d.tableExists("tts_user_voices")
+	if err != nil {
+		return err
+	}
+	if !hasTTSUserVoicesTable {
+		return nil
+	}
+
+	hasVoiceColumn, err := d.columnExists("tts_user_voices", "voice")
+	if err != nil {
+		return err
+	}
+	hasVoiceKeyColumn, err := d.columnExists("tts_user_voices", "voice_key")
+	if err != nil {
+		return err
+	}
+
+	if hasVoiceColumn || !hasVoiceKeyColumn {
+		return fmt.Errorf("detected incompatible local tts_user_voices schema for the current migration chain; %s", incompatibleLocalMigrationHistoryResetGuidance)
+	}
+
+	return nil
+}
+
 func (d *Database) createMigrationsTable() error {
 	query := `
 		CREATE TABLE IF NOT EXISTS schema_migrations (
@@ -142,6 +188,36 @@ func (d *Database) markMigrationApplied(version int) error {
 		return fmt.Errorf("failed to mark migration as applied: %w", err)
 	}
 	return nil
+}
+
+func (d *Database) tableExists(tableName string) (bool, error) {
+	var exists bool
+	err := d.db.QueryRow(`
+		SELECT EXISTS (
+			SELECT 1
+			FROM information_schema.tables
+			WHERE table_schema = 'public' AND table_name = $1
+		)
+	`, tableName).Scan(&exists)
+	if err != nil {
+		return false, fmt.Errorf("failed to check table existence for %s: %w", tableName, err)
+	}
+	return exists, nil
+}
+
+func (d *Database) columnExists(tableName string, columnName string) (bool, error) {
+	var exists bool
+	err := d.db.QueryRow(`
+		SELECT EXISTS (
+			SELECT 1
+			FROM information_schema.columns
+			WHERE table_schema = 'public' AND table_name = $1 AND column_name = $2
+		)
+	`, tableName, columnName).Scan(&exists)
+	if err != nil {
+		return false, fmt.Errorf("failed to check column existence for %s.%s: %w", tableName, columnName, err)
+	}
+	return exists, nil
 }
 
 // DB returns the underlying *sql.DB for advanced operations.

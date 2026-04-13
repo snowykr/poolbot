@@ -345,10 +345,7 @@ func (b *Bot) ttsIngressDisplayNameForUser(guildID, userID string, user *discord
 }
 
 func (b *Bot) ttsIngressVoiceKeyForUser(guildID, userID string) (string, error) {
-	voiceKey := normalizeRuntimeTTSVoiceKey(strings.TrimSpace(b.defaultTTSVoiceKey()))
-	if voiceKey == "" {
-		voiceKey = tts.DefaultCanonicalVoiceKey
-	}
+	voiceKey := b.defaultTTSVoiceKey()
 	userVoice, err := b.getTTSUserVoice(guildID, userID)
 	if err != nil {
 		return "", err
@@ -363,16 +360,11 @@ func (b *Bot) ttsIngressVoiceKeyForUser(guildID, userID string) (string, error) 
 func (b *Bot) defaultTTSVoiceKey() string {
 	if b != nil && b.config != nil {
 		if voiceKey := strings.TrimSpace(b.config.TTSDefaultVoiceKey); voiceKey != "" {
-			if voiceKey == tts.LegacyVoiceKeyKRDefault {
-				return tts.VoiceKeyMeloFemale
-			}
-			if tts.IsCanonicalVoiceKey(voiceKey) {
-				return voiceKey
-			}
+			return normalizeRuntimeTTSVoiceKey(voiceKey)
 		}
 	}
 
-	return tts.VoiceKeyMeloFemale
+	return tts.VoiceKeyEdgeFemale
 }
 
 func normalizeRuntimeTTSVoiceKey(voiceKey string) string {

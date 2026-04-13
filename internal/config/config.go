@@ -25,9 +25,9 @@ type Config struct {
 	LogLevel                 string
 	DiscordLogLevel          string
 	Timezone                 string
-	MeloTTSBaseURL           string
-	MeloTTSReadyTimeout      time.Duration
-	MeloTTSSynthTimeout      time.Duration
+	TTSSynthBaseURL          string
+	TTSReadyTimeout          time.Duration
+	TTSSynthTimeout          time.Duration
 	OpusEncoderTimeout       time.Duration
 	TTSPlaybackIdleTimeout   time.Duration
 	TTSQueueCapacityPerGuild int
@@ -126,17 +126,17 @@ func Load() (*Config, error) {
 		timezone = "Asia/Seoul"
 	}
 
-	meloTTSBaseURL := os.Getenv("MELO_TTS_BASE_URL")
-	if meloTTSBaseURL == "" {
-		meloTTSBaseURL = "http://localhost:8080"
+	ttsSynthBaseURL := os.Getenv("TTS_SYNTH_BASE_URL")
+	if ttsSynthBaseURL == "" {
+		ttsSynthBaseURL = "http://localhost:8080"
 	}
 
-	meloTTSReadyTimeout, err := loadDurationEnv("MELO_TTS_READY_TIMEOUT", 60*time.Second)
+	ttsReadyTimeout, err := loadDurationEnv("TTS_READY_TIMEOUT", 60*time.Second)
 	if err != nil {
 		return nil, err
 	}
 
-	meloTTSSynthTimeout, err := loadDurationEnv("MELO_TTS_SYNTH_TIMEOUT", 30*time.Second)
+	ttsSynthTimeout, err := loadDurationEnv("TTS_SYNTH_TIMEOUT", 30*time.Second)
 	if err != nil {
 		return nil, err
 	}
@@ -169,9 +169,9 @@ func Load() (*Config, error) {
 		LogLevel:                 logLevel,
 		DiscordLogLevel:          discordLogLevel,
 		Timezone:                 timezone,
-		MeloTTSBaseURL:           meloTTSBaseURL,
-		MeloTTSReadyTimeout:      meloTTSReadyTimeout,
-		MeloTTSSynthTimeout:      meloTTSSynthTimeout,
+		TTSSynthBaseURL:          ttsSynthBaseURL,
+		TTSReadyTimeout:          ttsReadyTimeout,
+		TTSSynthTimeout:          ttsSynthTimeout,
 		OpusEncoderTimeout:       opusEncoderTimeout,
 		TTSPlaybackIdleTimeout:   ttsPlaybackIdleTimeout,
 		TTSQueueCapacityPerGuild: ttsQueueCapacityPerGuild,
@@ -207,7 +207,6 @@ func loadDurationEnv(key string, defaultValue time.Duration) (time.Duration, err
 
 	return parsed, nil
 }
-
 func loadIntEnv(key string, defaultValue int) (int, error) {
 	value := os.Getenv(key)
 	if value == "" {

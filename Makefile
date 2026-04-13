@@ -54,14 +54,14 @@ docker-build:
 # Docker 실행
 docker-up:
 	@echo "Starting Docker containers..."
-	@$(DOCKER_COMPOSE) up -d poolbot_postgresql poolbot_melotts
-	@echo "Waiting for melotts sidecar liveness..."
+	@$(DOCKER_COMPOSE) up -d poolbot_postgresql poolbot_tts
+	@echo "Waiting for TTS server liveness..."
 	@for attempt in $$(seq 1 90); do \
-		if $(DOCKER_COMPOSE) exec -T poolbot_melotts python -c "import sys, urllib.request; sys.exit(0) if urllib.request.urlopen('http://localhost:8080/healthz').status == 200 else sys.exit(1)" >/dev/null 2>&1; then \
+		if $(DOCKER_COMPOSE) exec -T poolbot_tts python -c "import sys, urllib.request; sys.exit(0) if urllib.request.urlopen('http://localhost:8080/healthz').status == 200 else sys.exit(1)" >/dev/null 2>&1; then \
 			break; \
 		fi; \
 		if [ $$attempt -eq 90 ]; then \
-			echo "melotts sidecar did not become live in time"; \
+			echo "TTS server did not become live in time"; \
 			exit 1; \
 		fi; \
 		sleep 2; \
@@ -72,8 +72,8 @@ docker-up:
 # Docker 검증 (Runtime QA)
 docker-qa:
 	@echo "Running runtime synth-contract verification..."
-	@$(DOCKER_COMPOSE) exec -T poolbot_melotts python /app/test_readyz_unit.py
-	@$(DOCKER_COMPOSE) exec -T poolbot_melotts python /app/test_app.py
+	@$(DOCKER_COMPOSE) exec -T poolbot_tts python /app/test_readyz_unit.py
+	@$(DOCKER_COMPOSE) exec -T poolbot_tts python /app/test_app.py
 	@echo "Verifying libopus..."
 	@$(DOCKER_COMPOSE) run --rm poolbot ffmpeg -hide_banner -encoders | grep libopus
 	@echo "Runtime QA complete"

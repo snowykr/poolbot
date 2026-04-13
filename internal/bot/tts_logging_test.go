@@ -1,6 +1,7 @@
 package bot
 
 import (
+	"context"
 	"fmt"
 	"strings"
 	"testing"
@@ -102,6 +103,7 @@ func TestTTSStructuredLogReasons(t *testing.T) {
 			{name: "author moved", err: fmt.Errorf("wrap: %w", errTTSPlaybackAuthorMoved), want: ttsLogReasonAuthorMoved},
 			{name: "config generation mismatch", err: fmt.Errorf("wrap: %w", errTTSPlaybackConfigGeneration), want: ttsLogReasonConfigGenerationMismatch},
 			{name: "selected bot not self", err: fmt.Errorf("wrap: %w", errTTSPlaybackSelectedBotUnavailable), want: ttsLogReasonSelectedBotNotSelf},
+			{name: "playback canceled", err: context.Canceled, want: ttsLogReasonPlaybackCanceled},
 		}
 
 		for _, tc := range cases {

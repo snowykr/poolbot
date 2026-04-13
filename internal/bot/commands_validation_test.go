@@ -225,7 +225,7 @@ func TestRegisterCommandsUsesCanonicalTTSVoiceChoices(t *testing.T) {
 	}{
 		{name: "Edge TTS 여성", value: tts.VoiceKeyEdgeFemale},
 		{name: "Edge TTS 남성", value: tts.VoiceKeyEdgeMale},
-		{name: "MeloTTS 여성(느림, 비추천)", value: tts.VoiceKeyMeloFemale},
+		{name: "gTTS 한국어(보조)", value: tts.VoiceKeyGTTSKo},
 	}
 	if got := voiceCommand.Options[0].Choices; len(got) != len(want) {
 		t.Fatalf("expected %d voice choices, got %d: %+v", len(want), len(got), got)
@@ -245,7 +245,7 @@ func TestTTSVoiceChoicesAreCanonicalAndOrdered(t *testing.T) {
 	}{
 		{name: "Edge TTS 여성", value: tts.VoiceKeyEdgeFemale},
 		{name: "Edge TTS 남성", value: tts.VoiceKeyEdgeMale},
-		{name: "MeloTTS 여성(느림, 비추천)", value: tts.VoiceKeyMeloFemale},
+		{name: "gTTS 한국어(보조)", value: tts.VoiceKeyGTTSKo},
 	}
 
 	if len(ttsVoiceChoices) != len(want) {

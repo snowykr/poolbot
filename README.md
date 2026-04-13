@@ -13,9 +13,9 @@ PoolBot은 디스코드 채널에서 오래된 메시지를 자동으로 정리�
 
 ### TTS (Text-to-Speech) 기능
 - **TTS 채널 설정**: 특정 채널에서 TTS 기능 활성화 (서버 관리자 또는 관리자/풀봇/봇/봇 관리자/봇관리자 역할 전용)
-- **목소리 설정**: 사용자마다 `edge-female`(여성), `edge-male`(남성), `melo-female`(Melo) 중 하나를 선택 가능
+- **목소리 설정**: 사용자마다 `edge-female`(여성), `edge-male`(남성), `gtts-ko`(gTTS) 중 하나를 선택 가능
 - **선택된 TTS 봇 설정**: PoolBot 자신 또는 다른 봇 계정을 활성 TTS 봇으로 선택 가능
-- **실제 재생 경로**: PoolBot self 모드에서는 설정된 목소리에 따라 `edge-tts` (Edge 기반) 또는 `poolbot_melotts` 사이드카 (Melo 기반)를 거쳐 `ffmpeg/libopus`를 통해 Discord 음성 채널에 바로 재생
+- **실제 재생 경로**: PoolBot self 모드에서는 설정된 목소리에 따라 `edge-tts` (Edge 기반) 또는 `poolbot_tts` 사이드카 (gTTS 기반)를 거쳐 `ffmpeg/libopus`를 통해 Discord 음성 채널에 바로 재생
 
 ## 임시 의존성 공지
 
@@ -85,23 +85,26 @@ TZ=Asia/Seoul
 
 ### 3-A. Docker를 사용한 실행 (권장)
 
-`docker compose`를 사용하면 PostgreSQL, TTS 사이드카(Melo/Edge 호환), PoolBot 런타임을 같은 네트워크에서 실행할 수 있습니다:
+`docker compose`를 사용하면 PostgreSQL, TTS 사이드카(gTTS/Edge 호환), PoolBot 런타임을 같은 네트워크에서 실행할 수 있습니다:
 
 ```bash
 # .env 준비
 cp .env.example .env
 
+# 브랜치 정리 전 로컬 DB를 썼다면 체인 재작성 반영을 위해 먼저 초기화
+docker compose down -v
+
 # Compose 설정 확인
 docker compose config
 
 # 런타임 이미지 빌드
-docker compose build poolbot poolbot_melotts
+docker compose build poolbot poolbot_tts
 
-# PostgreSQL + Melo TTS 사이드카 먼저 기동
-docker compose up -d poolbot_postgresql poolbot_melotts
+# PostgreSQL + TTS 사이드카 먼저 기동
+docker compose up -d poolbot_postgresql poolbot_tts
 
 # 사이드카 liveness 확인 (`/healthz` 가 200 이 될 때까지 대기)
-docker compose exec -T poolbot_melotts python - <<'PY'
+docker compose exec -T poolbot_tts python - <<'PY'
 import sys, time, urllib.request
 deadline = time.time() + 180
 url = 'http://localhost:8080/healthz'
@@ -109,12 +112,12 @@ while time.time() < deadline:
     try:
         with urllib.request.urlopen(url) as resp:
             if resp.status == 200:
-                print('melotts ready')
+                print('tts-server ready')
                 sys.exit(0)
     except Exception:
         pass
     time.sleep(2)
-print('melotts not ready before timeout')
+print('tts-server not ready before timeout')
 sys.exit(1)
 PY
 
@@ -124,8 +127,8 @@ docker compose up -d
 # View logs
 docker compose logs -f poolbot
 
-# View Melo sidecar logs
-docker compose logs -f poolbot_melotts
+# View TTS sidecar logs
+docker compose logs -f poolbot_tts
 
 # Stop all containers
 docker compose down
@@ -136,14 +139,14 @@ docker compose down -v
 
 **Docker Compose 실행 흐름:**
 1. `poolbot_postgresql` 컨테이너 시작 (PostgreSQL 16 Alpine)
-2. `poolbot_melotts` 컨테이너가 Korean Melo 모델을 preload 하고 `/healthz`(liveness), `/readyz`(capability-aware readiness) 를 노출
+2. `poolbot_tts` 컨테이너가 `/healthz`(liveness), `/readyz`(capability-aware readiness) 를 노출
 3. PostgreSQL 헬스체크 통과 후 `poolbot` 컨테이너 시작
 4. PoolBot이 데이터베이스 연결 및 마이그레이션을 수행
-5. TTS 재생 시점에만 PoolBot이 Melo sidecar 준비 상태를 대기하고 음성 채널에 접속
+5. TTS 재생 시점에만 PoolBot이 TTS sidecar 준비 상태를 대기하고 음성 채널에 접속
 
 ### 3-B. 로컬에서 직접 실행
 
-로컬 PostgreSQL 서버와 로컬 또는 Compose 기반 Melo sidecar가 필요합니다:
+로컬 PostgreSQL 서버와 로컬 또는 Compose 기반 TTS sidecar가 필요합니다:
 
 ```bash
 # .env 준비
@@ -151,6 +154,9 @@ cp .env.example .env
 
 # PostgreSQL 서버 시작 (macOS 예시)
 brew services start postgresql@16
+
+# 예전 브랜치 정리 전 마이그레이션 체인으로 만든 로컬 DB라면 먼저 reset
+dropdb --if-exists poolbot
 
 # 데이터베이스 생성
 createdb poolbot
@@ -161,15 +167,15 @@ DATABASE_PORT=5432
 DATABASE_USER=your_username
 DATABASE_PASSWORD=your_password
 DATABASE_NAME=poolbot
-MELO_TTS_BASE_URL=http://localhost:8080
+TTS_SYNTH_BASE_URL=http://localhost:8080
 
 # 의존성 설치 및 빌드
 go mod download
 go mod tidy
 make build
 
-# 로컬 Melo sidecar 대신 Compose sidecar만 사용할 경우
-docker compose up -d poolbot_melotts
+# 로컬 TTS sidecar 대신 Compose sidecar만 사용할 경우
+docker compose up -d poolbot_tts
 
 # 봇 실행
 ./poolbot
@@ -184,8 +190,8 @@ docker compose ps
 # PoolBot 로그 확인
 docker compose logs -f poolbot
 
-# Melo sidecar 로그 확인
-docker compose logs -f poolbot_melotts
+# TTS sidecar 로그 확인
+docker compose logs -f poolbot_tts
 
 # PostgreSQL 연결 확인
 docker exec poolbot_postgresql pg_isready -U poolbot
@@ -214,11 +220,11 @@ make test
 make race
 make lint
 docker compose config
-docker compose build poolbot poolbot_melotts
-docker compose up -d poolbot_postgresql poolbot_melotts
+docker compose build poolbot poolbot_tts
+docker compose up -d poolbot_postgresql poolbot_tts
 
 # Sidecar liveness check
-docker compose exec -T poolbot_melotts python - <<'PY'
+docker compose exec -T poolbot_tts python - <<'PY'
 import sys, time, urllib.request
 deadline = time.time() + 180
 url = 'http://localhost:8080/healthz'
@@ -233,10 +239,10 @@ while time.time() < deadline:
 sys.exit(1)
 PY
 
-docker compose exec -T poolbot_melotts python - <<'PY'
+docker compose exec -T poolbot_tts python - <<'PY'
 import sys, time, urllib.request
 deadline = time.time() + 180
-url = 'http://localhost:8080/readyz?voice_key=melo-female'
+url = 'http://localhost:8080/readyz?voice_key=gtts-ko'
 while time.time() < deadline:
     try:
         with urllib.request.urlopen(url) as resp:
@@ -248,9 +254,9 @@ while time.time() < deadline:
 sys.exit(1)
 PY
 
-# Sidecar synth-contract check (Edge/Melo)
-docker compose exec -T poolbot_melotts python /app/test_readyz_unit.py
-docker compose exec -T poolbot_melotts python /app/test_app.py
+# Sidecar synth-contract check (Edge/gTTS)
+docker compose exec -T poolbot_tts python /app/test_readyz_unit.py
+docker compose exec -T poolbot_tts python /app/test_app.py
 
 # Opus encoder check
 docker compose run --rm poolbot ffmpeg -hide_banner -encoders | grep libopus
@@ -324,6 +330,10 @@ docker exec -i poolbot_postgresql psql -U poolbot -d poolbot < backup.sql
 
 ### 데이터베이스 초기화
 
+브랜치 정리 전 마이그레이션 체인으로 이미 만들어진 로컬 데이터베이스는 현재 체인과 이력이 맞지 않을 수 있습니다. 그런 로컬 개발 DB는 업그레이드 대상으로 유지하지 말고, 아래처럼 recreate/reset 해서 새 체인으로 다시 시작하세요.
+
+현재 런타임은 이런 오래된 로컬 개발 DB 상태를 더 이상 묵인하지 않습니다. 현재 migration chain과 맞지 않는 `schema_migrations` 이력이나 `tts_user_voices` 스키마가 남아 있으면 시작 시 명시적으로 실패하고 reset/recreate 를 요구합니다.
+
 ```bash
 # 컨테이너와 볼륨 모두 삭제 (데이터 완전 삭제)
 docker compose down -v
@@ -395,11 +405,11 @@ PoolBot 자신을 선택하면 PoolBot이 음성 채널에 참여하여 TTS를 �
 
 **TTS 목소리 설정 (모든 사용자):**
 ```
-/풀봇 tts 목소리 선택:[edge-female/edge-male/melo-female]
+/풀봇 tts 목소리 선택:[edge-female/edge-male/gtts-ko]
 ```
-자신의 메시지가 읽힐 때 사용할 목소리를 저장합니다. PoolBot self 모드에서는 설정된 목소리에 따라 Edge TTS 또는 Melo TTS 엔진을 사용하여 재생합니다. 현재 `edge-female`(Edge 여성), `edge-male`(Edge 남성), `melo-female`(Melo 여성) 세 가지 선택지가 제공됩니다.
+자신의 메시지가 읽힐 때 사용할 목소리를 저장합니다. PoolBot self 모드에서는 설정된 목소리에 따라 Edge TTS 또는 gTTS 엔진을 사용하여 재생합니다. 현재 `edge-female`(Edge 여성), `edge-male`(Edge 남성), `gtts-ko`(gTTS 한국어) 세 가지 선택지가 제공됩니다.
 
-기본 목소리는 `TTS_DEFAULT_VOICE_KEY` 환경 변수로 제어하며, 저장소 기본값은 `edge-female` 입니다. 기본 경험을 Edge 음성으로 두고 싶다면 이 설정이 맞습니다. 반대로 외부 Edge TTS 접근 없이 로컬 Melo sidecar만으로 기본 경로를 돌리고 싶다면 `melo-female` 로 바꾸면 됩니다. 기존 설치에서 남아 있을 수 있는 레거시 값 `kr-default` 는 이제 같은 기본 경로인 `edge-female` 로 해석됩니다.
+기본 목소리는 `TTS_DEFAULT_VOICE_KEY` 환경 변수로 제어하며, 저장소 기본값은 `edge-female` 입니다. 기본 경험을 Edge 음성으로 두고 싶다면 이 설정이 맞습니다. 반대로 외부 Edge TTS 접근 없이 로컬 TTS sidecar만으로 기본 경로를 돌리고 싶다면 `gtts-ko` 로 바꾸면 됩니다. 기존 설치에서 남아 있을 수 있는 레거시 값 `kr-default` 는 이제 같은 기본 경로인 `edge-female` 로 해석됩니다.
 
 **사용 예시:**
 ```
@@ -438,19 +448,19 @@ PoolBot 자신을 선택하면 PoolBot이 음성 채널에 참여하여 TTS를 �
 
 ### 🔊 현재 TTS 재생 의미론
 
-- `/풀봇 tts 봇`에서 **PoolBot 자신**을 선택하면 TTS 재생 모드가 활성화됩니다. 이 모드에서만 PoolBot이 음성 채널에 참가하고, 선택된 목소리에 따라 Edge 또는 Melo 합성을 요청하며, `ffmpeg`로 Opus 인코딩 후 Discord에 재생합니다.
+- `/풀봇 tts 봇`에서 **PoolBot 자신**을 선택하면 TTS 재생 모드가 활성화됩니다. 이 모드에서만 PoolBot이 음성 채널에 참가하고, 선택된 목소리에 따라 Edge 또는 gTTS 합성을 요청하며, `ffmpeg`로 Opus 인코딩 후 Discord에 재생합니다.
 - 입장 조건은 기존과 동일합니다. `/풀봇 tts 채널` 로 지정된 길드 텍스트 채널에, **현재 일반 음성 채널에 들어가 있는 사용자**가 메시지를 보내면 PoolBot이 그 사용자의 음성 채널에 참가해 읽습니다.
 - PoolBot은 더 이상 각 메시지 뒤에 바로 퇴장하지 않습니다. 마지막으로 **실제로 TTS 재생을 완료한 시점**을 기준으로 `TTS_PLAYBACK_IDLE_TIMEOUT` 만큼 추가 재생이 없을 때만 음성 채널에서 나갑니다. 저장소 기본값은 `1h` 입니다.
 - PoolBot이 참가 중인 음성 채널에서 **사람이 모두 나가고 봇만 남으면**, idle 타이머를 기다리지 않고 즉시 세션을 정리하고 음성 채널에서 퇴장합니다.
 - `/풀봇 tts 봇`에서 **다른 봇 계정**을 선택하면 PoolBot의 TTS 재생과 음성 채널 참여는 비활성화됩니다. 접근 제어 설정은 유지되지만 PoolBot은 더 이상 TTS 오디오를 재생하지 않습니다. 이때 설정된 `/풀봇 tts 목소리`는 저장되지만, PoolBot이 아닌 외부 봇이 동작 중이므로 오디오에는 반영되지 않습니다.
-- `edge-female` 과 `edge-male` 은 `edge-tts` 경로를 사용하며, 합성 시점에 외부 Microsoft Edge TTS 서비스로의 outbound network 접근이 필요합니다. 반면 `melo-female` 은 로컬 Melo sidecar 자산으로 합성됩니다. 저장소 기본 목소리는 현재 `edge-female` 이므로, 완전 로컬 기본값이 필요하면 `TTS_DEFAULT_VOICE_KEY=melo-female` 로 바꾸세요.
+- `edge-female` 과 `edge-male` 은 `edge-tts` 경로를 사용하며, 합성 시점에 외부 Microsoft Edge TTS 서비스로의 outbound network 접근이 필요합니다. 반면 `gtts-ko` 는 로컬 TTS sidecar 자산으로 합성됩니다. 저장소 기본 목소리는 현재 `edge-female` 이므로, 완전 로컬 기본값이 필요하면 `TTS_DEFAULT_VOICE_KEY=gtts-ko` 로 바꾸세요.
 - 현재 self TTS 음성 연결은 `go.mod` 의 임시 `discordgo` 포크 교체에 의존합니다. DAVE 지원이 upstream 공식 릴리스로 대체되기 전까지는 이 포크가 운영 전제입니다.
-- `/healthz` 는 프로세스 liveness 용이고, `/readyz` 는 엔진 capability 정보를 함께 반환합니다. 서비스 프로세스 기동만 확인할 때는 `/healthz` 를 사용하고, 특정 음성 엔진 준비를 엄격히 기다릴 때만 `/readyz?voice_key=<voice>` 를 사용하세요. 예를 들어 Melo 준비 완료를 기다릴 때는 `/readyz?voice_key=melo-female` 를 사용합니다.
+- `/healthz` 는 프로세스 liveness 용이고, `/readyz` 는 엔진 capability 정보를 함께 반환합니다. 서비스 프로세스 기동만 확인할 때는 `/healthz` 를 사용하고, 특정 음성 엔진 준비를 엄격히 기다릴 때만 `/readyz?voice_key=<voice>` 를 사용하세요. 예를 들어 gTTS 준비 완료를 기다릴 때는 `/readyz?voice_key=gtts-ko` 를 사용합니다.
 - TTS 메시지는 길드 텍스트 채널 중 `/풀봇 tts 채널`로 지정된 채널에서만 받아들입니다.
 - 재생 대상은 **일반 음성 채널(Guild Voice)** 에 현재 접속 중인 작성자만 허용합니다. DM, thread/forum post, Stage 채널 작성자, 첨부파일만 있는 메시지는 읽지 않습니다.
 - 재생 큐는 길드별 메모리 큐이며, 프로세스 재시작 후 이전 대기 음성은 다시 재생하지 않습니다.
 - `TTS_PLAYBACK_IDLE_TIMEOUT` 은 "큐가 비어 있는 시간"이 아니라 **마지막 성공 재생 이후의 유휴 시간**을 뜻합니다. 따라서 중간에 새 TTS를 한 번 더 읽으면 퇴장 기준 시각도 그만큼 뒤로 밀립니다.
-- 접근 제어 완성도(채널/봇/채팅역할 3요소 충족)와 재생 모드(PoolBot self 선택 여부)는 별개입니다. 즉, 채팅 역할 구성이 아직 덜 끝나도 PoolBot self 모드 자체는 Edge/Melo 재생을 허용할 수 있습니다.
+- 접근 제어 완성도(채널/봇/채팅역할 3요소 충족)와 재생 모드(PoolBot self 선택 여부)는 별개입니다. 즉, 채팅 역할 구성이 아직 덜 끝나도 PoolBot self 모드 자체는 Edge/gTTS 재생을 허용할 수 있습니다.
 - 런타임 로그에 `event="tts_admission" outcome="drop" reason="selected_bot_external"` 가 보이면, 현재 길드 설정의 선택된 TTS 봇이 PoolBot 자신이 아니라는 뜻입니다. `/풀봇 tts 봇` 에서 PoolBot 자신을 다시 선택했는지, 그리고 저장된 선택값이 실제 실행 중인 PoolBot 계정과 일치하는지 먼저 확인하세요.
 - 런타임 로그에 `event="tts_admission" outcome="drop" reason="normalized_empty"` 가 일반 텍스트 메시지에서도 반복된다면, Discord가 메시지 본문을 비워서 전달하고 있을 가능성이 큽니다. 이 경우 Bot 코드가 `Message Content Intent` 를 요청하고 있어야 하며, Discord Developer Portal에서도 해당 intent가 활성화되어 있어야 합니다.
 
@@ -627,7 +637,7 @@ poolbot/
 │   │   ├── cleanup.go          # 메시지 정리 작업
 │   │   ├── tts_ingress.go      # TTS admission / normalization
 │   │   ├── tts_session_manager.go # 길드별 TTS 큐/세션 관리
-│   │   ├── tts_playback.go     # Melo synth + ffmpeg + Discord 재생
+│   │   ├── tts_playback.go     # Edge/gTTS synth + ffmpeg + Discord 재생
 │   │   └── voice_adapter.go    # Discord voice seam
 │   ├── config/
 │   │   └── config.go           # 환경 변수 로딩
@@ -649,9 +659,9 @@ poolbot/
 │   └── postgres/              # PostgreSQL 데이터 (Docker 볼륨)
 ├── logs/
 │   └── poolbot.log           # 애플리케이션 로그
-├── docker-compose.yml        # PoolBot + PostgreSQL + Melo sidecar 구성
+├── docker-compose.yml        # PoolBot + PostgreSQL + TTS sidecar 구성
 ├── services/
-│   └── melotts/             # Python Melo TTS HTTP sidecar
+│   └── tts-server/          # Python TTS HTTP sidecar
 ├── Dockerfile               # 멀티스테이지 빌드
 ├── .env                     # 환경 변수 (gitignore)
 ├── go.mod                   # Go 모듈 정의

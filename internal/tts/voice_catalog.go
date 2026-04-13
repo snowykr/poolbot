@@ -7,8 +7,8 @@ const (
 	VoiceKeyEdgeFemale = "edge-female"
 	// VoiceKeyEdgeMale is the canonical key for the Korean Edge male voice.
 	VoiceKeyEdgeMale = "edge-male"
-	// VoiceKeyMeloFemale is the canonical key for the Korean Melo female voice.
-	VoiceKeyMeloFemale = "melo-female"
+	// VoiceKeyGTTSKo is the canonical key for the Korean gTTS voice.
+	VoiceKeyGTTSKo = "gtts-ko"
 	// LegacyVoiceKeyKRDefault is the legacy stored key that now aliases to edge-female.
 	LegacyVoiceKeyKRDefault = "kr-default"
 	// DefaultCanonicalVoiceKey is the safe fallback used for empty, legacy, or unknown keys.
@@ -22,7 +22,7 @@ var voiceKeyAliases = map[string]string{
 var canonicalVoiceKeys = map[string]struct{}{
 	VoiceKeyEdgeFemale: {},
 	VoiceKeyEdgeMale:   {},
-	VoiceKeyMeloFemale: {},
+	VoiceKeyGTTSKo:     {},
 }
 
 // NormalizeVoiceKey canonicalizes stored, configured, or user-provided voice keys.

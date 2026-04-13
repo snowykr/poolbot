@@ -852,7 +852,7 @@ func TestHandleTTSExternalBotUserTriggersReconcileAfterSave(t *testing.T) {
 	}
 }
 
-func TestHandleTTSExternalBotUserTreatsPoolBotSelfAsMeloMode(t *testing.T) {
+func TestHandleTTSExternalBotUserTreatsPoolBotSelfAsDirectPlaybackMode(t *testing.T) {
 	b := newTestBot()
 	session := newSessionWithUser("app-1")
 	selectedUserID := "app-1"
@@ -2329,7 +2329,7 @@ func TestHandlePoolBotCommandRoutesTTSVoicePersistsCanonicalChoices(t *testing.T
 	}{
 		{name: "edge-female", choiceName: "Edge TTS 여성", choiceValue: tts.VoiceKeyEdgeFemale, expectedDisplay: "Edge TTS 여성"},
 		{name: "edge-male", choiceName: "Edge TTS 남성", choiceValue: tts.VoiceKeyEdgeMale, expectedDisplay: "Edge TTS 남성"},
-		{name: "melo-female", choiceName: "MeloTTS 여성(느림, 비추천)", choiceValue: tts.VoiceKeyMeloFemale, expectedDisplay: "MeloTTS 여성(느림, 비추천)"},
+		{name: "gtts-ko", choiceName: "gTTS 한국어(보조)", choiceValue: tts.VoiceKeyGTTSKo, expectedDisplay: "gTTS 한국어(보조)"},
 	}
 
 	for _, tt := range tests {

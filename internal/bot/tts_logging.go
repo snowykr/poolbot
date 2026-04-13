@@ -1,6 +1,7 @@
 package bot
 
 import (
+	"context"
 	stdErrors "errors"
 	"fmt"
 	"sort"
@@ -39,6 +40,7 @@ const (
 	ttsLogReasonNoPackets                = "no_packets"
 	ttsLogReasonSpeakFailure             = "speak_failure"
 	ttsLogReasonSendFailure              = "send_failure"
+	ttsLogReasonPlaybackCanceled         = "playback_canceled"
 
 	ttsLogLevelInfo ttsLogLevel = iota
 	ttsLogLevelWarn
@@ -170,6 +172,8 @@ func ttsPlaybackFailureReason(err error) string {
 		return ttsLogReasonAuthorMoved
 	case stdErrors.Is(err, errTTSPlaybackVoiceChannelChanged):
 		return ttsLogReasonVoiceChannelChanged
+	case stdErrors.Is(err, context.Canceled):
+		return ttsLogReasonPlaybackCanceled
 	default:
 		return ""
 	}

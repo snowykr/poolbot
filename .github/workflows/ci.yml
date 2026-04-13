@@ -73,15 +73,15 @@ jobs:
       - name: Render compose config
         run: docker compose config
 
-      - name: Build PoolBot and Melo images
-        run: docker compose build poolbot poolbot_melotts
+      - name: Build PoolBot and TTS server images
+        run: docker compose build poolbot poolbot_tts
 
-      - name: Start PostgreSQL and Melo sidecar
-        run: docker compose up -d poolbot_postgresql poolbot_melotts
+      - name: Start PostgreSQL and TTS sidecar
+        run: docker compose up -d poolbot_postgresql poolbot_tts
 
-      - name: Wait for Melo sidecar liveness
+      - name: Wait for TTS sidecar liveness
         run: |
-          docker compose exec -T poolbot_melotts python - <<'PY'
+          docker compose exec -T poolbot_tts python - <<'PY'
           import sys
           import time
           import urllib.request
@@ -102,10 +102,10 @@ jobs:
           PY
 
       - name: Ready endpoint unit checks
-        run: docker compose exec -T poolbot_melotts python /app/test_readyz_unit.py
+        run: docker compose exec -T poolbot_tts python /app/test_readyz_unit.py
 
-      - name: Synth contract verification (Edge/Melo)
-        run: docker compose exec -T poolbot_melotts python /app/test_app.py
+      - name: Synth contract verification (Edge/gTTS)
+        run: docker compose exec -T poolbot_tts python /app/test_app.py
 
       - name: Verify libopus is present in runtime image
         run: docker compose run --rm poolbot ffmpeg -hide_banner -encoders | grep libopus
@@ -116,7 +116,7 @@ jobs:
 
       - name: Show sidecar logs on failure
         if: failure()
-        run: docker compose logs poolbot_melotts
+        run: docker compose logs poolbot_tts
 
       - name: Tear down compose services
         if: always()

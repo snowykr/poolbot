@@ -19,23 +19,21 @@ services:
       retries: 5
       start_period: 10s
 
-  poolbot_melotts:
+  poolbot_tts:
     build:
       context: .
-      dockerfile: services/melotts/Dockerfile
-    container_name: poolbot_melotts
+      dockerfile: services/tts-server/Dockerfile
+    container_name: poolbot_tts
     restart: unless-stopped
     environment:
       - TZ=Asia/Seoul
-      - MELOTTS_ASSET_DIR=${MELOTTS_ASSET_DIR:-/opt/melotts-assets/kr}
-      - MELOTTS_PRELOAD_DELAY_MS=${MELOTTS_PRELOAD_DELAY_MS:-0}
     networks:
       - poolbot_network
     healthcheck:
       test: ["CMD", "python", "-c", "import sys, urllib.request; sys.exit(0) if urllib.request.urlopen('http://127.0.0.1:8080/healthz').status == 200 else sys.exit(1)"]
       interval: 10s
       timeout: 5s
-      retries: 24 # Preloading model takes time
+      retries: 5
       start_period: 10s
 
   poolbot:
@@ -60,7 +58,7 @@ services:
       - DATABASE_SSLMODE=${DATABASE_SSLMODE:-disable}
       - LOG_LEVEL=info
       - DISCORD_LOG_LEVEL=${DISCORD_LOG_LEVEL:-info}
-      - MELO_TTS_BASE_URL=http://poolbot_melotts:8080
+      - TTS_SYNTH_BASE_URL=http://poolbot_tts:8080
     networks:
       - poolbot_network
     working_dir: /app

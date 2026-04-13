@@ -436,16 +436,24 @@ func configureDiscordgoLogging(session *discordgo.Session, cfg *config.Config) {
 }
 
 func shouldSuppressDiscordgoLog(level int, message string) bool {
-	if level != discordgo.LogInformational {
-		return false
-	}
 	trimmed := strings.TrimSpace(message)
-	switch trimmed {
-	case "called", "done", "exiting":
-		return true
-	default:
-		return false
+	if level == discordgo.LogInformational {
+		switch trimmed {
+		case "called", "done", "exiting":
+			return true
+		}
 	}
+
+	if level == discordgo.LogWarning && strings.HasPrefix(trimmed, "unknown event:") {
+		if strings.Contains(trimmed, "Type: VOICE_CHANNEL_START_TIME_UPDATE") {
+			return true
+		}
+		if strings.Contains(trimmed, "Type: VOICE_CHANNEL_STATUS_UPDATE") {
+			return true
+		}
+	}
+
+	return false
 }
 
 func discordgoLogLevel(value string) int {

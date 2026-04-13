@@ -61,6 +61,9 @@ func TestShouldSuppressDiscordgoLogSuppressesLowValueInfoNoise(t *testing.T) {
 		{name: "suppress called info", level: discordgo.LogInformational, message: "called", expected: true},
 		{name: "suppress done info", level: discordgo.LogInformational, message: "done", expected: true},
 		{name: "suppress exiting info", level: discordgo.LogInformational, message: "exiting", expected: true},
+		{name: "suppress voice channel start time update warning", level: discordgo.LogWarning, message: "unknown event: Op: 0, Seq: 14, Type: VOICE_CHANNEL_START_TIME_UPDATE, Data: {\"voice_start_time\":null}", expected: true},
+		{name: "suppress voice channel status update warning", level: discordgo.LogWarning, message: "unknown event: Op: 0, Seq: 15, Type: VOICE_CHANNEL_STATUS_UPDATE, Data: {\"status\":null}", expected: true},
+		{name: "keep other unknown event warnings", level: discordgo.LogWarning, message: "unknown event: Op: 0, Seq: 16, Type: SOME_FUTURE_EVENT, Data: {}", expected: false},
 		{name: "keep informative voice log", level: discordgo.LogInformational, message: "connecting to voice endpoint wss://example.discord.media", expected: false},
 		{name: "keep debug logs untouched", level: discordgo.LogDebug, message: "called", expected: false},
 	}

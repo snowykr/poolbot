@@ -1082,11 +1082,11 @@ func TestMigrateReplacesLegacyTTSUserVoiceWithVoiceKey(t *testing.T) {
 		t.Fatalf("failed while reading migrated tts_user_voices rows: %v", err)
 	}
 
-	if voiceKeys["user-1"] != "melo-female" {
-		t.Fatalf("expected user-1 legacy default voice_key to migrate to %q, got %q", "melo-female", voiceKeys["user-1"])
+	if voiceKeys["user-1"] != "edge-female" {
+		t.Fatalf("expected user-1 legacy default voice_key to migrate to %q, got %q", "edge-female", voiceKeys["user-1"])
 	}
-	if voiceKeys["user-2"] != "melo-female" {
-		t.Fatalf("expected user-2 legacy default voice_key to migrate to %q, got %q", "melo-female", voiceKeys["user-2"])
+	if voiceKeys["user-2"] != "edge-female" {
+		t.Fatalf("expected user-2 legacy default voice_key to migrate to %q, got %q", "edge-female", voiceKeys["user-2"])
 	}
 
 	if _, err := db.DB().Exec(`
@@ -1104,8 +1104,8 @@ func TestMigrateReplacesLegacyTTSUserVoiceWithVoiceKey(t *testing.T) {
 	`, "user-3", "guild-1").Scan(&defaultVoiceKey); err != nil {
 		t.Fatalf("failed to read default voice_key row: %v", err)
 	}
-	if defaultVoiceKey != "melo-female" {
-		t.Fatalf("expected default voice_key to be %q, got %q", "melo-female", defaultVoiceKey)
+	if defaultVoiceKey != "edge-female" {
+		t.Fatalf("expected default voice_key to be %q, got %q", "edge-female", defaultVoiceKey)
 	}
 
 	if _, err := db.DB().Exec(`
@@ -1122,7 +1122,83 @@ func TestMigrateReplacesLegacyTTSUserVoiceWithVoiceKey(t *testing.T) {
 		t.Fatal("expected unique (user_id, guild_id) constraint to remain in place after migration 015")
 	}
 
-	assertMigrationApplied(t, db.DB(), 16)
+	assertMigrationApplied(t, db.DB(), 15)
+}
+
+func TestMigrateRejectsUnsupportedLocalSchemaMigrationsHistory(t *testing.T) {
+	tc := newPostgresTestContainer(t)
+	legacyDB := tc.open(t)
+	defer func() {
+		_ = legacyDB.Close()
+	}()
+
+	createSchemaMigrationsTable(t, legacyDB)
+	markMigrationAppliedForTest(t, legacyDB, 16)
+
+	db, err := New(tc.dsn)
+	if err != nil {
+		t.Fatalf("failed to open database wrapper: %v", err)
+	}
+	defer func() {
+		_ = db.Close()
+	}()
+
+	err = db.Migrate()
+	if err == nil {
+		t.Fatal("expected Migrate to reject unsupported local schema_migrations history")
+	}
+	if !strings.Contains(err.Error(), "unsupported local schema_migrations history") {
+		t.Fatalf("expected generic local-history rejection error, got %v", err)
+	}
+	if !strings.Contains(err.Error(), incompatibleLocalMigrationHistoryResetGuidance) {
+		t.Fatalf("expected reset guidance in rejection error, got %v", err)
+	}
+}
+
+func TestMigrateRejectsIncompatibleLocalTTSVoiceSchemaWhenMigration15AlreadyMarkedApplied(t *testing.T) {
+	tc := newPostgresTestContainer(t)
+	legacyDB := tc.open(t)
+	defer func() {
+		_ = legacyDB.Close()
+	}()
+
+	applyEmbeddedMigration(t, legacyDB, "migrations/001_initial_schema.sql")
+	applyEmbeddedMigration(t, legacyDB, "migrations/002_add_tts_tables.sql")
+	applyEmbeddedMigration(t, legacyDB, "migrations/003_cleanup_mode_canonicalization.sql")
+	applyEmbeddedMigration(t, legacyDB, "migrations/004_add_channel_config_generation.sql")
+	applyEmbeddedMigration(t, legacyDB, "migrations/005_create_message_expiries.sql")
+	applyEmbeddedMigration(t, legacyDB, "migrations/006_add_message_expiries_pending_due_index.sql")
+	applyEmbeddedMigration(t, legacyDB, "migrations/007_add_message_expiries_deleting_state.sql")
+	applyEmbeddedMigration(t, legacyDB, "migrations/008_add_tts_access_config_and_role_grants.sql")
+	applyEmbeddedMigration(t, legacyDB, "migrations/009_add_tts_role_grant_state.sql")
+	applyEmbeddedMigration(t, legacyDB, "migrations/010_move_legacy_bot_role_to_external_tts_bot_user_id.sql")
+	applyEmbeddedMigration(t, legacyDB, "migrations/011_add_tts_external_bot_user_chat_role_distinct_check.sql")
+	applyEmbeddedMigration(t, legacyDB, "migrations/012_add_tts_role_grant_unconfirmed_state.sql")
+	applyEmbeddedMigration(t, legacyDB, "migrations/013_backfill_legacy_pending_tts_role_grants.sql")
+	applyEmbeddedMigration(t, legacyDB, "migrations/014_add_tts_channel_config_generation.sql")
+	createSchemaMigrationsTable(t, legacyDB)
+	for version := range 15 {
+		markMigrationAppliedForTest(t, legacyDB, version+1)
+	}
+
+	db, err := New(tc.dsn)
+	if err != nil {
+		t.Fatalf("failed to open database wrapper: %v", err)
+	}
+	defer func() {
+		_ = db.Close()
+	}()
+
+	err = db.Migrate()
+	if err == nil {
+		t.Fatal("expected Migrate to reject incompatible local tts_user_voices schema when migration 15 is already marked applied")
+	}
+	if !strings.Contains(err.Error(), "incompatible local tts_user_voices schema") {
+		t.Fatalf("expected generic schema rejection error, got %v", err)
+	}
+	if !strings.Contains(err.Error(), incompatibleLocalMigrationHistoryResetGuidance) {
+		t.Fatalf("expected reset guidance in rejection error, got %v", err)
+	}
 }
 
 func assertIndexDefinitionContains(t *testing.T, indexDefs map[string]string, indexName string, want string) {

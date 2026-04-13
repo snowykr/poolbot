@@ -9,7 +9,7 @@
 | 1B | Permission gate | delete without permission | delete command returns permission-denied embed and skips handler execution |
 | 1B | Permission gate | manage-messages permission | `checkUserPermissions` allows moderator permission |
 | 1B | Permission gate | named role permission | `checkUserPermissions` allows configured role names |
-| 1B | TTS routing | `/풀봇 tts 목소리` | TTS voice path bypasses admin-only gate and persists the three canonical choices in order (`Edge TTS 여성`, `Edge TTS 남성`, `MeloTTS 여성(느림, 비추천)`); save follow-up uses the external-mode explanatory copy when the guild is not in PoolBot self mode |
+| 1B | TTS routing | `/풀봇 tts 목소리` | TTS voice path bypasses admin-only gate and persists the three canonical choices in order (`Edge TTS 여성`, `Edge TTS 남성`, `gTTS 한국어(보조)`); save follow-up uses the external-mode explanatory copy when the guild is not in PoolBot self mode |
 | 1C | Immediate cleanup | invalid time input | `handleImmediateCleanup` reports validation error |
 | 1C | Immediate cleanup | full cleanup | `handleImmediateCleanup` reports full-delete success count |
 | 1C | Immediate cleanup | duration filter | `executeImmediateCleanup` deletes only messages within duration window |
@@ -39,7 +39,7 @@
 | 3B | TTS role gating | startup reconcile restores access | on startup the bot runs per-guild reconcile to grant roles to eligible voice occupants and remove tracked grants for inactive configs |
 | 3B | TTS role gating | live role membership resync boundary | live Discord role membership changes are only reflected after a voice-state, config-change, or startup reconcile; no privileged member-intent live resync |
 | 3B | TTS role gating | tracked vs manual role preservation | only bot-tracked grants are auto-removed; manually assigned chat-role holders are preserved |
-| 4A | TTS mode selection | `/풀봇 tts 봇` selects PoolBot self | selected-bot write keeps PoolBot as the active TTS bot, Melo playback mode stays enabled, and later ingress/playback use self-mode revalidation |
+| 4A | TTS mode selection | `/풀봇 tts 봇` selects PoolBot self | selected-bot write keeps PoolBot as the active TTS bot, direct playback mode stays enabled, and later ingress/playback use self-mode revalidation |
 | 4A | TTS mode selection | `/풀봇 tts 봇` selects external bot | selected-bot write switches playback mode away from PoolBot self, cancels in-memory self-mode sessions, and disables PoolBot voice participation |
 | 4A | TTS ingress/runtime | valid guild-text admission after cleanup | `onMessageCreate` finishes cleanup bookkeeping first, then admits a self-mode guild-text TTS job with snapshotted voice/config state |
 | 4A | TTS ingress/runtime | DM/thread/forum/stage/attachment-only rejection | admission fails closed for unsupported surfaces and non-readable payloads without remote Discord lookups |
@@ -49,7 +49,7 @@
 | 4B | TTS playback revalidation | author-moved drop | playback revalidation drops with the structured `author_moved` reason when the author leaves the snapshotted target channel |
 | 4B | TTS playback revalidation | config-generation mismatch drop | playback revalidation drops with the structured `config_generation_mismatch` reason when live TTS config diverges from the queued snapshot |
 | 4B | TTS playback revalidation | selected-bot-not-self drop | playback revalidation drops with the structured `selected_bot_not_self` reason when PoolBot is no longer the selected TTS bot |
-| 4B | TTS playback runtime | sidecar-not-ready drop | playback fails closed before connect/synth with the structured `sidecar_not_ready` reason when `/readyz?voice_key=melo-female` does not become ready in time |
+| 4B | TTS playback runtime | sidecar-not-ready drop | playback fails closed before connect/synth with the structured `sidecar_not_ready` reason when `/readyz?voice_key=gtts-ko` does not become ready in time |
 | 4B | TTS playback runtime | synth success/failure and ffmpeg failure | playback emits structured `synth_success`, `synth_failure`, and `ffmpeg_failure` reasons around the sidecar/encoder path |
 | 4B | TTS playback runtime | connect failure and playback completion | voice join/connect failures emit `connect_failure`, while successful streaming emits `playback_completion` with packet counts |
 | 4B | TTS playback runtime | idle disconnect after last playback | an otherwise idle guild playback session disconnects and clears its lock with the structured `idle_disconnect` reason after `TTS_PLAYBACK_IDLE_TIMEOUT` has elapsed since the last successful TTS playback |

@@ -11,9 +11,9 @@ import (
 	"time"
 )
 
-func TestMeloTTSClientWaitReadyPollsUntilReady(t *testing.T) {
+func TestSynthClientWaitReadyPollsUntilReady(t *testing.T) {
 	var gotPath string
-	client := NewMeloTTSClient("http://melotts.local", time.Second, &sequenceHTTPClient{
+	client := NewSynthClient("http://tts-server.local", time.Second, &sequenceHTTPClient{
 		onRequest: func(req *http.Request) {
 			gotPath = req.URL.RequestURI()
 		},
@@ -24,31 +24,31 @@ func TestMeloTTSClientWaitReadyPollsUntilReady(t *testing.T) {
 	})
 	client.pollInterval = time.Millisecond
 
-	if err := client.WaitReady(context.Background(), VoiceKeyMeloFemale); err != nil {
+	if err := client.WaitReady(context.Background(), VoiceKeyGTTSKo); err != nil {
 		t.Fatalf("WaitReady returned error: %v", err)
 	}
-	if gotPath != "/readyz?voice_key="+VoiceKeyMeloFemale {
+	if gotPath != "/readyz?voice_key="+VoiceKeyGTTSKo {
 		t.Fatalf("unexpected ready path: %s", gotPath)
 	}
 }
 
-func TestMeloTTSClientWaitReadyTimesOutAsNotReady(t *testing.T) {
-	client := NewMeloTTSClient("http://melotts.local", time.Second, &sequenceHTTPClient{
+func TestSynthClientWaitReadyTimesOutAsNotReady(t *testing.T) {
+	client := NewSynthClient("http://tts-server.local", time.Second, &sequenceHTTPClient{
 		responses: []*http.Response{newHTTPResponse(http.StatusServiceUnavailable, `{"status":"loading"}`)},
 	})
 	client.pollInterval = time.Millisecond
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Millisecond)
 	defer cancel()
-	err := client.WaitReady(ctx, VoiceKeyMeloFemale)
-	if !errors.Is(err, ErrSidecarNotReady) {
-		t.Fatalf("expected ErrSidecarNotReady, got %v", err)
+	err := client.WaitReady(ctx, VoiceKeyGTTSKo)
+	if !errors.Is(err, ErrSynthServiceNotReady) {
+		t.Fatalf("expected ErrSynthServiceNotReady, got %v", err)
 	}
 }
 
-func TestMeloTTSClientWaitReadyAllowsEdgeVoiceImmediately(t *testing.T) {
+func TestSynthClientWaitReadyAllowsEdgeVoiceImmediately(t *testing.T) {
 	var gotPath string
-	client := NewMeloTTSClient("http://melotts.local", time.Second, &sequenceHTTPClient{
+	client := NewSynthClient("http://tts-server.local", time.Second, &sequenceHTTPClient{
 		onRequest: func(req *http.Request) {
 			gotPath = req.URL.RequestURI()
 		},
@@ -63,11 +63,11 @@ func TestMeloTTSClientWaitReadyAllowsEdgeVoiceImmediately(t *testing.T) {
 	}
 }
 
-func TestMeloTTSClientSynthesizePostsExpectedPayload(t *testing.T) {
+func TestSynthClientSynthesizePostsExpectedPayload(t *testing.T) {
 	var gotMethod string
 	var gotPath string
 	var gotBody string
-	client := NewMeloTTSClient("http://melotts.local", time.Second, roundTripFunc(func(req *http.Request) (*http.Response, error) {
+	client := NewSynthClient("http://tts-server.local", time.Second, roundTripFunc(func(req *http.Request) (*http.Response, error) {
 		body, err := io.ReadAll(req.Body)
 		if err != nil {
 			return nil, err
@@ -78,14 +78,14 @@ func TestMeloTTSClientSynthesizePostsExpectedPayload(t *testing.T) {
 		return newHTTPResponse(http.StatusOK, "RIFF-WAVE"), nil
 	}))
 
-	audio, err := client.Synthesize(context.Background(), SynthesizeRequest{Text: "안녕하세요", VoiceKey: "kr-default", Speed: 1.0})
+	audio, err := client.Synthesize(context.Background(), SynthesizeRequest{Text: "안녕하세요", VoiceKey: VoiceKeyGTTSKo, Speed: 1.0})
 	if err != nil {
 		t.Fatalf("Synthesize returned error: %v", err)
 	}
 	if gotMethod != http.MethodPost || gotPath != "/synthesize" {
 		t.Fatalf("unexpected request %s %s", gotMethod, gotPath)
 	}
-	if !strings.Contains(gotBody, `"text":"안녕하세요"`) || !strings.Contains(gotBody, `"voice_key":"kr-default"`) || !strings.Contains(gotBody, `"speed":1`) {
+	if !strings.Contains(gotBody, `"text":"안녕하세요"`) || !strings.Contains(gotBody, `"voice_key":"`+VoiceKeyGTTSKo+`"`) || !strings.Contains(gotBody, `"speed":1`) {
 		t.Fatalf("unexpected request body: %s", gotBody)
 	}
 	if string(audio) != "RIFF-WAVE" {
@@ -93,14 +93,14 @@ func TestMeloTTSClientSynthesizePostsExpectedPayload(t *testing.T) {
 	}
 }
 
-func TestMeloTTSClientSynthesizePostsCanonicalSupportedVoiceKeys(t *testing.T) {
+func TestSynthClientSynthesizePostsCanonicalSupportedVoiceKeys(t *testing.T) {
 	tests := []struct {
 		name     string
 		voiceKey string
 	}{
 		{name: "edge female", voiceKey: VoiceKeyEdgeFemale},
 		{name: "edge male", voiceKey: VoiceKeyEdgeMale},
-		{name: "melo female", voiceKey: VoiceKeyMeloFemale},
+		{name: "gtts ko", voiceKey: VoiceKeyGTTSKo},
 	}
 
 	for _, tt := range tests {
@@ -108,7 +108,7 @@ func TestMeloTTSClientSynthesizePostsCanonicalSupportedVoiceKeys(t *testing.T) {
 			var gotMethod string
 			var gotPath string
 			var gotBody string
-			client := NewMeloTTSClient("http://melotts.local", time.Second, roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			client := NewSynthClient("http://tts-server.local", time.Second, roundTripFunc(func(req *http.Request) (*http.Response, error) {
 				body, err := io.ReadAll(req.Body)
 				if err != nil {
 					return nil, err
@@ -136,14 +136,14 @@ func TestMeloTTSClientSynthesizePostsCanonicalSupportedVoiceKeys(t *testing.T) {
 	}
 }
 
-func TestMeloTTSClientSynthesize(t *testing.T) {
-	TestMeloTTSClientSynthesizePostsExpectedPayload(t)
+func TestSynthClientSynthesize(t *testing.T) {
+	TestSynthClientSynthesizePostsExpectedPayload(t)
 }
 
-func TestMeloTTSClientSynthesizeUnsupportedVoiceReturnsHTTPStatusError(t *testing.T) {
-	const boundedErrorBody = `{"detail":"voice_key must be one of edge-female, edge-male, melo-female"}`
+func TestSynthClientSynthesizeUnsupportedVoiceReturnsHTTPStatusError(t *testing.T) {
+	const boundedErrorBody = `{"detail":"voice_key must be one of edge-female, edge-male, gtts-ko"}`
 	var gotBody string
-	client := NewMeloTTSClient("http://melotts.local", time.Second, roundTripFunc(func(req *http.Request) (*http.Response, error) {
+	client := NewSynthClient("http://tts-server.local", time.Second, roundTripFunc(func(req *http.Request) (*http.Response, error) {
 		body, err := io.ReadAll(req.Body)
 		if err != nil {
 			return nil, err
@@ -174,13 +174,13 @@ func TestMeloTTSClientSynthesizeUnsupportedVoiceReturnsHTTPStatusError(t *testin
 	}
 }
 
-func TestMeloTTSClientSynthesizeHonorsTimeout(t *testing.T) {
-	client := NewMeloTTSClient("http://melotts.local", 5*time.Millisecond, roundTripFunc(func(req *http.Request) (*http.Response, error) {
+func TestSynthClientSynthesizeHonorsTimeout(t *testing.T) {
+	client := NewSynthClient("http://tts-server.local", 5*time.Millisecond, roundTripFunc(func(req *http.Request) (*http.Response, error) {
 		<-req.Context().Done()
 		return nil, req.Context().Err()
 	}))
 
-	_, err := client.Synthesize(context.Background(), SynthesizeRequest{Text: "안녕하세요", VoiceKey: "kr-default", Speed: 1.0})
+	_, err := client.Synthesize(context.Background(), SynthesizeRequest{Text: "안녕하세요", VoiceKey: VoiceKeyGTTSKo, Speed: 1.0})
 	if !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("expected deadline exceeded, got %v", err)
 	}

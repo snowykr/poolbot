@@ -30,7 +30,7 @@ const ttsVoiceSaveExternalMessage = "목소리 설정을 저장했어요. 이 �
 var ttsVoiceChoices = []*discordgo.ApplicationCommandOptionChoice{
 	{Name: "Edge TTS 여성", Value: tts.VoiceKeyEdgeFemale},
 	{Name: "Edge TTS 남성", Value: tts.VoiceKeyEdgeMale},
-	{Name: "MeloTTS 여성(느림, 비추천)", Value: tts.VoiceKeyMeloFemale},
+	{Name: "gTTS 한국어(보조)", Value: tts.VoiceKeyGTTSKo},
 }
 
 func ttsVoiceDisplayName(voiceKey string) string {
@@ -39,8 +39,8 @@ func ttsVoiceDisplayName(voiceKey string) string {
 		return "Edge TTS 여성"
 	case tts.VoiceKeyEdgeMale:
 		return "Edge TTS 남성"
-	case tts.VoiceKeyMeloFemale:
-		return "MeloTTS 여성(느림, 비추천)"
+	case tts.VoiceKeyGTTSKo:
+		return "gTTS 한국어(보조)"
 	default:
 		return "Edge TTS 여성"
 	}

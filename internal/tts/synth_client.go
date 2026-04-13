@@ -1,4 +1,4 @@
-// Package tts provides the HTTP client seam for the Melo TTS sidecar.
+// Package tts provides the HTTP client seam for the synth service.
 package tts
 
 import (
@@ -19,22 +19,22 @@ const (
 	defaultSynthesisSpeed    = 1.0
 )
 
-// ErrSidecarNotReady reports that the Melo sidecar failed to become ready before the caller's deadline.
-var ErrSidecarNotReady = errors.New("melo tts sidecar not ready")
+// ErrSynthServiceNotReady reports that the synth service failed to become ready before the caller's deadline.
+var ErrSynthServiceNotReady = errors.New("tts synth service not ready")
 
-// HTTPClient is the minimal HTTP transport interface used by the Melo client.
+// HTTPClient is the minimal HTTP transport interface used by the synth client.
 type HTTPClient interface {
 	Do(req *http.Request) (*http.Response, error)
 }
 
-// SynthesizeRequest is the fixed request payload for the Melo `/synthesize` endpoint.
+// SynthesizeRequest is the fixed request payload for the `/synthesize` endpoint.
 type SynthesizeRequest struct {
 	Text     string
 	VoiceKey string
 	Speed    float64
 }
 
-// HTTPStatusError captures non-200 responses returned by the Melo HTTP API.
+// HTTPStatusError captures non-200 responses returned by the synth HTTP API.
 type HTTPStatusError struct {
 	Operation  string
 	StatusCode int
@@ -43,30 +43,30 @@ type HTTPStatusError struct {
 
 func (e *HTTPStatusError) Error() string {
 	if e == nil {
-		return "melo tts http status error"
+		return "tts synth http status error"
 	}
 	body := strings.TrimSpace(e.Body)
 	if body == "" {
-		return fmt.Sprintf("melo tts %s returned status %d", e.Operation, e.StatusCode)
+		return fmt.Sprintf("tts synth %s returned status %d", e.Operation, e.StatusCode)
 	}
-	return fmt.Sprintf("melo tts %s returned status %d: %s", e.Operation, e.StatusCode, body)
+	return fmt.Sprintf("tts synth %s returned status %d: %s", e.Operation, e.StatusCode, body)
 }
 
-// MeloTTSClient is the bounded HTTP client used by the playback runtime.
-type MeloTTSClient struct {
+// SynthClient is the bounded HTTP client used by the playback runtime.
+type SynthClient struct {
 	baseURL      string
 	synthTimeout time.Duration
 	httpClient   HTTPClient
 	pollInterval time.Duration
 }
 
-// NewMeloTTSClient constructs a MeloTTSClient for the configured sidecar base URL.
-func NewMeloTTSClient(baseURL string, synthTimeout time.Duration, httpClient HTTPClient) *MeloTTSClient {
+// NewSynthClient constructs a SynthClient for the configured synth-service base URL.
+func NewSynthClient(baseURL string, synthTimeout time.Duration, httpClient HTTPClient) *SynthClient {
 	baseURL = strings.TrimRight(strings.TrimSpace(baseURL), "/")
 	if httpClient == nil {
 		httpClient = &http.Client{}
 	}
-	return &MeloTTSClient{
+	return &SynthClient{
 		baseURL:      baseURL,
 		synthTimeout: synthTimeout,
 		httpClient:   httpClient,
@@ -74,8 +74,8 @@ func NewMeloTTSClient(baseURL string, synthTimeout time.Duration, httpClient HTT
 	}
 }
 
-// WaitReady polls `/readyz` until the sidecar reports readiness for the requested voice or the context expires.
-func (c *MeloTTSClient) WaitReady(ctx context.Context, voiceKey string) error {
+// WaitReady polls `/readyz` until the synth service reports readiness for the requested voice or the context expires.
+func (c *SynthClient) WaitReady(ctx context.Context, voiceKey string) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -84,7 +84,7 @@ func (c *MeloTTSClient) WaitReady(ctx context.Context, voiceKey string) error {
 	}
 	voiceKey = strings.TrimSpace(voiceKey)
 	if voiceKey == "" {
-		return fmt.Errorf("melo tts ready voice key is required")
+		return fmt.Errorf("tts synth ready voice key is required")
 	}
 
 	ticker := time.NewTicker(c.effectivePollInterval())
@@ -103,16 +103,16 @@ func (c *MeloTTSClient) WaitReady(ctx context.Context, voiceKey string) error {
 		select {
 		case <-ctx.Done():
 			if lastErr != nil {
-				return fmt.Errorf("%w: %v", ErrSidecarNotReady, lastErr)
+				return fmt.Errorf("%w: %v", ErrSynthServiceNotReady, lastErr)
 			}
-			return fmt.Errorf("%w: %v", ErrSidecarNotReady, ctx.Err())
+			return fmt.Errorf("%w: %v", ErrSynthServiceNotReady, ctx.Err())
 		case <-ticker.C:
 		}
 	}
 }
 
 // Synthesize sends a bounded `/synthesize` request and returns the raw WAV payload.
-func (c *MeloTTSClient) Synthesize(ctx context.Context, req SynthesizeRequest) ([]byte, error) {
+func (c *SynthClient) Synthesize(ctx context.Context, req SynthesizeRequest) ([]byte, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -122,10 +122,10 @@ func (c *MeloTTSClient) Synthesize(ctx context.Context, req SynthesizeRequest) (
 	req.Text = strings.TrimSpace(req.Text)
 	req.VoiceKey = strings.TrimSpace(req.VoiceKey)
 	if req.Text == "" {
-		return nil, fmt.Errorf("melo tts synthesis text is required")
+		return nil, fmt.Errorf("tts synth synthesis text is required")
 	}
 	if req.VoiceKey == "" {
-		return nil, fmt.Errorf("melo tts synthesis voice key is required")
+		return nil, fmt.Errorf("tts synth synthesis voice key is required")
 	}
 	if req.Speed == 0 {
 		req.Speed = defaultSynthesisSpeed
@@ -143,24 +143,24 @@ func (c *MeloTTSClient) Synthesize(ctx context.Context, req SynthesizeRequest) (
 		"speed":     req.Speed,
 	})
 	if err != nil {
-		return nil, fmt.Errorf("marshal melo tts synthesis request: %w", err)
+		return nil, fmt.Errorf("marshal tts synth synthesis request: %w", err)
 	}
 
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL+"/synthesize", bytes.NewReader(payload))
 	if err != nil {
-		return nil, fmt.Errorf("build melo tts synthesis request: %w", err)
+		return nil, fmt.Errorf("build tts synth synthesis request: %w", err)
 	}
 	httpReq.Header.Set("Content-Type", "application/json")
 
 	resp, err := c.httpClient.Do(httpReq)
 	if err != nil {
-		return nil, fmt.Errorf("send melo tts synthesis request: %w", err)
+		return nil, fmt.Errorf("send tts synth synthesis request: %w", err)
 	}
 	defer closeResponseBody(resp.Body)
 
 	body, readErr := io.ReadAll(resp.Body)
 	if readErr != nil {
-		return nil, fmt.Errorf("read melo tts synthesis response: %w", readErr)
+		return nil, fmt.Errorf("read tts synth synthesis response: %w", readErr)
 	}
 	if resp.StatusCode != http.StatusOK {
 		return nil, &HTTPStatusError{Operation: "synthesize", StatusCode: resp.StatusCode, Body: string(body)}
@@ -169,11 +169,11 @@ func (c *MeloTTSClient) Synthesize(ctx context.Context, req SynthesizeRequest) (
 	return body, nil
 }
 
-func (c *MeloTTSClient) checkReadyOnce(ctx context.Context, voiceKey string) (bool, error) {
+func (c *SynthClient) checkReadyOnce(ctx context.Context, voiceKey string) (bool, error) {
 	readyURL := c.baseURL + "/readyz?voice_key=" + url.QueryEscape(voiceKey)
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodGet, readyURL, nil)
 	if err != nil {
-		return false, fmt.Errorf("build melo tts ready request: %w", err)
+		return false, fmt.Errorf("build tts synth ready request: %w", err)
 	}
 
 	resp, err := c.httpClient.Do(httpReq)
@@ -188,31 +188,31 @@ func (c *MeloTTSClient) checkReadyOnce(ctx context.Context, voiceKey string) (bo
 
 	body, readErr := io.ReadAll(resp.Body)
 	if readErr != nil {
-		return false, fmt.Errorf("read melo tts ready response: %w", readErr)
+		return false, fmt.Errorf("read tts synth ready response: %w", readErr)
 	}
 
 	return false, &HTTPStatusError{Operation: "readyz", StatusCode: resp.StatusCode, Body: string(body)}
 }
 
-func (c *MeloTTSClient) effectivePollInterval() time.Duration {
+func (c *SynthClient) effectivePollInterval() time.Duration {
 	if c != nil && c.pollInterval > 0 {
 		return c.pollInterval
 	}
 	return defaultReadyPollInterval
 }
 
-func (c *MeloTTSClient) validate() error {
+func (c *SynthClient) validate() error {
 	if c == nil {
-		return fmt.Errorf("melo tts client is nil")
+		return fmt.Errorf("tts synth client is nil")
 	}
 	if strings.TrimSpace(c.baseURL) == "" {
-		return fmt.Errorf("melo tts base URL is required")
+		return fmt.Errorf("tts synth base URL is required")
 	}
 	if _, err := url.ParseRequestURI(c.baseURL); err != nil {
-		return fmt.Errorf("melo tts base URL is invalid: %w", err)
+		return fmt.Errorf("tts synth base URL is invalid: %w", err)
 	}
 	if c.httpClient == nil {
-		return fmt.Errorf("melo tts http client is required")
+		return fmt.Errorf("tts synth http client is required")
 	}
 	return nil
 }
