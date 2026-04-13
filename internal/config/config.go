@@ -6,9 +6,11 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/joho/godotenv"
+	"poolbot/internal/tts"
 )
 
 // Config holds all application configuration values loaded from environment variables.
@@ -154,10 +156,7 @@ func Load() (*Config, error) {
 		return nil, err
 	}
 
-	ttsDefaultVoiceKey := os.Getenv("TTS_DEFAULT_VOICE_KEY")
-	if ttsDefaultVoiceKey == "" {
-		ttsDefaultVoiceKey = "kr-default"
-	}
+	ttsDefaultVoiceKey := normalizeConfiguredDefaultVoiceKey(os.Getenv("TTS_DEFAULT_VOICE_KEY"))
 
 	return &Config{
 		DiscordToken:             token,
@@ -178,6 +177,21 @@ func Load() (*Config, error) {
 		TTSQueueCapacityPerGuild: ttsQueueCapacityPerGuild,
 		TTSDefaultVoiceKey:       ttsDefaultVoiceKey,
 	}, nil
+}
+
+func normalizeConfiguredDefaultVoiceKey(voiceKey string) string {
+	trimmed := strings.TrimSpace(voiceKey)
+	if trimmed == "" {
+		return tts.VoiceKeyMeloFemale
+	}
+	if trimmed == tts.LegacyVoiceKeyKRDefault {
+		return tts.VoiceKeyMeloFemale
+	}
+	if tts.IsCanonicalVoiceKey(trimmed) {
+		return trimmed
+	}
+
+	return tts.VoiceKeyMeloFemale
 }
 
 func loadDurationEnv(key string, defaultValue time.Duration) (time.Duration, error) {

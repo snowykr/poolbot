@@ -5,6 +5,8 @@ import (
 	"path/filepath"
 	"testing"
 	"time"
+
+	"poolbot/internal/tts"
 )
 
 func withWorkingDir(t *testing.T, dir string) {
@@ -97,11 +99,56 @@ func TestLoadAppliesDefaultsForOptionalValues(t *testing.T) {
 	if cfg.OpusEncoderTimeout != 10*time.Second || cfg.TTSPlaybackIdleTimeout != 20*time.Second {
 		t.Fatalf("unexpected playback timeout defaults: %+v", cfg)
 	}
-	if cfg.TTSQueueCapacityPerGuild != 32 || cfg.TTSDefaultVoiceKey != "kr-default" {
+	if cfg.TTSQueueCapacityPerGuild != 32 || cfg.TTSDefaultVoiceKey != tts.VoiceKeyMeloFemale {
 		t.Fatalf("unexpected TTS playback defaults: %+v", cfg)
 	}
 	if got := cfg.DatabaseDSN(); got != "host=localhost port=5432 user=poolbot password=secret dbname=poolbot sslmode=disable" {
 		t.Fatalf("unexpected DSN %q", got)
+	}
+}
+
+func TestLoadMapsLegacyVoiceAliasDefaultToMeloFemale(t *testing.T) {
+	withWorkingDir(t, t.TempDir())
+	t.Setenv("DISCORD_TOKEN", "token")
+	t.Setenv("DATABASE_PASSWORD", "secret")
+	t.Setenv("TTS_DEFAULT_VOICE_KEY", tts.LegacyVoiceKeyKRDefault)
+
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("Load returned error: %v", err)
+	}
+	if cfg.TTSDefaultVoiceKey != tts.VoiceKeyMeloFemale {
+		t.Fatalf("expected legacy alias default %q to map to %q, got %q", tts.LegacyVoiceKeyKRDefault, tts.VoiceKeyMeloFemale, cfg.TTSDefaultVoiceKey)
+	}
+}
+
+func TestLoadFallsBackInvalidVoiceDefaultToMeloFemale(t *testing.T) {
+	withWorkingDir(t, t.TempDir())
+	t.Setenv("DISCORD_TOKEN", "token")
+	t.Setenv("DATABASE_PASSWORD", "secret")
+	t.Setenv("TTS_DEFAULT_VOICE_KEY", "kr-custom")
+
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("Load returned error: %v", err)
+	}
+	if cfg.TTSDefaultVoiceKey != tts.VoiceKeyMeloFemale {
+		t.Fatalf("expected invalid voice default to fall back to %q, got %q", tts.VoiceKeyMeloFemale, cfg.TTSDefaultVoiceKey)
+	}
+}
+
+func TestLoadKeepsCanonicalVoiceDefault(t *testing.T) {
+	withWorkingDir(t, t.TempDir())
+	t.Setenv("DISCORD_TOKEN", "token")
+	t.Setenv("DATABASE_PASSWORD", "secret")
+	t.Setenv("TTS_DEFAULT_VOICE_KEY", tts.VoiceKeyEdgeMale)
+
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("Load returned error: %v", err)
+	}
+	if cfg.TTSDefaultVoiceKey != tts.VoiceKeyEdgeMale {
+		t.Fatalf("expected canonical voice default %q, got %q", tts.VoiceKeyEdgeMale, cfg.TTSDefaultVoiceKey)
 	}
 }
 
