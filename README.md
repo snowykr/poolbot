@@ -13,9 +13,9 @@ PoolBot은 디스코드 채널에서 오래된 메시지를 자동으로 정리�
 
 ### TTS (Text-to-Speech) 기능
 - **TTS 채널 설정**: 특정 채널에서 TTS 기능 활성화 (서버 관리자 또는 관리자/풀봇/봇/봇 관리자/봇관리자 역할 전용)
-- **기본 목소리 설정**: 사용자마다 `기본한국어`(`kr-default`) 한 가지 목소리 선택 가능
+- **목소리 설정**: 사용자마다 `edge-female`(여성), `edge-male`(남성), `melo-female`(Melo) 중 하나를 선택 가능
 - **선택된 TTS 봇 설정**: PoolBot 자신 또는 다른 봇 계정을 활성 TTS 봇으로 선택 가능
-- **실제 Melo 재생 경로**: PoolBot self 모드에서는 `poolbot_melotts` 사이드카와 `ffmpeg/libopus`를 통해 Discord 음성 채널에 바로 재생
+- **실제 재생 경로**: PoolBot self 모드에서는 설정된 목소리에 따라 `edge-tts` (Edge 기반) 또는 `poolbot_melotts` 사이드카 (Melo 기반)를 거쳐 `ffmpeg/libopus`를 통해 Discord 음성 채널에 바로 재생
 
 ## 임시 의존성 공지
 
@@ -85,7 +85,7 @@ TZ=Asia/Seoul
 
 ### 3-A. Docker를 사용한 실행 (권장)
 
-`docker compose`를 사용하면 PostgreSQL, Melo TTS 사이드카, PoolBot 런타임을 같은 네트워크에서 실행할 수 있습니다:
+`docker compose`를 사용하면 PostgreSQL, TTS 사이드카(Melo/Edge 호환), PoolBot 런타임을 같은 네트워크에서 실행할 수 있습니다:
 
 ```bash
 # .env 준비
@@ -100,11 +100,11 @@ docker compose build poolbot poolbot_melotts
 # PostgreSQL + Melo TTS 사이드카 먼저 기동
 docker compose up -d poolbot_postgresql poolbot_melotts
 
-# Melo 준비 상태 확인 (/readyz 가 200 이 될 때까지 대기)
+# 사이드카 liveness 확인 (`/healthz` 가 200 이 될 때까지 대기)
 docker compose exec -T poolbot_melotts python - <<'PY'
 import sys, time, urllib.request
 deadline = time.time() + 180
-url = 'http://localhost:8080/readyz'
+url = 'http://localhost:8080/healthz'
 while time.time() < deadline:
     try:
         with urllib.request.urlopen(url) as resp:
@@ -136,7 +136,7 @@ docker compose down -v
 
 **Docker Compose 실행 흐름:**
 1. `poolbot_postgresql` 컨테이너 시작 (PostgreSQL 16 Alpine)
-2. `poolbot_melotts` 컨테이너가 Korean Melo 모델을 preload 하고 `/readyz` 를 노출
+2. `poolbot_melotts` 컨테이너가 Korean Melo 모델을 preload 하고 `/healthz`(liveness), `/readyz`(capability-aware readiness) 를 노출
 3. PostgreSQL 헬스체크 통과 후 `poolbot` 컨테이너 시작
 4. PoolBot이 데이터베이스 연결 및 마이그레이션을 수행
 5. TTS 재생 시점에만 PoolBot이 Melo sidecar 준비 상태를 대기하고 음성 채널에 접속
@@ -205,7 +205,7 @@ make docker-logs  # 컨테이너 로그 확인
 
 ### 4-A. 저장소 기준 검증 명령
 
-Task 9 기준의 저장소 검증은 아래 순서를 그대로 사용합니다.
+Task 8 기준의 저장소 검증은 아래 순서를 그대로 사용합니다.
 
 ```bash
 go mod tidy
@@ -216,10 +216,12 @@ make lint
 docker compose config
 docker compose build poolbot poolbot_melotts
 docker compose up -d poolbot_postgresql poolbot_melotts
+
+# Sidecar liveness check
 docker compose exec -T poolbot_melotts python - <<'PY'
 import sys, time, urllib.request
 deadline = time.time() + 180
-url = 'http://localhost:8080/readyz'
+url = 'http://localhost:8080/healthz'
 while time.time() < deadline:
     try:
         with urllib.request.urlopen(url) as resp:
@@ -230,6 +232,27 @@ while time.time() < deadline:
     time.sleep(2)
 sys.exit(1)
 PY
+
+docker compose exec -T poolbot_melotts python - <<'PY'
+import sys, time, urllib.request
+deadline = time.time() + 180
+url = 'http://localhost:8080/readyz?voice_key=melo-female'
+while time.time() < deadline:
+    try:
+        with urllib.request.urlopen(url) as resp:
+            if resp.status == 200:
+                sys.exit(0)
+    except Exception:
+        pass
+    time.sleep(2)
+sys.exit(1)
+PY
+
+# Sidecar synth-contract check (Edge/Melo)
+docker compose exec -T poolbot_melotts python /app/test_readyz_unit.py
+docker compose exec -T poolbot_melotts python /app/test_app.py
+
+# Opus encoder check
 docker compose run --rm poolbot ffmpeg -hide_banner -encoders | grep libopus
 ```
 
@@ -362,25 +385,27 @@ docker compose up -d
 ```
 /풀봇 tts 채널 채널:[채널 선택]
 ```
-PoolBot이 읽을 텍스트 채널을 저장합니다. 이 명령만으로는 PoolBot 재생 모드가 켜지지 않으며, PoolBot으로 Melo TTS를 재생하려면 아래의 `/풀봇 tts 봇` 명령으로 PoolBot 자신도 선택해야 합니다.
+PoolBot이 읽을 텍스트 채널을 저장합니다. 이 명령만으로는 PoolBot 재생 모드가 켜지지 않으며, PoolBot이 직접 재생하도록 하려면 아래의 `/풀봇 tts 봇` 명령으로 PoolBot 자신도 선택해야 합니다.
 
 **TTS 봇 설정 (서버 관리자 또는 관리자/풀봇/봇/봇 관리자/봇관리자 역할 전용):**
 ```
 /풀봇 tts 봇 봇:[봇 계정 선택]
 ```
-PoolBot 자신을 선택하면 Melo TTS와 PoolBot 음성 참여가 활성화됩니다. 다른 봇을 선택하면 PoolBot은 음성 채널에 참가하지 않고 Melo 재생도 수행하지 않습니다.
+PoolBot 자신을 선택하면 PoolBot이 음성 채널에 참여하여 TTS를 직접 재생합니다. 다른 봇을 선택하면 PoolBot은 음성 채널에 참여하지 않습니다.
 
 **TTS 목소리 설정 (모든 사용자):**
 ```
-/풀봇 tts 목소리 선택:[기본한국어]
+/풀봇 tts 목소리 선택:[edge-female/edge-male/melo-female]
 ```
-자신의 메시지가 읽힐 때 사용할 기본 Melo 목소리를 저장합니다. 현재 선택지는 `기본한국어` 하나뿐입니다.
+자신의 메시지가 읽힐 때 사용할 목소리를 저장합니다. PoolBot self 모드에서는 설정된 목소리에 따라 Edge TTS 또는 Melo TTS 엔진을 사용하여 재생합니다. 현재 `edge-female`(Edge 여성), `edge-male`(Edge 남성), `melo-female`(Melo 여성) 세 가지 선택지가 제공됩니다.
+
+기본 목소리는 `TTS_DEFAULT_VOICE_KEY` 환경 변수로 제어하며, 저장소 기본값은 `melo-female` 입니다. 이렇게 두면 로컬 Melo sidecar만으로도 기본 경로가 동작하고, `edge-female` / `edge-male` 은 필요할 때만 사용됩니다. 기존 설치에서 남아 있을 수 있는 레거시 값 `kr-default` 도 이제 같은 로컬 기본값인 `melo-female` 로 해석됩니다.
 
 **사용 예시:**
 ```
 /풀봇 tts 채널 채널:#voice-chat
 /풀봇 tts 봇 봇:@PoolBot
-/풀봇 tts 목소리 선택:기본한국어
+/풀봇 tts 목소리 선택:melo-female
 ```
 
 > **참고**: 이 문서에서 말하는 “재생 모드”는 TTS 봇 선택에 따른 동작 상태이고, “접근 제어 상태”는 채널/봇/채팅역할 구성이 완성됐는지를 뜻합니다. 둘은 별개입니다.
@@ -396,12 +421,12 @@ PoolBot 자신을 선택하면 Melo TTS와 PoolBot 음성 참여가 활성화됩
 
 설명 및 운영 규칙:
 
-- `/풀봇 tts 봇`은 구성에서 선택된 TTS 봇 계정 ID를 저장합니다. PoolBot 자신을 선택하면 Melo TTS가 활성화되고 PoolBot이 TTS 봇으로 동작합니다. 다른 봇을 선택하면 Melo TTS와 PoolBot의 음성 참여가 비활성화되고, 선택한 봇이 TTS 봇이 됩니다. 선택한 계정은 서버 멤버여야 하고 실제 Discord 봇 계정이어야 합니다. 명령 성공 후에는 startup/config reconcile이 예약되어 실제 권한 동기화가 시도됩니다.
+- `/풀봇 tts 봇`은 구성에서 선택된 TTS 봇 계정 ID를 저장합니다. PoolBot 자신을 선택하면 PoolBot이 TTS 봇으로 동작하며 음성 채널에 참여합니다. 다른 봇을 선택하면 PoolBot의 음성 참여가 비활성화되고, 선택한 봇이 TTS 봇이 됩니다. 선택한 계정은 서버 멤버여야 하고 실제 Discord 봇 계정이어야 합니다. 명령 성공 후에는 startup/config reconcile이 예약되어 실제 권한 동기화가 시도됩니다.
 - `/풀봇 tts 채널`, `/풀봇 tts 봇`, `/풀봇 tts 채팅역할`은 서버 관리자 권한 또는 `관리자`, `풀봇`, `봇`, `봇 관리자`, `봇관리자` 역할을 가진 운영자만 사용할 수 있습니다.
 - `/풀봇 tts 채팅역할`은 채팅 역할(chat role) ID를 저장하며, 이 명령은 봇이 해당 역할을 관리할 수 있는지 확인합니다. 즉, 봇은 서버에서 `Manage Roles` 권한을 가지고 있어야 하고, 봇의 최상위 역할이 설정된 채팅 역할보다 높은 위치에 있어야 합니다. 관리 불가능한 역할은 거부됩니다.
 - 봇이 역할을 멤버에게 부여하려면 런타임에 봇 계정이 `Manage Roles` 권한을 가지고 있어야 합니다. 권한이 없거나 역할 계층이 적절하지 않으면 해당 채팅 역할 설정은 저장되지 않습니다.
 - 부분 구성(예: 채널 ID만 설정되거나 역할 ID만 설정된 경우)은 데이터베이스에 그대로 저장됩니다. 그러나 채널 ID, 선택된 TTS 봇 사용자 ID, 채팅 역할 ID 세 가지가 모두 갖춰지기 전에는 역할 부여 및 해제 기능은 비활성 상태로 남습니다. 즉, 불완전한 구성은 보존되지만 동작하지 않습니다.
-- 시작 시 복구(startup reconciliation): 봇은 시작 과정에서 모든 저장된 TTS 구성에 대해 조정 작업을 실행합니다. 선택된 TTS 봇이 PoolBot 자신이면 Melo TTS 활성 모드로 간주하고, 외부 봇이면 선택된 봇이 음성 참여의 기준이 됩니다. 봇이 아직 어떤 음성 채널에도 들어가 있지 않은 idle 상태라면, 현재 서버의 모든 음성 채널에 참가 중인 일반 사용자들에게 채팅 역할을 부여합니다. 선택된 TTS 봇이 특정 음성 채널에 들어가 있으면, 그 시점부터는 해당 봇과 같은 음성 채널에 있는 일반 사용자만 채팅 역할을 유지하거나 새로 받습니다. 봇이 음성 채널에서 나가면 다시 idle 상태로 돌아가며 전체 음성 참가자 기준으로 접근 권한이 확장됩니다. 일반 사용자가 음성 채널에서 나가거나 더 이상 대상 음성 채널에 속하지 않게 되면 해당 사용자의 추적된 채팅 역할은 회수됩니다. 다만 디스코드 멤버 정보가 sparse/incomplete 상태라면, 해당 사용자는 hydration이 따라잡을 때까지 역할 부여와 회수 판단에서 모두 제외됩니다. 이 재동기화는 구성 변경이나 음성 상태 변경 이벤트에서도 트리거됩니다.
+- 시작 시 복구(startup reconciliation): 봇은 시작 과정에서 모든 저장된 TTS 구성에 대해 조정 작업을 실행합니다. 선택된 TTS 봇이 PoolBot 자신이면 직접 재생 모드로 간주하고, 외부 봇이면 선택된 봇이 음성 참여의 기준이 됩니다. 봇이 아직 어떤 음성 채널에도 들어가 있지 않은 idle 상태라면, 현재 서버의 모든 음성 채널에 참가 중인 일반 사용자들에게 채팅 역할을 부여합니다. 선택된 TTS 봇이 특정 음성 채널에 들어가 있으면, 그 시점부터는 해당 봇과 같은 음성 채널에 있는 일반 사용자만 채팅 역할을 유지하거나 새로 받습니다. 봇이 음성 채널에서 나가면 다시 idle 상태로 돌아가며 전체 음성 참가자 기준으로 접근 권한이 확장됩니다. 일반 사용자가 음성 채널에서 나가거나 더 이상 대상 음성 채널에 속하지 않게 되면 해당 사용자의 추적된 채팅 역할은 회수됩니다. 다만 디스코드 멤버 정보가 sparse/incomplete 상태라면, 해당 사용자는 hydration이 따라잡을 때까지 역할 부여와 회수 판단에서 모두 제외됩니다. 이 재동기화는 구성 변경이나 음성 상태 변경 이벤트에서도 트리거됩니다.
 - 실시간 Discord 멤버 역할 변경 반영 경계: 디스코드의 라이브 멤버-인텐트 기반 실시간 전체 멤버 재동기화는 제공하지 않습니다. 즉, 누군가 서버에서 수동으로 역할을 추가하거나 제거한 사항은 즉시 모든 내부 추적 상태에 반영되지 않습니다. 변경 내용은 음성 상태(voice-state) 이벤트, TTS 구성 변경, 또는 봇 시작 시의 재동기화에서만 반영됩니다.
 - 트래킹된 부여(tracked grants) 안전 규칙: 봇이 자동으로 관리한 역할 부여만 봇의 추적 항목으로 등록됩니다. 수동으로 관리자나 다른 도구가 부여한 채팅 역할은 보호되며, 봇의 자동 정리 루틴에서 제거되지 않습니다. 또한 역할 제거는 트래킹 레코드에 의해 엄격하게 특정 `(guild_id, user_id, role_id)` 키로만 수행됩니다.
 
@@ -409,17 +434,19 @@ PoolBot 자신을 선택하면 Melo TTS와 PoolBot 음성 참여가 활성화됩
 
 1) 서버에 PoolBot을 초대할 때 봇에게 `Manage Roles` 권한을 부여하세요.
 2) PoolBot이 관리하려는 채팅 역할은 봇의 역할보다 낮은 계층에 두세요.
-3) `/풀봇 tts 채널`, `/풀봇 tts 봇`, `/풀봇 tts 채팅역할`을 차례로 설정하면 설정이 완전할 때 자동으로 음성 참가자에게 채팅 역할이 부여됩니다. 선택된 TTS 봇이 음성 채널에 없으면 모든 음성 채널 참가자가 대상이고, 선택된 TTS 봇이 특정 음성 채널에 들어가면 그 채널 참가자만 대상으로 좁혀집니다. 선택된 TTS 봇이 다시 음성 채널에서 나가면 전체 음성 참가자 기준으로 다시 확장됩니다. 일반 사용자가 음성 채널에서 나가면 그 사용자의 채팅 역할은 회수됩니다. `/풀봇 tts 봇`에는 서버에 있는 봇 계정을 선택해야 합니다. 설정이 부분적이면 구성은 저장되지만 역할은 부여되지 않습니다. 즉, 접근 제어가 미완성이어도 선택된 봇 자체는 저장되며, 재생 모드 여부와는 별개입니다.
+3) `/풀봇 tts 채널`, `/풀봇 tts 봇`, `/풀봇 tts 채팅역할`을 차례로 설정하면 설정이 완전할 때 자동으로 음성 참가자에게 채팅 역할이 부여됩니다. 선택된 TTS 봇이 음성 채널에 없으면 모든 음성 채널 참가자가 대상이고, 선택된 TTS 봇이 특정 음성 채널에 들어가하면 그 채널 참가자만 대상으로 좁혀집니다. 선택된 TTS 봇이 다시 음성 채널에서 나가면 전체 음성 참가자 기준으로 다시 확장됩니다. 일반 사용자가 음성 채널에서 나가면 그 사용자의 채팅 역할은 회수됩니다. `/풀봇 tts 봇`에는 서버에 있는 봇 계정을 선택해야 합니다. 설정이 부분적이면 구성은 저장되지만 역할은 부여되지 않습니다. 즉, 접근 제어가 미완성이어도 선택된 봇 자체는 저장되며, 재생 모드 여부와는 별개입니다.
 
 ### 🔊 현재 TTS 재생 의미론
 
-- `/풀봇 tts 봇`에서 **PoolBot 자신**을 선택하면 Melo 재생 모드가 활성화됩니다. 이 모드에서만 PoolBot이 음성 채널에 참가하고, `poolbot_melotts` 사이드카에 합성 요청을 보내고, `ffmpeg`로 Opus 인코딩 후 Discord에 재생합니다.
-- `/풀봇 tts 봇`에서 **다른 봇 계정**을 선택하면 PoolBot의 Melo 재생과 음성 채널 참여는 비활성화됩니다. 접근 제어 설정은 유지되지만 PoolBot은 더 이상 TTS 오디오를 재생하지 않습니다.
+- `/풀봇 tts 봇`에서 **PoolBot 자신**을 선택하면 TTS 재생 모드가 활성화됩니다. 이 모드에서만 PoolBot이 음성 채널에 참가하고, 선택된 목소리에 따라 Edge 또는 Melo 합성을 요청하며, `ffmpeg`로 Opus 인코딩 후 Discord에 재생합니다.
+- `/풀봇 tts 봇`에서 **다른 봇 계정**을 선택하면 PoolBot의 TTS 재생과 음성 채널 참여는 비활성화됩니다. 접근 제어 설정은 유지되지만 PoolBot은 더 이상 TTS 오디오를 재생하지 않습니다. 이때 설정된 `/풀봇 tts 목소리`는 저장되지만, PoolBot이 아닌 외부 봇이 동작 중이므로 오디오에는 반영되지 않습니다.
+- `edge-female` 과 `edge-male` 은 `edge-tts` 경로를 사용하며, 합성 시점에 외부 Microsoft Edge TTS 서비스로의 outbound network 접근이 필요합니다. 반면 `melo-female` 은 로컬 Melo sidecar 자산으로 합성됩니다. 그래서 저장소 기본 목소리는 `melo-female` 로 유지합니다.
 - 현재 self TTS 음성 연결은 `go.mod` 의 임시 `discordgo` 포크 교체에 의존합니다. DAVE 지원이 upstream 공식 릴리스로 대체되기 전까지는 이 포크가 운영 전제입니다.
+- `/healthz` 는 프로세스 liveness 용이고, `/readyz` 는 엔진 capability 정보를 함께 반환합니다. 서비스 프로세스 기동만 확인할 때는 `/healthz` 를 사용하고, 특정 음성 엔진 준비를 엄격히 기다릴 때만 `/readyz?voice_key=<voice>` 를 사용하세요. 예를 들어 Melo 준비 완료를 기다릴 때는 `/readyz?voice_key=melo-female` 를 사용합니다.
 - TTS 메시지는 길드 텍스트 채널 중 `/풀봇 tts 채널`로 지정된 채널에서만 받아들입니다.
 - 재생 대상은 **일반 음성 채널(Guild Voice)** 에 현재 접속 중인 작성자만 허용합니다. DM, thread/forum post, Stage 채널 작성자, 첨부파일만 있는 메시지는 읽지 않습니다.
 - 재생 큐는 길드별 메모리 큐이며, 프로세스 재시작 후 이전 대기 음성은 다시 재생하지 않습니다.
-- 접근 제어 완성도(채널/봇/채팅역할 3요소 충족)와 재생 모드(PoolBot self 선택 여부)는 별개입니다. 즉, 채팅 역할 구성이 아직 덜 끝나도 PoolBot self 모드 자체는 Melo 재생을 허용할 수 있습니다.
+- 접근 제어 완성도(채널/봇/채팅역할 3요소 충족)와 재생 모드(PoolBot self 선택 여부)는 별개입니다. 즉, 채팅 역할 구성이 아직 덜 끝나도 PoolBot self 모드 자체는 Edge/Melo 재생을 허용할 수 있습니다.
 - 런타임 로그에 `event="tts_admission" outcome="drop" reason="selected_bot_external"` 가 보이면, 현재 길드 설정의 선택된 TTS 봇이 PoolBot 자신이 아니라는 뜻입니다. `/풀봇 tts 봇` 에서 PoolBot 자신을 다시 선택했는지, 그리고 저장된 선택값이 실제 실행 중인 PoolBot 계정과 일치하는지 먼저 확인하세요.
 - 런타임 로그에 `event="tts_admission" outcome="drop" reason="normalized_empty"` 가 일반 텍스트 메시지에서도 반복된다면, Discord가 메시지 본문을 비워서 전달하고 있을 가능성이 큽니다. 이 경우 Bot 코드가 `Message Content Intent` 를 요청하고 있어야 하며, Discord Developer Portal에서도 해당 intent가 활성화되어 있어야 합니다.
 
