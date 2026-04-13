@@ -43,10 +43,12 @@ func TestFlowMatrixMarkdownTableStructure(t *testing.T) {
 			}
 		}
 		for _, expected := range []string{
-			"기본한국어",
-			"kr-default",
+			"Edge TTS 여성",
+			"Edge TTS 남성",
+			"MeloTTS 여성(느림, 비추천)",
 			"/풀봇 tts 봇",
 			"/풀봇 tts 목소리",
+			"external-mode explanatory copy",
 			"queue_full",
 			"author_left",
 			"author_moved",

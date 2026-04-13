@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"github.com/bwmarrin/discordgo"
+	"poolbot/internal/tts"
 )
 
 func TestParseAutoCleanupTimeRejectsSubMinuteTimerTTL(t *testing.T) {
@@ -185,5 +186,98 @@ func TestHandleTimerCleanupDisableReportsFailure(t *testing.T) {
 	}
 	if description != "타이머 삭제 비활성화에 실패했습니다." {
 		t.Fatalf("expected timer disable failure message, got %q", description)
+	}
+}
+
+func TestRegisterCommandsUsesCanonicalTTSVoiceChoices(t *testing.T) {
+	if len(commands) == 0 {
+		t.Fatal("expected at least one registered command")
+	}
+
+	var ttsGroup *discordgo.ApplicationCommandOption
+	for _, option := range commands[0].Options {
+		if option.Name == "tts" {
+			ttsGroup = option
+			break
+		}
+	}
+	if ttsGroup == nil {
+		t.Fatal("expected tts command group to exist")
+	}
+
+	var voiceCommand *discordgo.ApplicationCommandOption
+	for _, option := range ttsGroup.Options {
+		if option.Name == "목소리" {
+			voiceCommand = option
+			break
+		}
+	}
+	if voiceCommand == nil {
+		t.Fatal("expected 목소리 subcommand to exist")
+	}
+	if voiceCommand.Type != discordgo.ApplicationCommandOptionSubCommand || len(voiceCommand.Options) != 1 {
+		t.Fatalf("unexpected 목소리 command shape: %+v", voiceCommand)
+	}
+
+	want := []struct {
+		name  string
+		value string
+	}{
+		{name: "Edge TTS 여성", value: tts.VoiceKeyEdgeFemale},
+		{name: "Edge TTS 남성", value: tts.VoiceKeyEdgeMale},
+		{name: "MeloTTS 여성(느림, 비추천)", value: tts.VoiceKeyMeloFemale},
+	}
+	if got := voiceCommand.Options[0].Choices; len(got) != len(want) {
+		t.Fatalf("expected %d voice choices, got %d: %+v", len(want), len(got), got)
+	} else {
+		for i, choice := range got {
+			if choice.Name != want[i].name || choice.Value != want[i].value {
+				t.Fatalf("choice %d mismatch: got %q/%v want %q/%q", i, choice.Name, choice.Value, want[i].name, want[i].value)
+			}
+		}
+	}
+}
+
+func TestTTSVoiceChoicesAreCanonicalAndOrdered(t *testing.T) {
+	want := []struct {
+		name  string
+		value string
+	}{
+		{name: "Edge TTS 여성", value: tts.VoiceKeyEdgeFemale},
+		{name: "Edge TTS 남성", value: tts.VoiceKeyEdgeMale},
+		{name: "MeloTTS 여성(느림, 비추천)", value: tts.VoiceKeyMeloFemale},
+	}
+
+	if len(ttsVoiceChoices) != len(want) {
+		t.Fatalf("expected %d canonical voice choices, got %d", len(want), len(ttsVoiceChoices))
+	}
+	for i, choice := range ttsVoiceChoices {
+		if choice.Name != want[i].name || choice.Value != want[i].value {
+			t.Fatalf("choice %d mismatch: got %q/%v want %q/%q", i, choice.Name, choice.Value, want[i].name, want[i].value)
+		}
+	}
+}
+
+func TestRegisterCommandsDescriptionLengthsFitDiscordLimits(t *testing.T) {
+	if len(commands) == 0 {
+		t.Fatal("expected at least one registered command")
+	}
+
+	var walk func(path string, options []*discordgo.ApplicationCommandOption)
+	walk = func(path string, options []*discordgo.ApplicationCommandOption) {
+		for _, option := range options {
+			optionPath := path + " -> " + option.Name
+			if len(option.Description) == 0 || len(option.Description) > 100 {
+				t.Fatalf("option description length out of range at %s: %d (%q)", optionPath, len(option.Description), option.Description)
+			}
+			walk(optionPath, option.Options)
+		}
+	}
+
+	for _, command := range commands {
+		if len(command.Description) == 0 || len(command.Description) > 100 {
+			t.Fatalf("command description length out of range for %s: %d (%q)", command.Name, len(command.Description), command.Description)
+		}
+		walk(command.Name, command.Options)
 	}
 }
