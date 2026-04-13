@@ -399,13 +399,13 @@ PoolBot 자신을 선택하면 PoolBot이 음성 채널에 참여하여 TTS를 �
 ```
 자신의 메시지가 읽힐 때 사용할 목소리를 저장합니다. PoolBot self 모드에서는 설정된 목소리에 따라 Edge TTS 또는 Melo TTS 엔진을 사용하여 재생합니다. 현재 `edge-female`(Edge 여성), `edge-male`(Edge 남성), `melo-female`(Melo 여성) 세 가지 선택지가 제공됩니다.
 
-기본 목소리는 `TTS_DEFAULT_VOICE_KEY` 환경 변수로 제어하며, 저장소 기본값은 `melo-female` 입니다. 이렇게 두면 로컬 Melo sidecar만으로도 기본 경로가 동작하고, `edge-female` / `edge-male` 은 필요할 때만 사용됩니다. 기존 설치에서 남아 있을 수 있는 레거시 값 `kr-default` 도 이제 같은 로컬 기본값인 `melo-female` 로 해석됩니다.
+기본 목소리는 `TTS_DEFAULT_VOICE_KEY` 환경 변수로 제어하며, 저장소 기본값은 `edge-female` 입니다. 기본 경험을 Edge 음성으로 두고 싶다면 이 설정이 맞습니다. 반대로 외부 Edge TTS 접근 없이 로컬 Melo sidecar만으로 기본 경로를 돌리고 싶다면 `melo-female` 로 바꾸면 됩니다. 기존 설치에서 남아 있을 수 있는 레거시 값 `kr-default` 는 이제 같은 기본 경로인 `edge-female` 로 해석됩니다.
 
 **사용 예시:**
 ```
 /풀봇 tts 채널 채널:#voice-chat
 /풀봇 tts 봇 봇:@PoolBot
-/풀봇 tts 목소리 선택:melo-female
+/풀봇 tts 목소리 선택:edge-female
 ```
 
 > **참고**: 이 문서에서 말하는 “재생 모드”는 TTS 봇 선택에 따른 동작 상태이고, “접근 제어 상태”는 채널/봇/채팅역할 구성이 완성됐는지를 뜻합니다. 둘은 별개입니다.
@@ -439,13 +439,17 @@ PoolBot 자신을 선택하면 PoolBot이 음성 채널에 참여하여 TTS를 �
 ### 🔊 현재 TTS 재생 의미론
 
 - `/풀봇 tts 봇`에서 **PoolBot 자신**을 선택하면 TTS 재생 모드가 활성화됩니다. 이 모드에서만 PoolBot이 음성 채널에 참가하고, 선택된 목소리에 따라 Edge 또는 Melo 합성을 요청하며, `ffmpeg`로 Opus 인코딩 후 Discord에 재생합니다.
+- 입장 조건은 기존과 동일합니다. `/풀봇 tts 채널` 로 지정된 길드 텍스트 채널에, **현재 일반 음성 채널에 들어가 있는 사용자**가 메시지를 보내면 PoolBot이 그 사용자의 음성 채널에 참가해 읽습니다.
+- PoolBot은 더 이상 각 메시지 뒤에 바로 퇴장하지 않습니다. 마지막으로 **실제로 TTS 재생을 완료한 시점**을 기준으로 `TTS_PLAYBACK_IDLE_TIMEOUT` 만큼 추가 재생이 없을 때만 음성 채널에서 나갑니다. 저장소 기본값은 `1h` 입니다.
+- PoolBot이 참가 중인 음성 채널에서 **사람이 모두 나가고 봇만 남으면**, idle 타이머를 기다리지 않고 즉시 세션을 정리하고 음성 채널에서 퇴장합니다.
 - `/풀봇 tts 봇`에서 **다른 봇 계정**을 선택하면 PoolBot의 TTS 재생과 음성 채널 참여는 비활성화됩니다. 접근 제어 설정은 유지되지만 PoolBot은 더 이상 TTS 오디오를 재생하지 않습니다. 이때 설정된 `/풀봇 tts 목소리`는 저장되지만, PoolBot이 아닌 외부 봇이 동작 중이므로 오디오에는 반영되지 않습니다.
-- `edge-female` 과 `edge-male` 은 `edge-tts` 경로를 사용하며, 합성 시점에 외부 Microsoft Edge TTS 서비스로의 outbound network 접근이 필요합니다. 반면 `melo-female` 은 로컬 Melo sidecar 자산으로 합성됩니다. 그래서 저장소 기본 목소리는 `melo-female` 로 유지합니다.
+- `edge-female` 과 `edge-male` 은 `edge-tts` 경로를 사용하며, 합성 시점에 외부 Microsoft Edge TTS 서비스로의 outbound network 접근이 필요합니다. 반면 `melo-female` 은 로컬 Melo sidecar 자산으로 합성됩니다. 저장소 기본 목소리는 현재 `edge-female` 이므로, 완전 로컬 기본값이 필요하면 `TTS_DEFAULT_VOICE_KEY=melo-female` 로 바꾸세요.
 - 현재 self TTS 음성 연결은 `go.mod` 의 임시 `discordgo` 포크 교체에 의존합니다. DAVE 지원이 upstream 공식 릴리스로 대체되기 전까지는 이 포크가 운영 전제입니다.
 - `/healthz` 는 프로세스 liveness 용이고, `/readyz` 는 엔진 capability 정보를 함께 반환합니다. 서비스 프로세스 기동만 확인할 때는 `/healthz` 를 사용하고, 특정 음성 엔진 준비를 엄격히 기다릴 때만 `/readyz?voice_key=<voice>` 를 사용하세요. 예를 들어 Melo 준비 완료를 기다릴 때는 `/readyz?voice_key=melo-female` 를 사용합니다.
 - TTS 메시지는 길드 텍스트 채널 중 `/풀봇 tts 채널`로 지정된 채널에서만 받아들입니다.
 - 재생 대상은 **일반 음성 채널(Guild Voice)** 에 현재 접속 중인 작성자만 허용합니다. DM, thread/forum post, Stage 채널 작성자, 첨부파일만 있는 메시지는 읽지 않습니다.
 - 재생 큐는 길드별 메모리 큐이며, 프로세스 재시작 후 이전 대기 음성은 다시 재생하지 않습니다.
+- `TTS_PLAYBACK_IDLE_TIMEOUT` 은 "큐가 비어 있는 시간"이 아니라 **마지막 성공 재생 이후의 유휴 시간**을 뜻합니다. 따라서 중간에 새 TTS를 한 번 더 읽으면 퇴장 기준 시각도 그만큼 뒤로 밀립니다.
 - 접근 제어 완성도(채널/봇/채팅역할 3요소 충족)와 재생 모드(PoolBot self 선택 여부)는 별개입니다. 즉, 채팅 역할 구성이 아직 덜 끝나도 PoolBot self 모드 자체는 Edge/Melo 재생을 허용할 수 있습니다.
 - 런타임 로그에 `event="tts_admission" outcome="drop" reason="selected_bot_external"` 가 보이면, 현재 길드 설정의 선택된 TTS 봇이 PoolBot 자신이 아니라는 뜻입니다. `/풀봇 tts 봇` 에서 PoolBot 자신을 다시 선택했는지, 그리고 저장된 선택값이 실제 실행 중인 PoolBot 계정과 일치하는지 먼저 확인하세요.
 - 런타임 로그에 `event="tts_admission" outcome="drop" reason="normalized_empty"` 가 일반 텍스트 메시지에서도 반복된다면, Discord가 메시지 본문을 비워서 전달하고 있을 가능성이 큽니다. 이 경우 Bot 코드가 `Message Content Intent` 를 요청하고 있어야 하며, Discord Developer Portal에서도 해당 intent가 활성화되어 있어야 합니다.

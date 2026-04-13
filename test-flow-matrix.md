@@ -52,7 +52,8 @@
 | 4B | TTS playback runtime | sidecar-not-ready drop | playback fails closed before connect/synth with the structured `sidecar_not_ready` reason when `/readyz?voice_key=melo-female` does not become ready in time |
 | 4B | TTS playback runtime | synth success/failure and ffmpeg failure | playback emits structured `synth_success`, `synth_failure`, and `ffmpeg_failure` reasons around the sidecar/encoder path |
 | 4B | TTS playback runtime | connect failure and playback completion | voice join/connect failures emit `connect_failure`, while successful streaming emits `playback_completion` with packet counts |
-| 4B | TTS playback runtime | idle disconnect | an otherwise idle guild playback session disconnects and clears its lock with the structured `idle_disconnect` reason |
+| 4B | TTS playback runtime | idle disconnect after last playback | an otherwise idle guild playback session disconnects and clears its lock with the structured `idle_disconnect` reason after `TTS_PLAYBACK_IDLE_TIMEOUT` has elapsed since the last successful TTS playback |
+| 4B | TTS playback runtime | bot alone immediate disconnect | when all human users leave the connected target voice channel and only PoolBot remains, the guild playback session disconnects immediately and clears its lock without waiting for the idle timeout |
 | 3 | Logger lifecycle | invalid level | `Init` falls back to info level |
 | 3 | Logger lifecycle | log directory failure | `Init` falls back to stdout when log dir creation fails |
 | 3 | Logger lifecycle | nil close | `Close` succeeds with nil rotator |
