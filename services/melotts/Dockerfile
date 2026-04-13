@@ -15,6 +15,7 @@ RUN apt-get update && \
     apt-get install -y --no-install-recommends \
         build-essential \
         ca-certificates \
+        ffmpeg \
         git \
         libsndfile1 && \
     rm -rf /var/lib/apt/lists/*
@@ -37,7 +38,10 @@ for resource in ('averaged_perceptron_tagger', 'cmudict'):
 PY
 
 COPY services/melotts/app.py /app/app.py
+COPY services/melotts/readiness.py /app/readiness.py
 COPY services/melotts/preload_assets.py /app/preload_assets.py
+COPY services/melotts/test_readyz_unit.py /app/test_readyz_unit.py
+COPY services/melotts/test_app.py /app/test_app.py
 
 RUN python /app/preload_assets.py && \
     python - <<'PY'
