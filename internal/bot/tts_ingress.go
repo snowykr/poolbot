@@ -8,10 +8,10 @@ import (
 
 	"github.com/bwmarrin/discordgo"
 	"poolbot/internal/logger"
+	"poolbot/internal/tts"
 )
 
 const (
-	ttsIngressDefaultVoiceKey  = "kr-default"
 	ttsIngressMaxTextRunes     = 160
 	ttsIngressTruncationSuffix = " 이하 생략"
 )
@@ -345,9 +345,9 @@ func (b *Bot) ttsIngressDisplayNameForUser(guildID, userID string, user *discord
 }
 
 func (b *Bot) ttsIngressVoiceKeyForUser(guildID, userID string) (string, error) {
-	voiceKey := strings.TrimSpace(b.defaultTTSVoiceKey())
+	voiceKey := normalizeRuntimeTTSVoiceKey(strings.TrimSpace(b.defaultTTSVoiceKey()))
 	if voiceKey == "" {
-		voiceKey = ttsIngressDefaultVoiceKey
+		voiceKey = tts.DefaultCanonicalVoiceKey
 	}
 	userVoice, err := b.getTTSUserVoice(guildID, userID)
 	if err != nil {
@@ -363,19 +363,20 @@ func (b *Bot) ttsIngressVoiceKeyForUser(guildID, userID string) (string, error) 
 func (b *Bot) defaultTTSVoiceKey() string {
 	if b != nil && b.config != nil {
 		if voiceKey := strings.TrimSpace(b.config.TTSDefaultVoiceKey); voiceKey != "" {
-			return normalizeRuntimeTTSVoiceKey(voiceKey)
+			if voiceKey == tts.LegacyVoiceKeyKRDefault {
+				return tts.VoiceKeyMeloFemale
+			}
+			if tts.IsCanonicalVoiceKey(voiceKey) {
+				return voiceKey
+			}
 		}
 	}
 
-	return ttsIngressDefaultVoiceKey
+	return tts.VoiceKeyMeloFemale
 }
 
 func normalizeRuntimeTTSVoiceKey(voiceKey string) string {
-	if strings.TrimSpace(voiceKey) == ttsIngressDefaultVoiceKey {
-		return ttsIngressDefaultVoiceKey
-	}
-
-	return ttsIngressDefaultVoiceKey
+	return tts.NormalizeVoiceKey(voiceKey)
 }
 
 func (b *Bot) currentBotUserID(session *discordgo.Session) string {

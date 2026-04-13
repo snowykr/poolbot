@@ -8,13 +8,14 @@ import (
 	"github.com/bwmarrin/discordgo"
 	"poolbot/internal/config"
 	"poolbot/internal/models"
+	"poolbot/internal/tts"
 )
 
 func TestOnMessageCreateAdmitsTTSWhenPoolBotSelected(t *testing.T) {
 	b, session := newTTSIngressTestBot(t)
 	ttsChannelID := "tts-text"
 	selectedBotUserID := "poolbot"
-	voiceKey := "kr-default"
+	voiceKey := tts.LegacyVoiceKeyKRDefault
 	configGeneration := int64(7)
 	roleID := "1001"
 	mentionedUserID := "2002"
@@ -70,8 +71,8 @@ func TestOnMessageCreateAdmitsTTSWhenPoolBotSelected(t *testing.T) {
 	if job.ConfigGeneration != configGeneration {
 		t.Fatalf("expected config generation %d, got %+v", configGeneration, job)
 	}
-	if job.VoiceKey != voiceKey {
-		t.Fatalf("expected stored voice key %q, got %+v", voiceKey, job)
+	if job.VoiceKey != tts.DefaultCanonicalVoiceKey {
+		t.Fatalf("expected legacy stored voice key %q to resolve to %q, got %+v", voiceKey, tts.DefaultCanonicalVoiceKey, job)
 	}
 	if job.NormalizedText != "안녕 링크 코드 공지방 채널 운영진 역할 둘리님" {
 		t.Fatalf("unexpected normalized text: %q", job.NormalizedText)
@@ -152,7 +153,7 @@ func TestTTSNormalizeMessageContent(t *testing.T) {
 
 func TestTTSNormalizationFallbackTokens(t *testing.T) {
 	b := newTestBot()
-	b.config = &config.Config{TTSDefaultVoiceKey: "kr-default"}
+	b.config = &config.Config{TTSDefaultVoiceKey: tts.LegacyVoiceKeyKRDefault}
 
 	normalized := b.normalizeTTSMessageContent("guild-1", &discordgo.Message{
 		Content:      "<#3003> <@&1001> <@2002>",
@@ -167,7 +168,7 @@ func TestTTSNormalizationFallbackTokens(t *testing.T) {
 
 func TestTTSNormalizeMessageContentMapsHangulJamoSequences(t *testing.T) {
 	b := newTestBot()
-	b.config = &config.Config{TTSDefaultVoiceKey: "kr-default"}
+	b.config = &config.Config{TTSDefaultVoiceKey: tts.LegacyVoiceKeyKRDefault}
 
 	normalized := b.normalizeTTSMessageContent("guild-1", &discordgo.Message{Content: "ㅋㅋㅋㅋㅋㅋ ㅠㅠ ㅎㅎㅎ"})
 
@@ -178,7 +179,7 @@ func TestTTSNormalizeMessageContentMapsHangulJamoSequences(t *testing.T) {
 
 func TestTTSNormalizeMessageContentExpandsMixedHangulJamoSequence(t *testing.T) {
 	b := newTestBot()
-	b.config = &config.Config{TTSDefaultVoiceKey: "kr-default"}
+	b.config = &config.Config{TTSDefaultVoiceKey: tts.LegacyVoiceKeyKRDefault}
 
 	normalized := b.normalizeTTSMessageContent("guild-1", &discordgo.Message{Content: "ㅋㅎㅜ"})
 
@@ -189,7 +190,7 @@ func TestTTSNormalizeMessageContentExpandsMixedHangulJamoSequence(t *testing.T) 
 
 func TestTTSNormalizeMessageContentNormalizesSingleHangulJamo(t *testing.T) {
 	b := newTestBot()
-	b.config = &config.Config{TTSDefaultVoiceKey: "kr-default"}
+	b.config = &config.Config{TTSDefaultVoiceKey: tts.LegacyVoiceKeyKRDefault}
 
 	normalized := b.normalizeTTSMessageContent("guild-1", &discordgo.Message{Content: "ㅋ"})
 
@@ -200,7 +201,7 @@ func TestTTSNormalizeMessageContentNormalizesSingleHangulJamo(t *testing.T) {
 
 func TestTTSNormalizeMessageContentStripsUnsupportedPunctuation(t *testing.T) {
 	b := newTestBot()
-	b.config = &config.Config{TTSDefaultVoiceKey: "kr-default"}
+	b.config = &config.Config{TTSDefaultVoiceKey: tts.LegacyVoiceKeyKRDefault}
 
 	normalized := b.normalizeTTSMessageContent("guild-1", &discordgo.Message{Content: "안녕;하세요 안녕@하세요 안녕{하세요"})
 
@@ -211,7 +212,7 @@ func TestTTSNormalizeMessageContentStripsUnsupportedPunctuation(t *testing.T) {
 
 func TestTTSNormalizeMessageContentKeepsSupportedPunctuation(t *testing.T) {
 	b := newTestBot()
-	b.config = &config.Config{TTSDefaultVoiceKey: "kr-default"}
+	b.config = &config.Config{TTSDefaultVoiceKey: tts.LegacyVoiceKeyKRDefault}
 
 	normalized := b.normalizeTTSMessageContent("guild-1", &discordgo.Message{Content: "안녕! 괜찮아? (정상)"})
 
@@ -222,7 +223,7 @@ func TestTTSNormalizeMessageContentKeepsSupportedPunctuation(t *testing.T) {
 
 func TestTTSNormalizeMessageContentDropsUnsupportedPunctuationOnlyMessage(t *testing.T) {
 	b := newTestBot()
-	b.config = &config.Config{TTSDefaultVoiceKey: "kr-default"}
+	b.config = &config.Config{TTSDefaultVoiceKey: tts.LegacyVoiceKeyKRDefault}
 
 	normalized := b.normalizeTTSMessageContent("guild-1", &discordgo.Message{Content: ";@@&&"})
 
@@ -233,7 +234,7 @@ func TestTTSNormalizeMessageContentDropsUnsupportedPunctuationOnlyMessage(t *tes
 
 func TestTTSIngressVoiceKeyForUserFallsBackForUnsupportedStoredVoiceKey(t *testing.T) {
 	b := newTestBot()
-	b.config = &config.Config{TTSDefaultVoiceKey: "kr-default"}
+	b.config = &config.Config{TTSDefaultVoiceKey: tts.LegacyVoiceKeyKRDefault}
 	b.getTTSUserVoiceFn = func(guildID, userID string) (*models.TTSUserVoice, error) {
 		return &models.TTSUserVoice{GuildID: guildID, UserID: userID, VoiceKey: "kr-custom"}, nil
 	}
@@ -242,8 +243,8 @@ func TestTTSIngressVoiceKeyForUserFallsBackForUnsupportedStoredVoiceKey(t *testi
 	if err != nil {
 		t.Fatalf("ttsIngressVoiceKeyForUser returned error: %v", err)
 	}
-	if voiceKey != "kr-default" {
-		t.Fatalf("expected unsupported stored voice key to fall back to kr-default, got %q", voiceKey)
+	if voiceKey != tts.DefaultCanonicalVoiceKey {
+		t.Fatalf("expected unsupported stored voice key to fall back to %q, got %q", tts.DefaultCanonicalVoiceKey, voiceKey)
 	}
 }
 
@@ -258,8 +259,114 @@ func TestTTSIngressVoiceKeyForUserFallsBackForUnsupportedConfiguredDefault(t *te
 	if err != nil {
 		t.Fatalf("ttsIngressVoiceKeyForUser returned error: %v", err)
 	}
-	if voiceKey != "kr-default" {
-		t.Fatalf("expected unsupported configured default voice key to fall back to kr-default, got %q", voiceKey)
+	if voiceKey != tts.VoiceKeyMeloFemale {
+		t.Fatalf("expected unsupported configured default voice key to fall back to %q, got %q", tts.VoiceKeyMeloFemale, voiceKey)
+	}
+}
+
+func TestTTSIngressVoiceKeyForUserFallsBackToMeloWhenConfiguredDefaultMissing(t *testing.T) {
+	b := newTestBot()
+	b.config = &config.Config{}
+	b.getTTSUserVoiceFn = func(guildID, userID string) (*models.TTSUserVoice, error) {
+		return nil, nil
+	}
+
+	voiceKey, err := b.ttsIngressVoiceKeyForUser("guild-1", "user-1")
+	if err != nil {
+		t.Fatalf("ttsIngressVoiceKeyForUser returned error: %v", err)
+	}
+	if voiceKey != tts.VoiceKeyMeloFemale {
+		t.Fatalf("expected missing configured default voice key to fall back to %q, got %q", tts.VoiceKeyMeloFemale, voiceKey)
+	}
+}
+
+func TestTTSIngressVoiceKeyForUserCanonicalizesLegacyConfiguredDefaultAlias(t *testing.T) {
+	b := newTestBot()
+	b.config = &config.Config{TTSDefaultVoiceKey: tts.LegacyVoiceKeyKRDefault}
+	b.getTTSUserVoiceFn = func(guildID, userID string) (*models.TTSUserVoice, error) {
+		return nil, nil
+	}
+
+	voiceKey, err := b.ttsIngressVoiceKeyForUser("guild-1", "user-1")
+	if err != nil {
+		t.Fatalf("ttsIngressVoiceKeyForUser returned error: %v", err)
+	}
+	if voiceKey != tts.VoiceKeyMeloFemale {
+		t.Fatalf("expected legacy configured default alias to resolve to %q, got %q", tts.VoiceKeyMeloFemale, voiceKey)
+	}
+}
+
+func TestTTSIngressVoiceKeyForUserKeepsCanonicalStoredVoiceKey(t *testing.T) {
+	b := newTestBot()
+	b.config = &config.Config{TTSDefaultVoiceKey: tts.LegacyVoiceKeyKRDefault}
+	b.getTTSUserVoiceFn = func(guildID, userID string) (*models.TTSUserVoice, error) {
+		return &models.TTSUserVoice{GuildID: guildID, UserID: userID, VoiceKey: tts.VoiceKeyEdgeMale}, nil
+	}
+
+	voiceKey, err := b.ttsIngressVoiceKeyForUser("guild-1", "user-1")
+	if err != nil {
+		t.Fatalf("ttsIngressVoiceKeyForUser returned error: %v", err)
+	}
+	if voiceKey != tts.VoiceKeyEdgeMale {
+		t.Fatalf("expected canonical stored voice key to remain %q, got %q", tts.VoiceKeyEdgeMale, voiceKey)
+	}
+}
+
+func TestTTSIngressVoiceKeyForUserNormalizesLegacyAndInvalidStoredValues(t *testing.T) {
+	tests := []struct {
+		name     string
+		voiceKey string
+	}{
+		{name: "legacy-alias", voiceKey: tts.LegacyVoiceKeyKRDefault},
+		{name: "invalid-stored", voiceKey: "kr-custom"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			b := newTestBot()
+			b.config = &config.Config{TTSDefaultVoiceKey: tts.LegacyVoiceKeyKRDefault}
+			b.getTTSUserVoiceFn = func(guildID, userID string) (*models.TTSUserVoice, error) {
+				return &models.TTSUserVoice{GuildID: guildID, UserID: userID, VoiceKey: tt.voiceKey}, nil
+			}
+
+			voiceKey, err := b.ttsIngressVoiceKeyForUser("guild-1", "user-1")
+			if err != nil {
+				t.Fatalf("ttsIngressVoiceKeyForUser returned error: %v", err)
+			}
+			if voiceKey != tts.DefaultCanonicalVoiceKey {
+				t.Fatalf("expected %q to fall back to %q, got %q", tt.voiceKey, tts.DefaultCanonicalVoiceKey, voiceKey)
+			}
+		})
+	}
+}
+
+func TestTTSIngressVoiceKeyForUserKeepsSeparateVoicesPerUser(t *testing.T) {
+	b := newTestBot()
+	b.config = &config.Config{TTSDefaultVoiceKey: tts.LegacyVoiceKeyKRDefault}
+	b.getTTSUserVoiceFn = func(guildID, userID string) (*models.TTSUserVoice, error) {
+		switch userID {
+		case "user-a":
+			return &models.TTSUserVoice{GuildID: guildID, UserID: userID, VoiceKey: tts.VoiceKeyEdgeFemale}, nil
+		case "user-b":
+			return &models.TTSUserVoice{GuildID: guildID, UserID: userID, VoiceKey: tts.VoiceKeyEdgeMale}, nil
+		default:
+			return nil, nil
+		}
+	}
+
+	voiceA, err := b.ttsIngressVoiceKeyForUser("guild-1", "user-a")
+	if err != nil {
+		t.Fatalf("ttsIngressVoiceKeyForUser returned error for user-a: %v", err)
+	}
+	voiceB, err := b.ttsIngressVoiceKeyForUser("guild-1", "user-b")
+	if err != nil {
+		t.Fatalf("ttsIngressVoiceKeyForUser returned error for user-b: %v", err)
+	}
+	if voiceA != tts.VoiceKeyEdgeFemale {
+		t.Fatalf("expected user-a voice %q, got %q", tts.VoiceKeyEdgeFemale, voiceA)
+	}
+	if voiceB != tts.VoiceKeyEdgeMale {
+		t.Fatalf("expected user-b voice %q, got %q", tts.VoiceKeyEdgeMale, voiceB)
 	}
 }
 
@@ -425,7 +532,7 @@ func TestOnMessageCreateRejectsCrossChannelTTSConflict(t *testing.T) {
 
 func TestOnMessageCreateDropsWhenVoiceStateUnavailable(t *testing.T) {
 	b := newTestBot()
-	b.config = &config.Config{TTSDefaultVoiceKey: "kr-default"}
+	b.config = &config.Config{TTSDefaultVoiceKey: tts.LegacyVoiceKeyKRDefault}
 	session := newTTSReconcileSession(t, "guild-1",
 		[]*discordgo.Member{{GuildID: "guild-1", User: &discordgo.User{ID: "user-1", Username: "author"}}},
 		[]*discordgo.VoiceState{{GuildID: "guild-1", UserID: "user-1", ChannelID: ""}},
@@ -495,9 +602,14 @@ func TestOnMessageCreateDropsTTSWhenExternalBotSelected(t *testing.T) {
 	b, session := newTTSIngressTestBot(t)
 	ttsChannelID := "tts-text"
 	selectedBotUserID := "external-bot"
+	voiceLookupCalled := false
 	b.getChannelConfigFn = func(string, string) (*models.Channel, error) { return nil, nil }
 	b.getTTSChannelConfigFn = func(guildID string) (*models.TTSChannel, error) {
 		return &models.TTSChannel{GuildID: guildID, ChannelID: &ttsChannelID, ExternalBotUserID: &selectedBotUserID, Enabled: true}, nil
+	}
+	b.getTTSUserVoiceFn = func(guildID, userID string) (*models.TTSUserVoice, error) {
+		voiceLookupCalled = true
+		return &models.TTSUserVoice{GuildID: guildID, UserID: userID, VoiceKey: tts.VoiceKeyEdgeMale}, nil
 	}
 	b.getCachedChannelFn = func(channelID string) (*discordgo.Channel, error) {
 		switch channelID {
@@ -521,6 +633,9 @@ func TestOnMessageCreateDropsTTSWhenExternalBotSelected(t *testing.T) {
 	}
 	if job != nil || reason != ttsIngressDropReasonSelectedBotExternal {
 		t.Fatalf("expected external-bot drop, got job=%+v reason=%s", job, reason)
+	}
+	if voiceLookupCalled {
+		t.Fatal("expected selected_bot_external gating to drop before user voice lookup")
 	}
 }
 
@@ -553,7 +668,7 @@ func TestTTSIngressDropLogFieldsIncludeSelectedBotContext(t *testing.T) {
 func newTTSIngressTestBot(t *testing.T) (*Bot, *discordgo.Session) {
 	t.Helper()
 	b := newTestBot()
-	b.config = &config.Config{TTSDefaultVoiceKey: "kr-default"}
+	b.config = &config.Config{TTSDefaultVoiceKey: tts.LegacyVoiceKeyKRDefault}
 	session := newTTSReconcileSession(t, "guild-1",
 		[]*discordgo.Member{
 			{GuildID: "guild-1", User: &discordgo.User{ID: "user-1", Username: "author"}},
