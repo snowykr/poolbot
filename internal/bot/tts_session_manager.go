@@ -12,7 +12,7 @@ import (
 )
 
 const (
-	defaultTTSPlaybackIdleTimeout   = 20 * time.Second
+	defaultTTSPlaybackIdleTimeout   = time.Hour
 	defaultTTSQueueCapacityPerGuild = 32
 )
 
@@ -54,6 +54,7 @@ type guildTTSSession struct {
 	targetVoiceChannelID string
 	configGeneration     int64
 	voiceConn            voiceConnection
+	lastPlaybackAt       time.Time
 	clearing             bool
 }
 
@@ -296,9 +297,10 @@ func (m *ttsSessionManager) waitForNextJob(guildID string, session *guildTTSSess
 		}
 		wakeCh := session.wakeCh
 		ctx := session.ctx
+		idleWait := m.nextIdleWaitLocked(session)
 		m.mux.Unlock()
 
-		timer := time.NewTimer(m.idleTimeout)
+		timer := time.NewTimer(idleWait)
 		select {
 		case <-ctx.Done():
 			if !timer.Stop() {
@@ -351,11 +353,28 @@ func (m *ttsSessionManager) finishJob(guildID string, session *guildTTSSession, 
 	}
 
 	session.currentJob = nil
+	session.lastPlaybackAt = time.Now()
 	if session.voiceConn != nil {
 		session.state = ttsSessionStateConnected
 		return
 	}
 	session.state = ttsSessionStateIdle
+}
+
+func (m *ttsSessionManager) nextIdleWaitLocked(session *guildTTSSession) time.Duration {
+	if m == nil || m.idleTimeout <= 0 {
+		return time.Millisecond
+	}
+	if session == nil || session.voiceConn == nil || session.lastPlaybackAt.IsZero() {
+		return m.idleTimeout
+	}
+
+	remaining := time.Until(session.lastPlaybackAt.Add(m.idleTimeout))
+	if remaining <= 0 {
+		return time.Millisecond
+	}
+
+	return remaining
 }
 
 func (m *ttsSessionManager) clearIdleSession(guildID string, session *guildTTSSession) {
@@ -391,6 +410,7 @@ func (m *ttsSessionManager) clearSessionResources(guildID string, session *guild
 	}
 	disconnectConn = session.voiceConn
 	session.voiceConn = nil
+	session.lastPlaybackAt = time.Time{}
 	targetWakeCh := session.wakeCh
 	cancel := session.cancel
 	m.mux.Unlock()

@@ -237,6 +237,63 @@ func TestTTSSessionManagerClearsSessionOnIdleTimeout(t *testing.T) {
 	t.Fatal("expected idle timeout to clear the guild TTS session")
 }
 
+func TestTTSSessionManagerResetsIdleTimeoutAfterLaterPlayback(t *testing.T) {
+	b := newTestBot()
+	b.config = &config.Config{TTSPlaybackIdleTimeout: 80 * time.Millisecond, TTSQueueCapacityPerGuild: 2}
+	b.session = &discordgo.Session{State: discordgo.NewState()}
+	b.session.State.User = &discordgo.User{ID: "poolbot", Username: "PoolBot"}
+	selectedBotUserID := "poolbot"
+	b.getTTSChannelConfigFn = func(guildID string) (*models.TTSChannel, error) {
+		return &models.TTSChannel{GuildID: guildID, ExternalBotUserID: &selectedBotUserID, ConfigGeneration: 1, Enabled: true}, nil
+	}
+
+	conn := &fakeTTSVoiceConnection{guildID: "guild-1", channelID: "voice-1"}
+	completed := make(chan string, 2)
+	b.runTTSPlaybackJobFn = func(ctx context.Context, control *ttsSessionPlaybackControl, job *ttsIngressJob) error {
+		control.SetConnected(conn)
+		completed <- job.MessageID
+		return nil
+	}
+
+	manager := b.getTTSSessionManager()
+
+	if err := manager.Enqueue(&ttsIngressJob{GuildID: "guild-1", MessageID: "job-1", AuthorID: "user-1", TargetVoiceChannelID: "voice-1", VoiceKey: "kr-default", ConfigGeneration: 1, NormalizedText: "첫번째"}); err != nil {
+		t.Fatalf("enqueue job-1 returned error: %v", err)
+	}
+	select {
+	case got := <-completed:
+		if got != "job-1" {
+			t.Fatalf("expected first completion job-1, got %s", got)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for first playback completion")
+	}
+
+	time.Sleep(40 * time.Millisecond)
+
+	if err := manager.Enqueue(&ttsIngressJob{GuildID: "guild-1", MessageID: "job-2", AuthorID: "user-1", TargetVoiceChannelID: "voice-1", VoiceKey: "kr-default", ConfigGeneration: 1, NormalizedText: "두번째"}); err != nil {
+		t.Fatalf("enqueue job-2 returned error: %v", err)
+	}
+	select {
+	case got := <-completed:
+		if got != "job-2" {
+			t.Fatalf("expected second completion job-2, got %s", got)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for second playback completion")
+	}
+
+	time.Sleep(50 * time.Millisecond)
+	if _, _, _, _, ok := manager.sessionSnapshot("guild-1"); !ok {
+		t.Fatal("expected second playback to reset idle timeout")
+	}
+
+	awaitTTSSessionClear(t, manager, "guild-1")
+	if conn.disconnectCalls.Load() != 1 {
+		t.Fatalf("expected one disconnect after extended idle period, got %d", conn.disconnectCalls.Load())
+	}
+}
+
 func TestTTSSessionManagerClearsSessionOnTerminalFailure(t *testing.T) {
 	b := newTestBot()
 	b.config = &config.Config{TTSPlaybackIdleTimeout: time.Hour, TTSQueueCapacityPerGuild: 1}
@@ -272,6 +329,19 @@ func TestTTSSessionManagerClearsSessionOnTerminalFailure(t *testing.T) {
 		time.Sleep(10 * time.Millisecond)
 	}
 	t.Fatal("expected terminal failure to clear the guild TTS session")
+}
+
+func awaitTTSSessionClear(t *testing.T, manager *ttsSessionManager, guildID string) {
+	t.Helper()
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		_, _, _, _, ok := manager.sessionSnapshot(guildID)
+		if !ok {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("expected guild %s TTS session to clear", guildID)
 }
 
 type fakeTTSVoiceConnection struct {
