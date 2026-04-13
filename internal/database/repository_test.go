@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"poolbot/internal/models"
+	"poolbot/internal/tts"
 )
 
 var (
@@ -393,6 +394,130 @@ func TestUpsertTTSExternalBotUserIDNormalizesBlankUserIDToNull(t *testing.T) {
 	if rawExternalBotUserID.Valid {
 		t.Fatalf("expected blank UpsertTTSExternalBotUserID external_tts_bot_user_id to persist as NULL, got %q", rawExternalBotUserID.String)
 	}
+}
+
+func TestUpsertTTSUserVoiceCanonicalizesLegacyAliasOnWrite(t *testing.T) {
+	db := newTestDatabase(t)
+
+	if err := db.UpsertTTSUserVoice("guild-1", "user-1", tts.LegacyVoiceKeyKRDefault); err != nil {
+		t.Fatalf("UpsertTTSUserVoice returned error: %v", err)
+	}
+
+	stored, err := db.GetTTSUserVoice("guild-1", "user-1")
+	if err != nil {
+		t.Fatalf("GetTTSUserVoice returned error: %v", err)
+	}
+	if stored == nil {
+		t.Fatal("expected stored user voice")
+	}
+	if stored.VoiceKey != tts.DefaultCanonicalVoiceKey {
+		t.Fatalf("expected alias save to read back as %q, got %q", tts.DefaultCanonicalVoiceKey, stored.VoiceKey)
+	}
+
+	var rawVoiceKey string
+	if err := db.db.QueryRow(`
+		SELECT voice_key
+		FROM tts_user_voices
+		WHERE guild_id = $1 AND user_id = $2
+	`, "guild-1", "user-1").Scan(&rawVoiceKey); err != nil {
+		t.Fatalf("failed to read raw TTS user voice row: %v", err)
+	}
+	if rawVoiceKey != tts.DefaultCanonicalVoiceKey {
+		t.Fatalf("expected alias save to persist canonical %q, got %q", tts.DefaultCanonicalVoiceKey, rawVoiceKey)
+	}
+}
+
+func TestUpsertTTSUserVoiceCanonicalizesUnknownVoiceOnWrite(t *testing.T) {
+	db := newTestDatabase(t)
+
+	if err := db.UpsertTTSUserVoice("guild-1", "user-1", "kr-custom"); err != nil {
+		t.Fatalf("UpsertTTSUserVoice returned error: %v", err)
+	}
+
+	var rawVoiceKey string
+	if err := db.db.QueryRow(`
+		SELECT voice_key
+		FROM tts_user_voices
+		WHERE guild_id = $1 AND user_id = $2
+	`, "guild-1", "user-1").Scan(&rawVoiceKey); err != nil {
+		t.Fatalf("failed to read raw TTS user voice row: %v", err)
+	}
+	if rawVoiceKey != tts.DefaultCanonicalVoiceKey {
+		t.Fatalf("expected unknown save to persist canonical %q, got %q", tts.DefaultCanonicalVoiceKey, rawVoiceKey)
+	}
+}
+
+func TestUpsertTTSUserVoiceKeepsSeparateVoicesPerUser(t *testing.T) {
+	db := newTestDatabase(t)
+
+	if err := db.UpsertTTSUserVoice("guild-1", "user-a", tts.VoiceKeyEdgeFemale); err != nil {
+		t.Fatalf("UpsertTTSUserVoice returned error for user-a: %v", err)
+	}
+	if err := db.UpsertTTSUserVoice("guild-1", "user-b", tts.VoiceKeyEdgeMale); err != nil {
+		t.Fatalf("UpsertTTSUserVoice returned error for user-b: %v", err)
+	}
+
+	storedA, err := db.GetTTSUserVoice("guild-1", "user-a")
+	if err != nil {
+		t.Fatalf("GetTTSUserVoice returned error for user-a: %v", err)
+	}
+	storedB, err := db.GetTTSUserVoice("guild-1", "user-b")
+	if err != nil {
+		t.Fatalf("GetTTSUserVoice returned error for user-b: %v", err)
+	}
+	if storedA == nil || storedB == nil {
+		t.Fatalf("expected both stored voices, got user-a=%+v user-b=%+v", storedA, storedB)
+	}
+	if storedA.VoiceKey != tts.VoiceKeyEdgeFemale {
+		t.Fatalf("expected user-a voice %q, got %q", tts.VoiceKeyEdgeFemale, storedA.VoiceKey)
+	}
+	if storedB.VoiceKey != tts.VoiceKeyEdgeMale {
+		t.Fatalf("expected user-b voice %q, got %q", tts.VoiceKeyEdgeMale, storedB.VoiceKey)
+	}
+}
+
+func TestGetTTSUserVoiceNormalizesLegacyAndInvalidStoredValues(t *testing.T) {
+	t.Run("legacy alias", func(t *testing.T) {
+		db := newTestDatabase(t)
+		if _, err := db.db.Exec(`
+			INSERT INTO tts_user_voices (guild_id, user_id, voice_key)
+			VALUES ($1, $2, $3)
+		`, "guild-1", "user-1", tts.LegacyVoiceKeyKRDefault); err != nil {
+			t.Fatalf("failed to seed legacy TTS user voice: %v", err)
+		}
+
+		stored, err := db.GetTTSUserVoice("guild-1", "user-1")
+		if err != nil {
+			t.Fatalf("GetTTSUserVoice returned error: %v", err)
+		}
+		if stored == nil {
+			t.Fatal("expected stored user voice")
+		}
+		if stored.VoiceKey != tts.DefaultCanonicalVoiceKey {
+			t.Fatalf("expected legacy stored voice to normalize to %q, got %q", tts.DefaultCanonicalVoiceKey, stored.VoiceKey)
+		}
+	})
+
+	t.Run("invalid value", func(t *testing.T) {
+		db := newTestDatabase(t)
+		if _, err := db.db.Exec(`
+			INSERT INTO tts_user_voices (guild_id, user_id, voice_key)
+			VALUES ($1, $2, $3)
+		`, "guild-1", "user-1", "kr-custom"); err != nil {
+			t.Fatalf("failed to seed invalid TTS user voice: %v", err)
+		}
+
+		stored, err := db.GetTTSUserVoice("guild-1", "user-1")
+		if err != nil {
+			t.Fatalf("GetTTSUserVoice returned error: %v", err)
+		}
+		if stored == nil {
+			t.Fatal("expected stored user voice")
+		}
+		if stored.VoiceKey != tts.DefaultCanonicalVoiceKey {
+			t.Fatalf("expected invalid stored voice to normalize to %q, got %q", tts.DefaultCanonicalVoiceKey, stored.VoiceKey)
+		}
+	})
 }
 
 func TestUpsertTTSChatRoleIDTrimsStoredRoleID(t *testing.T) {

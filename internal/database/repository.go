@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"poolbot/internal/models"
+	"poolbot/internal/tts"
 )
 
 const (
@@ -689,6 +690,8 @@ func (d *Database) GetTTSUserVoice(guildID, userID string) (*models.TTSUserVoice
 		return nil, fmt.Errorf("failed to get TTS user voice: %w", err)
 	}
 
+	voice.VoiceKey = tts.NormalizeVoiceKey(voice.VoiceKey)
+
 	return voice, nil
 }
 
@@ -698,6 +701,7 @@ func (d *Database) UpsertTTSUserVoice(guildID, userID, voiceKey string) error {
 	if normalizedVoiceKey == "" {
 		return fmt.Errorf("tts voice key is empty")
 	}
+	normalizedVoiceKey = tts.NormalizeVoiceKey(normalizedVoiceKey)
 
 	if _, err := d.db.Exec(`
 		INSERT INTO tts_user_voices (guild_id, user_id, voice_key)
