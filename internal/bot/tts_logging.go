@@ -33,6 +33,7 @@ const (
 	ttsLogReasonSidecarNotReady          = "sidecar_not_ready"
 	ttsLogReasonFFmpegFailure            = "ffmpeg_failure"
 	ttsLogReasonIdleDisconnect           = "idle_disconnect"
+	ttsLogReasonBotAloneDisconnect       = "bot_alone_disconnect"
 	ttsLogReasonVoiceChannelChanged      = "voice_channel_changed"
 	ttsLogReasonPacketReadFailed         = "packet_read_failed"
 	ttsLogReasonNoPackets                = "no_packets"

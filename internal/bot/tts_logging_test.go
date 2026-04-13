@@ -66,6 +66,14 @@ func TestTTSStructuredLogReasons(t *testing.T) {
 				fields:  ttsSessionLogFields("guild-1", &guildTTSSession{targetVoiceChannelID: "voice-1"}),
 				wants:   []string{`reason="idle_disconnect"`, `target_voice_channel_id="voice-1"`},
 			},
+			{
+				name:    "bot alone disconnect",
+				event:   ttsLogEventSession,
+				outcome: ttsLogOutcomeSuccess,
+				reason:  ttsLogReasonBotAloneDisconnect,
+				fields:  map[string]string{"guild_id": "guild-1", "target_voice_channel_id": "voice-1"},
+				wants:   []string{`reason="bot_alone_disconnect"`, `target_voice_channel_id="voice-1"`},
+			},
 		}
 
 		for _, tc := range cases {

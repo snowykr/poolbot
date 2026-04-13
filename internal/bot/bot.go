@@ -891,12 +891,44 @@ func (b *Bot) onMessageCreate(s *discordgo.Session, m *discordgo.MessageCreate) 
 	b.handleTTSIngress(s, m)
 }
 
-func (b *Bot) onVoiceStateUpdate(_ *discordgo.Session, voiceState *discordgo.VoiceStateUpdate) {
+func (b *Bot) onVoiceStateUpdate(s *discordgo.Session, voiceState *discordgo.VoiceStateUpdate) {
 	guildID, membershipChanged := liveTTSAccessVoiceStateTransition(voiceState)
 	if !membershipChanged {
 		return
 	}
+	b.disconnectTTSSessionIfBotLeftAlone(s, guildID, voiceState)
 	b.tryScheduleLiveGuildTTSAccessReconcile(guildID)
+}
+
+func (b *Bot) disconnectTTSSessionIfBotLeftAlone(session *discordgo.Session, guildID string, voiceState *discordgo.VoiceStateUpdate) {
+	guildID = strings.TrimSpace(guildID)
+	if guildID == "" || b == nil {
+		return
+	}
+
+	manager := b.getTTSSessionManager()
+	if manager == nil {
+		return
+	}
+
+	_, targetVoiceChannelID, _, _, ok := manager.sessionSnapshot(guildID)
+	if !ok || targetVoiceChannelID == "" {
+		return
+	}
+
+	previousChannelID, currentChannelID := voiceStateTransitionChannelIDs(voiceState)
+	if previousChannelID != targetVoiceChannelID && currentChannelID != targetVoiceChannelID {
+		return
+	}
+	if !b.ttsVoiceChannelHasOnlyBot(session, guildID, targetVoiceChannelID) {
+		return
+	}
+
+	logTTSEvent(ttsLogLevelInfo, ttsLogEventSession, ttsLogOutcomeSuccess, ttsLogReasonBotAloneDisconnect, map[string]string{
+		"guild_id":                guildID,
+		"target_voice_channel_id": targetVoiceChannelID,
+	})
+	manager.CancelGuild(guildID)
 }
 
 func liveTTSAccessVoiceStateTransition(voiceState *discordgo.VoiceStateUpdate) (string, bool) {
@@ -928,6 +960,73 @@ func liveTTSAccessVoiceStateTransition(voiceState *discordgo.VoiceStateUpdate) (
 	}
 
 	return guildID, true
+}
+
+func voiceStateTransitionChannelIDs(voiceState *discordgo.VoiceStateUpdate) (string, string) {
+	if voiceState == nil {
+		return "", ""
+	}
+
+	currentChannelID := ""
+	if voiceState.VoiceState != nil {
+		currentChannelID = strings.TrimSpace(voiceState.ChannelID)
+	}
+
+	previousChannelID := ""
+	if voiceState.BeforeUpdate != nil {
+		previousChannelID = strings.TrimSpace(voiceState.BeforeUpdate.ChannelID)
+	}
+
+	return previousChannelID, currentChannelID
+}
+
+func (b *Bot) ttsVoiceChannelHasOnlyBot(session *discordgo.Session, guildID, channelID string) bool {
+	guildID = strings.TrimSpace(guildID)
+	channelID = strings.TrimSpace(channelID)
+	if guildID == "" || channelID == "" {
+		return false
+	}
+
+	selfUserID := b.currentBotUserID(session)
+	if selfUserID == "" {
+		return false
+	}
+
+	resolved := b.resolveDiscordSession(session)
+	if resolved == nil || resolved.State == nil {
+		return false
+	}
+
+	guild, err := resolved.State.Guild(guildID)
+	if err != nil || guild == nil {
+		return false
+	}
+
+	botPresent := false
+	for _, voiceState := range guild.VoiceStates {
+		if voiceState == nil || strings.TrimSpace(voiceState.ChannelID) != channelID {
+			continue
+		}
+
+		userID := strings.TrimSpace(voiceState.UserID)
+		if userID == "" {
+			continue
+		}
+		if userID == selfUserID {
+			botPresent = true
+			continue
+		}
+
+		member, unresolved, err := b.cachedGuildMember(guildID, voiceState)
+		if err != nil || unresolved || member == nil || member.User == nil {
+			return false
+		}
+		if !member.User.Bot {
+			return false
+		}
+	}
+
+	return botPresent
 }
 
 func (b *Bot) onGuildCreate(_ *discordgo.Session, guild *discordgo.GuildCreate) {
