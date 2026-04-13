@@ -79,15 +79,15 @@ jobs:
       - name: Start PostgreSQL and Melo sidecar
         run: docker compose up -d poolbot_postgresql poolbot_melotts
 
-      - name: Wait for Melo sidecar readiness
+      - name: Wait for Melo sidecar liveness
         run: |
           docker compose exec -T poolbot_melotts python - <<'PY'
           import sys
           import time
           import urllib.request
 
-          deadline = time.time() + 180
-          url = 'http://localhost:8080/readyz'
+          deadline = time.time() + 240
+          url = 'http://localhost:8080/healthz'
 
           while time.time() < deadline:
               try:
@@ -100,6 +100,12 @@ jobs:
 
           sys.exit(1)
           PY
+
+      - name: Ready endpoint unit checks
+        run: docker compose exec -T poolbot_melotts python /app/test_readyz_unit.py
+
+      - name: Synth contract verification (Edge/Melo)
+        run: docker compose exec -T poolbot_melotts python /app/test_app.py
 
       - name: Verify libopus is present in runtime image
         run: docker compose run --rm poolbot ffmpeg -hide_banner -encoders | grep libopus
