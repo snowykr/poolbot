@@ -146,7 +146,7 @@ func Load() (*Config, error) {
 		return nil, err
 	}
 
-	ttsPlaybackIdleTimeout, err := loadDurationEnv("TTS_PLAYBACK_IDLE_TIMEOUT", 20*time.Second)
+	ttsPlaybackIdleTimeout, err := loadDurationEnv("TTS_PLAYBACK_IDLE_TIMEOUT", time.Hour)
 	if err != nil {
 		return nil, err
 	}
@@ -182,16 +182,16 @@ func Load() (*Config, error) {
 func normalizeConfiguredDefaultVoiceKey(voiceKey string) string {
 	trimmed := strings.TrimSpace(voiceKey)
 	if trimmed == "" {
-		return tts.VoiceKeyMeloFemale
+		return tts.VoiceKeyEdgeFemale
 	}
 	if trimmed == tts.LegacyVoiceKeyKRDefault {
-		return tts.VoiceKeyMeloFemale
+		return tts.VoiceKeyEdgeFemale
 	}
 	if tts.IsCanonicalVoiceKey(trimmed) {
 		return trimmed
 	}
 
-	return tts.VoiceKeyMeloFemale
+	return tts.VoiceKeyEdgeFemale
 }
 
 func loadDurationEnv(key string, defaultValue time.Duration) (time.Duration, error) {

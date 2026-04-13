@@ -96,10 +96,10 @@ func TestLoadAppliesDefaultsForOptionalValues(t *testing.T) {
 	if cfg.MeloTTSReadyTimeout != 60*time.Second || cfg.MeloTTSSynthTimeout != 30*time.Second {
 		t.Fatalf("unexpected Melo timeout defaults: %+v", cfg)
 	}
-	if cfg.OpusEncoderTimeout != 10*time.Second || cfg.TTSPlaybackIdleTimeout != 20*time.Second {
+	if cfg.OpusEncoderTimeout != 10*time.Second || cfg.TTSPlaybackIdleTimeout != time.Hour {
 		t.Fatalf("unexpected playback timeout defaults: %+v", cfg)
 	}
-	if cfg.TTSQueueCapacityPerGuild != 32 || cfg.TTSDefaultVoiceKey != tts.VoiceKeyMeloFemale {
+	if cfg.TTSQueueCapacityPerGuild != 32 || cfg.TTSDefaultVoiceKey != tts.VoiceKeyEdgeFemale {
 		t.Fatalf("unexpected TTS playback defaults: %+v", cfg)
 	}
 	if got := cfg.DatabaseDSN(); got != "host=localhost port=5432 user=poolbot password=secret dbname=poolbot sslmode=disable" {
@@ -107,7 +107,7 @@ func TestLoadAppliesDefaultsForOptionalValues(t *testing.T) {
 	}
 }
 
-func TestLoadMapsLegacyVoiceAliasDefaultToMeloFemale(t *testing.T) {
+func TestLoadMapsLegacyVoiceAliasDefaultToEdgeFemale(t *testing.T) {
 	withWorkingDir(t, t.TempDir())
 	t.Setenv("DISCORD_TOKEN", "token")
 	t.Setenv("DATABASE_PASSWORD", "secret")
@@ -117,12 +117,12 @@ func TestLoadMapsLegacyVoiceAliasDefaultToMeloFemale(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Load returned error: %v", err)
 	}
-	if cfg.TTSDefaultVoiceKey != tts.VoiceKeyMeloFemale {
-		t.Fatalf("expected legacy alias default %q to map to %q, got %q", tts.LegacyVoiceKeyKRDefault, tts.VoiceKeyMeloFemale, cfg.TTSDefaultVoiceKey)
+	if cfg.TTSDefaultVoiceKey != tts.VoiceKeyEdgeFemale {
+		t.Fatalf("expected legacy alias default %q to map to %q, got %q", tts.LegacyVoiceKeyKRDefault, tts.VoiceKeyEdgeFemale, cfg.TTSDefaultVoiceKey)
 	}
 }
 
-func TestLoadFallsBackInvalidVoiceDefaultToMeloFemale(t *testing.T) {
+func TestLoadFallsBackInvalidVoiceDefaultToEdgeFemale(t *testing.T) {
 	withWorkingDir(t, t.TempDir())
 	t.Setenv("DISCORD_TOKEN", "token")
 	t.Setenv("DATABASE_PASSWORD", "secret")
@@ -132,8 +132,8 @@ func TestLoadFallsBackInvalidVoiceDefaultToMeloFemale(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Load returned error: %v", err)
 	}
-	if cfg.TTSDefaultVoiceKey != tts.VoiceKeyMeloFemale {
-		t.Fatalf("expected invalid voice default to fall back to %q, got %q", tts.VoiceKeyMeloFemale, cfg.TTSDefaultVoiceKey)
+	if cfg.TTSDefaultVoiceKey != tts.VoiceKeyEdgeFemale {
+		t.Fatalf("expected invalid voice default to fall back to %q, got %q", tts.VoiceKeyEdgeFemale, cfg.TTSDefaultVoiceKey)
 	}
 }
 
