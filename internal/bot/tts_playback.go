@@ -38,7 +38,7 @@ var (
 )
 
 type ttsSynthClient interface {
-	WaitReady(ctx context.Context) error
+	WaitReady(ctx context.Context, voiceKey string) error
 	Synthesize(ctx context.Context, req tts.SynthesizeRequest) ([]byte, error)
 }
 
@@ -71,7 +71,8 @@ func (b *Bot) runTTSPlaybackJob(ctx context.Context, control *ttsSessionPlayback
 		return fmt.Errorf("tts synth client is unavailable")
 	}
 	readyCtx, readyCancel := context.WithTimeout(ctx, b.ttsReadyTimeout())
-	err := synthClient.WaitReady(readyCtx)
+	synthReq := ttsPlaybackSynthesizeRequest(job)
+	err := synthClient.WaitReady(readyCtx, synthReq.VoiceKey)
 	readyCancel()
 	if err != nil {
 		logTTSEvent(ttsLogLevelWarn, ttsLogEventPlayback, ttsLogOutcomeDrop, ttsLogReasonSidecarNotReady, ttsPlaybackLogFields(job, map[string]string{"error": err.Error()}))
@@ -99,7 +100,7 @@ func (b *Bot) runTTSPlaybackJob(ctx context.Context, control *ttsSessionPlayback
 		return fmt.Errorf("%w: locked voice connection moved to %s", errTTSPlaybackVoiceChannelChanged, strings.TrimSpace(conn.ChannelID()))
 	}
 
-	wav, err := synthClient.Synthesize(ctx, tts.SynthesizeRequest{Text: job.NormalizedText, VoiceKey: job.VoiceKey, Speed: 1.0})
+	wav, err := synthClient.Synthesize(ctx, synthReq)
 	if err != nil {
 		logTTSEvent(ttsLogLevelWarn, ttsLogEventPlayback, ttsLogOutcomeFailure, ttsLogReasonSynthFailure, ttsPlaybackLogFields(job, map[string]string{"error": err.Error()}))
 		return fmt.Errorf("%w: %w", errTTSPlaybackSynthFailed, err)
@@ -260,6 +261,20 @@ func (b *Bot) ttsSynthClient() ttsSynthClient {
 		}
 	}
 	return tts.NewMeloTTSClient(baseURL, synthTimeout, nil)
+}
+
+func ttsPlaybackSynthesizeRequest(job *ttsIngressJob) tts.SynthesizeRequest {
+	voiceKey := tts.DefaultCanonicalVoiceKey
+	text := ""
+	if job != nil {
+		voiceKey = tts.NormalizeVoiceKey(job.VoiceKey)
+		text = job.NormalizedText
+	}
+	return tts.SynthesizeRequest{
+		Text:     text,
+		VoiceKey: voiceKey,
+		Speed:    1.0,
+	}
 }
 
 func (b *Bot) ttsFFmpegRunner() ttsFFmpegRunner {

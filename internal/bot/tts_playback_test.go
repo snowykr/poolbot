@@ -162,23 +162,26 @@ func TestRunTTSPlaybackJobStreamsOpusPacketsThroughVoiceConnection(t *testing.T)
 
 	awaitPlaybackState(t, manager, "guild-1", ttsSessionStateConnected)
 
-	if synth.waitReadyCalls != 1 || synth.synthCalls != 1 {
-		t.Fatalf("expected one ready check and one synth call, got %d/%d", synth.waitReadyCalls, synth.synthCalls)
+	waitReadyCalls, _, synthCalls, _ := synth.snapshot()
+	if waitReadyCalls != 1 || synthCalls != 1 {
+		t.Fatalf("expected one ready check and one synth call, got %d/%d", waitReadyCalls, synthCalls)
 	}
-	if adapter.joinCalls != 1 {
-		t.Fatalf("expected one voice join, got %d", adapter.joinCalls)
+	assertLastSynthVoiceKey(t, synth, tts.DefaultCanonicalVoiceKey)
+	if adapter.joinCallCount() != 1 {
+		t.Fatalf("expected one voice join, got %d", adapter.joinCallCount())
 	}
-	if len(conn.frames) != 2 {
-		t.Fatalf("expected two opus packets, got %d", len(conn.frames))
+	frames, speakingStates, disconnectCalls := conn.snapshot()
+	if len(frames) != 2 {
+		t.Fatalf("expected two opus packets, got %d", len(frames))
 	}
 	if waitCalls != 2 {
 		t.Fatalf("expected frame wait before second packet and once after final packet, got %d", waitCalls)
 	}
-	if len(conn.speakingStates) != 2 || !conn.speakingStates[0] || conn.speakingStates[1] {
-		t.Fatalf("expected speaking true/false toggle, got %v", conn.speakingStates)
+	if len(speakingStates) != 2 || !speakingStates[0] || speakingStates[1] {
+		t.Fatalf("expected speaking true/false toggle, got %v", speakingStates)
 	}
-	if conn.disconnectCalls != 0 {
-		t.Fatalf("expected connection to stay alive until idle timeout, got %d disconnects", conn.disconnectCalls)
+	if disconnectCalls != 0 {
+		t.Fatalf("expected connection to stay alive until idle timeout, got %d disconnects", disconnectCalls)
 	}
 }
 
@@ -198,7 +201,7 @@ func TestTTSPlaybackManagerIdleDisconnect(t *testing.T) {
 		t.Fatalf("enqueue returned error: %v", err)
 	}
 	awaitPlaybackSessionClear(t, manager, "guild-1")
-	if conn.disconnectCalls == 0 {
+	if conn.disconnectCount() == 0 {
 		t.Fatal("expected idle timeout to disconnect the voice connection")
 	}
 }
@@ -233,23 +236,26 @@ func TestRunTTSPlaybackJobSkipsOggOpusHeaderPacketsBeforeSending(t *testing.T) {
 	}
 	awaitPlaybackState(t, manager, "guild-1", ttsSessionStateConnected)
 
-	if synth.waitReadyCalls != 1 || synth.synthCalls != 1 {
-		t.Fatalf("expected one ready check and one synth call, got %d/%d", synth.waitReadyCalls, synth.synthCalls)
+	waitReadyCalls, _, synthCalls, _ := synth.snapshot()
+	if waitReadyCalls != 1 || synthCalls != 1 {
+		t.Fatalf("expected one ready check and one synth call, got %d/%d", waitReadyCalls, synthCalls)
 	}
-	if adapter.joinCalls != 1 {
-		t.Fatalf("expected one voice join, got %d", adapter.joinCalls)
+	assertLastSynthVoiceKey(t, synth, tts.DefaultCanonicalVoiceKey)
+	if adapter.joinCallCount() != 1 {
+		t.Fatalf("expected one voice join, got %d", adapter.joinCallCount())
 	}
-	if len(conn.frames) != 2 {
-		t.Fatalf("expected only two real opus frames, got %d", len(conn.frames))
+	frames, speakingStates, disconnectCalls := conn.snapshot()
+	if len(frames) != 2 {
+		t.Fatalf("expected only two real opus frames, got %d", len(frames))
 	}
-	if string(conn.frames[0]) != string([]byte{0x01, 0x02, 0x03}) || string(conn.frames[1]) != string([]byte{0x04, 0x05}) {
-		t.Fatalf("unexpected forwarded frames: %#v", conn.frames)
+	if string(frames[0]) != string([]byte{0x01, 0x02, 0x03}) || string(frames[1]) != string([]byte{0x04, 0x05}) {
+		t.Fatalf("unexpected forwarded frames: %#v", frames)
 	}
-	if len(conn.speakingStates) != 2 || !conn.speakingStates[0] || conn.speakingStates[1] {
-		t.Fatalf("expected speaking true/false toggle, got %v", conn.speakingStates)
+	if len(speakingStates) != 2 || !speakingStates[0] || speakingStates[1] {
+		t.Fatalf("expected speaking true/false toggle, got %v", speakingStates)
 	}
-	if conn.disconnectCalls != 0 {
-		t.Fatalf("expected connection to stay alive until idle timeout, got %d disconnects", conn.disconnectCalls)
+	if disconnectCalls != 0 {
+		t.Fatalf("expected connection to stay alive until idle timeout, got %d disconnects", disconnectCalls)
 	}
 }
 
@@ -266,11 +272,12 @@ func TestRunTTSPlaybackJobDropsWhenSelectedBotIsExternalBeforeConnect(t *testing
 		t.Fatalf("expected stale self-mode rejection, got %v", err)
 	}
 
-	if synth.waitReadyCalls != 0 || synth.synthCalls != 0 {
-		t.Fatalf("expected no sidecar calls, got %d ready / %d synth", synth.waitReadyCalls, synth.synthCalls)
+	waitReadyCalls, _, synthCalls, _ := synth.snapshot()
+	if waitReadyCalls != 0 || synthCalls != 0 {
+		t.Fatalf("expected no sidecar calls, got %d ready / %d synth", waitReadyCalls, synthCalls)
 	}
-	if adapter.joinCalls != 0 {
-		t.Fatalf("expected no voice join, got %d", adapter.joinCalls)
+	if adapter.joinCallCount() != 0 {
+		t.Fatalf("expected no voice join, got %d", adapter.joinCallCount())
 	}
 }
 
@@ -288,11 +295,11 @@ func TestRunTTSPlaybackJobClearsSessionAndDisconnectsOnFFmpegFailure(t *testing.
 	}
 	awaitPlaybackSessionClear(t, manager, "guild-1")
 
-	if adapter.joinCalls != 1 {
-		t.Fatalf("expected join before ffmpeg failure, got %d", adapter.joinCalls)
+	if adapter.joinCallCount() != 1 {
+		t.Fatalf("expected join before ffmpeg failure, got %d", adapter.joinCallCount())
 	}
-	if conn.disconnectCalls != 1 {
-		t.Fatalf("expected disconnect on terminal ffmpeg failure, got %d", conn.disconnectCalls)
+	if conn.disconnectCount() != 1 {
+		t.Fatalf("expected disconnect on terminal ffmpeg failure, got %d", conn.disconnectCount())
 	}
 }
 
@@ -311,14 +318,122 @@ func TestRunTTSPlaybackJobClearsSessionWhenFirstPacketSendTimesOut(t *testing.T)
 	}
 	awaitPlaybackSessionClear(t, manager, "guild-1")
 
-	if conn.disconnectCalls != 1 {
-		t.Fatalf("expected disconnect on terminal send timeout, got %d", conn.disconnectCalls)
+	frames, speakingStates, disconnectCalls := conn.snapshot()
+	if disconnectCalls != 1 {
+		t.Fatalf("expected disconnect on terminal send timeout, got %d", disconnectCalls)
 	}
-	if len(conn.frames) != 0 {
-		t.Fatalf("expected timed out first send to avoid enqueuing frames, got %d", len(conn.frames))
+	if len(frames) != 0 {
+		t.Fatalf("expected timed out first send to avoid enqueuing frames, got %d", len(frames))
 	}
-	if len(conn.speakingStates) != 0 {
-		t.Fatalf("expected no explicit speaking toggles for internal-speaking connection, got %v", conn.speakingStates)
+	if len(speakingStates) != 0 {
+		t.Fatalf("expected no explicit speaking toggles for internal-speaking connection, got %v", speakingStates)
+	}
+}
+
+func TestPlaybackRoutesSupportedVoicesWithoutFallback(t *testing.T) {
+	tests := []struct {
+		name         string
+		jobVoiceKey  string
+		wantVoiceKey string
+	}{
+		{name: "legacy alias resolves to edge female", jobVoiceKey: tts.LegacyVoiceKeyKRDefault, wantVoiceKey: tts.VoiceKeyEdgeFemale},
+		{name: "edge female stays edge female", jobVoiceKey: tts.VoiceKeyEdgeFemale, wantVoiceKey: tts.VoiceKeyEdgeFemale},
+		{name: "edge male stays edge male", jobVoiceKey: tts.VoiceKeyEdgeMale, wantVoiceKey: tts.VoiceKeyEdgeMale},
+		{name: "melo female stays melo female", jobVoiceKey: tts.VoiceKeyMeloFemale, wantVoiceKey: tts.VoiceKeyMeloFemale},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			assertPlaybackVoiceKey(t, tc.jobVoiceKey, tc.wantVoiceKey)
+		})
+	}
+}
+
+func TestPlaybackSynthFailure(t *testing.T) {
+	b, synth, adapter, conn, currentConfig := newPlaybackTestBot(t)
+	synth.synthErr = stdErrors.New("synth exploded")
+
+	manager := b.getTTSSessionManager()
+	t.Cleanup(manager.Shutdown)
+
+	if err := manager.Enqueue(&ttsIngressJob{GuildID: "guild-1", MessageID: "job-synth-failure", AuthorID: "author-1", TargetVoiceChannelID: "voice-1", VoiceKey: tts.VoiceKeyEdgeMale, ConfigGeneration: currentConfig.ConfigGeneration, NormalizedText: "안녕하세요"}); err != nil {
+		t.Fatalf("enqueue returned error: %v", err)
+	}
+	awaitPlaybackSessionClear(t, manager, "guild-1")
+
+	waitReadyCalls, _, synthCalls, _ := synth.snapshot()
+	if waitReadyCalls != 1 || synthCalls != 1 {
+		t.Fatalf("expected one ready check and one synth call, got %d/%d", waitReadyCalls, synthCalls)
+	}
+	assertLastSynthVoiceKey(t, synth, tts.VoiceKeyEdgeMale)
+	if adapter.joinCallCount() != 1 {
+		t.Fatalf("expected voice join before synth failure, got %d", adapter.joinCallCount())
+	}
+	frames, _, disconnectCalls := conn.snapshot()
+	if disconnectCalls != 1 {
+		t.Fatalf("expected disconnect on synth failure, got %d", disconnectCalls)
+	}
+	if len(frames) != 0 {
+		t.Fatalf("expected no opus frames after synth failure, got %d", len(frames))
+	}
+}
+
+func TestPlaybackDoesNotFallbackAcrossVoicesAfterSynthFailure(t *testing.T) {
+	tests := []struct {
+		name         string
+		requestedKey string
+		wantVoiceKey string
+	}{
+		{name: "edge female", requestedKey: tts.VoiceKeyEdgeFemale, wantVoiceKey: tts.VoiceKeyEdgeFemale},
+		{name: "edge male", requestedKey: tts.VoiceKeyEdgeMale, wantVoiceKey: tts.VoiceKeyEdgeMale},
+		{name: "melo female", requestedKey: tts.VoiceKeyMeloFemale, wantVoiceKey: tts.VoiceKeyMeloFemale},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			b, synth, adapter, conn, currentConfig := newPlaybackTestBot(t)
+			synth.synthErr = stdErrors.New("synth failed")
+			b.encodeTTSAudioFn = func(ctx context.Context, wav []byte) ([]byte, error) {
+				t.Fatal("encodeTTSAudio should not run after synth failure")
+				return nil, nil
+			}
+
+			manager := b.getTTSSessionManager()
+			t.Cleanup(manager.Shutdown)
+
+			if err := manager.Enqueue(&ttsIngressJob{GuildID: "guild-1", MessageID: "job-no-fallback-" + tc.wantVoiceKey, AuthorID: "author-1", TargetVoiceChannelID: "voice-1", VoiceKey: tc.requestedKey, ConfigGeneration: currentConfig.ConfigGeneration, NormalizedText: "안녕하세요"}); err != nil {
+				t.Fatalf("enqueue returned error: %v", err)
+			}
+			awaitPlaybackSessionClear(t, manager, "guild-1")
+
+			waitReadyCalls, waitReadyVoices, synthCalls, requests := synth.snapshot()
+			if waitReadyCalls != 1 {
+				t.Fatalf("expected exactly one ready check, got %d", waitReadyCalls)
+			}
+			if len(waitReadyVoices) != 1 || waitReadyVoices[0] != tc.wantVoiceKey {
+				t.Fatalf("expected ready check for %q, got %#v", tc.wantVoiceKey, waitReadyVoices)
+			}
+			if synthCalls != 1 {
+				t.Fatalf("expected exactly one synth attempt, got %d", synthCalls)
+			}
+			if len(requests) != 1 {
+				t.Fatalf("expected exactly one synth request, got %d", len(requests))
+			}
+			assertLastSynthVoiceKey(t, synth, tc.wantVoiceKey)
+			if adapter.joinCallCount() != 1 {
+				t.Fatalf("expected voice join before synth failure, got %d", adapter.joinCallCount())
+			}
+			frames, speakingStates, disconnectCalls := conn.snapshot()
+			if disconnectCalls != 1 {
+				t.Fatalf("expected disconnect on terminal synth failure, got %d", disconnectCalls)
+			}
+			if len(frames) != 0 {
+				t.Fatalf("expected no opus frames when synth fails, got %d", len(frames))
+			}
+			if len(speakingStates) != 0 {
+				t.Fatalf("expected no speaking toggle when synth fails, got %v", speakingStates)
+			}
+		})
 	}
 }
 
@@ -364,11 +479,12 @@ func TestTTSPlaybackManagerHandlesConnectFailure(t *testing.T) {
 	}
 	awaitPlaybackSessionClear(t, manager, "guild-1")
 
-	if synth.waitReadyCalls != 1 || synth.synthCalls != 0 {
-		t.Fatalf("expected ready wait and no synth before join failure, got %d/%d", synth.waitReadyCalls, synth.synthCalls)
+	waitReadyCalls, _, synthCalls, _ := synth.snapshot()
+	if waitReadyCalls != 1 || synthCalls != 0 {
+		t.Fatalf("expected ready wait and no synth before join failure, got %d/%d", waitReadyCalls, synthCalls)
 	}
-	if conn.disconnectCalls != 0 {
-		t.Fatalf("expected no disconnect without successful join, got %d", conn.disconnectCalls)
+	if conn.disconnectCount() != 0 {
+		t.Fatalf("expected no disconnect without successful join, got %d", conn.disconnectCount())
 	}
 }
 
@@ -386,14 +502,15 @@ func TestTTSPlaybackManagerHandlesSpeakPermissionFailure(t *testing.T) {
 	}
 	awaitPlaybackSessionClear(t, manager, "guild-1")
 
-	if synth.waitReadyCalls != 1 || synth.synthCalls != 0 {
-		t.Fatalf("expected ready wait and no synth when speak permission check fails, got %d/%d", synth.waitReadyCalls, synth.synthCalls)
+	waitReadyCalls, _, synthCalls, _ := synth.snapshot()
+	if waitReadyCalls != 1 || synthCalls != 0 {
+		t.Fatalf("expected ready wait and no synth when speak permission check fails, got %d/%d", waitReadyCalls, synthCalls)
 	}
-	if adapter.joinCalls != 0 {
-		t.Fatalf("expected no voice join when speak permission check fails, got %d", adapter.joinCalls)
+	if adapter.joinCallCount() != 0 {
+		t.Fatalf("expected no voice join when speak permission check fails, got %d", adapter.joinCallCount())
 	}
-	if conn.disconnectCalls != 0 {
-		t.Fatalf("expected no disconnect when speak permission check fails before join, got %d", conn.disconnectCalls)
+	if conn.disconnectCount() != 0 {
+		t.Fatalf("expected no disconnect when speak permission check fails before join, got %d", conn.disconnectCount())
 	}
 }
 
@@ -427,11 +544,12 @@ func TestTTSPlaybackManagerTimesOutWaitingForSidecarReady(t *testing.T) {
 	}
 	awaitPlaybackSessionClear(t, manager, "guild-1")
 
-	if synth.waitReadyCalls != 1 {
-		t.Fatalf("expected one ready wait, got %d", synth.waitReadyCalls)
+	waitReadyCalls, _, _, _ := synth.snapshot()
+	if waitReadyCalls != 1 {
+		t.Fatalf("expected one ready wait, got %d", waitReadyCalls)
 	}
-	if adapter.joinCalls != 0 {
-		t.Fatalf("expected no join on sidecar timeout, got %d", adapter.joinCalls)
+	if adapter.joinCallCount() != 0 {
+		t.Fatalf("expected no join on sidecar timeout, got %d", adapter.joinCallCount())
 	}
 }
 
@@ -454,17 +572,18 @@ func TestRunTTSPlaybackJobRevalidatesAgainBeforeFirstSend(t *testing.T) {
 	}
 	awaitPlaybackSessionClear(t, manager, "guild-1")
 
-	if adapter.joinCalls != 1 {
-		t.Fatalf("expected one join before revalidation failure, got %d", adapter.joinCalls)
+	if adapter.joinCallCount() != 1 {
+		t.Fatalf("expected one join before revalidation failure, got %d", adapter.joinCallCount())
 	}
-	if len(conn.frames) != 0 {
-		t.Fatalf("expected no opus frames after failed second revalidation, got %d", len(conn.frames))
+	frames, speakingStates, disconnectCalls := conn.snapshot()
+	if len(frames) != 0 {
+		t.Fatalf("expected no opus frames after failed second revalidation, got %d", len(frames))
 	}
-	if len(conn.speakingStates) != 0 {
-		t.Fatalf("expected speaking to stay disabled, got %v", conn.speakingStates)
+	if len(speakingStates) != 0 {
+		t.Fatalf("expected speaking to stay disabled, got %v", speakingStates)
 	}
-	if conn.disconnectCalls != 1 {
-		t.Fatalf("expected disconnect on failed second revalidation, got %d", conn.disconnectCalls)
+	if disconnectCalls != 1 {
+		t.Fatalf("expected disconnect on failed second revalidation, got %d", disconnectCalls)
 	}
 }
 
@@ -492,14 +611,15 @@ func TestRunTTSPlaybackJobClearsSessionWhenSidecarNotReady(t *testing.T) {
 	}
 	awaitPlaybackSessionClear(t, manager, "guild-1")
 
-	if synth.waitReadyCalls != 1 || synth.synthCalls != 0 {
-		t.Fatalf("expected one ready wait and no synth, got %d/%d", synth.waitReadyCalls, synth.synthCalls)
+	waitReadyCalls, _, synthCalls, _ := synth.snapshot()
+	if waitReadyCalls != 1 || synthCalls != 0 {
+		t.Fatalf("expected one ready wait and no synth, got %d/%d", waitReadyCalls, synthCalls)
 	}
-	if adapter.joinCalls != 0 {
-		t.Fatalf("expected no join when sidecar is not ready, got %d", adapter.joinCalls)
+	if adapter.joinCallCount() != 0 {
+		t.Fatalf("expected no join when sidecar is not ready, got %d", adapter.joinCallCount())
 	}
-	if conn.disconnectCalls != 0 {
-		t.Fatalf("expected no disconnect without a join, got %d", conn.disconnectCalls)
+	if conn.disconnectCount() != 0 {
+		t.Fatalf("expected no disconnect without a join, got %d", conn.disconnectCount())
 	}
 }
 
@@ -528,14 +648,15 @@ func TestRunTTSPlaybackJobDropsWhenAuthorLeftTargetVoiceChannel(t *testing.T) {
 	if !stdErrors.Is(playbackErr, errTTSPlaybackAuthorLeft) {
 		t.Fatalf("expected author-left drop, got %v", playbackErr)
 	}
-	if synth.waitReadyCalls != 0 || synth.synthCalls != 0 {
-		t.Fatalf("expected no sidecar calls on author-left drop, got %d ready / %d synth", synth.waitReadyCalls, synth.synthCalls)
+	waitReadyCalls, _, synthCalls, _ := synth.snapshot()
+	if waitReadyCalls != 0 || synthCalls != 0 {
+		t.Fatalf("expected no sidecar calls on author-left drop, got %d ready / %d synth", waitReadyCalls, synthCalls)
 	}
-	if adapter.joinCalls != 0 {
-		t.Fatalf("expected no voice join on author-left drop, got %d", adapter.joinCalls)
+	if adapter.joinCallCount() != 0 {
+		t.Fatalf("expected no voice join on author-left drop, got %d", adapter.joinCallCount())
 	}
-	if conn.disconnectCalls != 0 {
-		t.Fatalf("expected no disconnect on author-left drop, got %d", conn.disconnectCalls)
+	if conn.disconnectCount() != 0 {
+		t.Fatalf("expected no disconnect on author-left drop, got %d", conn.disconnectCount())
 	}
 }
 
@@ -560,14 +681,15 @@ func TestRunTTSPlaybackJobDropsWhenAuthorMovedOutOfTargetVoiceChannel(t *testing
 	if !stdErrors.Is(playbackErr, errTTSPlaybackAuthorMoved) {
 		t.Fatalf("expected author-moved drop, got %v", playbackErr)
 	}
-	if synth.waitReadyCalls != 0 || synth.synthCalls != 0 {
-		t.Fatalf("expected no sidecar calls on author-moved drop, got %d ready / %d synth", synth.waitReadyCalls, synth.synthCalls)
+	waitReadyCalls, _, synthCalls, _ := synth.snapshot()
+	if waitReadyCalls != 0 || synthCalls != 0 {
+		t.Fatalf("expected no sidecar calls on author-moved drop, got %d ready / %d synth", waitReadyCalls, synthCalls)
 	}
-	if adapter.joinCalls != 0 {
-		t.Fatalf("expected no voice join on author-moved drop, got %d", adapter.joinCalls)
+	if adapter.joinCallCount() != 0 {
+		t.Fatalf("expected no voice join on author-moved drop, got %d", adapter.joinCallCount())
 	}
-	if conn.disconnectCalls != 0 {
-		t.Fatalf("expected no disconnect on author-moved drop, got %d", conn.disconnectCalls)
+	if conn.disconnectCount() != 0 {
+		t.Fatalf("expected no disconnect on author-moved drop, got %d", conn.disconnectCount())
 	}
 }
 
@@ -600,14 +722,15 @@ func TestRunTTSPlaybackJobDropsWhenTargetVoiceChannelIsStageChannel(t *testing.T
 	if !stdErrors.Is(playbackErr, errTTSPlaybackAuthorUnavailable) {
 		t.Fatalf("expected stage-channel drop, got %v", playbackErr)
 	}
-	if synth.waitReadyCalls != 0 || synth.synthCalls != 0 {
-		t.Fatalf("expected no sidecar calls on stage-channel drop, got %d ready / %d synth", synth.waitReadyCalls, synth.synthCalls)
+	waitReadyCalls, _, synthCalls, _ := synth.snapshot()
+	if waitReadyCalls != 0 || synthCalls != 0 {
+		t.Fatalf("expected no sidecar calls on stage-channel drop, got %d ready / %d synth", waitReadyCalls, synthCalls)
 	}
-	if adapter.joinCalls != 0 {
-		t.Fatalf("expected no voice join on stage-channel drop, got %d", adapter.joinCalls)
+	if adapter.joinCallCount() != 0 {
+		t.Fatalf("expected no voice join on stage-channel drop, got %d", adapter.joinCallCount())
 	}
-	if conn.disconnectCalls != 0 {
-		t.Fatalf("expected no disconnect on stage-channel drop, got %d", conn.disconnectCalls)
+	if conn.disconnectCount() != 0 {
+		t.Fatalf("expected no disconnect on stage-channel drop, got %d", conn.disconnectCount())
 	}
 }
 
@@ -682,33 +805,99 @@ func awaitPlaybackSessionClear(t *testing.T, manager *ttsSessionManager, guildID
 }
 
 type stubTTSSynthClient struct {
+	mu             sync.Mutex
 	waitReadyCalls int
+	waitReadyVoice []string
 	synthCalls     int
 	waitReadyErr   error
 	synthErr       error
 	audio          []byte
+	requests       []tts.SynthesizeRequest
 }
 
-func (c *stubTTSSynthClient) WaitReady(context.Context) error {
+func (c *stubTTSSynthClient) WaitReady(_ context.Context, voiceKey string) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	c.waitReadyCalls++
+	c.waitReadyVoice = append(c.waitReadyVoice, voiceKey)
 	return c.waitReadyErr
 }
 
-func (c *stubTTSSynthClient) Synthesize(context.Context, tts.SynthesizeRequest) ([]byte, error) {
+func (c *stubTTSSynthClient) Synthesize(_ context.Context, req tts.SynthesizeRequest) ([]byte, error) {
+	c.mu.Lock()
 	c.synthCalls++
-	if c.synthErr != nil {
-		return nil, c.synthErr
+	c.requests = append(c.requests, req)
+	synthErr := c.synthErr
+	audio := append([]byte(nil), c.audio...)
+	c.mu.Unlock()
+	if synthErr != nil {
+		return nil, synthErr
 	}
-	return append([]byte(nil), c.audio...), nil
+	return audio, nil
+}
+
+func (c *stubTTSSynthClient) snapshot() (int, []string, int, []tts.SynthesizeRequest) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.waitReadyCalls, append([]string(nil), c.waitReadyVoice...), c.synthCalls, append([]tts.SynthesizeRequest(nil), c.requests...)
+}
+
+func assertPlaybackVoiceKey(t *testing.T, jobVoiceKey, wantVoiceKey string) {
+	t.Helper()
+	b, synth, adapter, conn, currentConfig := newPlaybackTestBot(t)
+
+	manager := b.getTTSSessionManager()
+	t.Cleanup(manager.Shutdown)
+
+	if err := manager.Enqueue(&ttsIngressJob{GuildID: "guild-1", MessageID: "job-voice-key-" + wantVoiceKey, AuthorID: "author-1", TargetVoiceChannelID: "voice-1", VoiceKey: jobVoiceKey, ConfigGeneration: currentConfig.ConfigGeneration, NormalizedText: "안녕하세요"}); err != nil {
+		t.Fatalf("enqueue returned error: %v", err)
+	}
+	awaitPlaybackState(t, manager, "guild-1", ttsSessionStateConnected)
+
+	waitReadyCalls, waitReadyVoices, synthCalls, requests := synth.snapshot()
+	if synthCalls != 1 {
+		t.Fatalf("expected one synth call, got %d", synthCalls)
+	}
+	if waitReadyCalls != 1 {
+		t.Fatalf("expected one ready check, got %d", waitReadyCalls)
+	}
+	if len(waitReadyVoices) != 1 || waitReadyVoices[0] != wantVoiceKey {
+		t.Fatalf("expected ready check for %q, got %#v", wantVoiceKey, waitReadyVoices)
+	}
+	if len(requests) != 1 {
+		t.Fatalf("expected exactly one synth request, got %d", len(requests))
+	}
+	assertLastSynthVoiceKey(t, synth, wantVoiceKey)
+	if adapter.joinCallCount() != 1 {
+		t.Fatalf("expected one voice join, got %d", adapter.joinCallCount())
+	}
+	if conn.disconnectCount() != 0 {
+		t.Fatalf("expected connection to stay alive after successful playback, got %d disconnects", conn.disconnectCount())
+	}
+}
+
+func assertLastSynthVoiceKey(t *testing.T, synth *stubTTSSynthClient, wantVoiceKey string) {
+	t.Helper()
+	_, _, _, requests := synth.snapshot()
+	if len(requests) == 0 {
+		t.Fatal("expected synth request to be recorded")
+	}
+	gotVoiceKey := requests[len(requests)-1].VoiceKey
+	if gotVoiceKey != wantVoiceKey {
+		t.Fatalf("expected synth voice key %q, got %q", wantVoiceKey, gotVoiceKey)
+	}
 }
 
 type stubVoiceAdapter struct {
+	mu        sync.Mutex
 	joinCalls int
 	conn      voiceConnection
 	err       error
 }
 
 func (a *stubVoiceAdapter) Join(context.Context, string, string, bool, bool) (voiceConnection, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
 	a.joinCalls++
 	if a.err != nil {
 		return nil, a.err
@@ -716,7 +905,14 @@ func (a *stubVoiceAdapter) Join(context.Context, string, string, bool, bool) (vo
 	return a.conn, nil
 }
 
+func (a *stubVoiceAdapter) joinCallCount() int {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.joinCalls
+}
+
 type playbackVoiceConnection struct {
+	mu              sync.Mutex
 	guildID         string
 	channelID       string
 	speakingStates  []bool
@@ -728,19 +924,43 @@ type playbackVoiceConnection struct {
 func (c *playbackVoiceConnection) GuildID() string   { return c.guildID }
 func (c *playbackVoiceConnection) ChannelID() string { return c.channelID }
 func (c *playbackVoiceConnection) Speaking(state bool) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	c.speakingStates = append(c.speakingStates, state)
 	return nil
 }
 func (c *playbackVoiceConnection) SendOpusFrame(ctx context.Context, frame []byte) error {
-	if c.sendFrameFn != nil {
-		return c.sendFrameFn(ctx, frame)
+	c.mu.Lock()
+	sendFrameFn := c.sendFrameFn
+	c.mu.Unlock()
+	if sendFrameFn != nil {
+		return sendFrameFn(ctx, frame)
 	}
+	c.mu.Lock()
 	c.frames = append(c.frames, append([]byte(nil), frame...))
+	c.mu.Unlock()
 	return nil
 }
 func (c *playbackVoiceConnection) Disconnect() error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	c.disconnectCalls++
 	return nil
+}
+
+func (c *playbackVoiceConnection) snapshot() ([][]byte, []bool, int) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	frames := make([][]byte, len(c.frames))
+	for i := range c.frames {
+		frames[i] = append([]byte(nil), c.frames[i]...)
+	}
+	return frames, append([]bool(nil), c.speakingStates...), c.disconnectCalls
+}
+
+func (c *playbackVoiceConnection) disconnectCount() int {
+	_, _, disconnectCalls := c.snapshot()
+	return disconnectCalls
 }
 
 type playbackInternalSpeakingConnection struct {
