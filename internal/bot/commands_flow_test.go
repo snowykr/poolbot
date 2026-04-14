@@ -2490,6 +2490,91 @@ func TestHandlePoolBotCommandAllowsTTSVoiceWithoutConfigPermission(t *testing.T)
 	}
 }
 
+func TestHandlePoolBotCommandRejectsTTSVoiceOutsideGuild(t *testing.T) {
+	b := newTestBot()
+	i := newInteraction("풀봇", []*discordgo.ApplicationCommandInteractionDataOption{
+		newSubcommandGroupOption("tts", newSubcommandOption("목소리", newStringOption("선택", tts.VoiceKeyEdgeMale))),
+	})
+	i.GuildID = ""
+
+	deferredCalls := 0
+	var followupTitle, followupDescription string
+	b.interactionRespondFn = func(_ *discordgo.Session, _ *discordgo.InteractionCreate, response *discordgo.InteractionResponse) error {
+		deferredCalls++
+		if response.Type != discordgo.InteractionResponseDeferredChannelMessageWithSource {
+			t.Fatalf("expected deferred response, got %v", response.Type)
+		}
+		return nil
+	}
+	b.followUpWithEmbedFn = func(_ *discordgo.Session, _ *discordgo.InteractionCreate, title, description string, _ int) {
+		followupTitle = title
+		followupDescription = description
+	}
+	b.upsertTTSUserVoiceFn = func(guildID, userID, voiceKey string) error {
+		t.Fatalf("expected no voice upsert without guild context, got %s/%s/%s", guildID, userID, voiceKey)
+		return nil
+	}
+	b.getTTSChannelConfigFn = func(guildID string) (*models.TTSChannel, error) {
+		t.Fatalf("expected no TTS config reload without guild context, got guild %q", guildID)
+		return nil, nil
+	}
+
+	b.handlePoolBotCommand(nil, i)
+
+	if deferredCalls != 1 {
+		t.Fatalf("expected 1 deferred response, got %d", deferredCalls)
+	}
+	if followupTitle != "❌ 오류" {
+		t.Fatalf("expected guild-only error title, got %q", followupTitle)
+	}
+	if followupDescription != "서버에서만 사용할 수 있는 명령어입니다." {
+		t.Fatalf("expected guild-only error message, got %q", followupDescription)
+	}
+}
+
+func TestHandlePoolBotCommandRejectsTTSVoiceOutsideGuildWithoutMember(t *testing.T) {
+	b := newTestBot()
+	i := newInteraction("풀봇", []*discordgo.ApplicationCommandInteractionDataOption{
+		newSubcommandGroupOption("tts", newSubcommandOption("목소리", newStringOption("선택", tts.VoiceKeyEdgeMale))),
+	})
+	i.GuildID = ""
+	i.Member = nil
+
+	deferredCalls := 0
+	var followupTitle, followupDescription string
+	b.interactionRespondFn = func(_ *discordgo.Session, _ *discordgo.InteractionCreate, response *discordgo.InteractionResponse) error {
+		deferredCalls++
+		if response.Type != discordgo.InteractionResponseDeferredChannelMessageWithSource {
+			t.Fatalf("expected deferred response, got %v", response.Type)
+		}
+		return nil
+	}
+	b.followUpWithEmbedFn = func(_ *discordgo.Session, _ *discordgo.InteractionCreate, title, description string, _ int) {
+		followupTitle = title
+		followupDescription = description
+	}
+	b.upsertTTSUserVoiceFn = func(guildID, userID, voiceKey string) error {
+		t.Fatalf("expected no voice upsert without guild context, got %s/%s/%s", guildID, userID, voiceKey)
+		return nil
+	}
+	b.getTTSChannelConfigFn = func(guildID string) (*models.TTSChannel, error) {
+		t.Fatalf("expected no TTS config reload without guild context, got guild %q", guildID)
+		return nil, nil
+	}
+
+	b.handlePoolBotCommand(nil, i)
+
+	if deferredCalls != 1 {
+		t.Fatalf("expected 1 deferred response, got %d", deferredCalls)
+	}
+	if followupTitle != "❌ 오류" {
+		t.Fatalf("expected guild-only error title, got %q", followupTitle)
+	}
+	if followupDescription != "서버에서만 사용할 수 있는 명령어입니다." {
+		t.Fatalf("expected guild-only error message, got %q", followupDescription)
+	}
+}
+
 func stringPtr(v string) *string { return &v }
 
 func TestRegisterCommandsIncludesTTSRoleSubcommands(t *testing.T) {

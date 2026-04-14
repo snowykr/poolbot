@@ -1434,6 +1434,11 @@ func (b *Bot) handleTTSVoice(s *discordgo.Session, i *discordgo.InteractionCreat
 		b.respondWithEmbed(s, i, "❌ 오류", "명령어 처리 중 오류가 발생했습니다.", 0xED4245, true)
 		return
 	}
+	guildID := strings.TrimSpace(i.GuildID)
+	if guildID == "" {
+		b.followUpWithEmbed(s, i, "❌ 오류", "서버에서만 사용할 수 있는 명령어입니다.", 0xED4245)
+		return
+	}
 	if i == nil || i.Member == nil || i.Member.User == nil {
 		b.followUpWithEmbed(s, i, "❌ 오류", "사용자 정보를 찾을 수 없습니다.", 0xED4245)
 		return
@@ -1467,18 +1472,18 @@ func (b *Bot) handleTTSVoice(s *discordgo.Session, i *discordgo.InteractionCreat
 	}
 	voiceKey = tts.NormalizeVoiceKey(voiceKey)
 
-	if err := b.upsertTTSUserVoice(strings.TrimSpace(i.GuildID), strings.TrimSpace(i.Member.User.ID), voiceKey); err != nil {
-		logger.Error("Failed to save TTS voice for guild %s user %s: %v", i.GuildID, i.Member.User.ID, err)
+	if err := b.upsertTTSUserVoice(guildID, strings.TrimSpace(i.Member.User.ID), voiceKey); err != nil {
+		logger.Error("Failed to save TTS voice for guild %s user %s: %v", guildID, i.Member.User.ID, err)
 		b.followUpWithEmbed(s, i, "❌ 오류", "TTS 목소리 설정을 저장하지 못했습니다.", 0xED4245)
 		return
 	}
-	config, err := b.getTTSChannelConfig(strings.TrimSpace(i.GuildID))
+	config, err := b.getTTSChannelConfig(guildID)
 	configSnapshotKnown := err == nil && config != nil
 	if err != nil {
-		logger.Warn("Failed to reload TTS channel config for guild %s after save, continuing with fallback response: %v", i.GuildID, err)
+		logger.Warn("Failed to reload TTS channel config for guild %s after save, continuing with fallback response: %v", guildID, err)
 	}
 	if config == nil {
-		config = &models.TTSChannel{GuildID: strings.TrimSpace(i.GuildID), ExternalBotUserID: nil, Enabled: true}
+		config = &models.TTSChannel{GuildID: guildID, ExternalBotUserID: nil, Enabled: true}
 	}
 
 	description := fmt.Sprintf("**선택한 목소리**: %s (`%s`)\n\n설정이 저장되었습니다.", ttsVoiceDisplayName(voiceKey), voiceKey)
