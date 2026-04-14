@@ -110,11 +110,11 @@ docker compose up -d poolbot_postgresql poolbot_tts
 # 사이드카 liveness 확인 (`/healthz` 가 200 이 될 때까지 대기)
 docker compose exec -T poolbot_tts python - <<'PY'
 import sys, time, urllib.request
-deadline = time.time() + 180
+deadline = time.time() + 240
 url = 'http://localhost:8080/healthz'
 while time.time() < deadline:
     try:
-        with urllib.request.urlopen(url) as resp:
+        with urllib.request.urlopen(url, timeout=5) as resp:
             if resp.status == 200:
                 print('tts-server ready')
                 sys.exit(0)
@@ -209,6 +209,8 @@ make race         # race detector 테스트
 make lint         # golangci-lint 실행
 make docker-build # docker compose build 실행
 make docker-up    # docker compose up -d 실행
+make docker-qa    # CI-equivalent Docker runtime QA 실행
+make docker-live-qa # 수동 live synth smoke check 실행
 make docker-down  # docker compose down 실행
 make docker-logs  # 컨테이너 로그 확인
 ```
@@ -230,7 +232,7 @@ docker compose up -d poolbot_postgresql poolbot_tts
 # Sidecar liveness check
 docker compose exec -T poolbot_tts python - <<'PY'
 import sys, time, urllib.request
-deadline = time.time() + 180
+deadline = time.time() + 240
 url = 'http://localhost:8080/healthz'
 while time.time() < deadline:
     try:
@@ -245,7 +247,7 @@ PY
 
 docker compose exec -T poolbot_tts python - <<'PY'
 import sys, time, urllib.request
-deadline = time.time() + 180
+deadline = time.time() + 240
 url = 'http://localhost:8080/readyz?voice_key=gtts-ko'
 while time.time() < deadline:
     try:
@@ -258,8 +260,11 @@ while time.time() < deadline:
 sys.exit(1)
 PY
 
-# Sidecar synth-contract check (Edge/gTTS)
+# Sidecar runtime QA (GitHub CI runs the commands below; the voice-specific /readyz poll above is an additional local verification step)
 docker compose exec -T poolbot_tts python /app/test_readyz_unit.py
+docker compose exec -T poolbot_tts python -m unittest discover -s /app -p 'test_app.py'
+
+# Optional manual live synth smoke check (requires outbound network to Edge/gTTS providers)
 docker compose exec -T poolbot_tts python /app/test_app.py
 
 # Opus encoder check
@@ -501,8 +506,9 @@ PoolBot 자신을 선택하면 PoolBot이 음성 채널에 참여하여 TTS를 �
 - 재생 큐는 길드별 메모리 큐이며, 프로세스 재시작 후 이전 대기 음성은 다시 재생하지 않습니다.
 - `TTS_PLAYBACK_IDLE_TIMEOUT` 은 "큐가 비어 있는 시간"이 아니라 **마지막 성공 재생 이후의 유휴 시간**을 뜻합니다. 따라서 중간에 새 TTS를 한 번 더 읽으면 퇴장 기준 시각도 그만큼 뒤로 밀립니다.
 - 접근 제어 완성도(채널/봇/채팅역할 3요소 충족)와 재생 모드(PoolBot self 선택 여부)는 별개입니다. 즉, 채팅 역할 구성이 아직 덜 끝나도 PoolBot self 모드 자체는 Edge/gTTS 재생을 허용할 수 있습니다.
-- 런타임 로그에 `event="tts_admission" outcome="drop" reason="selected_bot_external"` 가 보이면, 현재 길드 설정의 선택된 TTS 봇이 PoolBot 자신이 아니라는 뜻입니다. `/풀봇 tts 봇` 에서 PoolBot 자신을 다시 선택했는지, 그리고 저장된 선택값이 실제 실행 중인 PoolBot 계정과 일치하는지 먼저 확인하세요.
-- 런타임 로그에 `event="tts_admission" outcome="drop" reason="normalized_empty"` 가 일반 텍스트 메시지에서도 반복된다면, Discord가 메시지 본문을 비워서 전달하고 있을 가능성이 큽니다. 이 경우 Bot 코드가 `Message Content Intent` 를 요청하고 있어야 하며, Discord Developer Portal에서도 해당 intent가 활성화되어 있어야 합니다.
+- 구조화된 `tts_admission` drop 로그는 현재 **`LOG_LEVEL=debug` 에서만** 보입니다. 기본값인 `LOG_LEVEL=info` 에서는 이 reason 필드들이 숨겨지므로, admission drop 원인을 추적할 때는 먼저 `.env` 또는 실행 환경에서 `LOG_LEVEL=debug` 로 올린 뒤 재현하세요.
+- `LOG_LEVEL=debug` 상태에서 `event="tts_admission" outcome="drop" reason="selected_bot_external"` 가 보이면, 현재 길드 설정의 선택된 TTS 봇이 PoolBot 자신이 아니라는 뜻입니다. `/풀봇 tts 봇` 에서 PoolBot 자신을 다시 선택했는지, 그리고 저장된 선택값이 실제 실행 중인 PoolBot 계정과 일치하는지 먼저 확인하세요.
+- `LOG_LEVEL=debug` 상태에서 `event="tts_admission" outcome="drop" reason="normalized_empty"` 가 일반 텍스트 메시지에서도 반복된다면, Discord가 메시지 본문을 비워서 전달하고 있을 가능성이 큽니다. 이 경우 Bot 코드가 `Message Content Intent` 를 요청하고 있어야 하며, Discord Developer Portal에서도 해당 intent가 활성화되어 있어야 합니다.
 
 
 
