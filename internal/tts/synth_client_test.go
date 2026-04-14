@@ -63,6 +63,40 @@ func TestSynthClientWaitReadyAllowsEdgeVoiceImmediately(t *testing.T) {
 	}
 }
 
+func TestSynthClientWaitReadyFailsFastOnTerminalClientError(t *testing.T) {
+	const unsupportedVoiceKey = "unsupported-key"
+	const boundedErrorBody = `{"error":"voice_key must be one of edge-female, edge-male, gtts-ko"}`
+	reqCount := 0
+	client := NewSynthClient("http://tts-server.local", time.Second, &sequenceHTTPClient{
+		onRequest: func(req *http.Request) {
+			reqCount++
+		},
+		responses: []*http.Response{
+			newHTTPResponse(http.StatusBadRequest, boundedErrorBody),
+			newHTTPResponse(http.StatusOK, `{"status":"ready"}`),
+		},
+	})
+	client.pollInterval = time.Millisecond
+
+	err := client.WaitReady(context.Background(), unsupportedVoiceKey)
+	if err == nil {
+		t.Fatal("expected WaitReady to fail fast on terminal client error")
+	}
+	var statusErr *HTTPStatusError
+	if !errors.As(err, &statusErr) {
+		t.Fatalf("expected HTTPStatusError, got %T (%v)", err, err)
+	}
+	if statusErr.Operation != "readyz" || statusErr.StatusCode != http.StatusBadRequest {
+		t.Fatalf("unexpected status error: %+v", statusErr)
+	}
+	if statusErr.Body != boundedErrorBody {
+		t.Fatalf("expected bounded error body %q, got %q", boundedErrorBody, statusErr.Body)
+	}
+	if reqCount != 1 {
+		t.Fatalf("expected WaitReady to stop after one terminal client error, got %d requests", reqCount)
+	}
+}
+
 func TestSynthClientSynthesizePostsExpectedPayload(t *testing.T) {
 	var gotMethod string
 	var gotPath string

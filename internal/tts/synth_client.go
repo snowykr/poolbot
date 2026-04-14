@@ -97,6 +97,9 @@ func (c *SynthClient) WaitReady(ctx context.Context, voiceKey string) error {
 			return nil
 		}
 		if err != nil {
+			if isTerminalReadyError(err) {
+				return err
+			}
 			lastErr = err
 		}
 
@@ -192,6 +195,14 @@ func (c *SynthClient) checkReadyOnce(ctx context.Context, voiceKey string) (bool
 	}
 
 	return false, &HTTPStatusError{Operation: "readyz", StatusCode: resp.StatusCode, Body: string(body)}
+}
+
+func isTerminalReadyError(err error) bool {
+	var statusErr *HTTPStatusError
+	if !errors.As(err, &statusErr) {
+		return false
+	}
+	return statusErr.Operation == "readyz" && statusErr.StatusCode >= http.StatusBadRequest && statusErr.StatusCode < http.StatusInternalServerError
 }
 
 func (c *SynthClient) effectivePollInterval() time.Duration {
