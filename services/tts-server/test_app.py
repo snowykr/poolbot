@@ -22,6 +22,7 @@ SUPPORTED_VOICE_KEYS = ("edge-female", "edge-male", "gtts-ko")
 UNSUPPORTED_VOICE_KEY = "bad-key"
 EXPECTED_ERROR_SNIPPET = "voice_key must be one of"
 TEST_TEXT = "안녕하세요. PoolBot synth contract check입니다."
+MAX_SYNTH_TEXT_LENGTH = 166
 
 
 def http_request(
@@ -188,6 +189,53 @@ class AppUnitTest(unittest.TestCase):
         self.assertEqual(
             {"error": "ffmpeg is required for WAV transcoding"}, response.json()
         )
+
+    def test_synthesize_accepts_text_at_post_truncation_limit(self) -> None:
+        with patch.object(app_module, "synthesize_audio", return_value=b"RIFF....WAVE"):
+            response = self.client.post(
+                "/synthesize",
+                json={
+                    "text": "가" * MAX_SYNTH_TEXT_LENGTH,
+                    "voice_key": "gtts-ko",
+                    "speed": 1.0,
+                },
+            )
+
+        self.assertEqual(200, response.status_code)
+
+    def test_synthesize_rejects_text_over_post_truncation_limit(self) -> None:
+        with patch.object(app_module, "synthesize_audio") as synthesize_mock:
+            response = self.client.post(
+                "/synthesize",
+                json={
+                    "text": "가" * (MAX_SYNTH_TEXT_LENGTH + 1),
+                    "voice_key": "gtts-ko",
+                    "speed": 1.0,
+                },
+            )
+
+        self.assertEqual(400, response.status_code)
+        self.assertIn("at most", response.json()["error"])
+        synthesize_mock.assert_not_called()
+
+    def test_synthesize_rejects_non_finite_speed_values(self) -> None:
+        response = self.client.post(
+            "/synthesize",
+            content='{"text":"안녕하세요","voice_key":"gtts-ko","speed":NaN}',
+            headers={"Content-Type": "application/json"},
+        )
+
+        self.assertEqual(400, response.status_code)
+        self.assertIn("finite", response.json()["error"])
+
+    def test_synthesize_rejects_boolean_speed_values(self) -> None:
+        response = self.client.post(
+            "/synthesize",
+            json={"text": TEST_TEXT, "voice_key": "gtts-ko", "speed": True},
+        )
+
+        self.assertEqual(400, response.status_code)
+        self.assertEqual({"error": "speed must be a number"}, response.json())
 
 
 def assert_wav_contract(voice_key: str) -> None:

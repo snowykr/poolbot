@@ -4,6 +4,7 @@ import asyncio
 import io
 from importlib import import_module
 import logging
+import math
 import os
 import shutil
 import subprocess
@@ -12,14 +13,12 @@ from pathlib import Path
 from typing import Final
 
 try:
-    from services.tts_server.readiness import (
-        build_readiness_payload,
-        readiness_status_code_for_voice,
-    )
+    readiness_module = import_module("services.tts_server.readiness")
 except ModuleNotFoundError:
     readiness_module = import_module("readiness")
-    build_readiness_payload = readiness_module.build_readiness_payload
-    readiness_status_code_for_voice = readiness_module.readiness_status_code_for_voice
+
+build_readiness_payload = readiness_module.build_readiness_payload
+readiness_status_code_for_voice = readiness_module.readiness_status_code_for_voice
 
 uvicorn = import_module("uvicorn")
 FastAPI = import_module("fastapi").FastAPI
@@ -48,6 +47,7 @@ DEFAULT_HOST = "0.0.0.0"
 DEFAULT_PORT = 8080
 MIN_SPEED = 0.8
 MAX_SPEED = 1.2
+MAX_TEXT_LENGTH = 166
 
 
 def resolve_log_level(raw_level: str | None) -> int:
@@ -263,9 +263,19 @@ async def synthesize(request: FastAPIRequest):
     voice_key = payload.get("voice_key")
     speed = payload.get("speed", 1.0)
 
-    if not isinstance(text, str) or text.strip() == "":
+    if not isinstance(text, str):
         return JSONResponse(
             status_code=400, content={"error": "text must be a non-empty string"}
+        )
+    text_value = text.strip()
+    if text_value == "":
+        return JSONResponse(
+            status_code=400, content={"error": "text must be a non-empty string"}
+        )
+    if len(text_value) > MAX_TEXT_LENGTH:
+        return JSONResponse(
+            status_code=400,
+            content={"error": f"text must be at most {MAX_TEXT_LENGTH} characters"},
         )
     if voice_key not in SUPPORTED_VOICE_KEYS:
         return JSONResponse(
@@ -274,12 +284,16 @@ async def synthesize(request: FastAPIRequest):
                 "error": ("voice_key must be one of " + ", ".join(SUPPORTED_VOICE_KEYS))
             },
         )
-    if not isinstance(speed, (int, float)):
+    if isinstance(speed, bool) or not isinstance(speed, (int, float)):
         return JSONResponse(
             status_code=400, content={"error": "speed must be a number"}
         )
 
     speed_value = float(speed)
+    if not math.isfinite(speed_value):
+        return JSONResponse(
+            status_code=400, content={"error": "speed must be a finite number"}
+        )
     if speed_value < MIN_SPEED or speed_value > MAX_SPEED:
         return JSONResponse(
             status_code=400,
@@ -289,7 +303,7 @@ async def synthesize(request: FastAPIRequest):
     try:
         audio = await asyncio.to_thread(
             synthesize_audio,
-            text.strip(),
+            text_value,
             voice_key,
             speed_value,
         )
