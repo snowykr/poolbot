@@ -73,6 +73,7 @@ docker-up:
 docker-qa:
 	@echo "Running runtime synth-contract verification..."
 	@$(DOCKER_COMPOSE) exec -T poolbot_tts python /app/test_readyz_unit.py
+	@$(DOCKER_COMPOSE) exec -T poolbot_tts python -m unittest /app/test_app.py
 	@$(DOCKER_COMPOSE) exec -T poolbot_tts python /app/test_app.py
 	@echo "Verifying libopus..."
 	@$(DOCKER_COMPOSE) run --rm poolbot ffmpeg -hide_banner -encoders | grep libopus

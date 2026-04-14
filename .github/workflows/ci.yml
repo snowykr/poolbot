@@ -104,6 +104,9 @@ jobs:
       - name: Ready endpoint unit checks
         run: docker compose exec -T poolbot_tts python /app/test_readyz_unit.py
 
+      - name: Sidecar unit tests
+        run: docker compose exec -T poolbot_tts python -m unittest /app/test_app.py
+
       - name: Synth contract verification (Edge/gTTS)
         run: docker compose exec -T poolbot_tts python /app/test_app.py
 
