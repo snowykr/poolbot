@@ -3,10 +3,7 @@ from __future__ import annotations
 import unittest
 from importlib import import_module
 
-try:
-    readiness_module = import_module("services.tts_server.readiness")
-except ModuleNotFoundError:
-    readiness_module = import_module("readiness")
+readiness_module = import_module("readiness")
 
 SUPPORTED_VOICE_KEYS = ("edge-female", "edge-male", "gtts-ko")
 build_readiness_payload = readiness_module.build_readiness_payload

@@ -1,9 +1,9 @@
 from __future__ import annotations
 
+import logging
 import asyncio
 import io
 from importlib import import_module
-import logging
 import math
 import os
 import shutil
@@ -12,10 +12,7 @@ import tempfile
 from pathlib import Path
 from typing import TYPE_CHECKING, Final
 
-try:
-    readiness_module = import_module("services.tts_server.readiness")
-except ModuleNotFoundError:
-    readiness_module = import_module("readiness")
+readiness_module = import_module("readiness")
 
 build_readiness_payload = readiness_module.build_readiness_payload
 readiness_status_code_for_voice = readiness_module.readiness_status_code_for_voice
@@ -29,26 +26,6 @@ if TYPE_CHECKING:
     from fastapi import Request as FastAPIRequest
 else:
     FastAPIRequest = import_module("fastapi").Request
-
-
-EDGE_VOICE_KEYS: Final[dict[str, str]] = {
-    "edge-female": "ko-KR-SunHiNeural",
-    "edge-male": "ko-KR-InJoonNeural",
-}
-GTTS_VOICE_KEY = "gtts-ko"
-SUPPORTED_VOICE_KEYS = tuple((*EDGE_VOICE_KEYS.keys(), GTTS_VOICE_KEY))
-GTTS_LANGUAGE = "ko"
-GTTS_TLD = os.getenv("TTS_SERVER_GTTS_TLD", "co.kr")
-GTTS_TIMEOUT = (
-    float(os.getenv("TTS_SERVER_GTTS_CONNECT_TIMEOUT", "10")),
-    float(os.getenv("TTS_SERVER_GTTS_READ_TIMEOUT", "30")),
-)
-FFMPEG_TIMEOUT_SECONDS = float(os.getenv("TTS_SERVER_FFMPEG_TIMEOUT_SECONDS", "15"))
-DEFAULT_HOST = "0.0.0.0"
-DEFAULT_PORT = 8080
-MIN_SPEED = 0.8
-MAX_SPEED = 1.2
-MAX_TEXT_LENGTH = 166
 
 
 def resolve_log_level(raw_level: str | None) -> int:
@@ -71,6 +48,63 @@ def resolve_log_level(raw_level: str | None) -> int:
 
 logging.basicConfig(level=resolve_log_level(os.getenv("LOG_LEVEL", "INFO")))
 logger = logging.getLogger("tts-server")
+
+
+def resolve_float_env(
+    name: str, default: float, *, min_exclusive: float | None = None
+) -> float:
+    raw_value = os.getenv(name)
+    if raw_value is None:
+        return default
+
+    value_text = raw_value.strip()
+    if value_text == "":
+        logger.warning("blank %s; using default %s", name, default)
+        return default
+
+    try:
+        parsed = float(value_text)
+    except ValueError:
+        logger.warning("invalid %s=%r; using default %s", name, raw_value, default)
+        return default
+
+    if not math.isfinite(parsed):
+        logger.warning("non-finite %s=%r; using default %s", name, raw_value, default)
+        return default
+
+    if min_exclusive is not None and parsed <= min_exclusive:
+        logger.warning(
+            "%s=%r must be greater than %s; using default %s",
+            name,
+            raw_value,
+            min_exclusive,
+            default,
+        )
+        return default
+
+    return parsed
+
+
+EDGE_VOICE_KEYS: Final[dict[str, str]] = {
+    "edge-female": "ko-KR-SunHiNeural",
+    "edge-male": "ko-KR-InJoonNeural",
+}
+GTTS_VOICE_KEY = "gtts-ko"
+SUPPORTED_VOICE_KEYS = tuple((*EDGE_VOICE_KEYS.keys(), GTTS_VOICE_KEY))
+GTTS_LANGUAGE = "ko"
+GTTS_TLD = os.getenv("TTS_SERVER_GTTS_TLD", "co.kr")
+GTTS_TIMEOUT = (
+    resolve_float_env("TTS_SERVER_GTTS_CONNECT_TIMEOUT", 10.0, min_exclusive=0.0),
+    resolve_float_env("TTS_SERVER_GTTS_READ_TIMEOUT", 30.0, min_exclusive=0.0),
+)
+FFMPEG_TIMEOUT_SECONDS = resolve_float_env(
+    "TTS_SERVER_FFMPEG_TIMEOUT_SECONDS", 15.0, min_exclusive=0.0
+)
+DEFAULT_HOST = "0.0.0.0"
+DEFAULT_PORT = 8080
+MIN_SPEED = 0.8
+MAX_SPEED = 1.2
+MAX_TEXT_LENGTH = 166
 
 
 class SynthesizerError(Exception):

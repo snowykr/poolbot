@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import subprocess
 import sys
 import unittest
 import urllib.error
@@ -11,10 +12,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 
-try:
-    app_module = import_module("services.tts_server.app")
-except ModuleNotFoundError:
-    app_module = import_module("app")
+app_module = import_module("app")
 
 TestClient = import_module("fastapi.testclient").TestClient
 
@@ -56,6 +54,90 @@ def header_value(headers: dict[str, str], name: str) -> str:
 
 class AppUnitTest(unittest.TestCase):
     client = TestClient(app_module.app)
+
+    def test_resolve_float_env_uses_default_for_invalid_values(self) -> None:
+        with patch.dict(os.environ, {"TTS_SERVER_FFMPEG_TIMEOUT_SECONDS": "bad"}):
+            with patch.object(app_module.logger, "warning") as warning_mock:
+                value = app_module.resolve_float_env(
+                    "TTS_SERVER_FFMPEG_TIMEOUT_SECONDS", 15.0
+                )
+
+        self.assertEqual(15.0, value)
+        warning_mock.assert_called_once()
+
+    def test_resolve_float_env_uses_default_for_non_finite_values(self) -> None:
+        with patch.dict(os.environ, {"TTS_SERVER_GTTS_CONNECT_TIMEOUT": "nan"}):
+            with patch.object(app_module.logger, "warning") as warning_mock:
+                value = app_module.resolve_float_env(
+                    "TTS_SERVER_GTTS_CONNECT_TIMEOUT", 10.0
+                )
+
+        self.assertEqual(10.0, value)
+        warning_mock.assert_called_once()
+
+    def test_resolve_float_env_uses_default_for_non_positive_values(self) -> None:
+        for bad_value in ("0", "0.0", "-5"):
+            with self.subTest(bad_value=bad_value):
+                with patch.dict(
+                    os.environ, {"TTS_SERVER_FFMPEG_TIMEOUT_SECONDS": bad_value}
+                ):
+                    with patch.object(app_module.logger, "warning") as warning_mock:
+                        value = app_module.resolve_float_env(
+                            "TTS_SERVER_FFMPEG_TIMEOUT_SECONDS",
+                            15.0,
+                            min_exclusive=0.0,
+                        )
+
+                self.assertEqual(15.0, value)
+                warning_mock.assert_called_once()
+
+    def test_app_import_survives_invalid_timeout_env_values(self) -> None:
+        sidecar_dir = str(Path(__file__).resolve().parent)
+        env = os.environ.copy()
+        env["PYTHONPATH"] = sidecar_dir
+        env["TTS_SERVER_GTTS_CONNECT_TIMEOUT"] = "oops"
+        env["TTS_SERVER_GTTS_READ_TIMEOUT"] = "nan"
+        env["TTS_SERVER_FFMPEG_TIMEOUT_SECONDS"] = "bad"
+
+        result = subprocess.run(
+            [sys.executable, "-c", "import app; print('import ok')"],
+            cwd=sidecar_dir,
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+        self.assertEqual(
+            0,
+            result.returncode,
+            msg=f"expected import to succeed, stderr={result.stderr!r}",
+        )
+        self.assertIn("import ok", result.stdout)
+
+    def test_app_import_survives_non_positive_timeout_env_values(self) -> None:
+        sidecar_dir = str(Path(__file__).resolve().parent)
+        env = os.environ.copy()
+        env["PYTHONPATH"] = sidecar_dir
+        env["TTS_SERVER_GTTS_CONNECT_TIMEOUT"] = "0"
+        env["TTS_SERVER_GTTS_READ_TIMEOUT"] = "-1"
+        env["TTS_SERVER_FFMPEG_TIMEOUT_SECONDS"] = "0"
+
+        result = subprocess.run(
+            [sys.executable, "-c", "import app; print('import ok')"],
+            cwd=sidecar_dir,
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+        self.assertEqual(
+            0,
+            result.returncode,
+            msg=f"expected import to succeed, stderr={result.stderr!r}",
+        )
+        self.assertIn("import ok", result.stdout)
 
     def test_resolve_log_level_normalizes_common_env_values(self) -> None:
         self.assertEqual(app_module.logging.INFO, app_module.resolve_log_level("info"))
