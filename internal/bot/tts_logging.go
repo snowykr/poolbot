@@ -32,15 +32,20 @@ const (
 	ttsLogReasonConfigGenerationMismatch = "config_generation_mismatch"
 	ttsLogReasonSelectedBotNotSelf       = "selected_bot_not_self"
 	ttsLogReasonSidecarNotReady          = "sidecar_not_ready"
+	ttsLogReasonConnectPermissionDenied  = "connect_permission_denied"
+	ttsLogReasonSpeakPermissionDenied    = "speak_permission_denied"
 	ttsLogReasonFFmpegFailure            = "ffmpeg_failure"
 	ttsLogReasonIdleDisconnect           = "idle_disconnect"
 	ttsLogReasonBotAloneDisconnect       = "bot_alone_disconnect"
 	ttsLogReasonVoiceChannelChanged      = "voice_channel_changed"
+	ttsLogReasonVoiceStateUnavailable    = "voice_state_unavailable"
+	ttsLogReasonAuthorUnavailable        = "author_unavailable"
 	ttsLogReasonPacketReadFailed         = "packet_read_failed"
 	ttsLogReasonNoPackets                = "no_packets"
 	ttsLogReasonSpeakFailure             = "speak_failure"
 	ttsLogReasonSendFailure              = "send_failure"
 	ttsLogReasonPlaybackCanceled         = "playback_canceled"
+	ttsLogReasonUnknown                  = "unknown"
 
 	ttsLogLevelInfo ttsLogLevel = iota
 	ttsLogLevelWarn
@@ -154,12 +159,20 @@ func ttsPlaybackFailureReason(err error) string {
 		return ttsLogReasonSelectedBotNotSelf
 	case stdErrors.Is(err, errTTSPlaybackSidecarNotReady):
 		return ttsLogReasonSidecarNotReady
+	case stdErrors.Is(err, errTTSPlaybackConnectPermission):
+		return ttsLogReasonConnectPermissionDenied
+	case stdErrors.Is(err, errTTSPlaybackSpeakPermission):
+		return ttsLogReasonSpeakPermissionDenied
 	case stdErrors.Is(err, errTTSPlaybackConnectFailed):
 		return ttsLogReasonConnectFailure
 	case stdErrors.Is(err, errTTSPlaybackSynthFailed):
 		return ttsLogReasonSynthFailure
 	case stdErrors.Is(err, errTTSPlaybackFFmpegFailed):
 		return ttsLogReasonFFmpegFailure
+	case stdErrors.Is(err, errTTSPlaybackVoiceStateUnavailable):
+		return ttsLogReasonVoiceStateUnavailable
+	case stdErrors.Is(err, errTTSPlaybackAuthorUnavailable):
+		return ttsLogReasonAuthorUnavailable
 	case stdErrors.Is(err, errTTSPlaybackPacketReadFailed):
 		return ttsLogReasonPacketReadFailed
 	case stdErrors.Is(err, errTTSPlaybackNoPackets):
@@ -175,6 +188,6 @@ func ttsPlaybackFailureReason(err error) string {
 	case stdErrors.Is(err, context.Canceled):
 		return ttsLogReasonPlaybackCanceled
 	default:
-		return ""
+		return ttsLogReasonUnknown
 	}
 }

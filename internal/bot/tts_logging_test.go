@@ -2,6 +2,7 @@ package bot
 
 import (
 	"context"
+	stdErrors "errors"
 	"fmt"
 	"strings"
 	"testing"
@@ -96,14 +97,19 @@ func TestTTSStructuredLogReasons(t *testing.T) {
 			want string
 		}{
 			{name: "sidecar not ready", err: fmt.Errorf("wrap: %w", errTTSPlaybackSidecarNotReady), want: ttsLogReasonSidecarNotReady},
+			{name: "connect permission", err: fmt.Errorf("wrap: %w", errTTSPlaybackConnectPermission), want: "connect_permission_denied"},
+			{name: "speak permission", err: fmt.Errorf("wrap: %w", errTTSPlaybackSpeakPermission), want: "speak_permission_denied"},
 			{name: "connect failure", err: fmt.Errorf("wrap: %w", errTTSPlaybackConnectFailed), want: ttsLogReasonConnectFailure},
 			{name: "synth failure", err: fmt.Errorf("wrap: %w", errTTSPlaybackSynthFailed), want: ttsLogReasonSynthFailure},
 			{name: "ffmpeg failure", err: fmt.Errorf("wrap: %w", errTTSPlaybackFFmpegFailed), want: ttsLogReasonFFmpegFailure},
+			{name: "voice state unavailable", err: fmt.Errorf("wrap: %w", errTTSPlaybackVoiceStateUnavailable), want: "voice_state_unavailable"},
+			{name: "author unavailable", err: fmt.Errorf("wrap: %w", errTTSPlaybackAuthorUnavailable), want: "author_unavailable"},
 			{name: "author left", err: fmt.Errorf("wrap: %w", errTTSPlaybackAuthorLeft), want: ttsLogReasonAuthorLeft},
 			{name: "author moved", err: fmt.Errorf("wrap: %w", errTTSPlaybackAuthorMoved), want: ttsLogReasonAuthorMoved},
 			{name: "config generation mismatch", err: fmt.Errorf("wrap: %w", errTTSPlaybackConfigGeneration), want: ttsLogReasonConfigGenerationMismatch},
 			{name: "selected bot not self", err: fmt.Errorf("wrap: %w", errTTSPlaybackSelectedBotUnavailable), want: ttsLogReasonSelectedBotNotSelf},
 			{name: "playback canceled", err: context.Canceled, want: ttsLogReasonPlaybackCanceled},
+			{name: "unknown fallback", err: stdErrors.New("unexpected playback failure"), want: "unknown"},
 		}
 
 		for _, tc := range cases {
