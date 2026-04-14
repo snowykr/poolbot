@@ -1212,6 +1212,66 @@ func TestMigrateRejectsIncompatibleLocalTTSVoiceSchemaWhenMigration15AlreadyMark
 	}
 }
 
+func TestMigration015IsSafeWhenLegacyVoiceColumnIsAlreadyAbsent(t *testing.T) {
+	tc := newPostgresTestContainer(t)
+	legacyDB := tc.open(t)
+	defer func() {
+		_ = legacyDB.Close()
+	}()
+
+	applyEmbeddedMigration(t, legacyDB, "migrations/001_initial_schema.sql")
+	applyEmbeddedMigration(t, legacyDB, "migrations/002_add_tts_tables.sql")
+	applyEmbeddedMigration(t, legacyDB, "migrations/003_cleanup_mode_canonicalization.sql")
+	applyEmbeddedMigration(t, legacyDB, "migrations/004_add_channel_config_generation.sql")
+	applyEmbeddedMigration(t, legacyDB, "migrations/005_create_message_expiries.sql")
+	applyEmbeddedMigration(t, legacyDB, "migrations/006_add_message_expiries_pending_due_index.sql")
+	applyEmbeddedMigration(t, legacyDB, "migrations/007_add_message_expiries_deleting_state.sql")
+	applyEmbeddedMigration(t, legacyDB, "migrations/008_add_tts_access_config_and_role_grants.sql")
+	applyEmbeddedMigration(t, legacyDB, "migrations/009_add_tts_role_grant_state.sql")
+	applyEmbeddedMigration(t, legacyDB, "migrations/010_move_legacy_bot_role_to_external_tts_bot_user_id.sql")
+	applyEmbeddedMigration(t, legacyDB, "migrations/011_add_tts_external_bot_user_chat_role_distinct_check.sql")
+	applyEmbeddedMigration(t, legacyDB, "migrations/012_add_tts_role_grant_unconfirmed_state.sql")
+	applyEmbeddedMigration(t, legacyDB, "migrations/013_backfill_legacy_pending_tts_role_grants.sql")
+	applyEmbeddedMigration(t, legacyDB, "migrations/014_add_tts_channel_config_generation.sql")
+
+	if _, err := legacyDB.Exec(`
+		INSERT INTO tts_user_voices (user_id, guild_id, voice)
+		VALUES ($1, $2, $3)
+	`, "user-1", "guild-1", "male1"); err != nil {
+		t.Fatalf("failed to seed pre-015 tts_user_voices row: %v", err)
+	}
+
+	if _, err := legacyDB.Exec(`ALTER TABLE tts_user_voices ADD COLUMN IF NOT EXISTS voice_key TEXT`); err != nil {
+		t.Fatalf("failed to add voice_key column before replaying migration 015: %v", err)
+	}
+	if _, err := legacyDB.Exec(`UPDATE tts_user_voices SET voice_key = 'edge-male' WHERE guild_id = $1 AND user_id = $2`, "guild-1", "user-1"); err != nil {
+		t.Fatalf("failed to seed post-015 voice_key before replaying migration 015: %v", err)
+	}
+	if _, err := legacyDB.Exec(`ALTER TABLE tts_user_voices DROP COLUMN voice`); err != nil {
+		t.Fatalf("failed to remove legacy voice column before replaying migration 015: %v", err)
+	}
+
+	applyEmbeddedMigration(t, legacyDB, "migrations/015_migrate_tts_user_voice_to_voice_key.sql")
+
+	columns := loadColumnMetadataByName(t, legacyDB, "tts_user_voices")
+	assertColumnNullable(t, columns, "voice_key", false)
+	if _, ok := columns["voice"]; ok {
+		t.Fatalf("expected replayed migration 015 to keep legacy voice column absent, found columns %v", mapsKeys(columns))
+	}
+
+	var voiceKey string
+	if err := legacyDB.QueryRow(`
+		SELECT voice_key
+		FROM tts_user_voices
+		WHERE guild_id = $1 AND user_id = $2
+	`, "guild-1", "user-1").Scan(&voiceKey); err != nil {
+		t.Fatalf("failed to read replayed migration 015 voice_key: %v", err)
+	}
+	if voiceKey != "edge-male" {
+		t.Fatalf("expected replayed migration 015 to preserve existing voice_key %q, got %q", "edge-male", voiceKey)
+	}
+}
+
 func assertIndexDefinitionContains(t *testing.T, indexDefs map[string]string, indexName string, want string) {
 	t.Helper()
 
