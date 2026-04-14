@@ -1117,13 +1117,25 @@ func (b *Bot) ttsVoiceChannelHasOnlyBot(session *discordgo.Session, guildID, cha
 		if voiceState == nil || strings.TrimSpace(voiceState.ChannelID) != channelID {
 			continue
 		}
+		if strings.TrimSpace(voiceState.UserID) == selfUserID {
+			botPresent = true
+			break
+		}
+	}
+	if !botPresent {
+		return true
+	}
+
+	for _, voiceState := range guild.VoiceStates {
+		if voiceState == nil || strings.TrimSpace(voiceState.ChannelID) != channelID {
+			continue
+		}
 
 		userID := strings.TrimSpace(voiceState.UserID)
 		if userID == "" {
 			continue
 		}
 		if userID == selfUserID {
-			botPresent = true
 			continue
 		}
 
@@ -1136,7 +1148,7 @@ func (b *Bot) ttsVoiceChannelHasOnlyBot(session *discordgo.Session, guildID, cha
 		}
 	}
 
-	return botPresent
+	return true
 }
 
 func (b *Bot) onGuildCreate(_ *discordgo.Session, guild *discordgo.GuildCreate) {
