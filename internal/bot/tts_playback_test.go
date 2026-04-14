@@ -925,6 +925,9 @@ func assertPlaybackVoiceKey(t *testing.T, jobVoiceKey, wantVoiceKey string) {
 	// Go playback is pass-through here: it should make one synth request to the sidecar
 	// and must not add its own provider fallback loop.
 	b, synth, adapter, conn, currentConfig := newPlaybackTestBot(t)
+	b.encodeTTSAudioFn = func(ctx context.Context, wav []byte) ([]byte, error) {
+		return append(buildTestOggPage(1, 0, 0, []byte{3}, []byte{0x01, 0x02, 0x03}), buildTestOggPage(1, 1, 0, []byte{2}, []byte{0x04, 0x05})...), nil
+	}
 
 	manager := b.getTTSSessionManager()
 	t.Cleanup(manager.Shutdown)
@@ -932,7 +935,7 @@ func assertPlaybackVoiceKey(t *testing.T, jobVoiceKey, wantVoiceKey string) {
 	if err := manager.Enqueue(&ttsIngressJob{GuildID: "guild-1", MessageID: "job-voice-key-" + wantVoiceKey, AuthorID: "author-1", TargetVoiceChannelID: "voice-1", VoiceKey: jobVoiceKey, ConfigGeneration: currentConfig.ConfigGeneration, NormalizedText: "안녕하세요"}); err != nil {
 		t.Fatalf("enqueue returned error: %v", err)
 	}
-	awaitPlaybackVoiceRequest(t, synth, wantVoiceKey)
+	awaitPlaybackState(t, manager, "guild-1", ttsSessionStateConnected)
 
 	waitReadyCalls, waitReadyVoices, synthCalls, requests := synth.snapshot()
 	if synthCalls != 1 {
@@ -951,25 +954,16 @@ func assertPlaybackVoiceKey(t *testing.T, jobVoiceKey, wantVoiceKey string) {
 	if adapter.joinCallCount() != 1 {
 		t.Fatalf("expected one voice join, got %d", adapter.joinCallCount())
 	}
-	if conn.disconnectCount() != 0 {
-		t.Fatalf("expected connection to stay alive after successful playback, got %d disconnects", conn.disconnectCount())
+	frames, speakingStates, disconnectCalls := conn.snapshot()
+	if len(frames) != 2 {
+		t.Fatalf("expected two opus frames after successful playback, got %d", len(frames))
 	}
-}
-
-func awaitPlaybackVoiceRequest(t *testing.T, synth *stubTTSSynthClient, wantVoiceKey string) {
-	t.Helper()
-	deadline := time.Now().Add(time.Second)
-	for time.Now().Before(deadline) {
-		waitReadyCalls, waitReadyVoices, synthCalls, requests := synth.snapshot()
-		if waitReadyCalls == 1 && synthCalls == 1 && len(waitReadyVoices) == 1 && len(requests) == 1 {
-			if waitReadyVoices[0] == wantVoiceKey && requests[0].VoiceKey == wantVoiceKey {
-				return
-			}
-		}
-		time.Sleep(10 * time.Millisecond)
+	if len(speakingStates) != 2 || !speakingStates[0] || speakingStates[1] {
+		t.Fatalf("expected speaking true/false toggle, got %v", speakingStates)
 	}
-	waitReadyCalls, waitReadyVoices, synthCalls, requests := synth.snapshot()
-	t.Fatalf("expected stable playback request for %q, got ready=%d voices=%#v synth=%d requests=%#v", wantVoiceKey, waitReadyCalls, waitReadyVoices, synthCalls, requests)
+	if disconnectCalls != 0 {
+		t.Fatalf("expected connection to stay alive after successful playback, got %d disconnects", disconnectCalls)
+	}
 }
 
 func assertLastSynthVoiceKey(t *testing.T, synth *stubTTSSynthClient, wantVoiceKey string) {
