@@ -57,7 +57,7 @@ docker-up:
 	@$(DOCKER_COMPOSE) up -d poolbot_postgresql poolbot_tts
 	@echo "Waiting for TTS server liveness..."
 	@for attempt in $$(seq 1 90); do \
-		if $(DOCKER_COMPOSE) exec -T poolbot_tts python -c "import sys, urllib.request; sys.exit(0) if urllib.request.urlopen('http://localhost:8080/healthz').status == 200 else sys.exit(1)" >/dev/null 2>&1; then \
+		if $(DOCKER_COMPOSE) exec -T poolbot_tts python -c "import sys, urllib.request; sys.exit(0) if urllib.request.urlopen('http://localhost:8080/healthz', timeout=5).status == 200 else sys.exit(1)" >/dev/null 2>&1; then \
 			break; \
 		fi; \
 		if [ $$attempt -eq 90 ]; then \
@@ -73,7 +73,7 @@ docker-up:
 docker-qa:
 	@echo "Running runtime synth-contract verification..."
 	@$(DOCKER_COMPOSE) exec -T poolbot_tts python /app/test_readyz_unit.py
-	@$(DOCKER_COMPOSE) exec -T poolbot_tts python -m unittest /app/test_app.py
+	@$(DOCKER_COMPOSE) exec -T poolbot_tts python -m unittest discover -s /app -p 'test_app.py'
 	@$(DOCKER_COMPOSE) exec -T poolbot_tts python /app/test_app.py
 	@echo "Verifying libopus..."
 	@$(DOCKER_COMPOSE) run --rm poolbot ffmpeg -hide_banner -encoders | grep libopus
