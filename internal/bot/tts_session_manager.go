@@ -314,8 +314,10 @@ func (m *ttsSessionManager) waitForNextJob(guildID string, session *guildTTSSess
 			}
 			continue
 		case <-timer.C:
-			m.clearIdleSession(guildID, session)
-			return nil, false
+			if m.clearIdleSession(guildID, session) {
+				return nil, false
+			}
+			continue
 		}
 	}
 }
@@ -378,19 +380,20 @@ func (m *ttsSessionManager) nextIdleWaitLocked(session *guildTTSSession) time.Du
 	return remaining
 }
 
-func (m *ttsSessionManager) clearIdleSession(guildID string, session *guildTTSSession) {
+func (m *ttsSessionManager) clearIdleSession(guildID string, session *guildTTSSession) bool {
 	m.mux.Lock()
 	liveSession := m.sessions[guildID]
-	if liveSession == session {
-		session.clearing = true
+	if liveSession != session || session.clearing || session.currentJob != nil || len(session.queue) > 0 {
+		m.mux.Unlock()
+		return false
 	}
+	session.clearing = true
 	fields := ttsSessionLogFields(guildID, session)
 	m.mux.Unlock()
 
-	if liveSession == session {
-		logTTSEvent(ttsLogLevelInfo, ttsLogEventSession, ttsLogOutcomeSuccess, ttsLogReasonIdleDisconnect, fields)
-		m.clearSessionResources(guildID, session, false)
-	}
+	logTTSEvent(ttsLogLevelInfo, ttsLogEventSession, ttsLogOutcomeSuccess, ttsLogReasonIdleDisconnect, fields)
+	m.clearSessionResources(guildID, session, false)
+	return true
 }
 
 func (m *ttsSessionManager) clearSessionResources(guildID string, session *guildTTSSession, markDisconnecting bool) {

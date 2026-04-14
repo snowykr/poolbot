@@ -294,6 +294,37 @@ func TestTTSSessionManagerResetsIdleTimeoutAfterLaterPlayback(t *testing.T) {
 	}
 }
 
+func TestTTSSessionManagerDoesNotClearIdleSessionWithQueuedWork(t *testing.T) {
+	b := newTestBot()
+	b.config = &config.Config{TTSPlaybackIdleTimeout: time.Hour, TTSQueueCapacityPerGuild: 2}
+
+	manager := b.getTTSSessionManager()
+	t.Cleanup(manager.Shutdown)
+
+	manager.mux.Lock()
+	session := manager.ensureSessionLocked("guild-1")
+	session.state = ttsSessionStateIdle
+	session.targetVoiceChannelID = "voice-1"
+	session.queue = append(session.queue, &ttsIngressJob{GuildID: "guild-1", MessageID: "job-queued", AuthorID: "user-1", TargetVoiceChannelID: "voice-1", VoiceKey: "edge-female", ConfigGeneration: 1, NormalizedText: "queued"})
+	manager.mux.Unlock()
+
+	manager.clearIdleSession("guild-1", session)
+
+	state, targetVoiceChannelID, queueLen, _, ok := manager.sessionSnapshot("guild-1")
+	if !ok {
+		t.Fatal("expected queued guild session to survive idle clear attempt")
+	}
+	if state != ttsSessionStateIdle {
+		t.Fatalf("expected queued guild session to remain idle, got %s", state)
+	}
+	if targetVoiceChannelID != "voice-1" {
+		t.Fatalf("expected queued guild session to keep target voice-1, got %q", targetVoiceChannelID)
+	}
+	if queueLen != 1 {
+		t.Fatalf("expected queued guild session to retain one queued job, got %d", queueLen)
+	}
+}
+
 func TestTTSSessionManagerClearsSessionOnTerminalFailure(t *testing.T) {
 	b := newTestBot()
 	b.config = &config.Config{TTSPlaybackIdleTimeout: time.Hour, TTSQueueCapacityPerGuild: 1}
