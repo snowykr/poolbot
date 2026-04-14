@@ -117,6 +117,39 @@ class AppUnitTest(unittest.TestCase):
 
         gtts_mock.assert_not_called()
 
+    def test_transcode_mp3_bytes_to_wav_binds_ffmpeg_timeout(self) -> None:
+        with patch.object(app_module, "ffmpeg_path", return_value="ffmpeg"):
+            with patch.object(
+                app_module.subprocess,
+                "run",
+            ) as run_mock:
+                run_mock.side_effect = app_module.subprocess.TimeoutExpired(
+                    cmd=["ffmpeg"], timeout=1.25
+                )
+                with self.assertRaises(app_module.ProviderFailureError) as exc_info:
+                    app_module.transcode_mp3_bytes_to_wav(
+                        b"fake-mp3-bytes", provider_name="edge"
+                    )
+
+        run_mock.assert_called_once()
+        self.assertEqual(
+            app_module.FFMPEG_TIMEOUT_SECONDS,
+            run_mock.call_args.kwargs.get("timeout"),
+        )
+        self.assertTrue(run_mock.call_args.kwargs.get("check"))
+        self.assertTrue(run_mock.call_args.kwargs.get("capture_output"))
+        self.assertEqual(
+            "ffmpeg",
+            run_mock.call_args.args[0][0],
+        )
+        self.assertTrue(str(run_mock.call_args.args[0][-1]).endswith(".wav"))
+        self.assertTrue(
+            any(str(arg).endswith(".mp3") for arg in run_mock.call_args.args[0])
+        )
+        self.assertEqual(
+            "ffmpeg timed out transcoding edge audio", str(exc_info.exception)
+        )
+
     def test_readyz_rejects_unsupported_voice_key(self) -> None:
         response = self.client.get("/readyz", params={"voice_key": "invalid-voice"})
 

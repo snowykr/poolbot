@@ -43,6 +43,7 @@ GTTS_TIMEOUT = (
     float(os.getenv("TTS_SERVER_GTTS_CONNECT_TIMEOUT", "10")),
     float(os.getenv("TTS_SERVER_GTTS_READ_TIMEOUT", "30")),
 )
+FFMPEG_TIMEOUT_SECONDS = float(os.getenv("TTS_SERVER_FFMPEG_TIMEOUT_SECONDS", "15"))
 DEFAULT_HOST = "0.0.0.0"
 DEFAULT_PORT = 8080
 MIN_SPEED = 0.8
@@ -131,6 +132,7 @@ def transcode_mp3_bytes_to_wav(mp3_audio: bytes, provider_name: str) -> bytes:
             ],
             check=True,
             capture_output=True,
+            timeout=FFMPEG_TIMEOUT_SECONDS,
         )
         wav_audio = wav_path.read_bytes()
         if (
@@ -146,6 +148,10 @@ def transcode_mp3_bytes_to_wav(mp3_audio: bytes, provider_name: str) -> bytes:
         stderr = exc.stderr.decode("utf-8", errors="ignore").strip()
         raise ProviderFailureError(
             f"ffmpeg failed to transcode {provider_name} audio: {stderr}"
+        ) from exc
+    except subprocess.TimeoutExpired as exc:
+        raise ProviderFailureError(
+            f"ffmpeg timed out transcoding {provider_name} audio"
         ) from exc
     finally:
         mp3_path.unlink(missing_ok=True)
