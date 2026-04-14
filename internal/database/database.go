@@ -131,9 +131,6 @@ func (d *Database) ensureCompatibleLocalMigrationHistory() error {
 	if err != nil {
 		return err
 	}
-	if !hasMigration15 {
-		return nil
-	}
 
 	hasTTSUserVoicesTable, err := d.tableExists("tts_user_voices")
 	if err != nil {
@@ -150,6 +147,13 @@ func (d *Database) ensureCompatibleLocalMigrationHistory() error {
 	hasVoiceKeyColumn, err := d.columnExists("tts_user_voices", "voice_key")
 	if err != nil {
 		return err
+	}
+
+	if !hasMigration15 {
+		if !hasVoiceColumn && hasVoiceKeyColumn {
+			return fmt.Errorf("detected incompatible local tts_user_voices schema for the current migration chain; %s", incompatibleLocalMigrationHistoryResetGuidance)
+		}
+		return nil
 	}
 
 	if hasVoiceColumn || !hasVoiceKeyColumn {

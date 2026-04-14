@@ -1272,6 +1272,71 @@ func TestMigration015IsSafeWhenLegacyVoiceColumnIsAlreadyAbsent(t *testing.T) {
 	}
 }
 
+func TestMigrateRejectsPost015SchemaWhenMigration15IsNotMarkedApplied(t *testing.T) {
+	tc := newPostgresTestContainer(t)
+	legacyDB := tc.open(t)
+	defer func() {
+		_ = legacyDB.Close()
+	}()
+
+	applyEmbeddedMigration(t, legacyDB, "migrations/001_initial_schema.sql")
+	applyEmbeddedMigration(t, legacyDB, "migrations/002_add_tts_tables.sql")
+	applyEmbeddedMigration(t, legacyDB, "migrations/003_cleanup_mode_canonicalization.sql")
+	applyEmbeddedMigration(t, legacyDB, "migrations/004_add_channel_config_generation.sql")
+	applyEmbeddedMigration(t, legacyDB, "migrations/005_create_message_expiries.sql")
+	applyEmbeddedMigration(t, legacyDB, "migrations/006_add_message_expiries_pending_due_index.sql")
+	applyEmbeddedMigration(t, legacyDB, "migrations/007_add_message_expiries_deleting_state.sql")
+	applyEmbeddedMigration(t, legacyDB, "migrations/008_add_tts_access_config_and_role_grants.sql")
+	applyEmbeddedMigration(t, legacyDB, "migrations/009_add_tts_role_grant_state.sql")
+	applyEmbeddedMigration(t, legacyDB, "migrations/010_move_legacy_bot_role_to_external_tts_bot_user_id.sql")
+	applyEmbeddedMigration(t, legacyDB, "migrations/011_add_tts_external_bot_user_chat_role_distinct_check.sql")
+	applyEmbeddedMigration(t, legacyDB, "migrations/012_add_tts_role_grant_unconfirmed_state.sql")
+	applyEmbeddedMigration(t, legacyDB, "migrations/013_backfill_legacy_pending_tts_role_grants.sql")
+	applyEmbeddedMigration(t, legacyDB, "migrations/014_add_tts_channel_config_generation.sql")
+	createSchemaMigrationsTable(t, legacyDB)
+	for version := range 14 {
+		markMigrationAppliedForTest(t, legacyDB, version+1)
+	}
+
+	if _, err := legacyDB.Exec(`ALTER TABLE tts_user_voices ADD COLUMN IF NOT EXISTS voice_key TEXT`); err != nil {
+		t.Fatalf("failed to add voice_key column while preparing post-015 schema fixture: %v", err)
+	}
+	if _, err := legacyDB.Exec(`ALTER TABLE tts_user_voices ALTER COLUMN voice_key SET DEFAULT 'edge-female'`); err != nil {
+		t.Fatalf("failed to set voice_key default while preparing post-015 schema fixture: %v", err)
+	}
+	if _, err := legacyDB.Exec(`UPDATE tts_user_voices SET voice_key = 'edge-female' WHERE voice_key IS NULL`); err != nil {
+		t.Fatalf("failed to backfill voice_key while preparing post-015 schema fixture: %v", err)
+	}
+	if _, err := legacyDB.Exec(`ALTER TABLE tts_user_voices ALTER COLUMN voice_key SET NOT NULL`); err != nil {
+		t.Fatalf("failed to enforce voice_key NOT NULL while preparing post-015 schema fixture: %v", err)
+	}
+	if _, err := legacyDB.Exec(`ALTER TABLE tts_user_voices DROP CONSTRAINT IF EXISTS tts_user_voices_voice_check`); err != nil {
+		t.Fatalf("failed to drop legacy voice check constraint while preparing post-015 schema fixture: %v", err)
+	}
+	if _, err := legacyDB.Exec(`ALTER TABLE tts_user_voices DROP COLUMN voice`); err != nil {
+		t.Fatalf("failed to drop legacy voice column while preparing post-015 schema fixture: %v", err)
+	}
+
+	db, err := New(tc.dsn)
+	if err != nil {
+		t.Fatalf("failed to open database wrapper: %v", err)
+	}
+	defer func() {
+		_ = db.Close()
+	}()
+
+	err = db.Migrate()
+	if err == nil {
+		t.Fatal("expected Migrate to reject post-015 tts_user_voices schema when migration 15 is not marked applied")
+	}
+	if !strings.Contains(err.Error(), "incompatible local tts_user_voices schema") {
+		t.Fatalf("expected generic schema rejection error, got %v", err)
+	}
+	if !strings.Contains(err.Error(), incompatibleLocalMigrationHistoryResetGuidance) {
+		t.Fatalf("expected reset guidance in rejection error, got %v", err)
+	}
+}
+
 func assertIndexDefinitionContains(t *testing.T, indexDefs map[string]string, indexName string, want string) {
 	t.Helper()
 
