@@ -195,7 +195,7 @@ func normalizeConfiguredDefaultVoiceKey(voiceKey string) string {
 }
 
 func loadDurationEnv(key string, defaultValue time.Duration) (time.Duration, error) {
-	value := os.Getenv(key)
+	value := strings.TrimSpace(os.Getenv(key))
 	if value == "" {
 		return defaultValue, nil
 	}
@@ -207,8 +207,9 @@ func loadDurationEnv(key string, defaultValue time.Duration) (time.Duration, err
 
 	return parsed, nil
 }
+
 func loadIntEnv(key string, defaultValue int) (int, error) {
-	value := os.Getenv(key)
+	value := strings.TrimSpace(os.Getenv(key))
 	if value == "" {
 		return defaultValue, nil
 	}

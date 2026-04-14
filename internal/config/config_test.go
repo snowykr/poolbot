@@ -227,3 +227,23 @@ func TestLoadRejectsInvalidDurationAndIntegerValues(t *testing.T) {
 		}
 	})
 }
+
+func TestLoadTrimsWhitespaceAroundDurationAndIntegerValues(t *testing.T) {
+	withWorkingDir(t, t.TempDir())
+	t.Setenv("DISCORD_TOKEN", "token")
+	t.Setenv("DATABASE_PASSWORD", "secret")
+	t.Setenv("TTS_SYNTH_BASE_URL", "http://localhost:8080")
+	t.Setenv("TTS_READY_TIMEOUT", " 75s ")
+	t.Setenv("TTS_QUEUE_CAPACITY_PER_GUILD", " 64\n")
+
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("Load returned error: %v", err)
+	}
+	if cfg.TTSReadyTimeout != 75*time.Second {
+		t.Fatalf("expected trimmed duration to parse as 75s, got %v", cfg.TTSReadyTimeout)
+	}
+	if cfg.TTSQueueCapacityPerGuild != 64 {
+		t.Fatalf("expected trimmed integer to parse as 64, got %d", cfg.TTSQueueCapacityPerGuild)
+	}
+}
