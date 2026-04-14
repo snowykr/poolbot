@@ -90,6 +90,7 @@ type transportConnection struct {
 	voice     *discordgo.VoiceConnection
 	guildID   string
 	channelID string
+	dead      <-chan struct{}
 
 	closeOnce sync.Once
 }
@@ -215,7 +216,7 @@ func openTransportConnection(cancel <-chan struct{}, session Session, guildID, c
 		return nil, context.Canceled
 	}
 
-	return &transportConnection{voice: voice, guildID: guildID, channelID: channelID}, nil
+	return &transportConnection{voice: voice, guildID: guildID, channelID: channelID, dead: voiceConnectionDead(voice)}, nil
 }
 
 func currentVoiceConnectionDisconnect(ctx context.Context, conn *discordgo.VoiceConnection) error {
@@ -258,7 +259,7 @@ func (c *transportConnection) Speaking(state bool) error {
 	if c.voice == nil {
 		return ErrVoiceTransportNotReady
 	}
-	if dead := voiceConnectionDead(c.voice); dead != nil {
+	if dead := c.deadChannel(); dead != nil {
 		select {
 		case <-dead:
 			return ErrVoiceTransportNotReady
@@ -283,7 +284,17 @@ func (c *transportConnection) SendOpusFrame(ctx context.Context, frame []byte) e
 		return ErrVoiceTransportNotReady
 	}
 
-	return sendOpusFrame(ctx, c.voice, frame)
+	return sendOpusFrame(ctx, c.voice, c.deadChannel(), frame)
+}
+
+func (c *transportConnection) deadChannel() <-chan struct{} {
+	if c == nil {
+		return nil
+	}
+	if c.dead != nil {
+		return c.dead
+	}
+	return voiceConnectionDead(c.voice)
 }
 
 func (c *transportConnection) Disconnect() error {
@@ -299,7 +310,7 @@ func (c *transportConnection) Disconnect() error {
 	return err
 }
 
-func sendOpusFrame(ctx context.Context, conn *discordgo.VoiceConnection, frame []byte) (err error) {
+func sendOpusFrame(ctx context.Context, conn *discordgo.VoiceConnection, dead <-chan struct{}, frame []byte) (err error) {
 	if conn == nil || conn.OpusSend == nil {
 		return ErrVoiceTransportNotReady
 	}
@@ -310,7 +321,6 @@ func sendOpusFrame(ctx context.Context, conn *discordgo.VoiceConnection, frame [
 	}()
 
 	packet := append([]byte(nil), frame...)
-	dead := voiceConnectionDead(conn)
 	select {
 	case <-ctx.Done():
 		return ctx.Err()

@@ -100,6 +100,30 @@ func TestJoinDelegatesToForkVoiceConnection(t *testing.T) {
 	}
 }
 
+func TestJoinCachesDeadChannelOnTransportConnection(t *testing.T) {
+	opusSend := make(chan []byte, 1)
+	dead := make(chan struct{})
+	voice := &discordgo.VoiceConnection{GuildID: "guild-1", OpusSend: opusSend}
+	setVoiceDeadChannel(t, voice, dead)
+
+	session := &fakeJoinSession{}
+	session.joinVoiceFunc = func(ctx context.Context, guildID, channelID string, mute, deaf bool) (*discordgo.VoiceConnection, error) {
+		return voice, nil
+	}
+
+	conn, err := Join(context.Background(), session, "guild-1", "voice-1", JoinConfig{})
+	if err != nil {
+		t.Fatalf("Join returned error: %v", err)
+	}
+	transportConn, ok := conn.(*transportConnection)
+	if !ok {
+		t.Fatalf("expected transportConnection, got %T", conn)
+	}
+	if transportConn.dead != dead {
+		t.Fatal("expected Join to cache the voice dead channel on transportConnection")
+	}
+}
+
 func TestJoinSendsLeaveAfterContextCancellation(t *testing.T) {
 	started := make(chan struct{})
 	release := make(chan struct{})
