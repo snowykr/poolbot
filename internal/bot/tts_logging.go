@@ -1,0 +1,196 @@
+package bot
+
+import (
+	"context"
+	stdErrors "errors"
+	"fmt"
+	"sort"
+	"strings"
+
+	"github.com/bwmarrin/discordgo"
+	"poolbot/internal/logger"
+)
+
+const (
+	ttsLogEventAdmission = "tts_admission"
+	ttsLogEventPlayback  = "tts_playback"
+	ttsLogEventSession   = "tts_session"
+
+	ttsLogOutcomeAccept  = "accept"
+	ttsLogOutcomeDrop    = "drop"
+	ttsLogOutcomeSuccess = "success"
+	ttsLogOutcomeFailure = "failure"
+
+	ttsLogReasonAccepted                 = "accepted"
+	ttsLogReasonQueueFull                = "queue_full"
+	ttsLogReasonSynthSuccess             = "synth_success"
+	ttsLogReasonSynthFailure             = "synth_failure"
+	ttsLogReasonConnectFailure           = "connect_failure"
+	ttsLogReasonPlaybackCompletion       = "playback_completion"
+	ttsLogReasonAuthorLeft               = "author_left"
+	ttsLogReasonAuthorMoved              = "author_moved"
+	ttsLogReasonConfigGenerationMismatch = "config_generation_mismatch"
+	ttsLogReasonSelectedBotNotSelf       = "selected_bot_not_self"
+	ttsLogReasonSidecarNotReady          = "sidecar_not_ready"
+	ttsLogReasonConnectPermissionDenied  = "connect_permission_denied"
+	ttsLogReasonSpeakPermissionDenied    = "speak_permission_denied"
+	ttsLogReasonFFmpegFailure            = "ffmpeg_failure"
+	ttsLogReasonIdleDisconnect           = "idle_disconnect"
+	ttsLogReasonBotAloneDisconnect       = "bot_alone_disconnect"
+	ttsLogReasonVoiceChannelChanged      = "voice_channel_changed"
+	ttsLogReasonVoiceStateUnavailable    = "voice_state_unavailable"
+	ttsLogReasonAuthorUnavailable        = "author_unavailable"
+	ttsLogReasonPacketReadFailed         = "packet_read_failed"
+	ttsLogReasonNoPackets                = "no_packets"
+	ttsLogReasonSpeakFailure             = "speak_failure"
+	ttsLogReasonSendFailure              = "send_failure"
+	ttsLogReasonPlaybackCanceled         = "playback_canceled"
+	ttsLogReasonUnknown                  = "unknown"
+
+	ttsLogLevelDebug ttsLogLevel = iota
+	ttsLogLevelInfo
+	ttsLogLevelWarn
+)
+
+type ttsLogLevel int
+
+func logTTSEvent(level ttsLogLevel, event, outcome, reason string, fields map[string]string) {
+	line := formatTTSEvent(event, outcome, reason, fields)
+	switch level {
+	case ttsLogLevelWarn:
+		logger.Warn("%s", line)
+	case ttsLogLevelDebug:
+		logger.Debug("%s", line)
+	default:
+		logger.Info("%s", line)
+	}
+}
+
+func formatTTSEvent(event, outcome, reason string, fields map[string]string) string {
+	normalized := map[string]string{
+		"event":   strings.TrimSpace(event),
+		"outcome": strings.TrimSpace(outcome),
+		"reason":  strings.TrimSpace(reason),
+	}
+	for key, value := range fields {
+		key = strings.TrimSpace(key)
+		value = strings.TrimSpace(value)
+		if key == "" || value == "" {
+			continue
+		}
+		normalized[key] = value
+	}
+
+	keys := make([]string, 0, len(normalized))
+	for key, value := range normalized {
+		if value == "" {
+			continue
+		}
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+
+	parts := make([]string, 0, len(keys))
+	for _, key := range keys {
+		parts = append(parts, fmt.Sprintf("%s=%q", key, normalized[key]))
+	}
+
+	return strings.Join(parts, " ")
+}
+
+func ttsIngressLogFields(job *ttsIngressJob) map[string]string {
+	if job == nil {
+		return map[string]string{}
+	}
+	return map[string]string{
+		"author_id":               strings.TrimSpace(job.AuthorID),
+		"config_generation":       fmt.Sprintf("%d", job.ConfigGeneration),
+		"guild_id":                strings.TrimSpace(job.GuildID),
+		"message_id":              strings.TrimSpace(job.MessageID),
+		"target_voice_channel_id": strings.TrimSpace(job.TargetVoiceChannelID),
+		"text_channel_id":         strings.TrimSpace(job.TextChannelID),
+		"voice_key":               strings.TrimSpace(job.VoiceKey),
+	}
+}
+
+func ttsMessageLogFields(m *discordgo.MessageCreate) map[string]string {
+	fields := map[string]string{}
+	if m == nil || m.Message == nil {
+		return fields
+	}
+	fields["guild_id"] = strings.TrimSpace(m.GuildID)
+	fields["message_id"] = strings.TrimSpace(m.ID)
+	fields["text_channel_id"] = strings.TrimSpace(m.ChannelID)
+	if m.Author != nil {
+		fields["author_id"] = strings.TrimSpace(m.Author.ID)
+	}
+	return fields
+}
+
+func ttsSessionLogFields(guildID string, session *guildTTSSession) map[string]string {
+	fields := map[string]string{
+		"guild_id": strings.TrimSpace(guildID),
+	}
+	if session == nil {
+		return fields
+	}
+	fields["queue_depth"] = fmt.Sprintf("%d", len(session.queue))
+	fields["target_voice_channel_id"] = strings.TrimSpace(session.targetVoiceChannelID)
+	return fields
+}
+
+func ttsPlaybackLogFields(job *ttsIngressJob, extras map[string]string) map[string]string {
+	fields := ttsIngressLogFields(job)
+	for key, value := range extras {
+		key = strings.TrimSpace(key)
+		value = strings.TrimSpace(value)
+		if key == "" || value == "" {
+			continue
+		}
+		fields[key] = value
+	}
+	return fields
+}
+
+func ttsPlaybackFailureReason(err error) string {
+	switch {
+	case err == nil:
+		return ""
+	case stdErrors.Is(err, errTTSPlaybackConfigGeneration):
+		return ttsLogReasonConfigGenerationMismatch
+	case stdErrors.Is(err, errTTSPlaybackSelectedBotUnavailable):
+		return ttsLogReasonSelectedBotNotSelf
+	case stdErrors.Is(err, errTTSPlaybackSidecarNotReady):
+		return ttsLogReasonSidecarNotReady
+	case stdErrors.Is(err, errTTSPlaybackConnectPermission):
+		return ttsLogReasonConnectPermissionDenied
+	case stdErrors.Is(err, errTTSPlaybackSpeakPermission):
+		return ttsLogReasonSpeakPermissionDenied
+	case stdErrors.Is(err, errTTSPlaybackConnectFailed):
+		return ttsLogReasonConnectFailure
+	case stdErrors.Is(err, errTTSPlaybackSynthFailed):
+		return ttsLogReasonSynthFailure
+	case stdErrors.Is(err, errTTSPlaybackFFmpegFailed):
+		return ttsLogReasonFFmpegFailure
+	case stdErrors.Is(err, errTTSPlaybackVoiceStateUnavailable):
+		return ttsLogReasonVoiceStateUnavailable
+	case stdErrors.Is(err, errTTSPlaybackAuthorUnavailable):
+		return ttsLogReasonAuthorUnavailable
+	case stdErrors.Is(err, errTTSPlaybackPacketReadFailed):
+		return ttsLogReasonPacketReadFailed
+	case stdErrors.Is(err, errTTSPlaybackNoPackets):
+		return ttsLogReasonNoPackets
+	case stdErrors.Is(err, errTTSPlaybackSpeakFailed):
+		return ttsLogReasonSpeakFailure
+	case stdErrors.Is(err, errTTSPlaybackAuthorLeft):
+		return ttsLogReasonAuthorLeft
+	case stdErrors.Is(err, errTTSPlaybackAuthorMoved):
+		return ttsLogReasonAuthorMoved
+	case stdErrors.Is(err, errTTSPlaybackVoiceChannelChanged):
+		return ttsLogReasonVoiceChannelChanged
+	case stdErrors.Is(err, context.Canceled):
+		return ttsLogReasonPlaybackCanceled
+	default:
+		return ttsLogReasonUnknown
+	}
+}

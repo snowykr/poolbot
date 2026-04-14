@@ -58,3 +58,66 @@ jobs:
 
       - name: Lint
         run: make lint
+
+  docker-runtime-qa:
+    name: Docker Runtime QA
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Prepare compose env file
+        run: cp .env.example .env
+
+      - name: Render compose config
+        run: docker compose config
+
+      - name: Build PoolBot and TTS server images
+        run: docker compose build poolbot poolbot_tts
+
+      - name: Start PostgreSQL and TTS sidecar
+        run: docker compose up -d poolbot_postgresql poolbot_tts
+
+      - name: Wait for TTS sidecar liveness
+        run: |
+          docker compose exec -T poolbot_tts python - <<'PY'
+          import sys
+          import time
+          import urllib.request
+
+          deadline = time.time() + 240
+          url = 'http://localhost:8080/healthz'
+
+          while time.time() < deadline:
+              try:
+                  with urllib.request.urlopen(url, timeout=5) as resp:
+                      if resp.status == 200:
+                          sys.exit(0)
+              except Exception:
+                  pass
+              time.sleep(2)
+
+          sys.exit(1)
+          PY
+
+      - name: Ready endpoint unit checks
+        run: docker compose exec -T poolbot_tts python /app/test_readyz_unit.py
+
+      - name: Sidecar unit tests
+        run: docker compose exec -T poolbot_tts python -m unittest discover -s /app -p 'test_app.py'
+
+      - name: Verify libopus is present in runtime image
+        run: docker compose run --rm poolbot ffmpeg -hide_banner -encoders | grep libopus
+
+      - name: Show compose service status
+        if: always()
+        run: docker compose ps
+
+      - name: Show sidecar logs on failure
+        if: failure()
+        run: docker compose logs poolbot_tts
+
+      - name: Tear down compose services
+        if: always()
+        run: docker compose down -v

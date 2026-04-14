@@ -9,11 +9,28 @@ services:
       - POSTGRES_DB=${DATABASE_NAME:-poolbot}
       - TZ=Asia/Seoul
     volumes:
-      - ./data/postgres:/var/lib/postgresql/data
+      - postgres_data:/var/lib/postgresql/data
     networks:
       - poolbot_network
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U ${DATABASE_USER:-poolbot} -d ${DATABASE_NAME:-poolbot}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+
+  poolbot_tts:
+    build:
+      context: .
+      dockerfile: services/tts-server/Dockerfile
+    container_name: poolbot_tts
+    restart: unless-stopped
+    environment:
+      - TZ=Asia/Seoul
+    networks:
+      - poolbot_network
+    healthcheck:
+      test: ["CMD", "python", "-c", "import sys, urllib.request; sys.exit(0) if urllib.request.urlopen('http://127.0.0.1:8080/healthz', timeout=3).status == 200 else sys.exit(1)"]
       interval: 10s
       timeout: 5s
       retries: 5
@@ -40,6 +57,8 @@ services:
       - DATABASE_NAME=${DATABASE_NAME:-poolbot}
       - DATABASE_SSLMODE=${DATABASE_SSLMODE:-disable}
       - LOG_LEVEL=info
+      - DISCORD_LOG_LEVEL=${DISCORD_LOG_LEVEL:-info}
+      - TTS_SYNTH_BASE_URL=http://poolbot_tts:8080
     networks:
       - poolbot_network
     working_dir: /app
@@ -55,3 +74,6 @@ services:
 networks:
   poolbot_network:
     driver: bridge
+
+volumes:
+  postgres_data:

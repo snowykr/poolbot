@@ -1,0 +1,612 @@
+package bot
+
+import (
+	"context"
+	stdErrors "errors"
+	"fmt"
+	"strings"
+	"sync"
+	"time"
+
+	"poolbot/internal/logger"
+)
+
+const (
+	defaultTTSPlaybackIdleTimeout   = time.Hour
+	defaultTTSQueueCapacityPerGuild = 32
+)
+
+var errTTSQueueFull = stdErrors.New("guild TTS queue is full")
+var errTTSJobStale = stdErrors.New("guild TTS job is stale")
+var errTTSVoiceChannelConflict = stdErrors.New("guild TTS session is locked to another voice channel")
+
+type ttsSessionState string
+
+const (
+	ttsSessionStateIdle          ttsSessionState = "idle"
+	ttsSessionStateReserved      ttsSessionState = "reserved"
+	ttsSessionStateConnecting    ttsSessionState = "connecting"
+	ttsSessionStateConnected     ttsSessionState = "connected"
+	ttsSessionStatePlaying       ttsSessionState = "playing"
+	ttsSessionStateDisconnecting ttsSessionState = "disconnecting"
+)
+
+type ttsPlaybackExecutor func(ctx context.Context, control *ttsSessionPlaybackControl, job *ttsIngressJob) error
+
+type ttsSessionManager struct {
+	bot           *Bot
+	idleTimeout   time.Duration
+	queueCapacity int
+	executor      ttsPlaybackExecutor
+
+	mux      sync.Mutex
+	sessions map[string]*guildTTSSession
+}
+
+type guildTTSSession struct {
+	guildID              string
+	ctx                  context.Context
+	cancel               context.CancelFunc
+	wakeCh               chan struct{}
+	queue                []*ttsIngressJob
+	currentJob           *ttsIngressJob
+	state                ttsSessionState
+	targetVoiceChannelID string
+	configGeneration     int64
+	voiceConn            voiceConnection
+	lastPlaybackAt       time.Time
+	clearing             bool
+}
+
+type ttsSessionPlaybackControl struct {
+	manager *ttsSessionManager
+	guildID string
+	job     *ttsIngressJob
+}
+
+func newTTSSessionManager(bot *Bot) *ttsSessionManager {
+	manager := &ttsSessionManager{
+		bot:           bot,
+		idleTimeout:   defaultTTSPlaybackIdleTimeout,
+		queueCapacity: defaultTTSQueueCapacityPerGuild,
+		sessions:      make(map[string]*guildTTSSession),
+	}
+	if bot != nil && bot.config != nil {
+		if bot.config.TTSPlaybackIdleTimeout > 0 {
+			manager.idleTimeout = bot.config.TTSPlaybackIdleTimeout
+		}
+		if bot.config.TTSQueueCapacityPerGuild > 0 {
+			manager.queueCapacity = bot.config.TTSQueueCapacityPerGuild
+		}
+	}
+	manager.executor = manager.defaultExecutor
+	if bot != nil && bot.runTTSPlaybackJobFn != nil {
+		manager.executor = bot.runTTSPlaybackJobFn
+	} else if bot != nil {
+		manager.executor = bot.runTTSPlaybackJob
+	}
+
+	return manager
+}
+
+func (m *ttsSessionManager) defaultExecutor(_ context.Context, _ *ttsSessionPlaybackControl, _ *ttsIngressJob) error {
+	return nil
+}
+
+func (m *ttsSessionManager) Enqueue(job *ttsIngressJob) error {
+	if m == nil {
+		return fmt.Errorf("TTS session manager is unavailable")
+	}
+	job = cloneTTSIngressJob(job)
+	if job == nil {
+		return fmt.Errorf("TTS ingress job is nil")
+	}
+	if strings.TrimSpace(job.GuildID) == "" {
+		return fmt.Errorf("TTS ingress job guild ID is required")
+	}
+	if err := m.jobMatchesLiveSelfMode(job); err != nil {
+		return errTTSJobStale
+	}
+
+	m.mux.Lock()
+	session := m.ensureSessionLocked(job.GuildID)
+	if session.clearing {
+		m.mux.Unlock()
+		return errTTSJobStale
+	}
+	jobVoiceChannelID := strings.TrimSpace(job.TargetVoiceChannelID)
+	if session.targetVoiceChannelID == "" {
+		session.targetVoiceChannelID = jobVoiceChannelID
+	} else if session.targetVoiceChannelID != jobVoiceChannelID {
+		m.mux.Unlock()
+		return errTTSVoiceChannelConflict
+	}
+	if len(session.queue) >= m.queueCapacity {
+		logTTSEvent(ttsLogLevelWarn, ttsLogEventAdmission, ttsLogOutcomeDrop, ttsLogReasonQueueFull, ttsPlaybackLogFields(job, map[string]string{"queue_capacity": fmt.Sprintf("%d", m.queueCapacity), "queue_depth": fmt.Sprintf("%d", len(session.queue))}))
+		m.mux.Unlock()
+		return errTTSQueueFull
+	}
+	session.queue = append(session.queue, job)
+	session.configGeneration = job.ConfigGeneration
+	wakeCh := session.wakeCh
+	m.mux.Unlock()
+
+	select {
+	case wakeCh <- struct{}{}:
+	default:
+	}
+
+	return nil
+}
+
+func (m *ttsSessionManager) CurrentTargetVoiceChannelID(guildID string) string {
+	if m == nil {
+		return ""
+	}
+	guildID = strings.TrimSpace(guildID)
+	if guildID == "" {
+		return ""
+	}
+
+	m.mux.Lock()
+	defer m.mux.Unlock()
+
+	session := m.sessions[guildID]
+	if session == nil {
+		return ""
+	}
+
+	return strings.TrimSpace(session.targetVoiceChannelID)
+}
+
+func (m *ttsSessionManager) Shutdown() {
+	if m == nil {
+		return
+	}
+
+	m.mux.Lock()
+	sessions := make(map[string]*guildTTSSession, len(m.sessions))
+	for guildID, session := range m.sessions {
+		session.clearing = true
+		session.state = ttsSessionStateDisconnecting
+		sessions[guildID] = session
+	}
+	m.mux.Unlock()
+
+	for guildID, session := range sessions {
+		m.clearSessionResources(guildID, session, true)
+	}
+}
+
+func (m *ttsSessionManager) CancelGuild(guildID string) {
+	if m == nil {
+		return
+	}
+	guildID = strings.TrimSpace(guildID)
+	if guildID == "" {
+		return
+	}
+
+	m.mux.Lock()
+	session := m.sessions[guildID]
+	if session != nil {
+		session.clearing = true
+		session.state = ttsSessionStateDisconnecting
+	}
+	m.mux.Unlock()
+
+	if session != nil {
+		m.clearSessionResources(guildID, session, true)
+	}
+}
+
+func (m *ttsSessionManager) sessionSnapshot(guildID string) (ttsSessionState, string, int, int64, bool) {
+	if m == nil {
+		return "", "", 0, 0, false
+	}
+	guildID = strings.TrimSpace(guildID)
+	if guildID == "" {
+		return "", "", 0, 0, false
+	}
+
+	m.mux.Lock()
+	defer m.mux.Unlock()
+
+	session := m.sessions[guildID]
+	if session == nil {
+		return "", "", 0, 0, false
+	}
+
+	return session.state, session.targetVoiceChannelID, len(session.queue), session.configGeneration, true
+}
+
+func (m *ttsSessionManager) ensureSessionLocked(guildID string) *guildTTSSession {
+	guildID = strings.TrimSpace(guildID)
+	if session := m.sessions[guildID]; session != nil {
+		return session
+	}
+
+	ctx := context.Background()
+	if m.bot != nil {
+		ctx = m.bot.backgroundContext()
+	}
+	ctx, cancel := context.WithCancel(ctx)
+	session := &guildTTSSession{
+		guildID: guildID,
+		ctx:     ctx,
+		cancel:  cancel,
+		wakeCh:  make(chan struct{}, 1),
+		state:   ttsSessionStateIdle,
+	}
+	if m.sessions == nil {
+		m.sessions = make(map[string]*guildTTSSession)
+	}
+	m.sessions[guildID] = session
+	go m.runGuildWorker(guildID, session)
+
+	return session
+}
+
+func (m *ttsSessionManager) runGuildWorker(guildID string, session *guildTTSSession) {
+	for {
+		job, ok := m.waitForNextJob(guildID, session)
+		if !ok {
+			return
+		}
+		if err := m.reserveJob(guildID, session, job); err != nil {
+			if stdErrors.Is(err, context.Canceled) || session.ctx.Err() != nil {
+				return
+			}
+			logTTSEvent(ttsLogLevelWarn, ttsLogEventPlayback, ttsLogOutcomeDrop, ttsPlaybackFailureReason(err), ttsPlaybackLogFields(job, map[string]string{"error": err.Error()}))
+			m.setSessionIdleIfDrained(guildID, session)
+			continue
+		}
+
+		control := &ttsSessionPlaybackControl{manager: m, guildID: guildID, job: cloneTTSIngressJob(job)}
+		err := m.executor(session.ctx, control, cloneTTSIngressJob(job))
+		if err != nil {
+			if stdErrors.Is(err, context.Canceled) || session.ctx.Err() != nil {
+				m.CancelGuild(guildID)
+				return
+			}
+			logger.Warn("Clearing TTS session for guild %s after terminal playback failure: %v", guildID, err)
+			m.CancelGuild(guildID)
+			return
+		}
+
+		m.finishJob(guildID, session, job)
+	}
+}
+
+func (m *ttsSessionManager) waitForNextJob(guildID string, session *guildTTSSession) (*ttsIngressJob, bool) {
+	for {
+		m.mux.Lock()
+		liveSession := m.sessions[guildID]
+		if liveSession != session || session.clearing {
+			m.mux.Unlock()
+			return nil, false
+		}
+		if session.ctx.Err() != nil {
+			m.mux.Unlock()
+			return nil, false
+		}
+		if len(session.queue) > 0 {
+			job := session.queue[0]
+			session.queue = session.queue[1:]
+			m.mux.Unlock()
+			return cloneTTSIngressJob(job), true
+		}
+		wakeCh := session.wakeCh
+		ctx := session.ctx
+		idleWait := m.nextIdleWaitLocked(session)
+		m.mux.Unlock()
+
+		timer := time.NewTimer(idleWait)
+		select {
+		case <-ctx.Done():
+			if !timer.Stop() {
+				<-timer.C
+			}
+			return nil, false
+		case <-wakeCh:
+			if !timer.Stop() {
+				<-timer.C
+			}
+			continue
+		case <-timer.C:
+			if m.clearIdleSession(guildID, session) {
+				return nil, false
+			}
+			continue
+		}
+	}
+}
+
+func (m *ttsSessionManager) reserveJob(guildID string, session *guildTTSSession, job *ttsIngressJob) error {
+	if err := m.jobMatchesLiveSelfMode(job); err != nil {
+		return err
+	}
+
+	m.mux.Lock()
+	defer m.mux.Unlock()
+
+	liveSession := m.sessions[guildID]
+	if liveSession != session || session.clearing {
+		return context.Canceled
+	}
+
+	session.currentJob = cloneTTSIngressJob(job)
+	session.state = ttsSessionStateReserved
+	session.targetVoiceChannelID = strings.TrimSpace(job.TargetVoiceChannelID)
+	session.configGeneration = job.ConfigGeneration
+
+	return nil
+}
+
+func (m *ttsSessionManager) finishJob(guildID string, session *guildTTSSession, job *ttsIngressJob) {
+	m.mux.Lock()
+	defer m.mux.Unlock()
+
+	liveSession := m.sessions[guildID]
+	if liveSession != session || session.clearing {
+		return
+	}
+	if !session.matchesJob(job) {
+		return
+	}
+
+	session.currentJob = nil
+	session.lastPlaybackAt = time.Now()
+	if session.voiceConn != nil {
+		session.state = ttsSessionStateConnected
+		return
+	}
+	session.state = ttsSessionStateIdle
+}
+
+func (m *ttsSessionManager) nextIdleWaitLocked(session *guildTTSSession) time.Duration {
+	if m == nil || m.idleTimeout <= 0 {
+		return time.Millisecond
+	}
+	if session == nil || session.voiceConn == nil || session.lastPlaybackAt.IsZero() {
+		return m.idleTimeout
+	}
+
+	remaining := time.Until(session.lastPlaybackAt.Add(m.idleTimeout))
+	if remaining <= 0 {
+		return time.Millisecond
+	}
+
+	return remaining
+}
+
+func (m *ttsSessionManager) clearIdleSession(guildID string, session *guildTTSSession) bool {
+	m.mux.Lock()
+	liveSession := m.sessions[guildID]
+	if liveSession != session || session.clearing || session.currentJob != nil || len(session.queue) > 0 {
+		m.mux.Unlock()
+		return false
+	}
+	session.clearing = true
+	fields := ttsSessionLogFields(guildID, session)
+	m.mux.Unlock()
+
+	logTTSEvent(ttsLogLevelInfo, ttsLogEventSession, ttsLogOutcomeSuccess, ttsLogReasonIdleDisconnect, fields)
+	m.clearSessionResources(guildID, session, false)
+	return true
+}
+
+func (m *ttsSessionManager) clearSessionResources(guildID string, session *guildTTSSession, markDisconnecting bool) {
+	if session == nil {
+		return
+	}
+
+	var disconnectConn voiceConnection
+
+	m.mux.Lock()
+	session.clearing = true
+	session.queue = nil
+	session.currentJob = nil
+	if markDisconnecting {
+		session.state = ttsSessionStateDisconnecting
+	} else {
+		session.state = ttsSessionStateIdle
+	}
+	disconnectConn = session.voiceConn
+	session.voiceConn = nil
+	session.lastPlaybackAt = time.Time{}
+	targetWakeCh := session.wakeCh
+	cancel := session.cancel
+	m.mux.Unlock()
+
+	if cancel != nil {
+		cancel()
+	}
+	select {
+	case targetWakeCh <- struct{}{}:
+	default:
+	}
+	if disconnectConn != nil {
+		if err := disconnectConn.Disconnect(); err != nil {
+			logger.Warn("Failed to disconnect active TTS voice connection for guild %s: %v", session.guildID, err)
+		}
+	}
+
+	m.mux.Lock()
+	if m.sessions[guildID] == session {
+		delete(m.sessions, guildID)
+	}
+	m.mux.Unlock()
+}
+
+func (m *ttsSessionManager) setSessionIdleIfDrained(guildID string, session *guildTTSSession) {
+	m.mux.Lock()
+	defer m.mux.Unlock()
+
+	if m.sessions[guildID] != session || session.clearing {
+		return
+	}
+	if session.currentJob != nil || len(session.queue) > 0 {
+		return
+	}
+	if session.voiceConn != nil {
+		session.state = ttsSessionStateConnected
+		return
+	}
+	session.state = ttsSessionStateIdle
+	session.targetVoiceChannelID = ""
+	session.configGeneration = 0
+}
+
+func (m *ttsSessionManager) jobMatchesLiveSelfMode(job *ttsIngressJob) error {
+	if m == nil || m.bot == nil || job == nil {
+		return errTTSPlaybackSelectedBotUnavailable
+	}
+
+	config, err := m.bot.getTTSChannelConfig(strings.TrimSpace(job.GuildID))
+	if err != nil || config == nil || !config.Enabled {
+		return errTTSPlaybackSelectedBotUnavailable
+	}
+	selfUserID := m.bot.currentBotUserID(nil)
+	if selfUserID == "" {
+		return errTTSPlaybackSelectedBotUnavailable
+	}
+	selectedBotUserID := normalizeOptionalString(config.ExternalBotUserID)
+	if selectedBotUserID == "" || selectedBotUserID != selfUserID {
+		return errTTSPlaybackSelectedBotUnavailable
+	}
+	if config.ConfigGeneration != job.ConfigGeneration {
+		return errTTSPlaybackConfigGeneration
+	}
+
+	return nil
+}
+
+func (c *ttsSessionPlaybackControl) Job() *ttsIngressJob {
+	if c == nil {
+		return nil
+	}
+
+	return cloneTTSIngressJob(c.job)
+}
+
+func (c *ttsSessionPlaybackControl) State() ttsSessionState {
+	if c == nil || c.manager == nil {
+		return ""
+	}
+
+	state, _, _, _, _ := c.manager.sessionSnapshot(c.guildID)
+	return state
+}
+
+func (c *ttsSessionPlaybackControl) SetConnecting() {
+	c.setState(ttsSessionStateConnecting)
+}
+
+func (c *ttsSessionPlaybackControl) SetConnected(conn voiceConnection) {
+	c.setVoiceConnection(conn)
+	c.setState(ttsSessionStateConnected)
+}
+
+func (c *ttsSessionPlaybackControl) SetPlaying() {
+	c.setState(ttsSessionStatePlaying)
+}
+
+func (c *ttsSessionPlaybackControl) SetIdle() {
+	c.setState(ttsSessionStateIdle)
+}
+
+func (c *ttsSessionPlaybackControl) SetDisconnecting() {
+	c.setState(ttsSessionStateDisconnecting)
+}
+
+func (c *ttsSessionPlaybackControl) VoiceConnection() voiceConnection {
+	if c == nil || c.manager == nil {
+		return nil
+	}
+
+	c.manager.mux.Lock()
+	defer c.manager.mux.Unlock()
+
+	session := c.manager.sessions[strings.TrimSpace(c.guildID)]
+	if session == nil || !session.matchesJob(c.job) {
+		return nil
+	}
+
+	return session.voiceConn
+}
+
+func (c *ttsSessionPlaybackControl) ClearVoiceConnection() {
+	if c == nil || c.manager == nil {
+		return
+	}
+
+	c.manager.mux.Lock()
+	defer c.manager.mux.Unlock()
+
+	session := c.manager.sessions[strings.TrimSpace(c.guildID)]
+	if session == nil || !session.matchesJob(c.job) {
+		return
+	}
+	session.voiceConn = nil
+	if session.currentJob == nil {
+		session.state = ttsSessionStateIdle
+	}
+}
+
+func (c *ttsSessionPlaybackControl) setState(state ttsSessionState) {
+	if c == nil || c.manager == nil {
+		return
+	}
+
+	c.manager.mux.Lock()
+	defer c.manager.mux.Unlock()
+
+	session := c.manager.sessions[strings.TrimSpace(c.guildID)]
+	if session == nil || !session.matchesJob(c.job) {
+		return
+	}
+	session.state = state
+}
+
+func (c *ttsSessionPlaybackControl) setVoiceConnection(conn voiceConnection) {
+	if c == nil || c.manager == nil {
+		return
+	}
+
+	c.manager.mux.Lock()
+	defer c.manager.mux.Unlock()
+
+	session := c.manager.sessions[strings.TrimSpace(c.guildID)]
+	if session == nil || !session.matchesJob(c.job) {
+		return
+	}
+	session.voiceConn = conn
+}
+
+func (s *guildTTSSession) matchesJob(job *ttsIngressJob) bool {
+	if s == nil || s.currentJob == nil || job == nil {
+		return false
+	}
+
+	return strings.TrimSpace(s.currentJob.GuildID) == strings.TrimSpace(job.GuildID) &&
+		strings.TrimSpace(s.currentJob.MessageID) == strings.TrimSpace(job.MessageID) &&
+		strings.TrimSpace(s.currentJob.AuthorID) == strings.TrimSpace(job.AuthorID) &&
+		strings.TrimSpace(s.currentJob.TargetVoiceChannelID) == strings.TrimSpace(job.TargetVoiceChannelID)
+}
+
+func cloneTTSIngressJob(job *ttsIngressJob) *ttsIngressJob {
+	if job == nil {
+		return nil
+	}
+	cloned := *job
+	cloned.GuildID = strings.TrimSpace(cloned.GuildID)
+	cloned.TextChannelID = strings.TrimSpace(cloned.TextChannelID)
+	cloned.MessageID = strings.TrimSpace(cloned.MessageID)
+	cloned.AuthorID = strings.TrimSpace(cloned.AuthorID)
+	cloned.NormalizedText = strings.TrimSpace(cloned.NormalizedText)
+	cloned.TargetVoiceChannelID = strings.TrimSpace(cloned.TargetVoiceChannelID)
+	cloned.VoiceKey = strings.TrimSpace(cloned.VoiceKey)
+
+	return &cloned
+}

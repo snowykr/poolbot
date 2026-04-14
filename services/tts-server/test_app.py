@@ -1,0 +1,441 @@
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+import unittest
+import urllib.error
+import urllib.request
+from importlib import import_module
+from pathlib import Path
+from unittest.mock import patch
+
+
+app_module = import_module("app")
+
+TestClient = import_module("fastapi.testclient").TestClient
+
+DEFAULT_BASE_URL = "http://127.0.0.1:8080"
+SUPPORTED_VOICE_KEYS = ("edge-female", "edge-male", "gtts-ko")
+UNSUPPORTED_VOICE_KEY = "bad-key"
+EXPECTED_ERROR_SNIPPET = "voice_key must be one of"
+TEST_TEXT = "안녕하세요. PoolBot synth contract check입니다."
+MAX_SYNTH_TEXT_LENGTH = 166
+
+
+def http_request(
+    method: str, path: str, payload: dict[str, object] | None = None
+) -> tuple[int, dict[str, str], bytes]:
+    base_url = os.getenv("TTS_SERVER_QA_BASE_URL", DEFAULT_BASE_URL).rstrip("/")
+    data = None
+    headers: dict[str, str] = {}
+    if payload is not None:
+        data = json.dumps(payload).encode("utf-8")
+        headers["Content-Type"] = "application/json"
+
+    request = urllib.request.Request(
+        base_url + path, data=data, headers=headers, method=method
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=60) as response:
+            return response.status, dict(response.headers.items()), response.read()
+    except urllib.error.HTTPError as exc:
+        return exc.code, dict(exc.headers.items()), exc.read()
+
+
+def header_value(headers: dict[str, str], name: str) -> str:
+    needle = name.lower()
+    for key, value in headers.items():
+        if key.lower() == needle:
+            return value
+    return ""
+
+
+class AppUnitTest(unittest.TestCase):
+    client = TestClient(app_module.app)
+
+    def test_resolve_float_env_uses_default_for_invalid_values(self) -> None:
+        with patch.dict(os.environ, {"TTS_SERVER_FFMPEG_TIMEOUT_SECONDS": "bad"}):
+            with patch.object(app_module.logger, "warning") as warning_mock:
+                value = app_module.resolve_float_env(
+                    "TTS_SERVER_FFMPEG_TIMEOUT_SECONDS", 15.0
+                )
+
+        self.assertEqual(15.0, value)
+        warning_mock.assert_called_once()
+
+    def test_resolve_float_env_uses_default_for_non_finite_values(self) -> None:
+        with patch.dict(os.environ, {"TTS_SERVER_GTTS_CONNECT_TIMEOUT": "nan"}):
+            with patch.object(app_module.logger, "warning") as warning_mock:
+                value = app_module.resolve_float_env(
+                    "TTS_SERVER_GTTS_CONNECT_TIMEOUT", 10.0
+                )
+
+        self.assertEqual(10.0, value)
+        warning_mock.assert_called_once()
+
+    def test_resolve_float_env_uses_default_for_non_positive_values(self) -> None:
+        for bad_value in ("0", "0.0", "-5"):
+            with self.subTest(bad_value=bad_value):
+                with patch.dict(
+                    os.environ, {"TTS_SERVER_FFMPEG_TIMEOUT_SECONDS": bad_value}
+                ):
+                    with patch.object(app_module.logger, "warning") as warning_mock:
+                        value = app_module.resolve_float_env(
+                            "TTS_SERVER_FFMPEG_TIMEOUT_SECONDS",
+                            15.0,
+                            min_exclusive=0.0,
+                        )
+
+                self.assertEqual(15.0, value)
+                warning_mock.assert_called_once()
+
+    def test_app_import_survives_invalid_timeout_env_values(self) -> None:
+        sidecar_dir = str(Path(__file__).resolve().parent)
+        env = os.environ.copy()
+        env["PYTHONPATH"] = sidecar_dir
+        env["TTS_SERVER_GTTS_CONNECT_TIMEOUT"] = "oops"
+        env["TTS_SERVER_GTTS_READ_TIMEOUT"] = "nan"
+        env["TTS_SERVER_FFMPEG_TIMEOUT_SECONDS"] = "bad"
+
+        result = subprocess.run(
+            [sys.executable, "-c", "import app; print('import ok')"],
+            cwd=sidecar_dir,
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+        self.assertEqual(
+            0,
+            result.returncode,
+            msg=f"expected import to succeed, stderr={result.stderr!r}",
+        )
+        self.assertIn("import ok", result.stdout)
+
+    def test_app_import_survives_non_positive_timeout_env_values(self) -> None:
+        sidecar_dir = str(Path(__file__).resolve().parent)
+        env = os.environ.copy()
+        env["PYTHONPATH"] = sidecar_dir
+        env["TTS_SERVER_GTTS_CONNECT_TIMEOUT"] = "0"
+        env["TTS_SERVER_GTTS_READ_TIMEOUT"] = "-1"
+        env["TTS_SERVER_FFMPEG_TIMEOUT_SECONDS"] = "0"
+
+        result = subprocess.run(
+            [sys.executable, "-c", "import app; print('import ok')"],
+            cwd=sidecar_dir,
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+        self.assertEqual(
+            0,
+            result.returncode,
+            msg=f"expected import to succeed, stderr={result.stderr!r}",
+        )
+        self.assertIn("import ok", result.stdout)
+
+    def test_resolve_log_level_normalizes_common_env_values(self) -> None:
+        self.assertEqual(app_module.logging.INFO, app_module.resolve_log_level("info"))
+        self.assertEqual(
+            app_module.logging.DEBUG, app_module.resolve_log_level("DeBuG")
+        )
+        self.assertEqual(
+            app_module.logging.WARNING, app_module.resolve_log_level("  warning  ")
+        )
+
+    def test_resolve_log_level_falls_back_to_info_for_blank_or_invalid(self) -> None:
+        self.assertEqual(app_module.logging.INFO, app_module.resolve_log_level(""))
+        self.assertEqual(
+            app_module.logging.INFO, app_module.resolve_log_level("verbose")
+        )
+
+    def test_synthesize_audio_uses_gtts_only_for_direct_gtts_voice(self) -> None:
+        with patch.object(
+            app_module, "synthesize_gtts", return_value=b"wav"
+        ) as gtts_mock:
+            with patch.object(app_module, "synthesize_edge") as edge_mock:
+                audio = app_module.synthesize_audio(TEST_TEXT, "gtts-ko", 1.0)
+
+        self.assertEqual(b"wav", audio)
+        gtts_mock.assert_called_once_with(text=TEST_TEXT)
+        edge_mock.assert_not_called()
+
+    def test_synthesize_audio_falls_back_once_from_edge_to_gtts_at_service_level(
+        self,
+    ) -> None:
+        # Service-level contract: the sidecar may retry once from Edge to gTTS.
+        with patch.object(
+            app_module,
+            "synthesize_edge",
+            side_effect=app_module.ProviderFailureError("edge down"),
+        ) as edge_mock:
+            with patch.object(
+                app_module, "synthesize_gtts", return_value=b"wav"
+            ) as gtts_mock:
+                audio = app_module.synthesize_audio(TEST_TEXT, "edge-female", 1.0)
+
+        self.assertEqual(b"wav", audio)
+        edge_mock.assert_called_once_with(
+            text=TEST_TEXT,
+            edge_voice=app_module.EDGE_VOICE_KEYS["edge-female"],
+            speed=1.0,
+        )
+        gtts_mock.assert_called_once_with(text=TEST_TEXT)
+
+    def test_synthesize_audio_does_not_fallback_on_local_configuration_error(
+        self,
+    ) -> None:
+        with patch.object(
+            app_module,
+            "synthesize_edge",
+            side_effect=app_module.LocalConfigurationError("ffmpeg missing"),
+        ):
+            with patch.object(app_module, "synthesize_gtts") as gtts_mock:
+                with self.assertRaises(app_module.LocalConfigurationError):
+                    app_module.synthesize_audio(TEST_TEXT, "edge-male", 1.0)
+
+        gtts_mock.assert_not_called()
+
+    def test_transcode_mp3_bytes_to_wav_binds_ffmpeg_timeout(self) -> None:
+        with patch.object(app_module, "ffmpeg_path", return_value="ffmpeg"):
+            with patch.object(
+                app_module.subprocess,
+                "run",
+            ) as run_mock:
+                run_mock.side_effect = app_module.subprocess.TimeoutExpired(
+                    cmd=["ffmpeg"], timeout=1.25
+                )
+                with self.assertRaises(app_module.ProviderFailureError) as exc_info:
+                    app_module.transcode_mp3_bytes_to_wav(
+                        b"fake-mp3-bytes", provider_name="edge"
+                    )
+
+        run_mock.assert_called_once()
+        self.assertEqual(
+            app_module.FFMPEG_TIMEOUT_SECONDS,
+            run_mock.call_args.kwargs.get("timeout"),
+        )
+        self.assertTrue(run_mock.call_args.kwargs.get("check"))
+        self.assertTrue(run_mock.call_args.kwargs.get("capture_output"))
+        self.assertEqual(
+            "ffmpeg",
+            run_mock.call_args.args[0][0],
+        )
+        self.assertTrue(str(run_mock.call_args.args[0][-1]).endswith(".wav"))
+        self.assertTrue(
+            any(str(arg).endswith(".mp3") for arg in run_mock.call_args.args[0])
+        )
+        self.assertEqual(
+            "ffmpeg timed out transcoding edge audio", str(exc_info.exception)
+        )
+
+    def test_transcode_mp3_bytes_to_wav_writes_input_via_open_temp_handle(self) -> None:
+        def fake_run(command: list[str], *args: object, **kwargs: object) -> object:
+            output_path = command[-1]
+            with open(output_path, "wb") as wav_file:
+                wav_file.write(b"RIFF1234WAVE")
+            return app_module.subprocess.CompletedProcess(command, 0)
+
+        with patch.object(app_module, "ffmpeg_path", return_value="ffmpeg"):
+            with patch.object(app_module.subprocess, "run", side_effect=fake_run):
+                with patch.object(
+                    Path,
+                    "write_bytes",
+                    side_effect=AssertionError("Path.write_bytes should not be used"),
+                ):
+                    wav_audio = app_module.transcode_mp3_bytes_to_wav(
+                        b"fake-mp3-bytes", provider_name="edge"
+                    )
+
+        self.assertEqual(b"RIFF1234WAVE", wav_audio)
+
+    def test_readyz_rejects_unsupported_voice_key(self) -> None:
+        response = self.client.get("/readyz", params={"voice_key": "invalid-voice"})
+
+        self.assertEqual(400, response.status_code)
+
+    def test_synthesize_returns_503_on_provider_failure(self) -> None:
+        with patch.object(
+            app_module,
+            "synthesize_audio",
+            side_effect=app_module.ProviderFailureError("provider down"),
+        ):
+            response = self.client.post(
+                "/synthesize",
+                json={"text": TEST_TEXT, "voice_key": "gtts-ko", "speed": 1.0},
+            )
+
+        self.assertEqual(503, response.status_code)
+        self.assertEqual(
+            {"error": "speech provider temporarily unavailable"}, response.json()
+        )
+
+    def test_synthesize_returns_500_on_local_misconfiguration(self) -> None:
+        with patch.object(
+            app_module,
+            "synthesize_audio",
+            side_effect=app_module.LocalConfigurationError(
+                "ffmpeg is required for WAV transcoding"
+            ),
+        ):
+            response = self.client.post(
+                "/synthesize",
+                json={"text": TEST_TEXT, "voice_key": "edge-female", "speed": 1.0},
+            )
+
+        self.assertEqual(500, response.status_code)
+        self.assertEqual(
+            {"error": "ffmpeg is required for WAV transcoding"}, response.json()
+        )
+
+    def test_synthesize_accepts_text_at_post_truncation_limit(self) -> None:
+        with patch.object(app_module, "synthesize_audio", return_value=b"RIFF....WAVE"):
+            response = self.client.post(
+                "/synthesize",
+                json={
+                    "text": "가" * MAX_SYNTH_TEXT_LENGTH,
+                    "voice_key": "gtts-ko",
+                    "speed": 1.0,
+                },
+            )
+
+        self.assertEqual(200, response.status_code)
+
+    def test_synthesize_rejects_text_over_post_truncation_limit(self) -> None:
+        with patch.object(app_module, "synthesize_audio") as synthesize_mock:
+            response = self.client.post(
+                "/synthesize",
+                json={
+                    "text": "가" * (MAX_SYNTH_TEXT_LENGTH + 1),
+                    "voice_key": "gtts-ko",
+                    "speed": 1.0,
+                },
+            )
+
+        self.assertEqual(400, response.status_code)
+        self.assertIn("at most", response.json()["error"])
+        synthesize_mock.assert_not_called()
+
+    def test_synthesize_rejects_non_finite_speed_values(self) -> None:
+        response = self.client.post(
+            "/synthesize",
+            content='{"text":"안녕하세요","voice_key":"gtts-ko","speed":NaN}',
+            headers={"Content-Type": "application/json"},
+        )
+
+        self.assertEqual(400, response.status_code)
+        self.assertIn("finite", response.json()["error"])
+
+    def test_synthesize_rejects_boolean_speed_values(self) -> None:
+        response = self.client.post(
+            "/synthesize",
+            json={"text": TEST_TEXT, "voice_key": "gtts-ko", "speed": True},
+        )
+
+        self.assertEqual(400, response.status_code)
+        self.assertEqual({"error": "speed must be a number"}, response.json())
+
+
+def assert_wav_contract(voice_key: str) -> None:
+    status, headers, body = http_request(
+        "POST",
+        "/synthesize",
+        {"text": TEST_TEXT, "voice_key": voice_key, "speed": 1.0},
+    )
+    if status != 200:
+        raise AssertionError(
+            f"{voice_key}: expected 200, got {status} with body {body!r}"
+        )
+    content_type = header_value(headers, "Content-Type")
+    if "audio/wav" not in content_type:
+        raise AssertionError(
+            f"{voice_key}: expected audio/wav content-type, got {content_type!r}"
+        )
+    if len(body) < 12 or body[:4] != b"RIFF" or body[8:12] != b"WAVE":
+        raise AssertionError(
+            f"{voice_key}: expected RIFF....WAVE header, got {body[:12]!r}"
+        )
+    print(f"[PASS] {voice_key}: 200 audio/wav with RIFF....WAVE header")
+
+
+def assert_ready(voice_key: str) -> None:
+    status, _, body = http_request("GET", f"/readyz?voice_key={voice_key}")
+    if status != 200:
+        raise AssertionError(
+            f"{voice_key}: expected 200 readiness, got {status} with body {body!r}"
+        )
+
+
+def assert_bounded_unsupported_voice_error() -> None:
+    status, headers, body = http_request(
+        "POST",
+        "/synthesize",
+        {"text": TEST_TEXT, "voice_key": UNSUPPORTED_VOICE_KEY, "speed": 1.0},
+    )
+    if status != 400:
+        raise AssertionError(
+            f"{UNSUPPORTED_VOICE_KEY}: expected 400, got {status} with body {body!r}"
+        )
+    content_type = header_value(headers, "Content-Type")
+    if "application/json" not in content_type:
+        raise AssertionError(
+            f"{UNSUPPORTED_VOICE_KEY}: expected application/json content-type, got {content_type!r}"
+        )
+    if len(body) > 512:
+        raise AssertionError(
+            f"{UNSUPPORTED_VOICE_KEY}: expected bounded error body, got {len(body)} bytes"
+        )
+    decoded_body = body.decode("utf-8", errors="replace")
+    if EXPECTED_ERROR_SNIPPET not in decoded_body:
+        raise AssertionError(
+            f"{UNSUPPORTED_VOICE_KEY}: expected error body to contain {EXPECTED_ERROR_SNIPPET!r}, got {decoded_body!r}"
+        )
+    print(f"[PASS] {UNSUPPORTED_VOICE_KEY}: 400 bounded JSON error")
+
+
+def assert_ready_after_error() -> None:
+    status, _, body = http_request("GET", "/readyz")
+    if status != 200:
+        raise AssertionError(
+            f"readyz: expected 200 after unsupported voice check, got {status} with body {body!r}"
+        )
+    payload = json.loads(body.decode("utf-8"))
+    if payload.get("status") != "ready":
+        raise AssertionError(f"readyz: expected ready status, got {payload!r}")
+    edge = payload.get("edge")
+    if not isinstance(edge, dict) or edge.get("status") != "ready":
+        raise AssertionError(
+            f"readyz: expected edge readiness details, got {payload!r}"
+        )
+    gtts = payload.get("gtts")
+    if not isinstance(gtts, dict) or gtts.get("status") != "ready":
+        raise AssertionError(
+            f"readyz: expected gtts readiness details, got {payload!r}"
+        )
+    print("[PASS] readyz: sidecar stayed healthy after unsupported voice request")
+
+
+def main() -> int:
+    print(
+        f"Running live synth-contract QA against {os.getenv('TTS_SERVER_QA_BASE_URL', DEFAULT_BASE_URL)}"
+    )
+    for voice_key in SUPPORTED_VOICE_KEYS:
+        assert_ready(voice_key)
+        assert_wav_contract(voice_key)
+    assert_bounded_unsupported_voice_error()
+    assert_ready_after_error()
+    print("All live /synthesize contract checks passed.")
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        raise SystemExit(main())
+    except Exception as exc:
+        print(f"[FAIL] {exc}", file=sys.stderr)
+        raise

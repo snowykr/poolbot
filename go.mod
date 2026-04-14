@@ -10,8 +10,11 @@ require (
 	github.com/sirupsen/logrus v1.9.3
 )
 
+replace github.com/bwmarrin/discordgo => github.com/snowykr/discordgo-fork v0.0.0-20260412202635-3db692b80e1a
+
 require (
 	github.com/BurntSushi/toml v1.5.0 // indirect
+	github.com/cloudflare/circl v1.6.3 // indirect
 	github.com/gorilla/websocket v1.5.3 // indirect
 	github.com/jackc/pgpassfile v1.0.0 // indirect
 	github.com/jackc/pgservicefile v0.0.0-20240606120523-5a60cdf6a761 // indirect
