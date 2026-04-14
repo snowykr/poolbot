@@ -68,8 +68,14 @@ type ttsIngressJob struct {
 	ConfigGeneration     int64
 }
 
+type ttsIngressDropLogContext struct {
+	SelfBotUserID           string
+	SelectedBotUserID       string
+	ConfiguredTextChannelID string
+}
+
 func (b *Bot) handleTTSIngress(s *discordgo.Session, m *discordgo.MessageCreate) {
-	job, dropReason, err := b.buildTTSIngressJob(s, m)
+	job, dropReason, dropLogContext, err := b.buildTTSIngressJob(s, m)
 	if err != nil {
 		logger.Warn("Failed to evaluate TTS ingress for message %s in guild %s: %v", ttsIngressMessageID(m), ttsIngressMessageGuildID(m), err)
 		logTTSEvent(ttsLogLevelWarn, ttsLogEventAdmission, ttsLogOutcomeFailure, string(ttsIngressDropReasonVoiceLookupFailed), ttsPlaybackLogFields(nil, map[string]string{"error": err.Error(), "guild_id": ttsIngressMessageGuildID(m), "message_id": ttsIngressMessageID(m)}))
@@ -77,7 +83,7 @@ func (b *Bot) handleTTSIngress(s *discordgo.Session, m *discordgo.MessageCreate)
 	}
 	if job == nil {
 		logger.Debug("Dropped TTS ingress for message %s in guild %s: %s", ttsIngressMessageID(m), ttsIngressMessageGuildID(m), dropReason)
-		logTTSEvent(ttsLogLevelInfo, ttsLogEventAdmission, ttsLogOutcomeDrop, string(dropReason), b.ttsIngressDropLogFields(s, m, dropReason))
+		logTTSEvent(ttsLogLevelDebug, ttsLogEventAdmission, ttsLogOutcomeDrop, string(dropReason), b.ttsIngressDropLogFields(s, m, dropReason, dropLogContext))
 		return
 	}
 	if err := b.enqueueTTSIngressJob(job); err != nil {
@@ -93,34 +99,34 @@ func (b *Bot) handleTTSIngress(s *discordgo.Session, m *discordgo.MessageCreate)
 	logTTSEvent(ttsLogLevelInfo, ttsLogEventAdmission, ttsLogOutcomeAccept, ttsLogReasonAccepted, ttsIngressLogFields(job))
 }
 
-func (b *Bot) buildTTSIngressJob(s *discordgo.Session, m *discordgo.MessageCreate) (*ttsIngressJob, ttsIngressDropReason, error) {
+func (b *Bot) buildTTSIngressJob(s *discordgo.Session, m *discordgo.MessageCreate) (*ttsIngressJob, ttsIngressDropReason, *ttsIngressDropLogContext, error) {
 	if m == nil || m.Message == nil {
-		return nil, ttsIngressDropReasonSystem, nil
+		return nil, ttsIngressDropReasonSystem, nil, nil
 	}
 
 	guildID := strings.TrimSpace(m.GuildID)
 	if guildID == "" {
-		return nil, ttsIngressDropReasonDM, nil
+		return nil, ttsIngressDropReasonDM, nil, nil
 	}
 	if strings.TrimSpace(m.WebhookID) != "" {
-		return nil, ttsIngressDropReasonWebhook, nil
+		return nil, ttsIngressDropReasonWebhook, nil, nil
 	}
 	if m.Author == nil {
-		return nil, ttsIngressDropReasonSystem, nil
+		return nil, ttsIngressDropReasonSystem, nil, nil
 	}
 	if m.Author.Bot {
-		return nil, ttsIngressDropReasonBotAuthor, nil
+		return nil, ttsIngressDropReasonBotAuthor, nil, nil
 	}
 	if !ttsIngressMessageTypeSupported(m.Type) {
-		return nil, ttsIngressDropReasonSystem, nil
+		return nil, ttsIngressDropReasonSystem, nil, nil
 	}
 	if reason := classifyTTSNonTextPayload(m.Message); reason != "" {
-		return nil, reason, nil
+		return nil, reason, nil, nil
 	}
 
 	config, err := b.getTTSChannelConfig(guildID)
 	if err != nil {
-		return nil, ttsIngressDropReasonVoiceLookupFailed, err
+		return nil, ttsIngressDropReasonVoiceLookupFailed, nil, err
 	}
 
 	selectedBotUserID := ""
@@ -131,78 +137,83 @@ func (b *Bot) buildTTSIngressJob(s *discordgo.Session, m *discordgo.MessageCreat
 		configuredTextChannelID = normalizeOptionalString(config.ChannelID)
 		configGeneration = config.ConfigGeneration
 	}
+	dropLogContext := &ttsIngressDropLogContext{
+		SelectedBotUserID:       selectedBotUserID,
+		ConfiguredTextChannelID: configuredTextChannelID,
+	}
 	if selectedBotUserID == "" {
-		return nil, ttsIngressDropReasonSelectedBotUnconfigured, nil
+		return nil, ttsIngressDropReasonSelectedBotUnconfigured, dropLogContext, nil
 	}
 
 	selfUserID := b.currentBotUserID(s)
+	dropLogContext.SelfBotUserID = selfUserID
 	if selfUserID == "" {
-		return nil, ttsIngressDropReasonBotIdentityUnavailable, nil
+		return nil, ttsIngressDropReasonBotIdentityUnavailable, dropLogContext, nil
 	}
 	if selectedBotUserID != selfUserID {
-		return nil, ttsIngressDropReasonSelectedBotExternal, nil
+		return nil, ttsIngressDropReasonSelectedBotExternal, dropLogContext, nil
 	}
 	if configuredTextChannelID == "" {
-		return nil, ttsIngressDropReasonTTSChannelUnconfigured, nil
+		return nil, ttsIngressDropReasonTTSChannelUnconfigured, nil, nil
 	}
 	if strings.TrimSpace(m.ChannelID) != configuredTextChannelID {
-		return nil, ttsIngressDropReasonTTSChannelMismatch, nil
+		return nil, ttsIngressDropReasonTTSChannelMismatch, nil, nil
 	}
 
 	textChannel, err := b.getCachedChannel(m.ChannelID)
 	if err != nil || textChannel == nil {
-		return nil, ttsIngressDropReasonChannelTypeUnavailable, nil
+		return nil, ttsIngressDropReasonChannelTypeUnavailable, nil, nil
 	}
 	if textChannel.IsThread() {
-		return nil, ttsIngressDropReasonThread, nil
+		return nil, ttsIngressDropReasonThread, nil, nil
 	}
 	if textChannel.Type != discordgo.ChannelTypeGuildText {
-		return nil, ttsIngressDropReasonUnsupportedChannelType, nil
+		return nil, ttsIngressDropReasonUnsupportedChannelType, nil, nil
 	}
 
 	session := b.resolveDiscordSession(s)
 	if session == nil || session.State == nil {
-		return nil, ttsIngressDropReasonGuildStateUnavailable, nil
+		return nil, ttsIngressDropReasonGuildStateUnavailable, nil, nil
 	}
 	guild, err := session.State.Guild(guildID)
 	if err != nil || guild == nil {
-		return nil, ttsIngressDropReasonGuildStateUnavailable, nil
+		return nil, ttsIngressDropReasonGuildStateUnavailable, nil, nil
 	}
 
 	authorID := strings.TrimSpace(m.Author.ID)
 	if authorID == "" {
-		return nil, ttsIngressDropReasonSystem, nil
+		return nil, ttsIngressDropReasonSystem, nil, nil
 	}
 	voiceState := ttsIngressFindVoiceState(guild.VoiceStates, authorID)
 	if voiceState == nil {
-		return nil, ttsIngressDropReasonAuthorNotInVoice, nil
+		return nil, ttsIngressDropReasonAuthorNotInVoice, nil, nil
 	}
 	voiceChannelID := strings.TrimSpace(voiceState.ChannelID)
 	if voiceChannelID == "" {
-		return nil, ttsIngressDropReasonVoiceStateUnavailable, nil
+		return nil, ttsIngressDropReasonVoiceStateUnavailable, nil, nil
 	}
 	voiceChannel, err := b.getCachedChannel(voiceChannelID)
 	if err != nil || voiceChannel == nil {
-		return nil, ttsIngressDropReasonVoiceChannelUnavailable, nil
+		return nil, ttsIngressDropReasonVoiceChannelUnavailable, nil, nil
 	}
 	if voiceChannel.Type == discordgo.ChannelTypeGuildStageVoice {
-		return nil, ttsIngressDropReasonStageVoice, nil
+		return nil, ttsIngressDropReasonStageVoice, nil, nil
 	}
 	if voiceChannel.Type != discordgo.ChannelTypeGuildVoice {
-		return nil, ttsIngressDropReasonVoiceChannelUnavailable, nil
+		return nil, ttsIngressDropReasonVoiceChannelUnavailable, nil, nil
 	}
 	lockedVoiceChannelID := b.currentTTSTargetVoiceChannelID(guildID)
 	if lockedVoiceChannelID != "" && lockedVoiceChannelID != voiceChannelID {
-		return nil, ttsIngressDropReasonVoiceChannelConflict, nil
+		return nil, ttsIngressDropReasonVoiceChannelConflict, nil, nil
 	}
 
 	normalizedText := b.normalizeTTSMessageContent(guildID, m.Message)
 	if normalizedText == "" {
-		return nil, ttsIngressDropReasonNormalizedEmpty, nil
+		return nil, ttsIngressDropReasonNormalizedEmpty, nil, nil
 	}
 	voiceKey, err := b.ttsIngressVoiceKeyForUser(guildID, authorID)
 	if err != nil {
-		return nil, ttsIngressDropReasonVoiceLookupFailed, err
+		return nil, ttsIngressDropReasonVoiceLookupFailed, nil, err
 	}
 
 	return &ttsIngressJob{
@@ -214,7 +225,7 @@ func (b *Bot) buildTTSIngressJob(s *discordgo.Session, m *discordgo.MessageCreat
 		TargetVoiceChannelID: voiceChannelID,
 		VoiceKey:             voiceKey,
 		ConfigGeneration:     configGeneration,
-	}, "", nil
+	}, "", nil, nil
 }
 
 func (b *Bot) normalizeTTSMessageContent(guildID string, message *discordgo.Message) string {
@@ -380,10 +391,22 @@ func (b *Bot) currentBotUserID(session *discordgo.Session) string {
 	return ""
 }
 
-func (b *Bot) ttsIngressDropLogFields(session *discordgo.Session, message *discordgo.MessageCreate, dropReason ttsIngressDropReason) map[string]string {
+func (b *Bot) ttsIngressDropLogFields(session *discordgo.Session, message *discordgo.MessageCreate, dropReason ttsIngressDropReason, dropLogContext *ttsIngressDropLogContext) map[string]string {
 	fields := ttsMessageLogFields(message)
 	switch dropReason {
 	case ttsIngressDropReasonSelectedBotExternal, ttsIngressDropReasonSelectedBotUnconfigured, ttsIngressDropReasonBotIdentityUnavailable:
+		if dropLogContext != nil {
+			if selfUserID := strings.TrimSpace(dropLogContext.SelfBotUserID); selfUserID != "" {
+				fields["self_bot_user_id"] = selfUserID
+			}
+			if selectedBotUserID := strings.TrimSpace(dropLogContext.SelectedBotUserID); selectedBotUserID != "" {
+				fields["selected_bot_user_id"] = selectedBotUserID
+			}
+			if configuredTextChannelID := strings.TrimSpace(dropLogContext.ConfiguredTextChannelID); configuredTextChannelID != "" {
+				fields["configured_tts_channel_id"] = configuredTextChannelID
+			}
+			return fields
+		}
 		if selfUserID := b.currentBotUserID(session); selfUserID != "" {
 			fields["self_bot_user_id"] = selfUserID
 		}

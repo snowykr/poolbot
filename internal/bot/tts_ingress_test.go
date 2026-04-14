@@ -435,7 +435,7 @@ func TestOnMessageCreateIgnoresStageChannelAuthor(t *testing.T) {
 		}
 	}
 
-	job, reason, err := b.buildTTSIngressJob(session, &discordgo.MessageCreate{Message: &discordgo.Message{
+	job, reason, _, err := b.buildTTSIngressJob(session, &discordgo.MessageCreate{Message: &discordgo.Message{
 		GuildID:   "guild-1",
 		ChannelID: "tts-text",
 		Content:   "안녕",
@@ -468,7 +468,7 @@ func TestOnMessageCreateIgnoresAttachmentOnlyTTSMessage(t *testing.T) {
 		}
 	}
 
-	job, reason, err := b.buildTTSIngressJob(session, &discordgo.MessageCreate{Message: &discordgo.Message{
+	job, reason, _, err := b.buildTTSIngressJob(session, &discordgo.MessageCreate{Message: &discordgo.Message{
 		GuildID:     "guild-1",
 		ChannelID:   "tts-text",
 		Content:     " ",
@@ -503,7 +503,7 @@ func TestOnMessageCreateRejectsCrossChannelTTSConflict(t *testing.T) {
 		}
 	}
 
-	job, reason, err := b.buildTTSIngressJob(session, &discordgo.MessageCreate{Message: &discordgo.Message{
+	job, reason, _, err := b.buildTTSIngressJob(session, &discordgo.MessageCreate{Message: &discordgo.Message{
 		GuildID:   "guild-1",
 		ChannelID: "tts-text",
 		Content:   "안녕",
@@ -539,7 +539,7 @@ func TestOnMessageCreateDropsWhenVoiceStateUnavailable(t *testing.T) {
 		return nil, nil
 	}
 
-	job, reason, err := b.buildTTSIngressJob(session, &discordgo.MessageCreate{Message: &discordgo.Message{
+	job, reason, _, err := b.buildTTSIngressJob(session, &discordgo.MessageCreate{Message: &discordgo.Message{
 		GuildID:   "guild-1",
 		ChannelID: "tts-text",
 		Content:   "안녕",
@@ -571,7 +571,7 @@ func TestOnMessageCreateDropsTTSWhenSelectedBotUnconfigured(t *testing.T) {
 		}
 	}
 
-	job, reason, err := b.buildTTSIngressJob(session, &discordgo.MessageCreate{Message: &discordgo.Message{
+	job, reason, _, err := b.buildTTSIngressJob(session, &discordgo.MessageCreate{Message: &discordgo.Message{
 		GuildID:   "guild-1",
 		ChannelID: "tts-text",
 		Content:   "안녕",
@@ -609,7 +609,7 @@ func TestOnMessageCreateDropsTTSWhenExternalBotSelected(t *testing.T) {
 		}
 	}
 
-	job, reason, err := b.buildTTSIngressJob(session, &discordgo.MessageCreate{Message: &discordgo.Message{
+	job, reason, _, err := b.buildTTSIngressJob(session, &discordgo.MessageCreate{Message: &discordgo.Message{
 		GuildID:   "guild-1",
 		ChannelID: "tts-text",
 		Content:   "안녕",
@@ -639,7 +639,7 @@ func TestTTSIngressDropLogFieldsIncludeSelectedBotContext(t *testing.T) {
 		GuildID:   "guild-1",
 		ChannelID: "tts-text",
 		Author:    &discordgo.User{ID: "user-1", Username: "author"},
-	}}, ttsIngressDropReasonSelectedBotExternal)
+	}}, ttsIngressDropReasonSelectedBotExternal, nil)
 
 	if fields["selected_bot_user_id"] != selectedBotUserID {
 		t.Fatalf("expected selected bot user ID in drop log fields, got %+v", fields)
@@ -649,6 +649,30 @@ func TestTTSIngressDropLogFieldsIncludeSelectedBotContext(t *testing.T) {
 	}
 	if fields["configured_tts_channel_id"] != ttsChannelID {
 		t.Fatalf("expected configured TTS channel ID in drop log fields, got %+v", fields)
+	}
+}
+
+func TestHandleTTSIngressDoesNotRefetchConfigForStructuredDropContext(t *testing.T) {
+	b, session := newTTSIngressTestBot(t)
+	ttsChannelID := "tts-text"
+	selectedBotUserID := "external-bot"
+	configLookups := 0
+
+	b.getTTSChannelConfigFn = func(guildID string) (*models.TTSChannel, error) {
+		configLookups++
+		return &models.TTSChannel{GuildID: guildID, ChannelID: &ttsChannelID, ExternalBotUserID: &selectedBotUserID, Enabled: true}, nil
+	}
+
+	b.handleTTSIngress(session, &discordgo.MessageCreate{Message: &discordgo.Message{
+		ID:        "message-1",
+		GuildID:   "guild-1",
+		ChannelID: "tts-text",
+		Content:   "안녕",
+		Author:    &discordgo.User{ID: "user-1", Username: "author"},
+	}})
+
+	if configLookups != 1 {
+		t.Fatalf("expected single TTS config lookup for structured drop context, got %d", configLookups)
 	}
 }
 

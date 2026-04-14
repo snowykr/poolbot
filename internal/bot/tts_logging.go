@@ -47,7 +47,8 @@ const (
 	ttsLogReasonPlaybackCanceled         = "playback_canceled"
 	ttsLogReasonUnknown                  = "unknown"
 
-	ttsLogLevelInfo ttsLogLevel = iota
+	ttsLogLevelDebug ttsLogLevel = iota
+	ttsLogLevelInfo
 	ttsLogLevelWarn
 )
 
@@ -58,6 +59,8 @@ func logTTSEvent(level ttsLogLevel, event, outcome, reason string, fields map[st
 	switch level {
 	case ttsLogLevelWarn:
 		logger.Warn("%s", line)
+	case ttsLogLevelDebug:
+		logger.Debug("%s", line)
 	default:
 		logger.Info("%s", line)
 	}

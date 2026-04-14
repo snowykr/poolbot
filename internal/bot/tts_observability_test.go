@@ -14,7 +14,7 @@ import (
 	"poolbot/internal/models"
 )
 
-func captureBotLogs(t *testing.T, run func()) string {
+func captureBotLogsAtLevel(t *testing.T, level string, run func()) string {
 	t.Helper()
 	tempDir := t.TempDir()
 	previousWD, err := os.Getwd()
@@ -36,7 +36,7 @@ func captureBotLogs(t *testing.T, run func()) string {
 		}
 	})
 
-	logger.Init("debug")
+	logger.Init(level)
 	run()
 	if err := logger.Close(); err != nil {
 		t.Fatalf("failed to close logger: %v", err)
@@ -51,6 +51,11 @@ func captureBotLogs(t *testing.T, run func()) string {
 		t.Fatalf("failed to read log file: %v", err)
 	}
 	return string(logBytes)
+}
+
+func captureBotLogs(t *testing.T, run func()) string {
+	t.Helper()
+	return captureBotLogsAtLevel(t, "debug", run)
 }
 
 func TestRunTTSPlaybackJobLogsPermissionDeniedDrops(t *testing.T) {
@@ -188,5 +193,54 @@ func TestTTSSessionManagerLogsStaleQueuedJobDrops(t *testing.T) {
 				t.Fatalf("expected structured stale queued job drop log with reason %q, got %q", tc.wantReason, logs)
 			}
 		})
+	}
+}
+
+func TestHandleTTSIngressLogsAdmissionDropsAtDebugLevel(t *testing.T) {
+	logs := captureBotLogs(t, func() {
+		b, session := newTTSIngressTestBot(t)
+		ttsChannelID := "tts-text"
+		selectedBotUserID := "external-bot"
+		b.getTTSChannelConfigFn = func(guildID string) (*models.TTSChannel, error) {
+			return &models.TTSChannel{GuildID: guildID, ChannelID: &ttsChannelID, ExternalBotUserID: &selectedBotUserID, Enabled: true}, nil
+		}
+
+		b.handleTTSIngress(session, &discordgo.MessageCreate{Message: &discordgo.Message{
+			ID:        "message-1",
+			GuildID:   "guild-1",
+			ChannelID: "tts-text",
+			Content:   "안녕",
+			Author:    &discordgo.User{ID: "user-1", Username: "author"},
+		}})
+	})
+
+	if !strings.Contains(logs, `DEBU`) || !strings.Contains(logs, `event="tts_admission"`) || !strings.Contains(logs, `reason="selected_bot_external"`) {
+		t.Fatalf("expected debug-level structured admission drop log, got %q", logs)
+	}
+	if !strings.Contains(logs, `selected_bot_user_id="external-bot"`) || !strings.Contains(logs, `configured_tts_channel_id="tts-text"`) {
+		t.Fatalf("expected structured admission drop log context, got %q", logs)
+	}
+}
+
+func TestHandleTTSIngressSuppressesStructuredAdmissionDropsAtInfoLevel(t *testing.T) {
+	logs := captureBotLogsAtLevel(t, "info", func() {
+		b, session := newTTSIngressTestBot(t)
+		ttsChannelID := "tts-text"
+		selectedBotUserID := "external-bot"
+		b.getTTSChannelConfigFn = func(guildID string) (*models.TTSChannel, error) {
+			return &models.TTSChannel{GuildID: guildID, ChannelID: &ttsChannelID, ExternalBotUserID: &selectedBotUserID, Enabled: true}, nil
+		}
+
+		b.handleTTSIngress(session, &discordgo.MessageCreate{Message: &discordgo.Message{
+			ID:        "message-1",
+			GuildID:   "guild-1",
+			ChannelID: "tts-text",
+			Content:   "안녕",
+			Author:    &discordgo.User{ID: "user-1", Username: "author"},
+		}})
+	})
+
+	if strings.Contains(logs, `event="tts_admission"`) || strings.Contains(logs, `reason="selected_bot_external"`) {
+		t.Fatalf("expected info-level logging to suppress structured admission drop logs, got %q", logs)
 	}
 }
