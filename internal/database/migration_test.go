@@ -1033,8 +1033,13 @@ func TestMigrateReplacesLegacyTTSUserVoiceWithVoiceKey(t *testing.T) {
 
 	if _, err := legacyDB.Exec(`
 		INSERT INTO tts_user_voices (user_id, guild_id, voice)
-		VALUES ($1, $2, $3), ($4, $5, $6)
-	`, "user-1", "guild-1", "male1", "user-2", "guild-1", "female2"); err != nil {
+		VALUES ($1, $2, $3), ($4, $5, $6), ($7, $8, $9), ($10, $11, $12)
+	`,
+		"user-1", "guild-1", "male1",
+		"user-2", "guild-1", "female2",
+		"user-3", "guild-1", "male2",
+		"user-4", "guild-1", "female1",
+	); err != nil {
 		t.Fatalf("failed to seed pre-015 tts_user_voices rows: %v", err)
 	}
 
@@ -1082,17 +1087,23 @@ func TestMigrateReplacesLegacyTTSUserVoiceWithVoiceKey(t *testing.T) {
 		t.Fatalf("failed while reading migrated tts_user_voices rows: %v", err)
 	}
 
-	if voiceKeys["user-1"] != "edge-female" {
-		t.Fatalf("expected user-1 legacy default voice_key to migrate to %q, got %q", "edge-female", voiceKeys["user-1"])
+	if voiceKeys["user-1"] != "edge-male" {
+		t.Fatalf("expected user-1 legacy male voice_key to migrate to %q, got %q", "edge-male", voiceKeys["user-1"])
 	}
 	if voiceKeys["user-2"] != "edge-female" {
-		t.Fatalf("expected user-2 legacy default voice_key to migrate to %q, got %q", "edge-female", voiceKeys["user-2"])
+		t.Fatalf("expected user-2 legacy female voice_key to migrate to %q, got %q", "edge-female", voiceKeys["user-2"])
+	}
+	if voiceKeys["user-3"] != "edge-male" {
+		t.Fatalf("expected user-3 legacy male voice_key to migrate to %q, got %q", "edge-male", voiceKeys["user-3"])
+	}
+	if voiceKeys["user-4"] != "edge-female" {
+		t.Fatalf("expected user-4 legacy female voice_key to migrate to %q, got %q", "edge-female", voiceKeys["user-4"])
 	}
 
 	if _, err := db.DB().Exec(`
 		INSERT INTO tts_user_voices (user_id, guild_id)
 		VALUES ($1, $2)
-	`, "user-3", "guild-1"); err != nil {
+	`, "user-5", "guild-1"); err != nil {
 		t.Fatalf("expected voice_key default insert to succeed after migration 015: %v", err)
 	}
 
@@ -1101,7 +1112,7 @@ func TestMigrateReplacesLegacyTTSUserVoiceWithVoiceKey(t *testing.T) {
 		SELECT voice_key
 		FROM tts_user_voices
 		WHERE user_id = $1 AND guild_id = $2
-	`, "user-3", "guild-1").Scan(&defaultVoiceKey); err != nil {
+	`, "user-5", "guild-1").Scan(&defaultVoiceKey); err != nil {
 		t.Fatalf("failed to read default voice_key row: %v", err)
 	}
 	if defaultVoiceKey != "edge-female" {
@@ -1111,14 +1122,14 @@ func TestMigrateReplacesLegacyTTSUserVoiceWithVoiceKey(t *testing.T) {
 	if _, err := db.DB().Exec(`
 		INSERT INTO tts_user_voices (user_id, guild_id, voice_key)
 		VALUES ($1, $2, $3)
-	`, "user-4", "guild-1", "kr-custom"); err != nil {
+	`, "user-6", "guild-1", "kr-custom"); err != nil {
 		t.Fatalf("expected arbitrary voice_key insert to succeed after fixed-choice voice removal: %v", err)
 	}
 
 	if _, err := db.DB().Exec(`
 		INSERT INTO tts_user_voices (user_id, guild_id, voice_key)
 		VALUES ($1, $2, $3)
-	`, "user-4", "guild-1", "kr-other"); err == nil {
+	`, "user-6", "guild-1", "kr-other"); err == nil {
 		t.Fatal("expected unique (user_id, guild_id) constraint to remain in place after migration 015")
 	}
 
