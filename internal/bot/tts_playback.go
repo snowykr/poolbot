@@ -85,6 +85,7 @@ func (b *Bot) runTTSPlaybackJob(ctx context.Context, control *ttsSessionPlayback
 	conn := control.VoiceConnection()
 	if conn == nil {
 		if err := b.ensureTTSPlaybackPermissions(nil, job.GuildID, job.TargetVoiceChannelID); err != nil {
+			logTTSEvent(ttsLogLevelWarn, ttsLogEventPlayback, ttsLogOutcomeDrop, ttsPlaybackFailureReason(err), ttsPlaybackLogFields(job, map[string]string{"error": err.Error()}))
 			return err
 		}
 		adapter := b.ttsVoiceAdapter(nil)

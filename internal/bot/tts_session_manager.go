@@ -104,7 +104,7 @@ func (m *ttsSessionManager) Enqueue(job *ttsIngressJob) error {
 	if strings.TrimSpace(job.GuildID) == "" {
 		return fmt.Errorf("TTS ingress job guild ID is required")
 	}
-	if !m.jobMatchesLiveSelfMode(job) {
+	if err := m.jobMatchesLiveSelfMode(job); err != nil {
 		return errTTSJobStale
 	}
 
@@ -253,10 +253,11 @@ func (m *ttsSessionManager) runGuildWorker(guildID string, session *guildTTSSess
 		if !ok {
 			return
 		}
-		if !m.reserveJob(guildID, session, job) {
-			if session.ctx.Err() != nil {
+		if err := m.reserveJob(guildID, session, job); err != nil {
+			if stdErrors.Is(err, context.Canceled) || session.ctx.Err() != nil {
 				return
 			}
+			logTTSEvent(ttsLogLevelWarn, ttsLogEventPlayback, ttsLogOutcomeDrop, ttsPlaybackFailureReason(err), ttsPlaybackLogFields(job, map[string]string{"error": err.Error()}))
 			m.setSessionIdleIfDrained(guildID, session)
 			continue
 		}
@@ -319,9 +320,9 @@ func (m *ttsSessionManager) waitForNextJob(guildID string, session *guildTTSSess
 	}
 }
 
-func (m *ttsSessionManager) reserveJob(guildID string, session *guildTTSSession, job *ttsIngressJob) bool {
-	if !m.jobMatchesLiveSelfMode(job) {
-		return false
+func (m *ttsSessionManager) reserveJob(guildID string, session *guildTTSSession, job *ttsIngressJob) error {
+	if err := m.jobMatchesLiveSelfMode(job); err != nil {
+		return err
 	}
 
 	m.mux.Lock()
@@ -329,7 +330,7 @@ func (m *ttsSessionManager) reserveJob(guildID string, session *guildTTSSession,
 
 	liveSession := m.sessions[guildID]
 	if liveSession != session || session.clearing {
-		return false
+		return context.Canceled
 	}
 
 	session.currentJob = cloneTTSIngressJob(job)
@@ -337,7 +338,7 @@ func (m *ttsSessionManager) reserveJob(guildID string, session *guildTTSSession,
 	session.targetVoiceChannelID = strings.TrimSpace(job.TargetVoiceChannelID)
 	session.configGeneration = job.ConfigGeneration
 
-	return true
+	return nil
 }
 
 func (m *ttsSessionManager) finishJob(guildID string, session *guildTTSSession, job *ttsIngressJob) {
@@ -454,25 +455,28 @@ func (m *ttsSessionManager) setSessionIdleIfDrained(guildID string, session *gui
 	session.configGeneration = 0
 }
 
-func (m *ttsSessionManager) jobMatchesLiveSelfMode(job *ttsIngressJob) bool {
+func (m *ttsSessionManager) jobMatchesLiveSelfMode(job *ttsIngressJob) error {
 	if m == nil || m.bot == nil || job == nil {
-		return false
+		return errTTSPlaybackSelectedBotUnavailable
 	}
 
 	config, err := m.bot.getTTSChannelConfig(strings.TrimSpace(job.GuildID))
 	if err != nil || config == nil || !config.Enabled {
-		return false
+		return errTTSPlaybackSelectedBotUnavailable
 	}
 	selfUserID := m.bot.currentBotUserID(nil)
 	if selfUserID == "" {
-		return false
+		return errTTSPlaybackSelectedBotUnavailable
 	}
 	selectedBotUserID := normalizeOptionalString(config.ExternalBotUserID)
 	if selectedBotUserID == "" || selectedBotUserID != selfUserID {
-		return false
+		return errTTSPlaybackSelectedBotUnavailable
+	}
+	if config.ConfigGeneration != job.ConfigGeneration {
+		return errTTSPlaybackConfigGeneration
 	}
 
-	return config.ConfigGeneration == job.ConfigGeneration
+	return nil
 }
 
 func (c *ttsSessionPlaybackControl) Job() *ttsIngressJob {
