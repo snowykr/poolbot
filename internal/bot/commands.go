@@ -1489,8 +1489,8 @@ func (b *Bot) handleTTSVoice(s *discordgo.Session, i *discordgo.InteractionCreat
 	description := fmt.Sprintf("**선택한 목소리**: %s (`%s`)\n\n설정이 저장되었습니다.", ttsVoiceDisplayName(voiceKey), voiceKey)
 	if configSnapshotKnown {
 		selectedBotUserID := normalizeOptionalString(config.ExternalBotUserID)
-		if selectedBotUserID != "" && selectedBotUserID != currentBotUserID {
-			description = ttsVoiceSaveExternalMessage
+		if currentBotUserID != "" && selectedBotUserID != "" && selectedBotUserID != currentBotUserID {
+			description += "\n\n" + ttsVoiceSaveExternalMessage
 		}
 	}
 	b.followUpWithEmbed(s, i, "🎤 TTS 목소리 설정 완료", description, 0x57F287)

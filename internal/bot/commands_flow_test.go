@@ -2386,7 +2386,7 @@ func TestHandlePoolBotCommandRoutesTTSVoicePersistsCanonicalChoices(t *testing.T
 	}
 }
 
-func TestHandlePoolBotCommandRoutesTTSVoiceReturnsExactExternalBotSaveCopy(t *testing.T) {
+func TestHandlePoolBotCommandRoutesTTSVoiceAppendsExternalBotSaveCopy(t *testing.T) {
 	b := newTestBot()
 	b.session = newSessionWithUser("poolbot")
 	i := newInteraction("풀봇", []*discordgo.ApplicationCommandInteractionDataOption{
@@ -2437,11 +2437,65 @@ func TestHandlePoolBotCommandRoutesTTSVoiceReturnsExactExternalBotSaveCopy(t *te
 	if followupTitle != "🎤 TTS 목소리 설정 완료" {
 		t.Fatalf("expected voice followup title, got %q", followupTitle)
 	}
-	if followupDescription != ttsVoiceSaveExternalMessage {
-		t.Fatalf("expected exact external-bot save copy %q, got %q", ttsVoiceSaveExternalMessage, followupDescription)
+	wantDescription := fmt.Sprintf("**선택한 목소리**: %s (`%s`)\n\n설정이 저장되었습니다.\n\n%s", ttsVoiceDisplayName(tts.VoiceKeyEdgeMale), tts.VoiceKeyEdgeMale, ttsVoiceSaveExternalMessage)
+	if followupDescription != wantDescription {
+		t.Fatalf("expected appended external-bot save copy %q, got %q", wantDescription, followupDescription)
 	}
 	if reconcileCalls != 0 {
 		t.Fatalf("expected voice save not to trigger TTS access reconcile, got %d calls", reconcileCalls)
+	}
+}
+
+func TestHandlePoolBotCommandRoutesTTSVoiceDoesNotAssumeExternalModeWhenSelfIDUnknown(t *testing.T) {
+	b := newTestBot()
+	b.session = &discordgo.Session{State: discordgo.NewState()}
+	i := newInteraction("풀봇", []*discordgo.ApplicationCommandInteractionDataOption{
+		newSubcommandGroupOption("tts", newSubcommandOption("목소리", newStringOption("선택", tts.VoiceKeyEdgeMale))),
+	})
+
+	deferredCalls := 0
+	upsertCalls := 0
+	var followupTitle, followupDescription string
+	b.interactionRespondFn = func(_ *discordgo.Session, _ *discordgo.InteractionCreate, response *discordgo.InteractionResponse) error {
+		deferredCalls++
+		if response.Type != discordgo.InteractionResponseDeferredChannelMessageWithSource {
+			t.Fatalf("expected deferred response, got %v", response.Type)
+		}
+		return nil
+	}
+	b.followUpWithEmbedFn = func(_ *discordgo.Session, _ *discordgo.InteractionCreate, title, description string, _ int) {
+		followupTitle = title
+		followupDescription = description
+	}
+	b.upsertTTSUserVoiceFn = func(guildID, userID, voiceKey string) error {
+		upsertCalls++
+		if guildID != "guild-1" || userID != "user-1" || voiceKey != tts.VoiceKeyEdgeMale {
+			t.Fatalf("unexpected voice upsert args: %s/%s/%s", guildID, userID, voiceKey)
+		}
+		return nil
+	}
+	externalBotUserID := "external-bot"
+	b.getTTSChannelConfigFn = func(guildID string) (*models.TTSChannel, error) {
+		if guildID != "guild-1" {
+			t.Fatalf("unexpected guild ID for config reload: %s", guildID)
+		}
+		return &models.TTSChannel{GuildID: guildID, ExternalBotUserID: &externalBotUserID, Enabled: true}, nil
+	}
+
+	b.handlePoolBotCommand(b.session, i)
+
+	if deferredCalls != 1 {
+		t.Fatalf("expected 1 deferred response, got %d", deferredCalls)
+	}
+	if upsertCalls != 1 {
+		t.Fatalf("expected one voice upsert call, got %d", upsertCalls)
+	}
+	if followupTitle != "🎤 TTS 목소리 설정 완료" {
+		t.Fatalf("expected voice followup title, got %q", followupTitle)
+	}
+	wantDescription := fmt.Sprintf("**선택한 목소리**: %s (`%s`)\n\n설정이 저장되었습니다.", ttsVoiceDisplayName(tts.VoiceKeyEdgeMale), tts.VoiceKeyEdgeMale)
+	if followupDescription != wantDescription {
+		t.Fatalf("expected normal save description when self identity is unknown %q, got %q", wantDescription, followupDescription)
 	}
 }
 
