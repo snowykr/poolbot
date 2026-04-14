@@ -7,6 +7,7 @@ import unittest
 import urllib.error
 import urllib.request
 from importlib import import_module
+from pathlib import Path
 from unittest.mock import patch
 
 
@@ -150,6 +151,26 @@ class AppUnitTest(unittest.TestCase):
         self.assertEqual(
             "ffmpeg timed out transcoding edge audio", str(exc_info.exception)
         )
+
+    def test_transcode_mp3_bytes_to_wav_writes_input_via_open_temp_handle(self) -> None:
+        def fake_run(command: list[str], *args: object, **kwargs: object) -> object:
+            output_path = command[-1]
+            with open(output_path, "wb") as wav_file:
+                wav_file.write(b"RIFF1234WAVE")
+            return app_module.subprocess.CompletedProcess(command, 0)
+
+        with patch.object(app_module, "ffmpeg_path", return_value="ffmpeg"):
+            with patch.object(app_module.subprocess, "run", side_effect=fake_run):
+                with patch.object(
+                    Path,
+                    "write_bytes",
+                    side_effect=AssertionError("Path.write_bytes should not be used"),
+                ):
+                    wav_audio = app_module.transcode_mp3_bytes_to_wav(
+                        b"fake-mp3-bytes", provider_name="edge"
+                    )
+
+        self.assertEqual(b"RIFF1234WAVE", wav_audio)
 
     def test_readyz_rejects_unsupported_voice_key(self) -> None:
         response = self.client.get("/readyz", params={"voice_key": "invalid-voice"})

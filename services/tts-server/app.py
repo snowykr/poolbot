@@ -10,7 +10,7 @@ import shutil
 import subprocess
 import tempfile
 from pathlib import Path
-from typing import Final
+from typing import TYPE_CHECKING, Final
 
 try:
     readiness_module = import_module("services.tts_server.readiness")
@@ -25,9 +25,10 @@ FastAPI = import_module("fastapi").FastAPI
 JSONResponse = import_module("fastapi.responses").JSONResponse
 Response = import_module("fastapi.responses").Response
 
-
-class FastAPIRequest(import_module("fastapi").Request):
-    pass
+if TYPE_CHECKING:
+    from fastapi import Request as FastAPIRequest
+else:
+    FastAPIRequest = import_module("fastapi").Request
 
 
 EDGE_VOICE_KEYS: Final[dict[str, str]] = {
@@ -108,7 +109,8 @@ def transcode_mp3_bytes_to_wav(mp3_audio: bytes, provider_name: str) -> bytes:
 
     with tempfile.NamedTemporaryFile(suffix=".mp3", delete=False) as mp3_handle:
         mp3_path = Path(mp3_handle.name)
-        mp3_path.write_bytes(mp3_audio)
+        mp3_handle.write(mp3_audio)
+        mp3_handle.flush()
     with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as wav_handle:
         wav_path = Path(wav_handle.name)
 
