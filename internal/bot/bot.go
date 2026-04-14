@@ -1021,13 +1021,26 @@ func (b *Bot) disconnectTTSSessionIfBotLeftAlone(session *discordgo.Session, gui
 		return
 	}
 
-	_, targetVoiceChannelID, _, _, ok := manager.sessionSnapshot(guildID)
+	state, targetVoiceChannelID, _, _, ok := manager.sessionSnapshot(guildID)
 	if !ok || targetVoiceChannelID == "" {
 		return
 	}
 
 	previousChannelID, currentChannelID := voiceStateTransitionChannelIDs(voiceState)
 	if previousChannelID != targetVoiceChannelID && currentChannelID != targetVoiceChannelID {
+		return
+	}
+	selfUserID := b.currentBotUserID(session)
+	updatedUserID := strings.TrimSpace(voiceState.UserID)
+	if selfUserID != "" && updatedUserID == selfUserID && previousChannelID == targetVoiceChannelID && currentChannelID != targetVoiceChannelID {
+		logTTSEvent(ttsLogLevelInfo, ttsLogEventSession, ttsLogOutcomeSuccess, ttsLogReasonBotAloneDisconnect, map[string]string{
+			"guild_id":                guildID,
+			"target_voice_channel_id": targetVoiceChannelID,
+		})
+		manager.CancelGuild(guildID)
+		return
+	}
+	if state != ttsSessionStateConnected && state != ttsSessionStatePlaying {
 		return
 	}
 	if !b.ttsVoiceChannelHasOnlyBot(session, guildID, targetVoiceChannelID) {
@@ -1123,7 +1136,7 @@ func (b *Bot) ttsVoiceChannelHasOnlyBot(session *discordgo.Session, guildID, cha
 		}
 	}
 	if !botPresent {
-		return true
+		return false
 	}
 
 	for _, voiceState := range guild.VoiceStates {

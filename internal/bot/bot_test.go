@@ -3506,6 +3506,111 @@ func TestOnVoiceStateUpdateCancelsTTSSessionWhenBotLeavesTargetChannel(t *testin
 	}
 }
 
+func TestOnVoiceStateUpdateKeepsReservedTTSSessionWhenBotNotYetPresent(t *testing.T) {
+	b := newTestBot()
+	b.config = &config.Config{TTSPlaybackIdleTimeout: time.Hour, TTSQueueCapacityPerGuild: 2}
+	b.session = &discordgo.Session{State: discordgo.NewState()}
+	b.session.State.User = &discordgo.User{ID: "poolbot", Username: "PoolBot", Bot: true}
+
+	selectedBotUserID := "poolbot"
+	channelID := "tts-text"
+	b.getTTSChannelConfigFn = func(guildID string) (*models.TTSChannel, error) {
+		return &models.TTSChannel{GuildID: guildID, ChannelID: &channelID, ExternalBotUserID: &selectedBotUserID, ConfigGeneration: 1, Enabled: true}, nil
+	}
+	b.scheduleGuildTTSAccessReconcileFn = func(string) {}
+
+	if err := b.session.State.GuildAdd(&discordgo.Guild{ID: "guild-1", VoiceStates: []*discordgo.VoiceState{
+		{GuildID: "guild-1", UserID: "author-1", ChannelID: "voice-1", Member: &discordgo.Member{User: &discordgo.User{ID: "author-1", Bot: false}}},
+		{GuildID: "guild-1", UserID: "listener-1", ChannelID: "voice-1", Member: &discordgo.Member{User: &discordgo.User{ID: "listener-1", Bot: false}}},
+	}}); err != nil {
+		t.Fatalf("failed to seed guild state: %v", err)
+	}
+
+	playbackBlocked := make(chan struct{})
+	b.runTTSPlaybackJobFn = func(ctx context.Context, control *ttsSessionPlaybackControl, job *ttsIngressJob) error {
+		<-playbackBlocked
+		return context.Canceled
+	}
+
+	manager := b.getTTSSessionManager()
+	if err := manager.Enqueue(&ttsIngressJob{GuildID: "guild-1", MessageID: "job-reserved", AuthorID: "author-1", TargetVoiceChannelID: "voice-1", VoiceKey: "kr-default", ConfigGeneration: 1, NormalizedText: "첫번째"}); err != nil {
+		t.Fatalf("enqueue returned error: %v", err)
+	}
+	awaitPlaybackState(t, manager, "guild-1", ttsSessionStateReserved)
+
+	guild, err := b.session.State.Guild("guild-1")
+	if err != nil {
+		t.Fatalf("failed to fetch seeded guild state: %v", err)
+	}
+	guild.VoiceStates = []*discordgo.VoiceState{{GuildID: "guild-1", UserID: "author-1", ChannelID: "voice-1", Member: &discordgo.Member{User: &discordgo.User{ID: "author-1", Bot: false}}}}
+
+	b.onVoiceStateUpdate(nil, &discordgo.VoiceStateUpdate{
+		VoiceState:   &discordgo.VoiceState{GuildID: "guild-1", UserID: "listener-1", ChannelID: ""},
+		BeforeUpdate: &discordgo.VoiceState{GuildID: "guild-1", UserID: "listener-1", ChannelID: "voice-1", Member: &discordgo.Member{User: &discordgo.User{ID: "listener-1", Bot: false}}},
+	})
+
+	time.Sleep(50 * time.Millisecond)
+	if _, _, _, _, ok := manager.sessionSnapshot("guild-1"); !ok {
+		t.Fatal("expected reserved TTS session to remain while bot is not yet present in voice")
+	}
+
+	close(playbackBlocked)
+	awaitTTSSessionClear(t, manager, "guild-1")
+}
+
+func TestOnVoiceStateUpdateKeepsConnectingTTSSessionWhenBotNotYetPresent(t *testing.T) {
+	b := newTestBot()
+	b.config = &config.Config{TTSPlaybackIdleTimeout: time.Hour, TTSQueueCapacityPerGuild: 2}
+	b.session = &discordgo.Session{State: discordgo.NewState()}
+	b.session.State.User = &discordgo.User{ID: "poolbot", Username: "PoolBot", Bot: true}
+
+	selectedBotUserID := "poolbot"
+	channelID := "tts-text"
+	b.getTTSChannelConfigFn = func(guildID string) (*models.TTSChannel, error) {
+		return &models.TTSChannel{GuildID: guildID, ChannelID: &channelID, ExternalBotUserID: &selectedBotUserID, ConfigGeneration: 1, Enabled: true}, nil
+	}
+	b.scheduleGuildTTSAccessReconcileFn = func(string) {}
+
+	if err := b.session.State.GuildAdd(&discordgo.Guild{ID: "guild-1", VoiceStates: []*discordgo.VoiceState{
+		{GuildID: "guild-1", UserID: "author-1", ChannelID: "voice-1", Member: &discordgo.Member{User: &discordgo.User{ID: "author-1", Bot: false}}},
+		{GuildID: "guild-1", UserID: "listener-1", ChannelID: "voice-1", Member: &discordgo.Member{User: &discordgo.User{ID: "listener-1", Bot: false}}},
+	}}); err != nil {
+		t.Fatalf("failed to seed guild state: %v", err)
+	}
+
+	playbackBlocked := make(chan struct{})
+	b.runTTSPlaybackJobFn = func(ctx context.Context, control *ttsSessionPlaybackControl, job *ttsIngressJob) error {
+		control.SetConnecting()
+		<-playbackBlocked
+		return context.Canceled
+	}
+
+	manager := b.getTTSSessionManager()
+	if err := manager.Enqueue(&ttsIngressJob{GuildID: "guild-1", MessageID: "job-connecting", AuthorID: "author-1", TargetVoiceChannelID: "voice-1", VoiceKey: "kr-default", ConfigGeneration: 1, NormalizedText: "첫번째"}); err != nil {
+		t.Fatalf("enqueue returned error: %v", err)
+	}
+	awaitPlaybackState(t, manager, "guild-1", ttsSessionStateConnecting)
+
+	guild, err := b.session.State.Guild("guild-1")
+	if err != nil {
+		t.Fatalf("failed to fetch seeded guild state: %v", err)
+	}
+	guild.VoiceStates = []*discordgo.VoiceState{{GuildID: "guild-1", UserID: "author-1", ChannelID: "voice-1", Member: &discordgo.Member{User: &discordgo.User{ID: "author-1", Bot: false}}}}
+
+	b.onVoiceStateUpdate(nil, &discordgo.VoiceStateUpdate{
+		VoiceState:   &discordgo.VoiceState{GuildID: "guild-1", UserID: "listener-1", ChannelID: ""},
+		BeforeUpdate: &discordgo.VoiceState{GuildID: "guild-1", UserID: "listener-1", ChannelID: "voice-1", Member: &discordgo.Member{User: &discordgo.User{ID: "listener-1", Bot: false}}},
+	})
+
+	time.Sleep(50 * time.Millisecond)
+	if _, _, _, _, ok := manager.sessionSnapshot("guild-1"); !ok {
+		t.Fatal("expected connecting TTS session to remain while bot is not yet present in voice")
+	}
+
+	close(playbackBlocked)
+	awaitTTSSessionClear(t, manager, "guild-1")
+}
+
 func TestLoadPersistentTTSAccessDataIgnoresPartialConfigWriteDuringReload(t *testing.T) {
 	b := newTestBot()
 	loadStarted := make(chan struct{})
