@@ -1,4 +1,4 @@
-.PHONY: build run clean test race lint docker-build docker-up docker-qa docker-down migrate help
+.PHONY: build run clean test race lint docker-build docker-up docker-qa docker-live-qa docker-down migrate help
 
 # 변수
 BINARY_NAME=poolbot
@@ -56,11 +56,11 @@ docker-up:
 	@echo "Starting Docker containers..."
 	@$(DOCKER_COMPOSE) up -d poolbot_postgresql poolbot_tts
 	@echo "Waiting for TTS server liveness..."
-	@for attempt in $$(seq 1 90); do \
+	@for attempt in $$(seq 1 120); do \
 		if $(DOCKER_COMPOSE) exec -T poolbot_tts python -c "import sys, urllib.request; sys.exit(0) if urllib.request.urlopen('http://localhost:8080/healthz', timeout=5).status == 200 else sys.exit(1)" >/dev/null 2>&1; then \
 			break; \
 		fi; \
-		if [ $$attempt -eq 90 ]; then \
+		if [ $$attempt -eq 120 ]; then \
 			echo "TTS server did not become live in time"; \
 			exit 1; \
 		fi; \
@@ -71,13 +71,17 @@ docker-up:
 
 # Docker 검증 (Runtime QA)
 docker-qa:
-	@echo "Running runtime synth-contract verification..."
+	@echo "Running runtime QA (CI-equivalent checks)..."
 	@$(DOCKER_COMPOSE) exec -T poolbot_tts python /app/test_readyz_unit.py
 	@$(DOCKER_COMPOSE) exec -T poolbot_tts python -m unittest discover -s /app -p 'test_app.py'
-	@$(DOCKER_COMPOSE) exec -T poolbot_tts python /app/test_app.py
 	@echo "Verifying libopus..."
 	@$(DOCKER_COMPOSE) run --rm poolbot ffmpeg -hide_banner -encoders | grep libopus
 	@echo "Runtime QA complete"
+
+docker-live-qa:
+	@echo "Running manual live synth smoke check..."
+	@$(DOCKER_COMPOSE) exec -T poolbot_tts python /app/test_app.py
+	@echo "Manual live synth smoke check complete"
 
 # Docker 중지
 docker-down:
@@ -112,7 +116,8 @@ help:
 	@echo "  make lint         - Run golangci-lint"
 	@echo "  make docker-build - Build Docker image"
 	@echo "  make docker-up    - Start Docker containers"
-	@echo "  make docker-qa    - Run runtime synth-contract verification"
+	@echo "  make docker-qa    - Run CI-equivalent Docker runtime QA"
+	@echo "  make docker-live-qa - Run manual live synth smoke check"
 	@echo "  make docker-down  - Stop Docker containers"
 	@echo "  make docker-logs  - View Docker logs"
 	@echo "  make deps         - Download dependencies"
