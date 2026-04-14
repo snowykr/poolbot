@@ -259,6 +259,46 @@ func TestRunTTSPlaybackJobSkipsOggOpusHeaderPacketsBeforeSending(t *testing.T) {
 	}
 }
 
+func TestRunTTSPlaybackJobRejectsHeaderOnlyOggOpusPackets(t *testing.T) {
+	b, synth, adapter, conn, currentConfig := newPlaybackTestBot(t)
+	b.encodeTTSAudioFn = func(ctx context.Context, wav []byte) ([]byte, error) {
+		return []byte("ignored"), nil
+	}
+	b.parseTTSOpusPacketsFn = func(ogg []byte) ([][]byte, error) {
+		return [][]byte{
+			[]byte("OpusHead"),
+			[]byte("OpusTags"),
+		}, nil
+	}
+
+	manager := b.getTTSSessionManager()
+	t.Cleanup(manager.Shutdown)
+
+	if err := manager.Enqueue(&ttsIngressJob{GuildID: "guild-1", MessageID: "job-header-only", AuthorID: "author-1", TargetVoiceChannelID: "voice-1", VoiceKey: "kr-default", ConfigGeneration: currentConfig.ConfigGeneration, NormalizedText: "안녕하세요"}); err != nil {
+		t.Fatalf("enqueue returned error: %v", err)
+	}
+	awaitPlaybackSessionClear(t, manager, "guild-1")
+
+	waitReadyCalls, _, synthCalls, _ := synth.snapshot()
+	if waitReadyCalls != 1 || synthCalls != 1 {
+		t.Fatalf("expected one ready check and one synth call, got %d/%d", waitReadyCalls, synthCalls)
+	}
+	assertLastSynthVoiceKey(t, synth, tts.DefaultCanonicalVoiceKey)
+	if adapter.joinCallCount() != 1 {
+		t.Fatalf("expected one voice join, got %d", adapter.joinCallCount())
+	}
+	frames, speakingStates, disconnectCalls := conn.snapshot()
+	if len(frames) != 0 {
+		t.Fatalf("expected no opus frames for header-only ogg packets, got %d", len(frames))
+	}
+	if disconnectCalls != 1 {
+		t.Fatalf("expected header-only playback failure to disconnect, got %d disconnects", disconnectCalls)
+	}
+	if len(speakingStates) > 2 {
+		t.Fatalf("expected no repeated speaking toggles on header-only failure, got %v", speakingStates)
+	}
+}
+
 func TestRunTTSPlaybackJobDropsWhenSelectedBotIsExternalBeforeConnect(t *testing.T) {
 	b, synth, adapter, _, currentConfig := newPlaybackTestBot(t)
 	external := "external-bot"

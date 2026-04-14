@@ -129,7 +129,14 @@ func (b *Bot) runTTSPlaybackJob(ctx context.Context, control *ttsSessionPlayback
 		logTTSEvent(ttsLogLevelWarn, ttsLogEventPlayback, ttsLogOutcomeFailure, ttsPlaybackFailureReason(err), ttsPlaybackLogFields(job, map[string]string{"error": err.Error()}))
 		return err
 	}
-	if len(packets) == 0 {
+	audioPackets := make([][]byte, 0, len(packets))
+	for _, packet := range packets {
+		if isOggOpusHeaderPacket(packet) {
+			continue
+		}
+		audioPackets = append(audioPackets, packet)
+	}
+	if len(audioPackets) == 0 {
 		logTTSEvent(ttsLogLevelWarn, ttsLogEventPlayback, ttsLogOutcomeFailure, ttsLogReasonNoPackets, ttsPlaybackLogFields(job, nil))
 		return errTTSPlaybackNoPackets
 	}
@@ -157,10 +164,7 @@ func (b *Bot) runTTSPlaybackJob(ctx context.Context, control *ttsSessionPlayback
 	}()
 
 	sentPackets := 0
-	for index, packet := range packets {
-		if isOggOpusHeaderPacket(packet) {
-			continue
-		}
+	for index, packet := range audioPackets {
 		if sentPackets > 0 {
 			if err := ttsPlaybackFrameWait(ctx, ttsPlaybackFrameDuration); err != nil {
 				if logTTSPlaybackCancellationIfNeeded(ctx, job, err) {
