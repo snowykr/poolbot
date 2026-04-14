@@ -47,6 +47,9 @@ Thumbs.db
 # Temporary files
 *.tmp
 *.bak
+backup.sql
+*_backup.sql
+*.dump
 
 # Python cache artifacts
 __pycache__/

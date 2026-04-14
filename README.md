@@ -91,6 +91,10 @@ TZ=Asia/Seoul
 # .env 준비
 cp .env.example .env
 
+# 기존 bind mount(`./data/postgres`) 데이터를 계속 쓸 계획이라면,
+# 전환 전에 반드시 논리 백업(pg_dump) 후 새 named volume에 복원하세요.
+# 이 경로는 새 Compose 설정에서 자동으로 재사용되지 않습니다.
+
 # 브랜치 정리 전 로컬 DB를 썼다면 체인 재작성 반영을 위해 먼저 초기화
 docker compose down -v
 
@@ -315,18 +319,54 @@ docker exec poolbot_postgresql psql -U poolbot -d poolbot -c "SELECT * FROM sche
 
 **백업:**
 ```bash
+# 민감한 DB dump는 저장소 바깥의 보호된 경로에 저장하는 것을 권장
+umask 077
+export BACKUP_DIR="$HOME/poolbot-backups"
+mkdir -p "$BACKUP_DIR"
+
 # 전체 데이터베이스 백업
-docker exec poolbot_postgresql pg_dump -U poolbot poolbot > backup.sql
+docker exec poolbot_postgresql pg_dump -U poolbot poolbot > "$BACKUP_DIR/poolbot-backup.sql"
 
 # 특정 테이블만 백업
-docker exec poolbot_postgresql pg_dump -U poolbot -t channels poolbot > channels_backup.sql
+docker exec poolbot_postgresql pg_dump -U poolbot -t channels poolbot > "$BACKUP_DIR/channels_backup.sql"
 ```
 
 **복원:**
 ```bash
 # 백업 파일로부터 복원
-docker exec -i poolbot_postgresql psql -U poolbot -d poolbot < backup.sql
+docker exec -i poolbot_postgresql psql -U poolbot -d poolbot < "$BACKUP_DIR/poolbot-backup.sql"
+
+# 더 이상 백업이 필요 없다면 복원 후 즉시 삭제
+rm -f "$BACKUP_DIR/poolbot-backup.sql"
 ```
+
+### 기존 `./data/postgres` 에서 named volume 으로 옮기기
+
+현재 Compose 설정은 PostgreSQL 데이터를 호스트 경로가 아니라 Docker named volume(`postgres_data`)에 저장합니다. 따라서 기존 `./data/postgres` bind mount 데이터는 새 설정에서 자동으로 이어서 사용되지 않습니다.
+
+기존 로컬 데이터를 유지하려면 아래 순서를 권장합니다.
+
+```bash
+# 1) 기존 bind-mount 기반 컨테이너가 살아 있다면 저장소 바깥의 보호된 경로에 논리 백업
+umask 077
+export BACKUP_DIR="$HOME/poolbot-backups"
+mkdir -p "$BACKUP_DIR"
+docker exec poolbot_postgresql pg_dump -U poolbot poolbot > "$BACKUP_DIR/poolbot-backup.sql"
+
+# 2) 기존 컨테이너/볼륨 정리
+docker compose down -v
+
+# 3) 새 named volume 기반 Postgres 기동
+docker compose up -d poolbot_postgresql
+
+# 4) 새 볼륨에 복원
+docker exec -i poolbot_postgresql psql -U poolbot -d poolbot < "$BACKUP_DIR/poolbot-backup.sql"
+
+# 5) 복원 후 더 이상 백업이 필요 없다면 즉시 삭제
+rm -f "$BACKUP_DIR/poolbot-backup.sql"
+```
+
+기존 데이터를 버리고 새로 시작할 계획이라면 백업 단계 없이 `docker compose down -v && docker compose up -d` 만 수행해도 됩니다.
 
 ### 데이터베이스 초기화
 
@@ -493,7 +533,8 @@ PoolBot 자신을 선택하면 PoolBot이 음성 채널에 참여하여 TTS를 �
 │  │ - TTS Runtime │    │   poolbot    │  │
 │  └──────────────┘    └──────────────┘  │
 │         ↓                   ↓          │
-│      ./logs          ./data/postgres   │
+│      ./logs      Docker named volume   │
+│                        (postgres_data) │
 └────────────────────────────────────────┘
 ```
 
@@ -595,16 +636,23 @@ docker network inspect poolbot_poolbot_network
 
 **해결 방법:**
 ```bash
-# 데이터 디렉토리 권한 확인
-ls -la data/
+# 현재 Compose는 PostgreSQL 데이터를 Docker named volume에 저장합니다.
+# 따라서 예전 bind mount 경로(`./data/postgres`) 권한을 직접 고치는 방식은 더 이상 기본 해결책이 아닙니다.
 
-# 권한 수정 (필요한 경우)
-sudo chown -R $USER:$USER data/postgres
+# PostgreSQL 컨테이너/볼륨 상태 확인
+docker compose ps
+docker volume ls | grep postgres_data
 
-# 컨테이너 재시작
+# 컨테이너 재생성
 docker compose down
 docker compose up -d
+
+# 로컬 개발 DB를 완전히 초기화해야 하면 named volume까지 제거 (데이터 삭제 주의)
+docker compose down -v
+docker compose up -d
 ```
+
+과거 bind mount 방식에서 남은 `./data/postgres` 디렉터리는 새 설정에서 사용되지 않습니다. 필요하다면 위의 백업/복원 절차로 named volume 쪽으로 데이터를 옮긴 뒤 정리하세요.
 
 ### 포트 충돌
 
@@ -655,8 +703,6 @@ poolbot/
 │   ├── logger/
 │   │   └── logger.go          # 로깅 설정
 │   └── errors/                 # 커스텀 에러 타입
-├── data/
-│   └── postgres/              # PostgreSQL 데이터 (Docker 볼륨)
 ├── logs/
 │   └── poolbot.log           # 애플리케이션 로그
 ├── docker-compose.yml        # PoolBot + PostgreSQL + TTS sidecar 구성
