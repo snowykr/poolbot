@@ -48,7 +48,26 @@ DEFAULT_PORT = 8080
 MIN_SPEED = 0.8
 MAX_SPEED = 1.2
 
-logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO"))
+
+def resolve_log_level(raw_level: str | None) -> int:
+    if raw_level is None:
+        return logging.INFO
+
+    level_text = raw_level.strip()
+    if level_text == "":
+        return logging.INFO
+    if level_text.isdigit():
+        return int(level_text)
+
+    normalized_name = level_text.upper()
+    level_value = getattr(logging, normalized_name, None)
+    if isinstance(level_value, int):
+        return level_value
+
+    return logging.INFO
+
+
+logging.basicConfig(level=resolve_log_level(os.getenv("LOG_LEVEL", "INFO")))
 logger = logging.getLogger("tts-server")
 
 

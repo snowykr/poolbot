@@ -55,6 +55,21 @@ def header_value(headers: dict[str, str], name: str) -> str:
 class AppUnitTest(unittest.TestCase):
     client = TestClient(app_module.app)
 
+    def test_resolve_log_level_normalizes_common_env_values(self) -> None:
+        self.assertEqual(app_module.logging.INFO, app_module.resolve_log_level("info"))
+        self.assertEqual(
+            app_module.logging.DEBUG, app_module.resolve_log_level("DeBuG")
+        )
+        self.assertEqual(
+            app_module.logging.WARNING, app_module.resolve_log_level("  warning  ")
+        )
+
+    def test_resolve_log_level_falls_back_to_info_for_blank_or_invalid(self) -> None:
+        self.assertEqual(app_module.logging.INFO, app_module.resolve_log_level(""))
+        self.assertEqual(
+            app_module.logging.INFO, app_module.resolve_log_level("verbose")
+        )
+
     def test_synthesize_audio_uses_gtts_only_for_direct_gtts_voice(self) -> None:
         with patch.object(
             app_module, "synthesize_gtts", return_value=b"wav"
