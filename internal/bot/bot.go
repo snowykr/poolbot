@@ -1028,12 +1028,10 @@ func (b *Bot) disconnectTTSSessionIfBotLeftAlone(session *discordgo.Session, gui
 	}
 
 	previousChannelID, currentChannelID := voiceStateTransitionChannelIDs(voiceState)
-	if previousChannelID != targetVoiceChannelID && currentChannelID != targetVoiceChannelID {
-		return
-	}
+	isConnectedOrPlaying := state == ttsSessionStateConnected || state == ttsSessionStatePlaying
 	selfUserID := b.currentBotUserID(session)
-	updatedUserID := strings.TrimSpace(voiceState.UserID)
-	if selfUserID != "" && updatedUserID == selfUserID && previousChannelID == targetVoiceChannelID && currentChannelID != targetVoiceChannelID {
+	updatedUserID := voiceStateTransitionUserID(voiceState)
+	if selfUserID != "" && updatedUserID == selfUserID && currentChannelID != targetVoiceChannelID && (previousChannelID == targetVoiceChannelID || isConnectedOrPlaying) {
 		logTTSEvent(ttsLogLevelInfo, ttsLogEventSession, ttsLogOutcomeSuccess, ttsLogReasonBotAloneDisconnect, map[string]string{
 			"guild_id":                guildID,
 			"target_voice_channel_id": targetVoiceChannelID,
@@ -1041,7 +1039,10 @@ func (b *Bot) disconnectTTSSessionIfBotLeftAlone(session *discordgo.Session, gui
 		manager.CancelGuild(guildID)
 		return
 	}
-	if state != ttsSessionStateConnected && state != ttsSessionStatePlaying {
+	if previousChannelID != targetVoiceChannelID && currentChannelID != targetVoiceChannelID {
+		return
+	}
+	if !isConnectedOrPlaying {
 		return
 	}
 	if !b.ttsVoiceChannelHasOnlyBot(session, guildID, targetVoiceChannelID) {
@@ -1102,6 +1103,19 @@ func voiceStateTransitionChannelIDs(voiceState *discordgo.VoiceStateUpdate) (str
 	}
 
 	return previousChannelID, currentChannelID
+}
+
+func voiceStateTransitionUserID(voiceState *discordgo.VoiceStateUpdate) string {
+	if voiceState == nil {
+		return ""
+	}
+	if voiceState.VoiceState != nil {
+		return strings.TrimSpace(voiceState.UserID)
+	}
+	if voiceState.BeforeUpdate != nil {
+		return strings.TrimSpace(voiceState.BeforeUpdate.UserID)
+	}
+	return ""
 }
 
 func (b *Bot) ttsVoiceChannelHasOnlyBot(session *discordgo.Session, guildID, channelID string) bool {
