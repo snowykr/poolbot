@@ -875,6 +875,7 @@ func (b *Bot) onMessageCreate(s *discordgo.Session, m *discordgo.MessageCreate) 
 	if err != nil {
 		logger.Error("Failed to get channel config: %v", err)
 		b.launchMessageCreateRecovery(guildID, m.ChannelID, m.ID)
+		return
 	} else if config != nil && config.Enabled {
 		normalizedMode, err := normalizePersistedCleanupConfig(config.Option, config.Interval)
 		if err != nil {

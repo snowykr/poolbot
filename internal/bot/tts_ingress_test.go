@@ -1,6 +1,8 @@
 package bot
 
 import (
+	"context"
+	"fmt"
 	"slices"
 	"testing"
 	"time"
@@ -126,6 +128,60 @@ func TestOnMessageCreateAdmitsTTSJobAfterCleanup(t *testing.T) {
 
 	if !slices.Equal(order, []string{"cleanup", "tts"}) {
 		t.Fatalf("expected cleanup then TTS ingress order, got %v", order)
+	}
+}
+
+func TestOnMessageCreateSkipsTTSAdmissionWhileCleanupRecoveryIsPending(t *testing.T) {
+	b, session := newTTSIngressTestBot(t)
+	ttsChannelID := "tts-text"
+	selectedBotUserID := "poolbot"
+	recoveryWaitStarted := make(chan struct{}, 1)
+	ttsConfigLookups := 0
+
+	b.getChannelConfigFn = func(string, string) (*models.Channel, error) {
+		return nil, fmt.Errorf("temporary db error")
+	}
+	b.cleanupWaitFn = func(ctx context.Context, delay time.Duration) bool {
+		select {
+		case recoveryWaitStarted <- struct{}{}:
+		default:
+		}
+		return false
+	}
+	b.getTTSChannelConfigFn = func(guildID string) (*models.TTSChannel, error) {
+		ttsConfigLookups++
+		return &models.TTSChannel{GuildID: guildID, ChannelID: &ttsChannelID, ExternalBotUserID: &selectedBotUserID, Enabled: true}, nil
+	}
+	b.getCachedChannelFn = func(channelID string) (*discordgo.Channel, error) {
+		switch channelID {
+		case "tts-text":
+			return &discordgo.Channel{ID: channelID, GuildID: "guild-1", Type: discordgo.ChannelTypeGuildText}, nil
+		case "voice-1":
+			return &discordgo.Channel{ID: channelID, GuildID: "guild-1", Type: discordgo.ChannelTypeGuildVoice}, nil
+		default:
+			return nil, nil
+		}
+	}
+	b.enqueueTTSIngressJobFn = func(job *ttsIngressJob) error {
+		t.Fatalf("expected TTS ingress to be skipped while cleanup recovery is pending, got %+v", job)
+		return nil
+	}
+
+	b.onMessageCreate(session, &discordgo.MessageCreate{Message: &discordgo.Message{
+		ID:        snowflakeID(time.Date(2026, time.April, 10, 10, 6, 0, 0, time.UTC)),
+		GuildID:   "guild-1",
+		ChannelID: "tts-text",
+		Content:   "안녕하세요",
+		Author:    &discordgo.User{ID: "user-1", Username: "author"},
+	}})
+
+	select {
+	case <-recoveryWaitStarted:
+	case <-time.After(time.Second):
+		t.Fatal("expected cleanup recovery to enter retry wait after config lookup failure")
+	}
+	if ttsConfigLookups != 0 {
+		t.Fatalf("expected TTS config lookup to be skipped while cleanup recovery is pending, got %d lookups", ttsConfigLookups)
 	}
 }
 
