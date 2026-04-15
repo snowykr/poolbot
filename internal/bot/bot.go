@@ -36,6 +36,20 @@ const (
 
 var errTTSAccessCachedGuildStateUnavailable = stdErrors.New("cached guild state is unavailable for TTS reconciliation")
 
+var syncTTSRoleGrantJournalTempFile = func(file *os.File) error {
+	return file.Sync()
+}
+
+var syncTTSRoleGrantJournalDirectory = func(path string) error {
+	dir, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = dir.Close() }()
+
+	return dir.Sync()
+}
+
 // Bot represents a Discord bot instance that manages channel message cleanup tasks.
 type Bot struct {
 	config                         *config.Config
@@ -321,14 +335,15 @@ func readTTSRoleGrantJournal(path string) ([]*models.TTSRoleGrantReceipt, error)
 }
 
 func writeTTSRoleGrantJournal(path string, receipts []*models.TTSRoleGrantReceipt) error {
-	if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
+	dirPath := filepath.Dir(path)
+	if err := os.MkdirAll(dirPath, 0755); err != nil {
 		return err
 	}
 	data, err := json.Marshal(receipts)
 	if err != nil {
 		return err
 	}
-	tempFile, err := os.CreateTemp(filepath.Dir(path), ".tts-role-grant-receipts-*.tmp")
+	tempFile, err := os.CreateTemp(dirPath, ".tts-role-grant-receipts-*.tmp")
 	if err != nil {
 		return err
 	}
@@ -338,10 +353,17 @@ func writeTTSRoleGrantJournal(path string, receipts []*models.TTSRoleGrantReceip
 		_ = tempFile.Close()
 		return err
 	}
+	if err := syncTTSRoleGrantJournalTempFile(tempFile); err != nil {
+		_ = tempFile.Close()
+		return err
+	}
 	if err := tempFile.Close(); err != nil {
 		return err
 	}
-	return os.Rename(tempPath, path)
+	if err := os.Rename(tempPath, path); err != nil {
+		return err
+	}
+	return syncTTSRoleGrantJournalDirectory(dirPath)
 }
 
 func newInactiveStartupRestoreSnapshot(interval int, lastActivity *time.Time) inactiveStartupRestoreSnapshot {
@@ -2308,6 +2330,7 @@ func (b *Bot) loadPersistentTTSAccessData() error {
 			continue
 		}
 		b.scheduleGuildTTSAccessSnapshotReconcile(guildID, nil)
+		scheduledGuilds[guildID] = struct{}{}
 	}
 	for _, guildID := range recoveryGuildIDs {
 		guildID = strings.TrimSpace(guildID)
@@ -2318,6 +2341,7 @@ func (b *Bot) loadPersistentTTSAccessData() error {
 			continue
 		}
 		b.scheduleGuildTTSAccessSnapshotReconcile(guildID, nil)
+		scheduledGuilds[guildID] = struct{}{}
 	}
 	for _, guildID := range receiptGuildIDs {
 		guildID = strings.TrimSpace(guildID)
@@ -2328,6 +2352,7 @@ func (b *Bot) loadPersistentTTSAccessData() error {
 			continue
 		}
 		b.scheduleGuildTTSAccessSnapshotReconcile(guildID, nil)
+		scheduledGuilds[guildID] = struct{}{}
 	}
 	for _, guildID := range journalGuildIDs {
 		guildID = strings.TrimSpace(guildID)
@@ -2338,6 +2363,7 @@ func (b *Bot) loadPersistentTTSAccessData() error {
 			continue
 		}
 		b.scheduleGuildTTSAccessSnapshotReconcile(guildID, nil)
+		scheduledGuilds[guildID] = struct{}{}
 	}
 
 	return nil
@@ -2585,6 +2611,7 @@ func (b *Bot) reconcileGuildTTSAccessWithContextAndSkipSet(ctx context.Context, 
 				return err
 			}
 			existingGrant := existingChatRoleGrantByUser[userID]
+			hadExistingGrant := existingGrant != nil
 			_, unresolved := unresolvedDesiredUsers[userID]
 			if member == nil {
 				if !unresolved {
@@ -2660,6 +2687,9 @@ func (b *Bot) reconcileGuildTTSAccessWithContextAndSkipSet(ctx context.Context, 
 						}
 					}
 				} else {
+					if unresolved && hadExistingGrant {
+						continue
+					}
 					if err := b.deleteTTSRoleGrant(guildID, userID, chatRoleID); err != nil {
 						return fmt.Errorf("failed to clear TTS role grant ownership %s for user %s in guild %s after definitive add failure: %w", chatRoleID, userID, guildID, err)
 					}

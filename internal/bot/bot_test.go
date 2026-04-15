@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"runtime"
 	"slices"
 	"strings"
@@ -1615,6 +1616,56 @@ func TestJournalReceiptConcurrentUpsertsAndDeletesPreserveRemainingEntries(t *te
 	}
 	if len(receipts) != 1 || receipts[0].UserID != "user-b" {
 		t.Fatalf("expected journal delete to preserve remaining receipt, got %+v", receipts)
+	}
+}
+
+func TestWriteTTSRoleGrantJournalRoundTripsReceipts(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "tts_role_grant_receipts.json")
+	receipts := []*models.TTSRoleGrantReceipt{{GuildID: "guild-1", UserID: "user-1", RoleID: "role-1", State: models.TTSRoleGrantStatePending}}
+
+	if err := writeTTSRoleGrantJournal(path, receipts); err != nil {
+		t.Fatalf("writeTTSRoleGrantJournal returned error: %v", err)
+	}
+	stored, err := readTTSRoleGrantJournal(path)
+	if err != nil {
+		t.Fatalf("readTTSRoleGrantJournal returned error: %v", err)
+	}
+	if len(stored) != 1 || stored[0] == nil {
+		t.Fatalf("expected one stored receipt after round trip, got %+v", stored)
+	}
+	if stored[0].GuildID != receipts[0].GuildID || stored[0].UserID != receipts[0].UserID || stored[0].RoleID != receipts[0].RoleID || stored[0].State != receipts[0].State {
+		t.Fatalf("expected round-tripped receipt %+v, got %+v", receipts[0], stored[0])
+	}
+}
+
+func TestWriteTTSRoleGrantJournalSyncFailureLeavesExistingFileUntouched(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "tts_role_grant_receipts.json")
+	originalReceipts := []*models.TTSRoleGrantReceipt{{GuildID: "guild-1", UserID: "user-1", RoleID: "role-1", State: models.TTSRoleGrantStatePending}}
+	if err := writeTTSRoleGrantJournal(path, originalReceipts); err != nil {
+		t.Fatalf("initial writeTTSRoleGrantJournal returned error: %v", err)
+	}
+
+	originalSyncTempFile := syncTTSRoleGrantJournalTempFile
+	syncTTSRoleGrantJournalTempFile = func(*os.File) error {
+		return fmt.Errorf("sync failed")
+	}
+	t.Cleanup(func() {
+		syncTTSRoleGrantJournalTempFile = originalSyncTempFile
+	})
+
+	replacementReceipts := []*models.TTSRoleGrantReceipt{{GuildID: "guild-1", UserID: "user-2", RoleID: "role-2", State: models.TTSRoleGrantStateAppliedUnconfirmed}}
+	if err := writeTTSRoleGrantJournal(path, replacementReceipts); err == nil {
+		t.Fatal("expected writeTTSRoleGrantJournal to fail when temp-file sync fails")
+	}
+	stored, err := readTTSRoleGrantJournal(path)
+	if err != nil {
+		t.Fatalf("readTTSRoleGrantJournal returned error after sync failure: %v", err)
+	}
+	if len(stored) != 1 || stored[0] == nil {
+		t.Fatalf("expected original journal contents to remain after sync failure, got %+v", stored)
+	}
+	if stored[0].UserID != originalReceipts[0].UserID || stored[0].RoleID != originalReceipts[0].RoleID || stored[0].State != originalReceipts[0].State {
+		t.Fatalf("expected sync failure to preserve original journal receipt %+v, got %+v", originalReceipts[0], stored[0])
 	}
 }
 
@@ -3259,6 +3310,33 @@ func TestLoadPersistentTTSAccessDataSchedulesJournalOnlyGuilds(t *testing.T) {
 	}
 	if startupSchedules != 1 {
 		t.Fatalf("expected one startup reconcile for journal-only guild, got %d", startupSchedules)
+	}
+}
+
+func TestLoadPersistentTTSAccessDataDeduplicatesGuildAcrossMarkerLists(t *testing.T) {
+	b := newTestBot()
+	b.session = newTTSReconcileSession(t, "guild-1", nil, nil)
+	b.listAllTTSChannelConfigsFn = func() ([]*models.TTSChannel, error) { return nil, nil }
+	b.listAllTTSRoleGrantGuildIDsFn = func() ([]string, error) { return []string{"guild-1"}, nil }
+	b.listAllTTSRoleGrantRecoveryGuildIDsFn = func() ([]string, error) { return []string{"guild-1"}, nil }
+	b.listAllTTSRoleGrantReceiptGuildIDsFn = func() ([]string, error) { return []string{"guild-1"}, nil }
+	b.listAllTTSRoleGrantJournalGuildIDsFn = func() ([]string, error) { return []string{"guild-1"}, nil }
+	startupSchedules := 0
+	b.scheduleGuildTTSAccessStartupReconcileFn = func(guildID string) {
+		if guildID != "guild-1" {
+			t.Fatalf("unexpected deduplicated startup reconcile guild %s", guildID)
+		}
+		startupSchedules++
+	}
+	b.scheduleGuildTTSAccessReconcileFn = func(guildID string) {
+		t.Fatalf("marker-list startup should use startup-safe reconcile, got %s", guildID)
+	}
+
+	if err := b.loadPersistentTTSAccessData(); err != nil {
+		t.Fatalf("loadPersistentTTSAccessData returned error: %v", err)
+	}
+	if startupSchedules != 1 {
+		t.Fatalf("expected one startup reconcile across duplicated marker lists, got %d", startupSchedules)
 	}
 }
 
@@ -6199,6 +6277,61 @@ func TestReconcileTTSAccessDefinitiveAddFailureDoesNotClaimLaterManualGrant(t *t
 	}
 	if deleteCalls != 1 {
 		t.Fatalf("expected no additional ownership deletes after later manual grant, got %d", deleteCalls)
+	}
+}
+
+func TestReconcileTTSAccessDefinitiveAddFailurePreservesExistingGrantForUnresolvedDesiredUser(t *testing.T) {
+	b := newTestBot()
+	b.session = newTTSReconcileSession(t, "guild-1", nil,
+		[]*discordgo.VoiceState{{
+			GuildID:   "guild-1",
+			UserID:    "listener",
+			ChannelID: "voice-1",
+			Member:    &discordgo.Member{User: &discordgo.User{ID: "listener"}},
+		}},
+	)
+	b.getGuildMemberFn = func(guildID, userID string) (*discordgo.Member, error) {
+		if guildID != "guild-1" || userID != "listener" {
+			t.Fatalf("unexpected unresolved member lookup: %s/%s", guildID, userID)
+		}
+		return nil, &discordgo.RESTError{
+			Response: &http.Response{StatusCode: http.StatusNotFound},
+			Message:  &discordgo.APIErrorMessage{Code: discordgo.ErrCodeUnknownMember, Message: "Unknown Member"},
+		}
+	}
+
+	channelID := "tts-channel"
+	botRoleID := "role-bot"
+	chatRoleID := "role-chat"
+	b.getTTSChannelConfigFn = func(guildID string) (*models.TTSChannel, error) {
+		return &models.TTSChannel{GuildID: guildID, ChannelID: &channelID, ExternalBotUserID: &botRoleID, ChatRoleID: &chatRoleID, Enabled: true}, nil
+	}
+	grants := []*models.TTSRoleGrant{{GuildID: "guild-1", UserID: "listener", RoleID: chatRoleID, State: models.TTSRoleGrantStateTracked}}
+	b.listTTSRoleGrantsFn = func(string) ([]*models.TTSRoleGrant, error) { return grants, nil }
+	b.addMemberRoleFn = func(guildID, userID, roleID string) error {
+		if guildID != "guild-1" || userID != "listener" || roleID != chatRoleID {
+			t.Fatalf("unexpected unresolved definitive add args: %s/%s/%s", guildID, userID, roleID)
+		}
+		return &discordgo.RESTError{Response: &http.Response{StatusCode: http.StatusForbidden}, Message: &discordgo.APIErrorMessage{Code: discordgo.ErrCodeMissingPermissions, Message: "Missing Permissions"}}
+	}
+	b.removeMemberRoleFn = func(guildID, userID, roleID string) error {
+		t.Fatalf("unresolved definitive add failure should not trigger cleanup: %s/%s/%s", guildID, userID, roleID)
+		return nil
+	}
+	deleteCalls := 0
+	b.deleteTTSRoleGrantFn = func(guildID, userID, roleID string) error {
+		deleteCalls++
+		return nil
+	}
+
+	if err := b.reconcileGuildTTSAccess("guild-1"); err != nil {
+		t.Fatalf("reconcileGuildTTSAccess returned error: %v", err)
+	}
+	if deleteCalls != 0 {
+		t.Fatalf("expected unresolved definitive add failure to preserve existing grant bookkeeping, got %d deletes", deleteCalls)
+	}
+	if len(grants) != 1 || grants[0] == nil || grants[0].State != models.TTSRoleGrantStateTracked {
+		t.Fatalf("expected unresolved definitive add failure to preserve prior tracked grant, got %+v", grants)
 	}
 }
 
