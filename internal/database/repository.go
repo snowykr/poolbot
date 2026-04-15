@@ -895,7 +895,9 @@ func (d *Database) UpsertTTSRoleGrantRecovery(recovery *models.TTSRoleGrantRecov
 		INSERT INTO tts_role_grant_recoveries (guild_id, user_id, role_id, state)
 		VALUES ($1, $2, $3, $4)
 		ON CONFLICT(guild_id, user_id, role_id)
-		DO UPDATE SET state = excluded.state
+		DO UPDATE SET
+			state = excluded.state,
+			updated_at = CURRENT_TIMESTAMP
 	`, recovery.GuildID, recovery.UserID, recovery.RoleID, recovery.State); err != nil {
 		return fmt.Errorf("failed to upsert TTS role grant recovery: %w", err)
 	}
@@ -955,7 +957,9 @@ func (d *Database) UpsertTTSRoleGrantReceipt(receipt *models.TTSRoleGrantReceipt
 		INSERT INTO tts_role_grant_receipts (guild_id, user_id, role_id, state)
 		VALUES ($1, $2, $3, $4)
 		ON CONFLICT(guild_id, user_id, role_id)
-		DO UPDATE SET state = excluded.state
+		DO UPDATE SET
+			state = excluded.state,
+			updated_at = CURRENT_TIMESTAMP
 	`, receipt.GuildID, receipt.UserID, receipt.RoleID, receipt.State); err != nil {
 		return fmt.Errorf("failed to upsert TTS role grant receipt: %w", err)
 	}

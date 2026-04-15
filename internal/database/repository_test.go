@@ -4322,6 +4322,41 @@ func TestUpsertTTSRoleGrantRecoveryAcceptsAppliedUnconfirmedState(t *testing.T) 
 	}
 }
 
+func TestUpsertTTSRoleGrantRecoveryUpdatesUpdatedAtOnConflict(t *testing.T) {
+	db := newTestDatabase(t)
+	recovery := &models.TTSRoleGrantRecovery{GuildID: "guild-1", UserID: "user-1", RoleID: "role-1", State: models.TTSRoleGrantStatePending}
+	if err := db.UpsertTTSRoleGrantRecovery(recovery); err != nil {
+		t.Fatalf("UpsertTTSRoleGrantRecovery returned error: %v", err)
+	}
+	recoveries, err := db.ListTTSRoleGrantRecoveries("guild-1")
+	if err != nil {
+		t.Fatalf("ListTTSRoleGrantRecoveries returned error: %v", err)
+	}
+	if len(recoveries) != 1 {
+		t.Fatalf("expected one recovery row after first upsert, got %+v", recoveries)
+	}
+	createdAt := recoveries[0].CreatedAt
+	updatedAt := recoveries[0].UpdatedAt
+
+	time.Sleep(10 * time.Millisecond)
+	if err := db.UpsertTTSRoleGrantRecovery(recovery); err != nil {
+		t.Fatalf("second UpsertTTSRoleGrantRecovery returned error: %v", err)
+	}
+	recoveries, err = db.ListTTSRoleGrantRecoveries("guild-1")
+	if err != nil {
+		t.Fatalf("ListTTSRoleGrantRecoveries after second upsert returned error: %v", err)
+	}
+	if len(recoveries) != 1 {
+		t.Fatalf("expected one recovery row after second upsert, got %+v", recoveries)
+	}
+	if !recoveries[0].CreatedAt.Equal(createdAt) {
+		t.Fatalf("expected recovery created_at to remain %s, got %s", createdAt, recoveries[0].CreatedAt)
+	}
+	if !recoveries[0].UpdatedAt.After(updatedAt) {
+		t.Fatalf("expected recovery updated_at to advance after conflict update, before=%s after=%s", updatedAt, recoveries[0].UpdatedAt)
+	}
+}
+
 func TestUpsertTTSRoleGrantReceiptAcceptsPendingState(t *testing.T) {
 	db := newTestDatabase(t)
 	receipt := &models.TTSRoleGrantReceipt{GuildID: "guild-1", UserID: "user-1", RoleID: "role-1", State: models.TTSRoleGrantStatePending}
@@ -4349,6 +4384,41 @@ func TestUpsertTTSRoleGrantReceiptAcceptsAppliedUnconfirmedState(t *testing.T) {
 	}
 	if len(receipts) != 1 || receipts[0].State != models.TTSRoleGrantStateAppliedUnconfirmed {
 		t.Fatalf("expected one applied_unconfirmed receipt row, got %+v", receipts)
+	}
+}
+
+func TestUpsertTTSRoleGrantReceiptUpdatesUpdatedAtOnConflict(t *testing.T) {
+	db := newTestDatabase(t)
+	receipt := &models.TTSRoleGrantReceipt{GuildID: "guild-1", UserID: "user-1", RoleID: "role-1", State: models.TTSRoleGrantStatePending}
+	if err := db.UpsertTTSRoleGrantReceipt(receipt); err != nil {
+		t.Fatalf("UpsertTTSRoleGrantReceipt returned error: %v", err)
+	}
+	receipts, err := db.ListTTSRoleGrantReceipts("guild-1")
+	if err != nil {
+		t.Fatalf("ListTTSRoleGrantReceipts returned error: %v", err)
+	}
+	if len(receipts) != 1 {
+		t.Fatalf("expected one receipt row after first upsert, got %+v", receipts)
+	}
+	createdAt := receipts[0].CreatedAt
+	updatedAt := receipts[0].UpdatedAt
+
+	time.Sleep(10 * time.Millisecond)
+	if err := db.UpsertTTSRoleGrantReceipt(receipt); err != nil {
+		t.Fatalf("second UpsertTTSRoleGrantReceipt returned error: %v", err)
+	}
+	receipts, err = db.ListTTSRoleGrantReceipts("guild-1")
+	if err != nil {
+		t.Fatalf("ListTTSRoleGrantReceipts after second upsert returned error: %v", err)
+	}
+	if len(receipts) != 1 {
+		t.Fatalf("expected one receipt row after second upsert, got %+v", receipts)
+	}
+	if !receipts[0].CreatedAt.Equal(createdAt) {
+		t.Fatalf("expected receipt created_at to remain %s, got %s", createdAt, receipts[0].CreatedAt)
+	}
+	if !receipts[0].UpdatedAt.After(updatedAt) {
+		t.Fatalf("expected receipt updated_at to advance after conflict update, before=%s after=%s", updatedAt, receipts[0].UpdatedAt)
 	}
 }
 
