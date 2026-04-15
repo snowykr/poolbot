@@ -2,9 +2,12 @@ package bot
 
 import (
 	"context"
+	"encoding/json"
 	stdErrors "errors"
 	"fmt"
 	"net/http"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -54,6 +57,7 @@ type Bot struct {
 	persistentDataRecoveriesMux    sync.Mutex
 	timerQueueRecoveries           map[string]*timerQueueRecoveryState
 	timerQueueRecoveriesMux        sync.Mutex
+	ttsRoleGrantJournalMux         sync.Mutex
 	timerQueueRecoveryLaunchQueue  chan timerQueueRecoveryLaunchRequest
 	timerQueueRecoveryLaunchOnce   sync.Once
 	timerQueueRecoveryDispatchSig  chan struct{}
@@ -73,14 +77,26 @@ type Bot struct {
 	getTTSUserVoiceFn                                        func(guildID, userID string) (*models.TTSUserVoice, error)
 	listAllTTSChannelConfigsFn                               func() ([]*models.TTSChannel, error)
 	listAllTTSRoleGrantGuildIDsFn                            func() ([]string, error)
+	listAllTTSRoleGrantRecoveryGuildIDsFn                    func() ([]string, error)
+	listAllTTSRoleGrantReceiptGuildIDsFn                     func() ([]string, error)
+	listAllTTSRoleGrantJournalGuildIDsFn                     func() ([]string, error)
 	replaceTTSChannelConfigFn                                func(config *models.TTSChannelConfig) error
 	upsertTTSChannelIDFn                                     func(guildID, channelID string) error
 	upsertTTSExternalBotUserIDFn                             func(guildID, userID string) error
 	upsertTTSChatRoleIDFn                                    func(guildID, roleID string) error
 	upsertTTSUserVoiceFn                                     func(guildID, userID, voiceKey string) error
 	listTTSRoleGrantsFn                                      func(guildID string) ([]*models.TTSRoleGrant, error)
+	listTTSRoleGrantRecoveriesFn                             func(guildID string) ([]*models.TTSRoleGrantRecovery, error)
+	listTTSRoleGrantReceiptsFn                               func(guildID string) ([]*models.TTSRoleGrantReceipt, error)
+	listTTSRoleGrantJournalReceiptsFn                        func(guildID string) ([]*models.TTSRoleGrantReceipt, error)
 	upsertTTSRoleGrantFn                                     func(grant *models.TTSRoleGrant) error
+	upsertTTSRoleGrantRecoveryFn                             func(recovery *models.TTSRoleGrantRecovery) error
+	upsertTTSRoleGrantReceiptFn                              func(receipt *models.TTSRoleGrantReceipt) error
+	upsertTTSRoleGrantJournalReceiptFn                       func(receipt *models.TTSRoleGrantReceipt) error
 	deleteTTSRoleGrantFn                                     func(guildID, userID, roleID string) error
+	deleteTTSRoleGrantRecoveryFn                             func(guildID, userID, roleID string) error
+	deleteTTSRoleGrantReceiptFn                              func(guildID, userID, roleID string) error
+	deleteTTSRoleGrantJournalReceiptFn                       func(guildID, userID, roleID string) error
 	upsertMessageExpiryFn                                    func(expiry *models.MessageExpiry) error
 	insertMissingMessageExpiryFn                             func(expiry *models.MessageExpiry) (bool, error)
 	ensureMessageExpiryIfTimerConfigMatchesFn                func(expiry *models.MessageExpiry, expectedInterval int, expectedConfigGeneration int64) (bool, error)
@@ -212,11 +228,22 @@ type retryableTTSAccessConfigLookupError struct {
 	err     error
 }
 
+type retryableTTSAccessMemberResolutionError struct {
+	guildID string
+}
+
+type retryableTTSRoleGrantAddError struct {
+	guildID string
+	err     error
+}
+
 type retryableTTSRoleGrantCleanupError struct {
 	guildID                string
 	err                    error
 	skippedTrackedGrantIDs map[string]struct{}
 }
+
+type ttsAccessRetryIncompleteMemberResolutionContextKey struct{}
 
 func (e *retryableTTSAccessConfigLookupError) Error() string {
 	if e == nil {
@@ -226,6 +253,27 @@ func (e *retryableTTSAccessConfigLookupError) Error() string {
 }
 
 func (e *retryableTTSAccessConfigLookupError) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	return e.err
+}
+
+func (e *retryableTTSAccessMemberResolutionError) Error() string {
+	if e == nil {
+		return "retryable TTS access member resolution error"
+	}
+	return fmt.Sprintf("eligible TTS access members in guild %s remain unresolved after hydration", e.guildID)
+}
+
+func (e *retryableTTSRoleGrantAddError) Error() string {
+	if e == nil {
+		return "retryable TTS role grant add error"
+	}
+	return fmt.Sprintf("failed to add TTS role in guild %s: %v", e.guildID, e.err)
+}
+
+func (e *retryableTTSRoleGrantAddError) Unwrap() error {
 	if e == nil {
 		return nil
 	}
@@ -248,6 +296,52 @@ func (e *retryableTTSRoleGrantCleanupError) Unwrap() error {
 
 func trackedTTSRoleGrantKey(userID, roleID string) string {
 	return strings.TrimSpace(userID) + "\x00" + strings.TrimSpace(roleID)
+}
+
+func ttsRoleGrantJournalPath() string {
+	return filepath.Join(".", "logs", "tts_role_grant_receipts.json")
+}
+
+func readTTSRoleGrantJournal(path string) ([]*models.TTSRoleGrantReceipt, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		if stdErrors.Is(err, os.ErrNotExist) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	if len(data) == 0 {
+		return nil, nil
+	}
+	var receipts []*models.TTSRoleGrantReceipt
+	if err := json.Unmarshal(data, &receipts); err != nil {
+		return nil, err
+	}
+	return receipts, nil
+}
+
+func writeTTSRoleGrantJournal(path string, receipts []*models.TTSRoleGrantReceipt) error {
+	if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
+		return err
+	}
+	data, err := json.Marshal(receipts)
+	if err != nil {
+		return err
+	}
+	tempFile, err := os.CreateTemp(filepath.Dir(path), ".tts-role-grant-receipts-*.tmp")
+	if err != nil {
+		return err
+	}
+	tempPath := tempFile.Name()
+	defer func() { _ = os.Remove(tempPath) }()
+	if _, err := tempFile.Write(data); err != nil {
+		_ = tempFile.Close()
+		return err
+	}
+	if err := tempFile.Close(); err != nil {
+		return err
+	}
+	return os.Rename(tempPath, path)
 }
 
 func newInactiveStartupRestoreSnapshot(interval int, lastActivity *time.Time) inactiveStartupRestoreSnapshot {
@@ -1167,7 +1261,7 @@ func (b *Bot) ttsVoiceChannelHasOnlyBot(session *discordgo.Session, guildID, cha
 			continue
 		}
 
-		member, unresolved, err := b.cachedGuildMember(guildID, voiceState)
+		member, unresolved, err := b.cachedGuildMemberForTTSAccess(guildID, voiceState, false)
 		if err != nil || unresolved || member == nil || member.User == nil {
 			return false
 		}
@@ -1221,6 +1315,33 @@ func (b *Bot) shouldScheduleLiveGuildTTSAccessReconcile(guildID string) (bool, b
 	}
 	for _, grant := range grants {
 		if grant != nil {
+			return true, false, nil
+		}
+	}
+	recoveries, err := b.listTTSRoleGrantRecoveries(guildID)
+	if err != nil {
+		return false, false, err
+	}
+	for _, recovery := range recoveries {
+		if recovery != nil {
+			return true, false, nil
+		}
+	}
+	receipts, err := b.listTTSRoleGrantReceipts(guildID)
+	if err != nil {
+		return false, false, err
+	}
+	for _, receipt := range receipts {
+		if receipt != nil {
+			return true, false, nil
+		}
+	}
+	journalReceipts, err := b.listTTSRoleGrantJournalReceipts(guildID)
+	if err != nil {
+		return false, false, err
+	}
+	for _, receipt := range journalReceipts {
+		if receipt != nil {
 			return true, false, nil
 		}
 	}
@@ -1316,7 +1437,56 @@ func (b *Bot) listAllTTSRoleGrantGuildIDs() ([]string, error) {
 	return b.db.ListAllTTSRoleGrantGuildIDs()
 }
 
-func buildTTSAccessInterestedGuilds(configs []*models.TTSChannel, grantGuildIDs []string) map[string]ttsAccessInterestedGuildState {
+func (b *Bot) listAllTTSRoleGrantRecoveryGuildIDs() ([]string, error) {
+	if b.listAllTTSRoleGrantRecoveryGuildIDsFn != nil {
+		return b.listAllTTSRoleGrantRecoveryGuildIDsFn()
+	}
+	if b.db == nil {
+		return nil, nil
+	}
+	return b.db.ListAllTTSRoleGrantRecoveryGuildIDs()
+}
+
+func (b *Bot) listAllTTSRoleGrantReceiptGuildIDs() ([]string, error) {
+	if b.listAllTTSRoleGrantReceiptGuildIDsFn != nil {
+		return b.listAllTTSRoleGrantReceiptGuildIDsFn()
+	}
+	if b.db == nil {
+		return nil, nil
+	}
+	return b.db.ListAllTTSRoleGrantReceiptGuildIDs()
+}
+
+func (b *Bot) listAllTTSRoleGrantJournalGuildIDs() ([]string, error) {
+	if b.listAllTTSRoleGrantJournalGuildIDsFn != nil {
+		return b.listAllTTSRoleGrantJournalGuildIDsFn()
+	}
+	b.ttsRoleGrantJournalMux.Lock()
+	defer b.ttsRoleGrantJournalMux.Unlock()
+	receipts, err := readTTSRoleGrantJournal(ttsRoleGrantJournalPath())
+	if err != nil {
+		return nil, err
+	}
+	set := make(map[string]struct{})
+	guildIDs := make([]string, 0)
+	for _, receipt := range receipts {
+		if receipt == nil {
+			continue
+		}
+		guildID := strings.TrimSpace(receipt.GuildID)
+		if guildID == "" {
+			continue
+		}
+		if _, exists := set[guildID]; exists {
+			continue
+		}
+		set[guildID] = struct{}{}
+		guildIDs = append(guildIDs, guildID)
+	}
+	return guildIDs, nil
+}
+
+func buildTTSAccessInterestedGuilds(configs []*models.TTSChannel, grantGuildIDs []string, recoveryGuildIDs []string, receiptGuildIDs []string, journalGuildIDs []string) map[string]ttsAccessInterestedGuildState {
 	interestedGuilds := make(map[string]ttsAccessInterestedGuildState)
 	for _, config := range configs {
 		if config == nil {
@@ -1338,6 +1508,33 @@ func buildTTSAccessInterestedGuilds(configs []*models.TTSChannel, grantGuildIDs 
 			continue
 		}
 
+		state := interestedGuilds[guildID]
+		state.hasTrackedGrant = true
+		interestedGuilds[guildID] = state
+	}
+	for _, guildID := range recoveryGuildIDs {
+		guildID = strings.TrimSpace(guildID)
+		if guildID == "" {
+			continue
+		}
+		state := interestedGuilds[guildID]
+		state.hasTrackedGrant = true
+		interestedGuilds[guildID] = state
+	}
+	for _, guildID := range receiptGuildIDs {
+		guildID = strings.TrimSpace(guildID)
+		if guildID == "" {
+			continue
+		}
+		state := interestedGuilds[guildID]
+		state.hasTrackedGrant = true
+		interestedGuilds[guildID] = state
+	}
+	for _, guildID := range journalGuildIDs {
+		guildID = strings.TrimSpace(guildID)
+		if guildID == "" {
+			continue
+		}
 		state := interestedGuilds[guildID]
 		state.hasTrackedGrant = true
 		interestedGuilds[guildID] = state
@@ -1482,6 +1679,42 @@ func (b *Bot) refreshTTSAccessGuildTrackedGrantInterest(guildID string) error {
 		}
 		hasTrackedGrant = true
 		break
+	}
+	if !hasTrackedGrant {
+		recoveries, err := b.listTTSRoleGrantRecoveries(guildID)
+		if err != nil {
+			return err
+		}
+		for _, recovery := range recoveries {
+			if recovery != nil {
+				hasTrackedGrant = true
+				break
+			}
+		}
+	}
+	if !hasTrackedGrant {
+		receipts, err := b.listTTSRoleGrantReceipts(guildID)
+		if err != nil {
+			return err
+		}
+		for _, receipt := range receipts {
+			if receipt != nil {
+				hasTrackedGrant = true
+				break
+			}
+		}
+	}
+	if !hasTrackedGrant {
+		journalReceipts, err := b.listTTSRoleGrantJournalReceipts(guildID)
+		if err != nil {
+			return err
+		}
+		for _, receipt := range journalReceipts {
+			if receipt != nil {
+				hasTrackedGrant = true
+				break
+			}
+		}
 	}
 
 	b.setTTSAccessGuildTrackedGrantInterest(guildID, hasTrackedGrant)
@@ -1728,6 +1961,45 @@ func (b *Bot) listTTSRoleGrants(guildID string) ([]*models.TTSRoleGrant, error) 
 	return b.db.ListTTSRoleGrants(guildID)
 }
 
+func (b *Bot) listTTSRoleGrantRecoveries(guildID string) ([]*models.TTSRoleGrantRecovery, error) {
+	if b.listTTSRoleGrantRecoveriesFn != nil {
+		return b.listTTSRoleGrantRecoveriesFn(guildID)
+	}
+	if b.db == nil {
+		return nil, nil
+	}
+	return b.db.ListTTSRoleGrantRecoveries(guildID)
+}
+
+func (b *Bot) listTTSRoleGrantReceipts(guildID string) ([]*models.TTSRoleGrantReceipt, error) {
+	if b.listTTSRoleGrantReceiptsFn != nil {
+		return b.listTTSRoleGrantReceiptsFn(guildID)
+	}
+	if b.db == nil {
+		return nil, nil
+	}
+	return b.db.ListTTSRoleGrantReceipts(guildID)
+}
+
+func (b *Bot) listTTSRoleGrantJournalReceipts(guildID string) ([]*models.TTSRoleGrantReceipt, error) {
+	if b.listTTSRoleGrantJournalReceiptsFn != nil {
+		return b.listTTSRoleGrantJournalReceiptsFn(guildID)
+	}
+	b.ttsRoleGrantJournalMux.Lock()
+	defer b.ttsRoleGrantJournalMux.Unlock()
+	receipts, err := readTTSRoleGrantJournal(ttsRoleGrantJournalPath())
+	if err != nil {
+		return nil, err
+	}
+	filtered := make([]*models.TTSRoleGrantReceipt, 0)
+	for _, receipt := range receipts {
+		if receipt != nil && strings.TrimSpace(receipt.GuildID) == strings.TrimSpace(guildID) {
+			filtered = append(filtered, receipt)
+		}
+	}
+	return filtered, nil
+}
+
 func (b *Bot) upsertTTSRoleGrant(grant *models.TTSRoleGrant) error {
 	if b.upsertTTSRoleGrantFn != nil {
 		if err := b.upsertTTSRoleGrantFn(grant); err != nil {
@@ -1746,8 +2018,122 @@ func (b *Bot) upsertTTSRoleGrant(grant *models.TTSRoleGrant) error {
 		return err
 	}
 	if grant != nil {
+		if err := b.deleteTTSRoleGrantRecovery(grant.GuildID, grant.UserID, grant.RoleID); err != nil {
+			logger.Warn("Failed to clear TTS role grant recovery for guild %s user %s role %s after durable grant upsert: %v", grant.GuildID, grant.UserID, grant.RoleID, err)
+		}
+		if err := b.deleteTTSRoleGrantReceipt(grant.GuildID, grant.UserID, grant.RoleID); err != nil {
+			logger.Warn("Failed to clear TTS role grant receipt for guild %s user %s role %s after durable grant upsert: %v", grant.GuildID, grant.UserID, grant.RoleID, err)
+		}
+		if err := b.deleteTTSRoleGrantJournalReceipt(grant.GuildID, grant.UserID, grant.RoleID); err != nil {
+			logger.Warn("Failed to clear TTS role grant journal receipt for guild %s user %s role %s after durable grant upsert: %v", grant.GuildID, grant.UserID, grant.RoleID, err)
+		}
+	}
+	if grant != nil {
 		b.markTTSAccessGuildHasTrackedGrant(grant.GuildID)
 	}
+	return nil
+}
+
+func (b *Bot) upsertTTSRoleGrantRecovery(recovery *models.TTSRoleGrantRecovery) error {
+	if b.upsertTTSRoleGrantRecoveryFn != nil {
+		if err := b.upsertTTSRoleGrantRecoveryFn(recovery); err != nil {
+			return err
+		}
+		if recovery != nil {
+			if err := b.deleteTTSRoleGrantReceipt(recovery.GuildID, recovery.UserID, recovery.RoleID); err != nil {
+				logger.Warn("Failed to clear TTS role grant receipt for guild %s user %s role %s after recovery upsert: %v", recovery.GuildID, recovery.UserID, recovery.RoleID, err)
+			}
+			if err := b.deleteTTSRoleGrantJournalReceipt(recovery.GuildID, recovery.UserID, recovery.RoleID); err != nil {
+				logger.Warn("Failed to clear TTS role grant journal receipt for guild %s user %s role %s after recovery upsert: %v", recovery.GuildID, recovery.UserID, recovery.RoleID, err)
+			}
+		}
+		if recovery != nil {
+			b.markTTSAccessGuildHasTrackedGrant(recovery.GuildID)
+		}
+		return nil
+	}
+	if b.db == nil {
+		return fmt.Errorf("database is unavailable")
+	}
+	if err := b.db.UpsertTTSRoleGrantRecovery(recovery); err != nil {
+		return err
+	}
+	if recovery != nil {
+		if err := b.deleteTTSRoleGrantReceipt(recovery.GuildID, recovery.UserID, recovery.RoleID); err != nil {
+			logger.Warn("Failed to clear TTS role grant receipt for guild %s user %s role %s after recovery upsert: %v", recovery.GuildID, recovery.UserID, recovery.RoleID, err)
+		}
+		if err := b.deleteTTSRoleGrantJournalReceipt(recovery.GuildID, recovery.UserID, recovery.RoleID); err != nil {
+			logger.Warn("Failed to clear TTS role grant journal receipt for guild %s user %s role %s after recovery upsert: %v", recovery.GuildID, recovery.UserID, recovery.RoleID, err)
+		}
+	}
+	if recovery != nil {
+		b.markTTSAccessGuildHasTrackedGrant(recovery.GuildID)
+	}
+	return nil
+}
+
+func (b *Bot) upsertTTSRoleGrantReceipt(receipt *models.TTSRoleGrantReceipt) error {
+	if b.upsertTTSRoleGrantReceiptFn != nil {
+		if err := b.upsertTTSRoleGrantReceiptFn(receipt); err != nil {
+			return err
+		}
+		if receipt != nil {
+			if err := b.deleteTTSRoleGrantJournalReceipt(receipt.GuildID, receipt.UserID, receipt.RoleID); err != nil {
+				logger.Warn("Failed to clear TTS role grant journal receipt for guild %s user %s role %s after receipt upsert: %v", receipt.GuildID, receipt.UserID, receipt.RoleID, err)
+			}
+		}
+		if receipt != nil {
+			b.markTTSAccessGuildHasTrackedGrant(receipt.GuildID)
+		}
+		return nil
+	}
+	if b.db == nil {
+		return fmt.Errorf("database is unavailable")
+	}
+	if err := b.db.UpsertTTSRoleGrantReceipt(receipt); err != nil {
+		return err
+	}
+	if receipt != nil {
+		if err := b.deleteTTSRoleGrantJournalReceipt(receipt.GuildID, receipt.UserID, receipt.RoleID); err != nil {
+			logger.Warn("Failed to clear TTS role grant journal receipt for guild %s user %s role %s after receipt upsert: %v", receipt.GuildID, receipt.UserID, receipt.RoleID, err)
+		}
+	}
+	if receipt != nil {
+		b.markTTSAccessGuildHasTrackedGrant(receipt.GuildID)
+	}
+	return nil
+}
+
+func (b *Bot) upsertTTSRoleGrantJournalReceipt(receipt *models.TTSRoleGrantReceipt) error {
+	if b.upsertTTSRoleGrantJournalReceiptFn != nil {
+		return b.upsertTTSRoleGrantJournalReceiptFn(receipt)
+	}
+	if receipt == nil {
+		return fmt.Errorf("tts role grant journal receipt is nil")
+	}
+	b.ttsRoleGrantJournalMux.Lock()
+	receipts, err := readTTSRoleGrantJournal(ttsRoleGrantJournalPath())
+	if err != nil {
+		b.ttsRoleGrantJournalMux.Unlock()
+		return err
+	}
+	updated := false
+	for idx, existing := range receipts {
+		if existing != nil && existing.GuildID == receipt.GuildID && existing.UserID == receipt.UserID && existing.RoleID == receipt.RoleID {
+			receipts[idx] = receipt
+			updated = true
+			break
+		}
+	}
+	if !updated {
+		receipts = append(receipts, receipt)
+	}
+	if err := writeTTSRoleGrantJournal(ttsRoleGrantJournalPath(), receipts); err != nil {
+		b.ttsRoleGrantJournalMux.Unlock()
+		return err
+	}
+	b.ttsRoleGrantJournalMux.Unlock()
+	b.markTTSAccessGuildHasTrackedGrant(receipt.GuildID)
 	return nil
 }
 
@@ -1768,8 +2154,105 @@ func (b *Bot) deleteTTSRoleGrant(guildID, userID, roleID string) error {
 	if err := b.db.DeleteTTSRoleGrant(guildID, userID, roleID); err != nil {
 		return err
 	}
+	if err := b.deleteTTSRoleGrantRecovery(guildID, userID, roleID); err != nil {
+		logger.Warn("Failed to delete TTS role grant recovery for guild %s user %s role %s after durable grant delete: %v", guildID, userID, roleID, err)
+	}
+	if err := b.deleteTTSRoleGrantReceipt(guildID, userID, roleID); err != nil {
+		logger.Warn("Failed to delete TTS role grant receipt for guild %s user %s role %s after durable grant delete: %v", guildID, userID, roleID, err)
+	}
+	if err := b.deleteTTSRoleGrantJournalReceipt(guildID, userID, roleID); err != nil {
+		logger.Warn("Failed to delete TTS role grant journal receipt for guild %s user %s role %s after durable grant delete: %v", guildID, userID, roleID, err)
+	}
 	if err := b.refreshTTSAccessGuildTrackedGrantInterest(guildID); err != nil {
 		logger.Warn("Failed to refresh TTS grant interest for guild %s after tracked-grant delete: %v", guildID, err)
+	}
+	return nil
+}
+
+func (b *Bot) deleteTTSRoleGrantRowOnly(guildID, userID, roleID string) error {
+	if b.deleteTTSRoleGrantFn != nil {
+		return b.deleteTTSRoleGrantFn(guildID, userID, roleID)
+	}
+	if b.db == nil {
+		return fmt.Errorf("database is unavailable")
+	}
+	return b.db.DeleteTTSRoleGrant(guildID, userID, roleID)
+}
+
+func (b *Bot) deleteTTSRoleGrantRecovery(guildID, userID, roleID string) error {
+	if b.deleteTTSRoleGrantRecoveryFn != nil {
+		if err := b.deleteTTSRoleGrantRecoveryFn(guildID, userID, roleID); err != nil {
+			return err
+		}
+		if err := b.refreshTTSAccessGuildTrackedGrantInterest(guildID); err != nil {
+			logger.Warn("Failed to refresh TTS grant interest for guild %s after tracked-grant recovery delete: %v", guildID, err)
+		}
+		return nil
+	}
+	if b.db == nil {
+		return fmt.Errorf("database is unavailable")
+	}
+	if err := b.db.DeleteTTSRoleGrantRecovery(guildID, userID, roleID); err != nil {
+		return err
+	}
+	if err := b.refreshTTSAccessGuildTrackedGrantInterest(guildID); err != nil {
+		logger.Warn("Failed to refresh TTS grant interest for guild %s after tracked-grant recovery delete: %v", guildID, err)
+	}
+	return nil
+}
+
+func (b *Bot) deleteTTSRoleGrantReceipt(guildID, userID, roleID string) error {
+	if b.deleteTTSRoleGrantReceiptFn != nil {
+		if err := b.deleteTTSRoleGrantReceiptFn(guildID, userID, roleID); err != nil {
+			return err
+		}
+		if err := b.refreshTTSAccessGuildTrackedGrantInterest(guildID); err != nil {
+			logger.Warn("Failed to refresh TTS grant interest for guild %s after tracked-grant receipt delete: %v", guildID, err)
+		}
+		return nil
+	}
+	if b.db == nil {
+		return fmt.Errorf("database is unavailable")
+	}
+	if err := b.db.DeleteTTSRoleGrantReceipt(guildID, userID, roleID); err != nil {
+		return err
+	}
+	if err := b.refreshTTSAccessGuildTrackedGrantInterest(guildID); err != nil {
+		logger.Warn("Failed to refresh TTS grant interest for guild %s after tracked-grant receipt delete: %v", guildID, err)
+	}
+	return nil
+}
+
+func (b *Bot) deleteTTSRoleGrantJournalReceipt(guildID, userID, roleID string) error {
+	if b.deleteTTSRoleGrantJournalReceiptFn != nil {
+		if err := b.deleteTTSRoleGrantJournalReceiptFn(guildID, userID, roleID); err != nil {
+			return err
+		}
+		if err := b.refreshTTSAccessGuildTrackedGrantInterest(guildID); err != nil {
+			logger.Warn("Failed to refresh TTS grant interest for guild %s after tracked-grant journal receipt delete: %v", guildID, err)
+		}
+		return nil
+	}
+	b.ttsRoleGrantJournalMux.Lock()
+	receipts, err := readTTSRoleGrantJournal(ttsRoleGrantJournalPath())
+	if err != nil {
+		b.ttsRoleGrantJournalMux.Unlock()
+		return err
+	}
+	filtered := make([]*models.TTSRoleGrantReceipt, 0, len(receipts))
+	for _, receipt := range receipts {
+		if receipt != nil && receipt.GuildID == guildID && receipt.UserID == userID && receipt.RoleID == roleID {
+			continue
+		}
+		filtered = append(filtered, receipt)
+	}
+	if err := writeTTSRoleGrantJournal(ttsRoleGrantJournalPath(), filtered); err != nil {
+		b.ttsRoleGrantJournalMux.Unlock()
+		return err
+	}
+	b.ttsRoleGrantJournalMux.Unlock()
+	if err := b.refreshTTSAccessGuildTrackedGrantInterest(guildID); err != nil {
+		logger.Warn("Failed to refresh TTS grant interest for guild %s after tracked-grant journal receipt delete: %v", guildID, err)
 	}
 	return nil
 }
@@ -1788,7 +2271,19 @@ func (b *Bot) loadPersistentTTSAccessData() error {
 	if err != nil {
 		return fmt.Errorf("failed to list TTS role grant guild IDs: %w", err)
 	}
-	b.replaceTTSAccessInterestedGuilds(buildTTSAccessInterestedGuilds(configs, grantGuildIDs))
+	recoveryGuildIDs, err := b.listAllTTSRoleGrantRecoveryGuildIDs()
+	if err != nil {
+		return fmt.Errorf("failed to list TTS role grant recovery guild IDs: %w", err)
+	}
+	receiptGuildIDs, err := b.listAllTTSRoleGrantReceiptGuildIDs()
+	if err != nil {
+		return fmt.Errorf("failed to list TTS role grant receipt guild IDs: %w", err)
+	}
+	journalGuildIDs, err := b.listAllTTSRoleGrantJournalGuildIDs()
+	if err != nil {
+		return fmt.Errorf("failed to list TTS role grant journal guild IDs: %w", err)
+	}
+	b.replaceTTSAccessInterestedGuilds(buildTTSAccessInterestedGuilds(configs, grantGuildIDs, recoveryGuildIDs, receiptGuildIDs, journalGuildIDs))
 
 	scheduledGuilds := make(map[string]struct{})
 	for _, config := range configs {
@@ -1805,6 +2300,36 @@ func (b *Bot) loadPersistentTTSAccessData() error {
 		b.scheduleGuildTTSAccessSnapshotReconcile(guildID, nil)
 	}
 	for _, guildID := range grantGuildIDs {
+		guildID = strings.TrimSpace(guildID)
+		if guildID == "" {
+			continue
+		}
+		if _, ok := scheduledGuilds[guildID]; ok {
+			continue
+		}
+		b.scheduleGuildTTSAccessSnapshotReconcile(guildID, nil)
+	}
+	for _, guildID := range recoveryGuildIDs {
+		guildID = strings.TrimSpace(guildID)
+		if guildID == "" {
+			continue
+		}
+		if _, ok := scheduledGuilds[guildID]; ok {
+			continue
+		}
+		b.scheduleGuildTTSAccessSnapshotReconcile(guildID, nil)
+	}
+	for _, guildID := range receiptGuildIDs {
+		guildID = strings.TrimSpace(guildID)
+		if guildID == "" {
+			continue
+		}
+		if _, ok := scheduledGuilds[guildID]; ok {
+			continue
+		}
+		b.scheduleGuildTTSAccessSnapshotReconcile(guildID, nil)
+	}
+	for _, guildID := range journalGuildIDs {
 		guildID = strings.TrimSpace(guildID)
 		if guildID == "" {
 			continue
@@ -1861,15 +2386,30 @@ func (b *Bot) reconcileGuildTTSAccessWithContextAndSkipSet(ctx context.Context, 
 	if err != nil {
 		return fmt.Errorf("failed to list tracked TTS role grants for guild %s: %w", guildID, err)
 	}
+	recoveryGrants, err := b.listTTSRoleGrantRecoveries(guildID)
+	if err != nil {
+		return fmt.Errorf("failed to list TTS role grant recoveries for guild %s: %w", guildID, err)
+	}
+	receiptGrants, err := b.listTTSRoleGrantReceipts(guildID)
+	if err != nil {
+		return fmt.Errorf("failed to list TTS role grant receipts for guild %s: %w", guildID, err)
+	}
+	journalReceipts, err := b.listTTSRoleGrantJournalReceipts(guildID)
+	if err != nil {
+		return fmt.Errorf("failed to list TTS role grant journal receipts for guild %s: %w", guildID, err)
+	}
 
 	active, externalBotUserID, chatRoleID := activeTTSAccessConfigIDs(config)
 	desiredMembers := make(map[string]*discordgo.Member)
 	unresolvedDesiredUsers := make(map[string]struct{})
+	desiredMemberResolutionIncomplete := false
 	if active {
-		desiredMembers, unresolvedDesiredUsers, _, err = b.computeDesiredTTSAccessMembers(ctx, guildID, externalBotUserID)
+		desiredMembers, unresolvedDesiredUsers, _, desiredMemberResolutionIncomplete, err = b.computeDesiredTTSAccessMembers(ctx, guildID, externalBotUserID)
 		if err != nil {
 			if b.shouldTreatMissingTTSAccessGuildAsInactive(guildID, err) {
 				active = false
+			} else if stdErrors.Is(err, errTTSAccessCachedGuildStateUnavailable) {
+				return &retryableTTSAccessMemberResolutionError{guildID: guildID}
 			} else {
 				return err
 			}
@@ -1882,16 +2422,23 @@ func (b *Bot) reconcileGuildTTSAccessWithContextAndSkipSet(ctx context.Context, 
 	}
 	trackedGrantCleanupAllowed := !active || allowTrackedGrantCleanup
 	existingChatRoleGrantByUser := make(map[string]*models.TTSRoleGrant, len(trackedGrants))
+	existingGrantByKey := make(map[string]*models.TTSRoleGrant, len(trackedGrants))
+	existingGrantIndexByKey := make(map[string]int, len(trackedGrants))
+	seenGrantKeys := make(map[string]struct{}, len(trackedGrants)+len(recoveryGrants)+len(receiptGrants)+len(journalReceipts))
+	recoveryGrantKeys := make(map[string]struct{}, len(recoveryGrants))
+	receiptGrantKeys := make(map[string]struct{}, len(receiptGrants))
+	journalReceiptKeys := make(map[string]struct{}, len(journalReceipts))
 
 	var retryableCleanupErr error
 	nonRetryableCleanupGrantIDs := make(map[string]struct{})
-	for _, grant := range trackedGrants {
+	for idx, grant := range trackedGrants {
 		if grant == nil {
 			continue
 		}
 
 		grantUserID := strings.TrimSpace(grant.UserID)
 		grantRoleID := strings.TrimSpace(grant.RoleID)
+		grantKey := trackedTTSRoleGrantKey(grantUserID, grantRoleID)
 		grantState := strings.TrimSpace(grant.State)
 		if grantState == "" {
 			grantState = models.TTSRoleGrantStateTracked
@@ -1900,53 +2447,181 @@ func (b *Bot) reconcileGuildTTSAccessWithContextAndSkipSet(ctx context.Context, 
 		if grantUserID == "" || grantRoleID == "" {
 			return fmt.Errorf("tracked TTS role grant for guild %s is missing user or role ID", guildID)
 		}
-		if grantState != models.TTSRoleGrantStatePending && grantState != models.TTSRoleGrantStateTracked && grantState != models.TTSRoleGrantStateUnconfirmed {
+		if grantState != models.TTSRoleGrantStatePending && grantState != models.TTSRoleGrantStateTracked && grantState != models.TTSRoleGrantStateIntentOnly && grantState != models.TTSRoleGrantStateUnconfirmed && grantState != models.TTSRoleGrantStateAppliedUnconfirmed {
 			return fmt.Errorf("tracked TTS role grant for guild %s has invalid state %q", guildID, grantState)
 		}
+		existingGrantByKey[grantKey] = grant
+		existingGrantIndexByKey[grantKey] = idx
 		if active && grantRoleID == chatRoleID {
 			existingChatRoleGrantByUser[grantUserID] = grant
 		}
+		seenGrantKeys[grantKey] = struct{}{}
+	}
+	for _, recovery := range recoveryGrants {
+		if recovery == nil {
+			continue
+		}
+		recoveryUserID := strings.TrimSpace(recovery.UserID)
+		recoveryRoleID := strings.TrimSpace(recovery.RoleID)
+		if recoveryUserID == "" || recoveryRoleID == "" {
+			continue
+		}
+		recoveryKey := trackedTTSRoleGrantKey(recoveryUserID, recoveryRoleID)
+		if _, exists := seenGrantKeys[recoveryKey]; exists {
+			if existing := existingGrantByKey[recoveryKey]; existing != nil && (existing.State == models.TTSRoleGrantStateIntentOnly || existing.State == models.TTSRoleGrantStateUnconfirmed) {
+				if err := b.deleteTTSRoleGrantRowOnly(guildID, existing.UserID, existing.RoleID); err != nil {
+					logger.Warn("Failed to replace weaker TTS role grant row for guild %s user %s role %s with recovery tier: %v", guildID, existing.UserID, existing.RoleID, err)
+					continue
+				}
+				if idx, ok := existingGrantIndexByKey[recoveryKey]; ok {
+					trackedGrants[idx] = nil
+				}
+				delete(existingGrantByKey, recoveryKey)
+				delete(existingGrantIndexByKey, recoveryKey)
+				delete(seenGrantKeys, recoveryKey)
+				if active && recoveryRoleID == chatRoleID {
+					delete(existingChatRoleGrantByUser, recoveryUserID)
+				}
+			} else {
+				if err := b.deleteTTSRoleGrantRecovery(guildID, recoveryUserID, recoveryRoleID); err != nil {
+					logger.Warn("Failed to delete stale TTS role grant recovery for guild %s user %s role %s while stronger tier already exists: %v", guildID, recoveryUserID, recoveryRoleID, err)
+				}
+				continue
+			}
+		}
+		synthetic := &models.TTSRoleGrant{GuildID: recovery.GuildID, UserID: recovery.UserID, RoleID: recovery.RoleID, State: recovery.State, CreatedAt: recovery.CreatedAt, UpdatedAt: recovery.UpdatedAt}
+		trackedGrants = append(trackedGrants, synthetic)
+		recoveryGrantKeys[recoveryKey] = struct{}{}
+		seenGrantKeys[recoveryKey] = struct{}{}
+		if active && recoveryRoleID == chatRoleID {
+			existingChatRoleGrantByUser[recoveryUserID] = synthetic
+		}
+	}
+	for _, receipt := range receiptGrants {
+		if receipt == nil {
+			continue
+		}
+		receiptUserID := strings.TrimSpace(receipt.UserID)
+		receiptRoleID := strings.TrimSpace(receipt.RoleID)
+		if receiptUserID == "" || receiptRoleID == "" {
+			continue
+		}
+		receiptKey := trackedTTSRoleGrantKey(receiptUserID, receiptRoleID)
+		if _, exists := seenGrantKeys[receiptKey]; exists {
+			if existing := existingGrantByKey[receiptKey]; existing != nil && (existing.State == models.TTSRoleGrantStateIntentOnly || existing.State == models.TTSRoleGrantStateUnconfirmed) {
+				if err := b.deleteTTSRoleGrantRowOnly(guildID, existing.UserID, existing.RoleID); err != nil {
+					logger.Warn("Failed to replace weaker TTS role grant row for guild %s user %s role %s with receipt tier: %v", guildID, existing.UserID, existing.RoleID, err)
+					continue
+				}
+				if idx, ok := existingGrantIndexByKey[receiptKey]; ok {
+					trackedGrants[idx] = nil
+				}
+				delete(existingGrantByKey, receiptKey)
+				delete(existingGrantIndexByKey, receiptKey)
+				delete(seenGrantKeys, receiptKey)
+				if active && receiptRoleID == chatRoleID {
+					delete(existingChatRoleGrantByUser, receiptUserID)
+				}
+			} else {
+				if err := b.deleteTTSRoleGrantReceipt(guildID, receiptUserID, receiptRoleID); err != nil {
+					logger.Warn("Failed to delete stale TTS role grant receipt for guild %s user %s role %s while stronger tier already exists: %v", guildID, receiptUserID, receiptRoleID, err)
+				}
+				continue
+			}
+		}
+		synthetic := &models.TTSRoleGrant{GuildID: receipt.GuildID, UserID: receipt.UserID, RoleID: receipt.RoleID, State: receipt.State, CreatedAt: receipt.CreatedAt, UpdatedAt: receipt.UpdatedAt}
+		trackedGrants = append(trackedGrants, synthetic)
+		receiptGrantKeys[receiptKey] = struct{}{}
+		seenGrantKeys[receiptKey] = struct{}{}
+		if active && receiptRoleID == chatRoleID {
+			existingChatRoleGrantByUser[receiptUserID] = synthetic
+		}
+	}
+	for _, receipt := range journalReceipts {
+		if receipt == nil {
+			continue
+		}
+		receiptUserID := strings.TrimSpace(receipt.UserID)
+		receiptRoleID := strings.TrimSpace(receipt.RoleID)
+		if receiptUserID == "" || receiptRoleID == "" {
+			continue
+		}
+		receiptKey := trackedTTSRoleGrantKey(receiptUserID, receiptRoleID)
+		if _, exists := seenGrantKeys[receiptKey]; exists {
+			if existing := existingGrantByKey[receiptKey]; existing != nil && (existing.State == models.TTSRoleGrantStateIntentOnly || existing.State == models.TTSRoleGrantStateUnconfirmed) {
+				if err := b.deleteTTSRoleGrantRowOnly(guildID, existing.UserID, existing.RoleID); err != nil {
+					logger.Warn("Failed to replace weaker TTS role grant row for guild %s user %s role %s with journal tier: %v", guildID, existing.UserID, existing.RoleID, err)
+					continue
+				}
+				if idx, ok := existingGrantIndexByKey[receiptKey]; ok {
+					trackedGrants[idx] = nil
+				}
+				delete(existingGrantByKey, receiptKey)
+				delete(existingGrantIndexByKey, receiptKey)
+				delete(seenGrantKeys, receiptKey)
+				if active && receiptRoleID == chatRoleID {
+					delete(existingChatRoleGrantByUser, receiptUserID)
+				}
+			} else {
+				if err := b.deleteTTSRoleGrantJournalReceipt(guildID, receiptUserID, receiptRoleID); err != nil {
+					logger.Warn("Failed to delete stale TTS role grant journal receipt for guild %s user %s role %s while stronger tier already exists: %v", guildID, receiptUserID, receiptRoleID, err)
+				}
+				continue
+			}
+		}
+		synthetic := &models.TTSRoleGrant{GuildID: receipt.GuildID, UserID: receipt.UserID, RoleID: receipt.RoleID, State: receipt.State, CreatedAt: receipt.CreatedAt, UpdatedAt: receipt.UpdatedAt}
+		trackedGrants = append(trackedGrants, synthetic)
+		journalReceiptKeys[receiptKey] = struct{}{}
+		seenGrantKeys[receiptKey] = struct{}{}
+		if active && receiptRoleID == chatRoleID {
+			existingChatRoleGrantByUser[receiptUserID] = synthetic
+		}
 	}
 
+	var retryableAddErr error
 	if active {
 		for userID, member := range desiredMembers {
 			if err := ctx.Err(); err != nil {
 				return err
 			}
-			if member == nil {
-				return fmt.Errorf("failed to resolve cached member %s in guild %s", userID, guildID)
-			}
-			if _, unresolved := unresolvedDesiredUsers[userID]; unresolved {
-				continue
-			}
-
 			existingGrant := existingChatRoleGrantByUser[userID]
+			_, unresolved := unresolvedDesiredUsers[userID]
+			if member == nil {
+				if !unresolved {
+					return fmt.Errorf("failed to resolve cached member %s in guild %s", userID, guildID)
+				}
+			}
 
-			if memberHasRole(member, chatRoleID) {
+			if !unresolved && member != nil && memberHasRole(member, chatRoleID) {
 				if existingGrant != nil && existingGrant.State == models.TTSRoleGrantStatePending {
 					if err := b.upsertTTSRoleGrant(&models.TTSRoleGrant{GuildID: guildID, UserID: userID, RoleID: chatRoleID, State: models.TTSRoleGrantStateTracked}); err != nil {
 						logger.Warn("Failed to promote pending TTS role grant for user %s in guild %s during reconcile: %v", userID, guildID, err)
+						if retryableAddErr == nil {
+							retryableAddErr = &retryableTTSRoleGrantAddError{guildID: guildID, err: err}
+						}
 					} else {
 						existingGrant.State = models.TTSRoleGrantStateTracked
+						if _, exists := existingChatRoleGrantByUser[userID]; !exists {
+							existingChatRoleGrantByUser[userID] = existingGrant
+							trackedGrants = append(trackedGrants, existingGrant)
+						}
 					}
 				}
 				continue
 			}
 
+			persistedGrant := false
 			if existingGrant == nil {
-				existingGrant = &models.TTSRoleGrant{GuildID: guildID, UserID: userID, RoleID: chatRoleID, State: models.TTSRoleGrantStateUnconfirmed}
+				existingGrant = &models.TTSRoleGrant{GuildID: guildID, UserID: userID, RoleID: chatRoleID, State: models.TTSRoleGrantStateIntentOnly}
 				if err := b.upsertTTSRoleGrant(existingGrant); err != nil {
-					logger.Warn("Failed to persist unconfirmed TTS role grant for user %s in guild %s before Discord add: %v", userID, guildID, err)
-					continue
+					logger.Warn("Failed to persist intent-only TTS role grant for user %s in guild %s before Discord add: %v", userID, guildID, err)
+				} else {
+					persistedGrant = true
+					trackedGrants = append(trackedGrants, existingGrant)
+					existingChatRoleGrantByUser[userID] = existingGrant
 				}
-				trackedGrants = append(trackedGrants, existingGrant)
-				existingChatRoleGrantByUser[userID] = existingGrant
-			} else if existingGrant.State == models.TTSRoleGrantStateTracked {
-				if err := b.upsertTTSRoleGrant(&models.TTSRoleGrant{GuildID: guildID, UserID: userID, RoleID: chatRoleID, State: models.TTSRoleGrantStatePending}); err != nil {
-					logger.Warn("Failed to mark TTS role grant pending for user %s in guild %s before Discord add: %v", userID, guildID, err)
-					continue
-				}
-				existingGrant.State = models.TTSRoleGrantStatePending
+			} else {
+				persistedGrant = true
 			}
 
 			if err := ctx.Err(); err != nil {
@@ -1954,7 +2629,37 @@ func (b *Bot) reconcileGuildTTSAccessWithContextAndSkipSet(ctx context.Context, 
 			}
 			if err := b.addMemberRole(guildID, userID, chatRoleID); err != nil {
 				logger.Warn("Failed to add TTS chat role %s to user %s in guild %s during reconcile: %v", chatRoleID, userID, guildID, err)
-				if !shouldPreservePendingTTSRoleGrantOnAddError(err) {
+				if shouldPreservePendingTTSRoleGrantOnAddError(err) && retryableAddErr == nil {
+					retryableAddErr = &retryableTTSRoleGrantAddError{guildID: guildID, err: err}
+				}
+				if shouldPreservePendingTTSRoleGrantOnAddError(err) {
+					if existingGrant == nil || existingGrant.State == models.TTSRoleGrantStateIntentOnly || existingGrant.State == models.TTSRoleGrantStateUnconfirmed {
+						if pendingErr := b.upsertTTSRoleGrant(&models.TTSRoleGrant{GuildID: guildID, UserID: userID, RoleID: chatRoleID, State: models.TTSRoleGrantStateUnconfirmed}); pendingErr != nil {
+							logger.Warn("Failed to mark TTS role grant unconfirmed for user %s in guild %s after ambiguous add failure: %v", userID, guildID, pendingErr)
+							if !persistedGrant {
+								if recoveryErr := b.upsertTTSRoleGrantRecovery(&models.TTSRoleGrantRecovery{GuildID: guildID, UserID: userID, RoleID: chatRoleID, State: models.TTSRoleGrantStateUnconfirmed}); recoveryErr != nil {
+									logger.Warn("Failed to persist unconfirmed recovery TTS role grant %s for user %s in guild %s after ambiguous add failure: %v", chatRoleID, userID, guildID, recoveryErr)
+									if receiptErr := b.upsertTTSRoleGrantReceipt(&models.TTSRoleGrantReceipt{GuildID: guildID, UserID: userID, RoleID: chatRoleID, State: models.TTSRoleGrantStateUnconfirmed}); receiptErr != nil {
+										logger.Warn("Failed to persist unconfirmed receipt TTS role grant %s for user %s in guild %s after recovery-marker failure: %v", chatRoleID, userID, guildID, receiptErr)
+										if journalErr := b.upsertTTSRoleGrantJournalReceipt(&models.TTSRoleGrantReceipt{GuildID: guildID, UserID: userID, RoleID: chatRoleID, State: models.TTSRoleGrantStateUnconfirmed}); journalErr != nil {
+											logger.Warn("Failed to persist unconfirmed journal TTS role grant %s for user %s in guild %s after receipt failure: %v", chatRoleID, userID, guildID, journalErr)
+										}
+									}
+								} else {
+									existingGrant.State = models.TTSRoleGrantStateUnconfirmed
+									trackedGrants = append(trackedGrants, existingGrant)
+									existingChatRoleGrantByUser[userID] = existingGrant
+								}
+							}
+						} else {
+							existingGrant.State = models.TTSRoleGrantStateUnconfirmed
+							if _, exists := existingChatRoleGrantByUser[userID]; !exists {
+								trackedGrants = append(trackedGrants, existingGrant)
+								existingChatRoleGrantByUser[userID] = existingGrant
+							}
+						}
+					}
+				} else {
 					if err := b.deleteTTSRoleGrant(guildID, userID, chatRoleID); err != nil {
 						return fmt.Errorf("failed to clear TTS role grant ownership %s for user %s in guild %s after definitive add failure: %w", chatRoleID, userID, guildID, err)
 					}
@@ -1968,32 +2673,103 @@ func (b *Bot) reconcileGuildTTSAccessWithContextAndSkipSet(ctx context.Context, 
 				}
 				continue
 			}
-			if err := b.upsertTTSRoleGrant(&models.TTSRoleGrant{GuildID: guildID, UserID: userID, RoleID: chatRoleID, State: models.TTSRoleGrantStateTracked}); err != nil {
-				logger.Warn("Failed to track TTS role grant for user %s in guild %s during reconcile; attempting role rollback: %v", userID, guildID, err)
-				if rollbackErr := b.removeMemberRole(guildID, userID, chatRoleID); rollbackErr != nil {
-					logger.Warn("Failed to roll back TTS chat role %s for user %s in guild %s after tracked grant write failure: %v", chatRoleID, userID, guildID, rollbackErr)
-					if existingGrant.State == models.TTSRoleGrantStateUnconfirmed {
-						if pendingErr := b.upsertTTSRoleGrant(&models.TTSRoleGrant{GuildID: guildID, UserID: userID, RoleID: chatRoleID, State: models.TTSRoleGrantStatePending}); pendingErr != nil {
-							logger.Warn("Failed to preserve confirmed pending TTS role grant for user %s in guild %s after rollback failure: %v", userID, guildID, pendingErr)
-						} else {
-							existingGrant.State = models.TTSRoleGrantStatePending
+			if unresolved {
+				if existingGrant == nil || existingGrant.State == models.TTSRoleGrantStateIntentOnly || existingGrant.State == models.TTSRoleGrantStateUnconfirmed {
+					if err := b.upsertTTSRoleGrant(&models.TTSRoleGrant{GuildID: guildID, UserID: userID, RoleID: chatRoleID, State: models.TTSRoleGrantStateAppliedUnconfirmed}); err != nil {
+						logger.Warn("Failed to mark unresolved TTS role grant applied-unconfirmed for user %s in guild %s after Discord add: %v", userID, guildID, err)
+						persistedFallback := false
+						if !persistedGrant {
+							if recoveryErr := b.upsertTTSRoleGrantRecovery(&models.TTSRoleGrantRecovery{GuildID: guildID, UserID: userID, RoleID: chatRoleID, State: models.TTSRoleGrantStateAppliedUnconfirmed}); recoveryErr != nil {
+								logger.Warn("Failed to persist unresolved recovery TTS role grant %s for user %s in guild %s after applied-unconfirmed write failure: %v", chatRoleID, userID, guildID, recoveryErr)
+								if receiptErr := b.upsertTTSRoleGrantReceipt(&models.TTSRoleGrantReceipt{GuildID: guildID, UserID: userID, RoleID: chatRoleID, State: models.TTSRoleGrantStateAppliedUnconfirmed}); receiptErr != nil {
+									logger.Warn("Failed to persist unresolved receipt TTS role grant %s for user %s in guild %s after recovery-marker failure: %v", chatRoleID, userID, guildID, receiptErr)
+									if journalErr := b.upsertTTSRoleGrantJournalReceipt(&models.TTSRoleGrantReceipt{GuildID: guildID, UserID: userID, RoleID: chatRoleID, State: models.TTSRoleGrantStateAppliedUnconfirmed}); journalErr != nil {
+										logger.Warn("Failed to persist unresolved journal TTS role grant %s for user %s in guild %s after receipt failure: %v", chatRoleID, userID, guildID, journalErr)
+									} else {
+										persistedFallback = true
+									}
+								} else {
+									existingGrant.State = models.TTSRoleGrantStateAppliedUnconfirmed
+									trackedGrants = append(trackedGrants, existingGrant)
+									existingChatRoleGrantByUser[userID] = existingGrant
+									persistedFallback = true
+								}
+							} else {
+								existingGrant.State = models.TTSRoleGrantStateAppliedUnconfirmed
+								trackedGrants = append(trackedGrants, existingGrant)
+								existingChatRoleGrantByUser[userID] = existingGrant
+								persistedFallback = true
+							}
 						}
-					}
-					continue
-				}
-				if err := b.deleteTTSRoleGrant(guildID, userID, chatRoleID); err != nil {
-					return fmt.Errorf("failed to delete TTS role grant ownership %s for user %s in guild %s after tracked promotion failure: %w", chatRoleID, userID, guildID, err)
-				}
-				delete(existingChatRoleGrantByUser, userID)
-				for idx, grant := range trackedGrants {
-					if grant == existingGrant {
-						trackedGrants = append(trackedGrants[:idx], trackedGrants[idx+1:]...)
-						break
+						if !persistedFallback && retryableAddErr == nil {
+							retryableAddErr = &retryableTTSRoleGrantAddError{guildID: guildID, err: err}
+						}
+					} else {
+						existingGrant.State = models.TTSRoleGrantStateAppliedUnconfirmed
+						if !persistedGrant && existingChatRoleGrantByUser[userID] == nil {
+							trackedGrants = append(trackedGrants, existingGrant)
+							existingChatRoleGrantByUser[userID] = existingGrant
+						}
 					}
 				}
 				continue
 			}
+			if existingGrant != nil && (existingGrant.State == models.TTSRoleGrantStateIntentOnly || existingGrant.State == models.TTSRoleGrantStateUnconfirmed) {
+				if pendingErr := b.upsertTTSRoleGrant(&models.TTSRoleGrant{GuildID: guildID, UserID: userID, RoleID: chatRoleID, State: models.TTSRoleGrantStatePending}); pendingErr != nil {
+					logger.Warn("Failed to mark TTS role grant pending for user %s in guild %s after Discord add: %v", userID, guildID, pendingErr)
+					if retryableAddErr == nil {
+						retryableAddErr = &retryableTTSRoleGrantAddError{guildID: guildID, err: pendingErr}
+					}
+				} else {
+					existingGrant.State = models.TTSRoleGrantStatePending
+					if _, exists := existingChatRoleGrantByUser[userID]; !exists {
+						trackedGrants = append(trackedGrants, existingGrant)
+						existingChatRoleGrantByUser[userID] = existingGrant
+					}
+				}
+			}
+			if err := b.upsertTTSRoleGrant(&models.TTSRoleGrant{GuildID: guildID, UserID: userID, RoleID: chatRoleID, State: models.TTSRoleGrantStateTracked}); err != nil {
+				logger.Warn("Failed to track TTS role grant for user %s in guild %s during reconcile; preserving role for recovery: %v", userID, guildID, err)
+				if pendingErr := b.upsertTTSRoleGrant(&models.TTSRoleGrant{GuildID: guildID, UserID: userID, RoleID: chatRoleID, State: models.TTSRoleGrantStatePending}); pendingErr != nil {
+					logger.Warn("Failed to preserve pending TTS role grant for user %s in guild %s after tracked write failure: %v", userID, guildID, pendingErr)
+					persistedFallback := false
+					if !persistedGrant {
+						if recoveryErr := b.upsertTTSRoleGrantRecovery(&models.TTSRoleGrantRecovery{GuildID: guildID, UserID: userID, RoleID: chatRoleID, State: models.TTSRoleGrantStatePending}); recoveryErr != nil {
+							logger.Warn("Failed to persist tracked recovery TTS role grant %s for user %s in guild %s after tracked write failure: %v", chatRoleID, userID, guildID, recoveryErr)
+							if receiptErr := b.upsertTTSRoleGrantReceipt(&models.TTSRoleGrantReceipt{GuildID: guildID, UserID: userID, RoleID: chatRoleID, State: models.TTSRoleGrantStatePending}); receiptErr != nil {
+								logger.Warn("Failed to persist tracked receipt TTS role grant %s for user %s in guild %s after recovery-marker failure: %v", chatRoleID, userID, guildID, receiptErr)
+								if journalErr := b.upsertTTSRoleGrantJournalReceipt(&models.TTSRoleGrantReceipt{GuildID: guildID, UserID: userID, RoleID: chatRoleID, State: models.TTSRoleGrantStatePending}); journalErr != nil {
+									logger.Warn("Failed to persist tracked journal TTS role grant %s for user %s in guild %s after receipt failure: %v", chatRoleID, userID, guildID, journalErr)
+								} else {
+									persistedFallback = true
+								}
+							} else {
+								existingGrant.State = models.TTSRoleGrantStatePending
+								trackedGrants = append(trackedGrants, existingGrant)
+								existingChatRoleGrantByUser[userID] = existingGrant
+								persistedFallback = true
+							}
+						} else {
+							existingGrant.State = models.TTSRoleGrantStatePending
+							trackedGrants = append(trackedGrants, existingGrant)
+							existingChatRoleGrantByUser[userID] = existingGrant
+							persistedFallback = true
+						}
+					}
+					if !persistedFallback && retryableAddErr == nil {
+						retryableAddErr = &retryableTTSRoleGrantAddError{guildID: guildID, err: err}
+					}
+				}
+				if retryableAddErr == nil && existingGrant.State != models.TTSRoleGrantStatePending {
+					retryableAddErr = &retryableTTSRoleGrantAddError{guildID: guildID, err: err}
+				}
+				continue
+			}
 			existingGrant.State = models.TTSRoleGrantStateTracked
+			if !persistedGrant && existingChatRoleGrantByUser[userID] == nil {
+				trackedGrants = append(trackedGrants, existingGrant)
+				existingChatRoleGrantByUser[userID] = existingGrant
+			}
 		}
 	}
 
@@ -2025,9 +2801,19 @@ func (b *Bot) reconcileGuildTTSAccessWithContextAndSkipSet(ctx context.Context, 
 		if _, skipped := skippedTrackedGrantIDs[grantKey]; skipped {
 			continue
 		}
-		if grant.State == models.TTSRoleGrantStateUnconfirmed {
-			if err := b.deleteTTSRoleGrant(guildID, grantUserID, grantRoleID); err != nil {
-				return fmt.Errorf("failed to delete unconfirmed TTS role grant %s for user %s in guild %s: %w", grantRoleID, grantUserID, guildID, err)
+		if grant.State == models.TTSRoleGrantStateIntentOnly || grant.State == models.TTSRoleGrantStateUnconfirmed || grant.State == models.TTSRoleGrantStateAppliedUnconfirmed {
+			var err error
+			if _, isRecovery := recoveryGrantKeys[grantKey]; isRecovery {
+				err = b.deleteTTSRoleGrantRecovery(guildID, grantUserID, grantRoleID)
+			} else if _, isReceipt := receiptGrantKeys[grantKey]; isReceipt {
+				err = b.deleteTTSRoleGrantReceipt(guildID, grantUserID, grantRoleID)
+			} else if _, isJournal := journalReceiptKeys[grantKey]; isJournal {
+				err = b.deleteTTSRoleGrantJournalReceipt(guildID, grantUserID, grantRoleID)
+			} else {
+				err = b.deleteTTSRoleGrant(guildID, grantUserID, grantRoleID)
+			}
+			if err != nil {
+				return fmt.Errorf("failed to delete non-owning TTS role grant %s for user %s in guild %s: %w", grantRoleID, grantUserID, guildID, err)
 			}
 			continue
 		}
@@ -2050,7 +2836,17 @@ func (b *Bot) reconcileGuildTTSAccessWithContextAndSkipSet(ctx context.Context, 
 				continue
 			}
 		}
-		if err := b.deleteTTSRoleGrant(guildID, grantUserID, grantRoleID); err != nil {
+		var err error
+		if _, isRecovery := recoveryGrantKeys[grantKey]; isRecovery {
+			err = b.deleteTTSRoleGrantRecovery(guildID, grantUserID, grantRoleID)
+		} else if _, isReceipt := receiptGrantKeys[grantKey]; isReceipt {
+			err = b.deleteTTSRoleGrantReceipt(guildID, grantUserID, grantRoleID)
+		} else if _, isJournal := journalReceiptKeys[grantKey]; isJournal {
+			err = b.deleteTTSRoleGrantJournalReceipt(guildID, grantUserID, grantRoleID)
+		} else {
+			err = b.deleteTTSRoleGrant(guildID, grantUserID, grantRoleID)
+		}
+		if err != nil {
 			return fmt.Errorf("failed to delete tracked TTS role grant %s for user %s in guild %s: %w", grantRoleID, grantUserID, guildID, err)
 		}
 	}
@@ -2060,6 +2856,12 @@ func (b *Bot) reconcileGuildTTSAccessWithContextAndSkipSet(ctx context.Context, 
 			retryableCleanup.skippedTrackedGrantIDs = nonRetryableCleanupGrantIDs
 		}
 		return retryableCleanupErr
+	}
+	if retryableAddErr != nil {
+		return retryableAddErr
+	}
+	if active && desiredMemberResolutionIncomplete && shouldRetryIncompleteTTSAccessMemberResolution(ctx) {
+		return &retryableTTSAccessMemberResolutionError{guildID: guildID}
 	}
 
 	return nil
@@ -2319,24 +3121,24 @@ func activeTTSAccessConfigIDs(config *models.TTSChannel) (bool, string, string) 
 	return true, externalBotUserID, chatRoleID
 }
 
-func (b *Bot) computeDesiredTTSAccessMembers(ctx context.Context, guildID, externalBotUserID string) (map[string]*discordgo.Member, map[string]struct{}, bool, error) {
+func (b *Bot) computeDesiredTTSAccessMembers(ctx context.Context, guildID, externalBotUserID string) (map[string]*discordgo.Member, map[string]struct{}, bool, bool, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	externalBotUserID = strings.TrimSpace(externalBotUserID)
 	if externalBotUserID == "" {
-		return make(map[string]*discordgo.Member), make(map[string]struct{}), false, nil
+		return make(map[string]*discordgo.Member), make(map[string]struct{}), false, false, nil
 	}
 	if b.session == nil {
-		return nil, nil, false, fmt.Errorf("discord session is unavailable for guild %s TTS reconciliation", guildID)
+		return nil, nil, false, false, fmt.Errorf("discord session is unavailable for guild %s TTS reconciliation", guildID)
 	}
 	if b.session.State == nil {
-		return nil, nil, false, fmt.Errorf("discord session state is unavailable for guild %s TTS reconciliation", guildID)
+		return nil, nil, false, false, fmt.Errorf("discord session state is unavailable for guild %s TTS reconciliation", guildID)
 	}
 
 	guild, err := b.session.State.Guild(guildID)
 	if err != nil {
-		return nil, nil, false, fmt.Errorf("%w for guild %s: %v", errTTSAccessCachedGuildStateUnavailable, guildID, err)
+		return nil, nil, false, false, fmt.Errorf("%w for guild %s: %v", errTTSAccessCachedGuildStateUnavailable, guildID, err)
 	}
 
 	// Intended TTS access model:
@@ -2345,15 +3147,10 @@ func (b *Bot) computeDesiredTTSAccessMembers(ctx context.Context, guildID, exter
 	// 3) External bot leaves voice: eligibility expands back to all human voice participants.
 	// 4) When a human user leaves voice entirely, they become ineligible and their tracked access is revoked.
 	// 5) Users with unresolved member state stay out of grant/cleanup decisions until hydration catches up.
-	allHumanOccupants := make(map[string]*discordgo.Member)
-	allHumanUnresolvedOccupants := make(map[string]struct{})
-	channelHumanOccupants := make(map[string]map[string]*discordgo.Member)
-	channelHumanUnresolvedOccupants := make(map[string]map[string]struct{})
 	botChannelID := ""
-	memberResolutionIncomplete := false
 	for _, voiceState := range guild.VoiceStates {
 		if err := ctx.Err(); err != nil {
-			return nil, nil, false, err
+			return nil, nil, false, false, err
 		}
 		if voiceState == nil {
 			continue
@@ -2366,15 +3163,43 @@ func (b *Bot) computeDesiredTTSAccessMembers(ctx context.Context, guildID, exter
 		}
 		if userID == externalBotUserID {
 			botChannelID = channelID
+			break
+		}
+	}
+
+	allHumanOccupants := make(map[string]*discordgo.Member)
+	allHumanUnresolvedOccupants := make(map[string]struct{})
+	channelHumanOccupants := make(map[string]map[string]*discordgo.Member)
+	channelHumanUnresolvedOccupants := make(map[string]map[string]struct{})
+	memberResolutionIncomplete := false
+	desiredMemberResolutionIncomplete := false
+	for _, voiceState := range guild.VoiceStates {
+		if err := ctx.Err(); err != nil {
+			return nil, nil, false, false, err
+		}
+		if voiceState == nil {
 			continue
 		}
 
-		member, unresolved, err := b.cachedGuildMember(guildID, voiceState)
+		userID := strings.TrimSpace(voiceState.UserID)
+		channelID := strings.TrimSpace(voiceState.ChannelID)
+		if userID == "" || channelID == "" {
+			continue
+		}
+		if userID == externalBotUserID {
+			continue
+		}
+
+		allowHydration := botChannelID == "" || channelID == botChannelID
+		member, unresolved, err := b.cachedGuildMemberForTTSAccess(guildID, voiceState, allowHydration)
 		if err != nil {
-			return nil, nil, false, err
+			return nil, nil, false, false, err
 		}
 		if member == nil {
 			memberResolutionIncomplete = true
+			if allowHydration {
+				desiredMemberResolutionIncomplete = true
+			}
 			allHumanUnresolvedOccupants[userID] = struct{}{}
 			unresolvedOccupants := channelHumanUnresolvedOccupants[channelID]
 			if unresolvedOccupants == nil {
@@ -2386,6 +3211,9 @@ func (b *Bot) computeDesiredTTSAccessMembers(ctx context.Context, guildID, exter
 		}
 		if member.User == nil || strings.TrimSpace(member.User.ID) == "" {
 			memberResolutionIncomplete = true
+			if allowHydration {
+				desiredMemberResolutionIncomplete = true
+			}
 			allHumanUnresolvedOccupants[userID] = struct{}{}
 			unresolvedOccupants := channelHumanUnresolvedOccupants[channelID]
 			if unresolvedOccupants == nil {
@@ -2408,6 +3236,9 @@ func (b *Bot) computeDesiredTTSAccessMembers(ctx context.Context, guildID, exter
 		occupants[userID] = member
 		if unresolved {
 			memberResolutionIncomplete = true
+			if allowHydration {
+				desiredMemberResolutionIncomplete = true
+			}
 			allHumanUnresolvedOccupants[userID] = struct{}{}
 			unresolvedOccupants := channelHumanUnresolvedOccupants[channelID]
 			if unresolvedOccupants == nil {
@@ -2419,7 +3250,12 @@ func (b *Bot) computeDesiredTTSAccessMembers(ctx context.Context, guildID, exter
 	}
 
 	if botChannelID == "" {
-		return allHumanOccupants, allHumanUnresolvedOccupants, memberResolutionIncomplete, nil
+		for userID := range allHumanUnresolvedOccupants {
+			if _, alreadyDesired := allHumanOccupants[userID]; !alreadyDesired {
+				allHumanOccupants[userID] = nil
+			}
+		}
+		return allHumanOccupants, allHumanUnresolvedOccupants, memberResolutionIncomplete, desiredMemberResolutionIncomplete, nil
 	}
 
 	desiredMembers := make(map[string]*discordgo.Member)
@@ -2435,6 +3271,7 @@ func (b *Bot) computeDesiredTTSAccessMembers(ctx context.Context, guildID, exter
 	if unresolvedOccupants := channelHumanUnresolvedOccupants[botChannelID]; unresolvedOccupants != nil {
 		for userID := range unresolvedOccupants {
 			if _, alreadyDesired := desiredMembers[userID]; !alreadyDesired {
+				desiredMembers[userID] = nil
 				unresolvedDesiredUsers[userID] = struct{}{}
 			}
 		}
@@ -2445,10 +3282,14 @@ func (b *Bot) computeDesiredTTSAccessMembers(ctx context.Context, guildID, exter
 		}
 	}
 
-	return desiredMembers, unresolvedDesiredUsers, memberResolutionIncomplete, nil
+	return desiredMembers, unresolvedDesiredUsers, memberResolutionIncomplete, desiredMemberResolutionIncomplete, nil
 }
 
 func (b *Bot) cachedGuildMember(guildID string, voiceState *discordgo.VoiceState) (*discordgo.Member, bool, error) {
+	return b.cachedGuildMemberForTTSAccess(guildID, voiceState, true)
+}
+
+func (b *Bot) cachedGuildMemberForTTSAccess(guildID string, voiceState *discordgo.VoiceState, allowHydration bool) (*discordgo.Member, bool, error) {
 	if voiceState == nil {
 		return nil, false, fmt.Errorf("voice state is nil while reconciling guild %s", guildID)
 	}
@@ -2471,6 +3312,32 @@ func (b *Bot) cachedGuildMember(guildID string, voiceState *discordgo.VoiceState
 		if fallbackMember != nil && len(fallbackMember.Roles) > 0 {
 			return fallbackMember, false, nil
 		}
+		if allowHydration && len(cachedMember.Roles) == 0 && b.canHydrateSparseGuildMember(session) {
+			member, err := b.getGuildMemberFromSession(session, guildID, userID)
+			if err != nil {
+				if isDiscordRESTErrorCode(err, discordgo.ErrCodeUnknownMember) {
+					if fallbackMember != nil {
+						return fallbackMember, true, nil
+					}
+					return cachedMember, true, nil
+				}
+				if fallbackMember != nil {
+					return fallbackMember, true, nil
+				}
+				return cachedMember, true, nil
+			}
+			if member != nil {
+				if member.GuildID == "" {
+					member.GuildID = guildID
+				}
+				if session.State != nil {
+					if err := session.State.MemberAdd(member); err != nil {
+						logger.Warn("Failed to refresh cached sparse guild member %s in guild %s during TTS reconciliation: %v", userID, guildID, err)
+					}
+				}
+				return member, false, nil
+			}
+		}
 		return cachedMember, false, nil
 	}
 	if fallbackMember != nil && len(fallbackMember.Roles) > 0 {
@@ -2479,10 +3346,7 @@ func (b *Bot) cachedGuildMember(guildID string, voiceState *discordgo.VoiceState
 	if session == nil {
 		return nil, false, fmt.Errorf("discord session is unavailable for guild %s TTS reconciliation", guildID)
 	}
-	if fallbackMember != nil && hasResolvedVoiceStateMemberIdentity(fallbackMember) {
-		return fallbackMember, true, nil
-	}
-	if b.canHydrateSparseGuildMember(session) {
+	if allowHydration && b.canHydrateSparseGuildMember(session) {
 		member, err := b.getGuildMemberFromSession(session, guildID, userID)
 		if err != nil {
 			if isDiscordRESTErrorCode(err, discordgo.ErrCodeUnknownMember) {
@@ -2491,9 +3355,20 @@ func (b *Bot) cachedGuildMember(guildID string, voiceState *discordgo.VoiceState
 				}
 				return nil, true, nil
 			}
-			return nil, false, fmt.Errorf("hydrate sparse guild member %s in guild %s: %w", userID, guildID, err)
+			if fallbackMember != nil {
+				return fallbackMember, true, nil
+			}
+			return nil, true, nil
 		}
 		if member != nil {
+			if member.GuildID == "" {
+				member.GuildID = guildID
+			}
+			if session.State != nil {
+				if err := session.State.MemberAdd(member); err != nil {
+					logger.Warn("Failed to cache hydrated sparse guild member %s in guild %s during TTS reconciliation: %v", userID, guildID, err)
+				}
+			}
 			return member, false, nil
 		}
 	}
@@ -2513,6 +3388,14 @@ func (b *Bot) canHydrateSparseGuildMember(session *discordgo.Session) bool {
 	}
 
 	return session.Client != nil && session.Ratelimiter != nil
+}
+
+func shouldRetryIncompleteTTSAccessMemberResolution(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	value, _ := ctx.Value(ttsAccessRetryIncompleteMemberResolutionContextKey{}).(bool)
+	return value
 }
 
 func cloneVoiceStateMember(member *discordgo.Member, guildID string) *discordgo.Member {
@@ -2631,6 +3514,29 @@ func (b *Bot) scheduleGuildTTSAccessReconcileWithCleanupMode(guildID string, all
 	}(ctx)
 }
 
+func (b *Bot) scheduleDelayedGuildTTSAccessReconcile(guildID string, allowTrackedGrantCleanup bool, delay time.Duration) {
+	guildID = strings.TrimSpace(guildID)
+	if guildID == "" {
+		return
+	}
+
+	ctx := b.backgroundContext()
+	if ctx.Err() != nil {
+		return
+	}
+
+	go func(ctx context.Context) {
+		if !b.waitForCleanupDelay(ctx, delay) || ctx.Err() != nil {
+			return
+		}
+		if allowTrackedGrantCleanup {
+			b.scheduleGuildTTSAccessReconcile(guildID)
+			return
+		}
+		b.scheduleGuildTTSAccessStartupReconcile(guildID)
+	}(ctx)
+}
+
 func (b *Bot) hasInFlightGuildTTSAccessReconcile(guildID string) bool {
 	guildID = strings.TrimSpace(guildID)
 	if guildID == "" {
@@ -2647,6 +3553,10 @@ func (b *Bot) hasInFlightGuildTTSAccessReconcile(guildID string) bool {
 func (b *Bot) runGuildTTSAccessReconcile(ctx context.Context, guildID string, allowTrackedGrantCleanup bool) error {
 	failures := 0
 	skippedTrackedGrantIDs := make(map[string]struct{})
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	ctx = context.WithValue(ctx, ttsAccessRetryIncompleteMemberResolutionContextKey{}, true)
 
 	for {
 		err := b.reconcileGuildTTSAccessWithContextAndSkipSet(ctx, guildID, allowTrackedGrantCleanup, skippedTrackedGrantIDs)
@@ -2660,16 +3570,34 @@ func (b *Bot) runGuildTTSAccessReconcile(ctx context.Context, guildID string, al
 				return err
 			}
 		} else {
-			var retryableCleanupErr *retryableTTSRoleGrantCleanupError
-			if !stdErrors.As(err, &retryableCleanupErr) {
-				return err
+			var retryableMemberResolutionErr *retryableTTSAccessMemberResolutionError
+			if stdErrors.As(err, &retryableMemberResolutionErr) {
+				retryableErr = &retryableTTSAccessConfigLookupError{guildID: retryableMemberResolutionErr.guildID, err: retryableMemberResolutionErr}
+			} else {
+				var retryableGrantAddErr *retryableTTSRoleGrantAddError
+				if stdErrors.As(err, &retryableGrantAddErr) {
+					retryableErr = &retryableTTSAccessConfigLookupError{guildID: retryableGrantAddErr.guildID, err: retryableGrantAddErr.Unwrap()}
+				} else {
+					var retryableCleanupErr *retryableTTSRoleGrantCleanupError
+					if !stdErrors.As(err, &retryableCleanupErr) {
+						return err
+					}
+					for grantKey := range retryableCleanupErr.skippedTrackedGrantIDs {
+						skippedTrackedGrantIDs[grantKey] = struct{}{}
+					}
+					retryableErr = &retryableTTSAccessConfigLookupError{guildID: retryableCleanupErr.guildID, err: retryableCleanupErr.Unwrap()}
+				}
 			}
-			for grantKey := range retryableCleanupErr.skippedTrackedGrantIDs {
-				skippedTrackedGrantIDs[grantKey] = struct{}{}
-			}
-			retryableErr = &retryableTTSAccessConfigLookupError{guildID: retryableCleanupErr.guildID, err: retryableCleanupErr.Unwrap()}
 		}
 		if failures >= maxLiveTTSAccessConfigLookupRetries {
+			if _, ok := err.(*retryableTTSAccessMemberResolutionError); ok {
+				b.scheduleDelayedGuildTTSAccessReconcile(guildID, allowTrackedGrantCleanup, computeTimerRetryDelay(failures))
+				return nil
+			}
+			if _, ok := err.(*retryableTTSRoleGrantAddError); ok {
+				b.scheduleDelayedGuildTTSAccessReconcile(guildID, allowTrackedGrantCleanup, computeTimerRetryDelay(failures))
+				return nil
+			}
 			return err
 		}
 

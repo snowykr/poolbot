@@ -520,6 +520,60 @@ func (d *Database) ListAllTTSRoleGrantGuildIDs() ([]string, error) {
 	return guildIDs, nil
 }
 
+// ListAllTTSRoleGrantRecoveryGuildIDs returns the guild IDs that currently have
+// at least one persisted TTS role-grant recovery marker.
+func (d *Database) ListAllTTSRoleGrantRecoveryGuildIDs() ([]string, error) {
+	rows, err := d.db.Query(`
+		SELECT DISTINCT guild_id
+		FROM tts_role_grant_recoveries
+		ORDER BY guild_id
+	`)
+	if err != nil {
+		return nil, fmt.Errorf("failed to list TTS role grant recovery guild IDs: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+
+	guildIDs := make([]string, 0)
+	for rows.Next() {
+		var guildID string
+		if err := rows.Scan(&guildID); err != nil {
+			return nil, fmt.Errorf("failed to scan TTS role grant recovery guild ID: %w", err)
+		}
+		guildIDs = append(guildIDs, guildID)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("failed to iterate TTS role grant recovery guild IDs: %w", err)
+	}
+	return guildIDs, nil
+}
+
+// ListAllTTSRoleGrantReceiptGuildIDs returns the guild IDs that currently have
+// at least one persisted TTS role-grant receipt marker.
+func (d *Database) ListAllTTSRoleGrantReceiptGuildIDs() ([]string, error) {
+	rows, err := d.db.Query(`
+		SELECT DISTINCT guild_id
+		FROM tts_role_grant_receipts
+		ORDER BY guild_id
+	`)
+	if err != nil {
+		return nil, fmt.Errorf("failed to list TTS role grant receipt guild IDs: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+
+	guildIDs := make([]string, 0)
+	for rows.Next() {
+		var guildID string
+		if err := rows.Scan(&guildID); err != nil {
+			return nil, fmt.Errorf("failed to scan TTS role grant receipt guild ID: %w", err)
+		}
+		guildIDs = append(guildIDs, guildID)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("failed to iterate TTS role grant receipt guild IDs: %w", err)
+	}
+	return guildIDs, nil
+}
+
 // ReplaceTTSChannelConfig overwrites the guild-scoped TTS access configuration for one guild.
 func (d *Database) ReplaceTTSChannelConfig(config *models.TTSChannelConfig) (*models.TTSChannelConfig, error) {
 	if config == nil {
@@ -769,7 +823,7 @@ func (d *Database) UpsertTTSRoleGrant(grant *models.TTSRoleGrant) error {
 	if grant.State == "" {
 		grant.State = models.TTSRoleGrantStateTracked
 	}
-	if grant.State != models.TTSRoleGrantStatePending && grant.State != models.TTSRoleGrantStateTracked && grant.State != models.TTSRoleGrantStateUnconfirmed {
+	if grant.State != models.TTSRoleGrantStatePending && grant.State != models.TTSRoleGrantStateTracked && grant.State != models.TTSRoleGrantStateIntentOnly && grant.State != models.TTSRoleGrantStateUnconfirmed && grant.State != models.TTSRoleGrantStateAppliedUnconfirmed {
 		return fmt.Errorf("invalid tts role grant state %q", grant.State)
 	}
 
@@ -796,6 +850,126 @@ func (d *Database) DeleteTTSRoleGrant(guildID, userID, roleID string) error {
 		return fmt.Errorf("failed to delete TTS role grant: %w", err)
 	}
 
+	return nil
+}
+
+// ListTTSRoleGrantRecoveries returns all persisted TTS role-grant recovery rows
+// for the given guild.
+func (d *Database) ListTTSRoleGrantRecoveries(guildID string) ([]*models.TTSRoleGrantRecovery, error) {
+	rows, err := d.db.Query(`
+		SELECT guild_id, user_id, role_id, state, created_at, updated_at
+		FROM tts_role_grant_recoveries
+		WHERE guild_id = $1
+		ORDER BY user_id, role_id
+	`, guildID)
+	if err != nil {
+		return nil, fmt.Errorf("failed to list TTS role grant recoveries: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+
+	recoveries := make([]*models.TTSRoleGrantRecovery, 0)
+	for rows.Next() {
+		recovery := &models.TTSRoleGrantRecovery{}
+		if err := rows.Scan(&recovery.GuildID, &recovery.UserID, &recovery.RoleID, &recovery.State, &recovery.CreatedAt, &recovery.UpdatedAt); err != nil {
+			return nil, fmt.Errorf("failed to scan TTS role grant recovery: %w", err)
+		}
+		recoveries = append(recoveries, recovery)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("failed to iterate TTS role grant recoveries: %w", err)
+	}
+	return recoveries, nil
+}
+
+// UpsertTTSRoleGrantRecovery creates or updates a durable fallback recovery row
+// for a TTS role grant.
+func (d *Database) UpsertTTSRoleGrantRecovery(recovery *models.TTSRoleGrantRecovery) error {
+	if recovery == nil {
+		return fmt.Errorf("tts role grant recovery is nil")
+	}
+	recovery.State = strings.TrimSpace(recovery.State)
+	if recovery.State != models.TTSRoleGrantStatePending && recovery.State != models.TTSRoleGrantStateUnconfirmed && recovery.State != models.TTSRoleGrantStateAppliedUnconfirmed {
+		return fmt.Errorf("invalid tts role grant recovery state %q", recovery.State)
+	}
+	if _, err := d.db.Exec(`
+		INSERT INTO tts_role_grant_recoveries (guild_id, user_id, role_id, state)
+		VALUES ($1, $2, $3, $4)
+		ON CONFLICT(guild_id, user_id, role_id)
+		DO UPDATE SET state = excluded.state
+	`, recovery.GuildID, recovery.UserID, recovery.RoleID, recovery.State); err != nil {
+		return fmt.Errorf("failed to upsert TTS role grant recovery: %w", err)
+	}
+	return nil
+}
+
+// DeleteTTSRoleGrantRecovery removes a persisted TTS role-grant recovery row.
+func (d *Database) DeleteTTSRoleGrantRecovery(guildID, userID, roleID string) error {
+	if _, err := d.db.Exec(`
+		DELETE FROM tts_role_grant_recoveries
+		WHERE guild_id = $1 AND user_id = $2 AND role_id = $3
+	`, guildID, userID, roleID); err != nil {
+		return fmt.Errorf("failed to delete TTS role grant recovery: %w", err)
+	}
+	return nil
+}
+
+// ListTTSRoleGrantReceipts returns all persisted TTS role-grant receipt rows
+// for the given guild.
+func (d *Database) ListTTSRoleGrantReceipts(guildID string) ([]*models.TTSRoleGrantReceipt, error) {
+	rows, err := d.db.Query(`
+		SELECT guild_id, user_id, role_id, state, created_at, updated_at
+		FROM tts_role_grant_receipts
+		WHERE guild_id = $1
+		ORDER BY user_id, role_id
+	`, guildID)
+	if err != nil {
+		return nil, fmt.Errorf("failed to list TTS role grant receipts: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+
+	receipts := make([]*models.TTSRoleGrantReceipt, 0)
+	for rows.Next() {
+		receipt := &models.TTSRoleGrantReceipt{}
+		if err := rows.Scan(&receipt.GuildID, &receipt.UserID, &receipt.RoleID, &receipt.State, &receipt.CreatedAt, &receipt.UpdatedAt); err != nil {
+			return nil, fmt.Errorf("failed to scan TTS role grant receipt: %w", err)
+		}
+		receipts = append(receipts, receipt)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("failed to iterate TTS role grant receipts: %w", err)
+	}
+	return receipts, nil
+}
+
+// UpsertTTSRoleGrantReceipt creates or updates a durable receipt row for a TTS
+// role grant fallback chain.
+func (d *Database) UpsertTTSRoleGrantReceipt(receipt *models.TTSRoleGrantReceipt) error {
+	if receipt == nil {
+		return fmt.Errorf("tts role grant receipt is nil")
+	}
+	receipt.State = strings.TrimSpace(receipt.State)
+	if receipt.State != models.TTSRoleGrantStatePending && receipt.State != models.TTSRoleGrantStateUnconfirmed && receipt.State != models.TTSRoleGrantStateAppliedUnconfirmed {
+		return fmt.Errorf("invalid tts role grant receipt state %q", receipt.State)
+	}
+	if _, err := d.db.Exec(`
+		INSERT INTO tts_role_grant_receipts (guild_id, user_id, role_id, state)
+		VALUES ($1, $2, $3, $4)
+		ON CONFLICT(guild_id, user_id, role_id)
+		DO UPDATE SET state = excluded.state
+	`, receipt.GuildID, receipt.UserID, receipt.RoleID, receipt.State); err != nil {
+		return fmt.Errorf("failed to upsert TTS role grant receipt: %w", err)
+	}
+	return nil
+}
+
+// DeleteTTSRoleGrantReceipt removes a persisted TTS role-grant receipt row.
+func (d *Database) DeleteTTSRoleGrantReceipt(guildID, userID, roleID string) error {
+	if _, err := d.db.Exec(`
+		DELETE FROM tts_role_grant_receipts
+		WHERE guild_id = $1 AND user_id = $2 AND role_id = $3
+	`, guildID, userID, roleID); err != nil {
+		return fmt.Errorf("failed to delete TTS role grant receipt: %w", err)
+	}
 	return nil
 }
 

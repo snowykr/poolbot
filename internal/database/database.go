@@ -77,6 +77,11 @@ func (d *Database) Migrate() error {
 		{13, "migrations/013_backfill_legacy_pending_tts_role_grants.sql"},
 		{14, "migrations/014_add_tts_channel_config_generation.sql"},
 		{15, "migrations/015_migrate_tts_user_voice_to_voice_key.sql"},
+		{16, "migrations/016_add_tts_role_grant_applied_unconfirmed_state.sql"},
+		{17, "migrations/017_add_tts_role_grant_intent_only_state.sql"},
+		{18, "migrations/018_add_tts_role_grant_recoveries.sql"},
+		{19, "migrations/019_add_tts_role_grant_receipts.sql"},
+		{20, "migrations/020_allow_unconfirmed_tts_fallback_markers.sql"},
 	}
 
 	appliedCount := 0
@@ -119,7 +124,7 @@ func (d *Database) Migrate() error {
 const incompatibleLocalMigrationHistoryResetGuidance = "reset/recreate the local database so it can be rebuilt from the current migration chain"
 
 func (d *Database) ensureCompatibleLocalMigrationHistory() error {
-	hasUnexpectedLegacyVersion, err := d.isMigrationApplied(16)
+	hasUnexpectedLegacyVersion, err := d.isMigrationApplied(21)
 	if err != nil {
 		return err
 	}

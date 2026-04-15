@@ -678,6 +678,27 @@ func TestListAllTTSRoleGrantGuildIDs(t *testing.T) {
 	}
 }
 
+func TestListAllTTSRoleGrantRecoveryGuildIDs(t *testing.T) {
+	db := newTestDatabase(t)
+	for _, recovery := range []*models.TTSRoleGrantRecovery{
+		{GuildID: "guild-2", UserID: "user-1", RoleID: "role-1", State: models.TTSRoleGrantStatePending},
+		{GuildID: "guild-1", UserID: "user-2", RoleID: "role-1", State: models.TTSRoleGrantStateAppliedUnconfirmed},
+		{GuildID: "guild-2", UserID: "user-3", RoleID: "role-2", State: models.TTSRoleGrantStatePending},
+	} {
+		if err := db.UpsertTTSRoleGrantRecovery(recovery); err != nil {
+			t.Fatalf("UpsertTTSRoleGrantRecovery returned error: %v", err)
+		}
+	}
+
+	guildIDs, err := db.ListAllTTSRoleGrantRecoveryGuildIDs()
+	if err != nil {
+		t.Fatalf("ListAllTTSRoleGrantRecoveryGuildIDs returned error: %v", err)
+	}
+	if len(guildIDs) != 2 || guildIDs[0] != "guild-1" || guildIDs[1] != "guild-2" {
+		t.Fatalf("expected sorted distinct recovery guild IDs, got %v", guildIDs)
+	}
+}
+
 func TestDeleteTTSRoleGrant(t *testing.T) {
 	db := newTestDatabase(t)
 
@@ -3965,7 +3986,7 @@ func newSharedRepositoryTestContainer(t *testing.T) (postgresTestContainer, func
 func resetRepositoryTestDatabase(t *testing.T, db *sql.DB) {
 	t.Helper()
 
-	if _, err := db.Exec(`TRUNCATE TABLE channels, message_expiries, tts_channels, tts_role_grants, tts_user_voices RESTART IDENTITY CASCADE`); err != nil {
+	if _, err := db.Exec(`TRUNCATE TABLE channels, message_expiries, tts_channels, tts_role_grants, tts_role_grant_recoveries, tts_role_grant_receipts, tts_user_voices RESTART IDENTITY CASCADE`); err != nil {
 		t.Fatalf("failed to reset shared repository test database: %v", err)
 	}
 }
@@ -4216,6 +4237,118 @@ func TestUpsertTTSRoleGrantPreservesUnconfirmedStateWithWhitespace(t *testing.T)
 	}
 	if grants[0].State != models.TTSRoleGrantStateUnconfirmed {
 		t.Fatalf("expected database state to be %q, got %q", models.TTSRoleGrantStateUnconfirmed, grants[0].State)
+	}
+}
+
+func TestUpsertTTSRoleGrantAcceptsAppliedUnconfirmedState(t *testing.T) {
+	db := newTestDatabase(t)
+
+	grant := &models.TTSRoleGrant{
+		GuildID: "guild-1",
+		UserID:  "user-1",
+		RoleID:  "role-1",
+		State:   models.TTSRoleGrantStateAppliedUnconfirmed,
+	}
+
+	if err := db.UpsertTTSRoleGrant(grant); err != nil {
+		t.Fatalf("UpsertTTSRoleGrant returned error: %v", err)
+	}
+
+	grants, err := db.ListTTSRoleGrants("guild-1")
+	if err != nil {
+		t.Fatalf("ListTTSRoleGrants returned error: %v", err)
+	}
+	if len(grants) != 1 {
+		t.Fatalf("expected 1 grant, got %d", len(grants))
+	}
+	if grants[0].State != models.TTSRoleGrantStateAppliedUnconfirmed {
+		t.Fatalf("expected database state to be %q, got %q", models.TTSRoleGrantStateAppliedUnconfirmed, grants[0].State)
+	}
+}
+
+func TestUpsertTTSRoleGrantAcceptsIntentOnlyState(t *testing.T) {
+	db := newTestDatabase(t)
+
+	grant := &models.TTSRoleGrant{
+		GuildID: "guild-1",
+		UserID:  "user-1",
+		RoleID:  "role-1",
+		State:   models.TTSRoleGrantStateIntentOnly,
+	}
+
+	if err := db.UpsertTTSRoleGrant(grant); err != nil {
+		t.Fatalf("UpsertTTSRoleGrant returned error: %v", err)
+	}
+
+	grants, err := db.ListTTSRoleGrants("guild-1")
+	if err != nil {
+		t.Fatalf("ListTTSRoleGrants returned error: %v", err)
+	}
+	if len(grants) != 1 {
+		t.Fatalf("expected 1 grant, got %d", len(grants))
+	}
+	if grants[0].State != models.TTSRoleGrantStateIntentOnly {
+		t.Fatalf("expected database state to be %q, got %q", models.TTSRoleGrantStateIntentOnly, grants[0].State)
+	}
+}
+
+func TestUpsertTTSRoleGrantRecoveryAcceptsPendingState(t *testing.T) {
+	db := newTestDatabase(t)
+	recovery := &models.TTSRoleGrantRecovery{GuildID: "guild-1", UserID: "user-1", RoleID: "role-1", State: models.TTSRoleGrantStatePending}
+	if err := db.UpsertTTSRoleGrantRecovery(recovery); err != nil {
+		t.Fatalf("UpsertTTSRoleGrantRecovery returned error: %v", err)
+	}
+	recoveries, err := db.ListTTSRoleGrantRecoveries("guild-1")
+	if err != nil {
+		t.Fatalf("ListTTSRoleGrantRecoveries returned error: %v", err)
+	}
+	if len(recoveries) != 1 || recoveries[0].State != models.TTSRoleGrantStatePending {
+		t.Fatalf("expected one pending recovery row, got %+v", recoveries)
+	}
+}
+
+func TestUpsertTTSRoleGrantRecoveryAcceptsAppliedUnconfirmedState(t *testing.T) {
+	db := newTestDatabase(t)
+	recovery := &models.TTSRoleGrantRecovery{GuildID: "guild-1", UserID: "user-1", RoleID: "role-1", State: models.TTSRoleGrantStateAppliedUnconfirmed}
+	if err := db.UpsertTTSRoleGrantRecovery(recovery); err != nil {
+		t.Fatalf("UpsertTTSRoleGrantRecovery returned error: %v", err)
+	}
+	recoveries, err := db.ListTTSRoleGrantRecoveries("guild-1")
+	if err != nil {
+		t.Fatalf("ListTTSRoleGrantRecoveries returned error: %v", err)
+	}
+	if len(recoveries) != 1 || recoveries[0].State != models.TTSRoleGrantStateAppliedUnconfirmed {
+		t.Fatalf("expected one applied_unconfirmed recovery row, got %+v", recoveries)
+	}
+}
+
+func TestUpsertTTSRoleGrantReceiptAcceptsPendingState(t *testing.T) {
+	db := newTestDatabase(t)
+	receipt := &models.TTSRoleGrantReceipt{GuildID: "guild-1", UserID: "user-1", RoleID: "role-1", State: models.TTSRoleGrantStatePending}
+	if err := db.UpsertTTSRoleGrantReceipt(receipt); err != nil {
+		t.Fatalf("UpsertTTSRoleGrantReceipt returned error: %v", err)
+	}
+	receipts, err := db.ListTTSRoleGrantReceipts("guild-1")
+	if err != nil {
+		t.Fatalf("ListTTSRoleGrantReceipts returned error: %v", err)
+	}
+	if len(receipts) != 1 || receipts[0].State != models.TTSRoleGrantStatePending {
+		t.Fatalf("expected one pending receipt row, got %+v", receipts)
+	}
+}
+
+func TestUpsertTTSRoleGrantReceiptAcceptsAppliedUnconfirmedState(t *testing.T) {
+	db := newTestDatabase(t)
+	receipt := &models.TTSRoleGrantReceipt{GuildID: "guild-1", UserID: "user-1", RoleID: "role-1", State: models.TTSRoleGrantStateAppliedUnconfirmed}
+	if err := db.UpsertTTSRoleGrantReceipt(receipt); err != nil {
+		t.Fatalf("UpsertTTSRoleGrantReceipt returned error: %v", err)
+	}
+	receipts, err := db.ListTTSRoleGrantReceipts("guild-1")
+	if err != nil {
+		t.Fatalf("ListTTSRoleGrantReceipts returned error: %v", err)
+	}
+	if len(receipts) != 1 || receipts[0].State != models.TTSRoleGrantStateAppliedUnconfirmed {
+		t.Fatalf("expected one applied_unconfirmed receipt row, got %+v", receipts)
 	}
 }
 
