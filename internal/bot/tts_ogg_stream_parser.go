@@ -34,10 +34,7 @@ func (p *oggOpusStreamParser) Finish() error {
 
 func (p *oggOpusStreamParser) parseAvailable(final bool) ([][]byte, error) {
 	var packets [][]byte
-	for {
-		if len(p.buffer) == 0 {
-			break
-		}
+	for len(p.buffer) > 0 {
 		if len(p.buffer) < 27 {
 			if final {
 				return nil, fmt.Errorf("truncated ogg page header")

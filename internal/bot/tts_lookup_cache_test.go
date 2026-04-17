@@ -272,7 +272,7 @@ func TestTTSChannelConfigLookupSourceClassification(t *testing.T) {
 		t.Fatalf("expected loaded config generation 7, got %#v", config)
 	}
 
-	config, source, err = b.getTTSChannelConfigForRevalidation("guild-1", 7)
+	_, source, err = b.getTTSChannelConfigForRevalidation("guild-1", 7)
 	if err != nil {
 		t.Fatalf("cache_hit revalidation returned error: %v", err)
 	}

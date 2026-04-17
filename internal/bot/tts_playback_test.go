@@ -318,7 +318,11 @@ func TestTTSPlaybackConsumesOggOpusFastPath(t *testing.T) {
 		if !bytes.Equal(ogg, []byte("OggS-fast-path")) {
 			t.Fatalf("expected parser to receive sidecar ogg bytes, got %q", string(ogg))
 		}
-		return [][]byte{[]byte("OpusHead"), []byte{0x01, 0x02}, []byte{0x03, 0x04}}, nil
+		return [][]byte{
+			[]byte("OpusHead"),
+			{0x01, 0x02},
+			{0x03, 0x04},
+		}, nil
 	}
 
 	manager := b.getTTSSessionManager()
@@ -366,7 +370,10 @@ func TestTTSPlaybackRejectsMalformedOggOpusFastPath(t *testing.T) {
 			if !bytes.Equal(ogg, []byte("encoded-wav")) {
 				t.Fatalf("expected second parse to receive encoded wav fallback, got %q", string(ogg))
 			}
-			return [][]byte{[]byte("OpusHead"), []byte{0x01, 0x02, 0x03}}, nil
+			return [][]byte{
+				[]byte("OpusHead"),
+				{0x01, 0x02, 0x03},
+			}, nil
 		default:
 			t.Fatalf("unexpected parse call %d", parseCalls)
 			return nil, nil
