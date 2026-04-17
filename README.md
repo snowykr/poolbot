@@ -276,6 +276,8 @@ docker compose run --rm poolbot ffmpeg -hide_banner -encoders | grep libopus
 
 `make tts-latency-verify` 는 live provider 없이도 동작하도록 기존 deterministic harness를 사용해 `.sisyphus/evidence/task-11-warm.json`, `.sisyphus/evidence/task-11-cold.json`, `.sisyphus/evidence/task-11-backlog.json` 를 생성하고, 현재 저장소의 Task 7~10 gate artifact가 `skip/implement` 기대값(7 skip, 8 implement, 9 implement, 10 skip)과 일치하는지 함께 검증합니다.
 
+최종 TTS latency 후속 수정(transport drain + delayed speaking)과 해당 검증 요약은 `docs/tts-latency-followup-verification.md` 에 문서화되어 있습니다.
+
 ## PostgreSQL 데이터베이스 관리
 
 ### 터미널에서 PostgreSQL 접근하기

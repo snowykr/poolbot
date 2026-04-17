@@ -49,6 +49,7 @@ type guildTTSSession struct {
 	cancel               context.CancelFunc
 	wakeCh               chan struct{}
 	queue                []*ttsIngressJob
+	lookahead            *ttsPreparedPlaybackFuture
 	currentJob           *ttsIngressJob
 	state                ttsSessionState
 	targetVoiceChannelID string
@@ -62,6 +63,14 @@ type ttsSessionPlaybackControl struct {
 	manager *ttsSessionManager
 	guildID string
 	job     *ttsIngressJob
+}
+
+type ttsPreparedPlaybackFuture struct {
+	job      *ttsIngressJob
+	done     chan struct{}
+	prepared *ttsPreparedPlayback
+	err      error
+	cancel   context.CancelFunc
 }
 
 func newTTSSessionManager(bot *Bot) *ttsSessionManager {
@@ -129,11 +138,15 @@ func (m *ttsSessionManager) Enqueue(job *ttsIngressJob) error {
 	session.queue = append(session.queue, job)
 	session.configGeneration = job.ConfigGeneration
 	wakeCh := session.wakeCh
+	shouldPrimeLookahead := session.currentJob != nil && session.state == ttsSessionStatePlaying
 	m.mux.Unlock()
 
 	select {
 	case wakeCh <- struct{}{}:
 	default:
+	}
+	if shouldPrimeLookahead {
+		m.startBufferedLookahead(job.GuildID, nil)
 	}
 
 	return nil
@@ -257,6 +270,7 @@ func (m *ttsSessionManager) runGuildWorker(guildID string, session *guildTTSSess
 			if stdErrors.Is(err, context.Canceled) || session.ctx.Err() != nil {
 				return
 			}
+			m.discardLookahead(guildID, job)
 			logTTSEvent(ttsLogLevelWarn, ttsLogEventPlayback, ttsLogOutcomeDrop, ttsPlaybackFailureReason(err), ttsPlaybackLogFields(job, map[string]string{"error": err.Error()}))
 			m.setSessionIdleIfDrained(guildID, session)
 			continue
@@ -423,10 +437,14 @@ func (m *ttsSessionManager) clearSessionResources(guildID string, session *guild
 	session.lastPlaybackAt = time.Time{}
 	targetWakeCh := session.wakeCh
 	cancel := session.cancel
+	lookaheadCancel := session.cancelLookaheadLocked()
 	m.mux.Unlock()
 
 	if cancel != nil {
 		cancel()
+	}
+	if lookaheadCancel != nil {
+		lookaheadCancel()
 	}
 	select {
 	case targetWakeCh <- struct{}{}:
@@ -498,6 +516,22 @@ func (c *ttsSessionPlaybackControl) Job() *ttsIngressJob {
 	}
 
 	return cloneTTSIngressJob(c.job)
+}
+
+func (c *ttsSessionPlaybackControl) StartBufferedLookahead() {
+	if c == nil || c.manager == nil {
+		return
+	}
+
+	c.manager.startBufferedLookahead(c.guildID, c.job)
+}
+
+func (c *ttsSessionPlaybackControl) ConsumeBufferedLookahead(ctx context.Context) (*ttsPreparedPlayback, bool, error) {
+	if c == nil || c.manager == nil {
+		return nil, false, nil
+	}
+
+	return c.manager.consumeBufferedLookahead(ctx, c.guildID, c.job)
 }
 
 func (c *ttsSessionPlaybackControl) State() ttsSessionState {
@@ -599,10 +633,158 @@ func (s *guildTTSSession) matchesJob(job *ttsIngressJob) bool {
 		return false
 	}
 
-	return strings.TrimSpace(s.currentJob.GuildID) == strings.TrimSpace(job.GuildID) &&
-		strings.TrimSpace(s.currentJob.MessageID) == strings.TrimSpace(job.MessageID) &&
-		strings.TrimSpace(s.currentJob.AuthorID) == strings.TrimSpace(job.AuthorID) &&
-		strings.TrimSpace(s.currentJob.TargetVoiceChannelID) == strings.TrimSpace(job.TargetVoiceChannelID)
+	return ttsJobsMatchIdentity(s.currentJob, job)
+}
+
+func (s *guildTTSSession) cancelLookaheadLocked() context.CancelFunc {
+	if s == nil || s.lookahead == nil {
+		return nil
+	}
+	cancel := s.lookahead.cancel
+	s.lookahead = nil
+	return cancel
+}
+
+func (m *ttsSessionManager) startBufferedLookahead(guildID string, currentJob *ttsIngressJob) {
+	if m == nil || m.bot == nil {
+		return
+	}
+	guildID = strings.TrimSpace(guildID)
+	if guildID == "" {
+		return
+	}
+
+	var future *ttsPreparedPlaybackFuture
+	var priorCancel context.CancelFunc
+
+	m.mux.Lock()
+	session := m.sessions[guildID]
+	if session == nil || session.clearing || session.ctx.Err() != nil || session.currentJob == nil || session.state != ttsSessionStatePlaying || len(session.queue) == 0 {
+		m.mux.Unlock()
+		return
+	}
+	if currentJob != nil && !session.matchesJob(currentJob) {
+		m.mux.Unlock()
+		return
+	}
+	headJob := cloneTTSIngressJob(session.queue[0])
+	if headJob == nil || canStreamTTSVoice(headJob.VoiceKey) {
+		m.mux.Unlock()
+		return
+	}
+	if session.lookahead != nil {
+		if ttsJobsMatchIdentity(session.lookahead.job, headJob) {
+			m.mux.Unlock()
+			return
+		}
+		priorCancel = session.cancelLookaheadLocked()
+	}
+	lookaheadCtx, cancel := context.WithCancel(session.ctx)
+	future = &ttsPreparedPlaybackFuture{job: headJob, done: make(chan struct{}), cancel: cancel}
+	session.lookahead = future
+	m.mux.Unlock()
+
+	if priorCancel != nil {
+		priorCancel()
+	}
+
+	go func() {
+		prepared, err := m.bot.prepareBufferedTTSPlayback(lookaheadCtx, headJob)
+		future.prepared = cloneTTSPreparedPlayback(prepared)
+		future.err = err
+		close(future.done)
+	}()
+}
+
+func (m *ttsSessionManager) consumeBufferedLookahead(ctx context.Context, guildID string, job *ttsIngressJob) (*ttsPreparedPlayback, bool, error) {
+	if m == nil {
+		return nil, false, nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	guildID = strings.TrimSpace(guildID)
+	if guildID == "" || job == nil {
+		return nil, false, nil
+	}
+
+	for {
+		m.mux.Lock()
+		session := m.sessions[guildID]
+		if session == nil || session.clearing {
+			m.mux.Unlock()
+			if ctx.Err() != nil {
+				return nil, false, ctx.Err()
+			}
+			return nil, false, nil
+		}
+		future := session.lookahead
+		if future == nil || !ttsJobsMatchIdentity(future.job, job) {
+			m.mux.Unlock()
+			return nil, false, nil
+		}
+		select {
+		case <-future.done:
+			session.lookahead = nil
+			prepared := cloneTTSPreparedPlayback(future.prepared)
+			err := future.err
+			m.mux.Unlock()
+			if err != nil {
+				if ctx.Err() != nil {
+					return nil, false, ctx.Err()
+				}
+				if stdErrors.Is(err, context.Canceled) {
+					return nil, false, nil
+				}
+				logger.Debug("Discarding failed TTS lookahead for guild %s message %s: %v", guildID, strings.TrimSpace(job.MessageID), err)
+				return nil, false, nil
+			}
+			if prepared == nil {
+				return nil, false, nil
+			}
+			return prepared, true, nil
+		default:
+			done := future.done
+			m.mux.Unlock()
+			select {
+			case <-ctx.Done():
+				return nil, false, ctx.Err()
+			case <-done:
+			}
+		}
+	}
+}
+
+func (m *ttsSessionManager) discardLookahead(guildID string, job *ttsIngressJob) {
+	if m == nil {
+		return
+	}
+	guildID = strings.TrimSpace(guildID)
+	if guildID == "" || job == nil {
+		return
+	}
+
+	var cancel context.CancelFunc
+	m.mux.Lock()
+	session := m.sessions[guildID]
+	if session != nil && session.lookahead != nil && ttsJobsMatchIdentity(session.lookahead.job, job) {
+		cancel = session.cancelLookaheadLocked()
+	}
+	m.mux.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+}
+
+func ttsJobsMatchIdentity(a, b *ttsIngressJob) bool {
+	if a == nil || b == nil {
+		return false
+	}
+
+	return strings.TrimSpace(a.GuildID) == strings.TrimSpace(b.GuildID) &&
+		strings.TrimSpace(a.MessageID) == strings.TrimSpace(b.MessageID) &&
+		strings.TrimSpace(a.AuthorID) == strings.TrimSpace(b.AuthorID) &&
+		strings.TrimSpace(a.TargetVoiceChannelID) == strings.TrimSpace(b.TargetVoiceChannelID)
 }
 
 func cloneTTSIngressJob(job *ttsIngressJob) *ttsIngressJob {

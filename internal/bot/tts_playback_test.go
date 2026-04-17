@@ -18,6 +18,7 @@ import (
 
 	"github.com/bwmarrin/discordgo"
 	"poolbot/internal/config"
+	"poolbot/internal/discordvoice"
 	"poolbot/internal/models"
 	"poolbot/internal/tts"
 )
@@ -754,6 +755,421 @@ func TestRunTTSPlaybackJobClearsSessionWhenFirstPacketSendTimesOut(t *testing.T)
 	}
 }
 
+func TestRunTTSPlaybackJobWaitsForPendingOpusFramesBeforeCompletion(t *testing.T) {
+	b, _, _, conn, currentConfig := newPlaybackTestBot(t)
+	b.currentTTSTargetVoiceChannelIDFn = func(guildID string) string { return "voice-1" }
+	b.encodeTTSAudioFn = func(ctx context.Context, wav []byte) ([]byte, error) {
+		return append(
+			buildTestOggPage(1, 0, 0, []byte{3}, []byte{0x01, 0x02, 0x03}),
+			buildTestOggPage(1, 1, 0, []byte{2}, []byte{0x04, 0x05})...,
+		), nil
+	}
+
+	var pendingMu sync.Mutex
+	pendingFrames := 0
+	conn.pendingFramesFn = func() int {
+		pendingMu.Lock()
+		defer pendingMu.Unlock()
+		return pendingFrames
+	}
+	conn.sendFrameFn = func(ctx context.Context, frame []byte) error {
+		conn.mu.Lock()
+		conn.frames = append(conn.frames, append([]byte(nil), frame...))
+		conn.mu.Unlock()
+
+		pendingMu.Lock()
+		pendingFrames++
+		pendingMu.Unlock()
+		time.AfterFunc(90*time.Millisecond, func() {
+			pendingMu.Lock()
+			defer pendingMu.Unlock()
+			pendingFrames--
+		})
+		return nil
+	}
+
+	job := &ttsIngressJob{GuildID: "guild-1", MessageID: "job-drain", AuthorID: "author-1", TargetVoiceChannelID: "voice-1", VoiceKey: "kr-default", ConfigGeneration: currentConfig.ConfigGeneration, NormalizedText: "안녕하세요"}
+	startedAt := time.Now()
+	if err := b.runTTSPlaybackJob(context.Background(), &ttsSessionPlaybackControl{}, job); err != nil {
+		t.Fatalf("runTTSPlaybackJob returned error: %v", err)
+	}
+	if elapsed := time.Since(startedAt); elapsed < 95*time.Millisecond {
+		t.Fatalf("expected playback to wait for pending opus drain, got elapsed=%s", elapsed)
+	}
+	frames, speakingStates, disconnectCalls := conn.snapshot()
+	if len(frames) != 2 {
+		t.Fatalf("expected two opus frames after drain-aware playback, got %d", len(frames))
+	}
+	if len(speakingStates) != 2 || !speakingStates[0] || speakingStates[1] {
+		t.Fatalf("expected speaking true/false toggle, got %v", speakingStates)
+	}
+	if disconnectCalls != 0 {
+		t.Fatalf("expected connection to stay alive after drain-aware playback, got %d disconnects", disconnectCalls)
+	}
+}
+
+func TestRunTTSPlaybackJobAllowsLegitimateSlowTransportDrainBeyondBaseSlack(t *testing.T) {
+	b, _, _, conn, currentConfig := newPlaybackTestBot(t)
+	b.currentTTSTargetVoiceChannelIDFn = func(guildID string) string { return "voice-1" }
+	b.encodeTTSAudioFn = func(ctx context.Context, wav []byte) ([]byte, error) {
+		return buildTestOggPage(1, 0, 0, []byte{3}, []byte{0x01, 0x02, 0x03}), nil
+	}
+
+	var pendingMu sync.Mutex
+	pendingFrames := 30
+	conn.pendingFramesFn = func() int {
+		pendingMu.Lock()
+		defer pendingMu.Unlock()
+		return pendingFrames
+	}
+	conn.sendFrameFn = func(ctx context.Context, frame []byte) error {
+		conn.mu.Lock()
+		conn.frames = append(conn.frames, append([]byte(nil), frame...))
+		conn.mu.Unlock()
+		return nil
+	}
+	go func() {
+		ticker := time.NewTicker(20 * time.Millisecond)
+		defer ticker.Stop()
+		for range ticker.C {
+			pendingMu.Lock()
+			if pendingFrames <= 0 {
+				pendingMu.Unlock()
+				return
+			}
+			pendingFrames--
+			pendingMu.Unlock()
+		}
+	}()
+
+	job := &ttsIngressJob{GuildID: "guild-1", MessageID: "job-slow-drain", AuthorID: "author-1", TargetVoiceChannelID: "voice-1", VoiceKey: "kr-default", ConfigGeneration: currentConfig.ConfigGeneration, NormalizedText: "안녕하세요"}
+	startedAt := time.Now()
+	if err := b.runTTSPlaybackJob(context.Background(), &ttsSessionPlaybackControl{}, job); err != nil {
+		t.Fatalf("runTTSPlaybackJob returned error: %v", err)
+	}
+	if elapsed := time.Since(startedAt); elapsed < 550*time.Millisecond {
+		t.Fatalf("expected playback to allow legitimate slow drain beyond base slack, got elapsed=%s", elapsed)
+	}
+	frames, speakingStates, disconnectCalls := conn.snapshot()
+	if len(frames) != 1 {
+		t.Fatalf("expected one opus frame after slow-drain playback, got %d", len(frames))
+	}
+	if len(speakingStates) != 2 || !speakingStates[0] || speakingStates[1] {
+		t.Fatalf("expected speaking true/false toggle, got %v", speakingStates)
+	}
+	if disconnectCalls != 0 {
+		t.Fatalf("expected connection to stay alive after legitimate slow drain, got %d disconnects", disconnectCalls)
+	}
+}
+
+func TestRunTTSPlaybackJobSkipsPreSpeakForPacketTriggeredTransport(t *testing.T) {
+	b, _, _, conn, currentConfig := newPlaybackTestBot(t)
+	b.encodeTTSAudioFn = func(ctx context.Context, wav []byte) ([]byte, error) {
+		return buildTestOggPage(1, 0, 0, []byte{3}, []byte{0x01, 0x02, 0x03}), nil
+	}
+	conn.delaySpeakingFn = func() bool { return true }
+	conn.sendFrameFn = func(ctx context.Context, frame []byte) error {
+		conn.mu.Lock()
+		preSendSpeakingStates := append([]bool(nil), conn.speakingStates...)
+		conn.frames = append(conn.frames, append([]byte(nil), frame...))
+		conn.mu.Unlock()
+		if len(preSendSpeakingStates) != 0 {
+			return fmt.Errorf("expected no pre-send speaking toggle, got %v", preSendSpeakingStates)
+		}
+		return conn.Speaking(true)
+	}
+
+	manager := b.getTTSSessionManager()
+	t.Cleanup(manager.Shutdown)
+
+	if err := manager.Enqueue(&ttsIngressJob{GuildID: "guild-1", MessageID: "job-delayed-speaking", AuthorID: "author-1", TargetVoiceChannelID: "voice-1", VoiceKey: "kr-default", ConfigGeneration: currentConfig.ConfigGeneration, NormalizedText: "안녕하세요"}); err != nil {
+		t.Fatalf("enqueue returned error: %v", err)
+	}
+	awaitPlaybackState(t, manager, "guild-1", ttsSessionStateConnected)
+
+	frames, speakingStates, disconnectCalls := conn.snapshot()
+	if len(frames) != 1 {
+		t.Fatalf("expected one opus frame, got %d", len(frames))
+	}
+	if len(speakingStates) != 2 || !speakingStates[0] || speakingStates[1] {
+		t.Fatalf("expected transport-triggered speaking true/false toggle, got %v", speakingStates)
+	}
+	if disconnectCalls != 0 {
+		t.Fatalf("expected connection to stay alive after delayed-speaking playback, got %d disconnects", disconnectCalls)
+	}
+}
+
+func TestTTSPlaybackManagerWaitsForPendingOpusFramesBeforeStartingNextJob(t *testing.T) {
+	b, _, _, conn, currentConfig := newPlaybackTestBot(t)
+	b.encodeTTSAudioFn = func(ctx context.Context, wav []byte) ([]byte, error) {
+		return append(
+			buildTestOggPage(1, 0, 0, []byte{3}, []byte{0x01, 0x02, 0x03}),
+			buildTestOggPage(1, 1, 0, []byte{2}, []byte{0x04, 0x05})...,
+		), nil
+	}
+
+	var pendingMu sync.Mutex
+	pendingFrames := 0
+	conn.pendingFramesFn = func() int {
+		pendingMu.Lock()
+		defer pendingMu.Unlock()
+		return pendingFrames
+	}
+	conn.sendFrameFn = func(ctx context.Context, frame []byte) error {
+		conn.mu.Lock()
+		conn.frames = append(conn.frames, append([]byte(nil), frame...))
+		conn.mu.Unlock()
+
+		pendingMu.Lock()
+		pendingFrames++
+		pendingMu.Unlock()
+		time.AfterFunc(90*time.Millisecond, func() {
+			pendingMu.Lock()
+			defer pendingMu.Unlock()
+			pendingFrames--
+		})
+		return nil
+	}
+
+	type playbackStart struct {
+		messageID string
+		at        time.Time
+	}
+	starts := make(chan playbackStart, 2)
+	b.runTTSPlaybackJobFn = func(ctx context.Context, control *ttsSessionPlaybackControl, job *ttsIngressJob) error {
+		starts <- playbackStart{messageID: job.MessageID, at: time.Now()}
+		return b.runTTSPlaybackJob(ctx, control, job)
+	}
+
+	manager := b.getTTSSessionManager()
+	t.Cleanup(manager.Shutdown)
+
+	if err := manager.Enqueue(&ttsIngressJob{GuildID: "guild-1", MessageID: "job-1", AuthorID: "author-1", TargetVoiceChannelID: "voice-1", VoiceKey: "kr-default", ConfigGeneration: currentConfig.ConfigGeneration, NormalizedText: "첫번째"}); err != nil {
+		t.Fatalf("enqueue job-1 returned error: %v", err)
+	}
+	if err := manager.Enqueue(&ttsIngressJob{GuildID: "guild-1", MessageID: "job-2", AuthorID: "author-1", TargetVoiceChannelID: "voice-1", VoiceKey: "kr-default", ConfigGeneration: currentConfig.ConfigGeneration, NormalizedText: "두번째"}); err != nil {
+		t.Fatalf("enqueue job-2 returned error: %v", err)
+	}
+
+	first := <-starts
+	second := <-starts
+	if first.messageID != "job-1" || second.messageID != "job-2" {
+		t.Fatalf("unexpected playback order: first=%s second=%s", first.messageID, second.messageID)
+	}
+	if delta := second.at.Sub(first.at); delta < 95*time.Millisecond {
+		t.Fatalf("expected second playback to wait for pending opus drain, got delta=%s", delta)
+	}
+	awaitPlaybackState(t, manager, "guild-1", ttsSessionStateConnected)
+}
+
+func TestTTSPlaybackStreamingWaitsForPendingOpusFramesBeforeStartingNextJob(t *testing.T) {
+	b, synth, _, conn, currentConfig := newPlaybackTestBot(t)
+	synth.streamResponseFn = func(ctx context.Context, req tts.SynthesizeRequest) (*tts.SynthesizeStreamResponse, error) {
+		stream := append(buildTestOggPage(1, 0, 0, []byte{8}, []byte("OpusHead")), buildTestOggPage(1, 1, 0, []byte{3}, []byte{0x01, 0x02, 0x03})...)
+		return &tts.SynthesizeStreamResponse{Body: io.NopCloser(bytes.NewReader(stream)), ContentType: "audio/ogg"}, nil
+	}
+
+	var pendingMu sync.Mutex
+	pendingFrames := 0
+	conn.pendingFramesFn = func() int {
+		pendingMu.Lock()
+		defer pendingMu.Unlock()
+		return pendingFrames
+	}
+	conn.sendFrameFn = func(ctx context.Context, frame []byte) error {
+		conn.mu.Lock()
+		conn.frames = append(conn.frames, append([]byte(nil), frame...))
+		conn.mu.Unlock()
+
+		pendingMu.Lock()
+		pendingFrames++
+		pendingMu.Unlock()
+		time.AfterFunc(70*time.Millisecond, func() {
+			pendingMu.Lock()
+			defer pendingMu.Unlock()
+			pendingFrames--
+		})
+		return nil
+	}
+
+	type playbackStart struct {
+		messageID string
+		at        time.Time
+	}
+	starts := make(chan playbackStart, 2)
+	b.runTTSPlaybackJobFn = func(ctx context.Context, control *ttsSessionPlaybackControl, job *ttsIngressJob) error {
+		starts <- playbackStart{messageID: job.MessageID, at: time.Now()}
+		return b.runTTSPlaybackJob(ctx, control, job)
+	}
+
+	manager := b.getTTSSessionManager()
+	t.Cleanup(manager.Shutdown)
+
+	if err := manager.Enqueue(&ttsIngressJob{GuildID: "guild-1", MessageID: "job-stream-1", AuthorID: "author-1", TargetVoiceChannelID: "voice-1", VoiceKey: tts.VoiceKeyGTTSKo, ConfigGeneration: currentConfig.ConfigGeneration, NormalizedText: "첫번째"}); err != nil {
+		t.Fatalf("enqueue job-stream-1 returned error: %v", err)
+	}
+	if err := manager.Enqueue(&ttsIngressJob{GuildID: "guild-1", MessageID: "job-stream-2", AuthorID: "author-1", TargetVoiceChannelID: "voice-1", VoiceKey: tts.VoiceKeyGTTSKo, ConfigGeneration: currentConfig.ConfigGeneration, NormalizedText: "두번째"}); err != nil {
+		t.Fatalf("enqueue job-stream-2 returned error: %v", err)
+	}
+
+	first := <-starts
+	second := <-starts
+	if first.messageID != "job-stream-1" || second.messageID != "job-stream-2" {
+		t.Fatalf("unexpected playback order: first=%s second=%s", first.messageID, second.messageID)
+	}
+	if delta := second.at.Sub(first.at); delta < 75*time.Millisecond {
+		t.Fatalf("expected second streaming playback to wait for pending opus drain, got delta=%s", delta)
+	}
+	awaitPlaybackState(t, manager, "guild-1", ttsSessionStateConnected)
+}
+
+func TestTTSPlaybackStreamingSkipsPreSpeakForPacketTriggeredTransport(t *testing.T) {
+	b, synth, _, conn, currentConfig := newPlaybackTestBot(t)
+	conn.delaySpeakingFn = func() bool { return true }
+	synth.streamResponseFn = func(ctx context.Context, req tts.SynthesizeRequest) (*tts.SynthesizeStreamResponse, error) {
+		stream := append(buildTestOggPage(1, 0, 0, []byte{8}, []byte("OpusHead")), buildTestOggPage(1, 1, 0, []byte{3}, []byte{0x01, 0x02, 0x03})...)
+		return &tts.SynthesizeStreamResponse{Body: io.NopCloser(bytes.NewReader(stream)), ContentType: "audio/ogg"}, nil
+	}
+	conn.sendFrameFn = func(ctx context.Context, frame []byte) error {
+		conn.mu.Lock()
+		preSendSpeakingStates := append([]bool(nil), conn.speakingStates...)
+		conn.frames = append(conn.frames, append([]byte(nil), frame...))
+		conn.mu.Unlock()
+		if len(preSendSpeakingStates) != 0 {
+			return fmt.Errorf("expected no pre-send speaking toggle, got %v", preSendSpeakingStates)
+		}
+		return conn.Speaking(true)
+	}
+
+	manager := b.getTTSSessionManager()
+	t.Cleanup(manager.Shutdown)
+
+	if err := manager.Enqueue(&ttsIngressJob{GuildID: "guild-1", MessageID: "job-stream-delayed-speaking", AuthorID: "author-1", TargetVoiceChannelID: "voice-1", VoiceKey: tts.VoiceKeyGTTSKo, ConfigGeneration: currentConfig.ConfigGeneration, NormalizedText: "안녕하세요"}); err != nil {
+		t.Fatalf("enqueue returned error: %v", err)
+	}
+	awaitPlaybackState(t, manager, "guild-1", ttsSessionStateConnected)
+
+	frames, speakingStates, disconnectCalls := conn.snapshot()
+	if len(frames) != 1 {
+		t.Fatalf("expected one streamed opus frame, got %d", len(frames))
+	}
+	if len(speakingStates) != 2 || !speakingStates[0] || speakingStates[1] {
+		t.Fatalf("expected transport-triggered speaking true/false toggle, got %v", speakingStates)
+	}
+	if disconnectCalls != 0 {
+		t.Fatalf("expected connection to stay alive after delayed-speaking stream playback, got %d disconnects", disconnectCalls)
+	}
+}
+
+func TestTTSPlaybackManagerClearsSessionWhenTransportDrainTimesOut(t *testing.T) {
+	b, _, _, conn, currentConfig := newPlaybackTestBot(t)
+	b.encodeTTSAudioFn = func(ctx context.Context, wav []byte) ([]byte, error) {
+		return buildTestOggPage(1, 0, 0, []byte{3}, []byte{0x01, 0x02, 0x03}), nil
+	}
+	conn.pendingFramesFn = func() int { return 1 }
+
+	manager := b.getTTSSessionManager()
+	t.Cleanup(manager.Shutdown)
+
+	startedAt := time.Now()
+	if err := manager.Enqueue(&ttsIngressJob{GuildID: "guild-1", MessageID: "job-drain-timeout", AuthorID: "author-1", TargetVoiceChannelID: "voice-1", VoiceKey: "kr-default", ConfigGeneration: currentConfig.ConfigGeneration, NormalizedText: "안녕하세요"}); err != nil {
+		t.Fatalf("enqueue returned error: %v", err)
+	}
+	awaitPlaybackSessionClear(t, manager, "guild-1")
+	if elapsed := time.Since(startedAt); elapsed < 450*time.Millisecond || elapsed > time.Second {
+		t.Fatalf("expected bounded drain-timeout recovery, got elapsed=%s", elapsed)
+	}
+	frames, speakingStates, disconnectCalls := conn.snapshot()
+	if len(frames) != 1 {
+		t.Fatalf("expected one frame before drain timeout, got %d", len(frames))
+	}
+	if len(speakingStates) != 2 || !speakingStates[0] || speakingStates[1] {
+		t.Fatalf("expected speaking true/false toggle before timeout recovery, got %v", speakingStates)
+	}
+	if disconnectCalls != 1 {
+		t.Fatalf("expected disconnect after drain timeout recovery, got %d", disconnectCalls)
+	}
+}
+
+func TestTTSPlaybackBufferedUsesRealTransportConnectionWithoutPreSpeak(t *testing.T) {
+	b, _, _, _, currentConfig := newPlaybackTestBot(t)
+	b.encodeTTSAudioFn = func(ctx context.Context, wav []byte) ([]byte, error) {
+		return buildTestOggPage(1, 0, 0, []byte{3}, []byte{0x01, 0x02, 0x03}), nil
+	}
+	opusSend := make(chan []byte, 4)
+	forwarded := make(chan []byte, 1)
+	go func() {
+		for packet := range opusSend {
+			select {
+			case forwarded <- append([]byte(nil), packet...):
+			default:
+			}
+		}
+	}()
+	voice := &discordgo.VoiceConnection{GuildID: "guild-1", OpusSend: opusSend}
+	setPlaybackProofVoiceDeadChannel(t, voice, make(chan struct{}))
+	joinSession := &transportJoinSession{joinVoiceFunc: func(ctx context.Context, guildID, channelID string, mute, deaf bool) (*discordgo.VoiceConnection, error) {
+		return voice, nil
+	}}
+	b.newTTSVoiceAdapterFn = func(session *discordgo.Session) voiceAdapter {
+		return &transportBackedVoiceAdapter{session: joinSession, wrapPreSpeakSensitive: true}
+	}
+
+	manager := b.getTTSSessionManager()
+	t.Cleanup(manager.Shutdown)
+
+	if err := manager.Enqueue(&ttsIngressJob{GuildID: "guild-1", MessageID: "job-real-transport-buffered", AuthorID: "author-1", TargetVoiceChannelID: "voice-1", VoiceKey: "kr-default", ConfigGeneration: currentConfig.ConfigGeneration, NormalizedText: "안녕하세요"}); err != nil {
+		t.Fatalf("enqueue returned error: %v", err)
+	}
+	awaitPlaybackState(t, manager, "guild-1", ttsSessionStateConnected)
+
+	select {
+	case <-forwarded:
+	case <-time.After(time.Second):
+		t.Fatal("expected buffered playback to enqueue a real transport opus frame")
+	}
+}
+
+func TestTTSPlaybackStreamingUsesRealTransportConnectionWithoutPreSpeak(t *testing.T) {
+	b, synth, _, _, currentConfig := newPlaybackTestBot(t)
+	synth.streamResponseFn = func(ctx context.Context, req tts.SynthesizeRequest) (*tts.SynthesizeStreamResponse, error) {
+		stream := append(buildTestOggPage(1, 0, 0, []byte{8}, []byte("OpusHead")), buildTestOggPage(1, 1, 0, []byte{3}, []byte{0x01, 0x02, 0x03})...)
+		return &tts.SynthesizeStreamResponse{Body: io.NopCloser(bytes.NewReader(stream)), ContentType: "audio/ogg"}, nil
+	}
+	opusSend := make(chan []byte, 4)
+	forwarded := make(chan []byte, 1)
+	go func() {
+		for packet := range opusSend {
+			select {
+			case forwarded <- append([]byte(nil), packet...):
+			default:
+			}
+		}
+	}()
+	voice := &discordgo.VoiceConnection{GuildID: "guild-1", OpusSend: opusSend}
+	setPlaybackProofVoiceDeadChannel(t, voice, make(chan struct{}))
+	joinSession := &transportJoinSession{joinVoiceFunc: func(ctx context.Context, guildID, channelID string, mute, deaf bool) (*discordgo.VoiceConnection, error) {
+		return voice, nil
+	}}
+	b.newTTSVoiceAdapterFn = func(session *discordgo.Session) voiceAdapter {
+		return &transportBackedVoiceAdapter{session: joinSession, wrapPreSpeakSensitive: true}
+	}
+
+	manager := b.getTTSSessionManager()
+	t.Cleanup(manager.Shutdown)
+
+	if err := manager.Enqueue(&ttsIngressJob{GuildID: "guild-1", MessageID: "job-real-transport-stream", AuthorID: "author-1", TargetVoiceChannelID: "voice-1", VoiceKey: tts.VoiceKeyGTTSKo, ConfigGeneration: currentConfig.ConfigGeneration, NormalizedText: "안녕하세요"}); err != nil {
+		t.Fatalf("enqueue returned error: %v", err)
+	}
+	awaitPlaybackState(t, manager, "guild-1", ttsSessionStateConnected)
+
+	select {
+	case <-forwarded:
+	case <-time.After(time.Second):
+		t.Fatal("expected streaming playback to enqueue a real transport opus frame")
+	}
+}
+
 func TestPlaybackRoutesSupportedVoicesWithoutGoSideFallbackLoop(t *testing.T) {
 	tests := []struct {
 		name         string
@@ -1487,6 +1903,8 @@ type playbackVoiceConnection struct {
 	frames          [][]byte
 	disconnectCalls int
 	sendFrameFn     func(context.Context, []byte) error
+	pendingFramesFn func() int
+	delaySpeakingFn func() bool
 }
 
 func (c *playbackVoiceConnection) GuildID() string   { return c.guildID }
@@ -1514,6 +1932,26 @@ func (c *playbackVoiceConnection) Disconnect() error {
 	defer c.mu.Unlock()
 	c.disconnectCalls++
 	return nil
+}
+
+func (c *playbackVoiceConnection) PendingOpusFrames() int {
+	c.mu.Lock()
+	pendingFramesFn := c.pendingFramesFn
+	c.mu.Unlock()
+	if pendingFramesFn != nil {
+		return pendingFramesFn()
+	}
+	return 0
+}
+
+func (c *playbackVoiceConnection) DelaySpeakingUntilFirstOpusSend() bool {
+	c.mu.Lock()
+	delaySpeakingFn := c.delaySpeakingFn
+	c.mu.Unlock()
+	if delaySpeakingFn != nil {
+		return delaySpeakingFn()
+	}
+	return false
 }
 
 func (c *playbackVoiceConnection) snapshot() ([][]byte, []bool, int) {
@@ -1570,6 +2008,89 @@ type playbackProofJoinCall struct {
 	channelID string
 	mute      bool
 	deaf      bool
+}
+
+type transportJoinSession struct {
+	joinVoiceFunc func(ctx context.Context, guildID, channelID string, mute, deaf bool) (*discordgo.VoiceConnection, error)
+}
+
+func (s *transportJoinSession) ChannelVoiceJoin(ctx context.Context, guildID, channelID string, mute, deaf bool) (*discordgo.VoiceConnection, error) {
+	if s != nil && s.joinVoiceFunc != nil {
+		return s.joinVoiceFunc(ctx, guildID, channelID, mute, deaf)
+	}
+	return nil, nil
+}
+
+type transportBackedVoiceAdapter struct {
+	session               discordvoice.Session
+	wrapPreSpeakSensitive bool
+}
+
+func (a *transportBackedVoiceAdapter) Join(ctx context.Context, guildID, channelID string, mute, deaf bool) (voiceConnection, error) {
+	conn, err := discordvoice.Join(ctx, a.session, guildID, channelID, discordvoice.JoinConfig{Mute: mute, Deaf: deaf})
+	if err != nil {
+		return nil, err
+	}
+	if a.wrapPreSpeakSensitive {
+		return &preSpeakSensitiveVoiceConnection{inner: conn}, nil
+	}
+	return conn, nil
+}
+
+type preSpeakSensitiveVoiceConnection struct {
+	inner voiceConnection
+}
+
+func (c *preSpeakSensitiveVoiceConnection) GuildID() string {
+	if c == nil || c.inner == nil {
+		return ""
+	}
+	return c.inner.GuildID()
+}
+
+func (c *preSpeakSensitiveVoiceConnection) ChannelID() string {
+	if c == nil || c.inner == nil {
+		return ""
+	}
+	return c.inner.ChannelID()
+}
+
+func (c *preSpeakSensitiveVoiceConnection) Speaking(state bool) error {
+	if c == nil || c.inner == nil {
+		return nil
+	}
+	if !state {
+		return nil
+	}
+	return fmt.Errorf("unexpected pre-send speaking call on transport-backed connection")
+}
+
+func (c *preSpeakSensitiveVoiceConnection) SendOpusFrame(ctx context.Context, frame []byte) error {
+	if c == nil || c.inner == nil {
+		return fmt.Errorf("inner voice connection is nil")
+	}
+	return c.inner.SendOpusFrame(ctx, frame)
+}
+
+func (c *preSpeakSensitiveVoiceConnection) Disconnect() error {
+	if c == nil || c.inner == nil {
+		return nil
+	}
+	return c.inner.Disconnect()
+}
+
+func (c *preSpeakSensitiveVoiceConnection) DelaySpeakingUntilFirstOpusSend() bool {
+	if delayedConn, ok := c.inner.(interface{ DelaySpeakingUntilFirstOpusSend() bool }); ok {
+		return delayedConn.DelaySpeakingUntilFirstOpusSend()
+	}
+	return false
+}
+
+func (c *preSpeakSensitiveVoiceConnection) PendingOpusFrames() int {
+	if pendingConn, ok := c.inner.(interface{ PendingOpusFrames() int }); ok {
+		return pendingConn.PendingOpusFrames()
+	}
+	return 0
 }
 
 func (s *playbackProofJoinSession) ChannelVoiceJoin(ctx context.Context, guildID, channelID string, mute, deaf bool) (*discordgo.VoiceConnection, error) {
