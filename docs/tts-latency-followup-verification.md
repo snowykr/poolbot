@@ -64,8 +64,10 @@ validation stack:
 
 This repository treats Task 11 latency evidence as generated verification output rather than a
 committed golden blob. `make tts-latency-verify` regenerates the Task 11 artifacts under
-`.sisyphus/evidence/` and verifies them against the expected gate outcomes/current-track latency
-artifacts. The key generated files are:
+`.sisyphus/evidence/`. On a clean checkout, if the current-track candidate artifacts are absent,
+the command materializes them from the same deterministic harness outputs before deriving the Task
+7~10 gate artifacts with fixed thresholds and checking those gate decisions against the expected
+outcomes. The key generated files are:
 
 - `.sisyphus/evidence/task-11-warm.json`
 - `.sisyphus/evidence/task-11-cold.json`
