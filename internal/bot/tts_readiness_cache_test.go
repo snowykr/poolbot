@@ -61,6 +61,72 @@ func TestSynthClientReadyCacheCoalescesConcurrentProbes(t *testing.T) {
 	}
 }
 
+func TestSynthClientReadyCacheProbeIgnoresInitiatorCancellationForOtherWaiters(t *testing.T) {
+	cache := newTTSReadinessCache()
+	cache.probeTimeout = time.Second
+	started := make(chan struct{}, 1)
+	release := make(chan struct{})
+	client := &stubTTSSynthClient{audio: []byte("RIFF....WAVE")}
+	client.waitReadyFn = func(ctx context.Context, _ string) error {
+		select {
+		case started <- struct{}{}:
+		default:
+		}
+		select {
+		case <-release:
+			return nil
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	wrapped := newCachedTTSSynthClient(client, "http://tts-server.local", cache)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	errCh := make(chan error, 2)
+	go func() {
+		errCh <- wrapped.WaitReady(ctx, tts.VoiceKeyGTTSKo)
+	}()
+	select {
+	case <-started:
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for coalesced readiness probe to start")
+	}
+	go func() {
+		errCh <- wrapped.WaitReady(context.Background(), tts.VoiceKeyGTTSKo)
+	}()
+	cancel()
+	close(release)
+
+	firstErr := <-errCh
+	secondErr := <-errCh
+	if !errors.Is(firstErr, context.Canceled) && !errors.Is(secondErr, context.Canceled) {
+		t.Fatalf("expected one waiter to observe its own cancellation, got %v and %v", firstErr, secondErr)
+	}
+	if firstErr != nil && secondErr != nil {
+		t.Fatalf("expected non-canceled waiter to succeed, got %v and %v", firstErr, secondErr)
+	}
+	waitReadyCalls, _, _, _ := client.snapshot()
+	if waitReadyCalls != 1 {
+		t.Fatalf("expected one shared ready probe despite initiator cancellation, got %d", waitReadyCalls)
+	}
+}
+
+func TestSynthClientReadyCacheWaitReadyNormalizesNilContext(t *testing.T) {
+	cache := newTTSReadinessCache()
+	client := &stubTTSSynthClient{audio: []byte("RIFF....WAVE")}
+	wrapped := newCachedTTSSynthClient(client, "http://tts-server.local", cache)
+	var nilCtx context.Context
+
+	if err := wrapped.WaitReady(nilCtx, tts.VoiceKeyGTTSKo); err != nil {
+		t.Fatalf("WaitReady returned error for nil context: %v", err)
+	}
+	waitReadyCalls, _, _, _ := client.snapshot()
+	if waitReadyCalls != 1 {
+		t.Fatalf("expected nil context to still issue one ready probe, got %d", waitReadyCalls)
+	}
+}
+
 func TestSynthClientReadyCacheInvalidatesOnFailure(t *testing.T) {
 	cache := newTTSReadinessCache()
 	client := &stubTTSSynthClient{audio: []byte("RIFF....WAVE")}

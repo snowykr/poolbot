@@ -318,6 +318,21 @@ func trackedTTSRoleGrantKey(userID, roleID string) string {
 	return strings.TrimSpace(userID) + "\x00" + strings.TrimSpace(roleID)
 }
 
+func ttsRoleGrantJournalReceiptKey(guildID, userID, roleID string) string {
+	return strings.TrimSpace(guildID) + "\x00" + strings.TrimSpace(userID) + "\x00" + strings.TrimSpace(roleID)
+}
+
+func normalizeTTSRoleGrantJournalReceipt(receipt *models.TTSRoleGrantReceipt) *models.TTSRoleGrantReceipt {
+	if receipt == nil {
+		return nil
+	}
+	copied := *receipt
+	copied.GuildID = strings.TrimSpace(copied.GuildID)
+	copied.UserID = strings.TrimSpace(copied.UserID)
+	copied.RoleID = strings.TrimSpace(copied.RoleID)
+	return &copied
+}
+
 func ttsRoleGrantJournalPath() string {
 	return filepath.Join(".", "logs", "tts_role_grant_receipts.json")
 }
@@ -2264,7 +2279,8 @@ func (b *Bot) upsertTTSRoleGrantJournalReceipt(receipt *models.TTSRoleGrantRecei
 	if b.upsertTTSRoleGrantJournalReceiptFn != nil {
 		return b.upsertTTSRoleGrantJournalReceiptFn(receipt)
 	}
-	if receipt == nil {
+	normalizedReceipt := normalizeTTSRoleGrantJournalReceipt(receipt)
+	if normalizedReceipt == nil {
 		return fmt.Errorf("tts role grant journal receipt is nil")
 	}
 	b.ttsRoleGrantJournalMux.Lock()
@@ -2274,22 +2290,23 @@ func (b *Bot) upsertTTSRoleGrantJournalReceipt(receipt *models.TTSRoleGrantRecei
 		return err
 	}
 	updated := false
+	receiptKey := ttsRoleGrantJournalReceiptKey(normalizedReceipt.GuildID, normalizedReceipt.UserID, normalizedReceipt.RoleID)
 	for idx, existing := range receipts {
-		if existing != nil && existing.GuildID == receipt.GuildID && existing.UserID == receipt.UserID && existing.RoleID == receipt.RoleID {
-			receipts[idx] = receipt
+		if existing != nil && ttsRoleGrantJournalReceiptKey(existing.GuildID, existing.UserID, existing.RoleID) == receiptKey {
+			receipts[idx] = normalizedReceipt
 			updated = true
 			break
 		}
 	}
 	if !updated {
-		receipts = append(receipts, receipt)
+		receipts = append(receipts, normalizedReceipt)
 	}
 	if err := writeTTSRoleGrantJournal(ttsRoleGrantJournalPath(), receipts); err != nil {
 		b.ttsRoleGrantJournalMux.Unlock()
 		return err
 	}
 	b.ttsRoleGrantJournalMux.Unlock()
-	b.markTTSAccessGuildHasTrackedGrant(receipt.GuildID)
+	b.markTTSAccessGuildHasTrackedGrant(normalizedReceipt.GuildID)
 	return nil
 }
 
@@ -2396,8 +2413,9 @@ func (b *Bot) deleteTTSRoleGrantJournalReceipt(guildID, userID, roleID string) e
 		return err
 	}
 	filtered := make([]*models.TTSRoleGrantReceipt, 0, len(receipts))
+	targetKey := ttsRoleGrantJournalReceiptKey(guildID, userID, roleID)
 	for _, receipt := range receipts {
-		if receipt != nil && receipt.GuildID == guildID && receipt.UserID == userID && receipt.RoleID == roleID {
+		if receipt != nil && ttsRoleGrantJournalReceiptKey(receipt.GuildID, receipt.UserID, receipt.RoleID) == targetKey {
 			continue
 		}
 		filtered = append(filtered, receipt)
@@ -3740,7 +3758,7 @@ func (b *Bot) runGuildTTSAccessReconcile(ctx context.Context, guildID string, al
 			} else {
 				var retryableGrantAddErr *retryableTTSRoleGrantAddError
 				if stdErrors.As(err, &retryableGrantAddErr) {
-					retryableErr = &retryableTTSAccessConfigLookupError{guildID: retryableGrantAddErr.guildID, err: retryableGrantAddErr.Unwrap()}
+					retryableErr = &retryableTTSAccessConfigLookupError{guildID: retryableGrantAddErr.guildID, err: retryableGrantAddErr}
 				} else {
 					var retryableCleanupErr *retryableTTSRoleGrantCleanupError
 					if !stdErrors.As(err, &retryableCleanupErr) {

@@ -13,6 +13,7 @@ import (
 const (
 	ttsReadyCacheTTL        = 60 * time.Second
 	ttsReadyCacheMaxEntries = 256
+	ttsReadyProbeTimeout    = 60 * time.Second
 )
 
 type ttsReadinessCacheEntry struct {
@@ -26,13 +27,14 @@ type ttsReadinessProbe struct {
 }
 
 type ttsReadinessCache struct {
-	mu          sync.Mutex
-	entries     map[string]ttsReadinessCacheEntry
-	inflight    map[string]*ttsReadinessProbe
-	ttl         time.Duration
-	maxEntries  int
-	now         func() time.Time
-	sequenceNum uint64
+	mu           sync.Mutex
+	entries      map[string]ttsReadinessCacheEntry
+	inflight     map[string]*ttsReadinessProbe
+	ttl          time.Duration
+	maxEntries   int
+	probeTimeout time.Duration
+	now          func() time.Time
+	sequenceNum  uint64
 }
 
 type cachedTTSSynthClient struct {
@@ -43,11 +45,12 @@ type cachedTTSSynthClient struct {
 
 func newTTSReadinessCache() *ttsReadinessCache {
 	return &ttsReadinessCache{
-		entries:    make(map[string]ttsReadinessCacheEntry),
-		inflight:   make(map[string]*ttsReadinessProbe),
-		ttl:        ttsReadyCacheTTL,
-		maxEntries: ttsReadyCacheMaxEntries,
-		now:        time.Now,
+		entries:      make(map[string]ttsReadinessCacheEntry),
+		inflight:     make(map[string]*ttsReadinessProbe),
+		ttl:          ttsReadyCacheTTL,
+		maxEntries:   ttsReadyCacheMaxEntries,
+		probeTimeout: ttsReadyProbeTimeout,
+		now:          time.Now,
 	}
 }
 
@@ -64,6 +67,9 @@ func newCachedTTSSynthClient(base ttsSynthClient, baseURL string, readinessCache
 func (c *cachedTTSSynthClient) WaitReady(ctx context.Context, voiceKey string) error {
 	if c == nil || c.base == nil {
 		return nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
 	}
 	key := ttsReadinessCacheKey(c.baseURL, voiceKey)
 	if c.readinessCache == nil || key == "" {
@@ -131,31 +137,45 @@ func (c *ttsReadinessCache) wait(ctx context.Context, key string, loader func(co
 	}
 	if probe, ok := c.inflight[key]; ok {
 		c.mu.Unlock()
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-probe.done:
-			return probe.err
-		}
+		return waitForTTSReadinessProbe(ctx, probe)
 	}
 	probe := &ttsReadinessProbe{done: make(chan struct{})}
 	c.inflight[key] = probe
 	c.mu.Unlock()
 
-	err := loader(ctx)
-
-	now = c.currentTime()
-	c.mu.Lock()
-	delete(c.inflight, key)
-	if err == nil {
-		c.sequenceNum++
-		c.entries[key] = ttsReadinessCacheEntry{expiresAt: now.Add(c.ttl), seq: c.sequenceNum}
-		c.evictOverflowLocked()
+	probeCtx := context.Background()
+	probeCancel := func() {}
+	if c.probeTimeout > 0 {
+		probeCtx, probeCancel = context.WithTimeout(context.Background(), c.probeTimeout)
 	}
-	probe.err = err
-	close(probe.done)
-	c.mu.Unlock()
-	return err
+	go func() {
+		defer probeCancel()
+		err := loader(probeCtx)
+		now := c.currentTime()
+		c.mu.Lock()
+		delete(c.inflight, key)
+		if err == nil {
+			c.sequenceNum++
+			c.entries[key] = ttsReadinessCacheEntry{expiresAt: now.Add(c.ttl), seq: c.sequenceNum}
+			c.evictOverflowLocked()
+		}
+		probe.err = err
+		close(probe.done)
+		c.mu.Unlock()
+	}()
+	return waitForTTSReadinessProbe(ctx, probe)
+}
+
+func waitForTTSReadinessProbe(ctx context.Context, probe *ttsReadinessProbe) error {
+	if probe == nil {
+		return nil
+	}
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-probe.done:
+		return probe.err
+	}
 }
 
 func (c *ttsReadinessCache) invalidate(key string) {

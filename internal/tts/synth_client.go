@@ -229,10 +229,12 @@ func (c *SynthClient) SynthesizeStream(ctx context.Context, req SynthesizeReques
 	if req.Speed == 0 {
 		req.Speed = defaultSynthesisSpeed
 	}
+	reqCtx := ctx
 	var cancel context.CancelFunc
+	setupTimeout := c.synthTimeout
 
-	if c.synthTimeout > 0 {
-		ctx, cancel = context.WithTimeout(ctx, c.synthTimeout)
+	if setupTimeout > 0 {
+		reqCtx, cancel = context.WithCancel(ctx)
 	}
 
 	payload, err := json.Marshal(map[string]any{
@@ -250,7 +252,7 @@ func (c *SynthClient) SynthesizeStream(ctx context.Context, req SynthesizeReques
 		return nil, fmt.Errorf("marshal tts synth stream request: %w", err)
 	}
 
-	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL+"/synthesize-stream", bytes.NewReader(payload))
+	httpReq, err := http.NewRequestWithContext(reqCtx, http.MethodPost, c.baseURL+"/synthesize-stream", bytes.NewReader(payload))
 	if err != nil {
 		if cancel != nil {
 			cancel()
@@ -260,8 +262,11 @@ func (c *SynthClient) SynthesizeStream(ctx context.Context, req SynthesizeReques
 	httpReq.Header.Set("Content-Type", "application/json")
 	httpReq.Header.Set("Accept", "audio/ogg")
 
-	resp, err := c.httpClient.Do(httpReq)
+	resp, err := c.doSynthesizeStreamRequest(ctx, httpReq, cancel, setupTimeout)
 	if err != nil {
+		if resp != nil {
+			closeResponseBody(resp.Body)
+		}
 		if cancel != nil {
 			cancel()
 		}
@@ -291,6 +296,50 @@ func (c *SynthClient) SynthesizeStream(ctx context.Context, req SynthesizeReques
 	}
 
 	return &SynthesizeStreamResponse{Body: body, ContentType: contentType, SidecarTranscodeMS: sidecarTranscodeMS}, nil
+}
+
+type synthStreamResult struct {
+	resp *http.Response
+	err  error
+}
+
+func (c *SynthClient) doSynthesizeStreamRequest(parentCtx context.Context, httpReq *http.Request, cancel context.CancelFunc, setupTimeout time.Duration) (*http.Response, error) {
+	if setupTimeout <= 0 {
+		return c.httpClient.Do(httpReq)
+	}
+	resultCh := make(chan synthStreamResult, 1)
+	go func() {
+		resp, err := c.httpClient.Do(httpReq)
+		resultCh <- synthStreamResult{resp: resp, err: err}
+	}()
+
+	timer := time.NewTimer(setupTimeout)
+	defer timer.Stop()
+	select {
+	case result := <-resultCh:
+		return result.resp, result.err
+	case <-timer.C:
+		select {
+		case result := <-resultCh:
+			return result.resp, result.err
+		default:
+			if cancel != nil {
+				cancel()
+			}
+			result := <-resultCh
+			if parentCtx == nil || parentCtx.Err() == nil {
+				if result.resp != nil {
+					closeResponseBody(result.resp.Body)
+					result.resp = nil
+				}
+				if result.err == nil {
+					return result.resp, context.DeadlineExceeded
+				}
+				return result.resp, fmt.Errorf("%w", context.DeadlineExceeded)
+			}
+			return result.resp, result.err
+		}
+	}
 }
 
 func (c *SynthClient) checkReadyOnce(ctx context.Context, voiceKey string) (bool, error) {

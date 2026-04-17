@@ -19,6 +19,7 @@ import (
 
 	"github.com/bwmarrin/discordgo"
 	"poolbot/internal/config"
+	botlogger "poolbot/internal/logger"
 	"poolbot/internal/models"
 )
 
@@ -1627,6 +1628,76 @@ func TestJournalReceiptConcurrentUpsertsAndDeletesPreserveRemainingEntries(t *te
 	}
 	if len(receipts) != 1 || receipts[0].UserID != "user-b" {
 		t.Fatalf("expected journal delete to preserve remaining receipt, got %+v", receipts)
+	}
+}
+
+func TestJournalReceiptUpsertNormalizesKeysBeforeReplacingExistingEntry(t *testing.T) {
+	tmpDir := t.TempDir()
+	originalWD, err := os.Getwd()
+	if err != nil {
+		t.Fatalf("Getwd returned error: %v", err)
+	}
+	defer func() { _ = os.Chdir(originalWD) }()
+	if err := os.Chdir(tmpDir); err != nil {
+		t.Fatalf("Chdir returned error: %v", err)
+	}
+
+	b := newTestBot()
+	b.listTTSRoleGrantJournalReceiptsFn = nil
+	b.upsertTTSRoleGrantJournalReceiptFn = nil
+	b.deleteTTSRoleGrantJournalReceiptFn = nil
+
+	if err := b.upsertTTSRoleGrantJournalReceipt(&models.TTSRoleGrantReceipt{GuildID: " guild-1 ", UserID: " user-1 ", RoleID: " role-chat ", State: models.TTSRoleGrantStatePending}); err != nil {
+		t.Fatalf("first upsertTTSRoleGrantJournalReceipt returned error: %v", err)
+	}
+	if err := b.upsertTTSRoleGrantJournalReceipt(&models.TTSRoleGrantReceipt{GuildID: "guild-1", UserID: "user-1", RoleID: "role-chat", State: models.TTSRoleGrantStateAppliedUnconfirmed}); err != nil {
+		t.Fatalf("second upsertTTSRoleGrantJournalReceipt returned error: %v", err)
+	}
+
+	receipts, err := b.listTTSRoleGrantJournalReceipts("guild-1")
+	if err != nil {
+		t.Fatalf("listTTSRoleGrantJournalReceipts returned error: %v", err)
+	}
+	if len(receipts) != 1 {
+		t.Fatalf("expected one normalized journal receipt after logical overwrite, got %+v", receipts)
+	}
+	if receipts[0].GuildID != "guild-1" || receipts[0].UserID != "user-1" || receipts[0].RoleID != "role-chat" {
+		t.Fatalf("expected normalized journal receipt identifiers, got %+v", receipts[0])
+	}
+	if receipts[0].State != models.TTSRoleGrantStateAppliedUnconfirmed {
+		t.Fatalf("expected latest journal receipt state to win, got %+v", receipts[0])
+	}
+}
+
+func TestJournalReceiptDeleteMatchesLegacyWhitespacePaddedStoredEntry(t *testing.T) {
+	tmpDir := t.TempDir()
+	originalWD, err := os.Getwd()
+	if err != nil {
+		t.Fatalf("Getwd returned error: %v", err)
+	}
+	defer func() { _ = os.Chdir(originalWD) }()
+	if err := os.Chdir(tmpDir); err != nil {
+		t.Fatalf("Chdir returned error: %v", err)
+	}
+
+	b := newTestBot()
+	b.listTTSRoleGrantJournalReceiptsFn = nil
+	b.upsertTTSRoleGrantJournalReceiptFn = nil
+	b.deleteTTSRoleGrantJournalReceiptFn = nil
+	if err := writeTTSRoleGrantJournal(ttsRoleGrantJournalPath(), []*models.TTSRoleGrantReceipt{{GuildID: " guild-1 ", UserID: " user-1 ", RoleID: " role-chat ", State: models.TTSRoleGrantStatePending}}); err != nil {
+		t.Fatalf("writeTTSRoleGrantJournal returned error: %v", err)
+	}
+
+	if err := b.deleteTTSRoleGrantJournalReceipt("guild-1", "user-1", "role-chat"); err != nil {
+		t.Fatalf("deleteTTSRoleGrantJournalReceipt returned error: %v", err)
+	}
+
+	receipts, err := readTTSRoleGrantJournal(ttsRoleGrantJournalPath())
+	if err != nil {
+		t.Fatalf("readTTSRoleGrantJournal returned error: %v", err)
+	}
+	if len(receipts) != 0 {
+		t.Fatalf("expected delete to remove legacy whitespace-padded journal entry, got %+v", receipts)
 	}
 }
 
@@ -5167,6 +5238,52 @@ func TestRunGuildTTSAccessRetriesTransientTrackedGrantCleanupFailure(t *testing.
 	}
 	if len(grants) != 0 {
 		t.Fatalf("expected cleanup retry to drain tracked grants, got %+v", grants)
+	}
+}
+
+func TestRunGuildTTSAccessRetryLogPreservesGrantAddContext(t *testing.T) {
+	tmpDir := t.TempDir()
+	originalWD, err := os.Getwd()
+	if err != nil {
+		t.Fatalf("Getwd returned error: %v", err)
+	}
+	defer func() { _ = os.Chdir(originalWD) }()
+	if err := os.Chdir(tmpDir); err != nil {
+		t.Fatalf("Chdir returned error: %v", err)
+	}
+	botlogger.Init("warn")
+	defer func() { _ = botlogger.Close() }()
+
+	b := newTestBot()
+	attempts := 0
+	b.reconcileGuildTTSAccessFn = func(guildID string, allowTrackedGrantCleanup bool) error {
+		attempts++
+		if guildID != "guild-1" {
+			t.Fatalf("unexpected reconcile guild %s", guildID)
+		}
+		if allowTrackedGrantCleanup {
+			t.Fatal("expected retry to preserve startup-safe cleanup mode")
+		}
+		if attempts == 1 {
+			return &retryableTTSRoleGrantAddError{guildID: guildID, err: fmt.Errorf("transient add failure")}
+		}
+		return nil
+	}
+	b.cleanupWaitFn = func(ctx context.Context, delay time.Duration) bool {
+		return true
+	}
+
+	if err := b.runGuildTTSAccessReconcile(context.Background(), "guild-1", false); err != nil {
+		t.Fatalf("runGuildTTSAccessReconcile returned error: %v", err)
+	}
+
+	logData, err := os.ReadFile(filepath.Join(tmpDir, "logs", "poolbot.log"))
+	if err != nil {
+		t.Fatalf("ReadFile returned error: %v", err)
+	}
+	logOutput := string(logData)
+	if !strings.Contains(logOutput, "failed to add TTS role in guild guild-1: transient add failure") {
+		t.Fatalf("expected retry log to preserve add context, got %q", logOutput)
 	}
 }
 

@@ -855,6 +855,35 @@ func TestMigrateCreatesTTSRoleGrantReceiptsTable(t *testing.T) {
 	assertMigrationApplied(t, db.DB(), 19)
 }
 
+func TestMigrateAllowsUnconfirmedTTSRoleGrantFallbackStates(t *testing.T) {
+	tc := newPostgresTestContainer(t)
+	db, err := New(tc.dsn)
+	if err != nil {
+		t.Fatalf("failed to open database wrapper: %v", err)
+	}
+	defer func() { _ = db.Close() }()
+
+	if err := db.Migrate(); err != nil {
+		t.Fatalf("Migrate returned error: %v", err)
+	}
+
+	if _, err := db.DB().Exec(`
+		INSERT INTO tts_role_grant_recoveries (guild_id, user_id, role_id, state)
+		VALUES ($1, $2, $3, $4)
+	`, "guild-1", "user-1", "role-1", models.TTSRoleGrantStateUnconfirmed); err != nil {
+		t.Fatalf("expected migrated schema to allow unconfirmed tts_role_grant_recoveries inserts: %v", err)
+	}
+
+	if _, err := db.DB().Exec(`
+		INSERT INTO tts_role_grant_receipts (guild_id, user_id, role_id, state)
+		VALUES ($1, $2, $3, $4)
+	`, "guild-2", "user-2", "role-2", models.TTSRoleGrantStateUnconfirmed); err != nil {
+		t.Fatalf("expected migrated schema to allow unconfirmed tts_role_grant_receipts inserts: %v", err)
+	}
+
+	assertMigrationApplied(t, db.DB(), 20)
+}
+
 func TestMigrateRewritesLegacyPendingTTSRoleGrantStateToUnconfirmed(t *testing.T) {
 	tc := newPostgresTestContainer(t)
 	legacyDB := tc.open(t)

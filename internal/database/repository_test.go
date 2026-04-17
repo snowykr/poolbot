@@ -699,6 +699,27 @@ func TestListAllTTSRoleGrantRecoveryGuildIDs(t *testing.T) {
 	}
 }
 
+func TestListAllTTSRoleGrantReceiptGuildIDs(t *testing.T) {
+	db := newTestDatabase(t)
+	for _, receipt := range []*models.TTSRoleGrantReceipt{
+		{GuildID: "guild-2", UserID: "user-1", RoleID: "role-1", State: models.TTSRoleGrantStatePending},
+		{GuildID: "guild-1", UserID: "user-2", RoleID: "role-1", State: models.TTSRoleGrantStateAppliedUnconfirmed},
+		{GuildID: "guild-2", UserID: "user-3", RoleID: "role-2", State: models.TTSRoleGrantStatePending},
+	} {
+		if err := db.UpsertTTSRoleGrantReceipt(receipt); err != nil {
+			t.Fatalf("UpsertTTSRoleGrantReceipt returned error: %v", err)
+		}
+	}
+
+	guildIDs, err := db.ListAllTTSRoleGrantReceiptGuildIDs()
+	if err != nil {
+		t.Fatalf("ListAllTTSRoleGrantReceiptGuildIDs returned error: %v", err)
+	}
+	if len(guildIDs) != 2 || guildIDs[0] != "guild-1" || guildIDs[1] != "guild-2" {
+		t.Fatalf("expected sorted distinct receipt guild IDs, got %v", guildIDs)
+	}
+}
+
 func TestDeleteTTSRoleGrant(t *testing.T) {
 	db := newTestDatabase(t)
 

@@ -75,9 +75,6 @@ func (p *oggOpusStreamParser) parseAvailable(final bool) ([][]byte, error) {
 		for _, segmentLen := range segments {
 			nextCursor := cursor + int(segmentLen)
 			p.partial = append(p.partial, p.buffer[cursor:nextCursor]...)
-			if err := p.ensureBounded(); err != nil {
-				return nil, err
-			}
 			cursor = nextCursor
 			if segmentLen < 255 {
 				packets = append(packets, append([]byte(nil), p.partial...))
@@ -93,6 +90,10 @@ func (p *oggOpusStreamParser) parseAvailable(final bool) ([][]byte, error) {
 		}
 		if len(p.partial) > 0 {
 			return nil, fmt.Errorf("unterminated ogg opus packet")
+		}
+	} else if len(p.partial) > 0 {
+		if err := p.ensureBounded(); err != nil {
+			return nil, err
 		}
 	}
 	return packets, nil

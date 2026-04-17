@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/binary"
 	stdErrors "errors"
+	"fmt"
 	"io"
 	"math"
 	"os/exec"
@@ -554,6 +555,65 @@ func TestTTSPlaybackStreamingVoiceDisconnectClosesBody(t *testing.T) {
 	}
 }
 
+func TestTTSPlaybackStreamingIdleReadTimeoutClearsSession(t *testing.T) {
+	b, synth, _, _, currentConfig := newPlaybackTestBot(t)
+	b.config.TTSSynthTimeout = 20 * time.Millisecond
+	closed := make(chan struct{}, 1)
+	blocking := &blockingStreamBody{closed: closed}
+	synth.streamResponseFn = func(ctx context.Context, req tts.SynthesizeRequest) (*tts.SynthesizeStreamResponse, error) {
+		return &tts.SynthesizeStreamResponse{Body: blocking, ContentType: "audio/ogg"}, nil
+	}
+
+	manager := b.getTTSSessionManager()
+	defer manager.Shutdown()
+	if err := manager.Enqueue(&ttsIngressJob{GuildID: "guild-1", MessageID: "job-stream-idle-timeout", AuthorID: "author-1", TargetVoiceChannelID: "voice-1", VoiceKey: tts.VoiceKeyGTTSKo, ConfigGeneration: currentConfig.ConfigGeneration, NormalizedText: "안녕하세요"}); err != nil {
+		t.Fatalf("enqueue returned error: %v", err)
+	}
+	awaitPlaybackSessionClear(t, manager, "guild-1")
+	select {
+	case <-closed:
+	case <-time.After(time.Second):
+		t.Fatal("expected idle timeout to close stalled stream body")
+	}
+	streamCalls, _ := synth.streamSnapshot()
+	_, _, synthCalls, _ := synth.snapshot()
+	if streamCalls != 1 || synthCalls != 0 {
+		t.Fatalf("expected stalled mid-stream read to avoid buffered fallback, got stream=%d synth=%d", streamCalls, synthCalls)
+	}
+}
+
+func TestTTSPlaybackStreamingSetupTimeoutFallsBackOnce(t *testing.T) {
+	b, synth, _, conn, currentConfig := newPlaybackTestBot(t)
+	synth.streamErr = fmt.Errorf("send tts synth stream request: %w", context.DeadlineExceeded)
+	b.encodeTTSAudioFn = func(ctx context.Context, wav []byte) ([]byte, error) {
+		if !bytes.Equal(wav, []byte("RIFF....WAVE")) {
+			t.Fatalf("expected fallback wav bytes, got %q", string(wav))
+		}
+		return buildTestOggPage(1, 0, 0, []byte{3}, []byte{0x01, 0x02, 0x03}), nil
+	}
+	synth.responses = []tts.SynthesizeResponse{{Audio: []byte("RIFF....WAVE"), ContentType: "audio/wav"}}
+
+	manager := b.getTTSSessionManager()
+	defer manager.Shutdown()
+	if err := manager.Enqueue(&ttsIngressJob{GuildID: "guild-1", MessageID: "job-stream-timeout-fallback", AuthorID: "author-1", TargetVoiceChannelID: "voice-1", VoiceKey: tts.VoiceKeyGTTSKo, ConfigGeneration: currentConfig.ConfigGeneration, NormalizedText: "안녕하세요"}); err != nil {
+		t.Fatalf("enqueue returned error: %v", err)
+	}
+	awaitPlaybackState(t, manager, "guild-1", ttsSessionStateConnected)
+
+	streamCalls, _ := synth.streamSnapshot()
+	_, _, synthCalls, requests := synth.snapshot()
+	if streamCalls != 1 {
+		t.Fatalf("expected one streaming attempt, got %d", streamCalls)
+	}
+	if synthCalls != 1 || len(requests) != 1 || requests[0].AcceptOgg {
+		t.Fatalf("expected one buffered wav fallback request after setup timeout, got %d %#v", synthCalls, requests)
+	}
+	frames, _, _ := conn.snapshot()
+	if len(frames) != 1 {
+		t.Fatalf("expected one fallback frame after stream setup timeout, got %d", len(frames))
+	}
+}
+
 func TestTTSPlaybackStreamingMalformedBeforeFirstPacketFallsBackOnce(t *testing.T) {
 	b, synth, _, conn, currentConfig := newPlaybackTestBot(t)
 	synth.streamResponseFn = func(ctx context.Context, req tts.SynthesizeRequest) (*tts.SynthesizeStreamResponse, error) {
@@ -596,6 +656,30 @@ func TestOggOpusStreamParserBoundsBufferedData(t *testing.T) {
 	chunk = append(chunk, bytes.Repeat([]byte{0x00}, 10)...)
 	if _, err := parser.Feed(chunk); err == nil {
 		t.Fatal("expected bounded parser error")
+	}
+}
+
+func TestReadOggOpusPacketsAllowsLargeCompleteBufferedArtifact(t *testing.T) {
+	packet := bytes.Repeat([]byte{0x42}, ttsOggStreamParserMaxBufferedBytes+1024)
+	ogg := buildLargeTestOggPacket(packet)
+	packets, err := readOggOpusPackets(ogg)
+	if err != nil {
+		t.Fatalf("readOggOpusPackets returned error for complete oversized artifact: %v", err)
+	}
+	if len(packets) != 1 || !bytes.Equal(packets[0], packet) {
+		t.Fatalf("expected large complete artifact to round-trip as one packet, got %d packets", len(packets))
+	}
+}
+
+func TestOggOpusStreamParserBoundsUnfinishedContinuedPacketAcrossFeeds(t *testing.T) {
+	parser := newOggOpusStreamParser()
+	parser.maxBufferedLen = 300
+	page := buildTestOggPage(1, 0, 0, []byte{255}, bytes.Repeat([]byte{0x42}, 255))
+	if _, err := parser.Feed(page); err != nil {
+		t.Fatalf("expected first continued page to remain under bound, got %v", err)
+	}
+	if _, err := parser.Feed(page); err == nil {
+		t.Fatal("expected unfinished continued packet to trip parser bound across feeds")
 	}
 }
 
@@ -1654,4 +1738,36 @@ func buildTestOggPage(serial uint32, sequence uint32, headerType byte, lacing []
 	page[26] = byte(len(lacing))
 	copy(page[27:], lacing)
 	return append(page, body...)
+}
+
+func buildLargeTestOggPacket(packet []byte) []byte {
+	remaining := append([]byte(nil), packet...)
+	sequence := uint32(0)
+	pages := make([][]byte, 0)
+	for len(remaining) > 0 {
+		segmentCount := len(remaining) / 255
+		if len(remaining)%255 != 0 {
+			segmentCount++
+		}
+		if segmentCount > 255 {
+			segmentCount = 255
+		}
+		lacing := make([]byte, 0, segmentCount)
+		bodyLen := 0
+		for idx := 0; idx < segmentCount; idx++ {
+			segmentLen := 255
+			if len(remaining)-bodyLen < 255 {
+				segmentLen = len(remaining) - bodyLen
+			}
+			lacing = append(lacing, byte(segmentLen))
+			bodyLen += segmentLen
+			if segmentLen < 255 {
+				break
+			}
+		}
+		pages = append(pages, buildTestOggPage(1, sequence, 0, lacing, remaining[:bodyLen]))
+		remaining = remaining[bodyLen:]
+		sequence++
+	}
+	return bytes.Join(pages, nil)
 }

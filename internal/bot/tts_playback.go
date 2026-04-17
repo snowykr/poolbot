@@ -16,6 +16,7 @@ import (
 
 const ttsPlaybackFrameDuration = 20 * time.Millisecond
 const ttsPlaybackFirstSendTimeout = 5 * time.Second
+const defaultTTSStreamReadIdleTimeout = 30 * time.Second
 
 var ttsPlaybackFrameWait = waitForTTSPlaybackFrame
 
@@ -338,8 +339,9 @@ func (b *Bot) streamTTSPlayback(ctx context.Context, control *ttsSessionPlayback
 
 	buffer := make([]byte, 4096)
 	sentPackets := 0
+	streamReadIdleTimeout := b.ttsStreamReadIdleTimeout()
 	for {
-		n, readErr := streamResp.Body.Read(buffer)
+		n, readErr := readTTSStreamChunkWithIdleTimeout(streamResp.Body, buffer, streamReadIdleTimeout)
 		if n > 0 {
 			packets, parseErr := parser.Feed(buffer[:n])
 			if parseErr != nil {
@@ -371,6 +373,9 @@ func (b *Bot) streamTTSPlayback(ctx context.Context, control *ttsSessionPlayback
 				return sentPackets > 0, ctx.Err()
 			}
 			return sentPackets > 0, readErr
+		}
+		if stdErrors.Is(readErr, context.DeadlineExceeded) {
+			return sentPackets > 0, fmt.Errorf("read tts synth stream: %w", readErr)
 		}
 		if sentPackets == 0 {
 			return false, errTTSPlaybackStreamNeedsFallback
@@ -514,6 +519,13 @@ func (b *Bot) ttsReadyTimeout() time.Duration {
 		return b.config.TTSReadyTimeout
 	}
 	return 60 * time.Second
+}
+
+func (b *Bot) ttsStreamReadIdleTimeout() time.Duration {
+	if b != nil && b.config != nil && b.config.TTSSynthTimeout > 0 {
+		return b.config.TTSSynthTimeout
+	}
+	return defaultTTSStreamReadIdleTimeout
 }
 
 func (b *Bot) ttsVoiceAdapter(session *discordgo.Session) voiceAdapter {
@@ -693,6 +705,39 @@ func waitForTTSPlaybackFrame(ctx context.Context, delay time.Duration) error {
 		return ctx.Err()
 	case <-timer.C:
 		return nil
+	}
+}
+
+type ttsStreamReadResult struct {
+	n   int
+	err error
+}
+
+func readTTSStreamChunkWithIdleTimeout(body io.ReadCloser, buffer []byte, timeout time.Duration) (int, error) {
+	if body == nil {
+		return 0, io.EOF
+	}
+	if timeout <= 0 {
+		return body.Read(buffer)
+	}
+	resultCh := make(chan ttsStreamReadResult, 1)
+	go func() {
+		n, err := body.Read(buffer)
+		resultCh <- ttsStreamReadResult{n: n, err: err}
+	}()
+
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case result := <-resultCh:
+		return result.n, result.err
+	case <-timer.C:
+		_ = body.Close()
+		result := <-resultCh
+		if result.n > 0 {
+			return result.n, result.err
+		}
+		return 0, context.DeadlineExceeded
 	}
 }
 
