@@ -2797,9 +2797,9 @@ func (b *Bot) reconcileGuildTTSAccessWithContextAndSkipSet(ctx context.Context, 
 			}
 
 			if !unresolved && member != nil && memberHasRole(member, chatRoleID) {
-				if existingGrant != nil && existingGrant.State == models.TTSRoleGrantStatePending {
+				if existingGrant != nil && (existingGrant.State == models.TTSRoleGrantStatePending || existingGrant.State == models.TTSRoleGrantStateAppliedUnconfirmed) {
 					if err := b.upsertTTSRoleGrant(&models.TTSRoleGrant{GuildID: guildID, UserID: userID, RoleID: chatRoleID, State: models.TTSRoleGrantStateTracked}); err != nil {
-						logger.Warn("Failed to promote pending TTS role grant for user %s in guild %s during reconcile: %v", userID, guildID, err)
+						logger.Warn("Failed to promote %s TTS role grant for user %s in guild %s during reconcile: %v", existingGrant.State, userID, guildID, err)
 						if retryableAddErr == nil {
 							retryableAddErr = &retryableTTSRoleGrantAddError{guildID: guildID, err: err}
 						}
