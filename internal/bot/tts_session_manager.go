@@ -725,10 +725,14 @@ func (m *ttsSessionManager) consumeBufferedLookahead(ctx context.Context, guildI
 		}
 		select {
 		case <-future.done:
+			cancel := future.cancel
 			session.lookahead = nil
 			prepared := cloneTTSPreparedPlayback(future.prepared)
 			err := future.err
 			m.mux.Unlock()
+			if cancel != nil {
+				cancel()
+			}
 			if err != nil {
 				if ctx.Err() != nil {
 					return nil, false, ctx.Err()

@@ -209,6 +209,40 @@ func TestTTSSessionManagerRejectsStaleJobWhenSelfModeIsDeselectedBeforeEnqueue(t
 	}
 }
 
+func TestTTSSessionManagerConsumeBufferedLookaheadCancelsCompletedFuture(t *testing.T) {
+	job := &ttsIngressJob{GuildID: "guild-1", MessageID: "job-1", AuthorID: "user-1", TargetVoiceChannelID: "voice-1", VoiceKey: "kr-default"}
+	prepared := &ttsPreparedPlayback{job: cloneTTSIngressJob(job), audioPackets: [][]byte{{0x01, 0x02, 0x03}}}
+	var cancelCalls atomic.Int32
+	done := make(chan struct{})
+	close(done)
+	manager := &ttsSessionManager{sessions: map[string]*guildTTSSession{
+		"guild-1": {
+			lookahead: &ttsPreparedPlaybackFuture{
+				job:      cloneTTSIngressJob(job),
+				done:     done,
+				prepared: prepared,
+				cancel: func() {
+					cancelCalls.Add(1)
+				},
+			},
+		},
+	}}
+
+	consumed, usedLookahead, err := manager.consumeBufferedLookahead(context.Background(), "guild-1", job)
+	if err != nil {
+		t.Fatalf("consumeBufferedLookahead returned error: %v", err)
+	}
+	if !usedLookahead || consumed == nil {
+		t.Fatalf("expected completed lookahead to be consumed, got used=%t prepared=%+v", usedLookahead, consumed)
+	}
+	if cancelCalls.Load() != 1 {
+		t.Fatalf("expected completed lookahead consumption to cancel future once, got %d", cancelCalls.Load())
+	}
+	if manager.sessions["guild-1"].lookahead != nil {
+		t.Fatal("expected completed lookahead to be cleared from session after consumption")
+	}
+}
+
 func TestTTSSessionManagerClearsSessionOnIdleTimeout(t *testing.T) {
 	b := newTestBot()
 	b.config = &config.Config{TTSPlaybackIdleTimeout: 30 * time.Millisecond, TTSQueueCapacityPerGuild: 1}
