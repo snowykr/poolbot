@@ -2189,13 +2189,13 @@ func (b *Bot) upsertTTSRoleGrant(grant *models.TTSRoleGrant) error {
 		return err
 	}
 	if grant != nil {
-		if err := b.deleteTTSRoleGrantRecovery(grant.GuildID, grant.UserID, grant.RoleID); err != nil {
+		if err := b.deleteTTSRoleGrantRecoveryWithRefresh(grant.GuildID, grant.UserID, grant.RoleID, false); err != nil {
 			logger.Warn("Failed to clear TTS role grant recovery for guild %s user %s role %s after durable grant upsert: %v", grant.GuildID, grant.UserID, grant.RoleID, err)
 		}
-		if err := b.deleteTTSRoleGrantReceipt(grant.GuildID, grant.UserID, grant.RoleID); err != nil {
+		if err := b.deleteTTSRoleGrantReceiptWithRefresh(grant.GuildID, grant.UserID, grant.RoleID, false); err != nil {
 			logger.Warn("Failed to clear TTS role grant receipt for guild %s user %s role %s after durable grant upsert: %v", grant.GuildID, grant.UserID, grant.RoleID, err)
 		}
-		if err := b.deleteTTSRoleGrantJournalReceipt(grant.GuildID, grant.UserID, grant.RoleID); err != nil {
+		if err := b.deleteTTSRoleGrantJournalReceiptWithRefresh(grant.GuildID, grant.UserID, grant.RoleID, false); err != nil {
 			logger.Warn("Failed to clear TTS role grant journal receipt for guild %s user %s role %s after durable grant upsert: %v", grant.GuildID, grant.UserID, grant.RoleID, err)
 		}
 	}
@@ -2327,13 +2327,13 @@ func (b *Bot) deleteTTSRoleGrant(guildID, userID, roleID string) error {
 	if err := b.db.DeleteTTSRoleGrant(guildID, userID, roleID); err != nil {
 		return err
 	}
-	if err := b.deleteTTSRoleGrantRecovery(guildID, userID, roleID); err != nil {
+	if err := b.deleteTTSRoleGrantRecoveryWithRefresh(guildID, userID, roleID, false); err != nil {
 		logger.Warn("Failed to delete TTS role grant recovery for guild %s user %s role %s after durable grant delete: %v", guildID, userID, roleID, err)
 	}
-	if err := b.deleteTTSRoleGrantReceipt(guildID, userID, roleID); err != nil {
+	if err := b.deleteTTSRoleGrantReceiptWithRefresh(guildID, userID, roleID, false); err != nil {
 		logger.Warn("Failed to delete TTS role grant receipt for guild %s user %s role %s after durable grant delete: %v", guildID, userID, roleID, err)
 	}
-	if err := b.deleteTTSRoleGrantJournalReceipt(guildID, userID, roleID); err != nil {
+	if err := b.deleteTTSRoleGrantJournalReceiptWithRefresh(guildID, userID, roleID, false); err != nil {
 		logger.Warn("Failed to delete TTS role grant journal receipt for guild %s user %s role %s after durable grant delete: %v", guildID, userID, roleID, err)
 	}
 	if err := b.refreshTTSAccessGuildTrackedGrantInterest(guildID); err != nil {
@@ -2353,12 +2353,18 @@ func (b *Bot) deleteTTSRoleGrantRowOnly(guildID, userID, roleID string) error {
 }
 
 func (b *Bot) deleteTTSRoleGrantRecovery(guildID, userID, roleID string) error {
+	return b.deleteTTSRoleGrantRecoveryWithRefresh(guildID, userID, roleID, true)
+}
+
+func (b *Bot) deleteTTSRoleGrantRecoveryWithRefresh(guildID, userID, roleID string, shouldRefresh bool) error {
 	if b.deleteTTSRoleGrantRecoveryFn != nil {
 		if err := b.deleteTTSRoleGrantRecoveryFn(guildID, userID, roleID); err != nil {
 			return err
 		}
-		if err := b.refreshTTSAccessGuildTrackedGrantInterest(guildID); err != nil {
-			logger.Warn("Failed to refresh TTS grant interest for guild %s after tracked-grant recovery delete: %v", guildID, err)
+		if shouldRefresh {
+			if err := b.refreshTTSAccessGuildTrackedGrantInterest(guildID); err != nil {
+				logger.Warn("Failed to refresh TTS grant interest for guild %s after tracked-grant recovery delete: %v", guildID, err)
+			}
 		}
 		return nil
 	}
@@ -2368,19 +2374,27 @@ func (b *Bot) deleteTTSRoleGrantRecovery(guildID, userID, roleID string) error {
 	if err := b.db.DeleteTTSRoleGrantRecovery(guildID, userID, roleID); err != nil {
 		return err
 	}
-	if err := b.refreshTTSAccessGuildTrackedGrantInterest(guildID); err != nil {
-		logger.Warn("Failed to refresh TTS grant interest for guild %s after tracked-grant recovery delete: %v", guildID, err)
+	if shouldRefresh {
+		if err := b.refreshTTSAccessGuildTrackedGrantInterest(guildID); err != nil {
+			logger.Warn("Failed to refresh TTS grant interest for guild %s after tracked-grant recovery delete: %v", guildID, err)
+		}
 	}
 	return nil
 }
 
 func (b *Bot) deleteTTSRoleGrantReceipt(guildID, userID, roleID string) error {
+	return b.deleteTTSRoleGrantReceiptWithRefresh(guildID, userID, roleID, true)
+}
+
+func (b *Bot) deleteTTSRoleGrantReceiptWithRefresh(guildID, userID, roleID string, shouldRefresh bool) error {
 	if b.deleteTTSRoleGrantReceiptFn != nil {
 		if err := b.deleteTTSRoleGrantReceiptFn(guildID, userID, roleID); err != nil {
 			return err
 		}
-		if err := b.refreshTTSAccessGuildTrackedGrantInterest(guildID); err != nil {
-			logger.Warn("Failed to refresh TTS grant interest for guild %s after tracked-grant receipt delete: %v", guildID, err)
+		if shouldRefresh {
+			if err := b.refreshTTSAccessGuildTrackedGrantInterest(guildID); err != nil {
+				logger.Warn("Failed to refresh TTS grant interest for guild %s after tracked-grant receipt delete: %v", guildID, err)
+			}
 		}
 		return nil
 	}
@@ -2390,19 +2404,27 @@ func (b *Bot) deleteTTSRoleGrantReceipt(guildID, userID, roleID string) error {
 	if err := b.db.DeleteTTSRoleGrantReceipt(guildID, userID, roleID); err != nil {
 		return err
 	}
-	if err := b.refreshTTSAccessGuildTrackedGrantInterest(guildID); err != nil {
-		logger.Warn("Failed to refresh TTS grant interest for guild %s after tracked-grant receipt delete: %v", guildID, err)
+	if shouldRefresh {
+		if err := b.refreshTTSAccessGuildTrackedGrantInterest(guildID); err != nil {
+			logger.Warn("Failed to refresh TTS grant interest for guild %s after tracked-grant receipt delete: %v", guildID, err)
+		}
 	}
 	return nil
 }
 
 func (b *Bot) deleteTTSRoleGrantJournalReceipt(guildID, userID, roleID string) error {
+	return b.deleteTTSRoleGrantJournalReceiptWithRefresh(guildID, userID, roleID, true)
+}
+
+func (b *Bot) deleteTTSRoleGrantJournalReceiptWithRefresh(guildID, userID, roleID string, shouldRefresh bool) error {
 	if b.deleteTTSRoleGrantJournalReceiptFn != nil {
 		if err := b.deleteTTSRoleGrantJournalReceiptFn(guildID, userID, roleID); err != nil {
 			return err
 		}
-		if err := b.refreshTTSAccessGuildTrackedGrantInterest(guildID); err != nil {
-			logger.Warn("Failed to refresh TTS grant interest for guild %s after tracked-grant journal receipt delete: %v", guildID, err)
+		if shouldRefresh {
+			if err := b.refreshTTSAccessGuildTrackedGrantInterest(guildID); err != nil {
+				logger.Warn("Failed to refresh TTS grant interest for guild %s after tracked-grant journal receipt delete: %v", guildID, err)
+			}
 		}
 		return nil
 	}
@@ -2425,8 +2447,10 @@ func (b *Bot) deleteTTSRoleGrantJournalReceipt(guildID, userID, roleID string) e
 		return err
 	}
 	b.ttsRoleGrantJournalMux.Unlock()
-	if err := b.refreshTTSAccessGuildTrackedGrantInterest(guildID); err != nil {
-		logger.Warn("Failed to refresh TTS grant interest for guild %s after tracked-grant journal receipt delete: %v", guildID, err)
+	if shouldRefresh {
+		if err := b.refreshTTSAccessGuildTrackedGrantInterest(guildID); err != nil {
+			logger.Warn("Failed to refresh TTS grant interest for guild %s after tracked-grant journal receipt delete: %v", guildID, err)
+		}
 	}
 	return nil
 }
@@ -2455,7 +2479,8 @@ func (b *Bot) loadPersistentTTSAccessData() error {
 	}
 	journalGuildIDs, err := b.listAllTTSRoleGrantJournalGuildIDs()
 	if err != nil {
-		return fmt.Errorf("failed to list TTS role grant journal guild IDs: %w", err)
+		logger.Warn("Failed to list TTS role grant journal guild IDs during persistent load; continuing without journal fallback markers: %v", err)
+		journalGuildIDs = nil
 	}
 	b.replaceTTSAccessInterestedGuilds(buildTTSAccessInterestedGuilds(configs, grantGuildIDs, recoveryGuildIDs, receiptGuildIDs, journalGuildIDs))
 

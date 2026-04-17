@@ -1479,6 +1479,58 @@ func TestReceiptAndJournalDeleteRefreshTrackedGrantInterestWhenAnotherMarkerRema
 	}
 }
 
+func TestDeleteTTSRoleGrantMarkerHelpersCanDeferTrackedGrantRefresh(t *testing.T) {
+	b := newTestBot()
+	b.ttsAccessInterestedGuildsReady = true
+	b.ttsAccessInterestedGuilds = map[string]ttsAccessInterestedGuildState{"guild-1": {hasTrackedGrant: true}}
+	refreshLookups := 0
+	b.listTTSRoleGrantsFn = func(guildID string) ([]*models.TTSRoleGrant, error) {
+		refreshLookups++
+		return nil, nil
+	}
+	b.listTTSRoleGrantRecoveriesFn = func(guildID string) ([]*models.TTSRoleGrantRecovery, error) {
+		refreshLookups++
+		return nil, nil
+	}
+	b.listTTSRoleGrantReceiptsFn = func(guildID string) ([]*models.TTSRoleGrantReceipt, error) {
+		refreshLookups++
+		return nil, nil
+	}
+	b.listTTSRoleGrantJournalReceiptsFn = func(guildID string) ([]*models.TTSRoleGrantReceipt, error) {
+		refreshLookups++
+		return nil, nil
+	}
+	b.deleteTTSRoleGrantRecoveryFn = func(guildID, userID, roleID string) error { return nil }
+	b.deleteTTSRoleGrantReceiptFn = func(guildID, userID, roleID string) error { return nil }
+	b.deleteTTSRoleGrantJournalReceiptFn = func(guildID, userID, roleID string) error { return nil }
+
+	if err := b.deleteTTSRoleGrantRecoveryWithRefresh("guild-1", "listener", "role-chat", false); err != nil {
+		t.Fatalf("deleteTTSRoleGrantRecoveryWithRefresh returned error: %v", err)
+	}
+	if err := b.deleteTTSRoleGrantReceiptWithRefresh("guild-1", "listener", "role-chat", false); err != nil {
+		t.Fatalf("deleteTTSRoleGrantReceiptWithRefresh returned error: %v", err)
+	}
+	if err := b.deleteTTSRoleGrantJournalReceiptWithRefresh("guild-1", "listener", "role-chat", false); err != nil {
+		t.Fatalf("deleteTTSRoleGrantJournalReceiptWithRefresh returned error: %v", err)
+	}
+	if refreshLookups != 0 {
+		t.Fatalf("expected deferred cleanup helpers to avoid interest refresh scans, got %d lookup calls", refreshLookups)
+	}
+	if !b.ttsAccessInterestedGuilds["guild-1"].hasTrackedGrant {
+		t.Fatal("expected deferred cleanup helpers to leave tracked-grant interest untouched until caller refreshes")
+	}
+
+	if err := b.refreshTTSAccessGuildTrackedGrantInterest("guild-1"); err != nil {
+		t.Fatalf("refreshTTSAccessGuildTrackedGrantInterest returned error: %v", err)
+	}
+	if refreshLookups != 4 {
+		t.Fatalf("expected one consolidated refresh pass across four marker sources, got %d lookups", refreshLookups)
+	}
+	if b.ttsAccessInterestedGuilds["guild-1"].hasTrackedGrant {
+		t.Fatal("expected consolidated refresh to clear tracked-grant interest after marker cleanup")
+	}
+}
+
 func TestReconcileTTSAccessKeepsSameUserDifferentRoleMarkersForCleanup(t *testing.T) {
 	b := newTestBot()
 	listener := &discordgo.Member{GuildID: "guild-1", User: &discordgo.User{ID: "listener"}, Roles: []string{"role-chat", "role-other"}}
@@ -3419,6 +3471,37 @@ func TestLoadPersistentTTSAccessDataDeduplicatesGuildAcrossMarkerLists(t *testin
 	}
 	if startupSchedules != 1 {
 		t.Fatalf("expected one startup reconcile across duplicated marker lists, got %d", startupSchedules)
+	}
+}
+
+func TestLoadPersistentTTSAccessDataContinuesWhenJournalGuildListFails(t *testing.T) {
+	b := newTestBot()
+	b.session = newTTSReconcileSession(t, "guild-1", nil, nil)
+	b.listAllTTSChannelConfigsFn = func() ([]*models.TTSChannel, error) { return nil, nil }
+	b.listAllTTSRoleGrantGuildIDsFn = func() ([]string, error) { return []string{"guild-1"}, nil }
+	b.listAllTTSRoleGrantRecoveryGuildIDsFn = func() ([]string, error) { return nil, nil }
+	b.listAllTTSRoleGrantReceiptGuildIDsFn = func() ([]string, error) { return nil, nil }
+	b.listAllTTSRoleGrantJournalGuildIDsFn = func() ([]string, error) { return nil, fmt.Errorf("corrupt journal") }
+	startupSchedules := 0
+	b.scheduleGuildTTSAccessStartupReconcileFn = func(guildID string) {
+		if guildID != "guild-1" {
+			t.Fatalf("unexpected startup reconcile guild %s", guildID)
+		}
+		startupSchedules++
+	}
+	b.scheduleGuildTTSAccessReconcileFn = func(guildID string) {
+		t.Fatalf("db-backed startup load should still use startup-safe reconcile, got %s", guildID)
+	}
+
+	if err := b.loadPersistentTTSAccessData(); err != nil {
+		t.Fatalf("loadPersistentTTSAccessData returned error: %v", err)
+	}
+	if startupSchedules != 1 {
+		t.Fatalf("expected db-backed tracked-grant guild to still schedule startup reconcile, got %d", startupSchedules)
+	}
+	state := b.ttsAccessInterestedGuilds["guild-1"]
+	if !state.hasTrackedGrant {
+		t.Fatal("expected db-backed tracked-grant interest to survive journal-list failure")
 	}
 }
 
