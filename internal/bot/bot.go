@@ -2599,7 +2599,8 @@ func (b *Bot) reconcileGuildTTSAccessWithContextAndSkipSet(ctx context.Context, 
 	}
 	journalReceipts, err := b.listTTSRoleGrantJournalReceipts(guildID)
 	if err != nil {
-		return fmt.Errorf("failed to list TTS role grant journal receipts for guild %s: %w", guildID, err)
+		logger.Warn("Failed to list TTS role grant journal receipts for guild %s during reconcile; continuing without journal fallback markers: %v", guildID, err)
+		journalReceipts = nil
 	}
 
 	active, externalBotUserID, chatRoleID := activeTTSAccessConfigIDs(config)

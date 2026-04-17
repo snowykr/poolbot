@@ -1603,6 +1603,49 @@ func TestReconcileTTSAccessDeletesJournalReceiptWhenTrackedGrantForSameKeyExists
 	}
 }
 
+func TestReconcileTTSAccessTreatsJournalReceiptReadFailureAsBestEffort(t *testing.T) {
+	b := newTestBot()
+	b.session = newTTSReconcileSession(t, "guild-1", nil, nil)
+	b.getTTSChannelConfigFn = func(guildID string) (*models.TTSChannel, error) {
+		return &models.TTSChannel{GuildID: guildID, Enabled: false}, nil
+	}
+	b.listTTSRoleGrantsFn = func(string) ([]*models.TTSRoleGrant, error) {
+		return []*models.TTSRoleGrant{{GuildID: "guild-1", UserID: "listener", RoleID: "role-chat", State: models.TTSRoleGrantStateTracked}}, nil
+	}
+	b.listTTSRoleGrantRecoveriesFn = func(string) ([]*models.TTSRoleGrantRecovery, error) { return nil, nil }
+	b.listTTSRoleGrantReceiptsFn = func(string) ([]*models.TTSRoleGrantReceipt, error) { return nil, nil }
+	b.listTTSRoleGrantJournalReceiptsFn = func(string) ([]*models.TTSRoleGrantReceipt, error) {
+		return nil, fmt.Errorf("journal unreadable")
+	}
+	b.deleteTTSRoleGrantJournalReceiptFn = func(string, string, string) error {
+		t.Fatal("best-effort journal read fallback should behave like an empty journal receipt list")
+		return nil
+	}
+	removed := false
+	b.removeMemberRoleFn = func(guildID, userID, roleID string) error {
+		if guildID != "guild-1" || userID != "listener" || roleID != "role-chat" {
+			t.Fatalf("unexpected tracked-grant cleanup args: %s/%s/%s", guildID, userID, roleID)
+		}
+		removed = true
+		return nil
+	}
+	deleted := false
+	b.deleteTTSRoleGrantFn = func(guildID, userID, roleID string) error {
+		if guildID != "guild-1" || userID != "listener" || roleID != "role-chat" {
+			t.Fatalf("unexpected tracked-grant delete args: %s/%s/%s", guildID, userID, roleID)
+		}
+		deleted = true
+		return nil
+	}
+
+	if err := b.reconcileGuildTTSAccess("guild-1"); err != nil {
+		t.Fatalf("reconcileGuildTTSAccess returned error: %v", err)
+	}
+	if !removed || !deleted {
+		t.Fatalf("expected tracked-grant cleanup to continue after journal read failure, removed=%t deleted=%t", removed, deleted)
+	}
+}
+
 func TestReconcileTTSAccessDeletesReceiptWhenRecoveryMarkerForSameKeyExists(t *testing.T) {
 	b := newTestBot()
 	b.session = newTTSReconcileSession(t, "guild-1", nil, nil)
@@ -16469,6 +16512,22 @@ func TestLaunchInactiveStartupRestoreCoalescesPendingPerChannel(t *testing.T) {
 	case <-waitCompleted:
 	case <-time.After(time.Second):
 		t.Fatal("expected wait to complete after release")
+	}
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		b.inactiveStartupRestoresMux.Lock()
+		_, exists := b.inactiveStartupRestores[taskKey]
+		b.inactiveStartupRestoresMux.Unlock()
+		if !exists {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	b.inactiveStartupRestoresMux.Lock()
+	_, exists := b.inactiveStartupRestores[taskKey]
+	b.inactiveStartupRestoresMux.Unlock()
+	if exists {
+		t.Fatal("expected inactive startup restore bookkeeping to clear after the first attempt fully completes")
 	}
 
 	releaseWait = make(chan struct{})
