@@ -78,6 +78,9 @@ type Bot struct {
 	timerQueueRecoveryDispatchOnce sync.Once
 	ttsSessionManager              *ttsSessionManager
 	ttsSessionManagerMux           sync.Mutex
+	ttsChannelConfigCache          *ttsChannelConfigCache
+	ttsReadinessCache              *ttsReadinessCache
+	ttsUserVoiceCache              *ttsUserVoiceCache
 	expiryWorkerMux                sync.Mutex
 	expiryWorkerStarted            bool
 	expiryWorkerID                 string
@@ -89,6 +92,8 @@ type Bot struct {
 	getChannelConfigFn                                       func(guildID, channelID string) (*models.Channel, error)
 	getTTSChannelConfigFn                                    func(guildID string) (*models.TTSChannel, error)
 	getTTSUserVoiceFn                                        func(guildID, userID string) (*models.TTSUserVoice, error)
+	loadTTSChannelConfigUncachedFn                           func(guildID string) (*models.TTSChannel, error)
+	loadTTSUserVoiceUncachedFn                               func(guildID, userID string) (*models.TTSUserVoice, error)
 	listAllTTSChannelConfigsFn                               func() ([]*models.TTSChannel, error)
 	listAllTTSRoleGrantGuildIDsFn                            func() ([]string, error)
 	listAllTTSRoleGrantRecoveryGuildIDsFn                    func() ([]string, error)
@@ -99,6 +104,7 @@ type Bot struct {
 	upsertTTSExternalBotUserIDFn                             func(guildID, userID string) error
 	upsertTTSChatRoleIDFn                                    func(guildID, roleID string) error
 	upsertTTSUserVoiceFn                                     func(guildID, userID, voiceKey string) error
+	deleteTTSUserVoiceFn                                     func(guildID, userID string) error
 	listTTSRoleGrantsFn                                      func(guildID string) ([]*models.TTSRoleGrant, error)
 	listTTSRoleGrantRecoveriesFn                             func(guildID string) ([]*models.TTSRoleGrantRecovery, error)
 	listTTSRoleGrantReceiptsFn                               func(guildID string) ([]*models.TTSRoleGrantReceipt, error)
@@ -472,6 +478,9 @@ func New(cfg *config.Config, db *database.Database) (*Bot, error) {
 		messageCreateRecoveries:       make(map[string]*messageCreateRecoveryState),
 		persistentDataRecoveries:      make(map[string]*persistentDataRecoveryState),
 		timerQueueRecoveries:          make(map[string]*timerQueueRecoveryState),
+		ttsChannelConfigCache:         newTTSChannelConfigCache(),
+		ttsReadinessCache:             newTTSReadinessCache(),
+		ttsUserVoiceCache:             newTTSUserVoiceCache(),
 		timerQueueRecoveryLaunchQueue: make(chan timerQueueRecoveryLaunchRequest, timerQueueRecoveryMaxQueuedLaunches),
 		timerQueueRecoveryDispatchSig: make(chan struct{}, 1),
 		timezone:                      tz,
@@ -1419,10 +1428,27 @@ func (b *Bot) getTTSChannelConfig(guildID string) (*models.TTSChannel, error) {
 	if b.getTTSChannelConfigFn != nil {
 		return b.getTTSChannelConfigFn(guildID)
 	}
+	if cached, hit, found := b.ttsChannelConfigCache.get(guildID); hit {
+		if !found {
+			return nil, nil
+		}
+		return cached, nil
+	}
+	config, err := b.loadTTSChannelConfigUncached(guildID)
+	if err != nil {
+		return nil, err
+	}
+	b.ttsChannelConfigCache.set(guildID, config)
+	return cloneTTSChannel(config), nil
+}
+
+func (b *Bot) loadTTSChannelConfigUncached(guildID string) (*models.TTSChannel, error) {
+	if b.loadTTSChannelConfigUncachedFn != nil {
+		return b.loadTTSChannelConfigUncachedFn(guildID)
+	}
 	if b.db == nil {
 		return nil, nil
 	}
-
 	return b.db.GetTTSChannelConfig(guildID)
 }
 
@@ -1430,11 +1456,83 @@ func (b *Bot) getTTSUserVoice(guildID, userID string) (*models.TTSUserVoice, err
 	if b.getTTSUserVoiceFn != nil {
 		return b.getTTSUserVoiceFn(guildID, userID)
 	}
+	if cached, hit, found := b.ttsUserVoiceCache.get(guildID, userID); hit {
+		if !found {
+			return nil, nil
+		}
+		return cached, nil
+	}
+	voice, err := b.loadTTSUserVoiceUncached(guildID, userID)
+	if err != nil {
+		return nil, err
+	}
+	b.ttsUserVoiceCache.set(guildID, userID, voice)
+	return cloneTTSUserVoice(voice), nil
+}
+
+func (b *Bot) loadTTSUserVoiceUncached(guildID, userID string) (*models.TTSUserVoice, error) {
+	if b.loadTTSUserVoiceUncachedFn != nil {
+		return b.loadTTSUserVoiceUncachedFn(guildID, userID)
+	}
 	if b.db == nil {
 		return nil, nil
 	}
-
 	return b.db.GetTTSUserVoice(guildID, userID)
+}
+
+func (b *Bot) getFreshTTSChannelConfig(guildID string) (*models.TTSChannel, error) {
+	if b.getTTSChannelConfigFn != nil {
+		return b.getTTSChannelConfigFn(guildID)
+	}
+	config, err := b.loadTTSChannelConfigUncached(guildID)
+	if err != nil {
+		return nil, err
+	}
+	b.ttsChannelConfigCache.set(guildID, config)
+	return cloneTTSChannel(config), nil
+}
+
+func (b *Bot) getTTSChannelConfigForRevalidation(guildID string, expectedGeneration int64) (*models.TTSChannel, string, error) {
+	guildID = strings.TrimSpace(guildID)
+	if guildID == "" {
+		return nil, "", nil
+	}
+	if b.getTTSChannelConfigFn != nil {
+		config, err := b.getTTSChannelConfigFn(guildID)
+		if err != nil {
+			return nil, "", err
+		}
+		return config, "db_fallback", nil
+	}
+	if cached, hit, found := b.ttsChannelConfigCache.get(guildID); hit {
+		if found && cached != nil && cached.ConfigGeneration == expectedGeneration {
+			return cached, "cache_hit", nil
+		}
+		config, err := b.getFreshTTSChannelConfig(guildID)
+		if err != nil {
+			return nil, "cache_refresh", err
+		}
+		return config, "cache_refresh", nil
+	}
+	config, err := b.getFreshTTSChannelConfig(guildID)
+	if err != nil {
+		return nil, "db_fallback", err
+	}
+	return config, "db_fallback", nil
+}
+
+func (b *Bot) invalidateTTSChannelConfigCache(guildID string) {
+	if b == nil {
+		return
+	}
+	b.ttsChannelConfigCache.invalidate(guildID)
+}
+
+func (b *Bot) invalidateTTSUserVoiceCache(guildID, userID string) {
+	if b == nil {
+		return
+	}
+	b.ttsUserVoiceCache.invalidate(guildID, userID)
 }
 
 func (b *Bot) listAllTTSChannelConfigs() ([]*models.TTSChannel, error) {
@@ -1786,6 +1884,7 @@ func (b *Bot) replaceTTSChannelConfig(config *models.TTSChannelConfig) error {
 			return err
 		}
 		if config != nil {
+			b.invalidateTTSChannelConfigCache(config.GuildID)
 			hasConfig, _, _ := activeTTSAccessConfigIDs(&models.TTSChannel{GuildID: config.GuildID, ChannelID: config.ChannelID, ExternalBotUserID: config.ExternalBotUserID, ChatRoleID: config.ChatRoleID, Enabled: config.Enabled})
 			b.setTTSAccessGuildConfigInterest(config.GuildID, hasConfig)
 			b.cancelSelfModeTTSIfDeselected(config.GuildID, previousSelectedBotUserID, normalizeOptionalString(config.ExternalBotUserID), previousLookupErr != nil)
@@ -1800,6 +1899,9 @@ func (b *Bot) replaceTTSChannelConfig(config *models.TTSChannelConfig) error {
 		return err
 	}
 	if config != nil {
+		b.invalidateTTSChannelConfigCache(config.GuildID)
+	}
+	if config != nil {
 		hasConfig, _, _ := activeTTSAccessConfigIDs(&models.TTSChannel{GuildID: config.GuildID, ChannelID: config.ChannelID, ExternalBotUserID: config.ExternalBotUserID, ChatRoleID: config.ChatRoleID, Enabled: config.Enabled})
 		b.setTTSAccessGuildConfigInterest(config.GuildID, hasConfig)
 		b.cancelSelfModeTTSIfDeselected(config.GuildID, previousSelectedBotUserID, normalizeOptionalString(config.ExternalBotUserID), previousLookupErr != nil)
@@ -1812,6 +1914,7 @@ func (b *Bot) upsertTTSChannelID(guildID, channelID string) error {
 		if err := b.upsertTTSChannelIDFn(guildID, channelID); err != nil {
 			return err
 		}
+		b.invalidateTTSChannelConfigCache(guildID)
 		b.markTTSAccessGuildConfigInterestStale(guildID)
 		if err := b.refreshTTSAccessGuildConfigInterest(guildID); err != nil {
 			logger.Warn("Failed to refresh TTS config interest for guild %s after channel write: %v", guildID, err)
@@ -1825,6 +1928,7 @@ func (b *Bot) upsertTTSChannelID(guildID, channelID string) error {
 	if _, err := b.db.UpsertTTSChannelID(guildID, channelID); err != nil {
 		return err
 	}
+	b.invalidateTTSChannelConfigCache(guildID)
 	b.markTTSAccessGuildConfigInterestStale(guildID)
 	if err := b.refreshTTSAccessGuildConfigInterest(guildID); err != nil {
 		logger.Warn("Failed to refresh TTS config interest for guild %s after channel write: %v", guildID, err)
@@ -1838,6 +1942,7 @@ func (b *Bot) upsertTTSExternalBotUserID(guildID, userID string) error {
 		if err := b.upsertTTSExternalBotUserIDFn(guildID, userID); err != nil {
 			return err
 		}
+		b.invalidateTTSChannelConfigCache(guildID)
 		b.markTTSAccessGuildConfigInterestStale(guildID)
 		if err := b.refreshTTSAccessGuildConfigInterest(guildID); err != nil {
 			logger.Warn("Failed to refresh TTS config interest for guild %s after external bot write: %v", guildID, err)
@@ -1852,6 +1957,7 @@ func (b *Bot) upsertTTSExternalBotUserID(guildID, userID string) error {
 	if _, err := b.db.UpsertTTSExternalBotUserID(guildID, userID); err != nil {
 		return err
 	}
+	b.invalidateTTSChannelConfigCache(guildID)
 	b.markTTSAccessGuildConfigInterestStale(guildID)
 	if err := b.refreshTTSAccessGuildConfigInterest(guildID); err != nil {
 		logger.Warn("Failed to refresh TTS config interest for guild %s after external bot write: %v", guildID, err)
@@ -1865,6 +1971,7 @@ func (b *Bot) upsertTTSChatRoleID(guildID, roleID string) error {
 		if err := b.upsertTTSChatRoleIDFn(guildID, roleID); err != nil {
 			return err
 		}
+		b.invalidateTTSChannelConfigCache(guildID)
 		b.markTTSAccessGuildConfigInterestStale(guildID)
 		if err := b.refreshTTSAccessGuildConfigInterest(guildID); err != nil {
 			logger.Warn("Failed to refresh TTS config interest for guild %s after chat-role write: %v", guildID, err)
@@ -1878,6 +1985,7 @@ func (b *Bot) upsertTTSChatRoleID(guildID, roleID string) error {
 	if _, err := b.db.UpsertTTSChatRoleID(guildID, roleID); err != nil {
 		return err
 	}
+	b.invalidateTTSChannelConfigCache(guildID)
 	b.markTTSAccessGuildConfigInterestStale(guildID)
 	if err := b.refreshTTSAccessGuildConfigInterest(guildID); err != nil {
 		logger.Warn("Failed to refresh TTS config interest for guild %s after chat-role write: %v", guildID, err)
@@ -1887,13 +1995,39 @@ func (b *Bot) upsertTTSChatRoleID(guildID, roleID string) error {
 
 func (b *Bot) upsertTTSUserVoice(guildID, userID, voiceKey string) error {
 	if b.upsertTTSUserVoiceFn != nil {
-		return b.upsertTTSUserVoiceFn(guildID, userID, voiceKey)
+		if err := b.upsertTTSUserVoiceFn(guildID, userID, voiceKey); err != nil {
+			return err
+		}
+		b.invalidateTTSUserVoiceCache(guildID, userID)
+		return nil
 	}
 	if b.db == nil {
 		return fmt.Errorf("database is unavailable")
 	}
 
-	return b.db.UpsertTTSUserVoice(guildID, userID, voiceKey)
+	if err := b.db.UpsertTTSUserVoice(guildID, userID, voiceKey); err != nil {
+		return err
+	}
+	b.invalidateTTSUserVoiceCache(guildID, userID)
+	return nil
+}
+
+func (b *Bot) deleteTTSUserVoice(guildID, userID string) error {
+	if b.deleteTTSUserVoiceFn != nil {
+		if err := b.deleteTTSUserVoiceFn(guildID, userID); err != nil {
+			return err
+		}
+		b.invalidateTTSUserVoiceCache(guildID, userID)
+		return nil
+	}
+	if b.db == nil {
+		return fmt.Errorf("database is unavailable")
+	}
+	if err := b.db.DeleteTTSUserVoice(guildID, userID); err != nil {
+		return err
+	}
+	b.invalidateTTSUserVoiceCache(guildID, userID)
+	return nil
 }
 
 func (b *Bot) enqueueTTSIngressJob(job *ttsIngressJob) error {

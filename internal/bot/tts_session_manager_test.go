@@ -13,6 +13,13 @@ import (
 )
 
 func TestTTSSessionManagerSerializesJobsPerGuild(t *testing.T) {
+	logs := captureBotLogs(t, func() {
+		testTTSSessionManagerSerializesJobsPerGuild(t)
+	})
+	requireTTSTimingFields(t, logs, `event="tts_playback"`, `inter_job_gap_ms="`, `message_id="job-2"`, `job_id="guild-1:job-2"`)
+}
+
+func testTTSSessionManagerSerializesJobsPerGuild(t *testing.T) {
 	b := newTestBot()
 	b.config = &config.Config{TTSPlaybackIdleTimeout: time.Hour, TTSQueueCapacityPerGuild: 2}
 	b.session = &discordgo.Session{State: discordgo.NewState()}
@@ -38,6 +45,7 @@ func TestTTSSessionManagerSerializesJobsPerGuild(t *testing.T) {
 		default:
 			t.Fatalf("unexpected job execution order for %s", job.MessageID)
 		}
+		logTTSEvent(ttsLogLevelInfo, ttsLogEventPlayback, ttsLogOutcomeSuccess, ttsLogReasonPlaybackCompletion, ttsPlaybackLogFields(job, map[string]string{"packets_sent": "1"}))
 		return nil
 	}
 

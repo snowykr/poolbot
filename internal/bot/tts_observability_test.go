@@ -58,6 +58,29 @@ func captureBotLogs(t *testing.T, run func()) string {
 	return captureBotLogsAtLevel(t, "debug", run)
 }
 
+func requireTTSTimingFields(t *testing.T, logs string, additional ...string) {
+	t.Helper()
+	wants := []string{
+		`ingress_ms="`,
+		`queue_wait_ms="`,
+		`ready_ms="`,
+		`join_ms="`,
+		`synth_ms="`,
+		`sidecar_transcode_ms="`,
+		`encode_ms="`,
+		`packet_parse_ms="`,
+		`time_to_first_send_ms="`,
+		`inter_job_gap_ms="`,
+		`job_id="`,
+	}
+	wants = append(wants, additional...)
+	for _, want := range wants {
+		if !strings.Contains(logs, want) {
+			t.Fatalf("expected %q in logs %q", want, logs)
+		}
+	}
+}
+
 func TestRunTTSPlaybackJobLogsPermissionDeniedDrops(t *testing.T) {
 	tests := []struct {
 		name       string
@@ -102,6 +125,9 @@ func TestRunTTSPlaybackJobLogsPermissionDeniedDrops(t *testing.T) {
 
 			if !strings.Contains(logs, `event="tts_playback"`) || !strings.Contains(logs, `outcome="drop"`) || !strings.Contains(logs, `reason="`+tc.wantReason+`"`) {
 				t.Fatalf("expected structured playback permission drop log with reason %q, got %q", tc.wantReason, logs)
+			}
+			if !strings.Contains(logs, `config_lookup_source="db_fallback"`) {
+				t.Fatalf("expected playback revalidation log to record config lookup source, got %q", logs)
 			}
 		})
 	}
@@ -191,6 +217,9 @@ func TestTTSSessionManagerLogsStaleQueuedJobDrops(t *testing.T) {
 
 			if !strings.Contains(logs, `event="tts_playback"`) || !strings.Contains(logs, `outcome="drop"`) || !strings.Contains(logs, `reason="`+tc.wantReason+`"`) {
 				t.Fatalf("expected structured stale queued job drop log with reason %q, got %q", tc.wantReason, logs)
+			}
+			if !strings.Contains(logs, `config_lookup_source="`) {
+				t.Fatalf("expected stale queued job drop log to include config lookup source, got %q", logs)
 			}
 		})
 	}

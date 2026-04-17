@@ -5,6 +5,7 @@ import (
 	"context"
 	stdErrors "errors"
 	"fmt"
+	"io"
 	"os/exec"
 	"strings"
 	"time"
@@ -35,11 +36,13 @@ var (
 	errTTSPlaybackFFmpegFailed           = stdErrors.New("tts playback ffmpeg failed")
 	errTTSPlaybackPacketReadFailed       = stdErrors.New("tts playback packet read failed")
 	errTTSPlaybackNoPackets              = stdErrors.New("tts playback produced no opus packets")
+	errTTSPlaybackStreamNeedsFallback    = stdErrors.New("tts playback streaming path needs buffered fallback")
 )
 
 type ttsSynthClient interface {
 	WaitReady(ctx context.Context, voiceKey string) error
-	Synthesize(ctx context.Context, req tts.SynthesizeRequest) ([]byte, error)
+	Synthesize(ctx context.Context, req tts.SynthesizeRequest) (*tts.SynthesizeResponse, error)
+	SynthesizeStream(ctx context.Context, req tts.SynthesizeRequest) (*tts.SynthesizeStreamResponse, error)
 }
 
 type ttsFFmpegRunner interface {
@@ -72,7 +75,9 @@ func (b *Bot) runTTSPlaybackJob(ctx context.Context, control *ttsSessionPlayback
 	}
 	readyCtx, readyCancel := context.WithTimeout(ctx, b.ttsReadyTimeout())
 	synthReq := ttsPlaybackSynthesizeRequest(job)
+	readyStartedAt := time.Now()
 	err := synthClient.WaitReady(readyCtx, synthReq.VoiceKey)
+	job.ReadyMS = durationMillis(readyStartedAt)
 	readyCancel()
 	if err != nil {
 		if logTTSPlaybackCancellationIfNeeded(ctx, job, err) {
@@ -93,7 +98,9 @@ func (b *Bot) runTTSPlaybackJob(ctx context.Context, control *ttsSessionPlayback
 			return fmt.Errorf("tts voice adapter is unavailable")
 		}
 		control.SetConnecting()
+		joinStartedAt := time.Now()
 		conn, err = adapter.Join(ctx, job.GuildID, job.TargetVoiceChannelID, false, false)
+		job.JoinMS = durationMillis(joinStartedAt)
 		if err != nil {
 			if logTTSPlaybackCancellationIfNeeded(ctx, job, err) {
 				return err
@@ -107,26 +114,44 @@ func (b *Bot) runTTSPlaybackJob(ctx context.Context, control *ttsSessionPlayback
 		return fmt.Errorf("%w: locked voice connection moved to %s", errTTSPlaybackVoiceChannelChanged, strings.TrimSpace(conn.ChannelID()))
 	}
 
-	wav, err := synthClient.Synthesize(ctx, synthReq)
+	synthStartedAt := time.Now()
+	synthReq.AcceptOgg = true
+	if canStreamTTSVoice(synthReq.VoiceKey) {
+		streamed, streamErr := b.streamTTSPlayback(ctx, control, conn, synthClient, job, synthReq, synthStartedAt)
+		if streamErr == nil && streamed {
+			return nil
+		}
+		if streamErr != nil && !stdErrors.Is(streamErr, errTTSPlaybackStreamNeedsFallback) {
+			if logTTSPlaybackCancellationIfNeeded(ctx, job, streamErr) {
+				return streamErr
+			}
+			logTTSEvent(ttsLogLevelWarn, ttsLogEventPlayback, ttsLogOutcomeFailure, ttsPlaybackFailureReason(streamErr), ttsPlaybackLogFields(job, map[string]string{"error": streamErr.Error()}))
+			return streamErr
+		}
+		synthReq.AcceptOgg = false
+	}
+	synthStartedAt = time.Now()
+	synthResp, err := synthClient.Synthesize(ctx, synthReq)
+	job.SynthMS += durationMillis(synthStartedAt)
+	if synthResp != nil {
+		job.SidecarTranscodeMS = synthResp.SidecarTranscodeMS
+	}
 	if err != nil {
 		if logTTSPlaybackCancellationIfNeeded(ctx, job, err) {
 			return err
+		}
+		var statusErr *tts.HTTPStatusError
+		if stdErrors.As(err, &statusErr) {
+			job.SidecarTranscodeMS = statusErr.SidecarTranscodeMS
 		}
 		logTTSEvent(ttsLogLevelWarn, ttsLogEventPlayback, ttsLogOutcomeFailure, ttsLogReasonSynthFailure, ttsPlaybackLogFields(job, map[string]string{"error": err.Error()}))
 		return fmt.Errorf("%w: %w", errTTSPlaybackSynthFailed, err)
 	}
-	logTTSEvent(ttsLogLevelInfo, ttsLogEventPlayback, ttsLogOutcomeSuccess, ttsLogReasonSynthSuccess, ttsPlaybackLogFields(job, map[string]string{"wav_bytes": fmt.Sprintf("%d", len(wav))}))
-
-	encoded, err := b.encodeTTSAudio(ctx, wav)
+	packets, err := b.synthesizeAndPrepareTTSOpusPackets(ctx, synthClient, job, synthReq, synthResp)
 	if err != nil {
 		if logTTSPlaybackCancellationIfNeeded(ctx, job, err) {
 			return err
 		}
-		logTTSEvent(ttsLogLevelWarn, ttsLogEventPlayback, ttsLogOutcomeFailure, ttsPlaybackFailureReason(err), ttsPlaybackLogFields(job, map[string]string{"error": err.Error()}))
-		return err
-	}
-	packets, err := b.parseTTSOpusPackets(encoded)
-	if err != nil {
 		logTTSEvent(ttsLogLevelWarn, ttsLogEventPlayback, ttsLogOutcomeFailure, ttsPlaybackFailureReason(err), ttsPlaybackLogFields(job, map[string]string{"error": err.Error()}))
 		return err
 	}
@@ -193,6 +218,12 @@ func (b *Bot) runTTSPlaybackJob(ctx context.Context, control *ttsSessionPlayback
 		if cancel != nil {
 			cancel()
 		}
+		if sentPackets == 0 {
+			job.TimeToFirstSendMS = durationMillis(job.IngressStartedAt)
+			if job.TimeToFirstSendMS == 0 {
+				job.TimeToFirstSendMS = durationMillis(job.PlaybackStartedAt)
+			}
+		}
 		sentPackets++
 	}
 	if sentPackets > 0 {
@@ -209,6 +240,220 @@ func (b *Bot) runTTSPlaybackJob(ctx context.Context, control *ttsSessionPlayback
 	return nil
 }
 
+func (b *Bot) synthesizeAndPrepareTTSOpusPackets(ctx context.Context, synthClient ttsSynthClient, job *ttsIngressJob, synthReq tts.SynthesizeRequest, synthResp *tts.SynthesizeResponse) ([][]byte, error) {
+	if synthResp == nil {
+		return nil, fmt.Errorf("tts synth response is nil")
+	}
+	contentType := normalizeTTSAudioContentType(synthResp.ContentType)
+	logTTSEvent(ttsLogLevelInfo, ttsLogEventPlayback, ttsLogOutcomeSuccess, ttsLogReasonSynthSuccess, ttsPlaybackLogFields(job, map[string]string{"content_type": contentType, "audio_bytes": fmt.Sprintf("%d", len(synthResp.Audio))}))
+	if contentType == "audio/ogg" {
+		parseStartedAt := time.Now()
+		packets, err := b.parseTTSOpusPackets(synthResp.Audio)
+		job.PacketParseMS = durationMillis(parseStartedAt)
+		if err == nil {
+			job.EncodeMS = 0
+			return packets, nil
+		}
+
+		fallbackReq := synthReq
+		fallbackReq.AcceptOgg = false
+		fallbackStartedAt := time.Now()
+		fallbackResp, fallbackErr := synthClient.Synthesize(ctx, fallbackReq)
+		job.SynthMS += durationMillis(fallbackStartedAt)
+		if fallbackResp != nil {
+			job.SidecarTranscodeMS = fallbackResp.SidecarTranscodeMS
+		}
+		if fallbackErr != nil {
+			var statusErr *tts.HTTPStatusError
+			if stdErrors.As(fallbackErr, &statusErr) {
+				job.SidecarTranscodeMS = statusErr.SidecarTranscodeMS
+			}
+			return nil, fmt.Errorf("fast-path ogg parse failed (%w); wav fallback synth failed: %w", err, fmt.Errorf("%w: %w", errTTSPlaybackSynthFailed, fallbackErr))
+		}
+		contentType = normalizeTTSAudioContentType(fallbackResp.ContentType)
+		if contentType == "audio/ogg" {
+			return nil, fmt.Errorf("fast-path ogg parse failed (%w); wav fallback returned unexpected content type %q", err, contentType)
+		}
+		synthResp = fallbackResp
+	}
+
+	encodeStartedAt := time.Now()
+	encoded, err := b.encodeTTSAudio(ctx, synthResp.Audio)
+	job.EncodeMS = durationMillis(encodeStartedAt)
+	if err != nil {
+		return nil, err
+	}
+	parseStartedAt := time.Now()
+	packets, err := b.parseTTSOpusPackets(encoded)
+	job.PacketParseMS = durationMillis(parseStartedAt)
+	if err != nil {
+		return nil, err
+	}
+	return packets, nil
+}
+
+func (b *Bot) streamTTSPlayback(ctx context.Context, control *ttsSessionPlaybackControl, conn voiceConnection, synthClient ttsSynthClient, job *ttsIngressJob, synthReq tts.SynthesizeRequest, synthStartedAt time.Time) (bool, error) {
+	streamResp, err := synthClient.SynthesizeStream(ctx, synthReq)
+	job.SynthMS += durationMillis(synthStartedAt)
+	if err != nil {
+		if ctx.Err() != nil || stdErrors.Is(err, context.Canceled) {
+			return false, err
+		}
+		var statusErr *tts.HTTPStatusError
+		if stdErrors.As(err, &statusErr) {
+			job.SidecarTranscodeMS = statusErr.SidecarTranscodeMS
+		}
+		return false, errTTSPlaybackStreamNeedsFallback
+	}
+	if streamResp == nil || streamResp.Body == nil {
+		return false, errTTSPlaybackStreamNeedsFallback
+	}
+	job.SidecarTranscodeMS = streamResp.SidecarTranscodeMS
+	defer closeTTSStreamBody(streamResp.Body)
+	stopClosingBody := closeStreamBodyOnContextDone(ctx, streamResp.Body)
+	defer stopClosingBody()
+
+	contentType := normalizeTTSAudioContentType(streamResp.ContentType)
+	if contentType != "audio/ogg" {
+		return false, errTTSPlaybackStreamNeedsFallback
+	}
+	logTTSEvent(ttsLogLevelInfo, ttsLogEventPlayback, ttsLogOutcomeSuccess, ttsLogReasonSynthSuccess, ttsPlaybackLogFields(job, map[string]string{"content_type": contentType, "audio_bytes": "stream"}))
+
+	parseStartedAt := time.Now()
+	parser := newOggOpusStreamParser()
+	handlesOwnSpeaking := false
+	if managedConn, ok := conn.(internalSpeakingVoiceConnection); ok && managedConn.HandlesOwnSpeaking() {
+		handlesOwnSpeaking = true
+	}
+	speakingEnabled := false
+	defer func() {
+		job.PacketParseMS = durationMillis(parseStartedAt)
+		if speakingEnabled && !handlesOwnSpeaking {
+			_ = conn.Speaking(false)
+		}
+		if speakingEnabled {
+			control.SetConnected(conn)
+		}
+	}()
+
+	buffer := make([]byte, 4096)
+	sentPackets := 0
+	for {
+		n, readErr := streamResp.Body.Read(buffer)
+		if n > 0 {
+			packets, parseErr := parser.Feed(buffer[:n])
+			if parseErr != nil {
+				if sentPackets == 0 {
+					return false, errTTSPlaybackStreamNeedsFallback
+				}
+				return true, fmt.Errorf("%w: %w", errTTSPlaybackPacketReadFailed, parseErr)
+			}
+			sentCount, sendErr := b.sendStreamingTTSOpusPackets(ctx, control, conn, job, packets, sentPackets, handlesOwnSpeaking, &speakingEnabled)
+			sentPackets += sentCount
+			if sendErr != nil {
+				return sentPackets > 0, sendErr
+			}
+		}
+		if readErr == nil {
+			continue
+		}
+		if stdErrors.Is(readErr, io.EOF) {
+			if err := parser.Finish(); err != nil {
+				if sentPackets == 0 {
+					return false, errTTSPlaybackStreamNeedsFallback
+				}
+				return true, fmt.Errorf("%w: %w", errTTSPlaybackPacketReadFailed, err)
+			}
+			break
+		}
+		if ctx.Err() != nil || stdErrors.Is(readErr, context.Canceled) {
+			if ctx.Err() != nil {
+				return sentPackets > 0, ctx.Err()
+			}
+			return sentPackets > 0, readErr
+		}
+		if sentPackets == 0 {
+			return false, errTTSPlaybackStreamNeedsFallback
+		}
+		return true, fmt.Errorf("read tts synth stream: %w", readErr)
+	}
+
+	if sentPackets == 0 {
+		return true, errTTSPlaybackNoPackets
+	}
+	if err := ttsPlaybackFrameWait(ctx, ttsPlaybackFrameDuration); err != nil {
+		return true, err
+	}
+	logTTSEvent(ttsLogLevelInfo, ttsLogEventPlayback, ttsLogOutcomeSuccess, ttsLogReasonPlaybackCompletion, ttsPlaybackLogFields(job, map[string]string{"packets_sent": fmt.Sprintf("%d", sentPackets)}))
+	return true, nil
+}
+
+func (b *Bot) sendStreamingTTSOpusPackets(ctx context.Context, control *ttsSessionPlaybackControl, conn voiceConnection, job *ttsIngressJob, packets [][]byte, sentPackets int, handlesOwnSpeaking bool, speakingEnabled *bool) (int, error) {
+	sentNow := 0
+	for _, packet := range packets {
+		if isOggOpusHeaderPacket(packet) {
+			continue
+		}
+		if sentPackets+sentNow > 0 {
+			if err := ttsPlaybackFrameWait(ctx, ttsPlaybackFrameDuration); err != nil {
+				return sentNow, err
+			}
+		}
+		if sentPackets+sentNow == 0 {
+			if err := b.revalidateTTSPlaybackJob(nil, job); err != nil {
+				return sentNow, err
+			}
+			if !handlesOwnSpeaking {
+				if err := conn.Speaking(true); err != nil {
+					return sentNow, fmt.Errorf("%w: %w", errTTSPlaybackSpeakFailed, err)
+				}
+			}
+			*speakingEnabled = true
+			control.SetPlaying()
+		}
+		sendCtx := ctx
+		var cancel context.CancelFunc
+		if sentPackets+sentNow == 0 {
+			sendCtx, cancel = context.WithTimeout(ctx, ttsPlaybackFirstSendTimeout)
+		}
+		if err := conn.SendOpusFrame(sendCtx, packet); err != nil {
+			if cancel != nil {
+				cancel()
+			}
+			return sentNow, fmt.Errorf("send opus packet %d: %w", sentPackets+sentNow, err)
+		}
+		if cancel != nil {
+			cancel()
+		}
+		if sentPackets+sentNow == 0 {
+			job.TimeToFirstSendMS = durationMillis(job.IngressStartedAt)
+			if job.TimeToFirstSendMS == 0 {
+				job.TimeToFirstSendMS = durationMillis(job.PlaybackStartedAt)
+			}
+		}
+		sentNow++
+	}
+	return sentNow, nil
+}
+
+func canStreamTTSVoice(voiceKey string) bool {
+	return tts.NormalizeVoiceKey(voiceKey) == tts.VoiceKeyGTTSKo
+}
+
+func normalizeTTSAudioContentType(contentType string) string {
+	contentType = strings.TrimSpace(strings.ToLower(contentType))
+	if contentType == "" {
+		return "audio/wav"
+	}
+	if index := strings.Index(contentType, ";"); index >= 0 {
+		contentType = strings.TrimSpace(contentType[:index])
+	}
+	if contentType == "application/ogg" {
+		return "audio/ogg"
+	}
+	return contentType
+}
+
 func logTTSPlaybackCancellationIfNeeded(ctx context.Context, job *ttsIngressJob, err error) bool {
 	if !stdErrors.Is(err, context.Canceled) && (ctx == nil || !stdErrors.Is(ctx.Err(), context.Canceled)) {
 		return false
@@ -218,7 +463,6 @@ func logTTSPlaybackCancellationIfNeeded(ctx context.Context, job *ttsIngressJob,
 }
 
 func (b *Bot) revalidateTTSPlaybackJob(session *discordgo.Session, job *ttsIngressJob) error {
-	job = cloneTTSIngressJob(job)
 	if job == nil {
 		return fmt.Errorf("tts playback job is nil")
 	}
@@ -227,7 +471,8 @@ func (b *Bot) revalidateTTSPlaybackJob(session *discordgo.Session, job *ttsIngre
 		return fmt.Errorf("%w: expected %s, got %s", errTTSPlaybackVoiceChannelChanged, job.TargetVoiceChannelID, lockedVoiceChannelID)
 	}
 
-	config, err := b.getTTSChannelConfig(job.GuildID)
+	config, lookupSource, err := b.getTTSChannelConfigForRevalidation(job.GuildID, job.ConfigGeneration)
+	job.ConfigLookupSource = lookupSource
 	if err != nil {
 		return fmt.Errorf("load TTS playback config: %w", err)
 	}
@@ -294,20 +539,29 @@ func (b *Bot) ttsSynthClient() ttsSynthClient {
 			synthTimeout = b.config.TTSSynthTimeout
 		}
 	}
-	return tts.NewSynthClient(baseURL, synthTimeout, nil)
+	return newCachedTTSSynthClient(tts.NewSynthClient(baseURL, synthTimeout, nil), baseURL, b.ttsReadinessCache)
 }
 
 func ttsPlaybackSynthesizeRequest(job *ttsIngressJob) tts.SynthesizeRequest {
 	voiceKey := tts.DefaultCanonicalVoiceKey
 	text := ""
+	guildID := ""
+	messageID := ""
+	jobID := ""
 	if job != nil {
 		voiceKey = tts.NormalizeVoiceKey(job.VoiceKey)
 		text = job.NormalizedText
+		guildID = strings.TrimSpace(job.GuildID)
+		messageID = strings.TrimSpace(job.MessageID)
+		jobID = strings.TrimSpace(job.JobID)
 	}
 	return tts.SynthesizeRequest{
-		Text:     text,
-		VoiceKey: voiceKey,
-		Speed:    1.0,
+		Text:      text,
+		VoiceKey:  voiceKey,
+		Speed:     1.0,
+		GuildID:   guildID,
+		MessageID: messageID,
+		JobID:     jobID,
 	}
 }
 
@@ -413,39 +667,13 @@ func (r *ffmpegOpusRunner) EncodeWAVToOggOpus(ctx context.Context, wav []byte) (
 }
 
 func readOggOpusPackets(data []byte) ([][]byte, error) {
-	var packets [][]byte
-	var partial []byte
-	for offset := 0; offset < len(data); {
-		if len(data)-offset < 27 {
-			return nil, fmt.Errorf("truncated ogg page header at byte %d", offset)
-		}
-		if string(data[offset:offset+4]) != "OggS" {
-			return nil, fmt.Errorf("invalid ogg capture pattern at byte %d", offset)
-		}
-		segmentCount := int(data[offset+26])
-		headerEnd := offset + 27 + segmentCount
-		if len(data) < headerEnd {
-			return nil, fmt.Errorf("truncated ogg lacing table at byte %d", offset)
-		}
-		segments := data[offset+27 : headerEnd]
-		dataStart := headerEnd
-		cursor := dataStart
-		for _, segmentLen := range segments {
-			nextCursor := cursor + int(segmentLen)
-			if nextCursor > len(data) {
-				return nil, fmt.Errorf("truncated ogg packet data at byte %d", cursor)
-			}
-			partial = append(partial, data[cursor:nextCursor]...)
-			cursor = nextCursor
-			if segmentLen < 255 {
-				packets = append(packets, append([]byte(nil), partial...))
-				partial = partial[:0]
-			}
-		}
-		offset = cursor
+	parser := newOggOpusStreamParser()
+	packets, err := parser.Feed(data)
+	if err != nil {
+		return nil, err
 	}
-	if len(partial) > 0 {
-		return nil, fmt.Errorf("unterminated ogg opus packet")
+	if err := parser.Finish(); err != nil {
+		return nil, err
 	}
 	return packets, nil
 }
@@ -465,5 +693,28 @@ func waitForTTSPlaybackFrame(ctx context.Context, delay time.Duration) error {
 		return ctx.Err()
 	case <-timer.C:
 		return nil
+	}
+}
+
+func closeStreamBodyOnContextDone(ctx context.Context, body io.Closer) func() {
+	if ctx == nil || body == nil {
+		return func() {}
+	}
+	stop := make(chan struct{})
+	go func() {
+		select {
+		case <-ctx.Done():
+			_ = body.Close()
+		case <-stop:
+		}
+	}()
+	return func() {
+		close(stop)
+	}
+}
+
+func closeTTSStreamBody(body io.Closer) {
+	if body != nil {
+		_ = body.Close()
 	}
 }

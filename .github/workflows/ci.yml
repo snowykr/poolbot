@@ -22,6 +22,11 @@ jobs:
           go-version-file: go.mod
           cache: true
 
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.x'
+
       - name: Download dependencies
         run: make deps
 
@@ -33,6 +38,24 @@ jobs:
 
       - name: Race
         run: make race
+
+      - name: TTS latency evidence and gate verification
+        run: make tts-latency-verify
+
+      - name: Upload TTS latency evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: tts-latency-evidence
+          path: |
+            .sisyphus/evidence/task-11-warm.json
+            .sisyphus/evidence/task-11-cold.json
+            .sisyphus/evidence/task-11-backlog.json
+            .sisyphus/evidence/task-11-verification.json
+            .sisyphus/evidence/task-7-join-gate.json
+            .sisyphus/evidence/task-8-opus-gate.json
+            .sisyphus/evidence/task-9-stream-gate.json
+            .sisyphus/evidence/task-10-prefetch-gate.json
 
   lint:
     name: Lint

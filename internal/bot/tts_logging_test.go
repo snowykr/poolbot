@@ -13,10 +13,21 @@ func TestTTSStructuredLogReasons(t *testing.T) {
 		GuildID:              "guild-1",
 		TextChannelID:        "text-1",
 		MessageID:            "message-1",
+		JobID:                "guild-1:message-1",
 		AuthorID:             "author-1",
 		TargetVoiceChannelID: "voice-1",
 		VoiceKey:             "kr-default",
 		ConfigGeneration:     7,
+		IngressMS:            1,
+		QueueWaitMS:          2,
+		ReadyMS:              3,
+		JoinMS:               4,
+		SynthMS:              5,
+		SidecarTranscodeMS:   6,
+		EncodeMS:             7,
+		PacketParseMS:        8,
+		TimeToFirstSendMS:    9,
+		InterJobGapMS:        10,
 	}
 
 	t.Run("formats admission and lifecycle reason lines deterministically", func(t *testing.T) {
@@ -34,7 +45,7 @@ func TestTTSStructuredLogReasons(t *testing.T) {
 				outcome: ttsLogOutcomeAccept,
 				reason:  ttsLogReasonAccepted,
 				fields:  ttsIngressLogFields(job),
-				wants:   []string{`event="tts_admission"`, `outcome="accept"`, `reason="accepted"`, `guild_id="guild-1"`, `target_voice_channel_id="voice-1"`},
+				wants:   []string{`event="tts_admission"`, `outcome="accept"`, `reason="accepted"`, `guild_id="guild-1"`, `job_id="guild-1:message-1"`, `target_voice_channel_id="voice-1"`, `ingress_ms="1"`, `inter_job_gap_ms="10"`},
 			},
 			{
 				name:    "queue full drop",

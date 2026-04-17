@@ -293,6 +293,12 @@ func (m *ttsSessionManager) waitForNextJob(guildID string, session *guildTTSSess
 		if len(session.queue) > 0 {
 			job := session.queue[0]
 			session.queue = session.queue[1:]
+			now := time.Now()
+			if job != nil {
+				job.QueueWaitMS = durationMillisBetween(job.EnqueuedAt, now)
+				job.InterJobGapMS = durationMillisBetween(session.lastPlaybackAt, now)
+				job.PlaybackStartedAt = now
+			}
 			m.mux.Unlock()
 			return cloneTTSIngressJob(job), true
 		}
@@ -463,8 +469,12 @@ func (m *ttsSessionManager) jobMatchesLiveSelfMode(job *ttsIngressJob) error {
 		return errTTSPlaybackSelectedBotUnavailable
 	}
 
-	config, err := m.bot.getTTSChannelConfig(strings.TrimSpace(job.GuildID))
-	if err != nil || config == nil || !config.Enabled {
+	config, lookupSource, err := m.bot.getTTSChannelConfigForRevalidation(strings.TrimSpace(job.GuildID), job.ConfigGeneration)
+	job.ConfigLookupSource = lookupSource
+	if err != nil {
+		return errTTSPlaybackSelectedBotUnavailable
+	}
+	if config == nil || !config.Enabled {
 		return errTTSPlaybackSelectedBotUnavailable
 	}
 	selfUserID := m.bot.currentBotUserID(nil)
@@ -603,6 +613,10 @@ func cloneTTSIngressJob(job *ttsIngressJob) *ttsIngressJob {
 	cloned.GuildID = strings.TrimSpace(cloned.GuildID)
 	cloned.TextChannelID = strings.TrimSpace(cloned.TextChannelID)
 	cloned.MessageID = strings.TrimSpace(cloned.MessageID)
+	cloned.JobID = strings.TrimSpace(cloned.JobID)
+	if cloned.JobID == "" && cloned.GuildID != "" && cloned.MessageID != "" {
+		cloned.JobID = cloned.GuildID + ":" + cloned.MessageID
+	}
 	cloned.AuthorID = strings.TrimSpace(cloned.AuthorID)
 	cloned.NormalizedText = strings.TrimSpace(cloned.NormalizedText)
 	cloned.TargetVoiceChannelID = strings.TrimSpace(cloned.TargetVoiceChannelID)

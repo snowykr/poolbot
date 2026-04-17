@@ -95,6 +95,7 @@ func TestBotExposesTTSAccessFunctionHooks(t *testing.T) {
 	upsertGrantCalls := 0
 	deleteGrantCalls := 0
 	upsertVoiceCalls := 0
+	deleteVoiceCalls := 0
 	b.getTTSChannelConfigFn = func(guildID string) (*models.TTSChannel, error) {
 		getConfigCalls++
 		if guildID != "guild-1" {
@@ -131,6 +132,13 @@ func TestBotExposesTTSAccessFunctionHooks(t *testing.T) {
 		upsertVoiceCalls++
 		if guildID != "guild-1" || userID != "user-1" || gotVoiceKey != voiceKey {
 			t.Fatalf("unexpected upsert voice args: %s/%s/%s", guildID, userID, gotVoiceKey)
+		}
+		return nil
+	}
+	b.deleteTTSUserVoiceFn = func(guildID, userID string) error {
+		deleteVoiceCalls++
+		if guildID != "guild-1" || userID != "user-1" {
+			t.Fatalf("unexpected delete voice args: %s/%s", guildID, userID)
 		}
 		return nil
 	}
@@ -176,12 +184,15 @@ func TestBotExposesTTSAccessFunctionHooks(t *testing.T) {
 	if err := b.upsertTTSUserVoice("guild-1", "user-1", voiceKey); err != nil {
 		t.Fatalf("upsertTTSUserVoice returned error: %v", err)
 	}
+	if err := b.deleteTTSUserVoice("guild-1", "user-1"); err != nil {
+		t.Fatalf("deleteTTSUserVoice returned error: %v", err)
+	}
 	if err := b.deleteTTSRoleGrant("guild-1", "user-1", "role-1"); err != nil {
 		t.Fatalf("deleteTTSRoleGrant returned error: %v", err)
 	}
 
-	if getConfigCalls != 2 || listConfigCalls != 1 || replaceConfigCalls != 1 || listGrantCalls != 2 || upsertGrantCalls != 1 || upsertVoiceCalls != 1 || deleteGrantCalls != 1 {
-		t.Fatalf("expected voice and grant wrappers to be wired, got get=%d listConfigs=%d replace=%d listGrants=%d upsertGrant=%d upsertVoice=%d delete=%d", getConfigCalls, listConfigCalls, replaceConfigCalls, listGrantCalls, upsertGrantCalls, upsertVoiceCalls, deleteGrantCalls)
+	if getConfigCalls != 2 || listConfigCalls != 1 || replaceConfigCalls != 1 || listGrantCalls != 2 || upsertGrantCalls != 1 || upsertVoiceCalls != 1 || deleteVoiceCalls != 1 || deleteGrantCalls != 1 {
+		t.Fatalf("expected voice and grant wrappers to be wired, got get=%d listConfigs=%d replace=%d listGrants=%d upsertGrant=%d upsertVoice=%d deleteVoice=%d deleteGrant=%d", getConfigCalls, listConfigCalls, replaceConfigCalls, listGrantCalls, upsertGrantCalls, upsertVoiceCalls, deleteVoiceCalls, deleteGrantCalls)
 	}
 }
 
@@ -16907,6 +16918,9 @@ func newTestBot() *Bot {
 		guildTTSAccessReconciles:      make(map[string]*guildTTSAccessReconcileState),
 		messageCreateRecoveries:       make(map[string]*messageCreateRecoveryState),
 		timerQueueRecoveries:          make(map[string]*timerQueueRecoveryState),
+		ttsChannelConfigCache:         newTTSChannelConfigCache(),
+		ttsReadinessCache:             newTTSReadinessCache(),
+		ttsUserVoiceCache:             newTTSUserVoiceCache(),
 		timerQueueRecoveryLaunchQueue: make(chan timerQueueRecoveryLaunchRequest, timerQueueRecoveryMaxQueuedLaunches),
 		timerQueueRecoveryDispatchSig: make(chan struct{}, 1),
 		lifecycleCtx:                  ctx,

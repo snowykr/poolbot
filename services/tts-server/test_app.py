@@ -156,13 +156,23 @@ class AppUnitTest(unittest.TestCase):
 
     def test_synthesize_audio_uses_gtts_only_for_direct_gtts_voice(self) -> None:
         with patch.object(
-            app_module, "synthesize_gtts", return_value=b"wav"
+            app_module,
+            "synthesize_gtts",
+            return_value=app_module.SynthesizeResult(
+                audio=b"wav",
+                provider_name="gtts",
+                sidecar_transcode_ms=12,
+                content_type=app_module.MEDIA_TYPE_WAV,
+            ),
         ) as gtts_mock:
             with patch.object(app_module, "synthesize_edge") as edge_mock:
-                audio = app_module.synthesize_audio(TEST_TEXT, "gtts-ko", 1.0)
+                result = app_module.synthesize_audio(TEST_TEXT, "gtts-ko", 1.0)
 
-        self.assertEqual(b"wav", audio)
-        gtts_mock.assert_called_once_with(text=TEST_TEXT)
+        self.assertEqual(b"wav", result.audio)
+        self.assertEqual(12, result.sidecar_transcode_ms)
+        gtts_mock.assert_called_once_with(
+            text=TEST_TEXT, content_type=app_module.MEDIA_TYPE_WAV
+        )
         edge_mock.assert_not_called()
 
     def test_synthesize_audio_falls_back_once_from_edge_to_gtts_at_service_level(
@@ -175,17 +185,28 @@ class AppUnitTest(unittest.TestCase):
             side_effect=app_module.ProviderFailureError("edge down"),
         ) as edge_mock:
             with patch.object(
-                app_module, "synthesize_gtts", return_value=b"wav"
+                app_module,
+                "synthesize_gtts",
+                return_value=app_module.SynthesizeResult(
+                    audio=b"wav",
+                    provider_name="gtts",
+                    sidecar_transcode_ms=21,
+                    content_type=app_module.MEDIA_TYPE_WAV,
+                ),
             ) as gtts_mock:
-                audio = app_module.synthesize_audio(TEST_TEXT, "edge-female", 1.0)
+                result = app_module.synthesize_audio(TEST_TEXT, "edge-female", 1.0)
 
-        self.assertEqual(b"wav", audio)
+        self.assertEqual(b"wav", result.audio)
+        self.assertEqual(21, result.sidecar_transcode_ms)
         edge_mock.assert_called_once_with(
             text=TEST_TEXT,
             edge_voice=app_module.EDGE_VOICE_KEYS["edge-female"],
             speed=1.0,
+            content_type=app_module.MEDIA_TYPE_WAV,
         )
-        gtts_mock.assert_called_once_with(text=TEST_TEXT)
+        gtts_mock.assert_called_once_with(
+            text=TEST_TEXT, content_type=app_module.MEDIA_TYPE_WAV
+        )
 
     def test_synthesize_audio_does_not_fallback_on_local_configuration_error(
         self,
@@ -211,8 +232,10 @@ class AppUnitTest(unittest.TestCase):
                     cmd=["ffmpeg"], timeout=1.25
                 )
                 with self.assertRaises(app_module.ProviderFailureError) as exc_info:
-                    app_module.transcode_mp3_bytes_to_wav(
-                        b"fake-mp3-bytes", provider_name="edge"
+                    app_module.transcode_mp3_bytes(
+                        b"fake-mp3-bytes",
+                        provider_name="edge",
+                        content_type=app_module.MEDIA_TYPE_WAV,
                     )
 
         run_mock.assert_called_once()
@@ -222,37 +245,58 @@ class AppUnitTest(unittest.TestCase):
         )
         self.assertTrue(run_mock.call_args.kwargs.get("check"))
         self.assertTrue(run_mock.call_args.kwargs.get("capture_output"))
+        self.assertEqual(b"fake-mp3-bytes", run_mock.call_args.kwargs.get("input"))
         self.assertEqual(
             "ffmpeg",
             run_mock.call_args.args[0][0],
         )
-        self.assertTrue(str(run_mock.call_args.args[0][-1]).endswith(".wav"))
-        self.assertTrue(
-            any(str(arg).endswith(".mp3") for arg in run_mock.call_args.args[0])
-        )
+        self.assertEqual("pipe:0", run_mock.call_args.args[0][6])
+        self.assertEqual("pipe:1", run_mock.call_args.args[0][-1])
         self.assertEqual(
-            "ffmpeg timed out transcoding edge audio", str(exc_info.exception)
+            f"ffmpeg timed out transcoding edge audio to {app_module.MEDIA_TYPE_WAV}",
+            str(exc_info.exception),
         )
 
-    def test_transcode_mp3_bytes_to_wav_writes_input_via_open_temp_handle(self) -> None:
+    def test_transcode_mp3_bytes_to_wav_uses_in_memory_pipes(self) -> None:
         def fake_run(command: list[str], *args: object, **kwargs: object) -> object:
-            output_path = command[-1]
-            with open(output_path, "wb") as wav_file:
-                wav_file.write(b"RIFF1234WAVE")
-            return app_module.subprocess.CompletedProcess(command, 0)
+            self.assertEqual(b"fake-mp3-bytes", kwargs.get("input"))
+            self.assertIn("pipe:0", command)
+            self.assertEqual("pipe:1", command[-1])
+            return app_module.subprocess.CompletedProcess(
+                command, 0, stdout=b"RIFF1234WAVE"
+            )
 
         with patch.object(app_module, "ffmpeg_path", return_value="ffmpeg"):
             with patch.object(app_module.subprocess, "run", side_effect=fake_run):
-                with patch.object(
-                    Path,
-                    "write_bytes",
-                    side_effect=AssertionError("Path.write_bytes should not be used"),
-                ):
-                    wav_audio = app_module.transcode_mp3_bytes_to_wav(
-                        b"fake-mp3-bytes", provider_name="edge"
-                    )
+                wav_audio, transcode_ms = app_module.transcode_mp3_bytes(
+                    b"fake-mp3-bytes",
+                    provider_name="edge",
+                    content_type=app_module.MEDIA_TYPE_WAV,
+                )
 
         self.assertEqual(b"RIFF1234WAVE", wav_audio)
+        self.assertGreaterEqual(transcode_ms, 0)
+
+    def test_transcode_mp3_bytes_to_ogg_opus_uses_ogg_output(self) -> None:
+        def fake_run(command: list[str], *args: object, **kwargs: object) -> object:
+            self.assertEqual(b"fake-mp3-bytes", kwargs.get("input"))
+            self.assertIn("libopus", command)
+            self.assertEqual("ogg", command[-2])
+            self.assertEqual("pipe:1", command[-1])
+            return app_module.subprocess.CompletedProcess(
+                command, 0, stdout=b"OggSdata"
+            )
+
+        with patch.object(app_module, "ffmpeg_path", return_value="ffmpeg"):
+            with patch.object(app_module.subprocess, "run", side_effect=fake_run):
+                ogg_audio, transcode_ms = app_module.transcode_mp3_bytes(
+                    b"fake-mp3-bytes",
+                    provider_name="edge",
+                    content_type=app_module.MEDIA_TYPE_OGG,
+                )
+
+        self.assertEqual(b"OggSdata", ogg_audio)
+        self.assertGreaterEqual(transcode_ms, 0)
 
     def test_readyz_rejects_unsupported_voice_key(self) -> None:
         response = self.client.get("/readyz", params={"voice_key": "invalid-voice"})
@@ -263,7 +307,9 @@ class AppUnitTest(unittest.TestCase):
         with patch.object(
             app_module,
             "synthesize_audio",
-            side_effect=app_module.ProviderFailureError("provider down"),
+            side_effect=app_module.ProviderFailureError(
+                "provider down", transcode_ms=9
+            ),
         ):
             response = self.client.post(
                 "/synthesize",
@@ -274,6 +320,8 @@ class AppUnitTest(unittest.TestCase):
         self.assertEqual(
             {"error": "speech provider temporarily unavailable"}, response.json()
         )
+        self.assertIn("x-poolbot-synth-ms", response.headers)
+        self.assertEqual("9", response.headers["x-poolbot-sidecar-transcode-ms"])
 
     def test_synthesize_returns_500_on_local_misconfiguration(self) -> None:
         with patch.object(
@@ -292,9 +340,20 @@ class AppUnitTest(unittest.TestCase):
         self.assertEqual(
             {"error": "ffmpeg is required for WAV transcoding"}, response.json()
         )
+        self.assertIn("x-poolbot-synth-ms", response.headers)
+        self.assertEqual("0", response.headers["x-poolbot-sidecar-transcode-ms"])
 
     def test_synthesize_accepts_text_at_post_truncation_limit(self) -> None:
-        with patch.object(app_module, "synthesize_audio", return_value=b"RIFF....WAVE"):
+        with patch.object(
+            app_module,
+            "synthesize_audio",
+            return_value=app_module.SynthesizeResult(
+                audio=b"RIFF....WAVE",
+                provider_name="gtts",
+                sidecar_transcode_ms=14,
+                content_type=app_module.MEDIA_TYPE_WAV,
+            ),
+        ):
             response = self.client.post(
                 "/synthesize",
                 json={
@@ -305,6 +364,94 @@ class AppUnitTest(unittest.TestCase):
             )
 
         self.assertEqual(200, response.status_code)
+        self.assertIn("x-poolbot-synth-ms", response.headers)
+        self.assertEqual("14", response.headers["x-poolbot-sidecar-transcode-ms"])
+
+    def test_synthesize_defaults_to_wav_when_ogg_not_requested(self) -> None:
+        with patch.object(
+            app_module,
+            "synthesize_audio",
+            return_value=app_module.SynthesizeResult(
+                audio=b"RIFF....WAVE",
+                provider_name="gtts",
+                sidecar_transcode_ms=14,
+                content_type=app_module.MEDIA_TYPE_WAV,
+            ),
+        ) as synthesize_mock:
+            response = self.client.post(
+                "/synthesize",
+                json={"text": TEST_TEXT, "voice_key": "gtts-ko", "speed": 1.0},
+            )
+
+        self.assertEqual(200, response.status_code)
+        self.assertIn("audio/wav", response.headers["content-type"])
+        synthesize_mock.assert_called_once_with(
+            TEST_TEXT, "gtts-ko", 1.0, app_module.MEDIA_TYPE_WAV
+        )
+
+    def test_synthesize_returns_ogg_when_requested_via_accept_header(self) -> None:
+        with patch.object(
+            app_module,
+            "synthesize_audio",
+            return_value=app_module.SynthesizeResult(
+                audio=b"OggS....",
+                provider_name="gtts",
+                sidecar_transcode_ms=14,
+                content_type=app_module.MEDIA_TYPE_OGG,
+            ),
+        ) as synthesize_mock:
+            response = self.client.post(
+                "/synthesize",
+                json={"text": TEST_TEXT, "voice_key": "gtts-ko", "speed": 1.0},
+                headers={"Accept": "audio/ogg"},
+            )
+
+        self.assertEqual(200, response.status_code)
+        self.assertIn("audio/ogg", response.headers["content-type"])
+        synthesize_mock.assert_called_once_with(
+            TEST_TEXT, "gtts-ko", 1.0, app_module.MEDIA_TYPE_OGG
+        )
+
+    def test_synthesize_stream_returns_chunked_ogg_for_allowlisted_voice(self) -> None:
+        with patch.object(
+            app_module,
+            "synthesize_audio",
+            return_value=app_module.SynthesizeResult(
+                audio=b"OggS" + (b"a" * 9000),
+                provider_name="gtts",
+                sidecar_transcode_ms=11,
+                content_type=app_module.MEDIA_TYPE_OGG,
+            ),
+        ) as synthesize_mock:
+            with self.client.stream(
+                "POST",
+                "/synthesize-stream",
+                json={"text": TEST_TEXT, "voice_key": "gtts-ko", "speed": 1.0},
+            ) as response:
+                body = b"".join(response.iter_bytes())
+
+        self.assertEqual(200, response.status_code)
+        self.assertIn("audio/ogg", response.headers["content-type"])
+        self.assertEqual("no", response.headers["x-accel-buffering"])
+        self.assertEqual("11", response.headers["x-poolbot-sidecar-transcode-ms"])
+        self.assertTrue(body.startswith(b"OggS"))
+        synthesize_mock.assert_called_once_with(
+            TEST_TEXT, "gtts-ko", 1.0, app_module.MEDIA_TYPE_OGG
+        )
+
+    def test_synthesize_stream_rejects_non_streamable_voice(self) -> None:
+        with patch.object(app_module, "synthesize_audio") as synthesize_mock:
+            response = self.client.post(
+                "/synthesize-stream",
+                json={"text": TEST_TEXT, "voice_key": "edge-female", "speed": 1.0},
+            )
+
+        self.assertEqual(409, response.status_code)
+        self.assertEqual(
+            {"error": "streaming synthesis not supported for voice_key"},
+            response.json(),
+        )
+        synthesize_mock.assert_not_called()
 
     def test_synthesize_rejects_text_over_post_truncation_limit(self) -> None:
         with patch.object(app_module, "synthesize_audio") as synthesize_mock:

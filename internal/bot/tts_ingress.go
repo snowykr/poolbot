@@ -2,8 +2,10 @@ package bot
 
 import (
 	stdErrors "errors"
+	"fmt"
 	"regexp"
 	"strings"
+	"time"
 	"unicode"
 
 	"github.com/bwmarrin/discordgo"
@@ -61,11 +63,26 @@ type ttsIngressJob struct {
 	GuildID              string
 	TextChannelID        string
 	MessageID            string
+	JobID                string
 	AuthorID             string
 	NormalizedText       string
 	TargetVoiceChannelID string
 	VoiceKey             string
 	ConfigGeneration     int64
+	IngressStartedAt     time.Time
+	EnqueuedAt           time.Time
+	PlaybackStartedAt    time.Time
+	IngressMS            int64
+	QueueWaitMS          int64
+	ReadyMS              int64
+	JoinMS               int64
+	SynthMS              int64
+	SidecarTranscodeMS   int64
+	EncodeMS             int64
+	PacketParseMS        int64
+	TimeToFirstSendMS    int64
+	InterJobGapMS        int64
+	ConfigLookupSource   string
 }
 
 type ttsIngressDropLogContext struct {
@@ -75,6 +92,7 @@ type ttsIngressDropLogContext struct {
 }
 
 func (b *Bot) handleTTSIngress(s *discordgo.Session, m *discordgo.MessageCreate) {
+	ingressStartedAt := time.Now()
 	job, dropReason, dropLogContext, err := b.buildTTSIngressJob(s, m)
 	if err != nil {
 		logger.Warn("Failed to evaluate TTS ingress for message %s in guild %s: %v", ttsIngressMessageID(m), ttsIngressMessageGuildID(m), err)
@@ -86,6 +104,9 @@ func (b *Bot) handleTTSIngress(s *discordgo.Session, m *discordgo.MessageCreate)
 		logTTSEvent(ttsLogLevelDebug, ttsLogEventAdmission, ttsLogOutcomeDrop, string(dropReason), b.ttsIngressDropLogFields(s, m, dropReason, dropLogContext))
 		return
 	}
+	job.IngressStartedAt = ingressStartedAt
+	job.IngressMS = durationMillis(ingressStartedAt)
+	job.EnqueuedAt = time.Now()
 	if err := b.enqueueTTSIngressJob(job); err != nil {
 		logger.Warn("Failed to enqueue TTS ingress job for message %s in guild %s: %v", job.MessageID, job.GuildID, err)
 		reason := string(ttsIngressDropReasonEnqueueFailed)
@@ -96,7 +117,7 @@ func (b *Bot) handleTTSIngress(s *discordgo.Session, m *discordgo.MessageCreate)
 		logTTSEvent(ttsLogLevelWarn, ttsLogEventAdmission, ttsLogOutcomeDrop, reason, ttsPlaybackLogFields(job, map[string]string{"error": err.Error()}))
 		return
 	}
-	logTTSEvent(ttsLogLevelInfo, ttsLogEventAdmission, ttsLogOutcomeAccept, ttsLogReasonAccepted, ttsIngressLogFields(job))
+	logTTSEvent(ttsLogLevelInfo, ttsLogEventAdmission, ttsLogOutcomeAccept, ttsLogReasonAccepted, ttsPlaybackLogFields(job, nil))
 }
 
 func (b *Bot) buildTTSIngressJob(s *discordgo.Session, m *discordgo.MessageCreate) (*ttsIngressJob, ttsIngressDropReason, *ttsIngressDropLogContext, error) {
@@ -220,6 +241,7 @@ func (b *Bot) buildTTSIngressJob(s *discordgo.Session, m *discordgo.MessageCreat
 		GuildID:              guildID,
 		TextChannelID:        strings.TrimSpace(m.ChannelID),
 		MessageID:            strings.TrimSpace(m.ID),
+		JobID:                fmt.Sprintf("%s:%s", guildID, strings.TrimSpace(m.ID)),
 		AuthorID:             authorID,
 		NormalizedText:       normalizedText,
 		TargetVoiceChannelID: voiceChannelID,

@@ -1,10 +1,11 @@
-.PHONY: build run clean test race lint docker-build docker-up docker-qa docker-live-qa docker-down migrate help
+.PHONY: build run clean test race lint docker-build docker-up docker-qa docker-live-qa docker-down migrate tts-latency-evidence tts-latency-verify help
 
 # 변수
 BINARY_NAME=poolbot
 GO_FILES=$(shell find . -name '*.go' -type f)
 GO_PACKAGES=./cmd/... ./internal/...
 DOCKER_COMPOSE=docker compose
+PYTHON ?= python3
 
 # 기본 타겟
 all: build
@@ -35,6 +36,18 @@ test:
 race:
 	@echo "Running race detector..."
 	@go test -race $(GO_PACKAGES)
+
+# TTS latency evidence
+tts-latency-evidence:
+	@echo "Generating Task 11 TTS latency evidence..."
+	@$(PYTHON) scripts/tts_latency_task11.py --generate-only
+	@echo "Task 11 TTS latency evidence generated"
+
+tts-latency-verify:
+	@echo "Generating and verifying Task 11 TTS latency evidence..."
+	@$(PYTHON) -m unittest scripts.test_tts_latency_task11
+	@$(PYTHON) scripts/tts_latency_task11.py
+	@echo "Task 11 TTS latency verification complete"
 
 # Lint
 lint:
@@ -113,6 +126,8 @@ help:
 	@echo "  make clean        - Clean build artifacts and database"
 	@echo "  make test         - Run tests"
 	@echo "  make race         - Run tests with race detector"
+	@echo "  make tts-latency-evidence - Generate Task 11 warm/cold/backlog evidence"
+	@echo "  make tts-latency-verify - Generate and verify Task 11 latency evidence/gates"
 	@echo "  make lint         - Run golangci-lint"
 	@echo "  make docker-build - Build Docker image"
 	@echo "  make docker-up    - Start Docker containers"

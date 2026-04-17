@@ -206,6 +206,8 @@ docker exec poolbot_postgresql pg_isready -U poolbot
 make build        # Go 빌드
 make test         # 전체 테스트
 make race         # race detector 테스트
+make tts-latency-evidence # Task 11 warm/cold/backlog evidence 생성
+make tts-latency-verify # Task 11 evidence 생성 + gate 검증
 make lint         # golangci-lint 실행
 make docker-build # docker compose build 실행
 make docker-up    # docker compose up -d 실행
@@ -224,6 +226,7 @@ go mod tidy
 make build
 make test
 make race
+make tts-latency-verify
 make lint
 docker compose config
 docker compose build poolbot poolbot_tts
@@ -270,6 +273,8 @@ docker compose exec -T poolbot_tts python /app/test_app.py
 # Opus encoder check
 docker compose run --rm poolbot ffmpeg -hide_banner -encoders | grep libopus
 ```
+
+`make tts-latency-verify` 는 live provider 없이도 동작하도록 기존 deterministic harness를 사용해 `.sisyphus/evidence/task-11-warm.json`, `.sisyphus/evidence/task-11-cold.json`, `.sisyphus/evidence/task-11-backlog.json` 를 생성하고, 현재 저장소의 Task 7~10 gate artifact가 `skip/implement` 기대값(7 skip, 8 implement, 9 implement, 10 skip)과 일치하는지 함께 검증합니다.
 
 ## PostgreSQL 데이터베이스 관리
 

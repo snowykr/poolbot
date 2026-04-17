@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/bwmarrin/discordgo"
 	"poolbot/internal/logger"
@@ -100,17 +101,22 @@ func formatTTSEvent(event, outcome, reason string, fields map[string]string) str
 
 func ttsIngressLogFields(job *ttsIngressJob) map[string]string {
 	if job == nil {
-		return map[string]string{}
+		return ttsTimingLogFields(nil)
 	}
-	return map[string]string{
+	fields := map[string]string{
 		"author_id":               strings.TrimSpace(job.AuthorID),
 		"config_generation":       fmt.Sprintf("%d", job.ConfigGeneration),
 		"guild_id":                strings.TrimSpace(job.GuildID),
+		"job_id":                  strings.TrimSpace(job.JobID),
 		"message_id":              strings.TrimSpace(job.MessageID),
 		"target_voice_channel_id": strings.TrimSpace(job.TargetVoiceChannelID),
 		"text_channel_id":         strings.TrimSpace(job.TextChannelID),
 		"voice_key":               strings.TrimSpace(job.VoiceKey),
 	}
+	for key, value := range ttsTimingLogFields(job) {
+		fields[key] = value
+	}
+	return fields
 }
 
 func ttsMessageLogFields(m *discordgo.MessageCreate) map[string]string {
@@ -150,6 +156,59 @@ func ttsPlaybackLogFields(job *ttsIngressJob, extras map[string]string) map[stri
 		fields[key] = value
 	}
 	return fields
+}
+
+func ttsTimingLogFields(job *ttsIngressJob) map[string]string {
+	fields := map[string]string{
+		"encode_ms":             "0",
+		"ingress_ms":            "0",
+		"inter_job_gap_ms":      "0",
+		"join_ms":               "0",
+		"packet_parse_ms":       "0",
+		"queue_wait_ms":         "0",
+		"ready_ms":              "0",
+		"sidecar_transcode_ms":  "0",
+		"synth_ms":              "0",
+		"time_to_first_send_ms": "0",
+	}
+	if job == nil {
+		return fields
+	}
+	fields["ingress_ms"] = fmt.Sprintf("%d", nonNegativeMillis(job.IngressMS))
+	fields["queue_wait_ms"] = fmt.Sprintf("%d", nonNegativeMillis(job.QueueWaitMS))
+	fields["ready_ms"] = fmt.Sprintf("%d", nonNegativeMillis(job.ReadyMS))
+	fields["join_ms"] = fmt.Sprintf("%d", nonNegativeMillis(job.JoinMS))
+	fields["synth_ms"] = fmt.Sprintf("%d", nonNegativeMillis(job.SynthMS))
+	fields["sidecar_transcode_ms"] = fmt.Sprintf("%d", nonNegativeMillis(job.SidecarTranscodeMS))
+	fields["encode_ms"] = fmt.Sprintf("%d", nonNegativeMillis(job.EncodeMS))
+	fields["packet_parse_ms"] = fmt.Sprintf("%d", nonNegativeMillis(job.PacketParseMS))
+	fields["time_to_first_send_ms"] = fmt.Sprintf("%d", nonNegativeMillis(job.TimeToFirstSendMS))
+	fields["inter_job_gap_ms"] = fmt.Sprintf("%d", nonNegativeMillis(job.InterJobGapMS))
+	if source := strings.TrimSpace(job.ConfigLookupSource); source != "" {
+		fields["config_lookup_source"] = source
+	}
+	return fields
+}
+
+func nonNegativeMillis(value int64) int64 {
+	if value < 0 {
+		return 0
+	}
+	return value
+}
+
+func durationMillis(start time.Time) int64 {
+	if start.IsZero() {
+		return 0
+	}
+	return durationMillisBetween(start, time.Now())
+}
+
+func durationMillisBetween(start, end time.Time) int64 {
+	if start.IsZero() || end.IsZero() || end.Before(start) {
+		return 0
+	}
+	return int64(end.Sub(start) / time.Millisecond)
 }
 
 func ttsPlaybackFailureReason(err error) string {
