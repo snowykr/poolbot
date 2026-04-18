@@ -41,7 +41,7 @@ func (p *oggOpusStreamParser) parseAvailable(final bool) ([][]byte, error) {
 			}
 			break
 		}
-		if string(p.buffer[:4]) != "OggS" {
+		if p.buffer[0] != 'O' || p.buffer[1] != 'g' || p.buffer[2] != 'g' || p.buffer[3] != 'S' {
 			return nil, fmt.Errorf("invalid ogg capture pattern")
 		}
 		segmentCount := int(p.buffer[26])
