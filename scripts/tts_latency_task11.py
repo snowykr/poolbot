@@ -355,7 +355,7 @@ def main() -> int:
     if generate_only:
         return 0
     summary = build_summary(samples, generated, edge_streaming)
-    write_json(HARNESS_OUTPUTS["warm"].parent / "task-11-verification.json", summary)
+    write_json(HARNESS_OUTPUTS["warm"].parent / SUMMARY_PATH.name, summary)
     return 0
 
 
