@@ -420,7 +420,6 @@ func (b *Bot) streamTTSPlayback(ctx context.Context, control *ttsSessionPlayback
 	}
 	logTTSEvent(ttsLogLevelInfo, ttsLogEventPlayback, ttsLogOutcomeSuccess, ttsLogReasonSynthSuccess, ttsPlaybackLogFields(job, map[string]string{"content_type": contentType, "audio_bytes": "stream"}))
 
-	parseStartedAt := time.Now()
 	parser := newOggOpusStreamParser()
 	handlesOwnSpeaking := false
 	if managedConn, ok := conn.(internalSpeakingVoiceConnection); ok && managedConn.HandlesOwnSpeaking() {
@@ -428,7 +427,6 @@ func (b *Bot) streamTTSPlayback(ctx context.Context, control *ttsSessionPlayback
 	}
 	speakingEnabled := false
 	defer func() {
-		job.PacketParseMS = durationMillis(parseStartedAt)
 		if speakingEnabled && !handlesOwnSpeaking {
 			_ = conn.Speaking(false)
 		}
@@ -443,7 +441,9 @@ func (b *Bot) streamTTSPlayback(ctx context.Context, control *ttsSessionPlayback
 	for {
 		n, readErr := readTTSStreamChunkWithIdleTimeout(streamResp.Body, buffer, streamReadIdleTimeout)
 		if n > 0 {
+			parseStartedAt := time.Now()
 			packets, parseErr := parser.Feed(buffer[:n])
+			job.PacketParseMS += durationMillis(parseStartedAt)
 			if parseErr != nil {
 				if sentPackets == 0 {
 					return false, errTTSPlaybackStreamNeedsFallback
@@ -460,12 +460,15 @@ func (b *Bot) streamTTSPlayback(ctx context.Context, control *ttsSessionPlayback
 			continue
 		}
 		if stdErrors.Is(readErr, io.EOF) {
+			parseStartedAt := time.Now()
 			if err := parser.Finish(); err != nil {
+				job.PacketParseMS += durationMillis(parseStartedAt)
 				if sentPackets == 0 {
 					return false, errTTSPlaybackStreamNeedsFallback
 				}
 				return true, fmt.Errorf("%w: %w", errTTSPlaybackPacketReadFailed, err)
 			}
+			job.PacketParseMS += durationMillis(parseStartedAt)
 			break
 		}
 		if ctx.Err() != nil || stdErrors.Is(readErr, context.Canceled) {

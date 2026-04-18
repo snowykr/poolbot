@@ -1193,7 +1193,7 @@ func TestTTSPlaybackStreamingWaitsForPendingOpusFramesBeforeStartingNextJob(t *t
 		pendingMu.Lock()
 		pendingFrames++
 		pendingMu.Unlock()
-		time.AfterFunc(70*time.Millisecond, func() {
+		time.AfterFunc(90*time.Millisecond, func() {
 			pendingMu.Lock()
 			defer pendingMu.Unlock()
 			pendingFrames--
@@ -1226,10 +1226,46 @@ func TestTTSPlaybackStreamingWaitsForPendingOpusFramesBeforeStartingNextJob(t *t
 	if first.messageID != "job-stream-1" || second.messageID != "job-stream-2" {
 		t.Fatalf("unexpected playback order: first=%s second=%s", first.messageID, second.messageID)
 	}
-	if delta := second.at.Sub(first.at); delta < 75*time.Millisecond {
+	if delta := second.at.Sub(first.at); delta < 95*time.Millisecond {
 		t.Fatalf("expected second streaming playback to wait for pending opus drain, got delta=%s", delta)
 	}
 	awaitPlaybackState(t, manager, "guild-1", ttsSessionStateConnected)
+}
+
+func TestStreamTTSPlaybackPacketParseMSExcludesPlaybackWaits(t *testing.T) {
+	b, synth, _, conn, currentConfig := newPlaybackTestBot(t)
+	b.currentTTSTargetVoiceChannelIDFn = func(guildID string) string { return "voice-1" }
+	synth.streamResponseFn = func(ctx context.Context, req tts.SynthesizeRequest) (*tts.SynthesizeStreamResponse, error) {
+		firstChunk := append(buildTestOggPage(1, 0, 0, []byte{8}, []byte("OpusHead")), buildTestOggPage(1, 1, 0, []byte{3}, []byte{0x01, 0x02, 0x03})...)
+		secondChunk := buildTestOggPage(1, 2, 0, []byte{2}, []byte{0x04, 0x05})
+		return &tts.SynthesizeStreamResponse{
+			Body:        newScriptedStreamBody(streamChunk{data: firstChunk}, streamChunk{data: secondChunk}),
+			ContentType: "audio/ogg",
+		}, nil
+	}
+
+	oldFrameWait := ttsPlaybackFrameWait
+	ttsPlaybackFrameWait = func(ctx context.Context, delay time.Duration) error {
+		time.Sleep(45 * time.Millisecond)
+		return nil
+	}
+	t.Cleanup(func() {
+		ttsPlaybackFrameWait = oldFrameWait
+	})
+
+	job := &ttsIngressJob{GuildID: "guild-1", MessageID: "job-stream-parse-metric", AuthorID: "author-1", TargetVoiceChannelID: "voice-1", VoiceKey: tts.VoiceKeyGTTSKo, ConfigGeneration: currentConfig.ConfigGeneration, NormalizedText: "안녕하세요"}
+	synthReq := ttsPlaybackSynthesizeRequest(job)
+	synthReq.AcceptOgg = true
+	streamed, err := b.streamTTSPlayback(context.Background(), &ttsSessionPlaybackControl{}, conn, synth, job, synthReq, time.Now())
+	if err != nil {
+		t.Fatalf("streamTTSPlayback returned error: %v", err)
+	}
+	if !streamed {
+		t.Fatal("expected streaming playback to complete without fallback")
+	}
+	if job.PacketParseMS >= 25 {
+		t.Fatalf("expected packet parse time to exclude playback waits, got %dms", job.PacketParseMS)
+	}
 }
 
 func TestTTSPlaybackStreamingSkipsPreSpeakForPacketTriggeredTransport(t *testing.T) {
