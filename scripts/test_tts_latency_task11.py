@@ -16,6 +16,25 @@ def write_json(path: Path, payload: dict[str, object]) -> None:
 
 
 class Task11LatencyVerificationTests(unittest.TestCase):
+    def test_verify_generated_artifact_accepts_requested_non_default_sample_count(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            artifact = Path(tmpdir) / "task-11-warm.json"
+            write_json(
+                artifact,
+                {
+                    "mode": "warm",
+                    "n": 5,
+                    "fifo_preserved": True,
+                    "stages": {"time_to_first_send_ms": {"p50": 10, "p95": 20}},
+                },
+            )
+
+            payload = task11.verify_generated_artifact("warm", artifact, 5)
+
+        self.assertEqual(5, payload["n"])
+
     def test_main_bootstraps_current_track_and_gate_artifacts_from_empty_evidence_directory(
         self,
     ) -> None:

@@ -127,14 +127,17 @@ def require_int(value: object, message: str) -> int:
     return cast(int, value)
 
 
-def verify_generated_artifact(mode: str, path: Path) -> JSONDict:
+def verify_generated_artifact(mode: str, path: Path, expected_samples: int) -> JSONDict:
     require(path.exists(), f"missing generated Task 11 artifact: {path}")
     payload = load_json(path)
     require(payload.get("mode") == mode, f"{path} mode mismatch: expected {mode!r}")
     sample_count = require_int(
         payload.get("n", 0), f"{path} is missing integer sample count"
     )
-    require(sample_count >= 30, f"{path} must record at least 30 samples")
+    require(
+        sample_count == expected_samples,
+        f"{path} must record exactly {expected_samples} samples",
+    )
     require(payload.get("fifo_preserved") is True, f"{path} must preserve FIFO")
     return payload
 
@@ -273,7 +276,7 @@ def generate_artifacts(samples: int) -> dict[str, JSONDict]:
     generated: dict[str, JSONDict] = {}
     for mode, output_path in HARNESS_OUTPUTS.items():
         run_harness(mode, samples, output_path)
-        generated[mode] = verify_generated_artifact(mode, output_path)
+        generated[mode] = verify_generated_artifact(mode, output_path, samples)
     return generated
 
 
