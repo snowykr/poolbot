@@ -83,6 +83,10 @@ func (b *Bot) runTTSPlaybackJob(ctx context.Context, control *ttsSessionPlayback
 		logTTSEvent(ttsLogLevelWarn, ttsLogEventPlayback, ttsLogOutcomeDrop, ttsPlaybackFailureReason(err), ttsPlaybackLogFields(job, map[string]string{"error": err.Error()}))
 		return err
 	}
+	if !ttsTextHasLetterOrNumber(job.NormalizedText) {
+		logTTSEvent(ttsLogLevelInfo, ttsLogEventPlayback, ttsLogOutcomeDrop, string(ttsIngressDropReasonNormalizedEmpty), ttsPlaybackLogFields(job, nil))
+		return nil
+	}
 
 	synthClient := b.ttsSynthClient()
 	if synthClient == nil {

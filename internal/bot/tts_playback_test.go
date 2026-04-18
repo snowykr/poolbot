@@ -1898,6 +1898,45 @@ func TestRunTTSPlaybackJobDropsWhenTargetVoiceChannelIsStageChannel(t *testing.T
 	}
 }
 
+func TestRunTTSPlaybackJobDropsPunctuationOnlyNormalizedTextWithoutDisconnect(t *testing.T) {
+	b, synth, adapter, conn, currentConfig := newPlaybackTestBot(t)
+
+	manager := b.getTTSSessionManager()
+	t.Cleanup(manager.Shutdown)
+
+	if err := manager.Enqueue(&ttsIngressJob{GuildID: "guild-1", MessageID: "job-punctuation-only", AuthorID: "author-1", TargetVoiceChannelID: "voice-1", VoiceKey: tts.VoiceKeyGTTSKo, ConfigGeneration: currentConfig.ConfigGeneration, NormalizedText: "."}); err != nil {
+		t.Fatalf("enqueue returned error: %v", err)
+	}
+
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		state, _, queueDepth, _, ok := manager.sessionSnapshot("guild-1")
+		if ok && state == ttsSessionStateIdle && queueDepth == 0 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	state, _, queueDepth, _, ok := manager.sessionSnapshot("guild-1")
+	if !ok || state != ttsSessionStateIdle || queueDepth != 0 {
+		t.Fatalf("expected punctuation-only job to drain without disconnect, got state=%s queue=%d exists=%t", state, queueDepth, ok)
+	}
+
+	waitReadyCalls, _, synthCalls, requests := synth.snapshot()
+	if waitReadyCalls != 0 || synthCalls != 0 || len(requests) != 0 {
+		t.Fatalf("expected no readiness or synth calls for punctuation-only text, got ready=%d synth=%d requests=%#v", waitReadyCalls, synthCalls, requests)
+	}
+	streamCalls, streamRequests := synth.streamSnapshot()
+	if streamCalls != 0 || len(streamRequests) != 0 {
+		t.Fatalf("expected no streaming synth calls for punctuation-only text, got %d %#v", streamCalls, streamRequests)
+	}
+	if adapter.joinCallCount() != 0 {
+		t.Fatalf("expected no voice join for punctuation-only text, got %d", adapter.joinCallCount())
+	}
+	if conn.disconnectCount() != 0 {
+		t.Fatalf("expected no disconnect for punctuation-only text, got %d", conn.disconnectCount())
+	}
+}
+
 func newPlaybackTestBot(t *testing.T) (*Bot, *stubTTSSynthClient, *stubVoiceAdapter, *playbackVoiceConnection, *models.TTSChannel) {
 	t.Helper()
 	conn := &playbackVoiceConnection{guildID: "guild-1", channelID: "voice-1"}
