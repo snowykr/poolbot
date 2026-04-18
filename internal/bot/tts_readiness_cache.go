@@ -125,7 +125,10 @@ func ttsReadinessCacheKey(baseURL, voiceKey string) string {
 }
 
 func (c *ttsReadinessCache) wait(ctx context.Context, key string, loader func(context.Context) error) error {
-	if c == nil || strings.TrimSpace(key) == "" || loader == nil {
+	if loader == nil {
+		return nil
+	}
+	if c == nil || strings.TrimSpace(key) == "" {
 		return loader(ctx)
 	}
 	now := c.currentTime()

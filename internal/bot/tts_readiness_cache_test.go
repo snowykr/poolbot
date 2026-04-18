@@ -219,3 +219,10 @@ func TestTTSReadinessCachePurgesExpiredEntries(t *testing.T) {
 		t.Fatalf("expected expiry to trigger a fresh readiness probe, got %d calls", loaderCalls)
 	}
 }
+
+func TestTTSReadinessCacheWaitAllowsNilLoader(t *testing.T) {
+	cache := newTTSReadinessCache()
+	if err := cache.wait(context.Background(), "", nil); err != nil {
+		t.Fatalf("expected nil loader with blank key to be ignored, got %v", err)
+	}
+}
