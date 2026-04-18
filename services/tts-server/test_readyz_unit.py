@@ -2,6 +2,10 @@ from __future__ import annotations
 
 import unittest
 from importlib import import_module
+from pathlib import Path
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 readiness_module = import_module("readiness")
 
@@ -34,6 +38,17 @@ class ReadyzSemanticsTest(unittest.TestCase):
             },
             payload["gtts"],
         )
+        self.assertEqual(
+            {
+                "status": "ready",
+                "voice_modes": {
+                    "edge-female": "progressive_ogg",
+                    "edge-male": "progressive_ogg",
+                    "gtts-ko": "chunked_complete_ogg",
+                },
+            },
+            payload["streaming"],
+        )
         self.assertEqual({"status": "ready"}, payload["ffmpeg"])
 
     def test_build_readiness_payload_reports_degraded_when_ffmpeg_is_missing(
@@ -53,6 +68,17 @@ class ReadyzSemanticsTest(unittest.TestCase):
         self.assertEqual(
             {"status": "error", "requires_network": True, "voices": ["gtts-ko"]},
             payload["gtts"],
+        )
+        self.assertEqual(
+            {
+                "status": "error",
+                "voice_modes": {
+                    "edge-female": "progressive_ogg",
+                    "edge-male": "progressive_ogg",
+                    "gtts-ko": "chunked_complete_ogg",
+                },
+            },
+            payload["streaming"],
         )
         self.assertEqual({"status": "missing"}, payload["ffmpeg"])
         self.assertEqual(readiness_module.FFMPEG_REQUIRED_ERROR, payload["error"])

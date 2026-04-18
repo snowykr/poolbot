@@ -7,6 +7,13 @@ def build_readiness_payload(
     supported_voice_keys: tuple[str, ...], ffmpeg_available: bool
 ) -> dict[str, object]:
     local_status = "ready" if ffmpeg_available else "error"
+    streaming_voice_modes = {
+        voice: (
+            "chunked_complete_ogg" if voice == "gtts-ko" else "progressive_ogg"
+        )
+        for voice in supported_voice_keys
+        if voice == "gtts-ko" or voice.startswith("edge-")
+    }
     payload: dict[str, object] = {
         "status": "ready" if ffmpeg_available else "degraded",
         "supported_voice_keys": list(supported_voice_keys),
@@ -23,6 +30,10 @@ def build_readiness_payload(
             "voices": [
                 voice for voice in supported_voice_keys if voice.startswith("gtts-")
             ],
+        },
+        "streaming": {
+            "status": local_status,
+            "voice_modes": streaming_voice_modes,
         },
         "ffmpeg": {"status": "ready" if ffmpeg_available else "missing"},
     }
