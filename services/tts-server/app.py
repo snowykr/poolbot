@@ -493,9 +493,14 @@ async def iter_streaming_audio(audio: bytes, chunk_size: int = 4096):
 
 
 async def iter_prefetched_stream(first_chunk: bytes, remaining_chunks):
-    yield first_chunk
-    async for chunk in remaining_chunks:
-        yield chunk
+    try:
+        yield first_chunk
+        async for chunk in remaining_chunks:
+            yield chunk
+    finally:
+        close_stream = getattr(remaining_chunks, "aclose", None)
+        if close_stream is not None:
+            await close_stream()
 
 
 app = FastAPI()
