@@ -52,6 +52,7 @@ jobs:
             .sisyphus/evidence/task-11-cold.json
             .sisyphus/evidence/task-11-backlog.json
             .sisyphus/evidence/task-11-verification.json
+            .sisyphus/evidence/task-5-edge-streaming.json
             .sisyphus/evidence/task-7-join-gate.json
             .sisyphus/evidence/task-8-opus-gate.json
             .sisyphus/evidence/task-9-stream-gate.json
@@ -129,6 +130,9 @@ jobs:
 
       - name: Sidecar unit tests
         run: docker compose exec -T poolbot_tts python -m unittest discover -s /app -p 'test_app.py'
+
+      - name: Streaming helper unit tests
+        run: docker compose exec -T poolbot_tts python -m unittest discover -s /app -p 'test_streaming_unit.py'
 
       - name: Verify libopus is present in runtime image
         run: docker compose run --rm poolbot ffmpeg -hide_banner -encoders | grep libopus

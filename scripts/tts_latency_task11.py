@@ -35,6 +35,13 @@ HARNESS_OUTPUTS = {
     "cold": EVIDENCE_DIR / "task-11-cold.json",
     "backlog": EVIDENCE_DIR / "task-11-backlog.json",
 }
+EDGE_STREAMING_OUTPUT = EVIDENCE_DIR / "task-5-edge-streaming.json"
+EDGE_STREAMING_REQUIRED_TRUE_FIELDS = (
+    "edge_first_packet_before_completion",
+    "pre_first_packet_fallback_once",
+    "midstream_failure_is_terminal",
+    "stream_body_closed_on_cancel",
+)
 EXPECTED_GATE_OUTCOMES: dict[int, GateExpectation] = {
     7: {
         "path": EVIDENCE_DIR / "task-7-join-gate.json",
@@ -106,6 +113,21 @@ def run_harness(mode: str, samples: int, output_path: Path) -> None:
     )
 
 
+def run_edge_streaming_evidence(output_path: Path) -> None:
+    run_command(
+        [
+            "go",
+            "test",
+            "./internal/bot",
+            "-run",
+            "TestTTSEdgeStreamingEvidenceJSON",
+            "-count=1",
+            "-args",
+            f"-output={output_path.relative_to(REPO_ROOT)}",
+        ]
+    )
+
+
 def load_json(path: Path) -> JSONDict:
     return cast(JSONDict, json.loads(path.read_text(encoding="utf-8")))
 
@@ -139,6 +161,18 @@ def verify_generated_artifact(mode: str, path: Path, expected_samples: int) -> J
         f"{path} must record exactly {expected_samples} samples",
     )
     require(payload.get("fifo_preserved") is True, f"{path} must preserve FIFO")
+    return payload
+
+
+def verify_edge_streaming_artifact(path: Path) -> JSONDict:
+    require(path.exists(), f"missing generated Task 5 artifact: {path}")
+    payload = load_json(path)
+    require(
+        payload.get("schema_version") == 1,
+        f"{path} schema_version mismatch: expected 1",
+    )
+    for field in EDGE_STREAMING_REQUIRED_TRUE_FIELDS:
+        require(payload.get(field) is True, f"{path} must record {field}=true")
     return payload
 
 
@@ -272,6 +306,11 @@ def ensure_gate_artifacts() -> None:
         write_json(path, builder(namespace))
 
 
+def generate_edge_streaming_artifact() -> JSONDict:
+    run_edge_streaming_evidence(EDGE_STREAMING_OUTPUT)
+    return verify_edge_streaming_artifact(EDGE_STREAMING_OUTPUT)
+
+
 def generate_artifacts(samples: int) -> dict[str, JSONDict]:
     generated: dict[str, JSONDict] = {}
     for mode, output_path in HARNESS_OUTPUTS.items():
@@ -280,7 +319,9 @@ def generate_artifacts(samples: int) -> dict[str, JSONDict]:
     return generated
 
 
-def build_summary(samples: int, generated: dict[str, JSONDict]) -> JSONDict:
+def build_summary(
+    samples: int, generated: dict[str, JSONDict], edge_streaming: JSONDict
+) -> JSONDict:
     track_alignment = reconcile_current_track_artifacts(generated)
     ensure_gate_artifacts()
     gate_artifacts = verify_gate_artifacts()
@@ -294,6 +335,10 @@ def build_summary(samples: int, generated: dict[str, JSONDict]) -> JSONDict:
                 mode: str(path.relative_to(REPO_ROOT))
                 for mode, path in HARNESS_OUTPUTS.items()
             },
+            "edge_streaming_artifact": {
+                "path": str(EDGE_STREAMING_OUTPUT.relative_to(REPO_ROOT)),
+                "payload": edge_streaming,
+            },
             "verified_gate_artifacts": gate_artifacts,
             "track_alignment": track_alignment,
             "verified": True,
@@ -306,9 +351,10 @@ def main() -> int:
     samples = cast(int, args.samples)
     generate_only = cast(bool, args.generate_only)
     generated = generate_artifacts(samples)
+    edge_streaming = generate_edge_streaming_artifact()
     if generate_only:
         return 0
-    summary = build_summary(samples, generated)
+    summary = build_summary(samples, generated, edge_streaming)
     write_json(HARNESS_OUTPUTS["warm"].parent / "task-11-verification.json", summary)
     return 0
 

@@ -39,15 +39,15 @@ race:
 
 # TTS latency evidence
 tts-latency-evidence:
-	@echo "Generating Task 11 TTS latency evidence..."
+	@echo "Generating TTS latency and edge streaming evidence..."
 	@$(PYTHON) scripts/tts_latency_task11.py --generate-only
-	@echo "Task 11 TTS latency evidence generated"
+	@echo "TTS latency and edge streaming evidence generated"
 
 tts-latency-verify:
-	@echo "Generating and verifying Task 11 TTS latency evidence..."
+	@echo "Generating and verifying TTS latency and edge streaming evidence..."
 	@$(PYTHON) -m unittest scripts.test_tts_latency_task11
 	@$(PYTHON) scripts/tts_latency_task11.py
-	@echo "Task 11 TTS latency verification complete"
+	@echo "TTS latency and edge streaming verification complete"
 
 # Lint
 lint:
@@ -87,6 +87,7 @@ docker-qa:
 	@echo "Running runtime QA (CI-equivalent checks)..."
 	@$(DOCKER_COMPOSE) exec -T poolbot_tts python /app/test_readyz_unit.py
 	@$(DOCKER_COMPOSE) exec -T poolbot_tts python -m unittest discover -s /app -p 'test_app.py'
+	@$(DOCKER_COMPOSE) exec -T poolbot_tts python -m unittest discover -s /app -p 'test_streaming_unit.py'
 	@echo "Verifying libopus..."
 	@$(DOCKER_COMPOSE) run --rm poolbot ffmpeg -hide_banner -encoders | grep libopus
 	@echo "Runtime QA complete"
@@ -126,8 +127,8 @@ help:
 	@echo "  make clean        - Clean build artifacts and database"
 	@echo "  make test         - Run tests"
 	@echo "  make race         - Run tests with race detector"
-	@echo "  make tts-latency-evidence - Generate Task 11 warm/cold/backlog evidence"
-	@echo "  make tts-latency-verify - Generate and verify Task 11 latency evidence/gates"
+	@echo "  make tts-latency-evidence - Generate Task 5/11 TTS evidence artifacts"
+	@echo "  make tts-latency-verify - Generate and verify Task 5/11 TTS evidence/gates"
 	@echo "  make lint         - Run golangci-lint"
 	@echo "  make docker-build - Build Docker image"
 	@echo "  make docker-up    - Start Docker containers"
