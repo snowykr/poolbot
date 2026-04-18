@@ -484,7 +484,7 @@ func (b *Bot) streamTTSPlayback(ctx context.Context, control *ttsSessionPlayback
 	}
 
 	if sentPackets == 0 {
-		return true, errTTSPlaybackNoPackets
+		return false, errTTSPlaybackStreamNeedsFallback
 	}
 	if err := ttsPlaybackFrameWait(ctx, ttsPlaybackFrameDuration); err != nil {
 		return true, err
@@ -547,7 +547,12 @@ func (b *Bot) sendStreamingTTSOpusPackets(ctx context.Context, control *ttsSessi
 }
 
 func canStreamTTSVoice(voiceKey string) bool {
-	return tts.NormalizeVoiceKey(voiceKey) == tts.VoiceKeyGTTSKo
+	switch tts.NormalizeVoiceKey(voiceKey) {
+	case tts.VoiceKeyGTTSKo, tts.VoiceKeyEdgeFemale, tts.VoiceKeyEdgeMale:
+		return true
+	default:
+		return false
+	}
 }
 
 func normalizeTTSAudioContentType(contentType string) string {
