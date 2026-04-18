@@ -293,6 +293,7 @@ func TestTTSSessionManagerResetsIdleTimeoutAfterLaterPlayback(t *testing.T) {
 	completed := make(chan string, 2)
 	b.runTTSPlaybackJobFn = func(ctx context.Context, control *ttsSessionPlaybackControl, job *ttsIngressJob) error {
 		control.SetConnected(conn)
+		control.SetPlaying()
 		completed <- job.MessageID
 		return nil
 	}
@@ -333,6 +334,64 @@ func TestTTSSessionManagerResetsIdleTimeoutAfterLaterPlayback(t *testing.T) {
 	awaitTTSSessionClear(t, manager, "guild-1")
 	if conn.disconnectCalls.Load() != 1 {
 		t.Fatalf("expected one disconnect after extended idle period, got %d", conn.disconnectCalls.Load())
+	}
+}
+
+func TestTTSSessionManagerDoesNotResetIdleTimeoutAfterLaterNoop(t *testing.T) {
+	b := newTestBot()
+	b.config = &config.Config{TTSPlaybackIdleTimeout: 80 * time.Millisecond, TTSQueueCapacityPerGuild: 2}
+	b.session = &discordgo.Session{State: discordgo.NewState()}
+	b.session.State.User = &discordgo.User{ID: "poolbot", Username: "PoolBot"}
+	selectedBotUserID := "poolbot"
+	b.getTTSChannelConfigFn = func(guildID string) (*models.TTSChannel, error) {
+		return &models.TTSChannel{GuildID: guildID, ExternalBotUserID: &selectedBotUserID, ConfigGeneration: 1, Enabled: true}, nil
+	}
+
+	conn := &fakeTTSVoiceConnection{guildID: "guild-1", channelID: "voice-1"}
+	completed := make(chan string, 2)
+	b.runTTSPlaybackJobFn = func(ctx context.Context, control *ttsSessionPlaybackControl, job *ttsIngressJob) error {
+		control.SetConnected(conn)
+		if job.MessageID == "job-1" {
+			control.SetPlaying()
+		}
+		completed <- job.MessageID
+		return nil
+	}
+
+	manager := b.getTTSSessionManager()
+
+	if err := manager.Enqueue(&ttsIngressJob{GuildID: "guild-1", MessageID: "job-1", AuthorID: "user-1", TargetVoiceChannelID: "voice-1", VoiceKey: "kr-default", ConfigGeneration: 1, NormalizedText: "첫번째"}); err != nil {
+		t.Fatalf("enqueue job-1 returned error: %v", err)
+	}
+	select {
+	case got := <-completed:
+		if got != "job-1" {
+			t.Fatalf("expected first completion job-1, got %s", got)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for first playback completion")
+	}
+
+	time.Sleep(40 * time.Millisecond)
+
+	if err := manager.Enqueue(&ttsIngressJob{GuildID: "guild-1", MessageID: "job-2", AuthorID: "user-1", TargetVoiceChannelID: "voice-1", VoiceKey: "kr-default", ConfigGeneration: 1, NormalizedText: "."}); err != nil {
+		t.Fatalf("enqueue job-2 returned error: %v", err)
+	}
+	select {
+	case got := <-completed:
+		if got != "job-2" {
+			t.Fatalf("expected second completion job-2, got %s", got)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for second playback completion")
+	}
+
+	awaitTTSSessionClear(t, manager, "guild-1")
+	if conn.disconnectCalls.Load() != 1 {
+		t.Fatalf("expected one disconnect after noop later job fails to extend idle timeout, got %d", conn.disconnectCalls.Load())
+	}
+	if _, _, _, _, ok := manager.sessionSnapshot("guild-1"); ok {
+		t.Fatal("expected guild session to be cleared after idle timeout")
 	}
 }
 

@@ -56,6 +56,7 @@ type guildTTSSession struct {
 	configGeneration     int64
 	voiceConn            voiceConnection
 	lastPlaybackAt       time.Time
+	playedAudioForJob    bool
 	clearing             bool
 }
 
@@ -359,6 +360,7 @@ func (m *ttsSessionManager) reserveJob(guildID string, session *guildTTSSession,
 	session.state = ttsSessionStateReserved
 	session.targetVoiceChannelID = strings.TrimSpace(job.TargetVoiceChannelID)
 	session.configGeneration = job.ConfigGeneration
+	session.playedAudioForJob = false
 
 	return nil
 }
@@ -376,7 +378,10 @@ func (m *ttsSessionManager) finishJob(guildID string, session *guildTTSSession, 
 	}
 
 	session.currentJob = nil
-	session.lastPlaybackAt = time.Now()
+	if session.playedAudioForJob {
+		session.lastPlaybackAt = time.Now()
+	}
+	session.playedAudioForJob = false
 	if session.voiceConn != nil {
 		session.state = ttsSessionStateConnected
 		return
@@ -553,6 +558,7 @@ func (c *ttsSessionPlaybackControl) SetConnected(conn voiceConnection) {
 }
 
 func (c *ttsSessionPlaybackControl) SetPlaying() {
+	c.markPlayedAudio()
 	c.setState(ttsSessionStatePlaying)
 }
 
@@ -596,6 +602,21 @@ func (c *ttsSessionPlaybackControl) ClearVoiceConnection() {
 	if session.currentJob == nil {
 		session.state = ttsSessionStateIdle
 	}
+}
+
+func (c *ttsSessionPlaybackControl) markPlayedAudio() {
+	if c == nil || c.manager == nil {
+		return
+	}
+
+	c.manager.mux.Lock()
+	defer c.manager.mux.Unlock()
+
+	session := c.manager.sessions[strings.TrimSpace(c.guildID)]
+	if session == nil || !session.matchesJob(c.job) {
+		return
+	}
+	session.playedAudioForJob = true
 }
 
 func (c *ttsSessionPlaybackControl) setState(state ttsSessionState) {
