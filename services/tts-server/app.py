@@ -57,7 +57,7 @@ logging.basicConfig(
 )
 logger = logging.getLogger("tts-server")
 
-FFMPEG_REQUIRED_ERROR = "ffmpeg is required for audio transcoding"
+FFMPEG_REQUIRED_ERROR = readiness_module.FFMPEG_REQUIRED_ERROR
 
 
 def resolve_float_env(

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import importlib
 import json
 import os
 import subprocess
@@ -13,6 +14,7 @@ from unittest.mock import patch
 
 
 app_module = import_module("app")
+readiness_module = import_module("readiness")
 
 TestClient = import_module("fastapi.testclient").TestClient
 
@@ -599,6 +601,18 @@ class AppUnitTest(unittest.TestCase):
 
         self.assertEqual(400, response.status_code)
         self.assertEqual({"error": "speed must be a number"}, response.json())
+
+    def test_zz_app_ffmpeg_required_error_tracks_readiness_constant(self) -> None:
+        original = readiness_module.FFMPEG_REQUIRED_ERROR
+        sentinel = "sentinel ffmpeg error"
+
+        try:
+            readiness_module.FFMPEG_REQUIRED_ERROR = sentinel
+            reloaded_app_module = importlib.reload(app_module)
+            self.assertEqual(sentinel, reloaded_app_module.FFMPEG_REQUIRED_ERROR)
+        finally:
+            readiness_module.FFMPEG_REQUIRED_ERROR = original
+            importlib.reload(app_module)
 
 
 def assert_wav_contract(voice_key: str) -> None:
