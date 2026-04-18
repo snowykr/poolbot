@@ -4,6 +4,7 @@ import (
 	"database/sql"
 	"embed"
 	"fmt"
+	"strings"
 
 	// Register the pgx driver for database/sql connections.
 	_ "github.com/jackc/pgx/v5/stdlib"
@@ -132,6 +133,20 @@ func (d *Database) ensureCompatibleLocalMigrationHistory() error {
 		return fmt.Errorf("detected unsupported local schema_migrations history for the current migration chain; %s", incompatibleLocalMigrationHistoryResetGuidance)
 	}
 
+	hasMigration16, err := d.isMigrationApplied(16)
+	if err != nil {
+		return err
+	}
+	if hasMigration16 {
+		hasCurrentMigration16Schema, err := d.checkConstraintDefinitionContains("tts_role_grants", "tts_role_grants_state_check", "applied_unconfirmed")
+		if err != nil {
+			return err
+		}
+		if !hasCurrentMigration16Schema {
+			return fmt.Errorf("detected unsupported local schema_migrations history for the current migration chain; %s", incompatibleLocalMigrationHistoryResetGuidance)
+		}
+	}
+
 	hasMigration15, err := d.isMigrationApplied(15)
 	if err != nil {
 		return err
@@ -166,6 +181,23 @@ func (d *Database) ensureCompatibleLocalMigrationHistory() error {
 	}
 
 	return nil
+}
+
+func (d *Database) checkConstraintDefinitionContains(tableName, constraintName, want string) (bool, error) {
+	var definition string
+	err := d.db.QueryRow(`
+		SELECT pg_get_constraintdef(oid)
+		FROM pg_constraint
+		WHERE conrelid = to_regclass($1)
+		  AND conname = $2
+	`, fmt.Sprintf("public.%s", tableName), constraintName).Scan(&definition)
+	if err == sql.ErrNoRows {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return strings.Contains(definition, want), nil
 }
 
 func (d *Database) createMigrationsTable() error {
