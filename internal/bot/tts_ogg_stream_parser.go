@@ -6,6 +6,7 @@ const ttsOggStreamParserMaxBufferedBytes = 128 * 1024
 
 type oggOpusStreamParser struct {
 	buffer         []byte
+	bufferStart    int
 	partial        []byte
 	maxBufferedLen int
 }
@@ -34,19 +35,20 @@ func (p *oggOpusStreamParser) Finish() error {
 
 func (p *oggOpusStreamParser) parseAvailable(final bool) ([][]byte, error) {
 	var packets [][]byte
-	for len(p.buffer) > 0 {
-		if len(p.buffer) < 27 {
+	for p.bufferedLen() > 0 {
+		buffer := p.buffer[p.bufferStart:]
+		if len(buffer) < 27 {
 			if final {
 				return nil, fmt.Errorf("truncated ogg page header")
 			}
 			break
 		}
-		if p.buffer[0] != 'O' || p.buffer[1] != 'g' || p.buffer[2] != 'g' || p.buffer[3] != 'S' {
+		if buffer[0] != 'O' || buffer[1] != 'g' || buffer[2] != 'g' || buffer[3] != 'S' {
 			return nil, fmt.Errorf("invalid ogg capture pattern")
 		}
-		segmentCount := int(p.buffer[26])
+		segmentCount := int(buffer[26])
 		headerEnd := 27 + segmentCount
-		if len(p.buffer) < headerEnd {
+		if len(buffer) < headerEnd {
 			if final {
 				return nil, fmt.Errorf("truncated ogg lacing table")
 			}
@@ -55,13 +57,13 @@ func (p *oggOpusStreamParser) parseAvailable(final bool) ([][]byte, error) {
 			}
 			break
 		}
-		segments := p.buffer[27:headerEnd]
+		segments := buffer[27:headerEnd]
 		pageDataLen := 0
 		for _, segmentLen := range segments {
 			pageDataLen += int(segmentLen)
 		}
 		pageEnd := headerEnd + pageDataLen
-		if len(p.buffer) < pageEnd {
+		if len(buffer) < pageEnd {
 			if final {
 				return nil, fmt.Errorf("truncated ogg packet data")
 			}
@@ -74,18 +76,19 @@ func (p *oggOpusStreamParser) parseAvailable(final bool) ([][]byte, error) {
 		cursor := headerEnd
 		for _, segmentLen := range segments {
 			nextCursor := cursor + int(segmentLen)
-			p.partial = append(p.partial, p.buffer[cursor:nextCursor]...)
+			p.partial = append(p.partial, buffer[cursor:nextCursor]...)
 			cursor = nextCursor
 			if segmentLen < 255 {
 				packets = append(packets, append([]byte(nil), p.partial...))
 				p.partial = p.partial[:0]
 			}
 		}
-		p.buffer = append(p.buffer[:0], p.buffer[pageEnd:]...)
+		p.bufferStart += pageEnd
 	}
 
+	remainingBuffered := p.bufferedLen()
 	if final {
-		if len(p.buffer) > 0 {
+		if remainingBuffered > 0 {
 			return nil, fmt.Errorf("trailing incomplete ogg page")
 		}
 		if len(p.partial) > 0 {
@@ -96,6 +99,7 @@ func (p *oggOpusStreamParser) parseAvailable(final bool) ([][]byte, error) {
 			return nil, err
 		}
 	}
+	p.compactBuffer()
 	return packets, nil
 }
 
@@ -103,8 +107,31 @@ func (p *oggOpusStreamParser) ensureBounded() error {
 	if p == nil || p.maxBufferedLen <= 0 {
 		return nil
 	}
-	if len(p.buffer)+len(p.partial) > p.maxBufferedLen {
+	if p.bufferedLen()+len(p.partial) > p.maxBufferedLen {
 		return fmt.Errorf("ogg stream buffer exceeded %d bytes", p.maxBufferedLen)
 	}
 	return nil
+}
+
+func (p *oggOpusStreamParser) bufferedLen() int {
+	if p == nil {
+		return 0
+	}
+	if p.bufferStart >= len(p.buffer) {
+		return 0
+	}
+	return len(p.buffer) - p.bufferStart
+}
+
+func (p *oggOpusStreamParser) compactBuffer() {
+	if p == nil || p.bufferStart == 0 {
+		return
+	}
+	if p.bufferStart >= len(p.buffer) {
+		p.buffer = p.buffer[:0]
+		p.bufferStart = 0
+		return
+	}
+	p.buffer = append(p.buffer[:0], p.buffer[p.bufferStart:]...)
+	p.bufferStart = 0
 }

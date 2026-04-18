@@ -881,6 +881,30 @@ func TestReadOggOpusPacketsAllowsLargeCompleteBufferedArtifact(t *testing.T) {
 	}
 }
 
+func TestReadOggOpusPacketsParsesManySinglePacketPagesFromSingleFeed(t *testing.T) {
+	const pageCount = 512
+	pages := make([][]byte, 0, pageCount)
+	expectedPackets := make([][]byte, 0, pageCount)
+	for i := 0; i < pageCount; i++ {
+		packet := []byte{byte(i), byte(i >> 8), byte(i >> 16), 0x42}
+		expectedPackets = append(expectedPackets, append([]byte(nil), packet...))
+		pages = append(pages, buildTestOggPage(1, uint32(i), 0, []byte{byte(len(packet))}, packet))
+	}
+
+	packets, err := readOggOpusPackets(bytes.Join(pages, nil))
+	if err != nil {
+		t.Fatalf("readOggOpusPackets returned error: %v", err)
+	}
+	if len(packets) != len(expectedPackets) {
+		t.Fatalf("expected %d packets, got %d", len(expectedPackets), len(packets))
+	}
+	for idx := range expectedPackets {
+		if !bytes.Equal(packets[idx], expectedPackets[idx]) {
+			t.Fatalf("packet %d = %x, want %x", idx, packets[idx], expectedPackets[idx])
+		}
+	}
+}
+
 func TestOggOpusStreamParserBoundsUnfinishedContinuedPacketAcrossFeeds(t *testing.T) {
 	parser := newOggOpusStreamParser()
 	parser.maxBufferedLen = 300
@@ -2620,4 +2644,26 @@ func buildLargeTestOggPacket(packet []byte) []byte {
 		sequence++
 	}
 	return bytes.Join(pages, nil)
+}
+
+func BenchmarkReadOggOpusPacketsManySinglePacketPages(b *testing.B) {
+	const pageCount = 1024
+	pages := make([][]byte, 0, pageCount)
+	for i := 0; i < pageCount; i++ {
+		packet := []byte{byte(i), byte(i >> 8), byte(i >> 16), byte(i >> 24), 0x42, 0x24, 0x11, 0x7F}
+		pages = append(pages, buildTestOggPage(1, uint32(i), 0, []byte{byte(len(packet))}, packet))
+	}
+	ogg := bytes.Join(pages, nil)
+
+	b.ReportAllocs()
+	b.SetBytes(int64(len(ogg)))
+	for i := 0; i < b.N; i++ {
+		packets, err := readOggOpusPackets(ogg)
+		if err != nil {
+			b.Fatalf("readOggOpusPackets returned error: %v", err)
+		}
+		if len(packets) != pageCount {
+			b.Fatalf("expected %d packets, got %d", pageCount, len(packets))
+		}
+	}
 }
