@@ -26,6 +26,7 @@ FastAPI = import_module("fastapi").FastAPI
 JSONResponse = import_module("fastapi.responses").JSONResponse
 Response = import_module("fastapi.responses").Response
 StreamingResponse = import_module("fastapi.responses").StreamingResponse
+streaming_module = import_module("streaming")
 
 if TYPE_CHECKING:
     from fastapi import Request as FastAPIRequest
@@ -100,7 +101,7 @@ EDGE_VOICE_KEYS: Final[dict[str, str]] = {
 }
 GTTS_VOICE_KEY = "gtts-ko"
 SUPPORTED_VOICE_KEYS = tuple((*EDGE_VOICE_KEYS.keys(), GTTS_VOICE_KEY))
-STREAMING_VOICE_KEYS = (GTTS_VOICE_KEY,)
+STREAMING_VOICE_KEYS = (GTTS_VOICE_KEY, *EDGE_VOICE_KEYS.keys())
 GTTS_LANGUAGE = "ko"
 GTTS_TLD = os.getenv("TTS_SERVER_GTTS_TLD", "co.kr")
 GTTS_TIMEOUT = (
@@ -120,6 +121,7 @@ TIMING_HEADER_SYNTH_MS = "X-PoolBot-Synth-Ms"
 TIMING_HEADER_SIDECAR_TRANSCODE_MS = "X-PoolBot-Sidecar-Transcode-Ms"
 MEDIA_TYPE_WAV = "audio/wav"
 MEDIA_TYPE_OGG = "audio/ogg"
+stream_edge_ogg = streaming_module.stream_edge_ogg
 
 
 class SynthesizerError(Exception):
@@ -490,6 +492,12 @@ async def iter_streaming_audio(audio: bytes, chunk_size: int = 4096):
         await asyncio.sleep(0)
 
 
+async def iter_prefetched_stream(first_chunk: bytes, remaining_chunks):
+    yield first_chunk
+    async for chunk in remaining_chunks:
+        yield chunk
+
+
 app = FastAPI()
 
 
@@ -676,14 +684,144 @@ async def synthesize_stream(request: FastAPIRequest):
             headers=timing_headers(synth_ms=synth_ms, sidecar_transcode_ms=0),
         )
 
-    try:
-        result = await asyncio.to_thread(
-            synthesize_audio,
-            text_value,
-            voice_key,
-            speed_value,
-            MEDIA_TYPE_OGG,
+    if voice_key == GTTS_VOICE_KEY:
+        try:
+            result = await asyncio.to_thread(
+                synthesize_audio,
+                text_value,
+                voice_key,
+                speed_value,
+                MEDIA_TYPE_OGG,
+            )
+        except UnsupportedVoiceKeyError:
+            return JSONResponse(
+                status_code=400,
+                content={
+                    "error": ("voice_key must be one of " + ", ".join(SUPPORTED_VOICE_KEYS))
+                },
+            )
+        except LocalConfigurationError as exc:
+            synth_ms = elapsed_ms(request_started_at)
+            log_tts_event(
+                logging.ERROR,
+                SIDECAREVENT,
+                "failure",
+                "synth_failure",
+                {
+                    **build_tts_log_fields(
+                        voice_key=voice_key,
+                        guild_id=guild_id,
+                        message_id=message_id,
+                        job_id=job_id,
+                        synth_ms=synth_ms,
+                    ),
+                    "error": str(exc),
+                },
+            )
+            logger.exception("local synth runtime misconfiguration")
+            return JSONResponse(
+                status_code=500,
+                content={"error": str(exc)},
+                headers=timing_headers(synth_ms=synth_ms, sidecar_transcode_ms=0),
+            )
+        except ProviderFailureError as exc:
+            synth_ms = elapsed_ms(request_started_at)
+            sidecar_transcode_ms = exc.transcode_ms
+            log_tts_event(
+                logging.WARNING,
+                SIDECAREVENT,
+                "failure",
+                "synth_failure",
+                {
+                    **build_tts_log_fields(
+                        voice_key=voice_key,
+                        guild_id=guild_id,
+                        message_id=message_id,
+                        job_id=job_id,
+                        synth_ms=synth_ms,
+                        sidecar_transcode_ms=sidecar_transcode_ms,
+                    ),
+                    "error": str(exc),
+                },
+            )
+            logger.warning("speech provider temporarily unavailable", exc_info=True)
+            return JSONResponse(
+                status_code=503,
+                content={"error": "speech provider temporarily unavailable"},
+                headers=timing_headers(
+                    synth_ms=synth_ms,
+                    sidecar_transcode_ms=sidecar_transcode_ms,
+                ),
+            )
+        except Exception as exc:
+            synth_ms = elapsed_ms(request_started_at)
+            log_tts_event(
+                logging.ERROR,
+                SIDECAREVENT,
+                "failure",
+                "synth_failure",
+                {
+                    **build_tts_log_fields(
+                        voice_key=voice_key,
+                        guild_id=guild_id,
+                        message_id=message_id,
+                        job_id=job_id,
+                        synth_ms=synth_ms,
+                    ),
+                    "error": str(exc),
+                },
+            )
+            logger.exception("failed to synthesize streaming audio")
+            return JSONResponse(
+                status_code=500,
+                content={"error": "failed to synthesize audio"},
+                headers=timing_headers(synth_ms=synth_ms, sidecar_transcode_ms=0),
+            )
+
+        synth_ms = elapsed_ms(request_started_at)
+        log_tts_event(
+            logging.INFO,
+            SIDECAREVENT,
+            "success",
+            "synth_success",
+            build_tts_log_fields(
+                voice_key=voice_key,
+                guild_id=guild_id,
+                message_id=message_id,
+                job_id=job_id,
+                synth_ms=synth_ms,
+                sidecar_transcode_ms=result.sidecar_transcode_ms,
+                provider_name=result.provider_name,
+            ),
         )
+        return StreamingResponse(
+            iter_streaming_audio(result.audio),
+            media_type=result.content_type,
+            headers={
+                **timing_headers(
+                    synth_ms=synth_ms,
+                    sidecar_transcode_ms=result.sidecar_transcode_ms,
+                ),
+                "X-Accel-Buffering": "no",
+            },
+        )
+
+    edge_voice = EDGE_VOICE_KEYS.get(voice_key)
+    if edge_voice is None:
+        return JSONResponse(
+            status_code=400,
+            content={
+                "error": ("voice_key must be one of " + ", ".join(SUPPORTED_VOICE_KEYS))
+            },
+        )
+
+    progressive_stream = stream_edge_ogg(
+        text=text_value,
+        edge_voice=edge_voice,
+        speed=speed_value,
+    )
+    try:
+        first_chunk = await anext(progressive_stream)
     except UnsupportedVoiceKeyError:
         return JSONResponse(
             status_code=400,
@@ -744,6 +882,35 @@ async def synthesize_stream(request: FastAPIRequest):
                 sidecar_transcode_ms=sidecar_transcode_ms,
             ),
         )
+    except StopAsyncIteration:
+        synth_ms = elapsed_ms(request_started_at)
+        exc = ProviderFailureError("edge synthesis produced empty audio")
+        log_tts_event(
+            logging.WARNING,
+            SIDECAREVENT,
+            "failure",
+            "synth_failure",
+            {
+                **build_tts_log_fields(
+                    voice_key=voice_key,
+                    guild_id=guild_id,
+                    message_id=message_id,
+                    job_id=job_id,
+                    synth_ms=synth_ms,
+                    sidecar_transcode_ms=exc.transcode_ms,
+                ),
+                "error": str(exc),
+            },
+        )
+        logger.warning("speech provider temporarily unavailable", exc_info=True)
+        return JSONResponse(
+            status_code=503,
+            content={"error": "speech provider temporarily unavailable"},
+            headers=timing_headers(
+                synth_ms=synth_ms,
+                sidecar_transcode_ms=exc.transcode_ms,
+            ),
+        )
     except Exception as exc:
         synth_ms = elapsed_ms(request_started_at)
         log_tts_event(
@@ -781,18 +948,15 @@ async def synthesize_stream(request: FastAPIRequest):
             message_id=message_id,
             job_id=job_id,
             synth_ms=synth_ms,
-            sidecar_transcode_ms=result.sidecar_transcode_ms,
-            provider_name=result.provider_name,
+            sidecar_transcode_ms=0,
+            provider_name="edge",
         ),
     )
     return StreamingResponse(
-        iter_streaming_audio(result.audio),
-        media_type=result.content_type,
+        iter_prefetched_stream(first_chunk, progressive_stream),
+        media_type=MEDIA_TYPE_OGG,
         headers={
-            **timing_headers(
-                synth_ms=synth_ms,
-                sidecar_transcode_ms=result.sidecar_transcode_ms,
-            ),
+            **timing_headers(synth_ms=synth_ms, sidecar_transcode_ms=0),
             "X-Accel-Buffering": "no",
         },
     )

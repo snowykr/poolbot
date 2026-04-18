@@ -443,7 +443,7 @@ class AppUnitTest(unittest.TestCase):
             TEST_TEXT, "gtts-ko", 1.0, app_module.MEDIA_TYPE_OGG
         )
 
-    def test_synthesize_stream_returns_chunked_ogg_for_allowlisted_voice(self) -> None:
+    def test_synthesize_stream_returns_chunked_ogg_for_gtts_voice(self) -> None:
         with patch.object(
             app_module,
             "synthesize_audio",
@@ -470,12 +470,93 @@ class AppUnitTest(unittest.TestCase):
             TEST_TEXT, "gtts-ko", 1.0, app_module.MEDIA_TYPE_OGG
         )
 
-    def test_synthesize_stream_rejects_non_streamable_voice(self) -> None:
-        with patch.object(app_module, "synthesize_audio") as synthesize_mock:
+    def test_synthesize_stream_returns_progressive_ogg_for_edge_voices(self) -> None:
+        async def fake_stream_edge_ogg(
+            *, text: str, edge_voice: str, speed: float
+        ):
+            self.assertEqual(TEST_TEXT, text)
+            self.assertEqual(1.0, speed)
+            yield b"OggS"
+            yield edge_voice.encode("utf-8")
+
+        with patch.object(
+            app_module, "stream_edge_ogg", side_effect=fake_stream_edge_ogg
+        ) as stream_mock:
+            with patch.object(app_module, "synthesize_audio") as synthesize_mock:
+                for voice_key in ("edge-female", "edge-male"):
+                    with self.subTest(voice_key=voice_key):
+                        with self.client.stream(
+                            "POST",
+                            "/synthesize-stream",
+                            json={
+                                "text": TEST_TEXT,
+                                "voice_key": voice_key,
+                                "speed": 1.0,
+                            },
+                        ) as response:
+                            body = b"".join(response.iter_bytes())
+
+                    self.assertEqual(200, response.status_code)
+                    self.assertIn("audio/ogg", response.headers["content-type"])
+                    self.assertEqual("no", response.headers["x-accel-buffering"])
+                    self.assertEqual("0", response.headers["x-poolbot-sidecar-transcode-ms"])
+                    self.assertTrue(body.startswith(b"OggS"))
+                    self.assertIn(
+                        app_module.EDGE_VOICE_KEYS[voice_key].encode("utf-8"), body
+                    )
+
+        self.assertEqual(2, stream_mock.call_count)
+        synthesize_mock.assert_not_called()
+
+    def test_synthesize_stream_returns_500_on_edge_local_configuration_error(
+        self,
+    ) -> None:
+        async def broken_stream_edge_ogg(**_kwargs: object):
+            raise app_module.LocalConfigurationError("ffmpeg is required for audio transcoding")
+            yield b""
+
+        with patch.object(app_module, "stream_edge_ogg", side_effect=broken_stream_edge_ogg):
             response = self.client.post(
                 "/synthesize-stream",
                 json={"text": TEST_TEXT, "voice_key": "edge-female", "speed": 1.0},
             )
+
+        self.assertEqual(500, response.status_code)
+        self.assertEqual(
+            {"error": "ffmpeg is required for audio transcoding"},
+            response.json(),
+        )
+
+    def test_synthesize_stream_returns_503_on_edge_provider_failure(self) -> None:
+        async def broken_stream_edge_ogg(**_kwargs: object):
+            raise app_module.ProviderFailureError("edge provider request failed", transcode_ms=17)
+            yield b""
+
+        with patch.object(app_module, "stream_edge_ogg", side_effect=broken_stream_edge_ogg):
+            response = self.client.post(
+                "/synthesize-stream",
+                json={"text": TEST_TEXT, "voice_key": "edge-male", "speed": 1.0},
+            )
+
+        self.assertEqual(503, response.status_code)
+        self.assertEqual(
+            {"error": "speech provider temporarily unavailable"},
+            response.json(),
+        )
+        self.assertEqual("17", response.headers["x-poolbot-sidecar-transcode-ms"])
+
+    def test_synthesize_stream_rejects_non_streamable_voice(self) -> None:
+        with patch.object(app_module, "STREAMING_VOICE_KEYS", (app_module.GTTS_VOICE_KEY,)):
+            with patch.object(app_module, "synthesize_audio") as synthesize_mock:
+                with patch.object(app_module, "stream_edge_ogg") as stream_mock:
+                    response = self.client.post(
+                        "/synthesize-stream",
+                        json={
+                            "text": TEST_TEXT,
+                            "voice_key": "edge-female",
+                            "speed": 1.0,
+                        },
+                    )
 
         self.assertEqual(409, response.status_code)
         self.assertEqual(
@@ -483,6 +564,7 @@ class AppUnitTest(unittest.TestCase):
             response.json(),
         )
         synthesize_mock.assert_not_called()
+        stream_mock.assert_not_called()
 
     def test_synthesize_rejects_text_over_post_truncation_limit(self) -> None:
         with patch.object(app_module, "synthesize_audio") as synthesize_mock:
