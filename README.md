@@ -501,6 +501,8 @@ PoolBot 자신을 선택하면 PoolBot이 음성 채널에 참여하여 TTS를 �
 ### 🔊 현재 TTS 재생 의미론
 
 - `/풀봇 tts 봇`에서 **PoolBot 자신**을 선택하면 TTS 재생 모드가 활성화됩니다. 이 모드에서만 PoolBot이 음성 채널에 참가하고, 선택된 목소리에 따라 Edge 또는 gTTS 합성을 요청하며, `ffmpeg`로 Opus 인코딩 후 Discord에 재생합니다.
+- **Edge 기반 목소리(`edge-female`, `edge-male`)**는 `/synthesize-stream` 요청 시 **프로그레시브 스트리밍(`progressive_ogg`)**을 사용합니다. 이는 전체 음성 합성이 완료될 때까지 기다리지 않고, 첫 번째 오디오 데이터가 생성되는 즉시 재생을 시작하여 대기 시간을 최소화합니다.
+- **gTTS 기반 목소리(`gtts-ko`)**는 `/synthesize-stream` 요청 시 **청크 단위 완료 전송(`chunked_complete_ogg`)** 방식으로 동작합니다. 이는 합성이 완전히 끝난 후 데이터를 나누어 보내는 방식이며, Edge와 같은 프로그레시브 스트리밍은 아닙니다.
 - 입장 조건은 기존과 동일합니다. `/풀봇 tts 채널` 로 지정된 길드 텍스트 채널에, **현재 일반 음성 채널에 들어가 있는 사용자**가 메시지를 보내면 PoolBot이 그 사용자의 음성 채널에 참가해 읽습니다.
 - PoolBot은 더 이상 각 메시지 뒤에 바로 퇴장하지 않습니다. 마지막으로 **실제로 TTS 재생을 완료한 시점**을 기준으로 `TTS_PLAYBACK_IDLE_TIMEOUT` 만큼 추가 재생이 없을 때만 음성 채널에서 나갑니다. 저장소 기본값은 `1h` 입니다.
 - PoolBot이 참가 중인 음성 채널에서 **사람이 모두 나가고 봇만 남으면**, idle 타이머를 기다리지 않고 즉시 세션을 정리하고 음성 채널에서 퇴장합니다.
@@ -508,6 +510,8 @@ PoolBot 자신을 선택하면 PoolBot이 음성 채널에 참여하여 TTS를 �
 - `edge-female` 과 `edge-male` 은 `edge-tts` 경로를 사용하며, 합성 시점에 외부 Microsoft Edge TTS 서비스로의 outbound network 접근이 필요합니다. 반면 `gtts-ko` 는 로컬 TTS sidecar 자산으로 합성됩니다. 저장소 기본 목소리는 현재 `edge-female` 이므로, 완전 로컬 기본값이 필요하면 `TTS_DEFAULT_VOICE_KEY=gtts-ko` 로 바꾸세요.
 - 현재 self TTS 음성 연결은 `go.mod` 의 임시 `discordgo` 포크 교체에 의존합니다. DAVE 지원이 upstream 공식 릴리스로 대체되기 전까지는 이 포크가 운영 전제입니다.
 - `/healthz` 는 프로세스 liveness 용이고, `/readyz` 는 엔진 capability 정보를 함께 반환합니다. 서비스 프로세스 기동만 확인할 때는 `/healthz` 를 사용하고, 특정 음성 엔진 준비를 엄격히 기다릴 때만 `/readyz?voice_key=<voice>` 를 사용하세요. 예를 들어 gTTS 준비 완료를 기다릴 때는 `/readyz?voice_key=gtts-ko` 를 사용합니다.
+- `/readyz` 응답에는 각 목소리별 스트리밍 지원 여부와 방식(`streaming.voice_modes`)이 포함되어 있습니다.
+- **운영 및 롤백 참고**: 만약 Edge 프로그레시브 스트리밍 과정에서 오디오 끊김이나 품질 저하가 관찰되어 이전의 버퍼링 방식으로 되돌려야 할 경우, 현재 구현에서는 런타임 설정이 아니라 코드 변경/재배포로 롤백해야 합니다. 즉 `services/tts-server/app.py` 의 `STREAMING_VOICE_KEYS` 와 `internal/bot/tts_playback.go` 의 `canStreamTTSVoice()` 에서 해당 Edge 목소리를 제외해 기존의 `/synthesize` (완료 후 재생) 경로만 사용하도록 되돌립니다.
 - TTS 메시지는 길드 텍스트 채널 중 `/풀봇 tts 채널`로 지정된 채널에서만 받아들입니다.
 - 재생 대상은 **일반 음성 채널(Guild Voice)** 에 현재 접속 중인 작성자만 허용합니다. DM, thread/forum post, Stage 채널 작성자, 첨부파일만 있는 메시지는 읽지 않습니다.
 - 재생 큐는 길드별 메모리 큐이며, 프로세스 재시작 후 이전 대기 음성은 다시 재생하지 않습니다.

@@ -73,5 +73,6 @@ outcomes. The key generated files are:
 - `.sisyphus/evidence/task-11-cold.json`
 - `.sisyphus/evidence/task-11-backlog.json`
 - `.sisyphus/evidence/task-11-verification.json`
+- `.sisyphus/evidence/task-5-edge-streaming.json`
 
 GitHub CI uploads those files as the `tts-latency-evidence` artifact.
