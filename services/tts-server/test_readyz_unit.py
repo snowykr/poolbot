@@ -5,7 +5,9 @@ from importlib import import_module
 from pathlib import Path
 import sys
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
+SIDECAR_DIR = Path(__file__).resolve().parent
+if str(SIDECAR_DIR) not in sys.path:
+    sys.path.insert(0, str(SIDECAR_DIR))
 
 readiness_module = import_module("readiness")
 
