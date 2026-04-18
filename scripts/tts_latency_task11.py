@@ -81,7 +81,7 @@ def parse_args() -> argparse.Namespace:
     _ = parser.add_argument(
         "--generate-only",
         action="store_true",
-        help="only generate task-11 warm/cold/backlog artifacts from the existing harness",
+        help="only generate task-5 edge-streaming plus task-11 warm/cold/backlog artifacts from the existing harness",
     )
     _ = parser.add_argument(
         "--samples",

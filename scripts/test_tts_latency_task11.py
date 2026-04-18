@@ -1,6 +1,9 @@
 from __future__ import annotations
 
+import io
 import json
+from contextlib import redirect_stdout
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -16,6 +19,20 @@ def write_json(path: Path, payload: dict[str, object]) -> None:
 
 
 class Task11LatencyVerificationTests(unittest.TestCase):
+    def test_generate_only_help_mentions_task5_and_task11_artifacts(self) -> None:
+        stdout = io.StringIO()
+
+        with (
+            mock.patch.object(sys, "argv", ["tts_latency_task11.py", "--help"]),
+            redirect_stdout(stdout),
+        ):
+            with self.assertRaises(SystemExit):
+                _ = task11.parse_args()
+
+        help_output = " ".join(stdout.getvalue().split())
+        self.assertIn("task-5 edge-streaming", help_output)
+        self.assertIn("task-11 warm/cold/backlog", help_output)
+
     def test_verify_generated_artifact_accepts_requested_non_default_sample_count(
         self,
     ) -> None:
