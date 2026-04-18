@@ -268,8 +268,21 @@ func (b *Bot) normalizeTTSMessageContent(guildID string, message *discordgo.Mess
 	normalized = stripTTSUnsupportedPunctuation(normalized)
 	normalized = strings.Join(strings.Fields(normalized), " ")
 	normalized = strings.TrimSpace(normalized)
+	if !ttsTextHasLetterOrNumber(normalized) {
+		return ""
+	}
 
 	return truncateTTSIngressText(normalized)
+}
+
+func ttsTextHasLetterOrNumber(content string) bool {
+	for _, r := range content {
+		if unicode.IsLetter(r) || unicode.IsNumber(r) {
+			return true
+		}
+	}
+
+	return false
 }
 
 func (b *Bot) replaceTTSChannelMentions(content string, message *discordgo.Message) string {

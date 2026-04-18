@@ -288,6 +288,31 @@ func TestTTSNormalizeMessageContentDropsUnsupportedPunctuationOnlyMessage(t *tes
 	}
 }
 
+func TestTTSNormalizeMessageContentDropsPunctuationOnlyMessage(t *testing.T) {
+	b := newTestBot()
+	b.config = &config.Config{TTSDefaultVoiceKey: tts.LegacyVoiceKeyKRDefault}
+
+	tests := []struct {
+		name    string
+		content string
+	}{
+		{name: "single period", content: "."},
+		{name: "equals period", content: "=."},
+		{name: "ellipsis", content: "..."},
+		{name: "bangs", content: "!!!"},
+		{name: "parens", content: "()"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			normalized := b.normalizeTTSMessageContent("guild-1", &discordgo.Message{Content: tt.content})
+			if normalized != "" {
+				t.Fatalf("expected punctuation-only message %q to normalize empty, got %q", tt.content, normalized)
+			}
+		})
+	}
+}
+
 func TestTTSIngressVoiceKeyForUserUsesExplicitVoiceResolutionMatrix(t *testing.T) {
 	tests := []struct {
 		name       string
