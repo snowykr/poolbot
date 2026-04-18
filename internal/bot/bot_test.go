@@ -1388,6 +1388,27 @@ func TestShouldScheduleLiveGuildTTSAccessReconcileIncludesJournalOnlyGuilds(t *t
 	}
 }
 
+func TestShouldScheduleLiveGuildTTSAccessReconcileTreatsJournalReceiptReadFailureAsBestEffort(t *testing.T) {
+	b := newTestBot()
+	b.ttsAccessInterestedGuildsReady = true
+	b.ttsAccessInterestedGuilds = map[string]ttsAccessInterestedGuildState{"guild-1": {hasTrackedGrant: true}}
+	b.getTTSChannelConfigFn = func(guildID string) (*models.TTSChannel, error) { return nil, nil }
+	b.listTTSRoleGrantsFn = func(guildID string) ([]*models.TTSRoleGrant, error) { return nil, nil }
+	b.listTTSRoleGrantRecoveriesFn = func(guildID string) ([]*models.TTSRoleGrantRecovery, error) { return nil, nil }
+	b.listTTSRoleGrantReceiptsFn = func(guildID string) ([]*models.TTSRoleGrantReceipt, error) { return nil, nil }
+	b.listTTSRoleGrantJournalReceiptsFn = func(string) ([]*models.TTSRoleGrantReceipt, error) {
+		return nil, fmt.Errorf("journal unreadable")
+	}
+
+	shouldSchedule, allowCleanup, err := b.shouldScheduleLiveGuildTTSAccessReconcile("guild-1")
+	if err != nil {
+		t.Fatalf("shouldScheduleLiveGuildTTSAccessReconcile returned error: %v", err)
+	}
+	if shouldSchedule || allowCleanup {
+		t.Fatalf("expected journal read failure to behave like empty best-effort journal state, got shouldSchedule=%t allowCleanup=%t", shouldSchedule, allowCleanup)
+	}
+}
+
 func TestRecoveryMarkerUpsertAndDeleteRefreshTrackedGrantInterest(t *testing.T) {
 	b := newTestBot()
 	b.ttsAccessInterestedGuildsReady = true

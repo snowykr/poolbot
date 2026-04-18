@@ -1384,7 +1384,7 @@ func (b *Bot) shouldScheduleLiveGuildTTSAccessReconcile(guildID string) (bool, b
 	}
 	journalReceipts, err := b.listTTSRoleGrantJournalReceipts(guildID)
 	if err != nil {
-		return false, false, err
+		journalReceipts = nil
 	}
 	for _, receipt := range journalReceipts {
 		if receipt != nil {
