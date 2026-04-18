@@ -29,7 +29,7 @@ type HTTPClient interface {
 	Do(req *http.Request) (*http.Response, error)
 }
 
-// SynthesizeRequest is the fixed request payload for the `/synthesize` endpoint.
+// SynthesizeRequest carries synth request payload fields plus response negotiation options.
 type SynthesizeRequest struct {
 	Text      string
 	VoiceKey  string
@@ -135,7 +135,7 @@ func (c *SynthClient) WaitReady(ctx context.Context, voiceKey string) error {
 	}
 }
 
-// Synthesize sends a bounded `/synthesize` request and returns the raw WAV payload.
+// Synthesize sends a bounded `/synthesize` request and returns audio bytes plus negotiated response metadata.
 func (c *SynthClient) Synthesize(ctx context.Context, req SynthesizeRequest) (*SynthesizeResponse, error) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -307,37 +307,54 @@ func (c *SynthClient) doSynthesizeStreamRequest(parentCtx context.Context, httpR
 	if setupTimeout <= 0 {
 		return c.httpClient.Do(httpReq)
 	}
-	resultCh := make(chan synthStreamResult, 1)
+	resultCh := make(chan synthStreamResult)
+	abandonCh := make(chan struct{})
+	var abandonOnce sync.Once
+	abandon := func() {
+		abandonOnce.Do(func() {
+			if cancel != nil {
+				cancel()
+			}
+			close(abandonCh)
+		})
+	}
 	go func() {
 		resp, err := c.httpClient.Do(httpReq)
-		resultCh <- synthStreamResult{resp: resp, err: err}
+		result := synthStreamResult{resp: resp, err: err}
+		select {
+		case resultCh <- result:
+		case <-abandonCh:
+			if result.resp != nil {
+				closeResponseBody(result.resp.Body)
+			}
+		}
 	}()
 
 	timer := time.NewTimer(setupTimeout)
 	defer timer.Stop()
+	var parentDone <-chan struct{}
+	if parentCtx != nil {
+		parentDone = parentCtx.Done()
+	}
 	select {
 	case result := <-resultCh:
 		return result.resp, result.err
+	case <-parentDone:
+		abandon()
+		return nil, parentCtx.Err()
 	case <-timer.C:
 		select {
 		case result := <-resultCh:
 			return result.resp, result.err
+		case <-parentDone:
+			abandon()
+			return nil, parentCtx.Err()
 		default:
-			if cancel != nil {
-				cancel()
+			abandon()
+			if parentCtx != nil && parentCtx.Err() != nil {
+				return nil, parentCtx.Err()
 			}
-			result := <-resultCh
-			if parentCtx == nil || parentCtx.Err() == nil {
-				if result.resp != nil {
-					closeResponseBody(result.resp.Body)
-					result.resp = nil
-				}
-				if result.err == nil {
-					return result.resp, context.DeadlineExceeded
-				}
-				return result.resp, fmt.Errorf("%w", context.DeadlineExceeded)
-			}
-			return result.resp, result.err
+			return nil, context.DeadlineExceeded
 		}
 	}
 }

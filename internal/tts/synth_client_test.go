@@ -309,13 +309,15 @@ func TestSynthClientSynthesizeStreamTimesOutWhileWaitingForInitialResponse(t *te
 
 func TestSynthClientSynthesizeStreamClosesLateResponseBodyAfterSetupTimeout(t *testing.T) {
 	const synthTimeout = 20 * time.Millisecond
-	bodyClosed := false
+	bodyClosed := make(chan struct{}, 1)
 	client := NewSynthClient("http://tts-server.local", synthTimeout, roundTripFunc(func(req *http.Request) (*http.Response, error) {
 		time.Sleep(2 * synthTimeout)
 		return &http.Response{
 			StatusCode: http.StatusOK,
-			Body:       &trackingReadCloser{Reader: strings.NewReader("late-stream"), onClose: func() { bodyClosed = true }},
-			Header:     make(http.Header),
+			Body: &trackingReadCloser{Reader: strings.NewReader("late-stream"), onClose: func() {
+				bodyClosed <- struct{}{}
+			}},
+			Header: make(http.Header),
 		}, nil
 	}))
 
@@ -323,8 +325,73 @@ func TestSynthClientSynthesizeStreamClosesLateResponseBodyAfterSetupTimeout(t *t
 	if !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("expected setup timeout to preserve deadline exceeded, got %v", err)
 	}
-	if !bodyClosed {
+	select {
+	case <-bodyClosed:
+	case <-time.After(10 * synthTimeout):
 		t.Fatal("expected late successful response body to be closed after setup timeout")
+	}
+}
+
+func TestSynthClientSynthesizeStreamSetupTimeoutReturnsPromptlyWhenTransportIgnoresCancellation(t *testing.T) {
+	const synthTimeout = 20 * time.Millisecond
+	bodyClosed := make(chan struct{}, 1)
+	client := NewSynthClient("http://tts-server.local", synthTimeout, roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		time.Sleep(5 * synthTimeout)
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Body: &trackingReadCloser{Reader: strings.NewReader("late-stream"), onClose: func() {
+				bodyClosed <- struct{}{}
+			}},
+			Header: make(http.Header),
+		}, nil
+	}))
+
+	startedAt := time.Now()
+	_, err := client.SynthesizeStream(context.Background(), SynthesizeRequest{Text: "안녕하세요", VoiceKey: VoiceKeyGTTSKo, Speed: 1.0})
+	elapsed := time.Since(startedAt)
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected setup timeout to preserve deadline exceeded, got %v", err)
+	}
+	if elapsed >= 3*synthTimeout {
+		t.Fatalf("expected setup timeout to return promptly within %v, got %v", 3*synthTimeout, elapsed)
+	}
+	select {
+	case <-bodyClosed:
+	case <-time.After(10 * synthTimeout):
+		t.Fatal("expected late successful response body to be closed asynchronously after timeout")
+	}
+}
+
+func TestSynthClientSynthesizeStreamReturnsPromptlyWhenParentContextCancelsBeforeSetupTimeout(t *testing.T) {
+	const synthTimeout = 100 * time.Millisecond
+	bodyClosed := make(chan struct{}, 1)
+	client := NewSynthClient("http://tts-server.local", synthTimeout, roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		time.Sleep(3 * synthTimeout)
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Body: &trackingReadCloser{Reader: strings.NewReader("late-stream"), onClose: func() {
+				bodyClosed <- struct{}{}
+			}},
+			Header: make(http.Header),
+		}, nil
+	}))
+
+	ctx, cancel := context.WithCancel(context.Background())
+	time.AfterFunc(20*time.Millisecond, cancel)
+
+	startedAt := time.Now()
+	_, err := client.SynthesizeStream(ctx, SynthesizeRequest{Text: "안녕하세요", VoiceKey: VoiceKeyGTTSKo, Speed: 1.0})
+	elapsed := time.Since(startedAt)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected parent cancellation to be preserved, got %v", err)
+	}
+	if elapsed >= synthTimeout {
+		t.Fatalf("expected parent cancellation to return before setup timeout %v, got %v", synthTimeout, elapsed)
+	}
+	select {
+	case <-bodyClosed:
+	case <-time.After(5 * synthTimeout):
+		t.Fatal("expected late successful response body to be closed after parent cancellation")
 	}
 }
 
