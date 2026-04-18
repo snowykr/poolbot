@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+FFMPEG_REQUIRED_ERROR = "ffmpeg is required for audio transcoding"
+
 
 def build_readiness_payload(
     supported_voice_keys: tuple[str, ...], ffmpeg_available: bool
@@ -25,7 +27,7 @@ def build_readiness_payload(
         "ffmpeg": {"status": "ready" if ffmpeg_available else "missing"},
     }
     if not ffmpeg_available:
-        payload["error"] = "ffmpeg is required for WAV transcoding"
+        payload["error"] = FFMPEG_REQUIRED_ERROR
     return payload
 
 

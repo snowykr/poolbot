@@ -55,6 +55,23 @@ def header_value(headers: dict[str, str], name: str) -> str:
 class AppUnitTest(unittest.TestCase):
     client = TestClient(app_module.app)
 
+    def test_format_tts_event_escapes_structured_values(self) -> None:
+        formatted = app_module.format_tts_event(
+            "tts_playback",
+            "failure",
+            "synth_failure",
+            {
+                "job_id": 'job-"42"',
+                "error": "line1\nline2",
+                "path": r"C:\tts\cache",
+            },
+        )
+
+        self.assertIn('event="tts_playback"', formatted)
+        self.assertIn('job_id="job-\\"42\\""', formatted)
+        self.assertIn('error="line1\\nline2"', formatted)
+        self.assertIn('path="C:\\\\tts\\\\cache"', formatted)
+
     def test_resolve_float_env_uses_default_for_invalid_values(self) -> None:
         with patch.dict(os.environ, {"TTS_SERVER_FFMPEG_TIMEOUT_SECONDS": "bad"}):
             with patch.object(app_module.logger, "warning") as warning_mock:
@@ -298,6 +315,20 @@ class AppUnitTest(unittest.TestCase):
         self.assertEqual(b"OggSdata", ogg_audio)
         self.assertGreaterEqual(transcode_ms, 0)
 
+    def test_transcode_mp3_bytes_requires_ffmpeg_for_ogg_transcoding(self) -> None:
+        with patch.object(app_module, "ffmpeg_path", return_value=None):
+            with self.assertRaises(app_module.LocalConfigurationError) as exc_info:
+                app_module.transcode_mp3_bytes(
+                    b"fake-mp3-bytes",
+                    provider_name="edge",
+                    content_type=app_module.MEDIA_TYPE_OGG,
+                )
+
+        self.assertEqual(
+            app_module.FFMPEG_REQUIRED_ERROR,
+            str(exc_info.exception),
+        )
+
     def test_readyz_rejects_unsupported_voice_key(self) -> None:
         response = self.client.get("/readyz", params={"voice_key": "invalid-voice"})
 
@@ -325,12 +356,12 @@ class AppUnitTest(unittest.TestCase):
 
     def test_synthesize_returns_500_on_local_misconfiguration(self) -> None:
         with patch.object(
-            app_module,
-            "synthesize_audio",
-            side_effect=app_module.LocalConfigurationError(
-                "ffmpeg is required for WAV transcoding"
-            ),
-        ):
+                app_module,
+                "synthesize_audio",
+                side_effect=app_module.LocalConfigurationError(
+                    app_module.FFMPEG_REQUIRED_ERROR
+                ),
+            ):
             response = self.client.post(
                 "/synthesize",
                 json={"text": TEST_TEXT, "voice_key": "edge-female", "speed": 1.0},
@@ -338,7 +369,7 @@ class AppUnitTest(unittest.TestCase):
 
         self.assertEqual(500, response.status_code)
         self.assertEqual(
-            {"error": "ffmpeg is required for WAV transcoding"}, response.json()
+            {"error": app_module.FFMPEG_REQUIRED_ERROR}, response.json()
         )
         self.assertIn("x-poolbot-synth-ms", response.headers)
         self.assertEqual("0", response.headers["x-poolbot-sidecar-transcode-ms"])

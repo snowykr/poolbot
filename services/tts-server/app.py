@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import logging
 import asyncio
 import io
@@ -54,6 +55,8 @@ logging.basicConfig(
     level=resolve_log_level(os.getenv("LOG_LEVEL", "INFO")), stream=sys.stdout
 )
 logger = logging.getLogger("tts-server")
+
+FFMPEG_REQUIRED_ERROR = "ffmpeg is required for audio transcoding"
 
 
 def resolve_float_env(
@@ -164,7 +167,9 @@ def format_tts_event(
         normalized[key_text] = value_text
 
     parts = [
-        f'{key}="{normalized[key]}"' for key in sorted(normalized) if normalized[key]
+        f"{key}={json.dumps(normalized[key], ensure_ascii=False)}"
+        for key in sorted(normalized)
+        if normalized[key]
     ]
     return " ".join(parts)
 
@@ -226,11 +231,11 @@ def transcode_mp3_bytes(
     mp3_audio: bytes, provider_name: str, content_type: str
 ) -> tuple[bytes, int]:
     started_at = time.perf_counter()
-    ffmpeg_binary = ffmpeg_path()
-    if ffmpeg_binary is None:
-        raise LocalConfigurationError("ffmpeg is required for WAV transcoding")
     if content_type not in (MEDIA_TYPE_WAV, MEDIA_TYPE_OGG):
         raise LocalConfigurationError(f"unsupported synth content type: {content_type}")
+    ffmpeg_binary = ffmpeg_path()
+    if ffmpeg_binary is None:
+        raise LocalConfigurationError(FFMPEG_REQUIRED_ERROR)
     if len(mp3_audio) == 0:
         raise ProviderFailureError(f"{provider_name} synthesis produced empty audio")
 

@@ -55,7 +55,7 @@ class ReadyzSemanticsTest(unittest.TestCase):
             payload["gtts"],
         )
         self.assertEqual({"status": "missing"}, payload["ffmpeg"])
-        self.assertEqual("ffmpeg is required for WAV transcoding", payload["error"])
+        self.assertEqual(readiness_module.FFMPEG_REQUIRED_ERROR, payload["error"])
 
     def test_readiness_status_rejects_unsupported_voice_key(self) -> None:
         self.assertEqual(
