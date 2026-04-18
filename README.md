@@ -206,8 +206,8 @@ docker exec poolbot_postgresql pg_isready -U poolbot
 make build        # Go 빌드
 make test         # 전체 테스트
 make race         # race detector 테스트
-make tts-latency-evidence # Task 11 warm/cold/backlog evidence 생성
-make tts-latency-verify # Task 11 evidence 생성 + gate 검증
+make tts-latency-evidence # Task 5 edge-streaming + Task 11 warm/cold/backlog evidence 생성
+make tts-latency-verify # Task 5/11 evidence 생성 + Task 7~10 gate 검증
 make lint         # golangci-lint 실행
 make docker-build # docker compose build 실행
 make docker-up    # docker compose up -d 실행
@@ -274,7 +274,7 @@ docker compose exec -T poolbot_tts python /app/test_app.py
 docker compose run --rm poolbot ffmpeg -hide_banner -encoders | grep libopus
 ```
 
-`make tts-latency-verify` 는 live provider 없이도 동작하도록 기존 deterministic harness를 사용해 `.sisyphus/evidence/task-11-warm.json`, `.sisyphus/evidence/task-11-cold.json`, `.sisyphus/evidence/task-11-backlog.json` 를 생성합니다. clean checkout 에서 current-track candidate artifact(`task-9-warm-candidate.json`, `task-9-cold-candidate.json`, `task-10-backlog-candidate.json`) 가 없으면 같은 deterministic 출력으로 먼저 materialize 한 뒤, 고정 threshold 로 Task 7~10 gate artifact를 계산해 `skip/implement` 기대값(7 skip, 8 implement, 9 implement, 10 skip)과 일치하는지 검증합니다.
+`make tts-latency-verify` 는 live provider 없이도 동작하도록 기존 deterministic harness를 사용해 `.sisyphus/evidence/task-5-edge-streaming.json` 과 `.sisyphus/evidence/task-11-warm.json`, `.sisyphus/evidence/task-11-cold.json`, `.sisyphus/evidence/task-11-backlog.json` 를 생성합니다. clean checkout 에서 current-track candidate artifact(`task-9-warm-candidate.json`, `task-9-cold-candidate.json`, `task-10-backlog-candidate.json`) 가 없으면 같은 deterministic 출력으로 먼저 materialize 한 뒤, 고정 threshold 로 Task 7~10 gate artifact를 계산해 `skip/implement` 기대값(7 skip, 8 implement, 9 implement, 10 skip)과 일치하는지 검증합니다.
 
 최종 TTS latency 후속 수정(transport drain + delayed speaking)과 해당 검증 요약은 `docs/tts-latency-followup-verification.md` 에 문서화되어 있습니다.
 
