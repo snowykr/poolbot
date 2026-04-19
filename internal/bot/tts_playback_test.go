@@ -765,30 +765,86 @@ func TestTTSPlaybackStreamingVoiceDisconnectClosesBody(t *testing.T) {
 	}
 }
 
-func TestTTSPlaybackStreamingIdleReadTimeoutClearsSession(t *testing.T) {
-	b, synth, _, _, currentConfig := newPlaybackTestBot(t)
+func TestTTSPlaybackStreamingIdleReadTimeoutFallsBackBeforeFirstPacket(t *testing.T) {
+	b, synth, _, conn, currentConfig := newPlaybackTestBot(t)
 	b.config.TTSSynthTimeout = 20 * time.Millisecond
 	closed := make(chan struct{}, 1)
 	blocking := &blockingStreamBody{closed: closed}
 	synth.streamResponseFn = func(ctx context.Context, req tts.SynthesizeRequest) (*tts.SynthesizeStreamResponse, error) {
 		return &tts.SynthesizeStreamResponse{Body: blocking, ContentType: "audio/ogg"}, nil
 	}
+	b.encodeTTSAudioFn = func(ctx context.Context, wav []byte) ([]byte, error) {
+		if !bytes.Equal(wav, []byte("RIFF....WAVE")) {
+			t.Fatalf("expected fallback wav bytes, got %q", string(wav))
+		}
+		return buildTestOggPage(1, 0, 0, []byte{3}, []byte{0x01, 0x02, 0x03}), nil
+	}
+	synth.responses = []tts.SynthesizeResponse{{Audio: []byte("RIFF....WAVE"), ContentType: "audio/wav"}}
 
 	manager := b.getTTSSessionManager()
 	defer manager.Shutdown()
 	if err := manager.Enqueue(&ttsIngressJob{GuildID: "guild-1", MessageID: "job-stream-idle-timeout", AuthorID: "author-1", TargetVoiceChannelID: "voice-1", VoiceKey: tts.VoiceKeyGTTSKo, ConfigGeneration: currentConfig.ConfigGeneration, NormalizedText: "안녕하세요"}); err != nil {
 		t.Fatalf("enqueue returned error: %v", err)
 	}
-	awaitPlaybackSessionClear(t, manager, "guild-1")
+	awaitPlaybackState(t, manager, "guild-1", ttsSessionStateConnected)
 	select {
 	case <-closed:
 	case <-time.After(time.Second):
 		t.Fatal("expected idle timeout to close stalled stream body")
 	}
+	deadline := time.Now().Add(time.Second)
+	var streamCalls int
+	var synthCalls int
+	var requests []tts.SynthesizeRequest
+	var frames [][]byte
+	for time.Now().Before(deadline) {
+		streamCalls, _ = synth.streamSnapshot()
+		_, _, synthCalls, requests = synth.snapshot()
+		frames, _, _ = conn.snapshot()
+		if streamCalls == 1 && synthCalls == 1 && len(requests) == 1 && len(frames) == 1 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if streamCalls != 1 {
+		t.Fatalf("expected one streaming attempt before fallback, got %d", streamCalls)
+	}
+	if synthCalls != 1 || len(requests) != 1 || requests[0].AcceptOgg {
+		t.Fatalf("expected one buffered wav fallback request after idle timeout, got %d %#v", synthCalls, requests)
+	}
+	if len(frames) != 1 {
+		t.Fatalf("expected one fallback frame after idle timeout, got %d", len(frames))
+	}
+}
+
+func TestTTSPlaybackStreamingIdleReadTimeoutAfterFirstPacketIsTerminal(t *testing.T) {
+	b, synth, _, conn, currentConfig := newPlaybackTestBot(t)
+	b.config.TTSSynthTimeout = 20 * time.Millisecond
+	closed := make(chan struct{}, 1)
+	blocking := &blockingAfterFirstPacketStreamBody{closed: closed}
+	synth.streamResponseFn = func(ctx context.Context, req tts.SynthesizeRequest) (*tts.SynthesizeStreamResponse, error) {
+		return &tts.SynthesizeStreamResponse{Body: blocking, ContentType: "audio/ogg"}, nil
+	}
+
+	manager := b.getTTSSessionManager()
+	defer manager.Shutdown()
+	if err := manager.Enqueue(&ttsIngressJob{GuildID: "guild-1", MessageID: "job-stream-midstream-idle-timeout", AuthorID: "author-1", TargetVoiceChannelID: "voice-1", VoiceKey: tts.VoiceKeyGTTSKo, ConfigGeneration: currentConfig.ConfigGeneration, NormalizedText: "안녕하세요"}); err != nil {
+		t.Fatalf("enqueue returned error: %v", err)
+	}
+	awaitPlaybackSessionClear(t, manager, "guild-1")
+	select {
+	case <-closed:
+	case <-time.After(time.Second):
+		t.Fatal("expected idle timeout to close stalled post-packet stream body")
+	}
 	streamCalls, _ := synth.streamSnapshot()
 	_, _, synthCalls, _ := synth.snapshot()
 	if streamCalls != 1 || synthCalls != 0 {
-		t.Fatalf("expected stalled mid-stream read to avoid buffered fallback, got stream=%d synth=%d", streamCalls, synthCalls)
+		t.Fatalf("expected post-packet idle timeout to avoid buffered fallback, got stream=%d synth=%d", streamCalls, synthCalls)
+	}
+	frames, _, _ := conn.snapshot()
+	if len(frames) != 1 {
+		t.Fatalf("expected one streamed frame before terminal idle timeout, got %d", len(frames))
 	}
 }
 
@@ -2143,14 +2199,36 @@ func assertPlaybackVoiceKey(t *testing.T, jobVoiceKey, wantVoiceKey string) {
 	}
 	awaitPlaybackState(t, manager, "guild-1", ttsSessionStateConnected)
 
-	waitReadyCalls, waitReadyVoices, synthCalls, requests := synth.snapshot()
+	deadline := time.Now().Add(time.Second)
+	var waitReadyCalls int
+	var waitReadyVoices []string
+	var synthCalls int
+	var requests []tts.SynthesizeRequest
+	var streamCalls int
+	var streamRequests []tts.SynthesizeRequest
+	var frames [][]byte
+	var speakingStates []bool
+	var disconnectCalls int
+	for time.Now().Before(deadline) {
+		waitReadyCalls, waitReadyVoices, synthCalls, requests = synth.snapshot()
+		streamCalls, streamRequests = synth.streamSnapshot()
+		frames, speakingStates, disconnectCalls = conn.snapshot()
+		if canStreamTTSVoice(wantVoiceKey) {
+			if waitReadyCalls == 1 && len(waitReadyVoices) == 1 && streamCalls == 1 && len(streamRequests) == 1 && synthCalls == 0 && len(requests) == 0 && adapter.joinCallCount() == 1 && len(frames) == 2 && len(speakingStates) == 2 && disconnectCalls == 0 {
+				break
+			}
+		} else if waitReadyCalls == 1 && len(waitReadyVoices) == 1 && synthCalls == 1 && len(requests) == 1 && streamCalls == 0 && adapter.joinCallCount() == 1 && len(frames) == 2 && len(speakingStates) == 2 && disconnectCalls == 0 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
 	if waitReadyCalls != 1 {
 		t.Fatalf("expected one ready check, got %d", waitReadyCalls)
 	}
 	if len(waitReadyVoices) != 1 || waitReadyVoices[0] != wantVoiceKey {
 		t.Fatalf("expected ready check for %q, got %#v", wantVoiceKey, waitReadyVoices)
 	}
-	streamCalls, streamRequests := synth.streamSnapshot()
 	if canStreamTTSVoice(wantVoiceKey) {
 		if streamCalls != 1 || len(streamRequests) != 1 {
 			t.Fatalf("expected one streaming synth request, got %d %#v", streamCalls, streamRequests)
@@ -2176,7 +2254,6 @@ func assertPlaybackVoiceKey(t *testing.T, jobVoiceKey, wantVoiceKey string) {
 	if adapter.joinCallCount() != 1 {
 		t.Fatalf("expected one voice join, got %d", adapter.joinCallCount())
 	}
-	frames, speakingStates, disconnectCalls := conn.snapshot()
 	if len(frames) != 2 {
 		t.Fatalf("expected two opus frames after successful playback, got %d", len(frames))
 	}
@@ -2512,6 +2589,35 @@ func (b *blockingStreamBody) Read(_ []byte) (int, error) {
 }
 
 func (b *blockingStreamBody) Close() error {
+	if b == nil || b.closed == nil {
+		return nil
+	}
+	b.once.Do(func() {
+		close(b.closed)
+	})
+	return nil
+}
+
+type blockingAfterFirstPacketStreamBody struct {
+	closed chan struct{}
+	once   sync.Once
+	reads  int
+}
+
+func (b *blockingAfterFirstPacketStreamBody) Read(p []byte) (int, error) {
+	b.reads++
+	if b.reads == 1 {
+		firstPage := append(buildTestOggPage(1, 0, 0, []byte{8}, []byte("OpusHead")), buildTestOggPage(1, 1, 0, []byte{3}, []byte{0x01, 0x02, 0x03})...)
+		return copy(p, firstPage), nil
+	}
+	if b == nil || b.closed == nil {
+		select {}
+	}
+	<-b.closed
+	return 0, io.EOF
+}
+
+func (b *blockingAfterFirstPacketStreamBody) Close() error {
 	if b == nil || b.closed == nil {
 		return nil
 	}
