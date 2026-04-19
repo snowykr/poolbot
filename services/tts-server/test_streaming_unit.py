@@ -62,6 +62,30 @@ class FakeAsyncReader:
         self.wait_closed_called = True
 
 
+class CancelledCloseAsyncWriter(FakeAsyncWriter):
+    async def wait_closed(self) -> None:
+        self.wait_closed_called = True
+        raise asyncio.CancelledError
+
+
+class AwaitableCancelledCloseAsyncWriter:
+    def __init__(self) -> None:
+        self.writes: list[bytes] = []
+        self.closed = False
+        self.wait_closed_called = False
+
+    def close(self):
+        self.closed = True
+
+        async def _cancel() -> None:
+            raise asyncio.CancelledError
+
+        return _cancel()
+
+    async def wait_closed(self) -> None:
+        self.wait_closed_called = True
+
+
 class FakeCommunicate:
     def __init__(self, events: list[object]) -> None:
         self._events = list(events)
@@ -103,7 +127,7 @@ class CloseTrackingAsyncIterator:
 
 @dataclass
 class FakeProcess:
-    stdin: FakeAsyncWriter
+    stdin: FakeAsyncWriter | AwaitableCancelledCloseAsyncWriter
     stdout: FakeAsyncReader
     stderr: FakeAsyncReader
     returncode: int | None = 0
@@ -143,6 +167,62 @@ def build_contract(
 
 
 class StreamingUnitTest(unittest.IsolatedAsyncioTestCase):
+    async def test_cleanup_streaming_process_ignores_cancelled_error_from_async_close(
+        self,
+    ) -> None:
+        stdin = AwaitableCancelledCloseAsyncWriter()
+        stdout = FakeAsyncReader([b""], block_when_empty=True)
+        stderr = FakeAsyncReader([b""], block_when_empty=True)
+        process = FakeProcess(
+            stdin=stdin,
+            stdout=stdout,
+            stderr=stderr,
+            returncode=None,
+        )
+
+        await streaming_module.cleanup_streaming_process(
+            process,
+            provider_task=None,
+            stderr_task=None,
+            wait_timeout=0,
+        )
+
+        self.assertTrue(stdin.closed)
+        self.assertTrue(stdin.wait_closed_called)
+        self.assertTrue(stdout.closed)
+        self.assertTrue(stdout.wait_closed_called)
+        self.assertTrue(stderr.closed)
+        self.assertTrue(stderr.wait_closed_called)
+        self.assertTrue(process.terminate_called or process.kill_called)
+
+    async def test_cleanup_streaming_process_ignores_cancelled_error_from_pipe_close(
+        self,
+    ) -> None:
+        stdin = CancelledCloseAsyncWriter()
+        stdout = FakeAsyncReader([b""], block_when_empty=True)
+        stderr = FakeAsyncReader([b""], block_when_empty=True)
+        process = FakeProcess(
+            stdin=stdin,
+            stdout=stdout,
+            stderr=stderr,
+            returncode=None,
+        )
+
+        await streaming_module.cleanup_streaming_process(
+            process,
+            provider_task=None,
+            stderr_task=None,
+            wait_timeout=0,
+        )
+
+        self.assertTrue(stdin.closed)
+        self.assertTrue(stdin.wait_closed_called)
+        self.assertTrue(stdout.closed)
+        self.assertTrue(stdout.wait_closed_called)
+        self.assertTrue(stderr.closed)
+        self.assertTrue(stderr.wait_closed_called)
+        self.assertTrue(process.terminate_called or process.kill_called)
+
     async def test_iter_prefetched_stream_closes_remaining_chunks_when_aborted(self) -> None:
         remaining_chunks = CloseTrackingAsyncIterator()
         stream = app_module.iter_prefetched_stream(b"OggS", remaining_chunks)

@@ -126,13 +126,13 @@ async def close_pipe(stream: Any) -> None:
     if callable(close):
         result = close()
         if inspect.isawaitable(result):
-            with contextlib.suppress(Exception):
+            with contextlib.suppress(asyncio.CancelledError, Exception):
                 await cast(Awaitable[object], result)
 
     wait_closed = getattr(stream, "wait_closed", None)
     if callable(wait_closed):
         wait_result = wait_closed()
-        with contextlib.suppress(Exception):
+        with contextlib.suppress(asyncio.CancelledError, Exception):
             await cast(Awaitable[object], wait_result)
 
 
