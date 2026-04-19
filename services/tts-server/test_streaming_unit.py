@@ -289,6 +289,77 @@ class StreamingUnitTest(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(process.stderr.wait_closed_called)
         self.assertTrue(process.terminate_called or process.kill_called)
 
+    async def test_stream_edge_ogg_returns_promptly_when_provider_task_stalls_after_stdout_eof(
+        self,
+    ) -> None:
+        process = FakeProcess(
+            stdin=FakeAsyncWriter(),
+            stdout=FakeAsyncReader([b"OggS", b""]),
+            stderr=FakeAsyncReader([b""]),
+            returncode=0,
+        )
+        communicate = BlockingCommunicate()
+
+        async def fake_subprocess_factory(*_args: object, **_kwargs: object) -> FakeProcess:
+            return process
+
+        async def collect_chunks() -> list[bytes]:
+            return [
+                chunk
+                async for chunk in streaming_module.stream_edge_ogg(
+                    text="안녕하세요",
+                    edge_voice="ko-KR-SunHiNeural",
+                    speed=1.0,
+                    communicate_factory=lambda **_kwargs: communicate,
+                    subprocess_factory=fake_subprocess_factory,
+                    app_contract=build_contract(),
+                )
+            ]
+
+        chunks = await asyncio.wait_for(collect_chunks(), timeout=0.2)
+
+        self.assertEqual([b"OggS"], chunks)
+        self.assertTrue(communicate.cancelled)
+        self.assertTrue(process.stdin.closed)
+        self.assertTrue(process.stdin.wait_closed_called)
+        self.assertTrue(process.stdout.closed)
+        self.assertTrue(process.stderr.closed)
+
+    async def test_stream_edge_ogg_enforces_ffmpeg_timeout_when_stderr_task_stalls(
+        self,
+    ) -> None:
+        process = FakeProcess(
+            stdin=FakeAsyncWriter(),
+            stdout=FakeAsyncReader([b"OggS", b""]),
+            stderr=FakeAsyncReader([], block_when_empty=True),
+            returncode=None,
+        )
+        communicate = FakeCommunicate([{"type": "audio", "data": b"mp3-one"}])
+
+        async def fake_subprocess_factory(*_args: object, **_kwargs: object) -> FakeProcess:
+            return process
+
+        async def consume_stream() -> None:
+            async for _chunk in streaming_module.stream_edge_ogg(
+                text="안녕하세요",
+                edge_voice="ko-KR-SunHiNeural",
+                speed=1.0,
+                communicate_factory=lambda **_kwargs: communicate,
+                subprocess_factory=fake_subprocess_factory,
+                app_contract=build_contract(ffmpeg_timeout_seconds=0.05),
+            ):
+                pass
+
+        with self.assertRaises(app_module.ProviderFailureError) as exc_info:
+            await asyncio.wait_for(consume_stream(), timeout=0.2)
+
+        self.assertEqual(
+            "ffmpeg timed out transcoding edge audio to audio/ogg",
+            str(exc_info.exception),
+        )
+        self.assertEqual(17, exc_info.exception.transcode_ms)
+        self.assertTrue(process.terminate_called or process.kill_called)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -341,17 +341,6 @@ async def stream_edge_ogg(
 
         provider_error: Exception | None = None
         try:
-            await wait_for_task_result(provider_task)
-        except Exception as exc:
-            provider_error = exc
-
-        stderr_text = ""
-        try:
-            stderr_text = await wait_for_task_result(stderr_task) or ""
-        except Exception:
-            stderr_text = ""
-
-        try:
             await asyncio.wait_for(process.wait(), timeout=contract.ffmpeg_timeout_seconds)
         except asyncio.TimeoutError as exc:
             raise create_provider_failure(
@@ -359,6 +348,19 @@ async def stream_edge_ogg(
                 f"ffmpeg timed out transcoding edge audio to {MEDIA_TYPE_OGG}",
                 transcode_ms=contract.elapsed_ms(started_at),
             ) from exc
+
+        if provider_task is not None and provider_task.done():
+            try:
+                await wait_for_task_result(provider_task)
+            except Exception as exc:
+                provider_error = exc
+
+        stderr_text = ""
+        if stderr_task is not None and stderr_task.done():
+            try:
+                stderr_text = await wait_for_task_result(stderr_task) or ""
+            except Exception:
+                stderr_text = ""
 
         if provider_error is not None:
             raise provider_error
