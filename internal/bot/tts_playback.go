@@ -896,10 +896,7 @@ func readTTSStreamChunkWithIdleTimeout(body io.ReadCloser, buffer []byte, timeou
 		return result.n, result.err
 	case <-timer.C:
 		_ = body.Close()
-		result := <-resultCh
-		if result.n > 0 {
-			return result.n, result.err
-		}
+		<-resultCh
 		return 0, context.DeadlineExceeded
 	}
 }

@@ -817,6 +817,61 @@ func TestTTSPlaybackStreamingIdleReadTimeoutFallsBackBeforeFirstPacket(t *testin
 	}
 }
 
+func TestTTSPlaybackStreamingIdleReadTimeoutBeforeFirstPacketIgnoresLateBytesAndFallsBack(t *testing.T) {
+	b, synth, _, conn, currentConfig := newPlaybackTestBot(t)
+	b.config.TTSSynthTimeout = 20 * time.Millisecond
+	closed := make(chan struct{}, 1)
+	blocking := &lateBytesAfterCloseStreamBody{closed: closed}
+	synth.streamResponseFn = func(ctx context.Context, req tts.SynthesizeRequest) (*tts.SynthesizeStreamResponse, error) {
+		return &tts.SynthesizeStreamResponse{Body: blocking, ContentType: "audio/ogg"}, nil
+	}
+	b.encodeTTSAudioFn = func(ctx context.Context, wav []byte) ([]byte, error) {
+		if !bytes.Equal(wav, []byte("RIFF....WAVE")) {
+			t.Fatalf("expected fallback wav bytes, got %q", string(wav))
+		}
+		return buildTestOggPage(1, 0, 0, []byte{3}, []byte{0x01, 0x02, 0x03}), nil
+	}
+	synth.responses = []tts.SynthesizeResponse{{Audio: []byte("RIFF....WAVE"), ContentType: "audio/wav"}}
+
+	manager := b.getTTSSessionManager()
+	defer manager.Shutdown()
+	if err := manager.Enqueue(&ttsIngressJob{GuildID: "guild-1", MessageID: "job-stream-idle-timeout-late-bytes", AuthorID: "author-1", TargetVoiceChannelID: "voice-1", VoiceKey: tts.VoiceKeyGTTSKo, ConfigGeneration: currentConfig.ConfigGeneration, NormalizedText: "안녕하세요"}); err != nil {
+		t.Fatalf("enqueue returned error: %v", err)
+	}
+	awaitPlaybackState(t, manager, "guild-1", ttsSessionStateConnected)
+	select {
+	case <-closed:
+	case <-time.After(time.Second):
+		t.Fatal("expected idle timeout to close stalled stream body before accepting late bytes")
+	}
+	deadline := time.Now().Add(time.Second)
+	var streamCalls int
+	var synthCalls int
+	var requests []tts.SynthesizeRequest
+	var frames [][]byte
+	for time.Now().Before(deadline) {
+		streamCalls, _ = synth.streamSnapshot()
+		_, _, synthCalls, requests = synth.snapshot()
+		frames, _, _ = conn.snapshot()
+		if streamCalls == 1 && synthCalls == 1 && len(requests) == 1 && len(frames) == 1 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if streamCalls != 1 {
+		t.Fatalf("expected one streaming attempt before fallback, got %d", streamCalls)
+	}
+	if synthCalls != 1 || len(requests) != 1 || requests[0].AcceptOgg {
+		t.Fatalf("expected one buffered wav fallback request after late bytes, got %d %#v", synthCalls, requests)
+	}
+	if len(frames) != 1 {
+		t.Fatalf("expected one fallback frame after late-byte timeout path, got %d", len(frames))
+	}
+	if !bytes.Equal(frames[0], []byte{0x01, 0x02, 0x03}) {
+		t.Fatalf("expected fallback frame to win after idle timeout, got %x", frames[0])
+	}
+}
+
 func TestTTSPlaybackStreamingIdleReadTimeoutAfterFirstPacketIsTerminal(t *testing.T) {
 	b, synth, _, conn, currentConfig := newPlaybackTestBot(t)
 	b.config.TTSSynthTimeout = 20 * time.Millisecond
@@ -2604,6 +2659,12 @@ type blockingAfterFirstPacketStreamBody struct {
 	reads  int
 }
 
+type lateBytesAfterCloseStreamBody struct {
+	closed chan struct{}
+	once   sync.Once
+	reads  int
+}
+
 func (b *blockingAfterFirstPacketStreamBody) Read(p []byte) (int, error) {
 	b.reads++
 	if b.reads == 1 {
@@ -2618,6 +2679,29 @@ func (b *blockingAfterFirstPacketStreamBody) Read(p []byte) (int, error) {
 }
 
 func (b *blockingAfterFirstPacketStreamBody) Close() error {
+	if b == nil || b.closed == nil {
+		return nil
+	}
+	b.once.Do(func() {
+		close(b.closed)
+	})
+	return nil
+}
+
+func (b *lateBytesAfterCloseStreamBody) Read(p []byte) (int, error) {
+	b.reads++
+	if b.reads == 1 {
+		if b == nil || b.closed == nil {
+			select {}
+		}
+		<-b.closed
+		latePage := append(buildTestOggPage(1, 0, 0, []byte{8}, []byte("OpusHead")), buildTestOggPage(1, 1, 0, []byte{3}, []byte{0x09, 0x08, 0x07})...)
+		return copy(p, latePage), nil
+	}
+	return 0, io.EOF
+}
+
+func (b *lateBytesAfterCloseStreamBody) Close() error {
 	if b == nil || b.closed == nil {
 		return nil
 	}
