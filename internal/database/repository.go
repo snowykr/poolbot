@@ -4,6 +4,7 @@ import (
 	"crypto/rand"
 	"database/sql"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -17,6 +18,9 @@ const (
 	messageExpiryLeaseDuration       = 2 * time.Minute
 	messageExpiryDeleteLeaseDuration = 10 * time.Minute
 )
+
+// ErrProbeTTSStateChanged reports that live TTS state diverged before probe setup could safely overwrite it.
+var ErrProbeTTSStateChanged = errors.New("probe TTS state changed concurrently")
 
 func normalizeTrimmedOptionalString(value *string) *string {
 	if value == nil {
@@ -627,6 +631,76 @@ func (d *Database) ReplaceTTSChannelConfig(config *models.TTSChannelConfig) (*mo
 	return stored, nil
 }
 
+// DeleteTTSChannelConfig removes the guild-scoped TTS access configuration for one guild.
+func (d *Database) DeleteTTSChannelConfig(guildID string) error {
+	if _, err := d.db.Exec(`
+		DELETE FROM tts_channels
+		WHERE guild_id = $1
+	`, guildID); err != nil {
+		return fmt.Errorf("failed to delete TTS channel config: %w", err)
+	}
+
+	return nil
+}
+
+// RestoreTTSChannelConfig restores the full guild-scoped TTS access configuration snapshot for one guild.
+func (d *Database) RestoreTTSChannelConfig(config *models.TTSChannel) error {
+	if config == nil {
+		return fmt.Errorf("tts channel snapshot is nil")
+	}
+	normalizedChannelID := normalizeTrimmedOptionalString(config.ChannelID)
+	normalizedExternalBotUserID := normalizeTrimmedOptionalString(config.ExternalBotUserID)
+	normalizedChatRoleID := normalizeTrimmedOptionalString(config.ChatRoleID)
+
+	tx, err := d.db.Begin()
+	if err != nil {
+		return fmt.Errorf("failed to begin TTS channel restore transaction: %w", err)
+	}
+	defer func() {
+		_ = tx.Rollback()
+	}()
+
+	if _, err := tx.Exec(`
+		DELETE FROM tts_channels
+		WHERE guild_id = $1
+	`, config.GuildID); err != nil {
+		return fmt.Errorf("failed to delete probe TTS channel config before restore: %w", err)
+	}
+
+	if _, err := tx.Exec(`
+		INSERT INTO tts_channels (
+			id,
+			guild_id,
+			channel_id,
+			external_tts_bot_user_id,
+			chat_role_id,
+			config_generation,
+			enabled,
+			created_at,
+			updated_at
+		)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+	`,
+		config.ID,
+		config.GuildID,
+		normalizedChannelID,
+		normalizedExternalBotUserID,
+		normalizedChatRoleID,
+		config.ConfigGeneration,
+		config.Enabled,
+		config.CreatedAt,
+		config.UpdatedAt,
+	); err != nil {
+		return fmt.Errorf("failed to insert restored TTS channel config: %w", err)
+	}
+
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("failed to commit TTS channel restore transaction: %w", err)
+	}
+
+	return nil
+}
+
 // UpsertTTSChannelID updates only the configured TTS channel for one guild.
 func (d *Database) UpsertTTSChannelID(guildID, channelID string) (*models.TTSChannelConfig, error) {
 	normalizedChannelID := normalizeTrimmedOptionalString(&channelID)
@@ -771,6 +845,43 @@ func (d *Database) UpsertTTSUserVoice(guildID, userID, voiceKey string) error {
 	return nil
 }
 
+// ProvisionProbeTTSStateIfUnchanged installs probe-owned TTS rows only when the
+// current database state still exactly matches the caller's pre-probe snapshot.
+// Both writes are applied atomically in one transaction.
+func (d *Database) ProvisionProbeTTSStateIfUnchanged(previousChannelConfig *models.TTSChannel, previousUserVoice *models.TTSUserVoice, probeChannelConfig *models.TTSChannelConfig, guildID, listenerUserID, voiceKey string) (*models.TTSChannel, *models.TTSUserVoice, error) {
+	if probeChannelConfig == nil {
+		return nil, nil, fmt.Errorf("probe TTS channel config is nil")
+	}
+	normalizedVoiceKey := strings.TrimSpace(voiceKey)
+	if normalizedVoiceKey == "" {
+		return nil, nil, fmt.Errorf("tts voice key is empty")
+	}
+	normalizedVoiceKey = tts.NormalizeVoiceKey(normalizedVoiceKey)
+
+	tx, err := d.db.Begin()
+	if err != nil {
+		return nil, nil, fmt.Errorf("failed to begin probe TTS setup transaction: %w", err)
+	}
+	defer func() {
+		_ = tx.Rollback()
+	}()
+
+	storedChannel, err := provisionProbeTTSChannelTx(tx, previousChannelConfig, probeChannelConfig)
+	if err != nil {
+		return nil, nil, err
+	}
+	storedVoice, err := provisionProbeTTSUserVoiceTx(tx, previousUserVoice, guildID, listenerUserID, normalizedVoiceKey)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	if err := tx.Commit(); err != nil {
+		return nil, nil, fmt.Errorf("failed to commit probe TTS setup transaction: %w", err)
+	}
+
+	return storedChannel, storedVoice, nil
+}
+
 // DeleteTTSUserVoice removes the stored TTS voice selection for one guild/user pair.
 func (d *Database) DeleteTTSUserVoice(guildID, userID string) error {
 	if _, err := d.db.Exec(`
@@ -778,6 +889,85 @@ func (d *Database) DeleteTTSUserVoice(guildID, userID string) error {
 		WHERE guild_id = $1 AND user_id = $2
 	`, guildID, userID); err != nil {
 		return fmt.Errorf("failed to delete TTS user voice: %w", err)
+	}
+
+	return nil
+}
+
+// RestoreTTSUserVoice restores the full stored TTS voice snapshot for one guild/user pair.
+func (d *Database) RestoreTTSUserVoice(voice *models.TTSUserVoice) error {
+	if voice == nil {
+		return fmt.Errorf("tts user voice snapshot is nil")
+	}
+	normalizedVoiceKey := strings.TrimSpace(voice.VoiceKey)
+	if normalizedVoiceKey == "" {
+		return fmt.Errorf("tts user voice snapshot has empty voice key")
+	}
+	normalizedVoiceKey = tts.NormalizeVoiceKey(normalizedVoiceKey)
+
+	tx, err := d.db.Begin()
+	if err != nil {
+		return fmt.Errorf("failed to begin TTS user voice restore transaction: %w", err)
+	}
+	defer func() {
+		_ = tx.Rollback()
+	}()
+
+	if _, err := tx.Exec(`
+		DELETE FROM tts_user_voices
+		WHERE guild_id = $1 AND user_id = $2
+	`, voice.GuildID, voice.UserID); err != nil {
+		return fmt.Errorf("failed to delete probe TTS user voice before restore: %w", err)
+	}
+
+	if _, err := tx.Exec(`
+		INSERT INTO tts_user_voices (id, guild_id, user_id, voice_key, created_at, updated_at)
+		VALUES ($1, $2, $3, $4, $5, $6)
+	`, voice.ID, voice.GuildID, voice.UserID, normalizedVoiceKey, voice.CreatedAt, voice.UpdatedAt); err != nil {
+		return fmt.Errorf("failed to insert restored TTS user voice: %w", err)
+	}
+
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("failed to commit TTS user voice restore transaction: %w", err)
+	}
+
+	return nil
+}
+
+// RestoreProbeTTSStateIfUnchanged restores the pre-probe TTS config and voice state
+// only when the current rows still match the probe-owned rows observed during setup.
+// Both table updates are applied atomically in one transaction.
+func (d *Database) RestoreProbeTTSStateIfUnchanged(previousChannelConfig, probeChannelConfig *models.TTSChannel, previousUserVoice, probeUserVoice *models.TTSUserVoice, guildID, listenerUserID string) error {
+	tx, err := d.db.Begin()
+	if err != nil {
+		return fmt.Errorf("failed to begin atomic probe TTS restore transaction: %w", err)
+	}
+	defer func() {
+		_ = tx.Rollback()
+	}()
+
+	shouldRestoreChannel, err := deleteProbeOwnedTTSChannelTx(tx, guildID, probeChannelConfig)
+	if err != nil {
+		return fmt.Errorf("failed to claim probe-owned TTS config for restore: %w", err)
+	}
+	if shouldRestoreChannel {
+		if err := restoreOrDeleteProbeTTSChannelTx(tx, previousChannelConfig); err != nil {
+			return fmt.Errorf("failed to restore prior probe TTS config: %w", err)
+		}
+	}
+
+	shouldRestoreVoice, err := deleteProbeOwnedTTSUserVoiceTx(tx, guildID, listenerUserID, probeUserVoice)
+	if err != nil {
+		return fmt.Errorf("failed to claim probe-owned TTS user voice for restore: %w", err)
+	}
+	if shouldRestoreVoice {
+		if err := restoreOrDeleteProbeTTSUserVoiceTx(tx, previousUserVoice); err != nil {
+			return fmt.Errorf("failed to restore prior probe TTS user voice: %w", err)
+		}
+	}
+
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("failed to commit atomic probe TTS restore transaction: %w", err)
 	}
 
 	return nil
@@ -1743,12 +1933,274 @@ func scanTTSChannelConfig(scanner rowScanner, config *models.TTSChannelConfig) e
 	return nil
 }
 
+func scanTTSUserVoice(scanner rowScanner, voice *models.TTSUserVoice) error {
+	if err := scanner.Scan(
+		&voice.ID,
+		&voice.UserID,
+		&voice.GuildID,
+		&voice.VoiceKey,
+		&voice.CreatedAt,
+		&voice.UpdatedAt,
+	); err != nil {
+		return err
+	}
+
+	voice.VoiceKey = tts.NormalizeVoiceKey(voice.VoiceKey)
+
+	return nil
+}
+
+func provisionProbeTTSChannelTx(tx *sql.Tx, previousChannelConfig *models.TTSChannel, probeChannelConfig *models.TTSChannelConfig) (*models.TTSChannel, error) {
+	stored := &models.TTSChannel{}
+	normalizedChannelID := normalizeTrimmedOptionalString(probeChannelConfig.ChannelID)
+	normalizedExternalBotUserID := normalizeTrimmedOptionalString(probeChannelConfig.ExternalBotUserID)
+	normalizedChatRoleID := normalizeTrimmedOptionalString(probeChannelConfig.ChatRoleID)
+
+	if previousChannelConfig == nil {
+		if err := scanTTSChannel(tx.QueryRow(`
+			INSERT INTO tts_channels (guild_id, channel_id, external_tts_bot_user_id, chat_role_id, enabled)
+			VALUES ($1, $2, $3, $4, $5)
+			ON CONFLICT (guild_id) DO NOTHING
+			RETURNING id, guild_id, channel_id, external_tts_bot_user_id, chat_role_id, config_generation, enabled, created_at, updated_at
+		`, probeChannelConfig.GuildID, normalizedChannelID, normalizedExternalBotUserID, normalizedChatRoleID, probeChannelConfig.Enabled), stored); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return nil, ErrProbeTTSStateChanged
+			}
+			return nil, fmt.Errorf("failed to insert probe TTS channel config: %w", err)
+		}
+		return stored, nil
+	}
+
+	previousChannelID := normalizeTrimmedOptionalString(previousChannelConfig.ChannelID)
+	previousExternalBotUserID := normalizeTrimmedOptionalString(previousChannelConfig.ExternalBotUserID)
+	previousChatRoleID := normalizeTrimmedOptionalString(previousChannelConfig.ChatRoleID)
+	if err := scanTTSChannel(tx.QueryRow(`
+		UPDATE tts_channels
+		SET channel_id = $1,
+			external_tts_bot_user_id = $2,
+			chat_role_id = $3,
+			enabled = $4,
+			config_generation = CASE
+				WHEN channel_id IS DISTINCT FROM $1
+					OR external_tts_bot_user_id IS DISTINCT FROM $2
+					OR chat_role_id IS DISTINCT FROM $3
+					OR enabled IS DISTINCT FROM $4
+				THEN config_generation + 1
+				ELSE config_generation
+			END,
+			updated_at = CASE
+				WHEN channel_id IS DISTINCT FROM $1
+					OR external_tts_bot_user_id IS DISTINCT FROM $2
+					OR chat_role_id IS DISTINCT FROM $3
+					OR enabled IS DISTINCT FROM $4
+				THEN CURRENT_TIMESTAMP
+				ELSE updated_at
+			END
+		WHERE guild_id = $5
+		  AND id = $6
+		  AND channel_id IS NOT DISTINCT FROM $7
+		  AND external_tts_bot_user_id IS NOT DISTINCT FROM $8
+		  AND chat_role_id IS NOT DISTINCT FROM $9
+		  AND config_generation = $10
+		  AND enabled = $11
+		  AND created_at = $12
+		  AND updated_at = $13
+		RETURNING id, guild_id, channel_id, external_tts_bot_user_id, chat_role_id, config_generation, enabled, created_at, updated_at
+	`, normalizedChannelID, normalizedExternalBotUserID, normalizedChatRoleID, probeChannelConfig.Enabled, previousChannelConfig.GuildID, previousChannelConfig.ID, previousChannelID, previousExternalBotUserID, previousChatRoleID, previousChannelConfig.ConfigGeneration, previousChannelConfig.Enabled, previousChannelConfig.CreatedAt, previousChannelConfig.UpdatedAt), stored); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, ErrProbeTTSStateChanged
+		}
+		return nil, fmt.Errorf("failed to compare-and-swap probe TTS channel config: %w", err)
+	}
+
+	return stored, nil
+}
+
+func provisionProbeTTSUserVoiceTx(tx *sql.Tx, previousUserVoice *models.TTSUserVoice, guildID, userID, normalizedVoiceKey string) (*models.TTSUserVoice, error) {
+	stored := &models.TTSUserVoice{}
+
+	if previousUserVoice == nil {
+		if err := scanTTSUserVoice(tx.QueryRow(`
+			INSERT INTO tts_user_voices (guild_id, user_id, voice_key)
+			VALUES ($1, $2, $3)
+			ON CONFLICT (guild_id, user_id) DO NOTHING
+			RETURNING id, user_id, guild_id, voice_key, created_at, updated_at
+		`, guildID, userID, normalizedVoiceKey), stored); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return nil, ErrProbeTTSStateChanged
+			}
+			return nil, fmt.Errorf("failed to insert probe TTS user voice: %w", err)
+		}
+		return stored, nil
+	}
+
+	previousVoiceKey := strings.TrimSpace(previousUserVoice.VoiceKey)
+	if previousVoiceKey == "" {
+		return nil, fmt.Errorf("tts user voice snapshot has empty voice key")
+	}
+	previousVoiceKey = tts.NormalizeVoiceKey(previousVoiceKey)
+	if err := scanTTSUserVoice(tx.QueryRow(`
+		UPDATE tts_user_voices
+		SET voice_key = $1,
+			updated_at = CURRENT_TIMESTAMP
+		WHERE guild_id = $2
+		  AND user_id = $3
+		  AND id = $4
+		  AND voice_key = $5
+		  AND created_at = $6
+		  AND updated_at = $7
+		RETURNING id, user_id, guild_id, voice_key, created_at, updated_at
+	`, normalizedVoiceKey, guildID, userID, previousUserVoice.ID, previousVoiceKey, previousUserVoice.CreatedAt, previousUserVoice.UpdatedAt), stored); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, ErrProbeTTSStateChanged
+		}
+		return nil, fmt.Errorf("failed to compare-and-swap probe TTS user voice: %w", err)
+	}
+
+	return stored, nil
+}
+
 func nullableStringPtr(value sql.NullString) *string {
 	if !value.Valid {
 		return nil
 	}
 
 	return normalizeTrimmedOptionalString(&value.String)
+}
+
+func deleteProbeOwnedTTSChannelTx(tx *sql.Tx, guildID string, probeChannelConfig *models.TTSChannel) (bool, error) {
+	if probeChannelConfig == nil {
+		return false, nil
+	}
+
+	normalizedChannelID := normalizeTrimmedOptionalString(probeChannelConfig.ChannelID)
+	normalizedExternalBotUserID := normalizeTrimmedOptionalString(probeChannelConfig.ExternalBotUserID)
+	normalizedChatRoleID := normalizeTrimmedOptionalString(probeChannelConfig.ChatRoleID)
+
+	result, err := tx.Exec(`
+		DELETE FROM tts_channels
+		WHERE guild_id = $1
+		  AND id = $2
+		  AND channel_id IS NOT DISTINCT FROM $3
+		  AND external_tts_bot_user_id IS NOT DISTINCT FROM $4
+		  AND chat_role_id IS NOT DISTINCT FROM $5
+		  AND config_generation = $6
+		  AND enabled = $7
+		  AND created_at = $8
+		  AND updated_at = $9
+	`,
+		guildID,
+		probeChannelConfig.ID,
+		normalizedChannelID,
+		normalizedExternalBotUserID,
+		normalizedChatRoleID,
+		probeChannelConfig.ConfigGeneration,
+		probeChannelConfig.Enabled,
+		probeChannelConfig.CreatedAt,
+		probeChannelConfig.UpdatedAt,
+	)
+	if err != nil {
+		return false, fmt.Errorf("delete matching probe-owned TTS channel config: %w", err)
+	}
+
+	rowsAffected, err := result.RowsAffected()
+	if err != nil {
+		return false, fmt.Errorf("failed to get rows affected: %w", err)
+	}
+
+	return rowsAffected > 0, nil
+}
+
+func restoreOrDeleteProbeTTSChannelTx(tx *sql.Tx, previousChannelConfig *models.TTSChannel) error {
+	if previousChannelConfig == nil {
+		return nil
+	}
+
+	normalizedChannelID := normalizeTrimmedOptionalString(previousChannelConfig.ChannelID)
+	normalizedExternalBotUserID := normalizeTrimmedOptionalString(previousChannelConfig.ExternalBotUserID)
+	normalizedChatRoleID := normalizeTrimmedOptionalString(previousChannelConfig.ChatRoleID)
+
+	if _, err := tx.Exec(`
+		INSERT INTO tts_channels (
+			id,
+			guild_id,
+			channel_id,
+			external_tts_bot_user_id,
+			chat_role_id,
+			config_generation,
+			enabled,
+			created_at,
+			updated_at
+		)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+	`,
+		previousChannelConfig.ID,
+		previousChannelConfig.GuildID,
+		normalizedChannelID,
+		normalizedExternalBotUserID,
+		normalizedChatRoleID,
+		previousChannelConfig.ConfigGeneration,
+		previousChannelConfig.Enabled,
+		previousChannelConfig.CreatedAt,
+		previousChannelConfig.UpdatedAt,
+	); err != nil {
+		return fmt.Errorf("insert restored TTS channel config: %w", err)
+	}
+
+	return nil
+}
+
+func deleteProbeOwnedTTSUserVoiceTx(tx *sql.Tx, guildID, userID string, probeUserVoice *models.TTSUserVoice) (bool, error) {
+	if probeUserVoice == nil {
+		return false, nil
+	}
+
+	normalizedVoiceKey := strings.TrimSpace(probeUserVoice.VoiceKey)
+	if normalizedVoiceKey == "" {
+		return false, fmt.Errorf("probe TTS user voice has empty voice key")
+	}
+	normalizedVoiceKey = tts.NormalizeVoiceKey(normalizedVoiceKey)
+
+	result, err := tx.Exec(`
+		DELETE FROM tts_user_voices
+		WHERE guild_id = $1
+		  AND user_id = $2
+		  AND id = $3
+		  AND voice_key = $4
+		  AND created_at = $5
+		  AND updated_at = $6
+	`, guildID, userID, probeUserVoice.ID, normalizedVoiceKey, probeUserVoice.CreatedAt, probeUserVoice.UpdatedAt)
+	if err != nil {
+		return false, fmt.Errorf("delete matching probe-owned TTS user voice: %w", err)
+	}
+
+	rowsAffected, err := result.RowsAffected()
+	if err != nil {
+		return false, fmt.Errorf("failed to get rows affected: %w", err)
+	}
+
+	return rowsAffected > 0, nil
+}
+
+func restoreOrDeleteProbeTTSUserVoiceTx(tx *sql.Tx, previousUserVoice *models.TTSUserVoice) error {
+	if previousUserVoice == nil {
+		return nil
+	}
+
+	normalizedVoiceKey := strings.TrimSpace(previousUserVoice.VoiceKey)
+	if normalizedVoiceKey == "" {
+		return fmt.Errorf("tts user voice snapshot has empty voice key")
+	}
+	normalizedVoiceKey = tts.NormalizeVoiceKey(normalizedVoiceKey)
+
+	if _, err := tx.Exec(`
+		INSERT INTO tts_user_voices (id, guild_id, user_id, voice_key, created_at, updated_at)
+		VALUES ($1, $2, $3, $4, $5, $6)
+	`, previousUserVoice.ID, previousUserVoice.GuildID, previousUserVoice.UserID, normalizedVoiceKey, previousUserVoice.CreatedAt, previousUserVoice.UpdatedAt); err != nil {
+		return fmt.Errorf("insert restored TTS user voice: %w", err)
+	}
+
+	return nil
 }
 
 func newMessageExpiryLeaseToken() (string, error) {

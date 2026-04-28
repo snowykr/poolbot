@@ -27,6 +27,8 @@ services:
     restart: unless-stopped
     environment:
       - TZ=Asia/Seoul
+      - LOG_LEVEL=${TTS_SERVER_LOG_LEVEL:-info}
+      - TTS_SERVER_ACCESS_LOG=${TTS_SERVER_ACCESS_LOG:-false}
     networks:
       - poolbot_network
     healthcheck:
@@ -45,6 +47,8 @@ services:
     depends_on:
       poolbot_postgresql:
         condition: service_healthy
+      poolbot_tts:
+        condition: service_healthy
     volumes:
       - ./logs:/app/logs
       - ./.env:/app/.env:ro
@@ -56,9 +60,10 @@ services:
       - DATABASE_PASSWORD=${DATABASE_PASSWORD:-poolbot_password}
       - DATABASE_NAME=${DATABASE_NAME:-poolbot}
       - DATABASE_SSLMODE=${DATABASE_SSLMODE:-disable}
-      - LOG_LEVEL=info
+      - LOG_LEVEL=${LOG_LEVEL:-info}
       - DISCORD_LOG_LEVEL=${DISCORD_LOG_LEVEL:-info}
       - TTS_SYNTH_BASE_URL=http://poolbot_tts:8080
+      - TTS_FORCE_VOICE_RECONNECT=${TTS_FORCE_VOICE_RECONNECT:-false}
     networks:
       - poolbot_network
     working_dir: /app

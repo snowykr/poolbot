@@ -76,6 +76,8 @@ func TestLoadAppliesDefaultsForOptionalValues(t *testing.T) {
 	t.Setenv("TTS_PLAYBACK_IDLE_TIMEOUT", "")
 	t.Setenv("TTS_QUEUE_CAPACITY_PER_GUILD", "")
 	t.Setenv("TTS_DEFAULT_VOICE_KEY", "")
+	t.Setenv("TTS_FORCE_VOICE_RECONNECT", "")
+	t.Setenv("TTS_E2E_ALLOWED_BOT_AUTHOR_ID", "")
 
 	cfg, err := Load()
 	if err != nil {
@@ -101,6 +103,9 @@ func TestLoadAppliesDefaultsForOptionalValues(t *testing.T) {
 	}
 	if cfg.TTSQueueCapacityPerGuild != 32 || cfg.TTSDefaultVoiceKey != tts.VoiceKeyEdgeFemale {
 		t.Fatalf("unexpected TTS playback defaults: %+v", cfg)
+	}
+	if cfg.TTSForceVoiceReconnect {
+		t.Fatalf("expected diagnostic force reconnect to default off: %+v", cfg)
 	}
 	if got := cfg.DatabaseDSN(); got != "host=localhost port=5432 user=poolbot password=secret dbname=poolbot sslmode=disable" {
 		t.Fatalf("unexpected DSN %q", got)
@@ -226,6 +231,19 @@ func TestLoadRejectsInvalidDurationAndIntegerValues(t *testing.T) {
 			t.Fatalf("unexpected error: %v", err)
 		}
 	})
+
+	t.Run("boolean", func(t *testing.T) {
+		t.Setenv("TTS_QUEUE_CAPACITY_PER_GUILD", "")
+		t.Setenv("TTS_FORCE_VOICE_RECONNECT", "not-a-bool")
+
+		_, err := Load()
+		if err == nil {
+			t.Fatal("expected invalid boolean error")
+		}
+		if err.Error() != "TTS_FORCE_VOICE_RECONNECT environment variable must be a valid boolean: strconv.ParseBool: parsing \"not-a-bool\": invalid syntax" {
+			t.Fatalf("unexpected error: %v", err)
+		}
+	})
 }
 
 func TestLoadTrimsWhitespaceAroundDurationAndIntegerValues(t *testing.T) {
@@ -233,8 +251,10 @@ func TestLoadTrimsWhitespaceAroundDurationAndIntegerValues(t *testing.T) {
 	t.Setenv("DISCORD_TOKEN", "token")
 	t.Setenv("DATABASE_PASSWORD", "secret")
 	t.Setenv("TTS_SYNTH_BASE_URL", "http://localhost:8080")
+	t.Setenv("TTS_E2E_ALLOWED_BOT_AUTHOR_ID", " listener-bot ")
 	t.Setenv("TTS_READY_TIMEOUT", " 75s ")
 	t.Setenv("TTS_QUEUE_CAPACITY_PER_GUILD", " 64\n")
+	t.Setenv("TTS_FORCE_VOICE_RECONNECT", " true\n")
 
 	cfg, err := Load()
 	if err != nil {
@@ -245,5 +265,11 @@ func TestLoadTrimsWhitespaceAroundDurationAndIntegerValues(t *testing.T) {
 	}
 	if cfg.TTSQueueCapacityPerGuild != 64 {
 		t.Fatalf("expected trimmed integer to parse as 64, got %d", cfg.TTSQueueCapacityPerGuild)
+	}
+	if !cfg.TTSForceVoiceReconnect {
+		t.Fatal("expected trimmed boolean to parse as true")
+	}
+	if cfg.TTSE2EAllowedBotAuthorID != "listener-bot" {
+		t.Fatalf("expected trimmed E2E allowed bot author ID, got %q", cfg.TTSE2EAllowedBotAuthorID)
 	}
 }

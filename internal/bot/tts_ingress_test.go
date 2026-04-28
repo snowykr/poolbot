@@ -81,6 +81,55 @@ func TestOnMessageCreateAdmitsTTSWhenPoolBotSelected(t *testing.T) {
 	}
 }
 
+func TestBuildTTSIngressJobAllowsConfiguredE2EBotAuthor(t *testing.T) {
+	b, session := newTTSIngressTestBot(t)
+	b.config.TTSE2EAllowedBotAuthorID = "listener-bot"
+	ttsChannelID := "tts-text"
+	selectedBotUserID := "poolbot"
+	configGeneration := int64(7)
+	b.getTTSChannelConfigFn = func(guildID string) (*models.TTSChannel, error) {
+		return &models.TTSChannel{GuildID: guildID, ChannelID: &ttsChannelID, ExternalBotUserID: &selectedBotUserID, ConfigGeneration: configGeneration, Enabled: true}, nil
+	}
+	b.getTTSUserVoiceFn = func(guildID, userID string) (*models.TTSUserVoice, error) {
+		return &models.TTSUserVoice{GuildID: guildID, UserID: userID, VoiceKey: tts.VoiceKeyGTTSKo}, nil
+	}
+	b.getCachedChannelFn = func(channelID string) (*discordgo.Channel, error) {
+		switch channelID {
+		case "tts-text":
+			return &discordgo.Channel{ID: channelID, GuildID: "guild-1", Type: discordgo.ChannelTypeGuildText}, nil
+		case "voice-1":
+			return &discordgo.Channel{ID: channelID, GuildID: "guild-1", Type: discordgo.ChannelTypeGuildVoice}, nil
+		default:
+			return nil, nil
+		}
+	}
+	if err := session.State.MemberAdd(&discordgo.Member{GuildID: "guild-1", User: &discordgo.User{ID: "listener-bot", Username: "listener", Bot: true}}); err != nil {
+		t.Fatalf("failed to add listener bot member: %v", err)
+	}
+	guild, err := session.State.Guild("guild-1")
+	if err != nil {
+		t.Fatalf("failed to load guild state: %v", err)
+	}
+	guild.VoiceStates = append(guild.VoiceStates, &discordgo.VoiceState{GuildID: "guild-1", UserID: "listener-bot", ChannelID: "voice-1"})
+
+	job, reason, _, err := b.buildTTSIngressJob(session, &discordgo.MessageCreate{Message: &discordgo.Message{
+		ID:        snowflakeID(time.Date(2026, time.April, 10, 10, 0, 0, 0, time.UTC)),
+		GuildID:   "guild-1",
+		ChannelID: "tts-text",
+		Content:   "안녕하세요",
+		Author:    &discordgo.User{ID: "listener-bot", Username: "listener", Bot: true},
+	}})
+	if err != nil {
+		t.Fatalf("buildTTSIngressJob returned error: %v", err)
+	}
+	if job == nil || reason != "" {
+		t.Fatalf("expected configured E2E bot author to be admitted, got job=%+v reason=%q", job, reason)
+	}
+	if job.AuthorID != "listener-bot" || job.TargetVoiceChannelID != "voice-1" {
+		t.Fatalf("unexpected admitted E2E bot job: %+v", job)
+	}
+}
+
 func TestOnMessageCreateAdmitsTTSJobAfterCleanup(t *testing.T) {
 	b, session := newTTSIngressTestBot(t)
 	ttsChannelID := "tts-text"

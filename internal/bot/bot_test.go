@@ -9309,6 +9309,59 @@ func TestLoadPersistentDataSkipsSuspendedInactiveRuntime(t *testing.T) {
 	}
 }
 
+func TestLoadPersistentDataSkipsTTSAccessStartupReconcileWhenDisabled(t *testing.T) {
+	b := newTestBot()
+	b.config = &config.Config{DisableTTSAccessStartupReconcile: true}
+	b.getAllEnabledChannelsFn = func() ([]*models.Channel, error) {
+		return nil, nil
+	}
+	b.listAllTTSChannelConfigsFn = func() ([]*models.TTSChannel, error) {
+		t.Fatal("loadPersistentData should not load persistent TTS access data when startup reconcile is disabled")
+		return nil, nil
+	}
+
+	if err := b.loadPersistentData(); err != nil {
+		t.Fatalf("loadPersistentData returned error: %v", err)
+	}
+}
+
+func TestOnResumedSkipsTTSAccessReloadWhenDisabled(t *testing.T) {
+	b := newTestBot()
+	b.config = &config.Config{DisableTTSAccessStartupReconcile: true}
+	b.listAllTTSChannelConfigsFn = func() ([]*models.TTSChannel, error) {
+		t.Fatal("onResumed should not reload persistent TTS access data when startup reconcile is disabled")
+		return nil, nil
+	}
+
+	b.onResumed(nil, &discordgo.Resumed{Trace: []string{"resume"}})
+}
+
+func TestScheduleGuildTTSAccessStartupReconcileSkipsWhenDisabled(t *testing.T) {
+	b := newTestBot()
+	b.config = &config.Config{DisableTTSAccessStartupReconcile: true}
+	b.scheduleGuildTTSAccessStartupReconcileFn = func(string) {
+		t.Fatal("startup reconcile should not be scheduled when disabled")
+	}
+	b.scheduleGuildTTSAccessReconcileFn = func(string) {
+		t.Fatal("startup reconcile disable should not fall through to live reconcile")
+	}
+
+	b.scheduleGuildTTSAccessStartupReconcile("guild-1")
+}
+
+func TestOnGuildCreateSkipsTTSAccessReconcileWhenStartupReconcileDisabled(t *testing.T) {
+	b := newTestBot()
+	b.config = &config.Config{DisableTTSAccessStartupReconcile: true}
+	b.scheduleGuildTTSAccessReconcileFn = func(string) {
+		t.Fatal("guild-create should not schedule live reconcile when startup reconcile is disabled")
+	}
+	b.scheduleGuildTTSAccessStartupReconcileFn = func(string) {
+		t.Fatal("guild-create should not schedule startup reconcile when startup reconcile is disabled")
+	}
+
+	b.onGuildCreate(nil, &discordgo.GuildCreate{Guild: &discordgo.Guild{ID: "guild-1", VoiceStates: []*discordgo.VoiceState{{ChannelID: "voice-1", UserID: "user-1"}}}})
+}
+
 func TestLoadPersistentDataTimerUsesExpiryWorkerOnly(t *testing.T) {
 	channel := &discordgo.Channel{ID: "channel-2", GuildID: "guild-1", Name: "timer-room"}
 

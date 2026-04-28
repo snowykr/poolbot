@@ -1,0 +1,414 @@
+// Package disgovoice wraps disgo voice connections for PoolBot's TTS transport.
+package disgovoice
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/bwmarrin/discordgo"
+	disgodiscord "github.com/disgoorg/disgo/discord"
+	disgogateway "github.com/disgoorg/disgo/gateway"
+	disgovoice "github.com/disgoorg/disgo/voice"
+	"github.com/disgoorg/godave/golibdave"
+	"github.com/disgoorg/snowflake/v2"
+)
+
+var (
+	// ErrNilSession reports that the gateway session dependency is missing.
+	ErrNilSession = errors.New("disgo voice session is nil")
+	// ErrInvalidSelfUserID reports that the bot user ID could not be parsed.
+	ErrInvalidSelfUserID = errors.New("disgo voice self user id is invalid")
+	// ErrNilConnection reports that the underlying voice connection is unavailable.
+	ErrNilConnection = errors.New("disgo voice connection is nil")
+	// ErrVoiceTransportNotReady reports that the voice transport is closed or not initialized.
+	ErrVoiceTransportNotReady = errors.New("disgo voice transport is not ready")
+)
+
+const defaultSpeakingTimeout = 5 * time.Second
+
+// Session is the minimal Discord gateway contract required for voice state updates.
+type Session interface {
+	VoiceStateUpdate(guildID, channelID string, mute, deaf bool) error
+}
+
+// JoinConfig configures how the bot joins a Discord voice channel.
+type JoinConfig struct {
+	Mute bool
+	Deaf bool
+}
+
+// Connection is the TTS-facing abstraction over a disgo voice connection.
+type Connection interface {
+	GuildID() string
+	ChannelID() string
+	Speaking(bool) error
+	SendOpusFrame(context.Context, []byte) error
+	ForcePreSignalTTSPlaybackSpeaking() bool
+	PendingOpusFrames() int
+	DelaySpeakingUntilFirstOpusSend() bool
+	ResetPlaybackObservability()
+	PlaybackObservabilitySnapshot() PlaybackObservabilitySnapshot
+	Disconnect() error
+}
+
+// PlaybackObservabilitySnapshot captures transport-level speaking and egress timestamps.
+type PlaybackObservabilitySnapshot struct {
+	SpeakingSignaledAt     time.Time
+	FirstTransportEgressAt time.Time
+	LastTransportEgressAt  time.Time
+}
+
+// Manager owns disgo voice connections and bridges Discord voice gateway updates.
+type Manager interface {
+	HandleVoiceStateUpdate(update *discordgo.VoiceStateUpdate)
+	HandleVoiceServerUpdate(update *discordgo.VoiceServerUpdate)
+	Join(ctx context.Context, guildID, channelID string, cfg JoinConfig) (Connection, error)
+	Close(ctx context.Context)
+}
+
+type managerImpl struct {
+	session Session
+	inner   disgovoice.Manager
+}
+
+type transportConnection struct {
+	conn      disgovoice.Conn
+	guildID   string
+	channelID string
+	closedCh  chan struct{}
+
+	closeOnce sync.Once
+	stateMu   sync.Mutex
+	speaking  bool
+
+	speakingSignaledAt     time.Time
+	firstTransportEgressAt time.Time
+	lastTransportEgressAt  time.Time
+}
+
+// NewManager constructs a disgo-backed voice manager for PoolBot's TTS path.
+func NewManager(session Session, selfUserID string) (Manager, error) {
+	if session == nil {
+		return nil, ErrNilSession
+	}
+	userID, err := snowflake.Parse(strings.TrimSpace(selfUserID))
+	if err != nil || userID == 0 {
+		return nil, fmt.Errorf("%w: %q", ErrInvalidSelfUserID, strings.TrimSpace(selfUserID))
+	}
+	stateUpdate := func(ctx context.Context, guildID snowflake.ID, channelID *snowflake.ID, selfMute bool, selfDeaf bool) error {
+		if session == nil {
+			return ErrNilSession
+		}
+		channel := ""
+		if channelID != nil {
+			channel = channelID.String()
+		}
+		return session.VoiceStateUpdate(guildID.String(), channel, selfMute, selfDeaf)
+	}
+	return &managerImpl{
+		session: session,
+		inner: disgovoice.NewManager(
+			stateUpdate,
+			userID,
+			disgovoice.WithDaveSessionCreateFunc(golibdave.NewSession),
+		),
+	}, nil
+}
+
+func (m *managerImpl) HandleVoiceStateUpdate(update *discordgo.VoiceStateUpdate) {
+	if m == nil || m.inner == nil || update == nil || update.VoiceState == nil {
+		return
+	}
+	guildID, err := snowflake.Parse(strings.TrimSpace(update.GuildID))
+	if err != nil || guildID == 0 {
+		return
+	}
+	userID, err := snowflake.Parse(strings.TrimSpace(update.UserID))
+	if err != nil || userID == 0 {
+		return
+	}
+	var channelID *snowflake.ID
+	if trimmedChannelID := strings.TrimSpace(update.ChannelID); trimmedChannelID != "" {
+		parsedChannelID, parseErr := snowflake.Parse(trimmedChannelID)
+		if parseErr != nil || parsedChannelID == 0 {
+			return
+		}
+		channelID = &parsedChannelID
+	}
+	m.inner.HandleVoiceStateUpdate(disgogateway.EventVoiceStateUpdate{VoiceState: disgodiscord.VoiceState{
+		GuildID:   guildID,
+		ChannelID: channelID,
+		UserID:    userID,
+		SessionID: strings.TrimSpace(update.SessionID),
+	}})
+}
+
+func (m *managerImpl) HandleVoiceServerUpdate(update *discordgo.VoiceServerUpdate) {
+	if m == nil || m.inner == nil || update == nil {
+		return
+	}
+	guildID, err := snowflake.Parse(strings.TrimSpace(update.GuildID))
+	if err != nil || guildID == 0 {
+		return
+	}
+	m.inner.HandleVoiceServerUpdate(disgogateway.EventVoiceServerUpdate{
+		GuildID:  guildID,
+		Token:    strings.TrimSpace(update.Token),
+		Endpoint: update.Endpoint,
+	})
+}
+
+func (m *managerImpl) Join(ctx context.Context, guildID, channelID string, cfg JoinConfig) (Connection, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if m == nil || m.inner == nil {
+		return nil, ErrNilSession
+	}
+	parsedGuildID, err := parseSnowflakeID("guild", guildID)
+	if err != nil {
+		return nil, err
+	}
+	parsedChannelID, err := parseSnowflakeID("channel", channelID)
+	if err != nil {
+		return nil, err
+	}
+	conn := m.inner.CreateConn(parsedGuildID)
+	if conn == nil {
+		return nil, ErrNilConnection
+	}
+	if err := conn.Open(ctx, parsedChannelID, cfg.Mute, cfg.Deaf); err != nil {
+		closeCtx, cancel := context.WithTimeout(context.Background(), defaultSpeakingTimeout)
+		defer cancel()
+		conn.Close(closeCtx)
+		return nil, err
+	}
+	return newTransportConnection(conn, parsedGuildID.String(), parsedChannelID.String()), nil
+}
+
+func (m *managerImpl) Close(ctx context.Context) {
+	if m == nil || m.inner == nil {
+		return
+	}
+	m.inner.Close(ctx)
+}
+
+func newTransportConnection(conn disgovoice.Conn, guildID, channelID string) *transportConnection {
+	return &transportConnection{
+		conn:      conn,
+		guildID:   strings.TrimSpace(guildID),
+		channelID: strings.TrimSpace(channelID),
+		closedCh:  make(chan struct{}),
+	}
+}
+
+func (c *transportConnection) GuildID() string {
+	if c == nil {
+		return ""
+	}
+	return c.guildID
+}
+
+func (c *transportConnection) ChannelID() string {
+	if c == nil {
+		return ""
+	}
+	return c.channelID
+}
+
+func (c *transportConnection) Speaking(state bool) error {
+	if c == nil || c.conn == nil {
+		return ErrNilConnection
+	}
+	select {
+	case <-c.closedCh:
+		return ErrVoiceTransportNotReady
+	default:
+	}
+	flags := disgovoice.SpeakingFlagNone
+	if state {
+		flags = disgovoice.SpeakingFlagMicrophone
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), defaultSpeakingTimeout)
+	defer cancel()
+	if err := c.conn.SetSpeaking(ctx, flags); err != nil {
+		return err
+	}
+	c.stateMu.Lock()
+	if state {
+		c.recordSpeakingSignalLocked(time.Now())
+	}
+	c.speaking = state
+	c.stateMu.Unlock()
+	return nil
+}
+
+func (c *transportConnection) SendOpusFrame(ctx context.Context, frame []byte) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if c == nil || c.conn == nil {
+		return ErrNilConnection
+	}
+	if len(frame) == 0 {
+		return nil
+	}
+	select {
+	case <-c.closedCh:
+		return ErrVoiceTransportNotReady
+	default:
+	}
+	if err := c.ensureSpeaking(ctx); err != nil {
+		return err
+	}
+	udp := c.conn.UDP()
+	if udp == nil {
+		return ErrVoiceTransportNotReady
+	}
+	written, err := udp.Write(append([]byte(nil), frame...))
+	if err != nil {
+		return err
+	}
+	if written != len(frame) {
+		return io.ErrShortWrite
+	}
+	c.recordTransportEgress(time.Now())
+	return nil
+}
+
+func (c *transportConnection) Disconnect() error {
+	if c == nil || c.conn == nil {
+		return ErrNilConnection
+	}
+	c.closeOnce.Do(func() {
+		close(c.closedCh)
+		ctx, cancel := context.WithTimeout(context.Background(), defaultSpeakingTimeout)
+		defer cancel()
+		if c.isSpeaking() {
+			_ = c.conn.SetSpeaking(ctx, disgovoice.SpeakingFlagNone)
+		}
+		c.conn.Close(ctx)
+	})
+	return nil
+}
+
+func (c *transportConnection) PendingOpusFrames() int {
+	return 0
+}
+
+func (c *transportConnection) ForcePreSignalTTSPlaybackSpeaking() bool {
+	return true
+}
+
+func (c *transportConnection) DelaySpeakingUntilFirstOpusSend() bool {
+	return false
+}
+
+func (c *transportConnection) ResetPlaybackObservability() {
+	if c == nil {
+		return
+	}
+	c.stateMu.Lock()
+	c.speakingSignaledAt = time.Time{}
+	c.firstTransportEgressAt = time.Time{}
+	c.lastTransportEgressAt = time.Time{}
+	c.stateMu.Unlock()
+}
+
+func (c *transportConnection) PlaybackObservabilitySnapshot() PlaybackObservabilitySnapshot {
+	if c == nil {
+		return PlaybackObservabilitySnapshot{}
+	}
+	c.stateMu.Lock()
+	defer c.stateMu.Unlock()
+	return PlaybackObservabilitySnapshot{
+		SpeakingSignaledAt:     c.speakingSignaledAt,
+		FirstTransportEgressAt: c.firstTransportEgressAt,
+		LastTransportEgressAt:  c.lastTransportEgressAt,
+	}
+}
+
+func (c *transportConnection) ensureSpeaking(ctx context.Context) error {
+	if c == nil || c.conn == nil {
+		return ErrNilConnection
+	}
+	select {
+	case <-c.closedCh:
+		return ErrVoiceTransportNotReady
+	default:
+	}
+	c.stateMu.Lock()
+	alreadySpeaking := c.speaking
+	c.stateMu.Unlock()
+	if alreadySpeaking {
+		return nil
+	}
+	speakCtx, cancel := speakingContext(ctx)
+	defer cancel()
+	if err := c.conn.SetSpeaking(speakCtx, disgovoice.SpeakingFlagMicrophone); err != nil {
+		return err
+	}
+	c.stateMu.Lock()
+	c.recordSpeakingSignalLocked(time.Now())
+	c.speaking = true
+	c.stateMu.Unlock()
+	return nil
+}
+
+func (c *transportConnection) recordTransportEgress(at time.Time) {
+	if c == nil || at.IsZero() {
+		return
+	}
+	c.stateMu.Lock()
+	defer c.stateMu.Unlock()
+	if c.firstTransportEgressAt.IsZero() {
+		c.firstTransportEgressAt = at
+	}
+	c.lastTransportEgressAt = at
+}
+
+func (c *transportConnection) recordSpeakingSignalLocked(at time.Time) {
+	if c == nil || at.IsZero() || !c.speakingSignaledAt.IsZero() {
+		return
+	}
+	c.speakingSignaledAt = at
+}
+
+func (c *transportConnection) isSpeaking() bool {
+	if c == nil {
+		return false
+	}
+	c.stateMu.Lock()
+	defer c.stateMu.Unlock()
+	return c.speaking
+}
+
+func parseSnowflakeID(label, value string) (snowflake.ID, error) {
+	trimmed := strings.TrimSpace(value)
+	parsed, err := snowflake.Parse(trimmed)
+	if err != nil || parsed == 0 {
+		return 0, fmt.Errorf("invalid %s id %q", strings.TrimSpace(label), trimmed)
+	}
+	return parsed, nil
+}
+
+func speakingContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	if ctx == nil {
+		return context.WithTimeout(context.Background(), defaultSpeakingTimeout)
+	}
+	if _, hasDeadline := ctx.Deadline(); hasDeadline {
+		return ctx, func() {}
+	}
+	return context.WithTimeout(ctx, defaultSpeakingTimeout)
+}

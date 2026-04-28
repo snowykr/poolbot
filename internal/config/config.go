@@ -15,23 +15,26 @@ import (
 
 // Config holds all application configuration values loaded from environment variables.
 type Config struct {
-	DiscordToken             string
-	DatabaseHost             string
-	DatabasePort             string
-	DatabaseUser             string
-	DatabasePassword         string
-	DatabaseName             string
-	DatabaseSSLMode          string
-	LogLevel                 string
-	DiscordLogLevel          string
-	Timezone                 string
-	TTSSynthBaseURL          string
-	TTSReadyTimeout          time.Duration
-	TTSSynthTimeout          time.Duration
-	OpusEncoderTimeout       time.Duration
-	TTSPlaybackIdleTimeout   time.Duration
-	TTSQueueCapacityPerGuild int
-	TTSDefaultVoiceKey       string
+	DiscordToken                     string
+	DatabaseHost                     string
+	DatabasePort                     string
+	DatabaseUser                     string
+	DatabasePassword                 string
+	DatabaseName                     string
+	DatabaseSSLMode                  string
+	LogLevel                         string
+	DiscordLogLevel                  string
+	Timezone                         string
+	TTSSynthBaseURL                  string
+	TTSReadyTimeout                  time.Duration
+	TTSSynthTimeout                  time.Duration
+	OpusEncoderTimeout               time.Duration
+	TTSPlaybackIdleTimeout           time.Duration
+	TTSQueueCapacityPerGuild         int
+	TTSDefaultVoiceKey               string
+	TTSForceVoiceReconnect           bool
+	TTSE2EAllowedBotAuthorID         string
+	DisableTTSAccessStartupReconcile bool
 }
 
 // DatabaseDSN returns the PostgreSQL connection string.
@@ -155,6 +158,11 @@ func Load() (*Config, error) {
 	if err != nil {
 		return nil, err
 	}
+	ttsForceVoiceReconnect, err := loadBoolEnv("TTS_FORCE_VOICE_RECONNECT", false)
+	if err != nil {
+		return nil, err
+	}
+	ttsE2EAllowedBotAuthorID := strings.TrimSpace(os.Getenv("TTS_E2E_ALLOWED_BOT_AUTHOR_ID"))
 
 	ttsDefaultVoiceKey := normalizeConfiguredDefaultVoiceKey(os.Getenv("TTS_DEFAULT_VOICE_KEY"))
 
@@ -176,6 +184,8 @@ func Load() (*Config, error) {
 		TTSPlaybackIdleTimeout:   ttsPlaybackIdleTimeout,
 		TTSQueueCapacityPerGuild: ttsQueueCapacityPerGuild,
 		TTSDefaultVoiceKey:       ttsDefaultVoiceKey,
+		TTSForceVoiceReconnect:   ttsForceVoiceReconnect,
+		TTSE2EAllowedBotAuthorID: ttsE2EAllowedBotAuthorID,
 	}, nil
 }
 
@@ -217,6 +227,20 @@ func loadIntEnv(key string, defaultValue int) (int, error) {
 	parsed, err := strconv.Atoi(value)
 	if err != nil {
 		return 0, fmt.Errorf("%s environment variable must be a valid integer: %w", key, err)
+	}
+
+	return parsed, nil
+}
+
+func loadBoolEnv(key string, defaultValue bool) (bool, error) {
+	value := strings.TrimSpace(os.Getenv(key))
+	if value == "" {
+		return defaultValue, nil
+	}
+
+	parsed, err := strconv.ParseBool(value)
+	if err != nil {
+		return false, fmt.Errorf("%s environment variable must be a valid boolean: %w", key, err)
 	}
 
 	return parsed, nil

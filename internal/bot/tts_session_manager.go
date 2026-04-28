@@ -44,20 +44,22 @@ type ttsSessionManager struct {
 }
 
 type guildTTSSession struct {
-	guildID              string
-	ctx                  context.Context
-	cancel               context.CancelFunc
-	wakeCh               chan struct{}
-	queue                []*ttsIngressJob
-	lookahead            *ttsPreparedPlaybackFuture
-	currentJob           *ttsIngressJob
-	state                ttsSessionState
-	targetVoiceChannelID string
-	configGeneration     int64
-	voiceConn            voiceConnection
-	lastPlaybackAt       time.Time
-	playedAudioForJob    bool
-	clearing             bool
+	guildID                string
+	ctx                    context.Context
+	cancel                 context.CancelFunc
+	wakeCh                 chan struct{}
+	queue                  []*ttsIngressJob
+	lookahead              *ttsPreparedPlaybackFuture
+	currentJob             *ttsIngressJob
+	state                  ttsSessionState
+	targetVoiceChannelID   string
+	configGeneration       int64
+	voiceConn              voiceConnection
+	voiceConnGeneration    int64
+	lastPlaybackAt         time.Time
+	playedAudioForJob      bool
+	clearing               bool
+	suppressSelfVoiceLeave bool
 }
 
 type ttsSessionPlaybackControl struct {
@@ -136,6 +138,7 @@ func (m *ttsSessionManager) Enqueue(job *ttsIngressJob) error {
 		m.mux.Unlock()
 		return errTTSQueueFull
 	}
+	shouldPrewarm := session.currentJob != nil || len(session.queue) > 0
 	session.queue = append(session.queue, job)
 	session.configGeneration = job.ConfigGeneration
 	wakeCh := session.wakeCh
@@ -146,11 +149,45 @@ func (m *ttsSessionManager) Enqueue(job *ttsIngressJob) error {
 	case wakeCh <- struct{}{}:
 	default:
 	}
+	if shouldPrewarm {
+		m.prewarmSynthReadiness(job)
+	}
 	if shouldPrimeLookahead {
 		m.startBufferedLookahead(job.GuildID, nil)
 	}
 
 	return nil
+}
+
+func (m *ttsSessionManager) prewarmSynthReadiness(job *ttsIngressJob) {
+	if m == nil || m.bot == nil || job == nil {
+		return
+	}
+	synthClient := m.bot.ttsSynthClient()
+	if synthClient == nil {
+		return
+	}
+	voiceKey := strings.TrimSpace(ttsPlaybackSynthesizeRequest(job).VoiceKey)
+	if voiceKey == "" {
+		return
+	}
+	ctx := m.bot.backgroundContext()
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	timeout := m.bot.ttsReadyTimeout()
+	if timeout > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, timeout)
+		go func() {
+			defer cancel()
+			_ = synthClient.WaitReady(ctx, voiceKey)
+		}()
+		return
+	}
+	go func() {
+		_ = synthClient.WaitReady(ctx, voiceKey)
+	}()
 }
 
 func (m *ttsSessionManager) CurrentTargetVoiceChannelID(guildID string) string {
@@ -586,6 +623,22 @@ func (c *ttsSessionPlaybackControl) VoiceConnection() voiceConnection {
 	return session.voiceConn
 }
 
+func (c *ttsSessionPlaybackControl) VoiceConnectionGeneration() int64 {
+	if c == nil || c.manager == nil {
+		return 0
+	}
+
+	c.manager.mux.Lock()
+	defer c.manager.mux.Unlock()
+
+	session := c.manager.sessions[strings.TrimSpace(c.guildID)]
+	if session == nil || !session.matchesJob(c.job) {
+		return 0
+	}
+
+	return session.voiceConnGeneration
+}
+
 func (c *ttsSessionPlaybackControl) ClearVoiceConnection() {
 	if c == nil || c.manager == nil {
 		return
@@ -602,6 +655,44 @@ func (c *ttsSessionPlaybackControl) ClearVoiceConnection() {
 	if session.currentJob == nil {
 		session.state = ttsSessionStateIdle
 	}
+}
+
+func (c *ttsSessionPlaybackControl) DetachVoiceConnectionForDiagnosticReconnect() voiceConnection {
+	if c == nil || c.manager == nil {
+		return nil
+	}
+
+	c.manager.mux.Lock()
+	defer c.manager.mux.Unlock()
+
+	session := c.manager.sessions[strings.TrimSpace(c.guildID)]
+	if session == nil || !session.matchesJob(c.job) {
+		return nil
+	}
+	conn := session.voiceConn
+	session.voiceConn = nil
+	if conn != nil {
+		session.suppressSelfVoiceLeave = true
+	}
+	return conn
+}
+
+func (c *ttsSessionPlaybackControl) RestoreVoiceConnectionAfterDiagnosticReconnect(conn voiceConnection) {
+	if c == nil || c.manager == nil || conn == nil {
+		return
+	}
+
+	c.manager.mux.Lock()
+	defer c.manager.mux.Unlock()
+
+	session := c.manager.sessions[strings.TrimSpace(c.guildID)]
+	if session == nil || !session.matchesJob(c.job) {
+		return
+	}
+	if session.voiceConn == nil {
+		session.voiceConn = conn
+	}
+	session.suppressSelfVoiceLeave = false
 }
 
 func (c *ttsSessionPlaybackControl) markPlayedAudio() {
@@ -646,7 +737,27 @@ func (c *ttsSessionPlaybackControl) setVoiceConnection(conn voiceConnection) {
 	if session == nil || !session.matchesJob(c.job) {
 		return
 	}
+	if conn != nil && session.voiceConn != conn {
+		session.voiceConnGeneration++
+	}
 	session.voiceConn = conn
+	session.suppressSelfVoiceLeave = false
+}
+
+func (m *ttsSessionManager) suppressesSelfVoiceLeave(guildID string) bool {
+	if m == nil {
+		return false
+	}
+	guildID = strings.TrimSpace(guildID)
+	if guildID == "" {
+		return false
+	}
+
+	m.mux.Lock()
+	defer m.mux.Unlock()
+
+	session := m.sessions[guildID]
+	return session != nil && session.suppressSelfVoiceLeave
 }
 
 func (s *guildTTSSession) matchesJob(job *ttsIngressJob) bool {

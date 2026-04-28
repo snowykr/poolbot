@@ -19,7 +19,7 @@ def write_json(path: Path, payload: dict[str, object]) -> None:
 
 
 class Task11LatencyVerificationTests(unittest.TestCase):
-    def test_generate_only_help_mentions_task5_and_task11_artifacts(self) -> None:
+    def test_generate_only_help_mentions_task11_artifacts(self) -> None:
         stdout = io.StringIO()
 
         with (
@@ -30,8 +30,19 @@ class Task11LatencyVerificationTests(unittest.TestCase):
                 _ = task11.parse_args()
 
         help_output = " ".join(stdout.getvalue().split())
-        self.assertIn("task-5 edge-streaming", help_output)
         self.assertIn("task-11 warm/cold/backlog", help_output)
+
+    def test_configured_outputs_do_not_include_stale_task5_artifact(self) -> None:
+        output_paths = [
+            *task11.HARNESS_OUTPUTS.values(),
+            task11.SUMMARY_PATH,
+            *(expectation["path"] for expectation in task11.EXPECTED_GATE_OUTCOMES.values()),
+        ]
+
+        self.assertNotIn(
+            "task-5-edge-streaming.json",
+            {path.name for path in output_paths},
+        )
 
     def test_verify_generated_artifact_accepts_requested_non_default_sample_count(
         self,
@@ -58,7 +69,6 @@ class Task11LatencyVerificationTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmpdir:
             root = Path(tmpdir)
             evidence = root / ".sisyphus" / "evidence"
-            edge_streaming_artifact = evidence / "task-5-edge-streaming.json"
             harness_outputs = {
                 "warm": evidence / "task-11-warm.json",
                 "cold": evidence / "task-11-cold.json",
@@ -109,7 +119,6 @@ class Task11LatencyVerificationTests(unittest.TestCase):
             with (
                 mock.patch.object(task11, "REPO_ROOT", root),
                 mock.patch.object(task11, "HARNESS_OUTPUTS", harness_outputs),
-                mock.patch.object(task11, "EDGE_STREAMING_OUTPUT", edge_streaming_artifact),
                 mock.patch.object(task11, "EXPECTED_TRACK_ARTIFACTS", expected_track),
                 mock.patch.object(
                     task11,
@@ -143,31 +152,7 @@ class Task11LatencyVerificationTests(unittest.TestCase):
                     "parse_args",
                     return_value=mock.Mock(generate_only=False, samples=30),
                 ),
-                mock.patch.object(
-                    task11,
-                    "generate_edge_streaming_artifact",
-                    side_effect=lambda: cast(
-                        task11.JSONDict,
-                        {
-                            "schema_version": 1,
-                            "edge_first_packet_before_completion": True,
-                            "pre_first_packet_fallback_once": True,
-                            "midstream_failure_is_terminal": True,
-                            "stream_body_closed_on_cancel": True,
-                        },
-                    ),
-                ),
             ):
-                write_json(
-                    edge_streaming_artifact,
-                    {
-                        "schema_version": 1,
-                        "edge_first_packet_before_completion": True,
-                        "pre_first_packet_fallback_once": True,
-                        "midstream_failure_is_terminal": True,
-                        "stream_body_closed_on_cancel": True,
-                    },
-                )
                 result = task11.main()
 
             self.assertEqual(result, 0)
@@ -187,14 +172,6 @@ class Task11LatencyVerificationTests(unittest.TestCase):
             )
             self.assertTrue(track_alignment["warm"]["bootstrapped_current_track"])
             self.assertFalse(track_alignment["warm"]["matches_existing_track"])
-            edge_streaming = cast(
-                dict[str, object], summary["edge_streaming_artifact"]
-            )
-            self.assertEqual(
-                edge_streaming["path"],
-                ".sisyphus/evidence/task-5-edge-streaming.json",
-            )
-
             task7_gate = cast(
                 dict[str, object],
                 json.loads(expected_gate[7].read_text(encoding="utf-8")),
@@ -395,24 +372,5 @@ class Task11LatencyVerificationTests(unittest.TestCase):
             self.assertTrue(alignment["backlog"]["matches_existing_track"])
             self.assertFalse(alignment["backlog"]["bootstrapped_current_track"])
 
-    def test_verify_edge_streaming_artifact_requires_all_invariants_true(self) -> None:
-        with tempfile.TemporaryDirectory() as tmpdir:
-            artifact = Path(tmpdir) / "task-5-edge-streaming.json"
-            write_json(
-                artifact,
-                {
-                    "schema_version": 1,
-                    "edge_first_packet_before_completion": True,
-                    "pre_first_packet_fallback_once": True,
-                    "midstream_failure_is_terminal": True,
-                    "stream_body_closed_on_cancel": True,
-                },
-            )
-
-            payload = task11.verify_edge_streaming_artifact(artifact)
-
-        self.assertTrue(payload["edge_first_packet_before_completion"])
-
-
 if __name__ == "__main__":
-    _ = unittest.main()
+	_ = unittest.main()

@@ -19,6 +19,8 @@ const (
 	defaultReadyPollInterval      = 250 * time.Millisecond
 	defaultSynthesisSpeed         = 1.0
 	synthHeaderSidecarTranscodeMS = "X-PoolBot-Sidecar-Transcode-Ms"
+	synthHeaderFirstAudibleMS     = "X-PoolBot-First-Audible-Ms"
+	synthHeaderInitialLowEnergy   = "X-PoolBot-Initial-Low-Energy-Frames"
 )
 
 // ErrSynthServiceNotReady reports that the synth service failed to become ready before the caller's deadline.
@@ -42,16 +44,20 @@ type SynthesizeRequest struct {
 
 // SynthesizeResponse captures the synth payload and bounded timing metadata.
 type SynthesizeResponse struct {
-	Audio              []byte
-	ContentType        string
-	SidecarTranscodeMS int64
+	Audio                  []byte
+	ContentType            string
+	SidecarTranscodeMS     int64
+	FirstAudibleMS         int64
+	InitialLowEnergyFrames int64
 }
 
 // SynthesizeStreamResponse captures streaming synth metadata and the caller-owned body.
 type SynthesizeStreamResponse struct {
-	Body               io.ReadCloser
-	ContentType        string
-	SidecarTranscodeMS int64
+	Body                   io.ReadCloser
+	ContentType            string
+	SidecarTranscodeMS     int64
+	FirstAudibleMS         int64
+	InitialLowEnergyFrames int64
 }
 
 // HTTPStatusError captures non-200 responses returned by the synth HTTP API.
@@ -196,6 +202,8 @@ func (c *SynthClient) Synthesize(ctx context.Context, req SynthesizeRequest) (*S
 		return nil, fmt.Errorf("read tts synth synthesis response: %w", readErr)
 	}
 	sidecarTranscodeMS := parseTimingHeaderMillis(resp.Header, synthHeaderSidecarTranscodeMS)
+	firstAudibleMS := parseTimingHeaderMillis(resp.Header, synthHeaderFirstAudibleMS)
+	initialLowEnergyFrames := parseTimingHeaderMillis(resp.Header, synthHeaderInitialLowEnergy)
 	if resp.StatusCode != http.StatusOK {
 		return nil, &HTTPStatusError{Operation: "synthesize", StatusCode: resp.StatusCode, Body: string(body), SidecarTranscodeMS: sidecarTranscodeMS}
 	}
@@ -204,7 +212,7 @@ func (c *SynthClient) Synthesize(ctx context.Context, req SynthesizeRequest) (*S
 		contentType = "audio/wav"
 	}
 
-	return &SynthesizeResponse{Audio: body, ContentType: contentType, SidecarTranscodeMS: sidecarTranscodeMS}, nil
+	return &SynthesizeResponse{Audio: body, ContentType: contentType, SidecarTranscodeMS: sidecarTranscodeMS, FirstAudibleMS: firstAudibleMS, InitialLowEnergyFrames: initialLowEnergyFrames}, nil
 }
 
 // SynthesizeStream sends a bounded `/synthesize-stream` request and returns the streaming response body.
@@ -274,6 +282,8 @@ func (c *SynthClient) SynthesizeStream(ctx context.Context, req SynthesizeReques
 	}
 
 	sidecarTranscodeMS := parseTimingHeaderMillis(resp.Header, synthHeaderSidecarTranscodeMS)
+	firstAudibleMS := parseTimingHeaderMillis(resp.Header, synthHeaderFirstAudibleMS)
+	initialLowEnergyFrames := parseTimingHeaderMillis(resp.Header, synthHeaderInitialLowEnergy)
 	if resp.StatusCode != http.StatusOK {
 		if cancel != nil {
 			defer cancel()
@@ -295,7 +305,7 @@ func (c *SynthClient) SynthesizeStream(ctx context.Context, req SynthesizeReques
 		body = &cancelOnCloseReadCloser{body: resp.Body, cancel: cancel}
 	}
 
-	return &SynthesizeStreamResponse{Body: body, ContentType: contentType, SidecarTranscodeMS: sidecarTranscodeMS}, nil
+	return &SynthesizeStreamResponse{Body: body, ContentType: contentType, SidecarTranscodeMS: sidecarTranscodeMS, FirstAudibleMS: firstAudibleMS, InitialLowEnergyFrames: initialLowEnergyFrames}, nil
 }
 
 type synthStreamResult struct {

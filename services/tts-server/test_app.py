@@ -2,12 +2,14 @@ from __future__ import annotations
 
 import importlib
 import json
+import io
 import os
 import subprocess
 import sys
 import unittest
 import urllib.error
 import urllib.request
+import wave
 from importlib import import_module
 from pathlib import Path
 from unittest.mock import patch
@@ -57,6 +59,30 @@ def header_value(headers: dict[str, str], name: str) -> str:
 class AppUnitTest(unittest.TestCase):
     client = TestClient(app_module.app)
 
+    def build_test_wav(self, frame_amplitudes: list[int], *, sample_rate: int = 24000) -> bytes:
+        buffer = io.BytesIO()
+        with wave.open(buffer, "wb") as wav_file:
+            wav_file.setnchannels(1)
+            wav_file.setsampwidth(2)
+            wav_file.setframerate(sample_rate)
+            for amplitude in frame_amplitudes:
+                frame = int(amplitude).to_bytes(2, "little", signed=True) * int(sample_rate * app_module.PCM_ANALYSIS_FRAME_MS / 1000)
+                wav_file.writeframes(frame)
+        return buffer.getvalue()
+
+    def read_test_wav_frame_amplitudes(self, wav_audio: bytes) -> list[int]:
+        amplitudes: list[int] = []
+        with wave.open(io.BytesIO(wav_audio), "rb") as wav_file:
+            frame_samples = max(
+                1, int(wav_file.getframerate() * app_module.PCM_ANALYSIS_FRAME_MS / 1000)
+            )
+            while True:
+                chunk = wav_file.readframes(frame_samples)
+                if not chunk:
+                    break
+                amplitudes.append(int.from_bytes(chunk[:2], "little", signed=True))
+        return amplitudes
+
     def test_format_tts_event_escapes_structured_values(self) -> None:
         formatted = app_module.format_tts_event(
             "tts_playback",
@@ -82,6 +108,20 @@ class AppUnitTest(unittest.TestCase):
                 )
 
         self.assertEqual(15.0, value)
+        warning_mock.assert_called_once()
+
+    def test_resolve_bool_env_parses_access_log_toggle(self) -> None:
+        with patch.dict(os.environ, {"TTS_SERVER_ACCESS_LOG": "true"}):
+            self.assertTrue(app_module.resolve_bool_env("TTS_SERVER_ACCESS_LOG", False))
+        with patch.dict(os.environ, {"TTS_SERVER_ACCESS_LOG": "false"}):
+            self.assertFalse(app_module.resolve_bool_env("TTS_SERVER_ACCESS_LOG", True))
+
+    def test_resolve_bool_env_uses_default_for_invalid_values(self) -> None:
+        with patch.dict(os.environ, {"TTS_SERVER_ACCESS_LOG": "maybe"}):
+            with patch.object(app_module.logger, "warning") as warning_mock:
+                value = app_module.resolve_bool_env("TTS_SERVER_ACCESS_LOG", False)
+
+        self.assertFalse(value)
         warning_mock.assert_called_once()
 
     def test_resolve_float_env_uses_default_for_non_finite_values(self) -> None:
@@ -241,6 +281,121 @@ class AppUnitTest(unittest.TestCase):
 
         gtts_mock.assert_not_called()
 
+    def test_synthesize_gtts_trims_leading_then_trailing_audio(self) -> None:
+        calls: list[str] = []
+
+        class FakeGtts:
+            def __init__(self, **kwargs: object) -> None:
+                self.kwargs = kwargs
+
+            def write_to_fp(self, buffer: io.BytesIO) -> None:
+                calls.append("write_to_fp")
+                buffer.write(b"raw-mp3")
+
+        def fake_import_module(name: str):
+            self.assertEqual("gtts", name)
+            return type("FakeGTTSModule", (), {"gTTS": FakeGtts})()
+
+        def fake_transcode(audio: bytes, *, provider_name: str, content_type: str):
+            calls.append("transcode")
+            self.assertEqual(b"raw-mp3", audio)
+            self.assertEqual("gtts", provider_name)
+            self.assertEqual(app_module.MEDIA_TYPE_WAV, content_type)
+            return b"transcoded", 13
+
+        def fake_trim_leading(audio: bytes, content_type: str):
+            calls.append("leading")
+            self.assertEqual(b"transcoded", audio)
+            self.assertEqual(app_module.MEDIA_TYPE_WAV, content_type)
+            return (
+                b"leading-trimmed",
+                app_module.AudioProbeMetrics(first_audible_ms=24, initial_low_energy_frames=2),
+            )
+
+        def fake_trim_trailing(audio: bytes, content_type: str):
+            calls.append("trailing")
+            self.assertEqual(b"leading-trimmed", audio)
+            self.assertEqual(app_module.MEDIA_TYPE_WAV, content_type)
+            return b"final-audio"
+
+        with patch.object(app_module, "import_module", side_effect=fake_import_module):
+            with patch.object(app_module, "transcode_mp3_bytes", side_effect=fake_transcode):
+                with patch.object(
+                    app_module, "trim_leading_audio_safely", side_effect=fake_trim_leading
+                ):
+                    with patch.object(
+                        app_module, "trim_trailing_audio_safely", side_effect=fake_trim_trailing
+                    ):
+                        result = app_module.synthesize_gtts(
+                            TEST_TEXT, app_module.MEDIA_TYPE_WAV
+                        )
+
+        self.assertEqual(b"final-audio", result.audio)
+        self.assertEqual("gtts", result.provider_name)
+        self.assertEqual(13, result.sidecar_transcode_ms)
+        self.assertEqual(24, result.first_audible_ms)
+        self.assertEqual(2, result.initial_low_energy_frames)
+        self.assertEqual(["write_to_fp", "transcode", "leading", "trailing"], calls)
+
+    def test_synthesize_edge_trims_leading_then_trailing_audio(self) -> None:
+        calls: list[str] = []
+
+        class FakeCommunicate:
+            def __init__(self, **kwargs: object) -> None:
+                self.kwargs = kwargs
+
+            def save_sync(self, path: str) -> None:
+                calls.append("save_sync")
+                Path(path).write_bytes(b"raw-edge-mp3")
+
+        def fake_import_module(name: str):
+            self.assertEqual("edge_tts", name)
+            return type("FakeEdgeModule", (), {"Communicate": FakeCommunicate})()
+
+        def fake_transcode(audio: bytes, *, provider_name: str, content_type: str):
+            calls.append("transcode")
+            self.assertEqual(b"raw-edge-mp3", audio)
+            self.assertEqual("edge", provider_name)
+            self.assertEqual(app_module.MEDIA_TYPE_WAV, content_type)
+            return b"transcoded-edge", 19
+
+        def fake_trim_leading(audio: bytes, content_type: str):
+            calls.append("leading")
+            self.assertEqual(b"transcoded-edge", audio)
+            self.assertEqual(app_module.MEDIA_TYPE_WAV, content_type)
+            return (
+                b"leading-trimmed-edge",
+                app_module.AudioProbeMetrics(first_audible_ms=30, initial_low_energy_frames=3),
+            )
+
+        def fake_trim_trailing(audio: bytes, content_type: str):
+            calls.append("trailing")
+            self.assertEqual(b"leading-trimmed-edge", audio)
+            self.assertEqual(app_module.MEDIA_TYPE_WAV, content_type)
+            return b"final-edge-audio"
+
+        with patch.object(app_module, "import_module", side_effect=fake_import_module):
+            with patch.object(app_module, "transcode_mp3_bytes", side_effect=fake_transcode):
+                with patch.object(
+                    app_module, "trim_leading_audio_safely", side_effect=fake_trim_leading
+                ):
+                    with patch.object(
+                        app_module, "trim_trailing_audio_safely", side_effect=fake_trim_trailing
+                    ):
+                        result = app_module.synthesize_edge(
+                            TEST_TEXT,
+                            app_module.EDGE_VOICE_KEYS["edge-female"],
+                            1.0,
+                            app_module.MEDIA_TYPE_WAV,
+                        )
+
+        self.assertEqual(b"final-edge-audio", result.audio)
+        self.assertEqual("edge", result.provider_name)
+        self.assertEqual(19, result.sidecar_transcode_ms)
+        self.assertEqual(30, result.first_audible_ms)
+        self.assertEqual(3, result.initial_low_energy_frames)
+        self.assertEqual(["save_sync", "transcode", "leading", "trailing"], calls)
+
     def test_transcode_mp3_bytes_to_wav_binds_ffmpeg_timeout(self) -> None:
         with patch.object(app_module, "ffmpeg_path", return_value="ffmpeg"):
             with patch.object(
@@ -275,6 +430,135 @@ class AppUnitTest(unittest.TestCase):
             f"ffmpeg timed out transcoding edge audio to {app_module.MEDIA_TYPE_WAV}",
             str(exc_info.exception),
         )
+
+    def test_measure_audio_probe_metrics_detects_initial_low_energy_frames(self) -> None:
+        wav_audio = self.build_test_wav([0, 0, 600])
+        metrics = app_module.measure_audio_probe_metrics(wav_audio, app_module.MEDIA_TYPE_WAV)
+        self.assertEqual(40, metrics.first_audible_ms)
+        self.assertEqual(2, metrics.initial_low_energy_frames)
+
+    def test_measure_audio_probe_metrics_detects_immediate_audio(self) -> None:
+        wav_audio = self.build_test_wav([700, 700])
+        metrics = app_module.measure_audio_probe_metrics(wav_audio, app_module.MEDIA_TYPE_WAV)
+        self.assertEqual(0, metrics.first_audible_ms)
+        self.assertEqual(0, metrics.initial_low_energy_frames)
+
+    def test_audio_probe_does_not_depend_on_removed_audioop_module(self) -> None:
+        app_source = Path(app_module.__file__).read_text(encoding="utf-8")
+        self.assertNotIn("import audioop", app_source)
+
+    def test_pcm_rms_measures_signed_16_bit_samples_without_audioop(self) -> None:
+        chunk = (
+            (600).to_bytes(2, "little", signed=True) * 8
+            + (-600).to_bytes(2, "little", signed=True) * 8
+        )
+
+        self.assertEqual(600, app_module.pcm_rms(chunk, 2))
+
+    def test_detect_speech_start_frame_requires_consecutive_speech_frames(self) -> None:
+        wav_audio = self.build_test_wav([0, 0, 700, 700])
+
+        trim_frames = app_module.detect_speech_start_frame(wav_audio)
+
+        self.assertEqual(1, trim_frames)
+
+    def test_trim_leading_audio_safely_trims_wav_before_speech(self) -> None:
+        wav_audio = self.build_test_wav([0, 0, 0, 700, 700])
+
+        trimmed_audio, metrics = app_module.trim_leading_audio_safely(
+            wav_audio, app_module.MEDIA_TYPE_WAV
+        )
+
+        self.assertLess(len(trimmed_audio), len(wav_audio))
+        self.assertLessEqual(metrics.first_audible_ms, 20)
+        self.assertLessEqual(metrics.initial_low_energy_frames, 1)
+
+    def test_detect_trailing_silence_trim_frames_preserves_keep_padding(self) -> None:
+        wav_audio = self.build_test_wav([700, 700, 0, 0, 0, 0, 0, 0, 0, 0])
+
+        trim_frames = app_module.detect_trailing_silence_trim_frames(wav_audio)
+
+        self.assertEqual(2, trim_frames)
+
+    def test_trim_trailing_audio_safely_trims_wav_after_speech(self) -> None:
+        wav_audio = self.build_test_wav([700, 700, 0, 0, 0, 0, 0, 0, 0, 0])
+
+        trimmed_audio = app_module.trim_trailing_audio_safely(
+            wav_audio, app_module.MEDIA_TYPE_WAV
+        )
+
+        self.assertLess(len(trimmed_audio), len(wav_audio))
+        self.assertEqual([700, 700, 0, 0, 0, 0, 0, 0], self.read_test_wav_frame_amplitudes(trimmed_audio))
+
+    def test_trim_trailing_audio_safely_leaves_short_tail_unchanged(self) -> None:
+        for frame_amplitudes in ([700, 700], [700, 700, 0]):
+            with self.subTest(frame_amplitudes=frame_amplitudes):
+                wav_audio = self.build_test_wav(frame_amplitudes)
+
+                trimmed_audio = app_module.trim_trailing_audio_safely(
+                    wav_audio, app_module.MEDIA_TYPE_WAV
+                )
+
+                self.assertEqual(wav_audio, trimmed_audio)
+
+    def test_trim_trailing_audio_safely_leaves_low_energy_and_too_short_audio_unchanged(
+        self,
+    ) -> None:
+        for frame_amplitudes in ([0, 0, 0, 0, 0], [700, 0, 0, 0, 0, 0]):
+            with self.subTest(frame_amplitudes=frame_amplitudes):
+                wav_audio = self.build_test_wav(frame_amplitudes)
+
+                trimmed_audio = app_module.trim_trailing_audio_safely(
+                    wav_audio, app_module.MEDIA_TYPE_WAV
+                )
+
+                self.assertEqual(wav_audio, trimmed_audio)
+
+    def test_trim_trailing_audio_safely_returns_original_on_decode_failure(self) -> None:
+        audio = b"not-a-wav"
+
+        with patch.object(
+            app_module, "decode_audio_probe_wav", side_effect=app_module.ProviderFailureError("bad decode")
+        ):
+            trimmed_audio = app_module.trim_trailing_audio_safely(
+                audio, app_module.MEDIA_TYPE_WAV
+            )
+
+        self.assertEqual(audio, trimmed_audio)
+
+    def test_trim_trailing_audio_safely_returns_original_when_trim_is_empty(self) -> None:
+        wav_audio = self.build_test_wav([700, 700, 0, 0, 0, 0, 0, 0, 0, 0])
+
+        with patch.object(
+            app_module, "trim_trailing_wav_audio_frames", return_value=wav_audio
+        ):
+            trimmed_audio = app_module.trim_trailing_audio_safely(
+                wav_audio, app_module.MEDIA_TYPE_WAV
+            )
+
+        self.assertEqual(wav_audio, trimmed_audio)
+
+    def test_log_audio_probe_metrics_emits_structured_probe_fields(self) -> None:
+        with patch.object(app_module, "log_tts_event") as log_mock:
+            app_module.log_audio_probe_metrics(
+                voice_key="gtts-ko",
+                guild_id="guild-1",
+                message_id="message-1",
+                job_id="job-1",
+                synth_ms=200,
+                sidecar_transcode_ms=91,
+                provider_name="gtts",
+                metrics=app_module.AudioProbeMetrics(first_audible_ms=40, initial_low_energy_frames=2),
+                content_type=app_module.MEDIA_TYPE_WAV,
+            )
+
+        log_mock.assert_called_once()
+        call = log_mock.call_args
+        self.assertEqual(app_module.logging.DEBUG, call.args[0])
+        self.assertEqual("audio_probe", call.args[3])
+        self.assertEqual("40", call.args[4]["first_audible_ms"])
+        self.assertEqual("2", call.args[4]["initial_low_energy_frames"])
+        self.assertEqual("sidecar_pcm", call.args[4]["probe_boundary"])
 
     def test_transcode_mp3_bytes_to_wav_uses_in_memory_pipes(self) -> None:
         def fake_run(command: list[str], *args: object, **kwargs: object) -> object:
@@ -431,6 +715,8 @@ class AppUnitTest(unittest.TestCase):
                 provider_name="gtts",
                 sidecar_transcode_ms=14,
                 content_type=app_module.MEDIA_TYPE_OGG,
+                first_audible_ms=80,
+                initial_low_energy_frames=4,
             ),
         ) as synthesize_mock:
             response = self.client.post(
@@ -441,6 +727,8 @@ class AppUnitTest(unittest.TestCase):
 
         self.assertEqual(200, response.status_code)
         self.assertIn("audio/ogg", response.headers["content-type"])
+        self.assertEqual("80", response.headers["x-poolbot-first-audible-ms"])
+        self.assertEqual("4", response.headers["x-poolbot-initial-low-energy-frames"])
         synthesize_mock.assert_called_once_with(
             TEST_TEXT, "gtts-ko", 1.0, app_module.MEDIA_TYPE_OGG
         )
@@ -454,111 +742,64 @@ class AppUnitTest(unittest.TestCase):
                 provider_name="gtts",
                 sidecar_transcode_ms=11,
                 content_type=app_module.MEDIA_TYPE_OGG,
+                first_audible_ms=80,
+                initial_low_energy_frames=4,
             ),
         ) as synthesize_mock:
-            with self.client.stream(
-                "POST",
-                "/synthesize-stream",
-                json={"text": TEST_TEXT, "voice_key": "gtts-ko", "speed": 1.0},
-            ) as response:
-                body = b"".join(response.iter_bytes())
+            with patch.object(app_module, "log_audio_probe_metrics") as probe_mock:
+                with self.client.stream(
+                    "POST",
+                    "/synthesize-stream",
+                    json={"text": TEST_TEXT, "voice_key": "gtts-ko", "speed": 1.0},
+                ) as response:
+                    body = b"".join(response.iter_bytes())
 
         self.assertEqual(200, response.status_code)
         self.assertIn("audio/ogg", response.headers["content-type"])
         self.assertEqual("no", response.headers["x-accel-buffering"])
         self.assertEqual("11", response.headers["x-poolbot-sidecar-transcode-ms"])
+        self.assertEqual("80", response.headers["x-poolbot-first-audible-ms"])
+        self.assertEqual("4", response.headers["x-poolbot-initial-low-energy-frames"])
         self.assertTrue(body.startswith(b"OggS"))
         synthesize_mock.assert_called_once_with(
             TEST_TEXT, "gtts-ko", 1.0, app_module.MEDIA_TYPE_OGG
         )
+        probe_mock.assert_called_once()
 
-    def test_synthesize_stream_returns_progressive_ogg_for_edge_voices(self) -> None:
-        async def fake_stream_edge_ogg(
-            *, text: str, edge_voice: str, speed: float
-        ):
-            self.assertEqual(TEST_TEXT, text)
-            self.assertEqual(1.0, speed)
-            yield b"OggS"
-            yield edge_voice.encode("utf-8")
-
-        with patch.object(
-            app_module, "stream_edge_ogg", side_effect=fake_stream_edge_ogg
-        ) as stream_mock:
-            with patch.object(app_module, "synthesize_audio") as synthesize_mock:
+    def test_synthesize_stream_rejects_edge_voices_when_edge_is_buffered_first(self) -> None:
+        with patch.object(app_module, "synthesize_audio") as synthesize_mock:
+            with patch.object(app_module, "stream_edge_ogg") as stream_mock:
                 for voice_key in ("edge-female", "edge-male"):
                     with self.subTest(voice_key=voice_key):
-                        with self.client.stream(
-                            "POST",
+                        response = self.client.post(
                             "/synthesize-stream",
                             json={
                                 "text": TEST_TEXT,
                                 "voice_key": voice_key,
                                 "speed": 1.0,
                             },
-                        ) as response:
-                            body = b"".join(response.iter_bytes())
+                        )
 
-                    self.assertEqual(200, response.status_code)
-                    self.assertIn("audio/ogg", response.headers["content-type"])
-                    self.assertEqual("no", response.headers["x-accel-buffering"])
-                    self.assertEqual("0", response.headers["x-poolbot-sidecar-transcode-ms"])
-                    self.assertTrue(body.startswith(b"OggS"))
-                    self.assertIn(
-                        app_module.EDGE_VOICE_KEYS[voice_key].encode("utf-8"), body
-                    )
+                        self.assertEqual(409, response.status_code)
+                        self.assertEqual(
+                            {"error": "streaming synthesis not supported for voice_key"},
+                            response.json(),
+                        )
 
-        self.assertEqual(2, stream_mock.call_count)
         synthesize_mock.assert_not_called()
-
-    def test_synthesize_stream_returns_500_on_edge_local_configuration_error(
-        self,
-    ) -> None:
-        async def broken_stream_edge_ogg(**_kwargs: object):
-            raise app_module.LocalConfigurationError("ffmpeg is required for audio transcoding")
-            yield b""
-
-        with patch.object(app_module, "stream_edge_ogg", side_effect=broken_stream_edge_ogg):
-            response = self.client.post(
-                "/synthesize-stream",
-                json={"text": TEST_TEXT, "voice_key": "edge-female", "speed": 1.0},
-            )
-
-        self.assertEqual(500, response.status_code)
-        self.assertEqual(
-            {"error": "ffmpeg is required for audio transcoding"},
-            response.json(),
-        )
-
-    def test_synthesize_stream_returns_503_on_edge_provider_failure(self) -> None:
-        async def broken_stream_edge_ogg(**_kwargs: object):
-            raise app_module.ProviderFailureError("edge provider request failed", transcode_ms=17)
-            yield b""
-
-        with patch.object(app_module, "stream_edge_ogg", side_effect=broken_stream_edge_ogg):
-            response = self.client.post(
-                "/synthesize-stream",
-                json={"text": TEST_TEXT, "voice_key": "edge-male", "speed": 1.0},
-            )
-
-        self.assertEqual(503, response.status_code)
-        self.assertEqual(
-            {"error": "speech provider temporarily unavailable"},
-            response.json(),
-        )
-        self.assertEqual("17", response.headers["x-poolbot-sidecar-transcode-ms"])
+        stream_mock.assert_not_called()
 
     def test_synthesize_stream_rejects_non_streamable_voice(self) -> None:
-        with patch.object(app_module, "STREAMING_VOICE_KEYS", (app_module.GTTS_VOICE_KEY,)):
-            with patch.object(app_module, "synthesize_audio") as synthesize_mock:
-                with patch.object(app_module, "stream_edge_ogg") as stream_mock:
-                    response = self.client.post(
-                        "/synthesize-stream",
-                        json={
-                            "text": TEST_TEXT,
-                            "voice_key": "edge-female",
-                            "speed": 1.0,
-                        },
-                    )
+        with patch.object(app_module, "synthesize_audio") as synthesize_mock:
+            with patch.object(app_module, "stream_edge_ogg") as stream_mock:
+                response = self.client.post(
+                    "/synthesize-stream",
+                    json={
+                        "text": TEST_TEXT,
+                        "voice_key": "edge-female",
+                        "speed": 1.0,
+                    },
+                )
 
         self.assertEqual(409, response.status_code)
         self.assertEqual(
@@ -607,11 +848,11 @@ class AppUnitTest(unittest.TestCase):
         sentinel = "sentinel ffmpeg error"
 
         try:
-            readiness_module.FFMPEG_REQUIRED_ERROR = sentinel
+            setattr(readiness_module, "FFMPEG_REQUIRED_ERROR", sentinel)
             reloaded_app_module = importlib.reload(app_module)
             self.assertEqual(sentinel, reloaded_app_module.FFMPEG_REQUIRED_ERROR)
         finally:
-            readiness_module.FFMPEG_REQUIRED_ERROR = original
+            setattr(readiness_module, "FFMPEG_REQUIRED_ERROR", original)
             importlib.reload(app_module)
 
 

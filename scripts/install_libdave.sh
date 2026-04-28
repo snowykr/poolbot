@@ -1,0 +1,124 @@
+#!/bin/sh
+set -eu
+
+# Idempotently provision the native libdave package required by
+# github.com/disgoorg/godave/libdave's `#cgo pkg-config: dave` binding.
+#
+# Fast path: install a checksum-pinned prebuilt Linux x86_64 release asset.
+# Fallback: run a checksum-pinned upstream godave installer, which builds a
+# pinned libdave commit into $HOME/.local. Set FORCE_BUILD=1 to bypass the
+# prebuilt asset and audit against the immutable source commit.
+
+GODAVE_INSTALLER_COMMIT="${GODAVE_INSTALLER_COMMIT:-977ec02b706f6f09156138a3aa2c273f5daff565}"
+GODAVE_INSTALLER_SHA256="${GODAVE_INSTALLER_SHA256:-5f6e3021612a3e769d5118875e5d4b5bf6d5e26e10e5e69dfe53ccbb87e987bb}"
+LIBDAVE_COMMIT="${LIBDAVE_COMMIT:-d6874165b9a7c8d2cc59712c7aceaa8dffb189b4}"
+LIBDAVE_RELEASE_TAG="${LIBDAVE_RELEASE_TAG:-v1.1.0/cpp}"
+LIBDAVE_LINUX_X64_BORINGSSL_SHA256="${LIBDAVE_LINUX_X64_BORINGSSL_SHA256:-33157b8cbadcdd3c6cb4df3be18e8bbe7b86e3c65d57d0f1bc9dadc62a768d6a}"
+LOCAL_PREFIX="${LOCAL_PREFIX:-$HOME/.local}"
+LIBDAVE_REPO="https://github.com/discord/libdave"
+
+export PKG_CONFIG_PATH="$LOCAL_PREFIX/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
+export LD_LIBRARY_PATH="$LOCAL_PREFIX/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+export DYLD_LIBRARY_PATH="$LOCAL_PREFIX/lib${DYLD_LIBRARY_PATH:+:$DYLD_LIBRARY_PATH}"
+
+log() { printf '%s\n' "-> $*"; }
+fatal() { printf 'Error: %s\n' "$*" >&2; exit 1; }
+
+for cmd in curl chmod mktemp; do
+    command -v "$cmd" >/dev/null 2>&1 || fatal "Missing dependency: $cmd"
+done
+if command -v sha256sum >/dev/null 2>&1; then
+    verify_sha256() { printf '%s  %s\n' "$1" "$2" | sha256sum -c - >/dev/null; }
+elif command -v shasum >/dev/null 2>&1; then
+    verify_sha256() { printf '%s  %s\n' "$1" "$2" | shasum -a 256 -c - >/dev/null; }
+else
+    fatal "Missing dependency: sha256sum or shasum"
+fi
+
+generate_pkg_config() {
+    pc_dir="$LOCAL_PREFIX/lib/pkgconfig"
+    mkdir -p "$pc_dir"
+    cat > "$pc_dir/dave.pc" <<EOF_PC
+prefix=$LOCAL_PREFIX
+exec_prefix=\${prefix}
+libdir=\${exec_prefix}/lib
+includedir=\${prefix}/include
+
+Name: dave
+Description: Discord Audio & Video End-to-End Encryption (DAVE) Protocol
+Version: $LIBDAVE_RELEASE_TAG
+URL: $LIBDAVE_REPO
+Libs: -L\${libdir} -ldave -Wl,-rpath,\${libdir}
+Cflags: -I\${includedir}
+EOF_PC
+}
+
+if command -v pkg-config >/dev/null 2>&1 && [ -z "${FORCE_BUILD:-}" ]; then
+    if pkg-config --exists dave; then
+        log "libdave already available via pkg-config ($(pkg-config --modversion dave 2>/dev/null || printf 'unknown version'))"
+        exit 0
+    fi
+fi
+
+try_install_prebuilt() {
+    [ -z "${FORCE_BUILD:-}" ] || return 1
+    os="$(uname -s)"
+    arch="$(uname -m)"
+    case "$os:$arch" in
+        Linux:x86_64) asset="libdave-Linux-X64-boringssl.zip"; checksum="$LIBDAVE_LINUX_X64_BORINGSSL_SHA256" ;;
+        *) log "No pinned prebuilt libdave asset configured for $os/$arch; falling back to source build"; return 1 ;;
+    esac
+    command -v unzip >/dev/null 2>&1 || fatal "Missing dependency: unzip"
+
+    asset_url="$LIBDAVE_REPO/releases/download/$LIBDAVE_RELEASE_TAG/$asset"
+    zip_path="$(mktemp "${TMPDIR:-/tmp}/libdave_prebuilt.XXXXXX.zip")"
+    cleanup_zip() { rm -f "$zip_path"; }
+    trap cleanup_zip EXIT INT TERM
+
+    log "Downloading checksum-pinned prebuilt libdave asset from $asset_url"
+    curl -fsSL -o "$zip_path" "$asset_url"
+    verify_sha256 "$checksum" "$zip_path" || fatal "Prebuilt libdave asset checksum mismatch"
+
+    mkdir -p "$LOCAL_PREFIX/lib" "$LOCAL_PREFIX/include" "$LOCAL_PREFIX/lib/pkgconfig"
+    unzip -j -o "$zip_path" "include/dave/dave.h" -d "$LOCAL_PREFIX/include" >/dev/null
+    unzip -j -o "$zip_path" "lib/libdave.so" -d "$LOCAL_PREFIX/lib" >/dev/null
+    generate_pkg_config
+    pkg-config --exists dave || fatal "prebuilt libdave installed but pkg-config cannot find dave"
+    log "libdave prebuilt asset installed at $LOCAL_PREFIX"
+    exit 0
+}
+
+if ! try_install_prebuilt; then
+    :
+fi
+
+installer_url="https://raw.githubusercontent.com/disgoorg/godave/${GODAVE_INSTALLER_COMMIT}/scripts/libdave_install.sh"
+installer_path="$(mktemp "${TMPDIR:-/tmp}/libdave_install.XXXXXX")"
+cleanup_installer() { rm -f "$installer_path"; }
+trap cleanup_installer EXIT INT TERM
+
+log "Downloading pinned libdave installer from $installer_url"
+curl -fsSL -o "$installer_path" "$installer_url"
+verify_sha256 "$GODAVE_INSTALLER_SHA256" "$installer_path" || fatal "Pinned libdave installer checksum mismatch"
+chmod +x "$installer_path"
+
+source_home="$(mktemp -d "${TMPDIR:-/tmp}/libdave_home.XXXXXX")"
+cleanup_source_build() {
+    rm -f "$installer_path"
+    rm -rf "$source_home"
+}
+trap cleanup_source_build EXIT INT TERM
+
+mkdir -p "$LOCAL_PREFIX"
+ln -s "$LOCAL_PREFIX" "$source_home/.local"
+
+log "Installing libdave commit $LIBDAVE_COMMIT into $LOCAL_PREFIX"
+FORCE_BUILD="${FORCE_BUILD:-1}" \
+HOME="$source_home" \
+SHELL="${SHELL:-/bin/sh}" \
+NON_INTERACTIVE=1 \
+    "$installer_path" "$LIBDAVE_COMMIT"
+
+generate_pkg_config
+pkg-config --exists dave || fatal "libdave installer completed but pkg-config cannot find dave"
+log "libdave pkg-config metadata is available at $LOCAL_PREFIX/lib/pkgconfig/dave.pc"

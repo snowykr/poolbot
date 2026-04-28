@@ -23,9 +23,13 @@ audible playback lagged behind queued transport drain.
 
 - Buffered playback and streaming playback now wait for transport backlog drain before they report
   playback completion or allow the next queued job to begin.
+- Buffered sidecar synthesis trims a conservative trailing low-energy tail after the existing
+  leading trim, and gTTS chunked stream playback inherits that buffered synthesis behavior.
 - Transport-backed connections advertise `DelaySpeakingUntilFirstOpusSend() == true`, and the
   playback layer skips explicit pre-speak on those connections.
 - Speaking state cleanup only sends `Speaking(false)` after speaking was actually asserted.
+- Each played message now follows the local boundary contract: final audio drain, `Speaking(false)`,
+  a short local inter-cycle dwell, then the next queued message may start.
 - Transport drain waiting is bounded so a wedged sender clears the guild session instead of
   hanging the queue indefinitely, but the bound now scales with the observed pending Opus backlog
   so legitimate slow drain does not get misclassified as failure.
@@ -40,6 +44,10 @@ audible playback lagged behind queued transport drain.
   starts.
 - Buffered transport-backed playback does not pre-signal speaking before the first real send.
 - Streaming transport-backed playback does not pre-signal speaking before the first real send.
+- Edge voices now default to the buffered synth path, so the same conservative trailing-trim
+  behavior applies there as well.
+- E2E transition tracking records ordered speaking start/stop transitions as evidence for the local
+  contract, without treating remote Discord UI acknowledgement as deterministic.
 - Drain-timeout recovery clears the session instead of wedging the guild worker.
 - Transport wrapper coverage includes pending-frame counting and transport-ready/dead-channel
   behavior.
@@ -73,6 +81,5 @@ outcomes. The key generated files are:
 - `.sisyphus/evidence/task-11-cold.json`
 - `.sisyphus/evidence/task-11-backlog.json`
 - `.sisyphus/evidence/task-11-verification.json`
-- `.sisyphus/evidence/task-5-edge-streaming.json`
 
 GitHub CI uploads those files as the `tts-latency-evidence` artifact.

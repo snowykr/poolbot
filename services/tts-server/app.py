@@ -12,6 +12,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import wave
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Final, Mapping
@@ -50,6 +51,21 @@ def resolve_log_level(raw_level: str | None) -> int:
         return level_value
 
     return logging.INFO
+
+
+def resolve_bool_env(name: str, default: bool) -> bool:
+    raw_value = os.getenv(name)
+    if raw_value is None:
+        return default
+
+    normalized = raw_value.strip().lower()
+    if normalized in {"1", "true", "yes", "on"}:
+        return True
+    if normalized in {"0", "false", "no", "off"}:
+        return False
+
+    logger.warning("invalid %s=%r; using default %s", name, raw_value, default)
+    return default
 
 
 logging.basicConfig(
@@ -101,7 +117,7 @@ EDGE_VOICE_KEYS: Final[dict[str, str]] = {
 }
 GTTS_VOICE_KEY = "gtts-ko"
 SUPPORTED_VOICE_KEYS = tuple((*EDGE_VOICE_KEYS.keys(), GTTS_VOICE_KEY))
-STREAMING_VOICE_KEYS = (GTTS_VOICE_KEY, *EDGE_VOICE_KEYS.keys())
+STREAMING_VOICE_KEYS = (GTTS_VOICE_KEY,)
 GTTS_LANGUAGE = "ko"
 GTTS_TLD = os.getenv("TTS_SERVER_GTTS_TLD", "co.kr")
 GTTS_TIMEOUT = (
@@ -117,11 +133,21 @@ MIN_SPEED = 0.8
 MAX_SPEED = 1.2
 MAX_TEXT_LENGTH = 166
 SIDECAREVENT = "tts_playback"
+ROUTINE_TTS_LOG_LEVEL = logging.DEBUG
 TIMING_HEADER_SYNTH_MS = "X-PoolBot-Synth-Ms"
 TIMING_HEADER_SIDECAR_TRANSCODE_MS = "X-PoolBot-Sidecar-Transcode-Ms"
+TIMING_HEADER_FIRST_AUDIBLE_MS = "X-PoolBot-First-Audible-Ms"
+TIMING_HEADER_INITIAL_LOW_ENERGY_FRAMES = "X-PoolBot-Initial-Low-Energy-Frames"
 MEDIA_TYPE_WAV = "audio/wav"
 MEDIA_TYPE_OGG = "audio/ogg"
 stream_edge_ogg = streaming_module.stream_edge_ogg
+PCM_ANALYSIS_FRAME_MS = 20
+PCM_AUDIBLE_RMS_THRESHOLD = 256
+PCM_SPEECH_RMS_THRESHOLD = 512
+PCM_SPEECH_CONSECUTIVE_FRAMES = 2
+PCM_SPEECH_PREROLL_FRAMES = 1
+TRAILING_KEEP_PADDING_FRAMES = 6
+TRAILING_MAX_TRIM_FRAMES = 75
 
 
 class SynthesizerError(Exception):
@@ -148,6 +174,35 @@ class SynthesizeResult:
     provider_name: str
     sidecar_transcode_ms: int
     content_type: str
+    first_audible_ms: int = 0
+    initial_low_energy_frames: int = 0
+
+
+@dataclass(frozen=True)
+class AudioProbeMetrics:
+    first_audible_ms: int = 0
+    initial_low_energy_frames: int = 0
+
+
+def pcm_rms(fragment: bytes, sample_width: int) -> int:
+    if sample_width <= 0:
+        raise ValueError("sample_width must be positive")
+
+    sample_count = len(fragment) // sample_width
+    if sample_count == 0:
+        return 0
+
+    usable_bytes = sample_count * sample_width
+    square_sum = 0
+    for offset in range(0, usable_bytes, sample_width):
+        sample = int.from_bytes(
+            fragment[offset : offset + sample_width],
+            "little",
+            signed=True,
+        )
+        square_sum += sample * sample
+
+    return int(math.sqrt(square_sum / sample_count))
 
 
 def format_tts_event(
@@ -199,11 +254,15 @@ def build_tts_log_fields(
     synth_ms: int = 0,
     sidecar_transcode_ms: int = 0,
     provider_name: str = "",
+    first_audible_ms: int = 0,
+    initial_low_energy_frames: int = 0,
 ) -> dict[str, str]:
     return {
         "guild_id": guild_id.strip(),
         "job_id": job_id.strip(),
         "message_id": message_id.strip(),
+        "first_audible_ms": str(max(0, first_audible_ms)),
+        "initial_low_energy_frames": str(max(0, initial_low_energy_frames)),
         "sidecar_transcode_ms": str(max(0, sidecar_transcode_ms)),
         "synth_ms": str(max(0, synth_ms)),
         "voice_key": voice_key.strip(),
@@ -211,10 +270,300 @@ def build_tts_log_fields(
     }
 
 
+def decode_audio_probe_wav(audio: bytes, content_type: str) -> bytes:
+    if content_type == MEDIA_TYPE_WAV:
+        return audio
+    if content_type != MEDIA_TYPE_OGG:
+        raise LocalConfigurationError(f"unsupported audio probe content type: {content_type}")
+    ffmpeg_binary = ffmpeg_path()
+    if ffmpeg_binary is None:
+        raise LocalConfigurationError(FFMPEG_REQUIRED_ERROR)
+    try:
+        completed = subprocess.run(
+            [
+                ffmpeg_binary,
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-y",
+                "-i",
+                "pipe:0",
+                "-acodec",
+                "pcm_s16le",
+                "-ac",
+                "1",
+                "-ar",
+                "24000",
+                "-f",
+                "wav",
+                "pipe:1",
+            ],
+            check=True,
+            input=audio,
+            capture_output=True,
+            timeout=FFMPEG_TIMEOUT_SECONDS,
+        )
+    except subprocess.CalledProcessError as exc:
+        stderr = exc.stderr.decode("utf-8", errors="ignore").strip()
+        raise ProviderFailureError(f"ffmpeg failed to decode audio probe wav: {stderr}") from exc
+    except subprocess.TimeoutExpired as exc:
+        raise ProviderFailureError("ffmpeg timed out decoding audio probe wav") from exc
+    return completed.stdout
+
+
+def measure_audio_probe_metrics(audio: bytes, content_type: str) -> AudioProbeMetrics:
+    wav_audio = decode_audio_probe_wav(audio, content_type)
+    with wave.open(io.BytesIO(wav_audio), "rb") as wav_file:
+        frame_samples = max(1, int(wav_file.getframerate() * PCM_ANALYSIS_FRAME_MS / 1000))
+        low_energy_frames = 0
+        frame_index = 0
+        while True:
+            chunk = wav_file.readframes(frame_samples)
+            if not chunk:
+                return AudioProbeMetrics(first_audible_ms=0, initial_low_energy_frames=low_energy_frames)
+            if pcm_rms(chunk, wav_file.getsampwidth()) >= PCM_AUDIBLE_RMS_THRESHOLD:
+                return AudioProbeMetrics(first_audible_ms=frame_index * PCM_ANALYSIS_FRAME_MS, initial_low_energy_frames=low_energy_frames)
+            low_energy_frames += 1
+            frame_index += 1
+
+
+def detect_speech_start_frame(wav_audio: bytes) -> int:
+    with wave.open(io.BytesIO(wav_audio), "rb") as wav_file:
+        frame_samples = max(1, int(wav_file.getframerate() * PCM_ANALYSIS_FRAME_MS / 1000))
+        consecutive = 0
+        frame_index = 0
+        while True:
+            chunk = wav_file.readframes(frame_samples)
+            if not chunk:
+                return 0
+            if pcm_rms(chunk, wav_file.getsampwidth()) >= PCM_SPEECH_RMS_THRESHOLD:
+                consecutive += 1
+                if consecutive >= PCM_SPEECH_CONSECUTIVE_FRAMES:
+                    speech_start = frame_index - consecutive + 1
+                    return max(0, speech_start - PCM_SPEECH_PREROLL_FRAMES)
+            else:
+                consecutive = 0
+            frame_index += 1
+
+
+def trim_wav_audio_frames(wav_audio: bytes, trim_frames: int) -> bytes:
+    if trim_frames <= 0:
+        return wav_audio
+    with wave.open(io.BytesIO(wav_audio), "rb") as wav_file:
+        nchannels = wav_file.getnchannels()
+        sampwidth = wav_file.getsampwidth()
+        framerate = wav_file.getframerate()
+        frame_samples = max(1, int(wav_file.getframerate() * PCM_ANALYSIS_FRAME_MS / 1000))
+        bytes_per_frame = frame_samples * sampwidth * nchannels
+        payload = wav_file.readframes(wav_file.getnframes())
+    trim_bytes = min(len(payload), trim_frames * bytes_per_frame)
+    trimmed_payload = payload[trim_bytes:]
+    if not trimmed_payload:
+        return wav_audio
+    output = io.BytesIO()
+    with wave.open(output, "wb") as trimmed_wav:
+        trimmed_wav.setnchannels(nchannels)
+        trimmed_wav.setsampwidth(sampwidth)
+        trimmed_wav.setframerate(framerate)
+        trimmed_wav.writeframes(trimmed_payload)
+    return output.getvalue()
+
+
+def trim_trailing_wav_audio_frames(wav_audio: bytes, trim_frames: int) -> bytes:
+    if trim_frames <= 0:
+        return wav_audio
+    with wave.open(io.BytesIO(wav_audio), "rb") as wav_file:
+        nchannels = wav_file.getnchannels()
+        sampwidth = wav_file.getsampwidth()
+        framerate = wav_file.getframerate()
+        frame_samples = max(1, int(wav_file.getframerate() * PCM_ANALYSIS_FRAME_MS / 1000))
+        bytes_per_frame = frame_samples * sampwidth * nchannels
+        payload = wav_file.readframes(wav_file.getnframes())
+    trim_bytes = min(len(payload), trim_frames * bytes_per_frame)
+    trimmed_payload = payload[: len(payload) - trim_bytes]
+    if not trimmed_payload:
+        return wav_audio
+    output = io.BytesIO()
+    with wave.open(output, "wb") as trimmed_wav:
+        trimmed_wav.setnchannels(nchannels)
+        trimmed_wav.setsampwidth(sampwidth)
+        trimmed_wav.setframerate(framerate)
+        trimmed_wav.writeframes(trimmed_payload)
+    return output.getvalue()
+
+
+def detect_trailing_silence_trim_frames(wav_audio: bytes) -> int:
+    with wave.open(io.BytesIO(wav_audio), "rb") as wav_file:
+        frame_samples = max(1, int(wav_file.getframerate() * PCM_ANALYSIS_FRAME_MS / 1000))
+        nchannels = wav_file.getnchannels()
+        sampwidth = wav_file.getsampwidth()
+        payload = wav_file.readframes(wav_file.getnframes())
+        if not payload:
+            return 0
+
+        bytes_per_frame = frame_samples * sampwidth * nchannels
+        total_frames = max(1, math.ceil(len(payload) / bytes_per_frame))
+        trailing_low_energy_frames = 0
+
+        for frame_index in range(total_frames - 1, -1, -1):
+            start = frame_index * bytes_per_frame
+            chunk = payload[start : start + bytes_per_frame]
+            if pcm_rms(chunk, sampwidth) >= PCM_AUDIBLE_RMS_THRESHOLD:
+                break
+            trailing_low_energy_frames = min(
+                trailing_low_energy_frames + 1,
+                TRAILING_KEEP_PADDING_FRAMES + TRAILING_MAX_TRIM_FRAMES,
+            )
+        else:
+            return 0
+
+        return min(
+            max(trailing_low_energy_frames - TRAILING_KEEP_PADDING_FRAMES, 0),
+            TRAILING_MAX_TRIM_FRAMES,
+        )
+
+
+def transcode_wav_bytes(wav_audio: bytes, content_type: str) -> bytes:
+    if content_type == MEDIA_TYPE_WAV:
+        return wav_audio
+    if content_type != MEDIA_TYPE_OGG:
+        raise LocalConfigurationError(f"unsupported trim content type: {content_type}")
+    ffmpeg_binary = ffmpeg_path()
+    if ffmpeg_binary is None:
+        raise LocalConfigurationError(FFMPEG_REQUIRED_ERROR)
+    try:
+        completed = subprocess.run(
+            [
+                ffmpeg_binary,
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-y",
+                "-i",
+                "pipe:0",
+                "-ac",
+                "2",
+                "-ar",
+                "48000",
+                "-c:a",
+                "libopus",
+                "-application",
+                "voip",
+                "-frame_duration",
+                "20",
+                "-f",
+                "ogg",
+                "pipe:1",
+            ],
+            check=True,
+            input=wav_audio,
+            capture_output=True,
+            timeout=FFMPEG_TIMEOUT_SECONDS,
+        )
+    except subprocess.CalledProcessError as exc:
+        stderr = exc.stderr.decode("utf-8", errors="ignore").strip()
+        raise ProviderFailureError(f"ffmpeg failed to trim audio to {content_type}: {stderr}") from exc
+    except subprocess.TimeoutExpired as exc:
+        raise ProviderFailureError(f"ffmpeg timed out trimming audio to {content_type}") from exc
+    return completed.stdout
+
+
+def trim_leading_audio_safely(audio: bytes, content_type: str) -> tuple[bytes, AudioProbeMetrics]:
+    try:
+        wav_audio = decode_audio_probe_wav(audio, content_type)
+        trim_frames = detect_speech_start_frame(wav_audio)
+        if trim_frames <= 0:
+            metrics = measure_audio_probe_metrics_safely(audio, content_type)
+            return audio, metrics
+        trimmed_wav = trim_wav_audio_frames(wav_audio, trim_frames)
+        trimmed_audio = transcode_wav_bytes(trimmed_wav, content_type)
+        metrics = measure_audio_probe_metrics_safely(trimmed_audio, content_type)
+        return trimmed_audio, metrics
+    except Exception:
+        logger.warning("leading audio trim unavailable", exc_info=True)
+        metrics = measure_audio_probe_metrics_safely(audio, content_type)
+        return audio, metrics
+
+
+def trim_trailing_audio_safely(audio: bytes, content_type: str) -> bytes:
+    try:
+        wav_audio = decode_audio_probe_wav(audio, content_type)
+        trim_frames = detect_trailing_silence_trim_frames(wav_audio)
+        if trim_frames <= 0:
+            return audio
+        trimmed_wav = trim_trailing_wav_audio_frames(wav_audio, trim_frames)
+        if trimmed_wav == wav_audio:
+            return audio
+        return transcode_wav_bytes(trimmed_wav, content_type)
+    except Exception:
+        logger.warning("trailing audio trim unavailable", exc_info=True)
+        return audio
+
+
+def measure_audio_probe_metrics_safely(audio: bytes, content_type: str) -> AudioProbeMetrics:
+    try:
+        return measure_audio_probe_metrics(audio, content_type)
+    except Exception:
+        logger.warning("audio probe metrics unavailable", exc_info=True)
+        return AudioProbeMetrics()
+
+
+def log_audio_probe_metrics(
+    *,
+    voice_key: str,
+    guild_id: str,
+    message_id: str,
+    job_id: str,
+    synth_ms: int,
+    sidecar_transcode_ms: int,
+    provider_name: str,
+    metrics: AudioProbeMetrics,
+    content_type: str,
+) -> None:
+    log_tts_event(
+        ROUTINE_TTS_LOG_LEVEL,
+        SIDECAREVENT,
+        "success",
+        "audio_probe",
+        {
+            **build_tts_log_fields(
+                voice_key=voice_key,
+                guild_id=guild_id,
+                message_id=message_id,
+                job_id=job_id,
+                synth_ms=synth_ms,
+                sidecar_transcode_ms=sidecar_transcode_ms,
+                provider_name=provider_name,
+                first_audible_ms=metrics.first_audible_ms,
+                initial_low_energy_frames=metrics.initial_low_energy_frames,
+            ),
+            "probe_boundary": "sidecar_pcm",
+            "content_type": content_type,
+        },
+    )
+
+
 def timing_headers(*, synth_ms: int, sidecar_transcode_ms: int) -> dict[str, str]:
+    return timing_headers_with_audio_probe(
+        synth_ms=synth_ms,
+        sidecar_transcode_ms=sidecar_transcode_ms,
+        first_audible_ms=0,
+        initial_low_energy_frames=0,
+    )
+
+
+def timing_headers_with_audio_probe(
+    *,
+    synth_ms: int,
+    sidecar_transcode_ms: int,
+    first_audible_ms: int,
+    initial_low_energy_frames: int,
+) -> dict[str, str]:
     return {
         TIMING_HEADER_SYNTH_MS: str(max(0, synth_ms)),
         TIMING_HEADER_SIDECAR_TRANSCODE_MS: str(max(0, sidecar_transcode_ms)),
+        TIMING_HEADER_FIRST_AUDIBLE_MS: str(max(0, first_audible_ms)),
+        TIMING_HEADER_INITIAL_LOW_ENERGY_FRAMES: str(max(0, initial_low_energy_frames)),
     }
 
 
@@ -336,11 +685,15 @@ def synthesize_edge(
         audio, sidecar_transcode_ms = transcode_mp3_bytes(
             mp3_path.read_bytes(), provider_name="edge", content_type=content_type
         )
+        audio, metrics = trim_leading_audio_safely(audio, content_type)
+        audio = trim_trailing_audio_safely(audio, content_type)
         return SynthesizeResult(
             audio=audio,
             provider_name="edge",
             sidecar_transcode_ms=sidecar_transcode_ms,
             content_type=content_type,
+            first_audible_ms=metrics.first_audible_ms,
+            initial_low_energy_frames=metrics.initial_low_energy_frames,
         )
     finally:
         mp3_path.unlink(missing_ok=True)
@@ -364,11 +717,15 @@ def synthesize_gtts(text: str, content_type: str) -> SynthesizeResult:
     audio, sidecar_transcode_ms = transcode_mp3_bytes(
         buffer.getvalue(), provider_name="gtts", content_type=content_type
     )
+    audio, metrics = trim_leading_audio_safely(audio, content_type)
+    audio = trim_trailing_audio_safely(audio, content_type)
     return SynthesizeResult(
         audio=audio,
         provider_name="gtts",
         sidecar_transcode_ms=sidecar_transcode_ms,
         content_type=content_type,
+        first_audible_ms=metrics.first_audible_ms,
+        initial_low_energy_frames=metrics.initial_low_energy_frames,
     )
 
 
@@ -641,7 +998,7 @@ async def synthesize(request: FastAPIRequest):
 
     synth_ms = elapsed_ms(request_started_at)
     log_tts_event(
-        logging.INFO,
+        ROUTINE_TTS_LOG_LEVEL,
         SIDECAREVENT,
         "success",
         "synth_success",
@@ -653,14 +1010,29 @@ async def synthesize(request: FastAPIRequest):
             synth_ms=synth_ms,
             sidecar_transcode_ms=result.sidecar_transcode_ms,
             provider_name=result.provider_name,
+            first_audible_ms=result.first_audible_ms,
+            initial_low_energy_frames=result.initial_low_energy_frames,
         ),
+    )
+    log_audio_probe_metrics(
+        voice_key=voice_key,
+        guild_id=guild_id,
+        message_id=message_id,
+        job_id=job_id,
+        synth_ms=synth_ms,
+        sidecar_transcode_ms=result.sidecar_transcode_ms,
+        provider_name=result.provider_name,
+        metrics=AudioProbeMetrics(first_audible_ms=result.first_audible_ms, initial_low_energy_frames=result.initial_low_energy_frames),
+        content_type=result.content_type,
     )
     return Response(
         content=result.audio,
         media_type=result.content_type,
-        headers=timing_headers(
+        headers=timing_headers_with_audio_probe(
             synth_ms=synth_ms,
             sidecar_transcode_ms=result.sidecar_transcode_ms,
+            first_audible_ms=result.first_audible_ms,
+            initial_low_energy_frames=result.initial_low_energy_frames,
         ),
     )
 
@@ -785,7 +1157,7 @@ async def synthesize_stream(request: FastAPIRequest):
 
         synth_ms = elapsed_ms(request_started_at)
         log_tts_event(
-            logging.INFO,
+            ROUTINE_TTS_LOG_LEVEL,
             SIDECAREVENT,
             "success",
             "synth_success",
@@ -797,15 +1169,30 @@ async def synthesize_stream(request: FastAPIRequest):
                 synth_ms=synth_ms,
                 sidecar_transcode_ms=result.sidecar_transcode_ms,
                 provider_name=result.provider_name,
+                first_audible_ms=result.first_audible_ms,
+                initial_low_energy_frames=result.initial_low_energy_frames,
             ),
+        )
+        log_audio_probe_metrics(
+            voice_key=voice_key,
+            guild_id=guild_id,
+            message_id=message_id,
+            job_id=job_id,
+            synth_ms=synth_ms,
+            sidecar_transcode_ms=result.sidecar_transcode_ms,
+            provider_name=result.provider_name,
+            metrics=AudioProbeMetrics(first_audible_ms=result.first_audible_ms, initial_low_energy_frames=result.initial_low_energy_frames),
+            content_type=result.content_type,
         )
         return StreamingResponse(
             iter_streaming_audio(result.audio),
             media_type=result.content_type,
             headers={
-                **timing_headers(
+                **timing_headers_with_audio_probe(
                     synth_ms=synth_ms,
                     sidecar_transcode_ms=result.sidecar_transcode_ms,
+                    first_audible_ms=result.first_audible_ms,
+                    initial_low_energy_frames=result.initial_low_energy_frames,
                 ),
                 "X-Accel-Buffering": "no",
             },
@@ -943,7 +1330,7 @@ async def synthesize_stream(request: FastAPIRequest):
 
     synth_ms = elapsed_ms(request_started_at)
     log_tts_event(
-        logging.INFO,
+        ROUTINE_TTS_LOG_LEVEL,
         SIDECAREVENT,
         "success",
         "synth_success",
@@ -972,4 +1359,5 @@ if __name__ == "__main__":
         app,
         host=os.getenv("TTS_SERVER_HOST", DEFAULT_HOST),
         port=int(os.getenv("TTS_SERVER_PORT", DEFAULT_PORT)),
+        access_log=resolve_bool_env("TTS_SERVER_ACCESS_LOG", False),
     )

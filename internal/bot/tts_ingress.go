@@ -60,29 +60,53 @@ const (
 )
 
 type ttsIngressJob struct {
-	GuildID              string
-	TextChannelID        string
-	MessageID            string
-	JobID                string
-	AuthorID             string
-	NormalizedText       string
-	TargetVoiceChannelID string
-	VoiceKey             string
-	ConfigGeneration     int64
-	IngressStartedAt     time.Time
-	EnqueuedAt           time.Time
-	PlaybackStartedAt    time.Time
-	IngressMS            int64
-	QueueWaitMS          int64
-	ReadyMS              int64
-	JoinMS               int64
-	SynthMS              int64
-	SidecarTranscodeMS   int64
-	EncodeMS             int64
-	PacketParseMS        int64
-	TimeToFirstSendMS    int64
-	InterJobGapMS        int64
-	ConfigLookupSource   string
+	GuildID                               string
+	TextChannelID                         string
+	MessageID                             string
+	JobID                                 string
+	AuthorID                              string
+	NormalizedText                        string
+	TargetVoiceChannelID                  string
+	VoiceKey                              string
+	ConfigGeneration                      int64
+	IngressStartedAt                      time.Time
+	EnqueuedAt                            time.Time
+	PlaybackStartedAt                     time.Time
+	speakingSignaledAt                    time.Time
+	streamOpenedAt                        time.Time
+	firstStreamBodyByteAt                 time.Time
+	firstCompleteOpusPacketAt             time.Time
+	firstNonDTXOpusPacketAt               time.Time
+	IngressMS                             int64
+	QueueWaitMS                           int64
+	ReadyMS                               int64
+	JoinMS                                int64
+	SynthMS                               int64
+	SidecarTranscodeMS                    int64
+	EncodeMS                              int64
+	PacketParseMS                         int64
+	TimeToStreamOpenMS                    int64
+	StreamOpenToFirstBodyByteMS           int64
+	FirstBodyByteToFirstOpusPacketMS      int64
+	FirstSendOpusFrameMS                  int64
+	TimeToFirstNonDTXOpusPacketMS         int64
+	SidecarFirstAudibleMS                 int64
+	SidecarInitialLowEnergyFrames         int64
+	InitialDTXPacketCount                 int64
+	FirstPacketWasDTX                     bool
+	TimeToSpeakingSignalMS                int64
+	TimeToFirstSendMS                     int64
+	TimeToFirstTransportEgressMS          int64
+	TimeToLastTransportEgressMS           int64
+	SpeakingToFirstTransportEgressMS      int64
+	SpeakingToFirstNonDTXOpusPacketMS     int64
+	TransportDrainMS                      int64
+	TransportInitialPendingFrames         int64
+	InterJobGapMS                         int64
+	VoiceConnectionGeneration             int64
+	WarmVoiceConnectionReused             bool
+	DiagnosticVoiceReconnectBeforeAttempt bool
+	ConfigLookupSource                    string
 }
 
 type ttsIngressDropLogContext struct {
@@ -117,7 +141,7 @@ func (b *Bot) handleTTSIngress(s *discordgo.Session, m *discordgo.MessageCreate)
 		logTTSEvent(ttsLogLevelWarn, ttsLogEventAdmission, ttsLogOutcomeDrop, reason, ttsPlaybackLogFields(job, map[string]string{"error": err.Error()}))
 		return
 	}
-	logTTSEvent(ttsLogLevelInfo, ttsLogEventAdmission, ttsLogOutcomeAccept, ttsLogReasonAccepted, ttsPlaybackLogFields(job, nil))
+	logTTSEvent(ttsLogLevelDebug, ttsLogEventAdmission, ttsLogOutcomeAccept, ttsLogReasonAccepted, ttsPlaybackLogFields(job, nil))
 }
 
 func (b *Bot) buildTTSIngressJob(s *discordgo.Session, m *discordgo.MessageCreate) (*ttsIngressJob, ttsIngressDropReason, *ttsIngressDropLogContext, error) {
@@ -135,7 +159,7 @@ func (b *Bot) buildTTSIngressJob(s *discordgo.Session, m *discordgo.MessageCreat
 	if m.Author == nil {
 		return nil, ttsIngressDropReasonSystem, nil, nil
 	}
-	if m.Author.Bot {
+	if m.Author.Bot && !b.isAllowedTTSE2EBotAuthor(m.Author.ID) {
 		return nil, ttsIngressDropReasonBotAuthor, nil, nil
 	}
 	if !ttsIngressMessageTypeSupported(m.Type) {
@@ -248,6 +272,17 @@ func (b *Bot) buildTTSIngressJob(s *discordgo.Session, m *discordgo.MessageCreat
 		VoiceKey:             voiceKey,
 		ConfigGeneration:     configGeneration,
 	}, "", nil, nil
+}
+
+func (b *Bot) isAllowedTTSE2EBotAuthor(userID string) bool {
+	if b == nil || b.config == nil {
+		return false
+	}
+	allowedUserID := strings.TrimSpace(b.config.TTSE2EAllowedBotAuthorID)
+	if allowedUserID == "" {
+		return false
+	}
+	return strings.TrimSpace(userID) == allowedUserID
 }
 
 func (b *Bot) normalizeTTSMessageContent(guildID string, message *discordgo.Message) string {

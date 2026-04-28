@@ -15,6 +15,7 @@ import (
 	"github.com/bwmarrin/discordgo"
 	"poolbot/internal/config"
 	"poolbot/internal/database"
+	"poolbot/internal/disgovoice"
 	"poolbot/internal/logger"
 	"poolbot/internal/models"
 )
@@ -55,6 +56,7 @@ type Bot struct {
 	config                         *config.Config
 	db                             *database.Database
 	session                        *discordgo.Session
+	ttsDisgoVoiceManager           disgovoice.Manager
 	cleanupTasks                   map[string]*CleanupTask
 	cleanupTaskStops               map[string]int
 	cleanupTasksMux                sync.RWMutex
@@ -77,6 +79,7 @@ type Bot struct {
 	timerQueueRecoveryDispatchSig  chan struct{}
 	timerQueueRecoveryDispatchOnce sync.Once
 	ttsSessionManager              *ttsSessionManager
+	ttsDisgoVoiceManagerMux        sync.Mutex
 	ttsSessionManagerMux           sync.Mutex
 	ttsChannelConfigCache          *ttsChannelConfigCache
 	ttsReadinessCache              *ttsReadinessCache
@@ -507,6 +510,7 @@ func New(cfg *config.Config, db *database.Database) (*Bot, error) {
 	session.AddHandler(bot.onResumed)
 	session.AddHandler(bot.onMessageCreate)
 	session.AddHandler(bot.onVoiceStateUpdate)
+	session.AddHandler(bot.onVoiceServerUpdate)
 	session.AddHandler(bot.onGuildCreate)
 	session.AddHandler(bot.onInteractionCreate)
 
@@ -654,6 +658,7 @@ func (b *Bot) Stop() {
 	b.ttsAccessInterestedGuildsMux.Unlock()
 
 	b.shutdownTTSSessionManager()
+	b.shutdownTTSDisgoVoiceManager()
 
 	// Cancel all tasks outside the lock
 	for _, task := range tasks {
@@ -696,6 +701,10 @@ func (b *Bot) onResumed(_ *discordgo.Session, event *discordgo.Resumed) {
 		traceCount = len(event.Trace)
 	}
 	logger.Info("Bot resumed Discord gateway session (trace entries: %d)", traceCount)
+
+	if b.config != nil && b.config.DisableTTSAccessStartupReconcile {
+		return
+	}
 
 	if err := b.loadPersistentTTSAccessData(); err != nil {
 		logger.Error("Failed to reload persistent TTS access data after resume: %v", err)
@@ -785,6 +794,10 @@ func (b *Bot) loadPersistentData() error {
 		}
 
 		logger.Info("Channel loaded: %s (ID: %s), mode: %s, interval: %s", channel.Name, ch.ChannelID, normalizedMode, formatIntervalForLog(ch.Interval))
+	}
+
+	if b.config != nil && b.config.DisableTTSAccessStartupReconcile {
+		return nil
 	}
 
 	if err := b.loadPersistentTTSAccessData(); err != nil {
@@ -1041,12 +1054,21 @@ func (b *Bot) onMessageCreate(s *discordgo.Session, m *discordgo.MessageCreate) 
 }
 
 func (b *Bot) onVoiceStateUpdate(s *discordgo.Session, voiceState *discordgo.VoiceStateUpdate) {
+	if manager := b.getTTSDisgoVoiceManager(); manager != nil {
+		manager.HandleVoiceStateUpdate(voiceState)
+	}
 	guildID, membershipChanged := liveTTSAccessVoiceStateTransition(voiceState)
 	if !membershipChanged {
 		return
 	}
 	b.disconnectTTSSessionIfBotLeftAlone(s, guildID, voiceState)
 	b.tryHydrateAndScheduleLiveGuildTTSAccessReconcile(guildID, voiceState)
+}
+
+func (b *Bot) onVoiceServerUpdate(_ *discordgo.Session, update *discordgo.VoiceServerUpdate) {
+	if manager := b.getTTSDisgoVoiceManager(); manager != nil {
+		manager.HandleVoiceServerUpdate(update)
+	}
 }
 
 func (b *Bot) tryHydrateAndScheduleLiveGuildTTSAccessReconcile(guildID string, voiceState *discordgo.VoiceStateUpdate) {
@@ -1172,6 +1194,9 @@ func (b *Bot) disconnectTTSSessionIfBotLeftAlone(session *discordgo.Session, gui
 	selfUserID := b.currentBotUserID(session)
 	updatedUserID := voiceStateTransitionUserID(voiceState)
 	if selfUserID != "" && updatedUserID == selfUserID && currentChannelID != targetVoiceChannelID && (previousChannelID == targetVoiceChannelID || isConnectedOrPlaying) {
+		if manager.suppressesSelfVoiceLeave(guildID) {
+			return
+		}
 		logTTSEvent(ttsLogLevelInfo, ttsLogEventSession, ttsLogOutcomeSuccess, ttsLogReasonBotAloneDisconnect, map[string]string{
 			"guild_id":                guildID,
 			"target_voice_channel_id": targetVoiceChannelID,
@@ -1321,6 +1346,9 @@ func (b *Bot) ttsVoiceChannelHasOnlyBot(session *discordgo.Session, guildID, cha
 
 func (b *Bot) onGuildCreate(_ *discordgo.Session, guild *discordgo.GuildCreate) {
 	if guild == nil || guild.Guild == nil {
+		return
+	}
+	if b.config != nil && b.config.DisableTTSAccessStartupReconcile {
 		return
 	}
 	guildID := strings.TrimSpace(guild.ID)
@@ -2076,6 +2104,34 @@ func (b *Bot) getTTSSessionManager() *ttsSessionManager {
 	return b.ttsSessionManager
 }
 
+func (b *Bot) getTTSDisgoVoiceManager() disgovoice.Manager {
+	if b == nil {
+		return nil
+	}
+
+	b.ttsDisgoVoiceManagerMux.Lock()
+	defer b.ttsDisgoVoiceManagerMux.Unlock()
+
+	if b.ttsDisgoVoiceManager != nil {
+		return b.ttsDisgoVoiceManager
+	}
+	resolved := b.resolveDiscordSession(nil)
+	if resolved == nil {
+		return nil
+	}
+	selfUserID := b.currentBotUserID(resolved)
+	if selfUserID == "" {
+		return nil
+	}
+	manager, err := disgovoice.NewManager(resolved, selfUserID)
+	if err != nil {
+		logger.Warn("Failed to initialize disgo TTS voice manager: %v", err)
+		return nil
+	}
+	b.ttsDisgoVoiceManager = manager
+	return b.ttsDisgoVoiceManager
+}
+
 func (b *Bot) shutdownTTSSessionManager() {
 	if b == nil {
 		return
@@ -2088,6 +2144,23 @@ func (b *Bot) shutdownTTSSessionManager() {
 
 	if manager != nil {
 		manager.Shutdown()
+	}
+}
+
+func (b *Bot) shutdownTTSDisgoVoiceManager() {
+	if b == nil {
+		return
+	}
+
+	b.ttsDisgoVoiceManagerMux.Lock()
+	manager := b.ttsDisgoVoiceManager
+	b.ttsDisgoVoiceManager = nil
+	b.ttsDisgoVoiceManagerMux.Unlock()
+
+	if manager != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		manager.Close(ctx)
 	}
 }
 
@@ -3652,6 +3725,9 @@ func (b *Bot) scheduleGuildTTSAccessReconcile(guildID string) {
 }
 
 func (b *Bot) scheduleGuildTTSAccessStartupReconcile(guildID string) {
+	if b.config != nil && b.config.DisableTTSAccessStartupReconcile {
+		return
+	}
 	if b.scheduleGuildTTSAccessStartupReconcileFn != nil {
 		b.scheduleGuildTTSAccessStartupReconcileFn(guildID)
 		return

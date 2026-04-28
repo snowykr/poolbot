@@ -1,4 +1,4 @@
-.PHONY: build run clean test race lint docker-build docker-up docker-qa docker-live-qa docker-down migrate tts-latency-evidence tts-latency-verify help
+.PHONY: build run clean test race lint docker-build docker-up docker-qa docker-live-qa docker-down migrate deps native-deps native-deps-verify tidy tts-latency-evidence tts-latency-verify tts-discord-e2e help
 
 # 변수
 BINARY_NAME=poolbot
@@ -6,6 +6,20 @@ GO_FILES=$(shell find . -name '*.go' -type f)
 GO_PACKAGES=./cmd/... ./internal/...
 DOCKER_COMPOSE=docker compose
 PYTHON ?= python3
+
+# libdave is required by github.com/disgoorg/godave/libdave via pkg-config.
+# Keep these paths exported for separate CI steps (`make deps`, then `make build`/`test`/`lint`).
+LOCAL_PREFIX ?= $(HOME)/.local
+LIBDAVE_COMMIT ?= d6874165b9a7c8d2cc59712c7aceaa8dffb189b4
+LIBDAVE_RELEASE_TAG ?= v1.1.0/cpp
+LIBDAVE_LINUX_X64_BORINGSSL_SHA256 ?= 33157b8cbadcdd3c6cb4df3be18e8bbe7b86e3c65d57d0f1bc9dadc62a768d6a
+GODAVE_INSTALLER_COMMIT ?= 977ec02b706f6f09156138a3aa2c273f5daff565
+GODAVE_INSTALLER_SHA256 ?= 5f6e3021612a3e769d5118875e5d4b5bf6d5e26e10e5e69dfe53ccbb87e987bb
+LIBDAVE_PKG_CONFIG_PATH := $(LOCAL_PREFIX)/lib/pkgconfig
+LIBDAVE_LIBRARY_PATH := $(LOCAL_PREFIX)/lib
+export PKG_CONFIG_PATH := $(LIBDAVE_PKG_CONFIG_PATH)$(if $(PKG_CONFIG_PATH),:$(PKG_CONFIG_PATH))
+export LD_LIBRARY_PATH := $(LIBDAVE_LIBRARY_PATH)$(if $(LD_LIBRARY_PATH),:$(LD_LIBRARY_PATH))
+export DYLD_LIBRARY_PATH := $(LIBDAVE_LIBRARY_PATH)$(if $(DYLD_LIBRARY_PATH),:$(DYLD_LIBRARY_PATH))
 
 # 기본 타겟
 all: build
@@ -39,15 +53,20 @@ race:
 
 # TTS latency evidence
 tts-latency-evidence:
-	@echo "Generating TTS latency and edge streaming evidence..."
+	@echo "Generating Task 11 TTS latency evidence..."
 	@$(PYTHON) scripts/tts_latency_task11.py --generate-only
-	@echo "TTS latency and edge streaming evidence generated"
+	@echo "Task 11 TTS latency evidence generated"
 
 tts-latency-verify:
-	@echo "Generating and verifying TTS latency and edge streaming evidence..."
+	@echo "Generating Task 11 evidence and verifying Task 7-10 gates..."
 	@$(PYTHON) -m unittest scripts.test_tts_latency_task11
 	@$(PYTHON) scripts/tts_latency_task11.py
-	@echo "TTS latency and edge streaming verification complete"
+	@echo "Task 11 evidence and Task 7-10 gate verification complete"
+
+tts-discord-e2e:
+	@echo "Running live Discord voice E2E probe..."
+	@go run ./cmd/tts-discord-e2e
+	@echo "Live Discord voice E2E probe complete"
 
 # Lint
 lint:
@@ -107,9 +126,20 @@ docker-logs:
 	@$(DOCKER_COMPOSE) logs -f
 
 
+# Native dependency provisioning
+native-deps:
+	@echo "Installing native dependencies..."
+	@LOCAL_PREFIX=$(LOCAL_PREFIX) LIBDAVE_COMMIT=$(LIBDAVE_COMMIT) LIBDAVE_RELEASE_TAG=$(LIBDAVE_RELEASE_TAG) LIBDAVE_LINUX_X64_BORINGSSL_SHA256=$(LIBDAVE_LINUX_X64_BORINGSSL_SHA256) GODAVE_INSTALLER_COMMIT=$(GODAVE_INSTALLER_COMMIT) GODAVE_INSTALLER_SHA256=$(GODAVE_INSTALLER_SHA256) scripts/install_libdave.sh
+	@echo "Native dependencies installed"
+
+native-deps-verify:
+	@echo "Verifying native dependency setup wiring..."
+	@$(PYTHON) -m unittest scripts.test_native_dependency_setup
+	@echo "Native dependency setup wiring verified"
+
 # 의존성 다운로드
-deps:
-	@echo "Downloading dependencies..."
+deps: native-deps
+	@echo "Downloading Go dependencies..."
 	@go mod download
 	@echo "Dependencies downloaded"
 
@@ -127,8 +157,9 @@ help:
 	@echo "  make clean        - Clean build artifacts and database"
 	@echo "  make test         - Run tests"
 	@echo "  make race         - Run tests with race detector"
-	@echo "  make tts-latency-evidence - Generate Task 5/11 TTS evidence artifacts"
-	@echo "  make tts-latency-verify - Generate and verify Task 5/11 TTS evidence/gates"
+	@echo "  make tts-latency-evidence - Generate Task 11 TTS evidence artifacts"
+	@echo "  make tts-latency-verify - Generate Task 11 evidence and verify Task 7-10 gates"
+	@echo "  make tts-discord-e2e - Run live two-bot Discord voice E2E probe"
 	@echo "  make lint         - Run golangci-lint"
 	@echo "  make docker-build - Build Docker image"
 	@echo "  make docker-up    - Start Docker containers"
@@ -136,6 +167,8 @@ help:
 	@echo "  make docker-live-qa - Run manual live synth smoke check"
 	@echo "  make docker-down  - Stop Docker containers"
 	@echo "  make docker-logs  - View Docker logs"
-	@echo "  make deps         - Download dependencies"
+	@echo "  make deps         - Install libdave and download Go dependencies"
+	@echo "  make native-deps  - Install/check native libdave dependency"
+	@echo "  make native-deps-verify - Run native dependency setup regression checks"
 	@echo "  make tidy         - Tidy dependencies"
 	@echo "  make help         - Show this help message"

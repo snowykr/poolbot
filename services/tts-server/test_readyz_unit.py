@@ -44,8 +44,6 @@ class ReadyzSemanticsTest(unittest.TestCase):
             {
                 "status": "ready",
                 "voice_modes": {
-                    "edge-female": "progressive_ogg",
-                    "edge-male": "progressive_ogg",
                     "gtts-ko": "chunked_complete_ogg",
                 },
             },
@@ -75,8 +73,6 @@ class ReadyzSemanticsTest(unittest.TestCase):
             {
                 "status": "error",
                 "voice_modes": {
-                    "edge-female": "progressive_ogg",
-                    "edge-male": "progressive_ogg",
                     "gtts-ko": "chunked_complete_ogg",
                 },
             },

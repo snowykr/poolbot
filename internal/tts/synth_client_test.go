@@ -113,6 +113,8 @@ func TestSynthClientSynthesizePostsExpectedPayload(t *testing.T) {
 		gotAccept = req.Header.Get("Accept")
 		resp := newHTTPResponse(http.StatusOK, "RIFF-WAVE")
 		resp.Header.Set(synthHeaderSidecarTranscodeMS, "17")
+		resp.Header.Set(synthHeaderFirstAudibleMS, "80")
+		resp.Header.Set(synthHeaderInitialLowEnergy, "4")
 		resp.Header.Set("Content-Type", "audio/wav")
 		return resp, nil
 	}))
@@ -135,6 +137,12 @@ func TestSynthClientSynthesizePostsExpectedPayload(t *testing.T) {
 	}
 	if result.SidecarTranscodeMS != 17 {
 		t.Fatalf("expected sidecar transcode timing 17ms, got %d", result.SidecarTranscodeMS)
+	}
+	if result.FirstAudibleMS != 80 {
+		t.Fatalf("expected first audible timing 80ms, got %d", result.FirstAudibleMS)
+	}
+	if result.InitialLowEnergyFrames != 4 {
+		t.Fatalf("expected initial low-energy frames 4, got %d", result.InitialLowEnergyFrames)
 	}
 	if result.ContentType != "audio/wav" {
 		t.Fatalf("expected audio/wav content type, got %q", result.ContentType)
@@ -175,6 +183,8 @@ func TestSynthClientSynthesizeStreamReturnsStreamingBodyWithoutReadingAll(t *tes
 		headers := make(http.Header)
 		headers.Set("Content-Type", "audio/ogg")
 		headers.Set(synthHeaderSidecarTranscodeMS, "13")
+		headers.Set(synthHeaderFirstAudibleMS, "60")
+		headers.Set(synthHeaderInitialLowEnergy, "3")
 		return &http.Response{StatusCode: http.StatusOK, Body: streamBody, Header: headers}, nil
 	}))
 
@@ -203,6 +213,12 @@ func TestSynthClientSynthesizeStreamReturnsStreamingBodyWithoutReadingAll(t *tes
 	}
 	if result.SidecarTranscodeMS != 13 {
 		t.Fatalf("expected sidecar transcode timing 13ms, got %d", result.SidecarTranscodeMS)
+	}
+	if result.FirstAudibleMS != 60 {
+		t.Fatalf("expected first audible timing 60ms, got %d", result.FirstAudibleMS)
+	}
+	if result.InitialLowEnergyFrames != 3 {
+		t.Fatalf("expected initial low-energy frames 3, got %d", result.InitialLowEnergyFrames)
 	}
 	if err := result.Body.Close(); err != nil {
 		t.Fatalf("close stream body: %v", err)
