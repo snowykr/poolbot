@@ -10,6 +10,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -203,7 +204,7 @@ func (c *SynthClient) Synthesize(ctx context.Context, req SynthesizeRequest) (*S
 	}
 	sidecarTranscodeMS := parseTimingHeaderMillis(resp.Header, synthHeaderSidecarTranscodeMS)
 	firstAudibleMS := parseTimingHeaderMillis(resp.Header, synthHeaderFirstAudibleMS)
-	initialLowEnergyFrames := parseTimingHeaderMillis(resp.Header, synthHeaderInitialLowEnergy)
+	initialLowEnergyFrames := parseInitialLowEnergyFramesHeader(resp.Header)
 	if resp.StatusCode != http.StatusOK {
 		return nil, &HTTPStatusError{Operation: "synthesize", StatusCode: resp.StatusCode, Body: string(body), SidecarTranscodeMS: sidecarTranscodeMS}
 	}
@@ -283,7 +284,7 @@ func (c *SynthClient) SynthesizeStream(ctx context.Context, req SynthesizeReques
 
 	sidecarTranscodeMS := parseTimingHeaderMillis(resp.Header, synthHeaderSidecarTranscodeMS)
 	firstAudibleMS := parseTimingHeaderMillis(resp.Header, synthHeaderFirstAudibleMS)
-	initialLowEnergyFrames := parseTimingHeaderMillis(resp.Header, synthHeaderInitialLowEnergy)
+	initialLowEnergyFrames := parseInitialLowEnergyFramesHeader(resp.Header)
 	if resp.StatusCode != http.StatusOK {
 		if cancel != nil {
 			defer cancel()
@@ -476,4 +477,23 @@ func parseTimingHeaderMillis(headers http.Header, name string) int64 {
 		return 0
 	}
 	return int64(parsed / time.Millisecond)
+}
+
+func parseInitialLowEnergyFramesHeader(headers http.Header) int64 {
+	return parseNonNegativeIntHeader(headers, synthHeaderInitialLowEnergy)
+}
+
+func parseNonNegativeIntHeader(headers http.Header, name string) int64 {
+	if headers == nil {
+		return 0
+	}
+	value := strings.TrimSpace(headers.Get(name))
+	if value == "" {
+		return 0
+	}
+	parsed, err := strconv.ParseInt(value, 10, 64)
+	if err != nil || parsed < 0 {
+		return 0
+	}
+	return parsed
 }

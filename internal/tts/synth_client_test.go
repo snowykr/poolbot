@@ -149,6 +149,52 @@ func TestSynthClientSynthesizePostsExpectedPayload(t *testing.T) {
 	}
 }
 
+func TestSynthClientSynthesizeParsesInitialLowEnergyFramesAsInteger(t *testing.T) {
+	client := NewSynthClient("http://tts-server.local", time.Second, roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		resp := newHTTPResponse(http.StatusOK, "RIFF-WAVE")
+		resp.Header.Set(synthHeaderInitialLowEnergy, "4.5")
+		return resp, nil
+	}))
+
+	result, err := client.Synthesize(context.Background(), SynthesizeRequest{Text: "안녕하세요", VoiceKey: VoiceKeyGTTSKo, Speed: 1.0})
+	if err != nil {
+		t.Fatalf("Synthesize returned error: %v", err)
+	}
+	if result.InitialLowEnergyFrames != 0 {
+		t.Fatalf("expected fractional frame count to be rejected, got %d", result.InitialLowEnergyFrames)
+	}
+}
+
+func TestParseInitialLowEnergyFramesHeader(t *testing.T) {
+	tests := []struct {
+		name  string
+		value string
+		want  int64
+	}{
+		{name: "missing", want: 0},
+		{name: "empty", value: "", want: 0},
+		{name: "valid integer", value: "4", want: 4},
+		{name: "whitespace padded integer", value: " 4 ", want: 4},
+		{name: "negative", value: "-1", want: 0},
+		{name: "fractional", value: "4.5", want: 0},
+		{name: "milliseconds unit rejected", value: "4ms", want: 0},
+		{name: "overflow", value: "9223372036854775808", want: 0},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			headers := make(http.Header)
+			if tt.name != "missing" {
+				headers.Set(synthHeaderInitialLowEnergy, tt.value)
+			}
+
+			if got := parseInitialLowEnergyFramesHeader(headers); got != tt.want {
+				t.Fatalf("parseInitialLowEnergyFramesHeader() = %d, want %d", got, tt.want)
+			}
+		})
+	}
+}
+
 func TestSynthClientSynthesizeRequestsOggWhenAsked(t *testing.T) {
 	var gotAccept string
 	client := NewSynthClient("http://tts-server.local", time.Second, roundTripFunc(func(req *http.Request) (*http.Response, error) {
@@ -225,6 +271,23 @@ func TestSynthClientSynthesizeStreamReturnsStreamingBodyWithoutReadingAll(t *tes
 	}
 	if !bodyClosed {
 		t.Fatal("expected closing caller-owned body to close underlying response")
+	}
+}
+
+func TestSynthClientSynthesizeStreamParsesInitialLowEnergyFramesAsInteger(t *testing.T) {
+	client := NewSynthClient("http://tts-server.local", time.Second, roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		headers := make(http.Header)
+		headers.Set(synthHeaderInitialLowEnergy, "3.5")
+		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader("OggS-stream-body")), Header: headers}, nil
+	}))
+
+	result, err := client.SynthesizeStream(context.Background(), SynthesizeRequest{Text: "안녕하세요", VoiceKey: VoiceKeyGTTSKo, Speed: 1.0})
+	if err != nil {
+		t.Fatalf("SynthesizeStream returned error: %v", err)
+	}
+	defer result.Body.Close()
+	if result.InitialLowEnergyFrames != 0 {
+		t.Fatalf("expected fractional frame count to be rejected, got %d", result.InitialLowEnergyFrames)
 	}
 }
 

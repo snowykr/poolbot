@@ -321,3 +321,49 @@ func TestTTSReadinessCacheWaitAllowsNilLoader(t *testing.T) {
 		t.Fatalf("expected nil loader with blank key to be ignored, got %v", err)
 	}
 }
+
+func TestTTSReadinessCacheWaitIgnoresWhitespaceKeyWithoutLoading(t *testing.T) {
+	cache := newTTSReadinessCache()
+	called := false
+
+	err := cache.wait(context.Background(), " \t\n ", func(context.Context) error {
+		called = true
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("expected whitespace-only key to be ignored, got %v", err)
+	}
+	if called {
+		t.Fatal("expected whitespace-only key to skip loader")
+	}
+}
+
+func TestTTSReadinessCacheWaitRejectsNilLoaderForNonEmptyKey(t *testing.T) {
+	cache := newTTSReadinessCache()
+	key := ttsReadinessCacheKey("http://tts-server.local", tts.VoiceKeyGTTSKo)
+
+	err := cache.wait(context.Background(), key, nil)
+	if err == nil {
+		t.Fatal("expected nil loader with non-empty key to return an error")
+	}
+	if !strings.Contains(err.Error(), "tts readiness loader is nil") {
+		t.Fatalf("expected nil loader error, got %v", err)
+	}
+}
+
+func TestTTSReadinessCacheWaitWithoutCacheRunsLoader(t *testing.T) {
+	var cache *ttsReadinessCache
+	key := ttsReadinessCacheKey("http://tts-server.local", tts.VoiceKeyGTTSKo)
+	called := false
+
+	err := cache.wait(context.Background(), key, func(context.Context) error {
+		called = true
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("expected nil cache to run loader without error, got %v", err)
+	}
+	if !called {
+		t.Fatal("expected nil cache to run loader")
+	}
+}
