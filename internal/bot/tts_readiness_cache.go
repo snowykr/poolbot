@@ -153,18 +153,23 @@ func (c *ttsReadinessCache) wait(ctx context.Context, key string, loader func(co
 	}
 	go func() {
 		defer probeCancel()
-		err := loader(probeCtx)
-		now := c.currentTime()
-		c.mu.Lock()
-		delete(c.inflight, key)
-		if err == nil {
-			c.sequenceNum++
-			c.entries[key] = ttsReadinessCacheEntry{expiresAt: now.Add(c.ttl), seq: c.sequenceNum}
-			c.evictOverflowLocked()
-		}
-		probe.err = err
-		close(probe.done)
-		c.mu.Unlock()
+		var err error
+		defer func() {
+			now := c.currentTime()
+			c.mu.Lock()
+			delete(c.inflight, key)
+			if err == nil {
+				c.sequenceNum++
+				c.entries[key] = ttsReadinessCacheEntry{expiresAt: now.Add(c.ttl), seq: c.sequenceNum}
+				c.evictOverflowLocked()
+			}
+			probe.err = err
+			close(probe.done)
+			c.mu.Unlock()
+		}()
+		err = runTTSAsyncWithPanicRecovery("tts readiness loader panicked", func() error {
+			return loader(probeCtx)
+		})
 	}()
 	return waitForTTSReadinessProbe(ctx, probe)
 }

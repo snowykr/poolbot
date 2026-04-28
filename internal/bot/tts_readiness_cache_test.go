@@ -3,6 +3,7 @@ package bot
 import (
 	"context"
 	"errors"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -109,6 +110,100 @@ func TestSynthClientReadyCacheProbeIgnoresInitiatorCancellationForOtherWaiters(t
 	waitReadyCalls, _, _, _ := client.snapshot()
 	if waitReadyCalls != 1 {
 		t.Fatalf("expected one shared ready probe despite initiator cancellation, got %d", waitReadyCalls)
+	}
+}
+
+func TestTTSReadinessCacheRecoversLoaderPanicAndAllowsRetry(t *testing.T) {
+	cache := newTTSReadinessCache()
+	key := ttsReadinessCacheKey("http://tts-server.local", tts.VoiceKeyGTTSKo)
+
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	err := cache.wait(ctx, key, func(context.Context) error {
+		panic(context.Canceled)
+	})
+	if err == nil || !strings.Contains(err.Error(), "tts readiness loader panicked") {
+		t.Fatalf("expected recovered readiness loader panic error, got %v", err)
+	}
+	if !errors.Is(err, errTTSPanicRecovered) {
+		t.Fatalf("expected recovered readiness loader panic to wrap panic sentinel, got %v", err)
+	}
+	if errors.Is(err, context.Canceled) {
+		t.Fatalf("expected recovered readiness loader panic not to unwrap panic payload as cancellation, got %v", err)
+	}
+
+	cache.mu.Lock()
+	_, inflight := cache.inflight[key]
+	_, cached := cache.entries[key]
+	cache.mu.Unlock()
+	if inflight {
+		t.Fatal("expected panicked readiness probe to clear inflight entry")
+	}
+	if cached {
+		t.Fatal("expected panicked readiness probe not to populate ready cache")
+	}
+
+	retryCalls := 0
+	if err := cache.wait(context.Background(), key, func(context.Context) error {
+		retryCalls++
+		return nil
+	}); err != nil {
+		t.Fatalf("retry after recovered readiness loader panic returned error: %v", err)
+	}
+	if retryCalls != 1 {
+		t.Fatalf("expected retry after recovered panic to run a fresh loader, got %d calls", retryCalls)
+	}
+}
+
+func TestTTSReadinessCacheRecoversLoaderPanicForCoalescedWaiters(t *testing.T) {
+	cache := newTTSReadinessCache()
+	key := ttsReadinessCacheKey("http://tts-server.local", tts.VoiceKeyGTTSKo)
+	started := make(chan struct{})
+	release := make(chan struct{})
+	firstErr := make(chan error, 1)
+
+	go func() {
+		firstErr <- cache.wait(context.Background(), key, func(context.Context) error {
+			close(started)
+			<-release
+			panic("probe exploded")
+		})
+	}()
+	select {
+	case <-started:
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for readiness probe to start")
+	}
+
+	cache.mu.Lock()
+	probe := cache.inflight[key]
+	cache.mu.Unlock()
+	if probe == nil {
+		t.Fatal("expected readiness probe to be inflight")
+	}
+
+	secondErr := make(chan error, 1)
+	go func() {
+		secondErr <- waitForTTSReadinessProbe(context.Background(), probe)
+	}()
+	close(release)
+
+	for name, errCh := range map[string]<-chan error{"first": firstErr, "second": secondErr} {
+		select {
+		case err := <-errCh:
+			if err == nil || !errors.Is(err, errTTSPanicRecovered) {
+				t.Fatalf("expected %s waiter to receive recovered panic error, got %v", name, err)
+			}
+		case <-time.After(time.Second):
+			t.Fatalf("timed out waiting for %s coalesced waiter after recovered panic", name)
+		}
+	}
+
+	cache.mu.Lock()
+	_, inflight := cache.inflight[key]
+	cache.mu.Unlock()
+	if inflight {
+		t.Fatal("expected recovered coalesced panic to clear inflight entry")
 	}
 }
 

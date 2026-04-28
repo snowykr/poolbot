@@ -524,10 +524,12 @@ func cloneTTSAudioPackets(packets [][]byte) [][]byte {
 func waitForTTSSynthReadyAsync(ctx context.Context, synthClient ttsSynthClient, voiceKey string) <-chan ttsReadyWaitResult {
 	resultCh := make(chan ttsReadyWaitResult, 1)
 	go func() {
-		var err error
-		if synthClient != nil {
-			err = synthClient.WaitReady(ctx, voiceKey)
-		}
+		err := runTTSAsyncWithPanicRecovery("tts readiness wait panicked", func() error {
+			if synthClient == nil {
+				return nil
+			}
+			return synthClient.WaitReady(ctx, voiceKey)
+		})
 		resultCh <- ttsReadyWaitResult{err: err, completedAt: time.Now()}
 	}()
 	return resultCh

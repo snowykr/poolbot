@@ -3,6 +3,7 @@ package bot
 import (
 	"context"
 	stdErrors "errors"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -304,6 +305,153 @@ func TestTTSSessionManagerConsumeBufferedLookaheadCancelsCompletedFuture(t *test
 	}
 	if manager.sessions["guild-1"].lookahead != nil {
 		t.Fatal("expected completed lookahead to be cleared from session after consumption")
+	}
+}
+
+func TestTTSSessionManagerBufferedLookaheadRecoversPanic(t *testing.T) {
+	b, synth, _, _, _ := newPlaybackTestBot(t)
+	manager := b.getTTSSessionManager()
+	defer manager.Shutdown()
+
+	playingJob := &ttsIngressJob{GuildID: "guild-1", MessageID: "job-current", AuthorID: "author-1", TargetVoiceChannelID: "voice-1", VoiceKey: tts.VoiceKeyGTTSKo}
+	edgeJob := &ttsIngressJob{GuildID: "guild-1", MessageID: "job-edge-next", AuthorID: "author-2", TargetVoiceChannelID: "voice-1", VoiceKey: tts.VoiceKeyEdgeFemale, NormalizedText: "다음"}
+	manager.sessions = map[string]*guildTTSSession{
+		"guild-1": {
+			guildID:    "guild-1",
+			ctx:        context.Background(),
+			wakeCh:     make(chan struct{}, 1),
+			queue:      []*ttsIngressJob{cloneTTSIngressJob(edgeJob)},
+			currentJob: cloneTTSIngressJob(playingJob),
+			state:      ttsSessionStatePlaying,
+		},
+	}
+	synth.responses = []tts.SynthesizeResponse{{Audio: []byte("RIFF....WAVE"), ContentType: "audio/wav"}}
+	encodeStarted := make(chan struct{})
+	releaseEncode := make(chan struct{})
+	b.encodeTTSAudioFn = func(context.Context, []byte) ([]byte, error) {
+		close(encodeStarted)
+		<-releaseEncode
+		panic(context.Canceled)
+	}
+
+	manager.startBufferedLookahead("guild-1", playingJob)
+
+	var future *ttsPreparedPlaybackFuture
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		manager.mux.Lock()
+		if session := manager.sessions["guild-1"]; session != nil {
+			future = session.lookahead
+		}
+		manager.mux.Unlock()
+		if future != nil {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if future == nil {
+		t.Fatal("expected buffered lookahead future to be installed")
+	}
+	select {
+	case <-encodeStarted:
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for buffered lookahead encode to start")
+	}
+
+	type consumeResult struct {
+		prepared *ttsPreparedPlayback
+		used     bool
+		err      error
+	}
+	consumeDone := make(chan consumeResult, 1)
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		defer cancel()
+		prepared, used, err := manager.consumeBufferedLookahead(ctx, "guild-1", edgeJob)
+		consumeDone <- consumeResult{prepared: prepared, used: used, err: err}
+	}()
+
+	select {
+	case result := <-consumeDone:
+		t.Fatalf("expected consumeBufferedLookahead to wait for pending lookahead, got prepared=%+v used=%t err=%v", result.prepared, result.used, result.err)
+	case <-time.After(20 * time.Millisecond):
+	}
+	close(releaseEncode)
+
+	select {
+	case <-future.done:
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for panic-recovered lookahead to close done")
+	}
+	if future.err == nil || !strings.Contains(future.err.Error(), "panic preparing buffered TTS playback") {
+		t.Fatalf("expected recovered lookahead panic error, got %v", future.err)
+	}
+	if !stdErrors.Is(future.err, errTTSPanicRecovered) {
+		t.Fatalf("expected recovered lookahead panic to wrap panic sentinel, got %v", future.err)
+	}
+	if stdErrors.Is(future.err, context.Canceled) {
+		t.Fatalf("expected recovered lookahead panic not to unwrap panic payload as cancellation, got %v", future.err)
+	}
+
+	var result consumeResult
+	select {
+	case result = <-consumeDone:
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for blocked consumeBufferedLookahead after recovered panic")
+	}
+	if result.err != nil {
+		t.Fatalf("consumeBufferedLookahead returned error after recovered panic: %v", result.err)
+	}
+	if result.used || result.prepared != nil {
+		t.Fatalf("expected failed lookahead to be discarded, got used=%t prepared=%+v", result.used, result.prepared)
+	}
+	if manager.sessions["guild-1"].lookahead != nil {
+		t.Fatal("expected failed lookahead to be cleared after consumption")
+	}
+}
+
+func TestTTSSessionManagerPrewarmSynthReadinessRecoversPanic(t *testing.T) {
+	b := newTestBot()
+	defer b.Stop()
+	b.config = &config.Config{TTSReadyTimeout: time.Second}
+	waitReadyStarted := make(chan struct{})
+	b.newTTSSynthClientFn = func() ttsSynthClient {
+		return &stubTTSSynthClient{waitReadyFn: func(context.Context, string) error {
+			close(waitReadyStarted)
+			panic(context.Canceled)
+		}}
+	}
+
+	manager := &ttsSessionManager{bot: b}
+	manager.prewarmSynthReadiness(&ttsIngressJob{VoiceKey: tts.VoiceKeyGTTSKo, NormalizedText: "다음"})
+
+	select {
+	case <-waitReadyStarted:
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for readiness prewarm to start")
+	}
+}
+
+func TestWaitForTTSSynthReadyAsyncRecoversPanic(t *testing.T) {
+	client := &stubTTSSynthClient{waitReadyFn: func(context.Context, string) error {
+		panic(context.Canceled)
+	}}
+
+	resultCh := waitForTTSSynthReadyAsync(context.Background(), client, tts.VoiceKeyGTTSKo)
+
+	select {
+	case result := <-resultCh:
+		if result.err == nil || !strings.Contains(result.err.Error(), "tts readiness wait panicked") {
+			t.Fatalf("expected recovered readiness wait panic error, got %v", result.err)
+		}
+		if !stdErrors.Is(result.err, errTTSPanicRecovered) {
+			t.Fatalf("expected recovered readiness wait panic to wrap panic sentinel, got %v", result.err)
+		}
+		if stdErrors.Is(result.err, context.Canceled) {
+			t.Fatalf("expected recovered readiness wait panic not to unwrap panic payload as cancellation, got %v", result.err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for recovered readiness wait panic")
 	}
 }
 

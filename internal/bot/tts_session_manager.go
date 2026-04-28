@@ -181,12 +181,16 @@ func (m *ttsSessionManager) prewarmSynthReadiness(job *ttsIngressJob) {
 		ctx, cancel = context.WithTimeout(ctx, timeout)
 		go func() {
 			defer cancel()
-			_ = synthClient.WaitReady(ctx, voiceKey)
+			_ = runTTSAsyncWithPanicRecovery("tts readiness prewarm panicked", func() error {
+				return synthClient.WaitReady(ctx, voiceKey)
+			})
 		}()
 		return
 	}
 	go func() {
-		_ = synthClient.WaitReady(ctx, voiceKey)
+		_ = runTTSAsyncWithPanicRecovery("tts readiness prewarm panicked", func() error {
+			return synthClient.WaitReady(ctx, voiceKey)
+		})
 	}()
 }
 
@@ -821,10 +825,15 @@ func (m *ttsSessionManager) startBufferedLookahead(guildID string, currentJob *t
 	}
 
 	go func() {
+		defer func() {
+			if recovered := recover(); recovered != nil {
+				future.err = ttsRecoveredPanicError("panic preparing buffered TTS playback", recovered)
+			}
+			close(future.done)
+		}()
 		prepared, err := m.bot.prepareBufferedTTSPlayback(lookaheadCtx, headJob)
 		future.prepared = cloneTTSPreparedPlayback(prepared)
 		future.err = err
-		close(future.done)
 	}()
 }
 
