@@ -24,6 +24,28 @@ export DYLD_LIBRARY_PATH="$LOCAL_PREFIX/lib${DYLD_LIBRARY_PATH:+:$DYLD_LIBRARY_P
 log() { printf '%s\n' "-> $*"; }
 fatal() { printf 'Error: %s\n' "$*" >&2; exit 1; }
 
+zip_path=""
+installer_path=""
+source_home=""
+
+cleanup() {
+    if [ -n "${zip_path:-}" ]; then
+        rm -f "$zip_path"
+    fi
+    if [ -n "${installer_path:-}" ]; then
+        rm -f "$installer_path"
+    fi
+    if [ -n "${source_home:-}" ]; then
+        rm -rf "$source_home"
+    fi
+}
+cleanup_on_exit() { cleanup; }
+cleanup_on_int() { cleanup; trap - EXIT INT TERM; exit 130; }
+cleanup_on_term() { cleanup; trap - EXIT INT TERM; exit 143; }
+trap cleanup_on_exit EXIT
+trap cleanup_on_int INT
+trap cleanup_on_term TERM
+
 for cmd in curl chmod mktemp; do
     command -v "$cmd" >/dev/null 2>&1 || fatal "Missing dependency: $cmd"
 done
@@ -72,8 +94,6 @@ try_install_prebuilt() {
 
     asset_url="$LIBDAVE_REPO/releases/download/$LIBDAVE_RELEASE_TAG/$asset"
     zip_path="$(mktemp "${TMPDIR:-/tmp}/libdave_prebuilt.XXXXXX.zip")"
-    cleanup_zip() { rm -f "$zip_path"; }
-    trap cleanup_zip EXIT INT TERM
 
     log "Downloading checksum-pinned prebuilt libdave asset from $asset_url"
     curl -fsSL -o "$zip_path" "$asset_url"
@@ -94,8 +114,6 @@ fi
 
 installer_url="https://raw.githubusercontent.com/disgoorg/godave/${GODAVE_INSTALLER_COMMIT}/scripts/libdave_install.sh"
 installer_path="$(mktemp "${TMPDIR:-/tmp}/libdave_install.XXXXXX")"
-cleanup_installer() { rm -f "$installer_path"; }
-trap cleanup_installer EXIT INT TERM
 
 log "Downloading pinned libdave installer from $installer_url"
 curl -fsSL -o "$installer_path" "$installer_url"
@@ -103,11 +121,6 @@ verify_sha256 "$GODAVE_INSTALLER_SHA256" "$installer_path" || fatal "Pinned libd
 chmod +x "$installer_path"
 
 source_home="$(mktemp -d "${TMPDIR:-/tmp}/libdave_home.XXXXXX")"
-cleanup_source_build() {
-    rm -f "$installer_path"
-    rm -rf "$source_home"
-}
-trap cleanup_source_build EXIT INT TERM
 
 mkdir -p "$LOCAL_PREFIX"
 ln -s "$LOCAL_PREFIX" "$source_home/.local"

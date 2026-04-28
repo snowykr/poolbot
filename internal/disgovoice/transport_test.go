@@ -86,8 +86,11 @@ func TestTransportConnectionDelaysSpeakingUntilFirstSendAndWritesDirectly(t *tes
 	defer func() {
 		_ = conn.Disconnect()
 	}()
-	if conn.DelaySpeakingUntilFirstOpusSend() {
-		t.Fatal("expected raw disgo transport to allow pre-speak")
+	if conn.ForcePreSignalTTSPlaybackSpeaking() {
+		t.Fatal("expected raw disgo transport to avoid playback-layer pre-speak")
+	}
+	if !conn.DelaySpeakingUntilFirstOpusSend() {
+		t.Fatal("expected raw disgo transport to delay speaking until first send")
 	}
 	if err := conn.SendOpusFrame(context.Background(), []byte{0x01, 0x02, 0x03}); err != nil {
 		t.Fatalf("SendOpusFrame returned error: %v", err)

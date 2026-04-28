@@ -82,6 +82,169 @@ class NativeDependencySetupTest(unittest.TestCase):
         self.assertIn("pkg-config --exists dave", installer)
         self.assertIn("sha256sum", installer)
 
+    def test_installer_uses_composed_cleanup_traps(self) -> None:
+        installer = self.read("scripts/install_libdave.sh")
+        trap_lines = re.findall(r"(?m)^\s*trap\b.*$", installer)
+        self.assertEqual(
+            [
+                "trap cleanup_on_exit EXIT",
+                "trap cleanup_on_int INT",
+                "trap cleanup_on_term TERM",
+            ],
+            trap_lines,
+        )
+        for artifact in ("$zip_path", "$installer_path", "$source_home"):
+            self.assertIn(artifact, installer)
+        self.assertNotIn("cleanup_zip", installer)
+        self.assertNotIn("cleanup_installer", installer)
+        self.assertNotIn("cleanup_source_build", installer)
+        self.assertNotIn("trap cleanup_zip EXIT INT TERM", installer)
+        self.assertNotIn("trap cleanup_installer EXIT INT TERM", installer)
+        self.assertNotIn("trap cleanup_source_build EXIT INT TERM", installer)
+
+    def test_prebuilt_installer_cleans_downloaded_zip(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            local_prefix = tmp_path / "custom-prefix"
+            fake_bin = tmp_path / "bin"
+            fake_bin.mkdir()
+
+            fake_zip = tmp_path / "fake-libdave-prebuilt.zip"
+            fake_zip.write_bytes(b"fake prebuilt libdave archive")
+            fake_zip_sha = hashlib.sha256(fake_zip.read_bytes()).hexdigest()
+
+            fake_uname = fake_bin / "uname"
+            fake_uname.write_text(
+                textwrap.dedent(
+                    """\
+                    #!/bin/sh
+                    case "${1:-}" in
+                        -s) printf '%s\n' Linux ;;
+                        -m) printf '%s\n' x86_64 ;;
+                        *) printf '%s\n' Linux ;;
+                    esac
+                    """
+                ),
+                encoding="utf-8",
+            )
+            fake_uname.chmod(0o755)
+
+            fake_curl = fake_bin / "curl"
+            fake_curl.write_text(
+                textwrap.dedent(
+                    """\
+                    #!/bin/sh
+                    set -eu
+                    output=""
+                    while [ "$#" -gt 0 ]; do
+                        case "$1" in
+                            -o)
+                                shift
+                                output="$1"
+                                ;;
+                        esac
+                        shift || break
+                    done
+                    test -n "$output"
+                    cp "$FAKE_LIBDAVE_PREBUILT" "$output"
+                    """
+                ),
+                encoding="utf-8",
+            )
+            fake_curl.chmod(0o755)
+
+            fake_unzip = fake_bin / "unzip"
+            fake_unzip.write_text(
+                textwrap.dedent(
+                    """\
+                    #!/bin/sh
+                    set -eu
+                    member=""
+                    dest=""
+                    while [ "$#" -gt 0 ]; do
+                        case "$1" in
+                            -d)
+                                shift
+                                dest="$1"
+                                ;;
+                            include/dave/dave.h|lib/libdave.so)
+                                member="$1"
+                                ;;
+                        esac
+                        shift || break
+                    done
+                    test -n "$member"
+                    test -n "$dest"
+                    mkdir -p "$dest"
+                    case "$member" in
+                        include/dave/dave.h) touch "$dest/dave.h" ;;
+                        lib/libdave.so) touch "$dest/libdave.so" ;;
+                    esac
+                    """
+                ),
+                encoding="utf-8",
+            )
+            fake_unzip.chmod(0o755)
+
+            fake_pkg_config = fake_bin / "pkg-config"
+            fake_pkg_config.write_text(
+                textwrap.dedent(
+                    """\
+                    #!/bin/sh
+                    set -eu
+                    if [ "${1:-}" = "--exists" ] && [ "${2:-}" = "dave" ]; then
+                        old_ifs=$IFS
+                        IFS=:
+                        for dir in ${PKG_CONFIG_PATH:-}; do
+                            if [ -f "$dir/dave.pc" ]; then
+                                IFS=$old_ifs
+                                exit 0
+                            fi
+                        done
+                        IFS=$old_ifs
+                    fi
+                    exit 1
+                    """
+                ),
+                encoding="utf-8",
+            )
+            fake_pkg_config.chmod(0o755)
+
+            env = os.environ.copy()
+            env.update(
+                {
+                    "FAKE_LIBDAVE_PREBUILT": str(fake_zip),
+                    "HOME": str(tmp_path / "real-home"),
+                    "DYLD_LIBRARY_PATH": "",
+                    "LD_LIBRARY_PATH": "",
+                    "LIBDAVE_LINUX_X64_BORINGSSL_SHA256": fake_zip_sha,
+                    "LOCAL_PREFIX": str(local_prefix),
+                    "PATH": f"{fake_bin}{os.pathsep}{env['PATH']}",
+                    "PKG_CONFIG_PATH": "",
+                    "SHELL": "/bin/sh",
+                    "TMPDIR": str(tmp_path),
+                }
+            )
+
+            result = subprocess.run(
+                ["sh", "scripts/install_libdave.sh"],
+                cwd=ROOT,
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+
+            self.assertEqual(
+                0,
+                result.returncode,
+                msg=f"stdout={result.stdout!r}\nstderr={result.stderr!r}",
+            )
+            self.assertTrue((local_prefix / "include/dave.h").exists())
+            self.assertTrue((local_prefix / "lib/libdave.so").exists())
+            self.assertTrue((local_prefix / "lib/pkgconfig/dave.pc").exists())
+            self.assertFalse(list(tmp_path.glob("libdave_prebuilt.*.zip")))
+
     def test_source_installer_honors_custom_local_prefix(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
@@ -150,6 +313,7 @@ class NativeDependencySetupTest(unittest.TestCase):
                     "LOCAL_PREFIX": str(local_prefix),
                     "PATH": f"{fake_bin}{os.pathsep}{env['PATH']}",
                     "SHELL": "/bin/sh",
+                    "TMPDIR": str(tmp_path),
                 }
             )
 
@@ -171,6 +335,8 @@ class NativeDependencySetupTest(unittest.TestCase):
             self.assertTrue(pkg_config.exists())
             self.assertIn(f"prefix={local_prefix}", pkg_config.read_text(encoding="utf-8"))
             self.assertFalse((tmp_path / "real-home/.local/lib/pkgconfig/dave.pc").exists())
+            self.assertFalse(list(tmp_path.glob("libdave_install.*")))
+            self.assertFalse(list(tmp_path.glob("libdave_home.*")))
 
 
 if __name__ == "__main__":

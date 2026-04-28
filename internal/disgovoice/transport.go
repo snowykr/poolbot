@@ -48,8 +48,12 @@ type Connection interface {
 	ChannelID() string
 	Speaking(bool) error
 	SendOpusFrame(context.Context, []byte) error
+	// ForcePreSignalTTSPlaybackSpeaking reports whether playback must call
+	// Speaking(true) before handing packets to the transport.
 	ForcePreSignalTTSPlaybackSpeaking() bool
 	PendingOpusFrames() int
+	// DelaySpeakingUntilFirstOpusSend reports whether the transport owns the
+	// first Speaking(true) transition immediately before initial Opus egress.
 	DelaySpeakingUntilFirstOpusSend() bool
 	ResetPlaybackObservability()
 	PlaybackObservabilitySnapshot() PlaybackObservabilitySnapshot
@@ -308,11 +312,11 @@ func (c *transportConnection) PendingOpusFrames() int {
 }
 
 func (c *transportConnection) ForcePreSignalTTSPlaybackSpeaking() bool {
-	return true
+	return false
 }
 
 func (c *transportConnection) DelaySpeakingUntilFirstOpusSend() bool {
-	return false
+	return true
 }
 
 func (c *transportConnection) ResetPlaybackObservability() {
