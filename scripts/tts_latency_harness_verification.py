@@ -31,9 +31,9 @@ class GateExpectation(TypedDict):
 REPO_ROOT = Path(__file__).resolve().parents[1]
 EVIDENCE_DIR = REPO_ROOT / ".sisyphus" / "evidence"
 HARNESS_OUTPUTS = {
-    "warm": EVIDENCE_DIR / "task-11-warm.json",
-    "cold": EVIDENCE_DIR / "task-11-cold.json",
-    "backlog": EVIDENCE_DIR / "task-11-backlog.json",
+    "warm": EVIDENCE_DIR / "tts-latency-harness-warm.json",
+    "cold": EVIDENCE_DIR / "tts-latency-harness-cold.json",
+    "backlog": EVIDENCE_DIR / "tts-latency-harness-backlog.json",
 }
 EXPECTED_GATE_OUTCOMES: dict[int, GateExpectation] = {
     7: {
@@ -62,19 +62,19 @@ EXPECTED_TRACK_ARTIFACTS = {
     "cold": EVIDENCE_DIR / "task-9-cold-candidate.json",
     "backlog": EVIDENCE_DIR / "task-10-backlog-candidate.json",
 }
-SUMMARY_PATH = EVIDENCE_DIR / "task-11-verification.json"
+SUMMARY_PATH = EVIDENCE_DIR / "tts-latency-harness-verification.json"
 JOIN_THRESHOLD_MS = Decimal("250")
 JOIN_SHARE_THRESHOLD_PCT = Decimal("20")
 
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Generate and verify Task 11 TTS latency evidence artifacts."
+        description="Generate and verify TTS latency harness evidence artifacts."
     )
     _ = parser.add_argument(
         "--generate-only",
         action="store_true",
-        help="only generate task-11 warm/cold/backlog artifacts from the existing harness",
+        help="only generate warm/cold/backlog harness artifacts from the existing harness",
     )
     _ = parser.add_argument(
         "--samples",
@@ -96,7 +96,7 @@ def run_harness(mode: str, samples: int, output_path: Path) -> None:
             "test",
             "./internal/bot",
             "-run",
-            "TestTTSLatencyHarnessJSON",
+            "TestDeterministicTTSLatencyHarnessReportRoundtripAndFIFO",
             "-count=1",
             "-args",
             f"-mode={mode}",
@@ -127,7 +127,7 @@ def require_int(value: object, message: str) -> int:
 
 
 def verify_generated_artifact(mode: str, path: Path, expected_samples: int) -> JSONDict:
-    require(path.exists(), f"missing generated Task 11 artifact: {path}")
+    require(path.exists(), f"missing generated TTS latency harness artifact: {path}")
     payload = load_json(path)
     require(payload.get("mode") == mode, f"{path} mode mismatch: expected {mode!r}")
     sample_count = require_int(
@@ -181,7 +181,7 @@ def reconcile_current_track_artifacts(generated: dict[str, JSONDict]) -> JSONDic
             expected_payload = load_json(expected_path)
             require(
                 generated_payload == expected_payload,
-                f"Task 11 {mode} artifact does not match expected current-track artifact {expected_path.name}",
+                f"TTS latency harness {mode} artifact does not match expected current-track artifact {expected_path.name}",
             )
         alignment[mode] = cast(
             object,

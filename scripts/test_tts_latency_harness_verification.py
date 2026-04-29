@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import cast
 from unittest import mock
 
-import scripts.tts_latency_task11 as task11
+import scripts.tts_latency_harness_verification as harness_verification
 
 
 def write_json(path: Path, payload: dict[str, object]) -> None:
@@ -18,25 +18,25 @@ def write_json(path: Path, payload: dict[str, object]) -> None:
     _ = path.write_text(json.dumps(payload) + "\n", encoding="utf-8")
 
 
-class Task11LatencyVerificationTests(unittest.TestCase):
-    def test_generate_only_help_mentions_task11_artifacts(self) -> None:
+class TTSLatencyHarnessVerificationTests(unittest.TestCase):
+    def test_generate_only_help_mentions_harness_artifacts(self) -> None:
         stdout = io.StringIO()
 
         with (
-            mock.patch.object(sys, "argv", ["tts_latency_task11.py", "--help"]),
+            mock.patch.object(sys, "argv", ["tts_latency_harness_verification.py", "--help"]),
             redirect_stdout(stdout),
         ):
             with self.assertRaises(SystemExit):
-                _ = task11.parse_args()
+                _ = harness_verification.parse_args()
 
         help_output = " ".join(stdout.getvalue().split())
-        self.assertIn("task-11 warm/cold/backlog", help_output)
+        self.assertIn("warm/cold/backlog harness", help_output)
 
     def test_configured_outputs_do_not_include_stale_task5_artifact(self) -> None:
         output_paths = [
-            *task11.HARNESS_OUTPUTS.values(),
-            task11.SUMMARY_PATH,
-            *(expectation["path"] for expectation in task11.EXPECTED_GATE_OUTCOMES.values()),
+            *harness_verification.HARNESS_OUTPUTS.values(),
+            harness_verification.SUMMARY_PATH,
+            *(expectation["path"] for expectation in harness_verification.EXPECTED_GATE_OUTCOMES.values()),
         ]
 
         self.assertNotIn(
@@ -48,7 +48,7 @@ class Task11LatencyVerificationTests(unittest.TestCase):
         self,
     ) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
-            artifact = Path(tmpdir) / "task-11-warm.json"
+            artifact = Path(tmpdir) / "tts-latency-harness-warm.json"
             write_json(
                 artifact,
                 {
@@ -59,7 +59,7 @@ class Task11LatencyVerificationTests(unittest.TestCase):
                 },
             )
 
-            payload = task11.verify_generated_artifact("warm", artifact, 5)
+            payload = harness_verification.verify_generated_artifact("warm", artifact, 5)
 
         self.assertEqual(5, payload["n"])
 
@@ -70,9 +70,9 @@ class Task11LatencyVerificationTests(unittest.TestCase):
             root = Path(tmpdir)
             evidence = root / ".sisyphus" / "evidence"
             harness_outputs = {
-                "warm": evidence / "task-11-warm.json",
-                "cold": evidence / "task-11-cold.json",
-                "backlog": evidence / "task-11-backlog.json",
+                "warm": evidence / "tts-latency-harness-warm.json",
+                "cold": evidence / "tts-latency-harness-cold.json",
+                "backlog": evidence / "tts-latency-harness-backlog.json",
             }
             expected_track = {
                 "warm": evidence / "task-9-warm-candidate.json",
@@ -85,7 +85,7 @@ class Task11LatencyVerificationTests(unittest.TestCase):
                 9: evidence / "task-9-stream-gate.json",
                 10: evidence / "task-10-prefetch-gate.json",
             }
-            payloads: dict[str, task11.JSONDict] = {
+            payloads: dict[str, harness_verification.JSONDict] = {
                 "warm": {
                     "mode": "warm",
                     "n": 30,
@@ -117,11 +117,11 @@ class Task11LatencyVerificationTests(unittest.TestCase):
                 write_json(output_path, payloads[mode])
 
             with (
-                mock.patch.object(task11, "REPO_ROOT", root),
-                mock.patch.object(task11, "HARNESS_OUTPUTS", harness_outputs),
-                mock.patch.object(task11, "EXPECTED_TRACK_ARTIFACTS", expected_track),
+                mock.patch.object(harness_verification, "REPO_ROOT", root),
+                mock.patch.object(harness_verification, "HARNESS_OUTPUTS", harness_outputs),
+                mock.patch.object(harness_verification, "EXPECTED_TRACK_ARTIFACTS", expected_track),
                 mock.patch.object(
-                    task11,
+                    harness_verification,
                     "EXPECTED_GATE_OUTCOMES",
                     {
                         7: {
@@ -146,20 +146,20 @@ class Task11LatencyVerificationTests(unittest.TestCase):
                         },
                     },
                 ),
-                mock.patch.object(task11, "run_harness", side_effect=fake_run_harness),
+                mock.patch.object(harness_verification, "run_harness", side_effect=fake_run_harness),
                 mock.patch.object(
-                    task11,
+                    harness_verification,
                     "parse_args",
                     return_value=mock.Mock(generate_only=False, samples=30),
                 ),
             ):
-                result = task11.main()
+                result = harness_verification.main()
 
             self.assertEqual(result, 0)
             summary = cast(
                 dict[str, object],
                 json.loads(
-                    (evidence / "task-11-verification.json").read_text(encoding="utf-8")
+                    (evidence / "tts-latency-harness-verification.json").read_text(encoding="utf-8")
                 ),
             )
             for path in expected_track.values():
@@ -208,15 +208,15 @@ class Task11LatencyVerificationTests(unittest.TestCase):
                 }
 
             with (
-                mock.patch.object(task11, "REPO_ROOT", root),
+                mock.patch.object(harness_verification, "REPO_ROOT", root),
                 mock.patch.object(
-                    task11,
+                    harness_verification,
                     "EXPECTED_GATE_OUTCOMES",
-                    cast(dict[int, task11.GateExpectation], patched_expectations),
+                    cast(dict[int, harness_verification.GateExpectation], patched_expectations),
                 ),
             ):
                 verified = cast(
-                    dict[str, dict[str, object]], task11.verify_gate_artifacts()
+                    dict[str, dict[str, object]], harness_verification.verify_gate_artifacts()
                 )
 
             self.assertEqual(verified["task_7"]["decision"], "skip")
@@ -291,10 +291,10 @@ class Task11LatencyVerificationTests(unittest.TestCase):
             )
 
             with (
-                mock.patch.object(task11, "REPO_ROOT", root),
-                mock.patch.object(task11, "EXPECTED_TRACK_ARTIFACTS", expected_track),
+                mock.patch.object(harness_verification, "REPO_ROOT", root),
+                mock.patch.object(harness_verification, "EXPECTED_TRACK_ARTIFACTS", expected_track),
                 mock.patch.object(
-                    task11,
+                    harness_verification,
                     "EXPECTED_GATE_OUTCOMES",
                     {
                         7: {
@@ -320,7 +320,7 @@ class Task11LatencyVerificationTests(unittest.TestCase):
                     },
                 ),
             ):
-                task11.ensure_gate_artifacts()
+                harness_verification.ensure_gate_artifacts()
 
             refreshed = cast(
                 dict[str, object],
@@ -338,16 +338,16 @@ class Task11LatencyVerificationTests(unittest.TestCase):
             root = Path(tmpdir)
             evidence = root / ".sisyphus" / "evidence"
             generated_outputs = {
-                "warm": evidence / "task-11-warm.json",
-                "cold": evidence / "task-11-cold.json",
-                "backlog": evidence / "task-11-backlog.json",
+                "warm": evidence / "tts-latency-harness-warm.json",
+                "cold": evidence / "tts-latency-harness-cold.json",
+                "backlog": evidence / "tts-latency-harness-backlog.json",
             }
             expected_track = {
                 "warm": evidence / "task-9-warm-candidate.json",
                 "cold": evidence / "task-9-cold-candidate.json",
                 "backlog": evidence / "task-10-backlog-candidate.json",
             }
-            payloads: dict[str, task11.JSONDict] = {
+            payloads: dict[str, harness_verification.JSONDict] = {
                 "warm": {"mode": "warm", "n": 30, "fifo_preserved": True},
                 "cold": {"mode": "cold", "n": 30, "fifo_preserved": True},
                 "backlog": {"mode": "backlog", "n": 30, "fifo_preserved": True},
@@ -356,13 +356,13 @@ class Task11LatencyVerificationTests(unittest.TestCase):
                 write_json(expected_track[mode], payload)
 
             with (
-                mock.patch.object(task11, "REPO_ROOT", root),
-                mock.patch.object(task11, "HARNESS_OUTPUTS", generated_outputs),
-                mock.patch.object(task11, "EXPECTED_TRACK_ARTIFACTS", expected_track),
+                mock.patch.object(harness_verification, "REPO_ROOT", root),
+                mock.patch.object(harness_verification, "HARNESS_OUTPUTS", generated_outputs),
+                mock.patch.object(harness_verification, "EXPECTED_TRACK_ARTIFACTS", expected_track),
             ):
                 alignment = cast(
                     dict[str, dict[str, object]],
-                    task11.reconcile_current_track_artifacts(payloads),
+                    harness_verification.reconcile_current_track_artifacts(payloads),
                 )
 
             self.assertTrue(alignment["warm"]["matches_existing_track"])

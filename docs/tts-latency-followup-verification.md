@@ -70,16 +70,16 @@ validation stack:
 
 ## Evidence location
 
-This repository treats Task 11 latency evidence as generated verification output rather than a
-committed golden blob. `make tts-latency-verify` regenerates the Task 11 artifacts under
+This repository treats TTS latency harness evidence as generated verification output rather than a
+committed golden blob. `make tts-latency-verify` regenerates the TTS latency harness artifacts under
 `.sisyphus/evidence/`. On a clean checkout, if the current-track candidate artifacts are absent,
 the command materializes them from the same deterministic harness outputs before deriving the Task
 7~10 gate artifacts with fixed thresholds and checking those gate decisions against the expected
 outcomes. The key generated files are:
 
-- `.sisyphus/evidence/task-11-warm.json`
-- `.sisyphus/evidence/task-11-cold.json`
-- `.sisyphus/evidence/task-11-backlog.json`
-- `.sisyphus/evidence/task-11-verification.json`
+- `.sisyphus/evidence/tts-latency-harness-warm.json`
+- `.sisyphus/evidence/tts-latency-harness-cold.json`
+- `.sisyphus/evidence/tts-latency-harness-backlog.json`
+- `.sisyphus/evidence/tts-latency-harness-verification.json`
 
-GitHub CI uploads those files as the `tts-latency-evidence` artifact.
+GitHub CI uploads those files as the `tts-latency-harness-evidence-and-task-7-10-gates` artifact.

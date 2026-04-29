@@ -211,8 +211,8 @@ make native-deps  # libdave 네이티브 의존성만 설치/확인
 make build        # Go 빌드
 make test         # 전체 테스트
 make race         # race detector 테스트
-make tts-latency-evidence # Task 11 warm/cold/backlog evidence 생성
-make tts-latency-verify # Task 11 evidence 생성 + Task 7~10 gate 검증
+make tts-latency-evidence # TTS latency harness warm/cold/backlog evidence 생성
+make tts-latency-verify # TTS latency harness evidence 생성 + Task 7~10 gate 검증
 make tts-discord-e2e # 두 봇을 사용한 실제 Discord 음성 E2E probe 실행
 make lint         # golangci-lint 실행
 make docker-build # docker compose build 실행
@@ -282,7 +282,7 @@ docker compose exec -T poolbot_tts python /app/test_app.py
 docker compose run --rm poolbot ffmpeg -hide_banner -encoders | grep libopus
 ```
 
-`make tts-latency-verify` 는 live provider 없이도 동작하도록 기존 deterministic harness를 사용해 `.sisyphus/evidence/task-11-warm.json`, `.sisyphus/evidence/task-11-cold.json`, `.sisyphus/evidence/task-11-backlog.json` 를 생성합니다. clean checkout 에서 current-track candidate artifact(`task-9-warm-candidate.json`, `task-9-cold-candidate.json`, `task-10-backlog-candidate.json`) 가 없으면 같은 deterministic 출력으로 먼저 materialize 한 뒤, 고정 threshold 로 Task 7~10 gate artifact를 계산해 `skip/implement` 기대값(7 skip, 8 implement, 9 implement, 10 skip)과 일치하는지 검증합니다.
+`make tts-latency-verify` 는 live provider 없이도 동작하도록 기존 deterministic harness를 사용해 `.sisyphus/evidence/tts-latency-harness-warm.json`, `.sisyphus/evidence/tts-latency-harness-cold.json`, `.sisyphus/evidence/tts-latency-harness-backlog.json` 를 생성합니다. clean checkout 에서 current-track candidate artifact(`task-9-warm-candidate.json`, `task-9-cold-candidate.json`, `task-10-backlog-candidate.json`) 가 없으면 같은 deterministic 출력으로 먼저 materialize 한 뒤, 고정 threshold 로 Task 7~10 gate artifact를 계산해 `skip/implement` 기대값(7 skip, 8 implement, 9 implement, 10 skip)과 일치하는지 검증합니다.
 
 실제 Discord 음성 E2E probe 는 `make tts-discord-e2e` 로 실행합니다. 이 probe 는 `DISCORD_TOKEN` 으로 실제 PoolBot 런타임을 새로 띄우고, `TTS_TEST_BOT_TOKEN` 으로 두 번째 봇을 접속시켜 같은 음성 채널에 참가시킨 뒤, 그 두 번째 봇이 `TTS_E2E_TEXT_CHANNEL_ID` 로 실제 트리거 메시지를 보내서 PoolBot의 일반 TTS ingress → admission → playback 경로를 통과시킵니다. 리스너 봇 기준의 `speaking` 시작 시점과 **sender SSRC로 식별된** 첫 non-DTX Opus 수신 시점 차이는 항상 JSON 으로 출력되며, 이 전이 기록은 로컬 evidence 로만 사용하고 Discord 원격 UI acknowledgement 를 deterministic 하다고 보지는 않습니다.
 

@@ -53,15 +53,15 @@ race:
 
 # TTS latency evidence
 tts-latency-evidence:
-	@echo "Generating Task 11 TTS latency evidence..."
-	@$(PYTHON) scripts/tts_latency_task11.py --generate-only
-	@echo "Task 11 TTS latency evidence generated"
+	@echo "Generating TTS latency harness evidence..."
+	@$(PYTHON) scripts/tts_latency_harness_verification.py --generate-only
+	@echo "TTS latency harness evidence generated"
 
 tts-latency-verify:
-	@echo "Generating Task 11 evidence and verifying Task 7-10 gates..."
-	@$(PYTHON) -m unittest scripts.test_tts_latency_task11
-	@$(PYTHON) scripts/tts_latency_task11.py
-	@echo "Task 11 evidence and Task 7-10 gate verification complete"
+	@echo "Generating TTS latency harness evidence and verifying Task 7-10 gates..."
+	@$(PYTHON) -m unittest scripts.test_tts_latency_harness_verification
+	@$(PYTHON) scripts/tts_latency_harness_verification.py
+	@echo "TTS latency harness evidence and Task 7-10 gate verification complete"
 
 tts-discord-e2e:
 	@echo "Running live Discord voice E2E probe..."
@@ -157,8 +157,8 @@ help:
 	@echo "  make clean        - Clean build artifacts and database"
 	@echo "  make test         - Run tests"
 	@echo "  make race         - Run tests with race detector"
-	@echo "  make tts-latency-evidence - Generate Task 11 TTS evidence artifacts"
-	@echo "  make tts-latency-verify - Generate Task 11 evidence and verify Task 7-10 gates"
+	@echo "  make tts-latency-evidence - Generate TTS latency harness evidence artifacts"
+	@echo "  make tts-latency-verify - Generate TTS latency harness evidence and verify Task 7-10 gates"
 	@echo "  make tts-discord-e2e - Run live two-bot Discord voice E2E probe"
 	@echo "  make lint         - Run golangci-lint"
 	@echo "  make docker-build - Build Docker image"
