@@ -3569,24 +3569,24 @@ func TestLoadPersistentTTSAccessDataContinuesWhenJournalGuildListFails(t *testin
 	}
 }
 
-func TestTriggerTTSAccessReconcileAfterConfigSaveUsesStartupSafeScheduling(t *testing.T) {
+func TestTriggerTTSAccessReconcileAfterConfigSaveUsesLiveSchedulingWhenStartupDisabled(t *testing.T) {
 	b := newTestBot()
-	startupSchedules := 0
+	b.config = &config.Config{DisableTTSAccessStartupReconcile: true}
 	liveSchedules := 0
 	b.scheduleGuildTTSAccessStartupReconcileFn = func(guildID string) {
-		if guildID != "guild-1" {
-			t.Fatalf("unexpected startup-safe reconcile guild %s", guildID)
-		}
-		startupSchedules++
+		t.Fatalf("config-save reconcile should not use startup-safe scheduling, got %s", guildID)
 	}
 	b.scheduleGuildTTSAccessReconcileFn = func(guildID string) {
+		if guildID != "guild-1" {
+			t.Fatalf("unexpected live reconcile guild %s", guildID)
+		}
 		liveSchedules++
 	}
 
 	b.triggerTTSAccessReconcileAfterConfigSave("guild-1")
 
-	if startupSchedules != 1 || liveSchedules != 0 {
-		t.Fatalf("expected config-save reconcile trigger to use startup-safe scheduling, got startup=%d live=%d", startupSchedules, liveSchedules)
+	if liveSchedules != 1 {
+		t.Fatalf("expected config-save reconcile trigger to use live scheduling once, got %d", liveSchedules)
 	}
 }
 
@@ -6890,7 +6890,7 @@ func TestReconcileTTSAccessRecoversTrackedGrantAfterAppliedUnconfirmedWriteFailu
 	}
 }
 
-func TestReconcileTTSAccessDoesNotClaimOwnershipAfterAppliedUnconfirmedWriteFailureWhenRoleIsLaterPresent(t *testing.T) {
+func TestReconcileTTSAccessReclaimsIntentOnlyOwnershipWhenRoleIsLaterPresent(t *testing.T) {
 	b := newTestBot()
 	b.session = newTTSReconcileSession(t, "guild-1", nil,
 		[]*discordgo.VoiceState{{GuildID: "guild-1", UserID: "listener", ChannelID: "voice-1", Member: &discordgo.Member{User: &discordgo.User{ID: "listener"}}}},
@@ -6931,11 +6931,11 @@ func TestReconcileTTSAccessDoesNotClaimOwnershipAfterAppliedUnconfirmedWriteFail
 		return nil
 	}
 	b.removeMemberRoleFn = func(guildID, userID, roleID string) error {
-		t.Fatalf("manual-looking role after unresolved applied-unconfirmed failure must not be removed: %s/%s/%s", guildID, userID, roleID)
+		t.Fatalf("reclaimed intent-only role must not be removed while still desired: %s/%s/%s", guildID, userID, roleID)
 		return nil
 	}
 	b.deleteTTSRoleGrantFn = func(guildID, userID, roleID string) error {
-		t.Fatalf("manual-looking role after unresolved applied-unconfirmed failure must not delete bookkeeping while still desired: %s/%s/%s", guildID, userID, roleID)
+		t.Fatalf("reclaimed intent-only grant must not delete bookkeeping while still desired: %s/%s/%s", guildID, userID, roleID)
 		return nil
 	}
 
@@ -6949,8 +6949,8 @@ func TestReconcileTTSAccessDoesNotClaimOwnershipAfterAppliedUnconfirmedWriteFail
 	if addCalls != 1 {
 		t.Fatalf("expected later passive role presence to avoid a second add attempt, got %d", addCalls)
 	}
-	if len(grants) != 1 || grants[0].State != models.TTSRoleGrantStateIntentOnly {
-		t.Fatalf("expected later passive role presence to keep ownership non-claiming after applied-unconfirmed write failure, got %+v", grants)
+	if len(grants) != 1 || grants[0].State != models.TTSRoleGrantStateTracked {
+		t.Fatalf("expected later role presence to reclaim intent-only ownership after applied-unconfirmed write failure, got %+v", grants)
 	}
 }
 
@@ -7194,7 +7194,7 @@ func TestLoadPersistentTTSAccessDataPromotesPersistedAppliedUnconfirmedGrantOnSt
 	}
 }
 
-func TestLoadPersistentTTSAccessDataDoesNotPromotePersistedIntentOnlyGrantOnStartup(t *testing.T) {
+func TestLoadPersistentTTSAccessDataPromotesPersistedIntentOnlyGrantOnStartup(t *testing.T) {
 	b := newTestBot()
 	listener := &discordgo.Member{GuildID: "guild-1", User: &discordgo.User{ID: "listener"}, Roles: []string{"role-chat"}}
 	botHolder := &discordgo.Member{GuildID: "guild-1", User: &discordgo.User{ID: "bot-holder", Bot: true}, Roles: []string{"role-bot"}}
@@ -7248,8 +7248,8 @@ func TestLoadPersistentTTSAccessDataDoesNotPromotePersistedIntentOnlyGrantOnStar
 	if err := b.loadPersistentTTSAccessData(); err != nil {
 		t.Fatalf("loadPersistentTTSAccessData returned error: %v", err)
 	}
-	if len(grants) != 1 || grants[0] == nil || grants[0].State != models.TTSRoleGrantStateIntentOnly {
-		t.Fatalf("expected startup to preserve persisted intent-only grant without promotion, got %+v", grants)
+	if len(grants) != 1 || grants[0] == nil || grants[0].State != models.TTSRoleGrantStateTracked {
+		t.Fatalf("expected startup to promote persisted intent-only grant to tracked, got %+v", grants)
 	}
 }
 
@@ -7722,6 +7722,56 @@ func TestReconcileTTSAccessPromotesAppliedUnconfirmedGrantToTrackedWhenRoleIsCon
 	}
 	if memberHasRole(listener, chatRoleID) {
 		t.Fatal("expected reclaimed tracked role to be removed after listener leaves scope")
+	}
+}
+
+func TestReconcileTTSAccessPromotesIntentOnlyGrantToTrackedWhenRoleIsConfirmedAndCleansUp(t *testing.T) {
+	b := newTestBot()
+	chatRoleID := "role-chat"
+	externalBotUserID := "external-bot"
+	channelID := "tts-channel"
+	state := newLiveTTSAccessState(t, "guild-1", externalBotUserID, chatRoleID,
+		[]*discordgo.Member{
+			{GuildID: "guild-1", User: &discordgo.User{ID: externalBotUserID, Bot: true}, Roles: []string{"role-bot", chatRoleID}},
+			{GuildID: "guild-1", User: &discordgo.User{ID: "listener"}, Roles: []string{chatRoleID}},
+		},
+		[]*discordgo.VoiceState{
+			{GuildID: "guild-1", UserID: externalBotUserID, ChannelID: "voice-1"},
+			{GuildID: "guild-1", UserID: "listener", ChannelID: "voice-1"},
+		},
+		[]*models.TTSRoleGrant{{GuildID: "guild-1", UserID: "listener", RoleID: chatRoleID, State: models.TTSRoleGrantStateIntentOnly}},
+	)
+	b.session = state.session
+	state.bind(t, b)
+	b.getTTSChannelConfigFn = func(guildID string) (*models.TTSChannel, error) {
+		return &models.TTSChannel{GuildID: guildID, ChannelID: &channelID, ExternalBotUserID: &externalBotUserID, ChatRoleID: &chatRoleID, Enabled: true}, nil
+	}
+	b.addMemberRoleFn = func(guildID, userID, roleID string) error {
+		t.Fatalf("intent-only user with confirmed role should not trigger add: %s/%s/%s", guildID, userID, roleID)
+		return nil
+	}
+
+	if err := b.reconcileGuildTTSAccess("guild-1"); err != nil {
+		t.Fatalf("reconcileGuildTTSAccess returned error during intent-only promotion: %v", err)
+	}
+	grant := state.trackedGrants["listener"]
+	if grant == nil || grant.State != models.TTSRoleGrantStateTracked {
+		t.Fatalf("expected intent-only grant to promote to tracked, got %+v", grant)
+	}
+
+	state.setVoiceStates(t, &discordgo.VoiceState{GuildID: "guild-1", UserID: externalBotUserID, ChannelID: "voice-1"})
+	if err := b.reconcileGuildTTSAccess("guild-1"); err != nil {
+		t.Fatalf("reconcileGuildTTSAccess returned error during reclaimed intent-only cleanup: %v", err)
+	}
+	if _, exists := state.trackedGrants["listener"]; exists {
+		t.Fatalf("expected reclaimed intent-only grant to be deleted after listener leaves scope, got %+v", state.trackedGrants["listener"])
+	}
+	listener, err := b.session.State.Member("guild-1", "listener")
+	if err != nil {
+		t.Fatalf("failed to reload listener after intent-only cleanup: %v", err)
+	}
+	if memberHasRole(listener, chatRoleID) {
+		t.Fatal("expected reclaimed intent-only role to be removed after listener leaves scope")
 	}
 }
 

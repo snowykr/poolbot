@@ -1129,15 +1129,7 @@ func (b *Bot) triggerTTSAccessReconcileAfterConfigSave(guildID string) {
 		return
 	}
 
-	if b.scheduleGuildTTSAccessStartupReconcileFn != nil {
-		b.scheduleGuildTTSAccessStartupReconcileFn(guildID)
-		return
-	}
-	if b.scheduleGuildTTSAccessReconcileFn != nil {
-		b.scheduleGuildTTSAccessReconcileFn(guildID)
-		return
-	}
-	b.scheduleGuildTTSAccessSnapshotReconcile(guildID, nil)
+	b.scheduleGuildTTSAccessReconcile(guildID)
 }
 
 func appendTTSConfigReloadFallbackNotice(description string) string {
