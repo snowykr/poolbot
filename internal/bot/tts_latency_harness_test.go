@@ -55,7 +55,7 @@ type ttsLatencyHarnessReport struct {
 	Stages             map[string]ttsLatencyMetricSummary `json:"stages"`
 }
 
-func TestTTSLatencyHarnessJSON(t *testing.T) {
+func TestDeterministicTTSLatencyHarnessReportRoundtripAndFIFO(t *testing.T) {
 	mode := *ttsLatencyHarnessMode
 	outputPath := *ttsLatencyHarnessOutput
 	if mode == "" && outputPath == "" {

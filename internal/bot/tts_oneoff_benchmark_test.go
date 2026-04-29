@@ -46,7 +46,7 @@ type ttsOneOffBenchmarkReport struct {
 	Notes         []string                       `json:"notes"`
 }
 
-func TestTTSOneOffImprovementBenchmarkJSON(t *testing.T) {
+func TestTTSCacheOptimizationMicrobenchmarkComparison(t *testing.T) {
 	if *ttsOneOffBenchmarkOutput == "" {
 		t.Skip("one-off benchmark output flag not provided")
 	}
