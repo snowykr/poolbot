@@ -117,7 +117,7 @@ func (b *Bot) runTTSPlaybackJob(ctx context.Context, control *ttsSessionPlayback
 		logTTSEvent(ttsLogLevelWarn, ttsLogEventPlayback, ttsLogOutcomeDrop, ttsPlaybackFailureReason(err), ttsPlaybackLogFields(job, map[string]string{"error": err.Error()}))
 		return err
 	}
-	if !ttsTextHasLetterOrNumber(job.NormalizedText) {
+	if strings.TrimSpace(job.NormalizedText) == "" {
 		logTTSEvent(ttsLogLevelDebug, ttsLogEventPlayback, ttsLogOutcomeDrop, string(ttsIngressDropReasonNormalizedEmpty), ttsPlaybackLogFields(job, nil))
 		return nil
 	}
@@ -545,6 +545,9 @@ func (b *Bot) streamTTSPlayback(ctx context.Context, control *ttsSessionPlayback
 		var statusErr *tts.HTTPStatusError
 		if stdErrors.As(err, &statusErr) {
 			job.SidecarTranscodeMS = statusErr.SidecarTranscodeMS
+			if isTTSJobScopedTextModelRejection(err) {
+				return false, fmt.Errorf("%w: %w", errTTSPlaybackSynthFailed, err)
+			}
 		}
 		return false, errTTSPlaybackStreamNeedsFallback
 	}

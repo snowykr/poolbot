@@ -3034,13 +3034,85 @@ func TestRunTTSPlaybackJobDropsWhenTargetVoiceChannelIsStageChannel(t *testing.T
 	}
 }
 
-func TestRunTTSPlaybackJobDropsPunctuationOnlyNormalizedTextWithoutDisconnect(t *testing.T) {
+func TestRunTTSPlaybackJobSendsPunctuationOnlyNormalizedTextToSynth(t *testing.T) {
+	b, synth, adapter, conn, currentConfig := newPlaybackTestBot(t)
+	b.encodeTTSAudioFn = func(ctx context.Context, wav []byte) ([]byte, error) {
+		return append(buildTestOggPage(1, 0, 0, []byte{8}, []byte("OpusHead")), buildTestOggPage(1, 1, 0, []byte{3}, []byte{0x01, 0x02, 0x03})...), nil
+	}
+
+	manager := b.getTTSSessionManager()
+	t.Cleanup(manager.Shutdown)
+
+	if err := manager.Enqueue(&ttsIngressJob{GuildID: "guild-1", MessageID: "job-punctuation-only", AuthorID: "author-1", TargetVoiceChannelID: "voice-1", VoiceKey: tts.VoiceKeyEdgeFemale, ConfigGeneration: currentConfig.ConfigGeneration, NormalizedText: "=."}); err != nil {
+		t.Fatalf("enqueue returned error: %v", err)
+	}
+
+	awaitPlaybackFramesCount(t, conn, 1)
+
+	waitReadyCalls, waitReadyVoices, synthCalls, requests := synth.snapshot()
+	if waitReadyCalls != 1 || len(waitReadyVoices) != 1 || waitReadyVoices[0] != tts.VoiceKeyEdgeFemale {
+		t.Fatalf("expected one readiness check for punctuation-only text, got calls=%d voices=%#v", waitReadyCalls, waitReadyVoices)
+	}
+	if synthCalls != 1 || len(requests) != 1 {
+		t.Fatalf("expected one synth call for punctuation-only text, got calls=%d requests=%#v", synthCalls, requests)
+	}
+	if requests[0].Text != "=." {
+		t.Fatalf("expected punctuation-only text to reach synth unchanged, got %#v", requests[0])
+	}
+	streamCalls, streamRequests := synth.streamSnapshot()
+	if streamCalls != 0 || len(streamRequests) != 0 {
+		t.Fatalf("expected no streaming synth calls for edge punctuation-only text, got %d %#v", streamCalls, streamRequests)
+	}
+	if adapter.joinCallCount() != 1 {
+		t.Fatalf("expected voice join for punctuation-only text, got %d", adapter.joinCallCount())
+	}
+	if conn.disconnectCount() != 0 {
+		t.Fatalf("expected no disconnect for punctuation-only text, got %d", conn.disconnectCount())
+	}
+}
+
+func TestTTSPlaybackManagerSkipsStreamingTypedRejectionWithoutBufferedFallback(t *testing.T) {
+	b, synth, _, conn, currentConfig := newPlaybackTestBot(t)
+	b.encodeTTSAudioFn = func(ctx context.Context, wav []byte) ([]byte, error) {
+		return append(buildTestOggPage(1, 0, 0, []byte{8}, []byte("OpusHead")), buildTestOggPage(1, 1, 0, []byte{3}, []byte{0x01, 0x02, 0x03})...), nil
+	}
+	synth.streamResponseFn = func(ctx context.Context, req tts.SynthesizeRequest) (*tts.SynthesizeStreamResponse, error) {
+		if req.MessageID != "job-stream-rejected" {
+			t.Fatalf("unexpected streaming request after typed rejection: %#v", req)
+		}
+		return nil, &tts.HTTPStatusError{Operation: "synthesize-stream", StatusCode: 400, Body: `{"code":"model_rejected"}`}
+	}
+
+	manager := b.getTTSSessionManager()
+	t.Cleanup(manager.Shutdown)
+
+	if err := manager.Enqueue(&ttsIngressJob{GuildID: "guild-1", MessageID: "job-stream-rejected", AuthorID: "author-1", TargetVoiceChannelID: "voice-1", VoiceKey: tts.VoiceKeyGTTSKo, ConfigGeneration: currentConfig.ConfigGeneration, NormalizedText: "stream rejected"}); err != nil {
+		t.Fatalf("enqueue rejected job returned error: %v", err)
+	}
+	if err := manager.Enqueue(&ttsIngressJob{GuildID: "guild-1", MessageID: "job-next", AuthorID: "author-1", TargetVoiceChannelID: "voice-1", VoiceKey: tts.VoiceKeyEdgeFemale, ConfigGeneration: currentConfig.ConfigGeneration, NormalizedText: "다음"}); err != nil {
+		t.Fatalf("enqueue next job returned error: %v", err)
+	}
+
+	awaitPlaybackFramesCount(t, conn, 1)
+
+	streamCalls, streamRequests := synth.streamSnapshot()
+	if streamCalls != 1 || len(streamRequests) != 1 || streamRequests[0].MessageID != "job-stream-rejected" {
+		t.Fatalf("expected only the rejected job to attempt streaming, got calls=%d requests=%#v", streamCalls, streamRequests)
+	}
+	_, _, synthCalls, requests := synth.snapshot()
+	if synthCalls != 1 || len(requests) != 1 || requests[0].MessageID != "job-next" {
+		t.Fatalf("expected typed streaming rejection to skip buffered fallback and synthesize only next job, got calls=%d requests=%#v", synthCalls, requests)
+	}
+	awaitPlaybackState(t, manager, "guild-1", ttsSessionStateConnected)
+}
+
+func TestRunTTSPlaybackJobDropsWhitespaceOnlyNormalizedTextWithoutSynth(t *testing.T) {
 	b, synth, adapter, conn, currentConfig := newPlaybackTestBot(t)
 
 	manager := b.getTTSSessionManager()
 	t.Cleanup(manager.Shutdown)
 
-	if err := manager.Enqueue(&ttsIngressJob{GuildID: "guild-1", MessageID: "job-punctuation-only", AuthorID: "author-1", TargetVoiceChannelID: "voice-1", VoiceKey: tts.VoiceKeyGTTSKo, ConfigGeneration: currentConfig.ConfigGeneration, NormalizedText: "."}); err != nil {
+	if err := manager.Enqueue(&ttsIngressJob{GuildID: "guild-1", MessageID: "job-whitespace-only", AuthorID: "author-1", TargetVoiceChannelID: "voice-1", VoiceKey: tts.VoiceKeyGTTSKo, ConfigGeneration: currentConfig.ConfigGeneration, NormalizedText: " \t \n "}); err != nil {
 		t.Fatalf("enqueue returned error: %v", err)
 	}
 
@@ -3054,22 +3126,22 @@ func TestRunTTSPlaybackJobDropsPunctuationOnlyNormalizedTextWithoutDisconnect(t 
 	}
 	state, _, queueDepth, _, ok := manager.sessionSnapshot("guild-1")
 	if !ok || state != ttsSessionStateIdle || queueDepth != 0 {
-		t.Fatalf("expected punctuation-only job to drain without disconnect, got state=%s queue=%d exists=%t", state, queueDepth, ok)
+		t.Fatalf("expected whitespace-only job to drain without disconnect, got state=%s queue=%d exists=%t", state, queueDepth, ok)
 	}
 
 	waitReadyCalls, _, synthCalls, requests := synth.snapshot()
 	if waitReadyCalls != 0 || synthCalls != 0 || len(requests) != 0 {
-		t.Fatalf("expected no readiness or synth calls for punctuation-only text, got ready=%d synth=%d requests=%#v", waitReadyCalls, synthCalls, requests)
+		t.Fatalf("expected no readiness or synth calls for whitespace-only text, got ready=%d synth=%d requests=%#v", waitReadyCalls, synthCalls, requests)
 	}
 	streamCalls, streamRequests := synth.streamSnapshot()
 	if streamCalls != 0 || len(streamRequests) != 0 {
-		t.Fatalf("expected no streaming synth calls for punctuation-only text, got %d %#v", streamCalls, streamRequests)
+		t.Fatalf("expected no streaming synth calls for whitespace-only text, got %d %#v", streamCalls, streamRequests)
 	}
 	if adapter.joinCallCount() != 0 {
-		t.Fatalf("expected no voice join for punctuation-only text, got %d", adapter.joinCallCount())
+		t.Fatalf("expected no voice join for whitespace-only text, got %d", adapter.joinCallCount())
 	}
 	if conn.disconnectCount() != 0 {
-		t.Fatalf("expected no disconnect for punctuation-only text, got %d", conn.disconnectCount())
+		t.Fatalf("expected no disconnect for whitespace-only text, got %d", conn.disconnectCount())
 	}
 }
 

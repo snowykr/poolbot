@@ -12,7 +12,7 @@ import urllib.request
 import wave
 from importlib import import_module
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 
 app_module = import_module("app")
@@ -26,6 +26,37 @@ UNSUPPORTED_VOICE_KEY = "bad-key"
 EXPECTED_ERROR_SNIPPET = "voice_key must be one of"
 TEST_TEXT = "안녕하세요. PoolBot synth contract check입니다."
 MAX_SYNTH_TEXT_LENGTH = 166
+
+
+class FakeGTTSError(Exception):
+    def __init__(self, *, tts: object, response: object) -> None:
+        super().__init__(getattr(response, "reason", "gtts error"))
+        self.tts = tts
+        self.response = response
+
+
+class NoAudioReceived(Exception):
+    pass
+
+
+class WebSocketError(Exception):
+    pass
+
+
+def build_gtts_error(
+    *, status_code: int, reason: str, text: str
+) -> FakeGTTSError:
+    response = MagicMock()
+    response.status_code = status_code
+    response.reason = reason
+    response.text = text
+
+    tts = MagicMock()
+    tts.tld = app_module.GTTS_TLD
+    tts.lang = app_module.GTTS_LANGUAGE
+    tts.lang_check = False
+
+    return FakeGTTSError(tts=tts, response=response)
 
 
 def http_request(
@@ -396,6 +427,130 @@ class AppUnitTest(unittest.TestCase):
         self.assertEqual(3, result.initial_low_energy_frames)
         self.assertEqual(["save_sync", "transcode", "leading", "trailing"], calls)
 
+    def test_synthesize_gtts_maps_http_400_gtts_error_to_text_rejection(
+        self,
+    ) -> None:
+        class FakeGtts:
+            def __init__(self, **_kwargs: object) -> None:
+                pass
+
+            def write_to_fp(self, _buffer: io.BytesIO) -> None:
+                raise build_gtts_error(
+                    status_code=400,
+                    reason="Bad Request",
+                    text="input text rejected",
+                )
+
+        def fake_import_module(name: str):
+            self.assertEqual("gtts", name)
+            return type("FakeGTTSModule", (), {"gTTS": FakeGtts})()
+
+        with patch.object(app_module, "import_module", side_effect=fake_import_module):
+            with self.assertRaises(app_module.TextRejectedError) as exc_info:
+                app_module.synthesize_gtts(TEST_TEXT, app_module.MEDIA_TYPE_WAV)
+
+        self.assertIn("gtts rejected text", str(exc_info.exception))
+
+    def test_synthesize_gtts_preserves_auth_failures_as_provider_failures(
+        self,
+    ) -> None:
+        class FakeGtts:
+            def __init__(self, **_kwargs: object) -> None:
+                pass
+
+            def write_to_fp(self, _buffer: io.BytesIO) -> None:
+                raise build_gtts_error(
+                    status_code=403,
+                    reason="Forbidden",
+                    text="bad token",
+                )
+
+        def fake_import_module(name: str):
+            self.assertEqual("gtts", name)
+            return type("FakeGTTSModule", (), {"gTTS": FakeGtts})()
+
+        with patch.object(app_module, "import_module", side_effect=fake_import_module):
+            with self.assertRaises(app_module.ProviderFailureError):
+                app_module.synthesize_gtts(TEST_TEXT, app_module.MEDIA_TYPE_WAV)
+
+    def test_synthesize_edge_maps_no_audio_parameters_to_model_rejection(
+        self,
+    ) -> None:
+        class FakeCommunicate:
+            def __init__(self, **_kwargs: object) -> None:
+                pass
+
+            def save_sync(self, _path: str) -> None:
+                raise NoAudioReceived(
+                    "No audio was received. Please verify that your parameters are correct."
+                )
+
+        def fake_import_module(name: str):
+            self.assertEqual("edge_tts", name)
+            return type("FakeEdgeModule", (), {"Communicate": FakeCommunicate})()
+
+        with patch.object(app_module, "import_module", side_effect=fake_import_module):
+            with self.assertRaises(app_module.ModelRejectedError) as exc_info:
+                app_module.synthesize_edge(
+                    TEST_TEXT,
+                    app_module.EDGE_VOICE_KEYS["edge-female"],
+                    1.0,
+                    app_module.MEDIA_TYPE_WAV,
+                )
+
+        self.assertIn("edge rejected model", str(exc_info.exception))
+
+    def test_synthesize_edge_preserves_transient_failures_as_provider_failures(
+        self,
+    ) -> None:
+        class FakeCommunicate:
+            def __init__(self, **_kwargs: object) -> None:
+                pass
+
+            def save_sync(self, _path: str) -> None:
+                raise WebSocketError("temporary websocket disconnect")
+
+        def fake_import_module(name: str):
+            self.assertEqual("edge_tts", name)
+            return type("FakeEdgeModule", (), {"Communicate": FakeCommunicate})()
+
+        with patch.object(app_module, "import_module", side_effect=fake_import_module):
+            with self.assertRaises(app_module.ProviderFailureError):
+                app_module.synthesize_edge(
+                    TEST_TEXT,
+                    app_module.EDGE_VOICE_KEYS["edge-female"],
+                    1.0,
+                    app_module.MEDIA_TYPE_WAV,
+                )
+
+    def test_synthesize_endpoint_maps_provider_style_rejection_to_400(
+        self,
+    ) -> None:
+        class FakeGtts:
+            def __init__(self, **_kwargs: object) -> None:
+                pass
+
+            def write_to_fp(self, _buffer: io.BytesIO) -> None:
+                raise build_gtts_error(
+                    status_code=400,
+                    reason="Bad Request",
+                    text="text rejected by provider",
+                )
+
+        def fake_import_module(name: str):
+            self.assertEqual("gtts", name)
+            return type("FakeGTTSModule", (), {"gTTS": FakeGtts})()
+
+        with patch.object(app_module, "import_module", side_effect=fake_import_module):
+            response = self.client.post(
+                "/synthesize",
+                json={"text": TEST_TEXT, "voice_key": "gtts-ko", "speed": 1.0},
+            )
+
+        self.assertEqual(400, response.status_code)
+        self.assertEqual("text_rejected", response.json()["code"])
+        self.assertIn("gtts rejected text", response.json()["error"])
+
     def test_transcode_mp3_bytes_to_wav_binds_ffmpeg_timeout(self) -> None:
         with patch.object(app_module, "ffmpeg_path", return_value="ffmpeg"):
             with patch.object(
@@ -640,6 +795,24 @@ class AppUnitTest(unittest.TestCase):
         self.assertIn("x-poolbot-synth-ms", response.headers)
         self.assertEqual("9", response.headers["x-poolbot-sidecar-transcode-ms"])
 
+    def test_synthesize_returns_stable_text_rejection_code(self) -> None:
+        with patch.object(
+            app_module,
+            "synthesize_audio",
+            side_effect=app_module.TextRejectedError("input rejected"),
+        ):
+            response = self.client.post(
+                "/synthesize",
+                json={"text": TEST_TEXT, "voice_key": "gtts-ko", "speed": 1.0},
+            )
+
+        self.assertEqual(400, response.status_code)
+        self.assertEqual(
+            {"code": "text_rejected", "error": "input rejected"}, response.json()
+        )
+        self.assertIn("x-poolbot-synth-ms", response.headers)
+        self.assertEqual("0", response.headers["x-poolbot-sidecar-transcode-ms"])
+
     def test_synthesize_returns_500_on_local_misconfiguration(self) -> None:
         with patch.object(
                 app_module,
@@ -765,6 +938,25 @@ class AppUnitTest(unittest.TestCase):
             TEST_TEXT, "gtts-ko", 1.0, app_module.MEDIA_TYPE_OGG
         )
         probe_mock.assert_called_once()
+
+    def test_synthesize_stream_returns_stable_model_rejection_code(self) -> None:
+        with patch.object(
+            app_module,
+            "synthesize_audio",
+            side_effect=app_module.ModelRejectedError("model refused input"),
+        ):
+            response = self.client.post(
+                "/synthesize-stream",
+                json={"text": TEST_TEXT, "voice_key": "gtts-ko", "speed": 1.0},
+            )
+
+        self.assertEqual(400, response.status_code)
+        self.assertEqual(
+            {"code": "model_rejected", "error": "model refused input"},
+            response.json(),
+        )
+        self.assertIn("x-poolbot-synth-ms", response.headers)
+        self.assertEqual("0", response.headers["x-poolbot-sidecar-transcode-ms"])
 
     def test_synthesize_stream_rejects_edge_voices_when_edge_is_buffered_first(self) -> None:
         with patch.object(app_module, "synthesize_audio") as synthesize_mock:

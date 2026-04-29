@@ -19,15 +19,14 @@ const (
 )
 
 var (
-	ttsIngressCodeBlockPattern              = regexp.MustCompile("(?s)```.*?```")
-	ttsIngressInlineCodePattern             = regexp.MustCompile("`[^`]+`")
-	ttsIngressURLPattern                    = regexp.MustCompile(`(?i)\b(?:https?://|www\.)\S+`)
-	ttsIngressChannelMentionPattern         = regexp.MustCompile(`<#(\d+)>`)
-	ttsIngressRoleMentionPattern            = regexp.MustCompile(`<@&(\d+)>`)
-	ttsIngressUserMentionPattern            = regexp.MustCompile(`<@!?(\d+)>`)
-	ttsIngressCustomEmojiPattern            = regexp.MustCompile(`<a?:[A-Za-z0-9_]+:\d+>`)
-	ttsIngressJamoSequencePattern           = regexp.MustCompile(`[ㄱ-ㅎㅏ-ㅣ]+`)
-	ttsIngressUnsupportedPunctuationPattern = regexp.MustCompile(`[$&+;<=@>` + "`" + `{|}]`)
+	ttsIngressCodeBlockPattern      = regexp.MustCompile("(?s)```.*?```")
+	ttsIngressInlineCodePattern     = regexp.MustCompile("`[^`]+`")
+	ttsIngressURLPattern            = regexp.MustCompile(`(?i)\b(?:https?://|www\.)\S+`)
+	ttsIngressChannelMentionPattern = regexp.MustCompile(`<#(\d+)>`)
+	ttsIngressRoleMentionPattern    = regexp.MustCompile(`<@&(\d+)>`)
+	ttsIngressUserMentionPattern    = regexp.MustCompile(`<@!?(\d+)>`)
+	ttsIngressCustomEmojiPattern    = regexp.MustCompile(`<a?:[A-Za-z0-9_]+:\d+>`)
+	ttsIngressJamoSequencePattern   = regexp.MustCompile(`[ㄱ-ㅎㅏ-ㅣ]+`)
 )
 
 type ttsIngressDropReason string
@@ -300,24 +299,14 @@ func (b *Bot) normalizeTTSMessageContent(guildID string, message *discordgo.Mess
 	normalized = ttsIngressCustomEmojiPattern.ReplaceAllString(normalized, " ")
 	normalized = stripTTSUnicodeEmoji(normalized)
 	normalized = normalizeTTSHangulJamoSequences(normalized)
-	normalized = stripTTSUnsupportedPunctuation(normalized)
+	normalized = strings.ReplaceAll(normalized, ";", " 땀 ")
 	normalized = strings.Join(strings.Fields(normalized), " ")
 	normalized = strings.TrimSpace(normalized)
-	if !ttsTextHasLetterOrNumber(normalized) {
+	if normalized == "" {
 		return ""
 	}
 
 	return truncateTTSIngressText(normalized)
-}
-
-func ttsTextHasLetterOrNumber(content string) bool {
-	for _, r := range content {
-		if unicode.IsLetter(r) || unicode.IsNumber(r) {
-			return true
-		}
-	}
-
-	return false
 }
 
 func (b *Bot) replaceTTSChannelMentions(content string, message *discordgo.Message) string {
@@ -669,13 +658,6 @@ func normalizeTTSHangulJamoSequences(content string) string {
 		}
 		return builder.String()
 	})
-}
-
-func stripTTSUnsupportedPunctuation(content string) string {
-	if content == "" {
-		return ""
-	}
-	return ttsIngressUnsupportedPunctuationPattern.ReplaceAllString(content, " ")
 }
 
 func isTTSUnicodeEmojiRune(r rune) bool {

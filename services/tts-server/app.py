@@ -168,6 +168,53 @@ class ProviderFailureError(SynthesizerError):
         self.transcode_ms = max(0, transcode_ms)
 
 
+class TextModelRejectionError(SynthesizerError):
+    code = ""
+    default_message = "text/model rejected"
+
+    def __init__(self, message: str = ""):
+        super().__init__(message or self.default_message)
+
+
+class TextRejectedError(TextModelRejectionError):
+    code = "text_rejected"
+    default_message = "text rejected"
+
+
+class ModelRejectedError(TextModelRejectionError):
+    code = "model_rejected"
+    default_message = "model rejected"
+
+
+PROVIDER_BAD_INPUT_STATUS_CODES: Final[frozenset[int]] = frozenset(
+    {400, 413, 414, 422}
+)
+PROVIDER_MODEL_STATUS_CODES: Final[frozenset[int]] = frozenset({404})
+PROVIDER_TEXT_REJECTION_PHRASES: Final[tuple[str, ...]] = (
+    "bad request",
+    "content rejected",
+    "input rejected",
+    "invalid input",
+    "invalid text",
+    "payload too large",
+    "request too long",
+    "text rejected",
+    "text too long",
+    "unsupported text",
+)
+PROVIDER_MODEL_REJECTION_PHRASES: Final[tuple[str, ...]] = (
+    "language not supported",
+    "model refused",
+    "model rejected",
+    "no audio stream in response",
+    "unsupported language",
+    "unsupported model",
+    "unsupported voice",
+    "unknown voice",
+    "voice not found",
+)
+
+
 @dataclass(frozen=True)
 class SynthesizeResult:
     audio: bytes
@@ -241,6 +288,92 @@ def log_tts_event(
     logger.log(level, format_tts_event(event, outcome, reason, fields))
 
 
+def exception_chain(exc: BaseException):
+    seen: set[int] = set()
+    current: BaseException | None = exc
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        yield current
+        current = current.__cause__ or current.__context__
+
+
+def provider_exception_status(exc: BaseException) -> int | None:
+    for source in (exc, getattr(exc, "response", None), getattr(exc, "rsp", None)):
+        status = getattr(source, "status", None)
+        if status is None:
+            status = getattr(source, "status_code", None)
+        if isinstance(status, int):
+            return status
+    return None
+
+
+def provider_exception_text(exc: BaseException) -> str:
+    parts: list[str] = [str(exc)]
+    for source in (getattr(exc, "response", None), getattr(exc, "rsp", None)):
+        if source is None:
+            continue
+        for attribute in ("reason", "text", "message"):
+            value = getattr(source, attribute, None)
+            if isinstance(value, str) and value.strip():
+                parts.append(value)
+    return " ".join(parts)
+
+
+def provider_rejection_message(
+    provider_name: str, rejection: str, exc: BaseException
+) -> str:
+    detail = str(exc).strip()
+    message = f"{provider_name} rejected {rejection}"
+    if detail:
+        message = f"{message}: {detail}"
+    return message
+
+
+def provider_rejection_error(
+    provider_name: str, exc: BaseException
+) -> TextModelRejectionError | None:
+    for current in exception_chain(exc):
+        if isinstance(current, TextModelRejectionError):
+            return current
+
+        status = provider_exception_status(current)
+        text = provider_exception_text(current).lower()
+        class_name = type(current).__name__
+
+        if any(phrase in text for phrase in PROVIDER_MODEL_REJECTION_PHRASES):
+            return ModelRejectedError(
+                provider_rejection_message(provider_name, "model", current)
+            )
+
+        if any(phrase in text for phrase in PROVIDER_TEXT_REJECTION_PHRASES):
+            return TextRejectedError(
+                provider_rejection_message(provider_name, "text", current)
+            )
+
+        if status in PROVIDER_BAD_INPUT_STATUS_CODES:
+            return TextRejectedError(
+                provider_rejection_message(provider_name, "text", current)
+            )
+
+        if status in PROVIDER_MODEL_STATUS_CODES and any(
+            phrase in text for phrase in ("language", "model", "voice")
+        ):
+            return ModelRejectedError(
+                provider_rejection_message(provider_name, "model", current)
+            )
+
+        if (
+            provider_name == "edge"
+            and class_name == "NoAudioReceived"
+            and "parameter" in text
+        ):
+            return ModelRejectedError(
+                provider_rejection_message(provider_name, "model", current)
+            )
+
+    return None
+
+
 def elapsed_ms(started_at: float) -> int:
     return max(0, int((time.perf_counter() - started_at) * 1000))
 
@@ -268,6 +401,39 @@ def build_tts_log_fields(
         "voice_key": voice_key.strip(),
         "provider": provider_name.strip(),
     }
+
+
+def text_model_rejection_response(
+    exc: TextModelRejectionError,
+    *,
+    request_started_at: float,
+    voice_key: str = "",
+    guild_id: str = "",
+    message_id: str = "",
+    job_id: str = "",
+) -> JSONResponse:
+    synth_ms = elapsed_ms(request_started_at)
+    log_tts_event(
+        logging.WARNING,
+        SIDECAREVENT,
+        "failure",
+        "synth_rejected",
+        {
+            **build_tts_log_fields(
+                voice_key=voice_key,
+                guild_id=guild_id,
+                message_id=message_id,
+                job_id=job_id,
+                synth_ms=synth_ms,
+            ),
+            "error_code": exc.code,
+        },
+    )
+    return JSONResponse(
+        status_code=400,
+        content={"code": exc.code, "error": str(exc)},
+        headers=timing_headers(synth_ms=synth_ms, sidecar_transcode_ms=0),
+    )
 
 
 def decode_audio_probe_wav(audio: bytes, content_type: str) -> bytes:
@@ -680,6 +846,9 @@ def synthesize_edge(
                 rate=edge_rate_for_speed(speed),
             ).save_sync(str(mp3_path))
         except Exception as exc:
+            rejection = provider_rejection_error("edge", exc)
+            if rejection is not None:
+                raise rejection from exc
             raise ProviderFailureError("edge provider request failed") from exc
 
         audio, sidecar_transcode_ms = transcode_mp3_bytes(
@@ -712,6 +881,9 @@ def synthesize_gtts(text: str, content_type: str) -> SynthesizeResult:
             lang_check=False,
         ).write_to_fp(buffer)
     except Exception as exc:
+        rejection = provider_rejection_error("gtts", exc)
+        if rejection is not None:
+            raise rejection from exc
         raise ProviderFailureError("gtts provider request failed") from exc
 
     audio, sidecar_transcode_ms = transcode_mp3_bytes(
@@ -911,6 +1083,15 @@ async def synthesize(request: FastAPIRequest):
             speed_value,
             response_content_type,
         )
+    except TextModelRejectionError as exc:
+        return text_model_rejection_response(
+            exc,
+            request_started_at=request_started_at,
+            voice_key=voice_key,
+            guild_id=guild_id,
+            message_id=message_id,
+            job_id=job_id,
+        )
     except UnsupportedVoiceKeyError:
         return JSONResponse(
             status_code=400,
@@ -1070,6 +1251,15 @@ async def synthesize_stream(request: FastAPIRequest):
                 speed_value,
                 MEDIA_TYPE_OGG,
             )
+        except TextModelRejectionError as exc:
+            return text_model_rejection_response(
+                exc,
+                request_started_at=request_started_at,
+                voice_key=voice_key,
+                guild_id=guild_id,
+                message_id=message_id,
+                job_id=job_id,
+            )
         except UnsupportedVoiceKeyError:
             return JSONResponse(
                 status_code=400,
@@ -1214,6 +1404,15 @@ async def synthesize_stream(request: FastAPIRequest):
     )
     try:
         first_chunk = await anext(progressive_stream)
+    except TextModelRejectionError as exc:
+        return text_model_rejection_response(
+            exc,
+            request_started_at=request_started_at,
+            voice_key=voice_key,
+            guild_id=guild_id,
+            message_id=message_id,
+            job_id=job_id,
+        )
     except UnsupportedVoiceKeyError:
         return JSONResponse(
             status_code=400,
