@@ -43,7 +43,7 @@ func TestReadOggOpusPacketsReassemblesPacketsAcrossPages(t *testing.T) {
 	}
 }
 
-func runDiscordVoiceTransportProof(t *testing.T) {
+func runDiscordVoiceAdapterOpusForwarding(t *testing.T) {
 	runner := &ffmpegOpusRunner{commandContext: playbackProofCommandContext(t)}
 	wav := buildTestToneWAV(t, 3*time.Second)
 
@@ -113,8 +113,8 @@ func runDiscordVoiceTransportProof(t *testing.T) {
 	}
 }
 
-func TestDiscordVoiceTransportProof(t *testing.T) {
-	runDiscordVoiceTransportProof(t)
+func TestDiscordVoiceAdapterJoinsForkTransportAndForwardsOpusPackets(t *testing.T) {
+	runDiscordVoiceAdapterOpusForwarding(t)
 }
 
 func TestOpusEncoderTranscodeWAVToPackets(t *testing.T) {
@@ -133,12 +133,12 @@ func TestOpusEncoderTranscodeWAVToPackets(t *testing.T) {
 	}
 }
 
-func TestVoiceAdapterSendOpusPackets(t *testing.T) {
-	runDiscordVoiceTransportProof(t)
+func TestDiscordVoiceAdapterSendOpusPacketsForwardsToVoiceConnection(t *testing.T) {
+	runDiscordVoiceAdapterOpusForwarding(t)
 }
 
-func TestTTSPlaybackManagerOpusPacketization(t *testing.T) {
-	runDiscordVoiceTransportProof(t)
+func TestFFmpegOpusPacketsAreAcceptedByDiscordVoiceAdapter(t *testing.T) {
+	runDiscordVoiceAdapterOpusForwarding(t)
 }
 
 func TestRunTTSPlaybackJobStreamsOpusPacketsThroughVoiceConnection(t *testing.T) {
@@ -190,7 +190,7 @@ func TestRunTTSPlaybackJobStreamsOpusPacketsThroughVoiceConnection(t *testing.T)
 	}
 }
 
-func TestTTSPlaybackManagerHappyPath(t *testing.T) {
+func TestRunTTSPlaybackJobLogsDebugCompletionTimingFields(t *testing.T) {
 	logs := captureBotLogs(t, func() {
 		TestRunTTSPlaybackJobStreamsOpusPacketsThroughVoiceConnection(t)
 	})
@@ -2737,7 +2737,7 @@ func TestPlaybackDoesNotRetryAcrossVoicesAfterFFmpegFailure(t *testing.T) {
 	}
 }
 
-func TestTTSPlaybackManagerHandlesFFmpegFailure(t *testing.T) {
+func TestTTSPlaybackManagerClearsSessionAndDisconnectsOnFFmpegFailure(t *testing.T) {
 	TestRunTTSPlaybackJobClearsSessionAndDisconnectsOnFFmpegFailure(t)
 }
 
@@ -2763,7 +2763,7 @@ func TestOpusEncoderFFmpegTimeout(t *testing.T) {
 	}
 }
 
-func TestTTSPlaybackManagerReleasesLockOnFFmpegFailure(t *testing.T) {
+func TestTTSPlaybackManagerAllowsRecoveryAfterFFmpegFailure(t *testing.T) {
 	TestRunTTSPlaybackJobClearsSessionAndDisconnectsOnFFmpegFailure(t)
 }
 
@@ -2853,7 +2853,7 @@ func TestTTSPlaybackManagerTimesOutWaitingForSidecarReady(t *testing.T) {
 	}
 }
 
-func TestTTSPlaybackManagerDropsConfigGenerationMismatch(t *testing.T) {
+func TestTTSPlaybackManagerDropsJobWhenConfigGenerationChangesBeforeFirstSend(t *testing.T) {
 	TestRunTTSPlaybackJobRevalidatesAgainBeforeFirstSend(t)
 }
 
@@ -2887,15 +2887,15 @@ func TestRunTTSPlaybackJobRevalidatesAgainBeforeFirstSend(t *testing.T) {
 	}
 }
 
-func TestTTSPlaybackManagerRevalidatesBeforeFirstOpusSend(t *testing.T) {
+func TestTTSPlaybackManagerPerformsFinalConfigRevalidationBeforeFirstOpusSend(t *testing.T) {
 	TestRunTTSPlaybackJobRevalidatesAgainBeforeFirstSend(t)
 }
 
-func TestTTSPlaybackManagerDropsMovedAuthor(t *testing.T) {
+func TestTTSPlaybackManagerDropsJobWhenAuthorMovedOutOfTargetVoiceChannel(t *testing.T) {
 	TestRunTTSPlaybackJobDropsWhenAuthorMovedOutOfTargetVoiceChannel(t)
 }
 
-func TestTTSPlaybackManagerDropsStageChannel(t *testing.T) {
+func TestTTSPlaybackManagerDropsJobWhenTargetVoiceChannelIsStageChannel(t *testing.T) {
 	TestRunTTSPlaybackJobDropsWhenTargetVoiceChannelIsStageChannel(t)
 }
 
@@ -2923,7 +2923,7 @@ func TestRunTTSPlaybackJobClearsSessionWhenSidecarNotReady(t *testing.T) {
 	}
 }
 
-func TestTTSPlaybackManagerHandlesSidecarFailure(t *testing.T) {
+func TestTTSPlaybackManagerClearsSessionWhenSidecarReadinessFails(t *testing.T) {
 	TestRunTTSPlaybackJobClearsSessionWhenSidecarNotReady(t)
 }
 

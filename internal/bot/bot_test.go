@@ -9309,7 +9309,7 @@ func TestLoadPersistentDataSkipsSuspendedInactiveRuntime(t *testing.T) {
 	}
 }
 
-func TestLoadPersistentDataSkipsTTSAccessStartupReconcileWhenDisabled(t *testing.T) {
+func TestLoadPersistentDataSkipsTTSAccessReconcileWhenDisabled(t *testing.T) {
 	b := newTestBot()
 	b.config = &config.Config{DisableTTSAccessStartupReconcile: true}
 	b.getAllEnabledChannelsFn = func() ([]*models.Channel, error) {
@@ -9349,7 +9349,7 @@ func TestScheduleGuildTTSAccessStartupReconcileSkipsWhenDisabled(t *testing.T) {
 	b.scheduleGuildTTSAccessStartupReconcile("guild-1")
 }
 
-func TestOnGuildCreateSkipsTTSAccessReconcileWhenStartupReconcileDisabled(t *testing.T) {
+func TestOnGuildCreateSkipsTTSAccessReconcileWhenReconcileDisabled(t *testing.T) {
 	b := newTestBot()
 	b.config = &config.Config{DisableTTSAccessStartupReconcile: true}
 	b.scheduleGuildTTSAccessReconcileFn = func(string) {
@@ -9360,6 +9360,30 @@ func TestOnGuildCreateSkipsTTSAccessReconcileWhenStartupReconcileDisabled(t *tes
 	}
 
 	b.onGuildCreate(nil, &discordgo.GuildCreate{Guild: &discordgo.Guild{ID: "guild-1", VoiceStates: []*discordgo.VoiceState{{ChannelID: "voice-1", UserID: "user-1"}}}})
+}
+
+func TestOnVoiceStateUpdateSkipsTTSAccessReconcileWhenReconcileDisabled(t *testing.T) {
+	b := newTestBot()
+	b.config = &config.Config{DisableTTSAccessStartupReconcile: true}
+	b.getTTSChannelConfigFn = func(string) (*models.TTSChannel, error) {
+		t.Fatal("voice-state update should not load TTS access config when automatic reconcile is disabled")
+		return nil, nil
+	}
+	b.getGuildMemberFn = func(guildID, userID string) (*discordgo.Member, error) {
+		t.Fatalf("voice-state update should not hydrate members when automatic reconcile is disabled for %s/%s", guildID, userID)
+		return nil, nil
+	}
+	b.scheduleGuildTTSAccessReconcileFn = func(string) {
+		t.Fatal("voice-state update should not schedule live reconcile when automatic reconcile is disabled")
+	}
+	b.scheduleGuildTTSAccessStartupReconcileFn = func(string) {
+		t.Fatal("voice-state update should not schedule startup reconcile when automatic reconcile is disabled")
+	}
+
+	b.onVoiceStateUpdate(nil, &discordgo.VoiceStateUpdate{
+		VoiceState:   &discordgo.VoiceState{GuildID: "guild-1", ChannelID: "voice-1", UserID: "user-1", Member: &discordgo.Member{User: &discordgo.User{ID: "user-1"}}},
+		BeforeUpdate: &discordgo.VoiceState{GuildID: "guild-1", ChannelID: "", UserID: "user-1"},
+	})
 }
 
 func TestLoadPersistentDataTimerUsesExpiryWorkerOnly(t *testing.T) {

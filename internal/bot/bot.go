@@ -702,7 +702,7 @@ func (b *Bot) onResumed(_ *discordgo.Session, event *discordgo.Resumed) {
 	}
 	logger.Info("Bot resumed Discord gateway session (trace entries: %d)", traceCount)
 
-	if b.config != nil && b.config.DisableTTSAccessStartupReconcile {
+	if b.ttsAccessAutomaticReconcileDisabled() {
 		return
 	}
 
@@ -796,7 +796,7 @@ func (b *Bot) loadPersistentData() error {
 		logger.Info("Channel loaded: %s (ID: %s), mode: %s, interval: %s", channel.Name, ch.ChannelID, normalizedMode, formatIntervalForLog(ch.Interval))
 	}
 
-	if b.config != nil && b.config.DisableTTSAccessStartupReconcile {
+	if b.ttsAccessAutomaticReconcileDisabled() {
 		return nil
 	}
 
@@ -1072,6 +1072,9 @@ func (b *Bot) onVoiceServerUpdate(_ *discordgo.Session, update *discordgo.VoiceS
 }
 
 func (b *Bot) tryHydrateAndScheduleLiveGuildTTSAccessReconcile(guildID string, voiceState *discordgo.VoiceStateUpdate) {
+	if b.ttsAccessAutomaticReconcileDisabled() {
+		return
+	}
 	guildID = strings.TrimSpace(guildID)
 	if guildID == "" {
 		return
@@ -1348,7 +1351,7 @@ func (b *Bot) onGuildCreate(_ *discordgo.Session, guild *discordgo.GuildCreate) 
 	if guild == nil || guild.Guild == nil {
 		return
 	}
-	if b.config != nil && b.config.DisableTTSAccessStartupReconcile {
+	if b.ttsAccessAutomaticReconcileDisabled() {
 		return
 	}
 	guildID := strings.TrimSpace(guild.ID)
@@ -3725,7 +3728,7 @@ func (b *Bot) scheduleGuildTTSAccessReconcile(guildID string) {
 }
 
 func (b *Bot) scheduleGuildTTSAccessStartupReconcile(guildID string) {
-	if b.config != nil && b.config.DisableTTSAccessStartupReconcile {
+	if b.ttsAccessAutomaticReconcileDisabled() {
 		return
 	}
 	if b.scheduleGuildTTSAccessStartupReconcileFn != nil {
@@ -3734,6 +3737,10 @@ func (b *Bot) scheduleGuildTTSAccessStartupReconcile(guildID string) {
 	}
 
 	b.scheduleGuildTTSAccessReconcileWithCleanupMode(guildID, false)
+}
+
+func (b *Bot) ttsAccessAutomaticReconcileDisabled() bool {
+	return b.config != nil && b.config.DisableTTSAccessStartupReconcile
 }
 
 func (b *Bot) scheduleGuildTTSAccessSnapshotReconcile(guildID string, snapshot *discordgo.Guild) {

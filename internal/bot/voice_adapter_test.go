@@ -2,6 +2,7 @@ package bot
 
 import (
 	"context"
+	"strings"
 	"testing"
 	"time"
 
@@ -97,15 +98,26 @@ func TestTTSVoiceAdapterMapsDisgoPlaybackObservability(t *testing.T) {
 	}
 }
 
-func TestTTSVoiceAdapterFallsBackToDiscordVoiceWhenDisgoManagerUnavailable(t *testing.T) {
+func TestTTSVoiceAdapterFallsBackToLegacyDiscordVoiceAndLogsWhenDisgoManagerUnavailable(t *testing.T) {
 	b := newTestBot()
 	b.session = &discordgo.Session{}
-	adapter := b.ttsVoiceAdapter(nil)
+	var adapter voiceAdapter
+	logs := captureBotLogsAtLevel(t, "info", func() {
+		adapter = b.ttsVoiceAdapter(nil)
+	})
 	if adapter == nil {
 		t.Fatal("expected legacy discord voice adapter fallback when disgo manager is unavailable")
 	}
 	if _, ok := adapter.(*discordVoiceAdapter); !ok {
 		t.Fatalf("expected legacy discord voice adapter fallback, got %T", adapter)
+	}
+	for _, want := range []string{
+		"TTS disgo voice manager unavailable",
+		"legacy discordgo voice adapter",
+	} {
+		if !strings.Contains(logs, want) {
+			t.Fatalf("expected fallback log to contain %q, got %q", want, logs)
+		}
 	}
 }
 

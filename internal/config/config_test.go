@@ -109,7 +109,7 @@ func TestLoadAppliesDefaultsForOptionalValues(t *testing.T) {
 		t.Fatalf("expected diagnostic force reconnect to default off: %+v", cfg)
 	}
 	if cfg.DisableTTSAccessStartupReconcile {
-		t.Fatalf("expected startup reconcile suppression to default off: %+v", cfg)
+		t.Fatalf("expected TTS access reconcile suppression to default off: %+v", cfg)
 	}
 	if got := cfg.DatabaseDSN(); got != "host=localhost port=5432 user=poolbot password=secret dbname=poolbot sslmode=disable" {
 		t.Fatalf("unexpected DSN %q", got)
@@ -195,7 +195,7 @@ func TestLoadKeepsCanonicalVoiceDefault(t *testing.T) {
 	}
 }
 
-func TestLoadKeepsNewCanonicalGTTSVoiceDefault(t *testing.T) {
+func TestLoadKeepsCanonicalGTTSVoiceDefault(t *testing.T) {
 	withWorkingDir(t, t.TempDir())
 	t.Setenv("DISCORD_TOKEN", "token")
 	t.Setenv("DATABASE_PASSWORD", "secret")
@@ -280,13 +280,13 @@ func TestLoadRejectsInvalidDurationAndIntegerValues(t *testing.T) {
 		}
 	})
 
-	t.Run("startup reconcile boolean", func(t *testing.T) {
+	t.Run("TTS access reconcile disable boolean", func(t *testing.T) {
 		t.Setenv("TTS_FORCE_VOICE_RECONNECT", "")
 		t.Setenv("DISABLE_TTS_ACCESS_STARTUP_RECONCILE", "not-a-bool")
 
 		_, err := Load()
 		if err == nil {
-			t.Fatal("expected invalid startup reconcile boolean error")
+			t.Fatal("expected invalid TTS access reconcile disable boolean error")
 		}
 		if err.Error() != "DISABLE_TTS_ACCESS_STARTUP_RECONCILE environment variable must be a valid boolean: strconv.ParseBool: parsing \"not-a-bool\": invalid syntax" {
 			t.Fatalf("unexpected error: %v", err)
@@ -319,7 +319,7 @@ func TestLoadTrimsWhitespaceAroundDurationAndIntegerValues(t *testing.T) {
 		t.Fatal("expected trimmed boolean to parse as true")
 	}
 	if !cfg.DisableTTSAccessStartupReconcile {
-		t.Fatal("expected trimmed startup reconcile suppression boolean to parse as true")
+		t.Fatal("expected trimmed TTS access reconcile suppression boolean to parse as true")
 	}
 	if cfg.TTSE2EAllowedBotAuthorID != "listener-bot" {
 		t.Fatalf("expected trimmed E2E allowed bot author ID, got %q", cfg.TTSE2EAllowedBotAuthorID)

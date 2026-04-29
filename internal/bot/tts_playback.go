@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/bwmarrin/discordgo"
+	"poolbot/internal/logger"
 	"poolbot/internal/tts"
 )
 
@@ -976,6 +977,7 @@ func (b *Bot) ttsVoiceAdapter(session *discordgo.Session) voiceAdapter {
 	if resolved == nil {
 		return nil
 	}
+	logger.Warn("TTS disgo voice manager unavailable; using legacy discordgo voice adapter")
 	return &discordVoiceAdapter{session: resolved}
 }
 
