@@ -753,7 +753,18 @@ func TestTTSSessionManagerSkipsTypedTextRejectionAndKeepsSessionAlive(t *testing
 				t.Fatal("timed out waiting for next job after typed rejection")
 			}
 
-			state, targetVoiceChannelID, queueLen, _, ok := manager.sessionSnapshot("guild-1")
+			deadline := time.Now().Add(time.Second)
+			var state ttsSessionState
+			var targetVoiceChannelID string
+			var queueLen int
+			var ok bool
+			for time.Now().Before(deadline) {
+				state, targetVoiceChannelID, queueLen, _, ok = manager.sessionSnapshot("guild-1")
+				if ok && state == ttsSessionStateConnected && targetVoiceChannelID == "voice-1" && queueLen == 0 {
+					break
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
 			if !ok {
 				t.Fatal("expected typed rejection to keep guild TTS session alive")
 			}
