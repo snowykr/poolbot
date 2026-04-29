@@ -97,11 +97,15 @@ func TestTTSVoiceAdapterMapsDisgoPlaybackObservability(t *testing.T) {
 	}
 }
 
-func TestTTSVoiceAdapterReturnsNilWhenDisgoManagerUnavailable(t *testing.T) {
+func TestTTSVoiceAdapterFallsBackToDiscordVoiceWhenDisgoManagerUnavailable(t *testing.T) {
 	b := newTestBot()
 	b.session = &discordgo.Session{}
-	if adapter := b.ttsVoiceAdapter(nil); adapter != nil {
-		t.Fatal("expected nil adapter when disgo manager is unavailable")
+	adapter := b.ttsVoiceAdapter(nil)
+	if adapter == nil {
+		t.Fatal("expected legacy discord voice adapter fallback when disgo manager is unavailable")
+	}
+	if _, ok := adapter.(*discordVoiceAdapter); !ok {
+		t.Fatalf("expected legacy discord voice adapter fallback, got %T", adapter)
 	}
 }
 

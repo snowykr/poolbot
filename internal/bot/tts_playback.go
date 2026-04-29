@@ -966,10 +966,17 @@ func (b *Bot) ttsVoiceAdapter(session *discordgo.Session) voiceAdapter {
 	if b != nil && b.newTTSVoiceAdapterFn != nil {
 		return b.newTTSVoiceAdapterFn(b.resolveDiscordSession(session))
 	}
+	if b == nil {
+		return nil
+	}
+	resolved := b.resolveDiscordSession(session)
 	if manager := b.getTTSDisgoVoiceManager(); manager != nil {
 		return newDisgoVoiceAdapter(manager)
 	}
-	return nil
+	if resolved == nil {
+		return nil
+	}
+	return &discordVoiceAdapter{session: resolved}
 }
 
 func (b *Bot) ttsSynthClient() ttsSynthClient {

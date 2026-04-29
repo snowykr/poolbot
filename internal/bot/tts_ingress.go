@@ -302,11 +302,20 @@ func (b *Bot) normalizeTTSMessageContent(guildID string, message *discordgo.Mess
 	normalized = strings.ReplaceAll(normalized, ";", " 땀 ")
 	normalized = strings.Join(strings.Fields(normalized), " ")
 	normalized = strings.TrimSpace(normalized)
-	if normalized == "" {
+	if normalized == "" || !containsTTSSpeakableText(normalized) {
 		return ""
 	}
 
 	return truncateTTSIngressText(normalized)
+}
+
+func containsTTSSpeakableText(text string) bool {
+	for _, r := range text {
+		if unicode.IsLetter(r) || unicode.IsNumber(r) {
+			return true
+		}
+	}
+	return false
 }
 
 func (b *Bot) replaceTTSChannelMentions(content string, message *discordgo.Message) string {

@@ -163,29 +163,34 @@ func Load() (*Config, error) {
 		return nil, err
 	}
 	ttsE2EAllowedBotAuthorID := strings.TrimSpace(os.Getenv("TTS_E2E_ALLOWED_BOT_AUTHOR_ID"))
+	disableTTSAccessStartupReconcile, err := loadBoolEnv("DISABLE_TTS_ACCESS_STARTUP_RECONCILE", false)
+	if err != nil {
+		return nil, err
+	}
 
 	ttsDefaultVoiceKey := normalizeConfiguredDefaultVoiceKey(os.Getenv("TTS_DEFAULT_VOICE_KEY"))
 
 	return &Config{
-		DiscordToken:             token,
-		DatabaseHost:             dbHost,
-		DatabasePort:             dbPort,
-		DatabaseUser:             dbUser,
-		DatabasePassword:         dbPassword,
-		DatabaseName:             dbName,
-		DatabaseSSLMode:          dbSSLMode,
-		LogLevel:                 logLevel,
-		DiscordLogLevel:          discordLogLevel,
-		Timezone:                 timezone,
-		TTSSynthBaseURL:          ttsSynthBaseURL,
-		TTSReadyTimeout:          ttsReadyTimeout,
-		TTSSynthTimeout:          ttsSynthTimeout,
-		OpusEncoderTimeout:       opusEncoderTimeout,
-		TTSPlaybackIdleTimeout:   ttsPlaybackIdleTimeout,
-		TTSQueueCapacityPerGuild: ttsQueueCapacityPerGuild,
-		TTSDefaultVoiceKey:       ttsDefaultVoiceKey,
-		TTSForceVoiceReconnect:   ttsForceVoiceReconnect,
-		TTSE2EAllowedBotAuthorID: ttsE2EAllowedBotAuthorID,
+		DiscordToken:                     token,
+		DatabaseHost:                     dbHost,
+		DatabasePort:                     dbPort,
+		DatabaseUser:                     dbUser,
+		DatabasePassword:                 dbPassword,
+		DatabaseName:                     dbName,
+		DatabaseSSLMode:                  dbSSLMode,
+		LogLevel:                         logLevel,
+		DiscordLogLevel:                  discordLogLevel,
+		Timezone:                         timezone,
+		TTSSynthBaseURL:                  ttsSynthBaseURL,
+		TTSReadyTimeout:                  ttsReadyTimeout,
+		TTSSynthTimeout:                  ttsSynthTimeout,
+		OpusEncoderTimeout:               opusEncoderTimeout,
+		TTSPlaybackIdleTimeout:           ttsPlaybackIdleTimeout,
+		TTSQueueCapacityPerGuild:         ttsQueueCapacityPerGuild,
+		TTSDefaultVoiceKey:               ttsDefaultVoiceKey,
+		TTSForceVoiceReconnect:           ttsForceVoiceReconnect,
+		TTSE2EAllowedBotAuthorID:         ttsE2EAllowedBotAuthorID,
+		DisableTTSAccessStartupReconcile: disableTTSAccessStartupReconcile,
 	}, nil
 }
 
