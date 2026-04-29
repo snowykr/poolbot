@@ -372,20 +372,28 @@ func (m *ttsSessionManager) waitForNextJob(guildID string, session *guildTTSSess
 		timer := time.NewTimer(idleWait)
 		select {
 		case <-ctx.Done():
-			if !timer.Stop() {
-				<-timer.C
-			}
+			stopTTSSessionTimer(timer)
 			return nil, false
 		case <-wakeCh:
-			if !timer.Stop() {
-				<-timer.C
-			}
+			stopTTSSessionTimer(timer)
 			continue
 		case <-timer.C:
 			if m.clearIdleSession(guildID, session) {
 				return nil, false
 			}
 			continue
+		}
+	}
+}
+
+func stopTTSSessionTimer(timer *time.Timer) {
+	if timer == nil {
+		return
+	}
+	if !timer.Stop() {
+		select {
+		case <-timer.C:
+		default:
 		}
 	}
 }

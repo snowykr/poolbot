@@ -171,17 +171,57 @@ func TestTTSSessionManagerLocksGuildVoiceChannelAtEnqueue(t *testing.T) {
 		return &models.TTSChannel{GuildID: guildID, ExternalBotUserID: &selectedBotUserID, ConfigGeneration: configGeneration, Enabled: true}, nil
 	}
 
+	started := make(chan struct{}, 1)
+	release := make(chan struct{})
+	b.runTTSPlaybackJobFn = func(ctx context.Context, control *ttsSessionPlaybackControl, job *ttsIngressJob) error {
+		if job.MessageID == "job-1" {
+			select {
+			case started <- struct{}{}:
+			default:
+			}
+			select {
+			case <-release:
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		}
+		return nil
+	}
+
 	manager := b.getTTSSessionManager()
 	t.Cleanup(manager.Shutdown)
 
 	if err := manager.Enqueue(&ttsIngressJob{GuildID: "guild-1", MessageID: "job-1", AuthorID: "user-1", TargetVoiceChannelID: "voice-1", VoiceKey: "kr-default", ConfigGeneration: configGeneration, NormalizedText: "첫번째"}); err != nil {
 		t.Fatalf("enqueue job-1 returned error: %v", err)
 	}
+	select {
+	case <-started:
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for first job to start")
+	}
 	if got := manager.CurrentTargetVoiceChannelID("guild-1"); got != "voice-1" {
 		t.Fatalf("expected enqueue-time lock on voice-1, got %q", got)
 	}
 	if err := manager.Enqueue(&ttsIngressJob{GuildID: "guild-1", MessageID: "job-2", AuthorID: "user-2", TargetVoiceChannelID: "voice-2", VoiceKey: "kr-default", ConfigGeneration: configGeneration, NormalizedText: "두번째"}); !stdErrors.Is(err, errTTSVoiceChannelConflict) {
 		t.Fatalf("expected conflicting enqueue to be rejected, got %v", err)
+	}
+	close(release)
+}
+
+func TestStopTTSSessionTimerDoesNotBlockAfterExpiredTimerIsDrained(t *testing.T) {
+	timer := time.NewTimer(time.Nanosecond)
+	<-timer.C
+
+	done := make(chan struct{})
+	go func() {
+		stopTTSSessionTimer(timer)
+		close(done)
+	}()
+
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("stopTTSSessionTimer blocked after timer channel was already drained")
 	}
 }
 
