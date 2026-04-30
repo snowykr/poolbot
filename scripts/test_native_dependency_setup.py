@@ -34,6 +34,20 @@ class NativeDependencySetupTest(unittest.TestCase):
         self.assertIn("export LD_LIBRARY_PATH", makefile)
         self.assertIn("$(LOCAL_PREFIX)/lib", makefile)
 
+    def test_make_exposes_source_build_audit_target(self) -> None:
+        makefile = self.read("Makefile")
+        self.assertIn("docker-build-source", makefile.splitlines()[0])
+        self.assertRegex(makefile, r"(?m)^docker-build-source:\s*$")
+        self.assertIn("LIBDAVE_FORCE_BUILD=1 poolbot", makefile)
+        self.assertIn("make docker-build-source", makefile)
+
+    def test_readme_documents_fast_and_source_build_paths(self) -> None:
+        readme = self.read("README.md")
+        self.assertIn("checksum-pinned prebuilt libdave", readme)
+        self.assertIn("FORCE_BUILD=1", readme)
+        self.assertIn("make docker-build-source", readme)
+        self.assertIn("docker compose build --build-arg LIBDAVE_FORCE_BUILD=1 poolbot", readme)
+
     def test_ci_installs_native_toolchain_before_make_deps(self) -> None:
         workflow = self.read(".github/workflows/ci.yml")
         job_bounds = {
@@ -66,8 +80,14 @@ class NativeDependencySetupTest(unittest.TestCase):
 
     def test_dockerfile_reuses_shared_libdave_installer(self) -> None:
         dockerfile = self.read("Dockerfile")
+        self.assertIn("FROM golang:1.25.9-trixie AS builder", dockerfile)
+        self.assertIn("FROM debian:trixie-slim", dockerfile)
         self.assertIn("COPY scripts/install_libdave.sh", dockerfile)
         self.assertRegex(dockerfile, re.compile(r"RUN .*scripts/install_libdave\.sh", re.S))
+        self.assertIn("ARG LIBDAVE_FORCE_BUILD=", dockerfile)
+        self.assertIn("LIBDAVE_LINUX_X64_BORINGSSL_SHA256", dockerfile)
+        self.assertIn('if [ -n "${LIBDAVE_FORCE_BUILD}" ]; then FORCE_BUILD=1', dockerfile)
+        self.assertNotIn("\n    FORCE_BUILD=1 \\\n", dockerfile)
         self.assertLess(
             dockerfile.index("scripts/install_libdave.sh"),
             dockerfile.index("go mod download"),

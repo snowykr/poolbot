@@ -106,6 +106,9 @@ docker compose config
 # 런타임 이미지 빌드
 docker compose build poolbot poolbot_tts
 
+# libdave 공급망/재현성 감사가 필요할 때만 source build 경로를 명시적으로 사용
+# docker compose build --build-arg LIBDAVE_FORCE_BUILD=1 poolbot
+
 # PostgreSQL + TTS 사이드카 먼저 기동
 docker compose up -d poolbot_postgresql poolbot_tts
 
@@ -177,6 +180,8 @@ TTS_SYNTH_BASE_URL=http://localhost:8080
 
 # 의존성 설치 및 빌드
 # make deps는 godave/libdave의 네이티브 dave pkg-config 패키지도 ~/.local에 설치합니다.
+# Linux x86_64 기본 경로는 checksum-pinned prebuilt libdave이며,
+# FORCE_BUILD=1을 지정하면 고정 libdave commit source build로 감사할 수 있습니다.
 make deps
 make tidy
 make build
@@ -216,6 +221,7 @@ make tts-latency-verify # TTS latency harness evidence 생성 + Task 7~10 gate �
 make tts-discord-e2e # 두 봇을 사용한 실제 Discord 음성 E2E probe 실행
 make lint         # golangci-lint 실행
 make docker-build # docker compose build 실행
+make docker-build-source # PoolBot 이미지만 source-built libdave로 빌드
 make docker-up    # docker compose up -d 실행
 make docker-qa    # CI-equivalent Docker runtime QA 실행
 make docker-live-qa # 수동 live synth smoke check 실행
@@ -238,6 +244,8 @@ TTS_E2E_VOICE_CHANNEL_ID=<voice-channel-id> TTS_E2E_TEXT_CHANNEL_ID=<text-channe
 make lint
 docker compose config
 docker compose build poolbot poolbot_tts
+# Source-build audit path:
+# docker compose build --build-arg LIBDAVE_FORCE_BUILD=1 poolbot
 docker compose up -d poolbot_postgresql poolbot_tts
 
 # Sidecar liveness check

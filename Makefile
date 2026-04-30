@@ -1,4 +1,4 @@
-.PHONY: build run clean test race lint docker-build docker-up docker-qa docker-live-qa docker-down migrate deps native-deps native-deps-verify tidy tts-latency-evidence tts-latency-verify tts-discord-e2e help
+.PHONY: build run clean test race lint docker-build docker-build-source docker-up docker-qa docker-live-qa docker-down migrate deps native-deps native-deps-verify tidy tts-latency-evidence tts-latency-verify tts-discord-e2e help
 
 # 변수
 BINARY_NAME=poolbot
@@ -83,6 +83,10 @@ docker-build:
 	@echo "Building Docker image..."
 	@$(DOCKER_COMPOSE) build
 
+docker-build-source:
+	@echo "Building PoolBot Docker image with source-built libdave..."
+	@$(DOCKER_COMPOSE) build --build-arg LIBDAVE_FORCE_BUILD=1 poolbot
+
 # Docker 실행
 docker-up:
 	@echo "Starting Docker containers..."
@@ -162,6 +166,7 @@ help:
 	@echo "  make tts-discord-e2e - Run live two-bot Discord voice E2E probe"
 	@echo "  make lint         - Run golangci-lint"
 	@echo "  make docker-build - Build Docker image"
+	@echo "  make docker-build-source - Build PoolBot image with source-built libdave"
 	@echo "  make docker-up    - Start Docker containers"
 	@echo "  make docker-qa    - Run CI-equivalent Docker runtime QA"
 	@echo "  make docker-live-qa - Run manual live synth smoke check"
