@@ -2,8 +2,10 @@ package bot
 
 import (
 	stdErrors "errors"
+	"fmt"
 	"regexp"
 	"strings"
+	"time"
 	"unicode"
 
 	"github.com/bwmarrin/discordgo"
@@ -17,15 +19,14 @@ const (
 )
 
 var (
-	ttsIngressCodeBlockPattern              = regexp.MustCompile("(?s)```.*?```")
-	ttsIngressInlineCodePattern             = regexp.MustCompile("`[^`]+`")
-	ttsIngressURLPattern                    = regexp.MustCompile(`(?i)\b(?:https?://|www\.)\S+`)
-	ttsIngressChannelMentionPattern         = regexp.MustCompile(`<#(\d+)>`)
-	ttsIngressRoleMentionPattern            = regexp.MustCompile(`<@&(\d+)>`)
-	ttsIngressUserMentionPattern            = regexp.MustCompile(`<@!?(\d+)>`)
-	ttsIngressCustomEmojiPattern            = regexp.MustCompile(`<a?:[A-Za-z0-9_]+:\d+>`)
-	ttsIngressJamoSequencePattern           = regexp.MustCompile(`[ㄱ-ㅎㅏ-ㅣ]+`)
-	ttsIngressUnsupportedPunctuationPattern = regexp.MustCompile(`[$&+;<=@>` + "`" + `{|}]`)
+	ttsIngressCodeBlockPattern      = regexp.MustCompile("(?s)```.*?```")
+	ttsIngressInlineCodePattern     = regexp.MustCompile("`[^`]+`")
+	ttsIngressURLPattern            = regexp.MustCompile(`(?i)\b(?:https?://|www\.)\S+`)
+	ttsIngressChannelMentionPattern = regexp.MustCompile(`<#(\d+)>`)
+	ttsIngressRoleMentionPattern    = regexp.MustCompile(`<@&(\d+)>`)
+	ttsIngressUserMentionPattern    = regexp.MustCompile(`<@!?(\d+)>`)
+	ttsIngressCustomEmojiPattern    = regexp.MustCompile(`<a?:[A-Za-z0-9_]+:\d+>`)
+	ttsIngressJamoSequencePattern   = regexp.MustCompile(`[ㄱ-ㅎㅏ-ㅣ]+`)
 )
 
 type ttsIngressDropReason string
@@ -58,14 +59,53 @@ const (
 )
 
 type ttsIngressJob struct {
-	GuildID              string
-	TextChannelID        string
-	MessageID            string
-	AuthorID             string
-	NormalizedText       string
-	TargetVoiceChannelID string
-	VoiceKey             string
-	ConfigGeneration     int64
+	GuildID                               string
+	TextChannelID                         string
+	MessageID                             string
+	JobID                                 string
+	AuthorID                              string
+	NormalizedText                        string
+	TargetVoiceChannelID                  string
+	VoiceKey                              string
+	ConfigGeneration                      int64
+	IngressStartedAt                      time.Time
+	EnqueuedAt                            time.Time
+	PlaybackStartedAt                     time.Time
+	speakingSignaledAt                    time.Time
+	streamOpenedAt                        time.Time
+	firstStreamBodyByteAt                 time.Time
+	firstCompleteOpusPacketAt             time.Time
+	firstNonDTXOpusPacketAt               time.Time
+	IngressMS                             int64
+	QueueWaitMS                           int64
+	ReadyMS                               int64
+	JoinMS                                int64
+	SynthMS                               int64
+	SidecarTranscodeMS                    int64
+	EncodeMS                              int64
+	PacketParseMS                         int64
+	TimeToStreamOpenMS                    int64
+	StreamOpenToFirstBodyByteMS           int64
+	FirstBodyByteToFirstOpusPacketMS      int64
+	FirstSendOpusFrameMS                  int64
+	TimeToFirstNonDTXOpusPacketMS         int64
+	SidecarFirstAudibleMS                 int64
+	SidecarInitialLowEnergyFrames         int64
+	InitialDTXPacketCount                 int64
+	FirstPacketWasDTX                     bool
+	TimeToSpeakingSignalMS                int64
+	TimeToFirstSendMS                     int64
+	TimeToFirstTransportEgressMS          int64
+	TimeToLastTransportEgressMS           int64
+	SpeakingToFirstTransportEgressMS      int64
+	SpeakingToFirstNonDTXOpusPacketMS     int64
+	TransportDrainMS                      int64
+	TransportInitialPendingFrames         int64
+	InterJobGapMS                         int64
+	VoiceConnectionGeneration             int64
+	WarmVoiceConnectionReused             bool
+	DiagnosticVoiceReconnectBeforeAttempt bool
+	ConfigLookupSource                    string
 }
 
 type ttsIngressDropLogContext struct {
@@ -75,6 +115,7 @@ type ttsIngressDropLogContext struct {
 }
 
 func (b *Bot) handleTTSIngress(s *discordgo.Session, m *discordgo.MessageCreate) {
+	ingressStartedAt := time.Now()
 	job, dropReason, dropLogContext, err := b.buildTTSIngressJob(s, m)
 	if err != nil {
 		logger.Warn("Failed to evaluate TTS ingress for message %s in guild %s: %v", ttsIngressMessageID(m), ttsIngressMessageGuildID(m), err)
@@ -86,6 +127,9 @@ func (b *Bot) handleTTSIngress(s *discordgo.Session, m *discordgo.MessageCreate)
 		logTTSEvent(ttsLogLevelDebug, ttsLogEventAdmission, ttsLogOutcomeDrop, string(dropReason), b.ttsIngressDropLogFields(s, m, dropReason, dropLogContext))
 		return
 	}
+	job.IngressStartedAt = ingressStartedAt
+	job.IngressMS = durationMillis(ingressStartedAt)
+	job.EnqueuedAt = time.Now()
 	if err := b.enqueueTTSIngressJob(job); err != nil {
 		logger.Warn("Failed to enqueue TTS ingress job for message %s in guild %s: %v", job.MessageID, job.GuildID, err)
 		reason := string(ttsIngressDropReasonEnqueueFailed)
@@ -96,7 +140,7 @@ func (b *Bot) handleTTSIngress(s *discordgo.Session, m *discordgo.MessageCreate)
 		logTTSEvent(ttsLogLevelWarn, ttsLogEventAdmission, ttsLogOutcomeDrop, reason, ttsPlaybackLogFields(job, map[string]string{"error": err.Error()}))
 		return
 	}
-	logTTSEvent(ttsLogLevelInfo, ttsLogEventAdmission, ttsLogOutcomeAccept, ttsLogReasonAccepted, ttsIngressLogFields(job))
+	logTTSEvent(ttsLogLevelDebug, ttsLogEventAdmission, ttsLogOutcomeAccept, ttsLogReasonAccepted, ttsPlaybackLogFields(job, nil))
 }
 
 func (b *Bot) buildTTSIngressJob(s *discordgo.Session, m *discordgo.MessageCreate) (*ttsIngressJob, ttsIngressDropReason, *ttsIngressDropLogContext, error) {
@@ -114,7 +158,7 @@ func (b *Bot) buildTTSIngressJob(s *discordgo.Session, m *discordgo.MessageCreat
 	if m.Author == nil {
 		return nil, ttsIngressDropReasonSystem, nil, nil
 	}
-	if m.Author.Bot {
+	if m.Author.Bot && !b.isAllowedTTSE2EBotAuthor(m.Author.ID) {
 		return nil, ttsIngressDropReasonBotAuthor, nil, nil
 	}
 	if !ttsIngressMessageTypeSupported(m.Type) {
@@ -220,12 +264,24 @@ func (b *Bot) buildTTSIngressJob(s *discordgo.Session, m *discordgo.MessageCreat
 		GuildID:              guildID,
 		TextChannelID:        strings.TrimSpace(m.ChannelID),
 		MessageID:            strings.TrimSpace(m.ID),
+		JobID:                fmt.Sprintf("%s:%s", guildID, strings.TrimSpace(m.ID)),
 		AuthorID:             authorID,
 		NormalizedText:       normalizedText,
 		TargetVoiceChannelID: voiceChannelID,
 		VoiceKey:             voiceKey,
 		ConfigGeneration:     configGeneration,
 	}, "", nil, nil
+}
+
+func (b *Bot) isAllowedTTSE2EBotAuthor(userID string) bool {
+	if b == nil || b.config == nil {
+		return false
+	}
+	allowedUserID := strings.TrimSpace(b.config.TTSE2EAllowedBotAuthorID)
+	if allowedUserID == "" {
+		return false
+	}
+	return strings.TrimSpace(userID) == allowedUserID
 }
 
 func (b *Bot) normalizeTTSMessageContent(guildID string, message *discordgo.Message) string {
@@ -243,11 +299,23 @@ func (b *Bot) normalizeTTSMessageContent(guildID string, message *discordgo.Mess
 	normalized = ttsIngressCustomEmojiPattern.ReplaceAllString(normalized, " ")
 	normalized = stripTTSUnicodeEmoji(normalized)
 	normalized = normalizeTTSHangulJamoSequences(normalized)
-	normalized = stripTTSUnsupportedPunctuation(normalized)
+	normalized = strings.ReplaceAll(normalized, ";", " 땀 ")
 	normalized = strings.Join(strings.Fields(normalized), " ")
 	normalized = strings.TrimSpace(normalized)
+	if normalized == "" || !containsTTSSpeakableText(normalized) {
+		return ""
+	}
 
 	return truncateTTSIngressText(normalized)
+}
+
+func containsTTSSpeakableText(text string) bool {
+	for _, r := range text {
+		if unicode.IsLetter(r) || unicode.IsNumber(r) {
+			return true
+		}
+	}
+	return false
 }
 
 func (b *Bot) replaceTTSChannelMentions(content string, message *discordgo.Message) string {
@@ -599,13 +667,6 @@ func normalizeTTSHangulJamoSequences(content string) string {
 		}
 		return builder.String()
 	})
-}
-
-func stripTTSUnsupportedPunctuation(content string) string {
-	if content == "" {
-		return ""
-	}
-	return ttsIngressUnsupportedPunctuationPattern.ReplaceAllString(content, " ")
 }
 
 func isTTSUnicodeEmojiRune(r rune) bool {

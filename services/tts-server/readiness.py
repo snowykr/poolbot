@@ -1,10 +1,22 @@
 from __future__ import annotations
 
+FFMPEG_REQUIRED_ERROR = "ffmpeg is required for audio transcoding"
+
+
+STREAMING_VOICE_MODES = {
+	"gtts-ko": "chunked_complete_ogg",
+}
+
 
 def build_readiness_payload(
     supported_voice_keys: tuple[str, ...], ffmpeg_available: bool
 ) -> dict[str, object]:
     local_status = "ready" if ffmpeg_available else "error"
+    streaming_voice_modes = {
+        voice: STREAMING_VOICE_MODES[voice]
+        for voice in supported_voice_keys
+        if voice in STREAMING_VOICE_MODES
+    }
     payload: dict[str, object] = {
         "status": "ready" if ffmpeg_available else "degraded",
         "supported_voice_keys": list(supported_voice_keys),
@@ -22,10 +34,14 @@ def build_readiness_payload(
                 voice for voice in supported_voice_keys if voice.startswith("gtts-")
             ],
         },
+        "streaming": {
+            "status": local_status,
+            "voice_modes": streaming_voice_modes,
+        },
         "ffmpeg": {"status": "ready" if ffmpeg_available else "missing"},
     }
     if not ffmpeg_available:
-        payload["error"] = "ffmpeg is required for WAV transcoding"
+        payload["error"] = FFMPEG_REQUIRED_ERROR
     return payload
 
 

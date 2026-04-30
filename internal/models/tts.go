@@ -9,8 +9,12 @@ const (
 	TTSRoleGrantStatePending = "pending"
 	// TTSRoleGrantStateTracked marks a bot-owned grant that is durably tracked and eligible for cleanup.
 	TTSRoleGrantStateTracked = "tracked"
+	// TTSRoleGrantStateIntentOnly marks a persisted pre-add intent that must remain non-owning until a later confirmed add path upgrades it.
+	TTSRoleGrantStateIntentOnly = "intent_only"
 	// TTSRoleGrantStateUnconfirmed marks an ambiguous grant whose ownership must not be inferred from passive role presence.
 	TTSRoleGrantStateUnconfirmed = "unconfirmed"
+	// TTSRoleGrantStateAppliedUnconfirmed marks a successful unresolved add that remains explicitly non-owning until a later safe recovery path reclaims ownership.
+	TTSRoleGrantStateAppliedUnconfirmed = "applied_unconfirmed"
 )
 
 // TTSChannel stores the persisted guild-scoped TTS access configuration.
@@ -38,6 +42,28 @@ type TTSChannelConfig struct {
 
 // TTSRoleGrant stores a bot-managed chat-role grant owned by the TTS access system.
 type TTSRoleGrant struct {
+	GuildID   string    `db:"guild_id"`
+	UserID    string    `db:"user_id"`
+	RoleID    string    `db:"role_id"`
+	State     string    `db:"state"`
+	CreatedAt time.Time `db:"created_at"`
+	UpdatedAt time.Time `db:"updated_at"`
+}
+
+// TTSRoleGrantRecovery stores a durable fallback ownership marker when the main
+// TTS role-grant row could not be persisted after a Discord role add attempt.
+type TTSRoleGrantRecovery struct {
+	GuildID   string    `db:"guild_id"`
+	UserID    string    `db:"user_id"`
+	RoleID    string    `db:"role_id"`
+	State     string    `db:"state"`
+	CreatedAt time.Time `db:"created_at"`
+	UpdatedAt time.Time `db:"updated_at"`
+}
+
+// TTSRoleGrantReceipt stores a second durable fallback marker when both the
+// main role-grant row and the recovery row could not be persisted.
+type TTSRoleGrantReceipt struct {
 	GuildID   string    `db:"guild_id"`
 	UserID    string    `db:"user_id"`
 	RoleID    string    `db:"role_id"`

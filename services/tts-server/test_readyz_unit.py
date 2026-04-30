@@ -2,6 +2,12 @@ from __future__ import annotations
 
 import unittest
 from importlib import import_module
+from pathlib import Path
+import sys
+
+SIDECAR_DIR = Path(__file__).resolve().parent
+if str(SIDECAR_DIR) not in sys.path:
+    sys.path.insert(0, str(SIDECAR_DIR))
 
 readiness_module = import_module("readiness")
 
@@ -34,6 +40,15 @@ class ReadyzSemanticsTest(unittest.TestCase):
             },
             payload["gtts"],
         )
+        self.assertEqual(
+            {
+                "status": "ready",
+                "voice_modes": {
+                    "gtts-ko": "chunked_complete_ogg",
+                },
+            },
+            payload["streaming"],
+        )
         self.assertEqual({"status": "ready"}, payload["ffmpeg"])
 
     def test_build_readiness_payload_reports_degraded_when_ffmpeg_is_missing(
@@ -54,8 +69,17 @@ class ReadyzSemanticsTest(unittest.TestCase):
             {"status": "error", "requires_network": True, "voices": ["gtts-ko"]},
             payload["gtts"],
         )
+        self.assertEqual(
+            {
+                "status": "error",
+                "voice_modes": {
+                    "gtts-ko": "chunked_complete_ogg",
+                },
+            },
+            payload["streaming"],
+        )
         self.assertEqual({"status": "missing"}, payload["ffmpeg"])
-        self.assertEqual("ffmpeg is required for WAV transcoding", payload["error"])
+        self.assertEqual(readiness_module.FFMPEG_REQUIRED_ERROR, payload["error"])
 
     def test_readiness_status_rejects_unsupported_voice_key(self) -> None:
         self.assertEqual(

@@ -32,7 +32,7 @@ PoolBot은 디스코드 채널에서 오래된 메시지를 자동으로 정리�
 - Docker & Docker Compose (권장)
 - PostgreSQL 16+ (로컬 실행 시)
 - Go 모듈을 다운로드할 수 있는 네트워크 접근 (임시 `discordgo` 포크 포함)
-- 선택 사항: `DISCORD_LOG_LEVEL` 환경변수로 forked `discordgo` 의 voice/DAVE/UDP 로그 상세도를 제어할 수 있습니다. 기본값은 Compose 기준 `info` 입니다. 상세 sender/UDP debug 로그가 필요하면 `DISCORD_LOG_LEVEL=debug` 와 `LOG_LEVEL=debug` 를 함께 사용하세요.
+- 선택 사항: `DISCORD_LOG_LEVEL` 환경변수로 forked `discordgo` 의 voice/DAVE/UDP 로그 상세도를 제어할 수 있습니다. 기본값은 Compose 기준 `info` 입니다. 상세 sender/UDP/TTS 정상 경로 debug 로그가 필요하면 `DISCORD_LOG_LEVEL=debug`, `LOG_LEVEL=debug`, `TTS_SERVER_LOG_LEVEL=debug` 를 함께 사용하세요.
 
 ### 1. 저장소 클론
 
@@ -75,6 +75,8 @@ DATABASE_SSLMODE=disable
 
 # Application Configuration
 LOG_LEVEL=info
+TTS_SERVER_LOG_LEVEL=info
+TTS_SERVER_ACCESS_LOG=false
 TZ=Asia/Seoul
 ```
 
@@ -103,6 +105,9 @@ docker compose config
 
 # 런타임 이미지 빌드
 docker compose build poolbot poolbot_tts
+
+# libdave 공급망/재현성 감사가 필요할 때만 source build 경로를 명시적으로 사용
+# docker compose build --build-arg LIBDAVE_FORCE_BUILD=1 poolbot
 
 # PostgreSQL + TTS 사이드카 먼저 기동
 docker compose up -d poolbot_postgresql poolbot_tts
@@ -146,7 +151,7 @@ docker compose down -v
 2. `poolbot_tts` 컨테이너가 `/healthz`(liveness), `/readyz`(capability-aware readiness) 를 노출
 3. PostgreSQL 헬스체크 통과 후 `poolbot` 컨테이너 시작
 4. PoolBot이 데이터베이스 연결 및 마이그레이션을 수행
-5. TTS 재생 시점에만 PoolBot이 TTS sidecar 준비 상태를 대기하고 음성 채널에 접속
+5. TTS 재생 시점에 PoolBot이 TTS sidecar 준비 상태를 확인하고, cold path 에서는 그 준비 대기와 음성 채널 접속을 겹쳐서 진행한 뒤 준비가 확인되면 합성/송신을 시작
 
 ### 3-B. 로컬에서 직접 실행
 
@@ -174,8 +179,11 @@ DATABASE_NAME=poolbot
 TTS_SYNTH_BASE_URL=http://localhost:8080
 
 # 의존성 설치 및 빌드
-go mod download
-go mod tidy
+# make deps는 godave/libdave의 네이티브 dave pkg-config 패키지도 ~/.local에 설치합니다.
+# Linux x86_64 기본 경로는 checksum-pinned prebuilt libdave이며,
+# FORCE_BUILD=1을 지정하면 고정 libdave commit source build로 감사할 수 있습니다.
+make deps
+make tidy
 make build
 
 # 로컬 TTS sidecar 대신 Compose sidecar만 사용할 경우
@@ -203,11 +211,17 @@ docker exec poolbot_postgresql pg_isready -U poolbot
 
 **Makefile 명령어:**
 ```bash
+make deps         # libdave 네이티브 의존성 설치 + Go 모듈 다운로드
+make native-deps  # libdave 네이티브 의존성만 설치/확인
 make build        # Go 빌드
 make test         # 전체 테스트
 make race         # race detector 테스트
+make tts-latency-evidence # TTS latency harness warm/cold/backlog evidence 생성
+make tts-latency-verify # TTS latency harness evidence 생성 + Task 7~10 gate 검증
+make tts-discord-e2e # 두 봇을 사용한 실제 Discord 음성 E2E probe 실행
 make lint         # golangci-lint 실행
 make docker-build # docker compose build 실행
+make docker-build-source # PoolBot 이미지만 source-built libdave로 빌드
 make docker-up    # docker compose up -d 실행
 make docker-qa    # CI-equivalent Docker runtime QA 실행
 make docker-live-qa # 수동 live synth smoke check 실행
@@ -220,13 +234,18 @@ make docker-logs  # 컨테이너 로그 확인
 Task 8 기준의 저장소 검증은 아래 순서를 그대로 사용합니다.
 
 ```bash
-go mod tidy
+make deps
+make tidy
 make build
 make test
 make race
+make tts-latency-verify
+TTS_E2E_VOICE_CHANNEL_ID=<voice-channel-id> TTS_E2E_TEXT_CHANNEL_ID=<text-channel-id> make tts-discord-e2e
 make lint
 docker compose config
 docker compose build poolbot poolbot_tts
+# Source-build audit path:
+# docker compose build --build-arg LIBDAVE_FORCE_BUILD=1 poolbot
 docker compose up -d poolbot_postgresql poolbot_tts
 
 # Sidecar liveness check
@@ -270,6 +289,14 @@ docker compose exec -T poolbot_tts python /app/test_app.py
 # Opus encoder check
 docker compose run --rm poolbot ffmpeg -hide_banner -encoders | grep libopus
 ```
+
+`make tts-latency-verify` 는 live provider 없이도 동작하도록 기존 deterministic harness를 사용해 `.sisyphus/evidence/tts-latency-harness-warm.json`, `.sisyphus/evidence/tts-latency-harness-cold.json`, `.sisyphus/evidence/tts-latency-harness-backlog.json` 를 생성합니다. clean checkout 에서 current-track candidate artifact(`task-9-warm-candidate.json`, `task-9-cold-candidate.json`, `task-10-backlog-candidate.json`) 가 없으면 같은 deterministic 출력으로 먼저 materialize 한 뒤, 고정 threshold 로 Task 7~10 gate artifact를 계산해 `skip/implement` 기대값(7 skip, 8 implement, 9 implement, 10 skip)과 일치하는지 검증합니다.
+
+실제 Discord 음성 E2E probe 는 `make tts-discord-e2e` 로 실행합니다. 이 probe 는 `DISCORD_TOKEN` 으로 실제 PoolBot 런타임을 새로 띄우고, `TTS_TEST_BOT_TOKEN` 으로 두 번째 봇을 접속시켜 같은 음성 채널에 참가시킨 뒤, 그 두 번째 봇이 `TTS_E2E_TEXT_CHANNEL_ID` 로 실제 트리거 메시지를 보내서 PoolBot의 일반 TTS ingress → admission → playback 경로를 통과시킵니다. 리스너 봇 기준의 `speaking` 시작 시점과 **sender SSRC로 식별된** 첫 non-DTX Opus 수신 시점 차이는 항상 JSON 으로 출력되며, 이 전이 기록은 로컬 evidence 로만 사용하고 Discord 원격 UI acknowledgement 를 deterministic 하다고 보지는 않습니다.
+
+저장소에는 live 실행용 Go test 진입점도 포함되어 있습니다. `TTS_E2E_RUN_LIVE_TEST=true` 와 필요한 Discord/DB/TTS env 가 모두 설정된 상태에서 `go test ./internal/discorde2e -run TestRunLiveDiscordE2EProbe -v` 를 실행하면 실제 Discord E2E probe 를 테스트 형태로 돌릴 수 있습니다. env 가 없으면 이 테스트는 자동으로 skip 됩니다.
+
+최종 TTS latency 후속 수정(transport drain + delayed speaking)과 해당 검증 요약은 `docs/tts-latency-followup-verification.md` 에 문서화되어 있습니다.
 
 ## PostgreSQL 데이터베이스 관리
 
@@ -481,7 +508,7 @@ PoolBot 자신을 선택하면 PoolBot이 음성 채널에 참여하여 TTS를 �
 - `/풀봇 tts 채팅역할`은 채팅 역할(chat role) ID를 저장하며, 이 명령은 봇이 해당 역할을 관리할 수 있는지 확인합니다. 즉, 봇은 서버에서 `Manage Roles` 권한을 가지고 있어야 하고, 봇의 최상위 역할이 설정된 채팅 역할보다 높은 위치에 있어야 합니다. 관리 불가능한 역할은 거부됩니다.
 - 봇이 역할을 멤버에게 부여하려면 런타임에 봇 계정이 `Manage Roles` 권한을 가지고 있어야 합니다. 권한이 없거나 역할 계층이 적절하지 않으면 해당 채팅 역할 설정은 저장되지 않습니다.
 - 부분 구성(예: 채널 ID만 설정되거나 역할 ID만 설정된 경우)은 데이터베이스에 그대로 저장됩니다. 그러나 채널 ID, 선택된 TTS 봇 사용자 ID, 채팅 역할 ID 세 가지가 모두 갖춰지기 전에는 역할 부여 및 해제 기능은 비활성 상태로 남습니다. 즉, 불완전한 구성은 보존되지만 동작하지 않습니다.
-- 시작 시 복구(startup reconciliation): 봇은 시작 과정에서 모든 저장된 TTS 구성에 대해 조정 작업을 실행합니다. 선택된 TTS 봇이 PoolBot 자신이면 직접 재생 모드로 간주하고, 외부 봇이면 선택된 봇이 음성 참여의 기준이 됩니다. 봇이 아직 어떤 음성 채널에도 들어가 있지 않은 idle 상태라면, 현재 서버의 모든 음성 채널에 참가 중인 일반 사용자들에게 채팅 역할을 부여합니다. 선택된 TTS 봇이 특정 음성 채널에 들어가 있으면, 그 시점부터는 해당 봇과 같은 음성 채널에 있는 일반 사용자만 채팅 역할을 유지하거나 새로 받습니다. 봇이 음성 채널에서 나가면 다시 idle 상태로 돌아가며 전체 음성 참가자 기준으로 접근 권한이 확장됩니다. 일반 사용자가 음성 채널에서 나가거나 더 이상 대상 음성 채널에 속하지 않게 되면 해당 사용자의 추적된 채팅 역할은 회수됩니다. 다만 디스코드 멤버 정보가 sparse/incomplete 상태라면, 해당 사용자는 hydration이 따라잡을 때까지 역할 부여와 회수 판단에서 모두 제외됩니다. 이 재동기화는 구성 변경이나 음성 상태 변경 이벤트에서도 트리거됩니다.
+- 시작 시 복구(startup reconciliation): 봇은 시작 과정에서 모든 저장된 TTS 구성에 대해 조정 작업을 실행합니다. 선택된 TTS 봇이 PoolBot 자신이면 직접 재생 모드로 간주하고, 외부 봇이면 선택된 봇이 음성 참여의 기준이 됩니다. 봇이 아직 어떤 음성 채널에도 들어가 있지 않은 idle 상태라면, 현재 서버의 모든 음성 채널에 참가 중인 일반 사용자들에게 채팅 역할을 부여합니다. 선택된 TTS 봇이 특정 음성 채널에 들어가 있으면, 그 시점부터는 해당 봇과 같은 음성 채널에 있는 일반 사용자만 채팅 역할을 유지하거나 새로 받습니다. 봇이 음성 채널에서 나가면 다시 idle 상태로 돌아가며 전체 음성 참가자 기준으로 접근 권한이 확장됩니다. 일반 사용자가 음성 채널에서 나가거나 더 이상 대상 음성 채널에 속하지 않게 되면 해당 사용자의 추적된 채팅 역할은 회수됩니다. 다만 디스코드 멤버 정보가 sparse/incomplete 상태라면, 해당 사용자는 hydration이 따라잡을 때까지 **권한 부여 자체가 막히는 것이 아니라 fail-open grant 경로로 접근 권한을 먼저 보장하고**, ownership/cleanup 판단만 보수적으로 유지합니다. 이 재동기화는 구성 변경이나 음성 상태 변경 이벤트에서도 트리거됩니다.
 - 실시간 Discord 멤버 역할 변경 반영 경계: 디스코드의 라이브 멤버-인텐트 기반 실시간 전체 멤버 재동기화는 제공하지 않습니다. 즉, 누군가 서버에서 수동으로 역할을 추가하거나 제거한 사항은 즉시 모든 내부 추적 상태에 반영되지 않습니다. 변경 내용은 음성 상태(voice-state) 이벤트, TTS 구성 변경, 또는 봇 시작 시의 재동기화에서만 반영됩니다.
 - 트래킹된 부여(tracked grants) 안전 규칙: 봇이 자동으로 관리한 역할 부여만 봇의 추적 항목으로 등록됩니다. 수동으로 관리자나 다른 도구가 부여한 채팅 역할은 보호되며, 봇의 자동 정리 루틴에서 제거되지 않습니다. 또한 역할 제거는 트래킹 레코드에 의해 엄격하게 특정 `(guild_id, user_id, role_id)` 키로만 수행됩니다.
 
@@ -494,6 +521,8 @@ PoolBot 자신을 선택하면 PoolBot이 음성 채널에 참여하여 TTS를 �
 ### 🔊 현재 TTS 재생 의미론
 
 - `/풀봇 tts 봇`에서 **PoolBot 자신**을 선택하면 TTS 재생 모드가 활성화됩니다. 이 모드에서만 PoolBot이 음성 채널에 참가하고, 선택된 목소리에 따라 Edge 또는 gTTS 합성을 요청하며, `ffmpeg`로 Opus 인코딩 후 Discord에 재생합니다.
+- **Edge 기반 목소리(`edge-female`, `edge-male`)**는 현재 **완료 후 재생(buffered)** 경로를 기본으로 사용합니다. 따라서 sidecar의 기존 leading trim 뒤에 보수적인 trailing low-energy trim 을 적용한 결과를 재생합니다.
+- **gTTS 기반 목소리(`gtts-ko`)**는 `/synthesize-stream` 요청 시 **청크 단위 완료 전송(`chunked_complete_ogg`)** 방식으로 동작합니다. 이 경로는 buffered `synthesize_audio(..., MEDIA_TYPE_OGG)` 를 거치므로, 기존 leading trim 뒤에 보수적인 trailing low-energy trim 을 그대로 상속합니다.
 - 입장 조건은 기존과 동일합니다. `/풀봇 tts 채널` 로 지정된 길드 텍스트 채널에, **현재 일반 음성 채널에 들어가 있는 사용자**가 메시지를 보내면 PoolBot이 그 사용자의 음성 채널에 참가해 읽습니다.
 - PoolBot은 더 이상 각 메시지 뒤에 바로 퇴장하지 않습니다. 마지막으로 **실제로 TTS 재생을 완료한 시점**을 기준으로 `TTS_PLAYBACK_IDLE_TIMEOUT` 만큼 추가 재생이 없을 때만 음성 채널에서 나갑니다. 저장소 기본값은 `1h` 입니다.
 - PoolBot이 참가 중인 음성 채널에서 **사람이 모두 나가고 봇만 남으면**, idle 타이머를 기다리지 않고 즉시 세션을 정리하고 음성 채널에서 퇴장합니다.
@@ -501,12 +530,16 @@ PoolBot 자신을 선택하면 PoolBot이 음성 채널에 참여하여 TTS를 �
 - `edge-female` 과 `edge-male` 은 `edge-tts` 경로를 사용하며, 합성 시점에 외부 Microsoft Edge TTS 서비스로의 outbound network 접근이 필요합니다. 반면 `gtts-ko` 는 로컬 TTS sidecar 자산으로 합성됩니다. 저장소 기본 목소리는 현재 `edge-female` 이므로, 완전 로컬 기본값이 필요하면 `TTS_DEFAULT_VOICE_KEY=gtts-ko` 로 바꾸세요.
 - 현재 self TTS 음성 연결은 `go.mod` 의 임시 `discordgo` 포크 교체에 의존합니다. DAVE 지원이 upstream 공식 릴리스로 대체되기 전까지는 이 포크가 운영 전제입니다.
 - `/healthz` 는 프로세스 liveness 용이고, `/readyz` 는 엔진 capability 정보를 함께 반환합니다. 서비스 프로세스 기동만 확인할 때는 `/healthz` 를 사용하고, 특정 음성 엔진 준비를 엄격히 기다릴 때만 `/readyz?voice_key=<voice>` 를 사용하세요. 예를 들어 gTTS 준비 완료를 기다릴 때는 `/readyz?voice_key=gtts-ko` 를 사용합니다.
+- `/readyz` 응답에는 각 목소리별 스트리밍 지원 여부와 방식(`streaming.voice_modes`)이 포함되어 있습니다.
+- **운영 및 롤백 참고**: 현재 Edge는 기본적으로 buffered `/synthesize` 경로를 사용합니다. 다시 Edge 프로그레시브 스트리밍으로 되돌리려면 `services/tts-server/app.py` 의 `STREAMING_VOICE_KEYS` 와 `internal/bot/tts_playback.go` 의 `canStreamTTSVoice()` 에 Edge 목소리를 다시 포함하도록 코드 변경/재배포해야 합니다.
 - TTS 메시지는 길드 텍스트 채널 중 `/풀봇 tts 채널`로 지정된 채널에서만 받아들입니다.
 - 재생 대상은 **일반 음성 채널(Guild Voice)** 에 현재 접속 중인 작성자만 허용합니다. DM, thread/forum post, Stage 채널 작성자, 첨부파일만 있는 메시지는 읽지 않습니다.
 - 재생 큐는 길드별 메모리 큐이며, 프로세스 재시작 후 이전 대기 음성은 다시 재생하지 않습니다.
 - `TTS_PLAYBACK_IDLE_TIMEOUT` 은 "큐가 비어 있는 시간"이 아니라 **마지막 성공 재생 이후의 유휴 시간**을 뜻합니다. 따라서 중간에 새 TTS를 한 번 더 읽으면 퇴장 기준 시각도 그만큼 뒤로 밀립니다.
+- 각 재생 메시지는 로컬에서 최종 오디오를 비운 뒤 `Speaking(false)` 를 보내고, 짧은 로컬 inter-cycle dwell 후 다음 queued 메시지로 넘어갑니다. 이 boundary 는 내부 재생 계약이고, 별도 공개 설정은 없습니다.
 - 접근 제어 완성도(채널/봇/채팅역할 3요소 충족)와 재생 모드(PoolBot self 선택 여부)는 별개입니다. 즉, 채팅 역할 구성이 아직 덜 끝나도 PoolBot self 모드 자체는 Edge/gTTS 재생을 허용할 수 있습니다.
-- 구조화된 `tts_admission` drop 로그는 현재 **`LOG_LEVEL=debug` 에서만** 보입니다. 기본값인 `LOG_LEVEL=info` 에서는 이 reason 필드들이 숨겨지므로, admission drop 원인을 추적할 때는 먼저 `.env` 또는 실행 환경에서 `LOG_LEVEL=debug` 로 올린 뒤 재현하세요.
+- 구조화된 정상 TTS telemetry(`tts_admission` accept, `tts_playback` `synth_success`/`playback_sender_completion`)와 일반 admission drop 로그는 현재 **`LOG_LEVEL=debug` 에서만** 보입니다. 기본값인 `LOG_LEVEL=info` 에서는 이 긴 timing 필드들이 숨겨지고, 실패/queue full/permission 문제 같은 경고 이상만 기본 로그에 남습니다.
+- 사이드카의 정상 `synth_success`/`audio_probe` telemetry도 **`TTS_SERVER_LOG_LEVEL=debug` 에서만** 보입니다. Uvicorn HTTP access log는 기본 비활성화이며, 요청/헬스체크 access line이 필요하면 `TTS_SERVER_ACCESS_LOG=true` 로 켜세요.
 - `LOG_LEVEL=debug` 상태에서 `event="tts_admission" outcome="drop" reason="selected_bot_external"` 가 보이면, 현재 길드 설정의 선택된 TTS 봇이 PoolBot 자신이 아니라는 뜻입니다. `/풀봇 tts 봇` 에서 PoolBot 자신을 다시 선택했는지, 그리고 저장된 선택값이 실제 실행 중인 PoolBot 계정과 일치하는지 먼저 확인하세요.
 - `LOG_LEVEL=debug` 상태에서 `event="tts_admission" outcome="drop" reason="normalized_empty"` 가 일반 텍스트 메시지에서도 반복된다면, Discord가 메시지 본문을 비워서 전달하고 있을 가능성이 큽니다. 이 경우 Bot 코드가 `Message Content Intent` 를 요청하고 있어야 하며, Discord Developer Portal에서도 해당 intent가 활성화되어 있어야 합니다.
 

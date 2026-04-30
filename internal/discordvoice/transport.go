@@ -310,6 +310,22 @@ func (c *transportConnection) Disconnect() error {
 	return err
 }
 
+func (c *transportConnection) PendingOpusFrames() int {
+	if c == nil || c.voice == nil || c.voice.OpusSend == nil {
+		return 0
+	}
+
+	return len(c.voice.OpusSend)
+}
+
+func (c *transportConnection) ForcePreSignalTTSPlaybackSpeaking() bool {
+	return true
+}
+
+func (c *transportConnection) DelaySpeakingUntilFirstOpusSend() bool {
+	return false
+}
+
 func sendOpusFrame(ctx context.Context, conn *discordgo.VoiceConnection, dead <-chan struct{}, frame []byte) (err error) {
 	if conn == nil || conn.OpusSend == nil {
 		return ErrVoiceTransportNotReady

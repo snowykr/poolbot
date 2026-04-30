@@ -10,13 +10,18 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
 const (
-	defaultReadyPollInterval = 250 * time.Millisecond
-	defaultSynthesisSpeed    = 1.0
+	defaultReadyPollInterval      = 250 * time.Millisecond
+	defaultSynthesisSpeed         = 1.0
+	synthHeaderSidecarTranscodeMS = "X-PoolBot-Sidecar-Transcode-Ms"
+	synthHeaderFirstAudibleMS     = "X-PoolBot-First-Audible-Ms"
+	synthHeaderInitialLowEnergy   = "X-PoolBot-Initial-Low-Energy-Frames"
 )
 
 // ErrSynthServiceNotReady reports that the synth service failed to become ready before the caller's deadline.
@@ -27,18 +32,41 @@ type HTTPClient interface {
 	Do(req *http.Request) (*http.Response, error)
 }
 
-// SynthesizeRequest is the fixed request payload for the `/synthesize` endpoint.
+// SynthesizeRequest carries synth request payload fields plus response negotiation options.
 type SynthesizeRequest struct {
-	Text     string
-	VoiceKey string
-	Speed    float64
+	Text      string
+	VoiceKey  string
+	Speed     float64
+	GuildID   string
+	MessageID string
+	JobID     string
+	AcceptOgg bool
+}
+
+// SynthesizeResponse captures the synth payload and bounded timing metadata.
+type SynthesizeResponse struct {
+	Audio                  []byte
+	ContentType            string
+	SidecarTranscodeMS     int64
+	FirstAudibleMS         int64
+	InitialLowEnergyFrames int64
+}
+
+// SynthesizeStreamResponse captures streaming synth metadata and the caller-owned body.
+type SynthesizeStreamResponse struct {
+	Body                   io.ReadCloser
+	ContentType            string
+	SidecarTranscodeMS     int64
+	FirstAudibleMS         int64
+	InitialLowEnergyFrames int64
 }
 
 // HTTPStatusError captures non-200 responses returned by the synth HTTP API.
 type HTTPStatusError struct {
-	Operation  string
-	StatusCode int
-	Body       string
+	Operation          string
+	StatusCode         int
+	Body               string
+	SidecarTranscodeMS int64
 }
 
 func (e *HTTPStatusError) Error() string {
@@ -114,8 +142,8 @@ func (c *SynthClient) WaitReady(ctx context.Context, voiceKey string) error {
 	}
 }
 
-// Synthesize sends a bounded `/synthesize` request and returns the raw WAV payload.
-func (c *SynthClient) Synthesize(ctx context.Context, req SynthesizeRequest) ([]byte, error) {
+// Synthesize sends a bounded `/synthesize` request and returns audio bytes plus negotiated response metadata.
+func (c *SynthClient) Synthesize(ctx context.Context, req SynthesizeRequest) (*SynthesizeResponse, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -124,6 +152,9 @@ func (c *SynthClient) Synthesize(ctx context.Context, req SynthesizeRequest) ([]
 	}
 	req.Text = strings.TrimSpace(req.Text)
 	req.VoiceKey = strings.TrimSpace(req.VoiceKey)
+	req.GuildID = strings.TrimSpace(req.GuildID)
+	req.MessageID = strings.TrimSpace(req.MessageID)
+	req.JobID = strings.TrimSpace(req.JobID)
 	if req.Text == "" {
 		return nil, fmt.Errorf("tts synth synthesis text is required")
 	}
@@ -133,7 +164,6 @@ func (c *SynthClient) Synthesize(ctx context.Context, req SynthesizeRequest) ([]
 	if req.Speed == 0 {
 		req.Speed = defaultSynthesisSpeed
 	}
-
 	if c.synthTimeout > 0 {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, c.synthTimeout)
@@ -141,9 +171,12 @@ func (c *SynthClient) Synthesize(ctx context.Context, req SynthesizeRequest) ([]
 	}
 
 	payload, err := json.Marshal(map[string]any{
-		"text":      req.Text,
-		"voice_key": req.VoiceKey,
-		"speed":     req.Speed,
+		"text":       req.Text,
+		"voice_key":  req.VoiceKey,
+		"speed":      req.Speed,
+		"guild_id":   req.GuildID,
+		"message_id": req.MessageID,
+		"job_id":     req.JobID,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("marshal tts synth synthesis request: %w", err)
@@ -155,6 +188,10 @@ func (c *SynthClient) Synthesize(ctx context.Context, req SynthesizeRequest) ([]
 	}
 	httpReq.Header.Set("Content-Type", "application/json")
 
+	if req.AcceptOgg {
+		httpReq.Header.Set("Accept", "audio/ogg")
+	}
+
 	resp, err := c.httpClient.Do(httpReq)
 	if err != nil {
 		return nil, fmt.Errorf("send tts synth synthesis request: %w", err)
@@ -165,11 +202,172 @@ func (c *SynthClient) Synthesize(ctx context.Context, req SynthesizeRequest) ([]
 	if readErr != nil {
 		return nil, fmt.Errorf("read tts synth synthesis response: %w", readErr)
 	}
+	sidecarTranscodeMS := parseTimingHeaderMillis(resp.Header, synthHeaderSidecarTranscodeMS)
+	firstAudibleMS := parseTimingHeaderMillis(resp.Header, synthHeaderFirstAudibleMS)
+	initialLowEnergyFrames := parseInitialLowEnergyFramesHeader(resp.Header)
 	if resp.StatusCode != http.StatusOK {
-		return nil, &HTTPStatusError{Operation: "synthesize", StatusCode: resp.StatusCode, Body: string(body)}
+		return nil, &HTTPStatusError{Operation: "synthesize", StatusCode: resp.StatusCode, Body: string(body), SidecarTranscodeMS: sidecarTranscodeMS}
+	}
+	contentType := strings.TrimSpace(resp.Header.Get("Content-Type"))
+	if contentType == "" {
+		contentType = "audio/wav"
 	}
 
-	return body, nil
+	return &SynthesizeResponse{Audio: body, ContentType: contentType, SidecarTranscodeMS: sidecarTranscodeMS, FirstAudibleMS: firstAudibleMS, InitialLowEnergyFrames: initialLowEnergyFrames}, nil
+}
+
+// SynthesizeStream sends a bounded `/synthesize-stream` request and returns the streaming response body.
+func (c *SynthClient) SynthesizeStream(ctx context.Context, req SynthesizeRequest) (*SynthesizeStreamResponse, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := c.validate(); err != nil {
+		return nil, err
+	}
+	req.Text = strings.TrimSpace(req.Text)
+	req.VoiceKey = strings.TrimSpace(req.VoiceKey)
+	req.GuildID = strings.TrimSpace(req.GuildID)
+	req.MessageID = strings.TrimSpace(req.MessageID)
+	req.JobID = strings.TrimSpace(req.JobID)
+	if req.Text == "" {
+		return nil, fmt.Errorf("tts synth synthesis text is required")
+	}
+	if req.VoiceKey == "" {
+		return nil, fmt.Errorf("tts synth synthesis voice key is required")
+	}
+	if req.Speed == 0 {
+		req.Speed = defaultSynthesisSpeed
+	}
+	reqCtx := ctx
+	var cancel context.CancelFunc
+	setupTimeout := c.synthTimeout
+
+	if setupTimeout > 0 {
+		reqCtx, cancel = context.WithCancel(ctx)
+	}
+
+	payload, err := json.Marshal(map[string]any{
+		"text":       req.Text,
+		"voice_key":  req.VoiceKey,
+		"speed":      req.Speed,
+		"guild_id":   req.GuildID,
+		"message_id": req.MessageID,
+		"job_id":     req.JobID,
+	})
+	if err != nil {
+		if cancel != nil {
+			cancel()
+		}
+		return nil, fmt.Errorf("marshal tts synth stream request: %w", err)
+	}
+
+	httpReq, err := http.NewRequestWithContext(reqCtx, http.MethodPost, c.baseURL+"/synthesize-stream", bytes.NewReader(payload))
+	if err != nil {
+		if cancel != nil {
+			cancel()
+		}
+		return nil, fmt.Errorf("build tts synth stream request: %w", err)
+	}
+	httpReq.Header.Set("Content-Type", "application/json")
+	httpReq.Header.Set("Accept", "audio/ogg")
+
+	resp, err := c.doSynthesizeStreamRequest(ctx, httpReq, cancel, setupTimeout)
+	if err != nil {
+		if resp != nil {
+			closeResponseBody(resp.Body)
+		}
+		if cancel != nil {
+			cancel()
+		}
+		return nil, fmt.Errorf("send tts synth stream request: %w", err)
+	}
+
+	sidecarTranscodeMS := parseTimingHeaderMillis(resp.Header, synthHeaderSidecarTranscodeMS)
+	firstAudibleMS := parseTimingHeaderMillis(resp.Header, synthHeaderFirstAudibleMS)
+	initialLowEnergyFrames := parseInitialLowEnergyFramesHeader(resp.Header)
+	if resp.StatusCode != http.StatusOK {
+		if cancel != nil {
+			defer cancel()
+		}
+		defer closeResponseBody(resp.Body)
+		body, readErr := io.ReadAll(resp.Body)
+		if readErr != nil {
+			return nil, fmt.Errorf("read tts synth stream response: %w", readErr)
+		}
+		return nil, &HTTPStatusError{Operation: "synthesize-stream", StatusCode: resp.StatusCode, Body: string(body), SidecarTranscodeMS: sidecarTranscodeMS}
+	}
+
+	contentType := strings.TrimSpace(resp.Header.Get("Content-Type"))
+	if contentType == "" {
+		contentType = "audio/ogg"
+	}
+	body := resp.Body
+	if cancel != nil {
+		body = &cancelOnCloseReadCloser{body: resp.Body, cancel: cancel}
+	}
+
+	return &SynthesizeStreamResponse{Body: body, ContentType: contentType, SidecarTranscodeMS: sidecarTranscodeMS, FirstAudibleMS: firstAudibleMS, InitialLowEnergyFrames: initialLowEnergyFrames}, nil
+}
+
+type synthStreamResult struct {
+	resp *http.Response
+	err  error
+}
+
+func (c *SynthClient) doSynthesizeStreamRequest(parentCtx context.Context, httpReq *http.Request, cancel context.CancelFunc, setupTimeout time.Duration) (*http.Response, error) {
+	if setupTimeout <= 0 {
+		return c.httpClient.Do(httpReq)
+	}
+	resultCh := make(chan synthStreamResult)
+	abandonCh := make(chan struct{})
+	var abandonOnce sync.Once
+	abandon := func() {
+		abandonOnce.Do(func() {
+			if cancel != nil {
+				cancel()
+			}
+			close(abandonCh)
+		})
+	}
+	go func() {
+		resp, err := c.httpClient.Do(httpReq)
+		result := synthStreamResult{resp: resp, err: err}
+		select {
+		case resultCh <- result:
+		case <-abandonCh:
+			if result.resp != nil {
+				closeResponseBody(result.resp.Body)
+			}
+		}
+	}()
+
+	timer := time.NewTimer(setupTimeout)
+	defer timer.Stop()
+	var parentDone <-chan struct{}
+	if parentCtx != nil {
+		parentDone = parentCtx.Done()
+	}
+	select {
+	case result := <-resultCh:
+		return result.resp, result.err
+	case <-parentDone:
+		abandon()
+		return nil, parentCtx.Err()
+	case <-timer.C:
+		select {
+		case result := <-resultCh:
+			return result.resp, result.err
+		case <-parentDone:
+			abandon()
+			return nil, parentCtx.Err()
+		default:
+			abandon()
+			if parentCtx != nil && parentCtx.Err() != nil {
+				return nil, parentCtx.Err()
+			}
+			return nil, context.DeadlineExceeded
+		}
+	}
 }
 
 func (c *SynthClient) checkReadyOnce(ctx context.Context, voiceKey string) (bool, error) {
@@ -232,4 +430,70 @@ func closeResponseBody(body io.Closer) {
 	if body != nil {
 		_ = body.Close()
 	}
+}
+
+type cancelOnCloseReadCloser struct {
+	body   io.ReadCloser
+	cancel context.CancelFunc
+	once   sync.Once
+}
+
+func (r *cancelOnCloseReadCloser) Read(p []byte) (int, error) {
+	if r == nil || r.body == nil {
+		return 0, io.EOF
+	}
+	return r.body.Read(p)
+}
+
+func (r *cancelOnCloseReadCloser) Close() error {
+	if r == nil {
+		return nil
+	}
+	var err error
+	r.once.Do(func() {
+		if r.body != nil {
+			err = r.body.Close()
+		}
+		if r.cancel != nil {
+			r.cancel()
+		}
+	})
+	return err
+}
+
+func parseTimingHeaderMillis(headers http.Header, name string) int64 {
+	if headers == nil {
+		return 0
+	}
+	value := strings.TrimSpace(headers.Get(name))
+	if value == "" {
+		return 0
+	}
+	parsed, err := time.ParseDuration(value + "ms")
+	if err != nil {
+		return 0
+	}
+	if parsed < 0 {
+		return 0
+	}
+	return int64(parsed / time.Millisecond)
+}
+
+func parseInitialLowEnergyFramesHeader(headers http.Header) int64 {
+	return parseNonNegativeIntHeader(headers, synthHeaderInitialLowEnergy)
+}
+
+func parseNonNegativeIntHeader(headers http.Header, name string) int64 {
+	if headers == nil {
+		return 0
+	}
+	value := strings.TrimSpace(headers.Get(name))
+	if value == "" {
+		return 0
+	}
+	parsed, err := strconv.ParseInt(value, 10, 64)
+	if err != nil || parsed < 0 {
+		return 0
+	}
+	return parsed
 }

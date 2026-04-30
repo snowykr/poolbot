@@ -1,0 +1,48 @@
+# TTS role grant reliability
+
+## Original failure mode
+
+Zero-role or sparse users could be treated as unresolved too early and get skipped before `addMemberRole`, especially during startup, cold cache, or partial member hydration paths.
+
+## Implemented fixes
+
+- Desired sparse/identity-only users stay in grant scope and can reach fail-open grant handling.
+- Cold startup/cache-miss paths now enter retry and deferred-retry recovery instead of terminating reconciliation.
+- Cached session members with empty roles are hydrated before startup/shared reconcile trusts them as authoritative roleless members.
+- Ownership is split across durable states:
+  - `intent_only`: persisted pre-add intent, non-owning
+  - `unconfirmed`: ambiguous add outcome, non-owning
+  - `applied_unconfirmed`: unresolved successful add, non-owning
+  - `pending`: post-add owning recovery state
+  - `tracked`: durably owned and cleanable grant
+- If a successful Discord add cannot establish a durable grant row, the bot now falls back through:
+  1. `tts_role_grants`
+  2. `tts_role_grant_recoveries`
+  3. `tts_role_grant_receipts`
+  4. local journal receipt under `./logs/tts_role_grant_receipts.json`
+- Recovery-only, receipt-only, and journal-only guilds are included in startup interest/snapshot scheduling.
+- Recovery/receipt/journal rows are consumed during both inactive non-owning cleanup and owned cleanup.
+
+## Verification performed
+
+- Focused bot/database lifecycle, recovery, liveness, restart-safety, and sparse-startup hydration tests
+- Full repo verification: `make deps && make build && make test && make race && make lint`
+- Docker runtime QA on the current tree:
+  - compose build for `poolbot` and `poolbot_tts`
+  - health probe against `/healthz`
+  - `test_readyz_unit.py`
+  - `python -m unittest discover -s /app -p 'test_app.py'`
+  - `ffmpeg -hide_banner -encoders | grep libopus`
+
+## Explicit out-of-scope failure
+
+The remaining irreducible case is a catastrophic, simultaneous persistence failure where:
+
+1. Discord role add succeeds,
+2. the main grant row write fails,
+3. rollback fails,
+4. recovery-marker write fails,
+5. DB receipt write fails, and
+6. local journal receipt write also fails.
+
+At that point the role can exist in Discord with no durable ownership record anywhere. This is treated as an infrastructure-level total persistence failure, not a remaining repo-local sparse-user classification or reconcile bug.

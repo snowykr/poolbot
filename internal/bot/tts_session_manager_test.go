@@ -3,6 +3,7 @@ package bot
 import (
 	"context"
 	stdErrors "errors"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -10,9 +11,17 @@ import (
 	"github.com/bwmarrin/discordgo"
 	"poolbot/internal/config"
 	"poolbot/internal/models"
+	"poolbot/internal/tts"
 )
 
 func TestTTSSessionManagerSerializesJobsPerGuild(t *testing.T) {
+	logs := captureBotLogs(t, func() {
+		testTTSSessionManagerSerializesJobsPerGuild(t)
+	})
+	requireTTSTimingFields(t, logs, `event="tts_playback"`, `inter_job_gap_ms="`, `message_id="job-2"`, `job_id="guild-1:job-2"`)
+}
+
+func testTTSSessionManagerSerializesJobsPerGuild(t *testing.T) {
 	b := newTestBot()
 	b.config = &config.Config{TTSPlaybackIdleTimeout: time.Hour, TTSQueueCapacityPerGuild: 2}
 	b.session = &discordgo.Session{State: discordgo.NewState()}
@@ -38,6 +47,7 @@ func TestTTSSessionManagerSerializesJobsPerGuild(t *testing.T) {
 		default:
 			t.Fatalf("unexpected job execution order for %s", job.MessageID)
 		}
+		logTTSEvent(ttsLogLevelInfo, ttsLogEventPlayback, ttsLogOutcomeSuccess, ttsLogReasonPlaybackSenderCompletion, ttsPlaybackLogFields(job, map[string]string{"completion_boundary": "sender_local", "packets_sent": "1"}))
 		return nil
 	}
 
@@ -161,11 +171,33 @@ func TestTTSSessionManagerLocksGuildVoiceChannelAtEnqueue(t *testing.T) {
 		return &models.TTSChannel{GuildID: guildID, ExternalBotUserID: &selectedBotUserID, ConfigGeneration: configGeneration, Enabled: true}, nil
 	}
 
+	started := make(chan struct{}, 1)
+	release := make(chan struct{})
+	b.runTTSPlaybackJobFn = func(ctx context.Context, control *ttsSessionPlaybackControl, job *ttsIngressJob) error {
+		if job.MessageID == "job-1" {
+			select {
+			case started <- struct{}{}:
+			default:
+			}
+			select {
+			case <-release:
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		}
+		return nil
+	}
+
 	manager := b.getTTSSessionManager()
 	t.Cleanup(manager.Shutdown)
 
 	if err := manager.Enqueue(&ttsIngressJob{GuildID: "guild-1", MessageID: "job-1", AuthorID: "user-1", TargetVoiceChannelID: "voice-1", VoiceKey: "kr-default", ConfigGeneration: configGeneration, NormalizedText: "첫번째"}); err != nil {
 		t.Fatalf("enqueue job-1 returned error: %v", err)
+	}
+	select {
+	case <-started:
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for first job to start")
 	}
 	if got := manager.CurrentTargetVoiceChannelID("guild-1"); got != "voice-1" {
 		t.Fatalf("expected enqueue-time lock on voice-1, got %q", got)
@@ -173,6 +205,87 @@ func TestTTSSessionManagerLocksGuildVoiceChannelAtEnqueue(t *testing.T) {
 	if err := manager.Enqueue(&ttsIngressJob{GuildID: "guild-1", MessageID: "job-2", AuthorID: "user-2", TargetVoiceChannelID: "voice-2", VoiceKey: "kr-default", ConfigGeneration: configGeneration, NormalizedText: "두번째"}); !stdErrors.Is(err, errTTSVoiceChannelConflict) {
 		t.Fatalf("expected conflicting enqueue to be rejected, got %v", err)
 	}
+	close(release)
+}
+
+func TestStopTTSSessionTimerDoesNotBlockAfterExpiredTimerIsDrained(t *testing.T) {
+	timer := time.NewTimer(time.Nanosecond)
+	<-timer.C
+
+	done := make(chan struct{})
+	go func() {
+		stopTTSSessionTimer(timer)
+		close(done)
+	}()
+
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("stopTTSSessionTimer blocked after timer channel was already drained")
+	}
+}
+
+func TestTTSSessionManagerEnqueuePrewarmsSynthReadiness(t *testing.T) {
+	b := newTestBot()
+	b.config = &config.Config{TTSPlaybackIdleTimeout: time.Hour, TTSQueueCapacityPerGuild: 4}
+	b.session = &discordgo.Session{State: discordgo.NewState()}
+	b.session.State.User = &discordgo.User{ID: "poolbot", Username: "PoolBot"}
+	b.ttsReadinessCache = newTTSReadinessCache()
+
+	selectedBotUserID := "poolbot"
+	configGeneration := int64(9)
+	b.getTTSChannelConfigFn = func(guildID string) (*models.TTSChannel, error) {
+		return &models.TTSChannel{GuildID: guildID, ExternalBotUserID: &selectedBotUserID, ConfigGeneration: configGeneration, Enabled: true}, nil
+	}
+
+	started := make(chan string, 1)
+	release := make(chan struct{})
+	b.runTTSPlaybackJobFn = func(ctx context.Context, control *ttsSessionPlaybackControl, job *ttsIngressJob) error {
+		if job.MessageID == "job-1" {
+			started <- job.MessageID
+			<-release
+		}
+		return nil
+	}
+
+	synth := &stubTTSSynthClient{audio: []byte("RIFF....WAVE")}
+	b.newTTSSynthClientFn = func() ttsSynthClient {
+		return newCachedTTSSynthClient(synth, "http://tts-server.local", b.ttsReadinessCache)
+	}
+
+	manager := b.getTTSSessionManager()
+	t.Cleanup(manager.Shutdown)
+
+	if err := manager.Enqueue(&ttsIngressJob{GuildID: "guild-1", MessageID: "job-1", AuthorID: "user-1", TargetVoiceChannelID: "voice-1", VoiceKey: tts.VoiceKeyGTTSKo, ConfigGeneration: configGeneration, NormalizedText: "첫번째"}); err != nil {
+		t.Fatalf("enqueue job-1 returned error: %v", err)
+	}
+	select {
+	case <-started:
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for first job to start")
+	}
+	if err := manager.Enqueue(&ttsIngressJob{GuildID: "guild-1", MessageID: "job-2", AuthorID: "user-2", TargetVoiceChannelID: "voice-1", VoiceKey: tts.VoiceKeyEdgeFemale, ConfigGeneration: configGeneration, NormalizedText: "두번째"}); err != nil {
+		t.Fatalf("enqueue job-2 returned error: %v", err)
+	}
+
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		waitReadyCalls, waitReadyVoices, _, _ := synth.snapshot()
+		if waitReadyCalls >= 1 {
+			if len(waitReadyVoices) < 1 {
+				t.Fatalf("expected readiness probe to be recorded, got %#v", waitReadyVoices)
+			}
+			if waitReadyVoices[0] != tts.VoiceKeyEdgeFemale {
+				t.Fatalf("expected enqueue-time readiness prewarm for queued job, got %#v", waitReadyVoices)
+			}
+			close(release)
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	close(release)
+	waitReadyCalls, waitReadyVoices, _, _ := synth.snapshot()
+	t.Fatalf("expected enqueue-time readiness prewarm for queued job, got calls=%d voices=%#v", waitReadyCalls, waitReadyVoices)
 }
 
 func TestTTSSessionManagerRejectsStaleJobWhenSelfModeIsDeselectedBeforeEnqueue(t *testing.T) {
@@ -198,6 +311,187 @@ func TestTTSSessionManagerRejectsStaleJobWhenSelfModeIsDeselectedBeforeEnqueue(t
 	}
 	if got := manager.CurrentTargetVoiceChannelID("guild-1"); got != "" {
 		t.Fatalf("expected stale enqueue to leave no guild lock, got %q", got)
+	}
+}
+
+func TestTTSSessionManagerConsumeBufferedLookaheadCancelsCompletedFuture(t *testing.T) {
+	job := &ttsIngressJob{GuildID: "guild-1", MessageID: "job-1", AuthorID: "user-1", TargetVoiceChannelID: "voice-1", VoiceKey: "kr-default"}
+	prepared := &ttsPreparedPlayback{job: cloneTTSIngressJob(job), audioPackets: [][]byte{{0x01, 0x02, 0x03}}}
+	var cancelCalls atomic.Int32
+	done := make(chan struct{})
+	close(done)
+	manager := &ttsSessionManager{sessions: map[string]*guildTTSSession{
+		"guild-1": {
+			lookahead: &ttsPreparedPlaybackFuture{
+				job:      cloneTTSIngressJob(job),
+				done:     done,
+				prepared: prepared,
+				cancel: func() {
+					cancelCalls.Add(1)
+				},
+			},
+		},
+	}}
+
+	consumed, usedLookahead, err := manager.consumeBufferedLookahead(context.Background(), "guild-1", job)
+	if err != nil {
+		t.Fatalf("consumeBufferedLookahead returned error: %v", err)
+	}
+	if !usedLookahead || consumed == nil {
+		t.Fatalf("expected completed lookahead to be consumed, got used=%t prepared=%+v", usedLookahead, consumed)
+	}
+	if cancelCalls.Load() != 1 {
+		t.Fatalf("expected completed lookahead consumption to cancel future once, got %d", cancelCalls.Load())
+	}
+	if manager.sessions["guild-1"].lookahead != nil {
+		t.Fatal("expected completed lookahead to be cleared from session after consumption")
+	}
+}
+
+func TestTTSSessionManagerBufferedLookaheadRecoversPanic(t *testing.T) {
+	b, synth, _, _, _ := newPlaybackTestBot(t)
+	manager := b.getTTSSessionManager()
+	defer manager.Shutdown()
+
+	playingJob := &ttsIngressJob{GuildID: "guild-1", MessageID: "job-current", AuthorID: "author-1", TargetVoiceChannelID: "voice-1", VoiceKey: tts.VoiceKeyGTTSKo}
+	edgeJob := &ttsIngressJob{GuildID: "guild-1", MessageID: "job-edge-next", AuthorID: "author-2", TargetVoiceChannelID: "voice-1", VoiceKey: tts.VoiceKeyEdgeFemale, NormalizedText: "다음"}
+	manager.sessions = map[string]*guildTTSSession{
+		"guild-1": {
+			guildID:    "guild-1",
+			ctx:        context.Background(),
+			wakeCh:     make(chan struct{}, 1),
+			queue:      []*ttsIngressJob{cloneTTSIngressJob(edgeJob)},
+			currentJob: cloneTTSIngressJob(playingJob),
+			state:      ttsSessionStatePlaying,
+		},
+	}
+	synth.responses = []tts.SynthesizeResponse{{Audio: []byte("RIFF....WAVE"), ContentType: "audio/wav"}}
+	encodeStarted := make(chan struct{})
+	releaseEncode := make(chan struct{})
+	b.encodeTTSAudioFn = func(context.Context, []byte) ([]byte, error) {
+		close(encodeStarted)
+		<-releaseEncode
+		panic(context.Canceled)
+	}
+
+	manager.startBufferedLookahead("guild-1", playingJob)
+
+	var future *ttsPreparedPlaybackFuture
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		manager.mux.Lock()
+		if session := manager.sessions["guild-1"]; session != nil {
+			future = session.lookahead
+		}
+		manager.mux.Unlock()
+		if future != nil {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if future == nil {
+		t.Fatal("expected buffered lookahead future to be installed")
+	}
+	select {
+	case <-encodeStarted:
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for buffered lookahead encode to start")
+	}
+
+	type consumeResult struct {
+		prepared *ttsPreparedPlayback
+		used     bool
+		err      error
+	}
+	consumeDone := make(chan consumeResult, 1)
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		defer cancel()
+		prepared, used, err := manager.consumeBufferedLookahead(ctx, "guild-1", edgeJob)
+		consumeDone <- consumeResult{prepared: prepared, used: used, err: err}
+	}()
+
+	select {
+	case result := <-consumeDone:
+		t.Fatalf("expected consumeBufferedLookahead to wait for pending lookahead, got prepared=%+v used=%t err=%v", result.prepared, result.used, result.err)
+	case <-time.After(20 * time.Millisecond):
+	}
+	close(releaseEncode)
+
+	select {
+	case <-future.done:
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for panic-recovered lookahead to close done")
+	}
+	if future.err == nil || !strings.Contains(future.err.Error(), "panic preparing buffered TTS playback") {
+		t.Fatalf("expected recovered lookahead panic error, got %v", future.err)
+	}
+	if !stdErrors.Is(future.err, errTTSPanicRecovered) {
+		t.Fatalf("expected recovered lookahead panic to wrap panic sentinel, got %v", future.err)
+	}
+	if stdErrors.Is(future.err, context.Canceled) {
+		t.Fatalf("expected recovered lookahead panic not to unwrap panic payload as cancellation, got %v", future.err)
+	}
+
+	var result consumeResult
+	select {
+	case result = <-consumeDone:
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for blocked consumeBufferedLookahead after recovered panic")
+	}
+	if result.err != nil {
+		t.Fatalf("consumeBufferedLookahead returned error after recovered panic: %v", result.err)
+	}
+	if result.used || result.prepared != nil {
+		t.Fatalf("expected failed lookahead to be discarded, got used=%t prepared=%+v", result.used, result.prepared)
+	}
+	if manager.sessions["guild-1"].lookahead != nil {
+		t.Fatal("expected failed lookahead to be cleared after consumption")
+	}
+}
+
+func TestTTSSessionManagerPrewarmSynthReadinessRecoversPanic(t *testing.T) {
+	b := newTestBot()
+	defer b.Stop()
+	b.config = &config.Config{TTSReadyTimeout: time.Second}
+	waitReadyStarted := make(chan struct{})
+	b.newTTSSynthClientFn = func() ttsSynthClient {
+		return &stubTTSSynthClient{waitReadyFn: func(context.Context, string) error {
+			close(waitReadyStarted)
+			panic(context.Canceled)
+		}}
+	}
+
+	manager := &ttsSessionManager{bot: b}
+	manager.prewarmSynthReadiness(&ttsIngressJob{VoiceKey: tts.VoiceKeyGTTSKo, NormalizedText: "다음"})
+
+	select {
+	case <-waitReadyStarted:
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for readiness prewarm to start")
+	}
+}
+
+func TestWaitForTTSSynthReadyAsyncRecoversPanic(t *testing.T) {
+	client := &stubTTSSynthClient{waitReadyFn: func(context.Context, string) error {
+		panic(context.Canceled)
+	}}
+
+	resultCh := waitForTTSSynthReadyAsync(context.Background(), client, tts.VoiceKeyGTTSKo)
+
+	select {
+	case result := <-resultCh:
+		if result.err == nil || !strings.Contains(result.err.Error(), "tts readiness wait panicked") {
+			t.Fatalf("expected recovered readiness wait panic error, got %v", result.err)
+		}
+		if !stdErrors.Is(result.err, errTTSPanicRecovered) {
+			t.Fatalf("expected recovered readiness wait panic to wrap panic sentinel, got %v", result.err)
+		}
+		if stdErrors.Is(result.err, context.Canceled) {
+			t.Fatalf("expected recovered readiness wait panic not to unwrap panic payload as cancellation, got %v", result.err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for recovered readiness wait panic")
 	}
 }
 
@@ -251,6 +545,7 @@ func TestTTSSessionManagerResetsIdleTimeoutAfterLaterPlayback(t *testing.T) {
 	completed := make(chan string, 2)
 	b.runTTSPlaybackJobFn = func(ctx context.Context, control *ttsSessionPlaybackControl, job *ttsIngressJob) error {
 		control.SetConnected(conn)
+		control.SetPlaying()
 		completed <- job.MessageID
 		return nil
 	}
@@ -291,6 +586,64 @@ func TestTTSSessionManagerResetsIdleTimeoutAfterLaterPlayback(t *testing.T) {
 	awaitTTSSessionClear(t, manager, "guild-1")
 	if conn.disconnectCalls.Load() != 1 {
 		t.Fatalf("expected one disconnect after extended idle period, got %d", conn.disconnectCalls.Load())
+	}
+}
+
+func TestTTSSessionManagerDoesNotResetIdleTimeoutAfterLaterNoop(t *testing.T) {
+	b := newTestBot()
+	b.config = &config.Config{TTSPlaybackIdleTimeout: 80 * time.Millisecond, TTSQueueCapacityPerGuild: 2}
+	b.session = &discordgo.Session{State: discordgo.NewState()}
+	b.session.State.User = &discordgo.User{ID: "poolbot", Username: "PoolBot"}
+	selectedBotUserID := "poolbot"
+	b.getTTSChannelConfigFn = func(guildID string) (*models.TTSChannel, error) {
+		return &models.TTSChannel{GuildID: guildID, ExternalBotUserID: &selectedBotUserID, ConfigGeneration: 1, Enabled: true}, nil
+	}
+
+	conn := &fakeTTSVoiceConnection{guildID: "guild-1", channelID: "voice-1"}
+	completed := make(chan string, 2)
+	b.runTTSPlaybackJobFn = func(ctx context.Context, control *ttsSessionPlaybackControl, job *ttsIngressJob) error {
+		control.SetConnected(conn)
+		if job.MessageID == "job-1" {
+			control.SetPlaying()
+		}
+		completed <- job.MessageID
+		return nil
+	}
+
+	manager := b.getTTSSessionManager()
+
+	if err := manager.Enqueue(&ttsIngressJob{GuildID: "guild-1", MessageID: "job-1", AuthorID: "user-1", TargetVoiceChannelID: "voice-1", VoiceKey: "kr-default", ConfigGeneration: 1, NormalizedText: "첫번째"}); err != nil {
+		t.Fatalf("enqueue job-1 returned error: %v", err)
+	}
+	select {
+	case got := <-completed:
+		if got != "job-1" {
+			t.Fatalf("expected first completion job-1, got %s", got)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for first playback completion")
+	}
+
+	time.Sleep(40 * time.Millisecond)
+
+	if err := manager.Enqueue(&ttsIngressJob{GuildID: "guild-1", MessageID: "job-2", AuthorID: "user-1", TargetVoiceChannelID: "voice-1", VoiceKey: "kr-default", ConfigGeneration: 1, NormalizedText: "."}); err != nil {
+		t.Fatalf("enqueue job-2 returned error: %v", err)
+	}
+	select {
+	case got := <-completed:
+		if got != "job-2" {
+			t.Fatalf("expected second completion job-2, got %s", got)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for second playback completion")
+	}
+
+	awaitTTSSessionClear(t, manager, "guild-1")
+	if conn.disconnectCalls.Load() != 1 {
+		t.Fatalf("expected one disconnect after noop later job fails to extend idle timeout, got %d", conn.disconnectCalls.Load())
+	}
+	if _, _, _, _, ok := manager.sessionSnapshot("guild-1"); ok {
+		t.Fatal("expected guild session to be cleared after idle timeout")
 	}
 }
 
@@ -360,6 +713,143 @@ func TestTTSSessionManagerClearsSessionOnTerminalFailure(t *testing.T) {
 		time.Sleep(10 * time.Millisecond)
 	}
 	t.Fatal("expected terminal failure to clear the guild TTS session")
+}
+
+func TestTTSSessionManagerSkipsTypedTextRejectionAndKeepsSessionAlive(t *testing.T) {
+	tests := []struct {
+		name      string
+		operation string
+		body      string
+	}{
+		{
+			name:      "text rejected synthesize",
+			operation: "synthesize",
+			body:      `{"code":"text_rejected"}`,
+		},
+		{
+			name:      "model rejected synthesize stream",
+			operation: "synthesize-stream",
+			body:      `{"code":"model_rejected"}`,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			b := newTestBot()
+			b.config = &config.Config{TTSPlaybackIdleTimeout: time.Hour, TTSQueueCapacityPerGuild: 2}
+			b.session = &discordgo.Session{State: discordgo.NewState()}
+			b.session.State.User = &discordgo.User{ID: "poolbot", Username: "PoolBot"}
+			selectedBotUserID := "poolbot"
+			b.getTTSChannelConfigFn = func(guildID string) (*models.TTSChannel, error) {
+				return &models.TTSChannel{GuildID: guildID, ExternalBotUserID: &selectedBotUserID, ConfigGeneration: 1, Enabled: true}, nil
+			}
+
+			conn := &fakeTTSVoiceConnection{guildID: "guild-1", channelID: "voice-1"}
+			firstStarted := make(chan struct{})
+			releaseFirst := make(chan struct{})
+			completed := make(chan string, 1)
+			b.runTTSPlaybackJobFn = func(ctx context.Context, control *ttsSessionPlaybackControl, job *ttsIngressJob) error {
+				switch job.MessageID {
+				case "job-rejected":
+					close(firstStarted)
+					<-releaseFirst
+					return stdErrors.Join(
+						errTTSPlaybackSynthFailed,
+						&tts.HTTPStatusError{Operation: tt.operation, StatusCode: 400, Body: tt.body},
+					)
+				case "job-next":
+					control.SetConnected(conn)
+					control.SetPlaying()
+					completed <- job.MessageID
+					return nil
+				default:
+					t.Fatalf("unexpected job %s", job.MessageID)
+					return nil
+				}
+			}
+
+			manager := b.getTTSSessionManager()
+			t.Cleanup(manager.Shutdown)
+
+			if err := manager.Enqueue(&ttsIngressJob{GuildID: "guild-1", MessageID: "job-rejected", AuthorID: "user-1", TargetVoiceChannelID: "voice-1", VoiceKey: "kr-default", ConfigGeneration: 1, NormalizedText: "bad text"}); err != nil {
+				t.Fatalf("enqueue rejected job returned error: %v", err)
+			}
+			select {
+			case <-firstStarted:
+			case <-time.After(time.Second):
+				t.Fatal("timed out waiting for rejected job to start")
+			}
+			if err := manager.Enqueue(&ttsIngressJob{GuildID: "guild-1", MessageID: "job-next", AuthorID: "user-2", TargetVoiceChannelID: "voice-1", VoiceKey: "kr-default", ConfigGeneration: 1, NormalizedText: "다음"}); err != nil {
+				t.Fatalf("enqueue next job returned error: %v", err)
+			}
+			close(releaseFirst)
+
+			select {
+			case got := <-completed:
+				if got != "job-next" {
+					t.Fatalf("expected next job to complete after typed rejection, got %s", got)
+				}
+			case <-time.After(time.Second):
+				t.Fatal("timed out waiting for next job after typed rejection")
+			}
+
+			deadline := time.Now().Add(time.Second)
+			var state ttsSessionState
+			var targetVoiceChannelID string
+			var queueLen int
+			var ok bool
+			for time.Now().Before(deadline) {
+				state, targetVoiceChannelID, queueLen, _, ok = manager.sessionSnapshot("guild-1")
+				if ok && state == ttsSessionStateConnected && targetVoiceChannelID == "voice-1" && queueLen == 0 {
+					break
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
+			if !ok {
+				t.Fatal("expected typed rejection to keep guild TTS session alive")
+			}
+			if state != ttsSessionStateConnected || targetVoiceChannelID != "voice-1" || queueLen != 0 {
+				t.Fatalf("unexpected session after typed rejection skip: state=%s target=%s queue=%d", state, targetVoiceChannelID, queueLen)
+			}
+			if conn.disconnectCalls.Load() != 0 {
+				t.Fatalf("expected live connection to remain reusable after typed rejection skip, got %d disconnects", conn.disconnectCalls.Load())
+			}
+		})
+	}
+}
+
+func TestTTSSessionPlaybackControlTracksVoiceConnectionGenerationAcrossReplacement(t *testing.T) {
+	b := newTestBot()
+	manager := b.getTTSSessionManager()
+	t.Cleanup(manager.Shutdown)
+
+	job := &ttsIngressJob{GuildID: "guild-1", MessageID: "job-1", AuthorID: "user-1", TargetVoiceChannelID: "voice-1", VoiceKey: "edge-female", ConfigGeneration: 1, NormalizedText: "hello"}
+	session := manager.ensureSessionLocked(job.GuildID)
+	manager.mux.Lock()
+	session.currentJob = cloneTTSIngressJob(job)
+	session.targetVoiceChannelID = job.TargetVoiceChannelID
+	session.configGeneration = job.ConfigGeneration
+	manager.mux.Unlock()
+
+	control := &ttsSessionPlaybackControl{manager: manager, guildID: job.GuildID, job: cloneTTSIngressJob(job)}
+	conn1 := &fakeTTSVoiceConnection{guildID: "guild-1", channelID: "voice-1"}
+	conn2 := &fakeTTSVoiceConnection{guildID: "guild-1", channelID: "voice-1"}
+
+	if got := control.VoiceConnectionGeneration(); got != 0 {
+		t.Fatalf("expected no generation before attach, got %d", got)
+	}
+	control.SetConnected(conn1)
+	if got := control.VoiceConnectionGeneration(); got != 1 {
+		t.Fatalf("expected first attachment generation 1, got %d", got)
+	}
+	control.SetConnected(conn1)
+	if got := control.VoiceConnectionGeneration(); got != 1 {
+		t.Fatalf("expected same connection to preserve generation 1, got %d", got)
+	}
+	control.SetConnected(conn2)
+	if got := control.VoiceConnectionGeneration(); got != 2 {
+		t.Fatalf("expected replacement connection to increment generation to 2, got %d", got)
+	}
 }
 
 func awaitTTSSessionClear(t *testing.T, manager *ttsSessionManager, guildID string) {

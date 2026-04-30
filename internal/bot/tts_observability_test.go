@@ -2,6 +2,7 @@ package bot
 
 import (
 	"context"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -12,6 +13,7 @@ import (
 	"poolbot/internal/config"
 	"poolbot/internal/logger"
 	"poolbot/internal/models"
+	"poolbot/internal/tts"
 )
 
 func captureBotLogsAtLevel(t *testing.T, level string, run func()) string {
@@ -58,6 +60,48 @@ func captureBotLogs(t *testing.T, run func()) string {
 	return captureBotLogsAtLevel(t, "debug", run)
 }
 
+func requireTTSTimingFields(t *testing.T, logs string, additional ...string) {
+	t.Helper()
+	wants := []string{
+		`ingress_ms="`,
+		`queue_wait_ms="`,
+		`ready_ms="`,
+		`join_ms="`,
+		`synth_ms="`,
+		`sidecar_first_audible_ms="`,
+		`sidecar_initial_low_energy_frames="`,
+		`time_to_stream_open_ms="`,
+		`stream_open_to_first_body_byte_ms="`,
+		`first_body_byte_to_first_opus_packet_ms="`,
+		`time_to_first_non_dtx_opus_packet_ms="`,
+		`speaking_to_first_non_dtx_opus_packet_ms="`,
+		`initial_dtx_packet_count="`,
+		`first_packet_was_dtx="`,
+		`first_send_opus_frame_ms="`,
+		`sidecar_transcode_ms="`,
+		`encode_ms="`,
+		`packet_parse_ms="`,
+		`time_to_speaking_signal_ms="`,
+		`time_to_first_send_ms="`,
+		`time_to_first_transport_egress_ms="`,
+		`time_to_last_transport_egress_ms="`,
+		`speaking_to_first_transport_egress_ms="`,
+		`transport_drain_ms="`,
+		`transport_initial_pending_frames="`,
+		`voice_connection_generation="`,
+		`warm_voice_connection_reused="`,
+		`diagnostic_voice_reconnect_before_attempt="`,
+		`inter_job_gap_ms="`,
+		`job_id="`,
+	}
+	wants = append(wants, additional...)
+	for _, want := range wants {
+		if !strings.Contains(logs, want) {
+			t.Fatalf("expected %q in logs %q", want, logs)
+		}
+	}
+}
+
 func TestRunTTSPlaybackJobLogsPermissionDeniedDrops(t *testing.T) {
 	tests := []struct {
 		name       string
@@ -92,8 +136,8 @@ func TestRunTTSPlaybackJobLogsPermissionDeniedDrops(t *testing.T) {
 				}
 
 				waitReadyCalls, _, synthCalls, _ := synth.snapshot()
-				if waitReadyCalls != 1 || synthCalls != 0 {
-					t.Fatalf("expected ready wait and no synth when permission check fails, got %d/%d", waitReadyCalls, synthCalls)
+				if waitReadyCalls != 0 || synthCalls != 0 {
+					t.Fatalf("expected no ready wait and no synth when permission check fails, got %d/%d", waitReadyCalls, synthCalls)
 				}
 				if adapter.joinCallCount() != 0 {
 					t.Fatalf("expected no voice join when permission check fails, got %d", adapter.joinCallCount())
@@ -103,7 +147,49 @@ func TestRunTTSPlaybackJobLogsPermissionDeniedDrops(t *testing.T) {
 			if !strings.Contains(logs, `event="tts_playback"`) || !strings.Contains(logs, `outcome="drop"`) || !strings.Contains(logs, `reason="`+tc.wantReason+`"`) {
 				t.Fatalf("expected structured playback permission drop log with reason %q, got %q", tc.wantReason, logs)
 			}
+			if !strings.Contains(logs, `config_lookup_source="db_fallback"`) {
+				t.Fatalf("expected playback revalidation log to record config lookup source, got %q", logs)
+			}
 		})
+	}
+}
+
+func TestTTSPlaybackBufferedFallbackClearsStreamStartupMetricsFromLogs(t *testing.T) {
+	logs := captureBotLogs(t, func() {
+		b, synth, _, conn, currentConfig := newPlaybackTestBot(t)
+		synth.streamResponseFn = func(ctx context.Context, req tts.SynthesizeRequest) (*tts.SynthesizeStreamResponse, error) {
+			return &tts.SynthesizeStreamResponse{Body: io.NopCloser(strings.NewReader("broken-stream")), ContentType: "audio/ogg"}, nil
+		}
+		b.encodeTTSAudioFn = func(ctx context.Context, wav []byte) ([]byte, error) {
+			return buildTestOggPage(1, 0, 0, []byte{3}, []byte{0x01, 0x02, 0x03}), nil
+		}
+		synth.responses = []tts.SynthesizeResponse{{Audio: []byte("RIFF....WAVE"), ContentType: "audio/wav"}}
+
+		manager := b.getTTSSessionManager()
+		defer manager.Shutdown()
+		if err := manager.Enqueue(&ttsIngressJob{GuildID: "guild-1", MessageID: "job-stream-fallback-metrics", AuthorID: "author-1", TargetVoiceChannelID: "voice-1", VoiceKey: tts.VoiceKeyGTTSKo, ConfigGeneration: currentConfig.ConfigGeneration, NormalizedText: "안녕하세요"}); err != nil {
+			t.Fatalf("enqueue returned error: %v", err)
+		}
+		awaitPlaybackFramesCount(t, conn, 1)
+		time.Sleep(120 * time.Millisecond)
+	})
+
+	if !strings.Contains(logs, `reason="playback_sender_completion"`) {
+		t.Fatalf("expected sender-local completion log, got %q", logs)
+	}
+	for _, want := range []string{
+		`time_to_stream_open_ms="0"`,
+		`stream_open_to_first_body_byte_ms="0"`,
+		`first_body_byte_to_first_opus_packet_ms="0"`,
+		`time_to_first_non_dtx_opus_packet_ms="0"`,
+		`speaking_to_first_non_dtx_opus_packet_ms="0"`,
+		`initial_dtx_packet_count="0"`,
+		`first_packet_was_dtx="false"`,
+		`first_send_opus_frame_ms="0"`,
+	} {
+		if !strings.Contains(logs, want) {
+			t.Fatalf("expected %q in fallback completion logs %q", want, logs)
+		}
 	}
 }
 
@@ -181,6 +267,7 @@ func TestTTSSessionManagerLogsStaleQueuedJobDrops(t *testing.T) {
 				for time.Now().Before(deadline) {
 					state, _, queueLen, _, ok := manager.sessionSnapshot("guild-1")
 					if ok && state == ttsSessionStateIdle && queueLen == 0 {
+						time.Sleep(50 * time.Millisecond)
 						return
 					}
 					time.Sleep(10 * time.Millisecond)
@@ -191,6 +278,9 @@ func TestTTSSessionManagerLogsStaleQueuedJobDrops(t *testing.T) {
 
 			if !strings.Contains(logs, `event="tts_playback"`) || !strings.Contains(logs, `outcome="drop"`) || !strings.Contains(logs, `reason="`+tc.wantReason+`"`) {
 				t.Fatalf("expected structured stale queued job drop log with reason %q, got %q", tc.wantReason, logs)
+			}
+			if !strings.Contains(logs, `config_lookup_source="`) {
+				t.Fatalf("expected stale queued job drop log to include config lookup source, got %q", logs)
 			}
 		})
 	}

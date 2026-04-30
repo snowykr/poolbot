@@ -763,6 +763,127 @@ func TestMigrateAllowsUnconfirmedTTSRoleGrantState(t *testing.T) {
 	assertMigrationApplied(t, db.DB(), 12)
 }
 
+func TestMigrateAllowsAppliedUnconfirmedTTSRoleGrantState(t *testing.T) {
+	tc := newPostgresTestContainer(t)
+	db, err := New(tc.dsn)
+	if err != nil {
+		t.Fatalf("failed to open database wrapper: %v", err)
+	}
+	defer func() {
+		_ = db.Close()
+	}()
+
+	if err := db.Migrate(); err != nil {
+		t.Fatalf("Migrate returned error: %v", err)
+	}
+
+	if _, err := db.DB().Exec(`
+		INSERT INTO tts_role_grants (guild_id, user_id, role_id, state)
+		VALUES ($1, $2, $3, $4)
+	`, "guild-1", "user-1", "role-1", models.TTSRoleGrantStateAppliedUnconfirmed); err != nil {
+		t.Fatalf("expected migrated constraint to allow applied_unconfirmed TTS role grant state: %v", err)
+	}
+
+	assertMigrationApplied(t, db.DB(), 16)
+}
+
+func TestMigrateAllowsIntentOnlyTTSRoleGrantState(t *testing.T) {
+	tc := newPostgresTestContainer(t)
+	db, err := New(tc.dsn)
+	if err != nil {
+		t.Fatalf("failed to open database wrapper: %v", err)
+	}
+	defer func() {
+		_ = db.Close()
+	}()
+
+	if err := db.Migrate(); err != nil {
+		t.Fatalf("Migrate returned error: %v", err)
+	}
+
+	if _, err := db.DB().Exec(`
+		INSERT INTO tts_role_grants (guild_id, user_id, role_id, state)
+		VALUES ($1, $2, $3, $4)
+	`, "guild-1", "user-1", "role-1", models.TTSRoleGrantStateIntentOnly); err != nil {
+		t.Fatalf("expected migrated constraint to allow intent_only TTS role grant state: %v", err)
+	}
+
+	assertMigrationApplied(t, db.DB(), 17)
+}
+
+func TestMigrateCreatesTTSRoleGrantRecoveriesTable(t *testing.T) {
+	tc := newPostgresTestContainer(t)
+	db, err := New(tc.dsn)
+	if err != nil {
+		t.Fatalf("failed to open database wrapper: %v", err)
+	}
+	defer func() { _ = db.Close() }()
+
+	if err := db.Migrate(); err != nil {
+		t.Fatalf("Migrate returned error: %v", err)
+	}
+
+	if _, err := db.DB().Exec(`
+		INSERT INTO tts_role_grant_recoveries (guild_id, user_id, role_id, state)
+		VALUES ($1, $2, $3, $4)
+	`, "guild-1", "user-1", "role-1", models.TTSRoleGrantStatePending); err != nil {
+		t.Fatalf("expected migrated schema to allow tts_role_grant_recoveries inserts: %v", err)
+	}
+
+	assertMigrationApplied(t, db.DB(), 18)
+}
+
+func TestMigrateCreatesTTSRoleGrantReceiptsTable(t *testing.T) {
+	tc := newPostgresTestContainer(t)
+	db, err := New(tc.dsn)
+	if err != nil {
+		t.Fatalf("failed to open database wrapper: %v", err)
+	}
+	defer func() { _ = db.Close() }()
+
+	if err := db.Migrate(); err != nil {
+		t.Fatalf("Migrate returned error: %v", err)
+	}
+
+	if _, err := db.DB().Exec(`
+		INSERT INTO tts_role_grant_receipts (guild_id, user_id, role_id, state)
+		VALUES ($1, $2, $3, $4)
+	`, "guild-1", "user-1", "role-1", models.TTSRoleGrantStatePending); err != nil {
+		t.Fatalf("expected migrated schema to allow tts_role_grant_receipts inserts: %v", err)
+	}
+
+	assertMigrationApplied(t, db.DB(), 19)
+}
+
+func TestMigrateAllowsUnconfirmedTTSRoleGrantFallbackStates(t *testing.T) {
+	tc := newPostgresTestContainer(t)
+	db, err := New(tc.dsn)
+	if err != nil {
+		t.Fatalf("failed to open database wrapper: %v", err)
+	}
+	defer func() { _ = db.Close() }()
+
+	if err := db.Migrate(); err != nil {
+		t.Fatalf("Migrate returned error: %v", err)
+	}
+
+	if _, err := db.DB().Exec(`
+		INSERT INTO tts_role_grant_recoveries (guild_id, user_id, role_id, state)
+		VALUES ($1, $2, $3, $4)
+	`, "guild-1", "user-1", "role-1", models.TTSRoleGrantStateUnconfirmed); err != nil {
+		t.Fatalf("expected migrated schema to allow unconfirmed tts_role_grant_recoveries inserts: %v", err)
+	}
+
+	if _, err := db.DB().Exec(`
+		INSERT INTO tts_role_grant_receipts (guild_id, user_id, role_id, state)
+		VALUES ($1, $2, $3, $4)
+	`, "guild-2", "user-2", "role-2", models.TTSRoleGrantStateUnconfirmed); err != nil {
+		t.Fatalf("expected migrated schema to allow unconfirmed tts_role_grant_receipts inserts: %v", err)
+	}
+
+	assertMigrationApplied(t, db.DB(), 20)
+}
+
 func TestMigrateRewritesLegacyPendingTTSRoleGrantStateToUnconfirmed(t *testing.T) {
 	tc := newPostgresTestContainer(t)
 	legacyDB := tc.open(t)
@@ -1144,7 +1265,7 @@ func TestMigrateRejectsUnsupportedLocalSchemaMigrationsHistory(t *testing.T) {
 	}()
 
 	createSchemaMigrationsTable(t, legacyDB)
-	markMigrationAppliedForTest(t, legacyDB, 16)
+	markMigrationAppliedForTest(t, legacyDB, 21)
 
 	db, err := New(tc.dsn)
 	if err != nil {
@@ -1164,6 +1285,103 @@ func TestMigrateRejectsUnsupportedLocalSchemaMigrationsHistory(t *testing.T) {
 	if !strings.Contains(err.Error(), incompatibleLocalMigrationHistoryResetGuidance) {
 		t.Fatalf("expected reset guidance in rejection error, got %v", err)
 	}
+}
+
+func TestMigrateRejectsLegacyVersion16HistoryWithoutCurrentMigration16Schema(t *testing.T) {
+	tc := newPostgresTestContainer(t)
+	legacyDB := tc.open(t)
+	defer func() {
+		_ = legacyDB.Close()
+	}()
+
+	applyEmbeddedMigration(t, legacyDB, "migrations/001_initial_schema.sql")
+	applyEmbeddedMigration(t, legacyDB, "migrations/002_add_tts_tables.sql")
+	applyEmbeddedMigration(t, legacyDB, "migrations/003_cleanup_mode_canonicalization.sql")
+	applyEmbeddedMigration(t, legacyDB, "migrations/004_add_channel_config_generation.sql")
+	applyEmbeddedMigration(t, legacyDB, "migrations/005_create_message_expiries.sql")
+	applyEmbeddedMigration(t, legacyDB, "migrations/006_add_message_expiries_pending_due_index.sql")
+	applyEmbeddedMigration(t, legacyDB, "migrations/007_add_message_expiries_deleting_state.sql")
+	applyEmbeddedMigration(t, legacyDB, "migrations/008_add_tts_access_config_and_role_grants.sql")
+	applyEmbeddedMigration(t, legacyDB, "migrations/009_add_tts_role_grant_state.sql")
+	applyEmbeddedMigration(t, legacyDB, "migrations/010_move_legacy_bot_role_to_external_tts_bot_user_id.sql")
+	applyEmbeddedMigration(t, legacyDB, "migrations/011_add_tts_external_bot_user_chat_role_distinct_check.sql")
+	applyEmbeddedMigration(t, legacyDB, "migrations/012_add_tts_role_grant_unconfirmed_state.sql")
+	applyEmbeddedMigration(t, legacyDB, "migrations/013_backfill_legacy_pending_tts_role_grants.sql")
+	applyEmbeddedMigration(t, legacyDB, "migrations/014_add_tts_channel_config_generation.sql")
+	applyEmbeddedMigration(t, legacyDB, "migrations/015_migrate_tts_user_voice_to_voice_key.sql")
+	createSchemaMigrationsTable(t, legacyDB)
+	for version := range 16 {
+		markMigrationAppliedForTest(t, legacyDB, version+1)
+	}
+
+	db, err := New(tc.dsn)
+	if err != nil {
+		t.Fatalf("failed to open database wrapper: %v", err)
+	}
+	defer func() {
+		_ = db.Close()
+	}()
+
+	err = db.Migrate()
+	if err == nil {
+		t.Fatal("expected Migrate to reject legacy version 16 history without the current migration 16 schema")
+	}
+	if !strings.Contains(err.Error(), "unsupported local schema_migrations history") {
+		t.Fatalf("expected generic local-history rejection error, got %v", err)
+	}
+	if !strings.Contains(err.Error(), incompatibleLocalMigrationHistoryResetGuidance) {
+		t.Fatalf("expected reset guidance in rejection error, got %v", err)
+	}
+}
+
+func TestMigrateAllowsCurrentMigration16SchemaHistory(t *testing.T) {
+	tc := newPostgresTestContainer(t)
+	legacyDB := tc.open(t)
+	defer func() {
+		_ = legacyDB.Close()
+	}()
+
+	applyEmbeddedMigration(t, legacyDB, "migrations/001_initial_schema.sql")
+	applyEmbeddedMigration(t, legacyDB, "migrations/002_add_tts_tables.sql")
+	applyEmbeddedMigration(t, legacyDB, "migrations/003_cleanup_mode_canonicalization.sql")
+	applyEmbeddedMigration(t, legacyDB, "migrations/004_add_channel_config_generation.sql")
+	applyEmbeddedMigration(t, legacyDB, "migrations/005_create_message_expiries.sql")
+	applyEmbeddedMigration(t, legacyDB, "migrations/006_add_message_expiries_pending_due_index.sql")
+	applyEmbeddedMigration(t, legacyDB, "migrations/007_add_message_expiries_deleting_state.sql")
+	applyEmbeddedMigration(t, legacyDB, "migrations/008_add_tts_access_config_and_role_grants.sql")
+	applyEmbeddedMigration(t, legacyDB, "migrations/009_add_tts_role_grant_state.sql")
+	applyEmbeddedMigration(t, legacyDB, "migrations/010_move_legacy_bot_role_to_external_tts_bot_user_id.sql")
+	applyEmbeddedMigration(t, legacyDB, "migrations/011_add_tts_external_bot_user_chat_role_distinct_check.sql")
+	applyEmbeddedMigration(t, legacyDB, "migrations/012_add_tts_role_grant_unconfirmed_state.sql")
+	applyEmbeddedMigration(t, legacyDB, "migrations/013_backfill_legacy_pending_tts_role_grants.sql")
+	applyEmbeddedMigration(t, legacyDB, "migrations/014_add_tts_channel_config_generation.sql")
+	applyEmbeddedMigration(t, legacyDB, "migrations/015_migrate_tts_user_voice_to_voice_key.sql")
+	applyEmbeddedMigration(t, legacyDB, "migrations/016_add_tts_role_grant_applied_unconfirmed_state.sql")
+	createSchemaMigrationsTable(t, legacyDB)
+	for version := range 16 {
+		markMigrationAppliedForTest(t, legacyDB, version+1)
+	}
+
+	db, err := New(tc.dsn)
+	if err != nil {
+		t.Fatalf("failed to open database wrapper: %v", err)
+	}
+	defer func() {
+		_ = db.Close()
+	}()
+
+	if err := db.Migrate(); err != nil {
+		t.Fatalf("Migrate returned error: %v", err)
+	}
+
+	if _, err := db.DB().Exec(`
+		INSERT INTO tts_role_grants (guild_id, user_id, role_id, state)
+		VALUES ($1, $2, $3, $4)
+	`, "guild-1", "user-1", "role-1", models.TTSRoleGrantStateIntentOnly); err != nil {
+		t.Fatalf("expected resume from current migration 16 schema to apply remaining migrations cleanly: %v", err)
+	}
+
+	assertMigrationApplied(t, db.DB(), 20)
 }
 
 func TestMigrateRejectsIncompatibleLocalTTSVoiceSchemaWhenMigration15AlreadyMarkedApplied(t *testing.T) {

@@ -81,6 +81,55 @@ func TestOnMessageCreateAdmitsTTSWhenPoolBotSelected(t *testing.T) {
 	}
 }
 
+func TestBuildTTSIngressJobAllowsConfiguredE2EBotAuthor(t *testing.T) {
+	b, session := newTTSIngressTestBot(t)
+	b.config.TTSE2EAllowedBotAuthorID = "listener-bot"
+	ttsChannelID := "tts-text"
+	selectedBotUserID := "poolbot"
+	configGeneration := int64(7)
+	b.getTTSChannelConfigFn = func(guildID string) (*models.TTSChannel, error) {
+		return &models.TTSChannel{GuildID: guildID, ChannelID: &ttsChannelID, ExternalBotUserID: &selectedBotUserID, ConfigGeneration: configGeneration, Enabled: true}, nil
+	}
+	b.getTTSUserVoiceFn = func(guildID, userID string) (*models.TTSUserVoice, error) {
+		return &models.TTSUserVoice{GuildID: guildID, UserID: userID, VoiceKey: tts.VoiceKeyGTTSKo}, nil
+	}
+	b.getCachedChannelFn = func(channelID string) (*discordgo.Channel, error) {
+		switch channelID {
+		case "tts-text":
+			return &discordgo.Channel{ID: channelID, GuildID: "guild-1", Type: discordgo.ChannelTypeGuildText}, nil
+		case "voice-1":
+			return &discordgo.Channel{ID: channelID, GuildID: "guild-1", Type: discordgo.ChannelTypeGuildVoice}, nil
+		default:
+			return nil, nil
+		}
+	}
+	if err := session.State.MemberAdd(&discordgo.Member{GuildID: "guild-1", User: &discordgo.User{ID: "listener-bot", Username: "listener", Bot: true}}); err != nil {
+		t.Fatalf("failed to add listener bot member: %v", err)
+	}
+	guild, err := session.State.Guild("guild-1")
+	if err != nil {
+		t.Fatalf("failed to load guild state: %v", err)
+	}
+	guild.VoiceStates = append(guild.VoiceStates, &discordgo.VoiceState{GuildID: "guild-1", UserID: "listener-bot", ChannelID: "voice-1"})
+
+	job, reason, _, err := b.buildTTSIngressJob(session, &discordgo.MessageCreate{Message: &discordgo.Message{
+		ID:        snowflakeID(time.Date(2026, time.April, 10, 10, 0, 0, 0, time.UTC)),
+		GuildID:   "guild-1",
+		ChannelID: "tts-text",
+		Content:   "안녕하세요",
+		Author:    &discordgo.User{ID: "listener-bot", Username: "listener", Bot: true},
+	}})
+	if err != nil {
+		t.Fatalf("buildTTSIngressJob returned error: %v", err)
+	}
+	if job == nil || reason != "" {
+		t.Fatalf("expected configured E2E bot author to be admitted, got job=%+v reason=%q", job, reason)
+	}
+	if job.AuthorID != "listener-bot" || job.TargetVoiceChannelID != "voice-1" {
+		t.Fatalf("unexpected admitted E2E bot job: %+v", job)
+	}
+}
+
 func TestOnMessageCreateAdmitsTTSJobAfterCleanup(t *testing.T) {
 	b, session := newTTSIngressTestBot(t)
 	ttsChannelID := "tts-text"
@@ -255,14 +304,37 @@ func TestTTSNormalizeMessageContentNormalizesSingleHangulJamo(t *testing.T) {
 	}
 }
 
-func TestTTSNormalizeMessageContentStripsUnsupportedPunctuation(t *testing.T) {
+func TestTTSNormalizeMessageContentMapsSemicolonToSpokenAlias(t *testing.T) {
 	b := newTestBot()
 	b.config = &config.Config{TTSDefaultVoiceKey: tts.LegacyVoiceKeyKRDefault}
 
-	normalized := b.normalizeTTSMessageContent("guild-1", &discordgo.Message{Content: "안녕;하세요 안녕@하세요 안녕{하세요"})
+	tests := []struct {
+		name    string
+		content string
+		want    string
+	}{
+		{name: "single semicolon", content: ";", want: "땀"},
+		{name: "embedded semicolon", content: "안녕;하세요", want: "안녕 땀 하세요"},
+	}
 
-	if normalized != "안녕 하세요 안녕 하세요 안녕 하세요" {
-		t.Fatalf("unexpected unsupported punctuation normalization: %q", normalized)
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			normalized := b.normalizeTTSMessageContent("guild-1", &discordgo.Message{Content: tt.content})
+			if normalized != tt.want {
+				t.Fatalf("expected %q to normalize as %q, got %q", tt.content, tt.want, normalized)
+			}
+		})
+	}
+}
+
+func TestTTSNormalizeMessageContentPreservesOldDenylistPunctuationInSpeakableText(t *testing.T) {
+	b := newTestBot()
+	b.config = &config.Config{TTSDefaultVoiceKey: tts.LegacyVoiceKeyKRDefault}
+
+	normalized := b.normalizeTTSMessageContent("guild-1", &discordgo.Message{Content: "기호 = @ { $ & + < > ` | } 유지"})
+
+	if normalized != "기호 = @ { $ & + < > ` | } 유지" {
+		t.Fatalf("expected old denylist punctuation to be preserved, got %q", normalized)
 	}
 }
 
@@ -277,14 +349,76 @@ func TestTTSNormalizeMessageContentKeepsSupportedPunctuation(t *testing.T) {
 	}
 }
 
-func TestTTSNormalizeMessageContentDropsUnsupportedPunctuationOnlyMessage(t *testing.T) {
+func TestTTSNormalizeMessageContentDropsPunctuationOnlyMessage(t *testing.T) {
 	b := newTestBot()
 	b.config = &config.Config{TTSDefaultVoiceKey: tts.LegacyVoiceKeyKRDefault}
 
-	normalized := b.normalizeTTSMessageContent("guild-1", &discordgo.Message{Content: ";@@&&"})
+	tests := []struct {
+		name    string
+		content string
+	}{
+		{name: "equals period", content: "=."},
+		{name: "dollar symbols", content: "$$$"},
+		{name: "at signs", content: "@@@"},
+		{name: "ellipsis", content: "..."},
+		{name: "bangs", content: "!!!"},
+		{name: "parens", content: "()"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			normalized := b.normalizeTTSMessageContent("guild-1", &discordgo.Message{Content: tt.content})
+			if normalized != "" {
+				t.Fatalf("expected punctuation-only message %q to normalize empty, got %q", tt.content, normalized)
+			}
+		})
+	}
+}
+
+func TestBuildTTSIngressJobRejectsPunctuationOnlyTextBeforeEnqueue(t *testing.T) {
+	b, session := newTTSIngressTestBot(t)
+	ttsChannelID := "tts-text"
+	selectedBotUserID := "poolbot"
+	b.getTTSChannelConfigFn = func(guildID string) (*models.TTSChannel, error) {
+		return &models.TTSChannel{GuildID: guildID, ChannelID: &ttsChannelID, ExternalBotUserID: &selectedBotUserID, Enabled: true}, nil
+	}
+	b.getTTSUserVoiceFn = func(guildID, userID string) (*models.TTSUserVoice, error) {
+		t.Fatalf("punctuation-only text should drop before voice lookup, got guild=%s user=%s", guildID, userID)
+		return nil, nil
+	}
+	b.getCachedChannelFn = func(channelID string) (*discordgo.Channel, error) {
+		switch channelID {
+		case "tts-text":
+			return &discordgo.Channel{ID: channelID, GuildID: "guild-1", Type: discordgo.ChannelTypeGuildText}, nil
+		case "voice-1":
+			return &discordgo.Channel{ID: channelID, GuildID: "guild-1", Type: discordgo.ChannelTypeGuildVoice}, nil
+		default:
+			return nil, nil
+		}
+	}
+
+	job, reason, _, err := b.buildTTSIngressJob(session, &discordgo.MessageCreate{Message: &discordgo.Message{
+		GuildID:   "guild-1",
+		ChannelID: "tts-text",
+		Content:   "$$$",
+		Author:    &discordgo.User{ID: "user-1", Username: "author"},
+	}})
+	if err != nil {
+		t.Fatalf("buildTTSIngressJob returned error: %v", err)
+	}
+	if job != nil || reason != ttsIngressDropReasonNormalizedEmpty {
+		t.Fatalf("expected punctuation-only text to drop as normalized_empty, got job=%+v reason=%s", job, reason)
+	}
+}
+
+func TestTTSNormalizeMessageContentDropsWhitespaceOnlyMessage(t *testing.T) {
+	b := newTestBot()
+	b.config = &config.Config{TTSDefaultVoiceKey: tts.LegacyVoiceKeyKRDefault}
+
+	normalized := b.normalizeTTSMessageContent("guild-1", &discordgo.Message{Content: "  \t \n  "})
 
 	if normalized != "" {
-		t.Fatalf("expected unsupported punctuation-only message to normalize empty, got %q", normalized)
+		t.Fatalf("expected whitespace-only message to normalize empty, got %q", normalized)
 	}
 }
 

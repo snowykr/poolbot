@@ -101,6 +101,7 @@ func TestSynthClientSynthesizePostsExpectedPayload(t *testing.T) {
 	var gotMethod string
 	var gotPath string
 	var gotBody string
+	var gotAccept string
 	client := NewSynthClient("http://tts-server.local", time.Second, roundTripFunc(func(req *http.Request) (*http.Response, error) {
 		body, err := io.ReadAll(req.Body)
 		if err != nil {
@@ -109,21 +110,404 @@ func TestSynthClientSynthesizePostsExpectedPayload(t *testing.T) {
 		gotMethod = req.Method
 		gotPath = req.URL.Path
 		gotBody = string(body)
-		return newHTTPResponse(http.StatusOK, "RIFF-WAVE"), nil
+		gotAccept = req.Header.Get("Accept")
+		resp := newHTTPResponse(http.StatusOK, "RIFF-WAVE")
+		resp.Header.Set(synthHeaderSidecarTranscodeMS, "17")
+		resp.Header.Set(synthHeaderFirstAudibleMS, "80")
+		resp.Header.Set(synthHeaderInitialLowEnergy, "4")
+		resp.Header.Set("Content-Type", "audio/wav")
+		return resp, nil
 	}))
 
-	audio, err := client.Synthesize(context.Background(), SynthesizeRequest{Text: "안녕하세요", VoiceKey: VoiceKeyGTTSKo, Speed: 1.0})
+	result, err := client.Synthesize(context.Background(), SynthesizeRequest{Text: "안녕하세요", VoiceKey: VoiceKeyGTTSKo, Speed: 1.0, GuildID: "guild-1", MessageID: "message-1", JobID: "guild-1:message-1"})
 	if err != nil {
 		t.Fatalf("Synthesize returned error: %v", err)
 	}
 	if gotMethod != http.MethodPost || gotPath != "/synthesize" {
 		t.Fatalf("unexpected request %s %s", gotMethod, gotPath)
 	}
-	if !strings.Contains(gotBody, `"text":"안녕하세요"`) || !strings.Contains(gotBody, `"voice_key":"`+VoiceKeyGTTSKo+`"`) || !strings.Contains(gotBody, `"speed":1`) {
+	if gotAccept != "" {
+		t.Fatalf("expected default request to omit Accept override, got %q", gotAccept)
+	}
+	if !strings.Contains(gotBody, `"text":"안녕하세요"`) || !strings.Contains(gotBody, `"voice_key":"`+VoiceKeyGTTSKo+`"`) || !strings.Contains(gotBody, `"speed":1`) || !strings.Contains(gotBody, `"guild_id":"guild-1"`) || !strings.Contains(gotBody, `"message_id":"message-1"`) || !strings.Contains(gotBody, `"job_id":"guild-1:message-1"`) {
 		t.Fatalf("unexpected request body: %s", gotBody)
 	}
-	if string(audio) != "RIFF-WAVE" {
-		t.Fatalf("unexpected audio payload: %q", string(audio))
+	if string(result.Audio) != "RIFF-WAVE" {
+		t.Fatalf("unexpected audio payload: %q", string(result.Audio))
+	}
+	if result.SidecarTranscodeMS != 17 {
+		t.Fatalf("expected sidecar transcode timing 17ms, got %d", result.SidecarTranscodeMS)
+	}
+	if result.FirstAudibleMS != 80 {
+		t.Fatalf("expected first audible timing 80ms, got %d", result.FirstAudibleMS)
+	}
+	if result.InitialLowEnergyFrames != 4 {
+		t.Fatalf("expected initial low-energy frames 4, got %d", result.InitialLowEnergyFrames)
+	}
+	if result.ContentType != "audio/wav" {
+		t.Fatalf("expected audio/wav content type, got %q", result.ContentType)
+	}
+}
+
+func TestSynthClientSynthesizeParsesInitialLowEnergyFramesAsInteger(t *testing.T) {
+	client := NewSynthClient("http://tts-server.local", time.Second, roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		resp := newHTTPResponse(http.StatusOK, "RIFF-WAVE")
+		resp.Header.Set(synthHeaderInitialLowEnergy, "4.5")
+		return resp, nil
+	}))
+
+	result, err := client.Synthesize(context.Background(), SynthesizeRequest{Text: "안녕하세요", VoiceKey: VoiceKeyGTTSKo, Speed: 1.0})
+	if err != nil {
+		t.Fatalf("Synthesize returned error: %v", err)
+	}
+	if result.InitialLowEnergyFrames != 0 {
+		t.Fatalf("expected fractional frame count to be rejected, got %d", result.InitialLowEnergyFrames)
+	}
+}
+
+func TestParseInitialLowEnergyFramesHeader(t *testing.T) {
+	tests := []struct {
+		name  string
+		value string
+		want  int64
+	}{
+		{name: "missing", want: 0},
+		{name: "empty", value: "", want: 0},
+		{name: "valid integer", value: "4", want: 4},
+		{name: "whitespace padded integer", value: " 4 ", want: 4},
+		{name: "negative", value: "-1", want: 0},
+		{name: "fractional", value: "4.5", want: 0},
+		{name: "milliseconds unit rejected", value: "4ms", want: 0},
+		{name: "overflow", value: "9223372036854775808", want: 0},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			headers := make(http.Header)
+			if tt.name != "missing" {
+				headers.Set(synthHeaderInitialLowEnergy, tt.value)
+			}
+
+			if got := parseInitialLowEnergyFramesHeader(headers); got != tt.want {
+				t.Fatalf("parseInitialLowEnergyFramesHeader() = %d, want %d", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestSynthClientSynthesizeRequestsOggWhenAsked(t *testing.T) {
+	var gotAccept string
+	client := NewSynthClient("http://tts-server.local", time.Second, roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		gotAccept = req.Header.Get("Accept")
+		resp := newHTTPResponse(http.StatusOK, "OggS-data")
+		resp.Header.Set("Content-Type", "audio/ogg")
+		return resp, nil
+	}))
+
+	result, err := client.Synthesize(context.Background(), SynthesizeRequest{Text: "안녕하세요", VoiceKey: VoiceKeyGTTSKo, Speed: 1.0, AcceptOgg: true})
+	if err != nil {
+		t.Fatalf("Synthesize returned error: %v", err)
+	}
+	if gotAccept != "audio/ogg" {
+		t.Fatalf("expected Accept audio/ogg, got %q", gotAccept)
+	}
+	if result.ContentType != "audio/ogg" {
+		t.Fatalf("expected audio/ogg content type, got %q", result.ContentType)
+	}
+}
+
+func TestSynthClientSynthesizeStreamReturnsStreamingBodyWithoutReadingAll(t *testing.T) {
+	var gotMethod string
+	var gotPath string
+	var gotAccept string
+	bodyClosed := false
+	streamBody := &trackingReadCloser{Reader: strings.NewReader("OggS-stream-body"), onClose: func() { bodyClosed = true }}
+	client := NewSynthClient("http://tts-server.local", time.Second, roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		gotMethod = req.Method
+		gotPath = req.URL.Path
+		gotAccept = req.Header.Get("Accept")
+		headers := make(http.Header)
+		headers.Set("Content-Type", "audio/ogg")
+		headers.Set(synthHeaderSidecarTranscodeMS, "13")
+		headers.Set(synthHeaderFirstAudibleMS, "60")
+		headers.Set(synthHeaderInitialLowEnergy, "3")
+		return &http.Response{StatusCode: http.StatusOK, Body: streamBody, Header: headers}, nil
+	}))
+
+	result, err := client.SynthesizeStream(context.Background(), SynthesizeRequest{Text: "안녕하세요", VoiceKey: VoiceKeyGTTSKo, Speed: 1.0})
+	if err != nil {
+		t.Fatalf("SynthesizeStream returned error: %v", err)
+	}
+	if gotMethod != http.MethodPost || gotPath != "/synthesize-stream" {
+		t.Fatalf("unexpected request %s %s", gotMethod, gotPath)
+	}
+	if gotAccept != "audio/ogg" {
+		t.Fatalf("expected stream request to force audio/ogg accept, got %q", gotAccept)
+	}
+	if bodyClosed {
+		t.Fatal("expected caller-owned stream body to remain open")
+	}
+	data, readErr := io.ReadAll(result.Body)
+	if readErr != nil {
+		t.Fatalf("failed to read stream body: %v", readErr)
+	}
+	if string(data) != "OggS-stream-body" {
+		t.Fatalf("unexpected stream payload: %q", string(data))
+	}
+	if result.ContentType != "audio/ogg" {
+		t.Fatalf("expected audio/ogg content type, got %q", result.ContentType)
+	}
+	if result.SidecarTranscodeMS != 13 {
+		t.Fatalf("expected sidecar transcode timing 13ms, got %d", result.SidecarTranscodeMS)
+	}
+	if result.FirstAudibleMS != 60 {
+		t.Fatalf("expected first audible timing 60ms, got %d", result.FirstAudibleMS)
+	}
+	if result.InitialLowEnergyFrames != 3 {
+		t.Fatalf("expected initial low-energy frames 3, got %d", result.InitialLowEnergyFrames)
+	}
+	if err := result.Body.Close(); err != nil {
+		t.Fatalf("close stream body: %v", err)
+	}
+	if !bodyClosed {
+		t.Fatal("expected closing caller-owned body to close underlying response")
+	}
+}
+
+func TestSynthClientSynthesizeStreamParsesInitialLowEnergyFramesAsInteger(t *testing.T) {
+	client := NewSynthClient("http://tts-server.local", time.Second, roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		headers := make(http.Header)
+		headers.Set(synthHeaderInitialLowEnergy, "3.5")
+		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader("OggS-stream-body")), Header: headers}, nil
+	}))
+
+	result, err := client.SynthesizeStream(context.Background(), SynthesizeRequest{Text: "안녕하세요", VoiceKey: VoiceKeyGTTSKo, Speed: 1.0})
+	if err != nil {
+		t.Fatalf("SynthesizeStream returned error: %v", err)
+	}
+	defer result.Body.Close()
+	if result.InitialLowEnergyFrames != 0 {
+		t.Fatalf("expected fractional frame count to be rejected, got %d", result.InitialLowEnergyFrames)
+	}
+}
+
+func TestSynthClientSynthesizeStreamKeepsRequestContextAliveUntilCallerClosesBody(t *testing.T) {
+	var streamCtx context.Context
+	var streamBody *contextBoundReadCloser
+	client := NewSynthClient("http://tts-server.local", 50*time.Millisecond, roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		streamCtx = req.Context()
+		streamBody = &contextBoundReadCloser{ctx: req.Context(), payload: []byte("streaming-data")}
+		headers := make(http.Header)
+		headers.Set("Content-Type", "audio/ogg")
+		return &http.Response{StatusCode: http.StatusOK, Body: streamBody, Header: headers}, nil
+	}))
+
+	result, err := client.SynthesizeStream(context.Background(), SynthesizeRequest{Text: "안녕하세요", VoiceKey: VoiceKeyGTTSKo, Speed: 1.0})
+	if err != nil {
+		t.Fatalf("SynthesizeStream returned error: %v", err)
+	}
+	if streamCtx == nil {
+		t.Fatal("expected request context to be captured")
+	}
+	if err := streamCtx.Err(); err != nil {
+		t.Fatalf("expected stream context to remain alive after return, got %v", err)
+	}
+	data, readErr := io.ReadAll(result.Body)
+	if readErr != nil {
+		t.Fatalf("expected streaming body to remain readable after return, got %v", readErr)
+	}
+	if string(data) != "streaming-data" {
+		t.Fatalf("unexpected stream payload: %q", string(data))
+	}
+	if err := result.Body.Close(); err != nil {
+		t.Fatalf("close stream body: %v", err)
+	}
+	if !streamBody.closed {
+		t.Fatal("expected closing wrapper to close underlying body")
+	}
+	if err := streamCtx.Err(); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected closing stream body to cancel request context, got %v", err)
+	}
+}
+
+func TestSynthClientSynthesizeStreamRemainsReadableAfterSetupTimeoutElapses(t *testing.T) {
+	const synthTimeout = 20 * time.Millisecond
+	var streamCtx context.Context
+	var streamBody *contextBoundReadCloser
+	client := NewSynthClient("http://tts-server.local", synthTimeout, roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		streamCtx = req.Context()
+		streamBody = &contextBoundReadCloser{ctx: req.Context(), payload: []byte("streaming-data")}
+		headers := make(http.Header)
+		headers.Set("Content-Type", "audio/ogg")
+		return &http.Response{StatusCode: http.StatusOK, Body: streamBody, Header: headers}, nil
+	}))
+
+	result, err := client.SynthesizeStream(context.Background(), SynthesizeRequest{Text: "안녕하세요", VoiceKey: VoiceKeyGTTSKo, Speed: 1.0})
+	if err != nil {
+		t.Fatalf("SynthesizeStream returned error: %v", err)
+	}
+	if streamCtx == nil {
+		t.Fatal("expected request context to be captured")
+	}
+
+	time.Sleep(2 * synthTimeout)
+
+	data, readErr := io.ReadAll(result.Body)
+	if readErr != nil {
+		t.Fatalf("expected streaming body to remain readable after setup timeout elapsed, got %v", readErr)
+	}
+	if string(data) != "streaming-data" {
+		t.Fatalf("unexpected stream payload: %q", string(data))
+	}
+	if err := streamCtx.Err(); err != nil {
+		t.Fatalf("expected request context to remain alive until caller closes body, got %v", err)
+	}
+	if err := result.Body.Close(); err != nil {
+		t.Fatalf("close stream body: %v", err)
+	}
+	if !streamBody.closed {
+		t.Fatal("expected closing wrapper to close underlying body")
+	}
+}
+
+func TestSynthClientSynthesizeStreamTimesOutWhileWaitingForInitialResponse(t *testing.T) {
+	const synthTimeout = 20 * time.Millisecond
+	client := NewSynthClient("http://tts-server.local", synthTimeout, roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		<-req.Context().Done()
+		return nil, req.Context().Err()
+	}))
+
+	_, err := client.SynthesizeStream(context.Background(), SynthesizeRequest{Text: "안녕하세요", VoiceKey: VoiceKeyGTTSKo, Speed: 1.0})
+	if err == nil {
+		t.Fatal("expected stream setup timeout")
+	}
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected setup timeout to preserve deadline exceeded, got %v", err)
+	}
+}
+
+func TestSynthClientSynthesizeStreamClosesLateResponseBodyAfterSetupTimeout(t *testing.T) {
+	const synthTimeout = 20 * time.Millisecond
+	bodyClosed := make(chan struct{}, 1)
+	client := NewSynthClient("http://tts-server.local", synthTimeout, roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		time.Sleep(2 * synthTimeout)
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Body: &trackingReadCloser{Reader: strings.NewReader("late-stream"), onClose: func() {
+				bodyClosed <- struct{}{}
+			}},
+			Header: make(http.Header),
+		}, nil
+	}))
+
+	_, err := client.SynthesizeStream(context.Background(), SynthesizeRequest{Text: "안녕하세요", VoiceKey: VoiceKeyGTTSKo, Speed: 1.0})
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected setup timeout to preserve deadline exceeded, got %v", err)
+	}
+	select {
+	case <-bodyClosed:
+	case <-time.After(10 * synthTimeout):
+		t.Fatal("expected late successful response body to be closed after setup timeout")
+	}
+}
+
+func TestSynthClientSynthesizeStreamSetupTimeoutReturnsPromptlyWhenTransportIgnoresCancellation(t *testing.T) {
+	const synthTimeout = 20 * time.Millisecond
+	bodyClosed := make(chan struct{}, 1)
+	client := NewSynthClient("http://tts-server.local", synthTimeout, roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		time.Sleep(5 * synthTimeout)
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Body: &trackingReadCloser{Reader: strings.NewReader("late-stream"), onClose: func() {
+				bodyClosed <- struct{}{}
+			}},
+			Header: make(http.Header),
+		}, nil
+	}))
+
+	startedAt := time.Now()
+	_, err := client.SynthesizeStream(context.Background(), SynthesizeRequest{Text: "안녕하세요", VoiceKey: VoiceKeyGTTSKo, Speed: 1.0})
+	elapsed := time.Since(startedAt)
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected setup timeout to preserve deadline exceeded, got %v", err)
+	}
+	if elapsed >= 3*synthTimeout {
+		t.Fatalf("expected setup timeout to return promptly within %v, got %v", 3*synthTimeout, elapsed)
+	}
+	select {
+	case <-bodyClosed:
+	case <-time.After(10 * synthTimeout):
+		t.Fatal("expected late successful response body to be closed asynchronously after timeout")
+	}
+}
+
+func TestSynthClientSynthesizeStreamReturnsPromptlyWhenParentContextCancelsBeforeSetupTimeout(t *testing.T) {
+	const synthTimeout = 100 * time.Millisecond
+	bodyClosed := make(chan struct{}, 1)
+	client := NewSynthClient("http://tts-server.local", synthTimeout, roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		time.Sleep(3 * synthTimeout)
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Body: &trackingReadCloser{Reader: strings.NewReader("late-stream"), onClose: func() {
+				bodyClosed <- struct{}{}
+			}},
+			Header: make(http.Header),
+		}, nil
+	}))
+
+	ctx, cancel := context.WithCancel(context.Background())
+	time.AfterFunc(20*time.Millisecond, cancel)
+
+	startedAt := time.Now()
+	_, err := client.SynthesizeStream(ctx, SynthesizeRequest{Text: "안녕하세요", VoiceKey: VoiceKeyGTTSKo, Speed: 1.0})
+	elapsed := time.Since(startedAt)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected parent cancellation to be preserved, got %v", err)
+	}
+	if elapsed >= synthTimeout {
+		t.Fatalf("expected parent cancellation to return before setup timeout %v, got %v", synthTimeout, elapsed)
+	}
+	select {
+	case <-bodyClosed:
+	case <-time.After(5 * synthTimeout):
+		t.Fatal("expected late successful response body to be closed after parent cancellation")
+	}
+}
+
+func TestSynthClientSynthesizeStreamReturnsHTTPStatusError(t *testing.T) {
+	client := NewSynthClient("http://tts-server.local", time.Second, roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		headers := make(http.Header)
+		headers.Set(synthHeaderSidecarTranscodeMS, "5")
+		return &http.Response{StatusCode: http.StatusConflict, Body: io.NopCloser(strings.NewReader(`{"error":"streaming not supported"}`)), Header: headers}, nil
+	}))
+
+	_, err := client.SynthesizeStream(context.Background(), SynthesizeRequest{Text: "안녕하세요", VoiceKey: VoiceKeyEdgeFemale, Speed: 1.0})
+	if err == nil {
+		t.Fatal("expected stream request to fail")
+	}
+	var statusErr *HTTPStatusError
+	if !errors.As(err, &statusErr) {
+		t.Fatalf("expected HTTPStatusError, got %T (%v)", err, err)
+	}
+	if statusErr.Operation != "synthesize-stream" || statusErr.StatusCode != http.StatusConflict {
+		t.Fatalf("unexpected status error: %+v", statusErr)
+	}
+	if statusErr.SidecarTranscodeMS != 5 {
+		t.Fatalf("expected sidecar transcode timing 5ms, got %d", statusErr.SidecarTranscodeMS)
+	}
+}
+
+func TestSynthClientSynthesizeDefaultsContentTypeToWAVWhenMissing(t *testing.T) {
+	client := NewSynthClient("http://tts-server.local", time.Second, roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		return newHTTPResponse(http.StatusOK, "RIFF-WAVE"), nil
+	}))
+
+	result, err := client.Synthesize(context.Background(), SynthesizeRequest{Text: "안녕하세요", VoiceKey: VoiceKeyGTTSKo, Speed: 1.0})
+	if err != nil {
+		t.Fatalf("Synthesize returned error: %v", err)
+	}
+	if result.ContentType != "audio/wav" {
+		t.Fatalf("expected missing content type to default to audio/wav, got %q", result.ContentType)
 	}
 }
 
@@ -153,7 +537,7 @@ func TestSynthClientSynthesizePostsCanonicalSupportedVoiceKeys(t *testing.T) {
 				return newHTTPResponse(http.StatusOK, "RIFF-WAVE"), nil
 			}))
 
-			audio, err := client.Synthesize(context.Background(), SynthesizeRequest{Text: "안녕하세요", VoiceKey: tt.voiceKey, Speed: 1.0})
+			result, err := client.Synthesize(context.Background(), SynthesizeRequest{Text: "안녕하세요", VoiceKey: tt.voiceKey, Speed: 1.0})
 			if err != nil {
 				t.Fatalf("Synthesize returned error: %v", err)
 			}
@@ -163,8 +547,8 @@ func TestSynthClientSynthesizePostsCanonicalSupportedVoiceKeys(t *testing.T) {
 			if !strings.Contains(gotBody, `"text":"안녕하세요"`) || !strings.Contains(gotBody, `"voice_key":"`+tt.voiceKey+`"`) || !strings.Contains(gotBody, `"speed":1`) {
 				t.Fatalf("unexpected request body: %s", gotBody)
 			}
-			if string(audio) != "RIFF-WAVE" {
-				t.Fatalf("unexpected audio payload: %q", string(audio))
+			if string(result.Audio) != "RIFF-WAVE" {
+				t.Fatalf("unexpected audio payload: %q", string(result.Audio))
 			}
 		})
 	}
@@ -265,4 +649,45 @@ func cloneHTTPResponse(resp *http.Response) *http.Response {
 		resp.Body = io.NopCloser(strings.NewReader(body))
 	}
 	return newHTTPResponse(resp.StatusCode, body)
+}
+
+type trackingReadCloser struct {
+	io.Reader
+	onClose func()
+}
+
+func (r *trackingReadCloser) Close() error {
+	if r != nil && r.onClose != nil {
+		r.onClose()
+	}
+	return nil
+}
+
+type contextBoundReadCloser struct {
+	ctx     context.Context
+	payload []byte
+	offset  int
+	closed  bool
+}
+
+func (r *contextBoundReadCloser) Read(p []byte) (int, error) {
+	if r == nil {
+		return 0, io.EOF
+	}
+	if err := r.ctx.Err(); err != nil {
+		return 0, err
+	}
+	if r.offset >= len(r.payload) {
+		return 0, io.EOF
+	}
+	n := copy(p, r.payload[r.offset:])
+	r.offset += n
+	return n, nil
+}
+
+func (r *contextBoundReadCloser) Close() error {
+	if r != nil {
+		r.closed = true
+	}
+	return nil
 }

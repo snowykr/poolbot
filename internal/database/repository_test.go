@@ -2,6 +2,7 @@ package database
 
 import (
 	"database/sql"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -140,6 +141,125 @@ func TestReplaceTTSChannelConfig(t *testing.T) {
 	})
 
 	assertExactTTSChannelRowCount(t, db.db, `SELECT COUNT(*) FROM tts_channels`, 1)
+}
+
+func TestDeleteTTSChannelConfigRemovesOnlyGuildScopedRow(t *testing.T) {
+	db := newTestDatabase(t)
+	insertPostgresTTSChannelConfig(t, db.db, &ttsChannelRow{
+		guildID:           "guild-1",
+		channelID:         stringPtr("channel-1"),
+		externalBotUserID: stringPtr("external-bot-user-1"),
+		chatRoleID:        stringPtr("chat-role-1"),
+		enabled:           true,
+	})
+	insertPostgresTTSChannelConfig(t, db.db, &ttsChannelRow{
+		guildID:           "guild-2",
+		channelID:         stringPtr("channel-2"),
+		externalBotUserID: stringPtr("external-bot-user-2"),
+		chatRoleID:        stringPtr("chat-role-2"),
+		enabled:           false,
+	})
+
+	if err := db.DeleteTTSChannelConfig("guild-1"); err != nil {
+		t.Fatalf("DeleteTTSChannelConfig returned error: %v", err)
+	}
+
+	deleted, err := db.GetTTSChannelConfig("guild-1")
+	if err != nil {
+		t.Fatalf("GetTTSChannelConfig returned error for deleted guild: %v", err)
+	}
+	if deleted != nil {
+		t.Fatalf("expected deleted guild config to be nil, got %+v", deleted)
+	}
+	remaining, err := db.GetTTSChannelConfig("guild-2")
+	if err != nil {
+		t.Fatalf("GetTTSChannelConfig returned error for remaining guild: %v", err)
+	}
+	assertTTSChannelConfig(t, remaining, &ttsChannelRow{
+		guildID:           "guild-2",
+		channelID:         stringPtr("channel-2"),
+		externalBotUserID: stringPtr("external-bot-user-2"),
+		chatRoleID:        stringPtr("chat-role-2"),
+		enabled:           false,
+	})
+	assertExactTTSChannelRowCount(t, db.db, `SELECT COUNT(*) FROM tts_channels`, 1)
+}
+
+func TestDeleteTTSChannelConfigMissingGuildIsNoop(t *testing.T) {
+	db := newTestDatabase(t)
+
+	if err := db.DeleteTTSChannelConfig("missing-guild"); err != nil {
+		t.Fatalf("DeleteTTSChannelConfig returned error for missing guild: %v", err)
+	}
+
+	assertExactTTSChannelRowCount(t, db.db, `SELECT COUNT(*) FROM tts_channels`, 0)
+}
+
+func TestRestoreTTSChannelConfigRestoresExactGenerationAndTimestamps(t *testing.T) {
+	db := newTestDatabase(t)
+	createdAt := time.Date(2026, time.April, 1, 12, 0, 0, 0, time.UTC)
+	updatedAt := createdAt.Add(10 * time.Minute)
+
+	if _, err := db.db.Exec(`
+		INSERT INTO tts_channels (
+			guild_id,
+			channel_id,
+			external_tts_bot_user_id,
+			chat_role_id,
+			config_generation,
+			enabled,
+			created_at,
+			updated_at
+		)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+	`, "guild-1", "channel-before", "bot-before", "chat-role-before", int64(12), false, createdAt, updatedAt); err != nil {
+		t.Fatalf("failed to seed TTS channel snapshot: %v", err)
+	}
+
+	snapshot, err := db.GetTTSChannelConfig("guild-1")
+	if err != nil {
+		t.Fatalf("GetTTSChannelConfig returned error for snapshot: %v", err)
+	}
+	if snapshot == nil {
+		t.Fatal("expected seeded TTS channel snapshot")
+	}
+
+	if _, err := db.ReplaceTTSChannelConfig(&models.TTSChannelConfig{
+		GuildID:           "guild-1",
+		ChannelID:         stringPtr("probe-channel"),
+		ExternalBotUserID: stringPtr("probe-bot"),
+		Enabled:           true,
+	}); err != nil {
+		t.Fatalf("ReplaceTTSChannelConfig returned error for probe mutation: %v", err)
+	}
+
+	if err := db.RestoreTTSChannelConfig(snapshot); err != nil {
+		t.Fatalf("RestoreTTSChannelConfig returned error: %v", err)
+	}
+
+	stored, err := db.GetTTSChannelConfig("guild-1")
+	if err != nil {
+		t.Fatalf("GetTTSChannelConfig returned error after restore: %v", err)
+	}
+	if stored == nil {
+		t.Fatal("expected restored TTS channel config")
+	}
+	assertTTSChannelConfig(t, stored, &ttsChannelRow{
+		guildID:           "guild-1",
+		channelID:         stringPtr("channel-before"),
+		externalBotUserID: stringPtr("bot-before"),
+		chatRoleID:        stringPtr("chat-role-before"),
+		enabled:           false,
+	})
+	if stored.ConfigGeneration != 12 {
+		t.Fatalf("expected restored config_generation 12, got %d", stored.ConfigGeneration)
+	}
+	if !stored.CreatedAt.Equal(createdAt) {
+		t.Fatalf("expected restored created_at %s, got %s", createdAt, stored.CreatedAt)
+	}
+	if !stored.UpdatedAt.Equal(updatedAt) {
+		t.Fatalf("expected restored updated_at %s, got %s", updatedAt, stored.UpdatedAt)
+	}
 }
 
 func TestUpsertTTSConfigFieldsPreserveOtherValues(t *testing.T) {
@@ -476,6 +596,487 @@ func TestUpsertTTSUserVoiceKeepsSeparateVoicesPerUser(t *testing.T) {
 	}
 }
 
+func TestRestoreTTSUserVoiceRestoresExactVoiceRow(t *testing.T) {
+	db := newTestDatabase(t)
+	createdAt := time.Date(2026, time.April, 2, 9, 0, 0, 0, time.UTC)
+	updatedAt := createdAt.Add(15 * time.Minute)
+
+	if _, err := db.db.Exec(`
+		INSERT INTO tts_user_voices (id, guild_id, user_id, voice_key, created_at, updated_at)
+		VALUES ($1, $2, $3, $4, $5, $6)
+	`, int64(44), "guild-1", "user-1", tts.VoiceKeyEdgeMale, createdAt, updatedAt); err != nil {
+		t.Fatalf("failed to seed TTS user voice snapshot: %v", err)
+	}
+
+	snapshot, err := db.GetTTSUserVoice("guild-1", "user-1")
+	if err != nil {
+		t.Fatalf("GetTTSUserVoice returned error for snapshot: %v", err)
+	}
+	if snapshot == nil {
+		t.Fatal("expected seeded TTS user voice snapshot")
+	}
+
+	if err := db.UpsertTTSUserVoice("guild-1", "user-1", tts.VoiceKeyEdgeFemale); err != nil {
+		t.Fatalf("UpsertTTSUserVoice returned error for probe mutation: %v", err)
+	}
+
+	if err := db.RestoreTTSUserVoice(snapshot); err != nil {
+		t.Fatalf("RestoreTTSUserVoice returned error: %v", err)
+	}
+
+	stored, err := db.GetTTSUserVoice("guild-1", "user-1")
+	if err != nil {
+		t.Fatalf("GetTTSUserVoice returned error after restore: %v", err)
+	}
+	if stored == nil {
+		t.Fatal("expected restored TTS user voice")
+	}
+	if stored.ID != 44 {
+		t.Fatalf("expected restored id 44, got %d", stored.ID)
+	}
+	if stored.VoiceKey != tts.VoiceKeyEdgeMale {
+		t.Fatalf("expected restored voice %q, got %q", tts.VoiceKeyEdgeMale, stored.VoiceKey)
+	}
+	if !stored.CreatedAt.Equal(createdAt) {
+		t.Fatalf("expected restored created_at %s, got %s", createdAt, stored.CreatedAt)
+	}
+	if !stored.UpdatedAt.Equal(updatedAt) {
+		t.Fatalf("expected restored updated_at %s, got %s", updatedAt, stored.UpdatedAt)
+	}
+}
+
+func TestProvisionProbeTTSStateIfUnchangedReturnsPersistedRowsAndRestores(t *testing.T) {
+	db := newTestDatabase(t)
+	channelCreatedAt := time.Date(2026, time.April, 1, 12, 0, 0, 0, time.UTC)
+	channelUpdatedAt := channelCreatedAt.Add(10 * time.Minute)
+	voiceCreatedAt := time.Date(2026, time.April, 2, 9, 0, 0, 0, time.UTC)
+	voiceUpdatedAt := voiceCreatedAt.Add(15 * time.Minute)
+
+	if _, err := db.db.Exec(`
+		INSERT INTO tts_channels (
+			id,
+			guild_id,
+			channel_id,
+			external_tts_bot_user_id,
+			chat_role_id,
+			config_generation,
+			enabled,
+			created_at,
+			updated_at
+		)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+	`, int64(11), "guild-1", "channel-before", "bot-before", "chat-role-before", int64(12), false, channelCreatedAt, channelUpdatedAt); err != nil {
+		t.Fatalf("failed to seed TTS channel snapshot: %v", err)
+	}
+	if _, err := db.db.Exec(`
+		INSERT INTO tts_user_voices (id, guild_id, user_id, voice_key, created_at, updated_at)
+		VALUES ($1, $2, $3, $4, $5, $6)
+	`, int64(44), "guild-1", "user-1", tts.VoiceKeyEdgeMale, voiceCreatedAt, voiceUpdatedAt); err != nil {
+		t.Fatalf("failed to seed TTS user voice snapshot: %v", err)
+	}
+
+	previousChannel, err := db.GetTTSChannelConfig("guild-1")
+	if err != nil {
+		t.Fatalf("GetTTSChannelConfig returned error for snapshot: %v", err)
+	}
+	previousVoice, err := db.GetTTSUserVoice("guild-1", "user-1")
+	if err != nil {
+		t.Fatalf("GetTTSUserVoice returned error for snapshot: %v", err)
+	}
+
+	probeChannel, probeVoice, err := db.ProvisionProbeTTSStateIfUnchanged(
+		previousChannel,
+		previousVoice,
+		&models.TTSChannelConfig{
+			GuildID:           "guild-1",
+			ChannelID:         stringPtr("probe-channel"),
+			ExternalBotUserID: stringPtr("probe-bot"),
+			Enabled:           true,
+		},
+		"guild-1",
+		"user-1",
+		tts.VoiceKeyEdgeFemale,
+	)
+	if err != nil {
+		t.Fatalf("ProvisionProbeTTSStateIfUnchanged returned error: %v", err)
+	}
+	if probeChannel == nil || probeVoice == nil {
+		t.Fatalf("expected persisted probe rows, got channel=%+v voice=%+v", probeChannel, probeVoice)
+	}
+	if probeChannel.ChannelID == nil || *probeChannel.ChannelID != "probe-channel" {
+		t.Fatalf("expected probe channel row to persist probe-channel, got %+v", probeChannel)
+	}
+	if probeVoice.VoiceKey != tts.VoiceKeyEdgeFemale {
+		t.Fatalf("expected probe voice %q, got %+v", tts.VoiceKeyEdgeFemale, probeVoice)
+	}
+
+	if err := db.RestoreProbeTTSStateIfUnchanged(previousChannel, probeChannel, previousVoice, probeVoice, "guild-1", "user-1"); err != nil {
+		t.Fatalf("RestoreProbeTTSStateIfUnchanged returned error: %v", err)
+	}
+
+	restoredChannel, err := db.GetTTSChannelConfig("guild-1")
+	if err != nil {
+		t.Fatalf("GetTTSChannelConfig returned error after restore: %v", err)
+	}
+	assertTTSChannelConfig(t, restoredChannel, &ttsChannelRow{
+		guildID:           "guild-1",
+		channelID:         stringPtr("channel-before"),
+		externalBotUserID: stringPtr("bot-before"),
+		chatRoleID:        stringPtr("chat-role-before"),
+		enabled:           false,
+	})
+	restoredVoice, err := db.GetTTSUserVoice("guild-1", "user-1")
+	if err != nil {
+		t.Fatalf("GetTTSUserVoice returned error after restore: %v", err)
+	}
+	if restoredVoice == nil || restoredVoice.VoiceKey != tts.VoiceKeyEdgeMale {
+		t.Fatalf("expected restored voice %q, got %+v", tts.VoiceKeyEdgeMale, restoredVoice)
+	}
+}
+
+func TestProvisionProbeTTSStateIfUnchangedRejectsConcurrentChannelChange(t *testing.T) {
+	db := newTestDatabase(t)
+
+	if _, err := db.ReplaceTTSChannelConfig(&models.TTSChannelConfig{
+		GuildID:           "guild-1",
+		ChannelID:         stringPtr("channel-before"),
+		ExternalBotUserID: stringPtr("bot-before"),
+		Enabled:           true,
+	}); err != nil {
+		t.Fatalf("ReplaceTTSChannelConfig returned error for seed config: %v", err)
+	}
+	if err := db.UpsertTTSUserVoice("guild-1", "user-1", tts.VoiceKeyEdgeMale); err != nil {
+		t.Fatalf("UpsertTTSUserVoice returned error for seed voice: %v", err)
+	}
+	previousChannel, _ := db.GetTTSChannelConfig("guild-1")
+	previousVoice, _ := db.GetTTSUserVoice("guild-1", "user-1")
+
+	if _, err := db.ReplaceTTSChannelConfig(&models.TTSChannelConfig{
+		GuildID:           "guild-1",
+		ChannelID:         stringPtr("live-channel"),
+		ExternalBotUserID: stringPtr("live-bot"),
+		Enabled:           true,
+	}); err != nil {
+		t.Fatalf("ReplaceTTSChannelConfig returned error for concurrent live config change: %v", err)
+	}
+
+	probeChannel, probeVoice, err := db.ProvisionProbeTTSStateIfUnchanged(
+		previousChannel,
+		previousVoice,
+		&models.TTSChannelConfig{
+			GuildID:           "guild-1",
+			ChannelID:         stringPtr("probe-channel"),
+			ExternalBotUserID: stringPtr("probe-bot"),
+			Enabled:           true,
+		},
+		"guild-1",
+		"user-1",
+		tts.VoiceKeyEdgeFemale,
+	)
+	if !errors.Is(err, ErrProbeTTSStateChanged) {
+		t.Fatalf("expected concurrent channel change error, got channel=%+v voice=%+v err=%v", probeChannel, probeVoice, err)
+	}
+
+	storedChannel, err := db.GetTTSChannelConfig("guild-1")
+	if err != nil {
+		t.Fatalf("GetTTSChannelConfig returned error after rejected setup: %v", err)
+	}
+	assertTTSChannelConfig(t, storedChannel, &ttsChannelRow{
+		guildID:           "guild-1",
+		channelID:         stringPtr("live-channel"),
+		externalBotUserID: stringPtr("live-bot"),
+		chatRoleID:        nil,
+		enabled:           true,
+	})
+	storedVoice, err := db.GetTTSUserVoice("guild-1", "user-1")
+	if err != nil {
+		t.Fatalf("GetTTSUserVoice returned error after rejected setup: %v", err)
+	}
+	if storedVoice == nil || storedVoice.VoiceKey != tts.VoiceKeyEdgeMale {
+		t.Fatalf("expected existing voice to remain untouched, got %+v", storedVoice)
+	}
+}
+
+func TestRestoreProbeTTSStateIfUnchangedRestoresPriorStateAtomically(t *testing.T) {
+	db := newTestDatabase(t)
+	channelCreatedAt := time.Date(2026, time.April, 1, 12, 0, 0, 0, time.UTC)
+	channelUpdatedAt := channelCreatedAt.Add(10 * time.Minute)
+	voiceCreatedAt := time.Date(2026, time.April, 2, 9, 0, 0, 0, time.UTC)
+	voiceUpdatedAt := voiceCreatedAt.Add(15 * time.Minute)
+
+	if _, err := db.db.Exec(`
+		INSERT INTO tts_channels (
+			id,
+			guild_id,
+			channel_id,
+			external_tts_bot_user_id,
+			chat_role_id,
+			config_generation,
+			enabled,
+			created_at,
+			updated_at
+		)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+	`, int64(11), "guild-1", "channel-before", "bot-before", "chat-role-before", int64(12), false, channelCreatedAt, channelUpdatedAt); err != nil {
+		t.Fatalf("failed to seed TTS channel snapshot: %v", err)
+	}
+	if _, err := db.db.Exec(`
+		INSERT INTO tts_user_voices (id, guild_id, user_id, voice_key, created_at, updated_at)
+		VALUES ($1, $2, $3, $4, $5, $6)
+	`, int64(44), "guild-1", "user-1", tts.VoiceKeyEdgeMale, voiceCreatedAt, voiceUpdatedAt); err != nil {
+		t.Fatalf("failed to seed TTS user voice snapshot: %v", err)
+	}
+
+	previousChannel, err := db.GetTTSChannelConfig("guild-1")
+	if err != nil {
+		t.Fatalf("GetTTSChannelConfig returned error for snapshot: %v", err)
+	}
+	previousVoice, err := db.GetTTSUserVoice("guild-1", "user-1")
+	if err != nil {
+		t.Fatalf("GetTTSUserVoice returned error for snapshot: %v", err)
+	}
+	if previousChannel == nil || previousVoice == nil {
+		t.Fatalf("expected seeded snapshot rows, got channel=%+v voice=%+v", previousChannel, previousVoice)
+	}
+
+	if _, err := db.ReplaceTTSChannelConfig(&models.TTSChannelConfig{
+		GuildID:           "guild-1",
+		ChannelID:         stringPtr("probe-channel"),
+		ExternalBotUserID: stringPtr("probe-bot"),
+		Enabled:           true,
+	}); err != nil {
+		t.Fatalf("ReplaceTTSChannelConfig returned error for probe mutation: %v", err)
+	}
+	if err := db.UpsertTTSUserVoice("guild-1", "user-1", tts.VoiceKeyEdgeFemale); err != nil {
+		t.Fatalf("UpsertTTSUserVoice returned error for probe mutation: %v", err)
+	}
+	probeChannel, err := db.GetTTSChannelConfig("guild-1")
+	if err != nil {
+		t.Fatalf("GetTTSChannelConfig returned error for probe state: %v", err)
+	}
+	probeVoice, err := db.GetTTSUserVoice("guild-1", "user-1")
+	if err != nil {
+		t.Fatalf("GetTTSUserVoice returned error for probe state: %v", err)
+	}
+
+	if err := db.RestoreProbeTTSStateIfUnchanged(previousChannel, probeChannel, previousVoice, probeVoice, "guild-1", "user-1"); err != nil {
+		t.Fatalf("RestoreProbeTTSStateIfUnchanged returned error: %v", err)
+	}
+
+	restoredChannel, err := db.GetTTSChannelConfig("guild-1")
+	if err != nil {
+		t.Fatalf("GetTTSChannelConfig returned error after restore: %v", err)
+	}
+	assertTTSChannelConfig(t, restoredChannel, &ttsChannelRow{
+		guildID:           "guild-1",
+		channelID:         stringPtr("channel-before"),
+		externalBotUserID: stringPtr("bot-before"),
+		chatRoleID:        stringPtr("chat-role-before"),
+		enabled:           false,
+	})
+	if restoredChannel.ConfigGeneration != 12 {
+		t.Fatalf("expected restored config_generation 12, got %d", restoredChannel.ConfigGeneration)
+	}
+
+	restoredVoice, err := db.GetTTSUserVoice("guild-1", "user-1")
+	if err != nil {
+		t.Fatalf("GetTTSUserVoice returned error after restore: %v", err)
+	}
+	if restoredVoice == nil {
+		t.Fatal("expected restored TTS user voice")
+	}
+	if restoredVoice.VoiceKey != tts.VoiceKeyEdgeMale {
+		t.Fatalf("expected restored voice %q, got %q", tts.VoiceKeyEdgeMale, restoredVoice.VoiceKey)
+	}
+	if !restoredVoice.UpdatedAt.Equal(voiceUpdatedAt) {
+		t.Fatalf("expected restored voice updated_at %s, got %s", voiceUpdatedAt, restoredVoice.UpdatedAt)
+	}
+}
+
+func TestRestoreProbeTTSStateIfUnchangedPreservesConcurrentChannelConfigChange(t *testing.T) {
+	db := newTestDatabase(t)
+
+	if _, err := db.ReplaceTTSChannelConfig(&models.TTSChannelConfig{
+		GuildID:           "guild-1",
+		ChannelID:         stringPtr("channel-before"),
+		ExternalBotUserID: stringPtr("bot-before"),
+		Enabled:           true,
+	}); err != nil {
+		t.Fatalf("ReplaceTTSChannelConfig returned error for seed config: %v", err)
+	}
+	if err := db.UpsertTTSUserVoice("guild-1", "user-1", tts.VoiceKeyEdgeMale); err != nil {
+		t.Fatalf("UpsertTTSUserVoice returned error for seed voice: %v", err)
+	}
+	previousChannel, _ := db.GetTTSChannelConfig("guild-1")
+	previousVoice, _ := db.GetTTSUserVoice("guild-1", "user-1")
+
+	if _, err := db.ReplaceTTSChannelConfig(&models.TTSChannelConfig{
+		GuildID:           "guild-1",
+		ChannelID:         stringPtr("probe-channel"),
+		ExternalBotUserID: stringPtr("probe-bot"),
+		Enabled:           true,
+	}); err != nil {
+		t.Fatalf("ReplaceTTSChannelConfig returned error for probe config: %v", err)
+	}
+	if err := db.UpsertTTSUserVoice("guild-1", "user-1", tts.VoiceKeyEdgeFemale); err != nil {
+		t.Fatalf("UpsertTTSUserVoice returned error for probe voice: %v", err)
+	}
+	probeChannel, _ := db.GetTTSChannelConfig("guild-1")
+	probeVoice, _ := db.GetTTSUserVoice("guild-1", "user-1")
+
+	if _, err := db.ReplaceTTSChannelConfig(&models.TTSChannelConfig{
+		GuildID:           "guild-1",
+		ChannelID:         stringPtr("live-channel"),
+		ExternalBotUserID: stringPtr("live-bot"),
+		Enabled:           true,
+	}); err != nil {
+		t.Fatalf("ReplaceTTSChannelConfig returned error for concurrent live config change: %v", err)
+	}
+
+	if err := db.RestoreProbeTTSStateIfUnchanged(previousChannel, probeChannel, previousVoice, probeVoice, "guild-1", "user-1"); err != nil {
+		t.Fatalf("RestoreProbeTTSStateIfUnchanged returned error: %v", err)
+	}
+
+	storedChannel, err := db.GetTTSChannelConfig("guild-1")
+	if err != nil {
+		t.Fatalf("GetTTSChannelConfig returned error after restore: %v", err)
+	}
+	assertTTSChannelConfig(t, storedChannel, &ttsChannelRow{
+		guildID:           "guild-1",
+		channelID:         stringPtr("live-channel"),
+		externalBotUserID: stringPtr("live-bot"),
+		chatRoleID:        nil,
+		enabled:           true,
+	})
+
+	storedVoice, err := db.GetTTSUserVoice("guild-1", "user-1")
+	if err != nil {
+		t.Fatalf("GetTTSUserVoice returned error after restore: %v", err)
+	}
+	if storedVoice == nil || storedVoice.VoiceKey != tts.VoiceKeyEdgeMale {
+		t.Fatalf("expected unchanged probe-owned voice to restore to pre-probe value, got %+v", storedVoice)
+	}
+}
+
+func TestRestoreProbeTTSStateIfUnchangedPreservesConcurrentUserVoiceChange(t *testing.T) {
+	db := newTestDatabase(t)
+
+	if _, err := db.ReplaceTTSChannelConfig(&models.TTSChannelConfig{
+		GuildID:           "guild-1",
+		ChannelID:         stringPtr("channel-before"),
+		ExternalBotUserID: stringPtr("bot-before"),
+		Enabled:           true,
+	}); err != nil {
+		t.Fatalf("ReplaceTTSChannelConfig returned error for seed config: %v", err)
+	}
+	if err := db.UpsertTTSUserVoice("guild-1", "user-1", tts.VoiceKeyEdgeMale); err != nil {
+		t.Fatalf("UpsertTTSUserVoice returned error for seed voice: %v", err)
+	}
+	previousChannel, _ := db.GetTTSChannelConfig("guild-1")
+	previousVoice, _ := db.GetTTSUserVoice("guild-1", "user-1")
+
+	if _, err := db.ReplaceTTSChannelConfig(&models.TTSChannelConfig{
+		GuildID:           "guild-1",
+		ChannelID:         stringPtr("probe-channel"),
+		ExternalBotUserID: stringPtr("probe-bot"),
+		Enabled:           true,
+	}); err != nil {
+		t.Fatalf("ReplaceTTSChannelConfig returned error for probe config: %v", err)
+	}
+	if err := db.UpsertTTSUserVoice("guild-1", "user-1", tts.VoiceKeyEdgeFemale); err != nil {
+		t.Fatalf("UpsertTTSUserVoice returned error for probe voice: %v", err)
+	}
+	probeChannel, _ := db.GetTTSChannelConfig("guild-1")
+	probeVoice, _ := db.GetTTSUserVoice("guild-1", "user-1")
+
+	if err := db.UpsertTTSUserVoice("guild-1", "user-1", tts.VoiceKeyGTTSKo); err != nil {
+		t.Fatalf("UpsertTTSUserVoice returned error for concurrent live voice change: %v", err)
+	}
+
+	if err := db.RestoreProbeTTSStateIfUnchanged(previousChannel, probeChannel, previousVoice, probeVoice, "guild-1", "user-1"); err != nil {
+		t.Fatalf("RestoreProbeTTSStateIfUnchanged returned error: %v", err)
+	}
+
+	storedChannel, err := db.GetTTSChannelConfig("guild-1")
+	if err != nil {
+		t.Fatalf("GetTTSChannelConfig returned error after restore: %v", err)
+	}
+	assertTTSChannelConfig(t, storedChannel, &ttsChannelRow{
+		guildID:           "guild-1",
+		channelID:         stringPtr("channel-before"),
+		externalBotUserID: stringPtr("bot-before"),
+		chatRoleID:        nil,
+		enabled:           true,
+	})
+
+	storedVoice, err := db.GetTTSUserVoice("guild-1", "user-1")
+	if err != nil {
+		t.Fatalf("GetTTSUserVoice returned error after restore: %v", err)
+	}
+	if storedVoice == nil || storedVoice.VoiceKey != tts.VoiceKeyGTTSKo {
+		t.Fatalf("expected concurrent live voice change to be preserved, got %+v", storedVoice)
+	}
+}
+
+func TestRestoreProbeTTSStateIfUnchangedRollsBackWhenVoiceRestoreFails(t *testing.T) {
+	db := newTestDatabase(t)
+
+	if _, err := db.ReplaceTTSChannelConfig(&models.TTSChannelConfig{
+		GuildID:           "guild-1",
+		ChannelID:         stringPtr("channel-before"),
+		ExternalBotUserID: stringPtr("bot-before"),
+		Enabled:           true,
+	}); err != nil {
+		t.Fatalf("ReplaceTTSChannelConfig returned error for seed config: %v", err)
+	}
+	if err := db.UpsertTTSUserVoice("guild-1", "user-1", tts.VoiceKeyEdgeMale); err != nil {
+		t.Fatalf("UpsertTTSUserVoice returned error for seed voice: %v", err)
+	}
+	previousChannel, _ := db.GetTTSChannelConfig("guild-1")
+	previousVoice, _ := db.GetTTSUserVoice("guild-1", "user-1")
+
+	if _, err := db.ReplaceTTSChannelConfig(&models.TTSChannelConfig{
+		GuildID:           "guild-1",
+		ChannelID:         stringPtr("probe-channel"),
+		ExternalBotUserID: stringPtr("probe-bot"),
+		Enabled:           true,
+	}); err != nil {
+		t.Fatalf("ReplaceTTSChannelConfig returned error for probe config: %v", err)
+	}
+	if err := db.UpsertTTSUserVoice("guild-1", "user-1", tts.VoiceKeyEdgeFemale); err != nil {
+		t.Fatalf("UpsertTTSUserVoice returned error for probe voice: %v", err)
+	}
+	probeChannel, _ := db.GetTTSChannelConfig("guild-1")
+	probeVoice, _ := db.GetTTSUserVoice("guild-1", "user-1")
+
+	brokenPreviousVoice := *previousVoice
+	brokenPreviousVoice.VoiceKey = "   "
+
+	if err := db.RestoreProbeTTSStateIfUnchanged(previousChannel, probeChannel, &brokenPreviousVoice, probeVoice, "guild-1", "user-1"); err == nil {
+		t.Fatal("expected RestoreProbeTTSStateIfUnchanged to fail with invalid prior voice snapshot")
+	}
+
+	storedChannel, err := db.GetTTSChannelConfig("guild-1")
+	if err != nil {
+		t.Fatalf("GetTTSChannelConfig returned error after failed restore: %v", err)
+	}
+	assertTTSChannelConfig(t, storedChannel, &ttsChannelRow{
+		guildID:           "guild-1",
+		channelID:         stringPtr("probe-channel"),
+		externalBotUserID: stringPtr("probe-bot"),
+		chatRoleID:        nil,
+		enabled:           true,
+	})
+
+	storedVoice, err := db.GetTTSUserVoice("guild-1", "user-1")
+	if err != nil {
+		t.Fatalf("GetTTSUserVoice returned error after failed restore: %v", err)
+	}
+	if storedVoice == nil || storedVoice.VoiceKey != tts.VoiceKeyEdgeFemale {
+		t.Fatalf("expected probe voice to remain after rollback, got %+v", storedVoice)
+	}
+}
+
 func TestGetTTSUserVoiceNormalizesLegacyAndInvalidStoredValues(t *testing.T) {
 	t.Run("legacy alias", func(t *testing.T) {
 		db := newTestDatabase(t)
@@ -675,6 +1276,48 @@ func TestListAllTTSRoleGrantGuildIDs(t *testing.T) {
 	}
 	if len(guildIDs) != 2 || guildIDs[0] != "guild-1" || guildIDs[1] != "guild-2" {
 		t.Fatalf("expected sorted distinct grant guild IDs, got %v", guildIDs)
+	}
+}
+
+func TestListAllTTSRoleGrantRecoveryGuildIDs(t *testing.T) {
+	db := newTestDatabase(t)
+	for _, recovery := range []*models.TTSRoleGrantRecovery{
+		{GuildID: "guild-2", UserID: "user-1", RoleID: "role-1", State: models.TTSRoleGrantStatePending},
+		{GuildID: "guild-1", UserID: "user-2", RoleID: "role-1", State: models.TTSRoleGrantStateAppliedUnconfirmed},
+		{GuildID: "guild-2", UserID: "user-3", RoleID: "role-2", State: models.TTSRoleGrantStatePending},
+	} {
+		if err := db.UpsertTTSRoleGrantRecovery(recovery); err != nil {
+			t.Fatalf("UpsertTTSRoleGrantRecovery returned error: %v", err)
+		}
+	}
+
+	guildIDs, err := db.ListAllTTSRoleGrantRecoveryGuildIDs()
+	if err != nil {
+		t.Fatalf("ListAllTTSRoleGrantRecoveryGuildIDs returned error: %v", err)
+	}
+	if len(guildIDs) != 2 || guildIDs[0] != "guild-1" || guildIDs[1] != "guild-2" {
+		t.Fatalf("expected sorted distinct recovery guild IDs, got %v", guildIDs)
+	}
+}
+
+func TestListAllTTSRoleGrantReceiptGuildIDs(t *testing.T) {
+	db := newTestDatabase(t)
+	for _, receipt := range []*models.TTSRoleGrantReceipt{
+		{GuildID: "guild-2", UserID: "user-1", RoleID: "role-1", State: models.TTSRoleGrantStatePending},
+		{GuildID: "guild-1", UserID: "user-2", RoleID: "role-1", State: models.TTSRoleGrantStateAppliedUnconfirmed},
+		{GuildID: "guild-2", UserID: "user-3", RoleID: "role-2", State: models.TTSRoleGrantStatePending},
+	} {
+		if err := db.UpsertTTSRoleGrantReceipt(receipt); err != nil {
+			t.Fatalf("UpsertTTSRoleGrantReceipt returned error: %v", err)
+		}
+	}
+
+	guildIDs, err := db.ListAllTTSRoleGrantReceiptGuildIDs()
+	if err != nil {
+		t.Fatalf("ListAllTTSRoleGrantReceiptGuildIDs returned error: %v", err)
+	}
+	if len(guildIDs) != 2 || guildIDs[0] != "guild-1" || guildIDs[1] != "guild-2" {
+		t.Fatalf("expected sorted distinct receipt guild IDs, got %v", guildIDs)
 	}
 }
 
@@ -3965,7 +4608,7 @@ func newSharedRepositoryTestContainer(t *testing.T) (postgresTestContainer, func
 func resetRepositoryTestDatabase(t *testing.T, db *sql.DB) {
 	t.Helper()
 
-	if _, err := db.Exec(`TRUNCATE TABLE channels, message_expiries, tts_channels, tts_role_grants, tts_user_voices RESTART IDENTITY CASCADE`); err != nil {
+	if _, err := db.Exec(`TRUNCATE TABLE channels, message_expiries, tts_channels, tts_role_grants, tts_role_grant_recoveries, tts_role_grant_receipts, tts_user_voices RESTART IDENTITY CASCADE`); err != nil {
 		t.Fatalf("failed to reset shared repository test database: %v", err)
 	}
 }
@@ -4216,6 +4859,188 @@ func TestUpsertTTSRoleGrantPreservesUnconfirmedStateWithWhitespace(t *testing.T)
 	}
 	if grants[0].State != models.TTSRoleGrantStateUnconfirmed {
 		t.Fatalf("expected database state to be %q, got %q", models.TTSRoleGrantStateUnconfirmed, grants[0].State)
+	}
+}
+
+func TestUpsertTTSRoleGrantAcceptsAppliedUnconfirmedState(t *testing.T) {
+	db := newTestDatabase(t)
+
+	grant := &models.TTSRoleGrant{
+		GuildID: "guild-1",
+		UserID:  "user-1",
+		RoleID:  "role-1",
+		State:   models.TTSRoleGrantStateAppliedUnconfirmed,
+	}
+
+	if err := db.UpsertTTSRoleGrant(grant); err != nil {
+		t.Fatalf("UpsertTTSRoleGrant returned error: %v", err)
+	}
+
+	grants, err := db.ListTTSRoleGrants("guild-1")
+	if err != nil {
+		t.Fatalf("ListTTSRoleGrants returned error: %v", err)
+	}
+	if len(grants) != 1 {
+		t.Fatalf("expected 1 grant, got %d", len(grants))
+	}
+	if grants[0].State != models.TTSRoleGrantStateAppliedUnconfirmed {
+		t.Fatalf("expected database state to be %q, got %q", models.TTSRoleGrantStateAppliedUnconfirmed, grants[0].State)
+	}
+}
+
+func TestUpsertTTSRoleGrantAcceptsIntentOnlyState(t *testing.T) {
+	db := newTestDatabase(t)
+
+	grant := &models.TTSRoleGrant{
+		GuildID: "guild-1",
+		UserID:  "user-1",
+		RoleID:  "role-1",
+		State:   models.TTSRoleGrantStateIntentOnly,
+	}
+
+	if err := db.UpsertTTSRoleGrant(grant); err != nil {
+		t.Fatalf("UpsertTTSRoleGrant returned error: %v", err)
+	}
+
+	grants, err := db.ListTTSRoleGrants("guild-1")
+	if err != nil {
+		t.Fatalf("ListTTSRoleGrants returned error: %v", err)
+	}
+	if len(grants) != 1 {
+		t.Fatalf("expected 1 grant, got %d", len(grants))
+	}
+	if grants[0].State != models.TTSRoleGrantStateIntentOnly {
+		t.Fatalf("expected database state to be %q, got %q", models.TTSRoleGrantStateIntentOnly, grants[0].State)
+	}
+}
+
+func TestUpsertTTSRoleGrantRecoveryAcceptsPendingState(t *testing.T) {
+	db := newTestDatabase(t)
+	recovery := &models.TTSRoleGrantRecovery{GuildID: "guild-1", UserID: "user-1", RoleID: "role-1", State: models.TTSRoleGrantStatePending}
+	if err := db.UpsertTTSRoleGrantRecovery(recovery); err != nil {
+		t.Fatalf("UpsertTTSRoleGrantRecovery returned error: %v", err)
+	}
+	recoveries, err := db.ListTTSRoleGrantRecoveries("guild-1")
+	if err != nil {
+		t.Fatalf("ListTTSRoleGrantRecoveries returned error: %v", err)
+	}
+	if len(recoveries) != 1 || recoveries[0].State != models.TTSRoleGrantStatePending {
+		t.Fatalf("expected one pending recovery row, got %+v", recoveries)
+	}
+}
+
+func TestUpsertTTSRoleGrantRecoveryAcceptsAppliedUnconfirmedState(t *testing.T) {
+	db := newTestDatabase(t)
+	recovery := &models.TTSRoleGrantRecovery{GuildID: "guild-1", UserID: "user-1", RoleID: "role-1", State: models.TTSRoleGrantStateAppliedUnconfirmed}
+	if err := db.UpsertTTSRoleGrantRecovery(recovery); err != nil {
+		t.Fatalf("UpsertTTSRoleGrantRecovery returned error: %v", err)
+	}
+	recoveries, err := db.ListTTSRoleGrantRecoveries("guild-1")
+	if err != nil {
+		t.Fatalf("ListTTSRoleGrantRecoveries returned error: %v", err)
+	}
+	if len(recoveries) != 1 || recoveries[0].State != models.TTSRoleGrantStateAppliedUnconfirmed {
+		t.Fatalf("expected one applied_unconfirmed recovery row, got %+v", recoveries)
+	}
+}
+
+func TestUpsertTTSRoleGrantRecoveryUpdatesUpdatedAtOnConflict(t *testing.T) {
+	db := newTestDatabase(t)
+	recovery := &models.TTSRoleGrantRecovery{GuildID: "guild-1", UserID: "user-1", RoleID: "role-1", State: models.TTSRoleGrantStatePending}
+	if err := db.UpsertTTSRoleGrantRecovery(recovery); err != nil {
+		t.Fatalf("UpsertTTSRoleGrantRecovery returned error: %v", err)
+	}
+	recoveries, err := db.ListTTSRoleGrantRecoveries("guild-1")
+	if err != nil {
+		t.Fatalf("ListTTSRoleGrantRecoveries returned error: %v", err)
+	}
+	if len(recoveries) != 1 {
+		t.Fatalf("expected one recovery row after first upsert, got %+v", recoveries)
+	}
+	createdAt := recoveries[0].CreatedAt
+	updatedAt := recoveries[0].UpdatedAt
+
+	time.Sleep(10 * time.Millisecond)
+	if err := db.UpsertTTSRoleGrantRecovery(recovery); err != nil {
+		t.Fatalf("second UpsertTTSRoleGrantRecovery returned error: %v", err)
+	}
+	recoveries, err = db.ListTTSRoleGrantRecoveries("guild-1")
+	if err != nil {
+		t.Fatalf("ListTTSRoleGrantRecoveries after second upsert returned error: %v", err)
+	}
+	if len(recoveries) != 1 {
+		t.Fatalf("expected one recovery row after second upsert, got %+v", recoveries)
+	}
+	if !recoveries[0].CreatedAt.Equal(createdAt) {
+		t.Fatalf("expected recovery created_at to remain %s, got %s", createdAt, recoveries[0].CreatedAt)
+	}
+	if !recoveries[0].UpdatedAt.After(updatedAt) {
+		t.Fatalf("expected recovery updated_at to advance after conflict update, before=%s after=%s", updatedAt, recoveries[0].UpdatedAt)
+	}
+}
+
+func TestUpsertTTSRoleGrantReceiptAcceptsPendingState(t *testing.T) {
+	db := newTestDatabase(t)
+	receipt := &models.TTSRoleGrantReceipt{GuildID: "guild-1", UserID: "user-1", RoleID: "role-1", State: models.TTSRoleGrantStatePending}
+	if err := db.UpsertTTSRoleGrantReceipt(receipt); err != nil {
+		t.Fatalf("UpsertTTSRoleGrantReceipt returned error: %v", err)
+	}
+	receipts, err := db.ListTTSRoleGrantReceipts("guild-1")
+	if err != nil {
+		t.Fatalf("ListTTSRoleGrantReceipts returned error: %v", err)
+	}
+	if len(receipts) != 1 || receipts[0].State != models.TTSRoleGrantStatePending {
+		t.Fatalf("expected one pending receipt row, got %+v", receipts)
+	}
+}
+
+func TestUpsertTTSRoleGrantReceiptAcceptsAppliedUnconfirmedState(t *testing.T) {
+	db := newTestDatabase(t)
+	receipt := &models.TTSRoleGrantReceipt{GuildID: "guild-1", UserID: "user-1", RoleID: "role-1", State: models.TTSRoleGrantStateAppliedUnconfirmed}
+	if err := db.UpsertTTSRoleGrantReceipt(receipt); err != nil {
+		t.Fatalf("UpsertTTSRoleGrantReceipt returned error: %v", err)
+	}
+	receipts, err := db.ListTTSRoleGrantReceipts("guild-1")
+	if err != nil {
+		t.Fatalf("ListTTSRoleGrantReceipts returned error: %v", err)
+	}
+	if len(receipts) != 1 || receipts[0].State != models.TTSRoleGrantStateAppliedUnconfirmed {
+		t.Fatalf("expected one applied_unconfirmed receipt row, got %+v", receipts)
+	}
+}
+
+func TestUpsertTTSRoleGrantReceiptUpdatesUpdatedAtOnConflict(t *testing.T) {
+	db := newTestDatabase(t)
+	receipt := &models.TTSRoleGrantReceipt{GuildID: "guild-1", UserID: "user-1", RoleID: "role-1", State: models.TTSRoleGrantStatePending}
+	if err := db.UpsertTTSRoleGrantReceipt(receipt); err != nil {
+		t.Fatalf("UpsertTTSRoleGrantReceipt returned error: %v", err)
+	}
+	receipts, err := db.ListTTSRoleGrantReceipts("guild-1")
+	if err != nil {
+		t.Fatalf("ListTTSRoleGrantReceipts returned error: %v", err)
+	}
+	if len(receipts) != 1 {
+		t.Fatalf("expected one receipt row after first upsert, got %+v", receipts)
+	}
+	createdAt := receipts[0].CreatedAt
+	updatedAt := receipts[0].UpdatedAt
+
+	time.Sleep(10 * time.Millisecond)
+	if err := db.UpsertTTSRoleGrantReceipt(receipt); err != nil {
+		t.Fatalf("second UpsertTTSRoleGrantReceipt returned error: %v", err)
+	}
+	receipts, err = db.ListTTSRoleGrantReceipts("guild-1")
+	if err != nil {
+		t.Fatalf("ListTTSRoleGrantReceipts after second upsert returned error: %v", err)
+	}
+	if len(receipts) != 1 {
+		t.Fatalf("expected one receipt row after second upsert, got %+v", receipts)
+	}
+	if !receipts[0].CreatedAt.Equal(createdAt) {
+		t.Fatalf("expected receipt created_at to remain %s, got %s", createdAt, receipts[0].CreatedAt)
+	}
+	if !receipts[0].UpdatedAt.After(updatedAt) {
+		t.Fatalf("expected receipt updated_at to advance after conflict update, before=%s after=%s", updatedAt, receipts[0].UpdatedAt)
 	}
 }
 

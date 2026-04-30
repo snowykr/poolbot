@@ -76,6 +76,9 @@ func TestLoadAppliesDefaultsForOptionalValues(t *testing.T) {
 	t.Setenv("TTS_PLAYBACK_IDLE_TIMEOUT", "")
 	t.Setenv("TTS_QUEUE_CAPACITY_PER_GUILD", "")
 	t.Setenv("TTS_DEFAULT_VOICE_KEY", "")
+	t.Setenv("TTS_FORCE_VOICE_RECONNECT", "")
+	t.Setenv("TTS_E2E_ALLOWED_BOT_AUTHOR_ID", "")
+	t.Setenv("DISABLE_TTS_ACCESS_STARTUP_RECONCILE", "")
 
 	cfg, err := Load()
 	if err != nil {
@@ -102,8 +105,45 @@ func TestLoadAppliesDefaultsForOptionalValues(t *testing.T) {
 	if cfg.TTSQueueCapacityPerGuild != 32 || cfg.TTSDefaultVoiceKey != tts.VoiceKeyEdgeFemale {
 		t.Fatalf("unexpected TTS playback defaults: %+v", cfg)
 	}
+	if cfg.TTSForceVoiceReconnect {
+		t.Fatalf("expected diagnostic force reconnect to default off: %+v", cfg)
+	}
+	if cfg.DisableTTSAccessStartupReconcile {
+		t.Fatalf("expected TTS access reconcile suppression to default off: %+v", cfg)
+	}
 	if got := cfg.DatabaseDSN(); got != "host=localhost port=5432 user=poolbot password=secret dbname=poolbot sslmode=disable" {
 		t.Fatalf("unexpected DSN %q", got)
+	}
+}
+
+func TestLoadReadsDisableTTSAccessStartupReconcileEnv(t *testing.T) {
+	tests := []struct {
+		name  string
+		value string
+		want  bool
+	}{
+		{name: "empty defaults false", value: "", want: false},
+		{name: "false stays false", value: "false", want: false},
+		{name: "true enables suppression", value: "true", want: true},
+		{name: "trimmed true enables suppression", value: " true\n", want: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			withWorkingDir(t, t.TempDir())
+			t.Setenv("DISCORD_TOKEN", "token")
+			t.Setenv("DATABASE_PASSWORD", "secret")
+			t.Setenv("TTS_SYNTH_BASE_URL", "http://localhost:8080")
+			t.Setenv("DISABLE_TTS_ACCESS_STARTUP_RECONCILE", tt.value)
+
+			cfg, err := Load()
+			if err != nil {
+				t.Fatalf("Load returned error: %v", err)
+			}
+			if cfg.DisableTTSAccessStartupReconcile != tt.want {
+				t.Fatalf("expected DisableTTSAccessStartupReconcile=%t, got %+v", tt.want, cfg)
+			}
+		})
 	}
 }
 
@@ -155,7 +195,7 @@ func TestLoadKeepsCanonicalVoiceDefault(t *testing.T) {
 	}
 }
 
-func TestLoadKeepsNewCanonicalGTTSVoiceDefault(t *testing.T) {
+func TestLoadKeepsCanonicalGTTSVoiceDefault(t *testing.T) {
 	withWorkingDir(t, t.TempDir())
 	t.Setenv("DISCORD_TOKEN", "token")
 	t.Setenv("DATABASE_PASSWORD", "secret")
@@ -226,6 +266,32 @@ func TestLoadRejectsInvalidDurationAndIntegerValues(t *testing.T) {
 			t.Fatalf("unexpected error: %v", err)
 		}
 	})
+
+	t.Run("boolean", func(t *testing.T) {
+		t.Setenv("TTS_QUEUE_CAPACITY_PER_GUILD", "")
+		t.Setenv("TTS_FORCE_VOICE_RECONNECT", "not-a-bool")
+
+		_, err := Load()
+		if err == nil {
+			t.Fatal("expected invalid boolean error")
+		}
+		if err.Error() != "TTS_FORCE_VOICE_RECONNECT environment variable must be a valid boolean: strconv.ParseBool: parsing \"not-a-bool\": invalid syntax" {
+			t.Fatalf("unexpected error: %v", err)
+		}
+	})
+
+	t.Run("TTS access reconcile disable boolean", func(t *testing.T) {
+		t.Setenv("TTS_FORCE_VOICE_RECONNECT", "")
+		t.Setenv("DISABLE_TTS_ACCESS_STARTUP_RECONCILE", "not-a-bool")
+
+		_, err := Load()
+		if err == nil {
+			t.Fatal("expected invalid TTS access reconcile disable boolean error")
+		}
+		if err.Error() != "DISABLE_TTS_ACCESS_STARTUP_RECONCILE environment variable must be a valid boolean: strconv.ParseBool: parsing \"not-a-bool\": invalid syntax" {
+			t.Fatalf("unexpected error: %v", err)
+		}
+	})
 }
 
 func TestLoadTrimsWhitespaceAroundDurationAndIntegerValues(t *testing.T) {
@@ -233,8 +299,11 @@ func TestLoadTrimsWhitespaceAroundDurationAndIntegerValues(t *testing.T) {
 	t.Setenv("DISCORD_TOKEN", "token")
 	t.Setenv("DATABASE_PASSWORD", "secret")
 	t.Setenv("TTS_SYNTH_BASE_URL", "http://localhost:8080")
+	t.Setenv("TTS_E2E_ALLOWED_BOT_AUTHOR_ID", " listener-bot ")
 	t.Setenv("TTS_READY_TIMEOUT", " 75s ")
 	t.Setenv("TTS_QUEUE_CAPACITY_PER_GUILD", " 64\n")
+	t.Setenv("TTS_FORCE_VOICE_RECONNECT", " true\n")
+	t.Setenv("DISABLE_TTS_ACCESS_STARTUP_RECONCILE", " true\n")
 
 	cfg, err := Load()
 	if err != nil {
@@ -245,5 +314,14 @@ func TestLoadTrimsWhitespaceAroundDurationAndIntegerValues(t *testing.T) {
 	}
 	if cfg.TTSQueueCapacityPerGuild != 64 {
 		t.Fatalf("expected trimmed integer to parse as 64, got %d", cfg.TTSQueueCapacityPerGuild)
+	}
+	if !cfg.TTSForceVoiceReconnect {
+		t.Fatal("expected trimmed boolean to parse as true")
+	}
+	if !cfg.DisableTTSAccessStartupReconcile {
+		t.Fatal("expected trimmed TTS access reconcile suppression boolean to parse as true")
+	}
+	if cfg.TTSE2EAllowedBotAuthorID != "listener-bot" {
+		t.Fatalf("expected trimmed E2E allowed bot author ID, got %q", cfg.TTSE2EAllowedBotAuthorID)
 	}
 }

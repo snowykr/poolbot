@@ -323,6 +323,38 @@ func TestSendOpusFrameCancellationReturnsCanceledWhenOpusSendIsBlocked(t *testin
 	}
 }
 
+func TestPendingOpusFramesReportsBufferedPackets(t *testing.T) {
+	opusSend := make(chan []byte, 2)
+	dead := make(chan struct{})
+	voice := &discordgo.VoiceConnection{GuildID: "guild-1", OpusSend: opusSend}
+	setVoiceDeadChannel(t, voice, dead)
+	conn := &transportConnection{voice: voice, guildID: "guild-1", channelID: "voice-1", dead: dead}
+
+	opusSend <- []byte{0x01}
+	if got := conn.PendingOpusFrames(); got != 1 {
+		t.Fatalf("PendingOpusFrames() = %d, want 1", got)
+	}
+	opusSend <- []byte{0x02}
+	if got := conn.PendingOpusFrames(); got != 2 {
+		t.Fatalf("PendingOpusFrames() = %d, want 2", got)
+	}
+	<-opusSend
+	if got := conn.PendingOpusFrames(); got != 1 {
+		t.Fatalf("PendingOpusFrames() after drain = %d, want 1", got)
+	}
+}
+
+func TestTransportConnectionRequiresPlaybackSpeakingBeforeFirstSend(t *testing.T) {
+	conn := &transportConnection{}
+
+	if !conn.ForcePreSignalTTSPlaybackSpeaking() {
+		t.Fatal("expected discordgo transport to force playback-layer speaking before first Opus send")
+	}
+	if conn.DelaySpeakingUntilFirstOpusSend() {
+		t.Fatal("expected discordgo transport to require playback-layer speaking before first Opus send")
+	}
+}
+
 func TestSpeakingReturnsTransportNotReadyWhenDeadChannelClosed(t *testing.T) {
 	dead := make(chan struct{})
 	close(dead)
