@@ -305,6 +305,9 @@ func (b *Bot) runTTSPlaybackJob(ctx context.Context, control *ttsSessionPlayback
 			if cancel != nil {
 				cancel()
 			}
+			if sentPackets == 0 && delayedSpeakingMayBeActiveAfterFirstSendFailure(conn, handlesOwnSpeaking) {
+				speakingEnabled = true
+			}
 			if logTTSPlaybackCancellationIfNeeded(ctx, job, err) {
 				return err
 			}
@@ -730,6 +733,9 @@ func (b *Bot) sendStreamingTTSOpusPackets(ctx context.Context, control *ttsSessi
 		if err := conn.SendOpusFrame(sendCtx, packet); err != nil {
 			if cancel != nil {
 				cancel()
+			}
+			if sentPackets+sentNow == 0 && delayedSpeakingMayBeActiveAfterFirstSendFailure(conn, handlesOwnSpeaking) {
+				*speakingEnabled = true
 			}
 			return sentNow, fmt.Errorf("send opus packet %d: %w", sentPackets+sentNow, err)
 		}
@@ -1266,6 +1272,14 @@ func shouldPreSignalTTSPlaybackSpeaking(conn voiceConnection, job *ttsIngressJob
 		return true
 	}
 	return !delayedConn.DelaySpeakingUntilFirstOpusSend()
+}
+
+func delayedSpeakingMayBeActiveAfterFirstSendFailure(conn voiceConnection, handlesOwnSpeaking bool) bool {
+	if handlesOwnSpeaking || conn == nil {
+		return false
+	}
+	delayedConn, ok := conn.(delayedSpeakingVoiceConnection)
+	return ok && delayedConn.DelaySpeakingUntilFirstOpusSend()
 }
 
 type ttsStreamReadResult struct {

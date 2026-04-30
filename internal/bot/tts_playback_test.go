@@ -1447,6 +1447,32 @@ func TestRunTTSPlaybackJobSkipsPreSpeakForPacketTriggeredTransport(t *testing.T)
 	}
 }
 
+func TestRunTTSPlaybackJobStopsDelayedSpeakingAfterFirstSendFailure(t *testing.T) {
+	b, _, _, conn, currentConfig := newPlaybackTestBot(t)
+	b.currentTTSTargetVoiceChannelIDFn = func(guildID string) string { return "voice-1" }
+	b.encodeTTSAudioFn = func(ctx context.Context, wav []byte) ([]byte, error) {
+		return buildTestOggPage(1, 0, 0, []byte{3}, []byte{0x01, 0x02, 0x03}), nil
+	}
+	conn.delaySpeakingFn = func() bool { return true }
+	sendErr := stdErrors.New("delayed first send failed")
+	conn.sendFrameFn = func(ctx context.Context, frame []byte) error {
+		if err := conn.Speaking(true); err != nil {
+			return err
+		}
+		return sendErr
+	}
+
+	job := &ttsIngressJob{GuildID: "guild-1", MessageID: "job-delayed-speaking-send-failure", AuthorID: "author-1", TargetVoiceChannelID: "voice-1", VoiceKey: "kr-default", ConfigGeneration: currentConfig.ConfigGeneration, NormalizedText: "안녕하세요"}
+	if err := b.runTTSPlaybackJob(context.Background(), &ttsSessionPlaybackControl{}, job); !stdErrors.Is(err, sendErr) {
+		t.Fatalf("expected first send failure, got %v", err)
+	}
+
+	_, speakingStates, _ := conn.snapshot()
+	if len(speakingStates) != 2 || !speakingStates[0] || speakingStates[1] {
+		t.Fatalf("expected delayed first-send failure to stop speaking, got %v", speakingStates)
+	}
+}
+
 func TestTTSPlaybackSpeakingCycleFinalizerStopsBeforeBoundaryWait(t *testing.T) {
 	events := make([]string, 0, 2)
 	conn := &playbackVoiceConnection{}
@@ -2280,6 +2306,35 @@ func TestTTSPlaybackStreamingSkipsPreSpeakForPacketTriggeredTransport(t *testing
 	}
 	if disconnectCalls != 0 {
 		t.Fatalf("expected connection to stay alive after delayed-speaking stream playback, got %d disconnects", disconnectCalls)
+	}
+}
+
+func TestStreamTTSPlaybackStopsDelayedSpeakingAfterFirstSendFailure(t *testing.T) {
+	b, synth, _, conn, currentConfig := newPlaybackTestBot(t)
+	b.currentTTSTargetVoiceChannelIDFn = func(guildID string) string { return "voice-1" }
+	conn.delaySpeakingFn = func() bool { return true }
+	synth.streamResponseFn = func(ctx context.Context, req tts.SynthesizeRequest) (*tts.SynthesizeStreamResponse, error) {
+		stream := append(buildTestOggPage(1, 0, 0, []byte{8}, []byte("OpusHead")), buildTestOggPage(1, 1, 0, []byte{3}, []byte{0x01, 0x02, 0x03})...)
+		return &tts.SynthesizeStreamResponse{Body: io.NopCloser(bytes.NewReader(stream)), ContentType: "audio/ogg"}, nil
+	}
+	sendErr := stdErrors.New("delayed stream first send failed")
+	conn.sendFrameFn = func(ctx context.Context, frame []byte) error {
+		if err := conn.Speaking(true); err != nil {
+			return err
+		}
+		return sendErr
+	}
+
+	job := &ttsIngressJob{GuildID: "guild-1", MessageID: "job-stream-delayed-speaking-send-failure", AuthorID: "author-1", TargetVoiceChannelID: "voice-1", VoiceKey: tts.VoiceKeyGTTSKo, ConfigGeneration: currentConfig.ConfigGeneration, NormalizedText: "안녕하세요"}
+	synthReq := ttsPlaybackSynthesizeRequest(job)
+	streamed, err := b.streamTTSPlayback(context.Background(), &ttsSessionPlaybackControl{}, conn, synth, job, synthReq, time.Now())
+	if !stdErrors.Is(err, sendErr) {
+		t.Fatalf("expected first send failure, got streamed=%t err=%v", streamed, err)
+	}
+
+	_, speakingStates, _ := conn.snapshot()
+	if len(speakingStates) != 2 || !speakingStates[0] || speakingStates[1] {
+		t.Fatalf("expected delayed streaming first-send failure to stop speaking, got %v", speakingStates)
 	}
 }
 
