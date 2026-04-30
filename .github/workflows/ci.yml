@@ -45,6 +45,9 @@ jobs:
       - name: Verify native dependency setup wiring
         run: make native-deps-verify
 
+      - name: Verify legacy DB migration workflow wiring
+        run: make migrate-legacy-db-verify
+
       - name: Download dependencies
         run: make deps
 

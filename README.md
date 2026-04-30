@@ -376,7 +376,31 @@ rm -f "$BACKUP_DIR/poolbot-backup.sql"
 
 현재 Compose 설정은 PostgreSQL 데이터를 호스트 경로가 아니라 Docker named volume(`postgres_data`)에 저장합니다. 따라서 기존 `./data/postgres` bind mount 데이터는 새 설정에서 자동으로 이어서 사용되지 않습니다.
 
-기존 로컬 데이터를 유지하려면 아래 순서를 권장합니다.
+기존 브랜치의 `poolbot_postgresql` 컨테이너가 아직 실행 중이든, 이미 내려가고 `./data/postgres` 디렉터리만 남아 있든, 아래 one-shot 자동화 경로를 우선 권장합니다.
+
+```bash
+# 기본값: DB restore/검증까지만 수행하고, 현재 스택 기동은 하지 않음
+make migrate-legacy-db
+
+# 복원 검증 뒤 현재 poolbot_tts + poolbot 까지 이어서 기동하려면 명시적으로 opt-in
+START_AFTER_MIGRATE=1 make migrate-legacy-db
+```
+
+이 명령은 다음 안전 규칙을 따릅니다.
+
+- 먼저 실행 중인 legacy `poolbot_postgresql` 에서 논리 백업(`pg_dump -Fc`)을 생성합니다.
+- legacy 컨테이너가 이미 내려갔다면, helper 가 Docker root-assisted copy 로 `./data/postgres` 를 timestamped snapshot 으로 복사한 뒤 그 snapshot 으로 임시 PostgreSQL 컨테이너를 띄워 논리 백업을 생성합니다. Docker rootless/bind-mount 권한 때문에 이 복사가 실패하면 running legacy 컨테이너 경로로 다시 시도하라는 안내와 함께 restore 전에 중단합니다.
+- 실행 중인 legacy 컨테이너가 현재 checkout 의 `.env` 와 다른 `POSTGRES_USER` / `POSTGRES_DB` 를 사용 중이라면 helper 가 그 컨테이너 설정을 우선 사용합니다. 컨테이너가 이미 없고 snapshot 경로를 쓰는 경우에는 필요하면 `SOURCE_DATABASE_USER`, `SOURCE_DATABASE_PASSWORD`, `SOURCE_DATABASE_NAME` 으로 source 쪽 접속값을 명시하세요. DB password 는 host process argv 에 직접 싣지 않고 대상 컨테이너 내부의 임시 protected pgpass 파일로 전달한 뒤 명령 종료 시 삭제합니다.
+- 백업 산출물은 기본적으로 저장소 밖 `$(HOME)/poolbot-backups` 아래에 timestamped 디렉터리로 보존됩니다. **Do not delete the backup** dump or `./data/postgres` bind mount data until you verify the current stack.
+- 현재 named-volume 대상 DB 가 비어 있지 않고 legacy source 와 다르면 기본적으로 중단합니다. 정말 덮어써야 할 때만 `ALLOW_TARGET_OVERWRITE=1 make migrate-legacy-db` 로 명시적으로 허용하세요.
+- helper 가 source 백업을 보존한 뒤 컨테이너를 중단/삭제/재생성할 수 있는 지점에 진입하면 명시적인 lifecycle boundary 로그를 먼저 출력합니다. 데이터 보호의 기준은 named volume 과 백업 dump 이므로, 로그에 표시된 artifact 경로를 함께 보존하세요.
+- restore 뒤에는 현재 런타임이 요구하는 local migration compatibility 검사(`schema_migrations`, `tts_user_voices`, migration 16 constraint shape`)를 같은 DB 에 대해 먼저 점검하고, 이 단계에서 실패하면 앱 스택을 올리기 전에 중단합니다. 이 정책의 소유자는 Go 런타임(`internal/database/database.go`)이며 helper 의 검사는 앱 기동 전 fail-fast mirror 입니다.
+- 기본 완료 조건은 **restore + 데이터 검증 완료** 입니다. Discord/TTS 런타임까지 자동으로 올리는 것은 별도 부작용이 있을 수 있으므로 기본값에서는 하지 않습니다.
+- `make migrate-legacy-db-verify` 와 CI 는 helper 의 Python 회귀/배선 테스트를 실행합니다. 실제 Docker data-directory snapshot → 임시 source container → named-volume restore 경로는 로컬 Docker 환경에서 `make migrate-legacy-db` 로 검증하세요.
+
+다만 `./data/postgres` 가 실제 PostgreSQL data directory 여야 하며(`PG_VERSION` 필요), 임시 snapshot 컨테이너 기동을 위해 Docker 가 사용 가능해야 합니다. 이 조건을 충족하지 못하면 helper 는 restore 전에 중단하고 아래의 수동 절차를 사용하도록 안내합니다.
+
+기존 로컬 데이터를 유지하려면 아래 순서를 수동으로도 수행할 수 있습니다.
 
 ```bash
 # 1) 기존 bind-mount 기반 컨테이너가 살아 있다면 저장소 바깥의 보호된 경로에 논리 백업
@@ -394,8 +418,7 @@ docker compose up -d poolbot_postgresql
 # 4) 새 볼륨에 복원
 docker exec -i poolbot_postgresql psql -U poolbot -d poolbot < "$BACKUP_DIR/poolbot-backup.sql"
 
-# 5) 복원 후 더 이상 백업이 필요 없다면 즉시 삭제
-rm -f "$BACKUP_DIR/poolbot-backup.sql"
+# 5) current stack 검증이 끝난 뒤에만 백업 정리 여부를 결정
 ```
 
 기존 데이터를 버리고 새로 시작할 계획이라면 백업 단계 없이 `docker compose down -v && docker compose up -d` 만 수행해도 됩니다.

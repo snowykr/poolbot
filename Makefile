@@ -1,4 +1,4 @@
-.PHONY: build run clean test race lint docker-build docker-build-source docker-up docker-qa docker-live-qa docker-down migrate deps native-deps native-deps-verify tidy tts-latency-evidence tts-latency-verify tts-discord-e2e help
+.PHONY: build run clean test race lint docker-build docker-build-source docker-up docker-qa docker-live-qa docker-down migrate-legacy-db migrate-legacy-db-verify deps native-deps native-deps-verify tidy tts-latency-evidence tts-latency-verify tts-discord-e2e help
 
 # 변수
 BINARY_NAME=poolbot
@@ -6,6 +6,10 @@ GO_FILES=$(shell find . -name '*.go' -type f)
 GO_PACKAGES=./cmd/... ./internal/...
 DOCKER_COMPOSE=docker compose
 PYTHON ?= python3
+BACKUP_DIR ?= $(HOME)/poolbot-backups
+LEGACY_DATA_DIR ?= $(CURDIR)/data/postgres
+START_AFTER_MIGRATE ?= 0
+ALLOW_TARGET_OVERWRITE ?= 0
 
 # libdave is required by github.com/disgoorg/godave/libdave via pkg-config.
 # Keep these paths exported for separate CI steps (`make deps`, then `make build`/`test`/`lint`).
@@ -125,6 +129,16 @@ docker-down:
 	@echo "Stopping Docker containers..."
 	@$(DOCKER_COMPOSE) down
 
+migrate-legacy-db:
+	@echo "Migrating legacy bind-mount PostgreSQL data into the named-volume target..."
+	@BACKUP_DIR="$(BACKUP_DIR)" LEGACY_DATA_DIR="$(LEGACY_DATA_DIR)" START_AFTER_MIGRATE="$(START_AFTER_MIGRATE)" ALLOW_TARGET_OVERWRITE="$(ALLOW_TARGET_OVERWRITE)" $(PYTHON) scripts/migrate_legacy_db.py
+	@echo "Legacy DB migration workflow complete"
+
+migrate-legacy-db-verify:
+	@echo "Running legacy DB migration workflow regression checks..."
+	@$(PYTHON) -m unittest scripts.test_migrate_legacy_db
+	@echo "Legacy DB migration workflow regression checks passed"
+
 # Docker 로그
 docker-logs:
 	@$(DOCKER_COMPOSE) logs -f
@@ -168,6 +182,8 @@ help:
 	@echo "  make docker-build - Build Docker image"
 	@echo "  make docker-build-source - Build PoolBot image with source-built libdave"
 	@echo "  make docker-up    - Start Docker containers"
+	@echo "  make migrate-legacy-db - Safely migrate legacy ./data/postgres into the current named-volume DB"
+	@echo "  make migrate-legacy-db-verify - Run regression checks for the legacy DB migration workflow"
 	@echo "  make docker-qa    - Run CI-equivalent Docker runtime QA"
 	@echo "  make docker-live-qa - Run manual live synth smoke check"
 	@echo "  make docker-down  - Stop Docker containers"
