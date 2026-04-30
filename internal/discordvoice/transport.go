@@ -318,8 +318,12 @@ func (c *transportConnection) PendingOpusFrames() int {
 	return len(c.voice.OpusSend)
 }
 
-func (c *transportConnection) DelaySpeakingUntilFirstOpusSend() bool {
+func (c *transportConnection) ForcePreSignalTTSPlaybackSpeaking() bool {
 	return true
+}
+
+func (c *transportConnection) DelaySpeakingUntilFirstOpusSend() bool {
+	return false
 }
 
 func sendOpusFrame(ctx context.Context, conn *discordgo.VoiceConnection, dead <-chan struct{}, frame []byte) (err error) {

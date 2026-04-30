@@ -2475,13 +2475,14 @@ func TestTTSPlaybackManagerClearsSessionWhenTransportDrainTimesOut(t *testing.T)
 	}
 }
 
-func TestTTSPlaybackBufferedUsesRealTransportConnectionWithoutPreSpeak(t *testing.T) {
+func TestTTSPlaybackBufferedUsesRealTransportConnectionWithPreSpeak(t *testing.T) {
 	b, _, _, _, currentConfig := newPlaybackTestBot(t)
 	b.encodeTTSAudioFn = func(ctx context.Context, wav []byte) ([]byte, error) {
 		return buildTestOggPage(1, 0, 0, []byte{3}, []byte{0x01, 0x02, 0x03}), nil
 	}
 	opusSend := make(chan []byte, 4)
 	forwarded := make(chan []byte, 1)
+	speakingEvents := make(chan bool, 2)
 	go func() {
 		for packet := range opusSend {
 			select {
@@ -2496,7 +2497,7 @@ func TestTTSPlaybackBufferedUsesRealTransportConnectionWithoutPreSpeak(t *testin
 		return voice, nil
 	}}
 	b.newTTSVoiceAdapterFn = func(session *discordgo.Session) voiceAdapter {
-		return &transportBackedVoiceAdapter{session: joinSession, wrapPreSpeakSensitive: true}
+		return &transportBackedVoiceAdapter{session: joinSession, wrapPreSpeakSensitive: true, speakingEvents: speakingEvents}
 	}
 
 	manager := b.getTTSSessionManager()
@@ -2507,14 +2508,16 @@ func TestTTSPlaybackBufferedUsesRealTransportConnectionWithoutPreSpeak(t *testin
 	}
 	awaitPlaybackState(t, manager, "guild-1", ttsSessionStateConnected)
 
+	expectSpeakingEvent(t, speakingEvents, true)
 	select {
 	case <-forwarded:
 	case <-time.After(time.Second):
 		t.Fatal("expected buffered playback to enqueue a real transport opus frame")
 	}
+	expectSpeakingEvent(t, speakingEvents, false)
 }
 
-func TestTTSPlaybackStreamingUsesRealTransportConnectionWithoutPreSpeak(t *testing.T) {
+func TestTTSPlaybackStreamingUsesRealTransportConnectionWithPreSpeak(t *testing.T) {
 	b, synth, _, _, currentConfig := newPlaybackTestBot(t)
 	synth.streamResponseFn = func(ctx context.Context, req tts.SynthesizeRequest) (*tts.SynthesizeStreamResponse, error) {
 		stream := append(buildTestOggPage(1, 0, 0, []byte{8}, []byte("OpusHead")), buildTestOggPage(1, 1, 0, []byte{3}, []byte{0x01, 0x02, 0x03})...)
@@ -2522,6 +2525,7 @@ func TestTTSPlaybackStreamingUsesRealTransportConnectionWithoutPreSpeak(t *testi
 	}
 	opusSend := make(chan []byte, 4)
 	forwarded := make(chan []byte, 1)
+	speakingEvents := make(chan bool, 2)
 	go func() {
 		for packet := range opusSend {
 			select {
@@ -2536,7 +2540,7 @@ func TestTTSPlaybackStreamingUsesRealTransportConnectionWithoutPreSpeak(t *testi
 		return voice, nil
 	}}
 	b.newTTSVoiceAdapterFn = func(session *discordgo.Session) voiceAdapter {
-		return &transportBackedVoiceAdapter{session: joinSession, wrapPreSpeakSensitive: true}
+		return &transportBackedVoiceAdapter{session: joinSession, wrapPreSpeakSensitive: true, speakingEvents: speakingEvents}
 	}
 
 	manager := b.getTTSSessionManager()
@@ -2547,11 +2551,13 @@ func TestTTSPlaybackStreamingUsesRealTransportConnectionWithoutPreSpeak(t *testi
 	}
 	awaitPlaybackState(t, manager, "guild-1", ttsSessionStateConnected)
 
+	expectSpeakingEvent(t, speakingEvents, true)
 	select {
 	case <-forwarded:
 	case <-time.After(time.Second):
 		t.Fatal("expected streaming playback to enqueue a real transport opus frame")
 	}
+	expectSpeakingEvent(t, speakingEvents, false)
 }
 
 func TestPlaybackRoutesSupportedVoicesWithoutGoSideFallbackLoop(t *testing.T) {
@@ -3654,6 +3660,7 @@ func (s *transportJoinSession) ChannelVoiceJoin(ctx context.Context, guildID, ch
 type transportBackedVoiceAdapter struct {
 	session               discordvoice.Session
 	wrapPreSpeakSensitive bool
+	speakingEvents        chan<- bool
 }
 
 func (a *transportBackedVoiceAdapter) Join(ctx context.Context, guildID, channelID string, mute, deaf bool) (voiceConnection, error) {
@@ -3662,13 +3669,14 @@ func (a *transportBackedVoiceAdapter) Join(ctx context.Context, guildID, channel
 		return nil, err
 	}
 	if a.wrapPreSpeakSensitive {
-		return &preSpeakSensitiveVoiceConnection{inner: conn}, nil
+		return &preSpeakSensitiveVoiceConnection{inner: conn, speakingEvents: a.speakingEvents}, nil
 	}
 	return conn, nil
 }
 
 type preSpeakSensitiveVoiceConnection struct {
-	inner voiceConnection
+	inner          voiceConnection
+	speakingEvents chan<- bool
 }
 
 func (c *preSpeakSensitiveVoiceConnection) GuildID() string {
@@ -3689,10 +3697,13 @@ func (c *preSpeakSensitiveVoiceConnection) Speaking(state bool) error {
 	if c == nil || c.inner == nil {
 		return nil
 	}
-	if !state {
-		return nil
+	if c.speakingEvents != nil {
+		select {
+		case c.speakingEvents <- state:
+		default:
+		}
 	}
-	return fmt.Errorf("unexpected pre-send speaking call on transport-backed connection")
+	return nil
 }
 
 func (c *preSpeakSensitiveVoiceConnection) SendOpusFrame(ctx context.Context, frame []byte) error {
@@ -3712,6 +3723,13 @@ func (c *preSpeakSensitiveVoiceConnection) Disconnect() error {
 func (c *preSpeakSensitiveVoiceConnection) DelaySpeakingUntilFirstOpusSend() bool {
 	if delayedConn, ok := c.inner.(interface{ DelaySpeakingUntilFirstOpusSend() bool }); ok {
 		return delayedConn.DelaySpeakingUntilFirstOpusSend()
+	}
+	return false
+}
+
+func (c *preSpeakSensitiveVoiceConnection) ForcePreSignalTTSPlaybackSpeaking() bool {
+	if preSignalConn, ok := c.inner.(interface{ ForcePreSignalTTSPlaybackSpeaking() bool }); ok {
+		return preSignalConn.ForcePreSignalTTSPlaybackSpeaking()
 	}
 	return false
 }
@@ -3747,6 +3765,18 @@ func setPlaybackProofVoiceDeadChannel(t *testing.T, voice *discordgo.VoiceConnec
 		t.Fatal("voice connection Dead field is not settable in playback proof")
 	}
 	field.Set(reflect.ValueOf(dead))
+}
+
+func expectSpeakingEvent(t *testing.T, events <-chan bool, want bool) {
+	t.Helper()
+	select {
+	case got := <-events:
+		if got != want {
+			t.Fatalf("expected speaking event %t, got %t", want, got)
+		}
+	case <-time.After(time.Second):
+		t.Fatalf("timed out waiting for speaking event %t", want)
+	}
 }
 
 type streamChunk struct {

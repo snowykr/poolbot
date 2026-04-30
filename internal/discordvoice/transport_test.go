@@ -344,6 +344,17 @@ func TestPendingOpusFramesReportsBufferedPackets(t *testing.T) {
 	}
 }
 
+func TestTransportConnectionRequiresPlaybackSpeakingBeforeFirstSend(t *testing.T) {
+	conn := &transportConnection{}
+
+	if !conn.ForcePreSignalTTSPlaybackSpeaking() {
+		t.Fatal("expected discordgo transport to force playback-layer speaking before first Opus send")
+	}
+	if conn.DelaySpeakingUntilFirstOpusSend() {
+		t.Fatal("expected discordgo transport to require playback-layer speaking before first Opus send")
+	}
+}
+
 func TestSpeakingReturnsTransportNotReadyWhenDeadChannelClosed(t *testing.T) {
 	dead := make(chan struct{})
 	close(dead)
