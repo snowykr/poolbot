@@ -44,6 +44,7 @@ class NativeDependencySetupTest(unittest.TestCase):
     def test_readme_documents_fast_and_source_build_paths(self) -> None:
         readme = self.read("README.md")
         self.assertIn("checksum-pinned prebuilt libdave", readme)
+        self.assertIn("Linux x86_64/ARM64", readme)
         self.assertIn("FORCE_BUILD=1", readme)
         self.assertIn("make docker-build-source", readme)
         self.assertIn("docker compose build --build-arg LIBDAVE_FORCE_BUILD=1 poolbot", readme)
@@ -86,6 +87,7 @@ class NativeDependencySetupTest(unittest.TestCase):
         self.assertRegex(dockerfile, re.compile(r"RUN .*scripts/install_libdave\.sh", re.S))
         self.assertIn("ARG LIBDAVE_FORCE_BUILD=", dockerfile)
         self.assertIn("LIBDAVE_LINUX_X64_BORINGSSL_SHA256", dockerfile)
+        self.assertIn("LIBDAVE_LINUX_ARM64_BORINGSSL_SHA256", dockerfile)
         self.assertIn('if [ -n "${LIBDAVE_FORCE_BUILD}" ]; then FORCE_BUILD=1', dockerfile)
         self.assertNotIn("\n    FORCE_BUILD=1 \\\n", dockerfile)
         self.assertLess(
@@ -101,6 +103,18 @@ class NativeDependencySetupTest(unittest.TestCase):
         self.assertIn("LIBDAVE_COMMIT", installer)
         self.assertIn("pkg-config --exists dave", installer)
         self.assertIn("sha256sum", installer)
+        self.assertIn("libdave-Linux-X64-boringssl.zip", installer)
+        self.assertIn("libdave-Linux-ARM64-boringssl.zip", installer)
+        self.assertIn("Linux:aarch64|Linux:arm64", installer)
+        self.assertIn("LIBDAVE_LINUX_ARM64_BORINGSSL_SHA256", installer)
+
+    def test_make_passes_all_prebuilt_libdave_checksums(self) -> None:
+        makefile = self.read("Makefile")
+        self.assertIn("LIBDAVE_LINUX_X64_BORINGSSL_SHA256 ?=", makefile)
+        self.assertIn("LIBDAVE_LINUX_ARM64_BORINGSSL_SHA256 ?=", makefile)
+        native_deps_target = makefile[makefile.index("native-deps:") : makefile.index("\n\nnative-deps-verify:")]
+        self.assertIn("LIBDAVE_LINUX_X64_BORINGSSL_SHA256=$(LIBDAVE_LINUX_X64_BORINGSSL_SHA256)", native_deps_target)
+        self.assertIn("LIBDAVE_LINUX_ARM64_BORINGSSL_SHA256=$(LIBDAVE_LINUX_ARM64_BORINGSSL_SHA256)", native_deps_target)
 
     def test_installer_uses_composed_cleanup_traps(self) -> None:
         installer = self.read("scripts/install_libdave.sh")

@@ -180,7 +180,7 @@ TTS_SYNTH_BASE_URL=http://localhost:8080
 
 # 의존성 설치 및 빌드
 # make deps는 godave/libdave의 네이티브 dave pkg-config 패키지도 ~/.local에 설치합니다.
-# Linux x86_64 기본 경로는 checksum-pinned prebuilt libdave이며,
+# Linux x86_64/ARM64 기본 경로는 checksum-pinned prebuilt libdave이며,
 # FORCE_BUILD=1을 지정하면 고정 libdave commit source build로 감사할 수 있습니다.
 make deps
 make tidy

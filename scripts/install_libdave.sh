@@ -4,7 +4,7 @@ set -eu
 # Idempotently provision the native libdave package required by
 # github.com/disgoorg/godave/libdave's `#cgo pkg-config: dave` binding.
 #
-# Fast path: install a checksum-pinned prebuilt Linux x86_64 release asset.
+# Fast path: install a checksum-pinned prebuilt Linux x86_64/ARM64 release asset.
 # Fallback: run a checksum-pinned upstream godave installer, which builds a
 # pinned libdave commit into $HOME/.local. Set FORCE_BUILD=1 to bypass the
 # prebuilt asset and audit against the immutable source commit.
@@ -14,6 +14,7 @@ GODAVE_INSTALLER_SHA256="${GODAVE_INSTALLER_SHA256:-5f6e3021612a3e769d5118875e5d
 LIBDAVE_COMMIT="${LIBDAVE_COMMIT:-d6874165b9a7c8d2cc59712c7aceaa8dffb189b4}"
 LIBDAVE_RELEASE_TAG="${LIBDAVE_RELEASE_TAG:-v1.1.0/cpp}"
 LIBDAVE_LINUX_X64_BORINGSSL_SHA256="${LIBDAVE_LINUX_X64_BORINGSSL_SHA256:-33157b8cbadcdd3c6cb4df3be18e8bbe7b86e3c65d57d0f1bc9dadc62a768d6a}"
+LIBDAVE_LINUX_ARM64_BORINGSSL_SHA256="${LIBDAVE_LINUX_ARM64_BORINGSSL_SHA256:-fc119512aefac9cb7652634c16ecb0833a3c4bf91d87b9ec8d6acda03d454349}"
 LOCAL_PREFIX="${LOCAL_PREFIX:-$HOME/.local}"
 LIBDAVE_REPO="https://github.com/discord/libdave"
 
@@ -88,6 +89,7 @@ try_install_prebuilt() {
     arch="$(uname -m)"
     case "$os:$arch" in
         Linux:x86_64) asset="libdave-Linux-X64-boringssl.zip"; checksum="$LIBDAVE_LINUX_X64_BORINGSSL_SHA256" ;;
+        Linux:aarch64|Linux:arm64) asset="libdave-Linux-ARM64-boringssl.zip"; checksum="$LIBDAVE_LINUX_ARM64_BORINGSSL_SHA256" ;;
         *) log "No pinned prebuilt libdave asset configured for $os/$arch; falling back to source build"; return 1 ;;
     esac
     command -v unzip >/dev/null 2>&1 || fatal "Missing dependency: unzip"
