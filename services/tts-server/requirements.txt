@@ -1,0 +1,5 @@
+fastapi==0.120.4
+uvicorn==0.34.0
+edge-tts==7.2.8
+gTTS==2.5.4
+httpx==0.28.1

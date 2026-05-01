@@ -4,6 +4,9 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
+
+	"poolbot/internal/tts"
 )
 
 func withWorkingDir(t *testing.T, dir string) {
@@ -66,6 +69,16 @@ func TestLoadAppliesDefaultsForOptionalValues(t *testing.T) {
 	t.Setenv("DATABASE_SSLMODE", "")
 	t.Setenv("LOG_LEVEL", "")
 	t.Setenv("TZ", "")
+	t.Setenv("TTS_SYNTH_BASE_URL", "http://localhost:8080")
+	t.Setenv("TTS_READY_TIMEOUT", "")
+	t.Setenv("TTS_SYNTH_TIMEOUT", "")
+	t.Setenv("OPUS_ENCODER_TIMEOUT", "")
+	t.Setenv("TTS_PLAYBACK_IDLE_TIMEOUT", "")
+	t.Setenv("TTS_QUEUE_CAPACITY_PER_GUILD", "")
+	t.Setenv("TTS_DEFAULT_VOICE_KEY", "")
+	t.Setenv("TTS_FORCE_VOICE_RECONNECT", "")
+	t.Setenv("TTS_E2E_ALLOWED_BOT_AUTHOR_ID", "")
+	t.Setenv("DISABLE_TTS_ACCESS_STARTUP_RECONCILE", "")
 
 	cfg, err := Load()
 	if err != nil {
@@ -77,11 +90,124 @@ func TestLoadAppliesDefaultsForOptionalValues(t *testing.T) {
 	if cfg.DatabaseName != "poolbot" || cfg.DatabaseSSLMode != "disable" {
 		t.Fatalf("unexpected database name/sslmode defaults: %+v", cfg)
 	}
-	if cfg.LogLevel != "info" || cfg.Timezone != "Asia/Seoul" {
+	if cfg.LogLevel != "info" || cfg.DiscordLogLevel != "info" || cfg.Timezone != "Asia/Seoul" {
 		t.Fatalf("unexpected log/timezone defaults: %+v", cfg)
+	}
+	if cfg.TTSSynthBaseURL != "http://localhost:8080" {
+		t.Fatalf("unexpected synth base URL value: %+v", cfg)
+	}
+	if cfg.TTSReadyTimeout != 60*time.Second || cfg.TTSSynthTimeout != 30*time.Second {
+		t.Fatalf("unexpected synth timeout defaults: %+v", cfg)
+	}
+	if cfg.OpusEncoderTimeout != 10*time.Second || cfg.TTSPlaybackIdleTimeout != time.Hour {
+		t.Fatalf("unexpected playback timeout defaults: %+v", cfg)
+	}
+	if cfg.TTSQueueCapacityPerGuild != 32 || cfg.TTSDefaultVoiceKey != tts.VoiceKeyEdgeFemale {
+		t.Fatalf("unexpected TTS playback defaults: %+v", cfg)
+	}
+	if cfg.TTSForceVoiceReconnect {
+		t.Fatalf("expected diagnostic force reconnect to default off: %+v", cfg)
+	}
+	if cfg.DisableTTSAccessStartupReconcile {
+		t.Fatalf("expected TTS access reconcile suppression to default off: %+v", cfg)
 	}
 	if got := cfg.DatabaseDSN(); got != "host=localhost port=5432 user=poolbot password=secret dbname=poolbot sslmode=disable" {
 		t.Fatalf("unexpected DSN %q", got)
+	}
+}
+
+func TestLoadReadsDisableTTSAccessStartupReconcileEnv(t *testing.T) {
+	tests := []struct {
+		name  string
+		value string
+		want  bool
+	}{
+		{name: "empty defaults false", value: "", want: false},
+		{name: "false stays false", value: "false", want: false},
+		{name: "true enables suppression", value: "true", want: true},
+		{name: "trimmed true enables suppression", value: " true\n", want: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			withWorkingDir(t, t.TempDir())
+			t.Setenv("DISCORD_TOKEN", "token")
+			t.Setenv("DATABASE_PASSWORD", "secret")
+			t.Setenv("TTS_SYNTH_BASE_URL", "http://localhost:8080")
+			t.Setenv("DISABLE_TTS_ACCESS_STARTUP_RECONCILE", tt.value)
+
+			cfg, err := Load()
+			if err != nil {
+				t.Fatalf("Load returned error: %v", err)
+			}
+			if cfg.DisableTTSAccessStartupReconcile != tt.want {
+				t.Fatalf("expected DisableTTSAccessStartupReconcile=%t, got %+v", tt.want, cfg)
+			}
+		})
+	}
+}
+
+func TestLoadMapsLegacyVoiceAliasDefaultToEdgeFemale(t *testing.T) {
+	withWorkingDir(t, t.TempDir())
+	t.Setenv("DISCORD_TOKEN", "token")
+	t.Setenv("DATABASE_PASSWORD", "secret")
+	t.Setenv("TTS_SYNTH_BASE_URL", "http://localhost:8080")
+	t.Setenv("TTS_DEFAULT_VOICE_KEY", tts.LegacyVoiceKeyKRDefault)
+
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("Load returned error: %v", err)
+	}
+	if cfg.TTSDefaultVoiceKey != tts.VoiceKeyEdgeFemale {
+		t.Fatalf("expected legacy alias default %q to map to %q, got %q", tts.LegacyVoiceKeyKRDefault, tts.VoiceKeyEdgeFemale, cfg.TTSDefaultVoiceKey)
+	}
+}
+
+func TestLoadFallsBackInvalidVoiceDefaultToEdgeFemale(t *testing.T) {
+	withWorkingDir(t, t.TempDir())
+	t.Setenv("DISCORD_TOKEN", "token")
+	t.Setenv("DATABASE_PASSWORD", "secret")
+	t.Setenv("TTS_SYNTH_BASE_URL", "http://localhost:8080")
+	t.Setenv("TTS_DEFAULT_VOICE_KEY", "kr-custom")
+
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("Load returned error: %v", err)
+	}
+	if cfg.TTSDefaultVoiceKey != tts.VoiceKeyEdgeFemale {
+		t.Fatalf("expected invalid voice default to fall back to %q, got %q", tts.VoiceKeyEdgeFemale, cfg.TTSDefaultVoiceKey)
+	}
+}
+
+func TestLoadKeepsCanonicalVoiceDefault(t *testing.T) {
+	withWorkingDir(t, t.TempDir())
+	t.Setenv("DISCORD_TOKEN", "token")
+	t.Setenv("DATABASE_PASSWORD", "secret")
+	t.Setenv("TTS_SYNTH_BASE_URL", "http://localhost:8080")
+	t.Setenv("TTS_DEFAULT_VOICE_KEY", tts.VoiceKeyEdgeMale)
+
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("Load returned error: %v", err)
+	}
+	if cfg.TTSDefaultVoiceKey != tts.VoiceKeyEdgeMale {
+		t.Fatalf("expected canonical voice default %q, got %q", tts.VoiceKeyEdgeMale, cfg.TTSDefaultVoiceKey)
+	}
+}
+
+func TestLoadKeepsCanonicalGTTSVoiceDefault(t *testing.T) {
+	withWorkingDir(t, t.TempDir())
+	t.Setenv("DISCORD_TOKEN", "token")
+	t.Setenv("DATABASE_PASSWORD", "secret")
+	t.Setenv("TTS_SYNTH_BASE_URL", "http://localhost:8080")
+	t.Setenv("TTS_DEFAULT_VOICE_KEY", tts.VoiceKeyGTTSKo)
+
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("Load returned error: %v", err)
+	}
+	if cfg.TTSDefaultVoiceKey != tts.VoiceKeyGTTSKo {
+		t.Fatalf("expected canonical voice default %q, got %q", tts.VoiceKeyGTTSKo, cfg.TTSDefaultVoiceKey)
 	}
 }
 
@@ -91,9 +217,10 @@ func TestLoadReadsEnvFileFromWorkingDirectory(t *testing.T) {
 	unsetEnvForLoad(t, "DISCORD_TOKEN")
 	unsetEnvForLoad(t, "DATABASE_PASSWORD")
 	unsetEnvForLoad(t, "LOG_LEVEL")
+	unsetEnvForLoad(t, "TTS_SYNTH_TIMEOUT")
 
 	envPath := filepath.Join(dir, ".env")
-	if err := os.WriteFile(envPath, []byte("DISCORD_TOKEN=from-env\nDATABASE_PASSWORD=from-file\nLOG_LEVEL=debug\n"), 0644); err != nil {
+	if err := os.WriteFile(envPath, []byte("DISCORD_TOKEN=from-env\nDATABASE_PASSWORD=from-file\nLOG_LEVEL=debug\nDISCORD_LOG_LEVEL=warning\nTTS_SYNTH_BASE_URL=http://localhost:8080\nTTS_SYNTH_TIMEOUT=45s\n"), 0644); err != nil {
 		t.Fatalf("failed to write temp env file: %v", err)
 	}
 
@@ -101,7 +228,100 @@ func TestLoadReadsEnvFileFromWorkingDirectory(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Load returned error: %v", err)
 	}
-	if cfg.DiscordToken != "from-env" || cfg.DatabasePassword != "from-file" || cfg.LogLevel != "debug" {
+	if cfg.DiscordToken != "from-env" || cfg.DatabasePassword != "from-file" || cfg.LogLevel != "debug" || cfg.DiscordLogLevel != "warning" {
 		t.Fatalf("unexpected config loaded from env file: %+v", cfg)
+	}
+	if cfg.TTSSynthTimeout != 45*time.Second {
+		t.Fatalf("unexpected synth timeout loaded from env file: %+v", cfg)
+	}
+}
+
+func TestLoadRejectsInvalidDurationAndIntegerValues(t *testing.T) {
+	withWorkingDir(t, t.TempDir())
+	t.Setenv("DISCORD_TOKEN", "token")
+	t.Setenv("DATABASE_PASSWORD", "secret")
+	t.Setenv("TTS_SYNTH_BASE_URL", "http://localhost:8080")
+
+	t.Run("duration", func(t *testing.T) {
+		t.Setenv("TTS_READY_TIMEOUT", "not-a-duration")
+
+		_, err := Load()
+		if err == nil {
+			t.Fatal("expected invalid duration error")
+		}
+		if err.Error() != "TTS_READY_TIMEOUT environment variable must be a valid duration: time: invalid duration \"not-a-duration\"" {
+			t.Fatalf("unexpected error: %v", err)
+		}
+	})
+
+	t.Run("integer", func(t *testing.T) {
+		t.Setenv("TTS_READY_TIMEOUT", "")
+		t.Setenv("TTS_QUEUE_CAPACITY_PER_GUILD", "not-an-int")
+
+		_, err := Load()
+		if err == nil {
+			t.Fatal("expected invalid integer error")
+		}
+		if err.Error() != "TTS_QUEUE_CAPACITY_PER_GUILD environment variable must be a valid integer: strconv.Atoi: parsing \"not-an-int\": invalid syntax" {
+			t.Fatalf("unexpected error: %v", err)
+		}
+	})
+
+	t.Run("boolean", func(t *testing.T) {
+		t.Setenv("TTS_QUEUE_CAPACITY_PER_GUILD", "")
+		t.Setenv("TTS_FORCE_VOICE_RECONNECT", "not-a-bool")
+
+		_, err := Load()
+		if err == nil {
+			t.Fatal("expected invalid boolean error")
+		}
+		if err.Error() != "TTS_FORCE_VOICE_RECONNECT environment variable must be a valid boolean: strconv.ParseBool: parsing \"not-a-bool\": invalid syntax" {
+			t.Fatalf("unexpected error: %v", err)
+		}
+	})
+
+	t.Run("TTS access reconcile disable boolean", func(t *testing.T) {
+		t.Setenv("TTS_FORCE_VOICE_RECONNECT", "")
+		t.Setenv("DISABLE_TTS_ACCESS_STARTUP_RECONCILE", "not-a-bool")
+
+		_, err := Load()
+		if err == nil {
+			t.Fatal("expected invalid TTS access reconcile disable boolean error")
+		}
+		if err.Error() != "DISABLE_TTS_ACCESS_STARTUP_RECONCILE environment variable must be a valid boolean: strconv.ParseBool: parsing \"not-a-bool\": invalid syntax" {
+			t.Fatalf("unexpected error: %v", err)
+		}
+	})
+}
+
+func TestLoadTrimsWhitespaceAroundDurationAndIntegerValues(t *testing.T) {
+	withWorkingDir(t, t.TempDir())
+	t.Setenv("DISCORD_TOKEN", "token")
+	t.Setenv("DATABASE_PASSWORD", "secret")
+	t.Setenv("TTS_SYNTH_BASE_URL", "http://localhost:8080")
+	t.Setenv("TTS_E2E_ALLOWED_BOT_AUTHOR_ID", " listener-bot ")
+	t.Setenv("TTS_READY_TIMEOUT", " 75s ")
+	t.Setenv("TTS_QUEUE_CAPACITY_PER_GUILD", " 64\n")
+	t.Setenv("TTS_FORCE_VOICE_RECONNECT", " true\n")
+	t.Setenv("DISABLE_TTS_ACCESS_STARTUP_RECONCILE", " true\n")
+
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("Load returned error: %v", err)
+	}
+	if cfg.TTSReadyTimeout != 75*time.Second {
+		t.Fatalf("expected trimmed duration to parse as 75s, got %v", cfg.TTSReadyTimeout)
+	}
+	if cfg.TTSQueueCapacityPerGuild != 64 {
+		t.Fatalf("expected trimmed integer to parse as 64, got %d", cfg.TTSQueueCapacityPerGuild)
+	}
+	if !cfg.TTSForceVoiceReconnect {
+		t.Fatal("expected trimmed boolean to parse as true")
+	}
+	if !cfg.DisableTTSAccessStartupReconcile {
+		t.Fatal("expected trimmed TTS access reconcile suppression boolean to parse as true")
+	}
+	if cfg.TTSE2EAllowedBotAuthorID != "listener-bot" {
+		t.Fatalf("expected trimmed E2E allowed bot author ID, got %q", cfg.TTSE2EAllowedBotAuthorID)
 	}
 }

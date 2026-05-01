@@ -36,6 +36,32 @@ func TestFlowMatrixMarkdownTableStructure(t *testing.T) {
 		if err := validateMarkdownTableStructure(string(content)); err != nil {
 			t.Fatalf("validate flow matrix: %v", err)
 		}
+		matrix := string(content)
+		for _, legacy := range []string{"외부봇", "male1", "male2", "female1", "female2"} {
+			if strings.Contains(matrix, legacy) {
+				t.Fatalf("expected flow matrix to omit legacy token %q", legacy)
+			}
+		}
+		for _, expected := range []string{
+			"Edge TTS 여성",
+			"Edge TTS 남성",
+			"gTTS 한국어(보조)",
+			"/풀봇 tts 봇",
+			"/풀봇 tts 목소리",
+			"external-mode explanatory copy",
+			"queue_full",
+			"author_left",
+			"author_moved",
+			"config_generation_mismatch",
+			"selected_bot_not_self",
+			"sidecar_not_ready",
+			"ffmpeg_failure",
+			"idle_disconnect",
+		} {
+			if !strings.Contains(matrix, expected) {
+				t.Fatalf("expected flow matrix to include %q", expected)
+			}
+		}
 	})
 }
 

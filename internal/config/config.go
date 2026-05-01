@@ -5,21 +5,40 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
+	"strings"
+	"time"
 
 	"github.com/joho/godotenv"
+	"poolbot/internal/tts"
 )
 
 // Config holds all application configuration values loaded from environment variables.
 type Config struct {
-	DiscordToken     string
-	DatabaseHost     string
-	DatabasePort     string
-	DatabaseUser     string
-	DatabasePassword string
-	DatabaseName     string
-	DatabaseSSLMode  string
-	LogLevel         string
-	Timezone         string
+	DiscordToken             string
+	DatabaseHost             string
+	DatabasePort             string
+	DatabaseUser             string
+	DatabasePassword         string
+	DatabaseName             string
+	DatabaseSSLMode          string
+	LogLevel                 string
+	DiscordLogLevel          string
+	Timezone                 string
+	TTSSynthBaseURL          string
+	TTSReadyTimeout          time.Duration
+	TTSSynthTimeout          time.Duration
+	OpusEncoderTimeout       time.Duration
+	TTSPlaybackIdleTimeout   time.Duration
+	TTSQueueCapacityPerGuild int
+	TTSDefaultVoiceKey       string
+	TTSForceVoiceReconnect   bool
+	TTSE2EAllowedBotAuthorID string
+	// DisableTTSAccessStartupReconcile disables all automatic TTS access reconciliation
+	// entry points, despite the historical "Startup" name: initial startup loading,
+	// Discord gateway resume reloads, live voice-state reconciles, guild-create
+	// snapshot reconciles, and deferred startup-safe reconcile scheduling.
+	DisableTTSAccessStartupReconcile bool
 }
 
 // DatabaseDSN returns the PostgreSQL connection string.
@@ -104,20 +123,134 @@ func Load() (*Config, error) {
 		logLevel = "info"
 	}
 
+	discordLogLevel := os.Getenv("DISCORD_LOG_LEVEL")
+	if discordLogLevel == "" {
+		discordLogLevel = logLevel
+	}
+
 	timezone := os.Getenv("TZ")
 	if timezone == "" {
 		timezone = "Asia/Seoul"
 	}
 
+	ttsSynthBaseURL := os.Getenv("TTS_SYNTH_BASE_URL")
+	if ttsSynthBaseURL == "" {
+		ttsSynthBaseURL = "http://localhost:8080"
+	}
+
+	ttsReadyTimeout, err := loadDurationEnv("TTS_READY_TIMEOUT", 60*time.Second)
+	if err != nil {
+		return nil, err
+	}
+
+	ttsSynthTimeout, err := loadDurationEnv("TTS_SYNTH_TIMEOUT", 30*time.Second)
+	if err != nil {
+		return nil, err
+	}
+
+	opusEncoderTimeout, err := loadDurationEnv("OPUS_ENCODER_TIMEOUT", 10*time.Second)
+	if err != nil {
+		return nil, err
+	}
+
+	ttsPlaybackIdleTimeout, err := loadDurationEnv("TTS_PLAYBACK_IDLE_TIMEOUT", time.Hour)
+	if err != nil {
+		return nil, err
+	}
+
+	ttsQueueCapacityPerGuild, err := loadIntEnv("TTS_QUEUE_CAPACITY_PER_GUILD", 32)
+	if err != nil {
+		return nil, err
+	}
+	ttsForceVoiceReconnect, err := loadBoolEnv("TTS_FORCE_VOICE_RECONNECT", false)
+	if err != nil {
+		return nil, err
+	}
+	ttsE2EAllowedBotAuthorID := strings.TrimSpace(os.Getenv("TTS_E2E_ALLOWED_BOT_AUTHOR_ID"))
+	disableTTSAccessStartupReconcile, err := loadBoolEnv("DISABLE_TTS_ACCESS_STARTUP_RECONCILE", false)
+	if err != nil {
+		return nil, err
+	}
+
+	ttsDefaultVoiceKey := normalizeConfiguredDefaultVoiceKey(os.Getenv("TTS_DEFAULT_VOICE_KEY"))
+
 	return &Config{
-		DiscordToken:     token,
-		DatabaseHost:     dbHost,
-		DatabasePort:     dbPort,
-		DatabaseUser:     dbUser,
-		DatabasePassword: dbPassword,
-		DatabaseName:     dbName,
-		DatabaseSSLMode:  dbSSLMode,
-		LogLevel:         logLevel,
-		Timezone:         timezone,
+		DiscordToken:                     token,
+		DatabaseHost:                     dbHost,
+		DatabasePort:                     dbPort,
+		DatabaseUser:                     dbUser,
+		DatabasePassword:                 dbPassword,
+		DatabaseName:                     dbName,
+		DatabaseSSLMode:                  dbSSLMode,
+		LogLevel:                         logLevel,
+		DiscordLogLevel:                  discordLogLevel,
+		Timezone:                         timezone,
+		TTSSynthBaseURL:                  ttsSynthBaseURL,
+		TTSReadyTimeout:                  ttsReadyTimeout,
+		TTSSynthTimeout:                  ttsSynthTimeout,
+		OpusEncoderTimeout:               opusEncoderTimeout,
+		TTSPlaybackIdleTimeout:           ttsPlaybackIdleTimeout,
+		TTSQueueCapacityPerGuild:         ttsQueueCapacityPerGuild,
+		TTSDefaultVoiceKey:               ttsDefaultVoiceKey,
+		TTSForceVoiceReconnect:           ttsForceVoiceReconnect,
+		TTSE2EAllowedBotAuthorID:         ttsE2EAllowedBotAuthorID,
+		DisableTTSAccessStartupReconcile: disableTTSAccessStartupReconcile,
 	}, nil
+}
+
+func normalizeConfiguredDefaultVoiceKey(voiceKey string) string {
+	trimmed := strings.TrimSpace(voiceKey)
+	if trimmed == "" {
+		return tts.VoiceKeyEdgeFemale
+	}
+	if trimmed == tts.LegacyVoiceKeyKRDefault {
+		return tts.VoiceKeyEdgeFemale
+	}
+	if tts.IsCanonicalVoiceKey(trimmed) {
+		return trimmed
+	}
+
+	return tts.VoiceKeyEdgeFemale
+}
+
+func loadDurationEnv(key string, defaultValue time.Duration) (time.Duration, error) {
+	value := strings.TrimSpace(os.Getenv(key))
+	if value == "" {
+		return defaultValue, nil
+	}
+
+	parsed, err := time.ParseDuration(value)
+	if err != nil {
+		return 0, fmt.Errorf("%s environment variable must be a valid duration: %w", key, err)
+	}
+
+	return parsed, nil
+}
+
+func loadIntEnv(key string, defaultValue int) (int, error) {
+	value := strings.TrimSpace(os.Getenv(key))
+	if value == "" {
+		return defaultValue, nil
+	}
+
+	parsed, err := strconv.Atoi(value)
+	if err != nil {
+		return 0, fmt.Errorf("%s environment variable must be a valid integer: %w", key, err)
+	}
+
+	return parsed, nil
+}
+
+func loadBoolEnv(key string, defaultValue bool) (bool, error) {
+	value := strings.TrimSpace(os.Getenv(key))
+	if value == "" {
+		return defaultValue, nil
+	}
+
+	parsed, err := strconv.ParseBool(value)
+	if err != nil {
+		return false, fmt.Errorf("%s environment variable must be a valid boolean: %w", key, err)
+	}
+
+	return parsed, nil
 }

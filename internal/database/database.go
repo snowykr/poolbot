@@ -4,6 +4,7 @@ import (
 	"database/sql"
 	"embed"
 	"fmt"
+	"strings"
 
 	// Register the pgx driver for database/sql connections.
 	_ "github.com/jackc/pgx/v5/stdlib"
@@ -54,6 +55,10 @@ func (d *Database) Migrate() error {
 		return err
 	}
 
+	if err := d.ensureCompatibleLocalMigrationHistory(); err != nil {
+		return err
+	}
+
 	migrations := []struct {
 		version int
 		file    string
@@ -71,6 +76,13 @@ func (d *Database) Migrate() error {
 		{11, "migrations/011_add_tts_external_bot_user_chat_role_distinct_check.sql"},
 		{12, "migrations/012_add_tts_role_grant_unconfirmed_state.sql"},
 		{13, "migrations/013_backfill_legacy_pending_tts_role_grants.sql"},
+		{14, "migrations/014_add_tts_channel_config_generation.sql"},
+		{15, "migrations/015_migrate_tts_user_voice_to_voice_key.sql"},
+		{16, "migrations/016_add_tts_role_grant_applied_unconfirmed_state.sql"},
+		{17, "migrations/017_add_tts_role_grant_intent_only_state.sql"},
+		{18, "migrations/018_add_tts_role_grant_recoveries.sql"},
+		{19, "migrations/019_add_tts_role_grant_receipts.sql"},
+		{20, "migrations/020_allow_unconfirmed_tts_fallback_markers.sql"},
 	}
 
 	appliedCount := 0
@@ -110,6 +122,84 @@ func (d *Database) Migrate() error {
 	return nil
 }
 
+const incompatibleLocalMigrationHistoryResetGuidance = "reset/recreate the local database so it can be rebuilt from the current migration chain"
+
+func (d *Database) ensureCompatibleLocalMigrationHistory() error {
+	hasUnexpectedLegacyVersion, err := d.isMigrationApplied(21)
+	if err != nil {
+		return err
+	}
+	if hasUnexpectedLegacyVersion {
+		return fmt.Errorf("detected unsupported local schema_migrations history for the current migration chain; %s", incompatibleLocalMigrationHistoryResetGuidance)
+	}
+
+	hasMigration16, err := d.isMigrationApplied(16)
+	if err != nil {
+		return err
+	}
+	if hasMigration16 {
+		hasCurrentMigration16Schema, err := d.checkConstraintDefinitionContains("tts_role_grants", "tts_role_grants_state_check", "applied_unconfirmed")
+		if err != nil {
+			return err
+		}
+		if !hasCurrentMigration16Schema {
+			return fmt.Errorf("detected unsupported local schema_migrations history for the current migration chain; %s", incompatibleLocalMigrationHistoryResetGuidance)
+		}
+	}
+
+	hasMigration15, err := d.isMigrationApplied(15)
+	if err != nil {
+		return err
+	}
+
+	hasTTSUserVoicesTable, err := d.tableExists("tts_user_voices")
+	if err != nil {
+		return err
+	}
+	if !hasTTSUserVoicesTable {
+		return nil
+	}
+
+	hasVoiceColumn, err := d.columnExists("tts_user_voices", "voice")
+	if err != nil {
+		return err
+	}
+	hasVoiceKeyColumn, err := d.columnExists("tts_user_voices", "voice_key")
+	if err != nil {
+		return err
+	}
+
+	if !hasMigration15 {
+		if !hasVoiceColumn && hasVoiceKeyColumn {
+			return fmt.Errorf("detected incompatible local tts_user_voices schema for the current migration chain; %s", incompatibleLocalMigrationHistoryResetGuidance)
+		}
+		return nil
+	}
+
+	if hasVoiceColumn || !hasVoiceKeyColumn {
+		return fmt.Errorf("detected incompatible local tts_user_voices schema for the current migration chain; %s", incompatibleLocalMigrationHistoryResetGuidance)
+	}
+
+	return nil
+}
+
+func (d *Database) checkConstraintDefinitionContains(tableName, constraintName, want string) (bool, error) {
+	var definition string
+	err := d.db.QueryRow(`
+		SELECT pg_get_constraintdef(oid)
+		FROM pg_constraint
+		WHERE conrelid = to_regclass($1)
+		  AND conname = $2
+	`, fmt.Sprintf("public.%s", tableName), constraintName).Scan(&definition)
+	if err == sql.ErrNoRows {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return strings.Contains(definition, want), nil
+}
+
 func (d *Database) createMigrationsTable() error {
 	query := `
 		CREATE TABLE IF NOT EXISTS schema_migrations (
@@ -139,6 +229,36 @@ func (d *Database) markMigrationApplied(version int) error {
 		return fmt.Errorf("failed to mark migration as applied: %w", err)
 	}
 	return nil
+}
+
+func (d *Database) tableExists(tableName string) (bool, error) {
+	var exists bool
+	err := d.db.QueryRow(`
+		SELECT EXISTS (
+			SELECT 1
+			FROM information_schema.tables
+			WHERE table_schema = 'public' AND table_name = $1
+		)
+	`, tableName).Scan(&exists)
+	if err != nil {
+		return false, fmt.Errorf("failed to check table existence for %s: %w", tableName, err)
+	}
+	return exists, nil
+}
+
+func (d *Database) columnExists(tableName string, columnName string) (bool, error) {
+	var exists bool
+	err := d.db.QueryRow(`
+		SELECT EXISTS (
+			SELECT 1
+			FROM information_schema.columns
+			WHERE table_schema = 'public' AND table_name = $1 AND column_name = $2
+		)
+	`, tableName, columnName).Scan(&exists)
+	if err != nil {
+		return false, fmt.Errorf("failed to check column existence for %s.%s: %w", tableName, columnName, err)
+	}
+	return exists, nil
 }
 
 // DB returns the underlying *sql.DB for advanced operations.

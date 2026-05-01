@@ -9,8 +9,12 @@ const (
 	TTSRoleGrantStatePending = "pending"
 	// TTSRoleGrantStateTracked marks a bot-owned grant that is durably tracked and eligible for cleanup.
 	TTSRoleGrantStateTracked = "tracked"
+	// TTSRoleGrantStateIntentOnly marks a persisted pre-add intent that must remain non-owning until a later confirmed add path upgrades it.
+	TTSRoleGrantStateIntentOnly = "intent_only"
 	// TTSRoleGrantStateUnconfirmed marks an ambiguous grant whose ownership must not be inferred from passive role presence.
 	TTSRoleGrantStateUnconfirmed = "unconfirmed"
+	// TTSRoleGrantStateAppliedUnconfirmed marks a successful unresolved add that remains explicitly non-owning until a later safe recovery path reclaims ownership.
+	TTSRoleGrantStateAppliedUnconfirmed = "applied_unconfirmed"
 )
 
 // TTSChannel stores the persisted guild-scoped TTS access configuration.
@@ -20,6 +24,7 @@ type TTSChannel struct {
 	ChannelID         *string   `db:"channel_id"`
 	ExternalBotUserID *string   `db:"external_tts_bot_user_id"`
 	ChatRoleID        *string   `db:"chat_role_id"`
+	ConfigGeneration  int64     `db:"config_generation"`
 	Enabled           bool      `db:"enabled"`
 	CreatedAt         time.Time `db:"created_at"`
 	UpdatedAt         time.Time `db:"updated_at"`
@@ -31,6 +36,7 @@ type TTSChannelConfig struct {
 	ChannelID         *string
 	ExternalBotUserID *string
 	ChatRoleID        *string
+	ConfigGeneration  int64
 	Enabled           bool
 }
 
@@ -44,12 +50,34 @@ type TTSRoleGrant struct {
 	UpdatedAt time.Time `db:"updated_at"`
 }
 
+// TTSRoleGrantRecovery stores a durable fallback ownership marker when the main
+// TTS role-grant row could not be persisted after a Discord role add attempt.
+type TTSRoleGrantRecovery struct {
+	GuildID   string    `db:"guild_id"`
+	UserID    string    `db:"user_id"`
+	RoleID    string    `db:"role_id"`
+	State     string    `db:"state"`
+	CreatedAt time.Time `db:"created_at"`
+	UpdatedAt time.Time `db:"updated_at"`
+}
+
+// TTSRoleGrantReceipt stores a second durable fallback marker when both the
+// main role-grant row and the recovery row could not be persisted.
+type TTSRoleGrantReceipt struct {
+	GuildID   string    `db:"guild_id"`
+	UserID    string    `db:"user_id"`
+	RoleID    string    `db:"role_id"`
+	State     string    `db:"state"`
+	CreatedAt time.Time `db:"created_at"`
+	UpdatedAt time.Time `db:"updated_at"`
+}
+
 // TTSUserVoice stores the database model for a user's TTS voice selection.
 type TTSUserVoice struct {
 	ID        int64     `db:"id"`
 	UserID    string    `db:"user_id"`
 	GuildID   string    `db:"guild_id"`
-	Voice     string    `db:"voice"` // male1, male2, female1, female2
+	VoiceKey  string    `db:"voice_key"`
 	CreatedAt time.Time `db:"created_at"`
 	UpdatedAt time.Time `db:"updated_at"`
 }

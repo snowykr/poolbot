@@ -22,6 +22,32 @@ jobs:
           go-version-file: go.mod
           cache: true
 
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.x'
+
+      - name: Install native build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential \
+            cmake \
+            curl \
+            git \
+            make \
+            nasm \
+            ninja-build \
+            pkg-config \
+            zip \
+            unzip
+
+      - name: Verify native dependency setup wiring
+        run: make native-deps-verify
+
+      - name: Verify legacy DB migration workflow wiring
+        run: make migrate-legacy-db-verify
+
       - name: Download dependencies
         run: make deps
 
@@ -33,6 +59,24 @@ jobs:
 
       - name: Race
         run: make race
+
+      - name: TTS latency harness evidence and Task 7-10 gate verification
+        run: make tts-latency-verify
+
+      - name: Upload TTS latency harness evidence and Task 7-10 gate artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: tts-latency-harness-evidence-and-task-7-10-gates
+          path: |
+            .sisyphus/evidence/tts-latency-harness-warm.json
+            .sisyphus/evidence/tts-latency-harness-cold.json
+            .sisyphus/evidence/tts-latency-harness-backlog.json
+            .sisyphus/evidence/tts-latency-harness-verification.json
+            .sisyphus/evidence/task-7-join-gate.json
+            .sisyphus/evidence/task-8-opus-gate.json
+            .sisyphus/evidence/task-9-stream-gate.json
+            .sisyphus/evidence/task-10-prefetch-gate.json
 
   lint:
     name: Lint
@@ -48,6 +92,21 @@ jobs:
           go-version-file: go.mod
           cache: true
 
+      - name: Install native build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential \
+            cmake \
+            curl \
+            git \
+            make \
+            nasm \
+            ninja-build \
+            pkg-config \
+            zip \
+            unzip
+
       - name: Download dependencies
         run: make deps
 
@@ -58,3 +117,69 @@ jobs:
 
       - name: Lint
         run: make lint
+
+  docker-runtime-qa:
+    name: Docker Runtime QA
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Prepare compose env file
+        run: cp .env.example .env
+
+      - name: Render compose config
+        run: docker compose config
+
+      - name: Build PoolBot and TTS server images
+        run: docker compose build poolbot poolbot_tts
+
+      - name: Start PostgreSQL and TTS sidecar
+        run: docker compose up -d poolbot_postgresql poolbot_tts
+
+      - name: Wait for TTS sidecar liveness
+        run: |
+          docker compose exec -T poolbot_tts python - <<'PY'
+          import sys
+          import time
+          import urllib.request
+
+          deadline = time.time() + 240
+          url = 'http://localhost:8080/healthz'
+
+          while time.time() < deadline:
+              try:
+                  with urllib.request.urlopen(url, timeout=5) as resp:
+                      if resp.status == 200:
+                          sys.exit(0)
+              except Exception:
+                  pass
+              time.sleep(2)
+
+          sys.exit(1)
+          PY
+
+      - name: Ready endpoint unit checks
+        run: docker compose exec -T poolbot_tts python /app/test_readyz_unit.py
+
+      - name: Sidecar unit tests
+        run: docker compose exec -T poolbot_tts python -m unittest discover -s /app -p 'test_app.py'
+
+      - name: Streaming helper unit tests
+        run: docker compose exec -T poolbot_tts python -m unittest discover -s /app -p 'test_streaming_unit.py'
+
+      - name: Verify libopus is present in runtime image
+        run: docker compose run --rm poolbot ffmpeg -hide_banner -encoders | grep libopus
+
+      - name: Show compose service status
+        if: always()
+        run: docker compose ps
+
+      - name: Show sidecar logs on failure
+        if: failure()
+        run: docker compose logs poolbot_tts
+
+      - name: Tear down compose services
+        if: always()
+        run: docker compose down -v

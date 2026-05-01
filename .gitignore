@@ -41,9 +41,17 @@ logs/
 .DS_Store
 Thumbs.db
 .claude
+.codex
 .mcp.json
 .sisyphus/
 
 # Temporary files
 *.tmp
 *.bak
+backup.sql
+*_backup.sql
+*.dump
+
+# Python cache artifacts
+__pycache__/
+*.py[cod]

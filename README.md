@@ -1,6 +1,6 @@
 # PoolBot - 디스코드 채널 관리 봇
 
-PoolBot은 디스코드 채널에서 오래된 메시지를 자동으로 정리해주는 봇입니다. 비활성시 삭제나 타이머 삭제로 자동 정리를 설정하고, 필요할 때 즉시 삭제로 과거 메시지를 한 번에 정리할 수 있습니다. 또한 TTS(Text-to-Speech) 기능 추가를 준비 중입니다.
+PoolBot은 디스코드 채널에서 오래된 메시지를 자동으로 정리해주는 봇입니다. 비활성시 삭제나 타이머 삭제로 자동 정리를 설정하고, 필요할 때 즉시 삭제로 과거 메시지를 한 번에 정리할 수 있습니다. 또한 TTS(Text-to-Speech) 설정을 지원합니다.
 
 ## 주요 기능
 
@@ -11,10 +11,18 @@ PoolBot은 디스코드 채널에서 오래된 메시지를 자동으로 정리�
 - **채널별 개별 설정**: 채널마다 다른 설정 적용, 자동 삭제 옵션은 채널당 하나만 활성
 - **다양한 시간 단위 지원**: 초, 분, 시간, 일 단위로 설정 가능
 
-### TTS (Text-to-Speech) 기능 ⚠️ 개발 중
+### TTS (Text-to-Speech) 기능
 - **TTS 채널 설정**: 특정 채널에서 TTS 기능 활성화 (서버 관리자 또는 관리자/풀봇/봇/봇 관리자/봇관리자 역할 전용)
-- **개인별 목소리 설정**: 사용자마다 자신의 목소리 선택 가능 (남자1/남자2/여자1/여자2)
-- 향후 TTS 엔진 통합 예정
+- **목소리 설정**: 사용자마다 `edge-female`(여성), `edge-male`(남성), `gtts-ko`(gTTS) 중 하나를 선택 가능
+- **선택된 TTS 봇 설정**: PoolBot 자신 또는 다른 봇 계정을 활성 TTS 봇으로 선택 가능
+- **실제 재생 경로**: PoolBot self 모드에서는 설정된 목소리에 따라 `edge-tts` (Edge 기반) 또는 `poolbot_tts` 사이드카 (gTTS 기반)를 거쳐 `ffmpeg/libopus`를 통해 Discord 음성 채널에 바로 재생
+
+## 임시 의존성 공지
+
+- 이 저장소는 현재 Discord 음성 채널의 DAVE/E2EE 요구사항 때문에 공식 `github.com/bwmarrin/discordgo v0.29.0` 대신, `go.mod`의 `replace` 지시어로 **`github.com/snowykr/discordgo-fork`** 의 고정 커밋 버전을 임시 사용합니다.
+- 코드의 import 경로는 계속 `github.com/bwmarrin/discordgo` 를 유지하고, 모듈 해석만 포크로 우회합니다.
+- 목적은 PoolBot self TTS 음성 연결의 `4017: E2EE/DAVE protocol required` 문제를 임시로 우회하는 것입니다.
+- upstream `discordgo` 가 안정적인 DAVE 지원을 공식 릴리스하면, 이 `replace` 지시어는 제거하는 것이 목표입니다.
 
 ## 설치 및 실행 방법
 
@@ -23,6 +31,8 @@ PoolBot은 디스코드 채널에서 오래된 메시지를 자동으로 정리�
 - Go 1.25.3+
 - Docker & Docker Compose (권장)
 - PostgreSQL 16+ (로컬 실행 시)
+- Go 모듈을 다운로드할 수 있는 네트워크 접근 (임시 `discordgo` 포크 포함)
+- 선택 사항: `DISCORD_LOG_LEVEL` 환경변수로 forked `discordgo` 의 voice/DAVE/UDP 로그 상세도를 제어할 수 있습니다. 기본값은 Compose 기준 `info` 입니다. 상세 sender/UDP/TTS 정상 경로 debug 로그가 필요하면 `DISCORD_LOG_LEVEL=debug`, `LOG_LEVEL=debug`, `TTS_SERVER_LOG_LEVEL=debug` 를 함께 사용하세요.
 
 ### 1. 저장소 클론
 
@@ -65,6 +75,8 @@ DATABASE_SSLMODE=disable
 
 # Application Configuration
 LOG_LEVEL=info
+TTS_SERVER_LOG_LEVEL=info
+TTS_SERVER_ACCESS_LOG=false
 TZ=Asia/Seoul
 ```
 
@@ -75,39 +87,85 @@ TZ=Asia/Seoul
 
 ### 3-A. Docker를 사용한 실행 (권장)
 
-Docker Compose를 사용하면 PostgreSQL과 봇이 자동으로 설정됩니다:
+`docker compose`를 사용하면 PostgreSQL, TTS 사이드카(gTTS/Edge 호환), PoolBot 런타임을 같은 네트워크에서 실행할 수 있습니다:
 
 ```bash
-# Build and start (PostgreSQL + PoolBot)
-docker-compose up -d
+# .env 준비
+cp .env.example .env
+
+# 기존 bind mount(`./data/postgres`) 데이터를 계속 쓸 계획이라면,
+# 전환 전에 반드시 논리 백업(pg_dump) 후 새 named volume에 복원하세요.
+# 이 경로는 새 Compose 설정에서 자동으로 재사용되지 않습니다.
+
+# 브랜치 정리 전 로컬 DB를 썼다면 체인 재작성 반영을 위해 먼저 초기화
+docker compose down -v
+
+# Compose 설정 확인
+docker compose config
+
+# 런타임 이미지 빌드
+docker compose build poolbot poolbot_tts
+
+# libdave 공급망/재현성 감사가 필요할 때만 source build 경로를 명시적으로 사용
+# docker compose build --build-arg LIBDAVE_FORCE_BUILD=1 poolbot
+
+# PostgreSQL + TTS 사이드카 먼저 기동
+docker compose up -d poolbot_postgresql poolbot_tts
+
+# 사이드카 liveness 확인 (`/healthz` 가 200 이 될 때까지 대기)
+docker compose exec -T poolbot_tts python - <<'PY'
+import sys, time, urllib.request
+deadline = time.time() + 240
+url = 'http://localhost:8080/healthz'
+while time.time() < deadline:
+    try:
+        with urllib.request.urlopen(url, timeout=5) as resp:
+            if resp.status == 200:
+                print('tts-server ready')
+                sys.exit(0)
+    except Exception:
+        pass
+    time.sleep(2)
+print('tts-server not ready before timeout')
+sys.exit(1)
+PY
+
+# PoolBot 런타임까지 포함해 전체 기동
+docker compose up -d
 
 # View logs
-docker-compose logs -f poolbot
+docker compose logs -f poolbot
 
-# View PostgreSQL logs
-docker-compose logs -f poolbot_postgresql
+# View TTS sidecar logs
+docker compose logs -f poolbot_tts
 
 # Stop all containers
-docker-compose down
+docker compose down
 
 # Stop and remove volumes (데이터 삭제 주의!)
-docker-compose down -v
+docker compose down -v
 ```
 
 **Docker Compose 실행 흐름:**
 1. `poolbot_postgresql` 컨테이너 시작 (PostgreSQL 16 Alpine)
-2. PostgreSQL 헬스체크 대기 (최대 50초)
-3. `poolbot` 컨테이너 시작
-4. 데이터베이스 연결 및 마이그레이션 자동 실행
-5. Discord 봇 시작
+2. `poolbot_tts` 컨테이너가 `/healthz`(liveness), `/readyz`(capability-aware readiness) 를 노출
+3. PostgreSQL 헬스체크 통과 후 `poolbot` 컨테이너 시작
+4. PoolBot이 데이터베이스 연결 및 마이그레이션을 수행
+5. TTS 재생 시점에 PoolBot이 TTS sidecar 준비 상태를 확인하고, cold path 에서는 그 준비 대기와 음성 채널 접속을 겹쳐서 진행한 뒤 준비가 확인되면 합성/송신을 시작
 
 ### 3-B. 로컬에서 직접 실행
 
-로컬 PostgreSQL 서버가 필요합니다:
+로컬 PostgreSQL 서버와 로컬 또는 Compose 기반 TTS sidecar가 필요합니다:
 
 ```bash
+# .env 준비
+cp .env.example .env
+
 # PostgreSQL 서버 시작 (macOS 예시)
 brew services start postgresql@16
+
+# 예전 브랜치 정리 전 마이그레이션 체인으로 만든 로컬 DB라면 먼저 reset
+dropdb --if-exists poolbot
 
 # 데이터베이스 생성
 createdb poolbot
@@ -118,10 +176,18 @@ DATABASE_PORT=5432
 DATABASE_USER=your_username
 DATABASE_PASSWORD=your_password
 DATABASE_NAME=poolbot
+TTS_SYNTH_BASE_URL=http://localhost:8080
 
 # 의존성 설치 및 빌드
-go mod download
-go build -o poolbot ./cmd/poolbot
+# make deps는 godave/libdave의 네이티브 dave pkg-config 패키지도 ~/.local에 설치합니다.
+# Linux x86_64/ARM64 기본 경로는 checksum-pinned prebuilt libdave이며,
+# FORCE_BUILD=1을 지정하면 고정 libdave commit source build로 감사할 수 있습니다.
+make deps
+make tidy
+make build
+
+# 로컬 TTS sidecar 대신 Compose sidecar만 사용할 경우
+docker compose up -d poolbot_tts
 
 # 봇 실행
 ./poolbot
@@ -131,10 +197,13 @@ go build -o poolbot ./cmd/poolbot
 
 ```bash
 # Docker 컨테이너 상태 확인
-docker-compose ps
+docker compose ps
 
 # PoolBot 로그 확인
-docker-compose logs -f poolbot
+docker compose logs -f poolbot
+
+# TTS sidecar 로그 확인
+docker compose logs -f poolbot_tts
 
 # PostgreSQL 연결 확인
 docker exec poolbot_postgresql pg_isready -U poolbot
@@ -142,16 +211,92 @@ docker exec poolbot_postgresql pg_isready -U poolbot
 
 **Makefile 명령어:**
 ```bash
-make build        # Build the application
-make run          # Build and run
-make test         # Run tests
-make race         # Run tests with race detector
-make lint         # Run linter (requires golangci-lint)
-make docker-build # Build Docker image
-make docker-up    # Start containers
-make clean        # Clean build artifacts
-make help         # Show all available commands
+make deps         # libdave 네이티브 의존성 설치 + Go 모듈 다운로드
+make native-deps  # libdave 네이티브 의존성만 설치/확인
+make build        # Go 빌드
+make test         # 전체 테스트
+make race         # race detector 테스트
+make tts-latency-evidence # TTS latency harness warm/cold/backlog evidence 생성
+make tts-latency-verify # TTS latency harness evidence 생성 + Task 7~10 gate 검증
+make tts-discord-e2e # 두 봇을 사용한 실제 Discord 음성 E2E probe 실행
+make lint         # golangci-lint 실행
+make docker-build # docker compose build 실행
+make docker-build-source # PoolBot 이미지만 source-built libdave로 빌드
+make docker-up    # docker compose up -d 실행
+make docker-qa    # CI-equivalent Docker runtime QA 실행
+make docker-live-qa # 수동 live synth smoke check 실행
+make docker-down  # docker compose down 실행
+make docker-logs  # 컨테이너 로그 확인
 ```
+
+### 4-A. 저장소 기준 검증 명령
+
+Task 8 기준의 저장소 검증은 아래 순서를 그대로 사용합니다.
+
+```bash
+make deps
+make tidy
+make build
+make test
+make race
+make tts-latency-verify
+TTS_E2E_VOICE_CHANNEL_ID=<voice-channel-id> TTS_E2E_TEXT_CHANNEL_ID=<text-channel-id> make tts-discord-e2e
+make lint
+docker compose config
+docker compose build poolbot poolbot_tts
+# Source-build audit path:
+# docker compose build --build-arg LIBDAVE_FORCE_BUILD=1 poolbot
+docker compose up -d poolbot_postgresql poolbot_tts
+
+# Sidecar liveness check
+docker compose exec -T poolbot_tts python - <<'PY'
+import sys, time, urllib.request
+deadline = time.time() + 240
+url = 'http://localhost:8080/healthz'
+while time.time() < deadline:
+    try:
+        with urllib.request.urlopen(url) as resp:
+            if resp.status == 200:
+                sys.exit(0)
+    except Exception:
+        pass
+    time.sleep(2)
+sys.exit(1)
+PY
+
+docker compose exec -T poolbot_tts python - <<'PY'
+import sys, time, urllib.request
+deadline = time.time() + 240
+url = 'http://localhost:8080/readyz?voice_key=gtts-ko'
+while time.time() < deadline:
+    try:
+        with urllib.request.urlopen(url) as resp:
+            if resp.status == 200:
+                sys.exit(0)
+    except Exception:
+        pass
+    time.sleep(2)
+sys.exit(1)
+PY
+
+# Sidecar runtime QA (GitHub CI runs the commands below; the voice-specific /readyz poll above is an additional local verification step)
+docker compose exec -T poolbot_tts python /app/test_readyz_unit.py
+docker compose exec -T poolbot_tts python -m unittest discover -s /app -p 'test_app.py'
+
+# Optional manual live synth smoke check (requires outbound network to Edge/gTTS providers)
+docker compose exec -T poolbot_tts python /app/test_app.py
+
+# Opus encoder check
+docker compose run --rm poolbot ffmpeg -hide_banner -encoders | grep libopus
+```
+
+`make tts-latency-verify` 는 live provider 없이도 동작하도록 기존 deterministic harness를 사용해 `.sisyphus/evidence/tts-latency-harness-warm.json`, `.sisyphus/evidence/tts-latency-harness-cold.json`, `.sisyphus/evidence/tts-latency-harness-backlog.json` 를 생성합니다. clean checkout 에서 current-track candidate artifact(`task-9-warm-candidate.json`, `task-9-cold-candidate.json`, `task-10-backlog-candidate.json`) 가 없으면 같은 deterministic 출력으로 먼저 materialize 한 뒤, 고정 threshold 로 Task 7~10 gate artifact를 계산해 `skip/implement` 기대값(7 skip, 8 implement, 9 implement, 10 skip)과 일치하는지 검증합니다.
+
+실제 Discord 음성 E2E probe 는 `make tts-discord-e2e` 로 실행합니다. 이 probe 는 `DISCORD_TOKEN` 으로 실제 PoolBot 런타임을 새로 띄우고, `TTS_TEST_BOT_TOKEN` 으로 두 번째 봇을 접속시켜 같은 음성 채널에 참가시킨 뒤, 그 두 번째 봇이 `TTS_E2E_TEXT_CHANNEL_ID` 로 실제 트리거 메시지를 보내서 PoolBot의 일반 TTS ingress → admission → playback 경로를 통과시킵니다. 리스너 봇 기준의 `speaking` 시작 시점과 **sender SSRC로 식별된** 첫 non-DTX Opus 수신 시점 차이는 항상 JSON 으로 출력되며, 이 전이 기록은 로컬 evidence 로만 사용하고 Discord 원격 UI acknowledgement 를 deterministic 하다고 보지는 않습니다.
+
+저장소에는 live 실행용 Go test 진입점도 포함되어 있습니다. `TTS_E2E_RUN_LIVE_TEST=true` 와 필요한 Discord/DB/TTS env 가 모두 설정된 상태에서 `go test ./internal/discorde2e -run TestRunLiveDiscordE2EProbe -v` 를 실행하면 실제 Discord E2E probe 를 테스트 형태로 돌릴 수 있습니다. env 가 없으면 이 테스트는 자동으로 skip 됩니다.
+
+최종 TTS latency 후속 수정(transport drain + delayed speaking)과 해당 검증 요약은 `docs/tts-latency-followup-verification.md` 에 문서화되어 있습니다.
 
 ## PostgreSQL 데이터베이스 관리
 
@@ -206,34 +351,98 @@ docker exec poolbot_postgresql psql -U poolbot -d poolbot -c "SELECT * FROM sche
 
 **백업:**
 ```bash
+# 민감한 DB dump는 저장소 바깥의 보호된 경로에 저장하는 것을 권장
+umask 077
+export BACKUP_DIR="$HOME/poolbot-backups"
+mkdir -p "$BACKUP_DIR"
+
 # 전체 데이터베이스 백업
-docker exec poolbot_postgresql pg_dump -U poolbot poolbot > backup.sql
+docker exec poolbot_postgresql pg_dump -U poolbot poolbot > "$BACKUP_DIR/poolbot-backup.sql"
 
 # 특정 테이블만 백업
-docker exec poolbot_postgresql pg_dump -U poolbot -t channels poolbot > channels_backup.sql
+docker exec poolbot_postgresql pg_dump -U poolbot -t channels poolbot > "$BACKUP_DIR/channels_backup.sql"
 ```
 
 **복원:**
 ```bash
 # 백업 파일로부터 복원
-docker exec -i poolbot_postgresql psql -U poolbot -d poolbot < backup.sql
+docker exec -i poolbot_postgresql psql -U poolbot -d poolbot < "$BACKUP_DIR/poolbot-backup.sql"
+
+# 더 이상 백업이 필요 없다면 복원 후 즉시 삭제
+rm -f "$BACKUP_DIR/poolbot-backup.sql"
 ```
+
+### 기존 `./data/postgres` 에서 named volume 으로 옮기기
+
+현재 Compose 설정은 PostgreSQL 데이터를 호스트 경로가 아니라 Docker named volume(`postgres_data`)에 저장합니다. 따라서 기존 `./data/postgres` bind mount 데이터는 새 설정에서 자동으로 이어서 사용되지 않습니다.
+
+기존 브랜치의 `poolbot_postgresql` 컨테이너가 아직 실행 중이든, 이미 내려가고 `./data/postgres` 디렉터리만 남아 있든, 아래 one-shot 자동화 경로를 우선 권장합니다.
+
+```bash
+# 기본값: DB restore/검증까지만 수행하고, 현재 스택 기동은 하지 않음
+make migrate-legacy-db
+
+# 복원 검증 뒤 현재 poolbot_tts + poolbot 까지 이어서 기동하려면 명시적으로 opt-in
+START_AFTER_MIGRATE=1 make migrate-legacy-db
+```
+
+이 명령은 다음 안전 규칙을 따릅니다.
+
+- 먼저 실행 중인 legacy `poolbot_postgresql` 에서 논리 백업(`pg_dump -Fc`)을 생성합니다.
+- legacy 컨테이너가 이미 내려갔다면, helper 가 Docker root-assisted copy 로 `./data/postgres` 를 timestamped snapshot 으로 복사한 뒤 그 snapshot 으로 임시 PostgreSQL 컨테이너를 띄워 논리 백업을 생성합니다. Docker rootless/bind-mount 권한 때문에 이 복사가 실패하면 running legacy 컨테이너 경로로 다시 시도하라는 안내와 함께 restore 전에 중단합니다.
+- 실행 중인 legacy 컨테이너가 현재 checkout 의 `.env` 와 다른 `POSTGRES_USER` / `POSTGRES_DB` 를 사용 중이라면 helper 가 그 컨테이너 설정을 우선 사용합니다. 컨테이너가 이미 없고 snapshot 경로를 쓰는 경우에는 필요하면 `SOURCE_DATABASE_USER`, `SOURCE_DATABASE_PASSWORD`, `SOURCE_DATABASE_NAME` 으로 source 쪽 접속값을 명시하세요. DB password 는 host process argv 에 직접 싣지 않고 대상 컨테이너 내부의 임시 protected pgpass 파일로 전달한 뒤 명령 종료 시 삭제합니다.
+- 백업 산출물은 기본적으로 저장소 밖 `$(HOME)/poolbot-backups` 아래에 timestamped 디렉터리로 보존됩니다. **Do not delete the backup** dump or `./data/postgres` bind mount data until you verify the current stack.
+- 현재 named-volume 대상 DB 가 비어 있지 않고 legacy source 와 다르면 기본적으로 중단합니다. 정말 덮어써야 할 때만 `ALLOW_TARGET_OVERWRITE=1 make migrate-legacy-db` 로 명시적으로 허용하세요.
+- helper 가 source 백업을 보존한 뒤 컨테이너를 중단/삭제/재생성할 수 있는 지점에 진입하면 명시적인 lifecycle boundary 로그를 먼저 출력합니다. 데이터 보호의 기준은 named volume 과 백업 dump 이므로, 로그에 표시된 artifact 경로를 함께 보존하세요.
+- restore 뒤에는 현재 런타임이 요구하는 local migration compatibility 검사(`schema_migrations`, `tts_user_voices`, migration 16 constraint shape`)를 같은 DB 에 대해 먼저 점검하고, 이 단계에서 실패하면 앱 스택을 올리기 전에 중단합니다. 이 정책의 소유자는 Go 런타임(`internal/database/database.go`)이며 helper 의 검사는 앱 기동 전 fail-fast mirror 입니다.
+- 기본 완료 조건은 **restore + 데이터 검증 완료** 입니다. Discord/TTS 런타임까지 자동으로 올리는 것은 별도 부작용이 있을 수 있으므로 기본값에서는 하지 않습니다.
+- `make migrate-legacy-db-verify` 와 CI 는 helper 의 Python 회귀/배선 테스트를 실행합니다. 실제 Docker data-directory snapshot → 임시 source container → named-volume restore 경로는 로컬 Docker 환경에서 `make migrate-legacy-db` 로 검증하세요.
+
+다만 `./data/postgres` 가 실제 PostgreSQL data directory 여야 하며(`PG_VERSION` 필요), 임시 snapshot 컨테이너 기동을 위해 Docker 가 사용 가능해야 합니다. 이 조건을 충족하지 못하면 helper 는 restore 전에 중단하고 아래의 수동 절차를 사용하도록 안내합니다.
+
+기존 로컬 데이터를 유지하려면 아래 순서를 수동으로도 수행할 수 있습니다.
+
+```bash
+# 1) 기존 bind-mount 기반 컨테이너가 살아 있다면 저장소 바깥의 보호된 경로에 논리 백업
+umask 077
+export BACKUP_DIR="$HOME/poolbot-backups"
+mkdir -p "$BACKUP_DIR"
+docker exec poolbot_postgresql pg_dump -U poolbot poolbot > "$BACKUP_DIR/poolbot-backup.sql"
+
+# 2) 기존 컨테이너/볼륨 정리
+docker compose down -v
+
+# 3) 새 named volume 기반 Postgres 기동
+docker compose up -d poolbot_postgresql
+
+# 4) 새 볼륨에 복원
+docker exec -i poolbot_postgresql psql -U poolbot -d poolbot < "$BACKUP_DIR/poolbot-backup.sql"
+
+# 5) current stack 검증이 끝난 뒤에만 백업 정리 여부를 결정
+```
+
+기존 데이터를 버리고 새로 시작할 계획이라면 백업 단계 없이 `docker compose down -v && docker compose up -d` 만 수행해도 됩니다.
 
 ### 데이터베이스 초기화
 
+브랜치 정리 전 마이그레이션 체인으로 이미 만들어진 로컬 데이터베이스는 현재 체인과 이력이 맞지 않을 수 있습니다. 그런 로컬 개발 DB는 업그레이드 대상으로 유지하지 말고, 아래처럼 recreate/reset 해서 새 체인으로 다시 시작하세요.
+
+현재 런타임은 이런 오래된 로컬 개발 DB 상태를 더 이상 묵인하지 않습니다. 현재 migration chain과 맞지 않는 `schema_migrations` 이력이나 `tts_user_voices` 스키마가 남아 있으면 시작 시 명시적으로 실패하고 reset/recreate 를 요구합니다.
+
 ```bash
 # 컨테이너와 볼륨 모두 삭제 (데이터 완전 삭제)
-docker-compose down -v
+docker compose down -v
 
 # 다시 시작 (새로운 데이터베이스)
-docker-compose up -d
+docker compose up -d
 ```
 
 ## 사용 방법
 
 1. 디스코드 서버에 봇을 초대합니다.
 2. 봇을 사용할 관리자에게 역할을 설정합니다. (`풀봇`, `봇 관리자`, `봇관리자` 역할, 또는 서버 관리자 권한)
-3. 디스코드 채널에서 다음 명령어를 사용하세요:
+3. Discord Developer Portal에서 이 봇의 Gateway Intent 설정을 확인합니다. PoolBot의 TTS는 일반 텍스트 메시지 본문을 읽어야 하므로, 최소한 **Message Content Intent** 가 켜져 있어야 합니다. 이 설정이 꺼져 있으면 봇 시작 시 `websocket: close 4014: Disallowed intent(s)` 오류와 함께 Discord 세션 연결이 거부될 수 있습니다.
+4. 디스코드 채널에서 다음 명령어를 사용하세요:
 
 ### 📝 메시지 삭제 명령어 (관리자 전용)
 
@@ -275,46 +484,54 @@ docker-compose up -d
 /풀봇 삭제 채널:#general 옵션:비활성시 삭제 시간:끄기
 ```
 
-### 🔊 TTS 명령어 ⚠️ 개발 중
+### 🔊 TTS 명령어
 
 **TTS 채널 설정 (서버 관리자 또는 관리자/풀봇/봇/봇 관리자/봇관리자 역할 전용):**
 ```
 /풀봇 tts 채널 채널:[채널 선택]
 ```
-특정 채널에서 TTS 기능을 활성화합니다.
+PoolBot이 읽을 텍스트 채널을 저장합니다. 이 명령만으로는 PoolBot 재생 모드가 켜지지 않으며, PoolBot이 직접 재생하도록 하려면 아래의 `/풀봇 tts 봇` 명령으로 PoolBot 자신도 선택해야 합니다.
+
+**TTS 봇 설정 (서버 관리자 또는 관리자/풀봇/봇/봇 관리자/봇관리자 역할 전용):**
+```
+/풀봇 tts 봇 봇:[봇 계정 선택]
+```
+PoolBot 자신을 선택하면 PoolBot이 음성 채널에 참여하여 TTS를 직접 재생합니다. 다른 봇을 선택하면 PoolBot은 음성 채널에 참여하지 않습니다.
 
 **TTS 목소리 설정 (모든 사용자):**
 ```
-/풀봇 tts 목소리 선택:[남자1/남자2/여자1/여자2]
+/풀봇 tts 목소리 선택:[edge-female/edge-male/gtts-ko]
 ```
-자신의 메시지가 읽힐 때 사용할 목소리를 선택합니다.
+자신의 메시지가 읽힐 때 사용할 목소리를 저장합니다. PoolBot self 모드에서는 설정된 목소리에 따라 Edge TTS 또는 gTTS 엔진을 사용하여 재생합니다. 현재 `edge-female`(Edge 여성), `edge-male`(Edge 남성), `gtts-ko`(gTTS 한국어) 세 가지 선택지가 제공됩니다.
+
+기본 목소리는 `TTS_DEFAULT_VOICE_KEY` 환경 변수로 제어하며, 저장소 기본값은 `edge-female` 입니다. 기본 경험을 Edge 음성으로 두고 싶다면 이 설정이 맞습니다. 반대로 외부 Edge TTS 접근 없이 로컬 TTS sidecar만으로 기본 경로를 돌리고 싶다면 `gtts-ko` 로 바꾸면 됩니다. 기존 설치에서 남아 있을 수 있는 레거시 값 `kr-default` 는 이제 같은 기본 경로인 `edge-female` 로 해석됩니다.
 
 **사용 예시:**
 ```
 /풀봇 tts 채널 채널:#voice-chat
-/풀봇 tts 목소리 선택:남자1
-/풀봇 tts 목소리 선택:여자2
+/풀봇 tts 봇 봇:@PoolBot
+/풀봇 tts 목소리 선택:edge-female
 ```
 
-> **참고**: TTS 기능은 현재 개발 중이며, 명령어는 작동하지만 실제 음성 재생 기능은 향후 업데이트에서 추가될 예정입니다.
+> **참고**: 이 문서에서 말하는 “재생 모드”는 TTS 봇 선택에 따른 동작 상태이고, “접근 제어 상태”는 채널/봇/채팅역할 구성이 완성됐는지를 뜻합니다. 둘은 별개입니다.
 
-### 🔐 TTS 접근 게이팅 (외부 봇 + 역할 기반 접근 제어)
+### 🔐 TTS 접근 게이팅 (선택된 TTS 봇 + 역할 기반 접근 제어)
 
 새로운 TTS 접근 제어 관련 명령어:
 
 ```
-/풀봇 tts 봇 외부봇:[봇 계정 선택]
+/풀봇 tts 봇 봇:[봇 계정 선택]
 /풀봇 tts 채팅역할 역할:[역할 선택]
 ```
 
 설명 및 운영 규칙:
 
-- `/풀봇 tts 봇`은 구성에서 외부 봇 계정(external bot user) ID를 저장합니다. 선택한 계정은 서버 멤버여야 하고 실제 Discord 봇 계정이어야 합니다. 명령 성공 후에는 startup/config reconcile이 예약되어 실제 권한 동기화가 시도됩니다.
+- `/풀봇 tts 봇`은 구성에서 선택된 TTS 봇 계정 ID를 저장합니다. PoolBot 자신을 선택하면 PoolBot이 TTS 봇으로 동작하며 음성 채널에 참여합니다. 다른 봇을 선택하면 PoolBot의 음성 참여가 비활성화되고, 선택한 봇이 TTS 봇이 됩니다. 선택한 계정은 서버 멤버여야 하고 실제 Discord 봇 계정이어야 합니다. 명령 성공 후에는 startup/config reconcile이 예약되어 실제 권한 동기화가 시도됩니다.
 - `/풀봇 tts 채널`, `/풀봇 tts 봇`, `/풀봇 tts 채팅역할`은 서버 관리자 권한 또는 `관리자`, `풀봇`, `봇`, `봇 관리자`, `봇관리자` 역할을 가진 운영자만 사용할 수 있습니다.
 - `/풀봇 tts 채팅역할`은 채팅 역할(chat role) ID를 저장하며, 이 명령은 봇이 해당 역할을 관리할 수 있는지 확인합니다. 즉, 봇은 서버에서 `Manage Roles` 권한을 가지고 있어야 하고, 봇의 최상위 역할이 설정된 채팅 역할보다 높은 위치에 있어야 합니다. 관리 불가능한 역할은 거부됩니다.
 - 봇이 역할을 멤버에게 부여하려면 런타임에 봇 계정이 `Manage Roles` 권한을 가지고 있어야 합니다. 권한이 없거나 역할 계층이 적절하지 않으면 해당 채팅 역할 설정은 저장되지 않습니다.
-- 부분 구성(예: 채널 ID만 설정되거나 역할 ID만 설정된 경우)은 데이터베이스에 그대로 저장됩니다. 그러나 채널 ID, 외부 봇 사용자 ID, 채팅 역할 ID 세 가지가 모두 갖춰지기 전에는 역할 부여 및 해제 기능은 비활성 상태로 남습니다. 즉, 불완전한 구성은 보존되지만 동작하지 않습니다.
-- 시작 시 복구(startup reconciliation): 봇은 시작 과정에서 모든 저장된 TTS 구성에 대해 조정 작업을 실행합니다. 외부 TTS 봇이 아직 어떤 음성 채널에도 들어가 있지 않은 idle 상태라면, 현재 서버의 모든 음성 채널에 참가 중인 일반 사용자들에게 채팅 역할을 부여합니다. 외부 TTS 봇이 특정 음성 채널에 들어가 있으면, 그 시점부터는 해당 봇과 같은 음성 채널에 있는 일반 사용자만 채팅 역할을 유지하거나 새로 받습니다. 봇이 음성 채널에서 나가면 다시 idle 상태로 돌아가며 전체 음성 참가자 기준으로 접근 권한이 확장됩니다. 일반 사용자가 음성 채널에서 나가거나 더 이상 대상 음성 채널에 속하지 않게 되면 해당 사용자의 추적된 채팅 역할은 회수됩니다. 다만 디스코드 멤버 정보가 sparse/incomplete 상태라면, 해당 사용자는 hydration이 따라잡을 때까지 역할 부여와 회수 판단에서 모두 제외됩니다. 이 재동기화는 구성 변경이나 음성 상태 변경 이벤트에서도 트리거됩니다.
+- 부분 구성(예: 채널 ID만 설정되거나 역할 ID만 설정된 경우)은 데이터베이스에 그대로 저장됩니다. 그러나 채널 ID, 선택된 TTS 봇 사용자 ID, 채팅 역할 ID 세 가지가 모두 갖춰지기 전에는 역할 부여 및 해제 기능은 비활성 상태로 남습니다. 즉, 불완전한 구성은 보존되지만 동작하지 않습니다.
+- 시작 시 복구(startup reconciliation): 봇은 시작 과정에서 모든 저장된 TTS 구성에 대해 조정 작업을 실행합니다. 선택된 TTS 봇이 PoolBot 자신이면 직접 재생 모드로 간주하고, 외부 봇이면 선택된 봇이 음성 참여의 기준이 됩니다. 봇이 아직 어떤 음성 채널에도 들어가 있지 않은 idle 상태라면, 현재 서버의 모든 음성 채널에 참가 중인 일반 사용자들에게 채팅 역할을 부여합니다. 선택된 TTS 봇이 특정 음성 채널에 들어가 있으면, 그 시점부터는 해당 봇과 같은 음성 채널에 있는 일반 사용자만 채팅 역할을 유지하거나 새로 받습니다. 봇이 음성 채널에서 나가면 다시 idle 상태로 돌아가며 전체 음성 참가자 기준으로 접근 권한이 확장됩니다. 일반 사용자가 음성 채널에서 나가거나 더 이상 대상 음성 채널에 속하지 않게 되면 해당 사용자의 추적된 채팅 역할은 회수됩니다. 다만 디스코드 멤버 정보가 sparse/incomplete 상태라면, 해당 사용자는 hydration이 따라잡을 때까지 **권한 부여 자체가 막히는 것이 아니라 fail-open grant 경로로 접근 권한을 먼저 보장하고**, ownership/cleanup 판단만 보수적으로 유지합니다. 이 재동기화는 구성 변경이나 음성 상태 변경 이벤트에서도 트리거됩니다.
 - 실시간 Discord 멤버 역할 변경 반영 경계: 디스코드의 라이브 멤버-인텐트 기반 실시간 전체 멤버 재동기화는 제공하지 않습니다. 즉, 누군가 서버에서 수동으로 역할을 추가하거나 제거한 사항은 즉시 모든 내부 추적 상태에 반영되지 않습니다. 변경 내용은 음성 상태(voice-state) 이벤트, TTS 구성 변경, 또는 봇 시작 시의 재동기화에서만 반영됩니다.
 - 트래킹된 부여(tracked grants) 안전 규칙: 봇이 자동으로 관리한 역할 부여만 봇의 추적 항목으로 등록됩니다. 수동으로 관리자나 다른 도구가 부여한 채팅 역할은 보호되며, 봇의 자동 정리 루틴에서 제거되지 않습니다. 또한 역할 제거는 트래킹 레코드에 의해 엄격하게 특정 `(guild_id, user_id, role_id)` 키로만 수행됩니다.
 
@@ -322,18 +539,43 @@ docker-compose up -d
 
 1) 서버에 PoolBot을 초대할 때 봇에게 `Manage Roles` 권한을 부여하세요.
 2) PoolBot이 관리하려는 채팅 역할은 봇의 역할보다 낮은 계층에 두세요.
-3) `/풀봇 tts 채널`, `/풀봇 tts 봇`, `/풀봇 tts 채팅역할`을 차례로 설정하면 설정이 완전할 때 자동으로 음성 참가자에게 채팅 역할이 부여됩니다. 외부 TTS 봇이 음성 채널에 없으면 모든 음성 채널 참가자가 대상이고, 외부 TTS 봇이 특정 음성 채널에 들어가면 그 채널 참가자만 대상으로 좁혀집니다. 외부 TTS 봇이 다시 음성 채널에서 나가면 전체 음성 참가자 기준으로 다시 확장됩니다. 일반 사용자가 음성 채널에서 나가면 그 사용자의 채팅 역할은 회수됩니다. `/풀봇 tts 봇`에는 서버에 있는 외부 봇 계정을 선택해야 합니다. 설정이 부분적이면 구성은 저장되지만 역할은 부여되지 않습니다.
+3) `/풀봇 tts 채널`, `/풀봇 tts 봇`, `/풀봇 tts 채팅역할`을 차례로 설정하면 설정이 완전할 때 자동으로 음성 참가자에게 채팅 역할이 부여됩니다. 선택된 TTS 봇이 음성 채널에 없으면 모든 음성 채널 참가자가 대상이고, 선택된 TTS 봇이 특정 음성 채널에 들어가하면 그 채널 참가자만 대상으로 좁혀집니다. 선택된 TTS 봇이 다시 음성 채널에서 나가면 전체 음성 참가자 기준으로 다시 확장됩니다. 일반 사용자가 음성 채널에서 나가면 그 사용자의 채팅 역할은 회수됩니다. `/풀봇 tts 봇`에는 서버에 있는 봇 계정을 선택해야 합니다. 설정이 부분적이면 구성은 저장되지만 역할은 부여되지 않습니다. 즉, 접근 제어가 미완성이어도 선택된 봇 자체는 저장되며, 재생 모드 여부와는 별개입니다.
+
+### 🔊 현재 TTS 재생 의미론
+
+- `/풀봇 tts 봇`에서 **PoolBot 자신**을 선택하면 TTS 재생 모드가 활성화됩니다. 이 모드에서만 PoolBot이 음성 채널에 참가하고, 선택된 목소리에 따라 Edge 또는 gTTS 합성을 요청하며, `ffmpeg`로 Opus 인코딩 후 Discord에 재생합니다.
+- **Edge 기반 목소리(`edge-female`, `edge-male`)**는 현재 **완료 후 재생(buffered)** 경로를 기본으로 사용합니다. 따라서 sidecar의 기존 leading trim 뒤에 보수적인 trailing low-energy trim 을 적용한 결과를 재생합니다.
+- **gTTS 기반 목소리(`gtts-ko`)**는 `/synthesize-stream` 요청 시 **청크 단위 완료 전송(`chunked_complete_ogg`)** 방식으로 동작합니다. 이 경로는 buffered `synthesize_audio(..., MEDIA_TYPE_OGG)` 를 거치므로, 기존 leading trim 뒤에 보수적인 trailing low-energy trim 을 그대로 상속합니다.
+- 입장 조건은 기존과 동일합니다. `/풀봇 tts 채널` 로 지정된 길드 텍스트 채널에, **현재 일반 음성 채널에 들어가 있는 사용자**가 메시지를 보내면 PoolBot이 그 사용자의 음성 채널에 참가해 읽습니다.
+- PoolBot은 더 이상 각 메시지 뒤에 바로 퇴장하지 않습니다. 마지막으로 **실제로 TTS 재생을 완료한 시점**을 기준으로 `TTS_PLAYBACK_IDLE_TIMEOUT` 만큼 추가 재생이 없을 때만 음성 채널에서 나갑니다. 저장소 기본값은 `1h` 입니다.
+- PoolBot이 참가 중인 음성 채널에서 **사람이 모두 나가고 봇만 남으면**, idle 타이머를 기다리지 않고 즉시 세션을 정리하고 음성 채널에서 퇴장합니다.
+- `/풀봇 tts 봇`에서 **다른 봇 계정**을 선택하면 PoolBot의 TTS 재생과 음성 채널 참여는 비활성화됩니다. 접근 제어 설정은 유지되지만 PoolBot은 더 이상 TTS 오디오를 재생하지 않습니다. 이때 설정된 `/풀봇 tts 목소리`는 저장되지만, PoolBot이 아닌 외부 봇이 동작 중이므로 오디오에는 반영되지 않습니다.
+- `edge-female` 과 `edge-male` 은 `edge-tts` 경로를 사용하며, 합성 시점에 외부 Microsoft Edge TTS 서비스로의 outbound network 접근이 필요합니다. 반면 `gtts-ko` 는 로컬 TTS sidecar 자산으로 합성됩니다. 저장소 기본 목소리는 현재 `edge-female` 이므로, 완전 로컬 기본값이 필요하면 `TTS_DEFAULT_VOICE_KEY=gtts-ko` 로 바꾸세요.
+- 현재 self TTS 음성 연결은 `go.mod` 의 임시 `discordgo` 포크 교체에 의존합니다. DAVE 지원이 upstream 공식 릴리스로 대체되기 전까지는 이 포크가 운영 전제입니다.
+- `/healthz` 는 프로세스 liveness 용이고, `/readyz` 는 엔진 capability 정보를 함께 반환합니다. 서비스 프로세스 기동만 확인할 때는 `/healthz` 를 사용하고, 특정 음성 엔진 준비를 엄격히 기다릴 때만 `/readyz?voice_key=<voice>` 를 사용하세요. 예를 들어 gTTS 준비 완료를 기다릴 때는 `/readyz?voice_key=gtts-ko` 를 사용합니다.
+- `/readyz` 응답에는 각 목소리별 스트리밍 지원 여부와 방식(`streaming.voice_modes`)이 포함되어 있습니다.
+- **운영 및 롤백 참고**: 현재 Edge는 기본적으로 buffered `/synthesize` 경로를 사용합니다. 다시 Edge 프로그레시브 스트리밍으로 되돌리려면 `services/tts-server/app.py` 의 `STREAMING_VOICE_KEYS` 와 `internal/bot/tts_playback.go` 의 `canStreamTTSVoice()` 에 Edge 목소리를 다시 포함하도록 코드 변경/재배포해야 합니다.
+- TTS 메시지는 길드 텍스트 채널 중 `/풀봇 tts 채널`로 지정된 채널에서만 받아들입니다.
+- 재생 대상은 **일반 음성 채널(Guild Voice)** 에 현재 접속 중인 작성자만 허용합니다. DM, thread/forum post, Stage 채널 작성자, 첨부파일만 있는 메시지는 읽지 않습니다.
+- 재생 큐는 길드별 메모리 큐이며, 프로세스 재시작 후 이전 대기 음성은 다시 재생하지 않습니다.
+- `TTS_PLAYBACK_IDLE_TIMEOUT` 은 "큐가 비어 있는 시간"이 아니라 **마지막 성공 재생 이후의 유휴 시간**을 뜻합니다. 따라서 중간에 새 TTS를 한 번 더 읽으면 퇴장 기준 시각도 그만큼 뒤로 밀립니다.
+- 각 재생 메시지는 로컬에서 최종 오디오를 비운 뒤 `Speaking(false)` 를 보내고, 짧은 로컬 inter-cycle dwell 후 다음 queued 메시지로 넘어갑니다. 이 boundary 는 내부 재생 계약이고, 별도 공개 설정은 없습니다.
+- 접근 제어 완성도(채널/봇/채팅역할 3요소 충족)와 재생 모드(PoolBot self 선택 여부)는 별개입니다. 즉, 채팅 역할 구성이 아직 덜 끝나도 PoolBot self 모드 자체는 Edge/gTTS 재생을 허용할 수 있습니다.
+- 구조화된 정상 TTS telemetry(`tts_admission` accept, `tts_playback` `synth_success`/`playback_sender_completion`)와 일반 admission drop 로그는 현재 **`LOG_LEVEL=debug` 에서만** 보입니다. 기본값인 `LOG_LEVEL=info` 에서는 이 긴 timing 필드들이 숨겨지고, 실패/queue full/permission 문제 같은 경고 이상만 기본 로그에 남습니다.
+- 사이드카의 정상 `synth_success`/`audio_probe` telemetry도 **`TTS_SERVER_LOG_LEVEL=debug` 에서만** 보입니다. Uvicorn HTTP access log는 기본 비활성화이며, 요청/헬스체크 access line이 필요하면 `TTS_SERVER_ACCESS_LOG=true` 로 켜세요.
+- `LOG_LEVEL=debug` 상태에서 `event="tts_admission" outcome="drop" reason="selected_bot_external"` 가 보이면, 현재 길드 설정의 선택된 TTS 봇이 PoolBot 자신이 아니라는 뜻입니다. `/풀봇 tts 봇` 에서 PoolBot 자신을 다시 선택했는지, 그리고 저장된 선택값이 실제 실행 중인 PoolBot 계정과 일치하는지 먼저 확인하세요.
+- `LOG_LEVEL=debug` 상태에서 `event="tts_admission" outcome="drop" reason="normalized_empty"` 가 일반 텍스트 메시지에서도 반복된다면, Discord가 메시지 본문을 비워서 전달하고 있을 가능성이 큽니다. 이 경우 Bot 코드가 `Message Content Intent` 를 요청하고 있어야 하며, Discord Developer Portal에서도 해당 intent가 활성화되어 있어야 합니다.
 
 
 
 ## 기술 스택
 
 - **언어**: Go 1.25.3+ (Pure Go, CGO 불필요)
-- **Discord 라이브러리**: discordgo v0.29.0
+- **Discord 라이브러리**: `github.com/bwmarrin/discordgo v0.29.0` + 임시 `replace` → `github.com/snowykr/discordgo-fork`
 - **데이터베이스**: PostgreSQL 16 (pgx/v5 드라이버)
 - **로깅**: logrus v1.9.3 + lumberjack (자동 로그 로테이션)
 - **환경변수**: godotenv v1.5.1
-- **컨테이너**: Docker & Docker Compose (Multi-stage build)
+- **컨테이너**: Docker + `docker compose` (Multi-stage build)
 
 ### 아키텍처
 
@@ -350,10 +592,11 @@ docker-compose up -d
 │  │   Bot Logic  │    │ - User:      │  │
 │  │ - Message    │    │   poolbot    │  │
 │  │   Cleanup    │    │ - DB:        │  │
-│  │ - TTS (Dev)  │    │   poolbot    │  │
+│  │ - TTS Runtime │    │   poolbot    │  │
 │  └──────────────┘    └──────────────┘  │
 │         ↓                   ↓          │
-│      ./logs          ./data/postgres   │
+│      ./logs      Docker named volume   │
+│                        (postgres_data) │
 └────────────────────────────────────────┘
 ```
 
@@ -406,17 +649,17 @@ docker-compose up -d
 **해결 방법:**
 ```bash
 # PostgreSQL 컨테이너 상태 확인
-docker-compose ps
+docker compose ps
 
 # PostgreSQL 로그 확인
-docker-compose logs poolbot_postgresql
+docker compose logs poolbot_postgresql
 
 # PostgreSQL 헬스체크 확인
 docker exec poolbot_postgresql pg_isready -U poolbot
 
 # 컨테이너 재시작
-docker-compose restart poolbot_postgresql
-docker-compose restart poolbot
+docker compose restart poolbot_postgresql
+docker compose restart poolbot
 ```
 
 ### 마이그레이션 실패
@@ -429,8 +672,8 @@ docker-compose restart poolbot
 docker exec poolbot_postgresql psql -U poolbot -d poolbot -c "SELECT * FROM schema_migrations;"
 
 # 마이그레이션 수동 적용이 필요한 경우, 데이터베이스 초기화
-docker-compose down -v
-docker-compose up -d
+docker compose down -v
+docker compose up -d
 ```
 
 ### 봇이 Discord에 연결되지 않음
@@ -443,7 +686,7 @@ docker-compose up -d
 cat .env | grep DISCORD_TOKEN
 
 # 봇 로그 확인
-docker-compose logs poolbot
+docker compose logs poolbot
 
 # 네트워크 연결 확인
 docker network inspect poolbot_poolbot_network
@@ -455,16 +698,23 @@ docker network inspect poolbot_poolbot_network
 
 **해결 방법:**
 ```bash
-# 데이터 디렉토리 권한 확인
-ls -la data/
+# 현재 Compose는 PostgreSQL 데이터를 Docker named volume에 저장합니다.
+# 따라서 예전 bind mount 경로(`./data/postgres`) 권한을 직접 고치는 방식은 더 이상 기본 해결책이 아닙니다.
 
-# 권한 수정 (필요한 경우)
-sudo chown -R $USER:$USER data/postgres
+# PostgreSQL 컨테이너/볼륨 상태 확인
+docker compose ps
+docker volume ls | grep postgres_data
 
-# 컨테이너 재시작
-docker-compose down
-docker-compose up -d
+# 컨테이너 재생성
+docker compose down
+docker compose up -d
+
+# 로컬 개발 DB를 완전히 초기화해야 하면 named volume까지 제거 (데이터 삭제 주의)
+docker compose down -v
+docker compose up -d
 ```
+
+과거 bind mount 방식에서 남은 `./data/postgres` 디렉터리는 새 설정에서 사용되지 않습니다. 필요하다면 위의 백업/복원 절차로 named volume 쪽으로 데이터를 옮긴 뒤 정리하세요.
 
 ### 포트 충돌
 
@@ -495,7 +745,10 @@ poolbot/
 │   │   ├── bot.go              # Discord 봇 로직
 │   │   ├── commands.go         # 슬래시 커맨드 핸들러
 │   │   ├── cleanup.go          # 메시지 정리 작업
-│   │   └── constants.go        # 상수 정의
+│   │   ├── tts_ingress.go      # TTS admission / normalization
+│   │   ├── tts_session_manager.go # 길드별 TTS 큐/세션 관리
+│   │   ├── tts_playback.go     # Edge/gTTS synth + ffmpeg + Discord 재생
+│   │   └── voice_adapter.go    # Discord voice seam
 │   ├── config/
 │   │   └── config.go           # 환경 변수 로딩
 │   ├── database/
@@ -503,18 +756,20 @@ poolbot/
 │   │   ├── repository.go       # 쿼리 메서드
 │   │   └── migrations/
 │   │       ├── 001_initial_schema.sql
-│   │       └── 002_add_tts_tables.sql
+│   │       ├── ...
+│   │       ├── 014_add_tts_channel_config_generation.sql
+│   │       └── 015_migrate_tts_user_voice_to_voice_key.sql
 │   ├── models/
 │   │   ├── channel.go          # 채널 모델
 │   │   └── tts.go             # TTS 모델
 │   ├── logger/
 │   │   └── logger.go          # 로깅 설정
 │   └── errors/                 # 커스텀 에러 타입
-├── data/
-│   └── postgres/              # PostgreSQL 데이터 (Docker 볼륨)
 ├── logs/
 │   └── poolbot.log           # 애플리케이션 로그
-├── docker-compose.yml        # Docker Compose 설정
+├── docker-compose.yml        # PoolBot + PostgreSQL + TTS sidecar 구성
+├── services/
+│   └── tts-server/          # Python TTS HTTP sidecar
 ├── Dockerfile               # 멀티스테이지 빌드
 ├── .env                     # 환경 변수 (gitignore)
 ├── go.mod                   # Go 모듈 정의
