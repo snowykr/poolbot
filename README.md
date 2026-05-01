@@ -19,10 +19,10 @@ PoolBot은 디스코드 채널에서 오래된 메시지를 자동으로 정리�
 
 ## 임시 의존성 공지
 
-- 이 저장소는 현재 Discord 음성 채널의 DAVE/E2EE 요구사항 때문에 공식 `github.com/bwmarrin/discordgo v0.29.0` 대신, `go.mod`의 `replace` 지시어로 **`github.com/snowykr/discordgo-fork`** 의 고정 커밋 버전을 임시 사용합니다.
-- 코드의 import 경로는 계속 `github.com/bwmarrin/discordgo` 를 유지하고, 모듈 해석만 포크로 우회합니다.
-- 목적은 PoolBot self TTS 음성 연결의 `4017: E2EE/DAVE protocol required` 문제를 임시로 우회하는 것입니다.
-- upstream `discordgo` 가 안정적인 DAVE 지원을 공식 릴리스하면, 이 `replace` 지시어는 제거하는 것이 목표입니다.
+- 이 저장소는 Discord API 타입/세션 호환성을 위해 코드의 import 경로를 계속 `github.com/bwmarrin/discordgo` 로 유지합니다. 다만 현재 upstream `discordgo v0.29.0` 에는 PoolBot이 기대하는 최신 voice 타입/동작이 부족해서, `go.mod` 의 `replace` 지시어로 **`github.com/snowykr/discordgo-fork v0.0.0-20260412202635-3db692b80e1a`** 고정 커밋을 임시 사용합니다.
+- 현재 PoolBot self TTS 의 기본 음성 연결 경로는 legacy `discordgo` voice sender 가 아니라 `internal/disgovoice` 입니다. 이 경로는 `github.com/disgoorg/disgo/voice` 와 `github.com/disgoorg/godave/golibdave` 를 사용해 Discord DAVE/E2EE 세션을 생성합니다.
+- 이 구성의 목적은 Discord non-stage voice call 의 DAVE/E2EE 요구사항과 `4017: E2EE/DAVE protocol required` 거부에 대응하는 것입니다. `discordgo` fork 는 현재 DAVE 전송의 단독 구현체라기보다, repo 의 `discordgo` 기반 세션/이벤트 타입 및 legacy fallback/테스트 호환성을 유지하기 위한 임시 교체입니다.
+- upstream `discordgo` 가 필요한 voice 타입/동작과 안정적인 DAVE 지원을 공식 릴리스하고 repo 가 그 API 로 이전되면, 이 `replace` 지시어는 제거하는 것이 목표입니다.
 
 ## 설치 및 실행 방법
 
@@ -551,7 +551,7 @@ PoolBot 자신을 선택하면 PoolBot이 음성 채널에 참여하여 TTS를 �
 - PoolBot이 참가 중인 음성 채널에서 **사람이 모두 나가고 봇만 남으면**, idle 타이머를 기다리지 않고 즉시 세션을 정리하고 음성 채널에서 퇴장합니다.
 - `/풀봇 tts 봇`에서 **다른 봇 계정**을 선택하면 PoolBot의 TTS 재생과 음성 채널 참여는 비활성화됩니다. 접근 제어 설정은 유지되지만 PoolBot은 더 이상 TTS 오디오를 재생하지 않습니다. 이때 설정된 `/풀봇 tts 목소리`는 저장되지만, PoolBot이 아닌 외부 봇이 동작 중이므로 오디오에는 반영되지 않습니다.
 - `edge-female` 과 `edge-male` 은 `edge-tts` 경로를 사용하며, 합성 시점에 외부 Microsoft Edge TTS 서비스로의 outbound network 접근이 필요합니다. 반면 `gtts-ko` 는 로컬 TTS sidecar 자산으로 합성됩니다. 저장소 기본 목소리는 현재 `edge-female` 이므로, 완전 로컬 기본값이 필요하면 `TTS_DEFAULT_VOICE_KEY=gtts-ko` 로 바꾸세요.
-- 현재 self TTS 음성 연결은 `go.mod` 의 임시 `discordgo` 포크 교체에 의존합니다. DAVE 지원이 upstream 공식 릴리스로 대체되기 전까지는 이 포크가 운영 전제입니다.
+- 현재 self TTS 음성 연결은 `internal/disgovoice` 의 `disgo`/`godave` DAVE 경로를 우선 사용합니다. `go.mod` 의 임시 `discordgo` 포크 교체는 `discordgo` 기반 세션/이벤트 타입 및 legacy fallback 호환성을 유지하기 위한 운영 전제입니다.
 - `/healthz` 는 프로세스 liveness 용이고, `/readyz` 는 엔진 capability 정보를 함께 반환합니다. 서비스 프로세스 기동만 확인할 때는 `/healthz` 를 사용하고, 특정 음성 엔진 준비를 엄격히 기다릴 때만 `/readyz?voice_key=<voice>` 를 사용하세요. 예를 들어 gTTS 준비 완료를 기다릴 때는 `/readyz?voice_key=gtts-ko` 를 사용합니다.
 - `/readyz` 응답에는 각 목소리별 스트리밍 지원 여부와 방식(`streaming.voice_modes`)이 포함되어 있습니다.
 - **운영 및 롤백 참고**: 현재 Edge는 기본적으로 buffered `/synthesize` 경로를 사용합니다. 다시 Edge 프로그레시브 스트리밍으로 되돌리려면 `services/tts-server/app.py` 의 `STREAMING_VOICE_KEYS` 와 `internal/bot/tts_playback.go` 의 `canStreamTTSVoice()` 에 Edge 목소리를 다시 포함하도록 코드 변경/재배포해야 합니다.
@@ -571,7 +571,7 @@ PoolBot 자신을 선택하면 PoolBot이 음성 채널에 참여하여 TTS를 �
 ## 기술 스택
 
 - **언어**: Go 1.25.3+ (Pure Go, CGO 불필요)
-- **Discord 라이브러리**: `github.com/bwmarrin/discordgo v0.29.0` + 임시 `replace` → `github.com/snowykr/discordgo-fork`
+- **Discord 라이브러리**: `github.com/bwmarrin/discordgo v0.29.0` + 임시 `replace` → `github.com/snowykr/discordgo-fork`, self TTS voice 경로는 `github.com/disgoorg/disgo/voice` + `github.com/disgoorg/godave/golibdave` 사용
 - **데이터베이스**: PostgreSQL 16 (pgx/v5 드라이버)
 - **로깅**: logrus v1.9.3 + lumberjack (자동 로그 로테이션)
 - **환경변수**: godotenv v1.5.1
