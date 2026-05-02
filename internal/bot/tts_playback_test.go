@@ -2295,7 +2295,8 @@ func TestTTSPlaybackStreamingSkipsPreSpeakForPacketTriggeredTransport(t *testing
 	if err := manager.Enqueue(&ttsIngressJob{GuildID: "guild-1", MessageID: "job-stream-delayed-speaking", AuthorID: "author-1", TargetVoiceChannelID: "voice-1", VoiceKey: tts.VoiceKeyGTTSKo, ConfigGeneration: currentConfig.ConfigGeneration, NormalizedText: "안녕하세요"}); err != nil {
 		t.Fatalf("enqueue returned error: %v", err)
 	}
-	awaitPlaybackState(t, manager, "guild-1", ttsSessionStateConnected)
+	awaitPlaybackFramesCount(t, conn, 1)
+	awaitPlaybackSpeakingStates(t, conn, []bool{true, false})
 
 	frames, speakingStates, disconnectCalls := conn.snapshot()
 	if len(frames) != 1 {
@@ -3305,6 +3306,20 @@ func awaitPlaybackFramesCount(t *testing.T, conn *playbackVoiceConnection, want 
 	}
 	frames, _, _ := conn.snapshot()
 	t.Fatalf("expected at least %d playback frames, got %d", want, len(frames))
+}
+
+func awaitPlaybackSpeakingStates(t *testing.T, conn *playbackVoiceConnection, want []bool) {
+	t.Helper()
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		_, speakingStates, _ := conn.snapshot()
+		if reflect.DeepEqual(speakingStates, want) {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	_, speakingStates, _ := conn.snapshot()
+	t.Fatalf("expected playback speaking states %v, got %v", want, speakingStates)
 }
 
 func awaitPlaybackDisconnectCount(t *testing.T, conn *playbackVoiceConnection, want int) {
