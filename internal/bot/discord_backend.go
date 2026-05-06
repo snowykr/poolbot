@@ -167,6 +167,12 @@ func bindDisgoBotHandlers(client *disgobot.Client, bot *Bot) {
 				endpoint: event.Endpoint,
 			})
 		},
+		OnGuildVoiceStateUpdate: func(event *disgoevents.GuildVoiceStateUpdate) {
+			if event == nil {
+				return
+			}
+			bot.onVoiceStateUpdate(nil, newDisgoVoiceStateUpdate(event))
+		},
 		OnGuildMessageCreate: func(event *disgoevents.GuildMessageCreate) {
 			if event == nil {
 				return
@@ -184,6 +190,42 @@ func bindDisgoBotHandlers(client *disgobot.Client, bot *Bot) {
 			bot.handleApplicationCommandInteractionHandle(newDisgoCommandInteractionHandle(event))
 		},
 	})
+}
+
+func newDisgoVoiceStateUpdate(event *disgoevents.GuildVoiceStateUpdate) *legacyVoiceStateUpdate {
+	if event == nil || event.GenericGuildVoiceState == nil {
+		return nil
+	}
+	current := newLegacyVoiceStateFromDisgo(event.VoiceState, &event.Member)
+	if current == nil {
+		return nil
+	}
+	return &legacyVoiceStateUpdate{
+		VoiceState:   current,
+		BeforeUpdate: newLegacyVoiceStateFromDisgo(event.OldVoiceState, nil),
+	}
+}
+
+func newLegacyVoiceStateFromDisgo(voiceState disgodiscord.VoiceState, member *disgodiscord.Member) *legacyVoiceState {
+	if voiceState.GuildID == 0 || voiceState.UserID == 0 {
+		return nil
+	}
+	converted := &legacyVoiceState{
+		GuildID:   voiceState.GuildID.String(),
+		UserID:    voiceState.UserID.String(),
+		SessionID: strings.TrimSpace(voiceState.SessionID),
+		Deaf:      voiceState.GuildDeaf,
+		Mute:      voiceState.GuildMute,
+	}
+	if voiceState.ChannelID != nil {
+		converted.ChannelID = voiceState.ChannelID.String()
+	}
+	if member != nil && member.User.ID != 0 {
+		if convertedMember, err := convertDisgoValue[legacyMember](*member); err == nil {
+			converted.Member = convertedMember
+		}
+	}
+	return converted
 }
 
 func newLegacyBackend(session *legacySession) *discordBackend {

@@ -144,7 +144,7 @@ func (c *disgoStateCache) Guild(guildID string) (*legacyGuild, error) {
 	}
 	if c != nil && c.client != nil && c.client.Caches != nil {
 		if guild, ok := c.client.Caches.Guild(id); ok {
-			return convertDisgoValue[legacyGuild](guild)
+			return disgoGuildSnapshot(c.client, guild)
 		}
 	}
 	if c == nil || c.client == nil || c.client.Rest == nil {
@@ -157,7 +157,63 @@ func (c *disgoStateCache) Guild(guildID string) (*legacyGuild, error) {
 	if c.client.Caches != nil && c.client.Caches.CacheFlags().Has(disgocache.FlagGuilds) {
 		c.client.Caches.AddGuild(guild.Guild)
 	}
-	return convertDisgoValue[legacyGuild](guild.Guild)
+	return disgoGuildSnapshot(c.client, guild.Guild)
+}
+
+func disgoGuildSnapshot(client *disgobot.Client, guild disgodiscord.Guild) (*legacyGuild, error) {
+	converted, err := convertDisgoValue[legacyGuild](guild)
+	if err != nil {
+		return nil, err
+	}
+	if client == nil || client.Caches == nil || guild.ID == 0 {
+		return converted, nil
+	}
+	flags := client.Caches.CacheFlags()
+	if flags.Has(disgocache.FlagMembers) {
+		members := make([]disgodiscord.Member, 0, client.Caches.MembersLen(guild.ID))
+		for member := range client.Caches.Members(guild.ID) {
+			members = append(members, member)
+		}
+		convertedMembers, err := convertDisgoSliceValues[legacyMember](members)
+		if err != nil {
+			return nil, err
+		}
+		converted.Members = convertedMembers
+	}
+	if flags.Has(disgocache.FlagRoles) {
+		roles := make([]disgodiscord.Role, 0, client.Caches.RolesLen(guild.ID))
+		for role := range client.Caches.Roles(guild.ID) {
+			roles = append(roles, role)
+		}
+		convertedRoles, err := convertDisgoSliceValues[legacyRole](roles)
+		if err != nil {
+			return nil, err
+		}
+		converted.Roles = convertedRoles
+	}
+	if flags.Has(disgocache.FlagChannels) {
+		channels := make([]disgodiscord.GuildChannel, 0, client.Caches.ChannelsLen())
+		for channel := range client.Caches.ChannelsForGuild(guild.ID) {
+			channels = append(channels, channel)
+		}
+		convertedChannels, err := convertDisgoSliceValues[legacyChannel](channels)
+		if err != nil {
+			return nil, err
+		}
+		converted.Channels = convertedChannels
+	}
+	if flags.Has(disgocache.FlagVoiceStates) {
+		voiceStates := make([]disgodiscord.VoiceState, 0, client.Caches.VoiceStatesLen(guild.ID))
+		for voiceState := range client.Caches.VoiceStates(guild.ID) {
+			voiceStates = append(voiceStates, voiceState)
+		}
+		convertedVoiceStates, err := convertDisgoSliceValues[legacyVoiceState](voiceStates)
+		if err != nil {
+			return nil, err
+		}
+		converted.VoiceStates = convertedVoiceStates
+	}
+	return converted, nil
 }
 
 func (c *disgoStateCache) Member(guildID, userID string) (*legacyMember, error) {

@@ -85,8 +85,12 @@ func discordAPIErrorFieldsFromValue(value reflect.Value) *discordAPIErrorFields 
 	}
 
 	response, hasResponseField := httpResponseField(value.FieldByName("Response"))
-	apiCode, hasMessageField := discordAPIMessageCodeField(value.FieldByName("Message"))
-	if !hasResponseField && !hasMessageField {
+	apiCode, hasTopLevelCodeField := discordAPICodeField(value.FieldByName("Code"))
+	messageCode, hasMessageField := discordAPIMessageCodeField(value.FieldByName("Message"))
+	if !hasTopLevelCodeField || apiCode == 0 {
+		apiCode = messageCode
+	}
+	if !hasResponseField && !hasTopLevelCodeField && !hasMessageField {
 		return nil
 	}
 	return &discordAPIErrorFields{response: response, apiCode: apiCode}
@@ -117,15 +121,18 @@ func discordAPIMessageCodeField(value reflect.Value) (int, bool) {
 	if value.Kind() != reflect.Struct {
 		return 0, false
 	}
-	code := value.FieldByName("Code")
-	if !code.IsValid() {
+	return discordAPICodeField(value.FieldByName("Code"))
+}
+
+func discordAPICodeField(value reflect.Value) (int, bool) {
+	if !value.IsValid() {
 		return 0, false
 	}
-	switch code.Kind() {
+	switch value.Kind() {
 	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
-		return int(code.Int()), true
+		return int(value.Int()), true
 	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
-		return int(code.Uint()), true
+		return int(value.Uint()), true
 	default:
 		return 0, false
 	}

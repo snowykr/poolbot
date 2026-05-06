@@ -331,6 +331,51 @@ func TestDisgoStateCacheGuildFallbackUsesREST(t *testing.T) {
 	}
 }
 
+func TestDisgoStateCacheGuildAssemblesSubCaches(t *testing.T) {
+	var unmarshalChannel disgodiscord.UnmarshalChannel
+	if err := json.Unmarshal([]byte(`{"id":"123","type":2,"guild_id":"321","name":"voice"}`), &unmarshalChannel); err != nil {
+		t.Fatalf("failed to decode disgo guild voice channel: %v", err)
+	}
+	channel, ok := unmarshalChannel.Channel.(disgodiscord.GuildChannel)
+	if !ok {
+		t.Fatalf("expected guild channel, got %T", unmarshalChannel.Channel)
+	}
+	voiceChannelID := snowflake.ID(123)
+	caches := disgocache.New(disgocache.WithCaches(
+		disgocache.FlagGuilds,
+		disgocache.FlagMembers,
+		disgocache.FlagChannels,
+		disgocache.FlagRoles,
+		disgocache.FlagVoiceStates,
+	))
+	caches.AddGuild(disgodiscord.Guild{ID: snowflake.ID(321), Name: "guild-321", OwnerID: snowflake.ID(999)})
+	caches.AddMember(disgodiscord.Member{GuildID: snowflake.ID(321), User: disgodiscord.User{ID: snowflake.ID(654), Username: "listener"}, RoleIDs: []snowflake.ID{snowflake.ID(777)}})
+	caches.AddRole(disgodiscord.Role{ID: snowflake.ID(777), GuildID: snowflake.ID(321), Name: "tts-listener"})
+	caches.AddChannel(channel)
+	caches.AddVoiceState(disgodiscord.VoiceState{GuildID: snowflake.ID(321), UserID: snowflake.ID(654), ChannelID: &voiceChannelID, SessionID: "voice-session"})
+
+	cache := newDisgoStateCache(&disgobot.Client{Caches: caches})
+	guild, err := cache.Guild("321")
+	if err != nil {
+		t.Fatalf("Guild returned error: %v", err)
+	}
+	if guild == nil || guild.ID != "321" || guild.Name != "guild-321" || guild.OwnerID != "999" {
+		t.Fatalf("unexpected guild: %+v", guild)
+	}
+	if len(guild.Members) != 1 || guild.Members[0].User == nil || guild.Members[0].User.ID != "654" {
+		t.Fatalf("expected member sub-cache in guild snapshot, got %+v", guild.Members)
+	}
+	if len(guild.Roles) != 1 || guild.Roles[0].ID != "777" {
+		t.Fatalf("expected role sub-cache in guild snapshot, got %+v", guild.Roles)
+	}
+	if len(guild.Channels) != 1 || guild.Channels[0].ID != "123" {
+		t.Fatalf("expected channel sub-cache in guild snapshot, got %+v", guild.Channels)
+	}
+	if len(guild.VoiceStates) != 1 || guild.VoiceStates[0].UserID != "654" || guild.VoiceStates[0].ChannelID != "123" || guild.VoiceStates[0].SessionID != "voice-session" {
+		t.Fatalf("expected voice-state sub-cache in guild snapshot, got %+v", guild.VoiceStates)
+	}
+}
+
 func TestDisgoStateCacheMemberFallbackUsesREST(t *testing.T) {
 	fakeClient := &stubDisgoRESTClient{memberResponse: &disgodiscord.Member{GuildID: snowflake.ID(321), User: disgodiscord.User{ID: snowflake.ID(654), Username: "user-654"}}}
 	cache := newDisgoStateCache(&disgobot.Client{Rest: disgorest.New(fakeClient)})

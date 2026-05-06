@@ -77,6 +77,53 @@ func TestDisgoBinderForwardsVoiceServerUpdateToDisgoManager(t *testing.T) {
 	}
 }
 
+func TestDisgoBinderForwardsVoiceStateUpdateToDisgoManager(t *testing.T) {
+	eventManager := &stubDisgoEventManager{}
+	client := &disgobot.Client{EventManager: eventManager}
+	b := newTestBot()
+	manager := &recordingDisgoVoiceManager{}
+	b.ttsDisgoVoiceManager = manager
+
+	bindDisgoBotHandlers(client, b)
+	if len(eventManager.listeners) != 1 {
+		t.Fatalf("expected one disgo listener registration, got %d", len(eventManager.listeners))
+	}
+	adapter, ok := eventManager.listeners[0].(*disgoevents.ListenerAdapter)
+	if !ok {
+		t.Fatalf("expected listener adapter, got %T", eventManager.listeners[0])
+	}
+	if adapter.OnGuildVoiceStateUpdate == nil {
+		t.Fatal("expected voice state update listener to be registered")
+	}
+	channelID := snowflake.ID(3)
+	adapter.OnGuildVoiceStateUpdate(&disgoevents.GuildVoiceStateUpdate{
+		GenericGuildVoiceState: &disgoevents.GenericGuildVoiceState{
+			VoiceState: disgodiscord.VoiceState{
+				GuildID:   snowflake.ID(1),
+				UserID:    snowflake.ID(2),
+				ChannelID: &channelID,
+				SessionID: "session-1",
+			},
+			Member: disgodiscord.Member{
+				GuildID: snowflake.ID(1),
+				User:    disgodiscord.User{ID: snowflake.ID(2), Username: "listener"},
+			},
+		},
+	})
+	if manager.voiceStateUpdates != 1 {
+		t.Fatalf("expected one forwarded disgo voice state update, got %d", manager.voiceStateUpdates)
+	}
+	if manager.lastVoiceState.GuildID != snowflake.ID(1) || manager.lastVoiceState.UserID != snowflake.ID(2) {
+		t.Fatalf("expected forwarded voice state ids 1/2, got %#v", manager.lastVoiceState)
+	}
+	if manager.lastVoiceState.ChannelID == nil || *manager.lastVoiceState.ChannelID != channelID {
+		t.Fatalf("expected forwarded channel id %v, got %#v", channelID, manager.lastVoiceState.ChannelID)
+	}
+	if manager.lastVoiceState.SessionID != "session-1" {
+		t.Fatalf("expected forwarded session id, got %q", manager.lastVoiceState.SessionID)
+	}
+}
+
 func TestTTSVoiceAdapterUsesDisgoManagerWhenAvailable(t *testing.T) {
 	b := newTestBot()
 	manager := &recordingDisgoVoiceManager{joinConn: &recordingDisgoConnection{guildID: "guild-1", channelID: "voice-1", delaySpeaking: true, pendingFrames: 3}}

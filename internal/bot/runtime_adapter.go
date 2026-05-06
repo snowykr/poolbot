@@ -283,7 +283,7 @@ func (r *disgoRuntime) Guild(guildID string) (*legacyGuild, error) {
 	}
 	if r != nil && r.client != nil && r.client.Caches != nil {
 		if guild, ok := r.client.Caches.Guild(id); ok {
-			return convertDisgoValue[legacyGuild](guild)
+			return disgoGuildSnapshot(r.client, guild)
 		}
 	}
 	if r == nil || r.client == nil || r.client.Rest == nil {
@@ -293,7 +293,7 @@ func (r *disgoRuntime) Guild(guildID string) (*legacyGuild, error) {
 	if err != nil {
 		return nil, err
 	}
-	return convertDisgoValue[legacyGuild](guild.Guild)
+	return disgoGuildSnapshot(r.client, guild.Guild)
 }
 
 func (r *disgoRuntime) GuildRoles(guildID string) ([]*legacyRole, error) {

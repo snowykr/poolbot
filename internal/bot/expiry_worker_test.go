@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	disgorest "github.com/disgoorg/disgo/rest"
 	"poolbot/internal/models"
 )
 
@@ -1924,6 +1925,25 @@ func TestClassifyDiscordAPIErrorParsesStatusCodeAPIErrorAndRetryAfter(t *testing
 	}
 	if !info.hasRetryAfter || info.retryAfter != 1750*time.Millisecond {
 		t.Fatalf("expected retry-after 1750ms, got %+v", info)
+	}
+}
+
+func TestClassifyDiscordAPIErrorParsesDisgoTopLevelCode(t *testing.T) {
+	err := &disgorest.Error{
+		Response: &http.Response{StatusCode: http.StatusNotFound},
+		Code:     disgorest.JSONErrorCode(discordErrCodeUnknownMessage),
+		Message:  "Unknown Message",
+	}
+
+	info := classifyDiscordAPIError(err)
+	if !info.hasStatusCode || info.statusCode != http.StatusNotFound {
+		t.Fatalf("expected status code %d, got %+v", http.StatusNotFound, info)
+	}
+	if !info.hasAPICode || info.apiCode != discordErrCodeUnknownMessage {
+		t.Fatalf("expected disgo top-level api code %d, got %+v", discordErrCodeUnknownMessage, info)
+	}
+	if !isDiscordRESTErrorCode(err, discordErrCodeUnknownMessage) {
+		t.Fatalf("expected disgo unknown-message error to match code %d", discordErrCodeUnknownMessage)
 	}
 }
 
