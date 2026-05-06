@@ -177,13 +177,14 @@ func TestNewDisgoBackendBundleBuildsBinder(t *testing.T) {
 	if !ok {
 		t.Fatalf("expected listener adapter, got %T", eventManager.listeners[0])
 	}
-	if adapter.OnGuildJoin == nil || adapter.OnGuildAvailable == nil {
+	if adapter.OnGuildJoin == nil || adapter.OnGuildAvailable == nil || adapter.OnGuildReady == nil {
 		t.Fatal("expected guild lifecycle listeners to be registered")
 	}
 	adapter.OnGuildJoin(&disgoevents.GuildJoin{Guild: disgodiscord.GatewayGuild{RestGuild: disgodiscord.RestGuild{Guild: disgodiscord.Guild{ID: snowflake.ID(123)}}}})
 	adapter.OnGuildAvailable(&disgoevents.GuildAvailable{Guild: disgodiscord.GatewayGuild{RestGuild: disgodiscord.RestGuild{Guild: disgodiscord.Guild{ID: snowflake.ID(456)}}}})
-	if len(startupScheduled) != 2 || startupScheduled[0] != "123" || startupScheduled[1] != "456" {
-		t.Fatalf("expected startup reconcile scheduling for guild join/available, got %#v", startupScheduled)
+	adapter.OnGuildReady(&disgoevents.GuildReady{Guild: disgodiscord.GatewayGuild{RestGuild: disgodiscord.RestGuild{Guild: disgodiscord.Guild{ID: snowflake.ID(789)}}}})
+	if len(startupScheduled) != 3 || startupScheduled[0] != "123" || startupScheduled[1] != "456" || startupScheduled[2] != "789" {
+		t.Fatalf("expected startup reconcile scheduling for unhydrated guild lifecycle snapshots, got %#v", startupScheduled)
 	}
 	if adapter.OnGuildMessageCreate == nil {
 		t.Fatal("expected guild message create listener to be registered")
@@ -269,6 +270,79 @@ func TestNewDisgoBackendBundleBuildsBinder(t *testing.T) {
 		},
 	}); nilBundle == nil || nilBundle.bindHandlers == nil {
 		t.Fatal("expected nil-client bundle to still expose binder slot")
+	}
+}
+
+func TestDisgoGuildLifecycleHydratedSnapshotsUseTTSAccessSnapshotReconcile(t *testing.T) {
+	eventManager := &stubDisgoEventManager{}
+	client := &disgobot.Client{
+		Rest:         disgorest.New(disgorest.NewClient("Bot test-token")),
+		Caches:       disgocache.New(),
+		EventManager: eventManager,
+	}
+	bot := newTestBot()
+	var snapshotScheduled []string
+	bot.scheduleGuildTTSAccessReconcileFn = func(guildID string) {
+		snapshotScheduled = append(snapshotScheduled, guildID)
+	}
+	bot.scheduleGuildTTSAccessStartupReconcileFn = func(guildID string) {
+		t.Fatalf("hydrated disgo guild lifecycle snapshot should not use startup-safe reconcile for guild %s", guildID)
+	}
+
+	bindDisgoBotHandlers(client, bot)
+
+	if len(eventManager.listeners) != 1 {
+		t.Fatalf("expected one disgo listener registration, got %d", len(eventManager.listeners))
+	}
+	adapter, ok := eventManager.listeners[0].(*disgoevents.ListenerAdapter)
+	if !ok {
+		t.Fatalf("expected listener adapter, got %T", eventManager.listeners[0])
+	}
+	if adapter.OnGuildJoin == nil || adapter.OnGuildAvailable == nil || adapter.OnGuildReady == nil {
+		t.Fatal("expected guild lifecycle listeners to be registered")
+	}
+
+	adapter.OnGuildJoin(&disgoevents.GuildJoin{Guild: disgoGatewayGuildSnapshot(123, 321, 654)})
+	adapter.OnGuildAvailable(&disgoevents.GuildAvailable{Guild: disgoGatewayGuildSnapshot(456, 321, 654)})
+	adapter.OnGuildReady(&disgoevents.GuildReady{Guild: disgoGatewayGuildSnapshot(789, 321, 654)})
+
+	expected := []string{"123", "456", "789"}
+	if len(snapshotScheduled) != len(expected) {
+		t.Fatalf("expected hydrated guild lifecycle snapshots to schedule %v, got %#v", expected, snapshotScheduled)
+	}
+	for i, guildID := range expected {
+		if snapshotScheduled[i] != guildID {
+			t.Fatalf("expected hydrated guild lifecycle snapshots to schedule %v, got %#v", expected, snapshotScheduled)
+		}
+	}
+}
+
+func TestNewLegacyGuildFromDisgoGatewayGuildPreservesVoiceSnapshot(t *testing.T) {
+	guild := newLegacyGuildFromDisgoGatewayGuild(disgoGatewayGuildSnapshot(123, 321, 654))
+	if guild == nil {
+		t.Fatal("expected converted guild snapshot")
+	}
+	if guild.ID != "123" {
+		t.Fatalf("expected converted guild ID 123, got %q", guild.ID)
+	}
+	if len(guild.VoiceStates) != 1 {
+		t.Fatalf("expected one converted voice state, got %+v", guild.VoiceStates)
+	}
+	if guild.VoiceStates[0].GuildID != "123" {
+		t.Fatalf("expected missing disgo voice-state guild ID to be normalized, got %+v", guild.VoiceStates[0])
+	}
+	if guild.VoiceStates[0].UserID != "321" || guild.VoiceStates[0].ChannelID != "654" {
+		t.Fatalf("expected converted voice-state user/channel IDs, got %+v", guild.VoiceStates[0])
+	}
+}
+
+func disgoGatewayGuildSnapshot(guildID, userID, channelID snowflake.ID) disgodiscord.GatewayGuild {
+	return disgodiscord.GatewayGuild{
+		RestGuild: disgodiscord.RestGuild{Guild: disgodiscord.Guild{ID: guildID}},
+		VoiceStates: []disgodiscord.VoiceState{{
+			ChannelID: &channelID,
+			UserID:    userID,
+		}},
 	}
 }
 

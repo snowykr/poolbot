@@ -149,13 +149,19 @@ func bindDisgoBotHandlers(client *disgobot.Client, bot *Bot) {
 			if event == nil {
 				return
 			}
-			bot.handleGuildSnapshotEvent(event.Guild.ID.String(), nil)
+			bot.handleGuildSnapshotEvent(event.Guild.ID.String(), newLegacyGuildFromDisgoGatewayGuild(event.Guild))
 		},
 		OnGuildAvailable: func(event *disgoevents.GuildAvailable) {
 			if event == nil {
 				return
 			}
-			bot.handleGuildSnapshotEvent(event.Guild.ID.String(), nil)
+			bot.handleGuildSnapshotEvent(event.Guild.ID.String(), newLegacyGuildFromDisgoGatewayGuild(event.Guild))
+		},
+		OnGuildReady: func(event *disgoevents.GuildReady) {
+			if event == nil {
+				return
+			}
+			bot.handleGuildSnapshotEvent(event.Guild.ID.String(), newLegacyGuildFromDisgoGatewayGuild(event.Guild))
 		},
 		OnVoiceServerUpdate: func(event *disgoevents.VoiceServerUpdate) {
 			if event == nil {
@@ -190,6 +196,31 @@ func bindDisgoBotHandlers(client *disgobot.Client, bot *Bot) {
 			bot.handleApplicationCommandInteractionHandle(newDisgoCommandInteractionHandle(event))
 		},
 	})
+}
+
+func newLegacyGuildFromDisgoGatewayGuild(guild disgodiscord.GatewayGuild) *legacyGuild {
+	converted, err := convertDisgoValue[legacyGuild](guild)
+	if err != nil {
+		return nil
+	}
+
+	guildID := strings.TrimSpace(converted.ID)
+	if guildID == "" && guild.ID != 0 {
+		guildID = guild.ID.String()
+		converted.ID = guildID
+	}
+	for _, voiceState := range converted.VoiceStates {
+		if voiceState != nil && strings.TrimSpace(voiceState.GuildID) == "" {
+			voiceState.GuildID = guildID
+		}
+	}
+	for _, member := range converted.Members {
+		if member != nil && strings.TrimSpace(member.GuildID) == "" {
+			member.GuildID = guildID
+		}
+	}
+
+	return converted
 }
 
 func newDisgoVoiceStateUpdate(event *disgoevents.GuildVoiceStateUpdate) *legacyVoiceStateUpdate {
