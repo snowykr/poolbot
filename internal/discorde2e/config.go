@@ -25,6 +25,7 @@ const (
 type Config struct {
 	SenderToken                string
 	ListenerToken              string
+	ProbeBackend               string
 	SynthBaseURL               string
 	VoiceChannelID             string
 	TextChannelID              string
@@ -49,6 +50,10 @@ func LoadConfig() (*Config, error) {
 	listenerToken := strings.TrimSpace(os.Getenv("TTS_TEST_BOT_TOKEN"))
 	if listenerToken == "" {
 		return nil, fmt.Errorf("TTS_TEST_BOT_TOKEN environment variable is required")
+	}
+	probeBackend, err := normalizeProbeBackend(os.Getenv("TTS_E2E_PROBE_BACKEND"))
+	if err != nil {
+		return nil, fmt.Errorf("TTS_E2E_PROBE_BACKEND environment variable is invalid: %w", err)
 	}
 	voiceChannelID := strings.TrimSpace(os.Getenv("TTS_E2E_VOICE_CHANNEL_ID"))
 	if voiceChannelID == "" {
@@ -99,6 +104,7 @@ func LoadConfig() (*Config, error) {
 	return &Config{
 		SenderToken:                senderToken,
 		ListenerToken:              listenerToken,
+		ProbeBackend:               probeBackend,
 		SynthBaseURL:               synthBaseURL,
 		VoiceChannelID:             voiceChannelID,
 		TextChannelID:              textChannelID,

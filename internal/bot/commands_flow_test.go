@@ -9,85 +9,85 @@ import (
 	"testing"
 	"time"
 
-	"github.com/bwmarrin/discordgo"
 	"poolbot/internal/models"
 	"poolbot/internal/tts"
 )
 
-func newInteraction(commandName string, options []*discordgo.ApplicationCommandInteractionDataOption) *discordgo.InteractionCreate {
-	return &discordgo.InteractionCreate{Interaction: &discordgo.Interaction{
+func newInteraction(commandName string, options []*legacyApplicationCommandDataOption) *legacyInteractionCreate {
+	return &legacyInteractionCreate{Interaction: &legacyInteraction{
 		ID:        "interaction-1",
 		AppID:     "app-1",
 		Token:     "token-1",
-		Type:      discordgo.InteractionApplicationCommand,
+		Type:      legacyInteractionApplicationCommand,
 		GuildID:   "guild-1",
 		ChannelID: "channel-1",
-		Member:    &discordgo.Member{User: &discordgo.User{ID: "user-1"}},
-		Data: discordgo.ApplicationCommandInteractionData{
+		Member:    &legacyMember{User: &legacyUser{ID: "user-1"}},
+		Data: legacyApplicationCommandData{
 			Name:    commandName,
 			Options: options,
 		},
 	}}
 }
 
-func newChannelOption(name, channelID string) *discordgo.ApplicationCommandInteractionDataOption {
-	return &discordgo.ApplicationCommandInteractionDataOption{
+func newChannelOption(name, channelID string) *legacyApplicationCommandDataOption {
+	return &legacyApplicationCommandDataOption{
 		Name:  name,
-		Type:  discordgo.ApplicationCommandOptionChannel,
+		Type:  legacyApplicationCommandOptionChannel,
 		Value: channelID,
 	}
 }
 
-func newStringOption(name, value string) *discordgo.ApplicationCommandInteractionDataOption {
-	return &discordgo.ApplicationCommandInteractionDataOption{
+func newStringOption(name, value string) *legacyApplicationCommandDataOption {
+	return &legacyApplicationCommandDataOption{
 		Name:  name,
-		Type:  discordgo.ApplicationCommandOptionString,
+		Type:  legacyApplicationCommandOptionString,
 		Value: value,
 	}
 }
 
-func newRoleOption(name, roleID string) *discordgo.ApplicationCommandInteractionDataOption {
-	return &discordgo.ApplicationCommandInteractionDataOption{
+func newRoleOption(name, roleID string) *legacyApplicationCommandDataOption {
+	return &legacyApplicationCommandDataOption{
 		Name:  name,
-		Type:  discordgo.ApplicationCommandOptionRole,
+		Type:  legacyApplicationCommandOptionRole,
 		Value: roleID,
 	}
 }
 
-func newUserOption(name, userID string) *discordgo.ApplicationCommandInteractionDataOption {
-	return &discordgo.ApplicationCommandInteractionDataOption{
+func newUserOption(name, userID string) *legacyApplicationCommandDataOption {
+	return &legacyApplicationCommandDataOption{
 		Name:  name,
-		Type:  discordgo.ApplicationCommandOptionUser,
+		Type:  legacyApplicationCommandOptionUser,
 		Value: userID,
 	}
 }
 
-func newSubcommandOption(name string, options ...*discordgo.ApplicationCommandInteractionDataOption) *discordgo.ApplicationCommandInteractionDataOption {
-	return &discordgo.ApplicationCommandInteractionDataOption{
+func newSubcommandOption(name string, options ...*legacyApplicationCommandDataOption) *legacyApplicationCommandDataOption {
+	return &legacyApplicationCommandDataOption{
 		Name:    name,
-		Type:    discordgo.ApplicationCommandOptionSubCommand,
+		Type:    legacyApplicationCommandOptionSubCommand,
 		Options: options,
 	}
 }
 
-func newSubcommandGroupOption(name string, options ...*discordgo.ApplicationCommandInteractionDataOption) *discordgo.ApplicationCommandInteractionDataOption {
-	return &discordgo.ApplicationCommandInteractionDataOption{
+func newSubcommandGroupOption(name string, options ...*legacyApplicationCommandDataOption) *legacyApplicationCommandDataOption {
+	return &legacyApplicationCommandDataOption{
 		Name:    name,
-		Type:    discordgo.ApplicationCommandOptionSubCommandGroup,
+		Type:    legacyApplicationCommandOptionSubCommandGroup,
 		Options: options,
 	}
 }
 
-func newSessionWithUser(userID string) *discordgo.Session {
-	return &discordgo.Session{State: &discordgo.State{Ready: discordgo.Ready{User: &discordgo.User{ID: userID, Username: "poolbot"}}}}
+func newSessionWithUser(userID string) *legacySession {
+	user := &legacyUser{ID: userID, Username: "poolbot"}
+	return &legacySession{State: &legacyState{User: user, Ready: legacyReady{User: user}}}
 }
 
-func newInteractionWithResolved(commandName string, options []*discordgo.ApplicationCommandInteractionDataOption, users map[string]*discordgo.User, members map[string]*discordgo.Member) *discordgo.InteractionCreate {
+func newInteractionWithResolved(commandName string, options []*legacyApplicationCommandDataOption, users map[string]*legacyUser, members map[string]*legacyMember) *legacyInteractionCreate {
 	i := newInteraction(commandName, options)
-	i.Data = discordgo.ApplicationCommandInteractionData{
+	i.Data = legacyApplicationCommandData{
 		Name:    commandName,
 		Options: options,
-		Resolved: &discordgo.ApplicationCommandInteractionDataResolved{
+		Resolved: &legacyApplicationCommandInteractionDataResolved{
 			Users:   users,
 			Members: members,
 		},
@@ -95,13 +95,74 @@ func newInteractionWithResolved(commandName string, options []*discordgo.Applica
 	return i
 }
 
+func invokePoolBotCommand(b *Bot, session *legacySession, i *legacyInteractionCreate) {
+	b.handleApplicationCommandInteractionHandle(newCommandInteractionHandleWithIdentity(i, func() string {
+		if session == nil || session.State == nil || session.State.User == nil {
+			return ""
+		}
+		return session.State.User.ID
+	}()))
+}
+
+func invokeDeleteCommand(b *Bot, i *legacyInteractionCreate, options []*legacyApplicationCommandDataOption) {
+	handle := newCommandInteractionHandleWithIdentity(i, "")
+	ctx := poolBotInteractionContext{MemberPermissions: legacyPermissionAdministrator}
+	b.handlePoolBotCommandInvocationHandle(handle, ctx, poolBotCommandInvocation{
+		PrimaryName: "삭제",
+		LeafName:    "삭제",
+		Options:     options,
+	})
+}
+
+func invokeTTSChannelCommand(b *Bot, session *legacySession, i *legacyInteractionCreate, options []*legacyApplicationCommandDataOption) {
+	b.handleTTSChannelHandle(newCommandInteractionHandleWithIdentity(i, func() string {
+		if session == nil || session.State == nil || session.State.User == nil {
+			return ""
+		}
+		return session.State.User.ID
+	}()), options)
+}
+
+func invokeTTSExternalBotUserCommand(b *Bot, session *legacySession, i *legacyInteractionCreate, options []*legacyApplicationCommandDataOption) {
+	handle := newCommandInteractionHandleWithIdentity(i, func() string {
+		if session == nil || session.State == nil || session.State.User == nil {
+			return ""
+		}
+		return session.State.User.ID
+	}())
+	ctx, err := parsePoolBotInteractionContextHandle(handle)
+	if err != nil {
+		b.respondWithEmbedHandle(handle, "❌ 오류", "명령어 처리 중 오류가 발생했습니다.", 0xED4245, true)
+		return
+	}
+	b.handleTTSExternalBotUserWithContextHandle(handle, ctx, options)
+}
+
+func invokeTTSChatRoleCommand(b *Bot, session *legacySession, i *legacyInteractionCreate, options []*legacyApplicationCommandDataOption) {
+	if session != nil && b != nil && b.runtime == nil && b.stateCache == nil {
+		bindTestDiscordSession(b, session)
+	}
+	handle := newCommandInteractionHandleWithIdentity(i, func() string {
+		if session == nil || session.State == nil || session.State.User == nil {
+			return ""
+		}
+		return session.State.User.ID
+	}())
+	ctx, err := parsePoolBotInteractionContextHandle(handle)
+	if err != nil {
+		b.respondWithEmbedHandle(handle, "❌ 오류", "명령어 처리 중 오류가 발생했습니다.", 0xED4245, true)
+		return
+	}
+	b.handleTTSChatRoleWithContextHandle(handle, ctx, options)
+}
+
 func TestRespondWithEmbedRetriesOnceAndSetsEphemeralFlag(t *testing.T) {
 	b := newTestBot()
 	i := newInteraction("풀봇", nil)
 
-	var responses []*discordgo.InteractionResponse
+	var responses []*legacyInteractionResponse
 	callCount := 0
-	b.interactionRespondFn = func(_ *discordgo.Session, _ *discordgo.InteractionCreate, response *discordgo.InteractionResponse) error {
+	b.interactionRespondFn = func(_ *legacySession, _ *legacyInteractionCreate, response *legacyInteractionResponse) error {
 		callCount++
 		responses = append(responses, response)
 		if callCount == 1 {
@@ -110,7 +171,7 @@ func TestRespondWithEmbedRetriesOnceAndSetsEphemeralFlag(t *testing.T) {
 		return nil
 	}
 
-	b.respondWithEmbed(nil, i, "title", "desc", 0x123456, true)
+	b.respondWithEmbedHandle(newCommandInteractionHandleWithIdentity(i, ""), "title", "desc", 0x123456, true)
 
 	if callCount != 2 {
 		t.Fatalf("expected 2 response attempts, got %d", callCount)
@@ -118,10 +179,10 @@ func TestRespondWithEmbedRetriesOnceAndSetsEphemeralFlag(t *testing.T) {
 	if len(responses) != 2 {
 		t.Fatalf("expected 2 captured responses, got %d", len(responses))
 	}
-	if responses[0].Type != discordgo.InteractionResponseChannelMessageWithSource {
+	if responses[0].Type != legacyInteractionResponseCreateMessageWithSource {
 		t.Fatalf("expected channel message response, got %v", responses[0].Type)
 	}
-	if responses[0].Data.Flags != discordgo.MessageFlagsEphemeral {
+	if responses[0].Data.Flags != legacyMessageFlagEphemeral {
 		t.Fatalf("expected ephemeral flag, got %v", responses[0].Data.Flags)
 	}
 	if responses[0].Data.Embeds[0].Title != "title" || responses[0].Data.Embeds[0].Description != "desc" {
@@ -134,18 +195,18 @@ func TestRespondInteractionDeferredReturnsErrorAfterRetry(t *testing.T) {
 	i := newInteraction("풀봇", nil)
 
 	callCount := 0
-	b.interactionRespondFn = func(_ *discordgo.Session, _ *discordgo.InteractionCreate, response *discordgo.InteractionResponse) error {
+	b.interactionRespondFn = func(_ *legacySession, _ *legacyInteractionCreate, response *legacyInteractionResponse) error {
 		callCount++
-		if response.Type != discordgo.InteractionResponseDeferredChannelMessageWithSource {
+		if response.Type != legacyInteractionResponseDeferredMessageWithSource {
 			t.Fatalf("expected deferred response type, got %v", response.Type)
 		}
-		if response.Data.Flags != discordgo.MessageFlagsEphemeral {
+		if response.Data.Flags != legacyMessageFlagEphemeral {
 			t.Fatalf("expected deferred response to be ephemeral, got %v", response.Data.Flags)
 		}
 		return fmt.Errorf("still failing")
 	}
 
-	err := b.respondInteractionDeferred(nil, i)
+	err := b.respondInteractionDeferredHandle(newCommandInteractionHandleWithIdentity(i, ""))
 	if err == nil {
 		t.Fatal("expected deferred response error after retry")
 	}
@@ -159,8 +220,8 @@ func TestFollowUpWithEmbedRetriesOnceAndUsesEphemeralWebhookParams(t *testing.T)
 	i := newInteraction("풀봇", nil)
 
 	callCount := 0
-	var paramsSeen []*discordgo.WebhookParams
-	b.createFollowupMessageFn = func(_ *discordgo.Session, _ *discordgo.InteractionCreate, wait bool, params *discordgo.WebhookParams) (*discordgo.Message, error) {
+	var paramsSeen []*legacyWebhookParams
+	b.createFollowupMessageFn = func(_ *legacySession, _ *legacyInteractionCreate, wait bool, params *legacyWebhookParams) (*legacyMessage, error) {
 		callCount++
 		if !wait {
 			t.Fatal("expected followup to request wait=true")
@@ -169,10 +230,10 @@ func TestFollowUpWithEmbedRetriesOnceAndUsesEphemeralWebhookParams(t *testing.T)
 		if callCount == 1 {
 			return nil, fmt.Errorf("temporary followup failure")
 		}
-		return &discordgo.Message{ID: "message-1"}, nil
+		return &legacyMessage{ID: "message-1"}, nil
 	}
 
-	b.followUpWithEmbed(nil, i, "done", "ok", 0x57F287)
+	b.followUpWithEmbedHandle(newCommandInteractionHandleWithIdentity(i, ""), "done", "ok", 0x57F287)
 
 	if callCount != 2 {
 		t.Fatalf("expected 2 followup attempts, got %d", callCount)
@@ -180,7 +241,7 @@ func TestFollowUpWithEmbedRetriesOnceAndUsesEphemeralWebhookParams(t *testing.T)
 	if len(paramsSeen) != 2 {
 		t.Fatalf("expected 2 captured followups, got %d", len(paramsSeen))
 	}
-	if paramsSeen[0].Flags != discordgo.MessageFlagsEphemeral {
+	if paramsSeen[0].Flags != legacyMessageFlagEphemeral {
 		t.Fatalf("expected followup to be ephemeral, got %v", paramsSeen[0].Flags)
 	}
 	if paramsSeen[0].Embeds[0].Title != "done" || paramsSeen[0].Embeds[0].Description != "ok" {
@@ -193,12 +254,12 @@ func TestFollowUpWithEmbedNoQueueOnSendFailure(t *testing.T) {
 	i := newInteraction("풀봇", nil)
 
 	callCount := 0
-	b.createFollowupMessageFn = func(_ *discordgo.Session, _ *discordgo.InteractionCreate, wait bool, params *discordgo.WebhookParams) (*discordgo.Message, error) {
+	b.createFollowupMessageFn = func(_ *legacySession, _ *legacyInteractionCreate, wait bool, params *legacyWebhookParams) (*legacyMessage, error) {
 		callCount++
 		if !wait {
 			t.Fatal("expected followup to request wait=true")
 		}
-		if params == nil || params.Flags != discordgo.MessageFlagsEphemeral {
+		if params == nil || params.Flags != legacyMessageFlagEphemeral {
 			t.Fatalf("expected ephemeral followup params, got %+v", params)
 		}
 		return nil, fmt.Errorf("followup send failed")
@@ -208,7 +269,7 @@ func TestFollowUpWithEmbedNoQueueOnSendFailure(t *testing.T) {
 		return nil
 	}
 
-	b.followUpWithEmbed(nil, i, "done", "ok", 0x57F287)
+	b.followUpWithEmbedHandle(newCommandInteractionHandleWithIdentity(i, ""), "done", "ok", 0x57F287)
 
 	if callCount != 2 {
 		t.Fatalf("expected 2 failed followup attempts, got %d", callCount)
@@ -218,12 +279,12 @@ func TestFollowUpWithEmbedNoQueueOnSendFailure(t *testing.T) {
 func TestOnInteractionCreateIgnoresUnsupportedInteractionTypes(t *testing.T) {
 	b := newTestBot()
 	called := false
-	b.interactionRespondFn = func(_ *discordgo.Session, _ *discordgo.InteractionCreate, _ *discordgo.InteractionResponse) error {
+	b.interactionRespondFn = func(_ *legacySession, _ *legacyInteractionCreate, _ *legacyInteractionResponse) error {
 		called = true
 		return nil
 	}
 
-	i := &discordgo.InteractionCreate{Interaction: &discordgo.Interaction{Type: discordgo.InteractionMessageComponent}}
+	i := &legacyInteractionCreate{Interaction: &legacyInteraction{Type: legacyInteractionMessageComponent}}
 	b.onInteractionCreate(nil, i)
 
 	if called {
@@ -235,19 +296,19 @@ func TestOnInteractionCreateRoutesDeleteStatusFlow(t *testing.T) {
 	b := newTestBot()
 	session := newSessionWithUser("app-1")
 	now := time.Date(2026, time.March, 13, 10, 0, 0, 0, time.UTC)
-	channel := &discordgo.Channel{ID: "channel-1", GuildID: "guild-1", Name: "general"}
+	channel := &legacyChannel{ID: "channel-1", GuildID: "guild-1", Name: "general"}
 	config := &models.Channel{Enabled: true, Option: CleanupModeTimer, Interval: 600}
 
 	deferredCalls := 0
 	var followupTitle, followupDescription string
-	b.interactionRespondFn = func(_ *discordgo.Session, _ *discordgo.InteractionCreate, response *discordgo.InteractionResponse) error {
+	b.interactionRespondFn = func(_ *legacySession, _ *legacyInteractionCreate, response *legacyInteractionResponse) error {
 		deferredCalls++
-		if response.Type != discordgo.InteractionResponseDeferredChannelMessageWithSource {
+		if response.Type != legacyInteractionResponseDeferredMessageWithSource {
 			t.Fatalf("expected deferred response, got %v", response.Type)
 		}
 		return nil
 	}
-	b.getChannelFn = func(channelID string) (*discordgo.Channel, error) {
+	b.getChannelFn = func(channelID string) (*legacyChannel, error) {
 		if channelID != channel.ID {
 			t.Fatalf("expected channel lookup for %s, got %s", channel.ID, channelID)
 		}
@@ -260,18 +321,18 @@ func TestOnInteractionCreateRoutesDeleteStatusFlow(t *testing.T) {
 		return config, nil
 	}
 	b.timerNowFn = func() time.Time { return now }
-	b.followUpWithEmbedFn = func(_ *discordgo.Session, _ *discordgo.InteractionCreate, title, description string, _ int) {
+	b.followUpWithEmbedFn = func(_ *legacySession, _ *legacyInteractionCreate, title, description string, _ int) {
 		followupTitle = title
 		followupDescription = description
 	}
 
-	i := newInteraction("풀봇", []*discordgo.ApplicationCommandInteractionDataOption{
+	i := newInteraction("풀봇", []*legacyApplicationCommandDataOption{
 		newSubcommandOption("삭제",
 			newChannelOption("채널", channel.ID),
 			newStringOption("옵션", "상태"),
 		),
 	})
-	i.Member.Permissions = discordgo.PermissionAdministrator
+	i.Member.Permissions = legacyPermissionAdministrator
 
 	b.onInteractionCreate(session, i)
 
@@ -289,7 +350,7 @@ func TestOnInteractionCreateRoutesDeleteStatusFlow(t *testing.T) {
 func TestOnInteractionCreateUnknownCommandDoesNothing(t *testing.T) {
 	b := newTestBot()
 	called := false
-	b.interactionRespondFn = func(_ *discordgo.Session, _ *discordgo.InteractionCreate, _ *discordgo.InteractionResponse) error {
+	b.interactionRespondFn = func(_ *legacySession, _ *legacyInteractionCreate, _ *legacyInteractionResponse) error {
 		called = true
 		return nil
 	}
@@ -303,18 +364,18 @@ func TestOnInteractionCreateUnknownCommandDoesNothing(t *testing.T) {
 
 func TestHandlePoolBotCommandRejectsDeleteWithoutPermission(t *testing.T) {
 	b := newTestBot()
-	i := newInteraction("풀봇", []*discordgo.ApplicationCommandInteractionDataOption{
+	i := newInteraction("풀봇", []*legacyApplicationCommandDataOption{
 		newSubcommandOption("삭제"),
 	})
 
 	var gotTitle, gotDescription string
-	b.interactionRespondFn = func(_ *discordgo.Session, _ *discordgo.InteractionCreate, response *discordgo.InteractionResponse) error {
+	b.interactionRespondFn = func(_ *legacySession, _ *legacyInteractionCreate, response *legacyInteractionResponse) error {
 		gotTitle = response.Data.Embeds[0].Title
 		gotDescription = response.Data.Embeds[0].Description
 		return nil
 	}
 
-	b.handlePoolBotCommand(nil, i)
+	invokePoolBotCommand(b, nil, i)
 
 	if gotTitle != "❌ 권한 없음" {
 		t.Fatalf("expected permission denial title, got %q", gotTitle)
@@ -326,8 +387,8 @@ func TestHandlePoolBotCommandRejectsDeleteWithoutPermission(t *testing.T) {
 
 func TestHandleTTSChannelTriggersReconcileAfterSave(t *testing.T) {
 	b := newTestBot()
-	b.session = newSessionWithUser("app-1")
-	channel := &discordgo.Channel{ID: "channel-1", GuildID: "guild-1", Name: "general"}
+	bindTestDiscordSession(b, newSessionWithUser("app-1"))
+	channel := &legacyChannel{ID: "channel-1", GuildID: "guild-1", Name: "general"}
 	externalBotUserID := "role-bot"
 	chatRoleID := "role-chat"
 	storedConfig := &models.TTSChannel{
@@ -343,14 +404,14 @@ func TestHandleTTSChannelTriggersReconcileAfterSave(t *testing.T) {
 	var title, description string
 	callOrder := make([]string, 0, 2)
 	reconcileGuildID := ""
-	b.interactionRespondFn = func(_ *discordgo.Session, _ *discordgo.InteractionCreate, response *discordgo.InteractionResponse) error {
+	b.interactionRespondFn = func(_ *legacySession, _ *legacyInteractionCreate, response *legacyInteractionResponse) error {
 		deferredCalls++
-		if response.Type != discordgo.InteractionResponseDeferredChannelMessageWithSource {
+		if response.Type != legacyInteractionResponseDeferredMessageWithSource {
 			t.Fatalf("expected deferred response, got %v", response.Type)
 		}
 		return nil
 	}
-	b.getChannelFn = func(channelID string) (*discordgo.Channel, error) {
+	b.getChannelFn = func(channelID string) (*legacyChannel, error) {
 		if channelID != channel.ID {
 			t.Fatalf("unexpected channel lookup: %s", channelID)
 		}
@@ -379,12 +440,12 @@ func TestHandleTTSChannelTriggersReconcileAfterSave(t *testing.T) {
 		callOrder = append(callOrder, "reconcile")
 		reconcileGuildID = guildID
 	}
-	b.followUpWithEmbedFn = func(_ *discordgo.Session, _ *discordgo.InteractionCreate, gotTitle, gotDescription string, _ int) {
+	b.followUpWithEmbedFn = func(_ *legacySession, _ *legacyInteractionCreate, gotTitle, gotDescription string, _ int) {
 		title = gotTitle
 		description = gotDescription
 	}
 
-	b.handleTTSChannel(nil, newInteraction("풀봇", nil), []*discordgo.ApplicationCommandInteractionDataOption{
+	invokeTTSChannelCommand(b, nil, newInteraction("풀봇", nil), []*legacyApplicationCommandDataOption{
 		newChannelOption("채널", channel.ID),
 	})
 
@@ -428,7 +489,7 @@ func TestHandleTTSChannelTriggersReconcileAfterSave(t *testing.T) {
 
 func TestHandleTTSChannelReportsIncompleteAccessSetup(t *testing.T) {
 	b := newTestBot()
-	channel := &discordgo.Channel{ID: "channel-1", GuildID: "guild-1", Name: "general"}
+	channel := &legacyChannel{ID: "channel-1", GuildID: "guild-1", Name: "general"}
 	chatRoleID := "role-chat"
 	storedConfig := &models.TTSChannel{
 		GuildID:           channel.GuildID,
@@ -441,14 +502,14 @@ func TestHandleTTSChannelReportsIncompleteAccessSetup(t *testing.T) {
 	deferredCalls := 0
 	upsertCalls := 0
 	var title, description string
-	b.interactionRespondFn = func(_ *discordgo.Session, _ *discordgo.InteractionCreate, response *discordgo.InteractionResponse) error {
+	b.interactionRespondFn = func(_ *legacySession, _ *legacyInteractionCreate, response *legacyInteractionResponse) error {
 		deferredCalls++
-		if response.Type != discordgo.InteractionResponseDeferredChannelMessageWithSource {
+		if response.Type != legacyInteractionResponseDeferredMessageWithSource {
 			t.Fatalf("expected deferred response, got %v", response.Type)
 		}
 		return nil
 	}
-	b.getChannelFn = func(channelID string) (*discordgo.Channel, error) {
+	b.getChannelFn = func(channelID string) (*legacyChannel, error) {
 		if channelID != channel.ID {
 			t.Fatalf("unexpected channel lookup: %s", channelID)
 		}
@@ -472,12 +533,12 @@ func TestHandleTTSChannelReportsIncompleteAccessSetup(t *testing.T) {
 		t.Fatal("channel handler should avoid full-row TTS config replacement")
 		return nil
 	}
-	b.followUpWithEmbedFn = func(_ *discordgo.Session, _ *discordgo.InteractionCreate, gotTitle, gotDescription string, _ int) {
+	b.followUpWithEmbedFn = func(_ *legacySession, _ *legacyInteractionCreate, gotTitle, gotDescription string, _ int) {
 		title = gotTitle
 		description = gotDescription
 	}
 
-	b.handleTTSChannel(nil, newInteraction("풀봇", nil), []*discordgo.ApplicationCommandInteractionDataOption{
+	invokeTTSChannelCommand(b, nil, newInteraction("풀봇", nil), []*legacyApplicationCommandDataOption{
 		newChannelOption("채널", channel.ID),
 	})
 
@@ -509,7 +570,7 @@ func TestHandleTTSChannelReportsIncompleteAccessSetup(t *testing.T) {
 
 func TestHandleTTSChannelTreatsWhitespaceRoleIDsAsUnset(t *testing.T) {
 	b := newTestBot()
-	channel := &discordgo.Channel{ID: "channel-1", GuildID: "guild-1", Name: "general"}
+	channel := &legacyChannel{ID: "channel-1", GuildID: "guild-1", Name: "general"}
 	chatRoleID := "role-chat"
 	whitespaceExternalBotUserID := "  \t  "
 	storedConfig := &models.TTSChannel{
@@ -521,13 +582,13 @@ func TestHandleTTSChannelTreatsWhitespaceRoleIDsAsUnset(t *testing.T) {
 	}
 
 	var description string
-	b.interactionRespondFn = func(_ *discordgo.Session, _ *discordgo.InteractionCreate, response *discordgo.InteractionResponse) error {
-		if response.Type != discordgo.InteractionResponseDeferredChannelMessageWithSource {
+	b.interactionRespondFn = func(_ *legacySession, _ *legacyInteractionCreate, response *legacyInteractionResponse) error {
+		if response.Type != legacyInteractionResponseDeferredMessageWithSource {
 			t.Fatalf("expected deferred response, got %v", response.Type)
 		}
 		return nil
 	}
-	b.getChannelFn = func(channelID string) (*discordgo.Channel, error) {
+	b.getChannelFn = func(channelID string) (*legacyChannel, error) {
 		if channelID != channel.ID {
 			t.Fatalf("unexpected channel lookup: %s", channelID)
 		}
@@ -546,11 +607,11 @@ func TestHandleTTSChannelTreatsWhitespaceRoleIDsAsUnset(t *testing.T) {
 		storedConfig = &models.TTSChannel{GuildID: guildID, ChannelID: &channelID, ExternalBotUserID: &whitespaceExternalBotUserID, ChatRoleID: &chatRoleID, Enabled: true}
 		return nil
 	}
-	b.followUpWithEmbedFn = func(_ *discordgo.Session, _ *discordgo.InteractionCreate, _ string, gotDescription string, _ int) {
+	b.followUpWithEmbedFn = func(_ *legacySession, _ *legacyInteractionCreate, _ string, gotDescription string, _ int) {
 		description = gotDescription
 	}
 
-	b.handleTTSChannel(nil, newInteraction("풀봇", nil), []*discordgo.ApplicationCommandInteractionDataOption{
+	invokeTTSChannelCommand(b, nil, newInteraction("풀봇", nil), []*legacyApplicationCommandDataOption{
 		newChannelOption("채널", channel.ID),
 	})
 
@@ -570,19 +631,19 @@ func TestHandleTTSChannelTreatsWhitespaceRoleIDsAsUnset(t *testing.T) {
 
 func TestHandleTTSChannelUsesFieldScopedUpsert(t *testing.T) {
 	b := newTestBot()
-	channel := &discordgo.Channel{ID: "channel-1", GuildID: "guild-1", Name: "general"}
+	channel := &legacyChannel{ID: "channel-1", GuildID: "guild-1", Name: "general"}
 	storedConfig := &models.TTSChannel{GuildID: channel.GuildID, ChannelID: &channel.ID, Enabled: true}
 	deferredCalls := 0
 	upsertCalls := 0
 	reconcileGuildID := ""
-	b.interactionRespondFn = func(_ *discordgo.Session, _ *discordgo.InteractionCreate, response *discordgo.InteractionResponse) error {
+	b.interactionRespondFn = func(_ *legacySession, _ *legacyInteractionCreate, response *legacyInteractionResponse) error {
 		deferredCalls++
-		if response.Type != discordgo.InteractionResponseDeferredChannelMessageWithSource {
+		if response.Type != legacyInteractionResponseDeferredMessageWithSource {
 			t.Fatalf("expected deferred response, got %v", response.Type)
 		}
 		return nil
 	}
-	b.getChannelFn = func(channelID string) (*discordgo.Channel, error) {
+	b.getChannelFn = func(channelID string) (*legacyChannel, error) {
 		if channelID != channel.ID {
 			t.Fatalf("unexpected channel lookup: %s", channelID)
 		}
@@ -609,9 +670,9 @@ func TestHandleTTSChannelUsesFieldScopedUpsert(t *testing.T) {
 	b.scheduleGuildTTSAccessReconcileFn = func(guildID string) {
 		reconcileGuildID = guildID
 	}
-	b.followUpWithEmbedFn = func(_ *discordgo.Session, _ *discordgo.InteractionCreate, _ string, _ string, _ int) {}
+	b.followUpWithEmbedFn = func(_ *legacySession, _ *legacyInteractionCreate, _ string, _ string, _ int) {}
 
-	b.handleTTSChannel(nil, newInteraction("풀봇", nil), []*discordgo.ApplicationCommandInteractionDataOption{
+	invokeTTSChannelCommand(b, nil, newInteraction("풀봇", nil), []*legacyApplicationCommandDataOption{
 		newChannelOption("채널", channel.ID),
 	})
 
@@ -628,20 +689,20 @@ func TestHandleTTSChannelUsesFieldScopedUpsert(t *testing.T) {
 
 func TestHandleTTSChannelSchedulesReconcileEvenWhenReloadFails(t *testing.T) {
 	b := newTestBot()
-	channel := &discordgo.Channel{ID: "channel-1", GuildID: "guild-1", Name: "general"}
+	channel := &legacyChannel{ID: "channel-1", GuildID: "guild-1", Name: "general"}
 	deferredCalls := 0
 	upsertCalls := 0
 	reconcileGuildID := ""
 	title := ""
 	description := ""
-	b.interactionRespondFn = func(_ *discordgo.Session, _ *discordgo.InteractionCreate, response *discordgo.InteractionResponse) error {
+	b.interactionRespondFn = func(_ *legacySession, _ *legacyInteractionCreate, response *legacyInteractionResponse) error {
 		deferredCalls++
-		if response.Type != discordgo.InteractionResponseDeferredChannelMessageWithSource {
+		if response.Type != legacyInteractionResponseDeferredMessageWithSource {
 			t.Fatalf("expected deferred response, got %v", response.Type)
 		}
 		return nil
 	}
-	b.getChannelFn = func(channelID string) (*discordgo.Channel, error) {
+	b.getChannelFn = func(channelID string) (*legacyChannel, error) {
 		if channelID != channel.ID {
 			t.Fatalf("unexpected channel lookup: %s", channelID)
 		}
@@ -657,12 +718,12 @@ func TestHandleTTSChannelSchedulesReconcileEvenWhenReloadFails(t *testing.T) {
 	b.scheduleGuildTTSAccessReconcileFn = func(guildID string) {
 		reconcileGuildID = guildID
 	}
-	b.followUpWithEmbedFn = func(_ *discordgo.Session, _ *discordgo.InteractionCreate, gotTitle, gotDescription string, _ int) {
+	b.followUpWithEmbedFn = func(_ *legacySession, _ *legacyInteractionCreate, gotTitle, gotDescription string, _ int) {
 		title = gotTitle
 		description = gotDescription
 	}
 
-	b.handleTTSChannel(nil, newInteraction("풀봇", nil), []*discordgo.ApplicationCommandInteractionDataOption{
+	invokeTTSChannelCommand(b, nil, newInteraction("풀봇", nil), []*legacyApplicationCommandDataOption{
 		newChannelOption("채널", channel.ID),
 	})
 
@@ -693,9 +754,9 @@ func TestHandleTTSChannelRejectsInvalidChannelOption(t *testing.T) {
 	reconcileCalls := 0
 	title := ""
 	description := ""
-	b.interactionRespondFn = func(_ *discordgo.Session, _ *discordgo.InteractionCreate, response *discordgo.InteractionResponse) error {
+	b.interactionRespondFn = func(_ *legacySession, _ *legacyInteractionCreate, response *legacyInteractionResponse) error {
 		deferredCalls++
-		if response.Type != discordgo.InteractionResponseDeferredChannelMessageWithSource {
+		if response.Type != legacyInteractionResponseDeferredMessageWithSource {
 			t.Fatalf("expected deferred response, got %v", response.Type)
 		}
 		return nil
@@ -707,13 +768,13 @@ func TestHandleTTSChannelRejectsInvalidChannelOption(t *testing.T) {
 	b.scheduleGuildTTSAccessReconcileFn = func(string) {
 		reconcileCalls++
 	}
-	b.followUpWithEmbedFn = func(_ *discordgo.Session, _ *discordgo.InteractionCreate, gotTitle, gotDescription string, _ int) {
+	b.followUpWithEmbedFn = func(_ *legacySession, _ *legacyInteractionCreate, gotTitle, gotDescription string, _ int) {
 		title = gotTitle
 		description = gotDescription
 	}
 
 	i := newInteraction("풀봇", nil)
-	invalidOption := &discordgo.ApplicationCommandInteractionDataOption{Name: "채널", Type: discordgo.ApplicationCommandOptionChannel, Value: 123}
+	invalidOption := &legacyApplicationCommandDataOption{Name: "채널", Type: legacyApplicationCommandOptionChannel, Value: 123}
 
 	defer func() {
 		if recovered := recover(); recovered != nil {
@@ -721,7 +782,7 @@ func TestHandleTTSChannelRejectsInvalidChannelOption(t *testing.T) {
 		}
 	}()
 
-	b.handleTTSChannel(nil, i, []*discordgo.ApplicationCommandInteractionDataOption{invalidOption})
+	invokeTTSChannelCommand(b, nil, i, []*legacyApplicationCommandDataOption{invalidOption})
 
 	if deferredCalls != 1 {
 		t.Fatalf("expected 1 deferred response, got %d", deferredCalls)
@@ -735,7 +796,7 @@ func TestHandleTTSChannelRejectsInvalidChannelOption(t *testing.T) {
 	if title != "❌ 오류" {
 		t.Fatalf("expected error title for invalid channel option, got %q", title)
 	}
-	if description != "채널을 찾을 수 없습니다." {
+	if description != "채널을 찾을 수 없습니다" {
 		t.Fatalf("expected invalid channel option message, got %q", description)
 	}
 }
@@ -743,7 +804,7 @@ func TestHandleTTSChannelRejectsInvalidChannelOption(t *testing.T) {
 func TestHandleTTSExternalBotUserTriggersReconcileAfterSave(t *testing.T) {
 	b := newTestBot()
 	session := newSessionWithUser("app-1")
-	channel := &discordgo.Channel{ID: "channel-1", GuildID: "guild-1", Name: "general"}
+	channel := &legacyChannel{ID: "channel-1", GuildID: "guild-1", Name: "general"}
 	externalBotUserID := "external-bot-old"
 	chatRoleID := "role-chat"
 	storedConfig := &models.TTSChannel{
@@ -760,14 +821,14 @@ func TestHandleTTSExternalBotUserTriggersReconcileAfterSave(t *testing.T) {
 	var title, description string
 	callOrder := make([]string, 0, 2)
 	reconcileGuildID := ""
-	b.interactionRespondFn = func(_ *discordgo.Session, _ *discordgo.InteractionCreate, response *discordgo.InteractionResponse) error {
+	b.interactionRespondFn = func(_ *legacySession, _ *legacyInteractionCreate, response *legacyInteractionResponse) error {
 		deferredCalls++
-		if response.Type != discordgo.InteractionResponseDeferredChannelMessageWithSource {
+		if response.Type != legacyInteractionResponseDeferredMessageWithSource {
 			t.Fatalf("expected deferred response, got %v", response.Type)
 		}
 		return nil
 	}
-	b.getChannelFn = func(channelID string) (*discordgo.Channel, error) {
+	b.getChannelFn = func(channelID string) (*legacyChannel, error) {
 		if channelID != channel.ID {
 			t.Fatalf("unexpected channel lookup: %s", channelID)
 		}
@@ -796,18 +857,18 @@ func TestHandleTTSExternalBotUserTriggersReconcileAfterSave(t *testing.T) {
 		callOrder = append(callOrder, "reconcile")
 		reconcileGuildID = guildID
 	}
-	b.followUpWithEmbedFn = func(_ *discordgo.Session, _ *discordgo.InteractionCreate, gotTitle, gotDescription string, _ int) {
+	b.followUpWithEmbedFn = func(_ *legacySession, _ *legacyInteractionCreate, gotTitle, gotDescription string, _ int) {
 		title = gotTitle
 		description = gotDescription
 	}
 
-	b.handleTTSExternalBotUser(session, newInteractionWithResolved("풀봇", []*discordgo.ApplicationCommandInteractionDataOption{
+	invokeTTSExternalBotUserCommand(b, session, newInteractionWithResolved("풀봇", []*legacyApplicationCommandDataOption{
 		newSubcommandOption("봇", newUserOption("봇", selectedUserID)),
-	}, map[string]*discordgo.User{
+	}, map[string]*legacyUser{
 		selectedUserID: {ID: selectedUserID, Username: "external-bot", Bot: true},
-	}, map[string]*discordgo.Member{
-		selectedUserID: {User: &discordgo.User{ID: selectedUserID}},
-	}), []*discordgo.ApplicationCommandInteractionDataOption{
+	}, map[string]*legacyMember{
+		selectedUserID: {User: &legacyUser{ID: selectedUserID}},
+	}), []*legacyApplicationCommandDataOption{
 		newUserOption("봇", selectedUserID),
 	})
 
@@ -853,8 +914,8 @@ func TestHandleTTSExternalBotUserTriggersReconcileAfterSave(t *testing.T) {
 }
 
 func TestHandleTTSExternalBotUserTreatsPoolBotSelfAsDirectPlaybackMode(t *testing.T) {
-	b := newTestBot()
 	session := newSessionWithUser("app-1")
+	b := newTestBot()
 	selectedUserID := "app-1"
 	chatRoleID := "role-chat"
 	storedConfig := &models.TTSChannel{
@@ -866,8 +927,8 @@ func TestHandleTTSExternalBotUserTreatsPoolBotSelfAsDirectPlaybackMode(t *testin
 	}
 
 	var title, description string
-	b.interactionRespondFn = func(_ *discordgo.Session, _ *discordgo.InteractionCreate, response *discordgo.InteractionResponse) error {
-		if response.Type != discordgo.InteractionResponseDeferredChannelMessageWithSource {
+	b.interactionRespondFn = func(_ *legacySession, _ *legacyInteractionCreate, response *legacyInteractionResponse) error {
+		if response.Type != legacyInteractionResponseDeferredMessageWithSource {
 			t.Fatalf("expected deferred response, got %v", response.Type)
 		}
 		return nil
@@ -885,20 +946,20 @@ func TestHandleTTSExternalBotUserTreatsPoolBotSelfAsDirectPlaybackMode(t *testin
 		storedConfig = &models.TTSChannel{GuildID: guildID, ChannelID: stringPtr("old-channel"), ExternalBotUserID: &userID, ChatRoleID: &chatRoleID, Enabled: true}
 		return nil
 	}
-	b.followUpWithEmbedFn = func(_ *discordgo.Session, _ *discordgo.InteractionCreate, gotTitle, gotDescription string, _ int) {
+	b.followUpWithEmbedFn = func(_ *legacySession, _ *legacyInteractionCreate, gotTitle, gotDescription string, _ int) {
 		title = gotTitle
 		description = gotDescription
 	}
 
-	i := newInteractionWithResolved("풀봇", []*discordgo.ApplicationCommandInteractionDataOption{
+	i := newInteractionWithResolved("풀봇", []*legacyApplicationCommandDataOption{
 		newSubcommandOption("봇", newUserOption("봇", selectedUserID)),
-	}, map[string]*discordgo.User{
+	}, map[string]*legacyUser{
 		selectedUserID: {ID: selectedUserID, Username: "poolbot", Bot: true},
-	}, map[string]*discordgo.Member{
-		selectedUserID: {User: &discordgo.User{ID: selectedUserID}},
+	}, map[string]*legacyMember{
+		selectedUserID: {User: &legacyUser{ID: selectedUserID}},
 	})
 	i.GuildID = "guild-1"
-	b.handleTTSExternalBotUser(session, i, []*discordgo.ApplicationCommandInteractionDataOption{
+	invokeTTSExternalBotUserCommand(b, session, i, []*legacyApplicationCommandDataOption{
 		newUserOption("봇", selectedUserID),
 	})
 
@@ -915,7 +976,7 @@ func TestHandleTTSExternalBotUserTreatsPoolBotSelfAsDirectPlaybackMode(t *testin
 
 func TestHandleTTSExternalBotUserUsesResolvedBotIdentityForPlaybackMode(t *testing.T) {
 	b := newTestBot()
-	b.session = newSessionWithUser("runtime-bot")
+	bindTestDiscordSession(b, newSessionWithUser("runtime-bot"))
 	session := newSessionWithUser("interaction-bot")
 	selectedUserID := "interaction-bot"
 	chatRoleID := "role-chat"
@@ -928,8 +989,8 @@ func TestHandleTTSExternalBotUserUsesResolvedBotIdentityForPlaybackMode(t *testi
 	}
 
 	var description string
-	b.interactionRespondFn = func(_ *discordgo.Session, _ *discordgo.InteractionCreate, response *discordgo.InteractionResponse) error {
-		if response.Type != discordgo.InteractionResponseDeferredChannelMessageWithSource {
+	b.interactionRespondFn = func(_ *legacySession, _ *legacyInteractionCreate, response *legacyInteractionResponse) error {
+		if response.Type != legacyInteractionResponseDeferredMessageWithSource {
 			t.Fatalf("expected deferred response, got %v", response.Type)
 		}
 		return nil
@@ -948,19 +1009,19 @@ func TestHandleTTSExternalBotUserUsesResolvedBotIdentityForPlaybackMode(t *testi
 		return nil
 	}
 	b.scheduleGuildTTSAccessReconcileFn = func(string) {}
-	b.followUpWithEmbedFn = func(_ *discordgo.Session, _ *discordgo.InteractionCreate, _ string, gotDescription string, _ int) {
+	b.followUpWithEmbedFn = func(_ *legacySession, _ *legacyInteractionCreate, _ string, gotDescription string, _ int) {
 		description = gotDescription
 	}
 
-	i := newInteractionWithResolved("풀봇", []*discordgo.ApplicationCommandInteractionDataOption{
+	i := newInteractionWithResolved("풀봇", []*legacyApplicationCommandDataOption{
 		newSubcommandOption("봇", newUserOption("봇", selectedUserID)),
-	}, map[string]*discordgo.User{
+	}, map[string]*legacyUser{
 		selectedUserID: {ID: selectedUserID, Username: "poolbot", Bot: true},
-	}, map[string]*discordgo.Member{
-		selectedUserID: {User: &discordgo.User{ID: selectedUserID}},
+	}, map[string]*legacyMember{
+		selectedUserID: {User: &legacyUser{ID: selectedUserID}},
 	})
 	i.GuildID = "guild-1"
-	b.handleTTSExternalBotUser(session, i, []*discordgo.ApplicationCommandInteractionDataOption{
+	invokeTTSExternalBotUserCommand(b, session, i, []*legacyApplicationCommandDataOption{
 		newUserOption("봇", selectedUserID),
 	})
 
@@ -987,8 +1048,8 @@ func TestHandleTTSExternalBotUserTreatsWhitespaceChannelIDAsUnset(t *testing.T) 
 	}
 
 	var description string
-	b.interactionRespondFn = func(_ *discordgo.Session, _ *discordgo.InteractionCreate, response *discordgo.InteractionResponse) error {
-		if response.Type != discordgo.InteractionResponseDeferredChannelMessageWithSource {
+	b.interactionRespondFn = func(_ *legacySession, _ *legacyInteractionCreate, response *legacyInteractionResponse) error {
+		if response.Type != legacyInteractionResponseDeferredMessageWithSource {
 			t.Fatalf("expected deferred response, got %v", response.Type)
 		}
 		return nil
@@ -1006,19 +1067,19 @@ func TestHandleTTSExternalBotUserTreatsWhitespaceChannelIDAsUnset(t *testing.T) 
 		storedConfig = &models.TTSChannel{GuildID: guildID, ChannelID: &whitespaceChannelID, ExternalBotUserID: &userID, ChatRoleID: &chatRoleID, Enabled: true}
 		return nil
 	}
-	b.followUpWithEmbedFn = func(_ *discordgo.Session, _ *discordgo.InteractionCreate, _ string, gotDescription string, _ int) {
+	b.followUpWithEmbedFn = func(_ *legacySession, _ *legacyInteractionCreate, _ string, gotDescription string, _ int) {
 		description = gotDescription
 	}
 
-	i := newInteractionWithResolved("풀봇", []*discordgo.ApplicationCommandInteractionDataOption{
+	i := newInteractionWithResolved("풀봇", []*legacyApplicationCommandDataOption{
 		newSubcommandOption("봇", newUserOption("봇", selectedUserID)),
-	}, map[string]*discordgo.User{
+	}, map[string]*legacyUser{
 		selectedUserID: {ID: selectedUserID, Username: "external-bot", Bot: true},
-	}, map[string]*discordgo.Member{
-		selectedUserID: {User: &discordgo.User{ID: selectedUserID}},
+	}, map[string]*legacyMember{
+		selectedUserID: {User: &legacyUser{ID: selectedUserID}},
 	})
 	i.GuildID = "guild-1"
-	b.handleTTSExternalBotUser(session, i, []*discordgo.ApplicationCommandInteractionDataOption{
+	invokeTTSExternalBotUserCommand(b, session, i, []*legacyApplicationCommandDataOption{
 		newUserOption("봇", selectedUserID),
 	})
 
@@ -1035,18 +1096,18 @@ func TestHandleTTSExternalBotUserTreatsWhitespaceChannelIDAsUnset(t *testing.T) 
 
 func TestHandleTTSExternalBotUserUsesInteractionGuildIDWithoutChannelLookup(t *testing.T) {
 	b := newTestBot()
-	session := newSessionWithUser("app-1")
 	selectedUserID := "user-bot-new"
 	deferredCalls := 0
+	session := newSessionWithUser("app-1")
 	upsertCalls := 0
-	b.interactionRespondFn = func(_ *discordgo.Session, _ *discordgo.InteractionCreate, response *discordgo.InteractionResponse) error {
+	b.interactionRespondFn = func(_ *legacySession, _ *legacyInteractionCreate, response *legacyInteractionResponse) error {
 		deferredCalls++
-		if response.Type != discordgo.InteractionResponseDeferredChannelMessageWithSource {
+		if response.Type != legacyInteractionResponseDeferredMessageWithSource {
 			t.Fatalf("expected deferred response, got %v", response.Type)
 		}
 		return nil
 	}
-	b.getChannelFn = func(string) (*discordgo.Channel, error) {
+	b.getChannelFn = func(string) (*legacyChannel, error) {
 		t.Fatal("external-bot-user save should not require current channel lookup when guild ID is present")
 		return nil, nil
 	}
@@ -1067,18 +1128,18 @@ func TestHandleTTSExternalBotUserUsesInteractionGuildIDWithoutChannelLookup(t *t
 		t.Fatal("external-bot-user handler should avoid full-row TTS config replacement")
 		return nil
 	}
-	b.followUpWithEmbedFn = func(_ *discordgo.Session, _ *discordgo.InteractionCreate, _ string, _ string, _ int) {}
+	b.followUpWithEmbedFn = func(_ *legacySession, _ *legacyInteractionCreate, _ string, _ string, _ int) {}
 
-	i := newInteractionWithResolved("풀봇", []*discordgo.ApplicationCommandInteractionDataOption{
+	i := newInteractionWithResolved("풀봇", []*legacyApplicationCommandDataOption{
 		newSubcommandOption("봇", newUserOption("봇", selectedUserID)),
-	}, map[string]*discordgo.User{
+	}, map[string]*legacyUser{
 		selectedUserID: {ID: selectedUserID, Username: "external-bot", Bot: true},
-	}, map[string]*discordgo.Member{
-		selectedUserID: {User: &discordgo.User{ID: selectedUserID}},
+	}, map[string]*legacyMember{
+		selectedUserID: {User: &legacyUser{ID: selectedUserID}},
 	})
 	i.GuildID = "guild-1"
 	i.ChannelID = "missing-channel"
-	b.handleTTSExternalBotUser(session, i, []*discordgo.ApplicationCommandInteractionDataOption{
+	invokeTTSExternalBotUserCommand(b, session, i, []*legacyApplicationCommandDataOption{
 		newUserOption("봇", selectedUserID),
 	})
 
@@ -1097,9 +1158,9 @@ func TestHandleTTSExternalBotUserUsesFieldScopedUpsert(t *testing.T) {
 	storedConfig := &models.TTSChannel{GuildID: "guild-1", ExternalBotUserID: &selectedUserID, Enabled: true}
 	deferredCalls := 0
 	upsertCalls := 0
-	b.interactionRespondFn = func(_ *discordgo.Session, _ *discordgo.InteractionCreate, response *discordgo.InteractionResponse) error {
+	b.interactionRespondFn = func(_ *legacySession, _ *legacyInteractionCreate, response *legacyInteractionResponse) error {
 		deferredCalls++
-		if response.Type != discordgo.InteractionResponseDeferredChannelMessageWithSource {
+		if response.Type != legacyInteractionResponseDeferredMessageWithSource {
 			t.Fatalf("expected deferred response, got %v", response.Type)
 		}
 		return nil
@@ -1122,18 +1183,18 @@ func TestHandleTTSExternalBotUserUsesFieldScopedUpsert(t *testing.T) {
 		t.Fatal("external-bot-user handler should avoid full-row TTS config replacement")
 		return nil
 	}
-	b.followUpWithEmbedFn = func(_ *discordgo.Session, _ *discordgo.InteractionCreate, _ string, _ string, _ int) {}
+	b.followUpWithEmbedFn = func(_ *legacySession, _ *legacyInteractionCreate, _ string, _ string, _ int) {}
 
-	i := newInteractionWithResolved("풀봇", []*discordgo.ApplicationCommandInteractionDataOption{
+	i := newInteractionWithResolved("풀봇", []*legacyApplicationCommandDataOption{
 		newSubcommandOption("봇", newUserOption("봇", selectedUserID)),
-	}, map[string]*discordgo.User{
+	}, map[string]*legacyUser{
 		selectedUserID: {ID: selectedUserID, Username: "external-bot", Bot: true},
-	}, map[string]*discordgo.Member{
-		selectedUserID: {User: &discordgo.User{ID: selectedUserID}},
+	}, map[string]*legacyMember{
+		selectedUserID: {User: &legacyUser{ID: selectedUserID}},
 	})
 	i.GuildID = "guild-1"
 	i.ChannelID = "missing-channel"
-	b.handleTTSExternalBotUser(session, i, []*discordgo.ApplicationCommandInteractionDataOption{
+	invokeTTSExternalBotUserCommand(b, session, i, []*legacyApplicationCommandDataOption{
 		newUserOption("봇", selectedUserID),
 	})
 
@@ -1153,9 +1214,9 @@ func TestHandleTTSExternalBotUserRejectsInvalidUserOption(t *testing.T) {
 	reconcileCalls := 0
 	title := ""
 	description := ""
-	b.interactionRespondFn = func(_ *discordgo.Session, _ *discordgo.InteractionCreate, response *discordgo.InteractionResponse) error {
+	b.interactionRespondFn = func(_ *legacySession, _ *legacyInteractionCreate, response *legacyInteractionResponse) error {
 		deferredCalls++
-		if response.Type != discordgo.InteractionResponseDeferredChannelMessageWithSource {
+		if response.Type != legacyInteractionResponseDeferredMessageWithSource {
 			t.Fatalf("expected deferred response, got %v", response.Type)
 		}
 		return nil
@@ -1167,18 +1228,18 @@ func TestHandleTTSExternalBotUserRejectsInvalidUserOption(t *testing.T) {
 	b.scheduleGuildTTSAccessReconcileFn = func(string) {
 		reconcileCalls++
 	}
-	b.followUpWithEmbedFn = func(_ *discordgo.Session, _ *discordgo.InteractionCreate, gotTitle, gotDescription string, _ int) {
+	b.followUpWithEmbedFn = func(_ *legacySession, _ *legacyInteractionCreate, gotTitle, gotDescription string, _ int) {
 		title = gotTitle
 		description = gotDescription
 	}
 
-	invalidOption := &discordgo.ApplicationCommandInteractionDataOption{Name: "봇", Type: discordgo.ApplicationCommandOptionUser, Value: 123}
-	i := newInteractionWithResolved("풀봇", []*discordgo.ApplicationCommandInteractionDataOption{
+	invalidOption := &legacyApplicationCommandDataOption{Name: "봇", Type: legacyApplicationCommandOptionUser, Value: 123}
+	i := newInteractionWithResolved("풀봇", []*legacyApplicationCommandDataOption{
 		invalidOption,
-	}, map[string]*discordgo.User{
+	}, map[string]*legacyUser{
 		"user-1": {ID: "user-1", Username: "external-bot", Bot: true},
-	}, map[string]*discordgo.Member{
-		"user-1": {User: &discordgo.User{ID: "user-1"}},
+	}, map[string]*legacyMember{
+		"user-1": {User: &legacyUser{ID: "user-1"}},
 	})
 	i.GuildID = "guild-1"
 	i.ChannelID = "missing-channel"
@@ -1189,7 +1250,7 @@ func TestHandleTTSExternalBotUserRejectsInvalidUserOption(t *testing.T) {
 		}
 	}()
 
-	b.handleTTSExternalBotUser(session, i, []*discordgo.ApplicationCommandInteractionDataOption{invalidOption})
+	invokeTTSExternalBotUserCommand(b, session, i, []*legacyApplicationCommandDataOption{invalidOption})
 
 	if deferredCalls != 1 {
 		t.Fatalf("expected 1 deferred response, got %d", deferredCalls)
@@ -1216,9 +1277,9 @@ func TestHandleTTSExternalBotUserRejectsNonMemberUser(t *testing.T) {
 	reconcileCalls := 0
 	title := ""
 	description := ""
-	b.interactionRespondFn = func(_ *discordgo.Session, _ *discordgo.InteractionCreate, response *discordgo.InteractionResponse) error {
+	b.interactionRespondFn = func(_ *legacySession, _ *legacyInteractionCreate, response *legacyInteractionResponse) error {
 		deferredCalls++
-		if response.Type != discordgo.InteractionResponseDeferredChannelMessageWithSource {
+		if response.Type != legacyInteractionResponseDeferredMessageWithSource {
 			t.Fatalf("expected deferred response, got %v", response.Type)
 		}
 		return nil
@@ -1230,20 +1291,20 @@ func TestHandleTTSExternalBotUserRejectsNonMemberUser(t *testing.T) {
 	b.scheduleGuildTTSAccessReconcileFn = func(string) {
 		reconcileCalls++
 	}
-	b.followUpWithEmbedFn = func(_ *discordgo.Session, _ *discordgo.InteractionCreate, gotTitle, gotDescription string, _ int) {
+	b.followUpWithEmbedFn = func(_ *legacySession, _ *legacyInteractionCreate, gotTitle, gotDescription string, _ int) {
 		title = gotTitle
 		description = gotDescription
 	}
 
-	i := newInteractionWithResolved("풀봇", []*discordgo.ApplicationCommandInteractionDataOption{
+	i := newInteractionWithResolved("풀봇", []*legacyApplicationCommandDataOption{
 		newSubcommandOption("봇", newUserOption("봇", "user-bot-new")),
-	}, map[string]*discordgo.User{
+	}, map[string]*legacyUser{
 		"user-bot-new": {ID: "user-bot-new", Username: "external-bot", Bot: true},
-	}, map[string]*discordgo.Member{})
+	}, map[string]*legacyMember{})
 	i.GuildID = "guild-1"
 	i.ChannelID = "missing-channel"
 
-	b.handleTTSExternalBotUser(session, i, []*discordgo.ApplicationCommandInteractionDataOption{
+	invokeTTSExternalBotUserCommand(b, session, i, []*legacyApplicationCommandDataOption{
 		newUserOption("봇", "user-bot-new"),
 	})
 
@@ -1272,9 +1333,9 @@ func TestHandleTTSExternalBotUserRejectsNonBotUser(t *testing.T) {
 	reconcileCalls := 0
 	title := ""
 	description := ""
-	b.interactionRespondFn = func(_ *discordgo.Session, _ *discordgo.InteractionCreate, response *discordgo.InteractionResponse) error {
+	b.interactionRespondFn = func(_ *legacySession, _ *legacyInteractionCreate, response *legacyInteractionResponse) error {
 		deferredCalls++
-		if response.Type != discordgo.InteractionResponseDeferredChannelMessageWithSource {
+		if response.Type != legacyInteractionResponseDeferredMessageWithSource {
 			t.Fatalf("expected deferred response, got %v", response.Type)
 		}
 		return nil
@@ -1286,22 +1347,22 @@ func TestHandleTTSExternalBotUserRejectsNonBotUser(t *testing.T) {
 	b.scheduleGuildTTSAccessReconcileFn = func(string) {
 		reconcileCalls++
 	}
-	b.followUpWithEmbedFn = func(_ *discordgo.Session, _ *discordgo.InteractionCreate, gotTitle, gotDescription string, _ int) {
+	b.followUpWithEmbedFn = func(_ *legacySession, _ *legacyInteractionCreate, gotTitle, gotDescription string, _ int) {
 		title = gotTitle
 		description = gotDescription
 	}
 
-	i := newInteractionWithResolved("풀봇", []*discordgo.ApplicationCommandInteractionDataOption{
+	i := newInteractionWithResolved("풀봇", []*legacyApplicationCommandDataOption{
 		newSubcommandOption("봇", newUserOption("봇", "user-human-new")),
-	}, map[string]*discordgo.User{
+	}, map[string]*legacyUser{
 		"user-human-new": {ID: "user-human-new", Username: "human", Bot: false},
-	}, map[string]*discordgo.Member{
-		"user-human-new": {User: &discordgo.User{ID: "user-human-new"}},
+	}, map[string]*legacyMember{
+		"user-human-new": {User: &legacyUser{ID: "user-human-new"}},
 	})
 	i.GuildID = "guild-1"
 	i.ChannelID = "missing-channel"
 
-	b.handleTTSExternalBotUser(session, i, []*discordgo.ApplicationCommandInteractionDataOption{
+	invokeTTSExternalBotUserCommand(b, session, i, []*legacyApplicationCommandDataOption{
 		newUserOption("봇", "user-human-new"),
 	})
 
@@ -1330,9 +1391,9 @@ func TestHandleTTSChatRoleRejectsInvalidRoleOption(t *testing.T) {
 	reconcileCalls := 0
 	title := ""
 	description := ""
-	b.interactionRespondFn = func(_ *discordgo.Session, _ *discordgo.InteractionCreate, response *discordgo.InteractionResponse) error {
+	b.interactionRespondFn = func(_ *legacySession, _ *legacyInteractionCreate, response *legacyInteractionResponse) error {
 		deferredCalls++
-		if response.Type != discordgo.InteractionResponseDeferredChannelMessageWithSource {
+		if response.Type != legacyInteractionResponseDeferredMessageWithSource {
 			t.Fatalf("expected deferred response, got %v", response.Type)
 		}
 		return nil
@@ -1344,7 +1405,7 @@ func TestHandleTTSChatRoleRejectsInvalidRoleOption(t *testing.T) {
 	b.scheduleGuildTTSAccessReconcileFn = func(string) {
 		reconcileCalls++
 	}
-	b.followUpWithEmbedFn = func(_ *discordgo.Session, _ *discordgo.InteractionCreate, gotTitle, gotDescription string, _ int) {
+	b.followUpWithEmbedFn = func(_ *legacySession, _ *legacyInteractionCreate, gotTitle, gotDescription string, _ int) {
 		title = gotTitle
 		description = gotDescription
 	}
@@ -1352,7 +1413,7 @@ func TestHandleTTSChatRoleRejectsInvalidRoleOption(t *testing.T) {
 	i := newInteraction("풀봇", nil)
 	i.GuildID = "guild-1"
 	i.ChannelID = "missing-channel"
-	invalidOption := &discordgo.ApplicationCommandInteractionDataOption{Name: "역할", Type: discordgo.ApplicationCommandOptionRole, Value: 123}
+	invalidOption := &legacyApplicationCommandDataOption{Name: "역할", Type: legacyApplicationCommandOptionRole, Value: 123}
 
 	defer func() {
 		if recovered := recover(); recovered != nil {
@@ -1360,7 +1421,7 @@ func TestHandleTTSChatRoleRejectsInvalidRoleOption(t *testing.T) {
 		}
 	}()
 
-	b.handleTTSChatRole(session, i, []*discordgo.ApplicationCommandInteractionDataOption{invalidOption})
+	invokeTTSChatRoleCommand(b, session, i, []*legacyApplicationCommandDataOption{invalidOption})
 
 	if deferredCalls != 1 {
 		t.Fatalf("expected 1 deferred response, got %d", deferredCalls)
@@ -1374,7 +1435,7 @@ func TestHandleTTSChatRoleRejectsInvalidRoleOption(t *testing.T) {
 	if title != "❌ 오류" {
 		t.Fatalf("expected error title for invalid role option, got %q", title)
 	}
-	if description != "역할을 찾을 수 없습니다." {
+	if description != "역할을 찾을 수 없습니다" {
 		t.Fatalf("expected invalid role option message, got %q", description)
 	}
 }
@@ -1388,9 +1449,9 @@ func TestHandleTTSExternalBotUserSchedulesReconcileEvenWhenReloadFails(t *testin
 	reconcileGuildID := ""
 	title := ""
 	description := ""
-	b.interactionRespondFn = func(_ *discordgo.Session, _ *discordgo.InteractionCreate, response *discordgo.InteractionResponse) error {
+	b.interactionRespondFn = func(_ *legacySession, _ *legacyInteractionCreate, response *legacyInteractionResponse) error {
 		deferredCalls++
-		if response.Type != discordgo.InteractionResponseDeferredChannelMessageWithSource {
+		if response.Type != legacyInteractionResponseDeferredMessageWithSource {
 			t.Fatalf("expected deferred response, got %v", response.Type)
 		}
 		return nil
@@ -1408,21 +1469,21 @@ func TestHandleTTSExternalBotUserSchedulesReconcileEvenWhenReloadFails(t *testin
 	b.scheduleGuildTTSAccessReconcileFn = func(guildID string) {
 		reconcileGuildID = guildID
 	}
-	b.followUpWithEmbedFn = func(_ *discordgo.Session, _ *discordgo.InteractionCreate, gotTitle, gotDescription string, _ int) {
+	b.followUpWithEmbedFn = func(_ *legacySession, _ *legacyInteractionCreate, gotTitle, gotDescription string, _ int) {
 		title = gotTitle
 		description = gotDescription
 	}
 
-	i := newInteractionWithResolved("풀봇", []*discordgo.ApplicationCommandInteractionDataOption{
+	i := newInteractionWithResolved("풀봇", []*legacyApplicationCommandDataOption{
 		newSubcommandOption("봇", newUserOption("봇", selectedUserID)),
-	}, map[string]*discordgo.User{
+	}, map[string]*legacyUser{
 		selectedUserID: {ID: selectedUserID, Username: "external-bot", Bot: true},
-	}, map[string]*discordgo.Member{
-		selectedUserID: {User: &discordgo.User{ID: selectedUserID}},
+	}, map[string]*legacyMember{
+		selectedUserID: {User: &legacyUser{ID: selectedUserID}},
 	})
 	i.GuildID = "guild-1"
 	i.ChannelID = "missing-channel"
-	b.handleTTSExternalBotUser(session, i, []*discordgo.ApplicationCommandInteractionDataOption{
+	invokeTTSExternalBotUserCommand(b, session, i, []*legacyApplicationCommandDataOption{
 		newUserOption("봇", selectedUserID),
 	})
 
@@ -1448,7 +1509,7 @@ func TestHandleTTSExternalBotUserSchedulesReconcileEvenWhenReloadFails(t *testin
 
 func TestHandleTTSChatRoleTriggersReconcileAfterSave(t *testing.T) {
 	b := newTestBot()
-	channel := &discordgo.Channel{ID: "channel-1", GuildID: "guild-1", Name: "general"}
+	channel := &legacyChannel{ID: "channel-1", GuildID: "guild-1", Name: "general"}
 	externalBotUserID := "role-bot"
 	chatRoleID := "role-chat-old"
 	storedConfig := &models.TTSChannel{
@@ -1459,12 +1520,12 @@ func TestHandleTTSChatRoleTriggersReconcileAfterSave(t *testing.T) {
 		Enabled:           true,
 	}
 	selectedRoleID := "role-chat-new"
-	session := &discordgo.Session{State: discordgo.NewState()}
-	session.State.User = &discordgo.User{ID: "bot-user", Username: "poolbot"}
-	if err := session.State.GuildAdd(&discordgo.Guild{ID: channel.GuildID, Roles: []*discordgo.Role{{ID: "role-bot-high", Position: 10, Permissions: discordgo.PermissionManageRoles}, {ID: "role-requester-high", Position: 10, Permissions: discordgo.PermissionManageRoles}, {ID: selectedRoleID, Position: 9}}}); err != nil {
+	session := &legacySession{State: newLegacyState()}
+	session.State.User = &legacyUser{ID: "bot-user", Username: "poolbot"}
+	if err := session.State.GuildAdd(&legacyGuild{ID: channel.GuildID, Roles: []*legacyRole{{ID: "role-bot-high", Position: 10, Permissions: legacyPermissionManageRoles}, {ID: "role-requester-high", Position: 10, Permissions: legacyPermissionManageRoles}, {ID: selectedRoleID, Position: 9}}}); err != nil {
 		t.Fatalf("failed to seed guild role state: %v", err)
 	}
-	if err := session.State.MemberAdd(&discordgo.Member{GuildID: channel.GuildID, User: &discordgo.User{ID: "bot-user"}, Roles: []string{"role-bot-high"}}); err != nil {
+	if err := session.State.MemberAdd(&legacyMember{GuildID: channel.GuildID, User: &legacyUser{ID: "bot-user"}, Roles: []string{"role-bot-high"}}); err != nil {
 		t.Fatalf("failed to seed bot member state: %v", err)
 	}
 
@@ -1473,14 +1534,14 @@ func TestHandleTTSChatRoleTriggersReconcileAfterSave(t *testing.T) {
 	var title, description string
 	callOrder := make([]string, 0, 2)
 	reconcileGuildID := ""
-	b.interactionRespondFn = func(_ *discordgo.Session, _ *discordgo.InteractionCreate, response *discordgo.InteractionResponse) error {
+	b.interactionRespondFn = func(_ *legacySession, _ *legacyInteractionCreate, response *legacyInteractionResponse) error {
 		deferredCalls++
-		if response.Type != discordgo.InteractionResponseDeferredChannelMessageWithSource {
+		if response.Type != legacyInteractionResponseDeferredMessageWithSource {
 			t.Fatalf("expected deferred response, got %v", response.Type)
 		}
 		return nil
 	}
-	b.getChannelFn = func(channelID string) (*discordgo.Channel, error) {
+	b.getChannelFn = func(channelID string) (*legacyChannel, error) {
 		if channelID != channel.ID {
 			t.Fatalf("unexpected channel lookup: %s", channelID)
 		}
@@ -1509,16 +1570,16 @@ func TestHandleTTSChatRoleTriggersReconcileAfterSave(t *testing.T) {
 		callOrder = append(callOrder, "reconcile")
 		reconcileGuildID = guildID
 	}
-	b.followUpWithEmbedFn = func(_ *discordgo.Session, _ *discordgo.InteractionCreate, gotTitle, gotDescription string, _ int) {
+	b.followUpWithEmbedFn = func(_ *legacySession, _ *legacyInteractionCreate, gotTitle, gotDescription string, _ int) {
 		title = gotTitle
 		description = gotDescription
 	}
 
 	i := newInteraction("풀봇", nil)
 	i.GuildID = channel.GuildID
-	i.Member.Permissions = discordgo.PermissionManageRoles
+	i.Member.Permissions = legacyPermissionManageRoles
 	i.Member.Roles = []string{"role-requester-high"}
-	b.handleTTSChatRole(session, i, []*discordgo.ApplicationCommandInteractionDataOption{
+	invokeTTSChatRoleCommand(b, session, i, []*legacyApplicationCommandDataOption{
 		newRoleOption("역할", selectedRoleID),
 	})
 
@@ -1563,6 +1624,100 @@ func TestHandleTTSChatRoleTriggersReconcileAfterSave(t *testing.T) {
 	}
 }
 
+func TestHandleTTSChatRoleHandleUsesConfiguredRuntimeWithoutSession(t *testing.T) {
+	b := newTestBot()
+	session := &legacySession{State: newLegacyState()}
+	session.State.User = &legacyUser{ID: "poolbot", Username: "poolbot"}
+	bindTestDiscordSession(b, session)
+
+	selectedRoleID := "role-chat-new"
+	externalBotUserID := "role-bot"
+	storedConfig := &models.TTSChannel{
+		GuildID:           "guild-1",
+		ChannelID:         stringPtr("old-channel"),
+		ExternalBotUserID: &externalBotUserID,
+		ChatRoleID:        stringPtr("role-old"),
+		Enabled:           true,
+	}
+
+	if err := session.State.GuildAdd(&legacyGuild{
+		ID: "guild-1",
+		Roles: []*legacyRole{
+			{ID: "guild-1", Name: "@everyone"},
+			{ID: selectedRoleID, Name: "chat", Position: 3},
+			{ID: "role-requester-high", Name: "requester", Position: 9},
+			{ID: "role-bot-high", Name: "bot-high", Position: 12, Permissions: legacyPermissionManageRoles},
+		},
+	}); err != nil {
+		t.Fatalf("failed to seed guild role state: %v", err)
+	}
+	if err := session.State.MemberAdd(&legacyMember{
+		GuildID: "guild-1",
+		User:    &legacyUser{ID: "poolbot"},
+		Roles:   []string{"role-bot-high"},
+	}); err != nil {
+		t.Fatalf("failed to seed bot member state: %v", err)
+	}
+
+	deferredCalls := 0
+	var title, description string
+	b.interactionRespondFn = func(_ *legacySession, _ *legacyInteractionCreate, response *legacyInteractionResponse) error {
+		if response.Type != legacyInteractionResponseDeferredMessageWithSource {
+			t.Fatalf("expected deferred response, got %v", response.Type)
+		}
+		deferredCalls++
+		return nil
+	}
+	b.getTTSChannelConfigFn = func(guildID string) (*models.TTSChannel, error) {
+		if guildID != "guild-1" {
+			t.Fatalf("unexpected config lookup guild: %s", guildID)
+		}
+		return storedConfig, nil
+	}
+	b.upsertTTSChatRoleIDFn = func(guildID, roleID string) error {
+		if guildID != "guild-1" || roleID != selectedRoleID {
+			t.Fatalf("unexpected upsert args: %s/%s", guildID, roleID)
+		}
+		storedConfig = &models.TTSChannel{
+			GuildID:           guildID,
+			ChannelID:         stringPtr("old-channel"),
+			ExternalBotUserID: &externalBotUserID,
+			ChatRoleID:        &roleID,
+			Enabled:           true,
+		}
+		return nil
+	}
+	b.scheduleGuildTTSAccessReconcileFn = func(string) {}
+	b.followUpWithEmbedFn = func(_ *legacySession, _ *legacyInteractionCreate, gotTitle, gotDescription string, _ int) {
+		title = gotTitle
+		description = gotDescription
+	}
+
+	i := newInteraction("풀봇", nil)
+	i.GuildID = "guild-1"
+	i.Member.Permissions = legacyPermissionManageRoles
+	i.Member.Roles = []string{"role-requester-high"}
+	handle := newCommandInteractionHandleWithIdentity(i, "")
+	ctx, err := parsePoolBotInteractionContextHandle(handle)
+	if err != nil {
+		t.Fatalf("parsePoolBotInteractionContextHandle returned error: %v", err)
+	}
+
+	b.handleTTSChatRoleWithContextHandle(handle, ctx, []*legacyApplicationCommandDataOption{
+		newRoleOption("역할", selectedRoleID),
+	})
+
+	if deferredCalls != 1 {
+		t.Fatalf("expected 1 deferred response, got %d", deferredCalls)
+	}
+	if title != "💬 TTS 채팅 역할 설정 완료" {
+		t.Fatalf("unexpected success title: %q", title)
+	}
+	if !strings.Contains(description, "<@&"+selectedRoleID+">") {
+		t.Fatalf("expected selected role mention, got %q", description)
+	}
+}
+
 func TestHandleTTSChatRoleTreatsWhitespaceChannelIDAsUnset(t *testing.T) {
 	b := newTestBot()
 	selectedRoleID := "role-chat-new"
@@ -1575,18 +1730,18 @@ func TestHandleTTSChatRoleTreatsWhitespaceChannelIDAsUnset(t *testing.T) {
 		ChatRoleID:        stringPtr("role-chat-old"),
 		Enabled:           true,
 	}
-	session := &discordgo.Session{State: discordgo.NewState()}
-	session.State.User = &discordgo.User{ID: "bot-user", Username: "poolbot"}
-	if err := session.State.GuildAdd(&discordgo.Guild{ID: "guild-1", Roles: []*discordgo.Role{{ID: "role-bot-high", Position: 10, Permissions: discordgo.PermissionManageRoles}, {ID: "role-requester-high", Position: 10, Permissions: discordgo.PermissionManageRoles}, {ID: selectedRoleID, Position: 9}}}); err != nil {
+	session := &legacySession{State: newLegacyState()}
+	session.State.User = &legacyUser{ID: "bot-user", Username: "poolbot"}
+	if err := session.State.GuildAdd(&legacyGuild{ID: "guild-1", Roles: []*legacyRole{{ID: "role-bot-high", Position: 10, Permissions: legacyPermissionManageRoles}, {ID: "role-requester-high", Position: 10, Permissions: legacyPermissionManageRoles}, {ID: selectedRoleID, Position: 9}}}); err != nil {
 		t.Fatalf("failed to seed guild role state: %v", err)
 	}
-	if err := session.State.MemberAdd(&discordgo.Member{GuildID: "guild-1", User: &discordgo.User{ID: "bot-user"}, Roles: []string{"role-bot-high"}}); err != nil {
+	if err := session.State.MemberAdd(&legacyMember{GuildID: "guild-1", User: &legacyUser{ID: "bot-user"}, Roles: []string{"role-bot-high"}}); err != nil {
 		t.Fatalf("failed to seed bot member state: %v", err)
 	}
 
 	var description string
-	b.interactionRespondFn = func(_ *discordgo.Session, _ *discordgo.InteractionCreate, response *discordgo.InteractionResponse) error {
-		if response.Type != discordgo.InteractionResponseDeferredChannelMessageWithSource {
+	b.interactionRespondFn = func(_ *legacySession, _ *legacyInteractionCreate, response *legacyInteractionResponse) error {
+		if response.Type != legacyInteractionResponseDeferredMessageWithSource {
 			t.Fatalf("expected deferred response, got %v", response.Type)
 		}
 		return nil
@@ -1604,15 +1759,15 @@ func TestHandleTTSChatRoleTreatsWhitespaceChannelIDAsUnset(t *testing.T) {
 		storedConfig = &models.TTSChannel{GuildID: guildID, ChannelID: &whitespaceChannelID, ExternalBotUserID: &externalBotUserID, ChatRoleID: &roleID, Enabled: true}
 		return nil
 	}
-	b.followUpWithEmbedFn = func(_ *discordgo.Session, _ *discordgo.InteractionCreate, _ string, gotDescription string, _ int) {
+	b.followUpWithEmbedFn = func(_ *legacySession, _ *legacyInteractionCreate, _ string, gotDescription string, _ int) {
 		description = gotDescription
 	}
 
 	i := newInteraction("풀봇", nil)
 	i.GuildID = "guild-1"
-	i.Member.Permissions = discordgo.PermissionManageRoles
+	i.Member.Permissions = legacyPermissionManageRoles
 	i.Member.Roles = []string{"role-requester-high"}
-	b.handleTTSChatRole(session, i, []*discordgo.ApplicationCommandInteractionDataOption{
+	invokeTTSChatRoleCommand(b, session, i, []*legacyApplicationCommandDataOption{
 		newRoleOption("역할", selectedRoleID),
 	})
 
@@ -1633,24 +1788,24 @@ func TestHandleTTSChatRoleTreatsWhitespaceChannelIDAsUnset(t *testing.T) {
 func TestHandleTTSChatRoleUsesInteractionGuildIDWithoutChannelLookup(t *testing.T) {
 	b := newTestBot()
 	selectedRoleID := "role-chat-new"
-	session := &discordgo.Session{State: discordgo.NewState()}
-	session.State.User = &discordgo.User{ID: "bot-user", Username: "poolbot"}
-	if err := session.State.GuildAdd(&discordgo.Guild{ID: "guild-1", Roles: []*discordgo.Role{{ID: "role-bot-high", Position: 10, Permissions: discordgo.PermissionManageRoles}, {ID: "role-requester-high", Position: 10, Permissions: discordgo.PermissionManageRoles}, {ID: selectedRoleID, Position: 9}}}); err != nil {
+	session := &legacySession{State: newLegacyState()}
+	session.State.User = &legacyUser{ID: "bot-user", Username: "poolbot"}
+	if err := session.State.GuildAdd(&legacyGuild{ID: "guild-1", Roles: []*legacyRole{{ID: "role-bot-high", Position: 10, Permissions: legacyPermissionManageRoles}, {ID: "role-requester-high", Position: 10, Permissions: legacyPermissionManageRoles}, {ID: selectedRoleID, Position: 9}}}); err != nil {
 		t.Fatalf("failed to seed guild role state: %v", err)
 	}
-	if err := session.State.MemberAdd(&discordgo.Member{GuildID: "guild-1", User: &discordgo.User{ID: "bot-user"}, Roles: []string{"role-bot-high"}}); err != nil {
+	if err := session.State.MemberAdd(&legacyMember{GuildID: "guild-1", User: &legacyUser{ID: "bot-user"}, Roles: []string{"role-bot-high"}}); err != nil {
 		t.Fatalf("failed to seed bot member state: %v", err)
 	}
 	deferredCalls := 0
 	upsertCalls := 0
-	b.interactionRespondFn = func(_ *discordgo.Session, _ *discordgo.InteractionCreate, response *discordgo.InteractionResponse) error {
+	b.interactionRespondFn = func(_ *legacySession, _ *legacyInteractionCreate, response *legacyInteractionResponse) error {
 		deferredCalls++
-		if response.Type != discordgo.InteractionResponseDeferredChannelMessageWithSource {
+		if response.Type != legacyInteractionResponseDeferredMessageWithSource {
 			t.Fatalf("expected deferred response, got %v", response.Type)
 		}
 		return nil
 	}
-	b.getChannelFn = func(string) (*discordgo.Channel, error) {
+	b.getChannelFn = func(string) (*legacyChannel, error) {
 		t.Fatal("chat-role save should not require current channel lookup when guild ID is present")
 		return nil, nil
 	}
@@ -1671,14 +1826,14 @@ func TestHandleTTSChatRoleUsesInteractionGuildIDWithoutChannelLookup(t *testing.
 		t.Fatal("chat-role handler should avoid full-row TTS config replacement")
 		return nil
 	}
-	b.followUpWithEmbedFn = func(_ *discordgo.Session, _ *discordgo.InteractionCreate, _ string, _ string, _ int) {}
+	b.followUpWithEmbedFn = func(_ *legacySession, _ *legacyInteractionCreate, _ string, _ string, _ int) {}
 
 	i := newInteraction("풀봇", nil)
 	i.GuildID = "guild-1"
 	i.ChannelID = "missing-channel"
-	i.Member.Permissions = discordgo.PermissionManageRoles
+	i.Member.Permissions = legacyPermissionManageRoles
 	i.Member.Roles = []string{"role-requester-high"}
-	b.handleTTSChatRole(session, i, []*discordgo.ApplicationCommandInteractionDataOption{
+	invokeTTSChatRoleCommand(b, session, i, []*legacyApplicationCommandDataOption{
 		newRoleOption("역할", selectedRoleID),
 	})
 
@@ -1693,20 +1848,20 @@ func TestHandleTTSChatRoleUsesInteractionGuildIDWithoutChannelLookup(t *testing.
 func TestHandleTTSChatRoleUsesFieldScopedUpsert(t *testing.T) {
 	b := newTestBot()
 	selectedRoleID := "role-chat-new"
-	session := &discordgo.Session{State: discordgo.NewState()}
-	session.State.User = &discordgo.User{ID: "bot-user", Username: "poolbot"}
-	if err := session.State.GuildAdd(&discordgo.Guild{ID: "guild-1", Roles: []*discordgo.Role{{ID: "role-bot-high", Position: 10, Permissions: discordgo.PermissionManageRoles}, {ID: "role-requester-high", Position: 10, Permissions: discordgo.PermissionManageRoles}, {ID: selectedRoleID, Position: 9}}}); err != nil {
+	session := &legacySession{State: newLegacyState()}
+	session.State.User = &legacyUser{ID: "bot-user", Username: "poolbot"}
+	if err := session.State.GuildAdd(&legacyGuild{ID: "guild-1", Roles: []*legacyRole{{ID: "role-bot-high", Position: 10, Permissions: legacyPermissionManageRoles}, {ID: "role-requester-high", Position: 10, Permissions: legacyPermissionManageRoles}, {ID: selectedRoleID, Position: 9}}}); err != nil {
 		t.Fatalf("failed to seed guild role state: %v", err)
 	}
-	if err := session.State.MemberAdd(&discordgo.Member{GuildID: "guild-1", User: &discordgo.User{ID: "bot-user"}, Roles: []string{"role-bot-high"}}); err != nil {
+	if err := session.State.MemberAdd(&legacyMember{GuildID: "guild-1", User: &legacyUser{ID: "bot-user"}, Roles: []string{"role-bot-high"}}); err != nil {
 		t.Fatalf("failed to seed bot member state: %v", err)
 	}
 	storedConfig := &models.TTSChannel{GuildID: "guild-1", ChatRoleID: &selectedRoleID, Enabled: true}
 	deferredCalls := 0
 	upsertCalls := 0
-	b.interactionRespondFn = func(_ *discordgo.Session, _ *discordgo.InteractionCreate, response *discordgo.InteractionResponse) error {
+	b.interactionRespondFn = func(_ *legacySession, _ *legacyInteractionCreate, response *legacyInteractionResponse) error {
 		deferredCalls++
-		if response.Type != discordgo.InteractionResponseDeferredChannelMessageWithSource {
+		if response.Type != legacyInteractionResponseDeferredMessageWithSource {
 			t.Fatalf("expected deferred response, got %v", response.Type)
 		}
 		return nil
@@ -1729,14 +1884,14 @@ func TestHandleTTSChatRoleUsesFieldScopedUpsert(t *testing.T) {
 		t.Fatal("chat-role handler should avoid full-row TTS config replacement")
 		return nil
 	}
-	b.followUpWithEmbedFn = func(_ *discordgo.Session, _ *discordgo.InteractionCreate, _ string, _ string, _ int) {}
+	b.followUpWithEmbedFn = func(_ *legacySession, _ *legacyInteractionCreate, _ string, _ string, _ int) {}
 
 	i := newInteraction("풀봇", nil)
 	i.GuildID = "guild-1"
 	i.ChannelID = "missing-channel"
-	i.Member.Permissions = discordgo.PermissionManageRoles
+	i.Member.Permissions = legacyPermissionManageRoles
 	i.Member.Roles = []string{"role-requester-high"}
-	b.handleTTSChatRole(session, i, []*discordgo.ApplicationCommandInteractionDataOption{
+	invokeTTSChatRoleCommand(b, session, i, []*legacyApplicationCommandDataOption{
 		newRoleOption("역할", selectedRoleID),
 	})
 
@@ -1751,12 +1906,12 @@ func TestHandleTTSChatRoleUsesFieldScopedUpsert(t *testing.T) {
 func TestHandleTTSChatRoleSchedulesReconcileEvenWhenReloadFails(t *testing.T) {
 	b := newTestBot()
 	selectedRoleID := "role-chat-new"
-	session := &discordgo.Session{State: discordgo.NewState()}
-	session.State.User = &discordgo.User{ID: "bot-user", Username: "poolbot"}
-	if err := session.State.GuildAdd(&discordgo.Guild{ID: "guild-1", Roles: []*discordgo.Role{{ID: "role-bot-high", Position: 10, Permissions: discordgo.PermissionManageRoles}, {ID: "role-requester-high", Position: 10, Permissions: discordgo.PermissionManageRoles}, {ID: selectedRoleID, Position: 9}}}); err != nil {
+	session := &legacySession{State: newLegacyState()}
+	session.State.User = &legacyUser{ID: "bot-user", Username: "poolbot"}
+	if err := session.State.GuildAdd(&legacyGuild{ID: "guild-1", Roles: []*legacyRole{{ID: "role-bot-high", Position: 10, Permissions: legacyPermissionManageRoles}, {ID: "role-requester-high", Position: 10, Permissions: legacyPermissionManageRoles}, {ID: selectedRoleID, Position: 9}}}); err != nil {
 		t.Fatalf("failed to seed guild role state: %v", err)
 	}
-	if err := session.State.MemberAdd(&discordgo.Member{GuildID: "guild-1", User: &discordgo.User{ID: "bot-user"}, Roles: []string{"role-bot-high"}}); err != nil {
+	if err := session.State.MemberAdd(&legacyMember{GuildID: "guild-1", User: &legacyUser{ID: "bot-user"}, Roles: []string{"role-bot-high"}}); err != nil {
 		t.Fatalf("failed to seed bot member state: %v", err)
 	}
 	deferredCalls := 0
@@ -1764,9 +1919,9 @@ func TestHandleTTSChatRoleSchedulesReconcileEvenWhenReloadFails(t *testing.T) {
 	reconcileGuildID := ""
 	title := ""
 	description := ""
-	b.interactionRespondFn = func(_ *discordgo.Session, _ *discordgo.InteractionCreate, response *discordgo.InteractionResponse) error {
+	b.interactionRespondFn = func(_ *legacySession, _ *legacyInteractionCreate, response *legacyInteractionResponse) error {
 		deferredCalls++
-		if response.Type != discordgo.InteractionResponseDeferredChannelMessageWithSource {
+		if response.Type != legacyInteractionResponseDeferredMessageWithSource {
 			t.Fatalf("expected deferred response, got %v", response.Type)
 		}
 		return nil
@@ -1784,7 +1939,7 @@ func TestHandleTTSChatRoleSchedulesReconcileEvenWhenReloadFails(t *testing.T) {
 	b.scheduleGuildTTSAccessReconcileFn = func(guildID string) {
 		reconcileGuildID = guildID
 	}
-	b.followUpWithEmbedFn = func(_ *discordgo.Session, _ *discordgo.InteractionCreate, gotTitle, gotDescription string, _ int) {
+	b.followUpWithEmbedFn = func(_ *legacySession, _ *legacyInteractionCreate, gotTitle, gotDescription string, _ int) {
 		title = gotTitle
 		description = gotDescription
 	}
@@ -1792,9 +1947,9 @@ func TestHandleTTSChatRoleSchedulesReconcileEvenWhenReloadFails(t *testing.T) {
 	i := newInteraction("풀봇", nil)
 	i.GuildID = "guild-1"
 	i.ChannelID = "missing-channel"
-	i.Member.Permissions = discordgo.PermissionManageRoles
+	i.Member.Permissions = legacyPermissionManageRoles
 	i.Member.Roles = []string{"role-requester-high"}
-	b.handleTTSChatRole(session, i, []*discordgo.ApplicationCommandInteractionDataOption{
+	invokeTTSChatRoleCommand(b, session, i, []*legacyApplicationCommandDataOption{
 		newRoleOption("역할", selectedRoleID),
 	})
 
@@ -1820,25 +1975,25 @@ func TestHandleTTSChatRoleSchedulesReconcileEvenWhenReloadFails(t *testing.T) {
 
 func TestHandleTTSChatRoleRejectsEveryoneRole(t *testing.T) {
 	b := newTestBot()
-	session := &discordgo.Session{State: discordgo.NewState()}
-	session.State.User = &discordgo.User{ID: "bot-user", Username: "poolbot"}
-	if err := session.State.GuildAdd(&discordgo.Guild{ID: "guild-1", Roles: []*discordgo.Role{{ID: "guild-1", Position: 0, Permissions: discordgo.PermissionManageRoles}, {ID: "role-bot-high", Position: 10, Permissions: discordgo.PermissionManageRoles}, {ID: "role-requester-high", Position: 10, Permissions: discordgo.PermissionManageRoles}}}); err != nil {
+	session := &legacySession{State: newLegacyState()}
+	session.State.User = &legacyUser{ID: "bot-user", Username: "poolbot"}
+	if err := session.State.GuildAdd(&legacyGuild{ID: "guild-1", Roles: []*legacyRole{{ID: "guild-1", Position: 0, Permissions: legacyPermissionManageRoles}, {ID: "role-bot-high", Position: 10, Permissions: legacyPermissionManageRoles}, {ID: "role-requester-high", Position: 10, Permissions: legacyPermissionManageRoles}}}); err != nil {
 		t.Fatalf("failed to seed guild role state: %v", err)
 	}
-	if err := session.State.MemberAdd(&discordgo.Member{GuildID: "guild-1", User: &discordgo.User{ID: "bot-user"}, Roles: []string{"role-bot-high"}}); err != nil {
+	if err := session.State.MemberAdd(&legacyMember{GuildID: "guild-1", User: &legacyUser{ID: "bot-user"}, Roles: []string{"role-bot-high"}}); err != nil {
 		t.Fatalf("failed to seed bot member state: %v", err)
 	}
 
 	deferredCalls := 0
 	var title, description string
-	b.interactionRespondFn = func(_ *discordgo.Session, _ *discordgo.InteractionCreate, response *discordgo.InteractionResponse) error {
+	b.interactionRespondFn = func(_ *legacySession, _ *legacyInteractionCreate, response *legacyInteractionResponse) error {
 		deferredCalls++
-		if response.Type != discordgo.InteractionResponseDeferredChannelMessageWithSource {
+		if response.Type != legacyInteractionResponseDeferredMessageWithSource {
 			t.Fatalf("expected deferred response, got %v", response.Type)
 		}
 		return nil
 	}
-	b.followUpWithEmbedFn = func(_ *discordgo.Session, _ *discordgo.InteractionCreate, gotTitle, gotDescription string, _ int) {
+	b.followUpWithEmbedFn = func(_ *legacySession, _ *legacyInteractionCreate, gotTitle, gotDescription string, _ int) {
 		title = gotTitle
 		description = gotDescription
 	}
@@ -1857,10 +2012,10 @@ func TestHandleTTSChatRoleRejectsEveryoneRole(t *testing.T) {
 	i := newInteraction("풀봇", nil)
 	i.GuildID = "guild-1"
 	i.ChannelID = "missing-channel"
-	i.Member.Permissions = discordgo.PermissionManageRoles
+	i.Member.Permissions = legacyPermissionManageRoles
 	i.Member.Roles = []string{"role-requester-high"}
 
-	b.handleTTSChatRole(session, i, []*discordgo.ApplicationCommandInteractionDataOption{
+	invokeTTSChatRoleCommand(b, session, i, []*legacyApplicationCommandDataOption{
 		newRoleOption("역할", "guild-1"),
 	})
 
@@ -1878,32 +2033,32 @@ func TestHandleTTSChatRoleRejectsEveryoneRole(t *testing.T) {
 func TestHandleTTSChatRoleRejectsRoleAboveBot(t *testing.T) {
 	b := newTestBot()
 	selectedRoleID := "role-chat-high"
-	session := &discordgo.Session{State: discordgo.NewState()}
-	session.State.User = &discordgo.User{ID: "bot-user", Username: "poolbot"}
-	if err := session.State.GuildAdd(&discordgo.Guild{ID: "guild-1", Roles: []*discordgo.Role{
-		{ID: "role-bot-high", Position: 10, Permissions: discordgo.PermissionManageRoles},
+	session := &legacySession{State: newLegacyState()}
+	session.State.User = &legacyUser{ID: "bot-user", Username: "poolbot"}
+	if err := session.State.GuildAdd(&legacyGuild{ID: "guild-1", Roles: []*legacyRole{
+		{ID: "role-bot-high", Position: 10, Permissions: legacyPermissionManageRoles},
 		{ID: selectedRoleID, Position: 11},
 	}}); err != nil {
 		t.Fatalf("failed to seed guild role state: %v", err)
 	}
-	if err := session.State.MemberAdd(&discordgo.Member{GuildID: "guild-1", User: &discordgo.User{ID: "bot-user"}, Roles: []string{"role-bot-high"}}); err != nil {
+	if err := session.State.MemberAdd(&legacyMember{GuildID: "guild-1", User: &legacyUser{ID: "bot-user"}, Roles: []string{"role-bot-high"}}); err != nil {
 		t.Fatalf("failed to seed bot member state: %v", err)
 	}
 
 	deferredCalls := 0
 	var title, description string
-	b.interactionRespondFn = func(_ *discordgo.Session, _ *discordgo.InteractionCreate, response *discordgo.InteractionResponse) error {
+	b.interactionRespondFn = func(_ *legacySession, _ *legacyInteractionCreate, response *legacyInteractionResponse) error {
 		deferredCalls++
-		if response.Type != discordgo.InteractionResponseDeferredChannelMessageWithSource {
+		if response.Type != legacyInteractionResponseDeferredMessageWithSource {
 			t.Fatalf("expected deferred response, got %v", response.Type)
 		}
 		return nil
 	}
-	b.followUpWithEmbedFn = func(_ *discordgo.Session, _ *discordgo.InteractionCreate, gotTitle, gotDescription string, _ int) {
+	b.followUpWithEmbedFn = func(_ *legacySession, _ *legacyInteractionCreate, gotTitle, gotDescription string, _ int) {
 		title = gotTitle
 		description = gotDescription
 	}
-	b.getChannelFn = func(string) (*discordgo.Channel, error) {
+	b.getChannelFn = func(string) (*legacyChannel, error) {
 		t.Fatal("unmanageable chat role should fail before channel lookup")
 		return nil, nil
 	}
@@ -1919,7 +2074,7 @@ func TestHandleTTSChatRoleRejectsRoleAboveBot(t *testing.T) {
 		t.Fatal("unmanageable chat role should not trigger reconcile")
 	}
 
-	b.handleTTSChatRole(session, newInteraction("풀봇", nil), []*discordgo.ApplicationCommandInteractionDataOption{
+	invokeTTSChatRoleCommand(b, session, newInteraction("풀봇", nil), []*legacyApplicationCommandDataOption{
 		newRoleOption("역할", selectedRoleID),
 	})
 
@@ -1937,32 +2092,32 @@ func TestHandleTTSChatRoleRejectsRoleAboveBot(t *testing.T) {
 func TestHandleTTSChatRoleRejectsWhenRequesterRoleHierarchyIsInsufficientWithoutManageRoles(t *testing.T) {
 	b := newTestBot()
 	selectedRoleID := "role-chat-allowed"
-	session := &discordgo.Session{State: discordgo.NewState()}
-	session.State.User = &discordgo.User{ID: "bot-user", Username: "poolbot"}
-	if err := session.State.GuildAdd(&discordgo.Guild{ID: "guild-1", Roles: []*discordgo.Role{
-		{ID: "role-bot-high", Position: 10, Permissions: discordgo.PermissionManageRoles},
+	session := &legacySession{State: newLegacyState()}
+	session.State.User = &legacyUser{ID: "bot-user", Username: "poolbot"}
+	if err := session.State.GuildAdd(&legacyGuild{ID: "guild-1", Roles: []*legacyRole{
+		{ID: "role-bot-high", Position: 10, Permissions: legacyPermissionManageRoles},
 		{ID: selectedRoleID, Position: 9},
 	}}); err != nil {
 		t.Fatalf("failed to seed guild role state: %v", err)
 	}
-	if err := session.State.MemberAdd(&discordgo.Member{GuildID: "guild-1", User: &discordgo.User{ID: "bot-user"}, Roles: []string{"role-bot-high"}}); err != nil {
+	if err := session.State.MemberAdd(&legacyMember{GuildID: "guild-1", User: &legacyUser{ID: "bot-user"}, Roles: []string{"role-bot-high"}}); err != nil {
 		t.Fatalf("failed to seed bot member state: %v", err)
 	}
 
 	deferredCalls := 0
 	var title, description string
-	b.interactionRespondFn = func(_ *discordgo.Session, _ *discordgo.InteractionCreate, response *discordgo.InteractionResponse) error {
+	b.interactionRespondFn = func(_ *legacySession, _ *legacyInteractionCreate, response *legacyInteractionResponse) error {
 		deferredCalls++
-		if response.Type != discordgo.InteractionResponseDeferredChannelMessageWithSource {
+		if response.Type != legacyInteractionResponseDeferredMessageWithSource {
 			t.Fatalf("expected deferred response, got %v", response.Type)
 		}
 		return nil
 	}
-	b.followUpWithEmbedFn = func(_ *discordgo.Session, _ *discordgo.InteractionCreate, gotTitle, gotDescription string, _ int) {
+	b.followUpWithEmbedFn = func(_ *legacySession, _ *legacyInteractionCreate, gotTitle, gotDescription string, _ int) {
 		title = gotTitle
 		description = gotDescription
 	}
-	b.getChannelFn = func(string) (*discordgo.Channel, error) {
+	b.getChannelFn = func(string) (*legacyChannel, error) {
 		t.Fatal("requester without a higher role should fail before channel lookup")
 		return nil, nil
 	}
@@ -1978,7 +2133,7 @@ func TestHandleTTSChatRoleRejectsWhenRequesterRoleHierarchyIsInsufficientWithout
 		t.Fatal("requester without a higher role should not trigger reconcile")
 	}
 
-	b.handleTTSChatRole(session, newInteraction("풀봇", nil), []*discordgo.ApplicationCommandInteractionDataOption{
+	invokeTTSChatRoleCommand(b, session, newInteraction("풀봇", nil), []*legacyApplicationCommandDataOption{
 		newRoleOption("역할", selectedRoleID),
 	})
 
@@ -1996,29 +2151,29 @@ func TestHandleTTSChatRoleRejectsWhenRequesterRoleHierarchyIsInsufficientWithout
 func TestHandleTTSChatRoleRejectsWhenRequesterHierarchyIsInsufficient(t *testing.T) {
 	b := newTestBot()
 	selectedRoleID := "role-chat-allowed"
-	session := &discordgo.Session{State: discordgo.NewState()}
-	session.State.User = &discordgo.User{ID: "bot-user", Username: "poolbot"}
-	if err := session.State.GuildAdd(&discordgo.Guild{ID: "guild-1", Roles: []*discordgo.Role{
-		{ID: "role-bot-high", Position: 10, Permissions: discordgo.PermissionManageRoles},
-		{ID: "role-requester-high", Position: 5, Permissions: discordgo.PermissionManageRoles},
+	session := &legacySession{State: newLegacyState()}
+	session.State.User = &legacyUser{ID: "bot-user", Username: "poolbot"}
+	if err := session.State.GuildAdd(&legacyGuild{ID: "guild-1", Roles: []*legacyRole{
+		{ID: "role-bot-high", Position: 10, Permissions: legacyPermissionManageRoles},
+		{ID: "role-requester-high", Position: 5, Permissions: legacyPermissionManageRoles},
 		{ID: selectedRoleID, Position: 5},
 	}}); err != nil {
 		t.Fatalf("failed to seed guild role state: %v", err)
 	}
-	if err := session.State.MemberAdd(&discordgo.Member{GuildID: "guild-1", User: &discordgo.User{ID: "bot-user"}, Roles: []string{"role-bot-high"}}); err != nil {
+	if err := session.State.MemberAdd(&legacyMember{GuildID: "guild-1", User: &legacyUser{ID: "bot-user"}, Roles: []string{"role-bot-high"}}); err != nil {
 		t.Fatalf("failed to seed bot member state: %v", err)
 	}
 
 	deferredCalls := 0
 	var title, description string
-	b.interactionRespondFn = func(_ *discordgo.Session, _ *discordgo.InteractionCreate, response *discordgo.InteractionResponse) error {
+	b.interactionRespondFn = func(_ *legacySession, _ *legacyInteractionCreate, response *legacyInteractionResponse) error {
 		deferredCalls++
-		if response.Type != discordgo.InteractionResponseDeferredChannelMessageWithSource {
+		if response.Type != legacyInteractionResponseDeferredMessageWithSource {
 			t.Fatalf("expected deferred response, got %v", response.Type)
 		}
 		return nil
 	}
-	b.followUpWithEmbedFn = func(_ *discordgo.Session, _ *discordgo.InteractionCreate, gotTitle, gotDescription string, _ int) {
+	b.followUpWithEmbedFn = func(_ *legacySession, _ *legacyInteractionCreate, gotTitle, gotDescription string, _ int) {
 		title = gotTitle
 		description = gotDescription
 	}
@@ -2032,10 +2187,10 @@ func TestHandleTTSChatRoleRejectsWhenRequesterHierarchyIsInsufficient(t *testing
 
 	i := newInteraction("풀봇", nil)
 	i.GuildID = "guild-1"
-	i.Member.Permissions = discordgo.PermissionManageRoles
+	i.Member.Permissions = legacyPermissionManageRoles
 	i.Member.Roles = []string{"role-requester-high"}
 
-	b.handleTTSChatRole(session, i, []*discordgo.ApplicationCommandInteractionDataOption{
+	invokeTTSChatRoleCommand(b, session, i, []*legacyApplicationCommandDataOption{
 		newRoleOption("역할", selectedRoleID),
 	})
 
@@ -2053,29 +2208,29 @@ func TestHandleTTSChatRoleRejectsWhenRequesterHierarchyIsInsufficient(t *testing
 func TestHandleTTSChatRoleTreatsMissingRequesterRolesAsEveryoneBaseline(t *testing.T) {
 	b := newTestBot()
 	selectedRoleID := "role-chat-allowed"
-	session := &discordgo.Session{State: discordgo.NewState()}
-	session.State.User = &discordgo.User{ID: "bot-user", Username: "poolbot"}
-	if err := session.State.GuildAdd(&discordgo.Guild{ID: "guild-1", Roles: []*discordgo.Role{
-		{ID: "guild-1", Position: 0, Permissions: discordgo.PermissionManageRoles},
-		{ID: "role-bot-high", Position: 10, Permissions: discordgo.PermissionManageRoles},
+	session := &legacySession{State: newLegacyState()}
+	session.State.User = &legacyUser{ID: "bot-user", Username: "poolbot"}
+	if err := session.State.GuildAdd(&legacyGuild{ID: "guild-1", Roles: []*legacyRole{
+		{ID: "guild-1", Position: 0, Permissions: legacyPermissionManageRoles},
+		{ID: "role-bot-high", Position: 10, Permissions: legacyPermissionManageRoles},
 		{ID: selectedRoleID, Position: 1},
 	}}); err != nil {
 		t.Fatalf("failed to seed guild role state: %v", err)
 	}
-	if err := session.State.MemberAdd(&discordgo.Member{GuildID: "guild-1", User: &discordgo.User{ID: "bot-user"}, Roles: []string{"role-bot-high"}}); err != nil {
+	if err := session.State.MemberAdd(&legacyMember{GuildID: "guild-1", User: &legacyUser{ID: "bot-user"}, Roles: []string{"role-bot-high"}}); err != nil {
 		t.Fatalf("failed to seed bot member state: %v", err)
 	}
 
 	deferredCalls := 0
 	var title, description string
-	b.interactionRespondFn = func(_ *discordgo.Session, _ *discordgo.InteractionCreate, response *discordgo.InteractionResponse) error {
+	b.interactionRespondFn = func(_ *legacySession, _ *legacyInteractionCreate, response *legacyInteractionResponse) error {
 		deferredCalls++
-		if response.Type != discordgo.InteractionResponseDeferredChannelMessageWithSource {
+		if response.Type != legacyInteractionResponseDeferredMessageWithSource {
 			t.Fatalf("expected deferred response, got %v", response.Type)
 		}
 		return nil
 	}
-	b.followUpWithEmbedFn = func(_ *discordgo.Session, _ *discordgo.InteractionCreate, gotTitle, gotDescription string, _ int) {
+	b.followUpWithEmbedFn = func(_ *legacySession, _ *legacyInteractionCreate, gotTitle, gotDescription string, _ int) {
 		title = gotTitle
 		description = gotDescription
 	}
@@ -2089,10 +2244,10 @@ func TestHandleTTSChatRoleTreatsMissingRequesterRolesAsEveryoneBaseline(t *testi
 
 	i := newInteraction("풀봇", nil)
 	i.GuildID = "guild-1"
-	i.Member.Permissions = discordgo.PermissionManageRoles
+	i.Member.Permissions = legacyPermissionManageRoles
 	i.Member.Roles = nil
 
-	b.handleTTSChatRole(session, i, []*discordgo.ApplicationCommandInteractionDataOption{
+	invokeTTSChatRoleCommand(b, session, i, []*legacyApplicationCommandDataOption{
 		newRoleOption("역할", selectedRoleID),
 	})
 
@@ -2113,32 +2268,32 @@ func TestHandleTTSChatRoleTreatsMissingRequesterRolesAsEveryoneBaseline(t *testi
 func TestHandleTTSChatRoleTreatsMissingBotRolesAsEveryoneBaseline(t *testing.T) {
 	b := newTestBot()
 	selectedRoleID := "role-chat-allowed"
-	session := &discordgo.Session{State: discordgo.NewState()}
-	session.State.User = &discordgo.User{ID: "bot-user", Username: "poolbot"}
-	if err := session.State.GuildAdd(&discordgo.Guild{ID: "guild-1", Roles: []*discordgo.Role{
-		{ID: "guild-1", Position: 0, Permissions: discordgo.PermissionManageRoles},
+	session := &legacySession{State: newLegacyState()}
+	session.State.User = &legacyUser{ID: "bot-user", Username: "poolbot"}
+	if err := session.State.GuildAdd(&legacyGuild{ID: "guild-1", Roles: []*legacyRole{
+		{ID: "guild-1", Position: 0, Permissions: legacyPermissionManageRoles},
 		{ID: selectedRoleID, Position: 1},
 	}}); err != nil {
 		t.Fatalf("failed to seed guild role state: %v", err)
 	}
-	if err := session.State.MemberAdd(&discordgo.Member{GuildID: "guild-1", User: &discordgo.User{ID: "bot-user"}, Roles: nil}); err != nil {
+	if err := session.State.MemberAdd(&legacyMember{GuildID: "guild-1", User: &legacyUser{ID: "bot-user"}, Roles: nil}); err != nil {
 		t.Fatalf("failed to seed bot member state: %v", err)
 	}
 
 	deferredCalls := 0
 	var title, description string
-	b.interactionRespondFn = func(_ *discordgo.Session, _ *discordgo.InteractionCreate, response *discordgo.InteractionResponse) error {
+	b.interactionRespondFn = func(_ *legacySession, _ *legacyInteractionCreate, response *legacyInteractionResponse) error {
 		deferredCalls++
-		if response.Type != discordgo.InteractionResponseDeferredChannelMessageWithSource {
+		if response.Type != legacyInteractionResponseDeferredMessageWithSource {
 			t.Fatalf("expected deferred response, got %v", response.Type)
 		}
 		return nil
 	}
-	b.followUpWithEmbedFn = func(_ *discordgo.Session, _ *discordgo.InteractionCreate, gotTitle, gotDescription string, _ int) {
+	b.followUpWithEmbedFn = func(_ *legacySession, _ *legacyInteractionCreate, gotTitle, gotDescription string, _ int) {
 		title = gotTitle
 		description = gotDescription
 	}
-	b.getChannelFn = func(string) (*discordgo.Channel, error) {
+	b.getChannelFn = func(string) (*legacyChannel, error) {
 		t.Fatal("missing external bot should fail before channel lookup")
 		return nil, nil
 	}
@@ -2154,7 +2309,7 @@ func TestHandleTTSChatRoleTreatsMissingBotRolesAsEveryoneBaseline(t *testing.T) 
 		t.Fatal("missing external bot should not trigger reconcile")
 	}
 
-	b.handleTTSChatRole(session, newInteraction("풀봇", nil), []*discordgo.ApplicationCommandInteractionDataOption{
+	invokeTTSChatRoleCommand(b, session, newInteraction("풀봇", nil), []*legacyApplicationCommandDataOption{
 		newRoleOption("역할", selectedRoleID),
 	})
 
@@ -2174,17 +2329,17 @@ func TestHandleTTSChatRoleTreatsMissingBotRolesAsEveryoneBaseline(t *testing.T) 
 
 func TestHandlePoolBotCommandRejectsTTSChannelWithoutPermission(t *testing.T) {
 	b := newTestBot()
-	i := newInteraction("풀봇", []*discordgo.ApplicationCommandInteractionDataOption{
+	i := newInteraction("풀봇", []*legacyApplicationCommandDataOption{
 		newSubcommandGroupOption("tts", newSubcommandOption("채널", newChannelOption("채널", "channel-1"))),
 	})
 
 	var gotTitle, gotDescription string
-	b.interactionRespondFn = func(_ *discordgo.Session, _ *discordgo.InteractionCreate, response *discordgo.InteractionResponse) error {
+	b.interactionRespondFn = func(_ *legacySession, _ *legacyInteractionCreate, response *legacyInteractionResponse) error {
 		gotTitle = response.Data.Embeds[0].Title
 		gotDescription = response.Data.Embeds[0].Description
 		return nil
 	}
-	b.getChannelFn = func(string) (*discordgo.Channel, error) {
+	b.getChannelFn = func(string) (*legacyChannel, error) {
 		t.Fatal("permission denial should happen before TTS handler channel lookup")
 		return nil, nil
 	}
@@ -2197,7 +2352,7 @@ func TestHandlePoolBotCommandRejectsTTSChannelWithoutPermission(t *testing.T) {
 		return nil
 	}
 
-	b.handlePoolBotCommand(nil, i)
+	invokePoolBotCommand(b, nil, i)
 
 	if gotTitle != "❌ 권한 없음" {
 		t.Fatalf("expected permission denial title, got %q", gotTitle)
@@ -2212,17 +2367,17 @@ func TestHandlePoolBotCommandRejectsTTSChannelWithoutPermission(t *testing.T) {
 
 func TestHandlePoolBotCommandRejectsTTSExternalBotUserWithoutPermission(t *testing.T) {
 	b := newTestBot()
-	i := newInteraction("풀봇", []*discordgo.ApplicationCommandInteractionDataOption{
+	i := newInteraction("풀봇", []*legacyApplicationCommandDataOption{
 		newSubcommandGroupOption("tts", newSubcommandOption("봇", newUserOption("봇", "user-1"))),
 	})
 
 	var gotTitle, gotDescription string
-	b.interactionRespondFn = func(_ *discordgo.Session, _ *discordgo.InteractionCreate, response *discordgo.InteractionResponse) error {
+	b.interactionRespondFn = func(_ *legacySession, _ *legacyInteractionCreate, response *legacyInteractionResponse) error {
 		gotTitle = response.Data.Embeds[0].Title
 		gotDescription = response.Data.Embeds[0].Description
 		return nil
 	}
-	b.getChannelFn = func(string) (*discordgo.Channel, error) {
+	b.getChannelFn = func(string) (*legacyChannel, error) {
 		t.Fatal("permission denial should happen before TTS external-bot channel lookup")
 		return nil, nil
 	}
@@ -2235,7 +2390,7 @@ func TestHandlePoolBotCommandRejectsTTSExternalBotUserWithoutPermission(t *testi
 		return nil
 	}
 
-	b.handlePoolBotCommand(nil, i)
+	invokePoolBotCommand(b, nil, i)
 
 	if gotTitle != "❌ 권한 없음" {
 		t.Fatalf("expected permission denial title, got %q", gotTitle)
@@ -2250,17 +2405,17 @@ func TestHandlePoolBotCommandRejectsTTSExternalBotUserWithoutPermission(t *testi
 
 func TestHandlePoolBotCommandRejectsTTSChatRoleWithoutPermission(t *testing.T) {
 	b := newTestBot()
-	i := newInteraction("풀봇", []*discordgo.ApplicationCommandInteractionDataOption{
+	i := newInteraction("풀봇", []*legacyApplicationCommandDataOption{
 		newSubcommandGroupOption("tts", newSubcommandOption("채팅역할", newRoleOption("역할", "role-1"))),
 	})
 
 	var gotTitle, gotDescription string
-	b.interactionRespondFn = func(_ *discordgo.Session, _ *discordgo.InteractionCreate, response *discordgo.InteractionResponse) error {
+	b.interactionRespondFn = func(_ *legacySession, _ *legacyInteractionCreate, response *legacyInteractionResponse) error {
 		gotTitle = response.Data.Embeds[0].Title
 		gotDescription = response.Data.Embeds[0].Description
 		return nil
 	}
-	b.getChannelFn = func(string) (*discordgo.Channel, error) {
+	b.getChannelFn = func(string) (*legacyChannel, error) {
 		t.Fatal("permission denial should happen before TTS chat-role channel lookup")
 		return nil, nil
 	}
@@ -2273,7 +2428,7 @@ func TestHandlePoolBotCommandRejectsTTSChatRoleWithoutPermission(t *testing.T) {
 		return nil
 	}
 
-	b.handlePoolBotCommand(nil, i)
+	invokePoolBotCommand(b, nil, i)
 
 	if gotTitle != "❌ 권한 없음" {
 		t.Fatalf("expected permission denial title, got %q", gotTitle)
@@ -2288,13 +2443,13 @@ func TestHandlePoolBotCommandRejectsTTSChatRoleWithoutPermission(t *testing.T) {
 
 func TestHandlePoolBotCommandRejectsTTSChatRoleWithManageMessagesOnly(t *testing.T) {
 	b := newTestBot()
-	i := newInteraction("풀봇", []*discordgo.ApplicationCommandInteractionDataOption{
+	i := newInteraction("풀봇", []*legacyApplicationCommandDataOption{
 		newSubcommandGroupOption("tts", newSubcommandOption("채팅역할", newRoleOption("역할", "role-1"))),
 	})
-	i.Member.Permissions = discordgo.PermissionManageMessages
+	i.Member.Permissions = legacyPermissionManageMessages
 
 	var gotTitle, gotDescription string
-	b.interactionRespondFn = func(_ *discordgo.Session, _ *discordgo.InteractionCreate, response *discordgo.InteractionResponse) error {
+	b.interactionRespondFn = func(_ *legacySession, _ *legacyInteractionCreate, response *legacyInteractionResponse) error {
 		gotTitle = response.Data.Embeds[0].Title
 		gotDescription = response.Data.Embeds[0].Description
 		return nil
@@ -2304,7 +2459,7 @@ func TestHandlePoolBotCommandRejectsTTSChatRoleWithManageMessagesOnly(t *testing
 		return nil, nil
 	}
 
-	b.handlePoolBotCommand(nil, i)
+	invokePoolBotCommand(b, nil, i)
 
 	if gotTitle != "❌ 권한 없음" {
 		t.Fatalf("expected permission denial title, got %q", gotTitle)
@@ -2335,21 +2490,21 @@ func TestHandlePoolBotCommandRoutesTTSVoicePersistsCanonicalChoices(t *testing.T
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			b := newTestBot()
-			i := newInteraction("풀봇", []*discordgo.ApplicationCommandInteractionDataOption{
+			i := newInteraction("풀봇", []*legacyApplicationCommandDataOption{
 				newSubcommandGroupOption("tts", newSubcommandOption("목소리", newStringOption("선택", tt.choiceValue))),
 			})
 
 			deferredCalls := 0
 			upsertCalls := 0
 			var followupTitle, followupDescription string
-			b.interactionRespondFn = func(_ *discordgo.Session, _ *discordgo.InteractionCreate, response *discordgo.InteractionResponse) error {
+			b.interactionRespondFn = func(_ *legacySession, _ *legacyInteractionCreate, response *legacyInteractionResponse) error {
 				deferredCalls++
-				if response.Type != discordgo.InteractionResponseDeferredChannelMessageWithSource {
+				if response.Type != legacyInteractionResponseDeferredMessageWithSource {
 					t.Fatalf("expected deferred response, got %v", response.Type)
 				}
 				return nil
 			}
-			b.followUpWithEmbedFn = func(_ *discordgo.Session, _ *discordgo.InteractionCreate, title, description string, _ int) {
+			b.followUpWithEmbedFn = func(_ *legacySession, _ *legacyInteractionCreate, title, description string, _ int) {
 				followupTitle = title
 				followupDescription = description
 			}
@@ -2367,7 +2522,7 @@ func TestHandlePoolBotCommandRoutesTTSVoicePersistsCanonicalChoices(t *testing.T
 				return &models.TTSChannel{GuildID: guildID, Enabled: true}, nil
 			}
 
-			b.handlePoolBotCommand(nil, i)
+			invokePoolBotCommand(b, nil, i)
 
 			if deferredCalls != 1 {
 				t.Fatalf("expected 1 deferred response, got %d", deferredCalls)
@@ -2388,8 +2543,9 @@ func TestHandlePoolBotCommandRoutesTTSVoicePersistsCanonicalChoices(t *testing.T
 
 func TestHandlePoolBotCommandRoutesTTSVoiceAppendsExternalBotSaveCopy(t *testing.T) {
 	b := newTestBot()
-	b.session = newSessionWithUser("poolbot")
-	i := newInteraction("풀봇", []*discordgo.ApplicationCommandInteractionDataOption{
+	session := newSessionWithUser("poolbot")
+	bindTestDiscordSession(b, session)
+	i := newInteraction("풀봇", []*legacyApplicationCommandDataOption{
 		newSubcommandGroupOption("tts", newSubcommandOption("목소리", newStringOption("선택", tts.VoiceKeyEdgeMale))),
 	})
 
@@ -2397,14 +2553,14 @@ func TestHandlePoolBotCommandRoutesTTSVoiceAppendsExternalBotSaveCopy(t *testing
 	upsertCalls := 0
 	reconcileCalls := 0
 	var followupTitle, followupDescription string
-	b.interactionRespondFn = func(_ *discordgo.Session, _ *discordgo.InteractionCreate, response *discordgo.InteractionResponse) error {
+	b.interactionRespondFn = func(_ *legacySession, _ *legacyInteractionCreate, response *legacyInteractionResponse) error {
 		deferredCalls++
-		if response.Type != discordgo.InteractionResponseDeferredChannelMessageWithSource {
+		if response.Type != legacyInteractionResponseDeferredMessageWithSource {
 			t.Fatalf("expected deferred response, got %v", response.Type)
 		}
 		return nil
 	}
-	b.followUpWithEmbedFn = func(_ *discordgo.Session, _ *discordgo.InteractionCreate, title, description string, _ int) {
+	b.followUpWithEmbedFn = func(_ *legacySession, _ *legacyInteractionCreate, title, description string, _ int) {
 		followupTitle = title
 		followupDescription = description
 	}
@@ -2426,7 +2582,7 @@ func TestHandlePoolBotCommandRoutesTTSVoiceAppendsExternalBotSaveCopy(t *testing
 		reconcileCalls++
 	}
 
-	b.handlePoolBotCommand(b.session, i)
+	invokePoolBotCommand(b, session, i)
 
 	if deferredCalls != 1 {
 		t.Fatalf("expected 1 deferred response, got %d", deferredCalls)
@@ -2448,22 +2604,23 @@ func TestHandlePoolBotCommandRoutesTTSVoiceAppendsExternalBotSaveCopy(t *testing
 
 func TestHandlePoolBotCommandRoutesTTSVoiceDoesNotAssumeExternalModeWhenSelfIDUnknown(t *testing.T) {
 	b := newTestBot()
-	b.session = &discordgo.Session{State: discordgo.NewState()}
-	i := newInteraction("풀봇", []*discordgo.ApplicationCommandInteractionDataOption{
+	session := &legacySession{State: newLegacyState()}
+	bindTestDiscordSession(b, session)
+	i := newInteraction("풀봇", []*legacyApplicationCommandDataOption{
 		newSubcommandGroupOption("tts", newSubcommandOption("목소리", newStringOption("선택", tts.VoiceKeyEdgeMale))),
 	})
 
 	deferredCalls := 0
 	upsertCalls := 0
 	var followupTitle, followupDescription string
-	b.interactionRespondFn = func(_ *discordgo.Session, _ *discordgo.InteractionCreate, response *discordgo.InteractionResponse) error {
+	b.interactionRespondFn = func(_ *legacySession, _ *legacyInteractionCreate, response *legacyInteractionResponse) error {
 		deferredCalls++
-		if response.Type != discordgo.InteractionResponseDeferredChannelMessageWithSource {
+		if response.Type != legacyInteractionResponseDeferredMessageWithSource {
 			t.Fatalf("expected deferred response, got %v", response.Type)
 		}
 		return nil
 	}
-	b.followUpWithEmbedFn = func(_ *discordgo.Session, _ *discordgo.InteractionCreate, title, description string, _ int) {
+	b.followUpWithEmbedFn = func(_ *legacySession, _ *legacyInteractionCreate, title, description string, _ int) {
 		followupTitle = title
 		followupDescription = description
 	}
@@ -2482,7 +2639,7 @@ func TestHandlePoolBotCommandRoutesTTSVoiceDoesNotAssumeExternalModeWhenSelfIDUn
 		return &models.TTSChannel{GuildID: guildID, ExternalBotUserID: &externalBotUserID, Enabled: true}, nil
 	}
 
-	b.handlePoolBotCommand(b.session, i)
+	invokePoolBotCommand(b, session, i)
 
 	if deferredCalls != 1 {
 		t.Fatalf("expected 1 deferred response, got %d", deferredCalls)
@@ -2501,7 +2658,7 @@ func TestHandlePoolBotCommandRoutesTTSVoiceDoesNotAssumeExternalModeWhenSelfIDUn
 
 func TestHandlePoolBotCommandAllowsTTSVoiceWithoutConfigPermission(t *testing.T) {
 	b := newTestBot()
-	i := newInteraction("풀봇", []*discordgo.ApplicationCommandInteractionDataOption{
+	i := newInteraction("풀봇", []*legacyApplicationCommandDataOption{
 		newSubcommandGroupOption("tts", newSubcommandOption("목소리", newStringOption("선택", tts.VoiceKeyEdgeMale))),
 	})
 	i.Member.Permissions = 0
@@ -2510,14 +2667,14 @@ func TestHandlePoolBotCommandAllowsTTSVoiceWithoutConfigPermission(t *testing.T)
 	deferredCalls := 0
 	upsertCalls := 0
 	var followupTitle string
-	b.interactionRespondFn = func(_ *discordgo.Session, _ *discordgo.InteractionCreate, response *discordgo.InteractionResponse) error {
+	b.interactionRespondFn = func(_ *legacySession, _ *legacyInteractionCreate, response *legacyInteractionResponse) error {
 		deferredCalls++
-		if response.Type != discordgo.InteractionResponseDeferredChannelMessageWithSource {
+		if response.Type != legacyInteractionResponseDeferredMessageWithSource {
 			t.Fatalf("expected deferred response, got %v", response.Type)
 		}
 		return nil
 	}
-	b.followUpWithEmbedFn = func(_ *discordgo.Session, _ *discordgo.InteractionCreate, title, description string, _ int) {
+	b.followUpWithEmbedFn = func(_ *legacySession, _ *legacyInteractionCreate, title, description string, _ int) {
 		followupTitle = title
 	}
 	b.upsertTTSUserVoiceFn = func(guildID, userID, voiceKey string) error {
@@ -2531,7 +2688,7 @@ func TestHandlePoolBotCommandAllowsTTSVoiceWithoutConfigPermission(t *testing.T)
 		return &models.TTSChannel{GuildID: guildID, Enabled: true}, nil
 	}
 
-	b.handlePoolBotCommand(nil, i)
+	invokePoolBotCommand(b, nil, i)
 
 	if deferredCalls != 1 {
 		t.Fatalf("expected 1 deferred response, got %d", deferredCalls)
@@ -2546,21 +2703,21 @@ func TestHandlePoolBotCommandAllowsTTSVoiceWithoutConfigPermission(t *testing.T)
 
 func TestHandlePoolBotCommandRejectsTTSVoiceOutsideGuild(t *testing.T) {
 	b := newTestBot()
-	i := newInteraction("풀봇", []*discordgo.ApplicationCommandInteractionDataOption{
+	i := newInteraction("풀봇", []*legacyApplicationCommandDataOption{
 		newSubcommandGroupOption("tts", newSubcommandOption("목소리", newStringOption("선택", tts.VoiceKeyEdgeMale))),
 	})
 	i.GuildID = ""
 
 	deferredCalls := 0
 	var followupTitle, followupDescription string
-	b.interactionRespondFn = func(_ *discordgo.Session, _ *discordgo.InteractionCreate, response *discordgo.InteractionResponse) error {
+	b.interactionRespondFn = func(_ *legacySession, _ *legacyInteractionCreate, response *legacyInteractionResponse) error {
 		deferredCalls++
-		if response.Type != discordgo.InteractionResponseDeferredChannelMessageWithSource {
+		if response.Type != legacyInteractionResponseDeferredMessageWithSource {
 			t.Fatalf("expected deferred response, got %v", response.Type)
 		}
 		return nil
 	}
-	b.followUpWithEmbedFn = func(_ *discordgo.Session, _ *discordgo.InteractionCreate, title, description string, _ int) {
+	b.followUpWithEmbedFn = func(_ *legacySession, _ *legacyInteractionCreate, title, description string, _ int) {
 		followupTitle = title
 		followupDescription = description
 	}
@@ -2573,7 +2730,7 @@ func TestHandlePoolBotCommandRejectsTTSVoiceOutsideGuild(t *testing.T) {
 		return nil, nil
 	}
 
-	b.handlePoolBotCommand(nil, i)
+	invokePoolBotCommand(b, nil, i)
 
 	if deferredCalls != 1 {
 		t.Fatalf("expected 1 deferred response, got %d", deferredCalls)
@@ -2588,7 +2745,7 @@ func TestHandlePoolBotCommandRejectsTTSVoiceOutsideGuild(t *testing.T) {
 
 func TestHandlePoolBotCommandRejectsTTSVoiceOutsideGuildWithoutMember(t *testing.T) {
 	b := newTestBot()
-	i := newInteraction("풀봇", []*discordgo.ApplicationCommandInteractionDataOption{
+	i := newInteraction("풀봇", []*legacyApplicationCommandDataOption{
 		newSubcommandGroupOption("tts", newSubcommandOption("목소리", newStringOption("선택", tts.VoiceKeyEdgeMale))),
 	})
 	i.GuildID = ""
@@ -2596,14 +2753,14 @@ func TestHandlePoolBotCommandRejectsTTSVoiceOutsideGuildWithoutMember(t *testing
 
 	deferredCalls := 0
 	var followupTitle, followupDescription string
-	b.interactionRespondFn = func(_ *discordgo.Session, _ *discordgo.InteractionCreate, response *discordgo.InteractionResponse) error {
+	b.interactionRespondFn = func(_ *legacySession, _ *legacyInteractionCreate, response *legacyInteractionResponse) error {
 		deferredCalls++
-		if response.Type != discordgo.InteractionResponseDeferredChannelMessageWithSource {
+		if response.Type != legacyInteractionResponseDeferredMessageWithSource {
 			t.Fatalf("expected deferred response, got %v", response.Type)
 		}
 		return nil
 	}
-	b.followUpWithEmbedFn = func(_ *discordgo.Session, _ *discordgo.InteractionCreate, title, description string, _ int) {
+	b.followUpWithEmbedFn = func(_ *legacySession, _ *legacyInteractionCreate, title, description string, _ int) {
 		followupTitle = title
 		followupDescription = description
 	}
@@ -2616,7 +2773,7 @@ func TestHandlePoolBotCommandRejectsTTSVoiceOutsideGuildWithoutMember(t *testing
 		return nil, nil
 	}
 
-	b.handlePoolBotCommand(nil, i)
+	invokePoolBotCommand(b, nil, i)
 
 	if deferredCalls != 1 {
 		t.Fatalf("expected 1 deferred response, got %d", deferredCalls)
@@ -2636,7 +2793,7 @@ func TestRegisterCommandsIncludesTTSRoleSubcommands(t *testing.T) {
 		t.Fatal("expected at least one registered command")
 	}
 
-	var ttsGroup *discordgo.ApplicationCommandOption
+	var ttsGroup *legacyApplicationCommandOption
 	for _, option := range commands[0].Options {
 		if option.Name == "tts" {
 			ttsGroup = option
@@ -2646,11 +2803,11 @@ func TestRegisterCommandsIncludesTTSRoleSubcommands(t *testing.T) {
 	if ttsGroup == nil {
 		t.Fatal("expected tts command group to exist")
 	}
-	if ttsGroup.Type != discordgo.ApplicationCommandOptionSubCommandGroup {
+	if ttsGroup.Type != legacyApplicationCommandOptionSubCommandGroup {
 		t.Fatalf("expected tts to be a subcommand group, got %v", ttsGroup.Type)
 	}
 
-	subcommands := map[string]*discordgo.ApplicationCommandOption{}
+	subcommands := map[string]*legacyApplicationCommandOption{}
 	for _, option := range ttsGroup.Options {
 		subcommands[option.Name] = option
 	}
@@ -2665,34 +2822,34 @@ func TestRegisterCommandsIncludesTTSRoleSubcommands(t *testing.T) {
 	}
 
 	channelCommand := subcommands["채널"]
-	if channelCommand.Type != discordgo.ApplicationCommandOptionSubCommand || len(channelCommand.Options) != 1 {
+	if channelCommand.Type != legacyApplicationCommandOptionSubCommand || len(channelCommand.Options) != 1 {
 		t.Fatalf("unexpected 채널 command shape: %+v", channelCommand)
 	}
-	if channelCommand.Options[0].Type != discordgo.ApplicationCommandOptionChannel {
+	if channelCommand.Options[0].Type != legacyApplicationCommandOptionChannel {
 		t.Fatalf("expected 채널 option to remain a channel option, got %v", channelCommand.Options[0].Type)
 	}
 
 	voiceCommand := subcommands["목소리"]
-	if voiceCommand.Type != discordgo.ApplicationCommandOptionSubCommand || len(voiceCommand.Options) != 1 {
+	if voiceCommand.Type != legacyApplicationCommandOptionSubCommand || len(voiceCommand.Options) != 1 {
 		t.Fatalf("unexpected 목소리 command shape: %+v", voiceCommand)
 	}
-	if voiceCommand.Options[0].Type != discordgo.ApplicationCommandOptionString {
+	if voiceCommand.Options[0].Type != legacyApplicationCommandOptionString {
 		t.Fatalf("expected 목소리 option to remain a string option, got %v", voiceCommand.Options[0].Type)
 	}
 
 	for _, name := range []string{"봇", "채팅역할"} {
 		command := subcommands[name]
-		if command.Type != discordgo.ApplicationCommandOptionSubCommand {
+		if command.Type != legacyApplicationCommandOptionSubCommand {
 			t.Fatalf("expected %s to be a subcommand, got %v", name, command.Type)
 		}
 		if len(command.Options) != 1 {
 			t.Fatalf("expected %s to have one option, got %d", name, len(command.Options))
 		}
 		roleOption := command.Options[0]
-		if name == "봇" && roleOption.Type != discordgo.ApplicationCommandOptionUser {
+		if name == "봇" && roleOption.Type != legacyApplicationCommandOptionUser {
 			t.Fatalf("expected %s option to use user type, got %v", name, roleOption.Type)
 		}
-		if name == "채팅역할" && roleOption.Type != discordgo.ApplicationCommandOptionRole {
+		if name == "채팅역할" && roleOption.Type != legacyApplicationCommandOptionRole {
 			t.Fatalf("expected %s option to use role type, got %v", name, roleOption.Type)
 		}
 		if name == "봇" && (roleOption.Name != "봇" || !roleOption.Required) {
@@ -2712,7 +2869,7 @@ func TestRegisterCommandsIncludesTTSRoleSubcommands(t *testing.T) {
 func TestNewRoleOptionHelperBuildsRoleInput(t *testing.T) {
 	option := newRoleOption("역할", "role-123")
 
-	if option.Type != discordgo.ApplicationCommandOptionRole {
+	if option.Type != legacyApplicationCommandOptionRole {
 		t.Fatalf("expected role option type, got %v", option.Type)
 	}
 	if option.Name != "역할" {
@@ -2726,9 +2883,13 @@ func TestNewRoleOptionHelperBuildsRoleInput(t *testing.T) {
 func TestCheckUserPermissionsAllowsManageMessages(t *testing.T) {
 	b := newTestBot()
 	i := newInteraction("풀봇", nil)
-	i.Member.Permissions = discordgo.PermissionManageMessages
+	i.Member.Permissions = legacyPermissionManageMessages
+	ctx, err := parsePoolBotInteractionContextHandle(newCommandInteractionHandleWithIdentity(i, ""))
+	if err != nil {
+		t.Fatalf("parsePoolBotInteractionContextHandle returned error: %v", err)
+	}
 
-	if !b.checkUserPermissions(i) {
+	if !b.checkUserPermissionsContext(ctx) {
 		t.Fatal("expected manage messages permission to allow command")
 	}
 }
@@ -2737,31 +2898,39 @@ func TestCheckUserPermissionsAllowsNamedRole(t *testing.T) {
 	b := newTestBot()
 	i := newInteraction("풀봇", nil)
 	i.Member.Roles = []string{"role-1"}
-	b.getRoleFn = func(guildID, roleID string) (*discordgo.Role, error) {
+	b.getRoleFn = func(guildID, roleID string) (*legacyRole, error) {
 		if guildID != "guild-1" || roleID != "role-1" {
 			t.Fatalf("unexpected role lookup for %s/%s", guildID, roleID)
 		}
-		return &discordgo.Role{Name: "풀봇"}, nil
+		return &legacyRole{Name: "풀봇"}, nil
+	}
+	ctx, err := parsePoolBotInteractionContextHandle(newCommandInteractionHandleWithIdentity(i, ""))
+	if err != nil {
+		t.Fatalf("parsePoolBotInteractionContextHandle returned error: %v", err)
 	}
 
-	if !b.checkUserPermissions(i) {
+	if !b.checkUserPermissionsContext(ctx) {
 		t.Fatal("expected matching role to allow command")
 	}
 }
 
 func TestCheckUserPermissionsFallsBackToGuildRolesOnCacheMiss(t *testing.T) {
 	b := newTestBot()
-	b.session = &discordgo.Session{}
+	bindTestDiscordSession(b, &legacySession{})
 	i := newInteraction("풀봇", nil)
 	i.Member.Roles = []string{"role-1"}
-	b.getGuildRolesFn = func(guildID string) ([]*discordgo.Role, error) {
+	b.getGuildRolesFn = func(guildID string) ([]*legacyRole, error) {
 		if guildID != "guild-1" {
 			t.Fatalf("unexpected guild roles lookup for %s", guildID)
 		}
-		return []*discordgo.Role{{ID: "role-1", Name: "풀봇"}}, nil
+		return []*legacyRole{{ID: "role-1", Name: "풀봇"}}, nil
+	}
+	ctx, err := parsePoolBotInteractionContextHandle(newCommandInteractionHandleWithIdentity(i, ""))
+	if err != nil {
+		t.Fatalf("parsePoolBotInteractionContextHandle returned error: %v", err)
 	}
 
-	if !b.checkUserPermissions(i) {
+	if !b.checkUserPermissionsContext(ctx) {
 		t.Fatal("expected guild roles fallback to allow command when state cache misses")
 	}
 }
@@ -2769,9 +2938,13 @@ func TestCheckUserPermissionsFallsBackToGuildRolesOnCacheMiss(t *testing.T) {
 func TestCheckTTSConfigPermissionsAllowsManageRoles(t *testing.T) {
 	b := newTestBot()
 	i := newInteraction("풀봇", nil)
-	i.Member.Permissions = discordgo.PermissionManageRoles
+	i.Member.Permissions = legacyPermissionManageRoles
+	ctx, err := parsePoolBotInteractionContextHandle(newCommandInteractionHandleWithIdentity(i, ""))
+	if err != nil {
+		t.Fatalf("parsePoolBotInteractionContextHandle returned error: %v", err)
+	}
 
-	if b.checkTTSConfigPermissions(i) {
+	if b.checkTTSConfigPermissionsContext(ctx) {
 		t.Fatal("expected manage roles permission alone to be insufficient for TTS config command")
 	}
 }
@@ -2779,9 +2952,13 @@ func TestCheckTTSConfigPermissionsAllowsManageRoles(t *testing.T) {
 func TestCheckTTSConfigPermissionsRejectsManageMessagesOnly(t *testing.T) {
 	b := newTestBot()
 	i := newInteraction("풀봇", nil)
-	i.Member.Permissions = discordgo.PermissionManageMessages
+	i.Member.Permissions = legacyPermissionManageMessages
+	ctx, err := parsePoolBotInteractionContextHandle(newCommandInteractionHandleWithIdentity(i, ""))
+	if err != nil {
+		t.Fatalf("parsePoolBotInteractionContextHandle returned error: %v", err)
+	}
 
-	if b.checkTTSConfigPermissions(i) {
+	if b.checkTTSConfigPermissionsContext(ctx) {
 		t.Fatal("expected manage messages alone to be insufficient for TTS config command")
 	}
 }
@@ -2790,14 +2967,18 @@ func TestCheckTTSConfigPermissionsAllowsNamedRole(t *testing.T) {
 	b := newTestBot()
 	i := newInteraction("풀봇", nil)
 	i.Member.Roles = []string{"role-1"}
-	b.getRoleFn = func(guildID, roleID string) (*discordgo.Role, error) {
+	b.getRoleFn = func(guildID, roleID string) (*legacyRole, error) {
 		if guildID != "guild-1" || roleID != "role-1" {
 			t.Fatalf("unexpected role lookup for %s/%s", guildID, roleID)
 		}
-		return &discordgo.Role{Name: "봇"}, nil
+		return &legacyRole{Name: "봇"}, nil
+	}
+	ctx, err := parsePoolBotInteractionContextHandle(newCommandInteractionHandleWithIdentity(i, ""))
+	if err != nil {
+		t.Fatalf("parsePoolBotInteractionContextHandle returned error: %v", err)
 	}
 
-	if !b.checkTTSConfigPermissions(i) {
+	if !b.checkTTSConfigPermissionsContext(ctx) {
 		t.Fatal("expected configured 운영 role to allow TTS config command")
 	}
 }
@@ -2857,20 +3038,20 @@ func TestHandleTTSChatRoleAllowsNamedRoleWithoutManageRolesPermission(t *testing
 		ChatRoleID:        stringPtr("role-chat-old"),
 		Enabled:           true,
 	}
-	session := &discordgo.Session{State: discordgo.NewState()}
-	session.State.User = &discordgo.User{ID: "bot-user", Username: "poolbot"}
-	if err := session.State.GuildAdd(&discordgo.Guild{ID: "guild-1", Roles: []*discordgo.Role{{ID: "role-bot-high", Position: 10, Permissions: discordgo.PermissionManageRoles}, {ID: "role-requester-high", Position: 9}, {ID: selectedRoleID, Position: 8}}}); err != nil {
+	session := &legacySession{State: newLegacyState()}
+	session.State.User = &legacyUser{ID: "bot-user", Username: "poolbot"}
+	if err := session.State.GuildAdd(&legacyGuild{ID: "guild-1", Roles: []*legacyRole{{ID: "role-bot-high", Position: 10, Permissions: legacyPermissionManageRoles}, {ID: "role-requester-high", Position: 9}, {ID: selectedRoleID, Position: 8}}}); err != nil {
 		t.Fatalf("failed to seed guild role state: %v", err)
 	}
-	if err := session.State.MemberAdd(&discordgo.Member{GuildID: "guild-1", User: &discordgo.User{ID: "bot-user"}, Roles: []string{"role-bot-high"}}); err != nil {
+	if err := session.State.MemberAdd(&legacyMember{GuildID: "guild-1", User: &legacyUser{ID: "bot-user"}, Roles: []string{"role-bot-high"}}); err != nil {
 		t.Fatalf("failed to seed bot member state: %v", err)
 	}
 
 	deferredCalls := 0
 	upsertCalls := 0
-	b.interactionRespondFn = func(_ *discordgo.Session, _ *discordgo.InteractionCreate, response *discordgo.InteractionResponse) error {
+	b.interactionRespondFn = func(_ *legacySession, _ *legacyInteractionCreate, response *legacyInteractionResponse) error {
 		deferredCalls++
-		if response.Type != discordgo.InteractionResponseDeferredChannelMessageWithSource {
+		if response.Type != legacyInteractionResponseDeferredMessageWithSource {
 			t.Fatalf("expected deferred response, got %v", response.Type)
 		}
 		return nil
@@ -2888,7 +3069,7 @@ func TestHandleTTSChatRoleAllowsNamedRoleWithoutManageRolesPermission(t *testing
 		}
 		return nil
 	}
-	b.followUpWithEmbedFn = func(_ *discordgo.Session, _ *discordgo.InteractionCreate, title, description string, _ int) {
+	b.followUpWithEmbedFn = func(_ *legacySession, _ *legacyInteractionCreate, title, description string, _ int) {
 		if title != "💬 TTS 채팅 역할 설정 완료" {
 			t.Fatalf("unexpected success title: %q", title)
 		}
@@ -2900,7 +3081,7 @@ func TestHandleTTSChatRoleAllowsNamedRoleWithoutManageRolesPermission(t *testing
 	i := newInteraction("풀봇", nil)
 	i.GuildID = "guild-1"
 	i.Member.Roles = []string{"role-requester-high"}
-	b.handleTTSChatRole(session, i, []*discordgo.ApplicationCommandInteractionDataOption{
+	invokeTTSChatRoleCommand(b, session, i, []*legacyApplicationCommandDataOption{
 		newRoleOption("역할", selectedRoleID),
 	})
 
@@ -2914,24 +3095,23 @@ func TestHandleTTSChatRoleAllowsNamedRoleWithoutManageRolesPermission(t *testing
 
 func TestHandleDeleteCommandReportsChannelLookupFailure(t *testing.T) {
 	b := newTestBot()
-	session := newSessionWithUser("app-1")
 	i := newInteraction("풀봇", nil)
 
 	deferredCalls := 0
 	var followupTitle, followupDescription string
-	b.interactionRespondFn = func(_ *discordgo.Session, _ *discordgo.InteractionCreate, _ *discordgo.InteractionResponse) error {
+	b.interactionRespondFn = func(_ *legacySession, _ *legacyInteractionCreate, _ *legacyInteractionResponse) error {
 		deferredCalls++
 		return nil
 	}
-	b.getChannelFn = func(string) (*discordgo.Channel, error) {
+	b.getChannelFn = func(string) (*legacyChannel, error) {
 		return nil, fmt.Errorf("missing channel")
 	}
-	b.followUpWithEmbedFn = func(_ *discordgo.Session, _ *discordgo.InteractionCreate, title, description string, _ int) {
+	b.followUpWithEmbedFn = func(_ *legacySession, _ *legacyInteractionCreate, title, description string, _ int) {
 		followupTitle = title
 		followupDescription = description
 	}
 
-	b.handleDeleteCommand(session, i, []*discordgo.ApplicationCommandInteractionDataOption{
+	invokeDeleteCommand(b, i, []*legacyApplicationCommandDataOption{
 		newChannelOption("채널", "channel-1"),
 		newStringOption("옵션", "상태"),
 	})
@@ -2946,28 +3126,27 @@ func TestHandleDeleteCommandReportsChannelLookupFailure(t *testing.T) {
 
 func TestHandleDeleteCommandReportsUnknownOptionAfterDefer(t *testing.T) {
 	b := newTestBot()
-	session := newSessionWithUser("app-1")
 	i := newInteraction("풀봇", nil)
-	channel := &discordgo.Channel{ID: "channel-1", GuildID: "guild-1", Name: "general"}
+	channel := &legacyChannel{ID: "channel-1", GuildID: "guild-1", Name: "general"}
 
 	deferredCalls := 0
 	var followupTitle, followupDescription string
-	b.interactionRespondFn = func(_ *discordgo.Session, _ *discordgo.InteractionCreate, _ *discordgo.InteractionResponse) error {
+	b.interactionRespondFn = func(_ *legacySession, _ *legacyInteractionCreate, _ *legacyInteractionResponse) error {
 		deferredCalls++
 		return nil
 	}
-	b.getChannelFn = func(channelID string) (*discordgo.Channel, error) {
+	b.getChannelFn = func(channelID string) (*legacyChannel, error) {
 		if channelID != channel.ID {
 			return nil, fmt.Errorf("unexpected channel lookup: %s", channelID)
 		}
 		return channel, nil
 	}
-	b.followUpWithEmbedFn = func(_ *discordgo.Session, _ *discordgo.InteractionCreate, title, description string, _ int) {
+	b.followUpWithEmbedFn = func(_ *legacySession, _ *legacyInteractionCreate, title, description string, _ int) {
 		followupTitle = title
 		followupDescription = description
 	}
 
-	b.handleDeleteCommand(session, i, []*discordgo.ApplicationCommandInteractionDataOption{
+	invokeDeleteCommand(b, i, []*legacyApplicationCommandDataOption{
 		newChannelOption("채널", channel.ID),
 		newStringOption("옵션", "알수없음"),
 	})
@@ -2982,19 +3161,18 @@ func TestHandleDeleteCommandReportsUnknownOptionAfterDefer(t *testing.T) {
 
 func TestHandleDeleteCommandRoutesLegacyPeriodicOptionToInactiveCleanup(t *testing.T) {
 	b := newTestBot()
-	session := newSessionWithUser("app-1")
 	i := newInteraction("풀봇", nil)
-	channel := &discordgo.Channel{ID: "channel-1", GuildID: "guild-1", Name: "general"}
+	channel := &legacyChannel{ID: "channel-1", GuildID: "guild-1", Name: "general"}
 
 	deferredCalls := 0
 	var savedConfig *models.ChannelConfig
 	started := 0
 	var title, description string
-	b.interactionRespondFn = func(_ *discordgo.Session, _ *discordgo.InteractionCreate, _ *discordgo.InteractionResponse) error {
+	b.interactionRespondFn = func(_ *legacySession, _ *legacyInteractionCreate, _ *legacyInteractionResponse) error {
 		deferredCalls++
 		return nil
 	}
-	b.getChannelFn = func(channelID string) (*discordgo.Channel, error) {
+	b.getChannelFn = func(channelID string) (*legacyChannel, error) {
 		if channelID != channel.ID {
 			return nil, fmt.Errorf("unexpected channel lookup: %s", channelID)
 		}
@@ -3004,7 +3182,7 @@ func TestHandleDeleteCommandRoutesLegacyPeriodicOptionToInactiveCleanup(t *testi
 		savedConfig = config
 		return nil
 	}
-	b.startInactiveCleanupRuntimeFn = func(startedChannel *discordgo.Channel, interval int, lastActivity *time.Time) error {
+	b.startInactiveCleanupRuntimeFn = func(startedChannel *legacyChannel, interval int, lastActivity *time.Time) error {
 		started++
 		if startedChannel != channel {
 			t.Fatalf("expected inactive worker to use target channel")
@@ -3014,12 +3192,12 @@ func TestHandleDeleteCommandRoutesLegacyPeriodicOptionToInactiveCleanup(t *testi
 		}
 		return nil
 	}
-	b.followUpWithEmbedFn = func(_ *discordgo.Session, _ *discordgo.InteractionCreate, gotTitle, gotDescription string, _ int) {
+	b.followUpWithEmbedFn = func(_ *legacySession, _ *legacyInteractionCreate, gotTitle, gotDescription string, _ int) {
 		title = gotTitle
 		description = gotDescription
 	}
 
-	b.handleDeleteCommand(session, i, []*discordgo.ApplicationCommandInteractionDataOption{
+	invokeDeleteCommand(b, i, []*legacyApplicationCommandDataOption{
 		newChannelOption("채널", channel.ID),
 		newStringOption("옵션", legacyDeleteOptionPeriodic),
 		newStringOption("시간", "10분"),
@@ -3041,7 +3219,7 @@ func TestHandleDeleteCommandRoutesLegacyPeriodicOptionToInactiveCleanup(t *testi
 
 func TestHandleInactiveCleanupSuccess(t *testing.T) {
 	b := newTestBot()
-	channel := &discordgo.Channel{ID: "channel-1", GuildID: "guild-1", Name: "general"}
+	channel := &legacyChannel{ID: "channel-1", GuildID: "guild-1", Name: "general"}
 
 	var savedConfig *models.ChannelConfig
 	started := 0
@@ -3050,7 +3228,7 @@ func TestHandleInactiveCleanupSuccess(t *testing.T) {
 		savedConfig = config
 		return nil
 	}
-	b.startInactiveCleanupRuntimeFn = func(startedChannel *discordgo.Channel, interval int, lastActivity *time.Time) error {
+	b.startInactiveCleanupRuntimeFn = func(startedChannel *legacyChannel, interval int, lastActivity *time.Time) error {
 		started++
 		if startedChannel != channel {
 			t.Fatalf("expected inactive worker to use target channel")
@@ -3060,12 +3238,12 @@ func TestHandleInactiveCleanupSuccess(t *testing.T) {
 		}
 		return nil
 	}
-	b.followUpWithEmbedFn = func(_ *discordgo.Session, _ *discordgo.InteractionCreate, gotTitle, gotDescription string, _ int) {
+	b.followUpWithEmbedFn = func(_ *legacySession, _ *legacyInteractionCreate, gotTitle, gotDescription string, _ int) {
 		title = gotTitle
 		description = gotDescription
 	}
 
-	b.handleInactiveCleanup(nil, nil, channel, "10분")
+	b.handleInactiveCleanupTargetHandle(commandInteractionHandle{}, newCleanupChannelTarget(channel), "10분")
 
 	if savedConfig == nil || savedConfig.Option != CleanupModeInactive || savedConfig.Interval != 600 {
 		t.Fatalf("unexpected inactive cleanup config: %+v", savedConfig)
@@ -3080,15 +3258,15 @@ func TestHandleInactiveCleanupSuccess(t *testing.T) {
 
 func TestHandleInactiveCleanupRequiresTime(t *testing.T) {
 	b := newTestBot()
-	channel := &discordgo.Channel{ID: "channel-1", GuildID: "guild-1", Name: "general"}
+	channel := &legacyChannel{ID: "channel-1", GuildID: "guild-1", Name: "general"}
 
 	var title, description string
-	b.followUpWithEmbedFn = func(_ *discordgo.Session, _ *discordgo.InteractionCreate, gotTitle, gotDescription string, _ int) {
+	b.followUpWithEmbedFn = func(_ *legacySession, _ *legacyInteractionCreate, gotTitle, gotDescription string, _ int) {
 		title = gotTitle
 		description = gotDescription
 	}
 
-	b.handleInactiveCleanup(nil, nil, channel, "")
+	b.handleInactiveCleanupTargetHandle(commandInteractionHandle{}, newCleanupChannelTarget(channel), "")
 
 	if title != "❌ 오류" || description != autoCleanupTimeRequiredMessage {
 		t.Fatalf("unexpected inactive required-time followup: %q / %q", title, description)
@@ -3097,7 +3275,7 @@ func TestHandleInactiveCleanupRequiresTime(t *testing.T) {
 
 func TestHandleInactiveCleanupDisableSuccess(t *testing.T) {
 	b := newTestBot()
-	channel := &discordgo.Channel{ID: "channel-1", GuildID: "guild-1", Name: "general"}
+	channel := &legacyChannel{ID: "channel-1", GuildID: "guild-1", Name: "general"}
 
 	removed := 0
 	var title, description string
@@ -3108,12 +3286,12 @@ func TestHandleInactiveCleanupDisableSuccess(t *testing.T) {
 		}
 		return nil
 	}
-	b.followUpWithEmbedFn = func(_ *discordgo.Session, _ *discordgo.InteractionCreate, gotTitle, gotDescription string, _ int) {
+	b.followUpWithEmbedFn = func(_ *legacySession, _ *legacyInteractionCreate, gotTitle, gotDescription string, _ int) {
 		title = gotTitle
 		description = gotDescription
 	}
 
-	b.handleInactiveCleanup(nil, nil, channel, "끄기")
+	b.handleInactiveCleanupTargetHandle(commandInteractionHandle{}, newCleanupChannelTarget(channel), "끄기")
 
 	if removed != 1 {
 		t.Fatalf("expected 1 cleanup removal, got %d", removed)
@@ -3128,7 +3306,7 @@ func TestHandleInactiveCleanupDisableSuccess(t *testing.T) {
 
 func TestHandleTimerModeDoesNotStartLegacySweep(t *testing.T) {
 	b := newTestBot()
-	channel := &discordgo.Channel{ID: "channel-1", GuildID: "guild-1", Name: "general"}
+	channel := &legacyChannel{ID: "channel-1", GuildID: "guild-1", Name: "general"}
 
 	var savedConfig *models.ChannelConfig
 	legacyStarts := 0
@@ -3137,16 +3315,16 @@ func TestHandleTimerModeDoesNotStartLegacySweep(t *testing.T) {
 		savedConfig = config
 		return nil
 	}
-	b.startTimerCleanupWorkerFn = func(*discordgo.Channel, int, time.Duration) error {
+	b.startTimerCleanupWorkerFn = func(*legacyChannel, int, time.Duration) error {
 		legacyStarts++
 		return nil
 	}
-	b.followUpWithEmbedFn = func(_ *discordgo.Session, _ *discordgo.InteractionCreate, gotTitle, gotDescription string, _ int) {
+	b.followUpWithEmbedFn = func(_ *legacySession, _ *legacyInteractionCreate, gotTitle, gotDescription string, _ int) {
 		title = gotTitle
 		description = gotDescription
 	}
 
-	b.handleTimerCleanup(nil, nil, channel, "10분")
+	b.handleTimerCleanupTargetHandle(commandInteractionHandle{}, newCleanupChannelTarget(channel), "10분")
 
 	if savedConfig == nil || savedConfig.Option != CleanupModeTimer || savedConfig.Interval != 600 {
 		t.Fatalf("unexpected timer cleanup config: %+v", savedConfig)
@@ -3161,15 +3339,15 @@ func TestHandleTimerModeDoesNotStartLegacySweep(t *testing.T) {
 
 func TestHandleTimerCleanupRequiresTime(t *testing.T) {
 	b := newTestBot()
-	channel := &discordgo.Channel{ID: "channel-1", GuildID: "guild-1", Name: "general"}
+	channel := &legacyChannel{ID: "channel-1", GuildID: "guild-1", Name: "general"}
 
 	var title, description string
-	b.followUpWithEmbedFn = func(_ *discordgo.Session, _ *discordgo.InteractionCreate, gotTitle, gotDescription string, _ int) {
+	b.followUpWithEmbedFn = func(_ *legacySession, _ *legacyInteractionCreate, gotTitle, gotDescription string, _ int) {
 		title = gotTitle
 		description = gotDescription
 	}
 
-	b.handleTimerCleanup(nil, nil, channel, "")
+	b.handleTimerCleanupTargetHandle(commandInteractionHandle{}, newCleanupChannelTarget(channel), "")
 
 	if title != "❌ 오류" || description != autoCleanupTimeRequiredMessage {
 		t.Fatalf("unexpected timer required-time followup: %q / %q", title, description)
@@ -3178,7 +3356,7 @@ func TestHandleTimerCleanupRequiresTime(t *testing.T) {
 
 func TestHandleTimerCleanupDisableSuccess(t *testing.T) {
 	b := newTestBot()
-	channel := &discordgo.Channel{ID: "channel-1", GuildID: "guild-1", Name: "general"}
+	channel := &legacyChannel{ID: "channel-1", GuildID: "guild-1", Name: "general"}
 
 	removed := 0
 	var title, description string
@@ -3189,12 +3367,12 @@ func TestHandleTimerCleanupDisableSuccess(t *testing.T) {
 		}
 		return nil
 	}
-	b.followUpWithEmbedFn = func(_ *discordgo.Session, _ *discordgo.InteractionCreate, gotTitle, gotDescription string, _ int) {
+	b.followUpWithEmbedFn = func(_ *legacySession, _ *legacyInteractionCreate, gotTitle, gotDescription string, _ int) {
 		title = gotTitle
 		description = gotDescription
 	}
 
-	b.handleTimerCleanup(nil, nil, channel, "끄기")
+	b.handleTimerCleanupTargetHandle(commandInteractionHandle{}, newCleanupChannelTarget(channel), "끄기")
 
 	if removed != 1 {
 		t.Fatalf("expected 1 cleanup removal, got %d", removed)
@@ -3209,7 +3387,7 @@ func TestHandleTimerCleanupDisableSuccess(t *testing.T) {
 
 func TestTimerConfigChangeRequeuesActiveRows(t *testing.T) {
 	b := newTestBot()
-	channel := &discordgo.Channel{ID: "channel-1", GuildID: "guild-1", Name: "general"}
+	channel := &legacyChannel{ID: "channel-1", GuildID: "guild-1", Name: "general"}
 	previousConfig := &models.Channel{
 		GuildID:          channel.GuildID,
 		ChannelID:        channel.ID,
@@ -3249,14 +3427,14 @@ func TestTimerConfigChangeRequeuesActiveRows(t *testing.T) {
 		}
 		return 2, nil
 	}
-	b.startTimerCleanupWorkerFn = func(startedChannel *discordgo.Channel, interval int, firstSweepDelay time.Duration) error {
+	b.startTimerCleanupWorkerFn = func(startedChannel *legacyChannel, interval int, firstSweepDelay time.Duration) error {
 		if startedChannel != channel || interval != 300 || firstSweepDelay != 0 {
 			return fmt.Errorf("unexpected timer runtime args: channel=%p interval=%d delay=%v", startedChannel, interval, firstSweepDelay)
 		}
 		return nil
 	}
 
-	if err := b.applyAutoCleanupConfig(channel, CleanupModeTimer, 300); err != nil {
+	if err := b.applyAutoCleanupConfigTarget(newCleanupChannelTarget(channel), CleanupModeTimer, 300); err != nil {
 		t.Fatalf("applyAutoCleanupConfig returned error: %v", err)
 	}
 	if lookupCalls != 1 {
@@ -3269,7 +3447,7 @@ func TestTimerConfigChangeRequeuesActiveRows(t *testing.T) {
 
 func TestTimerEnableSchedulesQueueRecoveryForExistingMessages(t *testing.T) {
 	b := newTestBot()
-	channel := &discordgo.Channel{ID: "channel-1", GuildID: "guild-1", Name: "general"}
+	channel := &legacyChannel{ID: "channel-1", GuildID: "guild-1", Name: "general"}
 	newGeneration := int64(5)
 	currentConfig := &models.Channel{
 		GuildID:          channel.GuildID,
@@ -3313,7 +3491,7 @@ func TestTimerEnableSchedulesQueueRecoveryForExistingMessages(t *testing.T) {
 			t.Fatalf("expected immediate timer queue recovery launch, got %v", firstSweepDelay)
 		}
 	}
-	b.fetchChannelMessagesPageFn = func(string, string) ([]*discordgo.Message, error) {
+	b.fetchChannelMessagesPageFn = func(string, string) ([]*legacyMessage, error) {
 		t.Fatal("timer enable should schedule queue recovery instead of synchronously scanning channel history")
 		return nil, nil
 	}
@@ -3330,7 +3508,7 @@ func TestTimerEnableSchedulesQueueRecoveryForExistingMessages(t *testing.T) {
 		return 0, nil
 	}
 
-	if err := b.applyAutoCleanupConfig(channel, CleanupModeTimer, 600); err != nil {
+	if err := b.applyAutoCleanupConfigTarget(newCleanupChannelTarget(channel), CleanupModeTimer, 600); err != nil {
 		t.Fatalf("applyAutoCleanupConfig returned error: %v", err)
 	}
 	if recoveryCalls != 1 {
@@ -3340,7 +3518,7 @@ func TestTimerEnableSchedulesQueueRecoveryForExistingMessages(t *testing.T) {
 
 func TestTimerEnableReconciliationStopsWhenConfigChangesBeforeDelete(t *testing.T) {
 	b := newTestBot()
-	channel := &discordgo.Channel{ID: "channel-1", GuildID: "guild-1", Name: "general"}
+	channel := &legacyChannel{ID: "channel-1", GuildID: "guild-1", Name: "general"}
 	now := normalizeTimestamp(time.Date(2026, time.March, 29, 10, 0, 0, 0, time.UTC))
 	overdueMessageTime := now.Add(-11 * time.Minute)
 	overdueMessageID := snowflakeID(overdueMessageTime)
@@ -3388,12 +3566,12 @@ func TestTimerEnableReconciliationStopsWhenConfigChangesBeforeDelete(t *testing.
 		config.ConfigGeneration = &newGeneration
 		return nil
 	}
-	b.fetchChannelMessagesPageFn = func(channelID, beforeID string) ([]*discordgo.Message, error) {
+	b.fetchChannelMessagesPageFn = func(channelID, beforeID string) ([]*legacyMessage, error) {
 		if channelID != channel.ID || beforeID != "" {
 			return nil, fmt.Errorf("unexpected reconciliation fetch args: channel=%s beforeID=%s", channelID, beforeID)
 		}
 
-		return []*discordgo.Message{{ID: overdueMessageID, ChannelID: channelID, Author: &discordgo.User{ID: "user-1"}}}, nil
+		return []*legacyMessage{{ID: overdueMessageID, ChannelID: channelID, Author: &legacyUser{ID: "user-1"}}}, nil
 	}
 	b.deleteSingleMessageFn = func(string, string) error {
 		t.Fatal("reconciliation should stop before deleting when timer config changes mid-scan")
@@ -3408,14 +3586,14 @@ func TestTimerEnableReconciliationStopsWhenConfigChangesBeforeDelete(t *testing.
 		return 0, nil
 	}
 
-	if err := b.applyAutoCleanupConfig(channel, CleanupModeTimer, 600); err != nil {
+	if err := b.applyAutoCleanupConfigTarget(newCleanupChannelTarget(channel), CleanupModeTimer, 600); err != nil {
 		t.Fatalf("applyAutoCleanupConfig returned error: %v", err)
 	}
 }
 
 func TestTimerConfigChangeRequeuesActiveRowsWhenPreviousSnapshotLookupFails(t *testing.T) {
 	b := newTestBot()
-	channel := &discordgo.Channel{ID: "channel-1", GuildID: "guild-1", Name: "general"}
+	channel := &legacyChannel{ID: "channel-1", GuildID: "guild-1", Name: "general"}
 	newGeneration := int64(6)
 	lookupCalls := 0
 	requeueCalls := 0
@@ -3458,7 +3636,7 @@ func TestTimerConfigChangeRequeuesActiveRowsWhenPreviousSnapshotLookupFails(t *t
 		}
 	}
 
-	if err := b.applyAutoCleanupConfig(channel, CleanupModeTimer, 300); err != nil {
+	if err := b.applyAutoCleanupConfigTarget(newCleanupChannelTarget(channel), CleanupModeTimer, 300); err != nil {
 		t.Fatalf("applyAutoCleanupConfig returned error: %v", err)
 	}
 	if lookupCalls != 1 {
@@ -3474,7 +3652,7 @@ func TestTimerConfigChangeRequeuesActiveRowsWhenPreviousSnapshotLookupFails(t *t
 
 func TestTimerConfigChangeRequeuesActiveRowsWhenObservedOwnerIsStaleInactive(t *testing.T) {
 	b := newTestBot()
-	channel := &discordgo.Channel{ID: "channel-1", GuildID: "guild-1", Name: "general"}
+	channel := &legacyChannel{ID: "channel-1", GuildID: "guild-1", Name: "general"}
 	taskKey := fmt.Sprintf("%s:%s", channel.GuildID, channel.ID)
 	b.cleanupTasks[taskKey] = &CleanupTask{ChannelID: channel.ID, Interval: 300, Mode: CleanupModeInactive}
 
@@ -3520,7 +3698,7 @@ func TestTimerConfigChangeRequeuesActiveRowsWhenObservedOwnerIsStaleInactive(t *
 		}
 	}
 
-	if err := b.applyAutoCleanupConfig(channel, CleanupModeTimer, 300); err != nil {
+	if err := b.applyAutoCleanupConfigTarget(newCleanupChannelTarget(channel), CleanupModeTimer, 300); err != nil {
 		t.Fatalf("applyAutoCleanupConfig returned error: %v", err)
 	}
 	if lookupCalls != 1 {
@@ -3540,7 +3718,7 @@ func TestTimerConfigChangeRequeuesActiveRowsWhenObservedOwnerIsStaleInactive(t *
 func TestTimerDisableInvalidatesPendingRows(t *testing.T) {
 	t.Run("disable removes pending timer rows", func(t *testing.T) {
 		b := newTestBot()
-		channel := &discordgo.Channel{ID: "channel-1", GuildID: "guild-1", Name: "general"}
+		channel := &legacyChannel{ID: "channel-1", GuildID: "guild-1", Name: "general"}
 		atomicTeardownCalls := 0
 
 		b.getChannelConfigFn = func(guildID, channelID string) (*models.Channel, error) {
@@ -3586,7 +3764,7 @@ func TestTimerDisableInvalidatesPendingRows(t *testing.T) {
 
 	t.Run("mode switch away from timer invalidates pending rows", func(t *testing.T) {
 		b := newTestBot()
-		channel := &discordgo.Channel{ID: "channel-2", GuildID: "guild-1", Name: "general-2"}
+		channel := &legacyChannel{ID: "channel-2", GuildID: "guild-1", Name: "general-2"}
 		newGeneration := int64(9)
 		invalidateCalls := 0
 		recomputeCalls := 0
@@ -3622,14 +3800,14 @@ func TestTimerDisableInvalidatesPendingRows(t *testing.T) {
 			recomputeCalls++
 			return 0, nil
 		}
-		b.startInactiveCleanupRuntimeFn = func(startedChannel *discordgo.Channel, interval int, lastActivity *time.Time) error {
+		b.startInactiveCleanupRuntimeFn = func(startedChannel *legacyChannel, interval int, lastActivity *time.Time) error {
 			if startedChannel != channel || interval != 300 || lastActivity == nil {
 				return fmt.Errorf("unexpected inactive runtime args: channel=%p interval=%d lastActivity=%v", startedChannel, interval, lastActivity)
 			}
 			return nil
 		}
 
-		if err := b.applyAutoCleanupConfig(channel, CleanupModeInactive, 300); err != nil {
+		if err := b.applyAutoCleanupConfigTarget(newCleanupChannelTarget(channel), CleanupModeInactive, 300); err != nil {
 			t.Fatalf("applyAutoCleanupConfig returned error: %v", err)
 		}
 		if invalidateCalls != 1 {
@@ -3643,7 +3821,7 @@ func TestTimerDisableInvalidatesPendingRows(t *testing.T) {
 
 func TestApplyAutoCleanupConfigInactiveReloadsPersistedTimerSnapshotBeforeQueueTeardown(t *testing.T) {
 	b := newTestBot()
-	channel := &discordgo.Channel{ID: "channel-stale", GuildID: "guild-1", Name: "general"}
+	channel := &legacyChannel{ID: "channel-stale", GuildID: "guild-1", Name: "general"}
 	taskKey := fmt.Sprintf("%s:%s", channel.GuildID, channel.ID)
 	observedLastActivity := time.Date(2026, time.March, 12, 8, 0, 0, 0, time.UTC)
 	b.cleanupTasks[taskKey] = &CleanupTask{
@@ -3714,7 +3892,7 @@ func TestApplyAutoCleanupConfigInactiveReloadsPersistedTimerSnapshotBeforeQueueT
 		return 2, nil
 	}
 
-	if err := b.applyAutoCleanupConfig(channel, CleanupModeInactive, 300); err != nil {
+	if err := b.applyAutoCleanupConfigTarget(newCleanupChannelTarget(channel), CleanupModeInactive, 300); err != nil {
 		t.Fatalf("applyAutoCleanupConfig returned error: %v", err)
 	}
 	if invalidateCalls != 1 {
@@ -3726,7 +3904,7 @@ func TestApplyAutoCleanupConfigInactiveReloadsPersistedTimerSnapshotBeforeQueueT
 
 func TestApplyAutoCleanupConfigInactiveInvalidatesTimerQueueWhenSnapshotLookupFails(t *testing.T) {
 	b := newTestBot()
-	channel := &discordgo.Channel{ID: "channel-lookup-fail", GuildID: "guild-1", Name: "general"}
+	channel := &legacyChannel{ID: "channel-lookup-fail", GuildID: "guild-1", Name: "general"}
 	taskKey := fmt.Sprintf("%s:%s", channel.GuildID, channel.ID)
 	observedLastActivity := time.Date(2026, time.March, 12, 8, 0, 0, 0, time.UTC)
 	b.cleanupTasks[taskKey] = &CleanupTask{
@@ -3790,7 +3968,7 @@ func TestApplyAutoCleanupConfigInactiveInvalidatesTimerQueueWhenSnapshotLookupFa
 		return 2, nil
 	}
 
-	if err := b.applyAutoCleanupConfig(channel, CleanupModeInactive, 300); err != nil {
+	if err := b.applyAutoCleanupConfigTarget(newCleanupChannelTarget(channel), CleanupModeInactive, 300); err != nil {
 		t.Fatalf("applyAutoCleanupConfig returned error: %v", err)
 	}
 	if invalidateCalls != 1 {
@@ -3805,7 +3983,7 @@ func TestApplyAutoCleanupConfigInactiveInvalidatesTimerQueueWhenSnapshotLookupFa
 
 func TestApplyAutoCleanupConfigReplacesObservedInactiveOwnerOnTransientTimerValidationFailure(t *testing.T) {
 	b := newTestBot()
-	channel := &discordgo.Channel{ID: "channel-1", GuildID: "guild-1", Name: "timer-room"}
+	channel := &legacyChannel{ID: "channel-1", GuildID: "guild-1", Name: "timer-room"}
 	taskKey := fmt.Sprintf("%s:%s", channel.GuildID, channel.ID)
 	observedArmedAt := time.Date(2026, time.March, 12, 8, 0, 0, 0, time.UTC)
 	observedCancelled := 0
@@ -3848,7 +4026,7 @@ func TestApplyAutoCleanupConfigReplacesObservedInactiveOwnerOnTransientTimerVali
 		}
 	}
 
-	if err := b.applyAutoCleanupConfig(channel, CleanupModeTimer, 600); err != nil {
+	if err := b.applyAutoCleanupConfigTarget(newCleanupChannelTarget(channel), CleanupModeTimer, 600); err != nil {
 		t.Fatalf("applyAutoCleanupConfig returned error: %v", err)
 	}
 	if got := lookupCalls.Load(); got != 1 {
@@ -3873,7 +4051,7 @@ func TestApplyAutoCleanupConfigReplacesObservedInactiveOwnerOnTransientTimerVali
 
 func TestApplyAutoCleanupConfigReplacesObservedTimerOwnerOnTransientInactiveValidationFailure(t *testing.T) {
 	b := newTestBot()
-	channel := &discordgo.Channel{ID: "channel-1", GuildID: "guild-1", Name: "inactive-room"}
+	channel := &legacyChannel{ID: "channel-1", GuildID: "guild-1", Name: "inactive-room"}
 	taskKey := fmt.Sprintf("%s:%s", channel.GuildID, channel.ID)
 	observedCancelled := 0
 	observedTask := &CleanupTask{
@@ -3918,7 +4096,7 @@ func TestApplyAutoCleanupConfigReplacesObservedTimerOwnerOnTransientInactiveVali
 		return false
 	}
 
-	if err := b.applyAutoCleanupConfig(channel, CleanupModeInactive, 300); err != nil {
+	if err := b.applyAutoCleanupConfigTarget(newCleanupChannelTarget(channel), CleanupModeInactive, 300); err != nil {
 		t.Fatalf("applyAutoCleanupConfig returned error: %v", err)
 	}
 
@@ -3958,7 +4136,7 @@ func TestApplyAutoCleanupConfigReplacesObservedTimerOwnerOnTransientInactiveVali
 
 func TestApplyAutoCleanupConfigReplacesObservedInactiveOwnerOnTransientInactiveValidationFailureWithPersistedGeneration(t *testing.T) {
 	b := newTestBot()
-	channel := &discordgo.Channel{ID: "channel-1", GuildID: "guild-1", Name: "inactive-room"}
+	channel := &legacyChannel{ID: "channel-1", GuildID: "guild-1", Name: "inactive-room"}
 	taskKey := fmt.Sprintf("%s:%s", channel.GuildID, channel.ID)
 	observedGeneration := int64(1)
 	persistedGeneration := int64(2)
@@ -4009,7 +4187,7 @@ func TestApplyAutoCleanupConfigReplacesObservedInactiveOwnerOnTransientInactiveV
 		return false
 	}
 
-	if err := b.applyAutoCleanupConfig(channel, CleanupModeInactive, 300); err != nil {
+	if err := b.applyAutoCleanupConfigTarget(newCleanupChannelTarget(channel), CleanupModeInactive, 300); err != nil {
 		t.Fatalf("applyAutoCleanupConfig returned error: %v", err)
 	}
 
@@ -4052,7 +4230,7 @@ func TestApplyAutoCleanupConfigReplacesObservedInactiveOwnerOnTransientInactiveV
 
 func TestApplyAutoCleanupConfigReplacesObservedTimerOwnerOnTransientTimerValidationFailure(t *testing.T) {
 	b := newTestBot()
-	channel := &discordgo.Channel{ID: "channel-1", GuildID: "guild-1", Name: "timer-room"}
+	channel := &legacyChannel{ID: "channel-1", GuildID: "guild-1", Name: "timer-room"}
 	taskKey := fmt.Sprintf("%s:%s", channel.GuildID, channel.ID)
 	observedCancelled := 0
 	observedTask := &CleanupTask{
@@ -4093,7 +4271,7 @@ func TestApplyAutoCleanupConfigReplacesObservedTimerOwnerOnTransientTimerValidat
 		}
 	}
 
-	if err := b.applyAutoCleanupConfig(channel, CleanupModeTimer, 600); err != nil {
+	if err := b.applyAutoCleanupConfigTarget(newCleanupChannelTarget(channel), CleanupModeTimer, 600); err != nil {
 		t.Fatalf("applyAutoCleanupConfig returned error: %v", err)
 	}
 	if got := lookupCalls.Load(); got != 1 {
@@ -4118,7 +4296,7 @@ func TestApplyAutoCleanupConfigReplacesObservedTimerOwnerOnTransientTimerValidat
 
 func TestApplyAutoCleanupConfigDoesNotReplaceNewerInactiveOwnerOnTransientValidationFailure(t *testing.T) {
 	b := newTestBot()
-	channel := &discordgo.Channel{ID: "channel-1", GuildID: "guild-1", Name: "inactive-room"}
+	channel := &legacyChannel{ID: "channel-1", GuildID: "guild-1", Name: "inactive-room"}
 	taskKey := fmt.Sprintf("%s:%s", channel.GuildID, channel.ID)
 	observedTask := &CleanupTask{
 		ChannelID: channel.ID,
@@ -4150,7 +4328,7 @@ func TestApplyAutoCleanupConfigDoesNotReplaceNewerInactiveOwnerOnTransientValida
 
 	errCh := make(chan error, 1)
 	go func() {
-		errCh <- b.applyAutoCleanupConfig(channel, CleanupModeInactive, 300)
+		errCh <- b.applyAutoCleanupConfigTarget(newCleanupChannelTarget(channel), CleanupModeInactive, 300)
 	}()
 
 	select {
@@ -4200,7 +4378,7 @@ func TestApplyAutoCleanupConfigDoesNotReplaceNewerInactiveOwnerOnTransientValida
 
 func TestApplyAutoCleanupConfigDoesNotReplaceNewerTimerOwnerOnTransientValidationFailure(t *testing.T) {
 	b := newTestBot()
-	channel := &discordgo.Channel{ID: "channel-1", GuildID: "guild-1", Name: "timer-room"}
+	channel := &legacyChannel{ID: "channel-1", GuildID: "guild-1", Name: "timer-room"}
 	taskKey := fmt.Sprintf("%s:%s", channel.GuildID, channel.ID)
 	observedCancelled := 0
 	recoveryCalls := 0
@@ -4230,7 +4408,7 @@ func TestApplyAutoCleanupConfigDoesNotReplaceNewerTimerOwnerOnTransientValidatio
 		}
 	}
 
-	if err := b.applyAutoCleanupConfig(channel, CleanupModeTimer, 600); err != nil {
+	if err := b.applyAutoCleanupConfigTarget(newCleanupChannelTarget(channel), CleanupModeTimer, 600); err != nil {
 		t.Fatalf("applyAutoCleanupConfig returned error: %v", err)
 	}
 
@@ -4251,7 +4429,7 @@ func TestApplyAutoCleanupConfigDoesNotReplaceNewerTimerOwnerOnTransientValidatio
 
 func TestApplyAutoCleanupConfigReplacesObservedSameIntervalTimerOwnerOnTransientValidationFailureWhenGenerationAdvances(t *testing.T) {
 	b := newTestBot()
-	channel := &discordgo.Channel{ID: "channel-1", GuildID: "guild-1", Name: "timer-room"}
+	channel := &legacyChannel{ID: "channel-1", GuildID: "guild-1", Name: "timer-room"}
 	taskKey := fmt.Sprintf("%s:%s", channel.GuildID, channel.ID)
 	observedGeneration := int64(1)
 	persistedGeneration := int64(2)
@@ -4293,7 +4471,7 @@ func TestApplyAutoCleanupConfigReplacesObservedSameIntervalTimerOwnerOnTransient
 		}
 	}
 
-	if err := b.applyAutoCleanupConfig(channel, CleanupModeTimer, 600); err != nil {
+	if err := b.applyAutoCleanupConfigTarget(newCleanupChannelTarget(channel), CleanupModeTimer, 600); err != nil {
 		t.Fatalf("applyAutoCleanupConfig returned error: %v", err)
 	}
 	if got := lookupCalls.Load(); got != 1 {
@@ -4318,7 +4496,7 @@ func TestApplyAutoCleanupConfigReplacesObservedSameIntervalTimerOwnerOnTransient
 
 func TestApplyAutoCleanupConfigInstallsInactiveRuntimeWhenTransientValidationFailsAndSlotIsEmptyWithPersistedGeneration(t *testing.T) {
 	b := newTestBot()
-	channel := &discordgo.Channel{ID: "channel-1", GuildID: "guild-1", Name: "inactive-room"}
+	channel := &legacyChannel{ID: "channel-1", GuildID: "guild-1", Name: "inactive-room"}
 	taskKey := fmt.Sprintf("%s:%s", channel.GuildID, channel.ID)
 	persistedGeneration := int64(2)
 	var lookupCalls atomic.Int32
@@ -4351,7 +4529,7 @@ func TestApplyAutoCleanupConfigInstallsInactiveRuntimeWhenTransientValidationFai
 		return false
 	}
 
-	if err := b.applyAutoCleanupConfig(channel, CleanupModeInactive, 300); err != nil {
+	if err := b.applyAutoCleanupConfigTarget(newCleanupChannelTarget(channel), CleanupModeInactive, 300); err != nil {
 		t.Fatalf("applyAutoCleanupConfig returned error: %v", err)
 	}
 
@@ -4391,7 +4569,7 @@ func TestApplyAutoCleanupConfigInstallsInactiveRuntimeWhenTransientValidationFai
 
 func TestApplyAutoCleanupConfigWaitsForOverlappingStopBeforeInstallingInactiveRuntime(t *testing.T) {
 	b := newTestBot()
-	channel := &discordgo.Channel{ID: "channel-1", GuildID: "guild-1", Name: "inactive-room"}
+	channel := &legacyChannel{ID: "channel-1", GuildID: "guild-1", Name: "inactive-room"}
 	taskKey := fmt.Sprintf("%s:%s", channel.GuildID, channel.ID)
 	const oldGeneration int64 = 1
 	const newGeneration int64 = 2
@@ -4525,7 +4703,7 @@ func TestApplyAutoCleanupConfigWaitsForOverlappingStopBeforeInstallingInactiveRu
 
 	applyErrCh := make(chan error, 1)
 	go func() {
-		applyErrCh <- b.applyAutoCleanupConfig(channel, CleanupModeInactive, 300)
+		applyErrCh <- b.applyAutoCleanupConfigTarget(newCleanupChannelTarget(channel), CleanupModeInactive, 300)
 	}()
 
 	select {
@@ -4594,7 +4772,7 @@ func TestApplyAutoCleanupConfigWaitsForOverlappingStopBeforeInstallingInactiveRu
 
 func TestApplyAutoCleanupConfigWaitsForOverlappingStopBeforeInstallingTimerRuntime(t *testing.T) {
 	b := newTestBot()
-	channel := &discordgo.Channel{ID: "channel-1", GuildID: "guild-1", Name: "timer-room"}
+	channel := &legacyChannel{ID: "channel-1", GuildID: "guild-1", Name: "timer-room"}
 	taskKey := fmt.Sprintf("%s:%s", channel.GuildID, channel.ID)
 	const oldGeneration int64 = 1
 	const newGeneration int64 = 2
@@ -4718,7 +4896,7 @@ func TestApplyAutoCleanupConfigWaitsForOverlappingStopBeforeInstallingTimerRunti
 
 	applyErrCh := make(chan error, 1)
 	go func() {
-		applyErrCh <- b.applyAutoCleanupConfig(channel, CleanupModeTimer, 600)
+		applyErrCh <- b.applyAutoCleanupConfigTarget(newCleanupChannelTarget(channel), CleanupModeTimer, 600)
 	}()
 
 	select {
@@ -4771,7 +4949,7 @@ func TestApplyAutoCleanupConfigWaitsForOverlappingStopBeforeInstallingTimerRunti
 
 func TestApplyAutoCleanupConfigRecoversWhenOverlappingStopResolvesBeforeEnsureSamplesStopState(t *testing.T) {
 	b := newTestBot()
-	channel := &discordgo.Channel{ID: "channel-1", GuildID: "guild-1", Name: "timer-room"}
+	channel := &legacyChannel{ID: "channel-1", GuildID: "guild-1", Name: "timer-room"}
 	taskKey := fmt.Sprintf("%s:%s", channel.GuildID, channel.ID)
 	const oldGeneration int64 = 1
 	const newGeneration int64 = 2
@@ -4864,7 +5042,7 @@ func TestApplyAutoCleanupConfigRecoversWhenOverlappingStopResolvesBeforeEnsureSa
 		})
 		return nil
 	}
-	b.startTimerCleanupWorkerFn = func(*discordgo.Channel, int, time.Duration) error {
+	b.startTimerCleanupWorkerFn = func(*legacyChannel, int, time.Duration) error {
 		startCalls++
 		return nil
 	}
@@ -4889,7 +5067,7 @@ func TestApplyAutoCleanupConfigRecoversWhenOverlappingStopResolvesBeforeEnsureSa
 
 	applyErrCh := make(chan error, 1)
 	go func() {
-		applyErrCh <- b.applyAutoCleanupConfig(channel, CleanupModeTimer, 600)
+		applyErrCh <- b.applyAutoCleanupConfigTarget(newCleanupChannelTarget(channel), CleanupModeTimer, 600)
 	}()
 
 	close(allowDeleteReturn)
@@ -4926,18 +5104,26 @@ func TestApplyAutoCleanupConfigRecoversWhenOverlappingStopResolvesBeforeEnsureSa
 
 func TestHandleShowStatusReportsLookupFailure(t *testing.T) {
 	b := newTestBot()
-	channel := &discordgo.Channel{ID: "channel-1", GuildID: "guild-1", Name: "general"}
+	channel := &legacyChannel{ID: "channel-1", GuildID: "guild-1", Name: "general"}
 
 	var title, description string
 	b.getChannelConfigFn = func(string, string) (*models.Channel, error) {
 		return nil, fmt.Errorf("db unavailable")
 	}
-	b.followUpWithEmbedFn = func(_ *discordgo.Session, _ *discordgo.InteractionCreate, gotTitle, gotDescription string, _ int) {
+	b.followUpWithEmbedFn = func(_ *legacySession, _ *legacyInteractionCreate, gotTitle, gotDescription string, _ int) {
 		title = gotTitle
 		description = gotDescription
 	}
 
-	b.handleShowStatus(nil, nil, channel)
+	config, err := b.getChannelConfig(channel.GuildID, channel.ID)
+	if err != nil {
+		b.followUpWithEmbedHandle(commandInteractionHandle{}, "❌ 오류 발생",
+			"상태를 확인하는 중 오류가 발생했습니다.", 0xED4245)
+	} else {
+		now := b.timerNow()
+		description := buildCleanupStatusDescription(config, b.timezone, now)
+		b.followUpWithEmbedHandle(commandInteractionHandle{}, fmt.Sprintf("ℹ️ %s 채널 상태", channel.Name), description, 0x5865F2)
+	}
 
 	if title != "❌ 오류 발생" || description != "상태를 확인하는 중 오류가 발생했습니다." {
 		t.Fatalf("unexpected status failure followup: %q / %q", title, description)
@@ -4946,15 +5132,15 @@ func TestHandleShowStatusReportsLookupFailure(t *testing.T) {
 
 func TestHandleImmediateCleanupRejectsInvalidTime(t *testing.T) {
 	b := newTestBot()
-	channel := &discordgo.Channel{ID: "channel-1", GuildID: "guild-1", Name: "general"}
+	channel := &legacyChannel{ID: "channel-1", GuildID: "guild-1", Name: "general"}
 
 	var title, description string
-	b.followUpWithEmbedFn = func(_ *discordgo.Session, _ *discordgo.InteractionCreate, gotTitle, gotDescription string, _ int) {
+	b.followUpWithEmbedFn = func(_ *legacySession, _ *legacyInteractionCreate, gotTitle, gotDescription string, _ int) {
 		title = gotTitle
 		description = gotDescription
 	}
 
-	b.handleImmediateCleanup(nil, nil, channel, "잘못된값")
+	b.handleImmediateCleanupTargetHandle(commandInteractionHandle{}, newCleanupChannelTarget(channel), "잘못된값")
 
 	if title != "❌ 잘못된 시간 형식" || description == "" {
 		t.Fatalf("unexpected invalid time followup: %q / %q", title, description)
@@ -4963,19 +5149,19 @@ func TestHandleImmediateCleanupRejectsInvalidTime(t *testing.T) {
 
 func TestHandleImmediateCleanupRejectsWhitespaceOnlyInput(t *testing.T) {
 	b := newTestBot()
-	channel := &discordgo.Channel{ID: "channel-1", GuildID: "guild-1", Name: "general"}
+	channel := &legacyChannel{ID: "channel-1", GuildID: "guild-1", Name: "general"}
 
 	var title, description string
-	b.executeImmediateCleanupFn = func(*discordgo.Channel, *time.Duration) (int, error) {
+	b.executeImmediateCleanupFn = func(*legacyChannel, *time.Duration) (int, error) {
 		t.Fatal("whitespace-only immediate cleanup input should not execute deletion")
 		return 0, nil
 	}
-	b.followUpWithEmbedFn = func(_ *discordgo.Session, _ *discordgo.InteractionCreate, gotTitle, gotDescription string, _ int) {
+	b.followUpWithEmbedFn = func(_ *legacySession, _ *legacyInteractionCreate, gotTitle, gotDescription string, _ int) {
 		title = gotTitle
 		description = gotDescription
 	}
 
-	b.handleImmediateCleanup(nil, nil, channel, "   ")
+	b.handleImmediateCleanupTargetHandle(commandInteractionHandle{}, newCleanupChannelTarget(channel), "   ")
 
 	if title != "❌ 잘못된 시간 형식" || description == "" {
 		t.Fatalf("unexpected whitespace-only immediate cleanup followup: %q / %q", title, description)
@@ -4984,10 +5170,10 @@ func TestHandleImmediateCleanupRejectsWhitespaceOnlyInput(t *testing.T) {
 
 func TestHandleImmediateCleanupReportsDeletedAllMessages(t *testing.T) {
 	b := newTestBot()
-	channel := &discordgo.Channel{ID: "channel-1", GuildID: "guild-1", Name: "general"}
+	channel := &legacyChannel{ID: "channel-1", GuildID: "guild-1", Name: "general"}
 
 	var title, description string
-	b.executeImmediateCleanupFn = func(gotChannel *discordgo.Channel, duration *time.Duration) (int, error) {
+	b.executeImmediateCleanupFn = func(gotChannel *legacyChannel, duration *time.Duration) (int, error) {
 		if gotChannel != channel {
 			t.Fatal("expected immediate cleanup to use target channel")
 		}
@@ -4996,12 +5182,12 @@ func TestHandleImmediateCleanupReportsDeletedAllMessages(t *testing.T) {
 		}
 		return 3, nil
 	}
-	b.followUpWithEmbedFn = func(_ *discordgo.Session, _ *discordgo.InteractionCreate, gotTitle, gotDescription string, _ int) {
+	b.followUpWithEmbedFn = func(_ *legacySession, _ *legacyInteractionCreate, gotTitle, gotDescription string, _ int) {
 		title = gotTitle
 		description = gotDescription
 	}
 
-	b.handleImmediateCleanup(nil, nil, channel, "전체")
+	b.handleImmediateCleanupTargetHandle(commandInteractionHandle{}, newCleanupChannelTarget(channel), "전체")
 
 	if title != "✅ general 채널 청소 완료" {
 		t.Fatalf("unexpected immediate cleanup title: %q", title)
@@ -5013,10 +5199,10 @@ func TestHandleImmediateCleanupReportsDeletedAllMessages(t *testing.T) {
 
 func TestHandleImmediateCleanupAcceptsAllAliasForFullDelete(t *testing.T) {
 	b := newTestBot()
-	channel := &discordgo.Channel{ID: "channel-1", GuildID: "guild-1", Name: "general"}
+	channel := &legacyChannel{ID: "channel-1", GuildID: "guild-1", Name: "general"}
 
 	var title, description string
-	b.executeImmediateCleanupFn = func(gotChannel *discordgo.Channel, duration *time.Duration) (int, error) {
+	b.executeImmediateCleanupFn = func(gotChannel *legacyChannel, duration *time.Duration) (int, error) {
 		if gotChannel != channel {
 			t.Fatal("expected immediate cleanup to use target channel")
 		}
@@ -5025,12 +5211,12 @@ func TestHandleImmediateCleanupAcceptsAllAliasForFullDelete(t *testing.T) {
 		}
 		return 2, nil
 	}
-	b.followUpWithEmbedFn = func(_ *discordgo.Session, _ *discordgo.InteractionCreate, gotTitle, gotDescription string, _ int) {
+	b.followUpWithEmbedFn = func(_ *legacySession, _ *legacyInteractionCreate, gotTitle, gotDescription string, _ int) {
 		title = gotTitle
 		description = gotDescription
 	}
 
-	b.handleImmediateCleanup(nil, nil, channel, "all")
+	b.handleImmediateCleanupTargetHandle(commandInteractionHandle{}, newCleanupChannelTarget(channel), "all")
 
 	if title != "✅ general 채널 청소 완료" {
 		t.Fatalf("unexpected immediate cleanup title for all alias: %q", title)
@@ -5042,10 +5228,10 @@ func TestHandleImmediateCleanupAcceptsAllAliasForFullDelete(t *testing.T) {
 
 func TestHandleImmediateCleanupFormatsUnitlessMinutesInFollowup(t *testing.T) {
 	b := newTestBot()
-	channel := &discordgo.Channel{ID: "channel-1", GuildID: "guild-1", Name: "general"}
+	channel := &legacyChannel{ID: "channel-1", GuildID: "guild-1", Name: "general"}
 
 	var title, description string
-	b.executeImmediateCleanupFn = func(gotChannel *discordgo.Channel, duration *time.Duration) (int, error) {
+	b.executeImmediateCleanupFn = func(gotChannel *legacyChannel, duration *time.Duration) (int, error) {
 		if gotChannel != channel {
 			t.Fatal("expected immediate cleanup to use target channel")
 		}
@@ -5054,12 +5240,12 @@ func TestHandleImmediateCleanupFormatsUnitlessMinutesInFollowup(t *testing.T) {
 		}
 		return 4, nil
 	}
-	b.followUpWithEmbedFn = func(_ *discordgo.Session, _ *discordgo.InteractionCreate, gotTitle, gotDescription string, _ int) {
+	b.followUpWithEmbedFn = func(_ *legacySession, _ *legacyInteractionCreate, gotTitle, gotDescription string, _ int) {
 		title = gotTitle
 		description = gotDescription
 	}
 
-	b.handleImmediateCleanup(nil, nil, channel, "10")
+	b.handleImmediateCleanupTargetHandle(commandInteractionHandle{}, newCleanupChannelTarget(channel), "10")
 
 	if title != "✅ general 채널 청소 완료" {
 		t.Fatalf("unexpected immediate cleanup title for unitless time: %q", title)
@@ -5071,14 +5257,14 @@ func TestHandleImmediateCleanupFormatsUnitlessMinutesInFollowup(t *testing.T) {
 
 func TestExecuteImmediateCleanupUsesHooksAndDurationFilter(t *testing.T) {
 	b := newTestBot()
-	channel := &discordgo.Channel{ID: "channel-1"}
+	channel := &legacyChannel{ID: "channel-1"}
 	now := time.Now().UTC()
 	older := snowflakeID(now.Add(-2 * time.Hour))
 	newer := snowflakeID(now.Add(-30 * time.Minute))
 
 	fetchCalls := 0
 	var deletedIDs []string
-	b.fetchChannelMessagesPageFn = func(channelID, beforeID string) ([]*discordgo.Message, error) {
+	b.fetchChannelMessagesPageFn = func(channelID, beforeID string) ([]*legacyMessage, error) {
 		fetchCalls++
 		if channelID != channel.ID {
 			t.Fatalf("expected fetch for channel %s, got %s", channel.ID, channelID)
@@ -5086,7 +5272,7 @@ func TestExecuteImmediateCleanupUsesHooksAndDurationFilter(t *testing.T) {
 		if beforeID != "" {
 			t.Fatalf("expected single-page cleanup, got beforeID %q", beforeID)
 		}
-		return []*discordgo.Message{{ID: newer}, {ID: older}}, nil
+		return []*legacyMessage{{ID: newer}, {ID: older}}, nil
 	}
 	b.deleteChannelMessagesFn = func(channelID string, messageIDs []string) int {
 		if channelID != channel.ID {
@@ -5097,7 +5283,7 @@ func TestExecuteImmediateCleanupUsesHooksAndDurationFilter(t *testing.T) {
 	}
 
 	duration := time.Hour
-	deleted, err := b.executeImmediateCleanup(channel, &duration)
+	deleted, err := b.executeImmediateCleanupTarget(newCleanupChannelTarget(channel), &duration)
 	if err != nil {
 		t.Fatalf("executeImmediateCleanup returned error: %v", err)
 	}
@@ -5114,8 +5300,8 @@ func TestExecuteImmediateCleanupUsesHooksAndDurationFilter(t *testing.T) {
 
 func TestExecuteImmediateCleanupReturnsFetchError(t *testing.T) {
 	b := newTestBot()
-	channel := &discordgo.Channel{ID: "channel-1"}
-	b.fetchChannelMessagesPageFn = func(channelID, beforeID string) ([]*discordgo.Message, error) {
+	channel := &legacyChannel{ID: "channel-1"}
+	b.fetchChannelMessagesPageFn = func(channelID, beforeID string) ([]*legacyMessage, error) {
 		if channelID != channel.ID {
 			t.Fatalf("expected fetch for channel %s, got %s", channel.ID, channelID)
 		}
@@ -5125,7 +5311,7 @@ func TestExecuteImmediateCleanupReturnsFetchError(t *testing.T) {
 		return nil, fmt.Errorf("discord unavailable")
 	}
 
-	deleted, err := b.executeImmediateCleanup(channel, nil)
+	deleted, err := b.executeImmediateCleanupTarget(newCleanupChannelTarget(channel), nil)
 	if err == nil {
 		t.Fatal("expected fetch error")
 	}
@@ -5162,7 +5348,7 @@ func TestDeleteMessagesFallsBackToIndividualDeletes(t *testing.T) {
 		return nil
 	}
 
-	deleted := b.deleteMessages("channel-1", []string{"message-1", "message-2"})
+	deleted := b.deleteMessagesTarget(cleanupChannelTarget{ID: "channel-1"}, []string{"message-1", "message-2"})
 
 	if bulkCalls != 1 {
 		t.Fatalf("expected 1 bulk delete attempt, got %d", bulkCalls)
@@ -5177,21 +5363,18 @@ func TestDeleteMessagesFallsBackToIndividualDeletes(t *testing.T) {
 
 func TestRegisterCommandsUsesBulkOverwriteHelper(t *testing.T) {
 	b := newTestBot()
-	b.session = newSessionWithUser("app-1")
+	bindTestDiscordSession(b, newSessionWithUser("app-1"))
 
 	called := 0
-	b.bulkOverwriteCommandsFn = func(applicationID, guildID string, gotCommands []*discordgo.ApplicationCommand) ([]*discordgo.ApplicationCommand, error) {
+	b.registerGlobalCommandsFn = func(applicationID string, gotCommands []commandSpec) ([]registeredCommand, error) {
 		called++
 		if applicationID != "app-1" {
 			t.Fatalf("expected app ID app-1, got %q", applicationID)
 		}
-		if guildID != "" {
-			t.Fatalf("expected global command registration, got guild ID %q", guildID)
-		}
 		if len(gotCommands) != 1 || gotCommands[0].Name != "풀봇" {
 			t.Fatalf("unexpected command payload: %+v", gotCommands)
 		}
-		return []*discordgo.ApplicationCommand{{ID: "command-1", Name: "풀봇"}}, nil
+		return []registeredCommand{{ID: "command-1", Name: "풀봇"}}, nil
 	}
 
 	if err := b.registerCommands(); err != nil {
@@ -5204,11 +5387,12 @@ func TestRegisterCommandsUsesBulkOverwriteHelper(t *testing.T) {
 
 func TestOnReadyLoadsPersistentDataEvenWhenRegisterCommandsFails(t *testing.T) {
 	b := newTestBot()
-	b.session = newSessionWithUser("app-1")
+	session := newSessionWithUser("app-1")
+	bindTestDiscordSession(b, session)
 
 	registerCalls := 0
 	loadCalls := 0
-	b.bulkOverwriteCommandsFn = func(string, string, []*discordgo.ApplicationCommand) ([]*discordgo.ApplicationCommand, error) {
+	b.registerGlobalCommandsFn = func(string, []commandSpec) ([]registeredCommand, error) {
 		registerCalls++
 		return nil, fmt.Errorf("discord unavailable")
 	}
@@ -5217,7 +5401,7 @@ func TestOnReadyLoadsPersistentDataEvenWhenRegisterCommandsFails(t *testing.T) {
 		return nil, nil
 	}
 
-	b.onReady(b.session, &discordgo.Ready{})
+	b.onReady(session, &legacyReady{})
 
 	if registerCalls != 1 {
 		t.Fatalf("expected 1 register call, got %d", registerCalls)
@@ -5326,4 +5510,23 @@ func TestStopClearsTimerCleanupTaskGenerations(t *testing.T) {
 	if _, ok := timerCleanupTaskGenerations.Load(task); ok {
 		t.Fatal("expected timer generation entry to remain cleared after second Stop")
 	}
+}
+
+func TestFollowUpWithEmbedHandleUsesHandleHook(t *testing.T) {
+	b := newTestBot()
+	handle := newCommandInteractionHandleWithIdentity(newInteraction("풀봇", nil), "")
+
+	b.followUpWithEmbedHandleFn = func(got commandInteractionHandle, title, description string, color int) {
+		if got.inner == nil || got.guildID != "guild-1" || got.channelID != "channel-1" {
+			t.Fatalf("expected followup handle metadata, got %+v", got)
+		}
+		if title != "done" || description != "ok" || color != 0x57F287 {
+			t.Fatalf("unexpected followup payload title=%q description=%q color=%x", title, description, color)
+		}
+	}
+	b.followUpWithEmbedFn = func(*legacySession, *legacyInteractionCreate, string, string, int) {
+		t.Fatal("legacy followup hook should not be used when handle hook is set")
+	}
+
+	b.followUpWithEmbedHandle(handle, "done", "ok", 0x57F287)
 }

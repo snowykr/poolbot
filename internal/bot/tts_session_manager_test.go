@@ -8,7 +8,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/bwmarrin/discordgo"
 	"poolbot/internal/config"
 	"poolbot/internal/models"
 	"poolbot/internal/tts"
@@ -24,8 +23,7 @@ func TestTTSSessionManagerSerializesJobsPerGuild(t *testing.T) {
 func testTTSSessionManagerSerializesJobsPerGuild(t *testing.T) {
 	b := newTestBot()
 	b.config = &config.Config{TTSPlaybackIdleTimeout: time.Hour, TTSQueueCapacityPerGuild: 2}
-	b.session = &discordgo.Session{State: discordgo.NewState()}
-	b.session.State.User = &discordgo.User{ID: "poolbot", Username: "PoolBot"}
+	bindTestDiscordSession(b, newSessionWithUser("poolbot"))
 	selectedBotUserID := "poolbot"
 	b.getTTSChannelConfigFn = func(guildID string) (*models.TTSChannel, error) {
 		return &models.TTSChannel{GuildID: guildID, ExternalBotUserID: &selectedBotUserID, ConfigGeneration: 7, Enabled: true}, nil
@@ -115,8 +113,7 @@ func testTTSSessionManagerSerializesJobsPerGuild(t *testing.T) {
 func TestTTSSessionManagerDropsNewJobsWhenQueueIsFull(t *testing.T) {
 	b := newTestBot()
 	b.config = &config.Config{TTSPlaybackIdleTimeout: time.Hour, TTSQueueCapacityPerGuild: 1}
-	b.session = &discordgo.Session{State: discordgo.NewState()}
-	b.session.State.User = &discordgo.User{ID: "poolbot", Username: "PoolBot"}
+	bindTestDiscordSession(b, newSessionWithUser("poolbot"))
 	selectedBotUserID := "poolbot"
 	b.getTTSChannelConfigFn = func(guildID string) (*models.TTSChannel, error) {
 		return &models.TTSChannel{GuildID: guildID, ExternalBotUserID: &selectedBotUserID, ConfigGeneration: 1, Enabled: true}, nil
@@ -159,8 +156,7 @@ func TestTTSSessionManagerDropsNewJobsWhenQueueIsFull(t *testing.T) {
 func TestTTSSessionManagerLocksGuildVoiceChannelAtEnqueue(t *testing.T) {
 	b := newTestBot()
 	b.config = &config.Config{TTSPlaybackIdleTimeout: time.Hour, TTSQueueCapacityPerGuild: 4}
-	b.session = &discordgo.Session{State: discordgo.NewState()}
-	b.session.State.User = &discordgo.User{ID: "poolbot", Username: "PoolBot"}
+	bindTestDiscordSession(b, newSessionWithUser("poolbot"))
 
 	selectedBotUserID := "poolbot"
 	configGeneration := int64(9)
@@ -228,8 +224,7 @@ func TestStopTTSSessionTimerDoesNotBlockAfterExpiredTimerIsDrained(t *testing.T)
 func TestTTSSessionManagerEnqueuePrewarmsSynthReadiness(t *testing.T) {
 	b := newTestBot()
 	b.config = &config.Config{TTSPlaybackIdleTimeout: time.Hour, TTSQueueCapacityPerGuild: 4}
-	b.session = &discordgo.Session{State: discordgo.NewState()}
-	b.session.State.User = &discordgo.User{ID: "poolbot", Username: "PoolBot"}
+	bindTestDiscordSession(b, newSessionWithUser("poolbot"))
 	b.ttsReadinessCache = newTTSReadinessCache()
 
 	selectedBotUserID := "poolbot"
@@ -291,8 +286,7 @@ func TestTTSSessionManagerEnqueuePrewarmsSynthReadiness(t *testing.T) {
 func TestTTSSessionManagerRejectsStaleJobWhenSelfModeIsDeselectedBeforeEnqueue(t *testing.T) {
 	b := newTestBot()
 	b.config = &config.Config{TTSPlaybackIdleTimeout: time.Hour, TTSQueueCapacityPerGuild: 4}
-	b.session = &discordgo.Session{State: discordgo.NewState()}
-	b.session.State.User = &discordgo.User{ID: "poolbot", Username: "PoolBot"}
+	bindTestDiscordSession(b, newSessionWithUser("poolbot"))
 
 	selectedBotUserID := "poolbot"
 	configGeneration := int64(5)
@@ -498,8 +492,7 @@ func TestWaitForTTSSynthReadyAsyncRecoversPanic(t *testing.T) {
 func TestTTSSessionManagerClearsSessionOnIdleTimeout(t *testing.T) {
 	b := newTestBot()
 	b.config = &config.Config{TTSPlaybackIdleTimeout: 30 * time.Millisecond, TTSQueueCapacityPerGuild: 1}
-	b.session = &discordgo.Session{State: discordgo.NewState()}
-	b.session.State.User = &discordgo.User{ID: "poolbot", Username: "PoolBot"}
+	bindTestDiscordSession(b, newSessionWithUser("poolbot"))
 	selectedBotUserID := "poolbot"
 	b.getTTSChannelConfigFn = func(guildID string) (*models.TTSChannel, error) {
 		return &models.TTSChannel{GuildID: guildID, ExternalBotUserID: &selectedBotUserID, ConfigGeneration: 1, Enabled: true}, nil
@@ -534,8 +527,7 @@ func TestTTSSessionManagerClearsSessionOnIdleTimeout(t *testing.T) {
 func TestTTSSessionManagerResetsIdleTimeoutAfterLaterPlayback(t *testing.T) {
 	b := newTestBot()
 	b.config = &config.Config{TTSPlaybackIdleTimeout: 80 * time.Millisecond, TTSQueueCapacityPerGuild: 2}
-	b.session = &discordgo.Session{State: discordgo.NewState()}
-	b.session.State.User = &discordgo.User{ID: "poolbot", Username: "PoolBot"}
+	bindTestDiscordSession(b, newSessionWithUser("poolbot"))
 	selectedBotUserID := "poolbot"
 	b.getTTSChannelConfigFn = func(guildID string) (*models.TTSChannel, error) {
 		return &models.TTSChannel{GuildID: guildID, ExternalBotUserID: &selectedBotUserID, ConfigGeneration: 1, Enabled: true}, nil
@@ -592,8 +584,7 @@ func TestTTSSessionManagerResetsIdleTimeoutAfterLaterPlayback(t *testing.T) {
 func TestTTSSessionManagerDoesNotResetIdleTimeoutAfterLaterNoop(t *testing.T) {
 	b := newTestBot()
 	b.config = &config.Config{TTSPlaybackIdleTimeout: 80 * time.Millisecond, TTSQueueCapacityPerGuild: 2}
-	b.session = &discordgo.Session{State: discordgo.NewState()}
-	b.session.State.User = &discordgo.User{ID: "poolbot", Username: "PoolBot"}
+	bindTestDiscordSession(b, newSessionWithUser("poolbot"))
 	selectedBotUserID := "poolbot"
 	b.getTTSChannelConfigFn = func(guildID string) (*models.TTSChannel, error) {
 		return &models.TTSChannel{GuildID: guildID, ExternalBotUserID: &selectedBotUserID, ConfigGeneration: 1, Enabled: true}, nil
@@ -681,8 +672,7 @@ func TestTTSSessionManagerDoesNotClearIdleSessionWithQueuedWork(t *testing.T) {
 func TestTTSSessionManagerClearsSessionOnTerminalFailure(t *testing.T) {
 	b := newTestBot()
 	b.config = &config.Config{TTSPlaybackIdleTimeout: time.Hour, TTSQueueCapacityPerGuild: 1}
-	b.session = &discordgo.Session{State: discordgo.NewState()}
-	b.session.State.User = &discordgo.User{ID: "poolbot", Username: "PoolBot"}
+	bindTestDiscordSession(b, newSessionWithUser("poolbot"))
 	selectedBotUserID := "poolbot"
 	b.getTTSChannelConfigFn = func(guildID string) (*models.TTSChannel, error) {
 		return &models.TTSChannel{GuildID: guildID, ExternalBotUserID: &selectedBotUserID, ConfigGeneration: 1, Enabled: true}, nil
@@ -737,8 +727,7 @@ func TestTTSSessionManagerSkipsTypedTextRejectionAndKeepsSessionAlive(t *testing
 		t.Run(tt.name, func(t *testing.T) {
 			b := newTestBot()
 			b.config = &config.Config{TTSPlaybackIdleTimeout: time.Hour, TTSQueueCapacityPerGuild: 2}
-			b.session = &discordgo.Session{State: discordgo.NewState()}
-			b.session.State.User = &discordgo.User{ID: "poolbot", Username: "PoolBot"}
+			bindTestDiscordSession(b, newSessionWithUser("poolbot"))
 			selectedBotUserID := "poolbot"
 			b.getTTSChannelConfigFn = func(guildID string) (*models.TTSChannel, error) {
 				return &models.TTSChannel{GuildID: guildID, ExternalBotUserID: &selectedBotUserID, ConfigGeneration: 1, Enabled: true}, nil

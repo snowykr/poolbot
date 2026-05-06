@@ -10,7 +10,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/bwmarrin/discordgo"
 	"poolbot/internal/models"
 )
 
@@ -32,10 +31,10 @@ func wireNoopExpiryWorkerProcessingHooks(b *Bot) {
 func TestExpiryWorkerLifecycleStartsOnceAndStops(t *testing.T) {
 	b := newTestBot()
 	wireNoopExpiryWorkerProcessingHooks(b)
-	session := &discordgo.Session{State: &discordgo.State{Ready: discordgo.Ready{User: &discordgo.User{ID: "bot-1", Username: "poolbot"}}}}
-	b.session = session
-	b.bulkOverwriteCommandsFn = func(string, string, []*discordgo.ApplicationCommand) ([]*discordgo.ApplicationCommand, error) {
-		return []*discordgo.ApplicationCommand{}, nil
+	session := &legacySession{State: &legacyState{Ready: legacyReady{User: &legacyUser{ID: "bot-1", Username: "poolbot"}}}}
+	bindTestDiscordSession(b, session)
+	b.registerGlobalCommandsFn = func(string, []commandSpec) ([]registeredCommand, error) {
+		return []registeredCommand{}, nil
 	}
 	b.getAllEnabledChannelsFn = func() ([]*models.Channel, error) {
 		return nil, nil
@@ -64,7 +63,7 @@ func TestExpiryWorkerLifecycleStartsOnceAndStops(t *testing.T) {
 		return 0, nil
 	}
 
-	b.onReady(session, &discordgo.Ready{})
+	b.onReady(session, &legacyReady{})
 
 	select {
 	case <-started:
@@ -72,7 +71,7 @@ func TestExpiryWorkerLifecycleStartsOnceAndStops(t *testing.T) {
 		t.Fatal("expected expiry worker to start after ready")
 	}
 
-	b.onReady(session, &discordgo.Ready{})
+	b.onReady(session, &legacyReady{})
 	time.Sleep(25 * time.Millisecond)
 
 	if got := atomic.LoadInt32(&nextDueCalls); got != 1 {
@@ -91,10 +90,10 @@ func TestExpiryWorkerLifecycleStartsOnceAndStops(t *testing.T) {
 func TestOnReadyStartsExpiryWorkerEvenWhenLoadPersistentDataFails(t *testing.T) {
 	b := newTestBot()
 	wireNoopExpiryWorkerProcessingHooks(b)
-	session := &discordgo.Session{State: &discordgo.State{Ready: discordgo.Ready{User: &discordgo.User{ID: "bot-1", Username: "poolbot"}}}}
-	b.session = session
-	b.bulkOverwriteCommandsFn = func(string, string, []*discordgo.ApplicationCommand) ([]*discordgo.ApplicationCommand, error) {
-		return []*discordgo.ApplicationCommand{}, nil
+	session := &legacySession{State: &legacyState{Ready: legacyReady{User: &legacyUser{ID: "bot-1", Username: "poolbot"}}}}
+	bindTestDiscordSession(b, session)
+	b.registerGlobalCommandsFn = func(string, []commandSpec) ([]registeredCommand, error) {
+		return []registeredCommand{}, nil
 	}
 	b.getAllEnabledChannelsFn = func() ([]*models.Channel, error) {
 		return nil, fmt.Errorf("temporary startup restore failure")
@@ -121,7 +120,7 @@ func TestOnReadyStartsExpiryWorkerEvenWhenLoadPersistentDataFails(t *testing.T) 
 		return 0, nil
 	}
 
-	b.onReady(session, &discordgo.Ready{})
+	b.onReady(session, &legacyReady{})
 
 	select {
 	case <-started:
@@ -140,10 +139,10 @@ func TestOnReadyStartsExpiryWorkerEvenWhenLoadPersistentDataFails(t *testing.T) 
 
 func TestOnReadySkipsExpiryWorkerWithoutDatabaseOrCoreHooks(t *testing.T) {
 	b := newTestBot()
-	session := &discordgo.Session{State: &discordgo.State{Ready: discordgo.Ready{User: &discordgo.User{ID: "bot-1", Username: "poolbot"}}}}
-	b.session = session
-	b.bulkOverwriteCommandsFn = func(string, string, []*discordgo.ApplicationCommand) ([]*discordgo.ApplicationCommand, error) {
-		return []*discordgo.ApplicationCommand{}, nil
+	session := &legacySession{State: &legacyState{Ready: legacyReady{User: &legacyUser{ID: "bot-1", Username: "poolbot"}}}}
+	bindTestDiscordSession(b, session)
+	b.registerGlobalCommandsFn = func(string, []commandSpec) ([]registeredCommand, error) {
+		return []registeredCommand{}, nil
 	}
 	b.getAllEnabledChannelsFn = func() ([]*models.Channel, error) {
 		return nil, nil
@@ -158,7 +157,7 @@ func TestOnReadySkipsExpiryWorkerWithoutDatabaseOrCoreHooks(t *testing.T) {
 		return false
 	}
 
-	b.onReady(session, &discordgo.Ready{})
+	b.onReady(session, &legacyReady{})
 
 	select {
 	case <-waitCalled:
@@ -795,13 +794,13 @@ func TestClassifyMessageDeleteErrorTreatsAmbiguous404AsPermanent(t *testing.T) {
 	}{
 		{
 			name: "nil discord payload",
-			err:  &discordgo.RESTError{Response: &http.Response{StatusCode: http.StatusNotFound}},
+			err:  &legacyRESTError{Response: &http.Response{StatusCode: http.StatusNotFound}},
 		},
 		{
 			name: "zero discord code",
-			err: &discordgo.RESTError{
+			err: &legacyRESTError{
 				Response: &http.Response{StatusCode: http.StatusNotFound},
-				Message:  &discordgo.APIErrorMessage{Code: 0, Message: "not found"},
+				Message:  &legacyAPIErrorMessage{Code: 0, Message: "not found"},
 			},
 		},
 	}
@@ -824,9 +823,9 @@ func TestExpiryWorkerRetriesOn429(t *testing.T) {
 	claimed := []*models.MessageExpiry{{ID: 1, ChannelID: "channel-1", MessageID: "101", ExpiresAt: now.Add(-time.Second), Attempts: 3, LeaseToken: &leaseToken}}
 
 	b.deleteSingleMessageFn = func(channelID, messageID string) error {
-		return &discordgo.RESTError{
+		return &legacyRESTError{
 			Response: &http.Response{StatusCode: http.StatusTooManyRequests, Header: http.Header{"Retry-After": []string{"2.5"}}},
-			Message:  &discordgo.APIErrorMessage{Code: 0, Message: "rate limited"},
+			Message:  &legacyAPIErrorMessage{Code: 0, Message: "rate limited"},
 		}
 	}
 
@@ -865,9 +864,9 @@ func TestExpiryWorkerRetriesWithoutRetryHeader(t *testing.T) {
 	claimed := []*models.MessageExpiry{{ID: 1, ChannelID: "channel-1", MessageID: "101", ExpiresAt: now.Add(-time.Second), Attempts: 3, LeaseToken: &leaseToken}}
 
 	b.deleteSingleMessageFn = func(channelID, messageID string) error {
-		return &discordgo.RESTError{
+		return &legacyRESTError{
 			Response: &http.Response{StatusCode: http.StatusTooManyRequests, Header: http.Header{}},
-			Message:  &discordgo.APIErrorMessage{Code: 0, Message: "rate limited"},
+			Message:  &legacyAPIErrorMessage{Code: 0, Message: "rate limited"},
 		}
 	}
 
@@ -906,9 +905,9 @@ func TestExpiryWorkerRetriesOnServerError(t *testing.T) {
 	claimed := []*models.MessageExpiry{{ID: 1, ChannelID: "channel-1", MessageID: "101", ExpiresAt: now.Add(-time.Second), Attempts: 2, LeaseToken: &leaseToken}}
 
 	b.deleteSingleMessageFn = func(channelID, messageID string) error {
-		return &discordgo.RESTError{
+		return &legacyRESTError{
 			Response: &http.Response{StatusCode: http.StatusBadGateway},
-			Message:  &discordgo.APIErrorMessage{Code: 0, Message: "bad gateway"},
+			Message:  &legacyAPIErrorMessage{Code: 0, Message: "bad gateway"},
 		}
 	}
 
@@ -1026,7 +1025,7 @@ func TestExpiryWorkerMarksPermissionDeleteFailuresPermanent(t *testing.T) {
 	}{
 		{name: "missing access", err: terminalChannelLookupError(http.StatusForbidden, 50001, "Missing Access")},
 		{name: "missing permissions", err: terminalChannelLookupError(http.StatusForbidden, 50013, "Missing Permissions")},
-		{name: "generic forbidden", err: &discordgo.RESTError{Response: &http.Response{StatusCode: http.StatusForbidden}}},
+		{name: "generic forbidden", err: &legacyRESTError{Response: &http.Response{StatusCode: http.StatusForbidden}}},
 	}
 
 	for _, test := range tests {
@@ -1265,6 +1264,115 @@ func TestExpiryWorkerDeletesOnlyAuthorizedSubsetOfMixedBatch(t *testing.T) {
 	}
 }
 
+func TestExpiryWorkerDeleteBatchPrefersTargetAwareDeleteHook(t *testing.T) {
+	now := normalizeTimestamp(time.Date(2026, time.March, 28, 12, 56, 30, 0, time.UTC))
+	b := newTestBot()
+	b.cleanupNowFn = func() time.Time { return now }
+	leaseToken := "lease-a"
+	claimed := []*models.MessageExpiry{
+		{ID: 1, GuildID: "guild-1", ChannelID: "channel-1", MessageID: "101", ExpiresAt: now.Add(-2 * time.Second), Attempts: 1, LeaseToken: &leaseToken},
+		{ID: 2, GuildID: "guild-1", ChannelID: "channel-1", MessageID: "102", ExpiresAt: now.Add(-time.Second), Attempts: 1, LeaseToken: &leaseToken},
+	}
+
+	targetDeleteCalls := 0
+	b.deleteChannelMessagesDetailedTargetFn = func(channel cleanupChannelTarget, messageIDs []string) []messageDeleteResult {
+		targetDeleteCalls++
+		if channel.GuildID != "guild-1" || channel.ID != "channel-1" {
+			t.Fatalf("unexpected target channel: %+v", channel)
+		}
+		if len(messageIDs) != 2 || messageIDs[0] != "101" || messageIDs[1] != "102" {
+			t.Fatalf("unexpected delete message IDs: %v", messageIDs)
+		}
+		return []messageDeleteResult{
+			{messageID: "101", outcome: messageDeleteOutcomeDeleted},
+			{messageID: "102", outcome: messageDeleteOutcomeDeleted},
+		}
+	}
+	b.deleteChannelMessagesDetailedFn = func(channelID string, messageIDs []string) []messageDeleteResult {
+		t.Fatalf("target-aware delete hook should be preferred, got channelID=%s ids=%v", channelID, messageIDs)
+		return nil
+	}
+
+	var finalized []int64
+	b.deleteClaimedMessageExpiriesFn = func(ctx context.Context, claimed []*models.MessageExpiry) (int64, error) {
+		for _, expiry := range claimed {
+			finalized = append(finalized, expiry.ID)
+		}
+		return int64(len(claimed)), nil
+	}
+	b.releaseClaimedMessageExpiriesFn = func(context.Context, []*models.MessageExpiry, time.Duration, string) (int64, error) {
+		t.Fatal("successful delete batch should not release rows")
+		return 0, nil
+	}
+	b.markClaimedMessageExpiriesFailedFn = func(context.Context, []*models.MessageExpiry, string) (int64, error) {
+		t.Fatal("successful delete batch should not fail rows")
+		return 0, nil
+	}
+
+	if err := b.processClaimedMessageExpiries(context.Background(), claimed); err != nil {
+		t.Fatalf("processClaimedMessageExpiries returned error: %v", err)
+	}
+	if targetDeleteCalls != 1 {
+		t.Fatalf("expected target-aware delete hook exactly once, got %d", targetDeleteCalls)
+	}
+	if len(finalized) != 2 || finalized[0] != 1 || finalized[1] != 2 {
+		t.Fatalf("expected both rows finalized, got %v", finalized)
+	}
+}
+
+func TestExpiryWorkerDeleteBatchPrefersTargetAwareBulkDeleteHook(t *testing.T) {
+	now := normalizeTimestamp(time.Date(2026, time.March, 28, 12, 56, 45, 0, time.UTC))
+	b := newTestBot()
+	b.cleanupNowFn = func() time.Time { return now }
+	leaseToken := "lease-a"
+	claimed := []*models.MessageExpiry{
+		{ID: 1, GuildID: "guild-1", ChannelID: "channel-1", MessageID: "101", ExpiresAt: now.Add(-2 * time.Second), Attempts: 1, LeaseToken: &leaseToken},
+		{ID: 2, GuildID: "guild-1", ChannelID: "channel-1", MessageID: "102", ExpiresAt: now.Add(-time.Second), Attempts: 1, LeaseToken: &leaseToken},
+	}
+
+	targetBulkDeleteCalls := 0
+	b.bulkDeleteMessagesTargetFn = func(channel cleanupChannelTarget, messageIDs []string) error {
+		targetBulkDeleteCalls++
+		if channel.GuildID != "guild-1" || channel.ID != "channel-1" {
+			t.Fatalf("unexpected target channel: %+v", channel)
+		}
+		if len(messageIDs) != 2 || messageIDs[0] != "101" || messageIDs[1] != "102" {
+			t.Fatalf("unexpected bulk delete IDs: %v", messageIDs)
+		}
+		return nil
+	}
+	b.bulkDeleteMessagesFn = func(channelID string, messageIDs []string) error {
+		t.Fatalf("target-aware bulk delete hook should be preferred, got channelID=%s ids=%v", channelID, messageIDs)
+		return nil
+	}
+
+	var finalized []int64
+	b.deleteClaimedMessageExpiriesFn = func(ctx context.Context, claimed []*models.MessageExpiry) (int64, error) {
+		for _, expiry := range claimed {
+			finalized = append(finalized, expiry.ID)
+		}
+		return int64(len(claimed)), nil
+	}
+	b.releaseClaimedMessageExpiriesFn = func(context.Context, []*models.MessageExpiry, time.Duration, string) (int64, error) {
+		t.Fatal("successful bulk delete should not release rows")
+		return 0, nil
+	}
+	b.markClaimedMessageExpiriesFailedFn = func(context.Context, []*models.MessageExpiry, string) (int64, error) {
+		t.Fatal("successful bulk delete should not fail rows")
+		return 0, nil
+	}
+
+	if err := b.processClaimedMessageExpiries(context.Background(), claimed); err != nil {
+		t.Fatalf("processClaimedMessageExpiries returned error: %v", err)
+	}
+	if targetBulkDeleteCalls != 1 {
+		t.Fatalf("expected target-aware bulk delete hook exactly once, got %d", targetBulkDeleteCalls)
+	}
+	if len(finalized) != 2 || finalized[0] != 1 || finalized[1] != 2 {
+		t.Fatalf("expected both rows finalized, got %v", finalized)
+	}
+}
+
 func TestExpiryWorkerRevalidatesAuthorizationImmediatelyBeforeDiscordDelete(t *testing.T) {
 	now := normalizeTimestamp(time.Date(2026, time.March, 28, 12, 57, 0, 0, time.UTC))
 	b := newTestBot()
@@ -1414,9 +1522,13 @@ func TestPartitionClaimedMessageExpiriesCachesChannelConfigPerChannel(t *testing
 		}
 	}
 
-	current, stale, err := b.partitionClaimedMessageExpiriesByCurrentTimerConfig(claimed)
+	targets, err := newClaimedMessageExpiryTargets(claimed)
 	if err != nil {
-		t.Fatalf("partitionClaimedMessageExpiriesByCurrentTimerConfig returned error: %v", err)
+		t.Fatalf("newClaimedMessageExpiryTargets returned error: %v", err)
+	}
+	current, stale, err := b.partitionClaimedMessageExpiryTargetsByCurrentTimerConfig(targets)
+	if err != nil {
+		t.Fatalf("partitionClaimedMessageExpiryTargetsByCurrentTimerConfig returned error: %v", err)
 	}
 	if lookupCounts["channel-1"] != 1 {
 		t.Fatalf("expected one config lookup for channel-1, got %d", lookupCounts["channel-1"])
@@ -1424,11 +1536,45 @@ func TestPartitionClaimedMessageExpiriesCachesChannelConfigPerChannel(t *testing
 	if lookupCounts["channel-2"] != 1 {
 		t.Fatalf("expected one config lookup for channel-2, got %d", lookupCounts["channel-2"])
 	}
-	if len(current) != 2 || current[0].ID != 1 || current[1].ID != 2 {
+	if len(current) != 2 || current[0].row == nil || current[0].row.ID != 1 || current[1].row == nil || current[1].row.ID != 2 {
 		t.Fatalf("expected channel-1 rows to remain current, got %+v", current)
 	}
-	if len(stale) != 1 || stale[0].ID != 3 {
+	if len(stale) != 1 || stale[0].row == nil || stale[0].row.ID != 3 {
 		t.Fatalf("expected disabled channel-2 row to be stale, got %+v", stale)
+	}
+}
+
+func TestPartitionClaimedMessageExpiriesSeparatesGuildScopedConfigCacheKeys(t *testing.T) {
+	now := normalizeTimestamp(time.Date(2026, time.March, 28, 13, 7, 0, 0, time.UTC))
+	claimed := []*models.MessageExpiry{
+		{ID: 1, GuildID: "guild-1", ChannelID: "channel-1", MessageID: "101", CreatedAt: now.Add(-10 * time.Minute), ExpiresAt: now.Add(-5 * time.Minute), ConfigGeneration: 7},
+		{ID: 2, GuildID: "guild-2", ChannelID: "channel-1", MessageID: "201", CreatedAt: now.Add(-9 * time.Minute), ExpiresAt: now.Add(-4 * time.Minute), ConfigGeneration: 7},
+	}
+
+	b := newTestBot()
+	lookupCounts := map[string]int{}
+	b.getChannelConfigFn = func(guildID, channelID string) (*models.Channel, error) {
+		key := guildID + ":" + channelID
+		lookupCounts[key]++
+		return &models.Channel{GuildID: guildID, ChannelID: channelID, Enabled: true, Option: CleanupModeTimer, Interval: 300, ConfigGeneration: 7}, nil
+	}
+
+	targets, err := newClaimedMessageExpiryTargets(claimed)
+	if err != nil {
+		t.Fatalf("newClaimedMessageExpiryTargets returned error: %v", err)
+	}
+	current, stale, err := b.partitionClaimedMessageExpiryTargetsByCurrentTimerConfig(targets)
+	if err != nil {
+		t.Fatalf("partitionClaimedMessageExpiryTargetsByCurrentTimerConfig returned error: %v", err)
+	}
+	if lookupCounts["guild-1:channel-1"] != 1 {
+		t.Fatalf("expected one config lookup for guild-1:channel-1, got %d", lookupCounts["guild-1:channel-1"])
+	}
+	if lookupCounts["guild-2:channel-1"] != 1 {
+		t.Fatalf("expected one config lookup for guild-2:channel-1, got %d", lookupCounts["guild-2:channel-1"])
+	}
+	if len(current) != 2 || len(stale) != 0 {
+		t.Fatalf("expected both rows current and none stale, got current=%+v stale=%+v", current, stale)
 	}
 }
 
@@ -1439,7 +1585,8 @@ func TestPartitionClaimedMessageExpiriesReturnsErrorForNilEntry(t *testing.T) {
 		return nil, nil
 	}
 
-	current, stale, err := b.partitionClaimedMessageExpiriesByCurrentTimerConfig([]*models.MessageExpiry{nil})
+	current, stale := []claimedMessageExpiryTarget(nil), []claimedMessageExpiryTarget(nil)
+	_, err := newClaimedMessageExpiryTargets([]*models.MessageExpiry{nil})
 	if err == nil {
 		t.Fatal("expected nil claimed row to return an error")
 	}
@@ -1468,9 +1615,13 @@ func TestPartitionClaimedMessageExpiriesCachesNilChannelConfigPerChannel(t *test
 		return nil, nil
 	}
 
-	current, stale, err := b.partitionClaimedMessageExpiriesByCurrentTimerConfig(claimed)
+	targets, err := newClaimedMessageExpiryTargets(claimed)
 	if err != nil {
-		t.Fatalf("partitionClaimedMessageExpiriesByCurrentTimerConfig returned error: %v", err)
+		t.Fatalf("newClaimedMessageExpiryTargets returned error: %v", err)
+	}
+	current, stale, err := b.partitionClaimedMessageExpiryTargetsByCurrentTimerConfig(targets)
+	if err != nil {
+		t.Fatalf("partitionClaimedMessageExpiryTargetsByCurrentTimerConfig returned error: %v", err)
 	}
 	if lookupCalls != 1 {
 		t.Fatalf("expected one nil-config lookup for repeated channel, got %d", lookupCalls)
@@ -1478,8 +1629,153 @@ func TestPartitionClaimedMessageExpiriesCachesNilChannelConfigPerChannel(t *test
 	if len(current) != 0 {
 		t.Fatalf("expected no current rows for missing channel config, got %+v", current)
 	}
-	if len(stale) != 2 || stale[0].ID != 1 || stale[1].ID != 2 {
+	if len(stale) != 2 || stale[0].row == nil || stale[0].row.ID != 1 || stale[1].row == nil || stale[1].row.ID != 2 {
 		t.Fatalf("expected both rows to be stale for missing channel config, got %+v", stale)
+	}
+}
+
+func TestGroupClaimedMessageExpiryBatchesSeparatesGuildScopedTargets(t *testing.T) {
+	now := normalizeTimestamp(time.Date(2026, time.March, 28, 13, 15, 0, 0, time.UTC))
+	claimed := []*models.MessageExpiry{
+		{ID: 1, GuildID: "guild-2", ChannelID: "channel-1", MessageID: "201", ExpiresAt: now.Add(2 * time.Minute)},
+		{ID: 2, GuildID: "guild-1", ChannelID: "channel-1", MessageID: "101", ExpiresAt: now},
+		{ID: 3, GuildID: "guild-1", ChannelID: "channel-1", MessageID: "102", ExpiresAt: now.Add(1 * time.Minute)},
+	}
+
+	targets, err := newClaimedMessageExpiryTargets(claimed)
+	if err != nil {
+		t.Fatalf("newClaimedMessageExpiryTargets returned error: %v", err)
+	}
+	batches := groupClaimedMessageExpiryTargetBatches(targets)
+	if len(batches) != 2 {
+		t.Fatalf("expected 2 guild-scoped batches, got %d", len(batches))
+	}
+	if batches[0].channel.GuildID != "guild-1" || batches[0].channel.ID != "channel-1" {
+		t.Fatalf("unexpected first batch target: %+v", batches[0].channel)
+	}
+	if got := batches[0].messageIDs(); len(got) != 2 || got[0] != "101" || got[1] != "102" {
+		t.Fatalf("unexpected first batch message ids: %v", got)
+	}
+	if batches[1].channel.GuildID != "guild-2" || batches[1].channel.ID != "channel-1" {
+		t.Fatalf("unexpected second batch target: %+v", batches[1].channel)
+	}
+	if got := batches[1].messageIDs(); len(got) != 1 || got[0] != "201" {
+		t.Fatalf("unexpected second batch message ids: %v", got)
+	}
+}
+
+func TestGroupClaimedMessageExpiryTargetBatchesPreservesTargetMetadata(t *testing.T) {
+	now := normalizeTimestamp(time.Date(2026, time.March, 28, 13, 16, 0, 0, time.UTC))
+	targets, err := newClaimedMessageExpiryTargets([]*models.MessageExpiry{
+		{ID: 1, GuildID: "guild-1", ChannelID: "channel-1", MessageID: "101", Attempts: 2, ExpiresAt: now},
+		{ID: 2, GuildID: "guild-1", ChannelID: "channel-1", MessageID: "102", Attempts: 3, ExpiresAt: now.Add(1 * time.Minute)},
+	})
+	if err != nil {
+		t.Fatalf("newClaimedMessageExpiryTargets returned error: %v", err)
+	}
+
+	batches := groupClaimedMessageExpiryTargetBatches(targets)
+	if len(batches) != 1 {
+		t.Fatalf("expected 1 batch, got %d", len(batches))
+	}
+	if batches[0].channel.GuildID != "guild-1" || batches[0].channel.ID != "channel-1" {
+		t.Fatalf("unexpected batch channel target: %+v", batches[0].channel)
+	}
+	if len(batches[0].targets) != 2 || batches[0].targets[0].attempts != 2 || batches[0].targets[1].attempts != 3 {
+		t.Fatalf("unexpected batch targets: %+v", batches[0].targets)
+	}
+}
+
+func TestRowsFromClaimedMessageExpiryTargetsPreservesRowOrder(t *testing.T) {
+	targets, err := newClaimedMessageExpiryTargets([]*models.MessageExpiry{
+		{ID: 11, GuildID: "guild-1", ChannelID: "channel-1", MessageID: "101"},
+		{ID: 12, GuildID: "guild-1", ChannelID: "channel-1", MessageID: "102"},
+	})
+	if err != nil {
+		t.Fatalf("newClaimedMessageExpiryTargets returned error: %v", err)
+	}
+
+	rows := rowsFromClaimedMessageExpiryTargets(targets)
+	if len(rows) != 2 || rows[0].ID != 11 || rows[1].ID != 12 {
+		t.Fatalf("unexpected row order from targets: %+v", rows)
+	}
+}
+
+func TestAuthorizeClaimedMessageExpiryTargetsForDeleteReturnsTargetSlice(t *testing.T) {
+	b := newTestBot()
+	b.authorizeClaimedMessageExpiriesForDeleteFn = func(_ context.Context, claimed []*models.MessageExpiry) ([]*models.MessageExpiry, error) {
+		if len(claimed) != 2 || claimed[0].ID != 11 || claimed[1].ID != 12 {
+			t.Fatalf("unexpected claimed rows passed to authorize: %+v", claimed)
+		}
+		return []*models.MessageExpiry{claimed[1]}, nil
+	}
+
+	targets, err := newClaimedMessageExpiryTargets([]*models.MessageExpiry{
+		{ID: 11, GuildID: "guild-1", ChannelID: "channel-1", MessageID: "101", Attempts: 2},
+		{ID: 12, GuildID: "guild-2", ChannelID: "channel-2", MessageID: "201", Attempts: 3},
+	})
+	if err != nil {
+		t.Fatalf("newClaimedMessageExpiryTargets returned error: %v", err)
+	}
+
+	authorized, err := b.authorizeClaimedMessageExpiryTargetsForDelete(context.Background(), targets)
+	if err != nil {
+		t.Fatalf("authorizeClaimedMessageExpiryTargetsForDelete returned error: %v", err)
+	}
+	if len(authorized) != 1 {
+		t.Fatalf("expected 1 authorized target, got %d", len(authorized))
+	}
+	if authorized[0].row == nil || authorized[0].row.ID != 12 {
+		t.Fatalf("unexpected authorized target row: %+v", authorized[0].row)
+	}
+	if authorized[0].channel.GuildID != "guild-2" || authorized[0].channel.ID != "channel-2" {
+		t.Fatalf("unexpected authorized target channel: %+v", authorized[0].channel)
+	}
+	if authorized[0].messageID != "201" || authorized[0].attempts != 3 {
+		t.Fatalf("unexpected authorized target metadata: %+v", authorized[0])
+	}
+}
+
+func TestClaimedMessageExpiryTargetMatchesTimerConfig(t *testing.T) {
+	now := normalizeTimestamp(time.Date(2026, time.March, 28, 13, 17, 0, 0, time.UTC))
+	target := newClaimedMessageExpiryTarget(&models.MessageExpiry{
+		ID:               21,
+		GuildID:          "guild-1",
+		ChannelID:        "channel-1",
+		MessageID:        "101",
+		CreatedAt:        now.Add(-10 * time.Minute),
+		ExpiresAt:        now.Add(-5 * time.Minute),
+		ConfigGeneration: 7,
+	})
+
+	matches, err := target.matchesTimerConfig(&models.Channel{
+		GuildID:          "guild-1",
+		ChannelID:        "channel-1",
+		Enabled:          true,
+		Option:           CleanupModeTimer,
+		Interval:         300,
+		ConfigGeneration: 7,
+	})
+	if err != nil {
+		t.Fatalf("matchesTimerConfig returned error: %v", err)
+	}
+	if !matches {
+		t.Fatal("expected matching timer config")
+	}
+
+	matches, err = target.matchesTimerConfig(&models.Channel{
+		GuildID:          "guild-1",
+		ChannelID:        "channel-1",
+		Enabled:          true,
+		Option:           CleanupModeTimer,
+		Interval:         300,
+		ConfigGeneration: 8,
+	})
+	if err != nil {
+		t.Fatalf("matchesTimerConfig returned error for generation mismatch: %v", err)
+	}
+	if matches {
+		t.Fatal("expected generation mismatch to fail config match")
 	}
 }
 
@@ -1607,5 +1903,33 @@ func TestExpiryWorkerDoesNotReleaseClaimedRowsWhenAppClockLags(t *testing.T) {
 	}
 	if releasedDelay != 0 {
 		t.Fatalf("expected no local-clock release delay, got %v", releasedDelay)
+	}
+}
+
+func TestClassifyDiscordAPIErrorParsesStatusCodeAPIErrorAndRetryAfter(t *testing.T) {
+	err := &legacyRESTError{
+		Response: &http.Response{
+			StatusCode: http.StatusTooManyRequests,
+			Header:     http.Header{"Retry-After": []string{"1.75"}},
+		},
+		Message: &legacyAPIErrorMessage{Code: discordErrCodeMissingAccess, Message: "Missing Access"},
+	}
+
+	info := classifyDiscordAPIError(err)
+	if !info.hasStatusCode || info.statusCode != http.StatusTooManyRequests {
+		t.Fatalf("expected status code %d, got %+v", http.StatusTooManyRequests, info)
+	}
+	if !info.hasAPICode || info.apiCode != discordErrCodeMissingAccess {
+		t.Fatalf("expected api code %d, got %+v", discordErrCodeMissingAccess, info)
+	}
+	if !info.hasRetryAfter || info.retryAfter != 1750*time.Millisecond {
+		t.Fatalf("expected retry-after 1750ms, got %+v", info)
+	}
+}
+
+func TestClassifyDiscordAPIErrorIgnoresNonDiscordErrors(t *testing.T) {
+	info := classifyDiscordAPIError(fmt.Errorf("plain failure"))
+	if info.hasStatusCode || info.hasAPICode || info.hasRetryAfter {
+		t.Fatalf("expected empty classifier info for non-discord error, got %+v", info)
 	}
 }

@@ -10,8 +10,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/bwmarrin/discordgo"
-	disgodiscord "github.com/disgoorg/disgo/discord"
 	disgogateway "github.com/disgoorg/disgo/gateway"
 	disgovoice "github.com/disgoorg/disgo/voice"
 	"github.com/disgoorg/godave/golibdave"
@@ -69,8 +67,8 @@ type PlaybackObservabilitySnapshot struct {
 
 // Manager owns disgo voice connections and bridges Discord voice gateway updates.
 type Manager interface {
-	HandleVoiceStateUpdate(update *discordgo.VoiceStateUpdate)
-	HandleVoiceServerUpdate(update *discordgo.VoiceServerUpdate)
+	HandleVoiceStateUpdate(update disgogateway.EventVoiceStateUpdate)
+	HandleVoiceServerUpdate(update disgogateway.EventVoiceServerUpdate)
 	Join(ctx context.Context, guildID, channelID string, cfg JoinConfig) (Connection, error)
 	Close(ctx context.Context)
 }
@@ -124,47 +122,18 @@ func NewManager(session Session, selfUserID string) (Manager, error) {
 	}, nil
 }
 
-func (m *managerImpl) HandleVoiceStateUpdate(update *discordgo.VoiceStateUpdate) {
-	if m == nil || m.inner == nil || update == nil || update.VoiceState == nil {
+func (m *managerImpl) HandleVoiceStateUpdate(update disgogateway.EventVoiceStateUpdate) {
+	if m == nil || m.inner == nil {
 		return
 	}
-	guildID, err := snowflake.Parse(strings.TrimSpace(update.GuildID))
-	if err != nil || guildID == 0 {
-		return
-	}
-	userID, err := snowflake.Parse(strings.TrimSpace(update.UserID))
-	if err != nil || userID == 0 {
-		return
-	}
-	var channelID *snowflake.ID
-	if trimmedChannelID := strings.TrimSpace(update.ChannelID); trimmedChannelID != "" {
-		parsedChannelID, parseErr := snowflake.Parse(trimmedChannelID)
-		if parseErr != nil || parsedChannelID == 0 {
-			return
-		}
-		channelID = &parsedChannelID
-	}
-	m.inner.HandleVoiceStateUpdate(disgogateway.EventVoiceStateUpdate{VoiceState: disgodiscord.VoiceState{
-		GuildID:   guildID,
-		ChannelID: channelID,
-		UserID:    userID,
-		SessionID: strings.TrimSpace(update.SessionID),
-	}})
+	m.inner.HandleVoiceStateUpdate(update)
 }
 
-func (m *managerImpl) HandleVoiceServerUpdate(update *discordgo.VoiceServerUpdate) {
-	if m == nil || m.inner == nil || update == nil {
+func (m *managerImpl) HandleVoiceServerUpdate(update disgogateway.EventVoiceServerUpdate) {
+	if m == nil || m.inner == nil {
 		return
 	}
-	guildID, err := snowflake.Parse(strings.TrimSpace(update.GuildID))
-	if err != nil || guildID == 0 {
-		return
-	}
-	m.inner.HandleVoiceServerUpdate(disgogateway.EventVoiceServerUpdate{
-		GuildID:  guildID,
-		Token:    strings.TrimSpace(update.Token),
-		Endpoint: update.Endpoint,
-	})
+	m.inner.HandleVoiceServerUpdate(update)
 }
 
 func (m *managerImpl) Join(ctx context.Context, guildID, channelID string, cfg JoinConfig) (Connection, error) {

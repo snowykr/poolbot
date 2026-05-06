@@ -7,7 +7,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/bwmarrin/discordgo"
 	"poolbot/internal/database"
 	"poolbot/internal/models"
 	"poolbot/internal/tts"
@@ -189,6 +188,47 @@ func fakeProbeStringPtrsEqual(a, b *string) bool {
 	}
 
 	return *a == *b
+}
+
+func TestLoadConfigDefaultsProbeBackendToDisgo(t *testing.T) {
+	t.Setenv("DISCORD_TOKEN", "sender")
+	t.Setenv("TTS_TEST_BOT_TOKEN", "listener")
+	t.Setenv("TTS_E2E_VOICE_CHANNEL_ID", "voice-1")
+	t.Setenv("TTS_E2E_TEXT_CHANNEL_ID", "text-1")
+	t.Setenv("TTS_E2E_PROBE_BACKEND", "")
+
+	cfg, err := LoadConfig()
+	if err != nil {
+		t.Fatalf("LoadConfig returned error: %v", err)
+	}
+	if cfg.ProbeBackend != probeBackendDisgo {
+		t.Fatalf("expected default probe backend %q, got %q", probeBackendDisgo, cfg.ProbeBackend)
+	}
+}
+
+func TestLoadConfigRejectsInvalidProbeBackend(t *testing.T) {
+	t.Setenv("DISCORD_TOKEN", "sender")
+	t.Setenv("TTS_TEST_BOT_TOKEN", "listener")
+	t.Setenv("TTS_E2E_VOICE_CHANNEL_ID", "voice-1")
+	t.Setenv("TTS_E2E_TEXT_CHANNEL_ID", "text-1")
+	t.Setenv("TTS_E2E_PROBE_BACKEND", "invalid")
+
+	if _, err := LoadConfig(); err == nil {
+		t.Fatal("expected invalid probe backend to be rejected")
+	}
+}
+
+func TestNewProbeSessionForBackendCreatesDisgoSession(t *testing.T) {
+	session, err := newProbeSessionForBackend(probeBackendDisgo, "MTIz.x.y")
+	if err != nil {
+		t.Fatalf("expected disgo probe backend to create session, got error: %v", err)
+	}
+	if session == nil {
+		t.Fatal("expected disgo probe backend to return a session")
+	}
+	if _, ok := session.(*disgoProbeSession); !ok {
+		t.Fatalf("expected disgo probe backend session type %T", session)
+	}
 }
 
 func TestLoadPoolBotBaseConfigAppliesExplicitE2EConfigOverrides(t *testing.T) {
@@ -514,10 +554,10 @@ func TestComputeResultDerivesListenerMetrics(t *testing.T) {
 func TestObservationTracksSpeakingAndFirstNonDTXPacket(t *testing.T) {
 	now := time.Now()
 	obs := &observation{senderUserID: "sender"}
-	obs.recordSpeaking(&discordgo.VoiceSpeakingUpdate{UserID: "sender", SSRC: 42, Speaking: 1}, now)
-	obs.recordPacket(&discordgo.Packet{SSRC: 42, Opus: []byte{0xF8}}, now.Add(20*time.Millisecond))
-	obs.recordPacket(&discordgo.Packet{SSRC: 42, Opus: []byte{0x01, 0x02, 0x03}}, now.Add(40*time.Millisecond))
-	obs.recordSpeaking(&discordgo.VoiceSpeakingUpdate{UserID: "sender", SSRC: 42, Speaking: 0}, now.Add(60*time.Millisecond))
+	obs.recordSpeakingState("sender", 42, true, now)
+	obs.recordOpusPacket(42, []byte{0xF8}, now.Add(20*time.Millisecond))
+	obs.recordOpusPacket(42, []byte{0x01, 0x02, 0x03}, now.Add(40*time.Millisecond))
+	obs.recordSpeakingState("sender", 42, false, now.Add(60*time.Millisecond))
 
 	state := obs.snapshot()
 	if state.speakingStartAt.IsZero() || state.speakingStopAt.IsZero() {
@@ -534,10 +574,10 @@ func TestObservationTracksSpeakingAndFirstNonDTXPacket(t *testing.T) {
 func TestObservationTracksSpeakingTransitionsInOrder(t *testing.T) {
 	now := time.Now()
 	obs := &observation{senderUserID: "sender"}
-	obs.recordSpeaking(&discordgo.VoiceSpeakingUpdate{UserID: "sender", SSRC: 42, Speaking: 1}, now)
-	obs.recordSpeaking(&discordgo.VoiceSpeakingUpdate{UserID: "sender", SSRC: 42, Speaking: 0}, now.Add(10*time.Millisecond))
-	obs.recordSpeaking(&discordgo.VoiceSpeakingUpdate{UserID: "sender", SSRC: 42, Speaking: 1}, now.Add(20*time.Millisecond))
-	obs.recordSpeaking(&discordgo.VoiceSpeakingUpdate{UserID: "sender", SSRC: 42, Speaking: 0}, now.Add(30*time.Millisecond))
+	obs.recordSpeakingState("sender", 42, true, now)
+	obs.recordSpeakingState("sender", 42, false, now.Add(10*time.Millisecond))
+	obs.recordSpeakingState("sender", 42, true, now.Add(20*time.Millisecond))
+	obs.recordSpeakingState("sender", 42, false, now.Add(30*time.Millisecond))
 
 	result := &Result{}
 	obs.apply(result)
@@ -570,10 +610,10 @@ func TestObservationTracksSpeakingTransitionsInOrder(t *testing.T) {
 func TestObservationIgnoresPacketsBeforeSenderSpeakingSSRCKnown(t *testing.T) {
 	now := time.Now()
 	obs := &observation{senderUserID: "sender", listenerUserID: "listener"}
-	obs.recordPacket(&discordgo.Packet{SSRC: 99, Opus: []byte{0x01, 0x02, 0x03}}, now)
-	obs.recordSpeaking(&discordgo.VoiceSpeakingUpdate{UserID: "sender", SSRC: 42, Speaking: 1}, now.Add(20*time.Millisecond))
-	obs.recordPacket(&discordgo.Packet{SSRC: 99, Opus: []byte{0x01, 0x02, 0x03}}, now.Add(30*time.Millisecond))
-	obs.recordPacket(&discordgo.Packet{SSRC: 42, Opus: []byte{0x01, 0x02, 0x03}}, now.Add(40*time.Millisecond))
+	obs.recordOpusPacket(99, []byte{0x01, 0x02, 0x03}, now)
+	obs.recordSpeakingState("sender", 42, true, now.Add(20*time.Millisecond))
+	obs.recordOpusPacket(99, []byte{0x01, 0x02, 0x03}, now.Add(30*time.Millisecond))
+	obs.recordOpusPacket(42, []byte{0x01, 0x02, 0x03}, now.Add(40*time.Millisecond))
 
 	state := obs.snapshot()
 	if state.packetsReceived != 1 {

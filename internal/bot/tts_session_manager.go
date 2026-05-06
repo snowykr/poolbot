@@ -555,7 +555,7 @@ func (m *ttsSessionManager) jobMatchesLiveSelfMode(job *ttsIngressJob) error {
 	if config == nil || !config.Enabled {
 		return errTTSPlaybackSelectedBotUnavailable
 	}
-	selfUserID := m.bot.currentBotUserID(nil)
+	selfUserID := m.bot.ownedBotUserID()
 	if selfUserID == "" {
 		return errTTSPlaybackSelectedBotUnavailable
 	}

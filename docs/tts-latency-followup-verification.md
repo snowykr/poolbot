@@ -59,7 +59,7 @@ pointer plus `test-flow-matrix.md` rows), the final tree was rerun against the f
 validation stack:
 
 - `go test ./internal/bot`
-- `go test ./internal/discordvoice`
+- `go test ./internal/disgovoice`
 - `make build`
 - `make test`
 - `make race`

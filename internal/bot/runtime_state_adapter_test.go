@@ -1,0 +1,857 @@
+package bot
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"strings"
+	"testing"
+	"time"
+
+	disgobot "github.com/disgoorg/disgo/bot"
+	disgocache "github.com/disgoorg/disgo/cache"
+	disgodiscord "github.com/disgoorg/disgo/discord"
+	disgoevents "github.com/disgoorg/disgo/events"
+	disgogateway "github.com/disgoorg/disgo/gateway"
+	disgohttpserver "github.com/disgoorg/disgo/httpserver"
+	disgorest "github.com/disgoorg/disgo/rest"
+	"github.com/disgoorg/snowflake/v2"
+	"poolbot/internal/config"
+	"poolbot/internal/models"
+)
+
+func TestLegacyRuntimeNilSafety(t *testing.T) {
+	var runtime *legacyRuntime
+	if runtime.Session() != nil {
+		t.Fatal("expected nil session for nil runtime")
+	}
+	if err := runtime.Close(); err != nil {
+		t.Fatalf("expected nil runtime close to succeed, got %v", err)
+	}
+	if err := runtime.Open(); err == nil {
+		t.Fatal("expected nil runtime open to fail")
+	}
+}
+
+func TestLegacyStateCacheNilSafety(t *testing.T) {
+	var cache *legacyStateCache
+	if cache.State() != nil {
+		t.Fatal("expected nil state for nil cache")
+	}
+	if cache.User() != nil {
+		t.Fatal("expected nil user for nil cache")
+	}
+	if _, err := cache.Guild("guild-1"); err == nil {
+		t.Fatal("expected nil cache guild lookup to fail")
+	}
+}
+
+func TestNewLegacyBackendBuildsRuntimeStateAndRegistrar(t *testing.T) {
+	session := &legacySession{State: newLegacyState()}
+	backend := newLegacyBackend(session)
+	if backend == nil {
+		t.Fatal("expected backend")
+	}
+	if backend.runtime == nil || backend.runtime.Session() != session {
+		t.Fatalf("expected backend runtime to wrap session, got %#v", backend.runtime)
+	}
+	if backend.stateCache == nil || backend.stateCache.State() != session.State {
+		t.Fatalf("expected backend state cache to wrap session state, got %#v", backend.stateCache)
+	}
+	if backend.commandRegistrar == nil {
+		t.Fatal("expected backend command registrar")
+	}
+}
+
+func TestNewLegacyCommandRegistrarFromRuntimeUsesRuntimeSession(t *testing.T) {
+	session := &legacySession{State: newLegacyState()}
+	registrar := newCommandRegistrarFromRuntime(newLegacyRuntime(session))
+	if registrar == nil {
+		t.Fatal("expected registrar")
+	}
+	if _, ok := registrar.(*legacyCommandRegistrar); !ok {
+		t.Fatalf("expected legacy registrar, got %T", registrar)
+	}
+	if got := registrar.(*legacyCommandRegistrar).session; got != session {
+		t.Fatalf("expected registrar to reuse runtime session, got %#v", got)
+	}
+	if newCommandRegistrarFromRuntime(nil) != nil {
+		t.Fatal("expected nil registrar when runtime is nil")
+	}
+}
+
+func TestNewLegacyBackendBundleBuildsBinder(t *testing.T) {
+	session := &legacySession{State: newLegacyState()}
+	bundle := newLegacyBackendBundle(session)
+	if bundle == nil {
+		t.Fatal("expected bundle")
+	}
+	if bundle.backend == nil || bundle.backend.runtime == nil {
+		t.Fatalf("expected backend runtime in bundle, got %#v", bundle)
+	}
+	if bundle.bindHandlers == nil {
+		t.Fatal("expected legacy handler binder")
+	}
+	if nilBundle := newLegacyBackendBundle(nil); nilBundle == nil || nilBundle.bindHandlers == nil {
+		t.Fatal("expected nil-session bundle to still expose binder slot")
+	}
+}
+
+func TestNewDisgoBackendBuildsRegistrar(t *testing.T) {
+	caches := disgocache.New()
+	caches.SetSelfUser(disgodiscord.OAuth2User{User: disgodiscord.User{ID: snowflake.ID(42), Username: "poolbot"}})
+	client := &disgobot.Client{Rest: disgorest.New(disgorest.NewClient("Bot test-token")), Caches: caches}
+	applications := disgorest.New(disgorest.NewClient("Bot test-token"))
+	backend := newDisgoBackend(client, applications)
+	if backend == nil {
+		t.Fatal("expected backend")
+	}
+	if backend.runtime == nil || backend.stateCache == nil {
+		t.Fatalf("expected disgo backend runtime/state cache, got runtime=%#v state=%#v", backend.runtime, backend.stateCache)
+	}
+	if backend.commandRegistrar == nil {
+		t.Fatal("expected disgo command registrar")
+	}
+	if _, ok := backend.commandRegistrar.(*disgoCommandRegistrar); !ok {
+		t.Fatalf("expected disgo registrar, got %T", backend.commandRegistrar)
+	}
+	if user := backend.stateCache.User(); user == nil || user.ID != "42" || user.Username != "poolbot" {
+		t.Fatalf("expected disgo state cache to expose self user, got %+v", user)
+	}
+}
+
+func TestNewDisgoCommandRegistrarFromClientUsesRest(t *testing.T) {
+	client := &disgobot.Client{Rest: disgorest.New(disgorest.NewClient("Bot test-token"))}
+	registrar := newDisgoCommandRegistrarFromClient(client)
+	if registrar == nil {
+		t.Fatal("expected registrar")
+	}
+	if _, ok := registrar.(*disgoCommandRegistrar); !ok {
+		t.Fatalf("expected disgo registrar, got %T", registrar)
+	}
+	if newDisgoCommandRegistrarFromClient(nil) != nil {
+		t.Fatal("expected nil registrar for nil client")
+	}
+}
+
+func TestNewDisgoBackendBundleBuildsBinder(t *testing.T) {
+	eventManager := &stubDisgoEventManager{}
+	caches := disgocache.New()
+	caches.SetSelfUser(disgodiscord.OAuth2User{User: disgodiscord.User{ID: snowflake.ID(777), Username: "poolbot"}})
+	client := &disgobot.Client{
+		Rest:         disgorest.New(disgorest.NewClient("Bot test-token")),
+		Caches:       caches,
+		EventManager: eventManager,
+	}
+	bundle := &botBackendBundle{
+		backend: newDisgoBackend(client, client.Rest),
+		bindHandlers: func(bot *Bot) {
+			bindDisgoBotHandlers(client, bot)
+		},
+	}
+	if bundle.backend == nil {
+		t.Fatal("expected backend")
+	}
+	if bundle.backend.commandRegistrar == nil {
+		t.Fatal("expected disgo registrar in bundle")
+	}
+	if bundle.backend.runtime == nil || bundle.backend.stateCache == nil {
+		t.Fatalf("expected disgo bundle runtime/state cache, got runtime=%#v state=%#v", bundle.backend.runtime, bundle.backend.stateCache)
+	}
+	if bundle.bindHandlers == nil {
+		t.Fatal("expected disgo handler binder")
+	}
+	bot := newTestBot()
+	var startupScheduled []string
+	bot.scheduleGuildTTSAccessStartupReconcileFn = func(guildID string) {
+		startupScheduled = append(startupScheduled, guildID)
+	}
+	bot.scheduleGuildTTSAccessReconcileFn = func(string) {
+		t.Fatal("snapshot reconcile should not be used without a legacy guild snapshot")
+	}
+	bundle.bindHandlers(bot)
+	if len(eventManager.listeners) != 1 {
+		t.Fatalf("expected one disgo listener registration, got %d", len(eventManager.listeners))
+	}
+	adapter, ok := eventManager.listeners[0].(*disgoevents.ListenerAdapter)
+	if !ok {
+		t.Fatalf("expected listener adapter, got %T", eventManager.listeners[0])
+	}
+	if adapter.OnGuildJoin == nil || adapter.OnGuildAvailable == nil {
+		t.Fatal("expected guild lifecycle listeners to be registered")
+	}
+	adapter.OnGuildJoin(&disgoevents.GuildJoin{Guild: disgodiscord.GatewayGuild{RestGuild: disgodiscord.RestGuild{Guild: disgodiscord.Guild{ID: snowflake.ID(123)}}}})
+	adapter.OnGuildAvailable(&disgoevents.GuildAvailable{Guild: disgodiscord.GatewayGuild{RestGuild: disgodiscord.RestGuild{Guild: disgodiscord.Guild{ID: snowflake.ID(456)}}}})
+	if len(startupScheduled) != 2 || startupScheduled[0] != "123" || startupScheduled[1] != "456" {
+		t.Fatalf("expected startup reconcile scheduling for guild join/available, got %#v", startupScheduled)
+	}
+	if adapter.OnGuildMessageCreate == nil {
+		t.Fatal("expected guild message create listener to be registered")
+	}
+	inactiveUpdated := 0
+	ttsConfigLookups := 0
+	bot.getChannelConfigFn = func(guildID, channelID string) (*models.Channel, error) {
+		return &models.Channel{GuildID: guildID, ChannelID: channelID, Enabled: true, Option: CleanupModeInactive, Interval: 60}, nil
+	}
+	bot.getTTSChannelConfigFn = func(guildID string) (*models.TTSChannel, error) {
+		ttsConfigLookups++
+		if guildID != "321" {
+			t.Fatalf("unexpected TTS config guild lookup: %s", guildID)
+		}
+		return &models.TTSChannel{GuildID: guildID, Enabled: true}, nil
+	}
+	bot.refreshInactiveLastActivityFn = func(guildID, channelID string, lastActivity *time.Time) error {
+		inactiveUpdated++
+		if guildID != "321" || channelID != "654" || lastActivity == nil {
+			t.Fatalf("unexpected inactive refresh args: guild=%s channel=%s lastActivity=%v", guildID, channelID, lastActivity)
+		}
+		return nil
+	}
+	adapter.OnGuildMessageCreate(&disgoevents.GuildMessageCreate{GenericGuildMessage: &disgoevents.GenericGuildMessage{
+		GuildID:   snowflake.ID(321),
+		ChannelID: snowflake.ID(654),
+		MessageID: snowflake.ID(987),
+		Message: disgodiscord.Message{
+			Content: "안녕하세요",
+			Type:    disgodiscord.MessageTypeDefault,
+			Author:  disgodiscord.User{ID: snowflake.ID(111), Bot: false},
+		},
+	}})
+	if inactiveUpdated != 1 {
+		t.Fatalf("expected disgo guild message create to reuse activity preflight, got %d refreshes", inactiveUpdated)
+	}
+	if ttsConfigLookups != 1 {
+		t.Fatalf("expected disgo guild message create to continue into TTS ingress evaluation, got %d TTS config lookups", ttsConfigLookups)
+	}
+	if adapter.OnApplicationCommandInteraction == nil {
+		t.Fatal("expected application command interaction listener to be registered")
+	}
+	var slashData disgodiscord.SlashCommandInteractionData
+	if err := json.Unmarshal([]byte(`{
+		"id":"1",
+		"name":"풀봇",
+		"type":1,
+		"resolved":{},
+		"options":[{"name":"삭제","type":1,"options":[{"name":"채널","type":7,"value":"123456789012345678"}]}]
+	}`), &slashData); err != nil {
+		t.Fatalf("failed to decode disgo slash command data: %v", err)
+	}
+	commandResponses := 0
+	adapter.OnApplicationCommandInteraction(&disgoevents.ApplicationCommandInteractionCreate{
+		ApplicationCommandInteraction: disgodiscord.ApplicationCommandInteraction{
+			Data: slashData,
+		},
+		Respond: func(responseType disgodiscord.InteractionResponseType, data disgodiscord.InteractionResponseData, _ ...disgorest.RequestOpt) error {
+			commandResponses++
+			if responseType != disgodiscord.InteractionResponseTypeCreateMessage {
+				t.Fatalf("unexpected response type: %v", responseType)
+			}
+			msg, ok := data.(disgodiscord.MessageCreate)
+			if !ok {
+				t.Fatalf("expected disgo message create response data, got %T", data)
+			}
+			if len(msg.Embeds) != 1 || msg.Embeds[0].Title != "❌ 권한 없음" {
+				t.Fatalf("unexpected command response embeds: %+v", msg.Embeds)
+			}
+			if !msg.Flags.Has(disgodiscord.MessageFlagEphemeral) {
+				t.Fatalf("expected ephemeral response flags, got %v", msg.Flags)
+			}
+			return nil
+		},
+	})
+	if commandResponses != 1 {
+		t.Fatalf("expected one disgo command response, got %d", commandResponses)
+	}
+	if nilBundle := (&botBackendBundle{
+		backend: newDisgoBackend(nil, nil),
+		bindHandlers: func(bot *Bot) {
+			bindDisgoBotHandlers(nil, bot)
+		},
+	}); nilBundle == nil || nilBundle.bindHandlers == nil {
+		t.Fatal("expected nil-client bundle to still expose binder slot")
+	}
+}
+
+func TestNewDisgoStateCacheUsesSelfUserCache(t *testing.T) {
+	caches := disgocache.New()
+	caches.SetSelfUser(disgodiscord.OAuth2User{User: disgodiscord.User{ID: snowflake.ID(1234), Username: "PoolBot", Bot: true}})
+	cache := newDisgoStateCache(&disgobot.Client{Caches: caches})
+	if cache == nil {
+		t.Fatal("expected cache")
+	}
+	if cache.State() != nil {
+		t.Fatalf("expected no legacy state backing for disgo cache, got %#v", cache.State())
+	}
+	user := cache.User()
+	if user == nil || user.ID != "1234" || user.Username != "PoolBot" || !user.Bot {
+		t.Fatalf("unexpected self user from disgo cache: %+v", user)
+	}
+}
+
+func TestDisgoStateCacheMemberAddSeedsMemberLookup(t *testing.T) {
+	caches := disgocache.New(disgocache.WithCaches(disgocache.FlagMembers))
+	cache := newDisgoStateCache(&disgobot.Client{Caches: caches})
+	if cache == nil {
+		t.Fatal("expected cache")
+	}
+	nick := "listener"
+	member := &legacyMember{
+		GuildID: "321",
+		Nick:    nick,
+		Roles:   []string{"999"},
+		User:    &legacyUser{ID: "654", Username: "user-654"},
+	}
+	if err := cache.MemberAdd(member); err != nil {
+		t.Fatalf("MemberAdd returned error: %v", err)
+	}
+	cached, err := cache.Member("321", "654")
+	if err != nil {
+		t.Fatalf("Member lookup returned error: %v", err)
+	}
+	if cached == nil || cached.GuildID != "321" || cached.User == nil || cached.User.ID != "654" {
+		t.Fatalf("unexpected cached member: %+v", cached)
+	}
+	if cached.Nick != nick {
+		t.Fatalf("expected cached nick %q, got %q", nick, cached.Nick)
+	}
+	if len(cached.Roles) != 1 || cached.Roles[0] != "999" {
+		t.Fatalf("unexpected cached roles: %+v", cached.Roles)
+	}
+}
+
+func TestDisgoStateCacheGuildFallbackUsesREST(t *testing.T) {
+	fakeClient := &stubDisgoRESTClient{guildResponse: &disgodiscord.RestGuild{Guild: disgodiscord.Guild{ID: snowflake.ID(321), Name: "guild-321"}}}
+	cache := newDisgoStateCache(&disgobot.Client{Rest: disgorest.New(fakeClient)})
+	guild, err := cache.Guild("321")
+	if err != nil {
+		t.Fatalf("Guild returned error: %v", err)
+	}
+	if guild == nil || guild.ID != "321" || guild.Name != "guild-321" {
+		t.Fatalf("unexpected guild: %+v", guild)
+	}
+}
+
+func TestDisgoStateCacheMemberFallbackUsesREST(t *testing.T) {
+	fakeClient := &stubDisgoRESTClient{memberResponse: &disgodiscord.Member{GuildID: snowflake.ID(321), User: disgodiscord.User{ID: snowflake.ID(654), Username: "user-654"}}}
+	cache := newDisgoStateCache(&disgobot.Client{Rest: disgorest.New(fakeClient)})
+	member, err := cache.Member("321", "654")
+	if err != nil {
+		t.Fatalf("Member returned error: %v", err)
+	}
+	if member == nil || member.GuildID != "321" || member.User == nil || member.User.ID != "654" {
+		t.Fatalf("unexpected member: %+v", member)
+	}
+}
+
+func TestDisgoStateCacheRoleFallbackUsesREST(t *testing.T) {
+	fakeClient := &stubDisgoRESTClient{roleResponses: []disgodiscord.Role{{ID: snowflake.ID(999), GuildID: snowflake.ID(321), Name: "풀봇"}}}
+	cache := newDisgoStateCache(&disgobot.Client{Rest: disgorest.New(fakeClient)})
+	role, err := cache.Role("321", "999")
+	if err != nil {
+		t.Fatalf("Role returned error: %v", err)
+	}
+	if role == nil || role.ID != "999" || role.Name != "풀봇" {
+		t.Fatalf("unexpected role: %+v", role)
+	}
+}
+
+func TestDisgoStateCacheChannelFallbackUsesREST(t *testing.T) {
+	var unmarshalChannel disgodiscord.UnmarshalChannel
+	if err := json.Unmarshal([]byte(`{"id":"123","type":0,"guild_id":"321","name":"general"}`), &unmarshalChannel); err != nil {
+		t.Fatalf("failed to decode disgo guild text channel: %v", err)
+	}
+	fakeClient := &stubDisgoRESTClient{channelResponse: unmarshalChannel.Channel}
+	cache := newDisgoStateCache(&disgobot.Client{Rest: disgorest.New(fakeClient)})
+	channel, err := cache.Channel("123")
+	if err != nil {
+		t.Fatalf("Channel returned error: %v", err)
+	}
+	if channel == nil || channel.ID != "123" || channel.GuildID != "321" || channel.Name != "general" {
+		t.Fatalf("unexpected channel: %+v", channel)
+	}
+}
+
+func TestDisgoStateCacheUserChannelPermissionsUsesRESTSeededColdCache(t *testing.T) {
+	var unmarshalChannel disgodiscord.UnmarshalChannel
+	if err := json.Unmarshal([]byte(`{"id":"123","type":0,"guild_id":"321","name":"general"}`), &unmarshalChannel); err != nil {
+		t.Fatalf("failed to decode disgo guild text channel: %v", err)
+	}
+	fakeClient := &stubDisgoRESTClient{
+		guildResponse:   &disgodiscord.RestGuild{Guild: disgodiscord.Guild{ID: snowflake.ID(321), Name: "guild-321", OwnerID: snowflake.ID(999)}},
+		memberResponse:  &disgodiscord.Member{GuildID: snowflake.ID(321), User: disgodiscord.User{ID: snowflake.ID(654), Username: "user-654"}, RoleIDs: []snowflake.ID{snowflake.ID(321)}},
+		roleResponses:   []disgodiscord.Role{{ID: snowflake.ID(321), GuildID: snowflake.ID(321), Name: "@everyone", Permissions: disgodiscord.PermissionViewChannel}},
+		channelResponse: unmarshalChannel.Channel,
+	}
+	caches := disgocache.New(disgocache.WithCaches(disgocache.FlagGuilds, disgocache.FlagMembers, disgocache.FlagRoles, disgocache.FlagChannels))
+	cache := newDisgoStateCache(&disgobot.Client{Caches: caches, Rest: disgorest.New(fakeClient)})
+	permissions, err := cache.UserChannelPermissions("654", "123")
+	if err != nil {
+		t.Fatalf("UserChannelPermissions returned error: %v", err)
+	}
+	if permissions&int64(disgodiscord.PermissionViewChannel) == 0 {
+		t.Fatalf("expected view-channel permission, got %d", permissions)
+	}
+}
+
+func TestHasOwnedDiscordStateAcceptsDisgoCacheWithoutLegacyState(t *testing.T) {
+	caches := disgocache.New()
+	caches.SetSelfUser(disgodiscord.OAuth2User{User: disgodiscord.User{ID: snowflake.ID(4321), Username: "PoolBot", Bot: true}})
+	b := newTestBot()
+	b.stateCache = newDisgoStateCache(&disgobot.Client{Caches: caches})
+
+	if !b.hasOwnedDiscordState() {
+		t.Fatal("expected disgo-backed state cache to satisfy owned discord state gate")
+	}
+}
+
+func TestOwnedBotUserIDUsesDisgoStateCache(t *testing.T) {
+	caches := disgocache.New()
+	caches.SetSelfUser(disgodiscord.OAuth2User{User: disgodiscord.User{ID: snowflake.ID(5678), Username: "PoolBot", Bot: true}})
+	b := newTestBot()
+	b.stateCache = newDisgoStateCache(&disgobot.Client{Caches: caches})
+
+	if got := b.ownedBotUserID(); got != "5678" {
+		t.Fatalf("expected disgo-backed bot user id, got %q", got)
+	}
+}
+
+func TestOwnedBotUserIDUsesDisgoApplicationIDFallback(t *testing.T) {
+	b := newTestBot()
+	b.stateCache = newDisgoStateCache(&disgobot.Client{ApplicationID: snowflake.ID(999)})
+
+	if got := b.ownedBotUserID(); got != "999" {
+		t.Fatalf("expected disgo application id fallback, got %q", got)
+	}
+}
+
+func TestNewDisgoVoiceGatewaySessionFromRuntimeUsesDisgoClient(t *testing.T) {
+	runtime := newDisgoRuntime(&disgobot.Client{})
+	voiceSession := newDisgoVoiceGatewaySessionFromRuntime(runtime)
+	if voiceSession == nil {
+		t.Fatal("expected disgo runtime to expose a voice gateway session")
+	}
+	if _, ok := voiceSession.(*disgoVoiceGatewaySession); !ok {
+		t.Fatalf("expected disgo voice gateway session wrapper, got %T", voiceSession)
+	}
+
+	legacySession := &legacySession{State: newLegacyState()}
+	voiceSession = newDisgoVoiceGatewaySessionFromRuntime(newLegacyRuntime(legacySession))
+	if wrapper, ok := voiceSession.(*legacyVoiceGatewaySession); !ok || wrapper.session != legacySession {
+		t.Fatalf("expected legacy runtime voice gateway wrapper, got %T", voiceSession)
+	}
+}
+
+func TestNewBotWithBackendUsesInjectedBackend(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	runtime := newLegacyRuntime(&legacySession{State: newLegacyState()})
+	cache := newLegacyStateCache(&legacySession{State: newLegacyState()})
+	registrar := commandRegistrarFunc(func(string, []commandSpec) ([]registeredCommand, error) { return nil, nil })
+	bot := newBotWithBackend(ctx, cancel, &config.Config{Timezone: "UTC"}, nil, nil, &discordBackend{
+		runtime:          runtime,
+		stateCache:       cache,
+		commandRegistrar: registrar,
+	})
+	if bot == nil {
+		t.Fatal("expected bot")
+	}
+	if bot.runtime != runtime || bot.stateCache != cache || bot.commandRegistrar == nil {
+		t.Fatalf("expected injected backend wiring, got runtime=%#v state=%#v registrar=%#v", bot.runtime, bot.stateCache, bot.commandRegistrar)
+	}
+	if bot.timezone != time.UTC {
+		t.Fatalf("expected UTC fallback timezone, got %v", bot.timezone)
+	}
+}
+
+func TestDisgoApplicationCommandBinderSupportsDeferredFollowup(t *testing.T) {
+	eventManager := &stubDisgoEventManager{}
+	fakeClient := &stubDisgoRESTClient{}
+	client := &disgobot.Client{
+		ApplicationID: snowflake.ID(999),
+		Rest:          disgorest.New(fakeClient),
+		EventManager:  eventManager,
+	}
+	bundle := &botBackendBundle{
+		backend: newDisgoBackend(client, client.Rest),
+		bindHandlers: func(bot *Bot) {
+			bindDisgoBotHandlers(client, bot)
+		},
+	}
+	bot := newTestBot()
+	bot.getChannelFn = func(channelID string) (*legacyChannel, error) {
+		if channelID != "123456789012345678" {
+			t.Fatalf("unexpected channel lookup: %s", channelID)
+		}
+		return &legacyChannel{ID: channelID, GuildID: "321", Name: "general", Type: legacyChannelTypeGuildText}, nil
+	}
+	bundle.bindHandlers(bot)
+
+	adapter, ok := eventManager.listeners[0].(*disgoevents.ListenerAdapter)
+	if !ok || adapter.OnApplicationCommandInteraction == nil {
+		t.Fatalf("expected disgo application command listener, got %T", eventManager.listeners[0])
+	}
+
+	var interaction disgodiscord.ApplicationCommandInteraction
+	if err := json.Unmarshal([]byte(`{
+		"id":"1",
+		"type":2,
+		"application_id":"999",
+		"token":"token-1",
+		"version":1,
+		"guild_id":"321",
+		"channel":{"id":"654","type":0,"name":"general","permissions":"8"},
+		"member":{"user":{"id":"111","username":"admin"},"roles":[],"permissions":"8"},
+		"data":{
+			"id":"2",
+			"name":"풀봇",
+			"type":1,
+			"resolved":{},
+			"options":[
+				{"name":"삭제","type":1,"options":[
+					{"name":"채널","type":7,"value":"123456789012345678"},
+					{"name":"옵션","type":3,"value":"지원안함"}
+				]}
+			]
+		}
+	}`), &interaction); err != nil {
+		t.Fatalf("failed to decode disgo application command interaction: %v", err)
+	}
+
+	var deferredCalls int
+	adapter.OnApplicationCommandInteraction(&disgoevents.ApplicationCommandInteractionCreate{
+		GenericEvent:                  disgoevents.NewGenericEvent(client, 0, 0),
+		ApplicationCommandInteraction: interaction,
+		Respond: func(responseType disgodiscord.InteractionResponseType, data disgodiscord.InteractionResponseData, _ ...disgorest.RequestOpt) error {
+			deferredCalls++
+			if responseType != disgodiscord.InteractionResponseTypeDeferredCreateMessage {
+				t.Fatalf("expected deferred response type, got %v", responseType)
+			}
+			msg, ok := data.(disgodiscord.MessageCreate)
+			if !ok {
+				t.Fatalf("expected deferred response data to be message create, got %T", data)
+			}
+			if !msg.Flags.Has(disgodiscord.MessageFlagEphemeral) {
+				t.Fatalf("expected deferred response to be ephemeral, got %v", msg.Flags)
+			}
+			return nil
+		},
+	})
+
+	if deferredCalls != 1 {
+		t.Fatalf("expected one deferred response call, got %d", deferredCalls)
+	}
+	if len(fakeClient.followupRequests) != 1 {
+		t.Fatalf("expected one followup request, got %d", len(fakeClient.followupRequests))
+	}
+	req := fakeClient.followupRequests[0]
+	if req.applicationID != snowflake.ID(999) || req.token != "token-1" {
+		t.Fatalf("unexpected followup routing: %+v", req)
+	}
+	if len(req.message.Embeds) != 1 || req.message.Embeds[0].Title != "❌ 오류" || req.message.Embeds[0].Description != autoCleanupUnknownOptionMessage {
+		t.Fatalf("unexpected followup message: %+v", req.message)
+	}
+	if !req.message.Flags.Has(disgodiscord.MessageFlagEphemeral) {
+		t.Fatalf("expected followup message to be ephemeral, got %v", req.message.Flags)
+	}
+}
+
+func TestResolveDiscordRuntimePrefersConfiguredRuntime(t *testing.T) {
+	fallback := &legacySession{State: newLegacyState()}
+	b := newTestBot()
+	b.runtime = newLegacyRuntime(fallback)
+
+	runtime := b.resolveDiscordRuntime(nil)
+	if runtime == nil {
+		t.Fatal("expected runtime")
+	}
+	if runtime.Session() != fallback {
+		t.Fatalf("expected configured runtime session to win, got %#v", runtime.Session())
+	}
+}
+
+func TestResolveDiscordStateCachePrefersConfiguredCache(t *testing.T) {
+	fallback := &legacySession{State: newLegacyState()}
+	fallback.State.User = &legacyUser{ID: "fallback"}
+	b := newTestBot()
+	b.stateCache = newLegacyStateCache(fallback)
+
+	cache := b.resolveDiscordStateCache(nil)
+	if cache == nil {
+		t.Fatal("expected state cache")
+	}
+	if cache.User() == nil || cache.User().ID != "fallback" {
+		t.Fatalf("expected configured state cache user, got %#v", cache.User())
+	}
+}
+
+func TestRegisterGlobalCommandsFallsBackToDisgoRuntimeRegistrar(t *testing.T) {
+	fakeClient := &stubDisgoRESTClient{}
+	client := &disgobot.Client{Rest: disgorest.New(fakeClient)}
+	b := newTestBot()
+	b.runtime = newDisgoRuntime(client)
+
+	registered, err := b.registerGlobalCommands("999", commandDefinitions)
+	if err != nil {
+		t.Fatalf("registerGlobalCommands returned error: %v", err)
+	}
+	if len(registered) != 0 {
+		t.Fatalf("expected empty registered command list from stub response, got %+v", registered)
+	}
+	if len(fakeClient.globalCommandApplicationIDs) != 1 || fakeClient.globalCommandApplicationIDs[0] != snowflake.ID(999) {
+		t.Fatalf("expected one disgo global command registration for application 999, got %+v", fakeClient.globalCommandApplicationIDs)
+	}
+}
+
+func TestLegacyRuntimeSupportsGuildMemberHydration(t *testing.T) {
+	runtime := newLegacyRuntime(&legacySession{})
+	if runtime == nil {
+		t.Fatal("expected runtime")
+	}
+	if runtime.SupportsGuildMemberHydration() {
+		t.Fatal("expected hydration support to be false without client and ratelimiter")
+	}
+
+	runtime = newLegacyRuntime(&legacySession{Client: &http.Client{}, Ratelimiter: struct{}{}})
+	if runtime == nil {
+		t.Fatal("expected runtime")
+	}
+	if !runtime.SupportsGuildMemberHydration() {
+		t.Fatal("expected hydration support when client and ratelimiter are present")
+	}
+}
+
+func TestDisgoRuntimeSupportsGuildMemberHydrationWhenRESTIsAvailable(t *testing.T) {
+	runtime := newDisgoRuntime(&disgobot.Client{})
+	if runtime == nil {
+		t.Fatal("expected runtime")
+	}
+	if runtime.SupportsGuildMemberHydration() {
+		t.Fatal("expected hydration support to be false without rest client")
+	}
+
+	runtime = newDisgoRuntime(&disgobot.Client{Rest: disgorest.New(disgorest.NewClient("Bot test-token"))})
+	if runtime == nil {
+		t.Fatal("expected runtime")
+	}
+	if !runtime.SupportsGuildMemberHydration() {
+		t.Fatal("expected hydration support when disgo rest client is present")
+	}
+}
+
+func TestCanHydrateSparseGuildMemberUsesRuntime(t *testing.T) {
+	b := newTestBot()
+	b.runtime = newLegacyRuntime(&legacySession{Client: &http.Client{}, Ratelimiter: struct{}{}})
+	if !b.canHydrateSparseGuildMember() {
+		t.Fatal("expected runtime-backed hydration support")
+	}
+
+	b = newTestBot()
+	b.runtime = newLegacyRuntime(&legacySession{})
+	if b.canHydrateSparseGuildMember() {
+		t.Fatal("expected hydration support to be false for runtime without REST capability")
+	}
+}
+
+func TestCanHydrateSparseGuildMemberUsesDisgoRuntime(t *testing.T) {
+	b := newTestBot()
+	b.runtime = newDisgoRuntime(&disgobot.Client{Rest: disgorest.New(disgorest.NewClient("Bot test-token"))})
+	if !b.canHydrateSparseGuildMember() {
+		t.Fatal("expected disgo runtime-backed hydration support")
+	}
+
+	b = newTestBot()
+	b.runtime = newDisgoRuntime(&disgobot.Client{})
+	if b.canHydrateSparseGuildMember() {
+		t.Fatal("expected disgo hydration support to be false without rest client")
+	}
+}
+
+type stubDiscordRuntime struct {
+	session                            *legacySession
+	supportsGuildMemberHydrationResult bool
+	guildFn                            func(guildID string) (*legacyGuild, error)
+	guildRolesFn                       func(guildID string) ([]*legacyRole, error)
+	guildMemberFn                      func(guildID, userID string) (*legacyMember, error)
+}
+
+func (r *stubDiscordRuntime) Session() *legacySession { return r.session }
+func (r *stubDiscordRuntime) SupportsGuildMemberHydration() bool {
+	return r.supportsGuildMemberHydrationResult
+}
+func (r *stubDiscordRuntime) Open() error                                      { return nil }
+func (r *stubDiscordRuntime) Close() error                                     { return nil }
+func (r *stubDiscordRuntime) Channel(channelID string) (*legacyChannel, error) { return nil, nil }
+func (r *stubDiscordRuntime) Guild(guildID string) (*legacyGuild, error) {
+	if r.guildFn != nil {
+		return r.guildFn(guildID)
+	}
+	return nil, nil
+}
+func (r *stubDiscordRuntime) GuildRoles(guildID string) ([]*legacyRole, error) {
+	if r.guildRolesFn != nil {
+		return r.guildRolesFn(guildID)
+	}
+	return nil, nil
+}
+func (r *stubDiscordRuntime) GuildMember(guildID, userID string) (*legacyMember, error) {
+	if r.guildMemberFn != nil {
+		return r.guildMemberFn(guildID, userID)
+	}
+	return nil, nil
+}
+func (r *stubDiscordRuntime) GuildMemberRoleAdd(guildID, userID, roleID string) error    { return nil }
+func (r *stubDiscordRuntime) GuildMemberRoleRemove(guildID, userID, roleID string) error { return nil }
+func (r *stubDiscordRuntime) ChannelMessages(channelID string, limit int, beforeID, afterID, aroundID string) ([]*legacyMessage, error) {
+	return nil, nil
+}
+func (r *stubDiscordRuntime) ChannelMessageDelete(channelID, messageID string) error { return nil }
+func (r *stubDiscordRuntime) ChannelMessagesBulkDelete(channelID string, messageIDs []string) error {
+	return nil
+}
+func (r *stubDiscordRuntime) InteractionRespond(interaction *legacyInteraction, response *legacyInteractionResponse) error {
+	return nil
+}
+func (r *stubDiscordRuntime) FollowupMessageCreate(interaction *legacyInteraction, wait bool, params *legacyWebhookParams) (*legacyMessage, error) {
+	return nil, nil
+}
+
+func TestGetRoleFromSessionUsesRuntimeWithoutOwnedSession(t *testing.T) {
+	b := newTestBot()
+	b.runtime = &stubDiscordRuntime{
+		guildRolesFn: func(guildID string) ([]*legacyRole, error) {
+			if guildID != "guild-1" {
+				t.Fatalf("unexpected guild roles lookup %s", guildID)
+			}
+			return []*legacyRole{{ID: "role-1", Name: "풀봇"}}, nil
+		},
+	}
+
+	role, err := b.getRoleFromSession(nil, "guild-1", "role-1")
+	if err != nil {
+		t.Fatalf("getRoleFromSession returned error: %v", err)
+	}
+	if role == nil || role.ID != "role-1" {
+		t.Fatalf("unexpected role: %+v", role)
+	}
+}
+
+func TestCanAssignRoleUsesRuntimeWithoutOwnedSession(t *testing.T) {
+	stateSession := &legacySession{State: newLegacyState()}
+	stateSession.State.User = &legacyUser{ID: "bot-1", Username: "poolbot"}
+	b := newTestBot()
+	b.stateCache = newLegacyStateCache(stateSession)
+	b.runtime = &stubDiscordRuntime{
+		guildFn: func(guildID string) (*legacyGuild, error) {
+			return &legacyGuild{ID: guildID, OwnerID: "owner-1"}, nil
+		},
+		guildRolesFn: func(guildID string) ([]*legacyRole, error) {
+			return []*legacyRole{
+				{ID: guildID, Permissions: 0},
+				{ID: "role-high", Permissions: legacyPermissionManageRoles, Position: 10},
+			}, nil
+		},
+		guildMemberFn: func(guildID, userID string) (*legacyMember, error) {
+			if userID != "bot-1" {
+				t.Fatalf("unexpected guild member lookup for %s", userID)
+			}
+			return &legacyMember{User: &legacyUser{ID: userID}, Roles: []string{"role-high"}}, nil
+		},
+	}
+
+	hasManageRoles, assignable, err := b.canAssignRole(nil, "guild-1", &legacyRole{ID: "target", Position: 5})
+	if err != nil {
+		t.Fatalf("canAssignRole returned error: %v", err)
+	}
+	if !hasManageRoles {
+		t.Fatal("expected manage roles permission")
+	}
+	if !assignable {
+		t.Fatal("expected target role to be assignable")
+	}
+}
+
+type stubDisgoEventManager struct {
+	listeners []disgobot.EventListener
+}
+
+type stubDisgoFollowupRequest struct {
+	applicationID snowflake.ID
+	token         string
+	message       disgodiscord.MessageCreate
+}
+
+type stubDisgoRESTClient struct {
+	followupRequests            []stubDisgoFollowupRequest
+	globalCommandApplicationIDs []snowflake.ID
+	guildResponse               *disgodiscord.RestGuild
+	memberResponse              *disgodiscord.Member
+	roleResponses               []disgodiscord.Role
+	channelResponse             disgodiscord.Channel
+}
+
+func (c *stubDisgoRESTClient) HTTPClient() *http.Client           { return nil }
+func (c *stubDisgoRESTClient) RateLimiter() disgorest.RateLimiter { return nil }
+func (c *stubDisgoRESTClient) Close(ctx context.Context)          {}
+func (c *stubDisgoRESTClient) Do(endpoint *disgorest.CompiledEndpoint, rqBody any, rsBody any, _ ...disgorest.RequestOpt) error {
+	if endpoint != nil && endpoint.URL == "/webhooks/999/token-1" {
+		message, ok := rqBody.(disgodiscord.MessageCreate)
+		if !ok {
+			return nil
+		}
+		c.followupRequests = append(c.followupRequests, stubDisgoFollowupRequest{
+			applicationID: snowflake.ID(999),
+			token:         "token-1",
+			message:       message,
+		})
+		if out, ok := rsBody.(**disgodiscord.Message); ok {
+			*out = &disgodiscord.Message{ID: snowflake.ID(1)}
+		}
+		return nil
+	}
+	if endpoint != nil && endpoint.URL == "/applications/999/commands" {
+		c.globalCommandApplicationIDs = append(c.globalCommandApplicationIDs, snowflake.ID(999))
+		if out, ok := rsBody.(*[]disgodiscord.UnmarshalApplicationCommand); ok {
+			*out = []disgodiscord.UnmarshalApplicationCommand{}
+		}
+		return nil
+	}
+	if endpoint != nil && strings.Contains(endpoint.URL, "/guilds/321") && strings.Contains(endpoint.URL, "with_counts=") {
+		if out, ok := rsBody.(**disgodiscord.RestGuild); ok {
+			*out = c.guildResponse
+		}
+		return nil
+	}
+	if endpoint != nil && strings.Contains(endpoint.URL, "/guilds/321/members/654") {
+		if out, ok := rsBody.(**disgodiscord.Member); ok {
+			*out = c.memberResponse
+		}
+		return nil
+	}
+	if endpoint != nil && strings.Contains(endpoint.URL, "/guilds/321/roles") {
+		if out, ok := rsBody.(*[]disgodiscord.Role); ok {
+			*out = append([]disgodiscord.Role(nil), c.roleResponses...)
+		}
+		return nil
+	}
+	if endpoint != nil && strings.Contains(endpoint.URL, "/channels/123") {
+		if out, ok := rsBody.(*disgodiscord.UnmarshalChannel); ok {
+			out.Channel = c.channelResponse
+		}
+		return nil
+	}
+	return nil
+}
+
+func (m *stubDisgoEventManager) AddEventListeners(eventListeners ...disgobot.EventListener) {
+	m.listeners = append(m.listeners, eventListeners...)
+}
+
+func (m *stubDisgoEventManager) RemoveEventListeners(eventListeners ...disgobot.EventListener) {}
+
+func (m *stubDisgoEventManager) HandleGatewayEvent(gateway disgogateway.Gateway, eventType disgogateway.EventType, sequenceNumber int, event disgogateway.EventData) {
+}
+
+func (m *stubDisgoEventManager) HandleHTTPEvent(respondFunc disgohttpserver.RespondFunc, event disgohttpserver.EventInteractionCreate) {
+}
+
+func (m *stubDisgoEventManager) DispatchEvent(event disgobot.Event) {}

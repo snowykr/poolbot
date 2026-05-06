@@ -7,11 +7,69 @@ import (
 	"testing"
 	"time"
 
-	"github.com/bwmarrin/discordgo"
 	"poolbot/internal/config"
 	"poolbot/internal/models"
 	"poolbot/internal/tts"
 )
+
+func TestNewTTSIngressMessageHandleCapturesCore(t *testing.T) {
+	message := &legacyMessageCreate{Message: &legacyMessage{
+		ID:        "message-1",
+		GuildID:   "guild-1",
+		ChannelID: "channel-1",
+		Type:      legacyMessageTypeDefault,
+		WebhookID: "webhook-1",
+		Author:    &legacyUser{ID: "user-1", Bot: true},
+	}}
+
+	handle := newTTSIngressMessageHandle(message)
+	if handle.source != message || handle.message != message.Message {
+		t.Fatal("expected handle to preserve source/message")
+	}
+	if handle.payload.Content != "" || len(handle.payload.MentionChannels) != 0 || len(handle.payload.Mentions) != 0 {
+		t.Fatalf("unexpected payload content captured in handle: %+v", handle.payload)
+	}
+	if handle.payload.HasStickerItems || handle.payload.HasAttachments || handle.payload.HasEmbeds {
+		t.Fatalf("unexpected payload flags captured in handle: %+v", handle.payload)
+	}
+	if handle.guildID != "guild-1" || handle.channelID != "channel-1" || handle.messageID != "message-1" {
+		t.Fatalf("unexpected core ids in handle: %+v", handle)
+	}
+	if handle.authorID != "user-1" || !handle.hasAuthor || !handle.authorIsBot || handle.webhookID != "webhook-1" {
+		t.Fatalf("unexpected author/webhook fields in handle: %+v", handle)
+	}
+	if handle.messageType != ttsIngressMessageTypeDefault {
+		t.Fatalf("unexpected message type: %v", handle.messageType)
+	}
+}
+
+func TestNewTTSIngressPayloadFromMessageCapturesCore(t *testing.T) {
+	payload := newTTSIngressPayloadFromMessage(&legacyMessage{
+		Content:      "안녕 <#3003> <@2002>",
+		StickerItems: []*legacyStickerItem{{ID: "sticker-1"}},
+		Attachments:  []*legacyMessageAttachment{{ID: "attachment-1"}},
+		Embeds:       []*legacyMessageEmbed{{Title: "embed-1"}},
+		MentionChannels: []*legacyChannel{
+			{ID: "3003", Name: "공지방"},
+		},
+		Mentions: []*legacyUser{
+			{ID: "2002", Username: "둘리유저"},
+		},
+	})
+
+	if payload.Content != "안녕 <#3003> <@2002>" {
+		t.Fatalf("unexpected payload content: %+v", payload)
+	}
+	if !payload.HasStickerItems || !payload.HasAttachments || !payload.HasEmbeds {
+		t.Fatalf("expected payload flags to be captured: %+v", payload)
+	}
+	if len(payload.MentionChannels) != 1 || payload.MentionChannels[0].ID != "3003" || payload.MentionChannels[0].Name != "공지방" {
+		t.Fatalf("unexpected payload mention channels: %+v", payload.MentionChannels)
+	}
+	if len(payload.Mentions) != 1 || payload.Mentions[0].ID != "2002" || payload.Mentions[0].Username != "둘리유저" {
+		t.Fatalf("unexpected payload mentions: %+v", payload.Mentions)
+	}
+}
 
 func TestOnMessageCreateAdmitsTTSWhenPoolBotSelected(t *testing.T) {
 	b, session := newTTSIngressTestBot(t)
@@ -23,7 +81,7 @@ func TestOnMessageCreateAdmitsTTSWhenPoolBotSelected(t *testing.T) {
 	mentionedUserID := "2002"
 	mentionedChannelID := "3003"
 
-	setTTSIngressGuildRoles(t, session, "guild-1", []*discordgo.Role{{ID: roleID, Name: "운영진"}})
+	setTTSIngressGuildRoles(t, session, "guild-1", []*legacyRole{{ID: roleID, Name: "운영진"}})
 	b.getChannelConfigFn = func(string, string) (*models.Channel, error) { return nil, nil }
 	b.getTTSChannelConfigFn = func(guildID string) (*models.TTSChannel, error) {
 		return &models.TTSChannel{GuildID: guildID, ChannelID: &ttsChannelID, ExternalBotUserID: &selectedBotUserID, ConfigGeneration: configGeneration, Enabled: true}, nil
@@ -31,14 +89,14 @@ func TestOnMessageCreateAdmitsTTSWhenPoolBotSelected(t *testing.T) {
 	b.getTTSUserVoiceFn = func(guildID, userID string) (*models.TTSUserVoice, error) {
 		return &models.TTSUserVoice{GuildID: guildID, UserID: userID, VoiceKey: voiceKey}, nil
 	}
-	b.getCachedChannelFn = func(channelID string) (*discordgo.Channel, error) {
+	b.getCachedChannelFn = func(channelID string) (*legacyChannel, error) {
 		switch channelID {
 		case "tts-text":
-			return &discordgo.Channel{ID: channelID, GuildID: "guild-1", Type: discordgo.ChannelTypeGuildText}, nil
+			return &legacyChannel{ID: channelID, GuildID: "guild-1", Type: legacyChannelTypeGuildText}, nil
 		case "voice-1":
-			return &discordgo.Channel{ID: channelID, GuildID: "guild-1", Type: discordgo.ChannelTypeGuildVoice}, nil
+			return &legacyChannel{ID: channelID, GuildID: "guild-1", Type: legacyChannelTypeGuildVoice}, nil
 		case "3003":
-			return &discordgo.Channel{ID: channelID, GuildID: "guild-1", Type: discordgo.ChannelTypeGuildText, Name: "공지방"}, nil
+			return &legacyChannel{ID: channelID, GuildID: "guild-1", Type: legacyChannelTypeGuildText, Name: "공지방"}, nil
 		default:
 			return nil, nil
 		}
@@ -49,15 +107,15 @@ func TestOnMessageCreateAdmitsTTSWhenPoolBotSelected(t *testing.T) {
 		return nil
 	}
 
-	b.onMessageCreate(session, &discordgo.MessageCreate{Message: &discordgo.Message{
+	b.onMessageCreate(session, &legacyMessageCreate{Message: &legacyMessage{
 		ID:              snowflakeID(time.Date(2026, time.April, 10, 10, 0, 0, 0, time.UTC)),
 		GuildID:         "guild-1",
 		ChannelID:       "tts-text",
 		Content:         "안녕 https://pool.bot `print(1)` <#3003> <@&1001> <@2002> 😀 <:wave:123>",
-		Author:          &discordgo.User{ID: "user-1", Username: "author"},
-		Mentions:        []*discordgo.User{{ID: mentionedUserID, Username: "둘리유저"}},
+		Author:          &legacyUser{ID: "user-1", Username: "author"},
+		Mentions:        []*legacyUser{{ID: mentionedUserID, Username: "둘리유저"}},
 		MentionRoles:    []string{roleID},
-		MentionChannels: []*discordgo.Channel{{ID: mentionedChannelID, Name: "공지방"}},
+		MentionChannels: []*legacyChannel{{ID: mentionedChannelID, Name: "공지방"}},
 	}})
 
 	if len(jobs) != 1 {
@@ -81,6 +139,27 @@ func TestOnMessageCreateAdmitsTTSWhenPoolBotSelected(t *testing.T) {
 	}
 }
 
+func TestBuildTTSIngressJobHandleRejectsDMWithoutLegacyWrapper(t *testing.T) {
+	b := newTestBot()
+	job, reason, _, err := b.buildTTSIngressJobHandle(ttsIngressMessageHandle{
+		payload:     ttsIngressPayload{Content: "안녕"},
+		messageID:   "message-1",
+		channelID:   "dm-1",
+		authorID:    "user-1",
+		hasAuthor:   true,
+		messageType: ttsIngressMessageTypeDefault,
+	})
+	if err != nil {
+		t.Fatalf("buildTTSIngressJobHandle returned error: %v", err)
+	}
+	if job != nil {
+		t.Fatalf("expected no job for DM handle, got %+v", job)
+	}
+	if reason != ttsIngressDropReasonDM {
+		t.Fatalf("expected DM drop reason, got %q", reason)
+	}
+}
+
 func TestBuildTTSIngressJobAllowsConfiguredE2EBotAuthor(t *testing.T) {
 	b, session := newTTSIngressTestBot(t)
 	b.config.TTSE2EAllowedBotAuthorID = "listener-bot"
@@ -93,31 +172,31 @@ func TestBuildTTSIngressJobAllowsConfiguredE2EBotAuthor(t *testing.T) {
 	b.getTTSUserVoiceFn = func(guildID, userID string) (*models.TTSUserVoice, error) {
 		return &models.TTSUserVoice{GuildID: guildID, UserID: userID, VoiceKey: tts.VoiceKeyGTTSKo}, nil
 	}
-	b.getCachedChannelFn = func(channelID string) (*discordgo.Channel, error) {
+	b.getCachedChannelFn = func(channelID string) (*legacyChannel, error) {
 		switch channelID {
 		case "tts-text":
-			return &discordgo.Channel{ID: channelID, GuildID: "guild-1", Type: discordgo.ChannelTypeGuildText}, nil
+			return &legacyChannel{ID: channelID, GuildID: "guild-1", Type: legacyChannelTypeGuildText}, nil
 		case "voice-1":
-			return &discordgo.Channel{ID: channelID, GuildID: "guild-1", Type: discordgo.ChannelTypeGuildVoice}, nil
+			return &legacyChannel{ID: channelID, GuildID: "guild-1", Type: legacyChannelTypeGuildVoice}, nil
 		default:
 			return nil, nil
 		}
 	}
-	if err := session.State.MemberAdd(&discordgo.Member{GuildID: "guild-1", User: &discordgo.User{ID: "listener-bot", Username: "listener", Bot: true}}); err != nil {
+	if err := session.State.MemberAdd(&legacyMember{GuildID: "guild-1", User: &legacyUser{ID: "listener-bot", Username: "listener", Bot: true}}); err != nil {
 		t.Fatalf("failed to add listener bot member: %v", err)
 	}
 	guild, err := session.State.Guild("guild-1")
 	if err != nil {
 		t.Fatalf("failed to load guild state: %v", err)
 	}
-	guild.VoiceStates = append(guild.VoiceStates, &discordgo.VoiceState{GuildID: "guild-1", UserID: "listener-bot", ChannelID: "voice-1"})
+	guild.VoiceStates = append(guild.VoiceStates, &legacyVoiceState{GuildID: "guild-1", UserID: "listener-bot", ChannelID: "voice-1"})
 
-	job, reason, _, err := b.buildTTSIngressJob(session, &discordgo.MessageCreate{Message: &discordgo.Message{
+	job, reason, _, err := b.buildTTSIngressJob(&legacyMessageCreate{Message: &legacyMessage{
 		ID:        snowflakeID(time.Date(2026, time.April, 10, 10, 0, 0, 0, time.UTC)),
 		GuildID:   "guild-1",
 		ChannelID: "tts-text",
 		Content:   "안녕하세요",
-		Author:    &discordgo.User{ID: "listener-bot", Username: "listener", Bot: true},
+		Author:    &legacyUser{ID: "listener-bot", Username: "listener", Bot: true},
 	}})
 	if err != nil {
 		t.Fatalf("buildTTSIngressJob returned error: %v", err)
@@ -149,12 +228,12 @@ func TestOnMessageCreateAdmitsTTSJobAfterCleanup(t *testing.T) {
 	b.getTTSChannelConfigFn = func(guildID string) (*models.TTSChannel, error) {
 		return &models.TTSChannel{GuildID: guildID, ChannelID: &ttsChannelID, ExternalBotUserID: &selectedBotUserID, Enabled: true}, nil
 	}
-	b.getCachedChannelFn = func(channelID string) (*discordgo.Channel, error) {
+	b.getCachedChannelFn = func(channelID string) (*legacyChannel, error) {
 		switch channelID {
 		case "tts-text":
-			return &discordgo.Channel{ID: channelID, GuildID: "guild-1", Type: discordgo.ChannelTypeGuildText}, nil
+			return &legacyChannel{ID: channelID, GuildID: "guild-1", Type: legacyChannelTypeGuildText}, nil
 		case "voice-1":
-			return &discordgo.Channel{ID: channelID, GuildID: "guild-1", Type: discordgo.ChannelTypeGuildVoice}, nil
+			return &legacyChannel{ID: channelID, GuildID: "guild-1", Type: legacyChannelTypeGuildVoice}, nil
 		default:
 			return nil, nil
 		}
@@ -167,12 +246,12 @@ func TestOnMessageCreateAdmitsTTSJobAfterCleanup(t *testing.T) {
 		return nil
 	}
 
-	b.onMessageCreate(session, &discordgo.MessageCreate{Message: &discordgo.Message{
+	b.onMessageCreate(session, &legacyMessageCreate{Message: &legacyMessage{
 		ID:        snowflakeID(time.Date(2026, time.April, 10, 10, 5, 0, 0, time.UTC)),
 		GuildID:   "guild-1",
 		ChannelID: "tts-text",
 		Content:   "안녕하세요",
-		Author:    &discordgo.User{ID: "user-1", Username: "author"},
+		Author:    &legacyUser{ID: "user-1", Username: "author"},
 	}})
 
 	if !slices.Equal(order, []string{"cleanup", "tts"}) {
@@ -201,12 +280,12 @@ func TestOnMessageCreateSkipsTTSAdmissionWhileCleanupRecoveryIsPending(t *testin
 		ttsConfigLookups++
 		return &models.TTSChannel{GuildID: guildID, ChannelID: &ttsChannelID, ExternalBotUserID: &selectedBotUserID, Enabled: true}, nil
 	}
-	b.getCachedChannelFn = func(channelID string) (*discordgo.Channel, error) {
+	b.getCachedChannelFn = func(channelID string) (*legacyChannel, error) {
 		switch channelID {
 		case "tts-text":
-			return &discordgo.Channel{ID: channelID, GuildID: "guild-1", Type: discordgo.ChannelTypeGuildText}, nil
+			return &legacyChannel{ID: channelID, GuildID: "guild-1", Type: legacyChannelTypeGuildText}, nil
 		case "voice-1":
-			return &discordgo.Channel{ID: channelID, GuildID: "guild-1", Type: discordgo.ChannelTypeGuildVoice}, nil
+			return &legacyChannel{ID: channelID, GuildID: "guild-1", Type: legacyChannelTypeGuildVoice}, nil
 		default:
 			return nil, nil
 		}
@@ -216,12 +295,12 @@ func TestOnMessageCreateSkipsTTSAdmissionWhileCleanupRecoveryIsPending(t *testin
 		return nil
 	}
 
-	b.onMessageCreate(session, &discordgo.MessageCreate{Message: &discordgo.Message{
+	b.onMessageCreate(session, &legacyMessageCreate{Message: &legacyMessage{
 		ID:        snowflakeID(time.Date(2026, time.April, 10, 10, 6, 0, 0, time.UTC)),
 		GuildID:   "guild-1",
 		ChannelID: "tts-text",
 		Content:   "안녕하세요",
-		Author:    &discordgo.User{ID: "user-1", Username: "author"},
+		Author:    &legacyUser{ID: "user-1", Username: "author"},
 	}})
 
 	select {
@@ -236,19 +315,19 @@ func TestOnMessageCreateSkipsTTSAdmissionWhileCleanupRecoveryIsPending(t *testin
 
 func TestTTSNormalizeMessageContent(t *testing.T) {
 	b, session := newTTSIngressTestBot(t)
-	setTTSIngressGuildRoles(t, session, "guild-1", []*discordgo.Role{{ID: "1001", Name: "운영진"}})
-	b.getCachedChannelFn = func(channelID string) (*discordgo.Channel, error) {
+	setTTSIngressGuildRoles(t, session, "guild-1", []*legacyRole{{ID: "1001", Name: "운영진"}})
+	b.getCachedChannelFn = func(channelID string) (*legacyChannel, error) {
 		if channelID == "3003" {
-			return &discordgo.Channel{ID: channelID, GuildID: "guild-1", Type: discordgo.ChannelTypeGuildText, Name: "공지방"}, nil
+			return &legacyChannel{ID: channelID, GuildID: "guild-1", Type: legacyChannelTypeGuildText, Name: "공지방"}, nil
 		}
 		return nil, nil
 	}
 
-	normalized := b.normalizeTTSMessageContent("guild-1", &discordgo.Message{
+	normalized := b.normalizeTTSMessageContent("guild-1", &legacyMessage{
 		Content:         "  테스트 https://pool.bot ```code``` <#3003> <@&1001> <@2002> 😀 <:wave:123>  ",
-		Mentions:        []*discordgo.User{{ID: "2002", Username: "둘리유저"}},
+		Mentions:        []*legacyUser{{ID: "2002", Username: "둘리유저"}},
 		MentionRoles:    []string{"1001"},
-		MentionChannels: []*discordgo.Channel{{ID: "3003", Name: "공지방"}},
+		MentionChannels: []*legacyChannel{{ID: "3003", Name: "공지방"}},
 	})
 
 	if normalized != "테스트 링크 코드 공지방 채널 운영진 역할 둘리님" {
@@ -260,9 +339,9 @@ func TestTTSNormalizationLegacyTokenAliases(t *testing.T) {
 	b := newTestBot()
 	b.config = &config.Config{TTSDefaultVoiceKey: tts.LegacyVoiceKeyKRDefault}
 
-	normalized := b.normalizeTTSMessageContent("guild-1", &discordgo.Message{
+	normalized := b.normalizeTTSMessageContent("guild-1", &legacyMessage{
 		Content:      "<#3003> <@&1001> <@2002>",
-		Mentions:     []*discordgo.User{{ID: "2002"}},
+		Mentions:     []*legacyUser{{ID: "2002"}},
 		MentionRoles: []string{"1001"},
 	})
 
@@ -275,7 +354,7 @@ func TestTTSNormalizeMessageContentMapsHangulJamoSequences(t *testing.T) {
 	b := newTestBot()
 	b.config = &config.Config{TTSDefaultVoiceKey: tts.LegacyVoiceKeyKRDefault}
 
-	normalized := b.normalizeTTSMessageContent("guild-1", &discordgo.Message{Content: "ㅋㅋㅋㅋㅋㅋ ㅠㅠ ㅎㅎㅎ"})
+	normalized := b.normalizeTTSMessageContent("guild-1", &legacyMessage{Content: "ㅋㅋㅋㅋㅋㅋ ㅠㅠ ㅎㅎㅎ"})
 
 	if normalized != "키키키키키키 유유 히히히" {
 		t.Fatalf("unexpected normalized laughter content: %q", normalized)
@@ -286,7 +365,7 @@ func TestTTSNormalizeMessageContentExpandsMixedHangulJamoSequence(t *testing.T) 
 	b := newTestBot()
 	b.config = &config.Config{TTSDefaultVoiceKey: tts.LegacyVoiceKeyKRDefault}
 
-	normalized := b.normalizeTTSMessageContent("guild-1", &discordgo.Message{Content: "ㅋㅎㅜ"})
+	normalized := b.normalizeTTSMessageContent("guild-1", &legacyMessage{Content: "ㅋㅎㅜ"})
 
 	if normalized != "키히우" {
 		t.Fatalf("unexpected mixed jamo normalization: %q", normalized)
@@ -297,7 +376,7 @@ func TestTTSNormalizeMessageContentNormalizesSingleHangulJamo(t *testing.T) {
 	b := newTestBot()
 	b.config = &config.Config{TTSDefaultVoiceKey: tts.LegacyVoiceKeyKRDefault}
 
-	normalized := b.normalizeTTSMessageContent("guild-1", &discordgo.Message{Content: "ㅋ"})
+	normalized := b.normalizeTTSMessageContent("guild-1", &legacyMessage{Content: "ㅋ"})
 
 	if normalized != "키" {
 		t.Fatalf("unexpected single jamo normalization: %q", normalized)
@@ -319,7 +398,7 @@ func TestTTSNormalizeMessageContentMapsSemicolonToSpokenAlias(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			normalized := b.normalizeTTSMessageContent("guild-1", &discordgo.Message{Content: tt.content})
+			normalized := b.normalizeTTSMessageContent("guild-1", &legacyMessage{Content: tt.content})
 			if normalized != tt.want {
 				t.Fatalf("expected %q to normalize as %q, got %q", tt.content, tt.want, normalized)
 			}
@@ -331,7 +410,7 @@ func TestTTSNormalizeMessageContentPreservesOldDenylistPunctuationInSpeakableTex
 	b := newTestBot()
 	b.config = &config.Config{TTSDefaultVoiceKey: tts.LegacyVoiceKeyKRDefault}
 
-	normalized := b.normalizeTTSMessageContent("guild-1", &discordgo.Message{Content: "기호 = @ { $ & + < > ` | } 유지"})
+	normalized := b.normalizeTTSMessageContent("guild-1", &legacyMessage{Content: "기호 = @ { $ & + < > ` | } 유지"})
 
 	if normalized != "기호 = @ { $ & + < > ` | } 유지" {
 		t.Fatalf("expected old denylist punctuation to be preserved, got %q", normalized)
@@ -342,7 +421,7 @@ func TestTTSNormalizeMessageContentKeepsSupportedPunctuation(t *testing.T) {
 	b := newTestBot()
 	b.config = &config.Config{TTSDefaultVoiceKey: tts.LegacyVoiceKeyKRDefault}
 
-	normalized := b.normalizeTTSMessageContent("guild-1", &discordgo.Message{Content: "안녕! 괜찮아? (정상)"})
+	normalized := b.normalizeTTSMessageContent("guild-1", &legacyMessage{Content: "안녕! 괜찮아? (정상)"})
 
 	if normalized != "안녕! 괜찮아? (정상)" {
 		t.Fatalf("unexpected supported punctuation normalization: %q", normalized)
@@ -367,7 +446,7 @@ func TestTTSNormalizeMessageContentDropsPunctuationOnlyMessage(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			normalized := b.normalizeTTSMessageContent("guild-1", &discordgo.Message{Content: tt.content})
+			normalized := b.normalizeTTSMessageContent("guild-1", &legacyMessage{Content: tt.content})
 			if normalized != "" {
 				t.Fatalf("expected punctuation-only message %q to normalize empty, got %q", tt.content, normalized)
 			}
@@ -376,7 +455,7 @@ func TestTTSNormalizeMessageContentDropsPunctuationOnlyMessage(t *testing.T) {
 }
 
 func TestBuildTTSIngressJobRejectsPunctuationOnlyTextBeforeEnqueue(t *testing.T) {
-	b, session := newTTSIngressTestBot(t)
+	b, _ := newTTSIngressTestBot(t)
 	ttsChannelID := "tts-text"
 	selectedBotUserID := "poolbot"
 	b.getTTSChannelConfigFn = func(guildID string) (*models.TTSChannel, error) {
@@ -386,22 +465,22 @@ func TestBuildTTSIngressJobRejectsPunctuationOnlyTextBeforeEnqueue(t *testing.T)
 		t.Fatalf("punctuation-only text should drop before voice lookup, got guild=%s user=%s", guildID, userID)
 		return nil, nil
 	}
-	b.getCachedChannelFn = func(channelID string) (*discordgo.Channel, error) {
+	b.getCachedChannelFn = func(channelID string) (*legacyChannel, error) {
 		switch channelID {
 		case "tts-text":
-			return &discordgo.Channel{ID: channelID, GuildID: "guild-1", Type: discordgo.ChannelTypeGuildText}, nil
+			return &legacyChannel{ID: channelID, GuildID: "guild-1", Type: legacyChannelTypeGuildText}, nil
 		case "voice-1":
-			return &discordgo.Channel{ID: channelID, GuildID: "guild-1", Type: discordgo.ChannelTypeGuildVoice}, nil
+			return &legacyChannel{ID: channelID, GuildID: "guild-1", Type: legacyChannelTypeGuildVoice}, nil
 		default:
 			return nil, nil
 		}
 	}
 
-	job, reason, _, err := b.buildTTSIngressJob(session, &discordgo.MessageCreate{Message: &discordgo.Message{
+	job, reason, _, err := b.buildTTSIngressJob(&legacyMessageCreate{Message: &legacyMessage{
 		GuildID:   "guild-1",
 		ChannelID: "tts-text",
 		Content:   "$$$",
-		Author:    &discordgo.User{ID: "user-1", Username: "author"},
+		Author:    &legacyUser{ID: "user-1", Username: "author"},
 	}})
 	if err != nil {
 		t.Fatalf("buildTTSIngressJob returned error: %v", err)
@@ -415,7 +494,7 @@ func TestTTSNormalizeMessageContentDropsWhitespaceOnlyMessage(t *testing.T) {
 	b := newTestBot()
 	b.config = &config.Config{TTSDefaultVoiceKey: tts.LegacyVoiceKeyKRDefault}
 
-	normalized := b.normalizeTTSMessageContent("guild-1", &discordgo.Message{Content: "  \t \n  "})
+	normalized := b.normalizeTTSMessageContent("guild-1", &legacyMessage{Content: "  \t \n  "})
 
 	if normalized != "" {
 		t.Fatalf("expected whitespace-only message to normalize empty, got %q", normalized)
@@ -498,14 +577,14 @@ func TestOnMessageCreateIgnoresDMForTTS(t *testing.T) {
 		called = true
 		return nil
 	}
-	b.getChannelFn = func(channelID string) (*discordgo.Channel, error) {
-		return &discordgo.Channel{ID: channelID, Type: discordgo.ChannelTypeDM}, nil
+	b.getChannelFn = func(channelID string) (*legacyChannel, error) {
+		return &legacyChannel{ID: channelID, Type: legacyChannelTypeDM}, nil
 	}
 
-	b.onMessageCreate(session, &discordgo.MessageCreate{Message: &discordgo.Message{
+	b.onMessageCreate(session, &legacyMessageCreate{Message: &legacyMessage{
 		ChannelID: "dm-1",
 		Content:   "안녕",
-		Author:    &discordgo.User{ID: "user-1", Username: "author"},
+		Author:    &legacyUser{ID: "user-1", Username: "author"},
 	}})
 
 	if called {
@@ -523,12 +602,12 @@ func TestOnMessageCreateIgnoresThreadForTTS(t *testing.T) {
 	b.getTTSChannelConfigFn = func(guildID string) (*models.TTSChannel, error) {
 		return &models.TTSChannel{GuildID: guildID, ChannelID: &ttsChannelID, ExternalBotUserID: &selectedBotUserID, Enabled: true}, nil
 	}
-	b.getCachedChannelFn = func(channelID string) (*discordgo.Channel, error) {
+	b.getCachedChannelFn = func(channelID string) (*legacyChannel, error) {
 		switch channelID {
 		case "thread-1":
-			return &discordgo.Channel{ID: channelID, GuildID: "guild-1", Type: discordgo.ChannelTypeGuildPublicThread}, nil
+			return &legacyChannel{ID: channelID, GuildID: "guild-1", Type: legacyChannelTypeGuildPublicThread}, nil
 		case "voice-1":
-			return &discordgo.Channel{ID: channelID, GuildID: "guild-1", Type: discordgo.ChannelTypeGuildVoice}, nil
+			return &legacyChannel{ID: channelID, GuildID: "guild-1", Type: legacyChannelTypeGuildVoice}, nil
 		default:
 			return nil, nil
 		}
@@ -538,11 +617,11 @@ func TestOnMessageCreateIgnoresThreadForTTS(t *testing.T) {
 		return nil
 	}
 
-	b.onMessageCreate(session, &discordgo.MessageCreate{Message: &discordgo.Message{
+	b.onMessageCreate(session, &legacyMessageCreate{Message: &legacyMessage{
 		GuildID:   "guild-1",
 		ChannelID: "thread-1",
 		Content:   "안녕",
-		Author:    &discordgo.User{ID: "user-1", Username: "author"},
+		Author:    &legacyUser{ID: "user-1", Username: "author"},
 	}})
 
 	if called {
@@ -551,29 +630,29 @@ func TestOnMessageCreateIgnoresThreadForTTS(t *testing.T) {
 }
 
 func TestOnMessageCreateIgnoresStageChannelAuthor(t *testing.T) {
-	b, session := newTTSIngressTestBot(t)
+	b, _ := newTTSIngressTestBot(t)
 	ttsChannelID := "tts-text"
 	selectedBotUserID := "poolbot"
 	b.getChannelConfigFn = func(string, string) (*models.Channel, error) { return nil, nil }
 	b.getTTSChannelConfigFn = func(guildID string) (*models.TTSChannel, error) {
 		return &models.TTSChannel{GuildID: guildID, ChannelID: &ttsChannelID, ExternalBotUserID: &selectedBotUserID, Enabled: true}, nil
 	}
-	b.getCachedChannelFn = func(channelID string) (*discordgo.Channel, error) {
+	b.getCachedChannelFn = func(channelID string) (*legacyChannel, error) {
 		switch channelID {
 		case "tts-text":
-			return &discordgo.Channel{ID: channelID, GuildID: "guild-1", Type: discordgo.ChannelTypeGuildText}, nil
+			return &legacyChannel{ID: channelID, GuildID: "guild-1", Type: legacyChannelTypeGuildText}, nil
 		case "voice-1":
-			return &discordgo.Channel{ID: channelID, GuildID: "guild-1", Type: discordgo.ChannelTypeGuildStageVoice}, nil
+			return &legacyChannel{ID: channelID, GuildID: "guild-1", Type: legacyChannelTypeGuildStageVoice}, nil
 		default:
 			return nil, nil
 		}
 	}
 
-	job, reason, _, err := b.buildTTSIngressJob(session, &discordgo.MessageCreate{Message: &discordgo.Message{
+	job, reason, _, err := b.buildTTSIngressJob(&legacyMessageCreate{Message: &legacyMessage{
 		GuildID:   "guild-1",
 		ChannelID: "tts-text",
 		Content:   "안녕",
-		Author:    &discordgo.User{ID: "user-1", Username: "author"},
+		Author:    &legacyUser{ID: "user-1", Username: "author"},
 	}})
 	if err != nil {
 		t.Fatalf("buildTTSIngressJob returned error: %v", err)
@@ -584,30 +663,30 @@ func TestOnMessageCreateIgnoresStageChannelAuthor(t *testing.T) {
 }
 
 func TestOnMessageCreateIgnoresAttachmentOnlyTTSMessage(t *testing.T) {
-	b, session := newTTSIngressTestBot(t)
+	b, _ := newTTSIngressTestBot(t)
 	ttsChannelID := "tts-text"
 	selectedBotUserID := "poolbot"
 	b.getChannelConfigFn = func(string, string) (*models.Channel, error) { return nil, nil }
 	b.getTTSChannelConfigFn = func(guildID string) (*models.TTSChannel, error) {
 		return &models.TTSChannel{GuildID: guildID, ChannelID: &ttsChannelID, ExternalBotUserID: &selectedBotUserID, Enabled: true}, nil
 	}
-	b.getCachedChannelFn = func(channelID string) (*discordgo.Channel, error) {
+	b.getCachedChannelFn = func(channelID string) (*legacyChannel, error) {
 		switch channelID {
 		case "tts-text":
-			return &discordgo.Channel{ID: channelID, GuildID: "guild-1", Type: discordgo.ChannelTypeGuildText}, nil
+			return &legacyChannel{ID: channelID, GuildID: "guild-1", Type: legacyChannelTypeGuildText}, nil
 		case "voice-1":
-			return &discordgo.Channel{ID: channelID, GuildID: "guild-1", Type: discordgo.ChannelTypeGuildVoice}, nil
+			return &legacyChannel{ID: channelID, GuildID: "guild-1", Type: legacyChannelTypeGuildVoice}, nil
 		default:
 			return nil, nil
 		}
 	}
 
-	job, reason, _, err := b.buildTTSIngressJob(session, &discordgo.MessageCreate{Message: &discordgo.Message{
+	job, reason, _, err := b.buildTTSIngressJob(&legacyMessageCreate{Message: &legacyMessage{
 		GuildID:     "guild-1",
 		ChannelID:   "tts-text",
 		Content:     " ",
-		Author:      &discordgo.User{ID: "user-1", Username: "author"},
-		Attachments: []*discordgo.MessageAttachment{{ID: "attachment-1"}},
+		Author:      &legacyUser{ID: "user-1", Username: "author"},
+		Attachments: []*legacyMessageAttachment{{ID: "attachment-1"}},
 	}})
 	if err != nil {
 		t.Fatalf("buildTTSIngressJob returned error: %v", err)
@@ -618,7 +697,7 @@ func TestOnMessageCreateIgnoresAttachmentOnlyTTSMessage(t *testing.T) {
 }
 
 func TestOnMessageCreateRejectsCrossChannelTTSConflict(t *testing.T) {
-	b, session := newTTSIngressTestBot(t)
+	b, _ := newTTSIngressTestBot(t)
 	ttsChannelID := "tts-text"
 	selectedBotUserID := "poolbot"
 	b.getChannelConfigFn = func(string, string) (*models.Channel, error) { return nil, nil }
@@ -626,22 +705,22 @@ func TestOnMessageCreateRejectsCrossChannelTTSConflict(t *testing.T) {
 		return &models.TTSChannel{GuildID: guildID, ChannelID: &ttsChannelID, ExternalBotUserID: &selectedBotUserID, Enabled: true}, nil
 	}
 	b.currentTTSTargetVoiceChannelIDFn = func(guildID string) string { return "voice-2" }
-	b.getCachedChannelFn = func(channelID string) (*discordgo.Channel, error) {
+	b.getCachedChannelFn = func(channelID string) (*legacyChannel, error) {
 		switch channelID {
 		case "tts-text":
-			return &discordgo.Channel{ID: channelID, GuildID: "guild-1", Type: discordgo.ChannelTypeGuildText}, nil
+			return &legacyChannel{ID: channelID, GuildID: "guild-1", Type: legacyChannelTypeGuildText}, nil
 		case "voice-1":
-			return &discordgo.Channel{ID: channelID, GuildID: "guild-1", Type: discordgo.ChannelTypeGuildVoice}, nil
+			return &legacyChannel{ID: channelID, GuildID: "guild-1", Type: legacyChannelTypeGuildVoice}, nil
 		default:
 			return nil, nil
 		}
 	}
 
-	job, reason, _, err := b.buildTTSIngressJob(session, &discordgo.MessageCreate{Message: &discordgo.Message{
+	job, reason, _, err := b.buildTTSIngressJob(&legacyMessageCreate{Message: &legacyMessage{
 		GuildID:   "guild-1",
 		ChannelID: "tts-text",
 		Content:   "안녕",
-		Author:    &discordgo.User{ID: "user-1", Username: "author"},
+		Author:    &legacyUser{ID: "user-1", Username: "author"},
 	}})
 	if err != nil {
 		t.Fatalf("buildTTSIngressJob returned error: %v", err)
@@ -655,29 +734,29 @@ func TestOnMessageCreateDropsWhenVoiceStateUnavailable(t *testing.T) {
 	b := newTestBot()
 	b.config = &config.Config{TTSDefaultVoiceKey: tts.LegacyVoiceKeyKRDefault}
 	session := newTTSReconcileSession(t, "guild-1",
-		[]*discordgo.Member{{GuildID: "guild-1", User: &discordgo.User{ID: "user-1", Username: "author"}}},
-		[]*discordgo.VoiceState{{GuildID: "guild-1", UserID: "user-1", ChannelID: ""}},
+		[]*legacyMember{{GuildID: "guild-1", User: &legacyUser{ID: "user-1", Username: "author"}}},
+		[]*legacyVoiceState{{GuildID: "guild-1", UserID: "user-1", ChannelID: ""}},
 	)
-	session.State.User = &discordgo.User{ID: "poolbot", Username: "PoolBot"}
-	b.session = session
+	session.State.User = &legacyUser{ID: "poolbot", Username: "PoolBot"}
+	bindTestDiscordSession(b, session)
 	ttsChannelID := "tts-text"
 	selectedBotUserID := "poolbot"
 	b.getChannelConfigFn = func(string, string) (*models.Channel, error) { return nil, nil }
 	b.getTTSChannelConfigFn = func(guildID string) (*models.TTSChannel, error) {
 		return &models.TTSChannel{GuildID: guildID, ChannelID: &ttsChannelID, ExternalBotUserID: &selectedBotUserID, Enabled: true}, nil
 	}
-	b.getCachedChannelFn = func(channelID string) (*discordgo.Channel, error) {
+	b.getCachedChannelFn = func(channelID string) (*legacyChannel, error) {
 		if channelID == "tts-text" {
-			return &discordgo.Channel{ID: channelID, GuildID: "guild-1", Type: discordgo.ChannelTypeGuildText}, nil
+			return &legacyChannel{ID: channelID, GuildID: "guild-1", Type: legacyChannelTypeGuildText}, nil
 		}
 		return nil, nil
 	}
 
-	job, reason, _, err := b.buildTTSIngressJob(session, &discordgo.MessageCreate{Message: &discordgo.Message{
+	job, reason, _, err := b.buildTTSIngressJob(&legacyMessageCreate{Message: &legacyMessage{
 		GuildID:   "guild-1",
 		ChannelID: "tts-text",
 		Content:   "안녕",
-		Author:    &discordgo.User{ID: "user-1", Username: "author"},
+		Author:    &legacyUser{ID: "user-1", Username: "author"},
 	}})
 	if err != nil {
 		t.Fatalf("buildTTSIngressJob returned error: %v", err)
@@ -688,28 +767,28 @@ func TestOnMessageCreateDropsWhenVoiceStateUnavailable(t *testing.T) {
 }
 
 func TestOnMessageCreateDropsTTSWhenSelectedBotUnconfigured(t *testing.T) {
-	b, session := newTTSIngressTestBot(t)
+	b, _ := newTTSIngressTestBot(t)
 	ttsChannelID := "tts-text"
 	b.getChannelConfigFn = func(string, string) (*models.Channel, error) { return nil, nil }
 	b.getTTSChannelConfigFn = func(guildID string) (*models.TTSChannel, error) {
 		return &models.TTSChannel{GuildID: guildID, ChannelID: &ttsChannelID, Enabled: true}, nil
 	}
-	b.getCachedChannelFn = func(channelID string) (*discordgo.Channel, error) {
+	b.getCachedChannelFn = func(channelID string) (*legacyChannel, error) {
 		switch channelID {
 		case "tts-text":
-			return &discordgo.Channel{ID: channelID, GuildID: "guild-1", Type: discordgo.ChannelTypeGuildText}, nil
+			return &legacyChannel{ID: channelID, GuildID: "guild-1", Type: legacyChannelTypeGuildText}, nil
 		case "voice-1":
-			return &discordgo.Channel{ID: channelID, GuildID: "guild-1", Type: discordgo.ChannelTypeGuildVoice}, nil
+			return &legacyChannel{ID: channelID, GuildID: "guild-1", Type: legacyChannelTypeGuildVoice}, nil
 		default:
 			return nil, nil
 		}
 	}
 
-	job, reason, _, err := b.buildTTSIngressJob(session, &discordgo.MessageCreate{Message: &discordgo.Message{
+	job, reason, _, err := b.buildTTSIngressJob(&legacyMessageCreate{Message: &legacyMessage{
 		GuildID:   "guild-1",
 		ChannelID: "tts-text",
 		Content:   "안녕",
-		Author:    &discordgo.User{ID: "user-1", Username: "author"},
+		Author:    &legacyUser{ID: "user-1", Username: "author"},
 	}})
 	if err != nil {
 		t.Fatalf("buildTTSIngressJob returned error: %v", err)
@@ -720,7 +799,7 @@ func TestOnMessageCreateDropsTTSWhenSelectedBotUnconfigured(t *testing.T) {
 }
 
 func TestOnMessageCreateDropsTTSWhenExternalBotSelected(t *testing.T) {
-	b, session := newTTSIngressTestBot(t)
+	b, _ := newTTSIngressTestBot(t)
 	ttsChannelID := "tts-text"
 	selectedBotUserID := "external-bot"
 	voiceLookupCalled := false
@@ -732,22 +811,22 @@ func TestOnMessageCreateDropsTTSWhenExternalBotSelected(t *testing.T) {
 		voiceLookupCalled = true
 		return &models.TTSUserVoice{GuildID: guildID, UserID: userID, VoiceKey: tts.VoiceKeyEdgeMale}, nil
 	}
-	b.getCachedChannelFn = func(channelID string) (*discordgo.Channel, error) {
+	b.getCachedChannelFn = func(channelID string) (*legacyChannel, error) {
 		switch channelID {
 		case "tts-text":
-			return &discordgo.Channel{ID: channelID, GuildID: "guild-1", Type: discordgo.ChannelTypeGuildText}, nil
+			return &legacyChannel{ID: channelID, GuildID: "guild-1", Type: legacyChannelTypeGuildText}, nil
 		case "voice-1":
-			return &discordgo.Channel{ID: channelID, GuildID: "guild-1", Type: discordgo.ChannelTypeGuildVoice}, nil
+			return &legacyChannel{ID: channelID, GuildID: "guild-1", Type: legacyChannelTypeGuildVoice}, nil
 		default:
 			return nil, nil
 		}
 	}
 
-	job, reason, _, err := b.buildTTSIngressJob(session, &discordgo.MessageCreate{Message: &discordgo.Message{
+	job, reason, _, err := b.buildTTSIngressJob(&legacyMessageCreate{Message: &legacyMessage{
 		GuildID:   "guild-1",
 		ChannelID: "tts-text",
 		Content:   "안녕",
-		Author:    &discordgo.User{ID: "user-1", Username: "author"},
+		Author:    &legacyUser{ID: "user-1", Username: "author"},
 	}})
 	if err != nil {
 		t.Fatalf("buildTTSIngressJob returned error: %v", err)
@@ -761,19 +840,19 @@ func TestOnMessageCreateDropsTTSWhenExternalBotSelected(t *testing.T) {
 }
 
 func TestTTSIngressDropLogFieldsIncludeSelectedBotContext(t *testing.T) {
-	b, session := newTTSIngressTestBot(t)
+	b, _ := newTTSIngressTestBot(t)
 	ttsChannelID := "tts-text"
 	selectedBotUserID := "external-bot"
 	b.getTTSChannelConfigFn = func(guildID string) (*models.TTSChannel, error) {
 		return &models.TTSChannel{GuildID: guildID, ChannelID: &ttsChannelID, ExternalBotUserID: &selectedBotUserID, Enabled: true}, nil
 	}
 
-	fields := b.ttsIngressDropLogFields(session, &discordgo.MessageCreate{Message: &discordgo.Message{
+	fields := b.ttsIngressDropLogFieldsHandle(newTTSIngressMessageHandle(&legacyMessageCreate{Message: &legacyMessage{
 		ID:        "message-1",
 		GuildID:   "guild-1",
 		ChannelID: "tts-text",
-		Author:    &discordgo.User{ID: "user-1", Username: "author"},
-	}}, ttsIngressDropReasonSelectedBotExternal, nil)
+		Author:    &legacyUser{ID: "user-1", Username: "author"},
+	}}), ttsIngressDropReasonSelectedBotExternal, nil)
 
 	if fields["selected_bot_user_id"] != selectedBotUserID {
 		t.Fatalf("expected selected bot user ID in drop log fields, got %+v", fields)
@@ -787,7 +866,7 @@ func TestTTSIngressDropLogFieldsIncludeSelectedBotContext(t *testing.T) {
 }
 
 func TestHandleTTSIngressDoesNotRefetchConfigForStructuredDropContext(t *testing.T) {
-	b, session := newTTSIngressTestBot(t)
+	b, _ := newTTSIngressTestBot(t)
 	ttsChannelID := "tts-text"
 	selectedBotUserID := "external-bot"
 	configLookups := 0
@@ -797,12 +876,12 @@ func TestHandleTTSIngressDoesNotRefetchConfigForStructuredDropContext(t *testing
 		return &models.TTSChannel{GuildID: guildID, ChannelID: &ttsChannelID, ExternalBotUserID: &selectedBotUserID, Enabled: true}, nil
 	}
 
-	b.handleTTSIngress(session, &discordgo.MessageCreate{Message: &discordgo.Message{
+	b.handleTTSIngress(&legacyMessageCreate{Message: &legacyMessage{
 		ID:        "message-1",
 		GuildID:   "guild-1",
 		ChannelID: "tts-text",
 		Content:   "안녕",
-		Author:    &discordgo.User{ID: "user-1", Username: "author"},
+		Author:    &legacyUser{ID: "user-1", Username: "author"},
 	}})
 
 	if configLookups != 1 {
@@ -810,23 +889,76 @@ func TestHandleTTSIngressDoesNotRefetchConfigForStructuredDropContext(t *testing
 	}
 }
 
-func newTTSIngressTestBot(t *testing.T) (*Bot, *discordgo.Session) {
+func TestHandleTTSIngressHandleDoesNotRefetchConfigForStructuredDropContext(t *testing.T) {
+	b, _ := newTTSIngressTestBot(t)
+	ttsChannelID := "tts-text"
+	selectedBotUserID := "external-bot"
+	configLookups := 0
+
+	b.getTTSChannelConfigFn = func(guildID string) (*models.TTSChannel, error) {
+		configLookups++
+		return &models.TTSChannel{GuildID: guildID, ChannelID: &ttsChannelID, ExternalBotUserID: &selectedBotUserID, Enabled: true}, nil
+	}
+
+	b.handleTTSIngressHandle(ttsIngressMessageHandle{
+		message:     &legacyMessage{ID: "message-1", GuildID: "guild-1", ChannelID: "tts-text", Content: "안녕", Type: legacyMessageTypeDefault, Author: &legacyUser{ID: "user-1", Username: "author"}},
+		guildID:     "guild-1",
+		channelID:   "tts-text",
+		messageID:   "message-1",
+		authorID:    "user-1",
+		hasAuthor:   true,
+		messageType: ttsIngressMessageTypeDefault,
+	})
+
+	if configLookups != 1 {
+		t.Fatalf("expected single TTS config lookup for handle-aware structured drop context, got %d", configLookups)
+	}
+}
+
+func TestNormalizeTTSMessageContentPayloadMatchesMessageWrapper(t *testing.T) {
+	b, session := newTTSIngressTestBot(t)
+	roleID := "1001"
+	mentionedUserID := "2002"
+	mentionedChannelID := "3003"
+
+	setTTSIngressGuildRoles(t, session, "guild-1", []*legacyRole{{ID: roleID, Name: "운영진"}})
+	message := &legacyMessage{
+		GuildID:   "guild-1",
+		ChannelID: "tts-text",
+		Content:   "안녕 https://pool.bot `print(1)` <#3003> <@&1001> <@2002> 😀 <:wave:123>",
+		Author:    &legacyUser{ID: "user-1", Username: "author"},
+		Mentions: []*legacyUser{
+			{ID: mentionedUserID, Username: "둘리유저"},
+		},
+		MentionChannels: []*legacyChannel{
+			{ID: mentionedChannelID, Name: "공지방"},
+		},
+	}
+
+	fromMessage := b.normalizeTTSMessageContent("guild-1", message)
+	fromPayload := b.normalizeTTSMessageContentPayload("guild-1", newTTSIngressPayloadFromMessage(message))
+	if fromPayload != fromMessage {
+		t.Fatalf("expected payload normalization to match message normalization: payload=%q message=%q", fromPayload, fromMessage)
+	}
+}
+
+func newTTSIngressTestBot(t *testing.T) (*Bot, *legacySession) {
 	t.Helper()
 	b := newTestBot()
 	b.config = &config.Config{TTSDefaultVoiceKey: tts.LegacyVoiceKeyKRDefault}
 	session := newTTSReconcileSession(t, "guild-1",
-		[]*discordgo.Member{
-			{GuildID: "guild-1", User: &discordgo.User{ID: "user-1", Username: "author"}},
-			{GuildID: "guild-1", User: &discordgo.User{ID: "2002", Username: "둘리유저"}, Nick: "둘리"},
+		[]*legacyMember{
+			{GuildID: "guild-1", User: &legacyUser{ID: "user-1", Username: "author"}},
+			{GuildID: "guild-1", User: &legacyUser{ID: "2002", Username: "둘리유저"}, Nick: "둘리"},
 		},
-		[]*discordgo.VoiceState{{GuildID: "guild-1", UserID: "user-1", ChannelID: "voice-1"}},
+		[]*legacyVoiceState{{GuildID: "guild-1", UserID: "user-1", ChannelID: "voice-1"}},
 	)
-	session.State.User = &discordgo.User{ID: "poolbot", Username: "PoolBot"}
-	b.session = session
+	session.State.User = &legacyUser{ID: "poolbot", Username: "PoolBot"}
+	bindTestDiscordSession(b, session)
 	return b, session
 }
 
-func setTTSIngressGuildRoles(t *testing.T, session *discordgo.Session, guildID string, roles []*discordgo.Role) {
+func setTTSIngressGuildRoles(t *testing.T, session *legacySession, guildID string, roles []*legacyRole) {
 	t.Helper()
 	guild, err := session.State.Guild(guildID)
 	if err != nil {

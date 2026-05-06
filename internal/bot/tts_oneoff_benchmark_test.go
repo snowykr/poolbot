@@ -94,7 +94,7 @@ func TestTTSCacheOptimizationMicrobenchmarkComparison(t *testing.T) {
 		return cloneTTSUserVoice(userVoice), nil
 	}
 	oldVoiceSamples := measureTTSDurations(warmup, iterations, func() error {
-		_, err := voiceOldBot.loadTTSUserVoiceUncached("guild-1", "user-1")
+		_, err := voiceOldBot.loadTTSUserVoiceUncachedFn("guild-1", "user-1")
 		return err
 	})
 

@@ -6,7 +6,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/bwmarrin/discordgo"
 	"poolbot/internal/logger"
 	"poolbot/internal/models"
 	"poolbot/internal/tts"
@@ -27,11 +26,10 @@ const legacyDeleteOptionPeriodic = "주기적 삭제"
 
 const ttsVoiceSaveExternalMessage = "목소리 설정을 저장했어요. 이 설정은 /풀봇 tts 봇에서 PoolBot을 선택한 경우에만 적용돼요."
 
-var ttsVoiceChoices = []*discordgo.ApplicationCommandOptionChoice{
-	{Name: "Edge TTS 여성", Value: tts.VoiceKeyEdgeFemale},
-	{Name: "Edge TTS 남성", Value: tts.VoiceKeyEdgeMale},
-	{Name: "gTTS 한국어(보조)", Value: tts.VoiceKeyGTTSKo},
-}
+const (
+	discordPermissionAdministrator  int64 = 1 << 3
+	discordPermissionManageMessages int64 = 1 << 13
+)
 
 func ttsVoiceDisplayName(voiceKey string) string {
 	switch tts.NormalizeVoiceKey(voiceKey) {
@@ -50,143 +48,24 @@ var (
 	deleteCommandRoleNames           = []string{"관리자", "봇 관리자", "봇관리자", "풀봇"}
 	ttsConfigRoleNames               = []string{"관리자", "풀봇", "봇", "봇 관리자", "봇관리자"}
 	ttsConfigPermissionDeniedMessage = buildRolePermissionDeniedMessage("서버 관리자(Administrator)", ttsConfigRoleNames)
-
-	commands = []*discordgo.ApplicationCommand{
-		{
-			Name:        "풀봇",
-			Description: "채널의 메시지를 관리하고 TTS 기능을 설정합니다.",
-			Options: []*discordgo.ApplicationCommandOption{
-				// 삭제 서브커맨드
-				{
-					Type:        discordgo.ApplicationCommandOptionSubCommand,
-					Name:        "삭제",
-					Description: "채널의 메시지를 삭제합니다.",
-					Options: []*discordgo.ApplicationCommandOption{
-						{
-							Type:        discordgo.ApplicationCommandOptionChannel,
-							Name:        "채널",
-							Description: "대상 채널을 지정하세요.",
-							Required:    true,
-							ChannelTypes: []discordgo.ChannelType{
-								discordgo.ChannelTypeGuildText,
-							},
-						},
-						{
-							Type:        discordgo.ApplicationCommandOptionString,
-							Name:        "옵션",
-							Description: "삭제 옵션을 선택하세요",
-							Required:    true,
-							Choices: []*discordgo.ApplicationCommandOptionChoice{
-								{
-									Name:  "비활성시 삭제",
-									Value: "비활성시 삭제",
-								},
-								{
-									Name:  "타이머 삭제",
-									Value: "타이머 삭제",
-								},
-								{
-									Name:  "즉시 삭제",
-									Value: "즉시 삭제",
-								},
-								{
-									Name:  "상태",
-									Value: "상태",
-								},
-							},
-						},
-						{
-							Type:        discordgo.ApplicationCommandOptionString,
-							Name:        "시간",
-							Description: "시간을 지정하세요. 예: 30초, 10분, 1시간, 1일, 끄기",
-							Required:    false,
-						},
-					},
-				},
-				// TTS 서브커맨드 그룹
-				{
-					Type:        discordgo.ApplicationCommandOptionSubCommandGroup,
-					Name:        "tts",
-					Description: "TTS 기능을 설정합니다.",
-					Options: []*discordgo.ApplicationCommandOption{
-						// TTS 채널 서브커맨드
-						{
-							Type:        discordgo.ApplicationCommandOptionSubCommand,
-							Name:        "채널",
-							Description: "TTS 메시지를 읽을 채널을 설정합니다.",
-							Options: []*discordgo.ApplicationCommandOption{
-								{
-									Type:        discordgo.ApplicationCommandOptionChannel,
-									Name:        "채널",
-									Description: "TTS 메시지를 읽을 텍스트 채널을 선택하세요.",
-									Required:    true,
-									ChannelTypes: []discordgo.ChannelType{
-										discordgo.ChannelTypeGuildText,
-									},
-								},
-							},
-						},
-						// TTS 목소리 서브커맨드
-						{
-							Type:        discordgo.ApplicationCommandOptionSubCommand,
-							Name:        "목소리",
-							Description: "TTS 목소리를 선택합니다.",
-							Options: []*discordgo.ApplicationCommandOption{
-								{
-									Type:        discordgo.ApplicationCommandOptionString,
-									Name:        "선택",
-									Description: "사용할 목소리를 선택하세요.",
-									Required:    true,
-									Choices:     ttsVoiceChoices,
-								},
-							},
-						},
-						{
-							Type:        discordgo.ApplicationCommandOptionSubCommand,
-							Name:        "봇",
-							Description: "TTS 재생을 담당할 봇 계정을 설정합니다.",
-							Options: []*discordgo.ApplicationCommandOption{
-								{
-									Type:        discordgo.ApplicationCommandOptionUser,
-									Name:        "봇",
-									Description: "재생용 봇 계정을 선택하세요.",
-									Required:    true,
-								},
-							},
-						},
-						{
-							Type:        discordgo.ApplicationCommandOptionSubCommand,
-							Name:        "채팅역할",
-							Description: "TTS 채팅 역할을 설정합니다.",
-							Options: []*discordgo.ApplicationCommandOption{
-								{
-									Type:        discordgo.ApplicationCommandOptionRole,
-									Name:        "역할",
-									Description: "사용할 채팅 역할을 선택하세요.",
-									Required:    true,
-								},
-							},
-						},
-					},
-				},
-			},
-		},
-	}
 )
 
 func (b *Bot) registerCommands() error {
 	logger.Info("Registering slash commands via bulk overwrite...")
+	applicationID := b.ownedBotUserID()
+	if applicationID == "" {
+		return fmt.Errorf("discord bot user is unavailable")
+	}
 
 	// Bulk overwrite: 모든 명령어를 한 번의 API 호출로 등록/업데이트
 	// 기존 명령어는 자동으로 교체되며, 배열에 없는 명령어는 삭제됨
-	registeredCommands, err := b.bulkOverwriteCommands(
-		b.session.State.User.ID,
-		"", // 빈 문자열 = 전역 명령어
-		commands,
+	registeredCommands, err := b.registerGlobalCommands(
+		applicationID,
+		commandDefinitions,
 	)
 
 	if err != nil {
-		return fmt.Errorf("failed to bulk overwrite commands: %w", err)
+		return fmt.Errorf("failed to register global commands: %w", err)
 	}
 
 	logger.Info("Successfully registered %d command(s)", len(registeredCommands))
@@ -197,147 +76,140 @@ func (b *Bot) registerCommands() error {
 	return nil
 }
 
-func (b *Bot) onInteractionCreate(s *discordgo.Session, i *discordgo.InteractionCreate) {
-	if i.Type != discordgo.InteractionApplicationCommand {
+func (b *Bot) handleApplicationCommandInteractionHandle(handle commandInteractionHandle) {
+	data, err := handle.applicationCommandData()
+	if err != nil {
+		b.respondWithEmbedHandle(handle, "❌ 오류", err.Error(), 0xED4245, true)
 		return
 	}
-
-	data := i.ApplicationCommandData()
 
 	switch data.Name {
 	case "풀봇":
-		b.handlePoolBotCommand(s, i)
+		invocation, err := parsePoolBotCommandInvocationHandle(handle)
+		if err != nil {
+			b.respondWithEmbedHandle(handle, "❌ 오류", err.Error(), 0xED4245, true)
+			return
+		}
+		ctx, err := parsePoolBotInteractionContextHandle(handle)
+		if err != nil {
+			b.respondWithEmbedHandle(handle, "❌ 오류", err.Error(), 0xED4245, true)
+			return
+		}
+		b.handlePoolBotCommandInvocationHandle(handle, ctx, invocation)
 	}
 }
 
-func (b *Bot) handlePoolBotCommand(s *discordgo.Session, i *discordgo.InteractionCreate) {
-	data := i.ApplicationCommandData()
-	options := data.Options
-
-	if len(options) == 0 {
-		b.respondWithEmbed(s, i, "❌ 오류", "명령어 옵션이 없습니다.", 0xED4245, true)
-		return
-	}
-
-	// 서브커맨드 또는 서브커맨드 그룹 파싱
-	switch options[0].Name {
+func (b *Bot) handlePoolBotCommandInvocationHandle(handle commandInteractionHandle, ctx poolBotInteractionContext, invocation poolBotCommandInvocation) {
+	switch invocation.PrimaryName {
 	case "삭제":
 		// 삭제 명령어는 관리자 권한 필요
-		if !b.checkUserPermissions(i) {
-			b.respondWithEmbed(s, i, "❌ 권한 없음",
+		if !b.checkUserPermissionsContext(ctx) {
+			b.respondWithEmbedHandle(handle, "❌ 권한 없음",
 				"이 명령어를 실행할 권한이 없습니다.\n\n필요한 권한: '관리자' or '봇 관리자' or '봇관리자' or '풀봇' 역할",
 				0xED4245, true)
 			return
 		}
-		b.handleDeleteCommand(s, i, options[0].Options)
 
-	case "tts":
-		// TTS 서브커맨드 그룹 처리
-		if len(options[0].Options) == 0 {
-			b.respondWithEmbed(s, i, "❌ 오류", "TTS 명령어 옵션이 없습니다.", 0xED4245, true)
+		if err := b.respondInteractionDeferredHandle(handle); err != nil {
+			b.respondWithEmbedHandle(handle, "❌ 오류", "명령어 처리 중 오류가 발생했습니다.", 0xED4245, true)
 			return
 		}
 
-		switch options[0].Options[0].Name {
+		req, err := parseDeleteCommandRequest(invocation.Options)
+		if err != nil {
+			b.followUpWithEmbedHandle(handle, "❌ 오류", err.Error(), 0xED4245)
+			return
+		}
+
+		channel, err := b.getChannel(req.ChannelID)
+		if err != nil {
+			b.followUpWithEmbedHandle(handle, "❌ 오류", "채널을 찾을 수 없습니다.", 0xED4245)
+			return
+		}
+		target := newCleanupChannelTarget(channel)
+
+		switch req.Option {
+		case "비활성시 삭제", legacyDeleteOptionPeriodic:
+			b.handleInactiveCleanupTargetHandle(handle, target, req.TimeStr)
+		case "타이머 삭제":
+			b.handleTimerCleanupTargetHandle(handle, target, req.TimeStr)
+		case "즉시 삭제":
+			b.handleImmediateCleanupTargetHandle(handle, target, req.TimeStr)
+		case "상태":
+			config, err := b.getChannelConfig(target.GuildID, target.ID)
+			if err != nil {
+				logger.Error("Failed to get channel config: %v", err)
+				b.followUpWithEmbedHandle(handle, "❌ 오류 발생",
+					"상태를 확인하는 중 오류가 발생했습니다.", 0xED4245)
+				return
+			}
+
+			now := b.timerNow()
+			description := buildCleanupStatusDescription(config, b.timezone, now)
+			b.followUpWithEmbedHandle(handle, fmt.Sprintf("ℹ️ %s 채널 상태", target.Name), description, 0x5865F2)
+		default:
+			b.followUpWithEmbedHandle(handle, "❌ 오류", autoCleanupUnknownOptionMessage, 0xED4245)
+		}
+
+	case "tts":
+		switch invocation.LeafName {
 		case "채널":
-			if !b.checkTTSConfigPermissions(i) {
-				b.respondWithEmbed(s, i, "❌ 권한 없음",
+			if !b.checkTTSConfigPermissionsContext(ctx) {
+				b.respondWithEmbedHandle(handle, "❌ 권한 없음",
 					ttsConfigPermissionDeniedMessage,
 					0xED4245, true)
 				return
 			}
-			b.handleTTSChannel(s, i, options[0].Options[0].Options)
+			b.handleTTSChannelHandle(handle, invocation.Options)
 
 		case "봇":
-			if !b.checkTTSConfigPermissions(i) {
-				b.respondWithEmbed(s, i, "❌ 권한 없음",
+			if !b.checkTTSConfigPermissionsContext(ctx) {
+				b.respondWithEmbedHandle(handle, "❌ 권한 없음",
 					ttsConfigPermissionDeniedMessage,
 					0xED4245, true)
 				return
 			}
-			b.handleTTSExternalBotUser(s, i, options[0].Options[0].Options)
+			b.handleTTSExternalBotUserWithContextHandle(handle, ctx, invocation.Options)
 
 		case "채팅역할":
-			if !b.checkTTSConfigPermissions(i) {
-				b.respondWithEmbed(s, i, "❌ 권한 없음",
+			if !b.checkTTSConfigPermissionsContext(ctx) {
+				b.respondWithEmbedHandle(handle, "❌ 권한 없음",
 					ttsConfigPermissionDeniedMessage,
 					0xED4245, true)
 				return
 			}
-			b.handleTTSChatRole(s, i, options[0].Options[0].Options)
+			b.handleTTSChatRoleWithContextHandle(handle, ctx, invocation.Options)
 
 		case "목소리":
 			// TTS 목소리 설정은 모든 사용자 가능
-			b.handleTTSVoice(s, i, options[0].Options[0].Options)
+			b.handleTTSVoiceWithContextHandle(handle, ctx, invocation.Options)
 		}
 	}
 }
 
-func (b *Bot) handleDeleteCommand(s *discordgo.Session, i *discordgo.InteractionCreate, options []*discordgo.ApplicationCommandInteractionDataOption) {
-	// Defer 응답
-	if err := b.respondInteractionDeferred(s, i); err != nil {
-		b.respondWithEmbed(s, i, "❌ 오류", "명령어 처리 중 오류가 발생했습니다.", 0xED4245, true)
-		return
-	}
-
-	var channelID, option, timeStr string
-
-	for _, opt := range options {
-		switch opt.Name {
-		case "채널":
-			channelID = opt.ChannelValue(nil).ID
-		case "옵션":
-			option = opt.StringValue()
-		case "시간":
-			timeStr = opt.StringValue()
-		}
-	}
-
-	channel, err := b.getChannel(channelID)
-	if err != nil {
-		b.followUpWithEmbed(s, i, "❌ 오류", "채널을 찾을 수 없습니다.", 0xED4245)
-		return
-	}
-
-	switch option {
-	case "비활성시 삭제":
-		b.handleInactiveCleanup(s, i, channel, timeStr)
-	case legacyDeleteOptionPeriodic:
-		b.handleInactiveCleanup(s, i, channel, timeStr)
-	case "타이머 삭제":
-		b.handleTimerCleanup(s, i, channel, timeStr)
-	case "즉시 삭제":
-		b.handleImmediateCleanup(s, i, channel, timeStr)
-	case "상태":
-		b.handleShowStatus(s, i, channel)
-	default:
-		b.followUpWithEmbed(s, i, "❌ 오류", autoCleanupUnknownOptionMessage, 0xED4245)
-	}
-}
-
-func (b *Bot) handleInactiveCleanup(s *discordgo.Session, i *discordgo.InteractionCreate, channel *discordgo.Channel, timeStr string) {
+func (b *Bot) handleInactiveCleanupTargetHandle(handle commandInteractionHandle, channel cleanupChannelTarget, timeStr string) {
 	interval, disable, validationMessage := parseAutoCleanupTime(CleanupModeInactive, timeStr)
 	if validationMessage != "" {
-		b.followUpWithEmbed(s, i, "❌ 오류", validationMessage, 0xED4245)
+		b.followUpWithEmbedHandle(handle, "❌ 오류", validationMessage, 0xED4245)
 		return
 	}
 
 	if disable {
 		if err := b.stopCleanupTask(channel.GuildID, channel.ID); err != nil {
 			logger.Error("Failed to disable inactive cleanup: %v", err)
-			b.followUpWithEmbed(s, i, "❌ 오류",
+			b.followUpWithEmbedHandle(handle, "❌ 오류",
 				"비활성시 삭제 비활성화에 실패했습니다.", 0xED4245)
 			return
 		}
 
-		b.followUpWithEmbed(s, i, fmt.Sprintf("%s 채널 설정", channel.Name),
+		b.followUpWithEmbedHandle(handle, fmt.Sprintf("%s 채널 설정", channel.Name),
 			autoCleanupDisabledMessage, 0x57F287)
 		return
 	}
 
-	if err := b.applyAutoCleanupConfig(channel, CleanupModeInactive, interval); err != nil {
+	if err := b.applyAutoCleanupConfigTarget(channel, CleanupModeInactive, interval); err != nil {
 		logger.Error("Failed to start cleanup task: %v", err)
-		b.followUpWithEmbed(s, i, "❌ 오류",
+		b.followUpWithEmbedHandle(handle, "❌ 오류",
 			"비활성시 삭제 설정에 실패했습니다.", 0xED4245)
 		return
 	}
@@ -345,44 +217,44 @@ func (b *Bot) handleInactiveCleanup(s *discordgo.Session, i *discordgo.Interacti
 	formattedTime := formatTimeDisplay(timeStr)
 	description := buildInactiveEnableDescription(formattedTime)
 
-	b.followUpWithEmbed(s, i, fmt.Sprintf("✅ %s 채널 설정 완료", channel.Name), description, 0x57F287)
+	b.followUpWithEmbedHandle(handle, fmt.Sprintf("✅ %s 채널 설정 완료", channel.Name), description, 0x57F287)
 }
 
-func (b *Bot) handleTimerCleanup(s *discordgo.Session, i *discordgo.InteractionCreate, channel *discordgo.Channel, timeStr string) {
+func (b *Bot) handleTimerCleanupTargetHandle(handle commandInteractionHandle, channel cleanupChannelTarget, timeStr string) {
 	interval, disable, validationMessage := parseAutoCleanupTime(CleanupModeTimer, timeStr)
 	if validationMessage != "" {
-		b.followUpWithEmbed(s, i, "❌ 오류", validationMessage, 0xED4245)
+		b.followUpWithEmbedHandle(handle, "❌ 오류", validationMessage, 0xED4245)
 		return
 	}
 
 	if disable {
 		if err := b.stopCleanupTask(channel.GuildID, channel.ID); err != nil {
 			logger.Error("Failed to disable timer cleanup: %v", err)
-			b.followUpWithEmbed(s, i, "❌ 오류",
+			b.followUpWithEmbedHandle(handle, "❌ 오류",
 				"타이머 삭제 비활성화에 실패했습니다.", 0xED4245)
 			return
 		}
 
-		b.followUpWithEmbed(s, i, fmt.Sprintf("%s 채널 설정", channel.Name),
+		b.followUpWithEmbedHandle(handle, fmt.Sprintf("%s 채널 설정", channel.Name),
 			autoCleanupDisabledMessage, 0x57F287)
 		return
 	}
 
-	if err := b.applyAutoCleanupConfig(channel, CleanupModeTimer, interval); err != nil {
+	if err := b.applyAutoCleanupConfigTarget(channel, CleanupModeTimer, interval); err != nil {
 		logger.Error("Failed to configure timer cleanup: %v", err)
-		b.followUpWithEmbed(s, i, "❌ 오류",
+		b.followUpWithEmbedHandle(handle, "❌ 오류",
 			"타이머 삭제 설정에 실패했습니다.", 0xED4245)
 		return
 	}
 
 	formattedTime := formatTimeDisplay(timeStr)
 	description := buildTimerEnableDescription(formattedTime)
-	b.followUpWithEmbed(s, i, fmt.Sprintf("✅ %s 채널 설정 완료", channel.Name), description, 0x57F287)
+	b.followUpWithEmbedHandle(handle, fmt.Sprintf("✅ %s 채널 설정 완료", channel.Name), description, 0x57F287)
 }
 
-func (b *Bot) applyAutoCleanupConfig(channel *discordgo.Channel, mode string, interval int) error {
+func (b *Bot) applyAutoCleanupConfigTarget(channel cleanupChannelTarget, mode string, interval int) error {
 	now := normalizeTimestamp(time.Now())
-	taskKey := fmt.Sprintf("%s:%s", channel.GuildID, channel.ID)
+	taskKey := channel.taskKey()
 	observedOwner := b.currentCleanupTask(taskKey)
 	var previousConfig *models.Channel
 	previousSnapshotKnown := observedOwner != nil
@@ -451,21 +323,21 @@ func (b *Bot) applyAutoCleanupConfig(channel *discordgo.Channel, mode string, in
 		persistedGeneration = *config.ConfigGeneration
 	}
 	if !timerQueueReconciled {
-		if err := b.reconcileTimerQueueForConfigChange(channel, previousConfig, previousSnapshotKnown, previousSnapshotLookupFailed, previousModeHint, mode, interval, persistedGeneration); err != nil {
+		if err := b.reconcileTimerQueueForConfigChangeTarget(channel, previousConfig, previousSnapshotKnown, previousSnapshotLookupFailed, previousModeHint, mode, interval, persistedGeneration); err != nil {
 			return err
 		}
 	}
 	overlappingStopObserved := b.cleanupStopInProgress(taskKey)
 
-	if err := b.dispatchCommandCleanupRuntimeForCommand(channel, mode, interval, requestedLastActivity, observedOwner, persistedGeneration); err != nil {
+	if err := b.dispatchCommandCleanupRuntimeForCommandTarget(channel, mode, interval, requestedLastActivity, observedOwner, persistedGeneration); err != nil {
 		return err
 	}
 
-	return b.ensureCommandCleanupRuntimeForCommand(channel, mode, interval, requestedLastActivity, observedOwner, persistedGeneration, overlappingStopObserved)
+	return b.ensureCommandCleanupRuntimeForCommandTarget(channel, mode, interval, requestedLastActivity, observedOwner, persistedGeneration, overlappingStopObserved)
 }
 
-func (b *Bot) reconcileTimerQueueForConfigChange(channel *discordgo.Channel, previousConfig *models.Channel, previousSnapshotKnown bool, previousSnapshotLookupFailed bool, previousModeHint, newMode string, newInterval int, newGeneration int64) error {
-	if channel == nil {
+func (b *Bot) reconcileTimerQueueForConfigChangeTarget(channel cleanupChannelTarget, previousConfig *models.Channel, previousSnapshotKnown bool, previousSnapshotLookupFailed bool, previousModeHint, newMode string, newInterval int, newGeneration int64) error {
+	if channel.ID == "" {
 		return nil
 	}
 
@@ -509,12 +381,16 @@ func (b *Bot) reconcileTimerQueueForConfigChange(channel *discordgo.Channel, pre
 	return nil
 }
 
-func (b *Bot) dispatchCommandCleanupRuntimeForCommand(channel *discordgo.Channel, mode string, interval int, lastActivity *time.Time, observedOwner *CleanupTask, generationHint int64) error {
+func (b *Bot) dispatchCommandCleanupRuntimeForCommandTarget(channel cleanupChannelTarget, mode string, interval int, lastActivity *time.Time, observedOwner *CleanupTask, generationHint int64) error {
 	if mode == CleanupModeInactive {
-		return b.dispatchInactiveCleanupRuntimeForCommand(channel, interval, lastActivity, observedOwner, generationHint)
+		if observedOwner == nil && b.startInactiveCleanupRuntimeFn != nil {
+			return b.startInactiveCleanupRuntimeFn(channel.legacyChannel(), interval, lastActivity)
+		}
+
+		return b.startInactiveCleanupRuntimeWithGenerationHintTarget(channel, interval, lastActivity, observedOwner, generationHint)
 	}
 	if mode == CleanupModeTimer {
-		taskKey := fmt.Sprintf("%s:%s", channel.GuildID, channel.ID)
+		taskKey := channel.taskKey()
 		removedTask, _ := b.removeObservedCleanupTask(taskKey, observedOwner)
 		cancelObservedCleanupTask(removedTask)
 		return nil
@@ -557,8 +433,8 @@ func (b *Bot) persistedCommandCleanupConfigMatches(guildID, channelID, mode stri
 	}
 }
 
-func (b *Bot) ensureCommandCleanupRuntimeForCommand(channel *discordgo.Channel, mode string, interval int, lastActivity *time.Time, observedOwner *CleanupTask, generation int64, overlappingStopObserved bool) error {
-	taskKey := fmt.Sprintf("%s:%s", channel.GuildID, channel.ID)
+func (b *Bot) ensureCommandCleanupRuntimeForCommandTarget(channel cleanupChannelTarget, mode string, interval int, lastActivity *time.Time, observedOwner *CleanupTask, generation int64, overlappingStopObserved bool) error {
+	taskKey := channel.taskKey()
 	if b.currentCommandCleanupRuntimeMatches(taskKey, mode, interval, lastActivity, generation) {
 		return nil
 	}
@@ -584,7 +460,7 @@ func (b *Bot) ensureCommandCleanupRuntimeForCommand(channel *discordgo.Channel, 
 		return nil
 	}
 
-	if err := b.dispatchCommandCleanupRuntimeForCommand(channel, mode, interval, lastActivity, currentTask, generation); err != nil {
+	if err := b.dispatchCommandCleanupRuntimeForCommandTarget(channel, mode, interval, lastActivity, currentTask, generation); err != nil {
 		return err
 	}
 
@@ -657,18 +533,18 @@ func normalizeImmediateCleanupInput(timeStr string) (*time.Duration, string, boo
 	return &duration, formatTimeDisplay(normalizedTime), true
 }
 
-func (b *Bot) handleImmediateCleanup(s *discordgo.Session, i *discordgo.InteractionCreate, channel *discordgo.Channel, timeStr string) {
+func (b *Bot) handleImmediateCleanupTargetHandle(handle commandInteractionHandle, channel cleanupChannelTarget, timeStr string) {
 	duration, formattedTime, ok := normalizeImmediateCleanupInput(timeStr)
 	if !ok {
-		b.followUpWithEmbed(s, i, "❌ 잘못된 시간 형식",
+		b.followUpWithEmbedHandle(handle, "❌ 잘못된 시간 형식",
 			"올바른 시간 형식을 입력해주세요.\n예: 30초, 10분, 1시간, 1일", 0xED4245)
 		return
 	}
 
-	deleted, err := b.executeImmediateCleanupNow(channel, duration)
+	deleted, err := b.executeImmediateCleanupTarget(channel, duration)
 	if err != nil {
 		logger.Error("Failed to execute immediate cleanup: %v", err)
-		b.followUpWithEmbed(s, i, "❌ 오류 발생",
+		b.followUpWithEmbedHandle(handle, "❌ 오류 발생",
 			fmt.Sprintf("메시지 삭제 중 오류가 발생했습니다: %v", err), 0xED4245)
 		return
 	}
@@ -680,21 +556,7 @@ func (b *Bot) handleImmediateCleanup(s *discordgo.Session, i *discordgo.Interact
 		description = fmt.Sprintf("%s 동안의 메시지 %d개가 삭제되었습니다.", formattedTime, deleted)
 	}
 
-	b.followUpWithEmbed(s, i, fmt.Sprintf("✅ %s 채널 청소 완료", channel.Name), description, 0x57F287)
-}
-
-func (b *Bot) handleShowStatus(s *discordgo.Session, i *discordgo.InteractionCreate, channel *discordgo.Channel) {
-	config, err := b.getChannelConfig(channel.GuildID, channel.ID)
-	if err != nil {
-		logger.Error("Failed to get channel config: %v", err)
-		b.followUpWithEmbed(s, i, "❌ 오류 발생",
-			"상태를 확인하는 중 오류가 발생했습니다.", 0xED4245)
-		return
-	}
-
-	now := b.timerNow()
-	description := buildCleanupStatusDescription(config, b.timezone, now)
-	b.followUpWithEmbed(s, i, fmt.Sprintf("ℹ️ %s 채널 상태", channel.Name), description, 0x5865F2)
+	b.followUpWithEmbedHandle(handle, fmt.Sprintf("✅ %s 채널 청소 완료", channel.Name), description, 0x57F287)
 }
 
 func buildInactiveEnableDescription(formattedTime string) string {
@@ -778,30 +640,26 @@ func buildTimerStatusDescription(intervalSeconds int) string {
 		ttlStr)
 }
 
-func (b *Bot) checkUserPermissions(i *discordgo.InteractionCreate) bool {
-	if i.Member == nil {
-		return false
-	}
-
-	permissions := i.Member.Permissions
-	if permissions&discordgo.PermissionAdministrator != 0 || permissions&discordgo.PermissionManageMessages != 0 {
+func (b *Bot) checkUserPermissionsContext(ctx poolBotInteractionContext) bool {
+	permissions := ctx.MemberPermissions
+	if permissions&discordPermissionAdministrator != 0 || permissions&discordPermissionManageMessages != 0 {
 		return true
 	}
-
-	return b.memberHasNamedRole(i.GuildID, i.Member.Roles, deleteCommandRoleNames)
+	if ctx.GuildID == "" || len(ctx.MemberRoleIDs) == 0 {
+		return false
+	}
+	return b.memberHasNamedRole(ctx.GuildID, ctx.MemberRoleIDs, deleteCommandRoleNames)
 }
 
-func (b *Bot) checkTTSConfigPermissions(i *discordgo.InteractionCreate) bool {
-	if i == nil || i.Member == nil {
-		return false
-	}
-
-	permissions := i.Member.Permissions
-	if permissions&discordgo.PermissionAdministrator != 0 {
+func (b *Bot) checkTTSConfigPermissionsContext(ctx poolBotInteractionContext) bool {
+	permissions := ctx.MemberPermissions
+	if permissions&discordPermissionAdministrator != 0 {
 		return true
 	}
-
-	return b.memberHasNamedRole(i.GuildID, i.Member.Roles, ttsConfigRoleNames)
+	if ctx.GuildID == "" || len(ctx.MemberRoleIDs) == 0 {
+		return false
+	}
+	return b.memberHasNamedRole(ctx.GuildID, ctx.MemberRoleIDs, ttsConfigRoleNames)
 }
 
 func buildRolePermissionDeniedMessage(administratorLabel string, roleNames []string) string {
@@ -830,7 +688,7 @@ func buildRolePermissionDeniedMessage(administratorLabel string, roleNames []str
 
 func (b *Bot) memberHasNamedRole(guildID string, memberRoleIDs []string, requiredRoles []string) bool {
 	for _, roleID := range memberRoleIDs {
-		guildRole, err := b.getRole(guildID, roleID)
+		guildRole, err := b.getRoleFromSession(nil, guildID, roleID)
 		if err != nil {
 			continue
 		}
@@ -844,26 +702,19 @@ func (b *Bot) memberHasNamedRole(guildID string, memberRoleIDs []string, require
 	return false
 }
 
-func (b *Bot) interactionMemberCanTargetRole(session *discordgo.Session, i *discordgo.InteractionCreate, role *discordgo.Role) (bool, error) {
-	if i == nil || i.Member == nil {
-		return false, nil
-	}
-	if role == nil {
-		return false, fmt.Errorf("role is nil")
-	}
-
-	guildID := strings.TrimSpace(i.GuildID)
+func (b *Bot) interactionMemberCanTargetRole(guildID string, memberPermissions int64, memberRoleIDs []string, rolePosition int) (bool, error) {
+	guildID = strings.TrimSpace(guildID)
 	if guildID == "" {
 		return false, nil
 	}
 
-	if i.Member.Permissions&discordgo.PermissionAdministrator != 0 {
+	if memberPermissions&discordPermissionAdministrator != 0 {
 		return true, nil
 	}
 
 	highestPosition := 0
-	for _, memberRoleID := range i.Member.Roles {
-		memberRole, err := b.getRoleFromSession(session, guildID, memberRoleID)
+	for _, memberRoleID := range memberRoleIDs {
+		memberRole, err := b.getRoleFromSession(nil, guildID, memberRoleID)
 		if err != nil {
 			return false, fmt.Errorf("failed to resolve requesting member role %s in guild %s: %w", memberRoleID, guildID, err)
 		}
@@ -872,52 +723,55 @@ func (b *Bot) interactionMemberCanTargetRole(session *discordgo.Session, i *disc
 		}
 	}
 
-	return role.Position < highestPosition, nil
+	return rolePosition < highestPosition, nil
 }
 
-func (b *Bot) respondWithEmbed(s *discordgo.Session, i *discordgo.InteractionCreate, title, description string, color int, ephemeral bool) {
-	flags := discordgo.MessageFlags(0)
-	if ephemeral {
-		flags = discordgo.MessageFlagsEphemeral
+func (b *Bot) respondWithEmbedHandle(handle commandInteractionHandle, title, description string, color int, ephemeral bool) {
+	spec := newCommandEmbedMessageSpec(title, description, color, ephemeral)
+	if handle.respondSpecFn != nil {
+		err := handle.respondSpecFn(spec, commandInteractionResponseCreateMessage)
+		if err != nil {
+			logger.Warn("Failed to send interaction response, retrying once: %v", err)
+			time.Sleep(RetryDelay)
+			if err := handle.respondSpecFn(spec, commandInteractionResponseCreateMessage); err != nil {
+				logger.Error("Failed to send interaction response after retry: %v", err)
+			}
+		}
+		return
 	}
+	response := spec.legacyInteractionResponse(commandInteractionResponseCreateMessage)
 
-	response := &discordgo.InteractionResponse{
-		Type: discordgo.InteractionResponseChannelMessageWithSource,
-		Data: &discordgo.InteractionResponseData{
-			Embeds: []*discordgo.MessageEmbed{
-				{
-					Title:       title,
-					Description: description,
-					Color:       color,
-				},
-			},
-			Flags: flags,
-		},
-	}
-
-	err := b.respondToInteraction(s, i, response)
+	err := b.respondToInteractionHandle(handle, response)
 	if err != nil {
 		logger.Warn("Failed to send interaction response, retrying once: %v", err)
 		time.Sleep(RetryDelay)
-		if err := b.respondToInteraction(s, i, response); err != nil {
+		if err := b.respondToInteractionHandle(handle, response); err != nil {
 			logger.Error("Failed to send interaction response after retry: %v", err)
 		}
 	}
 }
 
-func (b *Bot) respondInteractionDeferred(s *discordgo.Session, i *discordgo.InteractionCreate) error {
-	response := &discordgo.InteractionResponse{
-		Type: discordgo.InteractionResponseDeferredChannelMessageWithSource,
-		Data: &discordgo.InteractionResponseData{
-			Flags: discordgo.MessageFlagsEphemeral,
-		},
+func (b *Bot) respondInteractionDeferredHandle(handle commandInteractionHandle) error {
+	spec := commandMessageSpec{Ephemeral: true}
+	if handle.respondSpecFn != nil {
+		err := handle.respondSpecFn(spec, commandInteractionResponseDeferredMessage)
+		if err != nil {
+			logger.Warn("Failed to send deferred response, retrying once: %v", err)
+			time.Sleep(RetryDelay)
+			if err := handle.respondSpecFn(spec, commandInteractionResponseDeferredMessage); err != nil {
+				logger.Error("Failed to send deferred response after retry: %v", err)
+				return err
+			}
+		}
+		return nil
 	}
+	response := spec.legacyInteractionResponse(commandInteractionResponseDeferredMessage)
 
-	err := b.respondToInteraction(s, i, response)
+	err := b.respondToInteractionHandle(handle, response)
 	if err != nil {
 		logger.Warn("Failed to send deferred response, retrying once: %v", err)
 		time.Sleep(RetryDelay)
-		if err := b.respondToInteraction(s, i, response); err != nil {
+		if err := b.respondToInteractionHandle(handle, response); err != nil {
 			logger.Error("Failed to send deferred response after retry: %v", err)
 			return err
 		}
@@ -925,28 +779,35 @@ func (b *Bot) respondInteractionDeferred(s *discordgo.Session, i *discordgo.Inte
 	return nil
 }
 
-func (b *Bot) followUpWithEmbed(s *discordgo.Session, i *discordgo.InteractionCreate, title, description string, color int) {
+func (b *Bot) followUpWithEmbedHandle(handle commandInteractionHandle, title, description string, color int) {
+	if b.followUpWithEmbedHandleFn != nil {
+		b.followUpWithEmbedHandleFn(handle, title, description, color)
+		return
+	}
 	if b.followUpWithEmbedFn != nil {
-		b.followUpWithEmbedFn(s, i, title, description, color)
+		b.followUpWithEmbedFn(nil, handle.source, title, description, color)
 		return
 	}
 
-	params := &discordgo.WebhookParams{
-		Embeds: []*discordgo.MessageEmbed{
-			{
-				Title:       title,
-				Description: description,
-				Color:       color,
-			},
-		},
-		Flags: discordgo.MessageFlagsEphemeral,
+	spec := newCommandEmbedMessageSpec(title, description, color, true)
+	if handle.followupSpecFn != nil {
+		err := handle.followupSpecFn(spec)
+		if err != nil {
+			logger.Warn("Failed to send followup message, retrying once: %v", err)
+			time.Sleep(RetryDelay)
+			if err := handle.followupSpecFn(spec); err != nil {
+				logger.Error("Failed to send followup message after retry: %v", err)
+			}
+		}
+		return
 	}
+	params := spec.legacyWebhookParams()
 
-	_, err := b.createFollowupMessage(s, i, true, params)
+	_, err := b.createFollowupMessageHandle(handle, true, params)
 	if err != nil {
 		logger.Warn("Failed to send followup message, retrying once: %v", err)
 		time.Sleep(RetryDelay)
-		if _, err := b.createFollowupMessage(s, i, true, params); err != nil {
+		if _, err := b.createFollowupMessageHandle(handle, true, params); err != nil {
 			logger.Error("Failed to send followup message after retry: %v", err)
 		}
 	}
@@ -1140,16 +1001,35 @@ func hasConfiguredTTSValue(value *string) bool {
 	return value != nil && strings.TrimSpace(*value) != ""
 }
 
-func (b *Bot) ttsPlaybackModeDescription(session *discordgo.Session, config *models.TTSChannel) string {
-	selectedBotUserID := ""
-	if config != nil {
-		selectedBotUserID = normalizeOptionalString(config.ExternalBotUserID)
+func selectedTTSBotUserID(config *models.TTSChannel) string {
+	if config == nil {
+		return ""
 	}
+	return normalizeOptionalString(config.ExternalBotUserID)
+}
+
+func selectedTTSBotUsesExternalPlayback(selfUserID string, config *models.TTSChannel) bool {
+	selfUserID = strings.TrimSpace(selfUserID)
+	selectedBotUserID := selectedTTSBotUserID(config)
+	return selfUserID != "" && selectedBotUserID != "" && selectedBotUserID != selfUserID
+}
+
+func ttsSelectedBotSavePlaybackModeDescription(selfUserID, selectedUserID string) string {
+	selfUserID = strings.TrimSpace(selfUserID)
+	selectedUserID = strings.TrimSpace(selectedUserID)
+	if selfUserID != "" && selectedUserID == selfUserID {
+		return "**재생 모드**: PoolBot이 직접 음성 채널에 참여하여 TTS를 재생합니다."
+	}
+	return "**재생 모드**: PoolBot의 직접 음성 참여가 비활성화되었습니다. 선택한 봇이 TTS 재생을 담당합니다."
+}
+
+func (b *Bot) ttsPlaybackModeDescription(selfUserID string, config *models.TTSChannel) string {
+	selectedBotUserID := selectedTTSBotUserID(config)
 	if selectedBotUserID == "" {
 		return "**재생 모드**: 아직 활성화되지 않았습니다. `/풀봇 tts 봇`에서 PoolBot 자신을 선택해야 음성 참여가 활성화됩니다."
 	}
 
-	selfUserID := b.currentBotUserID(session)
+	selfUserID = strings.TrimSpace(selfUserID)
 	if selfUserID != "" && selectedBotUserID == selfUserID {
 		return "**재생 모드**: PoolBot이 직접 음성 채널에 참여하여 TTS를 재생합니다."
 	}
@@ -1160,39 +1040,28 @@ func (b *Bot) ttsPlaybackModeDescription(session *discordgo.Session, config *mod
 	return fmt.Sprintf("**재생 모드**: 현재 선택된 TTS 봇은 <@%s> 입니다. PoolBot의 직접 음성 참여는 비활성화되어 있습니다. PoolBot으로 재생하려면 `/풀봇 tts 봇`에서 PoolBot 자신을 다시 선택하세요.", selectedBotUserID)
 }
 
-func (b *Bot) handleTTSChannel(s *discordgo.Session, i *discordgo.InteractionCreate, options []*discordgo.ApplicationCommandInteractionDataOption) {
-	if err := b.respondInteractionDeferred(s, i); err != nil {
-		b.respondWithEmbed(s, i, "❌ 오류", "명령어 처리 중 오류가 발생했습니다.", 0xED4245, true)
+func (b *Bot) handleTTSChannelHandle(handle commandInteractionHandle, options []*commandInteractionOption) {
+	if err := b.respondInteractionDeferredHandle(handle); err != nil {
+		b.respondWithEmbedHandle(handle, "❌ 오류", "명령어 처리 중 오류가 발생했습니다.", 0xED4245, true)
 		return
 	}
 
-	var channelID string
-	for _, opt := range options {
-		if opt.Name == "채널" {
-			value, ok := opt.Value.(string)
-			if !ok {
-				b.followUpWithEmbed(s, i, "❌ 오류", "채널을 찾을 수 없습니다.", 0xED4245)
-				return
-			}
-			channelID = strings.TrimSpace(value)
-			break
-		}
-	}
-	if channelID == "" {
-		b.followUpWithEmbed(s, i, "❌ 오류", "채널을 찾을 수 없습니다.", 0xED4245)
-		return
-	}
-
-	channel, err := b.getChannel(channelID)
+	req, err := parseTTSChannelCommandRequest(options)
 	if err != nil {
-		b.followUpWithEmbed(s, i, "❌ 오류", "채널을 찾을 수 없습니다.", 0xED4245)
+		b.followUpWithEmbedHandle(handle, "❌ 오류", err.Error(), 0xED4245)
+		return
+	}
+
+	channel, err := b.getChannel(req.ChannelID)
+	if err != nil {
+		b.followUpWithEmbedHandle(handle, "❌ 오류", "채널을 찾을 수 없습니다.", 0xED4245)
 		return
 	}
 
 	selectedChannelID := channel.ID
 	if err := b.upsertTTSChannelID(channel.GuildID, selectedChannelID); err != nil {
 		logger.Error("Failed to save TTS channel config for guild %s: %v", channel.GuildID, err)
-		b.followUpWithEmbed(s, i, "❌ 오류", "TTS 채널 설정을 저장하지 못했습니다.", 0xED4245)
+		b.followUpWithEmbedHandle(handle, "❌ 오류", "TTS 채널 설정을 저장하지 못했습니다.", 0xED4245)
 		return
 	}
 	b.triggerTTSAccessReconcileAfterConfigSave(channel.GuildID)
@@ -1204,12 +1073,13 @@ func (b *Bot) handleTTSChannel(s *discordgo.Session, i *discordgo.InteractionCre
 	if config == nil {
 		config = &models.TTSChannel{GuildID: channel.GuildID, ChannelID: &selectedChannelID, Enabled: true}
 	}
+	currentBotUserID := b.currentBotUserIDHandle(handle)
 
 	description := fmt.Sprintf("**선택한 채널**: %s", channel.Mention())
 	if !configSnapshotKnown {
 		description = appendTTSConfigReloadFallbackNotice(description)
 	} else {
-		description += "\n" + b.ttsPlaybackModeDescription(s, config)
+		description += "\n" + b.ttsPlaybackModeDescription(currentBotUserID, config)
 		if hasConfiguredTTSValue(config.ExternalBotUserID) && hasConfiguredTTSValue(config.ChatRoleID) {
 			description += "\n**접근 제어 상태**: 완료\n\n선택된 TTS 봇과 채팅 역할까지 모두 설정되어 있습니다."
 		} else {
@@ -1224,66 +1094,46 @@ func (b *Bot) handleTTSChannel(s *discordgo.Session, i *discordgo.InteractionCre
 		}
 	}
 
-	b.followUpWithEmbed(s, i, "🔊 TTS 채널 설정 완료", description, 0x57F287)
+	b.followUpWithEmbedHandle(handle, "🔊 TTS 채널 설정 완료", description, 0x57F287)
 }
 
-func (b *Bot) handleTTSExternalBotUser(s *discordgo.Session, i *discordgo.InteractionCreate, options []*discordgo.ApplicationCommandInteractionDataOption) {
-	if err := b.respondInteractionDeferred(s, i); err != nil {
-		b.respondWithEmbed(s, i, "❌ 오류", "명령어 처리 중 오류가 발생했습니다.", 0xED4245, true)
+func (b *Bot) handleTTSExternalBotUserWithContextHandle(handle commandInteractionHandle, ctx poolBotInteractionContext, options []*commandInteractionOption) {
+	if err := b.respondInteractionDeferredHandle(handle); err != nil {
+		b.respondWithEmbedHandle(handle, "❌ 오류", "명령어 처리 중 오류가 발생했습니다.", 0xED4245, true)
 		return
 	}
-	guildID := strings.TrimSpace(i.GuildID)
+	guildID := ctx.GuildID
 	if guildID == "" {
-		b.followUpWithEmbed(s, i, "❌ 오류", "서버 정보를 찾을 수 없습니다.", 0xED4245)
+		b.followUpWithEmbedHandle(handle, "❌ 오류", "서버 정보를 찾을 수 없습니다.", 0xED4245)
 		return
 	}
 
-	data := i.ApplicationCommandData()
-	resolved := data.Resolved
-	if resolved == nil {
-		b.followUpWithEmbed(s, i, "❌ 오류", "봇을 찾을 수 없습니다.", 0xED4245)
+	req, err := parseTTSExternalBotUserCommandRequest(options)
+	if err != nil {
+		b.followUpWithEmbedHandle(handle, "❌ 오류", "봇을 찾을 수 없습니다.", 0xED4245)
 		return
 	}
 
-	var userID string
-	userFound := false
-	for _, opt := range options {
-		if opt.Name == "봇" {
-			userFound = true
-			value, ok := opt.Value.(string)
-			if !ok {
-				b.followUpWithEmbed(s, i, "❌ 오류", "봇을 찾을 수 없습니다.", 0xED4245)
-				return
-			}
-			userID = strings.TrimSpace(value)
-			break
-		}
-	}
-	if !userFound || userID == "" {
-		b.followUpWithEmbed(s, i, "❌ 오류", "봇을 찾을 수 없습니다.", 0xED4245)
-		return
-	}
-
-	user, ok := resolved.Users[userID]
+	user, ok := ctx.ResolvedUsers[req.UserID]
 	if !ok || user == nil {
-		b.followUpWithEmbed(s, i, "❌ 오류", "봇을 찾을 수 없습니다.", 0xED4245)
+		b.followUpWithEmbedHandle(handle, "❌ 오류", "봇을 찾을 수 없습니다.", 0xED4245)
 		return
 	}
-	if member, ok := resolved.Members[userID]; !ok || member == nil {
-		b.followUpWithEmbed(s, i, "❌ 오류", "선택한 계정은 서버 멤버가 아닙니다.", 0xED4245)
+	if member, ok := ctx.ResolvedMembers[req.UserID]; !ok || member == nil {
+		b.followUpWithEmbedHandle(handle, "❌ 오류", "선택한 계정은 서버 멤버가 아닙니다.", 0xED4245)
 		return
 	}
-	if !user.Bot {
-		b.followUpWithEmbed(s, i, "❌ 오류", "선택한 계정은 봇 계정이 아닙니다.", 0xED4245)
+	if !userIsBot(user) {
+		b.followUpWithEmbedHandle(handle, "❌ 오류", "선택한 계정은 봇 계정이 아닙니다.", 0xED4245)
 		return
 	}
 
-	currentBotUserID := b.currentBotUserID(s)
+	currentBotUserID := b.currentBotUserIDHandle(handle)
 
-	selectedUserID := userID
+	selectedUserID := req.UserID
 	if err := b.upsertTTSExternalBotUserID(guildID, selectedUserID); err != nil {
 		logger.Error("Failed to save TTS external bot config for guild %s: %v", guildID, err)
-		b.followUpWithEmbed(s, i, "❌ 오류", "TTS 봇 설정을 저장하지 못했습니다.", 0xED4245)
+		b.followUpWithEmbedHandle(handle, "❌ 오류", "TTS 봇 설정을 저장하지 못했습니다.", 0xED4245)
 		return
 	}
 	b.triggerTTSAccessReconcileAfterConfigSave(guildID)
@@ -1296,12 +1146,8 @@ func (b *Bot) handleTTSExternalBotUser(s *discordgo.Session, i *discordgo.Intera
 		config = &models.TTSChannel{GuildID: guildID, ExternalBotUserID: &selectedUserID, Enabled: true}
 	}
 
-	description := fmt.Sprintf("**선택한 봇**: <@%s>", userID)
-	if currentBotUserID != "" && selectedUserID == currentBotUserID {
-		description += "\n**재생 모드**: PoolBot이 직접 음성 채널에 참여하여 TTS를 재생합니다."
-	} else {
-		description += "\n**재생 모드**: PoolBot의 직접 음성 참여가 비활성화되었습니다. 선택한 봇이 TTS 재생을 담당합니다."
-	}
+	description := fmt.Sprintf("**선택한 봇**: <@%s>", req.UserID)
+	description += "\n" + ttsSelectedBotSavePlaybackModeDescription(currentBotUserID, selectedUserID)
 	if !configSnapshotKnown {
 		description = appendTTSConfigReloadFallbackNotice(description)
 	} else if hasConfiguredTTSValue(config.ChannelID) && hasConfiguredTTSValue(config.ChatRoleID) {
@@ -1317,84 +1163,74 @@ func (b *Bot) handleTTSExternalBotUser(s *discordgo.Session, i *discordgo.Intera
 		description += fmt.Sprintf("\n**접근 제어 상태**: 역할 설정 대기 중\n\n아직 %s 설정이 완료되지 않았습니다. 나중에 설정해도 됩니다.", strings.Join(missing, " 및 "))
 	}
 
-	b.followUpWithEmbed(s, i, "🛡️ TTS 봇 설정 완료", description, 0x57F287)
+	b.followUpWithEmbedHandle(handle, "🛡️ TTS 봇 설정 완료", description, 0x57F287)
 }
 
-func (b *Bot) handleTTSChatRole(s *discordgo.Session, i *discordgo.InteractionCreate, options []*discordgo.ApplicationCommandInteractionDataOption) {
-	if err := b.respondInteractionDeferred(s, i); err != nil {
-		b.respondWithEmbed(s, i, "❌ 오류", "명령어 처리 중 오류가 발생했습니다.", 0xED4245, true)
+func (b *Bot) handleTTSChatRoleWithContextHandle(handle commandInteractionHandle, ctx poolBotInteractionContext, options []*commandInteractionOption) {
+	if err := b.respondInteractionDeferredHandle(handle); err != nil {
+		b.respondWithEmbedHandle(handle, "❌ 오류", "명령어 처리 중 오류가 발생했습니다.", 0xED4245, true)
 		return
 	}
-	guildID := strings.TrimSpace(i.GuildID)
+	guildID := ctx.GuildID
 	if guildID == "" {
-		b.followUpWithEmbed(s, i, "❌ 오류", "서버 정보를 찾을 수 없습니다.", 0xED4245)
+		b.followUpWithEmbedHandle(handle, "❌ 오류", "서버 정보를 찾을 수 없습니다.", 0xED4245)
 		return
 	}
 
-	var selectedRole *discordgo.Role
-	for _, opt := range options {
-		if opt.Name == "역할" {
-			value, ok := opt.Value.(string)
-			if !ok {
-				b.followUpWithEmbed(s, i, "❌ 오류", "역할을 찾을 수 없습니다.", 0xED4245)
-				return
-			}
-			roleID := strings.TrimSpace(value)
-			if roleID == "" {
-				b.followUpWithEmbed(s, i, "❌ 오류", "역할을 찾을 수 없습니다.", 0xED4245)
-				return
-			}
-			resolvedRole, err := b.getRoleFromSession(s, guildID, roleID)
-			if err != nil {
-				b.followUpWithEmbed(s, i, "❌ 오류", "역할을 찾을 수 없습니다.", 0xED4245)
-				return
-			}
-			selectedRole = resolvedRole
-			break
-		}
+	req, err := parseTTSChatRoleCommandRequest(options)
+	if err != nil {
+		b.followUpWithEmbedHandle(handle, "❌ 오류", err.Error(), 0xED4245)
+		return
+	}
+
+	selectedRole, err := b.getRoleFromSession(nil, guildID, req.RoleID)
+	if err != nil {
+		logger.Error("Failed to load TTS chat role %s for guild %s: %v", req.RoleID, guildID, err)
+		b.followUpWithEmbedHandle(handle, "❌ 오류", "역할을 찾는 중 오류가 발생했습니다.", 0xED4245)
+		return
 	}
 	if selectedRole == nil {
-		b.followUpWithEmbed(s, i, "❌ 오류", "역할을 찾을 수 없습니다.", 0xED4245)
+		b.followUpWithEmbedHandle(handle, "❌ 오류", "역할을 찾을 수 없습니다.", 0xED4245)
 		return
 	}
 	if strings.TrimSpace(selectedRole.ID) == guildID {
-		b.followUpWithEmbed(s, i, "❌ 오류", "선택한 역할은 @everyone 역할이라 채팅 역할로 설정할 수 없습니다.", 0xED4245)
+		b.followUpWithEmbedHandle(handle, "❌ 오류", "선택한 역할은 @everyone 역할이라 채팅 역할로 설정할 수 없습니다.", 0xED4245)
 		return
 	}
 
-	hasManageRoles, assignable, err := b.canAssignRole(s, guildID, selectedRole)
+	hasManageRoles, assignable, err := b.canAssignRole(nil, guildID, selectedRole)
 	if err != nil {
 		logger.Error("Failed to validate TTS chat role %s for guild %s: %v", selectedRole.ID, guildID, err)
-		b.followUpWithEmbed(s, i, "❌ 오류", "채팅 역할을 검증하는 중 오류가 발생했습니다.", 0xED4245)
+		b.followUpWithEmbedHandle(handle, "❌ 오류", "채팅 역할을 검증하는 중 오류가 발생했습니다.", 0xED4245)
 		return
 	}
 	if !hasManageRoles {
-		b.followUpWithEmbed(s, i, "❌ 오류", "봇에 역할 관리 권한이 없어 채팅 역할로 설정할 수 없습니다.", 0xED4245)
+		b.followUpWithEmbedHandle(handle, "❌ 오류", "봇에 역할 관리 권한이 없어 채팅 역할로 설정할 수 없습니다.", 0xED4245)
 		return
 	}
 	if selectedRole.Managed {
-		b.followUpWithEmbed(s, i, "❌ 오류", "선택한 역할은 관리형 역할이라 채팅 역할로 설정할 수 없습니다.", 0xED4245)
+		b.followUpWithEmbedHandle(handle, "❌ 오류", "선택한 역할은 관리형 역할이라 채팅 역할로 설정할 수 없습니다.", 0xED4245)
 		return
 	}
 	if !assignable {
-		b.followUpWithEmbed(s, i, "❌ 오류", "선택한 역할이 봇의 최고 역할보다 높거나 같아 채팅 역할로 설정할 수 없습니다.", 0xED4245)
+		b.followUpWithEmbedHandle(handle, "❌ 오류", "선택한 역할이 봇의 최고 역할보다 높거나 같아 채팅 역할로 설정할 수 없습니다.", 0xED4245)
 		return
 	}
-	requesterCanTargetRole, err := b.interactionMemberCanTargetRole(s, i, selectedRole)
+	requesterCanTargetRole, err := b.interactionMemberCanTargetRole(guildID, ctx.MemberPermissions, ctx.MemberRoleIDs, selectedRole.Position)
 	if err != nil {
 		logger.Error("Failed to validate requesting member hierarchy for TTS chat role %s in guild %s: %v", selectedRole.ID, guildID, err)
-		b.followUpWithEmbed(s, i, "❌ 오류", "요청자의 역할 권한을 검증하는 중 오류가 발생했습니다.", 0xED4245)
+		b.followUpWithEmbedHandle(handle, "❌ 오류", "요청자의 역할 권한을 검증하는 중 오류가 발생했습니다.", 0xED4245)
 		return
 	}
 	if !requesterCanTargetRole {
-		b.followUpWithEmbed(s, i, "❌ 오류", "선택한 역할이 요청자의 최고 역할보다 높거나 같아 채팅 역할로 설정할 수 없습니다.", 0xED4245)
+		b.followUpWithEmbedHandle(handle, "❌ 오류", "선택한 역할이 요청자의 최고 역할보다 높거나 같아 채팅 역할로 설정할 수 없습니다.", 0xED4245)
 		return
 	}
 
 	selectedRoleID := selectedRole.ID
 	if err := b.upsertTTSChatRoleID(guildID, selectedRoleID); err != nil {
 		logger.Error("Failed to save TTS chat role config for guild %s: %v", guildID, err)
-		b.followUpWithEmbed(s, i, "❌ 오류", "TTS 채팅 역할 설정을 저장하지 못했습니다.", 0xED4245)
+		b.followUpWithEmbedHandle(handle, "❌ 오류", "TTS 채팅 역할 설정을 저장하지 못했습니다.", 0xED4245)
 		return
 	}
 	b.triggerTTSAccessReconcileAfterConfigSave(guildID)
@@ -1406,12 +1242,13 @@ func (b *Bot) handleTTSChatRole(s *discordgo.Session, i *discordgo.InteractionCr
 	if config == nil {
 		config = &models.TTSChannel{GuildID: guildID, ChatRoleID: &selectedRoleID, Enabled: true}
 	}
+	currentBotUserID := b.currentBotUserIDHandle(handle)
 
 	description := fmt.Sprintf("**선택한 채팅 역할**: <@&%s>", selectedRole.ID)
 	if !configSnapshotKnown {
 		description = appendTTSConfigReloadFallbackNotice(description)
 	} else {
-		description += "\n" + b.ttsPlaybackModeDescription(s, config)
+		description += "\n" + b.ttsPlaybackModeDescription(currentBotUserID, config)
 		if hasConfiguredTTSValue(config.ChannelID) && hasConfiguredTTSValue(config.ExternalBotUserID) {
 			description += "\n**접근 제어 상태**: 완료\n\n채널과 선택된 TTS 봇까지 모두 설정되어 있습니다."
 		} else {
@@ -1426,55 +1263,40 @@ func (b *Bot) handleTTSChatRole(s *discordgo.Session, i *discordgo.InteractionCr
 		}
 	}
 
-	b.followUpWithEmbed(s, i, "💬 TTS 채팅 역할 설정 완료", description, 0x57F287)
+	b.followUpWithEmbedHandle(handle, "💬 TTS 채팅 역할 설정 완료", description, 0x57F287)
 }
 
-func (b *Bot) handleTTSVoice(s *discordgo.Session, i *discordgo.InteractionCreate, options []*discordgo.ApplicationCommandInteractionDataOption) {
-	if err := b.respondInteractionDeferred(s, i); err != nil {
-		b.respondWithEmbed(s, i, "❌ 오류", "명령어 처리 중 오류가 발생했습니다.", 0xED4245, true)
+func (b *Bot) handleTTSVoiceWithContextHandle(handle commandInteractionHandle, ctx poolBotInteractionContext, options []*commandInteractionOption) {
+	if err := b.respondInteractionDeferredHandle(handle); err != nil {
+		b.respondWithEmbedHandle(handle, "❌ 오류", "명령어 처리 중 오류가 발생했습니다.", 0xED4245, true)
 		return
 	}
-	guildID := strings.TrimSpace(i.GuildID)
+	guildID := ctx.GuildID
 	if guildID == "" {
-		b.followUpWithEmbed(s, i, "❌ 오류", "서버에서만 사용할 수 있는 명령어입니다.", 0xED4245)
+		b.followUpWithEmbedHandle(handle, "❌ 오류", "서버에서만 사용할 수 있는 명령어입니다.", 0xED4245)
 		return
 	}
-	if i == nil || i.Member == nil || i.Member.User == nil {
-		b.followUpWithEmbed(s, i, "❌ 오류", "사용자 정보를 찾을 수 없습니다.", 0xED4245)
+	if ctx.MemberUserID == "" {
+		b.followUpWithEmbedHandle(handle, "❌ 오류", "사용자 정보를 찾을 수 없습니다.", 0xED4245)
 		return
 	}
-	currentBotUserID := b.currentBotUserID(s)
+	currentBotUserID := b.currentBotUserIDHandle(handle)
 
-	var voiceKey string
-	for _, opt := range options {
-		if opt.Name == "선택" {
-			if value, ok := opt.Value.(string); ok {
-				voiceKey = strings.TrimSpace(value)
-			} else {
-				voiceKey = strings.TrimSpace(fmt.Sprint(opt.Value))
-			}
-		}
-	}
-	if voiceKey == "" && len(options) > 0 {
-		if value, ok := options[0].Value.(string); ok {
-			voiceKey = strings.TrimSpace(value)
-		} else {
-			voiceKey = strings.TrimSpace(fmt.Sprint(options[0].Value))
-		}
-	}
-	if voiceKey == "" {
-		b.followUpWithEmbed(s, i, "❌ 오류", "지원하지 않는 목소리입니다.", 0xED4245)
+	req, err := parseTTSVoiceCommandRequest(options)
+	if err != nil {
+		b.followUpWithEmbedHandle(handle, "❌ 오류", err.Error(), 0xED4245)
 		return
 	}
+	voiceKey := req.VoiceKey
 	if !tts.IsCanonicalVoiceKey(voiceKey) && voiceKey != tts.LegacyVoiceKeyKRDefault {
-		b.followUpWithEmbed(s, i, "❌ 오류", "지원하지 않는 목소리입니다.", 0xED4245)
+		b.followUpWithEmbedHandle(handle, "❌ 오류", "지원하지 않는 목소리입니다.", 0xED4245)
 		return
 	}
 	voiceKey = tts.NormalizeVoiceKey(voiceKey)
 
-	if err := b.upsertTTSUserVoice(guildID, strings.TrimSpace(i.Member.User.ID), voiceKey); err != nil {
-		logger.Error("Failed to save TTS voice for guild %s user %s: %v", guildID, i.Member.User.ID, err)
-		b.followUpWithEmbed(s, i, "❌ 오류", "TTS 목소리 설정을 저장하지 못했습니다.", 0xED4245)
+	if err := b.upsertTTSUserVoice(guildID, ctx.MemberUserID, voiceKey); err != nil {
+		logger.Error("Failed to save TTS voice for guild %s user %s: %v", guildID, ctx.MemberUserID, err)
+		b.followUpWithEmbedHandle(handle, "❌ 오류", "TTS 목소리 설정을 저장하지 못했습니다.", 0xED4245)
 		return
 	}
 	config, err := b.getTTSChannelConfig(guildID)
@@ -1487,11 +1309,8 @@ func (b *Bot) handleTTSVoice(s *discordgo.Session, i *discordgo.InteractionCreat
 	}
 
 	description := fmt.Sprintf("**선택한 목소리**: %s (`%s`)\n\n설정이 저장되었습니다.", ttsVoiceDisplayName(voiceKey), voiceKey)
-	if configSnapshotKnown {
-		selectedBotUserID := normalizeOptionalString(config.ExternalBotUserID)
-		if currentBotUserID != "" && selectedBotUserID != "" && selectedBotUserID != currentBotUserID {
-			description += "\n\n" + ttsVoiceSaveExternalMessage
-		}
+	if configSnapshotKnown && selectedTTSBotUsesExternalPlayback(currentBotUserID, config) {
+		description += "\n\n" + ttsVoiceSaveExternalMessage
 	}
-	b.followUpWithEmbed(s, i, "🎤 TTS 목소리 설정 완료", description, 0x57F287)
+	b.followUpWithEmbedHandle(handle, "🎤 TTS 목소리 설정 완료", description, 0x57F287)
 }
