@@ -1177,7 +1177,7 @@ func (b *Bot) maybeRestoreCleanupRuntimeAfterStopFailure(guildID, channelID, tas
 		case CleanupModeInactive:
 			b.launchInactiveStartupRestoreWithGeneration(guildID, channelID, snapshot.interval, snapshot.lastActivity, snapshot.configGeneration)
 		case CleanupModeTimer:
-			logger.Debug("Skipping legacy timer runtime restore after stop failure for channel %s; expiry worker owns timer execution", channelID)
+			logger.Debug("Skipping discord timer runtime restore after stop failure for channel %s; expiry worker owns timer execution", channelID)
 		}
 		return
 	}
@@ -1199,7 +1199,7 @@ func (b *Bot) maybeRestoreCleanupRuntimeAfterStopFailure(guildID, channelID, tas
 		}
 		b.launchInactiveStartupRestoreWithGeneration(guildID, channelID, config.Interval, config.LastActivity, config.ConfigGeneration)
 	case CleanupModeTimer:
-		logger.Debug("Skipping legacy timer runtime restore after stop failure for channel %s; expiry worker owns timer execution", channelID)
+		logger.Debug("Skipping discord timer runtime restore after stop failure for channel %s; expiry worker owns timer execution", channelID)
 	}
 }
 
@@ -1332,7 +1332,7 @@ func (b *Bot) executeInactiveCleanupTarget(ctx context.Context, channel cleanupC
 
 func (b *Bot) executeImmediateCleanupTarget(channel cleanupChannelTarget, duration *time.Duration) (int, error) {
 	if b.executeImmediateCleanupFn != nil {
-		return b.executeImmediateCleanupFn(channel.legacyChannel(), duration)
+		return b.executeImmediateCleanupFn(channel.discordChannel(), duration)
 	}
 
 	deleted := 0
