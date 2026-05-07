@@ -37,12 +37,15 @@ func newDisgoCommandInteractionHandle(event *disgoevents.ApplicationCommandInter
 	handle.respondSpecFn = func(spec commandMessageSpec, responseType commandInteractionResponseType) error {
 		return event.Respond(disgoInteractionResponseType(responseType), spec.disgoMessageCreate())
 	}
-	handle.followupSpecFn = func(spec commandMessageSpec) error {
+	handle.followupSpecFn = func(spec commandMessageSpec) (*discordMessage, error) {
 		if event.GenericEvent == nil || event.Client() == nil || event.Client().Rest == nil {
-			return nil
+			return nil, nil
 		}
-		_, err := event.Client().Rest.CreateFollowupMessage(event.ApplicationID(), event.Token(), spec.disgoMessageCreate())
-		return err
+		message, err := event.Client().Rest.CreateFollowupMessage(event.ApplicationID(), event.Token(), spec.disgoMessageCreate())
+		if err != nil {
+			return nil, err
+		}
+		return newDiscordMessageFromDisgo(*message), nil
 	}
 
 	ctx := buildDisgoInteractionContext(event)

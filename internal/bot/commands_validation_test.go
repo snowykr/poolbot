@@ -147,13 +147,13 @@ func TestInactiveCleanupValidationRejectsOffAlias(t *testing.T) {
 
 func TestHandleInactiveCleanupDisableReportsFailure(t *testing.T) {
 	b := newTestBot()
-	channel := &legacyChannel{ID: "channel-1", GuildID: "guild-1", Name: "general"}
+	channel := &discordChannel{ID: "channel-1", GuildID: "guild-1", Name: "general"}
 
 	var title, description string
 	b.removeChannelConfigFn = func(string, string) error {
 		return fmt.Errorf("db unavailable")
 	}
-	b.followUpWithEmbedFn = func(_ *legacySession, _ *legacyInteractionCreate, gotTitle, gotDescription string, _ int) {
+	b.followUpWithEmbedHandleFn = func(_ commandInteractionHandle, gotTitle, gotDescription string, _ int) {
 		title = gotTitle
 		description = gotDescription
 	}
@@ -170,13 +170,13 @@ func TestHandleInactiveCleanupDisableReportsFailure(t *testing.T) {
 
 func TestHandleTimerCleanupDisableReportsFailure(t *testing.T) {
 	b := newTestBot()
-	channel := &legacyChannel{ID: "channel-1", GuildID: "guild-1", Name: "general"}
+	channel := &discordChannel{ID: "channel-1", GuildID: "guild-1", Name: "general"}
 
 	var title, description string
 	b.removeChannelConfigFn = func(string, string) error {
 		return fmt.Errorf("db unavailable")
 	}
-	b.followUpWithEmbedFn = func(_ *legacySession, _ *legacyInteractionCreate, gotTitle, gotDescription string, _ int) {
+	b.followUpWithEmbedHandleFn = func(_ commandInteractionHandle, gotTitle, gotDescription string, _ int) {
 		title = gotTitle
 		description = gotDescription
 	}
@@ -196,7 +196,7 @@ func TestRegisterCommandsUsesCanonicalTTSVoiceChoices(t *testing.T) {
 		t.Fatal("expected at least one registered command")
 	}
 
-	var ttsGroup *legacyApplicationCommandOption
+	var ttsGroup *discordApplicationCommandOption
 	for _, option := range commands[0].Options {
 		if option.Name == "tts" {
 			ttsGroup = option
@@ -207,7 +207,7 @@ func TestRegisterCommandsUsesCanonicalTTSVoiceChoices(t *testing.T) {
 		t.Fatal("expected tts command group to exist")
 	}
 
-	var voiceCommand *legacyApplicationCommandOption
+	var voiceCommand *discordApplicationCommandOption
 	for _, option := range ttsGroup.Options {
 		if option.Name == "목소리" {
 			voiceCommand = option
@@ -217,7 +217,7 @@ func TestRegisterCommandsUsesCanonicalTTSVoiceChoices(t *testing.T) {
 	if voiceCommand == nil {
 		t.Fatal("expected 목소리 subcommand to exist")
 	}
-	if voiceCommand.Type != legacyApplicationCommandOptionSubCommand || len(voiceCommand.Options) != 1 {
+	if voiceCommand.Type != discordApplicationCommandOptionSubCommand || len(voiceCommand.Options) != 1 {
 		t.Fatalf("unexpected 목소리 command shape: %+v", voiceCommand)
 	}
 
@@ -331,16 +331,16 @@ func TestDisgoApplicationCommandsUseCanonicalTTSVoiceChoices(t *testing.T) {
 }
 
 func TestParsePoolBotCommandInvocationHandleParsesDeleteSubcommand(t *testing.T) {
-	i := &legacyInteractionCreate{Interaction: &legacyInteraction{
-		Type: legacyInteractionApplicationCommand,
-		Data: legacyApplicationCommandData{
+	i := &discordInteractionCreate{Interaction: &discordInteraction{
+		Type: discordInteractionApplicationCommand,
+		Data: discordApplicationCommandData{
 			Name: "풀봇",
-			Options: []*legacyApplicationCommandDataOption{
+			Options: []*discordApplicationCommandDataOption{
 				{
 					Name: "삭제",
-					Type: legacyApplicationCommandOptionSubCommand,
-					Options: []*legacyApplicationCommandDataOption{
-						{Name: "채널", Type: legacyApplicationCommandOptionChannel, Value: "channel-1"},
+					Type: discordApplicationCommandOptionSubCommand,
+					Options: []*discordApplicationCommandDataOption{
+						{Name: "채널", Type: discordApplicationCommandOptionChannel, Value: "channel-1"},
 					},
 				},
 			},
@@ -388,17 +388,17 @@ func TestParsePoolBotCommandInvocationHandleParsesDisgoTTSLeafSubcommand(t *test
 }
 
 func TestParsePoolBotCommandInvocationParsesDeleteSubcommand(t *testing.T) {
-	i := &legacyInteractionCreate{Interaction: &legacyInteraction{
-		Type: legacyInteractionApplicationCommand,
-		Data: legacyApplicationCommandData{
+	i := &discordInteractionCreate{Interaction: &discordInteraction{
+		Type: discordInteractionApplicationCommand,
+		Data: discordApplicationCommandData{
 			Name: "풀봇",
-			Options: []*legacyApplicationCommandDataOption{
+			Options: []*discordApplicationCommandDataOption{
 				{
 					Name: "삭제",
-					Type: legacyApplicationCommandOptionSubCommand,
-					Options: []*legacyApplicationCommandDataOption{
-						{Name: "채널", Type: legacyApplicationCommandOptionChannel, Value: "channel-1"},
-						{Name: "옵션", Type: legacyApplicationCommandOptionString, Value: "타이머 삭제"},
+					Type: discordApplicationCommandOptionSubCommand,
+					Options: []*discordApplicationCommandDataOption{
+						{Name: "채널", Type: discordApplicationCommandOptionChannel, Value: "channel-1"},
+						{Name: "옵션", Type: discordApplicationCommandOptionString, Value: "타이머 삭제"},
 					},
 				},
 			},
@@ -447,11 +447,11 @@ func TestParsePoolBotInteractionContextHandleParsesDisgoOverride(t *testing.T) {
 		MemberPermissions: 8,
 		MemberRoleIDs:     []string{roleID.String()},
 		MemberUserID:      userID.String(),
-		ResolvedUsers: map[string]*legacyUser{
+		ResolvedUsers: map[string]*discordUser{
 			userID.String(): {ID: userID.String(), Username: "voice-user"},
 		},
-		ResolvedMembers: map[string]*legacyMember{
-			userID.String(): {User: &legacyUser{ID: userID.String(), Username: "voice-user"}, Roles: []string{roleID.String()}},
+		ResolvedMembers: map[string]*discordMember{
+			userID.String(): {User: &discordUser{ID: userID.String(), Username: "voice-user"}, Roles: []string{roleID.String()}},
 		},
 	}
 
@@ -471,20 +471,20 @@ func TestParsePoolBotInteractionContextHandleParsesDisgoOverride(t *testing.T) {
 }
 
 func TestParsePoolBotCommandInvocationParsesTTSLeafSubcommand(t *testing.T) {
-	i := &legacyInteractionCreate{Interaction: &legacyInteraction{
-		Type: legacyInteractionApplicationCommand,
-		Data: legacyApplicationCommandData{
+	i := &discordInteractionCreate{Interaction: &discordInteraction{
+		Type: discordInteractionApplicationCommand,
+		Data: discordApplicationCommandData{
 			Name: "풀봇",
-			Options: []*legacyApplicationCommandDataOption{
+			Options: []*discordApplicationCommandDataOption{
 				{
 					Name: "tts",
-					Type: legacyApplicationCommandOptionSubCommandGroup,
-					Options: []*legacyApplicationCommandDataOption{
+					Type: discordApplicationCommandOptionSubCommandGroup,
+					Options: []*discordApplicationCommandDataOption{
 						{
 							Name: "목소리",
-							Type: legacyApplicationCommandOptionSubCommand,
-							Options: []*legacyApplicationCommandDataOption{
-								{Name: "선택", Type: legacyApplicationCommandOptionString, Value: tts.VoiceKeyEdgeFemale},
+							Type: discordApplicationCommandOptionSubCommand,
+							Options: []*discordApplicationCommandDataOption{
+								{Name: "선택", Type: discordApplicationCommandOptionString, Value: tts.VoiceKeyEdgeFemale},
 							},
 						},
 					},
@@ -506,11 +506,11 @@ func TestParsePoolBotCommandInvocationParsesTTSLeafSubcommand(t *testing.T) {
 }
 
 func TestParseDeleteCommandRequest(t *testing.T) {
-	req, err := parseDeleteCommandRequest([]*legacyApplicationCommandDataOption{
-		{Name: "채널", Type: legacyApplicationCommandOptionChannel, Value: "channel-1"},
-		{Name: "옵션", Type: legacyApplicationCommandOptionString, Value: "타이머 삭제"},
-		{Name: "시간", Type: legacyApplicationCommandOptionString, Value: "10분"},
-	})
+	req, err := parseDeleteCommandRequest(newCommandInteractionOptionsFromDiscord([]*discordApplicationCommandDataOption{
+		{Name: "채널", Type: discordApplicationCommandOptionChannel, Value: "channel-1"},
+		{Name: "옵션", Type: discordApplicationCommandOptionString, Value: "타이머 삭제"},
+		{Name: "시간", Type: discordApplicationCommandOptionString, Value: "10분"},
+	}))
 	if err != nil {
 		t.Fatalf("parseDeleteCommandRequest returned error: %v", err)
 	}
@@ -520,9 +520,9 @@ func TestParseDeleteCommandRequest(t *testing.T) {
 }
 
 func TestParseTTSVoiceCommandRequest(t *testing.T) {
-	req, err := parseTTSVoiceCommandRequest([]*legacyApplicationCommandDataOption{
-		{Name: "선택", Type: legacyApplicationCommandOptionString, Value: tts.VoiceKeyEdgeMale},
-	})
+	req, err := parseTTSVoiceCommandRequest(newCommandInteractionOptionsFromDiscord([]*discordApplicationCommandDataOption{
+		{Name: "선택", Type: discordApplicationCommandOptionString, Value: tts.VoiceKeyEdgeMale},
+	}))
 	if err != nil {
 		t.Fatalf("parseTTSVoiceCommandRequest returned error: %v", err)
 	}
@@ -532,18 +532,18 @@ func TestParseTTSVoiceCommandRequest(t *testing.T) {
 }
 
 func TestParsePoolBotInteractionContextHandle(t *testing.T) {
-	i := &legacyInteractionCreate{Interaction: &legacyInteraction{
-		Type:      legacyInteractionApplicationCommand,
+	i := &discordInteractionCreate{Interaction: &discordInteraction{
+		Type:      discordInteractionApplicationCommand,
 		GuildID:   "guild-1",
 		ChannelID: "channel-1",
-		Member: &legacyMember{
-			Permissions: legacyPermissionAdministrator,
+		Member: &discordMember{
+			Permissions: discordPermissionAdministrator,
 			Roles:       []string{"role-1"},
-			User:        &legacyUser{ID: "user-1"},
+			User:        &discordUser{ID: "user-1"},
 		},
-		Data: legacyApplicationCommandData{
-			Resolved: &legacyApplicationCommandInteractionDataResolved{
-				Users: map[string]*legacyUser{"bot-1": {ID: "bot-1", Bot: true}},
+		Data: discordApplicationCommandData{
+			Resolved: &discordApplicationCommandInteractionDataResolved{
+				Users: map[string]*discordUser{"bot-1": {ID: "bot-1", Bot: true}},
 			},
 		},
 	}}
@@ -555,7 +555,7 @@ func TestParsePoolBotInteractionContextHandle(t *testing.T) {
 	if ctx.GuildID != "guild-1" || ctx.ChannelID != "channel-1" || ctx.MemberUserID != "user-1" {
 		t.Fatalf("unexpected handle context identity fields: %+v", ctx)
 	}
-	if ctx.MemberPermissions != legacyPermissionAdministrator {
+	if ctx.MemberPermissions != discordPermissionAdministrator {
 		t.Fatalf("unexpected handle member permissions: %d", ctx.MemberPermissions)
 	}
 	if ctx.ResolvedUsers["bot-1"] == nil {
@@ -564,19 +564,19 @@ func TestParsePoolBotInteractionContextHandle(t *testing.T) {
 }
 
 func TestParsePoolBotInteractionContext(t *testing.T) {
-	i := &legacyInteractionCreate{Interaction: &legacyInteraction{
-		Type:      legacyInteractionApplicationCommand,
+	i := &discordInteractionCreate{Interaction: &discordInteraction{
+		Type:      discordInteractionApplicationCommand,
 		GuildID:   "guild-1",
 		ChannelID: "channel-1",
-		Member: &legacyMember{
-			Permissions: legacyPermissionManageMessages,
+		Member: &discordMember{
+			Permissions: discordPermissionManageMessages,
 			Roles:       []string{"role-1", "role-2"},
-			User:        &legacyUser{ID: "user-1"},
+			User:        &discordUser{ID: "user-1"},
 		},
-		Data: legacyApplicationCommandData{
-			Resolved: &legacyApplicationCommandInteractionDataResolved{
-				Users:   map[string]*legacyUser{"bot-1": {ID: "bot-1", Bot: true}},
-				Members: map[string]*legacyMember{"bot-1": {User: &legacyUser{ID: "bot-1"}}},
+		Data: discordApplicationCommandData{
+			Resolved: &discordApplicationCommandInteractionDataResolved{
+				Users:   map[string]*discordUser{"bot-1": {ID: "bot-1", Bot: true}},
+				Members: map[string]*discordMember{"bot-1": {User: &discordUser{ID: "bot-1"}}},
 			},
 		},
 	}}
@@ -588,7 +588,7 @@ func TestParsePoolBotInteractionContext(t *testing.T) {
 	if ctx.GuildID != "guild-1" || ctx.ChannelID != "channel-1" || ctx.MemberUserID != "user-1" {
 		t.Fatalf("unexpected context identity fields: %+v", ctx)
 	}
-	if ctx.MemberPermissions != legacyPermissionManageMessages {
+	if ctx.MemberPermissions != discordPermissionManageMessages {
 		t.Fatalf("unexpected member permissions: %d", ctx.MemberPermissions)
 	}
 	if len(ctx.MemberRoleIDs) != 2 || ctx.MemberRoleIDs[0] != "role-1" || ctx.MemberRoleIDs[1] != "role-2" {
@@ -601,11 +601,11 @@ func TestParsePoolBotInteractionContext(t *testing.T) {
 
 func TestCheckUserPermissionsContext(t *testing.T) {
 	b := newTestBot()
-	b.getRoleFn = func(guildID, roleID string) (*legacyRole, error) {
+	b.getRoleFn = func(guildID, roleID string) (*discordRole, error) {
 		if guildID != "guild-1" || roleID != "role-1" {
 			t.Fatalf("unexpected role lookup %q/%q", guildID, roleID)
 		}
-		return &legacyRole{ID: roleID, Name: "풀봇"}, nil
+		return &discordRole{ID: roleID, Name: "풀봇"}, nil
 	}
 
 	if !b.checkUserPermissionsContext(poolBotInteractionContext{GuildID: "guild-1", MemberRoleIDs: []string{"role-1"}}) {
@@ -621,8 +621,8 @@ func TestRegisterCommandsDescriptionLengthsFitDiscordLimits(t *testing.T) {
 		t.Fatal("expected at least one registered command")
 	}
 
-	var walk func(path string, options []*legacyApplicationCommandOption)
-	walk = func(path string, options []*legacyApplicationCommandOption) {
+	var walk func(path string, options []*discordApplicationCommandOption)
+	walk = func(path string, options []*discordApplicationCommandOption) {
 		for _, option := range options {
 			optionPath := path + " -> " + option.Name
 			if len(option.Description) == 0 || len(option.Description) > 100 {
@@ -640,20 +640,20 @@ func TestRegisterCommandsDescriptionLengthsFitDiscordLimits(t *testing.T) {
 	}
 }
 
-func TestCommandMessageSpecLegacyInteractionResponse(t *testing.T) {
+func TestCommandMessageSpecDiscordInteractionResponse(t *testing.T) {
 	spec := newCommandEmbedMessageSpec("제목", "설명", 0x123456, true)
-	response := spec.legacyInteractionResponse(legacyInteractionResponseCreateMessageWithSource)
+	response := spec.discordInteractionResponse(discordInteractionResponseCreateMessageWithSource)
 	if response == nil {
-		t.Fatal("expected legacy interaction response")
+		t.Fatal("expected discord interaction response")
 	}
-	if response.Type != legacyInteractionResponseCreateMessageWithSource {
-		t.Fatalf("expected legacy response type %v, got %v", legacyInteractionResponseCreateMessageWithSource, response.Type)
+	if response.Type != discordInteractionResponseCreateMessageWithSource {
+		t.Fatalf("expected discord response type %v, got %v", discordInteractionResponseCreateMessageWithSource, response.Type)
 	}
-	if response.Data == nil || response.Data.Flags != legacyMessageFlagEphemeral {
-		t.Fatalf("expected ephemeral legacy response, got %+v", response.Data)
+	if response.Data == nil || response.Data.Flags != discordMessageFlagEphemeral {
+		t.Fatalf("expected ephemeral discord response, got %+v", response.Data)
 	}
 	if len(response.Data.Embeds) != 1 || response.Data.Embeds[0].Title != "제목" || response.Data.Embeds[0].Description != "설명" || response.Data.Embeds[0].Color != 0x123456 {
-		t.Fatalf("unexpected legacy embed payload: %+v", response.Data.Embeds)
+		t.Fatalf("unexpected discord embed payload: %+v", response.Data.Embeds)
 	}
 }
 
@@ -690,9 +690,9 @@ func TestCommandMessageSpecDisgoPayloads(t *testing.T) {
 
 func TestCommandInteractionHandleApplicationCommandDataUsesInnerFallback(t *testing.T) {
 	handle := commandInteractionHandle{
-		inner: &legacyInteraction{
-			Type: legacyInteractionApplicationCommand,
-			Data: legacyApplicationCommandData{
+		inner: &discordInteraction{
+			Type: discordInteractionApplicationCommand,
+			Data: discordApplicationCommandData{
 				Name: "풀봇",
 			},
 		},
@@ -709,8 +709,8 @@ func TestCommandInteractionHandleApplicationCommandDataUsesInnerFallback(t *test
 
 func TestNewCommandInteractionHandleIdentityFromSessionUserCapturesSelfUserID(t *testing.T) {
 	session := newSessionWithUser("poolbot-user")
-	handle := newCommandInteractionHandleWithIdentity(&legacyInteractionCreate{
-		Interaction: &legacyInteraction{Type: legacyInteractionApplicationCommand},
+	handle := newCommandInteractionHandleWithIdentity(&discordInteractionCreate{
+		Interaction: &discordInteraction{Type: discordInteractionApplicationCommand},
 	}, session.State.User.ID)
 	if handle.selfUserID != "poolbot-user" {
 		t.Fatalf("expected self user id to be captured, got %q", handle.selfUserID)
@@ -718,8 +718,8 @@ func TestNewCommandInteractionHandleIdentityFromSessionUserCapturesSelfUserID(t 
 }
 
 func TestNewCommandInteractionHandleWithIdentityCapturesSelfUserID(t *testing.T) {
-	handle := newCommandInteractionHandleWithIdentity(&legacyInteractionCreate{
-		Interaction: &legacyInteraction{Type: legacyInteractionApplicationCommand},
+	handle := newCommandInteractionHandleWithIdentity(&discordInteractionCreate{
+		Interaction: &discordInteraction{Type: discordInteractionApplicationCommand},
 	}, "poolbot-user")
 	if handle.selfUserID != "poolbot-user" {
 		t.Fatalf("expected self user id to be captured, got %q", handle.selfUserID)
@@ -734,7 +734,7 @@ func TestCurrentBotUserIDHandlePrefersHandleSelfUserID(t *testing.T) {
 	}
 }
 
-func TestCurrentBotUserIDHandleDoesNotFallbackToLegacySessionWhenHandleIdentityMissing(t *testing.T) {
+func TestCurrentBotUserIDHandleDoesNotFallbackToDiscordSessionWhenHandleIdentityMissing(t *testing.T) {
 	b := newTestBot()
 	handle := commandInteractionHandle{}
 	if got := b.currentBotUserIDHandle(handle); got != "" {

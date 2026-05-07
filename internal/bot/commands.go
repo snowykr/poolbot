@@ -22,13 +22,14 @@ const (
 	autoCleanupUnknownOptionMessage = "알 수 없는 삭제 옵션입니다. 다시 시도해 주세요."
 )
 
-const legacyDeleteOptionPeriodic = "주기적 삭제"
+const discordDeleteOptionPeriodic = "주기적 삭제"
 
 const ttsVoiceSaveExternalMessage = "목소리 설정을 저장했어요. 이 설정은 /풀봇 tts 봇에서 PoolBot을 선택한 경우에만 적용돼요."
 
 const (
 	discordPermissionAdministrator  int64 = 1 << 3
 	discordPermissionManageMessages int64 = 1 << 13
+	discordPermissionManageRoles    int64 = 1 << 28
 )
 
 func ttsVoiceDisplayName(voiceKey string) string {
@@ -129,7 +130,7 @@ func (b *Bot) handlePoolBotCommandInvocationHandle(handle commandInteractionHand
 		target := newCleanupChannelTarget(channel)
 
 		switch req.Option {
-		case "비활성시 삭제", legacyDeleteOptionPeriodic:
+		case "비활성시 삭제", discordDeleteOptionPeriodic:
 			b.handleInactiveCleanupTargetHandle(handle, target, req.TimeStr)
 		case "타이머 삭제":
 			b.handleTimerCleanupTargetHandle(handle, target, req.TimeStr)
@@ -384,7 +385,7 @@ func (b *Bot) reconcileTimerQueueForConfigChangeTarget(channel cleanupChannelTar
 func (b *Bot) dispatchCommandCleanupRuntimeForCommandTarget(channel cleanupChannelTarget, mode string, interval int, lastActivity *time.Time, observedOwner *CleanupTask, generationHint int64) error {
 	if mode == CleanupModeInactive {
 		if observedOwner == nil && b.startInactiveCleanupRuntimeFn != nil {
-			return b.startInactiveCleanupRuntimeFn(channel.legacyChannel(), interval, lastActivity)
+			return b.startInactiveCleanupRuntimeFn(channel.discordChannel(), interval, lastActivity)
 		}
 
 		return b.startInactiveCleanupRuntimeWithGenerationHintTarget(channel, interval, lastActivity, observedOwner, generationHint)
@@ -688,7 +689,7 @@ func buildRolePermissionDeniedMessage(administratorLabel string, roleNames []str
 
 func (b *Bot) memberHasNamedRole(guildID string, memberRoleIDs []string, requiredRoles []string) bool {
 	for _, roleID := range memberRoleIDs {
-		guildRole, err := b.getRoleFromSession(nil, guildID, roleID)
+		guildRole, err := b.resolveGuildRole(guildID, roleID)
 		if err != nil {
 			continue
 		}
@@ -714,7 +715,7 @@ func (b *Bot) interactionMemberCanTargetRole(guildID string, memberPermissions i
 
 	highestPosition := 0
 	for _, memberRoleID := range memberRoleIDs {
-		memberRole, err := b.getRoleFromSession(nil, guildID, memberRoleID)
+		memberRole, err := b.resolveGuildRole(guildID, memberRoleID)
 		if err != nil {
 			return false, fmt.Errorf("failed to resolve requesting member role %s in guild %s: %w", memberRoleID, guildID, err)
 		}
@@ -728,24 +729,11 @@ func (b *Bot) interactionMemberCanTargetRole(guildID string, memberPermissions i
 
 func (b *Bot) respondWithEmbedHandle(handle commandInteractionHandle, title, description string, color int, ephemeral bool) {
 	spec := newCommandEmbedMessageSpec(title, description, color, ephemeral)
-	if handle.respondSpecFn != nil {
-		err := handle.respondSpecFn(spec, commandInteractionResponseCreateMessage)
-		if err != nil {
-			logger.Warn("Failed to send interaction response, retrying once: %v", err)
-			time.Sleep(RetryDelay)
-			if err := handle.respondSpecFn(spec, commandInteractionResponseCreateMessage); err != nil {
-				logger.Error("Failed to send interaction response after retry: %v", err)
-			}
-		}
-		return
-	}
-	response := spec.legacyInteractionResponse(commandInteractionResponseCreateMessage)
-
-	err := b.respondToInteractionHandle(handle, response)
+	err := b.respondToInteractionHandle(handle, spec, commandInteractionResponseCreateMessage)
 	if err != nil {
 		logger.Warn("Failed to send interaction response, retrying once: %v", err)
 		time.Sleep(RetryDelay)
-		if err := b.respondToInteractionHandle(handle, response); err != nil {
+		if err := b.respondToInteractionHandle(handle, spec, commandInteractionResponseCreateMessage); err != nil {
 			logger.Error("Failed to send interaction response after retry: %v", err)
 		}
 	}
@@ -753,25 +741,11 @@ func (b *Bot) respondWithEmbedHandle(handle commandInteractionHandle, title, des
 
 func (b *Bot) respondInteractionDeferredHandle(handle commandInteractionHandle) error {
 	spec := commandMessageSpec{Ephemeral: true}
-	if handle.respondSpecFn != nil {
-		err := handle.respondSpecFn(spec, commandInteractionResponseDeferredMessage)
-		if err != nil {
-			logger.Warn("Failed to send deferred response, retrying once: %v", err)
-			time.Sleep(RetryDelay)
-			if err := handle.respondSpecFn(spec, commandInteractionResponseDeferredMessage); err != nil {
-				logger.Error("Failed to send deferred response after retry: %v", err)
-				return err
-			}
-		}
-		return nil
-	}
-	response := spec.legacyInteractionResponse(commandInteractionResponseDeferredMessage)
-
-	err := b.respondToInteractionHandle(handle, response)
+	err := b.respondToInteractionHandle(handle, spec, commandInteractionResponseDeferredMessage)
 	if err != nil {
 		logger.Warn("Failed to send deferred response, retrying once: %v", err)
 		time.Sleep(RetryDelay)
-		if err := b.respondToInteractionHandle(handle, response); err != nil {
+		if err := b.respondToInteractionHandle(handle, spec, commandInteractionResponseDeferredMessage); err != nil {
 			logger.Error("Failed to send deferred response after retry: %v", err)
 			return err
 		}
@@ -784,30 +758,12 @@ func (b *Bot) followUpWithEmbedHandle(handle commandInteractionHandle, title, de
 		b.followUpWithEmbedHandleFn(handle, title, description, color)
 		return
 	}
-	if b.followUpWithEmbedFn != nil {
-		b.followUpWithEmbedFn(nil, handle.source, title, description, color)
-		return
-	}
-
 	spec := newCommandEmbedMessageSpec(title, description, color, true)
-	if handle.followupSpecFn != nil {
-		err := handle.followupSpecFn(spec)
-		if err != nil {
-			logger.Warn("Failed to send followup message, retrying once: %v", err)
-			time.Sleep(RetryDelay)
-			if err := handle.followupSpecFn(spec); err != nil {
-				logger.Error("Failed to send followup message after retry: %v", err)
-			}
-		}
-		return
-	}
-	params := spec.legacyWebhookParams()
-
-	_, err := b.createFollowupMessageHandle(handle, true, params)
+	_, err := b.createFollowupMessageHandle(handle, true, spec)
 	if err != nil {
 		logger.Warn("Failed to send followup message, retrying once: %v", err)
 		time.Sleep(RetryDelay)
-		if _, err := b.createFollowupMessageHandle(handle, true, params); err != nil {
+		if _, err := b.createFollowupMessageHandle(handle, true, spec); err != nil {
 			logger.Error("Failed to send followup message after retry: %v", err)
 		}
 	}
@@ -1183,7 +1139,7 @@ func (b *Bot) handleTTSChatRoleWithContextHandle(handle commandInteractionHandle
 		return
 	}
 
-	selectedRole, err := b.getRoleFromSession(nil, guildID, req.RoleID)
+	selectedRole, err := b.resolveGuildRole(guildID, req.RoleID)
 	if err != nil {
 		logger.Error("Failed to load TTS chat role %s for guild %s: %v", req.RoleID, guildID, err)
 		b.followUpWithEmbedHandle(handle, "❌ 오류", "역할을 찾는 중 오류가 발생했습니다.", 0xED4245)
@@ -1198,7 +1154,7 @@ func (b *Bot) handleTTSChatRoleWithContextHandle(handle commandInteractionHandle
 		return
 	}
 
-	hasManageRoles, assignable, err := b.canAssignRole(nil, guildID, selectedRole)
+	hasManageRoles, assignable, err := b.canAssignRole(guildID, selectedRole)
 	if err != nil {
 		logger.Error("Failed to validate TTS chat role %s for guild %s: %v", selectedRole.ID, guildID, err)
 		b.followUpWithEmbedHandle(handle, "❌ 오류", "채팅 역할을 검증하는 중 오류가 발생했습니다.", 0xED4245)

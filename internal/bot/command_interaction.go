@@ -2,10 +2,29 @@ package bot
 
 import "fmt"
 
-type commandApplicationCommandData = legacyApplicationCommandData
-type commandInteractionOption = legacyApplicationCommandDataOption
-type commandResolvedUser = legacyUser
-type commandResolvedMember = legacyMember
+type commandInteractionOptionType int
+
+type commandApplicationCommandData struct {
+	ID       string
+	Name     string
+	Options  []*commandInteractionOption
+	Resolved *commandApplicationCommandResolvedData
+}
+
+type commandApplicationCommandResolvedData struct {
+	Users   map[string]*commandResolvedUser
+	Members map[string]*commandResolvedMember
+}
+
+type commandInteractionOption struct {
+	Type    commandInteractionOptionType
+	Name    string
+	Value   any
+	Options []*commandInteractionOption
+}
+
+type commandResolvedUser = discordUser
+type commandResolvedMember = discordMember
 type commandInteractionResponseType string
 
 const (
@@ -14,18 +33,18 @@ const (
 )
 
 type commandInteractionHandle struct {
-	source          *legacyInteractionCreate
-	inner           *legacyInteraction
-	commandData     *legacyApplicationCommandData
+	source          *discordInteractionCreate
+	inner           *discordInteraction
+	commandData     *commandApplicationCommandData
 	contextOverride *poolBotInteractionContext
 	respondSpecFn   func(spec commandMessageSpec, responseType commandInteractionResponseType) error
-	followupSpecFn  func(spec commandMessageSpec) error
+	followupSpecFn  func(spec commandMessageSpec) (*discordMessage, error)
 	selfUserID      string
 	guildID         string
 	channelID       string
 }
 
-func newCommandInteractionHandleWithIdentity(i *legacyInteractionCreate, selfUserID string) commandInteractionHandle {
+func newCommandInteractionHandleWithIdentity(i *discordInteractionCreate, selfUserID string) commandInteractionHandle {
 	if i == nil {
 		return commandInteractionHandle{}
 	}
@@ -49,62 +68,110 @@ func newCommandInteractionHandleWithIdentity(i *legacyInteractionCreate, selfUse
 	}
 }
 
-func (b *Bot) onInteractionCreate(s *legacySession, i *legacyInteractionCreate) {
+func (b *Bot) onInteractionCreate(i *discordInteractionCreate) {
 	if i == nil {
 		return
 	}
-	interactionType := legacyInteractionType(0)
+	interactionType := discordInteractionType(0)
 	if i.Interaction != nil {
 		interactionType = i.Type
 	}
-	if interactionType != legacyInteractionApplicationCommand {
+	if interactionType != discordInteractionApplicationCommand {
 		return
 	}
 
-	b.handleApplicationCommandInteractionHandle(newCommandInteractionHandleWithIdentity(i, b.resolvedSessionBotUserID(s)))
+	b.handleApplicationCommandInteractionHandle(newCommandInteractionHandleWithIdentity(i, b.resolvedBotUserID()))
 }
 
-func (h commandInteractionHandle) applicationCommandData() (legacyApplicationCommandData, error) {
+func (h commandInteractionHandle) applicationCommandData() (commandApplicationCommandData, error) {
 	if h.commandData != nil {
 		return *h.commandData, nil
 	}
 	if h.source != nil {
-		return h.source.ApplicationCommandData(), nil
+		return newCommandApplicationCommandDataFromDiscord(h.source.ApplicationCommandData()), nil
 	}
 	if h.inner == nil {
-		return legacyApplicationCommandData{}, fmt.Errorf("interaction is nil")
+		return commandApplicationCommandData{}, fmt.Errorf("interaction is nil")
 	}
-	data, ok := h.inner.Data.(legacyApplicationCommandData)
-	if !ok {
-		return legacyApplicationCommandData{}, fmt.Errorf("interaction command data is unavailable")
+	switch data := h.inner.Data.(type) {
+	case commandApplicationCommandData:
+		return data, nil
+	case *commandApplicationCommandData:
+		if data != nil {
+			return *data, nil
+		}
+	case discordApplicationCommandData:
+		return newCommandApplicationCommandDataFromDiscord(data), nil
+	case *discordApplicationCommandData:
+		if data != nil {
+			return newCommandApplicationCommandDataFromDiscord(*data), nil
+		}
 	}
-	return data, nil
+	return commandApplicationCommandData{}, fmt.Errorf("interaction command data is unavailable")
 }
 
-func (s commandMessageSpec) legacyInteractionResponse(responseType any) *legacyInteractionResponse {
-	return &legacyInteractionResponse{
-		Type: resolveLegacyInteractionResponseType(responseType),
-		Data: &legacyInteractionResponseData{
-			Embeds: s.legacyEmbeds(),
-			Flags:  s.legacyFlags(),
+func newCommandApplicationCommandDataFromDiscord(data discordApplicationCommandData) commandApplicationCommandData {
+	return commandApplicationCommandData{
+		ID:       data.ID,
+		Name:     data.Name,
+		Options:  newCommandInteractionOptionsFromDiscord(data.Options),
+		Resolved: newCommandApplicationCommandResolvedDataFromDiscord(data.Resolved),
+	}
+}
+
+func newCommandApplicationCommandResolvedDataFromDiscord(resolved *discordApplicationCommandInteractionDataResolved) *commandApplicationCommandResolvedData {
+	if resolved == nil {
+		return nil
+	}
+	return &commandApplicationCommandResolvedData{
+		Users:   resolved.Users,
+		Members: resolved.Members,
+	}
+}
+
+func newCommandInteractionOptionsFromDiscord(options []*discordApplicationCommandDataOption) []*commandInteractionOption {
+	if len(options) == 0 {
+		return nil
+	}
+	converted := make([]*commandInteractionOption, 0, len(options))
+	for _, option := range options {
+		if option == nil {
+			continue
+		}
+		converted = append(converted, &commandInteractionOption{
+			Type:    commandInteractionOptionType(option.Type),
+			Name:    option.Name,
+			Value:   option.Value,
+			Options: newCommandInteractionOptionsFromDiscord(option.Options),
+		})
+	}
+	return converted
+}
+
+func (s commandMessageSpec) discordInteractionResponse(responseType any) *discordInteractionResponse {
+	return &discordInteractionResponse{
+		Type: resolveDiscordInteractionResponseType(responseType),
+		Data: &discordInteractionResponseData{
+			Embeds: s.discordEmbeds(),
+			Flags:  s.discordFlags(),
 		},
 	}
 }
 
-func (s commandMessageSpec) legacyWebhookParams() *legacyWebhookParams {
-	return &legacyWebhookParams{
-		Embeds: s.legacyEmbeds(),
-		Flags:  s.legacyFlags(),
+func (s commandMessageSpec) discordWebhookParams() *discordWebhookParams {
+	return &discordWebhookParams{
+		Embeds: s.discordEmbeds(),
+		Flags:  s.discordFlags(),
 	}
 }
 
-func (s commandMessageSpec) legacyEmbeds() []*legacyMessageEmbed {
+func (s commandMessageSpec) discordEmbeds() []*discordMessageEmbed {
 	if len(s.Embeds) == 0 {
 		return nil
 	}
-	embeds := make([]*legacyMessageEmbed, 0, len(s.Embeds))
+	embeds := make([]*discordMessageEmbed, 0, len(s.Embeds))
 	for _, embed := range s.Embeds {
-		embeds = append(embeds, &legacyMessageEmbed{
+		embeds = append(embeds, &discordMessageEmbed{
 			Title:       embed.Title,
 			Description: embed.Description,
 			Color:       embed.Color,
@@ -113,31 +180,31 @@ func (s commandMessageSpec) legacyEmbeds() []*legacyMessageEmbed {
 	return embeds
 }
 
-func (s commandMessageSpec) legacyFlags() legacyMessageFlags {
+func (s commandMessageSpec) discordFlags() discordMessageFlags {
 	if s.Ephemeral {
-		return legacyMessageFlagEphemeral
+		return discordMessageFlagEphemeral
 	}
 	return 0
 }
 
-func resolveLegacyInteractionResponseType(responseType any) legacyInteractionResponseType {
+func resolveDiscordInteractionResponseType(responseType any) discordInteractionResponseType {
 	switch typed := responseType.(type) {
 	case commandInteractionResponseType:
-		return typed.legacy()
-	case legacyInteractionResponseType:
+		return typed.discord()
+	case discordInteractionResponseType:
 		return typed
 	default:
-		return legacyInteractionResponseCreateMessageWithSource
+		return discordInteractionResponseCreateMessageWithSource
 	}
 }
 
-func (t commandInteractionResponseType) legacy() legacyInteractionResponseType {
+func (t commandInteractionResponseType) discord() discordInteractionResponseType {
 	switch t {
 	case commandInteractionResponseCreateMessage:
-		return legacyInteractionResponseCreateMessageWithSource
+		return discordInteractionResponseCreateMessageWithSource
 	case commandInteractionResponseDeferredMessage:
-		return legacyInteractionResponseDeferredMessageWithSource
+		return discordInteractionResponseDeferredMessageWithSource
 	default:
-		return legacyInteractionResponseCreateMessageWithSource
+		return discordInteractionResponseCreateMessageWithSource
 	}
 }
