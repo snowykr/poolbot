@@ -215,15 +215,15 @@ func TestTTSUserVoiceCacheInvalidationAfterVoiceWrites(t *testing.T) {
 
 func TestTTSPlaybackRevalidationForcedRefreshOnce(t *testing.T) {
 	b := newTestBot()
-	session := &legacySession{State: newLegacyState()}
-	session.State.User = &legacyUser{ID: "poolbot", Username: "PoolBot"}
+	session := &discordSession{State: newDiscordState()}
+	session.State.User = &discordUser{ID: "poolbot", Username: "PoolBot"}
 	bindTestDiscordSession(b, session)
-	if err := session.State.GuildAdd(&legacyGuild{ID: "guild-1", VoiceStates: []*legacyVoiceState{{UserID: "author-1", ChannelID: "voice-1"}}}); err != nil {
+	if err := session.State.GuildAdd(&discordGuild{ID: "guild-1", VoiceStates: []*discordVoiceState{{UserID: "author-1", ChannelID: "voice-1"}}}); err != nil {
 		t.Fatalf("GuildAdd returned error: %v", err)
 	}
 	b.currentTTSTargetVoiceChannelIDFn = func(guildID string) string { return "voice-1" }
-	b.getCachedChannelFn = func(channelID string) (*legacyChannel, error) {
-		return &legacyChannel{ID: channelID, GuildID: "guild-1", Type: legacyChannelTypeGuildVoice}, nil
+	b.getCachedChannelFn = func(channelID string) (*discordChannel, error) {
+		return &discordChannel{ID: channelID, GuildID: "guild-1", Type: discordChannelTypeGuildVoice}, nil
 	}
 	staleBot := "poolbot"
 	b.ttsChannelConfigCache.set("guild-1", &models.TTSChannel{GuildID: "guild-1", ExternalBotUserID: &staleBot, ConfigGeneration: 1, Enabled: true})

@@ -155,8 +155,8 @@ func isEmptyTTSIngressPayload(payload ttsIngressPayload) bool {
 }
 
 type ttsIngressMessageHandle struct {
-	source      *legacyMessageCreate
-	message     *legacyMessage
+	source      *discordMessageCreate
+	message     *discordMessage
 	payload     ttsIngressPayload
 	guildID     string
 	channelID   string
@@ -168,7 +168,7 @@ type ttsIngressMessageHandle struct {
 	messageType ttsIngressMessageType
 }
 
-func newTTSIngressPayloadFromMessage(message *legacyMessage) ttsIngressPayload {
+func newTTSIngressPayloadFromMessage(message *discordMessage) ttsIngressPayload {
 	payload := ttsIngressPayload{
 		Content:         messageContentValue(message),
 		HasStickerItems: messageHasStickerItems(message),
@@ -196,7 +196,7 @@ func newTTSIngressPayloadFromMessage(message *legacyMessage) ttsIngressPayload {
 	return payload
 }
 
-func newTTSIngressMessageHandle(message *legacyMessageCreate) ttsIngressMessageHandle {
+func newTTSIngressMessageHandle(message *discordMessageCreate) ttsIngressMessageHandle {
 	rawMessage := messageCreateMessage(message)
 	return ttsIngressMessageHandle{
 		source:      message,
@@ -213,7 +213,7 @@ func newTTSIngressMessageHandle(message *legacyMessageCreate) ttsIngressMessageH
 	}
 }
 
-func (b *Bot) handleTTSIngress(m *legacyMessageCreate) {
+func (b *Bot) handleTTSIngress(m *discordMessageCreate) {
 	b.handleTTSIngressHandle(newTTSIngressMessageHandle(m))
 }
 
@@ -253,7 +253,7 @@ func (b *Bot) handleTTSIngressHandle(handle ttsIngressMessageHandle) {
 	logTTSEvent(ttsLogLevelDebug, ttsLogEventAdmission, ttsLogOutcomeAccept, ttsLogReasonAccepted, ttsPlaybackLogFields(job, nil))
 }
 
-func (b *Bot) buildTTSIngressJob(m *legacyMessageCreate) (*ttsIngressJob, ttsIngressDropReason, *ttsIngressDropLogContext, error) {
+func (b *Bot) buildTTSIngressJob(m *discordMessageCreate) (*ttsIngressJob, ttsIngressDropReason, *ttsIngressDropLogContext, error) {
 	return b.buildTTSIngressJobHandle(newTTSIngressMessageHandle(m))
 }
 
@@ -343,7 +343,7 @@ func (b *Bot) buildTTSIngressJobHandle(handle ttsIngressMessageHandle) (*ttsIngr
 	if authorID == "" {
 		return nil, ttsIngressDropReasonSystem, nil, nil
 	}
-	voiceState := func() *legacyVoiceState {
+	voiceState := func() *discordVoiceState {
 		guild := b.ownedGuildState(guildID)
 		if !hasGuild(guild) {
 			return nil
@@ -394,8 +394,8 @@ func (b *Bot) buildTTSIngressJobHandle(handle ttsIngressMessageHandle) (*ttsIngr
 	}, "", nil, nil
 }
 
-func (b *Bot) ownedGuildState(guildID string) *legacyGuild {
-	guild, err := b.resolvedStateGuild(nil, guildID)
+func (b *Bot) ownedGuildState(guildID string) *discordGuild {
+	guild, err := b.resolvedStateGuild(guildID)
 	if err != nil {
 		return nil
 	}
@@ -413,7 +413,7 @@ func (b *Bot) isAllowedTTSE2EBotAuthor(userID string) bool {
 	return strings.TrimSpace(userID) == allowedUserID
 }
 
-func (b *Bot) normalizeTTSMessageContent(guildID string, message *legacyMessage) string {
+func (b *Bot) normalizeTTSMessageContent(guildID string, message *discordMessage) string {
 	return b.normalizeTTSMessageContentPayload(guildID, newTTSIngressPayloadFromMessage(message))
 }
 
@@ -482,7 +482,7 @@ func (b *Bot) replaceTTSChannelMentionsPayload(content string, payload ttsIngres
 }
 
 func (b *Bot) replaceTTSRoleMentions(guildID, content string) string {
-	roleByID := make(map[string]*legacyRole)
+	roleByID := make(map[string]*discordRole)
 	if guild := b.ownedGuildState(guildID); guild != nil {
 		for _, role := range guildRoles(guild) {
 			if role == nil {
@@ -508,12 +508,12 @@ func (b *Bot) replaceTTSRoleMentions(guildID, content string) string {
 }
 
 func (b *Bot) replaceTTSUserMentionsPayload(guildID, content string, payload ttsIngressPayload) string {
-	mentionedUsers := make(map[string]*legacyUser, len(payload.Mentions))
+	mentionedUsers := make(map[string]*discordUser, len(payload.Mentions))
 	for _, user := range payload.Mentions {
 		if strings.TrimSpace(user.ID) == "" {
 			continue
 		}
-		mentionedUsers[strings.TrimSpace(user.ID)] = &legacyUser{ID: user.ID, Username: user.Username}
+		mentionedUsers[strings.TrimSpace(user.ID)] = &discordUser{ID: user.ID, Username: user.Username}
 	}
 
 	return ttsIngressUserMentionPattern.ReplaceAllStringFunc(content, func(raw string) string {
@@ -531,15 +531,15 @@ func (b *Bot) replaceTTSUserMentionsPayload(guildID, content string, payload tts
 	})
 }
 
-func (b *Bot) ownedGuildMemberState(guildID, userID string) *legacyMember {
-	member, err := b.resolvedStateMember(nil, guildID, userID)
+func (b *Bot) ownedGuildMemberState(guildID, userID string) *discordMember {
+	member, err := b.resolvedStateMember(guildID, userID)
 	if err != nil {
 		return nil
 	}
 	return member
 }
 
-func (b *Bot) cacheOwnedGuildMemberState(guildID string, member *legacyMember) error {
+func (b *Bot) cacheOwnedGuildMemberState(guildID string, member *discordMember) error {
 	if !hasMember(member) {
 		return nil
 	}
@@ -553,7 +553,7 @@ func (b *Bot) cacheOwnedGuildMemberState(guildID string, member *legacyMember) e
 	return cache.MemberAdd(member)
 }
 
-func (b *Bot) ttsIngressDisplayNameForUser(guildID, userID string, user *legacyUser) string {
+func (b *Bot) ttsIngressDisplayNameForUser(guildID, userID string, user *discordUser) string {
 	if member := b.ownedGuildMemberState(guildID, userID); member != nil {
 		if nick := memberNick(member); nick != "" {
 			return nick
@@ -594,15 +594,15 @@ func normalizeRuntimeTTSVoiceKey(voiceKey string) string {
 }
 
 func (b *Bot) hasOwnedDiscordState() bool {
-	return b.resolveDiscordStateCache(nil) != nil
+	return b.resolveDiscordStateCache() != nil
 }
 
 func (b *Bot) ownedBotUserID() string {
-	return b.resolvedSessionBotUserID(nil)
+	return b.resolvedBotUserID()
 }
 
-func (b *Bot) resolvedSessionBotUserID(session *legacySession) string {
-	cache := b.resolveDiscordStateCache(session)
+func (b *Bot) resolvedBotUserID() string {
+	cache := b.resolveDiscordStateCache()
 	if cache == nil {
 		return ""
 	}
@@ -663,7 +663,7 @@ func (b *Bot) ttsIngressDropLogFieldsHandle(handle ttsIngressMessageHandle, drop
 	return fields
 }
 
-func ttsIngressFindVoiceState(voiceStates []*legacyVoiceState, userID string) *legacyVoiceState {
+func ttsIngressFindVoiceState(voiceStates []*discordVoiceState, userID string) *discordVoiceState {
 	userID = strings.TrimSpace(userID)
 	for _, voiceState := range voiceStates {
 		if voiceState == nil {

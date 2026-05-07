@@ -219,8 +219,8 @@ func TestTTSSessionManagerLogsStaleQueuedJobDrops(t *testing.T) {
 			logs := captureBotLogs(t, func() {
 				b := newTestBot()
 				b.config = &config.Config{TTSPlaybackIdleTimeout: time.Hour, TTSQueueCapacityPerGuild: 2}
-				session := &legacySession{State: newLegacyState()}
-				session.State.User = &legacyUser{ID: "poolbot", Username: "PoolBot"}
+				session := &discordSession{State: newDiscordState()}
+				session.State.User = &discordUser{ID: "poolbot", Username: "PoolBot"}
 				bindTestDiscordSession(b, session)
 
 				selectedBotUserID := "poolbot"
@@ -295,12 +295,12 @@ func TestHandleTTSIngressLogsAdmissionDropsAtDebugLevel(t *testing.T) {
 			return &models.TTSChannel{GuildID: guildID, ChannelID: &ttsChannelID, ExternalBotUserID: &selectedBotUserID, Enabled: true}, nil
 		}
 
-		b.handleTTSIngress(&legacyMessageCreate{Message: &legacyMessage{
+		b.handleTTSIngress(&discordMessageCreate{Message: &discordMessage{
 			ID:        "message-1",
 			GuildID:   "guild-1",
 			ChannelID: "tts-text",
 			Content:   "안녕",
-			Author:    &legacyUser{ID: "user-1", Username: "author"},
+			Author:    &discordUser{ID: "user-1", Username: "author"},
 		}})
 	})
 
@@ -321,12 +321,12 @@ func TestHandleTTSIngressSuppressesStructuredAdmissionDropsAtInfoLevel(t *testin
 			return &models.TTSChannel{GuildID: guildID, ChannelID: &ttsChannelID, ExternalBotUserID: &selectedBotUserID, Enabled: true}, nil
 		}
 
-		b.handleTTSIngress(&legacyMessageCreate{Message: &legacyMessage{
+		b.handleTTSIngress(&discordMessageCreate{Message: &discordMessage{
 			ID:        "message-1",
 			GuildID:   "guild-1",
 			ChannelID: "tts-text",
 			Content:   "안녕",
-			Author:    &legacyUser{ID: "user-1", Username: "author"},
+			Author:    &discordUser{ID: "user-1", Username: "author"},
 		}})
 	})
 
