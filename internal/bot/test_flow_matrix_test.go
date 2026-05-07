@@ -37,9 +37,9 @@ func TestFlowMatrixMarkdownTableStructure(t *testing.T) {
 			t.Fatalf("validate flow matrix: %v", err)
 		}
 		matrix := string(content)
-		for _, legacy := range []string{"외부봇", "male1", "male2", "female1", "female2"} {
-			if strings.Contains(matrix, legacy) {
-				t.Fatalf("expected flow matrix to omit legacy token %q", legacy)
+		for _, discord := range []string{"외부봇", "male1", "male2", "female1", "female2"} {
+			if strings.Contains(matrix, discord) {
+				t.Fatalf("expected flow matrix to omit discord token %q", discord)
 			}
 		}
 		for _, expected := range []string{
