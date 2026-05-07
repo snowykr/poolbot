@@ -253,11 +253,11 @@ func buildLatencyHarnessBotConfig(queueCapacity int) *config.Config {
 	return &config.Config{TTSPlaybackIdleTimeout: time.Hour, TTSQueueCapacityPerGuild: queueCapacity}
 }
 
-func buildLatencyHarnessDiscordSession(t *testing.T) *legacySession {
+func buildLatencyHarnessDiscordSession(t *testing.T) *discordSession {
 	t.Helper()
-	session := &legacySession{State: newLegacyState()}
-	session.State.User = &legacyUser{ID: "poolbot", Username: "PoolBot"}
-	if err := session.State.GuildAdd(&legacyGuild{ID: "guild-1"}); err != nil {
+	session := &discordSession{State: newDiscordState()}
+	session.State.User = &discordUser{ID: "poolbot", Username: "PoolBot"}
+	if err := session.State.GuildAdd(&discordGuild{ID: "guild-1"}); err != nil {
 		t.Fatalf("seed latency harness guild: %v", err)
 	}
 	return session

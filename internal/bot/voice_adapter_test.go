@@ -21,7 +21,7 @@ func TestOnVoiceStateUpdateForwardsToDisgoManagerBeforeMembershipGate(t *testing
 	b := newTestBot()
 	manager := &recordingDisgoVoiceManager{}
 	b.ttsDisgoVoiceManager = manager
-	b.onVoiceStateUpdate(nil, &legacyVoiceStateUpdate{VoiceState: &legacyVoiceState{GuildID: "1", UserID: "2", ChannelID: "3", SessionID: "session-1"}})
+	b.onVoiceStateUpdate(&discordVoiceStateUpdate{VoiceState: &discordVoiceState{GuildID: "1", UserID: "2", ChannelID: "3", SessionID: "session-1"}})
 	if manager.voiceStateUpdates != 1 {
 		t.Fatalf("expected one forwarded voice state update, got %d", manager.voiceStateUpdates)
 	}
@@ -37,7 +37,7 @@ func TestOnVoiceServerUpdateForwardsToDisgoManager(t *testing.T) {
 	b := newTestBot()
 	manager := &recordingDisgoVoiceManager{}
 	b.ttsDisgoVoiceManager = manager
-	b.onVoiceServerUpdate(nil, &legacyVoiceServerUpdate{GuildID: "7", Token: "token-1", Endpoint: "voice.discord.test"})
+	b.onVoiceServerUpdate(&discordVoiceServerUpdate{GuildID: "7", Token: "token-1", Endpoint: "voice.discord.test"})
 	if manager.voiceServerUpdates != 1 {
 		t.Fatalf("expected one forwarded voice server update, got %d", manager.voiceServerUpdates)
 	}
@@ -157,14 +157,17 @@ func TestTTSVoiceAdapterUsesDisgoManagerWhenAvailable(t *testing.T) {
 
 func TestOnReadyInitializesDisgoVoiceManager(t *testing.T) {
 	b := newTestBot()
-	session := &legacySession{State: &legacyState{Ready: legacyReady{User: &legacyUser{ID: "1", Username: "poolbot"}}}}
-	bindTestDiscordSession(b, session)
+	caches := disgocache.New()
+	caches.SetSelfUser(disgodiscord.OAuth2User{User: disgodiscord.User{ID: snowflake.ID(1), Username: "poolbot", Bot: true}})
+	client := &disgobot.Client{Caches: caches}
+	b.runtime = newDisgoRuntime(client)
+	b.stateCache = newDisgoStateCache(client)
 	b.registerGlobalCommandsFn = func(string, []commandSpec) ([]registeredCommand, error) {
 		return []registeredCommand{}, nil
 	}
 	b.getAllEnabledChannelsFn = func() ([]*models.Channel, error) { return nil, nil }
 
-	b.onReady(session, &legacyReady{})
+	b.onReady(&discordReady{})
 
 	if b.getTTSDisgoVoiceManager() == nil {
 		t.Fatal("expected onReady to initialize disgo voice manager")
@@ -208,9 +211,9 @@ func TestTTSVoiceAdapterMapsDisgoPlaybackObservability(t *testing.T) {
 	}
 }
 
-func TestTTSVoiceAdapterFallsBackToLegacyDiscordVoiceAndLogsWhenDisgoManagerUnavailable(t *testing.T) {
+func TestTTSVoiceAdapterReportsUnavailableWhenDisgoManagerUnavailable(t *testing.T) {
 	b := newTestBot()
-	bindTestDiscordSession(b, &legacySession{})
+	bindTestDiscordSession(b, &discordSession{})
 	var adapter voiceAdapter
 	logs := captureBotLogsAtLevel(t, "info", func() {
 		adapter = b.ttsVoiceAdapter()
@@ -223,10 +226,10 @@ func TestTTSVoiceAdapterFallsBackToLegacyDiscordVoiceAndLogsWhenDisgoManagerUnav
 	}
 	for _, want := range []string{
 		"TTS disgo voice manager unavailable",
-		"legacy fallback disabled",
+		"voice playback disabled",
 	} {
 		if !strings.Contains(logs, want) {
-			t.Fatalf("expected fallback log to contain %q, got %q", want, logs)
+			t.Fatalf("expected unavailable log to contain %q, got %q", want, logs)
 		}
 	}
 	if _, err := adapter.Join(context.Background(), "guild-1", "voice-1", false, false); !errors.Is(err, errTTSDisgoVoiceManagerUnavailable) {
@@ -326,17 +329,19 @@ func (c *recordingDisgoConnection) PlaybackObservabilitySnapshot() disgovoice.Pl
 
 func (c *recordingDisgoConnection) Disconnect() error { return nil }
 
-func TestInitTTSDisgoVoiceManagerUsesRuntimeWithoutOwnedSession(t *testing.T) {
+func TestInitTTSDisgoVoiceManagerUsesDisgoRuntimeWithoutOwnedSession(t *testing.T) {
 	b := newTestBot()
-	session := &legacySession{State: &legacyState{Ready: legacyReady{User: &legacyUser{ID: "1", Username: "poolbot"}}}}
-	b.runtime = newLegacyRuntime(session)
-	b.stateCache = newLegacyStateCache(session)
+	caches := disgocache.New()
+	caches.SetSelfUser(disgodiscord.OAuth2User{User: disgodiscord.User{ID: snowflake.ID(1), Username: "poolbot", Bot: true}})
+	client := &disgobot.Client{Caches: caches}
+	b.runtime = newDisgoRuntime(client)
+	b.stateCache = newDisgoStateCache(client)
 
 	if err := b.initTTSDisgoVoiceManager(); err != nil {
 		t.Fatalf("initTTSDisgoVoiceManager returned error: %v", err)
 	}
 	if b.getTTSDisgoVoiceManager() == nil {
-		t.Fatal("expected runtime-only bot to initialize disgo voice manager")
+		t.Fatal("expected disgo runtime-only bot to initialize disgo voice manager")
 	}
 }
 

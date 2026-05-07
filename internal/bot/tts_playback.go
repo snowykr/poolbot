@@ -998,7 +998,7 @@ func (b *Bot) ttsVoiceAdapter() voiceAdapter {
 	if manager := b.getTTSDisgoVoiceManager(); manager != nil {
 		return newDisgoVoiceAdapter(manager)
 	}
-	logger.Warn("TTS disgo voice manager unavailable; legacy fallback disabled")
+	logger.Warn("TTS disgo voice manager unavailable; voice playback disabled")
 	return &unavailableVoiceAdapter{err: errTTSDisgoVoiceManagerUnavailable}
 }
 
@@ -1111,7 +1111,7 @@ func (b *Bot) ownedBotChannelPermissions(channelID string) (int64, error) {
 	}
 	botUserID := b.ownedBotUserID()
 	if botUserID == "" {
-		return 0, fmt.Errorf("tts playback discord session state is unavailable")
+		return 0, fmt.Errorf("tts playback discord state cache is unavailable")
 	}
 	return cache.UserChannelPermissions(botUserID, channelID)
 }

@@ -57,11 +57,11 @@ func runTransportBackedVoiceAdapterOpusForwarding(t *testing.T) {
 		t.Fatalf("expected multiple opus packets from canned WAV, got %d", len(packets))
 	}
 	opusSend := make(chan []byte, len(packets))
-	voice := &legacyVoiceConnection{GuildID: "guild-1", OpusSend: opusSend}
+	voice := &discordVoiceConnection{GuildID: "guild-1", OpusSend: opusSend}
 	setPlaybackProofVoiceDeadChannel(t, voice, make(chan struct{}))
 
 	session := &playbackProofJoinSession{}
-	session.joinVoiceFunc = func(ctx context.Context, guildID, channelID string, mute, deaf bool) (*legacyVoiceConnection, error) {
+	session.joinVoiceFunc = func(ctx context.Context, guildID, channelID string, mute, deaf bool) (*discordVoiceConnection, error) {
 		if ctx == nil {
 			t.Fatal("expected non-nil voice join context")
 		}
@@ -287,9 +287,9 @@ func TestTTSPlaybackManagerDiagnosticForceReconnectsWarmConnection(t *testing.T)
 		joined := joins[0]
 		joins = joins[1:]
 		if joined == conn2 {
-			b.onVoiceStateUpdate(nil, &legacyVoiceStateUpdate{
-				VoiceState:   &legacyVoiceState{GuildID: "guild-1", UserID: "poolbot", ChannelID: ""},
-				BeforeUpdate: &legacyVoiceState{GuildID: "guild-1", UserID: "poolbot", ChannelID: "voice-1"},
+			b.onVoiceStateUpdate(&discordVoiceStateUpdate{
+				VoiceState:   &discordVoiceState{GuildID: "guild-1", UserID: "poolbot", ChannelID: ""},
+				BeforeUpdate: &discordVoiceState{GuildID: "guild-1", UserID: "poolbot", ChannelID: "voice-1"},
 			})
 		}
 		return joined, nil
@@ -427,9 +427,9 @@ func TestTTSPlaybackDiagnosticReconnectLogsAttemptMetadata(t *testing.T) {
 			joined := joins[0]
 			joins = joins[1:]
 			if joined == conn2 {
-				b.onVoiceStateUpdate(nil, &legacyVoiceStateUpdate{
-					VoiceState:   &legacyVoiceState{GuildID: "guild-1", UserID: "poolbot", ChannelID: ""},
-					BeforeUpdate: &legacyVoiceState{GuildID: "guild-1", UserID: "poolbot", ChannelID: "voice-1"},
+				b.onVoiceStateUpdate(&discordVoiceStateUpdate{
+					VoiceState:   &discordVoiceState{GuildID: "guild-1", UserID: "poolbot", ChannelID: ""},
+					BeforeUpdate: &discordVoiceState{GuildID: "guild-1", UserID: "poolbot", ChannelID: "voice-1"},
 				})
 			}
 			return joined, nil
@@ -2548,9 +2548,9 @@ func TestTTSPlaybackBufferedUsesRealTransportConnectionWithPreSpeak(t *testing.T
 			}
 		}
 	}()
-	voice := &legacyVoiceConnection{GuildID: "guild-1", OpusSend: opusSend}
+	voice := &discordVoiceConnection{GuildID: "guild-1", OpusSend: opusSend}
 	setPlaybackProofVoiceDeadChannel(t, voice, make(chan struct{}))
-	joinSession := &transportJoinSession{joinVoiceFunc: func(ctx context.Context, guildID, channelID string, mute, deaf bool) (*legacyVoiceConnection, error) {
+	joinSession := &transportJoinSession{joinVoiceFunc: func(ctx context.Context, guildID, channelID string, mute, deaf bool) (*discordVoiceConnection, error) {
 		return voice, nil
 	}}
 	b.newTTSVoiceAdapterFn = func() voiceAdapter {
@@ -2591,9 +2591,9 @@ func TestTTSPlaybackStreamingUsesRealTransportConnectionWithPreSpeak(t *testing.
 			}
 		}
 	}()
-	voice := &legacyVoiceConnection{GuildID: "guild-1", OpusSend: opusSend}
+	voice := &discordVoiceConnection{GuildID: "guild-1", OpusSend: opusSend}
 	setPlaybackProofVoiceDeadChannel(t, voice, make(chan struct{}))
-	joinSession := &transportJoinSession{joinVoiceFunc: func(ctx context.Context, guildID, channelID string, mute, deaf bool) (*legacyVoiceConnection, error) {
+	joinSession := &transportJoinSession{joinVoiceFunc: func(ctx context.Context, guildID, channelID string, mute, deaf bool) (*discordVoiceConnection, error) {
 		return voice, nil
 	}}
 	b.newTTSVoiceAdapterFn = func() voiceAdapter {
@@ -2992,7 +2992,7 @@ func TestTTSPlaybackManagerClearsSessionWhenSidecarReadinessFails(t *testing.T) 
 
 func TestRunTTSPlaybackJobDropsWhenAuthorLeftTargetVoiceChannel(t *testing.T) {
 	b, synth, adapter, conn, currentConfig := newPlaybackTestBot(t)
-	setSessionGuildVoiceStates(t, b.runtime.Session(), "guild-1")
+	setSessionGuildVoiceStates(t, testRuntimeSession(b.runtime), "guild-1")
 
 	var playbackErr error
 	b.runTTSPlaybackJobFn = func(ctx context.Context, control *ttsSessionPlaybackControl, job *ttsIngressJob) error {
@@ -3025,7 +3025,7 @@ func TestRunTTSPlaybackJobDropsWhenAuthorLeftTargetVoiceChannel(t *testing.T) {
 
 func TestRunTTSPlaybackJobDropsWhenAuthorMovedOutOfTargetVoiceChannel(t *testing.T) {
 	b, synth, adapter, conn, currentConfig := newPlaybackTestBot(t)
-	setSessionGuildVoiceStates(t, b.runtime.Session(), "guild-1", &legacyVoiceState{GuildID: "guild-1", UserID: "author-1", ChannelID: "voice-2"})
+	setSessionGuildVoiceStates(t, testRuntimeSession(b.runtime), "guild-1", &discordVoiceState{GuildID: "guild-1", UserID: "author-1", ChannelID: "voice-2"})
 
 	var playbackErr error
 	b.runTTSPlaybackJobFn = func(ctx context.Context, control *ttsSessionPlaybackControl, job *ttsIngressJob) error {
@@ -3058,13 +3058,13 @@ func TestRunTTSPlaybackJobDropsWhenAuthorMovedOutOfTargetVoiceChannel(t *testing
 
 func TestRunTTSPlaybackJobDropsWhenTargetVoiceChannelIsStageChannel(t *testing.T) {
 	b, synth, adapter, conn, currentConfig := newPlaybackTestBot(t)
-	setSessionGuildVoiceStates(t, b.runtime.Session(), "guild-1", &legacyVoiceState{GuildID: "guild-1", UserID: "author-1", ChannelID: "stage-1"})
-	b.getCachedChannelFn = func(channelID string) (*legacyChannel, error) {
+	setSessionGuildVoiceStates(t, testRuntimeSession(b.runtime), "guild-1", &discordVoiceState{GuildID: "guild-1", UserID: "author-1", ChannelID: "stage-1"})
+	b.getCachedChannelFn = func(channelID string) (*discordChannel, error) {
 		switch channelID {
 		case "stage-1":
-			return &legacyChannel{ID: channelID, GuildID: "guild-1", Type: legacyChannelTypeGuildStageVoice}, nil
+			return &discordChannel{ID: channelID, GuildID: "guild-1", Type: discordChannelTypeGuildStageVoice}, nil
 		default:
-			return &legacyChannel{ID: channelID, GuildID: "guild-1", Type: legacyChannelTypeGuildVoice}, nil
+			return &discordChannel{ID: channelID, GuildID: "guild-1", Type: discordChannelTypeGuildVoice}, nil
 		}
 	}
 
@@ -3227,14 +3227,14 @@ func newPlaybackTestBotWithConnection(t *testing.T, conn voiceConnection) (*Bot,
 		OpusEncoderTimeout:     time.Second,
 		TTSPlaybackIdleTimeout: time.Hour,
 	}
-	session := &legacySession{State: newLegacyState()}
-	session.State.User = &legacyUser{ID: "poolbot", Username: "PoolBot"}
+	session := &discordSession{State: newDiscordState()}
+	session.State.User = &discordUser{ID: "poolbot", Username: "PoolBot"}
 	bindTestDiscordSession(b, session)
-	if err := session.State.GuildAdd(&legacyGuild{ID: "guild-1", VoiceStates: []*legacyVoiceState{{GuildID: "guild-1", UserID: "author-1", ChannelID: "voice-1"}}}); err != nil {
+	if err := session.State.GuildAdd(&discordGuild{ID: "guild-1", VoiceStates: []*discordVoiceState{{GuildID: "guild-1", UserID: "author-1", ChannelID: "voice-1"}}}); err != nil {
 		t.Fatalf("failed to seed guild state: %v", err)
 	}
-	b.getCachedChannelFn = func(channelID string) (*legacyChannel, error) {
-		return &legacyChannel{ID: channelID, GuildID: "guild-1", Type: legacyChannelTypeGuildVoice}, nil
+	b.getCachedChannelFn = func(channelID string) (*discordChannel, error) {
+		return &discordChannel{ID: channelID, GuildID: "guild-1", Type: discordChannelTypeGuildVoice}, nil
 	}
 	b.checkTTSPlaybackPermissionsFn = func(guildID, channelID string) error {
 		return nil
@@ -3734,7 +3734,7 @@ func playbackProofCommandContext(t *testing.T) func(context.Context, string, ...
 type playbackProofJoinSession struct {
 	mu            sync.Mutex
 	joinCalls     []playbackProofJoinCall
-	joinVoiceFunc func(ctx context.Context, guildID, channelID string, mute, deaf bool) (*legacyVoiceConnection, error)
+	joinVoiceFunc func(ctx context.Context, guildID, channelID string, mute, deaf bool) (*discordVoiceConnection, error)
 }
 
 type playbackProofJoinCall struct {
@@ -3745,10 +3745,10 @@ type playbackProofJoinCall struct {
 }
 
 type transportJoinSession struct {
-	joinVoiceFunc func(ctx context.Context, guildID, channelID string, mute, deaf bool) (*legacyVoiceConnection, error)
+	joinVoiceFunc func(ctx context.Context, guildID, channelID string, mute, deaf bool) (*discordVoiceConnection, error)
 }
 
-func (s *transportJoinSession) ChannelVoiceJoin(ctx context.Context, guildID, channelID string, mute, deaf bool) (*legacyVoiceConnection, error) {
+func (s *transportJoinSession) ChannelVoiceJoin(ctx context.Context, guildID, channelID string, mute, deaf bool) (*discordVoiceConnection, error) {
 	if s != nil && s.joinVoiceFunc != nil {
 		return s.joinVoiceFunc(ctx, guildID, channelID, mute, deaf)
 	}
@@ -3756,7 +3756,7 @@ func (s *transportJoinSession) ChannelVoiceJoin(ctx context.Context, guildID, ch
 }
 
 type testVoiceJoinSession interface {
-	ChannelVoiceJoin(ctx context.Context, guildID, channelID string, mute, deaf bool) (*legacyVoiceConnection, error)
+	ChannelVoiceJoin(ctx context.Context, guildID, channelID string, mute, deaf bool) (*discordVoiceConnection, error)
 }
 
 type transportBackedVoiceAdapter struct {
@@ -3789,7 +3789,7 @@ func (a *transportBackedVoiceAdapter) Join(ctx context.Context, guildID, channel
 }
 
 type transportBackedVoiceConnection struct {
-	voice          *legacyVoiceConnection
+	voice          *discordVoiceConnection
 	guildID        string
 	channelID      string
 	forcePreSignal bool
@@ -3911,7 +3911,7 @@ func (c *preSpeakSensitiveVoiceConnection) PendingOpusFrames() int {
 	return 0
 }
 
-func (s *playbackProofJoinSession) ChannelVoiceJoin(ctx context.Context, guildID, channelID string, mute, deaf bool) (*legacyVoiceConnection, error) {
+func (s *playbackProofJoinSession) ChannelVoiceJoin(ctx context.Context, guildID, channelID string, mute, deaf bool) (*discordVoiceConnection, error) {
 	s.mu.Lock()
 	s.joinCalls = append(s.joinCalls, playbackProofJoinCall{guildID: guildID, channelID: channelID, mute: mute, deaf: deaf})
 	joinVoiceFunc := s.joinVoiceFunc
@@ -3928,7 +3928,7 @@ func (s *playbackProofJoinSession) snapshotJoinCalls() []playbackProofJoinCall {
 	return append([]playbackProofJoinCall(nil), s.joinCalls...)
 }
 
-func setPlaybackProofVoiceDeadChannel(t *testing.T, voice *legacyVoiceConnection, dead <-chan struct{}) {
+func setPlaybackProofVoiceDeadChannel(t *testing.T, voice *discordVoiceConnection, dead <-chan struct{}) {
 	t.Helper()
 	field := reflect.ValueOf(voice).Elem().FieldByName("Dead")
 	if !field.IsValid() {
