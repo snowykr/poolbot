@@ -32,7 +32,7 @@ func wireNoopExpiryWorkerProcessingHooks(b *Bot) {
 func TestExpiryWorkerLifecycleStartsOnceAndStops(t *testing.T) {
 	b := newTestBot()
 	wireNoopExpiryWorkerProcessingHooks(b)
-	session := &legacySession{State: &legacyState{Ready: legacyReady{User: &legacyUser{ID: "bot-1", Username: "poolbot"}}}}
+	session := &discordSession{State: &discordState{Ready: discordReady{User: &discordUser{ID: "bot-1", Username: "poolbot"}}}}
 	bindTestDiscordSession(b, session)
 	b.registerGlobalCommandsFn = func(string, []commandSpec) ([]registeredCommand, error) {
 		return []registeredCommand{}, nil
@@ -64,7 +64,7 @@ func TestExpiryWorkerLifecycleStartsOnceAndStops(t *testing.T) {
 		return 0, nil
 	}
 
-	b.onReady(session, &legacyReady{})
+	b.onReady(&discordReady{})
 
 	select {
 	case <-started:
@@ -72,7 +72,7 @@ func TestExpiryWorkerLifecycleStartsOnceAndStops(t *testing.T) {
 		t.Fatal("expected expiry worker to start after ready")
 	}
 
-	b.onReady(session, &legacyReady{})
+	b.onReady(&discordReady{})
 	time.Sleep(25 * time.Millisecond)
 
 	if got := atomic.LoadInt32(&nextDueCalls); got != 1 {
@@ -91,7 +91,7 @@ func TestExpiryWorkerLifecycleStartsOnceAndStops(t *testing.T) {
 func TestOnReadyStartsExpiryWorkerEvenWhenLoadPersistentDataFails(t *testing.T) {
 	b := newTestBot()
 	wireNoopExpiryWorkerProcessingHooks(b)
-	session := &legacySession{State: &legacyState{Ready: legacyReady{User: &legacyUser{ID: "bot-1", Username: "poolbot"}}}}
+	session := &discordSession{State: &discordState{Ready: discordReady{User: &discordUser{ID: "bot-1", Username: "poolbot"}}}}
 	bindTestDiscordSession(b, session)
 	b.registerGlobalCommandsFn = func(string, []commandSpec) ([]registeredCommand, error) {
 		return []registeredCommand{}, nil
@@ -121,7 +121,7 @@ func TestOnReadyStartsExpiryWorkerEvenWhenLoadPersistentDataFails(t *testing.T) 
 		return 0, nil
 	}
 
-	b.onReady(session, &legacyReady{})
+	b.onReady(&discordReady{})
 
 	select {
 	case <-started:
@@ -140,7 +140,7 @@ func TestOnReadyStartsExpiryWorkerEvenWhenLoadPersistentDataFails(t *testing.T) 
 
 func TestOnReadySkipsExpiryWorkerWithoutDatabaseOrCoreHooks(t *testing.T) {
 	b := newTestBot()
-	session := &legacySession{State: &legacyState{Ready: legacyReady{User: &legacyUser{ID: "bot-1", Username: "poolbot"}}}}
+	session := &discordSession{State: &discordState{Ready: discordReady{User: &discordUser{ID: "bot-1", Username: "poolbot"}}}}
 	bindTestDiscordSession(b, session)
 	b.registerGlobalCommandsFn = func(string, []commandSpec) ([]registeredCommand, error) {
 		return []registeredCommand{}, nil
@@ -158,7 +158,7 @@ func TestOnReadySkipsExpiryWorkerWithoutDatabaseOrCoreHooks(t *testing.T) {
 		return false
 	}
 
-	b.onReady(session, &legacyReady{})
+	b.onReady(&discordReady{})
 
 	select {
 	case <-waitCalled:
@@ -795,13 +795,13 @@ func TestClassifyMessageDeleteErrorTreatsAmbiguous404AsPermanent(t *testing.T) {
 	}{
 		{
 			name: "nil discord payload",
-			err:  &legacyRESTError{Response: &http.Response{StatusCode: http.StatusNotFound}},
+			err:  &discordRESTError{Response: &http.Response{StatusCode: http.StatusNotFound}},
 		},
 		{
 			name: "zero discord code",
-			err: &legacyRESTError{
+			err: &discordRESTError{
 				Response: &http.Response{StatusCode: http.StatusNotFound},
-				Message:  &legacyAPIErrorMessage{Code: 0, Message: "not found"},
+				Message:  &discordAPIErrorMessage{Code: 0, Message: "not found"},
 			},
 		},
 	}
@@ -824,9 +824,9 @@ func TestExpiryWorkerRetriesOn429(t *testing.T) {
 	claimed := []*models.MessageExpiry{{ID: 1, ChannelID: "channel-1", MessageID: "101", ExpiresAt: now.Add(-time.Second), Attempts: 3, LeaseToken: &leaseToken}}
 
 	b.deleteSingleMessageFn = func(channelID, messageID string) error {
-		return &legacyRESTError{
+		return &discordRESTError{
 			Response: &http.Response{StatusCode: http.StatusTooManyRequests, Header: http.Header{"Retry-After": []string{"2.5"}}},
-			Message:  &legacyAPIErrorMessage{Code: 0, Message: "rate limited"},
+			Message:  &discordAPIErrorMessage{Code: 0, Message: "rate limited"},
 		}
 	}
 
@@ -865,9 +865,9 @@ func TestExpiryWorkerRetriesWithoutRetryHeader(t *testing.T) {
 	claimed := []*models.MessageExpiry{{ID: 1, ChannelID: "channel-1", MessageID: "101", ExpiresAt: now.Add(-time.Second), Attempts: 3, LeaseToken: &leaseToken}}
 
 	b.deleteSingleMessageFn = func(channelID, messageID string) error {
-		return &legacyRESTError{
+		return &discordRESTError{
 			Response: &http.Response{StatusCode: http.StatusTooManyRequests, Header: http.Header{}},
-			Message:  &legacyAPIErrorMessage{Code: 0, Message: "rate limited"},
+			Message:  &discordAPIErrorMessage{Code: 0, Message: "rate limited"},
 		}
 	}
 
@@ -906,9 +906,9 @@ func TestExpiryWorkerRetriesOnServerError(t *testing.T) {
 	claimed := []*models.MessageExpiry{{ID: 1, ChannelID: "channel-1", MessageID: "101", ExpiresAt: now.Add(-time.Second), Attempts: 2, LeaseToken: &leaseToken}}
 
 	b.deleteSingleMessageFn = func(channelID, messageID string) error {
-		return &legacyRESTError{
+		return &discordRESTError{
 			Response: &http.Response{StatusCode: http.StatusBadGateway},
-			Message:  &legacyAPIErrorMessage{Code: 0, Message: "bad gateway"},
+			Message:  &discordAPIErrorMessage{Code: 0, Message: "bad gateway"},
 		}
 	}
 
@@ -1026,7 +1026,7 @@ func TestExpiryWorkerMarksPermissionDeleteFailuresPermanent(t *testing.T) {
 	}{
 		{name: "missing access", err: terminalChannelLookupError(http.StatusForbidden, 50001, "Missing Access")},
 		{name: "missing permissions", err: terminalChannelLookupError(http.StatusForbidden, 50013, "Missing Permissions")},
-		{name: "generic forbidden", err: &legacyRESTError{Response: &http.Response{StatusCode: http.StatusForbidden}}},
+		{name: "generic forbidden", err: &discordRESTError{Response: &http.Response{StatusCode: http.StatusForbidden}}},
 	}
 
 	for _, test := range tests {
@@ -1908,12 +1908,12 @@ func TestExpiryWorkerDoesNotReleaseClaimedRowsWhenAppClockLags(t *testing.T) {
 }
 
 func TestClassifyDiscordAPIErrorParsesStatusCodeAPIErrorAndRetryAfter(t *testing.T) {
-	err := &legacyRESTError{
+	err := &discordRESTError{
 		Response: &http.Response{
 			StatusCode: http.StatusTooManyRequests,
 			Header:     http.Header{"Retry-After": []string{"1.75"}},
 		},
-		Message: &legacyAPIErrorMessage{Code: discordErrCodeMissingAccess, Message: "Missing Access"},
+		Message: &discordAPIErrorMessage{Code: discordErrCodeMissingAccess, Message: "Missing Access"},
 	}
 
 	info := classifyDiscordAPIError(err)
