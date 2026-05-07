@@ -20,7 +20,7 @@ PoolBot은 디스코드 채널에서 오래된 메시지를 자동으로 정리�
 ## Discord 의존성 공지
 
 - 현재 PoolBot의 기본 Discord gateway/backend 및 self TTS 음성 연결 경로는 `disgo` 기반입니다. self TTS 는 `internal/disgovoice` 를 통해 `github.com/disgoorg/disgo/voice` 와 `github.com/disgoorg/godave/golibdave` 로 Discord DAVE/E2EE 세션을 생성합니다.
-- `github.com/bwmarrin/discordgo` 의존성은 제거됐고, 남은 legacy 이벤트/테스트 호환 seam 은 저장소 내부의 SDK-neutral compat 모델을 사용합니다. production `New(...)` 기본 경로와 E2E probe 기본 backend 는 `disgo` 입니다.
+- `github.com/bwmarrin/discordgo` 의존성은 제거됐고, Discord 이벤트/테스트 seam 은 저장소 내부의 SDK-neutral boundary 모델과 disgo backend 를 사용합니다. production `New(...)` 기본 경로와 E2E probe 기본 backend 는 `disgo` 입니다.
 - 이 구성의 목적은 Discord non-stage voice call 의 DAVE/E2EE 요구사항과 `4017: E2EE/DAVE protocol required` 거부에 대응하면서 production TTS voice transport 를 disgo/godave 경로로 수렴시키는 것입니다.
 
 ## 설치 및 실행 방법
