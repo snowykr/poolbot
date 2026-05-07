@@ -27,9 +27,9 @@ import (
 )
 
 func terminalChannelLookupError(statusCode int, code int, message string) error {
-	return &legacyRESTError{
+	return &discordRESTError{
 		Response: &http.Response{StatusCode: statusCode},
-		Message:  &legacyAPIErrorMessage{Code: code, Message: message},
+		Message:  &discordAPIErrorMessage{Code: code, Message: message},
 	}
 }
 
@@ -82,27 +82,27 @@ func TestNewUsesDisgoBackendWithRequiredGatewayIntents(t *testing.T) {
 	}
 }
 
-func TestShouldSuppressLegacyLogSuppressesLowValueInfoNoise(t *testing.T) {
+func TestShouldSuppressDiscordLogSuppressesLowValueInfoNoise(t *testing.T) {
 	tests := []struct {
 		name     string
 		level    int
 		message  string
 		expected bool
 	}{
-		{name: "suppress called info", level: legacyLogInformational, message: "called", expected: true},
-		{name: "suppress done info", level: legacyLogInformational, message: "done", expected: true},
-		{name: "suppress exiting info", level: legacyLogInformational, message: "exiting", expected: true},
-		{name: "suppress voice channel start time update warning", level: legacyLogWarning, message: "unknown event: Op: 0, Seq: 14, Type: VOICE_CHANNEL_START_TIME_UPDATE, Data: {\"voice_start_time\":null}", expected: true},
-		{name: "suppress voice channel status update warning", level: legacyLogWarning, message: "unknown event: Op: 0, Seq: 15, Type: VOICE_CHANNEL_STATUS_UPDATE, Data: {\"status\":null}", expected: true},
-		{name: "keep other unknown event warnings", level: legacyLogWarning, message: "unknown event: Op: 0, Seq: 16, Type: SOME_FUTURE_EVENT, Data: {}", expected: false},
-		{name: "keep informative voice log", level: legacyLogInformational, message: "connecting to voice endpoint wss://example.discord.media", expected: false},
-		{name: "keep debug logs untouched", level: legacyLogDebug, message: "called", expected: false},
+		{name: "suppress called info", level: discordLogInformational, message: "called", expected: true},
+		{name: "suppress done info", level: discordLogInformational, message: "done", expected: true},
+		{name: "suppress exiting info", level: discordLogInformational, message: "exiting", expected: true},
+		{name: "suppress voice channel start time update warning", level: discordLogWarning, message: "unknown event: Op: 0, Seq: 14, Type: VOICE_CHANNEL_START_TIME_UPDATE, Data: {\"voice_start_time\":null}", expected: true},
+		{name: "suppress voice channel status update warning", level: discordLogWarning, message: "unknown event: Op: 0, Seq: 15, Type: VOICE_CHANNEL_STATUS_UPDATE, Data: {\"status\":null}", expected: true},
+		{name: "keep other unknown event warnings", level: discordLogWarning, message: "unknown event: Op: 0, Seq: 16, Type: SOME_FUTURE_EVENT, Data: {}", expected: false},
+		{name: "keep informative voice log", level: discordLogInformational, message: "connecting to voice endpoint wss://example.discord.media", expected: false},
+		{name: "keep debug logs untouched", level: discordLogDebug, message: "called", expected: false},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			if got := shouldSuppressLegacyGatewayLog(tt.level, tt.message); got != tt.expected {
-				t.Fatalf("shouldSuppressLegacyGatewayLog(%d, %q) = %t, want %t", tt.level, tt.message, got, tt.expected)
+			if got := shouldSuppressDiscordGatewayLog(tt.level, tt.message); got != tt.expected {
+				t.Fatalf("shouldSuppressDiscordGatewayLog(%d, %q) = %t, want %t", tt.level, tt.message, got, tt.expected)
 			}
 		})
 	}
@@ -264,13 +264,13 @@ func TestRemoveMemberRoleFallsBackToSession(t *testing.T) {
 	}))
 	defer server.Close()
 
-	originalGuildsEndpoint := legacyEndpointGuilds
-	defer func() { legacyEndpointGuilds = originalGuildsEndpoint }()
-	legacyEndpointGuilds = server.URL + "/guilds/"
+	originalGuildsEndpoint := discordEndpointGuilds
+	defer func() { discordEndpointGuilds = originalGuildsEndpoint }()
+	discordEndpointGuilds = server.URL + "/guilds/"
 
-	session, err := newLegacySession("Bot token")
+	session, err := newDiscordSession("Bot token")
 	if err != nil {
-		t.Fatalf("legacy.New returned error: %v", err)
+		t.Fatalf("discord.New returned error: %v", err)
 	}
 	session.Client = server.Client()
 
@@ -331,10 +331,10 @@ func TestOnReadyKeepsCleanupLoadAndAddsTTSStartupHook(t *testing.T) {
 		return false
 	}
 
-	session := &legacySession{State: &legacyState{Ready: legacyReady{User: &legacyUser{ID: "bot-user", Username: "poolbot"}}}}
+	session := &discordSession{State: &discordState{Ready: discordReady{User: &discordUser{ID: "bot-user", Username: "poolbot"}}}}
 	bindTestDiscordSession(b, session)
 
-	b.onReady(session, &legacyReady{Guilds: []*legacyGuild{{ID: "guild-1"}}})
+	b.onReady(&discordReady{Guilds: []*discordGuild{{ID: "guild-1"}}})
 
 	if !slices.Equal(order, []string{"commands", "cleanup", "tts"}) {
 		t.Fatalf("expected onReady order [commands cleanup tts], got %v", order)
@@ -356,7 +356,7 @@ func TestOnResumedReloadsPersistentTTSAccessData(t *testing.T) {
 		return nil
 	}
 
-	b.onResumed(nil, &legacyResumed{Trace: []string{"resume"}})
+	b.onResumed(&discordResumed{Trace: []string{"resume"}})
 
 	if loads != 1 {
 		t.Fatalf("expected resumed event to reload persistent TTS access data once, got %d", loads)
@@ -369,8 +369,8 @@ func TestOnResumedTTSAccessUsesCurrentSnapshotForCleanup(t *testing.T) {
 	botRoleID := "bot-holder"
 	chatRoleID := "role-chat"
 	session := newTTSReconcileSession(t, "guild-1",
-		[]*legacyMember{{GuildID: "guild-1", User: &legacyUser{ID: "tracked-user"}, Roles: []string{chatRoleID}}},
-		[]*legacyVoiceState{},
+		[]*discordMember{{GuildID: "guild-1", User: &discordUser{ID: "tracked-user"}, Roles: []string{chatRoleID}}},
+		[]*discordVoiceState{},
 	)
 	bindTestDiscordSession(b, session)
 	b.listAllTTSChannelConfigsFn = func() ([]*models.TTSChannel, error) {
@@ -412,7 +412,7 @@ func TestOnResumedTTSAccessUsesCurrentSnapshotForCleanup(t *testing.T) {
 		return nil
 	}
 
-	b.onResumed(session, &legacyResumed{Trace: []string{"resume"}})
+	b.onResumed(&discordResumed{Trace: []string{"resume"}})
 
 	if !removed {
 		t.Fatal("expected resumed TTS access reconcile to use the current snapshot and clean up stale tracked grant")
@@ -425,12 +425,12 @@ func TestOnResumedTTSAccessUsesCurrentSnapshotForCleanup(t *testing.T) {
 func TestReconcileTTSAccessBotChannelGrantsHumanOccupantsOnly(t *testing.T) {
 	b := newTestBot()
 	session := newTTSReconcileSession(t, "guild-1",
-		[]*legacyMember{
-			{GuildID: "guild-1", User: &legacyUser{ID: "bot-holder", Bot: true}, Roles: []string{"role-bot"}},
-			{GuildID: "guild-1", User: &legacyUser{ID: "listener"}, Roles: nil},
-			{GuildID: "guild-1", User: &legacyUser{ID: "music-bot", Bot: true}, Roles: []string{"role-music-bot"}},
+		[]*discordMember{
+			{GuildID: "guild-1", User: &discordUser{ID: "bot-holder", Bot: true}, Roles: []string{"role-bot"}},
+			{GuildID: "guild-1", User: &discordUser{ID: "listener"}, Roles: nil},
+			{GuildID: "guild-1", User: &discordUser{ID: "music-bot", Bot: true}, Roles: []string{"role-music-bot"}},
 		},
-		[]*legacyVoiceState{
+		[]*discordVoiceState{
 			{GuildID: "guild-1", UserID: "bot-holder", ChannelID: "voice-1"},
 			{GuildID: "guild-1", UserID: "listener", ChannelID: "voice-1"},
 			{GuildID: "guild-1", UserID: "music-bot", ChannelID: "voice-1"},
@@ -497,15 +497,15 @@ func TestReconcileTTSAccessBotChannelGrantsHumanOccupantsOnly(t *testing.T) {
 func TestReconcileTTSAccessIdleGrantsAllHumanVoiceParticipants(t *testing.T) {
 	b := newTestBot()
 	session := newTTSReconcileSession(t, "guild-1",
-		[]*legacyMember{
-			{GuildID: "guild-1", User: &legacyUser{ID: "bot-holder", Bot: true}, Roles: []string{"role-bot"}},
-			{GuildID: "guild-1", User: &legacyUser{ID: "listener-1"}, Roles: nil},
-			{GuildID: "guild-1", User: &legacyUser{ID: "listener-2"}, Roles: nil},
-			{GuildID: "guild-1", User: &legacyUser{ID: "stale-user"}, Roles: []string{"role-chat"}},
-			{GuildID: "guild-1", User: &legacyUser{ID: "manual-holder"}, Roles: []string{"role-chat"}},
-			{GuildID: "guild-1", User: &legacyUser{ID: "music-bot", Bot: true}, Roles: nil},
+		[]*discordMember{
+			{GuildID: "guild-1", User: &discordUser{ID: "bot-holder", Bot: true}, Roles: []string{"role-bot"}},
+			{GuildID: "guild-1", User: &discordUser{ID: "listener-1"}, Roles: nil},
+			{GuildID: "guild-1", User: &discordUser{ID: "listener-2"}, Roles: nil},
+			{GuildID: "guild-1", User: &discordUser{ID: "stale-user"}, Roles: []string{"role-chat"}},
+			{GuildID: "guild-1", User: &discordUser{ID: "manual-holder"}, Roles: []string{"role-chat"}},
+			{GuildID: "guild-1", User: &discordUser{ID: "music-bot", Bot: true}, Roles: nil},
 		},
-		[]*legacyVoiceState{
+		[]*discordVoiceState{
 			{GuildID: "guild-1", UserID: "listener-1", ChannelID: "voice-1"},
 			{GuildID: "guild-1", UserID: "listener-2", ChannelID: "voice-2"},
 			{GuildID: "guild-1", UserID: "music-bot", ChannelID: "voice-2"},
@@ -557,11 +557,11 @@ func TestReconcileTTSAccessIdleGrantsAllHumanVoiceParticipants(t *testing.T) {
 func TestReconcileTTSAccessIdleFailsClosedForInvalidExternalBotConfig(t *testing.T) {
 	b := newTestBot()
 	session := newTTSReconcileSession(t, "guild-1",
-		[]*legacyMember{
-			{GuildID: "guild-1", User: &legacyUser{ID: "listener"}, Roles: []string{"role-chat"}},
-			{GuildID: "guild-1", User: &legacyUser{ID: "manual-holder"}, Roles: []string{"role-chat"}},
+		[]*discordMember{
+			{GuildID: "guild-1", User: &discordUser{ID: "listener"}, Roles: []string{"role-chat"}},
+			{GuildID: "guild-1", User: &discordUser{ID: "manual-holder"}, Roles: []string{"role-chat"}},
 		},
-		[]*legacyVoiceState{{GuildID: "guild-1", UserID: "listener", ChannelID: "voice-1"}},
+		[]*discordVoiceState{{GuildID: "guild-1", UserID: "listener", ChannelID: "voice-1"}},
 	)
 	bindTestDiscordSession(b, session)
 
@@ -617,9 +617,9 @@ func TestReconcileTTSAccessIdleFailsClosedForInvalidExternalBotConfig(t *testing
 func TestReconcileTTSAccessMissingBotConfigFailsClosedAndPreservesManualAssignments(t *testing.T) {
 	b := newTestBot()
 	session := newTTSReconcileSession(t, "guild-1",
-		[]*legacyMember{
-			{GuildID: "guild-1", User: &legacyUser{ID: "tracked-user"}, Roles: []string{"role-chat"}},
-			{GuildID: "guild-1", User: &legacyUser{ID: "manual-holder"}, Roles: []string{"role-chat"}},
+		[]*discordMember{
+			{GuildID: "guild-1", User: &discordUser{ID: "tracked-user"}, Roles: []string{"role-chat"}},
+			{GuildID: "guild-1", User: &discordUser{ID: "manual-holder"}, Roles: []string{"role-chat"}},
 		},
 		nil,
 	)
@@ -674,11 +674,11 @@ func TestReconcileTTSAccessMissingBotConfigFailsClosedAndPreservesManualAssignme
 func TestReconcileTTSAccessRemovesTrackedIneligibleMembers(t *testing.T) {
 	b := newTestBot()
 	session := newTTSReconcileSession(t, "guild-1",
-		[]*legacyMember{
-			{GuildID: "guild-1", User: &legacyUser{ID: "bot-holder", Bot: true}, Roles: []string{"role-bot"}},
-			{GuildID: "guild-1", User: &legacyUser{ID: "eligible"}, Roles: []string{"role-member"}},
+		[]*discordMember{
+			{GuildID: "guild-1", User: &discordUser{ID: "bot-holder", Bot: true}, Roles: []string{"role-bot"}},
+			{GuildID: "guild-1", User: &discordUser{ID: "eligible"}, Roles: []string{"role-member"}},
 		},
-		[]*legacyVoiceState{
+		[]*discordVoiceState{
 			{GuildID: "guild-1", UserID: "bot-holder", ChannelID: "voice-1"},
 			{GuildID: "guild-1", UserID: "eligible", ChannelID: "voice-1"},
 		},
@@ -740,8 +740,8 @@ func TestReconcileTTSAccessRemovesTrackedIneligibleMembers(t *testing.T) {
 func TestReconcileTTSAccessSkipsManualUntrackedRoleHolders(t *testing.T) {
 	b := newTestBot()
 	session := newTTSReconcileSession(t, "guild-1",
-		[]*legacyMember{{GuildID: "guild-1", User: &legacyUser{ID: "manual-holder"}, Roles: []string{"role-bot", "role-chat"}}},
-		[]*legacyVoiceState{{GuildID: "guild-1", UserID: "manual-holder", ChannelID: "voice-1"}},
+		[]*discordMember{{GuildID: "guild-1", User: &discordUser{ID: "manual-holder"}, Roles: []string{"role-bot", "role-chat"}}},
+		[]*discordVoiceState{{GuildID: "guild-1", UserID: "manual-holder", ChannelID: "voice-1"}},
 	)
 	bindTestDiscordSession(b, session)
 
@@ -779,11 +779,11 @@ func TestReconcileTTSAccessSkipsManualUntrackedRoleHolders(t *testing.T) {
 func TestReconcileTTSAccessBotChannelCleansUpUnrelatedTrackedGrantWithHydratedZeroRoleListener(t *testing.T) {
 	b := newTestBot()
 	session := newTTSReconcileSession(t, "guild-1",
-		[]*legacyMember{
-			{GuildID: "guild-1", User: &legacyUser{ID: "bot-holder", Bot: true}, Roles: []string{"role-bot", "role-chat"}},
-			{GuildID: "guild-1", User: &legacyUser{ID: "listener"}, Roles: nil},
+		[]*discordMember{
+			{GuildID: "guild-1", User: &discordUser{ID: "bot-holder", Bot: true}, Roles: []string{"role-bot", "role-chat"}},
+			{GuildID: "guild-1", User: &discordUser{ID: "listener"}, Roles: nil},
 		},
-		[]*legacyVoiceState{
+		[]*discordVoiceState{
 			{GuildID: "guild-1", UserID: "bot-holder", ChannelID: "voice-1"},
 			{GuildID: "guild-1", UserID: "listener", ChannelID: "voice-1"},
 		},
@@ -845,28 +845,28 @@ func TestReconcileTTSAccessDeletesTrackedGrantAfterTerminalCleanupFailure(t *tes
 	}{
 		{
 			name: "unknown guild",
-			err: &legacyRESTError{
+			err: &discordRESTError{
 				Response: &http.Response{StatusCode: http.StatusNotFound},
-				Message:  &legacyAPIErrorMessage{Code: legacyErrCodeUnknownGuild, Message: "Unknown Guild"},
+				Message:  &discordAPIErrorMessage{Code: discordErrCodeUnknownGuild, Message: "Unknown Guild"},
 			},
 		},
 		{
 			name: "unknown member",
-			err: &legacyRESTError{
+			err: &discordRESTError{
 				Response: &http.Response{StatusCode: http.StatusNotFound},
-				Message:  &legacyAPIErrorMessage{Code: legacyErrCodeUnknownMember, Message: "Unknown Member"},
+				Message:  &discordAPIErrorMessage{Code: discordErrCodeUnknownMember, Message: "Unknown Member"},
 			},
 		},
 		{
 			name: "unknown role",
-			err: &legacyRESTError{
+			err: &discordRESTError{
 				Response: &http.Response{StatusCode: http.StatusNotFound},
-				Message:  &legacyAPIErrorMessage{Code: legacyErrCodeUnknownRole, Message: "Unknown Role"},
+				Message:  &discordAPIErrorMessage{Code: discordErrCodeUnknownRole, Message: "Unknown Role"},
 			},
 		},
 		{
 			name: "http 404 without discord code",
-			err:  &legacyRESTError{Response: &http.Response{StatusCode: http.StatusNotFound}},
+			err:  &discordRESTError{Response: &http.Response{StatusCode: http.StatusNotFound}},
 		},
 	}
 
@@ -931,17 +931,17 @@ func TestIsTerminalTTSRoleRemovalErrorFallsBackToHTTPStatus(t *testing.T) {
 	}{
 		{
 			name: "not found without Discord code",
-			err:  &legacyRESTError{Response: &http.Response{StatusCode: http.StatusNotFound}},
+			err:  &discordRESTError{Response: &http.Response{StatusCode: http.StatusNotFound}},
 			want: true,
 		},
 		{
 			name: "forbidden without Discord code",
-			err:  &legacyRESTError{Response: &http.Response{StatusCode: http.StatusForbidden}},
+			err:  &discordRESTError{Response: &http.Response{StatusCode: http.StatusForbidden}},
 			want: false,
 		},
 		{
 			name: "server error remains retryable",
-			err:  &legacyRESTError{Response: &http.Response{StatusCode: http.StatusInternalServerError}},
+			err:  &discordRESTError{Response: &http.Response{StatusCode: http.StatusInternalServerError}},
 			want: false,
 		},
 		{
@@ -970,12 +970,12 @@ func TestReconcileTTSAccessCleanupKeepsStillEligibleTrackedUsersDuringBotModeCha
 	}
 
 	ttsState := newLiveTTSAccessState(t, "guild-1", externalBotUserID, chatRoleID,
-		[]*legacyMember{
-			{GuildID: "guild-1", User: &legacyUser{ID: externalBotUserID, Bot: true}, Roles: []string{"role-bot"}},
-			{GuildID: "guild-1", User: &legacyUser{ID: "listener-1"}, Roles: []string{"role-member", chatRoleID}},
-			{GuildID: "guild-1", User: &legacyUser{ID: "listener-2"}, Roles: []string{"role-member", chatRoleID}},
+		[]*discordMember{
+			{GuildID: "guild-1", User: &discordUser{ID: externalBotUserID, Bot: true}, Roles: []string{"role-bot"}},
+			{GuildID: "guild-1", User: &discordUser{ID: "listener-1"}, Roles: []string{"role-member", chatRoleID}},
+			{GuildID: "guild-1", User: &discordUser{ID: "listener-2"}, Roles: []string{"role-member", chatRoleID}},
 		},
-		[]*legacyVoiceState{
+		[]*discordVoiceState{
 			{GuildID: "guild-1", UserID: externalBotUserID, ChannelID: "voice-1"},
 			{GuildID: "guild-1", UserID: "listener-1", ChannelID: "voice-1"},
 			{GuildID: "guild-1", UserID: "listener-2", ChannelID: "voice-2"},
@@ -1015,12 +1015,12 @@ func TestReconcileTTSAccessTrackedCleanupSelfHealsAcrossConfiguredBotIDChanges(t
 	}
 
 	ttsState := newLiveTTSAccessState(t, "guild-1", actualExternalBotUserID, chatRoleID,
-		[]*legacyMember{
-			{GuildID: "guild-1", User: &legacyUser{ID: actualExternalBotUserID, Bot: true}, Roles: []string{"role-bot"}},
-			{GuildID: "guild-1", User: &legacyUser{ID: "listener-1"}, Roles: []string{"role-member", chatRoleID}},
-			{GuildID: "guild-1", User: &legacyUser{ID: "listener-2"}, Roles: []string{"role-member", chatRoleID}},
+		[]*discordMember{
+			{GuildID: "guild-1", User: &discordUser{ID: actualExternalBotUserID, Bot: true}, Roles: []string{"role-bot"}},
+			{GuildID: "guild-1", User: &discordUser{ID: "listener-1"}, Roles: []string{"role-member", chatRoleID}},
+			{GuildID: "guild-1", User: &discordUser{ID: "listener-2"}, Roles: []string{"role-member", chatRoleID}},
 		},
-		[]*legacyVoiceState{
+		[]*discordVoiceState{
 			{GuildID: "guild-1", UserID: actualExternalBotUserID, ChannelID: "voice-1"},
 			{GuildID: "guild-1", UserID: "listener-1", ChannelID: "voice-1"},
 			{GuildID: "guild-1", UserID: "listener-2", ChannelID: "voice-2"},
@@ -1084,7 +1084,7 @@ func TestOnVoiceStateUpdateReconcilesEligibleChannel(t *testing.T) {
 		return nil
 	}
 
-	b.onVoiceStateUpdate(nil, &legacyVoiceStateUpdate{VoiceState: &legacyVoiceState{GuildID: "guild-1"}})
+	b.onVoiceStateUpdate(&discordVoiceStateUpdate{VoiceState: &discordVoiceState{GuildID: "guild-1"}})
 
 	select {
 	case call := <-reconciled:
@@ -1137,9 +1137,9 @@ func TestOnVoiceStateUpdateSkipsSameChannelNonMembershipUpdates(t *testing.T) {
 		}
 	}
 
-	b.onVoiceStateUpdate(nil, &legacyVoiceStateUpdate{
-		VoiceState:   &legacyVoiceState{GuildID: "guild-1", ChannelID: "voice-1", UserID: "user-1"},
-		BeforeUpdate: &legacyVoiceState{GuildID: "guild-1", ChannelID: "voice-1", UserID: "user-1"},
+	b.onVoiceStateUpdate(&discordVoiceStateUpdate{
+		VoiceState:   &discordVoiceState{GuildID: "guild-1", ChannelID: "voice-1", UserID: "user-1"},
+		BeforeUpdate: &discordVoiceState{GuildID: "guild-1", ChannelID: "voice-1", UserID: "user-1"},
 	})
 
 	if called {
@@ -1150,37 +1150,37 @@ func TestOnVoiceStateUpdateSkipsSameChannelNonMembershipUpdates(t *testing.T) {
 func TestOnVoiceStateUpdateSchedulesMembershipChanges(t *testing.T) {
 	tests := []struct {
 		name        string
-		voiceState  *legacyVoiceStateUpdate
+		voiceState  *discordVoiceStateUpdate
 		expectCalls int
 	}{
 		{
 			name: "join schedules reconcile",
-			voiceState: &legacyVoiceStateUpdate{
-				VoiceState:   &legacyVoiceState{GuildID: "guild-1", ChannelID: "voice-1", UserID: "user-1"},
-				BeforeUpdate: &legacyVoiceState{GuildID: "guild-1", ChannelID: "", UserID: "user-1"},
+			voiceState: &discordVoiceStateUpdate{
+				VoiceState:   &discordVoiceState{GuildID: "guild-1", ChannelID: "voice-1", UserID: "user-1"},
+				BeforeUpdate: &discordVoiceState{GuildID: "guild-1", ChannelID: "", UserID: "user-1"},
 			},
 			expectCalls: 1,
 		},
 		{
 			name: "leave schedules reconcile",
-			voiceState: &legacyVoiceStateUpdate{
-				VoiceState:   &legacyVoiceState{GuildID: "guild-1", ChannelID: "", UserID: "user-1"},
-				BeforeUpdate: &legacyVoiceState{GuildID: "guild-1", ChannelID: "voice-1", UserID: "user-1"},
+			voiceState: &discordVoiceStateUpdate{
+				VoiceState:   &discordVoiceState{GuildID: "guild-1", ChannelID: "", UserID: "user-1"},
+				BeforeUpdate: &discordVoiceState{GuildID: "guild-1", ChannelID: "voice-1", UserID: "user-1"},
 			},
 			expectCalls: 1,
 		},
 		{
 			name: "move schedules reconcile",
-			voiceState: &legacyVoiceStateUpdate{
-				VoiceState:   &legacyVoiceState{GuildID: "guild-1", ChannelID: "voice-2", UserID: "user-1"},
-				BeforeUpdate: &legacyVoiceState{GuildID: "guild-1", ChannelID: "voice-1", UserID: "user-1"},
+			voiceState: &discordVoiceStateUpdate{
+				VoiceState:   &discordVoiceState{GuildID: "guild-1", ChannelID: "voice-2", UserID: "user-1"},
+				BeforeUpdate: &discordVoiceState{GuildID: "guild-1", ChannelID: "voice-1", UserID: "user-1"},
 			},
 			expectCalls: 1,
 		},
 		{
 			name: "missing before-update still schedules conservatively",
-			voiceState: &legacyVoiceStateUpdate{
-				VoiceState: &legacyVoiceState{GuildID: "guild-1", ChannelID: "voice-1", UserID: "user-1"},
+			voiceState: &discordVoiceStateUpdate{
+				VoiceState: &discordVoiceState{GuildID: "guild-1", ChannelID: "voice-1", UserID: "user-1"},
 			},
 			expectCalls: 1,
 		},
@@ -1207,7 +1207,7 @@ func TestOnVoiceStateUpdateSchedulesMembershipChanges(t *testing.T) {
 				}
 			}
 
-			b.onVoiceStateUpdate(nil, tt.voiceState)
+			b.onVoiceStateUpdate(tt.voiceState)
 
 			if calls != tt.expectCalls {
 				t.Fatalf("expected %d reconcile schedules, got %d", tt.expectCalls, calls)
@@ -1230,12 +1230,12 @@ func TestOnVoiceStateUpdateSkipsGuildWithoutActiveTTSAccessConfig(t *testing.T) 
 	b.scheduleGuildTTSAccessReconcileFn = func(guildID string) {
 		t.Fatalf("expected inactive TTS config to skip live reconcile scheduling for %s", guildID)
 	}
-	b.getGuildMemberFn = func(guildID, userID string) (*legacyMember, error) {
+	b.getGuildMemberFn = func(guildID, userID string) (*discordMember, error) {
 		t.Fatalf("expected inactive TTS config to skip live hydration lookup for %s/%s", guildID, userID)
 		return nil, nil
 	}
 
-	b.onVoiceStateUpdate(nil, &legacyVoiceStateUpdate{VoiceState: &legacyVoiceState{GuildID: "guild-1", ChannelID: "voice-1", UserID: "user-1", Member: &legacyMember{User: &legacyUser{ID: "user-1"}}}})
+	b.onVoiceStateUpdate(&discordVoiceStateUpdate{VoiceState: &discordVoiceState{GuildID: "guild-1", ChannelID: "voice-1", UserID: "user-1", Member: &discordMember{User: &discordUser{ID: "user-1"}}}})
 }
 
 func TestOnVoiceStateUpdateSchedulesTrackedGrantCleanupWithoutActiveTTSConfig(t *testing.T) {
@@ -1255,7 +1255,7 @@ func TestOnVoiceStateUpdateSchedulesTrackedGrantCleanupWithoutActiveTTSConfig(t 
 		}
 		return []*models.TTSRoleGrant{{GuildID: guildID, UserID: "tracked-user", RoleID: "role-chat", State: models.TTSRoleGrantStateTracked}}, nil
 	}
-	b.getGuildMemberFn = func(guildID, userID string) (*legacyMember, error) {
+	b.getGuildMemberFn = func(guildID, userID string) (*discordMember, error) {
 		t.Fatalf("expected cleanup-only tracked-grant reconcile to skip live hydration lookup for %s/%s", guildID, userID)
 		return nil, nil
 	}
@@ -1268,7 +1268,7 @@ func TestOnVoiceStateUpdateSchedulesTrackedGrantCleanupWithoutActiveTTSConfig(t 
 		}
 	}
 
-	b.onVoiceStateUpdate(nil, &legacyVoiceStateUpdate{VoiceState: &legacyVoiceState{GuildID: "guild-1", ChannelID: "voice-1", UserID: "user-1", Member: &legacyMember{User: &legacyUser{ID: "user-1"}}}})
+	b.onVoiceStateUpdate(&discordVoiceStateUpdate{VoiceState: &discordVoiceState{GuildID: "guild-1", ChannelID: "voice-1", UserID: "user-1", Member: &discordMember{User: &discordUser{ID: "user-1"}}}})
 
 	if !called {
 		t.Fatal("expected inactive TTS config with tracked grants to still schedule live reconcile cleanup")
@@ -1294,7 +1294,7 @@ func TestOnVoiceStateUpdateSkipsLivePreflightWithoutPersistedInterestAfterLoad(t
 		t.Fatalf("expected no tracked-grant lookup for uninterested guild %s after persisted interest load", guildID)
 		return nil, nil
 	}
-	b.getGuildMemberFn = func(guildID, userID string) (*legacyMember, error) {
+	b.getGuildMemberFn = func(guildID, userID string) (*discordMember, error) {
 		t.Fatalf("expected no live hydration lookup for uninterested guild %s/%s after persisted interest load", guildID, userID)
 		return nil, nil
 	}
@@ -1309,7 +1309,7 @@ func TestOnVoiceStateUpdateSkipsLivePreflightWithoutPersistedInterestAfterLoad(t
 		scheduled++
 	}
 
-	b.onVoiceStateUpdate(nil, &legacyVoiceStateUpdate{VoiceState: &legacyVoiceState{GuildID: "guild-1", ChannelID: "voice-1", UserID: "user-1", Member: &legacyMember{User: &legacyUser{ID: "user-1"}}}})
+	b.onVoiceStateUpdate(&discordVoiceStateUpdate{VoiceState: &discordVoiceState{GuildID: "guild-1", ChannelID: "voice-1", UserID: "user-1", Member: &discordMember{User: &discordUser{ID: "user-1"}}}})
 
 	if scheduled != 0 {
 		t.Fatalf("expected incomplete persisted config without tracked grants to skip live reconcile scheduling after persisted interest load, got %d", scheduled)
@@ -1350,7 +1350,7 @@ func TestOnVoiceStateUpdateSchedulesTrackedGrantCleanupWithPersistedTrackedGrant
 	}
 	scheduled = 0
 
-	b.onVoiceStateUpdate(nil, &legacyVoiceStateUpdate{VoiceState: &legacyVoiceState{GuildID: "guild-1", ChannelID: "voice-1", UserID: "user-1"}})
+	b.onVoiceStateUpdate(&discordVoiceStateUpdate{VoiceState: &discordVoiceState{GuildID: "guild-1", ChannelID: "voice-1", UserID: "user-1"}})
 
 	if scheduled != 1 {
 		t.Fatalf("expected tracked-grant interest to keep live cleanup scheduling after persisted interest load, got %d", scheduled)
@@ -1597,8 +1597,8 @@ func TestDeleteTTSRoleGrantMarkerHelpersCanDeferTrackedGrantRefresh(t *testing.T
 
 func TestReconcileTTSAccessKeepsSameUserDifferentRoleMarkersForCleanup(t *testing.T) {
 	b := newTestBot()
-	listener := &legacyMember{GuildID: "guild-1", User: &legacyUser{ID: "listener"}, Roles: []string{"role-chat", "role-other"}}
-	session := newTTSReconcileSession(t, "guild-1", []*legacyMember{listener}, nil)
+	listener := &discordMember{GuildID: "guild-1", User: &discordUser{ID: "listener"}, Roles: []string{"role-chat", "role-other"}}
+	session := newTTSReconcileSession(t, "guild-1", []*discordMember{listener}, nil)
 	bindTestDiscordSession(b, session)
 	b.getTTSChannelConfigFn = func(guildID string) (*models.TTSChannel, error) {
 		return &models.TTSChannel{GuildID: guildID, Enabled: false}, nil
@@ -1832,7 +1832,7 @@ func TestJournalReceiptUpsertNormalizesKeysBeforeReplacingExistingEntry(t *testi
 	}
 }
 
-func TestJournalReceiptDeleteMatchesLegacyWhitespacePaddedStoredEntry(t *testing.T) {
+func TestJournalReceiptDeleteMatchesDiscordWhitespacePaddedStoredEntry(t *testing.T) {
 	tmpDir := t.TempDir()
 	originalWD, err := os.Getwd()
 	if err != nil {
@@ -1860,7 +1860,7 @@ func TestJournalReceiptDeleteMatchesLegacyWhitespacePaddedStoredEntry(t *testing
 		t.Fatalf("readTTSRoleGrantJournal returned error: %v", err)
 	}
 	if len(receipts) != 0 {
-		t.Fatalf("expected delete to remove legacy whitespace-padded journal entry, got %+v", receipts)
+		t.Fatalf("expected delete to remove discord whitespace-padded journal entry, got %+v", receipts)
 	}
 }
 
@@ -1962,7 +1962,7 @@ func TestOnVoiceStateUpdateFailsOpenAfterFieldScopedConfigRefreshFailure(t *test
 		t.Fatalf("upsertTTSChatRoleID returned error: %v", err)
 	}
 
-	b.onVoiceStateUpdate(nil, &legacyVoiceStateUpdate{VoiceState: &legacyVoiceState{GuildID: "guild-1", ChannelID: "voice-1", UserID: "user-1"}})
+	b.onVoiceStateUpdate(&discordVoiceStateUpdate{VoiceState: &discordVoiceState{GuildID: "guild-1", ChannelID: "voice-1", UserID: "user-1"}})
 
 	if scheduled != 1 {
 		t.Fatalf("expected live voice-state update to fail open after field-scoped config refresh failure, got %d schedules", scheduled)
@@ -2010,7 +2010,7 @@ func TestOnVoiceStateUpdateRetriesLiveReconcileWhenTTSConfigLookupFails(t *testi
 		return true
 	}
 
-	b.onVoiceStateUpdate(nil, &legacyVoiceStateUpdate{VoiceState: &legacyVoiceState{GuildID: "guild-1", ChannelID: "voice-1", UserID: "user-1"}})
+	b.onVoiceStateUpdate(&discordVoiceStateUpdate{VoiceState: &discordVoiceState{GuildID: "guild-1", ChannelID: "voice-1", UserID: "user-1"}})
 
 	select {
 	case <-reconciled:
@@ -2049,8 +2049,8 @@ func TestOnVoiceStateUpdateBurstCoalescesLookupFailureRetry(t *testing.T) {
 		return false
 	}
 
-	voiceState := &legacyVoiceStateUpdate{VoiceState: &legacyVoiceState{GuildID: "guild-1", ChannelID: "voice-1", UserID: "user-1"}}
-	b.onVoiceStateUpdate(nil, voiceState)
+	voiceState := &discordVoiceStateUpdate{VoiceState: &discordVoiceState{GuildID: "guild-1", ChannelID: "voice-1", UserID: "user-1"}}
+	b.onVoiceStateUpdate(voiceState)
 
 	select {
 	case <-waitStarted:
@@ -2059,7 +2059,7 @@ func TestOnVoiceStateUpdateBurstCoalescesLookupFailureRetry(t *testing.T) {
 	}
 
 	for range 3 {
-		b.onVoiceStateUpdate(nil, voiceState)
+		b.onVoiceStateUpdate(voiceState)
 	}
 
 	if got := lookups.Load(); got != 2 {
@@ -2135,7 +2135,7 @@ func TestOnVoiceStateUpdateCoalescesConcurrentEvents(t *testing.T) {
 		return nil
 	}
 
-	b.onVoiceStateUpdate(nil, &legacyVoiceStateUpdate{VoiceState: &legacyVoiceState{GuildID: "guild-1"}})
+	b.onVoiceStateUpdate(&discordVoiceStateUpdate{VoiceState: &discordVoiceState{GuildID: "guild-1"}})
 
 	select {
 	case <-firstStarted:
@@ -2143,8 +2143,8 @@ func TestOnVoiceStateUpdateCoalescesConcurrentEvents(t *testing.T) {
 		t.Fatal("expected first voice-state reconcile to start")
 	}
 
-	b.onVoiceStateUpdate(nil, &legacyVoiceStateUpdate{VoiceState: &legacyVoiceState{GuildID: "guild-1"}})
-	b.onVoiceStateUpdate(nil, &legacyVoiceStateUpdate{VoiceState: &legacyVoiceState{GuildID: "guild-1"}})
+	b.onVoiceStateUpdate(&discordVoiceStateUpdate{VoiceState: &discordVoiceState{GuildID: "guild-1"}})
+	b.onVoiceStateUpdate(&discordVoiceStateUpdate{VoiceState: &discordVoiceState{GuildID: "guild-1"}})
 
 	select {
 	case <-secondStarted:
@@ -2205,12 +2205,12 @@ func TestOnVoiceStateUpdateHumanJoinLeaveIdleSnapshotReconcile(t *testing.T) {
 	}
 
 	ttsState := newLiveTTSAccessState(t, "guild-1", externalBotUserID, chatRoleID,
-		[]*legacyMember{
-			{User: &legacyUser{ID: externalBotUserID, Bot: true}, Roles: []string{"role-bot"}},
-			{User: &legacyUser{ID: "listener-1"}, Roles: []string{"role-member", chatRoleID}},
-			{User: &legacyUser{ID: "listener-2"}, Roles: []string{"role-member"}},
+		[]*discordMember{
+			{User: &discordUser{ID: externalBotUserID, Bot: true}, Roles: []string{"role-bot"}},
+			{User: &discordUser{ID: "listener-1"}, Roles: []string{"role-member", chatRoleID}},
+			{User: &discordUser{ID: "listener-2"}, Roles: []string{"role-member"}},
 		},
-		[]*legacyVoiceState{{GuildID: "guild-1", UserID: "listener-1", ChannelID: "voice-1"}},
+		[]*discordVoiceState{{GuildID: "guild-1", UserID: "listener-1", ChannelID: "voice-1"}},
 		[]*models.TTSRoleGrant{{GuildID: "guild-1", UserID: "listener-1", RoleID: chatRoleID, State: models.TTSRoleGrantStateTracked}},
 	)
 	bindTestDiscordSession(b, ttsState.session)
@@ -2222,20 +2222,20 @@ func TestOnVoiceStateUpdateHumanJoinLeaveIdleSnapshotReconcile(t *testing.T) {
 	}
 
 	ttsState.setVoiceStates(t,
-		&legacyVoiceState{GuildID: "guild-1", UserID: "listener-1", ChannelID: "voice-1"},
-		&legacyVoiceState{GuildID: "guild-1", UserID: "listener-2", ChannelID: "voice-2"},
+		&discordVoiceState{GuildID: "guild-1", UserID: "listener-1", ChannelID: "voice-1"},
+		&discordVoiceState{GuildID: "guild-1", UserID: "listener-2", ChannelID: "voice-2"},
 	)
-	b.onVoiceStateUpdate(nil, &legacyVoiceStateUpdate{
-		VoiceState:   &legacyVoiceState{GuildID: "guild-1", UserID: "listener-2", ChannelID: "voice-2"},
-		BeforeUpdate: &legacyVoiceState{GuildID: "guild-1", UserID: "listener-2", ChannelID: ""},
+	b.onVoiceStateUpdate(&discordVoiceStateUpdate{
+		VoiceState:   &discordVoiceState{GuildID: "guild-1", UserID: "listener-2", ChannelID: "voice-2"},
+		BeforeUpdate: &discordVoiceState{GuildID: "guild-1", UserID: "listener-2", ChannelID: ""},
 	})
 	ttsState.assertTrackedUsers(t, "listener-1", "listener-2")
 	ttsState.assertUsersWithChatRole(t, chatRoleID, "listener-1", "listener-2")
 
-	ttsState.setVoiceStates(t, &legacyVoiceState{GuildID: "guild-1", UserID: "listener-2", ChannelID: "voice-2"})
-	b.onVoiceStateUpdate(nil, &legacyVoiceStateUpdate{
-		VoiceState:   &legacyVoiceState{GuildID: "guild-1", UserID: "listener-1", ChannelID: ""},
-		BeforeUpdate: &legacyVoiceState{GuildID: "guild-1", UserID: "listener-1", ChannelID: "voice-1"},
+	ttsState.setVoiceStates(t, &discordVoiceState{GuildID: "guild-1", UserID: "listener-2", ChannelID: "voice-2"})
+	b.onVoiceStateUpdate(&discordVoiceStateUpdate{
+		VoiceState:   &discordVoiceState{GuildID: "guild-1", UserID: "listener-1", ChannelID: ""},
+		BeforeUpdate: &discordVoiceState{GuildID: "guild-1", UserID: "listener-1", ChannelID: "voice-1"},
 	})
 	ttsState.assertTrackedUsers(t, "listener-2")
 	ttsState.assertUsersWithChatRole(t, chatRoleID, "listener-2")
@@ -2254,12 +2254,12 @@ func TestOnVoiceStateUpdateBotJoinNarrowsSnapshotReconcile(t *testing.T) {
 	}
 
 	ttsState := newLiveTTSAccessState(t, "guild-1", externalBotUserID, chatRoleID,
-		[]*legacyMember{
-			{User: &legacyUser{ID: externalBotUserID, Bot: true}, Roles: []string{"role-bot"}},
-			{User: &legacyUser{ID: "listener-1"}, Roles: []string{"role-member", chatRoleID}},
-			{User: &legacyUser{ID: "listener-2"}, Roles: []string{"role-member", chatRoleID}},
+		[]*discordMember{
+			{User: &discordUser{ID: externalBotUserID, Bot: true}, Roles: []string{"role-bot"}},
+			{User: &discordUser{ID: "listener-1"}, Roles: []string{"role-member", chatRoleID}},
+			{User: &discordUser{ID: "listener-2"}, Roles: []string{"role-member", chatRoleID}},
 		},
-		[]*legacyVoiceState{
+		[]*discordVoiceState{
 			{GuildID: "guild-1", UserID: "listener-1", ChannelID: "voice-1"},
 			{GuildID: "guild-1", UserID: "listener-2", ChannelID: "voice-2"},
 		},
@@ -2277,13 +2277,13 @@ func TestOnVoiceStateUpdateBotJoinNarrowsSnapshotReconcile(t *testing.T) {
 	}
 
 	ttsState.setVoiceStates(t,
-		&legacyVoiceState{GuildID: "guild-1", UserID: externalBotUserID, ChannelID: "voice-1"},
-		&legacyVoiceState{GuildID: "guild-1", UserID: "listener-1", ChannelID: "voice-1"},
-		&legacyVoiceState{GuildID: "guild-1", UserID: "listener-2", ChannelID: "voice-2"},
+		&discordVoiceState{GuildID: "guild-1", UserID: externalBotUserID, ChannelID: "voice-1"},
+		&discordVoiceState{GuildID: "guild-1", UserID: "listener-1", ChannelID: "voice-1"},
+		&discordVoiceState{GuildID: "guild-1", UserID: "listener-2", ChannelID: "voice-2"},
 	)
-	b.onVoiceStateUpdate(nil, &legacyVoiceStateUpdate{
-		VoiceState:   &legacyVoiceState{GuildID: "guild-1", UserID: externalBotUserID, ChannelID: "voice-1"},
-		BeforeUpdate: &legacyVoiceState{GuildID: "guild-1", UserID: externalBotUserID, ChannelID: ""},
+	b.onVoiceStateUpdate(&discordVoiceStateUpdate{
+		VoiceState:   &discordVoiceState{GuildID: "guild-1", UserID: externalBotUserID, ChannelID: "voice-1"},
+		BeforeUpdate: &discordVoiceState{GuildID: "guild-1", UserID: externalBotUserID, ChannelID: ""},
 	})
 
 	ttsState.assertTrackedUsers(t, "listener-1")
@@ -2303,12 +2303,12 @@ func TestOnVoiceStateUpdateBotMoveSwitchesSnapshotReconcile(t *testing.T) {
 	}
 
 	ttsState := newLiveTTSAccessState(t, "guild-1", externalBotUserID, chatRoleID,
-		[]*legacyMember{
-			{User: &legacyUser{ID: externalBotUserID, Bot: true}, Roles: []string{"role-bot"}},
-			{User: &legacyUser{ID: "listener-1"}, Roles: []string{"role-member", chatRoleID}},
-			{User: &legacyUser{ID: "listener-2"}, Roles: []string{"role-member"}},
+		[]*discordMember{
+			{User: &discordUser{ID: externalBotUserID, Bot: true}, Roles: []string{"role-bot"}},
+			{User: &discordUser{ID: "listener-1"}, Roles: []string{"role-member", chatRoleID}},
+			{User: &discordUser{ID: "listener-2"}, Roles: []string{"role-member"}},
 		},
-		[]*legacyVoiceState{
+		[]*discordVoiceState{
 			{GuildID: "guild-1", UserID: externalBotUserID, ChannelID: "voice-1"},
 			{GuildID: "guild-1", UserID: "listener-1", ChannelID: "voice-1"},
 			{GuildID: "guild-1", UserID: "listener-2", ChannelID: "voice-2"},
@@ -2324,13 +2324,13 @@ func TestOnVoiceStateUpdateBotMoveSwitchesSnapshotReconcile(t *testing.T) {
 	}
 
 	ttsState.setVoiceStates(t,
-		&legacyVoiceState{GuildID: "guild-1", UserID: externalBotUserID, ChannelID: "voice-2"},
-		&legacyVoiceState{GuildID: "guild-1", UserID: "listener-1", ChannelID: "voice-1"},
-		&legacyVoiceState{GuildID: "guild-1", UserID: "listener-2", ChannelID: "voice-2"},
+		&discordVoiceState{GuildID: "guild-1", UserID: externalBotUserID, ChannelID: "voice-2"},
+		&discordVoiceState{GuildID: "guild-1", UserID: "listener-1", ChannelID: "voice-1"},
+		&discordVoiceState{GuildID: "guild-1", UserID: "listener-2", ChannelID: "voice-2"},
 	)
-	b.onVoiceStateUpdate(nil, &legacyVoiceStateUpdate{
-		VoiceState:   &legacyVoiceState{GuildID: "guild-1", UserID: externalBotUserID, ChannelID: "voice-2"},
-		BeforeUpdate: &legacyVoiceState{GuildID: "guild-1", UserID: externalBotUserID, ChannelID: "voice-1"},
+	b.onVoiceStateUpdate(&discordVoiceStateUpdate{
+		VoiceState:   &discordVoiceState{GuildID: "guild-1", UserID: externalBotUserID, ChannelID: "voice-2"},
+		BeforeUpdate: &discordVoiceState{GuildID: "guild-1", UserID: externalBotUserID, ChannelID: "voice-1"},
 	})
 
 	ttsState.assertTrackedUsers(t, "listener-2")
@@ -2350,12 +2350,12 @@ func TestOnVoiceStateUpdateBotLeaveExpandsSnapshotReconcile(t *testing.T) {
 	}
 
 	ttsState := newLiveTTSAccessState(t, "guild-1", externalBotUserID, chatRoleID,
-		[]*legacyMember{
-			{User: &legacyUser{ID: externalBotUserID, Bot: true}, Roles: []string{"role-bot"}},
-			{User: &legacyUser{ID: "listener-1"}, Roles: []string{"role-member", chatRoleID}},
-			{User: &legacyUser{ID: "listener-2"}, Roles: []string{"role-member"}},
+		[]*discordMember{
+			{User: &discordUser{ID: externalBotUserID, Bot: true}, Roles: []string{"role-bot"}},
+			{User: &discordUser{ID: "listener-1"}, Roles: []string{"role-member", chatRoleID}},
+			{User: &discordUser{ID: "listener-2"}, Roles: []string{"role-member"}},
 		},
-		[]*legacyVoiceState{
+		[]*discordVoiceState{
 			{GuildID: "guild-1", UserID: externalBotUserID, ChannelID: "voice-1"},
 			{GuildID: "guild-1", UserID: "listener-1", ChannelID: "voice-1"},
 			{GuildID: "guild-1", UserID: "listener-2", ChannelID: "voice-2"},
@@ -2371,12 +2371,12 @@ func TestOnVoiceStateUpdateBotLeaveExpandsSnapshotReconcile(t *testing.T) {
 	}
 
 	ttsState.setVoiceStates(t,
-		&legacyVoiceState{GuildID: "guild-1", UserID: "listener-1", ChannelID: "voice-1"},
-		&legacyVoiceState{GuildID: "guild-1", UserID: "listener-2", ChannelID: "voice-2"},
+		&discordVoiceState{GuildID: "guild-1", UserID: "listener-1", ChannelID: "voice-1"},
+		&discordVoiceState{GuildID: "guild-1", UserID: "listener-2", ChannelID: "voice-2"},
 	)
-	b.onVoiceStateUpdate(nil, &legacyVoiceStateUpdate{
-		VoiceState:   &legacyVoiceState{GuildID: "guild-1", UserID: externalBotUserID, ChannelID: ""},
-		BeforeUpdate: &legacyVoiceState{GuildID: "guild-1", UserID: externalBotUserID, ChannelID: "voice-1"},
+	b.onVoiceStateUpdate(&discordVoiceStateUpdate{
+		VoiceState:   &discordVoiceState{GuildID: "guild-1", UserID: externalBotUserID, ChannelID: ""},
+		BeforeUpdate: &discordVoiceState{GuildID: "guild-1", UserID: externalBotUserID, ChannelID: "voice-1"},
 	})
 
 	ttsState.assertTrackedUsers(t, "listener-1", "listener-2")
@@ -2396,13 +2396,13 @@ func TestOnVoiceStateUpdateLatestSnapshotWinsTTSBurst(t *testing.T) {
 	}
 
 	session := newTTSReconcileSession(t, "guild-1",
-		[]*legacyMember{
-			{GuildID: "guild-1", User: &legacyUser{ID: externalBotUserID, Bot: true}, Roles: []string{"role-bot"}},
-			{GuildID: "guild-1", User: &legacyUser{ID: "listener-1"}, Roles: []string{"role-member"}},
-			{GuildID: "guild-1", User: &legacyUser{ID: "listener-2"}, Roles: []string{"role-member"}},
-			{GuildID: "guild-1", User: &legacyUser{ID: "listener-3"}, Roles: []string{"role-member"}},
+		[]*discordMember{
+			{GuildID: "guild-1", User: &discordUser{ID: externalBotUserID, Bot: true}, Roles: []string{"role-bot"}},
+			{GuildID: "guild-1", User: &discordUser{ID: "listener-1"}, Roles: []string{"role-member"}},
+			{GuildID: "guild-1", User: &discordUser{ID: "listener-2"}, Roles: []string{"role-member"}},
+			{GuildID: "guild-1", User: &discordUser{ID: "listener-3"}, Roles: []string{"role-member"}},
 		},
-		[]*legacyVoiceState{
+		[]*discordVoiceState{
 			{GuildID: "guild-1", UserID: externalBotUserID, ChannelID: "voice-1"},
 			{GuildID: "guild-1", UserID: "listener-1", ChannelID: "voice-1"},
 			{GuildID: "guild-1", UserID: "listener-2", ChannelID: "voice-2"},
@@ -2451,9 +2451,9 @@ func TestOnVoiceStateUpdateLatestSnapshotWinsTTSBurst(t *testing.T) {
 		return nil
 	}
 
-	b.onVoiceStateUpdate(nil, &legacyVoiceStateUpdate{
-		VoiceState:   &legacyVoiceState{GuildID: "guild-1", UserID: externalBotUserID, ChannelID: "voice-1"},
-		BeforeUpdate: &legacyVoiceState{GuildID: "guild-1", UserID: externalBotUserID, ChannelID: ""},
+	b.onVoiceStateUpdate(&discordVoiceStateUpdate{
+		VoiceState:   &discordVoiceState{GuildID: "guild-1", UserID: externalBotUserID, ChannelID: "voice-1"},
+		BeforeUpdate: &discordVoiceState{GuildID: "guild-1", UserID: externalBotUserID, ChannelID: ""},
 	})
 
 	select {
@@ -2468,23 +2468,23 @@ func TestOnVoiceStateUpdateLatestSnapshotWinsTTSBurst(t *testing.T) {
 	}
 
 	setSessionGuildVoiceStates(t, session, "guild-1",
-		&legacyVoiceState{GuildID: "guild-1", UserID: externalBotUserID, ChannelID: "voice-2"},
-		&legacyVoiceState{GuildID: "guild-1", UserID: "listener-1", ChannelID: "voice-1"},
-		&legacyVoiceState{GuildID: "guild-1", UserID: "listener-2", ChannelID: "voice-2"},
+		&discordVoiceState{GuildID: "guild-1", UserID: externalBotUserID, ChannelID: "voice-2"},
+		&discordVoiceState{GuildID: "guild-1", UserID: "listener-1", ChannelID: "voice-1"},
+		&discordVoiceState{GuildID: "guild-1", UserID: "listener-2", ChannelID: "voice-2"},
 	)
-	b.onVoiceStateUpdate(nil, &legacyVoiceStateUpdate{
-		VoiceState:   &legacyVoiceState{GuildID: "guild-1", UserID: externalBotUserID, ChannelID: "voice-2"},
-		BeforeUpdate: &legacyVoiceState{GuildID: "guild-1", UserID: externalBotUserID, ChannelID: "voice-1"},
+	b.onVoiceStateUpdate(&discordVoiceStateUpdate{
+		VoiceState:   &discordVoiceState{GuildID: "guild-1", UserID: externalBotUserID, ChannelID: "voice-2"},
+		BeforeUpdate: &discordVoiceState{GuildID: "guild-1", UserID: externalBotUserID, ChannelID: "voice-1"},
 	})
 
 	setSessionGuildVoiceStates(t, session, "guild-1",
-		&legacyVoiceState{GuildID: "guild-1", UserID: "listener-1", ChannelID: "voice-1"},
-		&legacyVoiceState{GuildID: "guild-1", UserID: "listener-2", ChannelID: "voice-2"},
-		&legacyVoiceState{GuildID: "guild-1", UserID: "listener-3", ChannelID: "voice-3"},
+		&discordVoiceState{GuildID: "guild-1", UserID: "listener-1", ChannelID: "voice-1"},
+		&discordVoiceState{GuildID: "guild-1", UserID: "listener-2", ChannelID: "voice-2"},
+		&discordVoiceState{GuildID: "guild-1", UserID: "listener-3", ChannelID: "voice-3"},
 	)
-	b.onVoiceStateUpdate(nil, &legacyVoiceStateUpdate{
-		VoiceState:   &legacyVoiceState{GuildID: "guild-1", UserID: externalBotUserID, ChannelID: ""},
-		BeforeUpdate: &legacyVoiceState{GuildID: "guild-1", UserID: externalBotUserID, ChannelID: "voice-2"},
+	b.onVoiceStateUpdate(&discordVoiceStateUpdate{
+		VoiceState:   &discordVoiceState{GuildID: "guild-1", UserID: externalBotUserID, ChannelID: ""},
+		BeforeUpdate: &discordVoiceState{GuildID: "guild-1", UserID: externalBotUserID, ChannelID: "voice-2"},
 	})
 
 	close(releaseFirst)
@@ -2782,7 +2782,7 @@ func TestOnGuildCreateStartupSafeRunCoalescesLiveVoiceStateEvent(t *testing.T) {
 		return nil
 	}
 
-	b.onGuildCreate(nil, &legacyGuildCreate{Guild: &legacyGuild{ID: "guild-1"}})
+	b.onGuildCreate(&discordGuildCreate{Guild: &discordGuild{ID: "guild-1"}})
 
 	select {
 	case <-firstStarted:
@@ -2790,7 +2790,7 @@ func TestOnGuildCreateStartupSafeRunCoalescesLiveVoiceStateEvent(t *testing.T) {
 		t.Fatal("expected GuildCreate event to start startup-safe reconcile")
 	}
 
-	b.onVoiceStateUpdate(nil, &legacyVoiceStateUpdate{VoiceState: &legacyVoiceState{GuildID: "guild-1"}})
+	b.onVoiceStateUpdate(&discordVoiceStateUpdate{VoiceState: &discordVoiceState{GuildID: "guild-1"}})
 	if got := liveLookups.Load(); got != 0 {
 		t.Fatalf("expected live event during startup-safe reconcile to avoid extra config lookup, got %d lookups", got)
 	}
@@ -2850,7 +2850,7 @@ func TestOnGuildCreateCleansUpTrackedGrantAfterHydratedState(t *testing.T) {
 	botRoleID := "bot-holder"
 	chatRoleID := "role-chat"
 	session := newTTSReconcileSession(t, "guild-1",
-		[]*legacyMember{{GuildID: "guild-1", User: &legacyUser{ID: "tracked-user"}, Roles: []string{chatRoleID}}},
+		[]*discordMember{{GuildID: "guild-1", User: &discordUser{ID: "tracked-user"}, Roles: []string{chatRoleID}}},
 		nil,
 	)
 	bindTestDiscordSession(b, session)
@@ -2892,7 +2892,7 @@ func TestOnGuildCreateCleansUpTrackedGrantAfterHydratedState(t *testing.T) {
 		return nil
 	}
 
-	b.onGuildCreate(session, &legacyGuildCreate{Guild: &legacyGuild{ID: "guild-1", VoiceStates: []*legacyVoiceState{}}})
+	b.onGuildCreate(&discordGuildCreate{Guild: &discordGuild{ID: "guild-1", VoiceStates: []*discordVoiceState{}}})
 
 	if !removed {
 		t.Fatal("expected hydrated guild-create reconcile to clean up stale tracked grant")
@@ -2908,8 +2908,8 @@ func TestGuildAvailableTTSAccessUsesCurrentStateSnapshotForCleanup(t *testing.T)
 	botRoleID := "bot-holder"
 	chatRoleID := "role-chat"
 	session := newTTSReconcileSession(t, "guild-1",
-		[]*legacyMember{{GuildID: "guild-1", User: &legacyUser{ID: "tracked-user"}, Roles: []string{chatRoleID}}},
-		[]*legacyVoiceState{},
+		[]*discordMember{{GuildID: "guild-1", User: &discordUser{ID: "tracked-user"}, Roles: []string{chatRoleID}}},
+		[]*discordVoiceState{},
 	)
 	bindTestDiscordSession(b, session)
 	b.getTTSChannelConfigFn = func(guildID string) (*models.TTSChannel, error) {
@@ -2948,7 +2948,7 @@ func TestGuildAvailableTTSAccessUsesCurrentStateSnapshotForCleanup(t *testing.T)
 		return nil
 	}
 
-	b.onGuildCreate(session, &legacyGuildCreate{Guild: &legacyGuild{ID: "guild-1"}})
+	b.onGuildCreate(&discordGuildCreate{Guild: &discordGuild{ID: "guild-1"}})
 
 	if !removed {
 		t.Fatal("expected guild-available reconcile to use the current cached snapshot and clean up stale tracked grant")
@@ -2965,8 +2965,8 @@ func TestOnVoiceStateUpdateIgnoresBlankGuildID(t *testing.T) {
 		return nil
 	}
 
-	b.onVoiceStateUpdate(nil, &legacyVoiceStateUpdate{VoiceState: &legacyVoiceState{GuildID: "  "}})
-	b.onVoiceStateUpdate(nil, nil)
+	b.onVoiceStateUpdate(&discordVoiceStateUpdate{VoiceState: &discordVoiceState{GuildID: "  "}})
+	b.onVoiceStateUpdate(nil)
 
 	time.Sleep(50 * time.Millisecond)
 
@@ -3080,15 +3080,15 @@ func TestReconcileTTSAccessStopsAfterLifecycleCancelDuringTrackedGrantCleanup(t 
 func TestLoadPersistentTTSAccessDataReconcilesStartupState(t *testing.T) {
 	b := newTestBot()
 	session := newTTSReconcileSession(t, "guild-1",
-		[]*legacyMember{
-			{GuildID: "guild-1", User: &legacyUser{ID: "bot-holder", Bot: true}, Roles: []string{"role-bot"}},
-			{GuildID: "guild-1", User: &legacyUser{ID: "listener-1"}, Roles: nil},
-			{GuildID: "guild-1", User: &legacyUser{ID: "listener-2"}, Roles: nil},
-			{GuildID: "guild-1", User: &legacyUser{ID: "stale-user"}, Roles: []string{"role-chat"}},
-			{GuildID: "guild-1", User: &legacyUser{ID: "manual-holder"}, Roles: []string{"role-chat"}},
-			{GuildID: "guild-1", User: &legacyUser{ID: "music-bot", Bot: true}, Roles: []string{"role-music-bot"}},
+		[]*discordMember{
+			{GuildID: "guild-1", User: &discordUser{ID: "bot-holder", Bot: true}, Roles: []string{"role-bot"}},
+			{GuildID: "guild-1", User: &discordUser{ID: "listener-1"}, Roles: nil},
+			{GuildID: "guild-1", User: &discordUser{ID: "listener-2"}, Roles: nil},
+			{GuildID: "guild-1", User: &discordUser{ID: "stale-user"}, Roles: []string{"role-chat"}},
+			{GuildID: "guild-1", User: &discordUser{ID: "manual-holder"}, Roles: []string{"role-chat"}},
+			{GuildID: "guild-1", User: &discordUser{ID: "music-bot", Bot: true}, Roles: []string{"role-music-bot"}},
 		},
-		[]*legacyVoiceState{
+		[]*discordVoiceState{
 			{GuildID: "guild-1", UserID: "listener-1", ChannelID: "voice-1"},
 			{GuildID: "guild-1", UserID: "listener-2", ChannelID: "voice-2"},
 			{GuildID: "guild-1", UserID: "music-bot", ChannelID: "voice-2"},
@@ -3187,15 +3187,15 @@ func TestLoadPersistentTTSAccessDataReconcilesStartupState(t *testing.T) {
 func TestLoadPersistentTTSAccessDataBotPresentNarrowsToBotChannelAndRepairsTrackedGrants(t *testing.T) {
 	b := newTestBot()
 	session := newTTSReconcileSession(t, "guild-1",
-		[]*legacyMember{
-			{GuildID: "guild-1", User: &legacyUser{ID: "bot-holder", Bot: true}, Roles: []string{"role-bot"}},
-			{GuildID: "guild-1", User: &legacyUser{ID: "listener-same"}, Roles: []string{"role-member"}},
-			{GuildID: "guild-1", User: &legacyUser{ID: "listener-other"}, Roles: []string{"role-chat"}},
-			{GuildID: "guild-1", User: &legacyUser{ID: "stale-user"}, Roles: []string{"role-chat"}},
-			{GuildID: "guild-1", User: &legacyUser{ID: "manual-holder"}, Roles: []string{"role-chat"}},
-			{GuildID: "guild-1", User: &legacyUser{ID: "music-bot", Bot: true}, Roles: []string{"role-music-bot"}},
+		[]*discordMember{
+			{GuildID: "guild-1", User: &discordUser{ID: "bot-holder", Bot: true}, Roles: []string{"role-bot"}},
+			{GuildID: "guild-1", User: &discordUser{ID: "listener-same"}, Roles: []string{"role-member"}},
+			{GuildID: "guild-1", User: &discordUser{ID: "listener-other"}, Roles: []string{"role-chat"}},
+			{GuildID: "guild-1", User: &discordUser{ID: "stale-user"}, Roles: []string{"role-chat"}},
+			{GuildID: "guild-1", User: &discordUser{ID: "manual-holder"}, Roles: []string{"role-chat"}},
+			{GuildID: "guild-1", User: &discordUser{ID: "music-bot", Bot: true}, Roles: []string{"role-music-bot"}},
 		},
-		[]*legacyVoiceState{
+		[]*discordVoiceState{
 			{GuildID: "guild-1", UserID: "bot-holder", ChannelID: "voice-1"},
 			{GuildID: "guild-1", UserID: "listener-same", ChannelID: "voice-1"},
 			{GuildID: "guild-1", UserID: "listener-other", ChannelID: "voice-2"},
@@ -3288,7 +3288,7 @@ func TestLoadPersistentTTSAccessDataBotPresentNarrowsToBotChannelAndRepairsTrack
 func TestLoadPersistentTTSAccessDataHydratesSparseStartupStateViaGuildMemberFallback(t *testing.T) {
 	b := newTestBot()
 	session := newTTSReconcileSession(t, "guild-1", nil,
-		[]*legacyVoiceState{
+		[]*discordVoiceState{
 			{GuildID: "guild-1", UserID: "bot-holder", ChannelID: "voice-1"},
 			{GuildID: "guild-1", UserID: "listener", ChannelID: "voice-1"},
 		},
@@ -3296,16 +3296,16 @@ func TestLoadPersistentTTSAccessDataHydratesSparseStartupStateViaGuildMemberFall
 	bindTestDiscordSession(b, session)
 
 	fetchedMembers := make(map[string]int)
-	b.getGuildMemberFn = func(guildID, userID string) (*legacyMember, error) {
+	b.getGuildMemberFn = func(guildID, userID string) (*discordMember, error) {
 		if guildID != "guild-1" {
 			t.Fatalf("unexpected REST member lookup guild: %s", guildID)
 		}
 		fetchedMembers[userID]++
 		switch userID {
 		case "bot-holder":
-			return &legacyMember{GuildID: guildID, User: &legacyUser{ID: userID, Bot: true}, Roles: []string{"role-bot"}}, nil
+			return &discordMember{GuildID: guildID, User: &discordUser{ID: userID, Bot: true}, Roles: []string{"role-bot"}}, nil
 		case "listener":
-			return &legacyMember{GuildID: guildID, User: &legacyUser{ID: userID}, Roles: nil}, nil
+			return &discordMember{GuildID: guildID, User: &discordUser{ID: userID}, Roles: nil}, nil
 		default:
 			t.Fatalf("unexpected REST member lookup user: %s", userID)
 			return nil, nil
@@ -3371,11 +3371,11 @@ func TestLoadPersistentTTSAccessDataHydratesSparseStartupStateViaGuildMemberFall
 func TestLoadPersistentTTSAccessDataHydratesSparseCachedManualGrantHolderBeforeStartupReconcile(t *testing.T) {
 	b := newTestBot()
 	session := newTTSReconcileSession(t, "guild-1",
-		[]*legacyMember{
-			{GuildID: "guild-1", User: &legacyUser{ID: "bot-holder", Bot: true}, Roles: []string{"role-bot"}},
-			{GuildID: "guild-1", User: &legacyUser{ID: "manual-holder"}, Roles: nil},
+		[]*discordMember{
+			{GuildID: "guild-1", User: &discordUser{ID: "bot-holder", Bot: true}, Roles: []string{"role-bot"}},
+			{GuildID: "guild-1", User: &discordUser{ID: "manual-holder"}, Roles: nil},
 		},
-		[]*legacyVoiceState{
+		[]*discordVoiceState{
 			{GuildID: "guild-1", UserID: "bot-holder", ChannelID: "voice-1"},
 			{GuildID: "guild-1", UserID: "manual-holder", ChannelID: "voice-1"},
 		},
@@ -3401,12 +3401,12 @@ func TestLoadPersistentTTSAccessDataHydratesSparseCachedManualGrantHolderBeforeS
 	b.scheduleGuildTTSAccessReconcileFn = reconcileStartup
 	b.scheduleGuildTTSAccessStartupReconcileFn = reconcileStartup
 	hydrationCalls := 0
-	b.getGuildMemberFn = func(guildID, userID string) (*legacyMember, error) {
+	b.getGuildMemberFn = func(guildID, userID string) (*discordMember, error) {
 		hydrationCalls++
 		if guildID != "guild-1" || userID != "manual-holder" {
 			t.Fatalf("unexpected startup sparse-manual hydration lookup: %s/%s", guildID, userID)
 		}
-		return &legacyMember{GuildID: guildID, User: &legacyUser{ID: userID}, Roles: []string{chatRoleID}}, nil
+		return &discordMember{GuildID: guildID, User: &discordUser{ID: userID}, Roles: []string{chatRoleID}}, nil
 	}
 	b.addMemberRoleFn = func(guildID, userID, roleID string) error {
 		t.Fatalf("startup sparse cached manual holder should not trigger add: %s/%s/%s", guildID, userID, roleID)
@@ -3653,9 +3653,9 @@ func TestTriggerTTSAccessReconcileAfterConfigSaveUsesLiveSchedulingWhenStartupDi
 func TestOnGuildCreateReconcilesHydratedVoiceStateAfterColdStartup(t *testing.T) {
 	b := newTestBot()
 	session := newTTSReconcileSession(t, "guild-1",
-		[]*legacyMember{
-			{GuildID: "guild-1", User: &legacyUser{ID: "bot-holder", Bot: true}, Roles: []string{"role-bot"}},
-			{GuildID: "guild-1", User: &legacyUser{ID: "listener"}, Roles: nil},
+		[]*discordMember{
+			{GuildID: "guild-1", User: &discordUser{ID: "bot-holder", Bot: true}, Roles: []string{"role-bot"}},
+			{GuildID: "guild-1", User: &discordUser{ID: "listener"}, Roles: nil},
 		},
 		nil,
 	)
@@ -3715,15 +3715,15 @@ func TestOnGuildCreateReconcilesHydratedVoiceStateAfterColdStartup(t *testing.T)
 		t.Fatalf("expected cold startup reconcile to defer grants until guild hydration, got %v", addedRoles)
 	}
 
-	hydratedVoiceStates := []*legacyVoiceState{
+	hydratedVoiceStates := []*discordVoiceState{
 		{GuildID: "guild-1", UserID: "bot-holder", ChannelID: "voice-1"},
 		{GuildID: "guild-1", UserID: "listener", ChannelID: "voice-1"},
 	}
-	if err := session.State.GuildAdd(&legacyGuild{ID: "guild-1", VoiceStates: hydratedVoiceStates}); err != nil {
+	if err := session.State.GuildAdd(&discordGuild{ID: "guild-1", VoiceStates: hydratedVoiceStates}); err != nil {
 		t.Fatalf("failed to hydrate guild state: %v", err)
 	}
 
-	b.onGuildCreate(session, &legacyGuildCreate{Guild: &legacyGuild{ID: "guild-1", VoiceStates: hydratedVoiceStates}})
+	b.onGuildCreate(&discordGuildCreate{Guild: &discordGuild{ID: "guild-1", VoiceStates: hydratedVoiceStates}})
 
 	if len(addedRoles) != 1 || addedRoles["listener"] != chatRoleID {
 		t.Fatalf("expected hydrated active reconcile to grant chat role only to the human bot-channel occupant, got %v", addedRoles)
@@ -3754,7 +3754,7 @@ func TestOnGuildCreateSkipsTTSReconcileWithoutPersistedInterestAfterLoad(t *test
 		t.Fatalf("loadPersistentTTSAccessData returned error: %v", err)
 	}
 
-	b.onGuildCreate(nil, &legacyGuildCreate{Guild: &legacyGuild{ID: "guild-1"}})
+	b.onGuildCreate(&discordGuildCreate{Guild: &discordGuild{ID: "guild-1"}})
 
 	if scheduled != 0 {
 		t.Fatalf("expected no guild-create TTS reconcile without persisted interest, got %d schedules", scheduled)
@@ -3792,7 +3792,7 @@ func TestOnGuildCreateSchedulesTTSReconcileWithPersistedActiveConfigInterestAfte
 	}
 	scheduled = 0
 
-	b.onGuildCreate(nil, &legacyGuildCreate{Guild: &legacyGuild{ID: "guild-1"}})
+	b.onGuildCreate(&discordGuildCreate{Guild: &discordGuild{ID: "guild-1"}})
 
 	if scheduled != 1 {
 		t.Fatalf("expected exactly one guild-create TTS reconcile for persisted active config interest, got %d", scheduled)
@@ -3827,7 +3827,7 @@ func TestOnGuildCreateSchedulesTTSReconcileWithPersistedTrackedGrantInterestAfte
 	}
 	scheduled = 0
 
-	b.onGuildCreate(nil, &legacyGuildCreate{Guild: &legacyGuild{ID: "guild-1"}})
+	b.onGuildCreate(&discordGuildCreate{Guild: &discordGuild{ID: "guild-1"}})
 
 	if scheduled != 1 {
 		t.Fatalf("expected exactly one guild-create TTS reconcile for persisted tracked-grant interest, got %d", scheduled)
@@ -3879,7 +3879,7 @@ func TestOnGuildCreateFailsOpenAfterFieldScopedConfigRefreshFailure(t *testing.T
 		t.Fatalf("upsertTTSChatRoleID returned error: %v", err)
 	}
 
-	b.onGuildCreate(nil, &legacyGuildCreate{Guild: &legacyGuild{ID: "guild-1"}})
+	b.onGuildCreate(&discordGuildCreate{Guild: &discordGuild{ID: "guild-1"}})
 
 	if scheduled != 1 {
 		t.Fatalf("expected guild-create to fail open after field-scoped config refresh failure, got %d schedules", scheduled)
@@ -3899,7 +3899,7 @@ func TestOnGuildCreateFailsOpenBeforePersistentInterestLoads(t *testing.T) {
 		scheduled++
 	}
 
-	b.onGuildCreate(nil, &legacyGuildCreate{Guild: &legacyGuild{ID: "guild-1"}})
+	b.onGuildCreate(&discordGuildCreate{Guild: &discordGuild{ID: "guild-1"}})
 
 	if scheduled != 1 {
 		t.Fatalf("expected guild-create to fail open before persisted interest is loaded, got %d schedules", scheduled)
@@ -3966,7 +3966,7 @@ func TestLoadPersistentTTSAccessDataPreservesActiveConfigWriteDuringReload(t *te
 		scheduled++
 	}
 
-	b.onGuildCreate(nil, &legacyGuildCreate{Guild: &legacyGuild{ID: "guild-1"}})
+	b.onGuildCreate(&discordGuildCreate{Guild: &discordGuild{ID: "guild-1"}})
 
 	if scheduled != 1 {
 		t.Fatalf("expected guild-create reconcile to preserve active config interest written during reload, got %d schedules", scheduled)
@@ -4191,9 +4191,9 @@ func TestOnVoiceStateUpdateCancelsTTSSessionWhenBotBecomesAlone(t *testing.T) {
 	}
 	b.scheduleGuildTTSAccessReconcileFn = func(string) {}
 
-	if err := session.State.GuildAdd(&legacyGuild{ID: "guild-1", VoiceStates: []*legacyVoiceState{
-		{GuildID: "guild-1", UserID: "poolbot", ChannelID: "voice-1", Member: &legacyMember{User: &legacyUser{ID: "poolbot", Bot: true}}},
-		{GuildID: "guild-1", UserID: "user-1", ChannelID: "voice-1", Member: &legacyMember{User: &legacyUser{ID: "user-1", Bot: false}}},
+	if err := session.State.GuildAdd(&discordGuild{ID: "guild-1", VoiceStates: []*discordVoiceState{
+		{GuildID: "guild-1", UserID: "poolbot", ChannelID: "voice-1", Member: &discordMember{User: &discordUser{ID: "poolbot", Bot: true}}},
+		{GuildID: "guild-1", UserID: "user-1", ChannelID: "voice-1", Member: &discordMember{User: &discordUser{ID: "user-1", Bot: false}}},
 	}}); err != nil {
 		t.Fatalf("failed to seed guild state: %v", err)
 	}
@@ -4223,11 +4223,11 @@ func TestOnVoiceStateUpdateCancelsTTSSessionWhenBotBecomesAlone(t *testing.T) {
 	if err != nil {
 		t.Fatalf("failed to fetch seeded guild state: %v", err)
 	}
-	guild.VoiceStates = []*legacyVoiceState{{GuildID: "guild-1", UserID: "poolbot", ChannelID: "voice-1", Member: &legacyMember{User: &legacyUser{ID: "poolbot", Bot: true}}}}
+	guild.VoiceStates = []*discordVoiceState{{GuildID: "guild-1", UserID: "poolbot", ChannelID: "voice-1", Member: &discordMember{User: &discordUser{ID: "poolbot", Bot: true}}}}
 
-	b.onVoiceStateUpdate(nil, &legacyVoiceStateUpdate{
-		VoiceState:   &legacyVoiceState{GuildID: "guild-1", UserID: "user-1", ChannelID: ""},
-		BeforeUpdate: &legacyVoiceState{GuildID: "guild-1", UserID: "user-1", ChannelID: "voice-1", Member: &legacyMember{User: &legacyUser{ID: "user-1", Bot: false}}},
+	b.onVoiceStateUpdate(&discordVoiceStateUpdate{
+		VoiceState:   &discordVoiceState{GuildID: "guild-1", UserID: "user-1", ChannelID: ""},
+		BeforeUpdate: &discordVoiceState{GuildID: "guild-1", UserID: "user-1", ChannelID: "voice-1", Member: &discordMember{User: &discordUser{ID: "user-1", Bot: false}}},
 	})
 
 	awaitTTSSessionClear(t, manager, "guild-1")
@@ -4249,10 +4249,10 @@ func TestOnVoiceStateUpdateKeepsTTSSessionWhenHumanListenerRemains(t *testing.T)
 	}
 	b.scheduleGuildTTSAccessReconcileFn = func(string) {}
 
-	if err := session.State.GuildAdd(&legacyGuild{ID: "guild-1", VoiceStates: []*legacyVoiceState{
-		{GuildID: "guild-1", UserID: "poolbot", ChannelID: "voice-1", Member: &legacyMember{User: &legacyUser{ID: "poolbot", Bot: true}}},
-		{GuildID: "guild-1", UserID: "user-1", ChannelID: "voice-1", Member: &legacyMember{User: &legacyUser{ID: "user-1", Bot: false}}},
-		{GuildID: "guild-1", UserID: "user-2", ChannelID: "voice-1", Member: &legacyMember{User: &legacyUser{ID: "user-2", Bot: false}}},
+	if err := session.State.GuildAdd(&discordGuild{ID: "guild-1", VoiceStates: []*discordVoiceState{
+		{GuildID: "guild-1", UserID: "poolbot", ChannelID: "voice-1", Member: &discordMember{User: &discordUser{ID: "poolbot", Bot: true}}},
+		{GuildID: "guild-1", UserID: "user-1", ChannelID: "voice-1", Member: &discordMember{User: &discordUser{ID: "user-1", Bot: false}}},
+		{GuildID: "guild-1", UserID: "user-2", ChannelID: "voice-1", Member: &discordMember{User: &discordUser{ID: "user-2", Bot: false}}},
 	}}); err != nil {
 		t.Fatalf("failed to seed guild state: %v", err)
 	}
@@ -4282,14 +4282,14 @@ func TestOnVoiceStateUpdateKeepsTTSSessionWhenHumanListenerRemains(t *testing.T)
 	if err != nil {
 		t.Fatalf("failed to fetch seeded guild state: %v", err)
 	}
-	guild.VoiceStates = []*legacyVoiceState{
-		{GuildID: "guild-1", UserID: "poolbot", ChannelID: "voice-1", Member: &legacyMember{User: &legacyUser{ID: "poolbot", Bot: true}}},
-		{GuildID: "guild-1", UserID: "user-2", ChannelID: "voice-1", Member: &legacyMember{User: &legacyUser{ID: "user-2", Bot: false}}},
+	guild.VoiceStates = []*discordVoiceState{
+		{GuildID: "guild-1", UserID: "poolbot", ChannelID: "voice-1", Member: &discordMember{User: &discordUser{ID: "poolbot", Bot: true}}},
+		{GuildID: "guild-1", UserID: "user-2", ChannelID: "voice-1", Member: &discordMember{User: &discordUser{ID: "user-2", Bot: false}}},
 	}
 
-	b.onVoiceStateUpdate(nil, &legacyVoiceStateUpdate{
-		VoiceState:   &legacyVoiceState{GuildID: "guild-1", UserID: "user-1", ChannelID: ""},
-		BeforeUpdate: &legacyVoiceState{GuildID: "guild-1", UserID: "user-1", ChannelID: "voice-1", Member: &legacyMember{User: &legacyUser{ID: "user-1", Bot: false}}},
+	b.onVoiceStateUpdate(&discordVoiceStateUpdate{
+		VoiceState:   &discordVoiceState{GuildID: "guild-1", UserID: "user-1", ChannelID: ""},
+		BeforeUpdate: &discordVoiceState{GuildID: "guild-1", UserID: "user-1", ChannelID: "voice-1", Member: &discordMember{User: &discordUser{ID: "user-1", Bot: false}}},
 	})
 
 	time.Sleep(50 * time.Millisecond)
@@ -4317,9 +4317,9 @@ func TestOnVoiceStateUpdateCancelsTTSSessionWhenBotLeavesTargetChannel(t *testin
 	}
 	b.scheduleGuildTTSAccessReconcileFn = func(string) {}
 
-	if err := session.State.GuildAdd(&legacyGuild{ID: "guild-1", VoiceStates: []*legacyVoiceState{
-		{GuildID: "guild-1", UserID: "poolbot", ChannelID: "voice-1", Member: &legacyMember{User: &legacyUser{ID: "poolbot", Bot: true}}},
-		{GuildID: "guild-1", UserID: "user-1", ChannelID: "voice-1", Member: &legacyMember{User: &legacyUser{ID: "user-1", Bot: false}}},
+	if err := session.State.GuildAdd(&discordGuild{ID: "guild-1", VoiceStates: []*discordVoiceState{
+		{GuildID: "guild-1", UserID: "poolbot", ChannelID: "voice-1", Member: &discordMember{User: &discordUser{ID: "poolbot", Bot: true}}},
+		{GuildID: "guild-1", UserID: "user-1", ChannelID: "voice-1", Member: &discordMember{User: &discordUser{ID: "user-1", Bot: false}}},
 	}}); err != nil {
 		t.Fatalf("failed to seed guild state: %v", err)
 	}
@@ -4349,11 +4349,11 @@ func TestOnVoiceStateUpdateCancelsTTSSessionWhenBotLeavesTargetChannel(t *testin
 	if err != nil {
 		t.Fatalf("failed to fetch seeded guild state: %v", err)
 	}
-	guild.VoiceStates = []*legacyVoiceState{{GuildID: "guild-1", UserID: "user-1", ChannelID: "voice-1", Member: &legacyMember{User: &legacyUser{ID: "user-1", Bot: false}}}}
+	guild.VoiceStates = []*discordVoiceState{{GuildID: "guild-1", UserID: "user-1", ChannelID: "voice-1", Member: &discordMember{User: &discordUser{ID: "user-1", Bot: false}}}}
 
-	b.onVoiceStateUpdate(nil, &legacyVoiceStateUpdate{
-		VoiceState:   &legacyVoiceState{GuildID: "guild-1", UserID: "poolbot", ChannelID: ""},
-		BeforeUpdate: &legacyVoiceState{GuildID: "guild-1", UserID: "poolbot", ChannelID: "voice-1", Member: &legacyMember{User: &legacyUser{ID: "poolbot", Bot: true}}},
+	b.onVoiceStateUpdate(&discordVoiceStateUpdate{
+		VoiceState:   &discordVoiceState{GuildID: "guild-1", UserID: "poolbot", ChannelID: ""},
+		BeforeUpdate: &discordVoiceState{GuildID: "guild-1", UserID: "poolbot", ChannelID: "voice-1", Member: &discordMember{User: &discordUser{ID: "poolbot", Bot: true}}},
 	})
 
 	awaitTTSSessionClear(t, manager, "guild-1")
@@ -4375,9 +4375,9 @@ func TestOnVoiceStateUpdateCancelsTTSSessionWhenBotLeavesTargetChannelWithoutVoi
 	}
 	b.scheduleGuildTTSAccessReconcileFn = func(string) {}
 
-	if err := session.State.GuildAdd(&legacyGuild{ID: "guild-1", VoiceStates: []*legacyVoiceState{
-		{GuildID: "guild-1", UserID: "poolbot", ChannelID: "voice-1", Member: &legacyMember{User: &legacyUser{ID: "poolbot", Bot: true}}},
-		{GuildID: "guild-1", UserID: "user-1", ChannelID: "voice-1", Member: &legacyMember{User: &legacyUser{ID: "user-1", Bot: false}}},
+	if err := session.State.GuildAdd(&discordGuild{ID: "guild-1", VoiceStates: []*discordVoiceState{
+		{GuildID: "guild-1", UserID: "poolbot", ChannelID: "voice-1", Member: &discordMember{User: &discordUser{ID: "poolbot", Bot: true}}},
+		{GuildID: "guild-1", UserID: "user-1", ChannelID: "voice-1", Member: &discordMember{User: &discordUser{ID: "user-1", Bot: false}}},
 	}}); err != nil {
 		t.Fatalf("failed to seed guild state: %v", err)
 	}
@@ -4407,10 +4407,10 @@ func TestOnVoiceStateUpdateCancelsTTSSessionWhenBotLeavesTargetChannelWithoutVoi
 	if err != nil {
 		t.Fatalf("failed to fetch seeded guild state: %v", err)
 	}
-	guild.VoiceStates = []*legacyVoiceState{{GuildID: "guild-1", UserID: "user-1", ChannelID: "voice-1", Member: &legacyMember{User: &legacyUser{ID: "user-1", Bot: false}}}}
+	guild.VoiceStates = []*discordVoiceState{{GuildID: "guild-1", UserID: "user-1", ChannelID: "voice-1", Member: &discordMember{User: &discordUser{ID: "user-1", Bot: false}}}}
 
-	b.onVoiceStateUpdate(nil, &legacyVoiceStateUpdate{
-		BeforeUpdate: &legacyVoiceState{GuildID: "guild-1", UserID: "poolbot", ChannelID: "voice-1", Member: &legacyMember{User: &legacyUser{ID: "poolbot", Bot: true}}},
+	b.onVoiceStateUpdate(&discordVoiceStateUpdate{
+		BeforeUpdate: &discordVoiceState{GuildID: "guild-1", UserID: "poolbot", ChannelID: "voice-1", Member: &discordMember{User: &discordUser{ID: "poolbot", Bot: true}}},
 	})
 
 	awaitTTSSessionClear(t, manager, "guild-1")
@@ -4432,9 +4432,9 @@ func TestOnVoiceStateUpdateCancelsConnectedTTSSessionWhenBotMovesWithoutBeforeUp
 	}
 	b.scheduleGuildTTSAccessReconcileFn = func(string) {}
 
-	if err := session.State.GuildAdd(&legacyGuild{ID: "guild-1", VoiceStates: []*legacyVoiceState{
-		{GuildID: "guild-1", UserID: "poolbot", ChannelID: "voice-1", Member: &legacyMember{User: &legacyUser{ID: "poolbot", Bot: true}}},
-		{GuildID: "guild-1", UserID: "user-1", ChannelID: "voice-1", Member: &legacyMember{User: &legacyUser{ID: "user-1", Bot: false}}},
+	if err := session.State.GuildAdd(&discordGuild{ID: "guild-1", VoiceStates: []*discordVoiceState{
+		{GuildID: "guild-1", UserID: "poolbot", ChannelID: "voice-1", Member: &discordMember{User: &discordUser{ID: "poolbot", Bot: true}}},
+		{GuildID: "guild-1", UserID: "user-1", ChannelID: "voice-1", Member: &discordMember{User: &discordUser{ID: "user-1", Bot: false}}},
 	}}); err != nil {
 		t.Fatalf("failed to seed guild state: %v", err)
 	}
@@ -4464,13 +4464,13 @@ func TestOnVoiceStateUpdateCancelsConnectedTTSSessionWhenBotMovesWithoutBeforeUp
 	if err != nil {
 		t.Fatalf("failed to fetch seeded guild state: %v", err)
 	}
-	guild.VoiceStates = []*legacyVoiceState{
-		{GuildID: "guild-1", UserID: "poolbot", ChannelID: "voice-2", Member: &legacyMember{User: &legacyUser{ID: "poolbot", Bot: true}}},
-		{GuildID: "guild-1", UserID: "user-1", ChannelID: "voice-2", Member: &legacyMember{User: &legacyUser{ID: "user-1", Bot: false}}},
+	guild.VoiceStates = []*discordVoiceState{
+		{GuildID: "guild-1", UserID: "poolbot", ChannelID: "voice-2", Member: &discordMember{User: &discordUser{ID: "poolbot", Bot: true}}},
+		{GuildID: "guild-1", UserID: "user-1", ChannelID: "voice-2", Member: &discordMember{User: &discordUser{ID: "user-1", Bot: false}}},
 	}
 
-	b.onVoiceStateUpdate(nil, &legacyVoiceStateUpdate{
-		VoiceState: &legacyVoiceState{GuildID: "guild-1", UserID: "poolbot", ChannelID: "voice-2", Member: &legacyMember{User: &legacyUser{ID: "poolbot", Bot: true}}},
+	b.onVoiceStateUpdate(&discordVoiceStateUpdate{
+		VoiceState: &discordVoiceState{GuildID: "guild-1", UserID: "poolbot", ChannelID: "voice-2", Member: &discordMember{User: &discordUser{ID: "poolbot", Bot: true}}},
 	})
 
 	awaitTTSSessionClear(t, manager, "guild-1")
@@ -4492,9 +4492,9 @@ func TestOnVoiceStateUpdateKeepsReservedTTSSessionWhenBotNotYetPresent(t *testin
 	}
 	b.scheduleGuildTTSAccessReconcileFn = func(string) {}
 
-	if err := session.State.GuildAdd(&legacyGuild{ID: "guild-1", VoiceStates: []*legacyVoiceState{
-		{GuildID: "guild-1", UserID: "author-1", ChannelID: "voice-1", Member: &legacyMember{User: &legacyUser{ID: "author-1", Bot: false}}},
-		{GuildID: "guild-1", UserID: "listener-1", ChannelID: "voice-1", Member: &legacyMember{User: &legacyUser{ID: "listener-1", Bot: false}}},
+	if err := session.State.GuildAdd(&discordGuild{ID: "guild-1", VoiceStates: []*discordVoiceState{
+		{GuildID: "guild-1", UserID: "author-1", ChannelID: "voice-1", Member: &discordMember{User: &discordUser{ID: "author-1", Bot: false}}},
+		{GuildID: "guild-1", UserID: "listener-1", ChannelID: "voice-1", Member: &discordMember{User: &discordUser{ID: "listener-1", Bot: false}}},
 	}}); err != nil {
 		t.Fatalf("failed to seed guild state: %v", err)
 	}
@@ -4515,11 +4515,11 @@ func TestOnVoiceStateUpdateKeepsReservedTTSSessionWhenBotNotYetPresent(t *testin
 	if err != nil {
 		t.Fatalf("failed to fetch seeded guild state: %v", err)
 	}
-	guild.VoiceStates = []*legacyVoiceState{{GuildID: "guild-1", UserID: "author-1", ChannelID: "voice-1", Member: &legacyMember{User: &legacyUser{ID: "author-1", Bot: false}}}}
+	guild.VoiceStates = []*discordVoiceState{{GuildID: "guild-1", UserID: "author-1", ChannelID: "voice-1", Member: &discordMember{User: &discordUser{ID: "author-1", Bot: false}}}}
 
-	b.onVoiceStateUpdate(nil, &legacyVoiceStateUpdate{
-		VoiceState:   &legacyVoiceState{GuildID: "guild-1", UserID: "listener-1", ChannelID: ""},
-		BeforeUpdate: &legacyVoiceState{GuildID: "guild-1", UserID: "listener-1", ChannelID: "voice-1", Member: &legacyMember{User: &legacyUser{ID: "listener-1", Bot: false}}},
+	b.onVoiceStateUpdate(&discordVoiceStateUpdate{
+		VoiceState:   &discordVoiceState{GuildID: "guild-1", UserID: "listener-1", ChannelID: ""},
+		BeforeUpdate: &discordVoiceState{GuildID: "guild-1", UserID: "listener-1", ChannelID: "voice-1", Member: &discordMember{User: &discordUser{ID: "listener-1", Bot: false}}},
 	})
 
 	time.Sleep(50 * time.Millisecond)
@@ -4568,9 +4568,9 @@ func TestOnVoiceStateUpdateKeepsReservedOrConnectingTTSSessionWhenBotMoveLacksBe
 			}
 			b.scheduleGuildTTSAccessReconcileFn = func(string) {}
 
-			if err := session.State.GuildAdd(&legacyGuild{ID: "guild-1", VoiceStates: []*legacyVoiceState{
-				{GuildID: "guild-1", UserID: "author-1", ChannelID: "voice-1", Member: &legacyMember{User: &legacyUser{ID: "author-1", Bot: false}}},
-				{GuildID: "guild-1", UserID: "listener-1", ChannelID: "voice-1", Member: &legacyMember{User: &legacyUser{ID: "listener-1", Bot: false}}},
+			if err := session.State.GuildAdd(&discordGuild{ID: "guild-1", VoiceStates: []*discordVoiceState{
+				{GuildID: "guild-1", UserID: "author-1", ChannelID: "voice-1", Member: &discordMember{User: &discordUser{ID: "author-1", Bot: false}}},
+				{GuildID: "guild-1", UserID: "listener-1", ChannelID: "voice-1", Member: &discordMember{User: &discordUser{ID: "listener-1", Bot: false}}},
 			}}); err != nil {
 				t.Fatalf("failed to seed guild state: %v", err)
 			}
@@ -4591,10 +4591,10 @@ func TestOnVoiceStateUpdateKeepsReservedOrConnectingTTSSessionWhenBotMoveLacksBe
 			if err != nil {
 				t.Fatalf("failed to fetch seeded guild state: %v", err)
 			}
-			guild.VoiceStates = []*legacyVoiceState{{GuildID: "guild-1", UserID: "poolbot", ChannelID: "voice-2", Member: &legacyMember{User: &legacyUser{ID: "poolbot", Bot: true}}}}
+			guild.VoiceStates = []*discordVoiceState{{GuildID: "guild-1", UserID: "poolbot", ChannelID: "voice-2", Member: &discordMember{User: &discordUser{ID: "poolbot", Bot: true}}}}
 
-			b.onVoiceStateUpdate(nil, &legacyVoiceStateUpdate{
-				VoiceState: &legacyVoiceState{GuildID: "guild-1", UserID: "poolbot", ChannelID: "voice-2", Member: &legacyMember{User: &legacyUser{ID: "poolbot", Bot: true}}},
+			b.onVoiceStateUpdate(&discordVoiceStateUpdate{
+				VoiceState: &discordVoiceState{GuildID: "guild-1", UserID: "poolbot", ChannelID: "voice-2", Member: &discordMember{User: &discordUser{ID: "poolbot", Bot: true}}},
 			})
 
 			time.Sleep(50 * time.Millisecond)
@@ -4621,9 +4621,9 @@ func TestOnVoiceStateUpdateKeepsConnectingTTSSessionWhenBotNotYetPresent(t *test
 	}
 	b.scheduleGuildTTSAccessReconcileFn = func(string) {}
 
-	if err := session.State.GuildAdd(&legacyGuild{ID: "guild-1", VoiceStates: []*legacyVoiceState{
-		{GuildID: "guild-1", UserID: "author-1", ChannelID: "voice-1", Member: &legacyMember{User: &legacyUser{ID: "author-1", Bot: false}}},
-		{GuildID: "guild-1", UserID: "listener-1", ChannelID: "voice-1", Member: &legacyMember{User: &legacyUser{ID: "listener-1", Bot: false}}},
+	if err := session.State.GuildAdd(&discordGuild{ID: "guild-1", VoiceStates: []*discordVoiceState{
+		{GuildID: "guild-1", UserID: "author-1", ChannelID: "voice-1", Member: &discordMember{User: &discordUser{ID: "author-1", Bot: false}}},
+		{GuildID: "guild-1", UserID: "listener-1", ChannelID: "voice-1", Member: &discordMember{User: &discordUser{ID: "listener-1", Bot: false}}},
 	}}); err != nil {
 		t.Fatalf("failed to seed guild state: %v", err)
 	}
@@ -4645,11 +4645,11 @@ func TestOnVoiceStateUpdateKeepsConnectingTTSSessionWhenBotNotYetPresent(t *test
 	if err != nil {
 		t.Fatalf("failed to fetch seeded guild state: %v", err)
 	}
-	guild.VoiceStates = []*legacyVoiceState{{GuildID: "guild-1", UserID: "author-1", ChannelID: "voice-1", Member: &legacyMember{User: &legacyUser{ID: "author-1", Bot: false}}}}
+	guild.VoiceStates = []*discordVoiceState{{GuildID: "guild-1", UserID: "author-1", ChannelID: "voice-1", Member: &discordMember{User: &discordUser{ID: "author-1", Bot: false}}}}
 
-	b.onVoiceStateUpdate(nil, &legacyVoiceStateUpdate{
-		VoiceState:   &legacyVoiceState{GuildID: "guild-1", UserID: "listener-1", ChannelID: ""},
-		BeforeUpdate: &legacyVoiceState{GuildID: "guild-1", UserID: "listener-1", ChannelID: "voice-1", Member: &legacyMember{User: &legacyUser{ID: "listener-1", Bot: false}}},
+	b.onVoiceStateUpdate(&discordVoiceStateUpdate{
+		VoiceState:   &discordVoiceState{GuildID: "guild-1", UserID: "listener-1", ChannelID: ""},
+		BeforeUpdate: &discordVoiceState{GuildID: "guild-1", UserID: "listener-1", ChannelID: "voice-1", Member: &discordMember{User: &discordUser{ID: "listener-1", Bot: false}}},
 	})
 
 	time.Sleep(50 * time.Millisecond)
@@ -4717,7 +4717,7 @@ func TestLoadPersistentTTSAccessDataIgnoresPartialConfigWriteDuringReload(t *tes
 		scheduled++
 	}
 
-	b.onGuildCreate(nil, &legacyGuildCreate{Guild: &legacyGuild{ID: "guild-1"}})
+	b.onGuildCreate(&discordGuildCreate{Guild: &discordGuild{ID: "guild-1"}})
 
 	if scheduled != 0 {
 		t.Fatalf("expected guild-create to ignore partial config interest written during reload, got %d schedules", scheduled)
@@ -4785,7 +4785,7 @@ func TestLoadPersistentTTSAccessDataAppliesPartialConfigWriteOverStaleLoadedActi
 		scheduled++
 	}
 
-	b.onGuildCreate(nil, &legacyGuildCreate{Guild: &legacyGuild{ID: "guild-1"}})
+	b.onGuildCreate(&discordGuildCreate{Guild: &discordGuild{ID: "guild-1"}})
 
 	if scheduled != 0 {
 		t.Fatalf("expected partial config write during reload to override stale loaded active config interest, got %d schedules", scheduled)
@@ -4841,7 +4841,7 @@ func TestLoadPersistentTTSAccessDataPreservesTrackedGrantWriteDuringReload(t *te
 		scheduled++
 	}
 
-	b.onGuildCreate(nil, &legacyGuildCreate{Guild: &legacyGuild{ID: "guild-1"}})
+	b.onGuildCreate(&discordGuildCreate{Guild: &discordGuild{ID: "guild-1"}})
 
 	if scheduled != 1 {
 		t.Fatalf("expected guild-create reconcile to preserve tracked-grant interest written during reload, got %d schedules", scheduled)
@@ -4903,7 +4903,7 @@ func TestLoadPersistentTTSAccessDataPreservesStaleConfigInterestWriteDuringReloa
 		scheduled++
 	}
 
-	b.onGuildCreate(nil, &legacyGuildCreate{Guild: &legacyGuild{ID: "guild-1"}})
+	b.onGuildCreate(&discordGuildCreate{Guild: &discordGuild{ID: "guild-1"}})
 
 	if scheduled != 1 {
 		t.Fatalf("expected guild-create reconcile to preserve stale config interest written during reload, got %d schedules", scheduled)
@@ -5035,7 +5035,7 @@ func TestLoadPersistentTTSAccessDataAppliesTrackedGrantDeleteOverStaleLoadedInte
 		scheduled++
 	}
 
-	b.onGuildCreate(nil, &legacyGuildCreate{Guild: &legacyGuild{ID: "guild-1"}})
+	b.onGuildCreate(&discordGuildCreate{Guild: &discordGuild{ID: "guild-1"}})
 
 	if scheduled != 0 {
 		t.Fatalf("expected tracked-grant delete during reload to override stale loaded grant interest, got %d schedules", scheduled)
@@ -5060,7 +5060,7 @@ func TestOnGuildCreateFailsOpenAfterPersistentInterestReloadError(t *testing.T) 
 		scheduled++
 	}
 
-	b.onGuildCreate(nil, &legacyGuildCreate{Guild: &legacyGuild{ID: "guild-1"}})
+	b.onGuildCreate(&discordGuildCreate{Guild: &discordGuild{ID: "guild-1"}})
 
 	if scheduled != 1 {
 		t.Fatalf("expected guild-create to fail open after persistent interest reload error, got %d schedules", scheduled)
@@ -5070,7 +5070,7 @@ func TestOnGuildCreateFailsOpenAfterPersistentInterestReloadError(t *testing.T) 
 func TestStartupTTSReconcileRemovesTrackedGrantsForIncompleteConfig(t *testing.T) {
 	b := newTestBot()
 	session := newTTSReconcileSession(t, "guild-1",
-		[]*legacyMember{{GuildID: "guild-1", User: &legacyUser{ID: "manual-holder"}, Roles: []string{"role-chat"}}},
+		[]*discordMember{{GuildID: "guild-1", User: &discordUser{ID: "manual-holder"}, Roles: []string{"role-chat"}}},
 		nil,
 	)
 	bindTestDiscordSession(b, session)
@@ -5169,9 +5169,9 @@ func TestLoadPersistentTTSAccessDataDeletesTrackedGrantAfterUnknownGuildCleanupF
 		if guildID != "missing-guild" || userID != "tracked-user" || roleID != "role-chat" {
 			t.Fatalf("unexpected unknown-guild cleanup args: %s/%s/%s", guildID, userID, roleID)
 		}
-		return &legacyRESTError{
+		return &discordRESTError{
 			Response: &http.Response{StatusCode: http.StatusNotFound},
-			Message:  &legacyAPIErrorMessage{Code: legacyErrCodeUnknownGuild, Message: "Unknown Guild"},
+			Message:  &discordAPIErrorMessage{Code: discordErrCodeUnknownGuild, Message: "Unknown Guild"},
 		}
 	}
 	deleted := false
@@ -5212,22 +5212,22 @@ func TestReconcileTTSAccessTreatsMissingActiveUnknownGuildAsInactiveForCleanup(t
 		}
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusNotFound)
-		if err := json.NewEncoder(w).Encode(map[string]any{"message": "Unknown Guild", "code": legacyErrCodeUnknownGuild}); err != nil {
+		if err := json.NewEncoder(w).Encode(map[string]any{"message": "Unknown Guild", "code": discordErrCodeUnknownGuild}); err != nil {
 			t.Fatalf("failed to encode unknown guild response: %v", err)
 		}
 	}))
 	defer server.Close()
 
-	originalGuildsEndpoint := legacyEndpointGuilds
-	defer func() { legacyEndpointGuilds = originalGuildsEndpoint }()
-	legacyEndpointGuilds = server.URL + "/guilds/"
+	originalGuildsEndpoint := discordEndpointGuilds
+	defer func() { discordEndpointGuilds = originalGuildsEndpoint }()
+	discordEndpointGuilds = server.URL + "/guilds/"
 
-	session, err := newLegacySession("Bot token")
+	session, err := newDiscordSession("Bot token")
 	if err != nil {
-		t.Fatalf("legacy.New returned error: %v", err)
+		t.Fatalf("discord.New returned error: %v", err)
 	}
 	session.Client = server.Client()
-	session.State = newLegacyState()
+	session.State = newDiscordState()
 
 	b := newTestBot()
 	bindTestDiscordSession(b, session)
@@ -5253,9 +5253,9 @@ func TestReconcileTTSAccessTreatsMissingActiveUnknownGuildAsInactiveForCleanup(t
 		if guildID != "missing-guild" || userID != "tracked-user" || roleID != chatRoleID {
 			t.Fatalf("unexpected remove args: %s/%s/%s", guildID, userID, roleID)
 		}
-		return &legacyRESTError{
+		return &discordRESTError{
 			Response: &http.Response{StatusCode: http.StatusNotFound},
-			Message:  &legacyAPIErrorMessage{Code: legacyErrCodeUnknownGuild, Message: "Unknown Guild"},
+			Message:  &discordAPIErrorMessage{Code: discordErrCodeUnknownGuild, Message: "Unknown Guild"},
 		}
 	}
 	deleted := false
@@ -5295,22 +5295,22 @@ func TestReconcileTTSAccessKeepsActiveConfigWhenGuildFetchSucceedsAfterCacheMiss
 			t.Fatalf("unexpected guild lookup path: %s", r.URL.Path)
 		}
 		w.Header().Set("Content-Type", "application/json")
-		if err := json.NewEncoder(w).Encode(&legacyGuild{ID: "guild-1"}); err != nil {
+		if err := json.NewEncoder(w).Encode(&discordGuild{ID: "guild-1"}); err != nil {
 			t.Fatalf("failed to encode guild response: %v", err)
 		}
 	}))
 	defer server.Close()
 
-	originalGuildsEndpoint := legacyEndpointGuilds
-	defer func() { legacyEndpointGuilds = originalGuildsEndpoint }()
-	legacyEndpointGuilds = server.URL + "/guilds/"
+	originalGuildsEndpoint := discordEndpointGuilds
+	defer func() { discordEndpointGuilds = originalGuildsEndpoint }()
+	discordEndpointGuilds = server.URL + "/guilds/"
 
-	session, err := newLegacySession("Bot token")
+	session, err := newDiscordSession("Bot token")
 	if err != nil {
-		t.Fatalf("legacy.New returned error: %v", err)
+		t.Fatalf("discord.New returned error: %v", err)
 	}
 	session.Client = server.Client()
-	session.State = newLegacyState()
+	session.State = newDiscordState()
 
 	b := newTestBot()
 	bindTestDiscordSession(b, session)
@@ -5542,9 +5542,9 @@ func TestRunGuildTTSAccessRetrySkipsPermanentCleanupFailuresAfterFirstPass(t *te
 			}
 			return nil
 		case "permanent-user":
-			return &legacyRESTError{
+			return &discordRESTError{
 				Response: &http.Response{StatusCode: http.StatusForbidden},
-				Message:  &legacyAPIErrorMessage{Code: legacyErrCodeMissingPermissions, Message: "Missing Permissions"},
+				Message:  &discordAPIErrorMessage{Code: discordErrCodeMissingPermissions, Message: "Missing Permissions"},
 			}
 		case "cleanup-user":
 			return nil
@@ -5676,11 +5676,11 @@ func TestRunGuildTTSAccessSchedulesDeferredRetryAfterIncompleteDesiredMemberReso
 func TestRunGuildTTSAccessRetriesTransientRoleGrantAddFailure(t *testing.T) {
 	b := newTestBot()
 	session := newTTSReconcileSession(t, "guild-1",
-		[]*legacyMember{
-			{GuildID: "guild-1", User: &legacyUser{ID: "bot-holder", Bot: true}, Roles: []string{"role-bot"}},
-			{GuildID: "guild-1", User: &legacyUser{ID: "listener"}, Roles: []string{"role-member"}},
+		[]*discordMember{
+			{GuildID: "guild-1", User: &discordUser{ID: "bot-holder", Bot: true}, Roles: []string{"role-bot"}},
+			{GuildID: "guild-1", User: &discordUser{ID: "listener"}, Roles: []string{"role-member"}},
 		},
-		[]*legacyVoiceState{
+		[]*discordVoiceState{
 			{GuildID: "guild-1", UserID: "bot-holder", ChannelID: "voice-1"},
 			{GuildID: "guild-1", UserID: "listener", ChannelID: "voice-1"},
 		},
@@ -5767,9 +5767,9 @@ func TestReconcileTTSAccessPermissionCleanupFailureKeepsTrackedGrantBookkeepingC
 	b := newTestBot()
 	chatRoleID := "role-chat"
 	ttsState := newLiveTTSAccessState(t, "guild-1", "external-bot", chatRoleID,
-		[]*legacyMember{
-			{GuildID: "guild-1", User: &legacyUser{ID: "retry-user"}, Roles: []string{chatRoleID}},
-			{GuildID: "guild-1", User: &legacyUser{ID: "cleanup-user"}, Roles: []string{chatRoleID}},
+		[]*discordMember{
+			{GuildID: "guild-1", User: &discordUser{ID: "retry-user"}, Roles: []string{chatRoleID}},
+			{GuildID: "guild-1", User: &discordUser{ID: "cleanup-user"}, Roles: []string{chatRoleID}},
 		},
 		nil,
 		[]*models.TTSRoleGrant{
@@ -5782,9 +5782,9 @@ func TestReconcileTTSAccessPermissionCleanupFailureKeepsTrackedGrantBookkeepingC
 	ttsState.bind(t, b)
 	b.removeMemberRoleFn = func(guildID, userID, roleID string) error {
 		if userID == "retry-user" {
-			return &legacyRESTError{
+			return &discordRESTError{
 				Response: &http.Response{StatusCode: http.StatusForbidden},
-				Message:  &legacyAPIErrorMessage{Code: legacyErrCodeMissingPermissions, Message: "Missing Permissions"},
+				Message:  &discordAPIErrorMessage{Code: discordErrCodeMissingPermissions, Message: "Missing Permissions"},
 			}
 		}
 		return setSessionMemberRole(ttsState.session, guildID, userID, roleID, false)
@@ -5801,11 +5801,11 @@ func TestReconcileTTSAccessPermissionCleanupFailureKeepsTrackedGrantBookkeepingC
 func TestReconcileTTSAccessBotChannelKeepsUnconfirmedGrantOnAddFailure(t *testing.T) {
 	b := newTestBot()
 	session := newTTSReconcileSession(t, "guild-1",
-		[]*legacyMember{
-			{GuildID: "guild-1", User: &legacyUser{ID: "bot-holder", Bot: true}, Roles: []string{"role-bot"}},
-			{GuildID: "guild-1", User: &legacyUser{ID: "listener"}, Roles: nil},
+		[]*discordMember{
+			{GuildID: "guild-1", User: &discordUser{ID: "bot-holder", Bot: true}, Roles: []string{"role-bot"}},
+			{GuildID: "guild-1", User: &discordUser{ID: "listener"}, Roles: nil},
 		},
-		[]*legacyVoiceState{
+		[]*discordVoiceState{
 			{GuildID: "guild-1", UserID: "bot-holder", ChannelID: "voice-1"},
 			{GuildID: "guild-1", UserID: "listener", ChannelID: "voice-1"},
 		},
@@ -5890,11 +5890,11 @@ func TestReconcileTTSAccessBotChannelKeepsUnconfirmedGrantOnAddFailure(t *testin
 func TestReconcileTTSAccessRecoversUnconfirmedFallbackWhenIntentOnlyAndUnconfirmedWritesFail(t *testing.T) {
 	b := newTestBot()
 	session := newTTSReconcileSession(t, "guild-1",
-		[]*legacyMember{
-			{GuildID: "guild-1", User: &legacyUser{ID: "bot-holder", Bot: true}, Roles: []string{"role-bot"}},
-			{GuildID: "guild-1", User: &legacyUser{ID: "listener"}, Roles: []string{"role-member"}},
+		[]*discordMember{
+			{GuildID: "guild-1", User: &discordUser{ID: "bot-holder", Bot: true}, Roles: []string{"role-bot"}},
+			{GuildID: "guild-1", User: &discordUser{ID: "listener"}, Roles: []string{"role-member"}},
 		},
-		[]*legacyVoiceState{{GuildID: "guild-1", UserID: "bot-holder", ChannelID: "voice-1"}, {GuildID: "guild-1", UserID: "listener", ChannelID: "voice-1"}},
+		[]*discordVoiceState{{GuildID: "guild-1", UserID: "bot-holder", ChannelID: "voice-1"}, {GuildID: "guild-1", UserID: "listener", ChannelID: "voice-1"}},
 	)
 	bindTestDiscordSession(b, session)
 	channelID := "tts-channel"
@@ -5951,13 +5951,13 @@ func TestReconcileTTSAccessRecoversUnconfirmedFallbackWhenIntentOnlyAndUnconfirm
 
 func TestReconcileTTSAccessDoesNotPromoteUnconfirmedGrantAfterAmbiguousAddFailure(t *testing.T) {
 	b := newTestBot()
-	listener := &legacyMember{GuildID: "guild-1", User: &legacyUser{ID: "listener"}, Roles: nil}
+	listener := &discordMember{GuildID: "guild-1", User: &discordUser{ID: "listener"}, Roles: nil}
 	session := newTTSReconcileSession(t, "guild-1",
-		[]*legacyMember{
-			{GuildID: "guild-1", User: &legacyUser{ID: "bot-holder", Bot: true}, Roles: []string{"role-bot"}},
+		[]*discordMember{
+			{GuildID: "guild-1", User: &discordUser{ID: "bot-holder", Bot: true}, Roles: []string{"role-bot"}},
 			listener,
 		},
-		[]*legacyVoiceState{
+		[]*discordVoiceState{
 			{GuildID: "guild-1", UserID: "bot-holder", ChannelID: "voice-1"},
 			{GuildID: "guild-1", UserID: "listener", ChannelID: "voice-1"},
 		},
@@ -6039,13 +6039,13 @@ func TestReconcileTTSAccessDoesNotPromoteUnconfirmedGrantAfterAmbiguousAddFailur
 
 func TestReconcileTTSAccessAmbiguousAddFailureDoesNotClaimLaterManualGrant(t *testing.T) {
 	b := newTestBot()
-	listener := &legacyMember{GuildID: "guild-1", User: &legacyUser{ID: "listener"}, Roles: []string{"role-member"}}
+	listener := &discordMember{GuildID: "guild-1", User: &discordUser{ID: "listener"}, Roles: []string{"role-member"}}
 	session := newTTSReconcileSession(t, "guild-1",
-		[]*legacyMember{
-			{GuildID: "guild-1", User: &legacyUser{ID: "bot-holder", Bot: true}, Roles: []string{"role-bot"}},
+		[]*discordMember{
+			{GuildID: "guild-1", User: &discordUser{ID: "bot-holder", Bot: true}, Roles: []string{"role-bot"}},
 			listener,
 		},
-		[]*legacyVoiceState{
+		[]*discordVoiceState{
 			{GuildID: "guild-1", UserID: "bot-holder", ChannelID: "voice-1"},
 			{GuildID: "guild-1", UserID: "listener", ChannelID: "voice-1"},
 		},
@@ -6118,7 +6118,7 @@ func TestReconcileTTSAccessAmbiguousAddFailureDoesNotClaimLaterManualGrant(t *te
 		t.Fatalf("second reconcile returned error: %v", err)
 	}
 
-	setSessionGuildVoiceStates(t, session, "guild-1", &legacyVoiceState{GuildID: "guild-1", UserID: "bot-holder", ChannelID: "voice-1"})
+	setSessionGuildVoiceStates(t, session, "guild-1", &discordVoiceState{GuildID: "guild-1", UserID: "bot-holder", ChannelID: "voice-1"})
 
 	if err := b.reconcileGuildTTSAccess("guild-1"); err != nil {
 		t.Fatalf("third reconcile returned error: %v", err)
@@ -6142,11 +6142,11 @@ func TestReconcileTTSAccessAmbiguousAddFailureDoesNotClaimLaterManualGrant(t *te
 func TestReconcileTTSAccessBotChannelRecoversTrackedGrantAfterInitialGrantWriteFailure(t *testing.T) {
 	b := newTestBot()
 	session := newTTSReconcileSession(t, "guild-1",
-		[]*legacyMember{
-			{GuildID: "guild-1", User: &legacyUser{ID: "bot-holder", Bot: true}, Roles: []string{"role-bot"}},
-			{GuildID: "guild-1", User: &legacyUser{ID: "listener"}, Roles: []string{"role-member"}},
+		[]*discordMember{
+			{GuildID: "guild-1", User: &discordUser{ID: "bot-holder", Bot: true}, Roles: []string{"role-bot"}},
+			{GuildID: "guild-1", User: &discordUser{ID: "listener"}, Roles: []string{"role-member"}},
 		},
-		[]*legacyVoiceState{
+		[]*discordVoiceState{
 			{GuildID: "guild-1", UserID: "bot-holder", ChannelID: "voice-1"},
 			{GuildID: "guild-1", UserID: "listener", ChannelID: "voice-1"},
 		},
@@ -6206,11 +6206,11 @@ func TestReconcileTTSAccessBotChannelRecoversTrackedGrantAfterInitialGrantWriteF
 func TestReconcileTTSAccessRecoversAppliedUnconfirmedAfterInitialGrantWriteFailureForUnresolvedDesiredUser(t *testing.T) {
 	b := newTestBot()
 	session := newTTSReconcileSession(t, "guild-1", nil,
-		[]*legacyVoiceState{{
+		[]*discordVoiceState{{
 			GuildID:   "guild-1",
 			UserID:    "listener",
 			ChannelID: "voice-1",
-			Member:    &legacyMember{User: &legacyUser{ID: "listener"}},
+			Member:    &discordMember{User: &discordUser{ID: "listener"}},
 		}},
 	)
 	bindTestDiscordSession(b, session)
@@ -6221,8 +6221,8 @@ func TestReconcileTTSAccessRecoversAppliedUnconfirmedAfterInitialGrantWriteFailu
 		return &models.TTSChannel{GuildID: guildID, ChannelID: &channelID, ExternalBotUserID: &botRoleID, ChatRoleID: &chatRoleID, Enabled: true}, nil
 	}
 	b.listTTSRoleGrantsFn = func(string) ([]*models.TTSRoleGrant, error) { return nil, nil }
-	b.getGuildMemberFn = func(guildID, userID string) (*legacyMember, error) {
-		return nil, &legacyRESTError{Response: &http.Response{StatusCode: http.StatusNotFound}, Message: &legacyAPIErrorMessage{Code: legacyErrCodeUnknownMember, Message: "Unknown Member"}}
+	b.getGuildMemberFn = func(guildID, userID string) (*discordMember, error) {
+		return nil, &discordRESTError{Response: &http.Response{StatusCode: http.StatusNotFound}, Message: &discordAPIErrorMessage{Code: discordErrCodeUnknownMember, Message: "Unknown Member"}}
 	}
 	addCalls := make(map[string]string)
 	b.addMemberRoleFn = func(guildID, userID, roleID string) error {
@@ -6258,11 +6258,11 @@ func TestReconcileTTSAccessRecoversAppliedUnconfirmedAfterInitialGrantWriteFailu
 func TestReconcileTTSAccessKeepsResolvedGrantWhenNoDurableRowCanBePersisted(t *testing.T) {
 	b := newTestBot()
 	session := newTTSReconcileSession(t, "guild-1",
-		[]*legacyMember{
-			{GuildID: "guild-1", User: &legacyUser{ID: "bot-holder", Bot: true}, Roles: []string{"role-bot"}},
-			{GuildID: "guild-1", User: &legacyUser{ID: "listener"}, Roles: []string{"role-member"}},
+		[]*discordMember{
+			{GuildID: "guild-1", User: &discordUser{ID: "bot-holder", Bot: true}, Roles: []string{"role-bot"}},
+			{GuildID: "guild-1", User: &discordUser{ID: "listener"}, Roles: []string{"role-member"}},
 		},
-		[]*legacyVoiceState{{GuildID: "guild-1", UserID: "bot-holder", ChannelID: "voice-1"}, {GuildID: "guild-1", UserID: "listener", ChannelID: "voice-1"}},
+		[]*discordVoiceState{{GuildID: "guild-1", UserID: "bot-holder", ChannelID: "voice-1"}, {GuildID: "guild-1", UserID: "listener", ChannelID: "voice-1"}},
 	)
 	bindTestDiscordSession(b, session)
 	channelID := "tts-channel"
@@ -6304,11 +6304,11 @@ func TestReconcileTTSAccessKeepsResolvedGrantWhenNoDurableRowCanBePersisted(t *t
 func TestReconcileTTSAccessPersistsResolvedFallbackMarkersWhenNoDurableGrantRowExists(t *testing.T) {
 	b := newTestBot()
 	session := newTTSReconcileSession(t, "guild-1",
-		[]*legacyMember{
-			{GuildID: "guild-1", User: &legacyUser{ID: "bot-holder", Bot: true}, Roles: []string{"role-bot"}},
-			{GuildID: "guild-1", User: &legacyUser{ID: "listener"}, Roles: []string{"role-member"}},
+		[]*discordMember{
+			{GuildID: "guild-1", User: &discordUser{ID: "bot-holder", Bot: true}, Roles: []string{"role-bot"}},
+			{GuildID: "guild-1", User: &discordUser{ID: "listener"}, Roles: []string{"role-member"}},
 		},
-		[]*legacyVoiceState{{GuildID: "guild-1", UserID: "bot-holder", ChannelID: "voice-1"}, {GuildID: "guild-1", UserID: "listener", ChannelID: "voice-1"}},
+		[]*discordVoiceState{{GuildID: "guild-1", UserID: "bot-holder", ChannelID: "voice-1"}, {GuildID: "guild-1", UserID: "listener", ChannelID: "voice-1"}},
 	)
 	bindTestDiscordSession(b, session)
 	channelID := "tts-channel"
@@ -6379,7 +6379,7 @@ func TestReconcileTTSAccessPersistsResolvedFallbackMarkersWhenNoDurableGrantRowE
 func TestReconcileTTSAccessKeepsUnresolvedGrantWhenNoDurableRowCanBePersisted(t *testing.T) {
 	b := newTestBot()
 	session := newTTSReconcileSession(t, "guild-1", nil,
-		[]*legacyVoiceState{{GuildID: "guild-1", UserID: "listener", ChannelID: "voice-1", Member: &legacyMember{User: &legacyUser{ID: "listener"}}}},
+		[]*discordVoiceState{{GuildID: "guild-1", UserID: "listener", ChannelID: "voice-1", Member: &discordMember{User: &discordUser{ID: "listener"}}}},
 	)
 	bindTestDiscordSession(b, session)
 	channelID := "tts-channel"
@@ -6389,8 +6389,8 @@ func TestReconcileTTSAccessKeepsUnresolvedGrantWhenNoDurableRowCanBePersisted(t 
 		return &models.TTSChannel{GuildID: guildID, ChannelID: &channelID, ExternalBotUserID: &botRoleID, ChatRoleID: &chatRoleID, Enabled: true}, nil
 	}
 	b.listTTSRoleGrantsFn = func(string) ([]*models.TTSRoleGrant, error) { return nil, nil }
-	b.getGuildMemberFn = func(guildID, userID string) (*legacyMember, error) {
-		return nil, &legacyRESTError{Response: &http.Response{StatusCode: http.StatusNotFound}, Message: &legacyAPIErrorMessage{Code: legacyErrCodeUnknownMember, Message: "Unknown Member"}}
+	b.getGuildMemberFn = func(guildID, userID string) (*discordMember, error) {
+		return nil, &discordRESTError{Response: &http.Response{StatusCode: http.StatusNotFound}, Message: &discordAPIErrorMessage{Code: discordErrCodeUnknownMember, Message: "Unknown Member"}}
 	}
 	addCalls := 0
 	b.addMemberRoleFn = func(guildID, userID, roleID string) error {
@@ -6423,7 +6423,7 @@ func TestReconcileTTSAccessKeepsUnresolvedGrantWhenNoDurableRowCanBePersisted(t 
 func TestReconcileTTSAccessPersistsUnresolvedFallbackMarkersWhenNoDurableGrantRowExists(t *testing.T) {
 	b := newTestBot()
 	session := newTTSReconcileSession(t, "guild-1", nil,
-		[]*legacyVoiceState{{GuildID: "guild-1", UserID: "listener", ChannelID: "voice-1", Member: &legacyMember{User: &legacyUser{ID: "listener"}}}},
+		[]*discordVoiceState{{GuildID: "guild-1", UserID: "listener", ChannelID: "voice-1", Member: &discordMember{User: &discordUser{ID: "listener"}}}},
 	)
 	bindTestDiscordSession(b, session)
 	channelID := "tts-channel"
@@ -6433,8 +6433,8 @@ func TestReconcileTTSAccessPersistsUnresolvedFallbackMarkersWhenNoDurableGrantRo
 		return &models.TTSChannel{GuildID: guildID, ChannelID: &channelID, ExternalBotUserID: &botRoleID, ChatRoleID: &chatRoleID, Enabled: true}, nil
 	}
 	b.listTTSRoleGrantsFn = func(string) ([]*models.TTSRoleGrant, error) { return nil, nil }
-	b.getGuildMemberFn = func(guildID, userID string) (*legacyMember, error) {
-		return nil, &legacyRESTError{Response: &http.Response{StatusCode: http.StatusNotFound}, Message: &legacyAPIErrorMessage{Code: legacyErrCodeUnknownMember, Message: "Unknown Member"}}
+	b.getGuildMemberFn = func(guildID, userID string) (*discordMember, error) {
+		return nil, &discordRESTError{Response: &http.Response{StatusCode: http.StatusNotFound}, Message: &discordAPIErrorMessage{Code: discordErrCodeUnknownMember, Message: "Unknown Member"}}
 	}
 	addCalls := 0
 	b.addMemberRoleFn = func(guildID, userID, roleID string) error { addCalls++; return nil }
@@ -6496,11 +6496,11 @@ func TestReconcileTTSAccessPersistsUnresolvedFallbackMarkersWhenNoDurableGrantRo
 func TestReconcileTTSAccessDefinitiveAddFailureClearsPendingGrantOwnership(t *testing.T) {
 	b := newTestBot()
 	session := newTTSReconcileSession(t, "guild-1",
-		[]*legacyMember{
-			{GuildID: "guild-1", User: &legacyUser{ID: "external-bot", Bot: true}, Roles: []string{"role-bot"}},
-			{GuildID: "guild-1", User: &legacyUser{ID: "listener"}, Roles: []string{"role-member"}},
+		[]*discordMember{
+			{GuildID: "guild-1", User: &discordUser{ID: "external-bot", Bot: true}, Roles: []string{"role-bot"}},
+			{GuildID: "guild-1", User: &discordUser{ID: "listener"}, Roles: []string{"role-member"}},
 		},
-		[]*legacyVoiceState{
+		[]*discordVoiceState{
 			{GuildID: "guild-1", UserID: "external-bot", ChannelID: "voice-1"},
 			{GuildID: "guild-1", UserID: "listener", ChannelID: "voice-1"},
 		},
@@ -6520,7 +6520,7 @@ func TestReconcileTTSAccessDefinitiveAddFailureClearsPendingGrantOwnership(t *te
 		return nil
 	}
 	b.addMemberRoleFn = func(guildID, userID, roleID string) error {
-		return &legacyRESTError{Response: &http.Response{StatusCode: http.StatusForbidden}, Message: &legacyAPIErrorMessage{Code: legacyErrCodeMissingPermissions, Message: "Missing Permissions"}}
+		return &discordRESTError{Response: &http.Response{StatusCode: http.StatusForbidden}, Message: &discordAPIErrorMessage{Code: discordErrCodeMissingPermissions, Message: "Missing Permissions"}}
 	}
 	b.removeMemberRoleFn = func(guildID, userID, roleID string) error {
 		t.Fatalf("definitive add failure should not trigger role cleanup: %s/%s/%s", guildID, userID, roleID)
@@ -6562,11 +6562,11 @@ func TestReconcileTTSAccessDefinitiveAddFailureClearsPendingGrantOwnership(t *te
 func TestReconcileTTSAccessDefinitiveAddFailureDoesNotClaimLaterManualGrant(t *testing.T) {
 	b := newTestBot()
 	session := newTTSReconcileSession(t, "guild-1",
-		[]*legacyMember{
-			{GuildID: "guild-1", User: &legacyUser{ID: "external-bot", Bot: true}, Roles: []string{"role-bot"}},
-			{GuildID: "guild-1", User: &legacyUser{ID: "listener"}, Roles: []string{"role-member"}},
+		[]*discordMember{
+			{GuildID: "guild-1", User: &discordUser{ID: "external-bot", Bot: true}, Roles: []string{"role-bot"}},
+			{GuildID: "guild-1", User: &discordUser{ID: "listener"}, Roles: []string{"role-member"}},
 		},
-		[]*legacyVoiceState{
+		[]*discordVoiceState{
 			{GuildID: "guild-1", UserID: "external-bot", ChannelID: "voice-1"},
 			{GuildID: "guild-1", UserID: "listener", ChannelID: "voice-1"},
 		},
@@ -6584,7 +6584,7 @@ func TestReconcileTTSAccessDefinitiveAddFailureDoesNotClaimLaterManualGrant(t *t
 	addCalls := 0
 	b.addMemberRoleFn = func(guildID, userID, roleID string) error {
 		addCalls++
-		return &legacyRESTError{Response: &http.Response{StatusCode: http.StatusForbidden}, Message: &legacyAPIErrorMessage{Code: legacyErrCodeMissingPermissions, Message: "Missing Permissions"}}
+		return &discordRESTError{Response: &http.Response{StatusCode: http.StatusForbidden}, Message: &discordAPIErrorMessage{Code: discordErrCodeMissingPermissions, Message: "Missing Permissions"}}
 	}
 	b.upsertTTSRoleGrantFn = func(grant *models.TTSRoleGrant) error {
 		copied := *grant
@@ -6634,7 +6634,7 @@ func TestReconcileTTSAccessDefinitiveAddFailureDoesNotClaimLaterManualGrant(t *t
 	if err := setSessionMemberRole(session, "guild-1", "listener", chatRoleID, true); err != nil {
 		t.Fatalf("failed to apply later manual grant: %v", err)
 	}
-	setSessionGuildVoiceStates(t, session, "guild-1", &legacyVoiceState{GuildID: "guild-1", UserID: "external-bot", ChannelID: "voice-1"})
+	setSessionGuildVoiceStates(t, session, "guild-1", &discordVoiceState{GuildID: "guild-1", UserID: "external-bot", ChannelID: "voice-1"})
 
 	if err := b.reconcileGuildTTSAccess("guild-1"); err != nil {
 		t.Fatalf("second reconcile returned error: %v", err)
@@ -6655,21 +6655,21 @@ func TestReconcileTTSAccessDefinitiveAddFailureDoesNotClaimLaterManualGrant(t *t
 func TestReconcileTTSAccessDefinitiveAddFailurePreservesExistingGrantForUnresolvedDesiredUser(t *testing.T) {
 	b := newTestBot()
 	session := newTTSReconcileSession(t, "guild-1", nil,
-		[]*legacyVoiceState{{
+		[]*discordVoiceState{{
 			GuildID:   "guild-1",
 			UserID:    "listener",
 			ChannelID: "voice-1",
-			Member:    &legacyMember{User: &legacyUser{ID: "listener"}},
+			Member:    &discordMember{User: &discordUser{ID: "listener"}},
 		}},
 	)
 	bindTestDiscordSession(b, session)
-	b.getGuildMemberFn = func(guildID, userID string) (*legacyMember, error) {
+	b.getGuildMemberFn = func(guildID, userID string) (*discordMember, error) {
 		if guildID != "guild-1" || userID != "listener" {
 			t.Fatalf("unexpected unresolved member lookup: %s/%s", guildID, userID)
 		}
-		return nil, &legacyRESTError{
+		return nil, &discordRESTError{
 			Response: &http.Response{StatusCode: http.StatusNotFound},
-			Message:  &legacyAPIErrorMessage{Code: legacyErrCodeUnknownMember, Message: "Unknown Member"},
+			Message:  &discordAPIErrorMessage{Code: discordErrCodeUnknownMember, Message: "Unknown Member"},
 		}
 	}
 
@@ -6685,7 +6685,7 @@ func TestReconcileTTSAccessDefinitiveAddFailurePreservesExistingGrantForUnresolv
 		if guildID != "guild-1" || userID != "listener" || roleID != chatRoleID {
 			t.Fatalf("unexpected unresolved definitive add args: %s/%s/%s", guildID, userID, roleID)
 		}
-		return &legacyRESTError{Response: &http.Response{StatusCode: http.StatusForbidden}, Message: &legacyAPIErrorMessage{Code: legacyErrCodeMissingPermissions, Message: "Missing Permissions"}}
+		return &discordRESTError{Response: &http.Response{StatusCode: http.StatusForbidden}, Message: &discordAPIErrorMessage{Code: discordErrCodeMissingPermissions, Message: "Missing Permissions"}}
 	}
 	b.removeMemberRoleFn = func(guildID, userID, roleID string) error {
 		t.Fatalf("unresolved definitive add failure should not trigger cleanup: %s/%s/%s", guildID, userID, roleID)
@@ -6710,11 +6710,11 @@ func TestReconcileTTSAccessDefinitiveAddFailurePreservesExistingGrantForUnresolv
 
 func TestReconcileTTSAccessRecoversPersistedPendingGrantAfterRollbackFailure(t *testing.T) {
 	b := newTestBot()
-	listener := &legacyMember{GuildID: "guild-1", User: &legacyUser{ID: "listener"}, Roles: nil}
-	botHolder := &legacyMember{GuildID: "guild-1", User: &legacyUser{ID: "bot-holder"}, Roles: []string{"role-bot", "role-chat"}}
+	listener := &discordMember{GuildID: "guild-1", User: &discordUser{ID: "listener"}, Roles: nil}
+	botHolder := &discordMember{GuildID: "guild-1", User: &discordUser{ID: "bot-holder"}, Roles: []string{"role-bot", "role-chat"}}
 	session := newTTSReconcileSession(t, "guild-1",
-		[]*legacyMember{botHolder, listener},
-		[]*legacyVoiceState{
+		[]*discordMember{botHolder, listener},
+		[]*discordVoiceState{
 			{GuildID: "guild-1", UserID: "bot-holder", ChannelID: "voice-1"},
 			{GuildID: "guild-1", UserID: "listener", ChannelID: "voice-1"},
 		},
@@ -6805,13 +6805,13 @@ func TestReconcileTTSAccessRecoversPersistedPendingGrantAfterRollbackFailure(t *
 
 func TestReconcileTTSAccessRecoversTrackedGrantAfterPostAddTrackedWriteFailure(t *testing.T) {
 	b := newTestBot()
-	listener := &legacyMember{GuildID: "guild-1", User: &legacyUser{ID: "listener"}, Roles: nil}
+	listener := &discordMember{GuildID: "guild-1", User: &discordUser{ID: "listener"}, Roles: nil}
 	session := newTTSReconcileSession(t, "guild-1",
-		[]*legacyMember{
-			{GuildID: "guild-1", User: &legacyUser{ID: "bot-holder", Bot: true}, Roles: []string{"role-bot"}},
+		[]*discordMember{
+			{GuildID: "guild-1", User: &discordUser{ID: "bot-holder", Bot: true}, Roles: []string{"role-bot"}},
 			listener,
 		},
-		[]*legacyVoiceState{{GuildID: "guild-1", UserID: "bot-holder", ChannelID: "voice-1"}, {GuildID: "guild-1", UserID: "listener", ChannelID: "voice-1"}},
+		[]*discordVoiceState{{GuildID: "guild-1", UserID: "bot-holder", ChannelID: "voice-1"}, {GuildID: "guild-1", UserID: "listener", ChannelID: "voice-1"}},
 	)
 	bindTestDiscordSession(b, session)
 	channelID := "tts-channel"
@@ -6876,11 +6876,11 @@ func TestReconcileTTSAccessRecoversTrackedGrantAfterPostAddTrackedWriteFailure(t
 
 func TestReconcileTTSAccessRetriesPersistedPendingGrantWhenRoleMissing(t *testing.T) {
 	b := newTestBot()
-	listener := &legacyMember{GuildID: "guild-1", User: &legacyUser{ID: "listener"}, Roles: nil}
-	botHolder := &legacyMember{GuildID: "guild-1", User: &legacyUser{ID: "bot-holder"}, Roles: []string{"role-bot", "role-chat"}}
+	listener := &discordMember{GuildID: "guild-1", User: &discordUser{ID: "listener"}, Roles: nil}
+	botHolder := &discordMember{GuildID: "guild-1", User: &discordUser{ID: "bot-holder"}, Roles: []string{"role-bot", "role-chat"}}
 	session := newTTSReconcileSession(t, "guild-1",
-		[]*legacyMember{botHolder, listener},
-		[]*legacyVoiceState{{GuildID: "guild-1", UserID: "bot-holder", ChannelID: "voice-1"}, {GuildID: "guild-1", UserID: "listener", ChannelID: "voice-1"}},
+		[]*discordMember{botHolder, listener},
+		[]*discordVoiceState{{GuildID: "guild-1", UserID: "bot-holder", ChannelID: "voice-1"}, {GuildID: "guild-1", UserID: "listener", ChannelID: "voice-1"}},
 	)
 	bindTestDiscordSession(b, session)
 
@@ -6926,7 +6926,7 @@ func TestReconcileTTSAccessRetriesPersistedPendingGrantWhenRoleMissing(t *testin
 func TestReconcileTTSAccessRecoversTrackedGrantAfterAppliedUnconfirmedWriteFailure(t *testing.T) {
 	b := newTestBot()
 	session := newTTSReconcileSession(t, "guild-1", nil,
-		[]*legacyVoiceState{{GuildID: "guild-1", UserID: "listener", ChannelID: "voice-1", Member: &legacyMember{User: &legacyUser{ID: "listener"}}}},
+		[]*discordVoiceState{{GuildID: "guild-1", UserID: "listener", ChannelID: "voice-1", Member: &discordMember{User: &discordUser{ID: "listener"}}}},
 	)
 	bindTestDiscordSession(b, session)
 	channelID := "tts-channel"
@@ -6938,12 +6938,12 @@ func TestReconcileTTSAccessRecoversTrackedGrantAfterAppliedUnconfirmedWriteFailu
 	grants := []*models.TTSRoleGrant{}
 	b.listTTSRoleGrantsFn = func(string) ([]*models.TTSRoleGrant, error) { return grants, nil }
 	hydrationCalls := 0
-	b.getGuildMemberFn = func(guildID, userID string) (*legacyMember, error) {
+	b.getGuildMemberFn = func(guildID, userID string) (*discordMember, error) {
 		hydrationCalls++
 		if hydrationCalls == 1 {
-			return nil, &legacyRESTError{Response: &http.Response{StatusCode: http.StatusNotFound}, Message: &legacyAPIErrorMessage{Code: legacyErrCodeUnknownMember, Message: "Unknown Member"}}
+			return nil, &discordRESTError{Response: &http.Response{StatusCode: http.StatusNotFound}, Message: &discordAPIErrorMessage{Code: discordErrCodeUnknownMember, Message: "Unknown Member"}}
 		}
-		return &legacyMember{GuildID: guildID, User: &legacyUser{ID: userID}, Roles: nil}, nil
+		return &discordMember{GuildID: guildID, User: &discordUser{ID: userID}, Roles: nil}, nil
 	}
 	addCalls := 0
 	b.addMemberRoleFn = func(guildID, userID, roleID string) error {
@@ -6995,7 +6995,7 @@ func TestReconcileTTSAccessRecoversTrackedGrantAfterAppliedUnconfirmedWriteFailu
 func TestReconcileTTSAccessReclaimsIntentOnlyOwnershipWhenRoleIsLaterPresent(t *testing.T) {
 	b := newTestBot()
 	session := newTTSReconcileSession(t, "guild-1", nil,
-		[]*legacyVoiceState{{GuildID: "guild-1", UserID: "listener", ChannelID: "voice-1", Member: &legacyMember{User: &legacyUser{ID: "listener"}}}},
+		[]*discordVoiceState{{GuildID: "guild-1", UserID: "listener", ChannelID: "voice-1", Member: &discordMember{User: &discordUser{ID: "listener"}}}},
 	)
 	bindTestDiscordSession(b, session)
 	channelID := "tts-channel"
@@ -7007,12 +7007,12 @@ func TestReconcileTTSAccessReclaimsIntentOnlyOwnershipWhenRoleIsLaterPresent(t *
 	grants := []*models.TTSRoleGrant{}
 	b.listTTSRoleGrantsFn = func(string) ([]*models.TTSRoleGrant, error) { return grants, nil }
 	hydrationCalls := 0
-	b.getGuildMemberFn = func(guildID, userID string) (*legacyMember, error) {
+	b.getGuildMemberFn = func(guildID, userID string) (*discordMember, error) {
 		hydrationCalls++
 		if hydrationCalls == 1 {
-			return nil, &legacyRESTError{Response: &http.Response{StatusCode: http.StatusNotFound}, Message: &legacyAPIErrorMessage{Code: legacyErrCodeUnknownMember, Message: "Unknown Member"}}
+			return nil, &discordRESTError{Response: &http.Response{StatusCode: http.StatusNotFound}, Message: &discordAPIErrorMessage{Code: discordErrCodeUnknownMember, Message: "Unknown Member"}}
 		}
-		return &legacyMember{GuildID: guildID, User: &legacyUser{ID: userID}, Roles: []string{chatRoleID}}, nil
+		return &discordMember{GuildID: guildID, User: &discordUser{ID: userID}, Roles: []string{chatRoleID}}, nil
 	}
 	addCalls := 0
 	b.addMemberRoleFn = func(guildID, userID, roleID string) error {
@@ -7059,8 +7059,8 @@ func TestReconcileTTSAccessReclaimsIntentOnlyOwnershipWhenRoleIsLaterPresent(t *
 
 func TestReconcileTTSAccessDeletesPersistedPendingGrantWhenUserBecomesIneligible(t *testing.T) {
 	b := newTestBot()
-	listener := &legacyMember{GuildID: "guild-1", User: &legacyUser{ID: "listener"}, Roles: []string{"role-chat"}}
-	session := newTTSReconcileSession(t, "guild-1", []*legacyMember{listener}, nil)
+	listener := &discordMember{GuildID: "guild-1", User: &discordUser{ID: "listener"}, Roles: []string{"role-chat"}}
+	session := newTTSReconcileSession(t, "guild-1", []*discordMember{listener}, nil)
 	bindTestDiscordSession(b, session)
 
 	channelID := "tts-channel"
@@ -7109,11 +7109,11 @@ func TestReconcileTTSAccessDeletesPersistedPendingGrantWhenUserBecomesIneligible
 
 func TestLoadPersistentTTSAccessDataRecoversPersistedPendingGrantOnStartup(t *testing.T) {
 	b := newTestBot()
-	listener := &legacyMember{GuildID: "guild-1", User: &legacyUser{ID: "listener"}, Roles: []string{"role-chat"}}
-	botHolder := &legacyMember{GuildID: "guild-1", User: &legacyUser{ID: "bot-holder", Bot: true}, Roles: []string{"role-bot"}}
+	listener := &discordMember{GuildID: "guild-1", User: &discordUser{ID: "listener"}, Roles: []string{"role-chat"}}
+	botHolder := &discordMember{GuildID: "guild-1", User: &discordUser{ID: "bot-holder", Bot: true}, Roles: []string{"role-bot"}}
 	session := newTTSReconcileSession(t, "guild-1",
-		[]*legacyMember{botHolder, listener},
-		[]*legacyVoiceState{{GuildID: "guild-1", UserID: "bot-holder", ChannelID: "voice-1"}, {GuildID: "guild-1", UserID: "listener", ChannelID: "voice-1"}},
+		[]*discordMember{botHolder, listener},
+		[]*discordVoiceState{{GuildID: "guild-1", UserID: "bot-holder", ChannelID: "voice-1"}, {GuildID: "guild-1", UserID: "listener", ChannelID: "voice-1"}},
 	)
 	bindTestDiscordSession(b, session)
 	channelID := "tts-channel"
@@ -7178,11 +7178,11 @@ func TestLoadPersistentTTSAccessDataRecoversPersistedPendingGrantOnStartup(t *te
 
 func TestLoadPersistentTTSAccessDataDoesNotPromotePersistedUnconfirmedGrantOnStartup(t *testing.T) {
 	b := newTestBot()
-	listener := &legacyMember{GuildID: "guild-1", User: &legacyUser{ID: "listener"}, Roles: []string{"role-chat"}}
-	botHolder := &legacyMember{GuildID: "guild-1", User: &legacyUser{ID: "bot-holder", Bot: true}, Roles: []string{"role-bot"}}
+	listener := &discordMember{GuildID: "guild-1", User: &discordUser{ID: "listener"}, Roles: []string{"role-chat"}}
+	botHolder := &discordMember{GuildID: "guild-1", User: &discordUser{ID: "bot-holder", Bot: true}, Roles: []string{"role-bot"}}
 	session := newTTSReconcileSession(t, "guild-1",
-		[]*legacyMember{botHolder, listener},
-		[]*legacyVoiceState{{GuildID: "guild-1", UserID: "bot-holder", ChannelID: "voice-1"}, {GuildID: "guild-1", UserID: "listener", ChannelID: "voice-1"}},
+		[]*discordMember{botHolder, listener},
+		[]*discordVoiceState{{GuildID: "guild-1", UserID: "bot-holder", ChannelID: "voice-1"}, {GuildID: "guild-1", UserID: "listener", ChannelID: "voice-1"}},
 	)
 	bindTestDiscordSession(b, session)
 	channelID := "tts-channel"
@@ -7241,11 +7241,11 @@ func TestLoadPersistentTTSAccessDataDoesNotPromotePersistedUnconfirmedGrantOnSta
 
 func TestLoadPersistentTTSAccessDataPromotesPersistedAppliedUnconfirmedGrantOnStartup(t *testing.T) {
 	b := newTestBot()
-	listener := &legacyMember{GuildID: "guild-1", User: &legacyUser{ID: "listener"}, Roles: []string{"role-chat"}}
-	botHolder := &legacyMember{GuildID: "guild-1", User: &legacyUser{ID: "bot-holder", Bot: true}, Roles: []string{"role-bot", "role-chat"}}
+	listener := &discordMember{GuildID: "guild-1", User: &discordUser{ID: "listener"}, Roles: []string{"role-chat"}}
+	botHolder := &discordMember{GuildID: "guild-1", User: &discordUser{ID: "bot-holder", Bot: true}, Roles: []string{"role-bot", "role-chat"}}
 	session := newTTSReconcileSession(t, "guild-1",
-		[]*legacyMember{botHolder, listener},
-		[]*legacyVoiceState{{GuildID: "guild-1", UserID: "bot-holder", ChannelID: "voice-1"}, {GuildID: "guild-1", UserID: "listener", ChannelID: "voice-1"}},
+		[]*discordMember{botHolder, listener},
+		[]*discordVoiceState{{GuildID: "guild-1", UserID: "bot-holder", ChannelID: "voice-1"}, {GuildID: "guild-1", UserID: "listener", ChannelID: "voice-1"}},
 	)
 	bindTestDiscordSession(b, session)
 	channelID := "tts-channel"
@@ -7303,11 +7303,11 @@ func TestLoadPersistentTTSAccessDataPromotesPersistedAppliedUnconfirmedGrantOnSt
 
 func TestLoadPersistentTTSAccessDataPromotesPersistedIntentOnlyGrantOnStartup(t *testing.T) {
 	b := newTestBot()
-	listener := &legacyMember{GuildID: "guild-1", User: &legacyUser{ID: "listener"}, Roles: []string{"role-chat"}}
-	botHolder := &legacyMember{GuildID: "guild-1", User: &legacyUser{ID: "bot-holder", Bot: true}, Roles: []string{"role-bot"}}
+	listener := &discordMember{GuildID: "guild-1", User: &discordUser{ID: "listener"}, Roles: []string{"role-chat"}}
+	botHolder := &discordMember{GuildID: "guild-1", User: &discordUser{ID: "bot-holder", Bot: true}, Roles: []string{"role-bot"}}
 	session := newTTSReconcileSession(t, "guild-1",
-		[]*legacyMember{botHolder, listener},
-		[]*legacyVoiceState{{GuildID: "guild-1", UserID: "bot-holder", ChannelID: "voice-1"}, {GuildID: "guild-1", UserID: "listener", ChannelID: "voice-1"}},
+		[]*discordMember{botHolder, listener},
+		[]*discordVoiceState{{GuildID: "guild-1", UserID: "bot-holder", ChannelID: "voice-1"}, {GuildID: "guild-1", UserID: "listener", ChannelID: "voice-1"}},
 	)
 	bindTestDiscordSession(b, session)
 	channelID := "tts-channel"
@@ -7363,13 +7363,13 @@ func TestLoadPersistentTTSAccessDataPromotesPersistedIntentOnlyGrantOnStartup(t 
 
 func TestReconcileTTSAccessDeletesIntentOnlyGrantWithoutRemovingManualRoleWhenUserBecomesIneligible(t *testing.T) {
 	b := newTestBot()
-	listener := &legacyMember{GuildID: "guild-1", User: &legacyUser{ID: "listener"}, Roles: []string{"role-chat"}}
+	listener := &discordMember{GuildID: "guild-1", User: &discordUser{ID: "listener"}, Roles: []string{"role-chat"}}
 	session := newTTSReconcileSession(t, "guild-1",
-		[]*legacyMember{
-			{GuildID: "guild-1", User: &legacyUser{ID: "bot-holder", Bot: true}, Roles: []string{"role-bot"}},
+		[]*discordMember{
+			{GuildID: "guild-1", User: &discordUser{ID: "bot-holder", Bot: true}, Roles: []string{"role-bot"}},
 			listener,
 		},
-		[]*legacyVoiceState{{GuildID: "guild-1", UserID: "bot-holder", ChannelID: "voice-1"}},
+		[]*discordVoiceState{{GuildID: "guild-1", UserID: "bot-holder", ChannelID: "voice-1"}},
 	)
 	bindTestDiscordSession(b, session)
 	channelID := "tts-channel"
@@ -7410,8 +7410,8 @@ func TestReconcileTTSAccessDeletesIntentOnlyGrantWithoutRemovingManualRoleWhenUs
 
 func TestReconcileTTSAccessDeletesRecoveryMarkerWhenConfigIsInactive(t *testing.T) {
 	b := newTestBot()
-	listener := &legacyMember{GuildID: "guild-1", User: &legacyUser{ID: "listener"}, Roles: []string{"role-chat"}}
-	session := newTTSReconcileSession(t, "guild-1", []*legacyMember{listener}, nil)
+	listener := &discordMember{GuildID: "guild-1", User: &discordUser{ID: "listener"}, Roles: []string{"role-chat"}}
+	session := newTTSReconcileSession(t, "guild-1", []*discordMember{listener}, nil)
 	bindTestDiscordSession(b, session)
 	b.getTTSChannelConfigFn = func(guildID string) (*models.TTSChannel, error) {
 		return &models.TTSChannel{GuildID: guildID, Enabled: false}, nil
@@ -7458,8 +7458,8 @@ func TestReconcileTTSAccessDeletesRecoveryMarkerWhenConfigIsInactive(t *testing.
 
 func TestReconcileTTSAccessDeletesReceiptWhenConfigIsInactive(t *testing.T) {
 	b := newTestBot()
-	listener := &legacyMember{GuildID: "guild-1", User: &legacyUser{ID: "listener"}, Roles: []string{"role-chat"}}
-	session := newTTSReconcileSession(t, "guild-1", []*legacyMember{listener}, nil)
+	listener := &discordMember{GuildID: "guild-1", User: &discordUser{ID: "listener"}, Roles: []string{"role-chat"}}
+	session := newTTSReconcileSession(t, "guild-1", []*discordMember{listener}, nil)
 	bindTestDiscordSession(b, session)
 	b.getTTSChannelConfigFn = func(guildID string) (*models.TTSChannel, error) {
 		return &models.TTSChannel{GuildID: guildID, Enabled: false}, nil
@@ -7497,8 +7497,8 @@ func TestReconcileTTSAccessDeletesReceiptWhenConfigIsInactive(t *testing.T) {
 
 func TestReconcileTTSAccessDeletesJournalReceiptWhenConfigIsInactive(t *testing.T) {
 	b := newTestBot()
-	listener := &legacyMember{GuildID: "guild-1", User: &legacyUser{ID: "listener"}, Roles: []string{"role-chat"}}
-	session := newTTSReconcileSession(t, "guild-1", []*legacyMember{listener}, nil)
+	listener := &discordMember{GuildID: "guild-1", User: &discordUser{ID: "listener"}, Roles: []string{"role-chat"}}
+	session := newTTSReconcileSession(t, "guild-1", []*discordMember{listener}, nil)
 	bindTestDiscordSession(b, session)
 	b.getTTSChannelConfigFn = func(guildID string) (*models.TTSChannel, error) {
 		return &models.TTSChannel{GuildID: guildID, Enabled: false}, nil
@@ -7535,8 +7535,8 @@ func TestReconcileTTSAccessDeletesJournalReceiptWhenConfigIsInactive(t *testing.
 
 func TestReconcileTTSAccessDeletesPendingRecoveryMarkerAfterOwnedCleanup(t *testing.T) {
 	b := newTestBot()
-	listener := &legacyMember{GuildID: "guild-1", User: &legacyUser{ID: "listener"}, Roles: []string{"role-chat"}}
-	session := newTTSReconcileSession(t, "guild-1", []*legacyMember{listener}, nil)
+	listener := &discordMember{GuildID: "guild-1", User: &discordUser{ID: "listener"}, Roles: []string{"role-chat"}}
+	session := newTTSReconcileSession(t, "guild-1", []*discordMember{listener}, nil)
 	bindTestDiscordSession(b, session)
 	b.getTTSChannelConfigFn = func(guildID string) (*models.TTSChannel, error) {
 		return &models.TTSChannel{GuildID: guildID, Enabled: false}, nil
@@ -7580,8 +7580,8 @@ func TestReconcileTTSAccessDeletesPendingRecoveryMarkerAfterOwnedCleanup(t *test
 
 func TestReconcileTTSAccessDeletesPendingReceiptAfterOwnedCleanup(t *testing.T) {
 	b := newTestBot()
-	listener := &legacyMember{GuildID: "guild-1", User: &legacyUser{ID: "listener"}, Roles: []string{"role-chat"}}
-	session := newTTSReconcileSession(t, "guild-1", []*legacyMember{listener}, nil)
+	listener := &discordMember{GuildID: "guild-1", User: &discordUser{ID: "listener"}, Roles: []string{"role-chat"}}
+	session := newTTSReconcileSession(t, "guild-1", []*discordMember{listener}, nil)
 	bindTestDiscordSession(b, session)
 	b.getTTSChannelConfigFn = func(guildID string) (*models.TTSChannel, error) {
 		return &models.TTSChannel{GuildID: guildID, Enabled: false}, nil
@@ -7614,8 +7614,8 @@ func TestReconcileTTSAccessDeletesPendingReceiptAfterOwnedCleanup(t *testing.T) 
 
 func TestReconcileTTSAccessDeletesPendingJournalReceiptAfterOwnedCleanup(t *testing.T) {
 	b := newTestBot()
-	listener := &legacyMember{GuildID: "guild-1", User: &legacyUser{ID: "listener"}, Roles: []string{"role-chat"}}
-	session := newTTSReconcileSession(t, "guild-1", []*legacyMember{listener}, nil)
+	listener := &discordMember{GuildID: "guild-1", User: &discordUser{ID: "listener"}, Roles: []string{"role-chat"}}
+	session := newTTSReconcileSession(t, "guild-1", []*discordMember{listener}, nil)
 	bindTestDiscordSession(b, session)
 	b.getTTSChannelConfigFn = func(guildID string) (*models.TTSChannel, error) {
 		return &models.TTSChannel{GuildID: guildID, Enabled: false}, nil
@@ -7653,11 +7653,11 @@ func TestReconcileTTSAccessDeletesPendingJournalReceiptAfterOwnedCleanup(t *test
 
 func TestReconcileTTSAccessRetriesPersistedUnconfirmedGrantWhenRoleMissing(t *testing.T) {
 	b := newTestBot()
-	listener := &legacyMember{GuildID: "guild-1", User: &legacyUser{ID: "listener"}, Roles: nil}
-	botHolder := &legacyMember{GuildID: "guild-1", User: &legacyUser{ID: "bot-holder"}, Roles: []string{"role-bot", "role-chat"}}
+	listener := &discordMember{GuildID: "guild-1", User: &discordUser{ID: "listener"}, Roles: nil}
+	botHolder := &discordMember{GuildID: "guild-1", User: &discordUser{ID: "bot-holder"}, Roles: []string{"role-bot", "role-chat"}}
 	session := newTTSReconcileSession(t, "guild-1",
-		[]*legacyMember{botHolder, listener},
-		[]*legacyVoiceState{{GuildID: "guild-1", UserID: "bot-holder", ChannelID: "voice-1"}, {GuildID: "guild-1", UserID: "listener", ChannelID: "voice-1"}},
+		[]*discordMember{botHolder, listener},
+		[]*discordVoiceState{{GuildID: "guild-1", UserID: "bot-holder", ChannelID: "voice-1"}, {GuildID: "guild-1", UserID: "listener", ChannelID: "voice-1"}},
 	)
 	bindTestDiscordSession(b, session)
 
@@ -7702,11 +7702,11 @@ func TestReconcileTTSAccessRetriesPersistedUnconfirmedGrantWhenRoleMissing(t *te
 
 func TestReconcileTTSAccessRetriesPersistedIntentOnlyGrantWhenRoleMissing(t *testing.T) {
 	b := newTestBot()
-	listener := &legacyMember{GuildID: "guild-1", User: &legacyUser{ID: "listener"}, Roles: nil}
-	botHolder := &legacyMember{GuildID: "guild-1", User: &legacyUser{ID: "bot-holder"}, Roles: []string{"role-bot", "role-chat"}}
+	listener := &discordMember{GuildID: "guild-1", User: &discordUser{ID: "listener"}, Roles: nil}
+	botHolder := &discordMember{GuildID: "guild-1", User: &discordUser{ID: "bot-holder"}, Roles: []string{"role-bot", "role-chat"}}
 	session := newTTSReconcileSession(t, "guild-1",
-		[]*legacyMember{botHolder, listener},
-		[]*legacyVoiceState{{GuildID: "guild-1", UserID: "bot-holder", ChannelID: "voice-1"}, {GuildID: "guild-1", UserID: "listener", ChannelID: "voice-1"}},
+		[]*discordMember{botHolder, listener},
+		[]*discordVoiceState{{GuildID: "guild-1", UserID: "bot-holder", ChannelID: "voice-1"}, {GuildID: "guild-1", UserID: "listener", ChannelID: "voice-1"}},
 	)
 	bindTestDiscordSession(b, session)
 
@@ -7755,11 +7755,11 @@ func TestReconcileTTSAccessPromotesAppliedUnconfirmedGrantToTrackedWhenRoleIsCon
 	externalBotUserID := "external-bot"
 	channelID := "tts-channel"
 	session := newTTSReconcileSession(t, "guild-1",
-		[]*legacyMember{
-			{GuildID: "guild-1", User: &legacyUser{ID: externalBotUserID, Bot: true}, Roles: []string{"role-bot"}},
-			{GuildID: "guild-1", User: &legacyUser{ID: "listener"}, Roles: []string{chatRoleID}},
+		[]*discordMember{
+			{GuildID: "guild-1", User: &discordUser{ID: externalBotUserID, Bot: true}, Roles: []string{"role-bot"}},
+			{GuildID: "guild-1", User: &discordUser{ID: "listener"}, Roles: []string{chatRoleID}},
 		},
-		[]*legacyVoiceState{
+		[]*discordVoiceState{
 			{GuildID: "guild-1", UserID: externalBotUserID, ChannelID: "voice-1"},
 			{GuildID: "guild-1", UserID: "listener", ChannelID: "voice-1"},
 		},
@@ -7825,7 +7825,7 @@ func TestReconcileTTSAccessPromotesAppliedUnconfirmedGrantToTrackedWhenRoleIsCon
 	if err != nil {
 		t.Fatalf("failed to load guild state for applied-unconfirmed cleanup test: %v", err)
 	}
-	guild.VoiceStates = []*legacyVoiceState{{GuildID: "guild-1", UserID: externalBotUserID, ChannelID: "voice-1"}}
+	guild.VoiceStates = []*discordVoiceState{{GuildID: "guild-1", UserID: externalBotUserID, ChannelID: "voice-1"}}
 	phase = 2
 
 	if err := b.reconcileGuildTTSAccess("guild-1"); err != nil {
@@ -7849,11 +7849,11 @@ func TestReconcileTTSAccessPromotesIntentOnlyGrantToTrackedWhenRoleIsConfirmedAn
 	externalBotUserID := "external-bot"
 	channelID := "tts-channel"
 	state := newLiveTTSAccessState(t, "guild-1", externalBotUserID, chatRoleID,
-		[]*legacyMember{
-			{GuildID: "guild-1", User: &legacyUser{ID: externalBotUserID, Bot: true}, Roles: []string{"role-bot", chatRoleID}},
-			{GuildID: "guild-1", User: &legacyUser{ID: "listener"}, Roles: []string{chatRoleID}},
+		[]*discordMember{
+			{GuildID: "guild-1", User: &discordUser{ID: externalBotUserID, Bot: true}, Roles: []string{"role-bot", chatRoleID}},
+			{GuildID: "guild-1", User: &discordUser{ID: "listener"}, Roles: []string{chatRoleID}},
 		},
-		[]*legacyVoiceState{
+		[]*discordVoiceState{
 			{GuildID: "guild-1", UserID: externalBotUserID, ChannelID: "voice-1"},
 			{GuildID: "guild-1", UserID: "listener", ChannelID: "voice-1"},
 		},
@@ -7877,7 +7877,7 @@ func TestReconcileTTSAccessPromotesIntentOnlyGrantToTrackedWhenRoleIsConfirmedAn
 		t.Fatalf("expected intent-only grant to promote to tracked, got %+v", grant)
 	}
 
-	state.setVoiceStates(t, &legacyVoiceState{GuildID: "guild-1", UserID: externalBotUserID, ChannelID: "voice-1"})
+	state.setVoiceStates(t, &discordVoiceState{GuildID: "guild-1", UserID: externalBotUserID, ChannelID: "voice-1"})
 	if err := b.reconcileGuildTTSAccess("guild-1"); err != nil {
 		t.Fatalf("reconcileGuildTTSAccess returned error during reclaimed intent-only cleanup: %v", err)
 	}
@@ -7896,7 +7896,7 @@ func TestReconcileTTSAccessPromotesIntentOnlyGrantToTrackedWhenRoleIsConfirmedAn
 func TestReconcileTTSAccessHydratesSparseVoiceOccupantsViaGuildMemberFallback(t *testing.T) {
 	b := newTestBot()
 	session := newTTSReconcileSession(t, "guild-1", nil,
-		[]*legacyVoiceState{
+		[]*discordVoiceState{
 			{GuildID: "guild-1", UserID: "bot-holder", ChannelID: "voice-1"},
 			{GuildID: "guild-1", UserID: "listener", ChannelID: "voice-1"},
 		},
@@ -7904,16 +7904,16 @@ func TestReconcileTTSAccessHydratesSparseVoiceOccupantsViaGuildMemberFallback(t 
 	bindTestDiscordSession(b, session)
 
 	fetchedMembers := make(map[string]int)
-	b.getGuildMemberFn = func(guildID, userID string) (*legacyMember, error) {
+	b.getGuildMemberFn = func(guildID, userID string) (*discordMember, error) {
 		if guildID != "guild-1" {
 			t.Fatalf("unexpected REST member lookup guild: %s", guildID)
 		}
 		fetchedMembers[userID]++
 		switch userID {
 		case "bot-holder":
-			return &legacyMember{GuildID: guildID, User: &legacyUser{ID: userID, Bot: true}, Roles: []string{"role-bot"}}, nil
+			return &discordMember{GuildID: guildID, User: &discordUser{ID: userID, Bot: true}, Roles: []string{"role-bot"}}, nil
 		case "listener":
-			return &legacyMember{GuildID: guildID, User: &legacyUser{ID: userID}, Roles: nil}, nil
+			return &discordMember{GuildID: guildID, User: &discordUser{ID: userID}, Roles: nil}, nil
 		default:
 			t.Fatalf("unexpected REST member lookup user: %s", userID)
 			return nil, nil
@@ -7967,11 +7967,11 @@ func TestReconcileTTSAccessHydratesSparseVoiceOccupantsViaGuildMemberFallback(t 
 func TestReconcileTTSAccessGrantsCachedZeroRoleListenerWithoutRESTFallback(t *testing.T) {
 	b := newTestBot()
 	session := newTTSReconcileSession(t, "guild-1",
-		[]*legacyMember{
-			{GuildID: "guild-1", User: &legacyUser{ID: "bot-holder", Bot: true}, Roles: []string{"role-bot"}},
-			{GuildID: "guild-1", User: &legacyUser{ID: "listener"}, Roles: nil},
+		[]*discordMember{
+			{GuildID: "guild-1", User: &discordUser{ID: "bot-holder", Bot: true}, Roles: []string{"role-bot"}},
+			{GuildID: "guild-1", User: &discordUser{ID: "listener"}, Roles: nil},
 		},
-		[]*legacyVoiceState{
+		[]*discordVoiceState{
 			{GuildID: "guild-1", UserID: "bot-holder", ChannelID: "voice-1"},
 			{GuildID: "guild-1", UserID: "listener", ChannelID: "voice-1"},
 		},
@@ -7979,16 +7979,16 @@ func TestReconcileTTSAccessGrantsCachedZeroRoleListenerWithoutRESTFallback(t *te
 	bindTestDiscordSession(b, session)
 
 	fetchedMembers := make(map[string]int)
-	b.getGuildMemberFn = func(guildID, userID string) (*legacyMember, error) {
+	b.getGuildMemberFn = func(guildID, userID string) (*discordMember, error) {
 		if guildID != "guild-1" {
 			t.Fatalf("unexpected REST member lookup guild: %s", guildID)
 		}
 		fetchedMembers[userID]++
 		switch userID {
 		case "bot-holder":
-			return &legacyMember{GuildID: guildID, User: &legacyUser{ID: userID}, Roles: []string{"role-bot"}}, nil
+			return &discordMember{GuildID: guildID, User: &discordUser{ID: userID}, Roles: []string{"role-bot"}}, nil
 		case "listener":
-			return &legacyMember{GuildID: guildID, User: &legacyUser{ID: userID}, Roles: nil}, nil
+			return &discordMember{GuildID: guildID, User: &discordUser{ID: userID}, Roles: nil}, nil
 		default:
 			t.Fatalf("unexpected REST member lookup user: %s", userID)
 			return nil, nil
@@ -8042,11 +8042,11 @@ func TestReconcileTTSAccessGrantsCachedZeroRoleListenerWithoutRESTFallback(t *te
 func TestReconcileTTSAccessDoesNotRemoveTrackedGrantsWhenMemberResolutionIsIncomplete(t *testing.T) {
 	b := newTestBot()
 	session := newTTSReconcileSession(t, "guild-1", nil,
-		[]*legacyVoiceState{{GuildID: "guild-1", UserID: "tracked-user", ChannelID: "voice-1"}},
+		[]*discordVoiceState{{GuildID: "guild-1", UserID: "tracked-user", ChannelID: "voice-1"}},
 	)
 	bindTestDiscordSession(b, session)
 	restCalls := 0
-	b.getGuildMemberFn = func(guildID, userID string) (*legacyMember, error) {
+	b.getGuildMemberFn = func(guildID, userID string) (*discordMember, error) {
 		restCalls++
 		if guildID != "guild-1" || userID != "tracked-user" {
 			t.Fatalf("unexpected incomplete-resolution REST lookup: %s/%s", guildID, userID)
@@ -8115,12 +8115,12 @@ func TestReconcileTTSAccessGrantsRolelessBotChannelMemberWhenCachedMemberIsAutho
 	}
 
 	ttsState := newLiveTTSAccessState(t, "guild-1", externalBotUserID, chatRoleID,
-		[]*legacyMember{
-			{User: &legacyUser{ID: externalBotUserID, Bot: true}, Roles: []string{"role-bot"}},
-			{User: &legacyUser{ID: "roleless-listener"}, Roles: nil},
-			{User: &legacyUser{ID: "stale-user"}, Roles: []string{chatRoleID}},
+		[]*discordMember{
+			{User: &discordUser{ID: externalBotUserID, Bot: true}, Roles: []string{"role-bot"}},
+			{User: &discordUser{ID: "roleless-listener"}, Roles: nil},
+			{User: &discordUser{ID: "stale-user"}, Roles: []string{chatRoleID}},
 		},
-		[]*legacyVoiceState{
+		[]*discordVoiceState{
 			{GuildID: "guild-1", UserID: externalBotUserID, ChannelID: "voice-1"},
 			{GuildID: "guild-1", UserID: "roleless-listener", ChannelID: "voice-1"},
 		},
@@ -8140,23 +8140,23 @@ func TestReconcileTTSAccessGrantsRolelessBotChannelMemberWhenCachedMemberIsAutho
 func TestReconcileTTSAccessGrantsSparseRolelessVoiceStateMemberDuringReconcileWithoutClaimingOwnership(t *testing.T) {
 	b := newTestBot()
 	session := newTTSReconcileSession(t, "guild-1", nil,
-		[]*legacyVoiceState{{
+		[]*discordVoiceState{{
 			GuildID:   "guild-1",
 			UserID:    "tracked-user",
 			ChannelID: "voice-1",
-			Member:    &legacyMember{User: &legacyUser{ID: "tracked-user"}},
+			Member:    &discordMember{User: &discordUser{ID: "tracked-user"}},
 		}},
 	)
 	bindTestDiscordSession(b, session)
 	restCalls := 0
-	b.getGuildMemberFn = func(guildID, userID string) (*legacyMember, error) {
+	b.getGuildMemberFn = func(guildID, userID string) (*discordMember, error) {
 		restCalls++
 		if guildID != "guild-1" || userID != "tracked-user" {
 			t.Fatalf("unexpected sparse-member REST lookup: %s/%s", guildID, userID)
 		}
-		return nil, &legacyRESTError{
+		return nil, &discordRESTError{
 			Response: &http.Response{StatusCode: http.StatusNotFound},
-			Message:  &legacyAPIErrorMessage{Code: legacyErrCodeUnknownMember, Message: "Unknown Member"},
+			Message:  &discordAPIErrorMessage{Code: discordErrCodeUnknownMember, Message: "Unknown Member"},
 		}
 	}
 
@@ -8215,18 +8215,18 @@ func TestReconcileTTSAccessGrantsSparseRolelessVoiceStateMemberDuringReconcileWi
 func TestReconcileTTSAccessGrantsSparseRolelessVoiceStateMemberWhenHydrationReturnsRetryableError(t *testing.T) {
 	b := newTestBot()
 	session := newTTSReconcileSession(t, "guild-1", nil,
-		[]*legacyVoiceState{{
+		[]*discordVoiceState{{
 			GuildID:   "guild-1",
 			UserID:    "tracked-user",
 			ChannelID: "voice-1",
-			Member:    &legacyMember{User: &legacyUser{ID: "tracked-user"}},
+			Member:    &discordMember{User: &discordUser{ID: "tracked-user"}},
 		}},
 	)
 	bindTestDiscordSession(b, session)
-	b.getGuildMemberFn = func(guildID, userID string) (*legacyMember, error) {
-		return nil, &legacyRESTError{
+	b.getGuildMemberFn = func(guildID, userID string) (*discordMember, error) {
+		return nil, &discordRESTError{
 			Response: &http.Response{StatusCode: http.StatusInternalServerError},
-			Message:  &legacyAPIErrorMessage{Code: 0, Message: "server error"},
+			Message:  &discordAPIErrorMessage{Code: 0, Message: "server error"},
 		}
 	}
 
@@ -8267,19 +8267,19 @@ func TestReconcileTTSAccessGrantsSparseRolelessVoiceStateMemberWhenHydrationRetu
 func TestReconcileTTSAccessHydratesSparseRolelessVoiceStateMemberDuringReconcile(t *testing.T) {
 	b := newTestBot()
 	session := newTTSReconcileSession(t, "guild-1", nil,
-		[]*legacyVoiceState{
+		[]*discordVoiceState{
 			{GuildID: "guild-1", UserID: "role-bot", ChannelID: "voice-1"},
-			{GuildID: "guild-1", UserID: "tracked-user", ChannelID: "voice-1", Member: &legacyMember{User: &legacyUser{ID: "tracked-user"}}},
+			{GuildID: "guild-1", UserID: "tracked-user", ChannelID: "voice-1", Member: &discordMember{User: &discordUser{ID: "tracked-user"}}},
 		},
 	)
 	bindTestDiscordSession(b, session)
 	restCalls := 0
-	b.getGuildMemberFn = func(guildID, userID string) (*legacyMember, error) {
+	b.getGuildMemberFn = func(guildID, userID string) (*discordMember, error) {
 		restCalls++
 		if guildID != "guild-1" || userID != "tracked-user" {
 			t.Fatalf("unexpected sparse-member hydration lookup: %s/%s", guildID, userID)
 		}
-		return &legacyMember{GuildID: guildID, User: &legacyUser{ID: userID}, Roles: nil}, nil
+		return &discordMember{GuildID: guildID, User: &discordUser{ID: userID}, Roles: nil}, nil
 	}
 
 	channelID := "tts-channel"
@@ -8337,14 +8337,14 @@ func TestReconcileTTSAccessKeepsTrackedGrantForSparseRolelessOffChannelMemberDef
 	chatRoleID := "role-chat"
 	channelID := "tts-channel"
 	session := newTTSReconcileSession(t, "guild-1", nil,
-		[]*legacyVoiceState{
+		[]*discordVoiceState{
 			{GuildID: "guild-1", UserID: externalBotUserID, ChannelID: "voice-1"},
-			{GuildID: "guild-1", UserID: "tracked-user", ChannelID: "voice-2", Member: &legacyMember{User: &legacyUser{ID: "tracked-user"}}},
+			{GuildID: "guild-1", UserID: "tracked-user", ChannelID: "voice-2", Member: &discordMember{User: &discordUser{ID: "tracked-user"}}},
 		},
 	)
 	bindTestDiscordSession(b, session)
 	restCalls := 0
-	b.getGuildMemberFn = func(guildID, userID string) (*legacyMember, error) {
+	b.getGuildMemberFn = func(guildID, userID string) (*discordMember, error) {
 		restCalls++
 		t.Fatalf("sparse off-channel roleless member should not trigger REST fallback: %s/%s", guildID, userID)
 		return nil, nil
@@ -8404,22 +8404,22 @@ func TestOnVoiceStateUpdateHydratesSparseRolelessJoinForImmediateGrant(t *testin
 	}
 
 	state := newLiveTTSAccessState(t, "guild-1", externalBotUserID, chatRoleID,
-		[]*legacyMember{{GuildID: "guild-1", User: &legacyUser{ID: externalBotUserID, Bot: true}, Roles: []string{"role-bot"}}},
-		[]*legacyVoiceState{
+		[]*discordMember{{GuildID: "guild-1", User: &discordUser{ID: externalBotUserID, Bot: true}, Roles: []string{"role-bot"}}},
+		[]*discordVoiceState{
 			{GuildID: "guild-1", UserID: externalBotUserID, ChannelID: "voice-1"},
-			{GuildID: "guild-1", UserID: "roleless-listener", ChannelID: "voice-1", Member: &legacyMember{User: &legacyUser{ID: "roleless-listener"}}},
+			{GuildID: "guild-1", UserID: "roleless-listener", ChannelID: "voice-1", Member: &discordMember{User: &discordUser{ID: "roleless-listener"}}},
 		},
 		nil,
 	)
 	bindTestDiscordSession(b, state.session)
 	state.bind(t, b)
 	hydrationCalls := 0
-	b.getGuildMemberFn = func(guildID, userID string) (*legacyMember, error) {
+	b.getGuildMemberFn = func(guildID, userID string) (*discordMember, error) {
 		hydrationCalls++
 		if guildID != "guild-1" || userID != "roleless-listener" {
 			t.Fatalf("unexpected live hydration lookup: %s/%s", guildID, userID)
 		}
-		return &legacyMember{GuildID: guildID, User: &legacyUser{ID: userID}, Roles: nil}, nil
+		return &discordMember{GuildID: guildID, User: &discordUser{ID: userID}, Roles: nil}, nil
 	}
 	b.scheduleGuildTTSAccessReconcileFn = func(guildID string) {
 		if err := b.reconcileGuildTTSAccess(guildID); err != nil {
@@ -8427,9 +8427,9 @@ func TestOnVoiceStateUpdateHydratesSparseRolelessJoinForImmediateGrant(t *testin
 		}
 	}
 
-	b.onVoiceStateUpdate(nil, &legacyVoiceStateUpdate{
-		VoiceState:   &legacyVoiceState{GuildID: "guild-1", UserID: "roleless-listener", ChannelID: "voice-1", Member: &legacyMember{User: &legacyUser{ID: "roleless-listener"}}},
-		BeforeUpdate: &legacyVoiceState{GuildID: "guild-1", UserID: "roleless-listener", ChannelID: ""},
+	b.onVoiceStateUpdate(&discordVoiceStateUpdate{
+		VoiceState:   &discordVoiceState{GuildID: "guild-1", UserID: "roleless-listener", ChannelID: "voice-1", Member: &discordMember{User: &discordUser{ID: "roleless-listener"}}},
+		BeforeUpdate: &discordVoiceState{GuildID: "guild-1", UserID: "roleless-listener", ChannelID: ""},
 	})
 
 	if hydrationCalls != 2 {
@@ -8452,22 +8452,22 @@ func TestOnVoiceStateUpdateHydratesSparseManualGrantWithoutClaimingOwnership(t *
 	}
 
 	state := newLiveTTSAccessState(t, "guild-1", externalBotUserID, chatRoleID,
-		[]*legacyMember{{GuildID: "guild-1", User: &legacyUser{ID: externalBotUserID, Bot: true}, Roles: []string{"role-bot"}}},
-		[]*legacyVoiceState{
+		[]*discordMember{{GuildID: "guild-1", User: &discordUser{ID: externalBotUserID, Bot: true}, Roles: []string{"role-bot"}}},
+		[]*discordVoiceState{
 			{GuildID: "guild-1", UserID: externalBotUserID, ChannelID: "voice-1"},
-			{GuildID: "guild-1", UserID: "manual-holder", ChannelID: "voice-1", Member: &legacyMember{User: &legacyUser{ID: "manual-holder"}}},
+			{GuildID: "guild-1", UserID: "manual-holder", ChannelID: "voice-1", Member: &discordMember{User: &discordUser{ID: "manual-holder"}}},
 		},
 		nil,
 	)
 	bindTestDiscordSession(b, state.session)
 	state.bind(t, b)
 	hydrationCalls := 0
-	b.getGuildMemberFn = func(guildID, userID string) (*legacyMember, error) {
+	b.getGuildMemberFn = func(guildID, userID string) (*discordMember, error) {
 		hydrationCalls++
 		if guildID != "guild-1" || userID != "manual-holder" {
 			t.Fatalf("unexpected manual-holder live hydration lookup: %s/%s", guildID, userID)
 		}
-		return &legacyMember{GuildID: guildID, User: &legacyUser{ID: userID}, Roles: []string{chatRoleID}}, nil
+		return &discordMember{GuildID: guildID, User: &discordUser{ID: userID}, Roles: []string{chatRoleID}}, nil
 	}
 	addCalls := 0
 	b.addMemberRoleFn = func(guildID, userID, roleID string) error {
@@ -8480,9 +8480,9 @@ func TestOnVoiceStateUpdateHydratesSparseManualGrantWithoutClaimingOwnership(t *
 		}
 	}
 
-	b.onVoiceStateUpdate(nil, &legacyVoiceStateUpdate{
-		VoiceState:   &legacyVoiceState{GuildID: "guild-1", UserID: "manual-holder", ChannelID: "voice-1", Member: &legacyMember{User: &legacyUser{ID: "manual-holder"}}},
-		BeforeUpdate: &legacyVoiceState{GuildID: "guild-1", UserID: "manual-holder", ChannelID: ""},
+	b.onVoiceStateUpdate(&discordVoiceStateUpdate{
+		VoiceState:   &discordVoiceState{GuildID: "guild-1", UserID: "manual-holder", ChannelID: "voice-1", Member: &discordMember{User: &discordUser{ID: "manual-holder"}}},
+		BeforeUpdate: &discordVoiceState{GuildID: "guild-1", UserID: "manual-holder", ChannelID: ""},
 	})
 
 	if hydrationCalls != 1 {
@@ -8508,25 +8508,25 @@ func TestOnVoiceStateUpdateGrantsSparseRolelessJoinDespiteUnknownMemberAndRetrie
 	}
 
 	state := newLiveTTSAccessState(t, "guild-1", externalBotUserID, chatRoleID,
-		[]*legacyMember{{GuildID: "guild-1", User: &legacyUser{ID: externalBotUserID, Bot: true}, Roles: []string{"role-bot"}}},
-		[]*legacyVoiceState{
+		[]*discordMember{{GuildID: "guild-1", User: &discordUser{ID: externalBotUserID, Bot: true}, Roles: []string{"role-bot"}}},
+		[]*discordVoiceState{
 			{GuildID: "guild-1", UserID: externalBotUserID, ChannelID: "voice-1"},
-			{GuildID: "guild-1", UserID: "roleless-listener", ChannelID: "voice-1", Member: &legacyMember{User: &legacyUser{ID: "roleless-listener"}}},
+			{GuildID: "guild-1", UserID: "roleless-listener", ChannelID: "voice-1", Member: &discordMember{User: &discordUser{ID: "roleless-listener"}}},
 		},
 		nil,
 	)
 	bindTestDiscordSession(b, state.session)
 	state.bind(t, b)
 	hydrationCalls := 0
-	b.getGuildMemberFn = func(guildID, userID string) (*legacyMember, error) {
+	b.getGuildMemberFn = func(guildID, userID string) (*discordMember, error) {
 		hydrationCalls++
 		if guildID != "guild-1" || userID != "roleless-listener" {
 			t.Fatalf("unexpected live hydration lookup: %s/%s", guildID, userID)
 		}
 		if hydrationCalls < 3 {
-			return nil, &legacyRESTError{Response: &http.Response{StatusCode: http.StatusNotFound}, Message: &legacyAPIErrorMessage{Code: legacyErrCodeUnknownMember, Message: "Unknown Member"}}
+			return nil, &discordRESTError{Response: &http.Response{StatusCode: http.StatusNotFound}, Message: &discordAPIErrorMessage{Code: discordErrCodeUnknownMember, Message: "Unknown Member"}}
 		}
-		return &legacyMember{GuildID: guildID, User: &legacyUser{ID: userID}, Roles: []string{chatRoleID}}, nil
+		return &discordMember{GuildID: guildID, User: &discordUser{ID: userID}, Roles: []string{chatRoleID}}, nil
 	}
 	b.addMemberRoleFn = func(guildID, userID, roleID string) error {
 		if guildID != "guild-1" || userID != "roleless-listener" || roleID != chatRoleID {
@@ -8548,9 +8548,9 @@ func TestOnVoiceStateUpdateGrantsSparseRolelessJoinDespiteUnknownMemberAndRetrie
 		}
 	}
 
-	b.onVoiceStateUpdate(nil, &legacyVoiceStateUpdate{
-		VoiceState:   &legacyVoiceState{GuildID: "guild-1", UserID: "roleless-listener", ChannelID: "voice-1", Member: &legacyMember{User: &legacyUser{ID: "roleless-listener"}}},
-		BeforeUpdate: &legacyVoiceState{GuildID: "guild-1", UserID: "roleless-listener", ChannelID: ""},
+	b.onVoiceStateUpdate(&discordVoiceStateUpdate{
+		VoiceState:   &discordVoiceState{GuildID: "guild-1", UserID: "roleless-listener", ChannelID: "voice-1", Member: &discordMember{User: &discordUser{ID: "roleless-listener"}}},
+		BeforeUpdate: &discordVoiceState{GuildID: "guild-1", UserID: "roleless-listener", ChannelID: ""},
 	})
 
 	if hydrationCalls != 3 {
@@ -8566,7 +8566,7 @@ func TestOnVoiceStateUpdateGrantsSparseRolelessJoinDespiteUnknownMemberAndRetrie
 	if err != nil {
 		t.Fatalf("failed to load guild state for cleanup verification: %v", err)
 	}
-	guild.VoiceStates = []*legacyVoiceState{{GuildID: "guild-1", UserID: externalBotUserID, ChannelID: "voice-1"}}
+	guild.VoiceStates = []*discordVoiceState{{GuildID: "guild-1", UserID: externalBotUserID, ChannelID: "voice-1"}}
 	if err := b.reconcileGuildTTSAccess("guild-1"); err != nil {
 		t.Fatalf("post-resolution cleanup reconcile returned error: %v", err)
 	}
@@ -8584,12 +8584,12 @@ func TestOnVoiceStateUpdateHydratesSparseJoinWhileLiveReconcileIsInFlight(t *tes
 	}
 
 	hydrationCalls := 0
-	b.getGuildMemberFn = func(guildID, userID string) (*legacyMember, error) {
+	b.getGuildMemberFn = func(guildID, userID string) (*discordMember, error) {
 		hydrationCalls++
 		if guildID != "guild-1" || userID != "roleless-listener" {
 			t.Fatalf("unexpected in-flight hydration lookup: %s/%s", guildID, userID)
 		}
-		return &legacyMember{GuildID: guildID, User: &legacyUser{ID: userID}, Roles: nil}, nil
+		return &discordMember{GuildID: guildID, User: &discordUser{ID: userID}, Roles: nil}, nil
 	}
 	scheduleCalls := 0
 	b.scheduleGuildTTSAccessReconcileFn = func(guildID string) {
@@ -8599,9 +8599,9 @@ func TestOnVoiceStateUpdateHydratesSparseJoinWhileLiveReconcileIsInFlight(t *tes
 		}
 	}
 
-	b.onVoiceStateUpdate(nil, &legacyVoiceStateUpdate{
-		VoiceState:   &legacyVoiceState{GuildID: "guild-1", UserID: "roleless-listener", ChannelID: "voice-1", Member: &legacyMember{User: &legacyUser{ID: "roleless-listener"}}},
-		BeforeUpdate: &legacyVoiceState{GuildID: "guild-1", UserID: "roleless-listener", ChannelID: ""},
+	b.onVoiceStateUpdate(&discordVoiceStateUpdate{
+		VoiceState:   &discordVoiceState{GuildID: "guild-1", UserID: "roleless-listener", ChannelID: "voice-1", Member: &discordMember{User: &discordUser{ID: "roleless-listener"}}},
+		BeforeUpdate: &discordVoiceState{GuildID: "guild-1", UserID: "roleless-listener", ChannelID: ""},
 	})
 
 	if hydrationCalls != 1 {
@@ -8625,12 +8625,12 @@ func TestOnVoiceStateUpdateHydratesSparseJoinWhileStartupSafeReconcileIsInFlight
 	}
 
 	hydrationCalls := 0
-	b.getGuildMemberFn = func(guildID, userID string) (*legacyMember, error) {
+	b.getGuildMemberFn = func(guildID, userID string) (*discordMember, error) {
 		hydrationCalls++
 		if guildID != "guild-1" || userID != "roleless-listener" {
 			t.Fatalf("unexpected startup-safe in-flight hydration lookup: %s/%s", guildID, userID)
 		}
-		return &legacyMember{GuildID: guildID, User: &legacyUser{ID: userID}, Roles: nil}, nil
+		return &discordMember{GuildID: guildID, User: &discordUser{ID: userID}, Roles: nil}, nil
 	}
 	scheduleCalls := 0
 	b.scheduleGuildTTSAccessReconcileFn = func(guildID string) {
@@ -8640,9 +8640,9 @@ func TestOnVoiceStateUpdateHydratesSparseJoinWhileStartupSafeReconcileIsInFlight
 		}
 	}
 
-	b.onVoiceStateUpdate(nil, &legacyVoiceStateUpdate{
-		VoiceState:   &legacyVoiceState{GuildID: "guild-1", UserID: "roleless-listener", ChannelID: "voice-1", Member: &legacyMember{User: &legacyUser{ID: "roleless-listener"}}},
-		BeforeUpdate: &legacyVoiceState{GuildID: "guild-1", UserID: "roleless-listener", ChannelID: ""},
+	b.onVoiceStateUpdate(&discordVoiceStateUpdate{
+		VoiceState:   &discordVoiceState{GuildID: "guild-1", UserID: "roleless-listener", ChannelID: "voice-1", Member: &discordMember{User: &discordUser{ID: "roleless-listener"}}},
+		BeforeUpdate: &discordVoiceState{GuildID: "guild-1", UserID: "roleless-listener", ChannelID: ""},
 	})
 
 	if hydrationCalls != 1 {
@@ -8787,9 +8787,9 @@ func TestOnVoiceStateUpdateSkipsHydrationWhileTrackedGrantCleanupReconcileIsInFl
 	}
 
 	hydrationCalls := 0
-	b.getGuildMemberFn = func(guildID, userID string) (*legacyMember, error) {
+	b.getGuildMemberFn = func(guildID, userID string) (*discordMember, error) {
 		hydrationCalls++
-		return &legacyMember{GuildID: guildID, User: &legacyUser{ID: userID}}, nil
+		return &discordMember{GuildID: guildID, User: &discordUser{ID: userID}}, nil
 	}
 	scheduleCalls := 0
 	b.scheduleGuildTTSAccessReconcileFn = func(guildID string) {
@@ -8799,9 +8799,9 @@ func TestOnVoiceStateUpdateSkipsHydrationWhileTrackedGrantCleanupReconcileIsInFl
 		}
 	}
 
-	b.onVoiceStateUpdate(nil, &legacyVoiceStateUpdate{
-		VoiceState:   &legacyVoiceState{GuildID: "guild-1", UserID: "roleless-listener", ChannelID: "voice-1", Member: &legacyMember{User: &legacyUser{ID: "roleless-listener"}}},
-		BeforeUpdate: &legacyVoiceState{GuildID: "guild-1", UserID: "roleless-listener", ChannelID: ""},
+	b.onVoiceStateUpdate(&discordVoiceStateUpdate{
+		VoiceState:   &discordVoiceState{GuildID: "guild-1", UserID: "roleless-listener", ChannelID: "voice-1", Member: &discordMember{User: &discordUser{ID: "roleless-listener"}}},
+		BeforeUpdate: &discordVoiceState{GuildID: "guild-1", UserID: "roleless-listener", ChannelID: ""},
 	})
 
 	if hydrationCalls != 0 {
@@ -8828,25 +8828,25 @@ func TestOnVoiceStateUpdateHydratesSparseCachedManualGrantHolderBeforeReconcile(
 	}
 
 	state := newLiveTTSAccessState(t, "guild-1", externalBotUserID, chatRoleID,
-		[]*legacyMember{
-			{GuildID: "guild-1", User: &legacyUser{ID: externalBotUserID, Bot: true}, Roles: []string{"role-bot"}},
-			{GuildID: "guild-1", User: &legacyUser{ID: "manual-holder"}, Roles: nil},
+		[]*discordMember{
+			{GuildID: "guild-1", User: &discordUser{ID: externalBotUserID, Bot: true}, Roles: []string{"role-bot"}},
+			{GuildID: "guild-1", User: &discordUser{ID: "manual-holder"}, Roles: nil},
 		},
-		[]*legacyVoiceState{
+		[]*discordVoiceState{
 			{GuildID: "guild-1", UserID: externalBotUserID, ChannelID: "voice-1"},
-			{GuildID: "guild-1", UserID: "manual-holder", ChannelID: "voice-1", Member: &legacyMember{User: &legacyUser{ID: "manual-holder"}}},
+			{GuildID: "guild-1", UserID: "manual-holder", ChannelID: "voice-1", Member: &discordMember{User: &discordUser{ID: "manual-holder"}}},
 		},
 		nil,
 	)
 	bindTestDiscordSession(b, state.session)
 	state.bind(t, b)
 	hydrationCalls := 0
-	b.getGuildMemberFn = func(guildID, userID string) (*legacyMember, error) {
+	b.getGuildMemberFn = func(guildID, userID string) (*discordMember, error) {
 		hydrationCalls++
 		if guildID != "guild-1" || userID != "manual-holder" {
 			t.Fatalf("unexpected sparse cached hydration lookup: %s/%s", guildID, userID)
 		}
-		return &legacyMember{GuildID: guildID, User: &legacyUser{ID: userID}, Roles: []string{chatRoleID}}, nil
+		return &discordMember{GuildID: guildID, User: &discordUser{ID: userID}, Roles: []string{chatRoleID}}, nil
 	}
 	addCalls := 0
 	b.addMemberRoleFn = func(guildID, userID, roleID string) error {
@@ -8859,9 +8859,9 @@ func TestOnVoiceStateUpdateHydratesSparseCachedManualGrantHolderBeforeReconcile(
 		}
 	}
 
-	b.onVoiceStateUpdate(nil, &legacyVoiceStateUpdate{
-		VoiceState:   &legacyVoiceState{GuildID: "guild-1", UserID: "manual-holder", ChannelID: "voice-1", Member: &legacyMember{User: &legacyUser{ID: "manual-holder"}}},
-		BeforeUpdate: &legacyVoiceState{GuildID: "guild-1", UserID: "manual-holder", ChannelID: ""},
+	b.onVoiceStateUpdate(&discordVoiceStateUpdate{
+		VoiceState:   &discordVoiceState{GuildID: "guild-1", UserID: "manual-holder", ChannelID: "voice-1", Member: &discordMember{User: &discordUser{ID: "manual-holder"}}},
+		BeforeUpdate: &discordVoiceState{GuildID: "guild-1", UserID: "manual-holder", ChannelID: ""},
 	})
 
 	if hydrationCalls != 1 {
@@ -8880,15 +8880,15 @@ func TestReconcileTTSAccessKeepsUnresolvedBotChannelUsersOutOfCleanupDecisions(t
 	chatRoleID := "role-chat"
 	channelID := "tts-channel"
 	session := newTTSReconcileSession(t, "guild-1",
-		[]*legacyMember{{GuildID: "guild-1", User: &legacyUser{ID: externalBotUserID, Bot: true}, Roles: []string{"role-bot"}}},
-		[]*legacyVoiceState{
+		[]*discordMember{{GuildID: "guild-1", User: &discordUser{ID: externalBotUserID, Bot: true}, Roles: []string{"role-bot"}}},
+		[]*discordVoiceState{
 			{GuildID: "guild-1", UserID: externalBotUserID, ChannelID: "voice-1"},
 			{GuildID: "guild-1", UserID: "tracked-user", ChannelID: "voice-1"},
 		},
 	)
 	bindTestDiscordSession(b, session)
 	restCalls := 0
-	b.getGuildMemberFn = func(guildID, userID string) (*legacyMember, error) {
+	b.getGuildMemberFn = func(guildID, userID string) (*discordMember, error) {
 		restCalls++
 		if guildID != "guild-1" || userID != "tracked-user" {
 			t.Fatalf("unexpected bot-channel fallback lookup: %s/%s", guildID, userID)
@@ -8945,8 +8945,8 @@ func TestComputeDesiredTTSAccessMembersIncludesOffChannelUnresolvedUsersInCleanu
 	const guildID = "guild-1"
 	const externalBotUserID = "bot-holder"
 	session := newTTSReconcileSession(t, guildID,
-		[]*legacyMember{{GuildID: guildID, User: &legacyUser{ID: externalBotUserID, Bot: true}, Roles: []string{"role-bot"}}},
-		[]*legacyVoiceState{
+		[]*discordMember{{GuildID: guildID, User: &discordUser{ID: externalBotUserID, Bot: true}, Roles: []string{"role-bot"}}},
+		[]*discordVoiceState{
 			{GuildID: guildID, UserID: externalBotUserID, ChannelID: "voice-1"},
 			{GuildID: guildID, UserID: "unresolved-other-channel-user", ChannelID: "voice-2"},
 		},
@@ -8974,15 +8974,15 @@ func TestReconcileTTSAccessKeepsUnresolvedOffChannelUsersOutOfCleanupDecisions(t
 	chatRoleID := "role-chat"
 	channelID := "tts-channel"
 	session := newTTSReconcileSession(t, "guild-1",
-		[]*legacyMember{{GuildID: "guild-1", User: &legacyUser{ID: externalBotUserID, Bot: true}, Roles: []string{"role-bot"}}},
-		[]*legacyVoiceState{
+		[]*discordMember{{GuildID: "guild-1", User: &discordUser{ID: externalBotUserID, Bot: true}, Roles: []string{"role-bot"}}},
+		[]*discordVoiceState{
 			{GuildID: "guild-1", UserID: externalBotUserID, ChannelID: "voice-1"},
 			{GuildID: "guild-1", UserID: "tracked-user", ChannelID: "voice-2"},
 		},
 	)
 	bindTestDiscordSession(b, session)
 	restCalls := 0
-	b.getGuildMemberFn = func(guildID, userID string) (*legacyMember, error) {
+	b.getGuildMemberFn = func(guildID, userID string) (*discordMember, error) {
 		restCalls++
 		if guildID != "guild-1" || userID != "tracked-user" {
 			t.Fatalf("unexpected off-channel fallback lookup: %s/%s", guildID, userID)
@@ -9025,11 +9025,11 @@ func TestComputeDesiredTTSAccessMembersKeepsRolelessBotChannelMemberEligible(t *
 	const guildID = "guild-1"
 	const externalBotUserID = "bot-holder"
 	session := newTTSReconcileSession(t, guildID,
-		[]*legacyMember{
-			{GuildID: guildID, User: &legacyUser{ID: externalBotUserID, Bot: true}, Roles: []string{"role-bot"}},
-			{GuildID: guildID, User: &legacyUser{ID: "roleless-listener"}, Roles: nil},
+		[]*discordMember{
+			{GuildID: guildID, User: &discordUser{ID: externalBotUserID, Bot: true}, Roles: []string{"role-bot"}},
+			{GuildID: guildID, User: &discordUser{ID: "roleless-listener"}, Roles: nil},
 		},
-		[]*legacyVoiceState{
+		[]*discordVoiceState{
 			{GuildID: guildID, UserID: externalBotUserID, ChannelID: "voice-1"},
 			{GuildID: guildID, UserID: "roleless-listener", ChannelID: "voice-1"},
 		},
@@ -9058,12 +9058,12 @@ func TestReconcileTTSAccessCleansStaleTrackedGrantForZeroRoleBotChannelMember(t 
 	chatRoleID := "role-chat"
 	channelID := "tts-channel"
 	session := newTTSReconcileSession(t, guildID,
-		[]*legacyMember{
-			{GuildID: guildID, User: &legacyUser{ID: externalBotUserID, Bot: true}, Roles: []string{"role-bot"}},
-			{GuildID: guildID, User: &legacyUser{ID: "roleless-listener"}, Roles: nil},
-			{GuildID: guildID, User: &legacyUser{ID: "stale-user"}, Roles: []string{chatRoleID}},
+		[]*discordMember{
+			{GuildID: guildID, User: &discordUser{ID: externalBotUserID, Bot: true}, Roles: []string{"role-bot"}},
+			{GuildID: guildID, User: &discordUser{ID: "roleless-listener"}, Roles: nil},
+			{GuildID: guildID, User: &discordUser{ID: "stale-user"}, Roles: []string{chatRoleID}},
 		},
-		[]*legacyVoiceState{
+		[]*discordVoiceState{
 			{GuildID: guildID, UserID: externalBotUserID, ChannelID: "voice-1"},
 			{GuildID: guildID, UserID: "roleless-listener", ChannelID: "voice-1"},
 		},
@@ -9134,11 +9134,11 @@ func TestReconcileTTSAccessCleansStaleTrackedGrantForZeroRoleBotChannelMember(t 
 
 func TestCachedGuildMemberRejectsSparseVoiceStateMemberWhenSessionUnavailable(t *testing.T) {
 	b := newTestBot()
-	member, _, err := b.cachedGuildMember("guild-1", &legacyVoiceState{
+	member, _, err := b.cachedGuildMember("guild-1", &discordVoiceState{
 		GuildID:   "guild-1",
 		UserID:    "user-1",
 		ChannelID: "voice-1",
-		Member:    &legacyMember{User: &legacyUser{ID: "user-1"}},
+		Member:    &discordMember{User: &discordUser{ID: "user-1"}},
 	})
 	if err == nil {
 		t.Fatal("expected sparse member without session to fail closed")
@@ -9153,11 +9153,11 @@ func TestCachedGuildMemberTreatsIdentityOnlyVoiceStateMemberAsUnresolvedWhenSess
 	session := newTTSReconcileSession(t, "guild-1", nil, nil)
 	bindTestDiscordSession(b, session)
 
-	member, unresolved, err := b.cachedGuildMember("guild-1", &legacyVoiceState{
+	member, unresolved, err := b.cachedGuildMember("guild-1", &discordVoiceState{
 		GuildID:   "guild-1",
 		UserID:    "user-1",
 		ChannelID: "voice-1",
-		Member:    &legacyMember{User: &legacyUser{ID: "user-1"}},
+		Member:    &discordMember{User: &discordUser{ID: "user-1"}},
 	})
 	if err != nil {
 		t.Fatalf("cachedGuildMember returned error: %v", err)
@@ -9178,19 +9178,19 @@ func TestCachedGuildMemberHydratesIdentityOnlyVoiceStateMemberWhenRESTFallbackAv
 	session := newTTSReconcileSession(t, "guild-1", nil, nil)
 	bindTestDiscordSession(b, session)
 	restCalls := 0
-	b.getGuildMemberFn = func(guildID, userID string) (*legacyMember, error) {
+	b.getGuildMemberFn = func(guildID, userID string) (*discordMember, error) {
 		restCalls++
 		if guildID != "guild-1" || userID != "user-1" {
 			t.Fatalf("unexpected cachedGuildMember hydration lookup: %s/%s", guildID, userID)
 		}
-		return &legacyMember{GuildID: guildID, User: &legacyUser{ID: userID}, Roles: nil}, nil
+		return &discordMember{GuildID: guildID, User: &discordUser{ID: userID}, Roles: nil}, nil
 	}
 
-	member, unresolved, err := b.cachedGuildMember("guild-1", &legacyVoiceState{
+	member, unresolved, err := b.cachedGuildMember("guild-1", &discordVoiceState{
 		GuildID:   "guild-1",
 		UserID:    "user-1",
 		ChannelID: "voice-1",
-		Member:    &legacyMember{User: &legacyUser{ID: "user-1"}},
+		Member:    &discordMember{User: &discordUser{ID: "user-1"}},
 	})
 	if err != nil {
 		t.Fatalf("cachedGuildMember returned error: %v", err)
@@ -9213,12 +9213,12 @@ func TestCachedGuildMemberHydratesIdentityOnlyVoiceStateMemberWhenRESTFallbackAv
 func TestCachedGuildMemberPreservesSparseCachedMemberWithoutRESTFallback(t *testing.T) {
 	b := newTestBot()
 	session := newTTSReconcileSession(t, "guild-1",
-		[]*legacyMember{{GuildID: "guild-1", User: &legacyUser{ID: "user-1"}}},
+		[]*discordMember{{GuildID: "guild-1", User: &discordUser{ID: "user-1"}}},
 		nil,
 	)
 	bindTestDiscordSession(b, session)
 
-	member, _, err := b.cachedGuildMember("guild-1", &legacyVoiceState{
+	member, _, err := b.cachedGuildMember("guild-1", &discordVoiceState{
 		GuildID:   "guild-1",
 		UserID:    "user-1",
 		ChannelID: "voice-1",
@@ -9239,8 +9239,8 @@ func TestCachedGuildMemberPreservesSparseCachedMemberWithoutRESTFallback(t *test
 
 func TestCachedGuildMemberDoesNotMutateVoiceStateMember(t *testing.T) {
 	b := newTestBot()
-	voiceStateMember := &legacyMember{User: &legacyUser{ID: "user-1"}, Roles: []string{"role-1"}}
-	voiceState := &legacyVoiceState{
+	voiceStateMember := &discordMember{User: &discordUser{ID: "user-1"}, Roles: []string{"role-1"}}
+	voiceState := &discordVoiceState{
 		GuildID:   "guild-1",
 		UserID:    "user-1",
 		ChannelID: "voice-1",
@@ -9272,23 +9272,23 @@ func TestCanAssignRoleFallsBackWithoutCachedGuildState(t *testing.T) {
 			if r.Method != http.MethodGet {
 				t.Fatalf("expected GET for guild fallback, got %s", r.Method)
 			}
-			if err := json.NewEncoder(w).Encode(&legacyGuild{ID: "guild-1", OwnerID: "owner-1"}); err != nil {
+			if err := json.NewEncoder(w).Encode(&discordGuild{ID: "guild-1", OwnerID: "owner-1"}); err != nil {
 				t.Fatalf("failed to encode guild response: %v", err)
 			}
 		case "/guilds/guild-1/members/bot-user":
 			if r.Method != http.MethodGet {
 				t.Fatalf("expected GET for member fallback, got %s", r.Method)
 			}
-			if err := json.NewEncoder(w).Encode(&legacyMember{GuildID: "guild-1", User: &legacyUser{ID: "bot-user"}, Roles: []string{"role-bot-high"}}); err != nil {
+			if err := json.NewEncoder(w).Encode(&discordMember{GuildID: "guild-1", User: &discordUser{ID: "bot-user"}, Roles: []string{"role-bot-high"}}); err != nil {
 				t.Fatalf("failed to encode member response: %v", err)
 			}
 		case "/guilds/guild-1/roles":
 			if r.Method != http.MethodGet {
 				t.Fatalf("expected GET for roles fallback, got %s", r.Method)
 			}
-			roles := []*legacyRole{
+			roles := []*discordRole{
 				{ID: "guild-1", Permissions: 0},
-				{ID: "role-bot-high", Position: 10, Permissions: legacyPermissionManageRoles},
+				{ID: "role-bot-high", Position: 10, Permissions: discordPermissionManageRoles},
 				{ID: "role-chat", Position: 9},
 			}
 			if err := json.NewEncoder(w).Encode(roles); err != nil {
@@ -9300,22 +9300,22 @@ func TestCanAssignRoleFallsBackWithoutCachedGuildState(t *testing.T) {
 	}))
 	defer server.Close()
 
-	originalGuildsEndpoint := legacyEndpointGuilds
-	defer func() { legacyEndpointGuilds = originalGuildsEndpoint }()
-	legacyEndpointGuilds = server.URL + "/guilds/"
+	originalGuildsEndpoint := discordEndpointGuilds
+	defer func() { discordEndpointGuilds = originalGuildsEndpoint }()
+	discordEndpointGuilds = server.URL + "/guilds/"
 
-	session, err := newLegacySession("Bot token")
+	session, err := newDiscordSession("Bot token")
 	if err != nil {
-		t.Fatalf("legacy.New returned error: %v", err)
+		t.Fatalf("discord.New returned error: %v", err)
 	}
 	session.Client = server.Client()
-	session.State = newLegacyState()
-	session.State.User = &legacyUser{ID: "bot-user", Username: "poolbot"}
+	session.State = newDiscordState()
+	session.State.User = &discordUser{ID: "bot-user", Username: "poolbot"}
 
 	b := newTestBot()
 	bindTestDiscordSession(b, session)
 
-	hasManageRoles, assignable, err := b.canAssignRole(session, "guild-1", &legacyRole{ID: "role-chat", Position: 9})
+	hasManageRoles, assignable, err := b.canAssignRole("guild-1", &discordRole{ID: "role-chat", Position: 9})
 	if err != nil {
 		t.Fatalf("canAssignRole returned error: %v", err)
 	}
@@ -9328,31 +9328,31 @@ func TestCanAssignRoleFallsBackWithoutCachedGuildState(t *testing.T) {
 }
 
 func TestCanAssignRoleFallsBackWhenCachedBotMemberHasNoRoles(t *testing.T) {
-	session := &legacySession{State: newLegacyState()}
-	session.State.User = &legacyUser{ID: "bot-user", Username: "poolbot"}
-	if err := session.State.GuildAdd(&legacyGuild{ID: "guild-1", Roles: []*legacyRole{
+	session := &discordSession{State: newDiscordState()}
+	session.State.User = &discordUser{ID: "bot-user", Username: "poolbot"}
+	if err := session.State.GuildAdd(&discordGuild{ID: "guild-1", Roles: []*discordRole{
 		{ID: "guild-1", Permissions: 0},
-		{ID: "role-bot-high", Position: 10, Permissions: legacyPermissionManageRoles},
+		{ID: "role-bot-high", Position: 10, Permissions: discordPermissionManageRoles},
 		{ID: "role-chat", Position: 9},
 	}}); err != nil {
 		t.Fatalf("GuildAdd returned error: %v", err)
 	}
-	if err := session.State.MemberAdd(&legacyMember{GuildID: "guild-1", User: &legacyUser{ID: "bot-user"}}); err != nil {
+	if err := session.State.MemberAdd(&discordMember{GuildID: "guild-1", User: &discordUser{ID: "bot-user"}}); err != nil {
 		t.Fatalf("MemberAdd returned error: %v", err)
 	}
 
 	b := newTestBot()
 	bindTestDiscordSession(b, session)
 	fallbackCalls := 0
-	b.getGuildMemberFn = func(guildID, userID string) (*legacyMember, error) {
+	b.getGuildMemberFn = func(guildID, userID string) (*discordMember, error) {
 		fallbackCalls++
 		if guildID != "guild-1" || userID != "bot-user" {
 			return nil, fmt.Errorf("unexpected fallback lookup: %s/%s", guildID, userID)
 		}
-		return &legacyMember{GuildID: guildID, User: &legacyUser{ID: userID}, Roles: []string{"role-bot-high"}}, nil
+		return &discordMember{GuildID: guildID, User: &discordUser{ID: userID}, Roles: []string{"role-bot-high"}}, nil
 	}
 
-	hasManageRoles, assignable, err := b.canAssignRole(session, "guild-1", &legacyRole{ID: "role-chat", Position: 9})
+	hasManageRoles, assignable, err := b.canAssignRole("guild-1", &discordRole{ID: "role-chat", Position: 9})
 	if err != nil {
 		t.Fatalf("canAssignRole returned error: %v", err)
 	}
@@ -9368,22 +9368,22 @@ func TestCanAssignRoleFallsBackWhenCachedBotMemberHasNoRoles(t *testing.T) {
 }
 
 func TestCanAssignRoleTreatsEveryoneRoleAsHierarchyFloor(t *testing.T) {
-	session := &legacySession{State: newLegacyState()}
-	session.State.User = &legacyUser{ID: "bot-user", Username: "poolbot"}
-	if err := session.State.GuildAdd(&legacyGuild{ID: "guild-1", Roles: []*legacyRole{
-		{ID: "guild-1", Position: 0, Permissions: legacyPermissionManageRoles},
+	session := &discordSession{State: newDiscordState()}
+	session.State.User = &discordUser{ID: "bot-user", Username: "poolbot"}
+	if err := session.State.GuildAdd(&discordGuild{ID: "guild-1", Roles: []*discordRole{
+		{ID: "guild-1", Position: 0, Permissions: discordPermissionManageRoles},
 		{ID: "role-chat", Position: 1},
 	}}); err != nil {
 		t.Fatalf("GuildAdd returned error: %v", err)
 	}
-	if err := session.State.MemberAdd(&legacyMember{GuildID: "guild-1", User: &legacyUser{ID: "bot-user"}, Roles: []string{}}); err != nil {
+	if err := session.State.MemberAdd(&discordMember{GuildID: "guild-1", User: &discordUser{ID: "bot-user"}, Roles: []string{}}); err != nil {
 		t.Fatalf("MemberAdd returned error: %v", err)
 	}
 
 	b := newTestBot()
 	bindTestDiscordSession(b, session)
 
-	hasManageRoles, assignable, err := b.canAssignRole(session, "guild-1", &legacyRole{ID: "role-chat", Position: 1})
+	hasManageRoles, assignable, err := b.canAssignRole("guild-1", &discordRole{ID: "role-chat", Position: 1})
 	if err != nil {
 		t.Fatalf("canAssignRole returned error: %v", err)
 	}
@@ -9397,7 +9397,7 @@ func TestCanAssignRoleTreatsEveryoneRoleAsHierarchyFloor(t *testing.T) {
 
 func TestLoadPersistentDataRestoresInactiveRuntimeWithoutPersistenceWrite(t *testing.T) {
 	lastActivity := normalizeTimestamp(time.Now())
-	channel := &legacyChannel{ID: "channel-1", GuildID: "guild-1", Name: "inactive-room"}
+	channel := &discordChannel{ID: "channel-1", GuildID: "guild-1", Name: "inactive-room"}
 	taskKey := fmt.Sprintf("%s:%s", channel.GuildID, channel.ID)
 
 	b := newTestBot()
@@ -9414,20 +9414,20 @@ func TestLoadPersistentDataRestoresInactiveRuntimeWithoutPersistenceWrite(t *tes
 	b.getChannelConfigFn = func(guildID, channelID string) (*models.Channel, error) {
 		return &models.Channel{GuildID: guildID, ChannelID: channelID, Enabled: true, Option: CleanupModeInactive, Interval: 300, LastActivity: &lastActivity}, nil
 	}
-	b.getCachedChannelFn = func(channelID string) (*legacyChannel, error) {
+	b.getCachedChannelFn = func(channelID string) (*discordChannel, error) {
 		if channelID != channel.ID {
 			return nil, fmt.Errorf("unexpected channel lookup: %s", channelID)
 		}
 		return channel, nil
 	}
-	b.getChannelFn = func(channelID string) (*legacyChannel, error) {
+	b.getChannelFn = func(channelID string) (*discordChannel, error) {
 		return nil, fmt.Errorf("unexpected API fetch for %s", channelID)
 	}
-	b.startInactiveCleanupWorkerFn = func(*legacyChannel, int, *time.Time) error {
+	b.startInactiveCleanupWorkerFn = func(*discordChannel, int, *time.Time) error {
 		t.Fatal("startup restore should not use the persistence-writing inactive worker path")
 		return nil
 	}
-	b.startTimerCleanupWorkerFn = func(*legacyChannel, int, time.Duration) error {
+	b.startTimerCleanupWorkerFn = func(*discordChannel, int, time.Duration) error {
 		t.Fatal("timer worker should not start for inactive mode")
 		return nil
 	}
@@ -9470,11 +9470,11 @@ func TestLoadPersistentDataSkipsSuspendedInactiveRuntime(t *testing.T) {
 		t.Fatal("suspended inactive startup should not re-read config")
 		return nil, nil
 	}
-	b.getCachedChannelFn = func(string) (*legacyChannel, error) {
+	b.getCachedChannelFn = func(string) (*discordChannel, error) {
 		t.Fatal("suspended inactive startup should not look up the channel")
 		return nil, nil
 	}
-	b.getChannelFn = func(string) (*legacyChannel, error) {
+	b.getChannelFn = func(string) (*discordChannel, error) {
 		t.Fatal("suspended inactive startup should not fall back to API lookup")
 		return nil, nil
 	}
@@ -9482,11 +9482,11 @@ func TestLoadPersistentDataSkipsSuspendedInactiveRuntime(t *testing.T) {
 		t.Fatal("suspended inactive startup should not schedule restore retries")
 		return false
 	}
-	b.startInactiveCleanupWorkerFn = func(*legacyChannel, int, *time.Time) error {
+	b.startInactiveCleanupWorkerFn = func(*discordChannel, int, *time.Time) error {
 		t.Fatal("suspended inactive startup should not use inactive worker path")
 		return nil
 	}
-	b.startTimerCleanupWorkerFn = func(*legacyChannel, int, time.Duration) error {
+	b.startTimerCleanupWorkerFn = func(*discordChannel, int, time.Duration) error {
 		t.Fatal("suspended inactive startup should not use timer worker path")
 		return nil
 	}
@@ -9527,7 +9527,7 @@ func TestOnResumedSkipsTTSAccessReloadWhenDisabled(t *testing.T) {
 		return nil, nil
 	}
 
-	b.onResumed(nil, &legacyResumed{Trace: []string{"resume"}})
+	b.onResumed(&discordResumed{Trace: []string{"resume"}})
 }
 
 func TestScheduleGuildTTSAccessStartupReconcileSkipsWhenDisabled(t *testing.T) {
@@ -9553,7 +9553,7 @@ func TestOnGuildCreateSkipsTTSAccessReconcileWhenReconcileDisabled(t *testing.T)
 		t.Fatal("guild-create should not schedule startup reconcile when startup reconcile is disabled")
 	}
 
-	b.onGuildCreate(nil, &legacyGuildCreate{Guild: &legacyGuild{ID: "guild-1", VoiceStates: []*legacyVoiceState{{ChannelID: "voice-1", UserID: "user-1"}}}})
+	b.onGuildCreate(&discordGuildCreate{Guild: &discordGuild{ID: "guild-1", VoiceStates: []*discordVoiceState{{ChannelID: "voice-1", UserID: "user-1"}}}})
 }
 
 func TestOnVoiceStateUpdateSkipsTTSAccessReconcileWhenReconcileDisabled(t *testing.T) {
@@ -9563,7 +9563,7 @@ func TestOnVoiceStateUpdateSkipsTTSAccessReconcileWhenReconcileDisabled(t *testi
 		t.Fatal("voice-state update should not load TTS access config when automatic reconcile is disabled")
 		return nil, nil
 	}
-	b.getGuildMemberFn = func(guildID, userID string) (*legacyMember, error) {
+	b.getGuildMemberFn = func(guildID, userID string) (*discordMember, error) {
 		t.Fatalf("voice-state update should not hydrate members when automatic reconcile is disabled for %s/%s", guildID, userID)
 		return nil, nil
 	}
@@ -9574,14 +9574,14 @@ func TestOnVoiceStateUpdateSkipsTTSAccessReconcileWhenReconcileDisabled(t *testi
 		t.Fatal("voice-state update should not schedule startup reconcile when automatic reconcile is disabled")
 	}
 
-	b.onVoiceStateUpdate(nil, &legacyVoiceStateUpdate{
-		VoiceState:   &legacyVoiceState{GuildID: "guild-1", ChannelID: "voice-1", UserID: "user-1", Member: &legacyMember{User: &legacyUser{ID: "user-1"}}},
-		BeforeUpdate: &legacyVoiceState{GuildID: "guild-1", ChannelID: "", UserID: "user-1"},
+	b.onVoiceStateUpdate(&discordVoiceStateUpdate{
+		VoiceState:   &discordVoiceState{GuildID: "guild-1", ChannelID: "voice-1", UserID: "user-1", Member: &discordMember{User: &discordUser{ID: "user-1"}}},
+		BeforeUpdate: &discordVoiceState{GuildID: "guild-1", ChannelID: "", UserID: "user-1"},
 	})
 }
 
 func TestLoadPersistentDataTimerUsesExpiryWorkerOnly(t *testing.T) {
-	channel := &legacyChannel{ID: "channel-2", GuildID: "guild-1", Name: "timer-room"}
+	channel := &discordChannel{ID: "channel-2", GuildID: "guild-1", Name: "timer-room"}
 
 	timerStarts := 0
 	inactiveStarts := 0
@@ -9598,19 +9598,19 @@ func TestLoadPersistentDataTimerUsesExpiryWorkerOnly(t *testing.T) {
 			Interval:  600,
 		}}, nil
 	}
-	b.getCachedChannelFn = func(channelID string) (*legacyChannel, error) {
+	b.getCachedChannelFn = func(channelID string) (*discordChannel, error) {
 		lookupCalls++
 		return nil, fmt.Errorf("unexpected timer channel lookup: %s", channelID)
 	}
-	b.getChannelFn = func(channelID string) (*legacyChannel, error) {
+	b.getChannelFn = func(channelID string) (*discordChannel, error) {
 		lookupCalls++
 		return nil, fmt.Errorf("unexpected timer API lookup: %s", channelID)
 	}
-	b.startInactiveCleanupWorkerFn = func(*legacyChannel, int, *time.Time) error {
+	b.startInactiveCleanupWorkerFn = func(*discordChannel, int, *time.Time) error {
 		inactiveStarts++
 		return nil
 	}
-	b.startTimerCleanupWorkerFn = func(*legacyChannel, int, time.Duration) error {
+	b.startTimerCleanupWorkerFn = func(*discordChannel, int, time.Duration) error {
 		timerStarts++
 		return nil
 	}
@@ -9628,7 +9628,7 @@ func TestLoadPersistentDataTimerUsesExpiryWorkerOnly(t *testing.T) {
 		t.Fatalf("loadPersistentData returned error: %v", err)
 	}
 	if timerStarts != 0 {
-		t.Fatalf("expected timer startup to skip legacy sweep worker, got %d starts", timerStarts)
+		t.Fatalf("expected timer startup to skip discord sweep worker, got %d starts", timerStarts)
 	}
 	if inactiveStarts != 0 {
 		t.Fatalf("expected no inactive worker starts, got %d", inactiveStarts)
@@ -9660,10 +9660,10 @@ func TestBackfillMissingTimerMessageExpiriesInsertsVisibleMessages(t *testing.T)
 	}
 
 	b := newTestBot()
-	bindTestDiscordSession(b, &legacySession{State: &legacyState{Ready: legacyReady{User: &legacyUser{ID: "bot-1", Username: "poolbot"}}}})
+	bindTestDiscordSession(b, &discordSession{State: &discordState{Ready: discordReady{User: &discordUser{ID: "bot-1", Username: "poolbot"}}}})
 	b.cleanupNowFn = func() time.Time { return now }
 	fetchCalls := 0
-	b.fetchChannelMessagesPageFn = func(channelID, beforeID string) ([]*legacyMessage, error) {
+	b.fetchChannelMessagesPageFn = func(channelID, beforeID string) ([]*discordMessage, error) {
 		fetchCalls++
 		if channelID != "channel-1" {
 			return nil, fmt.Errorf("unexpected backfill channel %s", channelID)
@@ -9671,10 +9671,10 @@ func TestBackfillMissingTimerMessageExpiriesInsertsVisibleMessages(t *testing.T)
 		if beforeID != "" {
 			return nil, fmt.Errorf("expected backfill to stop before pagination continues, got beforeID=%s", beforeID)
 		}
-		return []*legacyMessage{
-			{ID: recentUserID, ChannelID: channelID, Author: &legacyUser{ID: "user-1"}},
-			{ID: recentBotID, ChannelID: channelID, Author: &legacyUser{ID: "bot-1", Bot: true}},
-			{ID: oldUserID, ChannelID: channelID, Author: &legacyUser{ID: "user-2"}},
+		return []*discordMessage{
+			{ID: recentUserID, ChannelID: channelID, Author: &discordUser{ID: "user-1"}},
+			{ID: recentBotID, ChannelID: channelID, Author: &discordUser{ID: "bot-1", Bot: true}},
+			{ID: oldUserID, ChannelID: channelID, Author: &discordUser{ID: "user-2"}},
 		}, nil
 	}
 	insertedMessageIDs := make([]string, 0, 2)
@@ -9734,8 +9734,8 @@ func TestBackfillMissingTimerMessageExpiriesInsertsVisibleMessages(t *testing.T)
 		deletedMessageIDs = append(deletedMessageIDs, messageID)
 		return nil
 	}
-	b.startTimerCleanupWorkerFn = func(*legacyChannel, int, time.Duration) error {
-		t.Fatal("timer startup backfill must not revive legacy timer sweep execution")
+	b.startTimerCleanupWorkerFn = func(*discordChannel, int, time.Duration) error {
+		t.Fatal("timer startup backfill must not revive discord timer sweep execution")
 		return nil
 	}
 	b.cleanupWaitFn = func(context.Context, time.Duration) bool {
@@ -9775,13 +9775,13 @@ func TestBackfillMissingTimerMessageExpiriesKeepsOtherBotsAsUserMessages(t *test
 	}
 
 	b := newTestBot()
-	bindTestDiscordSession(b, &legacySession{State: &legacyState{Ready: legacyReady{User: &legacyUser{ID: "bot-1", Username: "poolbot"}}}})
+	bindTestDiscordSession(b, &discordSession{State: &discordState{Ready: discordReady{User: &discordUser{ID: "bot-1", Username: "poolbot"}}}})
 	b.cleanupNowFn = func() time.Time { return now }
-	b.fetchChannelMessagesPageFn = func(channelID, beforeID string) ([]*legacyMessage, error) {
+	b.fetchChannelMessagesPageFn = func(channelID, beforeID string) ([]*discordMessage, error) {
 		if channelID != "channel-1" || beforeID != "" {
 			return nil, fmt.Errorf("unexpected backfill fetch args: channel=%s beforeID=%s", channelID, beforeID)
 		}
-		return []*legacyMessage{{ID: otherBotID, ChannelID: channelID, Author: &legacyUser{ID: "other-bot", Bot: true}}}, nil
+		return []*discordMessage{{ID: otherBotID, ChannelID: channelID, Author: &discordUser{ID: "other-bot", Bot: true}}}, nil
 	}
 	b.ensureMessageExpiryIfTimerConfigMatchesFn = func(expiry *models.MessageExpiry, expectedInterval int, expectedConfigGeneration int64) (bool, error) {
 		if expiry == nil {
@@ -9808,10 +9808,10 @@ func TestBackfillMissingTimerMessageExpiriesKeepsOtherBotsAsUserMessages(t *test
 func TestBackfilledMessageExpirySourceTreatsBotMessageAsUserWhenSessionUnavailable(t *testing.T) {
 	b := newTestBot()
 
-	message := &legacyMessage{
+	message := &discordMessage{
 		ID:        snowflakeID(time.Date(2026, time.March, 28, 11, 58, 0, 0, time.UTC)),
 		ChannelID: "channel-1",
-		Author:    &legacyUser{ID: "bot-1", Bot: true},
+		Author:    &discordUser{ID: "bot-1", Bot: true},
 	}
 	source := models.MessageExpirySourceUserMessage
 	if hasMessageAuthor(message) && messageAuthorIsBot(message) {
@@ -9842,7 +9842,7 @@ func TestBackfillMissingTimerMessageExpiriesDeletesAlreadyExpiredMessages(t *tes
 	b := newTestBot()
 	b.cleanupNowFn = func() time.Time { return now }
 	fetchCalls := 0
-	b.fetchChannelMessagesPageFn = func(channelID, beforeID string) ([]*legacyMessage, error) {
+	b.fetchChannelMessagesPageFn = func(channelID, beforeID string) ([]*discordMessage, error) {
 		fetchCalls++
 		if channelID != "channel-1" {
 			return nil, fmt.Errorf("unexpected backfill channel %s", channelID)
@@ -9850,7 +9850,7 @@ func TestBackfillMissingTimerMessageExpiriesDeletesAlreadyExpiredMessages(t *tes
 		if beforeID != "" {
 			return nil, fmt.Errorf("expected expired recovery to stay on first page, got beforeID=%s", beforeID)
 		}
-		return []*legacyMessage{{ID: expiredMessageID, ChannelID: channelID, Author: &legacyUser{ID: "user-1"}}}, nil
+		return []*discordMessage{{ID: expiredMessageID, ChannelID: channelID, Author: &discordUser{ID: "user-1"}}}, nil
 	}
 	b.ensureMessageExpiryIfTimerConfigMatchesFn = func(*models.MessageExpiry, int, int64) (bool, error) {
 		t.Fatal("expired recovery should delete overdue messages instead of enqueueing them")
@@ -9864,8 +9864,8 @@ func TestBackfillMissingTimerMessageExpiriesDeletesAlreadyExpiredMessages(t *tes
 		deletedMessageIDs = append(deletedMessageIDs, messageID)
 		return nil
 	}
-	b.startTimerCleanupWorkerFn = func(*legacyChannel, int, time.Duration) error {
-		t.Fatal("timer startup backfill must not revive legacy timer sweep execution")
+	b.startTimerCleanupWorkerFn = func(*discordChannel, int, time.Duration) error {
+		t.Fatal("timer startup backfill must not revive discord timer sweep execution")
 		return nil
 	}
 	b.cleanupWaitFn = func(context.Context, time.Duration) bool {
@@ -9887,7 +9887,7 @@ func TestBackfillMissingTimerMessageExpiriesDeletesAlreadyExpiredMessages(t *tes
 func TestBackfillMissingTimerMessageExpiriesUsesGenericFetchErrorContext(t *testing.T) {
 	lookupErr := stdErrors.New("temporary discord fetch error")
 	b := newTestBot()
-	b.fetchChannelMessagesPageFn = func(channelID, beforeID string) ([]*legacyMessage, error) {
+	b.fetchChannelMessagesPageFn = func(channelID, beforeID string) ([]*discordMessage, error) {
 		if channelID != "channel-1" || beforeID != "" {
 			return nil, fmt.Errorf("unexpected backfill fetch args: channel=%s beforeID=%s", channelID, beforeID)
 		}
@@ -9926,15 +9926,15 @@ func TestBackfillMissingTimerMessageExpiriesAbortsOverdueDeletesWhenConfigRechec
 		Interval:         600,
 		ConfigGeneration: configGeneration,
 	}
-	overdueMessages := []*legacyMessage{
-		{ID: snowflakeID(now.Add(-11 * time.Minute)), ChannelID: "channel-1", Author: &legacyUser{ID: "user-1"}},
-		{ID: snowflakeID(now.Add(-12 * time.Minute)), ChannelID: "channel-1", Author: &legacyUser{ID: "user-2"}},
-		{ID: snowflakeID(now.Add(-13 * time.Minute)), ChannelID: "channel-1", Author: &legacyUser{ID: "user-3"}},
+	overdueMessages := []*discordMessage{
+		{ID: snowflakeID(now.Add(-11 * time.Minute)), ChannelID: "channel-1", Author: &discordUser{ID: "user-1"}},
+		{ID: snowflakeID(now.Add(-12 * time.Minute)), ChannelID: "channel-1", Author: &discordUser{ID: "user-2"}},
+		{ID: snowflakeID(now.Add(-13 * time.Minute)), ChannelID: "channel-1", Author: &discordUser{ID: "user-3"}},
 	}
 
 	b := newTestBot()
 	b.cleanupNowFn = func() time.Time { return now }
-	b.fetchChannelMessagesPageFn = func(channelID, beforeID string) ([]*legacyMessage, error) {
+	b.fetchChannelMessagesPageFn = func(channelID, beforeID string) ([]*discordMessage, error) {
 		if channelID != "channel-1" || beforeID != "" {
 			return nil, fmt.Errorf("unexpected backfill fetch args: channel=%s beforeID=%s", channelID, beforeID)
 		}
@@ -9984,15 +9984,15 @@ func TestBackfillMissingTimerMessageExpiriesRechecksConfigBeforeAndAfterOverdueP
 		Interval:         600,
 		ConfigGeneration: configGeneration,
 	}
-	overdueMessages := []*legacyMessage{
-		{ID: snowflakeID(now.Add(-11 * time.Minute)), ChannelID: "channel-1", Author: &legacyUser{ID: "user-1"}},
-		{ID: snowflakeID(now.Add(-12 * time.Minute)), ChannelID: "channel-1", Author: &legacyUser{ID: "user-2"}},
-		{ID: snowflakeID(now.Add(-13 * time.Minute)), ChannelID: "channel-1", Author: &legacyUser{ID: "user-3"}},
+	overdueMessages := []*discordMessage{
+		{ID: snowflakeID(now.Add(-11 * time.Minute)), ChannelID: "channel-1", Author: &discordUser{ID: "user-1"}},
+		{ID: snowflakeID(now.Add(-12 * time.Minute)), ChannelID: "channel-1", Author: &discordUser{ID: "user-2"}},
+		{ID: snowflakeID(now.Add(-13 * time.Minute)), ChannelID: "channel-1", Author: &discordUser{ID: "user-3"}},
 	}
 
 	b := newTestBot()
 	b.cleanupNowFn = func() time.Time { return now }
-	b.fetchChannelMessagesPageFn = func(channelID, beforeID string) ([]*legacyMessage, error) {
+	b.fetchChannelMessagesPageFn = func(channelID, beforeID string) ([]*discordMessage, error) {
 		if channelID != "channel-1" || beforeID != "" {
 			return nil, fmt.Errorf("unexpected backfill fetch args: channel=%s beforeID=%s", channelID, beforeID)
 		}
@@ -10057,10 +10057,10 @@ func TestDeleteOverdueTimerMessagesForConfigUsesDetailedBatchDeleteForOverdueTai
 	recentID := snowflakeID(now.Add(-2 * time.Minute))
 	overdueID1 := snowflakeID(now.Add(-11 * time.Minute))
 	overdueID2 := snowflakeID(now.Add(-12 * time.Minute))
-	messages := []*legacyMessage{
-		{ID: recentID, ChannelID: "channel-1", Author: &legacyUser{ID: "user-recent"}},
-		{ID: overdueID1, ChannelID: "channel-1", Author: &legacyUser{ID: "user-old-1"}},
-		{ID: overdueID2, ChannelID: "channel-1", Author: &legacyUser{ID: "user-old-2"}},
+	messages := []*discordMessage{
+		{ID: recentID, ChannelID: "channel-1", Author: &discordUser{ID: "user-recent"}},
+		{ID: overdueID1, ChannelID: "channel-1", Author: &discordUser{ID: "user-old-1"}},
+		{ID: overdueID2, ChannelID: "channel-1", Author: &discordUser{ID: "user-old-2"}},
 	}
 
 	b := newTestBot()
@@ -10114,9 +10114,9 @@ func TestDeleteOverdueTimerMessagesForConfigPrefersTargetAwareDetailedBatchDelet
 	now := normalizeTimestamp(time.Date(2026, time.March, 28, 12, 0, 0, 0, time.UTC))
 	overdueID1 := snowflakeID(now.Add(-11 * time.Minute))
 	overdueID2 := snowflakeID(now.Add(-12 * time.Minute))
-	messages := []*legacyMessage{
-		{ID: overdueID1, ChannelID: "channel-1", Author: &legacyUser{ID: "user-old-1"}},
-		{ID: overdueID2, ChannelID: "channel-1", Author: &legacyUser{ID: "user-old-2"}},
+	messages := []*discordMessage{
+		{ID: overdueID1, ChannelID: "channel-1", Author: &discordUser{ID: "user-old-1"}},
+		{ID: overdueID2, ChannelID: "channel-1", Author: &discordUser{ID: "user-old-2"}},
 	}
 
 	b := newTestBot()
@@ -10145,7 +10145,7 @@ func TestDeleteOverdueTimerMessagesForConfigPrefersTargetAwareDetailedBatchDelet
 		return []messageDeleteResult{{messageID: overdueID1, outcome: messageDeleteOutcomeDeleted}, {messageID: overdueID2, outcome: messageDeleteOutcomeDeleted}}
 	}
 	b.deleteChannelMessagesDetailedFn = func(channelID string, messageIDs []string) []messageDeleteResult {
-		t.Fatalf("expected overdue deletes to prefer target-aware detailed helper, got legacy helper for %s/%v", channelID, messageIDs)
+		t.Fatalf("expected overdue deletes to prefer target-aware detailed helper, got discord helper for %s/%v", channelID, messageIDs)
 		return nil
 	}
 
@@ -10169,7 +10169,7 @@ func TestBackfillMissingTimerMessageExpiriesPrefersTargetAwareFetchHook(t *testi
 
 	b := newTestBot()
 	targetFetchCalls := 0
-	b.fetchChannelMessagesPageTargetFn = func(channel cleanupChannelTarget, beforeID string) ([]*legacyMessage, error) {
+	b.fetchChannelMessagesPageTargetFn = func(channel cleanupChannelTarget, beforeID string) ([]*discordMessage, error) {
 		targetFetchCalls++
 		if channel.GuildID != "guild-1" || channel.ID != "channel-1" {
 			t.Fatalf("unexpected target-aware fetch channel %+v", channel)
@@ -10179,8 +10179,8 @@ func TestBackfillMissingTimerMessageExpiriesPrefersTargetAwareFetchHook(t *testi
 		}
 		return nil, nil
 	}
-	b.fetchChannelMessagesPageFn = func(channelID, beforeID string) ([]*legacyMessage, error) {
-		t.Fatalf("expected backfill to prefer target-aware fetch hook, got legacy fetch for %s before %q", channelID, beforeID)
+	b.fetchChannelMessagesPageFn = func(channelID, beforeID string) ([]*discordMessage, error) {
+		t.Fatalf("expected backfill to prefer target-aware fetch hook, got discord fetch for %s before %q", channelID, beforeID)
 		return nil, nil
 	}
 
@@ -10205,13 +10205,13 @@ func TestDeleteOverdueTimerMessagesForConfigStopsFallbackSingleDeletesWhenConfig
 	now := normalizeTimestamp(time.Date(2026, time.March, 28, 12, 0, 0, 0, time.UTC))
 	overdueID1 := snowflakeID(now.Add(-11 * time.Minute))
 	overdueID2 := snowflakeID(now.Add(-12 * time.Minute))
-	messages := []*legacyMessage{
-		{ID: overdueID1, ChannelID: "channel-1", Author: &legacyUser{ID: "user-old-1"}},
-		{ID: overdueID2, ChannelID: "channel-1", Author: &legacyUser{ID: "user-old-2"}},
+	messages := []*discordMessage{
+		{ID: overdueID1, ChannelID: "channel-1", Author: &discordUser{ID: "user-old-1"}},
+		{ID: overdueID2, ChannelID: "channel-1", Author: &discordUser{ID: "user-old-2"}},
 	}
 
 	b := newTestBot()
-	bindTestDiscordSession(b, &legacySession{})
+	bindTestDiscordSession(b, &discordSession{})
 	configChanged := false
 	lookupCalls := 0
 	b.getChannelConfigFn = func(guildID, channelID string) (*models.Channel, error) {
@@ -10288,13 +10288,13 @@ func TestDeleteOverdueTimerMessagesForConfigCompletesFallbackSingleDeletesWhenCo
 	now := normalizeTimestamp(time.Date(2026, time.March, 28, 12, 0, 0, 0, time.UTC))
 	overdueID1 := snowflakeID(now.Add(-11 * time.Minute))
 	overdueID2 := snowflakeID(now.Add(-12 * time.Minute))
-	messages := []*legacyMessage{
-		{ID: overdueID1, ChannelID: "channel-1", Author: &legacyUser{ID: "user-old-1"}},
-		{ID: overdueID2, ChannelID: "channel-1", Author: &legacyUser{ID: "user-old-2"}},
+	messages := []*discordMessage{
+		{ID: overdueID1, ChannelID: "channel-1", Author: &discordUser{ID: "user-old-1"}},
+		{ID: overdueID2, ChannelID: "channel-1", Author: &discordUser{ID: "user-old-2"}},
 	}
 
 	b := newTestBot()
-	bindTestDiscordSession(b, &legacySession{})
+	bindTestDiscordSession(b, &discordSession{})
 	b.getChannelConfigFn = func(guildID, channelID string) (*models.Channel, error) {
 		if guildID != config.GuildID || channelID != config.ChannelID {
 			return nil, fmt.Errorf("unexpected config lookup %s/%s", guildID, channelID)
@@ -10351,35 +10351,35 @@ func TestBackfillMissingTimerMessageExpiriesContinuesDeletingOlderPagesAfterOver
 		ConfigGeneration: configGeneration,
 	}
 
-	firstPage := make([]*legacyMessage, 0, MessageFetchBatchSize)
+	firstPage := make([]*discordMessage, 0, MessageFetchBatchSize)
 	for i := 0; i < MessageFetchBatchSize; i++ {
 		messageTime := now.Add(-time.Duration(i+1) * time.Second)
-		firstPage = append(firstPage, &legacyMessage{
+		firstPage = append(firstPage, &discordMessage{
 			ID:        snowflakeID(messageTime),
 			ChannelID: "channel-1",
-			Author:    &legacyUser{ID: fmt.Sprintf("user-%d", i+1)},
+			Author:    &discordUser{ID: fmt.Sprintf("user-%d", i+1)},
 		})
 	}
 	recentSecondPageTime := now.Add(-2 * time.Minute)
-	secondPage := make([]*legacyMessage, 0, MessageFetchBatchSize)
-	secondPage = append(secondPage, &legacyMessage{ID: snowflakeID(recentSecondPageTime), ChannelID: "channel-1", Author: &legacyUser{ID: "user-recent"}})
+	secondPage := make([]*discordMessage, 0, MessageFetchBatchSize)
+	secondPage = append(secondPage, &discordMessage{ID: snowflakeID(recentSecondPageTime), ChannelID: "channel-1", Author: &discordUser{ID: "user-recent"}})
 	for i := 0; i < MessageFetchBatchSize-1; i++ {
 		messageTime := now.Add(-(11*time.Minute + time.Duration(i)*time.Second))
-		secondPage = append(secondPage, &legacyMessage{
+		secondPage = append(secondPage, &discordMessage{
 			ID:        snowflakeID(messageTime),
 			ChannelID: "channel-1",
-			Author:    &legacyUser{ID: fmt.Sprintf("user-old-%d", i+1)},
+			Author:    &discordUser{ID: fmt.Sprintf("user-old-%d", i+1)},
 		})
 	}
-	thirdPage := []*legacyMessage{
-		{ID: snowflakeID(now.Add(-13 * time.Minute)), ChannelID: "channel-1", Author: &legacyUser{ID: "user-old-c"}},
-		{ID: snowflakeID(now.Add(-14 * time.Minute)), ChannelID: "channel-1", Author: &legacyUser{ID: "user-old-d"}},
+	thirdPage := []*discordMessage{
+		{ID: snowflakeID(now.Add(-13 * time.Minute)), ChannelID: "channel-1", Author: &discordUser{ID: "user-old-c"}},
+		{ID: snowflakeID(now.Add(-14 * time.Minute)), ChannelID: "channel-1", Author: &discordUser{ID: "user-old-d"}},
 	}
 
 	b := newTestBot()
 	b.cleanupNowFn = func() time.Time { return now }
 	fetchCalls := 0
-	b.fetchChannelMessagesPageFn = func(channelID, beforeID string) ([]*legacyMessage, error) {
+	b.fetchChannelMessagesPageFn = func(channelID, beforeID string) ([]*discordMessage, error) {
 		fetchCalls++
 		if channelID != "channel-1" {
 			return nil, fmt.Errorf("unexpected backfill channel %s", channelID)
@@ -10473,35 +10473,35 @@ func TestBackfillMissingTimerMessageExpiriesStopsDeleteOnlyContinuationWhenConfi
 		ConfigGeneration: configGeneration,
 	}
 
-	firstPage := make([]*legacyMessage, 0, MessageFetchBatchSize)
+	firstPage := make([]*discordMessage, 0, MessageFetchBatchSize)
 	for i := 0; i < MessageFetchBatchSize; i++ {
 		messageTime := now.Add(-time.Duration(i+1) * time.Second)
-		firstPage = append(firstPage, &legacyMessage{
+		firstPage = append(firstPage, &discordMessage{
 			ID:        snowflakeID(messageTime),
 			ChannelID: "channel-1",
-			Author:    &legacyUser{ID: fmt.Sprintf("user-%d", i+1)},
+			Author:    &discordUser{ID: fmt.Sprintf("user-%d", i+1)},
 		})
 	}
-	secondPage := make([]*legacyMessage, 0, MessageFetchBatchSize)
-	secondPage = append(secondPage, &legacyMessage{ID: snowflakeID(now.Add(-2 * time.Minute)), ChannelID: "channel-1", Author: &legacyUser{ID: "user-recent"}})
+	secondPage := make([]*discordMessage, 0, MessageFetchBatchSize)
+	secondPage = append(secondPage, &discordMessage{ID: snowflakeID(now.Add(-2 * time.Minute)), ChannelID: "channel-1", Author: &discordUser{ID: "user-recent"}})
 	for i := 0; i < MessageFetchBatchSize-1; i++ {
 		messageTime := now.Add(-(11*time.Minute + time.Duration(i)*time.Second))
-		secondPage = append(secondPage, &legacyMessage{
+		secondPage = append(secondPage, &discordMessage{
 			ID:        snowflakeID(messageTime),
 			ChannelID: "channel-1",
-			Author:    &legacyUser{ID: fmt.Sprintf("user-old-%d", i+1)},
+			Author:    &discordUser{ID: fmt.Sprintf("user-old-%d", i+1)},
 		})
 	}
-	thirdPage := []*legacyMessage{
-		{ID: snowflakeID(now.Add(-13 * time.Minute)), ChannelID: "channel-1", Author: &legacyUser{ID: "user-old-c"}},
-		{ID: snowflakeID(now.Add(-14 * time.Minute)), ChannelID: "channel-1", Author: &legacyUser{ID: "user-old-d"}},
+	thirdPage := []*discordMessage{
+		{ID: snowflakeID(now.Add(-13 * time.Minute)), ChannelID: "channel-1", Author: &discordUser{ID: "user-old-c"}},
+		{ID: snowflakeID(now.Add(-14 * time.Minute)), ChannelID: "channel-1", Author: &discordUser{ID: "user-old-d"}},
 	}
 
 	b := newTestBot()
 	b.cleanupNowFn = func() time.Time { return now }
 	fetchCalls := 0
 	configChanged := false
-	b.fetchChannelMessagesPageFn = func(channelID, beforeID string) ([]*legacyMessage, error) {
+	b.fetchChannelMessagesPageFn = func(channelID, beforeID string) ([]*discordMessage, error) {
 		fetchCalls++
 		if channelID != "channel-1" {
 			return nil, fmt.Errorf("unexpected backfill channel %s", channelID)
@@ -10608,34 +10608,34 @@ func TestBackfillMissingTimerMessageExpiriesStopsDeleteOnlyContinuationOnFullPag
 		ConfigGeneration: configGeneration,
 	}
 
-	firstPage := make([]*legacyMessage, 0, MessageFetchBatchSize)
+	firstPage := make([]*discordMessage, 0, MessageFetchBatchSize)
 	for i := 0; i < MessageFetchBatchSize; i++ {
 		messageTime := now.Add(-time.Duration(i+1) * time.Second)
-		firstPage = append(firstPage, &legacyMessage{
+		firstPage = append(firstPage, &discordMessage{
 			ID:        snowflakeID(messageTime),
 			ChannelID: "channel-1",
-			Author:    &legacyUser{ID: fmt.Sprintf("user-%d", i+1)},
+			Author:    &discordUser{ID: fmt.Sprintf("user-%d", i+1)},
 		})
 	}
 
-	secondPage := make([]*legacyMessage, 0, MessageFetchBatchSize)
-	secondPage = append(secondPage, &legacyMessage{ID: snowflakeID(now.Add(-2 * time.Minute)), ChannelID: "channel-1", Author: &legacyUser{ID: "user-recent"}})
+	secondPage := make([]*discordMessage, 0, MessageFetchBatchSize)
+	secondPage = append(secondPage, &discordMessage{ID: snowflakeID(now.Add(-2 * time.Minute)), ChannelID: "channel-1", Author: &discordUser{ID: "user-recent"}})
 	for i := 0; i < MessageFetchBatchSize-1; i++ {
 		messageTime := now.Add(-(11*time.Minute + time.Duration(i)*time.Second))
-		secondPage = append(secondPage, &legacyMessage{
+		secondPage = append(secondPage, &discordMessage{
 			ID:        snowflakeID(messageTime),
 			ChannelID: "channel-1",
-			Author:    &legacyUser{ID: fmt.Sprintf("user-old-%d", i+1)},
+			Author:    &discordUser{ID: fmt.Sprintf("user-old-%d", i+1)},
 		})
 	}
 
-	thirdPage := make([]*legacyMessage, 0, MessageFetchBatchSize)
+	thirdPage := make([]*discordMessage, 0, MessageFetchBatchSize)
 	for i := 0; i < MessageFetchBatchSize; i++ {
 		messageTime := now.Add(-(13*time.Minute + time.Duration(i)*time.Second))
-		thirdPage = append(thirdPage, &legacyMessage{
+		thirdPage = append(thirdPage, &discordMessage{
 			ID:        snowflakeID(messageTime),
 			ChannelID: "channel-1",
-			Author:    &legacyUser{ID: fmt.Sprintf("user-older-%d", i+1)},
+			Author:    &discordUser{ID: fmt.Sprintf("user-older-%d", i+1)},
 		})
 	}
 
@@ -10643,7 +10643,7 @@ func TestBackfillMissingTimerMessageExpiriesStopsDeleteOnlyContinuationOnFullPag
 	b.cleanupNowFn = func() time.Time { return now }
 	fetchCalls := 0
 	configChanged := false
-	b.fetchChannelMessagesPageFn = func(channelID, beforeID string) ([]*legacyMessage, error) {
+	b.fetchChannelMessagesPageFn = func(channelID, beforeID string) ([]*discordMessage, error) {
 		fetchCalls++
 		if channelID != "channel-1" {
 			return nil, fmt.Errorf("unexpected backfill channel %s", channelID)
@@ -10787,11 +10787,11 @@ func TestBackfillMissingTimerMessageExpiriesSkipsInsertWhenGuardedConfigNoLonger
 		t.Run(tc.name, func(t *testing.T) {
 			b := newTestBot()
 			b.cleanupNowFn = func() time.Time { return now }
-			b.fetchChannelMessagesPageFn = func(channelID, beforeID string) ([]*legacyMessage, error) {
+			b.fetchChannelMessagesPageFn = func(channelID, beforeID string) ([]*discordMessage, error) {
 				if channelID != "channel-1" || beforeID != "" {
 					return nil, fmt.Errorf("unexpected backfill fetch args: channel=%s beforeID=%s", channelID, beforeID)
 				}
-				return []*legacyMessage{{ID: recentMessageID, ChannelID: channelID, Author: &legacyUser{ID: "user-1"}}}, nil
+				return []*discordMessage{{ID: recentMessageID, ChannelID: channelID, Author: &discordUser{ID: "user-1"}}}, nil
 			}
 			unguardedCalls := 0
 			b.insertMissingMessageExpiryFn = func(*models.MessageExpiry) (bool, error) {
@@ -10822,13 +10822,13 @@ func TestBackfillMissingTimerMessageExpiriesStopsBeforeNextPageWhenConfigChanges
 	configGeneration := int64(7)
 	fetchCalls := 0
 	inserted := 0
-	firstPage := make([]*legacyMessage, 0, MessageFetchBatchSize)
+	firstPage := make([]*discordMessage, 0, MessageFetchBatchSize)
 	for i := 0; i < MessageFetchBatchSize; i++ {
 		messageTime := now.Add(-time.Duration(i+1) * time.Second)
-		firstPage = append(firstPage, &legacyMessage{
+		firstPage = append(firstPage, &discordMessage{
 			ID:        snowflakeID(messageTime),
 			ChannelID: "channel-1",
-			Author:    &legacyUser{ID: fmt.Sprintf("user-%d", i+1)},
+			Author:    &discordUser{ID: fmt.Sprintf("user-%d", i+1)},
 		})
 	}
 
@@ -10844,7 +10844,7 @@ func TestBackfillMissingTimerMessageExpiriesStopsBeforeNextPageWhenConfigChanges
 			ConfigGeneration: configGeneration + 1,
 		}, nil
 	}
-	b.fetchChannelMessagesPageFn = func(channelID, beforeID string) ([]*legacyMessage, error) {
+	b.fetchChannelMessagesPageFn = func(channelID, beforeID string) ([]*discordMessage, error) {
 		fetchCalls++
 		if channelID != "channel-1" {
 			return nil, fmt.Errorf("unexpected backfill channel %s", channelID)
@@ -10905,12 +10905,12 @@ func TestLoadPersistentDataTimerSchedulesQueueRecovery(t *testing.T) {
 			ConfigGeneration: 7,
 		}}, nil
 	}
-	b.fetchChannelMessagesPageFn = func(channelID, beforeID string) ([]*legacyMessage, error) {
+	b.fetchChannelMessagesPageFn = func(channelID, beforeID string) ([]*discordMessage, error) {
 		t.Fatal("startup should schedule timer queue recovery instead of fetching history inline")
 		return nil, nil
 	}
-	b.startTimerCleanupWorkerFn = func(*legacyChannel, int, time.Duration) error {
-		t.Fatal("timer queue recovery must not revive legacy timer sweep execution")
+	b.startTimerCleanupWorkerFn = func(*discordChannel, int, time.Duration) error {
+		t.Fatal("timer queue recovery must not revive discord timer sweep execution")
 		return nil
 	}
 	b.launchTimerStartupRestoreFn = func(guildID, channelID string, firstSweepDelay time.Duration) {
@@ -10953,8 +10953,8 @@ func TestPersistentDataRecoveryRetriesEnumerationAndSchedulesTimerQueueRecoveryA
 			}}, nil
 		}
 	}
-	b.startTimerCleanupWorkerFn = func(*legacyChannel, int, time.Duration) error {
-		t.Fatal("persistent data recovery must not revive legacy timer sweep execution")
+	b.startTimerCleanupWorkerFn = func(*discordChannel, int, time.Duration) error {
+		t.Fatal("persistent data recovery must not revive discord timer sweep execution")
 		return nil
 	}
 	b.launchTimerStartupRestoreFn = func(guildID, channelID string, firstSweepDelay time.Duration) {
@@ -11006,7 +11006,7 @@ func TestPersistentDataRecoveryRetriesEnumerationAndSchedulesTimerQueueRecoveryA
 func TestLoadPersistentDataSkipsInactiveRestoreWhenLiveConfigDivergesFromSnapshot(t *testing.T) {
 	snapshotLastActivity := normalizeTimestamp(time.Now().Add(-5 * time.Minute))
 	updatedLastActivity := normalizeTimestamp(snapshotLastActivity.Add(30 * time.Second))
-	channel := &legacyChannel{ID: "channel-1", GuildID: "guild-1", Name: "inactive-room"}
+	channel := &discordChannel{ID: "channel-1", GuildID: "guild-1", Name: "inactive-room"}
 	taskKey := fmt.Sprintf("%s:%s", channel.GuildID, channel.ID)
 
 	tests := []struct {
@@ -11035,16 +11035,16 @@ func TestLoadPersistentDataSkipsInactiveRestoreWhenLiveConfigDivergesFromSnapsho
 			b.getChannelConfigFn = func(string, string) (*models.Channel, error) {
 				return test.liveConfig, nil
 			}
-			b.getCachedChannelFn = func(channelID string) (*legacyChannel, error) {
+			b.getCachedChannelFn = func(channelID string) (*discordChannel, error) {
 				if channelID != channel.ID {
 					return nil, fmt.Errorf("unexpected channel lookup: %s", channelID)
 				}
 				return channel, nil
 			}
-			b.getChannelFn = func(channelID string) (*legacyChannel, error) {
+			b.getChannelFn = func(channelID string) (*discordChannel, error) {
 				return nil, fmt.Errorf("unexpected API fetch for %s", channelID)
 			}
-			b.startInactiveCleanupWorkerFn = func(*legacyChannel, int, *time.Time) error {
+			b.startInactiveCleanupWorkerFn = func(*discordChannel, int, *time.Time) error {
 				t.Fatal("stale inactive startup snapshot should not use inactive worker path")
 				return nil
 			}
@@ -11065,7 +11065,7 @@ func TestLoadPersistentDataSkipsInactiveRestoreWhenLiveConfigDivergesFromSnapsho
 
 func TestLoadPersistentDataRestoresInactiveRuntimeAfterTransientLookupFailure(t *testing.T) {
 	lastActivity := normalizeTimestamp(time.Now())
-	channel := &legacyChannel{ID: "inactive-restore", GuildID: "guild-1", Name: "inactive-restore"}
+	channel := &discordChannel{ID: "inactive-restore", GuildID: "guild-1", Name: "inactive-restore"}
 	lookupCalls := 0
 	restoreScheduled := make(chan struct {
 		guildID      string
@@ -11085,10 +11085,10 @@ func TestLoadPersistentDataRestoresInactiveRuntimeAfterTransientLookupFailure(t 
 			LastActivity: &lastActivity,
 		}}, nil
 	}
-	b.getCachedChannelFn = func(string) (*legacyChannel, error) {
+	b.getCachedChannelFn = func(string) (*discordChannel, error) {
 		return nil, fmt.Errorf("cache miss")
 	}
-	b.getChannelFn = func(channelID string) (*legacyChannel, error) {
+	b.getChannelFn = func(channelID string) (*discordChannel, error) {
 		lookupCalls++
 		if channelID != channel.ID {
 			return nil, fmt.Errorf("unexpected channel lookup: %s", channelID)
@@ -11110,7 +11110,7 @@ func TestLoadPersistentDataRestoresInactiveRuntimeAfterTransientLookupFailure(t 
 		default:
 		}
 	}
-	b.startInactiveCleanupWorkerFn = func(*legacyChannel, int, *time.Time) error {
+	b.startInactiveCleanupWorkerFn = func(*discordChannel, int, *time.Time) error {
 		t.Fatal("inactive startup restore retry should not use inactive worker path")
 		return nil
 	}
@@ -11162,10 +11162,10 @@ func TestLoadPersistentDataRetiresTerminalInactiveLookupFailure(t *testing.T) {
 					LastActivity: &lastActivity,
 				}}, nil
 			}
-			b.getCachedChannelFn = func(string) (*legacyChannel, error) {
+			b.getCachedChannelFn = func(string) (*discordChannel, error) {
 				return nil, fmt.Errorf("cache miss")
 			}
-			b.getChannelFn = func(string) (*legacyChannel, error) {
+			b.getChannelFn = func(string) (*discordChannel, error) {
 				lookupCalls++
 				return nil, test.err
 			}
@@ -11189,7 +11189,7 @@ func TestLoadPersistentDataRetiresTerminalInactiveLookupFailure(t *testing.T) {
 				t.Fatal("terminal inactive lookup failure should not schedule startup restore retries")
 				return false
 			}
-			b.startInactiveCleanupWorkerFn = func(*legacyChannel, int, *time.Time) error {
+			b.startInactiveCleanupWorkerFn = func(*discordChannel, int, *time.Time) error {
 				t.Fatal("inactive worker should not start when terminal lookup fails")
 				return nil
 			}
@@ -11234,10 +11234,10 @@ func TestLoadPersistentDataSkipsTerminalInactiveRetirementWhenGenerationAdvanced
 			ConfigGeneration: snapshotGeneration,
 		}}, nil
 	}
-	b.getCachedChannelFn = func(string) (*legacyChannel, error) {
+	b.getCachedChannelFn = func(string) (*discordChannel, error) {
 		return nil, fmt.Errorf("cache miss")
 	}
-	b.getChannelFn = func(string) (*legacyChannel, error) {
+	b.getChannelFn = func(string) (*discordChannel, error) {
 		lookupCalls++
 		return nil, terminalChannelLookupError(http.StatusNotFound, 10003, "Unknown Channel")
 	}
@@ -11264,7 +11264,7 @@ func TestLoadPersistentDataSkipsTerminalInactiveRetirementWhenGenerationAdvanced
 		t.Fatal("terminal inactive lookup failure should not schedule startup restore retries")
 		return false
 	}
-	b.startInactiveCleanupWorkerFn = func(*legacyChannel, int, *time.Time) error {
+	b.startInactiveCleanupWorkerFn = func(*discordChannel, int, *time.Time) error {
 		t.Fatal("inactive worker should not start when terminal lookup fails")
 		return nil
 	}
@@ -11287,7 +11287,7 @@ func TestLoadPersistentDataDoesNotRetryInactiveTerminalRetirementErrorsInline(t 
 	b := newTestBot()
 	failedLastActivity := normalizeTimestamp(time.Now())
 	restoredLastActivity := normalizeTimestamp(failedLastActivity.Add(5 * time.Minute))
-	restoredChannel := &legacyChannel{ID: "channel-2", GuildID: "guild-1", Name: "inactive-restore"}
+	restoredChannel := &discordChannel{ID: "channel-2", GuildID: "guild-1", Name: "inactive-restore"}
 	removeCalls := 0
 
 	b.getAllEnabledChannelsFn = func() ([]*models.Channel, error) {
@@ -11306,13 +11306,13 @@ func TestLoadPersistentDataDoesNotRetryInactiveTerminalRetirementErrorsInline(t 
 			return nil, fmt.Errorf("unexpected config lookup: %s/%s", guildID, channelID)
 		}
 	}
-	b.getCachedChannelFn = func(channelID string) (*legacyChannel, error) {
+	b.getCachedChannelFn = func(channelID string) (*discordChannel, error) {
 		if channelID == restoredChannel.ID {
 			return restoredChannel, nil
 		}
 		return nil, fmt.Errorf("cache miss")
 	}
-	b.getChannelFn = func(channelID string) (*legacyChannel, error) {
+	b.getChannelFn = func(channelID string) (*discordChannel, error) {
 		if channelID != "channel-1" {
 			return nil, fmt.Errorf("unexpected channel lookup: %s", channelID)
 		}
@@ -11338,7 +11338,7 @@ func TestLoadPersistentDataDoesNotRetryInactiveTerminalRetirementErrorsInline(t 
 		t.Fatal("terminal retirement DB errors during initial inactive scan should not retry inline")
 		return false
 	}
-	b.startInactiveCleanupWorkerFn = func(*legacyChannel, int, *time.Time) error {
+	b.startInactiveCleanupWorkerFn = func(*discordChannel, int, *time.Time) error {
 		t.Fatal("inactive startup restore should not use persistence-writing worker path")
 		return nil
 	}
@@ -11380,10 +11380,10 @@ func TestLoadPersistentDataStopsOnInactiveTerminalRetirementMiss(t *testing.T) {
 			LastActivity: &lastActivity,
 		}}, nil
 	}
-	b.getCachedChannelFn = func(string) (*legacyChannel, error) {
+	b.getCachedChannelFn = func(string) (*discordChannel, error) {
 		return nil, fmt.Errorf("cache miss")
 	}
-	b.getChannelFn = func(string) (*legacyChannel, error) {
+	b.getChannelFn = func(string) (*discordChannel, error) {
 		return nil, terminalChannelLookupError(http.StatusNotFound, 10003, "Unknown Channel")
 	}
 	b.removeChannelConfigIfMatchesFn = func(guildID, channelID, expectedMode string, expectedInterval int, expectedLastActivity *time.Time) (bool, error) {
@@ -11406,7 +11406,7 @@ func TestLoadPersistentDataStopsOnInactiveTerminalRetirementMiss(t *testing.T) {
 		t.Fatal("terminal inactive retirement miss should not schedule startup restore retries")
 		return false
 	}
-	b.startInactiveCleanupWorkerFn = func(*legacyChannel, int, *time.Time) error {
+	b.startInactiveCleanupWorkerFn = func(*discordChannel, int, *time.Time) error {
 		t.Fatal("inactive worker should not start when terminal lookup retirement misses")
 		return nil
 	}
@@ -11428,7 +11428,7 @@ func TestLoadPersistentDataStopsOnInactiveTerminalRetirementMiss(t *testing.T) {
 
 func TestLoadPersistentDataDoesNotClobberExistingRuntimeDuringInactiveRestore(t *testing.T) {
 	lastActivity := normalizeTimestamp(time.Now())
-	channel := &legacyChannel{ID: "channel-1", GuildID: "guild-1", Name: "inactive-room"}
+	channel := &discordChannel{ID: "channel-1", GuildID: "guild-1", Name: "inactive-room"}
 	taskKey := fmt.Sprintf("%s:%s", channel.GuildID, channel.ID)
 	cancelled := 0
 	existingTask := &CleanupTask{
@@ -11455,17 +11455,17 @@ func TestLoadPersistentDataDoesNotClobberExistingRuntimeDuringInactiveRestore(t 
 	b.getChannelConfigFn = func(guildID, channelID string) (*models.Channel, error) {
 		return &models.Channel{GuildID: guildID, ChannelID: channelID, Enabled: true, Option: CleanupModeInactive, Interval: 300, LastActivity: &lastActivity}, nil
 	}
-	b.getCachedChannelFn = func(channelID string) (*legacyChannel, error) {
+	b.getCachedChannelFn = func(channelID string) (*discordChannel, error) {
 		if channelID != channel.ID {
 			return nil, fmt.Errorf("unexpected channel lookup: %s", channelID)
 		}
 		return channel, nil
 	}
-	b.getChannelFn = func(string) (*legacyChannel, error) {
+	b.getChannelFn = func(string) (*discordChannel, error) {
 		t.Fatal("API lookup should not be needed when cached channel lookup succeeds")
 		return nil, nil
 	}
-	b.startInactiveCleanupWorkerFn = func(*legacyChannel, int, *time.Time) error {
+	b.startInactiveCleanupWorkerFn = func(*discordChannel, int, *time.Time) error {
 		t.Fatal("inactive startup restore should not use inactive worker path")
 		return nil
 	}
@@ -11492,19 +11492,19 @@ func TestLoadPersistentDataSkipsUnknownMode(t *testing.T) {
 			Interval:  300,
 		}}, nil
 	}
-	b.getCachedChannelFn = func(channelID string) (*legacyChannel, error) {
+	b.getCachedChannelFn = func(channelID string) (*discordChannel, error) {
 		t.Fatalf("channel lookup should not happen for invalid mode %s", channelID)
 		return nil, nil
 	}
-	b.getChannelFn = func(channelID string) (*legacyChannel, error) {
+	b.getChannelFn = func(channelID string) (*discordChannel, error) {
 		t.Fatalf("API fetch should not happen for invalid mode %s", channelID)
 		return nil, nil
 	}
-	b.startInactiveCleanupWorkerFn = func(*legacyChannel, int, *time.Time) error {
+	b.startInactiveCleanupWorkerFn = func(*discordChannel, int, *time.Time) error {
 		t.Fatal("inactive worker should not start for invalid mode")
 		return nil
 	}
-	b.startTimerCleanupWorkerFn = func(*legacyChannel, int, time.Duration) error {
+	b.startTimerCleanupWorkerFn = func(*discordChannel, int, time.Duration) error {
 		t.Fatal("timer worker should not start for invalid mode")
 		return nil
 	}
@@ -11536,19 +11536,19 @@ func TestLoadPersistentDataSkipsInvalidIntervalBeforeChannelFetch(t *testing.T) 
 					Interval:  test.interval,
 				}}, nil
 			}
-			b.getCachedChannelFn = func(channelID string) (*legacyChannel, error) {
+			b.getCachedChannelFn = func(channelID string) (*discordChannel, error) {
 				t.Fatalf("cached channel lookup should not happen for %s", channelID)
 				return nil, nil
 			}
-			b.getChannelFn = func(channelID string) (*legacyChannel, error) {
+			b.getChannelFn = func(channelID string) (*discordChannel, error) {
 				t.Fatalf("API fetch should not happen for %s", channelID)
 				return nil, nil
 			}
-			b.startInactiveCleanupWorkerFn = func(*legacyChannel, int, *time.Time) error {
+			b.startInactiveCleanupWorkerFn = func(*discordChannel, int, *time.Time) error {
 				t.Fatal("inactive worker should not start for invalid interval")
 				return nil
 			}
-			b.startTimerCleanupWorkerFn = func(*legacyChannel, int, time.Duration) error {
+			b.startTimerCleanupWorkerFn = func(*discordChannel, int, time.Duration) error {
 				t.Fatal("timer worker should not start for invalid interval")
 				return nil
 			}
@@ -11561,7 +11561,7 @@ func TestLoadPersistentDataSkipsInvalidIntervalBeforeChannelFetch(t *testing.T) 
 }
 
 func TestLoadPersistentDataTimerSchedulesQueueRecoveryWithoutInlineLookup(t *testing.T) {
-	channel := &legacyChannel{ID: "timer-restore", GuildID: "guild-1", Name: "timer-restore"}
+	channel := &discordChannel{ID: "timer-restore", GuildID: "guild-1", Name: "timer-restore"}
 	scheduled := false
 
 	b := newTestBot()
@@ -11575,7 +11575,7 @@ func TestLoadPersistentDataTimerSchedulesQueueRecoveryWithoutInlineLookup(t *tes
 		}}, nil
 	}
 	b.cleanupWaitFn = func(ctx context.Context, delay time.Duration) bool {
-		t.Fatal("timer startup should not wait on legacy restore retries")
+		t.Fatal("timer startup should not wait on discord restore retries")
 		return false
 	}
 	b.launchTimerStartupRestoreFn = func(guildID, channelID string, firstSweepDelay time.Duration) {
@@ -11611,20 +11611,20 @@ func TestLoadPersistentDataMultipleTimerConfigsUseExpiryWorkerOnly(t *testing.T)
 	b.getAllEnabledChannelsFn = func() ([]*models.Channel, error) {
 		return channels, nil
 	}
-	b.getCachedChannelFn = func(channelID string) (*legacyChannel, error) {
+	b.getCachedChannelFn = func(channelID string) (*discordChannel, error) {
 		lookupCalls++
 		return nil, fmt.Errorf("unexpected timer channel lookup: %s", channelID)
 	}
-	b.getChannelFn = func(channelID string) (*legacyChannel, error) {
+	b.getChannelFn = func(channelID string) (*discordChannel, error) {
 		lookupCalls++
 		return nil, fmt.Errorf("unexpected timer API lookup: %s", channelID)
 	}
-	b.startTimerCleanupWorkerFn = func(channel *legacyChannel, interval int, firstSweepDelay time.Duration) error {
+	b.startTimerCleanupWorkerFn = func(channel *discordChannel, interval int, firstSweepDelay time.Duration) error {
 		timerStarts++
 		return nil
 	}
 	b.cleanupWaitFn = func(_ context.Context, delay time.Duration) bool {
-		t.Fatal("timer startup should not run legacy retry waits")
+		t.Fatal("timer startup should not run discord retry waits")
 		return false
 	}
 	b.launchTimerStartupRestoreFn = func(guildID, channelID string, firstSweepDelay time.Duration) {
@@ -11635,7 +11635,7 @@ func TestLoadPersistentDataMultipleTimerConfigsUseExpiryWorkerOnly(t *testing.T)
 		t.Fatalf("loadPersistentData returned error: %v", err)
 	}
 	if timerStarts != 0 {
-		t.Fatalf("expected no legacy timer starts for multiple configs, got %d", timerStarts)
+		t.Fatalf("expected no discord timer starts for multiple configs, got %d", timerStarts)
 	}
 	if lookupCalls != 0 {
 		t.Fatalf("expected no timer channel lookups for multiple configs, got %d", lookupCalls)
@@ -11680,8 +11680,8 @@ func TestLoadPersistentDataBoundsConcurrentTimerQueueRecoveryLaunches(t *testing
 		atomic.AddInt32(&current, -1)
 		return &models.Channel{GuildID: guildID, ChannelID: channelID, Enabled: true, Option: CleanupModeTimer, Interval: 600}, nil
 	}
-	b.startTimerCleanupWorkerFn = func(*legacyChannel, int, time.Duration) error {
-		t.Fatal("timer queue recovery must not revive legacy timer sweep execution")
+	b.startTimerCleanupWorkerFn = func(*discordChannel, int, time.Duration) error {
+		t.Fatal("timer queue recovery must not revive discord timer sweep execution")
 		return nil
 	}
 
@@ -11741,13 +11741,13 @@ func TestLoadPersistentDataRetiresTerminalTimerLookupFailure(t *testing.T) {
 					Interval:  600,
 				}}, nil
 			}
-			b.getCachedChannelFn = func(string) (*legacyChannel, error) {
+			b.getCachedChannelFn = func(string) (*discordChannel, error) {
 				return nil, fmt.Errorf("cache miss")
 			}
 			b.getChannelConfigFn = func(guildID, channelID string) (*models.Channel, error) {
 				return &models.Channel{GuildID: guildID, ChannelID: channelID, Enabled: true, Option: CleanupModeTimer, Interval: 600}, nil
 			}
-			b.getChannelFn = func(string) (*legacyChannel, error) {
+			b.getChannelFn = func(string) (*discordChannel, error) {
 				lookupCalls++
 				return nil, test.err
 			}
@@ -11768,7 +11768,7 @@ func TestLoadPersistentDataRetiresTerminalTimerLookupFailure(t *testing.T) {
 				t.Fatal("terminal timer lookup failure should not schedule startup restore retries")
 				return false
 			}
-			b.startTimerCleanupWorkerFn = func(*legacyChannel, int, time.Duration) error {
+			b.startTimerCleanupWorkerFn = func(*discordChannel, int, time.Duration) error {
 				t.Fatal("timer worker should not start when terminal lookup fails")
 				return nil
 			}
@@ -11780,7 +11780,7 @@ func TestLoadPersistentDataRetiresTerminalTimerLookupFailure(t *testing.T) {
 				t.Fatalf("expected timer startup to skip channel lookup entirely, got %d lookups", lookupCalls)
 			}
 			if removed != 0 {
-				t.Fatalf("expected timer startup to avoid legacy retirement path, got %d removals", removed)
+				t.Fatalf("expected timer startup to avoid discord retirement path, got %d removals", removed)
 			}
 
 			b.cleanupTasksMux.RLock()
@@ -11802,7 +11802,7 @@ func TestLoadPersistentDataContinuesAfterTerminalTimerRetirementFailure(t *testi
 			{GuildID: "guild-1", ChannelID: "channel-2", Enabled: true, Option: CleanupModeTimer, Interval: 600},
 		}, nil
 	}
-	b.getCachedChannelFn = func(string) (*legacyChannel, error) {
+	b.getCachedChannelFn = func(string) (*discordChannel, error) {
 		return nil, fmt.Errorf("cache miss")
 	}
 	b.getChannelConfigFn = func(guildID, channelID string) (*models.Channel, error) {
@@ -11814,16 +11814,16 @@ func TestLoadPersistentDataContinuesAfterTerminalTimerRetirementFailure(t *testi
 		}
 		return true, nil
 	}
-	b.getChannelFn = func(channelID string) (*legacyChannel, error) {
+	b.getChannelFn = func(channelID string) (*discordChannel, error) {
 		if channelID == "channel-1" {
 			return nil, terminalChannelLookupError(http.StatusNotFound, 10003, "Unknown Channel")
 		}
 		if channelID == "channel-2" {
-			return &legacyChannel{ID: "channel-2", GuildID: "guild-1", Name: "general"}, nil
+			return &discordChannel{ID: "channel-2", GuildID: "guild-1", Name: "general"}, nil
 		}
 		return nil, fmt.Errorf("unexpected channel lookup: %s", channelID)
 	}
-	b.startTimerCleanupWorkerFn = func(channel *legacyChannel, interval int, firstSweepDelay time.Duration) error {
+	b.startTimerCleanupWorkerFn = func(channel *discordChannel, interval int, firstSweepDelay time.Duration) error {
 		started++
 		if channel.ID != "channel-2" {
 			return fmt.Errorf("unexpected started channel: %s", channel.ID)
@@ -11842,7 +11842,7 @@ func TestLoadPersistentDataContinuesAfterTerminalTimerRetirementFailure(t *testi
 		t.Fatalf("loadPersistentData returned error: %v", err)
 	}
 	if started != 0 {
-		t.Fatalf("expected timer configs to avoid legacy starts entirely, got %d starts", started)
+		t.Fatalf("expected timer configs to avoid discord starts entirely, got %d starts", started)
 	}
 }
 
@@ -11852,7 +11852,7 @@ func TestLoadPersistentDataRetriesRecoverableTimerLookupFailure(t *testing.T) {
 		err  error
 	}{
 		{name: "missing access", err: terminalChannelLookupError(http.StatusForbidden, 50001, "Missing Access")},
-		{name: "forbidden without Discord code", err: &legacyRESTError{Response: &http.Response{StatusCode: http.StatusForbidden}}},
+		{name: "forbidden without Discord code", err: &discordRESTError{Response: &http.Response{StatusCode: http.StatusForbidden}}},
 	}
 
 	for _, test := range tests {
@@ -11872,10 +11872,10 @@ func TestLoadPersistentDataRetriesRecoverableTimerLookupFailure(t *testing.T) {
 			b.getChannelConfigFn = func(guildID, channelID string) (*models.Channel, error) {
 				return &models.Channel{GuildID: guildID, ChannelID: channelID, Enabled: true, Option: CleanupModeTimer, Interval: 600}, nil
 			}
-			b.getCachedChannelFn = func(string) (*legacyChannel, error) {
+			b.getCachedChannelFn = func(string) (*discordChannel, error) {
 				return nil, fmt.Errorf("cache miss")
 			}
-			b.getChannelFn = func(string) (*legacyChannel, error) {
+			b.getChannelFn = func(string) (*discordChannel, error) {
 				lookupCalls.Add(1)
 				return nil, test.err
 			}
@@ -11886,7 +11886,7 @@ func TestLoadPersistentDataRetriesRecoverableTimerLookupFailure(t *testing.T) {
 				}
 				return false
 			}
-			b.startTimerCleanupWorkerFn = func(*legacyChannel, int, time.Duration) error {
+			b.startTimerCleanupWorkerFn = func(*discordChannel, int, time.Duration) error {
 				t.Fatal("timer worker should not start while lookup remains inaccessible")
 				return nil
 			}
@@ -11931,7 +11931,7 @@ func TestNormalizePersistedCleanupConfigRejectsOverMaxTimerTTL(t *testing.T) {
 	}
 }
 
-func TestLoadPersistentDataDisablesLegacyTimerAboveTenMinutes(t *testing.T) {
+func TestLoadPersistentDataDisablesDiscordTimerAboveTenMinutes(t *testing.T) {
 	b := newTestBot()
 	var retired bool
 	var retiredGuildID, retiredChannelID string
@@ -11940,7 +11940,7 @@ func TestLoadPersistentDataDisablesLegacyTimerAboveTenMinutes(t *testing.T) {
 	b.getAllEnabledChannelsFn = func() ([]*models.Channel, error) {
 		return []*models.Channel{{
 			GuildID:          "guild-1",
-			ChannelID:        "timer-legacy",
+			ChannelID:        "timer-discord",
 			Enabled:          true,
 			Option:           CleanupModeTimer,
 			Interval:         models.TimerCleanupMaximumIntervalSeconds + 1,
@@ -11957,16 +11957,16 @@ func TestLoadPersistentDataDisablesLegacyTimerAboveTenMinutes(t *testing.T) {
 		}
 		return true, nil
 	}
-	b.getCachedChannelFn = func(string) (*legacyChannel, error) {
-		t.Fatal("legacy timer cleanup should retire before channel lookup")
+	b.getCachedChannelFn = func(string) (*discordChannel, error) {
+		t.Fatal("discord timer cleanup should retire before channel lookup")
 		return nil, nil
 	}
-	b.getChannelFn = func(string) (*legacyChannel, error) {
-		t.Fatal("legacy timer cleanup should retire before channel lookup")
+	b.getChannelFn = func(string) (*discordChannel, error) {
+		t.Fatal("discord timer cleanup should retire before channel lookup")
 		return nil, nil
 	}
-	b.startTimerCleanupWorkerFn = func(*legacyChannel, int, time.Duration) error {
-		t.Fatal("legacy timer cleanup should not start a worker")
+	b.startTimerCleanupWorkerFn = func(*discordChannel, int, time.Duration) error {
+		t.Fatal("discord timer cleanup should not start a worker")
 		return nil
 	}
 
@@ -11974,13 +11974,13 @@ func TestLoadPersistentDataDisablesLegacyTimerAboveTenMinutes(t *testing.T) {
 		t.Fatalf("loadPersistentData returned error: %v", err)
 	}
 	if !retired {
-		t.Fatal("expected legacy timer config to be retired during startup")
+		t.Fatal("expected discord timer config to be retired during startup")
 	}
-	if retiredGuildID != "guild-1" || retiredChannelID != "timer-legacy" {
+	if retiredGuildID != "guild-1" || retiredChannelID != "timer-discord" {
 		t.Fatalf("unexpected retired config target: %s/%s", retiredGuildID, retiredChannelID)
 	}
 	if retiredInterval != models.TimerCleanupMaximumIntervalSeconds+1 {
-		t.Fatalf("expected legacy timer interval %d, got %d", models.TimerCleanupMaximumIntervalSeconds+1, retiredInterval)
+		t.Fatalf("expected discord timer interval %d, got %d", models.TimerCleanupMaximumIntervalSeconds+1, retiredInterval)
 	}
 }
 
@@ -12000,7 +12000,7 @@ func TestOnMessageCreateUpdatesInactiveLastActivity(t *testing.T) {
 			Interval:  300,
 		}, nil
 	}
-	b.getChannelFn = func(channelID string) (*legacyChannel, error) {
+	b.getChannelFn = func(channelID string) (*discordChannel, error) {
 		t.Fatalf("channel fetch should not be needed when GuildID is present for %s", channelID)
 		return nil, nil
 	}
@@ -12021,10 +12021,10 @@ func TestOnMessageCreateUpdatesInactiveLastActivity(t *testing.T) {
 		return nil
 	}
 
-	b.onMessageCreate(nil, &legacyMessageCreate{Message: &legacyMessage{
+	b.onMessageCreate(&discordMessageCreate{Message: &discordMessage{
 		GuildID:   "guild-1",
 		ChannelID: "channel-1",
-		Author:    &legacyUser{ID: "user-1"},
+		Author:    &discordUser{ID: "user-1"},
 	}})
 
 	if updates != 1 {
@@ -12091,11 +12091,11 @@ func TestOnMessageCreateEnqueueTimerExpiry(t *testing.T) {
 		return true, nil
 	}
 
-	b.onMessageCreate(nil, &legacyMessageCreate{Message: &legacyMessage{
+	b.onMessageCreate(&discordMessageCreate{Message: &discordMessage{
 		GuildID:   "guild-1",
 		ChannelID: "channel-1",
 		ID:        messageID,
-		Author:    &legacyUser{ID: "user-1"},
+		Author:    &discordUser{ID: "user-1"},
 	}})
 
 	if inserts != 1 {
@@ -12105,11 +12105,11 @@ func TestOnMessageCreateEnqueueTimerExpiry(t *testing.T) {
 
 func TestOnMessageCreateSkipsRecoveryWhenGuildIDRemainsEmpty(t *testing.T) {
 	b := newTestBot()
-	b.getChannelFn = func(channelID string) (*legacyChannel, error) {
+	b.getChannelFn = func(channelID string) (*discordChannel, error) {
 		if channelID != "channel-1" {
 			t.Fatalf("unexpected channel lookup: %s", channelID)
 		}
-		return &legacyChannel{ID: channelID}, nil
+		return &discordChannel{ID: channelID}, nil
 	}
 	b.getChannelConfigFn = func(string, string) (*models.Channel, error) {
 		t.Fatal("message create should skip config lookup when guild ID remains empty after channel lookup")
@@ -12120,10 +12120,10 @@ func TestOnMessageCreateSkipsRecoveryWhenGuildIDRemainsEmpty(t *testing.T) {
 		return false
 	}
 
-	b.onMessageCreate(nil, &legacyMessageCreate{Message: &legacyMessage{
+	b.onMessageCreate(&discordMessageCreate{Message: &discordMessage{
 		ChannelID: "channel-1",
 		ID:        snowflakeID(time.Date(2026, time.March, 15, 12, 34, 56, 0, time.UTC)),
-		Author:    &legacyUser{ID: "user-1"},
+		Author:    &discordUser{ID: "user-1"},
 	}})
 
 	b.messageCreateRecoveriesMux.Lock()
@@ -12161,15 +12161,15 @@ func TestOnMessageCreateEnqueueFailureLaunchesTimerQueueRecovery(t *testing.T) {
 			t.Fatalf("unexpected recovery launch target: %s/%s", guildID, channelID)
 		}
 		if firstSweepDelay != 0 {
-			t.Fatalf("expected queue recovery launch to ignore legacy sweep delay, got %v", firstSweepDelay)
+			t.Fatalf("expected queue recovery launch to ignore discord sweep delay, got %v", firstSweepDelay)
 		}
 	}
 
-	b.onMessageCreate(nil, &legacyMessageCreate{Message: &legacyMessage{
+	b.onMessageCreate(&discordMessageCreate{Message: &discordMessage{
 		GuildID:   "guild-1",
 		ChannelID: "channel-1",
 		ID:        messageID,
-		Author:    &legacyUser{ID: "user-1"},
+		Author:    &discordUser{ID: "user-1"},
 	}})
 
 	if launches != 1 {
@@ -12218,11 +12218,11 @@ func TestOnMessageCreateConfigLookupFailureRecoversAffectedTimerChannelOnly(t *t
 		}
 	}
 
-	b.onMessageCreate(nil, &legacyMessageCreate{Message: &legacyMessage{
+	b.onMessageCreate(&discordMessageCreate{Message: &discordMessage{
 		GuildID:   "guild-1",
 		ChannelID: "channel-1",
 		ID:        messageID,
-		Author:    &legacyUser{ID: "user-1"},
+		Author:    &discordUser{ID: "user-1"},
 	}})
 
 	select {
@@ -12291,11 +12291,11 @@ func TestOnMessageCreateConfigLookupFailureRecoversInactiveLastActivity(t *testi
 		return nil
 	}
 
-	b.onMessageCreate(nil, &legacyMessageCreate{Message: &legacyMessage{
+	b.onMessageCreate(&discordMessageCreate{Message: &discordMessage{
 		GuildID:   "guild-1",
 		ChannelID: "channel-1",
 		ID:        messageID,
-		Author:    &legacyUser{ID: "user-1"},
+		Author:    &discordUser{ID: "user-1"},
 	}})
 
 	select {
@@ -12359,11 +12359,11 @@ func TestOnMessageCreateConfigLookupFailureCoalescesTimerRecoveryPerChannel(t *t
 		launches.Add(1)
 	}
 
-	b.onMessageCreate(nil, &legacyMessageCreate{Message: &legacyMessage{
+	b.onMessageCreate(&discordMessageCreate{Message: &discordMessage{
 		GuildID:   "guild-1",
 		ChannelID: "channel-1",
 		ID:        firstMessageID,
-		Author:    &legacyUser{ID: "user-1"},
+		Author:    &discordUser{ID: "user-1"},
 	}})
 
 	select {
@@ -12372,11 +12372,11 @@ func TestOnMessageCreateConfigLookupFailureCoalescesTimerRecoveryPerChannel(t *t
 		t.Fatal("expected first scoped recovery to enter retry wait")
 	}
 
-	b.onMessageCreate(nil, &legacyMessageCreate{Message: &legacyMessage{
+	b.onMessageCreate(&discordMessageCreate{Message: &discordMessage{
 		GuildID:   "guild-1",
 		ChannelID: "channel-1",
 		ID:        secondMessageID,
-		Author:    &legacyUser{ID: "user-1"},
+		Author:    &discordUser{ID: "user-1"},
 	}})
 
 	close(releaseWait)
@@ -12435,11 +12435,11 @@ func TestOnMessageCreateConfigChangeBeforeGuardedInsertLaunchesTimerQueueRecover
 		}
 	}
 
-	b.onMessageCreate(nil, &legacyMessageCreate{Message: &legacyMessage{
+	b.onMessageCreate(&discordMessageCreate{Message: &discordMessage{
 		GuildID:   "guild-1",
 		ChannelID: "channel-1",
 		ID:        messageID,
-		Author:    &legacyUser{ID: "user-1"},
+		Author:    &discordUser{ID: "user-1"},
 	}})
 
 	if inserts != 1 {
@@ -12529,11 +12529,11 @@ func TestOnMessageCreateUsesSnowflakeTimestamp(t *testing.T) {
 		return nil
 	}
 
-	b.onMessageCreate(nil, &legacyMessageCreate{Message: &legacyMessage{
+	b.onMessageCreate(&discordMessageCreate{Message: &discordMessage{
 		GuildID:   "guild-1",
 		ChannelID: "channel-1",
 		ID:        messageID,
-		Author:    &legacyUser{ID: "user-1"},
+		Author:    &discordUser{ID: "user-1"},
 	}})
 }
 
@@ -12556,11 +12556,11 @@ func TestOnMessageCreateSkipsInactive(t *testing.T) {
 		return nil
 	}
 
-	b.onMessageCreate(nil, &legacyMessageCreate{Message: &legacyMessage{
+	b.onMessageCreate(&discordMessageCreate{Message: &discordMessage{
 		GuildID:   "guild-1",
 		ChannelID: "channel-1",
 		ID:        snowflakeID(time.Date(2026, time.March, 15, 12, 34, 56, 0, time.UTC)),
-		Author:    &legacyUser{ID: "user-1"},
+		Author:    &discordUser{ID: "user-1"},
 	}})
 }
 
@@ -12606,11 +12606,11 @@ func TestOnMessageCreateEnqueuesThirdPartyBotTimerExpiry(t *testing.T) {
 		return nil
 	}
 
-	b.onMessageCreate(nil, &legacyMessageCreate{Message: &legacyMessage{
+	b.onMessageCreate(&discordMessageCreate{Message: &discordMessage{
 		GuildID:   "guild-1",
 		ChannelID: "channel-1",
 		ID:        messageID,
-		Author:    &legacyUser{ID: "bot-1", Bot: true},
+		Author:    &discordUser{ID: "bot-1", Bot: true},
 	}})
 
 	if inserts != 1 {
@@ -12620,7 +12620,7 @@ func TestOnMessageCreateEnqueuesThirdPartyBotTimerExpiry(t *testing.T) {
 
 func TestOnMessageCreateSkipsSelfAuthoredBotTimerExpiry(t *testing.T) {
 	b := newTestBot()
-	bindTestDiscordSession(b, &legacySession{State: &legacyState{Ready: legacyReady{User: &legacyUser{ID: "bot-1"}}}})
+	bindTestDiscordSession(b, &discordSession{State: &discordState{Ready: discordReady{User: &discordUser{ID: "bot-1"}}}})
 	configLookups := 0
 	b.getChannelConfigFn = func(guildID, channelID string) (*models.Channel, error) {
 		configLookups++
@@ -12635,11 +12635,11 @@ func TestOnMessageCreateSkipsSelfAuthoredBotTimerExpiry(t *testing.T) {
 		return nil
 	}
 
-	b.onMessageCreate(nil, &legacyMessageCreate{Message: &legacyMessage{
+	b.onMessageCreate(&discordMessageCreate{Message: &discordMessage{
 		GuildID:   "guild-1",
 		ChannelID: "channel-1",
 		ID:        snowflakeID(time.Date(2026, time.March, 15, 12, 34, 56, 123000000, time.UTC)),
-		Author:    &legacyUser{ID: "bot-1", Bot: true},
+		Author:    &discordUser{ID: "bot-1", Bot: true},
 	}})
 
 	if configLookups != 0 {
@@ -12663,12 +12663,13 @@ func TestOnMessageCreateSkipsSelfAuthoredBotTimerExpiryUsingHandlerSession(t *te
 		return nil
 	}
 
-	session := &legacySession{State: &legacyState{Ready: legacyReady{User: &legacyUser{ID: "bot-1"}}}}
-	b.onMessageCreate(session, &legacyMessageCreate{Message: &legacyMessage{
+	session := &discordSession{State: &discordState{Ready: discordReady{User: &discordUser{ID: "bot-1"}}}}
+	bindTestDiscordSession(b, session)
+	b.onMessageCreate(&discordMessageCreate{Message: &discordMessage{
 		GuildID:   "guild-1",
 		ChannelID: "channel-1",
 		ID:        snowflakeID(time.Date(2026, time.March, 15, 12, 34, 56, 123000000, time.UTC)),
-		Author:    &legacyUser{ID: "bot-1", Bot: true},
+		Author:    &discordUser{ID: "bot-1", Bot: true},
 	}})
 
 	if configLookups != 0 {
@@ -12701,11 +12702,11 @@ func TestOnMessageCreateBotInactiveMessageSkipsLastActivityUpdate(t *testing.T) 
 		return nil
 	}
 
-	b.onMessageCreate(nil, &legacyMessageCreate{Message: &legacyMessage{
+	b.onMessageCreate(&discordMessageCreate{Message: &discordMessage{
 		GuildID:   "guild-1",
 		ChannelID: "channel-1",
 		ID:        snowflakeID(time.Date(2026, time.March, 15, 12, 34, 56, 0, time.UTC)),
-		Author:    &legacyUser{ID: "bot-1", Bot: true},
+		Author:    &discordUser{ID: "bot-1", Bot: true},
 	}})
 
 	if configLookups != 1 {
@@ -12715,17 +12716,17 @@ func TestOnMessageCreateBotInactiveMessageSkipsLastActivityUpdate(t *testing.T) 
 
 func TestOnMessageCreateSelfBotTimerMessageWithoutGuildIDResolvesChannelThenSkipsTimerExpiry(t *testing.T) {
 	b := newTestBot()
-	bindTestDiscordSession(b, &legacySession{State: &legacyState{Ready: legacyReady{User: &legacyUser{ID: "bot-1"}}}})
+	bindTestDiscordSession(b, &discordSession{State: &discordState{Ready: discordReady{User: &discordUser{ID: "bot-1"}}}})
 	messageTime := time.Date(2026, time.March, 15, 12, 35, 56, 0, time.UTC)
 	messageID := snowflakeID(messageTime)
 	channelLookups := 0
 	configLookups := 0
-	b.getChannelFn = func(channelID string) (*legacyChannel, error) {
+	b.getChannelFn = func(channelID string) (*discordChannel, error) {
 		channelLookups++
 		if channelID != "channel-1" {
 			t.Fatalf("unexpected channel lookup: %s", channelID)
 		}
-		return &legacyChannel{ID: channelID, GuildID: "guild-1"}, nil
+		return &discordChannel{ID: channelID, GuildID: "guild-1"}, nil
 	}
 	b.getChannelConfigFn = func(guildID, channelID string) (*models.Channel, error) {
 		configLookups++
@@ -12749,10 +12750,10 @@ func TestOnMessageCreateSelfBotTimerMessageWithoutGuildIDResolvesChannelThenSkip
 		return nil
 	}
 
-	b.onMessageCreate(nil, &legacyMessageCreate{Message: &legacyMessage{
+	b.onMessageCreate(&discordMessageCreate{Message: &discordMessage{
 		ChannelID: "channel-1",
 		ID:        messageID,
-		Author:    &legacyUser{ID: "bot-1", Bot: true},
+		Author:    &discordUser{ID: "bot-1", Bot: true},
 	}})
 
 	if channelLookups != 1 {
@@ -12770,17 +12771,16 @@ func TestCreateFollowupMessageEnqueueTimerExpiry(t *testing.T) {
 	inserts := 0
 
 	b := newTestBot()
-	b.createFollowupMessageFn = func(_ *legacySession, gotInteraction *legacyInteractionCreate, wait bool, params *legacyWebhookParams) (*legacyMessage, error) {
-		if gotInteraction == nil || gotInteraction.ChannelID != "channel-1" || gotInteraction.GuildID != "guild-1" {
-			t.Fatalf("unexpected interaction payload: %+v", gotInteraction)
-		}
+	b.createFollowupMessageHandleFn = func(_ commandInteractionHandle, wait bool, spec commandMessageSpec) (*discordMessage, error) {
+		params := spec.discordWebhookParams()
+		_ = params
 		if !wait {
 			t.Fatal("expected followup send to request wait=true")
 		}
 		if params == nil || params.Flags != 0 {
 			t.Fatalf("expected non-ephemeral followup params, got %+v", params)
 		}
-		return &legacyMessage{ID: messageID}, nil
+		return &discordMessage{ID: messageID}, nil
 	}
 	b.getChannelConfigFn = func(guildID, channelID string) (*models.Channel, error) {
 		if guildID != "guild-1" || channelID != "channel-1" {
@@ -12795,7 +12795,7 @@ func TestCreateFollowupMessageEnqueueTimerExpiry(t *testing.T) {
 			ConfigGeneration: configGeneration,
 		}, nil
 	}
-	b.getChannelFn = func(channelID string) (*legacyChannel, error) {
+	b.getChannelFn = func(channelID string) (*discordChannel, error) {
 		t.Fatalf("channel fetch should not be needed when interaction guild ID is present for %s", channelID)
 		return nil, nil
 	}
@@ -12837,10 +12837,10 @@ func TestCreateFollowupMessageEnqueueTimerExpiry(t *testing.T) {
 		return true, nil
 	}
 
-	message, err := b.createFollowupMessageHandle(newCommandInteractionHandleWithIdentity(&legacyInteractionCreate{Interaction: &legacyInteraction{
+	message, err := b.createFollowupMessageHandle(newCommandInteractionHandleWithIdentity(&discordInteractionCreate{Interaction: &discordInteraction{
 		GuildID:   "guild-1",
 		ChannelID: "channel-1",
-	}}, ""), true, &legacyWebhookParams{})
+	}}, ""), true, commandMessageSpec{})
 	if err != nil {
 		t.Fatalf("createFollowupMessage returned error: %v", err)
 	}
@@ -12852,73 +12852,57 @@ func TestCreateFollowupMessageEnqueueTimerExpiry(t *testing.T) {
 	}
 }
 
-func TestRespondToInteractionUsesResolvedSession(t *testing.T) {
+func TestRespondToInteractionUsesConfiguredHandler(t *testing.T) {
 	b := newTestBot()
-	resolved := &legacySession{}
-	bindTestDiscordSession(b, resolved)
 
-	b.interactionRespondFn = func(got *legacySession, gotInteraction *legacyInteractionCreate, response *legacyInteractionResponse) error {
-		if got != resolved {
-			t.Fatalf("expected resolved bot session, got %+v", got)
-		}
-		if gotInteraction == nil || gotInteraction.Interaction == nil {
-			t.Fatalf("expected interaction payload, got %+v", gotInteraction)
-		}
-		if response == nil || response.Type != legacyInteractionResponseDeferredMessageWithSource {
+	b.interactionRespondHandleFn = func(_ commandInteractionHandle, spec commandMessageSpec, responseType commandInteractionResponseType) error {
+		response := spec.discordInteractionResponse(responseType)
+		_ = response
+		if response == nil || response.Type != discordInteractionResponseDeferredMessageWithSource {
 			t.Fatalf("unexpected interaction response: %+v", response)
 		}
 		return nil
 	}
 
-	err := b.respondToInteractionHandle(newCommandInteractionHandleWithIdentity(&legacyInteractionCreate{Interaction: &legacyInteraction{}}, ""), &legacyInteractionResponse{
-		Type: legacyInteractionResponseDeferredMessageWithSource,
-	})
+	err := b.respondToInteractionHandle(newCommandInteractionHandleWithIdentity(&discordInteractionCreate{Interaction: &discordInteraction{}}, ""), commandMessageSpec{Ephemeral: true}, commandInteractionResponseDeferredMessage)
 	if err != nil {
 		t.Fatalf("respondToInteraction returned error: %v", err)
 	}
 }
 
-func TestRespondToInteractionReturnsErrorWithoutDiscordSession(t *testing.T) {
+func TestRespondToInteractionReturnsErrorWithoutHandler(t *testing.T) {
 	b := newTestBot()
 
-	err := b.respondToInteractionHandle(newCommandInteractionHandleWithIdentity(&legacyInteractionCreate{Interaction: &legacyInteraction{}}, ""), &legacyInteractionResponse{
-		Type: legacyInteractionResponseDeferredMessageWithSource,
-	})
-	if err == nil || !strings.Contains(err.Error(), "discord session is unavailable") {
-		t.Fatalf("expected discord session unavailable error, got %v", err)
+	err := b.respondToInteractionHandle(newCommandInteractionHandleWithIdentity(&discordInteractionCreate{Interaction: &discordInteraction{}}, ""), commandMessageSpec{Ephemeral: true}, commandInteractionResponseDeferredMessage)
+	if err == nil || !strings.Contains(err.Error(), "interaction response handler is unavailable") {
+		t.Fatalf("expected interaction handler unavailable error, got %v", err)
 	}
 }
 
-func TestCreateFollowupMessageUsesResolvedSession(t *testing.T) {
+func TestCreateFollowupMessageUsesConfiguredHandler(t *testing.T) {
 	b := newTestBot()
-	resolved := &legacySession{}
-	bindTestDiscordSession(b, resolved)
 	messageID := snowflakeID(time.Date(2026, time.March, 16, 10, 20, 0, 0, time.UTC))
 
-	b.createFollowupMessageFn = func(got *legacySession, gotInteraction *legacyInteractionCreate, wait bool, params *legacyWebhookParams) (*legacyMessage, error) {
-		if got != resolved {
-			t.Fatalf("expected resolved bot session, got %+v", got)
-		}
-		if gotInteraction == nil || gotInteraction.Interaction == nil {
-			t.Fatalf("expected interaction payload, got %+v", gotInteraction)
-		}
+	b.createFollowupMessageHandleFn = func(_ commandInteractionHandle, wait bool, spec commandMessageSpec) (*discordMessage, error) {
+		params := spec.discordWebhookParams()
+		_ = params
 		if !wait {
 			t.Fatal("expected wait=true")
 		}
-		if params == nil || params.Flags != legacyMessageFlagEphemeral {
+		if params == nil || params.Flags != discordMessageFlagEphemeral {
 			t.Fatalf("expected ephemeral params, got %+v", params)
 		}
-		return &legacyMessage{ID: messageID}, nil
+		return &discordMessage{ID: messageID}, nil
 	}
 	b.getChannelConfigFn = func(string, string) (*models.Channel, error) {
 		t.Fatal("ephemeral followups should skip config lookup")
 		return nil, nil
 	}
 
-	message, err := b.createFollowupMessageHandle(newCommandInteractionHandleWithIdentity(&legacyInteractionCreate{Interaction: &legacyInteraction{
+	message, err := b.createFollowupMessageHandle(newCommandInteractionHandleWithIdentity(&discordInteractionCreate{Interaction: &discordInteraction{
 		GuildID:   "guild-1",
 		ChannelID: "channel-1",
-	}}, ""), true, &legacyWebhookParams{Flags: legacyMessageFlagEphemeral})
+	}}, ""), true, commandMessageSpec{Ephemeral: true})
 	if err != nil {
 		t.Fatalf("createFollowupMessage returned error: %v", err)
 	}
@@ -12927,15 +12911,15 @@ func TestCreateFollowupMessageUsesResolvedSession(t *testing.T) {
 	}
 }
 
-func TestCreateFollowupMessageReturnsErrorWithoutDiscordSession(t *testing.T) {
+func TestCreateFollowupMessageReturnsErrorWithoutHandler(t *testing.T) {
 	b := newTestBot()
 
-	message, err := b.createFollowupMessageHandle(newCommandInteractionHandleWithIdentity(&legacyInteractionCreate{Interaction: &legacyInteraction{
+	message, err := b.createFollowupMessageHandle(newCommandInteractionHandleWithIdentity(&discordInteractionCreate{Interaction: &discordInteraction{
 		GuildID:   "guild-1",
 		ChannelID: "channel-1",
-	}}, ""), true, &legacyWebhookParams{Flags: legacyMessageFlagEphemeral})
-	if err == nil || !strings.Contains(err.Error(), "discord session is unavailable") {
-		t.Fatalf("expected discord session unavailable error, got message=%+v err=%v", message, err)
+	}}, ""), true, commandMessageSpec{Ephemeral: true})
+	if err == nil || !strings.Contains(err.Error(), "followup message handler is unavailable") {
+		t.Fatalf("expected followup handler unavailable error, got message=%+v err=%v", message, err)
 	}
 }
 
@@ -12945,8 +12929,10 @@ func TestCreateFollowupMessageEnqueueFailureLaunchesTimerQueueRecovery(t *testin
 	launches := 0
 
 	b := newTestBot()
-	b.createFollowupMessageFn = func(_ *legacySession, _ *legacyInteractionCreate, _ bool, _ *legacyWebhookParams) (*legacyMessage, error) {
-		return &legacyMessage{ID: messageID}, nil
+	b.createFollowupMessageHandleFn = func(_ commandInteractionHandle, wait bool, spec commandMessageSpec) (*discordMessage, error) {
+		params := spec.discordWebhookParams()
+		_ = params
+		return &discordMessage{ID: messageID}, nil
 	}
 	b.getChannelConfigFn = func(guildID, channelID string) (*models.Channel, error) {
 		return &models.Channel{
@@ -12970,14 +12956,14 @@ func TestCreateFollowupMessageEnqueueFailureLaunchesTimerQueueRecovery(t *testin
 			t.Fatalf("unexpected recovery launch target: %s/%s", guildID, channelID)
 		}
 		if firstSweepDelay != 0 {
-			t.Fatalf("expected queue recovery launch to ignore legacy sweep delay, got %v", firstSweepDelay)
+			t.Fatalf("expected queue recovery launch to ignore discord sweep delay, got %v", firstSweepDelay)
 		}
 	}
 
-	message, err := b.createFollowupMessageHandle(newCommandInteractionHandleWithIdentity(&legacyInteractionCreate{Interaction: &legacyInteraction{
+	message, err := b.createFollowupMessageHandle(newCommandInteractionHandleWithIdentity(&discordInteractionCreate{Interaction: &discordInteraction{
 		GuildID:   "guild-1",
 		ChannelID: "channel-1",
-	}}, ""), true, &legacyWebhookParams{})
+	}}, ""), true, commandMessageSpec{})
 	if err != nil {
 		t.Fatalf("createFollowupMessage returned error: %v", err)
 	}
@@ -12997,8 +12983,10 @@ func TestCreateFollowupMessageConfigChangeBeforeGuardedInsertLaunchesTimerQueueR
 	launches := 0
 
 	b := newTestBot()
-	b.createFollowupMessageFn = func(_ *legacySession, _ *legacyInteractionCreate, _ bool, _ *legacyWebhookParams) (*legacyMessage, error) {
-		return &legacyMessage{ID: messageID}, nil
+	b.createFollowupMessageHandleFn = func(_ commandInteractionHandle, wait bool, spec commandMessageSpec) (*discordMessage, error) {
+		params := spec.discordWebhookParams()
+		_ = params
+		return &discordMessage{ID: messageID}, nil
 	}
 	b.getChannelConfigFn = func(guildID, channelID string) (*models.Channel, error) {
 		lookupCalls++
@@ -13031,10 +13019,10 @@ func TestCreateFollowupMessageConfigChangeBeforeGuardedInsertLaunchesTimerQueueR
 		}
 	}
 
-	message, err := b.createFollowupMessageHandle(newCommandInteractionHandleWithIdentity(&legacyInteractionCreate{Interaction: &legacyInteraction{
+	message, err := b.createFollowupMessageHandle(newCommandInteractionHandleWithIdentity(&discordInteractionCreate{Interaction: &discordInteraction{
 		GuildID:   "guild-1",
 		ChannelID: "channel-1",
-	}}, ""), true, &legacyWebhookParams{})
+	}}, ""), true, commandMessageSpec{})
 	if err != nil {
 		t.Fatalf("createFollowupMessage returned error: %v", err)
 	}
@@ -13057,8 +13045,10 @@ func TestCreateFollowupMessageConfigLookupFailureLaunchesTimerQueueRecovery(t *t
 	launches := 0
 
 	b := newTestBot()
-	b.createFollowupMessageFn = func(_ *legacySession, _ *legacyInteractionCreate, _ bool, _ *legacyWebhookParams) (*legacyMessage, error) {
-		return &legacyMessage{ID: messageID}, nil
+	b.createFollowupMessageHandleFn = func(_ commandInteractionHandle, wait bool, spec commandMessageSpec) (*discordMessage, error) {
+		params := spec.discordWebhookParams()
+		_ = params
+		return &discordMessage{ID: messageID}, nil
 	}
 	b.getChannelConfigFn = func(guildID, channelID string) (*models.Channel, error) {
 		if guildID != "guild-1" || channelID != "channel-1" {
@@ -13080,10 +13070,10 @@ func TestCreateFollowupMessageConfigLookupFailureLaunchesTimerQueueRecovery(t *t
 		}
 	}
 
-	message, err := b.createFollowupMessageHandle(newCommandInteractionHandleWithIdentity(&legacyInteractionCreate{Interaction: &legacyInteraction{
+	message, err := b.createFollowupMessageHandle(newCommandInteractionHandleWithIdentity(&discordInteractionCreate{Interaction: &discordInteraction{
 		GuildID:   "guild-1",
 		ChannelID: "channel-1",
-	}}, ""), true, &legacyWebhookParams{})
+	}}, ""), true, commandMessageSpec{})
 	if err != nil {
 		t.Fatalf("createFollowupMessage returned error: %v", err)
 	}
@@ -13099,14 +13089,16 @@ func TestCreateFollowupMessageSkipsRecoveryWhenGuildIDRemainsEmpty(t *testing.T)
 	messageID := snowflakeID(time.Date(2026, time.March, 16, 10, 5, 0, 0, time.UTC))
 
 	b := newTestBot()
-	b.createFollowupMessageFn = func(_ *legacySession, _ *legacyInteractionCreate, _ bool, _ *legacyWebhookParams) (*legacyMessage, error) {
-		return &legacyMessage{ID: messageID}, nil
+	b.createFollowupMessageHandleFn = func(_ commandInteractionHandle, wait bool, spec commandMessageSpec) (*discordMessage, error) {
+		params := spec.discordWebhookParams()
+		_ = params
+		return &discordMessage{ID: messageID}, nil
 	}
-	b.getChannelFn = func(channelID string) (*legacyChannel, error) {
+	b.getChannelFn = func(channelID string) (*discordChannel, error) {
 		if channelID != "channel-1" {
 			t.Fatalf("unexpected channel lookup: %s", channelID)
 		}
-		return &legacyChannel{ID: channelID}, nil
+		return &discordChannel{ID: channelID}, nil
 	}
 	b.getChannelConfigFn = func(string, string) (*models.Channel, error) {
 		t.Fatal("followup enqueue should skip config lookup when guild ID remains empty after channel lookup")
@@ -13116,9 +13108,9 @@ func TestCreateFollowupMessageSkipsRecoveryWhenGuildIDRemainsEmpty(t *testing.T)
 		t.Fatal("followup enqueue should not launch timer recovery when guild ID remains empty")
 	}
 
-	message, err := b.createFollowupMessageHandle(newCommandInteractionHandleWithIdentity(&legacyInteractionCreate{Interaction: &legacyInteraction{
+	message, err := b.createFollowupMessageHandle(newCommandInteractionHandleWithIdentity(&discordInteractionCreate{Interaction: &discordInteraction{
 		ChannelID: "channel-1",
-	}}, ""), true, &legacyWebhookParams{})
+	}}, ""), true, commandMessageSpec{})
 	if err != nil {
 		t.Fatalf("createFollowupMessage returned error: %v", err)
 	}
@@ -13129,11 +13121,13 @@ func TestCreateFollowupMessageSkipsRecoveryWhenGuildIDRemainsEmpty(t *testing.T)
 
 func TestCreateFollowupMessageSkipsEphemeral(t *testing.T) {
 	b := newTestBot()
-	b.createFollowupMessageFn = func(_ *legacySession, _ *legacyInteractionCreate, _ bool, params *legacyWebhookParams) (*legacyMessage, error) {
-		if params == nil || params.Flags != legacyMessageFlagEphemeral {
+	b.createFollowupMessageHandleFn = func(_ commandInteractionHandle, wait bool, spec commandMessageSpec) (*discordMessage, error) {
+		params := spec.discordWebhookParams()
+		_ = params
+		if params == nil || params.Flags != discordMessageFlagEphemeral {
 			t.Fatalf("expected ephemeral followup params, got %+v", params)
 		}
-		return &legacyMessage{ID: snowflakeID(time.Date(2026, time.March, 16, 10, 0, 0, 0, time.UTC))}, nil
+		return &discordMessage{ID: snowflakeID(time.Date(2026, time.March, 16, 10, 0, 0, 0, time.UTC))}, nil
 	}
 	b.getChannelConfigFn = func(string, string) (*models.Channel, error) {
 		t.Fatal("ephemeral followups should skip config lookup")
@@ -13144,10 +13138,10 @@ func TestCreateFollowupMessageSkipsEphemeral(t *testing.T) {
 		return nil
 	}
 
-	message, err := b.createFollowupMessageHandle(newCommandInteractionHandleWithIdentity(&legacyInteractionCreate{Interaction: &legacyInteraction{
+	message, err := b.createFollowupMessageHandle(newCommandInteractionHandleWithIdentity(&discordInteractionCreate{Interaction: &discordInteraction{
 		GuildID:   "guild-1",
 		ChannelID: "channel-1",
-	}}, ""), true, &legacyWebhookParams{Flags: legacyMessageFlagEphemeral})
+	}}, ""), true, commandMessageSpec{Ephemeral: true})
 	if err != nil {
 		t.Fatalf("createFollowupMessage returned error: %v", err)
 	}
@@ -13179,7 +13173,7 @@ func TestUpdateLastActivitySkipsRestartWhenConditionalUpdateFails(t *testing.T) 
 		t.Fatal("config lookup should not happen when conditional update fails")
 		return nil, nil
 	}
-	b.getCachedChannelFn = func(string) (*legacyChannel, error) {
+	b.getCachedChannelFn = func(string) (*discordChannel, error) {
 		t.Fatal("channel lookup should not happen when conditional update fails")
 		return nil, nil
 	}
@@ -13227,7 +13221,7 @@ func TestUpdateLastActivitySchedulesRecoveryWhenCurrentRuntimeIsTimer(t *testing
 		<-releaseWait
 		return false
 	}
-	b.getCachedChannelFn = func(string) (*legacyChannel, error) {
+	b.getCachedChannelFn = func(string) (*discordChannel, error) {
 		t.Fatal("channel lookup should not happen when a timer task is already running")
 		return nil, nil
 	}
@@ -13290,10 +13284,10 @@ func TestUpdateLastActivitySchedulesRecoveryWhenLiveConfigRevalidationFails(t *t
 	b.updateInactiveLastActivityIfCurrentFn = func(string, string, *time.Time) (*models.InactiveRearmDecision, error) {
 		return &models.InactiveRearmDecision{Option: CleanupModeInactive, Interval: 300, ConfigGeneration: rearmGeneration}, nil
 	}
-	b.getCachedChannelFn = func(channelID string) (*legacyChannel, error) {
-		return &legacyChannel{ID: channelID, GuildID: "guild-1", Name: "inactive-room"}, nil
+	b.getCachedChannelFn = func(channelID string) (*discordChannel, error) {
+		return &discordChannel{ID: channelID, GuildID: "guild-1", Name: "inactive-room"}, nil
 	}
-	b.getChannelFn = func(string) (*legacyChannel, error) {
+	b.getChannelFn = func(string) (*discordChannel, error) {
 		t.Fatal("API lookup should not be needed when cache has the channel")
 		return nil, nil
 	}
@@ -13377,10 +13371,10 @@ func TestUpdateLastActivitySchedulesRecoveryWhenRuntimeOwnershipChangesBeforeRes
 	b.updateInactiveLastActivityIfCurrentFn = func(string, string, *time.Time) (*models.InactiveRearmDecision, error) {
 		return &models.InactiveRearmDecision{Option: CleanupModeInactive, Interval: 300, ConfigGeneration: rearmGeneration}, nil
 	}
-	b.getCachedChannelFn = func(channelID string) (*legacyChannel, error) {
-		return &legacyChannel{ID: channelID, GuildID: "guild-1", Name: "inactive-room"}, nil
+	b.getCachedChannelFn = func(channelID string) (*discordChannel, error) {
+		return &discordChannel{ID: channelID, GuildID: "guild-1", Name: "inactive-room"}, nil
 	}
-	b.getChannelFn = func(string) (*legacyChannel, error) {
+	b.getChannelFn = func(string) (*discordChannel, error) {
 		t.Fatal("API lookup should not be needed when cache has the channel")
 		return nil, nil
 	}
@@ -13473,10 +13467,10 @@ func TestUpdateLastActivitySkipsRecoveryWhenEqualInactiveRuntimeWinsBeforeRestar
 	b.launchInactiveStartupRestoreFn = func(string, string, int, *time.Time) {
 		launchCalls++
 	}
-	b.getCachedChannelFn = func(channelID string) (*legacyChannel, error) {
-		return &legacyChannel{ID: channelID, GuildID: "guild-1", Name: "inactive-room"}, nil
+	b.getCachedChannelFn = func(channelID string) (*discordChannel, error) {
+		return &discordChannel{ID: channelID, GuildID: "guild-1", Name: "inactive-room"}, nil
 	}
-	b.getChannelFn = func(string) (*legacyChannel, error) {
+	b.getChannelFn = func(string) (*discordChannel, error) {
 		t.Fatal("API lookup should not be needed when cache has the channel")
 		return nil, nil
 	}
@@ -13532,10 +13526,10 @@ func TestUpdateLastActivitySkipsRecoveryWhenSnapshotChangesBeforeRecoverySchedul
 	b.launchInactiveStartupRestoreFn = func(string, string, int, *time.Time) {
 		launchCalls++
 	}
-	b.getCachedChannelFn = func(channelID string) (*legacyChannel, error) {
-		return &legacyChannel{ID: channelID, GuildID: "guild-1", Name: "inactive-room"}, nil
+	b.getCachedChannelFn = func(channelID string) (*discordChannel, error) {
+		return &discordChannel{ID: channelID, GuildID: "guild-1", Name: "inactive-room"}, nil
 	}
-	b.getChannelFn = func(string) (*legacyChannel, error) {
+	b.getChannelFn = func(string) (*discordChannel, error) {
 		t.Fatal("API lookup should not be needed when cache has the channel")
 		return nil, nil
 	}
@@ -13595,10 +13589,10 @@ func TestUpdateLastActivityUsesDecisionGenerationForRestartedInactiveTask(t *tes
 	b.getChannelConfigFn = func(guildID, channelID string) (*models.Channel, error) {
 		return &models.Channel{GuildID: guildID, ChannelID: channelID, Enabled: true, Option: CleanupModeInactive, Interval: 300, LastActivity: &now, ConfigGeneration: rearmGeneration}, nil
 	}
-	b.getCachedChannelFn = func(channelID string) (*legacyChannel, error) {
-		return &legacyChannel{ID: channelID, GuildID: "guild-1", Name: "inactive-room"}, nil
+	b.getCachedChannelFn = func(channelID string) (*discordChannel, error) {
+		return &discordChannel{ID: channelID, GuildID: "guild-1", Name: "inactive-room"}, nil
 	}
-	b.getChannelFn = func(string) (*legacyChannel, error) {
+	b.getChannelFn = func(string) (*discordChannel, error) {
 		t.Fatal("API lookup should not be needed when cache has the channel")
 		return nil, nil
 	}
@@ -13648,7 +13642,7 @@ func TestUpdateLastActivitySkipsRestartWhenRearmDecisionInvalid(t *testing.T) {
 	b.updateInactiveLastActivityIfCurrentFn = func(string, string, *time.Time) (*models.InactiveRearmDecision, error) {
 		return &models.InactiveRearmDecision{Option: CleanupModeInactive, Interval: 0}, nil
 	}
-	b.getCachedChannelFn = func(string) (*legacyChannel, error) {
+	b.getCachedChannelFn = func(string) (*discordChannel, error) {
 		t.Fatal("channel lookup should not happen for invalid rearm decision")
 		return nil, nil
 	}
@@ -13665,7 +13659,7 @@ func TestUpdateLastActivitySkipsRestartWhenRearmDecisionInvalid(t *testing.T) {
 	}
 }
 
-func TestUpdateLastActivityRearmsLegacyPeriodicDecision(t *testing.T) {
+func TestUpdateLastActivityRearmsDiscordPeriodicDecision(t *testing.T) {
 	cancelled := 0
 	existingTask := &CleanupTask{
 		ChannelID: "channel-1",
@@ -13685,10 +13679,10 @@ func TestUpdateLastActivityRearmsLegacyPeriodicDecision(t *testing.T) {
 	b.getChannelConfigFn = func(guildID, channelID string) (*models.Channel, error) {
 		return &models.Channel{GuildID: guildID, ChannelID: channelID, Enabled: true, Option: CleanupModeInactive, Interval: 300, LastActivity: &now}, nil
 	}
-	b.getCachedChannelFn = func(channelID string) (*legacyChannel, error) {
-		return &legacyChannel{ID: channelID, GuildID: "guild-1", Name: "legacy-room"}, nil
+	b.getCachedChannelFn = func(channelID string) (*discordChannel, error) {
+		return &discordChannel{ID: channelID, GuildID: "guild-1", Name: "discord-room"}, nil
 	}
-	b.getChannelFn = func(string) (*legacyChannel, error) {
+	b.getChannelFn = func(string) (*discordChannel, error) {
 		t.Fatal("API lookup should not be needed when cache has the channel")
 		return nil, nil
 	}
@@ -13697,7 +13691,7 @@ func TestUpdateLastActivityRearmsLegacyPeriodicDecision(t *testing.T) {
 		t.Fatalf("updateLastActivity returned error: %v", err)
 	}
 	if cancelled != 1 {
-		t.Fatalf("expected legacy periodic decision to restart inactive runtime once, got %d cancellations", cancelled)
+		t.Fatalf("expected discord periodic decision to restart inactive runtime once, got %d cancellations", cancelled)
 	}
 
 	b.cleanupTasksMux.RLock()
@@ -13736,10 +13730,10 @@ func TestUpdateLastActivityRearmsInactiveTaskWhenChannelLookupFails(t *testing.T
 	b.getChannelConfigFn = func(guildID, channelID string) (*models.Channel, error) {
 		return &models.Channel{GuildID: guildID, ChannelID: channelID, Enabled: true, Option: CleanupModeInactive, Interval: 300, LastActivity: &now}, nil
 	}
-	b.getCachedChannelFn = func(string) (*legacyChannel, error) {
+	b.getCachedChannelFn = func(string) (*discordChannel, error) {
 		return nil, fmt.Errorf("cache miss")
 	}
-	b.getChannelFn = func(string) (*legacyChannel, error) {
+	b.getChannelFn = func(string) (*discordChannel, error) {
 		return nil, fmt.Errorf("api unavailable")
 	}
 
@@ -13793,16 +13787,16 @@ func TestUpdateLastActivityRearmsStaleTaskThatAppearsDuringLookup(t *testing.T) 
 	b.getChannelConfigFn = func(guildID, channelID string) (*models.Channel, error) {
 		return &models.Channel{GuildID: guildID, ChannelID: channelID, Enabled: true, Option: CleanupModeInactive, Interval: 300, LastActivity: &now}, nil
 	}
-	b.getCachedChannelFn = func(channelID string) (*legacyChannel, error) {
+	b.getCachedChannelFn = func(channelID string) (*discordChannel, error) {
 		select {
 		case <-lookupStarted:
 		default:
 			close(lookupStarted)
 		}
 		<-allowLookup
-		return &legacyChannel{ID: channelID, GuildID: "guild-1", Name: "inactive-room"}, nil
+		return &discordChannel{ID: channelID, GuildID: "guild-1", Name: "inactive-room"}, nil
 	}
-	b.getChannelFn = func(channelID string) (*legacyChannel, error) {
+	b.getChannelFn = func(channelID string) (*discordChannel, error) {
 		t.Fatalf("unexpected API lookup for %s", channelID)
 		return nil, nil
 	}
@@ -13878,16 +13872,16 @@ func TestUpdateLastActivityKeepsMatchingTaskThatAppearsDuringLookup(t *testing.T
 	b.getChannelConfigFn = func(guildID, channelID string) (*models.Channel, error) {
 		return &models.Channel{GuildID: guildID, ChannelID: channelID, Enabled: true, Option: CleanupModeInactive, Interval: 300, LastActivity: &now}, nil
 	}
-	b.getCachedChannelFn = func(channelID string) (*legacyChannel, error) {
+	b.getCachedChannelFn = func(channelID string) (*discordChannel, error) {
 		select {
 		case <-lookupStarted:
 		default:
 			close(lookupStarted)
 		}
 		<-allowLookup
-		return &legacyChannel{ID: channelID, GuildID: "guild-1", Name: "inactive-room"}, nil
+		return &discordChannel{ID: channelID, GuildID: "guild-1", Name: "inactive-room"}, nil
 	}
-	b.getChannelFn = func(channelID string) (*legacyChannel, error) {
+	b.getChannelFn = func(channelID string) (*discordChannel, error) {
 		t.Fatalf("unexpected API lookup for %s", channelID)
 		return nil, nil
 	}
@@ -13951,16 +13945,16 @@ func TestUpdateLastActivityKeepsNewerTaskThatAppearsDuringLookup(t *testing.T) {
 	b.getChannelConfigFn = func(guildID, channelID string) (*models.Channel, error) {
 		return &models.Channel{GuildID: guildID, ChannelID: channelID, Enabled: true, Option: CleanupModeInactive, Interval: 300}, nil
 	}
-	b.getCachedChannelFn = func(channelID string) (*legacyChannel, error) {
+	b.getCachedChannelFn = func(channelID string) (*discordChannel, error) {
 		select {
 		case <-lookupStarted:
 		default:
 			close(lookupStarted)
 		}
 		<-allowLookup
-		return &legacyChannel{ID: channelID, GuildID: "guild-1", Name: "inactive-room"}, nil
+		return &discordChannel{ID: channelID, GuildID: "guild-1", Name: "inactive-room"}, nil
 	}
-	b.getChannelFn = func(channelID string) (*legacyChannel, error) {
+	b.getChannelFn = func(channelID string) (*discordChannel, error) {
 		t.Fatalf("unexpected API lookup for %s", channelID)
 		return nil, nil
 	}
@@ -14025,16 +14019,16 @@ func TestUpdateLastActivityRearmsWhenObservedTaskDisappearsDuringLookup(t *testi
 	b.getChannelConfigFn = func(guildID, channelID string) (*models.Channel, error) {
 		return &models.Channel{GuildID: guildID, ChannelID: channelID, Enabled: true, Option: CleanupModeInactive, Interval: 300, LastActivity: &now}, nil
 	}
-	b.getCachedChannelFn = func(channelID string) (*legacyChannel, error) {
+	b.getCachedChannelFn = func(channelID string) (*discordChannel, error) {
 		select {
 		case <-lookupStarted:
 		default:
 			close(lookupStarted)
 		}
 		<-allowLookup
-		return &legacyChannel{ID: channelID, GuildID: "guild-1", Name: "inactive-room"}, nil
+		return &discordChannel{ID: channelID, GuildID: "guild-1", Name: "inactive-room"}, nil
 	}
-	b.getChannelFn = func(channelID string) (*legacyChannel, error) {
+	b.getChannelFn = func(channelID string) (*discordChannel, error) {
 		t.Fatalf("unexpected API lookup for %s", channelID)
 		return nil, nil
 	}
@@ -14119,16 +14113,16 @@ func TestUpdateLastActivityKeepsNewerReplacementTaskDuringLookup(t *testing.T) {
 	b.getChannelConfigFn = func(guildID, channelID string) (*models.Channel, error) {
 		return &models.Channel{GuildID: guildID, ChannelID: channelID, Enabled: true, Option: CleanupModeInactive, Interval: 300, LastActivity: &now}, nil
 	}
-	b.getCachedChannelFn = func(channelID string) (*legacyChannel, error) {
+	b.getCachedChannelFn = func(channelID string) (*discordChannel, error) {
 		select {
 		case <-lookupStarted:
 		default:
 			close(lookupStarted)
 		}
 		<-allowLookup
-		return &legacyChannel{ID: channelID, GuildID: "guild-1", Name: "inactive-room"}, nil
+		return &discordChannel{ID: channelID, GuildID: "guild-1", Name: "inactive-room"}, nil
 	}
-	b.getChannelFn = func(channelID string) (*legacyChannel, error) {
+	b.getChannelFn = func(channelID string) (*discordChannel, error) {
 		t.Fatalf("unexpected API lookup for %s", channelID)
 		return nil, nil
 	}
@@ -14210,16 +14204,16 @@ func TestUpdateLastActivityKeepsNewerIntervalMismatchedInactiveTaskWhenConfigCha
 	b.getChannelConfigFn = func(guildID, channelID string) (*models.Channel, error) {
 		return liveConfig, nil
 	}
-	b.getCachedChannelFn = func(channelID string) (*legacyChannel, error) {
+	b.getCachedChannelFn = func(channelID string) (*discordChannel, error) {
 		select {
 		case <-lookupStarted:
 		default:
 			close(lookupStarted)
 		}
 		<-allowLookup
-		return &legacyChannel{ID: channelID, GuildID: "guild-1", Name: "inactive-room"}, nil
+		return &discordChannel{ID: channelID, GuildID: "guild-1", Name: "inactive-room"}, nil
 	}
-	b.getChannelFn = func(channelID string) (*legacyChannel, error) {
+	b.getChannelFn = func(channelID string) (*discordChannel, error) {
 		t.Fatalf("unexpected API lookup for %s", channelID)
 		return nil, nil
 	}
@@ -14308,16 +14302,16 @@ func TestUpdateLastActivityReplacesOlderInactiveTaskWhenIntervalMatchesDuringLoo
 	b.getChannelConfigFn = func(guildID, channelID string) (*models.Channel, error) {
 		return &models.Channel{GuildID: guildID, ChannelID: channelID, Enabled: true, Option: CleanupModeInactive, Interval: 300, LastActivity: &t3}, nil
 	}
-	b.getCachedChannelFn = func(channelID string) (*legacyChannel, error) {
+	b.getCachedChannelFn = func(channelID string) (*discordChannel, error) {
 		select {
 		case <-lookupStarted:
 		default:
 			close(lookupStarted)
 		}
 		<-allowLookup
-		return &legacyChannel{ID: channelID, GuildID: "guild-1", Name: "inactive-room"}, nil
+		return &discordChannel{ID: channelID, GuildID: "guild-1", Name: "inactive-room"}, nil
 	}
-	b.getChannelFn = func(channelID string) (*legacyChannel, error) {
+	b.getChannelFn = func(channelID string) (*discordChannel, error) {
 		t.Fatalf("unexpected API lookup for %s", channelID)
 		return nil, nil
 	}
@@ -14402,16 +14396,16 @@ func TestUpdateLastActivityRearmsStaleReplacementTaskDuringLookup(t *testing.T) 
 	b.getChannelConfigFn = func(guildID, channelID string) (*models.Channel, error) {
 		return &models.Channel{GuildID: guildID, ChannelID: channelID, Enabled: true, Option: CleanupModeInactive, Interval: 300, LastActivity: &now}, nil
 	}
-	b.getCachedChannelFn = func(channelID string) (*legacyChannel, error) {
+	b.getCachedChannelFn = func(channelID string) (*discordChannel, error) {
 		select {
 		case <-lookupStarted:
 		default:
 			close(lookupStarted)
 		}
 		<-allowLookup
-		return &legacyChannel{ID: channelID, GuildID: "guild-1", Name: "inactive-room"}, nil
+		return &discordChannel{ID: channelID, GuildID: "guild-1", Name: "inactive-room"}, nil
 	}
-	b.getChannelFn = func(channelID string) (*legacyChannel, error) {
+	b.getChannelFn = func(channelID string) (*discordChannel, error) {
 		t.Fatalf("unexpected API lookup for %s", channelID)
 		return nil, nil
 	}
@@ -14470,7 +14464,7 @@ func TestUpdateLastActivityRearmsStaleReplacementTaskDuringLookup(t *testing.T) 
 	b.cancelCleanupTaskRuntime("guild-1", "channel-1")
 }
 
-func TestTimerStartupUsesExpiryWorkerInsteadOfLegacyStagger(t *testing.T) {
+func TestTimerStartupUsesExpiryWorkerInsteadOfDiscordStagger(t *testing.T) {
 	inactiveLastActivity := normalizeTimestamp(time.Now())
 	channels := []*models.Channel{
 		{GuildID: "guild-1", ChannelID: "timer-1", Enabled: true, Option: CleanupModeTimer, Interval: 600},
@@ -14479,20 +14473,20 @@ func TestTimerStartupUsesExpiryWorkerInsteadOfLegacyStagger(t *testing.T) {
 		{GuildID: "guild-1", ChannelID: "timer-3", Enabled: true, Option: CleanupModeTimer, Interval: 600},
 	}
 
-	lookup := map[string]*legacyChannel{
+	lookup := map[string]*discordChannel{
 		"timer-1":    {ID: "timer-1", GuildID: "guild-1", Name: "timer-1"},
 		"inactive-1": {ID: "inactive-1", GuildID: "guild-1", Name: "inactive-1"},
 		"timer-2":    {ID: "timer-2", GuildID: "guild-1", Name: "timer-2"},
 		"timer-3":    {ID: "timer-3", GuildID: "guild-1", Name: "timer-3"},
 	}
 
-	legacyTimerStarts := 0
+	discordTimerStarts := 0
 
 	b := newTestBot()
 	b.getAllEnabledChannelsFn = func() ([]*models.Channel, error) {
 		return channels, nil
 	}
-	b.getCachedChannelFn = func(channelID string) (*legacyChannel, error) {
+	b.getCachedChannelFn = func(channelID string) (*discordChannel, error) {
 		channel, ok := lookup[channelID]
 		if !ok {
 			return nil, fmt.Errorf("unexpected channel lookup: %s", channelID)
@@ -14505,8 +14499,8 @@ func TestTimerStartupUsesExpiryWorkerInsteadOfLegacyStagger(t *testing.T) {
 		}
 		return &models.Channel{GuildID: guildID, ChannelID: channelID, Enabled: true, Option: CleanupModeTimer, Interval: 600}, nil
 	}
-	b.startTimerCleanupWorkerFn = func(channel *legacyChannel, interval int, firstSweepDelay time.Duration) error {
-		legacyTimerStarts++
+	b.startTimerCleanupWorkerFn = func(channel *discordChannel, interval int, firstSweepDelay time.Duration) error {
+		discordTimerStarts++
 		return nil
 	}
 
@@ -14514,8 +14508,8 @@ func TestTimerStartupUsesExpiryWorkerInsteadOfLegacyStagger(t *testing.T) {
 		t.Fatalf("loadPersistentData returned error: %v", err)
 	}
 
-	if legacyTimerStarts != 0 {
-		t.Fatalf("expected timer configs to skip legacy staggered starts, got %d starts", legacyTimerStarts)
+	if discordTimerStarts != 0 {
+		t.Fatalf("expected timer configs to skip discord staggered starts, got %d starts", discordTimerStarts)
 	}
 
 	stagger := time.Duration(30) * timerStartupStep
@@ -14546,11 +14540,11 @@ func TestRunTimerStartupRestoreStopsForTerminalConfigStates(t *testing.T) {
 			b.getChannelConfigFn = func(string, string) (*models.Channel, error) {
 				return test.config, nil
 			}
-			b.getCachedChannelFn = func(string) (*legacyChannel, error) {
+			b.getCachedChannelFn = func(string) (*discordChannel, error) {
 				t.Fatal("channel lookup should not happen for terminal timer restore states")
 				return nil, nil
 			}
-			b.getChannelFn = func(string) (*legacyChannel, error) {
+			b.getChannelFn = func(string) (*discordChannel, error) {
 				t.Fatal("API lookup should not happen for terminal timer restore states")
 				return nil, nil
 			}
@@ -14596,13 +14590,13 @@ func TestRunTimerStartupRestoreStopsForTerminalLookupErrors(t *testing.T) {
 			b := newTestBot()
 			lookupCalls := 0
 			removed := 0
-			b.getCachedChannelFn = func(string) (*legacyChannel, error) {
+			b.getCachedChannelFn = func(string) (*discordChannel, error) {
 				return nil, fmt.Errorf("cache miss")
 			}
 			b.getChannelConfigFn = func(guildID, channelID string) (*models.Channel, error) {
 				return &models.Channel{GuildID: guildID, ChannelID: channelID, Enabled: true, Option: CleanupModeTimer, Interval: 600}, nil
 			}
-			b.getChannelFn = func(string) (*legacyChannel, error) {
+			b.getChannelFn = func(string) (*discordChannel, error) {
 				lookupCalls++
 				return nil, test.err
 			}
@@ -14660,7 +14654,7 @@ func TestRunTimerStartupRestoreRetiresTerminalLookupFailureWithCurrentGeneration
 	removeCalls := 0
 	mismatchPathUsed := 0
 
-	b.getCachedChannelFn = func(string) (*legacyChannel, error) {
+	b.getCachedChannelFn = func(string) (*discordChannel, error) {
 		return nil, fmt.Errorf("cache miss")
 	}
 	b.getChannelConfigFn = func(guildID, channelID string) (*models.Channel, error) {
@@ -14673,7 +14667,7 @@ func TestRunTimerStartupRestoreRetiresTerminalLookupFailureWithCurrentGeneration
 			ConfigGeneration: 2,
 		}, nil
 	}
-	b.getChannelFn = func(string) (*legacyChannel, error) {
+	b.getChannelFn = func(string) (*discordChannel, error) {
 		lookupCalls++
 		return nil, terminalChannelLookupError(http.StatusNotFound, 10003, "Unknown Channel")
 	}
@@ -14726,8 +14720,8 @@ func TestRunTimerStartupRestoreRetriesRecoverableLookupErrors(t *testing.T) {
 		err  error
 	}{
 		{name: "missing access", err: terminalChannelLookupError(http.StatusForbidden, 50001, "Missing Access")},
-		{name: "forbidden without Discord code", err: &legacyRESTError{Response: &http.Response{StatusCode: http.StatusForbidden}}},
-		{name: "server error", err: &legacyRESTError{Response: &http.Response{StatusCode: http.StatusInternalServerError}}},
+		{name: "forbidden without Discord code", err: &discordRESTError{Response: &http.Response{StatusCode: http.StatusForbidden}}},
+		{name: "server error", err: &discordRESTError{Response: &http.Response{StatusCode: http.StatusInternalServerError}}},
 	}
 
 	for _, test := range tests {
@@ -14738,10 +14732,10 @@ func TestRunTimerStartupRestoreRetriesRecoverableLookupErrors(t *testing.T) {
 			b.getChannelConfigFn = func(string, string) (*models.Channel, error) {
 				return &models.Channel{GuildID: "guild-1", ChannelID: "channel-1", Enabled: true, Option: CleanupModeTimer, Interval: 600}, nil
 			}
-			b.getCachedChannelFn = func(string) (*legacyChannel, error) {
+			b.getCachedChannelFn = func(string) (*discordChannel, error) {
 				return nil, fmt.Errorf("cache miss")
 			}
-			b.getChannelFn = func(string) (*legacyChannel, error) {
+			b.getChannelFn = func(string) (*discordChannel, error) {
 				lookupCalls.Add(1)
 				return nil, test.err
 			}
@@ -14790,17 +14784,17 @@ func TestIsTerminalChannelLookupErrorFallsBackToHTTPStatus(t *testing.T) {
 	}{
 		{
 			name: "not found without Discord code",
-			err:  &legacyRESTError{Response: &http.Response{StatusCode: http.StatusNotFound}},
+			err:  &discordRESTError{Response: &http.Response{StatusCode: http.StatusNotFound}},
 			want: true,
 		},
 		{
 			name: "forbidden without Discord code",
-			err:  &legacyRESTError{Response: &http.Response{StatusCode: http.StatusForbidden}},
+			err:  &discordRESTError{Response: &http.Response{StatusCode: http.StatusForbidden}},
 			want: false,
 		},
 		{
 			name: "server error remains retryable",
-			err:  &legacyRESTError{Response: &http.Response{StatusCode: http.StatusInternalServerError}},
+			err:  &discordRESTError{Response: &http.Response{StatusCode: http.StatusInternalServerError}},
 			want: false,
 		},
 		{
@@ -14827,10 +14821,10 @@ func TestRunTimerStartupRestoreStopsOnCancellation(t *testing.T) {
 		getConfigCalls++
 		return &models.Channel{GuildID: "guild-1", ChannelID: "channel-1", Enabled: true, Option: CleanupModeTimer, Interval: 600}, nil
 	}
-	b.getCachedChannelFn = func(string) (*legacyChannel, error) {
+	b.getCachedChannelFn = func(string) (*discordChannel, error) {
 		return nil, fmt.Errorf("temporary cache failure")
 	}
-	b.getChannelFn = func(string) (*legacyChannel, error) {
+	b.getChannelFn = func(string) (*discordChannel, error) {
 		return nil, fmt.Errorf("temporary api failure")
 	}
 	b.cleanupWaitFn = func(ctx context.Context, delay time.Duration) bool {
@@ -14894,11 +14888,11 @@ func TestRunTimerStartupRestoreKeepsOccupiedDifferentModeRuntime(t *testing.T) {
 	b.getChannelConfigFn = func(string, string) (*models.Channel, error) {
 		return &models.Channel{GuildID: "guild-1", ChannelID: "channel-1", Enabled: true, Option: CleanupModeTimer, Interval: 600}, nil
 	}
-	b.getCachedChannelFn = func(string) (*legacyChannel, error) {
+	b.getCachedChannelFn = func(string) (*discordChannel, error) {
 		t.Fatal("occupied timer startup restore should not look up the channel before retrying")
 		return nil, nil
 	}
-	b.getChannelFn = func(string) (*legacyChannel, error) {
+	b.getChannelFn = func(string) (*discordChannel, error) {
 		t.Fatal("occupied timer startup restore should not fall back to API lookup before retrying")
 		return nil, nil
 	}
@@ -14945,7 +14939,7 @@ func TestRunTimerStartupRestoreKeepsOccupiedDifferentModeRuntime(t *testing.T) {
 
 func TestRunInactiveStartupRestoreRetriesUntilDifferentModeOwnerClears(t *testing.T) {
 	b := newTestBot()
-	channel := &legacyChannel{ID: "channel-1", GuildID: "guild-1", Name: "inactive-room"}
+	channel := &discordChannel{ID: "channel-1", GuildID: "guild-1", Name: "inactive-room"}
 	taskKey := fmt.Sprintf("%s:%s", channel.GuildID, channel.ID)
 	lastActivity := normalizeTimestamp(time.Now())
 	occupiedCancelled := 0
@@ -14962,17 +14956,17 @@ func TestRunInactiveStartupRestoreRetriesUntilDifferentModeOwnerClears(t *testin
 	b.getChannelConfigFn = func(guildID, channelID string) (*models.Channel, error) {
 		return &models.Channel{GuildID: guildID, ChannelID: channelID, Enabled: true, Option: CleanupModeInactive, Interval: 300, LastActivity: &lastActivity}, nil
 	}
-	b.getCachedChannelFn = func(channelID string) (*legacyChannel, error) {
+	b.getCachedChannelFn = func(channelID string) (*discordChannel, error) {
 		if channelID != channel.ID {
 			return nil, fmt.Errorf("unexpected channel lookup: %s", channelID)
 		}
 		return channel, nil
 	}
-	b.getChannelFn = func(string) (*legacyChannel, error) {
+	b.getChannelFn = func(string) (*discordChannel, error) {
 		t.Fatal("API lookup should not be needed when cached channel lookup succeeds")
 		return nil, nil
 	}
-	b.fetchChannelMessagesPageFn = func(string, string) ([]*legacyMessage, error) {
+	b.fetchChannelMessagesPageFn = func(string, string) ([]*discordMessage, error) {
 		return nil, nil
 	}
 	b.deleteChannelMessagesFn = func(string, []string) int {
@@ -15026,7 +15020,7 @@ func TestRunInactiveStartupRestoreRetriesUntilDifferentModeOwnerClears(t *testin
 
 func TestRunInactiveStartupRestoreStopsWhenSnapshotChangesWhileWaitingForDifferentModeOwner(t *testing.T) {
 	b := newTestBot()
-	channel := &legacyChannel{ID: "channel-1", GuildID: "guild-1", Name: "inactive-room"}
+	channel := &discordChannel{ID: "channel-1", GuildID: "guild-1", Name: "inactive-room"}
 	taskKey := fmt.Sprintf("%s:%s", channel.GuildID, channel.ID)
 	lastActivity := normalizeTimestamp(time.Now())
 	liveConfig := &models.Channel{GuildID: channel.GuildID, ChannelID: channel.ID, Enabled: true, Option: CleanupModeInactive, Interval: 300, LastActivity: &lastActivity}
@@ -15035,11 +15029,11 @@ func TestRunInactiveStartupRestoreStopsWhenSnapshotChangesWhileWaitingForDiffere
 	b.getChannelConfigFn = func(guildID, channelID string) (*models.Channel, error) {
 		return liveConfig, nil
 	}
-	b.getCachedChannelFn = func(string) (*legacyChannel, error) {
+	b.getCachedChannelFn = func(string) (*discordChannel, error) {
 		t.Fatal("snapshot mismatch should stop restore before channel lookup")
 		return nil, nil
 	}
-	b.getChannelFn = func(string) (*legacyChannel, error) {
+	b.getChannelFn = func(string) (*discordChannel, error) {
 		t.Fatal("snapshot mismatch should stop restore before API lookup")
 		return nil, nil
 	}
@@ -15080,7 +15074,7 @@ func TestRunInactiveStartupRestoreStopsWhenSnapshotChangesWhileWaitingForDiffere
 
 func TestRunInactiveStartupRestoreStopsWhenGenerationChangesWhileWaitingForDifferentModeOwner(t *testing.T) {
 	b := newTestBot()
-	channel := &legacyChannel{ID: "channel-1", GuildID: "guild-1", Name: "inactive-room"}
+	channel := &discordChannel{ID: "channel-1", GuildID: "guild-1", Name: "inactive-room"}
 	taskKey := fmt.Sprintf("%s:%s", channel.GuildID, channel.ID)
 	lastActivity := normalizeTimestamp(time.Now())
 	const snapshotGeneration int64 = 1
@@ -15091,11 +15085,11 @@ func TestRunInactiveStartupRestoreStopsWhenGenerationChangesWhileWaitingForDiffe
 	b.getChannelConfigFn = func(guildID, channelID string) (*models.Channel, error) {
 		return liveConfig, nil
 	}
-	b.getCachedChannelFn = func(string) (*legacyChannel, error) {
+	b.getCachedChannelFn = func(string) (*discordChannel, error) {
 		t.Fatal("generation mismatch should stop restore before channel lookup")
 		return nil, nil
 	}
-	b.getChannelFn = func(string) (*legacyChannel, error) {
+	b.getChannelFn = func(string) (*discordChannel, error) {
 		t.Fatal("generation mismatch should stop restore before API lookup")
 		return nil, nil
 	}
@@ -15142,16 +15136,16 @@ func TestRunTimerStartupRestoreDoesNotInstallAfterStopDuringLookup(t *testing.T)
 	b.getChannelConfigFn = func(string, string) (*models.Channel, error) {
 		return &models.Channel{GuildID: "guild-1", ChannelID: "channel-1", Enabled: true, Option: CleanupModeTimer, Interval: 600}, nil
 	}
-	b.getCachedChannelFn = func(channelID string) (*legacyChannel, error) {
+	b.getCachedChannelFn = func(channelID string) (*discordChannel, error) {
 		select {
 		case <-lookupStarted:
 		default:
 			close(lookupStarted)
 		}
 		<-releaseLookup
-		return &legacyChannel{ID: channelID, GuildID: "guild-1", Name: "timer-room"}, nil
+		return &discordChannel{ID: channelID, GuildID: "guild-1", Name: "timer-room"}, nil
 	}
-	b.getChannelFn = func(string) (*legacyChannel, error) {
+	b.getChannelFn = func(string) (*discordChannel, error) {
 		t.Fatal("API lookup should not be needed when cached channel lookup succeeds")
 		return nil, nil
 	}
@@ -15207,10 +15201,10 @@ func TestRunTimerStartupRestorePreservesGenerationWhenValidationReadFailsAfterLo
 			return nil, fmt.Errorf("unexpected config lookup %d", lookupCalls)
 		}
 	}
-	b.getCachedChannelFn = func(channelID string) (*legacyChannel, error) {
-		return &legacyChannel{ID: channelID, GuildID: "guild-1", Name: "timer-room"}, nil
+	b.getCachedChannelFn = func(channelID string) (*discordChannel, error) {
+		return &discordChannel{ID: channelID, GuildID: "guild-1", Name: "timer-room"}, nil
 	}
-	b.getChannelFn = func(string) (*legacyChannel, error) {
+	b.getChannelFn = func(string) (*discordChannel, error) {
 		t.Fatal("API lookup should not be needed when cached channel lookup succeeds")
 		return nil, nil
 	}
@@ -15276,7 +15270,7 @@ func TestLaunchTimerStartupRestoreCoalescesQueueRecoveryPerChannel(t *testing.T)
 			ConfigGeneration: 3,
 		}, nil
 	}
-	b.fetchChannelMessagesPageFn = func(channelID, beforeID string) ([]*legacyMessage, error) {
+	b.fetchChannelMessagesPageFn = func(channelID, beforeID string) ([]*discordMessage, error) {
 		fetchCalls++
 		switch fetchCalls {
 		case 1:
@@ -15293,8 +15287,8 @@ func TestLaunchTimerStartupRestoreCoalescesQueueRecoveryPerChannel(t *testing.T)
 			return nil, fmt.Errorf("unexpected extra recovery run %d", fetchCalls)
 		}
 	}
-	b.startTimerCleanupWorkerFn = func(*legacyChannel, int, time.Duration) error {
-		t.Fatal("timer queue recovery must not revive legacy timer sweep execution")
+	b.startTimerCleanupWorkerFn = func(*discordChannel, int, time.Duration) error {
+		t.Fatal("timer queue recovery must not revive discord timer sweep execution")
 		return nil
 	}
 	b.cleanupWaitFn = func(context.Context, time.Duration) bool {
@@ -15364,7 +15358,7 @@ func TestLaunchTimerStartupRestoreBoundsBlockedLaunchGoroutines(t *testing.T) {
 			ConfigGeneration: 3,
 		}, nil
 	}
-	b.fetchChannelMessagesPageFn = func(channelID, beforeID string) ([]*legacyMessage, error) {
+	b.fetchChannelMessagesPageFn = func(channelID, beforeID string) ([]*discordMessage, error) {
 		current := active.Add(1)
 		if current > timerQueueRecoveryMaxConcurrentLaunches {
 			t.Fatalf("expected at most %d active timer recoveries, got %d", timerQueueRecoveryMaxConcurrentLaunches, current)
@@ -15434,7 +15428,7 @@ func TestLaunchTimerStartupRestoreRerunsPendingRecoveryWhenQueueIsSaturated(t *t
 			ConfigGeneration: 5,
 		}, nil
 	}
-	b.fetchChannelMessagesPageFn = func(channelID, beforeID string) ([]*legacyMessage, error) {
+	b.fetchChannelMessagesPageFn = func(channelID, beforeID string) ([]*discordMessage, error) {
 		countsMux.Lock()
 		counts[channelID]++
 		call := counts[channelID]
@@ -15540,7 +15534,7 @@ func TestLaunchTimerStartupRestoreReturnsPromptlyWhenRecoveryQueueIsFull(t *test
 			ConfigGeneration: 5,
 		}, nil
 	}
-	b.fetchChannelMessagesPageFn = func(channelID, beforeID string) ([]*legacyMessage, error) {
+	b.fetchChannelMessagesPageFn = func(channelID, beforeID string) ([]*discordMessage, error) {
 		countsMux.Lock()
 		counts[channelID]++
 		call := counts[channelID]
@@ -15629,7 +15623,7 @@ func TestLaunchTimerStartupRestoreRerunsPendingOverflowRecoveryAfterQueueSaturat
 			ConfigGeneration: 5,
 		}, nil
 	}
-	b.fetchChannelMessagesPageFn = func(channelID, beforeID string) ([]*legacyMessage, error) {
+	b.fetchChannelMessagesPageFn = func(channelID, beforeID string) ([]*discordMessage, error) {
 		countsMux.Lock()
 		counts[channelID]++
 		call := counts[channelID]
@@ -15727,7 +15721,7 @@ func TestStopClearsOverflowTimerQueueRecoveryState(t *testing.T) {
 			ConfigGeneration: 5,
 		}, nil
 	}
-	b.fetchChannelMessagesPageFn = func(channelID, beforeID string) ([]*legacyMessage, error) {
+	b.fetchChannelMessagesPageFn = func(channelID, beforeID string) ([]*discordMessage, error) {
 		for _, primary := range primaryChannels {
 			if channelID == primary {
 				started <- channelID
@@ -15950,7 +15944,7 @@ func TestRunTimerQueueRecoveryRetiresTerminalBackfillFailure(t *testing.T) {
 			ConfigGeneration: 4,
 		}, nil
 	}
-	b.fetchChannelMessagesPageFn = func(string, string) ([]*legacyMessage, error) {
+	b.fetchChannelMessagesPageFn = func(string, string) ([]*discordMessage, error) {
 		return nil, terminalChannelLookupError(http.StatusNotFound, 10003, "Unknown Channel")
 	}
 	b.removeChannelConfigIfMatchesFn = func(guildID, channelID, expectedMode string, expectedInterval int, expectedLastActivity *time.Time) (bool, error) {
@@ -15967,8 +15961,8 @@ func TestRunTimerQueueRecoveryRetiresTerminalBackfillFailure(t *testing.T) {
 		waitCalls++
 		return false
 	}
-	b.startTimerCleanupWorkerFn = func(*legacyChannel, int, time.Duration) error {
-		t.Fatal("timer queue recovery must not revive legacy timer sweep execution")
+	b.startTimerCleanupWorkerFn = func(*discordChannel, int, time.Duration) error {
+		t.Fatal("timer queue recovery must not revive discord timer sweep execution")
 		return nil
 	}
 
@@ -15982,7 +15976,7 @@ func TestRunTimerQueueRecoveryRetiresTerminalBackfillFailure(t *testing.T) {
 	}
 }
 
-func TestRunTimerQueueRecoveryRetiresLegacyIntervalWithAtomicQueueTeardown(t *testing.T) {
+func TestRunTimerQueueRecoveryRetiresDiscordIntervalWithAtomicQueueTeardown(t *testing.T) {
 	b := newTestBot()
 	retireCalls := 0
 	waitCalls := 0
@@ -16011,18 +16005,18 @@ func TestRunTimerQueueRecoveryRetiresLegacyIntervalWithAtomicQueueTeardown(t *te
 		waitCalls++
 		return false
 	}
-	b.fetchChannelMessagesPageFn = func(string, string) ([]*legacyMessage, error) {
-		t.Fatal("legacy interval retirement should stop before backfill fetch")
+	b.fetchChannelMessagesPageFn = func(string, string) ([]*discordMessage, error) {
+		t.Fatal("discord interval retirement should stop before backfill fetch")
 		return nil, nil
 	}
 
 	b.runTimerQueueRecovery(context.Background(), "guild-1", "channel-1")
 
 	if retireCalls != 1 {
-		t.Fatalf("expected 1 atomic retirement attempt for legacy interval recovery, got %d", retireCalls)
+		t.Fatalf("expected 1 atomic retirement attempt for discord interval recovery, got %d", retireCalls)
 	}
 	if waitCalls != 0 {
-		t.Fatalf("expected legacy interval retirement success to stop without retry waits, got %d waits", waitCalls)
+		t.Fatalf("expected discord interval retirement success to stop without retry waits, got %d waits", waitCalls)
 	}
 }
 
@@ -16043,7 +16037,7 @@ func TestRunTimerQueueRecoveryRetriesWhenTerminalBackfillRetirementFails(t *test
 			ConfigGeneration: 4,
 		}, nil
 	}
-	b.fetchChannelMessagesPageFn = func(string, string) ([]*legacyMessage, error) {
+	b.fetchChannelMessagesPageFn = func(string, string) ([]*discordMessage, error) {
 		return nil, terminalChannelLookupError(http.StatusNotFound, 10003, "Unknown Channel")
 	}
 	b.removeChannelConfigIfMatchesFn = func(string, string, string, int, *time.Time) (bool, error) {
@@ -16088,7 +16082,7 @@ func TestRunTimerQueueRecoveryStopsWhenTerminalBackfillRetirementNoOps(t *testin
 			ConfigGeneration: 4,
 		}, nil
 	}
-	b.fetchChannelMessagesPageFn = func(string, string) ([]*legacyMessage, error) {
+	b.fetchChannelMessagesPageFn = func(string, string) ([]*discordMessage, error) {
 		return nil, terminalChannelLookupError(http.StatusNotFound, 10003, "Unknown Channel")
 	}
 	b.removeChannelConfigIfMatchesFn = func(guildID, channelID, expectedMode string, expectedInterval int, expectedLastActivity *time.Time) (bool, error) {
@@ -16128,7 +16122,7 @@ func TestRunTimerQueueRecoverySkipsWorkWhenContextCancelled(t *testing.T) {
 		t.Fatal("cancelled timer queue recovery should not read channel config")
 		return nil, nil
 	}
-	b.fetchChannelMessagesPageFn = func(string, string) ([]*legacyMessage, error) {
+	b.fetchChannelMessagesPageFn = func(string, string) ([]*discordMessage, error) {
 		t.Fatal("cancelled timer queue recovery should not fetch channel history")
 		return nil, nil
 	}
@@ -16161,7 +16155,7 @@ func TestRestoreTimerCleanupRuntimeIfMissingSkipsCancelledParentContext(t *testi
 func TestRunInactiveStartupRestoreRetriesConfigLookupErrors(t *testing.T) {
 	b := newTestBot()
 	lastActivity := normalizeTimestamp(time.Now())
-	channel := &legacyChannel{ID: "channel-1", GuildID: "guild-1", Name: "inactive-room"}
+	channel := &discordChannel{ID: "channel-1", GuildID: "guild-1", Name: "inactive-room"}
 	taskKey := fmt.Sprintf("%s:%s", channel.GuildID, channel.ID)
 	waitObserved := make(chan time.Duration, 1)
 	configCalls := 0
@@ -16173,13 +16167,13 @@ func TestRunInactiveStartupRestoreRetriesConfigLookupErrors(t *testing.T) {
 		}
 		return &models.Channel{GuildID: guildID, ChannelID: channelID, Enabled: true, Option: CleanupModeInactive, Interval: 300, LastActivity: &lastActivity}, nil
 	}
-	b.getCachedChannelFn = func(channelID string) (*legacyChannel, error) {
+	b.getCachedChannelFn = func(channelID string) (*discordChannel, error) {
 		if channelID != channel.ID {
 			return nil, fmt.Errorf("unexpected channel lookup: %s", channelID)
 		}
 		return channel, nil
 	}
-	b.getChannelFn = func(string) (*legacyChannel, error) {
+	b.getChannelFn = func(string) (*discordChannel, error) {
 		t.Fatal("API lookup should not be needed when cached channel lookup succeeds")
 		return nil, nil
 	}
@@ -16230,11 +16224,11 @@ func TestRunInactiveStartupRestoreSkipsSuspendedInactiveSnapshot(t *testing.T) {
 		t.Fatal("suspended inactive snapshot should not re-read config")
 		return nil, nil
 	}
-	b.getCachedChannelFn = func(string) (*legacyChannel, error) {
+	b.getCachedChannelFn = func(string) (*discordChannel, error) {
 		t.Fatal("suspended inactive snapshot should not look up the channel")
 		return nil, nil
 	}
-	b.getChannelFn = func(string) (*legacyChannel, error) {
+	b.getChannelFn = func(string) (*discordChannel, error) {
 		t.Fatal("suspended inactive snapshot should not fall back to API lookup")
 		return nil, nil
 	}
@@ -16270,10 +16264,10 @@ func TestRunInactiveStartupRestoreRetiresTerminalLookupFailure(t *testing.T) {
 			b.getChannelConfigFn = func(guildID, channelID string) (*models.Channel, error) {
 				return &models.Channel{GuildID: guildID, ChannelID: channelID, Enabled: true, Option: CleanupModeInactive, Interval: 300, LastActivity: &lastActivity}, nil
 			}
-			b.getCachedChannelFn = func(string) (*legacyChannel, error) {
+			b.getCachedChannelFn = func(string) (*discordChannel, error) {
 				return nil, fmt.Errorf("cache miss")
 			}
-			b.getChannelFn = func(string) (*legacyChannel, error) {
+			b.getChannelFn = func(string) (*discordChannel, error) {
 				lookupCalls++
 				return nil, test.err
 			}
@@ -16350,10 +16344,10 @@ func TestRunInactiveStartupRestoreSkipsTerminalRetirementWhenGenerationAdvancesB
 			ConfigGeneration: generation,
 		}, nil
 	}
-	b.getCachedChannelFn = func(string) (*legacyChannel, error) {
+	b.getCachedChannelFn = func(string) (*discordChannel, error) {
 		return nil, fmt.Errorf("cache miss")
 	}
-	b.getChannelFn = func(string) (*legacyChannel, error) {
+	b.getChannelFn = func(string) (*discordChannel, error) {
 		lookupCalls++
 		return nil, terminalChannelLookupError(http.StatusNotFound, 10003, "Unknown Channel")
 	}
@@ -16406,10 +16400,10 @@ func TestRunInactiveStartupRestoreRetriesWhenTerminalLookupRetirementFails(t *te
 	b.getChannelConfigFn = func(guildID, channelID string) (*models.Channel, error) {
 		return &models.Channel{GuildID: guildID, ChannelID: channelID, Enabled: true, Option: CleanupModeInactive, Interval: 300, LastActivity: &lastActivity}, nil
 	}
-	b.getCachedChannelFn = func(string) (*legacyChannel, error) {
+	b.getCachedChannelFn = func(string) (*discordChannel, error) {
 		return nil, fmt.Errorf("cache miss")
 	}
-	b.getChannelFn = func(string) (*legacyChannel, error) {
+	b.getChannelFn = func(string) (*discordChannel, error) {
 		lookupCalls++
 		return nil, terminalChannelLookupError(http.StatusNotFound, 10003, "Unknown Channel")
 	}
@@ -16490,10 +16484,10 @@ func TestRunInactiveStartupRestoreStopsOnInactiveTerminalRetirementMiss(t *testi
 	b.getChannelConfigFn = func(guildID, channelID string) (*models.Channel, error) {
 		return &models.Channel{GuildID: guildID, ChannelID: channelID, Enabled: true, Option: CleanupModeInactive, Interval: 300, LastActivity: &lastActivity}, nil
 	}
-	b.getCachedChannelFn = func(string) (*legacyChannel, error) {
+	b.getCachedChannelFn = func(string) (*discordChannel, error) {
 		return nil, fmt.Errorf("cache miss")
 	}
-	b.getChannelFn = func(string) (*legacyChannel, error) {
+	b.getChannelFn = func(string) (*discordChannel, error) {
 		lookupCalls++
 		return nil, terminalChannelLookupError(http.StatusNotFound, 10003, "Unknown Channel")
 	}
@@ -16575,10 +16569,10 @@ func TestRunInactiveStartupRestoreDoesNotDiscardNewerInactiveOwnerAfterTerminalL
 	b.getChannelConfigFn = func(guildID, channelID string) (*models.Channel, error) {
 		return &models.Channel{GuildID: guildID, ChannelID: channelID, Enabled: true, Option: CleanupModeInactive, Interval: 300, LastActivity: &lastActivity}, nil
 	}
-	b.getCachedChannelFn = func(string) (*legacyChannel, error) {
+	b.getCachedChannelFn = func(string) (*discordChannel, error) {
 		return nil, fmt.Errorf("cache miss")
 	}
-	b.getChannelFn = func(string) (*legacyChannel, error) {
+	b.getChannelFn = func(string) (*discordChannel, error) {
 		lookupCalls++
 		return nil, terminalChannelLookupError(http.StatusNotFound, 10003, "Unknown Channel")
 	}
@@ -16659,7 +16653,7 @@ func TestRestoreInactiveCleanupRuntimeIfMissingSkipsCancelledParentContext(t *te
 
 func TestRestoreInactiveCleanupRuntimeIfMissingRejectsStaleGenerationAfterConfigAdvances(t *testing.T) {
 	b := newTestBot()
-	channel := &legacyChannel{ID: "channel-1", GuildID: "guild-1", Name: "inactive-room"}
+	channel := &discordChannel{ID: "channel-1", GuildID: "guild-1", Name: "inactive-room"}
 	lastActivity := normalizeTimestamp(time.Date(2026, time.March, 13, 11, 0, 0, 0, time.UTC))
 	const staleGeneration int64 = 5
 	const advancedGeneration int64 = 6
@@ -16683,7 +16677,7 @@ func TestRestoreInactiveCleanupRuntimeIfMissingRejectsStaleGenerationAfterConfig
 
 func TestRestoreInactiveCleanupRuntimeIfMissingTreatsEqualGenerationDuplicateAsNoOp(t *testing.T) {
 	b := newTestBot()
-	channel := &legacyChannel{ID: "channel-1", GuildID: "guild-1", Name: "inactive-room"}
+	channel := &discordChannel{ID: "channel-1", GuildID: "guild-1", Name: "inactive-room"}
 	taskKey := fmt.Sprintf("%s:%s", channel.GuildID, channel.ID)
 	lastActivity := normalizeTimestamp(time.Date(2026, time.March, 13, 11, 0, 0, 0, time.UTC))
 	const generation int64 = 7
@@ -16718,7 +16712,7 @@ func TestRestoreInactiveCleanupRuntimeIfMissingTreatsEqualGenerationDuplicateAsN
 
 func TestRunInactiveStartupRestoreStopsWhenGenerationAdvancesAfterLookupBeforeInstall(t *testing.T) {
 	b := newTestBot()
-	channel := &legacyChannel{ID: "channel-1", GuildID: "guild-1", Name: "inactive-room"}
+	channel := &discordChannel{ID: "channel-1", GuildID: "guild-1", Name: "inactive-room"}
 	const snapshotGeneration int64 = 1
 	const advancedGeneration int64 = 2
 	lastActivity := normalizeTimestamp(time.Now())
@@ -16729,18 +16723,18 @@ func TestRunInactiveStartupRestoreStopsWhenGenerationAdvancesAfterLookupBeforeIn
 	b.getChannelConfigFn = func(guildID, channelID string) (*models.Channel, error) {
 		return liveConfig, nil
 	}
-	b.getCachedChannelFn = func(channelID string) (*legacyChannel, error) {
+	b.getCachedChannelFn = func(channelID string) (*discordChannel, error) {
 		lookupCalls++
 		if channelID != channel.ID {
 			return nil, fmt.Errorf("unexpected channel lookup: %s", channelID)
 		}
 		return channel, nil
 	}
-	b.getChannelFn = func(string) (*legacyChannel, error) {
+	b.getChannelFn = func(string) (*discordChannel, error) {
 		t.Fatal("API lookup should not be needed when cached channel lookup succeeds")
 		return nil, nil
 	}
-	b.afterInactiveStartupLookupFn = func(guildID, channelID string, lookedUpChannel *legacyChannel) {
+	b.afterInactiveStartupLookupFn = func(guildID, channelID string, lookedUpChannel *discordChannel) {
 		hookCalls++
 		if guildID != channel.GuildID || channelID != channel.ID {
 			t.Fatalf("unexpected post-lookup hook target: %s/%s", guildID, channelID)
@@ -16773,7 +16767,7 @@ func TestRunInactiveStartupRestoreStopsWhenGenerationAdvancesAfterLookupBeforeIn
 
 func TestRunInactiveStartupRestoreRetriesWhenRuntimeOwnershipChangesDuringFinalInstall(t *testing.T) {
 	b := newTestBot()
-	channel := &legacyChannel{ID: "channel-1", GuildID: "guild-1", Name: "inactive-room"}
+	channel := &discordChannel{ID: "channel-1", GuildID: "guild-1", Name: "inactive-room"}
 	taskKey := fmt.Sprintf("%s:%s", channel.GuildID, channel.ID)
 	const snapshotGeneration int64 = 5
 	lastActivity := normalizeTimestamp(time.Now())
@@ -16787,17 +16781,17 @@ func TestRunInactiveStartupRestoreRetriesWhenRuntimeOwnershipChangesDuringFinalI
 		}
 		return &models.Channel{GuildID: guildID, ChannelID: channelID, Enabled: true, Option: CleanupModeInactive, Interval: 300, LastActivity: &lastActivity, ConfigGeneration: snapshotGeneration}, nil
 	}
-	b.getCachedChannelFn = func(channelID string) (*legacyChannel, error) {
+	b.getCachedChannelFn = func(channelID string) (*discordChannel, error) {
 		if channelID != channel.ID {
 			return nil, fmt.Errorf("unexpected channel lookup: %s", channelID)
 		}
 		return channel, nil
 	}
-	b.getChannelFn = func(string) (*legacyChannel, error) {
+	b.getChannelFn = func(string) (*discordChannel, error) {
 		t.Fatal("API lookup should not be needed when cached channel lookup succeeds")
 		return nil, nil
 	}
-	b.afterInactiveStartupLookupFn = func(guildID, channelID string, lookedUpChannel *legacyChannel) {
+	b.afterInactiveStartupLookupFn = func(guildID, channelID string, lookedUpChannel *discordChannel) {
 		hookCalled++
 		if guildID != channel.GuildID || channelID != channel.ID {
 			t.Fatalf("unexpected post-lookup hook target: %s/%s", guildID, channelID)
@@ -16834,7 +16828,7 @@ func TestRunInactiveStartupRestoreRetriesWhenRuntimeOwnershipChangesDuringFinalI
 
 func TestRunInactiveStartupRestoreStopsWhenEqualInactiveRuntimeWinsFinalInstallRace(t *testing.T) {
 	b := newTestBot()
-	channel := &legacyChannel{ID: "channel-1", GuildID: "guild-1", Name: "inactive-room"}
+	channel := &discordChannel{ID: "channel-1", GuildID: "guild-1", Name: "inactive-room"}
 	taskKey := fmt.Sprintf("%s:%s", channel.GuildID, channel.ID)
 	const snapshotGeneration int64 = 5
 	lastActivity := normalizeTimestamp(time.Now())
@@ -16854,17 +16848,17 @@ func TestRunInactiveStartupRestoreStopsWhenEqualInactiveRuntimeWinsFinalInstallR
 		}
 		return &models.Channel{GuildID: guildID, ChannelID: channelID, Enabled: true, Option: CleanupModeInactive, Interval: 300, LastActivity: &lastActivity, ConfigGeneration: snapshotGeneration}, nil
 	}
-	b.getCachedChannelFn = func(channelID string) (*legacyChannel, error) {
+	b.getCachedChannelFn = func(channelID string) (*discordChannel, error) {
 		if channelID != channel.ID {
 			return nil, fmt.Errorf("unexpected channel lookup: %s", channelID)
 		}
 		return channel, nil
 	}
-	b.getChannelFn = func(string) (*legacyChannel, error) {
+	b.getChannelFn = func(string) (*discordChannel, error) {
 		t.Fatal("API lookup should not be needed when cached channel lookup succeeds")
 		return nil, nil
 	}
-	b.afterInactiveStartupLookupFn = func(guildID, channelID string, lookedUpChannel *legacyChannel) {
+	b.afterInactiveStartupLookupFn = func(guildID, channelID string, lookedUpChannel *discordChannel) {
 		hookCalled++
 		b.cleanupTasksMux.Lock()
 		b.cleanupTasks[taskKey] = replacementTask
@@ -16887,7 +16881,7 @@ func TestRunInactiveStartupRestoreStopsWhenEqualInactiveRuntimeWinsFinalInstallR
 
 func TestRunInactiveStartupRestoreStopsWhenSnapshotChangesAfterFinalInstallMiss(t *testing.T) {
 	b := newTestBot()
-	channel := &legacyChannel{ID: "channel-1", GuildID: "guild-1", Name: "inactive-room"}
+	channel := &discordChannel{ID: "channel-1", GuildID: "guild-1", Name: "inactive-room"}
 	taskKey := fmt.Sprintf("%s:%s", channel.GuildID, channel.ID)
 	const snapshotGeneration int64 = 5
 	const advancedGeneration int64 = 6
@@ -16906,17 +16900,17 @@ func TestRunInactiveStartupRestoreStopsWhenSnapshotChangesAfterFinalInstallMiss(
 			return &models.Channel{GuildID: guildID, ChannelID: channelID, Enabled: true, Option: CleanupModeInactive, Interval: 300, LastActivity: &lastActivity, ConfigGeneration: snapshotGeneration}, nil
 		}
 	}
-	b.getCachedChannelFn = func(channelID string) (*legacyChannel, error) {
+	b.getCachedChannelFn = func(channelID string) (*discordChannel, error) {
 		if channelID != channel.ID {
 			return nil, fmt.Errorf("unexpected channel lookup: %s", channelID)
 		}
 		return channel, nil
 	}
-	b.getChannelFn = func(string) (*legacyChannel, error) {
+	b.getChannelFn = func(string) (*discordChannel, error) {
 		t.Fatal("API lookup should not be needed when cached channel lookup succeeds")
 		return nil, nil
 	}
-	b.afterInactiveStartupLookupFn = func(string, string, *legacyChannel) {
+	b.afterInactiveStartupLookupFn = func(string, string, *discordChannel) {
 		b.cleanupTasksMux.Lock()
 		b.cleanupTasks[taskKey] = timerTask
 		b.cleanupTasksMux.Unlock()
@@ -16934,7 +16928,7 @@ func TestRunInactiveStartupRestoreStopsWhenSnapshotChangesAfterFinalInstallMiss(
 }
 
 func TestLaunchInactiveStartupRestoreCoalescesPendingPerChannel(t *testing.T) {
-	channel := &legacyChannel{ID: "channel-1", GuildID: "guild-1"}
+	channel := &discordChannel{ID: "channel-1", GuildID: "guild-1"}
 	taskKey := fmt.Sprintf("%s:%s", channel.GuildID, channel.ID)
 	lastActivity := normalizeTimestamp(time.Now())
 	waitStarted := make(chan struct{}, 3)
@@ -16960,11 +16954,11 @@ func TestLaunchInactiveStartupRestoreCoalescesPendingPerChannel(t *testing.T) {
 		}
 		return false
 	}
-	b.getCachedChannelFn = func(string) (*legacyChannel, error) {
+	b.getCachedChannelFn = func(string) (*discordChannel, error) {
 		t.Fatal("occupied startup restore should not look up the channel before retrying")
 		return nil, nil
 	}
-	b.getChannelFn = func(string) (*legacyChannel, error) {
+	b.getChannelFn = func(string) (*discordChannel, error) {
 		t.Fatal("occupied startup restore should not fall back to API lookup before retrying")
 		return nil, nil
 	}
@@ -17029,7 +17023,7 @@ func TestLaunchInactiveStartupRestoreCoalescesPendingPerChannel(t *testing.T) {
 }
 
 func TestLaunchInactiveStartupRestoreCoalescesPendingPerChannelPromotesNewerSnapshot(t *testing.T) {
-	channel := &legacyChannel{ID: "channel-1", GuildID: "guild-1"}
+	channel := &discordChannel{ID: "channel-1", GuildID: "guild-1"}
 	taskKey := fmt.Sprintf("%s:%s", channel.GuildID, channel.ID)
 	firstSnapshot := normalizeTimestamp(time.Now())
 	secondSnapshot := normalizeTimestamp(firstSnapshot.Add(time.Minute))
@@ -17122,7 +17116,7 @@ func TestLaunchInactiveStartupRestoreCoalescesPendingPerChannelPromotesNewerSnap
 }
 
 func TestLaunchInactiveStartupRestoreCoalescesPendingPerChannelPromotesNewerSnapshotGeneration(t *testing.T) {
-	channel := &legacyChannel{ID: "channel-1", GuildID: "guild-1"}
+	channel := &discordChannel{ID: "channel-1", GuildID: "guild-1"}
 	taskKey := fmt.Sprintf("%s:%s", channel.GuildID, channel.ID)
 	snapshot := normalizeTimestamp(time.Now())
 	const firstGeneration int64 = 1
@@ -17217,7 +17211,7 @@ func TestLaunchInactiveStartupRestoreCoalescesPendingPerChannelPromotesNewerSnap
 }
 
 func TestLaunchInactiveStartupRestoreSkipsPendingGenerationAfterFresherGenerationAlreadyRan(t *testing.T) {
-	channel := &legacyChannel{ID: "channel-1", GuildID: "guild-1"}
+	channel := &discordChannel{ID: "channel-1", GuildID: "guild-1"}
 	taskKey := fmt.Sprintf("%s:%s", channel.GuildID, channel.ID)
 	snapshot := normalizeTimestamp(time.Now())
 	const firstGeneration int64 = 1
@@ -17314,7 +17308,7 @@ func TestLaunchInactiveStartupRestoreSkipsPendingGenerationAfterFresherGeneratio
 }
 
 func TestLaunchInactiveStartupRestorePromotedPendingSnapshotReplacesStaleInactiveRuntime(t *testing.T) {
-	channel := &legacyChannel{ID: "channel-1", GuildID: "guild-1", Name: "inactive-room"}
+	channel := &discordChannel{ID: "channel-1", GuildID: "guild-1", Name: "inactive-room"}
 	taskKey := fmt.Sprintf("%s:%s", channel.GuildID, channel.ID)
 	snapshot := normalizeTimestamp(time.Now())
 	const firstGeneration int64 = 1
@@ -17345,13 +17339,13 @@ func TestLaunchInactiveStartupRestorePromotedPendingSnapshotReplacesStaleInactiv
 		configCopy := *liveConfig
 		return &configCopy, nil
 	}
-	b.getCachedChannelFn = func(channelID string) (*legacyChannel, error) {
+	b.getCachedChannelFn = func(channelID string) (*discordChannel, error) {
 		if channelID != channel.ID {
 			return nil, fmt.Errorf("unexpected channel lookup: %s", channelID)
 		}
 		return channel, nil
 	}
-	b.getChannelFn = func(string) (*legacyChannel, error) {
+	b.getChannelFn = func(string) (*discordChannel, error) {
 		t.Fatal("API lookup should not be needed when cached channel lookup succeeds")
 		return nil, nil
 	}
@@ -17425,7 +17419,7 @@ func TestLaunchInactiveStartupRestorePromotedPendingSnapshotReplacesStaleInactiv
 }
 
 func TestLaunchInactiveStartupRestoreCoalescesPendingPerChannelPromotesIntervalOnlySnapshotChange(t *testing.T) {
-	channel := &legacyChannel{ID: "channel-1", GuildID: "guild-1"}
+	channel := &discordChannel{ID: "channel-1", GuildID: "guild-1"}
 	taskKey := fmt.Sprintf("%s:%s", channel.GuildID, channel.ID)
 	snapshot := normalizeTimestamp(time.Now())
 	restoreCalls := make(chan struct {
@@ -17527,14 +17521,14 @@ func inactiveRearmDecision(interval int) *models.InactiveRearmDecision {
 }
 
 type liveTTSAccessState struct {
-	session           *legacySession
+	session           *discordSession
 	guildID           string
 	externalBotUserID string
 	chatRoleID        string
 	trackedGrants     map[string]*models.TTSRoleGrant
 }
 
-func newLiveTTSAccessState(t *testing.T, guildID, externalBotUserID, chatRoleID string, members []*legacyMember, voiceStates []*legacyVoiceState, trackedGrants []*models.TTSRoleGrant) *liveTTSAccessState {
+func newLiveTTSAccessState(t *testing.T, guildID, externalBotUserID, chatRoleID string, members []*discordMember, voiceStates []*discordVoiceState, trackedGrants []*models.TTSRoleGrant) *liveTTSAccessState {
 	t.Helper()
 
 	state := &liveTTSAccessState{
@@ -17598,7 +17592,7 @@ func (s *liveTTSAccessState) bind(t *testing.T, b *Bot) {
 	}
 }
 
-func (s *liveTTSAccessState) setVoiceStates(t *testing.T, voiceStates ...*legacyVoiceState) {
+func (s *liveTTSAccessState) setVoiceStates(t *testing.T, voiceStates ...*discordVoiceState) {
 	t.Helper()
 	setSessionGuildVoiceStates(t, s.session, s.guildID, voiceStates...)
 }
@@ -17644,14 +17638,14 @@ func (s *liveTTSAccessState) assertUsersWithChatRole(t *testing.T, roleID string
 	}
 }
 
-func setSessionGuildVoiceStates(t *testing.T, session *legacySession, guildID string, voiceStates ...*legacyVoiceState) {
+func setSessionGuildVoiceStates(t *testing.T, session *discordSession, guildID string, voiceStates ...*discordVoiceState) {
 	t.Helper()
 
 	guild, err := session.State.Guild(guildID)
 	if err != nil {
 		t.Fatalf("failed to load guild %s from session state: %v", guildID, err)
 	}
-	cloned := make([]*legacyVoiceState, 0, len(voiceStates))
+	cloned := make([]*discordVoiceState, 0, len(voiceStates))
 	for _, voiceState := range voiceStates {
 		if voiceState == nil {
 			continue
@@ -17666,7 +17660,7 @@ func setSessionGuildVoiceStates(t *testing.T, session *legacySession, guildID st
 	}
 }
 
-func setSessionMemberRole(session *legacySession, guildID, userID, roleID string, present bool) error {
+func setSessionMemberRole(session *discordSession, guildID, userID, roleID string, present bool) error {
 	member, err := session.State.Member(guildID, userID)
 	if err != nil {
 		return err
@@ -17691,7 +17685,7 @@ func setSessionMemberRole(session *legacySession, guildID, userID, roleID string
 	return nil
 }
 
-func sessionGuildMembers(t *testing.T, session *legacySession, guildID string) []*legacyMember {
+func sessionGuildMembers(t *testing.T, session *discordSession, guildID string) []*discordMember {
 	t.Helper()
 
 	guild, err := session.State.Guild(guildID)
@@ -17701,11 +17695,11 @@ func sessionGuildMembers(t *testing.T, session *legacySession, guildID string) [
 	return guild.Members
 }
 
-func newTTSReconcileSession(t *testing.T, guildID string, members []*legacyMember, voiceStates []*legacyVoiceState) *legacySession {
+func newTTSReconcileSession(t *testing.T, guildID string, members []*discordMember, voiceStates []*discordVoiceState) *discordSession {
 	t.Helper()
 
-	session := &legacySession{State: newLegacyState()}
-	if err := session.State.GuildAdd(&legacyGuild{ID: guildID, VoiceStates: voiceStates}); err != nil {
+	session := &discordSession{State: newDiscordState()}
+	if err := session.State.GuildAdd(&discordGuild{ID: guildID, VoiceStates: voiceStates}); err != nil {
 		t.Fatalf("failed to seed guild state: %v", err)
 	}
 	for _, member := range members {
@@ -17740,7 +17734,7 @@ func newTestBot() *Bot {
 		timerQueueRecoveryDispatchSig: make(chan struct{}, 1),
 		lifecycleCtx:                  ctx,
 		lifecycleCancel:               cancel,
-		fetchChannelMessagesPageFn: func(string, string) ([]*legacyMessage, error) {
+		fetchChannelMessagesPageFn: func(string, string) ([]*discordMessage, error) {
 			return nil, nil
 		},
 		insertMissingMessageExpiryFn: func(*models.MessageExpiry) (bool, error) {
@@ -17820,13 +17814,13 @@ func newTestBot() *Bot {
 }
 
 func TestNewMessageCreateHandleCapturesCore(t *testing.T) {
-	session := &legacySession{State: newLegacyState()}
-	session.State.User = &legacyUser{ID: "bot-user"}
-	message := &legacyMessageCreate{Message: &legacyMessage{
+	session := &discordSession{State: newDiscordState()}
+	session.State.User = &discordUser{ID: "bot-user"}
+	message := &discordMessageCreate{Message: &discordMessage{
 		ID:        "message-1",
 		GuildID:   "guild-1",
 		ChannelID: "channel-1",
-		Author:    &legacyUser{ID: "user-1", Bot: true},
+		Author:    &discordUser{ID: "user-1", Bot: true},
 	}}
 
 	handle := newMessageCreateHandleWithIdentity(message, session.State.User.ID)
@@ -17845,14 +17839,14 @@ func TestNewMessageCreateHandleCapturesCore(t *testing.T) {
 }
 
 func TestNewLiveVoiceStateHandleCapturesTransition(t *testing.T) {
-	voiceState := &legacyVoiceStateUpdate{
-		VoiceState: &legacyVoiceState{
+	voiceState := &discordVoiceStateUpdate{
+		VoiceState: &discordVoiceState{
 			GuildID:   "guild-1",
 			UserID:    "user-1",
 			ChannelID: "channel-2",
-			Member:    &legacyMember{User: &legacyUser{ID: "user-1"}},
+			Member:    &discordMember{User: &discordUser{ID: "user-1"}},
 		},
-		BeforeUpdate: &legacyVoiceState{
+		BeforeUpdate: &discordVoiceState{
 			GuildID:   "guild-1",
 			UserID:    "user-1",
 			ChannelID: "channel-1",
@@ -17877,7 +17871,7 @@ func TestNewLiveVoiceStateHandleCapturesTransition(t *testing.T) {
 	}
 }
 
-func bindTestDiscordSession(b *Bot, session *legacySession) {
+func bindTestDiscordSession(b *Bot, session *discordSession) {
 	if b == nil {
 		return
 	}
@@ -17886,66 +17880,61 @@ func bindTestDiscordSession(b *Bot, session *legacySession) {
 		b.stateCache = nil
 		return
 	}
-	b.runtime = newLegacyRuntime(session)
-	b.stateCache = newLegacyStateCache(session)
+	b.runtime = newDiscordRuntime(session)
+	b.stateCache = newDiscordStateCache(session)
 }
 
-func newTestSessionWithUser(userID, username string, bot bool) *legacySession {
-	session := &legacySession{State: newLegacyState()}
-	session.State.User = &legacyUser{ID: userID, Username: username, Bot: bot}
+func newTestSessionWithUser(userID, username string, bot bool) *discordSession {
+	session := &discordSession{State: newDiscordState()}
+	session.State.User = &discordUser{ID: userID, Username: username, Bot: bot}
 	return session
 }
 
 func TestRespondToInteractionHandleUsesHandleHook(t *testing.T) {
 	b := newTestBot()
-	handle := newCommandInteractionHandleWithIdentity(&legacyInteractionCreate{Interaction: &legacyInteraction{ID: "interaction-1"}}, "")
+	handle := newCommandInteractionHandleWithIdentity(&discordInteractionCreate{Interaction: &discordInteraction{ID: "interaction-1"}}, "")
 
-	b.interactionRespondHandleFn = func(got commandInteractionHandle, response *legacyInteractionResponse) error {
+	b.interactionRespondHandleFn = func(got commandInteractionHandle, spec commandMessageSpec, responseType commandInteractionResponseType) error {
 		if got.inner == nil || got.inner.ID != "interaction-1" {
 			t.Fatalf("expected handle inner interaction to be preserved, got %+v", got)
 		}
-		if response == nil || response.Type != legacyInteractionResponseDeferredMessageWithSource {
-			t.Fatalf("unexpected interaction response: %+v", response)
+		if responseType != commandInteractionResponseDeferredMessage {
+			t.Fatalf("unexpected interaction response type: %v", responseType)
+		}
+		if !spec.Ephemeral {
+			t.Fatalf("expected deferred interaction response to preserve ephemeral spec, got %+v", spec)
 		}
 		return nil
 	}
-	b.interactionRespondFn = func(*legacySession, *legacyInteractionCreate, *legacyInteractionResponse) error {
-		t.Fatal("legacy interaction respond hook should not be used when handle hook is set")
-		return nil
-	}
 
-	if err := b.respondToInteractionHandle(handle, &legacyInteractionResponse{Type: legacyInteractionResponseDeferredMessageWithSource}); err != nil {
+	if err := b.respondToInteractionHandle(handle, commandMessageSpec{Ephemeral: true}, commandInteractionResponseDeferredMessage); err != nil {
 		t.Fatalf("respondToInteractionHandle returned error: %v", err)
 	}
 }
 
 func TestCreateFollowupMessageHandleUsesHandleHook(t *testing.T) {
 	b := newTestBot()
-	handle := newCommandInteractionHandleWithIdentity(&legacyInteractionCreate{Interaction: &legacyInteraction{GuildID: "guild-1", ChannelID: "channel-1"}}, "")
+	handle := newCommandInteractionHandleWithIdentity(&discordInteractionCreate{Interaction: &discordInteraction{GuildID: "guild-1", ChannelID: "channel-1"}}, "")
 	messageID := snowflakeID(time.Date(2026, time.March, 16, 11, 0, 0, 0, time.UTC))
 
-	b.createFollowupMessageHandleFn = func(got commandInteractionHandle, wait bool, params *legacyWebhookParams) (*legacyMessage, error) {
+	b.createFollowupMessageHandleFn = func(got commandInteractionHandle, wait bool, spec commandMessageSpec) (*discordMessage, error) {
 		if got.inner == nil || got.channelID != "channel-1" {
 			t.Fatalf("expected followup handle to preserve interaction metadata, got %+v", got)
 		}
 		if !wait {
 			t.Fatal("expected wait=true")
 		}
-		if params == nil || params.Flags != legacyMessageFlagEphemeral {
-			t.Fatalf("expected ephemeral followup params, got %+v", params)
+		if !spec.Ephemeral {
+			t.Fatalf("expected ephemeral followup spec, got %+v", spec)
 		}
-		return &legacyMessage{ID: messageID}, nil
-	}
-	b.createFollowupMessageFn = func(*legacySession, *legacyInteractionCreate, bool, *legacyWebhookParams) (*legacyMessage, error) {
-		t.Fatal("legacy followup hook should not be used when handle hook is set")
-		return nil, nil
+		return &discordMessage{ID: messageID}, nil
 	}
 	b.getChannelConfigFn = func(string, string) (*models.Channel, error) {
 		t.Fatal("ephemeral followups should skip config lookup")
 		return nil, nil
 	}
 
-	message, err := b.createFollowupMessageHandle(handle, true, &legacyWebhookParams{Flags: legacyMessageFlagEphemeral})
+	message, err := b.createFollowupMessageHandle(handle, true, commandMessageSpec{Ephemeral: true})
 	if err != nil {
 		t.Fatalf("createFollowupMessageHandle returned error: %v", err)
 	}

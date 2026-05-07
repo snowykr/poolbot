@@ -144,13 +144,13 @@ type Bot struct {
 	markClaimedMessageExpiriesFailedFn                       func(ctx context.Context, claimed []*models.MessageExpiry, lastError string) (int64, error)
 	reapExpiredMessageExpiryLeasesFn                         func(ctx context.Context) (int64, error)
 	nextPendingMessageExpiryDueAtFn                          func(ctx context.Context) (*time.Time, error)
-	getCachedChannelFn                                       func(channelID string) (*legacyChannel, error)
-	getChannelFn                                             func(channelID string) (*legacyChannel, error)
-	getGuildRolesFn                                          func(guildID string) ([]*legacyRole, error)
-	getGuildMemberFn                                         func(guildID, userID string) (*legacyMember, error)
-	startInactiveCleanupWorkerFn                             func(channel *legacyChannel, interval int, lastActivity *time.Time) error
-	startInactiveCleanupRuntimeFn                            func(channel *legacyChannel, interval int, lastActivity *time.Time) error
-	startTimerCleanupWorkerFn                                func(channel *legacyChannel, interval int, firstSweepDelay time.Duration) error
+	getCachedChannelFn                                       func(channelID string) (*discordChannel, error)
+	getChannelFn                                             func(channelID string) (*discordChannel, error)
+	getGuildRolesFn                                          func(guildID string) ([]*discordRole, error)
+	getGuildMemberFn                                         func(guildID, userID string) (*discordMember, error)
+	startInactiveCleanupWorkerFn                             func(channel *discordChannel, interval int, lastActivity *time.Time) error
+	startInactiveCleanupRuntimeFn                            func(channel *discordChannel, interval int, lastActivity *time.Time) error
+	startTimerCleanupWorkerFn                                func(channel *discordChannel, interval int, firstSweepDelay time.Duration) error
 	launchInactiveStartupRestoreFn                           func(guildID, channelID string, interval int, lastActivity *time.Time)
 	launchTimerStartupRestoreFn                              func(guildID, channelID string, firstSweepDelay time.Duration)
 	refreshInactiveLastActivityFn                            func(guildID, channelID string, lastActivity *time.Time) error
@@ -162,8 +162,8 @@ type Bot struct {
 	removeChannelConfigIfMatchesFn                           func(guildID, channelID, expectedMode string, expectedInterval int, expectedLastActivity *time.Time) (bool, error)
 	removeChannelConfigIfGenerationMatchesFn                 func(guildID, channelID string, expectedConfigGeneration int64) (bool, error)
 	removeTimerConfigIfMatchesAndInvalidateMessageExpiriesFn func(guildID, channelID string, expectedInterval int, expectedConfigGeneration int64) (bool, error)
-	fetchChannelMessagesPageTargetFn                         func(channel cleanupChannelTarget, beforeID string) ([]*legacyMessage, error)
-	fetchChannelMessagesPageFn                               func(channelID, beforeID string) ([]*legacyMessage, error)
+	fetchChannelMessagesPageTargetFn                         func(channel cleanupChannelTarget, beforeID string) ([]*discordMessage, error)
+	fetchChannelMessagesPageFn                               func(channelID, beforeID string) ([]*discordMessage, error)
 	deleteChannelMessagesTargetFn                            func(channel cleanupChannelTarget, messageIDs []string) int
 	deleteChannelMessagesFn                                  func(channelID string, messageIDs []string) int
 	deleteChannelMessagesDetailedTargetFn                    func(channel cleanupChannelTarget, messageIDs []string) []messageDeleteResult
@@ -176,18 +176,15 @@ type Bot struct {
 	cleanupNowFn                                             func() time.Time
 	cleanupWaitFn                                            func(ctx context.Context, delay time.Duration) bool
 	afterInactiveStartupDelayComputedFn                      func(taskKey string, task *CleanupTask, delay time.Duration)
-	afterInactiveStartupLookupFn                             func(guildID, channelID string, channel *legacyChannel)
+	afterInactiveStartupLookupFn                             func(guildID, channelID string, channel *discordChannel)
 	followUpWithEmbedHandleFn                                func(handle commandInteractionHandle, title, description string, color int)
-	followUpWithEmbedFn                                      func(s *legacySession, i *legacyInteractionCreate, title, description string, color int)
-	interactionRespondHandleFn                               func(handle commandInteractionHandle, response *legacyInteractionResponse) error
-	interactionRespondFn                                     func(s *legacySession, i *legacyInteractionCreate, response *legacyInteractionResponse) error
-	createFollowupMessageHandleFn                            func(handle commandInteractionHandle, wait bool, params *legacyWebhookParams) (*legacyMessage, error)
-	createFollowupMessageFn                                  func(s *legacySession, i *legacyInteractionCreate, wait bool, params *legacyWebhookParams) (*legacyMessage, error)
-	getRoleFn                                                func(guildID, roleID string) (*legacyRole, error)
+	interactionRespondHandleFn                               func(handle commandInteractionHandle, spec commandMessageSpec, responseType commandInteractionResponseType) error
+	createFollowupMessageHandleFn                            func(handle commandInteractionHandle, wait bool, spec commandMessageSpec) (*discordMessage, error)
+	getRoleFn                                                func(guildID, roleID string) (*discordRole, error)
 	addMemberRoleFn                                          func(guildID, userID, roleID string) error
 	removeMemberRoleFn                                       func(guildID, userID, roleID string) error
 	registerGlobalCommandsFn                                 func(applicationID string, commands []commandSpec) ([]registeredCommand, error)
-	executeImmediateCleanupFn                                func(channel *legacyChannel, duration *time.Duration) (int, error)
+	executeImmediateCleanupFn                                func(channel *discordChannel, duration *time.Duration) (int, error)
 	sessionOpenFn                                            func() error
 	sessionCloseFn                                           func() error
 	loadPersistentTTSAccessDataFn                            func() error
@@ -547,16 +544,16 @@ func annotateDiscordSessionOpenError(err error) error {
 	return err
 }
 
-func shouldSuppressLegacyGatewayLog(level int, message string) bool {
+func shouldSuppressDiscordGatewayLog(level int, message string) bool {
 	trimmed := strings.TrimSpace(message)
-	if level == legacyLogInformational {
+	if level == discordLogInformational {
 		switch trimmed {
 		case "called", "done", "exiting":
 			return true
 		}
 	}
 
-	if level == legacyLogWarning && strings.HasPrefix(trimmed, "unknown event:") {
+	if level == discordLogWarning && strings.HasPrefix(trimmed, "unknown event:") {
 		if strings.Contains(trimmed, "Type: VOICE_CHANNEL_START_TIME_UPDATE") {
 			return true
 		}
@@ -614,18 +611,18 @@ func (b *Bot) Stop() {
 	logger.Info("Bot disconnected from Discord")
 }
 
-func (b *Bot) onReady(s *legacySession, event *legacyReady) {
+func (b *Bot) onReady(event *discordReady) {
 	guildCount := 0
 	if event != nil {
 		guildCount = len(event.Guilds)
 	}
 	b.handleReadyEvent(func() string {
-		cache := b.resolveDiscordStateCache(s)
+		cache := b.resolveDiscordStateCache()
 		if cache == nil {
 			return ""
 		}
 		return userUsername(cache.User())
-	}(), b.resolvedSessionBotUserID(s), guildCount)
+	}(), b.resolvedBotUserID(), guildCount)
 }
 
 func (b *Bot) handleReadyEvent(username, userID string, guildCount int) {
@@ -648,11 +645,11 @@ func (b *Bot) handleReadyEvent(username, userID string, guildCount int) {
 	b.startExpiryWorker()
 }
 
-func (b *Bot) onResumed(_ *legacySession, event *legacyResumed) {
+func (b *Bot) onResumed(event *discordResumed) {
 	b.handleResumedEvent(event)
 }
 
-func (b *Bot) handleResumedEvent(event *legacyResumed) {
+func (b *Bot) handleResumedEvent(event *discordResumed) {
 	traceCount := 0
 	if event != nil {
 		traceCount = len(event.Trace)
@@ -692,9 +689,9 @@ func (b *Bot) loadPersistentData() error {
 					continue
 				}
 				if retired {
-					logger.Warn("Channel ID %s has a legacy timer cleanup interval above the supported maximum, retired during startup: %v", ch.ChannelID, err)
+					logger.Warn("Channel ID %s has a timer cleanup interval above the supported maximum, retired during startup: %v", ch.ChannelID, err)
 				} else {
-					logger.Warn("Channel ID %s has a legacy timer cleanup interval above the supported maximum, skipping startup restore: %v", ch.ChannelID, err)
+					logger.Warn("Channel ID %s has a timer cleanup interval above the supported maximum, skipping startup restore: %v", ch.ChannelID, err)
 				}
 				continue
 			}
@@ -985,8 +982,8 @@ func (b *Bot) runMessageCreateRecovery(ctx context.Context, taskKey, guildID, ch
 	}
 }
 
-func (b *Bot) onMessageCreate(s *legacySession, m *legacyMessageCreate) {
-	handle := newMessageCreateHandleWithIdentity(m, b.resolvedSessionBotUserID(s))
+func (b *Bot) onMessageCreate(m *discordMessageCreate) {
+	handle := newMessageCreateHandleWithIdentity(m, b.ownedBotUserID())
 	if !b.handleMessageCreateActivityHandle(&handle) {
 		return
 	}
@@ -994,7 +991,7 @@ func (b *Bot) onMessageCreate(s *legacySession, m *legacyMessageCreate) {
 }
 
 type messageCreateHandle struct {
-	source      *legacyMessageCreate
+	source      *discordMessageCreate
 	guildID     string
 	channelID   string
 	messageID   string
@@ -1003,7 +1000,7 @@ type messageCreateHandle struct {
 	selfUserID  string
 }
 
-func newMessageCreateHandleWithIdentity(message *legacyMessageCreate, selfUserID string) messageCreateHandle {
+func newMessageCreateHandleWithIdentity(message *discordMessageCreate, selfUserID string) messageCreateHandle {
 	return messageCreateHandle{
 		source:      message,
 		guildID:     messageCreateGuildID(message),
@@ -1072,9 +1069,9 @@ func (b *Bot) handleMessageCreateActivityHandle(handle *messageCreateHandle) boo
 	return true
 }
 
-func (b *Bot) onVoiceStateUpdate(s *legacySession, voiceState *legacyVoiceStateUpdate) {
+func (b *Bot) onVoiceStateUpdate(voiceState *discordVoiceStateUpdate) {
 	if manager := b.getTTSDisgoVoiceManager(); manager != nil {
-		if update, ok := convertLegacyVoiceStateUpdate(voiceState); ok {
+		if update, ok := convertDiscordVoiceStateUpdate(voiceState); ok {
 			manager.HandleVoiceStateUpdate(update)
 		}
 	}
@@ -1087,16 +1084,16 @@ func (b *Bot) onVoiceStateUpdate(s *legacySession, voiceState *legacyVoiceStateU
 }
 
 type liveVoiceStateHandle struct {
-	source            *legacyVoiceStateUpdate
+	source            *discordVoiceStateUpdate
 	guildID           string
 	userID            string
 	previousChannelID string
 	currentChannelID  string
 	membershipChanged bool
-	member            *legacyMember
+	member            *discordMember
 }
 
-func newLiveVoiceStateHandle(voiceState *legacyVoiceStateUpdate) liveVoiceStateHandle {
+func newLiveVoiceStateHandle(voiceState *discordVoiceStateUpdate) liveVoiceStateHandle {
 	guildID := ""
 	currentChannelID := ""
 	if hasVoiceStateUpdateVoiceState(voiceState) {
@@ -1114,7 +1111,7 @@ func newLiveVoiceStateHandle(voiceState *legacyVoiceStateUpdate) liveVoiceStateH
 	} else if guildID != "" {
 		membershipChanged = true
 	}
-	var member *legacyMember
+	var member *discordMember
 	if hasVoiceStateUpdateVoiceState(voiceState) {
 		member = voiceStateUpdateMember(voiceState)
 	}
@@ -1136,7 +1133,7 @@ func newLiveVoiceStateHandle(voiceState *legacyVoiceStateUpdate) liveVoiceStateH
 	}
 }
 
-func (b *Bot) onVoiceServerUpdate(_ *legacySession, update *legacyVoiceServerUpdate) {
+func (b *Bot) onVoiceServerUpdate(update *discordVoiceServerUpdate) {
 	if update == nil {
 		b.handleVoiceServerUpdateHandle(voiceServerUpdateHandle{})
 		return
@@ -1168,7 +1165,7 @@ func (b *Bot) handleVoiceServerUpdateHandle(handle voiceServerUpdateHandle) {
 	}
 }
 
-func voiceServerUpdateEndpoint(update *legacyVoiceServerUpdate) *string {
+func voiceServerUpdateEndpoint(update *discordVoiceServerUpdate) *string {
 	if update == nil {
 		return nil
 	}
@@ -1179,7 +1176,7 @@ func voiceServerUpdateEndpoint(update *legacyVoiceServerUpdate) *string {
 	return &endpoint
 }
 
-func convertLegacyVoiceStateUpdate(update *legacyVoiceStateUpdate) (disgogateway.EventVoiceStateUpdate, bool) {
+func convertDiscordVoiceStateUpdate(update *discordVoiceStateUpdate) (disgogateway.EventVoiceStateUpdate, bool) {
 	if update == nil || update.VoiceState == nil {
 		return disgogateway.EventVoiceStateUpdate{}, false
 	}
@@ -1291,14 +1288,14 @@ func (b *Bot) hydrateLiveTTSAccessVoiceStateMemberHandle(handle liveVoiceStateHa
 		return
 	}
 
-	var hydratedMember *legacyMember
+	var hydratedMember *discordMember
 	var err error
 	if b.getGuildMemberFn != nil {
 		hydratedMember, err = b.getGuildMemberFn(guildID, userID)
 	} else {
-		runtime := b.resolveDiscordRuntime(nil)
+		runtime := b.resolveDiscordRuntime()
 		if runtime == nil {
-			err = fmt.Errorf("discord session is unavailable")
+			err = fmt.Errorf("discord runtime is unavailable")
 		} else {
 			hydratedMember, err = runtime.GuildMember(guildID, userID)
 		}
@@ -1421,14 +1418,14 @@ func (b *Bot) ttsVoiceChannelHasOnlyBot(guildID, channelID string) bool {
 	return true
 }
 
-func (b *Bot) onGuildCreate(_ *legacySession, guild *legacyGuildCreate) {
+func (b *Bot) onGuildCreate(guild *discordGuildCreate) {
 	if !hasGuildCreateGuild(guild) {
 		return
 	}
 	b.handleGuildSnapshotEvent(guildID(guildCreateGuild(guild)), guildCreateGuild(guild))
 }
 
-func (b *Bot) handleGuildSnapshotEvent(guildID string, snapshot *legacyGuild) {
+func (b *Bot) handleGuildSnapshotEvent(guildID string, snapshot *discordGuild) {
 	if b.ttsAccessAutomaticReconcileDisabled() {
 		return
 	}
@@ -2666,17 +2663,17 @@ func (b *Bot) reconcileGuildTTSAccessWithContextAndSkipSet(ctx context.Context, 
 	}
 
 	active, externalBotUserID, chatRoleID := activeTTSAccessConfigIDs(config)
-	desiredMembers := make(map[string]*legacyMember)
+	desiredMembers := make(map[string]*discordMember)
 	unresolvedDesiredUsers := make(map[string]struct{})
 	desiredMemberResolutionIncomplete := false
 	if active {
 		desiredMembers, unresolvedDesiredUsers, _, desiredMemberResolutionIncomplete, err = b.computeDesiredTTSAccessMembers(ctx, guildID, externalBotUserID)
 		if err != nil {
 			if stdErrors.Is(err, errTTSAccessCachedGuildStateUnavailable) {
-				if guild, guildErr := b.resolvedStateGuild(nil, guildID); guildErr == nil && guild != nil {
+				if guild, guildErr := b.resolvedStateGuild(guildID); guildErr == nil && guild != nil {
 					return &retryableTTSAccessMemberResolutionError{guildID: guildID}
 				}
-				runtime := b.resolveDiscordRuntime(nil)
+				runtime := b.resolveDiscordRuntime()
 				if runtime != nil {
 					if _, guildErr := runtime.Guild(guildID); isDiscordRESTErrorCode(guildErr, discordErrCodeUnknownGuild) {
 						active = false
@@ -3166,68 +3163,56 @@ func trackedTTSRoleGrantMatchesCurrentDesiredUsers(grantUserID, grantRoleID, cha
 	return ok
 }
 
-func (b *Bot) resolveDiscordRuntime(session *legacySession) discordRuntime {
-	if b.runtime != nil {
-		return b.runtime
-	}
-	if session != nil {
-		return newLegacyRuntime(session)
-	}
-	return nil
+func (b *Bot) resolveDiscordRuntime() discordRuntime {
+	return b.runtime
 }
 
 func (b *Bot) ownedDiscordRuntimeOrError() (discordRuntime, error) {
-	runtime := b.resolveDiscordRuntime(nil)
+	runtime := b.resolveDiscordRuntime()
 	if runtime == nil {
-		return nil, fmt.Errorf("discord session is unavailable")
+		return nil, fmt.Errorf("discord runtime is unavailable")
 	}
 	return runtime, nil
 }
 
-func (b *Bot) resolveDiscordStateCache(session *legacySession) discordStateCache {
-	if b.stateCache != nil {
-		return b.stateCache
-	}
-	if session != nil {
-		return newLegacyStateCache(session)
-	}
-	return nil
+func (b *Bot) resolveDiscordStateCache() discordStateCache {
+	return b.stateCache
 }
 
 func (b *Bot) ownedDiscordStateCacheOrError() (discordStateCache, error) {
-	cache := b.resolveDiscordStateCache(nil)
+	cache := b.resolveDiscordStateCache()
 	if cache == nil {
 		return nil, fmt.Errorf("discord state is unavailable")
 	}
 	return cache, nil
 }
 
-func (b *Bot) resolvedStateGuild(session *legacySession, guildID string) (*legacyGuild, error) {
-	cache := b.resolveDiscordStateCache(session)
+func (b *Bot) resolvedStateGuild(guildID string) (*discordGuild, error) {
+	cache := b.resolveDiscordStateCache()
 	if cache == nil {
-		return nil, errLegacyStateNotFound
+		return nil, errDiscordStateNotFound
 	}
 	return cache.Guild(guildID)
 }
 
-func (b *Bot) resolvedStateMember(session *legacySession, guildID, userID string) (*legacyMember, error) {
-	cache := b.resolveDiscordStateCache(session)
+func (b *Bot) resolvedStateMember(guildID, userID string) (*discordMember, error) {
+	cache := b.resolveDiscordStateCache()
 	if cache == nil {
-		return nil, errLegacyStateNotFound
+		return nil, errDiscordStateNotFound
 	}
 	return cache.Member(guildID, userID)
 }
 
-func (b *Bot) botHasGuildPermission(session *legacySession, guildID string, member *legacyMember, permission int64) (bool, error) {
+func (b *Bot) botHasGuildPermission(guildID string, member *discordMember, permission int64) (bool, error) {
 	if !memberHasIdentity(member) {
 		return false, fmt.Errorf("bot member is unavailable")
 	}
 
-	guild, err := b.resolvedStateGuild(session, guildID)
+	guild, err := b.resolvedStateGuild(guildID)
 	if err != nil || guild == nil {
-		runtime := b.resolveDiscordRuntime(session)
+		runtime := b.resolveDiscordRuntime()
 		if runtime == nil {
-			return false, fmt.Errorf("failed to resolve guild %s while checking bot permissions: %w", guildID, fmt.Errorf("discord session is unavailable"))
+			return false, fmt.Errorf("failed to resolve guild %s while checking bot permissions: %w", guildID, fmt.Errorf("discord runtime is unavailable"))
 		}
 		guild, err = runtime.Guild(guildID)
 		if err != nil {
@@ -3247,9 +3232,9 @@ func (b *Bot) botHasGuildPermission(session *legacySession, guildID string, memb
 				return false, fmt.Errorf("failed to resolve guild roles for guild %s while checking bot permissions: %w", guildID, err)
 			}
 		} else {
-			runtime := b.resolveDiscordRuntime(session)
+			runtime := b.resolveDiscordRuntime()
 			if runtime == nil {
-				return false, fmt.Errorf("failed to resolve guild roles for guild %s while checking bot permissions: %w", guildID, fmt.Errorf("discord session is unavailable"))
+				return false, fmt.Errorf("failed to resolve guild roles for guild %s while checking bot permissions: %w", guildID, fmt.Errorf("discord runtime is unavailable"))
 			}
 			var err error
 			guildRoles, err = runtime.GuildRoles(guildID)
@@ -3258,7 +3243,7 @@ func (b *Bot) botHasGuildPermission(session *legacySession, guildID string, memb
 			}
 		}
 	}
-	rolesByID := make(map[string]*legacyRole, len(guildRoles))
+	rolesByID := make(map[string]*discordRole, len(guildRoles))
 	for _, role := range guildRoles {
 		if role != nil && strings.TrimSpace(role.ID) != "" {
 			rolesByID[strings.TrimSpace(role.ID)] = role
@@ -3270,7 +3255,7 @@ func (b *Bot) botHasGuildPermission(session *legacySession, guildID string, memb
 		memberRole := rolesByID[strings.TrimSpace(memberRoleID)]
 		if memberRole == nil {
 			var err error
-			memberRole, err = b.getRoleFromSession(session, guildID, memberRoleID)
+			memberRole, err = b.resolveGuildRole(guildID, memberRoleID)
 			if err != nil {
 				return false, fmt.Errorf("failed to resolve bot role %s in guild %s while checking permissions: %w", memberRoleID, guildID, err)
 			}
@@ -3282,31 +3267,31 @@ func (b *Bot) botHasGuildPermission(session *legacySession, guildID string, memb
 	if everyoneRole := rolesByID[strings.TrimSpace(guildID)]; everyoneRole != nil {
 		permissions |= everyoneRole.Permissions
 	}
-	if permissions&legacyPermissionAdministrator != 0 {
+	if permissions&discordPermissionAdministrator != 0 {
 		return true, nil
 	}
 
 	return permissions&permission == permission, nil
 }
 
-func (b *Bot) canAssignRole(session *legacySession, guildID string, role *legacyRole) (bool, bool, error) {
+func (b *Bot) canAssignRole(guildID string, role *discordRole) (bool, bool, error) {
 	if role == nil {
 		return false, false, fmt.Errorf("role is nil")
 	}
 
-	botUserID := b.resolvedSessionBotUserID(session)
+	botUserID := b.resolvedBotUserID()
 	if botUserID == "" {
-		return false, false, fmt.Errorf("discord session bot user is unavailable")
+		return false, false, fmt.Errorf("bot user is unavailable")
 	}
-	var member *legacyMember
-	var cachedMember *legacyMember
-	if cached, err := b.resolvedStateMember(session, guildID, botUserID); err == nil && memberHasAssignedRoles(cached) {
+	var member *discordMember
+	var cachedMember *discordMember
+	if cached, err := b.resolvedStateMember(guildID, botUserID); err == nil && memberHasAssignedRoles(cached) {
 		member = cached
 	} else if err == nil && cached != nil {
 		cachedMember = cached
 	}
 	if member == nil {
-		if guild, err := b.resolvedStateGuild(session, guildID); err == nil && guild != nil {
+		if guild, err := b.resolvedStateGuild(guildID); err == nil && guild != nil {
 			for _, guildMember := range guildMembers(guild) {
 				if memberMatchesUserID(guildMember, botUserID) && memberHasAssignedRoles(guildMember) {
 					member = guildMember
@@ -3320,7 +3305,7 @@ func (b *Bot) canAssignRole(session *legacySession, guildID string, role *legacy
 	}
 	if member == nil {
 		if cachedMember != nil && b.getGuildMemberFn == nil {
-			runtime := b.resolveDiscordRuntime(session)
+			runtime := b.resolveDiscordRuntime()
 			if runtime == nil || !runtime.SupportsGuildMemberHydration() {
 				member = cachedMember
 			}
@@ -3330,9 +3315,9 @@ func (b *Bot) canAssignRole(session *legacySession, guildID string, role *legacy
 			if b.getGuildMemberFn != nil {
 				member, err = b.getGuildMemberFn(guildID, botUserID)
 			} else {
-				runtime := b.resolveDiscordRuntime(session)
+				runtime := b.resolveDiscordRuntime()
 				if runtime == nil {
-					return false, false, fmt.Errorf("discord session is unavailable")
+					return false, false, fmt.Errorf("discord runtime is unavailable")
 				}
 				member, err = runtime.GuildMember(guildID, botUserID)
 			}
@@ -3342,7 +3327,7 @@ func (b *Bot) canAssignRole(session *legacySession, guildID string, role *legacy
 		}
 	}
 
-	hasManageRoles, err := b.botHasGuildPermission(session, guildID, member, legacyPermissionManageRoles)
+	hasManageRoles, err := b.botHasGuildPermission(guildID, member, discordPermissionManageRoles)
 	if err != nil {
 		return false, false, err
 	}
@@ -3355,7 +3340,7 @@ func (b *Bot) canAssignRole(session *legacySession, guildID string, role *legacy
 
 	highestPosition := 0
 	for _, memberRoleID := range memberRoleIDs(member) {
-		memberRole, err := b.getRoleFromSession(session, guildID, memberRoleID)
+		memberRole, err := b.resolveGuildRole(guildID, memberRoleID)
 		if err != nil {
 			return true, false, fmt.Errorf("failed to resolve bot role %s in guild %s: %w", memberRoleID, guildID, err)
 		}
@@ -3367,12 +3352,12 @@ func (b *Bot) canAssignRole(session *legacySession, guildID string, role *legacy
 	return true, role.Position < highestPosition, nil
 }
 
-func (b *Bot) getRoleFromSession(session *legacySession, guildID, roleID string) (*legacyRole, error) {
+func (b *Bot) resolveGuildRole(guildID, roleID string) (*discordRole, error) {
 	if b.getRoleFn != nil {
 		return b.getRoleFn(guildID, roleID)
 	}
 
-	cache := b.resolveDiscordStateCache(session)
+	cache := b.resolveDiscordStateCache()
 	if cache != nil {
 		if role, err := cache.Role(guildID, roleID); err == nil {
 			return role, nil
@@ -3380,15 +3365,15 @@ func (b *Bot) getRoleFromSession(session *legacySession, guildID, roleID string)
 	}
 
 	var (
-		roles []*legacyRole
+		roles []*discordRole
 		err   error
 	)
 	if b.getGuildRolesFn != nil {
 		roles, err = b.getGuildRolesFn(guildID)
 	} else {
-		runtime := b.resolveDiscordRuntime(session)
+		runtime := b.resolveDiscordRuntime()
 		if runtime == nil {
-			return nil, fmt.Errorf("discord session is unavailable")
+			return nil, fmt.Errorf("discord runtime is unavailable")
 		}
 		roles, err = runtime.GuildRoles(guildID)
 	}
@@ -3420,16 +3405,16 @@ func activeTTSAccessConfigIDs(config *models.TTSChannel) (bool, string, string) 
 	return true, externalBotUserID, chatRoleID
 }
 
-func (b *Bot) computeDesiredTTSAccessMembers(ctx context.Context, guildID, externalBotUserID string) (map[string]*legacyMember, map[string]struct{}, bool, bool, error) {
+func (b *Bot) computeDesiredTTSAccessMembers(ctx context.Context, guildID, externalBotUserID string) (map[string]*discordMember, map[string]struct{}, bool, bool, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	externalBotUserID = strings.TrimSpace(externalBotUserID)
 	if externalBotUserID == "" {
-		return make(map[string]*legacyMember), make(map[string]struct{}), false, false, nil
+		return make(map[string]*discordMember), make(map[string]struct{}), false, false, nil
 	}
 	if !b.hasOwnedDiscordState() {
-		return nil, nil, false, false, fmt.Errorf("discord session state is unavailable for guild %s TTS reconciliation", guildID)
+		return nil, nil, false, false, fmt.Errorf("discord state cache is unavailable for guild %s TTS reconciliation", guildID)
 	}
 
 	guild := b.ownedGuildState(guildID)
@@ -3463,9 +3448,9 @@ func (b *Bot) computeDesiredTTSAccessMembers(ctx context.Context, guildID, exter
 		}
 	}
 
-	allHumanOccupants := make(map[string]*legacyMember)
+	allHumanOccupants := make(map[string]*discordMember)
 	allHumanUnresolvedOccupants := make(map[string]struct{})
-	channelHumanOccupants := make(map[string]map[string]*legacyMember)
+	channelHumanOccupants := make(map[string]map[string]*discordMember)
 	channelHumanUnresolvedOccupants := make(map[string]map[string]struct{})
 	memberResolutionIncomplete := false
 	desiredMemberResolutionIncomplete := false
@@ -3526,7 +3511,7 @@ func (b *Bot) computeDesiredTTSAccessMembers(ctx context.Context, guildID, exter
 		allHumanOccupants[userID] = member
 		occupants := channelHumanOccupants[channelID]
 		if occupants == nil {
-			occupants = make(map[string]*legacyMember)
+			occupants = make(map[string]*discordMember)
 			channelHumanOccupants[channelID] = occupants
 		}
 		occupants[userID] = member
@@ -3554,7 +3539,7 @@ func (b *Bot) computeDesiredTTSAccessMembers(ctx context.Context, guildID, exter
 		return allHumanOccupants, allHumanUnresolvedOccupants, memberResolutionIncomplete, desiredMemberResolutionIncomplete, nil
 	}
 
-	desiredMembers := make(map[string]*legacyMember)
+	desiredMembers := make(map[string]*discordMember)
 	unresolvedDesiredUsers := make(map[string]struct{})
 	for userID, member := range channelHumanOccupants[botChannelID] {
 		desiredMembers[userID] = member
@@ -3581,11 +3566,11 @@ func (b *Bot) computeDesiredTTSAccessMembers(ctx context.Context, guildID, exter
 	return desiredMembers, unresolvedDesiredUsers, memberResolutionIncomplete, desiredMemberResolutionIncomplete, nil
 }
 
-func (b *Bot) cachedGuildMember(guildID string, voiceState *legacyVoiceState) (*legacyMember, bool, error) {
+func (b *Bot) cachedGuildMember(guildID string, voiceState *discordVoiceState) (*discordMember, bool, error) {
 	return b.cachedGuildMemberForTTSAccess(guildID, voiceState, true)
 }
 
-func (b *Bot) cachedGuildMemberForTTSAccess(guildID string, voiceState *legacyVoiceState, allowHydration bool) (*legacyMember, bool, error) {
+func (b *Bot) cachedGuildMemberForTTSAccess(guildID string, voiceState *discordVoiceState, allowHydration bool) (*discordMember, bool, error) {
 	if voiceState == nil {
 		return nil, false, fmt.Errorf("voice state is nil while reconciling guild %s", guildID)
 	}
@@ -3602,14 +3587,14 @@ func (b *Bot) cachedGuildMemberForTTSAccess(guildID string, voiceState *legacyVo
 			return fallbackMember, false, nil
 		}
 		if allowHydration && len(cachedMember.Roles) == 0 && b.canHydrateSparseGuildMember() {
-			var member *legacyMember
+			var member *discordMember
 			var err error
 			if b.getGuildMemberFn != nil {
 				member, err = b.getGuildMemberFn(guildID, userID)
 			} else {
-				runtime := b.resolveDiscordRuntime(nil)
+				runtime := b.resolveDiscordRuntime()
 				if runtime == nil {
-					err = fmt.Errorf("discord session is unavailable")
+					err = fmt.Errorf("discord runtime is unavailable")
 				} else {
 					member, err = runtime.GuildMember(guildID, userID)
 				}
@@ -3638,18 +3623,18 @@ func (b *Bot) cachedGuildMemberForTTSAccess(guildID string, voiceState *legacyVo
 	if memberHasAssignedRoles(fallbackMember) {
 		return fallbackMember, false, nil
 	}
-	if b.resolveDiscordRuntime(nil) == nil {
-		return nil, false, fmt.Errorf("discord session is unavailable for guild %s TTS reconciliation", guildID)
+	if b.resolveDiscordRuntime() == nil {
+		return nil, false, fmt.Errorf("discord runtime is unavailable for guild %s TTS reconciliation", guildID)
 	}
 	if allowHydration && b.canHydrateSparseGuildMember() {
-		var member *legacyMember
+		var member *discordMember
 		var err error
 		if b.getGuildMemberFn != nil {
 			member, err = b.getGuildMemberFn(guildID, userID)
 		} else {
-			runtime := b.resolveDiscordRuntime(nil)
+			runtime := b.resolveDiscordRuntime()
 			if runtime == nil {
-				err = fmt.Errorf("discord session is unavailable")
+				err = fmt.Errorf("discord runtime is unavailable")
 			} else {
 				member, err = runtime.GuildMember(guildID, userID)
 			}
@@ -3684,7 +3669,7 @@ func (b *Bot) canHydrateSparseGuildMember() bool {
 	if b.getGuildMemberFn != nil {
 		return true
 	}
-	runtime := b.resolveDiscordRuntime(nil)
+	runtime := b.resolveDiscordRuntime()
 	return runtime != nil && runtime.SupportsGuildMemberHydration()
 }
 
@@ -3696,449 +3681,449 @@ func shouldRetryIncompleteTTSAccessMemberResolution(ctx context.Context) bool {
 	return value
 }
 
-func hasGuild(guild *legacyGuild) bool {
+func hasGuild(guild *discordGuild) bool {
 	return guild != nil
 }
 
-func hasMember(member *legacyMember) bool {
+func hasMember(member *discordMember) bool {
 	return member != nil
 }
 
-func hasMessage(message *legacyMessage) bool {
+func hasMessage(message *discordMessage) bool {
 	return message != nil
 }
 
-func messageIDValue(message *legacyMessage) string {
+func messageIDValue(message *discordMessage) string {
 	if !hasMessage(message) {
 		return ""
 	}
 	return message.ID
 }
 
-func messageID(message *legacyMessage) string {
+func messageID(message *discordMessage) string {
 	return strings.TrimSpace(messageIDValue(message))
 }
 
-func hasMessageID(message *legacyMessage) bool {
+func hasMessageID(message *discordMessage) bool {
 	return messageID(message) != ""
 }
 
-func messageAuthorValue(message *legacyMessage) *legacyUser {
+func messageAuthorValue(message *discordMessage) *discordUser {
 	if !hasMessage(message) {
 		return nil
 	}
 	return message.Author
 }
 
-func messageAuthor(message *legacyMessage) *legacyUser {
+func messageAuthor(message *discordMessage) *discordUser {
 	return messageAuthorValue(message)
 }
 
-func hasMessageAuthor(message *legacyMessage) bool {
+func hasMessageAuthor(message *discordMessage) bool {
 	return messageAuthor(message) != nil
 }
 
-func messageAuthorID(message *legacyMessage) string {
+func messageAuthorID(message *discordMessage) string {
 	return userID(messageAuthor(message))
 }
 
-func messageAuthorIsBot(message *legacyMessage) bool {
+func messageAuthorIsBot(message *discordMessage) bool {
 	return userIsBot(messageAuthor(message))
 }
 
-func messageContentValue(message *legacyMessage) string {
+func messageContentValue(message *discordMessage) string {
 	if !hasMessage(message) {
 		return ""
 	}
 	return message.Content
 }
 
-func messageEmbedsValue(message *legacyMessage) []*legacyMessageEmbed {
+func messageEmbedsValue(message *discordMessage) []*discordMessageEmbed {
 	if !hasMessage(message) {
 		return nil
 	}
 	return message.Embeds
 }
 
-func messageHasEmbeds(message *legacyMessage) bool {
+func messageHasEmbeds(message *discordMessage) bool {
 	return len(messageEmbedsValue(message)) > 0
 }
 
-func messageStickerItemsValue(message *legacyMessage) []*legacyStickerItem {
+func messageStickerItemsValue(message *discordMessage) []*discordStickerItem {
 	if !hasMessage(message) {
 		return nil
 	}
 	return message.StickerItems
 }
 
-func messageHasStickerItems(message *legacyMessage) bool {
+func messageHasStickerItems(message *discordMessage) bool {
 	return len(messageStickerItemsValue(message)) > 0
 }
 
-func messageAttachmentsValue(message *legacyMessage) []*legacyMessageAttachment {
+func messageAttachmentsValue(message *discordMessage) []*discordMessageAttachment {
 	if !hasMessage(message) {
 		return nil
 	}
 	return message.Attachments
 }
 
-func messageHasAttachments(message *legacyMessage) bool {
+func messageHasAttachments(message *discordMessage) bool {
 	return len(messageAttachmentsValue(message)) > 0
 }
 
-func messageMentionChannelsValue(message *legacyMessage) []*legacyChannel {
+func messageMentionChannelsValue(message *discordMessage) []*discordChannel {
 	if !hasMessage(message) {
 		return nil
 	}
 	return message.MentionChannels
 }
 
-func messageMentionsValue(message *legacyMessage) []*legacyUser {
+func messageMentionsValue(message *discordMessage) []*discordUser {
 	if !hasMessage(message) {
 		return nil
 	}
 	return message.Mentions
 }
 
-func messageCreateType(message *legacyMessageCreate) ttsIngressMessageType {
+func messageCreateType(message *discordMessageCreate) ttsIngressMessageType {
 	if !hasMessageCreate(message) {
 		return ttsIngressMessageTypeUnknown
 	}
 	return messageCreateTypeValue(message)
 }
 
-func messageCreateMessageValue(message *legacyMessageCreate) *legacyMessage {
+func messageCreateMessageValue(message *discordMessageCreate) *discordMessage {
 	if message == nil {
 		return nil
 	}
 	return message.Message
 }
 
-func messageCreateMessage(message *legacyMessageCreate) *legacyMessage {
+func messageCreateMessage(message *discordMessageCreate) *discordMessage {
 	return messageCreateMessageValue(message)
 }
 
-func hasMessageCreate(message *legacyMessageCreate) bool {
+func hasMessageCreate(message *discordMessageCreate) bool {
 	return message != nil && hasMessage(messageCreateMessage(message))
 }
 
-func messageCreateID(message *legacyMessageCreate) string {
+func messageCreateID(message *discordMessageCreate) string {
 	if !hasMessageCreate(message) {
 		return ""
 	}
 	return messageID(messageCreateMessage(message))
 }
 
-func messageCreateGuildID(message *legacyMessageCreate) string {
+func messageCreateGuildID(message *discordMessageCreate) string {
 	if !hasMessageCreate(message) {
 		return ""
 	}
 	return strings.TrimSpace(messageCreateGuildIDValue(message))
 }
 
-func messageCreateChannelID(message *legacyMessageCreate) string {
+func messageCreateChannelID(message *discordMessageCreate) string {
 	if !hasMessageCreate(message) {
 		return ""
 	}
 	return strings.TrimSpace(messageCreateChannelIDValue(message))
 }
 
-func messageCreateAuthor(message *legacyMessageCreate) *legacyUser {
+func messageCreateAuthor(message *discordMessageCreate) *discordUser {
 	if !hasMessageCreate(message) {
 		return nil
 	}
 	return messageCreateAuthorValue(message)
 }
 
-func hasMessageCreateAuthor(message *legacyMessageCreate) bool {
+func hasMessageCreateAuthor(message *discordMessageCreate) bool {
 	return messageCreateAuthor(message) != nil
 }
 
-func messageCreateAuthorID(message *legacyMessageCreate) string {
+func messageCreateAuthorID(message *discordMessageCreate) string {
 	return userID(messageCreateAuthor(message))
 }
 
-func messageCreateAuthorIsBot(message *legacyMessageCreate) bool {
+func messageCreateAuthorIsBot(message *discordMessageCreate) bool {
 	return userIsBot(messageCreateAuthor(message))
 }
 
-func messageCreateWebhookID(message *legacyMessageCreate) string {
+func messageCreateWebhookID(message *discordMessageCreate) string {
 	if !hasMessageCreate(message) {
 		return ""
 	}
 	return strings.TrimSpace(messageCreateWebhookIDValue(message))
 }
 
-func messageCreateTypeValue(message *legacyMessageCreate) ttsIngressMessageType {
+func messageCreateTypeValue(message *discordMessageCreate) ttsIngressMessageType {
 	if message == nil || message.Message == nil {
 		return ttsIngressMessageTypeUnknown
 	}
 	return ttsIngressMessageTypeFromRaw(message.Type)
 }
 
-func messageCreateGuildIDValue(message *legacyMessageCreate) string {
+func messageCreateGuildIDValue(message *discordMessageCreate) string {
 	if message == nil || message.Message == nil {
 		return ""
 	}
 	return message.GuildID
 }
 
-func messageCreateChannelIDValue(message *legacyMessageCreate) string {
+func messageCreateChannelIDValue(message *discordMessageCreate) string {
 	if message == nil || message.Message == nil {
 		return ""
 	}
 	return message.ChannelID
 }
 
-func messageCreateAuthorValue(message *legacyMessageCreate) *legacyUser {
+func messageCreateAuthorValue(message *discordMessageCreate) *discordUser {
 	if message == nil || message.Message == nil {
 		return nil
 	}
 	return message.Author
 }
 
-func messageCreateWebhookIDValue(message *legacyMessageCreate) string {
+func messageCreateWebhookIDValue(message *discordMessageCreate) string {
 	if message == nil || message.Message == nil {
 		return ""
 	}
 	return message.WebhookID
 }
 
-func hasChannel(channel *legacyChannel) bool {
+func hasChannel(channel *discordChannel) bool {
 	return channel != nil
 }
 
-func channelIDValue(channel *legacyChannel) string {
+func channelIDValue(channel *discordChannel) string {
 	if !hasChannel(channel) {
 		return ""
 	}
 	return channel.ID
 }
 
-func channelID(channel *legacyChannel) string {
+func channelID(channel *discordChannel) string {
 	return strings.TrimSpace(channelIDValue(channel))
 }
 
-func channelGuildIDValue(channel *legacyChannel) string {
+func channelGuildIDValue(channel *discordChannel) string {
 	if !hasChannel(channel) {
 		return ""
 	}
 	return channel.GuildID
 }
 
-func channelGuildID(channel *legacyChannel) string {
+func channelGuildID(channel *discordChannel) string {
 	return strings.TrimSpace(channelGuildIDValue(channel))
 }
 
-func channelNameValue(channel *legacyChannel) string {
+func channelNameValue(channel *discordChannel) string {
 	if !hasChannel(channel) {
 		return ""
 	}
 	return channel.Name
 }
 
-func channelName(channel *legacyChannel) string {
+func channelName(channel *discordChannel) string {
 	return strings.TrimSpace(channelNameValue(channel))
 }
 
-func unknownChannelTypeRaw() legacyChannelType {
-	return legacyChannelTypeUnknown
+func unknownChannelTypeRaw() discordChannelType {
+	return discordChannelTypeUnknown
 }
 
-func channelTypeValue(channel *legacyChannel) legacyChannelType {
+func channelTypeValue(channel *discordChannel) discordChannelType {
 	if !hasChannel(channel) {
 		return unknownChannelTypeRaw()
 	}
 	return channel.Type
 }
 
-func channelType(channel *legacyChannel) legacyChannelType {
+func channelType(channel *discordChannel) discordChannelType {
 	return channelTypeValue(channel)
 }
 
-func channelThreadValue(channel *legacyChannel) bool {
+func channelThreadValue(channel *discordChannel) bool {
 	if !hasChannel(channel) {
 		return false
 	}
 	return channel.IsThread()
 }
 
-func channelIsThread(channel *legacyChannel) bool {
+func channelIsThread(channel *discordChannel) bool {
 	return channelThreadValue(channel)
 }
 
-func guildTextChannelType() legacyChannelType {
+func guildTextChannelType() discordChannelType {
 	return guildTextChannelTypeValue()
 }
 
-func guildTextChannelTypeValue() legacyChannelType {
-	return legacyChannelTypeGuildText
+func guildTextChannelTypeValue() discordChannelType {
+	return discordChannelTypeGuildText
 }
 
-func channelIsGuildText(channel *legacyChannel) bool {
+func channelIsGuildText(channel *discordChannel) bool {
 	return channelType(channel) == guildTextChannelType()
 }
 
-func guildVoiceChannelType() legacyChannelType {
+func guildVoiceChannelType() discordChannelType {
 	return guildVoiceChannelTypeValue()
 }
 
-func guildVoiceChannelTypeValue() legacyChannelType {
-	return legacyChannelTypeGuildVoice
+func guildVoiceChannelTypeValue() discordChannelType {
+	return discordChannelTypeGuildVoice
 }
 
-func channelIsGuildVoice(channel *legacyChannel) bool {
+func channelIsGuildVoice(channel *discordChannel) bool {
 	return channelType(channel) == guildVoiceChannelType()
 }
 
-func guildStageVoiceChannelType() legacyChannelType {
+func guildStageVoiceChannelType() discordChannelType {
 	return guildStageVoiceChannelTypeValue()
 }
 
-func guildStageVoiceChannelTypeValue() legacyChannelType {
-	return legacyChannelTypeGuildStageVoice
+func guildStageVoiceChannelTypeValue() discordChannelType {
+	return discordChannelTypeGuildStageVoice
 }
 
-func channelIsGuildStageVoice(channel *legacyChannel) bool {
+func channelIsGuildStageVoice(channel *discordChannel) bool {
 	return channelType(channel) == guildStageVoiceChannelType()
 }
 
-func hasVoiceState(voiceState *legacyVoiceState) bool {
+func hasVoiceState(voiceState *discordVoiceState) bool {
 	return voiceState != nil
 }
 
-func voiceStateChannelIDValue(voiceState *legacyVoiceState) string {
+func voiceStateChannelIDValue(voiceState *discordVoiceState) string {
 	if !hasVoiceState(voiceState) {
 		return ""
 	}
 	return voiceState.ChannelID
 }
 
-func voiceStateChannelID(voiceState *legacyVoiceState) string {
+func voiceStateChannelID(voiceState *discordVoiceState) string {
 	return strings.TrimSpace(voiceStateChannelIDValue(voiceState))
 }
 
-func voiceStateGuildIDValue(voiceState *legacyVoiceState) string {
+func voiceStateGuildIDValue(voiceState *discordVoiceState) string {
 	if !hasVoiceState(voiceState) {
 		return ""
 	}
 	return voiceState.GuildID
 }
 
-func voiceStateGuildID(voiceState *legacyVoiceState) string {
+func voiceStateGuildID(voiceState *discordVoiceState) string {
 	return strings.TrimSpace(voiceStateGuildIDValue(voiceState))
 }
 
-func voiceStateUserIDValue(voiceState *legacyVoiceState) string {
+func voiceStateUserIDValue(voiceState *discordVoiceState) string {
 	if !hasVoiceState(voiceState) {
 		return ""
 	}
 	return voiceState.UserID
 }
 
-func voiceStateUserID(voiceState *legacyVoiceState) string {
+func voiceStateUserID(voiceState *discordVoiceState) string {
 	return strings.TrimSpace(voiceStateUserIDValue(voiceState))
 }
 
-func voiceStateMemberValue(voiceState *legacyVoiceState) *legacyMember {
+func voiceStateMemberValue(voiceState *discordVoiceState) *discordMember {
 	if !hasVoiceState(voiceState) {
 		return nil
 	}
 	return voiceState.Member
 }
 
-func voiceStateMember(voiceState *legacyVoiceState) *legacyMember {
+func voiceStateMember(voiceState *discordVoiceState) *discordMember {
 	return voiceStateMemberValue(voiceState)
 }
 
-func hasVoiceStateUpdate(voiceState *legacyVoiceStateUpdate) bool {
+func hasVoiceStateUpdate(voiceState *discordVoiceStateUpdate) bool {
 	return voiceState != nil
 }
 
-func voiceStateUpdateVoiceStateValue(voiceState *legacyVoiceStateUpdate) *legacyVoiceState {
+func voiceStateUpdateVoiceStateValue(voiceState *discordVoiceStateUpdate) *discordVoiceState {
 	if !hasVoiceStateUpdate(voiceState) {
 		return nil
 	}
 	return voiceState.VoiceState
 }
 
-func voiceStateUpdateVoiceState(voiceState *legacyVoiceStateUpdate) *legacyVoiceState {
+func voiceStateUpdateVoiceState(voiceState *discordVoiceStateUpdate) *discordVoiceState {
 	return voiceStateUpdateVoiceStateValue(voiceState)
 }
 
-func hasVoiceStateUpdateVoiceState(voiceState *legacyVoiceStateUpdate) bool {
+func hasVoiceStateUpdateVoiceState(voiceState *discordVoiceStateUpdate) bool {
 	return hasVoiceState(voiceStateUpdateVoiceState(voiceState))
 }
 
-func voiceStateBeforeUpdateValue(voiceState *legacyVoiceStateUpdate) *legacyVoiceState {
+func voiceStateBeforeUpdateValue(voiceState *discordVoiceStateUpdate) *discordVoiceState {
 	if !hasVoiceStateUpdate(voiceState) {
 		return nil
 	}
 	return voiceState.BeforeUpdate
 }
 
-func voiceStateBeforeUpdate(voiceState *legacyVoiceStateUpdate) *legacyVoiceState {
+func voiceStateBeforeUpdate(voiceState *discordVoiceStateUpdate) *discordVoiceState {
 	return voiceStateBeforeUpdateValue(voiceState)
 }
 
-func hasVoiceStateBeforeUpdate(voiceState *legacyVoiceStateUpdate) bool {
+func hasVoiceStateBeforeUpdate(voiceState *discordVoiceStateUpdate) bool {
 	return hasVoiceState(voiceStateBeforeUpdate(voiceState))
 }
 
-func voiceStateUpdateMemberValue(voiceState *legacyVoiceStateUpdate) *legacyMember {
+func voiceStateUpdateMemberValue(voiceState *discordVoiceStateUpdate) *discordMember {
 	if !hasVoiceStateUpdate(voiceState) {
 		return nil
 	}
 	return voiceState.Member
 }
 
-func voiceStateUpdateMember(voiceState *legacyVoiceStateUpdate) *legacyMember {
+func voiceStateUpdateMember(voiceState *discordVoiceStateUpdate) *discordMember {
 	return voiceStateUpdateMemberValue(voiceState)
 }
 
-func voiceStateUpdateGuildIDValue(voiceState *legacyVoiceStateUpdate) string {
+func voiceStateUpdateGuildIDValue(voiceState *discordVoiceStateUpdate) string {
 	if !hasVoiceStateUpdate(voiceState) {
 		return ""
 	}
 	return voiceState.GuildID
 }
 
-func voiceStateUpdateGuildID(voiceState *legacyVoiceStateUpdate) string {
+func voiceStateUpdateGuildID(voiceState *discordVoiceStateUpdate) string {
 	if !hasVoiceStateUpdate(voiceState) || !hasVoiceStateUpdateVoiceState(voiceState) {
 		return ""
 	}
 	return strings.TrimSpace(voiceStateUpdateGuildIDValue(voiceState))
 }
 
-func voiceStateUpdateUserIDValue(voiceState *legacyVoiceStateUpdate) string {
+func voiceStateUpdateUserIDValue(voiceState *discordVoiceStateUpdate) string {
 	if !hasVoiceStateUpdate(voiceState) {
 		return ""
 	}
 	return voiceState.UserID
 }
 
-func voiceStateUpdateUserID(voiceState *legacyVoiceStateUpdate) string {
+func voiceStateUpdateUserID(voiceState *discordVoiceStateUpdate) string {
 	if !hasVoiceStateUpdate(voiceState) || !hasVoiceStateUpdateVoiceState(voiceState) {
 		return ""
 	}
 	return strings.TrimSpace(voiceStateUpdateUserIDValue(voiceState))
 }
 
-func voiceStateUpdateChannelIDValue(voiceState *legacyVoiceStateUpdate) string {
+func voiceStateUpdateChannelIDValue(voiceState *discordVoiceStateUpdate) string {
 	if !hasVoiceStateUpdate(voiceState) {
 		return ""
 	}
 	return voiceState.ChannelID
 }
 
-func voiceStateUpdateChannelID(voiceState *legacyVoiceStateUpdate) string {
+func voiceStateUpdateChannelID(voiceState *discordVoiceStateUpdate) string {
 	if !hasVoiceStateUpdate(voiceState) || !hasVoiceStateUpdateVoiceState(voiceState) {
 		return ""
 	}
 	return strings.TrimSpace(voiceStateUpdateChannelIDValue(voiceState))
 }
 
-func cloneVoiceStateMember(member *legacyMember, guildID string) *legacyMember {
+func cloneVoiceStateMember(member *discordMember, guildID string) *discordMember {
 	if !hasMember(member) {
 		return nil
 	}
@@ -4151,210 +4136,210 @@ func cloneVoiceStateMember(member *legacyMember, guildID string) *legacyMember {
 	return &clonedMember
 }
 
-func memberUserValue(member *legacyMember) *legacyUser {
+func memberUserValue(member *discordMember) *discordUser {
 	if !hasMember(member) {
 		return nil
 	}
 	return member.User
 }
 
-func memberUser(member *legacyMember) *legacyUser {
+func memberUser(member *discordMember) *discordUser {
 	return memberUserValue(member)
 }
 
-func memberHasUser(member *legacyMember) bool {
+func memberHasUser(member *discordMember) bool {
 	return memberUser(member) != nil
 }
 
-func userIDValue(user *legacyUser) string {
+func userIDValue(user *discordUser) string {
 	if user == nil {
 		return ""
 	}
 	return user.ID
 }
 
-func userID(user *legacyUser) string {
+func userID(user *discordUser) string {
 	return strings.TrimSpace(userIDValue(user))
 }
 
-func userUsernameValue(user *legacyUser) string {
+func userUsernameValue(user *discordUser) string {
 	if user == nil {
 		return ""
 	}
 	return user.Username
 }
 
-func userUsername(user *legacyUser) string {
+func userUsername(user *discordUser) string {
 	return strings.TrimSpace(userUsernameValue(user))
 }
 
-func userBotValue(user *legacyUser) bool {
+func userBotValue(user *discordUser) bool {
 	return user != nil && user.Bot
 }
 
-func userIsBot(user *legacyUser) bool {
+func userIsBot(user *discordUser) bool {
 	return userBotValue(user)
 }
 
-func memberUserID(member *legacyMember) string {
+func memberUserID(member *discordMember) string {
 	return strings.TrimSpace(userID(memberUser(member)))
 }
 
-func guildOwnerIDValue(guild *legacyGuild) string {
+func guildOwnerIDValue(guild *discordGuild) string {
 	if !hasGuild(guild) {
 		return ""
 	}
 	return guild.OwnerID
 }
 
-func guildOwnerID(guild *legacyGuild) string {
+func guildOwnerID(guild *discordGuild) string {
 	return strings.TrimSpace(guildOwnerIDValue(guild))
 }
 
-func guildIDValue(guild *legacyGuild) string {
+func guildIDValue(guild *discordGuild) string {
 	if !hasGuild(guild) {
 		return ""
 	}
 	return guild.ID
 }
 
-func guildID(guild *legacyGuild) string {
+func guildID(guild *discordGuild) string {
 	return strings.TrimSpace(guildIDValue(guild))
 }
 
-func guildUnavailableValue(guild *legacyGuild) bool {
+func guildUnavailableValue(guild *discordGuild) bool {
 	return hasGuild(guild) && guild.Unavailable
 }
 
-func guildIsUnavailable(guild *legacyGuild) bool {
+func guildIsUnavailable(guild *discordGuild) bool {
 	return guildUnavailableValue(guild)
 }
 
-func memberMatchesUserID(member *legacyMember, userID string) bool {
+func memberMatchesUserID(member *discordMember, userID string) bool {
 	return memberUserID(member) != "" && memberUserID(member) == strings.TrimSpace(userID)
 }
 
-func memberHasIdentity(member *legacyMember) bool {
+func memberHasIdentity(member *discordMember) bool {
 	return memberUserID(member) != ""
 }
 
-func memberHasAssignedRoles(member *legacyMember) bool {
+func memberHasAssignedRoles(member *discordMember) bool {
 	return len(memberRoleIDs(member)) > 0
 }
 
-func memberGuildIDValue(member *legacyMember) string {
+func memberGuildIDValue(member *discordMember) string {
 	if !hasMember(member) {
 		return ""
 	}
 	return member.GuildID
 }
 
-func memberGuildID(member *legacyMember) string {
+func memberGuildID(member *discordMember) string {
 	return strings.TrimSpace(memberGuildIDValue(member))
 }
 
-func assignMemberGuildID(member *legacyMember, guildID string) {
+func assignMemberGuildID(member *discordMember, guildID string) {
 	if !hasMember(member) {
 		return
 	}
 	member.GuildID = strings.TrimSpace(guildID)
 }
 
-func guildMembersValue(guild *legacyGuild) []*legacyMember {
+func guildMembersValue(guild *discordGuild) []*discordMember {
 	if !hasGuild(guild) {
 		return nil
 	}
 	return guild.Members
 }
 
-func guildMembers(guild *legacyGuild) []*legacyMember {
+func guildMembers(guild *discordGuild) []*discordMember {
 	return guildMembersValue(guild)
 }
 
-func guildRolesValue(guild *legacyGuild) []*legacyRole {
+func guildRolesValue(guild *discordGuild) []*discordRole {
 	if !hasGuild(guild) {
 		return nil
 	}
 	return guild.Roles
 }
 
-func guildRoles(guild *legacyGuild) []*legacyRole {
+func guildRoles(guild *discordGuild) []*discordRole {
 	return guildRolesValue(guild)
 }
 
-func guildVoiceStatesValue(guild *legacyGuild) []*legacyVoiceState {
+func guildVoiceStatesValue(guild *discordGuild) []*discordVoiceState {
 	if !hasGuild(guild) {
 		return nil
 	}
 	return guild.VoiceStates
 }
 
-func guildVoiceStates(guild *legacyGuild) []*legacyVoiceState {
+func guildVoiceStates(guild *discordGuild) []*discordVoiceState {
 	return guildVoiceStatesValue(guild)
 }
 
-func guildHasVoiceStates(guild *legacyGuild) bool {
+func guildHasVoiceStates(guild *discordGuild) bool {
 	return guildVoiceStates(guild) != nil
 }
 
-func guildCreateGuildValue(guild *legacyGuildCreate) *legacyGuild {
+func guildCreateGuildValue(guild *discordGuildCreate) *discordGuild {
 	if guild == nil {
 		return nil
 	}
 	return guild.Guild
 }
 
-func guildCreateGuild(guild *legacyGuildCreate) *legacyGuild {
+func guildCreateGuild(guild *discordGuildCreate) *discordGuild {
 	return guildCreateGuildValue(guild)
 }
 
-func hasGuildCreateGuild(guild *legacyGuildCreate) bool {
+func hasGuildCreateGuild(guild *discordGuildCreate) bool {
 	return hasGuild(guildCreateGuild(guild))
 }
 
-func memberRoleIDsRaw(member *legacyMember) []string {
+func memberRoleIDsRaw(member *discordMember) []string {
 	if !hasMember(member) {
 		return nil
 	}
 	return member.Roles
 }
 
-func memberRoleIDsValue(member *legacyMember) []string {
+func memberRoleIDsValue(member *discordMember) []string {
 	return memberRoleIDsRaw(member)
 }
 
-func memberRoleIDs(member *legacyMember) []string {
+func memberRoleIDs(member *discordMember) []string {
 	return memberRoleIDsValue(member)
 }
 
-func memberUsername(member *legacyMember) string {
+func memberUsername(member *discordMember) string {
 	return userUsername(memberUser(member))
 }
 
-func memberNickRaw(member *legacyMember) string {
+func memberNickRaw(member *discordMember) string {
 	if !hasMember(member) {
 		return ""
 	}
 	return member.Nick
 }
 
-func memberNickValue(member *legacyMember) string {
+func memberNickValue(member *discordMember) string {
 	return memberNickRaw(member)
 }
 
-func memberNick(member *legacyMember) string {
+func memberNick(member *discordMember) string {
 	return strings.TrimSpace(memberNickValue(member))
 }
 
-func memberUserIsBot(member *legacyMember) bool {
+func memberUserIsBot(member *discordMember) bool {
 	return userIsBot(memberUser(member))
 }
 
-func hasResolvedVoiceStateMemberIdentity(member *legacyMember) bool {
+func hasResolvedVoiceStateMemberIdentity(member *discordMember) bool {
 	return memberHasIdentity(member)
 }
 
-func memberHasRole(member *legacyMember, roleID string) bool {
+func memberHasRole(member *discordMember, roleID string) bool {
 	if member == nil {
 		return false
 	}
@@ -4398,7 +4383,7 @@ func (b *Bot) ttsAccessAutomaticReconcileDisabled() bool {
 	return b.config != nil && b.config.DisableTTSAccessStartupReconcile
 }
 
-func (b *Bot) scheduleGuildTTSAccessSnapshotReconcile(guildID string, snapshot *legacyGuild) {
+func (b *Bot) scheduleGuildTTSAccessSnapshotReconcile(guildID string, snapshot *discordGuild) {
 	guildID = strings.TrimSpace(guildID)
 	if guildID != "" {
 		if hydratedTTSAccessVoiceSnapshot(snapshot, guildID) {
@@ -4416,7 +4401,7 @@ func (b *Bot) scheduleGuildTTSAccessSnapshotReconcile(guildID string, snapshot *
 	b.scheduleGuildTTSAccessStartupReconcile(guildID)
 }
 
-func hydratedTTSAccessVoiceSnapshot(guild *legacyGuild, expectedGuildID string) bool {
+func hydratedTTSAccessVoiceSnapshot(guild *discordGuild, expectedGuildID string) bool {
 	if !hasGuild(guild) || guildID(guild) != expectedGuildID || guildIsUnavailable(guild) {
 		return false
 	}
@@ -4748,7 +4733,7 @@ func (b *Bot) scanExistingTimerMessagesForConfigTarget(channel cleanupChannelTar
 	}
 }
 
-func (b *Bot) deleteOverdueTimerMessagesForConfigTarget(channel cleanupChannelTarget, config *models.Channel, messages []*legacyMessage, firstOverdueMessageID string, expectedInterval int, expectedGeneration int64) error {
+func (b *Bot) deleteOverdueTimerMessagesForConfigTarget(channel cleanupChannelTarget, config *models.Channel, messages []*discordMessage, firstOverdueMessageID string, expectedInterval int, expectedGeneration int64) error {
 	matches, err := b.validateExpectedTimerCleanupConfigForBackfill(config.GuildID, config.ChannelID, expectedInterval, expectedGeneration)
 	if err != nil {
 		return fmt.Errorf("failed to verify timer cleanup config before deleting overdue messages for channel %s: %w", config.ChannelID, err)
@@ -4778,7 +4763,7 @@ func (b *Bot) deleteOverdueTimerMessagesForConfigTarget(channel cleanupChannelTa
 	if b.deleteChannelMessagesDetailedTargetFn != nil || b.deleteChannelMessagesDetailedFn != nil {
 		return verifyOverdueTimerDeleteResults(overdueIDs, b.deleteChannelMessagesDetailedTarget(channel, overdueIDs))
 	}
-	if b.resolveDiscordRuntime(nil) != nil && len(overdueIDs) > 1 {
+	if b.resolveDiscordRuntime() != nil && len(overdueIDs) > 1 {
 		err := b.bulkDeleteMessagesTarget(channel, overdueIDs)
 		if err == nil {
 			return nil
@@ -4888,7 +4873,7 @@ func (b *Bot) requeueMessageExpiriesForChannel(guildID, channelID string, interv
 	return b.db.RequeueMessageExpiriesForChannel(guildID, channelID, interval, configGeneration)
 }
 
-func (b *Bot) getCachedChannel(channelID string) (*legacyChannel, error) {
+func (b *Bot) getCachedChannel(channelID string) (*discordChannel, error) {
 	if b.getCachedChannelFn != nil {
 		return b.getCachedChannelFn(channelID)
 	}
@@ -4900,13 +4885,13 @@ func (b *Bot) getCachedChannel(channelID string) (*legacyChannel, error) {
 	return cache.Channel(channelID)
 }
 
-func (b *Bot) getChannel(channelID string) (*legacyChannel, error) {
+func (b *Bot) getChannel(channelID string) (*discordChannel, error) {
 	if b.getChannelFn != nil {
 		return b.getChannelFn(channelID)
 	}
-	runtime := b.resolveDiscordRuntime(nil)
+	runtime := b.resolveDiscordRuntime()
 	if runtime == nil {
-		return nil, fmt.Errorf("discord session is unavailable")
+		return nil, fmt.Errorf("discord runtime is unavailable")
 	}
 
 	return runtime.Channel(channelID)
@@ -4980,7 +4965,7 @@ func isDiscordRESTErrorCode(err error, codes ...int) bool {
 
 func (b *Bot) dispatchInactiveCleanupWorkerTarget(channel cleanupChannelTarget, interval int, lastActivity *time.Time) error {
 	if b.startInactiveCleanupWorkerFn != nil {
-		return b.startInactiveCleanupWorkerFn(channel.legacyChannel(), interval, lastActivity)
+		return b.startInactiveCleanupWorkerFn(channel.discordChannel(), interval, lastActivity)
 	}
 
 	config := &models.ChannelConfig{
@@ -5108,7 +5093,7 @@ func (b *Bot) removeTimerConfigIfMatchesAndInvalidateMessageExpiries(guildID, ch
 	return true, nil
 }
 
-func (b *Bot) fetchChannelMessagesPageTarget(channel cleanupChannelTarget, beforeID string) ([]*legacyMessage, error) {
+func (b *Bot) fetchChannelMessagesPageTarget(channel cleanupChannelTarget, beforeID string) ([]*discordMessage, error) {
 	if b.fetchChannelMessagesPageTargetFn != nil {
 		return b.fetchChannelMessagesPageTargetFn(channel, beforeID)
 	}
@@ -5186,67 +5171,43 @@ func (b *Bot) removeMemberRole(guildID, userID, roleID string) error {
 	return runtime.GuildMemberRoleRemove(guildID, userID, roleID)
 }
 
-func (b *Bot) respondToInteractionHandle(handle commandInteractionHandle, response *legacyInteractionResponse) error {
+func (b *Bot) respondToInteractionHandle(handle commandInteractionHandle, spec commandMessageSpec, responseType commandInteractionResponseType) error {
+	if handle.respondSpecFn != nil {
+		return handle.respondSpecFn(spec, responseType)
+	}
 	if b.interactionRespondHandleFn != nil {
-		return b.interactionRespondHandleFn(handle, response)
+		return b.interactionRespondHandleFn(handle, spec, responseType)
 	}
-	if b.interactionRespondFn != nil {
-		var session *legacySession
-		if runtime := b.resolveDiscordRuntime(nil); runtime != nil {
-			session = runtime.Session()
-		}
-		return b.interactionRespondFn(session, handle.source, response)
-	}
-	if handle.inner == nil {
-		return fmt.Errorf("interaction is nil")
-	}
-	runtime, err := b.ownedDiscordRuntimeOrError()
-	if err != nil {
-		return err
-	}
-
-	return runtime.InteractionRespond(handle.inner, response)
+	return fmt.Errorf("interaction response handler is unavailable")
 }
 
-func (b *Bot) createFollowupMessageHandle(handle commandInteractionHandle, wait bool, params *legacyWebhookParams) (*legacyMessage, error) {
-	if handle.inner == nil {
-		return nil, fmt.Errorf("interaction is nil")
-	}
-
+func (b *Bot) createFollowupMessageHandle(handle commandInteractionHandle, wait bool, spec commandMessageSpec) (*discordMessage, error) {
 	var (
-		message *legacyMessage
+		message *discordMessage
 		err     error
 	)
 
-	if b.createFollowupMessageHandleFn != nil {
-		message, err = b.createFollowupMessageHandleFn(handle, wait, params)
-	} else if b.createFollowupMessageFn != nil {
-		var session *legacySession
-		if runtime := b.resolveDiscordRuntime(nil); runtime != nil {
-			session = runtime.Session()
-		}
-		message, err = b.createFollowupMessageFn(session, handle.source, wait, params)
+	if handle.followupSpecFn != nil {
+		message, err = handle.followupSpecFn(spec)
+	} else if b.createFollowupMessageHandleFn != nil {
+		message, err = b.createFollowupMessageHandleFn(handle, wait, spec)
 	} else {
-		runtime, err := b.ownedDiscordRuntimeOrError()
-		if err != nil {
-			return nil, err
-		}
-		return runtime.FollowupMessageCreate(handle.inner, wait, params)
+		return nil, fmt.Errorf("followup message handler is unavailable")
 	}
 	if err != nil {
 		return nil, err
 	}
 
-	b.enqueueTimerExpiryForFollowupHandle(handle, params, message)
+	b.enqueueTimerExpiryForFollowupHandle(handle, spec.discordWebhookParams(), message)
 
 	return message, nil
 }
 
-func (b *Bot) enqueueTimerExpiryForFollowupHandle(handle commandInteractionHandle, params *legacyWebhookParams, message *legacyMessage) {
+func (b *Bot) enqueueTimerExpiryForFollowupHandle(handle commandInteractionHandle, params *discordWebhookParams, message *discordMessage) {
 	if !hasMessage(message) || handle.inner == nil {
 		return
 	}
-	if params != nil && params.Flags&legacyMessageFlagEphemeral != 0 {
+	if params != nil && params.Flags&discordMessageFlagEphemeral != 0 {
 		return
 	}
 
@@ -5573,7 +5534,7 @@ func (b *Bot) runInactiveStartupRestore(ctx context.Context, guildID, channelID 
 			return
 		}
 		if b.afterInactiveStartupLookupFn != nil {
-			b.afterInactiveStartupLookupFn(guildID, channelID, channel.legacyChannel())
+			b.afterInactiveStartupLookupFn(guildID, channelID, channel.discordChannel())
 		}
 
 		config, matches, err = b.currentInactiveSnapshotConfig(guildID, channelID, snapshotInterval, snapshotLastActivity, snapshotGeneration)
@@ -5890,13 +5851,13 @@ func (b *Bot) runTimerQueueRecovery(ctx context.Context, guildID, channelID stri
 			if strings.EqualFold(strings.TrimSpace(config.Option), CleanupModeTimer) && config.Interval > models.TimerCleanupMaximumIntervalSeconds {
 				retired, retireErr := b.retirePersistedTimerCleanupConfigWithGeneration(guildID, channelID, config.Interval, config.ConfigGeneration)
 				if retireErr != nil {
-					logger.Warn("Stopping timer expiry queue recovery for channel %s after legacy interval retirement failed: %v", channelID, retireErr)
+					logger.Warn("Stopping timer expiry queue recovery for channel %s after discord interval retirement failed: %v", channelID, retireErr)
 					return
 				}
 				if retired {
-					logger.Warn("Stopping timer expiry queue recovery for channel %s after retiring legacy interval above the supported maximum: %v", channelID, err)
+					logger.Warn("Stopping timer expiry queue recovery for channel %s after retiring discord interval above the supported maximum: %v", channelID, err)
 				} else {
-					logger.Warn("Stopping timer expiry queue recovery for channel %s after legacy interval was already retired or changed: %v", channelID, err)
+					logger.Warn("Stopping timer expiry queue recovery for channel %s after discord interval was already retired or changed: %v", channelID, err)
 				}
 				return
 			}
@@ -5945,7 +5906,7 @@ func (b *Bot) runTimerQueueRecovery(ctx context.Context, guildID, channelID stri
 	}
 }
 
-// Deprecated: runTimerStartupRestore preserves the legacy timer startup/restore
+// Deprecated: runTimerStartupRestore preserves the discord timer startup/restore
 // loop. Production timer recovery now goes through launchTimerStartupRestore,
 // which coalesces work into runTimerQueueRecovery and the expiry worker.
 func (b *Bot) runTimerStartupRestore(ctx context.Context, guildID, channelID string, firstSweepDelay time.Duration) {
@@ -5973,13 +5934,13 @@ func (b *Bot) runTimerStartupRestore(ctx context.Context, guildID, channelID str
 			if strings.EqualFold(strings.TrimSpace(config.Option), CleanupModeTimer) && config.Interval > models.TimerCleanupMaximumIntervalSeconds {
 				retired, retireErr := b.retirePersistedTimerCleanupConfigWithGeneration(guildID, channelID, config.Interval, config.ConfigGeneration)
 				if retireErr != nil {
-					logger.Warn("Stopping timer cleanup startup restore for channel %s after legacy interval retirement failed: %v", channelID, retireErr)
+					logger.Warn("Stopping timer cleanup startup restore for channel %s after discord interval retirement failed: %v", channelID, retireErr)
 					return
 				}
 				if retired {
-					logger.Warn("Stopping timer cleanup startup restore for channel %s after retiring legacy interval above the supported maximum: %v", channelID, err)
+					logger.Warn("Stopping timer cleanup startup restore for channel %s after retiring discord interval above the supported maximum: %v", channelID, err)
 				} else {
-					logger.Warn("Stopping timer cleanup startup restore for channel %s after legacy interval was already retired or changed: %v", channelID, err)
+					logger.Warn("Stopping timer cleanup startup restore for channel %s after discord interval was already retired or changed: %v", channelID, err)
 				}
 				return
 			}
@@ -6202,7 +6163,7 @@ func shouldReplaceInactiveTask(currentTask *CleanupTask, expectedInterval int, l
 	return normalizeTimestamp(*currentTask.armedAt).Before(normalizeTimestamp(*lastActivity))
 }
 
-func newCleanupChannelTarget(channel *legacyChannel) cleanupChannelTarget {
+func newCleanupChannelTarget(channel *discordChannel) cleanupChannelTarget {
 	return cleanupChannelTarget{
 		raw:     channel,
 		GuildID: channelGuildID(channel),
@@ -6211,18 +6172,18 @@ func newCleanupChannelTarget(channel *legacyChannel) cleanupChannelTarget {
 	}
 }
 
-func (t cleanupChannelTarget) legacyChannel() *legacyChannel {
-	if channel, ok := t.raw.(*legacyChannel); ok && channel != nil {
+func (t cleanupChannelTarget) discordChannel() *discordChannel {
+	if channel, ok := t.raw.(*discordChannel); ok && channel != nil {
 		return channel
 	}
-	return &legacyChannel{
+	return &discordChannel{
 		GuildID: t.GuildID,
 		ID:      t.ID,
 		Name:    t.Name,
 	}
 }
 
-func cleanupMessageSnapshotsFromMessages(messages []*legacyMessage) []cleanupMessageSnapshot {
+func cleanupMessageSnapshotsFromMessages(messages []*discordMessage) []cleanupMessageSnapshot {
 	snapshots := make([]cleanupMessageSnapshot, 0, len(messages))
 	for _, message := range messages {
 		snapshots = append(snapshots, cleanupMessageSnapshot{ID: messageID(message)})
