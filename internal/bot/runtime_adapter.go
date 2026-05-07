@@ -2,7 +2,6 @@ package bot
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 
 	disgobot "github.com/disgoorg/disgo/bot"
@@ -11,29 +10,18 @@ import (
 )
 
 type discordRuntime interface {
-	Session() *legacySession
 	SupportsGuildMemberHydration() bool
 	Open() error
 	Close() error
-	Channel(channelID string) (*legacyChannel, error)
-	Guild(guildID string) (*legacyGuild, error)
-	GuildRoles(guildID string) ([]*legacyRole, error)
-	GuildMember(guildID, userID string) (*legacyMember, error)
+	Channel(channelID string) (*discordChannel, error)
+	Guild(guildID string) (*discordGuild, error)
+	GuildRoles(guildID string) ([]*discordRole, error)
+	GuildMember(guildID, userID string) (*discordMember, error)
 	GuildMemberRoleAdd(guildID, userID, roleID string) error
 	GuildMemberRoleRemove(guildID, userID, roleID string) error
-	ChannelMessages(channelID string, limit int, beforeID, afterID, aroundID string) ([]*legacyMessage, error)
+	ChannelMessages(channelID string, limit int, beforeID, afterID, aroundID string) ([]*discordMessage, error)
 	ChannelMessageDelete(channelID, messageID string) error
 	ChannelMessagesBulkDelete(channelID string, messageIDs []string) error
-	InteractionRespond(interaction *legacyInteraction, response *legacyInteractionResponse) error
-	FollowupMessageCreate(interaction *legacyInteraction, wait bool, params *legacyWebhookParams) (*legacyMessage, error)
-}
-
-type legacyRuntime struct {
-	session *legacySession
-}
-
-type legacyVoiceGatewaySession struct {
-	session *legacySession
 }
 
 type disgoRuntime struct {
@@ -44,13 +32,6 @@ type disgoVoiceGatewaySession struct {
 	client *disgobot.Client
 }
 
-func newLegacyRuntime(session *legacySession) discordRuntime {
-	if session == nil {
-		return nil
-	}
-	return &legacyRuntime{session: session}
-}
-
 func newDisgoRuntime(client *disgobot.Client) discordRuntime {
 	if client == nil {
 		return nil
@@ -59,32 +40,11 @@ func newDisgoRuntime(client *disgobot.Client) discordRuntime {
 }
 
 func newDisgoVoiceGatewaySessionFromRuntime(runtime discordRuntime) disgovoice.Session {
-	switch r := runtime.(type) {
-	case nil:
+	r, ok := runtime.(*disgoRuntime)
+	if !ok || r == nil || r.client == nil {
 		return nil
-	case *legacyRuntime:
-		if r.Session() == nil {
-			return nil
-		}
-		return &legacyVoiceGatewaySession{session: r.Session()}
-	case *disgoRuntime:
-		if r.client == nil {
-			return nil
-		}
-		return &disgoVoiceGatewaySession{client: r.client}
-	default:
-		if runtime.Session() == nil {
-			return nil
-		}
-		return &legacyVoiceGatewaySession{session: runtime.Session()}
 	}
-}
-
-func (s *legacyVoiceGatewaySession) VoiceStateUpdate(guildID, channelID string, mute, deaf bool) error {
-	if s == nil || s.session == nil {
-		return disgovoice.ErrNilSession
-	}
-	return s.session.ChannelVoiceJoinManual(guildID, channelID, mute, deaf)
+	return &disgoVoiceGatewaySession{client: r.client}
 }
 
 func (s *disgoVoiceGatewaySession) VoiceStateUpdate(guildID, channelID string, mute, deaf bool) error {
@@ -105,134 +65,6 @@ func (s *disgoVoiceGatewaySession) VoiceStateUpdate(guildID, channelID string, m
 	}
 	return s.client.UpdateVoiceState(context.Background(), parsedGuildID, channelIDPtr, mute, deaf)
 }
-
-func (r *legacyRuntime) Session() *legacySession {
-	if r == nil {
-		return nil
-	}
-	return r.session
-}
-
-func (r *legacyRuntime) SupportsGuildMemberHydration() bool {
-	if r == nil || r.session == nil {
-		return false
-	}
-	return r.session.Client != nil && r.session.Ratelimiter != nil
-}
-
-func (r *legacyRuntime) Open() error {
-	session, err := r.sessionOrError()
-	if err != nil {
-		return err
-	}
-	return session.Open()
-}
-
-func (r *legacyRuntime) Close() error {
-	session := r.Session()
-	if session == nil {
-		return nil
-	}
-	return session.Close()
-}
-
-func (r *legacyRuntime) Channel(channelID string) (*legacyChannel, error) {
-	session, err := r.sessionOrError()
-	if err != nil {
-		return nil, err
-	}
-	return session.Channel(channelID)
-}
-
-func (r *legacyRuntime) Guild(guildID string) (*legacyGuild, error) {
-	session, err := r.sessionOrError()
-	if err != nil {
-		return nil, err
-	}
-	return session.Guild(guildID)
-}
-
-func (r *legacyRuntime) GuildRoles(guildID string) ([]*legacyRole, error) {
-	session, err := r.sessionOrError()
-	if err != nil {
-		return nil, err
-	}
-	return session.GuildRoles(guildID)
-}
-
-func (r *legacyRuntime) GuildMember(guildID, userID string) (*legacyMember, error) {
-	session, err := r.sessionOrError()
-	if err != nil {
-		return nil, err
-	}
-	return session.GuildMember(guildID, userID)
-}
-
-func (r *legacyRuntime) GuildMemberRoleAdd(guildID, userID, roleID string) error {
-	session, err := r.sessionOrError()
-	if err != nil {
-		return err
-	}
-	return session.GuildMemberRoleAdd(guildID, userID, roleID)
-}
-
-func (r *legacyRuntime) GuildMemberRoleRemove(guildID, userID, roleID string) error {
-	session, err := r.sessionOrError()
-	if err != nil {
-		return err
-	}
-	return session.GuildMemberRoleRemove(guildID, userID, roleID)
-}
-
-func (r *legacyRuntime) ChannelMessages(channelID string, limit int, beforeID, afterID, aroundID string) ([]*legacyMessage, error) {
-	session, err := r.sessionOrError()
-	if err != nil {
-		return nil, err
-	}
-	return session.ChannelMessages(channelID, limit, beforeID, afterID, aroundID)
-}
-
-func (r *legacyRuntime) ChannelMessageDelete(channelID, messageID string) error {
-	session, err := r.sessionOrError()
-	if err != nil {
-		return err
-	}
-	return session.ChannelMessageDelete(channelID, messageID)
-}
-
-func (r *legacyRuntime) ChannelMessagesBulkDelete(channelID string, messageIDs []string) error {
-	session, err := r.sessionOrError()
-	if err != nil {
-		return err
-	}
-	return session.ChannelMessagesBulkDelete(channelID, messageIDs)
-}
-
-func (r *legacyRuntime) InteractionRespond(interaction *legacyInteraction, response *legacyInteractionResponse) error {
-	session, err := r.sessionOrError()
-	if err != nil {
-		return err
-	}
-	return session.InteractionRespond(interaction, response)
-}
-
-func (r *legacyRuntime) FollowupMessageCreate(interaction *legacyInteraction, wait bool, params *legacyWebhookParams) (*legacyMessage, error) {
-	session, err := r.sessionOrError()
-	if err != nil {
-		return nil, err
-	}
-	return session.FollowupMessageCreate(interaction, wait, params)
-}
-
-func (r *legacyRuntime) sessionOrError() (*legacySession, error) {
-	session := r.Session()
-	if session == nil {
-		return nil, fmt.Errorf("discord session is unavailable")
-	}
-	return session, nil
-}
-
-func (r *disgoRuntime) Session() *legacySession { return nil }
 
 func (r *disgoRuntime) SupportsGuildMemberHydration() bool {
 	return r != nil && r.client != nil && r.client.Rest != nil
@@ -256,14 +88,14 @@ func (r *disgoRuntime) Close() error {
 	return nil
 }
 
-func (r *disgoRuntime) Channel(channelID string) (*legacyChannel, error) {
+func (r *disgoRuntime) Channel(channelID string) (*discordChannel, error) {
 	id, err := parseDisgoSnowflake(channelID)
 	if err != nil {
 		return nil, err
 	}
 	if r != nil && r.client != nil && r.client.Caches != nil {
 		if channel, ok := r.client.Caches.Channel(id); ok {
-			return convertDisgoValue[legacyChannel](channel)
+			return newDiscordChannelFromDisgoChannel(channel), nil
 		}
 	}
 	if r == nil || r.client == nil || r.client.Rest == nil {
@@ -273,10 +105,10 @@ func (r *disgoRuntime) Channel(channelID string) (*legacyChannel, error) {
 	if err != nil {
 		return nil, err
 	}
-	return convertDisgoValue[legacyChannel](channel)
+	return newDiscordChannelFromDisgoChannel(channel), nil
 }
 
-func (r *disgoRuntime) Guild(guildID string) (*legacyGuild, error) {
+func (r *disgoRuntime) Guild(guildID string) (*discordGuild, error) {
 	id, err := parseDisgoSnowflake(guildID)
 	if err != nil {
 		return nil, err
@@ -296,19 +128,15 @@ func (r *disgoRuntime) Guild(guildID string) (*legacyGuild, error) {
 	return disgoGuildSnapshot(r.client, guild.Guild)
 }
 
-func (r *disgoRuntime) GuildRoles(guildID string) ([]*legacyRole, error) {
+func (r *disgoRuntime) GuildRoles(guildID string) ([]*discordRole, error) {
 	id, err := parseDisgoSnowflake(guildID)
 	if err != nil {
 		return nil, err
 	}
 	if r != nil && r.client != nil && r.client.Caches != nil {
-		roles := make([]*legacyRole, 0)
+		roles := make([]*discordRole, 0)
 		for role := range r.client.Caches.Roles(id) {
-			converted, convErr := convertDisgoValue[legacyRole](role)
-			if convErr != nil {
-				return nil, convErr
-			}
-			roles = append(roles, converted)
+			roles = append(roles, newDiscordRoleFromDisgo(role))
 		}
 		if len(roles) > 0 {
 			return roles, nil
@@ -321,10 +149,10 @@ func (r *disgoRuntime) GuildRoles(guildID string) ([]*legacyRole, error) {
 	if err != nil {
 		return nil, err
 	}
-	return convertDisgoSliceValues[legacyRole](roles)
+	return newDiscordRolesFromDisgo(roles), nil
 }
 
-func (r *disgoRuntime) GuildMember(guildID, userID string) (*legacyMember, error) {
+func (r *disgoRuntime) GuildMember(guildID, userID string) (*discordMember, error) {
 	gID, err := parseDisgoSnowflake(guildID)
 	if err != nil {
 		return nil, err
@@ -335,7 +163,7 @@ func (r *disgoRuntime) GuildMember(guildID, userID string) (*legacyMember, error
 	}
 	if r != nil && r.client != nil && r.client.Caches != nil {
 		if member, ok := r.client.Caches.Member(gID, uID); ok {
-			return convertDisgoValue[legacyMember](member)
+			return newDiscordMemberFromDisgo(member), nil
 		}
 	}
 	if r == nil || r.client == nil || r.client.Rest == nil {
@@ -345,7 +173,7 @@ func (r *disgoRuntime) GuildMember(guildID, userID string) (*legacyMember, error
 	if err != nil {
 		return nil, err
 	}
-	return convertDisgoValue[legacyMember](member)
+	return newDiscordMemberFromDisgo(*member), nil
 }
 
 func (r *disgoRuntime) GuildMemberRoleAdd(guildID, userID, roleID string) error {
@@ -386,7 +214,7 @@ func (r *disgoRuntime) GuildMemberRoleRemove(guildID, userID, roleID string) err
 	return r.client.Rest.RemoveMemberRole(gID, uID, rID)
 }
 
-func (r *disgoRuntime) ChannelMessages(channelID string, limit int, beforeID, afterID, aroundID string) ([]*legacyMessage, error) {
+func (r *disgoRuntime) ChannelMessages(channelID string, limit int, beforeID, afterID, aroundID string) ([]*discordMessage, error) {
 	cID, err := parseDisgoSnowflake(channelID)
 	if err != nil {
 		return nil, err
@@ -410,7 +238,7 @@ func (r *disgoRuntime) ChannelMessages(channelID string, limit int, beforeID, af
 	if err != nil {
 		return nil, err
 	}
-	return convertDisgoSliceValues[legacyMessage](messages)
+	return newDiscordMessagesFromDisgo(messages), nil
 }
 
 func (r *disgoRuntime) ChannelMessageDelete(channelID, messageID string) error {
@@ -447,14 +275,6 @@ func (r *disgoRuntime) ChannelMessagesBulkDelete(channelID string, messageIDs []
 	return r.client.Rest.BulkDeleteMessages(cID, ids)
 }
 
-func (r *disgoRuntime) InteractionRespond(interaction *legacyInteraction, response *legacyInteractionResponse) error {
-	return fmt.Errorf("disgo runtime does not support legacy interaction response")
-}
-
-func (r *disgoRuntime) FollowupMessageCreate(interaction *legacyInteraction, wait bool, params *legacyWebhookParams) (*legacyMessage, error) {
-	return nil, fmt.Errorf("disgo runtime does not support legacy followup creation")
-}
-
 func parseDisgoSnowflake(value string) (snowflake.ID, error) {
 	id, err := snowflake.Parse(value)
 	if err != nil {
@@ -468,28 +288,4 @@ func parseOptionalDisgoSnowflake(value string) (snowflake.ID, error) {
 		return 0, nil
 	}
 	return parseDisgoSnowflake(value)
-}
-
-func convertDisgoValue[T any](value any) (*T, error) {
-	raw, err := json.Marshal(value)
-	if err != nil {
-		return nil, err
-	}
-	var converted T
-	if err := json.Unmarshal(raw, &converted); err != nil {
-		return nil, err
-	}
-	return &converted, nil
-}
-
-func convertDisgoSliceValues[T any](values any) ([]*T, error) {
-	raw, err := json.Marshal(values)
-	if err != nil {
-		return nil, err
-	}
-	var converted []*T
-	if err := json.Unmarshal(raw, &converted); err != nil {
-		return nil, err
-	}
-	return converted, nil
 }

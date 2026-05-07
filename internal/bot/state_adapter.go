@@ -10,29 +10,17 @@ import (
 )
 
 type discordStateCache interface {
-	State() *legacyState
-	User() *legacyUser
-	Guild(guildID string) (*legacyGuild, error)
-	Member(guildID, userID string) (*legacyMember, error)
-	MemberAdd(member *legacyMember) error
-	Role(guildID, roleID string) (*legacyRole, error)
-	Channel(channelID string) (*legacyChannel, error)
+	User() *discordUser
+	Guild(guildID string) (*discordGuild, error)
+	Member(guildID, userID string) (*discordMember, error)
+	MemberAdd(member *discordMember) error
+	Role(guildID, roleID string) (*discordRole, error)
+	Channel(channelID string) (*discordChannel, error)
 	UserChannelPermissions(userID, channelID string) (int64, error)
-}
-
-type legacyStateCache struct {
-	session *legacySession
 }
 
 type disgoStateCache struct {
 	client *disgobot.Client
-}
-
-func newLegacyStateCache(session *legacySession) discordStateCache {
-	if session == nil {
-		return nil
-	}
-	return &legacyStateCache{session: session}
 }
 
 func newDisgoStateCache(client *disgobot.Client) discordStateCache {
@@ -42,102 +30,23 @@ func newDisgoStateCache(client *disgobot.Client) discordStateCache {
 	return &disgoStateCache{client: client}
 }
 
-func (c *legacyStateCache) State() *legacyState {
-	if c == nil || c.session == nil {
-		return nil
-	}
-	return c.session.State
-}
-
-func (c *legacyStateCache) User() *legacyUser {
-	state := c.State()
-	if state == nil {
-		return nil
-	}
-	if state.User == nil && state.Ready.User != nil {
-		state.User = state.Ready.User
-	}
-	return state.User
-}
-
-func (c *legacyStateCache) Guild(guildID string) (*legacyGuild, error) {
-	state, err := c.stateOrError()
-	if err != nil {
-		return nil, err
-	}
-	return state.Guild(guildID)
-}
-
-func (c *legacyStateCache) Member(guildID, userID string) (*legacyMember, error) {
-	state, err := c.stateOrError()
-	if err != nil {
-		return nil, err
-	}
-	return state.Member(guildID, userID)
-}
-
-func (c *legacyStateCache) MemberAdd(member *legacyMember) error {
-	state, err := c.stateOrError()
-	if err != nil {
-		return err
-	}
-	return state.MemberAdd(member)
-}
-
-func (c *legacyStateCache) Role(guildID, roleID string) (*legacyRole, error) {
-	state, err := c.stateOrError()
-	if err != nil {
-		return nil, err
-	}
-	return state.Role(guildID, roleID)
-}
-
-func (c *legacyStateCache) Channel(channelID string) (*legacyChannel, error) {
-	state, err := c.stateOrError()
-	if err != nil {
-		return nil, err
-	}
-	return state.Channel(channelID)
-}
-
-func (c *legacyStateCache) UserChannelPermissions(userID, channelID string) (int64, error) {
-	state, err := c.stateOrError()
-	if err != nil {
-		return 0, err
-	}
-	return state.UserChannelPermissions(userID, channelID)
-}
-
-func (c *legacyStateCache) stateOrError() (*legacyState, error) {
-	state := c.State()
-	if state == nil {
-		return nil, fmt.Errorf("discord state is unavailable")
-	}
-	return state, nil
-}
-
-func (c *disgoStateCache) State() *legacyState { return nil }
-
-func (c *disgoStateCache) User() *legacyUser {
+func (c *disgoStateCache) User() *discordUser {
 	if c == nil || c.client == nil {
 		return nil
 	}
 	if c.client.Caches != nil {
 		user, ok := c.client.Caches.SelfUser()
 		if ok {
-			converted, err := convertDisgoValue[legacyUser](user)
-			if err == nil {
-				return converted
-			}
+			return newDiscordUserFromDisgoOAuth2User(user)
 		}
 	}
 	if c.client.ApplicationID != 0 {
-		return &legacyUser{ID: c.client.ApplicationID.String(), Bot: true}
+		return &discordUser{ID: c.client.ApplicationID.String(), Bot: true}
 	}
 	return nil
 }
 
-func (c *disgoStateCache) Guild(guildID string) (*legacyGuild, error) {
+func (c *disgoStateCache) Guild(guildID string) (*discordGuild, error) {
 	id, err := parseDisgoSnowflake(guildID)
 	if err != nil {
 		return nil, err
@@ -160,11 +69,8 @@ func (c *disgoStateCache) Guild(guildID string) (*legacyGuild, error) {
 	return disgoGuildSnapshot(c.client, guild.Guild)
 }
 
-func disgoGuildSnapshot(client *disgobot.Client, guild disgodiscord.Guild) (*legacyGuild, error) {
-	converted, err := convertDisgoValue[legacyGuild](guild)
-	if err != nil {
-		return nil, err
-	}
+func disgoGuildSnapshot(client *disgobot.Client, guild disgodiscord.Guild) (*discordGuild, error) {
+	converted := newDiscordGuildFromDisgoGuild(guild)
 	if client == nil || client.Caches == nil || guild.ID == 0 {
 		return converted, nil
 	}
@@ -174,49 +80,33 @@ func disgoGuildSnapshot(client *disgobot.Client, guild disgodiscord.Guild) (*leg
 		for member := range client.Caches.Members(guild.ID) {
 			members = append(members, member)
 		}
-		convertedMembers, err := convertDisgoSliceValues[legacyMember](members)
-		if err != nil {
-			return nil, err
-		}
-		converted.Members = convertedMembers
+		converted.Members = newDiscordMembersFromDisgo(members)
 	}
 	if flags.Has(disgocache.FlagRoles) {
 		roles := make([]disgodiscord.Role, 0, client.Caches.RolesLen(guild.ID))
 		for role := range client.Caches.Roles(guild.ID) {
 			roles = append(roles, role)
 		}
-		convertedRoles, err := convertDisgoSliceValues[legacyRole](roles)
-		if err != nil {
-			return nil, err
-		}
-		converted.Roles = convertedRoles
+		converted.Roles = newDiscordRolesFromDisgo(roles)
 	}
 	if flags.Has(disgocache.FlagChannels) {
 		channels := make([]disgodiscord.GuildChannel, 0, client.Caches.ChannelsLen())
 		for channel := range client.Caches.ChannelsForGuild(guild.ID) {
 			channels = append(channels, channel)
 		}
-		convertedChannels, err := convertDisgoSliceValues[legacyChannel](channels)
-		if err != nil {
-			return nil, err
-		}
-		converted.Channels = convertedChannels
+		converted.Channels = newDiscordChannelsFromDisgo(channels)
 	}
 	if flags.Has(disgocache.FlagVoiceStates) {
 		voiceStates := make([]disgodiscord.VoiceState, 0, client.Caches.VoiceStatesLen(guild.ID))
 		for voiceState := range client.Caches.VoiceStates(guild.ID) {
 			voiceStates = append(voiceStates, voiceState)
 		}
-		convertedVoiceStates, err := convertDisgoSliceValues[legacyVoiceState](voiceStates)
-		if err != nil {
-			return nil, err
-		}
-		converted.VoiceStates = convertedVoiceStates
+		converted.VoiceStates = newDiscordVoiceStatesFromDisgo(voiceStates)
 	}
 	return converted, nil
 }
 
-func (c *disgoStateCache) Member(guildID, userID string) (*legacyMember, error) {
+func (c *disgoStateCache) Member(guildID, userID string) (*discordMember, error) {
 	gID, err := parseDisgoSnowflake(guildID)
 	if err != nil {
 		return nil, err
@@ -227,7 +117,7 @@ func (c *disgoStateCache) Member(guildID, userID string) (*legacyMember, error) 
 	}
 	if c != nil && c.client != nil && c.client.Caches != nil {
 		if member, ok := c.client.Caches.Member(gID, uID); ok {
-			return convertDisgoValue[legacyMember](member)
+			return newDiscordMemberFromDisgo(member), nil
 		}
 	}
 	if c == nil || c.client == nil || c.client.Rest == nil {
@@ -240,10 +130,10 @@ func (c *disgoStateCache) Member(guildID, userID string) (*legacyMember, error) 
 	if c.client.Caches != nil && c.client.Caches.CacheFlags().Has(disgocache.FlagMembers) {
 		c.client.Caches.AddMember(*member)
 	}
-	return convertDisgoValue[legacyMember](member)
+	return newDiscordMemberFromDisgo(*member), nil
 }
 
-func (c *disgoStateCache) MemberAdd(member *legacyMember) error {
+func (c *disgoStateCache) MemberAdd(member *discordMember) error {
 	if member == nil {
 		return nil
 	}
@@ -297,7 +187,7 @@ func (c *disgoStateCache) MemberAdd(member *legacyMember) error {
 	return nil
 }
 
-func (c *disgoStateCache) Role(guildID, roleID string) (*legacyRole, error) {
+func (c *disgoStateCache) Role(guildID, roleID string) (*discordRole, error) {
 	gID, err := parseDisgoSnowflake(guildID)
 	if err != nil {
 		return nil, err
@@ -308,7 +198,7 @@ func (c *disgoStateCache) Role(guildID, roleID string) (*legacyRole, error) {
 	}
 	if c != nil && c.client != nil && c.client.Caches != nil {
 		if role, ok := c.client.Caches.Role(gID, rID); ok {
-			return convertDisgoValue[legacyRole](role)
+			return newDiscordRoleFromDisgo(role), nil
 		}
 	}
 	if c == nil || c.client == nil || c.client.Rest == nil {
@@ -323,20 +213,20 @@ func (c *disgoStateCache) Role(guildID, roleID string) (*legacyRole, error) {
 			c.client.Caches.AddRole(role)
 		}
 		if role.ID == rID {
-			return convertDisgoValue[legacyRole](role)
+			return newDiscordRoleFromDisgo(role), nil
 		}
 	}
 	return nil, fmt.Errorf("disgo role cache miss")
 }
 
-func (c *disgoStateCache) Channel(channelID string) (*legacyChannel, error) {
+func (c *disgoStateCache) Channel(channelID string) (*discordChannel, error) {
 	id, err := parseDisgoSnowflake(channelID)
 	if err != nil {
 		return nil, err
 	}
 	if c != nil && c.client != nil && c.client.Caches != nil {
 		if channel, ok := c.client.Caches.Channel(id); ok {
-			return convertDisgoValue[legacyChannel](channel)
+			return newDiscordChannelFromDisgoChannel(channel), nil
 		}
 	}
 	if c == nil || c.client == nil || c.client.Rest == nil {
@@ -349,7 +239,7 @@ func (c *disgoStateCache) Channel(channelID string) (*legacyChannel, error) {
 	if guildChannel, ok := channel.(disgodiscord.GuildChannel); ok && c.client.Caches != nil && c.client.Caches.CacheFlags().Has(disgocache.FlagChannels) {
 		c.client.Caches.AddChannel(guildChannel)
 	}
-	return convertDisgoValue[legacyChannel](channel)
+	return newDiscordChannelFromDisgoChannel(channel), nil
 }
 
 func (c *disgoStateCache) UserChannelPermissions(userID, channelID string) (int64, error) {

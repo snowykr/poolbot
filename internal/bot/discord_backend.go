@@ -1,9 +1,6 @@
 package bot
 
 import (
-	"fmt"
-	"strings"
-
 	"github.com/disgoorg/disgo"
 	disgobot "github.com/disgoorg/disgo/bot"
 	disgocache "github.com/disgoorg/disgo/cache"
@@ -143,25 +140,25 @@ func bindDisgoBotHandlers(client *disgobot.Client, bot *Bot) {
 		},
 		OnResumed: func(event *disgoevents.Resumed) {
 			_ = event
-			bot.handleResumedEvent(&legacyResumed{})
+			bot.handleResumedEvent(&discordResumed{})
 		},
 		OnGuildJoin: func(event *disgoevents.GuildJoin) {
 			if event == nil {
 				return
 			}
-			bot.handleGuildSnapshotEvent(event.Guild.ID.String(), newLegacyGuildFromDisgoGatewayGuild(event.Guild))
+			bot.handleGuildSnapshotEvent(event.Guild.ID.String(), newDiscordGuildFromDisgoGatewayGuild(event.Guild))
 		},
 		OnGuildAvailable: func(event *disgoevents.GuildAvailable) {
 			if event == nil {
 				return
 			}
-			bot.handleGuildSnapshotEvent(event.Guild.ID.String(), newLegacyGuildFromDisgoGatewayGuild(event.Guild))
+			bot.handleGuildSnapshotEvent(event.Guild.ID.String(), newDiscordGuildFromDisgoGatewayGuild(event.Guild))
 		},
 		OnGuildReady: func(event *disgoevents.GuildReady) {
 			if event == nil {
 				return
 			}
-			bot.handleGuildSnapshotEvent(event.Guild.ID.String(), newLegacyGuildFromDisgoGatewayGuild(event.Guild))
+			bot.handleGuildSnapshotEvent(event.Guild.ID.String(), newDiscordGuildFromDisgoGatewayGuild(event.Guild))
 		},
 		OnVoiceServerUpdate: func(event *disgoevents.VoiceServerUpdate) {
 			if event == nil {
@@ -177,7 +174,7 @@ func bindDisgoBotHandlers(client *disgobot.Client, bot *Bot) {
 			if event == nil {
 				return
 			}
-			bot.onVoiceStateUpdate(nil, newDisgoVoiceStateUpdate(event))
+			bot.onVoiceStateUpdate(newDisgoVoiceStateUpdate(event))
 		},
 		OnGuildMessageCreate: func(event *disgoevents.GuildMessageCreate) {
 			if event == nil {
@@ -198,81 +195,26 @@ func bindDisgoBotHandlers(client *disgobot.Client, bot *Bot) {
 	})
 }
 
-func newLegacyGuildFromDisgoGatewayGuild(guild disgodiscord.GatewayGuild) *legacyGuild {
-	converted, err := convertDisgoValue[legacyGuild](guild)
-	if err != nil {
-		return nil
-	}
-
-	guildID := strings.TrimSpace(converted.ID)
-	if guildID == "" && guild.ID != 0 {
-		guildID = guild.ID.String()
-		converted.ID = guildID
-	}
-	for _, voiceState := range converted.VoiceStates {
-		if voiceState != nil && strings.TrimSpace(voiceState.GuildID) == "" {
-			voiceState.GuildID = guildID
-		}
-	}
-	for _, member := range converted.Members {
-		if member != nil && strings.TrimSpace(member.GuildID) == "" {
-			member.GuildID = guildID
-		}
-	}
-
-	return converted
+func newDiscordGuildFromDisgoGatewayGuild(guild disgodiscord.GatewayGuild) *discordGuild {
+	return mapDiscordGuildFromDisgoGatewayGuild(guild)
 }
 
-func newDisgoVoiceStateUpdate(event *disgoevents.GuildVoiceStateUpdate) *legacyVoiceStateUpdate {
+func newDisgoVoiceStateUpdate(event *disgoevents.GuildVoiceStateUpdate) *discordVoiceStateUpdate {
 	if event == nil || event.GenericGuildVoiceState == nil {
 		return nil
 	}
-	current := newLegacyVoiceStateFromDisgo(event.VoiceState, &event.Member)
+	current := newDiscordVoiceStateFromDisgo(event.VoiceState, &event.Member)
 	if current == nil {
 		return nil
 	}
-	return &legacyVoiceStateUpdate{
+	return &discordVoiceStateUpdate{
 		VoiceState:   current,
-		BeforeUpdate: newLegacyVoiceStateFromDisgo(event.OldVoiceState, nil),
+		BeforeUpdate: newDiscordVoiceStateFromDisgo(event.OldVoiceState, nil),
 	}
 }
 
-func newLegacyVoiceStateFromDisgo(voiceState disgodiscord.VoiceState, member *disgodiscord.Member) *legacyVoiceState {
-	if voiceState.GuildID == 0 || voiceState.UserID == 0 {
-		return nil
-	}
-	converted := &legacyVoiceState{
-		GuildID:   voiceState.GuildID.String(),
-		UserID:    voiceState.UserID.String(),
-		SessionID: strings.TrimSpace(voiceState.SessionID),
-		Deaf:      voiceState.GuildDeaf,
-		Mute:      voiceState.GuildMute,
-	}
-	if voiceState.ChannelID != nil {
-		converted.ChannelID = voiceState.ChannelID.String()
-	}
-	if member != nil && member.User.ID != 0 {
-		if convertedMember, err := convertDisgoValue[legacyMember](*member); err == nil {
-			converted.Member = convertedMember
-		}
-	}
-	return converted
-}
-
-func newLegacyBackend(session *legacySession) *discordBackend {
-	return &discordBackend{
-		runtime:          newLegacyRuntime(session),
-		stateCache:       newLegacyStateCache(session),
-		commandRegistrar: newLegacyCommandRegistrar(session),
-	}
-}
-
-func newLegacyBackendBundle(session *legacySession) *botBackendBundle {
-	return &botBackendBundle{
-		backend: newLegacyBackend(session),
-		bindHandlers: func(*Bot) {
-		},
-	}
+func newDiscordVoiceStateFromDisgo(voiceState disgodiscord.VoiceState, member *disgodiscord.Member) *discordVoiceState {
+	return mapDiscordVoiceStateFromDisgo(voiceState, member)
 }
 
 func newCommandRegistrarFromRuntime(runtime discordRuntime) commandRegistrar {
@@ -282,7 +224,7 @@ func newCommandRegistrarFromRuntime(runtime discordRuntime) commandRegistrar {
 	case *disgoRuntime:
 		return newDisgoCommandRegistrarFromClient(r.client)
 	default:
-		return newLegacyCommandRegistrar(runtime.Session())
+		return nil
 	}
 }
 
@@ -291,30 +233,4 @@ func newDisgoCommandRegistrarFromClient(client *disgobot.Client) commandRegistra
 		return nil
 	}
 	return newDisgoCommandRegistrar(client.Rest)
-}
-
-type legacyCommandRegistrar struct {
-	session *legacySession
-}
-
-func newLegacyCommandRegistrar(session *legacySession) commandRegistrar {
-	if session == nil {
-		return nil
-	}
-	return &legacyCommandRegistrar{session: session}
-}
-
-func (r *legacyCommandRegistrar) RegisterGlobalCommands(applicationID string, commands []commandSpec) ([]registeredCommand, error) {
-	if r == nil || r.session == nil {
-		return nil, fmt.Errorf("discord session is unavailable")
-	}
-	return registeredCommandSpecs(commands), nil
-}
-
-func registeredCommandSpecs(commands []commandSpec) []registeredCommand {
-	registered := make([]registeredCommand, 0, len(commands))
-	for _, command := range commands {
-		registered = append(registered, registeredCommand{Name: strings.TrimSpace(command.Name)})
-	}
-	return registered
 }

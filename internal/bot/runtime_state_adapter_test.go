@@ -20,8 +20,8 @@ import (
 	"poolbot/internal/models"
 )
 
-func TestLegacyRuntimeNilSafety(t *testing.T) {
-	var runtime *legacyRuntime
+func TestDiscordRuntimeNilSafety(t *testing.T) {
+	var runtime *discordSessionRuntime
 	if runtime.Session() != nil {
 		t.Fatal("expected nil session for nil runtime")
 	}
@@ -33,8 +33,8 @@ func TestLegacyRuntimeNilSafety(t *testing.T) {
 	}
 }
 
-func TestLegacyStateCacheNilSafety(t *testing.T) {
-	var cache *legacyStateCache
+func TestDiscordStateCacheNilSafety(t *testing.T) {
+	var cache *discordSessionStateCache
 	if cache.State() != nil {
 		t.Fatal("expected nil state for nil cache")
 	}
@@ -46,54 +46,13 @@ func TestLegacyStateCacheNilSafety(t *testing.T) {
 	}
 }
 
-func TestNewLegacyBackendBuildsRuntimeStateAndRegistrar(t *testing.T) {
-	session := &legacySession{State: newLegacyState()}
-	backend := newLegacyBackend(session)
-	if backend == nil {
-		t.Fatal("expected backend")
-	}
-	if backend.runtime == nil || backend.runtime.Session() != session {
-		t.Fatalf("expected backend runtime to wrap session, got %#v", backend.runtime)
-	}
-	if backend.stateCache == nil || backend.stateCache.State() != session.State {
-		t.Fatalf("expected backend state cache to wrap session state, got %#v", backend.stateCache)
-	}
-	if backend.commandRegistrar == nil {
-		t.Fatal("expected backend command registrar")
-	}
-}
-
-func TestNewLegacyCommandRegistrarFromRuntimeUsesRuntimeSession(t *testing.T) {
-	session := &legacySession{State: newLegacyState()}
-	registrar := newCommandRegistrarFromRuntime(newLegacyRuntime(session))
-	if registrar == nil {
-		t.Fatal("expected registrar")
-	}
-	if _, ok := registrar.(*legacyCommandRegistrar); !ok {
-		t.Fatalf("expected legacy registrar, got %T", registrar)
-	}
-	if got := registrar.(*legacyCommandRegistrar).session; got != session {
-		t.Fatalf("expected registrar to reuse runtime session, got %#v", got)
+func TestNewCommandRegistrarFromRuntimeReturnsNilForDiscordRuntime(t *testing.T) {
+	session := &discordSession{State: newDiscordState()}
+	if registrar := newCommandRegistrarFromRuntime(newDiscordRuntime(session)); registrar != nil {
+		t.Fatalf("expected nil registrar for discord runtime fallback, got %T", registrar)
 	}
 	if newCommandRegistrarFromRuntime(nil) != nil {
 		t.Fatal("expected nil registrar when runtime is nil")
-	}
-}
-
-func TestNewLegacyBackendBundleBuildsBinder(t *testing.T) {
-	session := &legacySession{State: newLegacyState()}
-	bundle := newLegacyBackendBundle(session)
-	if bundle == nil {
-		t.Fatal("expected bundle")
-	}
-	if bundle.backend == nil || bundle.backend.runtime == nil {
-		t.Fatalf("expected backend runtime in bundle, got %#v", bundle)
-	}
-	if bundle.bindHandlers == nil {
-		t.Fatal("expected legacy handler binder")
-	}
-	if nilBundle := newLegacyBackendBundle(nil); nilBundle == nil || nilBundle.bindHandlers == nil {
-		t.Fatal("expected nil-session bundle to still expose binder slot")
 	}
 }
 
@@ -167,7 +126,7 @@ func TestNewDisgoBackendBundleBuildsBinder(t *testing.T) {
 		startupScheduled = append(startupScheduled, guildID)
 	}
 	bot.scheduleGuildTTSAccessReconcileFn = func(string) {
-		t.Fatal("snapshot reconcile should not be used without a legacy guild snapshot")
+		t.Fatal("snapshot reconcile should not be used without a discord guild snapshot")
 	}
 	bundle.bindHandlers(bot)
 	if len(eventManager.listeners) != 1 {
@@ -317,8 +276,8 @@ func TestDisgoGuildLifecycleHydratedSnapshotsUseTTSAccessSnapshotReconcile(t *te
 	}
 }
 
-func TestNewLegacyGuildFromDisgoGatewayGuildPreservesVoiceSnapshot(t *testing.T) {
-	guild := newLegacyGuildFromDisgoGatewayGuild(disgoGatewayGuildSnapshot(123, 321, 654))
+func TestNewDiscordGuildFromDisgoGatewayGuildPreservesVoiceSnapshot(t *testing.T) {
+	guild := newDiscordGuildFromDisgoGatewayGuild(disgoGatewayGuildSnapshot(123, 321, 654))
 	if guild == nil {
 		t.Fatal("expected converted guild snapshot")
 	}
@@ -353,9 +312,6 @@ func TestNewDisgoStateCacheUsesSelfUserCache(t *testing.T) {
 	if cache == nil {
 		t.Fatal("expected cache")
 	}
-	if cache.State() != nil {
-		t.Fatalf("expected no legacy state backing for disgo cache, got %#v", cache.State())
-	}
 	user := cache.User()
 	if user == nil || user.ID != "1234" || user.Username != "PoolBot" || !user.Bot {
 		t.Fatalf("unexpected self user from disgo cache: %+v", user)
@@ -369,11 +325,11 @@ func TestDisgoStateCacheMemberAddSeedsMemberLookup(t *testing.T) {
 		t.Fatal("expected cache")
 	}
 	nick := "listener"
-	member := &legacyMember{
+	member := &discordMember{
 		GuildID: "321",
 		Nick:    nick,
 		Roles:   []string{"999"},
-		User:    &legacyUser{ID: "654", Username: "user-654"},
+		User:    &discordUser{ID: "654", Username: "user-654"},
 	}
 	if err := cache.MemberAdd(member); err != nil {
 		t.Fatalf("MemberAdd returned error: %v", err)
@@ -512,7 +468,7 @@ func TestDisgoStateCacheUserChannelPermissionsUsesRESTSeededColdCache(t *testing
 	}
 }
 
-func TestHasOwnedDiscordStateAcceptsDisgoCacheWithoutLegacyState(t *testing.T) {
+func TestHasOwnedDiscordStateAcceptsDisgoCacheWithoutDiscordState(t *testing.T) {
 	caches := disgocache.New()
 	caches.SetSelfUser(disgodiscord.OAuth2User{User: disgodiscord.User{ID: snowflake.ID(4321), Username: "PoolBot", Bot: true}})
 	b := newTestBot()
@@ -553,18 +509,16 @@ func TestNewDisgoVoiceGatewaySessionFromRuntimeUsesDisgoClient(t *testing.T) {
 		t.Fatalf("expected disgo voice gateway session wrapper, got %T", voiceSession)
 	}
 
-	legacySession := &legacySession{State: newLegacyState()}
-	voiceSession = newDisgoVoiceGatewaySessionFromRuntime(newLegacyRuntime(legacySession))
-	if wrapper, ok := voiceSession.(*legacyVoiceGatewaySession); !ok || wrapper.session != legacySession {
-		t.Fatalf("expected legacy runtime voice gateway wrapper, got %T", voiceSession)
+	if voiceSession := newDisgoVoiceGatewaySessionFromRuntime(newDiscordRuntime(&discordSession{State: newDiscordState()})); voiceSession != nil {
+		t.Fatalf("expected non-disgo runtime to skip voice gateway wrapper, got %T", voiceSession)
 	}
 }
 
 func TestNewBotWithBackendUsesInjectedBackend(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	runtime := newLegacyRuntime(&legacySession{State: newLegacyState()})
-	cache := newLegacyStateCache(&legacySession{State: newLegacyState()})
+	runtime := newDiscordRuntime(&discordSession{State: newDiscordState()})
+	cache := newDiscordStateCache(&discordSession{State: newDiscordState()})
 	registrar := commandRegistrarFunc(func(string, []commandSpec) ([]registeredCommand, error) { return nil, nil })
 	bot := newBotWithBackend(ctx, cancel, &config.Config{Timezone: "UTC"}, nil, nil, &discordBackend{
 		runtime:          runtime,
@@ -597,11 +551,11 @@ func TestDisgoApplicationCommandBinderSupportsDeferredFollowup(t *testing.T) {
 		},
 	}
 	bot := newTestBot()
-	bot.getChannelFn = func(channelID string) (*legacyChannel, error) {
+	bot.getChannelFn = func(channelID string) (*discordChannel, error) {
 		if channelID != "123456789012345678" {
 			t.Fatalf("unexpected channel lookup: %s", channelID)
 		}
-		return &legacyChannel{ID: channelID, GuildID: "321", Name: "general", Type: legacyChannelTypeGuildText}, nil
+		return &discordChannel{ID: channelID, GuildID: "321", Name: "general", Type: discordChannelTypeGuildText}, nil
 	}
 	bundle.bindHandlers(bot)
 
@@ -675,26 +629,26 @@ func TestDisgoApplicationCommandBinderSupportsDeferredFollowup(t *testing.T) {
 }
 
 func TestResolveDiscordRuntimePrefersConfiguredRuntime(t *testing.T) {
-	fallback := &legacySession{State: newLegacyState()}
+	fallback := &discordSession{State: newDiscordState()}
 	b := newTestBot()
-	b.runtime = newLegacyRuntime(fallback)
+	b.runtime = newDiscordRuntime(fallback)
 
-	runtime := b.resolveDiscordRuntime(nil)
+	runtime := b.resolveDiscordRuntime()
 	if runtime == nil {
 		t.Fatal("expected runtime")
 	}
-	if runtime.Session() != fallback {
-		t.Fatalf("expected configured runtime session to win, got %#v", runtime.Session())
+	if runtime != b.runtime {
+		t.Fatalf("expected configured runtime to win, got %#v", runtime)
 	}
 }
 
 func TestResolveDiscordStateCachePrefersConfiguredCache(t *testing.T) {
-	fallback := &legacySession{State: newLegacyState()}
-	fallback.State.User = &legacyUser{ID: "fallback"}
+	fallback := &discordSession{State: newDiscordState()}
+	fallback.State.User = &discordUser{ID: "fallback"}
 	b := newTestBot()
-	b.stateCache = newLegacyStateCache(fallback)
+	b.stateCache = newDiscordStateCache(fallback)
 
-	cache := b.resolveDiscordStateCache(nil)
+	cache := b.resolveDiscordStateCache()
 	if cache == nil {
 		t.Fatal("expected state cache")
 	}
@@ -721,8 +675,8 @@ func TestRegisterGlobalCommandsFallsBackToDisgoRuntimeRegistrar(t *testing.T) {
 	}
 }
 
-func TestLegacyRuntimeSupportsGuildMemberHydration(t *testing.T) {
-	runtime := newLegacyRuntime(&legacySession{})
+func TestDiscordRuntimeSupportsGuildMemberHydration(t *testing.T) {
+	runtime := newDiscordRuntime(&discordSession{})
 	if runtime == nil {
 		t.Fatal("expected runtime")
 	}
@@ -730,7 +684,7 @@ func TestLegacyRuntimeSupportsGuildMemberHydration(t *testing.T) {
 		t.Fatal("expected hydration support to be false without client and ratelimiter")
 	}
 
-	runtime = newLegacyRuntime(&legacySession{Client: &http.Client{}, Ratelimiter: struct{}{}})
+	runtime = newDiscordRuntime(&discordSession{Client: &http.Client{}, Ratelimiter: struct{}{}})
 	if runtime == nil {
 		t.Fatal("expected runtime")
 	}
@@ -759,13 +713,13 @@ func TestDisgoRuntimeSupportsGuildMemberHydrationWhenRESTIsAvailable(t *testing.
 
 func TestCanHydrateSparseGuildMemberUsesRuntime(t *testing.T) {
 	b := newTestBot()
-	b.runtime = newLegacyRuntime(&legacySession{Client: &http.Client{}, Ratelimiter: struct{}{}})
+	b.runtime = newDiscordRuntime(&discordSession{Client: &http.Client{}, Ratelimiter: struct{}{}})
 	if !b.canHydrateSparseGuildMember() {
 		t.Fatal("expected runtime-backed hydration support")
 	}
 
 	b = newTestBot()
-	b.runtime = newLegacyRuntime(&legacySession{})
+	b.runtime = newDiscordRuntime(&discordSession{})
 	if b.canHydrateSparseGuildMember() {
 		t.Fatal("expected hydration support to be false for runtime without REST capability")
 	}
@@ -786,33 +740,33 @@ func TestCanHydrateSparseGuildMemberUsesDisgoRuntime(t *testing.T) {
 }
 
 type stubDiscordRuntime struct {
-	session                            *legacySession
+	session                            *discordSession
 	supportsGuildMemberHydrationResult bool
-	guildFn                            func(guildID string) (*legacyGuild, error)
-	guildRolesFn                       func(guildID string) ([]*legacyRole, error)
-	guildMemberFn                      func(guildID, userID string) (*legacyMember, error)
+	guildFn                            func(guildID string) (*discordGuild, error)
+	guildRolesFn                       func(guildID string) ([]*discordRole, error)
+	guildMemberFn                      func(guildID, userID string) (*discordMember, error)
 }
 
-func (r *stubDiscordRuntime) Session() *legacySession { return r.session }
+func (r *stubDiscordRuntime) Session() *discordSession { return r.session }
 func (r *stubDiscordRuntime) SupportsGuildMemberHydration() bool {
 	return r.supportsGuildMemberHydrationResult
 }
-func (r *stubDiscordRuntime) Open() error                                      { return nil }
-func (r *stubDiscordRuntime) Close() error                                     { return nil }
-func (r *stubDiscordRuntime) Channel(channelID string) (*legacyChannel, error) { return nil, nil }
-func (r *stubDiscordRuntime) Guild(guildID string) (*legacyGuild, error) {
+func (r *stubDiscordRuntime) Open() error                                       { return nil }
+func (r *stubDiscordRuntime) Close() error                                      { return nil }
+func (r *stubDiscordRuntime) Channel(channelID string) (*discordChannel, error) { return nil, nil }
+func (r *stubDiscordRuntime) Guild(guildID string) (*discordGuild, error) {
 	if r.guildFn != nil {
 		return r.guildFn(guildID)
 	}
 	return nil, nil
 }
-func (r *stubDiscordRuntime) GuildRoles(guildID string) ([]*legacyRole, error) {
+func (r *stubDiscordRuntime) GuildRoles(guildID string) ([]*discordRole, error) {
 	if r.guildRolesFn != nil {
 		return r.guildRolesFn(guildID)
 	}
 	return nil, nil
 }
-func (r *stubDiscordRuntime) GuildMember(guildID, userID string) (*legacyMember, error) {
+func (r *stubDiscordRuntime) GuildMember(guildID, userID string) (*discordMember, error) {
 	if r.guildMemberFn != nil {
 		return r.guildMemberFn(guildID, userID)
 	}
@@ -820,34 +774,34 @@ func (r *stubDiscordRuntime) GuildMember(guildID, userID string) (*legacyMember,
 }
 func (r *stubDiscordRuntime) GuildMemberRoleAdd(guildID, userID, roleID string) error    { return nil }
 func (r *stubDiscordRuntime) GuildMemberRoleRemove(guildID, userID, roleID string) error { return nil }
-func (r *stubDiscordRuntime) ChannelMessages(channelID string, limit int, beforeID, afterID, aroundID string) ([]*legacyMessage, error) {
+func (r *stubDiscordRuntime) ChannelMessages(channelID string, limit int, beforeID, afterID, aroundID string) ([]*discordMessage, error) {
 	return nil, nil
 }
 func (r *stubDiscordRuntime) ChannelMessageDelete(channelID, messageID string) error { return nil }
 func (r *stubDiscordRuntime) ChannelMessagesBulkDelete(channelID string, messageIDs []string) error {
 	return nil
 }
-func (r *stubDiscordRuntime) InteractionRespond(interaction *legacyInteraction, response *legacyInteractionResponse) error {
+func (r *stubDiscordRuntime) InteractionRespond(interaction *discordInteraction, response *discordInteractionResponse) error {
 	return nil
 }
-func (r *stubDiscordRuntime) FollowupMessageCreate(interaction *legacyInteraction, wait bool, params *legacyWebhookParams) (*legacyMessage, error) {
+func (r *stubDiscordRuntime) FollowupMessageCreate(interaction *discordInteraction, wait bool, params *discordWebhookParams) (*discordMessage, error) {
 	return nil, nil
 }
 
 func TestGetRoleFromSessionUsesRuntimeWithoutOwnedSession(t *testing.T) {
 	b := newTestBot()
 	b.runtime = &stubDiscordRuntime{
-		guildRolesFn: func(guildID string) ([]*legacyRole, error) {
+		guildRolesFn: func(guildID string) ([]*discordRole, error) {
 			if guildID != "guild-1" {
 				t.Fatalf("unexpected guild roles lookup %s", guildID)
 			}
-			return []*legacyRole{{ID: "role-1", Name: "풀봇"}}, nil
+			return []*discordRole{{ID: "role-1", Name: "풀봇"}}, nil
 		},
 	}
 
-	role, err := b.getRoleFromSession(nil, "guild-1", "role-1")
+	role, err := b.resolveGuildRole("guild-1", "role-1")
 	if err != nil {
-		t.Fatalf("getRoleFromSession returned error: %v", err)
+		t.Fatalf("resolveGuildRole returned error: %v", err)
 	}
 	if role == nil || role.ID != "role-1" {
 		t.Fatalf("unexpected role: %+v", role)
@@ -855,29 +809,29 @@ func TestGetRoleFromSessionUsesRuntimeWithoutOwnedSession(t *testing.T) {
 }
 
 func TestCanAssignRoleUsesRuntimeWithoutOwnedSession(t *testing.T) {
-	stateSession := &legacySession{State: newLegacyState()}
-	stateSession.State.User = &legacyUser{ID: "bot-1", Username: "poolbot"}
+	stateSession := &discordSession{State: newDiscordState()}
+	stateSession.State.User = &discordUser{ID: "bot-1", Username: "poolbot"}
 	b := newTestBot()
-	b.stateCache = newLegacyStateCache(stateSession)
+	b.stateCache = newDiscordStateCache(stateSession)
 	b.runtime = &stubDiscordRuntime{
-		guildFn: func(guildID string) (*legacyGuild, error) {
-			return &legacyGuild{ID: guildID, OwnerID: "owner-1"}, nil
+		guildFn: func(guildID string) (*discordGuild, error) {
+			return &discordGuild{ID: guildID, OwnerID: "owner-1"}, nil
 		},
-		guildRolesFn: func(guildID string) ([]*legacyRole, error) {
-			return []*legacyRole{
+		guildRolesFn: func(guildID string) ([]*discordRole, error) {
+			return []*discordRole{
 				{ID: guildID, Permissions: 0},
-				{ID: "role-high", Permissions: legacyPermissionManageRoles, Position: 10},
+				{ID: "role-high", Permissions: discordPermissionManageRoles, Position: 10},
 			}, nil
 		},
-		guildMemberFn: func(guildID, userID string) (*legacyMember, error) {
+		guildMemberFn: func(guildID, userID string) (*discordMember, error) {
 			if userID != "bot-1" {
 				t.Fatalf("unexpected guild member lookup for %s", userID)
 			}
-			return &legacyMember{User: &legacyUser{ID: userID}, Roles: []string{"role-high"}}, nil
+			return &discordMember{User: &discordUser{ID: userID}, Roles: []string{"role-high"}}, nil
 		},
 	}
 
-	hasManageRoles, assignable, err := b.canAssignRole(nil, "guild-1", &legacyRole{ID: "target", Position: 5})
+	hasManageRoles, assignable, err := b.canAssignRole("guild-1", &discordRole{ID: "target", Position: 5})
 	if err != nil {
 		t.Fatalf("canAssignRole returned error: %v", err)
 	}
