@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"testing"
 
+	disgobot "github.com/disgoorg/disgo/bot"
+	disgocache "github.com/disgoorg/disgo/cache"
 	disgodiscord "github.com/disgoorg/disgo/discord"
 	disgoevents "github.com/disgoorg/disgo/events"
 	"github.com/disgoorg/snowflake/v2"
@@ -470,6 +472,32 @@ func TestParsePoolBotInteractionContextHandleParsesDisgoOverride(t *testing.T) {
 	}
 }
 
+func TestNewDisgoCommandInteractionHandleUsesCachedSelfUserID(t *testing.T) {
+	caches := disgocache.New()
+	caches.SetSelfUser(disgodiscord.OAuth2User{User: disgodiscord.User{ID: snowflake.ID(7001), Username: "PoolBot", Bot: true}})
+	client := &disgobot.Client{Caches: caches, ApplicationID: snowflake.ID(9999)}
+
+	handle := newDisgoCommandInteractionHandle(&disgoevents.ApplicationCommandInteractionCreate{
+		GenericEvent: disgoevents.NewGenericEvent(client, 0, 0),
+	})
+
+	if handle.selfUserID != "7001" {
+		t.Fatalf("expected cached self user id to be captured, got %q", handle.selfUserID)
+	}
+}
+
+func TestNewDisgoCommandInteractionHandleLeavesSelfUserIDEmptyWhenCachedSelfUserMissing(t *testing.T) {
+	client := &disgobot.Client{ApplicationID: snowflake.ID(9999)}
+
+	handle := newDisgoCommandInteractionHandle(&disgoevents.ApplicationCommandInteractionCreate{
+		GenericEvent: disgoevents.NewGenericEvent(client, 0, 0),
+	})
+
+	if handle.selfUserID != "" {
+		t.Fatalf("expected missing cached self user to leave self user id empty, got %q", handle.selfUserID)
+	}
+}
+
 func TestParsePoolBotCommandInvocationParsesTTSLeafSubcommand(t *testing.T) {
 	i := &discordInteractionCreate{Interaction: &discordInteraction{
 		Type: discordInteractionApplicationCommand,
@@ -739,6 +767,15 @@ func TestCurrentBotUserIDHandleDoesNotFallbackToDiscordSessionWhenHandleIdentity
 	handle := commandInteractionHandle{}
 	if got := b.currentBotUserIDHandle(handle); got != "" {
 		t.Fatalf("expected empty handle user id without owned/handle identity, got %q", got)
+	}
+}
+
+func TestCurrentBotUserIDHandleFallsBackToOwnedBotIdentityWhenHandleIdentityMissing(t *testing.T) {
+	b := newTestBot()
+	b.rememberReadyBotUserID("ready-user")
+	handle := commandInteractionHandle{}
+	if got := b.currentBotUserIDHandle(handle); got != "ready-user" {
+		t.Fatalf("expected owned bot identity fallback, got %q", got)
 	}
 }
 

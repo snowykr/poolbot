@@ -17,11 +17,6 @@ func newDisgoCommandInteractionHandle(event *disgoevents.ApplicationCommandInter
 				handle.selfUserID = selfUser.ID.String()
 			}
 		}
-		if handle.selfUserID == "" {
-			if applicationID := event.Client().ApplicationID; applicationID != 0 {
-				handle.selfUserID = applicationID.String()
-			}
-		}
 	}
 	if guildID := event.GuildID(); guildID != nil {
 		handle.guildID = guildID.String()
