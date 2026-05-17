@@ -663,12 +663,28 @@ func TestTTSSessionManagerDoesNotClearIdleSessionWithQueuedWork(t *testing.T) {
 
 	manager := b.getTTSSessionManager()
 	t.Cleanup(manager.Shutdown)
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
 
 	manager.mux.Lock()
-	session := manager.ensureSessionLocked("guild-1")
-	session.state = ttsSessionStateIdle
-	session.targetVoiceChannelID = "voice-1"
-	session.queue = append(session.queue, &ttsIngressJob{GuildID: "guild-1", MessageID: "job-queued", AuthorID: "user-1", TargetVoiceChannelID: "voice-1", VoiceKey: "edge-female", ConfigGeneration: 1, NormalizedText: "queued"})
+	session := &guildTTSSession{
+		guildID:              "guild-1",
+		ctx:                  ctx,
+		cancel:               cancel,
+		wakeCh:               make(chan struct{}, 1),
+		state:                ttsSessionStateIdle,
+		targetVoiceChannelID: "voice-1",
+		queue: []*ttsIngressJob{{
+			GuildID:              "guild-1",
+			MessageID:            "job-queued",
+			AuthorID:             "user-1",
+			TargetVoiceChannelID: "voice-1",
+			VoiceKey:             "edge-female",
+			ConfigGeneration:     1,
+			NormalizedText:       "queued",
+		}},
+	}
+	manager.sessions["guild-1"] = session
 	manager.mux.Unlock()
 
 	manager.clearIdleSession("guild-1", session)
