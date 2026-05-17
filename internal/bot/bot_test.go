@@ -282,7 +282,7 @@ func TestRemoveMemberRoleFallsBackToSession(t *testing.T) {
 	}
 }
 
-func TestOnReadyKeepsCleanupLoadAndAddsTTSStartupHook(t *testing.T) {
+func TestHandleReadyEventKeepsCleanupLoadAndAddsTTSStartupHook(t *testing.T) {
 	b := newTestBot()
 	defer b.lifecycleCancel()
 
@@ -334,17 +334,17 @@ func TestOnReadyKeepsCleanupLoadAndAddsTTSStartupHook(t *testing.T) {
 	session := &discordSession{State: &discordState{Ready: discordReady{User: &discordUser{ID: "bot-user", Username: "poolbot"}}}}
 	bindTestDiscordSession(b, session)
 
-	b.onReady(&discordReady{Guilds: []*discordGuild{{ID: "guild-1"}}})
+	b.handleReadyEvent("poolbot", "bot-user", 1)
 
 	if !slices.Equal(order, []string{"commands", "cleanup", "tts"}) {
-		t.Fatalf("expected onReady order [commands cleanup tts], got %v", order)
+		t.Fatalf("expected handleReadyEvent order [commands cleanup tts], got %v", order)
 	}
 
 	b.expiryWorkerMux.Lock()
 	started := b.expiryWorkerStarted
 	b.expiryWorkerMux.Unlock()
 	if !started {
-		t.Fatal("expected onReady to keep expiry worker startup after TTS hook")
+		t.Fatal("expected handleReadyEvent to keep expiry worker startup after TTS hook")
 	}
 }
 

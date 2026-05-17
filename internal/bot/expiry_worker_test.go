@@ -64,7 +64,7 @@ func TestExpiryWorkerLifecycleStartsOnceAndStops(t *testing.T) {
 		return 0, nil
 	}
 
-	b.onReady(&discordReady{})
+	b.handleReadyEvent("poolbot", "bot-1", 0)
 
 	select {
 	case <-started:
@@ -72,7 +72,7 @@ func TestExpiryWorkerLifecycleStartsOnceAndStops(t *testing.T) {
 		t.Fatal("expected expiry worker to start after ready")
 	}
 
-	b.onReady(&discordReady{})
+	b.handleReadyEvent("poolbot", "bot-1", 0)
 	time.Sleep(25 * time.Millisecond)
 
 	if got := atomic.LoadInt32(&nextDueCalls); got != 1 {
@@ -88,7 +88,7 @@ func TestExpiryWorkerLifecycleStartsOnceAndStops(t *testing.T) {
 	}
 }
 
-func TestOnReadyStartsExpiryWorkerEvenWhenLoadPersistentDataFails(t *testing.T) {
+func TestHandleReadyEventStartsExpiryWorkerEvenWhenLoadPersistentDataFails(t *testing.T) {
 	b := newTestBot()
 	wireNoopExpiryWorkerProcessingHooks(b)
 	session := &discordSession{State: &discordState{Ready: discordReady{User: &discordUser{ID: "bot-1", Username: "poolbot"}}}}
@@ -121,7 +121,7 @@ func TestOnReadyStartsExpiryWorkerEvenWhenLoadPersistentDataFails(t *testing.T) 
 		return 0, nil
 	}
 
-	b.onReady(&discordReady{})
+	b.handleReadyEvent("poolbot", "bot-1", 0)
 
 	select {
 	case <-started:
@@ -138,7 +138,7 @@ func TestOnReadyStartsExpiryWorkerEvenWhenLoadPersistentDataFails(t *testing.T) 
 	}
 }
 
-func TestOnReadySkipsExpiryWorkerWithoutDatabaseOrCoreHooks(t *testing.T) {
+func TestHandleReadyEventSkipsExpiryWorkerWithoutDatabaseOrCoreHooks(t *testing.T) {
 	b := newTestBot()
 	session := &discordSession{State: &discordState{Ready: discordReady{User: &discordUser{ID: "bot-1", Username: "poolbot"}}}}
 	bindTestDiscordSession(b, session)
@@ -158,7 +158,7 @@ func TestOnReadySkipsExpiryWorkerWithoutDatabaseOrCoreHooks(t *testing.T) {
 		return false
 	}
 
-	b.onReady(&discordReady{})
+	b.handleReadyEvent("poolbot", "bot-1", 0)
 
 	select {
 	case <-waitCalled:

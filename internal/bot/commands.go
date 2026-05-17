@@ -53,9 +53,9 @@ var (
 
 func (b *Bot) registerCommands() error {
 	logger.Info("Registering slash commands via bulk overwrite...")
-	applicationID := b.ownedBotUserID()
+	applicationID := b.resolvedApplicationID()
 	if applicationID == "" {
-		return fmt.Errorf("discord bot user is unavailable")
+		return fmt.Errorf("discord application id is unavailable")
 	}
 
 	// Bulk overwrite: 모든 명령어를 한 번의 API 호출로 등록/업데이트

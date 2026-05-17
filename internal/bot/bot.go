@@ -94,6 +94,8 @@ type Bot struct {
 	ttsChannelConfigCache          *ttsChannelConfigCache
 	ttsReadinessCache              *ttsReadinessCache
 	ttsUserVoiceCache              *ttsUserVoiceCache
+	readyBotUserID                 string
+	readyBotUserIDMux              sync.RWMutex
 	expiryWorkerMux                sync.Mutex
 	expiryWorkerStarted            bool
 	expiryWorkerID                 string
@@ -611,21 +613,9 @@ func (b *Bot) Stop() {
 	logger.Info("Bot disconnected from Discord")
 }
 
-func (b *Bot) onReady(event *discordReady) {
-	guildCount := 0
-	if event != nil {
-		guildCount = len(event.Guilds)
-	}
-	b.handleReadyEvent(func() string {
-		cache := b.resolveDiscordStateCache()
-		if cache == nil {
-			return ""
-		}
-		return userUsername(cache.User())
-	}(), b.resolvedBotUserID(), guildCount)
-}
-
 func (b *Bot) handleReadyEvent(username, userID string, guildCount int) {
+	b.rememberReadyBotUserID(userID)
+
 	logger.Info("Bot logged in: %s (ID: %s)", username, userID)
 	logger.Info("Number of connected servers: %d", guildCount)
 
@@ -3165,6 +3155,40 @@ func trackedTTSRoleGrantMatchesCurrentDesiredUsers(grantUserID, grantRoleID, cha
 
 func (b *Bot) resolveDiscordRuntime() discordRuntime {
 	return b.runtime
+}
+
+func (b *Bot) rememberReadyBotUserID(userID string) {
+	if b == nil {
+		return
+	}
+	userID = strings.TrimSpace(userID)
+	if userID == "" {
+		return
+	}
+	b.readyBotUserIDMux.Lock()
+	b.readyBotUserID = userID
+	b.readyBotUserIDMux.Unlock()
+}
+
+func (b *Bot) readyBotUserIDSnapshot() string {
+	if b == nil {
+		return ""
+	}
+	b.readyBotUserIDMux.RLock()
+	defer b.readyBotUserIDMux.RUnlock()
+	return strings.TrimSpace(b.readyBotUserID)
+}
+
+func (b *Bot) resolvedApplicationID() string {
+	// Prefer the real Discord application ID for application-scoped operations
+	// like global command registration. Fall back to the resolved bot identity
+	// only to preserve ready-time/runtime continuity in older seams that do not
+	// surface ApplicationID directly.
+	runtime := b.resolveDiscordRuntime()
+	if disgoRuntime, ok := runtime.(*disgoRuntime); ok && disgoRuntime != nil && disgoRuntime.client != nil && disgoRuntime.client.ApplicationID != 0 {
+		return disgoRuntime.client.ApplicationID.String()
+	}
+	return b.resolvedBotUserID()
 }
 
 func (b *Bot) ownedDiscordRuntimeOrError() (discordRuntime, error) {

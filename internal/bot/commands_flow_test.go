@@ -9,6 +9,8 @@ import (
 	"testing"
 	"time"
 
+	disgobot "github.com/disgoorg/disgo/bot"
+	"github.com/disgoorg/snowflake/v2"
 	"poolbot/internal/models"
 	"poolbot/internal/tts"
 )
@@ -5587,7 +5589,31 @@ func TestRegisterCommandsUsesBulkOverwriteHelper(t *testing.T) {
 	}
 }
 
-func TestOnReadyLoadsPersistentDataEvenWhenRegisterCommandsFails(t *testing.T) {
+func TestRegisterCommandsUsesDisgoApplicationIDWhenSelfUserCacheIsCold(t *testing.T) {
+	b := newTestBot()
+	b.runtime = newDisgoRuntime(&disgobot.Client{ApplicationID: snowflake.ID(999)})
+
+	called := 0
+	b.registerGlobalCommandsFn = func(applicationID string, gotCommands []commandSpec) ([]registeredCommand, error) {
+		called++
+		if applicationID != "999" {
+			t.Fatalf("expected disgo application id 999, got %q", applicationID)
+		}
+		if len(gotCommands) != 1 || gotCommands[0].Name != "풀봇" {
+			t.Fatalf("unexpected command payload: %+v", gotCommands)
+		}
+		return []registeredCommand{{ID: "command-1", Name: "풀봇"}}, nil
+	}
+
+	if err := b.registerCommands(); err != nil {
+		t.Fatalf("registerCommands returned error: %v", err)
+	}
+	if called != 1 {
+		t.Fatalf("expected 1 bulk overwrite call, got %d", called)
+	}
+}
+
+func TestHandleReadyEventLoadsPersistentDataEvenWhenRegisterCommandsFails(t *testing.T) {
 	b := newTestBot()
 	session := newSessionWithUser("app-1")
 	bindTestDiscordSession(b, session)
@@ -5603,7 +5629,7 @@ func TestOnReadyLoadsPersistentDataEvenWhenRegisterCommandsFails(t *testing.T) {
 		return nil, nil
 	}
 
-	b.onReady(&discordReady{})
+	b.handleReadyEvent("poolbot", "app-1", 0)
 
 	if registerCalls != 1 {
 		t.Fatalf("expected 1 register call, got %d", registerCalls)

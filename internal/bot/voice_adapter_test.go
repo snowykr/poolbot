@@ -155,7 +155,7 @@ func TestTTSVoiceAdapterUsesDisgoManagerWhenAvailable(t *testing.T) {
 	}
 }
 
-func TestOnReadyInitializesDisgoVoiceManager(t *testing.T) {
+func TestHandleReadyEventInitializesDisgoVoiceManager(t *testing.T) {
 	b := newTestBot()
 	caches := disgocache.New()
 	caches.SetSelfUser(disgodiscord.OAuth2User{User: disgodiscord.User{ID: snowflake.ID(1), Username: "poolbot", Bot: true}})
@@ -167,10 +167,10 @@ func TestOnReadyInitializesDisgoVoiceManager(t *testing.T) {
 	}
 	b.getAllEnabledChannelsFn = func() ([]*models.Channel, error) { return nil, nil }
 
-	b.onReady(&discordReady{})
+	b.handleReadyEvent("poolbot", "1", 0)
 
 	if b.getTTSDisgoVoiceManager() == nil {
-		t.Fatal("expected onReady to initialize disgo voice manager")
+		t.Fatal("expected handleReadyEvent to initialize disgo voice manager")
 	}
 }
 
