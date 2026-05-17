@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	disgobot "github.com/disgoorg/disgo/bot"
 	"poolbot/internal/config"
 	"poolbot/internal/models"
 	"poolbot/internal/tts"
@@ -202,6 +203,24 @@ func TestTTSSessionManagerLocksGuildVoiceChannelAtEnqueue(t *testing.T) {
 		t.Fatalf("expected conflicting enqueue to be rejected, got %v", err)
 	}
 	close(release)
+}
+
+func TestJobMatchesLiveSelfModeUsesReadyBotIdentityWhenDisgoSelfUserMissing(t *testing.T) {
+	b := newTestBot()
+	b.stateCache = newDisgoStateCache(&disgobot.Client{})
+	b.rememberReadyBotUserID("poolbot")
+	selectedBotUserID := "poolbot"
+	b.getTTSChannelConfigFn = func(guildID string) (*models.TTSChannel, error) {
+		if guildID != "guild-1" {
+			t.Fatalf("unexpected guild config lookup: %s", guildID)
+		}
+		return &models.TTSChannel{GuildID: guildID, ExternalBotUserID: &selectedBotUserID, ConfigGeneration: 7, Enabled: true}, nil
+	}
+
+	manager := &ttsSessionManager{bot: b}
+	if err := manager.jobMatchesLiveSelfMode(&ttsIngressJob{GuildID: "guild-1", ConfigGeneration: 7}); err != nil {
+		t.Fatalf("expected ready identity fallback to preserve self-mode match, got %v", err)
+	}
 }
 
 func TestStopTTSSessionTimerDoesNotBlockAfterExpiredTimerIsDrained(t *testing.T) {

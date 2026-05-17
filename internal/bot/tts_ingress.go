@@ -603,10 +603,12 @@ func (b *Bot) ownedBotUserID() string {
 
 func (b *Bot) resolvedBotUserID() string {
 	cache := b.resolveDiscordStateCache()
-	if cache == nil {
-		return ""
+	if cache != nil {
+		if resolvedUserID := userID(cache.User()); resolvedUserID != "" {
+			return resolvedUserID
+		}
 	}
-	return userID(cache.User())
+	return b.readyBotUserIDSnapshot()
 }
 
 func (b *Bot) currentBotUserIDHandle(handle commandInteractionHandle) string {
