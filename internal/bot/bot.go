@@ -1962,6 +1962,25 @@ func (b *Bot) upsertTTSUserVoice(guildID, userID, voiceKey string) error {
 	return nil
 }
 
+func (b *Bot) deleteTTSUserVoice(guildID, userID string) error {
+	if b.deleteTTSUserVoiceFn != nil {
+		if err := b.deleteTTSUserVoiceFn(guildID, userID); err != nil {
+			return err
+		}
+		b.invalidateTTSUserVoiceCache(guildID, userID)
+		return nil
+	}
+	if b.db == nil {
+		return fmt.Errorf("database is unavailable")
+	}
+
+	if err := b.db.DeleteTTSUserVoice(guildID, userID); err != nil {
+		return err
+	}
+	b.invalidateTTSUserVoiceCache(guildID, userID)
+	return nil
+}
+
 func (b *Bot) currentTTSTargetVoiceChannelID(guildID string) string {
 	if b.currentTTSTargetVoiceChannelIDFn == nil {
 		return b.getTTSSessionManager().CurrentTargetVoiceChannelID(guildID)

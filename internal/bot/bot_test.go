@@ -220,8 +220,8 @@ func TestBotExposesTTSAccessFunctionHooks(t *testing.T) {
 	if err := b.upsertTTSUserVoice("guild-1", "user-1", voiceKey); err != nil {
 		t.Fatalf("upsertTTSUserVoice returned error: %v", err)
 	}
-	if err := b.deleteTTSUserVoiceFn("guild-1", "user-1"); err != nil {
-		t.Fatalf("deleteTTSUserVoiceFn returned error: %v", err)
+	if err := b.deleteTTSUserVoice("guild-1", "user-1"); err != nil {
+		t.Fatalf("deleteTTSUserVoice returned error: %v", err)
 	}
 	if err := b.deleteTTSRoleGrant("guild-1", "user-1", "role-1"); err != nil {
 		t.Fatalf("deleteTTSRoleGrant returned error: %v", err)

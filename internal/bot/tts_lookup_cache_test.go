@@ -152,18 +152,9 @@ func TestTTSConfigCacheInvalidationAfterConfigWrites(t *testing.T) {
 		return &models.TTSChannel{GuildID: guildID, ChannelID: &channelID, ExternalBotUserID: &externalBotUserID, ConfigGeneration: 1, Enabled: true}, nil
 	}
 	b.ttsChannelConfigCache.set("guild-1", &models.TTSChannel{GuildID: "guild-1", ChannelID: &channelID, ExternalBotUserID: &externalBotUserID, ConfigGeneration: 1, Enabled: true})
-	b.replaceTTSChannelConfigFn = func(config *models.TTSChannelConfig) error { return nil }
 	b.upsertTTSChannelIDFn = func(guildID, channelID string) error { return nil }
 	b.upsertTTSExternalBotUserIDFn = func(guildID, userID string) error { return nil }
 	b.upsertTTSChatRoleIDFn = func(guildID, roleID string) error { return nil }
-
-	if err := b.replaceTTSChannelConfigFn(&models.TTSChannelConfig{GuildID: "guild-1", ChannelID: &channelID, ExternalBotUserID: &externalBotUserID, Enabled: true}); err != nil {
-		t.Fatalf("replaceTTSChannelConfigFn returned error: %v", err)
-	}
-	b.invalidateTTSChannelConfigCache("guild-1")
-	if _, hit, _ := b.ttsChannelConfigCache.get("guild-1"); hit {
-		t.Fatal("expected replaceTTSChannelConfig to invalidate cached config")
-	}
 
 	b.ttsChannelConfigCache.set("guild-1", &models.TTSChannel{GuildID: "guild-1", ChannelID: &channelID, ExternalBotUserID: &externalBotUserID, ConfigGeneration: 1, Enabled: true})
 	if err := b.upsertTTSChannelID("guild-1", channelID); err != nil {
@@ -204,10 +195,9 @@ func TestTTSUserVoiceCacheInvalidationAfterVoiceWrites(t *testing.T) {
 	}
 
 	b.ttsUserVoiceCache.set("guild-1", "user-1", &models.TTSUserVoice{GuildID: "guild-1", UserID: "user-1", VoiceKey: "edge-female"})
-	if err := b.deleteTTSUserVoiceFn("guild-1", "user-1"); err != nil {
-		t.Fatalf("deleteTTSUserVoiceFn returned error: %v", err)
+	if err := b.deleteTTSUserVoice("guild-1", "user-1"); err != nil {
+		t.Fatalf("deleteTTSUserVoice returned error: %v", err)
 	}
-	b.invalidateTTSUserVoiceCache("guild-1", "user-1")
 	if _, hit, _ := b.ttsUserVoiceCache.get("guild-1", "user-1"); hit {
 		t.Fatal("expected deleteTTSUserVoice to invalidate cached voice")
 	}
