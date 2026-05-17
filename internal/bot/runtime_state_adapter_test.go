@@ -520,6 +520,101 @@ func TestDisgoStateCacheUserChannelPermissionsUsesRESTSeededColdCache(t *testing
 	}
 }
 
+func TestDisgoRuntimeGuildRolesUsesRESTWhenRoleCacheIsPartial(t *testing.T) {
+	fakeClient := &stubDisgoRESTClient{roleResponses: []disgodiscord.Role{
+		{ID: snowflake.ID(321), GuildID: snowflake.ID(321), Name: "@everyone", Permissions: disgodiscord.PermissionViewChannel},
+		{ID: snowflake.ID(555), GuildID: snowflake.ID(321), Name: "member-role", Permissions: disgodiscord.PermissionSendMessages},
+		{ID: snowflake.ID(999), GuildID: snowflake.ID(321), Name: "target-role", Permissions: disgodiscord.PermissionManageRoles},
+	}}
+	caches := disgocache.New(disgocache.WithCaches(disgocache.FlagRoles))
+	caches.AddRole(disgodiscord.Role{ID: snowflake.ID(321), GuildID: snowflake.ID(321), Name: "@everyone", Permissions: disgodiscord.PermissionViewChannel})
+	caches.AddRole(disgodiscord.Role{ID: snowflake.ID(555), GuildID: snowflake.ID(321), Name: "member-role", Permissions: disgodiscord.PermissionSendMessages})
+
+	runtime := newDisgoRuntime(&disgobot.Client{Caches: caches, Rest: disgorest.New(fakeClient)})
+	roles, err := runtime.GuildRoles("321")
+	if err != nil {
+		t.Fatalf("GuildRoles returned error: %v", err)
+	}
+	if len(roles) != 3 {
+		t.Fatalf("expected full REST-backed role set, got %+v", roles)
+	}
+	roleIDs := make(map[string]struct{}, len(roles))
+	for _, role := range roles {
+		if role != nil {
+			roleIDs[role.ID] = struct{}{}
+		}
+	}
+	for _, roleID := range []string{"321", "555", "999"} {
+		if _, ok := roleIDs[roleID]; !ok {
+			t.Fatalf("expected role %s in GuildRoles result, got %+v", roleID, roles)
+		}
+	}
+	if fakeClient.roleRequests != 1 {
+		t.Fatalf("expected one REST role fetch, got %d", fakeClient.roleRequests)
+	}
+}
+
+func TestDisgoRuntimeGuildRolesUsesCacheWhenRESTUnavailable(t *testing.T) {
+	caches := disgocache.New(disgocache.WithCaches(disgocache.FlagRoles))
+	caches.AddRole(disgodiscord.Role{ID: snowflake.ID(321), GuildID: snowflake.ID(321), Name: "@everyone", Permissions: disgodiscord.PermissionViewChannel})
+	caches.AddRole(disgodiscord.Role{ID: snowflake.ID(555), GuildID: snowflake.ID(321), Name: "member-role", Permissions: disgodiscord.PermissionSendMessages})
+
+	runtime := newDisgoRuntime(&disgobot.Client{Caches: caches})
+	roles, err := runtime.GuildRoles("321")
+	if err != nil {
+		t.Fatalf("GuildRoles returned error: %v", err)
+	}
+	if len(roles) != 2 {
+		t.Fatalf("expected cached role set without REST, got %+v", roles)
+	}
+}
+
+func TestResolveGuildRoleFallsBackToRESTAfterUserChannelPermissionsSeedsPartialRoleCache(t *testing.T) {
+	var unmarshalChannel disgodiscord.UnmarshalChannel
+	if err := json.Unmarshal([]byte(`{"id":"123","type":0,"guild_id":"321","name":"general"}`), &unmarshalChannel); err != nil {
+		t.Fatalf("failed to decode disgo guild text channel: %v", err)
+	}
+	fakeClient := &stubDisgoRESTClient{
+		guildResponse:  &disgodiscord.RestGuild{Guild: disgodiscord.Guild{ID: snowflake.ID(321), Name: "guild-321", OwnerID: snowflake.ID(999)}},
+		memberResponse: &disgodiscord.Member{GuildID: snowflake.ID(321), User: disgodiscord.User{ID: snowflake.ID(654), Username: "user-654"}, RoleIDs: []snowflake.ID{snowflake.ID(555)}},
+		roleResponses: []disgodiscord.Role{
+			{ID: snowflake.ID(321), GuildID: snowflake.ID(321), Name: "@everyone", Permissions: disgodiscord.PermissionViewChannel},
+			{ID: snowflake.ID(555), GuildID: snowflake.ID(321), Name: "member-role", Permissions: disgodiscord.PermissionSendMessages},
+			{ID: snowflake.ID(999), GuildID: snowflake.ID(321), Name: "target-role", Permissions: disgodiscord.PermissionManageRoles},
+		},
+		channelResponse: unmarshalChannel.Channel,
+	}
+	caches := disgocache.New(disgocache.WithCaches(disgocache.FlagGuilds, disgocache.FlagMembers, disgocache.FlagRoles, disgocache.FlagChannels))
+	stateClient := &disgobot.Client{Caches: caches, Rest: disgorest.New(fakeClient)}
+	stateCache := newDisgoStateCache(stateClient)
+
+	permissions, err := stateCache.UserChannelPermissions("654", "123")
+	if err != nil {
+		t.Fatalf("UserChannelPermissions returned error: %v", err)
+	}
+	if permissions&int64(disgodiscord.PermissionViewChannel) == 0 {
+		t.Fatalf("expected view-channel permission, got %d", permissions)
+	}
+	if _, ok := caches.Role(snowflake.ID(321), snowflake.ID(999)); ok {
+		t.Fatal("expected target role to remain uncached after permission seeding")
+	}
+
+	b := newTestBot()
+	b.stateCache = newDisgoStateCache(&disgobot.Client{Caches: caches})
+	b.runtime = newDisgoRuntime(&disgobot.Client{Caches: caches, Rest: disgorest.New(fakeClient)})
+
+	role, err := b.resolveGuildRole("321", "999")
+	if err != nil {
+		t.Fatalf("resolveGuildRole returned error: %v", err)
+	}
+	if role == nil || role.ID != "999" {
+		t.Fatalf("expected target role from REST-backed fallback, got %+v", role)
+	}
+	if fakeClient.roleRequests < 2 {
+		t.Fatalf("expected REST role fetches during permission seed and resolve fallback, got %d", fakeClient.roleRequests)
+	}
+}
+
 func TestHasOwnedDiscordStateAcceptsDisgoCacheWithoutDiscordState(t *testing.T) {
 	caches := disgocache.New()
 	caches.SetSelfUser(disgodiscord.OAuth2User{User: disgodiscord.User{ID: snowflake.ID(4321), Username: "PoolBot", Bot: true}})
@@ -964,6 +1059,7 @@ type stubDisgoRESTClient struct {
 	guildResponse               *disgodiscord.RestGuild
 	memberResponse              *disgodiscord.Member
 	roleResponses               []disgodiscord.Role
+	roleRequests                int
 	channelResponse             disgodiscord.Channel
 }
 
@@ -1006,6 +1102,7 @@ func (c *stubDisgoRESTClient) Do(endpoint *disgorest.CompiledEndpoint, rqBody an
 		return nil
 	}
 	if endpoint != nil && strings.Contains(endpoint.URL, "/guilds/321/roles") {
+		c.roleRequests++
 		if out, ok := rsBody.(*[]disgodiscord.Role); ok {
 			*out = append([]disgodiscord.Role(nil), c.roleResponses...)
 		}

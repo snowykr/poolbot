@@ -133,6 +133,13 @@ func (r *disgoRuntime) GuildRoles(guildID string) ([]*discordRole, error) {
 	if err != nil {
 		return nil, err
 	}
+	if r != nil && r.client != nil && r.client.Rest != nil {
+		roles, err := r.client.Rest.GetRoles(id)
+		if err != nil {
+			return nil, err
+		}
+		return newDiscordRolesFromDisgo(roles), nil
+	}
 	if r != nil && r.client != nil && r.client.Caches != nil {
 		roles := make([]*discordRole, 0)
 		for role := range r.client.Caches.Roles(id) {
@@ -142,14 +149,7 @@ func (r *disgoRuntime) GuildRoles(guildID string) ([]*discordRole, error) {
 			return roles, nil
 		}
 	}
-	if r == nil || r.client == nil || r.client.Rest == nil {
-		return nil, fmt.Errorf("disgo rest is unavailable")
-	}
-	roles, err := r.client.Rest.GetRoles(id)
-	if err != nil {
-		return nil, err
-	}
-	return newDiscordRolesFromDisgo(roles), nil
+	return nil, fmt.Errorf("disgo rest is unavailable")
 }
 
 func (r *disgoRuntime) GuildMember(guildID, userID string) (*discordMember, error) {
