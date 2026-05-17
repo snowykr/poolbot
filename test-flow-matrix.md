@@ -21,7 +21,7 @@
 | 1D | Handler wrappers | timer cleanup disable success | timer disable path removes config and returns disabled follow-up |
 | 1D | Handler wrappers | status lookup failure | `handleShowStatus` reports config lookup failure |
 | 2A | Ready glue | register success path | `registerCommands` bulk-overwrites the global command set |
-| 2A | Ready glue | register failure continuation | `onReady` still loads persistent data when registration fails |
+| 2A | Ready glue | register failure continuation | `handleReadyEvent` still loads persistent data when registration fails |
 | 2B | Bot lifecycle | start | `Start` uses session open path and surfaces failures |
 | 2B | Bot lifecycle | start failure | `Start` wraps and returns session open failures |
 | 2B | Bot lifecycle | stop | `Stop` cancels cleanup tasks, clears registry, and closes session |
