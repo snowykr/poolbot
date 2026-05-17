@@ -40,9 +40,6 @@ func (c *disgoStateCache) User() *discordUser {
 			return newDiscordUserFromDisgoOAuth2User(user)
 		}
 	}
-	if c.client.ApplicationID != 0 {
-		return &discordUser{ID: c.client.ApplicationID.String(), Bot: true}
-	}
 	return nil
 }
 

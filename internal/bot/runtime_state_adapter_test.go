@@ -276,6 +276,58 @@ func TestDisgoGuildLifecycleHydratedSnapshotsUseTTSAccessSnapshotReconcile(t *te
 	}
 }
 
+func TestDisgoReadyBinderForwardsIdentityAndGuildCount(t *testing.T) {
+	eventManager := &stubDisgoEventManager{}
+	client := &disgobot.Client{
+		Rest:         disgorest.New(disgorest.NewClient("Bot test-token")),
+		Caches:       disgocache.New(),
+		EventManager: eventManager,
+	}
+	bot := newTestBot()
+	bot.runtime = newDisgoRuntime(client)
+	bot.stateCache = newDisgoStateCache(client)
+	bot.getAllEnabledChannelsFn = func() ([]*models.Channel, error) { return nil, nil }
+	bot.registerGlobalCommandsFn = func(applicationID string, gotCommands []commandSpec) ([]registeredCommand, error) {
+		if applicationID != "7001" {
+			t.Fatalf("expected ready adapter to forward user id into cold-cache registration path, got %q", applicationID)
+		}
+		if len(gotCommands) == 0 {
+			t.Fatal("expected ready adapter to trigger command registration")
+		}
+		return []registeredCommand{{ID: "command-1", Name: gotCommands[0].Name}}, nil
+	}
+
+	bindDisgoBotHandlers(client, bot)
+
+	if len(eventManager.listeners) != 1 {
+		t.Fatalf("expected one disgo listener registration, got %d", len(eventManager.listeners))
+	}
+	adapter, ok := eventManager.listeners[0].(*disgoevents.ListenerAdapter)
+	if !ok {
+		t.Fatalf("expected listener adapter, got %T", eventManager.listeners[0])
+	}
+	if adapter.OnReady == nil {
+		t.Fatal("expected disgo ready listener to be registered")
+	}
+
+	logs := captureBotLogsAtLevel(t, "info", func() {
+		adapter.OnReady(&disgoevents.Ready{EventReady: disgogateway.EventReady{
+			User:   disgodiscord.OAuth2User{User: disgodiscord.User{ID: snowflake.ID(7001), Username: "poolbot", Bot: true}},
+			Guilds: []disgodiscord.UnavailableGuild{{ID: snowflake.ID(1)}, {ID: snowflake.ID(2)}},
+		}})
+	})
+
+	if got := bot.readyBotUserIDSnapshot(); got != "7001" {
+		t.Fatalf("expected ready adapter to remember bot user id, got %q", got)
+	}
+	if !strings.Contains(logs, "Bot logged in: poolbot (ID: 7001)") {
+		t.Fatalf("expected ready adapter logs to include forwarded username/user id, got logs:\n%s", logs)
+	}
+	if !strings.Contains(logs, "Number of connected servers: 2") {
+		t.Fatalf("expected ready adapter logs to include forwarded guild count, got logs:\n%s", logs)
+	}
+}
+
 func TestNewDiscordGuildFromDisgoGatewayGuildPreservesVoiceSnapshot(t *testing.T) {
 	guild := newDiscordGuildFromDisgoGatewayGuild(disgoGatewayGuildSnapshot(123, 321, 654))
 	if guild == nil {
@@ -490,11 +542,30 @@ func TestOwnedBotUserIDUsesDisgoStateCache(t *testing.T) {
 	}
 }
 
-func TestOwnedBotUserIDUsesDisgoApplicationIDFallback(t *testing.T) {
+func TestOwnedBotUserIDReturnsEmptyWhenDisgoSelfUserMissing(t *testing.T) {
 	b := newTestBot()
 	b.stateCache = newDisgoStateCache(&disgobot.Client{ApplicationID: snowflake.ID(999)})
 
-	if got := b.ownedBotUserID(); got != "999" {
+	if got := b.ownedBotUserID(); got != "" {
+		t.Fatalf("expected missing disgo self user to leave bot user id empty, got %q", got)
+	}
+}
+
+func TestOwnedBotUserIDFallsBackToReadyIdentityWhenDisgoSelfUserMissing(t *testing.T) {
+	b := newTestBot()
+	b.stateCache = newDisgoStateCache(&disgobot.Client{})
+	b.rememberReadyBotUserID("2468")
+
+	if got := b.ownedBotUserID(); got != "2468" {
+		t.Fatalf("expected ready fallback bot user id, got %q", got)
+	}
+}
+
+func TestResolvedApplicationIDUsesDisgoRuntimeWhenSelfUserMissing(t *testing.T) {
+	b := newTestBot()
+	b.runtime = newDisgoRuntime(&disgobot.Client{ApplicationID: snowflake.ID(999)})
+
+	if got := b.resolvedApplicationID(); got != "999" {
 		t.Fatalf("expected disgo application id fallback, got %q", got)
 	}
 }
@@ -840,6 +911,40 @@ func TestCanAssignRoleUsesRuntimeWithoutOwnedSession(t *testing.T) {
 	}
 	if !assignable {
 		t.Fatal("expected target role to be assignable")
+	}
+}
+
+func TestCanAssignRoleUsesReadyBotIdentityWhenDisgoSelfUserMissing(t *testing.T) {
+	b := newTestBot()
+	b.stateCache = newDisgoStateCache(&disgobot.Client{})
+	b.rememberReadyBotUserID("bot-1")
+	b.runtime = &stubDiscordRuntime{
+		guildFn: func(guildID string) (*discordGuild, error) {
+			return &discordGuild{ID: guildID, OwnerID: "owner-1"}, nil
+		},
+		guildRolesFn: func(guildID string) ([]*discordRole, error) {
+			return []*discordRole{
+				{ID: guildID, Permissions: 0},
+				{ID: "role-high", Permissions: discordPermissionManageRoles, Position: 10},
+			}, nil
+		},
+		guildMemberFn: func(guildID, userID string) (*discordMember, error) {
+			if userID != "bot-1" {
+				t.Fatalf("unexpected guild member lookup for %s", userID)
+			}
+			return &discordMember{User: &discordUser{ID: userID}, Roles: []string{"role-high"}}, nil
+		},
+	}
+
+	hasManageRoles, assignable, err := b.canAssignRole("guild-1", &discordRole{ID: "target", Position: 5})
+	if err != nil {
+		t.Fatalf("canAssignRole returned error: %v", err)
+	}
+	if !hasManageRoles {
+		t.Fatal("expected ready identity fallback to preserve manage roles permission")
+	}
+	if !assignable {
+		t.Fatal("expected target role to remain assignable with ready identity fallback")
 	}
 }
 
