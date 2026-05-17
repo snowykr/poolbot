@@ -12,6 +12,7 @@ import (
 	"github.com/disgoorg/disgo/discord"
 	"github.com/disgoorg/disgo/gateway"
 	"github.com/disgoorg/disgo/voice"
+	"github.com/disgoorg/godave/golibdave"
 	"github.com/disgoorg/snowflake/v2"
 )
 
@@ -34,9 +35,10 @@ type disgoProbePacketSnapshot struct {
 }
 
 type disgoProbeFrameReceiver struct {
-	packets chan disgoProbePacketSnapshot
-	done    chan struct{}
-	once    sync.Once
+	packets      chan disgoProbePacketSnapshot
+	done         chan struct{}
+	once         sync.Once
+	recordDropFn func(userID string)
 }
 
 const (
@@ -55,6 +57,7 @@ func newDisgoProbeSessionAdapter(token string) (probeSession, error) {
 func newDisgoProbeClient(token string) (*bot.Client, error) {
 	client, err := disgo.New(strings.TrimSpace(token),
 		bot.WithGatewayConfigOpts(gateway.WithIntents(disgoProbeSessionIntents())),
+		bot.WithVoiceManagerConfigOpts(voice.WithDaveSessionCreateFunc(golibdave.NewSession)),
 	)
 	if err != nil {
 		return nil, fmt.Errorf("create disgo client: %w", err)
@@ -245,7 +248,9 @@ func (vc *disgoProbeVoiceConnection) ConsumeOpusPackets(ctx context.Context, obs
 	if vc == nil || vc.inner == nil {
 		return fmt.Errorf("disgo probe voice connection is nil")
 	}
-	receiver := newDisgoProbeFrameReceiver()
+	receiver := newDisgoProbeFrameReceiver(func(userID string) {
+		obs.recordDroppedPacket(userID)
+	})
 	vc.inner.SetOpusFrameReceiver(receiver)
 	defer receiver.Close()
 	for {
@@ -271,10 +276,11 @@ func (vc *disgoProbeVoiceConnection) dispatchSpeakingEvent(data voice.GatewayMes
 	}
 }
 
-func newDisgoProbeFrameReceiver() *disgoProbeFrameReceiver {
+func newDisgoProbeFrameReceiver(recordDropFn func(userID string)) *disgoProbeFrameReceiver {
 	return &disgoProbeFrameReceiver{
-		packets: make(chan disgoProbePacketSnapshot, 256),
-		done:    make(chan struct{}),
+		packets:      make(chan disgoProbePacketSnapshot, 256),
+		done:         make(chan struct{}),
+		recordDropFn: recordDropFn,
 	}
 }
 
@@ -288,6 +294,11 @@ func (r *disgoProbeFrameReceiver) ReceiveOpusFrame(userID snowflake.ID, packet *
 	case <-r.done:
 		return nil
 	case r.packets <- disgoProbePacketSnapshot{userID: userID.String(), ssrc: packet.SSRC, opus: opus}:
+		return nil
+	default:
+		if r.recordDropFn != nil {
+			r.recordDropFn(userID.String())
+		}
 		return nil
 	}
 }

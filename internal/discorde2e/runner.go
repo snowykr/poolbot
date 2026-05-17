@@ -18,6 +18,8 @@ import (
 	"poolbot/internal/models"
 )
 
+var errSenderPacketsDropped = errors.New("listener dropped sender-attributed opus packets")
+
 // Result captures the sender-local and listener-observed timings from a live probe run.
 type Result struct {
 	GuildID                            string               `json:"guild_id"`
@@ -37,6 +39,7 @@ type Result struct {
 	ListenerFirstNonDTXPacketAt        time.Time            `json:"listener_first_non_dtx_packet_at"`
 	ListenerLastPacketAt               time.Time            `json:"listener_last_packet_at"`
 	PacketsReceived                    int                  `json:"packets_received"`
+	SenderPacketsDropped               int                  `json:"sender_packets_dropped"`
 	FirstPacketWasDTX                  bool                 `json:"first_packet_was_dtx"`
 	InitialDTXPacketCount              int                  `json:"initial_dtx_packet_count"`
 	ListenerSpeakingToFirstPacketMS    int64                `json:"listener_speaking_to_first_packet_ms"`
@@ -67,6 +70,7 @@ type observation struct {
 	firstNonDTXPacketAt   time.Time
 	lastPacketAt          time.Time
 	packetsReceived       int
+	senderPacketsDropped  int
 	firstPacketWasDTX     bool
 	initialDTXPacketCount int
 }
@@ -81,6 +85,7 @@ type observationSnapshot struct {
 	firstNonDTXPacketAt   time.Time
 	lastPacketAt          time.Time
 	packetsReceived       int
+	senderPacketsDropped  int
 	firstPacketWasDTX     bool
 	initialDTXPacketCount int
 }
@@ -233,22 +238,27 @@ func Run(ctx context.Context, cfg *Config) (result *Result, err error) {
 	}
 	result.TriggerSentAt = time.Now()
 	result.TriggerMessageID = strings.TrimSpace(messageID)
+	finalizeResult := func(baseErr error) (*Result, error) {
+		applyObservationResult(result, obs)
+		if validationErr := validateResult(result); validationErr != nil {
+			if baseErr != nil {
+				return result, errors.Join(baseErr, validationErr)
+			}
+			return result, validationErr
+		}
+		return result, baseErr
+	}
 	if err := waitForObservation(ctx, obs, cfg.IdleReceiveTimeout); err != nil {
-		return result, err
+		return finalizeResult(err)
 	}
 	select {
 	case recvErr := <-recvDone:
 		if recvErr != nil && ctx.Err() == nil {
-			return result, recvErr
+			return finalizeResult(recvErr)
 		}
 	default:
 	}
-	obs.apply(result)
-	computeResult(result)
-	if result.ListenerSpeakingToAudioGapExceeded {
-		return result, fmt.Errorf("listener speaking-to-first-audio gap %dms exceeded threshold %dms", result.ListenerSpeakingToFirstNonDTXMS, result.MaxSpeakingToFirstAudioGapMS)
-	}
-	return result, nil
+	return finalizeResult(nil)
 }
 
 func resolveBotUserID(ctx context.Context, backend, token string) (string, error) {
@@ -576,6 +586,22 @@ func (o *observation) recordOpusPacket(ssrc uint32, opus []byte, at time.Time) {
 	o.firstNonDTXPacketAt = at
 }
 
+func (o *observation) recordDroppedPacket(userID string) {
+	if o == nil {
+		return
+	}
+	userID = strings.TrimSpace(userID)
+	if userID == "" || userID == o.listenerUserID {
+		return
+	}
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if userID != o.senderUserID {
+		return
+	}
+	o.senderPacketsDropped++
+}
+
 func (o *observation) snapshot() observationSnapshot {
 	o.mu.Lock()
 	defer o.mu.Unlock()
@@ -589,6 +615,7 @@ func (o *observation) snapshot() observationSnapshot {
 		firstNonDTXPacketAt:   o.firstNonDTXPacketAt,
 		lastPacketAt:          o.lastPacketAt,
 		packetsReceived:       o.packetsReceived,
+		senderPacketsDropped:  o.senderPacketsDropped,
 		firstPacketWasDTX:     o.firstPacketWasDTX,
 		initialDTXPacketCount: o.initialDTXPacketCount,
 	}
@@ -608,8 +635,17 @@ func (o *observation) apply(result *Result) {
 	result.ListenerFirstNonDTXPacketAt = state.firstNonDTXPacketAt
 	result.ListenerLastPacketAt = state.lastPacketAt
 	result.PacketsReceived = state.packetsReceived
+	result.SenderPacketsDropped = state.senderPacketsDropped
 	result.FirstPacketWasDTX = state.firstPacketWasDTX
 	result.InitialDTXPacketCount = state.initialDTXPacketCount
+}
+
+func applyObservationResult(result *Result, obs *observation) {
+	if result == nil || obs == nil {
+		return
+	}
+	obs.apply(result)
+	computeResult(result)
 }
 
 func computeResult(result *Result) {
@@ -623,6 +659,20 @@ func computeResult(result *Result) {
 	if result.MaxSpeakingToFirstAudioGapMS > 0 && result.ListenerSpeakingToFirstNonDTXMS > result.MaxSpeakingToFirstAudioGapMS {
 		result.ListenerSpeakingToAudioGapExceeded = true
 	}
+}
+
+func validateResult(result *Result) error {
+	if result == nil {
+		return nil
+	}
+	var errs []error
+	if result.SenderPacketsDropped > 0 {
+		errs = append(errs, fmt.Errorf("%w: %d", errSenderPacketsDropped, result.SenderPacketsDropped))
+	}
+	if result.ListenerSpeakingToAudioGapExceeded {
+		errs = append(errs, fmt.Errorf("listener speaking-to-first-audio gap %dms exceeded threshold %dms", result.ListenerSpeakingToFirstNonDTXMS, result.MaxSpeakingToFirstAudioGapMS))
+	}
+	return errors.Join(errs...)
 }
 
 func diffMillis(start, end time.Time) int64 {

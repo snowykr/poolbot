@@ -571,6 +571,50 @@ func TestObservationTracksSpeakingAndFirstNonDTXPacket(t *testing.T) {
 	}
 }
 
+func TestObservationTracksSenderDroppedPackets(t *testing.T) {
+	obs := &observation{senderUserID: "sender", listenerUserID: "listener"}
+	obs.recordDroppedPacket("listener")
+	obs.recordDroppedPacket("other")
+	obs.recordDroppedPacket("sender")
+
+	state := obs.snapshot()
+	if state.senderPacketsDropped != 1 {
+		t.Fatalf("expected only sender-attributed dropped packets to be counted, got %d", state.senderPacketsDropped)
+	}
+}
+
+func TestObservationDroppedPacketDoesNotLockWrongSenderBeforeSpeakingState(t *testing.T) {
+	now := time.Now()
+	obs := &observation{listenerUserID: "listener"}
+
+	obs.recordDroppedPacket("other")
+	obs.recordSpeakingState("sender", 42, true, now)
+	obs.recordDroppedPacket("sender")
+
+	state := obs.snapshot()
+	if state.senderUserID != "sender" {
+		t.Fatalf("expected speaking state to establish sender identity, got %q", state.senderUserID)
+	}
+	if state.senderPacketsDropped != 1 {
+		t.Fatalf("expected sender drop after speaking state to be counted, got %d", state.senderPacketsDropped)
+	}
+	if state.senderSSRC != 42 {
+		t.Fatalf("expected sender SSRC 42 after speaking state, got %d", state.senderSSRC)
+	}
+}
+
+func TestObservationApplyCopiesSenderDroppedPackets(t *testing.T) {
+	obs := &observation{senderUserID: "sender"}
+	obs.recordDroppedPacket("sender")
+	result := &Result{}
+
+	applyObservationResult(result, obs)
+
+	if result.SenderPacketsDropped != 1 {
+		t.Fatalf("expected sender packet drops to be copied to result, got %d", result.SenderPacketsDropped)
+	}
+}
+
 func TestObservationTracksSpeakingTransitionsInOrder(t *testing.T) {
 	now := time.Now()
 	obs := &observation{senderUserID: "sender"}
@@ -621,5 +665,12 @@ func TestObservationIgnoresPacketsBeforeSenderSpeakingSSRCKnown(t *testing.T) {
 	}
 	if state.firstPacketAt.IsZero() || state.firstNonDTXPacketAt.IsZero() {
 		t.Fatal("expected first sender packet and first non-DTX packet to be recorded")
+	}
+}
+
+func TestValidateResultFailsWhenSenderPacketsDropped(t *testing.T) {
+	err := validateResult(&Result{SenderPacketsDropped: 2})
+	if !errors.Is(err, errSenderPacketsDropped) {
+		t.Fatalf("expected sender packet drop validation error, got %v", err)
 	}
 }
