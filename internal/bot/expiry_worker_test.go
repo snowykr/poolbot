@@ -1586,16 +1586,12 @@ func TestPartitionClaimedMessageExpiriesReturnsErrorForNilEntry(t *testing.T) {
 		return nil, nil
 	}
 
-	current, stale := []claimedMessageExpiryTarget(nil), []claimedMessageExpiryTarget(nil)
 	_, err := newClaimedMessageExpiryTargets([]*models.MessageExpiry{nil})
 	if err == nil {
 		t.Fatal("expected nil claimed row to return an error")
 	}
 	if !strings.Contains(err.Error(), "claimed message expiry is nil") {
 		t.Fatalf("expected nil claimed row error, got %v", err)
-	}
-	if current != nil || stale != nil {
-		t.Fatalf("expected nil claimed row to abort without partitions, got current=%+v stale=%+v", current, stale)
 	}
 }
 

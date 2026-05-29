@@ -24,6 +24,8 @@ type disgoProbeVoiceConnection struct {
 	inner            voice.Conn
 	speakingHandlers []func(userID string, ssrc uint32, speaking bool)
 	speakingMu       sync.RWMutex
+	receiverMu       sync.Mutex
+	receiver         *disgoProbeFrameReceiver
 }
 
 type disgoProbeGuildChannelKind string
@@ -38,6 +40,7 @@ type disgoProbeFrameReceiver struct {
 	packets      chan disgoProbePacketSnapshot
 	done         chan struct{}
 	once         sync.Once
+	dropMu       sync.RWMutex
 	recordDropFn func(userID string)
 }
 
@@ -185,14 +188,18 @@ func (s *disgoProbeSession) loadChannel(channelID string) (discord.Channel, erro
 }
 
 func disgoGuildIDIfChannelKind(channel discord.Channel, channelID string, kind disgoProbeGuildChannelKind) (snowflake.ID, error) {
+	guildChannel, ok := channel.(discord.GuildChannel)
+	if !ok {
+		return 0, fmt.Errorf("%s channel %s is unavailable or not a guild %s channel", kind, channelID, kind)
+	}
 	switch kind {
 	case disgoProbeGuildChannelKindVoice:
-		if voiceChannel, ok := channel.(discord.GuildAudioChannel); ok {
-			return voiceChannel.GuildID(), nil
+		if channel.Type() == discord.ChannelTypeGuildVoice {
+			return guildChannel.GuildID(), nil
 		}
 	case disgoProbeGuildChannelKindText:
-		if textChannel, ok := channel.(discord.GuildMessageChannel); ok {
-			return textChannel.GuildID(), nil
+		if channel.Type() == discord.ChannelTypeGuildText {
+			return guildChannel.GuildID(), nil
 		}
 	default:
 		return 0, fmt.Errorf("unsupported disgo guild channel kind %q", kind)
@@ -221,9 +228,11 @@ func (vc *disgoProbeVoiceConnection) Disconnect(ctx context.Context) error {
 }
 
 func (vc *disgoProbeVoiceConnection) WaitForOpusRecv(ctx context.Context) error {
-	_ = ctx
 	if vc == nil || vc.inner == nil {
 		return fmt.Errorf("disgo probe voice connection is nil")
+	}
+	if _, err := vc.ensureOpusReceiver(nil); err != nil {
+		return fmt.Errorf("wait for listener opus receiver: %w", err)
 	}
 	return nil
 }
@@ -248,10 +257,12 @@ func (vc *disgoProbeVoiceConnection) ConsumeOpusPackets(ctx context.Context, obs
 	if vc == nil || vc.inner == nil {
 		return fmt.Errorf("disgo probe voice connection is nil")
 	}
-	receiver := newDisgoProbeFrameReceiver(func(userID string) {
+	receiver, err := vc.ensureOpusReceiver(func(userID string) {
 		obs.recordDroppedPacket(userID)
 	})
-	vc.inner.SetOpusFrameReceiver(receiver)
+	if err != nil {
+		return err
+	}
 	defer receiver.Close()
 	for {
 		select {
@@ -263,6 +274,21 @@ func (vc *disgoProbeVoiceConnection) ConsumeOpusPackets(ctx context.Context, obs
 			obs.recordOpusPacket(packet.ssrc, packet.opus, time.Now())
 		}
 	}
+}
+
+func (vc *disgoProbeVoiceConnection) ensureOpusReceiver(recordDropFn func(userID string)) (*disgoProbeFrameReceiver, error) {
+	if vc == nil || vc.inner == nil {
+		return nil, fmt.Errorf("disgo probe voice connection is nil")
+	}
+	vc.receiverMu.Lock()
+	defer vc.receiverMu.Unlock()
+	if vc.receiver == nil {
+		vc.receiver = newDisgoProbeFrameReceiver(recordDropFn)
+		vc.inner.SetOpusFrameReceiver(vc.receiver)
+		return vc.receiver, nil
+	}
+	vc.receiver.SetRecordDropFunc(recordDropFn)
+	return vc.receiver, nil
 }
 
 func (vc *disgoProbeVoiceConnection) dispatchSpeakingEvent(data voice.GatewayMessageDataSpeaking) {
@@ -296,9 +322,7 @@ func (r *disgoProbeFrameReceiver) ReceiveOpusFrame(userID snowflake.ID, packet *
 	case r.packets <- disgoProbePacketSnapshot{userID: userID.String(), ssrc: packet.SSRC, opus: opus}:
 		return nil
 	default:
-		if r.recordDropFn != nil {
-			r.recordDropFn(userID.String())
-		}
+		r.recordDrop(userID.String())
 		return nil
 	}
 }
@@ -314,4 +338,25 @@ func (r *disgoProbeFrameReceiver) Close() {
 	r.once.Do(func() {
 		close(r.done)
 	})
+}
+
+func (r *disgoProbeFrameReceiver) SetRecordDropFunc(recordDropFn func(userID string)) {
+	if r == nil {
+		return
+	}
+	r.dropMu.Lock()
+	defer r.dropMu.Unlock()
+	r.recordDropFn = recordDropFn
+}
+
+func (r *disgoProbeFrameReceiver) recordDrop(userID string) {
+	if r == nil {
+		return
+	}
+	r.dropMu.RLock()
+	recordDropFn := r.recordDropFn
+	r.dropMu.RUnlock()
+	if recordDropFn != nil {
+		recordDropFn(userID)
+	}
 }

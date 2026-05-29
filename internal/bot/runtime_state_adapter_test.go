@@ -222,12 +222,8 @@ func TestNewDisgoBackendBundleBuildsBinder(t *testing.T) {
 	if commandResponses != 1 {
 		t.Fatalf("expected one disgo command response, got %d", commandResponses)
 	}
-	if nilBundle := (&botBackendBundle{
-		backend: newDisgoBackend(nil, nil),
-		bindHandlers: func(bot *Bot) {
-			bindDisgoBotHandlers(nil, bot)
-		},
-	}); nilBundle == nil || nilBundle.bindHandlers == nil {
+	nilBundle := newDisgoBackendBundle(nil)
+	if nilBundle == nil || nilBundle.bindHandlers == nil {
 		t.Fatal("expected nil-client bundle to still expose binder slot")
 	}
 }

@@ -1,6 +1,8 @@
 package bot
 
 import (
+	"fmt"
+
 	disgodiscord "github.com/disgoorg/disgo/discord"
 	disgoevents "github.com/disgoorg/disgo/events"
 )
@@ -34,7 +36,7 @@ func newDisgoCommandInteractionHandle(event *disgoevents.ApplicationCommandInter
 	}
 	handle.followupSpecFn = func(spec commandMessageSpec) (*discordMessage, error) {
 		if event.GenericEvent == nil || event.Client() == nil || event.Client().Rest == nil {
-			return nil, nil
+			return nil, fmt.Errorf("disgo followup sender is unavailable")
 		}
 		message, err := event.Client().Rest.CreateFollowupMessage(event.ApplicationID(), event.Token(), spec.disgoMessageCreate())
 		if err != nil {

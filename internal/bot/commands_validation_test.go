@@ -2,6 +2,7 @@ package bot
 
 import (
 	"fmt"
+	"strings"
 	"testing"
 
 	disgobot "github.com/disgoorg/disgo/bot"
@@ -495,6 +496,21 @@ func TestNewDisgoCommandInteractionHandleLeavesSelfUserIDEmptyWhenCachedSelfUser
 
 	if handle.selfUserID != "" {
 		t.Fatalf("expected missing cached self user to leave self user id empty, got %q", handle.selfUserID)
+	}
+}
+
+func TestNewDisgoCommandInteractionHandleFollowupRequiresREST(t *testing.T) {
+	handle := newDisgoCommandInteractionHandle(&disgoevents.ApplicationCommandInteractionCreate{})
+	if handle.followupSpecFn == nil {
+		t.Fatal("expected disgo handle to expose followup sender")
+	}
+
+	message, err := handle.followupSpecFn(commandMessageSpec{Ephemeral: true})
+	if err == nil {
+		t.Fatalf("expected missing disgo REST client to fail closed, got message=%+v", message)
+	}
+	if !strings.Contains(err.Error(), "disgo followup sender is unavailable") {
+		t.Fatalf("expected unavailable followup sender error, got %v", err)
 	}
 }
 
