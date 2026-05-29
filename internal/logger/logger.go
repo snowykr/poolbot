@@ -1,10 +1,12 @@
 package logger
 
 import (
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
 	"sync"
+	"time"
 
 	"github.com/natefinch/lumberjack"
 	"github.com/sirupsen/logrus"
@@ -117,6 +119,31 @@ func Error(format string, args ...interface{}) {
 	if current := currentLogger(); current != nil {
 		current.Errorf(format, args...)
 	}
+}
+
+// LogUnfiltered writes a message at the requested severity without applying the
+// global logger level. Use this for dependency-specific loggers that own their
+// own verbosity setting.
+func LogUnfiltered(level string, format string, args ...interface{}) {
+	current := currentLogger()
+	if current == nil {
+		return
+	}
+
+	logLevel, err := logrus.ParseLevel(level)
+	if err != nil {
+		logLevel = logrus.InfoLevel
+	}
+
+	entry := logrus.NewEntry(current)
+	entry.Time = time.Now()
+	entry.Level = logLevel
+	entry.Message = fmt.Sprintf(format, args...)
+	formatted, err := current.Formatter.Format(entry)
+	if err != nil {
+		return
+	}
+	_, _ = current.Out.Write(formatted)
 }
 
 // Fatal logs a formatted fatal-level message and exits.

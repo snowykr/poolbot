@@ -3,6 +3,7 @@ package logger
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -272,6 +273,25 @@ func TestDebugDoesNotHoldLoggerLockDuringWrite(t *testing.T) {
 	case <-done:
 	case <-time.After(200 * time.Millisecond):
 		t.Fatal("expected Debug to return without deadlocking")
+	}
+}
+
+func TestLogUnfilteredBypassesGlobalLevel(t *testing.T) {
+	tmpDir := t.TempDir()
+	withLoggerWorkingDir(t, tmpDir)
+
+	Init("warn")
+	LogUnfiltered("debug", "dependency detail %s", "visible")
+
+	logData, err := os.ReadFile(filepath.Join(tmpDir, "logs", "poolbot.log"))
+	if err != nil {
+		t.Fatalf("ReadFile returned error: %v", err)
+	}
+	if !strings.Contains(string(logData), "dependency detail visible") {
+		t.Fatalf("expected unfiltered debug log to bypass global warn level, got %q", string(logData))
+	}
+	if err := Close(); err != nil {
+		t.Fatalf("Close returned error: %v", err)
 	}
 }
 

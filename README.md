@@ -28,9 +28,11 @@ PoolBot은 디스코드 채널에서 오래된 메시지를 자동으로 정리�
 ### 사전 요구사항
 
 - Go 1.25.3+
+- CGO가 활성화된 Go toolchain 및 `pkg-config`
 - Docker & Docker Compose (권장)
 - PostgreSQL 16+ (로컬 실행 시)
 - Go 모듈을 다운로드할 수 있는 네트워크 접근
+- `make deps` 또는 `make native-deps` 로 설치되는 `libdave` 네이티브 pkg-config 패키지
 - 선택 사항: `LOG_LEVEL=debug`, `TTS_SERVER_LOG_LEVEL=debug` 를 함께 사용하면 TTS 정상 경로와 sidecar 상세 로그를 확인할 수 있습니다.
 
 ### 1. 저장소 클론
@@ -569,7 +571,7 @@ PoolBot 자신을 선택하면 PoolBot이 음성 채널에 참여하여 TTS를 �
 
 ## 기술 스택
 
-- **언어**: Go 1.25.3+ (Pure Go, CGO 불필요)
+- **언어**: Go 1.25.3+ (`godave/libdave` 기반 DAVE 음성 경로 때문에 CGO 및 `pkg-config` 필요)
 - **Discord 라이브러리**: 기본 gateway/backend 및 self TTS voice 경로는 `github.com/disgoorg/disgo` + `github.com/disgoorg/godave/golibdave` 사용
 - **데이터베이스**: PostgreSQL 16 (pgx/v5 드라이버)
 - **로깅**: logrus v1.9.3 + lumberjack (자동 로그 로테이션)

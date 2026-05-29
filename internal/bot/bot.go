@@ -485,7 +485,7 @@ func newBotWithBackend(ctx context.Context, cancel context.CancelFunc, cfg *conf
 // New creates a new Bot instance with the given configuration and database.
 // It initializes the Discord session and sets up event handlers.
 func New(cfg *config.Config, db *database.Database) (*Bot, error) {
-	client, err := newDisgoClientFn(strings.TrimSpace(cfg.DiscordToken))
+	client, err := newDisgoClientFn(strings.TrimSpace(cfg.DiscordToken), cfg.DiscordLogLevel)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create Discord client: %w", err)
 	}

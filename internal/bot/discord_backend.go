@@ -23,8 +23,13 @@ type botBackendBundle struct {
 
 var newDisgoClientFn = newProductionDisgoClient
 
-func newProductionDisgoClient(token string) (*disgobot.Client, error) {
-	return disgo.New(token,
+func newProductionDisgoClient(token string, discordLogLevel string) (*disgobot.Client, error) {
+	return disgo.New(token, productionDisgoClientOptions(discordLogLevel)...)
+}
+
+func productionDisgoClientOptions(discordLogLevel string) []disgobot.ConfigOpt {
+	return []disgobot.ConfigOpt{
+		disgobot.WithLogger(newDisgoLogger(discordLogLevel)),
 		disgobot.WithGatewayConfigOpts(disgogateway.WithIntents(poolbotDisgoGatewayIntents())),
 		disgobot.WithCacheConfigOpts(disgocache.WithCaches(
 			disgocache.FlagGuilds,
@@ -33,7 +38,7 @@ func newProductionDisgoClient(token string) (*disgobot.Client, error) {
 			disgocache.FlagRoles,
 			disgocache.FlagVoiceStates,
 		)),
-	)
+	}
 }
 
 func poolbotDisgoGatewayIntents() disgogateway.Intents {

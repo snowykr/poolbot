@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	stdErrors "errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -17,6 +18,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/disgoorg/disgo"
 	disgobot "github.com/disgoorg/disgo/bot"
 	disgocache "github.com/disgoorg/disgo/cache"
 	disgogateway "github.com/disgoorg/disgo/gateway"
@@ -37,9 +39,12 @@ func TestNewUsesDisgoBackendWithRequiredGatewayIntents(t *testing.T) {
 	previousNewDisgoClientFn := newDisgoClientFn
 	defer func() { newDisgoClientFn = previousNewDisgoClientFn }()
 
-	newDisgoClientFn = func(token string) (*disgobot.Client, error) {
+	newDisgoClientFn = func(token string, discordLogLevel string) (*disgobot.Client, error) {
 		if token != "token" {
 			t.Fatalf("expected raw discord token to be passed to disgo, got %q", token)
+		}
+		if discordLogLevel != "warning" {
+			t.Fatalf("expected discord log level to be passed to disgo, got %q", discordLogLevel)
 		}
 		return &disgobot.Client{
 			Rest: disgorest.New(disgorest.NewClient("Bot test-token")),
@@ -105,6 +110,85 @@ func TestShouldSuppressDiscordLogSuppressesLowValueInfoNoise(t *testing.T) {
 				t.Fatalf("shouldSuppressDiscordGatewayLog(%d, %q) = %t, want %t", tt.level, tt.message, got, tt.expected)
 			}
 		})
+	}
+}
+
+func TestDisgoLoggerRespectsConfiguredLevel(t *testing.T) {
+	tests := []struct {
+		name         string
+		configured   string
+		enabledLevel slog.Level
+		expected     bool
+	}{
+		{name: "debug enables debug", configured: "debug", enabledLevel: slog.LevelDebug, expected: true},
+		{name: "trace aliases debug", configured: "trace", enabledLevel: slog.LevelDebug, expected: true},
+		{name: "info suppresses debug", configured: "info", enabledLevel: slog.LevelDebug, expected: false},
+		{name: "warning suppresses info", configured: "warning", enabledLevel: slog.LevelInfo, expected: false},
+		{name: "warning enables warning", configured: "warning", enabledLevel: slog.LevelWarn, expected: true},
+		{name: "error suppresses warning", configured: "error", enabledLevel: slog.LevelWarn, expected: false},
+		{name: "invalid falls back to info", configured: "verbose", enabledLevel: slog.LevelInfo, expected: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			logger := newDisgoLogger(tt.configured)
+			if got := logger.Enabled(context.Background(), tt.enabledLevel); got != tt.expected {
+				t.Fatalf("logger.Enabled(%s, %s) = %t, want %t", tt.configured, tt.enabledLevel, got, tt.expected)
+			}
+		})
+	}
+}
+
+func TestProductionDisgoClientOptionsInstallConfiguredLogger(t *testing.T) {
+	client, err := disgo.New("MQ.cHJvb2Y.c2ln", productionDisgoClientOptions("debug")...)
+	if err != nil {
+		t.Fatalf("disgo.New returned error: %v", err)
+	}
+	t.Cleanup(func() { client.Close(context.Background()) })
+
+	if client.Logger == nil {
+		t.Fatal("expected production disgo options to install a logger")
+	}
+	if !client.Logger.Enabled(context.Background(), slog.LevelDebug) {
+		t.Fatal("expected production disgo logger to honor DISCORD_LOG_LEVEL=debug")
+	}
+}
+
+func TestDisgoLoggerBypassesGlobalLogLevel(t *testing.T) {
+	tmpDir := t.TempDir()
+	originalWD, err := os.Getwd()
+	if err != nil {
+		t.Fatalf("Getwd returned error: %v", err)
+	}
+	defer func() { _ = os.Chdir(originalWD) }()
+	if err := os.Chdir(tmpDir); err != nil {
+		t.Fatalf("Chdir returned error: %v", err)
+	}
+	botlogger.Init("warn")
+	defer func() { _ = botlogger.Close() }()
+
+	logger := newDisgoLogger("debug")
+	logger.Debug("gateway detail")
+
+	logData, err := os.ReadFile(filepath.Join(tmpDir, "logs", "poolbot.log"))
+	if err != nil {
+		t.Fatalf("ReadFile returned error: %v", err)
+	}
+	if !strings.Contains(string(logData), "disgo[debug] gateway detail") {
+		t.Fatalf("expected disgo debug log to bypass global warn level, got %q", string(logData))
+	}
+}
+
+func TestDisgoLogHandlerKeepsExistingAttrsOutOfLaterGroups(t *testing.T) {
+	base := poolbotDisgoLogHandler{minLevel: slog.LevelDebug}
+	withName := base.WithAttrs([]slog.Attr{slog.String("name", "bot")})
+	grouped := withName.WithGroup("gateway")
+	record := slog.NewRecord(time.Time{}, slog.LevelInfo, "connected", 0)
+	record.AddAttrs(slog.String("shard", "0"))
+
+	fields := grouped.(poolbotDisgoLogHandler).formatAttrs(record)
+	if fields != "name=bot gateway.shard=0" {
+		t.Fatalf("formatted fields = %q, want %q", fields, "name=bot gateway.shard=0")
 	}
 }
 
