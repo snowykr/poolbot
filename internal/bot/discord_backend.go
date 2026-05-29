@@ -81,8 +81,10 @@ func newDisgoMessageCreateHandle(event *disgoevents.GuildMessageCreate) messageC
 		channelID: event.ChannelID.String(),
 		messageID: event.MessageID.String(),
 	}
-	if event.GenericEvent != nil && event.Client() != nil {
-		handle.selfUserID = event.Client().ID().String()
+	if event.GenericEvent != nil && event.Client() != nil && event.Client().Caches != nil {
+		if selfUser, ok := event.Client().Caches.SelfUser(); ok {
+			handle.selfUserID = selfUser.ID.String()
+		}
 	}
 	handle.authorID = event.Message.Author.ID.String()
 	handle.authorIsBot = event.Message.Author.Bot

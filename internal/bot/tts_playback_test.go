@@ -2832,7 +2832,17 @@ func TestTTSPlaybackManagerAllowsRecoveryAfterFFmpegFailure(t *testing.T) {
 
 func TestTTSPlaybackManagerHandlesConnectFailure(t *testing.T) {
 	b, synth, adapter, conn, currentConfig := newPlaybackTestBot(t)
-	adapter.err = errTTSPlaybackConnectPermission
+	adapter.err = fmt.Errorf("join unavailable")
+
+	readyStartedCh := make(chan struct{}, 1)
+	synth.waitReadyFn = func(ctx context.Context, voiceKey string) error {
+		select {
+		case readyStartedCh <- struct{}{}:
+		default:
+		}
+		<-ctx.Done()
+		return ctx.Err()
+	}
 
 	manager := b.getTTSSessionManager()
 	t.Cleanup(manager.Shutdown)
@@ -2840,11 +2850,21 @@ func TestTTSPlaybackManagerHandlesConnectFailure(t *testing.T) {
 	if err := manager.Enqueue(&ttsIngressJob{GuildID: "guild-1", MessageID: "job-connect-failure", AuthorID: "author-1", TargetVoiceChannelID: "voice-1", VoiceKey: "kr-default", ConfigGeneration: currentConfig.ConfigGeneration, NormalizedText: "안녕하세요"}); err != nil {
 		t.Fatalf("enqueue returned error: %v", err)
 	}
+
+	select {
+	case <-readyStartedCh:
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for readiness wait to start")
+	}
+
 	awaitPlaybackSessionClear(t, manager, "guild-1")
 
 	waitReadyCalls, _, synthCalls, _ := synth.snapshot()
 	if waitReadyCalls != 1 || synthCalls != 0 {
 		t.Fatalf("expected ready wait and no synth before join failure, got %d/%d", waitReadyCalls, synthCalls)
+	}
+	if adapter.joinCallCount() != 1 {
+		t.Fatalf("expected one join attempt before failure, got %d", adapter.joinCallCount())
 	}
 	if conn.disconnectCount() != 0 {
 		t.Fatalf("expected no disconnect without successful join, got %d", conn.disconnectCount())

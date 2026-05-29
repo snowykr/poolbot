@@ -652,6 +652,55 @@ func TestOwnedBotUserIDFallsBackToReadyIdentityWhenDisgoSelfUserMissing(t *testi
 	}
 }
 
+func TestDisgoGuildMessageCreateSkipsOwnBotMessageTimerExpiryWhenSelfUserCacheCold(t *testing.T) {
+	caches := disgocache.New()
+	client := &disgobot.Client{
+		Rest:         disgorest.New(disgorest.NewClient("Bot test-token")),
+		Caches:       caches,
+		EventManager: &stubDisgoEventManager{},
+	}
+	bot := newTestBot()
+	bot.rememberReadyBotUserID("2468")
+	bot.stateCache = newDisgoStateCache(client)
+	configLookups := 0
+	bot.getChannelConfigFn = func(guildID, channelID string) (*models.Channel, error) {
+		configLookups++
+		return &models.Channel{GuildID: guildID, ChannelID: channelID, Enabled: true, Option: CleanupModeTimer, Interval: 300}, nil
+	}
+	bot.ensureMessageExpiryIfTimerConfigMatchesFn = func(*models.MessageExpiry, int, int64) (bool, error) {
+		t.Fatal("self-authored disgo bot messages must not enqueue timer expiry when ready identity is available")
+		return false, nil
+	}
+	bot.refreshInactiveLastActivityFn = func(string, string, *time.Time) error {
+		t.Fatal("timer mode should not update last activity for self-authored bot messages")
+		return nil
+	}
+	bindDisgoBotHandlers(client, bot)
+	eventManager := client.EventManager.(*stubDisgoEventManager)
+	if len(eventManager.listeners) != 1 {
+		t.Fatalf("expected one disgo listener registration, got %d", len(eventManager.listeners))
+	}
+	adapter, ok := eventManager.listeners[0].(*disgoevents.ListenerAdapter)
+	if !ok {
+		t.Fatalf("expected listener adapter, got %T", eventManager.listeners[0])
+	}
+	adapter.OnGuildMessageCreate(&disgoevents.GuildMessageCreate{
+		GenericGuildMessage: &disgoevents.GenericGuildMessage{
+			GenericEvent: disgoevents.NewGenericEvent(client, 0, 0),
+			GuildID:      snowflake.ID(321),
+			ChannelID:    snowflake.ID(654),
+			MessageID:    snowflake.ID(987),
+			Message: disgodiscord.Message{
+				Type:   disgodiscord.MessageTypeDefault,
+				Author: disgodiscord.User{ID: snowflake.ID(2468), Bot: true},
+			},
+		},
+	})
+	if configLookups != 0 {
+		t.Fatalf("expected self-authored disgo bot timer message to skip config lookup, got %d", configLookups)
+	}
+}
+
 func TestResolvedApplicationIDUsesDisgoRuntimeWhenSelfUserMissing(t *testing.T) {
 	b := newTestBot()
 	b.runtime = newDisgoRuntime(&disgobot.Client{ApplicationID: snowflake.ID(999)})

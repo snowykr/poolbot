@@ -5247,7 +5247,7 @@ func (b *Bot) createFollowupMessageHandle(handle commandInteractionHandle, wait 
 }
 
 func (b *Bot) enqueueTimerExpiryForFollowupHandle(handle commandInteractionHandle, params *discordWebhookParams, message *discordMessage) {
-	if !hasMessage(message) || handle.inner == nil {
+	if !hasMessage(message) {
 		return
 	}
 	if params != nil && params.Flags&discordMessageFlagEphemeral != 0 {
