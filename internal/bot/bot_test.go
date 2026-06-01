@@ -12936,6 +12936,61 @@ func TestCreateFollowupMessageEnqueueTimerExpiry(t *testing.T) {
 	}
 }
 
+func TestCreateFollowupMessageEnqueuesTimerExpiryForNativeHandle(t *testing.T) {
+	messageID := snowflakeID(time.Date(2026, time.March, 16, 10, 15, 0, 0, time.UTC))
+	inserts := 0
+
+	b := newTestBot()
+	b.getChannelConfigFn = func(guildID, channelID string) (*models.Channel, error) {
+		if guildID != "guild-1" || channelID != "channel-1" {
+			t.Fatalf("unexpected config lookup: %s/%s", guildID, channelID)
+		}
+		return &models.Channel{
+			GuildID:          guildID,
+			ChannelID:        channelID,
+			Enabled:          true,
+			Option:           CleanupModeTimer,
+			Interval:         90,
+			ConfigGeneration: 7,
+		}, nil
+	}
+	b.ensureMessageExpiryIfTimerConfigMatchesFn = func(expiry *models.MessageExpiry, expectedInterval int, expectedConfigGeneration int64) (bool, error) {
+		inserts++
+		if expiry == nil {
+			t.Fatal("expected followup expiry payload")
+		}
+		if expiry.GuildID != "guild-1" || expiry.ChannelID != "channel-1" || expiry.MessageID != messageID {
+			t.Fatalf("unexpected expiry identity: %+v", expiry)
+		}
+		if expectedInterval != 90 || expectedConfigGeneration != 7 {
+			t.Fatalf("unexpected guarded insert config: interval=%d generation=%d", expectedInterval, expectedConfigGeneration)
+		}
+		return true, nil
+	}
+
+	handle := commandInteractionHandle{
+		guildID:   "guild-1",
+		channelID: "channel-1",
+		followupSpecFn: func(spec commandMessageSpec) (*discordMessage, error) {
+			if spec.Ephemeral {
+				t.Fatalf("expected non-ephemeral native followup spec, got %+v", spec)
+			}
+			return &discordMessage{ID: messageID}, nil
+		},
+	}
+
+	message, err := b.createFollowupMessageHandle(handle, true, commandMessageSpec{})
+	if err != nil {
+		t.Fatalf("createFollowupMessageHandle returned error: %v", err)
+	}
+	if message == nil || message.ID != messageID {
+		t.Fatalf("expected created followup message %s, got %+v", messageID, message)
+	}
+	if inserts != 1 {
+		t.Fatalf("expected native followup expiry insert, got %d", inserts)
+	}
+}
+
 func TestRespondToInteractionUsesConfiguredHandler(t *testing.T) {
 	b := newTestBot()
 
