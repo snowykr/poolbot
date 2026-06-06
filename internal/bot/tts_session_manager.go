@@ -325,7 +325,7 @@ func (m *ttsSessionManager) runGuildWorker(guildID string, session *guildTTSSess
 				m.CancelGuild(guildID)
 				return
 			}
-			if isTTSJobScopedTextModelRejection(err) {
+			if classifyTTSPlaybackFailure(err) == ttsPlaybackFailureActionJobScoped {
 				m.discardLookahead(guildID, job)
 				logTTSEvent(ttsLogLevelWarn, ttsLogEventPlayback, ttsLogOutcomeDrop, ttsPlaybackFailureReason(err), ttsPlaybackLogFields(job, map[string]string{"error": err.Error()}))
 				m.finishJob(guildID, session, job)
