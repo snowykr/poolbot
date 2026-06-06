@@ -1,8 +1,8 @@
 # YouTube IP Bypass Setup
 
 This document records the PoolBot setup for routing only YouTube-related HTTP
-and `yt-dlp` traffic through `snowyserver-n100` while PoolBot itself keeps the
-Oracle VM default route.
+and `yt-dlp` traffic through a trusted Tailscale-reachable server while PoolBot
+itself keeps the Oracle VM default route.
 
 This is not a Tailscale exit-node setup. PoolBot uses `YTDLP_PROXY` for the
 YouTube client and `yt-dlp` process boundaries only. Discord, PostgreSQL, TTS,
@@ -17,24 +17,25 @@ PoolBot on Oracle VM
   v
 127.0.0.1:18081 on Oracle VM
   |
-  | ssh -NT -D 127.0.0.1:18081 snowy@snowyserver-n100
+  | ssh -NT -D 127.0.0.1:18081 <ssh-user>@<tailscale-host>
   v
-snowyserver-n100 over Tailscale
+<tailscale-host> over Tailscale
   |
   v
 YouTube / Internet
 ```
 
-Observed working values from the source NoraeGaori environment:
+Keep concrete infrastructure values in a private runbook. The repository should
+only contain placeholders:
 
 | Item | Value |
 | --- | --- |
-| Oracle VM direct egress IP | `132.145.127.182` |
-| Proxy egress IP | `210.249.50.118` |
-| Home server Tailscale name | `snowyserver-n100` |
-| Home server Tailscale IP | `100.98.240.72` |
+| Oracle VM direct egress IP | `<oracle-direct-ip>` |
+| Proxy egress IP | `<proxy-egress-ip>` |
+| Home server Tailscale name | `<tailscale-host>` |
+| Home server Tailscale IP | `<tailscale-ip>` |
 | Oracle VM local SOCKS port | `127.0.0.1:18081` |
-| SSH remote user | `snowy` |
+| SSH remote user | `<ssh-user>` |
 | PoolBot systemd service | `poolbot-ytdlp-proxy.service` |
 
 ## Oracle VM Service
@@ -49,15 +50,15 @@ Service content:
 
 ```ini
 [Unit]
-Description=PoolBot yt-dlp SOCKS proxy via snowyserver-n100
+Description=PoolBot yt-dlp SOCKS proxy via <tailscale-host>
 After=network-online.target tailscaled.service
 Wants=network-online.target
 
 [Service]
 Type=simple
-User=ubuntu
-Environment=HOME=/home/ubuntu
-ExecStart=/usr/bin/ssh -NT -D 127.0.0.1:18081 -o BatchMode=yes -o ExitOnForwardFailure=yes -o ServerAliveInterval=30 -o ServerAliveCountMax=3 -o StrictHostKeyChecking=yes -o UserKnownHostsFile=/home/ubuntu/.ssh/poolbot_snowy_known_hosts snowy@snowyserver-n100
+User=<local-user>
+Environment=HOME=/home/<local-user>
+ExecStart=/usr/bin/ssh -NT -D 127.0.0.1:18081 -o BatchMode=yes -o ExitOnForwardFailure=yes -o ServerAliveInterval=30 -o ServerAliveCountMax=3 -o StrictHostKeyChecking=yes -o UserKnownHostsFile=/home/<local-user>/.ssh/poolbot_tailscale_known_hosts <ssh-user>@<tailscale-host>
 Restart=always
 RestartSec=5
 
@@ -89,21 +90,21 @@ Use a PoolBot-specific host key file to avoid changing the user's default
 `known_hosts` behavior:
 
 ```text
-/home/ubuntu/.ssh/poolbot_snowy_known_hosts
+/home/<local-user>/.ssh/poolbot_tailscale_known_hosts
 ```
 
 Expected permission:
 
 ```text
--rw------- ubuntu ubuntu
+-rw------- <local-user> <local-user>
 ```
 
 The file should contain host keys for both:
 
 | Target | Purpose |
 | --- | --- |
-| `snowyserver-n100` | Tailscale MagicDNS name |
-| `100.98.240.72` | Tailscale IP fallback |
+| `<tailscale-host>` | Tailscale MagicDNS name |
+| `<tailscale-ip>` | Tailscale IP fallback |
 
 ## PoolBot Environment
 
@@ -135,18 +136,18 @@ Run this from the Oracle VM:
 ```bash
 ssh -o BatchMode=yes \
   -o StrictHostKeyChecking=yes \
-  -o UserKnownHostsFile=/home/ubuntu/.ssh/poolbot_snowy_known_hosts \
-  snowy@snowyserver-n100 \
+  -o UserKnownHostsFile=/home/<local-user>/.ssh/poolbot_tailscale_known_hosts \
+  <ssh-user>@<tailscale-host> \
   'hostname; whoami; tailscale ip -4; curl -4 -s --max-time 10 https://ifconfig.me'
 ```
 
 Expected core values:
 
 ```text
-snowyserver-n100
-snowy
-100.98.240.72
-210.249.50.118
+<tailscale-host>
+<ssh-user>
+<tailscale-ip>
+<proxy-egress-ip>
 ```
 
 ## Proxy IP Verification
@@ -164,8 +165,8 @@ printf '\n'
 Expected current values:
 
 ```text
-DIRECT_IP=132.145.127.182
-PROXY_IP=210.249.50.118
+DIRECT_IP=<oracle-direct-ip>
+PROXY_IP=<proxy-egress-ip>
 ```
 
 The two values must differ. If they are the same, YouTube bypass is not active.

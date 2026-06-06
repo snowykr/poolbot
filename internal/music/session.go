@@ -6,9 +6,11 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"time"
 )
 
 var ErrInvalidTrack = errors.New("music track is invalid")
+var ErrQueueFull = errors.New("music queue is full")
 
 type Track struct {
 	GuildID        string
@@ -32,9 +34,11 @@ type SessionSnapshot struct {
 }
 
 type SessionManager struct {
-	mu       sync.Mutex
-	sessions map[string]*guildSession
-	playback PlaybackFunc
+	mu              sync.Mutex
+	sessions        map[string]*guildSession
+	playback        PlaybackFunc
+	maxQueueSize    int
+	playbackTimeout time.Duration
 }
 
 type guildSession struct {
@@ -47,14 +51,22 @@ type guildSession struct {
 	stopRequested bool
 }
 
-func NewSessionManager(playback PlaybackFunc) *SessionManager {
+func NewSessionManager(playback PlaybackFunc, options ...SessionOption) *SessionManager {
 	if playback == nil {
 		playback = func(context.Context, Track) error { return nil }
 	}
-	return &SessionManager{
-		sessions: make(map[string]*guildSession),
-		playback: playback,
+	manager := &SessionManager{
+		sessions:        make(map[string]*guildSession),
+		playback:        playback,
+		maxQueueSize:    defaultMaxQueueSize,
+		playbackTimeout: defaultPlaybackTimeout,
 	}
+	for _, option := range options {
+		if option != nil {
+			option(manager)
+		}
+	}
+	return manager
 }
 
 func (m *SessionManager) Enqueue(ctx context.Context, guildID string, track Track) error {
@@ -72,7 +84,7 @@ func (m *SessionManager) Enqueue(ctx context.Context, guildID string, track Trac
 	m.mu.Lock()
 	session := m.sessions[normalizedGuildID]
 	if session == nil {
-		session = &guildSession{queue: NewQueue()}
+		session = &guildSession{queue: NewQueueWithCapacity(m.maxQueueSize)}
 		m.sessions[normalizedGuildID] = session
 	}
 	if err := session.queue.Enqueue(track); err != nil {
@@ -172,7 +184,7 @@ func (m *SessionManager) playLoop(ctx context.Context, guildID string, session *
 			m.mu.Unlock()
 			return
 		}
-		playCtx, cancel := context.WithCancel(ctx)
+		playCtx, cancel := m.playbackContext(ctx)
 		current := track
 		session.current = &current
 		session.currentCancel = cancel
@@ -205,6 +217,13 @@ func (m *SessionManager) playLoop(ctx context.Context, guildID string, session *
 		}
 		m.mu.Unlock()
 	}
+}
+
+func (m *SessionManager) playbackContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	if m.playbackTimeout == unlimitedPlaybackTime {
+		return context.WithCancel(ctx)
+	}
+	return context.WithTimeout(ctx, m.playbackTimeout)
 }
 
 func (m *SessionManager) markCurrentControl(guildID string, skip bool) context.CancelFunc {

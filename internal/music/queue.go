@@ -3,12 +3,17 @@ package music
 import "sync"
 
 type Queue struct {
-	mu     sync.RWMutex
-	tracks []Track
+	mu       sync.RWMutex
+	capacity int
+	tracks   []Track
 }
 
 func NewQueue() *Queue {
-	return &Queue{}
+	return NewQueueWithCapacity(defaultMaxQueueSize)
+}
+
+func NewQueueWithCapacity(capacity int) *Queue {
+	return &Queue{capacity: capacity}
 }
 
 func (q *Queue) Enqueue(track Track) error {
@@ -17,6 +22,9 @@ func (q *Queue) Enqueue(track Track) error {
 	}
 	q.mu.Lock()
 	defer q.mu.Unlock()
+	if q.capacity != unlimitedMusicQueueSize && len(q.tracks) >= q.capacity {
+		return ErrQueueFull
+	}
 	q.tracks = append(q.tracks, track)
 	return nil
 }

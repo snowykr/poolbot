@@ -57,17 +57,13 @@ func (b *Bot) runMusicPlayback(ctx context.Context, req musicPlaybackRequest) er
 	if err != nil {
 		return fmt.Errorf("music voice join: %w", err)
 	}
-	disconnectOnFailure := true
 	defer func() {
-		if disconnectOnFailure {
-			_ = conn.Disconnect()
-		}
+		_ = conn.Disconnect()
 	}()
 
 	if err := sendMusicOggOpus(ctx, conn, req.OggOpus); err != nil {
 		return err
 	}
-	disconnectOnFailure = false
 	return nil
 }
 

@@ -74,6 +74,7 @@ func TestProxyURLFromEnv_rejectsMalformedOrUnsupportedProxy(t *testing.T) {
 		"ftp://127.0.0.1:21",
 		"http://",
 		"socks5h://",
+		"socks5h://user:pass@127.0.0.1:18081",
 	}
 
 	for _, value := range tests {

@@ -15,8 +15,11 @@ func TestEnvExampleDocumentsYtDlpProxy(t *testing.T) {
 		t.Fatalf("failed to read .env.example: %v", err)
 	}
 	env := string(envBytes)
-	if !strings.Contains(env, "YTDLP_PROXY=socks5h://127.0.0.1:18081") {
-		t.Fatalf(".env.example does not document YTDLP_PROXY socks5h default")
+	if !strings.Contains(env, "YTDLP_PROXY=") {
+		t.Fatalf(".env.example does not include YTDLP_PROXY")
+	}
+	if !strings.Contains(env, "# YTDLP_PROXY=socks5h://127.0.0.1:18081") {
+		t.Fatalf(".env.example does not document the loopback SOCKS proxy example")
 	}
 
 	docBytes, err := os.ReadFile(filepath.Join(root, "docs", "youtube-ip-bypass-setup.md"))
@@ -29,7 +32,7 @@ func TestEnvExampleDocumentsYtDlpProxy(t *testing.T) {
 		"YTDLP_PROXY=socks5h://127.0.0.1:18081",
 		"docker run --rm --network host",
 		"--socks5-hostname 127.0.0.1:18081",
-		"snowyserver-n100",
+		"<tailscale-host>",
 	} {
 		if !strings.Contains(doc, want) {
 			t.Fatalf("docs/youtube-ip-bypass-setup.md missing %q", want)

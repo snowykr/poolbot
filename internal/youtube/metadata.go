@@ -4,11 +4,16 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"net"
+	"net/url"
 	"os/exec"
 	"strconv"
 	"strings"
 )
+
+var ErrUnsupportedURL = errors.New("unsupported youtube URL")
 
 type Metadata struct {
 	URL       string
@@ -40,7 +45,10 @@ func ResolveMetadata(ctx context.Context, query string, command MetadataCommand)
 	if ctx == nil {
 		return Metadata{}, fmt.Errorf("metadata context is nil")
 	}
-	target := metadataTarget(query)
+	target, err := metadataTarget(query)
+	if err != nil {
+		return Metadata{}, err
+	}
 	if target == "" {
 		return Metadata{}, fmt.Errorf("metadata query is empty")
 	}
@@ -84,21 +92,62 @@ func ResolveMetadata(ctx context.Context, query string, command MetadataCommand)
 	if metadata.URL == "" {
 		return Metadata{}, fmt.Errorf("yt-dlp metadata URL is empty")
 	}
+	if err := validateYouTubeURL(metadata.URL); err != nil {
+		return Metadata{}, err
+	}
 	if metadata.Title == "" {
 		metadata.Title = metadata.URL
 	}
 	return metadata, nil
 }
 
-func metadataTarget(query string) string {
+func metadataTarget(query string) (string, error) {
 	trimmed := strings.TrimSpace(query)
 	if trimmed == "" {
-		return ""
+		return "", nil
 	}
 	if strings.HasPrefix(trimmed, "http://") || strings.HasPrefix(trimmed, "https://") {
-		return trimmed
+		if err := validateYouTubeURL(trimmed); err != nil {
+			return "", err
+		}
+		return trimmed, nil
 	}
-	return "ytsearch1:" + trimmed
+	return "ytsearch1:" + trimmed, nil
+}
+
+func validateYouTubeURL(raw string) error {
+	parsed, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil {
+		return fmt.Errorf("%w: %v", ErrUnsupportedURL, err)
+	}
+	if parsed.Scheme != "http" && parsed.Scheme != "https" {
+		return fmt.Errorf("%w: unsupported scheme %q", ErrUnsupportedURL, parsed.Scheme)
+	}
+	host := strings.TrimSuffix(strings.ToLower(parsed.Hostname()), ".")
+	if host == "" || isPrivateOrLocalHost(host) || !isYouTubeHost(host) {
+		return fmt.Errorf("%w: host %q is not allowed", ErrUnsupportedURL, host)
+	}
+	return nil
+}
+
+func isYouTubeHost(host string) bool {
+	switch host {
+	case "youtube.com", "www.youtube.com", "m.youtube.com", "music.youtube.com", "youtu.be", "www.youtu.be", "youtube-nocookie.com", "www.youtube-nocookie.com":
+		return true
+	default:
+		return strings.HasSuffix(host, ".youtube.com") || strings.HasSuffix(host, ".youtube-nocookie.com")
+	}
+}
+
+func isPrivateOrLocalHost(host string) bool {
+	if host == "localhost" {
+		return true
+	}
+	ip := net.ParseIP(host)
+	if ip == nil {
+		return false
+	}
+	return ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsUnspecified()
 }
 
 func metadataDurationString(raw json.RawMessage) string {

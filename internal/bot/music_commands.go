@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"time"
 
 	"poolbot/internal/music"
 	"poolbot/internal/youtube"
@@ -14,6 +15,8 @@ const (
 	musicCommandErrorColor   = 0xED4245
 	musicCommandEmptyMessage = "검색어를 입력해 주세요."
 	musicCommandIdleMessage  = "현재 재생 중인 음악이 없습니다."
+	musicMetadataTimeout     = 15 * time.Second
+	musicMaxTrackDuration    = 2 * time.Hour
 )
 
 type musicResolveRequest struct {
@@ -57,10 +60,15 @@ func (b *Bot) handleMusicPlayCommandHandle(handle commandInteractionHandle, ctx 
 		return
 	}
 
-	commandCtx := b.musicCommandContext()
+	commandCtx, cancel := context.WithTimeout(b.musicCommandContext(), musicMetadataTimeout)
+	defer cancel()
 	track, err := b.resolveMusicTrack(commandCtx, musicResolveRequest{Query: req.Query, RequestedByID: ctx.MemberUserID})
 	if err != nil {
 		b.followUpWithEmbedHandle(handle, "❌ 오류", "노래 정보를 가져오지 못했습니다.", musicCommandErrorColor)
+		return
+	}
+	if err := validateMusicTrackPolicy(track); err != nil {
+		b.followUpWithEmbedHandle(handle, "❌ 오류", err.Error(), musicCommandErrorColor)
 		return
 	}
 	track.RequestedByID = strings.TrimSpace(ctx.MemberUserID)
@@ -101,6 +109,43 @@ func (b *Bot) resolveMusicTrack(ctx context.Context, req musicResolveRequest) (m
 		RequestedByID: strings.TrimSpace(req.RequestedByID),
 		IsLive:        metadata.IsLive,
 	}, nil
+}
+
+func validateMusicTrackPolicy(track music.Track) error {
+	if track.IsLive {
+		return fmt.Errorf("라이브 음악은 재생할 수 없습니다.")
+	}
+	duration, ok := parseMusicDuration(track.Duration)
+	if ok && duration > musicMaxTrackDuration {
+		return fmt.Errorf("2시간을 초과하는 음악은 재생할 수 없습니다.")
+	}
+	return nil
+}
+
+func parseMusicDuration(value string) (time.Duration, bool) {
+	trimmed := strings.TrimSpace(value)
+	if trimmed == "" {
+		return 0, false
+	}
+	if seconds, err := time.ParseDuration(trimmed + "s"); err == nil {
+		return seconds, true
+	}
+	parts := strings.Split(trimmed, ":")
+	if len(parts) < 2 || len(parts) > 3 {
+		return 0, false
+	}
+	total := 0
+	for _, part := range parts {
+		n := 0
+		for _, r := range part {
+			if r < '0' || r > '9' {
+				return 0, false
+			}
+			n = n*10 + int(r-'0')
+		}
+		total = total*60 + n
+	}
+	return time.Duration(total) * time.Second, true
 }
 
 func (b *Bot) currentMusicUserVoiceChannelID(guildID, userID string) string {

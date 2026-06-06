@@ -4,10 +4,89 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"sync"
 	"testing"
 	"time"
+
+	"poolbot/internal/music"
 )
+
+func TestPlayMusicTrackUsesYtDlpFfmpegAndVoicePath(t *testing.T) {
+	if _, err := exec.LookPath("ffmpeg"); err != nil {
+		t.Skip("ffmpeg is required for music integration canary")
+	}
+	tempDir := t.TempDir()
+	wavPath := filepath.Join(tempDir, "input.wav")
+	cmd := exec.Command("ffmpeg",
+		"-hide_banner",
+		"-loglevel", "error",
+		"-f", "lavfi",
+		"-i", "sine=frequency=440:duration=0.12",
+		"-ar", "48000",
+		"-ac", "2",
+		wavPath,
+	)
+	if output, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("generate wav: %v output=%s", err, output)
+	}
+	fakeYtDlp := filepath.Join(tempDir, "yt-dlp")
+	if err := os.WriteFile(fakeYtDlp, []byte("#!/bin/sh\ncat \"$POOLBOT_TEST_WAV\"\n"), 0o755); err != nil {
+		t.Fatalf("write fake yt-dlp: %v", err)
+	}
+	t.Setenv("PATH", tempDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("POOLBOT_TEST_WAV", wavPath)
+	t.Setenv("YTDLP_PROXY", "")
+
+	conn := &recordingMusicVoiceConnection{guildID: "guild-1", channelID: "voice-1"}
+	b := &Bot{newTTSVoiceAdapterFn: func() voiceAdapter {
+		return &recordingMusicVoiceAdapter{conn: conn}
+	}}
+	reset := setMusicPlaybackFrameWaitForTest(func(context.Context, time.Duration) error { return nil })
+	defer reset()
+
+	err := b.playMusicTrack(context.Background(), music.Track{
+		GuildID:        "guild-1",
+		VoiceChannelID: "voice-1",
+		URL:            "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+	})
+	if err != nil {
+		t.Fatalf("playMusicTrack returned error: %v", err)
+	}
+	if len(conn.frames) == 0 {
+		t.Fatal("expected non-header opus frames to be sent")
+	}
+	if conn.disconnectCalls != 1 {
+		t.Fatalf("expected successful playback to disconnect once, got %d", conn.disconnectCalls)
+	}
+}
+
+func TestMusicPlaybackDisconnectsAfterSuccess(t *testing.T) {
+	conn := &recordingMusicVoiceConnection{guildID: "guild-1", channelID: "voice-1"}
+	adapter := &recordingMusicVoiceAdapter{conn: conn}
+	b := &Bot{newTTSVoiceAdapterFn: func() voiceAdapter { return adapter }}
+
+	reset := setMusicPlaybackFrameWaitForTest(func(context.Context, time.Duration) error { return nil })
+	defer reset()
+
+	ogg := buildMusicTestOggStream([][]byte{
+		[]byte("OpusHead"),
+		[]byte("OpusTags"),
+		{0x11, 0x22, 0x33},
+	})
+	if err := b.runMusicPlayback(context.Background(), musicPlaybackRequest{
+		GuildID:        "guild-1",
+		VoiceChannelID: "voice-1",
+		OggOpus:        bytes.NewReader(ogg),
+	}); err != nil {
+		t.Fatalf("runMusicPlayback returned error: %v", err)
+	}
+	if conn.disconnectCalls != 1 {
+		t.Fatalf("expected disconnect after successful playback, got %d", conn.disconnectCalls)
+	}
+}
 
 func TestMusicPlaybackJoinsVoiceAndSendsFrames(t *testing.T) {
 	conn := &recordingMusicVoiceConnection{guildID: "guild-1", channelID: "voice-1"}
@@ -98,11 +177,12 @@ func (a *recordingMusicVoiceAdapter) Join(ctx context.Context, guildID, channelI
 }
 
 type recordingMusicVoiceConnection struct {
-	mu             sync.Mutex
-	guildID        string
-	channelID      string
-	speakingStates []bool
-	frames         [][]byte
+	mu              sync.Mutex
+	guildID         string
+	channelID       string
+	speakingStates  []bool
+	frames          [][]byte
+	disconnectCalls int
 }
 
 func (c *recordingMusicVoiceConnection) GuildID() string {
@@ -128,6 +208,9 @@ func (c *recordingMusicVoiceConnection) SendOpusFrame(_ context.Context, frame [
 }
 
 func (c *recordingMusicVoiceConnection) Disconnect() error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.disconnectCalls++
 	return nil
 }
 

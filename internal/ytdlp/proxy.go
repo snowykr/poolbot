@@ -27,6 +27,9 @@ func ProxyURLFromEnv() (string, error) {
 	if parsed.Scheme == "" || parsed.Host == "" {
 		return "", fmt.Errorf("%w: missing scheme or host", ErrInvalidProxyURL)
 	}
+	if parsed.User != nil {
+		return "", fmt.Errorf("%w: credentials are not allowed in proxy URL", ErrInvalidProxyURL)
+	}
 	if !isSupportedProxyScheme(parsed.Scheme) {
 		return "", fmt.Errorf("%w: unsupported scheme %q", ErrInvalidProxyURL, parsed.Scheme)
 	}
