@@ -63,6 +63,30 @@ func TestResolveMetadataAcceptsYouTubeHostsAndSearchTargets(t *testing.T) {
 	}
 }
 
+func TestResolveMetadataPassesProxyArgsToYtDlpCommand(t *testing.T) {
+	t.Setenv("YTDLP_PROXY", "socks5h://127.0.0.1:18081")
+
+	var gotArgs []string
+	_, err := ResolveMetadata(context.Background(), "https://www.youtube.com/watch?v=dQw4w9WgXcQ", MetadataCommand{
+		CommandContext: func(_ context.Context, name string, args ...string) *exec.Cmd {
+			gotArgs = append([]string{name}, args...)
+			return metadataCommandOutput(`{"webpage_url":"https://www.youtube.com/watch?v=dQw4w9WgXcQ","title":"ok"}`)(context.Background(), name, args...)
+		},
+	})
+	if err != nil {
+		t.Fatalf("ResolveMetadata returned error: %v", err)
+	}
+	wantPrefix := []string{"yt-dlp", "--proxy", "socks5h://127.0.0.1:18081"}
+	if len(gotArgs) < len(wantPrefix) {
+		t.Fatalf("metadata command args = %v, want proxy prefix", gotArgs)
+	}
+	for i, want := range wantPrefix {
+		if gotArgs[i] != want {
+			t.Fatalf("metadata command args[%d] = %q, want %q; all args=%v", i, gotArgs[i], want, gotArgs)
+		}
+	}
+}
+
 func metadataCommandOutput(stdout string) func(context.Context, string, ...string) *exec.Cmd {
 	return func(ctx context.Context, _ string, _ ...string) *exec.Cmd {
 		return exec.CommandContext(ctx, "/bin/sh", "-c", "cat <<'JSON'\n"+stdout+"\nJSON")

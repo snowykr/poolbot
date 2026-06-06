@@ -7,7 +7,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"sync"
 	"testing"
 	"time"
 
@@ -153,75 +152,4 @@ func buildMusicTestOggStream(packets [][]byte) []byte {
 		stream = append(stream, buildTestOggPage(71, uint32(index), 0, []byte{byte(len(packet))}, packet)...)
 	}
 	return stream
-}
-
-type recordingMusicVoiceAdapter struct {
-	conn      voiceConnection
-	joinErr   error
-	joinCalls int
-	guildID   string
-	channelID string
-}
-
-func (a *recordingMusicVoiceAdapter) Join(ctx context.Context, guildID, channelID string, mute, deaf bool) (voiceConnection, error) {
-	if ctx == nil {
-		return nil, errors.New("join context is nil")
-	}
-	a.joinCalls++
-	a.guildID = guildID
-	a.channelID = channelID
-	if a.joinErr != nil {
-		return nil, a.joinErr
-	}
-	return a.conn, nil
-}
-
-type recordingMusicVoiceConnection struct {
-	mu              sync.Mutex
-	guildID         string
-	channelID       string
-	speakingStates  []bool
-	frames          [][]byte
-	disconnectCalls int
-}
-
-func (c *recordingMusicVoiceConnection) GuildID() string {
-	return c.guildID
-}
-
-func (c *recordingMusicVoiceConnection) ChannelID() string {
-	return c.channelID
-}
-
-func (c *recordingMusicVoiceConnection) Speaking(state bool) error {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.speakingStates = append(c.speakingStates, state)
-	return nil
-}
-
-func (c *recordingMusicVoiceConnection) SendOpusFrame(_ context.Context, frame []byte) error {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.frames = append(c.frames, append([]byte(nil), frame...))
-	return nil
-}
-
-func (c *recordingMusicVoiceConnection) Disconnect() error {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.disconnectCalls++
-	return nil
-}
-
-func setMusicPlaybackFrameWaitForTest(wait func(context.Context, time.Duration) error) func() {
-	musicPlaybackFrameWaitMu.Lock()
-	previous := musicPlaybackFrameWait
-	musicPlaybackFrameWait = wait
-	musicPlaybackFrameWaitMu.Unlock()
-	return func() {
-		musicPlaybackFrameWaitMu.Lock()
-		musicPlaybackFrameWait = previous
-		musicPlaybackFrameWaitMu.Unlock()
-	}
 }

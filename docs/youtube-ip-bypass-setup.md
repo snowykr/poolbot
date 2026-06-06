@@ -1,12 +1,13 @@
 # YouTube IP Bypass Setup
 
-This document records the PoolBot setup for routing only YouTube-related HTTP
-and `yt-dlp` traffic through a trusted Tailscale-reachable server while PoolBot
+This document records the PoolBot setup for routing only YouTube-related
+`yt-dlp` traffic through a trusted Tailscale-reachable server while PoolBot
 itself keeps the Oracle VM default route.
 
 This is not a Tailscale exit-node setup. PoolBot uses `YTDLP_PROXY` for the
-YouTube client and `yt-dlp` process boundaries only. Discord, PostgreSQL, TTS,
-and other PoolBot traffic remain on the host's normal network path.
+YouTube metadata and stream `yt-dlp` process boundaries only. Discord,
+PostgreSQL, TTS, and other PoolBot traffic remain on the host's normal network
+path.
 
 ## Topology
 
@@ -188,7 +189,7 @@ PASS condition:
 - command exits 0
 - `/tmp/poolbot-ytdlp-canary.json` is non-empty JSON
 - no direct YouTube request path is used by PoolBot code for metadata, search,
-  Innertube, or raw stream execution
+  or raw stream execution
 
 Docker runtime canary:
 
