@@ -1,0 +1,105 @@
+package music
+
+import (
+	"context"
+	"strings"
+)
+
+func (m *SessionManager) CurrentTargetVoiceChannelID(guildID string) string {
+	if m == nil {
+		return ""
+	}
+	normalizedGuildID := strings.TrimSpace(guildID)
+	if normalizedGuildID == "" {
+		return ""
+	}
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	session := m.sessions[normalizedGuildID]
+	if session == nil {
+		return ""
+	}
+	return strings.TrimSpace(session.targetVoiceChannelID)
+}
+
+func (m *SessionManager) Skip(guildID string) bool {
+	if m == nil {
+		return false
+	}
+	cancel := m.markCurrentControl(guildID, true)
+	if cancel == nil {
+		return false
+	}
+	cancel()
+	return true
+}
+
+func (m *SessionManager) Stop(guildID string) bool {
+	if m == nil {
+		return false
+	}
+	normalizedGuildID := strings.TrimSpace(guildID)
+	if normalizedGuildID == "" {
+		return false
+	}
+
+	m.mu.Lock()
+	session := m.sessions[normalizedGuildID]
+	if session == nil || (!session.playing && session.current == nil && len(session.queue.Snapshot()) == 0) {
+		m.mu.Unlock()
+		return false
+	}
+	session.stopRequested = true
+	session.skipRequested = false
+	session.generation++
+	session.queue.Clear()
+	cancel := session.currentCancel
+	session.playing = false
+	session.current = nil
+	session.currentCancel = nil
+	session.targetVoiceChannelID = ""
+	m.mu.Unlock()
+
+	if cancel != nil {
+		cancel()
+	}
+	return true
+}
+
+func (m *SessionManager) Shutdown() {
+	if m == nil {
+		return
+	}
+
+	m.mu.Lock()
+	cancels := make([]context.CancelFunc, 0, len(m.sessions))
+	for _, session := range m.sessions {
+		if session.currentCancel != nil {
+			cancels = append(cancels, session.currentCancel)
+		}
+	}
+	m.sessions = make(map[string]*guildSession)
+	m.mu.Unlock()
+
+	for _, cancel := range cancels {
+		cancel()
+	}
+}
+
+func (m *SessionManager) markCurrentControl(guildID string, skip bool) context.CancelFunc {
+	normalizedGuildID := strings.TrimSpace(guildID)
+	if normalizedGuildID == "" {
+		return nil
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	session := m.sessions[normalizedGuildID]
+	if session == nil || session.currentCancel == nil {
+		return nil
+	}
+	if skip {
+		session.skipRequested = true
+	}
+	return session.currentCancel
+}

@@ -52,3 +52,79 @@ func TestSessionPlaybackTimeoutCancelsHungTrack(t *testing.T) {
 		t.Fatal("playback was not cancelled by timeout")
 	}
 }
+
+func TestSessionRejectsDifferentVoiceChannelWhileGuildLocked(t *testing.T) {
+	started := make(chan struct{}, 1)
+	release := make(chan struct{})
+	manager := NewSessionManager(func(_ context.Context, _ Track) error {
+		started <- struct{}{}
+		<-release
+		return nil
+	})
+	defer manager.Shutdown()
+
+	if err := manager.Enqueue(context.Background(), "guild-1", Track{
+		URL:            "https://www.youtube.com/watch?v=1",
+		VoiceChannelID: "voice-1",
+	}); err != nil {
+		t.Fatalf("first enqueue returned error: %v", err)
+	}
+	select {
+	case <-started:
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for first playback")
+	}
+
+	err := manager.Enqueue(context.Background(), "guild-1", Track{
+		URL:            "https://www.youtube.com/watch?v=2",
+		VoiceChannelID: "voice-2",
+	})
+	if !errors.Is(err, ErrVoiceChannelConflict) {
+		t.Fatalf("second enqueue error = %v, want ErrVoiceChannelConflict", err)
+	}
+}
+
+func TestSessionReleasesVoiceChannelAfterQueueDrains(t *testing.T) {
+	release := make(chan struct{})
+	manager := NewSessionManager(func(_ context.Context, _ Track) error {
+		<-release
+		return nil
+	})
+	defer manager.Shutdown()
+
+	if err := manager.Enqueue(context.Background(), "guild-1", Track{
+		URL:            "https://www.youtube.com/watch?v=1",
+		VoiceChannelID: "voice-1",
+	}); err != nil {
+		t.Fatalf("first enqueue returned error: %v", err)
+	}
+	if got := manager.CurrentTargetVoiceChannelID("guild-1"); got != "voice-1" {
+		t.Fatalf("target voice channel = %q, want voice-1", got)
+	}
+	close(release)
+	awaitMusicTargetVoiceChannel(t, manager, "guild-1", "")
+
+	if err := manager.Enqueue(context.Background(), "guild-1", Track{
+		URL:            "https://www.youtube.com/watch?v=2",
+		VoiceChannelID: "voice-2",
+	}); err != nil {
+		t.Fatalf("enqueue after drain returned error: %v", err)
+	}
+}
+
+func awaitMusicTargetVoiceChannel(t *testing.T, manager *SessionManager, guildID, expected string) {
+	t.Helper()
+	deadline := time.After(time.Second)
+	tick := time.NewTicker(time.Millisecond)
+	defer tick.Stop()
+	for {
+		if got := manager.CurrentTargetVoiceChannelID(guildID); got == expected {
+			return
+		}
+		select {
+		case <-deadline:
+			t.Fatalf("timed out waiting for target voice channel %q", expected)
+		case <-tick.C:
+		}
+	}
+}

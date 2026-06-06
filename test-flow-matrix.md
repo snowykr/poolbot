@@ -57,6 +57,12 @@
 | 4B | TTS playback runtime | transport drain timeout recovery | if pending Opus frames do not drain within the bounded timeout, the guild playback session clears and disconnects instead of wedging indefinitely |
 | 4B | TTS playback runtime | idle disconnect after last playback | an otherwise idle guild playback session disconnects and clears its lock with the structured `idle_disconnect` reason after `TTS_PLAYBACK_IDLE_TIMEOUT` has elapsed since the last successful TTS playback |
 | 4B | TTS playback runtime | bot alone immediate disconnect | when all human users leave the connected target voice channel and only PoolBot remains, the guild playback session disconnects immediately and clears its lock without waiting for the idle timeout |
+| 5A | Music command routing | `/풀봇 음악 재생` | command defers before YouTube metadata lookup, rejects empty queries, resolves metadata, enqueues with the bot lifecycle playback context, and sends the result via follow-up |
+| 5A | Music command policy | live, overlong, and unsafe URL rejection | music playback rejects live tracks, tracks over 2 hours, non-YouTube URLs, local/private URL hosts, and resolved non-YouTube metadata before enqueue |
+| 5A | Music queue/session | queue capacity, timeout, stop, skip, and voice lock | guild music sessions enforce bounded queues, playback timeout, stop/skip controls, same-guild voice-channel conflict rejection, and voice lock release after queue drain |
+| 5B | Music runtime | yt-dlp, YTDLP_PROXY, ffmpeg, and voice adapter path | `yt-dlp` is installed in the runtime image, proxy args come from credential-free `YTDLP_PROXY`, and the bot-path canary drives `yt-dlp -> ffmpeg -> voice` with non-header Opus frames |
+| 5B | Music/TTS interaction | cross-feature voice-channel conflict | music enqueue rejects an active TTS lock in another voice channel, and TTS ingress drops with `voice_channel_conflict` when active music is locked elsewhere |
+| 5B | Music shutdown | bot stop cancels active music playback | `Bot.Stop` shuts down the music session manager, cancels active playback contexts, clears queued tracks, and releases music voice ownership |
 | 3 | Logger lifecycle | invalid level | `Init` falls back to info level |
 | 3 | Logger lifecycle | log directory failure | `Init` falls back to stdout when log dir creation fails |
 | 3 | Logger lifecycle | nil close | `Close` succeeds with nil rotator |

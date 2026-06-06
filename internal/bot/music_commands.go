@@ -2,6 +2,7 @@ package bot
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -74,7 +75,11 @@ func (b *Bot) handleMusicPlayCommandHandle(handle commandInteractionHandle, ctx 
 	track.RequestedByID = strings.TrimSpace(ctx.MemberUserID)
 	track.GuildID = strings.TrimSpace(ctx.GuildID)
 	track.VoiceChannelID = voiceChannelID
-	if err := b.enqueueMusicTrack(commandCtx, ctx.GuildID, track); err != nil {
+	if err := b.enqueueMusicTrack(b.musicPlaybackContext(), ctx.GuildID, track); err != nil {
+		if errors.Is(err, music.ErrVoiceChannelConflict) {
+			b.followUpWithEmbedHandle(handle, "❌ 오류", "이미 다른 음성 채널에서 재생 중입니다.", musicCommandErrorColor)
+			return
+		}
 		b.followUpWithEmbedHandle(handle, "❌ 오류", "대기열에 추가하지 못했습니다.", musicCommandErrorColor)
 		return
 	}
@@ -164,31 +169,6 @@ func (b *Bot) currentMusicUserVoiceChannelID(guildID, userID string) string {
 		}
 	}
 	return ""
-}
-
-func (b *Bot) enqueueMusicTrack(ctx context.Context, guildID string, track music.Track) error {
-	if b != nil && b.enqueueMusicTrackFn != nil {
-		return b.enqueueMusicTrackFn(ctx, guildID, track)
-	}
-	manager := b.getMusicSessionManager()
-	if manager == nil {
-		return fmt.Errorf("music session manager is unavailable")
-	}
-	return manager.Enqueue(ctx, guildID, track)
-}
-
-func (b *Bot) getMusicSessionManager() *music.SessionManager {
-	if b == nil {
-		return nil
-	}
-	b.musicSessionManagerMux.Lock()
-	defer b.musicSessionManagerMux.Unlock()
-	if b.musicSessionManager == nil {
-		b.musicSessionManager = music.NewSessionManager(func(ctx context.Context, track music.Track) error {
-			return b.playMusicTrack(ctx, track)
-		})
-	}
-	return b.musicSessionManager
 }
 
 func (b *Bot) playMusicTrack(ctx context.Context, track music.Track) error {

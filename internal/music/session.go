@@ -11,6 +11,7 @@ import (
 
 var ErrInvalidTrack = errors.New("music track is invalid")
 var ErrQueueFull = errors.New("music queue is full")
+var ErrVoiceChannelConflict = errors.New("music session is locked to another voice channel")
 
 type Track struct {
 	GuildID        string
@@ -42,13 +43,14 @@ type SessionManager struct {
 }
 
 type guildSession struct {
-	queue         *Queue
-	playing       bool
-	current       *Track
-	currentCancel context.CancelFunc
-	generation    uint64
-	skipRequested bool
-	stopRequested bool
+	queue                *Queue
+	playing              bool
+	current              *Track
+	currentCancel        context.CancelFunc
+	targetVoiceChannelID string
+	generation           uint64
+	skipRequested        bool
+	stopRequested        bool
 }
 
 func NewSessionManager(playback PlaybackFunc, options ...SessionOption) *SessionManager {
@@ -87,7 +89,16 @@ func (m *SessionManager) Enqueue(ctx context.Context, guildID string, track Trac
 		session = &guildSession{queue: NewQueueWithCapacity(m.maxQueueSize)}
 		m.sessions[normalizedGuildID] = session
 	}
+	previousTargetVoiceChannelID := session.targetVoiceChannelID
+	trackVoiceChannelID := strings.TrimSpace(track.VoiceChannelID)
+	if session.targetVoiceChannelID == "" {
+		session.targetVoiceChannelID = trackVoiceChannelID
+	} else if trackVoiceChannelID != "" && session.targetVoiceChannelID != trackVoiceChannelID {
+		m.mu.Unlock()
+		return ErrVoiceChannelConflict
+	}
 	if err := session.queue.Enqueue(track); err != nil {
+		session.targetVoiceChannelID = previousTargetVoiceChannelID
 		m.mu.Unlock()
 		return err
 	}
@@ -128,49 +139,6 @@ func (m *SessionManager) Snapshot(guildID string) SessionSnapshot {
 	}
 }
 
-func (m *SessionManager) Skip(guildID string) bool {
-	if m == nil {
-		return false
-	}
-	cancel := m.markCurrentControl(guildID, true)
-	if cancel == nil {
-		return false
-	}
-	cancel()
-	return true
-}
-
-func (m *SessionManager) Stop(guildID string) bool {
-	if m == nil {
-		return false
-	}
-	normalizedGuildID := strings.TrimSpace(guildID)
-	if normalizedGuildID == "" {
-		return false
-	}
-
-	m.mu.Lock()
-	session := m.sessions[normalizedGuildID]
-	if session == nil || (!session.playing && session.current == nil && len(session.queue.Snapshot()) == 0) {
-		m.mu.Unlock()
-		return false
-	}
-	session.stopRequested = true
-	session.skipRequested = false
-	session.generation++
-	session.queue.Clear()
-	cancel := session.currentCancel
-	session.playing = false
-	session.current = nil
-	session.currentCancel = nil
-	m.mu.Unlock()
-
-	if cancel != nil {
-		cancel()
-	}
-	return true
-}
-
 func (m *SessionManager) playLoop(ctx context.Context, guildID string, session *guildSession, generation uint64) {
 	for {
 		m.mu.Lock()
@@ -181,6 +149,7 @@ func (m *SessionManager) playLoop(ctx context.Context, guildID string, session *
 		track, ok := session.queue.popFront()
 		if !ok {
 			session.playing = false
+			session.targetVoiceChannelID = ""
 			m.mu.Unlock()
 			return
 		}
@@ -207,11 +176,13 @@ func (m *SessionManager) playLoop(ctx context.Context, guildID string, session *
 		if stopped {
 			session.stopRequested = false
 			session.playing = false
+			session.targetVoiceChannelID = ""
 			m.mu.Unlock()
 			return
 		}
 		if err != nil && !skipped {
 			session.playing = false
+			session.targetVoiceChannelID = ""
 			m.mu.Unlock()
 			return
 		}
@@ -224,23 +195,6 @@ func (m *SessionManager) playbackContext(ctx context.Context) (context.Context, 
 		return context.WithCancel(ctx)
 	}
 	return context.WithTimeout(ctx, m.playbackTimeout)
-}
-
-func (m *SessionManager) markCurrentControl(guildID string, skip bool) context.CancelFunc {
-	normalizedGuildID := strings.TrimSpace(guildID)
-	if normalizedGuildID == "" {
-		return nil
-	}
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	session := m.sessions[normalizedGuildID]
-	if session == nil || session.currentCancel == nil {
-		return nil
-	}
-	if skip {
-		session.skipRequested = true
-	}
-	return session.currentCancel
 }
 
 func copyTrackPtr(track *Track) *Track {

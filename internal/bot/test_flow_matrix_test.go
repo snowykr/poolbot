@@ -57,6 +57,11 @@ func TestFlowMatrixMarkdownTableStructure(t *testing.T) {
 			"sidecar_not_ready",
 			"ffmpeg_failure",
 			"idle_disconnect",
+			"/풀봇 음악 재생",
+			"YTDLP_PROXY",
+			"yt-dlp -> ffmpeg -> voice",
+			"voice_channel_conflict",
+			"Bot.Stop",
 		} {
 			if !strings.Contains(matrix, expected) {
 				t.Fatalf("expected flow matrix to include %q", expected)

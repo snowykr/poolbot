@@ -601,6 +601,7 @@ func (b *Bot) Stop() {
 	b.ttsAccessInterestedGuildsReady = false
 	b.ttsAccessInterestedGuildsMux.Unlock()
 
+	b.shutdownMusicSessionManager()
 	b.shutdownTTSSessionManager()
 	b.shutdownTTSDisgoVoiceManager()
 
@@ -2062,6 +2063,21 @@ func (b *Bot) shutdownTTSSessionManager() {
 	manager := b.ttsSessionManager
 	b.ttsSessionManager = nil
 	b.ttsSessionManagerMux.Unlock()
+
+	if manager != nil {
+		manager.Shutdown()
+	}
+}
+
+func (b *Bot) shutdownMusicSessionManager() {
+	if b == nil {
+		return
+	}
+
+	b.musicSessionManagerMux.Lock()
+	manager := b.musicSessionManager
+	b.musicSessionManager = nil
+	b.musicSessionManagerMux.Unlock()
 
 	if manager != nil {
 		manager.Shutdown()
