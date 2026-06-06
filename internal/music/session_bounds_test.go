@@ -82,6 +82,7 @@ func TestSessionRejectsDifferentVoiceChannelWhileGuildLocked(t *testing.T) {
 	if !errors.Is(err, ErrVoiceChannelConflict) {
 		t.Fatalf("second enqueue error = %v, want ErrVoiceChannelConflict", err)
 	}
+	close(release)
 }
 
 func TestSessionReleasesVoiceChannelAfterQueueDrains(t *testing.T) {
@@ -109,6 +110,56 @@ func TestSessionReleasesVoiceChannelAfterQueueDrains(t *testing.T) {
 		VoiceChannelID: "voice-2",
 	}); err != nil {
 		t.Fatalf("enqueue after drain returned error: %v", err)
+	}
+}
+
+func TestSessionStopKeepsVoiceLockUntilPlaybackCleanup(t *testing.T) {
+	started := make(chan struct{}, 1)
+	observedTarget := make(chan string, 1)
+	var manager *SessionManager
+	manager = NewSessionManager(func(ctx context.Context, _ Track) error {
+		started <- struct{}{}
+		<-ctx.Done()
+		observedTarget <- manager.CurrentTargetVoiceChannelID("guild-1")
+		return ctx.Err()
+	})
+	defer manager.Shutdown()
+
+	if err := manager.Enqueue(context.Background(), "guild-1", Track{
+		URL:            "https://www.youtube.com/watch?v=1",
+		VoiceChannelID: "voice-1",
+	}); err != nil {
+		t.Fatalf("enqueue returned error: %v", err)
+	}
+	select {
+	case <-started:
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for playback")
+	}
+
+	stopped := make(chan bool, 1)
+	go func() {
+		stopped <- manager.Stop("guild-1")
+	}()
+
+	select {
+	case got := <-observedTarget:
+		if got != "voice-1" {
+			t.Fatalf("target voice channel during cleanup = %q, want voice-1", got)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for playback cleanup")
+	}
+	select {
+	case ok := <-stopped:
+		if !ok {
+			t.Fatal("Stop returned false")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("Stop did not wait for playback cleanup")
+	}
+	if got := manager.CurrentTargetVoiceChannelID("guild-1"); got != "" {
+		t.Fatalf("target voice channel after stop = %q, want empty", got)
 	}
 }
 

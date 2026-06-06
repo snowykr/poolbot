@@ -47,6 +47,8 @@ type guildSession struct {
 	playing              bool
 	current              *Track
 	currentCancel        context.CancelFunc
+	loopCancel           context.CancelFunc
+	done                 chan struct{}
 	targetVoiceChannelID string
 	generation           uint64
 	skipRequested        bool
@@ -111,9 +113,13 @@ func (m *SessionManager) Enqueue(ctx context.Context, guildID string, track Trac
 	session.stopRequested = false
 	generation := session.generation
 	session.playing = true
+	loopCtx, loopCancel := context.WithCancel(ctx)
+	session.loopCancel = loopCancel
+	done := make(chan struct{})
+	session.done = done
 	m.mu.Unlock()
 
-	go m.playLoop(ctx, normalizedGuildID, session, generation)
+	go m.playLoop(loopCtx, normalizedGuildID, session, generation, done)
 	return nil
 }
 
@@ -139,7 +145,8 @@ func (m *SessionManager) Snapshot(guildID string) SessionSnapshot {
 	}
 }
 
-func (m *SessionManager) playLoop(ctx context.Context, guildID string, session *guildSession, generation uint64) {
+func (m *SessionManager) playLoop(ctx context.Context, guildID string, session *guildSession, generation uint64, done chan struct{}) {
+	defer close(done)
 	for {
 		m.mu.Lock()
 		if m.sessions[guildID] != session || session.generation != generation {

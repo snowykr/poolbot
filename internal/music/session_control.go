@@ -3,6 +3,7 @@ package music
 import (
 	"context"
 	"strings"
+	"time"
 )
 
 func (m *SessionManager) CurrentTargetVoiceChannelID(guildID string) string {
@@ -46,24 +47,42 @@ func (m *SessionManager) Stop(guildID string) bool {
 
 	m.mu.Lock()
 	session := m.sessions[normalizedGuildID]
+	for session != nil && session.playing && session.currentCancel == nil && session.done != nil {
+		done := session.done
+		m.mu.Unlock()
+		select {
+		case <-done:
+			return true
+		case <-time.After(time.Millisecond):
+		}
+		m.mu.Lock()
+		session = m.sessions[normalizedGuildID]
+	}
 	if session == nil || (!session.playing && session.current == nil && len(session.queue.Snapshot()) == 0) {
 		m.mu.Unlock()
 		return false
 	}
 	session.stopRequested = true
 	session.skipRequested = false
-	session.generation++
 	session.queue.Clear()
 	cancel := session.currentCancel
-	session.playing = false
-	session.current = nil
-	session.currentCancel = nil
-	session.targetVoiceChannelID = ""
+	if cancel == nil {
+		cancel = session.loopCancel
+	}
+	done := session.done
+	if cancel == nil && done == nil {
+		session.playing = false
+		session.current = nil
+		session.currentCancel = nil
+		session.loopCancel = nil
+		session.targetVoiceChannelID = ""
+	}
 	m.mu.Unlock()
 
 	if cancel != nil {
 		cancel()
 	}
+	waitSessionDone(done)
 	return true
 }
 
@@ -74,17 +93,29 @@ func (m *SessionManager) Shutdown() {
 
 	m.mu.Lock()
 	cancels := make([]context.CancelFunc, 0, len(m.sessions))
+	doneChannels := make([]chan struct{}, 0, len(m.sessions))
 	for _, session := range m.sessions {
 		if session.currentCancel != nil {
 			cancels = append(cancels, session.currentCancel)
+		} else if session.loopCancel != nil {
+			cancels = append(cancels, session.loopCancel)
+		}
+		if session.done != nil {
+			doneChannels = append(doneChannels, session.done)
 		}
 	}
-	m.sessions = make(map[string]*guildSession)
 	m.mu.Unlock()
 
 	for _, cancel := range cancels {
 		cancel()
 	}
+	for _, done := range doneChannels {
+		waitSessionDone(done)
+	}
+
+	m.mu.Lock()
+	m.sessions = make(map[string]*guildSession)
+	m.mu.Unlock()
 }
 
 func (m *SessionManager) markCurrentControl(guildID string, skip bool) context.CancelFunc {
@@ -102,4 +133,11 @@ func (m *SessionManager) markCurrentControl(guildID string, skip bool) context.C
 		session.skipRequested = true
 	}
 	return session.currentCancel
+}
+
+func waitSessionDone(done <-chan struct{}) {
+	if done == nil {
+		return
+	}
+	<-done
 }

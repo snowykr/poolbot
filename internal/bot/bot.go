@@ -94,6 +94,7 @@ type Bot struct {
 	ttsDisgoVoiceManagerMux        sync.Mutex
 	ttsSessionManagerMux           sync.Mutex
 	musicSessionManagerMux         sync.Mutex
+	voiceFeatureMux                sync.Mutex
 	ttsChannelConfigCache          *ttsChannelConfigCache
 	ttsReadinessCache              *ttsReadinessCache
 	ttsUserVoiceCache              *ttsUserVoiceCache

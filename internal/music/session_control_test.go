@@ -186,8 +186,18 @@ func TestSessionStopThenImmediateEnqueueKeepsNewPlaybackControllable(t *testing.
 	if got := waitTrackTitle(t, ctx, started); got != "first" {
 		t.Fatalf("started track = %q, want first", got)
 	}
-	if !manager.Stop("guild-1") {
-		t.Fatal("Stop returned false, want true")
+	stopResult := make(chan bool, 1)
+	go func() {
+		stopResult <- manager.Stop("guild-1")
+	}()
+	close(firstCanReturn)
+	select {
+	case ok := <-stopResult:
+		if !ok {
+			t.Fatal("Stop returned false, want true")
+		}
+	case <-ctx.Done():
+		t.Fatal("timed out waiting for Stop")
 	}
 	if err := manager.Enqueue(ctx, "guild-1", second); err != nil {
 		t.Fatalf("Enqueue second returned error: %v", err)
@@ -196,7 +206,6 @@ func TestSessionStopThenImmediateEnqueueKeepsNewPlaybackControllable(t *testing.
 		t.Fatalf("started track = %q, want second", got)
 	}
 
-	close(firstCanReturn)
 	if got := waitString(t, ctx, finished); got != "first" {
 		t.Fatalf("finished track = %q, want first", got)
 	}
@@ -229,7 +238,8 @@ func TestSessionStalePlayLoopDoesNotStartDequeuedTrack(t *testing.T) {
 	}
 	manager.sessions["guild-1"] = session
 
-	manager.playLoop(ctx, "guild-1", session, 1)
+	done := make(chan struct{})
+	manager.playLoop(ctx, "guild-1", session, 1, done)
 
 	select {
 	case track := <-started:

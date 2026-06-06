@@ -120,13 +120,22 @@ func (m *ttsSessionManager) Enqueue(job *ttsIngressJob) error {
 		return errTTSJobStale
 	}
 
+	jobVoiceChannelID := strings.TrimSpace(job.TargetVoiceChannelID)
+	if m.bot != nil {
+		unlock := m.bot.lockVoiceFeatureAdmission()
+		defer unlock()
+		lockedMusicVoiceChannelID := m.bot.currentMusicTargetVoiceChannelID(job.GuildID)
+		if lockedMusicVoiceChannelID != "" && lockedMusicVoiceChannelID != jobVoiceChannelID {
+			return errTTSVoiceChannelConflict
+		}
+	}
+
 	m.mux.Lock()
 	session := m.ensureSessionLocked(job.GuildID)
 	if session.clearing {
 		m.mux.Unlock()
 		return errTTSJobStale
 	}
-	jobVoiceChannelID := strings.TrimSpace(job.TargetVoiceChannelID)
 	if session.targetVoiceChannelID == "" {
 		session.targetVoiceChannelID = jobVoiceChannelID
 	} else if session.targetVoiceChannelID != jobVoiceChannelID {

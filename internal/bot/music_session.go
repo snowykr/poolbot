@@ -22,6 +22,9 @@ func (b *Bot) enqueueMusicTrack(ctx context.Context, guildID string, track music
 	if b.enqueueMusicTrackFn != nil {
 		return b.enqueueMusicTrackFn(ctx, guildID, track)
 	}
+	unlock := b.lockVoiceFeatureAdmission()
+	defer unlock()
+
 	lockedTTSVoiceChannelID := b.currentTTSTargetVoiceChannelID(guildID)
 	trackVoiceChannelID := strings.TrimSpace(track.VoiceChannelID)
 	if lockedTTSVoiceChannelID != "" && trackVoiceChannelID != "" && lockedTTSVoiceChannelID != trackVoiceChannelID {
@@ -45,6 +48,14 @@ func (b *Bot) currentMusicTargetVoiceChannelID(guildID string) string {
 		return ""
 	}
 	return manager.CurrentTargetVoiceChannelID(guildID)
+}
+
+func (b *Bot) lockVoiceFeatureAdmission() func() {
+	if b == nil {
+		return func() {}
+	}
+	b.voiceFeatureMux.Lock()
+	return b.voiceFeatureMux.Unlock
 }
 
 func (b *Bot) getMusicSessionManager() *music.SessionManager {
