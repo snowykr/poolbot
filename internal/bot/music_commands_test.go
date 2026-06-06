@@ -1,8 +1,11 @@
 package bot
 
 import (
+	"context"
 	"strings"
 	"testing"
+
+	"poolbot/internal/music"
 )
 
 func TestCommandSchemaIncludesMusicCommands(t *testing.T) {
@@ -66,5 +69,64 @@ func TestMusicCommandRejectsEmptyQuery(t *testing.T) {
 	}
 	if !strings.Contains(description, "검색어") {
 		t.Fatalf("expected query validation message, got %q", description)
+	}
+}
+
+func TestMusicCommandPlayQueuesAndStartsPlayback(t *testing.T) {
+	b := &Bot{}
+	var resolvedQuery string
+	b.resolveMusicTrackFn = func(_ context.Context, req musicResolveRequest) (music.Track, error) {
+		resolvedQuery = req.Query
+		return music.Track{
+			URL:         "https://www.youtube.com/watch?v=track",
+			Title:       "resolved track",
+			RequestedBy: req.RequestedByID,
+		}, nil
+	}
+	b.currentMusicUserVoiceChannelIDFn = func(guildID, userID string) string {
+		if guildID != "guild-1" || userID != "user-1" {
+			t.Fatalf("unexpected voice lookup args: %s/%s", guildID, userID)
+		}
+		return "voice-1"
+	}
+
+	var enqueuedGuildID string
+	var enqueuedTrack music.Track
+	b.enqueueMusicTrackFn = func(_ context.Context, guildID string, track music.Track) error {
+		enqueuedGuildID = guildID
+		enqueuedTrack = track
+		return nil
+	}
+
+	var title string
+	b.interactionRespondHandleFn = func(_ commandInteractionHandle, spec commandMessageSpec, _ commandInteractionResponseType) error {
+		if len(spec.Embeds) == 1 {
+			title = spec.Embeds[0].Title
+		}
+		return nil
+	}
+
+	b.handlePoolBotCommandInvocationHandle(commandInteractionHandle{}, poolBotInteractionContext{
+		GuildID:      "guild-1",
+		MemberUserID: "user-1",
+	}, poolBotCommandInvocation{
+		PrimaryName: "음악",
+		LeafName:    "재생",
+		Options: newCommandOptions([]*discordApplicationCommandDataOption{
+			newStringOption("검색어", "lofi radio"),
+		}),
+	})
+
+	if resolvedQuery != "lofi radio" {
+		t.Fatalf("resolved query = %q, want lofi radio", resolvedQuery)
+	}
+	if enqueuedGuildID != "guild-1" {
+		t.Fatalf("enqueued guild = %q, want guild-1", enqueuedGuildID)
+	}
+	if enqueuedTrack.Title != "resolved track" || enqueuedTrack.VoiceChannelID != "voice-1" || enqueuedTrack.RequestedByID != "user-1" {
+		t.Fatalf("unexpected enqueued track: %+v", enqueuedTrack)
+	}
+	if title != "🎵 대기열 추가" {
+		t.Fatalf("response title = %q, want queue confirmation", title)
 	}
 }

@@ -11,14 +11,16 @@ import (
 var ErrInvalidTrack = errors.New("music track is invalid")
 
 type Track struct {
-	URL           string
-	Title         string
-	Duration      string
-	Thumbnail     string
-	Uploader      string
-	RequestedByID string
-	RequestedBy   string
-	IsLive        bool
+	GuildID        string
+	URL            string
+	Title          string
+	Duration       string
+	Thumbnail      string
+	Uploader       string
+	RequestedByID  string
+	RequestedBy    string
+	VoiceChannelID string
+	IsLive         bool
 }
 
 type PlaybackFunc func(context.Context, Track) error

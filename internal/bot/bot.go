@@ -21,6 +21,7 @@ import (
 	"poolbot/internal/errors"
 	"poolbot/internal/logger"
 	"poolbot/internal/models"
+	"poolbot/internal/music"
 )
 
 // Time conversion constants
@@ -89,8 +90,10 @@ type Bot struct {
 	timerQueueRecoveryDispatchSig  chan struct{}
 	timerQueueRecoveryDispatchOnce sync.Once
 	ttsSessionManager              *ttsSessionManager
+	musicSessionManager            *music.SessionManager
 	ttsDisgoVoiceManagerMux        sync.Mutex
 	ttsSessionManagerMux           sync.Mutex
+	musicSessionManagerMux         sync.Mutex
 	ttsChannelConfigCache          *ttsChannelConfigCache
 	ttsReadinessCache              *ttsReadinessCache
 	ttsUserVoiceCache              *ttsUserVoiceCache
@@ -198,6 +201,10 @@ type Bot struct {
 	runTTSPlaybackJobFn                                      func(ctx context.Context, control *ttsSessionPlaybackControl, job *ttsIngressJob) error
 	newTTSVoiceAdapterFn                                     func() voiceAdapter
 	newTTSSynthClientFn                                      func() ttsSynthClient
+	resolveMusicTrackFn                                      func(ctx context.Context, req musicResolveRequest) (music.Track, error)
+	currentMusicUserVoiceChannelIDFn                         func(guildID, userID string) string
+	enqueueMusicTrackFn                                      func(ctx context.Context, guildID string, track music.Track) error
+	playMusicTrackFn                                         func(ctx context.Context, track music.Track) error
 	encodeTTSAudioFn                                         func(ctx context.Context, wav []byte) ([]byte, error)
 	parseTTSOpusPacketsFn                                    func(ogg []byte) ([][]byte, error)
 	checkTTSPlaybackPermissionsFn                            func(guildID, channelID string) error
