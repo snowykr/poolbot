@@ -1,0 +1,182 @@
+# YouTube IP Bypass Setup
+
+This document records the PoolBot setup for routing only YouTube-related HTTP
+and `yt-dlp` traffic through `snowyserver-n100` while PoolBot itself keeps the
+Oracle VM default route.
+
+This is not a Tailscale exit-node setup. PoolBot uses `YTDLP_PROXY` for the
+YouTube client and `yt-dlp` process boundaries only. Discord, PostgreSQL, TTS,
+and other PoolBot traffic remain on the host's normal network path.
+
+## Topology
+
+```text
+PoolBot on Oracle VM
+  |
+  | YTDLP_PROXY=socks5h://127.0.0.1:18081
+  v
+127.0.0.1:18081 on Oracle VM
+  |
+  | ssh -NT -D 127.0.0.1:18081 snowy@snowyserver-n100
+  v
+snowyserver-n100 over Tailscale
+  |
+  v
+YouTube / Internet
+```
+
+Observed working values from the source NoraeGaori environment:
+
+| Item | Value |
+| --- | --- |
+| Oracle VM direct egress IP | `132.145.127.182` |
+| Proxy egress IP | `210.249.50.118` |
+| Home server Tailscale name | `snowyserver-n100` |
+| Home server Tailscale IP | `100.98.240.72` |
+| Oracle VM local SOCKS port | `127.0.0.1:18081` |
+| SSH remote user | `snowy` |
+| PoolBot systemd service | `poolbot-ytdlp-proxy.service` |
+
+## Oracle VM Service
+
+Create the service at:
+
+```text
+/etc/systemd/system/poolbot-ytdlp-proxy.service
+```
+
+Service content:
+
+```ini
+[Unit]
+Description=PoolBot yt-dlp SOCKS proxy via snowyserver-n100
+After=network-online.target tailscaled.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=ubuntu
+Environment=HOME=/home/ubuntu
+ExecStart=/usr/bin/ssh -NT -D 127.0.0.1:18081 -o BatchMode=yes -o ExitOnForwardFailure=yes -o ServerAliveInterval=30 -o ServerAliveCountMax=3 -o StrictHostKeyChecking=yes -o UserKnownHostsFile=/home/ubuntu/.ssh/poolbot_snowy_known_hosts snowy@snowyserver-n100
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
+```
+
+Enable and verify it:
+
+```bash
+sudo systemctl daemon-reload
+sudo systemctl enable --now poolbot-ytdlp-proxy.service
+systemctl is-enabled poolbot-ytdlp-proxy.service
+systemctl is-active poolbot-ytdlp-proxy.service
+systemctl status --no-pager poolbot-ytdlp-proxy.service
+ss -ltnp | rg ':18081|State'
+```
+
+PASS condition:
+
+- service is `enabled`
+- service is `active`
+- `ss` shows `127.0.0.1:18081`
+- `ss` does not show `0.0.0.0:18081`
+
+## SSH Host Key File
+
+Use a PoolBot-specific host key file to avoid changing the user's default
+`known_hosts` behavior:
+
+```text
+/home/ubuntu/.ssh/poolbot_snowy_known_hosts
+```
+
+Expected permission:
+
+```text
+-rw------- ubuntu ubuntu
+```
+
+The file should contain host keys for both:
+
+| Target | Purpose |
+| --- | --- |
+| `snowyserver-n100` | Tailscale MagicDNS name |
+| `100.98.240.72` | Tailscale IP fallback |
+
+## PoolBot Environment
+
+PoolBot reads this value directly from the environment:
+
+```dotenv
+YTDLP_PROXY=socks5h://127.0.0.1:18081
+```
+
+Use `socks5h`, not `socks5`, so hostname resolution also happens through the
+proxy path. If `YTDLP_PROXY` is unset or blank, PoolBot will contact YouTube
+from the Oracle VM direct egress IP.
+
+PoolBot does not use NoraeGaori's `DEBUG_MODE` flag. Avoid enabling any Discord
+debug setting that prints identify payloads or bot tokens.
+
+## Remote Server Checks
+
+Run this from the Oracle VM:
+
+```bash
+ssh -o BatchMode=yes \
+  -o StrictHostKeyChecking=yes \
+  -o UserKnownHostsFile=/home/ubuntu/.ssh/poolbot_snowy_known_hosts \
+  snowy@snowyserver-n100 \
+  'hostname; whoami; tailscale ip -4; curl -4 -s --max-time 10 https://ifconfig.me'
+```
+
+Expected core values:
+
+```text
+snowyserver-n100
+snowy
+100.98.240.72
+210.249.50.118
+```
+
+## Proxy IP Verification
+
+Compare direct and proxied egress:
+
+```bash
+printf 'DIRECT_IP='
+curl -4 -s --max-time 10 https://ifconfig.me
+printf '\nPROXY_IP='
+curl -4 -s --socks5-hostname 127.0.0.1:18081 --max-time 15 https://ifconfig.me
+printf '\n'
+```
+
+Expected current values:
+
+```text
+DIRECT_IP=132.145.127.182
+PROXY_IP=210.249.50.118
+```
+
+The two values must differ. If they are the same, YouTube bypass is not active.
+
+## yt-dlp Canary
+
+When PoolBot includes the `yt-dlp` binary, verify that the canary uses the same
+proxy value:
+
+```bash
+YTDLP_PROXY=socks5h://127.0.0.1:18081 \
+  ./lib/yt-dlp --proxy socks5h://127.0.0.1:18081 \
+  --dump-json --no-playlist --skip-download \
+  'https://www.youtube.com/watch?v=dQw4w9WgXcQ' >/tmp/poolbot-ytdlp-canary.json
+```
+
+PASS condition:
+
+- command exits 0
+- `/tmp/poolbot-ytdlp-canary.json` is non-empty JSON
+- no direct YouTube request path is used by PoolBot code for metadata, search,
+  Innertube, or raw stream execution
