@@ -2173,7 +2173,11 @@ func (b *Bot) cancelSelfModeTTSIfDeselected(guildID, previousSelectedBotUserID, 
 		return
 	}
 
-	b.getTTSSessionManager().CancelGuild(guildID)
+	manager := b.getTTSSessionManager()
+	if manager == nil {
+		return
+	}
+	manager.CancelGuild(guildID)
 	logger.Info("Cancelled in-memory TTS session for guild %s after deselecting PoolBot self mode", guildID)
 }
 

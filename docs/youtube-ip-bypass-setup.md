@@ -118,8 +118,8 @@ Use `socks5h`, not `socks5`, so hostname resolution also happens through the
 proxy path. If `YTDLP_PROXY` is unset or blank, PoolBot will contact YouTube
 from the Oracle VM direct egress IP.
 
-PoolBot does not use NoraeGaori's `DEBUG_MODE` flag. Avoid enabling any Discord
-debug setting that prints identify payloads or bot tokens.
+PoolBot does not use the reference bot's `DEBUG_MODE` flag. Avoid enabling any
+Discord debug setting that prints identify payloads or bot tokens.
 
 For Docker, remember that `127.0.0.1` inside a bridge-network container is the
 container itself. The documented SSH service intentionally binds only to the

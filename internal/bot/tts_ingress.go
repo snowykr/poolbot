@@ -238,7 +238,12 @@ func (b *Bot) handleTTSIngressHandle(handle ttsIngressMessageHandle) {
 	if b.enqueueTTSIngressJobFn != nil {
 		enqueueErr = b.enqueueTTSIngressJobFn(job)
 	} else {
-		enqueueErr = b.getTTSSessionManager().Enqueue(job)
+		manager := b.getTTSSessionManager()
+		if manager == nil {
+			enqueueErr = fmt.Errorf("TTS session manager is unavailable")
+		} else {
+			enqueueErr = manager.Enqueue(job)
+		}
 	}
 	if enqueueErr != nil {
 		logger.Warn("Failed to enqueue TTS ingress job for message %s in guild %s: %v", job.MessageID, job.GuildID, enqueueErr)
