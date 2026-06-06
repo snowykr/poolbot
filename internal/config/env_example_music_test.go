@@ -27,6 +27,7 @@ func TestEnvExampleDocumentsYtDlpProxy(t *testing.T) {
 	for _, want := range []string{
 		"poolbot-ytdlp-proxy.service",
 		"YTDLP_PROXY=socks5h://127.0.0.1:18081",
+		"docker run --rm --network host",
 		"--socks5-hostname 127.0.0.1:18081",
 		"snowyserver-n100",
 	} {

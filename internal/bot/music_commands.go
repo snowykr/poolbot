@@ -53,21 +53,24 @@ func (b *Bot) handleMusicPlayCommandHandle(handle commandInteractionHandle, ctx 
 		b.respondWithEmbedHandle(handle, "❌ 오류", "먼저 음성 채널에 들어가 주세요.", musicCommandErrorColor, true)
 		return
 	}
+	if err := b.respondInteractionDeferredHandle(handle); err != nil {
+		return
+	}
 
 	commandCtx := b.musicCommandContext()
 	track, err := b.resolveMusicTrack(commandCtx, musicResolveRequest{Query: req.Query, RequestedByID: ctx.MemberUserID})
 	if err != nil {
-		b.respondWithEmbedHandle(handle, "❌ 오류", "노래 정보를 가져오지 못했습니다.", musicCommandErrorColor, true)
+		b.followUpWithEmbedHandle(handle, "❌ 오류", "노래 정보를 가져오지 못했습니다.", musicCommandErrorColor)
 		return
 	}
 	track.RequestedByID = strings.TrimSpace(ctx.MemberUserID)
 	track.GuildID = strings.TrimSpace(ctx.GuildID)
 	track.VoiceChannelID = voiceChannelID
 	if err := b.enqueueMusicTrack(commandCtx, ctx.GuildID, track); err != nil {
-		b.respondWithEmbedHandle(handle, "❌ 오류", "대기열에 추가하지 못했습니다.", musicCommandErrorColor, true)
+		b.followUpWithEmbedHandle(handle, "❌ 오류", "대기열에 추가하지 못했습니다.", musicCommandErrorColor)
 		return
 	}
-	b.respondWithEmbedHandle(handle, "🎵 대기열 추가", track.Title, musicCommandColor, true)
+	b.followUpWithEmbedHandle(handle, "🎵 대기열 추가", track.Title, musicCommandColor)
 }
 
 func (b *Bot) musicCommandContext() context.Context {

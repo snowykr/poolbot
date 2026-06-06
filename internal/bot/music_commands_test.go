@@ -98,12 +98,17 @@ func TestMusicCommandPlayQueuesAndStartsPlayback(t *testing.T) {
 		return nil
 	}
 
-	var title string
-	b.interactionRespondHandleFn = func(_ commandInteractionHandle, spec commandMessageSpec, _ commandInteractionResponseType) error {
-		if len(spec.Embeds) == 1 {
-			title = spec.Embeds[0].Title
+	var deferred bool
+	b.interactionRespondHandleFn = func(_ commandInteractionHandle, _ commandMessageSpec, responseType commandInteractionResponseType) error {
+		if responseType == commandInteractionResponseDeferredMessage {
+			deferred = true
 		}
 		return nil
+	}
+
+	var title string
+	b.followUpWithEmbedHandleFn = func(_ commandInteractionHandle, gotTitle, _ string, _ int) {
+		title = gotTitle
 	}
 
 	b.handlePoolBotCommandInvocationHandle(commandInteractionHandle{}, poolBotInteractionContext{
@@ -117,6 +122,9 @@ func TestMusicCommandPlayQueuesAndStartsPlayback(t *testing.T) {
 		}),
 	})
 
+	if !deferred {
+		t.Fatal("expected music play command to defer before resolving metadata")
+	}
 	if resolvedQuery != "lofi radio" {
 		t.Fatalf("resolved query = %q, want lofi radio", resolvedQuery)
 	}
@@ -127,6 +135,58 @@ func TestMusicCommandPlayQueuesAndStartsPlayback(t *testing.T) {
 		t.Fatalf("unexpected enqueued track: %+v", enqueuedTrack)
 	}
 	if title != "🎵 대기열 추가" {
-		t.Fatalf("response title = %q, want queue confirmation", title)
+		t.Fatalf("followup title = %q, want queue confirmation", title)
+	}
+}
+
+func TestMusicCommandPlayDefersBeforeSlowResolver(t *testing.T) {
+	b := &Bot{}
+	deferred := make(chan struct{}, 1)
+	b.interactionRespondHandleFn = func(_ commandInteractionHandle, spec commandMessageSpec, responseType commandInteractionResponseType) error {
+		if len(spec.Embeds) == 1 {
+			t.Fatalf("expected deferred response without final embed, got %+v", spec.Embeds[0])
+		}
+		if responseType == commandInteractionResponseDeferredMessage {
+			deferred <- struct{}{}
+		}
+		return nil
+	}
+	b.currentMusicUserVoiceChannelIDFn = func(_, _ string) string {
+		return "voice-1"
+	}
+	b.resolveMusicTrackFn = func(_ context.Context, req musicResolveRequest) (music.Track, error) {
+		select {
+		case <-deferred:
+		default:
+			t.Fatal("resolver started before deferred interaction response")
+		}
+		return music.Track{
+			URL:         "https://www.youtube.com/watch?v=track",
+			Title:       req.Query,
+			RequestedBy: req.RequestedByID,
+		}, nil
+	}
+	b.enqueueMusicTrackFn = func(_ context.Context, _ string, _ music.Track) error {
+		return nil
+	}
+
+	var title string
+	b.followUpWithEmbedHandleFn = func(_ commandInteractionHandle, gotTitle, _ string, _ int) {
+		title = gotTitle
+	}
+
+	b.handlePoolBotCommandInvocationHandle(commandInteractionHandle{}, poolBotInteractionContext{
+		GuildID:      "guild-1",
+		MemberUserID: "user-1",
+	}, poolBotCommandInvocation{
+		PrimaryName: "음악",
+		LeafName:    "재생",
+		Options: newCommandOptions([]*discordApplicationCommandDataOption{
+			newStringOption("검색어", "lofi radio"),
+		}),
+	})
+
+	if title != "🎵 대기열 추가" {
+		t.Fatalf("followup title = %q, want queue confirmation", title)
 	}
 }

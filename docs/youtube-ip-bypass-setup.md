@@ -120,6 +120,14 @@ from the Oracle VM direct egress IP.
 PoolBot does not use NoraeGaori's `DEBUG_MODE` flag. Avoid enabling any Discord
 debug setting that prints identify payloads or bot tokens.
 
+For Docker, remember that `127.0.0.1` inside a bridge-network container is the
+container itself. The documented SSH service intentionally binds only to the
+Oracle VM loopback interface, so a bridge container cannot reach it through
+`host.docker.internal`. Use a host-network runtime canary, run PoolBot directly
+on the host for this loopback tunnel, or provide a separate SOCKS endpoint that
+is reachable from the container network and set `YTDLP_PROXY` to that endpoint.
+Do not expose the SOCKS port on `0.0.0.0`.
+
 ## Remote Server Checks
 
 Run this from the Oracle VM:
@@ -169,7 +177,7 @@ proxy value:
 
 ```bash
 YTDLP_PROXY=socks5h://127.0.0.1:18081 \
-  ./lib/yt-dlp --proxy socks5h://127.0.0.1:18081 \
+  yt-dlp --proxy socks5h://127.0.0.1:18081 \
   --dump-json --no-playlist --skip-download \
   'https://www.youtube.com/watch?v=dQw4w9WgXcQ' >/tmp/poolbot-ytdlp-canary.json
 ```
@@ -180,3 +188,15 @@ PASS condition:
 - `/tmp/poolbot-ytdlp-canary.json` is non-empty JSON
 - no direct YouTube request path is used by PoolBot code for metadata, search,
   Innertube, or raw stream execution
+
+Docker runtime canary:
+
+```bash
+docker build -t poolbot:music-runtime-qa .
+docker run --rm poolbot:music-runtime-qa yt-dlp --version
+docker run --rm --network host \
+  -e YTDLP_PROXY=socks5h://127.0.0.1:18081 \
+  poolbot:music-runtime-qa sh -lc \
+  'yt-dlp --proxy "$YTDLP_PROXY" --dump-json --no-playlist --skip-download \
+  "https://www.youtube.com/watch?v=dQw4w9WgXcQ" >/tmp/poolbot-ytdlp-canary.json'
+```
