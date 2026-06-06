@@ -185,6 +185,9 @@ func (b *Bot) handlePoolBotCommandInvocationHandle(handle commandInteractionHand
 			// TTS 목소리 설정은 모든 사용자 가능
 			b.handleTTSVoiceWithContextHandle(handle, ctx, invocation.Options)
 		}
+
+	case "음악":
+		b.handleMusicCommandInvocationHandle(handle, ctx, invocation)
 	}
 }
 
