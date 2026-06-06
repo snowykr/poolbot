@@ -2,21 +2,34 @@ package bot
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"testing"
 	"time"
 
-	"github.com/bwmarrin/discordgo"
+	disgobot "github.com/disgoorg/disgo/bot"
+	disgocache "github.com/disgoorg/disgo/cache"
+	disgodiscord "github.com/disgoorg/disgo/discord"
+	disgoevents "github.com/disgoorg/disgo/events"
+	disgogateway "github.com/disgoorg/disgo/gateway"
+	"github.com/disgoorg/snowflake/v2"
 	"poolbot/internal/disgovoice"
+	"poolbot/internal/models"
 )
 
 func TestOnVoiceStateUpdateForwardsToDisgoManagerBeforeMembershipGate(t *testing.T) {
 	b := newTestBot()
 	manager := &recordingDisgoVoiceManager{}
 	b.ttsDisgoVoiceManager = manager
-	b.onVoiceStateUpdate(nil, &discordgo.VoiceStateUpdate{VoiceState: &discordgo.VoiceState{GuildID: "guild-1"}})
+	b.onVoiceStateUpdate(&discordVoiceStateUpdate{VoiceState: &discordVoiceState{GuildID: "1", UserID: "2", ChannelID: "3", SessionID: "session-1"}})
 	if manager.voiceStateUpdates != 1 {
 		t.Fatalf("expected one forwarded voice state update, got %d", manager.voiceStateUpdates)
+	}
+	if manager.lastVoiceState.GuildID != snowflake.ID(1) || manager.lastVoiceState.UserID != snowflake.ID(2) {
+		t.Fatalf("expected forwarded disgo voice state ids 1/2, got %#v", manager.lastVoiceState)
+	}
+	if manager.lastVoiceState.ChannelID == nil || *manager.lastVoiceState.ChannelID != snowflake.ID(3) {
+		t.Fatalf("expected forwarded channel id 3, got %#v", manager.lastVoiceState.ChannelID)
 	}
 }
 
@@ -24,9 +37,90 @@ func TestOnVoiceServerUpdateForwardsToDisgoManager(t *testing.T) {
 	b := newTestBot()
 	manager := &recordingDisgoVoiceManager{}
 	b.ttsDisgoVoiceManager = manager
-	b.onVoiceServerUpdate(nil, &discordgo.VoiceServerUpdate{GuildID: "guild-1", Token: "token-1"})
+	b.onVoiceServerUpdate(&discordVoiceServerUpdate{GuildID: "7", Token: "token-1", Endpoint: "voice.discord.test"})
 	if manager.voiceServerUpdates != 1 {
 		t.Fatalf("expected one forwarded voice server update, got %d", manager.voiceServerUpdates)
+	}
+	if manager.lastVoiceServer.GuildID != snowflake.ID(7) || manager.lastVoiceServer.Token != "token-1" {
+		t.Fatalf("unexpected forwarded voice server update: %#v", manager.lastVoiceServer)
+	}
+}
+
+func TestDisgoBinderForwardsVoiceServerUpdateToDisgoManager(t *testing.T) {
+	eventManager := &stubDisgoEventManager{}
+	client := &disgobot.Client{EventManager: eventManager}
+	b := newTestBot()
+	manager := &recordingDisgoVoiceManager{}
+	b.ttsDisgoVoiceManager = manager
+
+	bindDisgoBotHandlers(client, b)
+	if len(eventManager.listeners) != 1 {
+		t.Fatalf("expected one disgo listener registration, got %d", len(eventManager.listeners))
+	}
+	adapter, ok := eventManager.listeners[0].(*disgoevents.ListenerAdapter)
+	if !ok {
+		t.Fatalf("expected listener adapter, got %T", eventManager.listeners[0])
+	}
+	if adapter.OnVoiceServerUpdate == nil {
+		t.Fatal("expected voice server update listener to be registered")
+	}
+	endpoint := "voice.disgo.test"
+	adapter.OnVoiceServerUpdate(&disgoevents.VoiceServerUpdate{EventVoiceServerUpdate: disgogateway.EventVoiceServerUpdate{GuildID: snowflake.ID(9), Token: "token-9", Endpoint: &endpoint}})
+	if manager.voiceServerUpdates != 1 {
+		t.Fatalf("expected one forwarded disgo voice server update, got %d", manager.voiceServerUpdates)
+	}
+	if manager.lastVoiceServer.GuildID != snowflake.ID(9) || manager.lastVoiceServer.Token != "token-9" {
+		t.Fatalf("unexpected forwarded disgo voice server update: %#v", manager.lastVoiceServer)
+	}
+	if manager.lastVoiceServer.Endpoint == nil || *manager.lastVoiceServer.Endpoint != endpoint {
+		t.Fatalf("unexpected forwarded disgo voice endpoint: %#v", manager.lastVoiceServer.Endpoint)
+	}
+}
+
+func TestDisgoBinderForwardsVoiceStateUpdateToDisgoManager(t *testing.T) {
+	eventManager := &stubDisgoEventManager{}
+	client := &disgobot.Client{EventManager: eventManager}
+	b := newTestBot()
+	manager := &recordingDisgoVoiceManager{}
+	b.ttsDisgoVoiceManager = manager
+
+	bindDisgoBotHandlers(client, b)
+	if len(eventManager.listeners) != 1 {
+		t.Fatalf("expected one disgo listener registration, got %d", len(eventManager.listeners))
+	}
+	adapter, ok := eventManager.listeners[0].(*disgoevents.ListenerAdapter)
+	if !ok {
+		t.Fatalf("expected listener adapter, got %T", eventManager.listeners[0])
+	}
+	if adapter.OnGuildVoiceStateUpdate == nil {
+		t.Fatal("expected voice state update listener to be registered")
+	}
+	channelID := snowflake.ID(3)
+	adapter.OnGuildVoiceStateUpdate(&disgoevents.GuildVoiceStateUpdate{
+		GenericGuildVoiceState: &disgoevents.GenericGuildVoiceState{
+			VoiceState: disgodiscord.VoiceState{
+				GuildID:   snowflake.ID(1),
+				UserID:    snowflake.ID(2),
+				ChannelID: &channelID,
+				SessionID: "session-1",
+			},
+			Member: disgodiscord.Member{
+				GuildID: snowflake.ID(1),
+				User:    disgodiscord.User{ID: snowflake.ID(2), Username: "listener"},
+			},
+		},
+	})
+	if manager.voiceStateUpdates != 1 {
+		t.Fatalf("expected one forwarded disgo voice state update, got %d", manager.voiceStateUpdates)
+	}
+	if manager.lastVoiceState.GuildID != snowflake.ID(1) || manager.lastVoiceState.UserID != snowflake.ID(2) {
+		t.Fatalf("expected forwarded voice state ids 1/2, got %#v", manager.lastVoiceState)
+	}
+	if manager.lastVoiceState.ChannelID == nil || *manager.lastVoiceState.ChannelID != channelID {
+		t.Fatalf("expected forwarded channel id %v, got %#v", channelID, manager.lastVoiceState.ChannelID)
+	}
+	if manager.lastVoiceState.SessionID != "session-1" {
+		t.Fatalf("expected forwarded session id, got %q", manager.lastVoiceState.SessionID)
 	}
 }
 
@@ -34,7 +128,7 @@ func TestTTSVoiceAdapterUsesDisgoManagerWhenAvailable(t *testing.T) {
 	b := newTestBot()
 	manager := &recordingDisgoVoiceManager{joinConn: &recordingDisgoConnection{guildID: "guild-1", channelID: "voice-1", delaySpeaking: true, pendingFrames: 3}}
 	b.ttsDisgoVoiceManager = manager
-	adapter := b.ttsVoiceAdapter(nil)
+	adapter := b.ttsVoiceAdapter()
 	if adapter == nil {
 		t.Fatal("expected non-nil voice adapter")
 	}
@@ -61,6 +155,25 @@ func TestTTSVoiceAdapterUsesDisgoManagerWhenAvailable(t *testing.T) {
 	}
 }
 
+func TestHandleReadyEventInitializesDisgoVoiceManager(t *testing.T) {
+	b := newTestBot()
+	caches := disgocache.New()
+	caches.SetSelfUser(disgodiscord.OAuth2User{User: disgodiscord.User{ID: snowflake.ID(1), Username: "poolbot", Bot: true}})
+	client := &disgobot.Client{Caches: caches}
+	b.runtime = newDisgoRuntime(client)
+	b.stateCache = newDisgoStateCache(client)
+	b.registerGlobalCommandsFn = func(string, []commandSpec) ([]registeredCommand, error) {
+		return []registeredCommand{}, nil
+	}
+	b.getAllEnabledChannelsFn = func() ([]*models.Channel, error) { return nil, nil }
+
+	b.handleReadyEvent("poolbot", "1", 0)
+
+	if b.getTTSDisgoVoiceManager() == nil {
+		t.Fatal("expected handleReadyEvent to initialize disgo voice manager")
+	}
+}
+
 func TestTTSVoiceAdapterMapsDisgoPlaybackObservability(t *testing.T) {
 	b := newTestBot()
 	speakingAt := time.Now().Add(-30 * time.Millisecond)
@@ -76,7 +189,7 @@ func TestTTSVoiceAdapterMapsDisgoPlaybackObservability(t *testing.T) {
 		},
 	}
 	b.ttsDisgoVoiceManager = &recordingDisgoVoiceManager{joinConn: inner}
-	adapter := b.ttsVoiceAdapter(nil)
+	adapter := b.ttsVoiceAdapter()
 	conn, err := adapter.Join(context.Background(), "guild-1", "voice-1", false, false)
 	if err != nil {
 		t.Fatalf("Join returned error: %v", err)
@@ -98,44 +211,51 @@ func TestTTSVoiceAdapterMapsDisgoPlaybackObservability(t *testing.T) {
 	}
 }
 
-func TestTTSVoiceAdapterFallsBackToLegacyDiscordVoiceAndLogsWhenDisgoManagerUnavailable(t *testing.T) {
+func TestTTSVoiceAdapterReportsUnavailableWhenDisgoManagerUnavailable(t *testing.T) {
 	b := newTestBot()
-	b.session = &discordgo.Session{}
+	bindTestDiscordSession(b, &discordSession{})
 	var adapter voiceAdapter
 	logs := captureBotLogsAtLevel(t, "info", func() {
-		adapter = b.ttsVoiceAdapter(nil)
+		adapter = b.ttsVoiceAdapter()
 	})
 	if adapter == nil {
-		t.Fatal("expected legacy discord voice adapter fallback when disgo manager is unavailable")
+		t.Fatal("expected non-nil unavailable adapter when disgo manager is unavailable")
 	}
-	if _, ok := adapter.(*discordVoiceAdapter); !ok {
-		t.Fatalf("expected legacy discord voice adapter fallback, got %T", adapter)
+	if _, ok := adapter.(*unavailableVoiceAdapter); !ok {
+		t.Fatalf("expected unavailable voice adapter, got %T", adapter)
 	}
 	for _, want := range []string{
 		"TTS disgo voice manager unavailable",
-		"legacy discordgo voice adapter",
+		"voice playback disabled",
 	} {
 		if !strings.Contains(logs, want) {
-			t.Fatalf("expected fallback log to contain %q, got %q", want, logs)
+			t.Fatalf("expected unavailable log to contain %q, got %q", want, logs)
 		}
+	}
+	if _, err := adapter.Join(context.Background(), "guild-1", "voice-1", false, false); !errors.Is(err, errTTSDisgoVoiceManagerUnavailable) {
+		t.Fatalf("expected typed manager-unavailable error, got %v", err)
 	}
 }
 
 type recordingDisgoVoiceManager struct {
 	voiceStateUpdates  int
 	voiceServerUpdates int
+	lastVoiceState     disgogateway.EventVoiceStateUpdate
+	lastVoiceServer    disgogateway.EventVoiceServerUpdate
 	joinCalls          int
 	joinGuildID        string
 	joinChannelID      string
 	joinConn           disgovoice.Connection
 }
 
-func (m *recordingDisgoVoiceManager) HandleVoiceStateUpdate(_ *discordgo.VoiceStateUpdate) {
+func (m *recordingDisgoVoiceManager) HandleVoiceStateUpdate(update disgogateway.EventVoiceStateUpdate) {
 	m.voiceStateUpdates++
+	m.lastVoiceState = update
 }
 
-func (m *recordingDisgoVoiceManager) HandleVoiceServerUpdate(_ *discordgo.VoiceServerUpdate) {
+func (m *recordingDisgoVoiceManager) HandleVoiceServerUpdate(update disgogateway.EventVoiceServerUpdate) {
 	m.voiceServerUpdates++
+	m.lastVoiceServer = update
 }
 
 func (m *recordingDisgoVoiceManager) Join(_ context.Context, guildID, channelID string, _ disgovoice.JoinConfig) (disgovoice.Connection, error) {
@@ -208,3 +328,35 @@ func (c *recordingDisgoConnection) PlaybackObservabilitySnapshot() disgovoice.Pl
 }
 
 func (c *recordingDisgoConnection) Disconnect() error { return nil }
+
+func TestInitTTSDisgoVoiceManagerUsesDisgoRuntimeWithoutOwnedSession(t *testing.T) {
+	b := newTestBot()
+	caches := disgocache.New()
+	caches.SetSelfUser(disgodiscord.OAuth2User{User: disgodiscord.User{ID: snowflake.ID(1), Username: "poolbot", Bot: true}})
+	client := &disgobot.Client{Caches: caches}
+	b.runtime = newDisgoRuntime(client)
+	b.stateCache = newDisgoStateCache(client)
+
+	if err := b.initTTSDisgoVoiceManager(); err != nil {
+		t.Fatalf("initTTSDisgoVoiceManager returned error: %v", err)
+	}
+	if b.getTTSDisgoVoiceManager() == nil {
+		t.Fatal("expected disgo runtime-only bot to initialize disgo voice manager")
+	}
+}
+
+func TestInitTTSDisgoVoiceManagerUsesDisgoRuntimeAndStateCache(t *testing.T) {
+	b := newTestBot()
+	caches := disgocache.New()
+	caches.SetSelfUser(disgodiscord.OAuth2User{User: disgodiscord.User{ID: snowflake.ID(1), Username: "poolbot", Bot: true}})
+	client := &disgobot.Client{Caches: caches}
+	b.runtime = newDisgoRuntime(client)
+	b.stateCache = newDisgoStateCache(client)
+
+	if err := b.initTTSDisgoVoiceManager(); err != nil {
+		t.Fatalf("initTTSDisgoVoiceManager returned error: %v", err)
+	}
+	if b.getTTSDisgoVoiceManager() == nil {
+		t.Fatal("expected disgo runtime bot to initialize disgo voice manager")
+	}
+}

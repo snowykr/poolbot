@@ -9,11 +9,11 @@ const (
 	// CleanupModeInactive removes messages after a period of inactivity.
 	CleanupModeInactive = "inactive"
 	// CleanupModeTimer removes messages after a fixed TTL.
-	CleanupModeTimer          = "timer"
-	legacyCleanupModePeriodic = "periodic"
+	CleanupModeTimer           = "timer"
+	discordCleanupModePeriodic = "periodic"
 )
 
-// NormalizeCleanupMode normalizes supported cleanup mode values and legacy aliases.
+// NormalizeCleanupMode normalizes supported cleanup mode values and discord aliases.
 func NormalizeCleanupMode(raw string) (string, error) {
 	normalized := strings.TrimSpace(strings.ToLower(raw))
 	if normalized == "" {
@@ -21,7 +21,7 @@ func NormalizeCleanupMode(raw string) (string, error) {
 	}
 
 	switch normalized {
-	case legacyCleanupModePeriodic:
+	case discordCleanupModePeriodic:
 		return CleanupModeInactive, nil
 	case CleanupModeInactive, CleanupModeTimer:
 		return normalized, nil

@@ -217,6 +217,8 @@ func TestLoadReadsEnvFileFromWorkingDirectory(t *testing.T) {
 	unsetEnvForLoad(t, "DISCORD_TOKEN")
 	unsetEnvForLoad(t, "DATABASE_PASSWORD")
 	unsetEnvForLoad(t, "LOG_LEVEL")
+	unsetEnvForLoad(t, "DISCORD_LOG_LEVEL")
+	unsetEnvForLoad(t, "TTS_SYNTH_BASE_URL")
 	unsetEnvForLoad(t, "TTS_SYNTH_TIMEOUT")
 
 	envPath := filepath.Join(dir, ".env")

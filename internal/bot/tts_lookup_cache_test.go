@@ -4,7 +4,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/bwmarrin/discordgo"
 	"poolbot/internal/models"
 )
 
@@ -153,17 +152,9 @@ func TestTTSConfigCacheInvalidationAfterConfigWrites(t *testing.T) {
 		return &models.TTSChannel{GuildID: guildID, ChannelID: &channelID, ExternalBotUserID: &externalBotUserID, ConfigGeneration: 1, Enabled: true}, nil
 	}
 	b.ttsChannelConfigCache.set("guild-1", &models.TTSChannel{GuildID: "guild-1", ChannelID: &channelID, ExternalBotUserID: &externalBotUserID, ConfigGeneration: 1, Enabled: true})
-	b.replaceTTSChannelConfigFn = func(config *models.TTSChannelConfig) error { return nil }
 	b.upsertTTSChannelIDFn = func(guildID, channelID string) error { return nil }
 	b.upsertTTSExternalBotUserIDFn = func(guildID, userID string) error { return nil }
 	b.upsertTTSChatRoleIDFn = func(guildID, roleID string) error { return nil }
-
-	if err := b.replaceTTSChannelConfig(&models.TTSChannelConfig{GuildID: "guild-1", ChannelID: &channelID, ExternalBotUserID: &externalBotUserID, Enabled: true}); err != nil {
-		t.Fatalf("replaceTTSChannelConfig returned error: %v", err)
-	}
-	if _, hit, _ := b.ttsChannelConfigCache.get("guild-1"); hit {
-		t.Fatal("expected replaceTTSChannelConfig to invalidate cached config")
-	}
 
 	b.ttsChannelConfigCache.set("guild-1", &models.TTSChannel{GuildID: "guild-1", ChannelID: &channelID, ExternalBotUserID: &externalBotUserID, ConfigGeneration: 1, Enabled: true})
 	if err := b.upsertTTSChannelID("guild-1", channelID); err != nil {
@@ -214,14 +205,15 @@ func TestTTSUserVoiceCacheInvalidationAfterVoiceWrites(t *testing.T) {
 
 func TestTTSPlaybackRevalidationForcedRefreshOnce(t *testing.T) {
 	b := newTestBot()
-	b.session = &discordgo.Session{State: discordgo.NewState()}
-	b.session.State.User = &discordgo.User{ID: "poolbot", Username: "PoolBot"}
-	if err := b.session.State.GuildAdd(&discordgo.Guild{ID: "guild-1", VoiceStates: []*discordgo.VoiceState{{UserID: "author-1", ChannelID: "voice-1"}}}); err != nil {
+	session := &discordSession{State: newDiscordState()}
+	session.State.User = &discordUser{ID: "poolbot", Username: "PoolBot"}
+	bindTestDiscordSession(b, session)
+	if err := session.State.GuildAdd(&discordGuild{ID: "guild-1", VoiceStates: []*discordVoiceState{{UserID: "author-1", ChannelID: "voice-1"}}}); err != nil {
 		t.Fatalf("GuildAdd returned error: %v", err)
 	}
 	b.currentTTSTargetVoiceChannelIDFn = func(guildID string) string { return "voice-1" }
-	b.getCachedChannelFn = func(channelID string) (*discordgo.Channel, error) {
-		return &discordgo.Channel{ID: channelID, GuildID: "guild-1", Type: discordgo.ChannelTypeGuildVoice}, nil
+	b.getCachedChannelFn = func(channelID string) (*discordChannel, error) {
+		return &discordChannel{ID: channelID, GuildID: "guild-1", Type: discordChannelTypeGuildVoice}, nil
 	}
 	staleBot := "poolbot"
 	b.ttsChannelConfigCache.set("guild-1", &models.TTSChannel{GuildID: "guild-1", ExternalBotUserID: &staleBot, ConfigGeneration: 1, Enabled: true})
@@ -232,7 +224,7 @@ func TestTTSPlaybackRevalidationForcedRefreshOnce(t *testing.T) {
 	}
 
 	job := &ttsIngressJob{GuildID: "guild-1", AuthorID: "author-1", TargetVoiceChannelID: "voice-1", ConfigGeneration: 2}
-	if err := b.revalidateTTSPlaybackJob(nil, job); err != nil {
+	if err := b.revalidateTTSPlaybackJob(job); err != nil {
 		t.Fatalf("revalidateTTSPlaybackJob returned error: %v", err)
 	}
 	if loadCalls != 1 {
@@ -241,7 +233,7 @@ func TestTTSPlaybackRevalidationForcedRefreshOnce(t *testing.T) {
 	if job.ConfigLookupSource != "cache_refresh" {
 		t.Fatalf("expected cache_refresh lookup source after forced refresh, got %q", job.ConfigLookupSource)
 	}
-	if err := b.revalidateTTSPlaybackJob(nil, job); err != nil {
+	if err := b.revalidateTTSPlaybackJob(job); err != nil {
 		t.Fatalf("second revalidateTTSPlaybackJob returned error: %v", err)
 	}
 	if loadCalls != 1 {

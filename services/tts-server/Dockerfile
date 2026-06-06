@@ -25,9 +25,11 @@ RUN pip install --upgrade pip && \
 COPY services/tts-server/app.py /app/app.py
 COPY services/tts-server/readiness.py /app/readiness.py
 COPY services/tts-server/streaming.py /app/streaming.py
+COPY services/tts-server/volume.py /app/volume.py
 COPY services/tts-server/test_readyz_unit.py /app/test_readyz_unit.py
 COPY services/tts-server/test_app.py /app/test_app.py
 COPY services/tts-server/test_streaming_unit.py /app/test_streaming_unit.py
+COPY services/tts-server/test_volume.py /app/test_volume.py
 
 EXPOSE 8080
 

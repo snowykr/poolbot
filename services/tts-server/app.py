@@ -28,11 +28,14 @@ JSONResponse = import_module("fastapi.responses").JSONResponse
 Response = import_module("fastapi.responses").Response
 StreamingResponse = import_module("fastapi.responses").StreamingResponse
 streaming_module = import_module("streaming")
+volume_module = import_module("volume")
 
 if TYPE_CHECKING:
     from fastapi import Request as FastAPIRequest
+    from fastapi.responses import JSONResponse as FastAPIJSONResponse
 else:
     FastAPIRequest = import_module("fastapi").Request
+    FastAPIJSONResponse = object
 
 
 def resolve_log_level(raw_level: str | None) -> int:
@@ -126,6 +129,9 @@ GTTS_TIMEOUT = (
 )
 FFMPEG_TIMEOUT_SECONDS = resolve_float_env(
     "TTS_SERVER_FFMPEG_TIMEOUT_SECONDS", 15.0, min_exclusive=0.0
+)
+GTTS_VOLUME_GAIN = volume_module.resolve_gtts_volume_gain(
+    os.getenv("TTS_SERVER_GTTS_VOLUME_GAIN")
 )
 DEFAULT_HOST = "0.0.0.0"
 DEFAULT_PORT = 8080
@@ -411,7 +417,7 @@ def text_model_rejection_response(
     guild_id: str = "",
     message_id: str = "",
     job_id: str = "",
-) -> JSONResponse:
+) -> FastAPIJSONResponse:
     synth_ms = elapsed_ms(request_started_at)
     log_tts_event(
         logging.WARNING,
@@ -674,6 +680,19 @@ def measure_audio_probe_metrics_safely(audio: bytes, content_type: str) -> Audio
         return AudioProbeMetrics()
 
 
+def apply_gtts_volume_gain_safely(audio: bytes, content_type: str) -> tuple[bytes, int]:
+    if GTTS_VOLUME_GAIN == 1.0:
+        return audio, 0
+    started_at = time.perf_counter()
+    try:
+        wav_audio = decode_audio_probe_wav(audio, content_type)
+        gained_wav = volume_module.apply_pcm_gain(wav_audio, GTTS_VOLUME_GAIN)
+        return transcode_wav_bytes(gained_wav, content_type), elapsed_ms(started_at)
+    except Exception:
+        logger.warning("gtts volume gain unavailable", exc_info=True)
+        return audio, 0
+
+
 def log_audio_probe_metrics(
     *,
     voice_key: str,
@@ -891,10 +910,11 @@ def synthesize_gtts(text: str, content_type: str) -> SynthesizeResult:
     )
     audio, metrics = trim_leading_audio_safely(audio, content_type)
     audio = trim_trailing_audio_safely(audio, content_type)
+    audio, volume_gain_ms = apply_gtts_volume_gain_safely(audio, content_type)
     return SynthesizeResult(
         audio=audio,
         provider_name="gtts",
-        sidecar_transcode_ms=sidecar_transcode_ms,
+        sidecar_transcode_ms=sidecar_transcode_ms + volume_gain_ms,
         content_type=content_type,
         first_audible_ms=metrics.first_audible_ms,
         initial_low_energy_frames=metrics.initial_low_energy_frames,

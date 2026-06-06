@@ -2,11 +2,13 @@ package bot
 
 import (
 	"context"
+	"errors"
 	"fmt"
 
-	"poolbot/internal/discordvoice"
 	"poolbot/internal/disgovoice"
 )
+
+var errTTSDisgoVoiceManagerUnavailable = errors.New("tts disgo voice manager is unavailable")
 
 type voiceAdapter interface {
 	Join(ctx context.Context, guildID, channelID string, mute, deaf bool) (voiceConnection, error)
@@ -32,8 +34,8 @@ type disgoVoiceAdapter struct {
 	manager disgovoice.Manager
 }
 
-type discordVoiceAdapter struct {
-	session discordvoice.Session
+type unavailableVoiceAdapter struct {
+	err error
 }
 
 func newDisgoVoiceAdapter(manager disgovoice.Manager) voiceAdapter {
@@ -42,7 +44,7 @@ func newDisgoVoiceAdapter(manager disgovoice.Manager) voiceAdapter {
 
 func (a *disgoVoiceAdapter) Join(ctx context.Context, guildID, channelID string, mute, deaf bool) (voiceConnection, error) {
 	if a == nil || a.manager == nil {
-		return nil, fmt.Errorf("tts disgo voice manager is unavailable")
+		return nil, errTTSDisgoVoiceManagerUnavailable
 	}
 	conn, err := a.manager.Join(ctx, guildID, channelID, disgovoice.JoinConfig{Mute: mute, Deaf: deaf})
 	if err != nil {
@@ -51,11 +53,11 @@ func (a *disgoVoiceAdapter) Join(ctx context.Context, guildID, channelID string,
 	return &disgoWrappedVoiceConnection{inner: conn}, nil
 }
 
-func (a *discordVoiceAdapter) Join(ctx context.Context, guildID, channelID string, mute, deaf bool) (voiceConnection, error) {
-	return discordvoice.Join(ctx, a.session, guildID, channelID, discordvoice.JoinConfig{
-		Mute: mute,
-		Deaf: deaf,
-	})
+func (a *unavailableVoiceAdapter) Join(context.Context, string, string, bool, bool) (voiceConnection, error) {
+	if a == nil || a.err == nil {
+		return nil, errTTSDisgoVoiceManagerUnavailable
+	}
+	return nil, a.err
 }
 
 func (c *disgoWrappedVoiceConnection) GuildID() string {

@@ -44,4 +44,7 @@ func TestRunLiveDiscordE2EProbe(t *testing.T) {
 	if result.PacketsReceived <= 0 {
 		t.Fatalf("expected live result to include received packets, got %+v", result)
 	}
+	if result.SenderPacketsDropped != 0 {
+		t.Fatalf("expected live result to report zero sender packet drops, got %+v", result)
+	}
 }

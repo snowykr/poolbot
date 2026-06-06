@@ -9,7 +9,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/bwmarrin/discordgo"
 	"poolbot/internal/config"
 	"poolbot/internal/logger"
 	"poolbot/internal/models"
@@ -116,7 +115,7 @@ func TestRunTTSPlaybackJobLogsPermissionDeniedDrops(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			logs := captureBotLogs(t, func() {
 				b, synth, adapter, _, currentConfig := newPlaybackTestBot(t)
-				b.checkTTSPlaybackPermissionsFn = func(session *discordgo.Session, guildID, channelID string) error {
+				b.checkTTSPlaybackPermissionsFn = func(guildID, channelID string) error {
 					return tc.permErr
 				}
 
@@ -220,8 +219,9 @@ func TestTTSSessionManagerLogsStaleQueuedJobDrops(t *testing.T) {
 			logs := captureBotLogs(t, func() {
 				b := newTestBot()
 				b.config = &config.Config{TTSPlaybackIdleTimeout: time.Hour, TTSQueueCapacityPerGuild: 2}
-				b.session = &discordgo.Session{State: discordgo.NewState()}
-				b.session.State.User = &discordgo.User{ID: "poolbot", Username: "PoolBot"}
+				session := &discordSession{State: newDiscordState()}
+				session.State.User = &discordUser{ID: "poolbot", Username: "PoolBot"}
+				bindTestDiscordSession(b, session)
 
 				selectedBotUserID := "poolbot"
 				configGeneration := int64(7)
@@ -288,19 +288,19 @@ func TestTTSSessionManagerLogsStaleQueuedJobDrops(t *testing.T) {
 
 func TestHandleTTSIngressLogsAdmissionDropsAtDebugLevel(t *testing.T) {
 	logs := captureBotLogs(t, func() {
-		b, session := newTTSIngressTestBot(t)
+		b, _ := newTTSIngressTestBot(t)
 		ttsChannelID := "tts-text"
 		selectedBotUserID := "external-bot"
 		b.getTTSChannelConfigFn = func(guildID string) (*models.TTSChannel, error) {
 			return &models.TTSChannel{GuildID: guildID, ChannelID: &ttsChannelID, ExternalBotUserID: &selectedBotUserID, Enabled: true}, nil
 		}
 
-		b.handleTTSIngress(session, &discordgo.MessageCreate{Message: &discordgo.Message{
+		b.handleTTSIngress(&discordMessageCreate{Message: &discordMessage{
 			ID:        "message-1",
 			GuildID:   "guild-1",
 			ChannelID: "tts-text",
 			Content:   "안녕",
-			Author:    &discordgo.User{ID: "user-1", Username: "author"},
+			Author:    &discordUser{ID: "user-1", Username: "author"},
 		}})
 	})
 
@@ -314,19 +314,19 @@ func TestHandleTTSIngressLogsAdmissionDropsAtDebugLevel(t *testing.T) {
 
 func TestHandleTTSIngressSuppressesStructuredAdmissionDropsAtInfoLevel(t *testing.T) {
 	logs := captureBotLogsAtLevel(t, "info", func() {
-		b, session := newTTSIngressTestBot(t)
+		b, _ := newTTSIngressTestBot(t)
 		ttsChannelID := "tts-text"
 		selectedBotUserID := "external-bot"
 		b.getTTSChannelConfigFn = func(guildID string) (*models.TTSChannel, error) {
 			return &models.TTSChannel{GuildID: guildID, ChannelID: &ttsChannelID, ExternalBotUserID: &selectedBotUserID, Enabled: true}, nil
 		}
 
-		b.handleTTSIngress(session, &discordgo.MessageCreate{Message: &discordgo.Message{
+		b.handleTTSIngress(&discordMessageCreate{Message: &discordMessage{
 			ID:        "message-1",
 			GuildID:   "guild-1",
 			ChannelID: "tts-text",
 			Content:   "안녕",
-			Author:    &discordgo.User{ID: "user-1", Username: "author"},
+			Author:    &discordUser{ID: "user-1", Username: "author"},
 		}})
 	})
 
