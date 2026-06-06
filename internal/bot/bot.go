@@ -95,6 +95,8 @@ type Bot struct {
 	ttsSessionManagerMux           sync.Mutex
 	musicSessionManagerMux         sync.Mutex
 	voiceFeatureMux                sync.Mutex
+	voiceFeatureShutdownMux        sync.RWMutex
+	voiceFeaturesStopping          bool
 	ttsChannelConfigCache          *ttsChannelConfigCache
 	ttsReadinessCache              *ttsReadinessCache
 	ttsUserVoiceCache              *ttsUserVoiceCache
@@ -580,6 +582,7 @@ func (b *Bot) Stop() {
 	if b.lifecycleCancel != nil {
 		b.lifecycleCancel()
 	}
+	b.markVoiceFeatureShutdownStarted()
 
 	b.cleanupTasksMux.Lock()
 	tasks := make([]*CleanupTask, 0, len(b.cleanupTasks))
@@ -1991,8 +1994,17 @@ func (b *Bot) deleteTTSUserVoice(guildID, userID string) error {
 }
 
 func (b *Bot) currentTTSTargetVoiceChannelID(guildID string) string {
+	if b == nil {
+		return ""
+	}
 	if b.currentTTSTargetVoiceChannelIDFn == nil {
-		return b.getTTSSessionManager().CurrentTargetVoiceChannelID(guildID)
+		b.ttsSessionManagerMux.Lock()
+		manager := b.ttsSessionManager
+		b.ttsSessionManagerMux.Unlock()
+		if manager == nil {
+			return ""
+		}
+		return manager.CurrentTargetVoiceChannelID(guildID)
 	}
 
 	return strings.TrimSpace(b.currentTTSTargetVoiceChannelIDFn(guildID))
@@ -2007,6 +2019,9 @@ func (b *Bot) getTTSSessionManager() *ttsSessionManager {
 	defer b.ttsSessionManagerMux.Unlock()
 
 	if b.ttsSessionManager == nil {
+		if b.isVoiceFeatureShutdownStarted() {
+			return nil
+		}
 		b.ttsSessionManager = newTTSSessionManager(b)
 	}
 
@@ -2060,14 +2075,20 @@ func (b *Bot) shutdownTTSSessionManager() {
 		return
 	}
 
+	b.markVoiceFeatureShutdownStarted()
 	b.ttsSessionManagerMux.Lock()
 	manager := b.ttsSessionManager
-	b.ttsSessionManager = nil
 	b.ttsSessionManagerMux.Unlock()
 
 	if manager != nil {
 		manager.Shutdown()
 	}
+
+	b.ttsSessionManagerMux.Lock()
+	if b.ttsSessionManager == manager {
+		b.ttsSessionManager = nil
+	}
+	b.ttsSessionManagerMux.Unlock()
 }
 
 func (b *Bot) shutdownMusicSessionManager() {
@@ -2075,14 +2096,38 @@ func (b *Bot) shutdownMusicSessionManager() {
 		return
 	}
 
+	b.markVoiceFeatureShutdownStarted()
 	b.musicSessionManagerMux.Lock()
 	manager := b.musicSessionManager
-	b.musicSessionManager = nil
 	b.musicSessionManagerMux.Unlock()
 
 	if manager != nil {
 		manager.Shutdown()
 	}
+
+	b.musicSessionManagerMux.Lock()
+	if b.musicSessionManager == manager {
+		b.musicSessionManager = nil
+	}
+	b.musicSessionManagerMux.Unlock()
+}
+
+func (b *Bot) markVoiceFeatureShutdownStarted() {
+	if b == nil {
+		return
+	}
+	b.voiceFeatureShutdownMux.Lock()
+	b.voiceFeaturesStopping = true
+	b.voiceFeatureShutdownMux.Unlock()
+}
+
+func (b *Bot) isVoiceFeatureShutdownStarted() bool {
+	if b == nil {
+		return true
+	}
+	b.voiceFeatureShutdownMux.RLock()
+	defer b.voiceFeatureShutdownMux.RUnlock()
+	return b.voiceFeaturesStopping
 }
 
 func (b *Bot) shutdownTTSDisgoVoiceManager() {

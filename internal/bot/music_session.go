@@ -65,6 +65,9 @@ func (b *Bot) getMusicSessionManager() *music.SessionManager {
 	b.musicSessionManagerMux.Lock()
 	defer b.musicSessionManagerMux.Unlock()
 	if b.musicSessionManager == nil {
+		if b.isVoiceFeatureShutdownStarted() {
+			return nil
+		}
 		b.musicSessionManager = music.NewSessionManager(func(ctx context.Context, track music.Track) error {
 			return b.playMusicTrack(ctx, track)
 		})
