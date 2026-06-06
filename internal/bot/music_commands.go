@@ -25,8 +25,14 @@ func (b *Bot) handleMusicCommandInvocationHandle(handle commandInteractionHandle
 	switch invocation.LeafName {
 	case "재생":
 		b.handleMusicPlayCommandHandle(handle, ctx, invocation.Options)
-	case "정지", "건너뛰기", "대기열", "현재곡":
-		b.respondWithEmbedHandle(handle, "🎵 음악", musicCommandIdleMessage, musicCommandColor, true)
+	case "정지":
+		b.handleMusicStopCommandHandle(handle, ctx)
+	case "건너뛰기":
+		b.handleMusicSkipCommandHandle(handle, ctx)
+	case "대기열":
+		b.handleMusicQueueCommandHandle(handle, ctx)
+	case "현재곡":
+		b.handleMusicCurrentCommandHandle(handle, ctx)
 	default:
 		b.respondWithEmbedHandle(handle, "❌ 오류", "알 수 없는 음악 명령어입니다.", musicCommandErrorColor, true)
 	}
