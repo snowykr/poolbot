@@ -495,6 +495,26 @@ func (d *Database) ListAllTTSChannelConfigs() ([]*models.TTSChannel, error) {
 	return configs, nil
 }
 
+// GetMusicChannelConfig returns the persisted music channel configuration for one guild.
+func (d *Database) GetMusicChannelConfig(guildID string) (*models.MusicChannel, error) {
+	query := `
+		SELECT id, guild_id, channel_id, config_generation, enabled, created_at, updated_at
+		FROM music_channels
+		WHERE guild_id = $1
+	`
+
+	config := &models.MusicChannel{}
+	if err := scanMusicChannel(d.db.QueryRow(query, guildID), config); err != nil {
+		if err == sql.ErrNoRows {
+			return nil, nil
+		}
+
+		return nil, fmt.Errorf("failed to get music channel config: %w", err)
+	}
+
+	return config, nil
+}
+
 // ListAllTTSRoleGrantGuildIDs returns distinct guild IDs that still hold durable TTS role-grant ownership rows.
 func (d *Database) ListAllTTSRoleGrantGuildIDs() ([]string, error) {
 	rows, err := d.db.Query(`
@@ -730,6 +750,40 @@ func (d *Database) UpsertTTSChannelID(guildID, channelID string) (*models.TTSCha
 	stored := &models.TTSChannelConfig{}
 	if err := scanTTSChannelConfig(d.db.QueryRow(query, guildID, normalizedChannelID), stored); err != nil {
 		return nil, fmt.Errorf("failed to upsert TTS channel ID: %w", err)
+	}
+
+	return stored, nil
+}
+
+// UpsertMusicChannelID updates only the configured music text channel for one guild.
+func (d *Database) UpsertMusicChannelID(guildID, channelID string) (*models.MusicChannelConfig, error) {
+	normalizedChannelID := normalizeTrimmedOptionalString(&channelID)
+
+	query := `
+		INSERT INTO music_channels (guild_id, channel_id, enabled)
+		VALUES ($1, $2, TRUE)
+		ON CONFLICT(guild_id)
+		DO UPDATE SET
+			channel_id = EXCLUDED.channel_id,
+			enabled = TRUE,
+			config_generation = CASE
+				WHEN music_channels.channel_id IS DISTINCT FROM EXCLUDED.channel_id
+					OR music_channels.enabled IS DISTINCT FROM TRUE
+				THEN music_channels.config_generation + 1
+				ELSE music_channels.config_generation
+			END,
+			updated_at = CASE
+				WHEN music_channels.channel_id IS DISTINCT FROM EXCLUDED.channel_id
+					OR music_channels.enabled IS DISTINCT FROM TRUE
+				THEN CURRENT_TIMESTAMP
+				ELSE music_channels.updated_at
+			END
+		RETURNING guild_id, channel_id, config_generation, enabled
+	`
+
+	stored := &models.MusicChannelConfig{}
+	if err := scanMusicChannelConfig(d.db.QueryRow(query, guildID, normalizedChannelID), stored); err != nil {
+		return nil, fmt.Errorf("failed to upsert music channel ID: %w", err)
 	}
 
 	return stored, nil
@@ -1930,6 +1984,41 @@ func scanTTSChannelConfig(scanner rowScanner, config *models.TTSChannelConfig) e
 	config.ExternalBotUserID = nullableStringPtr(externalBotUserID)
 	config.ChatRoleID = nullableStringPtr(chatRoleID)
 
+	return nil
+}
+
+func scanMusicChannel(scanner rowScanner, channel *models.MusicChannel) error {
+	var channelID sql.NullString
+
+	if err := scanner.Scan(
+		&channel.ID,
+		&channel.GuildID,
+		&channelID,
+		&channel.ConfigGeneration,
+		&channel.Enabled,
+		&channel.CreatedAt,
+		&channel.UpdatedAt,
+	); err != nil {
+		return err
+	}
+
+	channel.ChannelID = nullableStringPtr(channelID)
+	return nil
+}
+
+func scanMusicChannelConfig(scanner rowScanner, config *models.MusicChannelConfig) error {
+	var channelID sql.NullString
+
+	if err := scanner.Scan(
+		&config.GuildID,
+		&channelID,
+		&config.ConfigGeneration,
+		&config.Enabled,
+	); err != nil {
+		return err
+	}
+
+	config.ChannelID = nullableStringPtr(channelID)
 	return nil
 }
 

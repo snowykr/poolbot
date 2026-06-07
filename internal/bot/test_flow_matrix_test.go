@@ -57,10 +57,12 @@ func TestFlowMatrixMarkdownTableStructure(t *testing.T) {
 			"sidecar_not_ready",
 			"ffmpeg_failure",
 			"idle_disconnect",
+			"/풀봇 음악 채널",
 			"/풀봇 음악 재생",
+			"MUSIC_DISCORD_TOKEN",
 			"YTDLP_PROXY",
 			"yt-dlp -> ffmpeg -> voice",
-			"voice_channel_conflict",
+			"separate Discord bot account",
 			"Bot.Stop",
 		} {
 			if !strings.Contains(matrix, expected) {

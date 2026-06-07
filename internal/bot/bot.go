@@ -339,9 +339,16 @@ func newBotWithBackend(ctx context.Context, cancel context.CancelFunc, cfg *conf
 // New creates a new Bot instance with the given configuration and database.
 // It initializes the Discord session and sets up event handlers.
 func New(cfg *config.Config, db *database.Database) (*Bot, error) {
-	client, err := newDisgoClientFn(strings.TrimSpace(cfg.DiscordToken), cfg.DiscordLogLevel)
+	discordToken := strings.TrimSpace(cfg.DiscordToken)
+	musicDiscordToken := strings.TrimSpace(cfg.MusicDiscordToken)
+
+	client, err := newDisgoClientFn(discordToken, cfg.DiscordLogLevel)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create Discord client: %w", err)
+	}
+	musicClient, err := newMusicDisgoClientIfConfigured(discordToken, musicDiscordToken, cfg.DiscordLogLevel)
+	if err != nil {
+		return nil, err
 	}
 
 	tz, err := time.LoadLocation(cfg.Timezone)
@@ -359,6 +366,15 @@ func New(cfg *config.Config, db *database.Database) (*Bot, error) {
 	bot := newBotWithBackend(lifecycleCtx, lifecycleCancel, cfg, db, tz, backend)
 	if bundle != nil && bundle.bindHandlers != nil {
 		bundle.bindHandlers(bot)
+	}
+	if musicClient != nil {
+		musicBundle := newDisgoMusicBackendBundle(musicClient)
+		if musicBundle != nil && musicBundle.backend != nil {
+			bot.musicRuntime = musicBundle.backend.runtime
+		}
+		if musicBundle != nil && musicBundle.bindHandlers != nil {
+			musicBundle.bindHandlers(bot)
+		}
 	}
 
 	return bot, nil
@@ -381,6 +397,14 @@ func (b *Bot) Start() error {
 	}
 	if err := runtime.Open(); err != nil {
 		return fmt.Errorf("failed to open Discord session: %w", annotateDiscordSessionOpenError(err))
+	}
+	if b.musicRuntime != nil {
+		if err := b.musicRuntime.Open(); err != nil {
+			if closeErr := runtime.Close(); closeErr != nil {
+				return fmt.Errorf("failed to open music Discord session: %w (also failed to close primary Discord session: %v)", annotateDiscordSessionOpenError(err), closeErr)
+			}
+			return fmt.Errorf("failed to open music Discord session: %w", annotateDiscordSessionOpenError(err))
+		}
 	}
 
 	logger.Info("Bot connected to Discord")
@@ -1768,6 +1792,18 @@ func (b *Bot) upsertTTSUserVoice(guildID, userID, voiceKey string) error {
 	}
 	b.invalidateTTSUserVoiceCache(guildID, userID)
 	return nil
+}
+
+func (b *Bot) upsertMusicChannelID(guildID, channelID string) error {
+	if b.upsertMusicChannelIDFn != nil {
+		return b.upsertMusicChannelIDFn(guildID, channelID)
+	}
+	if b.db == nil {
+		return fmt.Errorf("database is unavailable")
+	}
+
+	_, err := b.db.UpsertMusicChannelID(guildID, channelID)
+	return err
 }
 
 func (b *Bot) deleteTTSUserVoice(guildID, userID string) error {

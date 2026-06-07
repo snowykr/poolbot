@@ -1225,6 +1225,53 @@ func TestGetTTSChannelConfigReturnsGuildScopedRow(t *testing.T) {
 	}
 }
 
+func TestUpsertMusicChannelIDCreatesGuildScopedRow(t *testing.T) {
+	db := newTestDatabase(t)
+
+	stored, err := db.UpsertMusicChannelID("guild-1", " music-channel-1 ")
+	if err != nil {
+		t.Fatalf("UpsertMusicChannelID returned error: %v", err)
+	}
+	if stored.GuildID != "guild-1" || stored.ChannelID == nil || *stored.ChannelID != "music-channel-1" {
+		t.Fatalf("unexpected stored music channel: %+v", stored)
+	}
+	if stored.ConfigGeneration != 1 || !stored.Enabled {
+		t.Fatalf("unexpected stored music channel metadata: %+v", stored)
+	}
+
+	loaded, err := db.GetMusicChannelConfig("guild-1")
+	if err != nil {
+		t.Fatalf("GetMusicChannelConfig returned error: %v", err)
+	}
+	if loaded == nil || loaded.ChannelID == nil || *loaded.ChannelID != "music-channel-1" {
+		t.Fatalf("unexpected loaded music channel: %+v", loaded)
+	}
+}
+
+func TestUpsertMusicChannelIDIncrementsGenerationOnlyWhenChanged(t *testing.T) {
+	db := newTestDatabase(t)
+
+	first, err := db.UpsertMusicChannelID("guild-1", "music-channel-1")
+	if err != nil {
+		t.Fatalf("first UpsertMusicChannelID returned error: %v", err)
+	}
+	same, err := db.UpsertMusicChannelID("guild-1", "music-channel-1")
+	if err != nil {
+		t.Fatalf("same UpsertMusicChannelID returned error: %v", err)
+	}
+	changed, err := db.UpsertMusicChannelID("guild-1", "music-channel-2")
+	if err != nil {
+		t.Fatalf("changed UpsertMusicChannelID returned error: %v", err)
+	}
+
+	if same.ConfigGeneration != first.ConfigGeneration {
+		t.Fatalf("same channel generation = %d, want %d", same.ConfigGeneration, first.ConfigGeneration)
+	}
+	if changed.ConfigGeneration != first.ConfigGeneration+1 {
+		t.Fatalf("changed channel generation = %d, want %d", changed.ConfigGeneration, first.ConfigGeneration+1)
+	}
+}
+
 func TestUpsertTTSRoleGrantUpdatesExistingGrantState(t *testing.T) {
 	db := newTestDatabase(t)
 
@@ -4608,7 +4655,7 @@ func newSharedRepositoryTestContainer(t *testing.T) (postgresTestContainer, func
 func resetRepositoryTestDatabase(t *testing.T, db *sql.DB) {
 	t.Helper()
 
-	if _, err := db.Exec(`TRUNCATE TABLE channels, message_expiries, tts_channels, tts_role_grants, tts_role_grant_recoveries, tts_role_grant_receipts, tts_user_voices RESTART IDENTITY CASCADE`); err != nil {
+	if _, err := db.Exec(`TRUNCATE TABLE channels, message_expiries, music_channels, tts_channels, tts_role_grants, tts_role_grant_recoveries, tts_role_grant_receipts, tts_user_voices RESTART IDENTITY CASCADE`); err != nil {
 		t.Fatalf("failed to reset shared repository test database: %v", err)
 	}
 }

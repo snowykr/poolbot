@@ -91,6 +91,12 @@ func (b *Bot) handlePoolBotCommandInvocationHandle(handle commandInteractionHand
 		}
 
 	case "음악":
+		if invocation.LeafName == "채널" && !b.checkTTSConfigPermissionsContext(ctx) {
+			b.respondWithEmbedHandle(handle, "❌ 권한 없음",
+				ttsConfigPermissionDeniedMessage,
+				0xED4245, true)
+			return
+		}
 		b.handleMusicCommandInvocationHandle(handle, ctx, invocation)
 	}
 }

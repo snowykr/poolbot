@@ -55,8 +55,15 @@ FROM debian:trixie-slim
 
 WORKDIR /app
 
+ARG YTDLP_VERSION=2026.03.17
+ARG YTDLP_SHA256=3bda0968a01cde70d26720653003b28553c71be14dcb2e5f4c24e9921fdad745
+
 RUN apt-get update && \
-    apt-get install -y --no-install-recommends ca-certificates ffmpeg libstdc++6 yt-dlp && \
+    apt-get install -y --no-install-recommends ca-certificates curl ffmpeg libstdc++6 python3 && \
+    curl -fsSL -o /usr/local/bin/yt-dlp "https://github.com/yt-dlp/yt-dlp/releases/download/${YTDLP_VERSION}/yt-dlp" && \
+    echo "${YTDLP_SHA256}  /usr/local/bin/yt-dlp" | sha256sum -c - && \
+    chmod 0755 /usr/local/bin/yt-dlp && \
+    yt-dlp --version && \
     rm -rf /var/lib/apt/lists/*
 
 COPY --from=builder /root/.local/lib /usr/local/lib

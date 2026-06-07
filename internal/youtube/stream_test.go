@@ -31,6 +31,24 @@ func TestStreamCommandPrependsProxyArgs(t *testing.T) {
 	}
 }
 
+func TestBuildStreamArgsDisablesYtDlpCache(t *testing.T) {
+	t.Setenv("YTDLP_PROXY", "")
+
+	args, err := BuildStreamArgs(StreamRequest{
+		URL: "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+	})
+	if err != nil {
+		t.Fatalf("BuildStreamArgs returned error: %v", err)
+	}
+
+	for _, arg := range args {
+		if arg == "--no-cache-dir" {
+			return
+		}
+	}
+	t.Fatalf("BuildStreamArgs = %v, want --no-cache-dir", args)
+}
+
 func TestBuildStreamArgsRejectsUnsupportedURL(t *testing.T) {
 	tests := []struct {
 		name string

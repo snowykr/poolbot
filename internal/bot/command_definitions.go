@@ -118,6 +118,20 @@ func musicCommandGroupDefinition() commandOptionSpec {
 		Options: []commandOptionSpec{
 			{
 				Type:        commandOptionTypeSubCommand,
+				Name:        "채널",
+				Description: "음악 재생용 텍스트 채널을 설정합니다.",
+				Options: []commandOptionSpec{
+					{
+						Type:         commandOptionTypeChannel,
+						Name:         "채널",
+						Description:  "음악 재생용 텍스트 채널을 선택하세요.",
+						Required:     true,
+						ChannelTypes: []commandChannelType{commandChannelTypeGuildText},
+					},
+				},
+			},
+			{
+				Type:        commandOptionTypeSubCommand,
 				Name:        "재생",
 				Description: "YouTube 음악을 검색하거나 URL로 재생합니다.",
 				Options: []commandOptionSpec{

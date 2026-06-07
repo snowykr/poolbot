@@ -8,7 +8,10 @@ import (
 	"poolbot/internal/disgovoice"
 )
 
-var errTTSDisgoVoiceManagerUnavailable = errors.New("tts disgo voice manager is unavailable")
+var (
+	errTTSDisgoVoiceManagerUnavailable   = errors.New("tts disgo voice manager is unavailable")
+	errMusicDisgoVoiceManagerUnavailable = errors.New("music disgo voice manager is unavailable")
+)
 
 type voiceAdapter interface {
 	Join(ctx context.Context, guildID, channelID string, mute, deaf bool) (voiceConnection, error)

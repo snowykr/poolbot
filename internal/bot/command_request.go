@@ -120,6 +120,10 @@ type musicPlayCommandRequest struct {
 	Query string
 }
 
+type musicChannelCommandRequest struct {
+	ChannelID string
+}
+
 func parseDeleteCommandRequest(options []*commandInteractionOption) (deleteCommandRequest, error) {
 	req := deleteCommandRequest{}
 	for _, opt := range options {
@@ -255,6 +259,25 @@ func parseMusicPlayCommandRequest(options []*commandInteractionOption) (musicPla
 	}
 	if req.Query == "" {
 		return req, fmt.Errorf("검색어를 입력해 주세요")
+	}
+	return req, nil
+}
+
+func parseMusicChannelCommandRequest(options []*commandInteractionOption) (musicChannelCommandRequest, error) {
+	req := musicChannelCommandRequest{}
+	for _, opt := range options {
+		if opt.Name != "채널" {
+			continue
+		}
+		value, err := parseCommandOptionStringValue(opt)
+		if err != nil {
+			return req, fmt.Errorf("채널을 찾을 수 없습니다")
+		}
+		req.ChannelID = value
+		break
+	}
+	if req.ChannelID == "" {
+		return req, fmt.Errorf("채널을 찾을 수 없습니다")
 	}
 	return req, nil
 }

@@ -31,6 +31,7 @@ func (b *Bot) Stop() {
 	b.ttsAccessInterestedGuildsMux.Unlock()
 
 	b.shutdownMusicSessionManager()
+	b.shutdownMusicDisgoVoiceManager()
 	b.shutdownTTSSessionManager()
 	b.shutdownTTSDisgoVoiceManager()
 
@@ -45,6 +46,11 @@ func (b *Bot) Stop() {
 	} else if b.runtime != nil {
 		if err := b.runtime.Close(); err != nil {
 			logger.Error("Failed to close Discord runtime: %v", err)
+		}
+	}
+	if b.musicRuntime != nil {
+		if err := b.musicRuntime.Close(); err != nil {
+			logger.Error("Failed to close music Discord runtime: %v", err)
 		}
 	}
 	logger.Info("Bot disconnected from Discord")

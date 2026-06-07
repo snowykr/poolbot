@@ -49,7 +49,7 @@ func (b *Bot) runMusicPlayback(ctx context.Context, req musicPlaybackRequest) er
 		return fmt.Errorf("music playback opus stream is nil")
 	}
 
-	adapter := b.ttsVoiceAdapter()
+	adapter := b.musicVoiceAdapter()
 	if adapter == nil {
 		return fmt.Errorf("music voice adapter is unavailable")
 	}

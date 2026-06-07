@@ -2,8 +2,6 @@ package bot
 
 import (
 	"context"
-	"errors"
-	"strings"
 	"testing"
 	"time"
 
@@ -57,7 +55,7 @@ func TestMusicCommandPlayKeepsPlaybackAliveAfterCommandContextReturns(t *testing
 	close(release)
 }
 
-func TestMusicCommandPlayRejectsActiveTTSVoiceChannelConflict(t *testing.T) {
+func TestMusicCommandPlayAllowsActiveTTSVoiceChannelConflict(t *testing.T) {
 	b := &Bot{}
 	b.currentTTSTargetVoiceChannelIDFn = func(string) string { return "voice-2" }
 	b.currentMusicUserVoiceChannelIDFn = func(_, _ string) string {
@@ -66,8 +64,9 @@ func TestMusicCommandPlayRejectsActiveTTSVoiceChannelConflict(t *testing.T) {
 	b.resolveMusicTrackFn = func(_ context.Context, _ musicResolveRequest) (music.Track, error) {
 		return music.Track{URL: "https://www.youtube.com/watch?v=track", Title: "track"}, nil
 	}
-	b.playMusicTrackFn = func(context.Context, music.Track) error {
-		t.Fatal("playback must not start for a TTS voice-channel conflict")
+	var enqueued bool
+	b.enqueueMusicTrackFn = func(context.Context, string, music.Track) error {
+		enqueued = true
 		return nil
 	}
 	b.interactionRespondHandleFn = func(commandInteractionHandle, commandMessageSpec, commandInteractionResponseType) error {
@@ -75,23 +74,28 @@ func TestMusicCommandPlayRejectsActiveTTSVoiceChannelConflict(t *testing.T) {
 	}
 
 	title, description := runMusicPolicyCommand(t, b)
-	if title != "❌ 오류" || !strings.Contains(description, "다른 음성 채널") {
-		t.Fatalf("expected voice-channel conflict rejection, got %q %q", title, description)
+	if title != "🎵 대기열 추가" || description != "track" {
+		t.Fatalf("expected queue confirmation, got %q %q", title, description)
+	}
+	if !enqueued {
+		t.Fatal("expected music enqueue while TTS uses a separate bot")
 	}
 }
 
-func TestMusicCommandPlayRejectsActiveTTSVoiceChannelEvenWhenSameChannel(t *testing.T) {
+func TestMusicCommandPlayAllowsActiveTTSVoiceChannelEvenWhenSameChannel(t *testing.T) {
 	b := &Bot{}
 	b.currentTTSTargetVoiceChannelIDFn = func(string) string { return "voice-1" }
 	b.currentMusicUserVoiceChannelIDFn = func(_, _ string) string {
 		return "voice-1"
 	}
+	var resolved bool
 	b.resolveMusicTrackFn = func(_ context.Context, _ musicResolveRequest) (music.Track, error) {
-		t.Fatal("metadata resolution must not start while TTS owns voice")
-		return music.Track{}, nil
+		resolved = true
+		return music.Track{URL: "https://www.youtube.com/watch?v=track", Title: "track"}, nil
 	}
+	var enqueued bool
 	b.enqueueMusicTrackFn = func(context.Context, string, music.Track) error {
-		t.Fatal("music enqueue must not run while TTS owns voice")
+		enqueued = true
 		return nil
 	}
 	b.interactionRespondHandleFn = func(commandInteractionHandle, commandMessageSpec, commandInteractionResponseType) error {
@@ -99,12 +103,15 @@ func TestMusicCommandPlayRejectsActiveTTSVoiceChannelEvenWhenSameChannel(t *test
 	}
 
 	title, description := runMusicPolicyCommand(t, b)
-	if title != "❌ 오류" || !strings.Contains(description, "다른 음성 채널") {
-		t.Fatalf("expected voice ownership rejection, got %q %q", title, description)
+	if title != "🎵 대기열 추가" || description != "track" {
+		t.Fatalf("expected queue confirmation, got %q %q", title, description)
+	}
+	if !resolved || !enqueued {
+		t.Fatalf("expected resolve/enqueue while TTS uses a separate bot, resolved=%t enqueued=%t", resolved, enqueued)
 	}
 }
 
-func TestTTSEnqueueRejectsActiveMusicVoiceOwnershipEvenWhenSameChannel(t *testing.T) {
+func TestTTSEnqueueAllowsActiveMusicVoiceOwnershipEvenWhenSameChannel(t *testing.T) {
 	b := newMusicTTSVoiceLockBot()
 	defer b.Stop()
 
@@ -136,8 +143,8 @@ func TestTTSEnqueueRejectsActiveMusicVoiceOwnershipEvenWhenSameChannel(t *testin
 		ConfigGeneration:     1,
 		NormalizedText:       "hello",
 	})
-	if !errors.Is(err, errTTSVoiceChannelConflict) {
-		t.Fatalf("TTS enqueue error = %v, want errTTSVoiceChannelConflict", err)
+	if err != nil {
+		t.Fatalf("TTS enqueue returned error while music uses a separate bot: %v", err)
 	}
 }
 

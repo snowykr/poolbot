@@ -16,6 +16,14 @@ import (
 // ErrUnsupportedURL reports a URL outside the supported YouTube host set.
 var ErrUnsupportedURL = errors.New("unsupported youtube URL")
 
+// ErrPlaylistURLUnsupported reports playlist URLs, which music playback does not
+// support while it resolves only one track per command.
+var ErrPlaylistURLUnsupported = errors.New("youtube playlist URL unsupported")
+
+// ErrBotVerificationRequired reports YouTube rejecting yt-dlp as automated
+// traffic and asking for sign-in or cookies.
+var ErrBotVerificationRequired = errors.New("youtube bot verification required")
+
 // Metadata contains the resolved YouTube track details used by music playback.
 type Metadata struct {
 	URL       string
@@ -78,7 +86,7 @@ func ResolveMetadata(ctx context.Context, query string, command MetadataCommand)
 		if message == "" {
 			message = err.Error()
 		}
-		return Metadata{}, fmt.Errorf("yt-dlp metadata: %s", message)
+		return Metadata{}, classifyMetadataCommandError(message)
 	}
 
 	var payload metadataPayload
@@ -105,6 +113,20 @@ func ResolveMetadata(ctx context.Context, query string, command MetadataCommand)
 	return metadata, nil
 }
 
+func classifyMetadataCommandError(message string) error {
+	metadataErr := fmt.Errorf("yt-dlp metadata: %s", message)
+	if isBotVerificationMessage(message) {
+		return fmt.Errorf("%w: %w", ErrBotVerificationRequired, metadataErr)
+	}
+	return metadataErr
+}
+
+func isBotVerificationMessage(message string) bool {
+	normalized := strings.ToLower(message)
+	return strings.Contains(normalized, "sign in to confirm") &&
+		strings.Contains(normalized, "not a bot")
+}
+
 func metadataTarget(query string) (string, error) {
 	trimmed := strings.TrimSpace(query)
 	if trimmed == "" {
@@ -114,9 +136,61 @@ func metadataTarget(query string) (string, error) {
 		if err := validateYouTubeURL(trimmed); err != nil {
 			return "", err
 		}
+		if isPlaylistURL(trimmed) {
+			return "", ErrPlaylistURLUnsupported
+		}
 		return trimmed, nil
 	}
 	return "ytsearch1:" + trimmed, nil
+}
+
+func isPlaylistURL(raw string) bool {
+	parsed, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil {
+		return false
+	}
+	path := strings.TrimRight(strings.ToLower(parsed.EscapedPath()), "/")
+	if path == "/playlist" {
+		return true
+	}
+	values := parsed.Query()
+	if values.Get("list") == "" || values.Get("v") != "" || isYouTubeSingleVideoPath(parsed) {
+		return false
+	}
+	return true
+}
+
+func isYouTubeSingleVideoPath(parsed *url.URL) bool {
+	host := strings.TrimPrefix(strings.ToLower(parsed.Hostname()), "www.")
+	path := strings.Trim(strings.ToLower(parsed.EscapedPath()), "/")
+	if host == "youtu.be" {
+		return path != "" && !strings.Contains(path, "/")
+	}
+	switch {
+	case hasSingleVideoPathID(path, "shorts"):
+		return true
+	case hasSingleVideoPathID(path, "live"):
+		return true
+	case hasSingleVideoPathID(path, "embed"):
+		id := singleVideoPathID(path, "embed")
+		return id != "videoseries"
+	case hasSingleVideoPathID(path, "v"):
+		return true
+	default:
+		return false
+	}
+}
+
+func hasSingleVideoPathID(path, prefix string) bool {
+	return singleVideoPathID(path, prefix) != ""
+}
+
+func singleVideoPathID(path, prefix string) string {
+	id, ok := strings.CutPrefix(path, prefix+"/")
+	if !ok || id == "" || strings.Contains(id, "/") {
+		return ""
+	}
+	return id
 }
 
 func validateYouTubeURL(raw string) error {

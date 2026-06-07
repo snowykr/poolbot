@@ -62,8 +62,13 @@ services:
       - DATABASE_SSLMODE=${DATABASE_SSLMODE:-disable}
       - LOG_LEVEL=${LOG_LEVEL:-info}
       - DISCORD_LOG_LEVEL=${DISCORD_LOG_LEVEL:-info}
+      - MUSIC_DISCORD_TOKEN=${MUSIC_DISCORD_TOKEN:-}
+      - YTDLP_PROXY=${YTDLP_PROXY:-}
+      - XDG_CACHE_HOME=/tmp/.cache
       - TTS_SYNTH_BASE_URL=http://poolbot_tts:8080
       - TTS_FORCE_VOICE_RECONNECT=${TTS_FORCE_VOICE_RECONNECT:-false}
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     networks:
       - poolbot_network
     working_dir: /app

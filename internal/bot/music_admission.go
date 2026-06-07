@@ -1,24 +1,50 @@
 package bot
 
 import (
+	"errors"
 	"fmt"
 	"strings"
-
-	"poolbot/internal/music"
 )
 
 const maxMusicMetadataResolutionsPerGuild = 1
+
+var errMusicDiscordTokenUnconfigured = errors.New("MUSIC_DISCORD_TOKEN is required for music playback")
+
+func (b *Bot) musicPlaybackConfigured() bool {
+	return b != nil && (b.musicRuntime != nil || b.musicDisgoVoiceManager != nil || b.newMusicVoiceAdapterFn != nil || b.enqueueMusicTrackFn != nil || b.playMusicTrackFn != nil)
+}
+func (b *Bot) musicPlaybackOverrideConfigured() bool {
+	return b != nil && (b.newMusicVoiceAdapterFn != nil || b.enqueueMusicTrackFn != nil || b.playMusicTrackFn != nil)
+}
+
+func (b *Bot) ensureMusicVoiceReady() error {
+	if b == nil {
+		return errMusicDisgoVoiceManagerUnavailable
+	}
+	if b.musicPlaybackOverrideConfigured() {
+		return nil
+	}
+	if b.getMusicDisgoVoiceManager() != nil {
+		return nil
+	}
+	if err := b.initMusicDisgoVoiceManager(); err != nil {
+		return err
+	}
+	if b.getMusicDisgoVoiceManager() == nil {
+		return errMusicDisgoVoiceManagerUnavailable
+	}
+	return nil
+}
 
 func (b *Bot) canAcceptMusicTrack(guildID, voiceChannelID string) error {
 	if b == nil {
 		return fmt.Errorf("music session manager is unavailable")
 	}
-	unlock := b.lockVoiceFeatureAdmission()
-	defer unlock()
-
-	lockedTTSVoiceChannelID := b.currentTTSTargetVoiceChannelID(guildID)
-	if lockedTTSVoiceChannelID != "" {
-		return music.ErrVoiceChannelConflict
+	if !b.musicPlaybackConfigured() {
+		return errMusicDiscordTokenUnconfigured
+	}
+	if err := b.ensureMusicVoiceReady(); err != nil {
+		return err
 	}
 	manager := b.getMusicSessionManager()
 	if manager == nil {

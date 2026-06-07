@@ -45,7 +45,7 @@ func TestPlayMusicTrackLiveYtDlpProxyCanary(t *testing.T) {
 		cancelAfterFrames: 3,
 		cancel:            cancel,
 	}
-	b := &Bot{newTTSVoiceAdapterFn: func() voiceAdapter {
+	b := &Bot{newMusicVoiceAdapterFn: func() voiceAdapter {
 		return &recordingMusicVoiceAdapter{conn: conn}
 	}}
 

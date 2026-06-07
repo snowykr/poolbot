@@ -2,11 +2,16 @@ package bot
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
+	"net/url"
+	"sort"
 	"strings"
 	"time"
 
+	"poolbot/internal/logger"
 	"poolbot/internal/music"
 	"poolbot/internal/youtube"
 )
@@ -32,6 +37,8 @@ type musicResolveRequest struct {
 
 func (b *Bot) handleMusicCommandInvocationHandle(handle commandInteractionHandle, ctx poolBotInteractionContext, invocation poolBotCommandInvocation) {
 	switch invocation.LeafName {
+	case "채널":
+		b.handleMusicChannelCommandHandle(handle, ctx, invocation.Options)
 	case "재생":
 		b.handleMusicPlayCommandHandle(handle, ctx, invocation.Options)
 	case "정지":
@@ -45,6 +52,32 @@ func (b *Bot) handleMusicCommandInvocationHandle(handle commandInteractionHandle
 	default:
 		b.respondWithEmbedHandle(handle, "❌ 오류", "알 수 없는 음악 명령어입니다.", musicCommandErrorColor, true)
 	}
+}
+
+func (b *Bot) handleMusicChannelCommandHandle(handle commandInteractionHandle, ctx poolBotInteractionContext, options []*commandInteractionOption) {
+	if err := b.respondInteractionDeferredHandle(handle); err != nil {
+		b.respondWithEmbedHandle(handle, "❌ 오류", "명령어 처리 중 오류가 발생했습니다.", musicCommandErrorColor, true)
+		return
+	}
+
+	req, err := parseMusicChannelCommandRequest(options)
+	if err != nil {
+		b.followUpWithEmbedHandle(handle, "❌ 오류", err.Error(), musicCommandErrorColor)
+		return
+	}
+
+	channel, err := b.getChannel(req.ChannelID)
+	if err != nil || !channelIsGuildText(channel) || strings.TrimSpace(channel.GuildID) != strings.TrimSpace(ctx.GuildID) {
+		b.followUpWithEmbedHandle(handle, "❌ 오류", "채널을 찾을 수 없습니다.", musicCommandErrorColor)
+		return
+	}
+	if err := b.upsertMusicChannelID(channel.GuildID, channel.ID); err != nil {
+		logger.Error("Failed to save music channel config for guild %s: %v", channel.GuildID, err)
+		b.followUpWithEmbedHandle(handle, "❌ 오류", "음악 채널 설정을 저장하지 못했습니다.", musicCommandErrorColor)
+		return
+	}
+
+	b.followUpWithEmbedHandle(handle, "🎵 음악 채널 설정 완료", fmt.Sprintf("**선택한 채널**: %s\n\n설정이 저장되었습니다.", channel.Mention()), musicCommandColor)
 }
 
 func (b *Bot) handleMusicPlayCommandHandle(handle commandInteractionHandle, ctx poolBotInteractionContext, options []*commandInteractionOption) {
@@ -65,6 +98,10 @@ func (b *Bot) handleMusicPlayCommandHandle(handle commandInteractionHandle, ctx 
 	if err := b.respondInteractionDeferredHandle(handle); err != nil {
 		return
 	}
+	if !b.musicPlaybackConfigured() {
+		b.followUpWithEmbedHandle(handle, "❌ 오류", "음악 재생 봇이 설정되어 있지 않습니다. MUSIC_DISCORD_TOKEN을 설정해 주세요.", musicCommandErrorColor)
+		return
+	}
 	if err := b.canAcceptMusicTrack(ctx.GuildID, voiceChannelID); err != nil {
 		b.followUpWithEmbedHandle(handle, "❌ 오류", musicAdmissionErrorMessage(err), musicCommandErrorColor)
 		return
@@ -78,9 +115,15 @@ func (b *Bot) handleMusicPlayCommandHandle(handle commandInteractionHandle, ctx 
 
 	commandCtx, cancel := context.WithTimeout(b.musicCommandContext(), musicMetadataTimeout)
 	defer cancel()
+	metadataStartedAt := time.Now()
+	queryKind := musicQueryLogKind(req.Query)
+	queryFingerprint := musicQueryFingerprint(req.Query)
+	logger.Info("event=%q action=%q outcome=%q guild_id=%q user_id=%q voice_channel_id=%q query_kind=%q query_length=%q query_fingerprint=%q", "music_command", "play", "metadata_start", ctx.GuildID, ctx.MemberUserID, voiceChannelID, queryKind, fmt.Sprintf("%d", len(strings.TrimSpace(req.Query))), queryFingerprint)
 	track, err := b.resolveMusicTrack(commandCtx, musicResolveRequest{Query: req.Query, RequestedByID: ctx.MemberUserID})
 	if err != nil {
-		b.followUpWithEmbedHandle(handle, "❌ 오류", "노래 정보를 가져오지 못했습니다.", musicCommandErrorColor)
+		durationMS := time.Since(metadataStartedAt).Milliseconds()
+		logger.Warn("event=%q action=%q outcome=%q guild_id=%q user_id=%q voice_channel_id=%q query_kind=%q query_fingerprint=%q duration_ms=%q error=%q", "music_command", "play", "metadata_failure", ctx.GuildID, ctx.MemberUserID, voiceChannelID, queryKind, queryFingerprint, fmt.Sprintf("%d", durationMS), sanitizeMusicCommandErrorForLog(err, req.Query))
+		b.followUpWithEmbedHandle(handle, "❌ 오류", musicMetadataErrorMessage(err), musicCommandErrorColor)
 		return
 	}
 	if err := validateMusicTrackPolicy(track); err != nil {
@@ -94,6 +137,7 @@ func (b *Bot) handleMusicPlayCommandHandle(handle commandInteractionHandle, ctx 
 		b.followUpWithEmbedHandle(handle, "❌ 오류", musicAdmissionErrorMessage(err), musicCommandErrorColor)
 		return
 	}
+	logger.Info("event=%q action=%q outcome=%q guild_id=%q user_id=%q voice_channel_id=%q query_kind=%q query_fingerprint=%q duration_ms=%q", "music_command", "play", "queued", ctx.GuildID, ctx.MemberUserID, voiceChannelID, queryKind, queryFingerprint, fmt.Sprintf("%d", time.Since(metadataStartedAt).Milliseconds()))
 	b.followUpWithEmbedHandle(handle, "🎵 대기열 추가", track.Title, musicCommandColor)
 }
 
@@ -149,8 +193,22 @@ func musicTrackPolicyErrorMessage(err error) string {
 	}
 }
 
+func musicMetadataErrorMessage(err error) string {
+	if errors.Is(err, youtube.ErrPlaylistURLUnsupported) {
+		return "플레이리스트 링크는 아직 지원하지 않습니다. 단일 영상 URL이나 검색어를 입력해 주세요."
+	}
+	if errors.Is(err, youtube.ErrBotVerificationRequired) {
+		return "YouTube에서 자동화된 요청으로 판단해 노래 정보를 차단했습니다. 다른 영상이나 검색어를 시도해 주세요."
+	}
+	return "노래 정보를 가져오지 못했습니다."
+}
+
 func musicAdmissionErrorMessage(err error) string {
 	switch {
+	case errors.Is(err, errMusicDiscordTokenUnconfigured):
+		return "음악 재생을 사용하려면 MUSIC_DISCORD_TOKEN을 설정해 주세요."
+	case errors.Is(err, errMusicDisgoVoiceManagerUnavailable):
+		return "음악 재생 봇이 아직 준비 중입니다. 잠시 후 다시 시도해 주세요."
 	case errors.Is(err, music.ErrVoiceChannelConflict):
 		return "이미 다른 음성 채널에서 재생 중입니다."
 	case errors.Is(err, music.ErrQueueFull):
@@ -158,6 +216,189 @@ func musicAdmissionErrorMessage(err error) string {
 	default:
 		return "대기열에 추가하지 못했습니다."
 	}
+}
+
+func musicQueryLogKind(query string) string {
+	trimmed := strings.TrimSpace(query)
+	if trimmed == "" {
+		return "empty"
+	}
+	if !strings.HasPrefix(trimmed, "http://") && !strings.HasPrefix(trimmed, "https://") {
+		return "search"
+	}
+	parsed, err := url.Parse(trimmed)
+	if err != nil {
+		return "url"
+	}
+	path := strings.TrimRight(strings.ToLower(parsed.EscapedPath()), "/")
+	values := parsed.Query()
+	if path == "/playlist" || (values.Get("list") != "" && values.Get("v") == "" && !isYouTubeSingleVideoLogPath(parsed)) {
+		return "youtube_playlist"
+	}
+	return "youtube_url"
+}
+
+func isYouTubeSingleVideoLogPath(parsed *url.URL) bool {
+	host := strings.TrimPrefix(strings.ToLower(parsed.Hostname()), "www.")
+	path := strings.Trim(strings.ToLower(parsed.EscapedPath()), "/")
+	if host == "youtu.be" {
+		return path != "" && !strings.Contains(path, "/")
+	}
+	switch {
+	case hasSingleVideoLogPathID(path, "shorts"):
+		return true
+	case hasSingleVideoLogPathID(path, "live"):
+		return true
+	case hasSingleVideoLogPathID(path, "embed"):
+		id := singleVideoLogPathID(path, "embed")
+		return id != "videoseries"
+	case hasSingleVideoLogPathID(path, "v"):
+		return true
+	default:
+		return false
+	}
+}
+
+func hasSingleVideoLogPathID(path, prefix string) bool {
+	return singleVideoLogPathID(path, prefix) != ""
+}
+
+func singleVideoLogPathID(path, prefix string) string {
+	id, ok := strings.CutPrefix(path, prefix+"/")
+	if !ok || id == "" || strings.Contains(id, "/") {
+		return ""
+	}
+	return id
+}
+
+func musicQueryFingerprint(query string) string {
+	trimmed := strings.TrimSpace(query)
+	if trimmed == "" {
+		return ""
+	}
+	sum := sha256.Sum256([]byte(trimmed))
+	return hex.EncodeToString(sum[:])[:16]
+}
+
+func sanitizeMusicCommandErrorForLog(err error, query string) string {
+	if err == nil {
+		return ""
+	}
+	message := strings.TrimSpace(err.Error())
+	message = strings.ReplaceAll(message, "\n", " ")
+	message = strings.ReplaceAll(message, "\r", " ")
+
+	trimmedQuery := strings.TrimSpace(query)
+	if trimmedQuery != "" {
+		message = strings.ReplaceAll(message, trimmedQuery, "<music_query>")
+		if parsed, parseErr := url.Parse(trimmedQuery); parseErr == nil {
+			for _, value := range musicQueryParamLogValues(parsed) {
+				message = strings.ReplaceAll(message, value, "<query_value>")
+			}
+			for _, value := range musicQueryPathLogValues(parsed) {
+				message = strings.ReplaceAll(message, value, "<path_value>")
+			}
+		}
+	}
+	const maxLogErrorLength = 500
+	if len(message) > maxLogErrorLength {
+		return message[:maxLogErrorLength] + "...<truncated>"
+	}
+	return message
+}
+
+func musicQueryParamLogValues(parsed *url.URL) []string {
+	values := make([]string, 0)
+	for _, rawPart := range strings.Split(parsed.RawQuery, "&") {
+		if rawPart == "" {
+			continue
+		}
+		_, rawValue, ok := strings.Cut(rawPart, "=")
+		if !ok {
+			continue
+		}
+		values = append(values, queryLogValueVariants(rawValue)...)
+	}
+	for _, queryValues := range parsed.Query() {
+		for _, value := range queryValues {
+			values = append(values, queryLogValueVariants(value)...)
+		}
+	}
+	return uniqueLogValuesByLength(values)
+}
+
+func queryLogValueVariants(value string) []string {
+	if value == "" {
+		return nil
+	}
+	values := []string{value}
+	if unescaped, err := url.QueryUnescape(value); err == nil && unescaped != "" {
+		values = append(values, unescaped)
+	}
+	if escaped := url.QueryEscape(value); escaped != "" {
+		values = append(values, escaped)
+		if percentSpaceEscaped := strings.ReplaceAll(escaped, "+", "%20"); percentSpaceEscaped != escaped {
+			values = append(values, percentSpaceEscaped)
+		}
+	}
+	return values
+}
+
+func musicQueryPathLogValues(parsed *url.URL) []string {
+	host := strings.TrimPrefix(strings.ToLower(parsed.Hostname()), "www.")
+	escapedPath := strings.Trim(parsed.EscapedPath(), "/")
+	if escapedPath == "" {
+		return nil
+	}
+	if host == "youtu.be" && !strings.Contains(escapedPath, "/") {
+		return pathLogValueVariants(escapedPath)
+	}
+	segments := strings.Split(escapedPath, "/")
+	if len(segments) != 2 {
+		return nil
+	}
+	prefix := strings.ToLower(segments[0])
+	switch prefix {
+	case "shorts", "live", "v":
+		return pathLogValueVariants(segments[1])
+	case "embed":
+		if strings.EqualFold(segments[1], "videoseries") {
+			return nil
+		}
+		return pathLogValueVariants(segments[1])
+	default:
+		return nil
+	}
+}
+
+func pathLogValueVariants(escaped string) []string {
+	if escaped == "" {
+		return nil
+	}
+	values := []string{escaped}
+	if unescaped, err := url.PathUnescape(escaped); err == nil && unescaped != "" && unescaped != escaped {
+		values = append(values, unescaped)
+	}
+	return values
+}
+
+func uniqueLogValuesByLength(values []string) []string {
+	seen := make(map[string]struct{}, len(values))
+	unique := make([]string, 0, len(values))
+	for _, value := range values {
+		if value == "" {
+			continue
+		}
+		if _, ok := seen[value]; ok {
+			continue
+		}
+		seen[value] = struct{}{}
+		unique = append(unique, value)
+	}
+	sort.SliceStable(unique, func(i, j int) bool {
+		return len(unique[i]) > len(unique[j])
+	})
+	return unique
 }
 
 func parseMusicDuration(value string) (time.Duration, bool) {

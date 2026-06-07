@@ -44,6 +44,105 @@ func TestResolveMetadataRejectsResolvedNonYouTubeURL(t *testing.T) {
 	}
 }
 
+func TestResolveMetadataRejectsPlaylistURLBeforeYtDlp(t *testing.T) {
+	called := false
+	_, err := ResolveMetadata(context.Background(), "https://music.youtube.com/playlist?list=PLFgquLnL59alCl_2TQvOiD5Vgm1hCaGSI", MetadataCommand{
+		CommandContext: func(ctx context.Context, name string, args ...string) *exec.Cmd {
+			called = true
+			return metadataCommandOutput(`{"webpage_url":"https://www.youtube.com/watch?v=unexpected","title":"unexpected"}`)(ctx, name, args...)
+		},
+	})
+	if !errors.Is(err, ErrPlaylistURLUnsupported) {
+		t.Fatalf("ResolveMetadata error = %v, want ErrPlaylistURLUnsupported", err)
+	}
+	if called {
+		t.Fatal("playlist URL should be rejected before running yt-dlp")
+	}
+}
+
+func TestResolveMetadataAcceptsYoutuBeVideoWithPlaylistContext(t *testing.T) {
+	called := false
+	metadata, err := ResolveMetadata(context.Background(), "https://youtu.be/dQw4w9WgXcQ?list=PLFgquLnL59alCl_2TQvOiD5Vgm1hCaGSI", MetadataCommand{
+		CommandContext: func(ctx context.Context, name string, args ...string) *exec.Cmd {
+			called = true
+			return metadataCommandOutput(`{"webpage_url":"https://youtu.be/dQw4w9WgXcQ","title":"ok"}`)(ctx, name, args...)
+		},
+	})
+	if err != nil {
+		t.Fatalf("ResolveMetadata returned error: %v", err)
+	}
+	if !called {
+		t.Fatal("youtu.be video URL with playlist context should still resolve through yt-dlp")
+	}
+	if metadata.URL != "https://youtu.be/dQw4w9WgXcQ" {
+		t.Fatalf("metadata URL = %q", metadata.URL)
+	}
+}
+
+func TestResolveMetadataAcceptsSingleVideoPathsWithPlaylistContext(t *testing.T) {
+	tests := []string{
+		"https://www.youtube.com/shorts/dQw4w9WgXcQ?list=PLFgquLnL59alCl_2TQvOiD5Vgm1hCaGSI",
+		"https://www.youtube.com/live/dQw4w9WgXcQ?list=PLFgquLnL59alCl_2TQvOiD5Vgm1hCaGSI",
+		"https://www.youtube.com/embed/dQw4w9WgXcQ?list=PLFgquLnL59alCl_2TQvOiD5Vgm1hCaGSI",
+		"https://www.youtube.com/v/dQw4w9WgXcQ?list=PLFgquLnL59alCl_2TQvOiD5Vgm1hCaGSI",
+	}
+
+	for _, query := range tests {
+		t.Run(query, func(t *testing.T) {
+			called := false
+			_, err := ResolveMetadata(context.Background(), query, MetadataCommand{
+				CommandContext: func(ctx context.Context, name string, args ...string) *exec.Cmd {
+					called = true
+					return metadataCommandOutput(`{"webpage_url":"https://www.youtube.com/watch?v=dQw4w9WgXcQ","title":"ok"}`)(ctx, name, args...)
+				},
+			})
+			if err != nil {
+				t.Fatalf("ResolveMetadata returned error: %v", err)
+			}
+			if !called {
+				t.Fatal("single-video URL with playlist context should still resolve through yt-dlp")
+			}
+		})
+	}
+}
+
+func TestResolveMetadataRejectsNonVideoPathWithPlaylistContext(t *testing.T) {
+	tests := []string{
+		"https://www.youtube.com/@channel?list=PLFgquLnL59alCl_2TQvOiD5Vgm1hCaGSI",
+		"https://www.youtube.com/embed/videoseries?list=PLFgquLnL59alCl_2TQvOiD5Vgm1hCaGSI",
+	}
+
+	for _, query := range tests {
+		t.Run(query, func(t *testing.T) {
+			called := false
+			_, err := ResolveMetadata(context.Background(), query, MetadataCommand{
+				CommandContext: func(ctx context.Context, name string, args ...string) *exec.Cmd {
+					called = true
+					return metadataCommandOutput(`{"webpage_url":"https://www.youtube.com/watch?v=unexpected","title":"unexpected"}`)(ctx, name, args...)
+				},
+			})
+			if !errors.Is(err, ErrPlaylistURLUnsupported) {
+				t.Fatalf("ResolveMetadata error = %v, want ErrPlaylistURLUnsupported", err)
+			}
+			if called {
+				t.Fatal("non-video URL with playlist context should be rejected before running yt-dlp")
+			}
+		})
+	}
+}
+
+func TestResolveMetadataClassifiesBotVerificationFailure(t *testing.T) {
+	_, err := ResolveMetadata(context.Background(), "https://www.youtube.com/watch?v=lHPqA88uJaw", MetadataCommand{
+		CommandContext: metadataCommandFailure("ERROR: [youtube] lHPqA88uJaw: Sign in to confirm you’re not a bot. Use --cookies-from-browser or --cookies for the authentication."),
+	})
+	if !errors.Is(err, ErrBotVerificationRequired) {
+		t.Fatalf("ResolveMetadata error = %v, want ErrBotVerificationRequired", err)
+	}
+	if !strings.Contains(err.Error(), "yt-dlp metadata") {
+		t.Fatalf("ResolveMetadata error = %v, want yt-dlp context", err)
+	}
+}
+
 func TestResolveMetadataAcceptsYouTubeHostsAndSearchTargets(t *testing.T) {
 	var gotArgs []string
 	metadata, err := ResolveMetadata(context.Background(), "lofi", MetadataCommand{
@@ -90,5 +189,11 @@ func TestResolveMetadataPassesProxyArgsToYtDlpCommand(t *testing.T) {
 func metadataCommandOutput(stdout string) func(context.Context, string, ...string) *exec.Cmd {
 	return func(ctx context.Context, _ string, _ ...string) *exec.Cmd {
 		return exec.CommandContext(ctx, "/bin/sh", "-c", "cat <<'JSON'\n"+stdout+"\nJSON")
+	}
+}
+
+func metadataCommandFailure(stderr string) func(context.Context, string, ...string) *exec.Cmd {
+	return func(ctx context.Context, _ string, _ ...string) *exec.Cmd {
+		return exec.CommandContext(ctx, "/bin/sh", "-c", "cat >&2 <<'ERR'\n"+stderr+"\nERR\nexit 1")
 	}
 }

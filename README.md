@@ -65,6 +65,7 @@ echo "DATABASE_PASSWORD=$(openssl rand -base64 32)" >> .env
 ```env
 # Discord Bot Token
 DISCORD_TOKEN=your_discord_bot_token_here
+MUSIC_DISCORD_TOKEN=your_music_discord_bot_token_here
 
 # PostgreSQL Database Configuration
 DATABASE_HOST=poolbot_postgresql  # Docker 사용 시
@@ -85,6 +86,7 @@ TZ=Asia/Seoul
 - poolbot과 poolbot_postgresql 컨테이너는 격리된 Docker 네트워크에서만 통신하므로, 같은 비밀번호를 두 컨테이너 모두에 설정하면 됩니다.
 - `DATABASE_SSLMODE=disable`는 Docker 환경에서 권장됩니다. 두 컨테이너가 격리된 브리지 네트워크 내에서만 통신하므로 SSL 암호화가 불필요하며, 오히려 성능 오버헤드만 추가됩니다.
 - 외부 PostgreSQL 서버(AWS RDS, Google Cloud SQL 등)를 사용하는 경우에만 `DATABASE_SSLMODE=require`로 변경하세요.
+- 음악 재생을 TTS와 별도 Discord 봇 계정으로 분리하려면 `MUSIC_DISCORD_TOKEN`에 두 번째 봇 토큰을 설정하세요. 이 값은 `DISCORD_TOKEN`과 같으면 안 됩니다.
 
 ### 3-A. Docker를 사용한 실행 (권장)
 
@@ -567,6 +569,31 @@ PoolBot 자신을 선택하면 PoolBot이 음성 채널에 참여하여 TTS를 �
 - `LOG_LEVEL=debug` 상태에서 `event="tts_admission" outcome="drop" reason="selected_bot_external"` 가 보이면, 현재 길드 설정의 선택된 TTS 봇이 PoolBot 자신이 아니라는 뜻입니다. `/풀봇 tts 봇` 에서 PoolBot 자신을 다시 선택했는지, 그리고 저장된 선택값이 실제 실행 중인 PoolBot 계정과 일치하는지 먼저 확인하세요.
 - `LOG_LEVEL=debug` 상태에서 `event="tts_admission" outcome="drop" reason="normalized_empty"` 가 일반 텍스트 메시지에서도 반복된다면, Discord가 메시지 본문을 비워서 전달하고 있을 가능성이 큽니다. 이 경우 Bot 코드가 `Message Content Intent` 를 요청하고 있어야 하며, Discord Developer Portal에서도 해당 intent가 활성화되어 있어야 합니다.
 
+### 🎵 음악 명령어
+
+**음악 채널 설정 (서버 관리자 또는 관리자/풀봇/봇/봇 관리자/봇관리자 역할 전용):**
+```
+/풀봇 음악 채널 채널:[채널 선택]
+```
+
+선택한 길드 텍스트 채널을 `music_channels`에 저장합니다. 현재 이 명령은 채널 등록만 수행하며, 등록된 채널의 일반 메시지를 자동으로 음악 명령처럼 소비하지 않습니다.
+
+**음악 재생:**
+```
+/풀봇 음악 재생 검색어:[YouTube 검색어 또는 URL]
+```
+
+음악 재생은 `MUSIC_DISCORD_TOKEN`으로 로그인한 별도 Discord 봇 계정과 별도 voice manager를 사용합니다. 이 값이 비어 있으면 `/풀봇 음악 재생`은 대기열에 추가되기 전에 설정 오류를 반환합니다. 따라서 PoolBot self TTS가 음성 채널에 있어도 음악 재생과 TTS 재생이 서로의 cross-feature voice lock으로 막히지 않습니다. 단, 음악 기능 내부에서는 같은 길드의 음악 세션이 하나의 음성 채널 소유권을 유지하므로 다른 음악 음성 채널로 동시에 재생을 시작할 수 없습니다.
+
+YouTube 메타데이터와 스트림 조회는 런타임의 `yt-dlp`를 사용합니다. Docker Compose에서 `YTDLP_PROXY=socks5h://127.0.0.1:18081`를 쓰면 컨테이너 자기 자신을 보게 되므로, 컨테이너에서 접근 가능한 SOCKS endpoint를 사용해야 합니다. Compose 런타임은 `host.docker.internal` 별칭을 제공하므로, 프록시가 Docker 컨테이너에서 닿는 인터페이스에 바인딩되어 있다면 `YTDLP_PROXY=socks5h://host.docker.internal:18081`를 사용할 수 있습니다. loopback-only SSH 터널은 PoolBot을 호스트에서 직접 실행하거나 host-network canary로 검증하세요.
+
+사용 가능한 제어 명령:
+```
+/풀봇 음악 정지
+/풀봇 음악 건너뛰기
+/풀봇 음악 대기열
+/풀봇 음악 현재곡
+```
 
 
 ## 기술 스택
@@ -605,6 +632,7 @@ PoolBot 자신을 선택하면 PoolBot이 음성 채널에 참여하여 TTS를 �
 - `channels`: 채널별 자동 삭제 설정
 - `tts_channels`: TTS 활성화 채널 목록
 - `tts_user_voices`: 사용자별 TTS 목소리 설정
+- `music_channels`: 길드별 음악 텍스트 채널 등록 설정
 - `schema_migrations`: 적용된 마이그레이션 추적
 
 ## 주요 작동 설명

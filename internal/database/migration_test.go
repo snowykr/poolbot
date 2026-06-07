@@ -1257,16 +1257,8 @@ func TestMigrateReplacesLegacyTTSUserVoiceWithVoiceKey(t *testing.T) {
 	assertMigrationApplied(t, db.DB(), 15)
 }
 
-func TestMigrateRejectsUnsupportedLocalSchemaMigrationsHistory(t *testing.T) {
+func TestMigrateAllowsCurrentMigration21HistoryOnRestart(t *testing.T) {
 	tc := newPostgresTestContainer(t)
-	legacyDB := tc.open(t)
-	defer func() {
-		_ = legacyDB.Close()
-	}()
-
-	createSchemaMigrationsTable(t, legacyDB)
-	markMigrationAppliedForTest(t, legacyDB, 21)
-
 	db, err := New(tc.dsn)
 	if err != nil {
 		t.Fatalf("failed to open database wrapper: %v", err)
@@ -1275,15 +1267,91 @@ func TestMigrateRejectsUnsupportedLocalSchemaMigrationsHistory(t *testing.T) {
 		_ = db.Close()
 	}()
 
-	err = db.Migrate()
-	if err == nil {
-		t.Fatal("expected Migrate to reject unsupported local schema_migrations history")
+	if err := db.Migrate(); err != nil {
+		t.Fatalf("initial Migrate returned error: %v", err)
 	}
-	if !strings.Contains(err.Error(), "unsupported local schema_migrations history") {
-		t.Fatalf("expected generic local-history rejection error, got %v", err)
+	assertMigrationApplied(t, db.DB(), 21)
+
+	if err := db.Migrate(); err != nil {
+		t.Fatalf("second Migrate after current migration 21 returned error: %v", err)
 	}
-	if !strings.Contains(err.Error(), incompatibleLocalMigrationHistoryResetGuidance) {
-		t.Fatalf("expected reset guidance in rejection error, got %v", err)
+	channelColumns := loadColumnMetadataByName(t, db.DB(), "music_channels")
+	if _, ok := channelColumns["channel_id"]; !ok {
+		t.Fatalf("expected music_channels.channel_id after migration 21, got columns %+v", channelColumns)
+	}
+}
+
+func TestMigrateRejectsVersion21HistoryWithoutCurrentMusicChannelsSchema(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		setup func(*testing.T, *sql.DB)
+	}{
+		{
+			name: "missing table",
+			setup: func(t *testing.T, db *sql.DB) {
+				t.Helper()
+			},
+		},
+		{
+			name: "missing current columns",
+			setup: func(t *testing.T, db *sql.DB) {
+				t.Helper()
+				if _, err := db.Exec(`
+					CREATE TABLE music_channels (
+						guild_id TEXT NOT NULL UNIQUE
+					)
+				`); err != nil {
+					t.Fatalf("failed to create incomplete music_channels table: %v", err)
+				}
+			},
+		},
+		{
+			name: "missing repository-selected columns",
+			setup: func(t *testing.T, db *sql.DB) {
+				t.Helper()
+				if _, err := db.Exec(`
+					CREATE TABLE music_channels (
+						guild_id TEXT NOT NULL UNIQUE,
+						channel_id TEXT,
+						config_generation BIGINT NOT NULL DEFAULT 1,
+						enabled BOOLEAN NOT NULL DEFAULT TRUE
+					)
+				`); err != nil {
+					t.Fatalf("failed to create partial music_channels table: %v", err)
+				}
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			container := newPostgresTestContainer(t)
+			legacyDB := container.open(t)
+			defer func() {
+				_ = legacyDB.Close()
+			}()
+
+			createSchemaMigrationsTable(t, legacyDB)
+			markMigrationAppliedForTest(t, legacyDB, 21)
+			tc.setup(t, legacyDB)
+
+			db, err := New(container.dsn)
+			if err != nil {
+				t.Fatalf("failed to open database wrapper: %v", err)
+			}
+			defer func() {
+				_ = db.Close()
+			}()
+
+			err = db.Migrate()
+			if err == nil {
+				t.Fatal("expected Migrate to reject unsupported migration 21 history")
+			}
+			if !strings.Contains(err.Error(), "unsupported local schema_migrations history") {
+				t.Fatalf("expected unsupported migration history error, got %v", err)
+			}
+			if !strings.Contains(err.Error(), incompatibleLocalMigrationHistoryResetGuidance) {
+				t.Fatalf("expected reset guidance in error, got %v", err)
+			}
+		})
 	}
 }
 

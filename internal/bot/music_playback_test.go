@@ -40,7 +40,7 @@ func TestPlayMusicTrackUsesYtDlpFfmpegAndVoicePath(t *testing.T) {
 	t.Setenv("YTDLP_PROXY", "")
 
 	conn := &recordingMusicVoiceConnection{guildID: "guild-1", channelID: "voice-1"}
-	b := &Bot{newTTSVoiceAdapterFn: func() voiceAdapter {
+	b := &Bot{newMusicVoiceAdapterFn: func() voiceAdapter {
 		return &recordingMusicVoiceAdapter{conn: conn}
 	}}
 	reset := setMusicPlaybackFrameWaitForTest(func(context.Context, time.Duration) error { return nil })
@@ -65,7 +65,7 @@ func TestPlayMusicTrackUsesYtDlpFfmpegAndVoicePath(t *testing.T) {
 func TestMusicPlaybackDisconnectsAfterSuccess(t *testing.T) {
 	conn := &recordingMusicVoiceConnection{guildID: "guild-1", channelID: "voice-1"}
 	adapter := &recordingMusicVoiceAdapter{conn: conn}
-	b := &Bot{newTTSVoiceAdapterFn: func() voiceAdapter { return adapter }}
+	b := &Bot{newMusicVoiceAdapterFn: func() voiceAdapter { return adapter }}
 
 	reset := setMusicPlaybackFrameWaitForTest(func(context.Context, time.Duration) error { return nil })
 	defer reset()
@@ -87,10 +87,64 @@ func TestMusicPlaybackDisconnectsAfterSuccess(t *testing.T) {
 	}
 }
 
+func TestMusicPlaybackUsesMusicVoiceAdapterInsteadOfTTSAdapter(t *testing.T) {
+	musicConn := &recordingMusicVoiceConnection{guildID: "guild-1", channelID: "voice-1"}
+	musicAdapter := &recordingMusicVoiceAdapter{conn: musicConn}
+	ttsAdapter := &recordingMusicVoiceAdapter{conn: &recordingMusicVoiceConnection{guildID: "guild-1", channelID: "voice-tts"}}
+	b := &Bot{
+		newMusicVoiceAdapterFn: func() voiceAdapter { return musicAdapter },
+		newTTSVoiceAdapterFn:   func() voiceAdapter { return ttsAdapter },
+	}
+
+	reset := setMusicPlaybackFrameWaitForTest(func(context.Context, time.Duration) error { return nil })
+	defer reset()
+
+	ogg := buildMusicTestOggStream([][]byte{
+		[]byte("OpusHead"),
+		[]byte("OpusTags"),
+		{0x11},
+	})
+	if err := b.runMusicPlayback(context.Background(), musicPlaybackRequest{
+		GuildID:        "guild-1",
+		VoiceChannelID: "voice-1",
+		OggOpus:        bytes.NewReader(ogg),
+	}); err != nil {
+		t.Fatalf("runMusicPlayback returned error: %v", err)
+	}
+	if musicAdapter.joinCalls != 1 {
+		t.Fatalf("expected music adapter join once, got %d", musicAdapter.joinCalls)
+	}
+	if ttsAdapter.joinCalls != 0 {
+		t.Fatalf("expected TTS adapter not to be used for music playback, got %d joins", ttsAdapter.joinCalls)
+	}
+}
+
+func TestMusicPlaybackDoesNotFallbackToTTSVoiceAdapter(t *testing.T) {
+	ttsAdapter := &recordingMusicVoiceAdapter{conn: &recordingMusicVoiceConnection{guildID: "guild-1", channelID: "voice-tts"}}
+	b := &Bot{newTTSVoiceAdapterFn: func() voiceAdapter { return ttsAdapter }}
+
+	ogg := buildMusicTestOggStream([][]byte{
+		[]byte("OpusHead"),
+		[]byte("OpusTags"),
+		{0x11},
+	})
+	err := b.runMusicPlayback(context.Background(), musicPlaybackRequest{
+		GuildID:        "guild-1",
+		VoiceChannelID: "voice-1",
+		OggOpus:        bytes.NewReader(ogg),
+	})
+	if !errors.Is(err, errMusicDisgoVoiceManagerUnavailable) {
+		t.Fatalf("expected unavailable music voice manager, got %v", err)
+	}
+	if ttsAdapter.joinCalls != 0 {
+		t.Fatalf("expected TTS adapter not to be used as music fallback, got %d joins", ttsAdapter.joinCalls)
+	}
+}
+
 func TestMusicPlaybackJoinsVoiceAndSendsFrames(t *testing.T) {
 	conn := &recordingMusicVoiceConnection{guildID: "guild-1", channelID: "voice-1"}
 	adapter := &recordingMusicVoiceAdapter{conn: conn}
-	b := &Bot{newTTSVoiceAdapterFn: func() voiceAdapter { return adapter }}
+	b := &Bot{newMusicVoiceAdapterFn: func() voiceAdapter { return adapter }}
 
 	reset := setMusicPlaybackFrameWaitForTest(func(context.Context, time.Duration) error { return nil })
 	defer reset()
@@ -129,7 +183,7 @@ func TestMusicPlaybackJoinsVoiceAndSendsFrames(t *testing.T) {
 
 func TestMusicPlaybackStopsOnContextCancel(t *testing.T) {
 	adapter := &recordingMusicVoiceAdapter{conn: &recordingMusicVoiceConnection{guildID: "guild-1", channelID: "voice-1"}}
-	b := &Bot{newTTSVoiceAdapterFn: func() voiceAdapter { return adapter }}
+	b := &Bot{newMusicVoiceAdapterFn: func() voiceAdapter { return adapter }}
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 

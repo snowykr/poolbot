@@ -19,6 +19,8 @@ type Bot struct {
 	runtime                        discordRuntime
 	stateCache                     discordStateCache
 	ttsDisgoVoiceManager           disgovoice.Manager
+	musicRuntime                   discordRuntime
+	musicDisgoVoiceManager         disgovoice.Manager
 	cleanupTasks                   map[string]*CleanupTask
 	cleanupTaskStops               map[string]int
 	cleanupTasksMux                sync.RWMutex
@@ -43,18 +45,20 @@ type Bot struct {
 	ttsSessionManager              *ttsSessionManager
 	musicSessionManager            *music.SessionManager
 	ttsDisgoVoiceManagerMux        sync.Mutex
+	musicDisgoVoiceManagerMux      sync.Mutex
 	ttsSessionManagerMux           sync.Mutex
 	musicSessionManagerMux         sync.Mutex
 	musicMetadataResolutionMux     sync.Mutex
 	musicMetadataResolutions       map[string]int
-	voiceFeatureMux                sync.Mutex
 	voiceFeatureShutdownMux        sync.RWMutex
 	voiceFeaturesStopping          bool
 	ttsChannelConfigCache          *ttsChannelConfigCache
 	ttsReadinessCache              *ttsReadinessCache
 	ttsUserVoiceCache              *ttsUserVoiceCache
 	readyBotUserID                 string
+	readyMusicBotUserID            string
 	readyBotUserIDMux              sync.RWMutex
+	readyMusicBotUserIDMux         sync.RWMutex
 	expiryWorkerMux                sync.Mutex
 	expiryWorkerStarted            bool
 	expiryWorkerID                 string
@@ -156,11 +160,13 @@ type Bot struct {
 	currentTTSTargetVoiceChannelIDFn                         func(guildID string) string
 	runTTSPlaybackJobFn                                      func(ctx context.Context, control *ttsSessionPlaybackControl, job *ttsIngressJob) error
 	newTTSVoiceAdapterFn                                     func() voiceAdapter
+	newMusicVoiceAdapterFn                                   func() voiceAdapter
 	newTTSSynthClientFn                                      func() ttsSynthClient
 	resolveMusicTrackFn                                      func(ctx context.Context, req musicResolveRequest) (music.Track, error)
 	currentMusicUserVoiceChannelIDFn                         func(guildID, userID string) string
 	enqueueMusicTrackFn                                      func(ctx context.Context, guildID string, track music.Track) error
 	playMusicTrackFn                                         func(ctx context.Context, track music.Track) error
+	upsertMusicChannelIDFn                                   func(guildID, channelID string) error
 	encodeTTSAudioFn                                         func(ctx context.Context, wav []byte) ([]byte, error)
 	parseTTSOpusPacketsFn                                    func(ogg []byte) ([][]byte, error)
 	checkTTSPlaybackPermissionsFn                            func(guildID, channelID string) error

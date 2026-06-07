@@ -6,6 +6,7 @@ import "poolbot/internal/ytdlp"
 func BuildMetadataArgs(url string) ([]string, error) {
 	args := []string{
 		"--ignore-config",
+		"--no-cache-dir",
 		"--dump-json",
 		"--no-playlist",
 		"--skip-download",

@@ -9,7 +9,7 @@ import (
 	"poolbot/internal/music"
 )
 
-func TestOnMessageCreateRejectsActiveMusicVoiceChannelConflict(t *testing.T) {
+func TestOnMessageCreateAllowsActiveMusicVoiceChannelConflict(t *testing.T) {
 	b, _ := newTTSIngressTestBot(t)
 	ttsChannelID := "tts-text"
 	selectedBotUserID := "poolbot"
@@ -57,12 +57,12 @@ func TestOnMessageCreateRejectsActiveMusicVoiceChannelConflict(t *testing.T) {
 	if err != nil {
 		t.Fatalf("buildTTSIngressJob returned error: %v", err)
 	}
-	if job != nil || reason != ttsIngressDropReasonVoiceChannelConflict {
-		t.Fatalf("expected active music conflict drop, got job=%+v reason=%s", job, reason)
+	if job == nil || reason != "" {
+		t.Fatalf("expected TTS job while music uses a separate bot, got job=%+v reason=%s", job, reason)
 	}
 }
 
-func TestOnMessageCreateRejectsActiveMusicVoiceChannelEvenWhenSameChannel(t *testing.T) {
+func TestOnMessageCreateAllowsActiveMusicVoiceChannelEvenWhenSameChannel(t *testing.T) {
 	b, _ := newTTSIngressTestBot(t)
 	ttsChannelID := "tts-text"
 	selectedBotUserID := "poolbot"
@@ -110,7 +110,7 @@ func TestOnMessageCreateRejectsActiveMusicVoiceChannelEvenWhenSameChannel(t *tes
 	if err != nil {
 		t.Fatalf("buildTTSIngressJob returned error: %v", err)
 	}
-	if job != nil || reason != ttsIngressDropReasonVoiceChannelConflict {
-		t.Fatalf("expected active music conflict drop, got job=%+v reason=%s", job, reason)
+	if job == nil || reason != "" {
+		t.Fatalf("expected TTS job while music uses a separate bot, got job=%+v reason=%s", job, reason)
 	}
 }

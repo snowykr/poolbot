@@ -174,12 +174,32 @@ PoolBot does not use the reference bot's `DEBUG_MODE` flag. Avoid enabling any
 Discord debug setting that prints identify payloads or bot tokens.
 
 For Docker, remember that `127.0.0.1` inside a bridge-network container is the
-container itself. The documented SSH service intentionally binds only to the
-Oracle VM loopback interface, so a bridge container cannot reach it through
-`host.docker.internal`. Use a host-network runtime canary, run PoolBot directly
-on the host for this loopback tunnel, or provide a separate SOCKS endpoint that
-is reachable from the container network and set `YTDLP_PROXY` to that endpoint.
-Do not expose the SOCKS port on `0.0.0.0`.
+container itself. The Compose runtime defines `host.docker.internal` through the
+Docker host gateway, so container runs may use:
+
+```dotenv
+YTDLP_PROXY=socks5h://host.docker.internal:18081
+```
+
+That only works when the SOCKS endpoint is bound to an interface reachable from
+Docker containers. The documented SSH service intentionally binds only to the
+Oracle VM loopback interface, so a bridge container cannot reach that exact
+service. Use a host-network runtime canary, run PoolBot directly on the host for
+this loopback tunnel, or provide a separate SOCKS endpoint that is reachable from
+the container network and set `YTDLP_PROXY` to that endpoint. Do not expose the
+SOCKS port on `0.0.0.0`.
+
+If a container can resolve the proxy host but `yt-dlp` reports `No route to
+host`, check the host firewall before changing PoolBot code. For UFW/iptables
+setups with a default-drop INPUT policy, allow only the active Compose bridge
+interface and SOCKS port, for example:
+
+```bash
+sudo iptables -I INPUT 1 \
+  -i <compose-bridge-interface> \
+  -p tcp -d <compose-bridge-gateway-ip> --dport 18081 \
+  -j ACCEPT
+```
 
 ## Migrating From Legacy Tunnel
 

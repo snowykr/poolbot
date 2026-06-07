@@ -22,3 +22,19 @@ func TestYtDlpFallbackAddsProxyArgs(t *testing.T) {
 		}
 	}
 }
+
+func TestBuildMetadataArgsDisablesYtDlpCache(t *testing.T) {
+	t.Setenv("YTDLP_PROXY", "")
+
+	args, err := BuildMetadataArgs("https://www.youtube.com/watch?v=dQw4w9WgXcQ")
+	if err != nil {
+		t.Fatalf("BuildMetadataArgs returned error: %v", err)
+	}
+
+	for _, arg := range args {
+		if arg == "--no-cache-dir" {
+			return
+		}
+	}
+	t.Fatalf("BuildMetadataArgs = %v, want --no-cache-dir", args)
+}

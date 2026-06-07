@@ -59,6 +59,7 @@ func BuildStreamArgs(req StreamRequest) ([]string, error) {
 	}
 	args := []string{
 		"--ignore-config",
+		"--no-cache-dir",
 		"--no-warnings",
 		"--no-playlist",
 		"--format", audioFormat,

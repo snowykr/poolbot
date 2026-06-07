@@ -15,11 +15,17 @@ func TestEnvExampleDocumentsYtDlpProxy(t *testing.T) {
 		t.Fatalf("failed to read .env.example: %v", err)
 	}
 	env := string(envBytes)
+	if !strings.Contains(env, "MUSIC_DISCORD_TOKEN=") {
+		t.Fatalf(".env.example does not include MUSIC_DISCORD_TOKEN")
+	}
 	if !strings.Contains(env, "YTDLP_PROXY=") {
 		t.Fatalf(".env.example does not include YTDLP_PROXY")
 	}
 	if !strings.Contains(env, "# YTDLP_PROXY=socks5h://127.0.0.1:18081") {
 		t.Fatalf(".env.example does not document the loopback SOCKS proxy example")
+	}
+	if !strings.Contains(env, "# YTDLP_PROXY=socks5h://host.docker.internal:18081") {
+		t.Fatalf(".env.example does not document the Docker SOCKS proxy example")
 	}
 
 	docBytes, err := os.ReadFile(filepath.Join(root, "docs", "youtube-ip-bypass-setup.md"))
@@ -30,6 +36,7 @@ func TestEnvExampleDocumentsYtDlpProxy(t *testing.T) {
 	for _, want := range []string{
 		"poolbot-ytdlp-proxy.service",
 		"YTDLP_PROXY=socks5h://127.0.0.1:18081",
+		"YTDLP_PROXY=socks5h://host.docker.internal:18081",
 		"docker run --rm --network host",
 		"--socks5-hostname 127.0.0.1:18081",
 		"<tailscale-host>",

@@ -2,7 +2,6 @@ package bot
 
 import (
 	"context"
-	"errors"
 	"sync"
 	"testing"
 	"time"
@@ -11,7 +10,7 @@ import (
 	"poolbot/internal/music"
 )
 
-func TestConcurrentMusicAndTTSVoiceReservationsRejectOneSide(t *testing.T) {
+func TestConcurrentMusicAndTTSVoiceReservationsAllowBothSides(t *testing.T) {
 	b := newMusicTTSVoiceLockBot()
 	defer b.Stop()
 
@@ -45,18 +44,15 @@ func TestConcurrentMusicAndTTSVoiceReservationsRejectOneSide(t *testing.T) {
 	close(start)
 	wg.Wait()
 
-	if musicErr == nil && ttsErr == nil {
-		t.Fatal("music and TTS both reserved different voice channels")
+	if musicErr != nil {
+		t.Fatalf("music enqueue returned error: %v", musicErr)
 	}
-	if musicErr != nil && !errors.Is(musicErr, music.ErrVoiceChannelConflict) {
-		t.Fatalf("music error = %v, want nil or ErrVoiceChannelConflict", musicErr)
-	}
-	if ttsErr != nil && !errors.Is(ttsErr, errTTSVoiceChannelConflict) {
-		t.Fatalf("TTS error = %v, want nil or errTTSVoiceChannelConflict", ttsErr)
+	if ttsErr != nil {
+		t.Fatalf("TTS enqueue returned error: %v", ttsErr)
 	}
 }
 
-func TestBotStopKeepsMusicOwnershipVisibleUntilCleanupAndRejectsTTS(t *testing.T) {
+func TestBotStopKeepsMusicOwnershipVisibleUntilCleanup(t *testing.T) {
 	b := newMusicTTSVoiceLockBot()
 	_ = b.getTTSSessionManager()
 
@@ -97,18 +93,6 @@ func TestBotStopKeepsMusicOwnershipVisibleUntilCleanupAndRejectsTTS(t *testing.T
 	if got := b.currentMusicTargetVoiceChannelID("guild-1"); got != "music-voice" {
 		t.Fatalf("music target during Bot.Stop cleanup = %q, want music-voice", got)
 	}
-	if err := b.getTTSSessionManager().Enqueue(&ttsIngressJob{
-		GuildID:              "guild-1",
-		MessageID:            "tts-during-stop",
-		AuthorID:             "user-1",
-		TargetVoiceChannelID: "tts-voice",
-		VoiceKey:             "kr-default",
-		ConfigGeneration:     1,
-		NormalizedText:       "hello",
-	}); !errors.Is(err, errTTSVoiceChannelConflict) {
-		t.Fatalf("TTS enqueue during music cleanup error = %v, want errTTSVoiceChannelConflict", err)
-	}
-
 	close(releaseCleanup)
 	select {
 	case <-stopped:
