@@ -12,6 +12,7 @@ import (
 	"poolbot/internal/music"
 )
 
+// Bot owns Discord runtime state, cleanup workers, and voice feature sessions.
 type Bot struct {
 	config                         *config.Config
 	db                             *database.Database
@@ -44,6 +45,8 @@ type Bot struct {
 	ttsDisgoVoiceManagerMux        sync.Mutex
 	ttsSessionManagerMux           sync.Mutex
 	musicSessionManagerMux         sync.Mutex
+	musicMetadataResolutionMux     sync.Mutex
+	musicMetadataResolutions       map[string]int
 	voiceFeatureMux                sync.Mutex
 	voiceFeatureShutdownMux        sync.RWMutex
 	voiceFeaturesStopping          bool

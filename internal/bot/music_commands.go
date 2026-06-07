@@ -20,6 +20,11 @@ const (
 	musicMaxTrackDuration    = 2 * time.Hour
 )
 
+var (
+	errMusicLiveTrackUnsupported = errors.New("music live track unsupported")
+	errMusicTrackTooLong         = errors.New("music track exceeds maximum duration")
+)
+
 type musicResolveRequest struct {
 	Query         string
 	RequestedByID string
@@ -60,6 +65,16 @@ func (b *Bot) handleMusicPlayCommandHandle(handle commandInteractionHandle, ctx 
 	if err := b.respondInteractionDeferredHandle(handle); err != nil {
 		return
 	}
+	if err := b.canAcceptMusicTrack(ctx.GuildID, voiceChannelID); err != nil {
+		b.followUpWithEmbedHandle(handle, "❌ 오류", musicAdmissionErrorMessage(err), musicCommandErrorColor)
+		return
+	}
+	releaseMetadataResolution, ok := b.reserveMusicMetadataResolution(ctx.GuildID)
+	if !ok {
+		b.followUpWithEmbedHandle(handle, "❌ 오류", "노래 정보를 가져오는 중입니다. 잠시 후 다시 시도해 주세요.", musicCommandErrorColor)
+		return
+	}
+	defer releaseMetadataResolution()
 
 	commandCtx, cancel := context.WithTimeout(b.musicCommandContext(), musicMetadataTimeout)
 	defer cancel()
@@ -69,18 +84,14 @@ func (b *Bot) handleMusicPlayCommandHandle(handle commandInteractionHandle, ctx 
 		return
 	}
 	if err := validateMusicTrackPolicy(track); err != nil {
-		b.followUpWithEmbedHandle(handle, "❌ 오류", err.Error(), musicCommandErrorColor)
+		b.followUpWithEmbedHandle(handle, "❌ 오류", musicTrackPolicyErrorMessage(err), musicCommandErrorColor)
 		return
 	}
 	track.RequestedByID = strings.TrimSpace(ctx.MemberUserID)
 	track.GuildID = strings.TrimSpace(ctx.GuildID)
 	track.VoiceChannelID = voiceChannelID
 	if err := b.enqueueMusicTrack(b.musicPlaybackContext(), ctx.GuildID, track); err != nil {
-		if errors.Is(err, music.ErrVoiceChannelConflict) {
-			b.followUpWithEmbedHandle(handle, "❌ 오류", "이미 다른 음성 채널에서 재생 중입니다.", musicCommandErrorColor)
-			return
-		}
-		b.followUpWithEmbedHandle(handle, "❌ 오류", "대기열에 추가하지 못했습니다.", musicCommandErrorColor)
+		b.followUpWithEmbedHandle(handle, "❌ 오류", musicAdmissionErrorMessage(err), musicCommandErrorColor)
 		return
 	}
 	b.followUpWithEmbedHandle(handle, "🎵 대기열 추가", track.Title, musicCommandColor)
@@ -118,13 +129,35 @@ func (b *Bot) resolveMusicTrack(ctx context.Context, req musicResolveRequest) (m
 
 func validateMusicTrackPolicy(track music.Track) error {
 	if track.IsLive {
-		return fmt.Errorf("라이브 음악은 재생할 수 없습니다.")
+		return errMusicLiveTrackUnsupported
 	}
 	duration, ok := parseMusicDuration(track.Duration)
 	if ok && duration > musicMaxTrackDuration {
-		return fmt.Errorf("2시간을 초과하는 음악은 재생할 수 없습니다.")
+		return errMusicTrackTooLong
 	}
 	return nil
+}
+
+func musicTrackPolicyErrorMessage(err error) string {
+	switch {
+	case errors.Is(err, errMusicLiveTrackUnsupported):
+		return "라이브 음악은 재생할 수 없습니다."
+	case errors.Is(err, errMusicTrackTooLong):
+		return "2시간을 초과하는 음악은 재생할 수 없습니다."
+	default:
+		return "노래를 재생할 수 없습니다."
+	}
+}
+
+func musicAdmissionErrorMessage(err error) string {
+	switch {
+	case errors.Is(err, music.ErrVoiceChannelConflict):
+		return "이미 다른 음성 채널에서 재생 중입니다."
+	case errors.Is(err, music.ErrQueueFull):
+		return "대기열이 가득 찼습니다."
+	default:
+		return "대기열에 추가하지 못했습니다."
+	}
 }
 
 func parseMusicDuration(value string) (time.Duration, bool) {
@@ -171,7 +204,7 @@ func (b *Bot) currentMusicUserVoiceChannelID(guildID, userID string) string {
 	return ""
 }
 
-func (b *Bot) playMusicTrack(ctx context.Context, track music.Track) error {
+func (b *Bot) playMusicTrack(ctx context.Context, track music.Track) (err error) {
 	if b != nil && b.playMusicTrackFn != nil {
 		return b.playMusicTrackFn(ctx, track)
 	}
@@ -183,13 +216,21 @@ func (b *Bot) playMusicTrack(ctx context.Context, track music.Track) error {
 	if err != nil {
 		return err
 	}
-	defer stream.Close()
+	defer func() {
+		if closeErr := stream.Close(); closeErr != nil && !errors.Is(closeErr, context.Canceled) {
+			err = errors.Join(err, fmt.Errorf("close youtube stream: %w", closeErr))
+		}
+	}()
 
 	opus, err := startMusicOpusTranscode(ctx, musicOpusTranscodeCommand{Input: stream})
 	if err != nil {
 		return err
 	}
-	defer opus.Close()
+	defer func() {
+		if closeErr := opus.Close(); closeErr != nil && !errors.Is(closeErr, context.Canceled) {
+			err = errors.Join(err, fmt.Errorf("close music opus transcode: %w", closeErr))
+		}
+	}()
 
 	return b.runMusicPlayback(ctx, musicPlaybackRequest{
 		GuildID:        track.GuildID,

@@ -2,6 +2,7 @@ package youtube
 
 import (
 	"context"
+	"errors"
 	"os/exec"
 	"testing"
 	"time"
@@ -27,6 +28,28 @@ func TestStreamCommandPrependsProxyArgs(t *testing.T) {
 		if args[i] != want {
 			t.Fatalf("args[%d] = %q, want %q; all args=%v", i, args[i], want, args)
 		}
+	}
+}
+
+func TestBuildStreamArgsRejectsUnsupportedURL(t *testing.T) {
+	tests := []struct {
+		name string
+		url  string
+	}{
+		{name: "empty", url: ""},
+		{name: "non youtube", url: "https://example.com/watch?v=dQw4w9WgXcQ"},
+		{name: "localhost", url: "http://localhost:8080/audio"},
+		{name: "private ip", url: "http://127.0.0.1/audio"},
+		{name: "file scheme", url: "file:///tmp/audio"},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			_, err := BuildStreamArgs(StreamRequest{URL: test.url})
+			if !errors.Is(err, ErrUnsupportedURL) {
+				t.Fatalf("BuildStreamArgs error = %v, want ErrUnsupportedURL", err)
+			}
+		})
 	}
 }
 

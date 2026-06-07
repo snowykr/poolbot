@@ -61,7 +61,7 @@ func TestSessionSkipCancelsCurrentAndStartsNextTrack(t *testing.T) {
 	if err := manager.Enqueue(ctx, "guild-1", first); err != nil {
 		t.Fatalf("Enqueue first returned error: %v", err)
 	}
-	if got := waitTrackTitle(t, ctx, started); got != "first" {
+	if got := waitTrackTitle(ctx, t, started); got != "first" {
 		t.Fatalf("first started track = %q, want first", got)
 	}
 	if err := manager.Enqueue(ctx, "guild-1", second); err != nil {
@@ -71,10 +71,10 @@ func TestSessionSkipCancelsCurrentAndStartsNextTrack(t *testing.T) {
 	if !manager.Skip("guild-1") {
 		t.Fatal("Skip returned false, want true")
 	}
-	if got := waitString(t, ctx, cancelled); got != "first" {
+	if got := waitString(ctx, t, cancelled); got != "first" {
 		t.Fatalf("cancelled track = %q, want first", got)
 	}
-	if got := waitTrackTitle(t, ctx, started); got != "second" {
+	if got := waitTrackTitle(ctx, t, started); got != "second" {
 		t.Fatalf("second started track = %q, want second", got)
 	}
 }
@@ -97,7 +97,7 @@ func TestSessionSkipContinuesWhenCancelledPlaybackReturnsNonContextError(t *test
 	if err := manager.Enqueue(ctx, "guild-1", first); err != nil {
 		t.Fatalf("Enqueue first returned error: %v", err)
 	}
-	if got := waitTrackTitle(t, ctx, started); got != "first" {
+	if got := waitTrackTitle(ctx, t, started); got != "first" {
 		t.Fatalf("started track = %q, want first", got)
 	}
 	if err := manager.Enqueue(ctx, "guild-1", second); err != nil {
@@ -107,10 +107,10 @@ func TestSessionSkipContinuesWhenCancelledPlaybackReturnsNonContextError(t *test
 	if !manager.Skip("guild-1") {
 		t.Fatal("Skip returned false, want true")
 	}
-	if got := waitString(t, ctx, cancelled); got != "first" {
+	if got := waitString(ctx, t, cancelled); got != "first" {
 		t.Fatalf("cancelled track = %q, want first", got)
 	}
-	if got := waitTrackTitle(t, ctx, started); got != "second" {
+	if got := waitTrackTitle(ctx, t, started); got != "second" {
 		t.Fatalf("next started track = %q, want second", got)
 	}
 	snapshot := manager.Snapshot("guild-1")
@@ -137,7 +137,7 @@ func TestSessionStopCancelsCurrentAndClearsQueue(t *testing.T) {
 	if err := manager.Enqueue(ctx, "guild-1", first); err != nil {
 		t.Fatalf("Enqueue first returned error: %v", err)
 	}
-	if got := waitTrackTitle(t, ctx, started); got != "first" {
+	if got := waitTrackTitle(ctx, t, started); got != "first" {
 		t.Fatalf("started track = %q, want first", got)
 	}
 	if err := manager.Enqueue(ctx, "guild-1", second); err != nil {
@@ -147,7 +147,7 @@ func TestSessionStopCancelsCurrentAndClearsQueue(t *testing.T) {
 	if !manager.Stop("guild-1") {
 		t.Fatal("Stop returned false, want true")
 	}
-	if got := waitString(t, ctx, cancelled); got != "first" {
+	if got := waitString(ctx, t, cancelled); got != "first" {
 		t.Fatalf("cancelled track = %q, want first", got)
 	}
 	snapshot := manager.Snapshot("guild-1")
@@ -183,7 +183,7 @@ func TestSessionStopThenImmediateEnqueueKeepsNewPlaybackControllable(t *testing.
 	if err := manager.Enqueue(ctx, "guild-1", first); err != nil {
 		t.Fatalf("Enqueue first returned error: %v", err)
 	}
-	if got := waitTrackTitle(t, ctx, started); got != "first" {
+	if got := waitTrackTitle(ctx, t, started); got != "first" {
 		t.Fatalf("started track = %q, want first", got)
 	}
 	stopResult := make(chan bool, 1)
@@ -202,11 +202,11 @@ func TestSessionStopThenImmediateEnqueueKeepsNewPlaybackControllable(t *testing.
 	if err := manager.Enqueue(ctx, "guild-1", second); err != nil {
 		t.Fatalf("Enqueue second returned error: %v", err)
 	}
-	if got := waitTrackTitle(t, ctx, started); got != "second" {
+	if got := waitTrackTitle(ctx, t, started); got != "second" {
 		t.Fatalf("started track = %q, want second", got)
 	}
 
-	if got := waitString(t, ctx, finished); got != "first" {
+	if got := waitString(ctx, t, finished); got != "first" {
 		t.Fatalf("finished track = %q, want first", got)
 	}
 	snapshot := manager.Snapshot("guild-1")
@@ -252,7 +252,7 @@ func TestSessionStalePlayLoopDoesNotStartDequeuedTrack(t *testing.T) {
 	}
 }
 
-func waitTrackTitle(t *testing.T, ctx context.Context, tracks <-chan Track) string {
+func waitTrackTitle(ctx context.Context, t *testing.T, tracks <-chan Track) string {
 	t.Helper()
 	select {
 	case track := <-tracks:
@@ -263,7 +263,7 @@ func waitTrackTitle(t *testing.T, ctx context.Context, tracks <-chan Track) stri
 	}
 }
 
-func waitString(t *testing.T, ctx context.Context, values <-chan string) string {
+func waitString(ctx context.Context, t *testing.T, values <-chan string) string {
 	t.Helper()
 	select {
 	case value := <-values:

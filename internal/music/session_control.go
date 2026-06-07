@@ -2,10 +2,38 @@ package music
 
 import (
 	"context"
+	"fmt"
 	"strings"
 	"time"
 )
 
+// CanEnqueue reports whether a track could currently enter the guild queue.
+func (m *SessionManager) CanEnqueue(guildID, voiceChannelID string) error {
+	if m == nil {
+		return nil
+	}
+	normalizedGuildID := strings.TrimSpace(guildID)
+	if normalizedGuildID == "" {
+		return fmt.Errorf("%w: guild id is empty", ErrInvalidTrack)
+	}
+	trackVoiceChannelID := strings.TrimSpace(voiceChannelID)
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	session := m.sessions[normalizedGuildID]
+	if session == nil {
+		return nil
+	}
+	if session.targetVoiceChannelID != "" && trackVoiceChannelID != "" && session.targetVoiceChannelID != trackVoiceChannelID {
+		return ErrVoiceChannelConflict
+	}
+	if session.queue.full() {
+		return ErrQueueFull
+	}
+	return nil
+}
+
+// CurrentTargetVoiceChannelID returns the voice channel currently owning a guild session.
 func (m *SessionManager) CurrentTargetVoiceChannelID(guildID string) string {
 	if m == nil {
 		return ""
@@ -24,6 +52,7 @@ func (m *SessionManager) CurrentTargetVoiceChannelID(guildID string) string {
 	return strings.TrimSpace(session.targetVoiceChannelID)
 }
 
+// Skip cancels the current guild track and continues with the next queued track.
 func (m *SessionManager) Skip(guildID string) bool {
 	if m == nil {
 		return false
@@ -36,6 +65,7 @@ func (m *SessionManager) Skip(guildID string) bool {
 	return true
 }
 
+// Stop cancels guild playback and clears the pending queue.
 func (m *SessionManager) Stop(guildID string) bool {
 	if m == nil {
 		return false
@@ -86,6 +116,7 @@ func (m *SessionManager) Stop(guildID string) bool {
 	return true
 }
 
+// Shutdown stops all sessions and clears manager state.
 func (m *SessionManager) Shutdown() {
 	if m == nil {
 		return

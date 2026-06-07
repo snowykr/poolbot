@@ -2,20 +2,24 @@ package music
 
 import "sync"
 
+// Queue stores pending music tracks with an optional capacity limit.
 type Queue struct {
 	mu       sync.RWMutex
 	capacity int
 	tracks   []Track
 }
 
+// NewQueue creates a queue with the default capacity.
 func NewQueue() *Queue {
 	return NewQueueWithCapacity(defaultMaxQueueSize)
 }
 
+// NewQueueWithCapacity creates a queue with the supplied capacity.
 func NewQueueWithCapacity(capacity int) *Queue {
 	return &Queue{capacity: capacity}
 }
 
+// Enqueue appends a track unless the queue is full or the track is invalid.
 func (q *Queue) Enqueue(track Track) error {
 	if err := validateTrack(track); err != nil {
 		return err
@@ -29,6 +33,7 @@ func (q *Queue) Enqueue(track Track) error {
 	return nil
 }
 
+// Snapshot returns a copy of queued tracks in playback order.
 func (q *Queue) Snapshot() []Track {
 	if q == nil {
 		return nil
@@ -38,6 +43,7 @@ func (q *Queue) Snapshot() []Track {
 	return append([]Track(nil), q.tracks...)
 }
 
+// Clear removes all queued tracks.
 func (q *Queue) Clear() {
 	if q == nil {
 		return
@@ -45,6 +51,15 @@ func (q *Queue) Clear() {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	q.tracks = nil
+}
+
+func (q *Queue) full() bool {
+	if q == nil || q.capacity == unlimitedMusicQueueSize {
+		return false
+	}
+	q.mu.RLock()
+	defer q.mu.RUnlock()
+	return len(q.tracks) >= q.capacity
 }
 
 func (q *Queue) popFront() (Track, bool) {

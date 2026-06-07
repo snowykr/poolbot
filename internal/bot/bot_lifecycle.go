@@ -2,6 +2,7 @@ package bot
 
 import "poolbot/internal/logger"
 
+// Stop shuts down background workers, voice sessions, and the Discord runtime.
 func (b *Bot) Stop() {
 	if b.lifecycleCancel != nil {
 		b.lifecycleCancel()

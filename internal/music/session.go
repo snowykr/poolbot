@@ -9,10 +9,16 @@ import (
 	"time"
 )
 
+// ErrInvalidTrack reports a track that cannot enter a music session.
 var ErrInvalidTrack = errors.New("music track is invalid")
+
+// ErrQueueFull reports that a guild music queue has reached its configured capacity.
 var ErrQueueFull = errors.New("music queue is full")
+
+// ErrVoiceChannelConflict reports that a guild session is owned by another voice channel.
 var ErrVoiceChannelConflict = errors.New("music session is locked to another voice channel")
 
+// Track describes a resolved music item queued for playback.
 type Track struct {
 	GuildID        string
 	URL            string
@@ -26,14 +32,17 @@ type Track struct {
 	IsLive         bool
 }
 
+// PlaybackFunc plays a resolved track until completion or context cancellation.
 type PlaybackFunc func(context.Context, Track) error
 
+// SessionSnapshot captures a guild session's current playback and queued tracks.
 type SessionSnapshot struct {
 	Current *Track
 	Queue   []Track
 	Playing bool
 }
 
+// SessionManager owns music playback queues for Discord guilds.
 type SessionManager struct {
 	mu              sync.Mutex
 	sessions        map[string]*guildSession
@@ -55,6 +64,7 @@ type guildSession struct {
 	stopRequested        bool
 }
 
+// NewSessionManager creates a music session manager with optional queue and timeout settings.
 func NewSessionManager(playback PlaybackFunc, options ...SessionOption) *SessionManager {
 	if playback == nil {
 		playback = func(context.Context, Track) error { return nil }
@@ -73,6 +83,7 @@ func NewSessionManager(playback PlaybackFunc, options ...SessionOption) *Session
 	return manager
 }
 
+// Enqueue adds a track to a guild session and starts playback when idle.
 func (m *SessionManager) Enqueue(ctx context.Context, guildID string, track Track) error {
 	if ctx == nil {
 		return fmt.Errorf("music enqueue context is nil")
@@ -123,6 +134,7 @@ func (m *SessionManager) Enqueue(ctx context.Context, guildID string, track Trac
 	return nil
 }
 
+// Snapshot returns a copy of a guild session's current playback state.
 func (m *SessionManager) Snapshot(guildID string) SessionSnapshot {
 	if m == nil {
 		return SessionSnapshot{}

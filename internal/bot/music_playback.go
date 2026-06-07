@@ -61,10 +61,7 @@ func (b *Bot) runMusicPlayback(ctx context.Context, req musicPlaybackRequest) er
 		_ = conn.Disconnect()
 	}()
 
-	if err := sendMusicOggOpus(ctx, conn, req.OggOpus); err != nil {
-		return err
-	}
-	return nil
+	return sendMusicOggOpus(ctx, conn, req.OggOpus)
 }
 
 func sendMusicOggOpus(ctx context.Context, conn voiceConnection, opusStream io.Reader) error {

@@ -13,8 +13,10 @@ import (
 	"strings"
 )
 
+// ErrUnsupportedURL reports a URL outside the supported YouTube host set.
 var ErrUnsupportedURL = errors.New("unsupported youtube URL")
 
+// Metadata contains the resolved YouTube track details used by music playback.
 type Metadata struct {
 	URL       string
 	Title     string
@@ -24,6 +26,7 @@ type Metadata struct {
 	IsLive    bool
 }
 
+// MetadataCommand configures the yt-dlp metadata command invocation.
 type MetadataCommand struct {
 	Binary         string
 	CommandContext func(context.Context, string, ...string) *exec.Cmd
@@ -41,6 +44,7 @@ type metadataPayload struct {
 	IsLive         bool            `json:"is_live"`
 }
 
+// ResolveMetadata resolves a query or YouTube URL into validated track metadata.
 func ResolveMetadata(ctx context.Context, query string, command MetadataCommand) (Metadata, error) {
 	if ctx == nil {
 		return Metadata{}, fmt.Errorf("metadata context is nil")

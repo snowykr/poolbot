@@ -7,6 +7,7 @@ import (
 	"io"
 	"os/exec"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -16,14 +17,17 @@ import (
 
 const defaultStreamCloseTimeout = 5 * time.Second
 
+// ErrStreamProcessForced reports a stream process killed after graceful close timed out.
 var ErrStreamProcessForced = errors.New("youtube stream process forced to stop")
 
+// StreamRequest describes the validated YouTube media stream to open.
 type StreamRequest struct {
 	URL     string
 	Bitrate int
 	SeekMS  int
 }
 
+// StreamCommand configures the yt-dlp stream command invocation.
 type StreamCommand struct {
 	Binary         string
 	Args           []string
@@ -31,6 +35,7 @@ type StreamCommand struct {
 	CommandContext func(context.Context, string, ...string) *exec.Cmd
 }
 
+// StreamPipe exposes yt-dlp stdout as a closable audio stream.
 type StreamPipe struct {
 	cmd          *exec.Cmd
 	stdout       io.ReadCloser
@@ -42,7 +47,12 @@ type StreamPipe struct {
 	stderrDone   chan struct{}
 }
 
+// BuildStreamArgs builds yt-dlp arguments for streaming validated YouTube audio.
 func BuildStreamArgs(req StreamRequest) ([]string, error) {
+	targetURL := strings.TrimSpace(req.URL)
+	if err := validateYouTubeURL(targetURL); err != nil {
+		return nil, err
+	}
 	audioFormat := "bestaudio"
 	if req.Bitrate > 0 {
 		audioFormat = fmt.Sprintf("bestaudio[abr<=%d]/bestaudio", req.Bitrate)
@@ -58,10 +68,11 @@ func BuildStreamArgs(req StreamRequest) ([]string, error) {
 		seekSeconds := float64(req.SeekMS) / 1000.0
 		args = append(args, "--download-sections", "*"+strconv.FormatFloat(seekSeconds, 'f', 1, 64)+"-inf")
 	}
-	args = append(args, req.URL)
+	args = append(args, targetURL)
 	return ytdlp.AppendProxyArgs(args)
 }
 
+// StartStream starts the configured stream command and returns its stdout pipe.
 func StartStream(ctx context.Context, command StreamCommand) (*StreamPipe, error) {
 	if ctx == nil {
 		return nil, fmt.Errorf("stream context is nil")
@@ -115,6 +126,7 @@ func (p *StreamPipe) Read(buffer []byte) (int, error) {
 	return p.stdout.Read(buffer)
 }
 
+// Close terminates the underlying stream process and waits for cleanup.
 func (p *StreamPipe) Close() error {
 	if p == nil {
 		return nil

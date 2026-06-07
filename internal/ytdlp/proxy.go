@@ -12,8 +12,10 @@ import (
 
 const proxyEnvKey = "YTDLP_PROXY"
 
+// ErrInvalidProxyURL reports an invalid or unsupported yt-dlp proxy URL.
 var ErrInvalidProxyURL = errors.New("invalid yt-dlp proxy URL")
 
+// ProxyURLFromEnv reads and validates the YTDLP_PROXY environment variable.
 func ProxyURLFromEnv() (string, error) {
 	raw := strings.TrimSpace(os.Getenv(proxyEnvKey))
 	if raw == "" {
@@ -37,6 +39,7 @@ func ProxyURLFromEnv() (string, error) {
 	return raw, nil
 }
 
+// AppendProxyArgs prepends yt-dlp proxy arguments when YTDLP_PROXY is set.
 func AppendProxyArgs(args []string) ([]string, error) {
 	proxy, err := ProxyURLFromEnv()
 	if err != nil {
@@ -52,6 +55,7 @@ func AppendProxyArgs(args []string) ([]string, error) {
 	return proxyArgs, nil
 }
 
+// HTTPClientFromEnv creates an HTTP client that follows the supported proxy setting.
 func HTTPClientFromEnv(timeout time.Duration) (*http.Client, error) {
 	proxy, err := ProxyURLFromEnv()
 	if err != nil {
