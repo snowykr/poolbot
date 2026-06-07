@@ -119,6 +119,78 @@ func TestSessionSkipContinuesWhenCancelledPlaybackReturnsNonContextError(t *test
 	}
 }
 
+func TestSessionPlaybackErrorStartsNextQueuedTrack(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+
+	started := make(chan Track, 2)
+	firstCanFail := make(chan struct{})
+	manager := NewSessionManager(func(playCtx context.Context, track Track) error {
+		started <- track
+		if track.Title == "first" {
+			<-firstCanFail
+			return errors.New("decoder failed")
+		}
+		<-playCtx.Done()
+		return playCtx.Err()
+	})
+	defer manager.Shutdown()
+
+	first := Track{URL: "https://example.test/1", Title: "first"}
+	second := Track{URL: "https://example.test/2", Title: "second"}
+	if err := manager.Enqueue(ctx, "guild-1", first); err != nil {
+		t.Fatalf("Enqueue first returned error: %v", err)
+	}
+	if got := waitTrackTitle(ctx, t, started); got != "first" {
+		t.Fatalf("started track = %q, want first", got)
+	}
+	if err := manager.Enqueue(ctx, "guild-1", second); err != nil {
+		t.Fatalf("Enqueue second returned error: %v", err)
+	}
+
+	close(firstCanFail)
+	if got := waitTrackTitle(ctx, t, started); got != "second" {
+		t.Fatalf("next started track = %q, want second", got)
+	}
+	snapshot := manager.Snapshot("guild-1")
+	if !snapshot.Playing || snapshot.Current == nil || snapshot.Current.Title != "second" {
+		t.Fatalf("snapshot after playback error = %+v, want second playing", snapshot)
+	}
+}
+
+func TestSessionPlaybackTimeoutStartsNextQueuedTrack(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+
+	started := make(chan Track, 2)
+	manager := NewSessionManager(func(playCtx context.Context, track Track) error {
+		started <- track
+		<-playCtx.Done()
+		return playCtx.Err()
+	}, WithPlaybackTimeout(10*time.Millisecond))
+	defer manager.Shutdown()
+
+	first := Track{URL: "https://example.test/1", Title: "first"}
+	second := Track{URL: "https://example.test/2", Title: "second"}
+	if err := manager.Enqueue(ctx, "guild-1", first); err != nil {
+		t.Fatalf("Enqueue first returned error: %v", err)
+	}
+	if got := waitTrackTitle(ctx, t, started); got != "first" {
+		t.Fatalf("started track = %q, want first", got)
+	}
+	if err := manager.Enqueue(ctx, "guild-1", second); err != nil {
+		t.Fatalf("Enqueue second returned error: %v", err)
+	}
+
+	if got := waitTrackTitle(ctx, t, started); got != "second" {
+		t.Fatalf("next started track = %q, want second", got)
+	}
+	snapshot := manager.Snapshot("guild-1")
+	if !snapshot.Playing || snapshot.Current == nil || snapshot.Current.Title != "second" {
+		t.Fatalf("snapshot after playback timeout = %+v, want second playing", snapshot)
+	}
+}
+
 func TestSessionStopCancelsCurrentAndClearsQueue(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()

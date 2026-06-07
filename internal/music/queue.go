@@ -62,6 +62,15 @@ func (q *Queue) full() bool {
 	return len(q.tracks) >= q.capacity
 }
 
+func (q *Queue) empty() bool {
+	if q == nil {
+		return true
+	}
+	q.mu.RLock()
+	defer q.mu.RUnlock()
+	return len(q.tracks) == 0
+}
+
 func (q *Queue) popFront() (Track, bool) {
 	if q == nil {
 		return Track{}, false

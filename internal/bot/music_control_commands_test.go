@@ -3,6 +3,7 @@ package bot
 import (
 	"context"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -82,6 +83,93 @@ func TestMusicCommandStopCancelsPlaybackAndClearsQueue(t *testing.T) {
 	}
 }
 
+func TestMusicCommandStopDefersBeforeWaitingForPlaybackCleanup(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+
+	started := make(chan struct{}, 1)
+	cleanupEntered := make(chan struct{}, 1)
+	releaseCleanup := make(chan struct{})
+	var releaseOnce sync.Once
+	release := func() {
+		releaseOnce.Do(func() { close(releaseCleanup) })
+	}
+
+	b := &Bot{lifecycleCtx: ctx}
+	b.musicSessionManager = music.NewSessionManager(func(playCtx context.Context, _ music.Track) error {
+		started <- struct{}{}
+		<-playCtx.Done()
+		cleanupEntered <- struct{}{}
+		<-releaseCleanup
+		return playCtx.Err()
+	})
+	defer b.shutdownMusicSessionManager()
+	defer release()
+
+	enqueueMusicControlTrack(t, b, "guild-1", music.Track{
+		URL:   "https://example.test/1",
+		Title: "first song",
+	})
+	select {
+	case <-started:
+	case <-ctx.Done():
+		t.Fatal("timed out waiting for music playback")
+	}
+
+	deferred := make(chan struct{}, 1)
+	b.interactionRespondHandleFn = func(_ commandInteractionHandle, spec commandMessageSpec, responseType commandInteractionResponseType) error {
+		if responseType != commandInteractionResponseDeferredMessage {
+			t.Fatalf("stop command response type = %s, want deferred response before cleanup", responseType)
+		}
+		if len(spec.Embeds) != 0 {
+			t.Fatalf("deferred response embeds = %+v, want none", spec.Embeds)
+		}
+		deferred <- struct{}{}
+		return nil
+	}
+	followups := make(chan commandEmbedSpec, 1)
+	b.followUpWithEmbedHandleFn = func(_ commandInteractionHandle, title, description string, color int) {
+		followups <- commandEmbedSpec{Title: title, Description: description, Color: color}
+	}
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		invokeMusicControlCommand(b, "정지")
+	}()
+
+	select {
+	case <-deferred:
+	case <-ctx.Done():
+		t.Fatal("timed out waiting for stop command to defer before cleanup")
+	}
+	select {
+	case <-cleanupEntered:
+	case <-ctx.Done():
+		t.Fatal("timed out waiting for playback cleanup")
+	}
+	select {
+	case embed := <-followups:
+		t.Fatalf("stop follow-up arrived before cleanup finished: %+v", embed)
+	case <-time.After(20 * time.Millisecond):
+	}
+
+	release()
+	select {
+	case <-done:
+	case <-ctx.Done():
+		t.Fatal("timed out waiting for stop command after cleanup release")
+	}
+	select {
+	case embed := <-followups:
+		if embed.Title != "⏹️ 정지" {
+			t.Fatalf("stop follow-up title = %q, want stop confirmation", embed.Title)
+		}
+	case <-ctx.Done():
+		t.Fatal("timed out waiting for stop follow-up")
+	}
+}
+
 func TestMusicCommandSkipStartsNextQueuedTrack(t *testing.T) {
 	b, cancel, started := newMusicControlBot(t)
 	defer cancel()
@@ -132,6 +220,9 @@ func captureMusicControlEmbeds(b *Bot) *[]commandEmbedSpec {
 			embeds = append(embeds, spec.Embeds[0])
 		}
 		return nil
+	}
+	b.followUpWithEmbedHandleFn = func(_ commandInteractionHandle, title, description string, color int) {
+		embeds = append(embeds, commandEmbedSpec{Title: title, Description: description, Color: color})
 	}
 	return &embeds
 }

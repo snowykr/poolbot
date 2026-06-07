@@ -25,7 +25,7 @@ func (m *ttsSessionManager) Enqueue(job *ttsIngressJob) error {
 		unlock := m.bot.lockVoiceFeatureAdmission()
 		defer unlock()
 		lockedMusicVoiceChannelID := m.bot.currentMusicTargetVoiceChannelID(job.GuildID)
-		if lockedMusicVoiceChannelID != "" && lockedMusicVoiceChannelID != jobVoiceChannelID {
+		if lockedMusicVoiceChannelID != "" {
 			return errTTSVoiceChannelConflict
 		}
 	}

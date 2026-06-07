@@ -17,8 +17,7 @@ func (b *Bot) canAcceptMusicTrack(guildID, voiceChannelID string) error {
 	defer unlock()
 
 	lockedTTSVoiceChannelID := b.currentTTSTargetVoiceChannelID(guildID)
-	trackVoiceChannelID := strings.TrimSpace(voiceChannelID)
-	if lockedTTSVoiceChannelID != "" && trackVoiceChannelID != "" && lockedTTSVoiceChannelID != trackVoiceChannelID {
+	if lockedTTSVoiceChannelID != "" {
 		return music.ErrVoiceChannelConflict
 	}
 	manager := b.getMusicSessionManager()

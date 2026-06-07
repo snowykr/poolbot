@@ -200,10 +200,12 @@ func (m *SessionManager) playLoop(ctx context.Context, guildID string, session *
 			return
 		}
 		if err != nil && !skipped {
-			session.playing = false
-			session.targetVoiceChannelID = ""
-			m.mu.Unlock()
-			return
+			if session.queue.empty() {
+				session.playing = false
+				session.targetVoiceChannelID = ""
+				m.mu.Unlock()
+				return
+			}
 		}
 		m.mu.Unlock()
 	}

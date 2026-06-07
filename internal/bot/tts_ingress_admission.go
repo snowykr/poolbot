@@ -168,7 +168,7 @@ func (b *Bot) buildTTSIngressJobHandle(handle ttsIngressMessageHandle) (*ttsIngr
 		return nil, ttsIngressDropReasonVoiceChannelConflict, nil, nil
 	}
 	lockedMusicVoiceChannelID := b.currentMusicTargetVoiceChannelID(guildID)
-	if lockedMusicVoiceChannelID != "" && lockedMusicVoiceChannelID != voiceChannelID {
+	if lockedMusicVoiceChannelID != "" {
 		return nil, ttsIngressDropReasonVoiceChannelConflict, nil, nil
 	}
 

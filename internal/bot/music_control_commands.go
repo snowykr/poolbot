@@ -18,11 +18,14 @@ func (b *Bot) handleMusicStopCommandHandle(handle commandInteractionHandle, ctx 
 		b.respondWithEmbedHandle(handle, "❌ 오류", "서버에서만 사용할 수 있는 명령어입니다.", musicCommandErrorColor, true)
 		return
 	}
-	if !b.stopMusic(ctx.GuildID) {
-		b.respondWithEmbedHandle(handle, "🎵 음악", musicCommandIdleMessage, musicCommandColor, true)
+	if err := b.respondInteractionDeferredHandle(handle); err != nil {
 		return
 	}
-	b.respondWithEmbedHandle(handle, "⏹️ 정지", musicCommandStopMessage, musicCommandColor, true)
+	if !b.stopMusic(ctx.GuildID) {
+		b.followUpWithEmbedHandle(handle, "🎵 음악", musicCommandIdleMessage, musicCommandColor)
+		return
+	}
+	b.followUpWithEmbedHandle(handle, "⏹️ 정지", musicCommandStopMessage, musicCommandColor)
 }
 
 func (b *Bot) handleMusicSkipCommandHandle(handle commandInteractionHandle, ctx poolBotInteractionContext) {

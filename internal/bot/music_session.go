@@ -3,7 +3,6 @@ package bot
 import (
 	"context"
 	"fmt"
-	"strings"
 
 	"poolbot/internal/music"
 )
@@ -26,8 +25,7 @@ func (b *Bot) enqueueMusicTrack(ctx context.Context, guildID string, track music
 	defer unlock()
 
 	lockedTTSVoiceChannelID := b.currentTTSTargetVoiceChannelID(guildID)
-	trackVoiceChannelID := strings.TrimSpace(track.VoiceChannelID)
-	if lockedTTSVoiceChannelID != "" && trackVoiceChannelID != "" && lockedTTSVoiceChannelID != trackVoiceChannelID {
+	if lockedTTSVoiceChannelID != "" {
 		return music.ErrVoiceChannelConflict
 	}
 	manager := b.getMusicSessionManager()
