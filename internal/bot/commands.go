@@ -12,7 +12,7 @@ import (
 )
 
 const (
-	autoCleanupTimeRequiredMessage  = "자동 삭제에는 시간을 입력하거나 '끄기'를 사용하세요."
+	autoCleanupTimeRequiredMessage  = "자동 삭제에는 시간을 입력하세요."
 	timerCleanupMinimumTTLMessage   = "타이머 삭제는 최소 1분부터 설정할 수 있습니다."
 	timerCleanupMaximumTTLMessage   = "타이머 삭제는 최대 10분까지 설정할 수 있습니다."
 	autoCleanupInvalidTimeMessage   = "잘못된 시간 형식입니다.\n예: 30초, 10분, 1시간, 1일"
@@ -101,22 +101,9 @@ func (b *Bot) handleApplicationCommandInteractionHandle(handle commandInteractio
 }
 
 func (b *Bot) handleInactiveCleanupTargetHandle(handle commandInteractionHandle, channel cleanupChannelTarget, timeStr string) {
-	interval, disable, validationMessage := parseAutoCleanupTime(CleanupModeInactive, timeStr)
+	interval, _, validationMessage := parseAutoCleanupTime(CleanupModeInactive, timeStr)
 	if validationMessage != "" {
 		b.followUpWithEmbedHandle(handle, "❌ 오류", validationMessage, 0xED4245)
-		return
-	}
-
-	if disable {
-		if err := b.stopCleanupTask(channel.GuildID, channel.ID); err != nil {
-			logger.Error("Failed to disable inactive cleanup: %v", err)
-			b.followUpWithEmbedHandle(handle, "❌ 오류",
-				"비활성시 삭제 비활성화에 실패했습니다.", 0xED4245)
-			return
-		}
-
-		b.followUpWithEmbedHandle(handle, fmt.Sprintf("%s 채널 설정", channel.Name),
-			autoCleanupDisabledMessage, 0x57F287)
 		return
 	}
 
@@ -134,22 +121,9 @@ func (b *Bot) handleInactiveCleanupTargetHandle(handle commandInteractionHandle,
 }
 
 func (b *Bot) handleTimerCleanupTargetHandle(handle commandInteractionHandle, channel cleanupChannelTarget, timeStr string) {
-	interval, disable, validationMessage := parseAutoCleanupTime(CleanupModeTimer, timeStr)
+	interval, _, validationMessage := parseAutoCleanupTime(CleanupModeTimer, timeStr)
 	if validationMessage != "" {
 		b.followUpWithEmbedHandle(handle, "❌ 오류", validationMessage, 0xED4245)
-		return
-	}
-
-	if disable {
-		if err := b.stopCleanupTask(channel.GuildID, channel.ID); err != nil {
-			logger.Error("Failed to disable timer cleanup: %v", err)
-			b.followUpWithEmbedHandle(handle, "❌ 오류",
-				"타이머 삭제 비활성화에 실패했습니다.", 0xED4245)
-			return
-		}
-
-		b.followUpWithEmbedHandle(handle, fmt.Sprintf("%s 채널 설정", channel.Name),
-			autoCleanupDisabledMessage, 0x57F287)
 		return
 	}
 
@@ -163,6 +137,17 @@ func (b *Bot) handleTimerCleanupTargetHandle(handle commandInteractionHandle, ch
 	formattedTime := formatTimeDisplay(timeStr)
 	description := buildTimerEnableDescription(formattedTime)
 	b.followUpWithEmbedHandle(handle, fmt.Sprintf("✅ %s 채널 설정 완료", channel.Name), description, 0x57F287)
+}
+func (b *Bot) handleDisableCleanupTargetHandle(handle commandInteractionHandle, channel cleanupChannelTarget) {
+	if err := b.stopCleanupTask(channel.GuildID, channel.ID); err != nil {
+		logger.Error("Failed to disable cleanup: %v", err)
+		b.followUpWithEmbedHandle(handle, "❌ 오류",
+			"자동 삭제 비활성화에 실패했습니다.", 0xED4245)
+		return
+	}
+
+	b.followUpWithEmbedHandle(handle, fmt.Sprintf("%s 채널 설정", channel.Name),
+		autoCleanupDisabledMessage, 0x57F287)
 }
 
 func (b *Bot) applyAutoCleanupConfigTarget(channel cleanupChannelTarget, mode string, interval int) error {
@@ -399,10 +384,6 @@ func parseAutoCleanupTime(mode string, timeStr string) (int, bool, string) {
 	normalizedTime := strings.TrimSpace(strings.ToLower(timeStr))
 	if normalizedTime == "" {
 		return 0, false, autoCleanupTimeRequiredMessage
-	}
-
-	if normalizedTime == "끄기" {
-		return 0, true, ""
 	}
 
 	if normalizedTime == "전체" || normalizedTime == "all" || normalizedTime == "off" {

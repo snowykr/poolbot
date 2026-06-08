@@ -5,7 +5,7 @@
 | 1A | Interaction response | follow-up retry | `followUpWithEmbed` retries once and keeps ephemeral webhook params |
 | 1B | Command routing | unsupported interaction | `onInteractionCreate` ignores non-command interactions |
 | 1B | Command routing | unknown command | unknown commands do not dispatch handlers |
-| 1B | Command routing | `/풀봇 삭제 상태` | command routes through delete flow, defers, resolves channel, and returns status |
+| 1B | Command routing | `/풀봇 삭제 설정 옵션:상태` | command routes through delete setup flow, defers, resolves channel, and returns status |
 | 1B | Permission gate | delete without permission | delete command returns permission-denied embed and skips handler execution |
 | 1B | Permission gate | manage-messages permission | `checkUserPermissions` allows moderator permission |
 | 1B | Permission gate | named role permission | `checkUserPermissions` allows configured role names |
@@ -16,9 +16,9 @@
 | 1C | Immediate cleanup | fetch failure | `executeImmediateCleanup` returns fetch errors without reporting false deletions |
 | 1C | Delete fallback | bulk delete failure | `deleteMessages` falls back to single deletes and reports partial success |
 | 1D | Handler wrappers | inactive cleanup success | inactive config persists and runtime starts with success follow-up |
-| 1D | Handler wrappers | inactive cleanup disable success | inactive disable path removes config and returns disabled follow-up |
+| 1D | Handler wrappers | `/풀봇 삭제 끄기` disable success | dedicated delete disable path removes config and returns disabled follow-up |
 | 1D | Handler wrappers | timer cleanup success | timer config persists and runtime starts with success follow-up |
-| 1D | Handler wrappers | timer cleanup disable success | timer disable path removes config and returns disabled follow-up |
+| 1D | Handler wrappers | legacy `시간:끄기` rejected | setup time token `끄기` is invalid and does not remove cleanup config |
 | 1D | Handler wrappers | status lookup failure | `handleShowStatus` reports config lookup failure |
 | 2A | Ready glue | register success path | `registerCommands` bulk-overwrites the global command set |
 | 2A | Ready glue | register failure continuation | `handleReadyEvent` still loads persistent data when registration fails |

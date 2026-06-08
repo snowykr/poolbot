@@ -120,8 +120,10 @@ func convertDisgoSlashCommandData(data disgodiscord.SlashCommandInteractionData)
 	leafOptions := convertDisgoSlashCommandOptions(data.Options)
 	if data.SubCommandGroupName != nil && data.SubCommandName != nil {
 		converted.Options = []*commandInteractionOption{{
+			Type: commandInteractionOptionType(discordApplicationCommandOptionSubCommandGroup),
 			Name: *data.SubCommandGroupName,
 			Options: []*commandInteractionOption{{
+				Type:    commandInteractionOptionType(discordApplicationCommandOptionSubCommand),
 				Name:    *data.SubCommandName,
 				Options: leafOptions,
 			}},
@@ -130,6 +132,7 @@ func convertDisgoSlashCommandData(data disgodiscord.SlashCommandInteractionData)
 	}
 	if data.SubCommandName != nil {
 		converted.Options = []*commandInteractionOption{{
+			Type:    commandInteractionOptionType(discordApplicationCommandOptionSubCommand),
 			Name:    *data.SubCommandName,
 			Options: leafOptions,
 		}}

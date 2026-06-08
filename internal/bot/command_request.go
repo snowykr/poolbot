@@ -1,9 +1,12 @@
 package bot
 
 import (
+	"errors"
 	"fmt"
 	"strings"
 )
+
+const deleteCommandShapeChangedMessage = "삭제 명령 형식이 변경되었습니다. /풀봇 삭제 끄기 채널:<채널> 또는 /풀봇 삭제 설정 ... 형식을 사용해 주세요"
 
 type poolBotCommandInvocation struct {
 	CommandName string
@@ -27,14 +30,17 @@ func parsePoolBotCommandInvocationHandle(handle commandInteractionHandle) (poolB
 	invocation.PrimaryName = primary.Name
 
 	switch primary.Name {
-	case "삭제":
-		invocation.LeafName = primary.Name
-		invocation.Options = primary.Options
-	case "tts", "음악":
+	case "삭제", "tts", "음악":
 		if len(primary.Options) == 0 {
 			return invocation, fmt.Errorf("%s 명령어 옵션이 없습니다", primary.Name)
 		}
 		leaf := primary.Options[0]
+		if leaf.Type != commandInteractionOptionType(discordApplicationCommandOptionSubCommand) {
+			if primary.Name == "삭제" {
+				return invocation, errors.New(deleteCommandShapeChangedMessage)
+			}
+			return invocation, fmt.Errorf("%s 명령어 옵션이 없습니다", primary.Name)
+		}
 		invocation.LeafName = leaf.Name
 		invocation.Options = leaf.Options
 	default:
@@ -150,6 +156,9 @@ func parseDeleteCommandRequest(options []*commandInteractionOption) (deleteComma
 	return req, nil
 }
 
+func parseDeleteDisableCommandRequest(options []*commandInteractionOption) (ttsChannelCommandRequest, error) {
+	return parseTTSChannelCommandRequest(options)
+}
 func parseTTSChannelCommandRequest(options []*commandInteractionOption) (ttsChannelCommandRequest, error) {
 	req := ttsChannelCommandRequest{}
 	for _, opt := range options {

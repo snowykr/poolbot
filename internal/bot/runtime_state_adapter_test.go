@@ -192,7 +192,7 @@ func TestNewDisgoBackendBundleBuildsBinder(t *testing.T) {
 		"name":"풀봇",
 		"type":1,
 		"resolved":{},
-		"options":[{"name":"삭제","type":1,"options":[{"name":"채널","type":7,"value":"123456789012345678"}]}]
+		"options":[{"name":"삭제","type":2,"options":[{"name":"설정","type":1,"options":[{"name":"채널","type":7,"value":"123456789012345678"}]}]}]
 	}`), &slashData); err != nil {
 		t.Fatalf("failed to decode disgo slash command data: %v", err)
 	}
@@ -791,9 +791,11 @@ func TestDisgoApplicationCommandBinderSupportsDeferredFollowup(t *testing.T) {
 			"type":1,
 			"resolved":{},
 			"options":[
-				{"name":"삭제","type":1,"options":[
-					{"name":"채널","type":7,"value":"123456789012345678"},
-					{"name":"옵션","type":3,"value":"지원안함"}
+				{"name":"삭제","type":2,"options":[
+					{"name":"설정","type":1,"options":[
+						{"name":"채널","type":7,"value":"123456789012345678"},
+						{"name":"옵션","type":3,"value":"지원안함"}
+					]}
 				]}
 			]
 		}
