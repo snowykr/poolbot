@@ -291,6 +291,10 @@ func (b *Bot) maybeScheduleMusicPanelReposition(handle *messageCreateHandle) {
 	if strings.TrimSpace(*config.ChannelID) != strings.TrimSpace(handle.channelID) {
 		return
 	}
+	if b.musicAndTTSChannelsConflict(handle.guildID, handle.channelID) {
+		logger.Warn("Skipping music panel reposition for guild %s channel %s because TTS and music channels are configured to the same channel", handle.guildID, handle.channelID)
+		return
+	}
 	panelID := strings.TrimSpace(*config.PanelMessageID)
 	if panelID == "" {
 		return

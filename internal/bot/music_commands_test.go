@@ -1,6 +1,8 @@
 package bot
 
 import (
+	"errors"
+	"poolbot/internal/models"
 	"strings"
 	"testing"
 )
@@ -187,5 +189,134 @@ func TestMusicCommandRemovedLeavesReturnUnknownCommand(t *testing.T) {
 				t.Fatalf("expected unknown command description, got %q", description)
 			}
 		})
+	}
+}
+func TestMusicChannelCommandRejectsTTSChannel(t *testing.T) {
+	b := &Bot{}
+	channel := &discordChannel{ID: "shared-channel", GuildID: "guild-1", Type: discordChannelTypeGuildText, Name: "shared"}
+	b.getChannelFn = func(string) (*discordChannel, error) { return channel, nil }
+	b.getTTSChannelConfigFn = func(string) (*models.TTSChannel, error) {
+		channelID := channel.ID
+		return &models.TTSChannel{GuildID: channel.GuildID, ChannelID: &channelID, Enabled: true}, nil
+	}
+	b.upsertMusicChannelIDFn = func(string, string) error {
+		t.Fatal("conflicting music channel must not be saved")
+		return nil
+	}
+	var title, description string
+	b.interactionRespondHandleFn = func(_ commandInteractionHandle, _ commandMessageSpec, _ commandInteractionResponseType) error {
+		return nil
+	}
+	b.followUpWithEmbedHandleFn = func(_ commandInteractionHandle, gotTitle, gotDescription string, _ int) {
+		title = gotTitle
+		description = gotDescription
+	}
+
+	b.handlePoolBotCommandInvocationHandle(commandInteractionHandle{}, poolBotInteractionContext{GuildID: "guild-1", MemberPermissions: discordPermissionAdministrator}, poolBotCommandInvocation{
+		PrimaryName: "음악",
+		LeafName:    "채널",
+		Options: newCommandOptions([]*discordApplicationCommandDataOption{
+			newChannelOption("채널", channel.ID),
+		}),
+	})
+
+	if title != "❌ 오류" || !strings.Contains(description, "이미 TTS 채널") {
+		t.Fatalf("expected TTS conflict rejection, got %q/%q", title, description)
+	}
+}
+
+func TestMusicChannelCommandAllowsDifferentFromTTSChannel(t *testing.T) {
+	b := &Bot{}
+	channel := &discordChannel{ID: "music-channel", GuildID: "guild-1", Type: discordChannelTypeGuildText, Name: "music"}
+	b.getChannelFn = func(string) (*discordChannel, error) { return channel, nil }
+	ttsChannelID := "tts-channel"
+	b.getTTSChannelConfigFn = func(string) (*models.TTSChannel, error) {
+		return &models.TTSChannel{GuildID: channel.GuildID, ChannelID: &ttsChannelID, Enabled: true}, nil
+	}
+	saved := false
+	b.upsertMusicChannelIDFn = func(guildID, channelID string) error {
+		saved = guildID == channel.GuildID && channelID == channel.ID
+		return nil
+	}
+	b.interactionRespondHandleFn = func(_ commandInteractionHandle, _ commandMessageSpec, _ commandInteractionResponseType) error {
+		return nil
+	}
+	b.followUpWithEmbedHandleFn = func(commandInteractionHandle, string, string, int) {}
+
+	b.handlePoolBotCommandInvocationHandle(commandInteractionHandle{}, poolBotInteractionContext{GuildID: "guild-1", MemberPermissions: discordPermissionAdministrator}, poolBotCommandInvocation{
+		PrimaryName: "음악",
+		LeafName:    "채널",
+		Options: newCommandOptions([]*discordApplicationCommandDataOption{
+			newChannelOption("채널", channel.ID),
+		}),
+	})
+
+	if !saved {
+		t.Fatal("expected different music channel to be saved")
+	}
+}
+func TestMusicChannelCommandFailsClosedWhenTTSLookupFails(t *testing.T) {
+	b := &Bot{}
+	channel := &discordChannel{ID: "music-channel", GuildID: "guild-1", Type: discordChannelTypeGuildText, Name: "music"}
+	b.getChannelFn = func(string) (*discordChannel, error) { return channel, nil }
+	b.getTTSChannelConfigFn = func(string) (*models.TTSChannel, error) {
+		return nil, errors.New("lookup failed")
+	}
+	b.upsertMusicChannelIDFn = func(string, string) error {
+		t.Fatal("music channel must not be saved when TTS config lookup fails")
+		return nil
+	}
+	b.interactionRespondHandleFn = func(_ commandInteractionHandle, _ commandMessageSpec, _ commandInteractionResponseType) error {
+		return nil
+	}
+	var description string
+	b.followUpWithEmbedHandleFn = func(_ commandInteractionHandle, _, gotDescription string, _ int) {
+		description = gotDescription
+	}
+
+	b.handlePoolBotCommandInvocationHandle(commandInteractionHandle{}, poolBotInteractionContext{GuildID: "guild-1", MemberPermissions: discordPermissionAdministrator}, poolBotCommandInvocation{
+		PrimaryName: "음악",
+		LeafName:    "채널",
+		Options: newCommandOptions([]*discordApplicationCommandDataOption{
+			newChannelOption("채널", channel.ID),
+		}),
+	})
+
+	if !strings.Contains(description, "분리 여부를 확인하지 못했습니다") {
+		t.Fatalf("expected fail-closed separation message, got %q", description)
+	}
+}
+
+func TestMusicChannelCommandAllowsDisabledOrEmptyTTSChannel(t *testing.T) {
+	for _, config := range []*models.TTSChannel{
+		nil,
+		{GuildID: "guild-1", Enabled: false, ChannelID: stringPtr("music-channel")},
+		{GuildID: "guild-1", Enabled: true, ChannelID: stringPtr("   ")},
+	} {
+		b := &Bot{}
+		channel := &discordChannel{ID: "music-channel", GuildID: "guild-1", Type: discordChannelTypeGuildText, Name: "music"}
+		b.getChannelFn = func(string) (*discordChannel, error) { return channel, nil }
+		b.getTTSChannelConfigFn = func(string) (*models.TTSChannel, error) { return config, nil }
+		saved := false
+		b.upsertMusicChannelIDFn = func(string, string) error {
+			saved = true
+			return nil
+		}
+		b.interactionRespondHandleFn = func(_ commandInteractionHandle, _ commandMessageSpec, _ commandInteractionResponseType) error {
+			return nil
+		}
+		b.followUpWithEmbedHandleFn = func(commandInteractionHandle, string, string, int) {}
+
+		b.handlePoolBotCommandInvocationHandle(commandInteractionHandle{}, poolBotInteractionContext{GuildID: "guild-1", MemberPermissions: discordPermissionAdministrator}, poolBotCommandInvocation{
+			PrimaryName: "음악",
+			LeafName:    "채널",
+			Options: newCommandOptions([]*discordApplicationCommandDataOption{
+				newChannelOption("채널", channel.ID),
+			}),
+		})
+
+		if !saved {
+			t.Fatalf("expected music channel save for non-conflicting config %+v", config)
+		}
 	}
 }

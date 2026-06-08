@@ -815,6 +815,10 @@ func (b *Bot) onMessageCreate(m *discordMessageCreate) {
 	if !b.handleMessageCreateActivityHandle(&handle) {
 		return
 	}
+	if b.handleMusicURLMessageIngressHandle(newMusicURLMessageHandle(m)).consumed {
+		return
+	}
+	b.maybeScheduleMusicPanelReposition(&handle)
 	b.handleTTSIngressHandle(newTTSIngressMessageHandle(m))
 }
 

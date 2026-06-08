@@ -5805,3 +5805,114 @@ func TestFollowUpWithEmbedHandleUsesHandleHook(t *testing.T) {
 
 	b.followUpWithEmbedHandle(handle, "done", "ok", 0x57F287)
 }
+func TestTTSChannelCommandRejectsMusicChannel(t *testing.T) {
+	b := newTestBot()
+	channel := &discordChannel{ID: "shared-channel", GuildID: "guild-1", Name: "shared"}
+	musicChannelID := channel.ID
+	b.getChannelFn = func(string) (*discordChannel, error) { return channel, nil }
+	b.getMusicPanelConfigFn = func(string) (*models.MusicChannel, error) {
+		return &models.MusicChannel{GuildID: channel.GuildID, ChannelID: &musicChannelID, Enabled: true}, nil
+	}
+	b.upsertTTSChannelIDFn = func(string, string) error {
+		t.Fatal("conflicting TTS channel must not be saved")
+		return nil
+	}
+	b.interactionRespondHandleFn = func(commandInteractionHandle, commandMessageSpec, commandInteractionResponseType) error { return nil }
+	var title, description string
+	b.followUpWithEmbedHandleFn = func(_ commandInteractionHandle, gotTitle, gotDescription string, _ int) {
+		title = gotTitle
+		description = gotDescription
+	}
+
+	invokeTTSChannelCommand(b, nil, newInteraction("풀봇", nil), []*discordApplicationCommandDataOption{
+		newChannelOption("채널", channel.ID),
+	})
+
+	if title != "❌ 오류" || !strings.Contains(description, "이미 음악 채널") {
+		t.Fatalf("expected music conflict rejection, got %q/%q", title, description)
+	}
+}
+
+func TestTTSChannelCommandAllowsDifferentFromMusicChannel(t *testing.T) {
+	b := newTestBot()
+	channel := &discordChannel{ID: "tts-channel", GuildID: "guild-1", Name: "tts"}
+	musicChannelID := "music-channel"
+	b.getChannelFn = func(string) (*discordChannel, error) { return channel, nil }
+	b.getMusicPanelConfigFn = func(string) (*models.MusicChannel, error) {
+		return &models.MusicChannel{GuildID: channel.GuildID, ChannelID: &musicChannelID, Enabled: true}, nil
+	}
+	saved := false
+	b.upsertTTSChannelIDFn = func(guildID, channelID string) error {
+		saved = guildID == channel.GuildID && channelID == channel.ID
+		return nil
+	}
+	b.getTTSChannelConfigFn = func(string) (*models.TTSChannel, error) {
+		return &models.TTSChannel{GuildID: channel.GuildID, ChannelID: &channel.ID, Enabled: true}, nil
+	}
+	b.interactionRespondHandleFn = func(commandInteractionHandle, commandMessageSpec, commandInteractionResponseType) error { return nil }
+	b.followUpWithEmbedHandleFn = func(commandInteractionHandle, string, string, int) {}
+
+	invokeTTSChannelCommand(b, nil, newInteraction("풀봇", nil), []*discordApplicationCommandDataOption{
+		newChannelOption("채널", channel.ID),
+	})
+
+	if !saved {
+		t.Fatal("expected different TTS channel to be saved")
+	}
+}
+func TestTTSChannelCommandFailsClosedWhenMusicLookupFails(t *testing.T) {
+	b := newTestBot()
+	channel := &discordChannel{ID: "tts-channel", GuildID: "guild-1", Name: "tts"}
+	b.getChannelFn = func(string) (*discordChannel, error) { return channel, nil }
+	b.getMusicPanelConfigFn = func(string) (*models.MusicChannel, error) {
+		return nil, fmt.Errorf("lookup failed")
+	}
+	b.upsertTTSChannelIDFn = func(string, string) error {
+		t.Fatal("TTS channel must not be saved when music config lookup fails")
+		return nil
+	}
+	b.interactionRespondHandleFn = func(commandInteractionHandle, commandMessageSpec, commandInteractionResponseType) error { return nil }
+	var description string
+	b.followUpWithEmbedHandleFn = func(_ commandInteractionHandle, _, gotDescription string, _ int) {
+		description = gotDescription
+	}
+
+	invokeTTSChannelCommand(b, nil, newInteraction("풀봇", nil), []*discordApplicationCommandDataOption{
+		newChannelOption("채널", channel.ID),
+	})
+
+	if !strings.Contains(description, "분리 여부를 확인하지 못했습니다") {
+		t.Fatalf("expected fail-closed separation message, got %q", description)
+	}
+}
+
+func TestTTSChannelCommandAllowsDisabledOrEmptyMusicChannel(t *testing.T) {
+	for _, config := range []*models.MusicChannel{
+		nil,
+		{GuildID: "guild-1", Enabled: false, ChannelID: stringPtr("tts-channel")},
+		{GuildID: "guild-1", Enabled: true, ChannelID: stringPtr("   ")},
+	} {
+		b := newTestBot()
+		channel := &discordChannel{ID: "tts-channel", GuildID: "guild-1", Name: "tts"}
+		b.getChannelFn = func(string) (*discordChannel, error) { return channel, nil }
+		b.getMusicPanelConfigFn = func(string) (*models.MusicChannel, error) { return config, nil }
+		saved := false
+		b.upsertTTSChannelIDFn = func(string, string) error {
+			saved = true
+			return nil
+		}
+		b.getTTSChannelConfigFn = func(string) (*models.TTSChannel, error) {
+			return &models.TTSChannel{GuildID: channel.GuildID, ChannelID: &channel.ID, Enabled: true}, nil
+		}
+		b.interactionRespondHandleFn = func(commandInteractionHandle, commandMessageSpec, commandInteractionResponseType) error { return nil }
+		b.followUpWithEmbedHandleFn = func(commandInteractionHandle, string, string, int) {}
+
+		invokeTTSChannelCommand(b, nil, newInteraction("풀봇", nil), []*discordApplicationCommandDataOption{
+			newChannelOption("채널", channel.ID),
+		})
+
+		if !saved {
+			t.Fatalf("expected TTS channel save for non-conflicting config %+v", config)
+		}
+	}
+}

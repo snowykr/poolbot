@@ -78,6 +78,14 @@ func (b *Bot) handleMusicChannelCommandHandle(handle commandInteractionHandle, c
 		b.followUpWithEmbedHandle(handle, "❌ 오류", "채널을 찾을 수 없습니다.", musicCommandErrorColor)
 		return
 	}
+	if conflicts, err := b.ttsChannelConflictsWithMusicChannel(channel.GuildID, channel.ID); err != nil {
+		logger.Error("Failed to verify TTS/music channel separation for guild %s: %v", channel.GuildID, err)
+		b.followUpWithEmbedHandle(handle, "❌ 오류", "TTS 채널과 음악 채널 분리 여부를 확인하지 못했습니다. 잠시 후 다시 시도해 주세요.", musicCommandErrorColor)
+		return
+	} else if conflicts {
+		b.followUpWithEmbedHandle(handle, "❌ 오류", "이 채널은 이미 TTS 채널로 설정되어 있습니다. 음악 채널은 TTS 채널과 다른 텍스트 채널을 선택해 주세요.", musicCommandErrorColor)
+		return
+	}
 	previousConfig, _ := b.getMusicPanelConfig(channel.GuildID)
 	if err := b.upsertMusicChannelID(channel.GuildID, channel.ID); err != nil {
 		logger.Error("Failed to save music channel config for guild %s: %v", channel.GuildID, err)
@@ -519,4 +527,148 @@ func (b *Bot) playMusicTrackWithConnection(ctx context.Context, conn music.Voice
 		return fmt.Errorf("music voice connection adapter is unavailable")
 	}
 	return sendMusicOggOpus(ctx, botConn.botVoiceConnection(), opus)
+}
+
+type musicURLIngressResult struct {
+	consumed bool
+	reason   string
+}
+
+type musicURLMessageHandle struct {
+	guildID     string
+	channelID   string
+	messageID   string
+	authorID    string
+	authorIsBot bool
+	content     string
+	webhookID   string
+	messageType int
+}
+
+func newMusicURLMessageHandle(message *discordMessageCreate) musicURLMessageHandle {
+	raw := messageCreateMessage(message)
+	messageType := discordMessageTypeDefaultRaw
+	if raw != nil {
+		messageType = raw.Type
+	}
+	return musicURLMessageHandle{
+		guildID:     messageCreateGuildID(message),
+		channelID:   messageCreateChannelID(message),
+		messageID:   messageCreateID(message),
+		authorID:    messageCreateAuthorID(message),
+		authorIsBot: messageCreateAuthorIsBot(message),
+		content:     messageContentValue(raw),
+		webhookID:   messageCreateWebhookID(message),
+		messageType: messageType,
+	}
+}
+
+func (b *Bot) handleMusicURLMessageIngressHandle(handle musicURLMessageHandle) musicURLIngressResult {
+	if b == nil {
+		return musicURLIngressResult{reason: "bot_unavailable"}
+	}
+	guildID := strings.TrimSpace(handle.guildID)
+	channelID := strings.TrimSpace(handle.channelID)
+	messageID := strings.TrimSpace(handle.messageID)
+	userID := strings.TrimSpace(handle.authorID)
+	if guildID == "" || channelID == "" || messageID == "" || userID == "" || handle.authorIsBot || strings.TrimSpace(handle.webhookID) != "" || handle.messageType != discordMessageTypeDefaultRaw {
+		return musicURLIngressResult{reason: "unsupported_message"}
+	}
+	query, ok := plainYouTubeMusicURL(handle.content)
+	if !ok {
+		return musicURLIngressResult{reason: "not_plain_youtube_url"}
+	}
+	config, err := b.getMusicPanelConfig(guildID)
+	if err != nil || config == nil || !config.Enabled || config.ChannelID == nil || strings.TrimSpace(*config.ChannelID) != channelID {
+		if err != nil {
+			logger.Warn("event=%q action=%q outcome=%q guild_id=%q channel_id=%q message_id=%q error=%q", "music_url_ingress", "config_lookup", "ignored", guildID, channelID, messageID, err.Error())
+		}
+		return musicURLIngressResult{reason: "music_channel_mismatch"}
+	}
+	result := musicURLIngressResult{consumed: true, reason: "consumed"}
+	defer b.deleteConsumedMusicURLMessage(guildID, channelID, messageID, userID)
+
+	voiceChannelID := b.currentMusicUserVoiceChannelID(guildID, userID)
+	if voiceChannelID == "" {
+		logger.Warn("event=%q action=%q outcome=%q guild_id=%q channel_id=%q message_id=%q user_id=%q", "music_url_ingress", "add_track", "missing_voice", guildID, channelID, messageID, userID)
+		return result
+	}
+	ctx, cancel := context.WithTimeout(b.musicCommandContext(), musicMetadataTimeout)
+	defer cancel()
+	_, err = b.addMusicTrack(ctx, musicAddTrackRequest{GuildID: guildID, UserID: userID, VoiceChannelID: voiceChannelID, Query: query, Source: "message_url"})
+	if err != nil {
+		logger.Warn("event=%q action=%q outcome=%q guild_id=%q channel_id=%q message_id=%q user_id=%q error=%q", "music_url_ingress", "add_track", "failed", guildID, channelID, messageID, userID, sanitizeMusicCommandErrorForLog(err, query))
+		return result
+	}
+	b.refreshMusicPanel(guildID)
+	logger.Info("event=%q action=%q outcome=%q guild_id=%q channel_id=%q message_id=%q user_id=%q", "music_url_ingress", "add_track", "queued", guildID, channelID, messageID, userID)
+	return result
+}
+
+func (b *Bot) deleteConsumedMusicURLMessage(guildID, channelID, messageID, userID string) {
+	runtime := b.resolveDiscordRuntime()
+	if runtime == nil {
+		logger.Warn("event=%q action=%q outcome=%q guild_id=%q channel_id=%q message_id=%q user_id=%q", "music_url_ingress", "delete_message", "runtime_unavailable", guildID, channelID, messageID, userID)
+		return
+	}
+	if err := runtime.ChannelMessageDelete(channelID, messageID); err != nil {
+		kind := runtime.ClassifyMessageRESTError(err)
+		if kind == discordMessageRESTErrorUnknownMessage {
+			return
+		}
+		logger.Warn("event=%q action=%q outcome=%q guild_id=%q channel_id=%q message_id=%q user_id=%q error=%q", "music_url_ingress", "delete_message", string(kind), guildID, channelID, messageID, userID, err.Error())
+	}
+}
+
+func plainYouTubeMusicURL(content string) (string, bool) {
+	trimmed := strings.TrimSpace(content)
+	fields := strings.Fields(trimmed)
+	if len(fields) != 1 || fields[0] != trimmed {
+		return "", false
+	}
+	parsed, err := url.Parse(trimmed)
+	if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" {
+		return "", false
+	}
+	host := strings.ToLower(parsed.Hostname())
+	switch host {
+	case "youtube.com", "www.youtube.com", "m.youtube.com", "music.youtube.com", "youtu.be":
+		return trimmed, true
+	default:
+		return "", false
+	}
+}
+
+func (b *Bot) musicChannelConflictsWithTTSChannel(guildID, selectedChannelID string) (bool, error) {
+	if b == nil || (b.getMusicPanelConfigFn == nil && b.db == nil) {
+		return false, nil
+	}
+	config, err := b.getMusicPanelConfig(guildID)
+	if err != nil || config == nil || !config.Enabled || config.ChannelID == nil {
+		return false, err
+	}
+	return strings.TrimSpace(*config.ChannelID) != "" && strings.TrimSpace(*config.ChannelID) == strings.TrimSpace(selectedChannelID), nil
+}
+
+func (b *Bot) ttsChannelConflictsWithMusicChannel(guildID, selectedChannelID string) (bool, error) {
+	config, err := b.getTTSChannelConfig(guildID)
+	if err != nil || config == nil || !config.Enabled || config.ChannelID == nil {
+		return false, err
+	}
+	return strings.TrimSpace(*config.ChannelID) != "" && strings.TrimSpace(*config.ChannelID) == strings.TrimSpace(selectedChannelID), nil
+}
+
+func (b *Bot) musicAndTTSChannelsConflict(guildID, channelID string) bool {
+	if b == nil || (b.getMusicPanelConfigFn == nil && b.db == nil) {
+		return false
+	}
+	musicConfig, err := b.getMusicPanelConfig(guildID)
+	if err != nil || musicConfig == nil || !musicConfig.Enabled || musicConfig.ChannelID == nil || strings.TrimSpace(*musicConfig.ChannelID) != strings.TrimSpace(channelID) {
+		return false
+	}
+	ttsConfig, err := b.getTTSChannelConfig(guildID)
+	if err != nil || ttsConfig == nil || !ttsConfig.Enabled || ttsConfig.ChannelID == nil {
+		return false
+	}
+	return strings.TrimSpace(*ttsConfig.ChannelID) != "" && strings.TrimSpace(*ttsConfig.ChannelID) == strings.TrimSpace(*musicConfig.ChannelID)
 }

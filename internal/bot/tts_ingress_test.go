@@ -966,3 +966,42 @@ func setTTSIngressGuildRoles(t *testing.T, session *discordSession, guildID stri
 	}
 	guild.Roles = roles
 }
+func TestOnMessageCreateSameChannelMusicURLSkipsTTSDefensively(t *testing.T) {
+	b, session := newTTSIngressTestBot(t)
+	channelID := "shared-text"
+	selectedBotUserID := "poolbot"
+	b.getChannelConfigFn = func(string, string) (*models.Channel, error) { return nil, nil }
+	b.getTTSChannelConfigFn = func(guildID string) (*models.TTSChannel, error) {
+		return &models.TTSChannel{GuildID: guildID, ChannelID: &channelID, ExternalBotUserID: &selectedBotUserID, Enabled: true}, nil
+	}
+	b.getMusicPanelConfigFn = func(guildID string) (*models.MusicChannel, error) {
+		return &models.MusicChannel{GuildID: guildID, ChannelID: &channelID, Enabled: true}, nil
+	}
+	b.currentMusicUserVoiceChannelIDFn = func(string, string) string { return "" }
+	var jobs []*ttsIngressJob
+	b.enqueueTTSIngressJobFn = func(job *ttsIngressJob) error {
+		jobs = append(jobs, job)
+		return nil
+	}
+	deleted := ""
+	session.ChannelMessageDeleteFn = func(_ string, messageID string) error {
+		deleted = messageID
+		return nil
+	}
+
+	b.onMessageCreate(&discordMessageCreate{Message: &discordMessage{
+		ID:        snowflakeID(time.Date(2026, time.April, 10, 10, 0, 0, 0, time.UTC)),
+		GuildID:   "guild-1",
+		ChannelID: channelID,
+		Content:   "https://www.youtube.com/watch?v=track",
+		Author:    &discordUser{ID: "user-1", Username: "author"},
+		Type:      discordMessageTypeDefaultRaw,
+	}})
+
+	if len(jobs) != 0 {
+		t.Fatalf("expected consumed music URL to skip TTS, got jobs=%d", len(jobs))
+	}
+	if deleted == "" {
+		t.Fatal("expected consumed music URL message to be deleted")
+	}
+}
