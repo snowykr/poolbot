@@ -11,13 +11,12 @@ import (
 	"sync"
 	"time"
 
-	"github.com/bwmarrin/discordgo"
 	"poolbot/internal/logger"
 	"poolbot/internal/tts"
 )
 
 const ttsPlaybackFrameDuration = 20 * time.Millisecond
-const ttsPlaybackFirstSendTimeout = 5 * time.Second
+const defaultTTSPlaybackFirstSendTimeout = 5 * time.Second
 const ttsPlaybackSpeakingLeadDuration = 60 * time.Millisecond
 
 // Explicit dwell added to help prevent Discord-side audible playback lag between queued messages.
@@ -25,9 +24,29 @@ const ttsPlaybackSpeakingStopDwellDuration = 2 * time.Second
 const defaultTTSStreamReadIdleTimeout = 30 * time.Second
 const defaultTTSPlaybackTransportDrainTimeout = 500 * time.Millisecond
 
+const (
+	discordPermissionVoiceConnect int64 = 1 << 20
+	discordPermissionVoiceSpeak   int64 = 1 << 21
+)
+
 var ttsPlaybackFrameWait = waitForTTSPlaybackFrame
+var ttsPlaybackFrameWaitMu sync.RWMutex
+var ttsPlaybackFirstSendTimeout = defaultTTSPlaybackFirstSendTimeout
+var ttsPlaybackFirstSendTimeoutMu sync.RWMutex
 var ttsPlaybackSpeakingBoundaryWait = waitForTTSPlaybackFrame
 var ttsPlaybackSpeakingBoundaryWaitMu sync.RWMutex
+
+func currentTTSPlaybackFrameWait() func(context.Context, time.Duration) error {
+	ttsPlaybackFrameWaitMu.RLock()
+	defer ttsPlaybackFrameWaitMu.RUnlock()
+	return ttsPlaybackFrameWait
+}
+
+func currentTTSPlaybackFirstSendTimeout() time.Duration {
+	ttsPlaybackFirstSendTimeoutMu.RLock()
+	defer ttsPlaybackFirstSendTimeoutMu.RUnlock()
+	return ttsPlaybackFirstSendTimeout
+}
 
 func currentTTSPlaybackSpeakingBoundaryWait() func(context.Context, time.Duration) error {
 	ttsPlaybackSpeakingBoundaryWaitMu.RLock()
@@ -114,7 +133,7 @@ func (b *Bot) runTTSPlaybackJob(ctx context.Context, control *ttsSessionPlayback
 		return fmt.Errorf("tts playback job is nil")
 	}
 
-	if err := b.revalidateTTSPlaybackJob(nil, job); err != nil {
+	if err := b.revalidateTTSPlaybackJob(job); err != nil {
 		logTTSEvent(ttsLogLevelWarn, ttsLogEventPlayback, ttsLogOutcomeDrop, ttsPlaybackFailureReason(err), ttsPlaybackLogFields(job, map[string]string{"error": err.Error()}))
 		return err
 	}
@@ -155,11 +174,11 @@ func (b *Bot) runTTSPlaybackJob(ctx context.Context, control *ttsSessionPlayback
 	var err error
 	if conn == nil {
 		shouldWaitForReady = true
-		if err := b.ensureTTSPlaybackPermissions(nil, job.GuildID, job.TargetVoiceChannelID); err != nil {
+		if err := b.ensureTTSPlaybackPermissions(job.GuildID, job.TargetVoiceChannelID); err != nil {
 			logTTSEvent(ttsLogLevelWarn, ttsLogEventPlayback, ttsLogOutcomeDrop, ttsPlaybackFailureReason(err), ttsPlaybackLogFields(job, map[string]string{"error": err.Error()}))
 			return err
 		}
-		adapter := b.ttsVoiceAdapter(nil)
+		adapter := b.ttsVoiceAdapter()
 		if adapter == nil {
 			return fmt.Errorf("tts voice adapter is unavailable")
 		}
@@ -248,7 +267,7 @@ func (b *Bot) runTTSPlaybackJob(ctx context.Context, control *ttsSessionPlayback
 	}
 	audioPackets := cloneTTSAudioPackets(prepared.audioPackets)
 
-	if err := b.revalidateTTSPlaybackJob(nil, job); err != nil {
+	if err := b.revalidateTTSPlaybackJob(job); err != nil {
 		logTTSEvent(ttsLogLevelWarn, ttsLogEventPlayback, ttsLogOutcomeDrop, ttsPlaybackFailureReason(err), ttsPlaybackLogFields(job, map[string]string{"error": err.Error()}))
 		return err
 	}
@@ -270,7 +289,7 @@ func (b *Bot) runTTSPlaybackJob(ctx context.Context, control *ttsSessionPlayback
 	sentPackets := 0
 	for index, packet := range audioPackets {
 		if sentPackets > 0 {
-			if err := ttsPlaybackFrameWait(ctx, ttsPlaybackFrameDuration); err != nil {
+			if err := currentTTSPlaybackFrameWait()(ctx, ttsPlaybackFrameDuration); err != nil {
 				if logTTSPlaybackCancellationIfNeeded(ctx, job, err) {
 					return err
 				}
@@ -299,7 +318,7 @@ func (b *Bot) runTTSPlaybackJob(ctx context.Context, control *ttsSessionPlayback
 					}
 				}
 			}
-			sendCtx, cancel = context.WithTimeout(ctx, ttsPlaybackFirstSendTimeout)
+			sendCtx, cancel = context.WithTimeout(ctx, currentTTSPlaybackFirstSendTimeout())
 		}
 		if err := conn.SendOpusFrame(sendCtx, packet); err != nil {
 			if cancel != nil {
@@ -329,7 +348,7 @@ func (b *Bot) runTTSPlaybackJob(ctx context.Context, control *ttsSessionPlayback
 		sentPackets++
 	}
 	if sentPackets > 0 {
-		if err := ttsPlaybackFrameWait(ctx, ttsPlaybackFrameDuration); err != nil {
+		if err := currentTTSPlaybackFrameWait()(ctx, ttsPlaybackFrameDuration); err != nil {
 			if logTTSPlaybackCancellationIfNeeded(ctx, job, err) {
 				return err
 			}
@@ -648,7 +667,7 @@ func (b *Bot) streamTTSPlayback(ctx context.Context, control *ttsSessionPlayback
 	if sentPackets == 0 {
 		return false, errTTSPlaybackStreamNeedsFallback
 	}
-	if err := ttsPlaybackFrameWait(ctx, ttsPlaybackFrameDuration); err != nil {
+	if err := currentTTSPlaybackFrameWait()(ctx, ttsPlaybackFrameDuration); err != nil {
 		return true, err
 	}
 	drainStartedAt := time.Now()
@@ -699,12 +718,12 @@ func (b *Bot) sendStreamingTTSOpusPackets(ctx context.Context, control *ttsSessi
 		}
 		recordTTSPlaybackInitialDTXMetrics(job, packet, packetObservedAt, sentPackets+sentNow == 0)
 		if sentPackets+sentNow > 0 {
-			if err := ttsPlaybackFrameWait(ctx, ttsPlaybackFrameDuration); err != nil {
+			if err := currentTTSPlaybackFrameWait()(ctx, ttsPlaybackFrameDuration); err != nil {
 				return sentNow, err
 			}
 		}
 		if sentPackets+sentNow == 0 {
-			if err := b.revalidateTTSPlaybackJob(nil, job); err != nil {
+			if err := b.revalidateTTSPlaybackJob(job); err != nil {
 				return sentNow, err
 			}
 			if !handlesOwnSpeaking && shouldPreSignalTTSPlaybackSpeaking(conn, job) {
@@ -724,7 +743,7 @@ func (b *Bot) sendStreamingTTSOpusPackets(ctx context.Context, control *ttsSessi
 		sendCtx := ctx
 		var cancel context.CancelFunc
 		if sentPackets+sentNow == 0 {
-			sendCtx, cancel = context.WithTimeout(ctx, ttsPlaybackFirstSendTimeout)
+			sendCtx, cancel = context.WithTimeout(ctx, currentTTSPlaybackFirstSendTimeout())
 		}
 		sendStartedAt := time.Time{}
 		if sentPackets+sentNow == 0 {
@@ -908,7 +927,7 @@ func logTTSPlaybackCancellationIfNeeded(ctx context.Context, job *ttsIngressJob,
 	return true
 }
 
-func (b *Bot) revalidateTTSPlaybackJob(session *discordgo.Session, job *ttsIngressJob) error {
+func (b *Bot) revalidateTTSPlaybackJob(job *ttsIngressJob) error {
 	if job == nil {
 		return fmt.Errorf("tts playback job is nil")
 	}
@@ -926,29 +945,29 @@ func (b *Bot) revalidateTTSPlaybackJob(session *discordgo.Session, job *ttsIngre
 		return fmt.Errorf("%w: expected %d", errTTSPlaybackConfigGeneration, job.ConfigGeneration)
 	}
 
-	selfUserID := b.currentBotUserID(session)
+	selfUserID := b.ownedBotUserID()
 	selectedBotUserID := normalizeOptionalString(config.ExternalBotUserID)
 	if selfUserID == "" || selectedBotUserID != selfUserID {
 		return fmt.Errorf("%w: selected=%s self=%s", errTTSPlaybackSelectedBotUnavailable, selectedBotUserID, selfUserID)
 	}
 
-	resolved := b.resolveDiscordSession(session)
-	if resolved == nil || resolved.State == nil {
+	guild := b.ownedGuildState(job.GuildID)
+	if guild == nil {
 		return errTTSPlaybackVoiceStateUnavailable
 	}
-	guild, err := resolved.State.Guild(job.GuildID)
-	if err != nil || guild == nil {
-		return errTTSPlaybackVoiceStateUnavailable
-	}
-	voiceState := ttsIngressFindVoiceState(guild.VoiceStates, job.AuthorID)
-	if voiceState == nil || strings.TrimSpace(voiceState.ChannelID) == "" {
+	voiceState := ttsIngressFindVoiceState(guildVoiceStates(guild), job.AuthorID)
+	if voiceState == nil {
 		return fmt.Errorf("%w: author=%s", errTTSPlaybackAuthorLeft, job.AuthorID)
 	}
-	if strings.TrimSpace(voiceState.ChannelID) != job.TargetVoiceChannelID {
-		return fmt.Errorf("%w: author=%s current_channel=%s", errTTSPlaybackAuthorMoved, job.AuthorID, strings.TrimSpace(voiceState.ChannelID))
+	currentChannelID := voiceStateChannelID(voiceState)
+	if currentChannelID == "" {
+		return fmt.Errorf("%w: author=%s", errTTSPlaybackAuthorLeft, job.AuthorID)
+	}
+	if currentChannelID != job.TargetVoiceChannelID {
+		return fmt.Errorf("%w: author=%s current_channel=%s", errTTSPlaybackAuthorMoved, job.AuthorID, currentChannelID)
 	}
 	channel, err := b.getCachedChannel(job.TargetVoiceChannelID)
-	if err != nil || channel == nil || channel.Type != discordgo.ChannelTypeGuildVoice {
+	if err != nil || !channelIsGuildVoice(channel) {
 		return fmt.Errorf("%w: channel=%s", errTTSPlaybackAuthorUnavailable, job.TargetVoiceChannelID)
 	}
 
@@ -969,22 +988,32 @@ func (b *Bot) ttsStreamReadIdleTimeout() time.Duration {
 	return defaultTTSStreamReadIdleTimeout
 }
 
-func (b *Bot) ttsVoiceAdapter(session *discordgo.Session) voiceAdapter {
+func (b *Bot) ttsVoiceAdapter() voiceAdapter {
 	if b != nil && b.newTTSVoiceAdapterFn != nil {
-		return b.newTTSVoiceAdapterFn(b.resolveDiscordSession(session))
+		return b.newTTSVoiceAdapterFn()
 	}
 	if b == nil {
 		return nil
 	}
-	resolved := b.resolveDiscordSession(session)
 	if manager := b.getTTSDisgoVoiceManager(); manager != nil {
 		return newDisgoVoiceAdapter(manager)
 	}
-	if resolved == nil {
+	logger.Warn("TTS disgo voice manager unavailable; voice playback disabled")
+	return &unavailableVoiceAdapter{err: errTTSDisgoVoiceManagerUnavailable}
+}
+
+func (b *Bot) musicVoiceAdapter() voiceAdapter {
+	if b != nil && b.newMusicVoiceAdapterFn != nil {
+		return b.newMusicVoiceAdapterFn()
+	}
+	if b == nil {
 		return nil
 	}
-	logger.Warn("TTS disgo voice manager unavailable; using legacy discordgo voice adapter")
-	return &discordVoiceAdapter{session: resolved}
+	if manager := b.getMusicDisgoVoiceManager(); manager != nil {
+		return newDisgoVoiceAdapter(manager)
+	}
+	logger.Warn("Music disgo voice manager unavailable; music playback disabled")
+	return &unavailableVoiceAdapter{err: errMusicDisgoVoiceManagerUnavailable}
 }
 
 func (b *Bot) ttsSynthClient() ttsSynthClient {
@@ -1072,25 +1101,33 @@ func (b *Bot) ttsEncoderTimeout() time.Duration {
 	return 10 * time.Second
 }
 
-func (b *Bot) ensureTTSPlaybackPermissions(session *discordgo.Session, guildID, channelID string) error {
+func (b *Bot) ensureTTSPlaybackPermissions(guildID, channelID string) error {
 	if b != nil && b.checkTTSPlaybackPermissionsFn != nil {
-		return b.checkTTSPlaybackPermissionsFn(b.resolveDiscordSession(session), guildID, channelID)
+		return b.checkTTSPlaybackPermissionsFn(guildID, channelID)
 	}
-	resolved := b.resolveDiscordSession(session)
-	if resolved == nil || resolved.State == nil || resolved.State.User == nil {
-		return fmt.Errorf("tts playback discord session state is unavailable")
-	}
-	permissions, err := resolved.State.UserChannelPermissions(strings.TrimSpace(resolved.State.User.ID), channelID)
+	permissions, err := b.ownedBotChannelPermissions(channelID)
 	if err != nil {
 		return fmt.Errorf("resolve TTS playback channel permissions: %w", err)
 	}
-	if permissions&discordgo.PermissionVoiceConnect == 0 {
+	if permissions&discordPermissionVoiceConnect == 0 {
 		return errTTSPlaybackConnectPermission
 	}
-	if permissions&discordgo.PermissionVoiceSpeak == 0 {
+	if permissions&discordPermissionVoiceSpeak == 0 {
 		return errTTSPlaybackSpeakPermission
 	}
 	return nil
+}
+
+func (b *Bot) ownedBotChannelPermissions(channelID string) (int64, error) {
+	cache, err := b.ownedDiscordStateCacheOrError()
+	if err != nil {
+		return 0, err
+	}
+	botUserID := b.ownedBotUserID()
+	if botUserID == "" {
+		return 0, fmt.Errorf("tts playback discord state cache is unavailable")
+	}
+	return cache.UserChannelPermissions(botUserID, channelID)
 }
 
 func (r *ffmpegOpusRunner) EncodeWAVToOggOpus(ctx context.Context, wav []byte) ([]byte, error) {

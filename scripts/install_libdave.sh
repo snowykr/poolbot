@@ -17,6 +17,8 @@ LIBDAVE_LINUX_X64_BORINGSSL_SHA256="${LIBDAVE_LINUX_X64_BORINGSSL_SHA256:-33157b
 LIBDAVE_LINUX_ARM64_BORINGSSL_SHA256="${LIBDAVE_LINUX_ARM64_BORINGSSL_SHA256:-fc119512aefac9cb7652634c16ecb0833a3c4bf91d87b9ec8d6acda03d454349}"
 LOCAL_PREFIX="${LOCAL_PREFIX:-$HOME/.local}"
 LIBDAVE_REPO="https://github.com/discord/libdave"
+DOWNLOAD_RETRIES="${DOWNLOAD_RETRIES:-5}"
+DOWNLOAD_RETRY_DELAY="${DOWNLOAD_RETRY_DELAY:-2}"
 
 export PKG_CONFIG_PATH="$LOCAL_PREFIX/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
 export LD_LIBRARY_PATH="$LOCAL_PREFIX/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
@@ -24,6 +26,25 @@ export DYLD_LIBRARY_PATH="$LOCAL_PREFIX/lib${DYLD_LIBRARY_PATH:+:$DYLD_LIBRARY_P
 
 log() { printf '%s\n' "-> $*"; }
 fatal() { printf 'Error: %s\n' "$*" >&2; exit 1; }
+
+download_file() {
+    url="$1"
+    output="$2"
+    label="$3"
+    attempt=1
+
+    while :; do
+        if curl -fsSL -o "$output" "$url"; then
+            return 0
+        fi
+        if [ "$attempt" -ge "$DOWNLOAD_RETRIES" ]; then
+            return 1
+        fi
+        log "Download failed for $label; retrying ($attempt/$DOWNLOAD_RETRIES)"
+        attempt=$((attempt + 1))
+        sleep "$DOWNLOAD_RETRY_DELAY"
+    done
+}
 
 zip_path=""
 installer_path=""
@@ -98,7 +119,10 @@ try_install_prebuilt() {
     zip_path="$(mktemp "${TMPDIR:-/tmp}/libdave_prebuilt.XXXXXX.zip")"
 
     log "Downloading checksum-pinned prebuilt libdave asset from $asset_url"
-    curl -fsSL -o "$zip_path" "$asset_url"
+    if ! download_file "$asset_url" "$zip_path" "prebuilt libdave asset"; then
+        log "Prebuilt libdave asset download failed; falling back to source build"
+        return 1
+    fi
     verify_sha256 "$checksum" "$zip_path" || fatal "Prebuilt libdave asset checksum mismatch"
 
     mkdir -p "$LOCAL_PREFIX/lib" "$LOCAL_PREFIX/include" "$LOCAL_PREFIX/lib/pkgconfig"
@@ -118,7 +142,7 @@ installer_url="https://raw.githubusercontent.com/disgoorg/godave/${GODAVE_INSTAL
 installer_path="$(mktemp "${TMPDIR:-/tmp}/libdave_install.XXXXXX")"
 
 log "Downloading pinned libdave installer from $installer_url"
-curl -fsSL -o "$installer_path" "$installer_url"
+download_file "$installer_url" "$installer_path" "pinned libdave installer" || fatal "Pinned libdave installer download failed"
 verify_sha256 "$GODAVE_INSTALLER_SHA256" "$installer_path" || fatal "Pinned libdave installer checksum mismatch"
 chmod +x "$installer_path"
 

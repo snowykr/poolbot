@@ -1,0 +1,40 @@
+package youtube
+
+import (
+	"testing"
+)
+
+func TestYtDlpFallbackAddsProxyArgs(t *testing.T) {
+	t.Setenv("YTDLP_PROXY", "socks5h://127.0.0.1:18081")
+
+	args, err := BuildMetadataArgs("https://www.youtube.com/watch?v=dQw4w9WgXcQ")
+	if err != nil {
+		t.Fatalf("BuildMetadataArgs returned error: %v", err)
+	}
+
+	wantPrefix := []string{"--proxy", "socks5h://127.0.0.1:18081"}
+	if len(args) < len(wantPrefix) {
+		t.Fatalf("args = %v, want proxy prefix", args)
+	}
+	for i, want := range wantPrefix {
+		if args[i] != want {
+			t.Fatalf("args[%d] = %q, want %q; all args=%v", i, args[i], want, args)
+		}
+	}
+}
+
+func TestBuildMetadataArgsDisablesYtDlpCache(t *testing.T) {
+	t.Setenv("YTDLP_PROXY", "")
+
+	args, err := BuildMetadataArgs("https://www.youtube.com/watch?v=dQw4w9WgXcQ")
+	if err != nil {
+		t.Fatalf("BuildMetadataArgs returned error: %v", err)
+	}
+
+	for _, arg := range args {
+		if arg == "--no-cache-dir" {
+			return
+		}
+	}
+	t.Fatalf("BuildMetadataArgs = %v, want --no-cache-dir", args)
+}

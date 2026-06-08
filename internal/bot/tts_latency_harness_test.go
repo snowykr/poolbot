@@ -12,7 +12,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/bwmarrin/discordgo"
 	"poolbot/internal/config"
 	"poolbot/internal/models"
 )
@@ -181,7 +180,7 @@ func assertDeterministicTTSFIFO(t *testing.T) {
 	releaseSecond := make(chan struct{})
 
 	b := newTestBot()
-	b.session = buildLatencyHarnessDiscordSession(t)
+	bindTestDiscordSession(b, buildLatencyHarnessDiscordSession(t))
 	b.config = buildLatencyHarnessBotConfig(2)
 	b.getTTSChannelConfigFn = buildLatencyHarnessConfigLoader("poolbot", 7)
 	b.runTTSPlaybackJobFn = func(_ctx context.Context, control *ttsSessionPlaybackControl, job *ttsIngressJob) error {
@@ -254,11 +253,11 @@ func buildLatencyHarnessBotConfig(queueCapacity int) *config.Config {
 	return &config.Config{TTSPlaybackIdleTimeout: time.Hour, TTSQueueCapacityPerGuild: queueCapacity}
 }
 
-func buildLatencyHarnessDiscordSession(t *testing.T) *discordgo.Session {
+func buildLatencyHarnessDiscordSession(t *testing.T) *discordSession {
 	t.Helper()
-	session := &discordgo.Session{State: discordgo.NewState()}
-	session.State.User = &discordgo.User{ID: "poolbot", Username: "PoolBot"}
-	if err := session.State.GuildAdd(&discordgo.Guild{ID: "guild-1"}); err != nil {
+	session := &discordSession{State: newDiscordState()}
+	session.State.User = &discordUser{ID: "poolbot", Username: "PoolBot"}
+	if err := session.State.GuildAdd(&discordGuild{ID: "guild-1"}); err != nil {
 		t.Fatalf("seed latency harness guild: %v", err)
 	}
 	return session

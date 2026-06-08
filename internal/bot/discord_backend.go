@@ -1,0 +1,354 @@
+package bot
+
+import (
+	"strings"
+
+	"github.com/disgoorg/disgo"
+	disgobot "github.com/disgoorg/disgo/bot"
+	disgocache "github.com/disgoorg/disgo/cache"
+	disgodiscord "github.com/disgoorg/disgo/discord"
+	disgoevents "github.com/disgoorg/disgo/events"
+	disgogateway "github.com/disgoorg/disgo/gateway"
+	disgorest "github.com/disgoorg/disgo/rest"
+)
+
+type discordBackend struct {
+	runtime          discordRuntime
+	stateCache       discordStateCache
+	commandRegistrar commandRegistrar
+}
+
+type botBackendBundle struct {
+	backend      *discordBackend
+	bindHandlers func(*Bot)
+}
+
+var (
+	newDisgoClientFn      = newProductionDisgoClient
+	newMusicDisgoClientFn = newProductionMusicDisgoClient
+)
+
+func newProductionDisgoClient(token string, discordLogLevel string) (*disgobot.Client, error) {
+	return disgo.New(token, productionDisgoClientOptions(discordLogLevel)...)
+}
+
+func newProductionMusicDisgoClient(token string, discordLogLevel string) (*disgobot.Client, error) {
+	return disgo.New(token, musicDisgoClientOptions(discordLogLevel)...)
+}
+
+func productionDisgoClientOptions(discordLogLevel string) []disgobot.ConfigOpt {
+	return []disgobot.ConfigOpt{
+		disgobot.WithLogger(newDisgoLogger(discordLogLevel)),
+		disgobot.WithGatewayConfigOpts(disgogateway.WithIntents(poolbotDisgoGatewayIntents())),
+		disgobot.WithCacheConfigOpts(disgocache.WithCaches(
+			disgocache.FlagGuilds,
+			disgocache.FlagMembers,
+			disgocache.FlagChannels,
+			disgocache.FlagRoles,
+			disgocache.FlagVoiceStates,
+		)),
+	}
+}
+
+func musicDisgoClientOptions(discordLogLevel string) []disgobot.ConfigOpt {
+	return []disgobot.ConfigOpt{
+		disgobot.WithLogger(newDisgoLogger(discordLogLevel)),
+		disgobot.WithGatewayConfigOpts(disgogateway.WithIntents(musicDisgoGatewayIntents())),
+		disgobot.WithCacheConfigOpts(disgocache.WithCaches(
+			disgocache.FlagGuilds,
+			disgocache.FlagChannels,
+			disgocache.FlagVoiceStates,
+		)),
+	}
+}
+
+func poolbotDisgoGatewayIntents() disgogateway.Intents {
+	return disgogateway.IntentGuilds |
+		disgogateway.IntentGuildMessages |
+		disgogateway.IntentGuildVoiceStates |
+		disgogateway.IntentMessageContent
+}
+
+func musicDisgoGatewayIntents() disgogateway.Intents {
+	return disgogateway.IntentGuilds |
+		disgogateway.IntentGuildVoiceStates
+}
+
+func newDisgoBackend(client *disgobot.Client, applications disgorest.Applications) *discordBackend {
+	return &discordBackend{
+		runtime:          newDisgoRuntime(client),
+		stateCache:       newDisgoStateCache(client),
+		commandRegistrar: newDisgoCommandRegistrar(applications),
+	}
+}
+
+func newDisgoBackendBundle(client *disgobot.Client) *botBackendBundle {
+	return &botBackendBundle{
+		backend: newDisgoBackend(client, disgoApplicationsFromClient(client)),
+		bindHandlers: func(bot *Bot) {
+			bindDisgoBotHandlers(client, bot)
+		},
+	}
+}
+
+func newDisgoMusicBackendBundle(client *disgobot.Client) *botBackendBundle {
+	return &botBackendBundle{
+		backend: &discordBackend{
+			runtime:    newDisgoRuntime(client),
+			stateCache: newDisgoStateCache(client),
+		},
+		bindHandlers: func(bot *Bot) {
+			bindDisgoMusicBotHandlers(client, bot)
+		},
+	}
+}
+
+func disgoApplicationsFromClient(client *disgobot.Client) disgorest.Applications {
+	if client == nil {
+		return nil
+	}
+	return client.Rest
+}
+
+func newDisgoMessageCreateHandle(event *disgoevents.GuildMessageCreate) messageCreateHandle {
+	if event == nil || event.GenericGuildMessage == nil {
+		return messageCreateHandle{}
+	}
+	handle := messageCreateHandle{
+		guildID:   event.GuildID.String(),
+		channelID: event.ChannelID.String(),
+		messageID: event.MessageID.String(),
+	}
+	if event.GenericEvent != nil && event.Client() != nil && event.Client().Caches != nil {
+		if selfUser, ok := event.Client().Caches.SelfUser(); ok {
+			handle.selfUserID = selfUser.ID.String()
+		}
+	}
+	handle.authorID = event.Message.Author.ID.String()
+	handle.authorIsBot = event.Message.Author.Bot
+	return handle
+}
+
+func newDisgoTTSIngressPayload(message disgodiscord.Message) ttsIngressPayload {
+	payload := ttsIngressPayload{
+		Content:         message.Content,
+		HasStickerItems: len(message.StickerItems) > 0,
+		HasAttachments:  len(message.Attachments) > 0,
+		HasEmbeds:       len(message.Embeds) > 0,
+	}
+	for _, channel := range message.MentionChannels {
+		payload.MentionChannels = append(payload.MentionChannels, ttsIngressMentionChannel{
+			ID:   channel.ID.String(),
+			Name: channel.Name,
+		})
+	}
+	for _, user := range message.Mentions {
+		payload.Mentions = append(payload.Mentions, ttsIngressMentionUser{
+			ID:       user.ID.String(),
+			Username: user.Username,
+		})
+	}
+	return payload
+}
+
+func newDisgoTTSIngressMessageHandle(event *disgoevents.GuildMessageCreate) ttsIngressMessageHandle {
+	if event == nil || event.GenericGuildMessage == nil {
+		return ttsIngressMessageHandle{}
+	}
+	handle := ttsIngressMessageHandle{
+		guildID:     event.GuildID.String(),
+		channelID:   event.ChannelID.String(),
+		messageID:   event.MessageID.String(),
+		authorID:    event.Message.Author.ID.String(),
+		hasAuthor:   event.Message.Author.ID.String() != "",
+		authorIsBot: event.Message.Author.Bot,
+		messageType: ttsIngressMessageTypeFromRaw(int(event.Message.Type)),
+		payload:     newDisgoTTSIngressPayload(event.Message),
+	}
+	if event.Message.WebhookID != nil {
+		handle.webhookID = event.Message.WebhookID.String()
+	}
+	return handle
+}
+func newDisgoMusicURLMessageHandle(event *disgoevents.GuildMessageCreate) musicURLMessageHandle {
+	if event == nil || event.GenericGuildMessage == nil {
+		return musicURLMessageHandle{}
+	}
+	handle := musicURLMessageHandle{
+		guildID:     event.GuildID.String(),
+		channelID:   event.ChannelID.String(),
+		messageID:   event.MessageID.String(),
+		authorID:    event.Message.Author.ID.String(),
+		authorIsBot: event.Message.Author.Bot,
+		content:     event.Message.Content,
+		messageType: int(event.Message.Type),
+	}
+	if event.Message.WebhookID != nil {
+		handle.webhookID = event.Message.WebhookID.String()
+	}
+	return handle
+}
+
+func bindDisgoBotHandlers(client *disgobot.Client, bot *Bot) {
+	if client == nil || bot == nil || client.EventManager == nil {
+		return
+	}
+	client.AddEventListeners(&disgoevents.ListenerAdapter{
+		OnReady: func(event *disgoevents.Ready) {
+			if event == nil {
+				bot.handleReadyEvent("", "", 0)
+				return
+			}
+			bot.handleReadyEvent(event.User.Username, event.User.ID.String(), len(event.Guilds))
+		},
+		OnResumed: func(event *disgoevents.Resumed) {
+			_ = event
+			bot.handleResumedEvent(&discordResumed{})
+		},
+		OnGuildJoin: func(event *disgoevents.GuildJoin) {
+			if event == nil {
+				return
+			}
+			bot.handleGuildSnapshotEvent(event.Guild.ID.String(), newDiscordGuildFromDisgoGatewayGuild(event.Guild))
+		},
+		OnGuildAvailable: func(event *disgoevents.GuildAvailable) {
+			if event == nil {
+				return
+			}
+			bot.handleGuildSnapshotEvent(event.Guild.ID.String(), newDiscordGuildFromDisgoGatewayGuild(event.Guild))
+		},
+		OnGuildReady: func(event *disgoevents.GuildReady) {
+			if event == nil {
+				return
+			}
+			bot.handleGuildSnapshotEvent(event.Guild.ID.String(), newDiscordGuildFromDisgoGatewayGuild(event.Guild))
+		},
+		OnVoiceServerUpdate: func(event *disgoevents.VoiceServerUpdate) {
+			if event == nil {
+				return
+			}
+			bot.handleVoiceServerUpdateHandle(voiceServerUpdateHandle{
+				guildID:  event.GuildID.String(),
+				token:    event.Token,
+				endpoint: event.Endpoint,
+			})
+		},
+		OnGuildVoiceStateUpdate: func(event *disgoevents.GuildVoiceStateUpdate) {
+			if event == nil {
+				return
+			}
+			bot.onVoiceStateUpdate(newDisgoVoiceStateUpdate(event))
+		},
+		OnGuildMessageCreate: func(event *disgoevents.GuildMessageCreate) {
+			if event == nil {
+				return
+			}
+			handle := newDisgoMessageCreateHandle(event)
+			if !bot.handleMessageCreateActivityHandle(&handle) {
+				return
+			}
+			if bot.handleMusicURLMessageIngressHandle(newDisgoMusicURLMessageHandle(event)).consumed {
+				return
+			}
+			bot.maybeScheduleMusicPanelReposition(&handle)
+			bot.handleTTSIngressHandle(newDisgoTTSIngressMessageHandle(event))
+		},
+		OnApplicationCommandInteraction: func(event *disgoevents.ApplicationCommandInteractionCreate) {
+			if event == nil {
+				return
+			}
+			bot.handleApplicationCommandInteractionHandle(newDisgoCommandInteractionHandle(event))
+		},
+		OnComponentInteraction: func(event *disgoevents.ComponentInteractionCreate) {
+			if event == nil {
+				return
+			}
+			data := musicPanelComponentDataFromDisgo(event)
+			if !strings.HasPrefix(data.CustomID, "music:") {
+				return
+			}
+			bot.handleMusicPanelComponent(newDisgoComponentInteractionHandle(event), data)
+		},
+		OnModalSubmit: func(event *disgoevents.ModalSubmitInteractionCreate) {
+			if event == nil {
+				return
+			}
+			data := musicPanelModalDataFromDisgo(event)
+			if data.CustomID != musicPanelModalCustomID {
+				return
+			}
+			bot.handleMusicPanelModalSubmit(newDisgoModalSubmitInteractionHandle(event), data)
+		},
+	})
+}
+
+func bindDisgoMusicBotHandlers(client *disgobot.Client, bot *Bot) {
+	if client == nil || bot == nil || client.EventManager == nil {
+		return
+	}
+	client.AddEventListeners(&disgoevents.ListenerAdapter{
+		OnReady: func(event *disgoevents.Ready) {
+			if event == nil {
+				bot.handleMusicReadyEvent("", "", 0)
+				return
+			}
+			bot.handleMusicReadyEvent(event.User.Username, event.User.ID.String(), len(event.Guilds))
+		},
+		OnVoiceServerUpdate: func(event *disgoevents.VoiceServerUpdate) {
+			if event == nil {
+				return
+			}
+			bot.handleMusicVoiceServerUpdateHandle(voiceServerUpdateHandle{
+				guildID:  event.GuildID.String(),
+				token:    event.Token,
+				endpoint: event.Endpoint,
+			})
+		},
+		OnGuildVoiceStateUpdate: func(event *disgoevents.GuildVoiceStateUpdate) {
+			if event == nil {
+				return
+			}
+			bot.handleMusicVoiceStateUpdate(newDisgoVoiceStateUpdate(event))
+		},
+	})
+}
+
+func newDiscordGuildFromDisgoGatewayGuild(guild disgodiscord.GatewayGuild) *discordGuild {
+	return mapDiscordGuildFromDisgoGatewayGuild(guild)
+}
+
+func newDisgoVoiceStateUpdate(event *disgoevents.GuildVoiceStateUpdate) *discordVoiceStateUpdate {
+	if event == nil || event.GenericGuildVoiceState == nil {
+		return nil
+	}
+	current := newDiscordVoiceStateFromDisgo(event.VoiceState, &event.Member)
+	if current == nil {
+		return nil
+	}
+	return &discordVoiceStateUpdate{
+		VoiceState:   current,
+		BeforeUpdate: newDiscordVoiceStateFromDisgo(event.OldVoiceState, nil),
+	}
+}
+
+func newDiscordVoiceStateFromDisgo(voiceState disgodiscord.VoiceState, member *disgodiscord.Member) *discordVoiceState {
+	return mapDiscordVoiceStateFromDisgo(voiceState, member)
+}
+
+func newCommandRegistrarFromRuntime(runtime discordRuntime) commandRegistrar {
+	switch r := runtime.(type) {
+	case nil:
+		return nil
+	case *disgoRuntime:
+		return newDisgoCommandRegistrarFromClient(r.client)
+	default:
+		return nil
+	}
+}
+
+func newDisgoCommandRegistrarFromClient(client *disgobot.Client) commandRegistrar {
+	if client == nil {
+		return nil
+	}
+	return newDisgoCommandRegistrar(client.Rest)
+}

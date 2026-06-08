@@ -37,9 +37,9 @@ func TestFlowMatrixMarkdownTableStructure(t *testing.T) {
 			t.Fatalf("validate flow matrix: %v", err)
 		}
 		matrix := string(content)
-		for _, legacy := range []string{"외부봇", "male1", "male2", "female1", "female2"} {
-			if strings.Contains(matrix, legacy) {
-				t.Fatalf("expected flow matrix to omit legacy token %q", legacy)
+		for _, discord := range []string{"외부봇", "male1", "male2", "female1", "female2"} {
+			if strings.Contains(matrix, discord) {
+				t.Fatalf("expected flow matrix to omit discord token %q", discord)
 			}
 		}
 		for _, expected := range []string{
@@ -57,12 +57,70 @@ func TestFlowMatrixMarkdownTableStructure(t *testing.T) {
 			"sidecar_not_ready",
 			"ffmpeg_failure",
 			"idle_disconnect",
+			"/풀봇 음악 채널",
+			"channel-only slash command surface",
+			"MUSIC_DISCORD_TOKEN",
+			"YTDLP_PROXY",
+			"yt-dlp -> ffmpeg -> voice",
+			"separate Discord bot account",
+			"Bot.Stop",
 		} {
 			if !strings.Contains(matrix, expected) {
 				t.Fatalf("expected flow matrix to include %q", expected)
 			}
 		}
+		for _, removed := range []string{"/풀봇 음악 재생", "/풀봇 음악 정지", "/풀봇 음악 건너뛰기", "/풀봇 음악 대기열", "/풀봇 음악 현재곡"} {
+			if strings.Contains(matrix, removed) {
+				t.Fatalf("expected flow matrix to omit removed music command %q", removed)
+			}
+		}
 	})
+}
+func TestFlowMatrixDocumentsDeleteGroupDisable(t *testing.T) {
+	content, err := os.ReadFile(flowMatrixPath(t))
+	if err != nil {
+		t.Fatalf("read flow matrix: %v", err)
+	}
+	matrix := string(content)
+
+	for _, expected := range []string{
+		"/풀봇 삭제 설정 옵션:상태",
+		"/풀봇 삭제 끄기",
+		"legacy `시간:끄기` rejected",
+	} {
+		if !strings.Contains(matrix, expected) {
+			t.Fatalf("expected flow matrix to include %q", expected)
+		}
+	}
+	if strings.Contains(matrix, "/풀봇 삭제 상태") {
+		t.Fatal("expected flow matrix to omit old direct delete status path")
+	}
+}
+
+func TestReadmeDocumentsDeleteGroupAndDisable(t *testing.T) {
+	content, err := os.ReadFile(readmePath(t))
+	if err != nil {
+		t.Fatalf("read README: %v", err)
+	}
+	readme := string(content)
+
+	for _, expected := range []string{
+		"/풀봇 삭제 설정 채널:[채널 선택]",
+		"/풀봇 삭제 끄기 채널:[채널 선택]",
+		"/풀봇 삭제 끄기 채널:#general",
+	} {
+		if !strings.Contains(readme, expected) {
+			t.Fatalf("expected README to include %q", expected)
+		}
+	}
+	for _, removed := range []string{
+		"/풀봇 삭제 채널:#general 옵션:비활성시 삭제 시간:끄기",
+		"`끄기` (자동 삭제 설정 제거",
+	} {
+		if strings.Contains(readme, removed) {
+			t.Fatalf("expected README to omit legacy disable copy %q", removed)
+		}
+	}
 }
 
 func flowMatrixPath(t *testing.T) string {
@@ -74,6 +132,16 @@ func flowMatrixPath(t *testing.T) string {
 	}
 
 	return filepath.Join(filepath.Dir(file), "..", "..", "test-flow-matrix.md")
+}
+func readmePath(t *testing.T) string {
+	t.Helper()
+
+	_, file, _, ok := runtime.Caller(0)
+	if !ok {
+		t.Fatal("resolve test file path")
+	}
+
+	return filepath.Join(filepath.Dir(file), "..", "..", "README.md")
 }
 
 func validateMarkdownTableStructure(content string) error {

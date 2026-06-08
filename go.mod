@@ -3,7 +3,6 @@ module poolbot
 go 1.25.9
 
 require (
-	github.com/bwmarrin/discordgo v0.29.0
 	github.com/disgoorg/disgo v0.19.3
 	github.com/disgoorg/godave/golibdave v0.1.1-0.20260214205329-977ec02b706f
 	github.com/disgoorg/snowflake/v2 v2.0.3
@@ -13,11 +12,8 @@ require (
 	github.com/sirupsen/logrus v1.9.3
 )
 
-replace github.com/bwmarrin/discordgo => github.com/snowykr/discordgo-fork v0.0.0-20260412202635-3db692b80e1a
-
 require (
 	github.com/BurntSushi/toml v1.5.0 // indirect
-	github.com/cloudflare/circl v1.6.3 // indirect
 	github.com/disgoorg/godave v0.1.0 // indirect
 	github.com/disgoorg/godave/libdave v0.1.0 // indirect
 	github.com/disgoorg/json/v2 v2.0.0 // indirect

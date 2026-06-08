@@ -1,0 +1,181 @@
+package music
+
+import (
+	"context"
+	"errors"
+	"testing"
+	"time"
+)
+
+func TestSessionEnqueueRejectsWhenQueueCapacityExceeded(t *testing.T) {
+	started := make(chan struct{}, 1)
+	manager := NewSessionManager(func(ctx context.Context, _ Track) error {
+		started <- struct{}{}
+		<-ctx.Done()
+		return ctx.Err()
+	}, WithMaxQueueSize(1))
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+
+	if err := manager.Enqueue(ctx, "guild-1", Track{URL: "https://www.youtube.com/watch?v=1"}); err != nil {
+		t.Fatalf("first enqueue returned error: %v", err)
+	}
+	select {
+	case <-started:
+	case <-ctx.Done():
+		t.Fatal("timed out waiting for first playback")
+	}
+	if err := manager.Enqueue(ctx, "guild-1", Track{URL: "https://www.youtube.com/watch?v=2"}); err != nil {
+		t.Fatalf("second enqueue returned error: %v", err)
+	}
+	err := manager.Enqueue(ctx, "guild-1", Track{URL: "https://www.youtube.com/watch?v=3"})
+	if !errors.Is(err, ErrQueueFull) {
+		t.Fatalf("third enqueue error = %v, want ErrQueueFull", err)
+	}
+}
+
+func TestSessionPlaybackTimeoutCancelsHungTrack(t *testing.T) {
+	cancelled := make(chan struct{}, 1)
+	manager := NewSessionManager(func(ctx context.Context, _ Track) error {
+		<-ctx.Done()
+		cancelled <- struct{}{}
+		return ctx.Err()
+	}, WithPlaybackTimeout(10*time.Millisecond))
+
+	if err := manager.Enqueue(context.Background(), "guild-1", Track{URL: "https://www.youtube.com/watch?v=1"}); err != nil {
+		t.Fatalf("Enqueue returned error: %v", err)
+	}
+
+	select {
+	case <-cancelled:
+	case <-time.After(time.Second):
+		t.Fatal("playback was not cancelled by timeout")
+	}
+}
+
+func TestSessionRejectsDifferentVoiceChannelWhileGuildLocked(t *testing.T) {
+	started := make(chan struct{}, 1)
+	release := make(chan struct{})
+	manager := NewSessionManager(func(_ context.Context, _ Track) error {
+		started <- struct{}{}
+		<-release
+		return nil
+	})
+	defer manager.Shutdown()
+
+	if err := manager.Enqueue(context.Background(), "guild-1", Track{
+		URL:            "https://www.youtube.com/watch?v=1",
+		VoiceChannelID: "voice-1",
+	}); err != nil {
+		t.Fatalf("first enqueue returned error: %v", err)
+	}
+	select {
+	case <-started:
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for first playback")
+	}
+
+	err := manager.Enqueue(context.Background(), "guild-1", Track{
+		URL:            "https://www.youtube.com/watch?v=2",
+		VoiceChannelID: "voice-2",
+	})
+	if !errors.Is(err, ErrVoiceChannelConflict) {
+		t.Fatalf("second enqueue error = %v, want ErrVoiceChannelConflict", err)
+	}
+	close(release)
+}
+
+func TestSessionReleasesVoiceChannelAfterQueueDrains(t *testing.T) {
+	release := make(chan struct{})
+	manager := NewSessionManager(func(_ context.Context, _ Track) error {
+		<-release
+		return nil
+	})
+	defer manager.Shutdown()
+
+	if err := manager.Enqueue(context.Background(), "guild-1", Track{
+		URL:            "https://www.youtube.com/watch?v=1",
+		VoiceChannelID: "voice-1",
+	}); err != nil {
+		t.Fatalf("first enqueue returned error: %v", err)
+	}
+	if got := manager.CurrentTargetVoiceChannelID("guild-1"); got != "voice-1" {
+		t.Fatalf("target voice channel = %q, want voice-1", got)
+	}
+	close(release)
+	awaitMusicTargetVoiceChannel(t, manager, "guild-1", "")
+
+	if err := manager.Enqueue(context.Background(), "guild-1", Track{
+		URL:            "https://www.youtube.com/watch?v=2",
+		VoiceChannelID: "voice-2",
+	}); err != nil {
+		t.Fatalf("enqueue after drain returned error: %v", err)
+	}
+}
+
+func TestSessionStopKeepsVoiceLockUntilPlaybackCleanup(t *testing.T) {
+	started := make(chan struct{}, 1)
+	observedTarget := make(chan string, 1)
+	var manager *SessionManager
+	manager = NewSessionManager(func(ctx context.Context, _ Track) error {
+		started <- struct{}{}
+		<-ctx.Done()
+		observedTarget <- manager.CurrentTargetVoiceChannelID("guild-1")
+		return ctx.Err()
+	})
+	defer manager.Shutdown()
+
+	if err := manager.Enqueue(context.Background(), "guild-1", Track{
+		URL:            "https://www.youtube.com/watch?v=1",
+		VoiceChannelID: "voice-1",
+	}); err != nil {
+		t.Fatalf("enqueue returned error: %v", err)
+	}
+	select {
+	case <-started:
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for playback")
+	}
+
+	stopped := make(chan bool, 1)
+	go func() {
+		stopped <- manager.Stop("guild-1")
+	}()
+
+	select {
+	case got := <-observedTarget:
+		if got != "voice-1" {
+			t.Fatalf("target voice channel during cleanup = %q, want voice-1", got)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for playback cleanup")
+	}
+	select {
+	case ok := <-stopped:
+		if !ok {
+			t.Fatal("Stop returned false")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("Stop did not wait for playback cleanup")
+	}
+	if got := manager.CurrentTargetVoiceChannelID("guild-1"); got != "" {
+		t.Fatalf("target voice channel after stop = %q, want empty", got)
+	}
+}
+
+func awaitMusicTargetVoiceChannel(t *testing.T, manager *SessionManager, guildID, expected string) {
+	t.Helper()
+	deadline := time.After(time.Second)
+	tick := time.NewTicker(time.Millisecond)
+	defer tick.Stop()
+	for {
+		if got := manager.CurrentTargetVoiceChannelID(guildID); got == expected {
+			return
+		}
+		select {
+		case <-deadline:
+			t.Fatalf("timed out waiting for target voice channel %q", expected)
+		case <-tick.C:
+		}
+	}
+}

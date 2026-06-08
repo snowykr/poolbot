@@ -44,6 +44,8 @@ Thumbs.db
 .codex
 .mcp.json
 .sisyphus/
+.omo/
+.gjc/
 
 # Temporary files
 *.tmp

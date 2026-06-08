@@ -10,19 +10,20 @@ import (
 	"testing"
 	"time"
 
-	"github.com/bwmarrin/discordgo"
+	disgodiscord "github.com/disgoorg/disgo/discord"
 	disgogateway "github.com/disgoorg/disgo/gateway"
 	disgovoice "github.com/disgoorg/disgo/voice"
 	"github.com/disgoorg/snowflake/v2"
 )
 
-func TestManagerHandleVoiceStateUpdateConvertsDiscordgoEvent(t *testing.T) {
+func TestManagerHandleVoiceStateUpdateForwardsDisgoEvent(t *testing.T) {
 	raw := &stubDisgoManager{}
 	manager := &managerImpl{inner: raw}
-	manager.HandleVoiceStateUpdate(&discordgo.VoiceStateUpdate{VoiceState: &discordgo.VoiceState{
-		GuildID:   "1",
-		ChannelID: "2",
-		UserID:    "3",
+	channelID := snowflake.ID(2)
+	manager.HandleVoiceStateUpdate(disgogateway.EventVoiceStateUpdate{VoiceState: disgodiscord.VoiceState{
+		GuildID:   snowflake.ID(1),
+		ChannelID: &channelID,
+		UserID:    snowflake.ID(3),
 		SessionID: "session-1",
 	}})
 	if raw.voiceStateUpdate.GuildID != snowflake.ID(1) {
@@ -39,11 +40,11 @@ func TestManagerHandleVoiceStateUpdateConvertsDiscordgoEvent(t *testing.T) {
 	}
 }
 
-func TestManagerHandleVoiceServerUpdateConvertsDiscordgoEvent(t *testing.T) {
+func TestManagerHandleVoiceServerUpdateForwardsDisgoEvent(t *testing.T) {
 	raw := &stubDisgoManager{}
 	manager := &managerImpl{inner: raw}
 	endpoint := "voice.discord.test"
-	manager.HandleVoiceServerUpdate(&discordgo.VoiceServerUpdate{GuildID: "7", Token: "token-1", Endpoint: &endpoint})
+	manager.HandleVoiceServerUpdate(disgogateway.EventVoiceServerUpdate{GuildID: snowflake.ID(7), Token: "token-1", Endpoint: &endpoint})
 	if raw.voiceServerUpdate.GuildID != snowflake.ID(7) {
 		t.Fatalf("expected guild id 7, got %v", raw.voiceServerUpdate.GuildID)
 	}

@@ -8,7 +8,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/bwmarrin/discordgo"
 	"poolbot/internal/logger"
 )
 
@@ -120,16 +119,19 @@ func ttsIngressLogFields(job *ttsIngressJob) map[string]string {
 	return fields
 }
 
-func ttsMessageLogFields(m *discordgo.MessageCreate) map[string]string {
+func ttsIngressMessageLogFields(handle ttsIngressMessageHandle) map[string]string {
 	fields := map[string]string{}
-	if m == nil || m.Message == nil {
-		return fields
+	if guildID := strings.TrimSpace(handle.guildID); guildID != "" {
+		fields["guild_id"] = guildID
 	}
-	fields["guild_id"] = strings.TrimSpace(m.GuildID)
-	fields["message_id"] = strings.TrimSpace(m.ID)
-	fields["text_channel_id"] = strings.TrimSpace(m.ChannelID)
-	if m.Author != nil {
-		fields["author_id"] = strings.TrimSpace(m.Author.ID)
+	if messageID := strings.TrimSpace(handle.messageID); messageID != "" {
+		fields["message_id"] = messageID
+	}
+	if channelID := strings.TrimSpace(handle.channelID); channelID != "" {
+		fields["text_channel_id"] = channelID
+	}
+	if authorID := strings.TrimSpace(handle.authorID); authorID != "" {
+		fields["author_id"] = authorID
 	}
 	return fields
 }

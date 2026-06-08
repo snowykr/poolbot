@@ -27,6 +27,9 @@ const (
 // ErrSynthServiceNotReady reports that the synth service failed to become ready before the caller's deadline.
 var ErrSynthServiceNotReady = errors.New("tts synth service not ready")
 
+// ErrSynthTransport reports a transport-level failure while exchanging a synth request.
+var ErrSynthTransport = errors.New("tts synth transport failed")
+
 // HTTPClient is the minimal HTTP transport interface used by the synth client.
 type HTTPClient interface {
 	Do(req *http.Request) (*http.Response, error)
@@ -194,7 +197,7 @@ func (c *SynthClient) Synthesize(ctx context.Context, req SynthesizeRequest) (*S
 
 	resp, err := c.httpClient.Do(httpReq)
 	if err != nil {
-		return nil, fmt.Errorf("send tts synth synthesis request: %w", err)
+		return nil, fmt.Errorf("%w: send tts synth synthesis request: %w", ErrSynthTransport, err)
 	}
 	defer closeResponseBody(resp.Body)
 

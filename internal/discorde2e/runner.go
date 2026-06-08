@@ -11,13 +11,14 @@ import (
 	"sync"
 	"time"
 
-	"github.com/bwmarrin/discordgo"
 	internalbot "poolbot/internal/bot"
 	baseconfig "poolbot/internal/config"
 	"poolbot/internal/database"
 	"poolbot/internal/logger"
 	"poolbot/internal/models"
 )
+
+var errSenderPacketsDropped = errors.New("listener dropped sender-attributed opus packets")
 
 // Result captures the sender-local and listener-observed timings from a live probe run.
 type Result struct {
@@ -38,6 +39,7 @@ type Result struct {
 	ListenerFirstNonDTXPacketAt        time.Time            `json:"listener_first_non_dtx_packet_at"`
 	ListenerLastPacketAt               time.Time            `json:"listener_last_packet_at"`
 	PacketsReceived                    int                  `json:"packets_received"`
+	SenderPacketsDropped               int                  `json:"sender_packets_dropped"`
 	FirstPacketWasDTX                  bool                 `json:"first_packet_was_dtx"`
 	InitialDTXPacketCount              int                  `json:"initial_dtx_packet_count"`
 	ListenerSpeakingToFirstPacketMS    int64                `json:"listener_speaking_to_first_packet_ms"`
@@ -68,6 +70,7 @@ type observation struct {
 	firstNonDTXPacketAt   time.Time
 	lastPacketAt          time.Time
 	packetsReceived       int
+	senderPacketsDropped  int
 	firstPacketWasDTX     bool
 	initialDTXPacketCount int
 }
@@ -82,6 +85,7 @@ type observationSnapshot struct {
 	firstNonDTXPacketAt   time.Time
 	lastPacketAt          time.Time
 	packetsReceived       int
+	senderPacketsDropped  int
 	firstPacketWasDTX     bool
 	initialDTXPacketCount int
 }
@@ -102,6 +106,28 @@ type probeTTSStateSnapshot struct {
 	probeUserVoice        *models.TTSUserVoice
 }
 
+type probeSession interface {
+	Open() error
+	Close() error
+	WaitForUserID(context.Context) (string, error)
+	VoiceChannelGuildID(channelID string) (string, error)
+	TextChannelGuildID(channelID string) (string, error)
+	SendMessage(channelID, content string) (string, error)
+	JoinVoice(ctx context.Context, guildID, channelID string, cfg probeVoiceJoinConfig) (probeVoiceConnection, error)
+}
+
+type probeVoiceJoinConfig struct {
+	Mute bool
+	Deaf bool
+}
+
+type probeVoiceConnection interface {
+	Disconnect(context.Context) error
+	WaitForOpusRecv(context.Context) error
+	AddSpeakingHandler(func(userID string, ssrc uint32, speaking bool))
+	ConsumeOpusPackets(context.Context, *observation) error
+}
+
 // Run executes the live Discord voice E2E probe.
 func Run(ctx context.Context, cfg *Config) (result *Result, err error) {
 	if cfg == nil {
@@ -116,7 +142,7 @@ func Run(ctx context.Context, cfg *Config) (result *Result, err error) {
 		defer cancel()
 	}
 
-	listenerSession, err := newSession(cfg.ListenerToken)
+	listenerSession, err := newProbeSessionForBackend(cfg.ProbeBackend, cfg.ListenerToken)
 	if err != nil {
 		return nil, err
 	}
@@ -126,34 +152,28 @@ func Run(ctx context.Context, cfg *Config) (result *Result, err error) {
 		return nil, fmt.Errorf("open listener Discord session: %w", err)
 	}
 
-	listenerUserID, err := waitForSessionUserID(ctx, listenerSession)
+	listenerUserID, err := listenerSession.WaitForUserID(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("resolve listener bot user id: %w", err)
 	}
 
-	channel, err := listenerSession.Channel(cfg.VoiceChannelID)
+	guildID, err := listenerSession.VoiceChannelGuildID(cfg.VoiceChannelID)
 	if err != nil {
 		return nil, fmt.Errorf("load target voice channel: %w", err)
 	}
-	if channel == nil || channel.Type != discordgo.ChannelTypeGuildVoice {
-		return nil, fmt.Errorf("voice channel %s is unavailable or not a guild voice channel", cfg.VoiceChannelID)
-	}
-	guildID := strings.TrimSpace(channel.GuildID)
+	guildID = strings.TrimSpace(guildID)
 	if guildID == "" {
 		return nil, fmt.Errorf("voice channel %s is missing guild id", cfg.VoiceChannelID)
 	}
-	textChannel, err := listenerSession.Channel(cfg.TextChannelID)
+	textGuildID, err := listenerSession.TextChannelGuildID(cfg.TextChannelID)
 	if err != nil {
 		return nil, fmt.Errorf("load target text channel: %w", err)
 	}
-	if textChannel == nil || textChannel.Type != discordgo.ChannelTypeGuildText {
-		return nil, fmt.Errorf("text channel %s is unavailable or not a guild text channel", cfg.TextChannelID)
-	}
-	if strings.TrimSpace(textChannel.GuildID) != guildID {
+	if strings.TrimSpace(textGuildID) != guildID {
 		return nil, fmt.Errorf("voice channel %s and text channel %s are not in the same guild", cfg.VoiceChannelID, cfg.TextChannelID)
 	}
 
-	senderUserID, err := resolveBotUserID(ctx, cfg.SenderToken)
+	senderUserID, err := resolveBotUserID(ctx, cfg.ProbeBackend, cfg.SenderToken)
 	if err != nil {
 		return nil, fmt.Errorf("resolve sender bot user id: %w", err)
 	}
@@ -161,7 +181,7 @@ func Run(ctx context.Context, cfg *Config) (result *Result, err error) {
 	if err != nil {
 		return nil, err
 	}
-	var listenerVC *discordgo.VoiceConnection
+	var listenerVC probeVoiceConnection
 	defer func() {
 		poolBot.Stop()
 		if restoreErr := restoreProbeTTSState(db, ttsState); restoreErr != nil {
@@ -182,11 +202,11 @@ func Run(ctx context.Context, cfg *Config) (result *Result, err error) {
 
 	joinCtx, cancelJoin := context.WithTimeout(ctx, cfg.JoinTimeout)
 	defer cancelJoin()
-	listenerVC, err = listenerSession.ChannelVoiceJoin(joinCtx, guildID, cfg.VoiceChannelID, false, false)
+	listenerVC, err = listenerSession.JoinVoice(joinCtx, guildID, cfg.VoiceChannelID, probeVoiceJoinConfig{})
 	if err != nil {
 		return nil, fmt.Errorf("join listener voice channel: %w", err)
 	}
-	if err := waitForOpusRecv(ctx, listenerVC); err != nil {
+	if err := listenerVC.WaitForOpusRecv(ctx); err != nil {
 		return nil, err
 	}
 
@@ -201,54 +221,48 @@ func Run(ctx context.Context, cfg *Config) (result *Result, err error) {
 		MaxSpeakingToFirstAudioGapMS: millis(cfg.MaxSpeakingToFirstAudioGap),
 	}
 	obs := &observation{senderUserID: senderUserID, listenerUserID: listenerUserID}
-	listenerVC.AddHandler(func(_ *discordgo.VoiceConnection, update *discordgo.VoiceSpeakingUpdate) {
-		obs.recordSpeaking(update, time.Now())
+	listenerVC.AddSpeakingHandler(func(userID string, ssrc uint32, speaking bool) {
+		obs.recordSpeakingState(userID, ssrc, speaking, time.Now())
 	})
 	recvDone := make(chan error, 1)
 	go func() {
-		recvDone <- consumeOpusPackets(ctx, listenerVC, obs)
+		recvDone <- listenerVC.ConsumeOpusPackets(ctx, obs)
 	}()
 
 	if err := waitForVoiceStatePropagation(ctx, 500*time.Millisecond); err != nil {
 		return result, err
 	}
-	message, err := listenerSession.ChannelMessageSend(cfg.TextChannelID, cfg.Text)
+	messageID, err := listenerSession.SendMessage(cfg.TextChannelID, cfg.Text)
 	if err != nil {
 		return result, fmt.Errorf("send listener trigger message: %w", err)
 	}
 	result.TriggerSentAt = time.Now()
-	if message != nil {
-		result.TriggerMessageID = strings.TrimSpace(message.ID)
+	result.TriggerMessageID = strings.TrimSpace(messageID)
+	finalizeResult := func(baseErr error) (*Result, error) {
+		applyObservationResult(result, obs)
+		if validationErr := validateResult(result); validationErr != nil {
+			if baseErr != nil {
+				return result, errors.Join(baseErr, validationErr)
+			}
+			return result, validationErr
+		}
+		return result, baseErr
 	}
 	if err := waitForObservation(ctx, obs, cfg.IdleReceiveTimeout); err != nil {
-		return result, err
+		return finalizeResult(err)
 	}
 	select {
 	case recvErr := <-recvDone:
 		if recvErr != nil && ctx.Err() == nil {
-			return result, recvErr
+			return finalizeResult(recvErr)
 		}
 	default:
 	}
-	obs.apply(result)
-	computeResult(result)
-	if result.ListenerSpeakingToAudioGapExceeded {
-		return result, fmt.Errorf("listener speaking-to-first-audio gap %dms exceeded threshold %dms", result.ListenerSpeakingToFirstNonDTXMS, result.MaxSpeakingToFirstAudioGapMS)
-	}
-	return result, nil
+	return finalizeResult(nil)
 }
 
-func newSession(token string) (*discordgo.Session, error) {
-	session, err := discordgo.New("Bot " + strings.TrimSpace(token))
-	if err != nil {
-		return nil, fmt.Errorf("create Discord session: %w", err)
-	}
-	session.Identify.Intents = discordgo.IntentGuilds | discordgo.IntentGuildVoiceStates
-	return session, nil
-}
-
-func resolveBotUserID(ctx context.Context, token string) (string, error) {
-	session, err := newSession(token)
+func resolveBotUserID(ctx context.Context, backend, token string) (string, error) {
+	session, err := newProbeSessionForBackend(backend, token)
 	if err != nil {
 		return "", err
 	}
@@ -256,7 +270,7 @@ func resolveBotUserID(ctx context.Context, token string) (string, error) {
 	if err := session.Open(); err != nil {
 		return "", fmt.Errorf("open Discord session for bot identity: %w", err)
 	}
-	return waitForSessionUserID(ctx, session)
+	return session.WaitForUserID(ctx)
 }
 
 func loadPoolBotBaseConfig(cfg *Config, listenerUserID string) (*baseconfig.Config, error) {
@@ -475,52 +489,6 @@ func waitForVoiceStatePropagation(ctx context.Context, delay time.Duration) erro
 	}
 }
 
-func waitForSessionUserID(ctx context.Context, session *discordgo.Session) (string, error) {
-	for {
-		if session != nil && session.State != nil && session.State.User != nil {
-			userID := strings.TrimSpace(session.State.User.ID)
-			if userID != "" {
-				return userID, nil
-			}
-		}
-		select {
-		case <-ctx.Done():
-			return "", ctx.Err()
-		case <-time.After(50 * time.Millisecond):
-		}
-	}
-}
-
-func waitForOpusRecv(ctx context.Context, vc *discordgo.VoiceConnection) error {
-	for {
-		if vc != nil && vc.OpusRecv != nil {
-			return nil
-		}
-		select {
-		case <-ctx.Done():
-			return fmt.Errorf("wait for listener OpusRecv: %w", ctx.Err())
-		case <-time.After(50 * time.Millisecond):
-		}
-	}
-}
-
-func consumeOpusPackets(ctx context.Context, vc *discordgo.VoiceConnection, obs *observation) error {
-	for {
-		select {
-		case <-ctx.Done():
-			return nil
-		case packet, ok := <-vc.OpusRecv:
-			if !ok {
-				return nil
-			}
-			if packet == nil {
-				continue
-			}
-			obs.recordPacket(packet, time.Now())
-		}
-	}
-}
-
 func waitForObservation(ctx context.Context, obs *observation, idleTimeout time.Duration) error {
 	if idleTimeout <= 0 {
 		idleTimeout = defaultIdleReceiveTimeout
@@ -549,11 +517,11 @@ func waitForObservation(ctx context.Context, obs *observation, idleTimeout time.
 	}
 }
 
-func (o *observation) recordSpeaking(update *discordgo.VoiceSpeakingUpdate, at time.Time) {
-	if o == nil || update == nil {
+func (o *observation) recordSpeakingState(userID string, ssrc uint32, speaking bool, at time.Time) {
+	if o == nil {
 		return
 	}
-	userID := strings.TrimSpace(update.UserID)
+	userID = strings.TrimSpace(userID)
 	if userID == "" || userID == o.listenerUserID {
 		return
 	}
@@ -565,9 +533,9 @@ func (o *observation) recordSpeaking(update *discordgo.VoiceSpeakingUpdate, at t
 	if userID != o.senderUserID {
 		return
 	}
-	if update.SSRC > 0 {
-		if o.senderSSRC == 0 || o.senderSSRC != uint32(update.SSRC) {
-			o.senderSSRC = uint32(update.SSRC)
+	if ssrc > 0 {
+		if o.senderSSRC == 0 || o.senderSSRC != ssrc {
+			o.senderSSRC = ssrc
 			o.firstPacketAt = time.Time{}
 			o.firstNonDTXPacketAt = time.Time{}
 			o.lastPacketAt = time.Time{}
@@ -576,7 +544,6 @@ func (o *observation) recordSpeaking(update *discordgo.VoiceSpeakingUpdate, at t
 			o.initialDTXPacketCount = 0
 		}
 	}
-	speaking := update.Speaking != 0
 	if !o.speakingStateKnown || o.speakingState != speaking {
 		o.speakingTransitions = append(o.speakingTransitions, SpeakingTransition{At: at, Speaking: speaking})
 		o.speakingStateKnown = true
@@ -593,18 +560,18 @@ func (o *observation) recordSpeaking(update *discordgo.VoiceSpeakingUpdate, at t
 	}
 }
 
-func (o *observation) recordPacket(packet *discordgo.Packet, at time.Time) {
-	if o == nil || packet == nil || at.IsZero() {
+func (o *observation) recordOpusPacket(ssrc uint32, opus []byte, at time.Time) {
+	if o == nil || at.IsZero() {
 		return
 	}
 	o.mu.Lock()
 	defer o.mu.Unlock()
-	if o.senderSSRC == 0 || packet.SSRC != o.senderSSRC {
+	if o.senderSSRC == 0 || ssrc != o.senderSSRC {
 		return
 	}
 	o.packetsReceived++
 	if o.firstPacketAt.IsZero() {
-		isDTX := isDTXOpusPacket(packet.Opus)
+		isDTX := isDTXOpusPacket(opus)
 		o.firstPacketAt = at
 		o.firstPacketWasDTX = isDTX
 	}
@@ -612,11 +579,27 @@ func (o *observation) recordPacket(packet *discordgo.Packet, at time.Time) {
 	if !o.firstNonDTXPacketAt.IsZero() {
 		return
 	}
-	if isDTXOpusPacket(packet.Opus) {
+	if isDTXOpusPacket(opus) {
 		o.initialDTXPacketCount++
 		return
 	}
 	o.firstNonDTXPacketAt = at
+}
+
+func (o *observation) recordDroppedPacket(userID string) {
+	if o == nil {
+		return
+	}
+	userID = strings.TrimSpace(userID)
+	if userID == "" || userID == o.listenerUserID {
+		return
+	}
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if userID != o.senderUserID {
+		return
+	}
+	o.senderPacketsDropped++
 }
 
 func (o *observation) snapshot() observationSnapshot {
@@ -632,6 +615,7 @@ func (o *observation) snapshot() observationSnapshot {
 		firstNonDTXPacketAt:   o.firstNonDTXPacketAt,
 		lastPacketAt:          o.lastPacketAt,
 		packetsReceived:       o.packetsReceived,
+		senderPacketsDropped:  o.senderPacketsDropped,
 		firstPacketWasDTX:     o.firstPacketWasDTX,
 		initialDTXPacketCount: o.initialDTXPacketCount,
 	}
@@ -651,8 +635,17 @@ func (o *observation) apply(result *Result) {
 	result.ListenerFirstNonDTXPacketAt = state.firstNonDTXPacketAt
 	result.ListenerLastPacketAt = state.lastPacketAt
 	result.PacketsReceived = state.packetsReceived
+	result.SenderPacketsDropped = state.senderPacketsDropped
 	result.FirstPacketWasDTX = state.firstPacketWasDTX
 	result.InitialDTXPacketCount = state.initialDTXPacketCount
+}
+
+func applyObservationResult(result *Result, obs *observation) {
+	if result == nil || obs == nil {
+		return
+	}
+	obs.apply(result)
+	computeResult(result)
 }
 
 func computeResult(result *Result) {
@@ -666,6 +659,20 @@ func computeResult(result *Result) {
 	if result.MaxSpeakingToFirstAudioGapMS > 0 && result.ListenerSpeakingToFirstNonDTXMS > result.MaxSpeakingToFirstAudioGapMS {
 		result.ListenerSpeakingToAudioGapExceeded = true
 	}
+}
+
+func validateResult(result *Result) error {
+	if result == nil {
+		return nil
+	}
+	var errs []error
+	if result.SenderPacketsDropped > 0 {
+		errs = append(errs, fmt.Errorf("%w: %d", errSenderPacketsDropped, result.SenderPacketsDropped))
+	}
+	if result.ListenerSpeakingToAudioGapExceeded {
+		errs = append(errs, fmt.Errorf("listener speaking-to-first-audio gap %dms exceeded threshold %dms", result.ListenerSpeakingToFirstNonDTXMS, result.MaxSpeakingToFirstAudioGapMS))
+	}
+	return errors.Join(errs...)
 }
 
 func diffMillis(start, end time.Time) int64 {

@@ -106,6 +106,7 @@ func TestLoadConfigReadsEnvFileFromWorkingDirectory(t *testing.T) {
 	unsetEnvForLoad(t, "TTS_TEST_BOT_TOKEN")
 	unsetEnvForLoad(t, "TTS_E2E_VOICE_CHANNEL_ID")
 	unsetEnvForLoad(t, "TTS_E2E_TEXT_CHANNEL_ID")
+	unsetEnvForLoad(t, "TTS_E2E_VOICE_KEY")
 
 	envPath := filepath.Join(dir, ".env")
 	if err := os.WriteFile(envPath, []byte("DISCORD_TOKEN=sender\nTTS_TEST_BOT_TOKEN=listener\nTTS_E2E_VOICE_CHANNEL_ID=voice-1\nTTS_E2E_TEXT_CHANNEL_ID=text-1\nTTS_E2E_VOICE_KEY=edge-female\n"), 0644); err != nil {

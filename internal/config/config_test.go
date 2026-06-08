@@ -147,6 +147,22 @@ func TestLoadReadsDisableTTSAccessStartupReconcileEnv(t *testing.T) {
 	}
 }
 
+func TestLoadReadsOptionalMusicDiscordToken(t *testing.T) {
+	withWorkingDir(t, t.TempDir())
+	t.Setenv("DISCORD_TOKEN", "token")
+	t.Setenv("MUSIC_DISCORD_TOKEN", " music-token\n")
+	t.Setenv("DATABASE_PASSWORD", "secret")
+	t.Setenv("TTS_SYNTH_BASE_URL", "http://localhost:8080")
+
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("Load returned error: %v", err)
+	}
+	if cfg.MusicDiscordToken != "music-token" {
+		t.Fatalf("expected trimmed music token, got %q", cfg.MusicDiscordToken)
+	}
+}
+
 func TestLoadMapsLegacyVoiceAliasDefaultToEdgeFemale(t *testing.T) {
 	withWorkingDir(t, t.TempDir())
 	t.Setenv("DISCORD_TOKEN", "token")
@@ -217,6 +233,8 @@ func TestLoadReadsEnvFileFromWorkingDirectory(t *testing.T) {
 	unsetEnvForLoad(t, "DISCORD_TOKEN")
 	unsetEnvForLoad(t, "DATABASE_PASSWORD")
 	unsetEnvForLoad(t, "LOG_LEVEL")
+	unsetEnvForLoad(t, "DISCORD_LOG_LEVEL")
+	unsetEnvForLoad(t, "TTS_SYNTH_BASE_URL")
 	unsetEnvForLoad(t, "TTS_SYNTH_TIMEOUT")
 
 	envPath := filepath.Join(dir, ".env")

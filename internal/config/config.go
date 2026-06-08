@@ -16,6 +16,7 @@ import (
 // Config holds all application configuration values loaded from environment variables.
 type Config struct {
 	DiscordToken             string
+	MusicDiscordToken        string
 	DatabaseHost             string
 	DatabasePort             string
 	DatabaseUser             string
@@ -87,6 +88,7 @@ func Load() (*Config, error) {
 	if token == "" {
 		return nil, fmt.Errorf("DISCORD_TOKEN environment variable is required")
 	}
+	musicToken := strings.TrimSpace(os.Getenv("MUSIC_DISCORD_TOKEN"))
 
 	dbHost := os.Getenv("DATABASE_HOST")
 	if dbHost == "" {
@@ -176,6 +178,7 @@ func Load() (*Config, error) {
 
 	return &Config{
 		DiscordToken:                     token,
+		MusicDiscordToken:                musicToken,
 		DatabaseHost:                     dbHost,
 		DatabasePort:                     dbPort,
 		DatabaseUser:                     dbUser,

@@ -1,15 +1,11 @@
 package bot
 
 import (
-	stdErrors "errors"
-	"fmt"
 	"regexp"
 	"strings"
 	"time"
 	"unicode"
 
-	"github.com/bwmarrin/discordgo"
-	"poolbot/internal/logger"
 	"poolbot/internal/tts"
 )
 
@@ -56,6 +52,19 @@ const (
 	ttsIngressDropReasonVoiceChannelConflict    ttsIngressDropReason = "voice_channel_conflict"
 	ttsIngressDropReasonVoiceLookupFailed       ttsIngressDropReason = "voice_lookup_failed"
 	ttsIngressDropReasonEnqueueFailed           ttsIngressDropReason = "enqueue_failed"
+)
+
+type ttsIngressMessageType string
+
+const (
+	ttsIngressMessageTypeUnknown ttsIngressMessageType = "unknown"
+	ttsIngressMessageTypeDefault ttsIngressMessageType = "default"
+	ttsIngressMessageTypeReply   ttsIngressMessageType = "reply"
+)
+
+const (
+	discordMessageTypeDefaultRaw = 0
+	discordMessageTypeReplyRaw   = 19
 )
 
 type ttsIngressJob struct {
@@ -114,163 +123,103 @@ type ttsIngressDropLogContext struct {
 	ConfiguredTextChannelID string
 }
 
-func (b *Bot) handleTTSIngress(s *discordgo.Session, m *discordgo.MessageCreate) {
-	ingressStartedAt := time.Now()
-	job, dropReason, dropLogContext, err := b.buildTTSIngressJob(s, m)
-	if err != nil {
-		logger.Warn("Failed to evaluate TTS ingress for message %s in guild %s: %v", ttsIngressMessageID(m), ttsIngressMessageGuildID(m), err)
-		logTTSEvent(ttsLogLevelWarn, ttsLogEventAdmission, ttsLogOutcomeFailure, string(ttsIngressDropReasonVoiceLookupFailed), ttsPlaybackLogFields(nil, map[string]string{"error": err.Error(), "guild_id": ttsIngressMessageGuildID(m), "message_id": ttsIngressMessageID(m)}))
-		return
-	}
-	if job == nil {
-		logger.Debug("Dropped TTS ingress for message %s in guild %s: %s", ttsIngressMessageID(m), ttsIngressMessageGuildID(m), dropReason)
-		logTTSEvent(ttsLogLevelDebug, ttsLogEventAdmission, ttsLogOutcomeDrop, string(dropReason), b.ttsIngressDropLogFields(s, m, dropReason, dropLogContext))
-		return
-	}
-	job.IngressStartedAt = ingressStartedAt
-	job.IngressMS = durationMillis(ingressStartedAt)
-	job.EnqueuedAt = time.Now()
-	if err := b.enqueueTTSIngressJob(job); err != nil {
-		logger.Warn("Failed to enqueue TTS ingress job for message %s in guild %s: %v", job.MessageID, job.GuildID, err)
-		reason := string(ttsIngressDropReasonEnqueueFailed)
-		if stdErrors.Is(err, errTTSQueueFull) {
-			reason = ttsLogReasonQueueFull
-		}
-		logger.Debug("Dropped TTS ingress for message %s in guild %s: %s", job.MessageID, job.GuildID, reason)
-		logTTSEvent(ttsLogLevelWarn, ttsLogEventAdmission, ttsLogOutcomeDrop, reason, ttsPlaybackLogFields(job, map[string]string{"error": err.Error()}))
-		return
-	}
-	logTTSEvent(ttsLogLevelDebug, ttsLogEventAdmission, ttsLogOutcomeAccept, ttsLogReasonAccepted, ttsPlaybackLogFields(job, nil))
+type ttsIngressMentionChannel struct {
+	ID   string
+	Name string
 }
 
-func (b *Bot) buildTTSIngressJob(s *discordgo.Session, m *discordgo.MessageCreate) (*ttsIngressJob, ttsIngressDropReason, *ttsIngressDropLogContext, error) {
-	if m == nil || m.Message == nil {
-		return nil, ttsIngressDropReasonSystem, nil, nil
-	}
+type ttsIngressMentionUser struct {
+	ID       string
+	Username string
+}
 
-	guildID := strings.TrimSpace(m.GuildID)
-	if guildID == "" {
-		return nil, ttsIngressDropReasonDM, nil, nil
-	}
-	if strings.TrimSpace(m.WebhookID) != "" {
-		return nil, ttsIngressDropReasonWebhook, nil, nil
-	}
-	if m.Author == nil {
-		return nil, ttsIngressDropReasonSystem, nil, nil
-	}
-	if m.Author.Bot && !b.isAllowedTTSE2EBotAuthor(m.Author.ID) {
-		return nil, ttsIngressDropReasonBotAuthor, nil, nil
-	}
-	if !ttsIngressMessageTypeSupported(m.Type) {
-		return nil, ttsIngressDropReasonSystem, nil, nil
-	}
-	if reason := classifyTTSNonTextPayload(m.Message); reason != "" {
-		return nil, reason, nil, nil
-	}
+type ttsIngressPayload struct {
+	Content         string
+	HasStickerItems bool
+	HasAttachments  bool
+	HasEmbeds       bool
+	MentionChannels []ttsIngressMentionChannel
+	Mentions        []ttsIngressMentionUser
+}
 
-	config, err := b.getTTSChannelConfig(guildID)
+func isEmptyTTSIngressPayload(payload ttsIngressPayload) bool {
+	return strings.TrimSpace(payload.Content) == "" &&
+		!payload.HasStickerItems &&
+		!payload.HasAttachments &&
+		!payload.HasEmbeds &&
+		len(payload.MentionChannels) == 0 &&
+		len(payload.Mentions) == 0
+}
+
+type ttsIngressMessageHandle struct {
+	source      *discordMessageCreate
+	message     *discordMessage
+	payload     ttsIngressPayload
+	guildID     string
+	channelID   string
+	messageID   string
+	authorID    string
+	hasAuthor   bool
+	authorIsBot bool
+	webhookID   string
+	messageType ttsIngressMessageType
+}
+
+func newTTSIngressPayloadFromMessage(message *discordMessage) ttsIngressPayload {
+	payload := ttsIngressPayload{
+		Content:         messageContentValue(message),
+		HasStickerItems: messageHasStickerItems(message),
+		HasAttachments:  messageHasAttachments(message),
+		HasEmbeds:       messageHasEmbeds(message),
+	}
+	for _, channel := range messageMentionChannelsValue(message) {
+		if !hasChannel(channel) {
+			continue
+		}
+		payload.MentionChannels = append(payload.MentionChannels, ttsIngressMentionChannel{
+			ID:   channelID(channel),
+			Name: channelName(channel),
+		})
+	}
+	for _, user := range messageMentionsValue(message) {
+		if user == nil {
+			continue
+		}
+		payload.Mentions = append(payload.Mentions, ttsIngressMentionUser{
+			ID:       userID(user),
+			Username: userUsername(user),
+		})
+	}
+	return payload
+}
+
+func newTTSIngressMessageHandle(message *discordMessageCreate) ttsIngressMessageHandle {
+	rawMessage := messageCreateMessage(message)
+	return ttsIngressMessageHandle{
+		source:      message,
+		message:     rawMessage,
+		payload:     newTTSIngressPayloadFromMessage(rawMessage),
+		guildID:     messageCreateGuildID(message),
+		channelID:   messageCreateChannelID(message),
+		messageID:   messageCreateID(message),
+		authorID:    messageCreateAuthorID(message),
+		hasAuthor:   hasMessageCreateAuthor(message),
+		authorIsBot: messageCreateAuthorIsBot(message),
+		webhookID:   messageCreateWebhookID(message),
+		messageType: messageCreateType(message),
+	}
+}
+
+func (b *Bot) handleTTSIngress(m *discordMessageCreate) {
+	b.handleTTSIngressHandle(newTTSIngressMessageHandle(m))
+}
+
+func (b *Bot) ownedGuildState(guildID string) *discordGuild {
+	guild, err := b.resolvedStateGuild(guildID)
 	if err != nil {
-		return nil, ttsIngressDropReasonVoiceLookupFailed, nil, err
+		return nil
 	}
-
-	selectedBotUserID := ""
-	configuredTextChannelID := ""
-	configGeneration := int64(0)
-	if config != nil {
-		selectedBotUserID = normalizeOptionalString(config.ExternalBotUserID)
-		configuredTextChannelID = normalizeOptionalString(config.ChannelID)
-		configGeneration = config.ConfigGeneration
-	}
-	dropLogContext := &ttsIngressDropLogContext{
-		SelectedBotUserID:       selectedBotUserID,
-		ConfiguredTextChannelID: configuredTextChannelID,
-	}
-	if selectedBotUserID == "" {
-		return nil, ttsIngressDropReasonSelectedBotUnconfigured, dropLogContext, nil
-	}
-
-	selfUserID := b.currentBotUserID(s)
-	dropLogContext.SelfBotUserID = selfUserID
-	if selfUserID == "" {
-		return nil, ttsIngressDropReasonBotIdentityUnavailable, dropLogContext, nil
-	}
-	if selectedBotUserID != selfUserID {
-		return nil, ttsIngressDropReasonSelectedBotExternal, dropLogContext, nil
-	}
-	if configuredTextChannelID == "" {
-		return nil, ttsIngressDropReasonTTSChannelUnconfigured, nil, nil
-	}
-	if strings.TrimSpace(m.ChannelID) != configuredTextChannelID {
-		return nil, ttsIngressDropReasonTTSChannelMismatch, nil, nil
-	}
-
-	textChannel, err := b.getCachedChannel(m.ChannelID)
-	if err != nil || textChannel == nil {
-		return nil, ttsIngressDropReasonChannelTypeUnavailable, nil, nil
-	}
-	if textChannel.IsThread() {
-		return nil, ttsIngressDropReasonThread, nil, nil
-	}
-	if textChannel.Type != discordgo.ChannelTypeGuildText {
-		return nil, ttsIngressDropReasonUnsupportedChannelType, nil, nil
-	}
-
-	session := b.resolveDiscordSession(s)
-	if session == nil || session.State == nil {
-		return nil, ttsIngressDropReasonGuildStateUnavailable, nil, nil
-	}
-	guild, err := session.State.Guild(guildID)
-	if err != nil || guild == nil {
-		return nil, ttsIngressDropReasonGuildStateUnavailable, nil, nil
-	}
-
-	authorID := strings.TrimSpace(m.Author.ID)
-	if authorID == "" {
-		return nil, ttsIngressDropReasonSystem, nil, nil
-	}
-	voiceState := ttsIngressFindVoiceState(guild.VoiceStates, authorID)
-	if voiceState == nil {
-		return nil, ttsIngressDropReasonAuthorNotInVoice, nil, nil
-	}
-	voiceChannelID := strings.TrimSpace(voiceState.ChannelID)
-	if voiceChannelID == "" {
-		return nil, ttsIngressDropReasonVoiceStateUnavailable, nil, nil
-	}
-	voiceChannel, err := b.getCachedChannel(voiceChannelID)
-	if err != nil || voiceChannel == nil {
-		return nil, ttsIngressDropReasonVoiceChannelUnavailable, nil, nil
-	}
-	if voiceChannel.Type == discordgo.ChannelTypeGuildStageVoice {
-		return nil, ttsIngressDropReasonStageVoice, nil, nil
-	}
-	if voiceChannel.Type != discordgo.ChannelTypeGuildVoice {
-		return nil, ttsIngressDropReasonVoiceChannelUnavailable, nil, nil
-	}
-	lockedVoiceChannelID := b.currentTTSTargetVoiceChannelID(guildID)
-	if lockedVoiceChannelID != "" && lockedVoiceChannelID != voiceChannelID {
-		return nil, ttsIngressDropReasonVoiceChannelConflict, nil, nil
-	}
-
-	normalizedText := b.normalizeTTSMessageContent(guildID, m.Message)
-	if normalizedText == "" {
-		return nil, ttsIngressDropReasonNormalizedEmpty, nil, nil
-	}
-	voiceKey, err := b.ttsIngressVoiceKeyForUser(guildID, authorID)
-	if err != nil {
-		return nil, ttsIngressDropReasonVoiceLookupFailed, nil, err
-	}
-
-	return &ttsIngressJob{
-		GuildID:              guildID,
-		TextChannelID:        strings.TrimSpace(m.ChannelID),
-		MessageID:            strings.TrimSpace(m.ID),
-		JobID:                fmt.Sprintf("%s:%s", guildID, strings.TrimSpace(m.ID)),
-		AuthorID:             authorID,
-		NormalizedText:       normalizedText,
-		TargetVoiceChannelID: voiceChannelID,
-		VoiceKey:             voiceKey,
-		ConfigGeneration:     configGeneration,
-	}, "", nil, nil
+	return guild
 }
 
 func (b *Bot) isAllowedTTSE2EBotAuthor(userID string) bool {
@@ -284,18 +233,22 @@ func (b *Bot) isAllowedTTSE2EBotAuthor(userID string) bool {
 	return strings.TrimSpace(userID) == allowedUserID
 }
 
-func (b *Bot) normalizeTTSMessageContent(guildID string, message *discordgo.Message) string {
-	if message == nil {
+func (b *Bot) normalizeTTSMessageContent(guildID string, message *discordMessage) string {
+	return b.normalizeTTSMessageContentPayload(guildID, newTTSIngressPayloadFromMessage(message))
+}
+
+func (b *Bot) normalizeTTSMessageContentPayload(guildID string, payload ttsIngressPayload) string {
+
+	normalized := strings.TrimSpace(payload.Content)
+	if normalized == "" {
 		return ""
 	}
-
-	normalized := message.Content
 	normalized = ttsIngressCodeBlockPattern.ReplaceAllString(normalized, " 코드 ")
 	normalized = ttsIngressInlineCodePattern.ReplaceAllString(normalized, " 코드 ")
 	normalized = ttsIngressURLPattern.ReplaceAllString(normalized, " 링크 ")
-	normalized = b.replaceTTSChannelMentions(normalized, message)
+	normalized = b.replaceTTSChannelMentionsPayload(normalized, payload)
 	normalized = b.replaceTTSRoleMentions(guildID, normalized)
-	normalized = b.replaceTTSUserMentions(guildID, normalized, message)
+	normalized = b.replaceTTSUserMentionsPayload(guildID, normalized, payload)
 	normalized = ttsIngressCustomEmojiPattern.ReplaceAllString(normalized, " ")
 	normalized = stripTTSUnicodeEmoji(normalized)
 	normalized = normalizeTTSHangulJamoSequences(normalized)
@@ -318,10 +271,10 @@ func containsTTSSpeakableText(text string) bool {
 	return false
 }
 
-func (b *Bot) replaceTTSChannelMentions(content string, message *discordgo.Message) string {
-	mentionedChannels := make(map[string]*discordgo.Channel, len(message.MentionChannels))
-	for _, channel := range message.MentionChannels {
-		if channel == nil {
+func (b *Bot) replaceTTSChannelMentionsPayload(content string, payload ttsIngressPayload) string {
+	mentionedChannels := make(map[string]ttsIngressMentionChannel, len(payload.MentionChannels))
+	for _, channel := range payload.MentionChannels {
+		if strings.TrimSpace(channel.ID) == "" {
 			continue
 		}
 		mentionedChannels[strings.TrimSpace(channel.ID)] = channel
@@ -333,13 +286,13 @@ func (b *Bot) replaceTTSChannelMentions(content string, message *discordgo.Messa
 			return "채널"
 		}
 		channelID := strings.TrimSpace(match[1])
-		if channel := mentionedChannels[channelID]; channel != nil {
+		if channel, ok := mentionedChannels[channelID]; ok {
 			if name := strings.TrimSpace(channel.Name); name != "" {
 				return name + " 채널"
 			}
 		}
 		if channel, err := b.getCachedChannel(channelID); err == nil && channel != nil {
-			if name := strings.TrimSpace(channel.Name); name != "" {
+			if name := channelName(channel); name != "" {
 				return name + " 채널"
 			}
 		}
@@ -349,15 +302,13 @@ func (b *Bot) replaceTTSChannelMentions(content string, message *discordgo.Messa
 }
 
 func (b *Bot) replaceTTSRoleMentions(guildID, content string) string {
-	roleByID := make(map[string]*discordgo.Role)
-	if session := b.resolveDiscordSession(nil); session != nil && session.State != nil {
-		if guild, err := session.State.Guild(guildID); err == nil && guild != nil {
-			for _, role := range guild.Roles {
-				if role == nil {
-					continue
-				}
-				roleByID[strings.TrimSpace(role.ID)] = role
+	roleByID := make(map[string]*discordRole)
+	if guild := b.ownedGuildState(guildID); guild != nil {
+		for _, role := range guildRoles(guild) {
+			if role == nil {
+				continue
 			}
+			roleByID[strings.TrimSpace(role.ID)] = role
 		}
 	}
 
@@ -376,13 +327,13 @@ func (b *Bot) replaceTTSRoleMentions(guildID, content string) string {
 	})
 }
 
-func (b *Bot) replaceTTSUserMentions(guildID, content string, message *discordgo.Message) string {
-	mentionedUsers := make(map[string]*discordgo.User, len(message.Mentions))
-	for _, user := range message.Mentions {
-		if user == nil {
+func (b *Bot) replaceTTSUserMentionsPayload(guildID, content string, payload ttsIngressPayload) string {
+	mentionedUsers := make(map[string]*discordUser, len(payload.Mentions))
+	for _, user := range payload.Mentions {
+		if strings.TrimSpace(user.ID) == "" {
 			continue
 		}
-		mentionedUsers[strings.TrimSpace(user.ID)] = user
+		mentionedUsers[strings.TrimSpace(user.ID)] = &discordUser{ID: user.ID, Username: user.Username}
 	}
 
 	return ttsIngressUserMentionPattern.ReplaceAllStringFunc(content, func(raw string) string {
@@ -400,31 +351,53 @@ func (b *Bot) replaceTTSUserMentions(guildID, content string, message *discordgo
 	})
 }
 
-func (b *Bot) ttsIngressDisplayNameForUser(guildID, userID string, user *discordgo.User) string {
-	session := b.resolveDiscordSession(nil)
-	if session != nil && session.State != nil {
-		if member, err := session.State.Member(guildID, userID); err == nil && member != nil {
-			if nick := strings.TrimSpace(member.Nick); nick != "" {
-				return nick
-			}
-			if member.User != nil {
-				if username := strings.TrimSpace(member.User.Username); username != "" {
-					return username
-				}
+func (b *Bot) ownedGuildMemberState(guildID, userID string) *discordMember {
+	member, err := b.resolvedStateMember(guildID, userID)
+	if err != nil {
+		return nil
+	}
+	return member
+}
+
+func (b *Bot) cacheOwnedGuildMemberState(guildID string, member *discordMember) error {
+	if !hasMember(member) {
+		return nil
+	}
+	if memberGuildID(member) == "" {
+		assignMemberGuildID(member, guildID)
+	}
+	cache, err := b.ownedDiscordStateCacheOrError()
+	if err != nil {
+		return nil
+	}
+	return cache.MemberAdd(member)
+}
+
+func (b *Bot) ttsIngressDisplayNameForUser(guildID, userID string, user *discordUser) string {
+	if member := b.ownedGuildMemberState(guildID, userID); member != nil {
+		if nick := memberNick(member); nick != "" {
+			return nick
+		}
+		if memberHasUser(member) {
+			if username := memberUsername(member); username != "" {
+				return username
 			}
 		}
 	}
-	if user != nil {
-		if username := strings.TrimSpace(user.Username); username != "" {
-			return username
-		}
+	if username := userUsername(user); username != "" {
+		return username
 	}
 
 	return ""
 }
 
 func (b *Bot) ttsIngressVoiceKeyForUser(guildID, userID string) (string, error) {
-	voiceKey := b.defaultTTSVoiceKey()
+	voiceKey := tts.VoiceKeyEdgeFemale
+	if b != nil && b.config != nil {
+		if configuredVoiceKey := strings.TrimSpace(b.config.TTSDefaultVoiceKey); configuredVoiceKey != "" {
+			voiceKey = normalizeRuntimeTTSVoiceKey(configuredVoiceKey)
+		}
+	}
 	userVoice, err := b.getTTSUserVoice(guildID, userID)
 	if err != nil {
 		return "", err
@@ -436,31 +409,46 @@ func (b *Bot) ttsIngressVoiceKeyForUser(guildID, userID string) (string, error) 
 	return normalizeRuntimeTTSVoiceKey(userVoice.VoiceKey), nil
 }
 
-func (b *Bot) defaultTTSVoiceKey() string {
-	if b != nil && b.config != nil {
-		if voiceKey := strings.TrimSpace(b.config.TTSDefaultVoiceKey); voiceKey != "" {
-			return normalizeRuntimeTTSVoiceKey(voiceKey)
-		}
-	}
-
-	return tts.VoiceKeyEdgeFemale
-}
-
 func normalizeRuntimeTTSVoiceKey(voiceKey string) string {
 	return tts.NormalizeVoiceKey(voiceKey)
 }
 
-func (b *Bot) currentBotUserID(session *discordgo.Session) string {
-	resolved := b.resolveDiscordSession(session)
-	if resolved != nil && resolved.State != nil && resolved.State.User != nil {
-		return strings.TrimSpace(resolved.State.User.ID)
-	}
-
-	return ""
+func (b *Bot) hasOwnedDiscordState() bool {
+	return b.resolveDiscordStateCache() != nil
 }
 
-func (b *Bot) ttsIngressDropLogFields(session *discordgo.Session, message *discordgo.MessageCreate, dropReason ttsIngressDropReason, dropLogContext *ttsIngressDropLogContext) map[string]string {
-	fields := ttsMessageLogFields(message)
+func (b *Bot) ownedBotUserID() string {
+	return b.resolvedBotUserID()
+}
+
+func (b *Bot) resolvedBotUserID() string {
+	cache := b.resolveDiscordStateCache()
+	if cache != nil {
+		if resolvedUserID := userID(cache.User()); resolvedUserID != "" {
+			return resolvedUserID
+		}
+	}
+	return b.readyBotUserIDSnapshot()
+}
+
+func (b *Bot) currentBotUserIDHandle(handle commandInteractionHandle) string {
+	if ownedUserID := strings.TrimSpace(b.ownedBotUserID()); ownedUserID != "" {
+		return ownedUserID
+	}
+	return strings.TrimSpace(handle.selfUserID)
+}
+
+func (b *Bot) ttsIngressDropLogFieldsHandle(handle ttsIngressMessageHandle, dropReason ttsIngressDropReason, dropLogContext *ttsIngressDropLogContext) map[string]string {
+	fields := ttsIngressMessageLogFields(handle)
+	if fields == nil {
+		fields = map[string]string{}
+	}
+	if messageID := strings.TrimSpace(handle.messageID); messageID != "" {
+		fields["message_id"] = messageID
+	}
+	if guildID := strings.TrimSpace(handle.guildID); guildID != "" {
+		fields["guild_id"] = guildID
+	}
 	switch dropReason {
 	case ttsIngressDropReasonSelectedBotExternal, ttsIngressDropReasonSelectedBotUnconfigured, ttsIngressDropReasonBotIdentityUnavailable:
 		if dropLogContext != nil {
@@ -475,10 +463,10 @@ func (b *Bot) ttsIngressDropLogFields(session *discordgo.Session, message *disco
 			}
 			return fields
 		}
-		if selfUserID := b.currentBotUserID(session); selfUserID != "" {
+		if selfUserID := b.ownedBotUserID(); selfUserID != "" {
 			fields["self_bot_user_id"] = selfUserID
 		}
-		guildID := ttsIngressMessageGuildID(message)
+		guildID := strings.TrimSpace(handle.guildID)
 		if guildID == "" {
 			return fields
 		}
@@ -497,13 +485,13 @@ func (b *Bot) ttsIngressDropLogFields(session *discordgo.Session, message *disco
 	return fields
 }
 
-func ttsIngressFindVoiceState(voiceStates []*discordgo.VoiceState, userID string) *discordgo.VoiceState {
+func ttsIngressFindVoiceState(voiceStates []*discordVoiceState, userID string) *discordVoiceState {
 	userID = strings.TrimSpace(userID)
 	for _, voiceState := range voiceStates {
 		if voiceState == nil {
 			continue
 		}
-		if strings.TrimSpace(voiceState.UserID) == userID {
+		if voiceStateUserID(voiceState) == userID {
 			return voiceState
 		}
 	}
@@ -511,32 +499,40 @@ func ttsIngressFindVoiceState(voiceStates []*discordgo.VoiceState, userID string
 	return nil
 }
 
-func classifyTTSNonTextPayload(message *discordgo.Message) ttsIngressDropReason {
-	if message == nil {
-		return ttsIngressDropReasonSystem
-	}
-	if strings.TrimSpace(message.Content) != "" {
+func classifyTTSNonTextPayloadPayload(payload ttsIngressPayload) ttsIngressDropReason {
+	if strings.TrimSpace(payload.Content) != "" {
 		return ""
 	}
-	if len(message.StickerItems) > 0 {
+	if payload.HasStickerItems {
 		return ttsIngressDropReasonStickerOnly
 	}
-	if len(message.Attachments) > 0 {
+	if payload.HasAttachments {
 		return ttsIngressDropReasonAttachmentOnly
 	}
-	if len(message.Embeds) > 0 {
+	if payload.HasEmbeds {
 		return ttsIngressDropReasonEmbedOnly
 	}
 
-	return ""
+	return ttsIngressDropReasonSystem
 }
 
-func ttsIngressMessageTypeSupported(messageType discordgo.MessageType) bool {
+func ttsIngressMessageTypeSupported(messageType ttsIngressMessageType) bool {
 	switch messageType {
-	case discordgo.MessageTypeDefault, discordgo.MessageTypeReply:
+	case ttsIngressMessageTypeDefault, ttsIngressMessageTypeReply:
 		return true
 	default:
 		return false
+	}
+}
+
+func ttsIngressMessageTypeFromRaw(messageType int) ttsIngressMessageType {
+	switch messageType {
+	case discordMessageTypeDefaultRaw:
+		return ttsIngressMessageTypeDefault
+	case discordMessageTypeReplyRaw:
+		return ttsIngressMessageTypeReply
+	default:
+		return ttsIngressMessageTypeUnknown
 	}
 }
 
@@ -700,20 +696,4 @@ func truncateTTSIngressText(content string) string {
 	}
 
 	return string(runes[:ttsIngressMaxTextRunes]) + ttsIngressTruncationSuffix
-}
-
-func ttsIngressMessageID(m *discordgo.MessageCreate) string {
-	if m == nil || m.Message == nil {
-		return ""
-	}
-
-	return strings.TrimSpace(m.ID)
-}
-
-func ttsIngressMessageGuildID(m *discordgo.MessageCreate) string {
-	if m == nil || m.Message == nil {
-		return ""
-	}
-
-	return strings.TrimSpace(m.GuildID)
 }

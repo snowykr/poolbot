@@ -696,6 +696,45 @@ class MigrateLegacyDBTests(unittest.TestCase):
         ), mock.patch.object(migrate_legacy_db, "psql_scalar", return_value="f"):
             migrate_legacy_db.assert_runtime_migration_compatibility("poolbot_postgresql", db)
 
+    def test_assert_runtime_migration_compatibility_rejects_incomplete_music_channels_schema(self) -> None:
+        db = migrate_legacy_db.DatabaseConfig("poolbot", "secret", "poolbot")
+
+        required_columns = (
+            "id",
+            "guild_id",
+            "channel_id",
+            "config_generation",
+            "enabled",
+            "created_at",
+            "updated_at",
+        )
+
+        for missing_column in required_columns:
+            with self.subTest(missing_column=missing_column):
+                def fake_schema_migration_version_exists(
+                    _container: str, _db: migrate_legacy_db.DatabaseConfig, version: int
+                ) -> bool:
+                    return version == 21
+
+                def fake_psql_bool(
+                    _container: str, _db: migrate_legacy_db.DatabaseConfig, sql: str
+                ) -> bool:
+                    if "information_schema.tables" in sql:
+                        return "music_channels" in sql
+                    if "information_schema.columns" in sql:
+                        return f"column_name = '{missing_column}'" not in sql
+                    return False
+
+                with mock.patch.object(
+                    migrate_legacy_db,
+                    "schema_migration_version_exists",
+                    side_effect=fake_schema_migration_version_exists,
+                ), mock.patch.object(migrate_legacy_db, "psql_bool", side_effect=fake_psql_bool):
+                    with self.assertRaisesRegex(ValueError, "current music_channels schema"):
+                        migrate_legacy_db.assert_runtime_migration_compatibility(
+                            "poolbot_postgresql", db
+                        )
+
     def test_capture_schema_migrations_skips_query_when_table_is_absent(self) -> None:
         db = migrate_legacy_db.DatabaseConfig("poolbot", "secret", "poolbot")
         calls: list[str] = []
