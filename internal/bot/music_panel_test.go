@@ -399,6 +399,104 @@ func TestHandleMusicPanelComponentRejectsUnauthorizedUser(t *testing.T) {
 	}
 }
 
+func TestHandleMusicPanelComponentNextStartsNextQueuedTrack(t *testing.T) {
+	b := newTestBot()
+	channelID := "channel-1"
+	panelID := "panel-1"
+	b.getMusicPanelConfigFn = func(string) (*models.MusicChannel, error) {
+		return &models.MusicChannel{GuildID: "guild-1", ChannelID: &channelID, PanelMessageID: &panelID, ConfigGeneration: 1, Enabled: true}, nil
+	}
+	b.currentMusicUserVoiceChannelIDFn = func(string, string) string { return "voice-1" }
+	started := make(chan music.Track, 2)
+	manager := music.NewSessionManager(func(ctx context.Context, track music.Track) error {
+		started <- track
+		<-ctx.Done()
+		return ctx.Err()
+	})
+	b.musicSessionManager = manager
+	if err := manager.Enqueue(b.musicCommandContext(), "guild-1", music.Track{URL: "https://example.com/current", Title: "current", VoiceChannelID: "voice-1"}); err != nil {
+		t.Fatalf("enqueue current returned error: %v", err)
+	}
+	if got := waitMusicPanelTrackTitle(t, started); got != "current" {
+		t.Fatalf("started track = %q, want current", got)
+	}
+	if err := manager.Enqueue(b.musicCommandContext(), "guild-1", music.Track{URL: "https://example.com/next", Title: "next", VoiceChannelID: "voice-1"}); err != nil {
+		t.Fatalf("enqueue next returned error: %v", err)
+	}
+	handle := commandInteractionHandle{
+		guildID:   "guild-1",
+		channelID: channelID,
+		inner:     &discordInteraction{Member: &discordMember{User: &discordUser{ID: "user-1"}}},
+	}
+	var responseType commandInteractionResponseType
+	handle.respondMessageSpecFn = func(spec discordMessageSpec, gotType commandInteractionResponseType) error {
+		responseType = gotType
+		if len(spec.Embeds) != 1 {
+			t.Fatalf("unexpected update spec: %+v", spec)
+		}
+		return nil
+	}
+
+	b.handleMusicPanelComponent(handle, musicPanelComponentData{CustomID: "music:ctrl:next", MessageID: panelID})
+	if got := waitMusicPanelTrackTitle(t, started); got != "next" {
+		t.Fatalf("next started track = %q, want next", got)
+	}
+	if responseType != commandInteractionResponseUpdateMessage {
+		t.Fatalf("response type = %q, want update", responseType)
+	}
+}
+
+func TestHandleMusicPanelComponentPreviousRestartsCurrentTrack(t *testing.T) {
+	b := newTestBot()
+	channelID := "channel-1"
+	panelID := "panel-1"
+	b.getMusicPanelConfigFn = func(string) (*models.MusicChannel, error) {
+		return &models.MusicChannel{GuildID: "guild-1", ChannelID: &channelID, PanelMessageID: &panelID, ConfigGeneration: 1, Enabled: true}, nil
+	}
+	b.currentMusicUserVoiceChannelIDFn = func(string, string) string { return "voice-1" }
+	started := make(chan music.Track, 2)
+	manager := music.NewSessionManager(func(ctx context.Context, track music.Track) error {
+		started <- track
+		<-ctx.Done()
+		return ctx.Err()
+	})
+	b.musicSessionManager = manager
+	if err := manager.Enqueue(b.musicCommandContext(), "guild-1", music.Track{URL: "https://example.com/current", Title: "current", VoiceChannelID: "voice-1"}); err != nil {
+		t.Fatalf("enqueue current returned error: %v", err)
+	}
+	if got := waitMusicPanelTrackTitle(t, started); got != "current" {
+		t.Fatalf("started track = %q, want current", got)
+	}
+	handle := commandInteractionHandle{
+		guildID:   "guild-1",
+		channelID: channelID,
+		inner:     &discordInteraction{Member: &discordMember{User: &discordUser{ID: "user-1"}}},
+	}
+	var responseType commandInteractionResponseType
+	handle.respondMessageSpecFn = func(_ discordMessageSpec, gotType commandInteractionResponseType) error {
+		responseType = gotType
+		return nil
+	}
+
+	b.handleMusicPanelComponent(handle, musicPanelComponentData{CustomID: "music:ctrl:prev", MessageID: panelID})
+	if got := waitMusicPanelTrackTitle(t, started); got != "current" {
+		t.Fatalf("restarted track = %q, want current", got)
+	}
+	if responseType != commandInteractionResponseUpdateMessage {
+		t.Fatalf("response type = %q, want update", responseType)
+	}
+}
+
+func waitMusicPanelTrackTitle(t *testing.T, tracks <-chan music.Track) string {
+	t.Helper()
+	select {
+	case track := <-tracks:
+		return track.Title
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for music panel track")
+		return ""
+	}
+}
 func TestHandleMusicPanelComponentRejectsStaleQueueGeneration(t *testing.T) {
 	b := newTestBot()
 	channelID := "channel-1"

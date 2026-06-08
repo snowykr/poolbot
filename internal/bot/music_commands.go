@@ -515,6 +515,10 @@ func (b *Bot) playMusicTrack(ctx context.Context, track music.Track) (err error)
 	if b != nil && b.playMusicTrackFn != nil {
 		return b.playMusicTrackFn(ctx, track)
 	}
+	return b.playMusicTrackWithConnection(ctx, nil, track)
+}
+
+func (b *Bot) playMusicTrackWithConnection(ctx context.Context, conn music.VoiceConnection, track music.Track) (err error) {
 	args, err := youtube.BuildStreamArgs(youtube.StreamRequest{URL: track.URL, Bitrate: 128})
 	if err != nil {
 		return err
@@ -539,9 +543,16 @@ func (b *Bot) playMusicTrack(ctx context.Context, track music.Track) (err error)
 		}
 	}()
 
-	return b.runMusicPlayback(ctx, musicPlaybackRequest{
-		GuildID:        track.GuildID,
-		VoiceChannelID: track.VoiceChannelID,
-		OggOpus:        opus,
-	})
+	if conn == nil {
+		return b.runMusicPlayback(ctx, musicPlaybackRequest{
+			GuildID:        track.GuildID,
+			VoiceChannelID: track.VoiceChannelID,
+			OggOpus:        opus,
+		})
+	}
+	botConn, ok := conn.(interface{ botVoiceConnection() voiceConnection })
+	if !ok {
+		return fmt.Errorf("music voice connection adapter is unavailable")
+	}
+	return sendMusicOggOpus(ctx, botConn.botVoiceConnection(), opus)
 }

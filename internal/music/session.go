@@ -78,6 +78,8 @@ type SessionManager struct {
 	mu              sync.Mutex
 	sessions        map[string]*guildSession
 	playback        PlaybackFunc
+	voiceLifecycle  VoiceLifecycle
+	trackPlayer     TrackPlayer
 	maxQueueSize    int
 	playbackTimeout time.Duration
 	eventCallback   SessionEventCallback
@@ -91,6 +93,8 @@ type guildSession struct {
 	loopCancel           context.CancelFunc
 	done                 chan struct{}
 	targetVoiceChannelID string
+	voiceConn            VoiceConnection
+	voiceConnGeneration  uint64
 	generation           uint64
 	skipRequested        bool
 	stopRequested        bool
@@ -219,40 +223,62 @@ func (m *SessionManager) playLoop(ctx context.Context, guildID string, session *
 			return
 		}
 		if ctx.Err() != nil {
-			session.playing = false
-			session.paused = false
-			session.restartArmed = false
-			session.history = nil
-			session.returnSlot = nil
-			session.previousSlot = nil
-			session.queue.Clear()
-			session.queueGeneration++
-			session.targetVoiceChannelID = ""
-			event := m.newSessionEventLocked(guildID, session)
+			conn := session.takeVoiceConnectionLocked()
+			session.prepareTerminalLocked(true)
 			m.mu.Unlock()
-			m.emitEvent(event)
+			event, _ := m.disconnectThenFinishTerminal(guildID, session, generation, conn, true, false)
+			if event != nil {
+				m.emitEvent(event)
+			}
 			return
 		}
 		track, ok := session.nextTrackLocked()
 		if !ok {
-			session.playing = false
-			session.paused = false
-			session.restartArmed = false
-			session.targetVoiceChannelID = ""
-			event := m.newSessionEventLocked(guildID, session)
+			conn := session.takeVoiceConnectionLocked()
+			session.prepareTerminalLocked(false)
 			m.mu.Unlock()
-			m.emitEvent(event)
+			event, shouldContinue := m.disconnectThenFinishTerminal(guildID, session, generation, conn, false, true)
+			if event != nil {
+				m.emitEvent(event)
+			}
+			if shouldContinue {
+				continue
+			}
 			return
 		}
+		m.mu.Unlock()
+
+		conn, joinErr := m.ensureVoiceConnection(ctx, guildID, session, generation, track)
+		if joinErr != nil {
+			m.mu.Lock()
+			if m.sessions[guildID] != session || session.generation != generation {
+				m.mu.Unlock()
+				return
+			}
+			session.prepareTerminalLocked(true)
+			m.mu.Unlock()
+			event, _ := m.disconnectThenFinishTerminal(guildID, session, generation, nil, true, false)
+			if event != nil {
+				m.emitEvent(event)
+			}
+			return
+		}
+
 		playCtx, cancel := m.playbackContext(ctx, guildID, session)
 		current := track
+		m.mu.Lock()
+		if m.sessions[guildID] != session || session.generation != generation {
+			m.mu.Unlock()
+			cancel()
+			return
+		}
 		session.current = &current
 		session.currentCancel = cancel
 		event := m.newSessionEventLocked(guildID, session)
 		m.mu.Unlock()
 		m.emitEvent(event)
 
-		err := m.playback(playCtx, track)
+		err := m.playTrack(playCtx, conn, track)
 		cancel()
 
 		m.mu.Lock()
@@ -270,32 +296,24 @@ func (m *SessionManager) playLoop(ctx context.Context, guildID string, session *
 		session.skipRequested = false
 		session.previousRequested = false
 		if stopped {
+			conn := session.takeVoiceConnectionLocked()
 			session.stopRequested = false
-			session.playing = false
-			session.paused = false
-			session.restartArmed = false
-			session.history = nil
-			session.returnSlot = nil
-			session.previousSlot = nil
-			session.targetVoiceChannelID = ""
-			event := m.newSessionEventLocked(guildID, session)
+			session.prepareTerminalLocked(true)
 			m.mu.Unlock()
-			m.emitEvent(event)
+			event, _ := m.disconnectThenFinishTerminal(guildID, session, generation, conn, true, false)
+			if event != nil {
+				m.emitEvent(event)
+			}
 			return
 		}
 		if ctx.Err() != nil {
-			session.playing = false
-			session.paused = false
-			session.restartArmed = false
-			session.history = nil
-			session.returnSlot = nil
-			session.previousSlot = nil
-			session.queue.Clear()
-			session.queueGeneration++
-			session.targetVoiceChannelID = ""
-			event := m.newSessionEventLocked(guildID, session)
+			conn := session.takeVoiceConnectionLocked()
+			session.prepareTerminalLocked(true)
 			m.mu.Unlock()
-			m.emitEvent(event)
+			event, _ := m.disconnectThenFinishTerminal(guildID, session, generation, conn, true, false)
+			if event != nil {
+				m.emitEvent(event)
+			}
 			return
 		}
 		if finishedTrack != nil && !previousRequested {
@@ -305,17 +323,23 @@ func (m *SessionManager) playLoop(ctx context.Context, guildID string, session *
 		if skipped && !previousRequested {
 			session.restartArmed = false
 		}
-		if err != nil && !skipped {
-			if session.queue.empty() && session.returnSlot == nil && session.previousSlot == nil {
-				session.playing = false
-				session.paused = false
-				session.restartArmed = false
-				session.targetVoiceChannelID = ""
-				event := m.newSessionEventLocked(guildID, session)
-				m.mu.Unlock()
+		controlTransition := skipped || previousRequested
+		terminalPlaybackError := err != nil && !controlTransition && m.voiceLifecycle != nil
+		if err != nil && !skipped && m.voiceLifecycle == nil {
+			terminalPlaybackError = session.queue.empty() && session.returnSlot == nil && session.previousSlot == nil
+		}
+		if terminalPlaybackError {
+			conn := session.takeVoiceConnectionLocked()
+			session.prepareTerminalLocked(true)
+			m.mu.Unlock()
+			event, shouldContinue := m.disconnectThenFinishTerminal(guildID, session, generation, conn, true, true)
+			if event != nil {
 				m.emitEvent(event)
-				return
 			}
+			if shouldContinue {
+				continue
+			}
+			return
 		}
 		event = m.newSessionEventLocked(guildID, session)
 		m.mu.Unlock()

@@ -32,3 +32,11 @@ func WithEventCallback(callback SessionEventCallback) SessionOption {
 		manager.eventCallback = callback
 	}
 }
+
+// WithVoiceLifecycle configures session-owned voice lifecycle and send-only track playback.
+func WithVoiceLifecycle(lifecycle VoiceLifecycle, player TrackPlayer) SessionOption {
+	return func(manager *SessionManager) {
+		manager.voiceLifecycle = lifecycle
+		manager.trackPlayer = player
+	}
+}

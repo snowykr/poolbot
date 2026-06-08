@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 	"strings"
-	"time"
 )
 
 // CanEnqueue reports whether a track could currently enter the guild queue.
@@ -175,17 +174,6 @@ func (m *SessionManager) Stop(guildID string) bool {
 
 	m.mu.Lock()
 	session := m.sessions[normalizedGuildID]
-	for session != nil && session.playing && session.currentCancel == nil && session.done != nil {
-		done := session.done
-		m.mu.Unlock()
-		select {
-		case <-done:
-			return true
-		case <-time.After(time.Millisecond):
-		}
-		m.mu.Lock()
-		session = m.sessions[normalizedGuildID]
-	}
 	if session == nil || (!session.playing && session.current == nil && len(session.queue.Snapshot()) == 0) {
 		m.mu.Unlock()
 		return false
@@ -231,6 +219,7 @@ func (m *SessionManager) Shutdown() {
 
 	m.mu.Lock()
 	cancels := make([]context.CancelFunc, 0, len(m.sessions)*2)
+	voiceConnections := make([]VoiceConnection, 0, len(m.sessions))
 	doneChannels := make([]chan struct{}, 0, len(m.sessions))
 	for _, session := range m.sessions {
 		if session == nil {
@@ -255,11 +244,17 @@ func (m *SessionManager) Shutdown() {
 		if session.done != nil {
 			doneChannels = append(doneChannels, session.done)
 		}
+		if session.voiceConn != nil {
+			voiceConnections = append(voiceConnections, session.takeVoiceConnectionLocked())
+		}
 	}
 	m.mu.Unlock()
 
 	for _, cancel := range cancels {
 		cancel()
+	}
+	for _, conn := range voiceConnections {
+		m.disconnectVoiceConnection(conn)
 	}
 	for _, done := range doneChannels {
 		waitSessionDone(done)
