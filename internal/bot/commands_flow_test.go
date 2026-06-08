@@ -111,11 +111,15 @@ func invokePoolBotCommand(b *Bot, session *discordSession, i *discordInteraction
 }
 
 func invokeDeleteCommand(b *Bot, i *discordInteractionCreate, options []*discordApplicationCommandDataOption) {
+	invokeDeleteLeafCommand(b, i, "설정", options)
+}
+
+func invokeDeleteLeafCommand(b *Bot, i *discordInteractionCreate, leafName string, options []*discordApplicationCommandDataOption) {
 	handle := newCommandInteractionHandleWithIdentity(i, "")
 	ctx := poolBotInteractionContext{MemberPermissions: discordPermissionAdministrator}
 	b.handlePoolBotCommandInvocationHandle(handle, ctx, poolBotCommandInvocation{
 		PrimaryName: "삭제",
-		LeafName:    "삭제",
+		LeafName:    leafName,
 		Options:     newCommandOptions(options),
 	})
 }
@@ -491,9 +495,11 @@ func TestOnInteractionCreateRoutesDeleteStatusFlow(t *testing.T) {
 	}
 
 	i := newInteraction("풀봇", []*discordApplicationCommandDataOption{
-		newSubcommandOption("삭제",
-			newChannelOption("채널", channel.ID),
-			newStringOption("옵션", "상태"),
+		newSubcommandGroupOption("삭제",
+			newSubcommandOption("설정",
+				newChannelOption("채널", channel.ID),
+				newStringOption("옵션", "상태"),
+			),
 		),
 	})
 	i.Member.Permissions = discordPermissionAdministrator
@@ -508,6 +514,39 @@ func TestOnInteractionCreateRoutesDeleteStatusFlow(t *testing.T) {
 	}
 	if followupDescription != "**• 메시지 보관 시간**: 10분\n\n각 메시지는 저장된 만료 시각에 맞춰 가능한 한 가깝게 삭제됩니다." {
 		t.Fatalf("unexpected status description: %q", followupDescription)
+	}
+}
+func TestDeleteDisableRejectsLegacyDirectShapeWithoutStoppingCleanup(t *testing.T) {
+	b := newTestBot()
+	i := newInteraction("풀봇", []*discordApplicationCommandDataOption{
+		newSubcommandOption("삭제",
+			newChannelOption("채널", "channel-1"),
+			newStringOption("옵션", "타이머 삭제"),
+			newStringOption("시간", "끄기"),
+		),
+	})
+	i.Member.Permissions = discordPermissionAdministrator
+
+	var removed bool
+	var gotTitle, gotDescription string
+	b.removeChannelConfigFn = func(string, string) error {
+		removed = true
+		return nil
+	}
+	b.interactionRespondHandleFn = func(_ commandInteractionHandle, spec commandMessageSpec, responseType commandInteractionResponseType) error {
+		response := spec.discordInteractionResponse(responseType)
+		gotTitle = response.Data.Embeds[0].Title
+		gotDescription = response.Data.Embeds[0].Description
+		return nil
+	}
+
+	invokePoolBotCommand(b, nil, i)
+
+	if removed {
+		t.Fatal("expected stale direct delete shape not to remove cleanup config")
+	}
+	if gotTitle != "❌ 오류" || gotDescription != deleteCommandShapeChangedMessage {
+		t.Fatalf("unexpected stale-shape response: %q / %q", gotTitle, gotDescription)
 	}
 }
 
@@ -531,7 +570,9 @@ func TestOnInteractionCreateUnknownCommandDoesNothing(t *testing.T) {
 func TestHandlePoolBotCommandRejectsDeleteWithoutPermission(t *testing.T) {
 	b := newTestBot()
 	i := newInteraction("풀봇", []*discordApplicationCommandDataOption{
-		newSubcommandOption("삭제"),
+		newSubcommandGroupOption("삭제",
+			newSubcommandOption("설정"),
+		),
 	})
 
 	var gotTitle, gotDescription string
@@ -3527,12 +3568,19 @@ func TestHandleInactiveCleanupRequiresTime(t *testing.T) {
 	}
 }
 
-func TestHandleInactiveCleanupDisableSuccess(t *testing.T) {
+func TestHandlePoolBotCommandRoutesDeleteDisable(t *testing.T) {
 	b := newTestBot()
 	channel := &discordChannel{ID: "channel-1", GuildID: "guild-1", Name: "general"}
+	i := newInteraction("풀봇", nil)
 
 	removed := 0
 	var title, description string
+	b.getChannelFn = func(channelID string) (*discordChannel, error) {
+		if channelID != channel.ID {
+			t.Fatalf("unexpected channel lookup: %s", channelID)
+		}
+		return channel, nil
+	}
 	b.removeChannelConfigFn = func(guildID, channelID string) error {
 		removed++
 		if guildID != channel.GuildID || channelID != channel.ID {
@@ -3544,17 +3592,22 @@ func TestHandleInactiveCleanupDisableSuccess(t *testing.T) {
 		title = gotTitle
 		description = gotDescription
 	}
+	b.interactionRespondHandleFn = func(_ commandInteractionHandle, _ commandMessageSpec, _ commandInteractionResponseType) error {
+		return nil
+	}
 
-	b.handleInactiveCleanupTargetHandle(commandInteractionHandle{}, newCleanupChannelTarget(channel), "끄기")
+	invokeDeleteLeafCommand(b, i, "끄기", []*discordApplicationCommandDataOption{
+		newChannelOption("채널", channel.ID),
+	})
 
 	if removed != 1 {
 		t.Fatalf("expected 1 cleanup removal, got %d", removed)
 	}
 	if title != "general 채널 설정" {
-		t.Fatalf("unexpected inactive disable title: %q", title)
+		t.Fatalf("unexpected delete disable title: %q", title)
 	}
 	if description != autoCleanupDisabledMessage {
-		t.Fatalf("unexpected inactive disable description: %q", description)
+		t.Fatalf("unexpected delete disable description: %q", description)
 	}
 }
 
@@ -3608,34 +3661,29 @@ func TestHandleTimerCleanupRequiresTime(t *testing.T) {
 	}
 }
 
-func TestHandleTimerCleanupDisableSuccess(t *testing.T) {
+func TestHandleDisableCleanupTargetReportsFailure(t *testing.T) {
 	b := newTestBot()
 	channel := &discordChannel{ID: "channel-1", GuildID: "guild-1", Name: "general"}
 
-	removed := 0
 	var title, description string
 	b.removeChannelConfigFn = func(guildID, channelID string) error {
-		removed++
 		if guildID != channel.GuildID || channelID != channel.ID {
 			t.Fatalf("unexpected remove args: %s/%s", guildID, channelID)
 		}
-		return nil
+		return fmt.Errorf("db unavailable")
 	}
 	b.followUpWithEmbedHandleFn = func(_ commandInteractionHandle, gotTitle, gotDescription string, _ int) {
 		title = gotTitle
 		description = gotDescription
 	}
 
-	b.handleTimerCleanupTargetHandle(commandInteractionHandle{}, newCleanupChannelTarget(channel), "끄기")
+	b.handleDisableCleanupTargetHandle(commandInteractionHandle{}, newCleanupChannelTarget(channel))
 
-	if removed != 1 {
-		t.Fatalf("expected 1 cleanup removal, got %d", removed)
+	if title != "❌ 오류" {
+		t.Fatalf("expected error title, got %q", title)
 	}
-	if title != "general 채널 설정" {
-		t.Fatalf("unexpected timer disable title: %q", title)
-	}
-	if description != autoCleanupDisabledMessage {
-		t.Fatalf("unexpected timer disable description: %q", description)
+	if description != "자동 삭제 비활성화에 실패했습니다." {
+		t.Fatalf("expected disable failure message, got %q", description)
 	}
 }
 

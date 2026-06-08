@@ -71,7 +71,6 @@ func TestTimerCleanupValidation(t *testing.T) {
 	}{
 		{name: "accepts one minute", input: "60s", wantInterval: 60},
 		{name: "accepts unitless minutes", input: "10", wantInterval: 600},
-		{name: "accepts disable token", input: "끄기", wantDisable: true},
 		{name: "rejects off alias", input: "off", wantMessage: autoCleanupTimeRequiredMessage},
 	}
 
@@ -86,6 +85,22 @@ func TestTimerCleanupValidation(t *testing.T) {
 			}
 			if message != test.wantMessage {
 				t.Fatalf("expected message %q, got %q", test.wantMessage, message)
+			}
+		})
+	}
+}
+func TestParseAutoCleanupTimeRejectsDisableToken(t *testing.T) {
+	for _, mode := range []string{CleanupModeInactive, CleanupModeTimer} {
+		t.Run(mode, func(t *testing.T) {
+			interval, disable, message := parseAutoCleanupTime(mode, "끄기")
+			if interval != 0 {
+				t.Fatalf("expected no interval for disable token, got %d", interval)
+			}
+			if disable {
+				t.Fatal("expected disable token not to disable cleanup")
+			}
+			if message != autoCleanupInvalidTimeMessage {
+				t.Fatalf("expected message %q, got %q", autoCleanupInvalidTimeMessage, message)
 			}
 		})
 	}
@@ -148,13 +163,15 @@ func TestInactiveCleanupValidationRejectsOffAlias(t *testing.T) {
 	}
 }
 
-func TestHandleInactiveCleanupDisableReportsFailure(t *testing.T) {
+func TestHandleInactiveCleanupRejectsDisableTokenWithoutStoppingCleanup(t *testing.T) {
 	b := newTestBot()
 	channel := &discordChannel{ID: "channel-1", GuildID: "guild-1", Name: "general"}
 
+	var removed bool
 	var title, description string
 	b.removeChannelConfigFn = func(string, string) error {
-		return fmt.Errorf("db unavailable")
+		removed = true
+		return nil
 	}
 	b.followUpWithEmbedHandleFn = func(_ commandInteractionHandle, gotTitle, gotDescription string, _ int) {
 		title = gotTitle
@@ -163,21 +180,23 @@ func TestHandleInactiveCleanupDisableReportsFailure(t *testing.T) {
 
 	b.handleInactiveCleanupTargetHandle(commandInteractionHandle{}, newCleanupChannelTarget(channel), "끄기")
 
-	if title != "❌ 오류" {
-		t.Fatalf("expected error title, got %q", title)
+	if removed {
+		t.Fatal("expected inactive cleanup setup not to remove config for disable token")
 	}
-	if description != "비활성시 삭제 비활성화에 실패했습니다." {
-		t.Fatalf("expected inactive disable failure message, got %q", description)
+	if title != "❌ 오류" || description != autoCleanupInvalidTimeMessage {
+		t.Fatalf("unexpected inactive disable-token response: %q / %q", title, description)
 	}
 }
 
-func TestHandleTimerCleanupDisableReportsFailure(t *testing.T) {
+func TestHandleTimerCleanupRejectsDisableTokenWithoutStoppingCleanup(t *testing.T) {
 	b := newTestBot()
 	channel := &discordChannel{ID: "channel-1", GuildID: "guild-1", Name: "general"}
 
+	var removed bool
 	var title, description string
 	b.removeChannelConfigFn = func(string, string) error {
-		return fmt.Errorf("db unavailable")
+		removed = true
+		return nil
 	}
 	b.followUpWithEmbedHandleFn = func(_ commandInteractionHandle, gotTitle, gotDescription string, _ int) {
 		title = gotTitle
@@ -186,11 +205,11 @@ func TestHandleTimerCleanupDisableReportsFailure(t *testing.T) {
 
 	b.handleTimerCleanupTargetHandle(commandInteractionHandle{}, newCleanupChannelTarget(channel), "끄기")
 
-	if title != "❌ 오류" {
-		t.Fatalf("expected error title, got %q", title)
+	if removed {
+		t.Fatal("expected timer cleanup setup not to remove config for disable token")
 	}
-	if description != "타이머 삭제 비활성화에 실패했습니다." {
-		t.Fatalf("expected timer disable failure message, got %q", description)
+	if title != "❌ 오류" || description != autoCleanupInvalidTimeMessage {
+		t.Fatalf("unexpected timer disable-token response: %q / %q", title, description)
 	}
 }
 
@@ -241,6 +260,56 @@ func TestRegisterCommandsUsesCanonicalTTSVoiceChoices(t *testing.T) {
 			}
 		}
 	}
+}
+func TestRegisterCommandsDefinesDeleteGroup(t *testing.T) {
+	if len(commands) == 0 {
+		t.Fatal("expected at least one registered command")
+	}
+
+	deleteGroup := findDiscordCommandOption(commands[0].Options, "삭제")
+	if deleteGroup == nil {
+		t.Fatal("expected 삭제 command group to exist")
+	}
+	if deleteGroup.Type != discordApplicationCommandOptionSubCommandGroup {
+		t.Fatalf("expected 삭제 to be a subcommand group, got %v", deleteGroup.Type)
+	}
+
+	setupCommand := findDiscordCommandOption(deleteGroup.Options, "설정")
+	disableCommand := findDiscordCommandOption(deleteGroup.Options, "끄기")
+	if setupCommand == nil || disableCommand == nil {
+		t.Fatalf("expected 설정 and 끄기 leaves, got %+v", deleteGroup.Options)
+	}
+	if setupCommand.Type != discordApplicationCommandOptionSubCommand {
+		t.Fatalf("expected 설정 to be a subcommand, got %v", setupCommand.Type)
+	}
+	if disableCommand.Type != discordApplicationCommandOptionSubCommand {
+		t.Fatalf("expected 끄기 to be a subcommand, got %v", disableCommand.Type)
+	}
+
+	timeOption := findDiscordCommandOption(setupCommand.Options, "시간")
+	if timeOption == nil {
+		t.Fatal("expected 설정 시간 option to exist")
+	}
+	if strings.Contains(timeOption.Description, "끄기") {
+		t.Fatalf("expected 시간 description to omit 끄기, got %q", timeOption.Description)
+	}
+
+	channelOption := findDiscordCommandOption(disableCommand.Options, "채널")
+	if channelOption == nil || !channelOption.Required {
+		t.Fatalf("expected 끄기 channel option to be required, got %+v", channelOption)
+	}
+	if findDiscordCommandOption(disableCommand.Options, "시간") != nil {
+		t.Fatal("did not expect 끄기 to accept a 시간 option")
+	}
+}
+
+func findDiscordCommandOption(options []*discordApplicationCommandOption, name string) *discordApplicationCommandOption {
+	for _, option := range options {
+		if option.Name == name {
+			return option
+		}
+	}
+	return nil
 }
 
 func TestTTSVoiceChoicesAreCanonicalAndOrdered(t *testing.T) {
@@ -332,8 +401,61 @@ func TestDisgoApplicationCommandsUseCanonicalTTSVoiceChoices(t *testing.T) {
 		}
 	}
 }
+func TestDisgoApplicationCommandsDefineDeleteGroup(t *testing.T) {
+	disgoCommands := buildDisgoApplicationCommands(commandDefinitions)
+	if len(disgoCommands) == 0 {
+		t.Fatal("expected at least one disgo command")
+	}
 
-func TestParsePoolBotCommandInvocationHandleParsesDeleteSubcommand(t *testing.T) {
+	root, ok := disgoCommands[0].(disgodiscord.SlashCommandCreate)
+	if !ok {
+		t.Fatalf("expected slash command create, got %T", disgoCommands[0])
+	}
+
+	var deleteGroup disgodiscord.ApplicationCommandOptionSubCommandGroup
+	foundDelete := false
+	for _, option := range root.Options {
+		group, ok := option.(disgodiscord.ApplicationCommandOptionSubCommandGroup)
+		if !ok || group.Name != "삭제" {
+			continue
+		}
+		deleteGroup = group
+		foundDelete = true
+		break
+	}
+	if !foundDelete {
+		t.Fatal("expected 삭제 disgo command group to exist")
+	}
+
+	var setupCommand, disableCommand disgodiscord.ApplicationCommandOptionSubCommand
+	for _, option := range deleteGroup.Options {
+		switch option.Name {
+		case "설정":
+			setupCommand = option
+		case "끄기":
+			disableCommand = option
+		}
+	}
+	if setupCommand.Name == "" || disableCommand.Name == "" {
+		t.Fatalf("expected 설정 and 끄기 disgo leaves, got %+v", deleteGroup.Options)
+	}
+	if len(setupCommand.Options) != 3 {
+		t.Fatalf("expected 설정 to keep 3 options, got %+v", setupCommand.Options)
+	}
+	if len(disableCommand.Options) != 1 {
+		t.Fatalf("expected 끄기 to have channel option only, got %+v", disableCommand.Options)
+	}
+
+	timeOption, ok := setupCommand.Options[2].(disgodiscord.ApplicationCommandOptionString)
+	if !ok {
+		t.Fatalf("expected 설정 시간 option to be string, got %T", setupCommand.Options[2])
+	}
+	if strings.Contains(timeOption.Description, "끄기") {
+		t.Fatalf("expected disgo 시간 description to omit 끄기, got %q", timeOption.Description)
+	}
+}
+
+func TestParsePoolBotCommandInvocationParsesDeleteSetupLeaf(t *testing.T) {
 	i := &discordInteractionCreate{Interaction: &discordInteraction{
 		Type: discordInteractionApplicationCommand,
 		Data: discordApplicationCommandData{
@@ -341,9 +463,16 @@ func TestParsePoolBotCommandInvocationHandleParsesDeleteSubcommand(t *testing.T)
 			Options: []*discordApplicationCommandDataOption{
 				{
 					Name: "삭제",
-					Type: discordApplicationCommandOptionSubCommand,
+					Type: discordApplicationCommandOptionSubCommandGroup,
 					Options: []*discordApplicationCommandDataOption{
-						{Name: "채널", Type: discordApplicationCommandOptionChannel, Value: "channel-1"},
+						{
+							Name: "설정",
+							Type: discordApplicationCommandOptionSubCommand,
+							Options: []*discordApplicationCommandDataOption{
+								{Name: "채널", Type: discordApplicationCommandOptionChannel, Value: "channel-1"},
+								{Name: "옵션", Type: discordApplicationCommandOptionString, Value: "타이머 삭제"},
+							},
+						},
 					},
 				},
 			},
@@ -354,8 +483,11 @@ func TestParsePoolBotCommandInvocationHandleParsesDeleteSubcommand(t *testing.T)
 	if err != nil {
 		t.Fatalf("parsePoolBotCommandInvocationHandle returned error: %v", err)
 	}
-	if invocation.PrimaryName != "삭제" || invocation.LeafName != "삭제" {
-		t.Fatalf("unexpected handle invocation routing: %+v", invocation)
+	if invocation.CommandName != "풀봇" || invocation.PrimaryName != "삭제" || invocation.LeafName != "설정" {
+		t.Fatalf("unexpected invocation routing: %+v", invocation)
+	}
+	if len(invocation.Options) != 2 {
+		t.Fatalf("expected 2 leaf options, got %+v", invocation.Options)
 	}
 }
 
@@ -390,7 +522,7 @@ func TestParsePoolBotCommandInvocationHandleParsesDisgoTTSLeafSubcommand(t *test
 	}
 }
 
-func TestParsePoolBotCommandInvocationParsesDeleteSubcommand(t *testing.T) {
+func TestParsePoolBotCommandInvocationParsesDeleteDisableLeaf(t *testing.T) {
 	i := &discordInteractionCreate{Interaction: &discordInteraction{
 		Type: discordInteractionApplicationCommand,
 		Data: discordApplicationCommandData{
@@ -398,10 +530,15 @@ func TestParsePoolBotCommandInvocationParsesDeleteSubcommand(t *testing.T) {
 			Options: []*discordApplicationCommandDataOption{
 				{
 					Name: "삭제",
-					Type: discordApplicationCommandOptionSubCommand,
+					Type: discordApplicationCommandOptionSubCommandGroup,
 					Options: []*discordApplicationCommandDataOption{
-						{Name: "채널", Type: discordApplicationCommandOptionChannel, Value: "channel-1"},
-						{Name: "옵션", Type: discordApplicationCommandOptionString, Value: "타이머 삭제"},
+						{
+							Name: "끄기",
+							Type: discordApplicationCommandOptionSubCommand,
+							Options: []*discordApplicationCommandDataOption{
+								{Name: "채널", Type: discordApplicationCommandOptionChannel, Value: "channel-1"},
+							},
+						},
 					},
 				},
 			},
@@ -410,16 +547,44 @@ func TestParsePoolBotCommandInvocationParsesDeleteSubcommand(t *testing.T) {
 
 	invocation, err := parsePoolBotCommandInvocationHandle(newCommandInteractionHandleWithIdentity(i, ""))
 	if err != nil {
-		t.Fatalf("parsePoolBotCommandInvocation returned error: %v", err)
+		t.Fatalf("parsePoolBotCommandInvocationHandle returned error: %v", err)
 	}
-	if invocation.CommandName != "풀봇" {
-		t.Fatalf("expected command name 풀봇, got %q", invocation.CommandName)
-	}
-	if invocation.PrimaryName != "삭제" || invocation.LeafName != "삭제" {
+	if invocation.CommandName != "풀봇" || invocation.PrimaryName != "삭제" || invocation.LeafName != "끄기" {
 		t.Fatalf("unexpected invocation routing: %+v", invocation)
 	}
-	if len(invocation.Options) != 2 {
-		t.Fatalf("expected 2 leaf options, got %+v", invocation.Options)
+	if len(invocation.Options) != 1 || invocation.Options[0].Name != "채널" {
+		t.Fatalf("expected channel leaf option, got %+v", invocation.Options)
+	}
+}
+
+func TestParsePoolBotCommandInvocationHandleParsesDisgoDeleteDisableLeaf(t *testing.T) {
+	subCommandGroup := "삭제"
+	subCommand := "끄기"
+	handle := newDisgoCommandInteractionHandle(&disgoevents.ApplicationCommandInteractionCreate{
+		ApplicationCommandInteraction: disgodiscord.ApplicationCommandInteraction{
+			Data: disgodiscord.SlashCommandInteractionData{
+				SubCommandGroupName: &subCommandGroup,
+				SubCommandName:      &subCommand,
+				Options: map[string]disgodiscord.SlashCommandOption{
+					"채널": {
+						Name:  "채널",
+						Type:  disgodiscord.ApplicationCommandOptionTypeChannel,
+						Value: []byte(`"123456789012345678"`),
+					},
+				},
+			},
+		},
+	})
+
+	invocation, err := parsePoolBotCommandInvocationHandle(handle)
+	if err != nil {
+		t.Fatalf("parsePoolBotCommandInvocationHandle returned error: %v", err)
+	}
+	if invocation.PrimaryName != "삭제" || invocation.LeafName != "끄기" {
+		t.Fatalf("unexpected disgo handle invocation routing: %+v", invocation)
+	}
+	if len(invocation.Options) != 1 || invocation.Options[0].Name != "채널" {
+		t.Fatalf("unexpected disgo handle options: %+v", invocation.Options)
 	}
 }
 

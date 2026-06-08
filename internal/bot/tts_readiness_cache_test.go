@@ -93,19 +93,20 @@ func TestSynthClientReadyCacheProbeIgnoresInitiatorCancellationForOtherWaiters(t
 	case <-time.After(time.Second):
 		t.Fatal("timed out waiting for coalesced readiness probe to start")
 	}
+	cancel()
+	firstErr := <-errCh
+	if !errors.Is(firstErr, context.Canceled) {
+		t.Fatalf("expected canceled waiter to observe its own cancellation, got %v", firstErr)
+	}
+
 	go func() {
 		errCh <- wrapped.WaitReady(context.Background(), tts.VoiceKeyGTTSKo)
 	}()
-	cancel()
 	close(release)
 
-	firstErr := <-errCh
 	secondErr := <-errCh
-	if !errors.Is(firstErr, context.Canceled) && !errors.Is(secondErr, context.Canceled) {
-		t.Fatalf("expected one waiter to observe its own cancellation, got %v and %v", firstErr, secondErr)
-	}
-	if firstErr != nil && secondErr != nil {
-		t.Fatalf("expected non-canceled waiter to succeed, got %v and %v", firstErr, secondErr)
+	if secondErr != nil {
+		t.Fatalf("expected non-canceled waiter to succeed, got %v", secondErr)
 	}
 	waitReadyCalls, _, _, _ := client.snapshot()
 	if waitReadyCalls != 1 {

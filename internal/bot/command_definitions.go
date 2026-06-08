@@ -14,33 +14,54 @@ var commandDefinitions = []commandSpec{
 		Description: "채널의 메시지를 관리하고 TTS 기능을 설정합니다.",
 		Options: []commandOptionSpec{
 			{
-				Type:        commandOptionTypeSubCommand,
+				Type:        commandOptionTypeSubCommandGroup,
 				Name:        "삭제",
 				Description: "채널의 메시지를 삭제합니다.",
 				Options: []commandOptionSpec{
 					{
-						Type:         commandOptionTypeChannel,
-						Name:         "채널",
-						Description:  "대상 채널을 지정하세요.",
-						Required:     true,
-						ChannelTypes: []commandChannelType{commandChannelTypeGuildText},
-					},
-					{
-						Type:        commandOptionTypeString,
-						Name:        "옵션",
-						Description: "삭제 옵션을 선택하세요",
-						Required:    true,
-						Choices: []commandOptionChoiceSpec{
-							{Name: "비활성시 삭제", Value: "비활성시 삭제"},
-							{Name: "타이머 삭제", Value: "타이머 삭제"},
-							{Name: "즉시 삭제", Value: "즉시 삭제"},
-							{Name: "상태", Value: "상태"},
+						Type:        commandOptionTypeSubCommand,
+						Name:        "설정",
+						Description: "채널의 메시지 삭제 방식을 설정합니다.",
+						Options: []commandOptionSpec{
+							{
+								Type:         commandOptionTypeChannel,
+								Name:         "채널",
+								Description:  "대상 채널을 지정하세요.",
+								Required:     true,
+								ChannelTypes: []commandChannelType{commandChannelTypeGuildText},
+							},
+							{
+								Type:        commandOptionTypeString,
+								Name:        "옵션",
+								Description: "삭제 옵션을 선택하세요",
+								Required:    true,
+								Choices: []commandOptionChoiceSpec{
+									{Name: "비활성시 삭제", Value: "비활성시 삭제"},
+									{Name: "타이머 삭제", Value: "타이머 삭제"},
+									{Name: "즉시 삭제", Value: "즉시 삭제"},
+									{Name: "상태", Value: "상태"},
+								},
+							},
+							{
+								Type:        commandOptionTypeString,
+								Name:        "시간",
+								Description: "시간을 지정하세요. 예: 30초, 10분, 1시간, 1일",
+							},
 						},
 					},
 					{
-						Type:        commandOptionTypeString,
-						Name:        "시간",
-						Description: "시간을 지정하세요. 예: 30초, 10분, 1시간, 1일, 끄기",
+						Type:        commandOptionTypeSubCommand,
+						Name:        "끄기",
+						Description: "채널의 자동 삭제를 비활성화합니다.",
+						Options: []commandOptionSpec{
+							{
+								Type:         commandOptionTypeChannel,
+								Name:         "채널",
+								Description:  "대상 채널을 지정하세요.",
+								Required:     true,
+								ChannelTypes: []commandChannelType{commandChannelTypeGuildText},
+							},
+						},
 					},
 				},
 			},
