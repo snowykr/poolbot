@@ -29,31 +29,32 @@ func renderMusicPanelMessageWithConfig(snapshot music.SessionSnapshot) discordMe
 	playDisabled := snapshot.Current == nil
 	stopDisabled := snapshot.Current == nil
 	nextDisabled := snapshot.Current == nil && len(snapshot.Queue) == 0
-	playEmoji := "⏸️"
+	playLabel := "일시정지"
 	if snapshot.Paused {
-		playEmoji = "▶️"
+		playLabel = "재생"
 	}
 	components := []discordActionRowSpec{
 		{Buttons: []discordButtonSpec{
-			{CustomID: "music:ctrl:prev", Emoji: "⏮️", Style: discordButtonStyleSecondary, Disabled: previousDisabled},
-			{CustomID: "music:ctrl:toggle", Emoji: playEmoji, Style: discordButtonStylePrimary, Disabled: playDisabled},
-			{CustomID: "music:ctrl:stop", Emoji: "⏹️", Style: discordButtonStyleDanger, Disabled: stopDisabled},
-			{CustomID: "music:ctrl:next", Emoji: "⏭️", Style: discordButtonStyleSecondary, Disabled: nextDisabled},
+			{CustomID: "music:ctrl:prev", Label: "이전 곡", Style: discordButtonStyleSecondary, Disabled: previousDisabled},
+			{CustomID: "music:ctrl:toggle", Label: playLabel, Style: discordButtonStylePrimary, Disabled: playDisabled},
+			{CustomID: "music:ctrl:stop", Label: "정지", Style: discordButtonStyleDanger, Disabled: stopDisabled},
+			{CustomID: "music:ctrl:next", Label: "다음 곡", Style: discordButtonStyleSecondary, Disabled: nextDisabled},
 		}},
-		{Buttons: []discordButtonSpec{{CustomID: musicPanelAddCustomID, Label: "음악 추가", Style: discordButtonStyleSuccess}}},
 	}
 	selectSpec := discordStringSelectSpec{CustomID: fmt.Sprintf("music:queue:%d", snapshot.QueueGeneration), Placeholder: "대기열", MinValues: 1, MaxValues: 1, Disabled: len(snapshot.Queue) == 0}
-	for _, track := range snapshot.Queue {
+	for i, track := range snapshot.Queue {
 		if len(selectSpec.Options) >= 25 {
 			break
 		}
 		value := fmt.Sprintf("%d:%s", snapshot.QueueGeneration, nonEmpty(track.QueueItemID, track.URL))
-		selectSpec.Options = append(selectSpec.Options, discordStringSelectOptionSpec{Label: truncateDiscordText(nonEmpty(track.Title, track.URL), 100), Value: truncateDiscordText(value, 100), Description: truncateDiscordText(queueOptionDescription(track), 100)})
+		label := fmt.Sprintf("%d. %s", i+1, nonEmpty(track.Title, track.URL))
+		selectSpec.Options = append(selectSpec.Options, discordStringSelectOptionSpec{Label: truncateDiscordText(label, 100), Value: truncateDiscordText(value, 100), Description: truncateDiscordText(queueOptionDescription(track), 100)})
 	}
 	if len(selectSpec.Options) == 0 {
 		selectSpec.Options = append(selectSpec.Options, discordStringSelectOptionSpec{Label: "대기열 없음", Value: "empty"})
 	}
 	components = append(components, discordActionRowSpec{StringSelect: &selectSpec})
+	components = append(components, discordActionRowSpec{Buttons: []discordButtonSpec{{CustomID: musicPanelAddCustomID, Label: "음악 추가", Style: discordButtonStyleSuccess}}})
 	return discordMessageSpec{Embeds: []discordEmbedSpec{embed}, Components: components}
 }
 

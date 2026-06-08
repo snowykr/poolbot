@@ -162,6 +162,56 @@ func (m *SessionManager) setPaused(guildID string, paused bool) (bool, bool) {
 	return paused, true
 }
 
+// MoveQueuedTrack moves a pending queue item by delta positions within the guild queue.
+func (m *SessionManager) MoveQueuedTrack(guildID, queueItemID string, delta int) bool {
+	if m == nil || delta == 0 {
+		return false
+	}
+	normalizedGuildID := strings.TrimSpace(guildID)
+	normalizedQueueItemID := strings.TrimSpace(queueItemID)
+	if normalizedGuildID == "" || normalizedQueueItemID == "" {
+		return false
+	}
+	m.mu.Lock()
+	session := m.sessions[normalizedGuildID]
+	if session == nil || !session.queue.moveByID(normalizedQueueItemID, delta) {
+		m.mu.Unlock()
+		return false
+	}
+	session.queueGeneration++
+	event := m.newSessionEventLocked(normalizedGuildID, session)
+	m.mu.Unlock()
+	m.emitEvent(event)
+	return true
+}
+
+// RemoveQueuedTrack removes a pending queue item from the guild queue.
+func (m *SessionManager) RemoveQueuedTrack(guildID, queueItemID string) bool {
+	if m == nil {
+		return false
+	}
+	normalizedGuildID := strings.TrimSpace(guildID)
+	normalizedQueueItemID := strings.TrimSpace(queueItemID)
+	if normalizedGuildID == "" || normalizedQueueItemID == "" {
+		return false
+	}
+	m.mu.Lock()
+	session := m.sessions[normalizedGuildID]
+	if session == nil {
+		m.mu.Unlock()
+		return false
+	}
+	if _, ok := session.queue.removeByID(normalizedQueueItemID); !ok {
+		m.mu.Unlock()
+		return false
+	}
+	session.queueGeneration++
+	event := m.newSessionEventLocked(normalizedGuildID, session)
+	m.mu.Unlock()
+	m.emitEvent(event)
+	return true
+}
+
 // Stop cancels guild playback and clears the pending queue.
 func (m *SessionManager) Stop(guildID string) bool {
 	if m == nil {

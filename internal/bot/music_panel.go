@@ -12,10 +12,11 @@ import (
 )
 
 const (
-	musicPanelControlPrefix = "music:ctrl:"
-	musicPanelAddCustomID   = "music:add"
-	musicPanelModalCustomID = "music:add_modal"
-	musicPanelQueuePrefix   = "music:queue:"
+	musicPanelControlPrefix     = "music:ctrl:"
+	musicPanelAddCustomID       = "music:add"
+	musicPanelModalCustomID     = "music:add_modal"
+	musicPanelQueuePrefix       = "music:queue:"
+	musicPanelQueueActionPrefix = "music:qact:"
 )
 
 type musicPanelComponentData struct {
@@ -46,6 +47,10 @@ func (b *Bot) ensureMusicPanel(guildID string) (*discordMessage, error) {
 	}
 	b.musicPanelEnsureMux.Lock()
 	defer b.musicPanelEnsureMux.Unlock()
+	return b.ensureMusicPanelLocked(guildID)
+}
+
+func (b *Bot) ensureMusicPanelLocked(guildID string) (*discordMessage, error) {
 	if b.isVoiceFeatureShutdownStarted() || b.backgroundContext().Err() != nil {
 		return nil, fmt.Errorf("music panel refresh is unavailable during shutdown")
 	}
@@ -136,6 +141,34 @@ func (b *Bot) refreshMusicPanel(guildID string) {
 	b.scheduleMusicPanelRefresh(musicPanelRefreshRequest{guildID: guildID})
 }
 
+func (b *Bot) isCurrentMusicPanelRefresh(guildID string, recreate bool, token uint64) bool {
+	b.musicPanelRefreshesMux.Lock()
+	defer b.musicPanelRefreshesMux.Unlock()
+	current := b.musicPanelRefreshes[guildID]
+	if current == nil {
+		return false
+	}
+	if recreate {
+		return current.recreateToken == token
+	}
+	return current.ordinaryToken == token
+}
+
+func (b *Bot) ensureCurrentMusicPanel(guildID string, recreate bool, token uint64) (*discordMessage, error) {
+	if b == nil {
+		return nil, fmt.Errorf("discord runtime is unavailable")
+	}
+	if b.isVoiceFeatureShutdownStarted() || b.backgroundContext().Err() != nil {
+		return nil, fmt.Errorf("music panel refresh is unavailable during shutdown")
+	}
+	b.musicPanelEnsureMux.Lock()
+	defer b.musicPanelEnsureMux.Unlock()
+	if !b.isCurrentMusicPanelRefresh(guildID, recreate, token) {
+		return nil, nil
+	}
+	return b.ensureMusicPanelLocked(guildID)
+}
+
 func (b *Bot) scheduleMusicPanelRefresh(req musicPanelRefreshRequest) {
 	if b == nil || strings.TrimSpace(req.guildID) == "" || b.isVoiceFeatureShutdownStarted() || b.backgroundContext().Err() != nil {
 		return
@@ -171,13 +204,9 @@ func (b *Bot) scheduleMusicPanelRefresh(req musicPanelRefreshRequest) {
 		if b.isVoiceFeatureShutdownStarted() || b.backgroundContext().Err() != nil {
 			return
 		}
-		b.musicPanelRefreshesMux.Lock()
-		current := b.musicPanelRefreshes[guildID]
-		if current == nil || (req.recreate && current.recreateToken != token) || (!req.recreate && current.ordinaryToken != token) {
-			b.musicPanelRefreshesMux.Unlock()
+		if !b.isCurrentMusicPanelRefresh(guildID, req.recreate, token) {
 			return
 		}
-		b.musicPanelRefreshesMux.Unlock()
 
 		if req.recreate {
 			if err := b.recreateMusicPanel(guildID); err != nil {
@@ -197,7 +226,7 @@ func (b *Bot) scheduleMusicPanelRefresh(req musicPanelRefreshRequest) {
 				return
 			}
 		}
-		_, err := b.ensureMusicPanel(guildID)
+		_, err := b.ensureCurrentMusicPanel(guildID, req.recreate, token)
 		if err == nil {
 			return
 		}
@@ -368,16 +397,16 @@ func (b *Bot) handleMusicPanelComponent(handle commandInteractionHandle, data mu
 			return
 		}
 		snapshot := b.musicSnapshot(handle.guildID)
-		if !musicPanelSelectMatchesSnapshot(data, snapshot) {
+		track := musicPanelSelectedTrack(snapshot, data.Values)
+		if track == nil {
 			_ = handle.respondDiscordMessageSpec(discordMessageSpec{Embeds: []discordEmbedSpec{{Title: "❌ 오류", Description: musicPanelStaleStateMessage, Color: musicCommandErrorColor}}, Ephemeral: true}, commandInteractionResponseCreateMessage)
 			return
 		}
-		track := musicPanelSelectedTrack(snapshot, data.Values[0])
-		description := "선택한 대기열 항목입니다."
-		if track != nil {
-			description = formatMusicTrack(*track)
-		}
-		_ = handle.respondDiscordMessageSpec(discordMessageSpec{Embeds: []discordEmbedSpec{{Title: "🎵 대기열", Description: description, Color: musicCommandColor}}, Ephemeral: true}, commandInteractionResponseCreateMessage)
+		_ = handle.respondDiscordMessageSpec(renderMusicPanelQueueItemMessage(snapshot, *track), commandInteractionResponseCreateMessage)
+		return
+	}
+	if strings.HasPrefix(data.CustomID, musicPanelQueueActionPrefix) {
+		b.handleMusicPanelQueueAction(handle, data)
 		return
 	}
 	if !strings.HasPrefix(data.CustomID, musicPanelControlPrefix) {
@@ -395,18 +424,26 @@ func (b *Bot) handleMusicPanelComponent(handle commandInteractionHandle, data mu
 	action := strings.TrimPrefix(data.CustomID, musicPanelControlPrefix)
 	manager := b.getMusicSessionManager()
 	changed := false
+	deferUpdate := false
 	switch action {
 	case "prev":
 		changed = manager.Previous(handle.guildID)
+		deferUpdate = true
 	case "toggle":
 		_, changed = manager.TogglePause(handle.guildID)
 	case "stop":
 		changed = manager.Stop(handle.guildID)
 	case "next":
 		changed = manager.Next(handle.guildID)
+		deferUpdate = true
 	}
 	if !changed {
 		_ = handle.respondDiscordMessageSpec(discordMessageSpec{Embeds: []discordEmbedSpec{{Title: "❌ 오류", Description: musicCommandIdleMessage, Color: musicCommandErrorColor}}, Ephemeral: true}, commandInteractionResponseCreateMessage)
+		return
+	}
+	if deferUpdate {
+		_ = handle.respondDiscordMessageSpec(discordMessageSpec{}, commandInteractionResponseDeferredUpdateMessage)
+		b.refreshMusicPanel(handle.guildID)
 		return
 	}
 	b.refreshMusicPanel(handle.guildID)
@@ -460,38 +497,97 @@ func panelMessageMismatch(config *models.MusicChannel, messageID string) bool {
 	}
 	return strings.TrimSpace(*config.PanelMessageID) != strings.TrimSpace(messageID)
 }
-
-func musicPanelSelectMatchesSnapshot(data musicPanelComponentData, snapshot music.SessionSnapshot) bool {
-	if len(data.Values) != 1 {
-		return false
+func renderMusicPanelQueueItemMessage(snapshot music.SessionSnapshot, track music.Track) discordMessageSpec {
+	queueItemID := strings.TrimSpace(track.QueueItemID)
+	components := []discordActionRowSpec{}
+	if queueItemID != "" {
+		index := musicPanelQueueIndexByID(snapshot, queueItemID)
+		generation := fmt.Sprintf("%d", snapshot.QueueGeneration)
+		components = append(components, discordActionRowSpec{Buttons: []discordButtonSpec{
+			{CustomID: musicPanelQueueActionPrefix + strings.Join([]string{generation, queueItemID, "up"}, ":"), Label: "순서 올리기", Style: discordButtonStyleSecondary, Disabled: index <= 0},
+			{CustomID: musicPanelQueueActionPrefix + strings.Join([]string{generation, queueItemID, "down"}, ":"), Label: "순서 내리기", Style: discordButtonStyleSecondary, Disabled: index < 0 || index >= len(snapshot.Queue)-1},
+			{CustomID: musicPanelQueueActionPrefix + strings.Join([]string{generation, queueItemID, "remove"}, ":"), Label: "제거", Style: discordButtonStyleDanger},
+		}})
 	}
-	parts := strings.SplitN(data.Values[0], ":", 2)
-	if len(parts) != 2 {
-		return false
-	}
-	if parts[0] != fmt.Sprintf("%d", snapshot.QueueGeneration) {
-		return false
-	}
-	for _, track := range snapshot.Queue {
-		if strings.TrimSpace(track.QueueItemID) == strings.TrimSpace(parts[1]) {
-			return true
-		}
-	}
-	return false
+	return discordMessageSpec{Embeds: []discordEmbedSpec{{Title: "🎵 대기열 항목", Description: formatMusicTrack(track), Color: musicCommandColor}}, Components: components, Ephemeral: true}
 }
 
-func musicPanelSelectedTrack(snapshot music.SessionSnapshot, value string) *music.Track {
-	parts := strings.SplitN(value, ":", 2)
-	if len(parts) != 2 {
+func (b *Bot) handleMusicPanelQueueAction(handle commandInteractionHandle, data musicPanelComponentData) {
+	config, err := b.getMusicPanelConfig(handle.guildID)
+	if err != nil || config == nil || config.ChannelID == nil || strings.TrimSpace(*config.ChannelID) != strings.TrimSpace(handle.channelID) {
+		_ = handle.respondDiscordMessageSpec(discordMessageSpec{Embeds: []discordEmbedSpec{{Title: "❌ 오류", Description: musicPanelWrongChannelMessage, Color: musicCommandErrorColor}}, Ephemeral: true}, commandInteractionResponseCreateMessage)
+		return
+	}
+	if !b.musicPanelUserAuthorized(handle) {
+		_ = handle.respondDiscordMessageSpec(discordMessageSpec{Embeds: []discordEmbedSpec{{Title: "❌ 오류", Description: musicPanelUnauthorizedMessage, Color: musicCommandErrorColor}}, Ephemeral: true}, commandInteractionResponseCreateMessage)
+		return
+	}
+	parts := strings.Split(strings.TrimPrefix(data.CustomID, musicPanelQueueActionPrefix), ":")
+	if len(parts) != 3 {
+		_ = handle.respondDiscordMessageSpec(discordMessageSpec{Embeds: []discordEmbedSpec{{Title: "❌ 오류", Description: musicPanelStaleStateMessage, Color: musicCommandErrorColor}}, Ephemeral: true}, commandInteractionResponseCreateMessage)
+		return
+	}
+	snapshot := b.musicSnapshot(handle.guildID)
+	if parts[0] != fmt.Sprintf("%d", snapshot.QueueGeneration) {
+		_ = handle.respondDiscordMessageSpec(discordMessageSpec{Embeds: []discordEmbedSpec{{Title: "❌ 오류", Description: musicPanelStaleStateMessage, Color: musicCommandErrorColor}}, Ephemeral: true}, commandInteractionResponseCreateMessage)
+		return
+	}
+	manager := b.getMusicSessionManager()
+	changed := false
+	switch parts[2] {
+	case "up":
+		changed = manager.MoveQueuedTrack(handle.guildID, parts[1], -1)
+	case "down":
+		changed = manager.MoveQueuedTrack(handle.guildID, parts[1], 1)
+	case "remove":
+		changed = manager.RemoveQueuedTrack(handle.guildID, parts[1])
+	}
+	if !changed {
+		_ = handle.respondDiscordMessageSpec(discordMessageSpec{Embeds: []discordEmbedSpec{{Title: "❌ 오류", Description: musicPanelStaleStateMessage, Color: musicCommandErrorColor}}, Ephemeral: true}, commandInteractionResponseCreateMessage)
+		return
+	}
+	b.refreshMusicPanel(handle.guildID)
+	updated := manager.Snapshot(handle.guildID)
+	if parts[2] == "remove" {
+		_ = handle.respondDiscordMessageSpec(discordMessageSpec{Embeds: []discordEmbedSpec{{Title: "🎵 대기열", Description: "대기열에서 제거했습니다.", Color: musicCommandColor}}, Ephemeral: true}, commandInteractionResponseUpdateMessage)
+		return
+	}
+	track := musicPanelSelectedTrackByID(updated, parts[1])
+	if track == nil {
+		_ = handle.respondDiscordMessageSpec(renderMusicPanelMessage(updated), commandInteractionResponseUpdateMessage)
+		return
+	}
+	_ = handle.respondDiscordMessageSpec(renderMusicPanelQueueItemMessage(updated, *track), commandInteractionResponseUpdateMessage)
+}
+
+func musicPanelSelectedTrack(snapshot music.SessionSnapshot, values []string) *music.Track {
+	if len(values) != 1 {
 		return nil
 	}
+	parts := strings.SplitN(values[0], ":", 2)
+	if len(parts) != 2 || parts[0] != fmt.Sprintf("%d", snapshot.QueueGeneration) {
+		return nil
+	}
+	return musicPanelSelectedTrackByID(snapshot, parts[1])
+}
+
+func musicPanelSelectedTrackByID(snapshot music.SessionSnapshot, queueItemID string) *music.Track {
 	for _, track := range snapshot.Queue {
-		if strings.TrimSpace(track.QueueItemID) == strings.TrimSpace(parts[1]) {
+		if strings.TrimSpace(track.QueueItemID) == strings.TrimSpace(queueItemID) {
 			copied := track
 			return &copied
 		}
 	}
 	return nil
+}
+
+func musicPanelQueueIndexByID(snapshot music.SessionSnapshot, queueItemID string) int {
+	for i, track := range snapshot.Queue {
+		if strings.TrimSpace(track.QueueItemID) == strings.TrimSpace(queueItemID) {
+			return i
+		}
+	}
+	return -1
 }
 
 func (b *Bot) musicPanelUserAuthorized(handle commandInteractionHandle) bool {

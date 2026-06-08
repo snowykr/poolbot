@@ -324,6 +324,47 @@ func TestSessionStalePlayLoopDoesNotStartDequeuedTrack(t *testing.T) {
 	}
 }
 
+func TestSessionMoveAndRemoveQueuedTracksUpdateSnapshotOrder(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+
+	started := make(chan Track, 1)
+	release := make(chan struct{})
+	manager := NewSessionManager(func(_ context.Context, track Track) error {
+		started <- track
+		<-release
+		return nil
+	})
+	defer close(release)
+
+	if err := manager.Enqueue(ctx, "guild-1", Track{URL: "https://example.test/current", Title: "current"}); err != nil {
+		t.Fatalf("enqueue current returned error: %v", err)
+	}
+	if got := waitTrackTitle(ctx, t, started); got != "current" {
+		t.Fatalf("started track = %q, want current", got)
+	}
+	if err := manager.Enqueue(ctx, "guild-1", Track{URL: "https://example.test/first", Title: "first", QueueItemID: "q-first"}); err != nil {
+		t.Fatalf("enqueue first returned error: %v", err)
+	}
+	if err := manager.Enqueue(ctx, "guild-1", Track{URL: "https://example.test/second", Title: "second", QueueItemID: "q-second"}); err != nil {
+		t.Fatalf("enqueue second returned error: %v", err)
+	}
+	if !manager.MoveQueuedTrack("guild-1", "q-second", -1) {
+		t.Fatal("MoveQueuedTrack returned false, want true")
+	}
+	snapshot := manager.Snapshot("guild-1")
+	if len(snapshot.Queue) != 2 || snapshot.Queue[0].Title != "second" || snapshot.Queue[1].Title != "first" {
+		t.Fatalf("queue after move = %+v, want second then first", snapshot.Queue)
+	}
+	if !manager.RemoveQueuedTrack("guild-1", "q-second") {
+		t.Fatal("RemoveQueuedTrack returned false, want true")
+	}
+	snapshot = manager.Snapshot("guild-1")
+	if len(snapshot.Queue) != 1 || snapshot.Queue[0].Title != "first" {
+		t.Fatalf("queue after remove = %+v, want first only", snapshot.Queue)
+	}
+}
+
 func waitTrackTitle(ctx context.Context, t *testing.T, tracks <-chan Track) string {
 	t.Helper()
 	select {

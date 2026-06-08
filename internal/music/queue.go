@@ -52,6 +52,41 @@ func (q *Queue) Clear() {
 	defer q.mu.Unlock()
 	q.tracks = nil
 }
+func (q *Queue) removeByID(queueItemID string) (Track, bool) {
+	if q == nil {
+		return Track{}, false
+	}
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	for i, track := range q.tracks {
+		if track.QueueItemID == queueItemID {
+			removed := track
+			q.tracks = append(q.tracks[:i], q.tracks[i+1:]...)
+			return removed, true
+		}
+	}
+	return Track{}, false
+}
+
+func (q *Queue) moveByID(queueItemID string, delta int) bool {
+	if q == nil || delta == 0 {
+		return false
+	}
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	for i := range q.tracks {
+		if q.tracks[i].QueueItemID != queueItemID {
+			continue
+		}
+		target := i + delta
+		if target < 0 || target >= len(q.tracks) {
+			return false
+		}
+		q.tracks[i], q.tracks[target] = q.tracks[target], q.tracks[i]
+		return true
+	}
+	return false
+}
 
 func (q *Queue) full() bool {
 	if q == nil || q.capacity == unlimitedMusicQueueSize {
