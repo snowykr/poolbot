@@ -908,6 +908,14 @@ func (b *Bot) handleTTSChannelHandle(handle commandInteractionHandle, options []
 	}
 
 	selectedChannelID := channel.ID
+	if conflicts, err := b.musicChannelConflictsWithTTSChannel(channel.GuildID, selectedChannelID); err != nil {
+		logger.Error("Failed to verify TTS/music channel separation for guild %s: %v", channel.GuildID, err)
+		b.followUpWithEmbedHandle(handle, "❌ 오류", "TTS 채널과 음악 채널 분리 여부를 확인하지 못했습니다. 잠시 후 다시 시도해 주세요.", 0xED4245)
+		return
+	} else if conflicts {
+		b.followUpWithEmbedHandle(handle, "❌ 오류", "이 채널은 이미 음악 채널로 설정되어 있습니다. TTS 채널은 음악 채널과 다른 텍스트 채널을 선택해 주세요.", 0xED4245)
+		return
+	}
 	if err := b.upsertTTSChannelID(channel.GuildID, selectedChannelID); err != nil {
 		logger.Error("Failed to save TTS channel config for guild %s: %v", channel.GuildID, err)
 		b.followUpWithEmbedHandle(handle, "❌ 오류", "TTS 채널 설정을 저장하지 못했습니다.", 0xED4245)

@@ -170,6 +170,24 @@ func newDisgoTTSIngressMessageHandle(event *disgoevents.GuildMessageCreate) ttsI
 	}
 	return handle
 }
+func newDisgoMusicURLMessageHandle(event *disgoevents.GuildMessageCreate) musicURLMessageHandle {
+	if event == nil || event.GenericGuildMessage == nil {
+		return musicURLMessageHandle{}
+	}
+	handle := musicURLMessageHandle{
+		guildID:     event.GuildID.String(),
+		channelID:   event.ChannelID.String(),
+		messageID:   event.MessageID.String(),
+		authorID:    event.Message.Author.ID.String(),
+		authorIsBot: event.Message.Author.Bot,
+		content:     event.Message.Content,
+		messageType: int(event.Message.Type),
+	}
+	if event.Message.WebhookID != nil {
+		handle.webhookID = event.Message.WebhookID.String()
+	}
+	return handle
+}
 
 func bindDisgoBotHandlers(client *disgobot.Client, bot *Bot) {
 	if client == nil || bot == nil || client.EventManager == nil {
@@ -227,6 +245,9 @@ func bindDisgoBotHandlers(client *disgobot.Client, bot *Bot) {
 			}
 			handle := newDisgoMessageCreateHandle(event)
 			if !bot.handleMessageCreateActivityHandle(&handle) {
+				return
+			}
+			if bot.handleMusicURLMessageIngressHandle(newDisgoMusicURLMessageHandle(event)).consumed {
 				return
 			}
 			bot.maybeScheduleMusicPanelReposition(&handle)

@@ -24,6 +24,7 @@ type musicOpusTranscodeStream struct {
 	cmd          *exec.Cmd
 	stdout       io.ReadCloser
 	stderr       io.ReadCloser
+	inputCloser  io.Closer
 	cancel       context.CancelFunc
 	closeTimeout time.Duration
 	closed       atomic.Bool
@@ -81,14 +82,18 @@ func startMusicOpusTranscode(ctx context.Context, command musicOpusTranscodeComm
 	}
 	stderrDone := make(chan struct{})
 	go drainMusicStreamPipe(stderr, stderrDone)
-	return &musicOpusTranscodeStream{
+	stream := &musicOpusTranscodeStream{
 		cmd:          cmd,
 		stdout:       stdout,
 		stderr:       stderr,
 		cancel:       cancel,
 		closeTimeout: closeTimeout,
 		stderrDone:   stderrDone,
-	}, nil
+	}
+	if inputCloser, ok := command.Input.(io.Closer); ok {
+		stream.inputCloser = inputCloser
+	}
+	return stream, nil
 }
 
 func drainMusicStreamPipe(stderr io.Reader, done chan<- struct{}) {
@@ -116,6 +121,9 @@ func (s *musicOpusTranscodeStream) Close() error {
 	s.closeMu.Lock()
 	defer s.closeMu.Unlock()
 	s.cancel()
+	if s.inputCloser != nil {
+		_ = s.inputCloser.Close()
+	}
 	if s.stdout != nil {
 		_ = s.stdout.Close()
 	}
@@ -142,7 +150,6 @@ func (s *musicOpusTranscodeStream) Close() error {
 	case <-time.After(s.closeTimeout):
 		if s.cmd != nil && s.cmd.Process != nil {
 			_ = s.cmd.Process.Kill()
-			<-done
 		}
 		return fmt.Errorf("music transcode process forced to stop")
 	}
