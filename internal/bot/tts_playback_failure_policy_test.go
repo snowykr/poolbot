@@ -71,6 +71,7 @@ func TestTTSSessionManagerKeepsSessionAliveAfterSynthTransportFailure(t *testing
 		t.Fatal("timed out waiting for next job after synth reset")
 	}
 
+	awaitPlaybackState(t, manager, "guild-1", ttsSessionStateConnected)
 	state, targetVoiceChannelID, queueLen, _, ok := manager.sessionSnapshot("guild-1")
 	if !ok {
 		t.Fatal("expected synth reset to keep guild TTS session alive")

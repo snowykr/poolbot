@@ -51,7 +51,7 @@ func TestSessionDefaultQueueCapacityAllows25PendingTracks(t *testing.T) {
 	if err := manager.Enqueue(ctx, "guild-1", Track{URL: "https://example.com/current", Title: "current"}); err != nil {
 		t.Fatalf("current enqueue returned error: %v", err)
 	}
-	mustStartTrack(t, ctx, started, "current")
+	mustStartTrack(ctx, t, started, "current")
 	for i := 0; i < 25; i++ {
 		if err := manager.Enqueue(ctx, "guild-1", Track{URL: "https://example.com/pending", Title: "pending"}); err != nil {
 			t.Fatalf("default pending enqueue %d returned error: %v", i+1, err)
@@ -84,25 +84,25 @@ func TestSessionPreviousRestartsThenPlaysHistory(t *testing.T) {
 	if err := manager.Enqueue(ctx, "guild-1", Track{URL: "https://example.com/a", Title: "A"}); err != nil {
 		t.Fatalf("enqueue A returned error: %v", err)
 	}
-	mustStartTrack(t, ctx, started, "A")
+	mustStartTrack(ctx, t, started, "A")
 	close(releaseA)
-	waitForSnapshot(t, ctx, manager, "guild-1", func(snapshot SessionSnapshot) bool { return !snapshot.Playing })
+	waitForSnapshot(ctx, t, manager, "guild-1", func(snapshot SessionSnapshot) bool { return !snapshot.Playing })
 
 	if err := manager.Enqueue(ctx, "guild-1", Track{URL: "https://example.com/b", Title: "B"}); err != nil {
 		t.Fatalf("enqueue B returned error: %v", err)
 	}
-	mustStartTrack(t, ctx, started, "B")
+	mustStartTrack(ctx, t, started, "B")
 	if !manager.Previous("guild-1") {
 		t.Fatal("first Previous returned false")
 	}
-	mustStartTrack(t, ctx, started, "B")
+	mustStartTrack(ctx, t, started, "B")
 	if snapshot := manager.Snapshot("guild-1"); !snapshot.RestartArmed {
 		t.Fatalf("RestartArmed = false after first previous: %+v", snapshot)
 	}
 	if !manager.Previous("guild-1") {
 		t.Fatal("second Previous returned false")
 	}
-	mustStartTrack(t, ctx, started, "A")
+	mustStartTrack(ctx, t, started, "A")
 	if got := len(manager.Snapshot("guild-1").Queue); got != 0 {
 		t.Fatalf("pending queue length after previous history = %d, want 0", got)
 	}
@@ -140,9 +140,9 @@ func TestSessionPreviousRestartArmClearsAfterTrackAdvance(t *testing.T) {
 	if err := manager.Enqueue(ctx, "guild-1", Track{URL: "https://example.com/a", Title: "A"}); err != nil {
 		t.Fatalf("enqueue A returned error: %v", err)
 	}
-	mustStartTrack(t, ctx, started, "A")
+	mustStartTrack(ctx, t, started, "A")
 	close(releaseA)
-	waitForSnapshot(t, ctx, manager, "guild-1", func(snapshot SessionSnapshot) bool { return !snapshot.Playing })
+	waitForSnapshot(ctx, t, manager, "guild-1", func(snapshot SessionSnapshot) bool { return !snapshot.Playing })
 
 	if err := manager.Enqueue(ctx, "guild-1", Track{URL: "https://example.com/b", Title: "B"}); err != nil {
 		t.Fatalf("enqueue B returned error: %v", err)
@@ -150,20 +150,20 @@ func TestSessionPreviousRestartArmClearsAfterTrackAdvance(t *testing.T) {
 	if err := manager.Enqueue(ctx, "guild-1", Track{URL: "https://example.com/c", Title: "C"}); err != nil {
 		t.Fatalf("enqueue C returned error: %v", err)
 	}
-	mustStartTrack(t, ctx, started, "B")
+	mustStartTrack(ctx, t, started, "B")
 	if !manager.Previous("guild-1") {
 		t.Fatal("Previous restart returned false")
 	}
-	mustStartTrack(t, ctx, started, "B")
+	mustStartTrack(ctx, t, started, "B")
 	close(releaseB)
-	mustStartTrack(t, ctx, started, "C")
+	mustStartTrack(ctx, t, started, "C")
 	if snapshot := manager.Snapshot("guild-1"); snapshot.RestartArmed {
 		t.Fatalf("RestartArmed leaked onto C: %+v", snapshot)
 	}
 	if !manager.Previous("guild-1") {
 		t.Fatal("Previous on C returned false")
 	}
-	mustStartTrack(t, ctx, started, "C")
+	mustStartTrack(ctx, t, started, "C")
 }
 
 func TestShutdownDoesNotAdvanceQueuedTracks(t *testing.T) {
@@ -182,7 +182,7 @@ func TestShutdownDoesNotAdvanceQueuedTracks(t *testing.T) {
 	if err := manager.Enqueue(ctx, "guild-1", Track{URL: "https://example.com/b", Title: "B"}); err != nil {
 		t.Fatalf("enqueue B returned error: %v", err)
 	}
-	mustStartTrack(t, ctx, started, "A")
+	mustStartTrack(ctx, t, started, "A")
 	manager.Shutdown()
 	select {
 	case track := <-started:
@@ -206,7 +206,7 @@ func TestLifecycleContextCancelDoesNotAdvanceQueuedTracks(t *testing.T) {
 	if err := manager.Enqueue(ctx, "guild-1", Track{URL: "https://example.com/b", Title: "B"}); err != nil {
 		t.Fatalf("enqueue B returned error: %v", err)
 	}
-	mustStartTrack(t, context.Background(), started, "A")
+	mustStartTrack(context.Background(), t, started, "A")
 	cancel()
 	select {
 	case track := <-started:
@@ -235,7 +235,7 @@ func TestLifecycleContextCancelAfterTrackCompletionDoesNotAdvanceQueuedTracks(t 
 	if err := manager.Enqueue(ctx, "guild-1", Track{URL: "https://example.com/b", Title: "B"}); err != nil {
 		t.Fatalf("enqueue B returned error: %v", err)
 	}
-	mustStartTrack(t, context.Background(), started, "A")
+	mustStartTrack(context.Background(), t, started, "A")
 	cancel()
 	close(allowFinish)
 	select {
@@ -324,7 +324,7 @@ func TestSessionEventCallbackRunsOutsideManagerLock(t *testing.T) {
 	}
 }
 
-func mustStartTrack(t *testing.T, ctx context.Context, started <-chan Track, title string) {
+func mustStartTrack(ctx context.Context, t *testing.T, started <-chan Track, title string) {
 	t.Helper()
 	select {
 	case track := <-started:
@@ -336,7 +336,7 @@ func mustStartTrack(t *testing.T, ctx context.Context, started <-chan Track, tit
 	}
 }
 
-func waitForSnapshot(t *testing.T, ctx context.Context, manager *SessionManager, guildID string, ok func(SessionSnapshot) bool) {
+func waitForSnapshot(ctx context.Context, t *testing.T, manager *SessionManager, guildID string, ok func(SessionSnapshot) bool) {
 	t.Helper()
 	ticker := time.NewTicker(time.Millisecond)
 	defer ticker.Stop()

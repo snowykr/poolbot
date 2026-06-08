@@ -162,17 +162,6 @@ func (s commandMessageSpec) discordInteractionResponse(responseType any) *discor
 	}
 }
 
-func (s discordMessageSpec) discordInteractionResponse(responseType any) *discordInteractionResponse {
-	return &discordInteractionResponse{
-		Type: resolveDiscordInteractionResponseType(responseType),
-		Data: &discordInteractionResponseData{
-			Content: s.Content,
-			Embeds:  s.discordEmbeds(),
-			Flags:   s.discordFlags(),
-		},
-	}
-}
-
 func (s commandMessageSpec) discordWebhookParams() *discordWebhookParams {
 	return &discordWebhookParams{
 		Embeds: s.discordEmbeds(),
@@ -196,28 +185,6 @@ func (s commandMessageSpec) discordEmbeds() []*discordMessageEmbed {
 }
 
 func (s commandMessageSpec) discordFlags() discordMessageFlags {
-	if s.Ephemeral {
-		return discordMessageFlagEphemeral
-	}
-	return 0
-}
-
-func (s discordMessageSpec) discordEmbeds() []*discordMessageEmbed {
-	if len(s.Embeds) == 0 {
-		return nil
-	}
-	embeds := make([]*discordMessageEmbed, 0, len(s.Embeds))
-	for _, embed := range s.Embeds {
-		embeds = append(embeds, &discordMessageEmbed{
-			Title:       embed.Title,
-			Description: embed.Description,
-			Color:       embed.Color,
-		})
-	}
-	return embeds
-}
-
-func (s discordMessageSpec) discordFlags() discordMessageFlags {
 	if s.Ephemeral {
 		return discordMessageFlagEphemeral
 	}

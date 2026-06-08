@@ -4394,6 +4394,7 @@ func TestBotStopCancelsTTSSessionWorkersAndDisconnectsVoice(t *testing.T) {
 	if !closed {
 		t.Fatal("expected Bot.Stop to close the Discord session")
 	}
+	awaitTTSSessionClear(t, manager, "guild-1")
 	if conn.disconnectCalls.Load() != 1 {
 		t.Fatalf("expected Bot.Stop to disconnect active TTS voice connection once, got %d", conn.disconnectCalls.Load())
 	}
@@ -18005,7 +18006,7 @@ func newTestBot() *Bot {
 		cleanupTaskStops:              make(map[string]int),
 		guildTTSAccessReconciles:      make(map[string]*guildTTSAccessReconcileState),
 		messageCreateRecoveries:       make(map[string]*messageCreateRecoveryState),
-		musicPanelRefreshes:          make(map[string]*musicPanelRefreshState),
+		musicPanelRefreshes:           make(map[string]*musicPanelRefreshState),
 		timerQueueRecoveries:          make(map[string]*timerQueueRecoveryState),
 		ttsChannelConfigCache:         newTTSChannelConfigCache(),
 		ttsReadinessCache:             newTTSReadinessCache(),
