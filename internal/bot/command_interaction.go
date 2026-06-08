@@ -28,20 +28,25 @@ type commandResolvedMember = discordMember
 type commandInteractionResponseType string
 
 const (
-	commandInteractionResponseCreateMessage   commandInteractionResponseType = "create_message"
-	commandInteractionResponseDeferredMessage commandInteractionResponseType = "deferred_message"
+	commandInteractionResponseCreateMessage         commandInteractionResponseType = "create_message"
+	commandInteractionResponseDeferredMessage       commandInteractionResponseType = "deferred_message"
+	commandInteractionResponseDeferredUpdateMessage commandInteractionResponseType = "deferred_update_message"
+	commandInteractionResponseUpdateMessage         commandInteractionResponseType = "update_message"
+	commandInteractionResponseModal                 commandInteractionResponseType = "modal"
 )
 
 type commandInteractionHandle struct {
-	source          *discordInteractionCreate
-	inner           *discordInteraction
-	commandData     *commandApplicationCommandData
-	contextOverride *poolBotInteractionContext
-	respondSpecFn   func(spec commandMessageSpec, responseType commandInteractionResponseType) error
-	followupSpecFn  func(spec commandMessageSpec) (*discordMessage, error)
-	selfUserID      string
-	guildID         string
-	channelID       string
+	source               *discordInteractionCreate
+	inner                *discordInteraction
+	commandData          *commandApplicationCommandData
+	contextOverride      *poolBotInteractionContext
+	respondSpecFn        func(spec commandMessageSpec, responseType commandInteractionResponseType) error
+	respondMessageSpecFn func(spec discordMessageSpec, responseType commandInteractionResponseType) error
+	respondModalSpecFn   func(spec discordModalSpec) error
+	followupSpecFn       func(spec commandMessageSpec) (*discordMessage, error)
+	selfUserID           string
+	guildID              string
+	channelID            string
 }
 
 func newCommandInteractionHandleWithIdentity(i *discordInteractionCreate, selfUserID string) commandInteractionHandle {
@@ -76,11 +81,10 @@ func (b *Bot) onInteractionCreate(i *discordInteractionCreate) {
 	if i.Interaction != nil {
 		interactionType = i.Type
 	}
-	if interactionType != discordInteractionApplicationCommand {
+	if interactionType == discordInteractionApplicationCommand {
+		b.handleApplicationCommandInteractionHandle(newCommandInteractionHandleWithIdentity(i, b.resolvedBotUserID()))
 		return
 	}
-
-	b.handleApplicationCommandInteractionHandle(newCommandInteractionHandleWithIdentity(i, b.resolvedBotUserID()))
 }
 
 func (h commandInteractionHandle) applicationCommandData() (commandApplicationCommandData, error) {
@@ -158,6 +162,17 @@ func (s commandMessageSpec) discordInteractionResponse(responseType any) *discor
 	}
 }
 
+func (s discordMessageSpec) discordInteractionResponse(responseType any) *discordInteractionResponse {
+	return &discordInteractionResponse{
+		Type: resolveDiscordInteractionResponseType(responseType),
+		Data: &discordInteractionResponseData{
+			Content: s.Content,
+			Embeds:  s.discordEmbeds(),
+			Flags:   s.discordFlags(),
+		},
+	}
+}
+
 func (s commandMessageSpec) discordWebhookParams() *discordWebhookParams {
 	return &discordWebhookParams{
 		Embeds: s.discordEmbeds(),
@@ -187,6 +202,28 @@ func (s commandMessageSpec) discordFlags() discordMessageFlags {
 	return 0
 }
 
+func (s discordMessageSpec) discordEmbeds() []*discordMessageEmbed {
+	if len(s.Embeds) == 0 {
+		return nil
+	}
+	embeds := make([]*discordMessageEmbed, 0, len(s.Embeds))
+	for _, embed := range s.Embeds {
+		embeds = append(embeds, &discordMessageEmbed{
+			Title:       embed.Title,
+			Description: embed.Description,
+			Color:       embed.Color,
+		})
+	}
+	return embeds
+}
+
+func (s discordMessageSpec) discordFlags() discordMessageFlags {
+	if s.Ephemeral {
+		return discordMessageFlagEphemeral
+	}
+	return 0
+}
+
 func resolveDiscordInteractionResponseType(responseType any) discordInteractionResponseType {
 	switch typed := responseType.(type) {
 	case commandInteractionResponseType:
@@ -204,7 +241,45 @@ func (t commandInteractionResponseType) discord() discordInteractionResponseType
 		return discordInteractionResponseCreateMessageWithSource
 	case commandInteractionResponseDeferredMessage:
 		return discordInteractionResponseDeferredMessageWithSource
+	case commandInteractionResponseDeferredUpdateMessage:
+		return discordInteractionResponseDeferredUpdateMessage
+	case commandInteractionResponseUpdateMessage:
+		return discordInteractionResponseUpdateMessage
+	case commandInteractionResponseModal:
+		return discordInteractionResponseModal
 	default:
 		return discordInteractionResponseCreateMessageWithSource
 	}
+}
+
+func (h commandInteractionHandle) respondDiscordMessageSpec(spec discordMessageSpec, responseType commandInteractionResponseType) error {
+	if h.respondMessageSpecFn != nil {
+		return h.respondMessageSpecFn(spec, responseType)
+	}
+	if h.respondSpecFn != nil {
+		return h.respondSpecFn(commandMessageSpec{Embeds: commandEmbedsFromDiscordEmbeds(spec.Embeds), Ephemeral: spec.Ephemeral}, responseType)
+	}
+	return fmt.Errorf("interaction responder is unavailable")
+}
+
+func (h commandInteractionHandle) respondDiscordModalSpec(spec discordModalSpec) error {
+	if h.respondModalSpecFn != nil {
+		return h.respondModalSpecFn(spec)
+	}
+	return fmt.Errorf("interaction modal responder is unavailable")
+}
+
+func commandEmbedsFromDiscordEmbeds(embeds []discordEmbedSpec) []commandEmbedSpec {
+	if len(embeds) == 0 {
+		return nil
+	}
+	converted := make([]commandEmbedSpec, 0, len(embeds))
+	for _, embed := range embeds {
+		converted = append(converted, commandEmbedSpec{
+			Title:       embed.Title,
+			Description: embed.Description,
+			Color:       embed.Color,
+		})
+	}
+	return converted
 }

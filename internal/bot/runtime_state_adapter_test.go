@@ -988,6 +988,18 @@ func (r *stubDiscordRuntime) GuildMemberRoleRemove(guildID, userID, roleID strin
 func (r *stubDiscordRuntime) ChannelMessages(channelID string, limit int, beforeID, afterID, aroundID string) ([]*discordMessage, error) {
 	return nil, nil
 }
+func (r *stubDiscordRuntime) ChannelMessage(channelID, messageID string) (*discordMessage, error) {
+	return nil, nil
+}
+func (r *stubDiscordRuntime) CreateChannelMessage(channelID string, spec discordMessageSpec) (*discordMessage, error) {
+	return nil, nil
+}
+func (r *stubDiscordRuntime) EditChannelMessage(channelID, messageID string, spec discordMessageSpec) (*discordMessage, error) {
+	return nil, nil
+}
+func (r *stubDiscordRuntime) ClassifyMessageRESTError(err error) discordMessageRESTErrorKind {
+	return classifyDiscordMessageRESTError(err)
+}
 func (r *stubDiscordRuntime) ChannelMessageDelete(channelID, messageID string) error { return nil }
 func (r *stubDiscordRuntime) ChannelMessagesBulkDelete(channelID string, messageIDs []string) error {
 	return nil

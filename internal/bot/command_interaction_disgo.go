@@ -34,6 +34,12 @@ func newDisgoCommandInteractionHandle(event *disgoevents.ApplicationCommandInter
 	handle.respondSpecFn = func(spec commandMessageSpec, responseType commandInteractionResponseType) error {
 		return event.Respond(disgoInteractionResponseType(responseType), spec.disgoMessageCreate())
 	}
+	handle.respondMessageSpecFn = func(spec discordMessageSpec, responseType commandInteractionResponseType) error {
+		return event.Respond(disgoInteractionResponseType(responseType), spec.disgoMessageCreate())
+	}
+	handle.respondModalSpecFn = func(spec discordModalSpec) error {
+		return event.Respond(disgodiscord.InteractionResponseTypeModal, spec.disgoModalCreate())
+	}
 	handle.followupSpecFn = func(spec commandMessageSpec) (*discordMessage, error) {
 		if event.GenericEvent == nil || event.Client() == nil || event.Client().Rest == nil {
 			return nil, fmt.Errorf("disgo followup sender is unavailable")
@@ -171,6 +177,12 @@ func disgoInteractionResponseType(responseType commandInteractionResponseType) d
 		return disgodiscord.InteractionResponseTypeCreateMessage
 	case commandInteractionResponseDeferredMessage:
 		return disgodiscord.InteractionResponseTypeDeferredCreateMessage
+	case commandInteractionResponseDeferredUpdateMessage:
+		return disgodiscord.InteractionResponseTypeDeferredUpdateMessage
+	case commandInteractionResponseUpdateMessage:
+		return disgodiscord.InteractionResponseTypeUpdateMessage
+	case commandInteractionResponseModal:
+		return disgodiscord.InteractionResponseTypeModal
 	default:
 		return disgodiscord.InteractionResponseTypeCreateMessage
 	}

@@ -3,6 +3,7 @@ package bot
 import (
 	"context"
 	"fmt"
+	"strings"
 
 	"poolbot/internal/music"
 )
@@ -53,7 +54,11 @@ func (b *Bot) getMusicSessionManager() *music.SessionManager {
 		}
 		b.musicSessionManager = music.NewSessionManager(func(ctx context.Context, track music.Track) error {
 			return b.playMusicTrack(ctx, track)
-		})
+		}, music.WithMaxQueueSize(25), music.WithEventCallback(func(event music.SessionEvent) {
+			if strings.TrimSpace(event.GuildID) != "" {
+				b.refreshMusicPanel(event.GuildID)
+			}
+		}))
 	}
 	return b.musicSessionManager
 }

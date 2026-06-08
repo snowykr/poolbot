@@ -405,6 +405,56 @@ func TestOnInteractionCreateIgnoresUnsupportedInteractionTypes(t *testing.T) {
 	}
 }
 
+func TestOnInteractionCreateIgnoresMusicPanelComponentWithoutGenericResponder(t *testing.T) {
+	b := newTestBot()
+	panelConfigTouched := false
+	b.getMusicPanelConfigFn = func(string) (*models.MusicChannel, error) {
+		panelConfigTouched = true
+		t.Fatal("generic interaction route must not enter music panel component handler")
+		return nil, nil
+	}
+
+	i := &discordInteractionCreate{
+		Interaction: &discordInteraction{
+			Type:      discordInteractionMessageComponent,
+			GuildID:   "guild-1",
+			ChannelID: "channel-1",
+			Member:    &discordMember{User: &discordUser{ID: "user-1"}},
+			Data:      musicPanelComponentData{CustomID: musicPanelAddCustomID, MessageID: "panel-1"},
+		},
+	}
+	b.onInteractionCreate(i)
+
+	if panelConfigTouched {
+		t.Fatal("expected generic music panel component interaction to be ignored")
+	}
+}
+
+func TestOnInteractionCreateIgnoresMusicPanelModalWithoutGenericResponder(t *testing.T) {
+	b := newTestBot()
+	panelConfigTouched := false
+	b.getMusicPanelConfigFn = func(string) (*models.MusicChannel, error) {
+		panelConfigTouched = true
+		t.Fatal("generic interaction route must not enter music panel modal handler")
+		return nil, nil
+	}
+
+	i := &discordInteractionCreate{
+		Interaction: &discordInteraction{
+			Type:      discordInteractionModalSubmit,
+			GuildID:   "guild-1",
+			ChannelID: "channel-1",
+			Member:    &discordMember{User: &discordUser{ID: "user-1"}},
+			Data:      musicPanelModalData{CustomID: musicPanelModalCustomID, Values: map[string]string{"query": "lofi"}, MessageID: "panel-1"},
+		},
+	}
+	b.onInteractionCreate(i)
+
+	if panelConfigTouched {
+		t.Fatal("expected generic music panel modal interaction to be ignored")
+	}
+}
+
 func TestOnInteractionCreateRoutesDeleteStatusFlow(t *testing.T) {
 	b := newTestBot()
 	now := time.Date(2026, time.March, 13, 10, 0, 0, 0, time.UTC)

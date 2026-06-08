@@ -84,6 +84,7 @@ func (d *Database) Migrate() error {
 		{19, "migrations/019_add_tts_role_grant_receipts.sql"},
 		{20, "migrations/020_allow_unconfirmed_tts_fallback_markers.sql"},
 		{21, "migrations/021_add_music_channels.sql"},
+		{22, "migrations/022_add_music_panel_message_id.sql"},
 	}
 
 	appliedCount := 0
@@ -126,16 +127,28 @@ func (d *Database) Migrate() error {
 const incompatibleLocalMigrationHistoryResetGuidance = "reset/recreate the local database so it can be rebuilt from the current migration chain"
 
 func (d *Database) ensureCompatibleLocalMigrationHistory() error {
+	hasMigration22, err := d.isMigrationApplied(22)
+	if err != nil {
+		return err
+	}
 	hasMigration21, err := d.isMigrationApplied(21)
 	if err != nil {
 		return err
 	}
-	if hasMigration21 {
-		hasCurrentMigration21Schema, err := d.hasMusicChannelsSchema()
+	if hasMigration22 {
+		hasCurrentMusicChannelsSchema, err := d.hasMusicChannelsSchema()
 		if err != nil {
 			return err
 		}
-		if !hasCurrentMigration21Schema {
+		if !hasCurrentMusicChannelsSchema {
+			return fmt.Errorf("detected unsupported local schema_migrations history for the current migration chain; %s", incompatibleLocalMigrationHistoryResetGuidance)
+		}
+	} else if hasMigration21 {
+		hasMigration21MusicChannelsSchema, err := d.hasMigration21MusicChannelsSchema()
+		if err != nil {
+			return err
+		}
+		if !hasMigration21MusicChannelsSchema {
 			return fmt.Errorf("detected unsupported local schema_migrations history for the current migration chain; %s", incompatibleLocalMigrationHistoryResetGuidance)
 		}
 	}
@@ -191,6 +204,29 @@ func (d *Database) ensureCompatibleLocalMigrationHistory() error {
 }
 
 func (d *Database) hasMusicChannelsSchema() (bool, error) {
+	hasTable, err := d.tableExists("music_channels")
+	if err != nil {
+		return false, err
+	}
+	if !hasTable {
+		return false, nil
+	}
+
+	requiredColumns := []string{"id", "guild_id", "channel_id", "config_generation", "enabled", "panel_message_id", "panel_repost_after", "created_at", "updated_at"}
+	for _, column := range requiredColumns {
+		hasColumn, err := d.columnExists("music_channels", column)
+		if err != nil {
+			return false, err
+		}
+		if !hasColumn {
+			return false, nil
+		}
+	}
+
+	return true, nil
+}
+
+func (d *Database) hasMigration21MusicChannelsSchema() (bool, error) {
 	hasTable, err := d.tableExists("music_channels")
 	if err != nil {
 		return false, err

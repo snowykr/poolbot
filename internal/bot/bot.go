@@ -463,6 +463,9 @@ func (b *Bot) handleReadyEvent(username, userID string, guildCount int) {
 		logger.Error("Failed to load persistent data: %v", err)
 		b.launchPersistentDataRecovery()
 	}
+	if err := b.reconcilePersistentMusicPanels(); err != nil {
+		logger.Error("Failed to reconcile persistent music panels: %v", err)
+	}
 
 	b.startExpiryWorker()
 }
@@ -478,6 +481,9 @@ func (b *Bot) handleResumedEvent(event *discordResumed) {
 	}
 	logger.Info("Bot resumed Discord gateway session (trace entries: %d)", traceCount)
 
+	if err := b.reconcilePersistentMusicPanels(); err != nil {
+		logger.Error("Failed to reload persistent music panels after resume: %v", err)
+	}
 	if b.ttsAccessAutomaticReconcileDisabled() {
 		return
 	}

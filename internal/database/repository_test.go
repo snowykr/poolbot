@@ -1272,6 +1272,98 @@ func TestUpsertMusicChannelIDIncrementsGenerationOnlyWhenChanged(t *testing.T) {
 	}
 }
 
+func TestMusicPanelMessageIDCASAndChannelChange(t *testing.T) {
+	db := newTestDatabase(t)
+
+	stored, err := db.UpsertMusicChannelID("guild-1", "music-channel-1")
+	if err != nil {
+		t.Fatalf("UpsertMusicChannelID returned error: %v", err)
+	}
+	panelMessageID := "panel-message-1"
+	swapped, err := db.CompareAndSwapMusicPanelMessageID("guild-1", "music-channel-1", stored.ConfigGeneration, nil, &panelMessageID, nil)
+	if err != nil {
+		t.Fatalf("CompareAndSwapMusicPanelMessageID returned error: %v", err)
+	}
+	if !swapped {
+		t.Fatal("expected initial panel message CAS to succeed")
+	}
+
+	loaded, err := db.GetMusicChannelConfig("guild-1")
+	if err != nil {
+		t.Fatalf("GetMusicChannelConfig returned error: %v", err)
+	}
+	if loaded.PanelMessageID == nil || *loaded.PanelMessageID != panelMessageID {
+		t.Fatalf("loaded panel message ID = %v, want %q", loaded.PanelMessageID, panelMessageID)
+	}
+
+	same, err := db.UpsertMusicChannelID("guild-1", "music-channel-1")
+	if err != nil {
+		t.Fatalf("same-channel UpsertMusicChannelID returned error: %v", err)
+	}
+	if same.ConfigGeneration != stored.ConfigGeneration {
+		t.Fatalf("same-channel generation = %d, want %d", same.ConfigGeneration, stored.ConfigGeneration)
+	}
+	if same.PanelMessageID == nil || *same.PanelMessageID != panelMessageID {
+		t.Fatalf("same-channel panel message ID = %v, want %q", same.PanelMessageID, panelMessageID)
+	}
+
+	newPanelMessageID := "panel-message-2"
+	staleExpected := "different-panel"
+	swapped, err = db.CompareAndSwapMusicPanelMessageID("guild-1", "music-channel-1", stored.ConfigGeneration, &staleExpected, &newPanelMessageID, nil)
+	if err != nil {
+		t.Fatalf("stale CompareAndSwapMusicPanelMessageID returned error: %v", err)
+	}
+	if swapped {
+		t.Fatal("expected stale panel message CAS to fail")
+	}
+	loaded, err = db.GetMusicChannelConfig("guild-1")
+	if err != nil {
+		t.Fatalf("GetMusicChannelConfig after stale CAS returned error: %v", err)
+	}
+	if loaded.PanelMessageID == nil || *loaded.PanelMessageID != panelMessageID {
+		t.Fatalf("stale CAS changed panel message ID to %v", loaded.PanelMessageID)
+	}
+
+	changed, err := db.UpsertMusicChannelID("guild-1", "music-channel-2")
+	if err != nil {
+		t.Fatalf("changed-channel UpsertMusicChannelID returned error: %v", err)
+	}
+	if changed.PanelMessageID != nil {
+		t.Fatalf("changed channel preserved stale panel message ID: %v", *changed.PanelMessageID)
+	}
+	if changed.ConfigGeneration != stored.ConfigGeneration+1 {
+		t.Fatalf("changed-channel generation = %d, want %d", changed.ConfigGeneration, stored.ConfigGeneration+1)
+	}
+}
+
+func TestListAllMusicChannelConfigsReturnsEnabledConfiguredRows(t *testing.T) {
+	db := newTestDatabase(t)
+
+	if _, err := db.UpsertMusicChannelID("guild-enabled", "music-channel-1"); err != nil {
+		t.Fatalf("failed to insert enabled music channel: %v", err)
+	}
+	if _, err := db.UpsertMusicChannelID("guild-disabled", "music-channel-2"); err != nil {
+		t.Fatalf("failed to insert disabled candidate music channel: %v", err)
+	}
+	if _, err := db.DB().Exec(`UPDATE music_channels SET enabled = FALSE WHERE guild_id = $1`, "guild-disabled"); err != nil {
+		t.Fatalf("failed to disable music channel: %v", err)
+	}
+	if _, err := db.DB().Exec(`INSERT INTO music_channels (guild_id, channel_id, enabled) VALUES ($1, NULL, TRUE)`, "guild-empty"); err != nil {
+		t.Fatalf("failed to insert empty music channel config: %v", err)
+	}
+
+	configs, err := db.ListAllMusicChannelConfigs()
+	if err != nil {
+		t.Fatalf("ListAllMusicChannelConfigs returned error: %v", err)
+	}
+	if len(configs) != 1 {
+		t.Fatalf("expected one enabled configured music channel, got %d: %+v", len(configs), configs)
+	}
+	if configs[0].GuildID != "guild-enabled" || configs[0].ChannelID == nil || *configs[0].ChannelID != "music-channel-1" {
+		t.Fatalf("unexpected listed music channel: %+v", configs[0])
+	}
+}
+
 func TestUpsertTTSRoleGrantUpdatesExistingGrantState(t *testing.T) {
 	db := newTestDatabase(t)
 

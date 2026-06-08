@@ -185,6 +185,18 @@ func (r *recordingDiscordRuntime) GuildMemberRoleRemove(string, string, string) 
 func (r *recordingDiscordRuntime) ChannelMessages(string, int, string, string, string) ([]*discordMessage, error) {
 	return nil, nil
 }
+func (r *recordingDiscordRuntime) ChannelMessage(string, string) (*discordMessage, error) {
+	return nil, nil
+}
+func (r *recordingDiscordRuntime) CreateChannelMessage(string, discordMessageSpec) (*discordMessage, error) {
+	return nil, nil
+}
+func (r *recordingDiscordRuntime) EditChannelMessage(string, string, discordMessageSpec) (*discordMessage, error) {
+	return nil, nil
+}
+func (r *recordingDiscordRuntime) ClassifyMessageRESTError(err error) discordMessageRESTErrorKind {
+	return classifyDiscordMessageRESTError(err)
+}
 func (r *recordingDiscordRuntime) ChannelMessageDelete(string, string) error {
 	return nil
 }
@@ -17993,6 +18005,7 @@ func newTestBot() *Bot {
 		cleanupTaskStops:              make(map[string]int),
 		guildTTSAccessReconciles:      make(map[string]*guildTTSAccessReconcileState),
 		messageCreateRecoveries:       make(map[string]*messageCreateRecoveryState),
+		musicPanelRefreshes:          make(map[string]*musicPanelRefreshState),
 		timerQueueRecoveries:          make(map[string]*timerQueueRecoveryState),
 		ttsChannelConfigCache:         newTTSChannelConfigCache(),
 		ttsReadinessCache:             newTTSReadinessCache(),

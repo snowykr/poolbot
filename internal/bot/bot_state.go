@@ -33,6 +33,9 @@ type Bot struct {
 	inactiveStartupRestoresMux     sync.Mutex
 	messageCreateRecoveries        map[string]*messageCreateRecoveryState
 	messageCreateRecoveriesMux     sync.Mutex
+	musicPanelEnsureMux            sync.Mutex
+	musicPanelRefreshes            map[string]*musicPanelRefreshState
+	musicPanelRefreshesMux         sync.Mutex
 	persistentDataRecoveries       map[string]*persistentDataRecoveryState
 	persistentDataRecoveriesMux    sync.Mutex
 	timerQueueRecoveries           map[string]*timerQueueRecoveryState
@@ -167,6 +170,10 @@ type Bot struct {
 	enqueueMusicTrackFn                                      func(ctx context.Context, guildID string, track music.Track) error
 	playMusicTrackFn                                         func(ctx context.Context, track music.Track) error
 	upsertMusicChannelIDFn                                   func(guildID, channelID string) error
+	getMusicPanelConfigFn                                    func(guildID string) (*models.MusicChannel, error)
+	listAllMusicChannelConfigsFn                             func() ([]*models.MusicChannel, error)
+	storeMusicPanelMessageIDFn                               func(config *models.MusicChannel, messageID string, repostAfter *time.Time) (bool, error)
+	clearMusicPanelMessageIDFn                               func(config *models.MusicChannel, expected *string) (bool, error)
 	encodeTTSAudioFn                                         func(ctx context.Context, wav []byte) ([]byte, error)
 	parseTTSOpusPacketsFn                                    func(ogg []byte) ([][]byte, error)
 	checkTTSPlaybackPermissionsFn                            func(guildID, channelID string) error

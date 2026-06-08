@@ -1,6 +1,8 @@
 package bot
 
 import (
+	"strings"
+
 	"github.com/disgoorg/disgo"
 	disgobot "github.com/disgoorg/disgo/bot"
 	disgocache "github.com/disgoorg/disgo/cache"
@@ -227,6 +229,7 @@ func bindDisgoBotHandlers(client *disgobot.Client, bot *Bot) {
 			if !bot.handleMessageCreateActivityHandle(&handle) {
 				return
 			}
+			bot.maybeScheduleMusicPanelReposition(&handle)
 			bot.handleTTSIngressHandle(newDisgoTTSIngressMessageHandle(event))
 		},
 		OnApplicationCommandInteraction: func(event *disgoevents.ApplicationCommandInteractionCreate) {
@@ -234,6 +237,26 @@ func bindDisgoBotHandlers(client *disgobot.Client, bot *Bot) {
 				return
 			}
 			bot.handleApplicationCommandInteractionHandle(newDisgoCommandInteractionHandle(event))
+		},
+		OnComponentInteraction: func(event *disgoevents.ComponentInteractionCreate) {
+			if event == nil {
+				return
+			}
+			data := musicPanelComponentDataFromDisgo(event)
+			if !strings.HasPrefix(data.CustomID, "music:") {
+				return
+			}
+			bot.handleMusicPanelComponent(newDisgoComponentInteractionHandle(event), data)
+		},
+		OnModalSubmit: func(event *disgoevents.ModalSubmitInteractionCreate) {
+			if event == nil {
+				return
+			}
+			data := musicPanelModalDataFromDisgo(event)
+			if data.CustomID != musicPanelModalCustomID {
+				return
+			}
+			bot.handleMusicPanelModalSubmit(newDisgoModalSubmitInteractionHandle(event), data)
 		},
 	})
 }

@@ -30,16 +30,47 @@ type Track struct {
 	RequestedBy    string
 	VoiceChannelID string
 	IsLive         bool
+	QueueItemID    string
+}
+
+// PlaybackControl is passed through playback contexts so frame delivery can
+// backpressure while a session is paused without restarting the track.
+type PlaybackControl interface {
+	WaitIfPaused(context.Context) error
+}
+
+type playbackControlContextKey struct{}
+
+// PlaybackControlFromContext returns the session-owned playback gate attached to ctx.
+func PlaybackControlFromContext(ctx context.Context) PlaybackControl {
+	if ctx == nil {
+		return nil
+	}
+	control, _ := ctx.Value(playbackControlContextKey{}).(PlaybackControl)
+	return control
 }
 
 // PlaybackFunc plays a resolved track until completion or context cancellation.
 type PlaybackFunc func(context.Context, Track) error
 
+// SessionEvent reports a guild session state mutation.
+type SessionEvent struct {
+	GuildID  string
+	Snapshot SessionSnapshot
+}
+
+// SessionEventCallback observes state changes. It is invoked after mutation and outside manager locks.
+type SessionEventCallback func(SessionEvent)
+
 // SessionSnapshot captures a guild session's current playback and queued tracks.
 type SessionSnapshot struct {
-	Current *Track
-	Queue   []Track
-	Playing bool
+	Current           *Track
+	Queue             []Track
+	Playing           bool
+	Paused            bool
+	PreviousAvailable bool
+	RestartArmed      bool
+	QueueGeneration   uint64
 }
 
 // SessionManager owns music playback queues for Discord guilds.
@@ -49,6 +80,7 @@ type SessionManager struct {
 	playback        PlaybackFunc
 	maxQueueSize    int
 	playbackTimeout time.Duration
+	eventCallback   SessionEventCallback
 }
 
 type guildSession struct {
@@ -62,6 +94,20 @@ type guildSession struct {
 	generation           uint64
 	skipRequested        bool
 	stopRequested        bool
+	previousRequested    bool
+	paused               bool
+	restartArmed         bool
+	history              []Track
+	returnSlot           *Track
+	previousSlot         *Track
+	queueGeneration      uint64
+	nextQueueItemNumber  uint64
+}
+
+type sessionPlaybackControl struct {
+	manager *SessionManager
+	guildID string
+	session *guildSession
 }
 
 // NewSessionManager creates a music session manager with optional queue and timeout settings.
@@ -96,6 +142,7 @@ func (m *SessionManager) Enqueue(ctx context.Context, guildID string, track Trac
 		return fmt.Errorf("%w: guild id is empty", ErrInvalidTrack)
 	}
 
+	var event *SessionEvent
 	m.mu.Lock()
 	session := m.sessions[normalizedGuildID]
 	if session == nil {
@@ -110,26 +157,36 @@ func (m *SessionManager) Enqueue(ctx context.Context, guildID string, track Trac
 		m.mu.Unlock()
 		return ErrVoiceChannelConflict
 	}
+	if strings.TrimSpace(track.QueueItemID) == "" {
+		session.nextQueueItemNumber++
+		track.QueueItemID = fmt.Sprintf("q-%d", session.nextQueueItemNumber)
+	}
 	if err := session.queue.Enqueue(track); err != nil {
 		session.targetVoiceChannelID = previousTargetVoiceChannelID
 		m.mu.Unlock()
 		return err
 	}
+	session.queueGeneration++
+	event = m.newSessionEventLocked(normalizedGuildID, session)
 	if session.playing {
 		m.mu.Unlock()
+		m.emitEvent(event)
 		return nil
 	}
 	session.generation++
 	session.skipRequested = false
 	session.stopRequested = false
+	session.previousRequested = false
 	generation := session.generation
 	session.playing = true
 	loopCtx, loopCancel := context.WithCancel(ctx)
 	session.loopCancel = loopCancel
 	done := make(chan struct{})
 	session.done = done
+	event = m.newSessionEventLocked(normalizedGuildID, session)
 	m.mu.Unlock()
 
+	m.emitEvent(event)
 	go m.playLoop(loopCtx, normalizedGuildID, session, generation, done)
 	return nil
 }
@@ -150,11 +207,7 @@ func (m *SessionManager) Snapshot(guildID string) SessionSnapshot {
 	if session == nil {
 		return SessionSnapshot{}
 	}
-	return SessionSnapshot{
-		Current: copyTrackPtr(session.current),
-		Queue:   session.queue.Snapshot(),
-		Playing: session.playing,
-	}
+	return m.snapshotLocked(session)
 }
 
 func (m *SessionManager) playLoop(ctx context.Context, guildID string, session *guildSession, generation uint64, done chan struct{}) {
@@ -165,18 +218,39 @@ func (m *SessionManager) playLoop(ctx context.Context, guildID string, session *
 			m.mu.Unlock()
 			return
 		}
-		track, ok := session.queue.popFront()
-		if !ok {
+		if ctx.Err() != nil {
 			session.playing = false
+			session.paused = false
+			session.restartArmed = false
+			session.history = nil
+			session.returnSlot = nil
+			session.previousSlot = nil
+			session.queue.Clear()
+			session.queueGeneration++
 			session.targetVoiceChannelID = ""
+			event := m.newSessionEventLocked(guildID, session)
 			m.mu.Unlock()
+			m.emitEvent(event)
 			return
 		}
-		playCtx, cancel := m.playbackContext(ctx)
+		track, ok := session.nextTrackLocked()
+		if !ok {
+			session.playing = false
+			session.paused = false
+			session.restartArmed = false
+			session.targetVoiceChannelID = ""
+			event := m.newSessionEventLocked(guildID, session)
+			m.mu.Unlock()
+			m.emitEvent(event)
+			return
+		}
+		playCtx, cancel := m.playbackContext(ctx, guildID, session)
 		current := track
 		session.current = &current
 		session.currentCancel = cancel
+		event := m.newSessionEventLocked(guildID, session)
 		m.mu.Unlock()
+		m.emitEvent(event)
 
 		err := m.playback(playCtx, track)
 		cancel()
@@ -189,33 +263,150 @@ func (m *SessionManager) playLoop(ctx context.Context, guildID string, session *
 		}
 		skipped := session.skipRequested
 		stopped := session.stopRequested
+		previousRequested := session.previousRequested
+		finishedTrack := copyTrackValue(session.current)
 		session.current = nil
 		session.currentCancel = nil
 		session.skipRequested = false
+		session.previousRequested = false
 		if stopped {
 			session.stopRequested = false
 			session.playing = false
+			session.paused = false
+			session.restartArmed = false
+			session.history = nil
+			session.returnSlot = nil
+			session.previousSlot = nil
 			session.targetVoiceChannelID = ""
+			event := m.newSessionEventLocked(guildID, session)
 			m.mu.Unlock()
+			m.emitEvent(event)
 			return
 		}
+		if ctx.Err() != nil {
+			session.playing = false
+			session.paused = false
+			session.restartArmed = false
+			session.history = nil
+			session.returnSlot = nil
+			session.previousSlot = nil
+			session.queue.Clear()
+			session.queueGeneration++
+			session.targetVoiceChannelID = ""
+			event := m.newSessionEventLocked(guildID, session)
+			m.mu.Unlock()
+			m.emitEvent(event)
+			return
+		}
+		if finishedTrack != nil && !previousRequested {
+			session.addHistoryLocked(*finishedTrack)
+			session.restartArmed = false
+		}
+		if skipped && !previousRequested {
+			session.restartArmed = false
+		}
 		if err != nil && !skipped {
-			if session.queue.empty() {
+			if session.queue.empty() && session.returnSlot == nil && session.previousSlot == nil {
 				session.playing = false
+				session.paused = false
+				session.restartArmed = false
 				session.targetVoiceChannelID = ""
+				event := m.newSessionEventLocked(guildID, session)
 				m.mu.Unlock()
+				m.emitEvent(event)
 				return
 			}
 		}
+		event = m.newSessionEventLocked(guildID, session)
 		m.mu.Unlock()
+		m.emitEvent(event)
 	}
 }
 
-func (m *SessionManager) playbackContext(ctx context.Context) (context.Context, context.CancelFunc) {
+func (m *SessionManager) playbackContext(ctx context.Context, guildID string, session *guildSession) (context.Context, context.CancelFunc) {
 	if m.playbackTimeout == unlimitedPlaybackTime {
-		return context.WithCancel(ctx)
+		return context.WithCancel(context.WithValue(ctx, playbackControlContextKey{}, &sessionPlaybackControl{manager: m, guildID: guildID, session: session}))
 	}
-	return context.WithTimeout(ctx, m.playbackTimeout)
+	controlCtx := context.WithValue(ctx, playbackControlContextKey{}, &sessionPlaybackControl{manager: m, guildID: guildID, session: session})
+	return context.WithTimeout(controlCtx, m.playbackTimeout)
+}
+
+func (c *sessionPlaybackControl) WaitIfPaused(ctx context.Context) error {
+	if c == nil || c.manager == nil || c.session == nil {
+		return nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	for {
+		c.manager.mu.Lock()
+		paused := c.manager.sessions[c.guildID] == c.session && c.session.paused
+		c.manager.mu.Unlock()
+		if !paused {
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(5 * time.Millisecond):
+		}
+	}
+}
+
+func (s *guildSession) nextTrackLocked() (Track, bool) {
+	if s.previousSlot != nil {
+		track := *s.previousSlot
+		s.previousSlot = nil
+		return track, true
+	}
+	if s.returnSlot != nil {
+		track := *s.returnSlot
+		s.returnSlot = nil
+		return track, true
+	}
+	track, ok := s.queue.popFront()
+	if ok {
+		s.queueGeneration++
+	}
+	return track, ok
+}
+
+func (s *guildSession) addHistoryLocked(track Track) {
+	if strings.TrimSpace(track.URL) == "" {
+		return
+	}
+	s.history = append(s.history, track)
+	if len(s.history) > 25 {
+		s.history = append([]Track(nil), s.history[len(s.history)-25:]...)
+	}
+}
+
+func (m *SessionManager) snapshotLocked(session *guildSession) SessionSnapshot {
+	return SessionSnapshot{
+		Current:           copyTrackPtr(session.current),
+		Queue:             session.queue.Snapshot(),
+		Playing:           session.playing,
+		Paused:            session.paused,
+		PreviousAvailable: len(session.history) > 0 || session.current != nil,
+		RestartArmed:      session.restartArmed,
+		QueueGeneration:   session.queueGeneration,
+	}
+}
+
+func (m *SessionManager) newSessionEventLocked(guildID string, session *guildSession) *SessionEvent {
+	if m.eventCallback == nil {
+		return nil
+	}
+	snapshot := m.snapshotLocked(session)
+	return &SessionEvent{GuildID: guildID, Snapshot: snapshot}
+}
+
+func (m *SessionManager) emitEvent(event *SessionEvent) {
+	if m == nil || event == nil || m.eventCallback == nil {
+		return
+	}
+	callback := m.eventCallback
+	go callback(*event)
 }
 
 func copyTrackPtr(track *Track) *Track {
@@ -226,9 +417,13 @@ func copyTrackPtr(track *Track) *Track {
 	return &copied
 }
 
+func copyTrackValue(track *Track) *Track {
+	return copyTrackPtr(track)
+}
+
 func validateTrack(track Track) error {
 	if strings.TrimSpace(track.URL) == "" {
-		return fmt.Errorf("%w: url is empty", ErrInvalidTrack)
+		return ErrInvalidTrack
 	}
 	return nil
 }

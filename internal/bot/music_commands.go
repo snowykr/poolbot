@@ -25,14 +25,31 @@ const (
 	musicMaxTrackDuration    = 2 * time.Hour
 )
 
+const (
+	musicPanelFullQueueMessage    = "대기열이 25곡으로 가득 차서 추가할 수 없습니다."
+	musicPanelMissingVoiceMessage = "먼저 음성 채널에 들어가 주세요."
+	musicPanelStaleStateMessage   = "음악 패널 상태가 변경되었습니다. 다시 시도해 주세요."
+	musicPanelWrongChannelMessage = "설정된 음악 채널의 패널에서만 사용할 수 있습니다."
+	musicPanelUnauthorizedMessage = "현재 음악 음성 채널에 있는 사용자만 조작할 수 있습니다."
+)
+
 var (
-	errMusicLiveTrackUnsupported = errors.New("music live track unsupported")
-	errMusicTrackTooLong         = errors.New("music track exceeds maximum duration")
+	errMusicLiveTrackUnsupported      = errors.New("music live track unsupported")
+	errMusicMetadataResolutionPending = errors.New("music metadata resolution already in progress")
+	errMusicTrackTooLong              = errors.New("music track exceeds maximum duration")
 )
 
 type musicResolveRequest struct {
 	Query         string
 	RequestedByID string
+}
+
+type musicAddTrackRequest struct {
+	GuildID        string
+	UserID         string
+	VoiceChannelID string
+	Query          string
+	Source         string
 }
 
 func (b *Bot) handleMusicCommandInvocationHandle(handle commandInteractionHandle, ctx poolBotInteractionContext, invocation poolBotCommandInvocation) {
@@ -71,12 +88,21 @@ func (b *Bot) handleMusicChannelCommandHandle(handle commandInteractionHandle, c
 		b.followUpWithEmbedHandle(handle, "❌ 오류", "채널을 찾을 수 없습니다.", musicCommandErrorColor)
 		return
 	}
+	previousConfig, _ := b.getMusicPanelConfig(channel.GuildID)
 	if err := b.upsertMusicChannelID(channel.GuildID, channel.ID); err != nil {
 		logger.Error("Failed to save music channel config for guild %s: %v", channel.GuildID, err)
 		b.followUpWithEmbedHandle(handle, "❌ 오류", "음악 채널 설정을 저장하지 못했습니다.", musicCommandErrorColor)
 		return
 	}
 
+	if _, err := b.ensureMusicPanel(channel.GuildID); err != nil {
+		logger.Warn("Failed to ensure music panel for guild %s: %v", channel.GuildID, err)
+	}
+	if previousConfig != nil && previousConfig.ChannelID != nil && strings.TrimSpace(*previousConfig.ChannelID) != strings.TrimSpace(channel.ID) && previousConfig.PanelMessageID != nil && strings.TrimSpace(*previousConfig.PanelMessageID) != "" {
+		if runtime := b.resolveDiscordRuntime(); runtime != nil {
+			_ = runtime.ChannelMessageDelete(strings.TrimSpace(*previousConfig.ChannelID), strings.TrimSpace(*previousConfig.PanelMessageID))
+		}
+	}
 	b.followUpWithEmbedHandle(handle, "🎵 음악 채널 설정 완료", fmt.Sprintf("**선택한 채널**: %s\n\n설정이 저장되었습니다.", channel.Mention()), musicCommandColor)
 }
 
@@ -98,47 +124,87 @@ func (b *Bot) handleMusicPlayCommandHandle(handle commandInteractionHandle, ctx 
 	if err := b.respondInteractionDeferredHandle(handle); err != nil {
 		return
 	}
-	if !b.musicPlaybackConfigured() {
-		b.followUpWithEmbedHandle(handle, "❌ 오류", "음악 재생 봇이 설정되어 있지 않습니다. MUSIC_DISCORD_TOKEN을 설정해 주세요.", musicCommandErrorColor)
+	commandCtx, cancel := context.WithTimeout(b.musicCommandContext(), musicMetadataTimeout)
+	defer cancel()
+	track, err := b.addMusicTrack(commandCtx, musicAddTrackRequest{
+		GuildID:        ctx.GuildID,
+		UserID:         ctx.MemberUserID,
+		VoiceChannelID: voiceChannelID,
+		Query:          req.Query,
+		Source:         "command",
+	})
+	if err != nil {
+		b.followUpWithEmbedHandle(handle, "❌ 오류", musicAddTrackErrorMessage(err), musicCommandErrorColor)
 		return
 	}
-	if err := b.canAcceptMusicTrack(ctx.GuildID, voiceChannelID); err != nil {
-		b.followUpWithEmbedHandle(handle, "❌ 오류", musicAdmissionErrorMessage(err), musicCommandErrorColor)
-		return
+	b.followUpWithEmbedHandle(handle, "🎵 대기열 추가", track.Title, musicCommandColor)
+}
+
+func (b *Bot) addMusicTrack(ctx context.Context, req musicAddTrackRequest) (music.Track, error) {
+	guildID := strings.TrimSpace(req.GuildID)
+	userID := strings.TrimSpace(req.UserID)
+	voiceChannelID := strings.TrimSpace(req.VoiceChannelID)
+	query := strings.TrimSpace(req.Query)
+	if guildID == "" {
+		return music.Track{}, fmt.Errorf("music guild id is empty")
 	}
-	releaseMetadataResolution, ok := b.reserveMusicMetadataResolution(ctx.GuildID)
+	if voiceChannelID == "" {
+		return music.Track{}, fmt.Errorf("music voice channel id is empty")
+	}
+	if err := b.canAcceptMusicTrack(guildID, voiceChannelID); err != nil {
+		return music.Track{}, err
+	}
+	releaseMetadataResolution, ok := b.reserveMusicMetadataResolution(guildID)
 	if !ok {
-		b.followUpWithEmbedHandle(handle, "❌ 오류", "노래 정보를 가져오는 중입니다. 잠시 후 다시 시도해 주세요.", musicCommandErrorColor)
-		return
+		return music.Track{}, errMusicMetadataResolutionPending
 	}
 	defer releaseMetadataResolution()
 
-	commandCtx, cancel := context.WithTimeout(b.musicCommandContext(), musicMetadataTimeout)
-	defer cancel()
 	metadataStartedAt := time.Now()
-	queryKind := musicQueryLogKind(req.Query)
-	queryFingerprint := musicQueryFingerprint(req.Query)
-	logger.Info("event=%q action=%q outcome=%q guild_id=%q user_id=%q voice_channel_id=%q query_kind=%q query_length=%q query_fingerprint=%q", "music_command", "play", "metadata_start", ctx.GuildID, ctx.MemberUserID, voiceChannelID, queryKind, fmt.Sprintf("%d", len(strings.TrimSpace(req.Query))), queryFingerprint)
-	track, err := b.resolveMusicTrack(commandCtx, musicResolveRequest{Query: req.Query, RequestedByID: ctx.MemberUserID})
+	queryKind := musicQueryLogKind(query)
+	queryFingerprint := musicQueryFingerprint(query)
+	logger.Info("event=%q action=%q outcome=%q guild_id=%q user_id=%q voice_channel_id=%q query_kind=%q query_length=%q query_fingerprint=%q", "music_command", "play", "metadata_start", guildID, userID, voiceChannelID, queryKind, fmt.Sprintf("%d", len(query)), queryFingerprint)
+	track, err := b.resolveMusicTrack(ctx, musicResolveRequest{Query: query, RequestedByID: userID})
 	if err != nil {
 		durationMS := time.Since(metadataStartedAt).Milliseconds()
-		logger.Warn("event=%q action=%q outcome=%q guild_id=%q user_id=%q voice_channel_id=%q query_kind=%q query_fingerprint=%q duration_ms=%q error=%q", "music_command", "play", "metadata_failure", ctx.GuildID, ctx.MemberUserID, voiceChannelID, queryKind, queryFingerprint, fmt.Sprintf("%d", durationMS), sanitizeMusicCommandErrorForLog(err, req.Query))
-		b.followUpWithEmbedHandle(handle, "❌ 오류", musicMetadataErrorMessage(err), musicCommandErrorColor)
-		return
+		logger.Warn("event=%q action=%q outcome=%q guild_id=%q user_id=%q voice_channel_id=%q query_kind=%q query_fingerprint=%q duration_ms=%q error=%q", "music_command", "play", "metadata_failure", guildID, userID, voiceChannelID, queryKind, queryFingerprint, fmt.Sprintf("%d", durationMS), sanitizeMusicCommandErrorForLog(err, query))
+		return music.Track{}, err
 	}
 	if err := validateMusicTrackPolicy(track); err != nil {
-		b.followUpWithEmbedHandle(handle, "❌ 오류", musicTrackPolicyErrorMessage(err), musicCommandErrorColor)
-		return
+		return music.Track{}, err
 	}
-	track.RequestedByID = strings.TrimSpace(ctx.MemberUserID)
-	track.GuildID = strings.TrimSpace(ctx.GuildID)
+	track.RequestedByID = userID
+	track.GuildID = guildID
 	track.VoiceChannelID = voiceChannelID
-	if err := b.enqueueMusicTrack(b.musicPlaybackContext(), ctx.GuildID, track); err != nil {
-		b.followUpWithEmbedHandle(handle, "❌ 오류", musicAdmissionErrorMessage(err), musicCommandErrorColor)
-		return
+	if err := b.enqueueMusicTrack(b.musicPlaybackContext(), guildID, track); err != nil {
+		return music.Track{}, err
 	}
-	logger.Info("event=%q action=%q outcome=%q guild_id=%q user_id=%q voice_channel_id=%q query_kind=%q query_fingerprint=%q duration_ms=%q", "music_command", "play", "queued", ctx.GuildID, ctx.MemberUserID, voiceChannelID, queryKind, queryFingerprint, fmt.Sprintf("%d", time.Since(metadataStartedAt).Milliseconds()))
-	b.followUpWithEmbedHandle(handle, "🎵 대기열 추가", track.Title, musicCommandColor)
+	logger.Info("event=%q action=%q outcome=%q guild_id=%q user_id=%q voice_channel_id=%q query_kind=%q query_fingerprint=%q duration_ms=%q", "music_command", "play", "queued", guildID, userID, voiceChannelID, queryKind, queryFingerprint, fmt.Sprintf("%d", time.Since(metadataStartedAt).Milliseconds()))
+	return track, nil
+}
+
+func musicAddTrackErrorMessage(err error) string {
+	switch {
+	case errors.Is(err, errMusicMetadataResolutionPending):
+		return "노래 정보를 가져오는 중입니다. 잠시 후 다시 시도해 주세요."
+	case errors.Is(err, errMusicLiveTrackUnsupported), errors.Is(err, errMusicTrackTooLong):
+		return musicTrackPolicyErrorMessage(err)
+	case errors.Is(err, music.ErrQueueFull), errors.Is(err, music.ErrVoiceChannelConflict), errors.Is(err, errMusicDiscordTokenUnconfigured), errors.Is(err, errMusicDisgoVoiceManagerUnavailable):
+		return musicAdmissionErrorMessage(err)
+	default:
+		return musicMetadataErrorMessage(err)
+	}
+}
+
+func musicPanelAdmissionErrorMessage(err error) string {
+	switch {
+	case errors.Is(err, music.ErrQueueFull):
+		return musicPanelFullQueueMessage
+	case errors.Is(err, errMusicDiscordTokenUnconfigured):
+		return musicAdmissionErrorMessage(err)
+	default:
+		return musicAddTrackErrorMessage(err)
+	}
 }
 
 func (b *Bot) musicCommandContext() context.Context {

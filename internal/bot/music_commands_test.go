@@ -496,6 +496,14 @@ func TestMusicCommandPlayBoundsConcurrentMetadataResolution(t *testing.T) {
 	b.enqueueMusicTrackFn = func(context.Context, string, music.Track) error {
 		return nil
 	}
+	type followUp struct {
+		title       string
+		description string
+	}
+	followUps := make(chan followUp, 2)
+	b.followUpWithEmbedHandleFn = func(_ commandInteractionHandle, gotTitle, gotDescription string, _ int) {
+		followUps <- followUp{title: gotTitle, description: gotDescription}
+	}
 
 	var resolveCalls atomic.Int32
 	firstResolverEntered := make(chan struct{})
@@ -527,6 +535,15 @@ func TestMusicCommandPlayBoundsConcurrentMetadataResolution(t *testing.T) {
 	runMusicPlayCommand(t, b, "guild-1", "user-2", "second")
 	if got := resolveCalls.Load(); got != 1 {
 		t.Fatalf("resolver calls = %d, want one in-flight metadata resolution per guild", got)
+	}
+	var secondFollowUp followUp
+	select {
+	case secondFollowUp = <-followUps:
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for second concurrent play followup")
+	}
+	if secondFollowUp.title != "❌ 오류" || secondFollowUp.description != "노래 정보를 가져오는 중입니다. 잠시 후 다시 시도해 주세요." {
+		t.Fatalf("second concurrent play followup = %q/%q, want metadata retry guidance", secondFollowUp.title, secondFollowUp.description)
 	}
 
 	close(releaseFirstResolver)

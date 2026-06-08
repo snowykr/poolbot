@@ -53,16 +53,114 @@ func (m *SessionManager) CurrentTargetVoiceChannelID(guildID string) string {
 }
 
 // Skip cancels the current guild track and continues with the next queued track.
-func (m *SessionManager) Skip(guildID string) bool {
+func (m *SessionManager) Skip(guildID string) bool { return m.Next(guildID) }
+
+// Next cancels the current guild track and continues with the next queued track.
+func (m *SessionManager) Next(guildID string) bool {
 	if m == nil {
 		return false
 	}
-	cancel := m.markCurrentControl(guildID, true)
+	cancel, event := m.markCurrentControl(guildID, true, false)
 	if cancel == nil {
 		return false
 	}
+	m.emitEvent(event)
 	cancel()
 	return true
+}
+
+// Previous restarts current playback on first press, then plays previous history on the next armed press.
+func (m *SessionManager) Previous(guildID string) bool {
+	if m == nil {
+		return false
+	}
+	normalizedGuildID := strings.TrimSpace(guildID)
+	if normalizedGuildID == "" {
+		return false
+	}
+	m.mu.Lock()
+	session := m.sessions[normalizedGuildID]
+	if session == nil || session.current == nil || session.currentCancel == nil {
+		m.mu.Unlock()
+		return false
+	}
+	current := *session.current
+	if session.restartArmed && len(session.history) > 0 {
+		previousIndex := len(session.history) - 1
+		previous := session.history[previousIndex]
+		session.history = session.history[:previousIndex]
+		session.previousSlot = &previous
+		session.returnSlot = &current
+	} else {
+		session.returnSlot = &current
+		session.restartArmed = true
+	}
+	session.previousRequested = true
+	session.skipRequested = true
+	cancel := session.currentCancel
+	event := m.newSessionEventLocked(normalizedGuildID, session)
+	m.mu.Unlock()
+	m.emitEvent(event)
+	cancel()
+	return true
+}
+
+// TogglePause toggles paused playback for the current guild track.
+func (m *SessionManager) TogglePause(guildID string) (paused bool, changed bool) {
+	if m == nil {
+		return false, false
+	}
+	normalizedGuildID := strings.TrimSpace(guildID)
+	if normalizedGuildID == "" {
+		return false, false
+	}
+	m.mu.Lock()
+	session := m.sessions[normalizedGuildID]
+	if session == nil || session.current == nil {
+		m.mu.Unlock()
+		return false, false
+	}
+	session.paused = !session.paused
+	session.restartArmed = false
+	paused = session.paused
+	event := m.newSessionEventLocked(normalizedGuildID, session)
+	m.mu.Unlock()
+	m.emitEvent(event)
+	return paused, true
+}
+
+// Pause pauses current playback without losing position.
+func (m *SessionManager) Pause(guildID string) bool {
+	paused, changed := m.setPaused(guildID, true)
+	return changed && paused
+}
+
+// Resume resumes paused playback.
+func (m *SessionManager) Resume(guildID string) bool {
+	paused, changed := m.setPaused(guildID, false)
+	return changed && !paused
+}
+
+func (m *SessionManager) setPaused(guildID string, paused bool) (bool, bool) {
+	if m == nil {
+		return false, false
+	}
+	normalizedGuildID := strings.TrimSpace(guildID)
+	if normalizedGuildID == "" {
+		return false, false
+	}
+	m.mu.Lock()
+	session := m.sessions[normalizedGuildID]
+	if session == nil || session.current == nil || session.paused == paused {
+		m.mu.Unlock()
+		return paused, false
+	}
+	session.paused = paused
+	session.restartArmed = false
+	event := m.newSessionEventLocked(normalizedGuildID, session)
+	m.mu.Unlock()
+	m.emitEvent(event)
+	return paused, true
 }
 
 // Stop cancels guild playback and clears the pending queue.
@@ -94,7 +192,14 @@ func (m *SessionManager) Stop(guildID string) bool {
 	}
 	session.stopRequested = true
 	session.skipRequested = false
+	session.previousRequested = false
+	session.paused = false
+	session.restartArmed = false
+	session.history = nil
+	session.returnSlot = nil
+	session.previousSlot = nil
 	session.queue.Clear()
+	session.queueGeneration++
 	cancel := session.currentCancel
 	if cancel == nil {
 		cancel = session.loopCancel
@@ -107,7 +212,9 @@ func (m *SessionManager) Stop(guildID string) bool {
 		session.loopCancel = nil
 		session.targetVoiceChannelID = ""
 	}
+	event := m.newSessionEventLocked(normalizedGuildID, session)
 	m.mu.Unlock()
+	m.emitEvent(event)
 
 	if cancel != nil {
 		cancel()
@@ -123,12 +230,26 @@ func (m *SessionManager) Shutdown() {
 	}
 
 	m.mu.Lock()
-	cancels := make([]context.CancelFunc, 0, len(m.sessions))
+	cancels := make([]context.CancelFunc, 0, len(m.sessions)*2)
 	doneChannels := make([]chan struct{}, 0, len(m.sessions))
 	for _, session := range m.sessions {
+		if session == nil {
+			continue
+		}
+		session.stopRequested = true
+		session.skipRequested = false
+		session.previousRequested = false
+		session.paused = false
+		session.restartArmed = false
+		session.history = nil
+		session.returnSlot = nil
+		session.previousSlot = nil
+		session.queue.Clear()
+		session.queueGeneration++
 		if session.currentCancel != nil {
 			cancels = append(cancels, session.currentCancel)
-		} else if session.loopCancel != nil {
+		}
+		if session.loopCancel != nil {
 			cancels = append(cancels, session.loopCancel)
 		}
 		if session.done != nil {
@@ -149,21 +270,25 @@ func (m *SessionManager) Shutdown() {
 	m.mu.Unlock()
 }
 
-func (m *SessionManager) markCurrentControl(guildID string, skip bool) context.CancelFunc {
+func (m *SessionManager) markCurrentControl(guildID string, skip bool, previous bool) (context.CancelFunc, *SessionEvent) {
 	normalizedGuildID := strings.TrimSpace(guildID)
 	if normalizedGuildID == "" {
-		return nil
+		return nil, nil
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	session := m.sessions[normalizedGuildID]
 	if session == nil || session.currentCancel == nil {
-		return nil
+		return nil, nil
 	}
 	if skip {
 		session.skipRequested = true
 	}
-	return session.currentCancel
+	if !previous {
+		session.restartArmed = false
+	}
+	session.previousRequested = previous
+	return session.currentCancel, m.newSessionEventLocked(normalizedGuildID, session)
 }
 
 func waitSessionDone(done <-chan struct{}) {

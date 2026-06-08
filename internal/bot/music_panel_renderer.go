@@ -1,0 +1,81 @@
+package bot
+
+import (
+	"fmt"
+	"strings"
+	"unicode/utf8"
+
+	"poolbot/internal/music"
+)
+
+func renderMusicPanelMessageWithConfig(snapshot music.SessionSnapshot) discordMessageSpec {
+	embed := discordEmbedSpec{Title: "🎵 음악", Description: "현재 재생 중인 음악이 없습니다.", Color: musicCommandColor}
+	if snapshot.Current != nil {
+		embed.Title = nonEmpty(snapshot.Current.Title, "🎵 음악")
+		embed.Description = "현재 재생 중"
+		embed.URL = snapshot.Current.URL
+		embed.Thumbnail = snapshot.Current.Thumbnail
+		if snapshot.Paused {
+			embed.Description = "일시정지됨"
+		}
+		embed.Fields = []discordEmbedFieldSpec{
+			{Name: "길이", Value: nonEmpty(snapshot.Current.Duration, "알 수 없음"), Inline: true},
+			{Name: "업로더", Value: nonEmpty(snapshot.Current.Uploader, "알 수 없음"), Inline: true},
+			{Name: "신청자", Value: requesterMention(snapshot.Current.RequestedByID, snapshot.Current.RequestedBy), Inline: true},
+			{Name: "대기열", Value: fmt.Sprintf("%d곡", len(snapshot.Queue)), Inline: true},
+		}
+	}
+	previousDisabled := snapshot.Current == nil
+	playDisabled := snapshot.Current == nil
+	stopDisabled := snapshot.Current == nil
+	nextDisabled := snapshot.Current == nil && len(snapshot.Queue) == 0
+	playEmoji := "⏸️"
+	if snapshot.Paused {
+		playEmoji = "▶️"
+	}
+	components := []discordActionRowSpec{
+		{Buttons: []discordButtonSpec{
+			{CustomID: "music:ctrl:prev", Emoji: "⏮️", Style: discordButtonStyleSecondary, Disabled: previousDisabled},
+			{CustomID: "music:ctrl:toggle", Emoji: playEmoji, Style: discordButtonStylePrimary, Disabled: playDisabled},
+			{CustomID: "music:ctrl:stop", Emoji: "⏹️", Style: discordButtonStyleDanger, Disabled: stopDisabled},
+			{CustomID: "music:ctrl:next", Emoji: "⏭️", Style: discordButtonStyleSecondary, Disabled: nextDisabled},
+		}},
+		{Buttons: []discordButtonSpec{{CustomID: musicPanelAddCustomID, Label: "음악 추가", Style: discordButtonStyleSuccess}}},
+	}
+	selectSpec := discordStringSelectSpec{CustomID: fmt.Sprintf("music:queue:%d", snapshot.QueueGeneration), Placeholder: "대기열", MinValues: 1, MaxValues: 1, Disabled: len(snapshot.Queue) == 0}
+	for _, track := range snapshot.Queue {
+		if len(selectSpec.Options) >= 25 {
+			break
+		}
+		value := fmt.Sprintf("%d:%s", snapshot.QueueGeneration, nonEmpty(track.QueueItemID, track.URL))
+		selectSpec.Options = append(selectSpec.Options, discordStringSelectOptionSpec{Label: truncateDiscordText(nonEmpty(track.Title, track.URL), 100), Value: truncateDiscordText(value, 100), Description: truncateDiscordText(queueOptionDescription(track), 100)})
+	}
+	if len(selectSpec.Options) == 0 {
+		selectSpec.Options = append(selectSpec.Options, discordStringSelectOptionSpec{Label: "대기열 없음", Value: "empty"})
+	}
+	components = append(components, discordActionRowSpec{StringSelect: &selectSpec})
+	return discordMessageSpec{Embeds: []discordEmbedSpec{embed}, Components: components}
+}
+
+func nonEmpty(value, fallback string) string {
+	if strings.TrimSpace(value) == "" {
+		return fallback
+	}
+	return strings.TrimSpace(value)
+}
+func requesterMention(id, fallback string) string {
+	if strings.TrimSpace(id) != "" {
+		return "<@" + strings.TrimSpace(id) + ">"
+	}
+	return nonEmpty(fallback, "알 수 없음")
+}
+func queueOptionDescription(track music.Track) string {
+	return strings.TrimSpace(strings.Join([]string{track.Duration, track.Uploader, track.RequestedBy}, " "))
+}
+func truncateDiscordText(value string, limit int) string {
+	if limit <= 0 || utf8.RuneCountInString(value) <= limit {
+		return value
+	}
+	r := []rune(value)
+	return string(r[:limit-1]) + "…"
+}

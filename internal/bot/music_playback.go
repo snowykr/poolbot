@@ -8,6 +8,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"poolbot/internal/music"
 )
 
 const musicPlaybackFrameDuration = 20 * time.Millisecond
@@ -128,9 +130,19 @@ func sendMusicOpusPackets(ctx context.Context, conn voiceConnection, packets [][
 		if isOggOpusHeaderPacket(packet) {
 			continue
 		}
+		if control := music.PlaybackControlFromContext(ctx); control != nil {
+			if err := control.WaitIfPaused(ctx); err != nil {
+				return sentNow, err
+			}
+		}
 		if sentPackets+sentNow > 0 {
 			if err := currentMusicPlaybackFrameWait()(ctx, musicPlaybackFrameDuration); err != nil {
 				return sentNow, err
+			}
+			if control := music.PlaybackControlFromContext(ctx); control != nil {
+				if err := control.WaitIfPaused(ctx); err != nil {
+					return sentNow, err
+				}
 			}
 		}
 		if sentPackets+sentNow == 0 && !handlesOwnSpeaking {

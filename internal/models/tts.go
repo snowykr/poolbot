@@ -42,19 +42,23 @@ type TTSChannelConfig struct {
 
 // MusicChannel stores the persisted guild-scoped music text-channel configuration.
 type MusicChannel struct {
-	ID               int64     `db:"id"`
-	GuildID          string    `db:"guild_id"`
-	ChannelID        *string   `db:"channel_id"`
-	ConfigGeneration int64     `db:"config_generation"`
-	Enabled          bool      `db:"enabled"`
-	CreatedAt        time.Time `db:"created_at"`
-	UpdatedAt        time.Time `db:"updated_at"`
+	ID               int64      `db:"id"`
+	GuildID          string     `db:"guild_id"`
+	ChannelID        *string    `db:"channel_id"`
+	PanelMessageID   *string    `db:"panel_message_id"`
+	PanelRepostAfter *time.Time `db:"panel_repost_after"`
+	ConfigGeneration int64      `db:"config_generation"`
+	Enabled          bool       `db:"enabled"`
+	CreatedAt        time.Time  `db:"created_at"`
+	UpdatedAt        time.Time  `db:"updated_at"`
 }
 
 // MusicChannelConfig stores runtime input for music channel configuration.
 type MusicChannelConfig struct {
 	GuildID          string
 	ChannelID        *string
+	PanelMessageID   *string
+	PanelRepostAfter *time.Time
 	ConfigGeneration int64
 	Enabled          bool
 }

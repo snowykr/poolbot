@@ -20,6 +20,10 @@ type discordRuntime interface {
 	GuildMemberRoleAdd(guildID, userID, roleID string) error
 	GuildMemberRoleRemove(guildID, userID, roleID string) error
 	ChannelMessages(channelID string, limit int, beforeID, afterID, aroundID string) ([]*discordMessage, error)
+	ChannelMessage(channelID, messageID string) (*discordMessage, error)
+	CreateChannelMessage(channelID string, spec discordMessageSpec) (*discordMessage, error)
+	EditChannelMessage(channelID, messageID string, spec discordMessageSpec) (*discordMessage, error)
+	ClassifyMessageRESTError(error) discordMessageRESTErrorKind
 	ChannelMessageDelete(channelID, messageID string) error
 	ChannelMessagesBulkDelete(channelID string, messageIDs []string) error
 }
@@ -239,6 +243,63 @@ func (r *disgoRuntime) ChannelMessages(channelID string, limit int, beforeID, af
 		return nil, err
 	}
 	return newDiscordMessagesFromDisgo(messages), nil
+}
+
+func (r *disgoRuntime) ChannelMessage(channelID, messageID string) (*discordMessage, error) {
+	cID, err := parseDisgoSnowflake(channelID)
+	if err != nil {
+		return nil, err
+	}
+	mID, err := parseDisgoSnowflake(messageID)
+	if err != nil {
+		return nil, err
+	}
+	if r == nil || r.client == nil || r.client.Rest == nil {
+		return nil, fmt.Errorf("disgo rest is unavailable")
+	}
+	message, err := r.client.Rest.GetMessage(cID, mID)
+	if err != nil {
+		return nil, err
+	}
+	return newDiscordMessageFromDisgo(*message), nil
+}
+
+func (r *disgoRuntime) CreateChannelMessage(channelID string, spec discordMessageSpec) (*discordMessage, error) {
+	cID, err := parseDisgoSnowflake(channelID)
+	if err != nil {
+		return nil, err
+	}
+	if r == nil || r.client == nil || r.client.Rest == nil {
+		return nil, fmt.Errorf("disgo rest is unavailable")
+	}
+	message, err := r.client.Rest.CreateMessage(cID, spec.disgoMessageCreate())
+	if err != nil {
+		return nil, err
+	}
+	return newDiscordMessageFromDisgo(*message), nil
+}
+
+func (r *disgoRuntime) EditChannelMessage(channelID, messageID string, spec discordMessageSpec) (*discordMessage, error) {
+	cID, err := parseDisgoSnowflake(channelID)
+	if err != nil {
+		return nil, err
+	}
+	mID, err := parseDisgoSnowflake(messageID)
+	if err != nil {
+		return nil, err
+	}
+	if r == nil || r.client == nil || r.client.Rest == nil {
+		return nil, fmt.Errorf("disgo rest is unavailable")
+	}
+	message, err := r.client.Rest.UpdateMessage(cID, mID, spec.disgoMessageUpdate())
+	if err != nil {
+		return nil, err
+	}
+	return newDiscordMessageFromDisgo(*message), nil
+}
+
+func (r *disgoRuntime) ClassifyMessageRESTError(err error) discordMessageRESTErrorKind {
+	return classifyDiscordMessageRESTError(err)
 }
 
 func (r *disgoRuntime) ChannelMessageDelete(channelID, messageID string) error {

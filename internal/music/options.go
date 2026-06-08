@@ -3,7 +3,7 @@ package music
 import "time"
 
 const (
-	defaultMaxQueueSize     = 32
+	defaultMaxQueueSize     = 25
 	defaultPlaybackTimeout  = 2*time.Hour + time.Minute
 	unlimitedPlaybackTime   = 0
 	unlimitedMusicQueueSize = 0
@@ -23,5 +23,12 @@ func WithMaxQueueSize(size int) SessionOption {
 func WithPlaybackTimeout(timeout time.Duration) SessionOption {
 	return func(manager *SessionManager) {
 		manager.playbackTimeout = timeout
+	}
+}
+
+// WithEventCallback registers a callback for session state changes.
+func WithEventCallback(callback SessionEventCallback) SessionOption {
+	return func(manager *SessionManager) {
+		manager.eventCallback = callback
 	}
 }
