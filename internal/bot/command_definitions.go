@@ -114,7 +114,7 @@ func musicCommandGroupDefinition() commandOptionSpec {
 	return commandOptionSpec{
 		Type:        commandOptionTypeSubCommandGroup,
 		Name:        "음악",
-		Description: "음악 재생을 제어합니다.",
+		Description: "음악 채널과 패널을 설정합니다.",
 		Options: []commandOptionSpec{
 			{
 				Type:        commandOptionTypeSubCommand,
@@ -129,39 +129,6 @@ func musicCommandGroupDefinition() commandOptionSpec {
 						ChannelTypes: []commandChannelType{commandChannelTypeGuildText},
 					},
 				},
-			},
-			{
-				Type:        commandOptionTypeSubCommand,
-				Name:        "재생",
-				Description: "YouTube 음악을 검색하거나 URL로 재생합니다.",
-				Options: []commandOptionSpec{
-					{
-						Type:        commandOptionTypeString,
-						Name:        "검색어",
-						Description: "재생할 노래 검색어 또는 YouTube URL을 입력하세요.",
-						Required:    true,
-					},
-				},
-			},
-			{
-				Type:        commandOptionTypeSubCommand,
-				Name:        "정지",
-				Description: "현재 음악 재생을 정지합니다.",
-			},
-			{
-				Type:        commandOptionTypeSubCommand,
-				Name:        "건너뛰기",
-				Description: "현재 곡을 건너뜁니다.",
-			},
-			{
-				Type:        commandOptionTypeSubCommand,
-				Name:        "대기열",
-				Description: "음악 대기열을 확인합니다.",
-			},
-			{
-				Type:        commandOptionTypeSubCommand,
-				Name:        "현재곡",
-				Description: "현재 재생 중인 곡을 확인합니다.",
 			},
 		},
 	}

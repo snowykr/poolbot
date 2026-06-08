@@ -116,10 +116,6 @@ type ttsVoiceCommandRequest struct {
 	VoiceKey string
 }
 
-type musicPlayCommandRequest struct {
-	Query string
-}
-
 type musicChannelCommandRequest struct {
 	ChannelID string
 }
@@ -233,32 +229,6 @@ func parseTTSVoiceCommandRequest(options []*commandInteractionOption) (ttsVoiceC
 	}
 	if req.VoiceKey == "" {
 		return req, fmt.Errorf("지원하지 않는 목소리입니다")
-	}
-	return req, nil
-}
-
-func parseMusicPlayCommandRequest(options []*commandInteractionOption) (musicPlayCommandRequest, error) {
-	req := musicPlayCommandRequest{}
-	for _, opt := range options {
-		if opt.Name != "검색어" {
-			continue
-		}
-		value, err := parseCommandOptionStringValue(opt)
-		if err != nil {
-			return req, fmt.Errorf("검색어를 입력해 주세요")
-		}
-		req.Query = value
-		break
-	}
-	if req.Query == "" && len(options) > 0 {
-		value, err := parseCommandOptionStringValue(options[0])
-		if err != nil {
-			return req, fmt.Errorf("검색어를 입력해 주세요")
-		}
-		req.Query = value
-	}
-	if req.Query == "" {
-		return req, fmt.Errorf("검색어를 입력해 주세요")
 	}
 	return req, nil
 }

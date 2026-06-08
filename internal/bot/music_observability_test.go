@@ -10,7 +10,7 @@ import (
 	"poolbot/internal/youtube"
 )
 
-func TestMusicCommandPlayLogsMetadataFailureWithoutRawQuery(t *testing.T) {
+func TestMusicPanelAdmissionLogsMetadataFailureWithoutRawQuery(t *testing.T) {
 	rawQuery := "https://music.youtube.com/playlist?list=SECRET-LIST-ID&si=SECRET"
 
 	logs := captureBotLogsAtLevel(t, "info", func() {
@@ -29,12 +29,13 @@ func TestMusicCommandPlayLogsMetadataFailureWithoutRawQuery(t *testing.T) {
 			return music.Track{}, fmt.Errorf("yt-dlp metadata: proxy route failed")
 		}
 
-		runMusicPlayCommand(t, b, "guild-1", "user-1", rawQuery)
+		_ = runMusicPanelAdmission(t, b, "guild-1", "user-1", rawQuery)
 	})
 
 	for _, want := range []string{
-		`event="music_command"`,
-		`action="play"`,
+		`event="music_admission"`,
+		`action="add_track"`,
+		`source="panel_modal"`,
 		`outcome="metadata_failure"`,
 		`guild_id="guild-1"`,
 		`user_id="user-1"`,
@@ -55,7 +56,7 @@ func TestMusicCommandPlayLogsMetadataFailureWithoutRawQuery(t *testing.T) {
 	}
 }
 
-func TestMusicCommandPlayLogsMetadataFailureWithoutPathVideoID(t *testing.T) {
+func TestMusicPanelAdmissionLogsMetadataFailureWithoutPathVideoID(t *testing.T) {
 	rawQuery := "https://youtu.be/SECRET_ID?list=PUBLIC_CONTEXT"
 
 	logs := captureBotLogsAtLevel(t, "info", func() {
@@ -74,7 +75,7 @@ func TestMusicCommandPlayLogsMetadataFailureWithoutPathVideoID(t *testing.T) {
 			return music.Track{}, fmt.Errorf("yt-dlp metadata: SECRET_ID unavailable")
 		}
 
-		runMusicPlayCommand(t, b, "guild-1", "user-1", rawQuery)
+		_ = runMusicPanelAdmission(t, b, "guild-1", "user-1", rawQuery)
 	})
 
 	for _, want := range []string{
@@ -93,7 +94,7 @@ func TestMusicCommandPlayLogsMetadataFailureWithoutPathVideoID(t *testing.T) {
 	}
 }
 
-func TestMusicCommandPlayLogsMetadataFailureWithoutEscapedQueryValue(t *testing.T) {
+func TestMusicPanelAdmissionLogsMetadataFailureWithoutEscapedQueryValue(t *testing.T) {
 	rawQuery := "https://music.youtube.com/playlist?list=SECRET%2FID&si=SIDE%20TOKEN"
 
 	logs := captureBotLogsAtLevel(t, "info", func() {
@@ -112,7 +113,7 @@ func TestMusicCommandPlayLogsMetadataFailureWithoutEscapedQueryValue(t *testing.
 			return music.Track{}, fmt.Errorf("yt-dlp metadata: SECRET%%2FID SECRET/ID unavailable")
 		}
 
-		runMusicPlayCommand(t, b, "guild-1", "user-1", rawQuery)
+		_ = runMusicPanelAdmission(t, b, "guild-1", "user-1", rawQuery)
 	})
 
 	for _, want := range []string{
@@ -131,7 +132,7 @@ func TestMusicCommandPlayLogsMetadataFailureWithoutEscapedQueryValue(t *testing.
 	}
 }
 
-func TestMusicCommandPlayReturnsPlaylistSpecificMetadataError(t *testing.T) {
+func TestMusicPanelAdmissionReturnsPlaylistSpecificMetadataError(t *testing.T) {
 	b := &Bot{}
 	b.currentMusicUserVoiceChannelIDFn = func(_, _ string) string {
 		return "voice-1"
@@ -147,24 +148,17 @@ func TestMusicCommandPlayReturnsPlaylistSpecificMetadataError(t *testing.T) {
 		return music.Track{}, fmt.Errorf("resolve metadata: %w", youtube.ErrPlaylistURLUnsupported)
 	}
 
-	var title string
-	var description string
-	b.followUpWithEmbedHandleFn = func(_ commandInteractionHandle, gotTitle, gotDescription string, _ int) {
-		title = gotTitle
-		description = gotDescription
+	err := runMusicPanelAdmission(t, b, "guild-1", "user-1", "https://music.youtube.com/playlist?list=PLFgquLnL59alCl_2TQvOiD5Vgm1hCaGSI")
+	if err == nil {
+		t.Fatal("expected playlist metadata error")
 	}
-
-	runMusicPlayCommand(t, b, "guild-1", "user-1", "https://music.youtube.com/playlist?list=PLFgquLnL59alCl_2TQvOiD5Vgm1hCaGSI")
-
-	if title != "❌ 오류" {
-		t.Fatalf("followup title = %q, want error", title)
-	}
+	description := musicAddTrackErrorMessage(err)
 	if !strings.Contains(description, "플레이리스트") {
 		t.Fatalf("expected playlist-specific error message, got %q", description)
 	}
 }
 
-func TestMusicCommandPlayReturnsBotVerificationMetadataError(t *testing.T) {
+func TestMusicPanelAdmissionReturnsBotVerificationMetadataError(t *testing.T) {
 	b := &Bot{}
 	b.currentMusicUserVoiceChannelIDFn = func(_, _ string) string {
 		return "voice-1"
@@ -180,18 +174,11 @@ func TestMusicCommandPlayReturnsBotVerificationMetadataError(t *testing.T) {
 		return music.Track{}, fmt.Errorf("resolve metadata: %w", youtube.ErrBotVerificationRequired)
 	}
 
-	var title string
-	var description string
-	b.followUpWithEmbedHandleFn = func(_ commandInteractionHandle, gotTitle, gotDescription string, _ int) {
-		title = gotTitle
-		description = gotDescription
+	err := runMusicPanelAdmission(t, b, "guild-1", "user-1", "https://www.youtube.com/watch?v=lHPqA88uJaw")
+	if err == nil {
+		t.Fatal("expected bot verification metadata error")
 	}
-
-	runMusicPlayCommand(t, b, "guild-1", "user-1", "https://www.youtube.com/watch?v=lHPqA88uJaw")
-
-	if title != "❌ 오류" {
-		t.Fatalf("followup title = %q, want error", title)
-	}
+	description := musicAddTrackErrorMessage(err)
 	if !strings.Contains(description, "자동화된 요청") {
 		t.Fatalf("expected bot-verification-specific error message, got %q", description)
 	}

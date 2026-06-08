@@ -58,7 +58,7 @@ func TestFlowMatrixMarkdownTableStructure(t *testing.T) {
 			"ffmpeg_failure",
 			"idle_disconnect",
 			"/풀봇 음악 채널",
-			"/풀봇 음악 재생",
+			"channel-only slash command surface",
 			"MUSIC_DISCORD_TOKEN",
 			"YTDLP_PROXY",
 			"yt-dlp -> ffmpeg -> voice",
@@ -67,6 +67,11 @@ func TestFlowMatrixMarkdownTableStructure(t *testing.T) {
 		} {
 			if !strings.Contains(matrix, expected) {
 				t.Fatalf("expected flow matrix to include %q", expected)
+			}
+		}
+		for _, removed := range []string{"/풀봇 음악 재생", "/풀봇 음악 정지", "/풀봇 음악 건너뛰기", "/풀봇 음악 대기열", "/풀봇 음악 현재곡"} {
+			if strings.Contains(matrix, removed) {
+				t.Fatalf("expected flow matrix to omit removed music command %q", removed)
 			}
 		}
 	})

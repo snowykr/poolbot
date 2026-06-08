@@ -578,22 +578,13 @@ PoolBot 자신을 선택하면 PoolBot이 음성 채널에 참여하여 TTS를 �
 
 선택한 길드 텍스트 채널을 `music_channels`에 저장합니다. 현재 이 명령은 채널 등록만 수행하며, 등록된 채널의 일반 메시지를 자동으로 음악 명령처럼 소비하지 않습니다.
 
-**음악 재생:**
-```
-/풀봇 음악 재생 검색어:[YouTube 검색어 또는 URL]
-```
+**음악 재생/제어 (임베드 음악 패널):**
 
-음악 재생은 `MUSIC_DISCORD_TOKEN`으로 로그인한 별도 Discord 봇 계정과 별도 voice manager를 사용합니다. 이 값이 비어 있으면 `/풀봇 음악 재생`은 대기열에 추가되기 전에 설정 오류를 반환합니다. 따라서 PoolBot self TTS가 음성 채널에 있어도 음악 재생과 TTS 재생이 서로의 cross-feature voice lock으로 막히지 않습니다. 단, 음악 기능 내부에서는 같은 길드의 음악 세션이 하나의 음성 채널 소유권을 유지하므로 다른 음악 음성 채널로 동시에 재생을 시작할 수 없습니다.
+음악 채널을 설정하면 PoolBot은 해당 채널에 persistent 음악 패널을 생성하거나 갱신합니다. 사용자는 이 패널에서 추가 버튼으로 YouTube 검색어 또는 URL을 입력해 대기열에 넣고, 패널 버튼/표시 영역으로 정지, 이전/다음, 일시정지/재개, 대기열, 현재곡 상태를 확인·제어합니다. 이전의 음악 재생/정지/건너뛰기/대기열/현재곡 slash 하위 명령어는 더 이상 등록되지 않으며, 오래된 클라이언트나 stale interaction 이 해당 leaf 를 보내면 알 수 없는 음악 명령어로 처리됩니다.
+
+음악 재생은 `MUSIC_DISCORD_TOKEN`으로 로그인한 별도 Discord 봇 계정과 별도 voice manager를 사용합니다. 이 값이 비어 있으면 패널에서 대기열에 추가되기 전에 설정 오류를 반환합니다. 따라서 PoolBot self TTS가 음성 채널에 있어도 음악 재생과 TTS 재생이 서로의 cross-feature voice lock으로 막히지 않습니다. 단, 음악 기능 내부에서는 같은 길드의 음악 세션이 하나의 음성 채널 소유권을 유지하므로 다른 음악 음성 채널로 동시에 재생을 시작할 수 없습니다.
 
 YouTube 메타데이터와 스트림 조회는 런타임의 `yt-dlp`를 사용합니다. Docker Compose에서 `YTDLP_PROXY=socks5h://127.0.0.1:18081`를 쓰면 컨테이너 자기 자신을 보게 되므로, 컨테이너에서 접근 가능한 SOCKS endpoint를 사용해야 합니다. Compose 런타임은 `host.docker.internal` 별칭을 제공하므로, 프록시가 Docker 컨테이너에서 닿는 인터페이스에 바인딩되어 있다면 `YTDLP_PROXY=socks5h://host.docker.internal:18081`를 사용할 수 있습니다. loopback-only SSH 터널은 PoolBot을 호스트에서 직접 실행하거나 host-network canary로 검증하세요.
-
-사용 가능한 제어 명령:
-```
-/풀봇 음악 정지
-/풀봇 음악 건너뛰기
-/풀봇 음악 대기열
-/풀봇 음악 현재곡
-```
 
 
 ## 기술 스택

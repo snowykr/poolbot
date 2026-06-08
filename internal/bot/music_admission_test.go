@@ -7,14 +7,8 @@ import (
 	"poolbot/internal/music"
 )
 
-func TestMusicCommandPlayReportsQueueFullAfterFinalEnqueueRace(t *testing.T) {
+func TestMusicPanelAdmissionReportsQueueFullAfterFinalEnqueueRace(t *testing.T) {
 	b := &Bot{}
-	b.currentMusicUserVoiceChannelIDFn = func(_, _ string) string {
-		return "voice-1"
-	}
-	b.interactionRespondHandleFn = func(commandInteractionHandle, commandMessageSpec, commandInteractionResponseType) error {
-		return nil
-	}
 	b.resolveMusicTrackFn = func(context.Context, musicResolveRequest) (music.Track, error) {
 		return music.Track{
 			URL:   "https://www.youtube.com/watch?v=track",
@@ -25,13 +19,11 @@ func TestMusicCommandPlayReportsQueueFullAfterFinalEnqueueRace(t *testing.T) {
 		return music.ErrQueueFull
 	}
 
-	var description string
-	b.followUpWithEmbedHandleFn = func(_ commandInteractionHandle, _, gotDescription string, _ int) {
-		description = gotDescription
+	err := runMusicPanelAdmission(t, b, "guild-1", "user-1", "race")
+	if err == nil {
+		t.Fatal("expected queue-full error")
 	}
-
-	runMusicPlayCommand(t, b, "guild-1", "user-1", "race")
-	if description != "대기열이 가득 찼습니다." {
-		t.Fatalf("followup description = %q, want queue-full message", description)
+	if description := musicAddTrackErrorMessage(err); description != "대기열이 가득 찼습니다." {
+		t.Fatalf("admission error description = %q, want queue-full message", description)
 	}
 }
