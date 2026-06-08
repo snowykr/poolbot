@@ -17,12 +17,15 @@ func TestRuntimeImageInstallsYtDlp(t *testing.T) {
 	}
 	runtimeStage := parts[1]
 	for _, want := range []string{
-		"ARG YTDLP_VERSION=2026.03.17",
-		"ARG YTDLP_SHA256=3bda0968a01cde70d26720653003b28553c71be14dcb2e5f4c24e9921fdad745",
+		"ARG YTDLP_PYPI_VERSION=2026.3.17",
+		"ARG YTDLP_PYPI_SHA256=32992db94303a8a5d211a183f2174834fe7f8c29d83ed2e7a324eae97a8f26d8",
 		"python3",
-		"https://github.com/yt-dlp/yt-dlp/releases/download/${YTDLP_VERSION}/yt-dlp",
-		"echo \"${YTDLP_SHA256}  /usr/local/bin/yt-dlp\" | sha256sum -c -",
-		"chmod 0755 /usr/local/bin/yt-dlp",
+		"python3-pip",
+		"yt-dlp==%s --hash=sha256:%s",
+		"python3 -m pip install",
+		"--require-hashes",
+		"--retries 5",
+		"--timeout 30",
 		"yt-dlp --version",
 	} {
 		if !strings.Contains(runtimeStage, want) {
