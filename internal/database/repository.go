@@ -35,6 +35,14 @@ func normalizeTrimmedOptionalString(value *string) *string {
 	return &trimmed
 }
 
+func nullableTimePtr(value sql.NullTime) *time.Time {
+	if !value.Valid {
+		return nil
+	}
+	normalized := value.Time
+	return &normalized
+}
+
 // GetChannelConfig returns the stored cleanup configuration for a channel.
 func (d *Database) GetChannelConfig(guildID, channelID string) (*models.Channel, error) {
 	query := `
@@ -495,6 +503,56 @@ func (d *Database) ListAllTTSChannelConfigs() ([]*models.TTSChannel, error) {
 	return configs, nil
 }
 
+// GetMusicChannelConfig returns the persisted music channel configuration for one guild.
+func (d *Database) GetMusicChannelConfig(guildID string) (*models.MusicChannel, error) {
+	query := `
+		SELECT id, guild_id, channel_id, panel_message_id, panel_repost_after, config_generation, enabled, created_at, updated_at
+		FROM music_channels
+		WHERE guild_id = $1
+	`
+
+	config := &models.MusicChannel{}
+	if err := scanMusicChannel(d.db.QueryRow(query, guildID), config); err != nil {
+		if err == sql.ErrNoRows {
+			return nil, nil
+		}
+
+		return nil, fmt.Errorf("failed to get music channel config: %w", err)
+	}
+
+	return config, nil
+}
+
+// ListAllMusicChannelConfigs returns enabled guild-scoped music channel configurations with a configured text channel.
+func (d *Database) ListAllMusicChannelConfigs() ([]*models.MusicChannel, error) {
+	rows, err := d.db.Query(`
+		SELECT id, guild_id, channel_id, panel_message_id, panel_repost_after, config_generation, enabled, created_at, updated_at
+		FROM music_channels
+		WHERE enabled = TRUE AND channel_id IS NOT NULL AND btrim(channel_id) <> ''
+		ORDER BY guild_id, id
+	`)
+	if err != nil {
+		return nil, fmt.Errorf("failed to list music channel configs: %w", err)
+	}
+	defer func() {
+		_ = rows.Close()
+	}()
+
+	configs := make([]*models.MusicChannel, 0)
+	for rows.Next() {
+		config := &models.MusicChannel{}
+		if err := scanMusicChannel(rows, config); err != nil {
+			return nil, fmt.Errorf("failed to scan music channel config: %w", err)
+		}
+		configs = append(configs, config)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("failed to iterate music channel configs: %w", err)
+	}
+
+	return configs, nil
+}
+
 // ListAllTTSRoleGrantGuildIDs returns distinct guild IDs that still hold durable TTS role-grant ownership rows.
 func (d *Database) ListAllTTSRoleGrantGuildIDs() ([]string, error) {
 	rows, err := d.db.Query(`
@@ -733,6 +791,85 @@ func (d *Database) UpsertTTSChannelID(guildID, channelID string) (*models.TTSCha
 	}
 
 	return stored, nil
+}
+
+// UpsertMusicChannelID updates only the configured music text channel for one guild.
+func (d *Database) UpsertMusicChannelID(guildID, channelID string) (*models.MusicChannelConfig, error) {
+	normalizedChannelID := normalizeTrimmedOptionalString(&channelID)
+
+	query := `
+		INSERT INTO music_channels (guild_id, channel_id, enabled)
+		VALUES ($1, $2, TRUE)
+		ON CONFLICT(guild_id)
+		DO UPDATE SET
+			channel_id = EXCLUDED.channel_id,
+			enabled = TRUE,
+			panel_message_id = CASE
+				WHEN music_channels.channel_id IS DISTINCT FROM EXCLUDED.channel_id
+					OR music_channels.enabled IS DISTINCT FROM TRUE
+				THEN NULL
+				ELSE music_channels.panel_message_id
+			END,
+			panel_repost_after = CASE
+				WHEN music_channels.channel_id IS DISTINCT FROM EXCLUDED.channel_id
+					OR music_channels.enabled IS DISTINCT FROM TRUE
+				THEN NULL
+				ELSE music_channels.panel_repost_after
+			END,
+			config_generation = CASE
+				WHEN music_channels.channel_id IS DISTINCT FROM EXCLUDED.channel_id
+					OR music_channels.enabled IS DISTINCT FROM TRUE
+				THEN music_channels.config_generation + 1
+				ELSE music_channels.config_generation
+			END,
+			updated_at = CASE
+				WHEN music_channels.channel_id IS DISTINCT FROM EXCLUDED.channel_id
+					OR music_channels.enabled IS DISTINCT FROM TRUE
+				THEN CURRENT_TIMESTAMP
+				ELSE music_channels.updated_at
+			END
+		RETURNING guild_id, channel_id, panel_message_id, panel_repost_after, config_generation, enabled
+	`
+
+	stored := &models.MusicChannelConfig{}
+	if err := scanMusicChannelConfig(d.db.QueryRow(query, guildID, normalizedChannelID), stored); err != nil {
+		return nil, fmt.Errorf("failed to upsert music channel ID: %w", err)
+	}
+
+	return stored, nil
+}
+
+// CompareAndSwapMusicPanelMessageID stores a music panel message ID when the observed
+// music channel configuration still matches the caller's snapshot.
+func (d *Database) CompareAndSwapMusicPanelMessageID(guildID, channelID string, expectedGeneration int64, expectedMessageID *string, newMessageID *string, repostAfter *time.Time) (bool, error) {
+	normalizedChannelID := normalizeTrimmedOptionalString(&channelID)
+	normalizedExpectedMessageID := normalizeTrimmedOptionalString(expectedMessageID)
+	normalizedNewMessageID := normalizeTrimmedOptionalString(newMessageID)
+
+	result, err := d.db.Exec(`
+		UPDATE music_channels
+		SET panel_message_id = $5,
+			panel_repost_after = $6,
+			updated_at = CURRENT_TIMESTAMP
+		WHERE guild_id = $1
+			AND channel_id IS NOT DISTINCT FROM $2
+			AND config_generation = $3
+			AND panel_message_id IS NOT DISTINCT FROM $4
+	`, guildID, normalizedChannelID, expectedGeneration, normalizedExpectedMessageID, normalizedNewMessageID, repostAfter)
+	if err != nil {
+		return false, fmt.Errorf("failed to compare-and-swap music panel message ID: %w", err)
+	}
+	rowsAffected, err := result.RowsAffected()
+	if err != nil {
+		return false, fmt.Errorf("failed to inspect music panel message ID compare-and-swap result: %w", err)
+	}
+	return rowsAffected > 0, nil
+}
+
+// ClearMusicPanelMessageIDIfMatches clears a stored music panel message ID when the
+// observed music channel configuration still matches the caller's snapshot.
+func (d *Database) ClearMusicPanelMessageIDIfMatches(guildID, channelID string, expectedGeneration int64, expectedMessageID *string) (bool, error) {
+	return d.CompareAndSwapMusicPanelMessageID(guildID, channelID, expectedGeneration, expectedMessageID, nil, nil)
 }
 
 // UpsertTTSExternalBotUserID updates only the configured external TTS bot user for one guild.
@@ -1930,6 +2067,53 @@ func scanTTSChannelConfig(scanner rowScanner, config *models.TTSChannelConfig) e
 	config.ExternalBotUserID = nullableStringPtr(externalBotUserID)
 	config.ChatRoleID = nullableStringPtr(chatRoleID)
 
+	return nil
+}
+
+func scanMusicChannel(scanner rowScanner, channel *models.MusicChannel) error {
+	var channelID sql.NullString
+	var panelMessageID sql.NullString
+	var panelRepostAfter sql.NullTime
+
+	if err := scanner.Scan(
+		&channel.ID,
+		&channel.GuildID,
+		&channelID,
+		&panelMessageID,
+		&panelRepostAfter,
+		&channel.ConfigGeneration,
+		&channel.Enabled,
+		&channel.CreatedAt,
+		&channel.UpdatedAt,
+	); err != nil {
+		return err
+	}
+
+	channel.ChannelID = nullableStringPtr(channelID)
+	channel.PanelMessageID = nullableStringPtr(panelMessageID)
+	channel.PanelRepostAfter = nullableTimePtr(panelRepostAfter)
+	return nil
+}
+
+func scanMusicChannelConfig(scanner rowScanner, config *models.MusicChannelConfig) error {
+	var channelID sql.NullString
+	var panelMessageID sql.NullString
+	var panelRepostAfter sql.NullTime
+
+	if err := scanner.Scan(
+		&config.GuildID,
+		&channelID,
+		&panelMessageID,
+		&panelRepostAfter,
+		&config.ConfigGeneration,
+		&config.Enabled,
+	); err != nil {
+		return err
+	}
+
+	config.ChannelID = nullableStringPtr(channelID)
+	config.PanelMessageID = nullableStringPtr(panelMessageID)
+	config.PanelRepostAfter = nullableTimePtr(panelRepostAfter)
 	return nil
 }
 

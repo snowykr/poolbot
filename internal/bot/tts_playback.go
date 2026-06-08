@@ -1002,6 +1002,20 @@ func (b *Bot) ttsVoiceAdapter() voiceAdapter {
 	return &unavailableVoiceAdapter{err: errTTSDisgoVoiceManagerUnavailable}
 }
 
+func (b *Bot) musicVoiceAdapter() voiceAdapter {
+	if b != nil && b.newMusicVoiceAdapterFn != nil {
+		return b.newMusicVoiceAdapterFn()
+	}
+	if b == nil {
+		return nil
+	}
+	if manager := b.getMusicDisgoVoiceManager(); manager != nil {
+		return newDisgoVoiceAdapter(manager)
+	}
+	logger.Warn("Music disgo voice manager unavailable; music playback disabled")
+	return &unavailableVoiceAdapter{err: errMusicDisgoVoiceManagerUnavailable}
+}
+
 func (b *Bot) ttsSynthClient() ttsSynthClient {
 	if b != nil && b.newTTSSynthClientFn != nil {
 		return b.newTTSSynthClientFn()

@@ -1,0 +1,136 @@
+package bot
+
+import (
+	"fmt"
+
+	disgodiscord "github.com/disgoorg/disgo/discord"
+	disgoevents "github.com/disgoorg/disgo/events"
+)
+
+func newDisgoComponentInteractionHandle(event *disgoevents.ComponentInteractionCreate) commandInteractionHandle {
+	if event == nil {
+		return commandInteractionHandle{}
+	}
+	handle := commandInteractionHandle{}
+	if event.GenericEvent != nil && event.Client() != nil && event.Client().Caches != nil {
+		if selfUser, ok := event.Client().Caches.SelfUser(); ok {
+			handle.selfUserID = selfUser.ID.String()
+		}
+	}
+	if guildID := event.GuildID(); guildID != nil {
+		handle.guildID = guildID.String()
+	}
+	handle.channelID = event.Channel().ID().String()
+	handle.inner = &discordInteraction{
+		ID:            event.ID().String(),
+		ApplicationID: event.ApplicationID().String(),
+		Type:          discordInteractionMessageComponent,
+		GuildID:       handle.guildID,
+		ChannelID:     handle.channelID,
+		Token:         event.Token(),
+		User:          newDiscordUserFromDisgoUser(event.User()),
+	}
+	if member := event.Member(); member != nil {
+		handle.inner.Member = newDiscordMemberFromDisgo(member.Member)
+		handle.inner.Member.Permissions = int64(member.Permissions)
+	}
+	handle.respondMessageSpecFn = func(spec discordMessageSpec, responseType commandInteractionResponseType) error {
+		switch responseType {
+		case commandInteractionResponseDeferredUpdateMessage:
+			return event.DeferUpdateMessage()
+		case commandInteractionResponseUpdateMessage:
+			return event.UpdateMessage(spec.disgoMessageUpdate())
+		default:
+			return event.CreateMessage(spec.disgoMessageCreate())
+		}
+	}
+	handle.respondModalSpecFn = func(spec discordModalSpec) error { return event.Modal(spec.disgoModalCreate()) }
+	return handle
+}
+
+func newDisgoModalSubmitInteractionHandle(event *disgoevents.ModalSubmitInteractionCreate) commandInteractionHandle {
+	if event == nil {
+		return commandInteractionHandle{}
+	}
+	handle := commandInteractionHandle{}
+	if event.GenericEvent != nil && event.Client() != nil && event.Client().Caches != nil {
+		if selfUser, ok := event.Client().Caches.SelfUser(); ok {
+			handle.selfUserID = selfUser.ID.String()
+		}
+	}
+	if guildID := event.GuildID(); guildID != nil {
+		handle.guildID = guildID.String()
+	}
+	handle.channelID = event.Channel().ID().String()
+	handle.inner = &discordInteraction{
+		ID:            event.ID().String(),
+		ApplicationID: event.ApplicationID().String(),
+		Type:          discordInteractionModalSubmit,
+		GuildID:       handle.guildID,
+		ChannelID:     handle.channelID,
+		Token:         event.Token(),
+		User:          newDiscordUserFromDisgoUser(event.User()),
+	}
+	if member := event.Member(); member != nil {
+		handle.inner.Member = newDiscordMemberFromDisgo(member.Member)
+		handle.inner.Member.Permissions = int64(member.Permissions)
+	}
+	handle.respondMessageSpecFn = func(spec discordMessageSpec, responseType commandInteractionResponseType) error {
+		switch responseType {
+		case commandInteractionResponseDeferredMessage:
+			return event.DeferCreateMessage(spec.Ephemeral)
+		case commandInteractionResponseUpdateMessage:
+			return event.UpdateMessage(spec.disgoMessageUpdate())
+		default:
+			return event.CreateMessage(spec.disgoMessageCreate())
+		}
+	}
+	handle.followupSpecFn = func(spec commandMessageSpec) (*discordMessage, error) {
+		if event.GenericEvent == nil || event.Client() == nil || event.Client().Rest == nil {
+			return nil, fmt.Errorf("disgo followup sender is unavailable")
+		}
+		message, err := event.Client().Rest.CreateFollowupMessage(event.ApplicationID(), event.Token(), spec.disgoMessageCreate())
+		if err != nil {
+			return nil, err
+		}
+		return newDiscordMessageFromDisgo(*message), nil
+	}
+	return handle
+}
+
+func musicPanelComponentDataFromDisgo(event *disgoevents.ComponentInteractionCreate) musicPanelComponentData {
+	if event == nil {
+		return musicPanelComponentData{}
+	}
+	data := musicPanelComponentData{CustomID: event.Data.CustomID(), MessageID: event.Message.ID.String()}
+	if selectData, ok := event.Data.(disgodiscord.StringSelectMenuInteractionData); ok {
+		data.Values = append([]string(nil), selectData.Values...)
+	}
+	return data
+}
+
+func musicPanelModalDataFromDisgo(event *disgoevents.ModalSubmitInteractionCreate) musicPanelModalData {
+	if event == nil {
+		return musicPanelModalData{}
+	}
+	values := map[string]string{}
+	for _, row := range event.Data.Components {
+		switch component := row.(type) {
+		case disgodiscord.LabelComponent:
+			if input, ok := component.Component.(disgodiscord.TextInputComponent); ok {
+				values[input.CustomID] = input.Value
+			}
+		case disgodiscord.ActionRowComponent:
+			for _, nested := range component.Components {
+				if input, ok := nested.(disgodiscord.TextInputComponent); ok {
+					values[input.CustomID] = input.Value
+				}
+			}
+		}
+	}
+	messageID := ""
+	if event.Message != nil {
+		messageID = event.Message.ID.String()
+	}
+	return musicPanelModalData{CustomID: event.Data.CustomID, Values: values, MessageID: messageID}
+}

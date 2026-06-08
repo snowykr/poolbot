@@ -9,7 +9,6 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"sync"
 	"time"
 
 	disgodiscord "github.com/disgoorg/disgo/discord"
@@ -58,151 +57,6 @@ var syncTTSRoleGrantJournalDirectory = func(path string) error {
 	defer func() { _ = dir.Close() }()
 
 	return dir.Sync()
-}
-
-// Bot represents a Discord bot instance that manages channel message cleanup tasks.
-type Bot struct {
-	config                         *config.Config
-	db                             *database.Database
-	runtime                        discordRuntime
-	stateCache                     discordStateCache
-	ttsDisgoVoiceManager           disgovoice.Manager
-	cleanupTasks                   map[string]*CleanupTask
-	cleanupTaskStops               map[string]int
-	cleanupTasksMux                sync.RWMutex
-	guildTTSAccessReconciles       map[string]*guildTTSAccessReconcileState
-	guildTTSAccessReconcilesMux    sync.Mutex
-	ttsAccessInterestedGuilds      map[string]ttsAccessInterestedGuildState
-	ttsAccessInterestedGuildsReady bool
-	ttsAccessInterestedGuildsMux   sync.RWMutex
-	inactiveStartupRestores        map[string]*inactiveStartupRestoreState
-	inactiveStartupRestoresMux     sync.Mutex
-	messageCreateRecoveries        map[string]*messageCreateRecoveryState
-	messageCreateRecoveriesMux     sync.Mutex
-	persistentDataRecoveries       map[string]*persistentDataRecoveryState
-	persistentDataRecoveriesMux    sync.Mutex
-	timerQueueRecoveries           map[string]*timerQueueRecoveryState
-	timerQueueRecoveriesMux        sync.Mutex
-	ttsRoleGrantJournalMux         sync.Mutex
-	timerQueueRecoveryLaunchQueue  chan timerQueueRecoveryLaunchRequest
-	timerQueueRecoveryLaunchOnce   sync.Once
-	timerQueueRecoveryDispatchSig  chan struct{}
-	timerQueueRecoveryDispatchOnce sync.Once
-	ttsSessionManager              *ttsSessionManager
-	ttsDisgoVoiceManagerMux        sync.Mutex
-	ttsSessionManagerMux           sync.Mutex
-	ttsChannelConfigCache          *ttsChannelConfigCache
-	ttsReadinessCache              *ttsReadinessCache
-	ttsUserVoiceCache              *ttsUserVoiceCache
-	readyBotUserID                 string
-	readyBotUserIDMux              sync.RWMutex
-	expiryWorkerMux                sync.Mutex
-	expiryWorkerStarted            bool
-	expiryWorkerID                 string
-	timezone                       *time.Location
-	lifecycleCtx                   context.Context
-	lifecycleCancel                context.CancelFunc
-	commandRegistrar               commandRegistrar
-
-	getAllEnabledChannelsFn                                  func() ([]*models.Channel, error)
-	getChannelConfigFn                                       func(guildID, channelID string) (*models.Channel, error)
-	getTTSChannelConfigFn                                    func(guildID string) (*models.TTSChannel, error)
-	getTTSUserVoiceFn                                        func(guildID, userID string) (*models.TTSUserVoice, error)
-	loadTTSChannelConfigUncachedFn                           func(guildID string) (*models.TTSChannel, error)
-	loadTTSUserVoiceUncachedFn                               func(guildID, userID string) (*models.TTSUserVoice, error)
-	listAllTTSChannelConfigsFn                               func() ([]*models.TTSChannel, error)
-	listAllTTSRoleGrantGuildIDsFn                            func() ([]string, error)
-	listAllTTSRoleGrantRecoveryGuildIDsFn                    func() ([]string, error)
-	listAllTTSRoleGrantReceiptGuildIDsFn                     func() ([]string, error)
-	listAllTTSRoleGrantJournalGuildIDsFn                     func() ([]string, error)
-	replaceTTSChannelConfigFn                                func(config *models.TTSChannelConfig) error
-	upsertTTSChannelIDFn                                     func(guildID, channelID string) error
-	upsertTTSExternalBotUserIDFn                             func(guildID, userID string) error
-	upsertTTSChatRoleIDFn                                    func(guildID, roleID string) error
-	upsertTTSUserVoiceFn                                     func(guildID, userID, voiceKey string) error
-	deleteTTSUserVoiceFn                                     func(guildID, userID string) error
-	listTTSRoleGrantsFn                                      func(guildID string) ([]*models.TTSRoleGrant, error)
-	listTTSRoleGrantRecoveriesFn                             func(guildID string) ([]*models.TTSRoleGrantRecovery, error)
-	listTTSRoleGrantReceiptsFn                               func(guildID string) ([]*models.TTSRoleGrantReceipt, error)
-	listTTSRoleGrantJournalReceiptsFn                        func(guildID string) ([]*models.TTSRoleGrantReceipt, error)
-	upsertTTSRoleGrantFn                                     func(grant *models.TTSRoleGrant) error
-	upsertTTSRoleGrantRecoveryFn                             func(recovery *models.TTSRoleGrantRecovery) error
-	upsertTTSRoleGrantReceiptFn                              func(receipt *models.TTSRoleGrantReceipt) error
-	upsertTTSRoleGrantJournalReceiptFn                       func(receipt *models.TTSRoleGrantReceipt) error
-	deleteTTSRoleGrantFn                                     func(guildID, userID, roleID string) error
-	deleteTTSRoleGrantRecoveryFn                             func(guildID, userID, roleID string) error
-	deleteTTSRoleGrantReceiptFn                              func(guildID, userID, roleID string) error
-	deleteTTSRoleGrantJournalReceiptFn                       func(guildID, userID, roleID string) error
-	upsertMessageExpiryFn                                    func(expiry *models.MessageExpiry) error
-	insertMissingMessageExpiryFn                             func(expiry *models.MessageExpiry) (bool, error)
-	ensureMessageExpiryIfTimerConfigMatchesFn                func(expiry *models.MessageExpiry, expectedInterval int, expectedConfigGeneration int64) (bool, error)
-	invalidateMessageExpiriesForChannelFn                    func(guildID, channelID string) (int64, error)
-	recomputePendingMessageExpiriesForChannelFn              func(guildID, channelID string, interval time.Duration, configGeneration int64) (int64, error)
-	requeueMessageExpiriesForChannelFn                       func(guildID, channelID string, interval time.Duration, configGeneration int64) (int64, error)
-	claimDueMessageExpiriesFn                                func(ctx context.Context, workerID string) ([]*models.MessageExpiry, error)
-	authorizeClaimedMessageExpiriesForDeleteFn               func(ctx context.Context, claimed []*models.MessageExpiry) ([]*models.MessageExpiry, error)
-	deleteClaimedMessageExpiriesFn                           func(ctx context.Context, claimed []*models.MessageExpiry) (int64, error)
-	releaseClaimedMessageExpiriesFn                          func(ctx context.Context, claimed []*models.MessageExpiry, retryDelay time.Duration, lastError string) (int64, error)
-	markClaimedMessageExpiriesFailedFn                       func(ctx context.Context, claimed []*models.MessageExpiry, lastError string) (int64, error)
-	reapExpiredMessageExpiryLeasesFn                         func(ctx context.Context) (int64, error)
-	nextPendingMessageExpiryDueAtFn                          func(ctx context.Context) (*time.Time, error)
-	getCachedChannelFn                                       func(channelID string) (*discordChannel, error)
-	getChannelFn                                             func(channelID string) (*discordChannel, error)
-	getGuildRolesFn                                          func(guildID string) ([]*discordRole, error)
-	getGuildMemberFn                                         func(guildID, userID string) (*discordMember, error)
-	startInactiveCleanupWorkerFn                             func(channel *discordChannel, interval int, lastActivity *time.Time) error
-	startInactiveCleanupRuntimeFn                            func(channel *discordChannel, interval int, lastActivity *time.Time) error
-	startTimerCleanupWorkerFn                                func(channel *discordChannel, interval int, firstSweepDelay time.Duration) error
-	launchInactiveStartupRestoreFn                           func(guildID, channelID string, interval int, lastActivity *time.Time)
-	launchTimerStartupRestoreFn                              func(guildID, channelID string, firstSweepDelay time.Duration)
-	refreshInactiveLastActivityFn                            func(guildID, channelID string, lastActivity *time.Time) error
-	updateInactiveLastActivityIfCurrentFn                    func(guildID, channelID string, lastActivity *time.Time) (*models.InactiveRearmDecision, error)
-	replaceChannelConfigFn                                   func(config *models.ChannelConfig, now time.Time) error
-	replaceTimerConfigAndRequeueMessageExpiriesFn            func(config *models.ChannelConfig) error
-	removeChannelConfigFn                                    func(guildID, channelID string) error
-	removeChannelConfigAndInvalidateMessageExpiriesFn        func(guildID, channelID string) error
-	removeChannelConfigIfMatchesFn                           func(guildID, channelID, expectedMode string, expectedInterval int, expectedLastActivity *time.Time) (bool, error)
-	removeChannelConfigIfGenerationMatchesFn                 func(guildID, channelID string, expectedConfigGeneration int64) (bool, error)
-	removeTimerConfigIfMatchesAndInvalidateMessageExpiriesFn func(guildID, channelID string, expectedInterval int, expectedConfigGeneration int64) (bool, error)
-	fetchChannelMessagesPageTargetFn                         func(channel cleanupChannelTarget, beforeID string) ([]*discordMessage, error)
-	fetchChannelMessagesPageFn                               func(channelID, beforeID string) ([]*discordMessage, error)
-	deleteChannelMessagesTargetFn                            func(channel cleanupChannelTarget, messageIDs []string) int
-	deleteChannelMessagesFn                                  func(channelID string, messageIDs []string) int
-	deleteChannelMessagesDetailedTargetFn                    func(channel cleanupChannelTarget, messageIDs []string) []messageDeleteResult
-	deleteChannelMessagesDetailedFn                          func(channelID string, messageIDs []string) []messageDeleteResult
-	deleteSingleMessageTargetFn                              func(channel cleanupChannelTarget, messageID string) error
-	deleteSingleMessageFn                                    func(channelID, messageID string) error
-	bulkDeleteMessagesTargetFn                               func(channel cleanupChannelTarget, messageIDs []string) error
-	bulkDeleteMessagesFn                                     func(channelID string, messageIDs []string) error
-	timerNowFn                                               func() time.Time
-	cleanupNowFn                                             func() time.Time
-	cleanupWaitFn                                            func(ctx context.Context, delay time.Duration) bool
-	afterInactiveStartupDelayComputedFn                      func(taskKey string, task *CleanupTask, delay time.Duration)
-	afterInactiveStartupLookupFn                             func(guildID, channelID string, channel *discordChannel)
-	followUpWithEmbedHandleFn                                func(handle commandInteractionHandle, title, description string, color int)
-	interactionRespondHandleFn                               func(handle commandInteractionHandle, spec commandMessageSpec, responseType commandInteractionResponseType) error
-	createFollowupMessageHandleFn                            func(handle commandInteractionHandle, wait bool, spec commandMessageSpec) (*discordMessage, error)
-	getRoleFn                                                func(guildID, roleID string) (*discordRole, error)
-	addMemberRoleFn                                          func(guildID, userID, roleID string) error
-	removeMemberRoleFn                                       func(guildID, userID, roleID string) error
-	registerGlobalCommandsFn                                 func(applicationID string, commands []commandSpec) ([]registeredCommand, error)
-	executeImmediateCleanupFn                                func(channel *discordChannel, duration *time.Duration) (int, error)
-	sessionOpenFn                                            func() error
-	sessionCloseFn                                           func() error
-	loadPersistentTTSAccessDataFn                            func() error
-	reconcileGuildTTSAccessFn                                func(guildID string, allowTrackedGrantCleanup bool) error
-	scheduleGuildTTSAccessReconcileFn                        func(guildID string)
-	scheduleGuildTTSAccessStartupReconcileFn                 func(guildID string)
-	enqueueTTSIngressJobFn                                   func(job *ttsIngressJob) error
-	currentTTSTargetVoiceChannelIDFn                         func(guildID string) string
-	runTTSPlaybackJobFn                                      func(ctx context.Context, control *ttsSessionPlaybackControl, job *ttsIngressJob) error
-	newTTSVoiceAdapterFn                                     func() voiceAdapter
-	newTTSSynthClientFn                                      func() ttsSynthClient
-	encodeTTSAudioFn                                         func(ctx context.Context, wav []byte) ([]byte, error)
-	parseTTSOpusPacketsFn                                    func(ogg []byte) ([][]byte, error)
-	checkTTSPlaybackPermissionsFn                            func(guildID, channelID string) error
-	afterBeginCleanupStopFn                                  func(taskKey string)
-	afterConditionalCleanupTaskSetFn                         func(taskKey string, task *CleanupTask)
 }
 
 // CleanupTask represents a scheduled cleanup task for a Discord channel.
@@ -485,9 +339,16 @@ func newBotWithBackend(ctx context.Context, cancel context.CancelFunc, cfg *conf
 // New creates a new Bot instance with the given configuration and database.
 // It initializes the Discord session and sets up event handlers.
 func New(cfg *config.Config, db *database.Database) (*Bot, error) {
-	client, err := newDisgoClientFn(strings.TrimSpace(cfg.DiscordToken), cfg.DiscordLogLevel)
+	discordToken := strings.TrimSpace(cfg.DiscordToken)
+	musicDiscordToken := strings.TrimSpace(cfg.MusicDiscordToken)
+
+	client, err := newDisgoClientFn(discordToken, cfg.DiscordLogLevel)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create Discord client: %w", err)
+	}
+	musicClient, err := newMusicDisgoClientIfConfigured(discordToken, musicDiscordToken, cfg.DiscordLogLevel)
+	if err != nil {
+		return nil, err
 	}
 
 	tz, err := time.LoadLocation(cfg.Timezone)
@@ -505,6 +366,15 @@ func New(cfg *config.Config, db *database.Database) (*Bot, error) {
 	bot := newBotWithBackend(lifecycleCtx, lifecycleCancel, cfg, db, tz, backend)
 	if bundle != nil && bundle.bindHandlers != nil {
 		bundle.bindHandlers(bot)
+	}
+	if musicClient != nil {
+		musicBundle := newDisgoMusicBackendBundle(musicClient)
+		if musicBundle != nil && musicBundle.backend != nil {
+			bot.musicRuntime = musicBundle.backend.runtime
+		}
+		if musicBundle != nil && musicBundle.bindHandlers != nil {
+			musicBundle.bindHandlers(bot)
+		}
 	}
 
 	return bot, nil
@@ -527,6 +397,14 @@ func (b *Bot) Start() error {
 	}
 	if err := runtime.Open(); err != nil {
 		return fmt.Errorf("failed to open Discord session: %w", annotateDiscordSessionOpenError(err))
+	}
+	if b.musicRuntime != nil {
+		if err := b.musicRuntime.Open(); err != nil {
+			if closeErr := runtime.Close(); closeErr != nil {
+				return fmt.Errorf("failed to open music Discord session: %w (also failed to close primary Discord session: %v)", annotateDiscordSessionOpenError(err), closeErr)
+			}
+			return fmt.Errorf("failed to open music Discord session: %w", annotateDiscordSessionOpenError(err))
+		}
 	}
 
 	logger.Info("Bot connected to Discord")
@@ -567,52 +445,6 @@ func shouldSuppressDiscordGatewayLog(level int, message string) bool {
 	return false
 }
 
-// Stop gracefully shuts down the bot by canceling cleanup, TTS, and Discord runtime resources.
-func (b *Bot) Stop() {
-	if b.lifecycleCancel != nil {
-		b.lifecycleCancel()
-	}
-
-	b.cleanupTasksMux.Lock()
-	tasks := make([]*CleanupTask, 0, len(b.cleanupTasks))
-	for _, task := range b.cleanupTasks {
-		tasks = append(tasks, task)
-	}
-	b.cleanupTasks = make(map[string]*CleanupTask)
-	b.cleanupTasksMux.Unlock()
-
-	b.timerQueueRecoveriesMux.Lock()
-	b.timerQueueRecoveries = make(map[string]*timerQueueRecoveryState)
-	b.timerQueueRecoveriesMux.Unlock()
-
-	b.guildTTSAccessReconcilesMux.Lock()
-	b.guildTTSAccessReconciles = make(map[string]*guildTTSAccessReconcileState)
-	b.guildTTSAccessReconcilesMux.Unlock()
-
-	b.ttsAccessInterestedGuildsMux.Lock()
-	b.ttsAccessInterestedGuilds = make(map[string]ttsAccessInterestedGuildState)
-	b.ttsAccessInterestedGuildsReady = false
-	b.ttsAccessInterestedGuildsMux.Unlock()
-
-	b.shutdownTTSSessionManager()
-	b.shutdownTTSDisgoVoiceManager()
-
-	for _, task := range tasks {
-		cancelObservedCleanupTask(task)
-	}
-
-	if b.sessionCloseFn != nil {
-		if err := b.sessionCloseFn(); err != nil {
-			logger.Error("Failed to close Discord session: %v", err)
-		}
-	} else if b.runtime != nil {
-		if err := b.runtime.Close(); err != nil {
-			logger.Error("Failed to close Discord runtime: %v", err)
-		}
-	}
-	logger.Info("Bot disconnected from Discord")
-}
-
 func (b *Bot) handleReadyEvent(username, userID string, guildCount int) {
 	b.rememberReadyBotUserID(userID)
 
@@ -631,6 +463,9 @@ func (b *Bot) handleReadyEvent(username, userID string, guildCount int) {
 		logger.Error("Failed to load persistent data: %v", err)
 		b.launchPersistentDataRecovery()
 	}
+	if err := b.reconcilePersistentMusicPanels(); err != nil {
+		logger.Error("Failed to reconcile persistent music panels: %v", err)
+	}
 
 	b.startExpiryWorker()
 }
@@ -646,6 +481,9 @@ func (b *Bot) handleResumedEvent(event *discordResumed) {
 	}
 	logger.Info("Bot resumed Discord gateway session (trace entries: %d)", traceCount)
 
+	if err := b.reconcilePersistentMusicPanels(); err != nil {
+		logger.Error("Failed to reload persistent music panels after resume: %v", err)
+	}
 	if b.ttsAccessAutomaticReconcileDisabled() {
 		return
 	}
@@ -1962,6 +1800,18 @@ func (b *Bot) upsertTTSUserVoice(guildID, userID, voiceKey string) error {
 	return nil
 }
 
+func (b *Bot) upsertMusicChannelID(guildID, channelID string) error {
+	if b.upsertMusicChannelIDFn != nil {
+		return b.upsertMusicChannelIDFn(guildID, channelID)
+	}
+	if b.db == nil {
+		return fmt.Errorf("database is unavailable")
+	}
+
+	_, err := b.db.UpsertMusicChannelID(guildID, channelID)
+	return err
+}
+
 func (b *Bot) deleteTTSUserVoice(guildID, userID string) error {
 	if b.deleteTTSUserVoiceFn != nil {
 		if err := b.deleteTTSUserVoiceFn(guildID, userID); err != nil {
@@ -1979,29 +1829,6 @@ func (b *Bot) deleteTTSUserVoice(guildID, userID string) error {
 	}
 	b.invalidateTTSUserVoiceCache(guildID, userID)
 	return nil
-}
-
-func (b *Bot) currentTTSTargetVoiceChannelID(guildID string) string {
-	if b.currentTTSTargetVoiceChannelIDFn == nil {
-		return b.getTTSSessionManager().CurrentTargetVoiceChannelID(guildID)
-	}
-
-	return strings.TrimSpace(b.currentTTSTargetVoiceChannelIDFn(guildID))
-}
-
-func (b *Bot) getTTSSessionManager() *ttsSessionManager {
-	if b == nil {
-		return nil
-	}
-
-	b.ttsSessionManagerMux.Lock()
-	defer b.ttsSessionManagerMux.Unlock()
-
-	if b.ttsSessionManager == nil {
-		b.ttsSessionManager = newTTSSessionManager(b)
-	}
-
-	return b.ttsSessionManager
 }
 
 func (b *Bot) getTTSDisgoVoiceManager() disgovoice.Manager {
@@ -2046,21 +1873,6 @@ func (b *Bot) initTTSDisgoVoiceManager() error {
 	return nil
 }
 
-func (b *Bot) shutdownTTSSessionManager() {
-	if b == nil {
-		return
-	}
-
-	b.ttsSessionManagerMux.Lock()
-	manager := b.ttsSessionManager
-	b.ttsSessionManager = nil
-	b.ttsSessionManagerMux.Unlock()
-
-	if manager != nil {
-		manager.Shutdown()
-	}
-}
-
 func (b *Bot) shutdownTTSDisgoVoiceManager() {
 	if b == nil {
 		return
@@ -2090,22 +1902,6 @@ func (b *Bot) currentSelectedTTSBotUserID(guildID string) (string, error) {
 	}
 
 	return normalizeOptionalString(config.ExternalBotUserID), nil
-}
-
-func (b *Bot) cancelSelfModeTTSIfDeselected(guildID, previousSelectedBotUserID, nextSelectedBotUserID string, previousLookupFailed bool) {
-	selfUserID := b.ownedBotUserID()
-	if selfUserID == "" {
-		return
-	}
-	if nextSelectedBotUserID == selfUserID {
-		return
-	}
-	if previousSelectedBotUserID != selfUserID && !previousLookupFailed {
-		return
-	}
-
-	b.getTTSSessionManager().CancelGuild(guildID)
-	logger.Info("Cancelled in-memory TTS session for guild %s after deselecting PoolBot self mode", guildID)
 }
 
 func (b *Bot) listTTSRoleGrants(guildID string) ([]*models.TTSRoleGrant, error) {

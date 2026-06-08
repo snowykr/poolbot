@@ -13,8 +13,12 @@ type discordChannelType int
 const (
 	discordInteractionApplicationCommand                discordInteractionType         = 2
 	discordInteractionMessageComponent                  discordInteractionType         = 3
+	discordInteractionModalSubmit                       discordInteractionType         = 5
 	discordInteractionResponseCreateMessageWithSource   discordInteractionResponseType = 4
 	discordInteractionResponseDeferredMessageWithSource discordInteractionResponseType = 5
+	discordInteractionResponseDeferredUpdateMessage     discordInteractionResponseType = 6
+	discordInteractionResponseUpdateMessage             discordInteractionResponseType = 7
+	discordInteractionResponseModal                     discordInteractionResponseType = 9
 	discordMessageFlagEphemeral                         discordMessageFlags            = 1 << 6
 )
 

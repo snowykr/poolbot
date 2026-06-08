@@ -87,6 +87,146 @@ func TestNewUsesDisgoBackendWithRequiredGatewayIntents(t *testing.T) {
 	}
 }
 
+func TestMusicDisgoGatewayIntentsAvoidMessageContent(t *testing.T) {
+	intents := musicDisgoGatewayIntents()
+	if !intents.Has(disgogateway.IntentGuilds) {
+		t.Fatalf("expected music bot guild intent to be enabled, got intents=%d", intents)
+	}
+	if !intents.Has(disgogateway.IntentGuildVoiceStates) {
+		t.Fatalf("expected music bot voice-state intent to be enabled, got intents=%d", intents)
+	}
+	if intents.Has(disgogateway.IntentGuildMessages) {
+		t.Fatalf("expected music bot guild-message intent to remain disabled, got intents=%d", intents)
+	}
+	if intents.Has(disgogateway.IntentMessageContent) {
+		t.Fatalf("expected music bot message-content intent to remain disabled, got intents=%d", intents)
+	}
+}
+
+func TestNewCreatesSeparateMusicRuntimeWhenMusicTokenConfigured(t *testing.T) {
+	previousNewDisgoClientFn := newDisgoClientFn
+	previousNewMusicDisgoClientFn := newMusicDisgoClientFn
+	defer func() {
+		newDisgoClientFn = previousNewDisgoClientFn
+		newMusicDisgoClientFn = previousNewMusicDisgoClientFn
+	}()
+
+	var primaryTokens []string
+	newDisgoClientFn = func(token string, _ string) (*disgobot.Client, error) {
+		primaryTokens = append(primaryTokens, token)
+		return &disgobot.Client{
+			Rest:   disgorest.New(disgorest.NewClient("Bot test-token")),
+			Caches: disgocache.New(),
+		}, nil
+	}
+	var musicTokens []string
+	newMusicDisgoClientFn = func(token string, _ string) (*disgobot.Client, error) {
+		musicTokens = append(musicTokens, token)
+		return &disgobot.Client{
+			Rest:   disgorest.New(disgorest.NewClient("Bot test-token")),
+			Caches: disgocache.New(),
+		}, nil
+	}
+
+	b, err := New(&config.Config{DiscordToken: "primary-token", MusicDiscordToken: "music-token", Timezone: "UTC"}, nil)
+	if err != nil {
+		t.Fatalf("New returned error: %v", err)
+	}
+	if len(primaryTokens) != 1 || primaryTokens[0] != "primary-token" {
+		t.Fatalf("expected primary token to create primary client, got %v", primaryTokens)
+	}
+	if len(musicTokens) != 1 || musicTokens[0] != "music-token" {
+		t.Fatalf("expected music token to create music client, got %v", musicTokens)
+	}
+	if b.musicRuntime == nil {
+		t.Fatal("expected separate music runtime to be configured")
+	}
+}
+
+func TestNewRejectsMusicTokenMatchingPrimaryToken(t *testing.T) {
+	_, err := newMusicDisgoClientIfConfigured("same-token", "same-token", "info")
+	if err == nil {
+		t.Fatal("expected matching music token to be rejected")
+	}
+	if !strings.Contains(err.Error(), "MUSIC_DISCORD_TOKEN") {
+		t.Fatalf("unexpected error: %v", err)
+	}
+}
+
+type recordingDiscordRuntime struct {
+	openErr    error
+	openCalls  atomic.Int32
+	closeCalls atomic.Int32
+}
+
+func (r *recordingDiscordRuntime) SupportsGuildMemberHydration() bool { return false }
+func (r *recordingDiscordRuntime) Open() error {
+	r.openCalls.Add(1)
+	return r.openErr
+}
+func (r *recordingDiscordRuntime) Close() error {
+	r.closeCalls.Add(1)
+	return nil
+}
+func (r *recordingDiscordRuntime) Channel(string) (*discordChannel, error) { return nil, nil }
+func (r *recordingDiscordRuntime) Guild(string) (*discordGuild, error)     { return nil, nil }
+func (r *recordingDiscordRuntime) GuildRoles(string) ([]*discordRole, error) {
+	return nil, nil
+}
+func (r *recordingDiscordRuntime) GuildMember(string, string) (*discordMember, error) {
+	return nil, nil
+}
+func (r *recordingDiscordRuntime) GuildMemberRoleAdd(string, string, string) error {
+	return nil
+}
+func (r *recordingDiscordRuntime) GuildMemberRoleRemove(string, string, string) error {
+	return nil
+}
+func (r *recordingDiscordRuntime) ChannelMessages(string, int, string, string, string) ([]*discordMessage, error) {
+	return nil, nil
+}
+func (r *recordingDiscordRuntime) ChannelMessage(string, string) (*discordMessage, error) {
+	return nil, nil
+}
+func (r *recordingDiscordRuntime) CreateChannelMessage(string, discordMessageSpec) (*discordMessage, error) {
+	return nil, nil
+}
+func (r *recordingDiscordRuntime) EditChannelMessage(string, string, discordMessageSpec) (*discordMessage, error) {
+	return nil, nil
+}
+func (r *recordingDiscordRuntime) ClassifyMessageRESTError(err error) discordMessageRESTErrorKind {
+	return classifyDiscordMessageRESTError(err)
+}
+func (r *recordingDiscordRuntime) ChannelMessageDelete(string, string) error {
+	return nil
+}
+func (r *recordingDiscordRuntime) ChannelMessagesBulkDelete(string, []string) error {
+	return nil
+}
+
+func TestStartClosesPrimaryRuntimeWhenMusicRuntimeOpenFails(t *testing.T) {
+	primaryRuntime := &recordingDiscordRuntime{}
+	musicRuntime := &recordingDiscordRuntime{openErr: fmt.Errorf("music gateway failed")}
+	b := &Bot{runtime: primaryRuntime, musicRuntime: musicRuntime}
+
+	err := b.Start()
+	if err == nil {
+		t.Fatal("expected music runtime open failure")
+	}
+	if !strings.Contains(err.Error(), "failed to open music Discord session") {
+		t.Fatalf("unexpected start error: %v", err)
+	}
+	if primaryRuntime.openCalls.Load() != 1 {
+		t.Fatalf("expected primary runtime to open once, got %d", primaryRuntime.openCalls.Load())
+	}
+	if musicRuntime.openCalls.Load() != 1 {
+		t.Fatalf("expected music runtime to open once, got %d", musicRuntime.openCalls.Load())
+	}
+	if primaryRuntime.closeCalls.Load() != 1 {
+		t.Fatalf("expected primary runtime to close after music failure, got %d", primaryRuntime.closeCalls.Load())
+	}
+}
+
 func TestShouldSuppressDiscordLogSuppressesLowValueInfoNoise(t *testing.T) {
 	tests := []struct {
 		name     string
@@ -4254,6 +4394,7 @@ func TestBotStopCancelsTTSSessionWorkersAndDisconnectsVoice(t *testing.T) {
 	if !closed {
 		t.Fatal("expected Bot.Stop to close the Discord session")
 	}
+	awaitTTSSessionClear(t, manager, "guild-1")
 	if conn.disconnectCalls.Load() != 1 {
 		t.Fatalf("expected Bot.Stop to disconnect active TTS voice connection once, got %d", conn.disconnectCalls.Load())
 	}
@@ -17865,6 +18006,7 @@ func newTestBot() *Bot {
 		cleanupTaskStops:              make(map[string]int),
 		guildTTSAccessReconciles:      make(map[string]*guildTTSAccessReconcileState),
 		messageCreateRecoveries:       make(map[string]*messageCreateRecoveryState),
+		musicPanelRefreshes:           make(map[string]*musicPanelRefreshState),
 		timerQueueRecoveries:          make(map[string]*timerQueueRecoveryState),
 		ttsChannelConfigCache:         newTTSChannelConfigCache(),
 		ttsReadinessCache:             newTTSReadinessCache(),

@@ -1,0 +1,718 @@
+package bot
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"poolbot/internal/models"
+	"poolbot/internal/music"
+)
+
+func TestRenderMusicPanelMessagePlaying(t *testing.T) {
+	snapshot := music.SessionSnapshot{
+		Current:         &music.Track{Title: "Song", URL: "https://example.com/song", Thumbnail: "https://example.com/thumb.jpg", Duration: "3:21", Uploader: "artist", RequestedByID: "user-1"},
+		Queue:           []music.Track{{Title: "Next song", Duration: "4:00", Uploader: "artist 2", RequestedBy: "tester", QueueItemID: "q-2"}},
+		QueueGeneration: 7,
+	}
+	spec := renderMusicPanelMessage(snapshot)
+	if len(spec.Embeds) != 1 || spec.Embeds[0].URL != "https://example.com/song" || spec.Embeds[0].Thumbnail != "https://example.com/thumb.jpg" {
+		t.Fatalf("unexpected panel embed: %+v", spec.Embeds)
+	}
+	if len(spec.Components) != 3 {
+		t.Fatalf("component rows = %d, want 3", len(spec.Components))
+	}
+	if len(spec.Embeds[0].Fields) != 4 {
+		t.Fatalf("embed fields = %d, want 4", len(spec.Embeds[0].Fields))
+	}
+	if len(spec.Components[0].Buttons) != 4 {
+		t.Fatalf("control buttons = %d, want 4", len(spec.Components[0].Buttons))
+	}
+	if got := spec.Components[0].Buttons[0].Label; got != "이전 곡" {
+		t.Fatalf("previous button label = %q, want text label", got)
+	}
+	if got := spec.Components[0].Buttons[1].Label; got != "일시정지" {
+		t.Fatalf("toggle button label = %q, want pause label", got)
+	}
+	if len(spec.Components[2].Buttons) != 1 || spec.Components[2].Buttons[0].CustomID != musicPanelAddCustomID {
+		t.Fatalf("add button row = %+v, want add button below queue dropdown", spec.Components[2].Buttons)
+	}
+	queueSelect := spec.Components[1].StringSelect
+	if queueSelect == nil || queueSelect.Disabled || len(queueSelect.Options) != 1 {
+		t.Fatalf("unexpected queue select: %+v", queueSelect)
+	}
+	if got := queueSelect.Options[0].Label; got != "1. Next song" {
+		t.Fatalf("queue option label = %q, want numbered label", got)
+	}
+	if got := queueSelect.Options[0].Value; got != "7:q-2" {
+		t.Fatalf("queue option value = %q, want generation + queue item id", got)
+	}
+}
+
+func TestEnsureMusicPanelCreatesAndStoresMessageID(t *testing.T) {
+	b := newTestBot()
+	channelID := "channel-1"
+	config := &models.MusicChannel{GuildID: "guild-1", ChannelID: &channelID, ConfigGeneration: 3, Enabled: true}
+	storedMessageID := ""
+	b.getMusicPanelConfigFn = func(guildID string) (*models.MusicChannel, error) {
+		if guildID != "guild-1" {
+			t.Fatalf("unexpected guild: %s", guildID)
+		}
+		copy := *config
+		return &copy, nil
+	}
+	b.storeMusicPanelMessageIDFn = func(_ *models.MusicChannel, messageID string, _ *time.Time) (bool, error) {
+		storedMessageID = messageID
+		config.PanelMessageID = &messageID
+		return true, nil
+	}
+	session := &discordSession{}
+	session.CreateChannelMessageFn = func(gotChannelID string, spec discordMessageSpec) (*discordMessage, error) {
+		if gotChannelID != channelID {
+			t.Fatalf("unexpected create channel id: %s", gotChannelID)
+		}
+		if len(spec.Components) != 3 {
+			t.Fatalf("unexpected panel spec: %+v", spec)
+		}
+		return &discordMessage{ID: "panel-1", ChannelID: gotChannelID}, nil
+	}
+	b.runtime = newDiscordRuntime(session)
+
+	message, err := b.ensureMusicPanel("guild-1")
+	if err != nil {
+		t.Fatalf("ensureMusicPanel returned error: %v", err)
+	}
+	if message == nil || message.ID != "panel-1" {
+		t.Fatalf("unexpected message: %+v", message)
+	}
+	if storedMessageID != "panel-1" {
+		t.Fatalf("stored message id = %q, want panel-1", storedMessageID)
+	}
+}
+
+func TestEnsureMusicPanelRecreatesUnknownMessage(t *testing.T) {
+	b := newTestBot()
+	channelID := "channel-1"
+	panelID := "stale-panel"
+	config := &models.MusicChannel{GuildID: "guild-1", ChannelID: &channelID, PanelMessageID: &panelID, ConfigGeneration: 4, Enabled: true}
+	storedMessageID := ""
+	b.getMusicPanelConfigFn = func(string) (*models.MusicChannel, error) { copy := *config; return &copy, nil }
+	b.storeMusicPanelMessageIDFn = func(_ *models.MusicChannel, messageID string, _ *time.Time) (bool, error) {
+		storedMessageID = messageID
+		return true, nil
+	}
+	session := &discordSession{}
+	session.ChannelMessageFn = func(string, string) (*discordMessage, error) { return nil, errors.New("unknown") }
+	session.ClassifyMessageRESTErrorFn = func(err error) discordMessageRESTErrorKind { return discordMessageRESTErrorUnknownMessage }
+	session.CreateChannelMessageFn = func(string, discordMessageSpec) (*discordMessage, error) { return &discordMessage{ID: "panel-2"}, nil }
+	b.runtime = newDiscordRuntime(session)
+
+	message, err := b.ensureMusicPanel("guild-1")
+	if err != nil {
+		t.Fatalf("ensureMusicPanel returned error: %v", err)
+	}
+	if message == nil || message.ID != "panel-2" {
+		t.Fatalf("unexpected recreated message: %+v", message)
+	}
+	if storedMessageID != "panel-2" {
+		t.Fatalf("stored message id = %q, want panel-2", storedMessageID)
+	}
+}
+
+func TestEnsureMusicPanelRetainsStoredIDOnForbiddenFetch(t *testing.T) {
+	b := newTestBot()
+	channelID := "channel-1"
+	panelID := "panel-1"
+	cleared := false
+	b.getMusicPanelConfigFn = func(string) (*models.MusicChannel, error) {
+		return &models.MusicChannel{GuildID: "guild-1", ChannelID: &channelID, PanelMessageID: &panelID, ConfigGeneration: 1, Enabled: true}, nil
+	}
+	b.clearMusicPanelMessageIDFn = func(*models.MusicChannel, *string) (bool, error) {
+		cleared = true
+		return true, nil
+	}
+	session := &discordSession{}
+	session.ChannelMessageFn = func(string, string) (*discordMessage, error) { return nil, errors.New("forbidden") }
+	session.ClassifyMessageRESTErrorFn = func(error) discordMessageRESTErrorKind { return discordMessageRESTErrorForbidden }
+	session.CreateChannelMessageFn = func(string, discordMessageSpec) (*discordMessage, error) {
+		t.Fatal("forbidden fetch should not create a replacement panel")
+		return nil, nil
+	}
+	b.runtime = newDiscordRuntime(session)
+
+	if _, err := b.ensureMusicPanel("guild-1"); err == nil {
+		t.Fatal("expected ensureMusicPanel to surface forbidden fetch error")
+	}
+	if cleared {
+		t.Fatal("forbidden fetch should retain stored panel identity")
+	}
+}
+
+func TestEnsureMusicPanelFailsClosedDuringShutdown(t *testing.T) {
+	b := newTestBot()
+	channelID := "channel-1"
+	b.getMusicPanelConfigFn = func(string) (*models.MusicChannel, error) {
+		b.markVoiceFeatureShutdownStarted()
+		return &models.MusicChannel{GuildID: "guild-1", ChannelID: &channelID, ConfigGeneration: 1, Enabled: true}, nil
+	}
+	if _, err := b.ensureMusicPanel("guild-1"); err == nil {
+		t.Fatal("expected ensureMusicPanel to fail closed during shutdown")
+	}
+}
+
+func TestEnsureMusicPanelWithExistingManagerFailsClosedDuringShutdown(t *testing.T) {
+	b := newTestBot()
+	channelID := "channel-1"
+	manager := music.NewSessionManager(nil)
+	b.musicSessionManager = manager
+	b.getMusicPanelConfigFn = func(string) (*models.MusicChannel, error) {
+		b.markVoiceFeatureShutdownStarted()
+		return &models.MusicChannel{GuildID: "guild-1", ChannelID: &channelID, ConfigGeneration: 1, Enabled: true}, nil
+	}
+	session := &discordSession{}
+	session.CreateChannelMessageFn = func(string, discordMessageSpec) (*discordMessage, error) {
+		t.Fatal("ensureMusicPanel should not create during shutdown")
+		return nil, nil
+	}
+	session.EditChannelMessageFn = func(string, string, discordMessageSpec) (*discordMessage, error) {
+		t.Fatal("ensureMusicPanel should not edit during shutdown")
+		return nil, nil
+	}
+	b.runtime = newDiscordRuntime(session)
+	if _, err := b.ensureMusicPanel("guild-1"); err == nil {
+		t.Fatal("expected ensureMusicPanel to fail closed during shutdown with existing manager")
+	}
+}
+
+func TestRecreateMusicPanelSkipsDeleteAndClearDuringShutdown(t *testing.T) {
+	b := newTestBot()
+	channelID := "channel-1"
+	panelID := "panel-1"
+	deletes := 0
+	clears := 0
+	b.getMusicPanelConfigFn = func(string) (*models.MusicChannel, error) {
+		b.markVoiceFeatureShutdownStarted()
+		return &models.MusicChannel{GuildID: "guild-1", ChannelID: &channelID, PanelMessageID: &panelID, ConfigGeneration: 1, Enabled: true}, nil
+	}
+	b.clearMusicPanelMessageIDFn = func(*models.MusicChannel, *string) (bool, error) {
+		clears++
+		return true, nil
+	}
+	session := &discordSession{}
+	session.ChannelMessageDeleteFn = func(string, string) error {
+		deletes++
+		return nil
+	}
+	b.runtime = newDiscordRuntime(session)
+	if err := b.recreateMusicPanel("guild-1"); err == nil {
+		t.Fatal("expected recreateMusicPanel to fail closed during shutdown")
+	}
+	if deletes != 0 || clears != 0 {
+		t.Fatalf("shutdown recreate should not delete or clear, got deletes=%d clears=%d", deletes, clears)
+	}
+}
+
+func TestScheduleMusicPanelRefreshPreservesDelayedRecreateAcrossOrdinaryRefresh(t *testing.T) {
+	b := newTestBot()
+	t.Cleanup(func() {
+		b.lifecycleCancel()
+	})
+	channelID := "channel-1"
+	currentPanelID := "100"
+	var panelMux sync.Mutex
+	b.getMusicPanelConfigFn = func(string) (*models.MusicChannel, error) {
+		panelMux.Lock()
+		defer panelMux.Unlock()
+		config := &models.MusicChannel{GuildID: "guild-1", ChannelID: &channelID, ConfigGeneration: 1, Enabled: true}
+		if currentPanelID != "" {
+			panelID := currentPanelID
+			config.PanelMessageID = &panelID
+		}
+		return config, nil
+	}
+	b.clearMusicPanelMessageIDFn = func(_ *models.MusicChannel, _ *string) (bool, error) {
+		panelMux.Lock()
+		defer panelMux.Unlock()
+		currentPanelID = ""
+		return true, nil
+	}
+	b.storeMusicPanelMessageIDFn = func(_ *models.MusicChannel, messageID string, _ *time.Time) (bool, error) {
+		panelMux.Lock()
+		defer panelMux.Unlock()
+		currentPanelID = messageID
+		return true, nil
+	}
+
+	edited := make(chan struct{}, 1)
+	deleted := make(chan struct{}, 1)
+	created := make(chan struct{}, 1)
+	signal := func(ch chan struct{}) {
+		select {
+		case ch <- struct{}{}:
+		default:
+		}
+	}
+	session := &discordSession{}
+	session.ChannelMessageFn = func(_ string, messageID string) (*discordMessage, error) {
+		panelMux.Lock()
+		defer panelMux.Unlock()
+		if currentPanelID == "" || messageID != currentPanelID {
+			return nil, errors.New("unknown message")
+		}
+		return &discordMessage{ID: messageID, ChannelID: channelID}, nil
+	}
+	session.EditChannelMessageFn = func(_ string, messageID string, _ discordMessageSpec) (*discordMessage, error) {
+		signal(edited)
+		return &discordMessage{ID: messageID, ChannelID: channelID}, nil
+	}
+	session.ChannelMessageDeleteFn = func(_ string, messageID string) error {
+		if messageID != "100" {
+			t.Fatalf("deleted message id = %q, want original panel", messageID)
+		}
+		signal(deleted)
+		return nil
+	}
+	session.CreateChannelMessageFn = func(_ string, _ discordMessageSpec) (*discordMessage, error) {
+		signal(created)
+		return &discordMessage{ID: "101", ChannelID: channelID}, nil
+	}
+	b.runtime = newDiscordRuntime(session)
+
+	b.scheduleMusicPanelRefresh(musicPanelRefreshRequest{guildID: "guild-1", recreate: true, delay: 20 * time.Millisecond})
+	b.scheduleMusicPanelRefresh(musicPanelRefreshRequest{guildID: "guild-1"})
+
+	select {
+	case <-edited:
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for ordinary panel edit")
+	}
+	select {
+	case <-deleted:
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for delayed panel recreate delete")
+	}
+	select {
+	case <-created:
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for delayed panel recreate create")
+	}
+}
+
+func TestScheduleMusicPanelRefreshCoalescesOrdinaryRefreshes(t *testing.T) {
+	b := newTestBot()
+	t.Cleanup(func() {
+		b.lifecycleCancel()
+	})
+	channelID := "channel-1"
+	panelID := "100"
+	b.getMusicPanelConfigFn = func(string) (*models.MusicChannel, error) {
+		return &models.MusicChannel{GuildID: "guild-1", ChannelID: &channelID, PanelMessageID: &panelID, ConfigGeneration: 1, Enabled: true}, nil
+	}
+	session := &discordSession{}
+	session.ChannelMessageFn = func(_ string, messageID string) (*discordMessage, error) {
+		return &discordMessage{ID: messageID, ChannelID: channelID}, nil
+	}
+	var edits atomic.Int32
+	edited := make(chan struct{}, 1)
+	session.EditChannelMessageFn = func(_ string, messageID string, _ discordMessageSpec) (*discordMessage, error) {
+		edits.Add(1)
+		select {
+		case edited <- struct{}{}:
+		default:
+		}
+		return &discordMessage{ID: messageID, ChannelID: channelID}, nil
+	}
+	b.runtime = newDiscordRuntime(session)
+
+	b.scheduleMusicPanelRefresh(musicPanelRefreshRequest{guildID: "guild-1", delay: 20 * time.Millisecond})
+	b.scheduleMusicPanelRefresh(musicPanelRefreshRequest{guildID: "guild-1", delay: 20 * time.Millisecond})
+	b.scheduleMusicPanelRefresh(musicPanelRefreshRequest{guildID: "guild-1", delay: 20 * time.Millisecond})
+
+	select {
+	case <-edited:
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for coalesced ordinary panel edit")
+	}
+	<-time.After(50 * time.Millisecond)
+	if got := edits.Load(); got != 1 {
+		t.Fatalf("ordinary refresh edits = %d, want one coalesced edit", got)
+	}
+}
+
+func TestScheduleMusicPanelRefreshDropsSupersededOrdinaryRefreshQueuedBehindEdit(t *testing.T) {
+	b := newTestBot()
+	t.Cleanup(func() {
+		b.lifecycleCancel()
+	})
+	channelID := "channel-1"
+	panelID := "100"
+	b.getMusicPanelConfigFn = func(string) (*models.MusicChannel, error) {
+		return &models.MusicChannel{GuildID: "guild-1", ChannelID: &channelID, PanelMessageID: &panelID, ConfigGeneration: 1, Enabled: true}, nil
+	}
+	session := &discordSession{}
+	session.ChannelMessageFn = func(_ string, messageID string) (*discordMessage, error) {
+		return &discordMessage{ID: messageID, ChannelID: channelID}, nil
+	}
+	var edits atomic.Int32
+	edited := make(chan struct{}, 4)
+	session.EditChannelMessageFn = func(_ string, messageID string, _ discordMessageSpec) (*discordMessage, error) {
+		edits.Add(1)
+		select {
+		case edited <- struct{}{}:
+		default:
+		}
+		return &discordMessage{ID: messageID, ChannelID: channelID}, nil
+	}
+	b.runtime = newDiscordRuntime(session)
+
+	b.musicPanelEnsureMux.Lock()
+	b.scheduleMusicPanelRefresh(musicPanelRefreshRequest{guildID: "guild-1"})
+	time.Sleep(20 * time.Millisecond)
+	b.scheduleMusicPanelRefresh(musicPanelRefreshRequest{guildID: "guild-1"})
+	b.musicPanelEnsureMux.Unlock()
+
+	select {
+	case <-edited:
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for panel edit")
+	}
+	<-time.After(50 * time.Millisecond)
+	if got := edits.Load(); got != 1 {
+		t.Fatalf("ordinary refresh edits after superseded wait = %d, want one latest edit", got)
+	}
+}
+
+func TestHandleMusicPanelComponentRejectsBlankMessageID(t *testing.T) {
+	b := newTestBot()
+	channelID := "channel-1"
+	panelID := "panel-1"
+	b.getMusicPanelConfigFn = func(string) (*models.MusicChannel, error) {
+		return &models.MusicChannel{GuildID: "guild-1", ChannelID: &channelID, PanelMessageID: &panelID, ConfigGeneration: 1, Enabled: true}, nil
+	}
+	handle := commandInteractionHandle{guildID: "guild-1", channelID: channelID, inner: &discordInteraction{Member: &discordMember{User: &discordUser{ID: "user-1"}}}}
+	var description string
+	handle.respondMessageSpecFn = func(spec discordMessageSpec, _ commandInteractionResponseType) error {
+		description = spec.Embeds[0].Description
+		return nil
+	}
+	b.handleMusicPanelComponent(handle, musicPanelComponentData{CustomID: musicPanelAddCustomID})
+	if description != musicPanelWrongChannelMessage {
+		t.Fatalf("blank message id description = %q, want %q", description, musicPanelWrongChannelMessage)
+	}
+}
+
+func TestHandleMusicPanelComponentAddOpensModal(t *testing.T) {
+	b := newTestBot()
+	channelID := "channel-1"
+	panelID := "panel-1"
+	b.getMusicPanelConfigFn = func(string) (*models.MusicChannel, error) {
+		return &models.MusicChannel{GuildID: "guild-1", ChannelID: &channelID, PanelMessageID: &panelID, ConfigGeneration: 1, Enabled: true}, nil
+	}
+	handle := commandInteractionHandle{guildID: "guild-1", channelID: channelID}
+	called := false
+	handle.respondModalSpecFn = func(spec discordModalSpec) error {
+		called = true
+		if spec.CustomID != musicPanelModalCustomID || spec.Title != "음악 추가" {
+			t.Fatalf("unexpected modal: %+v", spec)
+		}
+		return nil
+	}
+	b.handleMusicPanelComponent(handle, musicPanelComponentData{CustomID: musicPanelAddCustomID, MessageID: panelID})
+	if !called {
+		t.Fatal("expected modal response")
+	}
+}
+
+func TestHandleMusicPanelComponentRejectsUnauthorizedUser(t *testing.T) {
+	b := newTestBot()
+	channelID := "channel-1"
+	panelID := "panel-1"
+	b.getMusicPanelConfigFn = func(string) (*models.MusicChannel, error) {
+		return &models.MusicChannel{GuildID: "guild-1", ChannelID: &channelID, PanelMessageID: &panelID, ConfigGeneration: 1, Enabled: true}, nil
+	}
+	b.currentMusicUserVoiceChannelIDFn = func(string, string) string { return "voice-2" }
+	started := make(chan struct{}, 1)
+	manager := music.NewSessionManager(func(ctx context.Context, track music.Track) error {
+		started <- struct{}{}
+		<-ctx.Done()
+		return ctx.Err()
+	})
+	b.musicSessionManager = manager
+	if err := manager.Enqueue(b.musicCommandContext(), "guild-1", music.Track{URL: "https://example.com/current", Title: "current", VoiceChannelID: "voice-1"}); err != nil {
+		t.Fatalf("enqueue returned error: %v", err)
+	}
+	<-started
+	handle := commandInteractionHandle{
+		guildID:   "guild-1",
+		channelID: channelID,
+		inner:     &discordInteraction{Member: &discordMember{User: &discordUser{ID: "user-1"}}},
+	}
+	var description string
+	handle.respondMessageSpecFn = func(spec discordMessageSpec, _ commandInteractionResponseType) error {
+		description = spec.Embeds[0].Description
+		return nil
+	}
+	b.handleMusicPanelComponent(handle, musicPanelComponentData{CustomID: "music:ctrl:next", MessageID: panelID})
+	if description != musicPanelUnauthorizedMessage {
+		t.Fatalf("unauthorized description = %q, want %q", description, musicPanelUnauthorizedMessage)
+	}
+}
+
+func TestHandleMusicPanelComponentNextStartsNextQueuedTrack(t *testing.T) {
+	b := newTestBot()
+	channelID := "channel-1"
+	panelID := "panel-1"
+	b.getMusicPanelConfigFn = func(string) (*models.MusicChannel, error) {
+		return &models.MusicChannel{GuildID: "guild-1", ChannelID: &channelID, PanelMessageID: &panelID, ConfigGeneration: 1, Enabled: true}, nil
+	}
+	b.currentMusicUserVoiceChannelIDFn = func(string, string) string { return "voice-1" }
+	started := make(chan music.Track, 2)
+	manager := music.NewSessionManager(func(ctx context.Context, track music.Track) error {
+		started <- track
+		<-ctx.Done()
+		return ctx.Err()
+	})
+	b.musicSessionManager = manager
+	if err := manager.Enqueue(b.musicCommandContext(), "guild-1", music.Track{URL: "https://example.com/current", Title: "current", VoiceChannelID: "voice-1"}); err != nil {
+		t.Fatalf("enqueue current returned error: %v", err)
+	}
+	if got := waitMusicPanelTrackTitle(t, started); got != "current" {
+		t.Fatalf("started track = %q, want current", got)
+	}
+	if err := manager.Enqueue(b.musicCommandContext(), "guild-1", music.Track{URL: "https://example.com/next", Title: "next", VoiceChannelID: "voice-1"}); err != nil {
+		t.Fatalf("enqueue next returned error: %v", err)
+	}
+	handle := commandInteractionHandle{
+		guildID:   "guild-1",
+		channelID: channelID,
+		inner:     &discordInteraction{Member: &discordMember{User: &discordUser{ID: "user-1"}}},
+	}
+	var responseType commandInteractionResponseType
+	handle.respondMessageSpecFn = func(spec discordMessageSpec, gotType commandInteractionResponseType) error {
+		responseType = gotType
+		if gotType != commandInteractionResponseDeferredUpdateMessage && len(spec.Embeds) != 1 {
+			t.Fatalf("unexpected update spec: %+v", spec)
+		}
+		return nil
+	}
+
+	b.handleMusicPanelComponent(handle, musicPanelComponentData{CustomID: "music:ctrl:next", MessageID: panelID})
+	if got := waitMusicPanelTrackTitle(t, started); got != "next" {
+		t.Fatalf("next started track = %q, want next", got)
+	}
+	if responseType != commandInteractionResponseDeferredUpdateMessage {
+		t.Fatalf("response type = %q, want deferred update", responseType)
+	}
+}
+
+func TestHandleMusicPanelComponentPreviousRestartsCurrentTrack(t *testing.T) {
+	b := newTestBot()
+	channelID := "channel-1"
+	panelID := "panel-1"
+	b.getMusicPanelConfigFn = func(string) (*models.MusicChannel, error) {
+		return &models.MusicChannel{GuildID: "guild-1", ChannelID: &channelID, PanelMessageID: &panelID, ConfigGeneration: 1, Enabled: true}, nil
+	}
+	b.currentMusicUserVoiceChannelIDFn = func(string, string) string { return "voice-1" }
+	started := make(chan music.Track, 2)
+	manager := music.NewSessionManager(func(ctx context.Context, track music.Track) error {
+		started <- track
+		<-ctx.Done()
+		return ctx.Err()
+	})
+	b.musicSessionManager = manager
+	if err := manager.Enqueue(b.musicCommandContext(), "guild-1", music.Track{URL: "https://example.com/current", Title: "current", VoiceChannelID: "voice-1"}); err != nil {
+		t.Fatalf("enqueue current returned error: %v", err)
+	}
+	if got := waitMusicPanelTrackTitle(t, started); got != "current" {
+		t.Fatalf("started track = %q, want current", got)
+	}
+	handle := commandInteractionHandle{
+		guildID:   "guild-1",
+		channelID: channelID,
+		inner:     &discordInteraction{Member: &discordMember{User: &discordUser{ID: "user-1"}}},
+	}
+	var responseType commandInteractionResponseType
+	handle.respondMessageSpecFn = func(_ discordMessageSpec, gotType commandInteractionResponseType) error {
+		responseType = gotType
+		return nil
+	}
+
+	b.handleMusicPanelComponent(handle, musicPanelComponentData{CustomID: "music:ctrl:prev", MessageID: panelID})
+	if got := waitMusicPanelTrackTitle(t, started); got != "current" {
+		t.Fatalf("restarted track = %q, want current", got)
+	}
+	if responseType != commandInteractionResponseDeferredUpdateMessage {
+		t.Fatalf("response type = %q, want deferred update", responseType)
+	}
+}
+
+func waitMusicPanelTrackTitle(t *testing.T, tracks <-chan music.Track) string {
+	t.Helper()
+	select {
+	case track := <-tracks:
+		return track.Title
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for music panel track")
+		return ""
+	}
+}
+func TestHandleMusicPanelComponentQueueSelectShowsEphemeralTrackControls(t *testing.T) {
+	b := newTestBot()
+	channelID := "channel-1"
+	panelID := "panel-1"
+	b.getMusicPanelConfigFn = func(string) (*models.MusicChannel, error) {
+		return &models.MusicChannel{GuildID: "guild-1", ChannelID: &channelID, PanelMessageID: &panelID, ConfigGeneration: 1, Enabled: true}, nil
+	}
+	started := make(chan music.Track, 1)
+	manager := music.NewSessionManager(func(ctx context.Context, track music.Track) error {
+		started <- track
+		<-ctx.Done()
+		return ctx.Err()
+	})
+	b.musicSessionManager = manager
+	_ = manager.Enqueue(b.musicCommandContext(), "guild-1", music.Track{URL: "https://example.com/current", Title: "current", VoiceChannelID: "voice-1"})
+	_ = waitMusicPanelTrackTitle(t, started)
+	_ = manager.Enqueue(b.musicCommandContext(), "guild-1", music.Track{URL: "https://example.com/queued", Title: "queued", VoiceChannelID: "voice-1", QueueItemID: "q-queued"})
+	snapshot := manager.Snapshot("guild-1")
+	handle := commandInteractionHandle{guildID: "guild-1", channelID: channelID}
+	var responseType commandInteractionResponseType
+	var spec discordMessageSpec
+	handle.respondMessageSpecFn = func(gotSpec discordMessageSpec, gotType commandInteractionResponseType) error {
+		responseType = gotType
+		spec = gotSpec
+		return nil
+	}
+	value := fmt.Sprintf("%d:q-queued", snapshot.QueueGeneration)
+	b.handleMusicPanelComponent(handle, musicPanelComponentData{CustomID: fmt.Sprintf("music:queue:%d", snapshot.QueueGeneration), Values: []string{value}, MessageID: panelID})
+	if responseType != commandInteractionResponseCreateMessage {
+		t.Fatalf("queue select response type = %s, want create message", responseType)
+	}
+	if !spec.Ephemeral || len(spec.Embeds) != 1 || spec.Embeds[0].Description != "queued" {
+		t.Fatalf("queue select spec = %+v, want ephemeral selected track details", spec)
+	}
+	if len(spec.Components) != 1 || len(spec.Components[0].Buttons) != 3 {
+		t.Fatalf("queue action components = %+v, want three buttons", spec.Components)
+	}
+	if got := spec.Components[0].Buttons[0].Label; got != "순서 올리기" {
+		t.Fatalf("first action label = %q, want order-up", got)
+	}
+}
+
+func TestHandleMusicPanelQueueActionMovesAndRemovesQueuedTrack(t *testing.T) {
+	b := newTestBot()
+	channelID := "channel-1"
+	b.getMusicPanelConfigFn = func(string) (*models.MusicChannel, error) {
+		return &models.MusicChannel{GuildID: "guild-1", ChannelID: &channelID, ConfigGeneration: 1, Enabled: true}, nil
+	}
+	b.currentMusicUserVoiceChannelIDFn = func(string, string) string { return "voice-1" }
+	started := make(chan music.Track, 1)
+	manager := music.NewSessionManager(func(ctx context.Context, track music.Track) error {
+		started <- track
+		<-ctx.Done()
+		return ctx.Err()
+	})
+	b.musicSessionManager = manager
+	_ = manager.Enqueue(b.musicCommandContext(), "guild-1", music.Track{URL: "https://example.com/current", Title: "current", VoiceChannelID: "voice-1"})
+	_ = waitMusicPanelTrackTitle(t, started)
+	_ = manager.Enqueue(b.musicCommandContext(), "guild-1", music.Track{URL: "https://example.com/first", Title: "first", VoiceChannelID: "voice-1", QueueItemID: "q-first"})
+	_ = manager.Enqueue(b.musicCommandContext(), "guild-1", music.Track{URL: "https://example.com/second", Title: "second", VoiceChannelID: "voice-1", QueueItemID: "q-second"})
+	handle := commandInteractionHandle{
+		guildID:   "guild-1",
+		channelID: channelID,
+		inner:     &discordInteraction{Member: &discordMember{User: &discordUser{ID: "user-1"}}},
+	}
+	var responseType commandInteractionResponseType
+	var spec discordMessageSpec
+	handle.respondMessageSpecFn = func(gotSpec discordMessageSpec, gotType commandInteractionResponseType) error {
+		responseType = gotType
+		spec = gotSpec
+		return nil
+	}
+
+	generation := manager.Snapshot("guild-1").QueueGeneration
+	b.handleMusicPanelComponent(handle, musicPanelComponentData{CustomID: fmt.Sprintf("%s%d:q-second:up", musicPanelQueueActionPrefix, generation)})
+	snapshot := manager.Snapshot("guild-1")
+	if responseType != commandInteractionResponseUpdateMessage || len(snapshot.Queue) != 2 || snapshot.Queue[0].QueueItemID != "q-second" || snapshot.Queue[1].QueueItemID != "q-first" {
+		t.Fatalf("move response=%s spec=%+v queue=%+v, want q-second moved up", responseType, spec, snapshot.Queue)
+	}
+	if len(spec.Components) != 1 || spec.Components[0].Buttons[0].CustomID != fmt.Sprintf("%s%d:q-second:up", musicPanelQueueActionPrefix, snapshot.QueueGeneration) {
+		t.Fatalf("updated selected controls = %+v, want refreshed generation", spec.Components)
+	}
+
+	b.handleMusicPanelComponent(handle, musicPanelComponentData{CustomID: fmt.Sprintf("%s%d:q-second:remove", musicPanelQueueActionPrefix, snapshot.QueueGeneration)})
+	snapshot = manager.Snapshot("guild-1")
+	if len(snapshot.Queue) != 1 || snapshot.Queue[0].QueueItemID != "q-first" || spec.Embeds[0].Description != "대기열에서 제거했습니다." {
+		t.Fatalf("remove spec=%+v queue=%+v, want q-second removed", spec, snapshot.Queue)
+	}
+}
+
+func TestHandleMusicPanelModalSubmitAddsTrack(t *testing.T) {
+	b := newTestBot()
+	channelID := "channel-1"
+	panelID := "panel-1"
+	b.getMusicPanelConfigFn = func(string) (*models.MusicChannel, error) {
+		return &models.MusicChannel{GuildID: "guild-1", ChannelID: &channelID, PanelMessageID: &panelID, ConfigGeneration: 1, Enabled: true}, nil
+	}
+	b.currentMusicUserVoiceChannelIDFn = func(string, string) string { return "voice-1" }
+	b.resolveMusicTrackFn = func(_ context.Context, req musicResolveRequest) (music.Track, error) {
+		return music.Track{URL: "https://example.com/song", Title: "resolved " + req.Query}, nil
+	}
+	manager := music.NewSessionManager(nil)
+	b.musicSessionManager = manager
+	b.enqueueMusicTrackFn = func(ctx context.Context, guildID string, track music.Track) error {
+		return manager.Enqueue(ctx, guildID, track)
+	}
+	session := &discordSession{}
+	session.CreateChannelMessageFn = func(string, discordMessageSpec) (*discordMessage, error) { return &discordMessage{ID: panelID}, nil }
+	session.EditChannelMessageFn = func(string, string, discordMessageSpec) (*discordMessage, error) {
+		return &discordMessage{ID: panelID}, nil
+	}
+	session.ChannelMessageFn = func(string, string) (*discordMessage, error) { return &discordMessage{ID: panelID}, nil }
+	b.runtime = newDiscordRuntime(session)
+	handle := commandInteractionHandle{
+		guildID:   "guild-1",
+		channelID: channelID,
+		inner:     &discordInteraction{Member: &discordMember{User: &discordUser{ID: "user-1"}}},
+	}
+	var description string
+	b.createFollowupMessageHandleFn = func(_ commandInteractionHandle, _ bool, spec commandMessageSpec) (*discordMessage, error) {
+		description = spec.Embeds[0].Description
+		return &discordMessage{ID: "followup"}, nil
+	}
+	handle.respondMessageSpecFn = func(spec discordMessageSpec, responseType commandInteractionResponseType) error {
+		if responseType != commandInteractionResponseDeferredMessage {
+			t.Fatalf("modal submit response type = %s, want deferred message", responseType)
+		}
+		return nil
+	}
+	b.handleMusicPanelModalSubmit(handle, musicPanelModalData{CustomID: musicPanelModalCustomID, Values: map[string]string{"query": "lofi"}, MessageID: panelID})
+	if description != "resolved lofi" {
+		t.Fatalf("modal add description = %q, want resolved title", description)
+	}
+}
+
+func TestHandleMusicPanelComponentQueueSelectUsesResponderCapableHandle(t *testing.T) {
+	b := newTestBot()
+	called := false
+	b.getMusicPanelConfigFn = func(string) (*models.MusicChannel, error) {
+		return &models.MusicChannel{GuildID: "guild-1", ChannelID: strPtr("channel-1"), ConfigGeneration: 1, Enabled: true}, nil
+	}
+	b.musicSessionManager = music.NewSessionManager(nil)
+	i := &discordInteractionCreate{Interaction: &discordInteraction{Type: discordInteractionMessageComponent, GuildID: "guild-1", ChannelID: "channel-1", Member: &discordMember{User: &discordUser{ID: "user-1"}}}}
+	i.Data = musicPanelComponentData{CustomID: "music:queue:1", Values: []string{"1:item"}}
+	orig := b.handleMusicPanelComponent
+	_ = orig
+	b.currentMusicUserVoiceChannelIDFn = func(string, string) string { return "voice-1" }
+	handle := newCommandInteractionHandleWithIdentity(i, "")
+	handle.respondMessageSpecFn = func(spec discordMessageSpec, _ commandInteractionResponseType) error { called = true; return nil }
+	b.handleMusicPanelComponent(handle, musicPanelComponentData{CustomID: "music:queue:1", Values: []string{"1:item"}})
+	if !called {
+		t.Fatal("expected queue select response")
+	}
+}
+
+func strPtr(value string) *string { return &value }

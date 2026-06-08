@@ -1115,9 +1115,32 @@ def assert_runtime_migration_compatibility(container: str, db: DatabaseConfig) -
     # in internal/database/database.go. The Go runtime remains the compatibility owner;
     # this helper mirrors the fail-fast checks before optionally starting the app stack.
     if schema_migration_version_exists(container, db, 21):
-        raise ValueError(
-            "restored database would fail current runtime compatibility checks because schema_migrations already contains unsupported version 21"
+        has_music_channels = psql_bool(
+            container,
+            db,
+            "SELECT EXISTS (SELECT 1 FROM information_schema.tables WHERE table_schema = 'public' AND table_name = 'music_channels');",
         )
+        required_music_columns = (
+            "id",
+            "guild_id",
+            "channel_id",
+            "config_generation",
+            "enabled",
+            "created_at",
+            "updated_at",
+        )
+        has_required_music_columns = has_music_channels and all(
+            psql_bool(
+                container,
+                db,
+                f"SELECT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = 'public' AND table_name = 'music_channels' AND column_name = '{column}');",
+            )
+            for column in required_music_columns
+        )
+        if not has_required_music_columns:
+            raise ValueError(
+                "restored database would fail current runtime compatibility checks because legacy migration 21 state does not match the current music_channels schema"
+            )
 
     if schema_migration_version_exists(container, db, 16):
         constraint_definition = psql_scalar(

@@ -30,6 +30,10 @@ type discordSession struct {
 	GuildMemberRoleAddFn        func(guildID, userID, roleID string) error
 	GuildMemberRoleRemoveFn     func(guildID, userID, roleID string) error
 	ChannelMessagesFn           func(channelID string, limit int, beforeID, afterID, aroundID string) ([]*discordMessage, error)
+	ChannelMessageFn            func(channelID, messageID string) (*discordMessage, error)
+	CreateChannelMessageFn      func(channelID string, spec discordMessageSpec) (*discordMessage, error)
+	EditChannelMessageFn        func(channelID, messageID string, spec discordMessageSpec) (*discordMessage, error)
+	ClassifyMessageRESTErrorFn  func(error) discordMessageRESTErrorKind
 	ChannelMessageDeleteFn      func(channelID, messageID string) error
 	ChannelMessagesBulkDeleteFn func(channelID string, messageIDs []string) error
 	InteractionRespondFn        func(interaction *discordInteraction, response *discordInteractionResponse) error
@@ -147,6 +151,34 @@ func (s *discordSession) ChannelMessages(channelID string, limit int, beforeID, 
 	return nil, errDiscordStateNotFound
 }
 
+func (s *discordSession) ChannelMessage(channelID, messageID string) (*discordMessage, error) {
+	if s != nil && s.ChannelMessageFn != nil {
+		return s.ChannelMessageFn(channelID, messageID)
+	}
+	return nil, errDiscordStateNotFound
+}
+
+func (s *discordSession) CreateChannelMessage(channelID string, spec discordMessageSpec) (*discordMessage, error) {
+	if s != nil && s.CreateChannelMessageFn != nil {
+		return s.CreateChannelMessageFn(channelID, spec)
+	}
+	return nil, errDiscordStateNotFound
+}
+
+func (s *discordSession) EditChannelMessage(channelID, messageID string, spec discordMessageSpec) (*discordMessage, error) {
+	if s != nil && s.EditChannelMessageFn != nil {
+		return s.EditChannelMessageFn(channelID, messageID, spec)
+	}
+	return nil, errDiscordStateNotFound
+}
+
+func (s *discordSession) ClassifyMessageRESTError(err error) discordMessageRESTErrorKind {
+	if s != nil && s.ClassifyMessageRESTErrorFn != nil {
+		return s.ClassifyMessageRESTErrorFn(err)
+	}
+	return classifyDiscordMessageRESTError(err)
+}
+
 func (s *discordSession) ChannelMessageDelete(channelID, messageID string) error {
 	if s != nil && s.ChannelMessageDeleteFn != nil {
 		return s.ChannelMessageDeleteFn(channelID, messageID)
@@ -255,6 +287,18 @@ func (r *discordSessionRuntime) GuildMemberRoleRemove(guildID, userID, roleID st
 }
 func (r *discordSessionRuntime) ChannelMessages(channelID string, limit int, beforeID, afterID, aroundID string) ([]*discordMessage, error) {
 	return r.session.ChannelMessages(channelID, limit, beforeID, afterID, aroundID)
+}
+func (r *discordSessionRuntime) ChannelMessage(channelID, messageID string) (*discordMessage, error) {
+	return r.session.ChannelMessage(channelID, messageID)
+}
+func (r *discordSessionRuntime) CreateChannelMessage(channelID string, spec discordMessageSpec) (*discordMessage, error) {
+	return r.session.CreateChannelMessage(channelID, spec)
+}
+func (r *discordSessionRuntime) EditChannelMessage(channelID, messageID string, spec discordMessageSpec) (*discordMessage, error) {
+	return r.session.EditChannelMessage(channelID, messageID, spec)
+}
+func (r *discordSessionRuntime) ClassifyMessageRESTError(err error) discordMessageRESTErrorKind {
+	return r.session.ClassifyMessageRESTError(err)
 }
 func (r *discordSessionRuntime) ChannelMessageDelete(channelID, messageID string) error {
 	return r.session.ChannelMessageDelete(channelID, messageID)

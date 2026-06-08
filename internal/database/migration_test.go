@@ -1257,15 +1257,73 @@ func TestMigrateReplacesLegacyTTSUserVoiceWithVoiceKey(t *testing.T) {
 	assertMigrationApplied(t, db.DB(), 15)
 }
 
-func TestMigrateRejectsUnsupportedLocalSchemaMigrationsHistory(t *testing.T) {
+func TestMigrateAllowsCurrentMigration22HistoryOnRestart(t *testing.T) {
+	tc := newPostgresTestContainer(t)
+	db, err := New(tc.dsn)
+	if err != nil {
+		t.Fatalf("failed to open database wrapper: %v", err)
+	}
+	defer func() {
+		_ = db.Close()
+	}()
+
+	if err := db.Migrate(); err != nil {
+		t.Fatalf("initial Migrate returned error: %v", err)
+	}
+	assertMigrationApplied(t, db.DB(), 21)
+	assertMigrationApplied(t, db.DB(), 22)
+
+	if err := db.Migrate(); err != nil {
+		t.Fatalf("second Migrate after current migration 22 returned error: %v", err)
+	}
+	channelColumns := loadColumnMetadataByName(t, db.DB(), "music_channels")
+	for _, column := range []string{"channel_id", "panel_message_id", "panel_repost_after"} {
+		if _, ok := channelColumns[column]; !ok {
+			t.Fatalf("expected music_channels.%s after migration 22, got columns %+v", column, channelColumns)
+		}
+	}
+}
+
+func TestMigrateAppliesMigration22ToVersion21History(t *testing.T) {
 	tc := newPostgresTestContainer(t)
 	legacyDB := tc.open(t)
 	defer func() {
 		_ = legacyDB.Close()
 	}()
 
+	migrationFiles := []string{
+		"migrations/001_initial_schema.sql",
+		"migrations/002_add_tts_tables.sql",
+		"migrations/003_cleanup_mode_canonicalization.sql",
+		"migrations/004_add_channel_config_generation.sql",
+		"migrations/005_create_message_expiries.sql",
+		"migrations/006_add_message_expiries_pending_due_index.sql",
+		"migrations/007_add_message_expiries_deleting_state.sql",
+		"migrations/008_add_tts_access_config_and_role_grants.sql",
+		"migrations/009_add_tts_role_grant_state.sql",
+		"migrations/010_move_legacy_bot_role_to_external_tts_bot_user_id.sql",
+		"migrations/011_add_tts_external_bot_user_chat_role_distinct_check.sql",
+		"migrations/012_add_tts_role_grant_unconfirmed_state.sql",
+		"migrations/013_backfill_legacy_pending_tts_role_grants.sql",
+		"migrations/014_add_tts_channel_config_generation.sql",
+		"migrations/015_migrate_tts_user_voice_to_voice_key.sql",
+		"migrations/016_add_tts_role_grant_applied_unconfirmed_state.sql",
+		"migrations/017_add_tts_role_grant_intent_only_state.sql",
+		"migrations/018_add_tts_role_grant_recoveries.sql",
+		"migrations/019_add_tts_role_grant_receipts.sql",
+		"migrations/020_allow_unconfirmed_tts_fallback_markers.sql",
+		"migrations/021_add_music_channels.sql",
+	}
+	for _, file := range migrationFiles {
+		applyEmbeddedMigration(t, legacyDB, file)
+	}
 	createSchemaMigrationsTable(t, legacyDB)
-	markMigrationAppliedForTest(t, legacyDB, 21)
+	for version := 1; version <= 21; version++ {
+		markMigrationAppliedForTest(t, legacyDB, version)
+	}
+	if _, err := legacyDB.Exec(`INSERT INTO music_channels (guild_id, channel_id) VALUES ($1, $2)`, "guild-1", "music-channel-1"); err != nil {
+		t.Fatalf("failed to insert migration 21 music channel row: %v", err)
+	}
 
 	db, err := New(tc.dsn)
 	if err != nil {
@@ -1275,15 +1333,97 @@ func TestMigrateRejectsUnsupportedLocalSchemaMigrationsHistory(t *testing.T) {
 		_ = db.Close()
 	}()
 
-	err = db.Migrate()
-	if err == nil {
-		t.Fatal("expected Migrate to reject unsupported local schema_migrations history")
+	if err := db.Migrate(); err != nil {
+		t.Fatalf("Migrate returned error for version 21 history: %v", err)
 	}
-	if !strings.Contains(err.Error(), "unsupported local schema_migrations history") {
-		t.Fatalf("expected generic local-history rejection error, got %v", err)
+	assertMigrationApplied(t, db.DB(), 22)
+
+	channelColumns := loadColumnMetadataByName(t, db.DB(), "music_channels")
+	for _, column := range []string{"panel_message_id", "panel_repost_after"} {
+		if _, ok := channelColumns[column]; !ok {
+			t.Fatalf("expected migration 22 to add music_channels.%s, got columns %+v", column, channelColumns)
+		}
 	}
-	if !strings.Contains(err.Error(), incompatibleLocalMigrationHistoryResetGuidance) {
-		t.Fatalf("expected reset guidance in rejection error, got %v", err)
+	loaded, err := db.GetMusicChannelConfig("guild-1")
+	if err != nil {
+		t.Fatalf("GetMusicChannelConfig returned error after migration 22: %v", err)
+	}
+	if loaded == nil || loaded.ChannelID == nil || *loaded.ChannelID != "music-channel-1" {
+		t.Fatalf("unexpected loaded music channel after migration 22: %+v", loaded)
+	}
+}
+
+func TestMigrateRejectsVersion21HistoryWithoutCurrentMusicChannelsSchema(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		setup func(*testing.T, *sql.DB)
+	}{
+		{
+			name: "missing table",
+			setup: func(t *testing.T, db *sql.DB) {
+				t.Helper()
+			},
+		},
+		{
+			name: "missing current columns",
+			setup: func(t *testing.T, db *sql.DB) {
+				t.Helper()
+				if _, err := db.Exec(`
+					CREATE TABLE music_channels (
+						guild_id TEXT NOT NULL UNIQUE
+					)
+				`); err != nil {
+					t.Fatalf("failed to create incomplete music_channels table: %v", err)
+				}
+			},
+		},
+		{
+			name: "missing repository-selected columns",
+			setup: func(t *testing.T, db *sql.DB) {
+				t.Helper()
+				if _, err := db.Exec(`
+					CREATE TABLE music_channels (
+						guild_id TEXT NOT NULL UNIQUE,
+						channel_id TEXT,
+						config_generation BIGINT NOT NULL DEFAULT 1,
+						enabled BOOLEAN NOT NULL DEFAULT TRUE
+					)
+				`); err != nil {
+					t.Fatalf("failed to create partial music_channels table: %v", err)
+				}
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			container := newPostgresTestContainer(t)
+			legacyDB := container.open(t)
+			defer func() {
+				_ = legacyDB.Close()
+			}()
+
+			createSchemaMigrationsTable(t, legacyDB)
+			markMigrationAppliedForTest(t, legacyDB, 21)
+			tc.setup(t, legacyDB)
+
+			db, err := New(container.dsn)
+			if err != nil {
+				t.Fatalf("failed to open database wrapper: %v", err)
+			}
+			defer func() {
+				_ = db.Close()
+			}()
+
+			err = db.Migrate()
+			if err == nil {
+				t.Fatal("expected Migrate to reject unsupported migration 21 history")
+			}
+			if !strings.Contains(err.Error(), "unsupported local schema_migrations history") {
+				t.Fatalf("expected unsupported migration history error, got %v", err)
+			}
+			if !strings.Contains(err.Error(), incompatibleLocalMigrationHistoryResetGuidance) {
+				t.Fatalf("expected reset guidance in error, got %v", err)
+			}
+		})
 	}
 }
 

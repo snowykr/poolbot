@@ -28,20 +28,25 @@ type commandResolvedMember = discordMember
 type commandInteractionResponseType string
 
 const (
-	commandInteractionResponseCreateMessage   commandInteractionResponseType = "create_message"
-	commandInteractionResponseDeferredMessage commandInteractionResponseType = "deferred_message"
+	commandInteractionResponseCreateMessage         commandInteractionResponseType = "create_message"
+	commandInteractionResponseDeferredMessage       commandInteractionResponseType = "deferred_message"
+	commandInteractionResponseDeferredUpdateMessage commandInteractionResponseType = "deferred_update_message"
+	commandInteractionResponseUpdateMessage         commandInteractionResponseType = "update_message"
+	commandInteractionResponseModal                 commandInteractionResponseType = "modal"
 )
 
 type commandInteractionHandle struct {
-	source          *discordInteractionCreate
-	inner           *discordInteraction
-	commandData     *commandApplicationCommandData
-	contextOverride *poolBotInteractionContext
-	respondSpecFn   func(spec commandMessageSpec, responseType commandInteractionResponseType) error
-	followupSpecFn  func(spec commandMessageSpec) (*discordMessage, error)
-	selfUserID      string
-	guildID         string
-	channelID       string
+	source               *discordInteractionCreate
+	inner                *discordInteraction
+	commandData          *commandApplicationCommandData
+	contextOverride      *poolBotInteractionContext
+	respondSpecFn        func(spec commandMessageSpec, responseType commandInteractionResponseType) error
+	respondMessageSpecFn func(spec discordMessageSpec, responseType commandInteractionResponseType) error
+	respondModalSpecFn   func(spec discordModalSpec) error
+	followupSpecFn       func(spec commandMessageSpec) (*discordMessage, error)
+	selfUserID           string
+	guildID              string
+	channelID            string
 }
 
 func newCommandInteractionHandleWithIdentity(i *discordInteractionCreate, selfUserID string) commandInteractionHandle {
@@ -76,11 +81,10 @@ func (b *Bot) onInteractionCreate(i *discordInteractionCreate) {
 	if i.Interaction != nil {
 		interactionType = i.Type
 	}
-	if interactionType != discordInteractionApplicationCommand {
+	if interactionType == discordInteractionApplicationCommand {
+		b.handleApplicationCommandInteractionHandle(newCommandInteractionHandleWithIdentity(i, b.resolvedBotUserID()))
 		return
 	}
-
-	b.handleApplicationCommandInteractionHandle(newCommandInteractionHandleWithIdentity(i, b.resolvedBotUserID()))
 }
 
 func (h commandInteractionHandle) applicationCommandData() (commandApplicationCommandData, error) {
@@ -204,7 +208,45 @@ func (t commandInteractionResponseType) discord() discordInteractionResponseType
 		return discordInteractionResponseCreateMessageWithSource
 	case commandInteractionResponseDeferredMessage:
 		return discordInteractionResponseDeferredMessageWithSource
+	case commandInteractionResponseDeferredUpdateMessage:
+		return discordInteractionResponseDeferredUpdateMessage
+	case commandInteractionResponseUpdateMessage:
+		return discordInteractionResponseUpdateMessage
+	case commandInteractionResponseModal:
+		return discordInteractionResponseModal
 	default:
 		return discordInteractionResponseCreateMessageWithSource
 	}
+}
+
+func (h commandInteractionHandle) respondDiscordMessageSpec(spec discordMessageSpec, responseType commandInteractionResponseType) error {
+	if h.respondMessageSpecFn != nil {
+		return h.respondMessageSpecFn(spec, responseType)
+	}
+	if h.respondSpecFn != nil {
+		return h.respondSpecFn(commandMessageSpec{Embeds: commandEmbedsFromDiscordEmbeds(spec.Embeds), Ephemeral: spec.Ephemeral}, responseType)
+	}
+	return fmt.Errorf("interaction responder is unavailable")
+}
+
+func (h commandInteractionHandle) respondDiscordModalSpec(spec discordModalSpec) error {
+	if h.respondModalSpecFn != nil {
+		return h.respondModalSpecFn(spec)
+	}
+	return fmt.Errorf("interaction modal responder is unavailable")
+}
+
+func commandEmbedsFromDiscordEmbeds(embeds []discordEmbedSpec) []commandEmbedSpec {
+	if len(embeds) == 0 {
+		return nil
+	}
+	converted := make([]commandEmbedSpec, 0, len(embeds))
+	for _, embed := range embeds {
+		converted = append(converted, commandEmbedSpec{
+			Title:       embed.Title,
+			Description: embed.Description,
+			Color:       embed.Color,
+		})
+	}
+	return converted
 }

@@ -1,6 +1,8 @@
 package bot
 
 import (
+	"strings"
+
 	"github.com/disgoorg/disgo"
 	disgobot "github.com/disgoorg/disgo/bot"
 	disgocache "github.com/disgoorg/disgo/cache"
@@ -21,10 +23,17 @@ type botBackendBundle struct {
 	bindHandlers func(*Bot)
 }
 
-var newDisgoClientFn = newProductionDisgoClient
+var (
+	newDisgoClientFn      = newProductionDisgoClient
+	newMusicDisgoClientFn = newProductionMusicDisgoClient
+)
 
 func newProductionDisgoClient(token string, discordLogLevel string) (*disgobot.Client, error) {
 	return disgo.New(token, productionDisgoClientOptions(discordLogLevel)...)
+}
+
+func newProductionMusicDisgoClient(token string, discordLogLevel string) (*disgobot.Client, error) {
+	return disgo.New(token, musicDisgoClientOptions(discordLogLevel)...)
 }
 
 func productionDisgoClientOptions(discordLogLevel string) []disgobot.ConfigOpt {
@@ -41,11 +50,28 @@ func productionDisgoClientOptions(discordLogLevel string) []disgobot.ConfigOpt {
 	}
 }
 
+func musicDisgoClientOptions(discordLogLevel string) []disgobot.ConfigOpt {
+	return []disgobot.ConfigOpt{
+		disgobot.WithLogger(newDisgoLogger(discordLogLevel)),
+		disgobot.WithGatewayConfigOpts(disgogateway.WithIntents(musicDisgoGatewayIntents())),
+		disgobot.WithCacheConfigOpts(disgocache.WithCaches(
+			disgocache.FlagGuilds,
+			disgocache.FlagChannels,
+			disgocache.FlagVoiceStates,
+		)),
+	}
+}
+
 func poolbotDisgoGatewayIntents() disgogateway.Intents {
 	return disgogateway.IntentGuilds |
 		disgogateway.IntentGuildMessages |
 		disgogateway.IntentGuildVoiceStates |
 		disgogateway.IntentMessageContent
+}
+
+func musicDisgoGatewayIntents() disgogateway.Intents {
+	return disgogateway.IntentGuilds |
+		disgogateway.IntentGuildVoiceStates
 }
 
 func newDisgoBackend(client *disgobot.Client, applications disgorest.Applications) *discordBackend {
@@ -61,6 +87,18 @@ func newDisgoBackendBundle(client *disgobot.Client) *botBackendBundle {
 		backend: newDisgoBackend(client, disgoApplicationsFromClient(client)),
 		bindHandlers: func(bot *Bot) {
 			bindDisgoBotHandlers(client, bot)
+		},
+	}
+}
+
+func newDisgoMusicBackendBundle(client *disgobot.Client) *botBackendBundle {
+	return &botBackendBundle{
+		backend: &discordBackend{
+			runtime:    newDisgoRuntime(client),
+			stateCache: newDisgoStateCache(client),
+		},
+		bindHandlers: func(bot *Bot) {
+			bindDisgoMusicBotHandlers(client, bot)
 		},
 	}
 }
@@ -191,6 +229,7 @@ func bindDisgoBotHandlers(client *disgobot.Client, bot *Bot) {
 			if !bot.handleMessageCreateActivityHandle(&handle) {
 				return
 			}
+			bot.maybeScheduleMusicPanelReposition(&handle)
 			bot.handleTTSIngressHandle(newDisgoTTSIngressMessageHandle(event))
 		},
 		OnApplicationCommandInteraction: func(event *disgoevents.ApplicationCommandInteractionCreate) {
@@ -198,6 +237,57 @@ func bindDisgoBotHandlers(client *disgobot.Client, bot *Bot) {
 				return
 			}
 			bot.handleApplicationCommandInteractionHandle(newDisgoCommandInteractionHandle(event))
+		},
+		OnComponentInteraction: func(event *disgoevents.ComponentInteractionCreate) {
+			if event == nil {
+				return
+			}
+			data := musicPanelComponentDataFromDisgo(event)
+			if !strings.HasPrefix(data.CustomID, "music:") {
+				return
+			}
+			bot.handleMusicPanelComponent(newDisgoComponentInteractionHandle(event), data)
+		},
+		OnModalSubmit: func(event *disgoevents.ModalSubmitInteractionCreate) {
+			if event == nil {
+				return
+			}
+			data := musicPanelModalDataFromDisgo(event)
+			if data.CustomID != musicPanelModalCustomID {
+				return
+			}
+			bot.handleMusicPanelModalSubmit(newDisgoModalSubmitInteractionHandle(event), data)
+		},
+	})
+}
+
+func bindDisgoMusicBotHandlers(client *disgobot.Client, bot *Bot) {
+	if client == nil || bot == nil || client.EventManager == nil {
+		return
+	}
+	client.AddEventListeners(&disgoevents.ListenerAdapter{
+		OnReady: func(event *disgoevents.Ready) {
+			if event == nil {
+				bot.handleMusicReadyEvent("", "", 0)
+				return
+			}
+			bot.handleMusicReadyEvent(event.User.Username, event.User.ID.String(), len(event.Guilds))
+		},
+		OnVoiceServerUpdate: func(event *disgoevents.VoiceServerUpdate) {
+			if event == nil {
+				return
+			}
+			bot.handleMusicVoiceServerUpdateHandle(voiceServerUpdateHandle{
+				guildID:  event.GuildID.String(),
+				token:    event.Token,
+				endpoint: event.Endpoint,
+			})
+		},
+		OnGuildVoiceStateUpdate: func(event *disgoevents.GuildVoiceStateUpdate) {
+			if event == nil {
+				return
+			}
+			bot.handleMusicVoiceStateUpdate(newDisgoVoiceStateUpdate(event))
 		},
 	})
 }
