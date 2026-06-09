@@ -499,13 +499,18 @@ func (b *Bot) playMusicTrackWithConnection(ctx context.Context, conn music.Voice
 	if err != nil {
 		return err
 	}
+	spool, err := startMusicDownloadSpool(ctx, stream)
+	if err != nil {
+		_ = stream.Close()
+		return err
+	}
 	defer func() {
-		if closeErr := stream.Close(); closeErr != nil && !errors.Is(closeErr, context.Canceled) {
-			err = errors.Join(err, fmt.Errorf("close youtube stream: %w", closeErr))
+		if closeErr := spool.Close(); closeErr != nil && !errors.Is(closeErr, context.Canceled) {
+			err = errors.Join(err, fmt.Errorf("close music download spool: %w", closeErr))
 		}
 	}()
 
-	opus, err := startMusicOpusTranscode(ctx, musicOpusTranscodeCommand{Input: stream})
+	opus, err := startMusicOpusTranscode(ctx, musicOpusTranscodeCommand{Input: spool})
 	if err != nil {
 		return err
 	}

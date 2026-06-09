@@ -1,0 +1,188 @@
+package bot
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"sync"
+)
+
+const musicDownloadSpoolBufferSize = 128 * 1024
+
+// musicDownloadSpool lets yt-dlp download ahead into a local temp file while
+// ffmpeg reads the same bytes at playback pace. That breaks the otherwise
+// direct yt-dlp -> ffmpeg -> Discord backpressure chain, so a fast downloader
+// can build several minutes of local runway instead of being throttled to
+// Discord's 20 ms frame cadence.
+type musicDownloadSpool struct {
+	ctx    context.Context
+	cancel context.CancelFunc
+	source io.ReadCloser
+	file   *os.File
+	path   string
+	done   chan struct{}
+
+	mu       sync.Mutex
+	cond     *sync.Cond
+	size     int64
+	offset   int64
+	complete bool
+	err      error
+	closed   bool
+
+	closeOnce sync.Once
+}
+
+func startMusicDownloadSpool(ctx context.Context, source io.ReadCloser) (*musicDownloadSpool, error) {
+	if ctx == nil {
+		return nil, fmt.Errorf("music download spool context is nil")
+	}
+	if source == nil {
+		return nil, fmt.Errorf("music download spool source is nil")
+	}
+	file, err := os.CreateTemp("", "poolbot-music-*.media")
+	if err != nil {
+		return nil, fmt.Errorf("create music download spool: %w", err)
+	}
+	spoolCtx, cancel := context.WithCancel(ctx)
+	spool := &musicDownloadSpool{
+		ctx:    spoolCtx,
+		cancel: cancel,
+		source: source,
+		file:   file,
+		path:   file.Name(),
+		done:   make(chan struct{}),
+	}
+	spool.cond = sync.NewCond(&spool.mu)
+	go spool.closeSourceOnCancel()
+	go spool.copySource()
+	return spool, nil
+}
+
+func (s *musicDownloadSpool) closeSourceOnCancel() {
+	<-s.ctx.Done()
+	_ = s.source.Close()
+}
+
+func (s *musicDownloadSpool) copySource() {
+	defer close(s.done)
+	buffer := make([]byte, musicDownloadSpoolBufferSize)
+	for {
+		if err := s.ctx.Err(); err != nil {
+			s.finishCopy(err)
+			return
+		}
+		n, readErr := s.source.Read(buffer)
+		if n > 0 {
+			if _, err := s.file.Write(buffer[:n]); err != nil {
+				s.finishCopy(fmt.Errorf("write music download spool: %w", err))
+				return
+			}
+			s.mu.Lock()
+			s.size += int64(n)
+			s.cond.Broadcast()
+			s.mu.Unlock()
+		}
+		if readErr == nil {
+			continue
+		}
+		if errors.Is(readErr, io.EOF) {
+			s.finishCopy(nil)
+			return
+		}
+		if err := s.ctx.Err(); err != nil {
+			s.finishCopy(err)
+			return
+		}
+		s.finishCopy(fmt.Errorf("read music download source: %w", readErr))
+		return
+	}
+}
+
+func (s *musicDownloadSpool) finishCopy(err error) {
+	s.mu.Lock()
+	if !s.complete {
+		s.complete = true
+		s.err = err
+	}
+	s.cond.Broadcast()
+	s.mu.Unlock()
+}
+
+func (s *musicDownloadSpool) Read(buffer []byte) (int, error) {
+	if s == nil || s.file == nil {
+		return 0, io.EOF
+	}
+	if len(buffer) == 0 {
+		return 0, nil
+	}
+	for {
+		s.mu.Lock()
+		if s.closed {
+			s.mu.Unlock()
+			return 0, io.EOF
+		}
+		if s.offset < s.size {
+			available := s.size - s.offset
+			if available > int64(len(buffer)) {
+				available = int64(len(buffer))
+			}
+			offset := s.offset
+			s.offset += available
+			s.mu.Unlock()
+
+			n, err := s.file.ReadAt(buffer[:int(available)], offset)
+			if n > 0 {
+				return n, nil
+			}
+			if errors.Is(err, io.EOF) {
+				return 0, io.EOF
+			}
+			return n, err
+		}
+		if s.complete {
+			err := s.err
+			s.mu.Unlock()
+			if err != nil {
+				return 0, err
+			}
+			return 0, io.EOF
+		}
+		s.cond.Wait()
+		s.mu.Unlock()
+	}
+}
+
+func (s *musicDownloadSpool) Close() error {
+	if s == nil {
+		return nil
+	}
+	var closeErr error
+	s.closeOnce.Do(func() {
+		s.mu.Lock()
+		s.closed = true
+		s.cond.Broadcast()
+		s.mu.Unlock()
+
+		s.cancel()
+		if s.source != nil {
+			_ = s.source.Close()
+		}
+		if s.done != nil {
+			<-s.done
+		}
+		if s.file != nil {
+			if err := s.file.Close(); err != nil && closeErr == nil {
+				closeErr = err
+			}
+		}
+		if s.path != "" {
+			if err := os.Remove(s.path); err != nil && !errors.Is(err, os.ErrNotExist) && closeErr == nil {
+				closeErr = err
+			}
+		}
+	})
+	return closeErr
+}
