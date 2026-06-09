@@ -27,12 +27,6 @@ func (l *recordingLifecycle) counts() (int, int) {
 	return l.joins, l.disconnects
 }
 
-type failingLifecycle struct{}
-
-func (failingLifecycle) Join(context.Context, string, string) (VoiceConnection, error) {
-	return nil, errors.New("join failed")
-}
-
 type failOnceLifecycle struct {
 	recordingLifecycle
 	failed bool

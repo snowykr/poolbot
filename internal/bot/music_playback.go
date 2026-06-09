@@ -282,10 +282,7 @@ func (s *musicOpusFrameScheduler) Wait(ctx context.Context) error {
 		s.next = time.Now()
 		return nil
 	}
-	if err := s.wait(ctx, delay); err != nil {
-		return err
-	}
-	return nil
+	return s.wait(ctx, delay)
 }
 
 func (s *musicOpusFrameScheduler) MarkSent() {
