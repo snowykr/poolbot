@@ -10,6 +10,19 @@ func (m *SessionManager) disconnectThenFinishTerminal(guildID string, session *g
 	if allowContinue && session.hasPendingTrackLocked() {
 		return m.newSessionEventLocked(guildID, session), true
 	}
+	queueLen := session.queue.len()
+	historyLen := len(session.history)
+	m.emitLog(SessionLogEvent{
+		Event:          "music_session",
+		Action:         "terminal_clear",
+		Outcome:        "terminal",
+		Reason:         "session_terminal",
+		GuildID:        guildID,
+		VoiceChannelID: session.targetVoiceChannelID,
+		QueueLen:       queueLen,
+		HistoryLen:     historyLen,
+		ClearQueue:     clearQueue,
+	})
 	session.finishTerminalLocked(clearQueue)
 	session.targetVoiceChannelID = ""
 	return m.newSessionEventLocked(guildID, session), false

@@ -111,6 +111,57 @@ func (s *musicDownloadSpool) finishCopy(err error) {
 	s.mu.Unlock()
 }
 
+func (s *musicDownloadSpool) WaitForBuffered(ctx context.Context, bytes int64) error {
+	if s == nil {
+		return fmt.Errorf("music download spool is nil")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if bytes <= 0 {
+		return nil
+	}
+	done := make(chan struct{})
+	go func() {
+		select {
+		case <-ctx.Done():
+			s.mu.Lock()
+			s.cond.Broadcast()
+			s.mu.Unlock()
+		case <-done:
+		}
+	}()
+	defer close(done)
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for s.size < bytes && !s.complete && !s.closed {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		s.cond.Wait()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if s.closed {
+		return io.EOF
+	}
+	if s.err != nil {
+		return s.err
+	}
+	return nil
+}
+
+func (s *musicDownloadSpool) BufferedBytes() int64 {
+	if s == nil {
+		return 0
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.size
+}
+
 func (s *musicDownloadSpool) Read(buffer []byte) (int, error) {
 	if s == nil || s.file == nil {
 		return 0, io.EOF

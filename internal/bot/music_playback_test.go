@@ -243,6 +243,26 @@ func TestMusicOpusFrameSchedulerSkipsWaitWhenBehind(t *testing.T) {
 		t.Fatalf("expected scheduler behind realtime not to wait, got %d calls", waitCalls)
 	}
 }
+
+func TestMusicOpusFrameSchedulerResetsPacingWhenBehind(t *testing.T) {
+	scheduler := musicOpusFrameScheduler{
+		next: time.Now().Add(-time.Second),
+		wait: func(context.Context, time.Duration) error {
+			t.Fatal("behind scheduler must not sleep or catch up")
+			return nil
+		},
+	}
+
+	if err := scheduler.Wait(context.Background()); err != nil {
+		t.Fatalf("Wait returned error: %v", err)
+	}
+	scheduler.MarkSent()
+
+	delay := time.Until(scheduler.next)
+	if delay <= 0 || delay > musicPlaybackFrameDuration {
+		t.Fatalf("next delay after behind reset = %v, want one frame interval", delay)
+	}
+}
 func TestMusicOpusFrameSchedulerShiftAccountsForPause(t *testing.T) {
 	pausedFor := 2 * time.Second
 	scheduler := musicOpusFrameScheduler{next: time.Now().Add(-time.Second)}

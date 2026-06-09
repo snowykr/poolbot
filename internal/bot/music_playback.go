@@ -9,6 +9,8 @@ import (
 	"sync"
 	"time"
 
+	"poolbot/internal/logger"
+
 	"poolbot/internal/music"
 )
 
@@ -226,11 +228,13 @@ func sendMusicOpusPacket(ctx context.Context, conn voiceConnection, packet []byt
 	}
 	if sentPackets == 0 && !handlesOwnSpeaking {
 		if err := conn.Speaking(true); err != nil {
+			logger.Warn("event=%q action=%q outcome=%q packet_index=%q error=%q", "music_playback", "speaking", "failure", fmt.Sprintf("%d", sentPackets), err.Error())
 			return false, fmt.Errorf("music voice speaking start: %w", err)
 		}
 		*speaking = true
 	}
 	if err := conn.SendOpusFrame(ctx, packet); err != nil {
+		logger.Warn("event=%q action=%q outcome=%q packet_index=%q error=%q", "music_playback", "send_opus", "failure", fmt.Sprintf("%d", sentPackets), err.Error())
 		return false, fmt.Errorf("send music opus packet %d: %w", sentPackets, err)
 	}
 	if sentPackets == 0 {
@@ -274,10 +278,12 @@ func (s *musicOpusFrameScheduler) Wait(ctx context.Context) error {
 		s.next = time.Now().Add(musicPlaybackFrameDuration)
 	}
 	delay := time.Until(s.next)
-	if delay > 0 {
-		if err := s.wait(ctx, delay); err != nil {
-			return err
-		}
+	if delay <= 0 {
+		s.next = time.Now()
+		return nil
+	}
+	if err := s.wait(ctx, delay); err != nil {
+		return err
 	}
 	return nil
 }

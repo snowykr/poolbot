@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"strings"
 
+	"poolbot/internal/logger"
 	"poolbot/internal/music"
 )
 
@@ -79,11 +80,15 @@ func (b *Bot) getMusicSessionManager() *music.SessionManager {
 		if b.isVoiceFeatureShutdownStarted() {
 			return nil
 		}
-		options := []music.SessionOption{music.WithMaxQueueSize(25), music.WithEventCallback(func(event music.SessionEvent) {
-			if strings.TrimSpace(event.GuildID) != "" {
-				b.refreshMusicPanel(event.GuildID)
-			}
-		})}
+		options := []music.SessionOption{
+			music.WithMaxQueueSize(25),
+			music.WithEventCallback(func(event music.SessionEvent) {
+				if strings.TrimSpace(event.GuildID) != "" && !b.consumeMusicPanelRefreshSuppression(event.GuildID) {
+					b.refreshMusicPanel(event.GuildID)
+				}
+			}),
+			music.WithLogCallback(logMusicSessionEvent),
+		}
 		if b.playMusicTrackFn == nil {
 			options = append(options, music.WithVoiceLifecycle(musicSessionVoiceLifecycle{bot: b}, music.TrackPlayerFunc(func(ctx context.Context, conn music.VoiceConnection, track music.Track) error {
 				return b.playMusicTrackWithConnection(ctx, conn, track)
@@ -94,4 +99,16 @@ func (b *Bot) getMusicSessionManager() *music.SessionManager {
 		}, options...)
 	}
 	return b.musicSessionManager
+}
+
+func logMusicSessionEvent(event music.SessionLogEvent) {
+	errorText := ""
+	if event.Error != nil {
+		errorText = sanitizeMusicCommandErrorForLog(event.Error, event.TrackURL)
+	}
+	if event.Error != nil || event.Outcome == "failure" {
+		logger.Warn("event=%q action=%q outcome=%q reason=%q guild_id=%q voice_channel_id=%q queue_item_id=%q track_title=%q track_url_fingerprint=%q queue_len=%q history_len=%q clear_queue=%q error=%q", event.Event, event.Action, event.Outcome, event.Reason, event.GuildID, event.VoiceChannelID, event.QueueItemID, event.TrackTitle, musicQueryFingerprint(event.TrackURL), fmt.Sprintf("%d", event.QueueLen), fmt.Sprintf("%d", event.HistoryLen), fmt.Sprintf("%t", event.ClearQueue), errorText)
+		return
+	}
+	logger.Info("event=%q action=%q outcome=%q reason=%q guild_id=%q voice_channel_id=%q queue_item_id=%q track_title=%q track_url_fingerprint=%q queue_len=%q history_len=%q clear_queue=%q error=%q", event.Event, event.Action, event.Outcome, event.Reason, event.GuildID, event.VoiceChannelID, event.QueueItemID, event.TrackTitle, musicQueryFingerprint(event.TrackURL), fmt.Sprintf("%d", event.QueueLen), fmt.Sprintf("%d", event.HistoryLen), fmt.Sprintf("%t", event.ClearQueue), errorText)
 }

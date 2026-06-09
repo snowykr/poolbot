@@ -62,6 +62,26 @@ type SessionEvent struct {
 // SessionEventCallback observes state changes. It is invoked after mutation and outside manager locks.
 type SessionEventCallback func(SessionEvent)
 
+// SessionLogEvent reports operationally relevant music session transitions.
+type SessionLogEvent struct {
+	Event          string
+	Action         string
+	Outcome        string
+	Reason         string
+	GuildID        string
+	VoiceChannelID string
+	QueueItemID    string
+	TrackTitle     string
+	TrackURL       string
+	QueueLen       int
+	HistoryLen     int
+	ClearQueue     bool
+	Error          error
+}
+
+// SessionLogCallback observes session diagnostic events. It is invoked outside manager locks.
+type SessionLogCallback func(SessionLogEvent)
+
 // SessionSnapshot captures a guild session's current playback and queued tracks.
 type SessionSnapshot struct {
 	Current           *Track
@@ -83,6 +103,7 @@ type SessionManager struct {
 	maxQueueSize    int
 	playbackTimeout time.Duration
 	eventCallback   SessionEventCallback
+	logCallback     SessionLogCallback
 }
 
 type guildSession struct {
@@ -248,6 +269,16 @@ func (m *SessionManager) playLoop(ctx context.Context, guildID string, session *
 		}
 		m.mu.Unlock()
 
+		m.emitLog(SessionLogEvent{
+			Event:          "music_session",
+			Action:         "join",
+			Outcome:        "start",
+			GuildID:        guildID,
+			VoiceChannelID: track.VoiceChannelID,
+			QueueItemID:    track.QueueItemID,
+			TrackTitle:     track.Title,
+			TrackURL:       track.URL,
+		})
 		conn, joinErr := m.ensureVoiceConnection(ctx, guildID, session, generation, track)
 		if joinErr != nil {
 			m.mu.Lock()
@@ -255,11 +286,30 @@ func (m *SessionManager) playLoop(ctx context.Context, guildID string, session *
 				m.mu.Unlock()
 				return
 			}
-			session.prepareTerminalLocked(true)
+			queueLen := session.queue.len()
+			historyLen := len(session.history)
 			m.mu.Unlock()
-			event, _ := m.disconnectThenFinishTerminal(guildID, session, generation, nil, true, false)
+			m.emitLog(SessionLogEvent{
+				Event:          "music_session",
+				Action:         "join",
+				Outcome:        "failure",
+				Reason:         "join_error",
+				GuildID:        guildID,
+				VoiceChannelID: track.VoiceChannelID,
+				QueueItemID:    track.QueueItemID,
+				TrackTitle:     track.Title,
+				TrackURL:       track.URL,
+				QueueLen:       queueLen,
+				HistoryLen:     historyLen,
+				ClearQueue:     false,
+				Error:          joinErr,
+			})
+			event, shouldContinue := m.disconnectThenFinishTerminal(guildID, session, generation, nil, false, true)
 			if event != nil {
 				m.emitEvent(event)
+			}
+			if shouldContinue {
+				continue
 			}
 			return
 		}
@@ -277,6 +327,16 @@ func (m *SessionManager) playLoop(ctx context.Context, guildID string, session *
 		event := m.newSessionEventLocked(guildID, session)
 		m.mu.Unlock()
 		m.emitEvent(event)
+		m.emitLog(SessionLogEvent{
+			Event:          "music_session",
+			Action:         "play_track",
+			Outcome:        "start",
+			GuildID:        guildID,
+			VoiceChannelID: track.VoiceChannelID,
+			QueueItemID:    track.QueueItemID,
+			TrackTitle:     track.Title,
+			TrackURL:       track.URL,
+		})
 
 		err := m.playTrack(playCtx, conn, track)
 		cancel()
@@ -316,7 +376,7 @@ func (m *SessionManager) playLoop(ctx context.Context, guildID string, session *
 			}
 			return
 		}
-		if finishedTrack != nil && !previousRequested {
+		if finishedTrack != nil && !previousRequested && (err == nil || skipped) {
 			session.addHistoryLocked(*finishedTrack)
 			session.restartArmed = false
 		}
@@ -330,16 +390,57 @@ func (m *SessionManager) playLoop(ctx context.Context, guildID string, session *
 		}
 		if terminalPlaybackError {
 			conn := session.takeVoiceConnectionLocked()
-			session.prepareTerminalLocked(true)
+			queueLen := session.queue.len()
+			historyLen := len(session.history)
+			session.prepareTerminalLocked(false)
 			m.mu.Unlock()
-			event, shouldContinue := m.disconnectThenFinishTerminal(guildID, session, generation, conn, true, true)
+			m.emitLog(SessionLogEvent{
+				Event:          "music_session",
+				Action:         "play_track",
+				Outcome:        "failure",
+				Reason:         "playback_error",
+				GuildID:        guildID,
+				VoiceChannelID: track.VoiceChannelID,
+				QueueItemID:    track.QueueItemID,
+				TrackTitle:     track.Title,
+				TrackURL:       track.URL,
+				QueueLen:       queueLen,
+				HistoryLen:     historyLen,
+				ClearQueue:     false,
+				Error:          err,
+			})
+			event, shouldContinue := m.disconnectThenFinishTerminal(guildID, session, generation, conn, false, true)
 			if event != nil {
 				m.emitEvent(event)
 			}
 			if shouldContinue {
+				m.emitLog(SessionLogEvent{
+					Event:          "music_session",
+					Action:         "rejoin",
+					Outcome:        "retrying",
+					Reason:         "pending_queue_after_playback_error",
+					GuildID:        guildID,
+					VoiceChannelID: track.VoiceChannelID,
+					QueueLen:       queueLen,
+					HistoryLen:     historyLen,
+				})
 				continue
 			}
 			return
+		}
+		if err == nil {
+			m.emitLog(SessionLogEvent{
+				Event:          "music_session",
+				Action:         "play_track",
+				Outcome:        "success",
+				GuildID:        guildID,
+				VoiceChannelID: track.VoiceChannelID,
+				QueueItemID:    track.QueueItemID,
+				TrackTitle:     track.Title,
+				TrackURL:       track.URL,
+				QueueLen:       session.queue.len(),
+				HistoryLen:     len(session.history),
+			})
 		}
 		event = m.newSessionEventLocked(guildID, session)
 		m.mu.Unlock()
@@ -431,6 +532,14 @@ func (m *SessionManager) emitEvent(event *SessionEvent) {
 	}
 	callback := m.eventCallback
 	go callback(*event)
+}
+
+func (m *SessionManager) emitLog(event SessionLogEvent) {
+	if m == nil || m.logCallback == nil {
+		return
+	}
+	callback := m.logCallback
+	go callback(event)
 }
 
 func copyTrackPtr(track *Track) *Track {
