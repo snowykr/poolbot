@@ -491,7 +491,9 @@ func (b *Bot) handleMusicPanelComponent(handle commandInteractionHandle, data mu
 		b.refreshMusicPanel(handle.guildID)
 		return
 	}
-	_ = handle.respondDiscordMessageSpec(renderMusicPanelMessage(manager.Snapshot(handle.guildID)), commandInteractionResponseUpdateMessage)
+	if err := handle.respondDiscordMessageSpec(renderMusicPanelMessage(manager.Snapshot(handle.guildID)), commandInteractionResponseUpdateMessage); err != nil {
+		b.refreshMusicPanel(handle.guildID)
+	}
 }
 
 func (b *Bot) handleMusicPanelModalSubmit(handle commandInteractionHandle, data musicPanelModalData) {
