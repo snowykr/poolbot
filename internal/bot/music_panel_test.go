@@ -509,6 +509,159 @@ func TestHandleMusicPanelComponentNextStartsNextQueuedTrack(t *testing.T) {
 	}
 }
 
+func TestHandleMusicPanelComponentToggleUsesInteractionUpdateWithoutRefreshEdit(t *testing.T) {
+	b := newTestBot()
+	channelID := "channel-1"
+	panelID := "panel-1"
+	b.getMusicPanelConfigFn = func(string) (*models.MusicChannel, error) {
+		return &models.MusicChannel{GuildID: "guild-1", ChannelID: &channelID, PanelMessageID: &panelID, ConfigGeneration: 1, Enabled: true}, nil
+	}
+	b.currentMusicUserVoiceChannelIDFn = func(string, string) string { return "voice-1" }
+	started := make(chan struct{}, 1)
+	manager := music.NewSessionManager(func(ctx context.Context, _ music.Track) error {
+		started <- struct{}{}
+		<-ctx.Done()
+		return ctx.Err()
+	})
+	b.musicSessionManager = manager
+	if err := manager.Enqueue(b.musicCommandContext(), "guild-1", music.Track{URL: "https://example.com/current", Title: "current", VoiceChannelID: "voice-1"}); err != nil {
+		t.Fatalf("enqueue current returned error: %v", err)
+	}
+	select {
+	case <-started:
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for playback start")
+	}
+	time.Sleep(20 * time.Millisecond)
+	b.musicPanelRefreshesMux.Lock()
+	b.musicPanelRefreshes = make(map[string]*musicPanelRefreshState)
+	b.musicPanelRefreshesMux.Unlock()
+
+	handle := commandInteractionHandle{
+		guildID:   "guild-1",
+		channelID: channelID,
+		inner:     &discordInteraction{Member: &discordMember{User: &discordUser{ID: "user-1"}}},
+	}
+	var responseType commandInteractionResponseType
+	handle.respondMessageSpecFn = func(_ discordMessageSpec, gotType commandInteractionResponseType) error {
+		responseType = gotType
+		return nil
+	}
+
+	b.handleMusicPanelComponent(handle, musicPanelComponentData{CustomID: "music:ctrl:toggle", MessageID: panelID})
+	if responseType != commandInteractionResponseUpdateMessage {
+		t.Fatalf("response type = %q, want update message", responseType)
+	}
+	time.Sleep(20 * time.Millisecond)
+	b.musicPanelRefreshesMux.Lock()
+	refreshCount := len(b.musicPanelRefreshes)
+	refreshes := b.musicPanelRefreshes
+	b.musicPanelRefreshesMux.Unlock()
+	if refreshCount != 0 {
+		t.Fatalf("toggle scheduled redundant channel-message refresh: %+v", refreshes)
+	}
+}
+
+func TestHandleMusicPanelComponentToggleSchedulesFallbackRefreshWhenInteractionUpdateFails(t *testing.T) {
+	b := newTestBot()
+	channelID := "channel-1"
+	panelID := "panel-1"
+	b.getMusicPanelConfigFn = func(string) (*models.MusicChannel, error) {
+		return &models.MusicChannel{GuildID: "guild-1", ChannelID: &channelID, PanelMessageID: &panelID, ConfigGeneration: 1, Enabled: true}, nil
+	}
+	b.currentMusicUserVoiceChannelIDFn = func(string, string) string { return "voice-1" }
+	started := make(chan struct{}, 1)
+	manager := music.NewSessionManager(func(ctx context.Context, _ music.Track) error {
+		started <- struct{}{}
+		<-ctx.Done()
+		return ctx.Err()
+	})
+	b.musicSessionManager = manager
+	if err := manager.Enqueue(b.musicCommandContext(), "guild-1", music.Track{URL: "https://example.com/current", Title: "current", VoiceChannelID: "voice-1"}); err != nil {
+		t.Fatalf("enqueue current returned error: %v", err)
+	}
+	select {
+	case <-started:
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for playback start")
+	}
+	time.Sleep(20 * time.Millisecond)
+	b.musicPanelRefreshesMux.Lock()
+	b.musicPanelRefreshes = make(map[string]*musicPanelRefreshState)
+	b.musicPanelRefreshesMux.Unlock()
+
+	handle := commandInteractionHandle{
+		guildID:   "guild-1",
+		channelID: channelID,
+		inner:     &discordInteraction{Member: &discordMember{User: &discordUser{ID: "user-1"}}},
+	}
+	handle.respondMessageSpecFn = func(_ discordMessageSpec, gotType commandInteractionResponseType) error {
+		if gotType == commandInteractionResponseUpdateMessage {
+			return errors.New("discord update rejected")
+		}
+		return nil
+	}
+
+	b.handleMusicPanelComponent(handle, musicPanelComponentData{CustomID: "music:ctrl:toggle", MessageID: panelID})
+	time.Sleep(20 * time.Millisecond)
+	b.musicPanelRefreshesMux.Lock()
+	refresh := b.musicPanelRefreshes["guild-1"]
+	b.musicPanelRefreshesMux.Unlock()
+	if refresh == nil || refresh.ordinaryToken == 0 {
+		t.Fatalf("toggle update failure did not schedule fallback refresh: %+v", refresh)
+	}
+}
+
+func TestHandleMusicPanelComponentStopSchedulesFallbackRefreshWhenInteractionUpdateFails(t *testing.T) {
+	b := newTestBot()
+	channelID := "channel-1"
+	panelID := "panel-1"
+	b.getMusicPanelConfigFn = func(string) (*models.MusicChannel, error) {
+		return &models.MusicChannel{GuildID: "guild-1", ChannelID: &channelID, PanelMessageID: &panelID, ConfigGeneration: 1, Enabled: true}, nil
+	}
+	b.currentMusicUserVoiceChannelIDFn = func(string, string) string { return "voice-1" }
+	started := make(chan struct{}, 1)
+	manager := music.NewSessionManager(func(ctx context.Context, _ music.Track) error {
+		started <- struct{}{}
+		<-ctx.Done()
+		return ctx.Err()
+	})
+	b.musicSessionManager = manager
+	if err := manager.Enqueue(b.musicCommandContext(), "guild-1", music.Track{URL: "https://example.com/current", Title: "current", VoiceChannelID: "voice-1"}); err != nil {
+		t.Fatalf("enqueue current returned error: %v", err)
+	}
+	select {
+	case <-started:
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for playback start")
+	}
+	time.Sleep(20 * time.Millisecond)
+	b.musicPanelRefreshesMux.Lock()
+	b.musicPanelRefreshes = make(map[string]*musicPanelRefreshState)
+	b.musicPanelRefreshesMux.Unlock()
+
+	handle := commandInteractionHandle{
+		guildID:   "guild-1",
+		channelID: channelID,
+		inner:     &discordInteraction{Member: &discordMember{User: &discordUser{ID: "user-1"}}},
+	}
+	handle.respondMessageSpecFn = func(_ discordMessageSpec, gotType commandInteractionResponseType) error {
+		if gotType == commandInteractionResponseUpdateMessage {
+			return errors.New("discord update rejected")
+		}
+		return nil
+	}
+
+	b.handleMusicPanelComponent(handle, musicPanelComponentData{CustomID: "music:ctrl:stop", MessageID: panelID})
+	time.Sleep(20 * time.Millisecond)
+	b.musicPanelRefreshesMux.Lock()
+	refresh := b.musicPanelRefreshes["guild-1"]
+	b.musicPanelRefreshesMux.Unlock()
+	if refresh == nil || refresh.ordinaryToken == 0 {
+		t.Fatalf("stop update failure did not schedule fallback refresh: %+v", refresh)
+	}
+}
+
 func TestHandleMusicPanelComponentPreviousRestartsCurrentTrack(t *testing.T) {
 	b := newTestBot()
 	channelID := "channel-1"

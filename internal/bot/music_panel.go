@@ -141,6 +141,44 @@ func (b *Bot) refreshMusicPanel(guildID string) {
 	b.scheduleMusicPanelRefresh(musicPanelRefreshRequest{guildID: guildID})
 }
 
+func (b *Bot) suppressNextMusicPanelRefresh(guildID string) {
+	if b == nil {
+		return
+	}
+	guildID = strings.TrimSpace(guildID)
+	if guildID == "" {
+		return
+	}
+	b.musicPanelRefreshSuppressionsMux.Lock()
+	defer b.musicPanelRefreshSuppressionsMux.Unlock()
+	if b.musicPanelRefreshSuppressions == nil {
+		b.musicPanelRefreshSuppressions = make(map[string]int)
+	}
+	b.musicPanelRefreshSuppressions[guildID]++
+}
+
+func (b *Bot) consumeMusicPanelRefreshSuppression(guildID string) bool {
+	if b == nil {
+		return false
+	}
+	guildID = strings.TrimSpace(guildID)
+	if guildID == "" {
+		return false
+	}
+	b.musicPanelRefreshSuppressionsMux.Lock()
+	defer b.musicPanelRefreshSuppressionsMux.Unlock()
+	count := b.musicPanelRefreshSuppressions[guildID]
+	if count <= 0 {
+		return false
+	}
+	if count == 1 {
+		delete(b.musicPanelRefreshSuppressions, guildID)
+	} else {
+		b.musicPanelRefreshSuppressions[guildID] = count - 1
+	}
+	return true
+}
+
 func (b *Bot) isCurrentMusicPanelRefresh(guildID string, recreate bool, token uint64) bool {
 	b.musicPanelRefreshesMux.Lock()
 	defer b.musicPanelRefreshesMux.Unlock()
@@ -434,14 +472,17 @@ func (b *Bot) handleMusicPanelComponent(handle commandInteractionHandle, data mu
 		changed = manager.Previous(handle.guildID)
 		deferUpdate = true
 	case "toggle":
+		b.suppressNextMusicPanelRefresh(handle.guildID)
 		_, changed = manager.TogglePause(handle.guildID)
 	case "stop":
+		b.suppressNextMusicPanelRefresh(handle.guildID)
 		changed = manager.Stop(handle.guildID)
 	case "next":
 		changed = manager.Next(handle.guildID)
 		deferUpdate = true
 	}
 	if !changed {
+		_ = b.consumeMusicPanelRefreshSuppression(handle.guildID)
 		_ = handle.respondDiscordMessageSpec(discordMessageSpec{Embeds: []discordEmbedSpec{{Title: "❌ 오류", Description: musicCommandIdleMessage, Color: musicCommandErrorColor}}, Ephemeral: true}, commandInteractionResponseCreateMessage)
 		return
 	}
@@ -450,8 +491,9 @@ func (b *Bot) handleMusicPanelComponent(handle commandInteractionHandle, data mu
 		b.refreshMusicPanel(handle.guildID)
 		return
 	}
-	b.refreshMusicPanel(handle.guildID)
-	_ = handle.respondDiscordMessageSpec(renderMusicPanelMessage(manager.Snapshot(handle.guildID)), commandInteractionResponseUpdateMessage)
+	if err := handle.respondDiscordMessageSpec(renderMusicPanelMessage(manager.Snapshot(handle.guildID)), commandInteractionResponseUpdateMessage); err != nil {
+		b.refreshMusicPanel(handle.guildID)
+	}
 }
 
 func (b *Bot) handleMusicPanelModalSubmit(handle commandInteractionHandle, data musicPanelModalData) {

@@ -200,6 +200,122 @@ func TestMusicPlaybackStopsOnContextCancel(t *testing.T) {
 	}
 }
 
+func TestCollectInitialMusicOpusPacketsBuffersAudioFrames(t *testing.T) {
+	packetStream := make(chan []byte, musicPlaybackInitialBufferFrames+3)
+	packetReadResult := make(chan musicOpusPacketReadResult, 1)
+	packetStream <- []byte("OpusHead")
+	packetStream <- []byte("OpusTags")
+	for i := 0; i < musicPlaybackInitialBufferFrames+1; i++ {
+		packetStream <- []byte{byte(i + 1)}
+	}
+
+	packets, err := collectInitialMusicOpusPackets(context.Background(), packetStream, packetReadResult)
+	if err != nil {
+		t.Fatalf("collectInitialMusicOpusPackets returned error: %v", err)
+	}
+	if got, want := len(packets), musicPlaybackInitialBufferFrames+2; got != want {
+		t.Fatalf("expected headers plus initial audio buffer length %d, got %d", want, got)
+	}
+	select {
+	case packet := <-packetStream:
+		if !bytes.Equal(packet, []byte{byte(musicPlaybackInitialBufferFrames + 1)}) {
+			t.Fatalf("unexpected remaining packet: %#v", packet)
+		}
+	default:
+		t.Fatal("expected one packet to remain after initial prebuffer")
+	}
+}
+
+func TestMusicOpusFrameSchedulerSkipsWaitWhenBehind(t *testing.T) {
+	waitCalls := 0
+	scheduler := musicOpusFrameScheduler{
+		next: time.Now().Add(-musicPlaybackFrameDuration),
+		wait: func(context.Context, time.Duration) error {
+			waitCalls++
+			return nil
+		},
+	}
+
+	if err := scheduler.Wait(context.Background()); err != nil {
+		t.Fatalf("Wait returned error: %v", err)
+	}
+	if waitCalls != 0 {
+		t.Fatalf("expected scheduler behind realtime not to wait, got %d calls", waitCalls)
+	}
+}
+
+func TestMusicOpusFrameSchedulerResetsPacingWhenBehind(t *testing.T) {
+	scheduler := musicOpusFrameScheduler{
+		next: time.Now().Add(-time.Second),
+		wait: func(context.Context, time.Duration) error {
+			t.Fatal("behind scheduler must not sleep or catch up")
+			return nil
+		},
+	}
+
+	if err := scheduler.Wait(context.Background()); err != nil {
+		t.Fatalf("Wait returned error: %v", err)
+	}
+	scheduler.MarkSent()
+
+	delay := time.Until(scheduler.next)
+	if delay <= 0 || delay > musicPlaybackFrameDuration {
+		t.Fatalf("next delay after behind reset = %v, want one frame interval", delay)
+	}
+}
+func TestMusicOpusFrameSchedulerShiftAccountsForPause(t *testing.T) {
+	pausedFor := 2 * time.Second
+	scheduler := musicOpusFrameScheduler{next: time.Now().Add(-time.Second)}
+	scheduler.Shift(pausedFor)
+
+	delay := time.Until(scheduler.next)
+	if delay <= 900*time.Millisecond {
+		t.Fatalf("expected scheduler to preserve normal pacing after pause, delay=%v", delay)
+	}
+}
+func TestMusicPlaybackPauseBeforeSchedulerWaitShiftsPacing(t *testing.T) {
+	ready := make(chan struct{})
+	pauseNow := make(chan struct{})
+	delayAfterResume := make(chan time.Duration, 1)
+
+	manager := music.NewSessionManager(func(ctx context.Context, _ music.Track) error {
+		control := music.PlaybackControlFromContext(ctx)
+		if control == nil {
+			t.Fatal("playback context missing control")
+		}
+		scheduler := &musicOpusFrameScheduler{next: time.Now().Add(musicPlaybackFrameDuration)}
+		close(ready)
+		<-pauseNow
+		if err := waitForMusicPlaybackControlAndShiftScheduler(ctx, scheduler); err != nil {
+			return err
+		}
+		delayAfterResume <- time.Until(scheduler.next)
+		return nil
+	})
+	defer manager.Stop("guild-1")
+
+	if err := manager.Enqueue(context.Background(), "guild-1", music.Track{URL: "https://example.com/song", VoiceChannelID: "voice-1"}); err != nil {
+		t.Fatalf("Enqueue returned error: %v", err)
+	}
+	<-ready
+	if !manager.Pause("guild-1") {
+		t.Fatal("expected pause to change session state")
+	}
+	close(pauseNow)
+	time.Sleep(60 * time.Millisecond)
+	if !manager.Resume("guild-1") {
+		t.Fatal("expected resume to change session state")
+	}
+
+	select {
+	case delay := <-delayAfterResume:
+		if delay <= 0 {
+			t.Fatalf("expected pause duration to keep scheduler ahead of resume time, delay=%v", delay)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for playback pause gate")
+	}
+}
 func buildMusicTestOggStream(packets [][]byte) []byte {
 	var stream []byte
 	for index, packet := range packets {

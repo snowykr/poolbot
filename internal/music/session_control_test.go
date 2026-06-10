@@ -47,8 +47,8 @@ func TestSessionSkipCancelsCurrentAndStartsNextTrack(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
 
-	started := make(chan Track, 2)
-	cancelled := make(chan string, 1)
+	started := make(chan Track, 4)
+	cancelled := make(chan string, 3)
 	manager := NewSessionManager(func(playCtx context.Context, track Track) error {
 		started <- track
 		<-playCtx.Done()
@@ -76,6 +76,18 @@ func TestSessionSkipCancelsCurrentAndStartsNextTrack(t *testing.T) {
 	}
 	if got := waitTrackTitle(ctx, t, started); got != "second" {
 		t.Fatalf("second started track = %q, want second", got)
+	}
+	if !manager.Previous("guild-1") {
+		t.Fatal("first Previous returned false, want current restart")
+	}
+	if got := waitTrackTitle(ctx, t, started); got != "second" {
+		t.Fatalf("first Previous started track = %q, want second restart", got)
+	}
+	if !manager.Previous("guild-1") {
+		t.Fatal("second Previous returned false, want skipped track")
+	}
+	if got := waitTrackTitle(ctx, t, started); got != "first" {
+		t.Fatalf("second Previous started track = %q, want skipped first track", got)
 	}
 }
 
