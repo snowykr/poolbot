@@ -318,41 +318,6 @@ func (b *Bot) recreateMusicPanel(guildID string) error {
 	return clearErr
 }
 
-func (b *Bot) maybeScheduleMusicPanelReposition(handle *messageCreateHandle) {
-	if b == nil || handle == nil || handle.authorIsBot {
-		return
-	}
-	config, err := b.getMusicPanelConfig(handle.guildID)
-	if err != nil || config == nil || config.ChannelID == nil || config.PanelMessageID == nil {
-		return
-	}
-	if strings.TrimSpace(*config.ChannelID) != strings.TrimSpace(handle.channelID) {
-		return
-	}
-	if b.musicAndTTSChannelsConflict(handle.guildID, handle.channelID) {
-		logger.Warn("Skipping music panel reposition for guild %s channel %s because TTS and music channels are configured to the same channel", handle.guildID, handle.channelID)
-		return
-	}
-	panelID := strings.TrimSpace(*config.PanelMessageID)
-	if panelID == "" {
-		return
-	}
-	messageID := strings.TrimSpace(handle.messageID)
-	if messageID == "" {
-		return
-	}
-	panelSnowflake, err := parseDisgoSnowflake(panelID)
-	if err != nil {
-		return
-	}
-	messageSnowflake, err := parseDisgoSnowflake(messageID)
-	if err != nil {
-		return
-	}
-	if messageSnowflake > panelSnowflake {
-		b.scheduleMusicPanelRefresh(musicPanelRefreshRequest{guildID: handle.guildID, recreate: true, delay: 2 * time.Second})
-	}
-}
 func (b *Bot) reconcilePersistentMusicPanels() error {
 	if b == nil {
 		return fmt.Errorf("database is unavailable")

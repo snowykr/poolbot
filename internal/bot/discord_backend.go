@@ -250,7 +250,6 @@ func bindDisgoBotHandlers(client *disgobot.Client, bot *Bot) {
 			if bot.handleMusicURLMessageIngressHandle(newDisgoMusicURLMessageHandle(event)).consumed {
 				return
 			}
-			bot.maybeScheduleMusicPanelReposition(&handle)
 			bot.handleTTSIngressHandle(newDisgoTTSIngressMessageHandle(event))
 		},
 		OnApplicationCommandInteraction: func(event *disgoevents.ApplicationCommandInteractionCreate) {

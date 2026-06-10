@@ -684,18 +684,3 @@ func (b *Bot) ttsChannelConflictsWithMusicChannel(guildID, selectedChannelID str
 	}
 	return strings.TrimSpace(*config.ChannelID) != "" && strings.TrimSpace(*config.ChannelID) == strings.TrimSpace(selectedChannelID), nil
 }
-
-func (b *Bot) musicAndTTSChannelsConflict(guildID, channelID string) bool {
-	if b == nil || (b.getMusicPanelConfigFn == nil && b.db == nil) {
-		return false
-	}
-	musicConfig, err := b.getMusicPanelConfig(guildID)
-	if err != nil || musicConfig == nil || !musicConfig.Enabled || musicConfig.ChannelID == nil || strings.TrimSpace(*musicConfig.ChannelID) != strings.TrimSpace(channelID) {
-		return false
-	}
-	ttsConfig, err := b.getTTSChannelConfig(guildID)
-	if err != nil || ttsConfig == nil || !ttsConfig.Enabled || ttsConfig.ChannelID == nil {
-		return false
-	}
-	return strings.TrimSpace(*ttsConfig.ChannelID) != "" && strings.TrimSpace(*ttsConfig.ChannelID) == strings.TrimSpace(*musicConfig.ChannelID)
-}

@@ -160,6 +160,10 @@ func TestNewDisgoBackendBundleBuildsBinder(t *testing.T) {
 		}
 		return &models.TTSChannel{GuildID: guildID, Enabled: true}, nil
 	}
+	bot.getMusicPanelConfigFn = func(string) (*models.MusicChannel, error) {
+		t.Fatal("disgo non-URL message must not inspect music panel config for reposition")
+		return nil, nil
+	}
 	bot.refreshInactiveLastActivityFn = func(guildID, channelID string, lastActivity *time.Time) error {
 		inactiveUpdated++
 		if guildID != "321" || channelID != "654" || lastActivity == nil {
