@@ -5,7 +5,7 @@
 | 1A | Interaction response | follow-up retry | `followUpWithEmbed` retries once and keeps ephemeral webhook params |
 | 1B | Command routing | unsupported interaction | `onInteractionCreate` ignores non-command interactions |
 | 1B | Command routing | unknown command | unknown commands do not dispatch handlers |
-| 1B | Command routing | `/풀봇 삭제 설정 옵션:상태` | command routes through delete setup flow, defers, resolves channel, and returns status |
+| 1B | Command routing | `/풀봇 삭제 상태 [채널]` | command routes through dedicated delete status flow, defers, defaults to the interaction channel when omitted, resolves the selected channel, and returns status; legacy setup-status invocation is rejected |
 | 1B | Permission gate | delete without permission | delete command returns permission-denied embed and skips handler execution |
 | 1B | Permission gate | manage-messages permission | `checkUserPermissions` allows moderator permission |
 | 1B | Permission gate | named role permission | `checkUserPermissions` allows configured role names |

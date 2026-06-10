@@ -116,7 +116,11 @@ func invokeDeleteCommand(b *Bot, i *discordInteractionCreate, options []*discord
 
 func invokeDeleteLeafCommand(b *Bot, i *discordInteractionCreate, leafName string, options []*discordApplicationCommandDataOption) {
 	handle := newCommandInteractionHandleWithIdentity(i, "")
-	ctx := poolBotInteractionContext{MemberPermissions: discordPermissionAdministrator}
+	ctx := poolBotInteractionContext{
+		GuildID:           i.GuildID,
+		ChannelID:         i.ChannelID,
+		MemberPermissions: discordPermissionAdministrator,
+	}
 	b.handlePoolBotCommandInvocationHandle(handle, ctx, poolBotCommandInvocation{
 		PrimaryName: "삭제",
 		LeafName:    leafName,
@@ -496,9 +500,8 @@ func TestOnInteractionCreateRoutesDeleteStatusFlow(t *testing.T) {
 
 	i := newInteraction("풀봇", []*discordApplicationCommandDataOption{
 		newSubcommandGroupOption("삭제",
-			newSubcommandOption("설정",
+			newSubcommandOption("상태",
 				newChannelOption("채널", channel.ID),
-				newStringOption("옵션", "상태"),
 			),
 		),
 	})
@@ -514,6 +517,197 @@ func TestOnInteractionCreateRoutesDeleteStatusFlow(t *testing.T) {
 	}
 	if followupDescription != "**• 메시지 보관 시간**: 10분\n\n각 메시지는 저장된 만료 시각에 맞춰 가능한 한 가깝게 삭제됩니다." {
 		t.Fatalf("unexpected status description: %q", followupDescription)
+	}
+}
+
+func TestHandleDeleteStatusDefaultsToInteractionChannel(t *testing.T) {
+	b := newTestBot()
+	i := newInteraction("풀봇", nil)
+	i.ChannelID = "interaction-channel"
+	channel := &discordChannel{ID: i.ChannelID, GuildID: "guild-1", Name: "current"}
+	config := &models.Channel{Enabled: false}
+
+	var lookedUpChannelID string
+	b.interactionRespondHandleFn = func(_ commandInteractionHandle, spec commandMessageSpec, responseType commandInteractionResponseType) error {
+		response := spec.discordInteractionResponse(responseType)
+		if response.Type != discordInteractionResponseDeferredMessageWithSource {
+			t.Fatalf("expected deferred response, got %v", response.Type)
+		}
+		return nil
+	}
+	b.getChannelFn = func(channelID string) (*discordChannel, error) {
+		lookedUpChannelID = channelID
+		return channel, nil
+	}
+	b.getChannelConfigFn = func(guildID, channelID string) (*models.Channel, error) {
+		if guildID != channel.GuildID || channelID != channel.ID {
+			t.Fatalf("unexpected config lookup for %s/%s", guildID, channelID)
+		}
+		return config, nil
+	}
+
+	invokeDeleteLeafCommand(b, i, "상태", nil)
+
+	if lookedUpChannelID != i.ChannelID {
+		t.Fatalf("expected status to default to interaction channel %q, got %q", i.ChannelID, lookedUpChannelID)
+	}
+}
+
+func TestHandleDeleteStatusUsesExplicitChannel(t *testing.T) {
+	b := newTestBot()
+	i := newInteraction("풀봇", nil)
+	i.ChannelID = "interaction-channel"
+	explicitChannel := &discordChannel{ID: "explicit-channel", GuildID: "guild-1", Name: "other"}
+	config := &models.Channel{Enabled: false}
+
+	var lookedUpChannelID string
+	b.interactionRespondHandleFn = func(_ commandInteractionHandle, spec commandMessageSpec, responseType commandInteractionResponseType) error {
+		response := spec.discordInteractionResponse(responseType)
+		if response.Type != discordInteractionResponseDeferredMessageWithSource {
+			t.Fatalf("expected deferred response, got %v", response.Type)
+		}
+		return nil
+	}
+	b.getChannelFn = func(channelID string) (*discordChannel, error) {
+		lookedUpChannelID = channelID
+		return explicitChannel, nil
+	}
+	b.getChannelConfigFn = func(guildID, channelID string) (*models.Channel, error) {
+		if guildID != explicitChannel.GuildID || channelID != explicitChannel.ID {
+			t.Fatalf("unexpected config lookup for %s/%s", guildID, channelID)
+		}
+		return config, nil
+	}
+
+	invokeDeleteLeafCommand(b, i, "상태", []*discordApplicationCommandDataOption{
+		newChannelOption("채널", explicitChannel.ID),
+	})
+
+	if lookedUpChannelID != explicitChannel.ID {
+		t.Fatalf("expected status to use explicit channel %q, got %q", explicitChannel.ID, lookedUpChannelID)
+	}
+}
+
+func TestHandleDeleteStatusReportsLookupFailure(t *testing.T) {
+	b := newTestBot()
+	i := newInteraction("풀봇", nil)
+	channel := &discordChannel{ID: "channel-1", GuildID: "guild-1", Name: "general"}
+
+	var followupTitle, followupDescription string
+	configLookups := 0
+	b.interactionRespondHandleFn = func(_ commandInteractionHandle, spec commandMessageSpec, responseType commandInteractionResponseType) error {
+		response := spec.discordInteractionResponse(responseType)
+		if response.Type != discordInteractionResponseDeferredMessageWithSource {
+			t.Fatalf("expected deferred response, got %v", response.Type)
+		}
+		return nil
+	}
+	b.getChannelFn = func(channelID string) (*discordChannel, error) {
+		if channelID != channel.ID {
+			t.Fatalf("expected channel lookup for %s, got %s", channel.ID, channelID)
+		}
+		return channel, nil
+	}
+	b.getChannelConfigFn = func(string, string) (*models.Channel, error) {
+		configLookups++
+		return nil, fmt.Errorf("config unavailable")
+	}
+	b.followUpWithEmbedHandleFn = func(_ commandInteractionHandle, title, description string, _ int) {
+		followupTitle = title
+		followupDescription = description
+	}
+
+	invokeDeleteLeafCommand(b, i, "상태", []*discordApplicationCommandDataOption{
+		newChannelOption("채널", channel.ID),
+	})
+
+	if configLookups != 1 {
+		t.Fatalf("expected one config lookup after channel resolution, got %d", configLookups)
+	}
+	if followupTitle != "❌ 오류 발생" || followupDescription != "상태를 확인하는 중 오류가 발생했습니다." {
+		t.Fatalf("unexpected status lookup failure followup: %q / %q", followupTitle, followupDescription)
+	}
+}
+
+func TestHandleDeleteStatusReportsChannelLookupFailure(t *testing.T) {
+	b := newTestBot()
+	i := newInteraction("풀봇", nil)
+
+	var followupTitle, followupDescription string
+	configLookups := 0
+	b.interactionRespondHandleFn = func(_ commandInteractionHandle, spec commandMessageSpec, responseType commandInteractionResponseType) error {
+		response := spec.discordInteractionResponse(responseType)
+		if response.Type != discordInteractionResponseDeferredMessageWithSource {
+			t.Fatalf("expected deferred response, got %v", response.Type)
+		}
+		return nil
+	}
+	b.getChannelFn = func(channelID string) (*discordChannel, error) {
+		if channelID != "missing-channel" {
+			t.Fatalf("expected channel lookup for missing-channel, got %s", channelID)
+		}
+		return nil, fmt.Errorf("missing channel")
+	}
+	b.getChannelConfigFn = func(string, string) (*models.Channel, error) {
+		configLookups++
+		return nil, nil
+	}
+	b.followUpWithEmbedHandleFn = func(_ commandInteractionHandle, title, description string, _ int) {
+		followupTitle = title
+		followupDescription = description
+	}
+
+	invokeDeleteLeafCommand(b, i, "상태", []*discordApplicationCommandDataOption{
+		newChannelOption("채널", "missing-channel"),
+	})
+
+	if configLookups != 0 {
+		t.Fatalf("expected no config lookup after channel resolution failure, got %d", configLookups)
+	}
+	if followupTitle != "❌ 오류" || followupDescription != "채널을 찾을 수 없습니다." {
+		t.Fatalf("unexpected status channel lookup failure followup: %q / %q", followupTitle, followupDescription)
+	}
+}
+
+func TestDeleteSetupStatusIsRejected(t *testing.T) {
+	b := newTestBot()
+	i := newInteraction("풀봇", nil)
+	channel := &discordChannel{ID: "channel-1", GuildID: "guild-1", Name: "general"}
+
+	var followupTitle, followupDescription string
+	configLookups := 0
+	b.interactionRespondHandleFn = func(_ commandInteractionHandle, spec commandMessageSpec, responseType commandInteractionResponseType) error {
+		response := spec.discordInteractionResponse(responseType)
+		if response.Type != discordInteractionResponseDeferredMessageWithSource {
+			t.Fatalf("expected deferred response, got %v", response.Type)
+		}
+		return nil
+	}
+	b.getChannelFn = func(channelID string) (*discordChannel, error) {
+		if channelID != channel.ID {
+			t.Fatalf("expected channel lookup for %s, got %s", channel.ID, channelID)
+		}
+		return channel, nil
+	}
+	b.getChannelConfigFn = func(string, string) (*models.Channel, error) {
+		configLookups++
+		return nil, nil
+	}
+	b.followUpWithEmbedHandleFn = func(_ commandInteractionHandle, title, description string, _ int) {
+		followupTitle = title
+		followupDescription = description
+	}
+
+	invokeDeleteCommand(b, i, []*discordApplicationCommandDataOption{
+		newChannelOption("채널", channel.ID),
+		newStringOption("옵션", "상태"),
+	})
+
+	if configLookups != 0 {
+		t.Fatalf("expected legacy setup status not to load config, got %d lookups", configLookups)
+	}
+	if followupTitle != "❌ 오류" || followupDescription != autoCleanupUnknownOptionMessage {
+		t.Fatalf("unexpected legacy setup status rejection: %q / %q", followupTitle, followupDescription)
 	}
 }
 func TestDeleteDisableRejectsLegacyDirectShapeWithoutStoppingCleanup(t *testing.T) {
@@ -3404,7 +3598,7 @@ func TestHandleDeleteCommandReportsChannelLookupFailure(t *testing.T) {
 
 	invokeDeleteCommand(b, i, []*discordApplicationCommandDataOption{
 		newChannelOption("채널", "channel-1"),
-		newStringOption("옵션", "상태"),
+		newStringOption("옵션", "타이머 삭제"),
 	})
 
 	if deferredCalls != 1 {
@@ -5417,15 +5611,7 @@ func TestHandleShowStatusReportsLookupFailure(t *testing.T) {
 		description = gotDescription
 	}
 
-	config, err := b.getChannelConfig(channel.GuildID, channel.ID)
-	if err != nil {
-		b.followUpWithEmbedHandle(commandInteractionHandle{}, "❌ 오류 발생",
-			"상태를 확인하는 중 오류가 발생했습니다.", 0xED4245)
-	} else {
-		now := b.timerNow()
-		description := buildCleanupStatusDescription(config, b.timezone, now)
-		b.followUpWithEmbedHandle(commandInteractionHandle{}, fmt.Sprintf("ℹ️ %s 채널 상태", channel.Name), description, 0x5865F2)
-	}
+	b.handleCleanupStatusTargetHandle(commandInteractionHandle{}, newCleanupChannelTarget(channel))
 
 	if title != "❌ 오류 발생" || description != "상태를 확인하는 중 오류가 발생했습니다." {
 		t.Fatalf("unexpected status failure followup: %q / %q", title, description)

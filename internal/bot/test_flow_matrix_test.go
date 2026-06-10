@@ -84,7 +84,7 @@ func TestFlowMatrixDocumentsDeleteGroupDisable(t *testing.T) {
 	matrix := string(content)
 
 	for _, expected := range []string{
-		"/풀봇 삭제 설정 옵션:상태",
+		"/풀봇 삭제 상태 [채널]",
 		"/풀봇 삭제 끄기",
 		"legacy `시간:끄기` rejected",
 	} {
@@ -92,8 +92,8 @@ func TestFlowMatrixDocumentsDeleteGroupDisable(t *testing.T) {
 			t.Fatalf("expected flow matrix to include %q", expected)
 		}
 	}
-	if strings.Contains(matrix, "/풀봇 삭제 상태") {
-		t.Fatal("expected flow matrix to omit old direct delete status path")
+	if strings.Contains(matrix, "/풀봇 삭제 설정 옵션:상태") {
+		t.Fatal("expected flow matrix to omit old setup status path")
 	}
 }
 
@@ -106,7 +106,9 @@ func TestReadmeDocumentsDeleteGroupAndDisable(t *testing.T) {
 
 	for _, expected := range []string{
 		"/풀봇 삭제 설정 채널:[채널 선택]",
+		"/풀봇 삭제 상태 채널:[채널 선택]",
 		"/풀봇 삭제 끄기 채널:[채널 선택]",
+		"/풀봇 삭제 상태 채널:#general",
 		"/풀봇 삭제 끄기 채널:#general",
 	} {
 		if !strings.Contains(readme, expected) {
@@ -116,6 +118,7 @@ func TestReadmeDocumentsDeleteGroupAndDisable(t *testing.T) {
 	for _, removed := range []string{
 		"/풀봇 삭제 채널:#general 옵션:비활성시 삭제 시간:끄기",
 		"`끄기` (자동 삭제 설정 제거",
+		"/풀봇 삭제 설정 채널:#general 옵션:상태",
 	} {
 		if strings.Contains(readme, removed) {
 			t.Fatalf("expected README to omit legacy disable copy %q", removed)

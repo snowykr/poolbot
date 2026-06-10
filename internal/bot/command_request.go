@@ -6,7 +6,7 @@ import (
 	"strings"
 )
 
-const deleteCommandShapeChangedMessage = "삭제 명령 형식이 변경되었습니다. /풀봇 삭제 끄기 채널:<채널> 또는 /풀봇 삭제 설정 ... 형식을 사용해 주세요"
+const deleteCommandShapeChangedMessage = "삭제 명령 형식이 변경되었습니다. /풀봇 삭제 끄기 채널:<채널>, /풀봇 삭제 설정 ..., 또는 /풀봇 삭제 상태 [채널:<채널>] 형식을 사용해 주세요"
 
 type poolBotCommandInvocation struct {
 	CommandName string
@@ -106,6 +106,10 @@ type deleteCommandRequest struct {
 	TimeStr   string
 }
 
+type deleteStatusCommandRequest struct {
+	ChannelID string
+}
+
 type ttsChannelCommandRequest struct {
 	ChannelID string
 }
@@ -149,6 +153,25 @@ func parseDeleteCommandRequest(options []*commandInteractionOption) (deleteComma
 			}
 			req.TimeStr = value
 		}
+	}
+	if req.ChannelID == "" {
+		return req, fmt.Errorf("채널을 찾을 수 없습니다")
+	}
+	return req, nil
+}
+
+func parseDeleteStatusCommandRequest(options []*commandInteractionOption, defaultChannelID string) (deleteStatusCommandRequest, error) {
+	req := deleteStatusCommandRequest{ChannelID: strings.TrimSpace(defaultChannelID)}
+	for _, opt := range options {
+		if opt.Name != "채널" {
+			continue
+		}
+		value, err := parseCommandOptionStringValue(opt)
+		if err != nil {
+			return req, fmt.Errorf("채널을 찾을 수 없습니다")
+		}
+		req.ChannelID = value
+		break
 	}
 	if req.ChannelID == "" {
 		return req, fmt.Errorf("채널을 찾을 수 없습니다")
