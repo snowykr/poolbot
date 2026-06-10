@@ -390,6 +390,55 @@ func TestSessionVoiceLifecyclePlaybackErrorLogsQueuePreservation(t *testing.T) {
 	}
 }
 
+func TestSessionStopDisconnectsAndDoesNotRejoinQueuedTrack(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	lifecycle := &recordingLifecycle{}
+	started := make(chan Track, 2)
+	manager := NewSessionManager(nil, WithVoiceLifecycle(lifecycle, TrackPlayerFunc(func(playCtx context.Context, _ VoiceConnection, track Track) error {
+		started <- track
+		<-playCtx.Done()
+		return playCtx.Err()
+	})))
+
+	if err := manager.Enqueue(ctx, "guild-1", Track{URL: "https://example.test/1", Title: "first", VoiceChannelID: "voice-1"}); err != nil {
+		t.Fatalf("enqueue first returned error: %v", err)
+	}
+	mustStartTrack(ctx, t, started, "first")
+	if err := manager.Enqueue(ctx, "guild-1", Track{URL: "https://example.test/2", Title: "second", VoiceChannelID: "voice-1"}); err != nil {
+		t.Fatalf("enqueue second returned error: %v", err)
+	}
+
+	stopped := make(chan bool, 1)
+	go func() {
+		stopped <- manager.Stop("guild-1")
+	}()
+	select {
+	case ok := <-stopped:
+		if !ok {
+			t.Fatal("Stop returned false")
+		}
+	case <-ctx.Done():
+		t.Fatal("Stop did not return before context deadline")
+	}
+
+	snapshot := manager.Snapshot("guild-1")
+	if snapshot.Current != nil || len(snapshot.Queue) != 0 || snapshot.Playing {
+		t.Fatalf("snapshot after stop = %+v, want terminal empty session", snapshot)
+	}
+	joins, disconnects := lifecycle.counts()
+	if joins != 1 || disconnects != 1 {
+		t.Fatalf("after stop joins/disconnects = %d/%d, want 1/1", joins, disconnects)
+	}
+	select {
+	case track := <-started:
+		t.Fatalf("Stop started queued track %q", track.Title)
+	default:
+	}
+	if got := manager.CurrentTargetVoiceChannelID("guild-1"); got != "" {
+		t.Fatalf("target voice after stop = %q, want empty", got)
+	}
+}
 func TestSessionVoiceLifecycleStopIsIdempotent(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
