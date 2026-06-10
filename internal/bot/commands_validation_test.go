@@ -276,14 +276,28 @@ func TestRegisterCommandsDefinesDeleteGroup(t *testing.T) {
 
 	setupCommand := findDiscordCommandOption(deleteGroup.Options, "설정")
 	disableCommand := findDiscordCommandOption(deleteGroup.Options, "끄기")
-	if setupCommand == nil || disableCommand == nil {
-		t.Fatalf("expected 설정 and 끄기 leaves, got %+v", deleteGroup.Options)
+	statusCommand := findDiscordCommandOption(deleteGroup.Options, "상태")
+	if setupCommand == nil || disableCommand == nil || statusCommand == nil {
+		t.Fatalf("expected 설정, 끄기, and 상태 leaves, got %+v", deleteGroup.Options)
 	}
 	if setupCommand.Type != discordApplicationCommandOptionSubCommand {
 		t.Fatalf("expected 설정 to be a subcommand, got %v", setupCommand.Type)
 	}
 	if disableCommand.Type != discordApplicationCommandOptionSubCommand {
 		t.Fatalf("expected 끄기 to be a subcommand, got %v", disableCommand.Type)
+	}
+	if statusCommand.Type != discordApplicationCommandOptionSubCommand {
+		t.Fatalf("expected 상태 to be a subcommand, got %v", statusCommand.Type)
+	}
+
+	setupOption := findDiscordCommandOption(setupCommand.Options, "옵션")
+	if setupOption == nil {
+		t.Fatal("expected 설정 옵션 option to exist")
+	}
+	for _, choice := range setupOption.Choices {
+		if choice.Value == "상태" {
+			t.Fatalf("expected 설정 choices to omit 상태, got %+v", setupOption.Choices)
+		}
 	}
 
 	timeOption := findDiscordCommandOption(setupCommand.Options, "시간")
@@ -301,8 +315,19 @@ func TestRegisterCommandsDefinesDeleteGroup(t *testing.T) {
 	if findDiscordCommandOption(disableCommand.Options, "시간") != nil {
 		t.Fatal("did not expect 끄기 to accept a 시간 option")
 	}
-}
 
+	statusChannelOption := findDiscordCommandOption(statusCommand.Options, "채널")
+	if statusChannelOption == nil {
+		t.Fatal("expected 상태 channel option to exist")
+	}
+	if statusChannelOption.Required {
+		t.Fatalf("expected 상태 channel option to be optional, got %+v", statusChannelOption)
+	}
+	if len(statusChannelOption.ChannelTypes) != 1 || statusChannelOption.ChannelTypes[0] != discordChannelTypeGuildText {
+		t.Fatalf("expected 상태 channel option to be guild-text only, got %+v", statusChannelOption.ChannelTypes)
+	}
+
+}
 func findDiscordCommandOption(options []*discordApplicationCommandOption, name string) *discordApplicationCommandOption {
 	for _, option := range options {
 		if option.Name == name {
@@ -427,23 +452,47 @@ func TestDisgoApplicationCommandsDefineDeleteGroup(t *testing.T) {
 		t.Fatal("expected 삭제 disgo command group to exist")
 	}
 
-	var setupCommand, disableCommand disgodiscord.ApplicationCommandOptionSubCommand
+	var setupCommand, disableCommand, statusCommand disgodiscord.ApplicationCommandOptionSubCommand
 	for _, option := range deleteGroup.Options {
 		switch option.Name {
 		case "설정":
 			setupCommand = option
 		case "끄기":
 			disableCommand = option
+		case "상태":
+			statusCommand = option
 		}
 	}
-	if setupCommand.Name == "" || disableCommand.Name == "" {
-		t.Fatalf("expected 설정 and 끄기 disgo leaves, got %+v", deleteGroup.Options)
+	if setupCommand.Name == "" || disableCommand.Name == "" || statusCommand.Name == "" {
+		t.Fatalf("expected 설정, 끄기, and 상태 disgo leaves, got %+v", deleteGroup.Options)
 	}
 	if len(setupCommand.Options) != 3 {
 		t.Fatalf("expected 설정 to keep 3 options, got %+v", setupCommand.Options)
 	}
+	setupOption, ok := setupCommand.Options[1].(disgodiscord.ApplicationCommandOptionString)
+	if !ok {
+		t.Fatalf("expected 설정 옵션 option to be string, got %T", setupCommand.Options[1])
+	}
+	for _, choice := range setupOption.Choices {
+		if choice.Value == "상태" {
+			t.Fatalf("expected disgo 설정 choices to omit 상태, got %+v", setupOption.Choices)
+		}
+	}
 	if len(disableCommand.Options) != 1 {
 		t.Fatalf("expected 끄기 to have channel option only, got %+v", disableCommand.Options)
+	}
+	if len(statusCommand.Options) != 1 {
+		t.Fatalf("expected 상태 to have optional channel option only, got %+v", statusCommand.Options)
+	}
+	statusChannelOption, ok := statusCommand.Options[0].(disgodiscord.ApplicationCommandOptionChannel)
+	if !ok {
+		t.Fatalf("expected 상태 channel option, got %T", statusCommand.Options[0])
+	}
+	if statusChannelOption.Required {
+		t.Fatalf("expected 상태 channel option to be optional, got %+v", statusChannelOption)
+	}
+	if len(statusChannelOption.ChannelTypes) != 1 || statusChannelOption.ChannelTypes[0] != disgodiscord.ChannelTypeGuildText {
+		t.Fatalf("expected 상태 channel option to be guild-text only, got %+v", statusChannelOption.ChannelTypes)
 	}
 
 	timeOption, ok := setupCommand.Options[2].(disgodiscord.ApplicationCommandOptionString)

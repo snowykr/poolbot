@@ -9,10 +9,16 @@ import (
 	"sync"
 	"time"
 
+	"poolbot/internal/logger"
+
 	"poolbot/internal/music"
 )
 
-const musicPlaybackFrameDuration = 20 * time.Millisecond
+const (
+	musicPlaybackFrameDuration       = 20 * time.Millisecond
+	musicPlaybackJitterBufferFrames  = 150
+	musicPlaybackInitialBufferFrames = 50
+)
 
 var (
 	errMusicPlaybackNoPackets = errors.New("music playback produced no opus packets")
@@ -24,6 +30,15 @@ type musicPlaybackRequest struct {
 	GuildID        string
 	VoiceChannelID string
 	OggOpus        io.Reader
+}
+
+type musicOpusPacketReadResult struct {
+	err error
+}
+
+type musicOpusFrameScheduler struct {
+	next time.Time
+	wait func(context.Context, time.Duration) error
 }
 
 func currentMusicPlaybackFrameWait() func(context.Context, time.Duration) error {
@@ -77,8 +92,15 @@ func sendMusicOggOpus(ctx context.Context, conn voiceConnection, opusStream io.R
 		return fmt.Errorf("music playback opus stream is nil")
 	}
 
-	parser := newOggOpusStreamParser()
-	buffer := make([]byte, 4096)
+	readCtx, cancelReader := context.WithCancel(ctx)
+	defer cancelReader()
+	packetStream, packetReadResult := startMusicOpusPacketReader(readCtx, opusStream)
+	initialPackets, err := collectInitialMusicOpusPackets(ctx, packetStream, packetReadResult)
+	if err != nil {
+		return err
+	}
+
+	scheduler := musicOpusFrameScheduler{wait: currentMusicPlaybackFrameWait()}
 	sentPackets := 0
 	speaking := false
 	handlesOwnSpeaking := false
@@ -91,32 +113,26 @@ func sendMusicOggOpus(ctx context.Context, conn voiceConnection, opusStream io.R
 		}
 	}()
 
-	for {
-		if err := ctx.Err(); err != nil {
+	for _, packet := range initialPackets {
+		sent, err := sendMusicOpusPacket(ctx, conn, packet, sentPackets, handlesOwnSpeaking, &speaking, &scheduler)
+		if err != nil {
 			return err
 		}
-		n, readErr := opusStream.Read(buffer)
-		if n > 0 {
-			packets, parseErr := parser.Feed(buffer[:n])
-			if parseErr != nil {
-				return fmt.Errorf("parse music opus stream: %w", parseErr)
-			}
-			sentNow, sendErr := sendMusicOpusPackets(ctx, conn, packets, sentPackets, handlesOwnSpeaking, &speaking)
-			sentPackets += sentNow
-			if sendErr != nil {
-				return sendErr
-			}
+		if sent {
+			sentPackets++
 		}
-		if readErr == nil {
-			continue
+	}
+	for packet := range packetStream {
+		sent, err := sendMusicOpusPacket(ctx, conn, packet, sentPackets, handlesOwnSpeaking, &speaking, &scheduler)
+		if err != nil {
+			return err
 		}
-		if errors.Is(readErr, io.EOF) {
-			if err := parser.Finish(); err != nil {
-				return fmt.Errorf("parse music opus stream: %w", err)
-			}
-			break
+		if sent {
+			sentPackets++
 		}
-		return fmt.Errorf("read music opus stream: %w", readErr)
+	}
+	if result := <-packetReadResult; result.err != nil {
+		return result.err
 	}
 	if sentPackets == 0 {
 		return errMusicPlaybackNoPackets
@@ -124,40 +140,165 @@ func sendMusicOggOpus(ctx context.Context, conn voiceConnection, opusStream io.R
 	return nil
 }
 
-func sendMusicOpusPackets(ctx context.Context, conn voiceConnection, packets [][]byte, sentPackets int, handlesOwnSpeaking bool, speaking *bool) (int, error) {
-	sentNow := 0
-	for _, packet := range packets {
-		if isOggOpusHeaderPacket(packet) {
-			continue
-		}
-		if control := music.PlaybackControlFromContext(ctx); control != nil {
-			if err := control.WaitIfPaused(ctx); err != nil {
-				return sentNow, err
+func startMusicOpusPacketReader(ctx context.Context, opusStream io.Reader) (<-chan []byte, <-chan musicOpusPacketReadResult) {
+	packets := make(chan []byte, musicPlaybackJitterBufferFrames)
+	result := make(chan musicOpusPacketReadResult, 1)
+	go func() {
+		defer close(packets)
+		defer close(result)
+
+		parser := newOggOpusStreamParser()
+		buffer := make([]byte, 4096)
+		for {
+			if err := ctx.Err(); err != nil {
+				result <- musicOpusPacketReadResult{err: err}
+				return
 			}
-		}
-		if sentPackets+sentNow > 0 {
-			if err := currentMusicPlaybackFrameWait()(ctx, musicPlaybackFrameDuration); err != nil {
-				return sentNow, err
-			}
-			if control := music.PlaybackControlFromContext(ctx); control != nil {
-				if err := control.WaitIfPaused(ctx); err != nil {
-					return sentNow, err
+			n, readErr := opusStream.Read(buffer)
+			if n > 0 {
+				parsedPackets, parseErr := parser.Feed(buffer[:n])
+				if parseErr != nil {
+					result <- musicOpusPacketReadResult{err: fmt.Errorf("parse music opus stream: %w", parseErr)}
+					return
+				}
+				for _, packet := range parsedPackets {
+					select {
+					case packets <- packet:
+					case <-ctx.Done():
+						result <- musicOpusPacketReadResult{err: ctx.Err()}
+						return
+					}
 				}
 			}
-		}
-		if sentPackets+sentNow == 0 && !handlesOwnSpeaking {
-			if err := conn.Speaking(true); err != nil {
-				return sentNow, fmt.Errorf("music voice speaking start: %w", err)
+			if readErr == nil {
+				continue
 			}
-			*speaking = true
+			if errors.Is(readErr, io.EOF) {
+				if err := parser.Finish(); err != nil {
+					result <- musicOpusPacketReadResult{err: fmt.Errorf("parse music opus stream: %w", err)}
+					return
+				}
+				result <- musicOpusPacketReadResult{}
+				return
+			}
+			result <- musicOpusPacketReadResult{err: fmt.Errorf("read music opus stream: %w", readErr)}
+			return
 		}
-		if err := conn.SendOpusFrame(ctx, packet); err != nil {
-			return sentNow, fmt.Errorf("send music opus packet %d: %w", sentPackets+sentNow, err)
+	}()
+	return packets, result
+}
+
+func collectInitialMusicOpusPackets(ctx context.Context, packetStream <-chan []byte, packetReadResult <-chan musicOpusPacketReadResult) ([][]byte, error) {
+	packets := make([][]byte, 0, musicPlaybackInitialBufferFrames)
+	audioPackets := 0
+	for audioPackets < musicPlaybackInitialBufferFrames {
+		select {
+		case packet, ok := <-packetStream:
+			if !ok {
+				if result := <-packetReadResult; result.err != nil {
+					return nil, result.err
+				}
+				return packets, nil
+			}
+			packets = append(packets, packet)
+			if !isOggOpusHeaderPacket(packet) {
+				audioPackets++
+			}
+		case <-ctx.Done():
+			return nil, ctx.Err()
 		}
-		if sentPackets+sentNow == 0 {
-			*speaking = true
-		}
-		sentNow++
 	}
-	return sentNow, nil
+	return packets, nil
+}
+
+func sendMusicOpusPacket(ctx context.Context, conn voiceConnection, packet []byte, sentPackets int, handlesOwnSpeaking bool, speaking *bool, scheduler *musicOpusFrameScheduler) (bool, error) {
+	if isOggOpusHeaderPacket(packet) {
+		return false, nil
+	}
+	if err := waitForMusicPlaybackControlAndShiftScheduler(ctx, scheduler); err != nil {
+		return false, err
+	}
+	if sentPackets > 0 {
+		if err := scheduler.Wait(ctx); err != nil {
+			return false, err
+		}
+		if err := waitForMusicPlaybackControlAndShiftScheduler(ctx, scheduler); err != nil {
+			return false, err
+		}
+	}
+	if sentPackets == 0 && !handlesOwnSpeaking {
+		if err := conn.Speaking(true); err != nil {
+			logger.Warn("event=%q action=%q outcome=%q packet_index=%q error=%q", "music_playback", "speaking", "failure", fmt.Sprintf("%d", sentPackets), err.Error())
+			return false, fmt.Errorf("music voice speaking start: %w", err)
+		}
+		*speaking = true
+	}
+	if err := conn.SendOpusFrame(ctx, packet); err != nil {
+		logger.Warn("event=%q action=%q outcome=%q packet_index=%q error=%q", "music_playback", "send_opus", "failure", fmt.Sprintf("%d", sentPackets), err.Error())
+		return false, fmt.Errorf("send music opus packet %d: %w", sentPackets, err)
+	}
+	if sentPackets == 0 {
+		*speaking = true
+	}
+	if scheduler != nil {
+		scheduler.MarkSent()
+	}
+	return true, nil
+}
+
+func waitForMusicPlaybackControlAndShiftScheduler(ctx context.Context, scheduler *musicOpusFrameScheduler) error {
+	pausedFor, err := waitForMusicPlaybackControl(ctx)
+	if err != nil {
+		return err
+	}
+	scheduler.Shift(pausedFor)
+	return nil
+}
+
+func waitForMusicPlaybackControl(ctx context.Context) (time.Duration, error) {
+	control := music.PlaybackControlFromContext(ctx)
+	if control == nil {
+		return 0, nil
+	}
+	startedAt := time.Now()
+	if err := control.WaitIfPaused(ctx); err != nil {
+		return 0, err
+	}
+	return time.Since(startedAt), nil
+}
+
+func (s *musicOpusFrameScheduler) Wait(ctx context.Context) error {
+	if s == nil {
+		return nil
+	}
+	if s.wait == nil {
+		s.wait = currentMusicPlaybackFrameWait()
+	}
+	if s.next.IsZero() {
+		s.next = time.Now().Add(musicPlaybackFrameDuration)
+	}
+	delay := time.Until(s.next)
+	if delay <= 0 {
+		s.next = time.Now()
+		return nil
+	}
+	return s.wait(ctx, delay)
+}
+
+func (s *musicOpusFrameScheduler) MarkSent() {
+	if s == nil {
+		return
+	}
+	if s.next.IsZero() {
+		s.next = time.Now().Add(musicPlaybackFrameDuration)
+		return
+	}
+	s.next = s.next.Add(musicPlaybackFrameDuration)
+}
+
+func (s *musicOpusFrameScheduler) Shift(duration time.Duration) {
+	if s == nil || duration <= 0 || s.next.IsZero() {
+		return
+	}
+	s.next = s.next.Add(duration)
 }

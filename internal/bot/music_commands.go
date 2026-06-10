@@ -17,12 +17,14 @@ import (
 )
 
 const (
-	musicCommandColor        = 0x57F287
-	musicCommandErrorColor   = 0xED4245
-	musicCommandEmptyMessage = "검색어를 입력해 주세요."
-	musicCommandIdleMessage  = "현재 재생 중인 음악이 없습니다."
-	musicMetadataTimeout     = 15 * time.Second
-	musicMaxTrackDuration    = 2 * time.Hour
+	musicCommandColor          = 0x57F287
+	musicCommandErrorColor     = 0xED4245
+	musicCommandEmptyMessage   = "검색어를 입력해 주세요."
+	musicCommandIdleMessage    = "현재 재생 중인 음악이 없습니다."
+	musicMetadataTimeout       = 15 * time.Second
+	musicMaxTrackDuration      = 2 * time.Hour
+	musicStreamBitrateKbps     = 128
+	musicDownloadStartupRunway = 30 * time.Second
 )
 
 const (
@@ -491,22 +493,40 @@ func (b *Bot) playMusicTrack(ctx context.Context, track music.Track) (err error)
 }
 
 func (b *Bot) playMusicTrackWithConnection(ctx context.Context, conn music.VoiceConnection, track music.Track) (err error) {
-	args, err := youtube.BuildStreamArgs(youtube.StreamRequest{URL: track.URL, Bitrate: 128})
+	logger.Info("event=%q action=%q outcome=%q guild_id=%q voice_channel_id=%q queue_item_id=%q track_title=%q track_url_fingerprint=%q", "music_playback", "prepare_track", "start", track.GuildID, track.VoiceChannelID, track.QueueItemID, track.Title, musicQueryFingerprint(track.URL))
+	args, err := youtube.BuildStreamArgs(youtube.StreamRequest{URL: track.URL, Bitrate: musicStreamBitrateKbps})
 	if err != nil {
+		logger.Warn("event=%q action=%q outcome=%q guild_id=%q voice_channel_id=%q queue_item_id=%q track_url_fingerprint=%q error=%q", "music_playback", "build_stream_args", "failure", track.GuildID, track.VoiceChannelID, track.QueueItemID, musicQueryFingerprint(track.URL), sanitizeMusicCommandErrorForLog(err, track.URL))
 		return err
 	}
 	stream, err := youtube.StartStream(ctx, youtube.StreamCommand{Binary: "yt-dlp", Args: args})
 	if err != nil {
+		logger.Warn("event=%q action=%q outcome=%q guild_id=%q voice_channel_id=%q queue_item_id=%q track_url_fingerprint=%q error=%q", "music_playback", "start_stream", "failure", track.GuildID, track.VoiceChannelID, track.QueueItemID, musicQueryFingerprint(track.URL), sanitizeMusicCommandErrorForLog(err, track.URL))
+		return err
+	}
+	spool, err := startMusicDownloadSpool(ctx, stream)
+	if err != nil {
+		_ = stream.Close()
+		logger.Warn("event=%q action=%q outcome=%q guild_id=%q voice_channel_id=%q queue_item_id=%q track_url_fingerprint=%q error=%q", "music_playback", "start_spool", "failure", track.GuildID, track.VoiceChannelID, track.QueueItemID, musicQueryFingerprint(track.URL), sanitizeMusicCommandErrorForLog(err, track.URL))
 		return err
 	}
 	defer func() {
-		if closeErr := stream.Close(); closeErr != nil && !errors.Is(closeErr, context.Canceled) {
-			err = errors.Join(err, fmt.Errorf("close youtube stream: %w", closeErr))
+		if closeErr := spool.Close(); closeErr != nil && !errors.Is(closeErr, context.Canceled) {
+			err = errors.Join(err, fmt.Errorf("close music download spool: %w", closeErr))
 		}
 	}()
 
-	opus, err := startMusicOpusTranscode(ctx, musicOpusTranscodeCommand{Input: stream})
+	prebufferBytes := musicDownloadStartupPrebufferBytes(musicStreamBitrateKbps)
+	logger.Info("event=%q action=%q outcome=%q guild_id=%q voice_channel_id=%q queue_item_id=%q track_url_fingerprint=%q prebuffer_bytes=%q", "music_playback", "download_prebuffer", "start", track.GuildID, track.VoiceChannelID, track.QueueItemID, musicQueryFingerprint(track.URL), fmt.Sprintf("%d", prebufferBytes))
+	if err := spool.WaitForBuffered(ctx, prebufferBytes); err != nil {
+		logger.Warn("event=%q action=%q outcome=%q guild_id=%q voice_channel_id=%q queue_item_id=%q track_url_fingerprint=%q buffered_bytes=%q error=%q", "music_playback", "download_prebuffer", "failure", track.GuildID, track.VoiceChannelID, track.QueueItemID, musicQueryFingerprint(track.URL), fmt.Sprintf("%d", spool.BufferedBytes()), sanitizeMusicCommandErrorForLog(err, track.URL))
+		return err
+	}
+	logger.Info("event=%q action=%q outcome=%q guild_id=%q voice_channel_id=%q queue_item_id=%q track_url_fingerprint=%q buffered_bytes=%q", "music_playback", "download_prebuffer", "success", track.GuildID, track.VoiceChannelID, track.QueueItemID, musicQueryFingerprint(track.URL), fmt.Sprintf("%d", spool.BufferedBytes()))
+
+	opus, err := startMusicOpusTranscode(ctx, musicOpusTranscodeCommand{Input: spool})
 	if err != nil {
+		logger.Warn("event=%q action=%q outcome=%q guild_id=%q voice_channel_id=%q queue_item_id=%q track_url_fingerprint=%q error=%q", "music_playback", "start_transcode", "failure", track.GuildID, track.VoiceChannelID, track.QueueItemID, musicQueryFingerprint(track.URL), sanitizeMusicCommandErrorForLog(err, track.URL))
 		return err
 	}
 	defer func() {
@@ -527,6 +547,13 @@ func (b *Bot) playMusicTrackWithConnection(ctx context.Context, conn music.Voice
 		return fmt.Errorf("music voice connection adapter is unavailable")
 	}
 	return sendMusicOggOpus(ctx, botConn.botVoiceConnection(), opus)
+}
+
+func musicDownloadStartupPrebufferBytes(bitrateKbps int) int64 {
+	if bitrateKbps <= 0 {
+		return 0
+	}
+	return int64(bitrateKbps) * 1000 * int64(musicDownloadStartupRunway/time.Second) / 8
 }
 
 type musicURLIngressResult struct {

@@ -27,10 +27,20 @@ func (l *recordingLifecycle) counts() (int, int) {
 	return l.joins, l.disconnects
 }
 
-type failingLifecycle struct{}
+type failOnceLifecycle struct {
+	recordingLifecycle
+	failed bool
+}
 
-func (failingLifecycle) Join(context.Context, string, string) (VoiceConnection, error) {
-	return nil, errors.New("join failed")
+func (l *failOnceLifecycle) Join(ctx context.Context, guildID, channelID string) (VoiceConnection, error) {
+	l.mu.Lock()
+	if !l.failed {
+		l.failed = true
+		l.mu.Unlock()
+		return nil, errors.New("join failed once")
+	}
+	l.mu.Unlock()
+	return l.recordingLifecycle.Join(ctx, guildID, channelID)
 }
 
 type blockingLifecycle struct {
@@ -245,7 +255,7 @@ func TestSessionVoiceLifecycleDisconnectsAtQueueEnd(t *testing.T) {
 	}
 }
 
-func TestSessionVoiceLifecyclePlaybackErrorIsTerminal(t *testing.T) {
+func TestSessionVoiceLifecyclePlaybackErrorPreservesQueueAndRejoins(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
 	lifecycle := &recordingLifecycle{}
@@ -269,26 +279,25 @@ func TestSessionVoiceLifecyclePlaybackErrorIsTerminal(t *testing.T) {
 		t.Fatalf("enqueue second returned error: %v", err)
 	}
 	close(failFirst)
+	mustStartTrack(ctx, t, started, "second")
 	waitForSnapshot(ctx, t, manager, "guild-1", func(snapshot SessionSnapshot) bool {
-		return !snapshot.Playing && snapshot.Current == nil && len(snapshot.Queue) == 0
+		return snapshot.Playing && snapshot.Current != nil && snapshot.Current.Title == "second" && len(snapshot.Queue) == 0
 	})
-	select {
-	case track := <-started:
-		t.Fatalf("terminal playback error started queued track %q", track.Title)
-	default:
-	}
 	joins, disconnects := lifecycle.counts()
-	if joins != 1 || disconnects != 1 {
-		t.Fatalf("after terminal error joins/disconnects = %d/%d, want 1/1", joins, disconnects)
+	if joins != 2 || disconnects != 1 {
+		t.Fatalf("after recoverable playback error joins/disconnects = %d/%d, want 2/1", joins, disconnects)
 	}
 }
 
-func TestSessionVoiceLifecycleJoinFailureClearsQueuedTracks(t *testing.T) {
+func TestSessionVoiceLifecycleJoinFailurePreservesQueuedTracks(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
-	manager := NewSessionManager(nil, WithVoiceLifecycle(failingLifecycle{}, TrackPlayerFunc(func(context.Context, VoiceConnection, Track) error {
-		t.Fatal("player should not run after join failure")
-		return nil
+	lifecycle := &failOnceLifecycle{}
+	started := make(chan Track, 1)
+	manager := NewSessionManager(nil, WithVoiceLifecycle(lifecycle, TrackPlayerFunc(func(playCtx context.Context, _ VoiceConnection, track Track) error {
+		started <- track
+		<-playCtx.Done()
+		return playCtx.Err()
 	})))
 
 	if err := manager.Enqueue(ctx, "guild-1", Track{URL: "https://example.test/1", Title: "first", VoiceChannelID: "voice-1"}); err != nil {
@@ -297,15 +306,13 @@ func TestSessionVoiceLifecycleJoinFailureClearsQueuedTracks(t *testing.T) {
 	if err := manager.Enqueue(ctx, "guild-1", Track{URL: "https://example.test/2", Title: "second", VoiceChannelID: "voice-1"}); err != nil {
 		t.Fatalf("enqueue second returned error: %v", err)
 	}
+	mustStartTrack(ctx, t, started, "second")
 	waitForSnapshot(ctx, t, manager, "guild-1", func(snapshot SessionSnapshot) bool {
-		return !snapshot.Playing && snapshot.Current == nil && len(snapshot.Queue) == 0
+		return snapshot.Playing && snapshot.Current != nil && snapshot.Current.Title == "second" && len(snapshot.Queue) == 0
 	})
-	if got := manager.CurrentTargetVoiceChannelID("guild-1"); got != "" {
-		t.Fatalf("target voice after join failure = %q, want empty", got)
-	}
 }
 
-func TestSessionVoiceLifecycleTimeoutIsTerminal(t *testing.T) {
+func TestSessionVoiceLifecycleTimeoutPreservesQueueAndRejoins(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
 	lifecycle := &recordingLifecycle{}
@@ -323,17 +330,63 @@ func TestSessionVoiceLifecycleTimeoutIsTerminal(t *testing.T) {
 	if err := manager.Enqueue(ctx, "guild-1", Track{URL: "https://example.test/2", Title: "second", VoiceChannelID: "voice-1"}); err != nil {
 		t.Fatalf("enqueue second returned error: %v", err)
 	}
+	mustStartTrack(ctx, t, started, "second")
 	waitForSnapshot(ctx, t, manager, "guild-1", func(snapshot SessionSnapshot) bool {
-		return !snapshot.Playing && snapshot.Current == nil && len(snapshot.Queue) == 0
+		return snapshot.Playing && snapshot.Current != nil && snapshot.Current.Title == "second" && len(snapshot.Queue) == 0
 	})
-	select {
-	case track := <-started:
-		t.Fatalf("timeout started queued track %q", track.Title)
-	default:
-	}
 	joins, disconnects := lifecycle.counts()
-	if joins != 1 || disconnects != 1 {
-		t.Fatalf("after timeout joins/disconnects = %d/%d, want 1/1", joins, disconnects)
+	if joins != 2 || disconnects != 1 {
+		t.Fatalf("after timeout recovery joins/disconnects = %d/%d, want 2/1", joins, disconnects)
+	}
+}
+
+func TestSessionVoiceLifecyclePlaybackErrorLogsQueuePreservation(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	lifecycle := &recordingLifecycle{}
+	started := make(chan Track, 2)
+	failFirst := make(chan struct{})
+	logged := make(chan SessionLogEvent, 8)
+	manager := NewSessionManager(nil,
+		WithVoiceLifecycle(lifecycle, TrackPlayerFunc(func(_ context.Context, _ VoiceConnection, track Track) error {
+			started <- track
+			if track.Title == "first" {
+				<-failFirst
+				return errors.New("transport closed 4014")
+			}
+			<-ctx.Done()
+			return ctx.Err()
+		})),
+		WithLogCallback(func(event SessionLogEvent) {
+			logged <- event
+		}),
+	)
+
+	if err := manager.Enqueue(ctx, "guild-1", Track{URL: "https://example.test/1", Title: "first", VoiceChannelID: "voice-1"}); err != nil {
+		t.Fatalf("enqueue first returned error: %v", err)
+	}
+	mustStartTrack(ctx, t, started, "first")
+	if err := manager.Enqueue(ctx, "guild-1", Track{URL: "https://example.test/2", Title: "second", VoiceChannelID: "voice-1"}); err != nil {
+		t.Fatalf("enqueue second returned error: %v", err)
+	}
+	close(failFirst)
+	mustStartTrack(ctx, t, started, "second")
+
+	for {
+		select {
+		case event := <-logged:
+			if event.Action == "play_track" && event.Outcome == "failure" {
+				if event.ClearQueue {
+					t.Fatal("playback failure log unexpectedly cleared queue")
+				}
+				if event.QueueLen != 1 || event.Error == nil {
+					t.Fatalf("unexpected playback failure log: %+v", event)
+				}
+				return
+			}
+		case <-ctx.Done():
+			t.Fatal("timed out waiting for playback failure log")
+		}
 	}
 }
 

@@ -136,7 +136,20 @@ jobs:
         run: docker compose build poolbot poolbot_tts
 
       - name: Start PostgreSQL and TTS sidecar
-        run: docker compose up -d poolbot_postgresql poolbot_tts
+        run: |
+          for attempt in 1 2 3; do
+            if docker compose up -d poolbot_postgresql poolbot_tts; then
+              exit 0
+            fi
+
+            if [ "$attempt" -eq 3 ]; then
+              exit 1
+            fi
+
+            echo "docker compose up failed on attempt ${attempt}; retrying after cleanup"
+            docker compose down -v --remove-orphans || true
+            sleep $((attempt * 10))
+          done
 
       - name: Wait for TTS sidecar liveness
         run: |

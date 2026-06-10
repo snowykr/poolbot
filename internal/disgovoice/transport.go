@@ -14,6 +14,8 @@ import (
 	disgovoice "github.com/disgoorg/disgo/voice"
 	"github.com/disgoorg/godave/golibdave"
 	"github.com/disgoorg/snowflake/v2"
+
+	"poolbot/internal/logger"
 )
 
 var (
@@ -247,13 +249,16 @@ func (c *transportConnection) SendOpusFrame(ctx context.Context, frame []byte) e
 	}
 	udp := c.conn.UDP()
 	if udp == nil {
+		logger.Warn("event=%q action=%q outcome=%q guild_id=%q voice_channel_id=%q reason=%q", "music_voice_transport", "send_opus", "failure", c.guildID, c.channelID, "udp_unavailable")
 		return ErrVoiceTransportNotReady
 	}
 	written, err := udp.Write(append([]byte(nil), frame...))
 	if err != nil {
+		logger.Warn("event=%q action=%q outcome=%q guild_id=%q voice_channel_id=%q error=%q", "music_voice_transport", "send_opus", "failure", c.guildID, c.channelID, err.Error())
 		return err
 	}
 	if written != len(frame) {
+		logger.Warn("event=%q action=%q outcome=%q guild_id=%q voice_channel_id=%q reason=%q written=%q expected=%q", "music_voice_transport", "send_opus", "failure", c.guildID, c.channelID, "short_write", fmt.Sprintf("%d", written), fmt.Sprintf("%d", len(frame)))
 		return io.ErrShortWrite
 	}
 	c.recordTransportEgress(time.Now())

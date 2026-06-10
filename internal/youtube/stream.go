@@ -53,9 +53,9 @@ func BuildStreamArgs(req StreamRequest) ([]string, error) {
 	if err := validateYouTubeURL(targetURL); err != nil {
 		return nil, err
 	}
-	audioFormat := "bestaudio"
+	audioFormat := "bestaudio[acodec=opus]/bestaudio"
 	if req.Bitrate > 0 {
-		audioFormat = fmt.Sprintf("bestaudio[abr<=%d]/bestaudio", req.Bitrate)
+		audioFormat = fmt.Sprintf("bestaudio[acodec=opus][abr<=%d]/bestaudio[abr<=%d]/bestaudio[acodec=opus]/bestaudio", req.Bitrate, req.Bitrate)
 	}
 	args := []string{
 		"--ignore-config",

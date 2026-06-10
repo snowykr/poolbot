@@ -39,7 +39,6 @@ var commandDefinitions = []commandSpec{
 									{Name: "비활성시 삭제", Value: "비활성시 삭제"},
 									{Name: "타이머 삭제", Value: "타이머 삭제"},
 									{Name: "즉시 삭제", Value: "즉시 삭제"},
-									{Name: "상태", Value: "상태"},
 								},
 							},
 							{
@@ -59,6 +58,19 @@ var commandDefinitions = []commandSpec{
 								Name:         "채널",
 								Description:  "대상 채널을 지정하세요.",
 								Required:     true,
+								ChannelTypes: []commandChannelType{commandChannelTypeGuildText},
+							},
+						},
+					},
+					{
+						Type:        commandOptionTypeSubCommand,
+						Name:        "상태",
+						Description: "채널의 자동 삭제 상태를 확인합니다.",
+						Options: []commandOptionSpec{
+							{
+								Type:         commandOptionTypeChannel,
+								Name:         "채널",
+								Description:  "대상 채널을 지정하세요. 생략하면 현재 채널을 확인합니다.",
 								ChannelTypes: []commandChannelType{commandChannelTypeGuildText},
 							},
 						},
