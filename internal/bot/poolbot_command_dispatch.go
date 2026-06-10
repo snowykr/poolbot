@@ -43,21 +43,23 @@ func (b *Bot) handlePoolBotCommandInvocationHandle(handle commandInteractionHand
 				b.handleTimerCleanupTargetHandle(handle, target, req.TimeStr)
 			case "즉시 삭제":
 				b.handleImmediateCleanupTargetHandle(handle, target, req.TimeStr)
-			case "상태":
-				config, err := b.getChannelConfig(target.GuildID, target.ID)
-				if err != nil {
-					logger.Error("Failed to get channel config: %v", err)
-					b.followUpWithEmbedHandle(handle, "❌ 오류 발생",
-						"상태를 확인하는 중 오류가 발생했습니다.", 0xED4245)
-					return
-				}
-
-				now := b.timerNow()
-				description := buildCleanupStatusDescription(config, b.timezone, now)
-				b.followUpWithEmbedHandle(handle, fmt.Sprintf("ℹ️ %s 채널 상태", target.Name), description, 0x5865F2)
 			default:
 				b.followUpWithEmbedHandle(handle, "❌ 오류", autoCleanupUnknownOptionMessage, 0xED4245)
 			}
+
+		case "상태":
+			req, err := parseDeleteStatusCommandRequest(invocation.Options, ctx.ChannelID)
+			if err != nil {
+				b.followUpWithEmbedHandle(handle, "❌ 오류", err.Error(), 0xED4245)
+				return
+			}
+
+			channel, err := b.getChannel(req.ChannelID)
+			if err != nil {
+				b.followUpWithEmbedHandle(handle, "❌ 오류", "채널을 찾을 수 없습니다.", 0xED4245)
+				return
+			}
+			b.handleCleanupStatusTargetHandle(handle, newCleanupChannelTarget(channel))
 
 		case "끄기":
 			req, err := parseDeleteDisableCommandRequest(invocation.Options)
@@ -119,4 +121,18 @@ func (b *Bot) handlePoolBotCommandInvocationHandle(handle commandInteractionHand
 		}
 		b.handleMusicCommandInvocationHandle(handle, ctx, invocation)
 	}
+}
+
+func (b *Bot) handleCleanupStatusTargetHandle(handle commandInteractionHandle, target cleanupChannelTarget) {
+	config, err := b.getChannelConfig(target.GuildID, target.ID)
+	if err != nil {
+		logger.Error("Failed to get channel config: %v", err)
+		b.followUpWithEmbedHandle(handle, "❌ 오류 발생",
+			"상태를 확인하는 중 오류가 발생했습니다.", 0xED4245)
+		return
+	}
+
+	now := b.timerNow()
+	description := buildCleanupStatusDescription(config, b.timezone, now)
+	b.followUpWithEmbedHandle(handle, fmt.Sprintf("ℹ️ %s 채널 상태", target.Name), description, 0x5865F2)
 }
