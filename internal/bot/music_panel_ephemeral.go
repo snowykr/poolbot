@@ -91,11 +91,22 @@ func (b *Bot) registerMusicPanelUserEphemeral(key musicPanelEphemeralKey, handle
 		return
 	}
 	messageID := strings.TrimSpace(messageID(message))
-	if messageID == "" || handle.deleteFollowupFn == nil {
+	if messageID == "" {
 		return
 	}
-	deleteFn := func() error {
-		return handle.deleteFollowup(messageID)
+	var deleteFn func() error
+	if message.InteractionOriginal {
+		if handle.deleteOriginalResponseFn == nil {
+			return
+		}
+		deleteFn = handle.deleteOriginalResponse
+	} else {
+		if handle.deleteFollowupFn == nil {
+			return
+		}
+		deleteFn = func() error {
+			return handle.deleteFollowup(messageID)
+		}
 	}
 
 	b.musicPanelEphemeralsMux.Lock()

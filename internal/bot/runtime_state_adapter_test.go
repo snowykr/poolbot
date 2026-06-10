@@ -845,6 +845,80 @@ func TestDisgoApplicationCommandBinderSupportsDeferredFollowup(t *testing.T) {
 	}
 }
 
+func TestDisgoModalSubmitDeferredFollowupUsesOriginalResponseDelete(t *testing.T) {
+	fakeClient := &stubDisgoRESTClient{}
+	client := &disgobot.Client{Rest: disgorest.New(fakeClient)}
+
+	var interaction disgodiscord.ModalSubmitInteraction
+	if err := json.Unmarshal([]byte(`{
+		"id":"1",
+		"type":5,
+		"application_id":"999",
+		"token":"token-1",
+		"version":1,
+		"guild_id":"321",
+		"channel":{"id":"654","type":0,"name":"music"},
+		"member":{"user":{"id":"111","username":"listener"},"roles":[],"permissions":"0"},
+		"data":{"custom_id":"music-add","components":[]}
+	}`), &interaction); err != nil {
+		t.Fatalf("failed to decode disgo modal submit interaction: %v", err)
+	}
+
+	var deferredCalls int
+	handle := newDisgoModalSubmitInteractionHandle(&disgoevents.ModalSubmitInteractionCreate{
+		GenericEvent:           disgoevents.NewGenericEvent(client, 0, 0),
+		ModalSubmitInteraction: interaction,
+		Respond: func(responseType disgodiscord.InteractionResponseType, data disgodiscord.InteractionResponseData, _ ...disgorest.RequestOpt) error {
+			deferredCalls++
+			if responseType != disgodiscord.InteractionResponseTypeDeferredCreateMessage {
+				t.Fatalf("expected deferred create response, got %v", responseType)
+			}
+			msg, ok := data.(disgodiscord.MessageCreate)
+			if !ok {
+				t.Fatalf("expected deferred response data to be message create, got %T", data)
+			}
+			if !msg.Flags.Has(disgodiscord.MessageFlagEphemeral) {
+				t.Fatalf("expected deferred response to be ephemeral, got %v", msg.Flags)
+			}
+			return nil
+		},
+	})
+
+	if err := handle.respondDiscordMessageSpec(discordMessageSpec{Ephemeral: true}, commandInteractionResponseDeferredMessage); err != nil {
+		t.Fatalf("deferred response returned error: %v", err)
+	}
+	message, err := handle.followupSpecFn(commandMessageSpec{Ephemeral: true})
+	if err != nil {
+		t.Fatalf("followup returned error: %v", err)
+	}
+	if !message.InteractionOriginal {
+		t.Fatalf("expected first followup after defer to be marked original, got %+v", message)
+	}
+	nextMessage, err := handle.followupSpecFn(commandMessageSpec{Ephemeral: true})
+	if err != nil {
+		t.Fatalf("second followup returned error: %v", err)
+	}
+	if nextMessage.InteractionOriginal {
+		t.Fatalf("expected second followup to remain a real followup, got %+v", nextMessage)
+	}
+	if err := handle.deleteOriginalResponse(); err != nil {
+		t.Fatalf("delete original response returned error: %v", err)
+	}
+	if err := handle.deleteFollowup(message.ID); err != nil {
+		t.Fatalf("delete followup returned error: %v", err)
+	}
+
+	if deferredCalls != 1 {
+		t.Fatalf("deferred calls = %d, want 1", deferredCalls)
+	}
+	if len(fakeClient.originalResponseDeleteRequests) != 1 {
+		t.Fatalf("original response delete requests = %d, want 1", len(fakeClient.originalResponseDeleteRequests))
+	}
+	if len(fakeClient.followupDeleteRequests) != 1 {
+		t.Fatalf("followup delete requests = %d, want 1", len(fakeClient.followupDeleteRequests))
+	}
+}
+
 func TestResolveDiscordRuntimePrefersConfiguredRuntime(t *testing.T) {
 	fallback := &discordSession{State: newDiscordState()}
 	b := newTestBot()
@@ -1117,13 +1191,15 @@ type stubDisgoFollowupRequest struct {
 }
 
 type stubDisgoRESTClient struct {
-	followupRequests            []stubDisgoFollowupRequest
-	globalCommandApplicationIDs []snowflake.ID
-	guildResponse               *disgodiscord.RestGuild
-	memberResponse              *disgodiscord.Member
-	roleResponses               []disgodiscord.Role
-	roleRequests                int
-	channelResponse             disgodiscord.Channel
+	followupRequests               []stubDisgoFollowupRequest
+	originalResponseDeleteRequests []string
+	followupDeleteRequests         []string
+	globalCommandApplicationIDs    []snowflake.ID
+	guildResponse                  *disgodiscord.RestGuild
+	memberResponse                 *disgodiscord.Member
+	roleResponses                  []disgodiscord.Role
+	roleRequests                   int
+	channelResponse                disgodiscord.Channel
 }
 
 func (c *stubDisgoRESTClient) HTTPClient() *http.Client           { return nil }
@@ -1143,6 +1219,14 @@ func (c *stubDisgoRESTClient) Do(endpoint *disgorest.CompiledEndpoint, rqBody an
 		if out, ok := rsBody.(**disgodiscord.Message); ok {
 			*out = &disgodiscord.Message{ID: snowflake.ID(1)}
 		}
+		return nil
+	}
+	if endpoint != nil && endpoint.URL == "/webhooks/999/token-1/messages/@original" {
+		c.originalResponseDeleteRequests = append(c.originalResponseDeleteRequests, endpoint.URL)
+		return nil
+	}
+	if endpoint != nil && strings.HasPrefix(endpoint.URL, "/webhooks/999/token-1/messages/") {
+		c.followupDeleteRequests = append(c.followupDeleteRequests, endpoint.URL)
 		return nil
 	}
 	if endpoint != nil && endpoint.URL == "/applications/999/commands" {

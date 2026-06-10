@@ -964,6 +964,45 @@ func TestHandleMusicPanelModalSubmitCreatesNewEphemeralWhenPreviousDeleteFails(t
 	}
 }
 
+func TestMusicPanelEphemeralOriginalResponseDeletesOriginal(t *testing.T) {
+	b := newTestBot()
+	key, ok := newMusicPanelEphemeralKey("guild-1", "panel-1", "user-1")
+	if !ok {
+		t.Fatal("expected valid key")
+	}
+
+	var followupDeletes int
+	var originalDeletes int
+	handle := commandInteractionHandle{
+		guildID:   "guild-1",
+		channelID: "channel-1",
+		inner:     &discordInteraction{Member: &discordMember{User: &discordUser{ID: "user-1"}}},
+		deleteFollowupFn: func(string) error {
+			followupDeletes++
+			return nil
+		},
+		deleteOriginalResponseFn: func() error {
+			originalDeletes++
+			return nil
+		},
+	}
+	b.registerMusicPanelUserEphemeral(key, handle, &discordMessage{ID: "original-1", InteractionOriginal: true})
+
+	if updated := b.tryUpdateMusicPanelUserEphemeral(handle, key, commandMessageSpec{}); updated {
+		t.Fatal("expected stale original response path to force replacement create")
+	}
+
+	if got := b.currentMusicPanelUserEphemeral(key); got != nil {
+		t.Fatalf("expected original record discarded after delete, got %+v", got)
+	}
+	if originalDeletes != 1 {
+		t.Fatalf("original deletes = %d, want 1", originalDeletes)
+	}
+	if followupDeletes != 0 {
+		t.Fatalf("followup deletes = %d, want 0", followupDeletes)
+	}
+}
+
 func TestMusicPanelEphemeralExpiryDeletesAndDiscardsRecord(t *testing.T) {
 	previousTTL := musicPanelEphemeralTTL
 	musicPanelEphemeralTTL = 10 * time.Millisecond

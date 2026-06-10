@@ -36,18 +36,19 @@ const (
 )
 
 type commandInteractionHandle struct {
-	source               *discordInteractionCreate
-	inner                *discordInteraction
-	commandData          *commandApplicationCommandData
-	contextOverride      *poolBotInteractionContext
-	respondSpecFn        func(spec commandMessageSpec, responseType commandInteractionResponseType) error
-	respondMessageSpecFn func(spec discordMessageSpec, responseType commandInteractionResponseType) error
-	respondModalSpecFn   func(spec discordModalSpec) error
-	followupSpecFn       func(spec commandMessageSpec) (*discordMessage, error)
-	deleteFollowupFn     func(messageID string) error
-	selfUserID           string
-	guildID              string
-	channelID            string
+	source                   *discordInteractionCreate
+	inner                    *discordInteraction
+	commandData              *commandApplicationCommandData
+	contextOverride          *poolBotInteractionContext
+	respondSpecFn            func(spec commandMessageSpec, responseType commandInteractionResponseType) error
+	respondMessageSpecFn     func(spec discordMessageSpec, responseType commandInteractionResponseType) error
+	respondModalSpecFn       func(spec discordModalSpec) error
+	followupSpecFn           func(spec commandMessageSpec) (*discordMessage, error)
+	deleteFollowupFn         func(messageID string) error
+	deleteOriginalResponseFn func() error
+	selfUserID               string
+	guildID                  string
+	channelID                string
 }
 
 func newCommandInteractionHandleWithIdentity(i *discordInteractionCreate, selfUserID string) commandInteractionHandle {
@@ -242,6 +243,13 @@ func (h commandInteractionHandle) deleteFollowup(messageID string) error {
 		return fmt.Errorf("interaction followup deleter is unavailable")
 	}
 	return h.deleteFollowupFn(messageID)
+}
+
+func (h commandInteractionHandle) deleteOriginalResponse() error {
+	if h.deleteOriginalResponseFn == nil {
+		return fmt.Errorf("interaction original response deleter is unavailable")
+	}
+	return h.deleteOriginalResponseFn()
 }
 
 func commandEmbedsFromDiscordEmbeds(embeds []discordEmbedSpec) []commandEmbedSpec {

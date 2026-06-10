@@ -78,10 +78,15 @@ func newDisgoModalSubmitInteractionHandle(event *disgoevents.ModalSubmitInteract
 		handle.inner.Member = newDiscordMemberFromDisgo(member.Member)
 		handle.inner.Member.Permissions = int64(member.Permissions)
 	}
+	deferredOriginalPending := false
 	handle.respondMessageSpecFn = func(spec discordMessageSpec, responseType commandInteractionResponseType) error {
 		switch responseType {
 		case commandInteractionResponseDeferredMessage:
-			return event.DeferCreateMessage(spec.Ephemeral)
+			if err := event.DeferCreateMessage(spec.Ephemeral); err != nil {
+				return err
+			}
+			deferredOriginalPending = true
+			return nil
 		case commandInteractionResponseUpdateMessage:
 			return event.UpdateMessage(spec.disgoMessageUpdate())
 		default:
@@ -96,7 +101,12 @@ func newDisgoModalSubmitInteractionHandle(event *disgoevents.ModalSubmitInteract
 		if err != nil {
 			return nil, err
 		}
-		return newDiscordMessageFromDisgo(*message), nil
+		converted := newDiscordMessageFromDisgo(*message)
+		if deferredOriginalPending {
+			converted.InteractionOriginal = true
+			deferredOriginalPending = false
+		}
+		return converted, nil
 	}
 	handle.deleteFollowupFn = func(messageID string) error {
 		if event.GenericEvent == nil || event.Client() == nil || event.Client().Rest == nil {
@@ -107,6 +117,12 @@ func newDisgoModalSubmitInteractionHandle(event *disgoevents.ModalSubmitInteract
 			return event.Client().Rest.DeleteFollowupMessage(event.ApplicationID(), event.Token(), parsedMessageID)
 		}
 		return fmt.Errorf("invalid disgo followup message id %q", messageID)
+	}
+	handle.deleteOriginalResponseFn = func() error {
+		if event.GenericEvent == nil || event.Client() == nil || event.Client().Rest == nil {
+			return fmt.Errorf("disgo original response deleter is unavailable")
+		}
+		return event.Client().Rest.DeleteInteractionResponse(event.ApplicationID(), event.Token())
 	}
 	return handle
 }
