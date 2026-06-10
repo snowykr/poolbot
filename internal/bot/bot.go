@@ -317,6 +317,7 @@ func newBotWithBackend(ctx context.Context, cancel context.CancelFunc, cfg *conf
 		ttsAccessInterestedGuilds:     make(map[string]ttsAccessInterestedGuildState),
 		inactiveStartupRestores:       make(map[string]*inactiveStartupRestoreState),
 		messageCreateRecoveries:       make(map[string]*messageCreateRecoveryState),
+		musicPanelEphemerals:          make(map[musicPanelEphemeralKey]*musicPanelEphemeralRecord),
 		persistentDataRecoveries:      make(map[string]*persistentDataRecoveryState),
 		timerQueueRecoveries:          make(map[string]*timerQueueRecoveryState),
 		ttsChannelConfigCache:         newTTSChannelConfigCache(),

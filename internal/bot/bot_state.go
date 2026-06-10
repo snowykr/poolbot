@@ -38,6 +38,8 @@ type Bot struct {
 	musicPanelRefreshesMux           sync.Mutex
 	musicPanelRefreshSuppressions    map[string]int
 	musicPanelRefreshSuppressionsMux sync.Mutex
+	musicPanelEphemerals             map[musicPanelEphemeralKey]*musicPanelEphemeralRecord
+	musicPanelEphemeralsMux          sync.Mutex
 	persistentDataRecoveries         map[string]*persistentDataRecoveryState
 	persistentDataRecoveriesMux      sync.Mutex
 	timerQueueRecoveries             map[string]*timerQueueRecoveryState

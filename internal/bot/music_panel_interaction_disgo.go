@@ -5,6 +5,7 @@ import (
 
 	disgodiscord "github.com/disgoorg/disgo/discord"
 	disgoevents "github.com/disgoorg/disgo/events"
+	"github.com/disgoorg/snowflake/v2"
 )
 
 func newDisgoComponentInteractionHandle(event *disgoevents.ComponentInteractionCreate) commandInteractionHandle {
@@ -61,7 +62,9 @@ func newDisgoModalSubmitInteractionHandle(event *disgoevents.ModalSubmitInteract
 	if guildID := event.GuildID(); guildID != nil {
 		handle.guildID = guildID.String()
 	}
-	handle.channelID = event.Channel().ID().String()
+	if channel := event.Channel(); channel.MessageChannel != nil {
+		handle.channelID = channel.ID().String()
+	}
 	handle.inner = &discordInteraction{
 		ID:            event.ID().String(),
 		ApplicationID: event.ApplicationID().String(),
@@ -94,6 +97,16 @@ func newDisgoModalSubmitInteractionHandle(event *disgoevents.ModalSubmitInteract
 			return nil, err
 		}
 		return newDiscordMessageFromDisgo(*message), nil
+	}
+	handle.deleteFollowupFn = func(messageID string) error {
+		if event.GenericEvent == nil || event.Client() == nil || event.Client().Rest == nil {
+			return fmt.Errorf("disgo followup deleter is unavailable")
+		}
+		parsedMessageID, parseErr := snowflake.Parse(messageID)
+		if parseErr == nil && parsedMessageID != 0 {
+			return event.Client().Rest.DeleteFollowupMessage(event.ApplicationID(), event.Token(), parsedMessageID)
+		}
+		return fmt.Errorf("invalid disgo followup message id %q", messageID)
 	}
 	return handle
 }

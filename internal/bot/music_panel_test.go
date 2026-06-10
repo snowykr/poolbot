@@ -848,6 +848,198 @@ func TestHandleMusicPanelModalSubmitAddsTrack(t *testing.T) {
 	}
 }
 
+func TestHandleMusicPanelModalSubmitReplacesPreviousPanelUserEphemeral(t *testing.T) {
+	b := newTestBot()
+	channelID := "channel-1"
+	panelID := "panel-1"
+	b.getMusicPanelConfigFn = func(string) (*models.MusicChannel, error) {
+		return &models.MusicChannel{GuildID: "guild-1", ChannelID: &channelID, PanelMessageID: &panelID, ConfigGeneration: 1, Enabled: true}, nil
+	}
+	b.currentMusicUserVoiceChannelIDFn = func(string, string) string { return "voice-1" }
+	b.resolveMusicTrackFn = func(_ context.Context, req musicResolveRequest) (music.Track, error) {
+		return music.Track{URL: "https://example.com/song", Title: "resolved " + req.Query}, nil
+	}
+	manager := music.NewSessionManager(nil)
+	b.musicSessionManager = manager
+	b.enqueueMusicTrackFn = func(ctx context.Context, guildID string, track music.Track) error {
+		return manager.Enqueue(ctx, guildID, track)
+	}
+	session := &discordSession{}
+	session.CreateChannelMessageFn = func(string, discordMessageSpec) (*discordMessage, error) { return &discordMessage{ID: panelID}, nil }
+	session.EditChannelMessageFn = func(string, string, discordMessageSpec) (*discordMessage, error) {
+		return &discordMessage{ID: panelID}, nil
+	}
+	session.ChannelMessageFn = func(string, string) (*discordMessage, error) { return &discordMessage{ID: panelID}, nil }
+	b.runtime = newDiscordRuntime(session)
+
+	createCalls := 0
+	b.createFollowupMessageHandleFn = func(_ commandInteractionHandle, _ bool, spec commandMessageSpec) (*discordMessage, error) {
+		createCalls++
+		wantDescription := map[int]string{1: "resolved first", 2: "resolved second"}[createCalls]
+		if spec.Embeds[0].Description != wantDescription {
+			t.Fatalf("created description = %q, want %q", spec.Embeds[0].Description, wantDescription)
+		}
+		return &discordMessage{ID: fmt.Sprintf("followup-%d", createCalls)}, nil
+	}
+	deleteCalls := 0
+	handle := commandInteractionHandle{
+		guildID:   "guild-1",
+		channelID: channelID,
+		inner:     &discordInteraction{Member: &discordMember{User: &discordUser{ID: "user-1"}}},
+		respondMessageSpecFn: func(_ discordMessageSpec, responseType commandInteractionResponseType) error {
+			if responseType != commandInteractionResponseDeferredMessage {
+				t.Fatalf("modal submit response type = %s, want deferred message", responseType)
+			}
+			return nil
+		},
+		deleteFollowupFn: func(messageID string) error {
+			deleteCalls++
+			if messageID != "followup-1" {
+				t.Fatalf("deleted message id = %q, want followup-1", messageID)
+			}
+			return nil
+		},
+	}
+
+	b.handleMusicPanelModalSubmit(handle, musicPanelModalData{CustomID: musicPanelModalCustomID, Values: map[string]string{"query": "first"}, MessageID: panelID})
+	b.handleMusicPanelModalSubmit(handle, musicPanelModalData{CustomID: musicPanelModalCustomID, Values: map[string]string{"query": "second"}, MessageID: panelID})
+
+	if createCalls != 2 {
+		t.Fatalf("create calls = %d, want one create per modal submit", createCalls)
+	}
+	if deleteCalls != 1 {
+		t.Fatalf("delete calls = %d, want previous ephemeral delete before replacement", deleteCalls)
+	}
+}
+
+func TestHandleMusicPanelModalSubmitCreatesNewEphemeralWhenPreviousDeleteFails(t *testing.T) {
+	b := newTestBot()
+	channelID := "channel-1"
+	panelID := "panel-1"
+	b.getMusicPanelConfigFn = func(string) (*models.MusicChannel, error) {
+		return &models.MusicChannel{GuildID: "guild-1", ChannelID: &channelID, PanelMessageID: &panelID, ConfigGeneration: 1, Enabled: true}, nil
+	}
+	b.currentMusicUserVoiceChannelIDFn = func(string, string) string { return "voice-1" }
+	b.resolveMusicTrackFn = func(_ context.Context, req musicResolveRequest) (music.Track, error) {
+		return music.Track{URL: "https://example.com/song", Title: "resolved " + req.Query}, nil
+	}
+	manager := music.NewSessionManager(nil)
+	b.musicSessionManager = manager
+	b.enqueueMusicTrackFn = func(ctx context.Context, guildID string, track music.Track) error {
+		return manager.Enqueue(ctx, guildID, track)
+	}
+	session := &discordSession{}
+	session.CreateChannelMessageFn = func(string, discordMessageSpec) (*discordMessage, error) { return &discordMessage{ID: panelID}, nil }
+	session.EditChannelMessageFn = func(string, string, discordMessageSpec) (*discordMessage, error) {
+		return &discordMessage{ID: panelID}, nil
+	}
+	session.ChannelMessageFn = func(string, string) (*discordMessage, error) { return &discordMessage{ID: panelID}, nil }
+	b.runtime = newDiscordRuntime(session)
+
+	createCalls := 0
+	b.createFollowupMessageHandleFn = func(_ commandInteractionHandle, _ bool, spec commandMessageSpec) (*discordMessage, error) {
+		createCalls++
+		return &discordMessage{ID: fmt.Sprintf("followup-%d", createCalls)}, nil
+	}
+	deleteCalls := 0
+	handle := commandInteractionHandle{
+		guildID:              "guild-1",
+		channelID:            channelID,
+		inner:                &discordInteraction{Member: &discordMember{User: &discordUser{ID: "user-1"}}},
+		respondMessageSpecFn: func(discordMessageSpec, commandInteractionResponseType) error { return nil },
+		deleteFollowupFn: func(string) error {
+			deleteCalls++
+			return errors.New("delete failed")
+		},
+	}
+
+	b.handleMusicPanelModalSubmit(handle, musicPanelModalData{CustomID: musicPanelModalCustomID, Values: map[string]string{"query": "first"}, MessageID: panelID})
+	b.handleMusicPanelModalSubmit(handle, musicPanelModalData{CustomID: musicPanelModalCustomID, Values: map[string]string{"query": "second"}, MessageID: panelID})
+
+	if deleteCalls != 1 {
+		t.Fatalf("delete calls = %d, want attempted previous delete", deleteCalls)
+	}
+	if createCalls != 2 {
+		t.Fatalf("create calls = %d, want replacement create even when previous delete fails", createCalls)
+	}
+}
+
+func TestMusicPanelEphemeralExpiryDeletesAndDiscardsRecord(t *testing.T) {
+	previousTTL := musicPanelEphemeralTTL
+	musicPanelEphemeralTTL = 10 * time.Millisecond
+	defer func() { musicPanelEphemeralTTL = previousTTL }()
+
+	b := newTestBot()
+	key, ok := newMusicPanelEphemeralKey("guild-1", "panel-1", "user-1")
+	if !ok {
+		t.Fatal("expected valid key")
+	}
+	var deleteCalls atomic.Int32
+	handle := commandInteractionHandle{
+		guildID:   "guild-1",
+		channelID: "channel-1",
+		inner:     &discordInteraction{Member: &discordMember{User: &discordUser{ID: "user-1"}}},
+		deleteFollowupFn: func(string) error {
+			deleteCalls.Add(1)
+			return errors.New("delete failed")
+		},
+	}
+	b.registerMusicPanelUserEphemeral(key, handle, &discordMessage{ID: "followup-1"})
+
+	deadline := time.Now().Add(200 * time.Millisecond)
+	for time.Now().Before(deadline) {
+		if deleteCalls.Load() == 1 && b.currentMusicPanelUserEphemeral(key) == nil {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatalf("expected expiry to call delete once and discard record, delete calls=%d record=%+v", deleteCalls.Load(), b.currentMusicPanelUserEphemeral(key))
+}
+
+func TestMusicPanelEphemeralStaleTimerDoesNotDiscardReplacement(t *testing.T) {
+	b := newTestBot()
+	key, ok := newMusicPanelEphemeralKey("guild-1", "panel-1", "user-1")
+	if !ok {
+		t.Fatal("expected valid key")
+	}
+	var oldDeleteCalls atomic.Int32
+	oldHandle := commandInteractionHandle{
+		guildID:   "guild-1",
+		channelID: "channel-1",
+		inner:     &discordInteraction{Member: &discordMember{User: &discordUser{ID: "user-1"}}},
+		deleteFollowupFn: func(string) error {
+			oldDeleteCalls.Add(1)
+			return nil
+		},
+	}
+	b.registerMusicPanelUserEphemeral(key, oldHandle, &discordMessage{ID: "followup-1"})
+
+	b.musicPanelEphemeralsMux.Lock()
+	old := b.musicPanelEphemerals[key]
+	old.deadline = time.Now().Add(-time.Second)
+	oldGeneration := old.generation
+	oldMessageID := old.messageID
+	oldDeleteFn := old.deleteFn
+	b.musicPanelEphemeralsMux.Unlock()
+
+	if got := b.currentMusicPanelUserEphemeral(key); got != nil {
+		t.Fatalf("expected expired record to be hidden, got %+v", got)
+	}
+
+	newHandle := oldHandle
+	newHandle.deleteFollowupFn = func(string) error { return nil }
+	b.registerMusicPanelUserEphemeral(key, newHandle, &discordMessage{ID: "followup-2"})
+	b.expireMusicPanelUserEphemeral(key, oldGeneration, oldMessageID, oldDeleteFn)
+
+	current := b.currentMusicPanelUserEphemeral(key)
+	if current == nil || current.messageID != "followup-2" {
+		t.Fatalf("stale timer discarded replacement record: %+v", current)
+	}
+	if oldDeleteCalls.Load() != 0 {
+		t.Fatalf("stale timer delete calls = %d, want 0", oldDeleteCalls.Load())
+	}
+}
+
 func TestHandleMusicPanelComponentQueueSelectUsesResponderCapableHandle(t *testing.T) {
 	b := newTestBot()
 	called := false

@@ -44,6 +44,7 @@ type commandInteractionHandle struct {
 	respondMessageSpecFn func(spec discordMessageSpec, responseType commandInteractionResponseType) error
 	respondModalSpecFn   func(spec discordModalSpec) error
 	followupSpecFn       func(spec commandMessageSpec) (*discordMessage, error)
+	deleteFollowupFn     func(messageID string) error
 	selfUserID           string
 	guildID              string
 	channelID            string
@@ -234,6 +235,13 @@ func (h commandInteractionHandle) respondDiscordModalSpec(spec discordModalSpec)
 		return h.respondModalSpecFn(spec)
 	}
 	return fmt.Errorf("interaction modal responder is unavailable")
+}
+
+func (h commandInteractionHandle) deleteFollowup(messageID string) error {
+	if h.deleteFollowupFn == nil {
+		return fmt.Errorf("interaction followup deleter is unavailable")
+	}
+	return h.deleteFollowupFn(messageID)
 }
 
 func commandEmbedsFromDiscordEmbeds(embeds []discordEmbedSpec) []commandEmbedSpec {

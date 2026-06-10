@@ -513,18 +513,18 @@ func (b *Bot) handleMusicPanelModalSubmit(handle commandInteractionHandle, data 
 	userID := handle.guildMemberUserID()
 	voiceChannelID := b.currentMusicUserVoiceChannelID(handle.guildID, userID)
 	if voiceChannelID == "" {
-		_, _ = b.createFollowupMessageHandle(handle, true, discordMessageSpec{Embeds: []discordEmbedSpec{{Title: "❌ 오류", Description: musicPanelMissingVoiceMessage, Color: musicCommandErrorColor}}, Ephemeral: true}.toCommandMessageSpec())
+		_, _ = b.sendOrUpdateMusicPanelUserEphemeral(handle, data.MessageID, discordMessageSpec{Embeds: []discordEmbedSpec{{Title: "❌ 오류", Description: musicPanelMissingVoiceMessage, Color: musicCommandErrorColor}}, Ephemeral: true}.toCommandMessageSpec())
 		return
 	}
 	ctx, cancel := context.WithTimeout(b.musicCommandContext(), musicMetadataTimeout)
 	defer cancel()
 	track, err := b.addMusicTrack(ctx, musicAddTrackRequest{GuildID: handle.guildID, UserID: userID, VoiceChannelID: voiceChannelID, Query: query, Source: "panel_modal"})
 	if err != nil {
-		_, _ = b.createFollowupMessageHandle(handle, true, discordMessageSpec{Embeds: []discordEmbedSpec{{Title: "❌ 오류", Description: musicPanelAdmissionErrorMessage(err), Color: musicCommandErrorColor}}, Ephemeral: true}.toCommandMessageSpec())
+		_, _ = b.sendOrUpdateMusicPanelUserEphemeral(handle, data.MessageID, discordMessageSpec{Embeds: []discordEmbedSpec{{Title: "❌ 오류", Description: musicPanelAdmissionErrorMessage(err), Color: musicCommandErrorColor}}, Ephemeral: true}.toCommandMessageSpec())
 		return
 	}
 	b.refreshMusicPanel(handle.guildID)
-	_, _ = b.createFollowupMessageHandle(handle, true, discordMessageSpec{Embeds: []discordEmbedSpec{{Title: "🎵 대기열 추가", Description: track.Title, Color: musicCommandColor}}, Ephemeral: true}.toCommandMessageSpec())
+	_, _ = b.sendOrUpdateMusicPanelUserEphemeral(handle, data.MessageID, discordMessageSpec{Embeds: []discordEmbedSpec{{Title: "🎵 대기열 추가", Description: track.Title, Color: musicCommandColor}}, Ephemeral: true}.toCommandMessageSpec())
 }
 
 func renderMusicPanelMessage(snapshot music.SessionSnapshot) discordMessageSpec {

@@ -18007,6 +18007,7 @@ func newTestBot() *Bot {
 		guildTTSAccessReconciles:      make(map[string]*guildTTSAccessReconcileState),
 		messageCreateRecoveries:       make(map[string]*messageCreateRecoveryState),
 		musicPanelRefreshes:           make(map[string]*musicPanelRefreshState),
+		musicPanelEphemerals:          make(map[musicPanelEphemeralKey]*musicPanelEphemeralRecord),
 		timerQueueRecoveries:          make(map[string]*timerQueueRecoveryState),
 		ttsChannelConfigCache:         newTTSChannelConfigCache(),
 		ttsReadinessCache:             newTTSReadinessCache(),
