@@ -6,6 +6,7 @@ import (
 	"io"
 	"iter"
 	"net"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -53,6 +54,47 @@ func TestManagerHandleVoiceServerUpdateForwardsDisgoEvent(t *testing.T) {
 	}
 	if raw.voiceServerUpdate.Endpoint == nil || *raw.voiceServerUpdate.Endpoint != endpoint {
 		t.Fatalf("expected endpoint %q, got %v", endpoint, raw.voiceServerUpdate.Endpoint)
+	}
+}
+
+func TestManagerJoinDoesNotBlockVoiceStateUpdates(t *testing.T) {
+	openStarted := make(chan struct{})
+	releaseOpen := make(chan struct{})
+	raw := &stubDisgoManager{conn: &stubDisgoConn{udp: &stubUDPConn{}, openStarted: openStarted, releaseOpen: releaseOpen}}
+	manager := &managerImpl{inner: raw}
+
+	joinDone := make(chan error, 1)
+	go func() {
+		_, err := manager.Join(context.Background(), "11", "22", JoinConfig{})
+		joinDone <- err
+	}()
+
+	select {
+	case <-openStarted:
+	case <-time.After(time.Second):
+		t.Fatal("join did not start opening")
+	}
+
+	handled := make(chan struct{})
+	go func() {
+		channelID := snowflake.ID(22)
+		manager.HandleVoiceStateUpdate(disgogateway.EventVoiceStateUpdate{VoiceState: disgodiscord.VoiceState{
+			GuildID:   snowflake.ID(11),
+			ChannelID: &channelID,
+			UserID:    snowflake.ID(33),
+		}})
+		close(handled)
+	}()
+
+	select {
+	case <-handled:
+	case <-time.After(100 * time.Millisecond):
+		t.Fatal("voice state update blocked behind Join")
+	}
+
+	close(releaseOpen)
+	if err := <-joinDone; err != nil {
+		t.Fatalf("Join returned error: %v", err)
 	}
 }
 
@@ -278,6 +320,14 @@ func TestTransportConnectionDisconnectIsIdempotent(t *testing.T) {
 	}
 }
 
+func TestTransportConnectionDisconnectRecoversClosePanic(t *testing.T) {
+	conn := newTransportConnection(&stubDisgoConn{panicOnClose: true}, "guild-1", "voice-1")
+	err := conn.Disconnect()
+	if err == nil || !strings.Contains(err.Error(), "disconnect panic") {
+		t.Fatalf("Disconnect error = %v, want recovered panic error", err)
+	}
+}
+
 type stubDisgoManager struct {
 	conn              *stubDisgoConn
 	voiceStateUpdate  disgogateway.EventVoiceStateUpdate
@@ -335,6 +385,9 @@ type stubDisgoConn struct {
 	setSpeakingErr error
 	openErr        error
 	closeCalls     int
+	panicOnClose   bool
+	openStarted    chan struct{}
+	releaseOpen    chan struct{}
 	providerCancel context.CancelFunc
 }
 
@@ -478,17 +531,29 @@ func (c *stubDisgoConn) UDP() disgovoice.UDPConn {
 
 func (c *stubDisgoConn) Open(_ context.Context, channelID snowflake.ID, selfMute bool, selfDeaf bool) error {
 	c.mu.Lock()
-	defer c.mu.Unlock()
 	if c.openErr != nil {
+		c.mu.Unlock()
 		return c.openErr
 	}
 	c.openChannelID = channelID
 	c.openMute = selfMute
 	c.openDeaf = selfDeaf
+	openStarted := c.openStarted
+	releaseOpen := c.releaseOpen
+	c.mu.Unlock()
+	if openStarted != nil {
+		close(openStarted)
+	}
+	if releaseOpen != nil {
+		<-releaseOpen
+	}
 	return nil
 }
 
 func (c *stubDisgoConn) Close(_ context.Context) {
+	if c.panicOnClose {
+		panic("close panic")
+	}
 	c.mu.Lock()
 	if c.providerCancel != nil {
 		c.providerCancel()

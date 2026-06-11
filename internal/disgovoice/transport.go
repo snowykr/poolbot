@@ -113,6 +113,13 @@ type Manager interface {
 type managerImpl struct {
 	session Session
 	inner   disgovoice.Manager
+	opMu    sync.Mutex
+}
+
+func recoverVoiceManagerPanic(action string) {
+	if recovered := recover(); recovered != nil {
+		logger.Error("event=%q action=%q outcome=%q error=%q", "music_voice_manager", action, "panic_recovered", fmt.Sprint(recovered))
+	}
 }
 
 type transportConnection struct {
@@ -163,6 +170,9 @@ func (m *managerImpl) HandleVoiceStateUpdate(update disgogateway.EventVoiceState
 	if m == nil || m.inner == nil {
 		return
 	}
+	defer recoverVoiceManagerPanic("voice_state_update")
+	m.opMu.Lock()
+	defer m.opMu.Unlock()
 	m.inner.HandleVoiceStateUpdate(update)
 }
 
@@ -170,10 +180,13 @@ func (m *managerImpl) HandleVoiceServerUpdate(update disgogateway.EventVoiceServ
 	if m == nil || m.inner == nil {
 		return
 	}
+	defer recoverVoiceManagerPanic("voice_server_update")
+	m.opMu.Lock()
+	defer m.opMu.Unlock()
 	m.inner.HandleVoiceServerUpdate(update)
 }
 
-func (m *managerImpl) Join(ctx context.Context, guildID, channelID string, cfg JoinConfig) (Connection, error) {
+func (m *managerImpl) Join(ctx context.Context, guildID, channelID string, cfg JoinConfig) (conn Connection, err error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -183,6 +196,12 @@ func (m *managerImpl) Join(ctx context.Context, guildID, channelID string, cfg J
 	if m == nil || m.inner == nil {
 		return nil, ErrNilSession
 	}
+	defer func() {
+		if recovered := recover(); recovered != nil {
+			err = fmt.Errorf("disgo voice join panic: %v", recovered)
+			conn = nil
+		}
+	}()
 	parsedGuildID, err := parseSnowflakeID("guild", guildID)
 	if err != nil {
 		return nil, err
@@ -191,23 +210,26 @@ func (m *managerImpl) Join(ctx context.Context, guildID, channelID string, cfg J
 	if err != nil {
 		return nil, err
 	}
-	conn := m.inner.CreateConn(parsedGuildID)
-	if conn == nil {
+	rawConn := m.inner.CreateConn(parsedGuildID)
+	if rawConn == nil {
 		return nil, ErrNilConnection
 	}
-	if err := conn.Open(ctx, parsedChannelID, cfg.Mute, cfg.Deaf); err != nil {
+	if err := rawConn.Open(ctx, parsedChannelID, cfg.Mute, cfg.Deaf); err != nil {
 		closeCtx, cancel := context.WithTimeout(context.Background(), defaultSpeakingTimeout)
 		defer cancel()
-		conn.Close(closeCtx)
+		rawConn.Close(closeCtx)
 		return nil, err
 	}
-	return newTransportConnection(conn, parsedGuildID.String(), parsedChannelID.String()), nil
+	return newTransportConnection(rawConn, parsedGuildID.String(), parsedChannelID.String()), nil
 }
 
 func (m *managerImpl) Close(ctx context.Context) {
 	if m == nil || m.inner == nil {
 		return
 	}
+	defer recoverVoiceManagerPanic("close")
+	m.opMu.Lock()
+	defer m.opMu.Unlock()
 	m.inner.Close(ctx)
 }
 
@@ -303,10 +325,15 @@ func (c *transportConnection) SendOpusFrame(ctx context.Context, frame []byte) e
 	return nil
 }
 
-func (c *transportConnection) Disconnect() error {
+func (c *transportConnection) Disconnect() (err error) {
 	if c == nil || c.conn == nil {
 		return ErrNilConnection
 	}
+	defer func() {
+		if recovered := recover(); recovered != nil {
+			err = fmt.Errorf("disgo voice disconnect panic: %v", recovered)
+		}
+	}()
 	c.closeOnce.Do(func() {
 		close(c.closedCh)
 		ctx, cancel := context.WithTimeout(context.Background(), defaultSpeakingTimeout)

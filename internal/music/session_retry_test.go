@@ -82,6 +82,63 @@ func TestSessionRecoverableTransportRetryIsBounded(t *testing.T) {
 	}
 }
 
+func TestSessionRecoverableTransportRetryPolicyBlocksRetryAndClearsQueue(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+
+	lifecycle := &recordingLifecycle{}
+	started := make(chan Track, 3)
+	logged := make(chan SessionLogEvent, 4)
+	manager := NewSessionManager(nil,
+		WithVoiceLifecycle(lifecycle, TrackPlayerFunc(func(_ context.Context, _ VoiceConnection, track Track) error {
+			started <- track
+			if track.Title == "first" {
+				return &RecoverableTransportPlaybackError{SentPackets: 10, ResumeMS: 1000, ResumeAttempt: 0, Classification: "udp_write", Err: errors.New("closed udp")}
+			}
+			return nil
+		})),
+		WithRecoverableRetryPolicy(func(_, _ string) bool { return false }),
+		WithLogCallback(func(event SessionLogEvent) { logged <- event }),
+	)
+
+	if err := manager.Enqueue(ctx, "guild-1", Track{URL: "https://example.test/1", Title: "first", VoiceChannelID: "voice-1"}); err != nil {
+		t.Fatalf("enqueue first returned error: %v", err)
+	}
+	if err := manager.Enqueue(ctx, "guild-1", Track{URL: "https://example.test/2", Title: "second", VoiceChannelID: "voice-1"}); err != nil {
+		t.Fatalf("enqueue second returned error: %v", err)
+	}
+	mustStartTrack(ctx, t, started, "first")
+
+	select {
+	case track := <-started:
+		t.Fatalf("unexpected retry or queued playback after retry policy blocked recovery: %q", track.Title)
+	case <-time.After(50 * time.Millisecond):
+	}
+	snapshot := manager.Snapshot("guild-1")
+	if snapshot.Playing || snapshot.Current != nil || len(snapshot.Queue) != 0 {
+		t.Fatalf("snapshot after blocked retry = %+v, want terminal empty session", snapshot)
+	}
+	joins, disconnects := lifecycle.counts()
+	if joins != 1 || disconnects != 1 {
+		t.Fatalf("joins/disconnects = %d/%d, want 1/1", joins, disconnects)
+	}
+
+	foundBlockedLog := false
+	for {
+		select {
+		case event := <-logged:
+			if event.Reason == "recoverable_voice_transport_retry_blocked" && event.ClearQueue {
+				foundBlockedLog = true
+			}
+		default:
+			if !foundBlockedLog {
+				t.Fatal("missing retry blocked log with clear_queue=true")
+			}
+			return
+		}
+	}
+}
+
 func TestSessionRecoverableTransportFailureDoesNotOverrideSkip(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()

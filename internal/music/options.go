@@ -62,3 +62,11 @@ func WithVoiceLifecycle(lifecycle VoiceLifecycle, player TrackPlayer) SessionOpt
 		manager.trackPlayer = player
 	}
 }
+
+// WithRecoverableRetryPolicy controls whether recoverable voice transport
+// failures should reconnect and retry playback for the same voice channel.
+func WithRecoverableRetryPolicy(policy RecoverableRetryPolicy) SessionOption {
+	return func(manager *SessionManager) {
+		manager.recoverableRetryPolicy = policy
+	}
+}

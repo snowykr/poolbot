@@ -90,6 +90,9 @@ func (b *Bot) getMusicSessionManager() *music.SessionManager {
 				}
 			}),
 			music.WithLogCallback(logMusicSessionEvent),
+			music.WithRecoverableRetryPolicy(func(guildID, voiceChannelID string) bool {
+				return !b.musicVoiceChannelHasOnlyBots(guildID, voiceChannelID)
+			}),
 		}
 		if b.playMusicTrackFn == nil {
 			options = append(options, music.WithVoiceLifecycle(musicSessionVoiceLifecycle{bot: b}, music.TrackPlayerFunc(func(ctx context.Context, conn music.VoiceConnection, track music.Track) error {
