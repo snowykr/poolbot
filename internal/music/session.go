@@ -135,9 +135,9 @@ type sessionPlaybackControl struct {
 	session *guildSession
 }
 
-// NewSessionManager creates a music session manager with optional queue and timeout settings.
 func defaultPlaybackTimeout(Track) time.Duration { return unlimitedPlaybackTime }
 
+// NewSessionManager creates a music session manager with optional queue and timeout settings.
 func NewSessionManager(playback PlaybackFunc, options ...SessionOption) *SessionManager {
 	if playback == nil {
 		playback = func(context.Context, Track) error { return nil }
