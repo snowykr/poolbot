@@ -80,9 +80,31 @@ func (m *SessionManager) Previous(guildID string) bool {
 	}
 	m.mu.Lock()
 	session := m.sessions[normalizedGuildID]
-	if session == nil || session.current == nil || session.currentCancel == nil {
+	if session == nil {
 		m.mu.Unlock()
 		return false
+	}
+	if session.current == nil || session.currentCancel == nil {
+		if session.retrySlot == nil {
+			m.mu.Unlock()
+			return false
+		}
+		current := session.retrySlot.Track
+		if session.restartArmed && len(session.history) > 0 {
+			previousIndex := len(session.history) - 1
+			previous := session.history[previousIndex]
+			session.history = session.history[:previousIndex]
+			session.previousSlot = &previous
+			session.returnSlot = &current
+		} else {
+			session.returnSlot = &current
+			session.restartArmed = true
+		}
+		session.clearRetryLocked()
+		event := m.newSessionEventLocked(normalizedGuildID, session)
+		m.mu.Unlock()
+		m.emitEvent(event)
+		return true
 	}
 	current := *session.current
 	if session.restartArmed && len(session.history) > 0 {
@@ -116,7 +138,7 @@ func (m *SessionManager) TogglePause(guildID string) (paused bool, changed bool)
 	}
 	m.mu.Lock()
 	session := m.sessions[normalizedGuildID]
-	if session == nil || session.current == nil {
+	if session == nil || (session.current == nil && session.retrySlot == nil) {
 		m.mu.Unlock()
 		return false, false
 	}
@@ -152,7 +174,7 @@ func (m *SessionManager) setPaused(guildID string, paused bool) (bool, bool) {
 	}
 	m.mu.Lock()
 	session := m.sessions[normalizedGuildID]
-	if session == nil || session.current == nil || session.paused == paused {
+	if session == nil || (session.current == nil && session.retrySlot == nil) || session.paused == paused {
 		m.mu.Unlock()
 		return paused, false
 	}
@@ -262,6 +284,7 @@ func (m *SessionManager) Stop(guildID string) bool {
 	session.history = nil
 	session.returnSlot = nil
 	session.previousSlot = nil
+	session.clearRetryLocked()
 	session.queue.Clear()
 	session.queueGeneration++
 	cancel := session.currentCancel
@@ -309,6 +332,7 @@ func (m *SessionManager) Shutdown() {
 		session.history = nil
 		session.returnSlot = nil
 		session.previousSlot = nil
+		session.clearRetryLocked()
 		session.queue.Clear()
 		session.queueGeneration++
 		if session.currentCancel != nil {
@@ -349,8 +373,21 @@ func (m *SessionManager) markCurrentControl(guildID string, skip bool, previous 
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	session := m.sessions[normalizedGuildID]
-	if session == nil || session.currentCancel == nil {
+	if session == nil {
 		return nil, nil
+	}
+	if session.currentCancel == nil {
+		if session.retrySlot == nil {
+			return nil, nil
+		}
+		if skip && !previous {
+			session.addHistoryLocked(session.retrySlot.Track)
+		}
+		session.clearRetryLocked()
+		if !previous {
+			session.restartArmed = false
+		}
+		return func() {}, m.newSessionEventLocked(normalizedGuildID, session)
 	}
 	if skip {
 		session.skipRequested = true
