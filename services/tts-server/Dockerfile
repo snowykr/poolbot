@@ -2,7 +2,11 @@ FROM python:3.10-slim
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
-    PIP_NO_CACHE_DIR=1 \
+    UV_COMPILE_BYTECODE=1 \
+    UV_LINK_MODE=copy \
+    UV_NO_CACHE=1 \
+    VIRTUAL_ENV=/app/.venv \
+    PATH="/app/.venv/bin:$PATH" \
     TTS_SERVER_GTTS_TLD=co.kr \
     TTS_SERVER_GTTS_CONNECT_TIMEOUT=10 \
     TTS_SERVER_GTTS_READ_TIMEOUT=30 \
@@ -16,11 +20,12 @@ RUN apt-get update && \
         ca-certificates \
         ffmpeg && \
     rm -rf /var/lib/apt/lists/*
+COPY --from=ghcr.io/astral-sh/uv:0.10.7 /uv /uvx /usr/local/bin/
 
-COPY services/tts-server/requirements.txt /tmp/requirements.txt
 
-RUN pip install --upgrade pip && \
-    pip install -r /tmp/requirements.txt
+COPY services/tts-server/pyproject.toml services/tts-server/uv.lock /app/
+
+RUN uv sync --locked --no-dev --no-install-project
 
 COPY services/tts-server/app.py /app/app.py
 COPY services/tts-server/readiness.py /app/readiness.py

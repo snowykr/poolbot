@@ -273,7 +273,7 @@ func bindDisgoBotHandlers(client *disgobot.Client, bot *Bot) {
 				return
 			}
 			data := musicPanelModalDataFromDisgo(event)
-			if data.CustomID != musicPanelModalCustomID {
+			if !isMusicPanelModalCustomID(data.CustomID) {
 				return
 			}
 			bot.handleMusicPanelModalSubmit(newDisgoModalSubmitInteractionHandle(event), data)

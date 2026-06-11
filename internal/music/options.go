@@ -4,7 +4,7 @@ import "time"
 
 const (
 	defaultMaxQueueSize     = 25
-	defaultPlaybackTimeout  = 2*time.Hour + time.Minute
+	defaultPlaybackTimeout  = unlimitedPlaybackTime
 	unlimitedPlaybackTime   = 0
 	unlimitedMusicQueueSize = 0
 )

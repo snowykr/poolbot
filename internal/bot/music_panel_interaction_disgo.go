@@ -46,6 +46,23 @@ func newDisgoComponentInteractionHandle(event *disgoevents.ComponentInteractionC
 		}
 	}
 	handle.respondModalSpecFn = func(spec discordModalSpec) error { return event.Modal(spec.disgoModalCreate()) }
+	handle.updateOriginalResponseFn = func(spec discordMessageSpec) (*discordMessage, error) {
+		if event.GenericEvent == nil || event.Client() == nil || event.Client().Rest == nil {
+			return nil, fmt.Errorf("disgo original response updater is unavailable")
+		}
+		message, err := event.Client().Rest.UpdateInteractionResponse(event.ApplicationID(), event.Token(), spec.disgoMessageUpdate())
+		if err != nil {
+			return nil, err
+		}
+		converted := newDiscordMessageFromDisgo(*message)
+		return converted, nil
+	}
+	handle.deleteOriginalResponseFn = func() error {
+		if event.GenericEvent == nil || event.Client() == nil || event.Client().Rest == nil {
+			return fmt.Errorf("disgo original response deleter is unavailable")
+		}
+		return event.Client().Rest.DeleteInteractionResponse(event.ApplicationID(), event.Token())
+	}
 	return handle
 }
 
@@ -87,6 +104,8 @@ func newDisgoModalSubmitInteractionHandle(event *disgoevents.ModalSubmitInteract
 			}
 			deferredOriginalPending = true
 			return nil
+		case commandInteractionResponseDeferredUpdateMessage:
+			return event.DeferUpdateMessage()
 		case commandInteractionResponseUpdateMessage:
 			return event.UpdateMessage(spec.disgoMessageUpdate())
 		default:
@@ -106,6 +125,32 @@ func newDisgoModalSubmitInteractionHandle(event *disgoevents.ModalSubmitInteract
 			converted.InteractionOriginal = true
 			deferredOriginalPending = false
 		}
+		return converted, nil
+	}
+	handle.followupDiscordSpecFn = func(spec discordMessageSpec) (*discordMessage, error) {
+		if event.GenericEvent == nil || event.Client() == nil || event.Client().Rest == nil {
+			return nil, fmt.Errorf("disgo followup sender is unavailable")
+		}
+		message, err := event.Client().Rest.CreateFollowupMessage(event.ApplicationID(), event.Token(), spec.disgoMessageCreate())
+		if err != nil {
+			return nil, err
+		}
+		converted := newDiscordMessageFromDisgo(*message)
+		if deferredOriginalPending {
+			converted.InteractionOriginal = true
+			deferredOriginalPending = false
+		}
+		return converted, nil
+	}
+	handle.updateOriginalResponseFn = func(spec discordMessageSpec) (*discordMessage, error) {
+		if event.GenericEvent == nil || event.Client() == nil || event.Client().Rest == nil {
+			return nil, fmt.Errorf("disgo original response updater is unavailable")
+		}
+		message, err := event.Client().Rest.UpdateInteractionResponse(event.ApplicationID(), event.Token(), spec.disgoMessageUpdate())
+		if err != nil {
+			return nil, err
+		}
+		converted := newDiscordMessageFromDisgo(*message)
 		return converted, nil
 	}
 	handle.deleteFollowupFn = func(messageID string) error {

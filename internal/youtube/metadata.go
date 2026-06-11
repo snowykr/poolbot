@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/url"
 	"os/exec"
@@ -41,15 +42,16 @@ type MetadataCommand struct {
 }
 
 type metadataPayload struct {
-	WebpageURL     string          `json:"webpage_url"`
-	OriginalURL    string          `json:"original_url"`
-	URL            string          `json:"url"`
-	Title          string          `json:"title"`
-	DurationString string          `json:"duration_string"`
-	Duration       json.RawMessage `json:"duration"`
-	Thumbnail      string          `json:"thumbnail"`
-	Uploader       string          `json:"uploader"`
-	IsLive         bool            `json:"is_live"`
+	WebpageURL     string            `json:"webpage_url"`
+	OriginalURL    string            `json:"original_url"`
+	URL            string            `json:"url"`
+	Title          string            `json:"title"`
+	DurationString string            `json:"duration_string"`
+	Duration       json.RawMessage   `json:"duration"`
+	Thumbnail      string            `json:"thumbnail"`
+	Uploader       string            `json:"uploader"`
+	IsLive         bool              `json:"is_live"`
+	Entries        []metadataPayload `json:"entries"`
 }
 
 // ResolveMetadata resolves a query or YouTube URL into validated track metadata.
@@ -93,6 +95,93 @@ func ResolveMetadata(ctx context.Context, query string, command MetadataCommand)
 	if err := json.Unmarshal(stdout.Bytes(), &payload); err != nil {
 		return Metadata{}, fmt.Errorf("decode yt-dlp metadata: %w", err)
 	}
+	metadata, err := metadataFromPayload(payload)
+	if err != nil {
+		return Metadata{}, err
+	}
+	return metadata, nil
+}
+
+// SearchMetadata resolves a keyword into up to limit validated YouTube metadata candidates.
+func SearchMetadata(ctx context.Context, query string, limit int, command MetadataCommand) ([]Metadata, error) {
+	if ctx == nil {
+		return nil, fmt.Errorf("metadata context is nil")
+	}
+	query = strings.TrimSpace(query)
+	if query == "" {
+		return nil, fmt.Errorf("metadata query is empty")
+	}
+	if strings.HasPrefix(query, "http://") || strings.HasPrefix(query, "https://") {
+		return nil, fmt.Errorf("metadata search query must be a keyword")
+	}
+	if limit <= 0 {
+		return nil, fmt.Errorf("metadata search limit must be positive")
+	}
+	binary := strings.TrimSpace(command.Binary)
+	if binary == "" {
+		binary = "yt-dlp"
+	}
+	commandContext := command.CommandContext
+	if commandContext == nil {
+		commandContext = exec.CommandContext
+	}
+	args, err := BuildMetadataArgs(fmt.Sprintf("ytsearch%d:%s", limit, query))
+	if err != nil {
+		return nil, err
+	}
+	cmd := commandContext(ctx, binary, args...)
+	var stdout bytes.Buffer
+	var stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		message := strings.TrimSpace(stderr.String())
+		if message == "" {
+			message = err.Error()
+		}
+		return nil, classifyMetadataCommandError(message)
+	}
+
+	entries, err := decodeMetadataSearchPayloads(stdout.Bytes())
+	if err != nil {
+		return nil, err
+	}
+	results := make([]Metadata, 0, min(limit, len(entries)))
+	for _, entry := range entries {
+		metadata, err := metadataFromPayload(entry)
+		if err != nil {
+			continue
+		}
+		results = append(results, metadata)
+		if len(results) >= limit {
+			break
+		}
+	}
+	return results, nil
+}
+
+func decodeMetadataSearchPayloads(raw []byte) ([]metadataPayload, error) {
+	decoder := json.NewDecoder(bytes.NewReader(raw))
+	entries := []metadataPayload{}
+	for {
+		var payload metadataPayload
+		err := decoder.Decode(&payload)
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			return nil, fmt.Errorf("decode yt-dlp metadata search: %w", err)
+		}
+		if len(payload.Entries) > 0 {
+			entries = append(entries, payload.Entries...)
+			continue
+		}
+		entries = append(entries, payload)
+	}
+	return entries, nil
+}
+
+func metadataFromPayload(payload metadataPayload) (Metadata, error) {
 	metadata := Metadata{
 		URL:       firstNonEmpty(payload.WebpageURL, payload.OriginalURL, payload.URL),
 		Title:     strings.TrimSpace(payload.Title),

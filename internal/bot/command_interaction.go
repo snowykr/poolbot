@@ -44,6 +44,8 @@ type commandInteractionHandle struct {
 	respondMessageSpecFn     func(spec discordMessageSpec, responseType commandInteractionResponseType) error
 	respondModalSpecFn       func(spec discordModalSpec) error
 	followupSpecFn           func(spec commandMessageSpec) (*discordMessage, error)
+	followupDiscordSpecFn    func(spec discordMessageSpec) (*discordMessage, error)
+	updateOriginalResponseFn func(spec discordMessageSpec) (*discordMessage, error)
 	deleteFollowupFn         func(messageID string) error
 	deleteOriginalResponseFn func() error
 	selfUserID               string
@@ -250,6 +252,13 @@ func (h commandInteractionHandle) deleteOriginalResponse() error {
 		return fmt.Errorf("interaction original response deleter is unavailable")
 	}
 	return h.deleteOriginalResponseFn()
+}
+
+func (h commandInteractionHandle) updateOriginalResponse(spec discordMessageSpec) (*discordMessage, error) {
+	if h.updateOriginalResponseFn == nil {
+		return nil, fmt.Errorf("interaction original response updater is unavailable")
+	}
+	return h.updateOriginalResponseFn(spec)
 }
 
 func commandEmbedsFromDiscordEmbeds(embeds []discordEmbedSpec) []commandEmbedSpec {

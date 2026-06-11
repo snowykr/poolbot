@@ -79,6 +79,7 @@ func TestLoadAppliesDefaultsForOptionalValues(t *testing.T) {
 	t.Setenv("TTS_FORCE_VOICE_RECONNECT", "")
 	t.Setenv("TTS_E2E_ALLOWED_BOT_AUTHOR_ID", "")
 	t.Setenv("DISABLE_TTS_ACCESS_STARTUP_RECONCILE", "")
+	t.Setenv("MUSIC_ACTIVE_SPOOL_LIMIT_PER_GUILD", "")
 
 	cfg, err := Load()
 	if err != nil {
@@ -107,6 +108,9 @@ func TestLoadAppliesDefaultsForOptionalValues(t *testing.T) {
 	}
 	if cfg.TTSForceVoiceReconnect {
 		t.Fatalf("expected diagnostic force reconnect to default off: %+v", cfg)
+	}
+	if cfg.MusicActiveSpoolLimitPerGuild != 1 {
+		t.Fatalf("expected music active spool limit to default to 1, got %d", cfg.MusicActiveSpoolLimitPerGuild)
 	}
 	if cfg.DisableTTSAccessStartupReconcile {
 		t.Fatalf("expected TTS access reconcile suppression to default off: %+v", cfg)
@@ -310,6 +314,19 @@ func TestLoadRejectsInvalidDurationAndIntegerValues(t *testing.T) {
 			t.Fatalf("unexpected error: %v", err)
 		}
 	})
+
+	t.Run("music active spool limit integer", func(t *testing.T) {
+		t.Setenv("DISABLE_TTS_ACCESS_STARTUP_RECONCILE", "")
+		t.Setenv("MUSIC_ACTIVE_SPOOL_LIMIT_PER_GUILD", "not-an-int")
+
+		_, err := Load()
+		if err == nil {
+			t.Fatal("expected invalid music active spool limit integer error")
+		}
+		if err.Error() != "MUSIC_ACTIVE_SPOOL_LIMIT_PER_GUILD environment variable must be a valid integer: strconv.Atoi: parsing \"not-an-int\": invalid syntax" {
+			t.Fatalf("unexpected error: %v", err)
+		}
+	})
 }
 
 func TestLoadTrimsWhitespaceAroundDurationAndIntegerValues(t *testing.T) {
@@ -322,6 +339,7 @@ func TestLoadTrimsWhitespaceAroundDurationAndIntegerValues(t *testing.T) {
 	t.Setenv("TTS_QUEUE_CAPACITY_PER_GUILD", " 64\n")
 	t.Setenv("TTS_FORCE_VOICE_RECONNECT", " true\n")
 	t.Setenv("DISABLE_TTS_ACCESS_STARTUP_RECONCILE", " true\n")
+	t.Setenv("MUSIC_ACTIVE_SPOOL_LIMIT_PER_GUILD", " 3\n")
 
 	cfg, err := Load()
 	if err != nil {
@@ -338,6 +356,9 @@ func TestLoadTrimsWhitespaceAroundDurationAndIntegerValues(t *testing.T) {
 	}
 	if !cfg.DisableTTSAccessStartupReconcile {
 		t.Fatal("expected trimmed TTS access reconcile suppression boolean to parse as true")
+	}
+	if cfg.MusicActiveSpoolLimitPerGuild != 3 {
+		t.Fatalf("expected trimmed music active spool limit to parse as 3, got %d", cfg.MusicActiveSpoolLimitPerGuild)
 	}
 	if cfg.TTSE2EAllowedBotAuthorID != "listener-bot" {
 		t.Fatalf("expected trimmed E2E allowed bot author ID, got %q", cfg.TTSE2EAllowedBotAuthorID)

@@ -53,6 +53,13 @@ func TestSessionPlaybackTimeoutCancelsHungTrack(t *testing.T) {
 	}
 }
 
+func TestSessionPlaybackDefaultHasNoFixedTimeout(t *testing.T) {
+	manager := NewSessionManager(nil)
+	if manager.playbackTimeout != unlimitedPlaybackTime {
+		t.Fatalf("default playback timeout = %v, want unlimited", manager.playbackTimeout)
+	}
+}
+
 func TestSessionRejectsDifferentVoiceChannelWhileGuildLocked(t *testing.T) {
 	started := make(chan struct{}, 1)
 	release := make(chan struct{})

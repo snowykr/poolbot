@@ -15,26 +15,27 @@ import (
 
 // Config holds all application configuration values loaded from environment variables.
 type Config struct {
-	DiscordToken             string
-	MusicDiscordToken        string
-	DatabaseHost             string
-	DatabasePort             string
-	DatabaseUser             string
-	DatabasePassword         string
-	DatabaseName             string
-	DatabaseSSLMode          string
-	LogLevel                 string
-	DiscordLogLevel          string
-	Timezone                 string
-	TTSSynthBaseURL          string
-	TTSReadyTimeout          time.Duration
-	TTSSynthTimeout          time.Duration
-	OpusEncoderTimeout       time.Duration
-	TTSPlaybackIdleTimeout   time.Duration
-	TTSQueueCapacityPerGuild int
-	TTSDefaultVoiceKey       string
-	TTSForceVoiceReconnect   bool
-	TTSE2EAllowedBotAuthorID string
+	DiscordToken                  string
+	MusicDiscordToken             string
+	DatabaseHost                  string
+	DatabasePort                  string
+	DatabaseUser                  string
+	DatabasePassword              string
+	DatabaseName                  string
+	DatabaseSSLMode               string
+	LogLevel                      string
+	DiscordLogLevel               string
+	Timezone                      string
+	TTSSynthBaseURL               string
+	TTSReadyTimeout               time.Duration
+	TTSSynthTimeout               time.Duration
+	OpusEncoderTimeout            time.Duration
+	TTSPlaybackIdleTimeout        time.Duration
+	TTSQueueCapacityPerGuild      int
+	TTSDefaultVoiceKey            string
+	TTSForceVoiceReconnect        bool
+	TTSE2EAllowedBotAuthorID      string
+	MusicActiveSpoolLimitPerGuild int
 	// DisableTTSAccessStartupReconcile disables all automatic TTS access reconciliation
 	// entry points, despite the historical "Startup" name: initial startup loading,
 	// Discord gateway resume reloads, live voice-state reconciles, guild-create
@@ -173,6 +174,10 @@ func Load() (*Config, error) {
 	if err != nil {
 		return nil, err
 	}
+	musicActiveSpoolLimitPerGuild, err := loadIntEnv("MUSIC_ACTIVE_SPOOL_LIMIT_PER_GUILD", 1)
+	if err != nil {
+		return nil, err
+	}
 
 	ttsDefaultVoiceKey := normalizeConfiguredDefaultVoiceKey(os.Getenv("TTS_DEFAULT_VOICE_KEY"))
 
@@ -197,6 +202,7 @@ func Load() (*Config, error) {
 		TTSDefaultVoiceKey:               ttsDefaultVoiceKey,
 		TTSForceVoiceReconnect:           ttsForceVoiceReconnect,
 		TTSE2EAllowedBotAuthorID:         ttsE2EAllowedBotAuthorID,
+		MusicActiveSpoolLimitPerGuild:    musicActiveSpoolLimitPerGuild,
 		DisableTTSAccessStartupReconcile: disableTTSAccessStartupReconcile,
 	}, nil
 }

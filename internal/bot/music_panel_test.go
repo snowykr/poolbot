@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -842,9 +843,9 @@ func TestHandleMusicPanelModalSubmitAddsTrack(t *testing.T) {
 		}
 		return nil
 	}
-	b.handleMusicPanelModalSubmit(handle, musicPanelModalData{CustomID: musicPanelModalCustomID, Values: map[string]string{"query": "lofi"}, MessageID: panelID})
-	if description != "resolved lofi" {
-		t.Fatalf("modal add description = %q, want resolved title", description)
+	b.handleMusicPanelModalSubmit(handle, musicPanelModalData{CustomID: musicPanelModalCustomID, Values: map[string]string{"query": "https://www.youtube.com/watch?v=lofi"}, MessageID: panelID})
+	if description != "resolved https://www.youtube.com/watch?v=lofi" {
+		t.Fatalf("modal add description = %q, want resolved URL title", description)
 	}
 }
 
@@ -875,7 +876,7 @@ func TestHandleMusicPanelModalSubmitReplacesPreviousPanelUserEphemeral(t *testin
 	createCalls := 0
 	b.createFollowupMessageHandleFn = func(_ commandInteractionHandle, _ bool, spec commandMessageSpec) (*discordMessage, error) {
 		createCalls++
-		wantDescription := map[int]string{1: "resolved first", 2: "resolved second"}[createCalls]
+		wantDescription := map[int]string{1: "resolved https://www.youtube.com/watch?v=first", 2: "resolved https://www.youtube.com/watch?v=second"}[createCalls]
 		if spec.Embeds[0].Description != wantDescription {
 			t.Fatalf("created description = %q, want %q", spec.Embeds[0].Description, wantDescription)
 		}
@@ -901,8 +902,8 @@ func TestHandleMusicPanelModalSubmitReplacesPreviousPanelUserEphemeral(t *testin
 		},
 	}
 
-	b.handleMusicPanelModalSubmit(handle, musicPanelModalData{CustomID: musicPanelModalCustomID, Values: map[string]string{"query": "first"}, MessageID: panelID})
-	b.handleMusicPanelModalSubmit(handle, musicPanelModalData{CustomID: musicPanelModalCustomID, Values: map[string]string{"query": "second"}, MessageID: panelID})
+	b.handleMusicPanelModalSubmit(handle, musicPanelModalData{CustomID: musicPanelModalCustomID, Values: map[string]string{"query": "https://www.youtube.com/watch?v=first"}, MessageID: panelID})
+	b.handleMusicPanelModalSubmit(handle, musicPanelModalData{CustomID: musicPanelModalCustomID, Values: map[string]string{"query": "https://www.youtube.com/watch?v=second"}, MessageID: panelID})
 
 	if createCalls != 2 {
 		t.Fatalf("create calls = %d, want one create per modal submit", createCalls)
@@ -953,14 +954,353 @@ func TestHandleMusicPanelModalSubmitCreatesNewEphemeralWhenPreviousDeleteFails(t
 		},
 	}
 
-	b.handleMusicPanelModalSubmit(handle, musicPanelModalData{CustomID: musicPanelModalCustomID, Values: map[string]string{"query": "first"}, MessageID: panelID})
-	b.handleMusicPanelModalSubmit(handle, musicPanelModalData{CustomID: musicPanelModalCustomID, Values: map[string]string{"query": "second"}, MessageID: panelID})
+	b.handleMusicPanelModalSubmit(handle, musicPanelModalData{CustomID: musicPanelModalCustomID, Values: map[string]string{"query": "https://www.youtube.com/watch?v=first"}, MessageID: panelID})
+	b.handleMusicPanelModalSubmit(handle, musicPanelModalData{CustomID: musicPanelModalCustomID, Values: map[string]string{"query": "https://www.youtube.com/watch?v=second"}, MessageID: panelID})
 
 	if deleteCalls != 1 {
 		t.Fatalf("delete calls = %d, want attempted previous delete", deleteCalls)
 	}
 	if createCalls != 2 {
 		t.Fatalf("create calls = %d, want replacement create even when previous delete fails", createCalls)
+	}
+}
+
+func TestHandleMusicPanelKeywordSearchSelectsThenConfirmsStoredURL(t *testing.T) {
+	b := newTestBot()
+	channelID := "channel-1"
+	panelID := "panel-1"
+	b.getMusicPanelConfigFn = func(string) (*models.MusicChannel, error) {
+		return &models.MusicChannel{GuildID: "guild-1", ChannelID: &channelID, PanelMessageID: &panelID, ConfigGeneration: 1, Enabled: true}, nil
+	}
+	b.currentMusicUserVoiceChannelIDFn = func(string, string) string { return "voice-1" }
+	b.searchMusicTracksFn = func(_ context.Context, query string) ([]music.Track, error) {
+		if query != "lofi" {
+			t.Fatalf("search query = %q, want lofi", query)
+		}
+		return []music.Track{
+			{URL: "https://www.youtube.com/watch?v=one", Title: "one", Duration: "3:00", Uploader: "uploader"},
+			{URL: "https://www.youtube.com/watch?v=two", Title: "two", Duration: "4:00", Uploader: "uploader"},
+		}, nil
+	}
+	confirmDeferred := false
+	var resolvedQuery string
+	b.resolveMusicTrackFn = func(_ context.Context, req musicResolveRequest) (music.Track, error) {
+		if !confirmDeferred {
+			t.Fatal("confirm resolved selected URL before deferred update acknowledgement")
+		}
+		resolvedQuery = req.Query
+		return music.Track{URL: req.Query, Title: "resolved selected"}, nil
+	}
+	manager := music.NewSessionManager(nil)
+	b.musicSessionManager = manager
+	b.enqueueMusicTrackFn = func(ctx context.Context, guildID string, track music.Track) error {
+		return manager.Enqueue(ctx, guildID, track)
+	}
+
+	handle := commandInteractionHandle{
+		guildID:   "guild-1",
+		channelID: channelID,
+		inner:     &discordInteraction{Member: &discordMember{User: &discordUser{ID: "user-1"}}},
+	}
+	var deferred bool
+	handle.respondMessageSpecFn = func(_ discordMessageSpec, responseType commandInteractionResponseType) error {
+		if responseType == commandInteractionResponseDeferredMessage {
+			deferred = true
+			return nil
+		}
+		t.Fatalf("unexpected modal response type %s", responseType)
+		return nil
+	}
+	var searchSpec discordMessageSpec
+	handle.followupDiscordSpecFn = func(spec discordMessageSpec) (*discordMessage, error) {
+		searchSpec = spec
+		return &discordMessage{ID: "search-message-1"}, nil
+	}
+
+	b.handleMusicPanelModalSubmit(handle, musicPanelModalData{CustomID: musicPanelModalCustomID, Values: map[string]string{"query": "lofi"}, MessageID: panelID})
+	if !deferred {
+		t.Fatal("expected keyword modal submit to defer before search followup")
+	}
+	if len(manager.Snapshot("guild-1").Queue) != 0 {
+		t.Fatal("keyword search must not enqueue before confirm")
+	}
+	if len(searchSpec.Components) != 2 || searchSpec.Components[0].StringSelect == nil || !searchSpec.Components[1].Buttons[0].Disabled {
+		t.Fatalf("unexpected initial search spec: %+v", searchSpec.Components)
+	}
+
+	sessionID := strings.TrimPrefix(searchSpec.Components[0].StringSelect.CustomID, musicPanelSearchSelectPrefix)
+	componentHandle := handle
+	componentHandle.respondMessageSpecFn = func(spec discordMessageSpec, responseType commandInteractionResponseType) error {
+		switch responseType {
+		case commandInteractionResponseUpdateMessage:
+			searchSpec = spec
+		case commandInteractionResponseDeferredUpdateMessage:
+			confirmDeferred = true
+		default:
+			t.Fatalf("component response type = %s", responseType)
+		}
+		return nil
+	}
+	b.handleMusicPanelComponent(componentHandle, musicPanelComponentData{CustomID: musicPanelSearchSelectPrefix + sessionID, Values: []string{"1"}, MessageID: "search-message-1"})
+	if searchSpec.Components[1].Buttons[0].Disabled || !strings.Contains(searchSpec.Embeds[0].Description, "two") {
+		t.Fatalf("selected search spec = %+v", searchSpec)
+	}
+
+	updatedOriginal := false
+	componentHandle.updateOriginalResponseFn = func(spec discordMessageSpec) (*discordMessage, error) {
+		updatedOriginal = true
+		searchSpec = spec
+		return &discordMessage{ID: "search-message-1"}, nil
+	}
+
+	b.handleMusicPanelComponent(componentHandle, musicPanelComponentData{CustomID: musicPanelSearchConfirmPrefix + sessionID, MessageID: "search-message-1"})
+	if resolvedQuery != "https://www.youtube.com/watch?v=two" {
+		t.Fatalf("confirm resolved query = %q, want selected URL", resolvedQuery)
+	}
+	if !updatedOriginal {
+		t.Fatal("confirm should update original response after deferred acknowledgement")
+	}
+	if b.musicPanelSearchSession(sessionID) != nil {
+		t.Fatal("confirm should discard search session")
+	}
+}
+
+func TestHandleMusicPanelKeywordSearchNoResultsAndCancel(t *testing.T) {
+	b := newTestBot()
+	channelID := "channel-1"
+	panelID := "panel-1"
+	b.getMusicPanelConfigFn = func(string) (*models.MusicChannel, error) {
+		return &models.MusicChannel{GuildID: "guild-1", ChannelID: &channelID, PanelMessageID: &panelID, ConfigGeneration: 1, Enabled: true}, nil
+	}
+	b.currentMusicUserVoiceChannelIDFn = func(string, string) string { return "voice-1" }
+	b.searchMusicTracksFn = func(context.Context, string) ([]music.Track, error) { return nil, nil }
+
+	handle := commandInteractionHandle{
+		guildID:   "guild-1",
+		channelID: channelID,
+		inner:     &discordInteraction{Member: &discordMember{User: &discordUser{ID: "user-1"}}},
+	}
+	var responseTypes []commandInteractionResponseType
+	handle.respondMessageSpecFn = func(discordMessageSpec, commandInteractionResponseType) error { return nil }
+	var searchSpec discordMessageSpec
+	handle.followupDiscordSpecFn = func(spec discordMessageSpec) (*discordMessage, error) {
+		searchSpec = spec
+		return &discordMessage{ID: "search-message-2"}, nil
+	}
+	b.handleMusicPanelModalSubmit(handle, musicPanelModalData{CustomID: musicPanelModalCustomID, Values: map[string]string{"query": "missing"}, MessageID: panelID})
+	if len(searchSpec.Components) != 1 || len(searchSpec.Components[0].Buttons) != 2 || searchSpec.Components[0].Buttons[0].Label != "키워드 변경" {
+		t.Fatalf("unexpected no-result spec: %+v", searchSpec)
+	}
+	sessionID := strings.TrimPrefix(searchSpec.Components[0].Buttons[1].CustomID, musicPanelSearchCancelPrefix)
+	deleted := false
+	componentHandle := handle
+	componentHandle.respondMessageSpecFn = func(_ discordMessageSpec, responseType commandInteractionResponseType) error {
+		responseTypes = append(responseTypes, responseType)
+		return nil
+	}
+	componentHandle.deleteOriginalResponseFn = func() error {
+		if len(responseTypes) == 0 || responseTypes[len(responseTypes)-1] != commandInteractionResponseDeferredUpdateMessage {
+			t.Fatal("cancel should defer the component update before deleting the original response")
+		}
+		deleted = true
+		return nil
+	}
+	b.handleMusicPanelComponent(componentHandle, musicPanelComponentData{CustomID: musicPanelSearchCancelPrefix + sessionID, MessageID: "search-message-2"})
+	if !deleted {
+		t.Fatal("cancel should best-effort delete original response")
+	}
+	if b.musicPanelSearchSession(sessionID) != nil {
+		t.Fatal("cancel should discard search session")
+	}
+}
+
+func TestHandleMusicPanelKeywordSearchCancelDiscardsWhenDeferFails(t *testing.T) {
+	b := newTestBot()
+	channelID := "channel-1"
+	panelID := "panel-1"
+	b.getMusicPanelConfigFn = func(string) (*models.MusicChannel, error) {
+		return &models.MusicChannel{GuildID: "guild-1", ChannelID: &channelID, PanelMessageID: &panelID, ConfigGeneration: 1, Enabled: true}, nil
+	}
+	session := &musicPanelSearchSession{
+		id:             "search-cancel-fail",
+		guildID:        "guild-1",
+		panelMessageID: panelID,
+		userID:         "user-1",
+		keyword:        "missing",
+		messageID:      "search-message-2",
+		results:        []music.Track{{Title: "Song", URL: "https://www.youtube.com/watch?v=ok"}},
+		selectedIndex:  0,
+	}
+	b.storeMusicPanelSearchSession(session)
+
+	deleted := false
+	handle := commandInteractionHandle{
+		guildID:   "guild-1",
+		channelID: "channel-1",
+		inner:     &discordInteraction{Member: &discordMember{User: &discordUser{ID: "user-1"}}},
+		respondMessageSpecFn: func(discordMessageSpec, commandInteractionResponseType) error {
+			return errors.New("defer failed")
+		},
+		deleteOriginalResponseFn: func() error {
+			deleted = true
+			return nil
+		},
+	}
+
+	b.handleMusicPanelComponent(handle, musicPanelComponentData{CustomID: musicPanelSearchCancelPrefix + session.id, MessageID: session.messageID})
+	if b.musicPanelSearchSession(session.id) != nil {
+		t.Fatal("cancel should discard search session even when deferred acknowledgement fails")
+	}
+	if !deleted {
+		t.Fatal("cancel should still attempt best-effort delete when deferred acknowledgement fails")
+	}
+}
+
+func TestHandleMusicPanelKeywordSearchErrorShowsChangeAndCancelOnly(t *testing.T) {
+	b := newTestBot()
+	channelID := "channel-1"
+	panelID := "panel-1"
+	b.getMusicPanelConfigFn = func(string) (*models.MusicChannel, error) {
+		return &models.MusicChannel{GuildID: "guild-1", ChannelID: &channelID, PanelMessageID: &panelID, ConfigGeneration: 1, Enabled: true}, nil
+	}
+	b.currentMusicUserVoiceChannelIDFn = func(string, string) string { return "voice-1" }
+	b.searchMusicTracksFn = func(context.Context, string) ([]music.Track, error) { return nil, errors.New("search failed") }
+
+	handle := commandInteractionHandle{
+		guildID:   "guild-1",
+		channelID: channelID,
+		inner:     &discordInteraction{Member: &discordMember{User: &discordUser{ID: "user-1"}}},
+	}
+	handle.respondMessageSpecFn = func(discordMessageSpec, commandInteractionResponseType) error { return nil }
+	var searchSpec discordMessageSpec
+	handle.followupDiscordSpecFn = func(spec discordMessageSpec) (*discordMessage, error) {
+		searchSpec = spec
+		return &discordMessage{ID: "search-message-error"}, nil
+	}
+	b.handleMusicPanelModalSubmit(handle, musicPanelModalData{CustomID: musicPanelModalCustomID, Values: map[string]string{"query": "broken"}, MessageID: panelID})
+	if len(searchSpec.Components) != 1 || len(searchSpec.Components[0].Buttons) != 2 || strings.Contains(searchSpec.Embeds[0].Description, "search failed") {
+		t.Fatalf("unexpected search-error spec: %+v", searchSpec)
+	}
+}
+
+func TestHandleMusicPanelKeywordChangeReplacesSameEphemeralWithNewSession(t *testing.T) {
+	b := newTestBot()
+	channelID := "channel-1"
+	panelID := "panel-1"
+	b.getMusicPanelConfigFn = func(string) (*models.MusicChannel, error) {
+		return &models.MusicChannel{GuildID: "guild-1", ChannelID: &channelID, PanelMessageID: &panelID, ConfigGeneration: 1, Enabled: true}, nil
+	}
+	b.currentMusicUserVoiceChannelIDFn = func(string, string) string { return "voice-1" }
+	searches := []string{}
+	replacementDeferred := false
+	b.searchMusicTracksFn = func(_ context.Context, query string) ([]music.Track, error) {
+		if query == "second" && !replacementDeferred {
+			t.Fatal("replacement search started before deferred update acknowledgement")
+		}
+		searches = append(searches, query)
+		return []music.Track{{URL: "https://www.youtube.com/watch?v=" + query, Title: query}}, nil
+	}
+	handle := commandInteractionHandle{
+		guildID:   "guild-1",
+		channelID: channelID,
+		inner:     &discordInteraction{Member: &discordMember{User: &discordUser{ID: "user-1"}}},
+	}
+	handle.respondMessageSpecFn = func(discordMessageSpec, commandInteractionResponseType) error { return nil }
+	var searchSpec discordMessageSpec
+	handle.followupDiscordSpecFn = func(spec discordMessageSpec) (*discordMessage, error) {
+		searchSpec = spec
+		return &discordMessage{ID: "search-message-3"}, nil
+	}
+	b.handleMusicPanelModalSubmit(handle, musicPanelModalData{CustomID: musicPanelModalCustomID, Values: map[string]string{"query": "first"}, MessageID: panelID})
+	firstSessionID := strings.TrimPrefix(searchSpec.Components[0].StringSelect.CustomID, musicPanelSearchSelectPrefix)
+
+	componentHandle := handle
+	componentHandle.respondModalSpecFn = func(spec discordModalSpec) error {
+		if spec.CustomID != musicPanelSearchModalPrefix+firstSessionID {
+			t.Fatalf("change modal custom id = %q", spec.CustomID)
+		}
+		return nil
+	}
+	b.handleMusicPanelComponent(componentHandle, musicPanelComponentData{CustomID: musicPanelSearchChangePrefix + firstSessionID, MessageID: "search-message-3"})
+
+	componentHandle.respondMessageSpecFn = func(spec discordMessageSpec, responseType commandInteractionResponseType) error {
+		switch responseType {
+		case commandInteractionResponseDeferredUpdateMessage:
+			replacementDeferred = true
+		case commandInteractionResponseUpdateMessage:
+			searchSpec = spec
+		default:
+			t.Fatalf("replacement response type = %s", responseType)
+		}
+		return nil
+	}
+	b.handleMusicPanelModalSubmit(componentHandle, musicPanelModalData{CustomID: musicPanelSearchModalPrefix + firstSessionID, Values: map[string]string{"query": "second"}, MessageID: "search-message-3"})
+	secondSessionID := strings.TrimPrefix(searchSpec.Components[0].StringSelect.CustomID, musicPanelSearchSelectPrefix)
+	if firstSessionID == secondSessionID {
+		t.Fatal("keyword replacement should issue fresh session custom IDs")
+	}
+	if b.musicPanelSearchSession(firstSessionID) != nil || b.musicPanelSearchSession(secondSessionID) == nil {
+		t.Fatal("keyword replacement should discard old session and store replacement")
+	}
+	if strings.Join(searches, ",") != "first,second" {
+		t.Fatalf("searches = %v", searches)
+	}
+}
+
+func TestHandleMusicPanelKeywordSearchStaleDiscardsSession(t *testing.T) {
+	b := newTestBot()
+	channelID := "channel-1"
+	panelID := "panel-1"
+	b.getMusicPanelConfigFn = func(string) (*models.MusicChannel, error) {
+		return &models.MusicChannel{GuildID: "guild-1", ChannelID: &channelID, PanelMessageID: &panelID, ConfigGeneration: 1, Enabled: true}, nil
+	}
+	session := &musicPanelSearchSession{
+		id:             "session-1",
+		guildID:        "guild-1",
+		panelMessageID: panelID,
+		userID:         "user-1",
+		results:        []music.Track{{URL: "https://www.youtube.com/watch?v=one", Title: "one"}},
+		selectedIndex:  -1,
+		messageID:      "search-message-good",
+	}
+	b.storeMusicPanelSearchSession(session)
+	handle := commandInteractionHandle{
+		guildID:   "guild-1",
+		channelID: channelID,
+		inner:     &discordInteraction{Member: &discordMember{User: &discordUser{ID: "user-1"}}},
+	}
+	var description string
+	handle.respondMessageSpecFn = func(spec discordMessageSpec, responseType commandInteractionResponseType) error {
+		if responseType != commandInteractionResponseUpdateMessage {
+			t.Fatalf("stale response type = %s", responseType)
+		}
+		description = spec.Embeds[0].Description
+		return nil
+	}
+	b.handleMusicPanelComponent(handle, musicPanelComponentData{CustomID: musicPanelSearchSelectPrefix + session.id, Values: []string{"0"}, MessageID: "wrong-message"})
+	if b.musicPanelSearchSession(session.id) != nil {
+		t.Fatal("stale interaction should discard session")
+	}
+	if !strings.Contains(description, "다시 시작") {
+		t.Fatalf("stale description = %q", description)
+	}
+}
+func TestMusicPanelSearchSessionExpires(t *testing.T) {
+	b := newTestBot()
+	session := &musicPanelSearchSession{
+		id:        "expired-search",
+		guildID:   "guild-1",
+		userID:    "user-1",
+		results:   []music.Track{{URL: "https://www.youtube.com/watch?v=one", Title: "one"}},
+		expiresAt: time.Now().Add(-time.Second),
+	}
+	b.storeMusicPanelSearchSession(session)
+
+	if got := b.musicPanelSearchSession(session.id); got != nil {
+		t.Fatalf("expected expired search session to be pruned, got %+v", got)
+	}
+	if _, ok := b.musicPanelSearchSessions[session.id]; ok {
+		t.Fatal("expired search session remained in the store")
 	}
 }
 

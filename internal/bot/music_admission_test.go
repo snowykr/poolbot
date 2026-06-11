@@ -30,6 +30,18 @@ func TestMusicPanelAdmissionReportsQueueFullAfterFinalEnqueueRace(t *testing.T) 
 		t.Fatalf("admission error description = %q, want queue-full message", description)
 	}
 }
+
+func TestFilterPlayableMusicTracksDropsLiveOnly(t *testing.T) {
+	tracks := []music.Track{
+		{Title: "ok", Duration: "3:00"},
+		{Title: "live", IsLive: true},
+		{Title: "long finite", Duration: "2:00:01"},
+	}
+	filtered := filterPlayableMusicTracks(tracks)
+	if len(filtered) != 2 || filtered[0].Title != "ok" || filtered[1].Title != "long finite" {
+		t.Fatalf("filtered tracks = %+v, want playable non-live tracks", filtered)
+	}
+}
 func TestMusicURLPredicateAcceptsOnlyPlainYouTubeURL(t *testing.T) {
 	accepted := []string{
 		"https://www.youtube.com/watch?v=track",

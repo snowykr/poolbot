@@ -40,6 +40,8 @@ type Bot struct {
 	musicPanelRefreshSuppressionsMux sync.Mutex
 	musicPanelEphemerals             map[musicPanelEphemeralKey]*musicPanelEphemeralRecord
 	musicPanelEphemeralsMux          sync.Mutex
+	musicPanelSearchSessions         map[string]*musicPanelSearchSession
+	musicPanelSearchSessionsMux      sync.Mutex
 	persistentDataRecoveries         map[string]*persistentDataRecoveryState
 	persistentDataRecoveriesMux      sync.Mutex
 	timerQueueRecoveries             map[string]*timerQueueRecoveryState
@@ -57,6 +59,8 @@ type Bot struct {
 	musicSessionManagerMux           sync.Mutex
 	musicMetadataResolutionMux       sync.Mutex
 	musicMetadataResolutions         map[string]int
+	musicDownloadSpoolMux            sync.Mutex
+	musicDownloadSpools              map[string]int
 	voiceFeatureShutdownMux          sync.RWMutex
 	voiceFeaturesStopping            bool
 	ttsChannelConfigCache            *ttsChannelConfigCache
@@ -170,6 +174,7 @@ type Bot struct {
 	newMusicVoiceAdapterFn                                   func() voiceAdapter
 	newTTSSynthClientFn                                      func() ttsSynthClient
 	resolveMusicTrackFn                                      func(ctx context.Context, req musicResolveRequest) (music.Track, error)
+	searchMusicTracksFn                                      func(ctx context.Context, query string) ([]music.Track, error)
 	currentMusicUserVoiceChannelIDFn                         func(guildID, userID string) string
 	enqueueMusicTrackFn                                      func(ctx context.Context, guildID string, track music.Track) error
 	playMusicTrackFn                                         func(ctx context.Context, track music.Track) error
