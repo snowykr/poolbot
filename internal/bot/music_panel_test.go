@@ -16,9 +16,11 @@ import (
 
 func TestRenderMusicPanelMessagePlaying(t *testing.T) {
 	snapshot := music.SessionSnapshot{
-		Current:         &music.Track{Title: "Song", URL: "https://example.com/song", Thumbnail: "https://example.com/thumb.jpg", Duration: "3:21", Uploader: "artist", RequestedByID: "user-1"},
-		Queue:           []music.Track{{Title: "Next song", Duration: "4:00", Uploader: "artist 2", RequestedBy: "tester", QueueItemID: "q-2"}},
-		QueueGeneration: 7,
+		Current:               &music.Track{Title: "Song", URL: "https://example.com/song", Thumbnail: "https://example.com/thumb.jpg", Duration: "3:21", Uploader: "artist", RequestedByID: "user-1"},
+		Queue:                 []music.Track{{Title: "Next song", Duration: "4:00", Uploader: "artist 2", RequestedBy: "tester", QueueItemID: "q-2"}},
+		QueueGeneration:       7,
+		CurrentStartedAt:      time.Unix(1710000000, 0),
+		CurrentEstimatedEndAt: time.Unix(1710000201, 0),
 	}
 	spec := renderMusicPanelMessage(snapshot)
 	if len(spec.Embeds) != 1 || spec.Embeds[0].URL != "https://example.com/song" || spec.Embeds[0].Thumbnail != "https://example.com/thumb.jpg" {
@@ -27,8 +29,27 @@ func TestRenderMusicPanelMessagePlaying(t *testing.T) {
 	if len(spec.Components) != 3 {
 		t.Fatalf("component rows = %d, want 3", len(spec.Components))
 	}
-	if len(spec.Embeds[0].Fields) != 4 {
-		t.Fatalf("embed fields = %d, want 4", len(spec.Embeds[0].Fields))
+	if len(spec.Embeds[0].Fields) != 6 {
+		t.Fatalf("embed fields = %d, want 6", len(spec.Embeds[0].Fields))
+	}
+	expectedFields := []struct {
+		name  string
+		value string
+	}{
+		{name: "길이", value: "3:21"},
+		{name: "업로더", value: "artist"},
+		{name: "신청자", value: "<@user-1>"},
+		{name: "대기열", value: "1곡"},
+		{name: "시작 시간", value: "<t:1710000000:t>"},
+		{name: "예상 종료 시간", value: "<t:1710000201:t>"},
+	}
+	for i, expected := range expectedFields {
+		if got := spec.Embeds[0].Fields[i].Name; got != expected.name {
+			t.Fatalf("field[%d].Name = %q, want %q", i, got, expected.name)
+		}
+		if got := spec.Embeds[0].Fields[i].Value; got != expected.value {
+			t.Fatalf("field[%d].Value = %q, want %q", i, got, expected.value)
+		}
 	}
 	if len(spec.Components[0].Buttons) != 4 {
 		t.Fatalf("control buttons = %d, want 4", len(spec.Components[0].Buttons))
@@ -51,6 +72,66 @@ func TestRenderMusicPanelMessagePlaying(t *testing.T) {
 	}
 	if got := queueSelect.Options[0].Value; got != "7:q-2" {
 		t.Fatalf("queue option value = %q, want generation + queue item id", got)
+	}
+}
+func TestRenderMusicPanelMessagePlaybackTimeFallbacks(t *testing.T) {
+	startedAt := time.Unix(1710000000, 0)
+	endAt := time.Unix(1710000201, 0)
+	tests := []struct {
+		name          string
+		snapshot      music.SessionSnapshot
+		wantStarted   string
+		wantEstimated string
+	}{
+		{
+			name: "zero times",
+			snapshot: music.SessionSnapshot{
+				Current: &music.Track{Title: "Song", Duration: "3:21"},
+			},
+			wantStarted:   "--",
+			wantEstimated: "--",
+		},
+		{
+			name: "zero estimated end",
+			snapshot: music.SessionSnapshot{
+				Current:          &music.Track{Title: "Song", Duration: "unknown"},
+				CurrentStartedAt: startedAt,
+			},
+			wantStarted:   "<t:1710000000:t>",
+			wantEstimated: "--",
+		},
+		{
+			name: "paused estimated end",
+			snapshot: music.SessionSnapshot{
+				Current:               &music.Track{Title: "Song", Duration: "3:21"},
+				Paused:                true,
+				CurrentStartedAt:      startedAt,
+				CurrentEstimatedEndAt: endAt,
+			},
+			wantStarted:   "<t:1710000000:t>",
+			wantEstimated: "--",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			spec := renderMusicPanelMessage(tt.snapshot)
+			fields := spec.Embeds[0].Fields
+			if len(fields) != 6 {
+				t.Fatalf("embed fields = %d, want 6", len(fields))
+			}
+			if got := fields[4].Name; got != "시작 시간" {
+				t.Fatalf("start field name = %q, want 시작 시간", got)
+			}
+			if got := fields[4].Value; got != tt.wantStarted {
+				t.Fatalf("start field value = %q, want %q", got, tt.wantStarted)
+			}
+			if got := fields[5].Name; got != "예상 종료 시간" {
+				t.Fatalf("end field name = %q, want 예상 종료 시간", got)
+			}
+			if got := fields[5].Value; got != tt.wantEstimated {
+				t.Fatalf("end field value = %q, want %q", got, tt.wantEstimated)
+			}
+		})
 	}
 }
 
