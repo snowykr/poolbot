@@ -40,12 +40,15 @@ type MetadataCommand struct {
 	Binary         string
 	CommandContext func(context.Context, string, ...string) *exec.Cmd
 }
+
+// MetadataSearchStats describes raw and accepted yt-dlp search payload counts.
 type MetadataSearchStats struct {
 	RawEntryCount           int
 	ValidMetadataCount      int
 	InvalidPayloadDropCount int
 }
 
+// MetadataSearchResult returns validated search metadata with extraction stats.
 type MetadataSearchResult struct {
 	Results []Metadata
 	Stats   MetadataSearchStats

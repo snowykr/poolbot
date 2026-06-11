@@ -109,6 +109,22 @@ class NativeDependencySetupTest(unittest.TestCase):
         self.assertIn("uv venv /opt/yt-dlp --python /usr/bin/python3", dockerfile)
         self.assertIn("uv pip install --python /opt/yt-dlp/bin/python --no-cache --no-deps --require-hashes", dockerfile)
         self.assertIn("yt-dlp --version", dockerfile)
+        self.assertIn("ARG DENO_VERSION=2.5.6", dockerfile)
+        self.assertIn(
+            "ARG DENO_LINUX_X64_SHA256=fd4f6abc1b6a134fa9a4dba56519f1631f44c88e04e4e3e9a8ff5975dfa66e1a",
+            dockerfile,
+        )
+        self.assertIn(
+            "ARG DENO_LINUX_ARM64_SHA256=f5e60ae3dfceb61e5e5a41f22129e40a8bc17f6393b59e75d7ca19ceef32d824",
+            dockerfile,
+        )
+        self.assertIn('amd64) DENO_TARGET="x86_64-unknown-linux-gnu"', dockerfile)
+        self.assertIn('arm64) DENO_TARGET="aarch64-unknown-linux-gnu"', dockerfile)
+        self.assertIn("deno-${DENO_TARGET}.zip", dockerfile)
+        self.assertIn("sha256sum -c -", dockerfile)
+        self.assertIn("deno --version", dockerfile)
+        self.assertNotIn("deno.land/install.sh", dockerfile)
+        self.assertNotIn("curl -fsSL https://deno.land", dockerfile)
 
     def test_installer_is_pinned_and_idempotent(self) -> None:
         installer = self.read("scripts/install_libdave.sh")

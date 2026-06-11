@@ -687,6 +687,18 @@ func (b *Bot) replaceMusicPanelSearchSession(handle commandInteractionHandle, da
 		}
 	}
 
+	if completionMode == "fresh_followup" {
+		loadingMessage, loadingErr := b.sendMusicPanelSearchFollowup(handle, replacement.panelMessageID, renderMusicPanelSearchLoadingMessage(query), false)
+		if loadingErr != nil {
+			b.storeMusicPanelSearchSession(session)
+			b.logMusicPanelInteractionFailure("keyword_change_loading_followup", handle, session, loadingErr)
+			return
+		}
+		if hasMessage(loadingMessage) {
+			replacement.messageID = messageID(loadingMessage)
+		}
+	}
+
 	b.discardMusicPanelSearchSession(session.id)
 
 	ctx, cancel := context.WithTimeout(b.musicCommandContext(), musicMetadataTimeout)
@@ -697,16 +709,24 @@ func (b *Bot) replaceMusicPanelSearchSession(handle commandInteractionHandle, da
 
 	switch completionMode {
 	case "fresh_followup":
-		message, sendErr := b.sendMusicPanelSearchFollowup(handle, replacement.panelMessageID, spec, false)
+		loadingRecord := b.currentMusicPanelSearchEphemeral(handle, replacement.panelMessageID)
+		message, sendErr := b.createMusicPanelSearchFollowupMessage(handle, spec)
 		if sendErr != nil {
-			b.discardMusicPanelSearchSession(replacement.id)
 			b.logMusicPanelInteractionFailure("keyword_change_followup", handle, replacement, sendErr)
 			return
 		}
 		if hasMessage(message) {
 			replacement.messageID = messageID(message)
 		}
+		if key, ok := newMusicPanelEphemeralKey(handle.guildID, replacement.panelMessageID, handle.guildMemberUserID()); ok {
+			b.registerMusicPanelUserEphemeral(key, handle, message)
+		}
 		b.storeMusicPanelSearchSession(replacement)
+		if loadingRecord != nil && loadingRecord.deleteFn != nil {
+			if err := loadingRecord.deleteFn(); err != nil {
+				b.logMusicPanelInteractionFailure("keyword_change_loading_delete", handle, replacement, err)
+			}
+		}
 	default:
 		if handle.updateOriginalResponseFn == nil {
 			b.logMusicPanelInteractionFailure("keyword_change_final_update_unavailable", handle, replacement, fmt.Errorf("interaction original response updater is unavailable"))
@@ -760,6 +780,17 @@ func (b *Bot) sendMusicPanelSearchFollowup(handle commandInteractionHandle, pane
 			}
 		}
 	}
+	message, sendErr := b.createMusicPanelSearchFollowupMessage(handle, spec)
+	if sendErr != nil {
+		return nil, sendErr
+	}
+	if key, ok := newMusicPanelEphemeralKey(handle.guildID, panelMessageID, handle.guildMemberUserID()); ok {
+		b.registerMusicPanelUserEphemeral(key, handle, message)
+	}
+	return message, nil
+}
+
+func (b *Bot) createMusicPanelSearchFollowupMessage(handle commandInteractionHandle, spec discordMessageSpec) (*discordMessage, error) {
 	var (
 		message *discordMessage
 		sendErr error
@@ -774,10 +805,15 @@ func (b *Bot) sendMusicPanelSearchFollowup(handle commandInteractionHandle, pane
 	if sendErr != nil {
 		return nil, sendErr
 	}
-	if key, ok := newMusicPanelEphemeralKey(handle.guildID, panelMessageID, handle.guildMemberUserID()); ok {
-		b.registerMusicPanelUserEphemeral(key, handle, message)
-	}
 	return message, nil
+}
+
+func (b *Bot) currentMusicPanelSearchEphemeral(handle commandInteractionHandle, panelMessageID string) *musicPanelEphemeralRecord {
+	key, ok := newMusicPanelEphemeralKey(handle.guildID, panelMessageID, handle.guildMemberUserID())
+	if !ok {
+		return nil
+	}
+	return b.currentMusicPanelUserEphemeral(key)
 }
 
 func (b *Bot) logMusicPanelInteractionFailure(action string, handle commandInteractionHandle, session *musicPanelSearchSession, err error) {

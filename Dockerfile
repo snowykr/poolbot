@@ -57,13 +57,26 @@ WORKDIR /app
 
 ARG YTDLP_PYPI_VERSION=2026.3.17
 ARG YTDLP_PYPI_SHA256=32992db94303a8a5d211a183f2174834fe7f8c29d83ed2e7a324eae97a8f26d8
+ARG DENO_VERSION=2.5.6
+ARG DENO_LINUX_X64_SHA256=fd4f6abc1b6a134fa9a4dba56519f1631f44c88e04e4e3e9a8ff5975dfa66e1a
+ARG DENO_LINUX_ARM64_SHA256=f5e60ae3dfceb61e5e5a41f22129e40a8bc17f6393b59e75d7ca19ceef32d824
 COPY --from=ghcr.io/astral-sh/uv:0.10.7 /uv /uvx /usr/local/bin/
 ENV PATH="/opt/yt-dlp/bin:$PATH"
 
 
 
 RUN apt-get update && \
-    apt-get install -y --no-install-recommends ca-certificates ffmpeg libstdc++6 python3 && \
+    apt-get install -y --no-install-recommends ca-certificates curl ffmpeg libstdc++6 python3 unzip && \
+    case "$(dpkg --print-architecture)" in \
+        amd64) DENO_TARGET="x86_64-unknown-linux-gnu"; DENO_SHA256="${DENO_LINUX_X64_SHA256}" ;; \
+        arm64) DENO_TARGET="aarch64-unknown-linux-gnu"; DENO_SHA256="${DENO_LINUX_ARM64_SHA256}" ;; \
+        *) echo "unsupported Deno architecture: $(dpkg --print-architecture)" >&2; exit 1 ;; \
+    esac && \
+    curl -fsSL "https://github.com/denoland/deno/releases/download/v${DENO_VERSION}/deno-${DENO_TARGET}.zip" -o /tmp/deno.zip && \
+    echo "${DENO_SHA256}  /tmp/deno.zip" | sha256sum -c - && \
+    unzip -q /tmp/deno.zip -d /usr/local/bin && \
+    rm -f /tmp/deno.zip && \
+    deno --version && \
     uv venv /opt/yt-dlp --python /usr/bin/python3 && \
     printf 'yt-dlp==%s --hash=sha256:%s\n' "${YTDLP_PYPI_VERSION}" "${YTDLP_PYPI_SHA256}" > /tmp/yt-dlp-requirements.txt && \
     uv pip install --python /opt/yt-dlp/bin/python --no-cache --no-deps --require-hashes -r /tmp/yt-dlp-requirements.txt && \

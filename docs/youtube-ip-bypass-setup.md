@@ -319,6 +319,11 @@ PASS condition:
 - no direct YouTube request path is used by PoolBot code for metadata, search,
   or raw stream execution
 
+The Docker runtime image also installs checksum-pinned Deno because current
+`yt-dlp` builds can use a JavaScript runtime for YouTube player/signature
+interpretation. This only satisfies the runtime dependency; it does not bypass
+YouTube bot-verification or cookie challenges.
+
 Docker runtime canary:
 
 ```bash

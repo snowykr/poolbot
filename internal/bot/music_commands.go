@@ -256,14 +256,6 @@ func (b *Bot) searchMusicTracksWithStats(ctx context.Context, req musicSearchReq
 	return musicSearchResult{Tracks: filteredTracks, Stats: stats}, nil
 }
 
-func (b *Bot) searchMusicTracks(ctx context.Context, query string) ([]music.Track, error) {
-	result, err := b.searchMusicTracksWithStats(ctx, musicSearchRequest{Query: query, Source: "unknown"})
-	if err != nil {
-		return nil, err
-	}
-	return result.Tracks, nil
-}
-
 func musicTracksFromMetadata(metadataResults []youtube.Metadata) []music.Track {
 	tracks := make([]music.Track, 0, len(metadataResults))
 	for _, metadata := range metadataResults {
