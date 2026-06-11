@@ -60,7 +60,7 @@ type Bot struct {
 	musicMetadataResolutionMux       sync.Mutex
 	musicMetadataResolutions         map[string]int
 	musicDownloadSpoolMux            sync.Mutex
-	musicDownloadSpools              map[string]int
+	musicDownloadSpools              map[string]int64
 	voiceFeatureShutdownMux          sync.RWMutex
 	voiceFeaturesStopping            bool
 	ttsChannelConfigCache            *ttsChannelConfigCache

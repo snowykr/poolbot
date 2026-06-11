@@ -101,7 +101,7 @@ type SessionManager struct {
 	voiceLifecycle  VoiceLifecycle
 	trackPlayer     TrackPlayer
 	maxQueueSize    int
-	playbackTimeout time.Duration
+	playbackTimeout func(Track) time.Duration
 	eventCallback   SessionEventCallback
 	logCallback     SessionLogCallback
 }
@@ -136,6 +136,8 @@ type sessionPlaybackControl struct {
 }
 
 // NewSessionManager creates a music session manager with optional queue and timeout settings.
+func defaultPlaybackTimeout(Track) time.Duration { return unlimitedPlaybackTime }
+
 func NewSessionManager(playback PlaybackFunc, options ...SessionOption) *SessionManager {
 	if playback == nil {
 		playback = func(context.Context, Track) error { return nil }
@@ -314,7 +316,7 @@ func (m *SessionManager) playLoop(ctx context.Context, guildID string, session *
 			return
 		}
 
-		playCtx, cancel := m.playbackContext(ctx, guildID, session)
+		playCtx, cancel := m.playbackContext(ctx, guildID, session, track)
 		current := track
 		m.mu.Lock()
 		if m.sessions[guildID] != session || session.generation != generation {
@@ -448,12 +450,16 @@ func (m *SessionManager) playLoop(ctx context.Context, guildID string, session *
 	}
 }
 
-func (m *SessionManager) playbackContext(ctx context.Context, guildID string, session *guildSession) (context.Context, context.CancelFunc) {
-	if m.playbackTimeout == unlimitedPlaybackTime {
-		return context.WithCancel(context.WithValue(ctx, playbackControlContextKey{}, &sessionPlaybackControl{manager: m, guildID: guildID, session: session}))
-	}
+func (m *SessionManager) playbackContext(ctx context.Context, guildID string, session *guildSession, track Track) (context.Context, context.CancelFunc) {
 	controlCtx := context.WithValue(ctx, playbackControlContextKey{}, &sessionPlaybackControl{manager: m, guildID: guildID, session: session})
-	return context.WithTimeout(controlCtx, m.playbackTimeout)
+	var timeout time.Duration = unlimitedPlaybackTime
+	if m.playbackTimeout != nil {
+		timeout = m.playbackTimeout(track)
+	}
+	if timeout == unlimitedPlaybackTime {
+		return context.WithCancel(controlCtx)
+	}
+	return context.WithTimeout(controlCtx, timeout)
 }
 
 func (c *sessionPlaybackControl) WaitIfPaused(ctx context.Context) error {

@@ -4,7 +4,6 @@ import "time"
 
 const (
 	defaultMaxQueueSize     = 25
-	defaultPlaybackTimeout  = unlimitedPlaybackTime
 	unlimitedPlaybackTime   = 0
 	unlimitedMusicQueueSize = 0
 )
@@ -19,9 +18,19 @@ func WithMaxQueueSize(size int) SessionOption {
 	}
 }
 
-// WithPlaybackTimeout sets the per-track playback timeout.
+// WithPlaybackTimeout sets a fixed per-track playback timeout.
 func WithPlaybackTimeout(timeout time.Duration) SessionOption {
+	return WithPlaybackTimeoutFunc(func(Track) time.Duration { return timeout })
+}
+
+// WithPlaybackTimeoutFunc sets the per-track playback timeout policy. A zero
+// timeout leaves playback cancel-only, without a total deadline.
+func WithPlaybackTimeoutFunc(timeout func(Track) time.Duration) SessionOption {
 	return func(manager *SessionManager) {
+		if timeout == nil {
+			manager.playbackTimeout = defaultPlaybackTimeout
+			return
+		}
 		manager.playbackTimeout = timeout
 	}
 }

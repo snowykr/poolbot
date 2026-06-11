@@ -15,7 +15,7 @@ func TestMusicTrackPolicyRejectsLiveTrack(t *testing.T) {
 }
 
 func TestMusicTrackPolicyAllowsLongFiniteTrack(t *testing.T) {
-	if err := validateMusicTrackPolicy(music.Track{Duration: "2:00:01"}); err != nil {
+	if err := validateMusicTrackPolicy(music.Track{Duration: "10:00:00"}); err != nil {
 		t.Fatalf("expected long finite track to be allowed, got %v", err)
 	}
 }

@@ -2,56 +2,97 @@ package bot
 
 import (
 	"errors"
+	"fmt"
 	"strings"
 	"sync"
 )
 
-const defaultMusicActiveSpoolLimitPerGuild = 1
+const defaultMusicActiveSpoolMaxBytesPerGuild int64 = 3221225472
 
 var errMusicDownloadSpoolQuotaExceeded = errors.New("music active download spool quota exceeded")
 
-func (b *Bot) reserveMusicDownloadSpoolSlot(guildID string) (func(), error) {
+type musicDownloadSpoolQuota interface {
+	Reserve(bytes int64) error
+	Release()
+}
+
+type noopMusicDownloadSpoolQuota struct{}
+
+func (noopMusicDownloadSpoolQuota) Reserve(int64) error { return nil }
+func (noopMusicDownloadSpoolQuota) Release()            {}
+
+type botMusicDownloadSpoolQuota struct {
+	bot     *Bot
+	guildID string
+	max     int64
+
+	mu       sync.Mutex
+	reserved int64
+	release  sync.Once
+}
+
+func (b *Bot) newMusicDownloadSpoolQuota(guildID string) musicDownloadSpoolQuota {
 	if b == nil {
-		return func() {}, nil
+		return noopMusicDownloadSpoolQuota{}
 	}
 	normalizedGuildID := strings.TrimSpace(guildID)
 	if normalizedGuildID == "" {
-		return func() {}, nil
+		return noopMusicDownloadSpoolQuota{}
 	}
-	limit := b.musicActiveSpoolLimitPerGuild()
-	if limit <= 0 {
-		return func() {}, nil
+	maxBytes := b.musicActiveSpoolMaxBytesPerGuild()
+	if maxBytes <= 0 {
+		return noopMusicDownloadSpoolQuota{}
 	}
-
-	b.musicDownloadSpoolMux.Lock()
-	if b.musicDownloadSpools == nil {
-		b.musicDownloadSpools = make(map[string]int)
-	}
-	if b.musicDownloadSpools[normalizedGuildID] >= limit {
-		b.musicDownloadSpoolMux.Unlock()
-		return nil, errMusicDownloadSpoolQuotaExceeded
-	}
-	b.musicDownloadSpools[normalizedGuildID]++
-	b.musicDownloadSpoolMux.Unlock()
-
-	var releaseOnce sync.Once
-	return func() {
-		releaseOnce.Do(func() {
-			b.musicDownloadSpoolMux.Lock()
-			defer b.musicDownloadSpoolMux.Unlock()
-			remaining := b.musicDownloadSpools[normalizedGuildID] - 1
-			if remaining <= 0 {
-				delete(b.musicDownloadSpools, normalizedGuildID)
-				return
-			}
-			b.musicDownloadSpools[normalizedGuildID] = remaining
-		})
-	}, nil
+	return &botMusicDownloadSpoolQuota{bot: b, guildID: normalizedGuildID, max: maxBytes}
 }
 
-func (b *Bot) musicActiveSpoolLimitPerGuild() int {
-	if b == nil || b.config == nil {
-		return defaultMusicActiveSpoolLimitPerGuild
+func (q *botMusicDownloadSpoolQuota) Reserve(bytes int64) error {
+	if q == nil || q.bot == nil || bytes <= 0 || q.max <= 0 {
+		return nil
 	}
-	return b.config.MusicActiveSpoolLimitPerGuild
+	q.mu.Lock()
+	defer q.mu.Unlock()
+
+	q.bot.musicDownloadSpoolMux.Lock()
+	defer q.bot.musicDownloadSpoolMux.Unlock()
+	if q.bot.musicDownloadSpools == nil {
+		q.bot.musicDownloadSpools = make(map[string]int64)
+	}
+	current := q.bot.musicDownloadSpools[q.guildID]
+	if current+bytes > q.max {
+		return fmt.Errorf("reserve music download spool bytes: %w", errMusicDownloadSpoolQuotaExceeded)
+	}
+	q.bot.musicDownloadSpools[q.guildID] = current + bytes
+	q.reserved += bytes
+	return nil
+}
+
+func (q *botMusicDownloadSpoolQuota) Release() {
+	if q == nil || q.bot == nil {
+		return
+	}
+	q.release.Do(func() {
+		q.mu.Lock()
+		reserved := q.reserved
+		q.reserved = 0
+		q.mu.Unlock()
+		if reserved <= 0 {
+			return
+		}
+		q.bot.musicDownloadSpoolMux.Lock()
+		defer q.bot.musicDownloadSpoolMux.Unlock()
+		remaining := q.bot.musicDownloadSpools[q.guildID] - reserved
+		if remaining <= 0 {
+			delete(q.bot.musicDownloadSpools, q.guildID)
+			return
+		}
+		q.bot.musicDownloadSpools[q.guildID] = remaining
+	})
+}
+
+func (b *Bot) musicActiveSpoolMaxBytesPerGuild() int64 {
+	if b == nil || b.config == nil {
+		return defaultMusicActiveSpoolMaxBytesPerGuild
+	}
+	return b.config.MusicActiveSpoolMaxBytesPerGuild
 }

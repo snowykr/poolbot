@@ -36,9 +36,10 @@ func TestFilterPlayableMusicTracksDropsLiveOnly(t *testing.T) {
 		{Title: "ok", Duration: "3:00"},
 		{Title: "live", IsLive: true},
 		{Title: "long finite", Duration: "2:00:01"},
+		{Title: "ten hour finite", Duration: "10:00:00"},
 	}
 	filtered := filterPlayableMusicTracks(tracks)
-	if len(filtered) != 2 || filtered[0].Title != "ok" || filtered[1].Title != "long finite" {
+	if len(filtered) != 3 || filtered[0].Title != "ok" || filtered[1].Title != "long finite" || filtered[2].Title != "ten hour finite" {
 		t.Fatalf("filtered tracks = %+v, want playable non-live tracks", filtered)
 	}
 }

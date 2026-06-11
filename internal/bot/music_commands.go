@@ -502,14 +502,7 @@ func (b *Bot) playMusicTrackWithConnection(ctx context.Context, conn music.Voice
 		logger.Warn("event=%q action=%q outcome=%q guild_id=%q voice_channel_id=%q queue_item_id=%q track_url_fingerprint=%q error=%q", "music_playback", "start_stream", "failure", track.GuildID, track.VoiceChannelID, track.QueueItemID, musicQueryFingerprint(track.URL), sanitizeMusicCommandErrorForLog(err, track.URL))
 		return err
 	}
-	releaseSpoolSlot, err := b.reserveMusicDownloadSpoolSlot(track.GuildID)
-	if err != nil {
-		_ = stream.Close()
-		logger.Warn("event=%q action=%q outcome=%q guild_id=%q voice_channel_id=%q queue_item_id=%q track_url_fingerprint=%q error=%q", "music_playback", "reserve_spool", "failure", track.GuildID, track.VoiceChannelID, track.QueueItemID, musicQueryFingerprint(track.URL), sanitizeMusicCommandErrorForLog(err, track.URL))
-		return err
-	}
-	defer releaseSpoolSlot()
-	spool, err := startMusicDownloadSpool(ctx, stream)
+	spool, err := startMusicDownloadSpool(ctx, stream, b.newMusicDownloadSpoolQuota(track.GuildID))
 	if err != nil {
 		_ = stream.Close()
 		logger.Warn("event=%q action=%q outcome=%q guild_id=%q voice_channel_id=%q queue_item_id=%q track_url_fingerprint=%q error=%q", "music_playback", "start_spool", "failure", track.GuildID, track.VoiceChannelID, track.QueueItemID, musicQueryFingerprint(track.URL), sanitizeMusicCommandErrorForLog(err, track.URL))

@@ -21,6 +21,12 @@ func TestEnvExampleDocumentsYtDlpProxy(t *testing.T) {
 	if !strings.Contains(env, "YTDLP_PROXY=") {
 		t.Fatalf(".env.example does not include YTDLP_PROXY")
 	}
+	if !strings.Contains(env, "MUSIC_ACTIVE_SPOOL_MAX_BYTES_PER_GUILD=3221225472") {
+		t.Fatalf(".env.example does not include MUSIC_ACTIVE_SPOOL_MAX_BYTES_PER_GUILD default")
+	}
+	if !strings.Contains(env, "MUSIC_PLAYBACK_TIMEOUT_GRACE=10m") {
+		t.Fatalf(".env.example does not include MUSIC_PLAYBACK_TIMEOUT_GRACE default")
+	}
 	if !strings.Contains(env, "# YTDLP_PROXY=socks5h://127.0.0.1:18081") {
 		t.Fatalf(".env.example does not document the loopback SOCKS proxy example")
 	}
