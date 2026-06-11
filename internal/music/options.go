@@ -20,18 +20,24 @@ func WithMaxQueueSize(size int) SessionOption {
 
 // WithPlaybackTimeout sets a fixed per-track playback timeout.
 func WithPlaybackTimeout(timeout time.Duration) SessionOption {
-	return WithPlaybackTimeoutFunc(func(Track) time.Duration { return timeout })
+	return func(manager *SessionManager) {
+		manager.playbackTimeout = func(Track) time.Duration { return timeout }
+		manager.playbackTimeoutAdjustsResume = false
+	}
 }
 
 // WithPlaybackTimeoutFunc sets the per-track playback timeout policy. A zero
-// timeout leaves playback cancel-only, without a total deadline.
+// timeout leaves playback cancel-only, without a total deadline. Retry attempts
+// subtract their resume offset from finite policy timeouts.
 func WithPlaybackTimeoutFunc(timeout func(Track) time.Duration) SessionOption {
 	return func(manager *SessionManager) {
 		if timeout == nil {
 			manager.playbackTimeout = defaultPlaybackTimeout
+			manager.playbackTimeoutAdjustsResume = false
 			return
 		}
 		manager.playbackTimeout = timeout
+		manager.playbackTimeoutAdjustsResume = true
 	}
 }
 

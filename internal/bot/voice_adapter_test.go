@@ -155,6 +155,20 @@ func TestTTSVoiceAdapterUsesDisgoManagerWhenAvailable(t *testing.T) {
 	}
 }
 
+func TestDisgoWrappedVoiceConnectionPreservesRecoverableTransportError(t *testing.T) {
+	sendErr := &disgovoice.RecoverableVoiceTransportError{Op: "udp_write", Err: errors.New("udp closed")}
+	conn := &disgoWrappedVoiceConnection{inner: &recordingDisgoConnection{sendErr: sendErr}}
+
+	err := conn.SendOpusFrame(context.Background(), []byte{0x01})
+	var recoverable *disgovoice.RecoverableVoiceTransportError
+	if !errors.As(err, &recoverable) {
+		t.Fatalf("expected recoverable transport wrapper through adapter, got %T %[1]v", err)
+	}
+	if recoverable.Op != "udp_write" {
+		t.Fatalf("recoverable Op = %q, want udp_write", recoverable.Op)
+	}
+}
+
 func TestHandleReadyEventInitializesDisgoVoiceManager(t *testing.T) {
 	b := newTestBot()
 	caches := disgocache.New()
@@ -274,6 +288,7 @@ type recordingDisgoConnection struct {
 	delaySpeaking bool
 	snapshot      disgovoice.PlaybackObservabilitySnapshot
 	resetCalls    int
+	sendErr       error
 }
 
 func (c *recordingDisgoConnection) GuildID() string {
@@ -292,7 +307,7 @@ func (c *recordingDisgoConnection) ChannelID() string {
 
 func (c *recordingDisgoConnection) Speaking(bool) error { return nil }
 
-func (c *recordingDisgoConnection) SendOpusFrame(context.Context, []byte) error { return nil }
+func (c *recordingDisgoConnection) SendOpusFrame(context.Context, []byte) error { return c.sendErr }
 
 func (c *recordingDisgoConnection) PendingOpusFrames() int {
 	if c == nil {

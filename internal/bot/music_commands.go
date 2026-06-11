@@ -491,8 +491,9 @@ func (b *Bot) playMusicTrack(ctx context.Context, track music.Track) (err error)
 }
 
 func (b *Bot) playMusicTrackWithConnection(ctx context.Context, conn music.VoiceConnection, track music.Track) (err error) {
+	streamReq := musicStreamRequestForTrack(ctx, track)
 	logger.Info("event=%q action=%q outcome=%q guild_id=%q voice_channel_id=%q queue_item_id=%q track_title=%q track_url_fingerprint=%q", "music_playback", "prepare_track", "start", track.GuildID, track.VoiceChannelID, track.QueueItemID, track.Title, musicQueryFingerprint(track.URL))
-	args, err := youtube.BuildStreamArgs(youtube.StreamRequest{URL: track.URL, Bitrate: musicStreamBitrateKbps})
+	args, err := youtube.BuildStreamArgs(streamReq)
 	if err != nil {
 		logger.Warn("event=%q action=%q outcome=%q guild_id=%q voice_channel_id=%q queue_item_id=%q track_url_fingerprint=%q error=%q", "music_playback", "build_stream_args", "failure", track.GuildID, track.VoiceChannelID, track.QueueItemID, musicQueryFingerprint(track.URL), sanitizeMusicCommandErrorForLog(err, track.URL))
 		return err
@@ -545,6 +546,11 @@ func (b *Bot) playMusicTrackWithConnection(ctx context.Context, conn music.Voice
 		return fmt.Errorf("music voice connection adapter is unavailable")
 	}
 	return sendMusicOggOpus(ctx, botConn.botVoiceConnection(), opus)
+}
+
+func musicStreamRequestForTrack(ctx context.Context, track music.Track) youtube.StreamRequest {
+	attempt, _ := music.PlaybackAttemptFromContext(ctx)
+	return youtube.StreamRequest{URL: track.URL, Bitrate: musicStreamBitrateKbps, SeekMS: attempt.ResumeMS}
 }
 
 func musicDownloadStartupPrebufferBytes(bitrateKbps int) int64 {

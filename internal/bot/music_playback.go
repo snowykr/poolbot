@@ -11,6 +11,8 @@ import (
 
 	"poolbot/internal/logger"
 
+	"poolbot/internal/disgovoice"
+
 	"poolbot/internal/music"
 )
 
@@ -45,6 +47,42 @@ func currentMusicPlaybackFrameWait() func(context.Context, time.Duration) error 
 	musicPlaybackFrameWaitMu.RLock()
 	defer musicPlaybackFrameWaitMu.RUnlock()
 	return musicPlaybackFrameWait
+}
+
+func musicResumeMSFromSentPackets(sentPackets int) int {
+	if sentPackets <= 0 {
+		return 0
+	}
+	playedMS := int((time.Duration(sentPackets) * musicPlaybackFrameDuration).Milliseconds())
+	resumeMS := playedMS - 3000
+	if resumeMS < 0 {
+		return 0
+	}
+	return resumeMS
+}
+
+func musicRecoverablePlaybackError(ctx context.Context, sentPackets int, err error) error {
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return ctxErr
+	}
+	if !disgovoice.IsRecoverableVoiceTransportSendError(err) {
+		return err
+	}
+	var transportErr *disgovoice.RecoverableVoiceTransportError
+	classification := "voice_transport"
+	if errors.As(err, &transportErr) && strings.TrimSpace(transportErr.Op) != "" {
+		classification = transportErr.Op
+	}
+	attempt, _ := music.PlaybackAttemptFromContext(ctx)
+	resumeMS := musicResumeMSFromSentPackets(sentPackets)
+	logger.Warn("event=%q action=%q outcome=%q classification=%q sent_packets=%q resume_from_ms=%q resume_attempt=%q error=%q", "music_playback", "classify_transport_failure", "recoverable", classification, fmt.Sprintf("%d", sentPackets), fmt.Sprintf("%d", resumeMS), fmt.Sprintf("%d", attempt.ResumeAttempt), err.Error())
+	return &music.RecoverableTransportPlaybackError{
+		SentPackets:    sentPackets,
+		ResumeMS:       resumeMS,
+		ResumeAttempt:  attempt.ResumeAttempt,
+		Classification: classification,
+		Err:            err,
+	}
 }
 
 func (b *Bot) runMusicPlayback(ctx context.Context, req musicPlaybackRequest) error {
@@ -116,7 +154,7 @@ func sendMusicOggOpus(ctx context.Context, conn voiceConnection, opusStream io.R
 	for _, packet := range initialPackets {
 		sent, err := sendMusicOpusPacket(ctx, conn, packet, sentPackets, handlesOwnSpeaking, &speaking, &scheduler)
 		if err != nil {
-			return err
+			return musicRecoverablePlaybackError(ctx, sentPackets, err)
 		}
 		if sent {
 			sentPackets++
@@ -125,7 +163,7 @@ func sendMusicOggOpus(ctx context.Context, conn voiceConnection, opusStream io.R
 	for packet := range packetStream {
 		sent, err := sendMusicOpusPacket(ctx, conn, packet, sentPackets, handlesOwnSpeaking, &speaking, &scheduler)
 		if err != nil {
-			return err
+			return musicRecoverablePlaybackError(ctx, sentPackets, err)
 		}
 		if sent {
 			sentPackets++

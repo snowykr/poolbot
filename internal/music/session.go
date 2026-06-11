@@ -64,19 +64,24 @@ type SessionEventCallback func(SessionEvent)
 
 // SessionLogEvent reports operationally relevant music session transitions.
 type SessionLogEvent struct {
-	Event          string
-	Action         string
-	Outcome        string
-	Reason         string
-	GuildID        string
-	VoiceChannelID string
-	QueueItemID    string
-	TrackTitle     string
-	TrackURL       string
-	QueueLen       int
-	HistoryLen     int
-	ClearQueue     bool
-	Error          error
+	Event                string
+	Action               string
+	Outcome              string
+	Reason               string
+	GuildID              string
+	VoiceChannelID       string
+	QueueItemID          string
+	TrackTitle           string
+	TrackURL             string
+	QueueLen             int
+	HistoryLen           int
+	ClearQueue           bool
+	Error                error
+	ResumeFromMS         int
+	SentPackets          int
+	ResumeAttempt        int
+	Classification       string
+	RetryMetadataPresent bool
 }
 
 // SessionLogCallback observes session diagnostic events. It is invoked outside manager locks.
@@ -97,16 +102,17 @@ type SessionSnapshot struct {
 
 // SessionManager owns music playback queues for Discord guilds.
 type SessionManager struct {
-	mu              sync.Mutex
-	sessions        map[string]*guildSession
-	playback        PlaybackFunc
-	voiceLifecycle  VoiceLifecycle
-	trackPlayer     TrackPlayer
-	maxQueueSize    int
-	playbackTimeout func(Track) time.Duration
-	now             func() time.Time
-	eventCallback   SessionEventCallback
-	logCallback     SessionLogCallback
+	mu                           sync.Mutex
+	sessions                     map[string]*guildSession
+	playback                     PlaybackFunc
+	voiceLifecycle               VoiceLifecycle
+	trackPlayer                  TrackPlayer
+	maxQueueSize                 int
+	playbackTimeout              func(Track) time.Duration
+	playbackTimeoutAdjustsResume bool
+	now                          func() time.Time
+	eventCallback                SessionEventCallback
+	logCallback                  SessionLogCallback
 }
 
 type guildSession struct {
@@ -131,6 +137,7 @@ type guildSession struct {
 	history               []Track
 	returnSlot            *Track
 	previousSlot          *Track
+	retrySlot             *playbackAttempt
 	queueGeneration       uint64
 	nextQueueItemNumber   uint64
 }
@@ -262,7 +269,7 @@ func (m *SessionManager) playLoop(ctx context.Context, guildID string, session *
 			}
 			return
 		}
-		track, ok := session.nextTrackLocked()
+		attempt, ok := session.nextTrackLocked()
 		if !ok {
 			conn := session.takeVoiceConnectionLocked()
 			session.prepareTerminalLocked(false)
@@ -276,6 +283,7 @@ func (m *SessionManager) playLoop(ctx context.Context, guildID string, session *
 			}
 			return
 		}
+		track := attempt.Track
 		m.mu.Unlock()
 
 		m.emitLog(SessionLogEvent{
@@ -323,7 +331,7 @@ func (m *SessionManager) playLoop(ctx context.Context, guildID string, session *
 			return
 		}
 
-		playCtx, cancel := m.playbackContext(ctx, guildID, session, track)
+		playCtx, cancel := m.playbackContext(ctx, guildID, session, attempt)
 		current := track
 		m.mu.Lock()
 		if m.sessions[guildID] != session || session.generation != generation {
@@ -333,7 +341,7 @@ func (m *SessionManager) playLoop(ctx context.Context, guildID string, session *
 		}
 		session.current = &current
 		session.currentCancel = cancel
-		session.setCurrentTimingLocked(m.now, track)
+		session.setCurrentTimingLocked(m.now, attempt)
 		event := m.newSessionEventLocked(guildID, session)
 		m.mu.Unlock()
 		m.emitEvent(event)
@@ -384,6 +392,37 @@ func (m *SessionManager) playLoop(ctx context.Context, guildID string, session *
 				m.emitEvent(event)
 			}
 			return
+		}
+		var recoverable *RecoverableTransportPlaybackError
+		if err != nil && !skipped && !previousRequested && m.voiceLifecycle != nil && attempt.ResumeAttempt == 0 && errors.As(err, &recoverable) && finishedTrack != nil {
+			conn := session.takeVoiceConnectionLocked()
+			session.installRetryLocked(*finishedTrack, attempt, recoverable)
+			queueLen := session.queue.len()
+			historyLen := len(session.history)
+			retryLog := SessionLogEvent{
+				Event:                "music_session",
+				Action:               "play_track",
+				Outcome:              "retrying",
+				Reason:               "recoverable_voice_transport",
+				GuildID:              guildID,
+				VoiceChannelID:       track.VoiceChannelID,
+				QueueItemID:          track.QueueItemID,
+				TrackTitle:           track.Title,
+				TrackURL:             track.URL,
+				QueueLen:             queueLen,
+				HistoryLen:           historyLen,
+				ClearQueue:           false,
+				Error:                err,
+				ResumeFromMS:         recoverable.ResumeMS,
+				SentPackets:          recoverable.SentPackets,
+				ResumeAttempt:        attempt.ResumeAttempt + 1,
+				Classification:       recoverable.Classification,
+				RetryMetadataPresent: true,
+			}
+			m.mu.Unlock()
+			m.disconnectVoiceConnection(conn)
+			m.emitLog(retryLog)
+			continue
 		}
 		if finishedTrack != nil && !previousRequested && (err == nil || skipped) {
 			session.addHistoryLocked(*finishedTrack)
@@ -457,16 +496,23 @@ func (m *SessionManager) playLoop(ctx context.Context, guildID string, session *
 	}
 }
 
-func (m *SessionManager) playbackContext(ctx context.Context, guildID string, session *guildSession, track Track) (context.Context, context.CancelFunc) {
+func (m *SessionManager) playbackContext(ctx context.Context, guildID string, session *guildSession, attempt playbackAttempt) (context.Context, context.CancelFunc) {
 	controlCtx := context.WithValue(ctx, playbackControlContextKey{}, &sessionPlaybackControl{manager: m, guildID: guildID, session: session})
+	attemptCtx := context.WithValue(controlCtx, playbackAttemptContextKey{}, attempt.contextValue())
 	var timeout time.Duration = unlimitedPlaybackTime
 	if m.playbackTimeout != nil {
-		timeout = m.playbackTimeout(track)
+		timeout = m.playbackTimeout(attempt.Track)
+	}
+	if m.playbackTimeoutAdjustsResume && timeout != unlimitedPlaybackTime && attempt.ResumeMS > 0 {
+		timeout -= time.Duration(attempt.ResumeMS) * time.Millisecond
+		if timeout < 0 {
+			timeout = 0
+		}
 	}
 	if timeout == unlimitedPlaybackTime {
-		return context.WithCancel(controlCtx)
+		return context.WithCancel(attemptCtx)
 	}
-	return context.WithTimeout(controlCtx, timeout)
+	return context.WithTimeout(attemptCtx, timeout)
 }
 
 func (c *sessionPlaybackControl) WaitIfPaused(ctx context.Context) error {
@@ -491,22 +537,44 @@ func (c *sessionPlaybackControl) WaitIfPaused(ctx context.Context) error {
 	}
 }
 
-func (s *guildSession) nextTrackLocked() (Track, bool) {
+func (s *guildSession) nextTrackLocked() (playbackAttempt, bool) {
+	if s.retrySlot != nil {
+		attempt := *s.retrySlot
+		s.retrySlot = nil
+		return attempt, true
+	}
 	if s.previousSlot != nil {
 		track := *s.previousSlot
 		s.previousSlot = nil
-		return track, true
+		return playbackAttempt{Track: track}, true
 	}
 	if s.returnSlot != nil {
 		track := *s.returnSlot
 		s.returnSlot = nil
-		return track, true
+		return playbackAttempt{Track: track}, true
 	}
 	track, ok := s.queue.popFront()
 	if ok {
 		s.queueGeneration++
 	}
-	return track, ok
+	return playbackAttempt{Track: track}, ok
+}
+
+func (s *guildSession) installRetryLocked(track Track, currentAttempt playbackAttempt, recoverable *RecoverableTransportPlaybackError) {
+	if recoverable == nil {
+		return
+	}
+	s.retrySlot = &playbackAttempt{
+		Track:          track,
+		ResumeMS:       recoverable.ResumeMS,
+		ResumeAttempt:  currentAttempt.ResumeAttempt + 1,
+		SentPackets:    recoverable.SentPackets,
+		Classification: recoverable.Classification,
+	}
+}
+
+func (s *guildSession) clearRetryLocked() {
+	s.retrySlot = nil
 }
 
 func (s *guildSession) addHistoryLocked(track Track) {
@@ -533,12 +601,17 @@ func (m *SessionManager) snapshotLocked(session *guildSession) SessionSnapshot {
 	}
 }
 
-func (s *guildSession) setCurrentTimingLocked(now func() time.Time, track Track) {
+func (s *guildSession) setCurrentTimingLocked(now func() time.Time, attempt playbackAttempt) {
 	startedAt := now()
 	estimatedEndAt := time.Time{}
+	track := attempt.Track
 	if !track.IsLive {
 		if duration, ok := TrackDuration(track.Duration); ok {
-			estimatedEndAt = startedAt.Add(duration)
+			remaining := duration - time.Duration(attempt.ResumeMS)*time.Millisecond
+			if remaining < 0 {
+				remaining = 0
+			}
+			estimatedEndAt = startedAt.Add(remaining)
 		}
 	}
 	s.currentStartedAt = startedAt
@@ -560,6 +633,9 @@ func (s *guildSession) clearCurrentLocked() {
 
 func (m *SessionManager) newSessionEventLocked(guildID string, session *guildSession) *SessionEvent {
 	if m.eventCallback == nil {
+		return nil
+	}
+	if session.current == nil && session.retrySlot != nil {
 		return nil
 	}
 	snapshot := m.snapshotLocked(session)

@@ -48,6 +48,7 @@ func (s *guildSession) prepareTerminalLocked(clearQueue bool) {
 	s.currentStartedAt = time.Time{}
 	s.currentEstimatedEndAt = time.Time{}
 	s.currentPausedAt = time.Time{}
+	s.clearRetryLocked()
 	if clearQueue {
 		s.history = nil
 	}
@@ -60,5 +61,5 @@ func (s *guildSession) prepareTerminalLocked(clearQueue bool) {
 }
 
 func (s *guildSession) hasPendingTrackLocked() bool {
-	return !s.queue.empty() || s.returnSlot != nil || s.previousSlot != nil
+	return s.retrySlot != nil || !s.queue.empty() || s.returnSlot != nil || s.previousSlot != nil
 }
