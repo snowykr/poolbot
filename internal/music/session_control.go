@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"time"
 )
 
 // CanEnqueue reports whether a track could currently enter the guild queue.
@@ -119,9 +120,10 @@ func (m *SessionManager) TogglePause(guildID string) (paused bool, changed bool)
 		m.mu.Unlock()
 		return false, false
 	}
-	session.paused = !session.paused
+	paused = !session.paused
+	m.updatePausedTimingLocked(session, paused)
+	session.paused = paused
 	session.restartArmed = false
-	paused = session.paused
 	event := m.newSessionEventLocked(normalizedGuildID, session)
 	m.mu.Unlock()
 	m.emitEvent(event)
@@ -154,12 +156,34 @@ func (m *SessionManager) setPaused(guildID string, paused bool) (bool, bool) {
 		m.mu.Unlock()
 		return paused, false
 	}
+	m.updatePausedTimingLocked(session, paused)
 	session.paused = paused
 	session.restartArmed = false
 	event := m.newSessionEventLocked(normalizedGuildID, session)
 	m.mu.Unlock()
 	m.emitEvent(event)
 	return paused, true
+}
+
+func (m *SessionManager) updatePausedTimingLocked(session *guildSession, paused bool) {
+	now := m.now
+	if now == nil {
+		now = time.Now
+	}
+	timestamp := now()
+	if paused {
+		if session.currentPausedAt.IsZero() {
+			session.currentPausedAt = timestamp
+		}
+		return
+	}
+	if session.currentPausedAt.IsZero() {
+		return
+	}
+	if !session.currentEstimatedEndAt.IsZero() {
+		session.currentEstimatedEndAt = session.currentEstimatedEndAt.Add(timestamp.Sub(session.currentPausedAt))
+	}
+	session.currentPausedAt = time.Time{}
 }
 
 // MoveQueuedTrack moves a pending queue item by delta positions within the guild queue.
@@ -233,6 +257,7 @@ func (m *SessionManager) Stop(guildID string) bool {
 	session.previousRequested = false
 	session.paused = false
 	session.restartArmed = false
+	session.currentPausedAt = time.Time{}
 	session.history = nil
 	session.returnSlot = nil
 	session.previousSlot = nil

@@ -3,6 +3,7 @@ package bot
 import (
 	"fmt"
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	"poolbot/internal/music"
@@ -23,6 +24,8 @@ func renderMusicPanelMessageWithConfig(snapshot music.SessionSnapshot) discordMe
 			{Name: "업로더", Value: nonEmpty(snapshot.Current.Uploader, "알 수 없음"), Inline: true},
 			{Name: "신청자", Value: requesterMention(snapshot.Current.RequestedByID, snapshot.Current.RequestedBy), Inline: true},
 			{Name: "대기열", Value: fmt.Sprintf("%d곡", len(snapshot.Queue)), Inline: true},
+			{Name: "시작 시간", Value: formatMusicPanelTime(snapshot.CurrentStartedAt), Inline: true},
+			{Name: "예상 종료 시간", Value: formatMusicPanelEstimatedEndTime(snapshot), Inline: true},
 		}
 	}
 	previousDisabled := snapshot.Current == nil
@@ -58,6 +61,19 @@ func renderMusicPanelMessageWithConfig(snapshot music.SessionSnapshot) discordMe
 	return discordMessageSpec{Embeds: []discordEmbedSpec{embed}, Components: components}
 }
 
+func formatMusicPanelEstimatedEndTime(snapshot music.SessionSnapshot) string {
+	if snapshot.Paused || snapshot.CurrentEstimatedEndAt.IsZero() {
+		return "--"
+	}
+	return formatMusicPanelTime(snapshot.CurrentEstimatedEndAt)
+}
+
+func formatMusicPanelTime(value time.Time) string {
+	if value.IsZero() {
+		return "--"
+	}
+	return fmt.Sprintf("<t:%d:t>", value.Unix())
+}
 func nonEmpty(value, fallback string) string {
 	if strings.TrimSpace(value) == "" {
 		return fallback
