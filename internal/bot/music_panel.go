@@ -643,53 +643,123 @@ func (b *Bot) handleMusicPanelSearchModalSubmit(handle commandInteractionHandle,
 		return
 	}
 	if err := handle.respondDiscordMessageSpec(discordMessageSpec{}, commandInteractionResponseDeferredUpdateMessage); err != nil {
+		b.logMusicPanelInteractionFailure("keyword_change_defer", handle, session, err)
 		return
 	}
-	ctx, cancel := context.WithTimeout(b.musicCommandContext(), musicMetadataTimeout)
-	defer cancel()
-	results, err := b.searchMusicTracks(ctx, query)
+	b.replaceMusicPanelSearchSession(handle, data, session, query)
+}
+
+func (b *Bot) replaceMusicPanelSearchSession(handle commandInteractionHandle, data musicPanelModalData, session *musicPanelSearchSession, query string) {
 	replacement := &musicPanelSearchSession{
 		id:             newMusicPanelSearchSessionID(),
 		guildID:        session.guildID,
 		panelMessageID: session.panelMessageID,
 		userID:         session.userID,
 		keyword:        query,
-		results:        results,
 		selectedIndex:  -1,
 		messageID:      session.messageID,
 	}
 	if strings.TrimSpace(data.MessageID) != "" {
 		replacement.messageID = strings.TrimSpace(data.MessageID)
 	}
-	spec := renderMusicPanelSearchMessage(*replacement, err)
-	if handle.updateOriginalResponseFn != nil {
-		if _, updateErr := handle.updateOriginalResponse(spec); updateErr != nil {
+
+	completionMode := "update_original"
+	if handle.deleteOriginalResponseFn != nil {
+		if err := handle.deleteOriginalResponse(); err == nil {
+			completionMode = "fresh_followup"
+		} else {
+			b.logMusicPanelInteractionFailure("keyword_change_delete_original", handle, session, err)
+		}
+	} else {
+		b.logMusicPanelInteractionFailure("keyword_change_delete_original_unavailable", handle, session, fmt.Errorf("interaction original response deleter is unavailable"))
+	}
+
+	if completionMode == "update_original" {
+		if handle.updateOriginalResponseFn == nil {
 			b.storeMusicPanelSearchSession(session)
+			b.logMusicPanelInteractionFailure("keyword_change_loading_unavailable", handle, session, fmt.Errorf("interaction original response updater is unavailable"))
 			return
 		}
-	} else if updateErr := handle.respondDiscordMessageSpec(spec, commandInteractionResponseUpdateMessage); updateErr != nil {
-		b.storeMusicPanelSearchSession(session)
-		return
+		if _, err := handle.updateOriginalResponse(renderMusicPanelSearchLoadingMessage(query)); err != nil {
+			b.storeMusicPanelSearchSession(session)
+			b.logMusicPanelInteractionFailure("keyword_change_loading_update", handle, session, err)
+			return
+		}
 	}
+
 	b.discardMusicPanelSearchSession(session.id)
-	b.storeMusicPanelSearchSession(replacement)
+
+	ctx, cancel := context.WithTimeout(b.musicCommandContext(), musicMetadataTimeout)
+	defer cancel()
+	result, searchErr := b.searchMusicTracksWithStats(ctx, musicSearchRequest{Query: query, Source: "panel_keyword_change", GuildID: handle.guildID, UserID: handle.guildMemberUserID()})
+	replacement.results = result.Tracks
+	spec := renderMusicPanelSearchMessage(*replacement, searchErr)
+
+	switch completionMode {
+	case "fresh_followup":
+		message, sendErr := b.sendMusicPanelSearchFollowup(handle, replacement.panelMessageID, spec, false)
+		if sendErr != nil {
+			b.discardMusicPanelSearchSession(replacement.id)
+			b.logMusicPanelInteractionFailure("keyword_change_followup", handle, replacement, sendErr)
+			return
+		}
+		if hasMessage(message) {
+			replacement.messageID = messageID(message)
+		}
+		b.storeMusicPanelSearchSession(replacement)
+	default:
+		if handle.updateOriginalResponseFn == nil {
+			b.logMusicPanelInteractionFailure("keyword_change_final_update_unavailable", handle, replacement, fmt.Errorf("interaction original response updater is unavailable"))
+			return
+		}
+		message, updateErr := handle.updateOriginalResponse(spec)
+		if updateErr != nil {
+			b.discardMusicPanelSearchSession(replacement.id)
+			b.logMusicPanelInteractionFailure("keyword_change_final_update", handle, replacement, updateErr)
+			return
+		}
+		if hasMessage(message) {
+			replacement.messageID = messageID(message)
+		}
+		b.storeMusicPanelSearchSession(replacement)
+	}
 }
 
 func (b *Bot) createMusicPanelSearchSession(handle commandInteractionHandle, panelMessageID, userID, query string) {
 	ctx, cancel := context.WithTimeout(b.musicCommandContext(), musicMetadataTimeout)
 	defer cancel()
-	results, err := b.searchMusicTracks(ctx, query)
+	result, err := b.searchMusicTracksWithStats(ctx, musicSearchRequest{Query: query, Source: "panel_initial_keyword", GuildID: handle.guildID, UserID: userID})
 	session := &musicPanelSearchSession{
 		id:             newMusicPanelSearchSessionID(),
 		guildID:        handle.guildID,
 		panelMessageID: panelMessageID,
 		userID:         userID,
 		keyword:        query,
-		results:        results,
+		results:        result.Tracks,
 		selectedIndex:  -1,
 	}
 	b.storeMusicPanelSearchSession(session)
 	spec := renderMusicPanelSearchMessage(*session, err)
+	message, sendErr := b.sendMusicPanelSearchFollowup(handle, panelMessageID, spec, true)
+	if sendErr != nil {
+		b.discardMusicPanelSearchSession(session.id)
+		b.logMusicPanelInteractionFailure("initial_search_followup", handle, session, sendErr)
+		return
+	}
+	if hasMessage(message) {
+		session.messageID = messageID(message)
+		b.storeMusicPanelSearchSession(session)
+	}
+}
+
+func (b *Bot) sendMusicPanelSearchFollowup(handle commandInteractionHandle, panelMessageID string, spec discordMessageSpec, deletePrevious bool) (*discordMessage, error) {
+	if deletePrevious {
+		if key, ok := newMusicPanelEphemeralKey(handle.guildID, panelMessageID, handle.guildMemberUserID()); ok {
+			if _, err := b.deleteCurrentMusicPanelUserEphemeral(handle, key); err != nil {
+				b.logMusicPanelInteractionFailure("search_followup_delete_previous", handle, nil, err)
+			}
+		}
+	}
 	var (
 		message *discordMessage
 		sendErr error
@@ -702,13 +772,27 @@ func (b *Bot) createMusicPanelSearchSession(handle commandInteractionHandle, pan
 		sendErr = fmt.Errorf("interaction followup sender is unavailable")
 	}
 	if sendErr != nil {
-		b.discardMusicPanelSearchSession(session.id)
+		return nil, sendErr
+	}
+	if key, ok := newMusicPanelEphemeralKey(handle.guildID, panelMessageID, handle.guildMemberUserID()); ok {
+		b.registerMusicPanelUserEphemeral(key, handle, message)
+	}
+	return message, nil
+}
+
+func (b *Bot) logMusicPanelInteractionFailure(action string, handle commandInteractionHandle, session *musicPanelSearchSession, err error) {
+	if err == nil {
 		return
 	}
-	if hasMessage(message) {
-		session.messageID = messageID(message)
-		b.storeMusicPanelSearchSession(session)
+	sessionID := ""
+	panelMessageID := ""
+	messageID := ""
+	if session != nil {
+		sessionID = strings.TrimSpace(session.id)
+		panelMessageID = strings.TrimSpace(session.panelMessageID)
+		messageID = strings.TrimSpace(session.messageID)
 	}
+	logger.Error("event=%q action=%q guild_id=%q channel_id=%q user_id=%q panel_message_id=%q message_id=%q session_id=%q error=%q", "music_panel", action, strings.TrimSpace(handle.guildID), strings.TrimSpace(handle.channelID), handle.guildMemberUserID(), panelMessageID, messageID, sessionID, sanitizeMusicCommandErrorForLog(err, ""))
 }
 
 func (b *Bot) handleMusicPanelSearchComponent(handle commandInteractionHandle, data musicPanelComponentData) {
@@ -796,7 +880,9 @@ func (b *Bot) handleMusicPanelSearchChange(handle commandInteractionHandle, data
 		_ = handle.respondDiscordMessageSpec(renderMusicPanelSearchStaleMessage(), commandInteractionResponseUpdateMessage)
 		return
 	}
-	_ = handle.respondDiscordModalSpec(discordModalSpec{CustomID: musicPanelSearchModalPrefix + session.id, Title: "키워드 변경", Components: []discordActionRowSpec{{TextInput: &discordTextInputSpec{CustomID: "query", Label: "검색어", Style: discordTextInputStyleShort, Placeholder: "YouTube 검색어", Required: true, MaxLength: 200, Value: session.keyword}}}})
+	if err := handle.respondDiscordModalSpec(discordModalSpec{CustomID: musicPanelSearchModalPrefix + session.id, Title: "키워드 변경", Components: []discordActionRowSpec{{TextInput: &discordTextInputSpec{CustomID: "query", Label: "검색어", Style: discordTextInputStyleShort, Placeholder: "YouTube 검색어", Required: true, MaxLength: 200, Value: session.keyword}}}}); err != nil {
+		b.logMusicPanelInteractionFailure("keyword_change_modal", handle, session, err)
+	}
 }
 
 func (b *Bot) handleMusicPanelSearchCancel(handle commandInteractionHandle, data musicPanelComponentData) {
@@ -822,6 +908,17 @@ func (b *Bot) handleMusicPanelSearchCancel(handle commandInteractionHandle, data
 	}
 }
 
+func renderMusicPanelSearchLoadingMessage(query string) discordMessageSpec {
+	description := "새 키워드로 검색하는 중입니다. 잠시만 기다려 주세요."
+	if trimmed := strings.TrimSpace(query); trimmed != "" {
+		description = fmt.Sprintf("검색어: %s\n새 키워드로 검색하는 중입니다. 잠시만 기다려 주세요.", truncateDiscordComponentText(trimmed, 100))
+	}
+	return discordMessageSpec{
+		Embeds:     []discordEmbedSpec{{Title: "🔎 검색 중", Description: description, Color: musicCommandColor}},
+		Components: nil,
+		Ephemeral:  true,
+	}
+}
 func renderMusicPanelSearchMessage(session musicPanelSearchSession, searchErr error) discordMessageSpec {
 	if searchErr != nil || len(session.results) == 0 {
 		description := "검색 결과가 없습니다. 다른 키워드로 다시 검색해 주세요."

@@ -326,6 +326,58 @@ func TestMusicChannelCommandAllowsDisabledOrEmptyTTSChannel(t *testing.T) {
 	}
 }
 
+func TestMusicSearchStatsClassifierDistinguishesEmptyErrorsAndFilteredResults(t *testing.T) {
+	tests := []struct {
+		name     string
+		stats    musicSearchStats
+		err      error
+		outcome  string
+		severity string
+	}{
+		{
+			name:     "raw empty is info",
+			stats:    musicSearchStats{},
+			outcome:  "search_empty",
+			severity: "info",
+		},
+		{
+			name:     "command error is error",
+			err:      errors.New("yt-dlp metadata: failed"),
+			outcome:  "search_failure",
+			severity: "error",
+		},
+		{
+			name:     "invalid payload contract failure is error",
+			stats:    musicSearchStats{RawEntryCount: 2, InvalidPayloadDropCount: 2},
+			outcome:  "metadata_contract_failure",
+			severity: "error",
+		},
+		{
+			name:     "policy filtered empty is warn",
+			stats:    musicSearchStats{RawEntryCount: 2, ValidMetadataCount: 2, PolicyFilteredCount: 2},
+			outcome:  "search_filtered_empty",
+			severity: "warn",
+		},
+		{
+			name:     "playable result is success info",
+			stats:    musicSearchStats{RawEntryCount: 2, ValidMetadataCount: 2, PlayableCount: 1, PolicyFilteredCount: 1},
+			outcome:  "search_success",
+			severity: "info",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := classifyMusicSearchOutcome(tt.stats, tt.err); got != tt.outcome {
+				t.Fatalf("outcome = %q, want %q", got, tt.outcome)
+			}
+			if got := musicSearchLogSeverity(tt.stats, tt.err); got != tt.severity {
+				t.Fatalf("severity = %q, want %q", got, tt.severity)
+			}
+		})
+	}
+}
+
 type streamRequestTestLifecycle struct{}
 
 func (streamRequestTestLifecycle) Join(context.Context, string, string) (music.VoiceConnection, error) {

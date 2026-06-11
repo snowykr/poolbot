@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"strings"
 	"time"
+
+	"poolbot/internal/logger"
 )
 
 var musicPanelEphemeralTTL = time.Minute
@@ -50,15 +52,24 @@ func (b *Bot) sendOrUpdateMusicPanelUserEphemeral(handle commandInteractionHandl
 	b.registerMusicPanelUserEphemeral(key, handle, message)
 	return message, nil
 }
-
-func (b *Bot) tryUpdateMusicPanelUserEphemeral(handle commandInteractionHandle, key musicPanelEphemeralKey, spec commandMessageSpec) bool {
+func (b *Bot) deleteCurrentMusicPanelUserEphemeral(_ commandInteractionHandle, key musicPanelEphemeralKey) (bool, error) {
 	record := b.currentMusicPanelUserEphemeral(key)
 	if record == nil {
-		return false
+		return false, nil
 	}
 	b.discardMusicPanelUserEphemeral(key, record.generation, record.messageID)
-	if record.deleteFn != nil {
-		_ = record.deleteFn()
+	if record.deleteFn == nil {
+		return false, fmt.Errorf("music panel ephemeral delete function is unavailable")
+	}
+	if err := record.deleteFn(); err != nil {
+		return true, err
+	}
+	return true, nil
+}
+
+func (b *Bot) tryUpdateMusicPanelUserEphemeral(handle commandInteractionHandle, key musicPanelEphemeralKey, spec commandMessageSpec) bool {
+	if _, err := b.deleteCurrentMusicPanelUserEphemeral(handle, key); err != nil {
+		logger.Error("event=%q action=%q guild_id=%q user_id=%q panel_message_id=%q error=%q", "music_panel", "panel_ephemeral_delete_previous", key.guildID, key.userID, key.panelMessageID, sanitizeMusicCommandErrorForLog(err, ""))
 	}
 	return false
 }

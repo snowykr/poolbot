@@ -255,6 +255,69 @@ func TestSearchMetadataRejectsEmptyQueryAndClassifiesFailures(t *testing.T) {
 	}
 }
 
+func TestSearchMetadataWithStatsCountsInvalidAndEmptyEntries(t *testing.T) {
+	result, err := SearchMetadataWithStats(context.Background(), "lofi", 5, MetadataCommand{
+		CommandContext: metadataCommandOutput(`{"entries":[
+{"webpage_url":"https://www.youtube.com/watch?v=one","title":"one"},
+{"webpage_url":"https://example.com/watch?v=bad","title":"bad"},
+{"title":"missing url"}
+]}`),
+	})
+	if err != nil {
+		t.Fatalf("SearchMetadataWithStats returned error: %v", err)
+	}
+	if len(result.Results) != 1 || result.Results[0].Title != "one" {
+		t.Fatalf("SearchMetadataWithStats results = %+v, want one valid result", result.Results)
+	}
+	if result.Stats.RawEntryCount != 3 || result.Stats.ValidMetadataCount != 1 || result.Stats.InvalidPayloadDropCount != 2 {
+		t.Fatalf("SearchMetadataWithStats stats = %+v, want raw=3 valid=1 invalid=2", result.Stats)
+	}
+}
+
+func TestSearchMetadataWithStatsCountsEntriesBeyondResultLimit(t *testing.T) {
+	result, err := SearchMetadataWithStats(context.Background(), "lofi", 1, MetadataCommand{
+		CommandContext: metadataCommandOutput(`{"entries":[
+{"webpage_url":"https://www.youtube.com/watch?v=one","title":"one"},
+{"webpage_url":"https://www.youtube.com/watch?v=two","title":"two"},
+{"webpage_url":"https://example.com/watch?v=bad","title":"bad"}
+]}`),
+	})
+	if err != nil {
+		t.Fatalf("SearchMetadataWithStats returned error: %v", err)
+	}
+	if len(result.Results) != 1 || result.Results[0].Title != "one" {
+		t.Fatalf("SearchMetadataWithStats capped results = %+v, want only first valid result", result.Results)
+	}
+	if result.Stats.RawEntryCount != 3 || result.Stats.ValidMetadataCount != 2 || result.Stats.InvalidPayloadDropCount != 1 {
+		t.Fatalf("SearchMetadataWithStats stats = %+v, want raw=3 valid=2 invalid=1", result.Stats)
+	}
+}
+
+func TestSearchMetadataWithStatsDistinguishesEmptyDecodeAndCommandFailures(t *testing.T) {
+	empty, err := SearchMetadataWithStats(context.Background(), "missing", 5, MetadataCommand{
+		CommandContext: metadataCommandOutput(`{"entries":[]}`),
+	})
+	if err != nil {
+		t.Fatalf("empty SearchMetadataWithStats returned error: %v", err)
+	}
+	if len(empty.Results) != 0 || empty.Stats.RawEntryCount != 0 || empty.Stats.InvalidPayloadDropCount != 0 {
+		t.Fatalf("empty SearchMetadataWithStats = %+v", empty)
+	}
+
+	_, err = SearchMetadataWithStats(context.Background(), "broken", 5, MetadataCommand{
+		CommandContext: metadataCommandOutput(`{"entries":[`),
+	})
+	if err == nil || !strings.Contains(err.Error(), "decode yt-dlp metadata search") {
+		t.Fatalf("decode error = %v, want decode yt-dlp metadata search", err)
+	}
+
+	_, err = SearchMetadataWithStats(context.Background(), "broken", 5, MetadataCommand{
+		CommandContext: metadataCommandFailure("ERROR: yt-dlp exploded"),
+	})
+	if err == nil || !strings.Contains(err.Error(), "yt-dlp metadata") {
+		t.Fatalf("command error = %v, want yt-dlp metadata context", err)
+	}
+}
 func metadataCommandOutput(stdout string) func(context.Context, string, ...string) *exec.Cmd {
 	return func(ctx context.Context, _ string, _ ...string) *exec.Cmd {
 		return exec.CommandContext(ctx, "/bin/sh", "-c", "cat <<'JSON'\n"+stdout+"\nJSON")

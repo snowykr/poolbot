@@ -51,6 +51,25 @@ type musicAddTrackRequest struct {
 	Query          string
 	Source         string
 }
+type musicSearchRequest struct {
+	Query   string
+	Source  string
+	GuildID string
+	UserID  string
+}
+
+type musicSearchStats struct {
+	RawEntryCount           int
+	ValidMetadataCount      int
+	InvalidPayloadDropCount int
+	PolicyFilteredCount     int
+	PlayableCount           int
+}
+
+type musicSearchResult struct {
+	Tracks []music.Track
+	Stats  musicSearchStats
+}
 
 func (b *Bot) handleMusicCommandInvocationHandle(handle commandInteractionHandle, ctx poolBotInteractionContext, invocation poolBotCommandInvocation) {
 	switch invocation.LeafName {
@@ -131,7 +150,7 @@ func (b *Bot) addMusicTrack(ctx context.Context, req musicAddTrackRequest) (musi
 	track, err := b.resolveMusicTrack(ctx, musicResolveRequest{Query: query, RequestedByID: userID})
 	if err != nil {
 		durationMS := time.Since(metadataStartedAt).Milliseconds()
-		logger.Warn("event=%q action=%q source=%q outcome=%q guild_id=%q user_id=%q voice_channel_id=%q query_kind=%q query_fingerprint=%q duration_ms=%q error=%q", "music_admission", "add_track", musicAdmissionLogSource(req.Source), "metadata_failure", guildID, userID, voiceChannelID, queryKind, queryFingerprint, fmt.Sprintf("%d", durationMS), sanitizeMusicCommandErrorForLog(err, query))
+		logger.Error("event=%q action=%q source=%q outcome=%q guild_id=%q user_id=%q voice_channel_id=%q query_kind=%q query_fingerprint=%q duration_ms=%q error=%q", "music_admission", "add_track", musicAdmissionLogSource(req.Source), "metadata_failure", guildID, userID, voiceChannelID, queryKind, queryFingerprint, fmt.Sprintf("%d", durationMS), sanitizeMusicCommandErrorForLog(err, query))
 		return music.Track{}, err
 	}
 	if err := validateMusicTrackPolicy(track); err != nil {
@@ -209,14 +228,43 @@ func (b *Bot) resolveMusicTrack(ctx context.Context, req musicResolveRequest) (m
 	}, nil
 }
 
-func (b *Bot) searchMusicTracks(ctx context.Context, query string) ([]music.Track, error) {
+func (b *Bot) searchMusicTracksWithStats(ctx context.Context, req musicSearchRequest) (musicSearchResult, error) {
+	query := strings.TrimSpace(req.Query)
+	startedAt := time.Now()
+	logger.Info("event=%q action=%q source=%q outcome=%q guild_id=%q user_id=%q query_kind=%q query_length=%q query_fingerprint=%q", "music_search", "search_tracks", musicAdmissionLogSource(req.Source), "search_start", strings.TrimSpace(req.GuildID), strings.TrimSpace(req.UserID), musicQueryLogKind(query), fmt.Sprintf("%d", len(query)), musicQueryFingerprint(query))
 	if b != nil && b.searchMusicTracksFn != nil {
-		return b.searchMusicTracksFn(ctx, query)
+		tracks, err := b.searchMusicTracksFn(ctx, query)
+		stats := musicSearchStats{RawEntryCount: len(tracks), ValidMetadataCount: len(tracks), PlayableCount: len(tracks)}
+		b.logMusicSearchResult(req, stats, time.Since(startedAt), err)
+		return musicSearchResult{Tracks: tracks, Stats: stats}, err
 	}
-	metadataResults, err := youtube.SearchMetadata(ctx, query, 5, youtube.MetadataCommand{})
+	metadataResult, err := youtube.SearchMetadataWithStats(ctx, query, 5, youtube.MetadataCommand{})
+	if err != nil {
+		b.logMusicSearchResult(req, musicSearchStats{}, time.Since(startedAt), err)
+		return musicSearchResult{}, err
+	}
+	tracks := musicTracksFromMetadata(metadataResult.Results)
+	filteredTracks, policyFilteredCount := filterPlayableMusicTracksWithStats(tracks)
+	stats := musicSearchStats{
+		RawEntryCount:           metadataResult.Stats.RawEntryCount,
+		ValidMetadataCount:      metadataResult.Stats.ValidMetadataCount,
+		InvalidPayloadDropCount: metadataResult.Stats.InvalidPayloadDropCount,
+		PolicyFilteredCount:     policyFilteredCount,
+		PlayableCount:           len(filteredTracks),
+	}
+	b.logMusicSearchResult(req, stats, time.Since(startedAt), nil)
+	return musicSearchResult{Tracks: filteredTracks, Stats: stats}, nil
+}
+
+func (b *Bot) searchMusicTracks(ctx context.Context, query string) ([]music.Track, error) {
+	result, err := b.searchMusicTracksWithStats(ctx, musicSearchRequest{Query: query, Source: "unknown"})
 	if err != nil {
 		return nil, err
 	}
+	return result.Tracks, nil
+}
+
+func musicTracksFromMetadata(metadataResults []youtube.Metadata) []music.Track {
 	tracks := make([]music.Track, 0, len(metadataResults))
 	for _, metadata := range metadataResults {
 		tracks = append(tracks, music.Track{
@@ -228,18 +276,25 @@ func (b *Bot) searchMusicTracks(ctx context.Context, query string) ([]music.Trac
 			IsLive:    metadata.IsLive,
 		})
 	}
-	return filterPlayableMusicTracks(tracks), nil
+	return tracks
 }
 
 func filterPlayableMusicTracks(tracks []music.Track) []music.Track {
+	filtered, _ := filterPlayableMusicTracksWithStats(tracks)
+	return filtered
+}
+
+func filterPlayableMusicTracksWithStats(tracks []music.Track) ([]music.Track, int) {
 	filtered := make([]music.Track, 0, len(tracks))
+	policyFilteredCount := 0
 	for _, track := range tracks {
 		if err := validateMusicTrackPolicy(track); err != nil {
+			policyFilteredCount++
 			continue
 		}
 		filtered = append(filtered, track)
 	}
-	return filtered
+	return filtered, policyFilteredCount
 }
 
 func validateMusicTrackPolicy(track music.Track) error {
@@ -247,6 +302,68 @@ func validateMusicTrackPolicy(track music.Track) error {
 		return errMusicLiveTrackUnsupported
 	}
 	return nil
+}
+func (b *Bot) logMusicSearchResult(req musicSearchRequest, stats musicSearchStats, duration time.Duration, err error) {
+	outcome := classifyMusicSearchOutcome(stats, err)
+	message := "event=%q action=%q source=%q outcome=%q guild_id=%q user_id=%q query_kind=%q query_length=%q query_fingerprint=%q duration_ms=%q raw_entry_count=%q valid_metadata_count=%q invalid_payload_drop_count=%q policy_filtered_count=%q playable_count=%q"
+	args := []interface{}{
+		"music_search",
+		"search_tracks",
+		musicAdmissionLogSource(req.Source),
+		outcome,
+		strings.TrimSpace(req.GuildID),
+		strings.TrimSpace(req.UserID),
+		musicQueryLogKind(req.Query),
+		fmt.Sprintf("%d", len(strings.TrimSpace(req.Query))),
+		musicQueryFingerprint(req.Query),
+		fmt.Sprintf("%d", duration.Milliseconds()),
+		fmt.Sprintf("%d", stats.RawEntryCount),
+		fmt.Sprintf("%d", stats.ValidMetadataCount),
+		fmt.Sprintf("%d", stats.InvalidPayloadDropCount),
+		fmt.Sprintf("%d", stats.PolicyFilteredCount),
+		fmt.Sprintf("%d", stats.PlayableCount),
+	}
+	if err != nil {
+		message += " error=%q"
+		args = append(args, sanitizeMusicCommandErrorForLog(err, req.Query))
+	}
+	switch musicSearchLogSeverity(stats, err) {
+	case "error":
+		logger.Error(message, args...)
+	case "warn":
+		logger.Warn(message, args...)
+	default:
+		logger.Info(message, args...)
+	}
+}
+
+func classifyMusicSearchOutcome(stats musicSearchStats, err error) string {
+	if err != nil {
+		return "search_failure"
+	}
+	if stats.RawEntryCount > 0 && stats.ValidMetadataCount == 0 && stats.InvalidPayloadDropCount == stats.RawEntryCount {
+		return "metadata_contract_failure"
+	}
+	if stats.ValidMetadataCount > 0 && stats.PlayableCount == 0 {
+		return "search_filtered_empty"
+	}
+	if stats.RawEntryCount == 0 {
+		return "search_empty"
+	}
+	return "search_success"
+}
+
+func musicSearchLogSeverity(stats musicSearchStats, err error) string {
+	if err != nil {
+		return "error"
+	}
+	if stats.RawEntryCount > 0 && stats.ValidMetadataCount == 0 && stats.InvalidPayloadDropCount == stats.RawEntryCount {
+		return "error"
+	}
+	if stats.ValidMetadataCount > 0 && stats.PlayableCount == 0 {
+		return "warn"
+	}
+	return "info"
 }
 
 func musicTrackPolicyErrorMessage(err error) string {

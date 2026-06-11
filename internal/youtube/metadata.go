@@ -40,6 +40,16 @@ type MetadataCommand struct {
 	Binary         string
 	CommandContext func(context.Context, string, ...string) *exec.Cmd
 }
+type MetadataSearchStats struct {
+	RawEntryCount           int
+	ValidMetadataCount      int
+	InvalidPayloadDropCount int
+}
+
+type MetadataSearchResult struct {
+	Results []Metadata
+	Stats   MetadataSearchStats
+}
 
 type metadataPayload struct {
 	WebpageURL     string            `json:"webpage_url"`
@@ -104,18 +114,28 @@ func ResolveMetadata(ctx context.Context, query string, command MetadataCommand)
 
 // SearchMetadata resolves a keyword into up to limit validated YouTube metadata candidates.
 func SearchMetadata(ctx context.Context, query string, limit int, command MetadataCommand) ([]Metadata, error) {
+	result, err := SearchMetadataWithStats(ctx, query, limit, command)
+	if err != nil {
+		return nil, err
+	}
+	return result.Results, nil
+}
+
+// SearchMetadataWithStats resolves a keyword into validated YouTube metadata
+// candidates and reports raw yt-dlp entry, valid metadata, and invalid payload counts.
+func SearchMetadataWithStats(ctx context.Context, query string, limit int, command MetadataCommand) (MetadataSearchResult, error) {
 	if ctx == nil {
-		return nil, fmt.Errorf("metadata context is nil")
+		return MetadataSearchResult{}, fmt.Errorf("metadata context is nil")
 	}
 	query = strings.TrimSpace(query)
 	if query == "" {
-		return nil, fmt.Errorf("metadata query is empty")
+		return MetadataSearchResult{}, fmt.Errorf("metadata query is empty")
 	}
 	if strings.HasPrefix(query, "http://") || strings.HasPrefix(query, "https://") {
-		return nil, fmt.Errorf("metadata search query must be a keyword")
+		return MetadataSearchResult{}, fmt.Errorf("metadata search query must be a keyword")
 	}
 	if limit <= 0 {
-		return nil, fmt.Errorf("metadata search limit must be positive")
+		return MetadataSearchResult{}, fmt.Errorf("metadata search limit must be positive")
 	}
 	binary := strings.TrimSpace(command.Binary)
 	if binary == "" {
@@ -127,7 +147,7 @@ func SearchMetadata(ctx context.Context, query string, limit int, command Metada
 	}
 	args, err := BuildMetadataArgs(fmt.Sprintf("ytsearch%d:%s", limit, query))
 	if err != nil {
-		return nil, err
+		return MetadataSearchResult{}, err
 	}
 	cmd := commandContext(ctx, binary, args...)
 	var stdout bytes.Buffer
@@ -139,25 +159,31 @@ func SearchMetadata(ctx context.Context, query string, limit int, command Metada
 		if message == "" {
 			message = err.Error()
 		}
-		return nil, classifyMetadataCommandError(message)
+		return MetadataSearchResult{}, classifyMetadataCommandError(message)
 	}
 
 	entries, err := decodeMetadataSearchPayloads(stdout.Bytes())
 	if err != nil {
-		return nil, err
+		return MetadataSearchResult{}, err
 	}
-	results := make([]Metadata, 0, min(limit, len(entries)))
+	result := MetadataSearchResult{
+		Results: make([]Metadata, 0, min(limit, len(entries))),
+		Stats: MetadataSearchStats{
+			RawEntryCount: len(entries),
+		},
+	}
 	for _, entry := range entries {
 		metadata, err := metadataFromPayload(entry)
 		if err != nil {
+			result.Stats.InvalidPayloadDropCount++
 			continue
 		}
-		results = append(results, metadata)
-		if len(results) >= limit {
-			break
+		result.Stats.ValidMetadataCount++
+		if len(result.Results) < limit {
+			result.Results = append(result.Results, metadata)
 		}
 	}
-	return results, nil
+	return result, nil
 }
 
 func decodeMetadataSearchPayloads(raw []byte) ([]metadataPayload, error) {
@@ -176,9 +202,19 @@ func decodeMetadataSearchPayloads(raw []byte) ([]metadataPayload, error) {
 			entries = append(entries, payload.Entries...)
 			continue
 		}
+		if metadataPayloadIsEmpty(payload) {
+			continue
+		}
 		entries = append(entries, payload)
 	}
 	return entries, nil
+}
+
+func metadataPayloadIsEmpty(payload metadataPayload) bool {
+	return strings.TrimSpace(firstNonEmpty(payload.WebpageURL, payload.OriginalURL, payload.URL, payload.Title, payload.DurationString, payload.Thumbnail, payload.Uploader)) == "" &&
+		len(payload.Duration) == 0 &&
+		!payload.IsLive &&
+		len(payload.Entries) == 0
 }
 
 func metadataFromPayload(payload metadataPayload) (Metadata, error) {

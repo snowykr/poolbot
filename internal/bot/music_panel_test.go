@@ -1264,7 +1264,7 @@ func TestHandleMusicPanelKeywordSearchErrorShowsChangeAndCancelOnly(t *testing.T
 	}
 }
 
-func TestHandleMusicPanelKeywordChangeReplacesSameEphemeralWithNewSession(t *testing.T) {
+func TestHandleMusicPanelKeywordChangeDeletesOldEphemeralBeforeSearchAndUsesFreshFollowup(t *testing.T) {
 	b := newTestBot()
 	channelID := "channel-1"
 	panelID := "panel-1"
@@ -1274,9 +1274,10 @@ func TestHandleMusicPanelKeywordChangeReplacesSameEphemeralWithNewSession(t *tes
 	b.currentMusicUserVoiceChannelIDFn = func(string, string) string { return "voice-1" }
 	searches := []string{}
 	replacementDeferred := false
+	originalDeleted := false
 	b.searchMusicTracksFn = func(_ context.Context, query string) ([]music.Track, error) {
-		if query == "second" && !replacementDeferred {
-			t.Fatal("replacement search started before deferred update acknowledgement")
+		if query == "second" && (!replacementDeferred || !originalDeleted) {
+			t.Fatal("replacement search started before deferred update and original delete")
 		}
 		searches = append(searches, query)
 		return []music.Track{{URL: "https://www.youtube.com/watch?v=" + query, Title: query}}, nil
@@ -1288,9 +1289,11 @@ func TestHandleMusicPanelKeywordChangeReplacesSameEphemeralWithNewSession(t *tes
 	}
 	handle.respondMessageSpecFn = func(discordMessageSpec, commandInteractionResponseType) error { return nil }
 	var searchSpec discordMessageSpec
+	followups := 0
 	handle.followupDiscordSpecFn = func(spec discordMessageSpec) (*discordMessage, error) {
+		followups++
 		searchSpec = spec
-		return &discordMessage{ID: "search-message-3"}, nil
+		return &discordMessage{ID: fmt.Sprintf("search-message-%d", followups)}, nil
 	}
 	b.handleMusicPanelModalSubmit(handle, musicPanelModalData{CustomID: musicPanelModalCustomID, Values: map[string]string{"query": "first"}, MessageID: panelID})
 	firstSessionID := strings.TrimPrefix(searchSpec.Components[0].StringSelect.CustomID, musicPanelSearchSelectPrefix)
@@ -1302,20 +1305,24 @@ func TestHandleMusicPanelKeywordChangeReplacesSameEphemeralWithNewSession(t *tes
 		}
 		return nil
 	}
-	b.handleMusicPanelComponent(componentHandle, musicPanelComponentData{CustomID: musicPanelSearchChangePrefix + firstSessionID, MessageID: "search-message-3"})
+	b.handleMusicPanelComponent(componentHandle, musicPanelComponentData{CustomID: musicPanelSearchChangePrefix + firstSessionID, MessageID: "search-message-1"})
 
-	componentHandle.respondMessageSpecFn = func(spec discordMessageSpec, responseType commandInteractionResponseType) error {
-		switch responseType {
-		case commandInteractionResponseDeferredUpdateMessage:
-			replacementDeferred = true
-		case commandInteractionResponseUpdateMessage:
-			searchSpec = spec
-		default:
+	componentHandle.respondMessageSpecFn = func(_ discordMessageSpec, responseType commandInteractionResponseType) error {
+		if responseType != commandInteractionResponseDeferredUpdateMessage {
 			t.Fatalf("replacement response type = %s", responseType)
 		}
+		replacementDeferred = true
 		return nil
 	}
-	b.handleMusicPanelModalSubmit(componentHandle, musicPanelModalData{CustomID: musicPanelSearchModalPrefix + firstSessionID, Values: map[string]string{"query": "second"}, MessageID: "search-message-3"})
+	componentHandle.deleteOriginalResponseFn = func() error {
+		originalDeleted = true
+		return nil
+	}
+	componentHandle.updateOriginalResponseFn = func(discordMessageSpec) (*discordMessage, error) {
+		t.Fatal("delete-success keyword replacement must complete through fresh followup, not original update")
+		return nil, nil
+	}
+	b.handleMusicPanelModalSubmit(componentHandle, musicPanelModalData{CustomID: musicPanelSearchModalPrefix + firstSessionID, Values: map[string]string{"query": "second"}, MessageID: "search-message-1"})
 	secondSessionID := strings.TrimPrefix(searchSpec.Components[0].StringSelect.CustomID, musicPanelSearchSelectPrefix)
 	if firstSessionID == secondSessionID {
 		t.Fatal("keyword replacement should issue fresh session custom IDs")
@@ -1325,6 +1332,75 @@ func TestHandleMusicPanelKeywordChangeReplacesSameEphemeralWithNewSession(t *tes
 	}
 	if strings.Join(searches, ",") != "first,second" {
 		t.Fatalf("searches = %v", searches)
+	}
+	if followups != 2 {
+		t.Fatalf("followups = %d, want initial and replacement followups", followups)
+	}
+}
+
+func TestHandleMusicPanelKeywordChangeFallsBackToLoadingBeforeSearch(t *testing.T) {
+	b := newTestBot()
+	channelID := "channel-1"
+	panelID := "panel-1"
+	b.getMusicPanelConfigFn = func(string) (*models.MusicChannel, error) {
+		return &models.MusicChannel{GuildID: "guild-1", ChannelID: &channelID, PanelMessageID: &panelID, ConfigGeneration: 1, Enabled: true}, nil
+	}
+	b.currentMusicUserVoiceChannelIDFn = func(string, string) string { return "voice-1" }
+	loadingShown := false
+	b.searchMusicTracksFn = func(_ context.Context, query string) ([]music.Track, error) {
+		if query == "second" && !loadingShown {
+			t.Fatal("replacement search started before loading state updated")
+		}
+		return []music.Track{{URL: "https://www.youtube.com/watch?v=" + query, Title: query}}, nil
+	}
+	handle := commandInteractionHandle{
+		guildID:   "guild-1",
+		channelID: channelID,
+		inner:     &discordInteraction{Member: &discordMember{User: &discordUser{ID: "user-1"}}},
+	}
+	handle.respondMessageSpecFn = func(discordMessageSpec, commandInteractionResponseType) error { return nil }
+	var searchSpec discordMessageSpec
+	handle.followupDiscordSpecFn = func(spec discordMessageSpec) (*discordMessage, error) {
+		searchSpec = spec
+		return &discordMessage{ID: "search-message-1"}, nil
+	}
+
+	b.handleMusicPanelModalSubmit(handle, musicPanelModalData{CustomID: musicPanelModalCustomID, Values: map[string]string{"query": "first"}, MessageID: panelID})
+	firstSessionID := strings.TrimPrefix(searchSpec.Components[0].StringSelect.CustomID, musicPanelSearchSelectPrefix)
+
+	componentHandle := handle
+	componentHandle.respondMessageSpecFn = func(_ discordMessageSpec, responseType commandInteractionResponseType) error {
+		if responseType != commandInteractionResponseDeferredUpdateMessage {
+			t.Fatalf("replacement response type = %s", responseType)
+		}
+		return nil
+	}
+	componentHandle.deleteOriginalResponseFn = func() error { return errors.New("delete denied") }
+	componentHandle.updateOriginalResponseFn = func(spec discordMessageSpec) (*discordMessage, error) {
+		searchSpec = spec
+		if len(spec.Embeds) == 1 && spec.Embeds[0].Title == "🔎 검색 중" {
+			if len(spec.Components) != 0 {
+				t.Fatalf("loading state components = %+v, want no stale controls", spec.Components)
+			}
+			loadingShown = true
+			return &discordMessage{ID: "search-message-1", InteractionOriginal: true}, nil
+		}
+		if !loadingShown {
+			t.Fatal("final result updated before loading state")
+		}
+		return &discordMessage{ID: "search-message-1", InteractionOriginal: true}, nil
+	}
+
+	b.handleMusicPanelModalSubmit(componentHandle, musicPanelModalData{CustomID: musicPanelSearchModalPrefix + firstSessionID, Values: map[string]string{"query": "second"}, MessageID: "search-message-1"})
+	if !loadingShown {
+		t.Fatal("expected loading state before replacement search")
+	}
+	secondSessionID := strings.TrimPrefix(searchSpec.Components[0].StringSelect.CustomID, musicPanelSearchSelectPrefix)
+	if firstSessionID == secondSessionID {
+		t.Fatal("keyword replacement should issue fresh session custom IDs")
+	}
+	if b.musicPanelSearchSession(firstSessionID) != nil || b.musicPanelSearchSession(secondSessionID) == nil {
+		t.Fatal("keyword replacement should discard old session and store replacement")
 	}
 }
 
