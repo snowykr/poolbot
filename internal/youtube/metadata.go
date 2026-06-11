@@ -157,15 +157,24 @@ func SearchMetadataWithStats(ctx context.Context, query string, limit int, comma
 	var stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
-	if err := cmd.Run(); err != nil {
+	runErr := cmd.Run()
+	if runErr != nil {
+		result, decodeErr := searchMetadataResultFromOutput(stdout.Bytes(), limit)
+		if decodeErr == nil && len(result.Results) > 0 {
+			return result, nil
+		}
 		message := strings.TrimSpace(stderr.String())
 		if message == "" {
-			message = err.Error()
+			message = runErr.Error()
 		}
 		return MetadataSearchResult{}, classifyMetadataCommandError(message)
 	}
 
-	entries, err := decodeMetadataSearchPayloads(stdout.Bytes())
+	return searchMetadataResultFromOutput(stdout.Bytes(), limit)
+}
+
+func searchMetadataResultFromOutput(raw []byte, limit int) (MetadataSearchResult, error) {
+	entries, err := decodeMetadataSearchPayloads(raw)
 	if err != nil {
 		return MetadataSearchResult{}, err
 	}

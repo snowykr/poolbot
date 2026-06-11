@@ -60,9 +60,9 @@ runtime boundary:
 
 | PoolBot path | Proxy behavior |
 | --- | --- |
-| YouTube URL metadata | `yt-dlp --proxy "$YTDLP_PROXY" --dump-json ...` |
-| YouTube search query metadata | `yt-dlp --proxy "$YTDLP_PROXY" ytsearch1:<query>` |
-| YouTube audio stream | `yt-dlp --proxy "$YTDLP_PROXY" --output - ...` |
+| YouTube URL metadata | `yt-dlp --proxy "$YTDLP_PROXY" --remote-components ejs:github --dump-json ...` |
+| YouTube search query metadata | `yt-dlp --proxy "$YTDLP_PROXY" --remote-components ejs:github ytsearch1:<query>` |
+| YouTube audio stream | `yt-dlp --proxy "$YTDLP_PROXY" --remote-components ejs:github --output - ...` |
 | Discord gateway/API | not proxied by this setting |
 | PostgreSQL | not proxied by this setting |
 | TTS sidecar | not proxied by this setting |
@@ -307,7 +307,7 @@ proxy value:
 
 ```bash
 YTDLP_PROXY=socks5h://127.0.0.1:18081 \
-  yt-dlp --proxy socks5h://127.0.0.1:18081 \
+  yt-dlp --proxy socks5h://127.0.0.1:18081 --remote-components ejs:github \
   --dump-json --no-playlist --skip-download \
   'https://www.youtube.com/watch?v=dQw4w9WgXcQ' >/tmp/poolbot-ytdlp-canary.json
 ```
@@ -321,7 +321,9 @@ PASS condition:
 
 The Docker runtime image also installs checksum-pinned Deno because current
 `yt-dlp` builds can use a JavaScript runtime for YouTube player/signature
-interpretation. This only satisfies the runtime dependency; it does not bypass
+interpretation. PoolBot passes `--remote-components ejs:github` so yt-dlp may
+download the Deno EJS challenge solver component it requested in production
+logs. This satisfies the runtime/component dependency; it does not bypass
 YouTube bot-verification or cookie challenges.
 
 Docker runtime canary:
@@ -332,7 +334,7 @@ docker run --rm poolbot:music-runtime-qa yt-dlp --version
 docker run --rm --network host \
   -e YTDLP_PROXY=socks5h://127.0.0.1:18081 \
   poolbot:music-runtime-qa sh -lc \
-  'yt-dlp --proxy "$YTDLP_PROXY" --dump-json --no-playlist --skip-download \
+  'yt-dlp --proxy "$YTDLP_PROXY" --remote-components ejs:github --dump-json --no-playlist --skip-download \
   "https://www.youtube.com/watch?v=dQw4w9WgXcQ" >/tmp/poolbot-ytdlp-canary.json'
 ```
 

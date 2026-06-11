@@ -49,6 +49,21 @@ func TestBuildStreamArgsDisablesYtDlpCache(t *testing.T) {
 	t.Fatalf("BuildStreamArgs = %v, want --no-cache-dir", args)
 }
 
+func TestBuildStreamArgsEnablesRemoteEJSComponents(t *testing.T) {
+	t.Setenv("YTDLP_PROXY", "")
+
+	args, err := BuildStreamArgs(StreamRequest{
+		URL: "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+	})
+	if err != nil {
+		t.Fatalf("BuildStreamArgs returned error: %v", err)
+	}
+
+	if !containsAdjacentArgs(args, "--remote-components", "ejs:github") {
+		t.Fatalf("BuildStreamArgs = %v, want --remote-components ejs:github", args)
+	}
+}
+
 func TestBuildStreamArgsRejectsUnsupportedURL(t *testing.T) {
 	tests := []struct {
 		name string

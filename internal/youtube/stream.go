@@ -60,6 +60,7 @@ func BuildStreamArgs(req StreamRequest) ([]string, error) {
 	args := []string{
 		"--ignore-config",
 		"--no-cache-dir",
+		"--remote-components", "ejs:github",
 		"--no-warnings",
 		"--no-playlist",
 		"--format", audioFormat,

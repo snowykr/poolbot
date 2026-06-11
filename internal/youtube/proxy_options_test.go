@@ -38,3 +38,25 @@ func TestBuildMetadataArgsDisablesYtDlpCache(t *testing.T) {
 	}
 	t.Fatalf("BuildMetadataArgs = %v, want --no-cache-dir", args)
 }
+
+func TestBuildMetadataArgsEnablesRemoteEJSComponents(t *testing.T) {
+	t.Setenv("YTDLP_PROXY", "")
+
+	args, err := BuildMetadataArgs("https://www.youtube.com/watch?v=dQw4w9WgXcQ")
+	if err != nil {
+		t.Fatalf("BuildMetadataArgs returned error: %v", err)
+	}
+
+	if !containsAdjacentArgs(args, "--remote-components", "ejs:github") {
+		t.Fatalf("BuildMetadataArgs = %v, want --remote-components ejs:github", args)
+	}
+}
+
+func containsAdjacentArgs(args []string, key, value string) bool {
+	for i := 0; i+1 < len(args); i++ {
+		if args[i] == key && args[i+1] == value {
+			return true
+		}
+	}
+	return false
+}

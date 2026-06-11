@@ -318,6 +318,25 @@ func TestSearchMetadataWithStatsDistinguishesEmptyDecodeAndCommandFailures(t *te
 		t.Fatalf("command error = %v, want yt-dlp metadata context", err)
 	}
 }
+
+func TestSearchMetadataWithStatsReturnsValidStdoutOnCommandFailure(t *testing.T) {
+	result, err := SearchMetadataWithStats(context.Background(), "f1 playlist", 5, MetadataCommand{
+		CommandContext: metadataCommandFailureWithOutput(
+			`{"webpage_url":"https://www.youtube.com/watch?v=one","title":"one"}
+{"webpage_url":"https://www.youtube.com/watch?v=two","title":"two"}`,
+			"ERROR: [youtube] unavailable trailing candidate",
+		),
+	})
+	if err != nil {
+		t.Fatalf("SearchMetadataWithStats returned error despite valid stdout candidates: %v", err)
+	}
+	if len(result.Results) != 2 || result.Results[0].Title != "one" || result.Results[1].Title != "two" {
+		t.Fatalf("salvaged results = %+v, want two valid stdout candidates", result.Results)
+	}
+	if result.Stats.RawEntryCount != 2 || result.Stats.ValidMetadataCount != 2 || result.Stats.InvalidPayloadDropCount != 0 {
+		t.Fatalf("salvaged stats = %+v, want raw=2 valid=2 invalid=0", result.Stats)
+	}
+}
 func metadataCommandOutput(stdout string) func(context.Context, string, ...string) *exec.Cmd {
 	return func(ctx context.Context, _ string, _ ...string) *exec.Cmd {
 		return exec.CommandContext(ctx, "/bin/sh", "-c", "cat <<'JSON'\n"+stdout+"\nJSON")
@@ -327,5 +346,12 @@ func metadataCommandOutput(stdout string) func(context.Context, string, ...strin
 func metadataCommandFailure(stderr string) func(context.Context, string, ...string) *exec.Cmd {
 	return func(ctx context.Context, _ string, _ ...string) *exec.Cmd {
 		return exec.CommandContext(ctx, "/bin/sh", "-c", "cat >&2 <<'ERR'\n"+stderr+"\nERR\nexit 1")
+	}
+}
+
+func metadataCommandFailureWithOutput(stdout, stderr string) func(context.Context, string, ...string) *exec.Cmd {
+	return func(ctx context.Context, _ string, _ ...string) *exec.Cmd {
+		script := "cat <<'JSON'\n" + stdout + "\nJSON\ncat >&2 <<'ERR'\n" + stderr + "\nERR\nexit 1"
+		return exec.CommandContext(ctx, "/bin/sh", "-c", script)
 	}
 }

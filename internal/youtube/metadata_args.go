@@ -7,6 +7,7 @@ func BuildMetadataArgs(url string) ([]string, error) {
 	args := []string{
 		"--ignore-config",
 		"--no-cache-dir",
+		"--remote-components", "ejs:github",
 		"--dump-json",
 		"--no-playlist",
 		"--skip-download",
