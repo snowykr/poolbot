@@ -53,6 +53,153 @@ func TestSessionPlaybackTimeoutCancelsHungTrack(t *testing.T) {
 	}
 }
 
+func TestSessionPlaybackTimeoutIgnoresPausedDuration(t *testing.T) {
+	const timeout = 20 * time.Millisecond
+
+	started := make(chan struct{}, 1)
+	allowWait := make(chan struct{})
+	finished := make(chan error, 1)
+	manager := NewSessionManager(func(ctx context.Context, _ Track) error {
+		started <- struct{}{}
+		<-allowWait
+		err := PlaybackControlFromContext(ctx).WaitIfPaused(ctx)
+		finished <- err
+		return err
+	}, WithPlaybackTimeout(timeout))
+	defer manager.Shutdown()
+
+	if err := manager.Enqueue(context.Background(), "guild-1", Track{URL: "https://www.youtube.com/watch?v=1"}); err != nil {
+		t.Fatalf("Enqueue returned error: %v", err)
+	}
+	select {
+	case <-started:
+	case <-time.After(time.Second):
+		t.Fatal("playback did not start")
+	}
+	if !manager.Pause("guild-1") {
+		t.Fatal("Pause returned false")
+	}
+	close(allowWait)
+
+	select {
+	case err := <-finished:
+		t.Fatalf("playback finished while paused with error %v", err)
+	case <-time.After(3 * timeout):
+	}
+
+	if !manager.Resume("guild-1") {
+		t.Fatal("Resume returned false")
+	}
+	select {
+	case err := <-finished:
+		if err != nil {
+			t.Fatalf("playback returned error after resume: %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("playback did not resume")
+	}
+}
+
+func TestSessionPlaybackTimeoutCancelsAfterPausedDuration(t *testing.T) {
+	const timeout = 30 * time.Millisecond
+
+	started := make(chan struct{}, 1)
+	allowWait := make(chan struct{})
+	cancelled := make(chan struct{}, 1)
+	manager := NewSessionManager(func(ctx context.Context, _ Track) error {
+		started <- struct{}{}
+		<-allowWait
+		if err := PlaybackControlFromContext(ctx).WaitIfPaused(ctx); err != nil {
+			cancelled <- struct{}{}
+			return err
+		}
+		<-ctx.Done()
+		cancelled <- struct{}{}
+		return ctx.Err()
+	}, WithPlaybackTimeout(timeout))
+	defer manager.Shutdown()
+
+	if err := manager.Enqueue(context.Background(), "guild-1", Track{URL: "https://www.youtube.com/watch?v=1"}); err != nil {
+		t.Fatalf("Enqueue returned error: %v", err)
+	}
+	select {
+	case <-started:
+	case <-time.After(time.Second):
+		t.Fatal("playback did not start")
+	}
+	if !manager.Pause("guild-1") {
+		t.Fatal("Pause returned false")
+	}
+	close(allowWait)
+
+	select {
+	case <-cancelled:
+		t.Fatal("playback timeout elapsed while paused")
+	case <-time.After(3 * timeout):
+	}
+
+	if !manager.Resume("guild-1") {
+		t.Fatal("Resume returned false")
+	}
+	select {
+	case <-cancelled:
+	case <-time.After(time.Second):
+		t.Fatal("playback was not cancelled after resumed timeout elapsed")
+	}
+}
+
+func TestSessionPlaybackTimeoutPreservesRemainingBudgetAfterPause(t *testing.T) {
+	const timeout = 300 * time.Millisecond
+	const activeBeforePause = 180 * time.Millisecond
+
+	started := make(chan struct{}, 1)
+	cancelled := make(chan struct{}, 1)
+	manager := NewSessionManager(func(ctx context.Context, _ Track) error {
+		started <- struct{}{}
+		<-ctx.Done()
+		cancelled <- struct{}{}
+		return ctx.Err()
+	}, WithPlaybackTimeout(timeout))
+	defer manager.Shutdown()
+
+	if err := manager.Enqueue(context.Background(), "guild-1", Track{URL: "https://www.youtube.com/watch?v=1"}); err != nil {
+		t.Fatalf("Enqueue returned error: %v", err)
+	}
+	select {
+	case <-started:
+	case <-time.After(time.Second):
+		t.Fatal("playback did not start")
+	}
+
+	time.Sleep(activeBeforePause)
+	if !manager.Pause("guild-1") {
+		t.Fatal("Pause returned false")
+	}
+	select {
+	case <-cancelled:
+		t.Fatal("playback timeout elapsed before pause")
+	default:
+	}
+	select {
+	case <-cancelled:
+		t.Fatal("playback timeout elapsed while paused")
+	case <-time.After(timeout):
+	}
+
+	resumedAt := time.Now()
+	if !manager.Resume("guild-1") {
+		t.Fatal("Resume returned false")
+	}
+	select {
+	case <-cancelled:
+		if elapsed := time.Since(resumedAt); elapsed > timeout-activeBeforePause+100*time.Millisecond {
+			t.Fatalf("playback timeout elapsed after %v, want remaining active budget", elapsed)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("playback was not cancelled after resumed timeout elapsed")
+	}
+}
+
 func TestSessionPlaybackDefaultHasNoFixedTimeout(t *testing.T) {
 	manager := NewSessionManager(nil)
 	if got := manager.playbackTimeout(Track{}); got != unlimitedPlaybackTime {

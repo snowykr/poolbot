@@ -183,6 +183,7 @@ func (m *SessionManager) updatePausedTimingLocked(session *guildSession, paused 
 	if !session.currentEstimatedEndAt.IsZero() {
 		session.currentEstimatedEndAt = session.currentEstimatedEndAt.Add(timestamp.Sub(session.currentPausedAt))
 	}
+	session.currentTimeoutResumedAt = time.Now()
 	session.currentPausedAt = time.Time{}
 }
 

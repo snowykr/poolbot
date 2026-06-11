@@ -290,9 +290,11 @@ func (b discordButtonSpec) disgoButton() disgodiscord.ButtonComponent {
 func (s discordStringSelectSpec) disgoStringSelect() disgodiscord.StringSelectMenuComponent {
 	options := make([]disgodiscord.StringSelectMenuOption, 0, len(s.Options))
 	for _, option := range s.Options {
-		converted := disgodiscord.NewStringSelectMenuOption(option.Label, option.Value).
-			WithDescription(option.Description).
-			WithDefault(option.Default)
+		converted := disgodiscord.NewStringSelectMenuOption(option.Label, option.Value)
+		if option.Description != "" {
+			converted = converted.WithDescription(option.Description)
+		}
+		converted = converted.WithDefault(option.Default)
 		options = append(options, converted)
 	}
 	selectMenu := disgodiscord.NewStringSelectMenu(s.CustomID, s.Placeholder, options...).WithDisabled(s.Disabled)
