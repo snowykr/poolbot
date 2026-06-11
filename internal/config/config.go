@@ -15,26 +15,28 @@ import (
 
 // Config holds all application configuration values loaded from environment variables.
 type Config struct {
-	DiscordToken             string
-	MusicDiscordToken        string
-	DatabaseHost             string
-	DatabasePort             string
-	DatabaseUser             string
-	DatabasePassword         string
-	DatabaseName             string
-	DatabaseSSLMode          string
-	LogLevel                 string
-	DiscordLogLevel          string
-	Timezone                 string
-	TTSSynthBaseURL          string
-	TTSReadyTimeout          time.Duration
-	TTSSynthTimeout          time.Duration
-	OpusEncoderTimeout       time.Duration
-	TTSPlaybackIdleTimeout   time.Duration
-	TTSQueueCapacityPerGuild int
-	TTSDefaultVoiceKey       string
-	TTSForceVoiceReconnect   bool
-	TTSE2EAllowedBotAuthorID string
+	DiscordToken                     string
+	MusicDiscordToken                string
+	DatabaseHost                     string
+	DatabasePort                     string
+	DatabaseUser                     string
+	DatabasePassword                 string
+	DatabaseName                     string
+	DatabaseSSLMode                  string
+	LogLevel                         string
+	DiscordLogLevel                  string
+	Timezone                         string
+	TTSSynthBaseURL                  string
+	TTSReadyTimeout                  time.Duration
+	TTSSynthTimeout                  time.Duration
+	OpusEncoderTimeout               time.Duration
+	TTSPlaybackIdleTimeout           time.Duration
+	TTSQueueCapacityPerGuild         int
+	TTSDefaultVoiceKey               string
+	TTSForceVoiceReconnect           bool
+	TTSE2EAllowedBotAuthorID         string
+	MusicActiveSpoolMaxBytesPerGuild int64
+	MusicPlaybackTimeoutGrace        time.Duration
 	// DisableTTSAccessStartupReconcile disables all automatic TTS access reconciliation
 	// entry points, despite the historical "Startup" name: initial startup loading,
 	// Discord gateway resume reloads, live voice-state reconciles, guild-create
@@ -173,6 +175,14 @@ func Load() (*Config, error) {
 	if err != nil {
 		return nil, err
 	}
+	musicActiveSpoolMaxBytesPerGuild, err := loadNonNegativeInt64Env("MUSIC_ACTIVE_SPOOL_MAX_BYTES_PER_GUILD", 3221225472)
+	if err != nil {
+		return nil, err
+	}
+	musicPlaybackTimeoutGrace, err := loadNonNegativeDurationEnv("MUSIC_PLAYBACK_TIMEOUT_GRACE", 10*time.Minute)
+	if err != nil {
+		return nil, err
+	}
 
 	ttsDefaultVoiceKey := normalizeConfiguredDefaultVoiceKey(os.Getenv("TTS_DEFAULT_VOICE_KEY"))
 
@@ -197,6 +207,8 @@ func Load() (*Config, error) {
 		TTSDefaultVoiceKey:               ttsDefaultVoiceKey,
 		TTSForceVoiceReconnect:           ttsForceVoiceReconnect,
 		TTSE2EAllowedBotAuthorID:         ttsE2EAllowedBotAuthorID,
+		MusicActiveSpoolMaxBytesPerGuild: musicActiveSpoolMaxBytesPerGuild,
+		MusicPlaybackTimeoutGrace:        musicPlaybackTimeoutGrace,
 		DisableTTSAccessStartupReconcile: disableTTSAccessStartupReconcile,
 	}, nil
 }
@@ -241,6 +253,34 @@ func loadIntEnv(key string, defaultValue int) (int, error) {
 		return 0, fmt.Errorf("%s environment variable must be a valid integer: %w", key, err)
 	}
 
+	return parsed, nil
+}
+
+func loadNonNegativeInt64Env(key string, defaultValue int64) (int64, error) {
+	value := strings.TrimSpace(os.Getenv(key))
+	if value == "" {
+		return defaultValue, nil
+	}
+
+	parsed, err := strconv.ParseInt(value, 10, 64)
+	if err != nil {
+		return 0, fmt.Errorf("%s environment variable must be a valid integer: %w", key, err)
+	}
+	if parsed < 0 {
+		return 0, fmt.Errorf("%s environment variable must be non-negative", key)
+	}
+
+	return parsed, nil
+}
+
+func loadNonNegativeDurationEnv(key string, defaultValue time.Duration) (time.Duration, error) {
+	parsed, err := loadDurationEnv(key, defaultValue)
+	if err != nil {
+		return 0, err
+	}
+	if parsed < 0 {
+		return 0, fmt.Errorf("%s environment variable must be non-negative", key)
+	}
 	return parsed, nil
 }
 

@@ -3,11 +3,14 @@ package bot
 import (
 	"bytes"
 	"context"
+	"errors"
 	"io"
 	"os"
 	"sync"
 	"testing"
 	"time"
+
+	"poolbot/internal/config"
 )
 
 type scriptedReadCloser struct {
@@ -90,4 +93,64 @@ func TestMusicDownloadSpoolCloseRemovesTempFile(t *testing.T) {
 	if _, err := os.Stat(path); !os.IsNotExist(err) {
 		t.Fatalf("expected spool temp file to be removed, stat err=%v", err)
 	}
+}
+
+func TestMusicDownloadSpoolQuotaExceededStopsBeforeWritingBeyondMax(t *testing.T) {
+	b := &Bot{config: &config.Config{MusicActiveSpoolMaxBytesPerGuild: 3}}
+	source := &scriptedReadCloser{chunks: [][]byte{[]byte("abcdef")}}
+	spool, err := startMusicDownloadSpool(context.Background(), source, b.newMusicDownloadSpoolQuota("guild-1"))
+	if err != nil {
+		t.Fatalf("startMusicDownloadSpool returned error: %v", err)
+	}
+	defer func() { _ = spool.Close() }()
+
+	err = spool.WaitForBuffered(context.Background(), 1)
+	if !errors.Is(err, errMusicDownloadSpoolQuotaExceeded) {
+		t.Fatalf("WaitForBuffered error = %v, want quota exceeded", err)
+	}
+	if got := spool.BufferedBytes(); got > 3 {
+		t.Fatalf("spool buffered %d bytes beyond max", got)
+	}
+}
+
+func TestMusicDownloadSpoolQuotaReleaseAllowsSubsequentReserve(t *testing.T) {
+	b := &Bot{config: &config.Config{MusicActiveSpoolMaxBytesPerGuild: 5}}
+	source := &scriptedReadCloser{chunks: [][]byte{[]byte("abc")}}
+	spool, err := startMusicDownloadSpool(context.Background(), source, b.newMusicDownloadSpoolQuota("guild-1"))
+	if err != nil {
+		t.Fatalf("startMusicDownloadSpool returned error: %v", err)
+	}
+	if err := spool.WaitForBuffered(context.Background(), 3); err != nil {
+		t.Fatalf("WaitForBuffered returned error: %v", err)
+	}
+	if err := spool.Close(); err != nil {
+		t.Fatalf("Close returned error: %v", err)
+	}
+
+	next := b.newMusicDownloadSpoolQuota("guild-1")
+	if err := next.Reserve(5); err != nil {
+		t.Fatalf("reserve after spool close returned error: %v", err)
+	}
+	next.Release()
+}
+
+func TestMusicDownloadSpoolQuotaReleaseAfterEarlyClose(t *testing.T) {
+	b := &Bot{config: &config.Config{MusicActiveSpoolMaxBytesPerGuild: 5}}
+	source := &scriptedReadCloser{chunks: [][]byte{[]byte("abc")}}
+	spool, err := startMusicDownloadSpool(context.Background(), source, b.newMusicDownloadSpoolQuota("guild-1"))
+	if err != nil {
+		t.Fatalf("startMusicDownloadSpool returned error: %v", err)
+	}
+	if err := spool.WaitForBuffered(context.Background(), 3); err != nil {
+		t.Fatalf("WaitForBuffered returned error: %v", err)
+	}
+	if err := spool.Close(); err != nil {
+		t.Fatalf("Close returned error: %v", err)
+	}
+
+	next := b.newMusicDownloadSpoolQuota("guild-1")
+	if err := next.Reserve(5); err != nil {
+		t.Fatalf("reserve after early close returned error: %v", err)
+	}
+	next.Release()
 }

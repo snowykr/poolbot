@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"time"
 
 	"poolbot/internal/models"
 	"poolbot/internal/music"
@@ -27,6 +28,19 @@ func TestMusicPanelAdmissionReportsQueueFullAfterFinalEnqueueRace(t *testing.T) 
 	}
 	if description := musicAddTrackErrorMessage(err); description != "대기열이 가득 찼습니다." {
 		t.Fatalf("admission error description = %q, want queue-full message", description)
+	}
+}
+
+func TestFilterPlayableMusicTracksDropsLiveOnly(t *testing.T) {
+	tracks := []music.Track{
+		{Title: "ok", Duration: "3:00"},
+		{Title: "live", IsLive: true},
+		{Title: "long finite", Duration: "2:00:01"},
+		{Title: "ten hour finite", Duration: "10:00:00"},
+	}
+	filtered := filterPlayableMusicTracks(tracks)
+	if len(filtered) != 3 || filtered[0].Title != "ok" || filtered[1].Title != "long finite" || filtered[2].Title != "ten hour finite" {
+		t.Fatalf("filtered tracks = %+v, want playable non-live tracks", filtered)
 	}
 }
 func TestMusicURLPredicateAcceptsOnlyPlainYouTubeURL(t *testing.T) {
@@ -203,25 +217,44 @@ func TestHandleMusicURLMessageIngressIgnoresUnknownMessageDelete(t *testing.T) {
 	}
 }
 
-func TestMusicPanelRepositionSkipsLegacySameTTSMusicChannel(t *testing.T) {
-	channelID := "shared-text"
-	panelID := "100"
-	b := &Bot{}
+func TestMusicPanelNonURLTextMessageNoop(t *testing.T) {
+	channelID := "music-text"
+	b := &Bot{runtime: newDiscordRuntime(&discordSession{})}
+	b.getChannelConfigFn = func(string, string) (*models.Channel, error) { return nil, nil }
 	b.getMusicPanelConfigFn = func(string) (*models.MusicChannel, error) {
-		return &models.MusicChannel{GuildID: "guild-1", ChannelID: &channelID, PanelMessageID: &panelID, Enabled: true}, nil
+		t.Fatal("non-URL text must not inspect music panel config for reposition")
+		return nil, nil
 	}
 	b.getTTSChannelConfigFn = func(string) (*models.TTSChannel, error) {
-		return &models.TTSChannel{GuildID: "guild-1", ChannelID: &channelID, Enabled: true}, nil
+		return &models.TTSChannel{GuildID: "guild-1", Enabled: false}, nil
+	}
+	b.resolveMusicTrackFn = func(context.Context, musicResolveRequest) (music.Track, error) {
+		t.Fatal("non-URL text must not resolve music metadata")
+		return music.Track{}, nil
+	}
+	testRuntimeSession(b.runtime).ChannelMessageDeleteFn = func(string, string) error {
+		t.Fatal("non-URL text must not be deleted")
+		return nil
+	}
+	testRuntimeSession(b.runtime).CreateChannelMessageFn = func(string, discordMessageSpec) (*discordMessage, error) {
+		t.Fatal("non-URL text must not recreate the music panel")
+		return nil, nil
+	}
+	testRuntimeSession(b.runtime).EditChannelMessageFn = func(string, string, discordMessageSpec) (*discordMessage, error) {
+		t.Fatal("non-URL text must not edit the music panel")
+		return nil, nil
 	}
 
-	b.maybeScheduleMusicPanelReposition(&messageCreateHandle{
-		guildID:   "guild-1",
-		channelID: channelID,
-		messageID: "200",
-		authorID:  "user-1",
-	})
+	b.onMessageCreate(&discordMessageCreate{Message: &discordMessage{
+		ID:        snowflakeID(time.Date(2026, time.June, 10, 12, 0, 0, 0, time.UTC)),
+		GuildID:   "guild-1",
+		ChannelID: channelID,
+		Content:   "그냥 일반 채팅",
+		Author:    &discordUser{ID: "user-1", Bot: false},
+		Type:      discordMessageTypeDefaultRaw,
+	}})
 
 	if len(b.musicPanelRefreshes) != 0 {
-		t.Fatalf("expected no music panel refresh scheduled for legacy same-channel config, got %+v", b.musicPanelRefreshes)
+		t.Fatalf("non-URL text scheduled music panel refresh: %+v", b.musicPanelRefreshes)
 	}
 }

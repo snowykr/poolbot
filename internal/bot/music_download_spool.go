@@ -33,14 +33,19 @@ type musicDownloadSpool struct {
 	closed   bool
 
 	closeOnce sync.Once
+	quota     musicDownloadSpoolQuota
 }
 
-func startMusicDownloadSpool(ctx context.Context, source io.ReadCloser) (*musicDownloadSpool, error) {
+func startMusicDownloadSpool(ctx context.Context, source io.ReadCloser, quotas ...musicDownloadSpoolQuota) (*musicDownloadSpool, error) {
 	if ctx == nil {
 		return nil, fmt.Errorf("music download spool context is nil")
 	}
 	if source == nil {
 		return nil, fmt.Errorf("music download spool source is nil")
+	}
+	var quota musicDownloadSpoolQuota = noopMusicDownloadSpoolQuota{}
+	if len(quotas) > 0 && quotas[0] != nil {
+		quota = quotas[0]
 	}
 	file, err := os.CreateTemp("", "poolbot-music-*.media")
 	if err != nil {
@@ -54,6 +59,7 @@ func startMusicDownloadSpool(ctx context.Context, source io.ReadCloser) (*musicD
 		file:   file,
 		path:   file.Name(),
 		done:   make(chan struct{}),
+		quota:  quota,
 	}
 	spool.cond = sync.NewCond(&spool.mu)
 	go spool.closeSourceOnCancel()
@@ -76,6 +82,10 @@ func (s *musicDownloadSpool) copySource() {
 		}
 		n, readErr := s.source.Read(buffer)
 		if n > 0 {
+			if err := s.quota.Reserve(int64(n)); err != nil {
+				s.finishCopy(fmt.Errorf("reserve music download spool: %w", err))
+				return
+			}
 			if _, err := s.file.Write(buffer[:n]); err != nil {
 				s.finishCopy(fmt.Errorf("write music download spool: %w", err))
 				return
@@ -223,6 +233,9 @@ func (s *musicDownloadSpool) Close() error {
 		}
 		if s.done != nil {
 			<-s.done
+		}
+		if s.quota != nil {
+			s.quota.Release()
 		}
 		if s.file != nil {
 			if err := s.file.Close(); err != nil && closeErr == nil {

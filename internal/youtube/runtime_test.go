@@ -20,12 +20,10 @@ func TestRuntimeImageInstallsYtDlp(t *testing.T) {
 		"ARG YTDLP_PYPI_VERSION=2026.3.17",
 		"ARG YTDLP_PYPI_SHA256=32992db94303a8a5d211a183f2174834fe7f8c29d83ed2e7a324eae97a8f26d8",
 		"python3",
-		"python3-pip",
+		"ghcr.io/astral-sh/uv:0.10.7",
 		"yt-dlp==%s --hash=sha256:%s",
-		"python3 -m pip install",
-		"--require-hashes",
-		"--retries 5",
-		"--timeout 30",
+		"uv venv /opt/yt-dlp --python /usr/bin/python3",
+		"uv pip install --python /opt/yt-dlp/bin/python --no-cache --no-deps --require-hashes",
 		"yt-dlp --version",
 	} {
 		if !strings.Contains(runtimeStage, want) {

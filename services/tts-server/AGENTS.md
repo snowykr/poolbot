@@ -13,7 +13,7 @@ services/tts-server/
 |-- streaming.py        # edge/gTTS streaming and ffmpeg subprocess pipeline
 |-- volume.py           # gTTS gain and PCM helpers
 |-- Dockerfile          # sidecar runtime image
-|-- requirements.txt    # pinned Python runtime deps
+|-- pyproject.toml / uv.lock # uv-locked Python runtime deps
 `-- test_*.py           # unittest coverage
 ```
 
@@ -29,7 +29,7 @@ services/tts-server/
 
 ## CONVENTIONS
 
-- Dependencies are pinned in `requirements.txt`; no project-level `pyproject.toml` exists.
+- Dependencies are pinned in `pyproject.toml` and locked with `uv.lock`; update the lock with `uv lock` when changing runtime deps.
 - Tests use `unittest`, including `IsolatedAsyncioTestCase` for streaming.
 - In readiness route changes, keep unsupported voice keys at 400 and missing `ffmpeg` at 503.
 - `gtts-ko` uses the streaming mode named `chunked_complete_ogg`; keep the Go client and README in sync when changing this.

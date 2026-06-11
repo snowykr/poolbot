@@ -22,7 +22,6 @@ const (
 	musicCommandEmptyMessage   = "검색어를 입력해 주세요."
 	musicCommandIdleMessage    = "현재 재생 중인 음악이 없습니다."
 	musicMetadataTimeout       = 15 * time.Second
-	musicMaxTrackDuration      = 2 * time.Hour
 	musicStreamBitrateKbps     = 128
 	musicDownloadStartupRunway = 30 * time.Second
 )
@@ -38,7 +37,6 @@ const (
 var (
 	errMusicLiveTrackUnsupported      = errors.New("music live track unsupported")
 	errMusicMetadataResolutionPending = errors.New("music metadata resolution already in progress")
-	errMusicTrackTooLong              = errors.New("music track exceeds maximum duration")
 )
 
 type musicResolveRequest struct {
@@ -161,7 +159,7 @@ func musicAddTrackErrorMessage(err error) string {
 	switch {
 	case errors.Is(err, errMusicMetadataResolutionPending):
 		return "노래 정보를 가져오는 중입니다. 잠시 후 다시 시도해 주세요."
-	case errors.Is(err, errMusicLiveTrackUnsupported), errors.Is(err, errMusicTrackTooLong):
+	case errors.Is(err, errMusicLiveTrackUnsupported):
 		return musicTrackPolicyErrorMessage(err)
 	case errors.Is(err, music.ErrQueueFull), errors.Is(err, music.ErrVoiceChannelConflict), errors.Is(err, errMusicDiscordTokenUnconfigured), errors.Is(err, errMusicDisgoVoiceManagerUnavailable):
 		return musicAdmissionErrorMessage(err)
@@ -211,13 +209,42 @@ func (b *Bot) resolveMusicTrack(ctx context.Context, req musicResolveRequest) (m
 	}, nil
 }
 
+func (b *Bot) searchMusicTracks(ctx context.Context, query string) ([]music.Track, error) {
+	if b != nil && b.searchMusicTracksFn != nil {
+		return b.searchMusicTracksFn(ctx, query)
+	}
+	metadataResults, err := youtube.SearchMetadata(ctx, query, 5, youtube.MetadataCommand{})
+	if err != nil {
+		return nil, err
+	}
+	tracks := make([]music.Track, 0, len(metadataResults))
+	for _, metadata := range metadataResults {
+		tracks = append(tracks, music.Track{
+			URL:       metadata.URL,
+			Title:     metadata.Title,
+			Duration:  metadata.Duration,
+			Thumbnail: metadata.Thumbnail,
+			Uploader:  metadata.Uploader,
+			IsLive:    metadata.IsLive,
+		})
+	}
+	return filterPlayableMusicTracks(tracks), nil
+}
+
+func filterPlayableMusicTracks(tracks []music.Track) []music.Track {
+	filtered := make([]music.Track, 0, len(tracks))
+	for _, track := range tracks {
+		if err := validateMusicTrackPolicy(track); err != nil {
+			continue
+		}
+		filtered = append(filtered, track)
+	}
+	return filtered
+}
+
 func validateMusicTrackPolicy(track music.Track) error {
 	if track.IsLive {
 		return errMusicLiveTrackUnsupported
-	}
-	duration, ok := parseMusicDuration(track.Duration)
-	if ok && duration > musicMaxTrackDuration {
-		return errMusicTrackTooLong
 	}
 	return nil
 }
@@ -226,8 +253,6 @@ func musicTrackPolicyErrorMessage(err error) string {
 	switch {
 	case errors.Is(err, errMusicLiveTrackUnsupported):
 		return "라이브 음악은 재생할 수 없습니다."
-	case errors.Is(err, errMusicTrackTooLong):
-		return "2시간을 초과하는 음악은 재생할 수 없습니다."
 	default:
 		return "노래를 재생할 수 없습니다."
 	}
@@ -441,32 +466,6 @@ func uniqueLogValuesByLength(values []string) []string {
 	return unique
 }
 
-func parseMusicDuration(value string) (time.Duration, bool) {
-	trimmed := strings.TrimSpace(value)
-	if trimmed == "" {
-		return 0, false
-	}
-	if seconds, err := time.ParseDuration(trimmed + "s"); err == nil {
-		return seconds, true
-	}
-	parts := strings.Split(trimmed, ":")
-	if len(parts) < 2 || len(parts) > 3 {
-		return 0, false
-	}
-	total := 0
-	for _, part := range parts {
-		n := 0
-		for _, r := range part {
-			if r < '0' || r > '9' {
-				return 0, false
-			}
-			n = n*10 + int(r-'0')
-		}
-		total = total*60 + n
-	}
-	return time.Duration(total) * time.Second, true
-}
-
 func (b *Bot) currentMusicUserVoiceChannelID(guildID, userID string) string {
 	guildID = strings.TrimSpace(guildID)
 	userID = strings.TrimSpace(userID)
@@ -484,7 +483,6 @@ func (b *Bot) currentMusicUserVoiceChannelID(guildID, userID string) string {
 	}
 	return ""
 }
-
 func (b *Bot) playMusicTrack(ctx context.Context, track music.Track) (err error) {
 	if b != nil && b.playMusicTrackFn != nil {
 		return b.playMusicTrackFn(ctx, track)
@@ -504,7 +502,7 @@ func (b *Bot) playMusicTrackWithConnection(ctx context.Context, conn music.Voice
 		logger.Warn("event=%q action=%q outcome=%q guild_id=%q voice_channel_id=%q queue_item_id=%q track_url_fingerprint=%q error=%q", "music_playback", "start_stream", "failure", track.GuildID, track.VoiceChannelID, track.QueueItemID, musicQueryFingerprint(track.URL), sanitizeMusicCommandErrorForLog(err, track.URL))
 		return err
 	}
-	spool, err := startMusicDownloadSpool(ctx, stream)
+	spool, err := startMusicDownloadSpool(ctx, stream, b.newMusicDownloadSpoolQuota(track.GuildID))
 	if err != nil {
 		_ = stream.Close()
 		logger.Warn("event=%q action=%q outcome=%q guild_id=%q voice_channel_id=%q queue_item_id=%q track_url_fingerprint=%q error=%q", "music_playback", "start_spool", "failure", track.GuildID, track.VoiceChannelID, track.QueueItemID, musicQueryFingerprint(track.URL), sanitizeMusicCommandErrorForLog(err, track.URL))
@@ -683,19 +681,4 @@ func (b *Bot) ttsChannelConflictsWithMusicChannel(guildID, selectedChannelID str
 		return false, err
 	}
 	return strings.TrimSpace(*config.ChannelID) != "" && strings.TrimSpace(*config.ChannelID) == strings.TrimSpace(selectedChannelID), nil
-}
-
-func (b *Bot) musicAndTTSChannelsConflict(guildID, channelID string) bool {
-	if b == nil || (b.getMusicPanelConfigFn == nil && b.db == nil) {
-		return false
-	}
-	musicConfig, err := b.getMusicPanelConfig(guildID)
-	if err != nil || musicConfig == nil || !musicConfig.Enabled || musicConfig.ChannelID == nil || strings.TrimSpace(*musicConfig.ChannelID) != strings.TrimSpace(channelID) {
-		return false
-	}
-	ttsConfig, err := b.getTTSChannelConfig(guildID)
-	if err != nil || ttsConfig == nil || !ttsConfig.Enabled || ttsConfig.ChannelID == nil {
-		return false
-	}
-	return strings.TrimSpace(*ttsConfig.ChannelID) != "" && strings.TrimSpace(*ttsConfig.ChannelID) == strings.TrimSpace(*musicConfig.ChannelID)
 }

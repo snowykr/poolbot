@@ -317,6 +317,9 @@ func newBotWithBackend(ctx context.Context, cancel context.CancelFunc, cfg *conf
 		ttsAccessInterestedGuilds:     make(map[string]ttsAccessInterestedGuildState),
 		inactiveStartupRestores:       make(map[string]*inactiveStartupRestoreState),
 		messageCreateRecoveries:       make(map[string]*messageCreateRecoveryState),
+		musicDownloadSpools:           make(map[string]int64),
+		musicPanelEphemerals:          make(map[musicPanelEphemeralKey]*musicPanelEphemeralRecord),
+		musicPanelSearchSessions:      make(map[string]*musicPanelSearchSession),
 		persistentDataRecoveries:      make(map[string]*persistentDataRecoveryState),
 		timerQueueRecoveries:          make(map[string]*timerQueueRecoveryState),
 		ttsChannelConfigCache:         newTTSChannelConfigCache(),
@@ -818,7 +821,6 @@ func (b *Bot) onMessageCreate(m *discordMessageCreate) {
 	if b.handleMusicURLMessageIngressHandle(newMusicURLMessageHandle(m)).consumed {
 		return
 	}
-	b.maybeScheduleMusicPanelReposition(&handle)
 	b.handleTTSIngressHandle(newTTSIngressMessageHandle(m))
 }
 
@@ -912,6 +914,7 @@ func (b *Bot) onVoiceStateUpdate(voiceState *discordVoiceStateUpdate) {
 		return
 	}
 	b.disconnectTTSSessionIfBotLeftAloneHandle(handle)
+	b.stopMusicSessionIfVoiceChannelHasNoHumansHandle(handle)
 	b.tryHydrateAndScheduleLiveGuildTTSAccessReconcileHandle(handle)
 }
 
@@ -1192,6 +1195,82 @@ func (b *Bot) disconnectTTSSessionIfBotLeftAloneHandle(handle liveVoiceStateHand
 		"target_voice_channel_id": targetVoiceChannelID,
 	})
 	manager.CancelGuild(guildID)
+}
+func (b *Bot) stopMusicSessionIfVoiceChannelHasNoHumansHandle(handle liveVoiceStateHandle) {
+	guildID := strings.TrimSpace(handle.guildID)
+	if guildID == "" || b == nil {
+		return
+	}
+
+	b.musicSessionManagerMux.Lock()
+	manager := b.musicSessionManager
+	b.musicSessionManagerMux.Unlock()
+	if manager == nil {
+		return
+	}
+	targetVoiceChannelID := strings.TrimSpace(manager.CurrentTargetVoiceChannelID(guildID))
+	if targetVoiceChannelID == "" {
+		return
+	}
+	musicBotUserID := b.readyMusicBotUserIDSnapshot()
+	if musicBotUserID == "" {
+		musicBotUserID = b.ownedBotUserID()
+	}
+	updatedUserID := strings.TrimSpace(handle.userID)
+	if musicBotUserID != "" && updatedUserID == musicBotUserID && handle.previousChannelID == targetVoiceChannelID && handle.currentChannelID != targetVoiceChannelID {
+		logger.Info("event=%q action=%q outcome=%q reason=%q guild_id=%q target_voice_channel_id=%q", "music_session", "stop", "success", "bot_alone_disconnect", guildID, targetVoiceChannelID)
+		manager.Stop(guildID)
+		return
+	}
+	if handle.previousChannelID != targetVoiceChannelID && handle.currentChannelID != targetVoiceChannelID {
+		return
+	}
+	if !b.musicVoiceChannelHasOnlyBots(guildID, targetVoiceChannelID) {
+		return
+	}
+
+	logger.Info("event=%q action=%q outcome=%q reason=%q guild_id=%q target_voice_channel_id=%q", "music_session", "stop", "success", "bot_alone_disconnect", guildID, targetVoiceChannelID)
+	manager.Stop(guildID)
+}
+
+func (b *Bot) musicVoiceChannelHasOnlyBots(guildID, channelID string) bool {
+	guildID = strings.TrimSpace(guildID)
+	channelID = strings.TrimSpace(channelID)
+	if guildID == "" || channelID == "" || b == nil {
+		return false
+	}
+
+	guild := b.ownedGuildState(guildID)
+	if guild == nil {
+		return false
+	}
+
+	musicBotUserID := b.readyMusicBotUserIDSnapshot()
+	if musicBotUserID == "" {
+		musicBotUserID = b.ownedBotUserID()
+	}
+	musicBotPresent := false
+	for _, voiceState := range guildVoiceStates(guild) {
+		if voiceState == nil || voiceStateChannelID(voiceState) != channelID {
+			continue
+		}
+		userID := voiceStateUserID(voiceState)
+		if userID == "" {
+			return false
+		}
+		member, unresolved, err := b.cachedGuildMemberForTTSAccess(guildID, voiceState, false)
+		if err != nil || unresolved || !memberHasUser(member) {
+			return false
+		}
+		if !memberUserIsBot(member) {
+			return false
+		}
+		if musicBotUserID == "" || userID == musicBotUserID {
+			musicBotPresent = true
+		}
+	}
+
+	return musicBotPresent
 }
 
 func (b *Bot) ttsVoiceChannelHasOnlyBot(guildID, channelID string) bool {

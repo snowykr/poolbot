@@ -186,6 +186,75 @@ func TestResolveMetadataPassesProxyArgsToYtDlpCommand(t *testing.T) {
 	}
 }
 
+func TestSearchMetadataReturnsValidatedCandidatesAndUsesSearchLimit(t *testing.T) {
+	var gotArgs []string
+	results, err := SearchMetadata(context.Background(), "lofi", 5, MetadataCommand{
+		CommandContext: func(_ context.Context, name string, args ...string) *exec.Cmd {
+			gotArgs = append([]string{name}, args...)
+			return metadataCommandOutput(`{"entries":[
+{"webpage_url":"https://www.youtube.com/watch?v=one","title":"one","duration_string":"3:00","uploader":"uploader 1"},
+{"webpage_url":"https://example.com/watch?v=bad","title":"bad"},
+{"webpage_url":"https://youtu.be/two","title":"two","duration":245}
+]}`)(context.Background(), name, args...)
+		},
+	})
+	if err != nil {
+		t.Fatalf("SearchMetadata returned error: %v", err)
+	}
+	if len(results) != 2 {
+		t.Fatalf("SearchMetadata result count = %d, want 2", len(results))
+	}
+	if results[0].Title != "one" || results[1].Title != "two" || results[1].Duration != "245" {
+		t.Fatalf("unexpected search results: %+v", results)
+	}
+	if !strings.Contains(strings.Join(gotArgs, " "), "ytsearch5:lofi") {
+		t.Fatalf("expected search target in args, got %v", gotArgs)
+	}
+}
+
+func TestSearchMetadataParsesYTDLPJSONLines(t *testing.T) {
+	results, err := SearchMetadata(context.Background(), "lofi", 5, MetadataCommand{
+		CommandContext: metadataCommandOutput(`{"webpage_url":"https://www.youtube.com/watch?v=one","title":"one"}
+{"webpage_url":"https://www.youtube.com/watch?v=two","title":"two"}`),
+	})
+	if err != nil {
+		t.Fatalf("SearchMetadata returned error: %v", err)
+	}
+	if len(results) != 2 || results[0].Title != "one" || results[1].Title != "two" {
+		t.Fatalf("SearchMetadata JSON-lines results = %+v, want two entries", results)
+	}
+}
+
+func TestSearchMetadataRejectsURLQueriesBeforeYtDlp(t *testing.T) {
+	called := false
+	_, err := SearchMetadata(context.Background(), "https://www.youtube.com/watch?v=dQw4w9WgXcQ", 5, MetadataCommand{
+		CommandContext: func(ctx context.Context, name string, args ...string) *exec.Cmd {
+			called = true
+			return metadataCommandOutput(`{"entries":[]}`)(ctx, name, args...)
+		},
+	})
+	if err == nil {
+		t.Fatal("expected SearchMetadata URL query error")
+	}
+	if called {
+		t.Fatal("URL search query should be rejected before running yt-dlp")
+	}
+}
+
+func TestSearchMetadataRejectsEmptyQueryAndClassifiesFailures(t *testing.T) {
+	_, err := SearchMetadata(context.Background(), "   ", 5, MetadataCommand{})
+	if err == nil {
+		t.Fatal("expected empty query error")
+	}
+
+	_, err = SearchMetadata(context.Background(), "lofi", 5, MetadataCommand{
+		CommandContext: metadataCommandFailure("ERROR: [youtube] abc: Sign in to confirm you’re not a bot. Use --cookies."),
+	})
+	if !errors.Is(err, ErrBotVerificationRequired) {
+		t.Fatalf("SearchMetadata error = %v, want ErrBotVerificationRequired", err)
+	}
+}
+
 func metadataCommandOutput(stdout string) func(context.Context, string, ...string) *exec.Cmd {
 	return func(ctx context.Context, _ string, _ ...string) *exec.Cmd {
 		return exec.CommandContext(ctx, "/bin/sh", "-c", "cat <<'JSON'\n"+stdout+"\nJSON")

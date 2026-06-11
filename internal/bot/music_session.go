@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"time"
 
 	"poolbot/internal/logger"
 	"poolbot/internal/music"
@@ -82,6 +83,7 @@ func (b *Bot) getMusicSessionManager() *music.SessionManager {
 		}
 		options := []music.SessionOption{
 			music.WithMaxQueueSize(25),
+			music.WithPlaybackTimeoutFunc(b.musicPlaybackTimeoutForTrack),
 			music.WithEventCallback(func(event music.SessionEvent) {
 				if strings.TrimSpace(event.GuildID) != "" && !b.consumeMusicPanelRefreshSuppression(event.GuildID) {
 					b.refreshMusicPanel(event.GuildID)
@@ -99,6 +101,18 @@ func (b *Bot) getMusicSessionManager() *music.SessionManager {
 		}, options...)
 	}
 	return b.musicSessionManager
+}
+
+func (b *Bot) musicPlaybackTimeoutForTrack(track music.Track) time.Duration {
+	grace := 10 * time.Minute
+	if b != nil && b.config != nil {
+		grace = b.config.MusicPlaybackTimeoutGrace
+	}
+	duration, ok := music.TrackDuration(track.Duration)
+	if !ok {
+		return 0
+	}
+	return duration + grace
 }
 
 func logMusicSessionEvent(event music.SessionLogEvent) {

@@ -1,6 +1,7 @@
 package bot
 
 import (
+	"encoding/json"
 	"fmt"
 	"strings"
 	"testing"
@@ -725,6 +726,46 @@ func TestNewDisgoCommandInteractionHandleFollowupRequiresREST(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "disgo followup sender is unavailable") {
 		t.Fatalf("expected unavailable followup sender error, got %v", err)
+	}
+}
+
+func TestNewDisgoModalSubmitInteractionHandleDiscordFollowupRequiresREST(t *testing.T) {
+	var interaction disgodiscord.ModalSubmitInteraction
+	if err := json.Unmarshal([]byte(`{
+		"id":"1",
+		"type":5,
+		"application_id":"999",
+		"token":"token-1",
+		"version":1,
+		"guild_id":"321",
+		"channel":{"id":"654","type":0,"name":"music"},
+		"member":{"user":{"id":"111","username":"listener"},"roles":[],"permissions":"0"},
+		"data":{"custom_id":"music-add","components":[]}
+	}`), &interaction); err != nil {
+		t.Fatalf("failed to decode disgo modal submit interaction: %v", err)
+	}
+	handle := newDisgoModalSubmitInteractionHandle(&disgoevents.ModalSubmitInteractionCreate{ModalSubmitInteraction: interaction})
+	if handle.followupDiscordSpecFn == nil {
+		t.Fatal("expected disgo modal handle to expose rich followup sender")
+	}
+	message, err := handle.followupDiscordSpecFn(discordMessageSpec{Ephemeral: true})
+	if err == nil {
+		t.Fatalf("expected missing disgo REST client to fail closed, got message=%+v", message)
+	}
+	if !strings.Contains(err.Error(), "disgo followup sender is unavailable") {
+		t.Fatalf("expected unavailable followup sender error, got %v", err)
+	}
+}
+
+func TestMusicPanelModalCustomIDAcceptsSearchModalPrefix(t *testing.T) {
+	if !isMusicPanelModalCustomID(musicPanelModalCustomID) {
+		t.Fatal("expected add modal custom id to route")
+	}
+	if !isMusicPanelModalCustomID(musicPanelSearchModalPrefix + "session-1") {
+		t.Fatal("expected search modal custom id prefix to route")
+	}
+	if isMusicPanelModalCustomID("music:other_modal") {
+		t.Fatal("unexpected modal custom id routed")
 	}
 }
 
