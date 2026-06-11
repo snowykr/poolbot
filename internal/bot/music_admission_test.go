@@ -217,13 +217,18 @@ func TestHandleMusicURLMessageIngressIgnoresUnknownMessageDelete(t *testing.T) {
 	}
 }
 
-func TestMusicPanelNonURLTextMessageNoop(t *testing.T) {
-	channelID := "music-text"
-	b := &Bot{runtime: newDiscordRuntime(&discordSession{})}
+func TestMusicPanelNonURLTextMessageOutsideMusicChannelNoop(t *testing.T) {
+	channelID := "general-text"
+	musicChannelID := "music-text"
+	panelID := snowflakeID(time.Date(2026, time.June, 10, 11, 59, 0, 0, time.UTC))
+	b := newTestBot()
+	t.Cleanup(func() {
+		b.lifecycleCancel()
+	})
+	b.runtime = newDiscordRuntime(&discordSession{})
 	b.getChannelConfigFn = func(string, string) (*models.Channel, error) { return nil, nil }
 	b.getMusicPanelConfigFn = func(string) (*models.MusicChannel, error) {
-		t.Fatal("non-URL text must not inspect music panel config for reposition")
-		return nil, nil
+		return &models.MusicChannel{GuildID: "guild-1", ChannelID: &musicChannelID, PanelMessageID: &panelID, Enabled: true}, nil
 	}
 	b.getTTSChannelConfigFn = func(string) (*models.TTSChannel, error) {
 		return &models.TTSChannel{GuildID: "guild-1", Enabled: false}, nil
@@ -233,15 +238,15 @@ func TestMusicPanelNonURLTextMessageNoop(t *testing.T) {
 		return music.Track{}, nil
 	}
 	testRuntimeSession(b.runtime).ChannelMessageDeleteFn = func(string, string) error {
-		t.Fatal("non-URL text must not be deleted")
+		t.Fatal("non-URL text outside the music channel must not be deleted")
 		return nil
 	}
 	testRuntimeSession(b.runtime).CreateChannelMessageFn = func(string, discordMessageSpec) (*discordMessage, error) {
-		t.Fatal("non-URL text must not recreate the music panel")
+		t.Fatal("non-URL text outside the music channel must not recreate the music panel")
 		return nil, nil
 	}
 	testRuntimeSession(b.runtime).EditChannelMessageFn = func(string, string, discordMessageSpec) (*discordMessage, error) {
-		t.Fatal("non-URL text must not edit the music panel")
+		t.Fatal("non-URL text outside the music channel must not edit the music panel")
 		return nil, nil
 	}
 
@@ -255,6 +260,39 @@ func TestMusicPanelNonURLTextMessageNoop(t *testing.T) {
 	}})
 
 	if len(b.musicPanelRefreshes) != 0 {
-		t.Fatalf("non-URL text scheduled music panel refresh: %+v", b.musicPanelRefreshes)
+		t.Fatalf("non-URL text outside the music channel scheduled music panel refresh: %+v", b.musicPanelRefreshes)
+	}
+}
+
+func TestMusicPanelNonURLTextMessageSchedulesRecreateInMusicChannel(t *testing.T) {
+	channelID := "music-text"
+	panelID := snowflakeID(time.Date(2026, time.June, 10, 11, 59, 0, 0, time.UTC))
+	b := newTestBot()
+	t.Cleanup(func() {
+		b.lifecycleCancel()
+	})
+	b.runtime = newDiscordRuntime(&discordSession{})
+	b.getChannelConfigFn = func(string, string) (*models.Channel, error) { return nil, nil }
+	b.getMusicPanelConfigFn = func(string) (*models.MusicChannel, error) {
+		return &models.MusicChannel{GuildID: "guild-1", ChannelID: &channelID, PanelMessageID: &panelID, Enabled: true}, nil
+	}
+	b.getTTSChannelConfigFn = func(string) (*models.TTSChannel, error) {
+		return &models.TTSChannel{GuildID: "guild-1", Enabled: false}, nil
+	}
+
+	b.onMessageCreate(&discordMessageCreate{Message: &discordMessage{
+		ID:        snowflakeID(time.Date(2026, time.June, 10, 12, 0, 0, 0, time.UTC)),
+		GuildID:   "guild-1",
+		ChannelID: channelID,
+		Content:   "그냥 일반 채팅",
+		Author:    &discordUser{ID: "user-1", Bot: false},
+		Type:      discordMessageTypeDefaultRaw,
+	}})
+
+	b.musicPanelRefreshesMux.Lock()
+	refresh := b.musicPanelRefreshes["guild-1"]
+	b.musicPanelRefreshesMux.Unlock()
+	if refresh == nil || refresh.recreateToken != 1 || refresh.ordinaryToken != 0 {
+		t.Fatalf("music-channel non-URL text refresh = %+v, want one recreate", refresh)
 	}
 }

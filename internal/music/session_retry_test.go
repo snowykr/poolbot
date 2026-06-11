@@ -312,18 +312,100 @@ func TestSessionPauseAppliesToHiddenRetryDuringDisconnectGap(t *testing.T) {
 }
 
 func TestFixedPlaybackTimeoutIsNotResumeAdjusted(t *testing.T) {
-	manager := NewSessionManager(nil, WithPlaybackTimeout(50*time.Millisecond))
-	ctx, cancel := manager.playbackContext(context.Background(), "guild-1", &guildSession{}, playbackAttempt{
-		Track:    Track{URL: "https://example.test/1"},
-		ResumeMS: 1000,
-	})
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
 
-	deadline, ok := ctx.Deadline()
-	if !ok {
-		t.Fatal("expected fixed timeout context to have deadline")
+	lifecycle := &recordingLifecycle{}
+	retryStarted := make(chan PlaybackAttempt, 1)
+	retrySurvivedInitialWindow := make(chan struct{}, 1)
+	retryCancelled := make(chan struct{}, 1)
+	failedFirst := false
+	manager := NewSessionManager(nil,
+		WithVoiceLifecycle(lifecycle, TrackPlayerFunc(func(playCtx context.Context, _ VoiceConnection, track Track) error {
+			attempt, _ := PlaybackAttemptFromContext(playCtx)
+			if track.Title == "first" && !failedFirst {
+				failedFirst = true
+				return &RecoverableTransportPlaybackError{SentPackets: 100, ResumeMS: 1000, ResumeAttempt: attempt.ResumeAttempt, Classification: "udp_write", Err: errors.New("closed udp")}
+			}
+			retryStarted <- attempt
+			select {
+			case <-playCtx.Done():
+				t.Fatalf("fixed timeout retry was canceled immediately after resume offset: %v", playCtx.Err())
+			case <-time.After(20 * time.Millisecond):
+				retrySurvivedInitialWindow <- struct{}{}
+			}
+			<-playCtx.Done()
+			retryCancelled <- struct{}{}
+			return playCtx.Err()
+		})),
+		WithPlaybackTimeout(50*time.Millisecond),
+	)
+	defer manager.Shutdown()
+
+	if err := manager.Enqueue(ctx, "guild-1", Track{URL: "https://example.test/1", Title: "first", VoiceChannelID: "voice-1"}); err != nil {
+		t.Fatalf("enqueue returned error: %v", err)
 	}
-	if remaining := time.Until(deadline); remaining < 25*time.Millisecond {
-		t.Fatalf("fixed timeout was resume-adjusted too far, remaining %v", remaining)
+	select {
+	case attempt := <-retryStarted:
+		if attempt.ResumeAttempt != 1 || attempt.ResumeMS != 1000 {
+			t.Fatalf("retry attempt metadata = %#v, want resume attempt metadata", attempt)
+		}
+	case <-ctx.Done():
+		t.Fatal("retry attempt did not start")
+	}
+	select {
+	case <-retrySurvivedInitialWindow:
+	case <-ctx.Done():
+		t.Fatal("retry did not survive initial fixed-timeout window")
+	}
+	select {
+	case <-retryCancelled:
+	case <-ctx.Done():
+		t.Fatal("retry was not eventually canceled by fixed timeout")
+	}
+}
+
+func TestPlaybackTimeoutFuncRetryResumeOffsetCanExhaustBudget(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+
+	lifecycle := &recordingLifecycle{}
+	retryStarted := make(chan PlaybackAttempt, 1)
+	retryCancelled := make(chan error, 1)
+	failedFirst := false
+	manager := NewSessionManager(nil,
+		WithVoiceLifecycle(lifecycle, TrackPlayerFunc(func(playCtx context.Context, _ VoiceConnection, track Track) error {
+			attempt, _ := PlaybackAttemptFromContext(playCtx)
+			if track.Title == "first" && !failedFirst {
+				failedFirst = true
+				return &RecoverableTransportPlaybackError{SentPackets: 100, ResumeMS: 1000, ResumeAttempt: attempt.ResumeAttempt, Classification: "udp_write", Err: errors.New("closed udp")}
+			}
+			retryStarted <- attempt
+			<-playCtx.Done()
+			retryCancelled <- playCtx.Err()
+			return playCtx.Err()
+		})),
+		WithPlaybackTimeoutFunc(func(Track) time.Duration { return 50 * time.Millisecond }),
+	)
+	defer manager.Shutdown()
+
+	if err := manager.Enqueue(ctx, "guild-1", Track{URL: "https://example.test/1", Title: "first", VoiceChannelID: "voice-1"}); err != nil {
+		t.Fatalf("enqueue returned error: %v", err)
+	}
+	select {
+	case attempt := <-retryStarted:
+		if attempt.ResumeAttempt != 1 || attempt.ResumeMS != 1000 {
+			t.Fatalf("retry attempt metadata = %#v, want resume attempt metadata", attempt)
+		}
+	case <-ctx.Done():
+		t.Fatal("retry attempt did not start")
+	}
+	select {
+	case err := <-retryCancelled:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("retry cancellation error = %v, want context cancellation", err)
+		}
+	case <-time.After(100 * time.Millisecond):
+		t.Fatal("retry with exhausted timeout budget was not canceled")
 	}
 }

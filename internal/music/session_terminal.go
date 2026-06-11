@@ -48,6 +48,7 @@ func (s *guildSession) prepareTerminalLocked(clearQueue bool) {
 	s.currentStartedAt = time.Time{}
 	s.currentEstimatedEndAt = time.Time{}
 	s.currentPausedAt = time.Time{}
+	s.currentTimeoutResumedAt = time.Time{}
 	s.clearRetryLocked()
 	if clearQueue {
 		s.history = nil

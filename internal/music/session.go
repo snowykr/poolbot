@@ -116,30 +116,31 @@ type SessionManager struct {
 }
 
 type guildSession struct {
-	queue                 *Queue
-	playing               bool
-	current               *Track
-	currentCancel         context.CancelFunc
-	currentStartedAt      time.Time
-	currentEstimatedEndAt time.Time
-	currentPausedAt       time.Time
-	loopCancel            context.CancelFunc
-	done                  chan struct{}
-	targetVoiceChannelID  string
-	voiceConn             VoiceConnection
-	voiceConnGeneration   uint64
-	generation            uint64
-	skipRequested         bool
-	stopRequested         bool
-	previousRequested     bool
-	paused                bool
-	restartArmed          bool
-	history               []Track
-	returnSlot            *Track
-	previousSlot          *Track
-	retrySlot             *playbackAttempt
-	queueGeneration       uint64
-	nextQueueItemNumber   uint64
+	queue                   *Queue
+	playing                 bool
+	current                 *Track
+	currentCancel           context.CancelFunc
+	currentStartedAt        time.Time
+	currentEstimatedEndAt   time.Time
+	currentPausedAt         time.Time
+	currentTimeoutResumedAt time.Time
+	loopCancel              context.CancelFunc
+	done                    chan struct{}
+	targetVoiceChannelID    string
+	voiceConn               VoiceConnection
+	voiceConnGeneration     uint64
+	generation              uint64
+	skipRequested           bool
+	stopRequested           bool
+	previousRequested       bool
+	paused                  bool
+	restartArmed            bool
+	history                 []Track
+	returnSlot              *Track
+	previousSlot            *Track
+	retrySlot               *playbackAttempt
+	queueGeneration         uint64
+	nextQueueItemNumber     uint64
 }
 
 type sessionPlaybackControl struct {
@@ -342,6 +343,7 @@ func (m *SessionManager) playLoop(ctx context.Context, guildID string, session *
 		session.current = &current
 		session.currentCancel = cancel
 		session.setCurrentTimingLocked(m.now, attempt)
+		session.currentTimeoutResumedAt = time.Now()
 		event := m.newSessionEventLocked(guildID, session)
 		m.mu.Unlock()
 		m.emitEvent(event)
@@ -503,16 +505,73 @@ func (m *SessionManager) playbackContext(ctx context.Context, guildID string, se
 	if m.playbackTimeout != nil {
 		timeout = m.playbackTimeout(attempt.Track)
 	}
-	if m.playbackTimeoutAdjustsResume && timeout != unlimitedPlaybackTime && attempt.ResumeMS > 0 {
+	unlimited := timeout == unlimitedPlaybackTime
+	if m.playbackTimeoutAdjustsResume && !unlimited && attempt.ResumeMS > 0 {
 		timeout -= time.Duration(attempt.ResumeMS) * time.Millisecond
 		if timeout < 0 {
 			timeout = 0
 		}
 	}
-	if timeout == unlimitedPlaybackTime {
+	if unlimited {
 		return context.WithCancel(attemptCtx)
 	}
-	return context.WithTimeout(attemptCtx, timeout)
+	playCtx, cancel := context.WithCancel(attemptCtx)
+	go m.cancelAfterActivePlaybackTimeout(playCtx, cancel, guildID, session, timeout)
+	return playCtx, cancel
+}
+
+func (m *SessionManager) cancelAfterActivePlaybackTimeout(ctx context.Context, cancel context.CancelFunc, guildID string, session *guildSession, timeout time.Duration) {
+	if timeout < 0 {
+		cancel()
+		return
+	}
+	ticker := time.NewTicker(activePlaybackTimeoutCheckInterval(timeout))
+	defer ticker.Stop()
+
+	remaining := timeout
+	last := time.Now()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case now := <-ticker.C:
+			m.mu.Lock()
+			current := m.sessions[guildID] == session
+			paused := current && session.paused
+			resumedAt := session.currentTimeoutResumedAt
+			m.mu.Unlock()
+			if !current {
+				return
+			}
+			if paused {
+				last = now
+				continue
+			}
+			if resumedAt.After(last) {
+				last = resumedAt
+			}
+			if !now.After(last) {
+				continue
+			}
+			remaining -= now.Sub(last)
+			last = now
+			if remaining <= 0 {
+				cancel()
+				return
+			}
+		}
+	}
+}
+
+func activePlaybackTimeoutCheckInterval(timeout time.Duration) time.Duration {
+	interval := timeout / 10
+	if interval < time.Millisecond {
+		return time.Millisecond
+	}
+	if interval > 10*time.Millisecond {
+		return 10 * time.Millisecond
+	}
+	return interval
 }
 
 func (c *sessionPlaybackControl) WaitIfPaused(ctx context.Context) error {
@@ -629,6 +688,7 @@ func (s *guildSession) clearCurrentLocked() {
 	s.currentStartedAt = time.Time{}
 	s.currentEstimatedEndAt = time.Time{}
 	s.currentPausedAt = time.Time{}
+	s.currentTimeoutResumedAt = time.Time{}
 }
 
 func (m *SessionManager) newSessionEventLocked(guildID string, session *guildSession) *SessionEvent {

@@ -821,7 +821,48 @@ func (b *Bot) onMessageCreate(m *discordMessageCreate) {
 	if b.handleMusicURLMessageIngressHandle(newMusicURLMessageHandle(m)).consumed {
 		return
 	}
+	b.handleMusicPanelMessageCreateRepositionHandle(&handle)
 	b.handleTTSIngressHandle(newTTSIngressMessageHandle(m))
+}
+
+func (b *Bot) handleMusicPanelMessageCreateRepositionHandle(handle *messageCreateHandle) {
+	if b == nil || handle == nil || handle.authorIsBot {
+		return
+	}
+	if b.getMusicPanelConfigFn == nil && b.db == nil {
+		return
+	}
+	guildID := strings.TrimSpace(handle.guildID)
+	channelID := strings.TrimSpace(handle.channelID)
+	messageID := strings.TrimSpace(handle.messageID)
+	if guildID == "" || channelID == "" || messageID == "" {
+		return
+	}
+	config, err := b.getMusicPanelConfig(guildID)
+	if err != nil {
+		logger.Warn("Skipping music panel reposition for guild %s channel %s after config lookup failed: %v", guildID, channelID, err)
+		return
+	}
+	if config == nil || !config.Enabled || config.ChannelID == nil || strings.TrimSpace(*config.ChannelID) != channelID || config.PanelMessageID == nil {
+		return
+	}
+	panelMessageID := strings.TrimSpace(*config.PanelMessageID)
+	if panelMessageID == "" || !musicPanelMessageIsNewer(messageID, panelMessageID) {
+		return
+	}
+	b.scheduleMusicPanelRefresh(musicPanelRefreshRequest{guildID: guildID, recreate: true, delay: 250 * time.Millisecond})
+}
+
+func musicPanelMessageIsNewer(messageID, panelMessageID string) bool {
+	messageSnowflake, err := snowflake.Parse(strings.TrimSpace(messageID))
+	if err != nil || messageSnowflake == 0 {
+		return false
+	}
+	panelSnowflake, err := snowflake.Parse(strings.TrimSpace(panelMessageID))
+	if err != nil || panelSnowflake == 0 {
+		return false
+	}
+	return messageSnowflake > panelSnowflake
 }
 
 type messageCreateHandle struct {

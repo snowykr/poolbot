@@ -161,7 +161,6 @@ func TestNewDisgoBackendBundleBuildsBinder(t *testing.T) {
 		return &models.TTSChannel{GuildID: guildID, Enabled: true}, nil
 	}
 	bot.getMusicPanelConfigFn = func(string) (*models.MusicChannel, error) {
-		t.Fatal("disgo non-URL message must not inspect music panel config for reposition")
 		return nil, nil
 	}
 	bot.refreshInactiveLastActivityFn = func(guildID, channelID string, lastActivity *time.Time) error {
@@ -186,6 +185,40 @@ func TestNewDisgoBackendBundleBuildsBinder(t *testing.T) {
 	}
 	if ttsConfigLookups != 1 {
 		t.Fatalf("expected disgo guild message create to continue into TTS ingress evaluation, got %d TTS config lookups", ttsConfigLookups)
+	}
+	musicChannelID := "654"
+	panelID := "900"
+	bot.getChannelConfigFn = func(string, string) (*models.Channel, error) { return nil, nil }
+	bot.getTTSChannelConfigFn = func(guildID string) (*models.TTSChannel, error) {
+		if guildID != "321" {
+			t.Fatalf("unexpected TTS config guild lookup: %s", guildID)
+		}
+		return &models.TTSChannel{GuildID: guildID, Enabled: false}, nil
+	}
+	bot.getMusicPanelConfigFn = func(guildID string) (*models.MusicChannel, error) {
+		if guildID != "321" {
+			t.Fatalf("unexpected music panel config guild lookup: %s", guildID)
+		}
+		return &models.MusicChannel{GuildID: guildID, ChannelID: &musicChannelID, PanelMessageID: &panelID, Enabled: true}, nil
+	}
+	bot.musicPanelRefreshesMux.Lock()
+	bot.musicPanelRefreshes = make(map[string]*musicPanelRefreshState)
+	bot.musicPanelRefreshesMux.Unlock()
+	adapter.OnGuildMessageCreate(&disgoevents.GuildMessageCreate{GenericGuildMessage: &disgoevents.GenericGuildMessage{
+		GuildID:   snowflake.ID(321),
+		ChannelID: snowflake.ID(654),
+		MessageID: snowflake.ID(987),
+		Message: disgodiscord.Message{
+			Content: "안녕하세요",
+			Type:    disgodiscord.MessageTypeDefault,
+			Author:  disgodiscord.User{ID: snowflake.ID(111), Bot: false},
+		},
+	}})
+	bot.musicPanelRefreshesMux.Lock()
+	refresh := bot.musicPanelRefreshes["321"]
+	bot.musicPanelRefreshesMux.Unlock()
+	if refresh == nil || refresh.recreateToken != 1 || refresh.ordinaryToken != 0 {
+		t.Fatalf("expected disgo music-channel message to schedule one panel recreate, got %+v", refresh)
 	}
 	if adapter.OnApplicationCommandInteraction == nil {
 		t.Fatal("expected application command interaction listener to be registered")
