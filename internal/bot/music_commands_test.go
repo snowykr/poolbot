@@ -347,6 +347,12 @@ func TestMusicSearchStatsClassifierDistinguishesEmptyErrorsAndFilteredResults(t 
 			severity: "error",
 		},
 		{
+			name:     "context deadline is timeout",
+			err:      context.DeadlineExceeded,
+			outcome:  "search_timeout",
+			severity: "error",
+		},
+		{
 			name:     "invalid payload contract failure is error",
 			stats:    musicSearchStats{RawEntryCount: 2, InvalidPayloadDropCount: 2},
 			outcome:  "metadata_contract_failure",

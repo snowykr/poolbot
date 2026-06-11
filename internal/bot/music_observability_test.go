@@ -2,6 +2,7 @@ package bot
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"testing"
@@ -181,6 +182,42 @@ func TestMusicPanelAdmissionReturnsBotVerificationMetadataError(t *testing.T) {
 	description := musicAddTrackErrorMessage(err)
 	if !strings.Contains(description, "자동화된 요청") {
 		t.Fatalf("expected bot-verification-specific error message, got %q", description)
+	}
+}
+
+func TestMusicPanelAdmissionLogsNonMetadataFailures(t *testing.T) {
+	logs := captureBotLogsAtLevel(t, "info", func() {
+		unconfigured := &Bot{}
+		_ = runMusicPanelAdmission(t, unconfigured, "guild-1", "user-1", "lofi")
+
+		policyRejected := &Bot{}
+		policyRejected.enqueueMusicTrackFn = func(context.Context, string, music.Track) error { return nil }
+		policyRejected.resolveMusicTrackFn = func(context.Context, musicResolveRequest) (music.Track, error) {
+			return music.Track{URL: "https://www.youtube.com/watch?v=live", Title: "live", IsLive: true}, nil
+		}
+		_ = runMusicPanelAdmission(t, policyRejected, "guild-1", "user-1", "lofi live")
+
+		enqueueFailed := &Bot{}
+		enqueueFailed.enqueueMusicTrackFn = func(context.Context, string, music.Track) error {
+			return errors.New("queue write failed")
+		}
+		enqueueFailed.resolveMusicTrackFn = func(context.Context, musicResolveRequest) (music.Track, error) {
+			return music.Track{URL: "https://www.youtube.com/watch?v=ok", Title: "ok"}, nil
+		}
+		_ = runMusicPanelAdmission(t, enqueueFailed, "guild-1", "user-1", "lofi ok")
+	})
+
+	for _, want := range []string{
+		`outcome="admission_rejected"`,
+		`error="MUSIC_DISCORD_TOKEN is required for music playback"`,
+		`outcome="policy_rejected"`,
+		`error="music live track unsupported"`,
+		`outcome="enqueue_failure"`,
+		`error="queue write failed"`,
+	} {
+		if !strings.Contains(logs, want) {
+			t.Fatalf("expected %q in logs %q", want, logs)
+		}
 	}
 }
 

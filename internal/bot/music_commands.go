@@ -134,36 +134,43 @@ func (b *Bot) addMusicTrack(ctx context.Context, req musicAddTrackRequest) (musi
 	if voiceChannelID == "" {
 		return music.Track{}, fmt.Errorf("music voice channel id is empty")
 	}
+	metadataStartedAt := time.Now()
+	queryKind := musicQueryLogKind(query)
+	queryFingerprint := musicQueryFingerprint(query)
 	if err := b.canAcceptMusicTrack(guildID, voiceChannelID); err != nil {
+		logMusicAddTrackFailure(req, guildID, userID, voiceChannelID, queryKind, queryFingerprint, query, "admission_rejected", time.Since(metadataStartedAt), err)
 		return music.Track{}, err
 	}
 	releaseMetadataResolution, ok := b.reserveMusicMetadataResolution(guildID)
 	if !ok {
+		logMusicAddTrackFailure(req, guildID, userID, voiceChannelID, queryKind, queryFingerprint, query, "metadata_busy", time.Since(metadataStartedAt), errMusicMetadataResolutionPending)
 		return music.Track{}, errMusicMetadataResolutionPending
 	}
 	defer releaseMetadataResolution()
 
-	metadataStartedAt := time.Now()
-	queryKind := musicQueryLogKind(query)
-	queryFingerprint := musicQueryFingerprint(query)
 	logger.Info("event=%q action=%q source=%q outcome=%q guild_id=%q user_id=%q voice_channel_id=%q query_kind=%q query_length=%q query_fingerprint=%q", "music_admission", "add_track", musicAdmissionLogSource(req.Source), "metadata_start", guildID, userID, voiceChannelID, queryKind, fmt.Sprintf("%d", len(query)), queryFingerprint)
 	track, err := b.resolveMusicTrack(ctx, musicResolveRequest{Query: query, RequestedByID: userID})
 	if err != nil {
-		durationMS := time.Since(metadataStartedAt).Milliseconds()
-		logger.Error("event=%q action=%q source=%q outcome=%q guild_id=%q user_id=%q voice_channel_id=%q query_kind=%q query_fingerprint=%q duration_ms=%q error=%q", "music_admission", "add_track", musicAdmissionLogSource(req.Source), "metadata_failure", guildID, userID, voiceChannelID, queryKind, queryFingerprint, fmt.Sprintf("%d", durationMS), sanitizeMusicCommandErrorForLog(err, query))
+		logMusicAddTrackFailure(req, guildID, userID, voiceChannelID, queryKind, queryFingerprint, query, "metadata_failure", time.Since(metadataStartedAt), err)
 		return music.Track{}, err
 	}
 	if err := validateMusicTrackPolicy(track); err != nil {
+		logMusicAddTrackFailure(req, guildID, userID, voiceChannelID, queryKind, queryFingerprint, query, "policy_rejected", time.Since(metadataStartedAt), err)
 		return music.Track{}, err
 	}
 	track.RequestedByID = userID
 	track.GuildID = guildID
 	track.VoiceChannelID = voiceChannelID
 	if err := b.enqueueMusicTrack(b.musicPlaybackContext(), guildID, track); err != nil {
+		logMusicAddTrackFailure(req, guildID, userID, voiceChannelID, queryKind, queryFingerprint, query, "enqueue_failure", time.Since(metadataStartedAt), err)
 		return music.Track{}, err
 	}
 	logger.Info("event=%q action=%q source=%q outcome=%q guild_id=%q user_id=%q voice_channel_id=%q query_kind=%q query_fingerprint=%q duration_ms=%q", "music_admission", "add_track", musicAdmissionLogSource(req.Source), "queued", guildID, userID, voiceChannelID, queryKind, queryFingerprint, fmt.Sprintf("%d", time.Since(metadataStartedAt).Milliseconds()))
 	return track, nil
+}
+
+func logMusicAddTrackFailure(req musicAddTrackRequest, guildID, userID, voiceChannelID, queryKind, queryFingerprint, query, outcome string, duration time.Duration, err error) {
+	logger.Error("event=%q action=%q source=%q outcome=%q guild_id=%q user_id=%q voice_channel_id=%q query_kind=%q query_fingerprint=%q duration_ms=%q error=%q", "music_admission", "add_track", musicAdmissionLogSource(req.Source), outcome, guildID, userID, voiceChannelID, queryKind, queryFingerprint, fmt.Sprintf("%d", duration.Milliseconds()), sanitizeMusicCommandErrorForLog(err, query))
 }
 
 func musicAdmissionLogSource(source string) string {
@@ -330,6 +337,9 @@ func (b *Bot) logMusicSearchResult(req musicSearchRequest, stats musicSearchStat
 }
 
 func classifyMusicSearchOutcome(stats musicSearchStats, err error) string {
+	if errors.Is(err, context.DeadlineExceeded) {
+		return "search_timeout"
+	}
 	if err != nil {
 		return "search_failure"
 	}

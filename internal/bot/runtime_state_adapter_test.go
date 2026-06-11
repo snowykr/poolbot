@@ -3,6 +3,7 @@ package bot
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"strings"
 	"testing"
@@ -18,6 +19,7 @@ import (
 	"github.com/disgoorg/snowflake/v2"
 	"poolbot/internal/config"
 	"poolbot/internal/models"
+	"poolbot/internal/music"
 )
 
 func TestDiscordRuntimeNilSafety(t *testing.T) {
@@ -949,6 +951,70 @@ func TestDisgoModalSubmitDeferredFollowupUsesOriginalResponseDelete(t *testing.T
 	}
 	if len(fakeClient.followupDeleteRequests) != 1 {
 		t.Fatalf("followup delete requests = %d, want 1", len(fakeClient.followupDeleteRequests))
+	}
+}
+
+func TestDisgoMusicPanelKeywordModalLogsDeferredFailureNearE2E(t *testing.T) {
+	channelID := "654"
+	panelID := "777"
+	var interaction disgodiscord.ModalSubmitInteraction
+	if err := json.Unmarshal([]byte(`{
+		"id":"1",
+		"type":5,
+		"application_id":"999",
+		"token":"token-1",
+		"version":1,
+		"guild_id":"321",
+		"channel":{"id":"654","type":0,"name":"music"},
+		"member":{"user":{"id":"111","username":"listener"},"roles":[],"permissions":"0"},
+		"message":{"id":"777","channel_id":"654","content":"","author":{"id":"999","username":"poolbot","bot":true},"timestamp":"2026-06-11T00:00:00.000000+00:00","edited_timestamp":null,"tts":false,"mention_everyone":false,"mentions":[],"mention_roles":[],"attachments":[],"embeds":[],"pinned":false,"type":0},
+		"data":{"custom_id":"music:add_modal","components":[{"type":1,"components":[{"type":4,"custom_id":"query","style":1,"label":"검색어 또는 URL","value":"lofi","required":true}]}]}
+	}`), &interaction); err != nil {
+		t.Fatalf("failed to decode disgo modal submit interaction: %v", err)
+	}
+
+	var respondCalls int
+	event := &disgoevents.ModalSubmitInteractionCreate{
+		ModalSubmitInteraction: interaction,
+		Respond: func(disgodiscord.InteractionResponseType, disgodiscord.InteractionResponseData, ...disgorest.RequestOpt) error {
+			respondCalls++
+			return errors.New("discord defer failed")
+		},
+	}
+
+	logs := captureBotLogsAtLevel(t, "info", func() {
+		b := newTestBot()
+		b.getMusicPanelConfigFn = func(string) (*models.MusicChannel, error) {
+			return &models.MusicChannel{GuildID: "321", ChannelID: &channelID, PanelMessageID: &panelID, ConfigGeneration: 1, Enabled: true}, nil
+		}
+		b.currentMusicUserVoiceChannelIDFn = func(string, string) string { return "voice-1" }
+		b.searchMusicTracksFn = func(context.Context, string) ([]music.Track, error) {
+			t.Fatal("search should not run after disgo deferred response failure")
+			return nil, nil
+		}
+
+		handle := newDisgoModalSubmitInteractionHandle(event)
+		data := musicPanelModalDataFromDisgo(event)
+		if data.MessageID != panelID || data.Values["query"] != "lofi" {
+			t.Fatalf("unexpected modal data from disgo: %+v", data)
+		}
+		b.handleMusicPanelModalSubmit(handle, data)
+	})
+
+	if respondCalls != 1 {
+		t.Fatalf("respond calls = %d, want 1", respondCalls)
+	}
+	for _, want := range []string{
+		`event="music_panel"`,
+		`action="initial_search_defer"`,
+		`guild_id="321"`,
+		`channel_id="654"`,
+		`user_id="111"`,
+		`error="discord defer failed"`,
+	} {
+		if !strings.Contains(logs, want) {
+			t.Fatalf("expected %q in logs %q", want, logs)
+		}
 	}
 }
 

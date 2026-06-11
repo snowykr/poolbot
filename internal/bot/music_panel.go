@@ -615,23 +615,29 @@ func (b *Bot) handleMusicPanelModalSubmit(handle commandInteractionHandle, data 
 	}
 	if !musicPanelQueryIsURL(query) {
 		if err := handle.respondDiscordMessageSpec(discordMessageSpec{Ephemeral: true}, commandInteractionResponseDeferredMessage); err != nil {
+			b.logMusicPanelInteractionFailure("initial_search_defer", handle, nil, err)
 			return
 		}
 		b.createMusicPanelSearchSession(handle, panelMessageID, userID, query)
 		return
 	}
 	if err := handle.respondDiscordMessageSpec(discordMessageSpec{Ephemeral: true}, commandInteractionResponseDeferredMessage); err != nil {
+		b.logMusicPanelInteractionFailure("url_add_defer", handle, nil, err)
 		return
 	}
 	ctx, cancel := context.WithTimeout(b.musicCommandContext(), musicMetadataTimeout)
 	defer cancel()
 	track, err := b.addMusicTrack(ctx, musicAddTrackRequest{GuildID: handle.guildID, UserID: userID, VoiceChannelID: voiceChannelID, Query: query, Source: "panel_modal"})
 	if err != nil {
-		_, _ = b.sendOrUpdateMusicPanelUserEphemeral(handle, data.MessageID, discordMessageSpec{Embeds: []discordEmbedSpec{{Title: "❌ 오류", Description: musicPanelAdmissionErrorMessage(err), Color: musicCommandErrorColor}}, Ephemeral: true}.toCommandMessageSpec())
+		if _, sendErr := b.sendOrUpdateMusicPanelUserEphemeral(handle, data.MessageID, discordMessageSpec{Embeds: []discordEmbedSpec{{Title: "❌ 오류", Description: musicPanelAdmissionErrorMessage(err), Color: musicCommandErrorColor}}, Ephemeral: true}.toCommandMessageSpec()); sendErr != nil {
+			b.logMusicPanelInteractionFailure("url_add_error_ephemeral", handle, nil, sendErr)
+		}
 		return
 	}
 	b.refreshMusicPanel(handle.guildID)
-	_, _ = b.sendOrUpdateMusicPanelUserEphemeral(handle, data.MessageID, discordMessageSpec{Embeds: []discordEmbedSpec{{Title: "🎵 대기열 추가", Description: track.Title, Color: musicCommandColor}}, Ephemeral: true}.toCommandMessageSpec())
+	if _, sendErr := b.sendOrUpdateMusicPanelUserEphemeral(handle, data.MessageID, discordMessageSpec{Embeds: []discordEmbedSpec{{Title: "🎵 대기열 추가", Description: track.Title, Color: musicCommandColor}}, Ephemeral: true}.toCommandMessageSpec()); sendErr != nil {
+		b.logMusicPanelInteractionFailure("url_add_success_ephemeral", handle, nil, sendErr)
+	}
 }
 
 func (b *Bot) handleMusicPanelSearchModalSubmit(handle commandInteractionHandle, data musicPanelModalData, query string) {

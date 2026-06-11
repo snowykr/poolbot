@@ -212,9 +212,39 @@ func TestSearchMetadataReturnsValidatedCandidatesAndUsesSearchLimit(t *testing.T
 	}
 }
 
+func TestSearchMetadataWithStatsPassesProxyArgsToYtDlpSearchCommand(t *testing.T) {
+	t.Setenv("YTDLP_PROXY", "socks5h://host.docker.internal:18081")
+
+	var gotArgs []string
+	_, err := SearchMetadataWithStats(context.Background(), "lofi hip hop", 5, MetadataCommand{
+		CommandContext: func(_ context.Context, name string, args ...string) *exec.Cmd {
+			gotArgs = append([]string{name}, args...)
+			return metadataCommandOutput(`{"entries":[]}`)(context.Background(), name, args...)
+		},
+	})
+	if err != nil {
+		t.Fatalf("SearchMetadataWithStats returned error: %v", err)
+	}
+	wantPrefix := []string{"yt-dlp", "--proxy", "socks5h://host.docker.internal:18081"}
+	if len(gotArgs) < len(wantPrefix) {
+		t.Fatalf("metadata search command args = %v, want proxy prefix", gotArgs)
+	}
+	for i, want := range wantPrefix {
+		if gotArgs[i] != want {
+			t.Fatalf("metadata search command args[%d] = %q, want %q; all args=%v", i, gotArgs[i], want, gotArgs)
+		}
+	}
+	if !strings.Contains(strings.Join(gotArgs, " "), "ytsearch5:lofi hip hop") {
+		t.Fatalf("expected ytsearch target in args, got %v", gotArgs)
+	}
+	if !strings.Contains(strings.Join(gotArgs, " "), "--flat-playlist") {
+		t.Fatalf("expected flat playlist search args, got %v", gotArgs)
+	}
+}
+
 func TestSearchMetadataParsesYTDLPJSONLines(t *testing.T) {
 	results, err := SearchMetadata(context.Background(), "lofi", 5, MetadataCommand{
-		CommandContext: metadataCommandOutput(`{"webpage_url":"https://www.youtube.com/watch?v=one","title":"one"}
+		CommandContext: metadataCommandOutput(`{"webpage_url":"https://www.youtube.com/watch?v=one","title":"one","thumbnails":[{"url":"https://i.ytimg.com/vi/one/hqdefault.jpg"}]}
 {"webpage_url":"https://www.youtube.com/watch?v=two","title":"two"}`),
 	})
 	if err != nil {
@@ -222,6 +252,35 @@ func TestSearchMetadataParsesYTDLPJSONLines(t *testing.T) {
 	}
 	if len(results) != 2 || results[0].Title != "one" || results[1].Title != "two" {
 		t.Fatalf("SearchMetadata JSON-lines results = %+v, want two entries", results)
+	}
+	if results[0].Thumbnail != "https://i.ytimg.com/vi/one/hqdefault.jpg" {
+		t.Fatalf("SearchMetadata thumbnail = %q", results[0].Thumbnail)
+	}
+}
+func TestSearchMetadataParsesFlatPlaylistLiveStatus(t *testing.T) {
+	results, err := SearchMetadata(context.Background(), "lofi", 5, MetadataCommand{
+		CommandContext: metadataCommandOutput(`{"webpage_url":"https://www.youtube.com/watch?v=live","title":"live","live_status":"is_live"}
+{"webpage_url":"https://www.youtube.com/watch?v=upcoming","title":"upcoming","live_status":"is_upcoming"}
+{"webpage_url":"https://www.youtube.com/watch?v=processing","title":"processing","live_status":"post_live"}
+{"webpage_url":"https://www.youtube.com/watch?v=vod","title":"vod","live_status":"was_live"}`),
+	})
+	if err != nil {
+		t.Fatalf("SearchMetadata returned error: %v", err)
+	}
+	if len(results) != 4 {
+		t.Fatalf("SearchMetadata result count = %d, want 4", len(results))
+	}
+	if !results[0].IsLive {
+		t.Fatalf("live_status is_live result was not marked live: %+v", results[0])
+	}
+	if !results[1].IsLive {
+		t.Fatalf("live_status is_upcoming result was not marked live: %+v", results[1])
+	}
+	if !results[2].IsLive {
+		t.Fatalf("live_status post_live result was not marked live: %+v", results[2])
+	}
+	if results[3].IsLive {
+		t.Fatalf("live_status was_live result was incorrectly marked live: %+v", results[3])
 	}
 }
 
@@ -337,6 +396,21 @@ func TestSearchMetadataWithStatsReturnsValidStdoutOnCommandFailure(t *testing.T)
 		t.Fatalf("salvaged stats = %+v, want raw=2 valid=2 invalid=0", result.Stats)
 	}
 }
+
+func TestSearchMetadataWithStatsReturnsDeadlineExceededWhenCommandTimesOut(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10)
+	defer cancel()
+
+	_, err := SearchMetadataWithStats(ctx, "lofi", 5, MetadataCommand{
+		CommandContext: func(ctx context.Context, _ string, _ ...string) *exec.Cmd {
+			return exec.CommandContext(ctx, "/bin/sh", "-c", "sleep 1")
+		},
+	})
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("SearchMetadataWithStats error = %v, want context deadline exceeded", err)
+	}
+}
+
 func metadataCommandOutput(stdout string) func(context.Context, string, ...string) *exec.Cmd {
 	return func(ctx context.Context, _ string, _ ...string) *exec.Cmd {
 		return exec.CommandContext(ctx, "/bin/sh", "-c", "cat <<'JSON'\n"+stdout+"\nJSON")

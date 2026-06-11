@@ -55,16 +55,22 @@ type MetadataSearchResult struct {
 }
 
 type metadataPayload struct {
-	WebpageURL     string            `json:"webpage_url"`
-	OriginalURL    string            `json:"original_url"`
-	URL            string            `json:"url"`
-	Title          string            `json:"title"`
-	DurationString string            `json:"duration_string"`
-	Duration       json.RawMessage   `json:"duration"`
-	Thumbnail      string            `json:"thumbnail"`
-	Uploader       string            `json:"uploader"`
-	IsLive         bool              `json:"is_live"`
-	Entries        []metadataPayload `json:"entries"`
+	WebpageURL     string             `json:"webpage_url"`
+	OriginalURL    string             `json:"original_url"`
+	URL            string             `json:"url"`
+	Title          string             `json:"title"`
+	DurationString string             `json:"duration_string"`
+	Duration       json.RawMessage    `json:"duration"`
+	Thumbnail      string             `json:"thumbnail"`
+	Thumbnails     []thumbnailPayload `json:"thumbnails"`
+	Uploader       string             `json:"uploader"`
+	IsLive         bool               `json:"is_live"`
+	LiveStatus     string             `json:"live_status"`
+	Entries        []metadataPayload  `json:"entries"`
+}
+
+type thumbnailPayload struct {
+	URL string `json:"url"`
 }
 
 // ResolveMetadata resolves a query or YouTube URL into validated track metadata.
@@ -97,6 +103,9 @@ func ResolveMetadata(ctx context.Context, query string, command MetadataCommand)
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
 	if err := cmd.Run(); err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return Metadata{}, fmt.Errorf("yt-dlp metadata: %w", ctxErr)
+		}
 		message := strings.TrimSpace(stderr.String())
 		if message == "" {
 			message = err.Error()
@@ -148,7 +157,7 @@ func SearchMetadataWithStats(ctx context.Context, query string, limit int, comma
 	if commandContext == nil {
 		commandContext = exec.CommandContext
 	}
-	args, err := BuildMetadataArgs(fmt.Sprintf("ytsearch%d:%s", limit, query))
+	args, err := BuildSearchMetadataArgs(fmt.Sprintf("ytsearch%d:%s", limit, query))
 	if err != nil {
 		return MetadataSearchResult{}, err
 	}
@@ -159,6 +168,9 @@ func SearchMetadataWithStats(ctx context.Context, query string, limit int, comma
 	cmd.Stderr = &stderr
 	runErr := cmd.Run()
 	if runErr != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return MetadataSearchResult{}, fmt.Errorf("yt-dlp metadata: %w", ctxErr)
+		}
 		result, decodeErr := searchMetadataResultFromOutput(stdout.Bytes(), limit)
 		if decodeErr == nil && len(result.Results) > 0 {
 			return result, nil
@@ -223,7 +235,7 @@ func decodeMetadataSearchPayloads(raw []byte) ([]metadataPayload, error) {
 }
 
 func metadataPayloadIsEmpty(payload metadataPayload) bool {
-	return strings.TrimSpace(firstNonEmpty(payload.WebpageURL, payload.OriginalURL, payload.URL, payload.Title, payload.DurationString, payload.Thumbnail, payload.Uploader)) == "" &&
+	return strings.TrimSpace(firstNonEmpty(payload.WebpageURL, payload.OriginalURL, payload.URL, payload.Title, payload.DurationString, payload.Thumbnail, payload.Uploader, payload.LiveStatus)) == "" &&
 		len(payload.Duration) == 0 &&
 		!payload.IsLive &&
 		len(payload.Entries) == 0
@@ -234,9 +246,9 @@ func metadataFromPayload(payload metadataPayload) (Metadata, error) {
 		URL:       firstNonEmpty(payload.WebpageURL, payload.OriginalURL, payload.URL),
 		Title:     strings.TrimSpace(payload.Title),
 		Duration:  firstNonEmpty(payload.DurationString, metadataDurationString(payload.Duration)),
-		Thumbnail: strings.TrimSpace(payload.Thumbnail),
+		Thumbnail: firstNonEmpty(payload.Thumbnail, firstThumbnailURL(payload.Thumbnails)),
 		Uploader:  strings.TrimSpace(payload.Uploader),
-		IsLive:    payload.IsLive,
+		IsLive:    metadataPayloadIsLive(payload),
 	}
 	if metadata.URL == "" {
 		return Metadata{}, fmt.Errorf("yt-dlp metadata URL is empty")
@@ -248,6 +260,26 @@ func metadataFromPayload(payload metadataPayload) (Metadata, error) {
 		metadata.Title = metadata.URL
 	}
 	return metadata, nil
+}
+
+func firstThumbnailURL(thumbnails []thumbnailPayload) string {
+	for _, thumbnail := range thumbnails {
+		if url := strings.TrimSpace(thumbnail.URL); url != "" {
+			return url
+		}
+	}
+	return ""
+}
+func metadataPayloadIsLive(payload metadataPayload) bool {
+	if payload.IsLive {
+		return true
+	}
+	switch strings.ToLower(strings.TrimSpace(payload.LiveStatus)) {
+	case "is_live", "is_upcoming", "post_live":
+		return true
+	default:
+		return false
+	}
 }
 
 func classifyMetadataCommandError(message string) error {

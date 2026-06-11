@@ -157,7 +157,9 @@ func (b *Bot) expireMusicPanelUserEphemeral(key musicPanelEphemeralKey, generati
 		return
 	}
 	if deleteFn != nil {
-		_ = deleteFn()
+		if err := deleteFn(); err != nil {
+			logger.Error("event=%q action=%q guild_id=%q user_id=%q panel_message_id=%q message_id=%q error=%q", "music_panel", "panel_ephemeral_expire_delete", key.guildID, key.userID, key.panelMessageID, messageID, sanitizeMusicCommandErrorForLog(err, ""))
+		}
 	}
 }
 

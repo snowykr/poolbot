@@ -1046,6 +1046,44 @@ func TestHandleMusicPanelModalSubmitCreatesNewEphemeralWhenPreviousDeleteFails(t
 	}
 }
 
+func TestHandleMusicPanelKeywordModalLogsDeferredResponseFailure(t *testing.T) {
+	channelID := "channel-1"
+	panelID := "panel-1"
+	logs := captureBotLogsAtLevel(t, "info", func() {
+		b := newTestBot()
+		b.getMusicPanelConfigFn = func(string) (*models.MusicChannel, error) {
+			return &models.MusicChannel{GuildID: "guild-1", ChannelID: &channelID, PanelMessageID: &panelID, ConfigGeneration: 1, Enabled: true}, nil
+		}
+		b.currentMusicUserVoiceChannelIDFn = func(string, string) string { return "voice-1" }
+		b.searchMusicTracksFn = func(context.Context, string) ([]music.Track, error) {
+			t.Fatal("search should not start after deferred response failure")
+			return nil, nil
+		}
+		handle := commandInteractionHandle{
+			guildID:   "guild-1",
+			channelID: channelID,
+			inner:     &discordInteraction{Member: &discordMember{User: &discordUser{ID: "user-1"}}},
+			respondMessageSpecFn: func(discordMessageSpec, commandInteractionResponseType) error {
+				return errors.New("defer failed")
+			},
+		}
+
+		b.handleMusicPanelModalSubmit(handle, musicPanelModalData{CustomID: musicPanelModalCustomID, Values: map[string]string{"query": "lofi"}, MessageID: panelID})
+	})
+
+	for _, want := range []string{
+		`event="music_panel"`,
+		`action="initial_search_defer"`,
+		`guild_id="guild-1"`,
+		`user_id="user-1"`,
+		`error="defer failed"`,
+	} {
+		if !strings.Contains(logs, want) {
+			t.Fatalf("expected %q in logs %q", want, logs)
+		}
+	}
+}
+
 func TestHandleMusicPanelKeywordSearchSelectsThenConfirmsStoredURL(t *testing.T) {
 	b := newTestBot()
 	channelID := "channel-1"
