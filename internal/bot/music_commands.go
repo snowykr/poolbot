@@ -51,6 +51,14 @@ type musicAddTrackRequest struct {
 	Query          string
 	Source         string
 }
+type musicAddResolvedTrackRequest struct {
+	GuildID        string
+	UserID         string
+	VoiceChannelID string
+	Track          music.Track
+	Source         string
+}
+
 type musicSearchRequest struct {
 	Query   string
 	Source  string
@@ -166,6 +174,50 @@ func (b *Bot) addMusicTrack(ctx context.Context, req musicAddTrackRequest) (musi
 		return music.Track{}, err
 	}
 	logger.Info("event=%q action=%q source=%q outcome=%q guild_id=%q user_id=%q voice_channel_id=%q query_kind=%q query_fingerprint=%q duration_ms=%q", "music_admission", "add_track", musicAdmissionLogSource(req.Source), "queued", guildID, userID, voiceChannelID, queryKind, queryFingerprint, fmt.Sprintf("%d", time.Since(metadataStartedAt).Milliseconds()))
+	return track, nil
+}
+
+func (b *Bot) enqueueResolvedMusicTrack(req musicAddResolvedTrackRequest) (music.Track, error) {
+	guildID := strings.TrimSpace(req.GuildID)
+	userID := strings.TrimSpace(req.UserID)
+	voiceChannelID := strings.TrimSpace(req.VoiceChannelID)
+	track := req.Track
+	query := strings.TrimSpace(track.URL)
+	startedAt := time.Now()
+	queryKind := musicQueryLogKind(query)
+	queryFingerprint := musicQueryFingerprint(query)
+	logReq := musicAddTrackRequest{
+		GuildID:        guildID,
+		UserID:         userID,
+		VoiceChannelID: voiceChannelID,
+		Query:          query,
+		Source:         req.Source,
+	}
+	if guildID == "" {
+		return music.Track{}, fmt.Errorf("music guild id is empty")
+	}
+	if voiceChannelID == "" {
+		return music.Track{}, fmt.Errorf("music voice channel id is empty")
+	}
+	if userID == "" {
+		return music.Track{}, fmt.Errorf("music user id is empty")
+	}
+	if err := b.canAcceptMusicTrack(guildID, voiceChannelID); err != nil {
+		logMusicAddTrackFailure(logReq, guildID, userID, voiceChannelID, queryKind, queryFingerprint, query, "admission_rejected", time.Since(startedAt), err)
+		return music.Track{}, err
+	}
+	if err := validateMusicTrackPolicy(track); err != nil {
+		logMusicAddTrackFailure(logReq, guildID, userID, voiceChannelID, queryKind, queryFingerprint, query, "policy_rejected", time.Since(startedAt), err)
+		return music.Track{}, err
+	}
+	track.RequestedByID = userID
+	track.GuildID = guildID
+	track.VoiceChannelID = voiceChannelID
+	if err := b.enqueueMusicTrack(b.musicPlaybackContext(), guildID, track); err != nil {
+		logMusicAddTrackFailure(logReq, guildID, userID, voiceChannelID, queryKind, queryFingerprint, query, "enqueue_failure", time.Since(startedAt), err)
+		return music.Track{}, err
+	}
+	logger.Info("event=%q action=%q source=%q outcome=%q guild_id=%q user_id=%q voice_channel_id=%q query_kind=%q query_fingerprint=%q duration_ms=%q", "music_admission", "add_track", musicAdmissionLogSource(req.Source), "queued", guildID, userID, voiceChannelID, queryKind, queryFingerprint, fmt.Sprintf("%d", time.Since(startedAt).Milliseconds()))
 	return track, nil
 }
 

@@ -887,31 +887,25 @@ func (b *Bot) handleMusicPanelSearchConfirm(handle commandInteractionHandle, dat
 		_ = handle.respondDiscordMessageSpec(discordMessageSpec{Embeds: []discordEmbedSpec{{Title: "❌ 오류", Description: musicPanelMissingVoiceMessage, Color: musicCommandErrorColor}}, Ephemeral: true}, commandInteractionResponseUpdateMessage)
 		return
 	}
-	if err := handle.respondDiscordMessageSpec(discordMessageSpec{}, commandInteractionResponseDeferredUpdateMessage); err != nil {
-		return
-	}
 	selected := session.results[session.selectedIndex]
-	ctx, cancel := context.WithTimeout(b.musicCommandContext(), musicMetadataTimeout)
-	defer cancel()
-	track, err := b.addMusicTrack(ctx, musicAddTrackRequest{GuildID: handle.guildID, UserID: userID, VoiceChannelID: voiceChannelID, Query: selected.URL, Source: "panel_search_confirm"})
-	if err != nil {
-		b.discardMusicPanelSearchSession(session.id)
-		spec := discordMessageSpec{Embeds: []discordEmbedSpec{{Title: "❌ 오류", Description: musicPanelAdmissionErrorMessage(err), Color: musicCommandErrorColor}}, Ephemeral: true}
-		if handle.updateOriginalResponseFn != nil {
-			_, _ = handle.updateOriginalResponse(spec)
-		} else {
-			_ = handle.respondDiscordMessageSpec(spec, commandInteractionResponseUpdateMessage)
-		}
+	if err := handle.respondDiscordMessageSpec(renderMusicPanelSearchEnqueueLoadingMessage(selected), commandInteractionResponseUpdateMessage); err != nil {
+		b.logMusicPanelInteractionFailure("confirm_loading_update", handle, session, err)
 		return
 	}
 	b.discardMusicPanelSearchSession(session.id)
+	if handle.updateOriginalResponseFn == nil {
+		b.logMusicPanelInteractionFailure("confirm_final_update_unavailable", handle, session, fmt.Errorf("interaction original response updater is unavailable"))
+		return
+	}
+	track, err := b.enqueueResolvedMusicTrack(musicAddResolvedTrackRequest{GuildID: handle.guildID, UserID: userID, VoiceChannelID: voiceChannelID, Track: selected, Source: "panel_search_confirm"})
+	if err != nil {
+		spec := discordMessageSpec{Embeds: []discordEmbedSpec{{Title: "❌ 오류", Description: musicPanelAdmissionErrorMessage(err), Color: musicCommandErrorColor}}, Ephemeral: true}
+		_, _ = handle.updateOriginalResponse(spec)
+		return
+	}
 	b.refreshMusicPanel(handle.guildID)
 	spec := discordMessageSpec{Embeds: []discordEmbedSpec{{Title: "🎵 대기열 추가", Description: track.Title, Color: musicCommandColor}}, Ephemeral: true}
-	if handle.updateOriginalResponseFn != nil {
-		_, _ = handle.updateOriginalResponse(spec)
-	} else {
-		_ = handle.respondDiscordMessageSpec(spec, commandInteractionResponseUpdateMessage)
-	}
+	_, _ = handle.updateOriginalResponse(spec)
 }
 
 func (b *Bot) handleMusicPanelSearchChange(handle commandInteractionHandle, data musicPanelComponentData) {
@@ -945,7 +939,7 @@ func (b *Bot) handleMusicPanelSearchCancel(handle commandInteractionHandle, data
 		if handle.updateOriginalResponseFn != nil {
 			_, _ = handle.updateOriginalResponse(spec)
 		} else {
-			_ = handle.respondDiscordMessageSpec(spec, commandInteractionResponseUpdateMessage)
+			b.logMusicPanelInteractionFailure("cancel_update_original_unavailable", handle, session, fmt.Errorf("interaction original response updater is unavailable"))
 		}
 	}
 }
@@ -1009,6 +1003,18 @@ func renderMusicPanelSearchMessage(session musicPanelSearchSession, searchErr er
 
 func renderMusicPanelSearchStaleMessage() discordMessageSpec {
 	return discordMessageSpec{Embeds: []discordEmbedSpec{{Title: "❌ 오류", Description: "검색 상태가 만료되었거나 음악 패널이 변경되었습니다. 음악 추가를 다시 시작해 주세요.", Color: musicCommandErrorColor}}, Components: nil, Ephemeral: true}
+}
+
+func renderMusicPanelSearchEnqueueLoadingMessage(track music.Track) discordMessageSpec {
+	description := "대기열에 등록 중입니다. 잠시만 기다려 주세요."
+	if formatted := strings.TrimSpace(formatMusicTrack(track)); formatted != "" {
+		description = "대기열에 등록 중입니다. 잠시만 기다려 주세요.\n\n" + formatted
+	}
+	return discordMessageSpec{
+		Embeds:     []discordEmbedSpec{{Title: "🎵 대기열 등록 중", Description: description, Color: musicCommandColor}},
+		Components: nil,
+		Ephemeral:  true,
+	}
 }
 
 func truncateDiscordComponentText(value string, limit int) string {

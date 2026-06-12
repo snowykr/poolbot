@@ -1084,7 +1084,7 @@ func TestHandleMusicPanelKeywordModalLogsDeferredResponseFailure(t *testing.T) {
 	}
 }
 
-func TestHandleMusicPanelKeywordSearchSelectsThenConfirmsStoredURL(t *testing.T) {
+func TestHandleMusicPanelKeywordSearchConfirmReusesSelectedTrack(t *testing.T) {
 	b := newTestBot()
 	channelID := "channel-1"
 	panelID := "panel-1"
@@ -1101,18 +1101,20 @@ func TestHandleMusicPanelKeywordSearchSelectsThenConfirmsStoredURL(t *testing.T)
 			{URL: "https://www.youtube.com/watch?v=two", Title: "two", Duration: "4:00", Uploader: "uploader"},
 		}, nil
 	}
-	confirmDeferred := false
-	var resolvedQuery string
-	b.resolveMusicTrackFn = func(_ context.Context, req musicResolveRequest) (music.Track, error) {
-		if !confirmDeferred {
-			t.Fatal("confirm resolved selected URL before deferred update acknowledgement")
-		}
-		resolvedQuery = req.Query
-		return music.Track{URL: req.Query, Title: "resolved selected"}, nil
+	b.resolveMusicTrackFn = func(context.Context, musicResolveRequest) (music.Track, error) {
+		t.Fatal("confirm must reuse selected search result metadata without resolving again")
+		return music.Track{}, nil
 	}
 	manager := music.NewSessionManager(nil)
 	b.musicSessionManager = manager
+	var events []string
+	var enqueued music.Track
 	b.enqueueMusicTrackFn = func(ctx context.Context, guildID string, track music.Track) error {
+		events = append(events, "enqueue")
+		if guildID != "guild-1" {
+			t.Fatalf("enqueue guild = %q, want guild-1", guildID)
+		}
+		enqueued = track
 		return manager.Enqueue(ctx, guildID, track)
 	}
 
@@ -1153,8 +1155,6 @@ func TestHandleMusicPanelKeywordSearchSelectsThenConfirmsStoredURL(t *testing.T)
 		switch responseType {
 		case commandInteractionResponseUpdateMessage:
 			searchSpec = spec
-		case commandInteractionResponseDeferredUpdateMessage:
-			confirmDeferred = true
 		default:
 			t.Fatalf("component response type = %s", responseType)
 		}
@@ -1165,22 +1165,222 @@ func TestHandleMusicPanelKeywordSearchSelectsThenConfirmsStoredURL(t *testing.T)
 		t.Fatalf("selected search spec = %+v", searchSpec)
 	}
 
-	updatedOriginal := false
-	componentHandle.updateOriginalResponseFn = func(spec discordMessageSpec) (*discordMessage, error) {
-		updatedOriginal = true
+	var finalSpec discordMessageSpec
+	componentHandle.respondMessageSpecFn = func(spec discordMessageSpec, responseType commandInteractionResponseType) error {
+		if responseType != commandInteractionResponseUpdateMessage {
+			t.Fatalf("confirm response type = %s, want update", responseType)
+		}
+		events = append(events, "loading_update")
 		searchSpec = spec
+		if len(spec.Embeds) != 1 || spec.Embeds[0].Title != "🎵 대기열 등록 중" || !strings.Contains(spec.Embeds[0].Description, "대기열에 등록 중입니다") {
+			t.Fatalf("unexpected loading spec: %+v", spec)
+		}
+		if b.musicPanelSearchSession(sessionID) == nil {
+			t.Fatal("session must remain until loading update succeeds")
+		}
+		return nil
+	}
+	componentHandle.updateOriginalResponseFn = func(spec discordMessageSpec) (*discordMessage, error) {
+		events = append(events, "final_update")
+		finalSpec = spec
 		return &discordMessage{ID: "search-message-1"}, nil
 	}
 
 	b.handleMusicPanelComponent(componentHandle, musicPanelComponentData{CustomID: musicPanelSearchConfirmPrefix + sessionID, MessageID: "search-message-1"})
-	if resolvedQuery != "https://www.youtube.com/watch?v=two" {
-		t.Fatalf("confirm resolved query = %q, want selected URL", resolvedQuery)
+	if strings.Join(events, ",") != "loading_update,enqueue,final_update" {
+		t.Fatalf("events = %v, want loading_update, enqueue, final_update", events)
 	}
-	if !updatedOriginal {
-		t.Fatal("confirm should update original response after deferred acknowledgement")
+	if enqueued.URL != "https://www.youtube.com/watch?v=two" || enqueued.Title != "two" || enqueued.Duration != "4:00" || enqueued.Uploader != "uploader" {
+		t.Fatalf("unexpected enqueued track: %+v", enqueued)
+	}
+	if enqueued.RequestedByID != "user-1" || enqueued.GuildID != "guild-1" || enqueued.VoiceChannelID != "voice-1" {
+		t.Fatalf("selected track fields were not overwritten from confirm context: %+v", enqueued)
+	}
+	if len(finalSpec.Embeds) != 1 || finalSpec.Embeds[0].Title != "🎵 대기열 추가" || finalSpec.Embeds[0].Description != "two" {
+		t.Fatalf("unexpected final spec: %+v", finalSpec)
 	}
 	if b.musicPanelSearchSession(sessionID) != nil {
-		t.Fatal("confirm should discard search session")
+		t.Fatal("confirm should discard search session after loading update succeeds")
+	}
+
+	componentHandle.respondMessageSpecFn = func(spec discordMessageSpec, responseType commandInteractionResponseType) error {
+		if responseType != commandInteractionResponseUpdateMessage || len(spec.Embeds) != 1 || spec.Embeds[0].Title != "❌ 오류" {
+			t.Fatalf("duplicate confirm should return stale update, got type=%s spec=%+v", responseType, spec)
+		}
+		return nil
+	}
+	b.handleMusicPanelComponent(componentHandle, musicPanelComponentData{CustomID: musicPanelSearchConfirmPrefix + sessionID, MessageID: "search-message-1"})
+}
+
+func TestHandleMusicPanelSearchConfirmRequiresOriginalResponseUpdate(t *testing.T) {
+	b := newTestBot()
+	channelID := "channel-1"
+	panelID := "panel-1"
+	b.getMusicPanelConfigFn = func(string) (*models.MusicChannel, error) {
+		return &models.MusicChannel{GuildID: "guild-1", ChannelID: &channelID, PanelMessageID: &panelID, ConfigGeneration: 1, Enabled: true}, nil
+	}
+	b.currentMusicUserVoiceChannelIDFn = func(string, string) string { return "voice-1" }
+	b.musicSessionManager = music.NewSessionManager(nil)
+	enqueueCalled := false
+	b.enqueueMusicTrackFn = func(context.Context, string, music.Track) error {
+		enqueueCalled = true
+		return nil
+	}
+	session := &musicPanelSearchSession{
+		id:             "session-1",
+		guildID:        "guild-1",
+		panelMessageID: panelID,
+		userID:         "user-1",
+		results:        []music.Track{{URL: "https://www.youtube.com/watch?v=one", Title: "one"}},
+		selectedIndex:  0,
+		messageID:      "search-message-1",
+	}
+	b.storeMusicPanelSearchSession(session)
+	handle := commandInteractionHandle{
+		guildID:   "guild-1",
+		channelID: channelID,
+		inner:     &discordInteraction{Member: &discordMember{User: &discordUser{ID: "user-1"}}},
+		respondMessageSpecFn: func(spec discordMessageSpec, responseType commandInteractionResponseType) error {
+			if responseType != commandInteractionResponseUpdateMessage || len(spec.Embeds) != 1 || spec.Embeds[0].Title != "🎵 대기열 등록 중" {
+				t.Fatalf("expected loading update, got type=%s spec=%+v", responseType, spec)
+			}
+			return nil
+		},
+	}
+	b.handleMusicPanelComponent(handle, musicPanelComponentData{CustomID: musicPanelSearchConfirmPrefix + session.id, MessageID: "search-message-1"})
+	if enqueueCalled {
+		t.Fatal("confirm must not enqueue when original response updater is unavailable after loading")
+	}
+	if b.musicPanelSearchSession(session.id) != nil {
+		t.Fatal("loading success should discard session even when final updater is unavailable")
+	}
+}
+
+func TestHandleMusicPanelSearchConfirmLoadingFailurePreservesSessionAndSkipsEnqueue(t *testing.T) {
+	b := newTestBot()
+	channelID := "channel-1"
+	panelID := "panel-1"
+	b.getMusicPanelConfigFn = func(string) (*models.MusicChannel, error) {
+		return &models.MusicChannel{GuildID: "guild-1", ChannelID: &channelID, PanelMessageID: &panelID, ConfigGeneration: 1, Enabled: true}, nil
+	}
+	b.currentMusicUserVoiceChannelIDFn = func(string, string) string { return "voice-1" }
+	b.musicSessionManager = music.NewSessionManager(nil)
+	b.enqueueMusicTrackFn = func(context.Context, string, music.Track) error {
+		t.Fatal("confirm must not enqueue when loading update fails")
+		return nil
+	}
+	session := &musicPanelSearchSession{
+		id:             "session-1",
+		guildID:        "guild-1",
+		panelMessageID: panelID,
+		userID:         "user-1",
+		results:        []music.Track{{URL: "https://www.youtube.com/watch?v=one", Title: "one"}},
+		selectedIndex:  0,
+		messageID:      "search-message-1",
+	}
+	b.storeMusicPanelSearchSession(session)
+	handle := commandInteractionHandle{
+		guildID:   "guild-1",
+		channelID: channelID,
+		inner:     &discordInteraction{Member: &discordMember{User: &discordUser{ID: "user-1"}}},
+		respondMessageSpecFn: func(discordMessageSpec, commandInteractionResponseType) error {
+			return errors.New("update failed")
+		},
+		updateOriginalResponseFn: func(discordMessageSpec) (*discordMessage, error) {
+			t.Fatal("final update must not run when loading update fails")
+			return nil, nil
+		},
+	}
+	b.handleMusicPanelComponent(handle, musicPanelComponentData{CustomID: musicPanelSearchConfirmPrefix + session.id, MessageID: "search-message-1"})
+	if b.musicPanelSearchSession(session.id) == nil {
+		t.Fatal("loading failure should preserve session for retry")
+	}
+}
+
+func TestHandleMusicPanelSearchConfirmFailureUpdatesOriginalResponse(t *testing.T) {
+	b := newTestBot()
+	channelID := "channel-1"
+	panelID := "panel-1"
+	b.getMusicPanelConfigFn = func(string) (*models.MusicChannel, error) {
+		return &models.MusicChannel{GuildID: "guild-1", ChannelID: &channelID, PanelMessageID: &panelID, ConfigGeneration: 1, Enabled: true}, nil
+	}
+	b.currentMusicUserVoiceChannelIDFn = func(string, string) string { return "voice-1" }
+	b.musicSessionManager = music.NewSessionManager(nil)
+	b.enqueueMusicTrackFn = func(context.Context, string, music.Track) error {
+		return music.ErrQueueFull
+	}
+	b.resolveMusicTrackFn = func(context.Context, musicResolveRequest) (music.Track, error) {
+		t.Fatal("confirm failure path must not resolve selected URL metadata")
+		return music.Track{}, nil
+	}
+	session := &musicPanelSearchSession{
+		id:             "session-1",
+		guildID:        "guild-1",
+		panelMessageID: panelID,
+		userID:         "user-1",
+		results:        []music.Track{{URL: "https://www.youtube.com/watch?v=one", Title: "one"}},
+		selectedIndex:  0,
+		messageID:      "search-message-1",
+	}
+	b.storeMusicPanelSearchSession(session)
+	var events []string
+	var finalSpec discordMessageSpec
+	handle := commandInteractionHandle{
+		guildID:   "guild-1",
+		channelID: channelID,
+		inner:     &discordInteraction{Member: &discordMember{User: &discordUser{ID: "user-1"}}},
+		respondMessageSpecFn: func(discordMessageSpec, commandInteractionResponseType) error {
+			events = append(events, "loading_update")
+			return nil
+		},
+		updateOriginalResponseFn: func(spec discordMessageSpec) (*discordMessage, error) {
+			events = append(events, "final_update")
+			finalSpec = spec
+			return &discordMessage{ID: "search-message-1"}, nil
+		},
+	}
+	b.handleMusicPanelComponent(handle, musicPanelComponentData{CustomID: musicPanelSearchConfirmPrefix + session.id, MessageID: "search-message-1"})
+	if strings.Join(events, ",") != "loading_update,final_update" {
+		t.Fatalf("events = %v, want loading_update, final_update", events)
+	}
+	if len(finalSpec.Embeds) != 1 || finalSpec.Embeds[0].Title != "❌ 오류" || finalSpec.Embeds[0].Description != musicPanelFullQueueMessage {
+		t.Fatalf("unexpected failure final spec: %+v", finalSpec)
+	}
+}
+
+func TestHandleMusicPanelSearchCancelDoesNotDoubleRespondWhenUpdateUnavailable(t *testing.T) {
+	b := newTestBot()
+	channelID := "channel-1"
+	panelID := "panel-1"
+	b.getMusicPanelConfigFn = func(string) (*models.MusicChannel, error) {
+		return &models.MusicChannel{GuildID: "guild-1", ChannelID: &channelID, PanelMessageID: &panelID, ConfigGeneration: 1, Enabled: true}, nil
+	}
+	session := &musicPanelSearchSession{
+		id:             "session-1",
+		guildID:        "guild-1",
+		panelMessageID: panelID,
+		userID:         "user-1",
+		results:        []music.Track{{URL: "https://www.youtube.com/watch?v=one", Title: "one"}},
+		selectedIndex:  0,
+		messageID:      "search-message-1",
+	}
+	b.storeMusicPanelSearchSession(session)
+	var responseTypes []commandInteractionResponseType
+	handle := commandInteractionHandle{
+		guildID:   "guild-1",
+		channelID: channelID,
+		inner:     &discordInteraction{Member: &discordMember{User: &discordUser{ID: "user-1"}}},
+		respondMessageSpecFn: func(_ discordMessageSpec, responseType commandInteractionResponseType) error {
+			responseTypes = append(responseTypes, responseType)
+			return nil
+		},
+		deleteOriginalResponseFn: func() error {
+			return errors.New("delete denied")
+		},
+	}
+	b.handleMusicPanelComponent(handle, musicPanelComponentData{CustomID: musicPanelSearchCancelPrefix + session.id, MessageID: "search-message-1"})
+	if len(responseTypes) != 1 || responseTypes[0] != commandInteractionResponseDeferredUpdateMessage {
+		t.Fatalf("cancel responses = %v, want only deferred update", responseTypes)
 	}
 }
 
