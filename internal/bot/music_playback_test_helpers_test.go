@@ -38,6 +38,7 @@ type recordingMusicVoiceConnection struct {
 	cancelAfterFrames int
 	cancel            context.CancelFunc
 	sendErr           error
+	speakingErr       error
 }
 
 func (c *recordingMusicVoiceConnection) GuildID() string {
@@ -52,6 +53,9 @@ func (c *recordingMusicVoiceConnection) Speaking(state bool) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.speakingStates = append(c.speakingStates, state)
+	if c.speakingErr != nil {
+		return c.speakingErr
+	}
 	return nil
 }
 

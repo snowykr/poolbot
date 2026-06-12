@@ -243,6 +243,29 @@ func TestMusicPlaybackWrapsRecoverableTransportSendFailureWithProgress(t *testin
 		t.Fatalf("expected underlying disgovoice recoverable wrapper to survive")
 	}
 }
+func TestMusicPlaybackWrapsSpeakingStartFailureForRetry(t *testing.T) {
+	speakingErr := errors.New("voice transport closed before speaking")
+	conn := &recordingMusicVoiceConnection{guildID: "guild-1", channelID: "voice-1", speakingErr: speakingErr}
+	reset := setMusicPlaybackFrameWaitForTest(func(context.Context, time.Duration) error { return nil })
+	defer reset()
+
+	ogg := buildMusicTestOggStream([][]byte{
+		[]byte("OpusHead"),
+		[]byte("OpusTags"),
+		{0x11},
+	})
+	err := sendMusicOggOpus(context.Background(), conn, bytes.NewReader(ogg))
+	var recoverable *music.RecoverableTransportPlaybackError
+	if !errors.As(err, &recoverable) {
+		t.Fatalf("expected speaking failure to become recoverable, got %T %[1]v", err)
+	}
+	if recoverable.SentPackets != 0 || recoverable.ResumeMS != 0 || recoverable.Classification != "speaking_start" {
+		t.Fatalf("recoverable metadata = %#v, want zero-progress speaking_start", recoverable)
+	}
+	if !errors.Is(err, speakingErr) {
+		t.Fatalf("expected original speaking error identity to survive, got %v", err)
+	}
+}
 
 func TestMusicPlaybackLeavesNonTransportSendFailureUnwrapped(t *testing.T) {
 	sendErr := errors.New("media-ish failure")

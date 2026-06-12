@@ -267,7 +267,7 @@ func sendMusicOpusPacket(ctx context.Context, conn voiceConnection, packet []byt
 	if sentPackets == 0 && !handlesOwnSpeaking {
 		if err := conn.Speaking(true); err != nil {
 			logger.Warn("event=%q action=%q outcome=%q packet_index=%q error=%q", "music_playback", "speaking", "failure", fmt.Sprintf("%d", sentPackets), err.Error())
-			return false, fmt.Errorf("music voice speaking start: %w", err)
+			return false, fmt.Errorf("music voice speaking start: %w", &disgovoice.RecoverableVoiceTransportError{Op: "speaking_start", Err: err})
 		}
 		*speaking = true
 	}
