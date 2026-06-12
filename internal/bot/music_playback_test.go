@@ -10,6 +10,8 @@ import (
 	"testing"
 	"time"
 
+	"poolbot/internal/disgovoice"
+
 	"poolbot/internal/music"
 )
 
@@ -197,6 +199,107 @@ func TestMusicPlaybackStopsOnContextCancel(t *testing.T) {
 	}
 	if adapter.joinCalls != 0 {
 		t.Fatalf("expected no join after cancellation, got %d", adapter.joinCalls)
+	}
+}
+
+func TestMusicResumeMSFromSentPacketsClampsRewind(t *testing.T) {
+	tests := []struct {
+		sentPackets int
+		want        int
+	}{
+		{sentPackets: 0, want: 0},
+		{sentPackets: 149, want: 0},
+		{sentPackets: 150, want: 0},
+		{sentPackets: 151, want: 20},
+		{sentPackets: 3118, want: 59360},
+	}
+	for _, test := range tests {
+		if got := musicResumeMSFromSentPackets(test.sentPackets); got != test.want {
+			t.Fatalf("musicResumeMSFromSentPackets(%d) = %d, want %d", test.sentPackets, got, test.want)
+		}
+	}
+}
+
+func TestMusicPlaybackWrapsRecoverableTransportSendFailureWithProgress(t *testing.T) {
+	sendErr := &disgovoice.RecoverableVoiceTransportError{Op: "udp_write", Err: errors.New("closed udp")}
+	conn := &recordingMusicVoiceConnection{guildID: "guild-1", channelID: "voice-1", sendErr: sendErr}
+	reset := setMusicPlaybackFrameWaitForTest(func(context.Context, time.Duration) error { return nil })
+	defer reset()
+
+	ogg := buildMusicTestOggStream([][]byte{
+		[]byte("OpusHead"),
+		[]byte("OpusTags"),
+		{0x11},
+	})
+	err := sendMusicOggOpus(context.Background(), conn, bytes.NewReader(ogg))
+	var recoverable *music.RecoverableTransportPlaybackError
+	if !errors.As(err, &recoverable) {
+		t.Fatalf("expected music recoverable playback error, got %T %[1]v", err)
+	}
+	if recoverable.SentPackets != 0 || recoverable.ResumeMS != 0 || recoverable.Classification != "udp_write" {
+		t.Fatalf("recoverable metadata = %#v, want zero-progress udp_write", recoverable)
+	}
+	if !errors.As(err, new(*disgovoice.RecoverableVoiceTransportError)) {
+		t.Fatalf("expected underlying disgovoice recoverable wrapper to survive")
+	}
+}
+func TestMusicPlaybackWrapsSpeakingStartFailureForRetry(t *testing.T) {
+	speakingErr := errors.New("voice transport closed before speaking")
+	conn := &recordingMusicVoiceConnection{guildID: "guild-1", channelID: "voice-1", speakingErr: speakingErr}
+	reset := setMusicPlaybackFrameWaitForTest(func(context.Context, time.Duration) error { return nil })
+	defer reset()
+
+	ogg := buildMusicTestOggStream([][]byte{
+		[]byte("OpusHead"),
+		[]byte("OpusTags"),
+		{0x11},
+	})
+	err := sendMusicOggOpus(context.Background(), conn, bytes.NewReader(ogg))
+	var recoverable *music.RecoverableTransportPlaybackError
+	if !errors.As(err, &recoverable) {
+		t.Fatalf("expected speaking failure to become recoverable, got %T %[1]v", err)
+	}
+	if recoverable.SentPackets != 0 || recoverable.ResumeMS != 0 || recoverable.Classification != "speaking_start" {
+		t.Fatalf("recoverable metadata = %#v, want zero-progress speaking_start", recoverable)
+	}
+	if !errors.Is(err, speakingErr) {
+		t.Fatalf("expected original speaking error identity to survive, got %v", err)
+	}
+}
+
+func TestMusicPlaybackLeavesNonTransportSendFailureUnwrapped(t *testing.T) {
+	sendErr := errors.New("media-ish failure")
+	conn := &recordingMusicVoiceConnection{guildID: "guild-1", channelID: "voice-1", sendErr: sendErr}
+	reset := setMusicPlaybackFrameWaitForTest(func(context.Context, time.Duration) error { return nil })
+	defer reset()
+
+	ogg := buildMusicTestOggStream([][]byte{
+		[]byte("OpusHead"),
+		[]byte("OpusTags"),
+		{0x11},
+	})
+	err := sendMusicOggOpus(context.Background(), conn, bytes.NewReader(ogg))
+	if !errors.Is(err, sendErr) {
+		t.Fatalf("expected original error identity, got %v", err)
+	}
+	var recoverable *music.RecoverableTransportPlaybackError
+	if errors.As(err, &recoverable) {
+		t.Fatalf("expected non-transport error not to become recoverable: %#v", recoverable)
+	}
+}
+
+func TestMusicRecoverablePlaybackErrorHonorsCanceledContext(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	sendErr := &disgovoice.RecoverableVoiceTransportError{Op: "udp_write", Err: errors.New("closed udp")}
+
+	err := musicRecoverablePlaybackError(ctx, 10, sendErr)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled, got %v", err)
+	}
+	var recoverable *music.RecoverableTransportPlaybackError
+	if errors.As(err, &recoverable) {
+		t.Fatalf("expected canceled context not to be wrapped as recoverable: %#v", recoverable)
 	}
 }
 

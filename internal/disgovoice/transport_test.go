@@ -6,6 +6,7 @@ import (
 	"io"
 	"iter"
 	"net"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -53,6 +54,47 @@ func TestManagerHandleVoiceServerUpdateForwardsDisgoEvent(t *testing.T) {
 	}
 	if raw.voiceServerUpdate.Endpoint == nil || *raw.voiceServerUpdate.Endpoint != endpoint {
 		t.Fatalf("expected endpoint %q, got %v", endpoint, raw.voiceServerUpdate.Endpoint)
+	}
+}
+
+func TestManagerJoinDoesNotBlockVoiceStateUpdates(t *testing.T) {
+	openStarted := make(chan struct{})
+	releaseOpen := make(chan struct{})
+	raw := &stubDisgoManager{conn: &stubDisgoConn{udp: &stubUDPConn{}, openStarted: openStarted, releaseOpen: releaseOpen}}
+	manager := &managerImpl{inner: raw}
+
+	joinDone := make(chan error, 1)
+	go func() {
+		_, err := manager.Join(context.Background(), "11", "22", JoinConfig{})
+		joinDone <- err
+	}()
+
+	select {
+	case <-openStarted:
+	case <-time.After(time.Second):
+		t.Fatal("join did not start opening")
+	}
+
+	handled := make(chan struct{})
+	go func() {
+		channelID := snowflake.ID(22)
+		manager.HandleVoiceStateUpdate(disgogateway.EventVoiceStateUpdate{VoiceState: disgodiscord.VoiceState{
+			GuildID:   snowflake.ID(11),
+			ChannelID: &channelID,
+			UserID:    snowflake.ID(33),
+		}})
+		close(handled)
+	}()
+
+	select {
+	case <-handled:
+	case <-time.After(100 * time.Millisecond):
+		t.Fatal("voice state update blocked behind Join")
+	}
+
+	close(releaseOpen)
+	if err := <-joinDone; err != nil {
+		t.Fatalf("Join returned error: %v", err)
 	}
 }
 
@@ -161,11 +203,93 @@ func TestTransportConnectionPropagatesSpeakingError(t *testing.T) {
 	}
 }
 
-func TestTransportConnectionReturnsNotReadyWhenUDPUnavailable(t *testing.T) {
+func TestTransportConnectionDoesNotClassifySpeakingErrorRecoverable(t *testing.T) {
+	rawConn := &stubDisgoConn{udp: &stubUDPConn{}, setSpeakingErr: context.DeadlineExceeded}
+	conn := newTransportConnection(rawConn, "guild-1", "voice-1")
+	defer func() { _ = conn.Disconnect() }()
+
+	err := conn.SendOpusFrame(context.Background(), []byte{0x01})
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected deadline error identity, got %v", err)
+	}
+	if IsRecoverableVoiceTransportSendError(err) {
+		t.Fatalf("expected speaking error to remain non-recoverable")
+	}
+}
+
+func TestTransportConnectionDoesNotClassifySetSpeakingNotReadyRecoverable(t *testing.T) {
+	rawConn := &stubDisgoConn{udp: &stubUDPConn{}, setSpeakingErr: ErrVoiceTransportNotReady}
+	conn := newTransportConnection(rawConn, "guild-1", "voice-1")
+	defer func() { _ = conn.Disconnect() }()
+
+	err := conn.SendOpusFrame(context.Background(), []byte{0x01})
+	if !errors.Is(err, ErrVoiceTransportNotReady) {
+		t.Fatalf("expected not-ready error identity, got %v", err)
+	}
+	if IsRecoverableVoiceTransportSendError(err) {
+		t.Fatalf("expected SetSpeaking not-ready error to remain non-recoverable")
+	}
+}
+
+func TestTransportEnsureSpeakingClosedTransportIsRecoverable(t *testing.T) {
+	conn := newTransportConnection(&stubDisgoConn{udp: &stubUDPConn{}}, "guild-1", "voice-1")
+	close(conn.closedCh)
+
+	err := conn.ensureSpeaking(context.Background())
+	if !errors.Is(err, ErrVoiceTransportNotReady) {
+		t.Fatalf("expected not-ready error identity, got %v", err)
+	}
+	var recoverable *RecoverableVoiceTransportError
+	if !errors.As(err, &recoverable) {
+		t.Fatalf("expected recoverable wrapper from closed ensureSpeaking path, got %T %[1]v", err)
+	}
+}
+
+func TestTransportConnectionReturnsRecoverableNotReadyWhenUDPUnavailable(t *testing.T) {
 	conn := newTransportConnection(&stubDisgoConn{}, "guild-1", "voice-1")
 	defer func() { _ = conn.Disconnect() }()
-	if err := conn.SendOpusFrame(context.Background(), []byte{0x01}); !errors.Is(err, ErrVoiceTransportNotReady) {
+	err := conn.SendOpusFrame(context.Background(), []byte{0x01})
+	if !errors.Is(err, ErrVoiceTransportNotReady) {
 		t.Fatalf("expected transport-not-ready error, got %v", err)
+	}
+	var recoverable *RecoverableVoiceTransportError
+	if !errors.As(err, &recoverable) {
+		t.Fatalf("expected recoverable transport wrapper, got %T %[1]v", err)
+	}
+	if !IsRecoverableVoiceTransportSendError(err) {
+		t.Fatalf("expected IsRecoverableVoiceTransportSendError true")
+	}
+}
+
+func TestTransportConnectionWrapsUDPWriteFailureAsRecoverable(t *testing.T) {
+	writeErr := errors.New("udp closed")
+	conn := newTransportConnection(&stubDisgoConn{udp: &stubUDPConn{writeErr: writeErr}}, "guild-1", "voice-1")
+	defer func() { _ = conn.Disconnect() }()
+
+	err := conn.SendOpusFrame(context.Background(), []byte{0x01})
+	if !errors.Is(err, writeErr) {
+		t.Fatalf("expected write error identity, got %v", err)
+	}
+	var recoverable *RecoverableVoiceTransportError
+	if !errors.As(err, &recoverable) {
+		t.Fatalf("expected recoverable transport wrapper, got %T %[1]v", err)
+	}
+	if recoverable.Op != "udp_write" {
+		t.Fatalf("recoverable Op = %q, want udp_write", recoverable.Op)
+	}
+}
+
+func TestTransportConnectionWrapsShortWriteAsRecoverable(t *testing.T) {
+	conn := newTransportConnection(&stubDisgoConn{udp: &stubUDPConn{shortWrite: true}}, "guild-1", "voice-1")
+	defer func() { _ = conn.Disconnect() }()
+
+	err := conn.SendOpusFrame(context.Background(), []byte{0x01, 0x02})
+	if !errors.Is(err, io.ErrShortWrite) {
+		t.Fatalf("expected short write identity, got %v", err)
+	}
+	var recoverable *RecoverableVoiceTransportError
+	if !errors.As(err, &recoverable) {
+		t.Fatalf("expected recoverable transport wrapper, got %T %[1]v", err)
 	}
 }
 
@@ -193,6 +317,14 @@ func TestTransportConnectionDisconnectIsIdempotent(t *testing.T) {
 	}
 	if rawConn.closeCount() != 1 {
 		t.Fatalf("expected one underlying close, got %d", rawConn.closeCount())
+	}
+}
+
+func TestTransportConnectionDisconnectRecoversClosePanic(t *testing.T) {
+	conn := newTransportConnection(&stubDisgoConn{panicOnClose: true}, "guild-1", "voice-1")
+	err := conn.Disconnect()
+	if err == nil || !strings.Contains(err.Error(), "disconnect panic") {
+		t.Fatalf("Disconnect error = %v, want recovered panic error", err)
 	}
 }
 
@@ -253,6 +385,9 @@ type stubDisgoConn struct {
 	setSpeakingErr error
 	openErr        error
 	closeCalls     int
+	panicOnClose   bool
+	openStarted    chan struct{}
+	releaseOpen    chan struct{}
 	providerCancel context.CancelFunc
 }
 
@@ -396,17 +531,29 @@ func (c *stubDisgoConn) UDP() disgovoice.UDPConn {
 
 func (c *stubDisgoConn) Open(_ context.Context, channelID snowflake.ID, selfMute bool, selfDeaf bool) error {
 	c.mu.Lock()
-	defer c.mu.Unlock()
 	if c.openErr != nil {
+		c.mu.Unlock()
 		return c.openErr
 	}
 	c.openChannelID = channelID
 	c.openMute = selfMute
 	c.openDeaf = selfDeaf
+	openStarted := c.openStarted
+	releaseOpen := c.releaseOpen
+	c.mu.Unlock()
+	if openStarted != nil {
+		close(openStarted)
+	}
+	if releaseOpen != nil {
+		<-releaseOpen
+	}
 	return nil
 }
 
 func (c *stubDisgoConn) Close(_ context.Context) {
+	if c.panicOnClose {
+		panic("close panic")
+	}
 	c.mu.Lock()
 	if c.providerCancel != nil {
 		c.providerCancel()
@@ -429,8 +576,10 @@ func (c *stubDisgoConn) closeCount() int {
 }
 
 type stubUDPConn struct {
-	mu     sync.Mutex
-	writes [][]byte
+	mu         sync.Mutex
+	writes     [][]byte
+	writeErr   error
+	shortWrite bool
 }
 
 func (c *stubUDPConn) LocalAddr() net.Addr { return nil }
@@ -457,8 +606,14 @@ func (c *stubUDPConn) ReadPacket() (*disgovoice.Packet, error) { return nil, io.
 
 func (c *stubUDPConn) Write(p []byte) (int, error) {
 	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.writeErr != nil {
+		return 0, c.writeErr
+	}
 	c.writes = append(c.writes, append([]byte(nil), p...))
-	c.mu.Unlock()
+	if c.shortWrite {
+		return len(p) - 1, nil
+	}
 	return len(p), nil
 }
 

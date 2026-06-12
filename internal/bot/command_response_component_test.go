@@ -132,6 +132,29 @@ func TestDiscordMessageSpecUpdateCanClearContent(t *testing.T) {
 	}
 }
 
+func TestDiscordStringSelectOmitsEmptyOptionDescription(t *testing.T) {
+	selectMenu := discordStringSelectSpec{
+		CustomID:    "music:search:select:session-1",
+		Placeholder: "검색 결과 선택",
+		Options: []discordStringSelectOptionSpec{
+			{Label: "Title only", Value: "0"},
+			{Label: "With metadata", Value: "1", Description: "3:21 artist"},
+		},
+		MinValues: 1,
+		MaxValues: 1,
+	}.disgoStringSelect()
+
+	if len(selectMenu.Options) != 2 {
+		t.Fatalf("options = %d, want 2", len(selectMenu.Options))
+	}
+	if selectMenu.Options[0].Description != "" {
+		t.Fatalf("empty description option = %q, want omitted/empty", selectMenu.Options[0].Description)
+	}
+	if selectMenu.Options[1].Description != "3:21 artist" {
+		t.Fatalf("metadata description = %q, want preserved", selectMenu.Options[1].Description)
+	}
+}
+
 func TestCommandInteractionResponseTypesIncludeComponentsAndModals(t *testing.T) {
 	if got := commandInteractionResponseDeferredUpdateMessage.discord(); got != discordInteractionResponseDeferredUpdateMessage {
 		t.Fatalf("deferred update discord response type = %d", got)

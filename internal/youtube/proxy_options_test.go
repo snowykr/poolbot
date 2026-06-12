@@ -38,3 +38,53 @@ func TestBuildMetadataArgsDisablesYtDlpCache(t *testing.T) {
 	}
 	t.Fatalf("BuildMetadataArgs = %v, want --no-cache-dir", args)
 }
+
+func TestBuildMetadataArgsEnablesRemoteEJSComponents(t *testing.T) {
+	t.Setenv("YTDLP_PROXY", "")
+
+	args, err := BuildMetadataArgs("https://www.youtube.com/watch?v=dQw4w9WgXcQ")
+	if err != nil {
+		t.Fatalf("BuildMetadataArgs returned error: %v", err)
+	}
+
+	if !containsAdjacentArgs(args, "--remote-components", "ejs:github") {
+		t.Fatalf("BuildMetadataArgs = %v, want --remote-components ejs:github", args)
+	}
+}
+
+func TestBuildSearchMetadataArgsUsesFlatPlaylist(t *testing.T) {
+	t.Setenv("YTDLP_PROXY", "socks5h://127.0.0.1:18081")
+
+	args, err := BuildSearchMetadataArgs("ytsearch5:lofi")
+	if err != nil {
+		t.Fatalf("BuildSearchMetadataArgs returned error: %v", err)
+	}
+
+	if !containsAdjacentArgs(args, "--proxy", "socks5h://127.0.0.1:18081") {
+		t.Fatalf("BuildSearchMetadataArgs = %v, want proxy args", args)
+	}
+	if !containsArg(args, "--flat-playlist") {
+		t.Fatalf("BuildSearchMetadataArgs = %v, want --flat-playlist", args)
+	}
+	if !containsAdjacentArgs(args, "--remote-components", "ejs:github") {
+		t.Fatalf("BuildSearchMetadataArgs = %v, want --remote-components ejs:github", args)
+	}
+}
+
+func containsAdjacentArgs(args []string, key, value string) bool {
+	for i := 0; i+1 < len(args); i++ {
+		if args[i] == key && args[i+1] == value {
+			return true
+		}
+	}
+	return false
+}
+
+func containsArg(args []string, value string) bool {
+	for _, arg := range args {
+		if arg == value {
+			return true
+		}
+	}
+	return false
+}

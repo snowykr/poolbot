@@ -1,10 +1,15 @@
 package bot
 
 import (
+	"context"
 	"errors"
-	"poolbot/internal/models"
 	"strings"
 	"testing"
+	"time"
+
+	"poolbot/internal/models"
+	"poolbot/internal/music"
+	"poolbot/internal/youtube"
 )
 
 func TestCommandSchemaIncludesOnlyMusicChannelCommand(t *testing.T) {
@@ -318,5 +323,105 @@ func TestMusicChannelCommandAllowsDisabledOrEmptyTTSChannel(t *testing.T) {
 		if !saved {
 			t.Fatalf("expected music channel save for non-conflicting config %+v", config)
 		}
+	}
+}
+
+func TestMusicSearchStatsClassifierDistinguishesEmptyErrorsAndFilteredResults(t *testing.T) {
+	tests := []struct {
+		name     string
+		stats    musicSearchStats
+		err      error
+		outcome  string
+		severity string
+	}{
+		{
+			name:     "raw empty is info",
+			stats:    musicSearchStats{},
+			outcome:  "search_empty",
+			severity: "info",
+		},
+		{
+			name:     "command error is error",
+			err:      errors.New("yt-dlp metadata: failed"),
+			outcome:  "search_failure",
+			severity: "error",
+		},
+		{
+			name:     "context deadline is timeout",
+			err:      context.DeadlineExceeded,
+			outcome:  "search_timeout",
+			severity: "error",
+		},
+		{
+			name:     "invalid payload contract failure is error",
+			stats:    musicSearchStats{RawEntryCount: 2, InvalidPayloadDropCount: 2},
+			outcome:  "metadata_contract_failure",
+			severity: "error",
+		},
+		{
+			name:     "policy filtered empty is warn",
+			stats:    musicSearchStats{RawEntryCount: 2, ValidMetadataCount: 2, PolicyFilteredCount: 2},
+			outcome:  "search_filtered_empty",
+			severity: "warn",
+		},
+		{
+			name:     "playable result is success info",
+			stats:    musicSearchStats{RawEntryCount: 2, ValidMetadataCount: 2, PlayableCount: 1, PolicyFilteredCount: 1},
+			outcome:  "search_success",
+			severity: "info",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := classifyMusicSearchOutcome(tt.stats, tt.err); got != tt.outcome {
+				t.Fatalf("outcome = %q, want %q", got, tt.outcome)
+			}
+			if got := musicSearchLogSeverity(tt.stats, tt.err); got != tt.severity {
+				t.Fatalf("severity = %q, want %q", got, tt.severity)
+			}
+		})
+	}
+}
+
+type streamRequestTestLifecycle struct{}
+
+func (streamRequestTestLifecycle) Join(context.Context, string, string) (music.VoiceConnection, error) {
+	return streamRequestTestConn{}, nil
+}
+
+type streamRequestTestConn struct{}
+
+func (streamRequestTestConn) GuildID() string   { return "guild-1" }
+func (streamRequestTestConn) ChannelID() string { return "voice-1" }
+func (streamRequestTestConn) Disconnect() error { return nil }
+
+func TestMusicStreamRequestUsesPlaybackAttemptSeekMS(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+
+	requests := make(chan youtube.StreamRequest, 2)
+	failedFirst := false
+	manager := music.NewSessionManager(nil, music.WithVoiceLifecycle(streamRequestTestLifecycle{}, music.TrackPlayerFunc(func(playCtx context.Context, _ music.VoiceConnection, track music.Track) error {
+		requests <- musicStreamRequestForTrack(playCtx, track)
+		attempt, _ := music.PlaybackAttemptFromContext(playCtx)
+		if !failedFirst {
+			failedFirst = true
+			return &music.RecoverableTransportPlaybackError{SentPackets: 3118, ResumeMS: 59360, ResumeAttempt: attempt.ResumeAttempt, Classification: "udp_write", Err: errors.New("closed udp")}
+		}
+		return nil
+	})))
+
+	if err := manager.Enqueue(ctx, "guild-1", music.Track{URL: "https://www.youtube.com/watch?v=dQw4w9WgXcQ", Title: "first", VoiceChannelID: "voice-1"}); err != nil {
+		t.Fatalf("enqueue returned error: %v", err)
+	}
+
+	first := <-requests
+	retry := <-requests
+	if first.SeekMS != 0 {
+		t.Fatalf("first attempt SeekMS = %d, want 0", first.SeekMS)
+	}
+	if retry.SeekMS != 59360 {
+		t.Fatalf("retry attempt SeekMS = %d, want 59360", retry.SeekMS)
 	}
 }

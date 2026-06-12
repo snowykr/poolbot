@@ -29,6 +29,41 @@ var (
 	ErrVoiceTransportNotReady = errors.New("disgo voice transport is not ready")
 )
 
+// RecoverableVoiceTransportError wraps voice transport send failures that are
+// safe for music playback to recover by reconnecting and retrying once.
+type RecoverableVoiceTransportError struct {
+	Op  string
+	Err error
+}
+
+func (e *RecoverableVoiceTransportError) Error() string {
+	if e == nil {
+		return "recoverable voice transport error"
+	}
+	if e.Err == nil {
+		return fmt.Sprintf("recoverable voice transport error: %s", e.Op)
+	}
+	return fmt.Sprintf("recoverable voice transport error: %s: %v", e.Op, e.Err)
+}
+
+func (e *RecoverableVoiceTransportError) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	return e.Err
+}
+
+func wrapRecoverableVoiceTransportError(op string, err error) error {
+	return &RecoverableVoiceTransportError{Op: op, Err: err}
+}
+
+// IsRecoverableVoiceTransportSendError reports whether err was typed at the
+// SendOpusFrame boundary as recoverable by reconnecting voice transport.
+func IsRecoverableVoiceTransportSendError(err error) bool {
+	var recoverable *RecoverableVoiceTransportError
+	return errors.As(err, &recoverable)
+}
+
 const defaultSpeakingTimeout = 5 * time.Second
 
 // Session is the minimal Discord gateway contract required for voice state updates.
@@ -78,6 +113,13 @@ type Manager interface {
 type managerImpl struct {
 	session Session
 	inner   disgovoice.Manager
+	opMu    sync.Mutex
+}
+
+func recoverVoiceManagerPanic(action string) {
+	if recovered := recover(); recovered != nil {
+		logger.Error("event=%q action=%q outcome=%q error=%q", "music_voice_manager", action, "panic_recovered", fmt.Sprint(recovered))
+	}
 }
 
 type transportConnection struct {
@@ -128,6 +170,9 @@ func (m *managerImpl) HandleVoiceStateUpdate(update disgogateway.EventVoiceState
 	if m == nil || m.inner == nil {
 		return
 	}
+	defer recoverVoiceManagerPanic("voice_state_update")
+	m.opMu.Lock()
+	defer m.opMu.Unlock()
 	m.inner.HandleVoiceStateUpdate(update)
 }
 
@@ -135,10 +180,13 @@ func (m *managerImpl) HandleVoiceServerUpdate(update disgogateway.EventVoiceServ
 	if m == nil || m.inner == nil {
 		return
 	}
+	defer recoverVoiceManagerPanic("voice_server_update")
+	m.opMu.Lock()
+	defer m.opMu.Unlock()
 	m.inner.HandleVoiceServerUpdate(update)
 }
 
-func (m *managerImpl) Join(ctx context.Context, guildID, channelID string, cfg JoinConfig) (Connection, error) {
+func (m *managerImpl) Join(ctx context.Context, guildID, channelID string, cfg JoinConfig) (conn Connection, err error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -148,6 +196,12 @@ func (m *managerImpl) Join(ctx context.Context, guildID, channelID string, cfg J
 	if m == nil || m.inner == nil {
 		return nil, ErrNilSession
 	}
+	defer func() {
+		if recovered := recover(); recovered != nil {
+			err = fmt.Errorf("disgo voice join panic: %v", recovered)
+			conn = nil
+		}
+	}()
 	parsedGuildID, err := parseSnowflakeID("guild", guildID)
 	if err != nil {
 		return nil, err
@@ -156,23 +210,26 @@ func (m *managerImpl) Join(ctx context.Context, guildID, channelID string, cfg J
 	if err != nil {
 		return nil, err
 	}
-	conn := m.inner.CreateConn(parsedGuildID)
-	if conn == nil {
+	rawConn := m.inner.CreateConn(parsedGuildID)
+	if rawConn == nil {
 		return nil, ErrNilConnection
 	}
-	if err := conn.Open(ctx, parsedChannelID, cfg.Mute, cfg.Deaf); err != nil {
+	if err := rawConn.Open(ctx, parsedChannelID, cfg.Mute, cfg.Deaf); err != nil {
 		closeCtx, cancel := context.WithTimeout(context.Background(), defaultSpeakingTimeout)
 		defer cancel()
-		conn.Close(closeCtx)
+		rawConn.Close(closeCtx)
 		return nil, err
 	}
-	return newTransportConnection(conn, parsedGuildID.String(), parsedChannelID.String()), nil
+	return newTransportConnection(rawConn, parsedGuildID.String(), parsedChannelID.String()), nil
 }
 
 func (m *managerImpl) Close(ctx context.Context) {
 	if m == nil || m.inner == nil {
 		return
 	}
+	defer recoverVoiceManagerPanic("close")
+	m.opMu.Lock()
+	defer m.opMu.Unlock()
 	m.inner.Close(ctx)
 }
 
@@ -241,7 +298,7 @@ func (c *transportConnection) SendOpusFrame(ctx context.Context, frame []byte) e
 	}
 	select {
 	case <-c.closedCh:
-		return ErrVoiceTransportNotReady
+		return wrapRecoverableVoiceTransportError("closed_transport", ErrVoiceTransportNotReady)
 	default:
 	}
 	if err := c.ensureSpeaking(ctx); err != nil {
@@ -250,25 +307,33 @@ func (c *transportConnection) SendOpusFrame(ctx context.Context, frame []byte) e
 	udp := c.conn.UDP()
 	if udp == nil {
 		logger.Warn("event=%q action=%q outcome=%q guild_id=%q voice_channel_id=%q reason=%q", "music_voice_transport", "send_opus", "failure", c.guildID, c.channelID, "udp_unavailable")
-		return ErrVoiceTransportNotReady
+		return wrapRecoverableVoiceTransportError("udp_unavailable", ErrVoiceTransportNotReady)
 	}
 	written, err := udp.Write(append([]byte(nil), frame...))
 	if err != nil {
 		logger.Warn("event=%q action=%q outcome=%q guild_id=%q voice_channel_id=%q error=%q", "music_voice_transport", "send_opus", "failure", c.guildID, c.channelID, err.Error())
-		return err
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return err
+		}
+		return wrapRecoverableVoiceTransportError("udp_write", err)
 	}
 	if written != len(frame) {
 		logger.Warn("event=%q action=%q outcome=%q guild_id=%q voice_channel_id=%q reason=%q written=%q expected=%q", "music_voice_transport", "send_opus", "failure", c.guildID, c.channelID, "short_write", fmt.Sprintf("%d", written), fmt.Sprintf("%d", len(frame)))
-		return io.ErrShortWrite
+		return wrapRecoverableVoiceTransportError("short_write", io.ErrShortWrite)
 	}
 	c.recordTransportEgress(time.Now())
 	return nil
 }
 
-func (c *transportConnection) Disconnect() error {
+func (c *transportConnection) Disconnect() (err error) {
 	if c == nil || c.conn == nil {
 		return ErrNilConnection
 	}
+	defer func() {
+		if recovered := recover(); recovered != nil {
+			err = fmt.Errorf("disgo voice disconnect panic: %v", recovered)
+		}
+	}()
 	c.closeOnce.Do(func() {
 		close(c.closedCh)
 		ctx, cancel := context.WithTimeout(context.Background(), defaultSpeakingTimeout)
@@ -323,7 +388,7 @@ func (c *transportConnection) ensureSpeaking(ctx context.Context) error {
 	}
 	select {
 	case <-c.closedCh:
-		return ErrVoiceTransportNotReady
+		return wrapRecoverableVoiceTransportError("speaking_transport_not_ready", ErrVoiceTransportNotReady)
 	default:
 	}
 	c.stateMu.Lock()

@@ -269,21 +269,22 @@ type discordMember struct {
 }
 
 type discordMessage struct {
-	ID              string                      `json:"id"`
-	GuildID         string                      `json:"guild_id"`
-	ChannelID       string                      `json:"channel_id"`
-	Content         string                      `json:"content"`
-	Author          *discordUser                `json:"author"`
-	Member          *discordMember              `json:"member"`
-	Type            int                         `json:"type"`
-	WebhookID       string                      `json:"webhook_id"`
-	Mentions        []*discordUser              `json:"mentions"`
-	MentionRoles    []string                    `json:"mention_roles"`
-	MentionChannels []*discordChannel           `json:"mention_channels"`
-	Attachments     []*discordMessageAttachment `json:"attachments"`
-	Embeds          []*discordMessageEmbed      `json:"embeds"`
-	StickerItems    []*discordStickerItem       `json:"sticker_items"`
-	Timestamp       time.Time                   `json:"timestamp"`
+	ID                  string                      `json:"id"`
+	GuildID             string                      `json:"guild_id"`
+	ChannelID           string                      `json:"channel_id"`
+	Content             string                      `json:"content"`
+	Author              *discordUser                `json:"author"`
+	Member              *discordMember              `json:"member"`
+	Type                int                         `json:"type"`
+	WebhookID           string                      `json:"webhook_id"`
+	Mentions            []*discordUser              `json:"mentions"`
+	MentionRoles        []string                    `json:"mention_roles"`
+	MentionChannels     []*discordChannel           `json:"mention_channels"`
+	Attachments         []*discordMessageAttachment `json:"attachments"`
+	Embeds              []*discordMessageEmbed      `json:"embeds"`
+	StickerItems        []*discordStickerItem       `json:"sticker_items"`
+	Timestamp           time.Time                   `json:"timestamp"`
+	InteractionOriginal bool                        `json:"-"`
 }
 
 // Message is the SDK-neutral boundary model for a Discord message.

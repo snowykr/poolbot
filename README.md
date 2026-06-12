@@ -66,6 +66,8 @@ echo "DATABASE_PASSWORD=$(openssl rand -base64 32)" >> .env
 # Discord Bot Token
 DISCORD_TOKEN=your_discord_bot_token_here
 MUSIC_DISCORD_TOKEN=your_music_discord_bot_token_here
+MUSIC_ACTIVE_SPOOL_MAX_BYTES_PER_GUILD=3221225472
+MUSIC_PLAYBACK_TIMEOUT_GRACE=10m
 
 # PostgreSQL Database Configuration
 DATABASE_HOST=poolbot_postgresql  # Docker 사용 시
@@ -584,9 +586,9 @@ PoolBot 자신을 선택하면 PoolBot이 음성 채널에 참여하여 TTS를 �
 
 음악 채널을 설정하면 PoolBot은 해당 채널에 persistent 음악 패널을 생성하거나 갱신합니다. 사용자는 이 패널에서 추가 버튼으로 YouTube 검색어 또는 URL을 입력해 대기열에 넣고, 패널 버튼/표시 영역으로 정지, 이전/다음, 일시정지/재개, 대기열, 현재곡 상태를 확인·제어합니다. 이전의 음악 재생/정지/건너뛰기/대기열/현재곡 slash 하위 명령어는 더 이상 등록되지 않으며, 오래된 클라이언트나 stale interaction 이 해당 leaf 를 보내면 알 수 없는 음악 명령어로 처리됩니다.
 
-음악 재생은 `MUSIC_DISCORD_TOKEN`으로 로그인한 별도 Discord 봇 계정과 별도 voice manager를 사용합니다. 이 값이 비어 있으면 패널에서 대기열에 추가되기 전에 설정 오류를 반환합니다. 따라서 PoolBot self TTS가 음성 채널에 있어도 음악 재생과 TTS 재생이 서로의 cross-feature voice lock으로 막히지 않습니다. 단, 음악 기능 내부에서는 같은 길드의 음악 세션이 하나의 음성 채널 소유권을 유지하므로 다른 음악 음성 채널로 동시에 재생을 시작할 수 없습니다.
+음악 재생은 `MUSIC_DISCORD_TOKEN`으로 로그인한 별도 Discord 봇 계정과 별도 voice manager를 사용합니다. 이 값이 비어 있으면 패널에서 대기열에 추가되기 전에 설정 오류를 반환합니다. 따라서 PoolBot self TTS가 음성 채널에 있어도 음악 재생과 TTS 재생이 서로의 cross-feature voice lock으로 막히지 않습니다. 단, 음악 기능 내부에서는 같은 길드의 음악 세션이 하나의 음성 채널 소유권을 유지하므로 다른 음악 음성 채널로 동시에 재생을 시작할 수 없습니다. 긴 음악은 유한한 단일 YouTube 영상만 지원하며 라이브와 플레이리스트 묶음/확장은 지원하지 않습니다. 대기열의 곡은 임시 파일로 미리 저장하지 않고 현재 재생 중인 곡만 active download spool temp file을 만듭니다. `MUSIC_ACTIVE_SPOOL_MAX_BYTES_PER_GUILD`는 길드별 active spool 총 byte 수를 제한하며 기본값은 3221225472 bytes(3 GiB)입니다. `0`으로 설정하면 이 가드를 비활성화합니다. 재생 timeout은 알려진 트랙 길이에 `MUSIC_PLAYBACK_TIMEOUT_GRACE`를 더해 계산하며, 알 수 없는 길이는 stop/skip/shutdown으로 취소 가능한 cancel-only playback으로 처리됩니다. spool temp file은 정상 종료, 실패, 스킵, 정지, shutdown 등 재생 컨텍스트 종료 시 삭제됩니다.
 
-YouTube 메타데이터와 스트림 조회는 런타임의 `yt-dlp`를 사용합니다. Docker Compose에서 `YTDLP_PROXY=socks5h://127.0.0.1:18081`를 쓰면 컨테이너 자기 자신을 보게 되므로, 컨테이너에서 접근 가능한 SOCKS endpoint를 사용해야 합니다. Compose 런타임은 `host.docker.internal` 별칭을 제공하므로, 프록시가 Docker 컨테이너에서 닿는 인터페이스에 바인딩되어 있다면 `YTDLP_PROXY=socks5h://host.docker.internal:18081`를 사용할 수 있습니다. loopback-only SSH 터널은 PoolBot을 호스트에서 직접 실행하거나 host-network canary로 검증하세요.
+YouTube 메타데이터와 스트림 조회는 런타임의 `yt-dlp`를 사용합니다. Docker runtime image는 `yt-dlp`의 YouTube JavaScript challenge 해석을 위해 checksum-pinned Deno runtime도 함께 설치합니다. PoolBot은 yt-dlp 실행 시 `--remote-components ejs:github`를 명시해 Deno용 EJS challenge solver component 다운로드를 허용합니다. Deno와 EJS component는 bot-verification/cookie 요구를 우회하는 장치가 아니라, yt-dlp가 지원하는 JS runtime/component 부재 때문에 발생하는 signature/player 해석 실패를 줄이기 위한 런타임 의존성입니다. Docker Compose에서 `YTDLP_PROXY=socks5h://127.0.0.1:18081`를 쓰면 컨테이너 자기 자신을 보게 되므로, 컨테이너에서 접근 가능한 SOCKS endpoint를 사용해야 합니다. Compose 런타임은 `host.docker.internal` 별칭을 제공하므로, 프록시가 Docker 컨테이너에서 닿는 인터페이스에 바인딩되어 있다면 `YTDLP_PROXY=socks5h://host.docker.internal:18081`를 사용할 수 있습니다. loopback-only SSH 터널은 PoolBot을 호스트에서 직접 실행하거나 host-network canary로 검증하세요.
 
 
 ## 기술 스택

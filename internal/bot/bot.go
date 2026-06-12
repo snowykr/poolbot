@@ -317,6 +317,9 @@ func newBotWithBackend(ctx context.Context, cancel context.CancelFunc, cfg *conf
 		ttsAccessInterestedGuilds:     make(map[string]ttsAccessInterestedGuildState),
 		inactiveStartupRestores:       make(map[string]*inactiveStartupRestoreState),
 		messageCreateRecoveries:       make(map[string]*messageCreateRecoveryState),
+		musicDownloadSpools:           make(map[string]int64),
+		musicPanelEphemerals:          make(map[musicPanelEphemeralKey]*musicPanelEphemeralRecord),
+		musicPanelSearchSessions:      make(map[string]*musicPanelSearchSession),
 		persistentDataRecoveries:      make(map[string]*persistentDataRecoveryState),
 		timerQueueRecoveries:          make(map[string]*timerQueueRecoveryState),
 		ttsChannelConfigCache:         newTTSChannelConfigCache(),
@@ -818,8 +821,48 @@ func (b *Bot) onMessageCreate(m *discordMessageCreate) {
 	if b.handleMusicURLMessageIngressHandle(newMusicURLMessageHandle(m)).consumed {
 		return
 	}
-	b.maybeScheduleMusicPanelReposition(&handle)
+	b.handleMusicPanelMessageCreateRepositionHandle(&handle)
 	b.handleTTSIngressHandle(newTTSIngressMessageHandle(m))
+}
+
+func (b *Bot) handleMusicPanelMessageCreateRepositionHandle(handle *messageCreateHandle) {
+	if b == nil || handle == nil || handle.authorIsBot {
+		return
+	}
+	if b.getMusicPanelConfigFn == nil && b.db == nil {
+		return
+	}
+	guildID := strings.TrimSpace(handle.guildID)
+	channelID := strings.TrimSpace(handle.channelID)
+	messageID := strings.TrimSpace(handle.messageID)
+	if guildID == "" || channelID == "" || messageID == "" {
+		return
+	}
+	config, err := b.getMusicPanelConfig(guildID)
+	if err != nil {
+		logger.Warn("Skipping music panel reposition for guild %s channel %s after config lookup failed: %v", guildID, channelID, err)
+		return
+	}
+	if config == nil || !config.Enabled || config.ChannelID == nil || strings.TrimSpace(*config.ChannelID) != channelID || config.PanelMessageID == nil {
+		return
+	}
+	panelMessageID := strings.TrimSpace(*config.PanelMessageID)
+	if panelMessageID == "" || !musicPanelMessageIsNewer(messageID, panelMessageID) {
+		return
+	}
+	b.scheduleMusicPanelRefresh(musicPanelRefreshRequest{guildID: guildID, recreate: true, delay: 250 * time.Millisecond})
+}
+
+func musicPanelMessageIsNewer(messageID, panelMessageID string) bool {
+	messageSnowflake, err := snowflake.Parse(strings.TrimSpace(messageID))
+	if err != nil || messageSnowflake == 0 {
+		return false
+	}
+	panelSnowflake, err := snowflake.Parse(strings.TrimSpace(panelMessageID))
+	if err != nil || panelSnowflake == 0 {
+		return false
+	}
+	return messageSnowflake > panelSnowflake
 }
 
 type messageCreateHandle struct {
@@ -912,6 +955,7 @@ func (b *Bot) onVoiceStateUpdate(voiceState *discordVoiceStateUpdate) {
 		return
 	}
 	b.disconnectTTSSessionIfBotLeftAloneHandle(handle)
+	b.stopMusicSessionIfVoiceChannelHasNoHumansHandle(handle)
 	b.tryHydrateAndScheduleLiveGuildTTSAccessReconcileHandle(handle)
 }
 
@@ -1192,6 +1236,86 @@ func (b *Bot) disconnectTTSSessionIfBotLeftAloneHandle(handle liveVoiceStateHand
 		"target_voice_channel_id": targetVoiceChannelID,
 	})
 	manager.CancelGuild(guildID)
+}
+func (b *Bot) stopMusicSessionIfVoiceChannelHasNoHumansHandle(handle liveVoiceStateHandle) {
+	guildID := strings.TrimSpace(handle.guildID)
+	if guildID == "" || b == nil {
+		return
+	}
+
+	b.musicSessionManagerMux.Lock()
+	manager := b.musicSessionManager
+	b.musicSessionManagerMux.Unlock()
+	if manager == nil {
+		return
+	}
+	targetVoiceChannelID := strings.TrimSpace(manager.CurrentTargetVoiceChannelID(guildID))
+	if targetVoiceChannelID == "" {
+		return
+	}
+	musicBotUserID := b.readyMusicBotUserIDSnapshot()
+	if musicBotUserID == "" {
+		musicBotUserID = b.ownedBotUserID()
+	}
+	updatedUserID := strings.TrimSpace(handle.userID)
+	if musicBotUserID != "" && updatedUserID == musicBotUserID && handle.previousChannelID == targetVoiceChannelID && handle.currentChannelID != targetVoiceChannelID {
+		logger.Info("event=%q action=%q outcome=%q reason=%q guild_id=%q target_voice_channel_id=%q", "music_session", "stop", "success", "bot_alone_disconnect", guildID, targetVoiceChannelID)
+		go manager.Stop(guildID)
+		return
+	}
+	if handle.previousChannelID != targetVoiceChannelID && handle.currentChannelID != targetVoiceChannelID {
+		return
+	}
+	if !b.musicVoiceChannelHasOnlyBots(guildID, targetVoiceChannelID) {
+		return
+	}
+
+	logger.Info("event=%q action=%q outcome=%q reason=%q guild_id=%q target_voice_channel_id=%q", "music_session", "stop", "success", "bot_alone_disconnect", guildID, targetVoiceChannelID)
+	go manager.Stop(guildID)
+}
+
+func (b *Bot) musicVoiceChannelHasOnlyBots(guildID, channelID string) bool {
+	guildID = strings.TrimSpace(guildID)
+	channelID = strings.TrimSpace(channelID)
+	if guildID == "" || channelID == "" || b == nil {
+		return false
+	}
+
+	guild := b.ownedGuildState(guildID)
+	if guild == nil {
+		return false
+	}
+
+	musicBotUserID := b.readyMusicBotUserIDSnapshot()
+	if musicBotUserID == "" {
+		musicBotUserID = b.ownedBotUserID()
+	}
+	musicBotPresent := false
+	for _, voiceState := range guildVoiceStates(guild) {
+		if voiceState == nil || voiceStateChannelID(voiceState) != channelID {
+			continue
+		}
+		userID := voiceStateUserID(voiceState)
+		if userID == "" {
+			return false
+		}
+		if musicBotUserID != "" && userID == musicBotUserID {
+			musicBotPresent = true
+			continue
+		}
+		member, unresolved, err := b.cachedGuildMemberForTTSAccess(guildID, voiceState, false)
+		if err != nil || unresolved || !memberHasUser(member) {
+			return false
+		}
+		if !memberUserIsBot(member) {
+			return false
+		}
+		if musicBotUserID == "" || userID == musicBotUserID {
+			musicBotPresent = true
+		}
+	}
+
+	return musicBotPresent
 }
 
 func (b *Bot) ttsVoiceChannelHasOnlyBot(guildID, channelID string) bool {

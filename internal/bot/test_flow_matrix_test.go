@@ -61,7 +61,12 @@ func TestFlowMatrixMarkdownTableStructure(t *testing.T) {
 			"channel-only slash command surface",
 			"MUSIC_DISCORD_TOKEN",
 			"YTDLP_PROXY",
+			"MUSIC_ACTIVE_SPOOL_MAX_BYTES_PER_GUILD",
+			"MUSIC_PLAYBACK_TIMEOUT_GRACE",
+			"pending queue entries do not spool temp files",
 			"yt-dlp -> ffmpeg -> voice",
+			"loading ephemeral before replacement search",
+			"Deno JavaScript runtime",
 			"separate Discord bot account",
 			"Bot.Stop",
 		} {

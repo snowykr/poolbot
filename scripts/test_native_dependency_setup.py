@@ -96,20 +96,35 @@ class NativeDependencySetupTest(unittest.TestCase):
             "Docker build must provision libdave before Go build inputs are consumed",
         )
 
-    def test_dockerfile_installs_pinned_yt_dlp_wheel_with_retries(self) -> None:
+    def test_dockerfile_installs_pinned_yt_dlp_wheel_with_uv(self) -> None:
         dockerfile = self.read("Dockerfile")
         self.assertIn("ARG YTDLP_PYPI_VERSION=2026.3.17", dockerfile)
         self.assertIn(
             "ARG YTDLP_PYPI_SHA256=32992db94303a8a5d211a183f2174834fe7f8c29d83ed2e7a324eae97a8f26d8",
             dockerfile,
         )
-        self.assertIn("python3-pip", dockerfile)
+        self.assertIn("ghcr.io/astral-sh/uv:0.10.7", dockerfile)
+        self.assertNotIn("python3-pip", dockerfile)
         self.assertIn("yt-dlp==%s --hash=sha256:%s", dockerfile)
-        self.assertIn("python3 -m pip install", dockerfile)
-        self.assertIn("--require-hashes", dockerfile)
-        self.assertIn("--retries 5", dockerfile)
-        self.assertIn("--timeout 30", dockerfile)
+        self.assertIn("uv venv /opt/yt-dlp --python /usr/bin/python3", dockerfile)
+        self.assertIn("uv pip install --python /opt/yt-dlp/bin/python --no-cache --no-deps --require-hashes", dockerfile)
         self.assertIn("yt-dlp --version", dockerfile)
+        self.assertIn("ARG DENO_VERSION=2.5.6", dockerfile)
+        self.assertIn(
+            "ARG DENO_LINUX_X64_SHA256=fd4f6abc1b6a134fa9a4dba56519f1631f44c88e04e4e3e9a8ff5975dfa66e1a",
+            dockerfile,
+        )
+        self.assertIn(
+            "ARG DENO_LINUX_ARM64_SHA256=f5e60ae3dfceb61e5e5a41f22129e40a8bc17f6393b59e75d7ca19ceef32d824",
+            dockerfile,
+        )
+        self.assertIn('amd64) DENO_TARGET="x86_64-unknown-linux-gnu"', dockerfile)
+        self.assertIn('arm64) DENO_TARGET="aarch64-unknown-linux-gnu"', dockerfile)
+        self.assertIn("deno-${DENO_TARGET}.zip", dockerfile)
+        self.assertIn("sha256sum -c -", dockerfile)
+        self.assertIn("deno --version", dockerfile)
+        self.assertNotIn("deno.land/install.sh", dockerfile)
+        self.assertNotIn("curl -fsSL https://deno.land", dockerfile)
 
     def test_installer_is_pinned_and_idempotent(self) -> None:
         installer = self.read("scripts/install_libdave.sh")

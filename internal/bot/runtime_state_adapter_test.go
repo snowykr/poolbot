@@ -3,6 +3,7 @@ package bot
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"strings"
 	"testing"
@@ -18,6 +19,7 @@ import (
 	"github.com/disgoorg/snowflake/v2"
 	"poolbot/internal/config"
 	"poolbot/internal/models"
+	"poolbot/internal/music"
 )
 
 func TestDiscordRuntimeNilSafety(t *testing.T) {
@@ -160,6 +162,9 @@ func TestNewDisgoBackendBundleBuildsBinder(t *testing.T) {
 		}
 		return &models.TTSChannel{GuildID: guildID, Enabled: true}, nil
 	}
+	bot.getMusicPanelConfigFn = func(string) (*models.MusicChannel, error) {
+		return nil, nil
+	}
 	bot.refreshInactiveLastActivityFn = func(guildID, channelID string, lastActivity *time.Time) error {
 		inactiveUpdated++
 		if guildID != "321" || channelID != "654" || lastActivity == nil {
@@ -182,6 +187,40 @@ func TestNewDisgoBackendBundleBuildsBinder(t *testing.T) {
 	}
 	if ttsConfigLookups != 1 {
 		t.Fatalf("expected disgo guild message create to continue into TTS ingress evaluation, got %d TTS config lookups", ttsConfigLookups)
+	}
+	musicChannelID := "654"
+	panelID := "900"
+	bot.getChannelConfigFn = func(string, string) (*models.Channel, error) { return nil, nil }
+	bot.getTTSChannelConfigFn = func(guildID string) (*models.TTSChannel, error) {
+		if guildID != "321" {
+			t.Fatalf("unexpected TTS config guild lookup: %s", guildID)
+		}
+		return &models.TTSChannel{GuildID: guildID, Enabled: false}, nil
+	}
+	bot.getMusicPanelConfigFn = func(guildID string) (*models.MusicChannel, error) {
+		if guildID != "321" {
+			t.Fatalf("unexpected music panel config guild lookup: %s", guildID)
+		}
+		return &models.MusicChannel{GuildID: guildID, ChannelID: &musicChannelID, PanelMessageID: &panelID, Enabled: true}, nil
+	}
+	bot.musicPanelRefreshesMux.Lock()
+	bot.musicPanelRefreshes = make(map[string]*musicPanelRefreshState)
+	bot.musicPanelRefreshesMux.Unlock()
+	adapter.OnGuildMessageCreate(&disgoevents.GuildMessageCreate{GenericGuildMessage: &disgoevents.GenericGuildMessage{
+		GuildID:   snowflake.ID(321),
+		ChannelID: snowflake.ID(654),
+		MessageID: snowflake.ID(987),
+		Message: disgodiscord.Message{
+			Content: "안녕하세요",
+			Type:    disgodiscord.MessageTypeDefault,
+			Author:  disgodiscord.User{ID: snowflake.ID(111), Bot: false},
+		},
+	}})
+	bot.musicPanelRefreshesMux.Lock()
+	refresh := bot.musicPanelRefreshes["321"]
+	bot.musicPanelRefreshesMux.Unlock()
+	if refresh == nil || refresh.recreateToken != 1 || refresh.ordinaryToken != 0 {
+		t.Fatalf("expected disgo music-channel message to schedule one panel recreate, got %+v", refresh)
 	}
 	if adapter.OnApplicationCommandInteraction == nil {
 		t.Fatal("expected application command interaction listener to be registered")
@@ -841,6 +880,144 @@ func TestDisgoApplicationCommandBinderSupportsDeferredFollowup(t *testing.T) {
 	}
 }
 
+func TestDisgoModalSubmitDeferredFollowupUsesOriginalResponseDelete(t *testing.T) {
+	fakeClient := &stubDisgoRESTClient{}
+	client := &disgobot.Client{Rest: disgorest.New(fakeClient)}
+
+	var interaction disgodiscord.ModalSubmitInteraction
+	if err := json.Unmarshal([]byte(`{
+		"id":"1",
+		"type":5,
+		"application_id":"999",
+		"token":"token-1",
+		"version":1,
+		"guild_id":"321",
+		"channel":{"id":"654","type":0,"name":"music"},
+		"member":{"user":{"id":"111","username":"listener"},"roles":[],"permissions":"0"},
+		"data":{"custom_id":"music-add","components":[]}
+	}`), &interaction); err != nil {
+		t.Fatalf("failed to decode disgo modal submit interaction: %v", err)
+	}
+
+	var deferredCalls int
+	handle := newDisgoModalSubmitInteractionHandle(&disgoevents.ModalSubmitInteractionCreate{
+		GenericEvent:           disgoevents.NewGenericEvent(client, 0, 0),
+		ModalSubmitInteraction: interaction,
+		Respond: func(responseType disgodiscord.InteractionResponseType, data disgodiscord.InteractionResponseData, _ ...disgorest.RequestOpt) error {
+			deferredCalls++
+			if responseType != disgodiscord.InteractionResponseTypeDeferredCreateMessage {
+				t.Fatalf("expected deferred create response, got %v", responseType)
+			}
+			msg, ok := data.(disgodiscord.MessageCreate)
+			if !ok {
+				t.Fatalf("expected deferred response data to be message create, got %T", data)
+			}
+			if !msg.Flags.Has(disgodiscord.MessageFlagEphemeral) {
+				t.Fatalf("expected deferred response to be ephemeral, got %v", msg.Flags)
+			}
+			return nil
+		},
+	})
+
+	if err := handle.respondDiscordMessageSpec(discordMessageSpec{Ephemeral: true}, commandInteractionResponseDeferredMessage); err != nil {
+		t.Fatalf("deferred response returned error: %v", err)
+	}
+	message, err := handle.followupSpecFn(commandMessageSpec{Ephemeral: true})
+	if err != nil {
+		t.Fatalf("followup returned error: %v", err)
+	}
+	if !message.InteractionOriginal {
+		t.Fatalf("expected first followup after defer to be marked original, got %+v", message)
+	}
+	nextMessage, err := handle.followupSpecFn(commandMessageSpec{Ephemeral: true})
+	if err != nil {
+		t.Fatalf("second followup returned error: %v", err)
+	}
+	if nextMessage.InteractionOriginal {
+		t.Fatalf("expected second followup to remain a real followup, got %+v", nextMessage)
+	}
+	if err := handle.deleteOriginalResponse(); err != nil {
+		t.Fatalf("delete original response returned error: %v", err)
+	}
+	if err := handle.deleteFollowup(message.ID); err != nil {
+		t.Fatalf("delete followup returned error: %v", err)
+	}
+
+	if deferredCalls != 1 {
+		t.Fatalf("deferred calls = %d, want 1", deferredCalls)
+	}
+	if len(fakeClient.originalResponseDeleteRequests) != 1 {
+		t.Fatalf("original response delete requests = %d, want 1", len(fakeClient.originalResponseDeleteRequests))
+	}
+	if len(fakeClient.followupDeleteRequests) != 1 {
+		t.Fatalf("followup delete requests = %d, want 1", len(fakeClient.followupDeleteRequests))
+	}
+}
+
+func TestDisgoMusicPanelKeywordModalLogsDeferredFailureNearE2E(t *testing.T) {
+	channelID := "654"
+	panelID := "777"
+	var interaction disgodiscord.ModalSubmitInteraction
+	if err := json.Unmarshal([]byte(`{
+		"id":"1",
+		"type":5,
+		"application_id":"999",
+		"token":"token-1",
+		"version":1,
+		"guild_id":"321",
+		"channel":{"id":"654","type":0,"name":"music"},
+		"member":{"user":{"id":"111","username":"listener"},"roles":[],"permissions":"0"},
+		"message":{"id":"777","channel_id":"654","content":"","author":{"id":"999","username":"poolbot","bot":true},"timestamp":"2026-06-11T00:00:00.000000+00:00","edited_timestamp":null,"tts":false,"mention_everyone":false,"mentions":[],"mention_roles":[],"attachments":[],"embeds":[],"pinned":false,"type":0},
+		"data":{"custom_id":"music:add_modal","components":[{"type":1,"components":[{"type":4,"custom_id":"query","style":1,"label":"검색어 또는 URL","value":"lofi","required":true}]}]}
+	}`), &interaction); err != nil {
+		t.Fatalf("failed to decode disgo modal submit interaction: %v", err)
+	}
+
+	var respondCalls int
+	event := &disgoevents.ModalSubmitInteractionCreate{
+		ModalSubmitInteraction: interaction,
+		Respond: func(disgodiscord.InteractionResponseType, disgodiscord.InteractionResponseData, ...disgorest.RequestOpt) error {
+			respondCalls++
+			return errors.New("discord defer failed")
+		},
+	}
+
+	logs := captureBotLogsAtLevel(t, "info", func() {
+		b := newTestBot()
+		b.getMusicPanelConfigFn = func(string) (*models.MusicChannel, error) {
+			return &models.MusicChannel{GuildID: "321", ChannelID: &channelID, PanelMessageID: &panelID, ConfigGeneration: 1, Enabled: true}, nil
+		}
+		b.currentMusicUserVoiceChannelIDFn = func(string, string) string { return "voice-1" }
+		b.searchMusicTracksFn = func(context.Context, string) ([]music.Track, error) {
+			t.Fatal("search should not run after disgo deferred response failure")
+			return nil, nil
+		}
+
+		handle := newDisgoModalSubmitInteractionHandle(event)
+		data := musicPanelModalDataFromDisgo(event)
+		if data.MessageID != panelID || data.Values["query"] != "lofi" {
+			t.Fatalf("unexpected modal data from disgo: %+v", data)
+		}
+		b.handleMusicPanelModalSubmit(handle, data)
+	})
+
+	if respondCalls != 1 {
+		t.Fatalf("respond calls = %d, want 1", respondCalls)
+	}
+	for _, want := range []string{
+		`event="music_panel"`,
+		`action="initial_search_defer"`,
+		`guild_id="321"`,
+		`channel_id="654"`,
+		`user_id="111"`,
+		`error="discord defer failed"`,
+	} {
+		if !strings.Contains(logs, want) {
+			t.Fatalf("expected %q in logs %q", want, logs)
+		}
+	}
+}
+
 func TestResolveDiscordRuntimePrefersConfiguredRuntime(t *testing.T) {
 	fallback := &discordSession{State: newDiscordState()}
 	b := newTestBot()
@@ -1113,13 +1290,15 @@ type stubDisgoFollowupRequest struct {
 }
 
 type stubDisgoRESTClient struct {
-	followupRequests            []stubDisgoFollowupRequest
-	globalCommandApplicationIDs []snowflake.ID
-	guildResponse               *disgodiscord.RestGuild
-	memberResponse              *disgodiscord.Member
-	roleResponses               []disgodiscord.Role
-	roleRequests                int
-	channelResponse             disgodiscord.Channel
+	followupRequests               []stubDisgoFollowupRequest
+	originalResponseDeleteRequests []string
+	followupDeleteRequests         []string
+	globalCommandApplicationIDs    []snowflake.ID
+	guildResponse                  *disgodiscord.RestGuild
+	memberResponse                 *disgodiscord.Member
+	roleResponses                  []disgodiscord.Role
+	roleRequests                   int
+	channelResponse                disgodiscord.Channel
 }
 
 func (c *stubDisgoRESTClient) HTTPClient() *http.Client           { return nil }
@@ -1139,6 +1318,14 @@ func (c *stubDisgoRESTClient) Do(endpoint *disgorest.CompiledEndpoint, rqBody an
 		if out, ok := rsBody.(**disgodiscord.Message); ok {
 			*out = &disgodiscord.Message{ID: snowflake.ID(1)}
 		}
+		return nil
+	}
+	if endpoint != nil && endpoint.URL == "/webhooks/999/token-1/messages/@original" {
+		c.originalResponseDeleteRequests = append(c.originalResponseDeleteRequests, endpoint.URL)
+		return nil
+	}
+	if endpoint != nil && strings.HasPrefix(endpoint.URL, "/webhooks/999/token-1/messages/") {
+		c.followupDeleteRequests = append(c.followupDeleteRequests, endpoint.URL)
 		return nil
 	}
 	if endpoint != nil && endpoint.URL == "/applications/999/commands" {

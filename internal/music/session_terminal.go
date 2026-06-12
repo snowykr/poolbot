@@ -1,5 +1,7 @@
 package music
 
+import "time"
+
 func (m *SessionManager) disconnectThenFinishTerminal(guildID string, session *guildSession, generation uint64, conn VoiceConnection, clearQueue bool, allowContinue bool) (*SessionEvent, bool) {
 	m.disconnectVoiceConnection(conn)
 	m.mu.Lock()
@@ -43,6 +45,11 @@ func (s *guildSession) finishTerminalLocked(clearQueue bool) {
 func (s *guildSession) prepareTerminalLocked(clearQueue bool) {
 	s.paused = false
 	s.restartArmed = false
+	s.currentStartedAt = time.Time{}
+	s.currentEstimatedEndAt = time.Time{}
+	s.currentPausedAt = time.Time{}
+	s.currentTimeoutResumedAt = time.Time{}
+	s.clearRetryLocked()
 	if clearQueue {
 		s.history = nil
 	}
@@ -55,5 +62,5 @@ func (s *guildSession) prepareTerminalLocked(clearQueue bool) {
 }
 
 func (s *guildSession) hasPendingTrackLocked() bool {
-	return !s.queue.empty() || s.returnSlot != nil || s.previousSlot != nil
+	return s.retrySlot != nil || !s.queue.empty() || s.returnSlot != nil || s.previousSlot != nil
 }

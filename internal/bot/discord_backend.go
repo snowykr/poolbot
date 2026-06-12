@@ -250,7 +250,7 @@ func bindDisgoBotHandlers(client *disgobot.Client, bot *Bot) {
 			if bot.handleMusicURLMessageIngressHandle(newDisgoMusicURLMessageHandle(event)).consumed {
 				return
 			}
-			bot.maybeScheduleMusicPanelReposition(&handle)
+			bot.handleMusicPanelMessageCreateRepositionHandle(&handle)
 			bot.handleTTSIngressHandle(newDisgoTTSIngressMessageHandle(event))
 		},
 		OnApplicationCommandInteraction: func(event *disgoevents.ApplicationCommandInteractionCreate) {
@@ -274,7 +274,7 @@ func bindDisgoBotHandlers(client *disgobot.Client, bot *Bot) {
 				return
 			}
 			data := musicPanelModalDataFromDisgo(event)
-			if data.CustomID != musicPanelModalCustomID {
+			if !isMusicPanelModalCustomID(data.CustomID) {
 				return
 			}
 			bot.handleMusicPanelModalSubmit(newDisgoModalSubmitInteractionHandle(event), data)

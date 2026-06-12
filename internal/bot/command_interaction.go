@@ -36,17 +36,21 @@ const (
 )
 
 type commandInteractionHandle struct {
-	source               *discordInteractionCreate
-	inner                *discordInteraction
-	commandData          *commandApplicationCommandData
-	contextOverride      *poolBotInteractionContext
-	respondSpecFn        func(spec commandMessageSpec, responseType commandInteractionResponseType) error
-	respondMessageSpecFn func(spec discordMessageSpec, responseType commandInteractionResponseType) error
-	respondModalSpecFn   func(spec discordModalSpec) error
-	followupSpecFn       func(spec commandMessageSpec) (*discordMessage, error)
-	selfUserID           string
-	guildID              string
-	channelID            string
+	source                   *discordInteractionCreate
+	inner                    *discordInteraction
+	commandData              *commandApplicationCommandData
+	contextOverride          *poolBotInteractionContext
+	respondSpecFn            func(spec commandMessageSpec, responseType commandInteractionResponseType) error
+	respondMessageSpecFn     func(spec discordMessageSpec, responseType commandInteractionResponseType) error
+	respondModalSpecFn       func(spec discordModalSpec) error
+	followupSpecFn           func(spec commandMessageSpec) (*discordMessage, error)
+	followupDiscordSpecFn    func(spec discordMessageSpec) (*discordMessage, error)
+	updateOriginalResponseFn func(spec discordMessageSpec) (*discordMessage, error)
+	deleteFollowupFn         func(messageID string) error
+	deleteOriginalResponseFn func() error
+	selfUserID               string
+	guildID                  string
+	channelID                string
 }
 
 func newCommandInteractionHandleWithIdentity(i *discordInteractionCreate, selfUserID string) commandInteractionHandle {
@@ -234,6 +238,27 @@ func (h commandInteractionHandle) respondDiscordModalSpec(spec discordModalSpec)
 		return h.respondModalSpecFn(spec)
 	}
 	return fmt.Errorf("interaction modal responder is unavailable")
+}
+
+func (h commandInteractionHandle) deleteFollowup(messageID string) error {
+	if h.deleteFollowupFn == nil {
+		return fmt.Errorf("interaction followup deleter is unavailable")
+	}
+	return h.deleteFollowupFn(messageID)
+}
+
+func (h commandInteractionHandle) deleteOriginalResponse() error {
+	if h.deleteOriginalResponseFn == nil {
+		return fmt.Errorf("interaction original response deleter is unavailable")
+	}
+	return h.deleteOriginalResponseFn()
+}
+
+func (h commandInteractionHandle) updateOriginalResponse(spec discordMessageSpec) (*discordMessage, error) {
+	if h.updateOriginalResponseFn == nil {
+		return nil, fmt.Errorf("interaction original response updater is unavailable")
+	}
+	return h.updateOriginalResponseFn(spec)
 }
 
 func commandEmbedsFromDiscordEmbeds(embeds []discordEmbedSpec) []commandEmbedSpec {

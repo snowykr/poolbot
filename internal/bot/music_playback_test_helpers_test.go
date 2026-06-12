@@ -37,6 +37,8 @@ type recordingMusicVoiceConnection struct {
 	disconnectCalls   int
 	cancelAfterFrames int
 	cancel            context.CancelFunc
+	sendErr           error
+	speakingErr       error
 }
 
 func (c *recordingMusicVoiceConnection) GuildID() string {
@@ -51,15 +53,21 @@ func (c *recordingMusicVoiceConnection) Speaking(state bool) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.speakingStates = append(c.speakingStates, state)
+	if c.speakingErr != nil {
+		return c.speakingErr
+	}
 	return nil
 }
 
 func (c *recordingMusicVoiceConnection) SendOpusFrame(_ context.Context, frame []byte) error {
 	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.sendErr != nil {
+		return c.sendErr
+	}
 	c.frames = append(c.frames, append([]byte(nil), frame...))
 	shouldCancel := c.cancel != nil && c.cancelAfterFrames > 0 && len(c.frames) >= c.cancelAfterFrames
 	cancel := c.cancel
-	c.mu.Unlock()
 	if shouldCancel {
 		cancel()
 	}
