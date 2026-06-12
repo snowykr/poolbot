@@ -6,11 +6,15 @@ import (
 	"errors"
 	"io"
 	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"poolbot/internal/config"
+	"poolbot/internal/youtube"
 )
 
 type scriptedReadCloser struct {
@@ -74,6 +78,55 @@ func TestMusicDownloadSpoolClosesSourceAfterCopyCompletesBeforeSpoolClose(t *tes
 	if got := source.closeCount(); got != 1 {
 		t.Fatalf("source close count after copy completion before spool Close = %d, want 1", got)
 	}
+}
+
+func TestMusicDownloadSpoolReapsFinishedStreamProcessBeforeSpoolClose(t *testing.T) {
+	if info, err := os.Stat("/proc"); err != nil || !info.IsDir() {
+		t.Skipf("/proc is unavailable; cannot observe child process reaping: %v", err)
+	}
+	if _, err := os.Stat("/bin/sh"); err != nil {
+		t.Skipf("/bin/sh is unavailable for fake stream process: %v", err)
+	}
+
+	pidPath := filepath.Join(t.TempDir(), "fake-child.pid")
+	want := []byte("poolbot-fake-stream-bytes")
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+
+	stream, err := youtube.StartStream(ctx, youtube.StreamCommand{
+		Binary:       "/bin/sh",
+		Args:         []string{"-c", `printf '%s\n' "$$" > "$1"; printf '%s' "$2"`, "poolbot-fake-child", pidPath, string(want)},
+		CloseTimeout: 200 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("StartStream returned error: %v", err)
+	}
+
+	spool, err := startMusicDownloadSpool(ctx, stream)
+	if err != nil {
+		_ = stream.Close()
+		t.Fatalf("startMusicDownloadSpool returned error: %v", err)
+	}
+	defer func() { _ = spool.Close() }()
+
+	data, err := io.ReadAll(spool)
+	if err != nil {
+		t.Fatalf("ReadAll returned error: %v", err)
+	}
+	if !bytes.Equal(data, want) {
+		t.Fatalf("spooled data = %q, want %q", data, want)
+	}
+
+	pidBytes, err := os.ReadFile(pidPath)
+	if err != nil {
+		t.Fatalf("read fake child pid: %v", err)
+	}
+	pid, err := strconv.Atoi(strings.TrimSpace(string(pidBytes)))
+	if err != nil {
+		t.Fatalf("parse fake child pid %q: %v", pidBytes, err)
+	}
+
+	assertProcReapedBeforeSpoolClose(t, pid)
 }
 
 func TestMusicDownloadSpoolDownloadsAheadWithoutPlaybackReads(t *testing.T) {
@@ -160,6 +213,38 @@ func TestMusicDownloadSpoolQuotaReleaseAllowsSubsequentReserve(t *testing.T) {
 		t.Fatalf("reserve after spool close returned error: %v", err)
 	}
 	next.Release()
+}
+
+func assertProcReapedBeforeSpoolClose(t *testing.T, pid int) {
+	t.Helper()
+
+	procPath := filepath.Join("/proc", strconv.Itoa(pid))
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	ticker := time.NewTicker(5 * time.Millisecond)
+	defer ticker.Stop()
+
+	for {
+		if _, err := os.Stat(procPath); os.IsNotExist(err) {
+			return
+		} else if err != nil {
+			t.Fatalf("stat fake child process %s: %v", procPath, err)
+		}
+
+		select {
+		case <-ctx.Done():
+			t.Fatalf("fake child process %d still exists before spool.Close(); /proc status:\n%s", pid, readProcStatusForFailure(pid))
+		case <-ticker.C:
+		}
+	}
+}
+
+func readProcStatusForFailure(pid int) string {
+	status, err := os.ReadFile(filepath.Join("/proc", strconv.Itoa(pid), "status"))
+	if err != nil {
+		return err.Error()
+	}
+	return string(status)
 }
 
 func TestMusicDownloadSpoolQuotaReleaseAfterEarlyClose(t *testing.T) {
