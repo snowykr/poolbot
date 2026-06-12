@@ -4,7 +4,8 @@ version = "0.1.0"
 requires-python = ">=3.10,<3.11"
 dependencies = [
     "edge-tts==7.2.8",
-    "fastapi==0.120.4",
+    "fastapi==0.136.3",
+    "starlette==1.0.1",
     "gTTS==2.5.4",
     "httpx==0.28.1",
     "httpcore @ https://files.pythonhosted.org/packages/7e/f5/f66802a942d491edb555dd61e3a9961140fd64c90bce1eafd741609d334d/httpcore-1.0.9-py3-none-any.whl#sha256=2d400746a40668fc9dec9810239072b40b4484b640a8c38fd654a024c7a1bf55",
