@@ -1260,7 +1260,7 @@ func (b *Bot) stopMusicSessionIfVoiceChannelHasNoHumansHandle(handle liveVoiceSt
 	updatedUserID := strings.TrimSpace(handle.userID)
 	if musicBotUserID != "" && updatedUserID == musicBotUserID && handle.previousChannelID == targetVoiceChannelID && handle.currentChannelID != targetVoiceChannelID {
 		logger.Info("event=%q action=%q outcome=%q reason=%q guild_id=%q target_voice_channel_id=%q", "music_session", "stop", "success", "bot_alone_disconnect", guildID, targetVoiceChannelID)
-		manager.Stop(guildID)
+		go manager.Stop(guildID)
 		return
 	}
 	if handle.previousChannelID != targetVoiceChannelID && handle.currentChannelID != targetVoiceChannelID {
@@ -1271,7 +1271,7 @@ func (b *Bot) stopMusicSessionIfVoiceChannelHasNoHumansHandle(handle liveVoiceSt
 	}
 
 	logger.Info("event=%q action=%q outcome=%q reason=%q guild_id=%q target_voice_channel_id=%q", "music_session", "stop", "success", "bot_alone_disconnect", guildID, targetVoiceChannelID)
-	manager.Stop(guildID)
+	go manager.Stop(guildID)
 }
 
 func (b *Bot) musicVoiceChannelHasOnlyBots(guildID, channelID string) bool {
