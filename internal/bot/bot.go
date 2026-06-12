@@ -1299,6 +1299,10 @@ func (b *Bot) musicVoiceChannelHasOnlyBots(guildID, channelID string) bool {
 		if userID == "" {
 			return false
 		}
+		if musicBotUserID != "" && userID == musicBotUserID {
+			musicBotPresent = true
+			continue
+		}
 		member, unresolved, err := b.cachedGuildMemberForTTSAccess(guildID, voiceState, false)
 		if err != nil || unresolved || !memberHasUser(member) {
 			return false
