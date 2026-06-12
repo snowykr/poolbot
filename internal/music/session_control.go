@@ -259,57 +259,6 @@ func (m *SessionManager) RemoveQueuedTrack(guildID, queueItemID string) bool {
 	return true
 }
 
-// Stop cancels guild playback and clears the pending queue.
-func (m *SessionManager) Stop(guildID string) bool {
-	if m == nil {
-		return false
-	}
-	normalizedGuildID := strings.TrimSpace(guildID)
-	if normalizedGuildID == "" {
-		return false
-	}
-
-	m.mu.Lock()
-	session := m.sessions[normalizedGuildID]
-	if session == nil || (!session.playing && session.current == nil && len(session.queue.Snapshot()) == 0) {
-		m.mu.Unlock()
-		return false
-	}
-	session.stopRequested = true
-	session.skipRequested = false
-	session.previousRequested = false
-	session.paused = false
-	session.restartArmed = false
-	session.currentPausedAt = time.Time{}
-	session.history = nil
-	session.returnSlot = nil
-	session.previousSlot = nil
-	session.clearRetryLocked()
-	session.queue.Clear()
-	session.queueGeneration++
-	cancel := session.currentCancel
-	if cancel == nil {
-		cancel = session.loopCancel
-	}
-	done := session.done
-	if cancel == nil && done == nil {
-		session.playing = false
-		session.current = nil
-		session.currentCancel = nil
-		session.loopCancel = nil
-		session.targetVoiceChannelID = ""
-	}
-	event := m.newSessionEventLocked(normalizedGuildID, session)
-	m.mu.Unlock()
-	m.emitEvent(event)
-
-	if cancel != nil {
-		cancel()
-	}
-	waitSessionDone(done)
-	return true
-}
-
 // Shutdown stops all sessions and clears manager state.
 func (m *SessionManager) Shutdown() {
 	if m == nil {
