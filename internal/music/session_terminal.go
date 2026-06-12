@@ -1,8 +1,79 @@
 package music
 
-import "time"
+import (
+	"strings"
+	"time"
+)
 
-func (m *SessionManager) disconnectThenFinishTerminal(guildID string, session *guildSession, generation uint64, conn VoiceConnection, clearQueue bool, allowContinue bool) (*SessionEvent, bool) {
+// RequestStop requests guild playback shutdown without waiting for disconnect completion.
+func (m *SessionManager) RequestStop(guildID string) bool {
+	_, stopped := m.requestStopIntent(guildID)
+	return stopped
+}
+
+// Stop cancels guild playback, clears the pending queue, and waits for completion.
+func (m *SessionManager) Stop(guildID string) bool {
+	done, stopped := m.requestStopIntent(guildID)
+	if !stopped {
+		return false
+	}
+	waitSessionDone(done)
+	return true
+}
+
+func (m *SessionManager) requestStopIntent(guildID string) (<-chan struct{}, bool) {
+	if m == nil {
+		return nil, false
+	}
+	normalizedGuildID := strings.TrimSpace(guildID)
+	if normalizedGuildID == "" {
+		return nil, false
+	}
+
+	m.mu.Lock()
+	session := m.sessions[normalizedGuildID]
+	if session == nil {
+		m.mu.Unlock()
+		return nil, false
+	}
+	activeDone := session.activeDoneLocked()
+	if !session.hasActiveStopWorkLocked(activeDone) && !session.hasPendingTrackLocked() {
+		m.mu.Unlock()
+		return nil, false
+	}
+
+	hadPendingTracks := session.hasPendingTrackLocked()
+	session.applyStopIntentLocked()
+	if hadPendingTracks {
+		session.queueGeneration++
+	}
+	cancel := session.currentCancel
+	if cancel == nil && (session.playing || activeDone != nil) {
+		cancel = session.loopCancel
+	}
+	if cancel == nil && activeDone == nil {
+		session.playing = false
+		session.current = nil
+		session.currentCancel = nil
+		session.loopCancel = nil
+		session.targetVoiceChannelID = ""
+	}
+	event := m.newSessionEventLocked(normalizedGuildID, session)
+	m.mu.Unlock()
+
+	m.emitEvent(event)
+	if cancel != nil {
+		cancel()
+	}
+	return activeDone, true
+}
+
+type sessionPendingDiagnostics struct {
+	hiddenPending bool
+	retryPending  bool
+}
+
+func (m *SessionManager) disconnectThenFinishTerminal(guildID string, session *guildSession, generation uint64, conn VoiceConnection, clearQueue bool, allowContinue bool, diagnostics sessionPendingDiagnostics) (*SessionEvent, bool) {
 	m.disconnectVoiceConnection(conn)
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -14,6 +85,7 @@ func (m *SessionManager) disconnectThenFinishTerminal(guildID string, session *g
 	}
 	queueLen := session.queue.len()
 	historyLen := len(session.history)
+	diagnostics = session.terminalDiagnosticsLocked(diagnostics)
 	m.emitLog(SessionLogEvent{
 		Event:          "music_session",
 		Action:         "terminal_clear",
@@ -24,6 +96,8 @@ func (m *SessionManager) disconnectThenFinishTerminal(guildID string, session *g
 		QueueLen:       queueLen,
 		HistoryLen:     historyLen,
 		ClearQueue:     clearQueue,
+		HiddenPending:  diagnostics.hiddenPending,
+		RetryPending:   diagnostics.retryPending,
 	})
 	session.finishTerminalLocked(clearQueue)
 	session.targetVoiceChannelID = ""
@@ -40,9 +114,11 @@ func (s *guildSession) takeVoiceConnectionLocked() VoiceConnection {
 func (s *guildSession) finishTerminalLocked(clearQueue bool) {
 	s.playing = false
 	s.prepareTerminalLocked(clearQueue)
+	s.terminalDiagnostics = sessionPendingDiagnostics{}
 }
 
 func (s *guildSession) prepareTerminalLocked(clearQueue bool) {
+	s.rememberTerminalDiagnosticsLocked(s.pendingDiagnosticsLocked())
 	s.paused = false
 	s.restartArmed = false
 	s.currentStartedAt = time.Time{}
@@ -63,4 +139,64 @@ func (s *guildSession) prepareTerminalLocked(clearQueue bool) {
 
 func (s *guildSession) hasPendingTrackLocked() bool {
 	return s.retrySlot != nil || !s.queue.empty() || s.returnSlot != nil || s.previousSlot != nil
+}
+
+func (s *guildSession) pendingDiagnosticsLocked() sessionPendingDiagnostics {
+	return sessionPendingDiagnostics{
+		hiddenPending: s.hasHiddenPendingLocked(),
+		retryPending:  s.hasRetryPendingLocked(),
+	}
+}
+
+func (s *guildSession) terminalDiagnosticsLocked(diagnostics sessionPendingDiagnostics) sessionPendingDiagnostics {
+	return sessionPendingDiagnostics{
+		hiddenPending: diagnostics.hiddenPending || s.terminalDiagnostics.hiddenPending,
+		retryPending:  diagnostics.retryPending || s.terminalDiagnostics.retryPending,
+	}
+}
+
+func (s *guildSession) rememberTerminalDiagnosticsLocked(diagnostics sessionPendingDiagnostics) {
+	s.terminalDiagnostics = s.terminalDiagnosticsLocked(diagnostics)
+}
+
+func (s *guildSession) hasHiddenPendingLocked() bool {
+	return s.retrySlot != nil || s.returnSlot != nil || s.previousSlot != nil
+}
+
+func (s *guildSession) hasRetryPendingLocked() bool {
+	return s.retrySlot != nil
+}
+
+func (s *guildSession) activeDoneLocked() <-chan struct{} {
+	if s.done == nil {
+		return nil
+	}
+	select {
+	case <-s.done:
+		return nil
+	default:
+		return s.done
+	}
+}
+
+func (s *guildSession) hasActiveStopWorkLocked(activeDone <-chan struct{}) bool {
+	return s.playing || s.current != nil || s.currentCancel != nil || activeDone != nil
+}
+
+func (s *guildSession) applyStopIntentLocked() {
+	s.rememberTerminalDiagnosticsLocked(s.pendingDiagnosticsLocked())
+	s.stopRequested = true
+	s.skipRequested = false
+	s.previousRequested = false
+	s.paused = false
+	s.restartArmed = false
+	s.currentStartedAt = time.Time{}
+	s.currentEstimatedEndAt = time.Time{}
+	s.currentPausedAt = time.Time{}
+	s.currentTimeoutResumedAt = time.Time{}
+	s.history = nil
+	s.returnSlot = nil
+	s.previousSlot = nil
+	s.clearRetryLocked()
+	s.queue.Clear()
 }

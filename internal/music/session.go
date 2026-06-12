@@ -82,6 +82,8 @@ type SessionLogEvent struct {
 	ResumeAttempt        int
 	Classification       string
 	RetryMetadataPresent bool
+	HiddenPending        bool
+	RetryPending         bool
 }
 
 // SessionLogCallback observes session diagnostic events. It is invoked outside manager locks.
@@ -144,6 +146,7 @@ type guildSession struct {
 	returnSlot              *Track
 	previousSlot            *Track
 	retrySlot               *playbackAttempt
+	terminalDiagnostics     sessionPendingDiagnostics
 	queueGeneration         uint64
 	nextQueueItemNumber     uint64
 }
@@ -267,20 +270,23 @@ func (m *SessionManager) playLoop(ctx context.Context, guildID string, session *
 		}
 		if ctx.Err() != nil {
 			conn := session.takeVoiceConnectionLocked()
+			terminalDiagnostics := session.pendingDiagnosticsLocked()
 			session.prepareTerminalLocked(true)
 			m.mu.Unlock()
-			event, _ := m.disconnectThenFinishTerminal(guildID, session, generation, conn, true, false)
+			event, _ := m.disconnectThenFinishTerminal(guildID, session, generation, conn, true, false, terminalDiagnostics)
 			if event != nil {
 				m.emitEvent(event)
 			}
 			return
 		}
 		attempt, ok := session.nextTrackLocked()
+		diagnostics := session.pendingDiagnosticsLocked()
 		if !ok {
 			conn := session.takeVoiceConnectionLocked()
+			terminalDiagnostics := session.pendingDiagnosticsLocked()
 			session.prepareTerminalLocked(false)
 			m.mu.Unlock()
-			event, shouldContinue := m.disconnectThenFinishTerminal(guildID, session, generation, conn, false, true)
+			event, shouldContinue := m.disconnectThenFinishTerminal(guildID, session, generation, conn, false, true, terminalDiagnostics)
 			if event != nil {
 				m.emitEvent(event)
 			}
@@ -301,6 +307,8 @@ func (m *SessionManager) playLoop(ctx context.Context, guildID string, session *
 			QueueItemID:    track.QueueItemID,
 			TrackTitle:     track.Title,
 			TrackURL:       track.URL,
+			HiddenPending:  diagnostics.hiddenPending,
+			RetryPending:   diagnostics.retryPending,
 		})
 		conn, joinErr := m.ensureVoiceConnection(ctx, guildID, session, generation, track)
 		if joinErr != nil {
@@ -311,6 +319,7 @@ func (m *SessionManager) playLoop(ctx context.Context, guildID string, session *
 			}
 			queueLen := session.queue.len()
 			historyLen := len(session.history)
+			diagnostics := session.pendingDiagnosticsLocked()
 			m.mu.Unlock()
 			m.emitLog(SessionLogEvent{
 				Event:          "music_session",
@@ -326,8 +335,10 @@ func (m *SessionManager) playLoop(ctx context.Context, guildID string, session *
 				HistoryLen:     historyLen,
 				ClearQueue:     false,
 				Error:          joinErr,
+				HiddenPending:  diagnostics.hiddenPending,
+				RetryPending:   diagnostics.retryPending,
 			})
-			event, shouldContinue := m.disconnectThenFinishTerminal(guildID, session, generation, nil, false, true)
+			event, shouldContinue := m.disconnectThenFinishTerminal(guildID, session, generation, nil, false, true, diagnostics)
 			if event != nil {
 				m.emitEvent(event)
 			}
@@ -350,6 +361,7 @@ func (m *SessionManager) playLoop(ctx context.Context, guildID string, session *
 		session.setCurrentTimingLocked(m.now, attempt)
 		session.currentTimeoutResumedAt = time.Now()
 		event := m.newSessionEventLocked(guildID, session)
+		diagnostics = session.pendingDiagnosticsLocked()
 		m.mu.Unlock()
 		m.emitEvent(event)
 		m.emitLog(SessionLogEvent{
@@ -361,6 +373,8 @@ func (m *SessionManager) playLoop(ctx context.Context, guildID string, session *
 			QueueItemID:    track.QueueItemID,
 			TrackTitle:     track.Title,
 			TrackURL:       track.URL,
+			HiddenPending:  diagnostics.hiddenPending,
+			RetryPending:   diagnostics.retryPending,
 		})
 
 		err := m.playTrack(playCtx, conn, track)
@@ -382,9 +396,10 @@ func (m *SessionManager) playLoop(ctx context.Context, guildID string, session *
 		if stopped {
 			conn := session.takeVoiceConnectionLocked()
 			session.stopRequested = false
+			terminalDiagnostics := session.pendingDiagnosticsLocked()
 			session.prepareTerminalLocked(true)
 			m.mu.Unlock()
-			event, _ := m.disconnectThenFinishTerminal(guildID, session, generation, conn, true, false)
+			event, _ := m.disconnectThenFinishTerminal(guildID, session, generation, conn, true, false, terminalDiagnostics)
 			if event != nil {
 				m.emitEvent(event)
 			}
@@ -392,9 +407,10 @@ func (m *SessionManager) playLoop(ctx context.Context, guildID string, session *
 		}
 		if ctx.Err() != nil {
 			conn := session.takeVoiceConnectionLocked()
+			terminalDiagnostics := session.pendingDiagnosticsLocked()
 			session.prepareTerminalLocked(true)
 			m.mu.Unlock()
-			event, _ := m.disconnectThenFinishTerminal(guildID, session, generation, conn, true, false)
+			event, _ := m.disconnectThenFinishTerminal(guildID, session, generation, conn, true, false, terminalDiagnostics)
 			if event != nil {
 				m.emitEvent(event)
 			}
@@ -411,6 +427,7 @@ func (m *SessionManager) playLoop(ctx context.Context, guildID string, session *
 			session.installRetryLocked(*finishedTrack, attempt, recoverable)
 			queueLen := session.queue.len()
 			historyLen := len(session.history)
+			diagnostics := session.pendingDiagnosticsLocked()
 			retryLog := SessionLogEvent{
 				Event:                "music_session",
 				Action:               "play_track",
@@ -430,6 +447,8 @@ func (m *SessionManager) playLoop(ctx context.Context, guildID string, session *
 				ResumeAttempt:        attempt.ResumeAttempt + 1,
 				Classification:       recoverable.Classification,
 				RetryMetadataPresent: true,
+				HiddenPending:        diagnostics.hiddenPending,
+				RetryPending:         diagnostics.retryPending,
 			}
 			m.mu.Unlock()
 			m.disconnectVoiceConnection(conn)
@@ -440,6 +459,7 @@ func (m *SessionManager) playLoop(ctx context.Context, guildID string, session *
 			conn := session.takeVoiceConnectionLocked()
 			queueLen := session.queue.len()
 			historyLen := len(session.history)
+			diagnostics := session.pendingDiagnosticsLocked()
 			session.prepareTerminalLocked(true)
 			m.mu.Unlock()
 			m.emitLog(SessionLogEvent{
@@ -461,8 +481,10 @@ func (m *SessionManager) playLoop(ctx context.Context, guildID string, session *
 				ResumeAttempt:        attempt.ResumeAttempt,
 				Classification:       recoverable.Classification,
 				RetryMetadataPresent: true,
+				HiddenPending:        diagnostics.hiddenPending,
+				RetryPending:         diagnostics.retryPending,
 			})
-			event, _ := m.disconnectThenFinishTerminal(guildID, session, generation, conn, true, false)
+			event, _ := m.disconnectThenFinishTerminal(guildID, session, generation, conn, true, false, diagnostics)
 			if event != nil {
 				m.emitEvent(event)
 			}
@@ -484,6 +506,7 @@ func (m *SessionManager) playLoop(ctx context.Context, guildID string, session *
 			conn := session.takeVoiceConnectionLocked()
 			queueLen := session.queue.len()
 			historyLen := len(session.history)
+			diagnostics := session.pendingDiagnosticsLocked()
 			session.prepareTerminalLocked(false)
 			m.mu.Unlock()
 			m.emitLog(SessionLogEvent{
@@ -500,8 +523,10 @@ func (m *SessionManager) playLoop(ctx context.Context, guildID string, session *
 				HistoryLen:     historyLen,
 				ClearQueue:     false,
 				Error:          err,
+				HiddenPending:  diagnostics.hiddenPending,
+				RetryPending:   diagnostics.retryPending,
 			})
-			event, shouldContinue := m.disconnectThenFinishTerminal(guildID, session, generation, conn, false, true)
+			event, shouldContinue := m.disconnectThenFinishTerminal(guildID, session, generation, conn, false, true, diagnostics)
 			if event != nil {
 				m.emitEvent(event)
 			}
@@ -515,6 +540,8 @@ func (m *SessionManager) playLoop(ctx context.Context, guildID string, session *
 					VoiceChannelID: track.VoiceChannelID,
 					QueueLen:       queueLen,
 					HistoryLen:     historyLen,
+					HiddenPending:  diagnostics.hiddenPending,
+					RetryPending:   diagnostics.retryPending,
 				})
 				continue
 			}
@@ -532,6 +559,8 @@ func (m *SessionManager) playLoop(ctx context.Context, guildID string, session *
 				TrackURL:       track.URL,
 				QueueLen:       session.queue.len(),
 				HistoryLen:     len(session.history),
+				HiddenPending:  session.hasHiddenPendingLocked(),
+				RetryPending:   session.hasRetryPendingLocked(),
 			})
 		}
 		event = m.newSessionEventLocked(guildID, session)
