@@ -88,11 +88,13 @@ func TestSessionRecoverableTransportRetryPolicyBlocksRetryAndClearsQueue(t *test
 
 	lifecycle := &recordingLifecycle{}
 	started := make(chan Track, 3)
+	releaseFirst := make(chan struct{})
 	logged := make(chan SessionLogEvent, 4)
 	manager := NewSessionManager(nil,
 		WithVoiceLifecycle(lifecycle, TrackPlayerFunc(func(_ context.Context, _ VoiceConnection, track Track) error {
 			started <- track
 			if track.Title == "first" {
+				<-releaseFirst
 				return &RecoverableTransportPlaybackError{SentPackets: 10, ResumeMS: 1000, ResumeAttempt: 0, Classification: "udp_write", Err: errors.New("closed udp")}
 			}
 			return nil
@@ -104,10 +106,11 @@ func TestSessionRecoverableTransportRetryPolicyBlocksRetryAndClearsQueue(t *test
 	if err := manager.Enqueue(ctx, "guild-1", Track{URL: "https://example.test/1", Title: "first", VoiceChannelID: "voice-1"}); err != nil {
 		t.Fatalf("enqueue first returned error: %v", err)
 	}
+	mustStartTrack(ctx, t, started, "first")
 	if err := manager.Enqueue(ctx, "guild-1", Track{URL: "https://example.test/2", Title: "second", VoiceChannelID: "voice-1"}); err != nil {
 		t.Fatalf("enqueue second returned error: %v", err)
 	}
-	mustStartTrack(ctx, t, started, "first")
+	close(releaseFirst)
 
 	select {
 	case track := <-started:
