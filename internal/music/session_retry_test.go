@@ -36,6 +36,9 @@ func TestSessionRecoverableTransportFailureRetriesSameTrackBeforeQueue(t *testin
 	mustStartTrack(ctx, t, started, "first")
 	mustStartTrack(ctx, t, started, "first")
 	mustStartTrack(ctx, t, started, "second")
+	waitForSnapshot(ctx, t, manager, "guild-1", func(snapshot SessionSnapshot) bool {
+		return !snapshot.Playing && snapshot.Current == nil && len(snapshot.Queue) == 0
+	})
 
 	firstAttempt := <-attempts
 	retryAttempt := <-attempts
