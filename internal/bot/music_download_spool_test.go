@@ -17,6 +17,7 @@ type scriptedReadCloser struct {
 	mu     sync.Mutex
 	chunks [][]byte
 	reads  int
+	closes int
 	closed bool
 }
 
@@ -38,6 +39,7 @@ func (s *scriptedReadCloser) Read(buffer []byte) (int, error) {
 func (s *scriptedReadCloser) Close() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.closes++
 	s.closed = true
 	return nil
 }
@@ -46,6 +48,32 @@ func (s *scriptedReadCloser) readCount() int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.reads
+}
+
+func (s *scriptedReadCloser) closeCount() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.closes
+}
+
+func TestMusicDownloadSpoolClosesSourceAfterCopyCompletesBeforeSpoolClose(t *testing.T) {
+	source := &scriptedReadCloser{chunks: [][]byte{[]byte("alpha"), []byte("-beta")}}
+	spool, err := startMusicDownloadSpool(context.Background(), source)
+	if err != nil {
+		t.Fatalf("startMusicDownloadSpool returned error: %v", err)
+	}
+	defer func() { _ = spool.Close() }()
+
+	data, err := io.ReadAll(spool)
+	if err != nil {
+		t.Fatalf("ReadAll returned error: %v", err)
+	}
+	if !bytes.Equal(data, []byte("alpha-beta")) {
+		t.Fatalf("unexpected spooled data: %q", data)
+	}
+	if got := source.closeCount(); got != 1 {
+		t.Fatalf("source close count after copy completion before spool Close = %d, want 1", got)
+	}
 }
 
 func TestMusicDownloadSpoolDownloadsAheadWithoutPlaybackReads(t *testing.T) {

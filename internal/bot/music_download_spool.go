@@ -32,8 +32,9 @@ type musicDownloadSpool struct {
 	err      error
 	closed   bool
 
-	closeOnce sync.Once
-	quota     musicDownloadSpoolQuota
+	closeOnce       sync.Once
+	sourceCloseOnce sync.Once
+	quota           musicDownloadSpoolQuota
 }
 
 func startMusicDownloadSpool(ctx context.Context, source io.ReadCloser, quotas ...musicDownloadSpoolQuota) (*musicDownloadSpool, error) {
@@ -69,11 +70,20 @@ func startMusicDownloadSpool(ctx context.Context, source io.ReadCloser, quotas .
 
 func (s *musicDownloadSpool) closeSourceOnCancel() {
 	<-s.ctx.Done()
-	_ = s.source.Close()
+	s.closeSource()
+}
+
+func (s *musicDownloadSpool) closeSource() {
+	s.sourceCloseOnce.Do(func() {
+		if s.source != nil {
+			_ = s.source.Close()
+		}
+	})
 }
 
 func (s *musicDownloadSpool) copySource() {
 	defer close(s.done)
+	defer s.closeSource()
 	buffer := make([]byte, musicDownloadSpoolBufferSize)
 	for {
 		if err := s.ctx.Err(); err != nil {
@@ -116,6 +126,7 @@ func (s *musicDownloadSpool) finishCopy(err error) {
 	if !s.complete {
 		s.complete = true
 		s.err = err
+		s.closeSource()
 	}
 	s.cond.Broadcast()
 	s.mu.Unlock()
@@ -228,9 +239,7 @@ func (s *musicDownloadSpool) Close() error {
 		s.mu.Unlock()
 
 		s.cancel()
-		if s.source != nil {
-			_ = s.source.Close()
-		}
+		s.closeSource()
 		if s.done != nil {
 			<-s.done
 		}
