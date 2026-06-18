@@ -156,9 +156,9 @@ var (
 	voiceTransportLogAuthChallengeHeaderPattern = regexp.MustCompile(`(?i)\b((?:proxy-)?(?:authorization|authenticate)|www-authenticate)\s*:\s*(?:aws4-hmac-sha256|digest|mac|negotiate|ntlm|oauth)\s+[^;]+;?`)
 	voiceTransportLogAuthChallengeTokenPattern  = regexp.MustCompile(`(?i)\b((?:proxy-)?authenticate|www-authenticate)\s*:\s*(?:(?:bearer|basic)\s+)?[^\s;]+`)
 	voiceTransportLogAuthTokenHeaderPattern     = regexp.MustCompile(`(?i)\b((?:proxy-)?authorization)\s*:\s*(?:(?:bearer|basic)\s+)?[^\s;]+`)
-	voiceTransportLogAuthChallengeKVPattern     = regexp.MustCompile(`(?i)\b(authorization|auth)\s*=?\s*(?:aws4-hmac-sha256|digest|mac|negotiate|ntlm|oauth)\s+[^;]+;?`)
-	voiceTransportLogAuthSchemeKVPattern        = regexp.MustCompile(`(?i)\b(authorization|auth)=(?:basic|bearer)\s+[^\s,;]+`)
-	voiceTransportLogAuthKVPattern              = regexp.MustCompile(`(?i)\b(authorization|auth)=[^\s&,;)\]}]+`)
+	voiceTransportLogAuthChallengeKVPattern     = regexp.MustCompile(`(?i)\b(auth|(?:proxy-)?(?:authorization|authenticate)|www-authenticate)\s*=?\s*(?:aws4-hmac-sha256|digest|mac|negotiate|ntlm|oauth)\s+[^;]+;?`)
+	voiceTransportLogAuthSchemeKVPattern        = regexp.MustCompile(`(?i)\b(auth|(?:proxy-)?(?:authorization|authenticate)|www-authenticate)=(?:basic|bearer)\s+[^\s,;]+`)
+	voiceTransportLogAuthKVPattern              = regexp.MustCompile(`(?i)\b(auth|(?:proxy-)?(?:authorization|authenticate)|www-authenticate)=[^\s&,;)\]}]+`)
 	voiceTransportLogCookieHeaderPattern        = regexp.MustCompile(
 		`(?i)\b(cookie)\s*:\s*[^=\s;]+=[^\s;]+(?:;\s*[^=\s;]+=[^\s;]+)*`,
 	)

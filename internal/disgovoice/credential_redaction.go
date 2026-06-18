@@ -40,6 +40,13 @@ func voiceTransportRedactCredentialWords(detail string) string {
 			continue
 		}
 
+		if voiceTransportAuthCredentialLabel(fields[index]) && voiceTransportSafeCredentialStatus(next) && nextIndex+2 < len(fields) && voiceTransportAuthScheme(fields[nextIndex+1]) {
+			out = append(out, labelFields...)
+			out = append(out, next, fields[nextIndex+1], "<redacted>")
+			index = nextIndex + 3
+			continue
+		}
+
 		if voiceTransportSafeCredentialStatus(next) || voiceTransportCredentialLabelSpan(fields, nextIndex) > 0 {
 			out = append(out, labelFields...)
 			index = nextIndex
@@ -77,7 +84,7 @@ func voiceTransportCredentialLabelSpan(fields []string, index int) int {
 
 func voiceTransportAuthCredentialLabel(field string) bool {
 	switch voiceTransportCredentialWord(field) {
-	case "auth", "authorization":
+	case "auth", "authorization", "proxy-auth", "proxy-authenticate", "proxy-authorization", "www-authenticate":
 		return true
 	default:
 		return false
@@ -86,7 +93,7 @@ func voiceTransportAuthCredentialLabel(field string) bool {
 
 func voiceTransportCredentialLabel(field string) bool {
 	switch voiceTransportCredentialWord(field) {
-	case "access_token", "access-token", "api_key", "api-key", "auth", "authorization", "cookie", "password", "refresh_token", "refresh-token", "secret", "token":
+	case "access_token", "access-token", "api_key", "api-key", "auth", "authorization", "cookie", "password", "proxy-auth", "proxy-authenticate", "proxy-authorization", "refresh_token", "refresh-token", "secret", "token", "www-authenticate":
 		return true
 	default:
 		return false
@@ -113,7 +120,7 @@ func voiceTransportCredentialConnector(field string) bool {
 
 func voiceTransportSafeCredentialStatus(field string) bool {
 	switch voiceTransportCredentialWord(field) {
-	case "failed", "expired", "required":
+	case "challenge", "expired", "failed", "header", "missing", "required":
 		return true
 	default:
 		return false
