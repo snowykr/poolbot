@@ -1,6 +1,7 @@
 package youtube
 
 import (
+	"errors"
 	"regexp"
 	"strings"
 	"testing"
@@ -74,6 +75,47 @@ func TestProviderCommandErrorSafeDetailPreservesHTTPErrorStatus(t *testing.T) {
 				if strings.Contains(err.SafeDetail(), forbidden) {
 					t.Fatalf("SafeDetail leaked %q in %q", forbidden, err.SafeDetail())
 				}
+			}
+		})
+	}
+}
+
+func TestStreamCommandErrorWrapsProviderSentinels(t *testing.T) {
+	tests := []struct {
+		name          string
+		raw           string
+		want          error
+		wantSafeCause string
+		notWant       error
+	}{
+		{
+			name:          "bot verification",
+			raw:           "ERROR: [youtube] SECRET_VIDEO_ID: Sign in to confirm you're not a bot. Use --cookies.",
+			want:          ErrBotVerificationRequired,
+			wantSafeCause: "bot verification required",
+			notWant:       ErrCountryRestricted,
+		},
+		{
+			name:          "country restricted",
+			raw:           "ERROR: [youtube] SECRET_VIDEO_ID: This video is not available in your country.",
+			want:          ErrCountryRestricted,
+			wantSafeCause: "country restricted",
+			notWant:       ErrBotVerificationRequired,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			err := newStreamCommandError("read", tt.raw, errors.New("exit status 1"))
+
+			if !errors.Is(err, tt.want) {
+				t.Fatalf("newStreamCommandError() = %v, want errors.Is(%v)", err, tt.want)
+			}
+			if errors.Is(err, tt.notWant) {
+				t.Fatalf("newStreamCommandError() = %v, did not want errors.Is(%v)", err, tt.notWant)
+			}
+			if err.SafeDetail() != tt.wantSafeCause {
+				t.Fatalf("SafeDetail = %q, want %q", err.SafeDetail(), tt.wantSafeCause)
 			}
 		})
 	}

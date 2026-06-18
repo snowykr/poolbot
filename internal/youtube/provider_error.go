@@ -65,6 +65,7 @@ type streamCommandError struct {
 	operation string
 	provider  *ProviderCommandError
 	cause     error
+	sentinels []error
 }
 
 func newStreamCommandError(operation string, raw string, cause error) *streamCommandError {
@@ -75,6 +76,7 @@ func newStreamCommandError(operation string, raw string, cause error) *streamCom
 		operation: strings.TrimSpace(operation),
 		provider:  newProviderCommandError("stream "+strings.TrimSpace(operation), raw),
 		cause:     cause,
+		sentinels: providerSentinels(raw),
 	}
 }
 
@@ -89,7 +91,8 @@ func (e *streamCommandError) Unwrap() []error {
 	if e == nil {
 		return nil
 	}
-	errs := make([]error, 0, 2)
+	errs := make([]error, 0, len(e.sentinels)+2)
+	errs = append(errs, e.sentinels...)
 	if e.provider != nil {
 		errs = append(errs, e.provider)
 	}
@@ -118,6 +121,17 @@ func (e *streamCommandError) StatusCode() string {
 		return ""
 	}
 	return e.provider.StatusCode()
+}
+
+func providerSentinels(raw string) []error {
+	switch {
+	case isBotVerificationMessage(raw):
+		return []error{ErrBotVerificationRequired}
+	case isCountryRestrictionMessage(raw):
+		return []error{ErrCountryRestricted}
+	default:
+		return nil
+	}
 }
 
 func providerStatusCode(raw string) string {
