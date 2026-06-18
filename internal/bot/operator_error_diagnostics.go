@@ -22,7 +22,7 @@ type operatorErrorDiagnostic struct {
 var (
 	operatorLogURLPattern                 = regexp.MustCompile(`(?i)\bhttps?://[^\s"']+`)
 	operatorLogPathPattern                = regexp.MustCompile(`(^|[\s=:])(/(?:dev|etc|home|mnt|opt|private|proc|run|srv|tmp|usr|var)/[^\s"'\]\)>,]+)`)
-	operatorLogAuthChallengeKVPattern     = regexp.MustCompile(`(?i)\b(authorization|auth)\s*=?\s*(?:aws4-hmac-sha256|digest|mac|negotiate|ntlm|oauth)\s+[^;]+;?`)
+	operatorLogAuthChallengeKVPattern     = regexp.MustCompile(`(?i)\b(auth|(?:proxy-)?(?:authorization|authenticate)|www-authenticate)\s*=?\s*(?:aws4-hmac-sha256|digest|mac|negotiate|ntlm|oauth)\s+[^;]+;?`)
 	operatorLogSecretKVPattern            = regexp.MustCompile(`(?i)\b(access[_-]?token|api[_-]?key|authorization|auth|cookie|password|proxy|refresh[_-]?token|secret|token)\s*=\s*(?:(?:bearer|basic)\s+)?[^\s&;]+`)
 	operatorLogAuthChallengeHeaderPattern = regexp.MustCompile(`(?i)\b((?:proxy-)?(?:authorization|authenticate)|www-authenticate|auth)\s*:\s*(?:aws4-hmac-sha256|digest|mac|negotiate|ntlm|oauth)\s+[^;]+;?`)
 	operatorLogAuthTokenChallengePattern  = regexp.MustCompile(`(?i)\b((?:proxy-)?authenticate|www-authenticate)\s*:\s*(?:(?:bearer|basic)\s+)?[^\s;]+`)

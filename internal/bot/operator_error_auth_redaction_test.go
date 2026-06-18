@@ -139,6 +139,24 @@ func TestOperatorErrorDiagnosticRedactsDigestAuthorizationChallenges(t *testing.
 			},
 		},
 		{
+			name: "www authenticate digest whitespace",
+			raw:  `provider failed WWW-Authenticate Digest realm="pool", nonce="WWWWSPNONCE", response="WWWWSPRESPONSE"; safe cause preserved`,
+			forbidden: []string{
+				`realm="pool"`,
+				"WWWWSPNONCE",
+				"WWWWSPRESPONSE",
+			},
+		},
+		{
+			name: "proxy authenticate digest whitespace",
+			raw:  `provider failed Proxy-Authenticate Digest realm="proxy", nonce="PAUTHWSPNONCE", response="PAUTHWSPRESPONSE"; safe cause preserved`,
+			forbidden: []string{
+				`realm="proxy"`,
+				"PAUTHWSPNONCE",
+				"PAUTHWSPRESPONSE",
+			},
+		},
+		{
 			name: "www authenticate basic header",
 			raw:  `provider failed WWW-Authenticate: Basic BASICSECRET safe cause preserved`,
 			forbidden: []string{

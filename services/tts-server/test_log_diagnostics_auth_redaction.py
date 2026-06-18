@@ -130,6 +130,16 @@ class LogDiagnosticsAuthRedactionTest(unittest.TestCase):
                 ('realm="proxy"', "PAUTHNONCE", "PAUTHRESPONSE"),
             ),
             (
+                'provider failed WWW-Authenticate Digest realm="pool", '
+                'nonce="WWWWSPNONCE", response="WWWWSPRESPONSE"; safe cause preserved',
+                ('realm="pool"', "WWWWSPNONCE", "WWWWSPRESPONSE"),
+            ),
+            (
+                'provider failed Proxy-Authenticate Digest realm="proxy", '
+                'nonce="PAUTHWSPNONCE", response="PAUTHWSPRESPONSE"; safe cause preserved',
+                ('realm="proxy"', "PAUTHWSPNONCE", "PAUTHWSPRESPONSE"),
+            ),
+            (
                 "provider failed WWW-Authenticate: Basic BASICSECRET "
                 "safe cause preserved",
                 ("BASICSECRET", "Basic BASICSECRET"),

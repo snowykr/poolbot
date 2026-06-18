@@ -34,7 +34,8 @@ SENSITIVE_COLON_SECRET_RE: Final[re.Pattern[str]] = re.compile(
     + r"[^\s;]+"
 )
 SENSITIVE_AUTH_CHALLENGE_ASSIGNMENT_RE: Final[re.Pattern[str]] = re.compile(
-    r"(?i)\b(?:auth(?:orization)?)\s*=?\s*"
+    r"(?i)\b(?:auth|(?:proxy-)?(?:authorization|authenticate)|www-authenticate)"
+    + r"\s*=?\s*"
     + r"(?:aws4-hmac-sha256|digest|mac|negotiate|ntlm|oauth)\s+[^;]+;?"
 )
 SENSITIVE_ASSIGNMENT_RE: Final[re.Pattern[str]] = re.compile(
