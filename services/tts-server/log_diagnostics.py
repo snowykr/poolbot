@@ -8,22 +8,44 @@ from typing import Final
 SENSITIVE_URL_RE: Final[re.Pattern[str]] = re.compile(
     r"https?://[^\s\"';]+", re.IGNORECASE
 )
+SENSITIVE_URL_USERINFO_RE: Final[re.Pattern[str]] = re.compile(
+    r"\b([a-z][a-z0-9+.-]*://)[^\s/@]+(?::[^\s/@]+)?@([^\s\"']+)",
+    re.IGNORECASE,
+)
 SENSITIVE_PATH_RE: Final[re.Pattern[str]] = re.compile(r"(?<!\w)/(?:[\w.-]+/)+[\w.-]+")
+SENSITIVE_AUTH_CHALLENGE_HEADER_RE: Final[re.Pattern[str]] = re.compile(
+    r"(?i)\b(?:(?:proxy-)?(?:authorization|authenticate)|www-authenticate)\s*:\s*"
+    + r"(?:aws4-hmac-sha256|digest|mac|negotiate|ntlm|oauth)\s+[^;]+;?"
+)
+SENSITIVE_AUTHENTICATE_TOKEN_HEADER_RE: Final[re.Pattern[str]] = re.compile(
+    r"(?i)\b(?:(?:proxy-)?authenticate|www-authenticate)\s*:\s*"
+    + r"(?:(?:bearer|basic)\s+)?[^\s;]+"
+)
 SENSITIVE_HEADER_RE: Final[re.Pattern[str]] = re.compile(
-    r"(?i)\b(?:authorization|cookie)\s*:\s*(?:bearer\s+)?[^\s;]+"
+    r"(?i)\b(?:proxy-)?(?:auth|authorization)\s*:\s*"
+    + r"(?:(?:bearer|basic)\s+)?[^\s;]+"
+)
+SENSITIVE_COOKIE_HEADER_RE: Final[re.Pattern[str]] = re.compile(
+    r"(?i)\b(?:cookie)\s*:\s*[^;\s]+(?:\s*;\s*[^;\s]+)*"
 )
 SENSITIVE_COLON_SECRET_RE: Final[re.Pattern[str]] = re.compile(
-    r"(?i)\b(?:access[_-]?token|api[_-]?key|auth(?:orization)?|cookie|"
+    r"(?i)\b(?:access[_-]?token|api[_-]?key|auth|"
     + r"password|proxy|refresh[_-]?token|secret|token)[\w.-]*\s*:\s*"
-    + r"(?:bearer\s+)?[^\s;]+"
+    + r"[^\s;]+"
+)
+SENSITIVE_AUTH_CHALLENGE_ASSIGNMENT_RE: Final[re.Pattern[str]] = re.compile(
+    r"(?i)\b(?:auth(?:orization)?)\s*=?\s*"
+    + r"(?:aws4-hmac-sha256|digest|mac|negotiate|ntlm|oauth)\s+[^;]+;?"
 )
 SENSITIVE_ASSIGNMENT_RE: Final[re.Pattern[str]] = re.compile(
     r"(?i)\b(?:access[_-]?token|api[_-]?key|auth(?:orization)?|cookie|"
-    + r"password|proxy|refresh[_-]?token|secret|token)[\w.-]*\s*=\s*[^\s;]+"
+    + r"password|proxy|refresh[_-]?token|secret|token)[\w.-]*\s*=\s*"
+    + r"(?:(?:bearer|basic)\s+)?[^\s;]+"
 )
 SENSITIVE_SECRET_WORD_RE: Final[re.Pattern[str]] = re.compile(
-    r"(?i)\b[\w.-]*(?:access[_-]?token|api[_-]?key|auth(?:orization)?|"
-    + r"cookie|password|refresh[_-]?token|secret)[\w.-]*\b"
+    r"(?i)\b(?:access[_-]?token|api[_-]?key|auth(?:orization)?|"
+    + r"cookie|password|refresh[_-]?token|secret)\b"
+    + r"(?!\s+(?:failed|expired|required)\b)"
 )
 SENSITIVE_TEXT_RE: Final[re.Pattern[str]] = re.compile(
     r"(?i)((?:private\s+)?user\s+text|request body|raw body|traceback raw marker|"
@@ -51,9 +73,15 @@ def truncate_detail(detail: str) -> str:
 
 def sanitize_error_detail(raw: str, *, fallback: str) -> str:
     detail = SENSITIVE_URL_RE.sub("http://<redacted_url>", raw)
+    detail = SENSITIVE_URL_USERINFO_RE.sub(r"\1<redacted>@\2", detail)
+    detail = SENSITIVE_AUTH_CHALLENGE_HEADER_RE.sub("<redacted>", detail)
+    detail = SENSITIVE_AUTHENTICATE_TOKEN_HEADER_RE.sub("<redacted>", detail)
     detail = SENSITIVE_HEADER_RE.sub("<redacted>", detail)
+    detail = SENSITIVE_COOKIE_HEADER_RE.sub("<redacted>", detail)
     detail = SENSITIVE_COLON_SECRET_RE.sub("<redacted>", detail)
+    detail = SENSITIVE_AUTH_CHALLENGE_ASSIGNMENT_RE.sub("<redacted>", detail)
     detail = SENSITIVE_ASSIGNMENT_RE.sub("<redacted>", detail)
+    detail = redact_credential_words(detail)
     detail = SENSITIVE_PATH_RE.sub("<path>", detail)
     detail = SENSITIVE_SECRET_WORD_RE.sub("<redacted>", detail)
     detail = SENSITIVE_TEXT_RE.sub("<redacted>", detail)
@@ -61,6 +89,111 @@ def sanitize_error_detail(raw: str, *, fallback: str) -> str:
     if detail == "":
         detail = fallback
     return truncate_detail(detail)
+
+
+def redact_credential_words(detail: str) -> str:
+    fields = detail.split()
+    if not fields:
+        return detail
+
+    redacted: list[str] = []
+    index = 0
+    while index < len(fields):
+        label_span = credential_label_span(fields, index)
+        if label_span == 0 or index + label_span >= len(fields):
+            redacted.append(fields[index])
+            index += 1
+            continue
+
+        label_fields = fields[index : index + label_span]
+        next_index = index + label_span
+        next_field = fields[next_index]
+        if is_auth_credential_label(fields[index]):
+            if is_auth_scheme(next_field) and index + 2 < len(fields):
+                redacted.extend((*label_fields, next_field, "<redacted>"))
+                index = next_index + 2
+                continue
+
+        if is_credential_connector(next_field) and next_index + 1 < len(fields):
+            if (
+                is_auth_credential_label(fields[index])
+                and is_auth_scheme(fields[next_index + 1])
+                and next_index + 2 < len(fields)
+            ):
+                redacted.extend(
+                    (*label_fields, next_field, fields[next_index + 1], "<redacted>")
+                )
+                index = next_index + 3
+                continue
+            redacted.extend((*label_fields, next_field, "<redacted>"))
+            index = next_index + 2
+            continue
+
+        if is_safe_credential_status(next_field) or credential_label_span(
+            fields, next_index
+        ):
+            redacted.extend(label_fields)
+            index = next_index
+            continue
+
+        redacted.extend((*label_fields, "<redacted>"))
+        index = next_index + 1
+
+    return " ".join(redacted)
+
+
+def credential_label_span(fields: list[str], index: int) -> int:
+    if index >= len(fields):
+        return 0
+    if index + 1 < len(fields):
+        first = clean_credential_word(fields[index])
+        second = clean_credential_word(fields[index + 1])
+        if (first, second) in {
+            ("api", "key"),
+            ("access", "token"),
+            ("refresh", "token"),
+        }:
+            return 2
+    if is_credential_label(fields[index]):
+        return 1
+    return 0
+
+
+def is_auth_credential_label(field: str) -> bool:
+    return clean_credential_word(field) in {"auth", "authorization"}
+
+
+def clean_credential_word(field: str) -> str:
+    return field.strip(" \t\r\n.,;:()[]{}<>\"'").lower()
+
+
+def is_credential_label(field: str) -> bool:
+    return clean_credential_word(field) in {
+        "access_token",
+        "access-token",
+        "api_key",
+        "api-key",
+        "auth",
+        "authorization",
+        "cookie",
+        "password",
+        "refresh_token",
+        "refresh-token",
+        "secret",
+        "token",
+    }
+
+
+def is_auth_scheme(field: str) -> bool:
+    return clean_credential_word(field) in {"bearer", "basic"}
+
+
+def is_credential_connector(field: str) -> bool:
+    return clean_credential_word(field) in {"=", "is", "value", "was"}
+
+
+def is_safe_credential_status(field: str) -> bool:
+    return clean_credential_word(field) in {"failed", "expired", "required"}
 
 
 def error_class_for(exc: BaseException) -> str:

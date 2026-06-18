@@ -9,7 +9,9 @@ import (
 	"unicode/utf8"
 )
 
-const operatorErrorDetailMaxBytes = 240
+const (
+	operatorErrorDetailMaxBytes = 240
+)
 
 type operatorErrorDiagnostic struct {
 	ErrorClass       string
@@ -18,12 +20,17 @@ type operatorErrorDiagnostic struct {
 }
 
 var (
-	operatorLogURLPattern         = regexp.MustCompile(`(?i)\bhttps?://[^\s"']+`)
-	operatorLogPathPattern        = regexp.MustCompile(`(^|[\s=:])(/(?:dev|etc|home|mnt|opt|private|proc|run|srv|tmp|usr|var)/[^\s"'\]\)>,]+)`)
-	operatorLogSecretKVPattern    = regexp.MustCompile(`(?i)\b(access[_-]?token|api[_-]?key|auth|authorization|cookie|password|proxy|refresh[_-]?token|secret|token)=([^\s&]+)`)
-	operatorLogSecretColonPattern = regexp.MustCompile(`(?i)\b(access[_-]?token|api[_-]?key|auth|authorization|cookie|password|proxy|refresh[_-]?token|secret|token)\s*:\s*[^\s]+(?:\s+[^\s]+)?`)
-	operatorLogHeaderPattern      = regexp.MustCompile(`(?i)\b(authorization|cookie)\s*:\s*[^\s]+(?:\s+[^\s]+)?`)
-	operatorLogProxyCredsPattern  = regexp.MustCompile(`(?i)\b[[:alnum:]_.%+-]+@proxy[[:alnum:].:-]*`)
+	operatorLogURLPattern                 = regexp.MustCompile(`(?i)\bhttps?://[^\s"']+`)
+	operatorLogPathPattern                = regexp.MustCompile(`(^|[\s=:])(/(?:dev|etc|home|mnt|opt|private|proc|run|srv|tmp|usr|var)/[^\s"'\]\)>,]+)`)
+	operatorLogAuthChallengeKVPattern     = regexp.MustCompile(`(?i)\b(authorization|auth)\s*=?\s*(?:aws4-hmac-sha256|digest|mac|negotiate|ntlm|oauth)\s+[^;]+;?`)
+	operatorLogSecretKVPattern            = regexp.MustCompile(`(?i)\b(access[_-]?token|api[_-]?key|authorization|auth|cookie|password|proxy|refresh[_-]?token|secret|token)\s*=\s*(?:(?:bearer|basic)\s+)?[^\s&;]+`)
+	operatorLogAuthChallengeHeaderPattern = regexp.MustCompile(`(?i)\b((?:proxy-)?(?:authorization|authenticate)|www-authenticate|auth)\s*:\s*(?:aws4-hmac-sha256|digest|mac|negotiate|ntlm|oauth)\s+[^;]+;?`)
+	operatorLogAuthTokenChallengePattern  = regexp.MustCompile(`(?i)\b((?:proxy-)?authenticate|www-authenticate)\s*:\s*(?:(?:bearer|basic)\s+)?[^\s;]+`)
+	operatorLogHeaderColonPattern         = regexp.MustCompile(`(?i)\b((?:proxy-)?authorization|auth)\s*:\s*(?:(?:bearer|basic)\s+)?[^\s;]+`)
+	operatorLogCookieColonPattern         = regexp.MustCompile(`(?i)\b(cookie)\s*:\s*[^;\s]+(?:\s*;\s*[^;\s]+)*`)
+	operatorLogSecretColonPattern         = regexp.MustCompile(`(?i)\b(access[_-]?token|api[_-]?key|password|proxy|refresh[_-]?token|secret|token)\s*:\s*[^\s;]+`)
+	operatorLogURLUserinfoPattern         = regexp.MustCompile(`(?i)\b([a-z][a-z0-9+.-]*://)[^\s/@]+(?::[^\s/@]+)?@([^\s"']+)`)
+	operatorLogProxyCredsPattern          = regexp.MustCompile(`(?i)\b[[:alnum:]_.%+-]+@proxy[[:alnum:].:-]*`)
 )
 
 func newOperatorErrorDiagnostic(err error, rawText string, privateText ...string) operatorErrorDiagnostic {
@@ -67,10 +74,138 @@ func sanitizeOperatorErrorDetail(rawText string, privateText ...string) string {
 func redactOperatorErrorDetail(detail string) string {
 	detail = operatorLogURLPattern.ReplaceAllString(detail, "http://<redacted_url>")
 	detail = operatorLogPathPattern.ReplaceAllString(detail, "$1<path>")
+	detail = operatorLogAuthChallengeKVPattern.ReplaceAllString(detail, "$1=<redacted>")
 	detail = operatorLogSecretKVPattern.ReplaceAllString(detail, "$1=<redacted>")
+	detail = operatorLogAuthChallengeHeaderPattern.ReplaceAllString(detail, "$1: <redacted>")
+	detail = operatorLogAuthTokenChallengePattern.ReplaceAllString(detail, "$1: <redacted>")
+	detail = operatorLogHeaderColonPattern.ReplaceAllString(detail, "$1: <redacted>")
+	detail = operatorLogCookieColonPattern.ReplaceAllString(detail, "$1: <redacted>")
 	detail = operatorLogSecretColonPattern.ReplaceAllString(detail, "$1: <redacted>")
-	detail = operatorLogHeaderPattern.ReplaceAllString(detail, "$1: <redacted>")
-	return operatorLogProxyCredsPattern.ReplaceAllString(detail, "<redacted>@proxy")
+	detail = operatorLogURLUserinfoPattern.ReplaceAllString(detail, "$1<redacted>@$2")
+	detail = operatorLogProxyCredsPattern.ReplaceAllString(detail, "<redacted>@proxy")
+	return redactOperatorCredentialWords(detail)
+}
+
+func redactOperatorCredentialWords(detail string) string {
+	fields := strings.Fields(detail)
+	if len(fields) == 0 {
+		return detail
+	}
+
+	out := make([]string, 0, len(fields))
+	for index := 0; index < len(fields); {
+		labelSpan := operatorCredentialLabelSpan(fields, index)
+		if labelSpan == 0 || index+labelSpan >= len(fields) {
+			out = append(out, fields[index])
+			index++
+			continue
+		}
+
+		labelFields := fields[index : index+labelSpan]
+		nextIndex := index + labelSpan
+		next := fields[nextIndex]
+		if isOperatorAuthCredentialLabel(fields[index]) && isOperatorAuthScheme(next) && nextIndex+1 < len(fields) {
+			out = append(out, labelFields...)
+			out = append(out, next, "<redacted>")
+			index = nextIndex + 2
+			continue
+		}
+
+		if isOperatorCredentialConnector(next) && nextIndex+1 < len(fields) {
+			if isOperatorAuthCredentialLabel(fields[index]) && isOperatorAuthScheme(fields[nextIndex+1]) && nextIndex+2 < len(fields) {
+				out = append(out, labelFields...)
+				out = append(out, next, fields[nextIndex+1], "<redacted>")
+				index = nextIndex + 3
+				continue
+			}
+			out = append(out, labelFields...)
+			out = append(out, next, "<redacted>")
+			index = nextIndex + 2
+			continue
+		}
+
+		if isSafeOperatorCredentialStatus(next) || operatorCredentialLabelSpan(fields, nextIndex) > 0 {
+			out = append(out, labelFields...)
+			index = nextIndex
+			continue
+		}
+
+		out = append(out, labelFields...)
+		out = append(out, "<redacted>")
+		index = nextIndex + 1
+	}
+	return strings.Join(out, " ")
+}
+
+func operatorCredentialLabelSpan(fields []string, index int) int {
+	if index >= len(fields) {
+		return 0
+	}
+	if index+1 < len(fields) {
+		first := cleanOperatorCredentialWord(fields[index])
+		second := cleanOperatorCredentialWord(fields[index+1])
+		switch {
+		case first == "api" && second == "key":
+			return 2
+		case first == "access" && second == "token":
+			return 2
+		case first == "refresh" && second == "token":
+			return 2
+		}
+	}
+	if isOperatorCredentialLabel(fields[index]) {
+		return 1
+	}
+	return 0
+}
+
+func isOperatorAuthCredentialLabel(field string) bool {
+	switch cleanOperatorCredentialWord(field) {
+	case "auth", "authorization":
+		return true
+	default:
+		return false
+	}
+}
+
+func isOperatorCredentialLabel(field string) bool {
+	switch cleanOperatorCredentialWord(field) {
+	case "access_token", "access-token", "api_key", "api-key", "auth", "authorization", "cookie", "password", "refresh_token", "refresh-token", "secret", "token":
+		return true
+	default:
+		return false
+	}
+}
+
+func isOperatorAuthScheme(field string) bool {
+	switch cleanOperatorCredentialWord(field) {
+	case "bearer", "basic":
+		return true
+	default:
+		return false
+	}
+}
+
+func isOperatorCredentialConnector(field string) bool {
+	switch cleanOperatorCredentialWord(field) {
+	case "=", "is", "value", "was":
+		return true
+	default:
+		return false
+	}
+}
+
+func isSafeOperatorCredentialStatus(field string) bool {
+	switch cleanOperatorCredentialWord(field) {
+	case "failed", "expired", "required":
+		return true
+	default:
+		return false
+	}
+}
+
+func cleanOperatorCredentialWord(field string) string {
+	return strings.ToLower(strings.Trim(field, " \t\r\n.,;:()[]{}<>\"'"))
 }
 
 func truncateOperatorErrorDetail(detail string) string {

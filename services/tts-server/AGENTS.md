@@ -50,7 +50,7 @@ services/tts-server/
 python -m unittest discover -s services/tts-server -p 'test_*.py'
 docker compose exec -T poolbot_tts python /app/test_readyz_unit.py
 docker compose exec -T poolbot_tts python -m unittest discover -s /app -p 'test_app.py'
-docker compose exec -T poolbot_tts python -m unittest discover -s /app -p 'test_log_diagnostics.py'
+docker compose exec -T poolbot_tts python -m unittest discover -s /app -p 'test_log_diagnostics*.py'
 docker compose exec -T poolbot_tts python -m unittest discover -s /app -p 'test_streaming_unit.py'
 docker compose exec -T poolbot_tts python -m unittest discover -s /app -p 'test_volume.py'
 ```

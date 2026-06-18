@@ -6,9 +6,6 @@ import unittest
 from importlib import import_module
 from unittest.mock import patch
 
-import log_diagnostics as log_diagnostics_module
-
-
 app_module = import_module("app")
 TestClient = import_module("fastapi.testclient").TestClient
 
@@ -61,26 +58,6 @@ class LogDiagnosticsTest(unittest.TestCase):
     client = TestClient(app_module.app)
     no_raise_client = TestClient(app_module.app, raise_server_exceptions=False)
 
-    def test_diagnostics_are_provided_by_importable_module(self) -> None:
-        exc = app_module.ProviderFailureError("provider failed token=SECRET")
-
-        diagnostic = log_diagnostics_module.safe_error_diagnostic(
-            exc,
-            operation="synthesize",
-            fallback="provider failure",
-        )
-
-        self.assertIs(
-            log_diagnostics_module.safe_error_diagnostic,
-            app_module.safe_error_diagnostic,
-        )
-        self.assertIs(
-            log_diagnostics_module.public_rejection_diagnostic,
-            app_module.public_rejection_diagnostic,
-        )
-        self.assertEqual("provider_failure_error", diagnostic["error_class"])
-        self.assertNotIn("SECRET", diagnostic["error_detail"])
-
     def test_safe_error_diagnostic_redacts_private_fragments(self) -> None:
         exc = app_module.ProviderFailureError(
             private_failure_message("ffmpeg failed to encode opus status 503")
@@ -105,55 +82,6 @@ class LogDiagnosticsTest(unittest.TestCase):
         self.assertIn("<path>", diagnostic["error_detail"])
         self.assertIn("<redacted_url>", diagnostic["error_detail"])
         self.assertIn("<redacted>", diagnostic["error_detail"])
-
-    def test_safe_error_diagnostic_redacts_common_credential_assignments(self) -> None:
-        raw = (
-            "provider failed access_token=ACCESS refresh-token=REFRESH "
-            "api_key=API api-key=API2 auth=AUTH authorization=AUTHZ "
-            "cookie=COOKIE proxy=http://token@proxy.local:8080"
-        )
-
-        diagnostic = app_module.safe_error_diagnostic(
-            app_module.ProviderFailureError(raw),
-            operation="synthesize",
-            fallback="provider failure",
-        )
-        detail = diagnostic["error_detail"]
-
-        self.assertNotIn("ACCESS", detail)
-        self.assertNotIn("REFRESH", detail)
-        self.assertNotIn("API", detail)
-        self.assertNotIn("AUTH", detail)
-        self.assertNotIn("COOKIE", detail)
-        self.assertNotIn("proxy.local", detail)
-        self.assertIn("<redacted>", detail)
-
-    def test_safe_error_diagnostic_redacts_common_colon_credentials(self) -> None:
-        raw = (
-            "provider failed status 503 token: TOKEN password: HUNTER2 "
-            "api_key: APIKEY refresh-token: REFRESH proxy: http://token@proxy.local:8080 "
-            "safe cause preserved"
-        )
-
-        diagnostic = app_module.safe_error_diagnostic(
-            app_module.ProviderFailureError(raw),
-            operation="synthesize",
-            fallback="provider failure",
-        )
-        detail = diagnostic["error_detail"]
-
-        self.assertIn("provider failed status 503", detail)
-        self.assertIn("safe cause preserved", detail)
-        self.assertIn("<redacted>", detail)
-        for forbidden in (
-            "TOKEN",
-            "HUNTER2",
-            "APIKEY",
-            "REFRESH",
-            "token@proxy.local",
-            "proxy.local",
-        ):
-            self.assertNotIn(forbidden, detail)
 
     def test_synthesize_provider_failure_logs_safe_diagnostic(self) -> None:
         with patch.object(

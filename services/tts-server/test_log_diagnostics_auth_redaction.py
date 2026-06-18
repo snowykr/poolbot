@@ -1,0 +1,111 @@
+from __future__ import annotations
+
+import unittest
+from importlib import import_module
+
+
+app_module = import_module("app")
+
+
+class LogDiagnosticsAuthRedactionTest(unittest.TestCase):
+    def test_safe_error_diagnostic_redacts_authorization_scheme_assignments(
+        self,
+    ) -> None:
+        raw = (
+            "provider failed status 503 authorization=Bearer AUTHZ "
+            "authorization = Basic BASICZ authorization is Bearer ISA "
+            "authorization value Basic VALUEB auth Bearer AUTHBEARER "
+            "auth: Basic AUTHCOLON auth=Bearer AUTHEQUALS "
+            "auth = Basic AUTHSPACED safe cause preserved"
+        )
+
+        diagnostic = app_module.safe_error_diagnostic(
+            app_module.ProviderFailureError(raw),
+            operation="synthesize",
+            fallback="provider failure",
+        )
+        detail = diagnostic["error_detail"]
+
+        self.assertIn("provider failed status 503", detail)
+        self.assertIn("safe cause preserved", detail)
+        self.assertIn("<redacted>", detail)
+        for forbidden in (
+            "AUTHZ",
+            "BASICZ",
+            "ISA",
+            "VALUEB",
+            "AUTHBEARER",
+            "AUTHCOLON",
+            "AUTHEQUALS",
+            "AUTHSPACED",
+            "Bearer AUTHZ",
+            "Basic BASICZ",
+            "Bearer ISA",
+            "Basic VALUEB",
+            "Bearer AUTHBEARER",
+            "Basic AUTHCOLON",
+            "Bearer AUTHEQUALS",
+            "Basic AUTHSPACED",
+        ):
+            self.assertNotIn(forbidden, detail)
+
+    def test_safe_error_diagnostic_redacts_digest_authorization_challenges(
+        self,
+    ) -> None:
+        cases = (
+            (
+                'provider failed Authorization: Digest username="poolbot", '
+                'nonce="NONCESECRET", response="RESPONSESECRET"; safe cause preserved',
+                ('username="poolbot"', "NONCESECRET", "RESPONSESECRET"),
+            ),
+            (
+                'provider failed Proxy-Authorization: Digest username="proxy", '
+                'nonce="PROXYNONCE", response="PROXYRESPONSE"; safe cause preserved',
+                ('username="proxy"', "PROXYNONCE", "PROXYRESPONSE"),
+            ),
+            (
+                'provider failed authorization=Digest username="poolbot", '
+                'nonce="KVNONCE", response="KVRESPONSE"; safe cause preserved',
+                ('username="poolbot"', "KVNONCE", "KVRESPONSE"),
+            ),
+            (
+                'provider failed authorization Digest username="poolbot", '
+                'nonce="WSPNONCE", response="WSPRESPONSE"; safe cause preserved',
+                ('username="poolbot"', "WSPNONCE", "WSPRESPONSE"),
+            ),
+            (
+                'provider failed WWW-Authenticate: Digest realm="pool", '
+                'nonce="WWWNONCE", response="WWWRESPONSE"; safe cause preserved',
+                ('realm="pool"', "WWWNONCE", "WWWRESPONSE"),
+            ),
+            (
+                'provider failed Proxy-Authenticate: Digest realm="proxy", '
+                'nonce="PAUTHNONCE", response="PAUTHRESPONSE"; safe cause preserved',
+                ('realm="proxy"', "PAUTHNONCE", "PAUTHRESPONSE"),
+            ),
+            (
+                "provider failed WWW-Authenticate: Basic BASICSECRET "
+                "safe cause preserved",
+                ("BASICSECRET", "Basic BASICSECRET"),
+            ),
+            (
+                "provider failed Proxy-Authenticate: Bearer BEARERSECRET "
+                "safe cause preserved",
+                ("BEARERSECRET", "Bearer BEARERSECRET"),
+            ),
+        )
+
+        for raw, forbidden_values in cases:
+            with self.subTest(raw=raw):
+                diagnostic = app_module.safe_error_diagnostic(
+                    app_module.ProviderFailureError(raw),
+                    operation="synthesize",
+                    fallback="provider failure",
+                )
+                detail = diagnostic["error_detail"]
+
+                self.assertIn("provider failed", detail)
+                self.assertIn("safe cause preserved", detail)
+                self.assertIn("<redacted>", detail)
+                for forbidden in forbidden_values:
+                    self.assertNotIn(forbidden, detail)
