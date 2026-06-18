@@ -82,7 +82,16 @@ func (b *Bot) handleMusicURLMessageIngressHandle(handle musicURLMessageHandle) m
 	}
 	ctx, cancel := context.WithTimeout(b.musicCommandContext(), musicMetadataTimeout)
 	defer cancel()
-	_, err = b.addMusicTrack(ctx, musicAddTrackRequest{GuildID: guildID, UserID: userID, VoiceChannelID: voiceChannelID, Query: query, Source: "message_url"})
+	_, err = b.addMusicTrack(ctx, musicAddTrackRequest{
+		GuildID:        guildID,
+		UserID:         userID,
+		VoiceChannelID: voiceChannelID,
+		Query:          query,
+		Source:         "message_url",
+		PlaybackFailureNotifier: func(track music.Track) {
+			b.registerMusicURLPlaybackFailureNotifier(track, guildID, channelID, messageID, userID)
+		},
+	})
 	if err != nil {
 		message := "event=%q action=%q outcome=%q guild_id=%q channel_id=%q message_id=%q user_id=%q"
 		args := []interface{}{"music_url_ingress", "add_track", "failed", guildID, channelID, messageID, userID}
@@ -94,6 +103,24 @@ func (b *Bot) handleMusicURLMessageIngressHandle(handle musicURLMessageHandle) m
 	b.refreshMusicPanel(guildID)
 	logger.Info("event=%q action=%q outcome=%q guild_id=%q channel_id=%q message_id=%q user_id=%q", "music_url_ingress", "add_track", "queued", guildID, channelID, messageID, userID)
 	return result
+}
+
+func (b *Bot) registerMusicURLPlaybackFailureNotifier(track music.Track, guildID, channelID, messageID, userID string) {
+	b.registerMusicPlaybackFailureNotifierWithFailureSender(track, commandInteractionHandle{}, messageID, nil, func(spec commandMessageSpec) error {
+		runtime := b.resolveDiscordRuntime()
+		if runtime == nil {
+			return errors.New("discord runtime is unavailable")
+		}
+		noticeSpec := spec.toDiscordMessageSpec()
+		noticeSpec.Content = requesterMention(userID, "")
+		noticeSpec.Ephemeral = false
+		notice, err := runtime.CreateChannelMessage(channelID, noticeSpec)
+		if err != nil {
+			return err
+		}
+		b.enqueueMusicURLIngressNoticeExpiry(guildID, channelID, notice)
+		return nil
+	})
 }
 
 func (b *Bot) deleteConsumedMusicURLMessage(guildID, channelID, messageID, userID string) {

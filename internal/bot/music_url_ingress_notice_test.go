@@ -4,10 +4,13 @@ import (
 	"context"
 	"errors"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"poolbot/internal/models"
 	"poolbot/internal/music"
+	"poolbot/internal/youtube"
 )
 
 func TestMusicURLIngressNotifiesRequester_whenAuthorMissingVoice(t *testing.T) {
@@ -119,6 +122,101 @@ func TestMusicURLIngressNotifiesRequester_whenAdmissionFails(t *testing.T) {
 	}
 	if len(notice.Embeds) != 1 || notice.Embeds[0].Title != "❌ 오류" || notice.Embeds[0].Description != musicAdmissionErrorMessage(music.ErrQueueFull) || notice.Embeds[0].Color != musicCommandErrorColor {
 		t.Fatalf("admission-failure notice = %+v, want canonical error embed", notice)
+	}
+}
+
+func TestMusicURLIngressNotifiesRequester_whenQueuedRawURLPlaybackFails(t *testing.T) {
+	channelID := "music-text"
+	b := &Bot{runtime: newDiscordRuntime(&discordSession{})}
+	b.getMusicPanelConfigFn = func(string) (*models.MusicChannel, error) {
+		return &models.MusicChannel{GuildID: "guild-1", ChannelID: &channelID, Enabled: true}, nil
+	}
+	b.getChannelConfigFn = func(string, string) (*models.Channel, error) { return nil, nil }
+	b.currentMusicUserVoiceChannelIDFn = func(string, string) string { return "voice-1" }
+	b.resolveMusicTrackFn = func(_ context.Context, req musicResolveRequest) (music.Track, error) {
+		return music.Track{URL: req.Query, Title: "raw url track"}, nil
+	}
+	var queued music.Track
+	b.enqueueMusicTrackFn = func(_ context.Context, _ string, track music.Track) error {
+		queued = track
+		return nil
+	}
+	b.suppressNextMusicPanelRefresh("guild-1")
+	var callsMux sync.Mutex
+	var calls []string
+	playbackNoticeCh := make(chan discordMessageSpec, 1)
+	session := testRuntimeSession(b.runtime)
+	session.ChannelMessageDeleteFn = func(_ string, messageID string) error {
+		callsMux.Lock()
+		defer callsMux.Unlock()
+		calls = append(calls, "delete:"+messageID)
+		return nil
+	}
+	session.CreateChannelMessageFn = func(gotChannelID string, spec discordMessageSpec) (*discordMessage, error) {
+		callsMux.Lock()
+		calls = append(calls, "notice")
+		callsMux.Unlock()
+		if gotChannelID != channelID {
+			t.Fatalf("playback-failure notice channel = %q, want %q", gotChannelID, channelID)
+		}
+		if spec.Content == "<@user-1>" {
+			select {
+			case playbackNoticeCh <- spec:
+			default:
+			}
+		}
+		return &discordMessage{ID: "notice-1"}, nil
+	}
+
+	result := b.handleMusicURLMessageIngressHandle(musicURLMessageHandle{
+		guildID:     "guild-1",
+		channelID:   channelID,
+		messageID:   "message-1",
+		authorID:    "user-1",
+		content:     "https://youtu.be/track",
+		messageType: discordMessageTypeDefaultRaw,
+	})
+	if !result.consumed {
+		t.Fatalf("expected queued raw URL to be consumed, got %+v", result)
+	}
+	if queued.QueueItemID == "" {
+		t.Fatalf("queued raw URL track queue item id = %q, want generated id", queued.QueueItemID)
+	}
+	callsMux.Lock()
+	deletedOriginal := false
+	for _, call := range calls {
+		if call == "delete:message-1" {
+			deletedOriginal = true
+		}
+	}
+	callsMux.Unlock()
+	if !deletedOriginal {
+		t.Fatal("expected original raw URL message to be deleted after successful enqueue")
+	}
+
+	b.notifyMusicPlaybackFailure(music.SessionLogEvent{
+		GuildID:       queued.GuildID,
+		RequestedByID: queued.RequestedByID,
+		TrackURL:      queued.URL,
+		QueueItemID:   queued.QueueItemID,
+		Error:         youtube.ErrBotVerificationRequired,
+	})
+
+	var playbackNotice discordMessageSpec
+	select {
+	case playbackNotice = <-playbackNoticeCh:
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for raw URL playback-failure notice")
+	}
+	if playbackNotice.Content != "<@user-1>" {
+		t.Fatalf("playback-failure notice content = %q, want requester mention", playbackNotice.Content)
+	}
+	if playbackNotice.Ephemeral {
+		t.Fatal("raw URL playback-failure channel notice must not be ephemeral")
+	}
+	wantDescription := "재생 실패: 선택한 곡\n실패 이유: " + musicPlaybackFailureReasonMessage(youtube.ErrBotVerificationRequired, queued.URL)
+	if len(playbackNotice.Embeds) != 1 || playbackNotice.Embeds[0].Title != "❌ 오류" || playbackNotice.Embeds[0].Description != wantDescription || playbackNotice.Embeds[0].Color != musicCommandErrorColor {
+		t.Fatalf("playback-failure notice = %+v, want canonical channel error embed", playbackNotice)
 	}
 }
 
