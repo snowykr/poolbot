@@ -29,15 +29,18 @@ func WithGatewayCloseDiagnosticsObserver(observer GatewayCloseDiagnosticsObserve
 }
 
 func (m *managerImpl) newObservedGateway(daveManager godave.Session, eventHandlerFunc disgovoice.EventHandlerFunc, closeHandlerFunc disgovoice.CloseHandlerFunc, opts ...disgovoice.GatewayConfigOpt) disgovoice.Gateway {
-	observedClose := func(gateway disgovoice.Gateway, err error, reconnect bool) {
-		if m != nil {
-			m.observeGatewayCloseTarget(gateway, reconnect, err)
-		}
+	return disgovoice.NewGateway(daveManager, eventHandlerFunc, m.observedGatewayCloseHandler(closeHandlerFunc), opts...)
+}
+
+func (m *managerImpl) observedGatewayCloseHandler(closeHandlerFunc disgovoice.CloseHandlerFunc) disgovoice.CloseHandlerFunc {
+	return func(gateway disgovoice.Gateway, err error, reconnect bool) {
 		if closeHandlerFunc != nil {
 			closeHandlerFunc(gateway, err, reconnect)
 		}
+		if m != nil {
+			m.observeGatewayCloseTarget(gateway, reconnect, err)
+		}
 	}
-	return disgovoice.NewGateway(daveManager, eventHandlerFunc, observedClose, opts...)
 }
 
 func (m *managerImpl) observeGatewayCloseTarget(gateway disgovoice.Gateway, reconnect bool, err error) {
