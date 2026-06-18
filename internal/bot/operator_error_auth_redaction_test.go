@@ -38,6 +38,32 @@ func TestOperatorErrorDiagnosticRedactsAuthorizationSchemeConnectors(t *testing.
 	})
 }
 
+func TestOperatorErrorDiagnosticRedactsCredentialLabelAuthSchemes(t *testing.T) {
+	raw := strings.Join([]string{
+		"provider failed",
+		"token is Bearer TOKENBEARER",
+		"api key Basic APIKEYBASIC",
+		"password Bearer PASSBEARER",
+		"safe cause preserved",
+	}, " ")
+
+	diagnostic := newOperatorErrorDiagnostic(errors.New(raw), raw)
+
+	assertOperatorDiagnosticContains(t, diagnostic.ErrorDetail, "provider failed")
+	assertOperatorDiagnosticContains(t, diagnostic.ErrorDetail, "safe cause preserved")
+	assertOperatorDiagnosticContains(t, diagnostic.ErrorDetail, "token is Bearer <redacted>")
+	assertOperatorDiagnosticContains(t, diagnostic.ErrorDetail, "api key Basic <redacted>")
+	assertOperatorDiagnosticContains(t, diagnostic.ErrorDetail, "password Bearer <redacted>")
+	assertOperatorDiagnosticOmits(t, diagnostic.ErrorDetail, []string{
+		"TOKENBEARER",
+		"APIKEYBASIC",
+		"PASSBEARER",
+		"Bearer TOKENBEARER",
+		"Basic APIKEYBASIC",
+		"Bearer PASSBEARER",
+	})
+}
+
 func TestOperatorErrorDiagnosticRedactsProxyAuthorizationWhitespaceSchemes(t *testing.T) {
 	raw := strings.Join([]string{
 		"provider failed",

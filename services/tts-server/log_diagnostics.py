@@ -109,16 +109,14 @@ def redact_credential_words(detail: str) -> str:
         label_fields = fields[index : index + label_span]
         next_index = index + label_span
         next_field = fields[next_index]
-        if is_auth_credential_label(fields[index]):
-            if is_auth_scheme(next_field) and index + 2 < len(fields):
-                redacted.extend((*label_fields, next_field, "<redacted>"))
-                index = next_index + 2
-                continue
+        if is_auth_scheme(next_field) and index + 2 < len(fields):
+            redacted.extend((*label_fields, next_field, "<redacted>"))
+            index = next_index + 2
+            continue
 
         if is_credential_connector(next_field) and next_index + 1 < len(fields):
             if (
-                is_auth_credential_label(fields[index])
-                and is_auth_scheme(fields[next_index + 1])
+                is_auth_scheme(fields[next_index + 1])
                 and next_index + 2 < len(fields)
             ):
                 redacted.extend(

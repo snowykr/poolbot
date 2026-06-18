@@ -104,7 +104,7 @@ func redactOperatorCredentialWords(detail string) string {
 		labelFields := fields[index : index+labelSpan]
 		nextIndex := index + labelSpan
 		next := fields[nextIndex]
-		if isOperatorAuthCredentialLabel(fields[index]) && isOperatorAuthScheme(next) && nextIndex+1 < len(fields) {
+		if isOperatorAuthScheme(next) && nextIndex+1 < len(fields) {
 			out = append(out, labelFields...)
 			out = append(out, next, "<redacted>")
 			index = nextIndex + 2
@@ -112,7 +112,7 @@ func redactOperatorCredentialWords(detail string) string {
 		}
 
 		if isOperatorCredentialConnector(next) && nextIndex+1 < len(fields) {
-			if isOperatorAuthCredentialLabel(fields[index]) && isOperatorAuthScheme(fields[nextIndex+1]) && nextIndex+2 < len(fields) {
+			if isOperatorAuthScheme(fields[nextIndex+1]) && nextIndex+2 < len(fields) {
 				out = append(out, labelFields...)
 				out = append(out, next, fields[nextIndex+1], "<redacted>")
 				index = nextIndex + 3
@@ -157,15 +157,6 @@ func operatorCredentialLabelSpan(fields []string, index int) int {
 		return 1
 	}
 	return 0
-}
-
-func isOperatorAuthCredentialLabel(field string) bool {
-	switch cleanOperatorCredentialWord(field) {
-	case "auth", "authorization", "proxy-auth", "proxy-authenticate", "proxy-authorization", "www-authenticate":
-		return true
-	default:
-		return false
-	}
 }
 
 func isOperatorCredentialLabel(field string) bool {

@@ -49,6 +49,40 @@ class LogDiagnosticsAuthRedactionTest(unittest.TestCase):
         ):
             self.assertNotIn(forbidden, detail)
 
+    def test_safe_error_diagnostic_redacts_credential_label_auth_schemes(
+        self,
+    ) -> None:
+        raw = (
+            "provider failed token is Bearer TOKENBEARER "
+            "api key Basic APIKEYBASIC password Bearer PASSBEARER "
+            "safe cause preserved"
+        )
+
+        diagnostic = app_module.safe_error_diagnostic(
+            app_module.ProviderFailureError(raw),
+            operation="synthesize",
+            fallback="provider failure",
+        )
+        detail = diagnostic["error_detail"]
+
+        self.assertIn("provider failed", detail)
+        self.assertIn("safe cause preserved", detail)
+        for expected in (
+            "token is Bearer <redacted>",
+            "api key Basic <redacted>",
+            "<redacted> Bearer <redacted>",
+        ):
+            self.assertIn(expected, detail)
+        for forbidden in (
+            "TOKENBEARER",
+            "APIKEYBASIC",
+            "PASSBEARER",
+            "Bearer TOKENBEARER",
+            "Basic APIKEYBASIC",
+            "Bearer PASSBEARER",
+        ):
+            self.assertNotIn(forbidden, detail)
+
     def test_safe_error_diagnostic_redacts_proxy_authorization_whitespace_schemes(
         self,
     ) -> None:
