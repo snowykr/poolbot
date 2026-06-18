@@ -4,6 +4,7 @@ go 1.25.9
 
 require (
 	github.com/disgoorg/disgo v0.19.3
+	github.com/disgoorg/godave v0.1.0
 	github.com/disgoorg/godave/golibdave v0.1.1-0.20260214205329-977ec02b706f
 	github.com/disgoorg/snowflake/v2 v2.0.3
 	github.com/jackc/pgx/v5 v5.9.2
@@ -14,7 +15,6 @@ require (
 
 require (
 	github.com/BurntSushi/toml v1.5.0 // indirect
-	github.com/disgoorg/godave v0.1.0 // indirect
 	github.com/disgoorg/godave/libdave v0.1.0 // indirect
 	github.com/disgoorg/json/v2 v2.0.0 // indirect
 	github.com/disgoorg/omit v1.0.0 // indirect

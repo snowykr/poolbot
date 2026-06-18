@@ -137,9 +137,10 @@ func TestHandleMusicURLMessageIngressConsumesMissingVoiceAndDeletes(t *testing.T
 		deleted = messageID
 		return nil
 	}
-	session.CreateChannelMessageFn = func(string, discordMessageSpec) (*discordMessage, error) {
-		t.Fatal("raw URL missing voice must not create a public fallback message")
-		return nil, nil
+	var notice discordMessageSpec
+	session.CreateChannelMessageFn = func(_ string, spec discordMessageSpec) (*discordMessage, error) {
+		notice = spec
+		return &discordMessage{ID: "notice-1"}, nil
 	}
 
 	result := b.handleMusicURLMessageIngressHandle(musicURLMessageHandle{
@@ -157,6 +158,9 @@ func TestHandleMusicURLMessageIngressConsumesMissingVoiceAndDeletes(t *testing.T
 	if deleted != "message-1" {
 		t.Fatalf("expected URL message delete after missing voice, got %q", deleted)
 	}
+	if notice.Content != "<@user-1>" {
+		t.Fatalf("missing-voice notice content = %q, want requester mention", notice.Content)
+	}
 }
 
 func TestHandleMusicURLMessageIngressAdmissionFailureDeletes(t *testing.T) {
@@ -173,9 +177,13 @@ func TestHandleMusicURLMessageIngressAdmissionFailureDeletes(t *testing.T) {
 		return music.ErrQueueFull
 	}
 	deleted := ""
-	testRuntimeSession(b.runtime).ChannelMessageDeleteFn = func(_ string, messageID string) error {
+	session := testRuntimeSession(b.runtime)
+	session.ChannelMessageDeleteFn = func(_ string, messageID string) error {
 		deleted = messageID
 		return nil
+	}
+	session.CreateChannelMessageFn = func(string, discordMessageSpec) (*discordMessage, error) {
+		return &discordMessage{ID: "notice-1"}, nil
 	}
 
 	result := b.handleMusicURLMessageIngressHandle(musicURLMessageHandle{

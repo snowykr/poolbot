@@ -988,6 +988,9 @@ func TestOnMessageCreateSameChannelMusicURLSkipsTTSDefensively(t *testing.T) {
 		deleted = messageID
 		return nil
 	}
+	session.CreateChannelMessageFn = func(string, discordMessageSpec) (*discordMessage, error) {
+		return &discordMessage{ID: "notice-1"}, nil
+	}
 
 	b.onMessageCreate(&discordMessageCreate{Message: &discordMessage{
 		ID:        snowflakeID(time.Date(2026, time.April, 10, 10, 0, 0, 0, time.UTC)),

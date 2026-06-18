@@ -8,6 +8,7 @@ import (
 
 	"poolbot/internal/logger"
 	"poolbot/internal/models"
+	"poolbot/internal/music"
 	"poolbot/internal/youtube"
 )
 
@@ -76,6 +77,7 @@ func (b *Bot) handleMusicURLMessageIngressHandle(handle musicURLMessageHandle) m
 	voiceChannelID := b.currentMusicUserVoiceChannelID(guildID, userID)
 	if voiceChannelID == "" {
 		logger.Warn("event=%q action=%q outcome=%q guild_id=%q channel_id=%q message_id=%q user_id=%q", "music_url_ingress", "add_track", "missing_voice", guildID, channelID, messageID, userID)
+		b.notifyMusicURLIngressFailure(guildID, channelID, messageID, userID, errMusicUserVoiceChannelRequired)
 		return result
 	}
 	ctx, cancel := context.WithTimeout(b.musicCommandContext(), musicMetadataTimeout)
@@ -86,7 +88,7 @@ func (b *Bot) handleMusicURLMessageIngressHandle(handle musicURLMessageHandle) m
 		args := []interface{}{"music_url_ingress", "add_track", "failed", guildID, channelID, messageID, userID}
 		message, args = appendMusicOperatorErrorFields(message, args, err, "youtube_metadata", "resolve_metadata", query)
 		logger.Warn(message, args...)
-		b.notifyMusicURLIngressMetadataFailure(guildID, channelID, messageID, userID, err)
+		b.notifyMusicURLIngressFailure(guildID, channelID, messageID, userID, err)
 		return result
 	}
 	b.refreshMusicPanel(guildID)
@@ -112,9 +114,9 @@ func (b *Bot) deleteConsumedMusicURLMessage(guildID, channelID, messageID, userI
 	}
 }
 
-func (b *Bot) notifyMusicURLIngressMetadataFailure(guildID, channelID, messageID, userID string, err error) {
-	description, ok := musicURLIngressFailureNoticeDescription(err)
-	if !ok {
+func (b *Bot) notifyMusicURLIngressFailure(guildID, channelID, messageID, userID string, err error) {
+	description := musicURLIngressFailureNoticeDescription(err)
+	if description == "" {
 		return
 	}
 	runtime := b.resolveDiscordRuntime()
@@ -141,14 +143,24 @@ func (b *Bot) notifyMusicURLIngressMetadataFailure(guildID, channelID, messageID
 	b.enqueueMusicURLIngressNoticeExpiry(guildID, channelID, notice)
 }
 
-func musicURLIngressFailureNoticeDescription(err error) (string, bool) {
+func musicURLIngressFailureNoticeDescription(err error) string {
+	if err == nil {
+		return ""
+	}
 	switch {
-	case errors.Is(err, youtube.ErrCountryRestricted), errors.Is(err, youtube.ErrPlaylistURLUnsupported), errors.Is(err, youtube.ErrBotVerificationRequired):
-		return musicMetadataErrorMessage(err), true
-	case errors.Is(err, errMusicLiveTrackUnsupported):
-		return musicTrackPolicyErrorMessage(err), true
+	case errors.Is(err, errMusicDiscordTokenUnconfigured), errors.Is(err, errMusicDisgoVoiceManagerUnavailable):
+		return "음악 재생 봇이 아직 준비 중입니다. 잠시 후 다시 시도해 주세요."
+	case errors.Is(err, errMusicUserVoiceChannelRequired),
+		errors.Is(err, errMusicMetadataResolutionPending),
+		errors.Is(err, errMusicLiveTrackUnsupported),
+		errors.Is(err, music.ErrQueueFull),
+		errors.Is(err, music.ErrVoiceChannelConflict),
+		errors.Is(err, youtube.ErrCountryRestricted),
+		errors.Is(err, youtube.ErrPlaylistURLUnsupported),
+		errors.Is(err, youtube.ErrBotVerificationRequired):
+		return musicAddTrackErrorMessage(err)
 	default:
-		return "", false
+		return "노래를 대기열에 추가하지 못했습니다. 잠시 후 다시 시도해 주세요."
 	}
 }
 

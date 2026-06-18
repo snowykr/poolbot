@@ -62,7 +62,10 @@ func TestFlowMatrixCoversCurrentBehavior(t *testing.T) {
 		"pending queue entries do not spool temp files",
 		"yt-dlp -> ffmpeg -> voice",
 		"loading ephemeral before replacement search",
-		"requester-visible same-channel unplayable URL notices",
+		"unplayable URL notices",
+		"send requester-visible same-channel notices before deleting it",
+		"먼저 음성 채널에 입장해 주세요.",
+		"대기열이 가득 찼습니다.",
 		"풀봇 서버가 위치한 국가에서 재생 불가능한 영상입니다.",
 		"raw provider details stay hidden",
 		"queue-item-scoped playback failure ephemerals",
@@ -112,7 +115,7 @@ func TestFlowMatrixDocumentsURLIngressUnplayableURLNotices(t *testing.T) {
 		}
 	}
 	for _, expected := range []string{
-		"requester-visible same-channel unplayable URL notices",
+		"send requester-visible same-channel notices before deleting it",
 		"풀봇 서버가 위치한 국가에서 재생 불가능한 영상입니다.",
 		"플레이리스트 링크는 아직 지원하지 않습니다.",
 		"라이브 음악은 재생할 수 없습니다.",
