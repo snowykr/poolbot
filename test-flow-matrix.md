@@ -25,7 +25,7 @@
 | 2B | Bot lifecycle | start | `Start` uses session open path and surfaces failures |
 | 2B | Bot lifecycle | start failure | `Start` wraps and returns session open failures |
 | 2B | Bot lifecycle | stop | `Stop` cancels cleanup tasks, clears registry, and closes session |
-| 2B | Voice gateway diagnostics | gateway close and resume snapshots | primary and music/TTS voice gateway close/resume observers emit privacy-safe `voice_gateway_diagnostics` snapshots with bounded `close_error_class` values and allowlisted gateway close attrs; active TTS sessions also emit `tts_session` diagnostics with `gateway_disconnect` reason; matching non-reconnectable gateway closes clear matching TTS sessions, request music stop, and discard music playback failure notifiers |
+| 2B | Voice gateway diagnostics | gateway close and resume snapshots | primary and music/TTS voice gateway close/resume observers emit privacy-safe `voice_gateway_diagnostics` snapshots with bounded `close_error_class` values and allowlisted gateway close attrs; matching TTS gateway closes emit `tts_session` diagnostics with `gateway_disconnect` reason; matching non-reconnectable gateway closes clear matching TTS sessions, request music stop, and discard music playback failure notifiers |
 | 2B | Dependency logging privacy | disgo dependency and panic recovery logs | sanitized non-close disgo dependency messages preserve safe operator detail with unsafe string attrs redacted, voice manager panic recovery logs only `panic_present`, and raw panic payload text is never emitted |
 | 2B | Main orchestration | config failure | app fails before logger init |
 | 2B | Main orchestration | database init failure | logger closes and startup aborts |

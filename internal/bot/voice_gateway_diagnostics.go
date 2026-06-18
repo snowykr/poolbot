@@ -81,7 +81,9 @@ func (b *Bot) logActiveVoiceGatewaySessionSnapshots(action string, closeDiagnost
 			if b.clearTTSSessionForNonReconnectableGatewayClose(snapshot, closeDiagnostics) {
 				continue
 			}
-			logTTSEvent(ttsLogLevelInfo, ttsLogEventSession, ttsLogOutcomeSuccess, ttsLogReasonGatewayDisconnect, snapshot)
+			if ttsGatewayCloseMatchesSnapshot(snapshot, closeDiagnostics) {
+				logTTSEvent(ttsLogLevelInfo, ttsLogEventSession, ttsLogOutcomeSuccess, ttsLogReasonGatewayDisconnect, snapshot)
+			}
 		}
 	}
 
@@ -104,17 +106,10 @@ func isVoiceGatewayCloseAction(action string, closeDiagnostics voiceGatewayClose
 }
 
 func (b *Bot) clearTTSSessionForNonReconnectableGatewayClose(snapshot map[string]string, closeDiagnostics voiceGatewayCloseDiagnostics) bool {
-	if b == nil || closeDiagnostics.reconnect || !closeDiagnostics.allowsTTSCleanup() {
+	if b == nil || closeDiagnostics.reconnect || !ttsGatewayCloseMatchesSnapshot(snapshot, closeDiagnostics) {
 		return false
 	}
 	guildID := strings.TrimSpace(snapshot["guild_id"])
-	if guildID == "" || strings.TrimSpace(closeDiagnostics.guildID) != guildID {
-		return false
-	}
-	closeVoiceChannelID := strings.TrimSpace(closeDiagnostics.voiceChannelID)
-	if closeVoiceChannelID != "" && closeVoiceChannelID != strings.TrimSpace(snapshot["target_voice_channel_id"]) {
-		return false
-	}
 
 	b.ttsSessionManagerMux.Lock()
 	manager := b.ttsSessionManager
@@ -124,6 +119,18 @@ func (b *Bot) clearTTSSessionForNonReconnectableGatewayClose(snapshot map[string
 	}
 	manager.CancelGuildWithReason(guildID, ttsSessionClearReasonGatewayDisconnect)
 	return true
+}
+
+func ttsGatewayCloseMatchesSnapshot(snapshot map[string]string, closeDiagnostics voiceGatewayCloseDiagnostics) bool {
+	if !closeDiagnostics.allowsTTSCleanup() {
+		return false
+	}
+	guildID := strings.TrimSpace(snapshot["guild_id"])
+	if guildID == "" || strings.TrimSpace(closeDiagnostics.guildID) != guildID {
+		return false
+	}
+	closeVoiceChannelID := strings.TrimSpace(closeDiagnostics.voiceChannelID)
+	return closeVoiceChannelID == "" || closeVoiceChannelID == strings.TrimSpace(snapshot["target_voice_channel_id"])
 }
 
 func (b *Bot) activeTTSSessionDiagnosticSnapshots() []map[string]string {

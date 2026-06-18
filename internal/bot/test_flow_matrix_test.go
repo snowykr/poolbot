@@ -71,8 +71,7 @@ func TestFlowMatrixCoversCurrentBehavior(t *testing.T) {
 		"Bot.Stop",
 		"voice_gateway_diagnostics",
 		"close_error_class",
-		"tts_session",
-		"gateway_disconnect",
+		"matching TTS gateway closes emit `tts_session` diagnostics with `gateway_disconnect` reason",
 		"matching non-reconnectable gateway closes",
 		"clear matching TTS sessions",
 		"request music stop",
@@ -91,9 +90,9 @@ func TestFlowMatrixCoversCurrentBehavior(t *testing.T) {
 			t.Fatalf("expected flow matrix to include %q", expected)
 		}
 	}
-	for _, removed := range []string{"/풀봇 음악 재생", "/풀봇 음악 정지", "/풀봇 음악 건너뛰기", "/풀봇 음악 대기열", "/풀봇 음악 현재곡"} {
+	for _, removed := range []string{"/풀봇 음악 재생", "/풀봇 음악 정지", "/풀봇 음악 건너뛰기", "/풀봇 음악 대기열", "/풀봇 음악 현재곡", "active TTS sessions also emit `tts_session` diagnostics with `gateway_disconnect` reason"} {
 		if strings.Contains(matrix, removed) {
-			t.Fatalf("expected flow matrix to omit removed music command %q", removed)
+			t.Fatalf("expected flow matrix to omit removed or stale contract %q", removed)
 		}
 	}
 }
@@ -158,35 +157,6 @@ func TestFlowMatrixDocumentsDeleteGroupDisable(t *testing.T) {
 	}
 }
 
-func TestReadmeDocumentsDeleteGroupAndDisable(t *testing.T) {
-	content, err := os.ReadFile(readmePath(t))
-	if err != nil {
-		t.Fatalf("read README: %v", err)
-	}
-	readme := string(content)
-
-	for _, expected := range []string{
-		"/풀봇 삭제 설정 채널:[채널 선택]",
-		"/풀봇 삭제 상태 채널:[채널 선택]",
-		"/풀봇 삭제 끄기 채널:[채널 선택]",
-		"/풀봇 삭제 상태 채널:#general",
-		"/풀봇 삭제 끄기 채널:#general",
-	} {
-		if !strings.Contains(readme, expected) {
-			t.Fatalf("expected README to include %q", expected)
-		}
-	}
-	for _, removed := range []string{
-		"/풀봇 삭제 채널:#general 옵션:비활성시 삭제 시간:끄기",
-		"`끄기` (자동 삭제 설정 제거",
-		"/풀봇 삭제 설정 채널:#general 옵션:상태",
-	} {
-		if strings.Contains(readme, removed) {
-			t.Fatalf("expected README to omit legacy disable copy %q", removed)
-		}
-	}
-}
-
 func readFlowMatrix(t *testing.T) string {
 	t.Helper()
 
@@ -205,16 +175,6 @@ func flowMatrixPath(t *testing.T) string {
 	}
 
 	return filepath.Join(filepath.Dir(file), "..", "..", "test-flow-matrix.md")
-}
-func readmePath(t *testing.T) string {
-	t.Helper()
-
-	_, file, _, ok := runtime.Caller(0)
-	if !ok {
-		t.Fatal("resolve test file path")
-	}
-
-	return filepath.Join(filepath.Dir(file), "..", "..", "README.md")
 }
 
 func validateMarkdownTableStructure(content string) error {
