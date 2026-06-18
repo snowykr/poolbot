@@ -265,6 +265,83 @@ func TestVoiceGatewayCloseDiagnosticsClearsTTSSessionForNonReconnectableMatching
 	requireGatewayDiagnosticsPrivacy(t, logs)
 }
 
+func TestTTSVoiceGatewayClosePreservesSameChannelMusicSession(t *testing.T) {
+	b, cleanup := newGatewayDiagnosticsTestBot(t)
+	defer cleanup()
+	alignGatewayDiagnosticsTTSTargetVoiceChannel(t, b, "music-voice-1")
+
+	manager := b.ttsSessionManager
+	manager.mux.Lock()
+	conn, _ := manager.sessions["guild-1"].voiceConn.(*fakeTTSVoiceConnection)
+	manager.mux.Unlock()
+	if conn == nil {
+		t.Fatal("expected seeded gateway diagnostics TTS voice connection")
+	}
+
+	logs := captureBotLogsAtLevel(t, "info", func() {
+		b.logTTSVoiceGatewayCloseDiagnostics("guild-1", "music-voice-1", false, stdErrors.New("voice gateway closed: secret transport detail"))
+	})
+
+	if _, _, _, _, ok := manager.sessionSnapshot("guild-1"); ok {
+		t.Fatal("expected TTS-owned gateway close to clear active TTS session")
+	}
+	if conn.disconnectCalls.Load() != 1 {
+		t.Fatalf("expected one TTS voice disconnect after TTS-owned gateway close, got %d", conn.disconnectCalls.Load())
+	}
+	requireGatewayDiagnosticsMusicSessionPreserved(t, b, "TTS-owned same-channel gateway close")
+	requireGatewayDiagnosticsPrivacy(t, logs)
+}
+
+func TestMusicVoiceGatewayClosePreservesSameChannelTTSSession(t *testing.T) {
+	b, cleanup := newGatewayDiagnosticsTestBot(t)
+	defer cleanup()
+	alignGatewayDiagnosticsTTSTargetVoiceChannel(t, b, "music-voice-1")
+
+	manager := b.ttsSessionManager
+	manager.mux.Lock()
+	conn, _ := manager.sessions["guild-1"].voiceConn.(*fakeTTSVoiceConnection)
+	manager.mux.Unlock()
+	if conn == nil {
+		t.Fatal("expected seeded gateway diagnostics TTS voice connection")
+	}
+
+	logs := captureBotLogsAtLevel(t, "info", func() {
+		b.logMusicVoiceGatewayCloseDiagnostics("guild-1", "music-voice-1", false, stdErrors.New("voice gateway closed: secret transport detail"))
+	})
+
+	if _, _, _, _, ok := manager.sessionSnapshot("guild-1"); !ok {
+		t.Fatal("expected music-owned gateway close to preserve active TTS session")
+	}
+	if conn.disconnectCalls.Load() != 0 {
+		t.Fatalf("expected music-owned gateway close not to disconnect TTS voice, got %d calls", conn.disconnectCalls.Load())
+	}
+	waitGatewayDiagnosticsMusicSessionStopped(t, b, "guild-1", "music-owned same-channel gateway close")
+	requireGatewayDiagnosticsPrivacy(t, logs)
+}
+
+func alignGatewayDiagnosticsTTSTargetVoiceChannel(t *testing.T, b *Bot, voiceChannelID string) {
+	t.Helper()
+
+	manager := b.ttsSessionManager
+	manager.mux.Lock()
+	defer manager.mux.Unlock()
+
+	session := manager.sessions["guild-1"]
+	if session == nil {
+		t.Fatal("expected seeded gateway diagnostics TTS session")
+	}
+	session.targetVoiceChannelID = voiceChannelID
+	if session.currentJob != nil {
+		session.currentJob.TargetVoiceChannelID = voiceChannelID
+	}
+	for _, job := range session.queue {
+		job.TargetVoiceChannelID = voiceChannelID
+	}
+	if conn, ok := session.voiceConn.(*fakeTTSVoiceConnection); ok {
+		conn.channelID = voiceChannelID
+	}
+}
+
 func waitGatewayDiagnosticsMusicSessionStopped(t *testing.T, b *Bot, guildID, context string) {
 	t.Helper()
 

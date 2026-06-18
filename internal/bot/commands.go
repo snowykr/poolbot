@@ -676,44 +676,6 @@ func commandInputErrorDescription(err error) string {
 	return description
 }
 
-func sanitizeEphemeralErrorDescription(title, description string, ephemeral bool) string {
-	if !ephemeral || title != "❌ 오류" || !containsOperationalErrorDetail(description) {
-		return description
-	}
-	return commandInputErrorMessage
-}
-
-func containsOperationalErrorDetail(description string) bool {
-	normalized := strings.ToLower(strings.TrimSpace(description))
-	if normalized == "" {
-		return true
-	}
-	unsafeFragments := []string{
-		"http://",
-		"https://",
-		"token",
-		"authorization",
-		"bearer ",
-		"secret",
-		"private",
-		"/home/",
-		"/tmp/",
-		"/var/",
-		"c:\\",
-		"interaction ",
-		"command data",
-		"option is ",
-		"option value",
-		"unavailable",
-	}
-	for _, fragment := range unsafeFragments {
-		if strings.Contains(normalized, fragment) {
-			return true
-		}
-	}
-	return false
-}
-
 func parseTimeString(timeStr string) int {
 	timeStr = strings.TrimSpace(strings.ToLower(timeStr))
 

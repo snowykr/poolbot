@@ -97,7 +97,7 @@ func (b *Bot) initMusicDisgoVoiceManager() error {
 	manager, err := disgovoice.NewManager(
 		voiceSession,
 		selfUserID,
-		disgovoice.WithGatewayCloseDiagnosticsObserver(b.logVoiceGatewayCloseDiagnostics),
+		disgovoice.WithGatewayCloseDiagnosticsObserver(b.logMusicVoiceGatewayCloseDiagnostics),
 		disgovoice.WithLogger(newDisgoLoggerWithVoiceGatewayCloseObserver(b.configuredDiscordLogLevel(), b.logVoiceGatewayCloseDiagnosticsFromDependencyLog)),
 	)
 	if err != nil {

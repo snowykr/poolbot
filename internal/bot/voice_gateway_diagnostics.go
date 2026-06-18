@@ -14,12 +14,25 @@ func (b *Bot) logVoiceGatewayResumeDiagnostics() {
 }
 
 func (b *Bot) logVoiceGatewayCloseDiagnostics(guildID string, voiceChannelID string, reconnect bool, err error) {
+	b.logVoiceGatewayCloseDiagnosticsWithSource(guildID, voiceChannelID, reconnect, err, voiceGatewayCloseSourceAny)
+}
+
+func (b *Bot) logTTSVoiceGatewayCloseDiagnostics(guildID string, voiceChannelID string, reconnect bool, err error) {
+	b.logVoiceGatewayCloseDiagnosticsWithSource(guildID, voiceChannelID, reconnect, err, voiceGatewayCloseSourceTTS)
+}
+
+func (b *Bot) logMusicVoiceGatewayCloseDiagnostics(guildID string, voiceChannelID string, reconnect bool, err error) {
+	b.logVoiceGatewayCloseDiagnosticsWithSource(guildID, voiceChannelID, reconnect, err, voiceGatewayCloseSourceMusic)
+}
+
+func (b *Bot) logVoiceGatewayCloseDiagnosticsWithSource(guildID string, voiceChannelID string, reconnect bool, err error, source voiceGatewayCloseSource) {
 	b.logActiveVoiceGatewaySessionSnapshots("close", voiceGatewayCloseDiagnostics{
 		guildID:        strings.TrimSpace(guildID),
 		voiceChannelID: strings.TrimSpace(voiceChannelID),
 		reconnect:      reconnect,
 		err:            err,
 		present:        true,
+		source:         source,
 	}, false)
 }
 
@@ -37,6 +50,23 @@ type voiceGatewayCloseDiagnostics struct {
 	reconnect      bool
 	err            error
 	present        bool
+	source         voiceGatewayCloseSource
+}
+
+type voiceGatewayCloseSource string
+
+const (
+	voiceGatewayCloseSourceAny   voiceGatewayCloseSource = ""
+	voiceGatewayCloseSourceTTS   voiceGatewayCloseSource = "tts"
+	voiceGatewayCloseSourceMusic voiceGatewayCloseSource = "music"
+)
+
+func (d voiceGatewayCloseDiagnostics) allowsTTSCleanup() bool {
+	return d.source == voiceGatewayCloseSourceAny || d.source == voiceGatewayCloseSourceTTS
+}
+
+func (d voiceGatewayCloseDiagnostics) allowsMusicStop() bool {
+	return d.source == voiceGatewayCloseSourceAny || d.source == voiceGatewayCloseSourceMusic
 }
 
 func (b *Bot) logActiveVoiceGatewaySessionSnapshots(action string, closeDiagnostics voiceGatewayCloseDiagnostics, includePersistedMusicConfigs bool) {
@@ -74,7 +104,7 @@ func isVoiceGatewayCloseAction(action string, closeDiagnostics voiceGatewayClose
 }
 
 func (b *Bot) clearTTSSessionForNonReconnectableGatewayClose(snapshot map[string]string, closeDiagnostics voiceGatewayCloseDiagnostics) bool {
-	if b == nil || closeDiagnostics.reconnect {
+	if b == nil || closeDiagnostics.reconnect || !closeDiagnostics.allowsTTSCleanup() {
 		return false
 	}
 	guildID := strings.TrimSpace(snapshot["guild_id"])
@@ -231,40 +261,4 @@ func musicVoiceGatewayDiagnosticFields(action string, guildID string, snapshot m
 
 func musicSessionSnapshotActive(snapshot music.SessionSnapshot) bool {
 	return snapshot.Current != nil || len(snapshot.Queue) > 0 || snapshot.Playing || snapshot.Paused
-}
-
-func musicSnapshotTargetVoiceChannelID(snapshot music.SessionSnapshot) string {
-	if snapshot.Current != nil {
-		if voiceChannelID := strings.TrimSpace(snapshot.Current.VoiceChannelID); voiceChannelID != "" {
-			return voiceChannelID
-		}
-	}
-	for _, track := range snapshot.Queue {
-		if voiceChannelID := strings.TrimSpace(track.VoiceChannelID); voiceChannelID != "" {
-			return voiceChannelID
-		}
-	}
-	return ""
-}
-
-func (b *Bot) requestMusicStopForNonReconnectableGatewayClose(action string, guildID string, snapshot music.SessionSnapshot, closeDiagnostics voiceGatewayCloseDiagnostics) {
-	if b == nil || !isVoiceGatewayCloseAction(action, closeDiagnostics) || closeDiagnostics.reconnect {
-		return
-	}
-	if strings.TrimSpace(closeDiagnostics.guildID) == "" || strings.TrimSpace(closeDiagnostics.guildID) != strings.TrimSpace(guildID) {
-		return
-	}
-	closeVoiceChannelID := strings.TrimSpace(closeDiagnostics.voiceChannelID)
-	if closeVoiceChannelID != "" && closeVoiceChannelID != musicSnapshotTargetVoiceChannelID(snapshot) {
-		return
-	}
-
-	b.musicSessionManagerMux.Lock()
-	manager := b.musicSessionManager
-	b.musicSessionManagerMux.Unlock()
-	if manager == nil {
-		return
-	}
-	b.discardMusicPlaybackFailureNotifiersForGuild(guildID)
-	manager.RequestStop(guildID)
 }
