@@ -361,6 +361,110 @@ func TestTTSSessionManagerConsumeBufferedLookaheadCancelsCompletedFuture(t *test
 	}
 }
 
+func TestTTSSessionManagerDisconnectLogRedactsTransportError(t *testing.T) {
+	manager := &ttsSessionManager{sessions: map[string]*guildTTSSession{
+		"guild-1": {
+			guildID: "guild-1",
+			wakeCh:  make(chan struct{}, 1),
+			voiceConn: &fakeTTSVoiceConnection{
+				guildID:       "guild-1",
+				channelID:     "voice-1",
+				disconnectErr: stdErrors.New("disconnect failed https://voice.example/connect?token=SECRET path=/tmp/poolbot/voice.sock"),
+			},
+		},
+	}}
+
+	logs := captureBotLogsAtLevel(t, "debug", func() {
+		manager.clearSessionResources("guild-1", manager.sessions["guild-1"], true)
+	})
+
+	for _, leaked := range []string{"token=SECRET", "voice.example/connect", "/tmp/poolbot/voice.sock"} {
+		if strings.Contains(logs, leaked) {
+			t.Fatalf("expected TTS disconnect log to redact %q, got logs:\n%s", leaked, logs)
+		}
+	}
+	if !strings.Contains(logs, "Failed to disconnect active TTS voice connection") {
+		t.Fatalf("expected disconnect failure log, got logs:\n%s", logs)
+	}
+}
+
+func TestTTSSessionManagerDisconnectDiagnosticLog(t *testing.T) {
+	manager := &ttsSessionManager{sessions: map[string]*guildTTSSession{
+		"guild-1": {
+			guildID: "guild-1",
+			wakeCh:  make(chan struct{}, 1),
+			voiceConn: &fakeTTSVoiceConnection{
+				guildID:       "guild-1",
+				channelID:     "voice-1",
+				disconnectErr: stdErrors.New("disconnect failed https://voice.example/connect?token=SECRET path=/tmp/poolbot/voice.sock"),
+			},
+		},
+	}}
+
+	logs := captureBotLogsAtLevel(t, "debug", func() {
+		manager.clearSessionResources("guild-1", manager.sessions["guild-1"], true)
+	})
+
+	for _, want := range []string{
+		`event="tts_session"`,
+		`outcome="failure"`,
+		`reason="disconnect_failure"`,
+		`guild_id="guild-1"`,
+		`error_class="tts_disconnect_failure"`,
+		`error_detail="disconnect failed http://<redacted_url> path=<path>"`,
+		`error_fingerprint="sha256:`,
+	} {
+		if !strings.Contains(logs, want) {
+			t.Fatalf("expected disconnect diagnostic log to include %q, got logs:\n%s", want, logs)
+		}
+	}
+	for _, leaked := range []string{"SECRET", "voice.example/connect", "/tmp/poolbot/voice.sock"} {
+		if strings.Contains(logs, leaked) {
+			t.Fatalf("expected disconnect diagnostic log to redact %q, got logs:\n%s", leaked, logs)
+		}
+	}
+	assertNoLegacyTTSErrorField(t, logs)
+}
+
+func TestTTSSessionManagerLookaheadDiscardDiagnosticLog(t *testing.T) {
+	job := &ttsIngressJob{GuildID: "guild-1", MessageID: "message-1", AuthorID: "user-1", TargetVoiceChannelID: "voice-1", VoiceKey: "kr-default"}
+	done := make(chan struct{})
+	close(done)
+	manager := &ttsSessionManager{sessions: map[string]*guildTTSSession{
+		"guild-1": {
+			lookahead: &ttsPreparedPlaybackFuture{
+				job:  cloneTTSIngressJob(job),
+				done: done,
+				err:  stdErrors.New("ffmpeg failed https://tts.example/audio?token=SECRET at /tmp/poolbot/audio.wav"),
+			},
+		},
+	}}
+
+	logs := captureBotLogsAtLevel(t, "debug", func() {
+		_, _, err := manager.consumeBufferedLookahead(context.Background(), "guild-1", job)
+		if err != nil {
+			t.Fatalf("consumeBufferedLookahead returned error: %v", err)
+		}
+	})
+
+	for _, leaked := range []string{"token=SECRET", "tts.example/audio", "/tmp/poolbot/audio.wav"} {
+		if strings.Contains(logs, leaked) {
+			t.Fatalf("expected TTS lookahead discard log to redact %q, got logs:\n%s", leaked, logs)
+		}
+	}
+	for _, want := range []string{
+		`Discarding failed TTS lookahead`,
+		`error_class="tts_audio_failure"`,
+		`error_detail="ffmpeg failed http://<redacted_url> at <path>"`,
+		`error_fingerprint="sha256:`,
+	} {
+		if !strings.Contains(logs, want) {
+			t.Fatalf("expected lookahead discard diagnostic log to include %q, got logs:\n%s", want, logs)
+		}
+	}
+	assertNoLegacyTTSErrorField(t, logs)
+}
+
 func TestTTSSessionManagerBufferedLookaheadRecoversPanic(t *testing.T) {
 	b, synth, _, _, _ := newPlaybackTestBot(t)
 	manager := b.getTTSSessionManager()
@@ -740,6 +844,195 @@ func TestTTSSessionManagerClearsSessionOnTerminalFailure(t *testing.T) {
 	t.Fatal("expected terminal failure to clear the guild TTS session")
 }
 
+func TestTTSSessionManagerTerminalFailureDiagnosticLog(t *testing.T) {
+	b := newTestBot()
+	b.config = &config.Config{TTSPlaybackIdleTimeout: time.Hour, TTSQueueCapacityPerGuild: 1}
+	bindTestDiscordSession(b, newSessionWithUser("poolbot"))
+	selectedBotUserID := "poolbot"
+	b.getTTSChannelConfigFn = func(guildID string) (*models.TTSChannel, error) {
+		return &models.TTSChannel{GuildID: guildID, ExternalBotUserID: &selectedBotUserID, ConfigGeneration: 1, Enabled: true}, nil
+	}
+	conn := &fakeTTSVoiceConnection{guildID: "guild-1", channelID: "voice-1"}
+	b.runTTSPlaybackJobFn = func(ctx context.Context, control *ttsSessionPlaybackControl, job *ttsIngressJob) error {
+		control.SetConnected(conn)
+		control.SetPlaying()
+		return stdErrors.New("send failed https://stream.example/videoplayback?token=SECRET path=/tmp/poolbot/SECRET.sock 첫번째")
+	}
+	manager := b.getTTSSessionManager()
+
+	logs := captureBotLogsAtLevel(t, "debug", func() {
+		if err := manager.Enqueue(&ttsIngressJob{GuildID: "guild-1", MessageID: "job-1", AuthorID: "user-1", TargetVoiceChannelID: "voice-1", VoiceKey: "kr-default", ConfigGeneration: 1, NormalizedText: "첫번째"}); err != nil {
+			t.Fatalf("enqueue returned error: %v", err)
+		}
+		deadline := time.Now().Add(time.Second)
+		for time.Now().Before(deadline) {
+			if _, _, _, _, ok := manager.sessionSnapshot("guild-1"); !ok {
+				return
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		t.Fatal("expected terminal failure to clear the guild TTS session")
+	})
+
+	for _, want := range []string{
+		`event="tts_playback"`,
+		`outcome="failure"`,
+		`reason="terminal_playback_failure"`,
+		`guild_id="guild-1"`,
+		`message_id="job-1"`,
+		`error_class="tts_send_failure"`,
+		`error_detail="send failed http://<redacted_url> path=<path> <redacted>"`,
+		`error_fingerprint="sha256:`,
+	} {
+		if !strings.Contains(logs, want) {
+			t.Fatalf("expected terminal playback diagnostic log to include %q, got logs:\n%s", want, logs)
+		}
+	}
+	for _, leaked := range []string{"SECRET", "stream.example/videoplayback", "/tmp/poolbot/SECRET.sock", "첫번째"} {
+		if strings.Contains(logs, leaked) {
+			t.Fatalf("expected terminal playback diagnostic log to redact %q, got logs:\n%s", leaked, logs)
+		}
+	}
+	assertNoLegacyTTSErrorField(t, logs)
+}
+
+func TestTTSSessionManagerVoiceChannelChangedClearReason(t *testing.T) {
+	b := newTestBot()
+	b.config = &config.Config{TTSPlaybackIdleTimeout: time.Hour, TTSQueueCapacityPerGuild: 1}
+	bindTestDiscordSession(b, newSessionWithUser("poolbot"))
+	selectedBotUserID := "poolbot"
+	b.getTTSChannelConfigFn = func(guildID string) (*models.TTSChannel, error) {
+		return &models.TTSChannel{GuildID: guildID, ExternalBotUserID: &selectedBotUserID, ConfigGeneration: 1, Enabled: true}, nil
+	}
+	conn := &fakeTTSVoiceConnection{guildID: "guild-1", channelID: "voice-2"}
+	b.runTTSPlaybackJobFn = func(ctx context.Context, control *ttsSessionPlaybackControl, job *ttsIngressJob) error {
+		control.SetConnected(conn)
+		control.SetPlaying()
+		return errTTSPlaybackVoiceChannelChanged
+	}
+	manager := b.getTTSSessionManager()
+
+	logs := captureBotLogsAtLevel(t, "debug", func() {
+		if err := manager.Enqueue(&ttsIngressJob{GuildID: "guild-1", MessageID: "job-voice-moved", AuthorID: "user-1", TargetVoiceChannelID: "voice-1", VoiceKey: "kr-default", ConfigGeneration: 1, NormalizedText: "첫번째"}); err != nil {
+			t.Fatalf("enqueue returned error: %v", err)
+		}
+		deadline := time.Now().Add(time.Second)
+		for time.Now().Before(deadline) {
+			if _, _, _, _, ok := manager.sessionSnapshot("guild-1"); !ok {
+				return
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		t.Fatal("expected voice-channel-changed failure to clear the guild TTS session")
+	})
+
+	requireLogLineWithFragments(t, logs, []string{
+		`event="tts_session"`,
+		`outcome="success"`,
+		`reason="voice_channel_changed"`,
+		`guild_id="guild-1"`,
+		`target_voice_channel_id="voice-1"`,
+	})
+}
+
+func TestTTSSessionCancelGuildLogsTerminalReason(t *testing.T) {
+	manager := &ttsSessionManager{sessions: map[string]*guildTTSSession{}}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	conn := &fakeTTSVoiceConnection{guildID: "guild-1", channelID: "voice-1"}
+	manager.sessions["guild-1"] = &guildTTSSession{
+		guildID:              "guild-1",
+		ctx:                  ctx,
+		cancel:               cancel,
+		wakeCh:               make(chan struct{}, 1),
+		queue:                []*ttsIngressJob{{GuildID: "guild-1", MessageID: "job-queued", TargetVoiceChannelID: "voice-1"}},
+		currentJob:           &ttsIngressJob{GuildID: "guild-1", MessageID: "job-active", TargetVoiceChannelID: "voice-1"},
+		state:                ttsSessionStateConnected,
+		targetVoiceChannelID: "voice-1",
+		voiceConn:            conn,
+	}
+
+	logs := captureBotLogsAtLevel(t, "info", func() {
+		manager.CancelGuild("guild-1")
+	})
+
+	for _, want := range []string{
+		`event="tts_session"`,
+		`outcome="success"`,
+		`reason="manual_cancel"`,
+		`guild_id="guild-1"`,
+		`target_voice_channel_id="voice-1"`,
+		`state="connected"`,
+		`queue_depth="1"`,
+		`current_job_present="true"`,
+		`voice_connection_attached="true"`,
+	} {
+		if !strings.Contains(logs, want) {
+			t.Fatalf("expected %s in terminal TTS clear log before resources were deleted, got logs:\n%s", want, logs)
+		}
+	}
+	if _, _, _, _, ok := manager.sessionSnapshot("guild-1"); ok {
+		t.Fatal("expected CancelGuild to delete the guild TTS session after logging")
+	}
+	if conn.disconnectCalls.Load() != 1 {
+		t.Fatalf("expected CancelGuild to disconnect the attached voice connection once, got %d", conn.disconnectCalls.Load())
+	}
+}
+
+func TestTTSSessionActiveSnapshotsCopyState(t *testing.T) {
+	manager := &ttsSessionManager{sessions: map[string]*guildTTSSession{}}
+	manager.mux.Lock()
+	manager.sessions["guild-1"] = &guildTTSSession{
+		guildID:              "guild-1",
+		queue:                []*ttsIngressJob{{GuildID: "guild-1", MessageID: "job-queued", TargetVoiceChannelID: "voice-1"}},
+		currentJob:           &ttsIngressJob{GuildID: "guild-1", MessageID: "job-active", TargetVoiceChannelID: "voice-1"},
+		state:                ttsSessionStatePlaying,
+		targetVoiceChannelID: "voice-1",
+		voiceConn:            &fakeTTSVoiceConnection{guildID: "guild-1", channelID: "voice-1"},
+	}
+	manager.mux.Unlock()
+
+	snapshotter, ok := any(manager).(interface {
+		activeSessionSnapshots() []map[string]string
+	})
+	if !ok {
+		t.Fatal("expected ttsSessionManager to expose activeSessionSnapshots() []map[string]string")
+	}
+	snapshots := snapshotter.activeSessionSnapshots()
+	if len(snapshots) != 1 {
+		t.Fatalf("expected one active TTS snapshot, got %d: %#v", len(snapshots), snapshots)
+	}
+	snapshot := snapshots[0]
+
+	manager.mux.Lock()
+	session := manager.sessions["guild-1"]
+	session.state = ttsSessionStateIdle
+	session.targetVoiceChannelID = "voice-mutated"
+	session.queue = nil
+	session.currentJob = nil
+	session.voiceConn = nil
+	manager.mux.Unlock()
+
+	wants := map[string]string{
+		"guild_id":                  "guild-1",
+		"target_voice_channel_id":   "voice-1",
+		"state":                     "playing",
+		"queue_depth":               "1",
+		"current_job_present":       "true",
+		"voice_connection_attached": "true",
+	}
+	for key, want := range wants {
+		if got := snapshot[key]; got != want {
+			t.Fatalf("expected copied active TTS snapshot field %s=%q, got %q in %#v", key, want, got, snapshot)
+		}
+	}
+	for _, forbidden := range []string{"author_id", "message_id", "job_id", "text", "normalized_text"} {
+		if got := snapshot[forbidden]; got != "" {
+			t.Fatalf("expected active TTS snapshot to omit private field %s, got %q", forbidden, got)
+		}
+	}
+}
+
 func TestTTSSessionManagerSkipsTypedTextRejectionAndKeepsSessionAlive(t *testing.T) {
 	tests := []struct {
 		name      string
@@ -893,6 +1186,7 @@ type fakeTTSVoiceConnection struct {
 	guildID         string
 	channelID       string
 	disconnectCalls atomic.Int32
+	disconnectErr   error
 }
 
 func (c *fakeTTSVoiceConnection) GuildID() string {
@@ -913,5 +1207,5 @@ func (c *fakeTTSVoiceConnection) SendOpusFrame(context.Context, []byte) error {
 
 func (c *fakeTTSVoiceConnection) Disconnect() error {
 	c.disconnectCalls.Add(1)
-	return nil
+	return c.disconnectErr
 }

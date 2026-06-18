@@ -1010,7 +1010,11 @@ func TestDisgoMusicPanelKeywordModalLogsDeferredFailureNearE2E(t *testing.T) {
 		`guild_id="321"`,
 		`channel_id="654"`,
 		`user_id="111"`,
-		`error="discord defer failed"`,
+		`error_class="music_error"`,
+		`error_source="discord_panel"`,
+		`error_operation="initial_search_defer"`,
+		`error_detail="discord defer failed"`,
+		`error_fingerprint="sha256:`,
 	} {
 		if !strings.Contains(logs, want) {
 			t.Fatalf("expected %q in logs %q", want, logs)

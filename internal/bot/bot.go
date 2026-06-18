@@ -319,6 +319,7 @@ func newBotWithBackend(ctx context.Context, cancel context.CancelFunc, cfg *conf
 		messageCreateRecoveries:       make(map[string]*messageCreateRecoveryState),
 		musicDownloadSpools:           make(map[string]int64),
 		musicPanelEphemerals:          make(map[musicPanelEphemeralKey]*musicPanelEphemeralRecord),
+		musicPlaybackFailureNotifiers: make(map[musicPlaybackFailureNotifierKey][]musicPlaybackFailureNotifier),
 		musicPanelSearchSessions:      make(map[string]*musicPanelSearchSession),
 		persistentDataRecoveries:      make(map[string]*persistentDataRecoveryState),
 		timerQueueRecoveries:          make(map[string]*timerQueueRecoveryState),
@@ -345,15 +346,6 @@ func New(cfg *config.Config, db *database.Database) (*Bot, error) {
 	discordToken := strings.TrimSpace(cfg.DiscordToken)
 	musicDiscordToken := strings.TrimSpace(cfg.MusicDiscordToken)
 
-	client, err := newDisgoClientFn(discordToken, cfg.DiscordLogLevel)
-	if err != nil {
-		return nil, fmt.Errorf("failed to create Discord client: %w", err)
-	}
-	musicClient, err := newMusicDisgoClientIfConfigured(discordToken, musicDiscordToken, cfg.DiscordLogLevel)
-	if err != nil {
-		return nil, err
-	}
-
 	tz, err := time.LoadLocation(cfg.Timezone)
 	if err != nil {
 		logger.Warn("Failed to load timezone %s, using UTC: %v", cfg.Timezone, err)
@@ -361,12 +353,25 @@ func New(cfg *config.Config, db *database.Database) (*Bot, error) {
 	}
 
 	lifecycleCtx, lifecycleCancel := context.WithCancel(context.Background())
-	bundle := newDisgoBackendBundle(client)
-	var backend *discordBackend
-	if bundle != nil {
-		backend = bundle.backend
+	bot := newBotWithBackend(lifecycleCtx, lifecycleCancel, cfg, db, tz, nil)
+
+	client, err := newDisgoClientFn(discordToken, cfg.DiscordLogLevel, bot.logVoiceGatewayCloseDiagnosticsFromDependencyLog)
+	if err != nil {
+		lifecycleCancel()
+		return nil, fmt.Errorf("failed to create Discord client: %w", err)
 	}
-	bot := newBotWithBackend(lifecycleCtx, lifecycleCancel, cfg, db, tz, backend)
+	musicClient, err := newMusicDisgoClientIfConfigured(discordToken, musicDiscordToken, cfg.DiscordLogLevel, bot.logVoiceGatewayCloseDiagnosticsFromDependencyLog)
+	if err != nil {
+		lifecycleCancel()
+		return nil, err
+	}
+
+	bundle := newDisgoBackendBundle(client)
+	if bundle != nil && bundle.backend != nil {
+		bot.runtime = bundle.backend.runtime
+		bot.stateCache = bundle.backend.stateCache
+		bot.commandRegistrar = bundle.backend.commandRegistrar
+	}
 	if bundle != nil && bundle.bindHandlers != nil {
 		bundle.bindHandlers(bot)
 	}
@@ -483,6 +488,7 @@ func (b *Bot) handleResumedEvent(event *discordResumed) {
 		traceCount = len(event.Trace)
 	}
 	logger.Info("Bot resumed Discord gateway session (trace entries: %d)", traceCount)
+	b.logVoiceGatewayResumeDiagnostics()
 
 	if err := b.reconcilePersistentMusicPanels(); err != nil {
 		logger.Error("Failed to reload persistent music panels after resume: %v", err)
@@ -1214,11 +1220,7 @@ func (b *Bot) disconnectTTSSessionIfBotLeftAloneHandle(handle liveVoiceStateHand
 		if manager.suppressesSelfVoiceLeave(guildID) {
 			return
 		}
-		logTTSEvent(ttsLogLevelInfo, ttsLogEventSession, ttsLogOutcomeSuccess, ttsLogReasonBotAloneDisconnect, map[string]string{
-			"guild_id":                guildID,
-			"target_voice_channel_id": targetVoiceChannelID,
-		})
-		manager.CancelGuild(guildID)
+		manager.CancelGuildWithReason(guildID, ttsSessionClearReasonBotAloneDisconnect)
 		return
 	}
 	if previousChannelID != targetVoiceChannelID && currentChannelID != targetVoiceChannelID {
@@ -1231,49 +1233,8 @@ func (b *Bot) disconnectTTSSessionIfBotLeftAloneHandle(handle liveVoiceStateHand
 		return
 	}
 
-	logTTSEvent(ttsLogLevelInfo, ttsLogEventSession, ttsLogOutcomeSuccess, ttsLogReasonBotAloneDisconnect, map[string]string{
-		"guild_id":                guildID,
-		"target_voice_channel_id": targetVoiceChannelID,
-	})
-	manager.CancelGuild(guildID)
+	manager.CancelGuildWithReason(guildID, ttsSessionClearReasonBotAloneDisconnect)
 }
-func (b *Bot) stopMusicSessionIfVoiceChannelHasNoHumansHandle(handle liveVoiceStateHandle) {
-	guildID := strings.TrimSpace(handle.guildID)
-	if guildID == "" || b == nil {
-		return
-	}
-
-	b.musicSessionManagerMux.Lock()
-	manager := b.musicSessionManager
-	b.musicSessionManagerMux.Unlock()
-	if manager == nil {
-		return
-	}
-	targetVoiceChannelID := strings.TrimSpace(manager.CurrentTargetVoiceChannelID(guildID))
-	if targetVoiceChannelID == "" {
-		return
-	}
-	musicBotUserID := b.readyMusicBotUserIDSnapshot()
-	if musicBotUserID == "" {
-		musicBotUserID = b.ownedBotUserID()
-	}
-	updatedUserID := strings.TrimSpace(handle.userID)
-	if musicBotUserID != "" && updatedUserID == musicBotUserID && handle.previousChannelID == targetVoiceChannelID && handle.currentChannelID != targetVoiceChannelID {
-		logger.Info("event=%q action=%q outcome=%q reason=%q guild_id=%q target_voice_channel_id=%q", "music_session", "stop", "success", "bot_alone_disconnect", guildID, targetVoiceChannelID)
-		manager.RequestStop(guildID)
-		return
-	}
-	if handle.previousChannelID != targetVoiceChannelID && handle.currentChannelID != targetVoiceChannelID {
-		return
-	}
-	if !b.musicVoiceChannelHasOnlyBots(guildID, targetVoiceChannelID) {
-		return
-	}
-
-	logger.Info("event=%q action=%q outcome=%q reason=%q guild_id=%q target_voice_channel_id=%q", "music_session", "stop", "success", "bot_alone_disconnect", guildID, targetVoiceChannelID)
-	manager.RequestStop(guildID)
-}
-
 func (b *Bot) musicVoiceChannelHasOnlyBots(guildID, channelID string) bool {
 	guildID = strings.TrimSpace(guildID)
 	channelID = strings.TrimSpace(channelID)
@@ -1993,7 +1954,12 @@ func (b *Bot) initTTSDisgoVoiceManager() error {
 	if selfUserID == "" {
 		return errTTSDisgoVoiceManagerUnavailable
 	}
-	manager, err := disgovoice.NewManager(voiceSession, selfUserID)
+	manager, err := disgovoice.NewManager(
+		voiceSession,
+		selfUserID,
+		disgovoice.WithGatewayCloseDiagnosticsObserver(b.logVoiceGatewayCloseDiagnostics),
+		disgovoice.WithLogger(newDisgoLoggerWithVoiceGatewayCloseObserver(b.configuredDiscordLogLevel(), b.logVoiceGatewayCloseDiagnosticsFromDependencyLog)),
+	)
 	if err != nil {
 		return err
 	}

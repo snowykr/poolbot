@@ -323,8 +323,26 @@ func TestTransportConnectionDisconnectIsIdempotent(t *testing.T) {
 func TestTransportConnectionDisconnectRecoversClosePanic(t *testing.T) {
 	conn := newTransportConnection(&stubDisgoConn{panicOnClose: true}, "guild-1", "voice-1")
 	err := conn.Disconnect()
-	if err == nil || !strings.Contains(err.Error(), "disconnect panic") {
-		t.Fatalf("Disconnect error = %v, want recovered panic error", err)
+	if err == nil || !strings.Contains(err.Error(), "disconnect panic recovered") {
+		t.Fatalf("Disconnect error = %v, want bounded recovered panic error", err)
+	}
+	if strings.Contains(err.Error(), "close panic") {
+		t.Fatalf("Disconnect error leaked panic payload: %v", err)
+	}
+}
+
+func TestManagerJoinRecoversPanicWithoutPayload(t *testing.T) {
+	raw := &stubDisgoManager{panicOnCreateConn: "join payload https://voice.example/connect?token=SECRET path=/tmp/poolbot/voice.sock"}
+	manager := &managerImpl{inner: raw}
+
+	_, err := manager.Join(context.Background(), "11", "22", JoinConfig{})
+	if err == nil || !strings.Contains(err.Error(), "join panic recovered") {
+		t.Fatalf("Join error = %v, want bounded recovered panic error", err)
+	}
+	for _, leaked := range []string{"token=SECRET", "voice.example/connect", "/tmp/poolbot/voice.sock", "join payload"} {
+		if strings.Contains(err.Error(), leaked) {
+			t.Fatalf("Join error leaked panic payload %q: %v", leaked, err)
+		}
 	}
 }
 
@@ -332,6 +350,7 @@ type stubDisgoManager struct {
 	conn              *stubDisgoConn
 	voiceStateUpdate  disgogateway.EventVoiceStateUpdate
 	voiceServerUpdate disgogateway.EventVoiceServerUpdate
+	panicOnCreateConn any
 }
 
 func (m *stubDisgoManager) HandleVoiceStateUpdate(update disgogateway.EventVoiceStateUpdate) {
@@ -343,6 +362,9 @@ func (m *stubDisgoManager) HandleVoiceServerUpdate(update disgogateway.EventVoic
 }
 
 func (m *stubDisgoManager) CreateConn(guildID snowflake.ID) disgovoice.Conn {
+	if m.panicOnCreateConn != nil {
+		panic(m.panicOnCreateConn)
+	}
 	if m.conn == nil {
 		m.conn = &stubDisgoConn{udp: &stubUDPConn{}}
 	}
@@ -377,6 +399,7 @@ type stubDisgoConn struct {
 	mu sync.Mutex
 
 	udp            *stubUDPConn
+	gateway        disgovoice.Gateway
 	openGuildID    snowflake.ID
 	openChannelID  snowflake.ID
 	openMute       bool
@@ -391,7 +414,7 @@ type stubDisgoConn struct {
 	providerCancel context.CancelFunc
 }
 
-func (c *stubDisgoConn) Gateway() disgovoice.Gateway { return nil }
+func (c *stubDisgoConn) Gateway() disgovoice.Gateway { return c.gateway }
 
 func (c *stubDisgoConn) ChannelID() *snowflake.ID {
 	if c == nil || c.openChannelID == 0 {

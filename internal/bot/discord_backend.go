@@ -28,17 +28,21 @@ var (
 	newMusicDisgoClientFn = newProductionMusicDisgoClient
 )
 
-func newProductionDisgoClient(token string, discordLogLevel string) (*disgobot.Client, error) {
-	return disgo.New(token, productionDisgoClientOptions(discordLogLevel)...)
+func newProductionDisgoClient(token string, discordLogLevel string, observer voiceGatewayCloseLogObserver) (*disgobot.Client, error) {
+	return disgo.New(token, productionDisgoClientOptionsWithObserver(discordLogLevel, observer)...)
 }
 
-func newProductionMusicDisgoClient(token string, discordLogLevel string) (*disgobot.Client, error) {
-	return disgo.New(token, musicDisgoClientOptions(discordLogLevel)...)
+func newProductionMusicDisgoClient(token string, discordLogLevel string, observer voiceGatewayCloseLogObserver) (*disgobot.Client, error) {
+	return disgo.New(token, musicDisgoClientOptionsWithObserver(discordLogLevel, observer)...)
 }
 
 func productionDisgoClientOptions(discordLogLevel string) []disgobot.ConfigOpt {
+	return productionDisgoClientOptionsWithObserver(discordLogLevel, nil)
+}
+
+func productionDisgoClientOptionsWithObserver(discordLogLevel string, observer voiceGatewayCloseLogObserver) []disgobot.ConfigOpt {
 	return []disgobot.ConfigOpt{
-		disgobot.WithLogger(newDisgoLogger(discordLogLevel)),
+		disgobot.WithLogger(newDisgoLoggerWithVoiceGatewayCloseObserver(discordLogLevel, observer)),
 		disgobot.WithGatewayConfigOpts(disgogateway.WithIntents(poolbotDisgoGatewayIntents())),
 		disgobot.WithCacheConfigOpts(disgocache.WithCaches(
 			disgocache.FlagGuilds,
@@ -50,9 +54,9 @@ func productionDisgoClientOptions(discordLogLevel string) []disgobot.ConfigOpt {
 	}
 }
 
-func musicDisgoClientOptions(discordLogLevel string) []disgobot.ConfigOpt {
+func musicDisgoClientOptionsWithObserver(discordLogLevel string, observer voiceGatewayCloseLogObserver) []disgobot.ConfigOpt {
 	return []disgobot.ConfigOpt{
-		disgobot.WithLogger(newDisgoLogger(discordLogLevel)),
+		disgobot.WithLogger(newDisgoLoggerWithVoiceGatewayCloseObserver(discordLogLevel, observer)),
 		disgobot.WithGatewayConfigOpts(disgogateway.WithIntents(musicDisgoGatewayIntents())),
 		disgobot.WithCacheConfigOpts(disgocache.WithCaches(
 			disgocache.FlagGuilds,
