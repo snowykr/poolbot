@@ -22,6 +22,7 @@ services/tts-server/
 | Task | Location | Notes |
 | --- | --- | --- |
 | HTTP routes | `app.py` | `/healthz`, `/readyz`, and synthesis endpoints live here. |
+| Log diagnostics | `log_diagnostics.py` | Safe operator/public diagnostics and redaction helpers. |
 | Voice readiness | `readiness.py` | Supported voice keys and `ffmpeg` availability decide status. |
 | Edge/gTTS streaming | `streaming.py` | Async provider events and subprocess cleanup are the fragile parts. |
 | Volume/gain | `volume.py` | Keep PCM math covered by `test_volume.py`. |
@@ -49,6 +50,7 @@ services/tts-server/
 python -m unittest discover -s services/tts-server -p 'test_*.py'
 docker compose exec -T poolbot_tts python /app/test_readyz_unit.py
 docker compose exec -T poolbot_tts python -m unittest discover -s /app -p 'test_app.py'
+docker compose exec -T poolbot_tts python -m unittest discover -s /app -p 'test_log_diagnostics.py'
 docker compose exec -T poolbot_tts python -m unittest discover -s /app -p 'test_streaming_unit.py'
 docker compose exec -T poolbot_tts python -m unittest discover -s /app -p 'test_volume.py'
 ```
