@@ -116,6 +116,7 @@ func TestFlowMatrixDocumentsURLIngressUnplayableURLNotices(t *testing.T) {
 		"풀봇 서버가 위치한 국가에서 재생 불가능한 영상입니다.",
 		"플레이리스트 링크는 아직 지원하지 않습니다.",
 		"라이브 음악은 재생할 수 없습니다.",
+		"YouTube에서 자동화된 요청으로 판단해 노래 정보를 차단했습니다. 다른 영상이나 검색어를 시도해 주세요.",
 		"cleanup enrollment",
 		"raw provider details stay hidden",
 	} {

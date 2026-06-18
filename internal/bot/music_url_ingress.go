@@ -143,7 +143,7 @@ func (b *Bot) notifyMusicURLIngressMetadataFailure(guildID, channelID, messageID
 
 func musicURLIngressFailureNoticeDescription(err error) (string, bool) {
 	switch {
-	case errors.Is(err, youtube.ErrCountryRestricted), errors.Is(err, youtube.ErrPlaylistURLUnsupported):
+	case errors.Is(err, youtube.ErrCountryRestricted), errors.Is(err, youtube.ErrPlaylistURLUnsupported), errors.Is(err, youtube.ErrBotVerificationRequired):
 		return musicMetadataErrorMessage(err), true
 	case errors.Is(err, errMusicLiveTrackUnsupported):
 		return musicTrackPolicyErrorMessage(err), true

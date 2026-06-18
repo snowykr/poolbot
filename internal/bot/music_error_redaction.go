@@ -102,9 +102,13 @@ func appendMusicOperatorErrorFields(message string, args []interface{}, err erro
 
 func musicOperatorErrorDiagnostic(err error, privateText ...string) operatorErrorDiagnostic {
 	rawText := ""
-	var safeDetail musicSafeDetailDiagnostic
-	if stdErrors.As(err, &safeDetail) {
-		rawText = safeDetail.SafeDetail()
+	if stdErrors.Is(err, youtube.ErrBotVerificationRequired) {
+		rawText = "bot verification required"
+	} else {
+		var safeDetail musicSafeDetailDiagnostic
+		if stdErrors.As(err, &safeDetail) {
+			rawText = safeDetail.SafeDetail()
+		}
 	}
 	rawText = sanitizeMusicOperatorDiagnosticRaw(rawText)
 	diagnostic := newOperatorErrorDiagnostic(err, rawText, musicPrivateDiagnosticFragments(privateText...)...)
