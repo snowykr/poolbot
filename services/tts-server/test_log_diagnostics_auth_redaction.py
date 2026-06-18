@@ -49,6 +49,52 @@ class LogDiagnosticsAuthRedactionTest(unittest.TestCase):
         ):
             self.assertNotIn(forbidden, detail)
 
+    def test_safe_error_diagnostic_redacts_proxy_authorization_whitespace_schemes(
+        self,
+    ) -> None:
+        raw = (
+            "provider failed Proxy-Authorization Bearer PROXYBEARER "
+            "Proxy-Authenticate Basic PROXYBASIC "
+            "WWW-Authenticate Bearer WWWBEARER safe cause preserved"
+        )
+
+        diagnostic = app_module.safe_error_diagnostic(
+            app_module.ProviderFailureError(raw),
+            operation="synthesize",
+            fallback="provider failure",
+        )
+        detail = diagnostic["error_detail"]
+
+        self.assertIn("provider failed", detail)
+        self.assertIn("safe cause preserved", detail)
+        self.assertIn("<redacted>", detail)
+        for expected in (
+            "Proxy-Authorization Bearer <redacted>",
+            "Proxy-Authenticate Basic <redacted>",
+            "WWW-Authenticate Bearer <redacted>",
+        ):
+            self.assertIn(expected, detail)
+        for forbidden in (
+            "PROXYBEARER",
+            "PROXYBASIC",
+            "WWWBEARER",
+            "Bearer PROXYBEARER",
+            "Basic PROXYBASIC",
+            "Bearer WWWBEARER",
+        ):
+            self.assertNotIn(forbidden, detail)
+
+    def test_safe_error_diagnostic_preserves_safe_authenticate_prose(self) -> None:
+        raw = "provider failed unable to authenticate user safe cause preserved"
+
+        diagnostic = app_module.safe_error_diagnostic(
+            app_module.ProviderFailureError(raw),
+            operation="synthesize",
+            fallback="provider failure",
+        )
+
+        self.assertEqual(raw, diagnostic["error_detail"])
+
     def test_safe_error_diagnostic_redacts_digest_authorization_challenges(
         self,
     ) -> None:

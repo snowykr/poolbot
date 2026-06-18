@@ -161,7 +161,7 @@ func operatorCredentialLabelSpan(fields []string, index int) int {
 
 func isOperatorAuthCredentialLabel(field string) bool {
 	switch cleanOperatorCredentialWord(field) {
-	case "auth", "authorization":
+	case "auth", "authorization", "proxy-auth", "proxy-authenticate", "proxy-authorization", "www-authenticate":
 		return true
 	default:
 		return false
@@ -170,7 +170,7 @@ func isOperatorAuthCredentialLabel(field string) bool {
 
 func isOperatorCredentialLabel(field string) bool {
 	switch cleanOperatorCredentialWord(field) {
-	case "access_token", "access-token", "api_key", "api-key", "auth", "authorization", "cookie", "password", "refresh_token", "refresh-token", "secret", "token":
+	case "access_token", "access-token", "api_key", "api-key", "auth", "authorization", "cookie", "password", "proxy-auth", "proxy-authenticate", "proxy-authorization", "refresh_token", "refresh-token", "secret", "token", "www-authenticate":
 		return true
 	default:
 		return false

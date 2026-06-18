@@ -38,6 +38,46 @@ func TestOperatorErrorDiagnosticRedactsAuthorizationSchemeConnectors(t *testing.
 	})
 }
 
+func TestOperatorErrorDiagnosticRedactsProxyAuthorizationWhitespaceSchemes(t *testing.T) {
+	raw := strings.Join([]string{
+		"provider failed",
+		"Proxy-Authorization Bearer PROXYBEARER",
+		"Proxy-Authenticate Basic PROXYBASIC",
+		"WWW-Authenticate Bearer WWWBEARER",
+		"safe cause preserved",
+	}, " ")
+
+	diagnostic := newOperatorErrorDiagnostic(errors.New(raw), raw)
+
+	assertOperatorDiagnosticContains(t, diagnostic.ErrorDetail, "provider failed")
+	assertOperatorDiagnosticContains(t, diagnostic.ErrorDetail, "safe cause preserved")
+	for _, want := range []string{
+		"Proxy-Authorization Bearer <redacted>",
+		"Proxy-Authenticate Basic <redacted>",
+		"WWW-Authenticate Bearer <redacted>",
+	} {
+		assertOperatorDiagnosticContains(t, diagnostic.ErrorDetail, want)
+	}
+	assertOperatorDiagnosticOmits(t, diagnostic.ErrorDetail, []string{
+		"PROXYBEARER",
+		"PROXYBASIC",
+		"WWWBEARER",
+		"Bearer PROXYBEARER",
+		"Basic PROXYBASIC",
+		"Bearer WWWBEARER",
+	})
+}
+
+func TestOperatorErrorDiagnosticPreservesSafeAuthenticateProse(t *testing.T) {
+	raw := "provider failed unable to authenticate user safe cause preserved"
+
+	diagnostic := newOperatorErrorDiagnostic(errors.New(raw), raw)
+
+	if diagnostic.ErrorDetail != raw {
+		t.Fatalf("ErrorDetail = %q, want %q", diagnostic.ErrorDetail, raw)
+	}
+}
+
 func TestOperatorErrorDiagnosticRedactsDigestAuthorizationChallenges(t *testing.T) {
 	tests := []struct {
 		name      string

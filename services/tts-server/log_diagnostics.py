@@ -43,7 +43,7 @@ SENSITIVE_ASSIGNMENT_RE: Final[re.Pattern[str]] = re.compile(
     + r"(?:(?:bearer|basic)\s+)?[^\s;]+"
 )
 SENSITIVE_SECRET_WORD_RE: Final[re.Pattern[str]] = re.compile(
-    r"(?i)\b(?:access[_-]?token|api[_-]?key|auth(?:orization)?|"
+    r"(?i)(?<![-\w])(?:access[_-]?token|api[_-]?key|auth(?:orization)?|"
     + r"cookie|password|refresh[_-]?token|secret)\b"
     + r"(?!\s+(?:failed|expired|required)\b)"
 )
@@ -160,7 +160,14 @@ def credential_label_span(fields: list[str], index: int) -> int:
 
 
 def is_auth_credential_label(field: str) -> bool:
-    return clean_credential_word(field) in {"auth", "authorization"}
+    return clean_credential_word(field) in {
+        "auth",
+        "authorization",
+        "proxy-auth",
+        "proxy-authenticate",
+        "proxy-authorization",
+        "www-authenticate",
+    }
 
 
 def clean_credential_word(field: str) -> str:
@@ -177,10 +184,14 @@ def is_credential_label(field: str) -> bool:
         "authorization",
         "cookie",
         "password",
+        "proxy-auth",
+        "proxy-authenticate",
+        "proxy-authorization",
         "refresh_token",
         "refresh-token",
         "secret",
         "token",
+        "www-authenticate",
     }
 
 
