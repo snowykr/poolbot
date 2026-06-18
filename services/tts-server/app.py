@@ -13,9 +13,16 @@ import sys
 import tempfile
 import time
 import wave
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Final, Mapping
+from typing import TYPE_CHECKING, Final
+
+from log_diagnostics import (
+    operator_rejection_diagnostic,
+    public_rejection_diagnostic,
+    safe_error_diagnostic,
+)
 
 readiness_module = import_module("readiness")
 
@@ -27,7 +34,6 @@ FastAPI = import_module("fastapi").FastAPI
 JSONResponse = import_module("fastapi.responses").JSONResponse
 Response = import_module("fastapi.responses").Response
 StreamingResponse = import_module("fastapi.responses").StreamingResponse
-streaming_module = import_module("streaming")
 volume_module = import_module("volume")
 
 if TYPE_CHECKING:
@@ -146,7 +152,6 @@ TIMING_HEADER_FIRST_AUDIBLE_MS = "X-PoolBot-First-Audible-Ms"
 TIMING_HEADER_INITIAL_LOW_ENERGY_FRAMES = "X-PoolBot-Initial-Low-Energy-Frames"
 MEDIA_TYPE_WAV = "audio/wav"
 MEDIA_TYPE_OGG = "audio/ogg"
-stream_edge_ogg = streaming_module.stream_edge_ogg
 PCM_ANALYSIS_FRAME_MS = 20
 PCM_AUDIBLE_RMS_THRESHOLD = 256
 PCM_SPEECH_RMS_THRESHOLD = 512
@@ -165,6 +170,10 @@ class UnsupportedVoiceKeyError(SynthesizerError):
 
 
 class LocalConfigurationError(SynthesizerError):
+    pass
+
+
+class RequestValidationError(SynthesizerError):
     pass
 
 
@@ -282,6 +291,33 @@ def format_tts_event(
         if normalized[key]
     ]
     return " ".join(parts)
+
+
+def local_configuration_response_error(exc: LocalConfigurationError) -> str:
+    if str(exc).strip() == FFMPEG_REQUIRED_ERROR:
+        return FFMPEG_REQUIRED_ERROR
+    return "local synth runtime misconfiguration"
+
+
+def log_sidecar_diagnostic(
+    level: int,
+    reason: str,
+    exc: BaseException,
+    *,
+    operation: str,
+    fallback: str,
+    fields: Mapping[str, str] | None = None,
+) -> None:
+    log_tts_event(
+        level,
+        "tts_sidecar",
+        "failure",
+        reason,
+        {
+            **(fields or {}),
+            **safe_error_diagnostic(exc, operation=operation, fallback=fallback),
+        },
+    )
 
 
 def log_tts_event(
@@ -419,6 +455,8 @@ def text_model_rejection_response(
     job_id: str = "",
 ) -> FastAPIJSONResponse:
     synth_ms = elapsed_ms(request_started_at)
+    diagnostic = public_rejection_diagnostic(exc)
+    log_diagnostic = operator_rejection_diagnostic(exc)
     log_tts_event(
         logging.WARNING,
         SIDECAREVENT,
@@ -433,11 +471,18 @@ def text_model_rejection_response(
                 synth_ms=synth_ms,
             ),
             "error_code": exc.code,
+            **log_diagnostic,
         },
     )
     return JSONResponse(
         status_code=400,
-        content={"code": exc.code, "error": str(exc)},
+        content={
+            "code": exc.code,
+            "error": exc.default_message,
+            "error_class": diagnostic["error_class"],
+            "error_detail": diagnostic["error_detail"],
+            "error_fingerprint": diagnostic["error_fingerprint"],
+        },
         headers=timing_headers(synth_ms=synth_ms, sidecar_transcode_ms=0),
     )
 
@@ -651,8 +696,14 @@ def trim_leading_audio_safely(audio: bytes, content_type: str) -> tuple[bytes, A
         trimmed_audio = transcode_wav_bytes(trimmed_wav, content_type)
         metrics = measure_audio_probe_metrics_safely(trimmed_audio, content_type)
         return trimmed_audio, metrics
-    except Exception:
-        logger.warning("leading audio trim unavailable", exc_info=True)
+    except Exception as exc:
+        log_sidecar_diagnostic(
+            logging.WARNING,
+            "audio_cleanup_failure",
+            exc,
+            operation="trim_leading_audio",
+            fallback="leading audio trim unavailable",
+        )
         metrics = measure_audio_probe_metrics_safely(audio, content_type)
         return audio, metrics
 
@@ -667,16 +718,28 @@ def trim_trailing_audio_safely(audio: bytes, content_type: str) -> bytes:
         if trimmed_wav == wav_audio:
             return audio
         return transcode_wav_bytes(trimmed_wav, content_type)
-    except Exception:
-        logger.warning("trailing audio trim unavailable", exc_info=True)
+    except Exception as exc:
+        log_sidecar_diagnostic(
+            logging.WARNING,
+            "audio_cleanup_failure",
+            exc,
+            operation="trim_trailing_audio",
+            fallback="trailing audio trim unavailable",
+        )
         return audio
 
 
 def measure_audio_probe_metrics_safely(audio: bytes, content_type: str) -> AudioProbeMetrics:
     try:
         return measure_audio_probe_metrics(audio, content_type)
-    except Exception:
-        logger.warning("audio probe metrics unavailable", exc_info=True)
+    except Exception as exc:
+        log_sidecar_diagnostic(
+            logging.WARNING,
+            "audio_cleanup_failure",
+            exc,
+            operation="measure_audio_probe",
+            fallback="audio probe metrics unavailable",
+        )
         return AudioProbeMetrics()
 
 
@@ -688,8 +751,14 @@ def apply_gtts_volume_gain_safely(audio: bytes, content_type: str) -> tuple[byte
         wav_audio = decode_audio_probe_wav(audio, content_type)
         gained_wav = volume_module.apply_pcm_gain(wav_audio, GTTS_VOLUME_GAIN)
         return transcode_wav_bytes(gained_wav, content_type), elapsed_ms(started_at)
-    except Exception:
-        logger.warning("gtts volume gain unavailable", exc_info=True)
+    except Exception as exc:
+        log_sidecar_diagnostic(
+            logging.WARNING,
+            "audio_cleanup_failure",
+            exc,
+            operation="apply_gtts_volume_gain",
+            fallback="gtts volume gain unavailable",
+        )
         return audio, 0
 
 
@@ -938,11 +1007,13 @@ def synthesize_audio(
             text=text, edge_voice=edge_voice, speed=speed, content_type=content_type
         )
     except ProviderFailureError as exc:
-        logger.warning(
-            "edge synthesis failed for %s; falling back to %s: %s",
-            voice_key,
-            GTTS_VOICE_KEY,
+        log_sidecar_diagnostic(
+            logging.WARNING,
+            "edge_fallback",
             exc,
+            operation="edge_fallback",
+            fallback="edge synthesis failed; falling back to gtts",
+            fields={"voice_key": voice_key, "fallback_voice_key": GTTS_VOICE_KEY},
         )
         return synthesize_gtts(text=text, content_type=content_type)
 
@@ -959,12 +1030,26 @@ async def parse_synthesize_request(
 ):
     try:
         payload = await request.json()
-    except Exception:
+    except Exception as exc:
+        log_sidecar_diagnostic(
+            logging.WARNING,
+            "request_failure",
+            exc,
+            operation="parse_synthesize_request",
+            fallback="request body must be valid JSON",
+        )
         return {}, JSONResponse(
             status_code=400, content={"error": "request body must be valid JSON"}
         )
 
     if not isinstance(payload, dict):
+        log_sidecar_diagnostic(
+            logging.WARNING,
+            "request_failure",
+            RequestValidationError("request body must be an object"),
+            operation="parse_synthesize_request",
+            fallback="request body must be an object",
+        )
         return {}, JSONResponse(
             status_code=400, content={"error": "request body must be an object"}
         )
@@ -1041,15 +1126,6 @@ async def iter_streaming_audio(audio: bytes, chunk_size: int = 4096):
         await asyncio.sleep(0)
 
 
-async def iter_prefetched_stream(first_chunk: bytes, remaining_chunks):
-    try:
-        yield first_chunk
-        async for chunk in remaining_chunks:
-            yield chunk
-    finally:
-        close_stream = getattr(remaining_chunks, "aclose", None)
-        if close_stream is not None:
-            await close_stream()
 
 
 app = FastAPI()
@@ -1064,7 +1140,23 @@ async def healthz() -> dict[str, str]:
 async def readyz(request: FastAPIRequest):
     voice_key_raw = request.query_params.get("voice_key", "")
     voice_key = voice_key_raw.strip()
-    ffmpeg_available = ffmpeg_path() is not None
+    try:
+        ffmpeg_available = ffmpeg_path() is not None
+    except Exception as exc:
+        log_sidecar_diagnostic(
+            logging.ERROR,
+            "readyz_failure",
+            exc,
+            operation="readyz",
+            fallback="readiness check failed",
+        )
+        return JSONResponse(
+            status_code=503,
+            content=build_readiness_payload(
+                supported_voice_keys=SUPPORTED_VOICE_KEYS,
+                ffmpeg_available=False,
+            ),
+        )
     return JSONResponse(
         status_code=readiness_status_code_for_voice(
             voice_key=voice_key,
@@ -1087,6 +1179,13 @@ async def synthesize(request: FastAPIRequest):
         return parse_error
     fields, validation_error = validate_synthesize_fields(payload)
     if validation_error is not None:
+        log_sidecar_diagnostic(
+            logging.WARNING,
+            "request_failure",
+            RequestValidationError("request validation failed"),
+            operation="validate_synthesize_request",
+            fallback="request validation failed",
+        )
         return validation_error
     text_value = str(fields["text"])
     voice_key = str(fields["voice_key"])
@@ -1134,13 +1233,16 @@ async def synthesize(request: FastAPIRequest):
                     job_id=job_id,
                     synth_ms=synth_ms,
                 ),
-                "error": str(exc),
+                **safe_error_diagnostic(
+                    exc,
+                    operation="synthesize",
+                    fallback="local synth runtime misconfiguration",
+                ),
             },
         )
-        logger.exception("local synth runtime misconfiguration")
         return JSONResponse(
             status_code=500,
-            content={"error": str(exc)},
+            content={"error": local_configuration_response_error(exc)},
             headers=timing_headers(synth_ms=synth_ms, sidecar_transcode_ms=0),
         )
     except ProviderFailureError as exc:
@@ -1160,10 +1262,13 @@ async def synthesize(request: FastAPIRequest):
                     synth_ms=synth_ms,
                     sidecar_transcode_ms=sidecar_transcode_ms,
                 ),
-                "error": str(exc),
+                **safe_error_diagnostic(
+                    exc,
+                    operation="synthesize",
+                    fallback="speech provider temporarily unavailable",
+                ),
             },
         )
-        logger.warning("speech provider temporarily unavailable", exc_info=True)
         return JSONResponse(
             status_code=503,
             content={"error": "speech provider temporarily unavailable"},
@@ -1187,10 +1292,13 @@ async def synthesize(request: FastAPIRequest):
                     job_id=job_id,
                     synth_ms=synth_ms,
                 ),
-                "error": str(exc),
+                **safe_error_diagnostic(
+                    exc,
+                    operation="synthesize",
+                    fallback="failed to synthesize audio",
+                ),
             },
         )
-        logger.exception("failed to synthesize audio")
         return JSONResponse(
             status_code=500,
             content={"error": "failed to synthesize audio"},
@@ -1246,6 +1354,13 @@ async def synthesize_stream(request: FastAPIRequest):
         return parse_error
     fields, validation_error = validate_synthesize_fields(payload)
     if validation_error is not None:
+        log_sidecar_diagnostic(
+            logging.WARNING,
+            "request_failure",
+            RequestValidationError("request validation failed"),
+            operation="validate_synthesize_stream_request",
+            fallback="request validation failed",
+        )
         return validation_error
     text_value = str(fields["text"])
     voice_key = str(fields["voice_key"])
@@ -1302,13 +1417,16 @@ async def synthesize_stream(request: FastAPIRequest):
                         job_id=job_id,
                         synth_ms=synth_ms,
                     ),
-                    "error": str(exc),
+                    **safe_error_diagnostic(
+                        exc,
+                        operation="synthesize-stream",
+                        fallback="local synth runtime misconfiguration",
+                    ),
                 },
             )
-            logger.exception("local synth runtime misconfiguration")
             return JSONResponse(
                 status_code=500,
-                content={"error": str(exc)},
+                content={"error": local_configuration_response_error(exc)},
                 headers=timing_headers(synth_ms=synth_ms, sidecar_transcode_ms=0),
             )
         except ProviderFailureError as exc:
@@ -1328,10 +1446,13 @@ async def synthesize_stream(request: FastAPIRequest):
                         synth_ms=synth_ms,
                         sidecar_transcode_ms=sidecar_transcode_ms,
                     ),
-                    "error": str(exc),
+                    **safe_error_diagnostic(
+                        exc,
+                        operation="synthesize-stream",
+                        fallback="speech provider temporarily unavailable",
+                    ),
                 },
             )
-            logger.warning("speech provider temporarily unavailable", exc_info=True)
             return JSONResponse(
                 status_code=503,
                 content={"error": "speech provider temporarily unavailable"},
@@ -1355,10 +1476,13 @@ async def synthesize_stream(request: FastAPIRequest):
                         job_id=job_id,
                         synth_ms=synth_ms,
                     ),
-                    "error": str(exc),
+                    **safe_error_diagnostic(
+                        exc,
+                        operation="synthesize-stream",
+                        fallback="failed to synthesize audio",
+                    ),
                 },
             )
-            logger.exception("failed to synthesize streaming audio")
             return JSONResponse(
                 status_code=500,
                 content={"error": "failed to synthesize audio"},
@@ -1408,169 +1532,6 @@ async def synthesize_stream(request: FastAPIRequest):
             },
         )
 
-    edge_voice = EDGE_VOICE_KEYS.get(voice_key)
-    if edge_voice is None:
-        return JSONResponse(
-            status_code=400,
-            content={
-                "error": ("voice_key must be one of " + ", ".join(SUPPORTED_VOICE_KEYS))
-            },
-        )
-
-    progressive_stream = stream_edge_ogg(
-        text=text_value,
-        edge_voice=edge_voice,
-        speed=speed_value,
-    )
-    try:
-        first_chunk = await anext(progressive_stream)
-    except TextModelRejectionError as exc:
-        return text_model_rejection_response(
-            exc,
-            request_started_at=request_started_at,
-            voice_key=voice_key,
-            guild_id=guild_id,
-            message_id=message_id,
-            job_id=job_id,
-        )
-    except UnsupportedVoiceKeyError:
-        return JSONResponse(
-            status_code=400,
-            content={
-                "error": ("voice_key must be one of " + ", ".join(SUPPORTED_VOICE_KEYS))
-            },
-        )
-    except LocalConfigurationError as exc:
-        synth_ms = elapsed_ms(request_started_at)
-        log_tts_event(
-            logging.ERROR,
-            SIDECAREVENT,
-            "failure",
-            "synth_failure",
-            {
-                **build_tts_log_fields(
-                    voice_key=voice_key,
-                    guild_id=guild_id,
-                    message_id=message_id,
-                    job_id=job_id,
-                    synth_ms=synth_ms,
-                ),
-                "error": str(exc),
-            },
-        )
-        logger.exception("local synth runtime misconfiguration")
-        return JSONResponse(
-            status_code=500,
-            content={"error": str(exc)},
-            headers=timing_headers(synth_ms=synth_ms, sidecar_transcode_ms=0),
-        )
-    except ProviderFailureError as exc:
-        synth_ms = elapsed_ms(request_started_at)
-        sidecar_transcode_ms = exc.transcode_ms
-        log_tts_event(
-            logging.WARNING,
-            SIDECAREVENT,
-            "failure",
-            "synth_failure",
-            {
-                **build_tts_log_fields(
-                    voice_key=voice_key,
-                    guild_id=guild_id,
-                    message_id=message_id,
-                    job_id=job_id,
-                    synth_ms=synth_ms,
-                    sidecar_transcode_ms=sidecar_transcode_ms,
-                ),
-                "error": str(exc),
-            },
-        )
-        logger.warning("speech provider temporarily unavailable", exc_info=True)
-        return JSONResponse(
-            status_code=503,
-            content={"error": "speech provider temporarily unavailable"},
-            headers=timing_headers(
-                synth_ms=synth_ms,
-                sidecar_transcode_ms=sidecar_transcode_ms,
-            ),
-        )
-    except StopAsyncIteration:
-        synth_ms = elapsed_ms(request_started_at)
-        exc = ProviderFailureError("edge synthesis produced empty audio")
-        log_tts_event(
-            logging.WARNING,
-            SIDECAREVENT,
-            "failure",
-            "synth_failure",
-            {
-                **build_tts_log_fields(
-                    voice_key=voice_key,
-                    guild_id=guild_id,
-                    message_id=message_id,
-                    job_id=job_id,
-                    synth_ms=synth_ms,
-                    sidecar_transcode_ms=exc.transcode_ms,
-                ),
-                "error": str(exc),
-            },
-        )
-        logger.warning("speech provider temporarily unavailable", exc_info=True)
-        return JSONResponse(
-            status_code=503,
-            content={"error": "speech provider temporarily unavailable"},
-            headers=timing_headers(
-                synth_ms=synth_ms,
-                sidecar_transcode_ms=exc.transcode_ms,
-            ),
-        )
-    except Exception as exc:
-        synth_ms = elapsed_ms(request_started_at)
-        log_tts_event(
-            logging.ERROR,
-            SIDECAREVENT,
-            "failure",
-            "synth_failure",
-            {
-                **build_tts_log_fields(
-                    voice_key=voice_key,
-                    guild_id=guild_id,
-                    message_id=message_id,
-                    job_id=job_id,
-                    synth_ms=synth_ms,
-                ),
-                "error": str(exc),
-            },
-        )
-        logger.exception("failed to synthesize streaming audio")
-        return JSONResponse(
-            status_code=500,
-            content={"error": "failed to synthesize audio"},
-            headers=timing_headers(synth_ms=synth_ms, sidecar_transcode_ms=0),
-        )
-
-    synth_ms = elapsed_ms(request_started_at)
-    log_tts_event(
-        ROUTINE_TTS_LOG_LEVEL,
-        SIDECAREVENT,
-        "success",
-        "synth_success",
-        build_tts_log_fields(
-            voice_key=voice_key,
-            guild_id=guild_id,
-            message_id=message_id,
-            job_id=job_id,
-            synth_ms=synth_ms,
-            sidecar_transcode_ms=0,
-            provider_name="edge",
-        ),
-    )
-    return StreamingResponse(
-        iter_prefetched_stream(first_chunk, progressive_stream),
-        media_type=MEDIA_TYPE_OGG,
-        headers={
-            **timing_headers(synth_ms=synth_ms, sidecar_transcode_ms=0),
-            "X-Accel-Buffering": "no",
-        },
-    )
 
 
 if __name__ == "__main__":

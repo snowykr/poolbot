@@ -4,6 +4,8 @@ package tts
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -14,6 +16,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 )
 
 const (
@@ -22,6 +25,8 @@ const (
 	synthHeaderSidecarTranscodeMS = "X-PoolBot-Sidecar-Transcode-Ms"
 	synthHeaderFirstAudibleMS     = "X-PoolBot-First-Audible-Ms"
 	synthHeaderInitialLowEnergy   = "X-PoolBot-Initial-Low-Energy-Frames"
+	httpStatusErrorDetailMaxBytes = 240
+	httpStatusErrorCodeMaxBytes   = 64
 )
 
 // ErrSynthServiceNotReady reports that the synth service failed to become ready before the caller's deadline.
@@ -76,11 +81,70 @@ func (e *HTTPStatusError) Error() string {
 	if e == nil {
 		return "tts synth http status error"
 	}
-	body := strings.TrimSpace(e.Body)
-	if body == "" {
-		return fmt.Sprintf("tts synth %s returned status %d", e.Operation, e.StatusCode)
+	message := fmt.Sprintf("tts synth %s returned status %d", strings.TrimSpace(e.Operation), e.StatusCode)
+	if code := e.BodyCode(); code != "" {
+		return message + ": code " + code
 	}
-	return fmt.Sprintf("tts synth %s returned status %d: %s", e.Operation, e.StatusCode, body)
+	return message
+}
+
+// BodyCode returns the safe top-level JSON code from the response body, when present.
+func (e *HTTPStatusError) BodyCode() string {
+	if e == nil {
+		return ""
+	}
+	var payload struct {
+		Code string `json:"code"`
+	}
+	if err := json.Unmarshal([]byte(e.Body), &payload); err != nil {
+		return ""
+	}
+	return safeHTTPStatusBodyCode(payload.Code)
+}
+
+// ErrorDetail returns a bounded operator diagnostic without arbitrary response body text.
+func (e *HTTPStatusError) ErrorDetail() string {
+	if e == nil {
+		return ""
+	}
+	detail := fmt.Sprintf("status %d", e.StatusCode)
+	if code := e.BodyCode(); code != "" {
+		detail += " code " + code
+	}
+	return truncateHTTPStatusErrorDetail(detail)
+}
+
+// Fingerprint returns a stable hash prefix of the raw response body.
+func (e *HTTPStatusError) Fingerprint() string {
+	if e == nil || e.Body == "" {
+		return ""
+	}
+	sum := sha256.Sum256([]byte(e.Body))
+	return "sha256:" + hex.EncodeToString(sum[:])[:16]
+}
+
+func safeHTTPStatusBodyCode(raw string) string {
+	code := strings.TrimSpace(raw)
+	if code == "" || len([]byte(code)) > httpStatusErrorCodeMaxBytes {
+		return ""
+	}
+	switch code {
+	case "model_rejected", "rate_limited", "sidecar_unavailable", "text_rejected", "warming":
+		return code
+	default:
+		return ""
+	}
+}
+
+func truncateHTTPStatusErrorDetail(detail string) string {
+	if len([]byte(detail)) <= httpStatusErrorDetailMaxBytes {
+		return detail
+	}
+	limit := httpStatusErrorDetailMaxBytes
+	for limit > 0 && !utf8.ValidString(detail[:limit]) {
+		limit--
+	}
+	return strings.TrimSpace(detail[:limit])
 }
 
 // SynthClient is the bounded HTTP client used by the playback runtime.

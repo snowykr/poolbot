@@ -26,6 +26,58 @@ UNSUPPORTED_VOICE_KEY = "bad-key"
 EXPECTED_ERROR_SNIPPET = "voice_key must be one of"
 TEST_TEXT = "안녕하세요. PoolBot synth contract check입니다."
 MAX_SYNTH_TEXT_LENGTH = 166
+PRIVATE_REJECTION_TEXT = "private user text"
+PRIVATE_REJECTION_PATH = "/tmp/poolbot/model/private"
+PRIVATE_REJECTION_URL = "https://example.test/synthesize?token=SECRET"
+PRIVATE_REJECTION_AUTH = "Authorization: Bearer SECRET"
+
+
+def private_rejection_message(prefix: str) -> str:
+    return (
+        f"{prefix}: {PRIVATE_REJECTION_TEXT}; path={PRIVATE_REJECTION_PATH}; "
+        f"url={PRIVATE_REJECTION_URL}; {PRIVATE_REJECTION_AUTH}"
+    )
+
+
+def assert_safe_rejection_response(
+    test_case: unittest.TestCase,
+    payload: dict[str, object],
+    *,
+    code: str,
+    error: str,
+    forbidden_values: tuple[str, ...] = (),
+) -> str:
+    if payload.get("code") != code:
+        raise AssertionError("unexpected rejection code")
+    if payload.get("error") != error:
+        raise AssertionError("unexpected sanitized rejection message")
+    for key in ("error_class", "error_detail", "error_fingerprint"):
+        if key not in payload:
+            raise AssertionError(f"missing sanitized diagnostic field: {key}")
+        if not isinstance(payload[key], str):
+            raise AssertionError(f"sanitized diagnostic field must be text: {key}")
+    detail = payload["error_detail"]
+    fingerprint = payload["error_fingerprint"]
+    if not isinstance(detail, str) or not isinstance(fingerprint, str):
+        raise AssertionError("sanitized diagnostic fields must be strings")
+    if detail != error:
+        raise AssertionError("unexpected sanitized rejection detail")
+    test_case.assertLessEqual(len(detail.encode("utf-8")), 240)
+    test_case.assertNotIn("\n", detail)
+    test_case.assertRegex(fingerprint, r"^sha256:[0-9a-f]{16}$")
+    if PRIVATE_REJECTION_TEXT in json.dumps(payload, ensure_ascii=False):
+        raise AssertionError("response leaked private text marker")
+    for forbidden in (
+        PRIVATE_REJECTION_PATH,
+        "model/private",
+        PRIVATE_REJECTION_URL,
+        "SECRET",
+        "Bearer",
+        *forbidden_values,
+    ):
+        if forbidden in json.dumps(payload, ensure_ascii=False):
+            raise AssertionError("response leaked forbidden diagnostic marker")
+    return fingerprint
 
 
 class FakeGTTSError(Exception):
@@ -548,8 +600,12 @@ class AppUnitTest(unittest.TestCase):
             )
 
         self.assertEqual(400, response.status_code)
-        self.assertEqual("text_rejected", response.json()["code"])
-        self.assertIn("gtts rejected text", response.json()["error"])
+        assert_safe_rejection_response(
+            self,
+            response.json(),
+            code="text_rejected",
+            error="text rejected",
+        )
 
     def test_transcode_mp3_bytes_to_wav_binds_ffmpeg_timeout(self) -> None:
         with patch.object(app_module, "ffmpeg_path", return_value="ffmpeg"):
@@ -599,7 +655,10 @@ class AppUnitTest(unittest.TestCase):
         self.assertEqual(0, metrics.initial_low_energy_frames)
 
     def test_audio_probe_does_not_depend_on_removed_audioop_module(self) -> None:
-        app_source = Path(app_module.__file__).read_text(encoding="utf-8")
+        app_file = app_module.__file__
+        if app_file is None:
+            raise AssertionError("app module must have a source file")
+        app_source = Path(app_file).read_text(encoding="utf-8")
         self.assertNotIn("import audioop", app_source)
 
     def test_pcm_rms_measures_signed_16_bit_samples_without_audioop(self) -> None:
@@ -799,7 +858,9 @@ class AppUnitTest(unittest.TestCase):
         with patch.object(
             app_module,
             "synthesize_audio",
-            side_effect=app_module.TextRejectedError("input rejected"),
+            side_effect=app_module.TextRejectedError(
+                private_rejection_message("input rejected status 400")
+            ),
         ):
             response = self.client.post(
                 "/synthesize",
@@ -807,11 +868,59 @@ class AppUnitTest(unittest.TestCase):
             )
 
         self.assertEqual(400, response.status_code)
-        self.assertEqual(
-            {"code": "text_rejected", "error": "input rejected"}, response.json()
+        assert_safe_rejection_response(
+            self,
+            response.json(),
+            code="text_rejected",
+            error="text rejected",
         )
         self.assertIn("x-poolbot-synth-ms", response.headers)
         self.assertEqual("0", response.headers["x-poolbot-sidecar-transcode-ms"])
+
+    def test_synthesize_text_rejection_response_omits_arbitrary_request_text(
+        self,
+    ) -> None:
+        submitted_text = "customer phrase Alice 555-1212 after school"
+        provider_note = "orchard midnight provider echo"
+        response_fingerprints: list[str] = []
+        log_fingerprints: list[str] = []
+
+        for index, raw_suffix in enumerate((submitted_text, provider_note)):
+            with self.subTest(case=index):
+                with patch.object(
+                    app_module,
+                    "synthesize_audio",
+                    side_effect=app_module.TextRejectedError(
+                        f"input rejected status 400 {raw_suffix}"
+                    ),
+                ):
+                    with patch.object(app_module, "log_tts_event") as log_mock:
+                        response = self.client.post(
+                            "/synthesize",
+                            json={
+                                "text": submitted_text,
+                                "voice_key": "gtts-ko",
+                                "speed": 1.0,
+                            },
+                        )
+
+                self.assertEqual(400, response.status_code)
+                response_fingerprints.append(
+                    assert_safe_rejection_response(
+                        self,
+                        response.json(),
+                        code="text_rejected",
+                        error="text rejected",
+                        forbidden_values=(submitted_text, provider_note),
+                    )
+                )
+                logged_fields = log_mock.call_args.args[4]
+                self.assertIsInstance(logged_fields, dict)
+                log_fingerprints.append(str(logged_fields["error_fingerprint"]))
+
+        if len(response_fingerprints) == 2 and len(log_fingerprints) == 2:
+            self.assertEqual(response_fingerprints[0], response_fingerprints[1])
+            self.assertNotEqual(log_fingerprints[0], log_fingerprints[1])
 
     def test_synthesize_returns_500_on_local_misconfiguration(self) -> None:
         with patch.object(
@@ -943,7 +1052,9 @@ class AppUnitTest(unittest.TestCase):
         with patch.object(
             app_module,
             "synthesize_audio",
-            side_effect=app_module.ModelRejectedError("model refused input"),
+            side_effect=app_module.ModelRejectedError(
+                private_rejection_message("model refused input status 404")
+            ),
         ):
             response = self.client.post(
                 "/synthesize-stream",
@@ -951,47 +1062,91 @@ class AppUnitTest(unittest.TestCase):
             )
 
         self.assertEqual(400, response.status_code)
-        self.assertEqual(
-            {"code": "model_rejected", "error": "model refused input"},
+        assert_safe_rejection_response(
+            self,
             response.json(),
+            code="model_rejected",
+            error="model rejected",
         )
         self.assertIn("x-poolbot-synth-ms", response.headers)
         self.assertEqual("0", response.headers["x-poolbot-sidecar-transcode-ms"])
 
-    def test_synthesize_stream_rejects_edge_voices_when_edge_is_buffered_first(self) -> None:
-        with patch.object(app_module, "synthesize_audio") as synthesize_mock:
-            with patch.object(app_module, "stream_edge_ogg") as stream_mock:
-                for voice_key in ("edge-female", "edge-male"):
-                    with self.subTest(voice_key=voice_key):
+    def test_synthesize_stream_model_rejection_response_omits_arbitrary_request_text(
+        self,
+    ) -> None:
+        submitted_text = "customer phrase Alice 555-1212 after school"
+        provider_note = "orchard midnight provider echo"
+        response_fingerprints: list[str] = []
+        log_fingerprints: list[str] = []
+
+        for index, raw_suffix in enumerate((submitted_text, provider_note)):
+            with self.subTest(case=index):
+                with patch.object(
+                    app_module,
+                    "synthesize_audio",
+                    side_effect=app_module.ModelRejectedError(
+                        f"model refused input status 404 {raw_suffix}"
+                    ),
+                ):
+                    with patch.object(app_module, "log_tts_event") as log_mock:
                         response = self.client.post(
                             "/synthesize-stream",
                             json={
-                                "text": TEST_TEXT,
-                                "voice_key": voice_key,
+                                "text": submitted_text,
+                                "voice_key": "gtts-ko",
                                 "speed": 1.0,
                             },
                         )
 
-                        self.assertEqual(409, response.status_code)
-                        self.assertEqual(
-                            {"error": "streaming synthesis not supported for voice_key"},
-                            response.json(),
-                        )
+                self.assertEqual(400, response.status_code)
+                response_fingerprints.append(
+                    assert_safe_rejection_response(
+                        self,
+                        response.json(),
+                        code="model_rejected",
+                        error="model rejected",
+                        forbidden_values=(submitted_text, provider_note),
+                    )
+                )
+                logged_fields = log_mock.call_args.args[4]
+                self.assertIsInstance(logged_fields, dict)
+                log_fingerprints.append(str(logged_fields["error_fingerprint"]))
+
+        if len(response_fingerprints) == 2 and len(log_fingerprints) == 2:
+            self.assertEqual(response_fingerprints[0], response_fingerprints[1])
+            self.assertNotEqual(log_fingerprints[0], log_fingerprints[1])
+
+    def test_synthesize_stream_rejects_edge_voices_when_edge_is_buffered_first(self) -> None:
+        with patch.object(app_module, "synthesize_audio") as synthesize_mock:
+            for voice_key in ("edge-female", "edge-male"):
+                with self.subTest(voice_key=voice_key):
+                    response = self.client.post(
+                        "/synthesize-stream",
+                        json={
+                            "text": TEST_TEXT,
+                            "voice_key": voice_key,
+                            "speed": 1.0,
+                        },
+                    )
+
+                    self.assertEqual(409, response.status_code)
+                    self.assertEqual(
+                        {"error": "streaming synthesis not supported for voice_key"},
+                        response.json(),
+                    )
 
         synthesize_mock.assert_not_called()
-        stream_mock.assert_not_called()
 
     def test_synthesize_stream_rejects_non_streamable_voice(self) -> None:
         with patch.object(app_module, "synthesize_audio") as synthesize_mock:
-            with patch.object(app_module, "stream_edge_ogg") as stream_mock:
-                response = self.client.post(
-                    "/synthesize-stream",
-                    json={
-                        "text": TEST_TEXT,
-                        "voice_key": "edge-female",
-                        "speed": 1.0,
-                    },
-                )
+            response = self.client.post(
+                "/synthesize-stream",
+                json={
+                    "text": TEST_TEXT,
+                    "voice_key": "edge-female",
+                    "speed": 1.0,
+                },
+            )
 
         self.assertEqual(409, response.status_code)
         self.assertEqual(
@@ -999,7 +1154,6 @@ class AppUnitTest(unittest.TestCase):
             response.json(),
         )
         synthesize_mock.assert_not_called()
-        stream_mock.assert_not_called()
 
     def test_synthesize_rejects_text_over_post_truncation_limit(self) -> None:
         with patch.object(app_module, "synthesize_audio") as synthesize_mock:

@@ -134,7 +134,7 @@ func (b *Bot) runTTSPlaybackJob(ctx context.Context, control *ttsSessionPlayback
 	}
 
 	if err := b.revalidateTTSPlaybackJob(job); err != nil {
-		logTTSEvent(ttsLogLevelWarn, ttsLogEventPlayback, ttsLogOutcomeDrop, ttsPlaybackFailureReason(err), ttsPlaybackLogFields(job, map[string]string{"error": err.Error()}))
+		logTTSEvent(ttsLogLevelWarn, ttsLogEventPlayback, ttsLogOutcomeDrop, ttsPlaybackFailureReason(err), ttsPlaybackErrorLogFields(job, err, nil))
 		return err
 	}
 	if strings.TrimSpace(job.NormalizedText) == "" {
@@ -160,7 +160,7 @@ func (b *Bot) runTTSPlaybackJob(ctx context.Context, control *ttsSessionPlayback
 		}
 		if err := conn.Disconnect(); err != nil {
 			control.RestoreVoiceConnectionAfterDiagnosticReconnect(conn)
-			logTTSEvent(ttsLogLevelWarn, ttsLogEventPlayback, ttsLogOutcomeFailure, ttsLogReasonDiagnosticVoiceReconnect, ttsPlaybackLogFields(job, map[string]string{"error": err.Error(), "prior_channel_id": priorChannelID}))
+			logTTSEvent(ttsLogLevelWarn, ttsLogEventPlayback, ttsLogOutcomeFailure, ttsLogReasonDiagnosticVoiceReconnect, ttsPlaybackErrorLogFields(job, err, map[string]string{"prior_channel_id": priorChannelID}))
 			return fmt.Errorf("diagnostic TTS voice reconnect disconnect failed: %w", err)
 		}
 		job.DiagnosticVoiceReconnectBeforeAttempt = true
@@ -175,7 +175,7 @@ func (b *Bot) runTTSPlaybackJob(ctx context.Context, control *ttsSessionPlayback
 	if conn == nil {
 		shouldWaitForReady = true
 		if err := b.ensureTTSPlaybackPermissions(job.GuildID, job.TargetVoiceChannelID); err != nil {
-			logTTSEvent(ttsLogLevelWarn, ttsLogEventPlayback, ttsLogOutcomeDrop, ttsPlaybackFailureReason(err), ttsPlaybackLogFields(job, map[string]string{"error": err.Error()}))
+			logTTSEvent(ttsLogLevelWarn, ttsLogEventPlayback, ttsLogOutcomeDrop, ttsPlaybackFailureReason(err), ttsPlaybackErrorLogFields(job, err, nil))
 			return err
 		}
 		adapter := b.ttsVoiceAdapter()
@@ -193,7 +193,7 @@ func (b *Bot) runTTSPlaybackJob(ctx context.Context, control *ttsSessionPlayback
 			if logTTSPlaybackCancellationIfNeeded(ctx, job, err) {
 				return err
 			}
-			logTTSEvent(ttsLogLevelWarn, ttsLogEventPlayback, ttsLogOutcomeFailure, ttsLogReasonConnectFailure, ttsPlaybackLogFields(job, map[string]string{"error": err.Error()}))
+			logTTSEvent(ttsLogLevelWarn, ttsLogEventPlayback, ttsLogOutcomeFailure, ttsLogReasonConnectFailure, ttsPlaybackErrorLogFields(job, err, nil))
 			return fmt.Errorf("%w: %w", errTTSPlaybackConnectFailed, err)
 		}
 		control.SetConnected(conn)
@@ -218,7 +218,7 @@ func (b *Bot) runTTSPlaybackJob(ctx context.Context, control *ttsSessionPlayback
 			if logTTSPlaybackCancellationIfNeeded(ctx, job, readyResult.err) {
 				return readyResult.err
 			}
-			logTTSEvent(ttsLogLevelWarn, ttsLogEventPlayback, ttsLogOutcomeDrop, ttsLogReasonSidecarNotReady, ttsPlaybackLogFields(job, map[string]string{"error": readyResult.err.Error()}))
+			logTTSEvent(ttsLogLevelWarn, ttsLogEventPlayback, ttsLogOutcomeDrop, ttsLogReasonSidecarNotReady, ttsPlaybackErrorLogFields(job, readyResult.err, nil))
 			return fmt.Errorf("%w: %w", errTTSPlaybackSidecarNotReady, readyResult.err)
 		}
 	}
@@ -236,7 +236,7 @@ func (b *Bot) runTTSPlaybackJob(ctx context.Context, control *ttsSessionPlayback
 			if logTTSPlaybackCancellationIfNeeded(ctx, job, streamErr) {
 				return streamErr
 			}
-			logTTSEvent(ttsLogLevelWarn, ttsLogEventPlayback, ttsLogOutcomeFailure, ttsPlaybackFailureReason(streamErr), ttsPlaybackLogFields(job, map[string]string{"error": streamErr.Error()}))
+			logTTSEvent(ttsLogLevelWarn, ttsLogEventPlayback, ttsLogOutcomeFailure, ttsPlaybackFailureReason(streamErr), ttsPlaybackErrorLogFields(job, streamErr, nil))
 			return streamErr
 		}
 		resetTTSPlaybackStreamStartupMetrics(job)
@@ -258,9 +258,9 @@ func (b *Bot) runTTSPlaybackJob(ctx context.Context, control *ttsSessionPlayback
 				return err
 			}
 			if stdErrors.Is(err, errTTSPlaybackSynthFailed) {
-				logTTSEvent(ttsLogLevelWarn, ttsLogEventPlayback, ttsLogOutcomeFailure, ttsLogReasonSynthFailure, ttsPlaybackLogFields(job, map[string]string{"error": err.Error()}))
+				logTTSEvent(ttsLogLevelWarn, ttsLogEventPlayback, ttsLogOutcomeFailure, ttsLogReasonSynthFailure, ttsPlaybackErrorLogFields(job, err, nil))
 			} else {
-				logTTSEvent(ttsLogLevelWarn, ttsLogEventPlayback, ttsLogOutcomeFailure, ttsPlaybackFailureReason(err), ttsPlaybackLogFields(job, map[string]string{"error": err.Error()}))
+				logTTSEvent(ttsLogLevelWarn, ttsLogEventPlayback, ttsLogOutcomeFailure, ttsPlaybackFailureReason(err), ttsPlaybackErrorLogFields(job, err, nil))
 			}
 			return err
 		}
@@ -268,7 +268,7 @@ func (b *Bot) runTTSPlaybackJob(ctx context.Context, control *ttsSessionPlayback
 	audioPackets := cloneTTSAudioPackets(prepared.audioPackets)
 
 	if err := b.revalidateTTSPlaybackJob(job); err != nil {
-		logTTSEvent(ttsLogLevelWarn, ttsLogEventPlayback, ttsLogOutcomeDrop, ttsPlaybackFailureReason(err), ttsPlaybackLogFields(job, map[string]string{"error": err.Error()}))
+		logTTSEvent(ttsLogLevelWarn, ttsLogEventPlayback, ttsLogOutcomeDrop, ttsPlaybackFailureReason(err), ttsPlaybackErrorLogFields(job, err, nil))
 		return err
 	}
 	handlesOwnSpeaking := false
@@ -293,7 +293,7 @@ func (b *Bot) runTTSPlaybackJob(ctx context.Context, control *ttsSessionPlayback
 				if logTTSPlaybackCancellationIfNeeded(ctx, job, err) {
 					return err
 				}
-				logTTSEvent(ttsLogLevelWarn, ttsLogEventPlayback, ttsLogOutcomeFailure, ttsPlaybackFailureReason(err), ttsPlaybackLogFields(job, map[string]string{"error": err.Error()}))
+				logTTSEvent(ttsLogLevelWarn, ttsLogEventPlayback, ttsLogOutcomeFailure, ttsPlaybackFailureReason(err), ttsPlaybackErrorLogFields(job, err, nil))
 				return err
 			}
 		}
@@ -303,7 +303,7 @@ func (b *Bot) runTTSPlaybackJob(ctx context.Context, control *ttsSessionPlayback
 			if !handlesOwnSpeaking && shouldPreSignalTTSPlaybackSpeaking(conn, job) {
 				speakingSignaledAt := time.Now()
 				if err := conn.Speaking(true); err != nil {
-					logTTSEvent(ttsLogLevelWarn, ttsLogEventPlayback, ttsLogOutcomeFailure, ttsLogReasonSpeakFailure, ttsPlaybackLogFields(job, map[string]string{"error": err.Error()}))
+					logTTSEvent(ttsLogLevelWarn, ttsLogEventPlayback, ttsLogOutcomeFailure, ttsLogReasonSpeakFailure, ttsPlaybackErrorLogFields(job, err, nil))
 					return fmt.Errorf("%w: %w", errTTSPlaybackSpeakFailed, err)
 				}
 				setTTSPlaybackSpeakingSignalMetrics(job, speakingSignaledAt)
@@ -313,7 +313,7 @@ func (b *Bot) runTTSPlaybackJob(ctx context.Context, control *ttsSessionPlayback
 						if logTTSPlaybackCancellationIfNeeded(ctx, job, err) {
 							return err
 						}
-						logTTSEvent(ttsLogLevelWarn, ttsLogEventPlayback, ttsLogOutcomeFailure, ttsPlaybackFailureReason(err), ttsPlaybackLogFields(job, map[string]string{"error": err.Error()}))
+						logTTSEvent(ttsLogLevelWarn, ttsLogEventPlayback, ttsLogOutcomeFailure, ttsPlaybackFailureReason(err), ttsPlaybackErrorLogFields(job, err, nil))
 						return err
 					}
 				}
@@ -330,7 +330,7 @@ func (b *Bot) runTTSPlaybackJob(ctx context.Context, control *ttsSessionPlayback
 			if logTTSPlaybackCancellationIfNeeded(ctx, job, err) {
 				return err
 			}
-			logTTSEvent(ttsLogLevelWarn, ttsLogEventPlayback, ttsLogOutcomeFailure, ttsLogReasonSendFailure, ttsPlaybackLogFields(job, map[string]string{"error": err.Error(), "packet_index": fmt.Sprintf("%d", index)}))
+			logTTSEvent(ttsLogLevelWarn, ttsLogEventPlayback, ttsLogOutcomeFailure, ttsLogReasonSendFailure, ttsPlaybackErrorLogFields(job, err, map[string]string{"packet_index": fmt.Sprintf("%d", index)}))
 			return fmt.Errorf("send opus packet %d: %w", index, err)
 		}
 		if cancel != nil {
@@ -352,7 +352,7 @@ func (b *Bot) runTTSPlaybackJob(ctx context.Context, control *ttsSessionPlayback
 			if logTTSPlaybackCancellationIfNeeded(ctx, job, err) {
 				return err
 			}
-			logTTSEvent(ttsLogLevelWarn, ttsLogEventPlayback, ttsLogOutcomeFailure, ttsPlaybackFailureReason(err), ttsPlaybackLogFields(job, map[string]string{"error": err.Error()}))
+			logTTSEvent(ttsLogLevelWarn, ttsLogEventPlayback, ttsLogOutcomeFailure, ttsPlaybackFailureReason(err), ttsPlaybackErrorLogFields(job, err, nil))
 			return err
 		}
 		drainStartedAt := time.Now()
@@ -364,7 +364,7 @@ func (b *Bot) runTTSPlaybackJob(ctx context.Context, control *ttsSessionPlayback
 			if logTTSPlaybackCancellationIfNeeded(ctx, job, err) {
 				return err
 			}
-			logTTSEvent(ttsLogLevelWarn, ttsLogEventPlayback, ttsLogOutcomeFailure, ttsPlaybackFailureReason(err), ttsPlaybackLogFields(job, map[string]string{"error": err.Error()}))
+			logTTSEvent(ttsLogLevelWarn, ttsLogEventPlayback, ttsLogOutcomeFailure, ttsPlaybackFailureReason(err), ttsPlaybackErrorLogFields(job, err, nil))
 			return err
 		}
 		var finalizeErr error
@@ -377,13 +377,13 @@ func (b *Bot) runTTSPlaybackJob(ctx context.Context, control *ttsSessionPlayback
 			if stdErrors.Is(finalizeErr, errTTSPlaybackSpeakStopFailed) {
 				failureReason = ttsLogReasonSpeakFailure
 			}
-			logTTSEvent(ttsLogLevelWarn, ttsLogEventPlayback, ttsLogOutcomeFailure, failureReason, ttsPlaybackLogFields(job, map[string]string{"error": finalizeErr.Error()}))
+			logTTSEvent(ttsLogLevelWarn, ttsLogEventPlayback, ttsLogOutcomeFailure, failureReason, ttsPlaybackErrorLogFields(job, finalizeErr, nil))
 			if stdErrors.Is(finalizeErr, errTTSPlaybackSpeakStopFailed) {
 				connectionReusable = false
 				control.ClearVoiceConnection()
 				if conn != nil {
 					if disconnectErr := conn.Disconnect(); disconnectErr != nil {
-						logTTSEvent(ttsLogLevelWarn, ttsLogEventPlayback, ttsLogOutcomeFailure, failureReason, ttsPlaybackLogFields(job, map[string]string{"error": disconnectErr.Error()}))
+						logTTSEvent(ttsLogLevelWarn, ttsLogEventPlayback, ttsLogOutcomeFailure, failureReason, ttsPlaybackErrorLogFields(job, disconnectErr, nil))
 					}
 					conn = nil
 				}
@@ -688,13 +688,13 @@ func (b *Bot) streamTTSPlayback(ctx context.Context, control *ttsSessionPlayback
 		if stdErrors.Is(finalizeErr, errTTSPlaybackSpeakStopFailed) {
 			failureReason = ttsLogReasonSpeakFailure
 		}
-		logTTSEvent(ttsLogLevelWarn, ttsLogEventPlayback, ttsLogOutcomeFailure, failureReason, ttsPlaybackLogFields(job, map[string]string{"error": finalizeErr.Error()}))
+		logTTSEvent(ttsLogLevelWarn, ttsLogEventPlayback, ttsLogOutcomeFailure, failureReason, ttsPlaybackErrorLogFields(job, finalizeErr, nil))
 		if stdErrors.Is(finalizeErr, errTTSPlaybackSpeakStopFailed) {
 			connectionReusable = false
 			control.ClearVoiceConnection()
 			if conn != nil {
 				if disconnectErr := conn.Disconnect(); disconnectErr != nil {
-					logTTSEvent(ttsLogLevelWarn, ttsLogEventPlayback, ttsLogOutcomeFailure, failureReason, ttsPlaybackLogFields(job, map[string]string{"error": disconnectErr.Error()}))
+					logTTSEvent(ttsLogLevelWarn, ttsLogEventPlayback, ttsLogOutcomeFailure, failureReason, ttsPlaybackErrorLogFields(job, disconnectErr, nil))
 				}
 				conn = nil
 			}
@@ -923,7 +923,7 @@ func logTTSPlaybackCancellationIfNeeded(ctx context.Context, job *ttsIngressJob,
 	if !stdErrors.Is(err, context.Canceled) && (ctx == nil || !stdErrors.Is(ctx.Err(), context.Canceled)) {
 		return false
 	}
-	logTTSEvent(ttsLogLevelDebug, ttsLogEventPlayback, ttsLogOutcomeDrop, ttsLogReasonPlaybackCanceled, ttsPlaybackLogFields(job, map[string]string{"error": err.Error()}))
+	logTTSEvent(ttsLogLevelDebug, ttsLogEventPlayback, ttsLogOutcomeDrop, ttsLogReasonPlaybackCanceled, ttsPlaybackErrorLogFields(job, err, nil))
 	return true
 }
 

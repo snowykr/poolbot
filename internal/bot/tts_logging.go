@@ -38,6 +38,10 @@ const (
 	ttsLogReasonFFmpegFailure            = "ffmpeg_failure"
 	ttsLogReasonIdleDisconnect           = "idle_disconnect"
 	ttsLogReasonBotAloneDisconnect       = "bot_alone_disconnect"
+	ttsLogReasonGatewayDisconnect        = "gateway_disconnect"
+	ttsLogReasonManualCancel             = "manual_cancel"
+	ttsLogReasonShutdown                 = "shutdown"
+	ttsLogReasonTerminalPlaybackFailure  = "terminal_playback_failure"
 	ttsLogReasonVoiceChannelChanged      = "voice_channel_changed"
 	ttsLogReasonVoiceStateUnavailable    = "voice_state_unavailable"
 	ttsLogReasonAuthorUnavailable        = "author_unavailable"
@@ -45,6 +49,7 @@ const (
 	ttsLogReasonNoPackets                = "no_packets"
 	ttsLogReasonSpeakFailure             = "speak_failure"
 	ttsLogReasonSendFailure              = "send_failure"
+	ttsLogReasonDisconnectFailure        = "disconnect_failure"
 	ttsLogReasonPlaybackCanceled         = "playback_canceled"
 	ttsLogReasonUnknown                  = "unknown"
 
@@ -54,6 +59,19 @@ const (
 )
 
 type ttsLogLevel int
+
+type ttsSessionClearReason string
+
+const (
+	ttsSessionClearReasonManualCancel            ttsSessionClearReason = ttsLogReasonManualCancel
+	ttsSessionClearReasonShutdown                ttsSessionClearReason = ttsLogReasonShutdown
+	ttsSessionClearReasonTerminalPlaybackFailure ttsSessionClearReason = ttsLogReasonTerminalPlaybackFailure
+	ttsSessionClearReasonIdleDisconnect          ttsSessionClearReason = ttsLogReasonIdleDisconnect
+	ttsSessionClearReasonBotAloneDisconnect      ttsSessionClearReason = ttsLogReasonBotAloneDisconnect
+	ttsSessionClearReasonGatewayDisconnect       ttsSessionClearReason = ttsLogReasonGatewayDisconnect
+	ttsSessionClearReasonVoiceChannelChanged     ttsSessionClearReason = ttsLogReasonVoiceChannelChanged
+	ttsSessionClearReasonPlaybackCanceled        ttsSessionClearReason = ttsLogReasonPlaybackCanceled
+)
 
 func logTTSEvent(level ttsLogLevel, event, outcome, reason string, fields map[string]string) {
 	line := formatTTSEvent(event, outcome, reason, fields)
@@ -79,7 +97,10 @@ func formatTTSEvent(event, outcome, reason string, fields map[string]string) str
 		if key == "" || value == "" {
 			continue
 		}
-		normalized[key] = value
+		if key == "error" {
+			key = "error_class"
+		}
+		normalized[key] = sanitizeTTSLogFieldValue(key, value)
 	}
 
 	keys := make([]string, 0, len(normalized))
@@ -143,9 +164,50 @@ func ttsSessionLogFields(guildID string, session *guildTTSSession) map[string]st
 	if session == nil {
 		return fields
 	}
+	fields["current_job_present"] = fmt.Sprintf("%t", session.currentJob != nil)
 	fields["queue_depth"] = fmt.Sprintf("%d", len(session.queue))
+	fields["state"] = string(session.state)
 	fields["target_voice_channel_id"] = strings.TrimSpace(session.targetVoiceChannelID)
+	fields["voice_connection_attached"] = fmt.Sprintf("%t", session.voiceConn != nil)
 	return fields
+}
+
+func ttsSessionClearReasonValue(reason ttsSessionClearReason) string {
+	value := strings.TrimSpace(string(reason))
+	if value == "" {
+		return ttsLogReasonUnknown
+	}
+	return value
+}
+
+func ttsSessionClearReasonForTerminalPlaybackFailure(err error) ttsSessionClearReason {
+	if stdErrors.Is(err, errTTSPlaybackVoiceChannelChanged) {
+		return ttsSessionClearReasonVoiceChannelChanged
+	}
+	return ttsSessionClearReasonTerminalPlaybackFailure
+}
+
+func (m *ttsSessionManager) activeSessionSnapshots() []map[string]string {
+	if m == nil {
+		return nil
+	}
+
+	m.mux.Lock()
+	defer m.mux.Unlock()
+
+	guildIDs := make([]string, 0, len(m.sessions))
+	for guildID, session := range m.sessions {
+		if session != nil {
+			guildIDs = append(guildIDs, guildID)
+		}
+	}
+	sort.Strings(guildIDs)
+
+	snapshots := make([]map[string]string, 0, len(guildIDs))
+	for _, guildID := range guildIDs {
+		snapshots = append(snapshots, ttsSessionLogFields(guildID, m.sessions[guildID]))
+	}
+	return snapshots
 }
 
 func ttsPlaybackLogFields(job *ttsIngressJob, extras map[string]string) map[string]string {
@@ -159,6 +221,53 @@ func ttsPlaybackLogFields(job *ttsIngressJob, extras map[string]string) map[stri
 		fields[key] = value
 	}
 	return fields
+}
+
+func ttsPlaybackErrorLogFields(job *ttsIngressJob, err error, extras map[string]string) map[string]string {
+	return ttsPlaybackLogFields(job, mergeTTSLogFields(ttsLogErrorDiagnosticFields(err, ttsJobPrivateLogText(job)...), extras))
+}
+
+func ttsIngressErrorLogFields(handle ttsIngressMessageHandle, err error) map[string]string {
+	return mergeTTSLogFields(ttsIngressMessageLogFields(handle), ttsLogErrorDiagnosticFields(err, handle.payload.Content))
+}
+
+func ttsSessionErrorLogFields(guildID string, err error, extras map[string]string) map[string]string {
+	fields := mergeTTSLogFields(map[string]string{"guild_id": strings.TrimSpace(guildID)}, ttsLogErrorDiagnosticFields(err))
+	return mergeTTSLogFields(fields, extras)
+}
+
+func formatTTSProseErrorDiagnostic(err error, privateText ...string) string {
+	fields := ttsLogErrorDiagnosticFields(err, privateText...)
+	if len(fields) == 0 {
+		return `error_class="tts_error"`
+	}
+	line := formatTTSEvent("", "", "", fields)
+	parts := make([]string, 0)
+	for _, field := range strings.Fields(line) {
+		if strings.HasPrefix(field, `event=`) || strings.HasPrefix(field, `outcome=`) || strings.HasPrefix(field, `reason=`) {
+			continue
+		}
+		parts = append(parts, field)
+	}
+	return strings.Join(parts, " ")
+}
+
+func mergeTTSLogFields(first, second map[string]string) map[string]string {
+	fields := make(map[string]string, len(first)+len(second))
+	for key, value := range first {
+		fields[key] = value
+	}
+	for key, value := range second {
+		fields[key] = value
+	}
+	return fields
+}
+
+func ttsJobPrivateLogText(job *ttsIngressJob) []string {
+	if job == nil || strings.TrimSpace(job.NormalizedText) == "" {
+		return nil
+	}
+	return []string{job.NormalizedText}
 }
 
 func ttsTimingLogFields(job *ttsIngressJob) map[string]string {

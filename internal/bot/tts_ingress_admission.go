@@ -13,8 +13,8 @@ func (b *Bot) handleTTSIngressHandle(handle ttsIngressMessageHandle) {
 	ingressStartedAt := time.Now()
 	job, dropReason, dropLogContext, err := b.buildTTSIngressJobHandle(handle)
 	if err != nil {
-		logger.Warn("Failed to evaluate TTS ingress for message %s in guild %s: %v", handle.messageID, handle.guildID, err)
-		logTTSEvent(ttsLogLevelWarn, ttsLogEventAdmission, ttsLogOutcomeFailure, string(ttsIngressDropReasonVoiceLookupFailed), ttsPlaybackLogFields(nil, map[string]string{"error": err.Error(), "guild_id": handle.guildID, "message_id": handle.messageID}))
+		logger.Warn("Failed to evaluate TTS ingress for message %s in guild %s: %s", handle.messageID, handle.guildID, formatTTSProseErrorDiagnostic(err, handle.payload.Content))
+		logTTSEvent(ttsLogLevelWarn, ttsLogEventAdmission, ttsLogOutcomeFailure, string(ttsIngressDropReasonVoiceLookupFailed), ttsIngressErrorLogFields(handle, err))
 		return
 	}
 	if job == nil {
@@ -27,13 +27,13 @@ func (b *Bot) handleTTSIngressHandle(handle ttsIngressMessageHandle) {
 	job.EnqueuedAt = time.Now()
 	enqueueErr := b.enqueueTTSIngressJob(job)
 	if enqueueErr != nil {
-		logger.Warn("Failed to enqueue TTS ingress job for message %s in guild %s: %v", job.MessageID, job.GuildID, enqueueErr)
+		logger.Warn("Failed to enqueue TTS ingress job for message %s in guild %s: %s", job.MessageID, job.GuildID, formatTTSProseErrorDiagnostic(enqueueErr, ttsJobPrivateLogText(job)...))
 		reason := string(ttsIngressDropReasonEnqueueFailed)
 		if stdErrors.Is(enqueueErr, errTTSQueueFull) {
 			reason = ttsLogReasonQueueFull
 		}
 		logger.Debug("Dropped TTS ingress for message %s in guild %s: %s", job.MessageID, job.GuildID, reason)
-		logTTSEvent(ttsLogLevelWarn, ttsLogEventAdmission, ttsLogOutcomeDrop, reason, ttsPlaybackLogFields(job, map[string]string{"error": enqueueErr.Error()}))
+		logTTSEvent(ttsLogLevelWarn, ttsLogEventAdmission, ttsLogOutcomeDrop, reason, ttsPlaybackErrorLogFields(job, enqueueErr, nil))
 		return
 	}
 	logTTSEvent(ttsLogLevelDebug, ttsLogEventAdmission, ttsLogOutcomeAccept, ttsLogReasonAccepted, ttsPlaybackLogFields(job, nil))
