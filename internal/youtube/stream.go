@@ -1,7 +1,6 @@
 package youtube
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -45,7 +44,10 @@ type StreamPipe struct {
 	cancel       context.CancelFunc
 	closeTimeout time.Duration
 	closed       atomic.Bool
+	readBytes    atomic.Int64
 	closeMu      sync.Mutex
+	waitOnce     sync.Once
+	waitErr      error
 	stderrDone   chan struct{}
 	stderrBuffer *streamDiagnosticBuffer
 }
@@ -131,7 +133,26 @@ func (p *StreamPipe) Read(buffer []byte) (int, error) {
 		return 0, io.EOF
 	}
 	n, err := p.stdout.Read(buffer)
-	if err == nil || errors.Is(err, io.EOF) {
+	if n > 0 {
+		p.readBytes.Add(int64(n))
+	}
+	if err == nil {
+		return n, nil
+	}
+	if errors.Is(err, io.EOF) {
+		if n > 0 || p.readBytes.Load() > 0 {
+			return n, err
+		}
+		if !p.waitForStderrDrainWithin(p.closeTimeout) {
+			return n, err
+		}
+		completed, waitErr := p.waitForCommandWithin(p.closeTimeout)
+		if !completed {
+			return n, err
+		}
+		if waitErr != nil {
+			return n, newStreamCommandError("read", p.stderrRaw(waitErr), waitErr)
+		}
 		return n, err
 	}
 	return n, newStreamCommandError("read", "", err)
@@ -155,11 +176,7 @@ func (p *StreamPipe) Close() error {
 
 	done := make(chan error, 1)
 	go func() {
-		if p.cmd == nil || p.cmd.Process == nil {
-			done <- nil
-			return
-		}
-		done <- p.cmd.Wait()
+		done <- p.waitForCommand()
 	}()
 
 	select {
@@ -179,67 +196,54 @@ func (p *StreamPipe) Close() error {
 	}
 }
 
-func (p *StreamPipe) waitForStderrDrain() {
-	if p.stderr != nil {
-		_ = p.stderr.Close()
+func (p *StreamPipe) waitForCommand() error {
+	if p == nil || p.cmd == nil || p.cmd.Process == nil {
+		return nil
 	}
+	p.waitOnce.Do(func() {
+		p.waitErr = p.cmd.Wait()
+	})
+	return p.waitErr
+}
+
+func (p *StreamPipe) waitForCommandWithin(timeout time.Duration) (bool, error) {
+	if timeout <= 0 {
+		return true, p.waitForCommand()
+	}
+	done := make(chan error, 1)
+	go func() {
+		done <- p.waitForCommand()
+	}()
+	select {
+	case err := <-done:
+		return true, err
+	case <-time.After(timeout):
+		return false, nil
+	}
+}
+
+func (p *StreamPipe) waitForStderrDrain() {
+	_ = p.waitForStderrDrainWithin(p.closeTimeout)
+}
+
+func (p *StreamPipe) waitForStderrDrainWithin(timeout time.Duration) bool {
 	if p.stderrDone == nil {
-		return
+		if p.stderr != nil {
+			_ = p.stderr.Close()
+		}
+		return true
+	}
+	if timeout <= 0 {
+		<-p.stderrDone
+		return true
 	}
 	select {
 	case <-p.stderrDone:
-	case <-time.After(p.closeTimeout):
-	}
-}
-
-func (p *StreamPipe) stderrRaw(fallback error) string {
-	if p == nil || p.stderrBuffer == nil {
-		if fallback == nil {
-			return ""
+		return true
+	case <-time.After(timeout):
+		if p.stderr != nil {
+			_ = p.stderr.Close()
 		}
-		return fallback.Error()
+		return false
 	}
-	if raw := p.stderrBuffer.String(); strings.TrimSpace(raw) != "" {
-		return raw
-	}
-	if fallback == nil {
-		return ""
-	}
-	return fallback.Error()
-}
-
-type streamDiagnosticBuffer struct {
-	mu     sync.Mutex
-	buffer bytes.Buffer
-}
-
-func (b *streamDiagnosticBuffer) Write(data []byte) (int, error) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	if b.buffer.Len() < maxStreamDiagnosticBytes {
-		remaining := maxStreamDiagnosticBytes - b.buffer.Len()
-		_, _ = b.buffer.Write(data[:min(len(data), remaining)])
-	}
-	return len(data), nil
-}
-
-func (b *streamDiagnosticBuffer) String() string {
-	if b == nil {
-		return ""
-	}
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return b.buffer.String()
-}
-
-func drainStreamPipe(stderr io.Reader, diagnostics io.Writer, done chan<- struct{}) {
-	defer close(done)
-	if stderr == nil {
-		return
-	}
-	if diagnostics == nil {
-		_, _ = io.Copy(io.Discard, stderr)
-		return
-	}
-	_, _ = io.Copy(io.MultiWriter(diagnostics, io.Discard), stderr)
 }
