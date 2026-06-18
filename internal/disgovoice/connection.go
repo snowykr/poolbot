@@ -151,9 +151,21 @@ func voiceTransportErrorClass(err error, fallback string) string {
 }
 
 var (
-	voiceTransportLogURLPattern      = regexp.MustCompile(`(?i)\bhttps?://[^\s"']+`)
-	voiceTransportLogPathPattern     = regexp.MustCompile(`(^|[\s=:])(/(?:dev|etc|home|mnt|opt|proc|run|srv|tmp|usr|var)/[^\s"'\]\)>,]+)`)
-	voiceTransportLogSecretKVPattern = regexp.MustCompile(`(?i)\b(access_token|api_key|password|refresh_token|secret|token)=([^\s&]+)`)
+	voiceTransportLogURLPattern            = regexp.MustCompile(`(?i)\bhttps?://[^\s"']+`)
+	voiceTransportLogPathPattern           = regexp.MustCompile(`(^|[\s=:])(/(?:dev|etc|home|mnt|opt|proc|run|srv|tmp|usr|var)/[^\s"'\]\)>,]+)`)
+	voiceTransportLogAuthHeaderLinePattern = regexp.MustCompile(`(?i)\b((?:proxy-)?authorization)\s*:\s*.*`)
+	voiceTransportLogAuthSchemeKVPattern   = regexp.MustCompile(`(?i)\b(auth|authorization)=(?:aws4-hmac-sha256|basic|bearer|digest|mac|negotiate|ntlm|oauth)\s+.*`)
+	voiceTransportLogAuthKVPattern         = regexp.MustCompile(`(?i)\b(auth|authorization)=[^\s&,;)\]}]+`)
+	voiceTransportLogCookieHeaderPattern   = regexp.MustCompile(
+		`(?i)\b(cookie)\s*:\s*[^=\s;]+=[^\s;]+(?:;\s*[^=\s;]+=[^\s;]+)*`,
+	)
+	voiceTransportLogSimpleHeaderPattern = regexp.MustCompile(`(?i)\b(cookie)\s*:\s*[^\s,;)\]}]+`)
+	voiceTransportLogSecretKVPattern     = regexp.MustCompile(`(?i)\b(access[_-]?token|api[_-]?key|cookie|password|proxy|refresh[_-]?token|secret|token)=([^\s&]+)`)
+	voiceTransportLogSecretColonPattern  = regexp.MustCompile(`(?i)\b(access[_-]?token|api[_-]?key|auth|password|proxy|refresh[_-]?token|secret|token)\s*:\s*[^\s]+(?:\s+[^\s]+)?`)
+	voiceTransportLogURLUserinfoPattern  = regexp.MustCompile(
+		`(?i)\b([a-z][a-z0-9+.-]*://)[^\s/@]+(?::[^\s/@]+)?@([^\s"']+)`,
+	)
+	voiceTransportLogProxyCredsPattern = regexp.MustCompile(`(?i)\b[[:alnum:]_.%+-]+@proxy[[:alnum:].:-]*`)
 )
 
 func voiceTransportSafeErrorDetail(err error) string {
@@ -166,7 +178,15 @@ func voiceTransportSafeErrorDetail(err error) string {
 	}
 	detail = voiceTransportLogURLPattern.ReplaceAllString(detail, "http://<redacted_url>")
 	detail = voiceTransportLogPathPattern.ReplaceAllString(detail, "$1<path>")
-	return voiceTransportLogSecretKVPattern.ReplaceAllString(detail, "$1=<redacted>")
+	detail = voiceTransportLogAuthHeaderLinePattern.ReplaceAllString(detail, "$1: <redacted>")
+	detail = voiceTransportLogAuthSchemeKVPattern.ReplaceAllString(detail, "$1=<redacted>")
+	detail = voiceTransportLogAuthKVPattern.ReplaceAllString(detail, "$1=<redacted>")
+	detail = voiceTransportLogCookieHeaderPattern.ReplaceAllString(detail, "$1: <redacted>")
+	detail = voiceTransportLogSimpleHeaderPattern.ReplaceAllString(detail, "$1: <redacted>")
+	detail = voiceTransportLogSecretKVPattern.ReplaceAllString(detail, "$1=<redacted>")
+	detail = voiceTransportLogSecretColonPattern.ReplaceAllString(detail, "$1: <redacted>")
+	detail = voiceTransportLogURLUserinfoPattern.ReplaceAllString(detail, "$1<redacted>@$2")
+	return voiceTransportLogProxyCredsPattern.ReplaceAllString(detail, "<redacted>@proxy")
 }
 
 func voiceTransportErrorFingerprint(err error) string {
