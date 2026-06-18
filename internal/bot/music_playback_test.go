@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -301,6 +302,217 @@ func TestMusicRecoverablePlaybackErrorHonorsCanceledContext(t *testing.T) {
 	if errors.As(err, &recoverable) {
 		t.Fatalf("expected canceled context not to be wrapped as recoverable: %#v", recoverable)
 	}
+}
+
+func TestMusicPlaybackTransportFailureLogsRedactedError(t *testing.T) {
+	sendErr := &disgovoice.RecoverableVoiceTransportError{
+		Op:  "udp_write",
+		Err: errors.New("udp failed https://stream.example/videoplayback?token=SECRET proxy=http://token@proxy.local:8080 path=/tmp/poolbot/SECRET.sock"),
+	}
+	conn := &recordingMusicVoiceConnection{guildID: "guild-1", channelID: "voice-1", sendErr: sendErr}
+	reset := setMusicPlaybackFrameWaitForTest(func(context.Context, time.Duration) error { return nil })
+	defer reset()
+
+	ogg := buildMusicTestOggStream([][]byte{
+		[]byte("OpusHead"),
+		[]byte("OpusTags"),
+		{0x11},
+	})
+
+	logs := captureBotLogsAtLevel(t, "info", func() {
+		_ = sendMusicOggOpus(context.Background(), conn, bytes.NewReader(ogg))
+	})
+
+	for _, leaked := range []string{"token=SECRET", "token@proxy.local", "/tmp/poolbot/SECRET.sock", "stream.example/videoplayback"} {
+		if strings.Contains(logs, leaked) {
+			t.Fatalf("expected playback transport logs to redact %q, got logs:\n%s", leaked, logs)
+		}
+	}
+	for _, want := range []string{`error_class="music_stream_failure"`, `error_detail="`, `error_fingerprint="sha256:`} {
+		if !strings.Contains(logs, want) {
+			t.Fatalf("expected playback transport logs to contain %q, got logs:\n%s", want, logs)
+		}
+	}
+}
+
+func TestMusicPlaybackLogsSafeDiagnosticForPipelineFailures(t *testing.T) {
+	tests := []struct {
+		name       string
+		trackURL   string
+		setup      func(t *testing.T)
+		ctx        func(t *testing.T) (context.Context, context.CancelFunc)
+		wantAction string
+		wantClass  string
+		wantDetail string
+		forbidden  []string
+	}{
+		{
+			name:       "build stream args",
+			trackURL:   "https://example.com/SECRET_ID?token=SIDE%20TOKEN",
+			wantAction: "build_stream_args",
+			wantClass:  "music_error",
+			wantDetail: "unsupported youtube URL",
+			forbidden:  []string{"SECRET_ID", "SIDE TOKEN", "https://example.com"},
+		},
+		{
+			name:     "start stream",
+			trackURL: "https://youtu.be/SECRET_ID?token=SIDE%20TOKEN",
+			setup: func(t *testing.T) {
+				t.Helper()
+				t.Setenv("PATH", t.TempDir())
+			},
+			wantAction: "start_stream",
+			wantClass:  "music_stream_failure",
+			wantDetail: "yt-dlp command failed",
+			forbidden:  []string{"SECRET_ID", "SIDE TOKEN", "https://youtu.be"},
+		},
+		{
+			name:     "download prebuffer",
+			trackURL: "https://youtu.be/SECRET_ID?token=SIDE%20TOKEN",
+			setup: func(t *testing.T) {
+				t.Helper()
+				writeMusicPlaybackFakeYTDLP(t, "#!/bin/sh\n/bin/sleep 30\n")
+			},
+			ctx: func(t *testing.T) (context.Context, context.CancelFunc) {
+				t.Helper()
+				return context.WithTimeout(context.Background(), 10*time.Millisecond)
+			},
+			wantAction: "download_prebuffer",
+			wantClass:  "context_deadline_exceeded",
+			wantDetail: "context deadline exceeded",
+			forbidden:  []string{"SECRET_ID", "SIDE TOKEN", "https://youtu.be"},
+		},
+		{
+			name:     "start transcode",
+			trackURL: "https://youtu.be/SECRET_ID?token=SIDE%20TOKEN",
+			setup: func(t *testing.T) {
+				t.Helper()
+				writeMusicPlaybackFakeYTDLP(t, "#!/bin/sh\n/bin/dd if=/dev/zero bs=1024 count=512 2>/dev/null\n")
+			},
+			wantAction: "start_transcode",
+			wantClass:  "music_transcode_failure",
+			wantDetail: "start music transcode",
+			forbidden:  []string{"SECRET_ID", "SIDE TOKEN", "https://youtu.be"},
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			if test.setup != nil {
+				test.setup(t)
+			}
+			playbackCtx := context.Background()
+			cancel := func() {}
+			if test.ctx != nil {
+				playbackCtx, cancel = test.ctx(t)
+			}
+			defer cancel()
+			track := music.Track{
+				GuildID:        "guild-1",
+				VoiceChannelID: "voice-1",
+				QueueItemID:    "queue-1",
+				URL:            test.trackURL,
+				Title:          "private song title",
+			}
+
+			logs := captureBotLogsAtLevel(t, "info", func() {
+				_ = (&Bot{}).playMusicTrackWithConnection(playbackCtx, nil, track)
+			})
+
+			for _, want := range []string{
+				`event="music_playback"`,
+				`action="` + test.wantAction + `"`,
+				`outcome="failure"`,
+				`error_class="` + test.wantClass + `"`,
+				`error_detail="`,
+				test.wantDetail,
+				`error_fingerprint="sha256:`,
+			} {
+				if !strings.Contains(logs, want) {
+					t.Fatalf("expected %q in logs:\n%s", want, logs)
+				}
+			}
+			for _, forbidden := range append(test.forbidden, "private song title", "track_title=") {
+				if strings.Contains(logs, forbidden) {
+					t.Fatalf("music playback log leaked %q in logs:\n%s", forbidden, logs)
+				}
+			}
+		})
+	}
+}
+
+func TestMusicPlaybackFailureNotifierLogsSafeDiagnosticForSendFailure(t *testing.T) {
+	b := newTestBot()
+	trackURL := "https://youtu.be/SECRET_ID?token=SIDE%20TOKEN"
+	track := music.Track{
+		GuildID:       "guild-1",
+		RequestedByID: "user-1",
+		URL:           trackURL,
+		Title:         "private song title",
+		QueueItemID:   "queue-1",
+	}
+	handle := commandInteractionHandle{
+		guildID: "guild-1",
+		inner:   &discordInteraction{Member: &discordMember{User: &discordUser{ID: "user-1"}}},
+	}
+	b.createFollowupMessageHandleFn = func(commandInteractionHandle, bool, commandMessageSpec) (*discordMessage, error) {
+		return nil, testMusicSafeDiagnosticError{
+			message:     "discord followup failed",
+			safeDetail:  "discord followup failed: proxy route failed status 503 title=private song title token=SECRET at /tmp/poolbot/panel",
+			fingerprint: "sha256:notifierfailure",
+		}
+	}
+	handle.followupDiscordSpecFn = func(discordMessageSpec) (*discordMessage, error) {
+		return nil, testMusicSafeDiagnosticError{
+			message:     "discord followup failed",
+			safeDetail:  "discord followup failed: proxy route failed status 503 title=private song title token=SECRET at /tmp/poolbot/panel",
+			fingerprint: "sha256:notifierfailure",
+		}
+	}
+	b.registerMusicPlaybackFailureNotifier(track, handle, "panel-1")
+
+	logs := captureBotLogsAtLevel(t, "info", func() {
+		b.notifyMusicPlaybackFailure(music.SessionLogEvent{
+			Event:         "music_session",
+			Action:        "play_track",
+			Outcome:       "failure",
+			GuildID:       track.GuildID,
+			RequestedByID: track.RequestedByID,
+			TrackTitle:    track.Title,
+			TrackURL:      track.URL,
+			QueueItemID:   track.QueueItemID,
+			Error:         errors.New("playback failed"),
+		})
+	})
+
+	for _, want := range []string{
+		`event="music_panel"`,
+		`action="playback_failure_ephemeral"`,
+		`error_class="music_error"`,
+		`error_detail="`,
+		`proxy route failed`,
+		`error_status="503"`,
+		`error_fingerprint="sha256:notifierfailure"`,
+	} {
+		if !strings.Contains(logs, want) {
+			t.Fatalf("expected %q in logs:\n%s", want, logs)
+		}
+	}
+	for _, forbidden := range []string{"SECRET_ID", "SIDE TOKEN", "private song title", "token=SECRET", "/tmp/poolbot", "https://youtu.be", "track_title="} {
+		if strings.Contains(logs, forbidden) {
+			t.Fatalf("music notifier log leaked %q in logs:\n%s", forbidden, logs)
+		}
+	}
+}
+
+func writeMusicPlaybackFakeYTDLP(t *testing.T, script string) {
+	t.Helper()
+	tempDir := t.TempDir()
+	fakeYTDLP := filepath.Join(tempDir, "yt-dlp")
+	if err := os.WriteFile(fakeYTDLP, []byte(script), 0o755); err != nil {
+		t.Fatalf("write fake yt-dlp: %v", err)
+	}
+	t.Setenv("PATH", tempDir)
 }
 
 func TestCollectInitialMusicOpusPacketsBuffersAudioFrames(t *testing.T) {

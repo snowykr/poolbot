@@ -38,6 +38,26 @@ type musicOpusPacketReadResult struct {
 	err error
 }
 
+type musicPlaybackLogDiagnosticError struct {
+	err error
+}
+
+func (e musicPlaybackLogDiagnosticError) Error() string {
+	return e.err.Error()
+}
+
+func (e musicPlaybackLogDiagnosticError) Unwrap() error {
+	return e.err
+}
+
+func (e musicPlaybackLogDiagnosticError) SafeDetail() string {
+	return sanitizeMusicOperatorDiagnosticRaw(e.err.Error())
+}
+
+func (e musicPlaybackLogDiagnosticError) Fingerprint() string {
+	return operatorErrorFingerprint(e.err.Error())
+}
+
 type musicOpusFrameScheduler struct {
 	next time.Time
 	wait func(context.Context, time.Duration) error
@@ -47,6 +67,13 @@ func currentMusicPlaybackFrameWait() func(context.Context, time.Duration) error 
 	musicPlaybackFrameWaitMu.RLock()
 	defer musicPlaybackFrameWaitMu.RUnlock()
 	return musicPlaybackFrameWait
+}
+
+func appendMusicPlaybackOperatorErrorFields(message string, args []interface{}, err error, errorOperation string) (string, []interface{}) {
+	if err == nil {
+		return appendMusicOperatorErrorFields(message, args, err, "music_playback", errorOperation)
+	}
+	return appendMusicOperatorErrorFields(message, args, musicPlaybackLogDiagnosticError{err: err}, "music_playback", errorOperation)
 }
 
 func musicResumeMSFromSentPackets(sentPackets int) int {
@@ -75,7 +102,10 @@ func musicRecoverablePlaybackError(ctx context.Context, sentPackets int, err err
 	}
 	attempt, _ := music.PlaybackAttemptFromContext(ctx)
 	resumeMS := musicResumeMSFromSentPackets(sentPackets)
-	logger.Warn("event=%q action=%q outcome=%q classification=%q sent_packets=%q resume_from_ms=%q resume_attempt=%q error=%q", "music_playback", "classify_transport_failure", "recoverable", classification, fmt.Sprintf("%d", sentPackets), fmt.Sprintf("%d", resumeMS), fmt.Sprintf("%d", attempt.ResumeAttempt), err.Error())
+	message := "event=%q action=%q outcome=%q classification=%q sent_packets=%q resume_from_ms=%q resume_attempt=%q"
+	args := []interface{}{"music_playback", "classify_transport_failure", "recoverable", classification, fmt.Sprintf("%d", sentPackets), fmt.Sprintf("%d", resumeMS), fmt.Sprintf("%d", attempt.ResumeAttempt)}
+	message, args = appendMusicPlaybackOperatorErrorFields(message, args, err, "classify_transport_failure")
+	logger.Warn(message, args...)
 	return &music.RecoverableTransportPlaybackError{
 		SentPackets:    sentPackets,
 		ResumeMS:       resumeMS,
@@ -266,13 +296,19 @@ func sendMusicOpusPacket(ctx context.Context, conn voiceConnection, packet []byt
 	}
 	if sentPackets == 0 && !handlesOwnSpeaking {
 		if err := conn.Speaking(true); err != nil {
-			logger.Warn("event=%q action=%q outcome=%q packet_index=%q error=%q", "music_playback", "speaking", "failure", fmt.Sprintf("%d", sentPackets), err.Error())
+			message := "event=%q action=%q outcome=%q packet_index=%q"
+			args := []interface{}{"music_playback", "speaking", "failure", fmt.Sprintf("%d", sentPackets)}
+			message, args = appendMusicPlaybackOperatorErrorFields(message, args, err, "speaking_start")
+			logger.Warn(message, args...)
 			return false, fmt.Errorf("music voice speaking start: %w", &disgovoice.RecoverableVoiceTransportError{Op: "speaking_start", Err: err})
 		}
 		*speaking = true
 	}
 	if err := conn.SendOpusFrame(ctx, packet); err != nil {
-		logger.Warn("event=%q action=%q outcome=%q packet_index=%q error=%q", "music_playback", "send_opus", "failure", fmt.Sprintf("%d", sentPackets), err.Error())
+		message := "event=%q action=%q outcome=%q packet_index=%q"
+		args := []interface{}{"music_playback", "send_opus", "failure", fmt.Sprintf("%d", sentPackets)}
+		message, args = appendMusicPlaybackOperatorErrorFields(message, args, err, "send_opus")
+		logger.Warn(message, args...)
 		return false, fmt.Errorf("send music opus packet %d: %w", sentPackets, err)
 	}
 	if sentPackets == 0 {

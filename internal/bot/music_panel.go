@@ -560,6 +560,7 @@ func (b *Bot) handleMusicPanelComponent(handle commandInteractionHandle, data mu
 	}
 	action := strings.TrimPrefix(data.CustomID, musicPanelControlPrefix)
 	manager := b.getMusicSessionManager()
+	snapshotBeforeControl := manager.Snapshot(handle.guildID)
 	changed := false
 	deferUpdate := false
 	switch action {
@@ -580,6 +581,14 @@ func (b *Bot) handleMusicPanelComponent(handle commandInteractionHandle, data mu
 		_ = b.consumeMusicPanelRefreshSuppression(handle.guildID)
 		_ = handle.respondDiscordMessageSpec(discordMessageSpec{Embeds: []discordEmbedSpec{{Title: "❌ 오류", Description: musicCommandIdleMessage, Color: musicCommandErrorColor}}, Ephemeral: true}, commandInteractionResponseCreateMessage)
 		return
+	}
+	switch action {
+	case "prev", "next":
+		if snapshotBeforeControl.Current != nil {
+			b.discardMusicPlaybackFailureNotifierForQueueItem(handle.guildID, snapshotBeforeControl.Current.QueueItemID)
+		}
+	case "stop":
+		b.discardMusicPlaybackFailureNotifiersForGuild(handle.guildID)
 	}
 	if deferUpdate {
 		_ = handle.respondDiscordMessageSpec(discordMessageSpec{}, commandInteractionResponseDeferredUpdateMessage)
@@ -627,7 +636,22 @@ func (b *Bot) handleMusicPanelModalSubmit(handle commandInteractionHandle, data 
 	}
 	ctx, cancel := context.WithTimeout(b.musicCommandContext(), musicMetadataTimeout)
 	defer cancel()
-	track, err := b.addMusicTrack(ctx, musicAddTrackRequest{GuildID: handle.guildID, UserID: userID, VoiceChannelID: voiceChannelID, Query: query, Source: "panel_modal"})
+	playbackResultGate := &musicPanelPlaybackResultGate{}
+	track, err := b.addMusicTrack(ctx, musicAddTrackRequest{
+		GuildID:        handle.guildID,
+		UserID:         userID,
+		VoiceChannelID: voiceChannelID,
+		Query:          query,
+		Source:         "panel_modal",
+		PlaybackFailureNotifier: func(track music.Track) {
+			b.registerMusicPlaybackFailureNotifierWithFailureSender(track, handle, data.MessageID, nil, func(spec commandMessageSpec) error {
+				return playbackResultGate.sendFailure(func() error {
+					_, err := b.sendOrUpdateMusicPanelUserEphemeral(handle, data.MessageID, spec)
+					return err
+				})
+			})
+		},
+	})
 	if err != nil {
 		if _, sendErr := b.sendOrUpdateMusicPanelUserEphemeral(handle, data.MessageID, discordMessageSpec{Embeds: []discordEmbedSpec{{Title: "❌ 오류", Description: musicPanelAdmissionErrorMessage(err), Color: musicCommandErrorColor}}, Ephemeral: true}.toCommandMessageSpec()); sendErr != nil {
 			b.logMusicPanelInteractionFailure("url_add_error_ephemeral", handle, nil, sendErr)
@@ -635,7 +659,10 @@ func (b *Bot) handleMusicPanelModalSubmit(handle commandInteractionHandle, data 
 		return
 	}
 	b.refreshMusicPanel(handle.guildID)
-	if _, sendErr := b.sendOrUpdateMusicPanelUserEphemeral(handle, data.MessageID, discordMessageSpec{Embeds: []discordEmbedSpec{{Title: "🎵 대기열 추가", Description: track.Title, Color: musicCommandColor}}, Ephemeral: true}.toCommandMessageSpec()); sendErr != nil {
+	if _, sendErr := playbackResultGate.trySendSuccess(func() error {
+		_, err := b.sendOrUpdateMusicPanelUserEphemeral(handle, data.MessageID, discordMessageSpec{Embeds: []discordEmbedSpec{{Title: "🎵 대기열 추가", Description: musicPanelTrackTitleDescription(track), Color: musicCommandColor}}, Ephemeral: true}.toCommandMessageSpec())
+		return err
+	}); sendErr != nil {
 		b.logMusicPanelInteractionFailure("url_add_success_ephemeral", handle, nil, sendErr)
 	}
 }
@@ -834,7 +861,10 @@ func (b *Bot) logMusicPanelInteractionFailure(action string, handle commandInter
 		panelMessageID = strings.TrimSpace(session.panelMessageID)
 		messageID = strings.TrimSpace(session.messageID)
 	}
-	logger.Error("event=%q action=%q guild_id=%q channel_id=%q user_id=%q panel_message_id=%q message_id=%q session_id=%q error=%q", "music_panel", action, strings.TrimSpace(handle.guildID), strings.TrimSpace(handle.channelID), handle.guildMemberUserID(), panelMessageID, messageID, sessionID, sanitizeMusicCommandErrorForLog(err, ""))
+	message := "event=%q action=%q guild_id=%q channel_id=%q user_id=%q panel_message_id=%q message_id=%q session_id=%q"
+	args := []interface{}{"music_panel", action, strings.TrimSpace(handle.guildID), strings.TrimSpace(handle.channelID), handle.guildMemberUserID(), panelMessageID, messageID, sessionID}
+	message, args = appendMusicOperatorErrorFields(message, args, err, "discord_panel", action)
+	logger.Error(message, args...)
 }
 
 func (b *Bot) handleMusicPanelSearchComponent(handle commandInteractionHandle, data musicPanelComponentData) {
@@ -897,15 +927,35 @@ func (b *Bot) handleMusicPanelSearchConfirm(handle commandInteractionHandle, dat
 		b.logMusicPanelInteractionFailure("confirm_final_update_unavailable", handle, session, fmt.Errorf("interaction original response updater is unavailable"))
 		return
 	}
-	track, err := b.enqueueResolvedMusicTrack(musicAddResolvedTrackRequest{GuildID: handle.guildID, UserID: userID, VoiceChannelID: voiceChannelID, Track: selected, Source: "panel_search_confirm"})
+	playbackResultGate := &musicPanelPlaybackResultGate{}
+	track, err := b.enqueueResolvedMusicTrack(musicAddResolvedTrackRequest{
+		GuildID:        handle.guildID,
+		UserID:         userID,
+		VoiceChannelID: voiceChannelID,
+		Track:          selected,
+		Source:         "panel_search_confirm",
+		PlaybackFailureNotifier: func(track music.Track) {
+			b.registerMusicPlaybackFailureNotifierWithFailureSender(track, handle, session.panelMessageID, nil, func(spec commandMessageSpec) error {
+				return playbackResultGate.sendFailure(func() error {
+					_, err := handle.updateOriginalResponse(spec.toDiscordMessageSpec())
+					return err
+				})
+			})
+		},
+	})
 	if err != nil {
 		spec := discordMessageSpec{Embeds: []discordEmbedSpec{{Title: "❌ 오류", Description: musicPanelAdmissionErrorMessage(err), Color: musicCommandErrorColor}}, Ephemeral: true}
 		_, _ = handle.updateOriginalResponse(spec)
 		return
 	}
 	b.refreshMusicPanel(handle.guildID)
-	spec := discordMessageSpec{Embeds: []discordEmbedSpec{{Title: "🎵 대기열 추가", Description: track.Title, Color: musicCommandColor}}, Ephemeral: true}
-	_, _ = handle.updateOriginalResponse(spec)
+	spec := discordMessageSpec{Embeds: []discordEmbedSpec{{Title: "🎵 대기열 추가", Description: musicPanelTrackTitleDescription(track), Color: musicCommandColor}}, Ephemeral: true}
+	if _, sendErr := playbackResultGate.trySendSuccess(func() error {
+		_, err := handle.updateOriginalResponse(spec)
+		return err
+	}); sendErr != nil {
+		b.logMusicPanelInteractionFailure("confirm_final_update", handle, session, sendErr)
+	}
 }
 
 func (b *Bot) handleMusicPanelSearchChange(handle commandInteractionHandle, data musicPanelComponentData) {
@@ -947,7 +997,7 @@ func (b *Bot) handleMusicPanelSearchCancel(handle commandInteractionHandle, data
 func renderMusicPanelSearchLoadingMessage(query string) discordMessageSpec {
 	description := "새 키워드로 검색하는 중입니다. 잠시만 기다려 주세요."
 	if trimmed := strings.TrimSpace(query); trimmed != "" {
-		description = fmt.Sprintf("검색어: %s\n새 키워드로 검색하는 중입니다. 잠시만 기다려 주세요.", truncateDiscordComponentText(trimmed, 100))
+		description = fmt.Sprintf("검색어: %s\n새 키워드로 검색하는 중입니다. 잠시만 기다려 주세요.", truncateDiscordComponentText(sanitizeMusicPanelDisplayText(trimmed), 100))
 	}
 	return discordMessageSpec{
 		Embeds:     []discordEmbedSpec{{Title: "🔎 검색 중", Description: description, Color: musicCommandColor}},
@@ -958,11 +1008,13 @@ func renderMusicPanelSearchLoadingMessage(query string) discordMessageSpec {
 func renderMusicPanelSearchMessage(session musicPanelSearchSession, searchErr error) discordMessageSpec {
 	if searchErr != nil || len(session.results) == 0 {
 		description := "검색 결과가 없습니다. 다른 키워드로 다시 검색해 주세요."
+		title := "🔎 검색 결과 없음"
 		if searchErr != nil {
+			title = "❌ 오류"
 			description = musicMetadataErrorMessage(searchErr)
 		}
 		return discordMessageSpec{
-			Embeds: []discordEmbedSpec{{Title: "🔎 검색 결과 없음", Description: description, Color: musicCommandErrorColor}},
+			Embeds: []discordEmbedSpec{{Title: title, Description: description, Color: musicCommandErrorColor}},
 			Components: []discordActionRowSpec{{Buttons: []discordButtonSpec{
 				{CustomID: musicPanelSearchChangePrefix + session.id, Label: "키워드 변경", Style: discordButtonStyleSecondary},
 				{CustomID: musicPanelSearchCancelPrefix + session.id, Label: "취소", Style: discordButtonStyleDanger},
@@ -972,18 +1024,18 @@ func renderMusicPanelSearchMessage(session musicPanelSearchSession, searchErr er
 	}
 	options := make([]discordStringSelectOptionSpec, 0, len(session.results))
 	for i, track := range session.results {
-		label := strings.TrimSpace(track.Title)
+		label := sanitizeMusicPanelDisplayText(track.Title)
 		if label == "" {
 			label = "제목 없음"
 		}
 		options = append(options, discordStringSelectOptionSpec{
 			Label:       truncateDiscordComponentText(label, 100),
 			Value:       fmt.Sprintf("%d", i),
-			Description: truncateDiscordComponentText(strings.TrimSpace(strings.Join([]string{track.Duration, track.Uploader}, " ")), 100),
+			Description: truncateDiscordComponentText(sanitizeMusicPanelDisplayText(strings.Join([]string{track.Duration, track.Uploader}, " ")), 100),
 			Default:     i == session.selectedIndex,
 		})
 	}
-	description := fmt.Sprintf("검색어: %s\n아래 목록에서 노래를 선택해 주세요.", session.keyword)
+	description := fmt.Sprintf("검색어: %s\n아래 목록에서 노래를 선택해 주세요.", sanitizeMusicPanelDisplayText(session.keyword))
 	if session.selectedIndex >= 0 && session.selectedIndex < len(session.results) {
 		description = "선택한 곡:\n" + formatMusicTrack(session.results[session.selectedIndex])
 	}
@@ -999,6 +1051,14 @@ func renderMusicPanelSearchMessage(session musicPanelSearchSession, searchErr er
 		},
 		Ephemeral: true,
 	}
+}
+
+func musicPanelTrackTitleDescription(track music.Track) string {
+	title := sanitizeMusicPanelDisplayText(track.Title)
+	if title == "" {
+		return "제목 없음"
+	}
+	return title
 }
 
 func renderMusicPanelSearchStaleMessage() discordMessageSpec {
@@ -1092,6 +1152,9 @@ func (b *Bot) handleMusicPanelQueueAction(handle commandInteractionHandle, data 
 	if !changed {
 		_ = handle.respondDiscordMessageSpec(discordMessageSpec{Embeds: []discordEmbedSpec{{Title: "❌ 오류", Description: musicPanelStaleStateMessage, Color: musicCommandErrorColor}}, Ephemeral: true}, commandInteractionResponseCreateMessage)
 		return
+	}
+	if parts[2] == "remove" {
+		b.discardMusicPlaybackFailureNotifierForQueueItem(handle.guildID, parts[1])
 	}
 	b.refreshMusicPanel(handle.guildID)
 	updated := manager.Snapshot(handle.guildID)

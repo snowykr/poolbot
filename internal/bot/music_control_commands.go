@@ -19,13 +19,17 @@ func (b *Bot) musicSnapshot(guildID string) music.SessionSnapshot {
 }
 
 func formatMusicTrack(track music.Track) string {
-	title := strings.TrimSpace(track.Title)
+	title := sanitizeMusicPanelDisplayText(track.Title)
 	if title == "" {
 		title = "제목 없음"
 	}
-	duration := strings.TrimSpace(track.Duration)
+	duration := sanitizeMusicPanelDisplayText(track.Duration)
 	if duration == "" {
 		return title
 	}
 	return fmt.Sprintf("%s (%s)", title, duration)
+}
+
+func sanitizeMusicPanelDisplayText(value string) string {
+	return redactOperatorErrorDetail(strings.Join(strings.Fields(strings.TrimSpace(value)), " "))
 }

@@ -25,7 +25,7 @@ func (b *Bot) handlePoolBotCommandInvocationHandle(handle commandInteractionHand
 		case "설정":
 			req, err := parseDeleteCommandRequest(invocation.Options)
 			if err != nil {
-				b.followUpWithEmbedHandle(handle, "❌ 오류", err.Error(), 0xED4245)
+				b.followUpWithEmbedHandle(handle, "❌ 오류", commandInputErrorDescription(err), 0xED4245)
 				return
 			}
 
@@ -50,7 +50,7 @@ func (b *Bot) handlePoolBotCommandInvocationHandle(handle commandInteractionHand
 		case "상태":
 			req, err := parseDeleteStatusCommandRequest(invocation.Options, ctx.ChannelID)
 			if err != nil {
-				b.followUpWithEmbedHandle(handle, "❌ 오류", err.Error(), 0xED4245)
+				b.followUpWithEmbedHandle(handle, "❌ 오류", commandInputErrorDescription(err), 0xED4245)
 				return
 			}
 
@@ -64,7 +64,7 @@ func (b *Bot) handlePoolBotCommandInvocationHandle(handle commandInteractionHand
 		case "끄기":
 			req, err := parseDeleteDisableCommandRequest(invocation.Options)
 			if err != nil {
-				b.followUpWithEmbedHandle(handle, "❌ 오류", err.Error(), 0xED4245)
+				b.followUpWithEmbedHandle(handle, "❌ 오류", commandInputErrorDescription(err), 0xED4245)
 				return
 			}
 

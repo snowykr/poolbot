@@ -52,6 +52,7 @@ func (b *Bot) sendOrUpdateMusicPanelUserEphemeral(handle commandInteractionHandl
 	b.registerMusicPanelUserEphemeral(key, handle, message)
 	return message, nil
 }
+
 func (b *Bot) deleteCurrentMusicPanelUserEphemeral(_ commandInteractionHandle, key musicPanelEphemeralKey) (bool, error) {
 	record := b.currentMusicPanelUserEphemeral(key)
 	if record == nil {
@@ -69,7 +70,10 @@ func (b *Bot) deleteCurrentMusicPanelUserEphemeral(_ commandInteractionHandle, k
 
 func (b *Bot) tryUpdateMusicPanelUserEphemeral(handle commandInteractionHandle, key musicPanelEphemeralKey, spec commandMessageSpec) bool {
 	if _, err := b.deleteCurrentMusicPanelUserEphemeral(handle, key); err != nil {
-		logger.Error("event=%q action=%q guild_id=%q user_id=%q panel_message_id=%q error=%q", "music_panel", "panel_ephemeral_delete_previous", key.guildID, key.userID, key.panelMessageID, sanitizeMusicCommandErrorForLog(err, ""))
+		message := "event=%q action=%q guild_id=%q user_id=%q panel_message_id=%q"
+		args := []interface{}{"music_panel", "panel_ephemeral_delete_previous", key.guildID, key.userID, key.panelMessageID}
+		message, args = appendMusicOperatorErrorFields(message, args, err, "discord_panel", "panel_ephemeral_delete_previous")
+		logger.Error(message, args...)
 	}
 	return false
 }
@@ -158,7 +162,10 @@ func (b *Bot) expireMusicPanelUserEphemeral(key musicPanelEphemeralKey, generati
 	}
 	if deleteFn != nil {
 		if err := deleteFn(); err != nil {
-			logger.Error("event=%q action=%q guild_id=%q user_id=%q panel_message_id=%q message_id=%q error=%q", "music_panel", "panel_ephemeral_expire_delete", key.guildID, key.userID, key.panelMessageID, messageID, sanitizeMusicCommandErrorForLog(err, ""))
+			message := "event=%q action=%q guild_id=%q user_id=%q panel_message_id=%q message_id=%q"
+			args := []interface{}{"music_panel", "panel_ephemeral_expire_delete", key.guildID, key.userID, key.panelMessageID, messageID}
+			message, args = appendMusicOperatorErrorFields(message, args, err, "discord_panel", "panel_ephemeral_expire_delete")
+			logger.Error(message, args...)
 		}
 	}
 }

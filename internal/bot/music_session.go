@@ -89,7 +89,7 @@ func (b *Bot) getMusicSessionManager() *music.SessionManager {
 					b.refreshMusicPanel(event.GuildID)
 				}
 			}),
-			music.WithLogCallback(logMusicSessionEvent),
+			music.WithLogCallback(b.handleMusicSessionLogEvent),
 			music.WithRecoverableRetryPolicy(func(guildID, voiceChannelID string) bool {
 				return !b.musicVoiceChannelHasOnlyBots(guildID, voiceChannelID)
 			}),
@@ -118,22 +118,41 @@ func (b *Bot) musicPlaybackTimeoutForTrack(track music.Track) time.Duration {
 	return duration + grace
 }
 
-func logMusicSessionEvent(event music.SessionLogEvent) {
-	errorText := ""
-	if event.Error != nil {
-		errorText = sanitizeMusicCommandErrorForLog(event.Error, event.TrackURL)
+func (b *Bot) handleMusicSessionLogEvent(event music.SessionLogEvent) {
+	logMusicSessionEvent(event)
+	if event.Event != "music_session" {
+		return
 	}
+	switch {
+	case event.Outcome == "failure" && (event.Action == "play_track" || event.Action == "join"):
+		b.notifyMusicPlaybackFailure(event)
+	case event.Action == "play_track" && event.Outcome == "success":
+		b.discardMusicPlaybackFailureNotifierForEvent(event)
+	}
+}
+
+func logMusicSessionEvent(event music.SessionLogEvent) {
 	if event.RetryMetadataPresent {
 		if event.Error != nil || event.Outcome == "failure" {
-			logger.Warn("event=%q action=%q outcome=%q reason=%q guild_id=%q voice_channel_id=%q queue_item_id=%q track_title=%q track_url_fingerprint=%q queue_len=%q history_len=%q clear_queue=%q hidden_pending=%q retry_pending=%q resume_from_ms=%q sent_packets=%q resume_attempt=%q classification=%q error=%q", event.Event, event.Action, event.Outcome, event.Reason, event.GuildID, event.VoiceChannelID, event.QueueItemID, event.TrackTitle, musicQueryFingerprint(event.TrackURL), fmt.Sprintf("%d", event.QueueLen), fmt.Sprintf("%d", event.HistoryLen), fmt.Sprintf("%t", event.ClearQueue), fmt.Sprintf("%t", event.HiddenPending), fmt.Sprintf("%t", event.RetryPending), fmt.Sprintf("%d", event.ResumeFromMS), fmt.Sprintf("%d", event.SentPackets), fmt.Sprintf("%d", event.ResumeAttempt), event.Classification, errorText)
+			message := "event=%q action=%q outcome=%q reason=%q guild_id=%q voice_channel_id=%q queue_item_id=%q track_url_fingerprint=%q queue_len=%q history_len=%q clear_queue=%q hidden_pending=%q retry_pending=%q resume_from_ms=%q sent_packets=%q resume_attempt=%q classification=%q"
+			args := []interface{}{event.Event, event.Action, event.Outcome, event.Reason, event.GuildID, event.VoiceChannelID, event.QueueItemID, musicQueryFingerprint(event.TrackURL), fmt.Sprintf("%d", event.QueueLen), fmt.Sprintf("%d", event.HistoryLen), fmt.Sprintf("%t", event.ClearQueue), fmt.Sprintf("%t", event.HiddenPending), fmt.Sprintf("%t", event.RetryPending), fmt.Sprintf("%d", event.ResumeFromMS), fmt.Sprintf("%d", event.SentPackets), fmt.Sprintf("%d", event.ResumeAttempt), event.Classification}
+			if event.Error != nil {
+				message, args = appendMusicOperatorErrorFields(message, args, event.Error, "music_playback", "session_event", event.TrackURL, event.TrackTitle)
+			}
+			logger.Warn(message, args...)
 			return
 		}
-		logger.Info("event=%q action=%q outcome=%q reason=%q guild_id=%q voice_channel_id=%q queue_item_id=%q track_title=%q track_url_fingerprint=%q queue_len=%q history_len=%q clear_queue=%q hidden_pending=%q retry_pending=%q resume_from_ms=%q sent_packets=%q resume_attempt=%q classification=%q error=%q", event.Event, event.Action, event.Outcome, event.Reason, event.GuildID, event.VoiceChannelID, event.QueueItemID, event.TrackTitle, musicQueryFingerprint(event.TrackURL), fmt.Sprintf("%d", event.QueueLen), fmt.Sprintf("%d", event.HistoryLen), fmt.Sprintf("%t", event.ClearQueue), fmt.Sprintf("%t", event.HiddenPending), fmt.Sprintf("%t", event.RetryPending), fmt.Sprintf("%d", event.ResumeFromMS), fmt.Sprintf("%d", event.SentPackets), fmt.Sprintf("%d", event.ResumeAttempt), event.Classification, errorText)
+		logger.Info("event=%q action=%q outcome=%q reason=%q guild_id=%q voice_channel_id=%q queue_item_id=%q track_url_fingerprint=%q queue_len=%q history_len=%q clear_queue=%q hidden_pending=%q retry_pending=%q resume_from_ms=%q sent_packets=%q resume_attempt=%q classification=%q", event.Event, event.Action, event.Outcome, event.Reason, event.GuildID, event.VoiceChannelID, event.QueueItemID, musicQueryFingerprint(event.TrackURL), fmt.Sprintf("%d", event.QueueLen), fmt.Sprintf("%d", event.HistoryLen), fmt.Sprintf("%t", event.ClearQueue), fmt.Sprintf("%t", event.HiddenPending), fmt.Sprintf("%t", event.RetryPending), fmt.Sprintf("%d", event.ResumeFromMS), fmt.Sprintf("%d", event.SentPackets), fmt.Sprintf("%d", event.ResumeAttempt), event.Classification)
 		return
 	}
 	if event.Error != nil || event.Outcome == "failure" {
-		logger.Warn("event=%q action=%q outcome=%q reason=%q guild_id=%q voice_channel_id=%q queue_item_id=%q track_title=%q track_url_fingerprint=%q queue_len=%q history_len=%q clear_queue=%q hidden_pending=%q retry_pending=%q error=%q", event.Event, event.Action, event.Outcome, event.Reason, event.GuildID, event.VoiceChannelID, event.QueueItemID, event.TrackTitle, musicQueryFingerprint(event.TrackURL), fmt.Sprintf("%d", event.QueueLen), fmt.Sprintf("%d", event.HistoryLen), fmt.Sprintf("%t", event.ClearQueue), fmt.Sprintf("%t", event.HiddenPending), fmt.Sprintf("%t", event.RetryPending), errorText)
+		message := "event=%q action=%q outcome=%q reason=%q guild_id=%q voice_channel_id=%q queue_item_id=%q track_url_fingerprint=%q queue_len=%q history_len=%q clear_queue=%q hidden_pending=%q retry_pending=%q"
+		args := []interface{}{event.Event, event.Action, event.Outcome, event.Reason, event.GuildID, event.VoiceChannelID, event.QueueItemID, musicQueryFingerprint(event.TrackURL), fmt.Sprintf("%d", event.QueueLen), fmt.Sprintf("%d", event.HistoryLen), fmt.Sprintf("%t", event.ClearQueue), fmt.Sprintf("%t", event.HiddenPending), fmt.Sprintf("%t", event.RetryPending)}
+		if event.Error != nil {
+			message, args = appendMusicOperatorErrorFields(message, args, event.Error, "music_playback", "session_event", event.TrackURL, event.TrackTitle)
+		}
+		logger.Warn(message, args...)
 		return
 	}
-	logger.Info("event=%q action=%q outcome=%q reason=%q guild_id=%q voice_channel_id=%q queue_item_id=%q track_title=%q track_url_fingerprint=%q queue_len=%q history_len=%q clear_queue=%q hidden_pending=%q retry_pending=%q error=%q", event.Event, event.Action, event.Outcome, event.Reason, event.GuildID, event.VoiceChannelID, event.QueueItemID, event.TrackTitle, musicQueryFingerprint(event.TrackURL), fmt.Sprintf("%d", event.QueueLen), fmt.Sprintf("%d", event.HistoryLen), fmt.Sprintf("%t", event.ClearQueue), fmt.Sprintf("%t", event.HiddenPending), fmt.Sprintf("%t", event.RetryPending), errorText)
+	logger.Info("event=%q action=%q outcome=%q reason=%q guild_id=%q voice_channel_id=%q queue_item_id=%q track_url_fingerprint=%q queue_len=%q history_len=%q clear_queue=%q hidden_pending=%q retry_pending=%q", event.Event, event.Action, event.Outcome, event.Reason, event.GuildID, event.VoiceChannelID, event.QueueItemID, musicQueryFingerprint(event.TrackURL), fmt.Sprintf("%d", event.QueueLen), fmt.Sprintf("%d", event.HistoryLen), fmt.Sprintf("%t", event.ClearQueue), fmt.Sprintf("%t", event.HiddenPending), fmt.Sprintf("%t", event.RetryPending))
 }

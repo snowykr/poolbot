@@ -8,7 +8,6 @@ import (
 )
 
 func TestSessionLogHiddenPendingRetryDiagnosticsExposeRetrySlot(t *testing.T) {
-	// Given
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
 	lifecycle := &recordingLifecycle{}
@@ -31,20 +30,17 @@ func TestSessionLogHiddenPendingRetryDiagnosticsExposeRetrySlot(t *testing.T) {
 		t.Fatalf("enqueue returned error: %v", err)
 	}
 
-	// When
 	mustStartTrack(ctx, t, started, "first")
 	event := waitSessionLog(ctx, t, logged, func(event SessionLogEvent) bool {
 		return event.Reason == "recoverable_voice_transport"
 	})
 
-	// Then
 	if !event.HiddenPending || !event.RetryPending {
 		t.Fatalf("retry diagnostics = hidden:%t retry:%t, want true/true", event.HiddenPending, event.RetryPending)
 	}
 }
 
 func TestSessionLogRetryPendingTerminalClearDiagnosticsExposeHiddenSlot(t *testing.T) {
-	// Given
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
 	lifecycle := &retryBlockingDisconnectLifecycle{disconnectStarted: make(chan struct{}), releaseDisconnect: make(chan struct{})}
@@ -68,7 +64,6 @@ func TestSessionLogRetryPendingTerminalClearDiagnosticsExposeHiddenSlot(t *testi
 		t.Fatal("timed out waiting for hidden retry disconnect gap")
 	}
 
-	// When
 	if !manager.RequestStop("guild-1") {
 		t.Fatal("RequestStop returned false during hidden retry gap")
 	}
@@ -77,7 +72,6 @@ func TestSessionLogRetryPendingTerminalClearDiagnosticsExposeHiddenSlot(t *testi
 		return event.Action == "terminal_clear" && event.Reason == "session_terminal"
 	})
 
-	// Then
 	if !event.HiddenPending || !event.RetryPending {
 		t.Fatalf("terminal diagnostics = hidden:%t retry:%t, want true/true", event.HiddenPending, event.RetryPending)
 	}

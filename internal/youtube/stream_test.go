@@ -3,7 +3,10 @@ package youtube
 import (
 	"context"
 	"errors"
+	"io"
 	"os/exec"
+	"regexp"
+	"strings"
 	"testing"
 	"time"
 )
@@ -105,5 +108,137 @@ func TestStreamPipeCloseKillsHungProcess(t *testing.T) {
 	err = pipe.Close()
 	if err == nil {
 		t.Fatal("expected Close to report forced process shutdown")
+	}
+}
+
+func TestStreamCommandErrorPreservesForcedProcessSentinel(t *testing.T) {
+	err := newStreamCommandError("close", "", ErrStreamProcessForced)
+
+	if !errors.Is(err, ErrStreamProcessForced) {
+		t.Fatalf("StreamCommandError = %v, want ErrStreamProcessForced", err)
+	}
+}
+
+func TestYouTubeStreamStartSafeDiagnosticPreservesCauseWithoutSecrets(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	_, err := StartStream(ctx, StreamCommand{
+		Binary:       "/tmp/poolbot/SECRET_ID/missing-yt-dlp",
+		Args:         []string{"https://youtu.be/SECRET_ID?token=SIDE TOKEN"},
+		CloseTimeout: 20 * time.Millisecond,
+	})
+
+	assertYouTubeStreamSafeDiagnostic(t, err, "yt-dlp command failed", "")
+}
+
+func TestYouTubeStreamReadSafeDiagnosticPreservesCauseWithoutSecrets(t *testing.T) {
+	raw := "read failed: proxy route failed status 502 for https://music.youtube.com/watch?v=SECRET_ID&token=SIDE TOKEN at /tmp/poolbot/private title=private song title"
+	pipe := &StreamPipe{stdout: failingStreamReadCloser{err: errors.New(raw)}}
+
+	_, err := pipe.Read(make([]byte, 16))
+
+	assertYouTubeStreamSafeDiagnostic(t, err, "proxy route failed", "502")
+}
+
+func TestYouTubeStreamCloseSafeDiagnosticPreservesCauseWithoutSecrets(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	pipe, err := StartStream(ctx, StreamCommand{
+		Binary:       "/bin/sh",
+		Args:         []string{"-c", "exit 7"},
+		CloseTimeout: 200 * time.Millisecond,
+		CommandContext: func(ctx context.Context, name string, args ...string) *exec.Cmd {
+			return exec.CommandContext(ctx, name, args...)
+		},
+	})
+	if err != nil {
+		t.Fatalf("StartStream returned error: %v", err)
+	}
+
+	err = pipe.Close()
+
+	assertYouTubeStreamSafeDiagnostic(t, err, "yt-dlp command failed", "")
+}
+
+func TestYouTubeStreamCloseSafeDiagnosticPreservesStderrCauseWithoutSecrets(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	raw := "proxy route failed status 400 for https://music.youtube.com/watch?v=SECRET_ID&token=SIDE TOKEN at /tmp/poolbot/private title=private song title"
+
+	pipe, err := StartStream(ctx, StreamCommand{
+		Binary:       "/bin/sh",
+		Args:         []string{"-c", "printf '%s\\n' \"$1\" >&2; printf x; sleep 30", "sh", raw},
+		CloseTimeout: 200 * time.Millisecond,
+		CommandContext: func(ctx context.Context, name string, args ...string) *exec.Cmd {
+			return exec.CommandContext(ctx, name, args...)
+		},
+	})
+	if err != nil {
+		t.Fatalf("StartStream returned error: %v", err)
+	}
+	_, err = pipe.Read(make([]byte, 1))
+	if err != nil {
+		t.Fatalf("Read synchronization byte: %v", err)
+	}
+
+	err = pipe.Close()
+
+	assertYouTubeStreamSafeDiagnostic(t, err, "proxy route failed", "400")
+}
+
+type failingStreamReadCloser struct {
+	err error
+}
+
+func (r failingStreamReadCloser) Read([]byte) (int, error) {
+	return 0, r.err
+}
+
+func (r failingStreamReadCloser) Close() error {
+	return nil
+}
+
+func assertYouTubeStreamSafeDiagnostic(t *testing.T, err error, wantDetail, wantStatus string) {
+	t.Helper()
+	if err == nil {
+		t.Fatal("stream diagnostic error is nil")
+	}
+	var diagnostic interface {
+		SafeDetail() string
+		Fingerprint() string
+		StatusCode() string
+	}
+	if !errors.As(err, &diagnostic) {
+		t.Fatalf("stream error type = %T, want StreamCommandError", err)
+	}
+	if !strings.Contains(diagnostic.SafeDetail(), wantDetail) {
+		t.Fatalf("SafeDetail = %q, want %q", diagnostic.SafeDetail(), wantDetail)
+	}
+	if diagnostic.Fingerprint() == "" {
+		t.Fatal("Fingerprint is empty")
+	}
+	if !regexp.MustCompile(`^sha256:[0-9a-f]{16}$`).MatchString(diagnostic.Fingerprint()) {
+		t.Fatalf("Fingerprint = %q, want sha256:<16 lowercase hex>", diagnostic.Fingerprint())
+	}
+	if wantStatus != "" && diagnostic.StatusCode() != wantStatus {
+		t.Fatalf("StatusCode = %q, want %q", diagnostic.StatusCode(), wantStatus)
+	}
+	for _, forbidden := range []string{
+		"SECRET_ID",
+		"SIDE TOKEN",
+		"private song title",
+		"token@proxy",
+		"/tmp/poolbot",
+		"https://music.youtube.com",
+		"https://youtu.be",
+	} {
+		if strings.Contains(diagnostic.SafeDetail(), forbidden) || strings.Contains(err.Error(), forbidden) {
+			t.Fatal("stream diagnostic leaked forbidden value")
+		}
+	}
+	if errors.Is(err, io.EOF) {
+		t.Fatalf("stream diagnostic unexpectedly wraps io.EOF: %v", err)
 	}
 }

@@ -12,16 +12,14 @@ import (
 func renderMusicPanelMessageWithConfig(snapshot music.SessionSnapshot) discordMessageSpec {
 	embed := discordEmbedSpec{Title: "🎵 음악", Description: "현재 재생 중인 음악이 없습니다.", Color: musicCommandColor}
 	if snapshot.Current != nil {
-		embed.Title = nonEmpty(snapshot.Current.Title, "🎵 음악")
+		embed.Title = "🎵 음악"
 		embed.Description = "현재 재생 중"
-		embed.URL = snapshot.Current.URL
-		embed.Thumbnail = snapshot.Current.Thumbnail
 		if snapshot.Paused {
 			embed.Description = "일시정지됨"
 		}
 		embed.Fields = []discordEmbedFieldSpec{
-			{Name: "길이", Value: nonEmpty(snapshot.Current.Duration, "알 수 없음"), Inline: true},
-			{Name: "업로더", Value: nonEmpty(snapshot.Current.Uploader, "알 수 없음"), Inline: true},
+			{Name: "길이", Value: nonEmpty(sanitizeMusicPanelDisplayText(snapshot.Current.Duration), "알 수 없음"), Inline: true},
+			{Name: "정보", Value: "비공개", Inline: true},
 			{Name: "신청자", Value: requesterMention(snapshot.Current.RequestedByID, snapshot.Current.RequestedBy), Inline: true},
 			{Name: "대기열", Value: fmt.Sprintf("%d곡", len(snapshot.Queue)), Inline: true},
 			{Name: "시작 시간", Value: formatMusicPanelTime(snapshot.CurrentStartedAt), Inline: true},
@@ -49,8 +47,8 @@ func renderMusicPanelMessageWithConfig(snapshot music.SessionSnapshot) discordMe
 		if len(selectSpec.Options) >= 25 {
 			break
 		}
-		value := fmt.Sprintf("%d:%s", snapshot.QueueGeneration, nonEmpty(track.QueueItemID, track.URL))
-		label := fmt.Sprintf("%d. %s", i+1, nonEmpty(track.Title, track.URL))
+		value := fmt.Sprintf("%d:%s", snapshot.QueueGeneration, nonEmpty(track.QueueItemID, fmt.Sprintf("queue-%d", i+1)))
+		label := fmt.Sprintf("%d. 대기열 항목", i+1)
 		selectSpec.Options = append(selectSpec.Options, discordStringSelectOptionSpec{Label: truncateDiscordText(label, 100), Value: truncateDiscordText(value, 100), Description: truncateDiscordText(queueOptionDescription(track), 100)})
 	}
 	if len(selectSpec.Options) == 0 {
@@ -84,10 +82,10 @@ func requesterMention(id, fallback string) string {
 	if strings.TrimSpace(id) != "" {
 		return "<@" + strings.TrimSpace(id) + ">"
 	}
-	return nonEmpty(fallback, "알 수 없음")
+	return nonEmpty(sanitizeMusicPanelDisplayText(fallback), "알 수 없음")
 }
 func queueOptionDescription(track music.Track) string {
-	return strings.TrimSpace(strings.Join([]string{track.Duration, track.Uploader, track.RequestedBy}, " "))
+	return sanitizeMusicPanelDisplayText(strings.TrimSpace(strings.Join([]string{track.Duration, track.RequestedBy}, " ")))
 }
 func truncateDiscordText(value string, limit int) string {
 	if limit <= 0 || utf8.RuneCountInString(value) <= limit {

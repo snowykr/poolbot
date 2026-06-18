@@ -70,6 +70,7 @@ type SessionLogEvent struct {
 	Reason               string
 	GuildID              string
 	VoiceChannelID       string
+	RequestedByID        string
 	QueueItemID          string
 	TrackTitle           string
 	TrackURL             string
@@ -304,6 +305,7 @@ func (m *SessionManager) playLoop(ctx context.Context, guildID string, session *
 			Outcome:        "start",
 			GuildID:        guildID,
 			VoiceChannelID: track.VoiceChannelID,
+			RequestedByID:  track.RequestedByID,
 			QueueItemID:    track.QueueItemID,
 			TrackTitle:     track.Title,
 			TrackURL:       track.URL,
@@ -328,6 +330,7 @@ func (m *SessionManager) playLoop(ctx context.Context, guildID string, session *
 				Reason:         "join_error",
 				GuildID:        guildID,
 				VoiceChannelID: track.VoiceChannelID,
+				RequestedByID:  track.RequestedByID,
 				QueueItemID:    track.QueueItemID,
 				TrackTitle:     track.Title,
 				TrackURL:       track.URL,
@@ -370,6 +373,7 @@ func (m *SessionManager) playLoop(ctx context.Context, guildID string, session *
 			Outcome:        "start",
 			GuildID:        guildID,
 			VoiceChannelID: track.VoiceChannelID,
+			RequestedByID:  track.RequestedByID,
 			QueueItemID:    track.QueueItemID,
 			TrackTitle:     track.Title,
 			TrackURL:       track.URL,
@@ -435,6 +439,7 @@ func (m *SessionManager) playLoop(ctx context.Context, guildID string, session *
 				Reason:               "recoverable_voice_transport",
 				GuildID:              guildID,
 				VoiceChannelID:       track.VoiceChannelID,
+				RequestedByID:        track.RequestedByID,
 				QueueItemID:          track.QueueItemID,
 				TrackTitle:           track.Title,
 				TrackURL:             track.URL,
@@ -469,6 +474,7 @@ func (m *SessionManager) playLoop(ctx context.Context, guildID string, session *
 				Reason:               "recoverable_voice_transport_retry_blocked",
 				GuildID:              guildID,
 				VoiceChannelID:       track.VoiceChannelID,
+				RequestedByID:        track.RequestedByID,
 				QueueItemID:          track.QueueItemID,
 				TrackTitle:           track.Title,
 				TrackURL:             track.URL,
@@ -516,6 +522,7 @@ func (m *SessionManager) playLoop(ctx context.Context, guildID string, session *
 				Reason:         "playback_error",
 				GuildID:        guildID,
 				VoiceChannelID: track.VoiceChannelID,
+				RequestedByID:  track.RequestedByID,
 				QueueItemID:    track.QueueItemID,
 				TrackTitle:     track.Title,
 				TrackURL:       track.URL,
@@ -554,6 +561,7 @@ func (m *SessionManager) playLoop(ctx context.Context, guildID string, session *
 				Outcome:        "success",
 				GuildID:        guildID,
 				VoiceChannelID: track.VoiceChannelID,
+				RequestedByID:  track.RequestedByID,
 				QueueItemID:    track.QueueItemID,
 				TrackTitle:     track.Title,
 				TrackURL:       track.URL,
@@ -737,10 +745,7 @@ func (s *guildSession) setCurrentTimingLocked(now func() time.Time, attempt play
 	track := attempt.Track
 	if !track.IsLive {
 		if duration, ok := TrackDuration(track.Duration); ok {
-			remaining := duration - time.Duration(attempt.ResumeMS)*time.Millisecond
-			if remaining < 0 {
-				remaining = 0
-			}
+			remaining := max(duration-time.Duration(attempt.ResumeMS)*time.Millisecond, 0)
 			estimatedEndAt = startedAt.Add(remaining)
 		}
 	}
