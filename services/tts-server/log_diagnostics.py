@@ -131,6 +131,16 @@ def redact_credential_words(detail: str) -> str:
         if is_safe_credential_status(next_field) or credential_label_span(
             fields, next_index
         ):
+            if (
+                is_safe_credential_status(next_field)
+                and next_index + 2 < len(fields)
+                and is_auth_scheme(fields[next_index + 1])
+            ):
+                redacted.extend(
+                    (*label_fields, next_field, fields[next_index + 1], "<redacted>")
+                )
+                index = next_index + 3
+                continue
             redacted.extend(label_fields)
             index = next_index
             continue
@@ -203,7 +213,12 @@ def is_credential_connector(field: str) -> bool:
 
 
 def is_safe_credential_status(field: str) -> bool:
-    return clean_credential_word(field) in {"failed", "expired", "required"}
+    return clean_credential_word(field) in {
+        "challenge",
+        "failed",
+        "expired",
+        "required",
+    }
 
 
 def error_class_for(exc: BaseException) -> str:

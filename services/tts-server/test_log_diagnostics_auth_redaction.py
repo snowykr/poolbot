@@ -129,6 +129,38 @@ class LogDiagnosticsAuthRedactionTest(unittest.TestCase):
 
         self.assertEqual(raw, diagnostic["error_detail"])
 
+    def test_safe_error_diagnostic_redacts_auth_schemes_after_status_words(
+        self,
+    ) -> None:
+        raw = (
+            "provider failed authorization failed Bearer AUTHFAILED "
+            "Proxy-Authenticate challenge Basic PROXYCHALLENGE "
+            "WWW-Authenticate challenge Bearer WWWCHALLENGE "
+            "safe cause preserved"
+        )
+
+        diagnostic = app_module.safe_error_diagnostic(
+            app_module.ProviderFailureError(raw),
+            operation="synthesize",
+            fallback="provider failure",
+        )
+        detail = diagnostic["error_detail"]
+
+        self.assertIn("provider failed", detail)
+        self.assertIn("authorization failed Bearer <redacted>", detail)
+        self.assertIn("Proxy-Authenticate challenge Basic <redacted>", detail)
+        self.assertIn("WWW-Authenticate challenge Bearer <redacted>", detail)
+        self.assertIn("safe cause preserved", detail)
+        for forbidden in (
+            "AUTHFAILED",
+            "PROXYCHALLENGE",
+            "WWWCHALLENGE",
+            "Bearer AUTHFAILED",
+            "Basic PROXYCHALLENGE",
+            "Bearer WWWCHALLENGE",
+        ):
+            self.assertNotIn(forbidden, detail)
+
     def test_safe_error_diagnostic_redacts_digest_authorization_challenges(
         self,
     ) -> None:

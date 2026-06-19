@@ -124,7 +124,19 @@ func redactOperatorCredentialWords(detail string) string {
 			continue
 		}
 
-		if isSafeOperatorCredentialStatus(next) || operatorCredentialLabelSpan(fields, nextIndex) > 0 {
+		if isSafeOperatorCredentialStatus(next) {
+			if nextIndex+2 < len(fields) && isOperatorAuthScheme(fields[nextIndex+1]) {
+				out = append(out, labelFields...)
+				out = append(out, next, fields[nextIndex+1], "<redacted>")
+				index = nextIndex + 3
+				continue
+			}
+			out = append(out, labelFields...)
+			index = nextIndex
+			continue
+		}
+
+		if operatorCredentialLabelSpan(fields, nextIndex) > 0 {
 			out = append(out, labelFields...)
 			index = nextIndex
 			continue
@@ -188,7 +200,7 @@ func isOperatorCredentialConnector(field string) bool {
 
 func isSafeOperatorCredentialStatus(field string) bool {
 	switch cleanOperatorCredentialWord(field) {
-	case "failed", "expired", "required":
+	case "challenge", "failed", "expired", "required":
 		return true
 	default:
 		return false
