@@ -31,7 +31,7 @@ SENSITIVE_COOKIE_HEADER_RE: Final[re.Pattern[str]] = re.compile(
 SENSITIVE_COLON_SECRET_RE: Final[re.Pattern[str]] = re.compile(
     r"(?i)\b(?:access[_-]?token|api[_-]?key|auth|"
     + r"password|proxy|refresh[_-]?token|secret|token)[\w.-]*\s*:\s*"
-    + r"[^\s;]+"
+    + r"(?:(?:bearer|basic)\s+)?[^\s;]+"
 )
 SENSITIVE_AUTH_CHALLENGE_ASSIGNMENT_RE: Final[re.Pattern[str]] = re.compile(
     r"(?i)\b(?:auth|(?:proxy-)?(?:authorization|authenticate)|www-authenticate)"

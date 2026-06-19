@@ -28,7 +28,7 @@ var (
 	operatorLogAuthTokenChallengePattern  = regexp.MustCompile(`(?i)\b((?:proxy-)?authenticate|www-authenticate)\s*:\s*(?:(?:bearer|basic)\s+)?[^\s;]+`)
 	operatorLogHeaderColonPattern         = regexp.MustCompile(`(?i)\b((?:proxy-)?authorization|auth)\s*:\s*(?:(?:bearer|basic)\s+)?[^\s;]+`)
 	operatorLogCookieColonPattern         = regexp.MustCompile(`(?i)\b(cookie)\s*:\s*[^;\s]+(?:\s*;\s*[^;\s]+)*`)
-	operatorLogSecretColonPattern         = regexp.MustCompile(`(?i)\b(access[_-]?token|api[_-]?key|password|proxy|refresh[_-]?token|secret|token)\s*:\s*[^\s;]+`)
+	operatorLogSecretColonPattern         = regexp.MustCompile(`(?i)\b(access[_-]?token|api[_-]?key|password|proxy|refresh[_-]?token|secret|token)\s*:\s*(?:(?:bearer|basic)\s+)?[^\s;]+`)
 	operatorLogURLUserinfoPattern         = regexp.MustCompile(`(?i)\b([a-z][a-z0-9+.-]*://)[^\s/@]+(?::[^\s/@]+)?@([^\s"']+)`)
 	operatorLogProxyCredsPattern          = regexp.MustCompile(`(?i)\b[[:alnum:]_.%+-]+@proxy[[:alnum:].:-]*`)
 )
