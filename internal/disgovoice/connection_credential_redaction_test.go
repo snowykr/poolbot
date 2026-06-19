@@ -26,6 +26,18 @@ func TestVoiceTransportSafeErrorDetailRedactsCredentialForms(t *testing.T) {
 			leaked: "APIKEYSECRET",
 		},
 		{
+			name:   "api key whitespace basic scheme",
+			raw:    "dial failed api key Basic APIKEYSCHEMESECRET safe",
+			want:   "dial failed api key Basic <redacted> safe",
+			leaked: "APIKEYSCHEMESECRET",
+		},
+		{
+			name:   "api key scheme followed by password label",
+			raw:    "dial failed api key Basic password PASSSECRET safe",
+			want:   "dial failed api key Basic password <redacted> safe",
+			leaked: "PASSSECRET",
+		},
+		{
 			name:   "api key spaced assignment",
 			raw:    "dial failed api key = APIKEYSECRET safe",
 			want:   "dial failed api key = <redacted> safe",
@@ -48,6 +60,18 @@ func TestVoiceTransportSafeErrorDetailRedactsCredentialForms(t *testing.T) {
 			raw:    "dial failed token is ALPHAONLY safe",
 			want:   "dial failed token is <redacted> safe",
 			leaked: "ALPHAONLY",
+		},
+		{
+			name:   "token connector bearer scheme",
+			raw:    "dial failed token is Bearer TOKENSCHEMESECRET safe",
+			want:   "dial failed token is Bearer <redacted> safe",
+			leaked: "TOKENSCHEMESECRET",
+		},
+		{
+			name:   "token connector scheme followed by password label",
+			raw:    "dial failed token is Bearer password PASSSECRET safe",
+			want:   "dial failed token is Bearer password <redacted> safe",
+			leaked: "PASSSECRET",
 		},
 		{
 			name:   "token was connector",

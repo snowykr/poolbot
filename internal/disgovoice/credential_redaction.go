@@ -20,7 +20,13 @@ func voiceTransportRedactCredentialWords(detail string) string {
 		labelFields := fields[index : index+labelSpan]
 		nextIndex := index + labelSpan
 		next := fields[nextIndex]
-		if voiceTransportAuthCredentialLabel(fields[index]) && voiceTransportAuthScheme(next) && nextIndex+1 < len(fields) {
+		if voiceTransportAuthScheme(next) && nextIndex+1 < len(fields) {
+			if voiceTransportCredentialLabelSpan(fields, nextIndex+1) > 0 {
+				out = append(out, labelFields...)
+				out = append(out, next)
+				index = nextIndex + 1
+				continue
+			}
 			out = append(out, labelFields...)
 			out = append(out, next, "<redacted>")
 			index = nextIndex + 2
@@ -28,7 +34,13 @@ func voiceTransportRedactCredentialWords(detail string) string {
 		}
 
 		if voiceTransportCredentialConnector(next) && nextIndex+1 < len(fields) {
-			if voiceTransportAuthCredentialLabel(fields[index]) && voiceTransportAuthScheme(fields[nextIndex+1]) && nextIndex+2 < len(fields) {
+			if voiceTransportAuthScheme(fields[nextIndex+1]) && nextIndex+2 < len(fields) {
+				if voiceTransportCredentialLabelSpan(fields, nextIndex+2) > 0 {
+					out = append(out, labelFields...)
+					out = append(out, next, fields[nextIndex+1])
+					index = nextIndex + 2
+					continue
+				}
 				out = append(out, labelFields...)
 				out = append(out, next, fields[nextIndex+1], "<redacted>")
 				index = nextIndex + 3
