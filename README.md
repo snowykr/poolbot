@@ -287,6 +287,9 @@ PY
 # Sidecar runtime QA (GitHub CI runs the commands below; the voice-specific /readyz poll above is an additional local verification step)
 docker compose exec -T poolbot_tts python /app/test_readyz_unit.py
 docker compose exec -T poolbot_tts python -m unittest discover -s /app -p 'test_app.py'
+docker compose exec -T poolbot_tts python -m unittest discover -s /app -p 'test_log_diagnostics*.py'
+docker compose exec -T poolbot_tts python -m unittest discover -s /app -p 'test_streaming_unit.py'
+docker compose exec -T poolbot_tts python -m unittest discover -s /app -p 'test_volume.py'
 
 # Optional manual live synth smoke check (requires outbound network to Edge/gTTS providers)
 docker compose exec -T poolbot_tts python /app/test_app.py
@@ -580,7 +583,7 @@ PoolBot 자신을 선택하면 PoolBot이 음성 채널에 참여하여 TTS를 �
 /풀봇 음악 채널 채널:[채널 선택]
 ```
 
-선택한 길드 텍스트 채널을 `music_channels`에 저장합니다. 현재 이 명령은 채널 등록만 수행하며, 등록된 채널의 일반 메시지를 자동으로 음악 명령처럼 소비하지 않습니다.
+선택한 길드 텍스트 채널을 `music_channels`에 저장합니다. 등록된 음악 채널에서는 사용자가 보낸 YouTube 영상 URL 일반 메시지도 음악 추가 요청으로 소비합니다. 플레이리스트 전용 링크, 라이브 영상, 지역 제한 등 재생할 수 없는 링크는 대기열에 넣지 않고 같은 채널에 안전한 안내 메시지를 남깁니다.
 
 **음악 재생/제어 (임베드 음악 패널):**
 

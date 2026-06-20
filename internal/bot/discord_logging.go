@@ -2,6 +2,7 @@ package bot
 
 import (
 	"context"
+	stdErrors "errors"
 	"fmt"
 	"log/slog"
 	"strings"
@@ -10,17 +11,27 @@ import (
 )
 
 func newDisgoLogger(level string) *slog.Logger {
-	return slog.New(poolbotDisgoLogHandler{minLevel: discordSlogLevel(level)})
+	return newDisgoLoggerWithVoiceGatewayCloseObserver(level, nil)
 }
 
+func newDisgoLoggerWithVoiceGatewayCloseObserver(level string, observer voiceGatewayCloseLogObserver) *slog.Logger {
+	return slog.New(poolbotDisgoLogHandler{
+		minLevel:                  discordSlogLevel(level),
+		voiceGatewayCloseObserver: observer,
+	})
+}
+
+type voiceGatewayCloseLogObserver func(reconnect bool, err error)
+
 type poolbotDisgoLogHandler struct {
-	minLevel slog.Level
-	fields   []string
-	groups   []string
+	minLevel                  slog.Level
+	voiceGatewayCloseObserver voiceGatewayCloseLogObserver
+	fields                    []string
+	groups                    []string
 }
 
 func (h poolbotDisgoLogHandler) Enabled(_ context.Context, level slog.Level) bool {
-	return level >= h.minLevel
+	return level >= h.minLevel || (h.voiceGatewayCloseObserver != nil && level >= slog.LevelWarn)
 }
 
 func (h poolbotDisgoLogHandler) Handle(_ context.Context, record slog.Record) error {
@@ -29,14 +40,66 @@ func (h poolbotDisgoLogHandler) Handle(_ context.Context, record slog.Record) er
 		return nil
 	}
 
-	fields := h.formatAttrs(record)
+	h.observeVoiceGatewayCloseLog(message, record)
+
+	if record.Level < h.minLevel {
+		return nil
+	}
+
+	displayMessage := sanitizeDiscordDependencyLogMessage(message)
+	fields := h.formatAttrs(record, message)
 	if fields != "" {
-		message = message + " " + fields
+		displayMessage = displayMessage + " " + fields
 	}
 
 	level := discordLogLevelName(discordLogLevelForSlog(record.Level))
-	logger.LogUnfiltered(level, "disgo[%s] %s", level, message)
+	logger.LogUnfiltered(level, "disgo[%s] %s", level, displayMessage)
 	return nil
+}
+
+func (h poolbotDisgoLogHandler) observeVoiceGatewayCloseLog(message string, record slog.Record) {
+	if h.voiceGatewayCloseObserver == nil || !isDiscordGatewayCloseDiagnosticMessage(message) {
+		return
+	}
+
+	reconnect, ok := recordBoolAttr(record, "reconnect")
+	if !ok {
+		return
+	}
+
+	h.voiceGatewayCloseObserver(reconnect, sanitizedVoiceGatewayCloseLogError(record))
+}
+
+func recordBoolAttr(record slog.Record, key string) (bool, bool) {
+	var value bool
+	var found bool
+	record.Attrs(func(attr slog.Attr) bool {
+		attr.Value = attr.Value.Resolve()
+		if attr.Key == key && attr.Value.Kind() == slog.KindBool {
+			value = attr.Value.Bool()
+			found = true
+			return false
+		}
+		return true
+	})
+	return value, found
+}
+
+func sanitizedVoiceGatewayCloseLogError(record slog.Record) error {
+	hasCloseDetail := false
+	record.Attrs(func(attr slog.Attr) bool {
+		switch attr.Key {
+		case "code", "error", "err":
+			hasCloseDetail = true
+			return false
+		default:
+			return true
+		}
+	})
+	if !hasCloseDetail {
+		return nil
+	}
+	return stdErrors.New("gateway close received")
 }
 
 func (h poolbotDisgoLogHandler) WithAttrs(attrs []slog.Attr) slog.Handler {
@@ -57,13 +120,43 @@ func (h poolbotDisgoLogHandler) WithGroup(name string) slog.Handler {
 	return next
 }
 
-func (h poolbotDisgoLogHandler) formatAttrs(record slog.Record) string {
+func (h poolbotDisgoLogHandler) formatAttrs(record slog.Record, message string) string {
+	if isDiscordGatewayCloseDiagnosticMessage(message) {
+		return strings.Join(formatDiscordGatewayCloseAttrs(record), " ")
+	}
+
 	fields := append([]string(nil), h.fields...)
 	record.Attrs(func(attr slog.Attr) bool {
 		fields = appendFormattedSlogAttr(fields, h.groups, attr)
 		return true
 	})
 	return strings.Join(fields, " ")
+}
+
+func formatDiscordGatewayCloseAttrs(record slog.Record) []string {
+	fields := make([]string, 0, 2)
+	record.Attrs(func(attr slog.Attr) bool {
+		attr.Value = attr.Value.Resolve()
+		switch attr.Key {
+		case "reconnect":
+			if attr.Value.Kind() == slog.KindBool {
+				fields = append(fields, fmt.Sprintf("reconnect=%t", attr.Value.Bool()))
+			}
+		case "code":
+			fields = append(fields, fmt.Sprintf("code=%s", sanitizeMusicLogString(attr.Value.String())))
+		}
+		return true
+	})
+	return fields
+}
+
+func isDiscordGatewayCloseDiagnosticMessage(message string) bool {
+	switch strings.TrimSpace(message) {
+	case "gateway close received", "voice gateway close received":
+		return true
+	default:
+		return false
+	}
 }
 
 func appendFormattedSlogAttr(fields []string, groups []string, attr slog.Attr) []string {
@@ -79,7 +172,7 @@ func appendFormattedSlogAttr(fields []string, groups []string, attr slog.Attr) [
 	if key == "" {
 		return fields
 	}
-	return append(fields, fmt.Sprintf("%s=%s", key, attr.Value.String()))
+	return append(fields, fmt.Sprintf("%s=%s", key, formatDiscordLogAttrValue(key, attr.Value)))
 }
 
 func discordSlogLevel(value string) slog.Level {

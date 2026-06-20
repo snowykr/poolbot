@@ -16,6 +16,7 @@ import (
 )
 
 const defaultStreamCloseTimeout = 5 * time.Second
+const maxStreamDiagnosticBytes = 64 * 1024
 
 // ErrStreamProcessForced reports a stream process killed after graceful close timed out.
 var ErrStreamProcessForced = errors.New("youtube stream process forced to stop")
@@ -43,8 +44,12 @@ type StreamPipe struct {
 	cancel       context.CancelFunc
 	closeTimeout time.Duration
 	closed       atomic.Bool
+	readBytes    atomic.Int64
 	closeMu      sync.Mutex
+	waitOnce     sync.Once
+	waitErr      error
 	stderrDone   chan struct{}
+	stderrBuffer *streamDiagnosticBuffer
 }
 
 // BuildStreamArgs builds yt-dlp arguments for streaming validated YouTube audio.
@@ -96,20 +101,21 @@ func StartStream(ctx context.Context, command StreamCommand) (*StreamPipe, error
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
 		cancel()
-		return nil, fmt.Errorf("create stream stdout pipe: %w", err)
+		return nil, newStreamCommandError("startup", "", fmt.Errorf("create stream stdout pipe: %w", err))
 	}
 	stderr, err := cmd.StderrPipe()
 	if err != nil {
 		cancel()
-		return nil, fmt.Errorf("create stream stderr pipe: %w", err)
+		return nil, newStreamCommandError("startup", "", fmt.Errorf("create stream stderr pipe: %w", err))
 	}
 	if err := cmd.Start(); err != nil {
 		cancel()
-		return nil, fmt.Errorf("start stream command: %w", err)
+		return nil, newStreamCommandError("startup", "", fmt.Errorf("start stream command: %w", err))
 	}
 
 	stderrDone := make(chan struct{})
-	go drainStreamPipe(stderr, stderrDone)
+	stderrBuffer := &streamDiagnosticBuffer{}
+	go drainStreamPipe(stderr, stderrBuffer, stderrDone)
 
 	return &StreamPipe{
 		cmd:          cmd,
@@ -118,6 +124,7 @@ func StartStream(ctx context.Context, command StreamCommand) (*StreamPipe, error
 		cancel:       cancel,
 		closeTimeout: closeTimeout,
 		stderrDone:   stderrDone,
+		stderrBuffer: stderrBuffer,
 	}, nil
 }
 
@@ -125,7 +132,30 @@ func (p *StreamPipe) Read(buffer []byte) (int, error) {
 	if p == nil || p.stdout == nil {
 		return 0, io.EOF
 	}
-	return p.stdout.Read(buffer)
+	n, err := p.stdout.Read(buffer)
+	if n > 0 {
+		p.readBytes.Add(int64(n))
+	}
+	if err == nil {
+		return n, nil
+	}
+	if errors.Is(err, io.EOF) {
+		if n > 0 || p.readBytes.Load() > 0 {
+			return n, err
+		}
+		if !p.waitForStderrDrainWithin(p.closeTimeout) {
+			return n, err
+		}
+		completed, waitErr := p.waitForCommandWithin(p.closeTimeout)
+		if !completed {
+			return n, err
+		}
+		if waitErr != nil {
+			return n, newStreamCommandError("read", p.stderrRaw(waitErr), waitErr)
+		}
+		return n, err
+	}
+	return n, newStreamCommandError("read", "", err)
 }
 
 // Close terminates the underlying stream process and waits for cleanup.
@@ -143,41 +173,77 @@ func (p *StreamPipe) Close() error {
 	if p.stdout != nil {
 		_ = p.stdout.Close()
 	}
-	if p.stderr != nil {
-		_ = p.stderr.Close()
-	}
-	if p.stderrDone != nil {
-		select {
-		case <-p.stderrDone:
-		case <-time.After(p.closeTimeout):
-		}
-	}
 
 	done := make(chan error, 1)
 	go func() {
-		if p.cmd == nil || p.cmd.Process == nil {
-			done <- nil
-			return
-		}
-		done <- p.cmd.Wait()
+		done <- p.waitForCommand()
 	}()
 
 	select {
 	case err := <-done:
-		return err
+		p.waitForStderrDrain()
+		if err != nil {
+			return newStreamCommandError("close", p.stderrRaw(err), err)
+		}
+		return nil
 	case <-time.After(p.closeTimeout):
 		if p.cmd != nil && p.cmd.Process != nil {
 			_ = p.cmd.Process.Kill()
 			<-done
 		}
-		return ErrStreamProcessForced
+		p.waitForStderrDrain()
+		return newStreamCommandError("close", p.stderrRaw(ErrStreamProcessForced), ErrStreamProcessForced)
 	}
 }
 
-func drainStreamPipe(stderr io.Reader, done chan<- struct{}) {
-	defer close(done)
-	if stderr == nil {
-		return
+func (p *StreamPipe) waitForCommand() error {
+	if p == nil || p.cmd == nil || p.cmd.Process == nil {
+		return nil
 	}
-	_, _ = io.Copy(io.Discard, stderr)
+	p.waitOnce.Do(func() {
+		p.waitErr = p.cmd.Wait()
+	})
+	return p.waitErr
+}
+
+func (p *StreamPipe) waitForCommandWithin(timeout time.Duration) (bool, error) {
+	if timeout <= 0 {
+		return true, p.waitForCommand()
+	}
+	done := make(chan error, 1)
+	go func() {
+		done <- p.waitForCommand()
+	}()
+	select {
+	case err := <-done:
+		return true, err
+	case <-time.After(timeout):
+		return false, nil
+	}
+}
+
+func (p *StreamPipe) waitForStderrDrain() {
+	_ = p.waitForStderrDrainWithin(p.closeTimeout)
+}
+
+func (p *StreamPipe) waitForStderrDrainWithin(timeout time.Duration) bool {
+	if p.stderrDone == nil {
+		if p.stderr != nil {
+			_ = p.stderr.Close()
+		}
+		return true
+	}
+	if timeout <= 0 {
+		<-p.stderrDone
+		return true
+	}
+	select {
+	case <-p.stderrDone:
+		return true
+	case <-time.After(timeout):
+		if p.stderr != nil {
+			_ = p.stderr.Close()
+		}
+		return false
+	}
 }

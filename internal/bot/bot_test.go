@@ -39,12 +39,15 @@ func TestNewUsesDisgoBackendWithRequiredGatewayIntents(t *testing.T) {
 	previousNewDisgoClientFn := newDisgoClientFn
 	defer func() { newDisgoClientFn = previousNewDisgoClientFn }()
 
-	newDisgoClientFn = func(token string, discordLogLevel string) (*disgobot.Client, error) {
+	newDisgoClientFn = func(token string, discordLogLevel string, observer voiceGatewayCloseLogObserver) (*disgobot.Client, error) {
 		if token != "token" {
 			t.Fatalf("expected raw discord token to be passed to disgo, got %q", token)
 		}
 		if discordLogLevel != "warning" {
 			t.Fatalf("expected discord log level to be passed to disgo, got %q", discordLogLevel)
+		}
+		if observer == nil {
+			t.Fatal("expected primary Discord gateway close diagnostics observer")
 		}
 		return &disgobot.Client{
 			Rest: disgorest.New(disgorest.NewClient("Bot test-token")),
@@ -112,7 +115,10 @@ func TestNewCreatesSeparateMusicRuntimeWhenMusicTokenConfigured(t *testing.T) {
 	}()
 
 	var primaryTokens []string
-	newDisgoClientFn = func(token string, _ string) (*disgobot.Client, error) {
+	newDisgoClientFn = func(token string, _ string, observer voiceGatewayCloseLogObserver) (*disgobot.Client, error) {
+		if observer == nil {
+			t.Fatal("expected primary Discord gateway close diagnostics observer")
+		}
 		primaryTokens = append(primaryTokens, token)
 		return &disgobot.Client{
 			Rest:   disgorest.New(disgorest.NewClient("Bot test-token")),
@@ -120,7 +126,10 @@ func TestNewCreatesSeparateMusicRuntimeWhenMusicTokenConfigured(t *testing.T) {
 		}, nil
 	}
 	var musicTokens []string
-	newMusicDisgoClientFn = func(token string, _ string) (*disgobot.Client, error) {
+	newMusicDisgoClientFn = func(token string, _ string, observer voiceGatewayCloseLogObserver) (*disgobot.Client, error) {
+		if observer == nil {
+			t.Fatal("expected music Discord gateway close diagnostics observer")
+		}
 		musicTokens = append(musicTokens, token)
 		return &disgobot.Client{
 			Rest:   disgorest.New(disgorest.NewClient("Bot test-token")),
@@ -144,7 +153,7 @@ func TestNewCreatesSeparateMusicRuntimeWhenMusicTokenConfigured(t *testing.T) {
 }
 
 func TestNewRejectsMusicTokenMatchingPrimaryToken(t *testing.T) {
-	_, err := newMusicDisgoClientIfConfigured("same-token", "same-token", "info")
+	_, err := newMusicDisgoClientIfConfigured("same-token", "same-token", "info", nil)
 	if err == nil {
 		t.Fatal("expected matching music token to be rejected")
 	}
@@ -294,6 +303,29 @@ func TestProductionDisgoClientOptionsInstallConfiguredLogger(t *testing.T) {
 	}
 }
 
+func TestProductionDisgoClientOptionsObserverSeesGatewayCloseReceived(t *testing.T) {
+	observed := false
+	client, err := disgo.New("MQ.cHJvb2Y.c2ln", productionDisgoClientOptionsWithObserver("error", func(reconnect bool, err error) {
+		observed = true
+		if !reconnect {
+			t.Fatal("expected reconnect=true")
+		}
+		if err == nil {
+			t.Fatal("expected bounded gateway close error")
+		}
+	})...)
+	if err != nil {
+		t.Fatalf("disgo.New returned error: %v", err)
+	}
+	t.Cleanup(func() { client.Close(context.Background()) })
+
+	client.Logger.Warn("gateway close received", slog.Bool("reconnect", true), slog.String("error", "server crashed"))
+
+	if !observed {
+		t.Fatal("expected production disgo logger observer to see gateway close received")
+	}
+}
+
 func TestDisgoLoggerBypassesGlobalLogLevel(t *testing.T) {
 	tmpDir := t.TempDir()
 	originalWD, err := os.Getwd()
@@ -326,9 +358,65 @@ func TestDisgoLogHandlerKeepsExistingAttrsOutOfLaterGroups(t *testing.T) {
 	record := slog.NewRecord(time.Time{}, slog.LevelInfo, "connected", 0)
 	record.AddAttrs(slog.String("shard", "0"))
 
-	fields := grouped.(poolbotDisgoLogHandler).formatAttrs(record)
-	if fields != "name=bot gateway.shard=0" {
-		t.Fatalf("formatted fields = %q, want %q", fields, "name=bot gateway.shard=0")
+	fields := grouped.(poolbotDisgoLogHandler).formatAttrs(record, "connected")
+	if fields != "name=<redacted> gateway.shard=0" {
+		t.Fatalf("formatted fields = %q, want %q", fields, "name=<redacted> gateway.shard=0")
+	}
+}
+
+func TestDisgoLoggerRedactsStructuredAttrSecrets(t *testing.T) {
+	handler := poolbotDisgoLogHandler{minLevel: slog.LevelDebug}
+	disgoLog := slog.New(handler).With(
+		slog.String("proxy", "http://token@proxy.local:8080"),
+		slog.Group("nested", slog.String("path", "/tmp/poolbot/SECRET.sock")),
+	)
+
+	logs := captureBotLogsAtLevel(t, "info", func() {
+		disgoLog.Warn("dependency detail", slog.String("url", "https://stream.example/videoplayback?token=SECRET"), slog.String("title", "private song title"), slog.String("query", "private search query"))
+	})
+
+	for _, leaked := range []string{"token@proxy.local", "/tmp/poolbot/SECRET.sock", "token=SECRET", "stream.example/videoplayback", "private song title", "private search query"} {
+		if strings.Contains(logs, leaked) {
+			t.Fatalf("expected disgo dependency attrs to redact %q, got logs:\n%s", leaked, logs)
+		}
+	}
+	for _, want := range []string{"proxy=<redacted>", "nested=<redacted>", "url=<redacted>", "title=<redacted>", "query=<redacted>"} {
+		if !strings.Contains(logs, want) {
+			t.Fatalf("expected disgo dependency attrs to contain %q, got logs:\n%s", want, logs)
+		}
+	}
+}
+
+func TestDisgoLoggerRedactsMessageSecrets(t *testing.T) {
+	disgoLog := slog.New(poolbotDisgoLogHandler{minLevel: slog.LevelDebug})
+
+	logs := captureBotLogsAtLevel(t, "info", func() {
+		disgoLog.Warn("dependency failed https://stream.example/videoplayback?token=SECRET path=/tmp/poolbot/SECRET.sock")
+	})
+
+	for _, leaked := range []string{"token=SECRET", "/tmp/poolbot/SECRET.sock", "stream.example/videoplayback"} {
+		if strings.Contains(logs, leaked) {
+			t.Fatalf("expected disgo dependency message to redact %q, got logs:\n%s", leaked, logs)
+		}
+	}
+	for _, want := range []string{"disgo[warn] dependency failed http://<redacted_url> path=<path>"} {
+		if !strings.Contains(logs, want) {
+			t.Fatalf("expected disgo dependency message to contain %q, got logs:\n%s", want, logs)
+		}
+	}
+}
+
+func TestDisgoLoggerPreservesSafeNonCloseDependencyMessageDetail(t *testing.T) {
+	disgoLog := slog.New(poolbotDisgoLogHandler{minLevel: slog.LevelDebug})
+
+	logs := captureBotLogsAtLevel(t, "info", func() {
+		disgoLog.Warn("gateway heartbeat delayed: seq=44 latency=250ms")
+	})
+
+	for _, want := range []string{"disgo[warn] gateway heartbeat delayed: seq=44 latency=250ms"} {
+		if !strings.Contains(logs, want) {
+			t.Fatalf("expected disgo dependency message to contain %q, got logs:\n%s", want, logs)
+		}
 	}
 }
 
@@ -18008,6 +18096,7 @@ func newTestBot() *Bot {
 		messageCreateRecoveries:       make(map[string]*messageCreateRecoveryState),
 		musicPanelRefreshes:           make(map[string]*musicPanelRefreshState),
 		musicPanelEphemerals:          make(map[musicPanelEphemeralKey]*musicPanelEphemeralRecord),
+		musicPlaybackFailureNotifiers: make(map[musicPlaybackFailureNotifierKey][]musicPlaybackFailureNotifier),
 		timerQueueRecoveries:          make(map[string]*timerQueueRecoveryState),
 		ttsChannelConfigCache:         newTTSChannelConfigCache(),
 		ttsReadinessCache:             newTTSReadinessCache(),

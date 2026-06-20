@@ -165,20 +165,34 @@ func (m *ttsSessionManager) Shutdown() {
 	}
 
 	m.mux.Lock()
-	sessions := make(map[string]*guildTTSSession, len(m.sessions))
+	type sessionClear struct {
+		guildID string
+		session *guildTTSSession
+		fields  map[string]string
+	}
+	clears := make([]sessionClear, 0, len(m.sessions))
 	for guildID, session := range m.sessions {
+		if session == nil || session.clearing {
+			continue
+		}
+		fields := ttsSessionLogFields(guildID, session)
 		session.clearing = true
 		session.state = ttsSessionStateDisconnecting
-		sessions[guildID] = session
+		clears = append(clears, sessionClear{guildID: guildID, session: session, fields: fields})
 	}
 	m.mux.Unlock()
 
-	for guildID, session := range sessions {
-		m.clearSessionResources(guildID, session, true)
+	for _, clear := range clears {
+		logTTSEvent(ttsLogLevelInfo, ttsLogEventSession, ttsLogOutcomeSuccess, ttsSessionClearReasonValue(ttsSessionClearReasonShutdown), clear.fields)
+		m.clearSessionResources(clear.guildID, clear.session, true)
 	}
 }
 
 func (m *ttsSessionManager) CancelGuild(guildID string) {
+	m.CancelGuildWithReason(guildID, ttsSessionClearReasonManualCancel)
+}
+
+func (m *ttsSessionManager) CancelGuildWithReason(guildID string, reason ttsSessionClearReason) {
 	if m == nil {
 		return
 	}
@@ -189,15 +203,17 @@ func (m *ttsSessionManager) CancelGuild(guildID string) {
 
 	m.mux.Lock()
 	session := m.sessions[guildID]
-	if session != nil {
-		session.clearing = true
-		session.state = ttsSessionStateDisconnecting
+	if session == nil || session.clearing {
+		m.mux.Unlock()
+		return
 	}
+	fields := ttsSessionLogFields(guildID, session)
+	session.clearing = true
+	session.state = ttsSessionStateDisconnecting
 	m.mux.Unlock()
 
-	if session != nil {
-		m.clearSessionResources(guildID, session, true)
-	}
+	logTTSEvent(ttsLogLevelInfo, ttsLogEventSession, ttsLogOutcomeSuccess, ttsSessionClearReasonValue(reason), fields)
+	m.clearSessionResources(guildID, session, true)
 }
 
 func (m *ttsSessionManager) sessionSnapshot(guildID string) (ttsSessionState, string, int, int64, bool) {
@@ -258,7 +274,7 @@ func (m *ttsSessionManager) runGuildWorker(guildID string, session *guildTTSSess
 				return
 			}
 			m.discardLookahead(guildID, job)
-			logTTSEvent(ttsLogLevelWarn, ttsLogEventPlayback, ttsLogOutcomeDrop, ttsPlaybackFailureReason(err), ttsPlaybackLogFields(job, map[string]string{"error": err.Error()}))
+			logTTSEvent(ttsLogLevelWarn, ttsLogEventPlayback, ttsLogOutcomeDrop, ttsPlaybackFailureReason(err), ttsPlaybackErrorLogFields(job, err, nil))
 			m.setSessionIdleIfDrained(guildID, session)
 			continue
 		}
@@ -267,17 +283,18 @@ func (m *ttsSessionManager) runGuildWorker(guildID string, session *guildTTSSess
 		err := m.executor(session.ctx, control, cloneTTSIngressJob(job))
 		if err != nil {
 			if stdErrors.Is(err, context.Canceled) || session.ctx.Err() != nil {
-				m.CancelGuild(guildID)
+				m.CancelGuildWithReason(guildID, ttsSessionClearReasonPlaybackCanceled)
 				return
 			}
 			if classifyTTSPlaybackFailure(err) == ttsPlaybackFailureActionJobScoped {
 				m.discardLookahead(guildID, job)
-				logTTSEvent(ttsLogLevelWarn, ttsLogEventPlayback, ttsLogOutcomeDrop, ttsPlaybackFailureReason(err), ttsPlaybackLogFields(job, map[string]string{"error": err.Error()}))
+				logTTSEvent(ttsLogLevelWarn, ttsLogEventPlayback, ttsLogOutcomeDrop, ttsPlaybackFailureReason(err), ttsPlaybackErrorLogFields(job, err, nil))
 				m.finishJob(guildID, session, job)
 				continue
 			}
-			logger.Warn("Clearing TTS session for guild %s after terminal playback failure: %v", guildID, err)
-			m.CancelGuild(guildID)
+			logTTSEvent(ttsLogLevelWarn, ttsLogEventPlayback, ttsLogOutcomeFailure, ttsLogReasonTerminalPlaybackFailure, ttsPlaybackErrorLogFields(job, err, nil))
+			logger.Warn("Clearing TTS session for guild %s after terminal playback failure: %s", guildID, formatTTSProseErrorDiagnostic(err, ttsJobPrivateLogText(job)...))
+			m.CancelGuildWithReason(guildID, ttsSessionClearReasonForTerminalPlaybackFailure(err))
 			return
 		}
 
@@ -416,7 +433,7 @@ func (m *ttsSessionManager) clearIdleSession(guildID string, session *guildTTSSe
 	fields := ttsSessionLogFields(guildID, session)
 	m.mux.Unlock()
 
-	logTTSEvent(ttsLogLevelInfo, ttsLogEventSession, ttsLogOutcomeSuccess, ttsLogReasonIdleDisconnect, fields)
+	logTTSEvent(ttsLogLevelInfo, ttsLogEventSession, ttsLogOutcomeSuccess, ttsSessionClearReasonValue(ttsSessionClearReasonIdleDisconnect), fields)
 	m.clearSessionResources(guildID, session, false)
 	return true
 }
@@ -457,7 +474,8 @@ func (m *ttsSessionManager) clearSessionResources(guildID string, session *guild
 	}
 	if disconnectConn != nil {
 		if err := disconnectConn.Disconnect(); err != nil {
-			logger.Warn("Failed to disconnect active TTS voice connection for guild %s: %v", session.guildID, err)
+			logTTSEvent(ttsLogLevelWarn, ttsLogEventSession, ttsLogOutcomeFailure, ttsLogReasonDisconnectFailure, ttsSessionErrorLogFields(session.guildID, err, map[string]string{"target_voice_channel_id": strings.TrimSpace(disconnectConn.ChannelID())}))
+			logger.Warn("Failed to disconnect active TTS voice connection for guild %s: %s", session.guildID, formatTTSProseErrorDiagnostic(err))
 		}
 	}
 
@@ -840,7 +858,7 @@ func (m *ttsSessionManager) consumeBufferedLookahead(ctx context.Context, guildI
 				if stdErrors.Is(err, context.Canceled) {
 					return nil, false, nil
 				}
-				logger.Debug("Discarding failed TTS lookahead for guild %s message %s: %v", guildID, strings.TrimSpace(job.MessageID), err)
+				logger.Debug("Discarding failed TTS lookahead for guild %s message %s: %s", guildID, strings.TrimSpace(job.MessageID), formatTTSProseErrorDiagnostic(err, ttsJobPrivateLogText(job)...))
 				return nil, false, nil
 			}
 			if prepared == nil {

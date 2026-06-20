@@ -2,6 +2,7 @@ package bot
 
 import (
 	"context"
+	"errors"
 	"io"
 	"os"
 	"path/filepath"
@@ -332,5 +333,110 @@ func TestHandleTTSIngressSuppressesStructuredAdmissionDropsAtInfoLevel(t *testin
 
 	if strings.Contains(logs, `event="tts_admission"`) || strings.Contains(logs, `reason="selected_bot_external"`) {
 		t.Fatalf("expected info-level logging to suppress structured admission drop logs, got %q", logs)
+	}
+}
+
+func TestHandleTTSIngressVoiceLookupFailureLogsSanitizedDiagnostic(t *testing.T) {
+	logs := captureBotLogsAtLevel(t, "info", func() {
+		b, _ := newTTSIngressTestBot(t)
+		ttsChannelID := "tts-text"
+		selectedBotUserID := "poolbot"
+		b.getChannelConfigFn = func(string, string) (*models.Channel, error) { return nil, nil }
+		b.getTTSChannelConfigFn = func(guildID string) (*models.TTSChannel, error) {
+			return &models.TTSChannel{GuildID: guildID, ChannelID: &ttsChannelID, ExternalBotUserID: &selectedBotUserID, Enabled: true}, nil
+		}
+		b.getCachedChannelFn = func(channelID string) (*discordChannel, error) {
+			switch channelID {
+			case "tts-text":
+				return &discordChannel{ID: channelID, GuildID: "guild-1", Type: discordChannelTypeGuildText}, nil
+			case "voice-1":
+				return &discordChannel{ID: channelID, GuildID: "guild-1", Type: discordChannelTypeGuildVoice}, nil
+			default:
+				return nil, nil
+			}
+		}
+		b.getTTSUserVoiceFn = func(string, string) (*models.TTSUserVoice, error) {
+			return nil, errors.New("voice lookup failed https://example.com/private?token=SECRET path=/tmp/poolbot/private.sock")
+		}
+
+		b.handleTTSIngress(&discordMessageCreate{Message: &discordMessage{
+			ID:        "message-1",
+			GuildID:   "guild-1",
+			ChannelID: "tts-text",
+			Content:   "민감한 원문 https://example.com/watch?v=PRIVATE",
+			Author:    &discordUser{ID: "user-1", Username: "author"},
+		}})
+	})
+
+	for _, want := range []string{
+		`event="tts_admission"`,
+		`outcome="failure"`,
+		`reason="voice_lookup_failed"`,
+		`error_class="tts_error"`,
+		`error_detail="voice lookup failed http://<redacted_url> path=<path>"`,
+		`error_fingerprint="sha256:`,
+	} {
+		if !strings.Contains(logs, want) {
+			t.Fatalf("expected %q in logs %q", want, logs)
+		}
+	}
+	for _, leaked := range []string{"SECRET", "PRIVATE", "example.com/private", "/tmp/poolbot/private.sock", "민감한 원문"} {
+		if strings.Contains(logs, leaked) {
+			t.Fatalf("logs leaked %q: %q", leaked, logs)
+		}
+	}
+}
+
+func TestHandleTTSIngressEnqueueFailureLogsSanitizedDiagnostic(t *testing.T) {
+	logs := captureBotLogsAtLevel(t, "info", func() {
+		b, _ := newTTSIngressTestBot(t)
+		ttsChannelID := "tts-text"
+		selectedBotUserID := "poolbot"
+		b.getChannelConfigFn = func(string, string) (*models.Channel, error) { return nil, nil }
+		b.getTTSChannelConfigFn = func(guildID string) (*models.TTSChannel, error) {
+			return &models.TTSChannel{GuildID: guildID, ChannelID: &ttsChannelID, ExternalBotUserID: &selectedBotUserID, Enabled: true}, nil
+		}
+		b.getCachedChannelFn = func(channelID string) (*discordChannel, error) {
+			switch channelID {
+			case "tts-text":
+				return &discordChannel{ID: channelID, GuildID: "guild-1", Type: discordChannelTypeGuildText}, nil
+			case "voice-1":
+				return &discordChannel{ID: channelID, GuildID: "guild-1", Type: discordChannelTypeGuildVoice}, nil
+			default:
+				return nil, nil
+			}
+		}
+		b.getTTSUserVoiceFn = func(guildID, userID string) (*models.TTSUserVoice, error) {
+			return &models.TTSUserVoice{GuildID: guildID, UserID: userID, VoiceKey: tts.VoiceKeyGTTSKo}, nil
+		}
+		b.enqueueTTSIngressJobFn = func(*ttsIngressJob) error {
+			return errors.New("enqueue failed https://example.com/private?token=SECRET path=/tmp/poolbot/private.sock")
+		}
+
+		b.handleTTSIngress(&discordMessageCreate{Message: &discordMessage{
+			ID:        "message-1",
+			GuildID:   "guild-1",
+			ChannelID: "tts-text",
+			Content:   "민감한 원문 https://example.com/watch?v=PRIVATE",
+			Author:    &discordUser{ID: "user-1", Username: "author"},
+		}})
+	})
+
+	for _, want := range []string{
+		`event="tts_admission"`,
+		`outcome="drop"`,
+		`reason="enqueue_failed"`,
+		`error_class="tts_error"`,
+		`error_detail="enqueue failed http://<redacted_url> path=<path>"`,
+		`error_fingerprint="sha256:`,
+	} {
+		if !strings.Contains(logs, want) {
+			t.Fatalf("expected %q in logs %q", want, logs)
+		}
+	}
+	for _, leaked := range []string{"SECRET", "PRIVATE", "example.com/private", "/tmp/poolbot/private.sock", "민감한 원문"} {
+		if strings.Contains(logs, leaked) {
+			t.Fatalf("logs leaked %q: %q", leaked, logs)
+		}
 	}
 }

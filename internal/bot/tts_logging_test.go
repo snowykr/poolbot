@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+
+	"poolbot/internal/tts"
 )
 
 func TestTTSStructuredLogReasons(t *testing.T) {
@@ -150,4 +152,112 @@ func TestTTSStructuredLogReasons(t *testing.T) {
 			})
 		}
 	})
+}
+
+func TestTTSEventFormatterRedactsSensitiveFieldValues(t *testing.T) {
+	fields := ttsPlaybackLogFields(&ttsIngressJob{
+		GuildID:              "guild-1",
+		MessageID:            "message-1",
+		TargetVoiceChannelID: "voice-1",
+	}, ttsLogErrorDiagnosticFields(stdErrors.New("send failed https://stream.example/videoplayback?token=SECRET proxy=http://token@proxy.local:8080 path=/tmp/poolbot/SECRET.sock")))
+
+	line := formatTTSEvent(ttsLogEventPlayback, ttsLogOutcomeFailure, ttsLogReasonSendFailure, fields)
+
+	for _, leaked := range []string{"token=SECRET", "token@proxy.local", "/tmp/poolbot/SECRET.sock", "stream.example/videoplayback"} {
+		if strings.Contains(line, leaked) {
+			t.Fatalf("expected TTS event formatter to redact %q, got %s", leaked, line)
+		}
+	}
+	for _, want := range []string{`error_class="tts_send_failure"`} {
+		if !strings.Contains(line, want) {
+			t.Fatalf("expected TTS event formatter to include %q, got %s", want, line)
+		}
+	}
+	assertNoLegacyTTSErrorField(t, line)
+}
+
+func TestTTSLogHTTPStatusDiagnosticPreservesSafeDetail(t *testing.T) {
+	statusErr := &tts.HTTPStatusError{
+		Operation:  "synthesize",
+		StatusCode: 503,
+		Body:       `{"code":"sidecar_unavailable","detail":"private user text SECRET token@proxy.local /tmp/poolbot/raw.wav"}`,
+	}
+
+	fields := ttsLogHTTPStatusDiagnosticFields(statusErr)
+	line := formatTTSEvent(ttsLogEventPlayback, ttsLogOutcomeFailure, ttsLogReasonSynthFailure, fields)
+
+	for _, want := range []string{
+		`error_class="tts_sidecar_failure"`,
+		`error_detail="status 503 code sidecar_unavailable"`,
+		`status_code="503"`,
+		`body_code="sidecar_unavailable"`,
+		`error_fingerprint="sha256:`,
+	} {
+		if !strings.Contains(line, want) {
+			t.Fatalf("expected TTS status diagnostic log to include %q, got %s", want, line)
+		}
+	}
+	for _, leaked := range []string{"private user text", "SECRET", "token@proxy.local", "/tmp/poolbot/raw.wav"} {
+		if strings.Contains(line, leaked) {
+			t.Fatalf("expected TTS status diagnostic log to omit %q, got %s", leaked, line)
+		}
+	}
+	assertNoLegacyTTSErrorField(t, line)
+}
+
+func TestTTSSafeDiagnosticFieldsPreserveDetailForTransportError(t *testing.T) {
+	err := fmt.Errorf("send opus: %w", stdErrors.New("send failed https://stream.example/videoplayback?token=SECRET proxy=http://token@proxy.local:8080 path=/tmp/poolbot/SECRET.sock private user text"))
+
+	fields := ttsLogHTTPStatusDiagnosticFields(err, "private user text")
+	line := formatTTSEvent(ttsLogEventPlayback, ttsLogOutcomeFailure, ttsLogReasonSendFailure, fields)
+
+	for _, want := range []string{
+		`error_class="tts_send_failure"`,
+		`error_detail="send opus: send failed http://<redacted_url> proxy=<redacted> path=<path> <redacted>"`,
+		`error_fingerprint="sha256:`,
+	} {
+		if !strings.Contains(line, want) {
+			t.Fatalf("expected TTS safe diagnostic log to include %q, got %s", want, line)
+		}
+	}
+	for _, leaked := range []string{"SECRET", "token@proxy.local", "/tmp/poolbot/SECRET.sock", "private user text", "stream.example/videoplayback"} {
+		if strings.Contains(line, leaked) {
+			t.Fatalf("expected TTS safe diagnostic log to omit %q, got %s", leaked, line)
+		}
+	}
+	assertNoLegacyTTSErrorField(t, line)
+}
+
+func TestTTSEventFormatterPreservesSanitizedErrorDetail(t *testing.T) {
+	fields := map[string]string{
+		"error_class":       "tts synth synthesize returned status 400: code text_rejected",
+		"error_detail":      "status 400 code text_rejected",
+		"status_code":       "400",
+		"body_code":         "text_rejected",
+		"error_fingerprint": "sha256:0123456789abcdef",
+	}
+
+	line := formatTTSEvent(ttsLogEventPlayback, ttsLogOutcomeFailure, ttsLogReasonSynthFailure, fields)
+
+	for _, want := range []string{
+		`error_class="tts_synth_failure"`,
+		`error_detail="status 400 code text_rejected"`,
+		`status_code="400"`,
+		`body_code="text_rejected"`,
+		`error_fingerprint="sha256:0123456789abcdef"`,
+	} {
+		if !strings.Contains(line, want) {
+			t.Fatalf("expected formatter to preserve %q, got %s", want, line)
+		}
+	}
+	assertNoLegacyTTSErrorField(t, line)
+}
+
+func assertNoLegacyTTSErrorField(t *testing.T, line string) {
+	t.Helper()
+	for _, field := range strings.Fields(line) {
+		if strings.HasPrefix(field, `error=`) {
+			t.Fatalf("expected TTS log line to use error_class instead of legacy error field, got %s", line)
+		}
+	}
 }

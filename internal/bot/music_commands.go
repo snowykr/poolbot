@@ -7,8 +7,8 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
-	"sort"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"poolbot/internal/logger"
@@ -17,13 +17,14 @@ import (
 )
 
 const (
-	musicCommandColor          = 0x57F287
-	musicCommandErrorColor     = 0xED4245
-	musicCommandEmptyMessage   = "검색어를 입력해 주세요."
-	musicCommandIdleMessage    = "현재 재생 중인 음악이 없습니다."
-	musicMetadataTimeout       = 15 * time.Second
-	musicStreamBitrateKbps     = 128
-	musicDownloadStartupRunway = 30 * time.Second
+	musicCommandColor             = 0x57F287
+	musicCommandErrorColor        = 0xED4245
+	musicCommandEmptyMessage      = "검색어를 입력해 주세요."
+	musicCommandIdleMessage       = "현재 재생 중인 음악이 없습니다."
+	musicCountryRestrictedMessage = "풀봇 서버가 위치한 국가에서 재생 불가능한 영상입니다."
+	musicMetadataTimeout          = 15 * time.Second
+	musicStreamBitrateKbps        = 128
+	musicDownloadStartupRunway    = 30 * time.Second
 )
 
 const (
@@ -37,6 +38,8 @@ const (
 var (
 	errMusicLiveTrackUnsupported      = errors.New("music live track unsupported")
 	errMusicMetadataResolutionPending = errors.New("music metadata resolution already in progress")
+	errMusicUserVoiceChannelRequired  = errors.New("music user voice channel required")
+	musicQueueItemSequence            atomic.Uint64
 )
 
 type musicResolveRequest struct {
@@ -45,18 +48,20 @@ type musicResolveRequest struct {
 }
 
 type musicAddTrackRequest struct {
-	GuildID        string
-	UserID         string
-	VoiceChannelID string
-	Query          string
-	Source         string
+	GuildID                 string
+	UserID                  string
+	VoiceChannelID          string
+	Query                   string
+	Source                  string
+	PlaybackFailureNotifier func(music.Track)
 }
 type musicAddResolvedTrackRequest struct {
-	GuildID        string
-	UserID         string
-	VoiceChannelID string
-	Track          music.Track
-	Source         string
+	GuildID                 string
+	UserID                  string
+	VoiceChannelID          string
+	Track                   music.Track
+	Source                  string
+	PlaybackFailureNotifier func(music.Track)
 }
 
 type musicSearchRequest struct {
@@ -96,7 +101,7 @@ func (b *Bot) handleMusicChannelCommandHandle(handle commandInteractionHandle, c
 
 	req, err := parseMusicChannelCommandRequest(options)
 	if err != nil {
-		b.followUpWithEmbedHandle(handle, "❌ 오류", err.Error(), musicCommandErrorColor)
+		b.followUpWithEmbedHandle(handle, "❌ 오류", commandInputErrorDescription(err), musicCommandErrorColor)
 		return
 	}
 
@@ -140,7 +145,7 @@ func (b *Bot) addMusicTrack(ctx context.Context, req musicAddTrackRequest) (musi
 		return music.Track{}, fmt.Errorf("music guild id is empty")
 	}
 	if voiceChannelID == "" {
-		return music.Track{}, fmt.Errorf("music voice channel id is empty")
+		return music.Track{}, errMusicUserVoiceChannelRequired
 	}
 	metadataStartedAt := time.Now()
 	queryKind := musicQueryLogKind(query)
@@ -169,7 +174,16 @@ func (b *Bot) addMusicTrack(ctx context.Context, req musicAddTrackRequest) (musi
 	track.RequestedByID = userID
 	track.GuildID = guildID
 	track.VoiceChannelID = voiceChannelID
+	track.QueueItemID = ensureMusicQueueItemID(track.QueueItemID)
+	notifierRegistered := false
+	if req.PlaybackFailureNotifier != nil {
+		req.PlaybackFailureNotifier(track)
+		notifierRegistered = true
+	}
 	if err := b.enqueueMusicTrack(b.musicPlaybackContext(), guildID, track); err != nil {
+		if notifierRegistered {
+			b.discardLastMusicPlaybackFailureNotifierForTrack(track)
+		}
 		logMusicAddTrackFailure(req, guildID, userID, voiceChannelID, queryKind, queryFingerprint, query, "enqueue_failure", time.Since(metadataStartedAt), err)
 		return music.Track{}, err
 	}
@@ -197,7 +211,7 @@ func (b *Bot) enqueueResolvedMusicTrack(req musicAddResolvedTrackRequest) (music
 		return music.Track{}, fmt.Errorf("music guild id is empty")
 	}
 	if voiceChannelID == "" {
-		return music.Track{}, fmt.Errorf("music voice channel id is empty")
+		return music.Track{}, errMusicUserVoiceChannelRequired
 	}
 	if userID == "" {
 		return music.Track{}, fmt.Errorf("music user id is empty")
@@ -213,7 +227,16 @@ func (b *Bot) enqueueResolvedMusicTrack(req musicAddResolvedTrackRequest) (music
 	track.RequestedByID = userID
 	track.GuildID = guildID
 	track.VoiceChannelID = voiceChannelID
+	track.QueueItemID = ensureMusicQueueItemID(track.QueueItemID)
+	notifierRegistered := false
+	if req.PlaybackFailureNotifier != nil {
+		req.PlaybackFailureNotifier(track)
+		notifierRegistered = true
+	}
 	if err := b.enqueueMusicTrack(b.musicPlaybackContext(), guildID, track); err != nil {
+		if notifierRegistered {
+			b.discardLastMusicPlaybackFailureNotifierForTrack(track)
+		}
 		logMusicAddTrackFailure(logReq, guildID, userID, voiceChannelID, queryKind, queryFingerprint, query, "enqueue_failure", time.Since(startedAt), err)
 		return music.Track{}, err
 	}
@@ -222,7 +245,10 @@ func (b *Bot) enqueueResolvedMusicTrack(req musicAddResolvedTrackRequest) (music
 }
 
 func logMusicAddTrackFailure(req musicAddTrackRequest, guildID, userID, voiceChannelID, queryKind, queryFingerprint, query, outcome string, duration time.Duration, err error) {
-	logger.Error("event=%q action=%q source=%q outcome=%q guild_id=%q user_id=%q voice_channel_id=%q query_kind=%q query_fingerprint=%q duration_ms=%q error=%q", "music_admission", "add_track", musicAdmissionLogSource(req.Source), outcome, guildID, userID, voiceChannelID, queryKind, queryFingerprint, fmt.Sprintf("%d", duration.Milliseconds()), sanitizeMusicCommandErrorForLog(err, query))
+	message := "event=%q action=%q source=%q outcome=%q guild_id=%q user_id=%q voice_channel_id=%q query_kind=%q query_fingerprint=%q duration_ms=%q"
+	args := []interface{}{"music_admission", "add_track", musicAdmissionLogSource(req.Source), outcome, guildID, userID, voiceChannelID, queryKind, queryFingerprint, fmt.Sprintf("%d", duration.Milliseconds())}
+	message, args = appendMusicOperatorErrorFields(message, args, err, "youtube_metadata", "resolve_metadata", query)
+	logger.Error(message, args...)
 }
 
 func musicAdmissionLogSource(source string) string {
@@ -237,6 +263,8 @@ func musicAddTrackErrorMessage(err error) string {
 	switch {
 	case errors.Is(err, errMusicMetadataResolutionPending):
 		return "노래 정보를 가져오는 중입니다. 잠시 후 다시 시도해 주세요."
+	case errors.Is(err, errMusicUserVoiceChannelRequired):
+		return musicPanelMissingVoiceMessage
 	case errors.Is(err, errMusicLiveTrackUnsupported):
 		return musicTrackPolicyErrorMessage(err)
 	case errors.Is(err, music.ErrQueueFull), errors.Is(err, music.ErrVoiceChannelConflict), errors.Is(err, errMusicDiscordTokenUnconfigured), errors.Is(err, errMusicDisgoVoiceManagerUnavailable):
@@ -375,8 +403,7 @@ func (b *Bot) logMusicSearchResult(req musicSearchRequest, stats musicSearchStat
 		fmt.Sprintf("%d", stats.PlayableCount),
 	}
 	if err != nil {
-		message += " error=%q"
-		args = append(args, sanitizeMusicCommandErrorForLog(err, req.Query))
+		message, args = appendMusicOperatorErrorFields(message, args, err, "youtube_search", "search_metadata", req.Query)
 	}
 	switch musicSearchLogSeverity(stats, err) {
 	case "error":
@@ -436,6 +463,9 @@ func musicMetadataErrorMessage(err error) string {
 	if errors.Is(err, youtube.ErrBotVerificationRequired) {
 		return "YouTube에서 자동화된 요청으로 판단해 노래 정보를 차단했습니다. 다른 영상이나 검색어를 시도해 주세요."
 	}
+	if errors.Is(err, youtube.ErrCountryRestricted) {
+		return musicCountryRestrictedMessage
+	}
 	return "노래 정보를 가져오지 못했습니다."
 }
 
@@ -452,6 +482,14 @@ func musicAdmissionErrorMessage(err error) string {
 	default:
 		return "대기열에 추가하지 못했습니다."
 	}
+}
+
+func ensureMusicQueueItemID(queueItemID string) string {
+	trimmed := strings.TrimSpace(queueItemID)
+	if trimmed != "" {
+		return trimmed
+	}
+	return fmt.Sprintf("bot-%d", musicQueueItemSequence.Add(1))
 }
 
 func musicQueryLogKind(query string) string {
@@ -520,121 +558,7 @@ func sanitizeMusicCommandErrorForLog(err error, query string) string {
 	if err == nil {
 		return ""
 	}
-	message := strings.TrimSpace(err.Error())
-	message = strings.ReplaceAll(message, "\n", " ")
-	message = strings.ReplaceAll(message, "\r", " ")
-
-	trimmedQuery := strings.TrimSpace(query)
-	if trimmedQuery != "" {
-		message = strings.ReplaceAll(message, trimmedQuery, "<music_query>")
-		if parsed, parseErr := url.Parse(trimmedQuery); parseErr == nil {
-			for _, value := range musicQueryParamLogValues(parsed) {
-				message = strings.ReplaceAll(message, value, "<query_value>")
-			}
-			for _, value := range musicQueryPathLogValues(parsed) {
-				message = strings.ReplaceAll(message, value, "<path_value>")
-			}
-		}
-	}
-	const maxLogErrorLength = 500
-	if len(message) > maxLogErrorLength {
-		return message[:maxLogErrorLength] + "...<truncated>"
-	}
-	return message
-}
-
-func musicQueryParamLogValues(parsed *url.URL) []string {
-	values := make([]string, 0)
-	for _, rawPart := range strings.Split(parsed.RawQuery, "&") {
-		if rawPart == "" {
-			continue
-		}
-		_, rawValue, ok := strings.Cut(rawPart, "=")
-		if !ok {
-			continue
-		}
-		values = append(values, queryLogValueVariants(rawValue)...)
-	}
-	for _, queryValues := range parsed.Query() {
-		for _, value := range queryValues {
-			values = append(values, queryLogValueVariants(value)...)
-		}
-	}
-	return uniqueLogValuesByLength(values)
-}
-
-func queryLogValueVariants(value string) []string {
-	if value == "" {
-		return nil
-	}
-	values := []string{value}
-	if unescaped, err := url.QueryUnescape(value); err == nil && unescaped != "" {
-		values = append(values, unescaped)
-	}
-	if escaped := url.QueryEscape(value); escaped != "" {
-		values = append(values, escaped)
-		if percentSpaceEscaped := strings.ReplaceAll(escaped, "+", "%20"); percentSpaceEscaped != escaped {
-			values = append(values, percentSpaceEscaped)
-		}
-	}
-	return values
-}
-
-func musicQueryPathLogValues(parsed *url.URL) []string {
-	host := strings.TrimPrefix(strings.ToLower(parsed.Hostname()), "www.")
-	escapedPath := strings.Trim(parsed.EscapedPath(), "/")
-	if escapedPath == "" {
-		return nil
-	}
-	if host == "youtu.be" && !strings.Contains(escapedPath, "/") {
-		return pathLogValueVariants(escapedPath)
-	}
-	segments := strings.Split(escapedPath, "/")
-	if len(segments) != 2 {
-		return nil
-	}
-	prefix := strings.ToLower(segments[0])
-	switch prefix {
-	case "shorts", "live", "v":
-		return pathLogValueVariants(segments[1])
-	case "embed":
-		if strings.EqualFold(segments[1], "videoseries") {
-			return nil
-		}
-		return pathLogValueVariants(segments[1])
-	default:
-		return nil
-	}
-}
-
-func pathLogValueVariants(escaped string) []string {
-	if escaped == "" {
-		return nil
-	}
-	values := []string{escaped}
-	if unescaped, err := url.PathUnescape(escaped); err == nil && unescaped != "" && unescaped != escaped {
-		values = append(values, unescaped)
-	}
-	return values
-}
-
-func uniqueLogValuesByLength(values []string) []string {
-	seen := make(map[string]struct{}, len(values))
-	unique := make([]string, 0, len(values))
-	for _, value := range values {
-		if value == "" {
-			continue
-		}
-		if _, ok := seen[value]; ok {
-			continue
-		}
-		seen[value] = struct{}{}
-		unique = append(unique, value)
-	}
-	sort.SliceStable(unique, func(i, j int) bool {
-		return len(unique[i]) > len(unique[j])
-	})
-	return unique
+	return classifyMusicCommandErrorForLog(err)
 }
 
 func (b *Bot) currentMusicUserVoiceChannelID(guildID, userID string) string {
@@ -663,21 +587,30 @@ func (b *Bot) playMusicTrack(ctx context.Context, track music.Track) (err error)
 
 func (b *Bot) playMusicTrackWithConnection(ctx context.Context, conn music.VoiceConnection, track music.Track) (err error) {
 	streamReq := musicStreamRequestForTrack(ctx, track)
-	logger.Info("event=%q action=%q outcome=%q guild_id=%q voice_channel_id=%q queue_item_id=%q track_title=%q track_url_fingerprint=%q", "music_playback", "prepare_track", "start", track.GuildID, track.VoiceChannelID, track.QueueItemID, track.Title, musicQueryFingerprint(track.URL))
+	logger.Info("event=%q action=%q outcome=%q guild_id=%q voice_channel_id=%q queue_item_id=%q track_url_fingerprint=%q", "music_playback", "prepare_track", "start", track.GuildID, track.VoiceChannelID, track.QueueItemID, musicQueryFingerprint(track.URL))
 	args, err := youtube.BuildStreamArgs(streamReq)
 	if err != nil {
-		logger.Warn("event=%q action=%q outcome=%q guild_id=%q voice_channel_id=%q queue_item_id=%q track_url_fingerprint=%q error=%q", "music_playback", "build_stream_args", "failure", track.GuildID, track.VoiceChannelID, track.QueueItemID, musicQueryFingerprint(track.URL), sanitizeMusicCommandErrorForLog(err, track.URL))
+		message := "event=%q action=%q outcome=%q guild_id=%q voice_channel_id=%q queue_item_id=%q track_url_fingerprint=%q"
+		args := []interface{}{"music_playback", "build_stream_args", "failure", track.GuildID, track.VoiceChannelID, track.QueueItemID, musicQueryFingerprint(track.URL)}
+		message, args = appendMusicOperatorErrorFields(message, args, err, "youtube_stream", "build_stream_args", track.URL, track.Title)
+		logger.Warn(message, args...)
 		return err
 	}
 	stream, err := youtube.StartStream(ctx, youtube.StreamCommand{Binary: "yt-dlp", Args: args})
 	if err != nil {
-		logger.Warn("event=%q action=%q outcome=%q guild_id=%q voice_channel_id=%q queue_item_id=%q track_url_fingerprint=%q error=%q", "music_playback", "start_stream", "failure", track.GuildID, track.VoiceChannelID, track.QueueItemID, musicQueryFingerprint(track.URL), sanitizeMusicCommandErrorForLog(err, track.URL))
+		message := "event=%q action=%q outcome=%q guild_id=%q voice_channel_id=%q queue_item_id=%q track_url_fingerprint=%q"
+		args := []interface{}{"music_playback", "start_stream", "failure", track.GuildID, track.VoiceChannelID, track.QueueItemID, musicQueryFingerprint(track.URL)}
+		message, args = appendMusicOperatorErrorFields(message, args, err, "youtube_stream", "start_stream", track.URL, track.Title)
+		logger.Warn(message, args...)
 		return err
 	}
 	spool, err := startMusicDownloadSpool(ctx, stream, b.newMusicDownloadSpoolQuota(track.GuildID))
 	if err != nil {
 		_ = stream.Close()
-		logger.Warn("event=%q action=%q outcome=%q guild_id=%q voice_channel_id=%q queue_item_id=%q track_url_fingerprint=%q error=%q", "music_playback", "start_spool", "failure", track.GuildID, track.VoiceChannelID, track.QueueItemID, musicQueryFingerprint(track.URL), sanitizeMusicCommandErrorForLog(err, track.URL))
+		message := "event=%q action=%q outcome=%q guild_id=%q voice_channel_id=%q queue_item_id=%q track_url_fingerprint=%q"
+		args := []interface{}{"music_playback", "start_spool", "failure", track.GuildID, track.VoiceChannelID, track.QueueItemID, musicQueryFingerprint(track.URL)}
+		message, args = appendMusicOperatorErrorFields(message, args, err, "music_playback", "start_spool", track.URL, track.Title)
+		logger.Warn(message, args...)
 		return err
 	}
 	defer func() {
@@ -689,14 +622,20 @@ func (b *Bot) playMusicTrackWithConnection(ctx context.Context, conn music.Voice
 	prebufferBytes := musicDownloadStartupPrebufferBytes(musicStreamBitrateKbps)
 	logger.Info("event=%q action=%q outcome=%q guild_id=%q voice_channel_id=%q queue_item_id=%q track_url_fingerprint=%q prebuffer_bytes=%q", "music_playback", "download_prebuffer", "start", track.GuildID, track.VoiceChannelID, track.QueueItemID, musicQueryFingerprint(track.URL), fmt.Sprintf("%d", prebufferBytes))
 	if err := spool.WaitForBuffered(ctx, prebufferBytes); err != nil {
-		logger.Warn("event=%q action=%q outcome=%q guild_id=%q voice_channel_id=%q queue_item_id=%q track_url_fingerprint=%q buffered_bytes=%q error=%q", "music_playback", "download_prebuffer", "failure", track.GuildID, track.VoiceChannelID, track.QueueItemID, musicQueryFingerprint(track.URL), fmt.Sprintf("%d", spool.BufferedBytes()), sanitizeMusicCommandErrorForLog(err, track.URL))
+		message := "event=%q action=%q outcome=%q guild_id=%q voice_channel_id=%q queue_item_id=%q track_url_fingerprint=%q buffered_bytes=%q"
+		args := []interface{}{"music_playback", "download_prebuffer", "failure", track.GuildID, track.VoiceChannelID, track.QueueItemID, musicQueryFingerprint(track.URL), fmt.Sprintf("%d", spool.BufferedBytes())}
+		message, args = appendMusicOperatorErrorFields(message, args, err, "music_playback", "download_prebuffer", track.URL, track.Title)
+		logger.Warn(message, args...)
 		return err
 	}
 	logger.Info("event=%q action=%q outcome=%q guild_id=%q voice_channel_id=%q queue_item_id=%q track_url_fingerprint=%q buffered_bytes=%q", "music_playback", "download_prebuffer", "success", track.GuildID, track.VoiceChannelID, track.QueueItemID, musicQueryFingerprint(track.URL), fmt.Sprintf("%d", spool.BufferedBytes()))
 
 	opus, err := startMusicOpusTranscode(ctx, musicOpusTranscodeCommand{Input: spool})
 	if err != nil {
-		logger.Warn("event=%q action=%q outcome=%q guild_id=%q voice_channel_id=%q queue_item_id=%q track_url_fingerprint=%q error=%q", "music_playback", "start_transcode", "failure", track.GuildID, track.VoiceChannelID, track.QueueItemID, musicQueryFingerprint(track.URL), sanitizeMusicCommandErrorForLog(err, track.URL))
+		message := "event=%q action=%q outcome=%q guild_id=%q voice_channel_id=%q queue_item_id=%q track_url_fingerprint=%q"
+		args := []interface{}{"music_playback", "start_transcode", "failure", track.GuildID, track.VoiceChannelID, track.QueueItemID, musicQueryFingerprint(track.URL)}
+		message, args = appendMusicOperatorErrorFields(message, args, err, "music_playback", "start_transcode", track.URL, track.Title)
+		logger.Warn(message, args...)
 		return err
 	}
 	defer func() {
@@ -729,116 +668,6 @@ func musicDownloadStartupPrebufferBytes(bitrateKbps int) int64 {
 		return 0
 	}
 	return int64(bitrateKbps) * 1000 * int64(musicDownloadStartupRunway/time.Second) / 8
-}
-
-type musicURLIngressResult struct {
-	consumed bool
-	reason   string
-}
-
-type musicURLMessageHandle struct {
-	guildID     string
-	channelID   string
-	messageID   string
-	authorID    string
-	authorIsBot bool
-	content     string
-	webhookID   string
-	messageType int
-}
-
-func newMusicURLMessageHandle(message *discordMessageCreate) musicURLMessageHandle {
-	raw := messageCreateMessage(message)
-	messageType := discordMessageTypeDefaultRaw
-	if raw != nil {
-		messageType = raw.Type
-	}
-	return musicURLMessageHandle{
-		guildID:     messageCreateGuildID(message),
-		channelID:   messageCreateChannelID(message),
-		messageID:   messageCreateID(message),
-		authorID:    messageCreateAuthorID(message),
-		authorIsBot: messageCreateAuthorIsBot(message),
-		content:     messageContentValue(raw),
-		webhookID:   messageCreateWebhookID(message),
-		messageType: messageType,
-	}
-}
-
-func (b *Bot) handleMusicURLMessageIngressHandle(handle musicURLMessageHandle) musicURLIngressResult {
-	if b == nil {
-		return musicURLIngressResult{reason: "bot_unavailable"}
-	}
-	guildID := strings.TrimSpace(handle.guildID)
-	channelID := strings.TrimSpace(handle.channelID)
-	messageID := strings.TrimSpace(handle.messageID)
-	userID := strings.TrimSpace(handle.authorID)
-	if guildID == "" || channelID == "" || messageID == "" || userID == "" || handle.authorIsBot || strings.TrimSpace(handle.webhookID) != "" || handle.messageType != discordMessageTypeDefaultRaw {
-		return musicURLIngressResult{reason: "unsupported_message"}
-	}
-	query, ok := plainYouTubeMusicURL(handle.content)
-	if !ok {
-		return musicURLIngressResult{reason: "not_plain_youtube_url"}
-	}
-	config, err := b.getMusicPanelConfig(guildID)
-	if err != nil || config == nil || !config.Enabled || config.ChannelID == nil || strings.TrimSpace(*config.ChannelID) != channelID {
-		if err != nil {
-			logger.Warn("event=%q action=%q outcome=%q guild_id=%q channel_id=%q message_id=%q error=%q", "music_url_ingress", "config_lookup", "ignored", guildID, channelID, messageID, err.Error())
-		}
-		return musicURLIngressResult{reason: "music_channel_mismatch"}
-	}
-	result := musicURLIngressResult{consumed: true, reason: "consumed"}
-	defer b.deleteConsumedMusicURLMessage(guildID, channelID, messageID, userID)
-
-	voiceChannelID := b.currentMusicUserVoiceChannelID(guildID, userID)
-	if voiceChannelID == "" {
-		logger.Warn("event=%q action=%q outcome=%q guild_id=%q channel_id=%q message_id=%q user_id=%q", "music_url_ingress", "add_track", "missing_voice", guildID, channelID, messageID, userID)
-		return result
-	}
-	ctx, cancel := context.WithTimeout(b.musicCommandContext(), musicMetadataTimeout)
-	defer cancel()
-	_, err = b.addMusicTrack(ctx, musicAddTrackRequest{GuildID: guildID, UserID: userID, VoiceChannelID: voiceChannelID, Query: query, Source: "message_url"})
-	if err != nil {
-		logger.Warn("event=%q action=%q outcome=%q guild_id=%q channel_id=%q message_id=%q user_id=%q error=%q", "music_url_ingress", "add_track", "failed", guildID, channelID, messageID, userID, sanitizeMusicCommandErrorForLog(err, query))
-		return result
-	}
-	b.refreshMusicPanel(guildID)
-	logger.Info("event=%q action=%q outcome=%q guild_id=%q channel_id=%q message_id=%q user_id=%q", "music_url_ingress", "add_track", "queued", guildID, channelID, messageID, userID)
-	return result
-}
-
-func (b *Bot) deleteConsumedMusicURLMessage(guildID, channelID, messageID, userID string) {
-	runtime := b.resolveDiscordRuntime()
-	if runtime == nil {
-		logger.Warn("event=%q action=%q outcome=%q guild_id=%q channel_id=%q message_id=%q user_id=%q", "music_url_ingress", "delete_message", "runtime_unavailable", guildID, channelID, messageID, userID)
-		return
-	}
-	if err := runtime.ChannelMessageDelete(channelID, messageID); err != nil {
-		kind := runtime.ClassifyMessageRESTError(err)
-		if kind == discordMessageRESTErrorUnknownMessage {
-			return
-		}
-		logger.Warn("event=%q action=%q outcome=%q guild_id=%q channel_id=%q message_id=%q user_id=%q error=%q", "music_url_ingress", "delete_message", string(kind), guildID, channelID, messageID, userID, err.Error())
-	}
-}
-
-func plainYouTubeMusicURL(content string) (string, bool) {
-	trimmed := strings.TrimSpace(content)
-	fields := strings.Fields(trimmed)
-	if len(fields) != 1 || fields[0] != trimmed {
-		return "", false
-	}
-	parsed, err := url.Parse(trimmed)
-	if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" {
-		return "", false
-	}
-	host := strings.ToLower(parsed.Hostname())
-	switch host {
-	case "youtube.com", "www.youtube.com", "m.youtube.com", "music.youtube.com", "youtu.be":
-		return trimmed, true
-	default:
-		return "", false
-	}
 }
 
 func (b *Bot) musicChannelConflictsWithTTSChannel(guildID, selectedChannelID string) (bool, error) {

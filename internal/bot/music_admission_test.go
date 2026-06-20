@@ -3,11 +3,14 @@ package bot
 import (
 	"context"
 	"errors"
+	"fmt"
+	"strings"
 	"testing"
 	"time"
 
 	"poolbot/internal/models"
 	"poolbot/internal/music"
+	"poolbot/internal/youtube"
 )
 
 func TestMusicPanelAdmissionReportsQueueFullAfterFinalEnqueueRace(t *testing.T) {
@@ -129,9 +132,15 @@ func TestHandleMusicURLMessageIngressConsumesMissingVoiceAndDeletes(t *testing.T
 		return music.Track{}, nil
 	}
 	deleted := ""
-	testRuntimeSession(b.runtime).ChannelMessageDeleteFn = func(_ string, messageID string) error {
+	session := testRuntimeSession(b.runtime)
+	session.ChannelMessageDeleteFn = func(_ string, messageID string) error {
 		deleted = messageID
 		return nil
+	}
+	var notice discordMessageSpec
+	session.CreateChannelMessageFn = func(_ string, spec discordMessageSpec) (*discordMessage, error) {
+		notice = spec
+		return &discordMessage{ID: "notice-1"}, nil
 	}
 
 	result := b.handleMusicURLMessageIngressHandle(musicURLMessageHandle{
@@ -149,7 +158,11 @@ func TestHandleMusicURLMessageIngressConsumesMissingVoiceAndDeletes(t *testing.T
 	if deleted != "message-1" {
 		t.Fatalf("expected URL message delete after missing voice, got %q", deleted)
 	}
+	if notice.Content != "<@user-1>" {
+		t.Fatalf("missing-voice notice content = %q, want requester mention", notice.Content)
+	}
 }
+
 func TestHandleMusicURLMessageIngressAdmissionFailureDeletes(t *testing.T) {
 	channelID := "music-text"
 	b := &Bot{runtime: newDiscordRuntime(&discordSession{})}
@@ -164,9 +177,13 @@ func TestHandleMusicURLMessageIngressAdmissionFailureDeletes(t *testing.T) {
 		return music.ErrQueueFull
 	}
 	deleted := ""
-	testRuntimeSession(b.runtime).ChannelMessageDeleteFn = func(_ string, messageID string) error {
+	session := testRuntimeSession(b.runtime)
+	session.ChannelMessageDeleteFn = func(_ string, messageID string) error {
 		deleted = messageID
 		return nil
+	}
+	session.CreateChannelMessageFn = func(string, discordMessageSpec) (*discordMessage, error) {
+		return &discordMessage{ID: "notice-1"}, nil
 	}
 
 	result := b.handleMusicURLMessageIngressHandle(musicURLMessageHandle{
@@ -183,6 +200,176 @@ func TestHandleMusicURLMessageIngressAdmissionFailureDeletes(t *testing.T) {
 	}
 	if deleted != "message-1" {
 		t.Fatalf("expected URL message delete after admission failure, got %q", deleted)
+	}
+}
+
+func TestMusicURLIngressCountryRestrictionNotifiesRequesterAndDeletes(t *testing.T) {
+	channelID := "music-text"
+	b := &Bot{runtime: newDiscordRuntime(&discordSession{})}
+	b.getMusicPanelConfigFn = func(string) (*models.MusicChannel, error) {
+		return &models.MusicChannel{GuildID: "guild-1", ChannelID: &channelID, Enabled: true}, nil
+	}
+	b.currentMusicUserVoiceChannelIDFn = func(string, string) string { return "voice-1" }
+	b.resolveMusicTrackFn = func(_ context.Context, req musicResolveRequest) (music.Track, error) {
+		return music.Track{}, fmt.Errorf("resolve %s: %w", req.Query, youtube.ErrCountryRestricted)
+	}
+	b.enqueueMusicTrackFn = func(context.Context, string, music.Track) error {
+		t.Fatal("country-restricted raw URL should not enqueue a music track")
+		return nil
+	}
+	deleted := ""
+	session := testRuntimeSession(b.runtime)
+	session.ChannelMessageDeleteFn = func(_ string, messageID string) error {
+		deleted = messageID
+		return nil
+	}
+	var notice discordMessageSpec
+	session.CreateChannelMessageFn = func(gotChannelID string, spec discordMessageSpec) (*discordMessage, error) {
+		if gotChannelID != channelID {
+			t.Fatalf("country-restriction notice channel = %q, want %q", gotChannelID, channelID)
+		}
+		notice = spec
+		return &discordMessage{ID: "notice-1"}, nil
+	}
+	session.EditChannelMessageFn = func(string, string, discordMessageSpec) (*discordMessage, error) {
+		t.Fatal("raw URL metadata failure notice must be a short new channel message")
+		return nil, nil
+	}
+
+	var result musicURLIngressResult
+	logs := captureBotLogsAtLevel(t, "info", func() {
+		result = b.handleMusicURLMessageIngressHandle(musicURLMessageHandle{
+			guildID:     "guild-1",
+			channelID:   channelID,
+			messageID:   "message-1",
+			authorID:    "user-1",
+			content:     "https://www.youtube.com/watch?v=country-blocked",
+			messageType: discordMessageTypeDefaultRaw,
+		})
+	})
+
+	if !result.consumed {
+		t.Fatalf("expected failed raw URL ingress to be consumed, got %+v", result)
+	}
+	if deleted != "message-1" {
+		t.Fatalf("expected failed raw URL message delete, got %q", deleted)
+	}
+	if len(b.musicPanelRefreshes) != 0 {
+		t.Fatalf("failed raw URL ingress refreshes = %+v, want none", b.musicPanelRefreshes)
+	}
+	if notice.Content != "<@user-1>" {
+		t.Fatalf("country-restriction notice content = %q, want requester mention", notice.Content)
+	}
+	if len(notice.Embeds) != 1 || notice.Embeds[0].Title != "❌ 오류" || notice.Embeds[0].Description != musicCountryRestrictedMessage || notice.Embeds[0].Color != musicCommandErrorColor {
+		t.Fatalf("country-restriction notice = %+v, want canonical error embed", notice)
+	}
+	t.Logf("country_restriction_notice=%s", notice.Embeds[0].Description)
+	for _, forbidden := range []string{"country-blocked", "youtube country restricted", "resolve ", "yt-dlp", "https://www.youtube.com"} {
+		if strings.Contains(notice.Content, forbidden) || strings.Contains(notice.Embeds[0].Description, forbidden) {
+			t.Fatalf("country-restriction notice leaked raw/internal detail %q in %+v", forbidden, notice)
+		}
+	}
+	for _, want := range []string{
+		`event="music_url_ingress"`,
+		`action="add_track"`,
+		`outcome="failed"`,
+		`guild_id="guild-1"`,
+		`channel_id="music-text"`,
+		`message_id="message-1"`,
+		`user_id="user-1"`,
+		`error_class="youtube_country_restricted"`,
+		`error_source="youtube_metadata"`,
+		`error_operation="resolve_metadata"`,
+		`error_detail="resolve <redacted>: youtube country restricted"`,
+		`error_fingerprint="sha256:`,
+	} {
+		if !strings.Contains(logs, want) {
+			t.Fatalf("expected %q in raw URL failure logs %q", want, logs)
+		}
+	}
+}
+
+func TestMusicURLIngressUnplayableURLNotifiesRequesterAndDeletes(t *testing.T) {
+	tests := []struct {
+		name        string
+		content     string
+		resolveErr  error
+		wantMessage string
+		forbidden   []string
+	}{
+		{
+			name:        "playlist",
+			content:     "https://www.youtube.com/playlist?list=PLFgquLnL59alCl_2TQvOiD5Vgm1hCaGSI",
+			resolveErr:  fmt.Errorf("resolve playlist SECRET-LIST-ID: %w", youtube.ErrPlaylistURLUnsupported),
+			wantMessage: "플레이리스트 링크는 아직 지원하지 않습니다. 단일 영상 URL이나 검색어를 입력해 주세요.",
+			forbidden:   []string{"SECRET-LIST-ID", "resolve ", "yt-dlp", "https://www.youtube.com"},
+		},
+		{
+			name:        "live",
+			content:     "https://www.youtube.com/watch?v=live-video",
+			resolveErr:  fmt.Errorf("policy rejected live-video: %w", errMusicLiveTrackUnsupported),
+			wantMessage: "라이브 음악은 재생할 수 없습니다.",
+			forbidden:   []string{"live-video", "policy rejected", "yt-dlp", "https://www.youtube.com"},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			channelID := "music-text"
+			b := &Bot{runtime: newDiscordRuntime(&discordSession{})}
+			b.getMusicPanelConfigFn = func(string) (*models.MusicChannel, error) {
+				return &models.MusicChannel{GuildID: "guild-1", ChannelID: &channelID, Enabled: true}, nil
+			}
+			b.currentMusicUserVoiceChannelIDFn = func(string, string) string { return "voice-1" }
+			b.resolveMusicTrackFn = func(context.Context, musicResolveRequest) (music.Track, error) {
+				return music.Track{}, tt.resolveErr
+			}
+			b.enqueueMusicTrackFn = func(context.Context, string, music.Track) error {
+				t.Fatalf("%s raw URL should not enqueue a music track", tt.name)
+				return nil
+			}
+			deleted := ""
+			session := testRuntimeSession(b.runtime)
+			session.ChannelMessageDeleteFn = func(_ string, messageID string) error {
+				deleted = messageID
+				return nil
+			}
+			var notice discordMessageSpec
+			session.CreateChannelMessageFn = func(gotChannelID string, spec discordMessageSpec) (*discordMessage, error) {
+				if gotChannelID != channelID {
+					t.Fatalf("%s notice channel = %q, want %q", tt.name, gotChannelID, channelID)
+				}
+				notice = spec
+				return &discordMessage{ID: "notice-" + tt.name}, nil
+			}
+
+			result := b.handleMusicURLMessageIngressHandle(musicURLMessageHandle{
+				guildID:     "guild-1",
+				channelID:   channelID,
+				messageID:   "message-1",
+				authorID:    "user-1",
+				content:     tt.content,
+				messageType: discordMessageTypeDefaultRaw,
+			})
+
+			if !result.consumed {
+				t.Fatalf("expected %s raw URL ingress to be consumed, got %+v", tt.name, result)
+			}
+			if deleted != "message-1" {
+				t.Fatalf("expected %s raw URL message delete, got %q", tt.name, deleted)
+			}
+			if notice.Content != "<@user-1>" {
+				t.Fatalf("%s notice content = %q, want requester mention", tt.name, notice.Content)
+			}
+			if len(notice.Embeds) != 1 || notice.Embeds[0].Title != "❌ 오류" || notice.Embeds[0].Description != tt.wantMessage || notice.Embeds[0].Color != musicCommandErrorColor {
+				t.Fatalf("%s notice = %+v, want canonical error embed", tt.name, notice)
+			}
+			for _, forbidden := range tt.forbidden {
+				if strings.Contains(notice.Content, forbidden) || strings.Contains(notice.Embeds[0].Description, forbidden) {
+					t.Fatalf("%s notice leaked raw/internal detail %q in %+v", tt.name, forbidden, notice)
+				}
+			}
+		})
 	}
 }
 

@@ -2,8 +2,11 @@ package youtube
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
+	"fmt"
 	"os/exec"
+	"regexp"
 	"strings"
 	"testing"
 )
@@ -140,6 +143,71 @@ func TestResolveMetadataClassifiesBotVerificationFailure(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "yt-dlp metadata") {
 		t.Fatalf("ResolveMetadata error = %v, want yt-dlp context", err)
+	}
+	if strings.Contains(err.Error(), "cookies") || strings.Contains(err.Error(), "lHPqA88uJaw") {
+		t.Fatalf("ResolveMetadata error leaked raw yt-dlp stderr: %v", err)
+	}
+}
+
+func TestResolveMetadataCommandFailureHidesRawStderr(t *testing.T) {
+	_, err := ResolveMetadata(context.Background(), "https://www.youtube.com/watch?v=private", MetadataCommand{
+		CommandContext: metadataCommandFailure("ERROR: [youtube] private: private song title unavailable"),
+	})
+	if err == nil {
+		t.Fatal("ResolveMetadata returned nil error for command failure")
+	}
+	if !strings.Contains(err.Error(), "yt-dlp metadata") {
+		t.Fatalf("ResolveMetadata error = %v, want yt-dlp context", err)
+	}
+	if strings.Contains(err.Error(), "private song title") || strings.Contains(err.Error(), "private") {
+		t.Fatalf("ResolveMetadata error leaked raw yt-dlp stderr: %v", err)
+	}
+}
+
+func TestResolveMetadataCommandFailureCarriesSafeDiagnostic(t *testing.T) {
+	rawStderr := "ERROR: [youtube] SECRET_VIDEO_ID: proxy route failed for https://music.youtube.com/watch?v=SECRET_VIDEO_ID&token=SECRET_TOKEN while resolving private song title at /tmp/poolbot/cookies.txt"
+
+	_, err := ResolveMetadata(context.Background(), "https://www.youtube.com/watch?v=SECRET_VIDEO_ID", MetadataCommand{
+		CommandContext: metadataCommandFailure(rawStderr),
+	})
+
+	if err == nil {
+		t.Fatal("ResolveMetadata returned nil error for command failure")
+	}
+	var providerErr *ProviderCommandError
+	if !errors.As(err, &providerErr) {
+		t.Fatalf("ResolveMetadata error = %T %[1]v, want ProviderCommandError", err)
+	}
+	if providerErr.SafeDetail() == "" || !strings.Contains(providerErr.SafeDetail(), "proxy route failed") {
+		t.Fatalf("SafeDetail = %q, want proxy route failed cause", providerErr.SafeDetail())
+	}
+	assertSafeProviderDiagnostic(t, err, providerErr, rawStderr)
+}
+
+func TestResolveMetadataClassifiesCountryRestrictionFailure(t *testing.T) {
+	command := MetadataCommand{
+		CommandContext: metadataCommandFailure("ERROR: [youtube] restricted: The uploader has not made this video available in your country"),
+	}
+
+	_, err := ResolveMetadata(context.Background(), "https://www.youtube.com/watch?v=restricted", command)
+
+	if !errors.Is(err, ErrCountryRestricted) {
+		t.Fatalf("ResolveMetadata error = %v, want ErrCountryRestricted", err)
+	}
+	if errors.Is(err, ErrBotVerificationRequired) {
+		t.Fatalf("ResolveMetadata error = %v, did not want ErrBotVerificationRequired", err)
+	}
+}
+
+func TestResolveMetadataDoesNotClassifyGenericUnavailableAsCountryRestriction(t *testing.T) {
+	command := MetadataCommand{
+		CommandContext: metadataCommandFailure("ERROR: [youtube] unavailable: Video unavailable"),
+	}
+
+	_, err := ResolveMetadata(context.Background(), "https://www.youtube.com/watch?v=unavailable", command)
+
+	if errors.Is(err, ErrCountryRestricted) {
+		t.Fatalf("ResolveMetadata error = %v, did not want ErrCountryRestricted", err)
 	}
 }
 
@@ -314,6 +382,41 @@ func TestSearchMetadataRejectsEmptyQueryAndClassifiesFailures(t *testing.T) {
 	}
 }
 
+func TestSearchMetadataClassifiesCountryRestrictionFailure(t *testing.T) {
+	command := MetadataCommand{
+		CommandContext: metadataCommandFailure("ERROR: [youtube] restricted: The uploader has not made this video available in your country"),
+	}
+
+	_, err := SearchMetadata(context.Background(), "restricted song", 5, command)
+
+	if !errors.Is(err, ErrCountryRestricted) {
+		t.Fatalf("SearchMetadata error = %v, want ErrCountryRestricted", err)
+	}
+	if errors.Is(err, ErrBotVerificationRequired) {
+		t.Fatalf("SearchMetadata error = %v, did not want ErrBotVerificationRequired", err)
+	}
+}
+
+func TestSearchMetadataCommandFailureCarriesSafeDiagnostic(t *testing.T) {
+	rawStderr := "ERROR: [youtube] SECRET_SEARCH_ID: status 400 from https://www.youtube.com/results?search_query=private+song+title&cookie=SECRET_COOKIE for private song title"
+
+	_, err := SearchMetadataWithStats(context.Background(), "private song title", 5, MetadataCommand{
+		CommandContext: metadataCommandFailure(rawStderr),
+	})
+
+	if err == nil {
+		t.Fatal("SearchMetadataWithStats returned nil error for command failure")
+	}
+	var providerErr *ProviderCommandError
+	if !errors.As(err, &providerErr) {
+		t.Fatalf("SearchMetadataWithStats error = %T %[1]v, want ProviderCommandError", err)
+	}
+	if providerErr.SafeDetail() == "" || !strings.Contains(providerErr.SafeDetail(), "status 400") {
+		t.Fatalf("SafeDetail = %q, want status 400 cause", providerErr.SafeDetail())
+	}
+	assertSafeProviderDiagnostic(t, err, providerErr, rawStderr)
+}
+
 func TestSearchMetadataWithStatsCountsInvalidAndEmptyEntries(t *testing.T) {
 	result, err := SearchMetadataWithStats(context.Background(), "lofi", 5, MetadataCommand{
 		CommandContext: metadataCommandOutput(`{"entries":[
@@ -427,5 +530,37 @@ func metadataCommandFailureWithOutput(stdout, stderr string) func(context.Contex
 	return func(ctx context.Context, _ string, _ ...string) *exec.Cmd {
 		script := "cat <<'JSON'\n" + stdout + "\nJSON\ncat >&2 <<'ERR'\n" + stderr + "\nERR\nexit 1"
 		return exec.CommandContext(ctx, "/bin/sh", "-c", script)
+	}
+}
+
+func assertSafeProviderDiagnostic(t *testing.T, err error, providerErr *ProviderCommandError, raw string) {
+	t.Helper()
+
+	expectedFingerprint := sha256.Sum256([]byte(raw))
+	expected := fmt.Sprintf("sha256:%x", expectedFingerprint[:8])
+	if providerErr.Fingerprint() != expected {
+		t.Fatalf("Fingerprint = %q, want %q", providerErr.Fingerprint(), expected)
+	}
+	if !regexp.MustCompile(`^sha256:[0-9a-f]{16}$`).MatchString(providerErr.Fingerprint()) {
+		t.Fatalf("Fingerprint = %q, want sha256:<16 lowercase hex>", providerErr.Fingerprint())
+	}
+	unsafeValues := []string{
+		"SECRET_VIDEO_ID",
+		"SECRET_SEARCH_ID",
+		"SECRET_TOKEN",
+		"SECRET_COOKIE",
+		"private song title",
+		"music.youtube.com",
+		"youtube.com/results",
+		"/tmp/poolbot",
+		"cookies.txt",
+	}
+	for _, unsafeValue := range unsafeValues {
+		if strings.Contains(err.Error(), unsafeValue) {
+			t.Fatalf("Error() leaked %q in %q", unsafeValue, err.Error())
+		}
+		if strings.Contains(providerErr.SafeDetail(), unsafeValue) {
+			t.Fatalf("SafeDetail leaked %q in %q", unsafeValue, providerErr.SafeDetail())
+		}
 	}
 }

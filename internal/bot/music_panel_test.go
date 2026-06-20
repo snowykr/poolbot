@@ -12,18 +12,19 @@ import (
 
 	"poolbot/internal/models"
 	"poolbot/internal/music"
+	"poolbot/internal/youtube"
 )
 
 func TestRenderMusicPanelMessagePlaying(t *testing.T) {
 	snapshot := music.SessionSnapshot{
-		Current:               &music.Track{Title: "Song", URL: "https://example.com/song", Thumbnail: "https://example.com/thumb.jpg", Duration: "3:21", Uploader: "artist", RequestedByID: "user-1"},
-		Queue:                 []music.Track{{Title: "Next song", Duration: "4:00", Uploader: "artist 2", RequestedBy: "tester", QueueItemID: "q-2"}},
+		Current:               &music.Track{Title: "Song", URL: "https://example.com/song?token=SECRET", Thumbnail: "https://example.com/thumb.jpg", Duration: "3:21", Uploader: "artist", RequestedByID: "user-1"},
+		Queue:                 []music.Track{{Title: "Next song https://example.com/watch?v=SECRET", Duration: "4:00", Uploader: "artist 2", RequestedBy: "tester", QueueItemID: "q-2"}},
 		QueueGeneration:       7,
 		CurrentStartedAt:      time.Unix(1710000000, 0),
 		CurrentEstimatedEndAt: time.Unix(1710000201, 0),
 	}
 	spec := renderMusicPanelMessage(snapshot)
-	if len(spec.Embeds) != 1 || spec.Embeds[0].URL != "https://example.com/song" || spec.Embeds[0].Thumbnail != "https://example.com/thumb.jpg" {
+	if len(spec.Embeds) != 1 || spec.Embeds[0].URL != "" || spec.Embeds[0].Thumbnail != "" {
 		t.Fatalf("unexpected panel embed: %+v", spec.Embeds)
 	}
 	if len(spec.Components) != 3 {
@@ -37,7 +38,7 @@ func TestRenderMusicPanelMessagePlaying(t *testing.T) {
 		value string
 	}{
 		{name: "길이", value: "3:21"},
-		{name: "업로더", value: "artist"},
+		{name: "정보", value: "비공개"},
 		{name: "신청자", value: "<@user-1>"},
 		{name: "대기열", value: "1곡"},
 		{name: "시작 시간", value: "<t:1710000000:t>"},
@@ -67,11 +68,14 @@ func TestRenderMusicPanelMessagePlaying(t *testing.T) {
 	if queueSelect == nil || queueSelect.Disabled || len(queueSelect.Options) != 1 {
 		t.Fatalf("unexpected queue select: %+v", queueSelect)
 	}
-	if got := queueSelect.Options[0].Label; got != "1. Next song" {
-		t.Fatalf("queue option label = %q, want numbered label", got)
+	if got := queueSelect.Options[0].Label; got != "1. 대기열 항목" {
+		t.Fatalf("queue option label = %q, want generic public queue label", got)
 	}
 	if got := queueSelect.Options[0].Value; got != "7:q-2" {
 		t.Fatalf("queue option value = %q, want generation + queue item id", got)
+	}
+	if strings.Contains(queueSelect.Options[0].Description, "artist") || strings.Contains(queueSelect.Options[0].Description, "SECRET") {
+		t.Fatalf("queue option description leaked private metadata: %q", queueSelect.Options[0].Description)
 	}
 }
 func TestRenderMusicPanelMessagePlaybackTimeFallbacks(t *testing.T) {
@@ -559,12 +563,20 @@ func TestHandleMusicPanelComponentNextStartsNextQueuedTrack(t *testing.T) {
 		return ctx.Err()
 	})
 	b.musicSessionManager = manager
-	if err := manager.Enqueue(b.musicCommandContext(), "guild-1", music.Track{URL: "https://example.com/current", Title: "current", VoiceChannelID: "voice-1"}); err != nil {
+	if err := manager.Enqueue(b.musicCommandContext(), "guild-1", music.Track{URL: "https://example.com/current", Title: "current", RequestedByID: "user-1", VoiceChannelID: "voice-1"}); err != nil {
 		t.Fatalf("enqueue current returned error: %v", err)
 	}
 	if got := waitMusicPanelTrackTitle(t, started); got != "current" {
 		t.Fatalf("started track = %q, want current", got)
 	}
+	current := manager.Snapshot("guild-1").Current
+	if current == nil {
+		t.Fatal("expected current track")
+	}
+	b.registerMusicPlaybackFailureNotifier(*current, commandInteractionHandle{
+		guildID: "guild-1",
+		inner:   &discordInteraction{Member: &discordMember{User: &discordUser{ID: "user-1"}}},
+	}, panelID)
 	if err := manager.Enqueue(b.musicCommandContext(), "guild-1", music.Track{URL: "https://example.com/next", Title: "next", VoiceChannelID: "voice-1"}); err != nil {
 		t.Fatalf("enqueue next returned error: %v", err)
 	}
@@ -588,6 +600,14 @@ func TestHandleMusicPanelComponentNextStartsNextQueuedTrack(t *testing.T) {
 	}
 	if responseType != commandInteractionResponseDeferredUpdateMessage {
 		t.Fatalf("response type = %q, want deferred update", responseType)
+	}
+	if _, ok := b.consumeMusicPlaybackFailureNotifierForEvent(music.SessionLogEvent{
+		GuildID:       current.GuildID,
+		RequestedByID: current.RequestedByID,
+		TrackURL:      current.URL,
+		QueueItemID:   current.QueueItemID,
+	}); ok {
+		t.Fatal("expected next control to discard interrupted current-track playback failure notifier")
 	}
 }
 
@@ -709,7 +729,7 @@ func TestHandleMusicPanelComponentStopSchedulesFallbackRefreshWhenInteractionUpd
 		return ctx.Err()
 	})
 	b.musicSessionManager = manager
-	if err := manager.Enqueue(b.musicCommandContext(), "guild-1", music.Track{URL: "https://example.com/current", Title: "current", VoiceChannelID: "voice-1"}); err != nil {
+	if err := manager.Enqueue(b.musicCommandContext(), "guild-1", music.Track{URL: "https://example.com/current", Title: "current", RequestedByID: "user-1", VoiceChannelID: "voice-1"}); err != nil {
 		t.Fatalf("enqueue current returned error: %v", err)
 	}
 	select {
@@ -721,6 +741,14 @@ func TestHandleMusicPanelComponentStopSchedulesFallbackRefreshWhenInteractionUpd
 	b.musicPanelRefreshesMux.Lock()
 	b.musicPanelRefreshes = make(map[string]*musicPanelRefreshState)
 	b.musicPanelRefreshesMux.Unlock()
+	current := manager.Snapshot("guild-1").Current
+	if current == nil {
+		t.Fatal("expected current track")
+	}
+	b.registerMusicPlaybackFailureNotifier(*current, commandInteractionHandle{
+		guildID: "guild-1",
+		inner:   &discordInteraction{Member: &discordMember{User: &discordUser{ID: "user-1"}}},
+	}, panelID)
 
 	handle := commandInteractionHandle{
 		guildID:   "guild-1",
@@ -742,6 +770,14 @@ func TestHandleMusicPanelComponentStopSchedulesFallbackRefreshWhenInteractionUpd
 	if refresh == nil || refresh.ordinaryToken == 0 {
 		t.Fatalf("stop update failure did not schedule fallback refresh: %+v", refresh)
 	}
+	if _, ok := b.consumeMusicPlaybackFailureNotifierForEvent(music.SessionLogEvent{
+		GuildID:       current.GuildID,
+		RequestedByID: current.RequestedByID,
+		TrackURL:      current.URL,
+		QueueItemID:   current.QueueItemID,
+	}); ok {
+		t.Fatal("expected stop control to discard guild playback failure notifiers")
+	}
 }
 
 func TestHandleMusicPanelComponentPreviousRestartsCurrentTrack(t *testing.T) {
@@ -759,12 +795,20 @@ func TestHandleMusicPanelComponentPreviousRestartsCurrentTrack(t *testing.T) {
 		return ctx.Err()
 	})
 	b.musicSessionManager = manager
-	if err := manager.Enqueue(b.musicCommandContext(), "guild-1", music.Track{URL: "https://example.com/current", Title: "current", VoiceChannelID: "voice-1"}); err != nil {
+	if err := manager.Enqueue(b.musicCommandContext(), "guild-1", music.Track{URL: "https://example.com/current", Title: "current", RequestedByID: "user-1", VoiceChannelID: "voice-1"}); err != nil {
 		t.Fatalf("enqueue current returned error: %v", err)
 	}
 	if got := waitMusicPanelTrackTitle(t, started); got != "current" {
 		t.Fatalf("started track = %q, want current", got)
 	}
+	current := manager.Snapshot("guild-1").Current
+	if current == nil {
+		t.Fatal("expected current track")
+	}
+	b.registerMusicPlaybackFailureNotifier(*current, commandInteractionHandle{
+		guildID: "guild-1",
+		inner:   &discordInteraction{Member: &discordMember{User: &discordUser{ID: "user-1"}}},
+	}, panelID)
 	handle := commandInteractionHandle{
 		guildID:   "guild-1",
 		channelID: channelID,
@@ -782,6 +826,14 @@ func TestHandleMusicPanelComponentPreviousRestartsCurrentTrack(t *testing.T) {
 	}
 	if responseType != commandInteractionResponseDeferredUpdateMessage {
 		t.Fatalf("response type = %q, want deferred update", responseType)
+	}
+	if _, ok := b.consumeMusicPlaybackFailureNotifierForEvent(music.SessionLogEvent{
+		GuildID:       current.GuildID,
+		RequestedByID: current.RequestedByID,
+		TrackURL:      current.URL,
+		QueueItemID:   current.QueueItemID,
+	}); ok {
+		t.Fatal("expected previous control to discard interrupted current-track playback failure notifier")
 	}
 }
 
@@ -853,8 +905,13 @@ func TestHandleMusicPanelQueueActionMovesAndRemovesQueuedTrack(t *testing.T) {
 	b.musicSessionManager = manager
 	_ = manager.Enqueue(b.musicCommandContext(), "guild-1", music.Track{URL: "https://example.com/current", Title: "current", VoiceChannelID: "voice-1"})
 	_ = waitMusicPanelTrackTitle(t, started)
-	_ = manager.Enqueue(b.musicCommandContext(), "guild-1", music.Track{URL: "https://example.com/first", Title: "first", VoiceChannelID: "voice-1", QueueItemID: "q-first"})
-	_ = manager.Enqueue(b.musicCommandContext(), "guild-1", music.Track{URL: "https://example.com/second", Title: "second", VoiceChannelID: "voice-1", QueueItemID: "q-second"})
+	_ = manager.Enqueue(b.musicCommandContext(), "guild-1", music.Track{URL: "https://example.com/first", Title: "first", RequestedByID: "user-1", VoiceChannelID: "voice-1", QueueItemID: "q-first"})
+	secondTrack := music.Track{GuildID: "guild-1", URL: "https://example.com/second", Title: "second", RequestedByID: "user-1", VoiceChannelID: "voice-1", QueueItemID: "q-second"}
+	_ = manager.Enqueue(b.musicCommandContext(), "guild-1", secondTrack)
+	b.registerMusicPlaybackFailureNotifier(secondTrack, commandInteractionHandle{
+		guildID: "guild-1",
+		inner:   &discordInteraction{Member: &discordMember{User: &discordUser{ID: "user-1"}}},
+	}, "panel-1")
 	handle := commandInteractionHandle{
 		guildID:   "guild-1",
 		channelID: channelID,
@@ -882,6 +939,14 @@ func TestHandleMusicPanelQueueActionMovesAndRemovesQueuedTrack(t *testing.T) {
 	snapshot = manager.Snapshot("guild-1")
 	if len(snapshot.Queue) != 1 || snapshot.Queue[0].QueueItemID != "q-first" || spec.Embeds[0].Description != "대기열에서 제거했습니다." {
 		t.Fatalf("remove spec=%+v queue=%+v, want q-second removed", spec, snapshot.Queue)
+	}
+	if _, ok := b.consumeMusicPlaybackFailureNotifierForEvent(music.SessionLogEvent{
+		GuildID:       secondTrack.GuildID,
+		RequestedByID: secondTrack.RequestedByID,
+		TrackURL:      secondTrack.URL,
+		QueueItemID:   secondTrack.QueueItemID,
+	}); ok {
+		t.Fatal("expected queue remove action to discard removed-track playback failure notifier")
 	}
 }
 
@@ -925,8 +990,70 @@ func TestHandleMusicPanelModalSubmitAddsTrack(t *testing.T) {
 		return nil
 	}
 	b.handleMusicPanelModalSubmit(handle, musicPanelModalData{CustomID: musicPanelModalCustomID, Values: map[string]string{"query": "https://www.youtube.com/watch?v=lofi"}, MessageID: panelID})
-	if description != "resolved https://www.youtube.com/watch?v=lofi" {
-		t.Fatalf("modal add description = %q, want resolved URL title", description)
+	if description != "resolved http://<redacted_url>" {
+		t.Fatalf("modal add description = %q, want redacted resolved URL title", description)
+	}
+}
+
+func TestSanitizeMusicPanelDisplayTextRedactsPublicSensitiveFragments(t *testing.T) {
+	value := "  title with https://example.com/watch?v=SECRET_ID token=SECRET /tmp/poolbot/private.sock\nsecond line  "
+
+	got := sanitizeMusicPanelDisplayText(value)
+
+	want := "title with http://<redacted_url> token=<redacted> <path> second line"
+	if got != want {
+		t.Fatalf("display text = %q, want %q", got, want)
+	}
+}
+
+func TestHandleMusicPanelURLModalShowsCountryRestrictionError(t *testing.T) {
+	b := newTestBot()
+	channelID := "channel-1"
+	panelID := "panel-1"
+	b.getMusicPanelConfigFn = func(string) (*models.MusicChannel, error) {
+		return &models.MusicChannel{GuildID: "guild-1", ChannelID: &channelID, PanelMessageID: &panelID, ConfigGeneration: 1, Enabled: true}, nil
+	}
+	b.currentMusicUserVoiceChannelIDFn = func(string, string) string { return "voice-1" }
+	b.resolveMusicTrackFn = func(context.Context, musicResolveRequest) (music.Track, error) {
+		return music.Track{}, fmt.Errorf("resolve metadata: %w", youtube.ErrCountryRestricted)
+	}
+	b.enqueueMusicTrackFn = func(context.Context, string, music.Track) error {
+		t.Fatal("country-restricted URL modal should not enqueue a music track")
+		return nil
+	}
+
+	var deferred bool
+	var followupSpec commandMessageSpec
+	b.createFollowupMessageHandleFn = func(_ commandInteractionHandle, _ bool, spec commandMessageSpec) (*discordMessage, error) {
+		followupSpec = spec
+		return &discordMessage{ID: "country-error-followup"}, nil
+	}
+	handle := commandInteractionHandle{
+		guildID:   "guild-1",
+		channelID: channelID,
+		inner:     &discordInteraction{Member: &discordMember{User: &discordUser{ID: "user-1"}}},
+		respondMessageSpecFn: func(_ discordMessageSpec, responseType commandInteractionResponseType) error {
+			if responseType != commandInteractionResponseDeferredMessage {
+				t.Fatalf("modal submit response type = %s, want deferred message", responseType)
+			}
+			deferred = true
+			return nil
+		},
+	}
+
+	b.handleMusicPanelModalSubmit(handle, musicPanelModalData{CustomID: musicPanelModalCustomID, Values: map[string]string{"query": "https://www.youtube.com/watch?v=country-blocked"}, MessageID: panelID})
+
+	if !deferred {
+		t.Fatal("expected URL modal submit to defer before country-restriction followup")
+	}
+	if !followupSpec.Ephemeral || len(followupSpec.Embeds) != 1 {
+		t.Fatalf("country-restriction followup spec = %+v, want one ephemeral error embed", followupSpec)
+	}
+	if followupSpec.Embeds[0].Title != "❌ 오류" {
+		t.Fatalf("country-restriction followup title = %q, want ❌ 오류", followupSpec.Embeds[0].Title)
+	}
+	if followupSpec.Embeds[0].Description != testCountryRestrictionMusicErrorMessage {
+		t.Fatalf("country-restriction followup description = %q, want %q", followupSpec.Embeds[0].Description, testCountryRestrictionMusicErrorMessage)
 	}
 }
 
@@ -957,7 +1084,7 @@ func TestHandleMusicPanelModalSubmitReplacesPreviousPanelUserEphemeral(t *testin
 	createCalls := 0
 	b.createFollowupMessageHandleFn = func(_ commandInteractionHandle, _ bool, spec commandMessageSpec) (*discordMessage, error) {
 		createCalls++
-		wantDescription := map[int]string{1: "resolved https://www.youtube.com/watch?v=first", 2: "resolved https://www.youtube.com/watch?v=second"}[createCalls]
+		wantDescription := "resolved http://<redacted_url>"
 		if spec.Embeds[0].Description != wantDescription {
 			t.Fatalf("created description = %q, want %q", spec.Embeds[0].Description, wantDescription)
 		}
@@ -1076,7 +1203,11 @@ func TestHandleMusicPanelKeywordModalLogsDeferredResponseFailure(t *testing.T) {
 		`action="initial_search_defer"`,
 		`guild_id="guild-1"`,
 		`user_id="user-1"`,
-		`error="defer failed"`,
+		`error_class="music_error"`,
+		`error_source="discord_panel"`,
+		`error_operation="initial_search_defer"`,
+		`error_detail="defer failed"`,
+		`error_fingerprint="sha256:`,
 	} {
 		if !strings.Contains(logs, want) {
 			t.Fatalf("expected %q in logs %q", want, logs)
@@ -1499,6 +1630,31 @@ func TestHandleMusicPanelKeywordSearchErrorShowsChangeAndCancelOnly(t *testing.T
 	b.handleMusicPanelModalSubmit(handle, musicPanelModalData{CustomID: musicPanelModalCustomID, Values: map[string]string{"query": "broken"}, MessageID: panelID})
 	if len(searchSpec.Components) != 1 || len(searchSpec.Components[0].Buttons) != 2 || strings.Contains(searchSpec.Embeds[0].Description, "search failed") {
 		t.Fatalf("unexpected search-error spec: %+v", searchSpec)
+	}
+}
+
+func TestRenderMusicPanelSearchMessageShowsCountryRestrictionError(t *testing.T) {
+	session := musicPanelSearchSession{
+		id:      "search-session-1",
+		keyword: "country blocked",
+	}
+
+	spec := renderMusicPanelSearchMessage(session, fmt.Errorf("search metadata: %w", youtube.ErrCountryRestricted))
+
+	if !spec.Ephemeral {
+		t.Fatalf("country-restriction search spec = %+v, want ephemeral", spec)
+	}
+	if len(spec.Embeds) != 1 {
+		t.Fatalf("country-restriction search embeds = %+v, want one error embed", spec.Embeds)
+	}
+	if spec.Embeds[0].Title != "❌ 오류" {
+		t.Fatalf("country-restriction search title = %q, want ❌ 오류", spec.Embeds[0].Title)
+	}
+	if spec.Embeds[0].Description != testCountryRestrictionMusicErrorMessage {
+		t.Fatalf("country-restriction search description = %q, want %q", spec.Embeds[0].Description, testCountryRestrictionMusicErrorMessage)
+	}
+	if len(spec.Components) != 1 || len(spec.Components[0].Buttons) != 2 {
+		t.Fatalf("country-restriction search components = %+v, want change/cancel buttons only", spec.Components)
 	}
 }
 

@@ -1438,7 +1438,8 @@ func TestRunTTSPlaybackJobSkipsPreSpeakForPacketTriggeredTransport(t *testing.T)
 	if err := manager.Enqueue(&ttsIngressJob{GuildID: "guild-1", MessageID: "job-delayed-speaking", AuthorID: "author-1", TargetVoiceChannelID: "voice-1", VoiceKey: "kr-default", ConfigGeneration: currentConfig.ConfigGeneration, NormalizedText: "안녕하세요"}); err != nil {
 		t.Fatalf("enqueue returned error: %v", err)
 	}
-	awaitPlaybackState(t, manager, "guild-1", ttsSessionStateConnected)
+	awaitPlaybackFramesCount(t, conn, 1)
+	awaitPlaybackSpeakingStates(t, conn, []bool{true, false})
 
 	frames, speakingStates, disconnectCalls := conn.snapshot()
 	if len(frames) != 1 {
@@ -1476,6 +1477,128 @@ func TestRunTTSPlaybackJobStopsDelayedSpeakingAfterFirstSendFailure(t *testing.T
 	if len(speakingStates) != 2 || !speakingStates[0] || speakingStates[1] {
 		t.Fatalf("expected delayed first-send failure to stop speaking, got %v", speakingStates)
 	}
+}
+
+func TestRunTTSPlaybackJobSendFailureLogRedactsSensitiveError(t *testing.T) {
+	b, _, _, conn, currentConfig := newPlaybackTestBot(t)
+	b.currentTTSTargetVoiceChannelIDFn = func(string) string { return "voice-1" }
+	b.encodeTTSAudioFn = func(context.Context, []byte) ([]byte, error) {
+		return buildTestOggPage(1, 0, 0, []byte{3}, []byte{0x01, 0x02, 0x03}), nil
+	}
+	sendErr := stdErrors.New("send failed https://stream.example/videoplayback?token=SECRET proxy=http://token@proxy.local:8080 path=/tmp/poolbot/SECRET.sock")
+	conn.sendFrameFn = func(context.Context, []byte) error { return sendErr }
+	job := &ttsIngressJob{GuildID: "guild-1", MessageID: "job-redaction", AuthorID: "author-1", TargetVoiceChannelID: "voice-1", VoiceKey: "kr-default", ConfigGeneration: currentConfig.ConfigGeneration, NormalizedText: "안녕하세요"}
+
+	logs := captureBotLogsAtLevel(t, "info", func() {
+		_ = b.runTTSPlaybackJob(context.Background(), &ttsSessionPlaybackControl{}, job)
+	})
+
+	for _, leaked := range []string{"token=SECRET", "token@proxy.local", "/tmp/poolbot/SECRET.sock", "stream.example/videoplayback"} {
+		if strings.Contains(logs, leaked) {
+			t.Fatalf("expected TTS playback send failure logs to redact %q, got logs:\n%s", leaked, logs)
+		}
+	}
+	for _, want := range []string{
+		`reason="send_failure"`,
+		`error_class="tts_send_failure"`,
+		`error_detail="send failed http://<redacted_url> proxy=<redacted> path=<path>"`,
+		`error_fingerprint="sha256:`,
+	} {
+		if !strings.Contains(logs, want) {
+			t.Fatalf("expected TTS playback send failure logs to include %q, got logs:\n%s", want, logs)
+		}
+	}
+	assertNoLegacyTTSErrorField(t, logs)
+}
+
+func TestTTSPlaybackSidecarReadinessDiagnosticLog(t *testing.T) {
+	b, synth, _, _, currentConfig := newPlaybackTestBot(t)
+	b.currentTTSTargetVoiceChannelIDFn = func(string) string { return "voice-1" }
+	synth.waitReadyErr = &tts.HTTPStatusError{Operation: "readyz", StatusCode: 503, Body: `{"code":"warming","detail":"private user text SECRET token@proxy.local /tmp/poolbot/raw.wav"}`}
+	job := &ttsIngressJob{GuildID: "guild-1", MessageID: "job-ready-diagnostic", AuthorID: "author-1", TargetVoiceChannelID: "voice-1", VoiceKey: "kr-default", ConfigGeneration: currentConfig.ConfigGeneration, NormalizedText: "안녕하세요"}
+
+	logs := captureBotLogsAtLevel(t, "info", func() {
+		_ = b.runTTSPlaybackJob(context.Background(), &ttsSessionPlaybackControl{}, job)
+	})
+
+	line := requirePlaybackLogLineForMessage(t, logs, "job-ready-diagnostic", `reason="sidecar_not_ready"`)
+	for _, want := range []string{
+		`error_class="tts_sidecar_failure"`,
+		`error_detail="status 503 code warming"`,
+		`status_code="503"`,
+		`body_code="warming"`,
+		`error_fingerprint="sha256:`,
+	} {
+		if !strings.Contains(line, want) {
+			t.Fatalf("expected sidecar readiness diagnostic to include %q, got line:\n%s", want, line)
+		}
+	}
+	for _, leaked := range []string{"private user text", "SECRET", "token@proxy.local", "/tmp/poolbot/raw.wav"} {
+		if strings.Contains(line, leaked) {
+			t.Fatalf("expected sidecar readiness diagnostic to omit %q, got line:\n%s", leaked, line)
+		}
+	}
+	assertNoLegacyTTSErrorField(t, line)
+}
+
+func TestTTSPlaybackSynthStatusDiagnosticLog(t *testing.T) {
+	b, synth, _, _, currentConfig := newPlaybackTestBot(t)
+	b.currentTTSTargetVoiceChannelIDFn = func(string) string { return "voice-1" }
+	synth.synthErr = &tts.HTTPStatusError{Operation: "synthesize", StatusCode: 429, Body: `{"code":"rate_limited","detail":"private user text SECRET token@proxy.local /tmp/poolbot/raw.wav"}`}
+	job := &ttsIngressJob{GuildID: "guild-1", MessageID: "job-synth-diagnostic", AuthorID: "author-1", TargetVoiceChannelID: "voice-1", VoiceKey: "kr-default", ConfigGeneration: currentConfig.ConfigGeneration, NormalizedText: "안녕하세요"}
+
+	logs := captureBotLogsAtLevel(t, "info", func() {
+		_ = b.runTTSPlaybackJob(context.Background(), &ttsSessionPlaybackControl{}, job)
+	})
+
+	line := requirePlaybackLogLineForMessage(t, logs, "job-synth-diagnostic", `reason="synth_failure"`)
+	for _, want := range []string{
+		`error_class="tts_synth_failure"`,
+		`error_detail="status 429 code rate_limited"`,
+		`status_code="429"`,
+		`body_code="rate_limited"`,
+		`error_fingerprint="sha256:`,
+	} {
+		if !strings.Contains(line, want) {
+			t.Fatalf("expected synth status diagnostic to include %q, got line:\n%s", want, line)
+		}
+	}
+	for _, leaked := range []string{"private user text", "SECRET", "token@proxy.local", "/tmp/poolbot/raw.wav"} {
+		if strings.Contains(line, leaked) {
+			t.Fatalf("expected synth status diagnostic to omit %q, got line:\n%s", leaked, line)
+		}
+	}
+	assertNoLegacyTTSErrorField(t, line)
+}
+
+func TestTTSPlaybackStreamSetupDiagnosticLog(t *testing.T) {
+	b, synth, _, _, currentConfig := newPlaybackTestBot(t)
+	b.currentTTSTargetVoiceChannelIDFn = func(string) string { return "voice-1" }
+	synth.streamErr = &tts.HTTPStatusError{Operation: "synthesize-stream", StatusCode: 400, Body: `{"code":"model_rejected","detail":"private user text SECRET token@proxy.local /tmp/poolbot/raw.wav"}`}
+	job := &ttsIngressJob{GuildID: "guild-1", MessageID: "job-stream-diagnostic", AuthorID: "author-1", TargetVoiceChannelID: "voice-1", VoiceKey: tts.VoiceKeyGTTSKo, ConfigGeneration: currentConfig.ConfigGeneration, NormalizedText: "안녕하세요"}
+
+	logs := captureBotLogsAtLevel(t, "info", func() {
+		_ = b.runTTSPlaybackJob(context.Background(), &ttsSessionPlaybackControl{}, job)
+	})
+
+	line := requirePlaybackLogLineForMessage(t, logs, "job-stream-diagnostic", `reason="synth_failure"`)
+	for _, want := range []string{
+		`error_class="tts_synth_failure"`,
+		`error_detail="status 400 code model_rejected"`,
+		`status_code="400"`,
+		`body_code="model_rejected"`,
+		`error_fingerprint="sha256:`,
+	} {
+		if !strings.Contains(line, want) {
+			t.Fatalf("expected stream setup diagnostic to include %q, got line:\n%s", want, line)
+		}
+	}
+	for _, leaked := range []string{"private user text", "SECRET", "token@proxy.local", "/tmp/poolbot/raw.wav"} {
+		if strings.Contains(line, leaked) {
+			t.Fatalf("expected stream setup diagnostic to omit %q, got line:\n%s", leaked, line)
+		}
+	}
+	assertNoLegacyTTSErrorField(t, line)
 }
 
 func TestTTSPlaybackSpeakingCycleFinalizerStopsBeforeBoundaryWait(t *testing.T) {

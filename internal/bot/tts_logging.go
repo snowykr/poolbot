@@ -6,9 +6,6 @@ import (
 	"fmt"
 	"sort"
 	"strings"
-	"time"
-
-	"poolbot/internal/logger"
 )
 
 const (
@@ -38,6 +35,10 @@ const (
 	ttsLogReasonFFmpegFailure            = "ffmpeg_failure"
 	ttsLogReasonIdleDisconnect           = "idle_disconnect"
 	ttsLogReasonBotAloneDisconnect       = "bot_alone_disconnect"
+	ttsLogReasonGatewayDisconnect        = "gateway_disconnect"
+	ttsLogReasonManualCancel             = "manual_cancel"
+	ttsLogReasonShutdown                 = "shutdown"
+	ttsLogReasonTerminalPlaybackFailure  = "terminal_playback_failure"
 	ttsLogReasonVoiceChannelChanged      = "voice_channel_changed"
 	ttsLogReasonVoiceStateUnavailable    = "voice_state_unavailable"
 	ttsLogReasonAuthorUnavailable        = "author_unavailable"
@@ -45,6 +46,7 @@ const (
 	ttsLogReasonNoPackets                = "no_packets"
 	ttsLogReasonSpeakFailure             = "speak_failure"
 	ttsLogReasonSendFailure              = "send_failure"
+	ttsLogReasonDisconnectFailure        = "disconnect_failure"
 	ttsLogReasonPlaybackCanceled         = "playback_canceled"
 	ttsLogReasonUnknown                  = "unknown"
 
@@ -55,49 +57,18 @@ const (
 
 type ttsLogLevel int
 
-func logTTSEvent(level ttsLogLevel, event, outcome, reason string, fields map[string]string) {
-	line := formatTTSEvent(event, outcome, reason, fields)
-	switch level {
-	case ttsLogLevelWarn:
-		logger.Warn("%s", line)
-	case ttsLogLevelDebug:
-		logger.Debug("%s", line)
-	default:
-		logger.Info("%s", line)
-	}
-}
+type ttsSessionClearReason string
 
-func formatTTSEvent(event, outcome, reason string, fields map[string]string) string {
-	normalized := map[string]string{
-		"event":   strings.TrimSpace(event),
-		"outcome": strings.TrimSpace(outcome),
-		"reason":  strings.TrimSpace(reason),
-	}
-	for key, value := range fields {
-		key = strings.TrimSpace(key)
-		value = strings.TrimSpace(value)
-		if key == "" || value == "" {
-			continue
-		}
-		normalized[key] = value
-	}
-
-	keys := make([]string, 0, len(normalized))
-	for key, value := range normalized {
-		if value == "" {
-			continue
-		}
-		keys = append(keys, key)
-	}
-	sort.Strings(keys)
-
-	parts := make([]string, 0, len(keys))
-	for _, key := range keys {
-		parts = append(parts, fmt.Sprintf("%s=%q", key, normalized[key]))
-	}
-
-	return strings.Join(parts, " ")
-}
+const (
+	ttsSessionClearReasonManualCancel            ttsSessionClearReason = ttsLogReasonManualCancel
+	ttsSessionClearReasonShutdown                ttsSessionClearReason = ttsLogReasonShutdown
+	ttsSessionClearReasonTerminalPlaybackFailure ttsSessionClearReason = ttsLogReasonTerminalPlaybackFailure
+	ttsSessionClearReasonIdleDisconnect          ttsSessionClearReason = ttsLogReasonIdleDisconnect
+	ttsSessionClearReasonBotAloneDisconnect      ttsSessionClearReason = ttsLogReasonBotAloneDisconnect
+	ttsSessionClearReasonGatewayDisconnect       ttsSessionClearReason = ttsLogReasonGatewayDisconnect
+	ttsSessionClearReasonVoiceChannelChanged     ttsSessionClearReason = ttsLogReasonVoiceChannelChanged
+	ttsSessionClearReasonPlaybackCanceled        ttsSessionClearReason = ttsLogReasonPlaybackCanceled
+)
 
 func ttsIngressLogFields(job *ttsIngressJob) map[string]string {
 	if job == nil {
@@ -143,9 +114,50 @@ func ttsSessionLogFields(guildID string, session *guildTTSSession) map[string]st
 	if session == nil {
 		return fields
 	}
+	fields["current_job_present"] = fmt.Sprintf("%t", session.currentJob != nil)
 	fields["queue_depth"] = fmt.Sprintf("%d", len(session.queue))
+	fields["state"] = string(session.state)
 	fields["target_voice_channel_id"] = strings.TrimSpace(session.targetVoiceChannelID)
+	fields["voice_connection_attached"] = fmt.Sprintf("%t", session.voiceConn != nil)
 	return fields
+}
+
+func ttsSessionClearReasonValue(reason ttsSessionClearReason) string {
+	value := strings.TrimSpace(string(reason))
+	if value == "" {
+		return ttsLogReasonUnknown
+	}
+	return value
+}
+
+func ttsSessionClearReasonForTerminalPlaybackFailure(err error) ttsSessionClearReason {
+	if stdErrors.Is(err, errTTSPlaybackVoiceChannelChanged) {
+		return ttsSessionClearReasonVoiceChannelChanged
+	}
+	return ttsSessionClearReasonTerminalPlaybackFailure
+}
+
+func (m *ttsSessionManager) activeSessionSnapshots() []map[string]string {
+	if m == nil {
+		return nil
+	}
+
+	m.mux.Lock()
+	defer m.mux.Unlock()
+
+	guildIDs := make([]string, 0, len(m.sessions))
+	for guildID, session := range m.sessions {
+		if session != nil {
+			guildIDs = append(guildIDs, guildID)
+		}
+	}
+	sort.Strings(guildIDs)
+
+	snapshots := make([]map[string]string, 0, len(guildIDs))
+	for _, guildID := range guildIDs {
+		snapshots = append(snapshots, ttsSessionLogFields(guildID, m.sessions[guildID]))
+	}
+	return snapshots
 }
 
 func ttsPlaybackLogFields(job *ttsIngressJob, extras map[string]string) map[string]string {
@@ -161,95 +173,35 @@ func ttsPlaybackLogFields(job *ttsIngressJob, extras map[string]string) map[stri
 	return fields
 }
 
-func ttsTimingLogFields(job *ttsIngressJob) map[string]string {
-	fields := map[string]string{
-		"encode_ms":                                 "0",
-		"ingress_ms":                                "0",
-		"inter_job_gap_ms":                          "0",
-		"join_ms":                                   "0",
-		"packet_parse_ms":                           "0",
-		"queue_wait_ms":                             "0",
-		"ready_ms":                                  "0",
-		"sidecar_first_audible_ms":                  "0",
-		"sidecar_initial_low_energy_frames":         "0",
-		"sidecar_transcode_ms":                      "0",
-		"stream_open_to_first_body_byte_ms":         "0",
-		"speaking_to_first_non_dtx_opus_packet_ms":  "0",
-		"speaking_to_first_transport_egress_ms":     "0",
-		"synth_ms":                                  "0",
-		"time_to_stream_open_ms":                    "0",
-		"first_body_byte_to_first_opus_packet_ms":   "0",
-		"first_packet_was_dtx":                      "false",
-		"first_send_opus_frame_ms":                  "0",
-		"initial_dtx_packet_count":                  "0",
-		"time_to_first_transport_egress_ms":         "0",
-		"time_to_first_non_dtx_opus_packet_ms":      "0",
-		"time_to_last_transport_egress_ms":          "0",
-		"time_to_speaking_signal_ms":                "0",
-		"time_to_first_send_ms":                     "0",
-		"transport_drain_ms":                        "0",
-		"transport_initial_pending_frames":          "0",
-		"voice_connection_generation":               "0",
-		"warm_voice_connection_reused":              "false",
-		"diagnostic_voice_reconnect_before_attempt": "false",
+func ttsPlaybackErrorLogFields(job *ttsIngressJob, err error, extras map[string]string) map[string]string {
+	return ttsPlaybackLogFields(job, mergeTTSLogFields(ttsLogErrorDiagnosticFields(err, ttsJobPrivateLogText(job)...), extras))
+}
+
+func ttsIngressErrorLogFields(handle ttsIngressMessageHandle, err error) map[string]string {
+	return mergeTTSLogFields(ttsIngressMessageLogFields(handle), ttsLogErrorDiagnosticFields(err, handle.payload.Content))
+}
+
+func ttsSessionErrorLogFields(guildID string, err error, extras map[string]string) map[string]string {
+	fields := mergeTTSLogFields(map[string]string{"guild_id": strings.TrimSpace(guildID)}, ttsLogErrorDiagnosticFields(err))
+	return mergeTTSLogFields(fields, extras)
+}
+
+func mergeTTSLogFields(first, second map[string]string) map[string]string {
+	fields := make(map[string]string, len(first)+len(second))
+	for key, value := range first {
+		fields[key] = value
 	}
-	if job == nil {
-		return fields
-	}
-	fields["ingress_ms"] = fmt.Sprintf("%d", nonNegativeMillis(job.IngressMS))
-	fields["queue_wait_ms"] = fmt.Sprintf("%d", nonNegativeMillis(job.QueueWaitMS))
-	fields["ready_ms"] = fmt.Sprintf("%d", nonNegativeMillis(job.ReadyMS))
-	fields["join_ms"] = fmt.Sprintf("%d", nonNegativeMillis(job.JoinMS))
-	fields["synth_ms"] = fmt.Sprintf("%d", nonNegativeMillis(job.SynthMS))
-	fields["sidecar_first_audible_ms"] = fmt.Sprintf("%d", nonNegativeMillis(job.SidecarFirstAudibleMS))
-	fields["sidecar_initial_low_energy_frames"] = fmt.Sprintf("%d", nonNegativeMillis(job.SidecarInitialLowEnergyFrames))
-	fields["sidecar_transcode_ms"] = fmt.Sprintf("%d", nonNegativeMillis(job.SidecarTranscodeMS))
-	fields["encode_ms"] = fmt.Sprintf("%d", nonNegativeMillis(job.EncodeMS))
-	fields["packet_parse_ms"] = fmt.Sprintf("%d", nonNegativeMillis(job.PacketParseMS))
-	fields["time_to_stream_open_ms"] = fmt.Sprintf("%d", nonNegativeMillis(job.TimeToStreamOpenMS))
-	fields["stream_open_to_first_body_byte_ms"] = fmt.Sprintf("%d", nonNegativeMillis(job.StreamOpenToFirstBodyByteMS))
-	fields["first_body_byte_to_first_opus_packet_ms"] = fmt.Sprintf("%d", nonNegativeMillis(job.FirstBodyByteToFirstOpusPacketMS))
-	fields["first_packet_was_dtx"] = fmt.Sprintf("%t", job.FirstPacketWasDTX)
-	fields["first_send_opus_frame_ms"] = fmt.Sprintf("%d", nonNegativeMillis(job.FirstSendOpusFrameMS))
-	fields["initial_dtx_packet_count"] = fmt.Sprintf("%d", nonNegativeMillis(job.InitialDTXPacketCount))
-	fields["time_to_first_non_dtx_opus_packet_ms"] = fmt.Sprintf("%d", nonNegativeMillis(job.TimeToFirstNonDTXOpusPacketMS))
-	fields["speaking_to_first_non_dtx_opus_packet_ms"] = fmt.Sprintf("%d", nonNegativeMillis(job.SpeakingToFirstNonDTXOpusPacketMS))
-	fields["time_to_speaking_signal_ms"] = fmt.Sprintf("%d", nonNegativeMillis(job.TimeToSpeakingSignalMS))
-	fields["time_to_first_send_ms"] = fmt.Sprintf("%d", nonNegativeMillis(job.TimeToFirstSendMS))
-	fields["time_to_first_transport_egress_ms"] = fmt.Sprintf("%d", nonNegativeMillis(job.TimeToFirstTransportEgressMS))
-	fields["time_to_last_transport_egress_ms"] = fmt.Sprintf("%d", nonNegativeMillis(job.TimeToLastTransportEgressMS))
-	fields["speaking_to_first_transport_egress_ms"] = fmt.Sprintf("%d", nonNegativeMillis(job.SpeakingToFirstTransportEgressMS))
-	fields["transport_drain_ms"] = fmt.Sprintf("%d", nonNegativeMillis(job.TransportDrainMS))
-	fields["transport_initial_pending_frames"] = fmt.Sprintf("%d", nonNegativeMillis(job.TransportInitialPendingFrames))
-	fields["inter_job_gap_ms"] = fmt.Sprintf("%d", nonNegativeMillis(job.InterJobGapMS))
-	fields["voice_connection_generation"] = fmt.Sprintf("%d", nonNegativeMillis(job.VoiceConnectionGeneration))
-	fields["warm_voice_connection_reused"] = fmt.Sprintf("%t", job.WarmVoiceConnectionReused)
-	fields["diagnostic_voice_reconnect_before_attempt"] = fmt.Sprintf("%t", job.DiagnosticVoiceReconnectBeforeAttempt)
-	if source := strings.TrimSpace(job.ConfigLookupSource); source != "" {
-		fields["config_lookup_source"] = source
+	for key, value := range second {
+		fields[key] = value
 	}
 	return fields
 }
 
-func nonNegativeMillis(value int64) int64 {
-	if value < 0 {
-		return 0
+func ttsJobPrivateLogText(job *ttsIngressJob) []string {
+	if job == nil || strings.TrimSpace(job.NormalizedText) == "" {
+		return nil
 	}
-	return value
-}
-
-func durationMillis(start time.Time) int64 {
-	if start.IsZero() {
-		return 0
-	}
-	return durationMillisBetween(start, time.Now())
-}
-
-func durationMillisBetween(start, end time.Time) int64 {
-	if start.IsZero() || end.IsZero() || end.Before(start) {
-		return 0
-	}
-	return int64(end.Sub(start) / time.Millisecond)
+	return []string{job.NormalizedText}
 }
 
 func ttsPlaybackFailureReason(err error) string {

@@ -13,14 +13,14 @@ import (
 	"poolbot/internal/logger"
 )
 
-func newMusicDisgoClientIfConfigured(discordToken, musicDiscordToken, discordLogLevel string) (*disgobot.Client, error) {
+func newMusicDisgoClientIfConfigured(discordToken, musicDiscordToken, discordLogLevel string, observer voiceGatewayCloseLogObserver) (*disgobot.Client, error) {
 	if musicDiscordToken == "" {
 		return nil, nil
 	}
 	if musicDiscordToken == discordToken {
 		return nil, fmt.Errorf("MUSIC_DISCORD_TOKEN must use a different Discord bot token from DISCORD_TOKEN")
 	}
-	client, err := newMusicDisgoClientFn(musicDiscordToken, discordLogLevel)
+	client, err := newMusicDisgoClientFn(musicDiscordToken, discordLogLevel, observer)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create music Discord client: %w", err)
 	}
@@ -94,7 +94,12 @@ func (b *Bot) initMusicDisgoVoiceManager() error {
 	if selfUserID == "" {
 		return errMusicDisgoVoiceManagerUnavailable
 	}
-	manager, err := disgovoice.NewManager(voiceSession, selfUserID)
+	manager, err := disgovoice.NewManager(
+		voiceSession,
+		selfUserID,
+		disgovoice.WithGatewayCloseDiagnosticsObserver(b.logMusicVoiceGatewayCloseDiagnostics),
+		disgovoice.WithLogger(newDisgoLoggerWithVoiceGatewayCloseObserver(b.configuredDiscordLogLevel(), b.logVoiceGatewayCloseDiagnosticsFromDependencyLog)),
+	)
 	if err != nil {
 		return err
 	}

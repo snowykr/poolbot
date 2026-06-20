@@ -68,6 +68,7 @@ func (b *Bot) shutdownMusicSessionManager() {
 	}
 
 	b.markVoiceFeatureShutdownStarted()
+	b.discardAllMusicPlaybackFailureNotifiers()
 	b.musicSessionManagerMux.Lock()
 	manager := b.musicSessionManager
 	b.musicSessionManagerMux.Unlock()

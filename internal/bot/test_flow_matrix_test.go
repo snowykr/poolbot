@@ -26,67 +26,126 @@ func TestFlowMatrixMarkdownTableStructure(t *testing.T) {
 			t.Fatalf("expected column mismatch error, got %v", err)
 		}
 	})
-
-	t.Run("checked-in matrix stays well formed", func(t *testing.T) {
-		content, err := os.ReadFile(flowMatrixPath(t))
-		if err != nil {
-			t.Fatalf("read flow matrix: %v", err)
-		}
-
-		if err := validateMarkdownTableStructure(string(content)); err != nil {
-			t.Fatalf("validate flow matrix: %v", err)
-		}
-		matrix := string(content)
-		for _, discord := range []string{"외부봇", "male1", "male2", "female1", "female2"} {
-			if strings.Contains(matrix, discord) {
-				t.Fatalf("expected flow matrix to omit discord token %q", discord)
-			}
-		}
-		for _, expected := range []string{
-			"Edge TTS 여성",
-			"Edge TTS 남성",
-			"gTTS 한국어(보조)",
-			"/풀봇 tts 봇",
-			"/풀봇 tts 목소리",
-			"external-mode explanatory copy",
-			"queue_full",
-			"author_left",
-			"author_moved",
-			"config_generation_mismatch",
-			"selected_bot_not_self",
-			"sidecar_not_ready",
-			"ffmpeg_failure",
-			"idle_disconnect",
-			"/풀봇 음악 채널",
-			"channel-only slash command surface",
-			"MUSIC_DISCORD_TOKEN",
-			"YTDLP_PROXY",
-			"MUSIC_ACTIVE_SPOOL_MAX_BYTES_PER_GUILD",
-			"MUSIC_PLAYBACK_TIMEOUT_GRACE",
-			"pending queue entries do not spool temp files",
-			"yt-dlp -> ffmpeg -> voice",
-			"loading ephemeral before replacement search",
-			"Deno JavaScript runtime",
-			"separate Discord bot account",
-			"Bot.Stop",
-		} {
-			if !strings.Contains(matrix, expected) {
-				t.Fatalf("expected flow matrix to include %q", expected)
-			}
-		}
-		for _, removed := range []string{"/풀봇 음악 재생", "/풀봇 음악 정지", "/풀봇 음악 건너뛰기", "/풀봇 음악 대기열", "/풀봇 음악 현재곡"} {
-			if strings.Contains(matrix, removed) {
-				t.Fatalf("expected flow matrix to omit removed music command %q", removed)
-			}
-		}
-	})
 }
-func TestFlowMatrixDocumentsDeleteGroupDisable(t *testing.T) {
-	content, err := os.ReadFile(flowMatrixPath(t))
-	if err != nil {
-		t.Fatalf("read flow matrix: %v", err)
+
+func TestFlowMatrixCoversCurrentBehavior(t *testing.T) {
+	matrix := readFlowMatrix(t)
+	if err := validateMarkdownTableStructure(matrix); err != nil {
+		t.Fatalf("validate flow matrix: %v", err)
 	}
-	matrix := string(content)
+	for _, discord := range []string{"외부봇", "male1", "male2", "female1", "female2"} {
+		if strings.Contains(matrix, discord) {
+			t.Fatalf("expected flow matrix to omit discord token %q", discord)
+		}
+	}
+	for _, expected := range []string{
+		"Edge TTS 여성",
+		"Edge TTS 남성",
+		"gTTS 한국어(보조)",
+		"/풀봇 tts 봇",
+		"/풀봇 tts 목소리",
+		"external-mode explanatory copy",
+		"queue_full",
+		"author_left",
+		"author_moved",
+		"config_generation_mismatch",
+		"selected_bot_not_self",
+		"sidecar_not_ready",
+		"ffmpeg_failure",
+		"idle_disconnect",
+		"/풀봇 음악 채널",
+		"channel-only slash command surface",
+		"MUSIC_DISCORD_TOKEN",
+		"YTDLP_PROXY",
+		"MUSIC_ACTIVE_SPOOL_MAX_BYTES_PER_GUILD",
+		"MUSIC_PLAYBACK_TIMEOUT_GRACE",
+		"pending queue entries do not spool temp files",
+		"yt-dlp -> ffmpeg -> voice",
+		"loading ephemeral before replacement search",
+		"unplayable URL notices",
+		"send requester-visible same-channel notices before deleting it",
+		"먼저 음성 채널에 입장해 주세요.",
+		"대기열이 가득 찼습니다.",
+		"풀봇 서버가 위치한 국가에서 재생 불가능한 영상입니다.",
+		"raw provider details stay hidden",
+		"queue-item-scoped playback failure ephemerals",
+		"Deno JavaScript runtime",
+		"separate Discord bot account",
+		"Bot.Stop",
+		"voice_gateway_diagnostics",
+		"close_error_class",
+		"matching TTS gateway closes emit `tts_session` diagnostics with `gateway_disconnect` reason",
+		"matching non-reconnectable gateway closes",
+		"clear matching TTS sessions",
+		"request music stop",
+		"discard music playback failure notifiers",
+		"sanitized non-close disgo dependency messages",
+		"with unsafe string attrs redacted",
+		"panic_present",
+		"bounded error class",
+		"error_detail",
+		"error_status",
+		"error_fingerprint",
+		"raw provider text, user text, URL, path, or token fragments",
+		"raw query, title, URL, path, and token details stay out of logs",
+	} {
+		if !strings.Contains(matrix, expected) {
+			t.Fatalf("expected flow matrix to include %q", expected)
+		}
+	}
+	for _, removed := range []string{"/풀봇 음악 재생", "/풀봇 음악 정지", "/풀봇 음악 건너뛰기", "/풀봇 음악 대기열", "/풀봇 음악 현재곡", "active TTS sessions also emit `tts_session` diagnostics with `gateway_disconnect` reason"} {
+		if strings.Contains(matrix, removed) {
+			t.Fatalf("expected flow matrix to omit removed or stale contract %q", removed)
+		}
+	}
+}
+
+func TestFlowMatrixDocumentsURLIngressUnplayableURLNotices(t *testing.T) {
+	matrix := readFlowMatrix(t)
+
+	stalePhrases := []string{
+		"without public or DM fallback",
+		"without public fallback",
+		"no public fallback",
+	}
+
+	for _, stale := range stalePhrases {
+		if strings.Contains(matrix, stale) {
+			t.Fatalf("expected issue #40 URL ingress context to reject stale fallback phrase %q", stale)
+		}
+	}
+	for _, expected := range []string{
+		"send requester-visible same-channel notices before deleting it",
+		"풀봇 서버가 위치한 국가에서 재생 불가능한 영상입니다.",
+		"플레이리스트 링크는 아직 지원하지 않습니다.",
+		"라이브 음악은 재생할 수 없습니다.",
+		"YouTube에서 자동화된 요청으로 판단해 노래 정보를 차단했습니다. 다른 영상이나 검색어를 시도해 주세요.",
+		"cleanup enrollment",
+		"raw provider details stay hidden",
+	} {
+		if !strings.Contains(matrix, expected) {
+			t.Fatalf("expected flow matrix to include issue #40 URL ingress notice context %q", expected)
+		}
+	}
+}
+
+func TestFlowMatrixRejectsClassOnlyLogPrivacyWording(t *testing.T) {
+	matrix := readFlowMatrix(t)
+	stalePatterns := []*regexp.Regexp{
+		regexp.MustCompile("bounded classes such as .*`tts_send_failure`"),
+		regexp.MustCompile("bounded classes such as .*`youtube_metadata_failure`"),
+		regexp.MustCompile("bounded classes such as .*`music_stream_failure`"),
+	}
+
+	for _, pattern := range stalePatterns {
+		if pattern.MatchString(matrix) {
+			t.Fatalf("expected flow matrix to require privacy-safe details beyond class-only wording matching %q", pattern.String())
+		}
+	}
+}
+
+func TestFlowMatrixDocumentsDeleteGroupDisable(t *testing.T) {
+	matrix := readFlowMatrix(t)
 
 	for _, expected := range []string{
 		"/풀봇 삭제 상태 [채널]",
@@ -102,35 +161,15 @@ func TestFlowMatrixDocumentsDeleteGroupDisable(t *testing.T) {
 	}
 }
 
-func TestReadmeDocumentsDeleteGroupAndDisable(t *testing.T) {
-	content, err := os.ReadFile(readmePath(t))
+func readFlowMatrix(t *testing.T) string {
+	t.Helper()
+
+	content, err := os.ReadFile(flowMatrixPath(t))
 	if err != nil {
-		t.Fatalf("read README: %v", err)
+		t.Fatalf("read flow matrix: %v", err)
 	}
-	readme := string(content)
-
-	for _, expected := range []string{
-		"/풀봇 삭제 설정 채널:[채널 선택]",
-		"/풀봇 삭제 상태 채널:[채널 선택]",
-		"/풀봇 삭제 끄기 채널:[채널 선택]",
-		"/풀봇 삭제 상태 채널:#general",
-		"/풀봇 삭제 끄기 채널:#general",
-	} {
-		if !strings.Contains(readme, expected) {
-			t.Fatalf("expected README to include %q", expected)
-		}
-	}
-	for _, removed := range []string{
-		"/풀봇 삭제 채널:#general 옵션:비활성시 삭제 시간:끄기",
-		"`끄기` (자동 삭제 설정 제거",
-		"/풀봇 삭제 설정 채널:#general 옵션:상태",
-	} {
-		if strings.Contains(readme, removed) {
-			t.Fatalf("expected README to omit legacy disable copy %q", removed)
-		}
-	}
+	return string(content)
 }
-
 func flowMatrixPath(t *testing.T) string {
 	t.Helper()
 
@@ -140,16 +179,6 @@ func flowMatrixPath(t *testing.T) string {
 	}
 
 	return filepath.Join(filepath.Dir(file), "..", "..", "test-flow-matrix.md")
-}
-func readmePath(t *testing.T) string {
-	t.Helper()
-
-	_, file, _, ok := runtime.Caller(0)
-	if !ok {
-		t.Fatal("resolve test file path")
-	}
-
-	return filepath.Join(filepath.Dir(file), "..", "..", "README.md")
 }
 
 func validateMarkdownTableStructure(content string) error {

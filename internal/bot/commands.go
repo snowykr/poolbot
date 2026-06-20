@@ -20,6 +20,7 @@ const (
 	autoCleanupDisabledStatus       = "이 채널에는 자동 삭제가 설정되어 있지 않습니다."
 	autoCleanupInvalidConfigStatus  = "자동 삭제 설정이 손상되었습니다. 다시 설정해 주세요."
 	autoCleanupUnknownOptionMessage = "알 수 없는 삭제 옵션입니다. 다시 시도해 주세요."
+	commandInputErrorMessage        = "명령어 입력을 확인해 주세요."
 )
 
 const discordDeleteOptionPeriodic = "주기적 삭제"
@@ -80,7 +81,7 @@ func (b *Bot) registerCommands() error {
 func (b *Bot) handleApplicationCommandInteractionHandle(handle commandInteractionHandle) {
 	data, err := handle.applicationCommandData()
 	if err != nil {
-		b.respondWithEmbedHandle(handle, "❌ 오류", err.Error(), 0xED4245, true)
+		b.respondWithEmbedHandle(handle, "❌ 오류", commandInputErrorDescription(err), 0xED4245, true)
 		return
 	}
 
@@ -88,12 +89,12 @@ func (b *Bot) handleApplicationCommandInteractionHandle(handle commandInteractio
 	case "풀봇":
 		invocation, err := parsePoolBotCommandInvocationHandle(handle)
 		if err != nil {
-			b.respondWithEmbedHandle(handle, "❌ 오류", err.Error(), 0xED4245, true)
+			b.respondWithEmbedHandle(handle, "❌ 오류", commandInputErrorDescription(err), 0xED4245, true)
 			return
 		}
 		ctx, err := parsePoolBotInteractionContextHandle(handle)
 		if err != nil {
-			b.respondWithEmbedHandle(handle, "❌ 오류", err.Error(), 0xED4245, true)
+			b.respondWithEmbedHandle(handle, "❌ 오류", commandInputErrorDescription(err), 0xED4245, true)
 			return
 		}
 		b.handlePoolBotCommandInvocationHandle(handle, ctx, invocation)
@@ -621,6 +622,7 @@ func (b *Bot) interactionMemberCanTargetRole(guildID string, memberPermissions i
 }
 
 func (b *Bot) respondWithEmbedHandle(handle commandInteractionHandle, title, description string, color int, ephemeral bool) {
+	description = sanitizeEphemeralErrorDescription(title, description, ephemeral)
 	spec := newCommandEmbedMessageSpec(title, description, color, ephemeral)
 	err := b.respondToInteractionHandle(handle, spec, commandInteractionResponseCreateMessage)
 	if err != nil {
@@ -647,6 +649,7 @@ func (b *Bot) respondInteractionDeferredHandle(handle commandInteractionHandle) 
 }
 
 func (b *Bot) followUpWithEmbedHandle(handle commandInteractionHandle, title, description string, color int) {
+	description = sanitizeEphemeralErrorDescription(title, description, true)
 	if b.followUpWithEmbedHandleFn != nil {
 		b.followUpWithEmbedHandleFn(handle, title, description, color)
 		return
@@ -660,6 +663,17 @@ func (b *Bot) followUpWithEmbedHandle(handle commandInteractionHandle, title, de
 			logger.Error("Failed to send followup message after retry: %v", err)
 		}
 	}
+}
+
+func commandInputErrorDescription(err error) string {
+	if err == nil {
+		return commandInputErrorMessage
+	}
+	description := strings.TrimSpace(err.Error())
+	if containsOperationalErrorDetail(description) {
+		return commandInputErrorMessage
+	}
+	return description
 }
 
 func parseTimeString(timeStr string) int {
@@ -897,7 +911,7 @@ func (b *Bot) handleTTSChannelHandle(handle commandInteractionHandle, options []
 
 	req, err := parseTTSChannelCommandRequest(options)
 	if err != nil {
-		b.followUpWithEmbedHandle(handle, "❌ 오류", err.Error(), 0xED4245)
+		b.followUpWithEmbedHandle(handle, "❌ 오류", commandInputErrorDescription(err), 0xED4245)
 		return
 	}
 
@@ -1036,7 +1050,7 @@ func (b *Bot) handleTTSChatRoleWithContextHandle(handle commandInteractionHandle
 
 	req, err := parseTTSChatRoleCommandRequest(options)
 	if err != nil {
-		b.followUpWithEmbedHandle(handle, "❌ 오류", err.Error(), 0xED4245)
+		b.followUpWithEmbedHandle(handle, "❌ 오류", commandInputErrorDescription(err), 0xED4245)
 		return
 	}
 
@@ -1141,7 +1155,7 @@ func (b *Bot) handleTTSVoiceWithContextHandle(handle commandInteractionHandle, c
 
 	req, err := parseTTSVoiceCommandRequest(options)
 	if err != nil {
-		b.followUpWithEmbedHandle(handle, "❌ 오류", err.Error(), 0xED4245)
+		b.followUpWithEmbedHandle(handle, "❌ 오류", commandInputErrorDescription(err), 0xED4245)
 		return
 	}
 	voiceKey := req.VoiceKey

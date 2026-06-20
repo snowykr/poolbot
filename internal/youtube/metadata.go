@@ -25,6 +25,10 @@ var ErrPlaylistURLUnsupported = errors.New("youtube playlist URL unsupported")
 // traffic and asking for sign-in or cookies.
 var ErrBotVerificationRequired = errors.New("youtube bot verification required")
 
+// ErrCountryRestricted reports YouTube rejecting playback metadata because the
+// video is unavailable from the current country or region.
+var ErrCountryRestricted = errors.New("youtube country restricted")
+
 // Metadata contains the resolved YouTube track details used by music playback.
 type Metadata struct {
 	URL       string
@@ -106,11 +110,8 @@ func ResolveMetadata(ctx context.Context, query string, command MetadataCommand)
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return Metadata{}, fmt.Errorf("yt-dlp metadata: %w", ctxErr)
 		}
-		message := strings.TrimSpace(stderr.String())
-		if message == "" {
-			message = err.Error()
-		}
-		return Metadata{}, classifyMetadataCommandError(message)
+		message := metadataCommandFailureMessage(stderr.Bytes(), stdout.Bytes(), err)
+		return Metadata{}, classifyMetadataCommandError("metadata", message)
 	}
 
 	var payload metadataPayload
@@ -175,11 +176,8 @@ func SearchMetadataWithStats(ctx context.Context, query string, limit int, comma
 		if decodeErr == nil && len(result.Results) > 0 {
 			return result, nil
 		}
-		message := strings.TrimSpace(stderr.String())
-		if message == "" {
-			message = runErr.Error()
-		}
-		return MetadataSearchResult{}, classifyMetadataCommandError(message)
+		message := metadataCommandFailureMessage(stderr.Bytes(), stdout.Bytes(), runErr)
+		return MetadataSearchResult{}, classifyMetadataCommandError("metadata search", message)
 	}
 
 	return searchMetadataResultFromOutput(stdout.Bytes(), limit)
@@ -282,18 +280,56 @@ func metadataPayloadIsLive(payload metadataPayload) bool {
 	}
 }
 
-func classifyMetadataCommandError(message string) error {
-	metadataErr := fmt.Errorf("yt-dlp metadata: %s", message)
+func classifyMetadataCommandError(operation, message string) error {
+	metadataErr := newProviderCommandError(operation, message)
 	if isBotVerificationMessage(message) {
 		return fmt.Errorf("%w: %w", ErrBotVerificationRequired, metadataErr)
 	}
+	if isCountryRestrictionMessage(message) {
+		return fmt.Errorf("%w: %w", ErrCountryRestricted, metadataErr)
+	}
 	return metadataErr
+}
+
+func metadataCommandFailureMessage(stderr []byte, stdout []byte, runErr error) string {
+	if message := strings.TrimSpace(string(stderr)); message != "" {
+		return message
+	}
+	if body := strings.TrimSpace(string(stdout)); body != "" {
+		return body
+	}
+	if runErr == nil {
+		return "yt-dlp command failed"
+	}
+	return runErr.Error()
 }
 
 func isBotVerificationMessage(message string) bool {
 	normalized := strings.ToLower(message)
 	return strings.Contains(normalized, "sign in to confirm") &&
 		strings.Contains(normalized, "not a bot")
+}
+
+func isCountryRestrictionMessage(message string) bool {
+	normalized := strings.ToLower(message)
+	restrictionPhrases := []string{
+		"the uploader has not made this video available in your country",
+		"this video is not available in your country",
+		"this video is unavailable in your country",
+		"this video is not available in your region",
+		"this video is unavailable in your region",
+		"not available from your country",
+		"not available from your region",
+		"not available from your location",
+		"blocked in your country",
+		"blocked in your region",
+	}
+	for _, phrase := range restrictionPhrases {
+		if strings.Contains(normalized, phrase) {
+			return true
+		}
+	}
+	return false
 }
 
 func metadataTarget(query string) (string, error) {

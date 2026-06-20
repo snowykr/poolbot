@@ -11,6 +11,49 @@ import (
 	"time"
 )
 
+func TestHTTPStatusErrorErrorIsSafe(t *testing.T) {
+	const rawBody = `{"code":"text_rejected","detail":"private user text SECRET token@proxy.local /tmp/poolbot/raw.wav"}`
+	err := &HTTPStatusError{Operation: "synthesize", StatusCode: http.StatusBadRequest, Body: rawBody}
+
+	message := err.Error()
+
+	for _, want := range []string{"synthesize", "400", "text_rejected"} {
+		if !strings.Contains(message, want) {
+			t.Fatalf("expected safe error message to include %q, got %q", want, message)
+		}
+	}
+	for _, leaked := range []string{"private user text", "SECRET", "token@proxy.local", "/tmp/poolbot/raw.wav", "detail"} {
+		if strings.Contains(message, leaked) {
+			t.Fatalf("expected safe error message to omit %q, got %q", leaked, message)
+		}
+	}
+	if err.Body != rawBody {
+		t.Fatalf("expected typed raw body field to remain available, got %q", err.Body)
+	}
+	if got := err.BodyCode(); got != "text_rejected" {
+		t.Fatalf("expected safe body code, got %q", got)
+	}
+	if got := err.Fingerprint(); !strings.HasPrefix(got, "sha256:") || len(got) != len("sha256:0123456789abcdef") {
+		t.Fatalf("expected bounded sha256 fingerprint, got %q", got)
+	}
+}
+
+func TestHTTPStatusErrorRejectsUnknownBodyCode(t *testing.T) {
+	const rawBody = `{"code":"SECRET_TOKEN_ABC123","detail":"private user text"}`
+	err := &HTTPStatusError{Operation: "synthesize", StatusCode: http.StatusBadRequest, Body: rawBody}
+
+	if got := err.BodyCode(); got != "" {
+		t.Fatalf("expected unknown body code to be omitted, got %q", got)
+	}
+	for _, diagnostic := range []string{err.Error(), err.ErrorDetail()} {
+		for _, leaked := range []string{"SECRET_TOKEN_ABC123", "private user text"} {
+			if strings.Contains(diagnostic, leaked) {
+				t.Fatalf("expected diagnostic %q to omit %q", diagnostic, leaked)
+			}
+		}
+	}
+}
+
 func TestSynthClientWaitReadyPollsUntilReady(t *testing.T) {
 	var gotPath string
 	client := NewSynthClient("http://tts-server.local", time.Second, &sequenceHTTPClient{

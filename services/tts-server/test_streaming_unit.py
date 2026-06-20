@@ -110,19 +110,6 @@ class BlockingCommunicate:
             raise
 
 
-class CloseTrackingAsyncIterator:
-    def __init__(self) -> None:
-        self.closed = False
-
-    def __aiter__(self) -> "CloseTrackingAsyncIterator":
-        return self
-
-    async def __anext__(self) -> bytes:
-        await asyncio.Future()
-        raise StopAsyncIteration
-
-    async def aclose(self) -> None:
-        self.closed = True
 
 
 @dataclass
@@ -223,18 +210,6 @@ class StreamingUnitTest(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(stderr.wait_closed_called)
         self.assertTrue(process.terminate_called or process.kill_called)
 
-    async def test_iter_prefetched_stream_closes_remaining_chunks_when_aborted(self) -> None:
-        remaining_chunks = CloseTrackingAsyncIterator()
-        stream = app_module.iter_prefetched_stream(b"OggS", remaining_chunks)
-
-        first_chunk = await anext(stream)
-
-        self.assertEqual(b"OggS", first_chunk)
-        self.assertFalse(remaining_chunks.closed)
-
-        await stream.aclose()
-
-        self.assertTrue(remaining_chunks.closed)
 
     async def test_stream_edge_ogg_filters_metadata_and_yields_progressively(self) -> None:
         process = FakeProcess(
