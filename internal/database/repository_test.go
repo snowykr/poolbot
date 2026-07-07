@@ -1803,6 +1803,18 @@ func TestReplaceTimerConfigAndRequeueMessageExpiriesUpdatesConfigAndRequeuesRows
 		WorkerID:         &deletingWorker,
 		LastError:        &lastError,
 	})
+	noticeExpiresAt := createdAt.Add(90 * time.Second)
+	insertMessageExpiryRow(t, db.db, &models.MessageExpiry{
+		GuildID:          "guild-1",
+		ChannelID:        "channel-1",
+		MessageID:        "timer-replace-notice",
+		Source:           models.MessageExpirySourceMusicURLNotice,
+		CreatedAt:        createdAt.Add(3 * time.Minute),
+		ExpiresAt:        noticeExpiresAt,
+		AvailableAt:      noticeExpiresAt,
+		ConfigGeneration: 0,
+		State:            models.MessageExpiryStatePending,
+	})
 
 	config := &models.ChannelConfig{
 		GuildID:   "guild-1",
@@ -1866,6 +1878,14 @@ func TestReplaceTimerConfigAndRequeueMessageExpiriesUpdatesConfigAndRequeuesRows
 	}
 	if deleting.Attempts != 0 || deleting.LeaseToken != nil || deleting.LeaseUntil != nil || deleting.WorkerID != nil || deleting.LastError != nil {
 		t.Fatalf("expected deleting row to clear stale delete lease state on requeue, got %+v", deleting)
+	}
+
+	notice := queryMessageExpiryByMessageID(t, db.db, "timer-replace-notice")
+	if notice == nil {
+		t.Fatal("expected music URL notice row to remain queued")
+	}
+	if notice.Source != models.MessageExpirySourceMusicURLNotice || !notice.ExpiresAt.Equal(noticeExpiresAt) || notice.ConfigGeneration != 0 {
+		t.Fatalf("expected music URL notice expiry to remain timer-independent, got %+v", notice)
 	}
 }
 
@@ -1960,6 +1980,17 @@ func TestRemoveChannelConfigAndInvalidateMessageExpiriesDeletesConfigAndQueueTog
 	})
 	insertMessageExpiryRow(t, db.db, &models.MessageExpiry{
 		GuildID:          "guild-1",
+		ChannelID:        "channel-1",
+		MessageID:        "atomic-disable-notice",
+		Source:           models.MessageExpirySourceMusicURLNotice,
+		CreatedAt:        now,
+		ExpiresAt:        now.Add(time.Minute),
+		AvailableAt:      now.Add(time.Minute),
+		ConfigGeneration: 0,
+		State:            models.MessageExpiryStatePending,
+	})
+	insertMessageExpiryRow(t, db.db, &models.MessageExpiry{
+		GuildID:          "guild-1",
 		ChannelID:        "channel-2",
 		MessageID:        "atomic-disable-other-channel",
 		Source:           models.MessageExpirySourceUserMessage,
@@ -1983,6 +2014,9 @@ func TestRemoveChannelConfigAndInvalidateMessageExpiriesDeletesConfigAndQueueTog
 	if row := queryMessageExpiryByMessageID(t, db.db, "atomic-disable-leased"); row != nil {
 		t.Fatalf("expected leased row to be deleted, got %+v", row)
 	}
+	if row := queryMessageExpiryByMessageID(t, db.db, "atomic-disable-notice"); row == nil || row.Source != models.MessageExpirySourceMusicURLNotice {
+		t.Fatalf("expected music URL notice row to remain queued after timer config removal, got %+v", row)
+	}
 	if row := queryMessageExpiryByMessageID(t, db.db, "atomic-disable-other-channel"); row == nil {
 		t.Fatal("expected other channel row to remain")
 	}
@@ -2004,6 +2038,17 @@ func TestRemoveTimerConfigIfMatchesAndInvalidateMessageExpiries(t *testing.T) {
 			ConfigGeneration: 1,
 			State:            models.MessageExpiryStatePending,
 		})
+		insertMessageExpiryRow(t, db.db, &models.MessageExpiry{
+			GuildID:          "guild-1",
+			ChannelID:        "channel-1",
+			MessageID:        "guarded-disable-notice",
+			Source:           models.MessageExpirySourceMusicURLNotice,
+			CreatedAt:        now,
+			ExpiresAt:        now.Add(time.Minute),
+			AvailableAt:      now.Add(time.Minute),
+			ConfigGeneration: 0,
+			State:            models.MessageExpiryStatePending,
+		})
 
 		removed, err := db.RemoveTimerConfigIfMatchesAndInvalidateMessageExpiries("guild-1", "channel-1", 600, 1)
 		if err != nil {
@@ -2015,6 +2060,9 @@ func TestRemoveTimerConfigIfMatchesAndInvalidateMessageExpiries(t *testing.T) {
 		assertChannelRow(t, db.db, nil)
 		if row := queryMessageExpiryByMessageID(t, db.db, "guarded-disable-row"); row != nil {
 			t.Fatalf("expected guarded row to be deleted, got %+v", row)
+		}
+		if row := queryMessageExpiryByMessageID(t, db.db, "guarded-disable-notice"); row == nil || row.Source != models.MessageExpirySourceMusicURLNotice {
+			t.Fatalf("expected guarded music URL notice row to remain queued, got %+v", row)
 		}
 	})
 
@@ -3244,6 +3292,63 @@ func TestEnsureMessageExpiryIfTimerConfigMatches(t *testing.T) {
 		}
 	})
 
+	t.Run("does not rewrite music URL notice row on timer message id conflict", func(t *testing.T) {
+		db := newTestDatabase(t)
+		insertChannel(t, db.db, "timer", 600, nil)
+		const generation int64 = 7
+		if _, err := db.db.Exec(`
+			UPDATE channels
+			SET config_generation = $3
+			WHERE guild_id = $1 AND channel_id = $2
+		`, "guild-1", "channel-1", generation); err != nil {
+			t.Fatalf("failed to seed timer config_generation: %v", err)
+		}
+
+		noticeCreatedAt := time.Date(2026, time.July, 7, 9, 30, 0, 0, time.UTC)
+		noticeExpiresAt := noticeCreatedAt.Add(time.Minute)
+		insertMessageExpiryRow(t, db.db, &models.MessageExpiry{
+			GuildID:          "guild-1",
+			ChannelID:        "channel-1",
+			MessageID:        "guarded-insert-notice-conflict",
+			Source:           models.MessageExpirySourceMusicURLNotice,
+			CreatedAt:        noticeCreatedAt,
+			ExpiresAt:        noticeExpiresAt,
+			AvailableAt:      noticeExpiresAt,
+			ConfigGeneration: 0,
+			State:            models.MessageExpiryStatePending,
+		})
+
+		timerCreatedAt := noticeCreatedAt
+		timerExpiresAt := timerCreatedAt.Add(10 * time.Minute)
+		ensured, err := db.EnsureMessageExpiryIfTimerConfigMatches(&models.MessageExpiry{
+			GuildID:          "guild-1",
+			ChannelID:        "channel-1",
+			MessageID:        "guarded-insert-notice-conflict",
+			Source:           models.MessageExpirySourceBotFollowup,
+			CreatedAt:        timerCreatedAt,
+			ExpiresAt:        timerExpiresAt,
+			AvailableAt:      timerExpiresAt,
+			ConfigGeneration: generation,
+		}, 600, generation)
+		if err != nil {
+			t.Fatalf("EnsureMessageExpiryIfTimerConfigMatches returned error: %v", err)
+		}
+		if ensured {
+			t.Fatal("expected timer ensure not to rewrite music URL notice ownership")
+		}
+
+		stored := queryMessageExpiryByMessageID(t, db.db, "guarded-insert-notice-conflict")
+		if stored == nil {
+			t.Fatal("expected music URL notice row to remain persisted")
+		}
+		if stored.Source != models.MessageExpirySourceMusicURLNotice {
+			t.Fatalf("expected music URL notice source to remain unchanged, got %+v", stored)
+		}
+		if !stored.ExpiresAt.Equal(noticeExpiresAt) || !stored.AvailableAt.Equal(noticeExpiresAt) || stored.ConfigGeneration != 0 {
+			t.Fatalf("expected music URL notice TTL/generation to remain unchanged, got %+v", stored)
+		}
+	})
+
 	t.Run("returns false when current row is already up to date", func(t *testing.T) {
 		db := newTestDatabase(t)
 		insertChannel(t, db.db, "timer", 600, nil)
@@ -3847,6 +3952,40 @@ func TestAuthorizeClaimedMessageExpiriesForDelete(t *testing.T) {
 		}
 	})
 
+	t.Run("authorizes music URL notice rows without timer channel config", func(t *testing.T) {
+		db := newTestDatabase(t)
+		createdAt := queryDatabaseClock(t, db.db).Add(-2 * time.Minute)
+		expiresAt := createdAt.Add(time.Minute)
+		insertMessageExpiryRow(t, db.db, &models.MessageExpiry{
+			GuildID:          "guild-1",
+			ChannelID:        "music-text",
+			MessageID:        "authorize-music-url-notice",
+			Source:           models.MessageExpirySourceMusicURLNotice,
+			CreatedAt:        createdAt,
+			ExpiresAt:        expiresAt,
+			AvailableAt:      expiresAt,
+			ConfigGeneration: 0,
+			State:            models.MessageExpiryStatePending,
+		})
+
+		claimed := claimSingleMessageExpiry(t, db, "worker-authorize")
+		authorized, err := db.AuthorizeClaimedMessageExpiriesForDelete([]*models.MessageExpiry{claimed})
+		if err != nil {
+			t.Fatalf("AuthorizeClaimedMessageExpiriesForDelete returned error: %v", err)
+		}
+		if len(authorized) != 1 || authorized[0].ID != claimed.ID {
+			t.Fatalf("expected music URL notice claim to authorize, got %+v", authorized)
+		}
+		if authorized[0].State != models.MessageExpiryStateDeleting {
+			t.Fatalf("expected authorized notice row state deleting, got %+v", authorized[0])
+		}
+
+		stored := queryMessageExpiryByMessageID(t, db.db, "authorize-music-url-notice")
+		if stored == nil || stored.State != models.MessageExpiryStateDeleting {
+			t.Fatalf("expected stored notice row to transition to deleting, got %+v", stored)
+		}
+	})
+
 	t.Run("returns only currently owned subset", func(t *testing.T) {
 		db := newTestDatabase(t)
 		seedDueMessageExpiry(t, db.db, "authorize-owned")
@@ -4140,6 +4279,17 @@ func TestInvalidateMessageExpiriesForChannel(t *testing.T) {
 	})
 	insertMessageExpiryRow(t, db.db, &models.MessageExpiry{
 		GuildID:          "guild-1",
+		ChannelID:        "channel-1",
+		MessageID:        "invalidate-notice",
+		Source:           models.MessageExpirySourceMusicURLNotice,
+		CreatedAt:        now,
+		ExpiresAt:        now.Add(time.Minute),
+		AvailableAt:      now.Add(time.Minute),
+		ConfigGeneration: 0,
+		State:            models.MessageExpiryStatePending,
+	})
+	insertMessageExpiryRow(t, db.db, &models.MessageExpiry{
+		GuildID:          "guild-1",
 		ChannelID:        "channel-2",
 		MessageID:        "invalidate-other-channel",
 		Source:           models.MessageExpirySourceUserMessage,
@@ -4168,6 +4318,9 @@ func TestInvalidateMessageExpiriesForChannel(t *testing.T) {
 	}
 	if row := queryMessageExpiryByMessageID(t, db.db, "invalidate-deleting"); row != nil {
 		t.Fatalf("expected deleting row to be deleted, got %+v", row)
+	}
+	if row := queryMessageExpiryByMessageID(t, db.db, "invalidate-notice"); row == nil || row.Source != models.MessageExpirySourceMusicURLNotice {
+		t.Fatalf("expected music URL notice row to remain queued after timer invalidation, got %+v", row)
 	}
 	if row := queryMessageExpiryByMessageID(t, db.db, "invalidate-other-channel"); row == nil || row.State != models.MessageExpiryStatePending {
 		t.Fatalf("expected other channel row to remain pending, got %+v", row)
@@ -4218,6 +4371,18 @@ func TestRecomputePendingMessageExpiriesForChannel(t *testing.T) {
 		LeaseUntil:       &leaseUntil,
 		WorkerID:         &workerID,
 	})
+	recomputeNoticeExpiresAt := createdA.Add(2 * time.Minute)
+	insertMessageExpiryRow(t, db.db, &models.MessageExpiry{
+		GuildID:          "guild-1",
+		ChannelID:        "channel-1",
+		MessageID:        "recompute-notice",
+		Source:           models.MessageExpirySourceMusicURLNotice,
+		CreatedAt:        createdA,
+		ExpiresAt:        recomputeNoticeExpiresAt,
+		AvailableAt:      recomputeNoticeExpiresAt,
+		ConfigGeneration: 0,
+		State:            models.MessageExpiryStatePending,
+	})
 	insertMessageExpiryRow(t, db.db, &models.MessageExpiry{
 		GuildID:          "guild-1",
 		ChannelID:        "channel-2",
@@ -4263,6 +4428,10 @@ func TestRecomputePendingMessageExpiriesForChannel(t *testing.T) {
 	leased := queryMessageExpiryByMessageID(t, db.db, "recompute-leased")
 	if leased == nil || leased.State != models.MessageExpiryStateLeased || leased.ConfigGeneration != 1 {
 		t.Fatalf("expected leased row to remain untouched, got %+v", leased)
+	}
+	notice := queryMessageExpiryByMessageID(t, db.db, "recompute-notice")
+	if notice == nil || !notice.ExpiresAt.Equal(recomputeNoticeExpiresAt) || notice.ConfigGeneration != 0 {
+		t.Fatalf("expected music URL notice row to remain untouched, got %+v", notice)
 	}
 	other := queryMessageExpiryByMessageID(t, db.db, "recompute-other-channel")
 	if other == nil || other.ConfigGeneration != 1 {
@@ -4320,6 +4489,18 @@ func TestRequeueMessageExpiriesForChannel(t *testing.T) {
 		LeaseToken:       &deletingToken,
 		LeaseUntil:       &deletingLeaseUntil,
 		WorkerID:         &deletingWorker,
+	})
+	requeueNoticeExpiresAt := createdA.Add(2 * time.Minute)
+	insertMessageExpiryRow(t, db.db, &models.MessageExpiry{
+		GuildID:          "guild-1",
+		ChannelID:        "channel-1",
+		MessageID:        "requeue-notice",
+		Source:           models.MessageExpirySourceMusicURLNotice,
+		CreatedAt:        createdA,
+		ExpiresAt:        requeueNoticeExpiresAt,
+		AvailableAt:      requeueNoticeExpiresAt,
+		ConfigGeneration: 0,
+		State:            models.MessageExpiryStatePending,
 	})
 	insertMessageExpiryRow(t, db.db, &models.MessageExpiry{
 		GuildID:          "guild-1",
@@ -4417,6 +4598,11 @@ func TestRequeueMessageExpiriesForChannel(t *testing.T) {
 	}
 	if row := queryMessageExpiryByMessageID(t, db.db, "requeue-deleting"); row == nil || row.State != models.MessageExpiryStatePending || row.LastError != nil {
 		t.Fatalf("expected requeued deleting row to remain unchanged after stale release attempt, got %+v", row)
+	}
+
+	notice := queryMessageExpiryByMessageID(t, db.db, "requeue-notice")
+	if notice == nil || !notice.ExpiresAt.Equal(requeueNoticeExpiresAt) || notice.ConfigGeneration != 0 {
+		t.Fatalf("expected music URL notice row to remain untouched by timer requeue, got %+v", notice)
 	}
 
 	other := queryMessageExpiryByMessageID(t, db.db, "requeue-other-channel")

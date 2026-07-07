@@ -85,6 +85,7 @@ func (d *Database) Migrate() error {
 		{20, "migrations/020_allow_unconfirmed_tts_fallback_markers.sql"},
 		{21, "migrations/021_add_music_channels.sql"},
 		{22, "migrations/022_add_music_panel_message_id.sql"},
+		{23, "migrations/023_allow_music_url_notice_message_expiry_source.sql"},
 	}
 
 	appliedCount := 0

@@ -7,6 +7,8 @@ const (
 	MessageExpirySourceUserMessage = "user_message"
 	// MessageExpirySourceBotFollowup marks expiry rows created from bot follow-up messages.
 	MessageExpirySourceBotFollowup = "bot_followup"
+	// MessageExpirySourceMusicURLNotice marks transient channel notices created by raw music URL ingress.
+	MessageExpirySourceMusicURLNotice = "music_url_notice"
 
 	// MessageExpiryStatePending means the expiry is queued and claimable when due.
 	MessageExpiryStatePending = "pending"

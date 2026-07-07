@@ -125,6 +125,57 @@ func TestMusicURLIngressNotifiesRequester_whenAdmissionFails(t *testing.T) {
 	}
 }
 
+func TestMusicURLIngressNoticeExpiryPersistsDedicatedRowWithoutTimerConfig(t *testing.T) {
+	noticeCreatedAt := time.Date(2026, time.July, 7, 9, 30, 0, 123000000, time.UTC)
+	noticeID := snowflakeID(noticeCreatedAt)
+	b := newTestBot()
+	defer b.lifecycleCancel()
+
+	var captured *models.MessageExpiry
+	b.upsertMessageExpiryFn = func(expiry *models.MessageExpiry) error {
+		if expiry == nil {
+			t.Fatal("expected notice expiry payload")
+		}
+		copied := *expiry
+		captured = &copied
+		return nil
+	}
+	b.getChannelConfigFn = func(string, string) (*models.Channel, error) {
+		t.Fatal("music URL notice expiry must not depend on cleanup channel config")
+		return nil, nil
+	}
+	b.cleanupWaitFn = func(ctx context.Context, _ time.Duration) bool {
+		<-ctx.Done()
+		return false
+	}
+
+	b.scheduleMusicNoticeDelete("guild-1", "music-text", noticeID, musicURLIngressNoticeTTL)
+
+	if captured == nil {
+		t.Fatal("expected music URL notice expiry to be persisted")
+	}
+	if captured.GuildID != "guild-1" || captured.ChannelID != "music-text" || captured.MessageID != noticeID {
+		t.Fatalf("unexpected notice expiry identity: %+v", captured)
+	}
+	if captured.Source != models.MessageExpirySourceMusicURLNotice {
+		t.Fatalf("expected music URL notice source, got %+v", captured)
+	}
+	expectedCreatedAt := normalizeTimestamp(noticeCreatedAt)
+	if !captured.CreatedAt.Equal(expectedCreatedAt) {
+		t.Fatalf("expected notice created_at %v, got %+v", expectedCreatedAt, captured)
+	}
+	expectedExpiresAt := expectedCreatedAt.Add(musicURLIngressNoticeTTL)
+	if !captured.ExpiresAt.Equal(expectedExpiresAt) {
+		t.Fatalf("expected notice expires_at %v, got %+v", expectedExpiresAt, captured)
+	}
+	if !captured.AvailableAt.Equal(expectedExpiresAt) {
+		t.Fatalf("expected notice available_at %v, got %+v", expectedExpiresAt, captured)
+	}
+	if captured.ConfigGeneration != 0 {
+		t.Fatalf("expected config generation 0 for config-independent notice, got %+v", captured)
+	}
+}
+
 func TestMusicURLIngressNotifiesRequester_whenQueuedRawURLPlaybackFails(t *testing.T) {
 	channelID := "music-text"
 	b := &Bot{runtime: newDiscordRuntime(&discordSession{})}

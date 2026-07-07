@@ -939,6 +939,74 @@ func TestExpiryWorkerRetriesOnServerError(t *testing.T) {
 	}
 }
 
+func TestExpiryWorkerRetriesMusicURLNoticeDeleteWithoutTimerConfig(t *testing.T) {
+	now := normalizeTimestamp(time.Date(2026, time.July, 7, 9, 50, 0, 0, time.UTC))
+	b := newTestBot()
+	b.cleanupNowFn = func() time.Time { return now }
+	b.getChannelConfigFn = func(string, string) (*models.Channel, error) {
+		t.Fatal("music URL notice expiry processing must not require timer channel config")
+		return nil, nil
+	}
+	leaseToken := "lease-a"
+	claimed := []*models.MessageExpiry{
+		{
+			ID:               1,
+			GuildID:          "guild-1",
+			ChannelID:        "music-text",
+			MessageID:        "notice-1",
+			Source:           models.MessageExpirySourceMusicURLNotice,
+			CreatedAt:        now.Add(-2 * time.Minute),
+			ExpiresAt:        now.Add(-time.Minute),
+			AvailableAt:      now.Add(-time.Minute),
+			ConfigGeneration: 0,
+			Attempts:         2,
+			LeaseToken:       &leaseToken,
+		},
+	}
+
+	b.authorizeClaimedMessageExpiriesForDeleteFn = func(_ context.Context, rows []*models.MessageExpiry) ([]*models.MessageExpiry, error) {
+		return rows, nil
+	}
+	b.deleteSingleMessageFn = func(channelID, messageID string) error {
+		if channelID != "music-text" || messageID != "notice-1" {
+			t.Fatalf("unexpected notice delete target: %s/%s", channelID, messageID)
+		}
+		return &discordRESTError{
+			Response: &http.Response{StatusCode: http.StatusBadGateway},
+			Message:  &discordAPIErrorMessage{Code: 0, Message: "bad gateway"},
+		}
+	}
+
+	var releasedDelay time.Duration
+	var releasedError string
+	b.releaseClaimedMessageExpiriesFn = func(_ context.Context, rows []*models.MessageExpiry, retryDelay time.Duration, lastError string) (int64, error) {
+		if len(rows) != 1 || rows[0].ID != 1 {
+			t.Fatalf("expected only the notice row to be released, got %+v", rows)
+		}
+		releasedDelay = retryDelay
+		releasedError = lastError
+		return int64(len(rows)), nil
+	}
+	b.deleteClaimedMessageExpiriesFn = func(context.Context, []*models.MessageExpiry) (int64, error) {
+		t.Fatal("transient notice delete failure should not finalize claimed rows")
+		return 0, nil
+	}
+	b.markClaimedMessageExpiriesFailedFn = func(context.Context, []*models.MessageExpiry, string) (int64, error) {
+		t.Fatal("transient notice delete failure should not mark claimed rows failed")
+		return 0, nil
+	}
+
+	if err := b.processClaimedMessageExpiries(context.Background(), claimed); err != nil {
+		t.Fatalf("processClaimedMessageExpiries returned error: %v", err)
+	}
+	if releasedDelay != computeExpiryRetryDelay(claimed[0].Attempts) {
+		t.Fatalf("expected notice retry delay %v, got %v", computeExpiryRetryDelay(claimed[0].Attempts), releasedDelay)
+	}
+	if releasedError == "" {
+		t.Fatal("expected release to preserve notice delete error")
+	}
+}
+
 func TestExpiryWorkerRetriesWhenDeleteResultMissing(t *testing.T) {
 	now := normalizeTimestamp(time.Date(2026, time.March, 28, 12, 42, 0, 0, time.UTC))
 	b := newTestBot()
@@ -1628,6 +1696,62 @@ func TestPartitionClaimedMessageExpiriesCachesNilChannelConfigPerChannel(t *test
 	}
 	if len(stale) != 2 || stale[0].row == nil || stale[0].row.ID != 1 || stale[1].row == nil || stale[1].row.ID != 2 {
 		t.Fatalf("expected both rows to be stale for missing channel config, got %+v", stale)
+	}
+}
+
+func TestPartitionClaimedMessageExpiriesKeepsMusicURLNoticeRowsWithoutTimerConfig(t *testing.T) {
+	now := normalizeTimestamp(time.Date(2026, time.July, 7, 9, 35, 0, 0, time.UTC))
+	claimed := []*models.MessageExpiry{
+		{
+			ID:               1,
+			GuildID:          "guild-1",
+			ChannelID:        "music-text",
+			MessageID:        "101",
+			Source:           models.MessageExpirySourceMusicURLNotice,
+			CreatedAt:        now.Add(-2 * time.Minute),
+			ExpiresAt:        now.Add(-time.Minute),
+			AvailableAt:      now.Add(-time.Minute),
+			ConfigGeneration: 0,
+		},
+		{
+			ID:               2,
+			GuildID:          "guild-1",
+			ChannelID:        "music-text",
+			MessageID:        "102",
+			Source:           models.MessageExpirySourceUserMessage,
+			CreatedAt:        now.Add(-10 * time.Minute),
+			ExpiresAt:        now.Add(-5 * time.Minute),
+			AvailableAt:      now.Add(-5 * time.Minute),
+			ConfigGeneration: 7,
+		},
+	}
+
+	b := newTestBot()
+	lookupCalls := 0
+	b.getChannelConfigFn = func(guildID, channelID string) (*models.Channel, error) {
+		lookupCalls++
+		if guildID != "guild-1" || channelID != "music-text" {
+			return nil, fmt.Errorf("unexpected config lookup: %s/%s", guildID, channelID)
+		}
+		return nil, nil
+	}
+
+	targets, err := newClaimedMessageExpiryTargets(claimed)
+	if err != nil {
+		t.Fatalf("newClaimedMessageExpiryTargets returned error: %v", err)
+	}
+	current, stale, err := b.partitionClaimedMessageExpiryTargetsByCurrentTimerConfig(targets)
+	if err != nil {
+		t.Fatalf("partitionClaimedMessageExpiryTargetsByCurrentTimerConfig returned error: %v", err)
+	}
+	if lookupCalls != 1 {
+		t.Fatalf("expected one config lookup for timer-bound rows, got %d", lookupCalls)
+	}
+	if len(current) != 1 || current[0].row == nil || current[0].row.ID != 1 {
+		t.Fatalf("expected music URL notice row to remain current, got %+v", current)
+	}
+	if len(stale) != 1 || stale[0].row == nil || stale[0].row.ID != 2 {
+		t.Fatalf("expected timer-bound row without config to become stale, got %+v", stale)
 	}
 }
 
