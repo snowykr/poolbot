@@ -95,7 +95,7 @@ func safeMusicPanelThumbnailURL(value string) string {
 		return ""
 	}
 	parsed, err := url.Parse(trimmed)
-	if err != nil || parsed.Host == "" || parsed.User != nil {
+	if err != nil || parsed.Host == "" || parsed.User != nil || parsed.Fragment != "" {
 		return ""
 	}
 	if parsed.Scheme != "http" && parsed.Scheme != "https" {
@@ -111,7 +111,7 @@ func hasSensitiveMusicPanelThumbnailQuery(query url.Values) bool {
 	for key := range query {
 		normalized := strings.ToLower(strings.ReplaceAll(key, "_", "-"))
 		switch normalized {
-		case "access-token", "api-key", "auth", "authorization", "cookie", "password", "proxy", "refresh-token", "secret", "token":
+		case "access-token", "api-key", "auth", "authorization", "cookie", "password", "proxy", "refresh-token", "secret", "sig", "signature", "token", "x-amz-credential", "x-amz-security-token", "x-amz-signature", "x-goog-signature":
 			return true
 		}
 	}

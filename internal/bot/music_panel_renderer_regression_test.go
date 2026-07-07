@@ -71,11 +71,16 @@ func TestRenderMusicPanelMessageOmitsUnsafeThumbnailURL(t *testing.T) {
 		name      string
 		thumbnail string
 	}{
+		{name: "missing host", thumbnail: "https:///thumb.jpg"},
 		{name: "unsupported scheme", thumbnail: "file:///tmp/poolbot/private.jpg"},
 		{name: "credential-bearing url", thumbnail: "https://user:pass@example.com/thumb.jpg"},
 		{name: "token query", thumbnail: "https://img.example.com/thumb.jpg?token=SECRET"},
 		{name: "cookie query", thumbnail: "https://img.example.com/thumb.jpg?cookie=SECRET"},
 		{name: "api key query", thumbnail: "https://img.example.com/thumb.jpg?api_key=SECRET"},
+		{name: "signature query", thumbnail: "https://img.example.com/thumb.jpg?signature=SECRET"},
+		{name: "short signature query", thumbnail: "https://img.example.com/thumb.jpg?sig=SECRET"},
+		{name: "aws signature query", thumbnail: "https://img.example.com/thumb.jpg?X-Amz-Signature=SECRET"},
+		{name: "fragment secret", thumbnail: "https://img.example.com/thumb.jpg#token=SECRET"},
 		{name: "malformed semicolon query", thumbnail: "https://img.example.com/thumb.jpg?token=SECRET;foo=bar"},
 		{name: "malformed percent escape query", thumbnail: "https://img.example.com/thumb.jpg?token=SECRET%ZZ"},
 	}
@@ -97,5 +102,24 @@ func TestRenderMusicPanelMessageOmitsUnsafeThumbnailURL(t *testing.T) {
 				t.Fatalf("thumbnail = %q, want omitted unsafe thumbnail URL", got)
 			}
 		})
+	}
+}
+
+func TestRenderMusicPanelMessageAllowsSafeThumbnailURLWithBenignQuery(t *testing.T) {
+	const thumbnail = "https://img.example.com/thumb.jpg?width=480&height=360"
+	snapshot := music.SessionSnapshot{
+		Current: &music.Track{
+			Title:     "Song",
+			Thumbnail: thumbnail,
+		},
+	}
+
+	spec := renderMusicPanelMessage(snapshot)
+
+	if len(spec.Embeds) != 1 {
+		t.Fatalf("embeds = %d, want 1", len(spec.Embeds))
+	}
+	if got := spec.Embeds[0].Thumbnail; got != thumbnail {
+		t.Fatalf("thumbnail = %q, want safe thumbnail URL with benign query", got)
 	}
 }
