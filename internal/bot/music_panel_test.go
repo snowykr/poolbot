@@ -24,7 +24,7 @@ func TestRenderMusicPanelMessagePlaying(t *testing.T) {
 		CurrentEstimatedEndAt: time.Unix(1710000201, 0),
 	}
 	spec := renderMusicPanelMessage(snapshot)
-	if len(spec.Embeds) != 1 || spec.Embeds[0].URL != "" || spec.Embeds[0].Thumbnail != "" {
+	if len(spec.Embeds) != 1 || spec.Embeds[0].URL != "" || spec.Embeds[0].Thumbnail != "https://example.com/thumb.jpg" {
 		t.Fatalf("unexpected panel embed: %+v", spec.Embeds)
 	}
 	if got := spec.Embeds[0].Title; got != "Song" {

@@ -65,3 +65,35 @@ func TestRenderMusicPanelMessageShowsSanitizedPublicMetadata(t *testing.T) {
 		}
 	}
 }
+
+func TestRenderMusicPanelMessageOmitsUnsafeThumbnailURL(t *testing.T) {
+	tests := []struct {
+		name      string
+		thumbnail string
+	}{
+		{name: "unsupported scheme", thumbnail: "file:///tmp/poolbot/private.jpg"},
+		{name: "credential-bearing url", thumbnail: "https://user:pass@example.com/thumb.jpg"},
+		{name: "token query", thumbnail: "https://img.example.com/thumb.jpg?token=SECRET"},
+		{name: "cookie query", thumbnail: "https://img.example.com/thumb.jpg?cookie=SECRET"},
+		{name: "api key query", thumbnail: "https://img.example.com/thumb.jpg?api_key=SECRET"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			snapshot := music.SessionSnapshot{
+				Current: &music.Track{
+					Title:     "Song",
+					Thumbnail: tt.thumbnail,
+				},
+			}
+
+			spec := renderMusicPanelMessage(snapshot)
+
+			if len(spec.Embeds) != 1 {
+				t.Fatalf("embeds = %d, want 1", len(spec.Embeds))
+			}
+			if got := spec.Embeds[0].Thumbnail; got != "" {
+				t.Fatalf("thumbnail = %q, want omitted unsafe thumbnail URL", got)
+			}
+		})
+	}
+}
