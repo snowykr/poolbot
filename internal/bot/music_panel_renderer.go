@@ -2,6 +2,7 @@ package bot
 
 import (
 	"fmt"
+	"net/url"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -14,6 +15,7 @@ func renderMusicPanelMessageWithConfig(snapshot music.SessionSnapshot) discordMe
 	if snapshot.Current != nil {
 		embed.Title = nonEmpty(sanitizeMusicPanelDisplayText(snapshot.Current.Title), "🎵 음악")
 		embed.Description = "현재 재생 중"
+		embed.Thumbnail = safeMusicPanelThumbnailURL(snapshot.Current.Thumbnail)
 		if snapshot.Paused {
 			embed.Description = "일시정지됨"
 		}
@@ -86,6 +88,33 @@ func requesterMention(id, fallback string) string {
 }
 func queueOptionDescription(track music.Track) string {
 	return sanitizeMusicPanelDisplayText(strings.TrimSpace(strings.Join([]string{track.Duration, track.Uploader, track.RequestedBy}, " ")))
+}
+func safeMusicPanelThumbnailURL(value string) string {
+	trimmed := strings.TrimSpace(value)
+	if trimmed == "" {
+		return ""
+	}
+	parsed, err := url.Parse(trimmed)
+	if err != nil || parsed.Host == "" || parsed.User != nil {
+		return ""
+	}
+	if parsed.Scheme != "http" && parsed.Scheme != "https" {
+		return ""
+	}
+	if hasSensitiveMusicPanelThumbnailQuery(parsed.Query()) {
+		return ""
+	}
+	return trimmed
+}
+func hasSensitiveMusicPanelThumbnailQuery(query url.Values) bool {
+	for key := range query {
+		normalized := strings.ToLower(strings.ReplaceAll(key, "_", "-"))
+		switch normalized {
+		case "access-token", "api-key", "auth", "authorization", "cookie", "password", "proxy", "refresh-token", "secret", "token":
+			return true
+		}
+	}
+	return false
 }
 func truncateDiscordText(value string, limit int) string {
 	if limit <= 0 || utf8.RuneCountInString(value) <= limit {
