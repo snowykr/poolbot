@@ -101,7 +101,8 @@ func safeMusicPanelThumbnailURL(value string) string {
 	if parsed.Scheme != "http" && parsed.Scheme != "https" {
 		return ""
 	}
-	if hasSensitiveMusicPanelThumbnailQuery(parsed.Query()) {
+	query, err := url.ParseQuery(parsed.RawQuery)
+	if err != nil || hasSensitiveMusicPanelThumbnailQuery(query) {
 		return ""
 	}
 	return trimmed
