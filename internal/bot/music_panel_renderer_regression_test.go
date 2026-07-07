@@ -1,0 +1,67 @@
+package bot
+
+import (
+	"strings"
+	"testing"
+
+	"poolbot/internal/music"
+)
+
+func TestRenderMusicPanelMessageShowsSanitizedPublicMetadata(t *testing.T) {
+	snapshot := music.SessionSnapshot{
+		Current: &music.Track{
+			Title:         "Current https://example.com/watch?v=SECRET token=SECRET",
+			Duration:      "3:21",
+			Uploader:      "artist /tmp/poolbot/private.sock",
+			RequestedByID: "user-1",
+		},
+		Queue: []music.Track{{
+			Title:       "Next https://example.com/watch?v=SECRET",
+			Duration:    "4:00",
+			Uploader:    "artist 2 token=SECRET",
+			RequestedBy: "tester",
+		}},
+		QueueGeneration: 7,
+	}
+
+	spec := renderMusicPanelMessage(snapshot)
+	if len(spec.Embeds) != 1 {
+		t.Fatalf("embeds = %d, want 1", len(spec.Embeds))
+	}
+	embed := spec.Embeds[0]
+	if got := embed.Title; got != "Current http://<redacted_url> token=<redacted>" {
+		t.Fatalf("embed title = %q, want sanitized current title", got)
+	}
+	if len(embed.Fields) < 2 {
+		t.Fatalf("embed fields = %d, want at least 2", len(embed.Fields))
+	}
+	if got := embed.Fields[1].Name; got != "업로더" {
+		t.Fatalf("uploader field name = %q, want 업로더", got)
+	}
+	if got := embed.Fields[1].Value; got != "artist <path>" {
+		t.Fatalf("uploader field value = %q, want sanitized uploader", got)
+	}
+	if len(spec.Components) < 2 || spec.Components[1].StringSelect == nil || len(spec.Components[1].StringSelect.Options) != 1 {
+		t.Fatalf("unexpected queue select: %+v", spec.Components)
+	}
+	option := spec.Components[1].StringSelect.Options[0]
+	if got := option.Label; got != "1. Next http://<redacted_url>" {
+		t.Fatalf("queue label = %q, want sanitized queue title", got)
+	}
+	if got := option.Description; got != "4:00 artist 2 token=<redacted> tester" {
+		t.Fatalf("queue description = %q, want sanitized queue metadata", got)
+	}
+	publicText := strings.Join([]string{
+		embed.Title,
+		embed.Description,
+		embed.Fields[0].Value,
+		embed.Fields[1].Value,
+		option.Label,
+		option.Description,
+	}, "\n")
+	for _, unsafe := range []string{"SECRET", "https://example.com", "/tmp/poolbot/private.sock"} {
+		if strings.Contains(publicText, unsafe) {
+			t.Fatalf("panel public text leaked %q: %q", unsafe, publicText)
+		}
+	}
+}

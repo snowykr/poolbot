@@ -27,6 +27,9 @@ func TestRenderMusicPanelMessagePlaying(t *testing.T) {
 	if len(spec.Embeds) != 1 || spec.Embeds[0].URL != "" || spec.Embeds[0].Thumbnail != "" {
 		t.Fatalf("unexpected panel embed: %+v", spec.Embeds)
 	}
+	if got := spec.Embeds[0].Title; got != "Song" {
+		t.Fatalf("embed title = %q, want current track title", got)
+	}
 	if len(spec.Components) != 3 {
 		t.Fatalf("component rows = %d, want 3", len(spec.Components))
 	}
@@ -38,7 +41,7 @@ func TestRenderMusicPanelMessagePlaying(t *testing.T) {
 		value string
 	}{
 		{name: "길이", value: "3:21"},
-		{name: "정보", value: "비공개"},
+		{name: "업로더", value: "artist"},
 		{name: "신청자", value: "<@user-1>"},
 		{name: "대기열", value: "1곡"},
 		{name: "시작 시간", value: "<t:1710000000:t>"},
@@ -68,14 +71,14 @@ func TestRenderMusicPanelMessagePlaying(t *testing.T) {
 	if queueSelect == nil || queueSelect.Disabled || len(queueSelect.Options) != 1 {
 		t.Fatalf("unexpected queue select: %+v", queueSelect)
 	}
-	if got := queueSelect.Options[0].Label; got != "1. 대기열 항목" {
-		t.Fatalf("queue option label = %q, want generic public queue label", got)
+	if got := queueSelect.Options[0].Label; got != "1. Next song http://<redacted_url>" {
+		t.Fatalf("queue option label = %q, want sanitized queue title", got)
 	}
 	if got := queueSelect.Options[0].Value; got != "7:q-2" {
 		t.Fatalf("queue option value = %q, want generation + queue item id", got)
 	}
-	if strings.Contains(queueSelect.Options[0].Description, "artist") || strings.Contains(queueSelect.Options[0].Description, "SECRET") {
-		t.Fatalf("queue option description leaked private metadata: %q", queueSelect.Options[0].Description)
+	if got := queueSelect.Options[0].Description; got != "4:00 artist 2 tester" {
+		t.Fatalf("queue option description = %q, want public queue metadata", got)
 	}
 }
 func TestRenderMusicPanelMessagePlaybackTimeFallbacks(t *testing.T) {
