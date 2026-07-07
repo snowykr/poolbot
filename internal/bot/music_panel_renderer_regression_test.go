@@ -76,6 +76,8 @@ func TestRenderMusicPanelMessageOmitsUnsafeThumbnailURL(t *testing.T) {
 		{name: "token query", thumbnail: "https://img.example.com/thumb.jpg?token=SECRET"},
 		{name: "cookie query", thumbnail: "https://img.example.com/thumb.jpg?cookie=SECRET"},
 		{name: "api key query", thumbnail: "https://img.example.com/thumb.jpg?api_key=SECRET"},
+		{name: "malformed semicolon query", thumbnail: "https://img.example.com/thumb.jpg?token=SECRET;foo=bar"},
+		{name: "malformed percent escape query", thumbnail: "https://img.example.com/thumb.jpg?token=SECRET%ZZ"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
