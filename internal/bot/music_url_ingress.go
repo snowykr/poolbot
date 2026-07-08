@@ -5,12 +5,14 @@ import (
 	"errors"
 	"net/url"
 	"strings"
+	"time"
 
 	"poolbot/internal/logger"
-	"poolbot/internal/models"
 	"poolbot/internal/music"
 	"poolbot/internal/youtube"
 )
+
+const musicURLIngressNoticeTTL = time.Minute
 
 type musicURLIngressResult struct {
 	consumed bool
@@ -118,7 +120,9 @@ func (b *Bot) registerMusicURLPlaybackFailureNotifier(track music.Track, guildID
 		if err != nil {
 			return err
 		}
-		b.enqueueMusicURLIngressNoticeExpiry(guildID, channelID, notice)
+		if hasMessage(notice) {
+			b.scheduleMusicNoticeDelete(guildID, channelID, notice.ID, musicURLIngressNoticeTTL)
+		}
 		return nil
 	})
 }
@@ -167,7 +171,9 @@ func (b *Bot) notifyMusicURLIngressFailure(guildID, channelID, messageID, userID
 		logger.Warn(message, args...)
 		return
 	}
-	b.enqueueMusicURLIngressNoticeExpiry(guildID, channelID, notice)
+	if hasMessage(notice) {
+		b.scheduleMusicNoticeDelete(guildID, channelID, notice.ID, musicURLIngressNoticeTTL)
+	}
 }
 
 func musicURLIngressFailureNoticeDescription(err error) string {
@@ -189,35 +195,6 @@ func musicURLIngressFailureNoticeDescription(err error) string {
 	default:
 		return "노래를 대기열에 추가하지 못했습니다. 잠시 후 다시 시도해 주세요."
 	}
-}
-
-func (b *Bot) enqueueMusicURLIngressNoticeExpiry(guildID, channelID string, notice *discordMessage) {
-	if !hasMessage(notice) {
-		return
-	}
-	config, err := b.getChannelConfig(guildID, channelID)
-	if err != nil {
-		message := "event=%q action=%q outcome=%q guild_id=%q channel_id=%q message_id=%q"
-		args := []interface{}{"music_url_ingress", "notify_expiry", "config_lookup_failed", guildID, channelID, messageID(notice)}
-		message, args = appendMusicOperatorErrorFields(message, args, err, "discord_panel", "url_ingress_notify_expiry")
-		logger.Warn(message, args...)
-		return
-	}
-	if config == nil || !config.Enabled {
-		return
-	}
-	normalizedMode, err := normalizePersistedCleanupConfig(config.Option, config.Interval)
-	if err != nil {
-		message := "event=%q action=%q outcome=%q guild_id=%q channel_id=%q message_id=%q"
-		args := []interface{}{"music_url_ingress", "notify_expiry", "config_invalid", guildID, channelID, messageID(notice)}
-		message, args = appendMusicOperatorErrorFields(message, args, err, "discord_panel", "url_ingress_notify_expiry")
-		logger.Warn(message, args...)
-		return
-	}
-	if normalizedMode != CleanupModeTimer {
-		return
-	}
-	b.enqueueGuardedTimerExpiry(guildID, channelID, messageID(notice), models.MessageExpirySourceBotFollowup, config.Interval, config.ConfigGeneration)
 }
 
 func plainYouTubeMusicURL(content string) (string, bool) {

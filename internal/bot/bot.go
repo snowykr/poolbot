@@ -4529,6 +4529,17 @@ func (b *Bot) ensureMessageExpiryIfTimerConfigMatches(expiry *models.MessageExpi
 	return b.db.EnsureMessageExpiryIfTimerConfigMatches(expiry, expectedInterval, expectedConfigGeneration)
 }
 
+func (b *Bot) upsertMessageExpiry(expiry *models.MessageExpiry) error {
+	if b.upsertMessageExpiryFn != nil {
+		return b.upsertMessageExpiryFn(expiry)
+	}
+	if b.db == nil {
+		return fmt.Errorf("database is unavailable")
+	}
+
+	return b.db.UpsertMessageExpiry(expiry)
+}
+
 func (b *Bot) enqueueGuardedTimerExpiry(guildID, channelID, messageID, source string, interval int, configGeneration int64) {
 	createdAt, err := messageSnowflakeTimestamp(messageID)
 	if err != nil {

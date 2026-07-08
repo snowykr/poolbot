@@ -194,6 +194,13 @@ func (t claimedMessageExpiryTarget) expectedTimerIntervalSeconds() (int, bool) {
 	return int(interval / time.Second), true
 }
 
+func (t claimedMessageExpiryTarget) requiresTimerConfig() bool {
+	if t.row == nil {
+		return true
+	}
+	return t.row.Source != models.MessageExpirySourceMusicURLNotice
+}
+
 func (t claimedMessageExpiryTarget) matchesTimerConfig(config *models.Channel) (bool, error) {
 	if t.row == nil {
 		return false, fmt.Errorf("claimed message expiry is nil")
@@ -314,6 +321,11 @@ func (b *Bot) partitionClaimedMessageExpiryTargetsByCurrentTimerConfig(targets [
 	configCache := make(map[channelConfigKey]*models.Channel)
 	configLoaded := make(map[channelConfigKey]bool)
 	for _, target := range targets {
+		if !target.requiresTimerConfig() {
+			current = append(current, target)
+			continue
+		}
+
 		var config *models.Channel
 		if b.getChannelConfigFn != nil || b.db != nil {
 			key := channelConfigKey(target.taskKey())

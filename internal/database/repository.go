@@ -257,6 +257,7 @@ func (d *Database) ReplaceTimerConfigAndRequeueMessageExpiries(config *models.Ch
 		WHERE guild_id = $1
 		  AND channel_id = $2
 		  AND state IN ('pending', 'leased', 'deleting')
+		  AND source <> 'music_url_notice'
 	`, config.GuildID, config.ChannelID, (time.Duration(config.Interval) * time.Second).Microseconds(), generation)
 	if err != nil {
 		return fmt.Errorf("failed to atomically requeue message expiries for channel: %w", err)
@@ -295,7 +296,7 @@ func (d *Database) RemoveChannelConfigAndInvalidateMessageExpiries(guildID, chan
 		return fmt.Errorf("failed to get atomically removed channel config rows affected: %w", err)
 	}
 
-	result, err = tx.Exec(`DELETE FROM message_expiries WHERE guild_id = $1 AND channel_id = $2`, guildID, channelID)
+	result, err = tx.Exec(`DELETE FROM message_expiries WHERE guild_id = $1 AND channel_id = $2 AND source <> 'music_url_notice'`, guildID, channelID)
 	if err != nil {
 		return fmt.Errorf("failed to atomically invalidate message expiries for channel: %w", err)
 	}
@@ -346,7 +347,7 @@ func (d *Database) RemoveTimerConfigIfMatchesAndInvalidateMessageExpiries(guildI
 		return false, nil
 	}
 
-	result, err = tx.Exec(`DELETE FROM message_expiries WHERE guild_id = $1 AND channel_id = $2`, guildID, channelID)
+	result, err = tx.Exec(`DELETE FROM message_expiries WHERE guild_id = $1 AND channel_id = $2 AND source <> 'music_url_notice'`, guildID, channelID)
 	if err != nil {
 		return false, fmt.Errorf("failed to atomically invalidate message expiries for matching timer config: %w", err)
 	}
@@ -1627,8 +1628,11 @@ func (d *Database) EnsureMessageExpiryIfTimerConfigMatches(expiry *models.Messag
 		    worker_id = NULL,
 		    last_error = NULL,
 		    updated_at = CURRENT_TIMESTAMP
-		WHERE message_expiries.state = 'failed'
-		   OR (message_expiries.state = 'pending' AND message_expiries.config_generation <> EXCLUDED.config_generation)
+		WHERE message_expiries.source <> 'music_url_notice'
+		  AND (
+		    message_expiries.state = 'failed'
+		    OR (message_expiries.state = 'pending' AND message_expiries.config_generation <> EXCLUDED.config_generation)
+		  )
 	`,
 		expiry.GuildID,
 		expiry.ChannelID,
@@ -1721,17 +1725,24 @@ func (d *Database) AuthorizeClaimedMessageExpiriesForDelete(claimed []*models.Me
 			SET state = 'deleting',
 			    lease_until = clock_timestamp() + ($%d * interval '1 microsecond'),
 			    updated_at = CURRENT_TIMESTAMP
-			FROM claimed, channels
+			FROM claimed
 			WHERE message_expiries.id = claimed.id
-			  AND channels.guild_id = message_expiries.guild_id
-			  AND channels.channel_id = message_expiries.channel_id
-			  AND channels.enabled = true
-			  AND LOWER(TRIM(channels.option)) = 'timer'
-			  AND channels.interval > 0
-			  AND message_expiries.expires_at = message_expiries.created_at + (channels.interval * interval '1 second')
-			  AND message_expiries.config_generation = channels.config_generation
 			  AND message_expiries.lease_token = claimed.lease_token
 			  AND message_expiries.state IN ('leased', 'deleting')
+			  AND (
+			    message_expiries.source = 'music_url_notice'
+			    OR EXISTS (
+			      SELECT 1
+			      FROM channels
+			      WHERE channels.guild_id = message_expiries.guild_id
+			        AND channels.channel_id = message_expiries.channel_id
+			        AND channels.enabled = true
+			        AND LOWER(TRIM(channels.option)) = 'timer'
+			        AND channels.interval > 0
+			        AND message_expiries.expires_at = message_expiries.created_at + (channels.interval * interval '1 second')
+			        AND message_expiries.config_generation = channels.config_generation
+			    )
+			  )
 			RETURNING message_expiries.id, message_expiries.guild_id, message_expiries.channel_id, message_expiries.message_id, message_expiries.source, message_expiries.created_at, message_expiries.expires_at, message_expiries.available_at, message_expiries.config_generation, message_expiries.attempts, message_expiries.state, message_expiries.lease_token, message_expiries.lease_until, message_expiries.worker_id, message_expiries.last_error, message_expiries.inserted_at, message_expiries.updated_at
 		)
 		SELECT id, guild_id, channel_id, message_id, source, created_at, expires_at, available_at, config_generation, attempts, state, lease_token, lease_until, worker_id, last_error, inserted_at, updated_at
@@ -1874,6 +1885,7 @@ func (d *Database) InvalidateMessageExpiriesForChannel(guildID, channelID string
 		DELETE FROM message_expiries
 		WHERE guild_id = $1
 		  AND channel_id = $2
+		  AND source <> 'music_url_notice'
 	`, guildID, channelID)
 	if err != nil {
 		return 0, fmt.Errorf("failed to invalidate message expiries for channel: %w", err)
@@ -1898,6 +1910,7 @@ func (d *Database) RecomputePendingMessageExpiriesForChannel(guildID, channelID 
 		WHERE guild_id = $1
 		  AND channel_id = $2
 		  AND state = 'pending'
+		  AND source <> 'music_url_notice'
 	`, guildID, channelID, interval.Microseconds(), configGeneration)
 	if err != nil {
 		return 0, fmt.Errorf("failed to recompute pending message expiries for channel: %w", err)
@@ -1928,6 +1941,7 @@ func (d *Database) RequeueMessageExpiriesForChannel(guildID, channelID string, i
 		WHERE guild_id = $1
 		  AND channel_id = $2
 		  AND state IN ('pending', 'leased', 'deleting')
+		  AND source <> 'music_url_notice'
 	`, guildID, channelID, interval.Microseconds(), configGeneration)
 	if err != nil {
 		return 0, fmt.Errorf("failed to requeue message expiries for channel: %w", err)

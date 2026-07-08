@@ -366,6 +366,32 @@ func TestMessageExpiryDeletingStateMigrationAllowsAuthorizedDeleteState(t *testi
 	assertMigrationApplied(t, db.DB(), 7)
 }
 
+func TestMessageExpirySourceMigrationAllowsMusicURLNotice(t *testing.T) {
+	tc := newPostgresTestContainer(t)
+	db, err := New(tc.dsn)
+	if err != nil {
+		t.Fatalf("failed to open database wrapper: %v", err)
+	}
+	defer func() {
+		_ = db.Close()
+	}()
+
+	if err := db.Migrate(); err != nil {
+		t.Fatalf("Migrate returned error: %v", err)
+	}
+
+	createdAt := time.Date(2026, time.July, 7, 9, 45, 0, 0, time.UTC)
+	if _, err := db.DB().Exec(`
+		INSERT INTO message_expiries (
+			guild_id, channel_id, message_id, source, created_at, expires_at, available_at, config_generation
+		) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+	`, "guild-1", "music-text", "music-url-notice", models.MessageExpirySourceMusicURLNotice, createdAt, createdAt.Add(time.Minute), createdAt.Add(time.Minute), 0); err != nil {
+		t.Fatalf("expected music URL notice source insert to succeed after migration, got %v", err)
+	}
+
+	assertMigrationApplied(t, db.DB(), 23)
+}
+
 func TestMessageExpiryUniqueMessageID(t *testing.T) {
 	tc := newPostgresTestContainer(t)
 	db, err := New(tc.dsn)
@@ -1257,7 +1283,7 @@ func TestMigrateReplacesLegacyTTSUserVoiceWithVoiceKey(t *testing.T) {
 	assertMigrationApplied(t, db.DB(), 15)
 }
 
-func TestMigrateAllowsCurrentMigration22HistoryOnRestart(t *testing.T) {
+func TestMigrateAllowsCurrentMigration23HistoryOnRestart(t *testing.T) {
 	tc := newPostgresTestContainer(t)
 	db, err := New(tc.dsn)
 	if err != nil {
@@ -1272,9 +1298,10 @@ func TestMigrateAllowsCurrentMigration22HistoryOnRestart(t *testing.T) {
 	}
 	assertMigrationApplied(t, db.DB(), 21)
 	assertMigrationApplied(t, db.DB(), 22)
+	assertMigrationApplied(t, db.DB(), 23)
 
 	if err := db.Migrate(); err != nil {
-		t.Fatalf("second Migrate after current migration 22 returned error: %v", err)
+		t.Fatalf("second Migrate after current migration 23 returned error: %v", err)
 	}
 	channelColumns := loadColumnMetadataByName(t, db.DB(), "music_channels")
 	for _, column := range []string{"channel_id", "panel_message_id", "panel_repost_after"} {
@@ -1284,7 +1311,7 @@ func TestMigrateAllowsCurrentMigration22HistoryOnRestart(t *testing.T) {
 	}
 }
 
-func TestMigrateAppliesMigration22ToVersion21History(t *testing.T) {
+func TestMigrateAppliesCurrentMigrationsToVersion21History(t *testing.T) {
 	tc := newPostgresTestContainer(t)
 	legacyDB := tc.open(t)
 	defer func() {
@@ -1337,6 +1364,7 @@ func TestMigrateAppliesMigration22ToVersion21History(t *testing.T) {
 		t.Fatalf("Migrate returned error for version 21 history: %v", err)
 	}
 	assertMigrationApplied(t, db.DB(), 22)
+	assertMigrationApplied(t, db.DB(), 23)
 
 	channelColumns := loadColumnMetadataByName(t, db.DB(), "music_channels")
 	for _, column := range []string{"panel_message_id", "panel_repost_after"} {
