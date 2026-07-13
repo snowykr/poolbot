@@ -449,13 +449,13 @@ func TestTTSPlaybackDiagnosticReconnectLogsAttemptMetadata(t *testing.T) {
 		if err := manager.Enqueue(job1); err != nil {
 			t.Fatalf("enqueue job1 returned error: %v", err)
 		}
-		awaitPlaybackFramesCount(t, conn1, 1)
+		awaitPlaybackFramesCount(t, conn1, 1+ttsPlaybackTerminalSilenceFrameCount)
 		awaitPlaybackState(t, manager, "guild-1", ttsSessionStateConnected)
 		if err := manager.Enqueue(job2); err != nil {
 			t.Fatalf("enqueue job2 returned error: %v", err)
 		}
-		awaitPlaybackFramesCount(t, conn2, 1)
-		time.Sleep(120 * time.Millisecond)
+		awaitPlaybackFramesCount(t, conn2, 1+ttsPlaybackTerminalSilenceFrameCount)
+		awaitPlaybackState(t, manager, "guild-1", ttsSessionStateConnected)
 	})
 
 	if !strings.Contains(logs, `reason="diagnostic_voice_reconnect"`) {
