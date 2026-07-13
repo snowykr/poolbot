@@ -164,7 +164,7 @@ func Load() (*Config, error) {
 	if err != nil {
 		return nil, err
 	}
-	ttsSpeakingIdleGrace, err := loadNonNegativeDurationEnv("TTS_SPEAKING_IDLE_GRACE", 0)
+	ttsSpeakingIdleGrace, err := loadNonNegativeDurationEnv("TTS_SPEAKING_IDLE_GRACE", 1500*time.Millisecond)
 	if err != nil {
 		return nil, err
 	}

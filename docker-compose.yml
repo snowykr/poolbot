@@ -68,7 +68,7 @@ services:
       - YTDLP_PROXY=${YTDLP_PROXY:-}
       - XDG_CACHE_HOME=/tmp/.cache
       - TTS_SYNTH_BASE_URL=http://poolbot_tts:8080
-      - TTS_SPEAKING_IDLE_GRACE=${TTS_COMPOSE_SPEAKING_IDLE_GRACE:-1500ms}
+      - TTS_SPEAKING_IDLE_GRACE=${TTS_SPEAKING_IDLE_GRACE:-1500ms}
       - TTS_FORCE_VOICE_RECONNECT=${TTS_FORCE_VOICE_RECONNECT:-false}
     extra_hosts:
       - "host.docker.internal:host-gateway"

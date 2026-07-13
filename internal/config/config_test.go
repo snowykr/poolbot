@@ -102,7 +102,7 @@ func TestLoadAppliesDefaultsForOptionalValues(t *testing.T) {
 	if cfg.TTSReadyTimeout != 60*time.Second || cfg.TTSSynthTimeout != 30*time.Second {
 		t.Fatalf("unexpected synth timeout defaults: %+v", cfg)
 	}
-	if cfg.OpusEncoderTimeout != 10*time.Second || cfg.TTSPlaybackIdleTimeout != time.Hour || cfg.TTSSpeakingIdleGrace != 0 {
+	if cfg.OpusEncoderTimeout != 10*time.Second || cfg.TTSPlaybackIdleTimeout != time.Hour || cfg.TTSSpeakingIdleGrace != 1500*time.Millisecond {
 		t.Fatalf("unexpected playback timeout defaults: %+v", cfg)
 	}
 	if cfg.TTSQueueCapacityPerGuild != 32 || cfg.TTSDefaultVoiceKey != tts.VoiceKeyEdgeFemale {
