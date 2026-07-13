@@ -569,7 +569,7 @@ PoolBot 자신을 선택하면 PoolBot이 음성 채널에 참여하여 TTS를 �
 - 재생 대상은 **일반 음성 채널(Guild Voice)** 에 현재 접속 중인 작성자만 허용합니다. DM, thread/forum post, Stage 채널 작성자, 첨부파일만 있는 메시지는 읽지 않습니다.
 - 재생 큐는 길드별 메모리 큐이며, 프로세스 재시작 후 이전 대기 음성은 다시 재생하지 않습니다.
 - `TTS_PLAYBACK_IDLE_TIMEOUT` 은 "큐가 비어 있는 시간"이 아니라 **마지막 성공 재생 이후의 유휴 시간**을 뜻합니다. 따라서 중간에 새 TTS를 한 번 더 읽으면 퇴장 기준 시각도 그만큼 뒤로 밀립니다.
-- 각 재생 메시지는 로컬에서 최종 오디오를 비운 뒤 `Speaking(false)` 를 보내고, 짧은 로컬 inter-cycle dwell 후 다음 queued 메시지로 넘어갑니다. 이 boundary 는 내부 재생 계약이고, 별도 공개 설정은 없습니다.
+- Docker Compose 배포는 `TTS_COMPOSE_SPEAKING_IDLE_GRACE=1500ms` 를 기본으로 `TTS_SPEAKING_IDLE_GRACE` 에 주입합니다. 이전 재생 끝과 다음 queued 메시지의 준비 사이에는 Discord Opus 무음 프레임으로 RTP 흐름을 유지하고, 실제 다음 오디오가 준비되는 즉시 전환합니다. Compose 배포에서 `0s` 로 비활성화하려면 `TTS_COMPOSE_SPEAKING_IDLE_GRACE=0s` 를 설정하세요. Compose 밖에서 직접 실행할 때는 `TTS_SPEAKING_IDLE_GRACE` 의 기본값이 `0s` 입니다.
 - 접근 제어 완성도(채널/봇/채팅역할 3요소 충족)와 재생 모드(PoolBot self 선택 여부)는 별개입니다. 즉, 채팅 역할 구성이 아직 덜 끝나도 PoolBot self 모드 자체는 Edge/gTTS 재생을 허용할 수 있습니다.
 - 구조화된 정상 TTS telemetry(`tts_admission` accept, `tts_playback` `synth_success`/`playback_sender_completion`)와 일반 admission drop 로그는 현재 **`LOG_LEVEL=debug` 에서만** 보입니다. 기본값인 `LOG_LEVEL=info` 에서는 이 긴 timing 필드들이 숨겨지고, 실패/queue full/permission 문제 같은 경고 이상만 기본 로그에 남습니다.
 - 사이드카의 정상 `synth_success`/`audio_probe` telemetry도 **`TTS_SERVER_LOG_LEVEL=debug` 에서만** 보입니다. Uvicorn HTTP access log는 기본 비활성화이며, 요청/헬스체크 access line이 필요하면 `TTS_SERVER_ACCESS_LOG=true` 로 켜세요.

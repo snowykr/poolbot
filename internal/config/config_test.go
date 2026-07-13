@@ -125,6 +125,25 @@ func TestLoadAppliesDefaultsForOptionalValues(t *testing.T) {
 	}
 }
 
+func TestLoadAllowsTTSSpeakingIdleGraceToDisableDefault(t *testing.T) {
+	// Given
+	withWorkingDir(t, t.TempDir())
+	t.Setenv("DISCORD_TOKEN", "token")
+	t.Setenv("DATABASE_PASSWORD", "secret")
+	t.Setenv("TTS_SPEAKING_IDLE_GRACE", "0s")
+
+	// When
+	cfg, err := Load()
+
+	// Then
+	if err != nil {
+		t.Fatalf("Load returned error: %v", err)
+	}
+	if cfg.TTSSpeakingIdleGrace != 0 {
+		t.Fatalf("expected explicit zero speaking idle grace, got %s", cfg.TTSSpeakingIdleGrace)
+	}
+}
+
 func TestLoadReadsDisableTTSAccessStartupReconcileEnv(t *testing.T) {
 	tests := []struct {
 		name  string
