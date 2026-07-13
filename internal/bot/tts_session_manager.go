@@ -68,6 +68,11 @@ type ttsSessionPlaybackControl struct {
 	manager *ttsSessionManager
 	guildID string
 	job     *ttsIngressJob
+
+	deferredBridgeMu     sync.Mutex
+	deferredBridgeCancel context.CancelFunc
+	deferredBridgeDone   chan struct{}
+	deferredBridgeConn   voiceConnection
 }
 
 type ttsPreparedPlaybackFuture struct {
@@ -808,6 +813,108 @@ func (c *ttsSessionPlaybackControl) DeferTTSPlaybackSpeakingStop(handlesOwnSpeak
 	session.deferredSpeakingStopAt = time.Now().Add(c.manager.speakingIdleGrace)
 	session.deferredSpeakingOwnsState = handlesOwnSpeaking
 	return true
+}
+
+func (c *ttsSessionPlaybackControl) StartDeferredSpeakingBridge() {
+	if c == nil || c.manager == nil {
+		return
+	}
+
+	c.deferredBridgeMu.Lock()
+	defer c.deferredBridgeMu.Unlock()
+	if c.deferredBridgeCancel != nil {
+		return
+	}
+
+	c.manager.mux.Lock()
+	session := c.manager.sessions[strings.TrimSpace(c.guildID)]
+	if session == nil || !session.matchesJob(c.job) || session.voiceConn == nil || session.deferredSpeakingStopAt.IsZero() {
+		c.manager.mux.Unlock()
+		return
+	}
+	conn := session.voiceConn
+	bridgeCtx, cancel := context.WithCancel(session.ctx)
+	done := make(chan struct{})
+	c.deferredBridgeCancel = cancel
+	c.deferredBridgeDone = done
+	c.deferredBridgeConn = conn
+	c.manager.mux.Unlock()
+
+	go func() {
+		defer close(done)
+		for {
+			if err := waitForTTSPlaybackFrame(bridgeCtx, ttsPlaybackFrameDuration); err != nil {
+				return
+			}
+			err := conn.SendOpusFrame(bridgeCtx, []byte{0xF8, 0xFF, 0xFE})
+			if err == nil {
+				continue
+			}
+			if bridgeCtx.Err() != nil || stdErrors.Is(err, context.Canceled) {
+				return
+			}
+			logTTSEvent(ttsLogLevelWarn, ttsLogEventPlayback, ttsLogOutcomeFailure, ttsLogReasonSendFailure, ttsSessionErrorLogFields(c.guildID, err, nil))
+			c.manager.dropDeferredSpeakingConnection(c.guildID, session, conn)
+			return
+		}
+	}()
+}
+
+func (c *ttsSessionPlaybackControl) StopDeferredSpeakingBridge() error {
+	if c == nil {
+		return nil
+	}
+
+	c.deferredBridgeMu.Lock()
+	cancel := c.deferredBridgeCancel
+	done := c.deferredBridgeDone
+	conn := c.deferredBridgeConn
+	c.deferredBridgeCancel = nil
+	c.deferredBridgeDone = nil
+	c.deferredBridgeConn = nil
+	c.deferredBridgeMu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	if done != nil {
+		timer := time.NewTimer(ttsDeferredSpeakingBridgeStopTimeout)
+		defer timer.Stop()
+		select {
+		case <-done:
+		case <-timer.C:
+			c.dropDeferredSpeakingBridgeConnection(conn)
+			return errTTSPlaybackSpeakingBridgeStop
+		}
+	}
+	return nil
+}
+
+func (c *ttsSessionPlaybackControl) dropDeferredSpeakingBridgeConnection(conn voiceConnection) {
+	if c == nil || c.manager == nil || conn == nil {
+		return
+	}
+
+	guildID := strings.TrimSpace(c.guildID)
+	c.manager.mux.Lock()
+	session := c.manager.sessions[guildID]
+	detached := false
+	if session != nil && c.manager.sessions[guildID] == session && !session.clearing && session.voiceConn == conn {
+		session.voiceConn = nil
+		session.deferredSpeakingStopAt = time.Time{}
+		session.deferredSpeakingOwnsState = false
+		session.state = ttsSessionStateIdle
+		detached = true
+	}
+	c.manager.mux.Unlock()
+	if !detached {
+		return
+	}
+
+	go func() {
+		if err := conn.Disconnect(); err != nil {
+			logTTSEvent(ttsLogLevelWarn, ttsLogEventSession, ttsLogOutcomeFailure, ttsLogReasonDisconnectFailure, ttsSessionErrorLogFields(c.guildID, err, nil))
+		}
+	}()
 }
 
 func (c *ttsSessionPlaybackControl) setState(state ttsSessionState) {

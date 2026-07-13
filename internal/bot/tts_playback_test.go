@@ -274,67 +274,6 @@ func TestTTSPlaybackManagerWaitsForReadyOnReusedConnection(t *testing.T) {
 	}
 }
 
-func TestRunTTSPlaybackJobDoesNotBridgeSilenceWhileSuccessorReadinessWaits(t *testing.T) {
-	b, synth, _, conn, currentConfig := newPlaybackTestBot(t)
-	b.config.TTSSpeakingIdleGrace = time.Second
-	b.currentTTSTargetVoiceChannelIDFn = func(string) string { return "voice-1" }
-	readyStarted := make(chan struct{}, 1)
-	releaseReady := make(chan struct{})
-	synth.waitReadyFn = func(ctx context.Context, _ string) error {
-		select {
-		case readyStarted <- struct{}{}:
-		default:
-		}
-		select {
-		case <-releaseReady:
-			return nil
-		case <-ctx.Done():
-			return ctx.Err()
-		}
-	}
-
-	job := &ttsIngressJob{GuildID: "guild-1", MessageID: "job-successor", AuthorID: "author-1", TargetVoiceChannelID: "voice-1", VoiceKey: tts.VoiceKeyEdgeFemale, ConfigGeneration: currentConfig.ConfigGeneration, NormalizedText: "안녕하세요"}
-	manager := &ttsSessionManager{bot: b, sessions: map[string]*guildTTSSession{}}
-	sessionCtx, cancelSession := context.WithCancel(context.Background())
-	defer cancelSession()
-	manager.sessions[job.GuildID] = &guildTTSSession{
-		guildID:                job.GuildID,
-		ctx:                    sessionCtx,
-		currentJob:             cloneTTSIngressJob(job),
-		targetVoiceChannelID:   job.TargetVoiceChannelID,
-		voiceConn:              conn,
-		deferredSpeakingStopAt: time.Now().Add(time.Second),
-	}
-	control := &ttsSessionPlaybackControl{manager: manager, guildID: job.GuildID, job: cloneTTSIngressJob(job)}
-
-	runCtx, cancelRun := context.WithCancel(context.Background())
-	done := make(chan error, 1)
-	go func() {
-		done <- b.runTTSPlaybackJob(runCtx, control, job)
-	}()
-	select {
-	case <-readyStarted:
-	case err := <-done:
-		t.Fatalf("successor playback ended before readiness: %v", err)
-	case <-time.After(time.Second):
-		t.Fatal("timed out waiting for successor readiness")
-	}
-
-	time.Sleep(80 * time.Millisecond)
-	frames, _, _ := conn.snapshot()
-	if len(frames) != 0 {
-		t.Fatalf("expected no bridge frames while successor readiness waits, got %d", len(frames))
-	}
-
-	cancelRun()
-	select {
-	case <-done:
-	case <-time.After(time.Second):
-		t.Fatal("timed out stopping successor playback")
-	}
-	close(releaseReady)
-}
-
 func TestTTSPlaybackManagerDiagnosticForceReconnectsWarmConnection(t *testing.T) {
 	conn1 := &playbackVoiceConnection{guildID: "guild-1", channelID: "voice-1"}
 	conn2 := &playbackVoiceConnection{guildID: "guild-1", channelID: "voice-1"}

@@ -19,6 +19,8 @@ const ttsPlaybackFrameDuration = 20 * time.Millisecond
 const defaultTTSPlaybackFirstSendTimeout = 5 * time.Second
 const ttsPlaybackSpeakingLeadDuration = 60 * time.Millisecond
 const ttsPlaybackTerminalSilenceFrameCount = 5
+const ttsDeferredSpeakingBridgeStopTimeout = 250 * time.Millisecond
+
 const ttsPlaybackSpeakingStopDwellDuration = 0 * time.Second
 const defaultTTSStreamReadIdleTimeout = 30 * time.Second
 const defaultTTSPlaybackTransportDrainTimeout = 500 * time.Millisecond
@@ -67,6 +69,7 @@ var (
 	errTTSPlaybackConnectFailed          = stdErrors.New("tts playback connect failed")
 	errTTSPlaybackSpeakFailed            = stdErrors.New("tts playback speaking failed")
 	errTTSPlaybackSpeakStopFailed        = stdErrors.New("tts playback speaking stop failed")
+	errTTSPlaybackSpeakingBridgeStop     = stdErrors.New("tts playback speaking bridge did not stop")
 	errTTSPlaybackSynthFailed            = stdErrors.New("tts playback synth failed")
 	errTTSPlaybackFFmpegFailed           = stdErrors.New("tts playback ffmpeg failed")
 	errTTSPlaybackPacketReadFailed       = stdErrors.New("tts playback packet read failed")
@@ -205,6 +208,8 @@ func (b *Bot) runTTSPlaybackJob(ctx context.Context, control *ttsSessionPlayback
 	if conn != nil {
 		shouldWaitForReady = true
 	}
+	control.StartDeferredSpeakingBridge()
+	defer func() { _ = control.StopDeferredSpeakingBridge() }()
 	if shouldWaitForReady && readyResultCh == nil {
 		readyCtx, cancel := context.WithTimeout(ctx, b.ttsReadyTimeout())
 		readyResultCh = waitForTTSSynthReadyAsync(readyCtx, synthClient, synthReq.VoiceKey)
@@ -288,6 +293,11 @@ func (b *Bot) runTTSPlaybackJob(ctx context.Context, control *ttsSessionPlayback
 
 	sentPackets := 0
 	for index, packet := range audioPackets {
+		if index == 0 {
+			if err := control.StopDeferredSpeakingBridge(); err != nil {
+				return fmt.Errorf("%w: %w", errTTSPlaybackSpeakStopFailed, err)
+			}
+		}
 		if sentPackets > 0 {
 			if err := currentTTSPlaybackFrameWait()(ctx, ttsPlaybackFrameDuration); err != nil {
 				if logTTSPlaybackCancellationIfNeeded(ctx, job, err) {
@@ -721,6 +731,11 @@ func (b *Bot) sendStreamingTTSOpusPackets(ctx context.Context, control *ttsSessi
 	for _, packet := range packets {
 		if isOggOpusHeaderPacket(packet) {
 			continue
+		}
+		if sentPackets+sentNow == 0 {
+			if err := control.StopDeferredSpeakingBridge(); err != nil {
+				return sentNow, fmt.Errorf("%w: %w", errTTSPlaybackSpeakStopFailed, err)
+			}
 		}
 		packetObservedAt := time.Now()
 		if sentPackets+sentNow == 0 {
