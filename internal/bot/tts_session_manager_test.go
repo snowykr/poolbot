@@ -22,7 +22,7 @@ func TestTTSSessionManagerSerializesJobsPerGuild(t *testing.T) {
 	requireTTSTimingFields(t, logs, `event="tts_playback"`, `inter_job_gap_ms="`, `message_id="job-2"`, `job_id="guild-1:job-2"`)
 }
 
-func TestTTSSessionManagerDefersSpeakingStopWithoutBlockingNextJob(t *testing.T) {
+func TestTTSSessionManagerStopsSpeakingImmediatelyWithoutBlockingNextJob(t *testing.T) {
 	b := newTestBot()
 	b.config = &config.Config{TTSPlaybackIdleTimeout: time.Hour, TTSSpeakingIdleGrace: 500 * time.Millisecond, TTSQueueCapacityPerGuild: 2}
 	bindTestDiscordSession(b, newSessionWithUser("poolbot"))
@@ -33,11 +33,15 @@ func TestTTSSessionManagerDefersSpeakingStopWithoutBlockingNextJob(t *testing.T)
 
 	conn := &fakeTTSVoiceConnection{guildID: "guild-1", channelID: "voice-1"}
 	completed := make(chan string, 2)
-	b.runTTSPlaybackJobFn = func(_ context.Context, control *ttsSessionPlaybackControl, job *ttsIngressJob) error {
+	b.runTTSPlaybackJobFn = func(ctx context.Context, control *ttsSessionPlaybackControl, job *ttsIngressJob) error {
 		control.SetConnected(conn)
 		control.SetPlaying()
-		if !control.DeferTTSPlaybackSpeakingStop(false) {
-			t.Fatal("expected speaking stop to be deferred")
+		if control.DeferTTSPlaybackSpeakingStop(false) {
+			t.Fatal("completed audio must stop speaking instead of scheduling a bridge")
+		}
+		speakingEnabled := true
+		if _, err := finalizeTTSPlaybackSpeakingCycle(ctx, conn, &speakingEnabled, false); err != nil {
+			return err
 		}
 		completed <- job.MessageID
 		return nil
@@ -59,12 +63,16 @@ func TestTTSSessionManagerDefersSpeakingStopWithoutBlockingNextJob(t *testing.T)
 		t.Fatal("timed out waiting for first completion")
 	}
 
-	bridgeDeadline := time.Now().Add(250 * time.Millisecond)
-	for conn.sentFrames.Load() == 0 && time.Now().Before(bridgeDeadline) {
-		time.Sleep(5 * time.Millisecond)
+	framesAfterFirst := conn.sentFrames.Load()
+	if want := int32(ttsPlaybackTerminalSilenceFrameCount); framesAfterFirst != want {
+		t.Fatalf("expected only %d terminal frames after the first job, got %d", want, framesAfterFirst)
 	}
-	if got := conn.sentFrames.Load(); got == 0 {
-		t.Fatal("expected the deferred speaking grace to bridge the idle gap with an Opus silence frame")
+	time.Sleep(250 * time.Millisecond)
+	if got := conn.sentFrames.Load(); got != framesAfterFirst {
+		t.Fatalf("unexpected synthetic bridge frames during the idle gap: before=%d after=%d", framesAfterFirst, got)
+	}
+	if got := conn.speakingFalseCalls.Load(); got != 1 {
+		t.Fatalf("expected the first job to stop speaking immediately, got %d stops", got)
 	}
 	if err := manager.Enqueue(second); err != nil {
 		t.Fatalf("enqueue second job: %v", err)
@@ -78,22 +86,15 @@ func TestTTSSessionManagerDefersSpeakingStopWithoutBlockingNextJob(t *testing.T)
 		t.Fatal("timed out waiting for second completion")
 	}
 
-	time.Sleep(50 * time.Millisecond)
-	if got := conn.speakingFalseCalls.Load(); got != 0 {
-		t.Fatalf("expected second job to extend the deferred speaking stop, got %d speaking stops", got)
+	if got := conn.speakingFalseCalls.Load(); got != 2 {
+		t.Fatalf("expected each completed job to stop speaking, got %d stops", got)
 	}
-
-	deadline := time.Now().Add(time.Second)
-	for time.Now().Before(deadline) {
-		if conn.speakingFalseCalls.Load() == 1 && conn.sentFrames.Load() >= ttsPlaybackTerminalSilenceFrameCount {
-			return
-		}
-		time.Sleep(10 * time.Millisecond)
+	if got, want := conn.sentFrames.Load(), int32(2*ttsPlaybackTerminalSilenceFrameCount); got != want {
+		t.Fatalf("expected only terminal frames from the completed jobs, got %d want %d", got, want)
 	}
-	t.Fatalf("expected one deferred stop with at least %d terminal frames, got stops=%d frames=%d", ttsPlaybackTerminalSilenceFrameCount, conn.speakingFalseCalls.Load(), conn.sentFrames.Load())
 }
 
-func TestTTSSessionManagerRetainsDeferredStopWhenSuccessorDoesNotPlayAudio(t *testing.T) {
+func TestTTSSessionManagerStopsSpeakingWhenSuccessorDoesNotPlayAudio(t *testing.T) {
 	b := newTestBot()
 	b.config = &config.Config{TTSPlaybackIdleTimeout: time.Hour, TTSSpeakingIdleGrace: 100 * time.Millisecond, TTSQueueCapacityPerGuild: 2}
 	bindTestDiscordSession(b, newSessionWithUser("poolbot"))
@@ -109,8 +110,12 @@ func TestTTSSessionManagerRetainsDeferredStopWhenSuccessorDoesNotPlayAudio(t *te
 		if job.MessageID == "job-1" {
 			control.SetConnected(conn)
 			control.SetPlaying()
-			if !control.DeferTTSPlaybackSpeakingStop(false) {
-				t.Fatal("expected first job to defer its speaking stop")
+			if control.DeferTTSPlaybackSpeakingStop(false) {
+				t.Fatal("completed audio must stop speaking instead of scheduling a bridge")
+			}
+			speakingEnabled := true
+			if _, err := finalizeTTSPlaybackSpeakingCycle(context.Background(), conn, &speakingEnabled, false); err != nil {
+				return err
 			}
 			close(firstFinished)
 			return nil
@@ -140,17 +145,15 @@ func TestTTSSessionManagerRetainsDeferredStopWhenSuccessorDoesNotPlayAudio(t *te
 		t.Fatal("timed out waiting for no-audio successor")
 	}
 
-	deadline := time.Now().Add(time.Second)
-	for time.Now().Before(deadline) {
-		if conn.speakingFalseCalls.Load() == 1 {
-			return
-		}
-		time.Sleep(10 * time.Millisecond)
+	if got := conn.speakingFalseCalls.Load(); got != 1 {
+		t.Fatalf("expected the audio-producing job to stop speaking immediately, got %d stops", got)
 	}
-	t.Fatalf("expected retained deferred stop after no-audio successor, got %d speaking stops", conn.speakingFalseCalls.Load())
+	if got, want := conn.sentFrames.Load(), int32(ttsPlaybackTerminalSilenceFrameCount); got != want {
+		t.Fatalf("expected only terminal frames from the first job, got %d want %d", got, want)
+	}
 }
 
-func TestTTSSessionManagerBridgesA900MillisecondInterJobGap(t *testing.T) {
+func TestTTSSessionManagerDoesNotBridgeA900MillisecondInterJobGap(t *testing.T) {
 	b := newTestBot()
 	b.config = &config.Config{TTSPlaybackIdleTimeout: time.Hour, TTSSpeakingIdleGrace: 1500 * time.Millisecond, TTSQueueCapacityPerGuild: 2}
 	bindTestDiscordSession(b, newSessionWithUser("poolbot"))
@@ -161,11 +164,15 @@ func TestTTSSessionManagerBridgesA900MillisecondInterJobGap(t *testing.T) {
 
 	conn := &fakeTTSVoiceConnection{guildID: "guild-1", channelID: "voice-1"}
 	completed := make(chan string, 2)
-	b.runTTSPlaybackJobFn = func(_ context.Context, control *ttsSessionPlaybackControl, job *ttsIngressJob) error {
+	b.runTTSPlaybackJobFn = func(ctx context.Context, control *ttsSessionPlaybackControl, job *ttsIngressJob) error {
 		control.SetConnected(conn)
 		control.SetPlaying()
-		if !control.DeferTTSPlaybackSpeakingStop(false) {
-			t.Fatal("expected speaking stop to be deferred")
+		if control.DeferTTSPlaybackSpeakingStop(false) {
+			t.Fatal("completed audio must stop speaking instead of scheduling a bridge")
+		}
+		speakingEnabled := true
+		if _, err := finalizeTTSPlaybackSpeakingCycle(ctx, conn, &speakingEnabled, false); err != nil {
+			return err
 		}
 		completed <- job.MessageID
 		return nil
@@ -187,7 +194,11 @@ func TestTTSSessionManagerBridgesA900MillisecondInterJobGap(t *testing.T) {
 		t.Fatal("timed out waiting for first job")
 	}
 
+	framesAfterFirst := conn.sentFrames.Load()
 	time.Sleep(900 * time.Millisecond)
+	if got := conn.sentFrames.Load(); got != framesAfterFirst {
+		t.Fatalf("unexpected synthetic bridge frames during the 900ms idle gap: before=%d after=%d", framesAfterFirst, got)
+	}
 	if err := manager.Enqueue(second); err != nil {
 		t.Fatalf("enqueue successor: %v", err)
 	}
@@ -200,14 +211,8 @@ func TestTTSSessionManagerBridgesA900MillisecondInterJobGap(t *testing.T) {
 		t.Fatal("timed out waiting for second job")
 	}
 
-	frameTimes := conn.frameTimesSnapshot()
-	if len(frameTimes) < 30 {
-		t.Fatalf("expected silence bridge across the approximate 900ms inter-message gap, got %d frames", len(frameTimes))
-	}
-	for index := 1; index < len(frameTimes); index++ {
-		if gap := frameTimes[index].Sub(frameTimes[index-1]); gap >= time.Second {
-			t.Fatalf("silence bridge left a >=1s RTP-sized frame gap at frame %d: %s", index, gap)
-		}
+	if got, want := conn.sentFrames.Load(), int32(2*ttsPlaybackTerminalSilenceFrameCount); got != want {
+		t.Fatalf("expected only terminal frames from the completed jobs, got %d want %d", got, want)
 	}
 }
 
@@ -240,6 +245,27 @@ func TestTTSSessionPlaybackControlBridgesWhileSuccessorPrepares(t *testing.T) {
 		if gap := frameTimes[index].Sub(frameTimes[index-1]); gap >= time.Second {
 			t.Fatalf("successor preparation left a >=1s bridge gap at frame %d: %s", index, gap)
 		}
+	}
+}
+
+func TestTTSSessionPlaybackControlDoesNotKeepSpeakingWarmAfterAudioCompletes(t *testing.T) {
+	job := &ttsIngressJob{GuildID: "guild-1", MessageID: "job-1", AuthorID: "user-1", TargetVoiceChannelID: "voice-1"}
+	conn := &fakeTTSVoiceConnection{guildID: "guild-1", channelID: "voice-1"}
+	manager := &ttsSessionManager{speakingIdleGrace: time.Second, sessions: map[string]*guildTTSSession{
+		"guild-1": {
+			guildID:           "guild-1",
+			currentJob:        cloneTTSIngressJob(job),
+			voiceConn:         conn,
+			playedAudioForJob: true,
+		},
+	}}
+	control := &ttsSessionPlaybackControl{manager: manager, guildID: "guild-1", job: cloneTTSIngressJob(job)}
+
+	if control.DeferTTSPlaybackSpeakingStop(false) {
+		t.Fatal("completed audio must stop speaking instead of scheduling synthetic silence frames")
+	}
+	if got := manager.sessions["guild-1"].deferredSpeakingStopAt; !got.IsZero() {
+		t.Fatalf("unexpected deferred speaking deadline: %s", got)
 	}
 }
 

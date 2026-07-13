@@ -798,21 +798,10 @@ func (c *ttsSessionPlaybackControl) markPlayedAudio() {
 	session.playedAudioForJob = true
 }
 
-func (c *ttsSessionPlaybackControl) DeferTTSPlaybackSpeakingStop(handlesOwnSpeaking bool) bool {
-	if c == nil || c.manager == nil || c.manager.speakingIdleGrace <= 0 {
-		return false
-	}
-
-	c.manager.mux.Lock()
-	defer c.manager.mux.Unlock()
-
-	session := c.manager.sessions[strings.TrimSpace(c.guildID)]
-	if session == nil || !session.matchesJob(c.job) || session.voiceConn == nil || !session.playedAudioForJob {
-		return false
-	}
-	session.deferredSpeakingStopAt = time.Now().Add(c.manager.speakingIdleGrace)
-	session.deferredSpeakingOwnsState = handlesOwnSpeaking
-	return true
+func (c *ttsSessionPlaybackControl) DeferTTSPlaybackSpeakingStop(_ bool) bool {
+	// Synthetic silence can race the next job's real Opus frames. End speaking
+	// immediately after playback instead of keeping the transport warm.
+	return false
 }
 
 func (c *ttsSessionPlaybackControl) StartDeferredSpeakingBridge() {
