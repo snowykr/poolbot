@@ -28,6 +28,7 @@ type transportConnection struct {
 	speaking  bool
 
 	speakingSignaledAt     time.Time
+	speakingStoppedAt      time.Time
 	firstTransportEgressAt time.Time
 	lastTransportEgressAt  time.Time
 	forgetGatewayTarget    func()
@@ -83,6 +84,8 @@ func (c *transportConnection) Speaking(state bool) error {
 	c.stateMu.Lock()
 	if state {
 		c.recordSpeakingSignalLocked(time.Now())
+	} else {
+		c.speakingStoppedAt = time.Now()
 	}
 	c.speaking = state
 	c.stateMu.Unlock()

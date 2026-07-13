@@ -18,9 +18,10 @@ import (
 const ttsPlaybackFrameDuration = 20 * time.Millisecond
 const defaultTTSPlaybackFirstSendTimeout = 5 * time.Second
 const ttsPlaybackSpeakingLeadDuration = 60 * time.Millisecond
+const ttsPlaybackTerminalSilenceFrameCount = 5
+const ttsDeferredSpeakingBridgeStopTimeout = 250 * time.Millisecond
 
-// Explicit dwell added to help prevent Discord-side audible playback lag between queued messages.
-const ttsPlaybackSpeakingStopDwellDuration = 2 * time.Second
+const ttsPlaybackSpeakingStopDwellDuration = 0 * time.Second
 const defaultTTSStreamReadIdleTimeout = 30 * time.Second
 const defaultTTSPlaybackTransportDrainTimeout = 500 * time.Millisecond
 
@@ -68,6 +69,7 @@ var (
 	errTTSPlaybackConnectFailed          = stdErrors.New("tts playback connect failed")
 	errTTSPlaybackSpeakFailed            = stdErrors.New("tts playback speaking failed")
 	errTTSPlaybackSpeakStopFailed        = stdErrors.New("tts playback speaking stop failed")
+	errTTSPlaybackSpeakingBridgeStop     = stdErrors.New("tts playback speaking bridge did not stop")
 	errTTSPlaybackSynthFailed            = stdErrors.New("tts playback synth failed")
 	errTTSPlaybackFFmpegFailed           = stdErrors.New("tts playback ffmpeg failed")
 	errTTSPlaybackPacketReadFailed       = stdErrors.New("tts playback packet read failed")
@@ -115,6 +117,7 @@ type preSignalCapableVoiceConnection interface {
 
 type ttsTransportTimingSnapshot struct {
 	SpeakingSignaledAt     time.Time
+	SpeakingStoppedAt      time.Time
 	FirstTransportEgressAt time.Time
 	LastTransportEgressAt  time.Time
 }
@@ -205,6 +208,8 @@ func (b *Bot) runTTSPlaybackJob(ctx context.Context, control *ttsSessionPlayback
 	if conn != nil {
 		shouldWaitForReady = true
 	}
+	control.StartDeferredSpeakingBridge()
+	defer func() { _ = control.StopDeferredSpeakingBridge() }()
 	if shouldWaitForReady && readyResultCh == nil {
 		readyCtx, cancel := context.WithTimeout(ctx, b.ttsReadyTimeout())
 		readyResultCh = waitForTTSSynthReadyAsync(readyCtx, synthClient, synthReq.VoiceKey)
@@ -227,7 +232,14 @@ func (b *Bot) runTTSPlaybackJob(ctx context.Context, control *ttsSessionPlayback
 	synthStartedAt := time.Now()
 	streamableVoice := canStreamTTSVoice(synthReq.VoiceKey)
 	synthReq.AcceptOgg = streamableVoice
-	if streamableVoice {
+	prepared, consumedPrepared, err := control.ConsumeBufferedLookahead(ctx)
+	if err != nil {
+		if logTTSPlaybackCancellationIfNeeded(ctx, job, err) {
+			return err
+		}
+		return err
+	}
+	if !consumedPrepared && streamableVoice {
 		streamed, streamErr := b.streamTTSPlayback(ctx, control, conn, synthClient, job, synthReq, synthStartedAt)
 		if streamErr == nil && streamed {
 			return nil
@@ -241,13 +253,6 @@ func (b *Bot) runTTSPlaybackJob(ctx context.Context, control *ttsSessionPlayback
 		}
 		resetTTSPlaybackStreamStartupMetrics(job)
 		synthReq.AcceptOgg = false
-	}
-	prepared, consumedPrepared, err := control.ConsumeBufferedLookahead(ctx)
-	if err != nil {
-		if logTTSPlaybackCancellationIfNeeded(ctx, job, err) {
-			return err
-		}
-		return err
 	}
 	if consumedPrepared {
 		applyPreparedPlaybackMetrics(job, prepared.job)
@@ -288,6 +293,11 @@ func (b *Bot) runTTSPlaybackJob(ctx context.Context, control *ttsSessionPlayback
 
 	sentPackets := 0
 	for index, packet := range audioPackets {
+		if index == 0 {
+			if err := control.StopDeferredSpeakingBridge(); err != nil {
+				return fmt.Errorf("%w: %w", errTTSPlaybackSpeakStopFailed, err)
+			}
+		}
 		if sentPackets > 0 {
 			if err := currentTTSPlaybackFrameWait()(ctx, ttsPlaybackFrameDuration); err != nil {
 				if logTTSPlaybackCancellationIfNeeded(ctx, job, err) {
@@ -367,30 +377,35 @@ func (b *Bot) runTTSPlaybackJob(ctx context.Context, control *ttsSessionPlayback
 			logTTSEvent(ttsLogLevelWarn, ttsLogEventPlayback, ttsLogOutcomeFailure, ttsPlaybackFailureReason(err), ttsPlaybackErrorLogFields(job, err, nil))
 			return err
 		}
-		var finalizeErr error
-		connectionReusable, finalizeErr = finalizeTTSPlaybackSpeakingCycle(ctx, conn, &speakingEnabled, handlesOwnSpeaking)
-		if finalizeErr != nil {
-			if logTTSPlaybackCancellationIfNeeded(ctx, job, finalizeErr) {
+		if control.DeferTTSPlaybackSpeakingStop(handlesOwnSpeaking) {
+			speakingEnabled = false
+		} else {
+			var finalizeErr error
+			connectionReusable, finalizeErr = finalizeTTSPlaybackSpeakingCycle(ctx, conn, &speakingEnabled, handlesOwnSpeaking)
+			if finalizeErr != nil {
+				if logTTSPlaybackCancellationIfNeeded(ctx, job, finalizeErr) {
+					return finalizeErr
+				}
+				failureReason := ttsPlaybackFailureReason(finalizeErr)
+				if stdErrors.Is(finalizeErr, errTTSPlaybackSpeakStopFailed) {
+					failureReason = ttsLogReasonSpeakFailure
+				}
+				logTTSEvent(ttsLogLevelWarn, ttsLogEventPlayback, ttsLogOutcomeFailure, failureReason, ttsPlaybackErrorLogFields(job, finalizeErr, nil))
+				if stdErrors.Is(finalizeErr, errTTSPlaybackSpeakStopFailed) {
+					connectionReusable = false
+					control.ClearVoiceConnection()
+					if conn != nil {
+						if disconnectErr := conn.Disconnect(); disconnectErr != nil {
+							logTTSEvent(ttsLogLevelWarn, ttsLogEventPlayback, ttsLogOutcomeFailure, failureReason, ttsPlaybackErrorLogFields(job, disconnectErr, nil))
+						}
+						conn = nil
+					}
+					return nil
+				}
 				return finalizeErr
 			}
-			failureReason := ttsPlaybackFailureReason(finalizeErr)
-			if stdErrors.Is(finalizeErr, errTTSPlaybackSpeakStopFailed) {
-				failureReason = ttsLogReasonSpeakFailure
-			}
-			logTTSEvent(ttsLogLevelWarn, ttsLogEventPlayback, ttsLogOutcomeFailure, failureReason, ttsPlaybackErrorLogFields(job, finalizeErr, nil))
-			if stdErrors.Is(finalizeErr, errTTSPlaybackSpeakStopFailed) {
-				connectionReusable = false
-				control.ClearVoiceConnection()
-				if conn != nil {
-					if disconnectErr := conn.Disconnect(); disconnectErr != nil {
-						logTTSEvent(ttsLogLevelWarn, ttsLogEventPlayback, ttsLogOutcomeFailure, failureReason, ttsPlaybackErrorLogFields(job, disconnectErr, nil))
-					}
-					conn = nil
-				}
-				return nil
-			}
-			return finalizeErr
 		}
+		applyTTSPlaybackTransportMetrics(job, conn)
 	}
 	logTTSEvent(ttsLogLevelDebug, ttsLogEventPlayback, ttsLogOutcomeSuccess, ttsLogReasonPlaybackSenderCompletion, ttsPlaybackLogFields(job, map[string]string{"completion_boundary": "sender_local", "packets_sent": fmt.Sprintf("%d", sentPackets)}))
 
@@ -678,30 +693,35 @@ func (b *Bot) streamTTSPlayback(ctx context.Context, control *ttsSessionPlayback
 	if err != nil {
 		return true, err
 	}
-	var finalizeErr error
-	connectionReusable, finalizeErr = finalizeTTSPlaybackSpeakingCycle(ctx, conn, &speakingEnabled, handlesOwnSpeaking)
-	if finalizeErr != nil {
-		if logTTSPlaybackCancellationIfNeeded(ctx, job, finalizeErr) {
+	if control.DeferTTSPlaybackSpeakingStop(handlesOwnSpeaking) {
+		speakingEnabled = false
+	} else {
+		var finalizeErr error
+		connectionReusable, finalizeErr = finalizeTTSPlaybackSpeakingCycle(ctx, conn, &speakingEnabled, handlesOwnSpeaking)
+		if finalizeErr != nil {
+			if logTTSPlaybackCancellationIfNeeded(ctx, job, finalizeErr) {
+				return true, finalizeErr
+			}
+			failureReason := ttsPlaybackFailureReason(finalizeErr)
+			if stdErrors.Is(finalizeErr, errTTSPlaybackSpeakStopFailed) {
+				failureReason = ttsLogReasonSpeakFailure
+			}
+			logTTSEvent(ttsLogLevelWarn, ttsLogEventPlayback, ttsLogOutcomeFailure, failureReason, ttsPlaybackErrorLogFields(job, finalizeErr, nil))
+			if stdErrors.Is(finalizeErr, errTTSPlaybackSpeakStopFailed) {
+				connectionReusable = false
+				control.ClearVoiceConnection()
+				if conn != nil {
+					if disconnectErr := conn.Disconnect(); disconnectErr != nil {
+						logTTSEvent(ttsLogLevelWarn, ttsLogEventPlayback, ttsLogOutcomeFailure, failureReason, ttsPlaybackErrorLogFields(job, disconnectErr, nil))
+					}
+					conn = nil
+				}
+				return true, nil
+			}
 			return true, finalizeErr
 		}
-		failureReason := ttsPlaybackFailureReason(finalizeErr)
-		if stdErrors.Is(finalizeErr, errTTSPlaybackSpeakStopFailed) {
-			failureReason = ttsLogReasonSpeakFailure
-		}
-		logTTSEvent(ttsLogLevelWarn, ttsLogEventPlayback, ttsLogOutcomeFailure, failureReason, ttsPlaybackErrorLogFields(job, finalizeErr, nil))
-		if stdErrors.Is(finalizeErr, errTTSPlaybackSpeakStopFailed) {
-			connectionReusable = false
-			control.ClearVoiceConnection()
-			if conn != nil {
-				if disconnectErr := conn.Disconnect(); disconnectErr != nil {
-					logTTSEvent(ttsLogLevelWarn, ttsLogEventPlayback, ttsLogOutcomeFailure, failureReason, ttsPlaybackErrorLogFields(job, disconnectErr, nil))
-				}
-				conn = nil
-			}
-			return true, nil
-		}
-		return true, finalizeErr
 	}
+	applyTTSPlaybackTransportMetrics(job, conn)
 	logTTSEvent(ttsLogLevelDebug, ttsLogEventPlayback, ttsLogOutcomeSuccess, ttsLogReasonPlaybackSenderCompletion, ttsPlaybackLogFields(job, map[string]string{"completion_boundary": "sender_local", "packets_sent": fmt.Sprintf("%d", sentPackets)}))
 	return true, nil
 }
@@ -711,6 +731,11 @@ func (b *Bot) sendStreamingTTSOpusPackets(ctx context.Context, control *ttsSessi
 	for _, packet := range packets {
 		if isOggOpusHeaderPacket(packet) {
 			continue
+		}
+		if sentPackets+sentNow == 0 {
+			if err := control.StopDeferredSpeakingBridge(); err != nil {
+				return sentNow, fmt.Errorf("%w: %w", errTTSPlaybackSpeakStopFailed, err)
+			}
 		}
 		packetObservedAt := time.Now()
 		if sentPackets+sentNow == 0 {
@@ -1194,15 +1219,32 @@ func waitForTTSPlaybackFrame(ctx context.Context, delay time.Duration) error {
 }
 
 func finalizeTTSPlaybackSpeakingCycle(ctx context.Context, conn voiceConnection, speakingEnabled *bool, handlesOwnSpeaking bool) (connectionReusable bool, err error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	connectionReusable = true
 	if speakingEnabled == nil || !*speakingEnabled {
 		return connectionReusable, nil
 	}
-	if !handlesOwnSpeaking {
-		if conn == nil {
-			*speakingEnabled = false
-			return false, fmt.Errorf("%w: voice connection is nil", errTTSPlaybackSpeakStopFailed)
+	if conn == nil {
+		*speakingEnabled = false
+		return false, fmt.Errorf("%w: voice connection is nil", errTTSPlaybackSpeakStopFailed)
+	}
+	if ctx.Err() == nil {
+		for range ttsPlaybackTerminalSilenceFrameCount {
+			if err := conn.SendOpusFrame(ctx, []byte{0xF8, 0xFF, 0xFE}); err != nil {
+				if ctx.Err() != nil || stdErrors.Is(err, context.Canceled) || stdErrors.Is(err, context.DeadlineExceeded) {
+					return connectionReusable, err
+				}
+				*speakingEnabled = false
+				return false, fmt.Errorf("%w: send terminal silence frame: %w", errTTSPlaybackSpeakStopFailed, err)
+			}
+			if err := currentTTSPlaybackFrameWait()(ctx, ttsPlaybackFrameDuration); err != nil {
+				return connectionReusable, err
+			}
 		}
+	}
+	if !handlesOwnSpeaking {
 		if err := conn.Speaking(false); err != nil {
 			*speakingEnabled = false
 			return false, fmt.Errorf("%w: %w", errTTSPlaybackSpeakStopFailed, err)
@@ -1275,6 +1317,12 @@ func applyTTSPlaybackTransportMetrics(job *ttsIngressJob, conn voiceConnection) 
 	snapshot := observableConn.TTSTransportTimingSnapshot()
 	if job.speakingSignaledAt.IsZero() && !snapshot.SpeakingSignaledAt.IsZero() {
 		setTTSPlaybackSpeakingSignalMetrics(job, snapshot.SpeakingSignaledAt)
+	}
+	if !snapshot.SpeakingStoppedAt.IsZero() {
+		job.TimeToSpeakingStopMS = durationMillisBetween(job.IngressStartedAt, snapshot.SpeakingStoppedAt)
+		if job.TimeToSpeakingStopMS == 0 {
+			job.TimeToSpeakingStopMS = durationMillisBetween(job.PlaybackStartedAt, snapshot.SpeakingStoppedAt)
+		}
 	}
 	if snapshot.FirstTransportEgressAt.IsZero() {
 		return

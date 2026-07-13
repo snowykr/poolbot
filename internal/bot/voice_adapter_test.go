@@ -191,6 +191,7 @@ func TestHandleReadyEventInitializesDisgoVoiceManager(t *testing.T) {
 func TestTTSVoiceAdapterMapsDisgoPlaybackObservability(t *testing.T) {
 	b := newTestBot()
 	speakingAt := time.Now().Add(-30 * time.Millisecond)
+	stoppedAt := speakingAt.Add(20 * time.Millisecond)
 	firstEgressAt := speakingAt.Add(10 * time.Millisecond)
 	lastEgressAt := firstEgressAt.Add(20 * time.Millisecond)
 	inner := &recordingDisgoConnection{
@@ -198,6 +199,7 @@ func TestTTSVoiceAdapterMapsDisgoPlaybackObservability(t *testing.T) {
 		channelID: "voice-1",
 		snapshot: disgovoice.PlaybackObservabilitySnapshot{
 			SpeakingSignaledAt:     speakingAt,
+			SpeakingStoppedAt:      stoppedAt,
 			FirstTransportEgressAt: firstEgressAt,
 			LastTransportEgressAt:  lastEgressAt,
 		},
@@ -216,7 +218,7 @@ func TestTTSVoiceAdapterMapsDisgoPlaybackObservability(t *testing.T) {
 		t.Fatal("expected wrapped disgo connection to expose playback observability")
 	}
 	snapshot := observableConn.TTSTransportTimingSnapshot()
-	if !snapshot.SpeakingSignaledAt.Equal(speakingAt) || !snapshot.FirstTransportEgressAt.Equal(firstEgressAt) || !snapshot.LastTransportEgressAt.Equal(lastEgressAt) {
+	if !snapshot.SpeakingSignaledAt.Equal(speakingAt) || !snapshot.SpeakingStoppedAt.Equal(stoppedAt) || !snapshot.FirstTransportEgressAt.Equal(firstEgressAt) || !snapshot.LastTransportEgressAt.Equal(lastEgressAt) {
 		t.Fatalf("unexpected mapped transport timing snapshot: %#v", snapshot)
 	}
 	observableConn.ResetTTSPlaybackObservability()

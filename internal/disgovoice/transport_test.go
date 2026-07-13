@@ -123,14 +123,14 @@ func TestManagerJoinOpensUnderlyingConnection(t *testing.T) {
 	}
 }
 
-func TestTransportConnectionDelaysSpeakingUntilFirstSendAndWritesDirectly(t *testing.T) {
+func TestTransportConnectionPreSignalsSpeakingAndWritesDirectly(t *testing.T) {
 	udp := &stubUDPConn{}
 	conn := newTransportConnection(&stubDisgoConn{udp: udp}, "guild-1", "voice-1")
 	defer func() {
 		_ = conn.Disconnect()
 	}()
-	if conn.ForcePreSignalTTSPlaybackSpeaking() {
-		t.Fatal("expected raw disgo transport to avoid playback-layer pre-speak")
+	if !conn.ForcePreSignalTTSPlaybackSpeaking() {
+		t.Fatal("expected direct disgo transport to request playback-layer pre-signal")
 	}
 	if !conn.DelaySpeakingUntilFirstOpusSend() {
 		t.Fatal("expected raw disgo transport to delay speaking until first send")
@@ -172,6 +172,9 @@ func TestTransportConnectionDelaysSpeakingUntilFirstSendAndWritesDirectly(t *tes
 	if len(flags) < 2 || flags[1] != disgovoice.SpeakingFlagNone {
 		t.Fatalf("expected explicit speaking stop flag, got %v", flags)
 	}
+	if snapshot = conn.PlaybackObservabilitySnapshot(); snapshot.SpeakingStoppedAt.IsZero() {
+		t.Fatalf("expected speaking stop timestamp to be recorded, got %#v", snapshot)
+	}
 }
 
 func TestTransportConnectionResetPlaybackObservabilityClearsTimingSnapshot(t *testing.T) {
@@ -186,7 +189,7 @@ func TestTransportConnectionResetPlaybackObservabilityClearsTimingSnapshot(t *te
 	}
 	conn.ResetPlaybackObservability()
 	after := conn.PlaybackObservabilitySnapshot()
-	if !after.SpeakingSignaledAt.IsZero() || !after.FirstTransportEgressAt.IsZero() || !after.LastTransportEgressAt.IsZero() {
+	if !after.SpeakingSignaledAt.IsZero() || !after.SpeakingStoppedAt.IsZero() || !after.FirstTransportEgressAt.IsZero() || !after.LastTransportEgressAt.IsZero() {
 		t.Fatalf("expected zeroed observability snapshot after reset, got %#v", after)
 	}
 }

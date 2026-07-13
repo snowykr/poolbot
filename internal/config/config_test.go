@@ -74,6 +74,7 @@ func TestLoadAppliesDefaultsForOptionalValues(t *testing.T) {
 	t.Setenv("TTS_SYNTH_TIMEOUT", "")
 	t.Setenv("OPUS_ENCODER_TIMEOUT", "")
 	t.Setenv("TTS_PLAYBACK_IDLE_TIMEOUT", "")
+	t.Setenv("TTS_SPEAKING_IDLE_GRACE", "")
 	t.Setenv("TTS_QUEUE_CAPACITY_PER_GUILD", "")
 	t.Setenv("TTS_DEFAULT_VOICE_KEY", "")
 	t.Setenv("TTS_FORCE_VOICE_RECONNECT", "")
@@ -101,7 +102,7 @@ func TestLoadAppliesDefaultsForOptionalValues(t *testing.T) {
 	if cfg.TTSReadyTimeout != 60*time.Second || cfg.TTSSynthTimeout != 30*time.Second {
 		t.Fatalf("unexpected synth timeout defaults: %+v", cfg)
 	}
-	if cfg.OpusEncoderTimeout != 10*time.Second || cfg.TTSPlaybackIdleTimeout != time.Hour {
+	if cfg.OpusEncoderTimeout != 10*time.Second || cfg.TTSPlaybackIdleTimeout != time.Hour || cfg.TTSSpeakingIdleGrace != 0 {
 		t.Fatalf("unexpected playback timeout defaults: %+v", cfg)
 	}
 	if cfg.TTSQueueCapacityPerGuild != 32 || cfg.TTSDefaultVoiceKey != tts.VoiceKeyEdgeFemale {
@@ -369,6 +370,34 @@ func TestLoadRejectsInvalidDurationAndIntegerValues(t *testing.T) {
 			t.Fatalf("unexpected error: %v", err)
 		}
 	})
+
+	t.Run("TTS speaking idle grace exceeds safe maximum", func(t *testing.T) {
+		t.Setenv("MUSIC_PLAYBACK_TIMEOUT_GRACE", "")
+		t.Setenv("TTS_SPEAKING_IDLE_GRACE", "6s")
+
+		_, err := Load()
+		if err == nil {
+			t.Fatal("expected oversized TTS speaking idle grace error")
+		}
+		if err.Error() != "TTS_SPEAKING_IDLE_GRACE environment variable must not exceed 5s" {
+			t.Fatalf("unexpected error: %v", err)
+		}
+	})
+}
+
+func TestLoadAppliesTTSSpeakingIdleGrace(t *testing.T) {
+	withWorkingDir(t, t.TempDir())
+	t.Setenv("DISCORD_TOKEN", "token")
+	t.Setenv("DATABASE_PASSWORD", "secret")
+	t.Setenv("TTS_SPEAKING_IDLE_GRACE", "1500ms")
+
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("Load returned error: %v", err)
+	}
+	if cfg.TTSSpeakingIdleGrace != 1500*time.Millisecond {
+		t.Fatalf("expected 1500ms speaking idle grace, got %s", cfg.TTSSpeakingIdleGrace)
+	}
 }
 
 func TestLoadTrimsWhitespaceAroundDurationAndIntegerValues(t *testing.T) {

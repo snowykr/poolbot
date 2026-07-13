@@ -82,6 +82,7 @@ func requireTTSTimingFields(t *testing.T, logs string, additional ...string) {
 		`encode_ms="`,
 		`packet_parse_ms="`,
 		`time_to_speaking_signal_ms="`,
+		`time_to_speaking_stop_ms="`,
 		`time_to_first_send_ms="`,
 		`time_to_first_transport_egress_ms="`,
 		`time_to_last_transport_egress_ms="`,

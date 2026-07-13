@@ -98,6 +98,7 @@ type Connection interface {
 // PlaybackObservabilitySnapshot captures transport-level speaking and egress timestamps.
 type PlaybackObservabilitySnapshot struct {
 	SpeakingSignaledAt     time.Time
+	SpeakingStoppedAt      time.Time
 	FirstTransportEgressAt time.Time
 	LastTransportEgressAt  time.Time
 }

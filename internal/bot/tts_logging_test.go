@@ -38,6 +38,7 @@ func TestTTSStructuredLogReasons(t *testing.T) {
 		EncodeMS:                              11,
 		PacketParseMS:                         12,
 		TimeToSpeakingSignalMS:                13,
+		TimeToSpeakingStopMS:                  14,
 		TimeToFirstSendMS:                     14,
 		TimeToFirstTransportEgressMS:          15,
 		TimeToLastTransportEgressMS:           16,
@@ -66,7 +67,7 @@ func TestTTSStructuredLogReasons(t *testing.T) {
 				outcome: ttsLogOutcomeAccept,
 				reason:  ttsLogReasonAccepted,
 				fields:  ttsIngressLogFields(job),
-				wants:   []string{`event="tts_admission"`, `outcome="accept"`, `reason="accepted"`, `guild_id="guild-1"`, `job_id="guild-1:message-1"`, `target_voice_channel_id="voice-1"`, `ingress_ms="1"`, `inter_job_gap_ms="21"`, `sidecar_first_audible_ms="6"`, `sidecar_initial_low_energy_frames="4"`, `time_to_stream_open_ms="6"`, `stream_open_to_first_body_byte_ms="7"`, `first_body_byte_to_first_opus_packet_ms="8"`, `time_to_first_non_dtx_opus_packet_ms="9"`, `speaking_to_first_non_dtx_opus_packet_ms="18"`, `initial_dtx_packet_count="2"`, `first_packet_was_dtx="true"`, `first_send_opus_frame_ms="10"`, `time_to_first_transport_egress_ms="15"`, `time_to_last_transport_egress_ms="16"`, `voice_connection_generation="2"`, `warm_voice_connection_reused="true"`, `diagnostic_voice_reconnect_before_attempt="true"`},
+				wants:   []string{`event="tts_admission"`, `outcome="accept"`, `reason="accepted"`, `guild_id="guild-1"`, `job_id="guild-1:message-1"`, `target_voice_channel_id="voice-1"`, `ingress_ms="1"`, `inter_job_gap_ms="21"`, `sidecar_first_audible_ms="6"`, `sidecar_initial_low_energy_frames="4"`, `time_to_stream_open_ms="6"`, `stream_open_to_first_body_byte_ms="7"`, `first_body_byte_to_first_opus_packet_ms="8"`, `time_to_first_non_dtx_opus_packet_ms="9"`, `speaking_to_first_non_dtx_opus_packet_ms="18"`, `initial_dtx_packet_count="2"`, `first_packet_was_dtx="true"`, `first_send_opus_frame_ms="10"`, `time_to_speaking_stop_ms="14"`, `time_to_first_transport_egress_ms="15"`, `time_to_last_transport_egress_ms="16"`, `voice_connection_generation="2"`, `warm_voice_connection_reused="true"`, `diagnostic_voice_reconnect_before_attempt="true"`},
 			},
 			{
 				name:    "queue full drop",

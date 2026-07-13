@@ -103,6 +103,7 @@ type ttsIngressJob struct {
 	InitialDTXPacketCount                 int64
 	FirstPacketWasDTX                     bool
 	TimeToSpeakingSignalMS                int64
+	TimeToSpeakingStopMS                  int64
 	TimeToFirstSendMS                     int64
 	TimeToFirstTransportEgressMS          int64
 	TimeToLastTransportEgressMS           int64

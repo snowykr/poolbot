@@ -13,6 +13,8 @@ import (
 	"poolbot/internal/tts"
 )
 
+const maxTTSSpeakingIdleGrace = 5 * time.Second
+
 // Config holds all application configuration values loaded from environment variables.
 type Config struct {
 	DiscordToken                     string
@@ -31,6 +33,7 @@ type Config struct {
 	TTSSynthTimeout                  time.Duration
 	OpusEncoderTimeout               time.Duration
 	TTSPlaybackIdleTimeout           time.Duration
+	TTSSpeakingIdleGrace             time.Duration
 	TTSQueueCapacityPerGuild         int
 	TTSDefaultVoiceKey               string
 	TTSForceVoiceReconnect           bool
@@ -161,6 +164,13 @@ func Load() (*Config, error) {
 	if err != nil {
 		return nil, err
 	}
+	ttsSpeakingIdleGrace, err := loadNonNegativeDurationEnv("TTS_SPEAKING_IDLE_GRACE", 0)
+	if err != nil {
+		return nil, err
+	}
+	if ttsSpeakingIdleGrace > maxTTSSpeakingIdleGrace {
+		return nil, fmt.Errorf("TTS_SPEAKING_IDLE_GRACE environment variable must not exceed %s", maxTTSSpeakingIdleGrace)
+	}
 
 	ttsQueueCapacityPerGuild, err := loadIntEnv("TTS_QUEUE_CAPACITY_PER_GUILD", 32)
 	if err != nil {
@@ -203,6 +213,7 @@ func Load() (*Config, error) {
 		TTSSynthTimeout:                  ttsSynthTimeout,
 		OpusEncoderTimeout:               opusEncoderTimeout,
 		TTSPlaybackIdleTimeout:           ttsPlaybackIdleTimeout,
+		TTSSpeakingIdleGrace:             ttsSpeakingIdleGrace,
 		TTSQueueCapacityPerGuild:         ttsQueueCapacityPerGuild,
 		TTSDefaultVoiceKey:               ttsDefaultVoiceKey,
 		TTSForceVoiceReconnect:           ttsForceVoiceReconnect,

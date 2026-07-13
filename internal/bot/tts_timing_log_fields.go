@@ -31,6 +31,7 @@ func ttsTimingLogFields(job *ttsIngressJob) map[string]string {
 		"time_to_first_non_dtx_opus_packet_ms":      "0",
 		"time_to_last_transport_egress_ms":          "0",
 		"time_to_speaking_signal_ms":                "0",
+		"time_to_speaking_stop_ms":                  "0",
 		"time_to_first_send_ms":                     "0",
 		"transport_drain_ms":                        "0",
 		"transport_initial_pending_frames":          "0",
@@ -60,6 +61,7 @@ func ttsTimingLogFields(job *ttsIngressJob) map[string]string {
 	fields["time_to_first_non_dtx_opus_packet_ms"] = fmt.Sprintf("%d", nonNegativeMillis(job.TimeToFirstNonDTXOpusPacketMS))
 	fields["speaking_to_first_non_dtx_opus_packet_ms"] = fmt.Sprintf("%d", nonNegativeMillis(job.SpeakingToFirstNonDTXOpusPacketMS))
 	fields["time_to_speaking_signal_ms"] = fmt.Sprintf("%d", nonNegativeMillis(job.TimeToSpeakingSignalMS))
+	fields["time_to_speaking_stop_ms"] = fmt.Sprintf("%d", nonNegativeMillis(job.TimeToSpeakingStopMS))
 	fields["time_to_first_send_ms"] = fmt.Sprintf("%d", nonNegativeMillis(job.TimeToFirstSendMS))
 	fields["time_to_first_transport_egress_ms"] = fmt.Sprintf("%d", nonNegativeMillis(job.TimeToFirstTransportEgressMS))
 	fields["time_to_last_transport_egress_ms"] = fmt.Sprintf("%d", nonNegativeMillis(job.TimeToLastTransportEgressMS))
