@@ -82,6 +82,7 @@ func requireTTSTimingFields(t *testing.T, logs string, additional ...string) {
 		`encode_ms="`,
 		`packet_parse_ms="`,
 		`time_to_speaking_signal_ms="`,
+		`time_to_speaking_stop_ms="`,
 		`time_to_first_send_ms="`,
 		`time_to_first_transport_egress_ms="`,
 		`time_to_last_transport_egress_ms="`,
@@ -170,8 +171,8 @@ func TestTTSPlaybackBufferedFallbackClearsStreamStartupMetricsFromLogs(t *testin
 		if err := manager.Enqueue(&ttsIngressJob{GuildID: "guild-1", MessageID: "job-stream-fallback-metrics", AuthorID: "author-1", TargetVoiceChannelID: "voice-1", VoiceKey: tts.VoiceKeyGTTSKo, ConfigGeneration: currentConfig.ConfigGeneration, NormalizedText: "안녕하세요"}); err != nil {
 			t.Fatalf("enqueue returned error: %v", err)
 		}
-		awaitPlaybackFramesCount(t, conn, 1)
-		time.Sleep(120 * time.Millisecond)
+		awaitPlaybackFramesCount(t, conn, 1+ttsPlaybackTerminalSilenceFrameCount)
+		awaitPlaybackState(t, manager, "guild-1", ttsSessionStateConnected)
 	})
 
 	if !strings.Contains(logs, `reason="playback_sender_completion"`) {

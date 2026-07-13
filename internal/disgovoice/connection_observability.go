@@ -15,7 +15,7 @@ func (c *transportConnection) PendingOpusFrames() int {
 }
 
 func (c *transportConnection) ForcePreSignalTTSPlaybackSpeaking() bool {
-	return false
+	return true
 }
 
 func (c *transportConnection) DelaySpeakingUntilFirstOpusSend() bool {
@@ -28,6 +28,7 @@ func (c *transportConnection) ResetPlaybackObservability() {
 	}
 	c.stateMu.Lock()
 	c.speakingSignaledAt = time.Time{}
+	c.speakingStoppedAt = time.Time{}
 	c.firstTransportEgressAt = time.Time{}
 	c.lastTransportEgressAt = time.Time{}
 	c.stateMu.Unlock()
@@ -41,6 +42,7 @@ func (c *transportConnection) PlaybackObservabilitySnapshot() PlaybackObservabil
 	defer c.stateMu.Unlock()
 	return PlaybackObservabilitySnapshot{
 		SpeakingSignaledAt:     c.speakingSignaledAt,
+		SpeakingStoppedAt:      c.speakingStoppedAt,
 		FirstTransportEgressAt: c.firstTransportEgressAt,
 		LastTransportEgressAt:  c.lastTransportEgressAt,
 	}

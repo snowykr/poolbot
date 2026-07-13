@@ -161,7 +161,6 @@ func Load() (*Config, error) {
 	if err != nil {
 		return nil, err
 	}
-
 	ttsQueueCapacityPerGuild, err := loadIntEnv("TTS_QUEUE_CAPACITY_PER_GUILD", 32)
 	if err != nil {
 		return nil, err

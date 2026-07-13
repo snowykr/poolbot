@@ -1,9 +1,11 @@
 package discorde2e
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
+	"strings"
 	"testing"
 	"time"
 
@@ -203,6 +205,22 @@ func TestLoadConfigDefaultsProbeBackendToDisgo(t *testing.T) {
 	}
 	if cfg.ProbeBackend != probeBackendDisgo {
 		t.Fatalf("expected default probe backend %q, got %q", probeBackendDisgo, cfg.ProbeBackend)
+	}
+}
+
+func TestLoadConfigDefaultsBurstCountToOne(t *testing.T) {
+	t.Setenv("DISCORD_TOKEN", "sender")
+	t.Setenv("TTS_TEST_BOT_TOKEN", "listener")
+	t.Setenv("TTS_E2E_VOICE_CHANNEL_ID", "voice-1")
+	t.Setenv("TTS_E2E_TEXT_CHANNEL_ID", "text-1")
+	t.Setenv("TTS_E2E_BURST_COUNT", "")
+
+	cfg, err := LoadConfig()
+	if err != nil {
+		t.Fatalf("LoadConfig returned error: %v", err)
+	}
+	if cfg.BurstCount != 1 {
+		t.Fatalf("expected default burst count 1, got %d", cfg.BurstCount)
 	}
 }
 
@@ -672,5 +690,87 @@ func TestValidateResultFailsWhenSenderPacketsDropped(t *testing.T) {
 	err := validateResult(&Result{SenderPacketsDropped: 2})
 	if !errors.Is(err, errSenderPacketsDropped) {
 		t.Fatalf("expected sender packet drop validation error, got %v", err)
+	}
+}
+
+func TestValidateResultIdentifiesDelayedBurstPacketGap(t *testing.T) {
+	now := time.Now()
+	result := &Result{
+		RequestedMessageCount:        5,
+		TriggerMessageIDs:            []string{"1", "2", "3", "4", "5"},
+		MaxSpeakingToFirstAudioGapMS: 500,
+		ObservedPlaybackCycles:       1,
+		MaxInterPacketGapMS:          1100,
+		PlaybackCycles: []PlaybackCycle{{
+			SpeakingStartedAt:   now,
+			FirstNonDTXPacketAt: now.Add(50 * time.Millisecond),
+			MaxInterPacketGapMS: 1100,
+		}},
+	}
+
+	computeResult(result)
+	err := validateResult(result)
+	if err == nil || !strings.Contains(err.Error(), "inter-packet") {
+		t.Fatalf("expected delayed burst packet-gap validation error, got %v", err)
+	}
+}
+
+func TestValidateResultRejectsBurstWithMissingPlaybackCycles(t *testing.T) {
+	// Given
+	result := &Result{
+		RequestedMessageCount:  3,
+		TriggerMessageIDs:      []string{"1", "2", "3"},
+		ObservedPlaybackCycles: 1,
+	}
+
+	// When
+	err := validateResult(result)
+
+	// Then
+	if err == nil || !strings.Contains(err.Error(), "observed 1 playback cycles, expected 3") {
+		t.Fatalf("expected missing playback-cycle validation error, got %v", err)
+	}
+}
+
+func TestValidateResultRejectsBurstWithoutPacketAfterFinalTrigger(t *testing.T) {
+	now := time.Now()
+	result := &Result{
+		LastTriggerSentAt:               now.Add(time.Second),
+		ListenerLastNonTerminalPacketAt: now,
+	}
+
+	err := validateResult(result)
+	if err == nil || !strings.Contains(err.Error(), "no non-terminal packet after final trigger") {
+		t.Fatalf("expected final-trigger coverage validation error, got %v", err)
+	}
+}
+
+func TestWaitForObservationRequiresPacketAfterFinalTrigger(t *testing.T) {
+	now := time.Now()
+	obs := &observation{senderUserID: "sender"}
+	obs.recordSpeakingState("sender", 42, true, now)
+	obs.recordOpusPacket(42, []byte{0x01, 0x02, 0x03}, now.Add(time.Millisecond))
+
+	ctx, cancel := context.WithTimeout(context.Background(), 75*time.Millisecond)
+	defer cancel()
+	err := waitForObservation(ctx, obs, time.Millisecond, now.Add(time.Second))
+	if err == nil || !strings.Contains(err.Error(), "packet after final trigger") {
+		t.Fatalf("expected final-trigger wait error, got %v", err)
+	}
+}
+
+func TestWaitForObservationDoesNotTreatBridgeSilenceAsFinalTriggerCoverage(t *testing.T) {
+	now := time.Now()
+	obs := &observation{senderUserID: "sender"}
+	obs.recordSpeakingState("sender", 42, true, now)
+	obs.recordOpusPacket(42, []byte{0x01, 0x02, 0x03}, now.Add(time.Millisecond))
+	finalTriggerAt := now.Add(2 * time.Millisecond)
+	obs.recordOpusPacket(42, []byte{0xF8, 0xFF, 0xFE}, finalTriggerAt.Add(time.Millisecond))
+
+	ctx, cancel := context.WithTimeout(context.Background(), 75*time.Millisecond)
+	defer cancel()
+	err := waitForObservation(ctx, obs, time.Millisecond, finalTriggerAt)
+	if err == nil || !strings.Contains(err.Error(), "non-terminal packet after final trigger") {
+		t.Fatalf("expected bridge silence to be insufficient final-trigger coverage, got %v", err)
 	}
 }

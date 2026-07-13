@@ -124,6 +124,22 @@ func TestLoadAppliesDefaultsForOptionalValues(t *testing.T) {
 	}
 }
 
+func TestLoadIgnoresRetiredTTSSpeakingIdleGrace(t *testing.T) {
+	// Given
+	withWorkingDir(t, t.TempDir())
+	t.Setenv("DISCORD_TOKEN", "token")
+	t.Setenv("DATABASE_PASSWORD", "secret")
+	t.Setenv("TTS_SPEAKING_IDLE_GRACE", "6s")
+
+	// When
+	_, err := Load()
+
+	// Then
+	if err != nil {
+		t.Fatalf("Load rejected a retired TTS_SPEAKING_IDLE_GRACE value: %v", err)
+	}
+}
+
 func TestLoadReadsDisableTTSAccessStartupReconcileEnv(t *testing.T) {
 	tests := []struct {
 		name  string
@@ -369,6 +385,7 @@ func TestLoadRejectsInvalidDurationAndIntegerValues(t *testing.T) {
 			t.Fatalf("unexpected error: %v", err)
 		}
 	})
+
 }
 
 func TestLoadTrimsWhitespaceAroundDurationAndIntegerValues(t *testing.T) {

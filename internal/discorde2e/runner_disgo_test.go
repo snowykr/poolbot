@@ -95,6 +95,20 @@ func TestDisgoProbeFrameReceiverReceiveOpusFrameReturnsAfterClose(t *testing.T) 
 	}
 }
 
+func TestDisgoProbeFrameReceiverRetainsRTPMetadataWhenPacketArrives(t *testing.T) {
+	receiver := newDisgoProbeFrameReceiver(nil)
+	t.Cleanup(receiver.Close)
+
+	if err := receiver.ReceiveOpusFrame(snowflake.ID(1), &voice.Packet{SSRC: 999, Sequence: 7, Timestamp: 960, Opus: []byte{1, 2, 3}}); err != nil {
+		t.Fatalf("ReceiveOpusFrame returned error: %v", err)
+	}
+
+	packet := <-receiver.packets
+	if packet.sequence != 7 || packet.timestamp != 960 || len(packet.opus) != 3 {
+		t.Fatalf("unexpected retained packet metadata: %+v", packet)
+	}
+}
+
 func TestDisgoGuildIDIfChannelKindRequiresProductionChannelTypes(t *testing.T) {
 	textChannel := mustUnmarshalDisgoProbeChannel(t, `{"id":"10","guild_id":"100","type":0,"name":"text"}`)
 	voiceChannel := mustUnmarshalDisgoProbeChannel(t, `{"id":"20","guild_id":"100","type":2,"name":"voice"}`)

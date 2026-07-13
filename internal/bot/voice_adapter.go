@@ -133,6 +133,7 @@ func (c *disgoWrappedVoiceConnection) TTSTransportTimingSnapshot() ttsTransportT
 	snapshot := c.inner.PlaybackObservabilitySnapshot()
 	return ttsTransportTimingSnapshot{
 		SpeakingSignaledAt:     snapshot.SpeakingSignaledAt,
+		SpeakingStoppedAt:      snapshot.SpeakingStoppedAt,
 		FirstTransportEgressAt: snapshot.FirstTransportEgressAt,
 		LastTransportEgressAt:  snapshot.LastTransportEgressAt,
 	}

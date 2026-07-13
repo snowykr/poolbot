@@ -9,6 +9,7 @@ RUN apt-get update && \
         ca-certificates \
         cmake \
         curl \
+        ffmpeg \
         git \
         make \
         nasm \
