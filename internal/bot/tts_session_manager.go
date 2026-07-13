@@ -398,15 +398,16 @@ func (m *ttsSessionManager) handleDeferredSpeakingTimer(guildID string, session 
 	stopDue := !time.Now().Before(session.deferredSpeakingStopAt)
 	if !stopDue {
 		m.mux.Unlock()
-		if err := conn.SendOpusFrame(ctx, []byte{0xF8, 0xFF, 0xFE}); err == nil {
-			return true
-		} else if ctx.Err() != nil || stdErrors.Is(err, context.Canceled) {
-			return true
-		} else {
-			logTTSEvent(ttsLogLevelWarn, ttsLogEventPlayback, ttsLogOutcomeFailure, ttsLogReasonSendFailure, ttsSessionErrorLogFields(guildID, err, nil))
-			m.dropDeferredSpeakingConnection(guildID, session, conn)
+		err := conn.SendOpusFrame(ctx, []byte{0xF8, 0xFF, 0xFE})
+		if err == nil {
 			return true
 		}
+		if ctx.Err() != nil || stdErrors.Is(err, context.Canceled) {
+			return true
+		}
+		logTTSEvent(ttsLogLevelWarn, ttsLogEventPlayback, ttsLogOutcomeFailure, ttsLogReasonSendFailure, ttsSessionErrorLogFields(guildID, err, nil))
+		m.dropDeferredSpeakingConnection(guildID, session, conn)
+		return true
 	}
 	session.deferredSpeakingStopAt = time.Time{}
 	session.deferredSpeakingOwnsState = false
@@ -845,15 +846,16 @@ func (c *ttsSessionPlaybackControl) StartDeferredSpeakingBridge() {
 			if err := waitForTTSPlaybackFrame(bridgeCtx, ttsPlaybackFrameDuration); err != nil {
 				return
 			}
-			if err := conn.SendOpusFrame(bridgeCtx, []byte{0xF8, 0xFF, 0xFE}); err == nil {
+			err := conn.SendOpusFrame(bridgeCtx, []byte{0xF8, 0xFF, 0xFE})
+			if err == nil {
 				continue
-			} else if bridgeCtx.Err() != nil || stdErrors.Is(err, context.Canceled) {
-				return
-			} else {
-				logTTSEvent(ttsLogLevelWarn, ttsLogEventPlayback, ttsLogOutcomeFailure, ttsLogReasonSendFailure, ttsSessionErrorLogFields(c.guildID, err, nil))
-				c.manager.dropDeferredSpeakingConnection(c.guildID, session, conn)
+			}
+			if bridgeCtx.Err() != nil || stdErrors.Is(err, context.Canceled) {
 				return
 			}
+			logTTSEvent(ttsLogLevelWarn, ttsLogEventPlayback, ttsLogOutcomeFailure, ttsLogReasonSendFailure, ttsSessionErrorLogFields(c.guildID, err, nil))
+			c.manager.dropDeferredSpeakingConnection(c.guildID, session, conn)
+			return
 		}
 	}()
 }

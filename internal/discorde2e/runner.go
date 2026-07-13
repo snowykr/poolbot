@@ -57,6 +57,7 @@ type Result struct {
 	PlaybackCycles                     []PlaybackCycle      `json:"playback_cycles,omitempty"`
 }
 
+// PlaybackCycle captures listener-observed packet and speaking timings for one playback cycle.
 type PlaybackCycle struct {
 	SpeakingStartedAt       time.Time `json:"speaking_started_at"`
 	SpeakingStoppedAt       time.Time `json:"speaking_stopped_at"`
