@@ -28,7 +28,9 @@ type Result struct {
 	SenderBotUserID                    string               `json:"sender_bot_user_id"`
 	ListenerBotUserID                  string               `json:"listener_bot_user_id"`
 	TriggerMessageID                   string               `json:"trigger_message_id"`
+	TriggerMessageIDs                  []string             `json:"trigger_message_ids"`
 	TriggerSentAt                      time.Time            `json:"trigger_sent_at"`
+	LastTriggerSentAt                  time.Time            `json:"last_trigger_sent_at"`
 	VoiceKey                           string               `json:"voice_key"`
 	Text                               string               `json:"text"`
 	ListenerSpeakingStartedAt          time.Time            `json:"listener_speaking_started_at"`
@@ -38,6 +40,7 @@ type Result struct {
 	ListenerFirstPacketAt              time.Time            `json:"listener_first_packet_at"`
 	ListenerFirstNonDTXPacketAt        time.Time            `json:"listener_first_non_dtx_packet_at"`
 	ListenerLastPacketAt               time.Time            `json:"listener_last_packet_at"`
+	ListenerLastNonTerminalPacketAt    time.Time            `json:"listener_last_non_terminal_packet_at"`
 	PacketsReceived                    int                  `json:"packets_received"`
 	SenderPacketsDropped               int                  `json:"sender_packets_dropped"`
 	FirstPacketWasDTX                  bool                 `json:"first_packet_was_dtx"`
@@ -48,6 +51,24 @@ type Result struct {
 	ListenerAudioDurationMS            int64                `json:"listener_audio_duration_ms"`
 	ListenerSpeakingToAudioGapExceeded bool                 `json:"listener_speaking_to_audio_gap_exceeded"`
 	MaxSpeakingToFirstAudioGapMS       int64                `json:"max_speaking_to_first_audio_gap_ms"`
+	RequestedMessageCount              int                  `json:"requested_message_count"`
+	ObservedPlaybackCycles             int                  `json:"observed_playback_cycles"`
+	MaxInterPacketGapMS                int64                `json:"max_inter_packet_gap_ms"`
+	PlaybackCycles                     []PlaybackCycle      `json:"playback_cycles,omitempty"`
+}
+
+type PlaybackCycle struct {
+	SpeakingStartedAt       time.Time `json:"speaking_started_at"`
+	SpeakingStoppedAt       time.Time `json:"speaking_stopped_at"`
+	FirstPacketAt           time.Time `json:"first_packet_at"`
+	FirstNonDTXPacketAt     time.Time `json:"first_non_dtx_packet_at"`
+	LastPacketAt            time.Time `json:"last_packet_at"`
+	ListenerPacketsReceived int       `json:"listener_packets_received"`
+	FirstPacketWasDTX       bool      `json:"first_packet_was_dtx"`
+	InitialDTXPacketCount   int       `json:"initial_dtx_packet_count"`
+	SpeakingToFirstPacketMS int64     `json:"speaking_to_first_packet_ms"`
+	SpeakingToFirstNonDTXMS int64     `json:"speaking_to_first_non_dtx_ms"`
+	MaxInterPacketGapMS     int64     `json:"max_inter_packet_gap_ms"`
 }
 
 // SpeakingTransition captures an ordered speaking state transition observed from Discord.
@@ -57,37 +78,43 @@ type SpeakingTransition struct {
 }
 
 type observation struct {
-	mu                    sync.Mutex
-	senderUserID          string
-	listenerUserID        string
-	senderSSRC            uint32
-	speakingStartAt       time.Time
-	speakingStopAt        time.Time
-	speakingTransitions   []SpeakingTransition
-	speakingStateKnown    bool
-	speakingState         bool
-	firstPacketAt         time.Time
-	firstNonDTXPacketAt   time.Time
-	lastPacketAt          time.Time
-	packetsReceived       int
-	senderPacketsDropped  int
-	firstPacketWasDTX     bool
-	initialDTXPacketCount int
+	mu                      sync.Mutex
+	senderUserID            string
+	listenerUserID          string
+	senderSSRC              uint32
+	speakingStartAt         time.Time
+	speakingStopAt          time.Time
+	speakingTransitions     []SpeakingTransition
+	speakingStateKnown      bool
+	speakingState           bool
+	firstPacketAt           time.Time
+	firstNonDTXPacketAt     time.Time
+	lastPacketAt            time.Time
+	lastNonTerminalPacketAt time.Time
+	packetsReceived         int
+	senderPacketsDropped    int
+	firstPacketWasDTX       bool
+	initialDTXPacketCount   int
+	playbackCycles          []PlaybackCycle
+	maxInterPacketGapMS     int64
 }
 
 type observationSnapshot struct {
-	senderUserID          string
-	senderSSRC            uint32
-	speakingStartAt       time.Time
-	speakingStopAt        time.Time
-	speakingTransitions   []SpeakingTransition
-	firstPacketAt         time.Time
-	firstNonDTXPacketAt   time.Time
-	lastPacketAt          time.Time
-	packetsReceived       int
-	senderPacketsDropped  int
-	firstPacketWasDTX     bool
-	initialDTXPacketCount int
+	senderUserID            string
+	senderSSRC              uint32
+	speakingStartAt         time.Time
+	speakingStopAt          time.Time
+	speakingTransitions     []SpeakingTransition
+	firstPacketAt           time.Time
+	firstNonDTXPacketAt     time.Time
+	lastPacketAt            time.Time
+	lastNonTerminalPacketAt time.Time
+	packetsReceived         int
+	senderPacketsDropped    int
+	firstPacketWasDTX       bool
+	initialDTXPacketCount   int
+	playbackCycles          []PlaybackCycle
+	maxInterPacketGapMS     int64
 }
 
 type probeTTSStateStore interface {
@@ -126,6 +153,8 @@ type probeVoiceConnection interface {
 	WaitForOpusRecv(context.Context) error
 	AddSpeakingHandler(func(userID string, ssrc uint32, speaking bool))
 	ConsumeOpusPackets(context.Context, *observation) error
+	AddListenerSpeakingHandler(func(speaking bool, at time.Time))
+	ConsumeListenerMetadata(context.Context, *listenerObservation) error
 }
 
 // Run executes the live Discord voice E2E probe.
@@ -210,6 +239,10 @@ func Run(ctx context.Context, cfg *Config) (result *Result, err error) {
 		return nil, err
 	}
 
+	burstCount := cfg.BurstCount
+	if burstCount < 1 {
+		burstCount = defaultProbeBurstCount
+	}
 	result = &Result{
 		GuildID:                      guildID,
 		VoiceChannelID:               cfg.VoiceChannelID,
@@ -219,6 +252,7 @@ func Run(ctx context.Context, cfg *Config) (result *Result, err error) {
 		VoiceKey:                     cfg.VoiceKey,
 		Text:                         cfg.Text,
 		MaxSpeakingToFirstAudioGapMS: millis(cfg.MaxSpeakingToFirstAudioGap),
+		RequestedMessageCount:        burstCount,
 	}
 	obs := &observation{senderUserID: senderUserID, listenerUserID: listenerUserID}
 	listenerVC.AddSpeakingHandler(func(userID string, ssrc uint32, speaking bool) {
@@ -232,12 +266,24 @@ func Run(ctx context.Context, cfg *Config) (result *Result, err error) {
 	if err := waitForVoiceStatePropagation(ctx, 500*time.Millisecond); err != nil {
 		return result, err
 	}
-	messageID, err := listenerSession.SendMessage(cfg.TextChannelID, cfg.Text)
-	if err != nil {
-		return result, fmt.Errorf("send listener trigger message: %w", err)
+	for index := 0; index < burstCount; index++ {
+		if index > 0 {
+			if err := waitForVoiceStatePropagation(ctx, cfg.BurstInterval); err != nil {
+				return result, err
+			}
+		}
+		messageID, err := listenerSession.SendMessage(cfg.TextChannelID, cfg.Text)
+		if err != nil {
+			return result, fmt.Errorf("send listener trigger message %d/%d: %w", index+1, burstCount, err)
+		}
+		sentAt := time.Now()
+		if index == 0 {
+			result.TriggerSentAt = sentAt
+			result.TriggerMessageID = strings.TrimSpace(messageID)
+		}
+		result.LastTriggerSentAt = sentAt
+		result.TriggerMessageIDs = append(result.TriggerMessageIDs, strings.TrimSpace(messageID))
 	}
-	result.TriggerSentAt = time.Now()
-	result.TriggerMessageID = strings.TrimSpace(messageID)
 	finalizeResult := func(baseErr error) (*Result, error) {
 		applyObservationResult(result, obs)
 		if validationErr := validateResult(result); validationErr != nil {
@@ -248,7 +294,7 @@ func Run(ctx context.Context, cfg *Config) (result *Result, err error) {
 		}
 		return result, baseErr
 	}
-	if err := waitForObservation(ctx, obs, cfg.IdleReceiveTimeout); err != nil {
+	if err := waitForObservation(ctx, obs, cfg.IdleReceiveTimeout, result.LastTriggerSentAt); err != nil {
 		return finalizeResult(err)
 	}
 	select {
@@ -489,22 +535,21 @@ func waitForVoiceStatePropagation(ctx context.Context, delay time.Duration) erro
 	}
 }
 
-func waitForObservation(ctx context.Context, obs *observation, idleTimeout time.Duration) error {
+func waitForObservation(ctx context.Context, obs *observation, idleTimeout time.Duration, after time.Time) error {
 	if idleTimeout <= 0 {
 		idleTimeout = defaultIdleReceiveTimeout
 	}
 	for {
 		state := obs.snapshot()
-		if !state.speakingStartAt.IsZero() && !state.firstNonDTXPacketAt.IsZero() {
-			if !state.speakingStopAt.IsZero() {
-				return nil
-			}
-			if !state.lastPacketAt.IsZero() && time.Since(state.lastPacketAt) >= idleTimeout {
-				return nil
-			}
+		hasPacketAfterFinalTrigger := after.IsZero() || !state.lastNonTerminalPacketAt.Before(after)
+		if len(state.playbackCycles) > 0 && !state.firstNonDTXPacketAt.IsZero() && !state.lastPacketAt.IsZero() && hasPacketAfterFinalTrigger && time.Since(state.lastPacketAt) >= idleTimeout {
+			return nil
 		}
 		select {
 		case <-ctx.Done():
+			if !after.IsZero() && state.lastNonTerminalPacketAt.Before(after) {
+				return fmt.Errorf("wait for listener non-terminal packet after final trigger: %w", ctx.Err())
+			}
 			if state.speakingStartAt.IsZero() {
 				return fmt.Errorf("wait for listener speaking start: %w", ctx.Err())
 			}
@@ -539,6 +584,7 @@ func (o *observation) recordSpeakingState(userID string, ssrc uint32, speaking b
 			o.firstPacketAt = time.Time{}
 			o.firstNonDTXPacketAt = time.Time{}
 			o.lastPacketAt = time.Time{}
+			o.lastNonTerminalPacketAt = time.Time{}
 			o.packetsReceived = 0
 			o.firstPacketWasDTX = false
 			o.initialDTXPacketCount = 0
@@ -548,6 +594,11 @@ func (o *observation) recordSpeakingState(userID string, ssrc uint32, speaking b
 		o.speakingTransitions = append(o.speakingTransitions, SpeakingTransition{At: at, Speaking: speaking})
 		o.speakingStateKnown = true
 		o.speakingState = speaking
+		if speaking {
+			o.playbackCycles = append(o.playbackCycles, PlaybackCycle{SpeakingStartedAt: at})
+		} else if cycleCount := len(o.playbackCycles); cycleCount > 0 {
+			o.playbackCycles[cycleCount-1].SpeakingStoppedAt = at
+		}
 	}
 	if speaking {
 		if o.speakingStartAt.IsZero() {
@@ -569,13 +620,42 @@ func (o *observation) recordOpusPacket(ssrc uint32, opus []byte, at time.Time) {
 	if o.senderSSRC == 0 || ssrc != o.senderSSRC {
 		return
 	}
+	if !o.lastPacketAt.IsZero() {
+		if gap := diffMillis(o.lastPacketAt, at); gap > o.maxInterPacketGapMS {
+			o.maxInterPacketGapMS = gap
+		}
+	}
 	o.packetsReceived++
+	if cycleCount := len(o.playbackCycles); cycleCount > 0 {
+		cycle := &o.playbackCycles[cycleCount-1]
+		if !cycle.LastPacketAt.IsZero() {
+			if gap := diffMillis(cycle.LastPacketAt, at); gap > cycle.MaxInterPacketGapMS {
+				cycle.MaxInterPacketGapMS = gap
+			}
+		}
+		cycle.ListenerPacketsReceived++
+		if cycle.FirstPacketAt.IsZero() {
+			cycle.FirstPacketAt = at
+			cycle.FirstPacketWasDTX = isDTXOpusPacket(opus)
+		}
+		cycle.LastPacketAt = at
+		if cycle.FirstNonDTXPacketAt.IsZero() {
+			if isDTXOpusPacket(opus) {
+				cycle.InitialDTXPacketCount++
+			} else {
+				cycle.FirstNonDTXPacketAt = at
+			}
+		}
+	}
 	if o.firstPacketAt.IsZero() {
 		isDTX := isDTXOpusPacket(opus)
 		o.firstPacketAt = at
 		o.firstPacketWasDTX = isDTX
 	}
 	o.lastPacketAt = at
+	if !isDiscordOpusSilenceFrame(opus) {
+		o.lastNonTerminalPacketAt = at
+	}
 	if !o.firstNonDTXPacketAt.IsZero() {
 		return
 	}
@@ -606,18 +686,21 @@ func (o *observation) snapshot() observationSnapshot {
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	return observationSnapshot{
-		senderUserID:          o.senderUserID,
-		senderSSRC:            o.senderSSRC,
-		speakingStartAt:       o.speakingStartAt,
-		speakingStopAt:        o.speakingStopAt,
-		speakingTransitions:   append([]SpeakingTransition(nil), o.speakingTransitions...),
-		firstPacketAt:         o.firstPacketAt,
-		firstNonDTXPacketAt:   o.firstNonDTXPacketAt,
-		lastPacketAt:          o.lastPacketAt,
-		packetsReceived:       o.packetsReceived,
-		senderPacketsDropped:  o.senderPacketsDropped,
-		firstPacketWasDTX:     o.firstPacketWasDTX,
-		initialDTXPacketCount: o.initialDTXPacketCount,
+		senderUserID:            o.senderUserID,
+		senderSSRC:              o.senderSSRC,
+		speakingStartAt:         o.speakingStartAt,
+		speakingStopAt:          o.speakingStopAt,
+		speakingTransitions:     append([]SpeakingTransition(nil), o.speakingTransitions...),
+		firstPacketAt:           o.firstPacketAt,
+		firstNonDTXPacketAt:     o.firstNonDTXPacketAt,
+		lastPacketAt:            o.lastPacketAt,
+		lastNonTerminalPacketAt: o.lastNonTerminalPacketAt,
+		packetsReceived:         o.packetsReceived,
+		senderPacketsDropped:    o.senderPacketsDropped,
+		firstPacketWasDTX:       o.firstPacketWasDTX,
+		initialDTXPacketCount:   o.initialDTXPacketCount,
+		playbackCycles:          append([]PlaybackCycle(nil), o.playbackCycles...),
+		maxInterPacketGapMS:     o.maxInterPacketGapMS,
 	}
 }
 
@@ -634,10 +717,14 @@ func (o *observation) apply(result *Result) {
 	result.ListenerFirstPacketAt = state.firstPacketAt
 	result.ListenerFirstNonDTXPacketAt = state.firstNonDTXPacketAt
 	result.ListenerLastPacketAt = state.lastPacketAt
+	result.ListenerLastNonTerminalPacketAt = state.lastNonTerminalPacketAt
 	result.PacketsReceived = state.packetsReceived
 	result.SenderPacketsDropped = state.senderPacketsDropped
 	result.FirstPacketWasDTX = state.firstPacketWasDTX
 	result.InitialDTXPacketCount = state.initialDTXPacketCount
+	result.PlaybackCycles = append([]PlaybackCycle(nil), state.playbackCycles...)
+	result.ObservedPlaybackCycles = len(state.playbackCycles)
+	result.MaxInterPacketGapMS = state.maxInterPacketGapMS
 }
 
 func applyObservationResult(result *Result, obs *observation) {
@@ -656,6 +743,11 @@ func computeResult(result *Result) {
 	result.ListenerSpeakingToFirstNonDTXMS = diffMillis(result.ListenerSpeakingStartedAt, result.ListenerFirstNonDTXPacketAt)
 	result.ListenerSpeakingDurationMS = diffMillis(result.ListenerSpeakingStartedAt, result.ListenerSpeakingStoppedAt)
 	result.ListenerAudioDurationMS = diffMillis(result.ListenerFirstNonDTXPacketAt, result.ListenerLastPacketAt)
+	for index := range result.PlaybackCycles {
+		cycle := &result.PlaybackCycles[index]
+		cycle.SpeakingToFirstPacketMS = diffMillis(cycle.SpeakingStartedAt, cycle.FirstPacketAt)
+		cycle.SpeakingToFirstNonDTXMS = diffMillis(cycle.SpeakingStartedAt, cycle.FirstNonDTXPacketAt)
+	}
 	if result.MaxSpeakingToFirstAudioGapMS > 0 && result.ListenerSpeakingToFirstNonDTXMS > result.MaxSpeakingToFirstAudioGapMS {
 		result.ListenerSpeakingToAudioGapExceeded = true
 	}
@@ -671,6 +763,27 @@ func validateResult(result *Result) error {
 	}
 	if result.ListenerSpeakingToAudioGapExceeded {
 		errs = append(errs, fmt.Errorf("listener speaking-to-first-audio gap %dms exceeded threshold %dms", result.ListenerSpeakingToFirstNonDTXMS, result.MaxSpeakingToFirstAudioGapMS))
+	}
+	if result.RequestedMessageCount > 0 && len(result.TriggerMessageIDs) != result.RequestedMessageCount {
+		errs = append(errs, fmt.Errorf("listener sent %d trigger messages, expected %d", len(result.TriggerMessageIDs), result.RequestedMessageCount))
+	}
+	if !result.LastTriggerSentAt.IsZero() && result.ListenerLastNonTerminalPacketAt.Before(result.LastTriggerSentAt) {
+		errs = append(errs, errors.New("listener observed no non-terminal packet after final trigger"))
+	}
+	if result.ObservedPlaybackCycles == 0 {
+		errs = append(errs, errors.New("listener observed no playback cycles"))
+	}
+	if result.MaxSpeakingToFirstAudioGapMS > 0 && result.MaxInterPacketGapMS > result.MaxSpeakingToFirstAudioGapMS {
+		errs = append(errs, fmt.Errorf("listener inter-packet gap %dms exceeded threshold %dms", result.MaxInterPacketGapMS, result.MaxSpeakingToFirstAudioGapMS))
+	}
+	for index, cycle := range result.PlaybackCycles {
+		if cycle.FirstNonDTXPacketAt.IsZero() {
+			errs = append(errs, fmt.Errorf("listener playback cycle %d has no non-DTX packet", index+1))
+			continue
+		}
+		if result.MaxSpeakingToFirstAudioGapMS > 0 && cycle.SpeakingToFirstNonDTXMS > result.MaxSpeakingToFirstAudioGapMS {
+			errs = append(errs, fmt.Errorf("listener playback cycle %d speaking-to-first-audio gap %dms exceeded threshold %dms", index+1, cycle.SpeakingToFirstNonDTXMS, result.MaxSpeakingToFirstAudioGapMS))
+		}
 	}
 	return errors.Join(errs...)
 }
@@ -699,6 +812,10 @@ func MarshalResult(result *Result) ([]byte, error) {
 
 func isDTXOpusPacket(packet []byte) bool {
 	return len(packet) > 0 && len(packet) <= 2
+}
+
+func isDiscordOpusSilenceFrame(packet []byte) bool {
+	return len(packet) == 3 && packet[0] == 0xF8 && packet[1] == 0xFF && packet[2] == 0xFE
 }
 
 // WriteResult writes a probe result as JSON to the target writer.

@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"poolbot/internal/tts"
 )
@@ -96,6 +97,58 @@ func TestLoadConfigAppliesDefaultsAndTrimsValues(t *testing.T) {
 	}
 	if cfg.ProbeTimeout != defaultProbeTimeout || cfg.JoinTimeout != defaultJoinTimeout || cfg.MaxSpeakingToFirstAudioGap != defaultMaxSpeakingToAudioGap {
 		t.Fatalf("unexpected default durations: %+v", cfg)
+	}
+	if cfg.MaxSpeakingToFirstAudioGap != time.Second || cfg.BurstCount != 1 || cfg.BurstInterval != 0 {
+		t.Fatalf("unexpected gap or burst defaults: %+v", cfg)
+	}
+}
+
+func TestLoadConfigAppliesBurstInterval(t *testing.T) {
+	withWorkingDir(t, t.TempDir())
+	t.Setenv("DISCORD_TOKEN", "sender")
+	t.Setenv("TTS_TEST_BOT_TOKEN", "listener")
+	t.Setenv("TTS_E2E_VOICE_CHANNEL_ID", "voice-1")
+	t.Setenv("TTS_E2E_TEXT_CHANNEL_ID", "text-1")
+	t.Setenv("TTS_E2E_BURST_INTERVAL", "2200ms")
+
+	cfg, err := LoadConfig()
+	if err != nil {
+		t.Fatalf("LoadConfig returned error: %v", err)
+	}
+	if cfg.BurstInterval != 2200*time.Millisecond {
+		t.Fatalf("expected burst interval 2200ms, got %s", cfg.BurstInterval)
+	}
+}
+
+func TestLoadConfigRejectsNegativeBurstInterval(t *testing.T) {
+	withWorkingDir(t, t.TempDir())
+	t.Setenv("DISCORD_TOKEN", "sender")
+	t.Setenv("TTS_TEST_BOT_TOKEN", "listener")
+	t.Setenv("TTS_E2E_VOICE_CHANNEL_ID", "voice-1")
+	t.Setenv("TTS_E2E_TEXT_CHANNEL_ID", "text-1")
+	t.Setenv("TTS_E2E_BURST_INTERVAL", "-1s")
+
+	_, err := LoadConfig()
+	if err == nil || err.Error() != "TTS_E2E_BURST_INTERVAL environment variable must be non-negative" {
+		t.Fatalf("expected negative burst interval error, got %v", err)
+	}
+}
+
+func TestLoadConfigAllowsListenerOnlyWithoutActiveProbeCredentials(t *testing.T) {
+	withWorkingDir(t, t.TempDir())
+	t.Setenv("TTS_E2E_LISTENER_ONLY", "true")
+	t.Setenv("DISCORD_TOKEN", "")
+	t.Setenv("TTS_E2E_TEXT_CHANNEL_ID", "")
+	t.Setenv("TTS_TEST_BOT_TOKEN", " listener ")
+	t.Setenv("TTS_E2E_VOICE_CHANNEL_ID", " voice-1 ")
+	t.Setenv("TTS_E2E_LISTENER_TIMEOUT", "7m")
+
+	cfg, err := LoadConfig()
+	if err != nil {
+		t.Fatalf("LoadConfig returned error: %v", err)
+	}
+	if !cfg.ListenerOnly || cfg.ListenerToken != "listener" || cfg.VoiceChannelID != "voice-1" || cfg.SenderToken != "" || cfg.TextChannelID != "" || cfg.ListenerTimeout != 7*time.Minute {
+		t.Fatalf("unexpected listener-only config: %+v", cfg)
 	}
 }
 

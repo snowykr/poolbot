@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -17,8 +18,10 @@ const (
 	defaultJoinTimeout           = 15 * time.Second
 	defaultIdleReceiveTimeout    = 750 * time.Millisecond
 	defaultSpeakingLead          = 60 * time.Millisecond
-	defaultMaxSpeakingToAudioGap = 1500 * time.Millisecond
+	defaultMaxSpeakingToAudioGap = time.Second
 	defaultProbeText             = "풀봇 디스코드 음성 종단간 테스트입니다."
+	defaultProbeBurstCount       = 1
+	defaultListenerTimeout       = 15 * time.Minute
 )
 
 // Config describes the live Discord E2E probe runtime configuration.
@@ -37,14 +40,22 @@ type Config struct {
 	JoinTimeout                time.Duration
 	IdleReceiveTimeout         time.Duration
 	MaxSpeakingToFirstAudioGap time.Duration
+	BurstCount                 int
+	BurstInterval              time.Duration
+	ListenerOnly               bool
+	ListenerTimeout            time.Duration
 }
 
 // LoadConfig loads the Discord E2E probe configuration from environment variables.
 func LoadConfig() (*Config, error) {
 	loadDotEnvFiles()
 
+	listenerOnly, err := loadBoolEnv("TTS_E2E_LISTENER_ONLY", false)
+	if err != nil {
+		return nil, err
+	}
 	senderToken := strings.TrimSpace(os.Getenv("DISCORD_TOKEN"))
-	if senderToken == "" {
+	if !listenerOnly && senderToken == "" {
 		return nil, fmt.Errorf("DISCORD_TOKEN environment variable is required")
 	}
 	listenerToken := strings.TrimSpace(os.Getenv("TTS_TEST_BOT_TOKEN"))
@@ -60,7 +71,7 @@ func LoadConfig() (*Config, error) {
 		return nil, fmt.Errorf("TTS_E2E_VOICE_CHANNEL_ID environment variable is required")
 	}
 	textChannelID := strings.TrimSpace(os.Getenv("TTS_E2E_TEXT_CHANNEL_ID"))
-	if textChannelID == "" {
+	if !listenerOnly && textChannelID == "" {
 		return nil, fmt.Errorf("TTS_E2E_TEXT_CHANNEL_ID environment variable is required")
 	}
 
@@ -100,6 +111,21 @@ func LoadConfig() (*Config, error) {
 	if err != nil {
 		return nil, err
 	}
+	burstCount, err := loadPositiveIntEnv("TTS_E2E_BURST_COUNT", defaultProbeBurstCount)
+	if err != nil {
+		return nil, err
+	}
+	burstInterval, err := loadNonNegativeDurationEnv("TTS_E2E_BURST_INTERVAL", 0)
+	if err != nil {
+		return nil, err
+	}
+	listenerTimeout := time.Duration(0)
+	if listenerOnly {
+		listenerTimeout, err = loadDurationEnv("TTS_E2E_LISTENER_TIMEOUT", defaultListenerTimeout)
+		if err != nil {
+			return nil, err
+		}
+	}
 
 	return &Config{
 		SenderToken:                senderToken,
@@ -116,6 +142,10 @@ func LoadConfig() (*Config, error) {
 		JoinTimeout:                joinTimeout,
 		IdleReceiveTimeout:         idleReceiveTimeout,
 		MaxSpeakingToFirstAudioGap: maxGap,
+		BurstCount:                 burstCount,
+		BurstInterval:              burstInterval,
+		ListenerOnly:               listenerOnly,
+		ListenerTimeout:            listenerTimeout,
 	}, nil
 }
 
@@ -144,6 +174,41 @@ func loadDurationEnv(key string, defaultValue time.Duration) (time.Duration, err
 	parsed, err := time.ParseDuration(value)
 	if err != nil {
 		return 0, fmt.Errorf("%s environment variable must be a valid duration: %w", key, err)
+	}
+	return parsed, nil
+}
+
+func loadNonNegativeDurationEnv(key string, defaultValue time.Duration) (time.Duration, error) {
+	parsed, err := loadDurationEnv(key, defaultValue)
+	if err != nil {
+		return 0, err
+	}
+	if parsed < 0 {
+		return 0, fmt.Errorf("%s environment variable must be non-negative", key)
+	}
+	return parsed, nil
+}
+
+func loadPositiveIntEnv(key string, defaultValue int) (int, error) {
+	value := strings.TrimSpace(os.Getenv(key))
+	if value == "" {
+		return defaultValue, nil
+	}
+	parsed, err := strconv.Atoi(value)
+	if err != nil || parsed < 1 {
+		return 0, fmt.Errorf("%s environment variable must be a positive integer", key)
+	}
+	return parsed, nil
+}
+
+func loadBoolEnv(key string, defaultValue bool) (bool, error) {
+	value := strings.TrimSpace(os.Getenv(key))
+	if value == "" {
+		return defaultValue, nil
+	}
+	parsed, err := strconv.ParseBool(value)
+	if err != nil {
+		return false, fmt.Errorf("%s environment variable must be a boolean: %w", key, err)
 	}
 	return parsed, nil
 }

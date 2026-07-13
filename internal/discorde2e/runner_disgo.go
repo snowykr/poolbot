@@ -21,19 +21,22 @@ type disgoProbeSession struct {
 }
 
 type disgoProbeVoiceConnection struct {
-	inner            voice.Conn
-	speakingHandlers []func(userID string, ssrc uint32, speaking bool)
-	speakingMu       sync.RWMutex
-	receiverMu       sync.Mutex
-	receiver         *disgoProbeFrameReceiver
+	inner                    voice.Conn
+	speakingHandlers         []func(userID string, ssrc uint32, speaking bool)
+	listenerSpeakingHandlers []func(speaking bool, at time.Time)
+	speakingMu               sync.RWMutex
+	receiverMu               sync.Mutex
+	receiver                 *disgoProbeFrameReceiver
 }
 
 type disgoProbeGuildChannelKind string
 
 type disgoProbePacketSnapshot struct {
-	userID string
-	ssrc   uint32
-	opus   []byte
+	userID    string
+	ssrc      uint32
+	sequence  uint16
+	timestamp uint32
+	opus      []byte
 }
 
 type disgoProbeFrameReceiver struct {
@@ -244,6 +247,23 @@ func (vc *disgoProbeVoiceConnection) AddSpeakingHandler(handler func(userID stri
 	vc.speakingMu.Lock()
 	vc.speakingHandlers = append(vc.speakingHandlers, handler)
 	vc.speakingMu.Unlock()
+	vc.installSpeakingEventHandler()
+}
+
+func (vc *disgoProbeVoiceConnection) AddListenerSpeakingHandler(handler func(speaking bool, at time.Time)) {
+	if vc == nil || vc.inner == nil || handler == nil {
+		return
+	}
+	vc.speakingMu.Lock()
+	vc.listenerSpeakingHandlers = append(vc.listenerSpeakingHandlers, handler)
+	vc.speakingMu.Unlock()
+	vc.installSpeakingEventHandler()
+}
+
+func (vc *disgoProbeVoiceConnection) installSpeakingEventHandler() {
+	if vc == nil || vc.inner == nil {
+		return
+	}
 	vc.inner.SetEventHandlerFunc(func(_ voice.Gateway, _ voice.Opcode, _ int, data voice.GatewayMessageData) {
 		speakingData, ok := data.(voice.GatewayMessageDataSpeaking)
 		if !ok {
@@ -276,6 +296,36 @@ func (vc *disgoProbeVoiceConnection) ConsumeOpusPackets(ctx context.Context, obs
 	}
 }
 
+func (vc *disgoProbeVoiceConnection) ConsumeListenerMetadata(ctx context.Context, observation *listenerObservation) error {
+	if vc == nil || vc.inner == nil {
+		return fmt.Errorf("disgo probe voice connection is nil")
+	}
+	if observation == nil {
+		return fmt.Errorf("listener observation is nil")
+	}
+	receiver, err := vc.ensureOpusReceiver(func(string) {
+		observation.recordDrop()
+	})
+	if err != nil {
+		return err
+	}
+	defer receiver.Close()
+	for {
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-receiver.done:
+			return nil
+		case packet := <-receiver.packets:
+			observation.recordPacket(listenerPacketMetadata{
+				sequence:  packet.sequence,
+				timestamp: packet.timestamp,
+				sizeBytes: len(packet.opus),
+			}, time.Now())
+		}
+	}
+}
+
 func (vc *disgoProbeVoiceConnection) ensureOpusReceiver(recordDropFn func(userID string)) (*disgoProbeFrameReceiver, error) {
 	if vc == nil || vc.inner == nil {
 		return nil, fmt.Errorf("disgo probe voice connection is nil")
@@ -296,9 +346,14 @@ func (vc *disgoProbeVoiceConnection) dispatchSpeakingEvent(data voice.GatewayMes
 	speaking := data.Speaking != voice.SpeakingFlagNone
 	vc.speakingMu.RLock()
 	handlers := append([]func(string, uint32, bool){}, vc.speakingHandlers...)
+	listenerHandlers := append([]func(bool, time.Time){}, vc.listenerSpeakingHandlers...)
 	vc.speakingMu.RUnlock()
 	for _, handler := range handlers {
 		handler(userID, data.SSRC, speaking)
+	}
+	at := time.Now()
+	for _, handler := range listenerHandlers {
+		handler(speaking, at)
 	}
 }
 
@@ -319,7 +374,7 @@ func (r *disgoProbeFrameReceiver) ReceiveOpusFrame(userID snowflake.ID, packet *
 	select {
 	case <-r.done:
 		return nil
-	case r.packets <- disgoProbePacketSnapshot{userID: userID.String(), ssrc: packet.SSRC, opus: opus}:
+	case r.packets <- disgoProbePacketSnapshot{userID: userID.String(), ssrc: packet.SSRC, sequence: packet.Sequence, timestamp: packet.Timestamp, opus: opus}:
 		return nil
 	default:
 		r.recordDrop(userID.String())
