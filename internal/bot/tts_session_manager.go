@@ -33,11 +33,10 @@ const (
 type ttsPlaybackExecutor func(ctx context.Context, control *ttsSessionPlaybackControl, job *ttsIngressJob) error
 
 type ttsSessionManager struct {
-	bot               *Bot
-	idleTimeout       time.Duration
-	speakingIdleGrace time.Duration
-	queueCapacity     int
-	executor          ttsPlaybackExecutor
+	bot           *Bot
+	idleTimeout   time.Duration
+	queueCapacity int
+	executor      ttsPlaybackExecutor
 
 	mux      sync.Mutex
 	sessions map[string]*guildTTSSession
@@ -93,9 +92,6 @@ func newTTSSessionManager(bot *Bot) *ttsSessionManager {
 	if bot != nil && bot.config != nil {
 		if bot.config.TTSPlaybackIdleTimeout > 0 {
 			manager.idleTimeout = bot.config.TTSPlaybackIdleTimeout
-		}
-		if bot.config.TTSSpeakingIdleGrace > 0 {
-			manager.speakingIdleGrace = bot.config.TTSSpeakingIdleGrace
 		}
 		if bot.config.TTSQueueCapacityPerGuild > 0 {
 			manager.queueCapacity = bot.config.TTSQueueCapacityPerGuild

@@ -24,7 +24,7 @@ func TestTTSSessionManagerSerializesJobsPerGuild(t *testing.T) {
 
 func TestTTSSessionManagerStopsSpeakingImmediatelyWithoutBlockingNextJob(t *testing.T) {
 	b := newTestBot()
-	b.config = &config.Config{TTSPlaybackIdleTimeout: time.Hour, TTSSpeakingIdleGrace: 500 * time.Millisecond, TTSQueueCapacityPerGuild: 2}
+	b.config = &config.Config{TTSPlaybackIdleTimeout: time.Hour, TTSQueueCapacityPerGuild: 2}
 	bindTestDiscordSession(b, newSessionWithUser("poolbot"))
 	selectedBotUserID := "poolbot"
 	b.getTTSChannelConfigFn = func(string) (*models.TTSChannel, error) {
@@ -96,7 +96,7 @@ func TestTTSSessionManagerStopsSpeakingImmediatelyWithoutBlockingNextJob(t *test
 
 func TestTTSSessionManagerStopsSpeakingWhenSuccessorDoesNotPlayAudio(t *testing.T) {
 	b := newTestBot()
-	b.config = &config.Config{TTSPlaybackIdleTimeout: time.Hour, TTSSpeakingIdleGrace: 100 * time.Millisecond, TTSQueueCapacityPerGuild: 2}
+	b.config = &config.Config{TTSPlaybackIdleTimeout: time.Hour, TTSQueueCapacityPerGuild: 2}
 	bindTestDiscordSession(b, newSessionWithUser("poolbot"))
 	selectedBotUserID := "poolbot"
 	b.getTTSChannelConfigFn = func(string) (*models.TTSChannel, error) {
@@ -155,7 +155,7 @@ func TestTTSSessionManagerStopsSpeakingWhenSuccessorDoesNotPlayAudio(t *testing.
 
 func TestTTSSessionManagerDoesNotBridgeA900MillisecondInterJobGap(t *testing.T) {
 	b := newTestBot()
-	b.config = &config.Config{TTSPlaybackIdleTimeout: time.Hour, TTSSpeakingIdleGrace: 1500 * time.Millisecond, TTSQueueCapacityPerGuild: 2}
+	b.config = &config.Config{TTSPlaybackIdleTimeout: time.Hour, TTSQueueCapacityPerGuild: 2}
 	bindTestDiscordSession(b, newSessionWithUser("poolbot"))
 	selectedBotUserID := "poolbot"
 	b.getTTSChannelConfigFn = func(string) (*models.TTSChannel, error) {
@@ -251,7 +251,7 @@ func TestTTSSessionPlaybackControlBridgesWhileSuccessorPrepares(t *testing.T) {
 func TestTTSSessionPlaybackControlDoesNotKeepSpeakingWarmAfterAudioCompletes(t *testing.T) {
 	job := &ttsIngressJob{GuildID: "guild-1", MessageID: "job-1", AuthorID: "user-1", TargetVoiceChannelID: "voice-1"}
 	conn := &fakeTTSVoiceConnection{guildID: "guild-1", channelID: "voice-1"}
-	manager := &ttsSessionManager{speakingIdleGrace: time.Second, sessions: map[string]*guildTTSSession{
+	manager := &ttsSessionManager{sessions: map[string]*guildTTSSession{
 		"guild-1": {
 			guildID:           "guild-1",
 			currentJob:        cloneTTSIngressJob(job),
