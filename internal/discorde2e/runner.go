@@ -768,6 +768,9 @@ func validateResult(result *Result) error {
 	if result.RequestedMessageCount > 0 && len(result.TriggerMessageIDs) != result.RequestedMessageCount {
 		errs = append(errs, fmt.Errorf("listener sent %d trigger messages, expected %d", len(result.TriggerMessageIDs), result.RequestedMessageCount))
 	}
+	if result.RequestedMessageCount > 0 && result.ObservedPlaybackCycles < result.RequestedMessageCount {
+		errs = append(errs, fmt.Errorf("listener observed %d playback cycles, expected %d", result.ObservedPlaybackCycles, result.RequestedMessageCount))
+	}
 	if !result.LastTriggerSentAt.IsZero() && result.ListenerLastNonTerminalPacketAt.Before(result.LastTriggerSentAt) {
 		errs = append(errs, errors.New("listener observed no non-terminal packet after final trigger"))
 	}

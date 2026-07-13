@@ -715,6 +715,23 @@ func TestValidateResultIdentifiesDelayedBurstPacketGap(t *testing.T) {
 	}
 }
 
+func TestValidateResultRejectsBurstWithMissingPlaybackCycles(t *testing.T) {
+	// Given
+	result := &Result{
+		RequestedMessageCount:  3,
+		TriggerMessageIDs:      []string{"1", "2", "3"},
+		ObservedPlaybackCycles: 1,
+	}
+
+	// When
+	err := validateResult(result)
+
+	// Then
+	if err == nil || !strings.Contains(err.Error(), "observed 1 playback cycles, expected 3") {
+		t.Fatalf("expected missing playback-cycle validation error, got %v", err)
+	}
+}
+
 func TestValidateResultRejectsBurstWithoutPacketAfterFinalTrigger(t *testing.T) {
 	now := time.Now()
 	result := &Result{
