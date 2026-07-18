@@ -116,6 +116,7 @@ docker-qa:
 	@$(DOCKER_COMPOSE) exec -T poolbot_tts python /app/test_readyz_unit.py
 	@$(DOCKER_COMPOSE) exec -T poolbot_tts python -m unittest discover -s /app -p 'test_app.py'
 	@$(DOCKER_COMPOSE) exec -T poolbot_tts python -m unittest discover -s /app -p 'test_log_diagnostics*.py'
+	@$(DOCKER_COMPOSE) exec -T poolbot_tts python -m unittest discover -s /app -p 'test_cartesia*.py'
 	@$(DOCKER_COMPOSE) exec -T poolbot_tts python -m unittest discover -s /app -p 'test_streaming_unit.py'
 	@$(DOCKER_COMPOSE) exec -T poolbot_tts python -m unittest discover -s /app -p 'test_volume.py'
 	@echo "Verifying libopus..."
