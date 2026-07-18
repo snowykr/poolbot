@@ -531,7 +531,7 @@ Cartesia 한국어 공식 지원 목소리와 provider 요청 볼륨은 다음�
 | `cartesia-taehyun` | Taehyun | 남성 | `1.17` |
 | `cartesia-jaewon` | Jaewon | 남성 | `1.00` |
 
-볼륨 값은 Edge 여성 음성과 체감 크기를 맞추기 위한 음성별 보정값이며 Cartesia 요청의 `generation_config.volume`에 직접 전달됩니다. 별도의 FFmpeg loudness 정규화나 추가 트랜스코딩은 수행하지 않습니다.
+볼륨 값은 Edge 여성 음성과 체감 크기를 맞추기 위한 음성별 보정값이며 Cartesia 요청의 `generation_config.volume`에 직접 전달됩니다.
 
 기본 목소리는 `TTS_DEFAULT_VOICE_KEY` 환경 변수로 제어하며, 저장소 기본값은 `edge-female` 입니다. 기본 경험을 Edge 음성으로 두고 싶다면 이 설정이 맞습니다. 반대로 Edge TTS 경로 대신 sidecar 기반 기본 경로를 사용하려면 `gtts-ko` 로 바꾸면 됩니다. `gtts-ko`도 합성 시 외부 Google TTS 서비스 접근이 필요합니다. 기존 설치에서 남아 있을 수 있는 레거시 값 `kr-default` 는 이제 같은 기본 경로인 `edge-female` 로 해석됩니다.
 Cartesia 설정 또는 교체 뒤에는 `docker compose up -d --force-recreate poolbot_tts poolbot`로 sidecar와 PoolBot을 함께 재생성해야 Discord 명령 선택지가 갱신됩니다. 안전한 확인은 비밀값을 출력하지 않고 readiness만 조회하는 것입니다:
