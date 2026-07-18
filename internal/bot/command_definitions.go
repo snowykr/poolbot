@@ -7,6 +7,44 @@ var ttsVoiceChoices = []commandOptionChoiceSpec{
 	{Name: "Edge TTS 남성", Value: tts.VoiceKeyEdgeMale},
 	{Name: "gTTS 한국어(보조)", Value: tts.VoiceKeyGTTSKo},
 }
+var cartesiaTTSVoiceChoices = []commandOptionChoiceSpec{
+	{Name: "Cartesia Haeun", Value: tts.VoiceKeyCartesiaHaeun},
+	{Name: "Cartesia Minji", Value: tts.VoiceKeyCartesiaMinji},
+	{Name: "Cartesia Taehyun", Value: tts.VoiceKeyCartesiaTaehyun},
+	{Name: "Cartesia Jaewon", Value: tts.VoiceKeyCartesiaJaewon},
+}
+
+func ttsVoiceChoicesForCartesia(enabled bool) []commandOptionChoiceSpec {
+	choices := append([]commandOptionChoiceSpec(nil), ttsVoiceChoices...)
+	if enabled {
+		choices = append(choices, cartesiaTTSVoiceChoices...)
+	}
+	return choices
+}
+
+func isCartesiaTTSVoiceKey(voiceKey string) bool {
+	return tts.IsCartesiaVoice(voiceKey)
+}
+func commandDefinitionsForCartesia(enabled bool) []commandSpec {
+	definitions := cloneCommandSpecs(commandDefinitions)
+	for commandIndex := range definitions {
+		for groupIndex := range definitions[commandIndex].Options {
+			group := &definitions[commandIndex].Options[groupIndex]
+			if group.Name != "tts" {
+				continue
+			}
+			for subcommandIndex := range group.Options {
+				subcommand := &group.Options[subcommandIndex]
+				if subcommand.Name != "목소리" || len(subcommand.Options) != 1 {
+					continue
+				}
+				subcommand.Options[0].Choices = ttsVoiceChoicesForCartesia(enabled)
+				return definitions
+			}
+		}
+	}
+	panic("tts voice command definition is unavailable")
+}
 
 var commandDefinitions = []commandSpec{
 	{

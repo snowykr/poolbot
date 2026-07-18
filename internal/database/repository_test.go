@@ -645,6 +645,74 @@ func TestRestoreTTSUserVoiceRestoresExactVoiceRow(t *testing.T) {
 	}
 }
 
+func TestCartesiaVoiceKeysPersistAcrossUserAndProbeState(t *testing.T) {
+	db := newTestDatabase(t)
+
+	testCases := []struct {
+		name     string
+		voiceKey string
+	}{
+		{name: "haeun", voiceKey: tts.VoiceKeyCartesiaHaeun},
+		{name: "minji", voiceKey: tts.VoiceKeyCartesiaMinji},
+		{name: "taehyun", voiceKey: tts.VoiceKeyCartesiaTaehyun},
+		{name: "jaewon", voiceKey: tts.VoiceKeyCartesiaJaewon},
+	}
+
+	for _, testCase := range testCases {
+		t.Run(testCase.name, func(t *testing.T) {
+			guildID := "guild-" + testCase.name
+			userID := "user-" + testCase.name
+
+			if err := db.UpsertTTSUserVoice(guildID, userID, testCase.voiceKey); err != nil {
+				t.Fatalf("UpsertTTSUserVoice returned error: %v", err)
+			}
+			snapshot, err := db.GetTTSUserVoice(guildID, userID)
+			if err != nil {
+				t.Fatalf("GetTTSUserVoice returned error: %v", err)
+			}
+			if snapshot == nil || snapshot.VoiceKey != testCase.voiceKey {
+				t.Fatalf("expected persisted voice %q, got %+v", testCase.voiceKey, snapshot)
+			}
+
+			if err := db.UpsertTTSUserVoice(guildID, userID, tts.VoiceKeyEdgeFemale); err != nil {
+				t.Fatalf("UpsertTTSUserVoice returned error for snapshot mutation: %v", err)
+			}
+			if err := db.RestoreTTSUserVoice(snapshot); err != nil {
+				t.Fatalf("RestoreTTSUserVoice returned error: %v", err)
+			}
+
+			probeChannel, probeVoice, err := db.ProvisionProbeTTSStateIfUnchanged(
+				nil,
+				snapshot,
+				&models.TTSChannelConfig{
+					GuildID:   guildID,
+					ChannelID: stringPtr("probe-channel-" + testCase.name),
+					Enabled:   true,
+				},
+				guildID,
+				userID,
+				testCase.voiceKey,
+			)
+			if err != nil {
+				t.Fatalf("ProvisionProbeTTSStateIfUnchanged returned error: %v", err)
+			}
+			if probeVoice == nil || probeVoice.VoiceKey != testCase.voiceKey {
+				t.Fatalf("expected probe voice %q, got %+v", testCase.voiceKey, probeVoice)
+			}
+
+			if err := db.RestoreProbeTTSStateIfUnchanged(nil, probeChannel, snapshot, probeVoice, guildID, userID); err != nil {
+				t.Fatalf("RestoreProbeTTSStateIfUnchanged returned error: %v", err)
+			}
+			restored, err := db.GetTTSUserVoice(guildID, userID)
+			if err != nil {
+				t.Fatalf("GetTTSUserVoice returned error after probe restore: %v", err)
+			}
+			if restored == nil || restored.VoiceKey != testCase.voiceKey {
+				t.Fatalf("expected restored voice %q, got %+v", testCase.voiceKey, restored)
+			}
+		})
+	}
+}
 func TestProvisionProbeTTSStateIfUnchangedReturnsPersistedRowsAndRestores(t *testing.T) {
 	db := newTestDatabase(t)
 	channelCreatedAt := time.Date(2026, time.April, 1, 12, 0, 0, 0, time.UTC)

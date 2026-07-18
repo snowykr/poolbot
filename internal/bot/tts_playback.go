@@ -230,13 +230,20 @@ func (b *Bot) runTTSPlaybackJob(ctx context.Context, control *ttsSessionPlayback
 	resetTTSPlaybackObservability(conn)
 
 	synthStartedAt := time.Now()
-	streamableVoice := canStreamTTSVoice(synthReq.VoiceKey)
+	streamableVoice := tts.CanStreamVoice(synthReq.VoiceKey)
 	synthReq.AcceptOgg = streamableVoice
 	prepared, consumedPrepared, err := control.ConsumeBufferedLookahead(ctx)
 	if err != nil {
 		if logTTSPlaybackCancellationIfNeeded(ctx, job, err) {
 			return err
 		}
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := b.revalidateTTSPlaybackJob(job); err != nil {
+		logTTSEvent(ttsLogLevelWarn, ttsLogEventPlayback, ttsLogOutcomeDrop, ttsPlaybackFailureReason(err), ttsPlaybackErrorLogFields(job, err, nil))
 		return err
 	}
 	if !consumedPrepared && streamableVoice {
@@ -431,6 +438,9 @@ func (b *Bot) synthesizeAndPrepareTTSOpusPackets(ctx context.Context, synthClien
 			return packets, nil
 		}
 
+		if tts.IsCartesiaVoice(synthReq.VoiceKey) {
+			return nil, fmt.Errorf("unexpected ogg response for buffered-only voice: %w", err)
+		}
 		fallbackReq := synthReq
 		fallbackReq.AcceptOgg = false
 		fallbackStartedAt := time.Now()
@@ -922,12 +932,7 @@ func resetTTSPlaybackStreamStartupMetrics(job *ttsIngressJob) {
 }
 
 func canStreamTTSVoice(voiceKey string) bool {
-	switch tts.NormalizeVoiceKey(voiceKey) {
-	case tts.VoiceKeyGTTSKo:
-		return true
-	default:
-		return false
-	}
+	return tts.CanStreamVoice(voiceKey)
 }
 
 func normalizeTTSAudioContentType(contentType string) string {

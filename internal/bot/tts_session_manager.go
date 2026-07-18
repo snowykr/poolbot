@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"poolbot/internal/logger"
+	"poolbot/internal/tts"
 )
 
 const (
@@ -995,6 +996,10 @@ func (m *ttsSessionManager) startBufferedLookahead(guildID string, currentJob *t
 	}
 	headJob := cloneTTSIngressJob(session.queue[0])
 	if headJob == nil {
+		m.mux.Unlock()
+		return
+	}
+	if !tts.CanSpeculativelySynthesize(headJob.VoiceKey) {
 		m.mux.Unlock()
 		return
 	}

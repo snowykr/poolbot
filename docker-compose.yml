@@ -29,6 +29,7 @@ services:
       - TZ=Asia/Seoul
       - LOG_LEVEL=${TTS_SERVER_LOG_LEVEL:-info}
       - TTS_SERVER_ACCESS_LOG=${TTS_SERVER_ACCESS_LOG:-false}
+      - CARTESIA_API_KEY=${CARTESIA_API_KEY:-}
     networks:
       - poolbot_network
     healthcheck:
@@ -51,9 +52,9 @@ services:
         condition: service_healthy
     volumes:
       - ./logs:/app/logs
-      - ./.env:/app/.env:ro
     environment:
-      - TZ=Asia/Seoul
+      - TZ=${TZ:-Asia/Seoul}
+      - DISCORD_TOKEN=${DISCORD_TOKEN:-}
       - DATABASE_HOST=poolbot_postgresql
       - DATABASE_PORT=${DATABASE_PORT:-5432}
       - DATABASE_USER=${DATABASE_USER:-poolbot}
@@ -68,7 +69,15 @@ services:
       - YTDLP_PROXY=${YTDLP_PROXY:-}
       - XDG_CACHE_HOME=/tmp/.cache
       - TTS_SYNTH_BASE_URL=http://poolbot_tts:8080
+      - TTS_READY_TIMEOUT=${TTS_READY_TIMEOUT:-60s}
+      - TTS_SYNTH_TIMEOUT=${TTS_SYNTH_TIMEOUT:-30s}
+      - OPUS_ENCODER_TIMEOUT=${OPUS_ENCODER_TIMEOUT:-10s}
+      - TTS_PLAYBACK_IDLE_TIMEOUT=${TTS_PLAYBACK_IDLE_TIMEOUT:-1h}
+      - TTS_QUEUE_CAPACITY_PER_GUILD=${TTS_QUEUE_CAPACITY_PER_GUILD:-32}
+      - TTS_DEFAULT_VOICE_KEY=${TTS_DEFAULT_VOICE_KEY:-edge-female}
       - TTS_FORCE_VOICE_RECONNECT=${TTS_FORCE_VOICE_RECONNECT:-false}
+      - TTS_E2E_ALLOWED_BOT_AUTHOR_ID=${TTS_E2E_ALLOWED_BOT_AUTHOR_ID:-}
+      - DISABLE_TTS_ACCESS_STARTUP_RECONCILE=${DISABLE_TTS_ACCESS_STARTUP_RECONCILE:-false}
     extra_hosts:
       - "host.docker.internal:host-gateway"
     networks:

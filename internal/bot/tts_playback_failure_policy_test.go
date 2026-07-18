@@ -101,6 +101,46 @@ func TestTTSPlaybackFailurePolicy(t *testing.T) {
 			want: ttsPlaybackFailureActionJobScoped,
 		},
 		{
+			name: "cartesia provider failures are job scoped",
+			err:  fmt.Errorf("%w: %w", errTTSPlaybackSynthFailed, &tts.HTTPStatusError{Operation: "synthesize", StatusCode: 503, Provider: "cartesia", Code: "not_configured"}),
+			want: ttsPlaybackFailureActionJobScoped,
+		},
+		{
+			name: "cartesia auth failure is job scoped",
+			err:  fmt.Errorf("%w: %w", errTTSPlaybackSynthFailed, &tts.HTTPStatusError{Operation: "synthesize", StatusCode: 503, Provider: "cartesia", Code: "provider_auth_failed"}),
+			want: ttsPlaybackFailureActionJobScoped,
+		},
+		{
+			name: "cartesia voice access failure is job scoped",
+			err:  fmt.Errorf("%w: %w", errTTSPlaybackSynthFailed, &tts.HTTPStatusError{Operation: "synthesize", StatusCode: 503, Provider: "cartesia", Code: "voice_access_failed"}),
+			want: ttsPlaybackFailureActionJobScoped,
+		},
+		{
+			name: "cartesia request rejection is job scoped",
+			err:  fmt.Errorf("%w: %w", errTTSPlaybackSynthFailed, &tts.HTTPStatusError{Operation: "synthesize", StatusCode: 503, Provider: "cartesia", Code: "provider_request_rejected"}),
+			want: ttsPlaybackFailureActionJobScoped,
+		},
+		{
+			name: "cartesia rate limit is job scoped",
+			err:  fmt.Errorf("%w: %w", errTTSPlaybackSynthFailed, &tts.HTTPStatusError{Operation: "synthesize", StatusCode: 503, Provider: "cartesia", Code: "rate_limited"}),
+			want: ttsPlaybackFailureActionJobScoped,
+		},
+		{
+			name: "cartesia unavailable is job scoped",
+			err:  fmt.Errorf("%w: %w", errTTSPlaybackSynthFailed, &tts.HTTPStatusError{Operation: "synthesize", StatusCode: 503, Provider: "cartesia", Code: "provider_unavailable"}),
+			want: ttsPlaybackFailureActionJobScoped,
+		},
+		{
+			name: "cartesia invalid audio is job scoped",
+			err:  fmt.Errorf("%w: %w", errTTSPlaybackSynthFailed, &tts.HTTPStatusError{Operation: "synthesize", StatusCode: 503, Provider: "cartesia", Code: "provider_invalid_response"}),
+			want: ttsPlaybackFailureActionJobScoped,
+		},
+		{
+			name: "cartesia malformed contract is terminal",
+			err:  fmt.Errorf("%w: %w", errTTSPlaybackSynthFailed, &tts.HTTPStatusError{Operation: "synthesize", StatusCode: 503, Provider: "cartesia", Code: "unexpected_code"}),
+			want: ttsPlaybackFailureActionTerminalSession,
+		},
+		{
 			name: "generic synth failure stays terminal",
 			err:  fmt.Errorf("%w: synth exploded", errTTSPlaybackSynthFailed),
 			want: ttsPlaybackFailureActionTerminalSession,
