@@ -97,7 +97,7 @@ TZ=Asia/Seoul
 
 ### 3-A. Docker를 사용한 실행 (권장)
 
-`docker compose`를 사용하면 PostgreSQL, TTS 사이드카(Edge/gTTS 및 선택적으로 Cartesia), PoolBot 런타임을 같은 네트워크에서 실행할 수 있습니다:
+`docker compose`를 사용하면 PostgreSQL, gTTS 및 선택적 Cartesia 합성을 담당하는 TTS 사이드카, PoolBot 런타임을 같은 네트워크에서 실행할 수 있습니다. Edge TTS 합성은 PoolBot 런타임에서 직접 요청합니다:
 
 ```bash
 # .env 준비
@@ -200,7 +200,7 @@ make deps
 make tidy
 make build
 
-# 로컬 TTS sidecar 대신 Compose sidecar만 사용할 경우
+# 별도 로컬 프로세스 대신 Compose TTS sidecar를 사용할 경우
 docker compose up -d poolbot_tts
 
 # 봇 실행
@@ -522,7 +522,18 @@ PoolBot 자신을 선택하면 PoolBot이 음성 채널에 참여하여 TTS를 �
 ```
 자신의 메시지가 읽힐 때 사용할 목소리를 저장합니다. 기본 선택지는 `edge-female`(Edge 여성), `edge-male`(Edge 남성), `gtts-ko`(gTTS 한국어)입니다. Cartesia는 `cartesia-haeun`, `cartesia-minji`, `cartesia-taehyun`, `cartesia-jaewon` 네 목소리가 모두 준비된 경우에만 함께 표시됩니다. 키가 없거나 sidecar의 비밀이 아닌 구성값이 정확히 준비되지 않으면 이 네 선택지는 모두 표시되지 않습니다.
 
-기본 목소리는 `TTS_DEFAULT_VOICE_KEY` 환경 변수로 제어하며, 저장소 기본값은 `edge-female` 입니다. 기본 경험을 Edge 음성으로 두고 싶다면 이 설정이 맞습니다. 반대로 외부 Edge TTS 접근 없이 로컬 TTS sidecar만으로 기본 경로를 돌리고 싶다면 `gtts-ko` 로 바꾸면 됩니다. 기존 설치에서 남아 있을 수 있는 레거시 값 `kr-default` 는 이제 같은 기본 경로인 `edge-female` 로 해석됩니다.
+Cartesia 한국어 공식 지원 목소리와 provider 요청 볼륨은 다음과 같습니다.
+
+| 키 | 표시 이름 | 성별 | 요청 볼륨 |
+|---|---|---|---:|
+| `cartesia-haeun` | Haeun | 여성 | `0.78` |
+| `cartesia-minji` | Minji | 여성 | `0.83` |
+| `cartesia-taehyun` | Taehyun | 남성 | `1.17` |
+| `cartesia-jaewon` | Jaewon | 남성 | `1.00` |
+
+볼륨 값은 Edge 여성 음성과 체감 크기를 맞추기 위한 음성별 보정값이며 Cartesia 요청의 `generation_config.volume`에 직접 전달됩니다. 별도의 FFmpeg loudness 정규화나 추가 트랜스코딩은 수행하지 않습니다.
+
+기본 목소리는 `TTS_DEFAULT_VOICE_KEY` 환경 변수로 제어하며, 저장소 기본값은 `edge-female` 입니다. 기본 경험을 Edge 음성으로 두고 싶다면 이 설정이 맞습니다. 반대로 Edge TTS 경로 대신 sidecar 기반 기본 경로를 사용하려면 `gtts-ko` 로 바꾸면 됩니다. `gtts-ko`도 합성 시 외부 Google TTS 서비스 접근이 필요합니다. 기존 설치에서 남아 있을 수 있는 레거시 값 `kr-default` 는 이제 같은 기본 경로인 `edge-female` 로 해석됩니다.
 Cartesia 설정 또는 교체 뒤에는 `docker compose up -d --force-recreate poolbot_tts poolbot`로 sidecar와 PoolBot을 함께 재생성해야 Discord 명령 선택지가 갱신됩니다. 안전한 확인은 비밀값을 출력하지 않고 readiness만 조회하는 것입니다:
 ```bash
 docker compose exec -T poolbot_tts python - <<'PY'
@@ -571,7 +582,7 @@ PY
 ### 🔊 현재 TTS 재생 의미론
 
 - `/풀봇 tts 봇`에서 **PoolBot 자신**을 선택하면 TTS 재생 모드가 활성화됩니다. 이 모드에서만 PoolBot이 음성 채널에 참가하고, 선택된 목소리에 따라 Edge, gTTS 또는 준비된 Cartesia 합성을 요청하며, `ffmpeg`로 Opus 인코딩 후 Discord에 재생합니다.
-- 모든 sidecar 기반 목소리는 완료된 합성 결과를 재생합니다. 스트리밍, fallback, 다음 발화의 speculative lookahead는 사용하지 않습니다.
+- Cartesia 목소리는 완료된 WAV 합성 결과만 재생하며 streaming, provider fallback, 다음 발화의 speculative lookahead를 사용하지 않습니다. 기존 Edge/gTTS 경로의 streaming, fallback, lookahead 동작은 유지됩니다.
 - 입장 조건은 기존과 동일합니다. `/풀봇 tts 채널` 로 지정된 길드 텍스트 채널에, **현재 일반 음성 채널에 들어가 있는 사용자**가 메시지를 보내면 PoolBot이 그 사용자의 음성 채널에 참가해 읽습니다.
 - PoolBot은 더 이상 각 메시지 뒤에 바로 퇴장하지 않습니다. 마지막으로 **실제로 TTS 재생을 완료한 시점**을 기준으로 `TTS_PLAYBACK_IDLE_TIMEOUT` 만큼 추가 재생이 없을 때만 음성 채널에서 나갑니다. 저장소 기본값은 `1h` 입니다.
 - PoolBot이 참가 중인 음성 채널에서 **사람이 모두 나가고 봇만 남으면**, idle 타이머를 기다리지 않고 즉시 세션을 정리하고 음성 채널에서 퇴장합니다.
