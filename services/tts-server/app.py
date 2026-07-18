@@ -1345,7 +1345,15 @@ def synthesize_audio(
         )
     audio = response.content
     validate_cartesia_wav(audio)
-    return SynthesizeResult(audio, "cartesia", 0, MEDIA_TYPE_WAV)
+    metrics = measure_audio_probe_metrics_safely(audio, MEDIA_TYPE_WAV)
+    return SynthesizeResult(
+        audio,
+        "cartesia",
+        0,
+        MEDIA_TYPE_WAV,
+        first_audible_ms=metrics.first_audible_ms,
+        initial_low_energy_frames=metrics.initial_low_energy_frames,
+    )
 
 
 def requested_synth_content_type(request: FastAPIRequest) -> str:

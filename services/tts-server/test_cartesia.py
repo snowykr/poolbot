@@ -165,6 +165,7 @@ class CartesiaSynthesisTest(unittest.TestCase):
             result = app.synthesize_audio("private transcript", "cartesia-minji", 1.1)
         self.assertEqual(result.audio, response.content)
         self.assertEqual(result.sidecar_transcode_ms, 0)
+        self.assertGreater(result.initial_low_energy_frames, 0)
         fake_httpx.Timeout.assert_called_once_with(connect=10.0, read=30.0, write=30.0, pool=5.0)
         client.post.assert_called_once_with(
             "https://api.cartesia.ai/tts/bytes",
