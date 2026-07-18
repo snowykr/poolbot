@@ -81,6 +81,23 @@ func TestLoadConfigAppliesDefaultsAndTrimsValues(t *testing.T) {
 	t.Setenv("TTS_TEST_BOT_TOKEN", " listener ")
 	t.Setenv("TTS_E2E_VOICE_CHANNEL_ID", " 12345 ")
 	t.Setenv("TTS_E2E_TEXT_CHANNEL_ID", " 67890 ")
+	for _, key := range []string{
+		"TTS_SYNTH_BASE_URL",
+		"TTS_E2E_TEXT",
+		"TTS_E2E_VOICE_KEY",
+		"TTS_READY_TIMEOUT",
+		"TTS_SYNTH_TIMEOUT",
+		"TTS_E2E_TIMEOUT",
+		"TTS_E2E_JOIN_TIMEOUT",
+		"TTS_E2E_IDLE_RECEIVE_TIMEOUT",
+		"TTS_E2E_MAX_SPEAKING_TO_FIRST_AUDIO_GAP",
+		"TTS_E2E_BURST_COUNT",
+		"TTS_E2E_BURST_INTERVAL",
+		"TTS_E2E_LISTENER_ONLY",
+		"TTS_E2E_LISTENER_TIMEOUT",
+	} {
+		t.Setenv(key, "")
+	}
 
 	cfg, err := LoadConfig()
 	if err != nil {
@@ -175,6 +192,38 @@ func TestLoadConfigReadsEnvFileFromWorkingDirectory(t *testing.T) {
 	}
 }
 
+func TestLoadConfigAcceptsCartesiaPublicVoiceKeysWithoutCredentials(t *testing.T) {
+	withWorkingDir(t, t.TempDir())
+	unsetEnvForLoad(t, "CARTESIA_API_KEY")
+	t.Setenv("DISCORD_TOKEN", "sender")
+	t.Setenv("TTS_TEST_BOT_TOKEN", "listener")
+	t.Setenv("TTS_E2E_VOICE_CHANNEL_ID", "voice-1")
+	t.Setenv("TTS_E2E_TEXT_CHANNEL_ID", "text-1")
+
+	testCases := []struct {
+		name     string
+		voiceKey string
+	}{
+		{name: "haeun", voiceKey: tts.VoiceKeyCartesiaHaeun},
+		{name: "minji", voiceKey: tts.VoiceKeyCartesiaMinji},
+		{name: "taehyun", voiceKey: tts.VoiceKeyCartesiaTaehyun},
+		{name: "jaewon", voiceKey: tts.VoiceKeyCartesiaJaewon},
+	}
+
+	for _, testCase := range testCases {
+		t.Run(testCase.name, func(t *testing.T) {
+			t.Setenv("TTS_E2E_VOICE_KEY", testCase.voiceKey)
+
+			cfg, err := LoadConfig()
+			if err != nil {
+				t.Fatalf("LoadConfig returned error: %v", err)
+			}
+			if cfg.VoiceKey != testCase.voiceKey {
+				t.Fatalf("expected voice key %q, got %q", testCase.voiceKey, cfg.VoiceKey)
+			}
+		})
+	}
+}
 func TestLoadConfigRejectsInvalidVoiceKeyAndSpeed(t *testing.T) {
 	withWorkingDir(t, t.TempDir())
 	t.Setenv("DISCORD_TOKEN", "sender")

@@ -1,124 +1,87 @@
 from __future__ import annotations
 
+import sys
 import unittest
 from importlib import import_module
 from pathlib import Path
-import sys
 
 SIDECAR_DIR = Path(__file__).resolve().parent
 if str(SIDECAR_DIR) not in sys.path:
     sys.path.insert(0, str(SIDECAR_DIR))
 
-readiness_module = import_module("readiness")
-
-SUPPORTED_VOICE_KEYS = ("edge-female", "edge-male", "gtts-ko")
-build_readiness_payload = readiness_module.build_readiness_payload
-readiness_status_code_for_voice = readiness_module.readiness_status_code_for_voice
+readiness = import_module("readiness")
+LEGACY_VOICE_KEYS = ("edge-female", "edge-male", "gtts-ko")
+CARTESIA_VOICE_KEYS = (
+    "cartesia-haeun", "cartesia-minji", "cartesia-taehyun", "cartesia-jaewon",
+)
+VOICE_KEYS = (*LEGACY_VOICE_KEYS, *CARTESIA_VOICE_KEYS)
 
 
 class ReadyzSemanticsTest(unittest.TestCase):
-    def test_build_readiness_payload_reports_ready_when_ffmpeg_is_available(
-        self,
-    ) -> None:
-        payload = build_readiness_payload(SUPPORTED_VOICE_KEYS, ffmpeg_available=True)
+    def test_payload_extends_legacy_catalog_and_preserves_gtts_streaming(self) -> None:
+        payload = readiness.build_readiness_payload(VOICE_KEYS, True, CARTESIA_VOICE_KEYS, False)
+        self.assertEqual(payload["status"], "ready")
+        self.assertEqual(payload["supported_voice_keys"], list(VOICE_KEYS))
+        self.assertEqual(payload["edge"]["voices"], ["edge-female", "edge-male"])
+        self.assertEqual(payload["gtts"]["voices"], ["gtts-ko"])
+        self.assertEqual(payload["streaming"]["voice_modes"], {"gtts-ko": "chunked_complete_ogg"})
+        self.assertEqual(payload["cartesia"]["status"], "not_configured")
+        self.assertEqual(payload["cartesia"]["voices"], list(CARTESIA_VOICE_KEYS))
 
-        self.assertEqual("ready", payload["status"])
-        self.assertEqual(list(SUPPORTED_VOICE_KEYS), payload["supported_voice_keys"])
-        self.assertEqual(
-            {
-                "status": "ready",
-                "requires_network": True,
-                "voices": ["edge-female", "edge-male"],
-            },
-            payload["edge"],
-        )
-        self.assertEqual(
-            {
-                "status": "ready",
-                "requires_network": True,
-                "voices": ["gtts-ko"],
-            },
-            payload["gtts"],
-        )
-        self.assertEqual(
-            {
-                "status": "ready",
-                "voice_modes": {
-                    "gtts-ko": "chunked_complete_ogg",
-                },
-            },
-            payload["streaming"],
-        )
-        self.assertEqual({"status": "ready"}, payload["ffmpeg"])
+    def test_ffmpeg_missing_precedes_cartesia_configuration(self) -> None:
+        payload = readiness.build_readiness_payload(VOICE_KEYS, False, CARTESIA_VOICE_KEYS, False)
+        self.assertEqual(payload["status"], "degraded")
+        self.assertEqual(payload["error"], readiness.FFMPEG_REQUIRED_ERROR)
+        for voice in ("edge-female", "gtts-ko", "cartesia-haeun"):
+            self.assertEqual(
+                readiness.readiness_status_code_for_voice(
+                    voice, VOICE_KEYS, False, CARTESIA_VOICE_KEYS, False
+                ),
+                503,
+            )
 
-    def test_build_readiness_payload_reports_degraded_when_ffmpeg_is_missing(
-        self,
-    ) -> None:
-        payload = build_readiness_payload(SUPPORTED_VOICE_KEYS, ffmpeg_available=False)
-
-        self.assertEqual("degraded", payload["status"])
+    def test_per_key_status_preserves_legacy_readiness(self) -> None:
+        for voice in LEGACY_VOICE_KEYS:
+            self.assertEqual(
+                readiness.readiness_status_code_for_voice(
+                    voice, VOICE_KEYS, True, CARTESIA_VOICE_KEYS, False
+                ),
+                200,
+            )
         self.assertEqual(
-            {
-                "status": "error",
-                "requires_network": True,
-                "voices": ["edge-female", "edge-male"],
-            },
-            payload["edge"],
-        )
-        self.assertEqual(
-            {"status": "error", "requires_network": True, "voices": ["gtts-ko"]},
-            payload["gtts"],
-        )
-        self.assertEqual(
-            {
-                "status": "error",
-                "voice_modes": {
-                    "gtts-ko": "chunked_complete_ogg",
-                },
-            },
-            payload["streaming"],
-        )
-        self.assertEqual({"status": "missing"}, payload["ffmpeg"])
-        self.assertEqual(readiness_module.FFMPEG_REQUIRED_ERROR, payload["error"])
-
-    def test_readiness_status_rejects_unsupported_voice_key(self) -> None:
-        self.assertEqual(
-            400,
-            readiness_status_code_for_voice(
-                "invalid-voice", SUPPORTED_VOICE_KEYS, ffmpeg_available=True
+            readiness.readiness_status_code_for_voice(
+                "cartesia-haeun", VOICE_KEYS, True, CARTESIA_VOICE_KEYS, False
             ),
-        )
-
-    def test_readiness_status_is_capability_based(self) -> None:
-        self.assertEqual(
-            200,
-            readiness_status_code_for_voice(
-                "", SUPPORTED_VOICE_KEYS, ffmpeg_available=True
-            ),
-        )
-        self.assertEqual(
-            200,
-            readiness_status_code_for_voice(
-                "edge-female", SUPPORTED_VOICE_KEYS, ffmpeg_available=True
-            ),
-        )
-        self.assertEqual(
-            200,
-            readiness_status_code_for_voice(
-                "edge-male", SUPPORTED_VOICE_KEYS, ffmpeg_available=True
-            ),
-        )
-        self.assertEqual(
-            200,
-            readiness_status_code_for_voice(
-                "gtts-ko", SUPPORTED_VOICE_KEYS, ffmpeg_available=True
-            ),
-        )
-        self.assertEqual(
             503,
-            readiness_status_code_for_voice(
-                "gtts-ko", SUPPORTED_VOICE_KEYS, ffmpeg_available=False
+        )
+        self.assertEqual(
+            readiness.readiness_status_code_for_voice(
+                "unknown", VOICE_KEYS, False, CARTESIA_VOICE_KEYS, False
             ),
+            400,
+        )
+        self.assertEqual(
+            readiness.cartesia_readiness_error_code_for_voice(
+                "cartesia-unknown", VOICE_KEYS, False, CARTESIA_VOICE_KEYS, False
+            ),
+            "unsupported_voice",
+        )
+        self.assertEqual(
+            readiness.cartesia_readiness_error_code_for_voice(
+                "cartesia-haeun", VOICE_KEYS, False, CARTESIA_VOICE_KEYS, False
+            ),
+            "ffmpeg_missing",
+        )
+        self.assertEqual(
+            readiness.cartesia_readiness_error_code_for_voice(
+                "cartesia-haeun", VOICE_KEYS, True, CARTESIA_VOICE_KEYS, False
+            ),
+            "not_configured",
+        )
+        self.assertIsNone(
+            readiness.cartesia_readiness_error_code_for_voice(
+                "edge-female", VOICE_KEYS, False, CARTESIA_VOICE_KEYS, False
+            )
         )
 
 

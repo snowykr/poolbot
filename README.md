@@ -13,9 +13,9 @@ PoolBot은 디스코드 채널에서 오래된 메시지를 자동으로 정리�
 
 ### TTS (Text-to-Speech) 기능
 - **TTS 채널 설정**: 특정 채널에서 TTS 기능 활성화 (서버 관리자 또는 관리자/풀봇/봇/봇 관리자/봇관리자 역할 전용)
-- **목소리 설정**: 사용자마다 `edge-female`(여성), `edge-male`(남성), `gtts-ko`(gTTS) 중 하나를 선택 가능
+- **목소리 설정**: 기본 `edge-female`, `edge-male`, `gtts-ko` 목소리를 선택할 수 있으며, Cartesia가 구성되고 준비된 경우에만 한국어 Cartesia 목소리(`cartesia-haeun`, `cartesia-minji`, `cartesia-taehyun`, `cartesia-jaewon`)도 선택지에 표시됩니다.
 - **선택된 TTS 봇 설정**: PoolBot 자신 또는 다른 봇 계정을 활성 TTS 봇으로 선택 가능
-- **실제 재생 경로**: PoolBot self 모드에서는 설정된 목소리에 따라 `edge-tts` (Edge 기반) 또는 `poolbot_tts` 사이드카 (gTTS 기반)를 거쳐 `ffmpeg/libopus`를 통해 Discord 음성 채널에 바로 재생
+- **실제 재생 경로**: PoolBot self 모드에서는 설정된 목소리에 따라 `edge-tts` 또는 `poolbot_tts` 사이드카를 거쳐 `ffmpeg/libopus`로 Discord 음성 채널에 바로 재생합니다.
 
 ## Discord 의존성 공지
 
@@ -82,6 +82,10 @@ LOG_LEVEL=info
 TTS_SERVER_LOG_LEVEL=info
 TTS_SERVER_ACCESS_LOG=false
 TZ=Asia/Seoul
+
+# Cartesia Korean TTS (optional; Docker Compose only)
+# For local Compose testing, set CARTESIA_API_KEY in your untracked root .env.
+# Compose injects it only into poolbot_tts; it is never mounted or forwarded to PoolBot, command lines, logs, documentation, or version control.
 ```
 
 **참고:**
@@ -89,10 +93,11 @@ TZ=Asia/Seoul
 - `DATABASE_SSLMODE=disable`는 Docker 환경에서 권장됩니다. 두 컨테이너가 격리된 브리지 네트워크 내에서만 통신하므로 SSL 암호화가 불필요하며, 오히려 성능 오버헤드만 추가됩니다.
 - 외부 PostgreSQL 서버(AWS RDS, Google Cloud SQL 등)를 사용하는 경우에만 `DATABASE_SSLMODE=require`로 변경하세요.
 - 음악 재생을 TTS와 별도 Discord 봇 계정으로 분리하려면 `MUSIC_DISCORD_TOKEN`에 두 번째 봇 토큰을 설정하세요. 이 값은 `DISCORD_TOKEN`과 같으면 안 됩니다.
+- Cartesia를 사용하려면 untracked root `.env`에 `CARTESIA_API_KEY`를 설정하세요. 로컬 Compose는 이 값을 `poolbot_tts`에만 주입하며, `.env`를 컨테이너에 mount하거나 PoolBot 컨테이너에 전달하지 않습니다. Cartesia 구성 또는 교체 뒤에는 `poolbot_tts`와 `poolbot`을 함께 재생성하세요. 키는 version control에 추가하지 마세요.
 
 ### 3-A. Docker를 사용한 실행 (권장)
 
-`docker compose`를 사용하면 PostgreSQL, TTS 사이드카(gTTS/Edge 호환), PoolBot 런타임을 같은 네트워크에서 실행할 수 있습니다:
+`docker compose`를 사용하면 PostgreSQL, TTS 사이드카(Edge/gTTS 및 선택적으로 Cartesia), PoolBot 런타임을 같은 네트워크에서 실행할 수 있습니다:
 
 ```bash
 # .env 준비
@@ -105,8 +110,8 @@ cp .env.example .env
 # 브랜치 정리 전 로컬 DB를 썼다면 체인 재작성 반영을 위해 먼저 초기화
 docker compose down -v
 
-# Compose 설정 확인
-docker compose config
+# 보간된 비밀값을 출력하지 않고 Compose 구성 확인
+docker compose config --no-interpolate
 
 # 런타임 이미지 빌드
 docker compose build poolbot poolbot_tts
@@ -135,6 +140,10 @@ print('tts-server not ready before timeout')
 sys.exit(1)
 PY
 
+# Cartesia voices were newly configured or changed: recreate both services so command
+# registration reflects the sidecar's all-or-nothing readiness result.
+docker compose up -d --force-recreate poolbot_tts poolbot
+
 # PoolBot 런타임까지 포함해 전체 기동
 docker compose up -d
 
@@ -153,10 +162,10 @@ docker compose down -v
 
 **Docker Compose 실행 흐름:**
 1. `poolbot_postgresql` 컨테이너 시작 (PostgreSQL 16 Alpine)
-2. `poolbot_tts` 컨테이너가 `/healthz`(liveness), `/readyz`(capability-aware readiness) 를 노출
+2. `poolbot_tts` 컨테이너가 `/healthz`(liveness), `/readyz`(capability-aware readiness) 를 노출하며, Cartesia 목소리는 API key와 비밀이 아닌 구성값이 모두 정확히 준비된 경우에만 함께 노출
 3. PostgreSQL 헬스체크 통과 후 `poolbot` 컨테이너 시작
 4. PoolBot이 데이터베이스 연결 및 마이그레이션을 수행
-5. TTS 재생 시점에 PoolBot이 TTS sidecar 준비 상태를 확인하고, cold path 에서는 그 준비 대기와 음성 채널 접속을 겹쳐서 진행한 뒤 준비가 확인되면 합성/송신을 시작
+5. TTS 재생 시점에 PoolBot이 TTS sidecar 준비 상태를 확인한 뒤 준비가 확인되면 합성/송신을 시작
 
 ### 3-B. 로컬에서 직접 실행
 
@@ -247,7 +256,7 @@ make race
 make tts-latency-verify
 TTS_E2E_VOICE_CHANNEL_ID=<voice-channel-id> TTS_E2E_TEXT_CHANNEL_ID=<text-channel-id> make tts-discord-e2e
 make lint
-docker compose config
+docker compose config --no-interpolate
 docker compose build poolbot poolbot_tts
 # Source-build audit path:
 # docker compose build --build-arg LIBDAVE_FORCE_BUILD=1 poolbot
@@ -288,10 +297,9 @@ PY
 docker compose exec -T poolbot_tts python /app/test_readyz_unit.py
 docker compose exec -T poolbot_tts python -m unittest discover -s /app -p 'test_app.py'
 docker compose exec -T poolbot_tts python -m unittest discover -s /app -p 'test_log_diagnostics*.py'
-docker compose exec -T poolbot_tts python -m unittest discover -s /app -p 'test_streaming_unit.py'
 docker compose exec -T poolbot_tts python -m unittest discover -s /app -p 'test_volume.py'
 
-# Optional manual live synth smoke check (requires outbound network to Edge/gTTS providers)
+# Optional manual live synth smoke check (requires outbound network to the configured provider)
 docker compose exec -T poolbot_tts python /app/test_app.py
 
 # Opus encoder check
@@ -510,11 +518,20 @@ PoolBot 자신을 선택하면 PoolBot이 음성 채널에 참여하여 TTS를 �
 
 **TTS 목소리 설정 (모든 사용자):**
 ```
-/풀봇 tts 목소리 선택:[edge-female/edge-male/gtts-ko]
+/풀봇 tts 목소리 선택:[edge-female/edge-male/gtts-ko/(configured Cartesia voices)]
 ```
-자신의 메시지가 읽힐 때 사용할 목소리를 저장합니다. PoolBot self 모드에서는 설정된 목소리에 따라 Edge TTS 또는 gTTS 엔진을 사용하여 재생합니다. 현재 `edge-female`(Edge 여성), `edge-male`(Edge 남성), `gtts-ko`(gTTS 한국어) 세 가지 선택지가 제공됩니다.
+자신의 메시지가 읽힐 때 사용할 목소리를 저장합니다. 기본 선택지는 `edge-female`(Edge 여성), `edge-male`(Edge 남성), `gtts-ko`(gTTS 한국어)입니다. Cartesia는 `cartesia-haeun`, `cartesia-minji`, `cartesia-taehyun`, `cartesia-jaewon` 네 목소리가 모두 준비된 경우에만 함께 표시됩니다. 키가 없거나 sidecar의 비밀이 아닌 구성값이 정확히 준비되지 않으면 이 네 선택지는 모두 표시되지 않습니다.
 
 기본 목소리는 `TTS_DEFAULT_VOICE_KEY` 환경 변수로 제어하며, 저장소 기본값은 `edge-female` 입니다. 기본 경험을 Edge 음성으로 두고 싶다면 이 설정이 맞습니다. 반대로 외부 Edge TTS 접근 없이 로컬 TTS sidecar만으로 기본 경로를 돌리고 싶다면 `gtts-ko` 로 바꾸면 됩니다. 기존 설치에서 남아 있을 수 있는 레거시 값 `kr-default` 는 이제 같은 기본 경로인 `edge-female` 로 해석됩니다.
+Cartesia 설정 또는 교체 뒤에는 `docker compose up -d --force-recreate poolbot_tts poolbot`로 sidecar와 PoolBot을 함께 재생성해야 Discord 명령 선택지가 갱신됩니다. 안전한 확인은 비밀값을 출력하지 않고 readiness만 조회하는 것입니다:
+```bash
+docker compose exec -T poolbot_tts python - <<'PY'
+import sys, urllib.request
+with urllib.request.urlopen('http://127.0.0.1:8080/readyz?voice_key=cartesia-haeun', timeout=5) as response:
+    sys.exit(0 if response.status == 200 else 1)
+PY
+```
+200이면 네 Cartesia 목소리가 함께 표시되고, 실패하면 네 목소리는 모두 숨겨집니다. API key 또는 보간된 Compose 환경을 출력하거나 로그에 남기지 마세요.
 
 **사용 예시:**
 ```
@@ -553,18 +570,16 @@ PoolBot 자신을 선택하면 PoolBot이 음성 채널에 참여하여 TTS를 �
 
 ### 🔊 현재 TTS 재생 의미론
 
-- `/풀봇 tts 봇`에서 **PoolBot 자신**을 선택하면 TTS 재생 모드가 활성화됩니다. 이 모드에서만 PoolBot이 음성 채널에 참가하고, 선택된 목소리에 따라 Edge 또는 gTTS 합성을 요청하며, `ffmpeg`로 Opus 인코딩 후 Discord에 재생합니다.
-- **Edge 기반 목소리(`edge-female`, `edge-male`)**는 현재 **완료 후 재생(buffered)** 경로를 기본으로 사용합니다. 따라서 sidecar의 기존 leading trim 뒤에 보수적인 trailing low-energy trim 을 적용한 결과를 재생합니다.
-- **gTTS 기반 목소리(`gtts-ko`)**는 `/synthesize-stream` 요청 시 **청크 단위 완료 전송(`chunked_complete_ogg`)** 방식으로 동작합니다. 이 경로는 buffered `synthesize_audio(..., MEDIA_TYPE_OGG)` 를 거치므로, 기존 leading trim 뒤에 보수적인 trailing low-energy trim 을 그대로 상속합니다.
+- `/풀봇 tts 봇`에서 **PoolBot 자신**을 선택하면 TTS 재생 모드가 활성화됩니다. 이 모드에서만 PoolBot이 음성 채널에 참가하고, 선택된 목소리에 따라 Edge, gTTS 또는 준비된 Cartesia 합성을 요청하며, `ffmpeg`로 Opus 인코딩 후 Discord에 재생합니다.
+- 모든 sidecar 기반 목소리는 완료된 합성 결과를 재생합니다. 스트리밍, fallback, 다음 발화의 speculative lookahead는 사용하지 않습니다.
 - 입장 조건은 기존과 동일합니다. `/풀봇 tts 채널` 로 지정된 길드 텍스트 채널에, **현재 일반 음성 채널에 들어가 있는 사용자**가 메시지를 보내면 PoolBot이 그 사용자의 음성 채널에 참가해 읽습니다.
 - PoolBot은 더 이상 각 메시지 뒤에 바로 퇴장하지 않습니다. 마지막으로 **실제로 TTS 재생을 완료한 시점**을 기준으로 `TTS_PLAYBACK_IDLE_TIMEOUT` 만큼 추가 재생이 없을 때만 음성 채널에서 나갑니다. 저장소 기본값은 `1h` 입니다.
 - PoolBot이 참가 중인 음성 채널에서 **사람이 모두 나가고 봇만 남으면**, idle 타이머를 기다리지 않고 즉시 세션을 정리하고 음성 채널에서 퇴장합니다.
 - `/풀봇 tts 봇`에서 **다른 봇 계정**을 선택하면 PoolBot의 TTS 재생과 음성 채널 참여는 비활성화됩니다. 접근 제어 설정은 유지되지만 PoolBot은 더 이상 TTS 오디오를 재생하지 않습니다. 이때 설정된 `/풀봇 tts 목소리`는 저장되지만, PoolBot이 아닌 외부 봇이 동작 중이므로 오디오에는 반영되지 않습니다.
-- `edge-female` 과 `edge-male` 은 `edge-tts` 경로를 사용하며, 합성 시점에 외부 Microsoft Edge TTS 서비스로의 outbound network 접근이 필요합니다. 반면 `gtts-ko` 는 로컬 TTS sidecar 자산으로 합성됩니다. 저장소 기본 목소리는 현재 `edge-female` 이므로, 완전 로컬 기본값이 필요하면 `TTS_DEFAULT_VOICE_KEY=gtts-ko` 로 바꾸세요.
+- `edge-female` 과 `edge-male` 은 `edge-tts` 경로를 사용하며, 합성 시점에 외부 Microsoft Edge TTS 서비스로의 outbound network 접근이 필요합니다. `gtts-ko`와 준비된 Cartesia 목소리는 `poolbot_tts` sidecar로 합성합니다. Cartesia API key는 이 sidecar에만 전달됩니다.
 - 현재 기본 Discord backend 와 self TTS 음성 연결은 `disgo`/`godave` 경로를 사용합니다. 이전 fork replace 및 외부 legacy SDK 의존성은 제거됐습니다.
 - `/healthz` 는 프로세스 liveness 용이고, `/readyz` 는 엔진 capability 정보를 함께 반환합니다. 서비스 프로세스 기동만 확인할 때는 `/healthz` 를 사용하고, 특정 음성 엔진 준비를 엄격히 기다릴 때만 `/readyz?voice_key=<voice>` 를 사용하세요. 예를 들어 gTTS 준비 완료를 기다릴 때는 `/readyz?voice_key=gtts-ko` 를 사용합니다.
-- `/readyz` 응답에는 각 목소리별 스트리밍 지원 여부와 방식(`streaming.voice_modes`)이 포함되어 있습니다.
-- **운영 및 롤백 참고**: 현재 Edge는 기본적으로 buffered `/synthesize` 경로를 사용합니다. 다시 Edge 프로그레시브 스트리밍으로 되돌리려면 `services/tts-server/app.py` 의 `STREAMING_VOICE_KEYS` 와 `internal/bot/tts_playback.go` 의 `canStreamTTSVoice()` 에 Edge 목소리를 다시 포함하도록 코드 변경/재배포해야 합니다.
+- `/readyz`는 구성된 목소리의 capability 정보를 반환합니다. Cartesia 목소리는 네 공개 키가 모두 준비될 때만 함께 나타납니다. Cartesia failure에는 Edge/gTTS fallback이 없습니다.
 - TTS 메시지는 길드 텍스트 채널 중 `/풀봇 tts 채널`로 지정된 채널에서만 받아들입니다.
 - 재생 대상은 **일반 음성 채널(Guild Voice)** 에 현재 접속 중인 작성자만 허용합니다. DM, thread/forum post, Stage 채널 작성자, 첨부파일만 있는 메시지는 읽지 않습니다.
 - 재생 큐는 길드별 메모리 큐이며, 프로세스 재시작 후 이전 대기 음성은 다시 재생하지 않습니다.

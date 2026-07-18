@@ -9,6 +9,7 @@ import math
 import os
 import shutil
 import subprocess
+import struct
 import sys
 import tempfile
 import time
@@ -28,6 +29,7 @@ readiness_module = import_module("readiness")
 
 build_readiness_payload = readiness_module.build_readiness_payload
 readiness_status_code_for_voice = readiness_module.readiness_status_code_for_voice
+cartesia_readiness_error_code_for_voice = readiness_module.cartesia_readiness_error_code_for_voice
 
 uvicorn = import_module("uvicorn")
 FastAPI = import_module("fastapi").FastAPI
@@ -125,7 +127,19 @@ EDGE_VOICE_KEYS: Final[dict[str, str]] = {
     "edge-male": "ko-KR-InJoonNeural",
 }
 GTTS_VOICE_KEY = "gtts-ko"
-SUPPORTED_VOICE_KEYS = tuple((*EDGE_VOICE_KEYS.keys(), GTTS_VOICE_KEY))
+CARTESIA_VOICE_KEYS: Final[dict[str, str]] = {
+    "cartesia-haeun": "4dd4630e-19e0-4243-bca0-676ff85119b7",
+    "cartesia-minji": "7706804e-ea85-443a-968a-b9bf363bdde8",
+    "cartesia-taehyun": "e1717dc3-b87b-4720-aa7f-b6db290e0609",
+    "cartesia-jaewon": "89f4372f-1f73-4b85-8e1e-5d24ed8bc826",
+}
+CARTESIA_VOICE_VOLUMES: Final[dict[str, float]] = {
+    "cartesia-haeun": 0.78,
+    "cartesia-minji": 0.83,
+    "cartesia-taehyun": 1.17,
+    "cartesia-jaewon": 1.0,
+}
+SUPPORTED_VOICE_KEYS = tuple((*EDGE_VOICE_KEYS, GTTS_VOICE_KEY, *CARTESIA_VOICE_KEYS))
 STREAMING_VOICE_KEYS = (GTTS_VOICE_KEY,)
 GTTS_LANGUAGE = "ko"
 GTTS_TLD = os.getenv("TTS_SERVER_GTTS_TLD", "co.kr")
@@ -139,6 +153,9 @@ FFMPEG_TIMEOUT_SECONDS = resolve_float_env(
 GTTS_VOLUME_GAIN = volume_module.resolve_gtts_volume_gain(
     os.getenv("TTS_SERVER_GTTS_VOLUME_GAIN")
 )
+CARTESIA_API_URL = "https://api.cartesia.ai/tts/bytes"
+CARTESIA_API_VERSION = "2026-03-01"
+CARTESIA_TIMEOUT = (10.0, 30.0, 30.0, 5.0)
 DEFAULT_HOST = "0.0.0.0"
 DEFAULT_PORT = 8080
 MIN_SPEED = 0.8
@@ -990,32 +1007,263 @@ def synthesize_gtts(text: str, content_type: str) -> SynthesizeResult:
     )
 
 
+class CartesiaProviderError(ProviderFailureError):
+    def __init__(
+        self,
+        code: str,
+        error: str,
+        *,
+        retryable: bool,
+        upstream_status_class: str,
+        error_class: str,
+    ) -> None:
+        super().__init__(error)
+        self.code = code
+        self.error = error
+        self.retryable = retryable
+        self.upstream_status_class = upstream_status_class
+        self.error_class = error_class
+CARTESIA_ERROR_CONTRACTS: Final[dict[str, tuple[int, str, str, bool, str, str]]] = {
+    "unsupported_voice": (400, "unsupported voice", "sidecar", False, "none", "validation"),
+    "streaming_not_supported": (400, "streaming is not supported for this voice", "sidecar", False, "none", "validation"),
+    "ffmpeg_missing": (503, "ffmpeg is required for audio transcoding", "sidecar", False, "none", "local_configuration"),
+    "not_configured": (503, "cartesia provider is not configured", "cartesia", False, "none", "local_configuration"),
+    "provider_auth_failed": (503, "cartesia provider authentication failed", "cartesia", False, "http_401", "provider_authentication"),
+    "voice_access_failed": (503, "cartesia voice is unavailable", "cartesia", False, "http_404", "provider_voice_access"),
+    "rate_limited": (503, "cartesia provider is rate limited", "cartesia", True, "http_429", "provider_rate_limited"),
+    "provider_unavailable": (503, "cartesia provider is unavailable", "cartesia", True, "http_5xx", "provider_unavailable"),
+    "provider_invalid_response": (503, "cartesia provider returned invalid audio", "cartesia", False, "invalid_audio", "provider_invalid_response"),
+    "provider_request_rejected": (503, "cartesia provider rejected the request", "cartesia", False, "", "provider_request_rejected"),
+}
+
+
+def cartesia_error_response(
+    exc: CartesiaProviderError | LocalConfigurationError,
+) -> FastAPIJSONResponse:
+    if isinstance(exc, LocalConfigurationError):
+        code = "not_configured"
+        contract = CARTESIA_ERROR_CONTRACTS[code]
+    else:
+        code = exc.code
+        contract = CARTESIA_ERROR_CONTRACTS[code]
+        if code == "provider_request_rejected":
+            contract = (*contract[:4], exc.upstream_status_class, contract[5])
+        elif code == "provider_auth_failed" and exc.upstream_status_class == "http_403":
+            contract = (*contract[:4], "http_403", contract[5])
+        elif code == "provider_unavailable" and exc.upstream_status_class in {"transport", "timeout"}:
+            contract = (*contract[:4], exc.upstream_status_class, contract[5])
+    status_code, error, provider, retryable, upstream_status_class, error_class = contract
+    return JSONResponse(
+        status_code=status_code,
+        content={
+            "code": code,
+            "error": error,
+            "provider": provider,
+            "retryable": retryable,
+            "upstream_status_class": upstream_status_class,
+            "error_class": error_class,
+            "error_detail": error,
+        },
+    )
+def cartesia_readiness_error_response(code: str) -> FastAPIJSONResponse:
+    status_code, error, provider, retryable, upstream_status_class, error_class = (
+        CARTESIA_ERROR_CONTRACTS[code]
+    )
+    return JSONResponse(
+        status_code=status_code,
+        content={
+            "code": code,
+            "error": error,
+            "provider": provider,
+            "retryable": retryable,
+            "upstream_status_class": upstream_status_class,
+            "error_class": error_class,
+            "error_detail": error,
+        },
+    )
+
+
+
+
+def cartesia_api_key() -> str:
+    return os.getenv("CARTESIA_API_KEY", "").strip()
+
+
+def cartesia_error_for_status(status_code: int) -> CartesiaProviderError:
+    if status_code in {400, 413, 414, 422}:
+        return CartesiaProviderError(
+            "provider_request_rejected", "cartesia provider rejected the request",
+            retryable=False, upstream_status_class=f"http_{status_code}",
+            error_class="provider_request_rejected",
+        )
+    if status_code in {401, 403}:
+        return CartesiaProviderError(
+            "provider_auth_failed", "cartesia provider authentication failed",
+            retryable=False, upstream_status_class=f"http_{status_code}",
+            error_class="provider_authentication",
+        )
+    if status_code == 404:
+        return CartesiaProviderError(
+            "voice_access_failed", "cartesia voice is unavailable",
+            retryable=False, upstream_status_class="http_404", error_class="provider_voice_access",
+        )
+    if status_code == 429:
+        return CartesiaProviderError(
+            "rate_limited", "cartesia provider is rate limited",
+            retryable=True, upstream_status_class="http_429", error_class="provider_rate_limited",
+        )
+    if 400 <= status_code < 500:
+        return CartesiaProviderError(
+            "provider_request_rejected", "cartesia provider rejected the request",
+            retryable=False, upstream_status_class="http_4xx_other",
+            error_class="provider_request_rejected",
+        )
+    return CartesiaProviderError(
+        "provider_unavailable", "cartesia provider is unavailable",
+        retryable=True, upstream_status_class="http_5xx", error_class="provider_unavailable",
+    )
+
+
+def validate_cartesia_wav(audio: bytes) -> None:
+    invalid = len(audio) < 12 or audio[:4] != b"RIFF" or audio[8:12] != b"WAVE"
+    if not invalid:
+        riff_size = struct.unpack_from("<I", audio, 4)[0]
+        invalid = riff_size not in {len(audio) - 8, 0xFFFFFFFF}
+    if not invalid:
+        chunks: dict[bytes, bytes] = {}
+        offset = 12
+        while offset < len(audio):
+            if len(audio) - offset < 8:
+                invalid = True
+                break
+            chunk_id = audio[offset : offset + 4]
+            chunk_size = struct.unpack_from("<I", audio, offset + 4)[0]
+            data_start = offset + 8
+            streaming_data_chunk = chunk_id == b"data" and chunk_size == 0xFFFFFFFF
+            if streaming_data_chunk:
+                data_end = len(audio)
+                padded_end = len(audio)
+            else:
+                data_end = data_start + chunk_size
+                padded_end = data_end + (chunk_size & 1)
+            if data_end > len(audio) or padded_end > len(audio):
+                invalid = True
+                break
+            if chunk_size == 0xFFFFFFFF and not streaming_data_chunk:
+                invalid = True
+                break
+            if chunk_id in {b"fmt ", b"data"}:
+                if chunk_id in chunks:
+                    invalid = True
+                    break
+                chunks[chunk_id] = audio[data_start:data_end]
+            offset = padded_end
+        fmt = chunks.get(b"fmt ")
+        frame_data = chunks.get(b"data")
+        if offset != len(audio) or fmt is None or frame_data is None or len(fmt) < 16:
+            invalid = True
+        elif not invalid:
+            audio_format, channels, sample_rate, byte_rate, block_align, bits_per_sample = (
+                struct.unpack_from("<HHIIHH", fmt)
+            )
+            invalid = (
+                audio_format != 1
+                or channels != 1
+                or sample_rate != 44100
+                or byte_rate != 88200
+                or block_align != 2
+                or bits_per_sample != 16
+                or not frame_data
+                or len(frame_data) % block_align != 0
+            )
+    if invalid:
+        raise CartesiaProviderError(
+            "provider_invalid_response", "cartesia provider returned invalid audio",
+            retryable=False, upstream_status_class="invalid_audio",
+            error_class="provider_invalid_response",
+        )
+
+
 def synthesize_audio(
     text: str, voice_key: str, speed: float, content_type: str = MEDIA_TYPE_WAV
 ) -> SynthesizeResult:
-    # The sidecar owns a single provider fallback: Edge may retry once with gTTS
-    # on provider failure, but callers should not add another fallback layer.
     if voice_key == GTTS_VOICE_KEY:
         return synthesize_gtts(text=text, content_type=content_type)
 
     edge_voice = EDGE_VOICE_KEYS.get(voice_key)
-    if edge_voice is None:
-        raise UnsupportedVoiceKeyError(f"unsupported voice_key: {voice_key}")
+    if edge_voice is not None:
+        try:
+            return synthesize_edge(
+                text=text, edge_voice=edge_voice, speed=speed, content_type=content_type
+            )
+        except ProviderFailureError as exc:
+            log_sidecar_diagnostic(
+                logging.WARNING,
+                "edge_fallback",
+                exc,
+                operation="edge_fallback",
+                fallback="edge synthesis failed; falling back to gtts",
+                fields={"voice_key": voice_key, "fallback_voice_key": GTTS_VOICE_KEY},
+            )
+            return synthesize_gtts(text=text, content_type=content_type)
 
+    voice_id = CARTESIA_VOICE_KEYS.get(voice_key)
+    if voice_id is None:
+        raise UnsupportedVoiceKeyError(f"unsupported voice_key: {voice_key}")
+    api_key = cartesia_api_key()
+    if not api_key:
+        raise LocalConfigurationError("cartesia provider is not configured")
+
+    httpx = import_module("httpx")
+    timeout = httpx.Timeout(
+        connect=CARTESIA_TIMEOUT[0], read=CARTESIA_TIMEOUT[1],
+        write=CARTESIA_TIMEOUT[2], pool=CARTESIA_TIMEOUT[3],
+    )
+    payload = {
+        "model_id": "sonic-3.5",
+        "transcript": text,
+        "language": "ko",
+        "voice": {"mode": "id", "id": voice_id},
+        "generation_config": {
+            "speed": speed,
+            "volume": CARTESIA_VOICE_VOLUMES[voice_key],
+        },
+        "output_format": {
+            "container": "wav", "encoding": "pcm_s16le", "sample_rate": 44100,
+        },
+    }
     try:
-        return synthesize_edge(
-            text=text, edge_voice=edge_voice, speed=speed, content_type=content_type
+        with httpx.Client(timeout=timeout) as client:
+            response = client.post(
+                CARTESIA_API_URL,
+                headers={
+                    "Authorization": f"Bearer {api_key}",
+                    "Cartesia-Version": CARTESIA_API_VERSION,
+                    "Accept": MEDIA_TYPE_WAV,
+                },
+                json=payload,
+            )
+    except httpx.TimeoutException as exc:
+        raise CartesiaProviderError(
+            "provider_unavailable", "cartesia provider is unavailable",
+            retryable=True, upstream_status_class="timeout", error_class="provider_unavailable",
+        ) from exc
+    except httpx.HTTPError as exc:
+        raise CartesiaProviderError(
+            "provider_unavailable", "cartesia provider is unavailable",
+            retryable=True, upstream_status_class="transport", error_class="provider_unavailable",
+        ) from exc
+    if response.status_code < 200 or response.status_code >= 300:
+        raise cartesia_error_for_status(response.status_code)
+    if response.headers.get("content-type", "").split(";", 1)[0].strip().lower() != MEDIA_TYPE_WAV:
+        raise CartesiaProviderError(
+            "provider_invalid_response", "cartesia provider returned invalid audio",
+            retryable=False, upstream_status_class="invalid_audio",
+            error_class="provider_invalid_response",
         )
-    except ProviderFailureError as exc:
-        log_sidecar_diagnostic(
-            logging.WARNING,
-            "edge_fallback",
-            exc,
-            operation="edge_fallback",
-            fallback="edge synthesis failed; falling back to gtts",
-            fields={"voice_key": voice_key, "fallback_voice_key": GTTS_VOICE_KEY},
-        )
-        return synthesize_gtts(text=text, content_type=content_type)
+    audio = response.content
+    validate_cartesia_wav(audio)
+    return SynthesizeResult(audio, "cartesia", 0, MEDIA_TYPE_WAV)
 
 
 def requested_synth_content_type(request: FastAPIRequest) -> str:
@@ -1023,6 +1271,12 @@ def requested_synth_content_type(request: FastAPIRequest) -> str:
     if MEDIA_TYPE_OGG in accept.lower():
         return MEDIA_TYPE_OGG
     return MEDIA_TYPE_WAV
+
+
+def synth_content_type_for_voice(request: FastAPIRequest, voice_key: str) -> str:
+    if voice_key in CARTESIA_VOICE_KEYS:
+        return MEDIA_TYPE_WAV
+    return requested_synth_content_type(request)
 
 
 async def parse_synthesize_request(
@@ -1138,34 +1392,42 @@ async def healthz() -> dict[str, str]:
 
 @app.get("/readyz")
 async def readyz(request: FastAPIRequest):
-    voice_key_raw = request.query_params.get("voice_key", "")
-    voice_key = voice_key_raw.strip()
+    voice_key = request.query_params.get("voice_key", "").strip()
     try:
         ffmpeg_available = ffmpeg_path() is not None
     except Exception as exc:
         log_sidecar_diagnostic(
             logging.ERROR,
-            "readyz_failure",
+            "readiness_failure",
             exc,
-            operation="readyz",
-            fallback="readiness check failed",
+            operation="readyz_ffmpeg_check",
+            fallback="ffmpeg availability check failed",
         )
-        return JSONResponse(
-            status_code=503,
-            content=build_readiness_payload(
-                supported_voice_keys=SUPPORTED_VOICE_KEYS,
-                ffmpeg_available=False,
-            ),
-        )
+        ffmpeg_available = False
+    cartesia_configured = bool(cartesia_api_key())
+    status_code = readiness_status_code_for_voice(
+        voice_key,
+        SUPPORTED_VOICE_KEYS,
+        ffmpeg_available,
+        tuple(CARTESIA_VOICE_KEYS),
+        cartesia_configured,
+    )
+    cartesia_error_code = cartesia_readiness_error_code_for_voice(
+        voice_key,
+        SUPPORTED_VOICE_KEYS,
+        ffmpeg_available,
+        tuple(CARTESIA_VOICE_KEYS),
+        cartesia_configured,
+    )
+    if cartesia_error_code is not None:
+        return cartesia_readiness_error_response(cartesia_error_code)
     return JSONResponse(
-        status_code=readiness_status_code_for_voice(
-            voice_key=voice_key,
-            supported_voice_keys=SUPPORTED_VOICE_KEYS,
-            ffmpeg_available=ffmpeg_available,
-        ),
+        status_code=status_code,
         content=build_readiness_payload(
-            supported_voice_keys=SUPPORTED_VOICE_KEYS,
-            ffmpeg_available=ffmpeg_available,
+            SUPPORTED_VOICE_KEYS,
+            ffmpeg_available,
+            tuple(CARTESIA_VOICE_KEYS),
+            cartesia_configured,
         ),
     )
 
@@ -1173,7 +1435,6 @@ async def readyz(request: FastAPIRequest):
 @app.post("/synthesize")
 async def synthesize(request: FastAPIRequest):
     request_started_at = time.perf_counter()
-    response_content_type = requested_synth_content_type(request)
     payload, parse_error = await parse_synthesize_request(request)
     if parse_error is not None:
         return parse_error
@@ -1193,7 +1454,7 @@ async def synthesize(request: FastAPIRequest):
     guild_id = str(fields["guild_id"])
     message_id = str(fields["message_id"])
     job_id = str(fields["job_id"])
-
+    response_content_type = synth_content_type_for_voice(request, voice_key)
     try:
         result = await asyncio.to_thread(
             synthesize_audio,
@@ -1240,6 +1501,8 @@ async def synthesize(request: FastAPIRequest):
                 ),
             },
         )
+        if voice_key in CARTESIA_VOICE_KEYS:
+            return cartesia_error_response(exc)
         return JSONResponse(
             status_code=500,
             content={"error": local_configuration_response_error(exc)},
@@ -1269,6 +1532,8 @@ async def synthesize(request: FastAPIRequest):
                 ),
             },
         )
+        if isinstance(exc, CartesiaProviderError):
+            return cartesia_error_response(exc)
         return JSONResponse(
             status_code=503,
             content={"error": "speech provider temporarily unavailable"},
@@ -1371,6 +1636,16 @@ async def synthesize_stream(request: FastAPIRequest):
 
     if voice_key not in STREAMING_VOICE_KEYS:
         synth_ms = elapsed_ms(request_started_at)
+        if voice_key in CARTESIA_VOICE_KEYS:
+            return cartesia_error_response(
+                CartesiaProviderError(
+                    "streaming_not_supported",
+                    "streaming is not supported for this voice",
+                    retryable=False,
+                    upstream_status_class="none",
+                    error_class="validation",
+                )
+            )
         return JSONResponse(
             status_code=409,
             content={"error": "streaming synthesis not supported for voice_key"},

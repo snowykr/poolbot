@@ -42,6 +42,34 @@ type commandSpec struct {
 	Options     []commandOptionSpec
 }
 
+func cloneCommandSpecs(specs []commandSpec) []commandSpec {
+	clone := make([]commandSpec, len(specs))
+	for i, spec := range specs {
+		clone[i] = commandSpec{
+			Name:        spec.Name,
+			Description: spec.Description,
+			Options:     cloneCommandOptionSpecs(spec.Options),
+		}
+	}
+	return clone
+}
+
+func cloneCommandOptionSpecs(specs []commandOptionSpec) []commandOptionSpec {
+	clone := make([]commandOptionSpec, len(specs))
+	for i, spec := range specs {
+		clone[i] = commandOptionSpec{
+			Type:         spec.Type,
+			Name:         spec.Name,
+			Description:  spec.Description,
+			Required:     spec.Required,
+			Choices:      append([]commandOptionChoiceSpec(nil), spec.Choices...),
+			ChannelTypes: append([]commandChannelType(nil), spec.ChannelTypes...),
+			Options:      cloneCommandOptionSpecs(spec.Options),
+		}
+	}
+	return clone
+}
+
 func buildDisgoApplicationCommands(specs []commandSpec) []disgodiscord.ApplicationCommandCreate {
 	commands := make([]disgodiscord.ApplicationCommandCreate, 0, len(specs))
 	for _, spec := range specs {

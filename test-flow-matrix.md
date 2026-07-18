@@ -9,7 +9,7 @@
 | 1B | Permission gate | delete without permission | delete command returns permission-denied embed and skips handler execution |
 | 1B | Permission gate | manage-messages permission | `checkUserPermissions` allows moderator permission |
 | 1B | Permission gate | named role permission | `checkUserPermissions` allows configured role names |
-| 1B | TTS routing | `/풀봇 tts 목소리` | TTS voice path bypasses admin-only gate and persists the three canonical choices in order (`Edge TTS 여성`, `Edge TTS 남성`, `gTTS 한국어(보조)`); save follow-up uses the external-mode explanatory copy when the guild is not in PoolBot self mode |
+| 1B | TTS routing | `/풀봇 tts 목소리` | TTS voice path bypasses admin-only gate, preserves external-mode explanatory copy, and persists baseline canonical choices in order (`Edge TTS 여성`, `Edge TTS 남성`, `gTTS 한국어(보조)`); the four Cartesia choices (`cartesia-haeun`, `cartesia-minji`, `cartesia-taehyun`, `cartesia-jaewon`) are exposed only when sidecar readiness reports all four configured |
 | 1C | Immediate cleanup | invalid time input | `handleImmediateCleanup` reports validation error |
 | 1C | Immediate cleanup | full cleanup | `handleImmediateCleanup` reports full-delete success count |
 | 1C | Immediate cleanup | duration filter | `executeImmediateCleanup` deletes only messages within duration window |
@@ -20,7 +20,7 @@
 | 1D | Handler wrappers | timer cleanup success | timer config persists and runtime starts with success follow-up |
 | 1D | Handler wrappers | legacy `시간:끄기` rejected | setup time token `끄기` is invalid and does not remove cleanup config |
 | 1D | Handler wrappers | status lookup failure | `handleShowStatus` reports config lookup failure |
-| 2A | Ready glue | register success path | `registerCommands` bulk-overwrites the global command set |
+| 2A | Ready glue | register success path | `registerCommands` bulk-overwrites the global command set, exposing Cartesia voice choices only from an all-or-nothing ready catalog |
 | 2A | Ready glue | register failure continuation | `handleReadyEvent` still loads persistent data when registration fails |
 | 2B | Bot lifecycle | start | `Start` uses session open path and surfaces failures |
 | 2B | Bot lifecycle | start failure | `Start` wraps and returns session open failures |
@@ -51,18 +51,18 @@
 | 4B | TTS playback revalidation | author-moved drop | playback revalidation drops with the structured `author_moved` reason when the author leaves the snapshotted target channel |
 | 4B | TTS playback revalidation | config-generation mismatch drop | playback revalidation drops with the structured `config_generation_mismatch` reason when live TTS config diverges from the queued snapshot |
 | 4B | TTS playback revalidation | selected-bot-not-self drop | playback revalidation drops with the structured `selected_bot_not_self` reason when PoolBot is no longer the selected TTS bot |
-| 4B | TTS playback runtime | sidecar-not-ready drop | playback emits the structured `sidecar_not_ready` reason when `/readyz?voice_key=gtts-ko` does not become ready in time; cold-path voice connect may already have overlapped and is then cleaned up |
+| 4B | TTS playback runtime | sidecar-not-ready drop | playback emits the structured `sidecar_not_ready` reason when the selected sidecar voice does not become ready in time; Cartesia has no fallback to another provider |
 | 4B | TTS playback runtime | synth success/failure and ffmpeg failure | playback emits structured `synth_success`, `synth_failure`, and `ffmpeg_failure` reasons around the sidecar/encoder path |
 | 4B | TTS playback runtime | connect failure and sender-local playback completion | voice join/connect failures emit `connect_failure`, while successful playback emits `playback_sender_completion` with `completion_boundary="sender_local"` and packet counts |
-| 4B | TTS playback runtime | queued transport drain blocks next playback | buffered and streaming playback do not start the next guild job until pending Opus frames from the previous playback drain out of the transport queue |
+| 4B | TTS playback runtime | queued transport drain blocks next playback | completed-audio playback does not start the next guild job until pending Opus frames from the previous playback drain out of the transport queue |
 | 4B | TTS playback runtime | queued playback boundary | a completed job imposes no fixed post-speaking dwell before the next guild job begins |
-| 4B | TTS playback runtime | queued canonical-voice lookahead | the next queued canonical voice is synthesized in lookahead; a queued gTTS job consumes its prepared audio before attempting another stream request |
-| 4B | TTS playback runtime | speaking lead | gTTS playback sends the bounded pre-signal before its first Opus packet, while Edge playback asserts speaking with its first direct packet |
+| 4B | TTS playback runtime | queued canonical-voice lookahead | Existing Edge/gTTS queued canonical-voice lookahead remains unchanged, while Cartesia queued jobs synthesize only when selected for playback and use completed audio without streaming |
 | 4B | Discord voice E2E | rapid queued TTS burst | `TTS_E2E_BURST_COUNT` sends every trigger without a client delay and reports `max_inter_packet_gap_ms`; a continuous remote speaking state is valid when all observed audio remains within the configured gap threshold |
 | 4B | TTS playback runtime | transport drain timeout recovery | if pending Opus frames do not drain within the bounded timeout, the guild playback session clears and disconnects instead of wedging indefinitely |
 | 4B | TTS playback runtime | idle disconnect after last playback | an otherwise idle guild playback session disconnects and clears its lock with the structured `idle_disconnect` reason after `TTS_PLAYBACK_IDLE_TIMEOUT` has elapsed since the last successful TTS playback |
 | 4B | TTS playback runtime | bot alone immediate disconnect | when all human users leave the connected target voice channel and only PoolBot remains, the guild playback session disconnects immediately and clears its lock without waiting for the idle timeout |
 | 4B | TTS log privacy | provider and playback failures | TTS admission/playback/session error logs include bounded error class, sanitized `error_detail`, `error_fingerprint`, and structured reason/status values while never logging raw provider text, user text, URL, path, or token fragments |
+| 4B | Cartesia deployment topology | sidecar-only secret and configured command exposure | Compose forwards `CARTESIA_API_KEY` only to `poolbot_tts`, never mounts `.env` or forwards the key to PoolBot, preserves PoolBot environment overrides including `YTDLP_PROXY`, and documents sidecar-plus-bot recreation with secret-safe readiness validation |
 | 5A | Music channel config | `/풀봇 음악 채널` | command stores the selected guild text channel in `music_channels`, creates or refreshes one persistent panel for that guild, and deletes the previous channel panel when the configured music channel changes |
 | 5A | Music panel lifecycle | startup and resume reconciliation | ready/resume reconciliation reloads persisted music channel configs and best-effort ensures the stored panel without failing bot startup |
 | 5A | Music panel lifecycle | deleted panel recreation and forbidden identity retention | unknown stored messages recreate a new panel and replace the stored ID, while forbidden/unknown-channel fetch failures retain the stored ID and do not create duplicates |
