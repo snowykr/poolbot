@@ -296,7 +296,8 @@ class ReadyzRouteTest(unittest.TestCase):
         with patch.object(app, "ffmpeg_path", return_value="/usr/bin/ffmpeg"), patch.object(
             app, "cartesia_api_key", return_value="invalid-secret"
         ), patch.object(
-            app, "cartesia_voice_catalog_ready", new=AsyncMock(return_value=False)
+            app, "cartesia_voice_catalog_readiness",
+            new=AsyncMock(return_value=(False, "provider_auth_failed")),
         ):
             aggregate = self.readyz("")
             voice = self.readyz("cartesia-haeun")
@@ -306,7 +307,7 @@ class ReadyzRouteTest(unittest.TestCase):
         self.assertTrue(aggregate_body["cartesia"]["configured"])
         self.assertEqual(aggregate_body["cartesia"]["status"], "unavailable")
         self.assertEqual(voice.status_code, 503)
-        self.assertEqual(json.loads(voice.body)["code"], "provider_unavailable")
+        self.assertEqual(json.loads(voice.body)["code"], "provider_auth_failed")
         self.assertNotIn(b"invalid-secret", aggregate.body)
         self.assertNotIn(b"invalid-secret", voice.body)
 

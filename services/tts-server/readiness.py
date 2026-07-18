@@ -63,6 +63,7 @@ def cartesia_readiness_error_code_for_voice(
     cartesia_voice_keys: tuple[str, ...],
     cartesia_configured: bool,
     cartesia_ready: bool | None = None,
+    cartesia_error_code: str | None = None,
 ) -> str | None:
     if cartesia_ready is None:
         cartesia_ready = cartesia_configured
@@ -75,7 +76,7 @@ def cartesia_readiness_error_code_for_voice(
     if voice_key in cartesia_voice_keys and not cartesia_configured:
         return "not_configured"
     if voice_key in cartesia_voice_keys and not cartesia_ready:
-        return "provider_unavailable"
+        return cartesia_error_code or "provider_unavailable"
     return None
 
 

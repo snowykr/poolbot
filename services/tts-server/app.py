@@ -159,7 +159,7 @@ CARTESIA_API_VERSION = "2026-03-01"
 CARTESIA_VOICES_API_URL = "https://api.cartesia.ai/voices"
 CARTESIA_READINESS_CACHE_TTL_SECONDS = 60.0
 CARTESIA_TIMEOUT = (10.0, 30.0, 30.0, 5.0)
-_cartesia_readiness_cache: tuple[str, float, bool] | None = None
+_cartesia_readiness_cache: tuple[str, float, bool, str | None] | None = None
 DEFAULT_HOST = "0.0.0.0"
 DEFAULT_PORT = 8080
 MIN_SPEED = 0.8
@@ -1092,13 +1092,13 @@ def cartesia_readiness_error_response(code: str) -> FastAPIJSONResponse:
 def cartesia_api_key() -> str:
     return os.getenv("CARTESIA_API_KEY", "").strip()
 
-async def cartesia_voice_catalog_ready(api_key: str) -> bool:
+async def cartesia_voice_catalog_readiness(api_key: str) -> tuple[bool, str | None]:
     global _cartesia_readiness_cache
     key_fingerprint = hashlib.sha256(api_key.encode("utf-8")).hexdigest()
     now = time.monotonic()
     cached = _cartesia_readiness_cache
     if cached is not None and cached[0] == key_fingerprint and now < cached[1]:
-        return cached[2]
+        return cached[2], cached[3]
 
     httpx = import_module("httpx")
     timeout = httpx.Timeout(connect=0.5, read=1.0, write=1.0, pool=0.5)
@@ -1106,6 +1106,7 @@ async def cartesia_voice_catalog_ready(api_key: str) -> bool:
         "Authorization": f"Bearer {api_key}",
         "Cartesia-Version": CARTESIA_API_VERSION,
     }
+    error_code: str | None = None
     try:
         async with httpx.AsyncClient(timeout=timeout) as client:
             responses = await asyncio.gather(
@@ -1114,16 +1115,30 @@ async def cartesia_voice_catalog_ready(api_key: str) -> bool:
                     for voice_id in CARTESIA_VOICE_KEYS.values()
                 )
             )
-        ready = all(200 <= response.status_code < 300 for response in responses)
+        statuses = [response.status_code for response in responses]
+        ready = all(200 <= status < 300 for status in statuses)
+        if not ready:
+            if any(status in {401, 403} for status in statuses):
+                error_code = "provider_auth_failed"
+            elif any(status == 404 for status in statuses):
+                error_code = "voice_access_failed"
+            elif any(status == 429 for status in statuses):
+                error_code = "rate_limited"
+            elif any(400 <= status < 500 for status in statuses):
+                error_code = "provider_request_rejected"
+            else:
+                error_code = "provider_unavailable"
     except Exception:
         ready = False
+        error_code = "provider_unavailable"
 
     _cartesia_readiness_cache = (
         key_fingerprint,
         time.monotonic() + CARTESIA_READINESS_CACHE_TTL_SECONDS,
         ready,
+        error_code,
     )
-    return ready
+    return ready, error_code
 
 
 def cartesia_error_for_status(status_code: int) -> CartesiaProviderError:
@@ -1443,10 +1458,10 @@ async def readyz(request: FastAPIRequest):
         ffmpeg_available = False
     api_key = cartesia_api_key()
     cartesia_configured = bool(api_key)
-    cartesia_ready = (
-        await cartesia_voice_catalog_ready(api_key)
+    cartesia_ready, cartesia_readiness_error_code = (
+        await cartesia_voice_catalog_readiness(api_key)
         if cartesia_configured and ffmpeg_available
-        else False
+        else (False, None)
     )
     status_code = readiness_status_code_for_voice(
         voice_key,
@@ -1463,6 +1478,7 @@ async def readyz(request: FastAPIRequest):
         tuple(CARTESIA_VOICE_KEYS),
         cartesia_configured,
         cartesia_ready,
+        cartesia_readiness_error_code,
     )
     if cartesia_error_code is not None:
         return cartesia_readiness_error_response(cartesia_error_code)
