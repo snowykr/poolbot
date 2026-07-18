@@ -1,8 +1,11 @@
 package bot
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 
@@ -11,6 +14,7 @@ import (
 	disgodiscord "github.com/disgoorg/disgo/discord"
 	disgoevents "github.com/disgoorg/disgo/events"
 	"github.com/disgoorg/snowflake/v2"
+	"poolbot/internal/config"
 	"poolbot/internal/tts"
 )
 
@@ -1068,5 +1072,182 @@ func TestCommandMessageSpecDisgoDeferredResponseEphemeral(t *testing.T) {
 	}
 	if len(messageCreate.Embeds) != 0 {
 		t.Fatalf("expected deferred disgo response to have no embeds, got %+v", messageCreate.Embeds)
+	}
+}
+func TestCommandDefinitionsForCartesiaUseExactLegacyOrExpandedChoices(t *testing.T) {
+	tests := []struct {
+		name    string
+		enabled bool
+		want    int
+	}{
+		{name: "unavailable", want: 3},
+		{name: "available", enabled: true, want: 7},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			definitions := commandDefinitionsForCartesia(test.enabled)
+			choices := definitions[0].Options[1].Options[1].Options[0].Choices
+			if len(choices) != test.want {
+				t.Fatalf("expected %d choices, got %+v", test.want, choices)
+			}
+			for index, legacy := range ttsVoiceChoices {
+				if choices[index] != legacy {
+					t.Fatalf("legacy choice %d changed: got %+v want %+v", index, choices[index], legacy)
+				}
+			}
+			if test.enabled {
+				wantCartesia := []commandOptionChoiceSpec{
+					{Name: "Cartesia Haeun", Value: tts.VoiceKeyCartesiaHaeun},
+					{Name: "Cartesia Minji", Value: tts.VoiceKeyCartesiaMinji},
+					{Name: "Cartesia Taehyun", Value: tts.VoiceKeyCartesiaTaehyun},
+					{Name: "Cartesia Jaewon", Value: tts.VoiceKeyCartesiaJaewon},
+				}
+				for index, want := range wantCartesia {
+					if got := choices[index+len(ttsVoiceChoices)]; got != want {
+						t.Fatalf("Cartesia choice %d mismatch: got %+v want %+v", index, got, want)
+					}
+				}
+			}
+			choices[0].Name = "mutated"
+			freshChoices := commandDefinitionsForCartesia(test.enabled)[0].Options[1].Options[1].Options[0].Choices
+			if freshChoices[0] != ttsVoiceChoices[0] {
+				t.Fatalf("command snapshot mutation leaked into a later registration snapshot: %+v", freshChoices[0])
+			}
+		})
+	}
+}
+
+func TestProbeCartesiaVoiceCommandsUsesSafeCapabilityOutcomes(t *testing.T) {
+	valid := `{"status":"ready","cartesia":{"status":"ready","configured":true,"requires_network":true,"voices":["cartesia-haeun","cartesia-minji","cartesia-taehyun","cartesia-jaewon"]}}`
+	tests := []struct {
+		name       string
+		statusCode int
+		body       string
+		want       string
+	}{
+		{name: "ready", statusCode: http.StatusOK, body: valid, want: "cartesia_command_capability_ready"},
+		{name: "not configured", statusCode: http.StatusOK, body: `{"status":"ready","cartesia":{"status":"not_configured","configured":false,"requires_network":true,"voices":["cartesia-haeun","cartesia-minji","cartesia-taehyun","cartesia-jaewon"]}}`, want: "cartesia_command_capability_not_configured"},
+		{name: "malformed", statusCode: http.StatusOK, body: `{`, want: "cartesia_command_capability_unavailable"},
+		{name: "non 200", statusCode: http.StatusServiceUnavailable, body: `secret response body`, want: "cartesia_command_capability_unavailable"},
+		{name: "oversized", statusCode: http.StatusOK, body: strings.Repeat("x", cartesiaCommandReadyResponseMaxBytes+1), want: "cartesia_command_capability_unavailable"},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path != "/readyz" {
+					t.Fatalf("expected readyz path, got %q", r.URL.Path)
+				}
+				if r.URL.Query().Get("refresh") != "1" {
+					t.Fatalf("expected forced readiness refresh query, got %q", r.URL.RawQuery)
+				}
+				w.WriteHeader(test.statusCode)
+				_, _ = w.Write([]byte(test.body))
+			}))
+			defer server.Close()
+
+			bot := &Bot{config: &config.Config{TTSSynthBaseURL: server.URL}}
+			if got := string(bot.probeCartesiaVoiceCommands(context.Background())); got != test.want {
+				t.Fatalf("expected capability outcome %q, got %q", test.want, got)
+			}
+		})
+	}
+}
+func TestProbeCartesiaVoiceCommandsReportsNetworkFailureAsUnavailable(t *testing.T) {
+	server := httptest.NewServer(http.NotFoundHandler())
+	serverURL := server.URL
+	server.Close()
+
+	bot := &Bot{config: &config.Config{TTSSynthBaseURL: serverURL}}
+	if got := string(bot.probeCartesiaVoiceCommands(context.Background())); got != "cartesia_command_capability_unavailable" {
+		t.Fatalf("expected unavailable network outcome, got %q", got)
+	}
+}
+func TestRegisterCommandsPublishesCartesiaSnapshotOnlyAfterSuccessfulOverwrite(t *testing.T) {
+	bot := newTestBot()
+	bindTestDiscordSession(bot, newSessionWithUser("app-1"))
+	bot.probeCartesiaVoiceCommandsFn = func(context.Context) cartesiaCommandCapabilityOutcome {
+		return cartesiaCommandCapabilityReady
+	}
+	bot.registerGlobalCommandsFn = func(string, []commandSpec) ([]registeredCommand, error) {
+		return nil, fmt.Errorf("overwrite failed")
+	}
+
+	if err := bot.registerCommands(); err == nil {
+		t.Fatal("expected command overwrite failure")
+	}
+	if bot.cartesiaVoiceCommandsAvailable() {
+		t.Fatal("expected failed overwrite not to publish Cartesia command snapshot")
+	}
+
+	bot.registerGlobalCommandsFn = func(string, []commandSpec) ([]registeredCommand, error) {
+		return []registeredCommand{{ID: "command-1", Name: "풀봇"}}, nil
+	}
+	if err := bot.registerCommands(); err != nil {
+		t.Fatalf("registerCommands returned error: %v", err)
+	}
+	if !bot.cartesiaVoiceCommandsAvailable() {
+		t.Fatal("expected successful overwrite to publish Cartesia command snapshot")
+	}
+}
+
+func TestTTSVoiceDisplayNameUsesApprovedCartesiaNames(t *testing.T) {
+	tests := []struct {
+		voiceKey string
+		want     string
+	}{
+		{voiceKey: tts.VoiceKeyCartesiaHaeun, want: "Cartesia Haeun"},
+		{voiceKey: tts.VoiceKeyCartesiaMinji, want: "Cartesia Minji"},
+		{voiceKey: tts.VoiceKeyCartesiaTaehyun, want: "Cartesia Taehyun"},
+		{voiceKey: tts.VoiceKeyCartesiaJaewon, want: "Cartesia Jaewon"},
+	}
+	for _, test := range tests {
+		if got := ttsVoiceDisplayName(test.voiceKey); got != test.want {
+			t.Fatalf("voice display name for %q: got %q want %q", test.voiceKey, got, test.want)
+		}
+	}
+}
+
+func TestCartesiaVoiceCommandSnapshotRejectsDisabledVoice(t *testing.T) {
+	bot := &Bot{}
+	if bot.cartesiaVoiceCommandsAvailable() {
+		t.Fatal("expected Cartesia commands to default disabled")
+	}
+	for _, voiceKey := range []string{
+		tts.VoiceKeyCartesiaHaeun,
+		tts.VoiceKeyCartesiaMinji,
+		tts.VoiceKeyCartesiaTaehyun,
+		tts.VoiceKeyCartesiaJaewon,
+	} {
+		if !isCartesiaTTSVoiceKey(voiceKey) {
+			t.Fatalf("expected Cartesia key %q to require an enabled snapshot", voiceKey)
+		}
+		if bot.ttsVoiceCommandEnabled(voiceKey) {
+			t.Fatalf("expected disabled snapshot to reject Cartesia key %q", voiceKey)
+		}
+	}
+	if !bot.ttsVoiceCommandEnabled(tts.VoiceKeyEdgeFemale) {
+		t.Fatal("expected disabled Cartesia snapshot to keep legacy voices available")
+	}
+	bot.setCartesiaVoiceCommandsEnabled(true)
+	if !bot.cartesiaVoiceCommandsAvailable() {
+		t.Fatal("expected successful command overwrite snapshot to enable Cartesia voices")
+	}
+	if !bot.ttsVoiceCommandEnabled(tts.VoiceKeyCartesiaHaeun) {
+		t.Fatal("expected enabled snapshot to allow Cartesia voices")
+	}
+}
+
+func TestRefreshCartesiaVoiceCommandsRejectsStaleReadySnapshot(t *testing.T) {
+	bot := &Bot{}
+	bot.setCartesiaVoiceCommandsEnabled(true)
+	bot.probeCartesiaVoiceCommandsFn = func(context.Context) cartesiaCommandCapabilityOutcome {
+		return cartesiaCommandCapabilityUnavailable
+	}
+
+	if bot.refreshCartesiaVoiceCommands(context.Background()) {
+		t.Fatal("expected refreshed unavailable capability to reject Cartesia voice")
+	}
+	if bot.cartesiaVoiceCommandsAvailable() {
+		t.Fatal("expected stale ready snapshot to be cleared")
 	}
 }

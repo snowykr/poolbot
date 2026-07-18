@@ -1,6 +1,7 @@
 package bot
 
 import (
+	"context"
 	"fmt"
 	"strconv"
 	"strings"
@@ -41,6 +42,14 @@ func ttsVoiceDisplayName(voiceKey string) string {
 		return "Edge TTS 남성"
 	case tts.VoiceKeyGTTSKo:
 		return "gTTS 한국어(보조)"
+	case tts.VoiceKeyCartesiaHaeun:
+		return "Cartesia Haeun"
+	case tts.VoiceKeyCartesiaMinji:
+		return "Cartesia Minji"
+	case tts.VoiceKeyCartesiaTaehyun:
+		return "Cartesia Taehyun"
+	case tts.VoiceKeyCartesiaJaewon:
+		return "Cartesia Jaewon"
 	default:
 		return "Edge TTS 여성"
 	}
@@ -59,16 +68,23 @@ func (b *Bot) registerCommands() error {
 		return fmt.Errorf("discord application id is unavailable")
 	}
 
+	probeContext, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	cartesiaOutcome := b.probeCartesiaVoiceCommands(probeContext)
+	cancel()
+	logger.Info("%s", cartesiaOutcome)
+	cartesiaEnabled := cartesiaOutcome == cartesiaCommandCapabilityReady
+	commandSnapshot := commandDefinitionsForCartesia(cartesiaEnabled)
+
 	// Bulk overwrite: 모든 명령어를 한 번의 API 호출로 등록/업데이트
 	// 기존 명령어는 자동으로 교체되며, 배열에 없는 명령어는 삭제됨
 	registeredCommands, err := b.registerGlobalCommands(
 		applicationID,
-		commandDefinitions,
+		commandSnapshot,
 	)
-
 	if err != nil {
 		return fmt.Errorf("failed to register global commands: %w", err)
 	}
+	b.setCartesiaVoiceCommandsEnabled(cartesiaEnabled)
 
 	logger.Info("Successfully registered %d command(s)", len(registeredCommands))
 	for _, cmd := range registeredCommands {
@@ -1164,6 +1180,15 @@ func (b *Bot) handleTTSVoiceWithContextHandle(handle commandInteractionHandle, c
 		return
 	}
 	voiceKey = tts.NormalizeVoiceKey(voiceKey)
+	if tts.IsCartesiaVoice(voiceKey) {
+		probeContext, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		b.refreshCartesiaVoiceCommands(probeContext)
+		cancel()
+	}
+	if !b.ttsVoiceCommandEnabled(voiceKey) {
+		b.followUpWithEmbedHandle(handle, "❌ 오류", "현재 사용할 수 없는 목소리입니다.", 0xED4245)
+		return
+	}
 
 	if err := b.upsertTTSUserVoice(guildID, ctx.MemberUserID, voiceKey); err != nil {
 		logger.Error("Failed to save TTS voice for guild %s user %s: %v", guildID, ctx.MemberUserID, err)

@@ -75,6 +75,14 @@ type HTTPStatusError struct {
 	StatusCode         int
 	Body               string
 	SidecarTranscodeMS int64
+
+	Code                string
+	Provider            string
+	Retryable           bool
+	UpstreamStatusClass string
+	ErrorClass          string
+	SafeErrorDetail     string
+	cartesiaEnvelope    bool
 }
 
 func (e *HTTPStatusError) Error() string {
@@ -92,6 +100,9 @@ func (e *HTTPStatusError) Error() string {
 func (e *HTTPStatusError) BodyCode() string {
 	if e == nil {
 		return ""
+	}
+	if e.Code != "" {
+		return e.Code
 	}
 	var payload struct {
 		Code string `json:"code"`
@@ -129,7 +140,10 @@ func safeHTTPStatusBodyCode(raw string) string {
 		return ""
 	}
 	switch code {
-	case "model_rejected", "rate_limited", "sidecar_unavailable", "text_rejected", "warming":
+	case "model_rejected", "rate_limited", "sidecar_unavailable", "text_rejected", "warming",
+		"unsupported_voice", "streaming_not_supported", "ffmpeg_missing", "not_configured",
+		"provider_auth_failed", "voice_access_failed", "provider_request_rejected",
+		"provider_unavailable", "provider_invalid_response", "sidecar_contract_invalid":
 		return code
 	default:
 		return ""
@@ -145,6 +159,119 @@ func truncateHTTPStatusErrorDetail(detail string) string {
 		limit--
 	}
 	return strings.TrimSpace(detail[:limit])
+}
+
+type cartesiaErrorEnvelope struct {
+	Code                string `json:"code"`
+	Error               string `json:"error"`
+	Provider            string `json:"provider"`
+	Retryable           bool   `json:"retryable"`
+	UpstreamStatusClass string `json:"upstream_status_class"`
+	ErrorClass          string `json:"error_class"`
+	ErrorDetail         string `json:"error_detail"`
+}
+
+type cartesiaErrorContract struct {
+	statusCode          int
+	error               string
+	provider            string
+	retryable           bool
+	upstreamStatusClass string
+	errorClass          string
+}
+
+var cartesiaErrorContracts = map[string]cartesiaErrorContract{
+	"unsupported_voice":         {http.StatusBadRequest, "unsupported voice", "sidecar", false, "none", "validation"},
+	"streaming_not_supported":   {http.StatusBadRequest, "streaming is not supported for this voice", "sidecar", false, "none", "validation"},
+	"ffmpeg_missing":            {http.StatusServiceUnavailable, "ffmpeg is required for audio transcoding", "sidecar", false, "none", "local_configuration"},
+	"not_configured":            {http.StatusServiceUnavailable, "cartesia provider is not configured", "cartesia", false, "none", "local_configuration"},
+	"provider_auth_failed":      {http.StatusServiceUnavailable, "cartesia provider authentication failed", "cartesia", false, "http_401", "provider_authentication"},
+	"voice_access_failed":       {http.StatusServiceUnavailable, "cartesia voice is unavailable", "cartesia", false, "http_404", "provider_voice_access"},
+	"rate_limited":              {http.StatusServiceUnavailable, "cartesia provider is rate limited", "cartesia", true, "http_429", "provider_rate_limited"},
+	"provider_unavailable":      {http.StatusServiceUnavailable, "cartesia provider is unavailable", "cartesia", true, "http_5xx", "provider_unavailable"},
+	"provider_invalid_response": {http.StatusServiceUnavailable, "cartesia provider returned invalid audio", "cartesia", false, "invalid_audio", "provider_invalid_response"},
+}
+
+func newCartesiaHTTPStatusError(operation string, statusCode int, body []byte, sidecarTranscodeMS int64) *HTTPStatusError {
+	envelope, ok := parseCartesiaErrorEnvelope(body)
+	if !ok {
+		return invalidCartesiaContractError(operation, sidecarTranscodeMS)
+	}
+	contract, ok := cartesiaErrorContracts[envelope.Code]
+	if !ok && envelope.Code == "provider_request_rejected" {
+		switch envelope.UpstreamStatusClass {
+		case "http_400", "http_413", "http_414", "http_422", "http_4xx_other":
+			contract = cartesiaErrorContract{http.StatusServiceUnavailable, "cartesia provider rejected the request", "cartesia", false, envelope.UpstreamStatusClass, "provider_request_rejected"}
+			ok = true
+		}
+	}
+	if envelope.Code == "provider_auth_failed" && (envelope.UpstreamStatusClass == "http_401" || envelope.UpstreamStatusClass == "http_403") {
+		contract.upstreamStatusClass = envelope.UpstreamStatusClass
+	}
+	if envelope.Code == "provider_unavailable" && (envelope.UpstreamStatusClass == "http_5xx" || envelope.UpstreamStatusClass == "transport" || envelope.UpstreamStatusClass == "timeout") {
+		contract.upstreamStatusClass = envelope.UpstreamStatusClass
+	}
+	if !ok || statusCode != contract.statusCode || envelope.Error != contract.error ||
+		envelope.Provider != contract.provider || envelope.Retryable != contract.retryable ||
+		envelope.UpstreamStatusClass != contract.upstreamStatusClass || envelope.ErrorClass != contract.errorClass {
+		return invalidCartesiaContractError(operation, sidecarTranscodeMS)
+	}
+	return &HTTPStatusError{
+		Operation: operation, StatusCode: statusCode, Body: safeStatusBody(envelope.Code), SidecarTranscodeMS: sidecarTranscodeMS,
+		Code: envelope.Code, Provider: envelope.Provider, Retryable: envelope.Retryable,
+		UpstreamStatusClass: envelope.UpstreamStatusClass, ErrorClass: envelope.ErrorClass,
+		SafeErrorDetail: envelope.ErrorDetail, cartesiaEnvelope: true,
+	}
+}
+
+func parseCartesiaErrorEnvelope(body []byte) (cartesiaErrorEnvelope, bool) {
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(body, &fields); err != nil {
+		return cartesiaErrorEnvelope{}, false
+	}
+	required := []string{"code", "error", "provider", "retryable", "upstream_status_class", "error_class", "error_detail"}
+	for _, field := range required {
+		value, ok := fields[field]
+		if !ok {
+			return cartesiaErrorEnvelope{}, false
+		}
+		value = bytes.TrimSpace(value)
+		if field == "retryable" {
+			if !bytes.Equal(value, []byte("true")) && !bytes.Equal(value, []byte("false")) {
+				return cartesiaErrorEnvelope{}, false
+			}
+			continue
+		}
+		if len(value) < 2 || value[0] != '"' {
+			return cartesiaErrorEnvelope{}, false
+		}
+	}
+	var envelope cartesiaErrorEnvelope
+	if err := json.Unmarshal(body, &envelope); err != nil || envelope.Code == "" || envelope.Error == "" ||
+		envelope.Provider == "" || envelope.UpstreamStatusClass == "" || envelope.ErrorClass == "" ||
+		envelope.ErrorDetail != envelope.Error {
+		return cartesiaErrorEnvelope{}, false
+	}
+	return envelope, true
+}
+
+func invalidCartesiaContractError(operation string, sidecarTranscodeMS int64) *HTTPStatusError {
+	return &HTTPStatusError{
+		Operation: operation, StatusCode: http.StatusServiceUnavailable, Body: safeStatusBody("sidecar_contract_invalid"),
+		SidecarTranscodeMS: sidecarTranscodeMS, Code: "sidecar_contract_invalid",
+		Provider: "sidecar", Retryable: false, UpstreamStatusClass: "none",
+		ErrorClass: "local_configuration", SafeErrorDetail: "sidecar contract invalid", cartesiaEnvelope: true,
+	}
+}
+
+func safeStatusBody(code string) string {
+	body, err := json.Marshal(struct {
+		Code string `json:"code"`
+	}{Code: code})
+	if err != nil {
+		return ""
+	}
+	return string(body)
 }
 
 // SynthClient is the bounded HTTP client used by the playback runtime.
@@ -201,7 +328,7 @@ func (c *SynthClient) WaitReady(ctx context.Context, voiceKey string) error {
 		select {
 		case <-ctx.Done():
 			if lastErr != nil {
-				return fmt.Errorf("%w: %v", ErrSynthServiceNotReady, lastErr)
+				return errors.Join(ErrSynthServiceNotReady, lastErr)
 			}
 			return fmt.Errorf("%w: %v", ErrSynthServiceNotReady, ctx.Err())
 		case <-ticker.C:
@@ -273,6 +400,9 @@ func (c *SynthClient) Synthesize(ctx context.Context, req SynthesizeRequest) (*S
 	firstAudibleMS := parseTimingHeaderMillis(resp.Header, synthHeaderFirstAudibleMS)
 	initialLowEnergyFrames := parseInitialLowEnergyFramesHeader(resp.Header)
 	if resp.StatusCode != http.StatusOK {
+		if IsCartesiaVoice(req.VoiceKey) {
+			return nil, newCartesiaHTTPStatusError("synthesize", resp.StatusCode, body, sidecarTranscodeMS)
+		}
 		return nil, &HTTPStatusError{Operation: "synthesize", StatusCode: resp.StatusCode, Body: string(body), SidecarTranscodeMS: sidecarTranscodeMS}
 	}
 	contentType := strings.TrimSpace(resp.Header.Get("Content-Type"))
@@ -360,6 +490,9 @@ func (c *SynthClient) SynthesizeStream(ctx context.Context, req SynthesizeReques
 		body, readErr := io.ReadAll(resp.Body)
 		if readErr != nil {
 			return nil, fmt.Errorf("read tts synth stream response: %w", readErr)
+		}
+		if IsCartesiaVoice(req.VoiceKey) {
+			return nil, newCartesiaHTTPStatusError("synthesize-stream", resp.StatusCode, body, sidecarTranscodeMS)
 		}
 		return nil, &HTTPStatusError{Operation: "synthesize-stream", StatusCode: resp.StatusCode, Body: string(body), SidecarTranscodeMS: sidecarTranscodeMS}
 	}
@@ -459,6 +592,9 @@ func (c *SynthClient) checkReadyOnce(ctx context.Context, voiceKey string) (bool
 		return false, fmt.Errorf("read tts synth ready response: %w", readErr)
 	}
 
+	if IsCartesiaVoice(voiceKey) {
+		return false, newCartesiaHTTPStatusError("readyz", resp.StatusCode, body, 0)
+	}
 	return false, &HTTPStatusError{Operation: "readyz", StatusCode: resp.StatusCode, Body: string(body)}
 }
 
@@ -467,7 +603,8 @@ func isTerminalReadyError(err error) bool {
 	if !errors.As(err, &statusErr) {
 		return false
 	}
-	return statusErr.Operation == "readyz" && statusErr.StatusCode >= http.StatusBadRequest && statusErr.StatusCode < http.StatusInternalServerError
+	return statusErr.Operation == "readyz" && ((statusErr.StatusCode >= http.StatusBadRequest && statusErr.StatusCode < http.StatusInternalServerError) ||
+		(statusErr.cartesiaEnvelope && !statusErr.Retryable))
 }
 
 func (c *SynthClient) effectivePollInterval() time.Duration {

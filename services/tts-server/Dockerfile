@@ -37,6 +37,8 @@ COPY services/tts-server/test_app.py /app/test_app.py
 COPY services/tts-server/test_log_diagnostics.py /app/test_log_diagnostics.py
 COPY services/tts-server/test_log_diagnostics_auth_redaction.py /app/test_log_diagnostics_auth_redaction.py
 COPY services/tts-server/test_log_diagnostics_redaction.py /app/test_log_diagnostics_redaction.py
+COPY services/tts-server/test_cartesia.py /app/test_cartesia.py
+COPY services/tts-server/test_cartesia_log_diagnostics.py /app/test_cartesia_log_diagnostics.py
 COPY services/tts-server/test_streaming_unit.py /app/test_streaming_unit.py
 COPY services/tts-server/test_volume.py /app/test_volume.py
 

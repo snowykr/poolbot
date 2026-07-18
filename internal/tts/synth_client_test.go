@@ -2,6 +2,7 @@ package tts
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
@@ -86,6 +87,25 @@ func TestSynthClientWaitReadyTimesOutAsNotReady(t *testing.T) {
 	err := client.WaitReady(ctx, VoiceKeyGTTSKo)
 	if !errors.Is(err, ErrSynthServiceNotReady) {
 		t.Fatalf("expected ErrSynthServiceNotReady, got %v", err)
+	}
+}
+
+func TestSynthClientWaitReadyTimeoutPreservesRetryableCartesiaError(t *testing.T) {
+	client := NewSynthClient("http://tts-server.local", time.Second, &sequenceHTTPClient{
+		responses: []*http.Response{newHTTPResponse(http.StatusServiceUnavailable,
+			`{"code":"rate_limited","error":"cartesia provider is rate limited","provider":"cartesia","retryable":true,"upstream_status_class":"http_429","error_class":"provider_rate_limited","error_detail":"cartesia provider is rate limited"}`)},
+	})
+	client.pollInterval = time.Millisecond
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Millisecond)
+	defer cancel()
+	err := client.WaitReady(ctx, VoiceKeyCartesiaHaeun)
+	if !errors.Is(err, ErrSynthServiceNotReady) {
+		t.Fatalf("expected ErrSynthServiceNotReady, got %v", err)
+	}
+	var statusErr *HTTPStatusError
+	if !errors.As(err, &statusErr) || !statusErr.cartesiaEnvelope || !statusErr.Retryable {
+		t.Fatalf("expected preserved retryable Cartesia status error, got %v", err)
 	}
 }
 
@@ -733,4 +753,67 @@ func (r *contextBoundReadCloser) Close() error {
 		r.closed = true
 	}
 	return nil
+}
+func TestCartesiaErrorEnvelopeContracts(t *testing.T) {
+	for code, contract := range cartesiaErrorContracts {
+		t.Run(code, func(t *testing.T) {
+			body, err := json.Marshal(cartesiaErrorEnvelope{
+				Code: code, Error: contract.error, Provider: contract.provider, Retryable: contract.retryable,
+				UpstreamStatusClass: contract.upstreamStatusClass, ErrorClass: contract.errorClass, ErrorDetail: contract.error,
+			})
+			if err != nil {
+				t.Fatalf("marshal envelope: %v", err)
+			}
+			statusErr := newCartesiaHTTPStatusError("readyz", contract.statusCode, body, 0)
+			if statusErr.Code != code || statusErr.StatusCode != contract.statusCode || statusErr.Retryable != contract.retryable {
+				t.Fatalf("unexpected status error: %+v", statusErr)
+			}
+			if strings.Contains(statusErr.Body, contract.error) || strings.Contains(statusErr.Error(), contract.error) {
+				t.Fatalf("raw provider error leaked: %+v", statusErr)
+			}
+		})
+	}
+}
+
+func TestCartesiaErrorEnvelopeRejectsMalformedAndContradictoryResponses(t *testing.T) {
+	valid := cartesiaErrorEnvelope{
+		Code: "not_configured", Error: "cartesia provider is not configured", Provider: "cartesia",
+		Retryable: false, UpstreamStatusClass: "none", ErrorClass: "local_configuration",
+		ErrorDetail: "cartesia provider is not configured",
+	}
+	tests := []struct {
+		name   string
+		mutate func(map[string]any)
+	}{
+		{"missing field", func(fields map[string]any) { delete(fields, "provider") }},
+		{"wrong string type", func(fields map[string]any) { fields["error"] = false }},
+		{"wrong bool type", func(fields map[string]any) { fields["retryable"] = "false" }},
+		{"error detail mismatch", func(fields map[string]any) { fields["error_detail"] = "different" }},
+		{"status mismatch", func(fields map[string]any) {}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			body, err := json.Marshal(valid)
+			if err != nil {
+				t.Fatalf("marshal envelope: %v", err)
+			}
+			var fields map[string]any
+			if err := json.Unmarshal(body, &fields); err != nil {
+				t.Fatalf("unmarshal envelope: %v", err)
+			}
+			tt.mutate(fields)
+			body, err = json.Marshal(fields)
+			if err != nil {
+				t.Fatalf("marshal malformed envelope: %v", err)
+			}
+			statusCode := http.StatusServiceUnavailable
+			if tt.name == "status mismatch" {
+				statusCode = http.StatusBadRequest
+			}
+			statusErr := newCartesiaHTTPStatusError("readyz", statusCode, body, 0)
+			if statusErr.Code != "sidecar_contract_invalid" || statusErr.Retryable || !isTerminalReadyError(statusErr) {
+				t.Fatalf("expected terminal contract error, got %+v", statusErr)
+			}
+		})
+	}
 }

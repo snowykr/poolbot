@@ -786,6 +786,44 @@ func TestTTSSessionManagerLookaheadDiscardDiagnosticLog(t *testing.T) {
 	assertNoLegacyTTSErrorField(t, logs)
 }
 
+func TestTTSSessionManagerDoesNotSpeculativelyPrepareCartesiaJobs(t *testing.T) {
+	b, synth, _, _, _ := newPlaybackTestBot(t)
+	manager := b.getTTSSessionManager()
+	defer manager.Shutdown()
+	if tts.CanStreamVoice(tts.VoiceKeyCartesiaHaeun) {
+		t.Fatal("Cartesia voice must use buffered synthesis")
+	}
+	if tts.CanSpeculativelySynthesize(tts.VoiceKeyCartesiaHaeun) {
+		t.Fatal("Cartesia voice must not allow speculative synthesis")
+	}
+
+	currentJob := &ttsIngressJob{GuildID: "guild-1", MessageID: "job-current", AuthorID: "author-1", TargetVoiceChannelID: "voice-1", VoiceKey: tts.VoiceKeyGTTSKo}
+	cartesiaJob := &ttsIngressJob{GuildID: "guild-1", MessageID: "job-cartesia-next", AuthorID: "author-2", TargetVoiceChannelID: "voice-1", VoiceKey: tts.VoiceKeyCartesiaHaeun, NormalizedText: "다음"}
+	manager.sessions = map[string]*guildTTSSession{
+		"guild-1": {
+			guildID:    "guild-1",
+			ctx:        context.Background(),
+			wakeCh:     make(chan struct{}, 1),
+			queue:      []*ttsIngressJob{cloneTTSIngressJob(cartesiaJob)},
+			currentJob: cloneTTSIngressJob(currentJob),
+			state:      ttsSessionStatePlaying,
+		},
+	}
+
+	manager.startBufferedLookahead("guild-1", currentJob)
+
+	manager.mux.Lock()
+	lookahead := manager.sessions["guild-1"].lookahead
+	manager.mux.Unlock()
+	if lookahead != nil {
+		t.Fatal("Cartesia jobs must not install speculative buffered lookahead")
+	}
+	_, _, synthCalls, _ := synth.snapshot()
+	if synthCalls != 0 {
+		t.Fatalf("expected no upstream synth request for queued Cartesia job, got %d", synthCalls)
+	}
+}
+
 func TestTTSSessionManagerBufferedLookaheadRecoversPanic(t *testing.T) {
 	b, synth, _, _, _ := newPlaybackTestBot(t)
 	manager := b.getTTSSessionManager()
