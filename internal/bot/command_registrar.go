@@ -58,7 +58,7 @@ func (b *Bot) probeCartesiaVoiceCommands(ctx context.Context) cartesiaCommandCap
 	if baseURL == "" {
 		return cartesiaCommandCapabilityUnavailable
 	}
-	request, err := http.NewRequestWithContext(ctx, http.MethodGet, baseURL+"/readyz", nil)
+	request, err := http.NewRequestWithContext(ctx, http.MethodGet, baseURL+"/readyz?refresh=1", nil)
 	if err != nil {
 		return cartesiaCommandCapabilityUnavailable
 	}

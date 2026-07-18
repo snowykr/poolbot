@@ -1137,6 +1137,9 @@ func TestProbeCartesiaVoiceCommandsUsesSafeCapabilityOutcomes(t *testing.T) {
 				if r.URL.Path != "/readyz" {
 					t.Fatalf("expected readyz path, got %q", r.URL.Path)
 				}
+				if r.URL.Query().Get("refresh") != "1" {
+					t.Fatalf("expected forced readiness refresh query, got %q", r.URL.RawQuery)
+				}
 				w.WriteHeader(test.statusCode)
 				_, _ = w.Write([]byte(test.body))
 			}))

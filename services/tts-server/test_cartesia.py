@@ -336,6 +336,24 @@ class ReadyzRouteTest(unittest.TestCase):
         self.assertEqual(response.status_code, 200)
         probe.assert_not_awaited()
 
+    def test_refresh_query_forces_cartesia_catalog_probe(self) -> None:
+        probe = AsyncMock(return_value=(True, None, None))
+        request = type(
+            "Request",
+            (),
+            {"query_params": {"voice_key": "", "refresh": "1"}},
+        )()
+        with patch.object(app, "ffmpeg_path", return_value="/usr/bin/ffmpeg"), patch.object(
+            app, "cartesia_api_key", return_value="configured-secret"
+        ), patch.object(app, "cartesia_voice_catalog_readiness", new=probe):
+            response = asyncio.run(app.readyz(request))
+
+        self.assertEqual(response.status_code, 200)
+        probe.assert_awaited_once_with(
+            "configured-secret",
+            force_refresh=True,
+        )
+
     def test_aggregate_and_legacy_readiness_payloads_are_unchanged(self) -> None:
         with patch.object(app, "ffmpeg_path", return_value="/usr/bin/ffmpeg"), patch.object(
             app, "cartesia_api_key", return_value=""

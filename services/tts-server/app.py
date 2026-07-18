@@ -1099,12 +1099,19 @@ def cartesia_api_key() -> str:
 
 async def cartesia_voice_catalog_readiness(
     api_key: str,
+    *,
+    force_refresh: bool = False,
 ) -> tuple[bool, str | None, str | None]:
     global _cartesia_readiness_cache
     key_fingerprint = hashlib.sha256(api_key.encode("utf-8")).hexdigest()
     now = time.monotonic()
     cached = _cartesia_readiness_cache
-    if cached is not None and cached[0] == key_fingerprint and now < cached[1]:
+    if (
+        not force_refresh
+        and cached is not None
+        and cached[0] == key_fingerprint
+        and now < cached[1]
+    ):
         return cached[2], cached[3], cached[4]
 
     httpx = import_module("httpx")
@@ -1496,9 +1503,15 @@ async def readyz(request: FastAPIRequest):
         ffmpeg_available = False
     api_key = cartesia_api_key()
     cartesia_configured = bool(api_key)
+    force_cartesia_refresh = (
+        request.query_params.get("refresh", "").strip().lower() in {"1", "true"}
+    )
     should_probe_cartesia = voice_key == "" or voice_key in CARTESIA_VOICE_KEYS
     cartesia_ready, cartesia_readiness_error_code, cartesia_upstream_status_class = (
-        await cartesia_voice_catalog_readiness(api_key)
+        await cartesia_voice_catalog_readiness(
+            api_key,
+            force_refresh=force_cartesia_refresh,
+        )
         if cartesia_configured and ffmpeg_available and should_probe_cartesia
         else (False, None, None)
     )
