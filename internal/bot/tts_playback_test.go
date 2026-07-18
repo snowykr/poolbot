@@ -2271,7 +2271,7 @@ func TestStreamingPlaybackSpeakingStopFailureReplacesConnectionAndKeepsQueuedJob
 		t.Fatalf("enqueue second streaming job returned error: %v", err)
 	}
 
-	awaitPlaybackFramesCount(t, conn2, 1)
+	awaitPlaybackFramesCount(t, conn2, 1+ttsPlaybackTerminalSilenceFrameCount)
 	awaitPlaybackState(t, manager, "guild-1", ttsSessionStateConnected)
 	frames1, speaking1, disconnects1 := conn1.snapshot()
 	frames2, speaking2, disconnects2 := conn2.snapshot()
