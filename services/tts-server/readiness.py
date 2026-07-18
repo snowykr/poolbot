@@ -14,14 +14,21 @@ def build_readiness_payload(
     ffmpeg_available: bool,
     cartesia_voice_keys: tuple[str, ...],
     cartesia_configured: bool,
+    cartesia_ready: bool | None = None,
 ) -> dict[str, object]:
     local_status = "ready" if ffmpeg_available else "error"
+    if cartesia_ready is None:
+        cartesia_ready = cartesia_configured
     streaming_voice_modes = {
         voice: STREAMING_VOICE_MODES[voice]
         for voice in supported_voice_keys
         if voice in STREAMING_VOICE_MODES
     }
-    cartesia_status = "ready" if cartesia_configured else "not_configured"
+    cartesia_status = (
+        "ready" if cartesia_ready
+        else "unavailable" if cartesia_configured
+        else "not_configured"
+    )
     payload: dict[str, object] = {
         "status": "ready" if ffmpeg_available else "degraded",
         "supported_voice_keys": list(supported_voice_keys),
@@ -55,7 +62,10 @@ def cartesia_readiness_error_code_for_voice(
     ffmpeg_available: bool,
     cartesia_voice_keys: tuple[str, ...],
     cartesia_configured: bool,
+    cartesia_ready: bool | None = None,
 ) -> str | None:
+    if cartesia_ready is None:
+        cartesia_ready = cartesia_configured
     if not voice_key.startswith(CARTESIA_VOICE_KEY_PREFIX):
         return None
     if voice_key not in supported_voice_keys:
@@ -64,7 +74,10 @@ def cartesia_readiness_error_code_for_voice(
         return "ffmpeg_missing"
     if voice_key in cartesia_voice_keys and not cartesia_configured:
         return "not_configured"
+    if voice_key in cartesia_voice_keys and not cartesia_ready:
+        return "provider_unavailable"
     return None
+
 
 def readiness_status_code_for_voice(
     voice_key: str,
@@ -72,11 +85,16 @@ def readiness_status_code_for_voice(
     ffmpeg_available: bool,
     cartesia_voice_keys: tuple[str, ...],
     cartesia_configured: bool,
+    cartesia_ready: bool | None = None,
 ) -> int:
+    if cartesia_ready is None:
+        cartesia_ready = cartesia_configured
     if voice_key and voice_key not in supported_voice_keys:
         return 400
     if not ffmpeg_available:
         return 503
     if voice_key in cartesia_voice_keys and not cartesia_configured:
+        return 503
+    if voice_key in cartesia_voice_keys and not cartesia_ready:
         return 503
     return 200

@@ -10,7 +10,7 @@ import unittest
 import wave
 from importlib import import_module
 from pathlib import Path
-from unittest.mock import MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 SIDECAR_DIR = Path(__file__).resolve().parent
 if str(SIDECAR_DIR) not in sys.path:
@@ -291,6 +291,24 @@ class ReadyzRouteTest(unittest.TestCase):
                     "error_class", "error_detail",
                 })
                 self.assertNotIn(b"secret", response.body)
+
+    def test_configured_but_inaccessible_catalog_is_not_advertised_ready(self) -> None:
+        with patch.object(app, "ffmpeg_path", return_value="/usr/bin/ffmpeg"), patch.object(
+            app, "cartesia_api_key", return_value="invalid-secret"
+        ), patch.object(
+            app, "cartesia_voice_catalog_ready", new=AsyncMock(return_value=False)
+        ):
+            aggregate = self.readyz("")
+            voice = self.readyz("cartesia-haeun")
+
+        aggregate_body = json.loads(aggregate.body)
+        self.assertEqual(aggregate.status_code, 200)
+        self.assertTrue(aggregate_body["cartesia"]["configured"])
+        self.assertEqual(aggregate_body["cartesia"]["status"], "unavailable")
+        self.assertEqual(voice.status_code, 503)
+        self.assertEqual(json.loads(voice.body)["code"], "provider_unavailable")
+        self.assertNotIn(b"invalid-secret", aggregate.body)
+        self.assertNotIn(b"invalid-secret", voice.body)
 
     def test_aggregate_and_legacy_readiness_payloads_are_unchanged(self) -> None:
         with patch.object(app, "ffmpeg_path", return_value="/usr/bin/ffmpeg"), patch.object(
