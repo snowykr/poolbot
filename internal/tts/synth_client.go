@@ -328,7 +328,7 @@ func (c *SynthClient) WaitReady(ctx context.Context, voiceKey string) error {
 		select {
 		case <-ctx.Done():
 			if lastErr != nil {
-				return fmt.Errorf("%w: %v", ErrSynthServiceNotReady, lastErr)
+				return errors.Join(ErrSynthServiceNotReady, lastErr)
 			}
 			return fmt.Errorf("%w: %v", ErrSynthServiceNotReady, ctx.Err())
 		case <-ticker.C:

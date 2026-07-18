@@ -130,6 +130,12 @@ func (b *Bot) ttsVoiceCommandEnabled(voiceKey string) bool {
 	return !tts.IsCartesiaVoice(voiceKey) || b.cartesiaVoiceCommandsAvailable()
 }
 
+func (b *Bot) refreshCartesiaVoiceCommands(ctx context.Context) bool {
+	enabled := b.probeCartesiaVoiceCommands(ctx) == cartesiaCommandCapabilityReady
+	b.setCartesiaVoiceCommandsEnabled(enabled)
+	return enabled
+}
+
 type commandRegistrar interface {
 	RegisterGlobalCommands(applicationID string, commands []commandSpec) ([]registeredCommand, error)
 }

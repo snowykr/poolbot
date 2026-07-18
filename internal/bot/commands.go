@@ -1180,6 +1180,11 @@ func (b *Bot) handleTTSVoiceWithContextHandle(handle commandInteractionHandle, c
 		return
 	}
 	voiceKey = tts.NormalizeVoiceKey(voiceKey)
+	if tts.IsCartesiaVoice(voiceKey) {
+		probeContext, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		b.refreshCartesiaVoiceCommands(probeContext)
+		cancel()
+	}
 	if !b.ttsVoiceCommandEnabled(voiceKey) {
 		b.followUpWithEmbedHandle(handle, "❌ 오류", "현재 사용할 수 없는 목소리입니다.", 0xED4245)
 		return

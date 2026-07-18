@@ -1233,3 +1233,18 @@ func TestCartesiaVoiceCommandSnapshotRejectsDisabledVoice(t *testing.T) {
 		t.Fatal("expected enabled snapshot to allow Cartesia voices")
 	}
 }
+
+func TestRefreshCartesiaVoiceCommandsRejectsStaleReadySnapshot(t *testing.T) {
+	bot := &Bot{}
+	bot.setCartesiaVoiceCommandsEnabled(true)
+	bot.probeCartesiaVoiceCommandsFn = func(context.Context) cartesiaCommandCapabilityOutcome {
+		return cartesiaCommandCapabilityUnavailable
+	}
+
+	if bot.refreshCartesiaVoiceCommands(context.Background()) {
+		t.Fatal("expected refreshed unavailable capability to reject Cartesia voice")
+	}
+	if bot.cartesiaVoiceCommandsAvailable() {
+		t.Fatal("expected stale ready snapshot to be cleared")
+	}
+}

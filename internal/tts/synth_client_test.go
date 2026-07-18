@@ -90,6 +90,25 @@ func TestSynthClientWaitReadyTimesOutAsNotReady(t *testing.T) {
 	}
 }
 
+func TestSynthClientWaitReadyTimeoutPreservesRetryableCartesiaError(t *testing.T) {
+	client := NewSynthClient("http://tts-server.local", time.Second, &sequenceHTTPClient{
+		responses: []*http.Response{newHTTPResponse(http.StatusServiceUnavailable,
+			`{"code":"rate_limited","error":"cartesia provider is rate limited","provider":"cartesia","retryable":true,"upstream_status_class":"http_429","error_class":"provider_rate_limited","error_detail":"cartesia provider is rate limited"}`)},
+	})
+	client.pollInterval = time.Millisecond
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Millisecond)
+	defer cancel()
+	err := client.WaitReady(ctx, VoiceKeyCartesiaHaeun)
+	if !errors.Is(err, ErrSynthServiceNotReady) {
+		t.Fatalf("expected ErrSynthServiceNotReady, got %v", err)
+	}
+	var statusErr *HTTPStatusError
+	if !errors.As(err, &statusErr) || !statusErr.cartesiaEnvelope || !statusErr.Retryable {
+		t.Fatalf("expected preserved retryable Cartesia status error, got %v", err)
+	}
+}
+
 func TestSynthClientWaitReadyAllowsEdgeVoiceImmediately(t *testing.T) {
 	var gotPath string
 	client := NewSynthClient("http://tts-server.local", time.Second, &sequenceHTTPClient{
