@@ -131,6 +131,15 @@ class CartesiaSynthesisTest(unittest.TestCase):
             self.assertEqual(body["error_class"], error_class)
             self.assertEqual(body["error_detail"], body["error"])
 
+    def test_readiness_rejection_preserves_upstream_status_class(self) -> None:
+        response = app.cartesia_readiness_error_response(
+            "provider_request_rejected", "http_413"
+        )
+        body = json.loads(response.body)
+        self.assertEqual(response.status_code, 503)
+        self.assertEqual(body["code"], "provider_request_rejected")
+        self.assertEqual(body["upstream_status_class"], "http_413")
+
     def test_unconfigured_uses_contract_without_transcript(self) -> None:
         with patch.dict(os.environ, {"CARTESIA_API_KEY": "  "}, clear=False):
             with self.assertRaises(app.LocalConfigurationError) as raised:
@@ -297,7 +306,9 @@ class ReadyzRouteTest(unittest.TestCase):
             app, "cartesia_api_key", return_value="invalid-secret"
         ), patch.object(
             app, "cartesia_voice_catalog_readiness",
-            new=AsyncMock(return_value=(False, "provider_auth_failed")),
+            new=AsyncMock(
+                return_value=(False, "provider_auth_failed", "http_403")
+            ),
         ):
             aggregate = self.readyz("")
             voice = self.readyz("cartesia-haeun")
@@ -308,6 +319,9 @@ class ReadyzRouteTest(unittest.TestCase):
         self.assertEqual(aggregate_body["cartesia"]["status"], "unavailable")
         self.assertEqual(voice.status_code, 503)
         self.assertEqual(json.loads(voice.body)["code"], "provider_auth_failed")
+        self.assertEqual(
+            json.loads(voice.body)["upstream_status_class"], "http_403"
+        )
         self.assertNotIn(b"invalid-secret", aggregate.body)
         self.assertNotIn(b"invalid-secret", voice.body)
 
