@@ -325,6 +325,16 @@ class ReadyzRouteTest(unittest.TestCase):
         self.assertNotIn(b"invalid-secret", aggregate.body)
         self.assertNotIn(b"invalid-secret", voice.body)
 
+    def test_legacy_voice_readiness_does_not_probe_cartesia(self) -> None:
+        probe = AsyncMock(return_value=(True, None, None))
+        with patch.object(app, "ffmpeg_path", return_value="/usr/bin/ffmpeg"), patch.object(
+            app, "cartesia_api_key", return_value="configured-secret"
+        ), patch.object(app, "cartesia_voice_catalog_readiness", new=probe):
+            response = self.readyz("gtts-ko")
+
+        self.assertEqual(response.status_code, 200)
+        probe.assert_not_awaited()
+
     def test_aggregate_and_legacy_readiness_payloads_are_unchanged(self) -> None:
         with patch.object(app, "ffmpeg_path", return_value="/usr/bin/ffmpeg"), patch.object(
             app, "cartesia_api_key", return_value=""

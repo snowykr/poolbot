@@ -158,6 +158,7 @@ CARTESIA_API_URL = "https://api.cartesia.ai/tts/bytes"
 CARTESIA_API_VERSION = "2026-03-01"
 CARTESIA_VOICES_API_URL = "https://api.cartesia.ai/voices"
 CARTESIA_READINESS_CACHE_TTL_SECONDS = 60.0
+CARTESIA_RETRYABLE_FAILURE_CACHE_TTL_SECONDS = 2.0
 CARTESIA_TIMEOUT = (10.0, 30.0, 30.0, 5.0)
 _cartesia_readiness_cache: tuple[str, float, bool, str | None, str | None] | None = None
 DEFAULT_HOST = "0.0.0.0"
@@ -1155,9 +1156,14 @@ async def cartesia_voice_catalog_readiness(
         error_code = "provider_unavailable"
         upstream_status_class = "transport"
 
+    cache_ttl = (
+        CARTESIA_RETRYABLE_FAILURE_CACHE_TTL_SECONDS
+        if error_code in {"rate_limited", "provider_unavailable"}
+        else CARTESIA_READINESS_CACHE_TTL_SECONDS
+    )
     _cartesia_readiness_cache = (
         key_fingerprint,
-        time.monotonic() + CARTESIA_READINESS_CACHE_TTL_SECONDS,
+        time.monotonic() + cache_ttl,
         ready,
         error_code,
         upstream_status_class,
@@ -1482,9 +1488,10 @@ async def readyz(request: FastAPIRequest):
         ffmpeg_available = False
     api_key = cartesia_api_key()
     cartesia_configured = bool(api_key)
+    should_probe_cartesia = voice_key == "" or voice_key in CARTESIA_VOICE_KEYS
     cartesia_ready, cartesia_readiness_error_code, cartesia_upstream_status_class = (
         await cartesia_voice_catalog_readiness(api_key)
-        if cartesia_configured and ffmpeg_available
+        if cartesia_configured and ffmpeg_available and should_probe_cartesia
         else (False, None, None)
     )
     status_code = readiness_status_code_for_voice(
