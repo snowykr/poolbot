@@ -39,7 +39,7 @@
 | 3B | TTS role gating | `/풀봇 tts 채팅역할` command save and hierarchy check | rejects roles the bot cannot manage; requires bot to sit higher in role hierarchy and have Manage Roles permission |
 | 3B | TTS role gating | partial config saved but incomplete | config persists when channel/bot/chat role(s) missing; remains inactive until all three are configured |
 | 3B | TTS role gating | startup reconcile restores access | on startup the bot runs per-guild reconcile to grant roles to eligible voice occupants and remove tracked grants for inactive configs |
-| 3B | TTS role gating | live role membership resync boundary | live Discord role membership changes are only reflected after a voice-state, config-change, or startup reconcile; no privileged member-intent live resync |
+| 3B | TTS role gating | live voice membership reconcile | every voice membership change revalidates the persisted TTS access config before scheduling reconcile, so stale in-memory interest state cannot suppress an active role grant; no privileged member-intent live resync |
 | 3B | TTS role gating | tracked vs manual role preservation | only bot-tracked grants are auto-removed; manually assigned chat-role holders are preserved |
 | 4A | TTS mode selection | `/풀봇 tts 봇` selects PoolBot self | selected-bot write keeps PoolBot as the active TTS bot, direct playback mode stays enabled, and later ingress/playback use self-mode revalidation |
 | 4A | TTS mode selection | `/풀봇 tts 봇` selects external bot | selected-bot write switches playback mode away from PoolBot self, cancels in-memory self-mode sessions, and disables PoolBot voice participation |

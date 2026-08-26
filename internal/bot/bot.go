@@ -1096,14 +1096,6 @@ func (b *Bot) tryHydrateAndScheduleLiveGuildTTSAccessReconcileHandle(handle live
 	if guildID == "" {
 		return
 	}
-	if b.hasInFlightGuildTTSAccessReconcile(guildID) {
-		if b.shouldHydrateDuringInFlightLiveTTSAccessReconcile(guildID) {
-			b.hydrateLiveTTSAccessVoiceStateMemberHandle(handle)
-		}
-		b.scheduleGuildTTSAccessReconcile(guildID)
-		return
-	}
-
 	shouldSchedule, shouldHydrate, err := b.shouldScheduleLiveGuildTTSAccessReconcile(guildID)
 	if err != nil {
 		logger.Warn("Failed to load TTS access config for guild %s before live voice-state reconcile; scheduling retry with backoff: %v", guildID, err)
@@ -1118,30 +1110,6 @@ func (b *Bot) tryHydrateAndScheduleLiveGuildTTSAccessReconcileHandle(handle live
 		b.hydrateLiveTTSAccessVoiceStateMemberHandle(handle)
 	}
 	b.scheduleGuildTTSAccessReconcile(guildID)
-}
-
-func (b *Bot) shouldHydrateDuringInFlightLiveTTSAccessReconcile(guildID string) bool {
-	guildID = strings.TrimSpace(guildID)
-	if guildID == "" {
-		return false
-	}
-
-	b.guildTTSAccessReconcilesMux.Lock()
-	_, inFlight := b.guildTTSAccessReconciles[guildID]
-	b.guildTTSAccessReconcilesMux.Unlock()
-	if !inFlight {
-		return false
-	}
-
-	b.ttsAccessInterestedGuildsMux.RLock()
-	interestedState := b.ttsAccessInterestedGuilds[guildID]
-	interestedReady := b.ttsAccessInterestedGuildsReady
-	b.ttsAccessInterestedGuildsMux.RUnlock()
-	if !interestedReady {
-		return true
-	}
-
-	return interestedState.configInterestStale || interestedState.hasConfig
 }
 
 func (b *Bot) hydrateLiveTTSAccessVoiceStateMemberHandle(handle liveVoiceStateHandle) {
@@ -1370,14 +1338,6 @@ func (b *Bot) handleGuildSnapshotEvent(guildID string, snapshot *discordGuild) {
 func (b *Bot) shouldScheduleLiveGuildTTSAccessReconcile(guildID string) (bool, bool, error) {
 	guildID = strings.TrimSpace(guildID)
 	if guildID == "" {
-		return false, false, nil
-	}
-
-	b.ttsAccessInterestedGuildsMux.RLock()
-	interestedState := b.ttsAccessInterestedGuilds[guildID]
-	interestedReady := b.ttsAccessInterestedGuildsReady
-	b.ttsAccessInterestedGuildsMux.RUnlock()
-	if interestedReady && !interestedState.configInterestStale && !interestedState.hasConfig && !interestedState.hasTrackedGrant {
 		return false, false, nil
 	}
 
@@ -3347,7 +3307,7 @@ func (b *Bot) computeDesiredTTSAccessMembers(ctx context.Context, guildID, exter
 		return make(map[string]*discordMember), make(map[string]struct{}), false, false, nil
 	}
 	if !b.hasOwnedDiscordState() {
-		return nil, nil, false, false, fmt.Errorf("discord state cache is unavailable for guild %s TTS reconciliation", guildID)
+		return nil, nil, false, false, fmt.Errorf("%w for guild %s", errTTSAccessCachedGuildStateUnavailable, guildID)
 	}
 
 	guild := b.ownedGuildState(guildID)
@@ -4387,19 +4347,6 @@ func (b *Bot) scheduleDelayedGuildTTSAccessReconcile(guildID string, allowTracke
 		}
 		b.scheduleGuildTTSAccessStartupReconcile(guildID)
 	}(ctx)
-}
-
-func (b *Bot) hasInFlightGuildTTSAccessReconcile(guildID string) bool {
-	guildID = strings.TrimSpace(guildID)
-	if guildID == "" {
-		return false
-	}
-
-	b.guildTTSAccessReconcilesMux.Lock()
-	defer b.guildTTSAccessReconcilesMux.Unlock()
-
-	_, exists := b.guildTTSAccessReconciles[guildID]
-	return exists
 }
 
 func (b *Bot) runGuildTTSAccessReconcile(ctx context.Context, guildID string, allowTrackedGrantCleanup bool) error {

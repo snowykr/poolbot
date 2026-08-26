@@ -1587,23 +1587,27 @@ func TestOnVoiceStateUpdateSchedulesTrackedGrantCleanupWithoutActiveTTSConfig(t 
 	}
 }
 
-func TestOnVoiceStateUpdateSkipsLivePreflightWithoutPersistedInterestAfterLoad(t *testing.T) {
+func TestOnVoiceStateUpdateChecksIncompleteConfigAfterPersistedInterestLoad(t *testing.T) {
 	b := newTestBot()
 	session := newTTSReconcileSession(t, "guild-1", nil, nil)
 	bindTestDiscordSession(b, session)
+	channelID := "tts-channel"
 	b.listAllTTSChannelConfigsFn = func() ([]*models.TTSChannel, error) {
-		channelID := "tts-channel"
 		return []*models.TTSChannel{{GuildID: "guild-1", ChannelID: &channelID, Enabled: true}}, nil
 	}
 	b.listAllTTSRoleGrantGuildIDsFn = func() ([]string, error) {
 		return nil, nil
 	}
 	b.getTTSChannelConfigFn = func(guildID string) (*models.TTSChannel, error) {
-		t.Fatalf("expected no live TTS config lookup for uninterested guild %s after persisted interest load", guildID)
-		return nil, nil
+		if guildID != "guild-1" {
+			t.Fatalf("unexpected live TTS config lookup for guild %s", guildID)
+		}
+		return &models.TTSChannel{GuildID: guildID, ChannelID: &channelID, Enabled: true}, nil
 	}
 	b.listTTSRoleGrantsFn = func(guildID string) ([]*models.TTSRoleGrant, error) {
-		t.Fatalf("expected no tracked-grant lookup for uninterested guild %s after persisted interest load", guildID)
+		if guildID != "guild-1" {
+			t.Fatalf("unexpected tracked-grant lookup for guild %s", guildID)
+		}
 		return nil, nil
 	}
 	b.getGuildMemberFn = func(guildID, userID string) (*discordMember, error) {
@@ -1624,7 +1628,35 @@ func TestOnVoiceStateUpdateSkipsLivePreflightWithoutPersistedInterestAfterLoad(t
 	b.onVoiceStateUpdate(&discordVoiceStateUpdate{VoiceState: &discordVoiceState{GuildID: "guild-1", ChannelID: "voice-1", UserID: "user-1", Member: &discordMember{User: &discordUser{ID: "user-1"}}}})
 
 	if scheduled != 0 {
-		t.Fatalf("expected incomplete persisted config without tracked grants to skip live reconcile scheduling after persisted interest load, got %d", scheduled)
+		t.Fatalf("expected incomplete config without tracked grants to skip live reconcile scheduling, got %d", scheduled)
+	}
+}
+
+func TestOnVoiceStateUpdateSchedulesActiveConfigDespiteStaleInterest(t *testing.T) {
+	b := newTestBot()
+	b.ttsAccessInterestedGuilds = map[string]ttsAccessInterestedGuildState{"guild-1": {}}
+	b.ttsAccessInterestedGuildsReady = true
+	channelID := "tts-channel"
+	externalBotUserID := "bot-holder"
+	chatRoleID := "role-chat"
+	b.getTTSChannelConfigFn = func(guildID string) (*models.TTSChannel, error) {
+		if guildID != "guild-1" {
+			t.Fatalf("unexpected TTS config lookup guild %s", guildID)
+		}
+		return &models.TTSChannel{GuildID: guildID, ChannelID: &channelID, ExternalBotUserID: &externalBotUserID, ChatRoleID: &chatRoleID, Enabled: true}, nil
+	}
+	scheduled := 0
+	b.scheduleGuildTTSAccessReconcileFn = func(guildID string) {
+		if guildID != "guild-1" {
+			t.Fatalf("unexpected reconcile guild %s", guildID)
+		}
+		scheduled++
+	}
+
+	b.onVoiceStateUpdate(&discordVoiceStateUpdate{VoiceState: &discordVoiceState{GuildID: "guild-1", ChannelID: "voice-1", UserID: "user-1"}})
+
+	if scheduled != 1 {
+		t.Fatalf("expected active config to schedule despite stale interest, got %d schedules", scheduled)
 	}
 }
 
@@ -2374,8 +2406,8 @@ func TestOnVoiceStateUpdateBurstCoalescesLookupFailureRetry(t *testing.T) {
 		b.onVoiceStateUpdate(voiceState)
 	}
 
-	if got := lookups.Load(); got != 2 {
-		t.Fatalf("expected only preflight lookup and one in-flight reconcile lookup during burst, got %d", got)
+	if got := lookups.Load(); got != 5 {
+		t.Fatalf("expected one preflight lookup per membership event plus one in-flight reconcile lookup during burst, got %d", got)
 	}
 
 	b.guildTTSAccessReconcilesMux.Lock()
@@ -3057,9 +3089,15 @@ func TestStopClearsGuildTTSAccessReconcileStateWhileQueuedRerunPending(t *testin
 func TestOnGuildCreateStartupSafeRunCoalescesLiveVoiceStateEvent(t *testing.T) {
 	b := newTestBot()
 	var liveLookups atomic.Int32
+	channelID := "tts-channel"
+	externalBotUserID := "bot-holder"
+	chatRoleID := "role-chat"
 	b.getTTSChannelConfigFn = func(guildID string) (*models.TTSChannel, error) {
+		if guildID != "guild-1" {
+			t.Fatalf("unexpected live TTS config lookup guild %s", guildID)
+		}
 		liveLookups.Add(1)
-		return nil, fmt.Errorf("live lookup should be bypassed while startup-safe reconcile is active")
+		return &models.TTSChannel{GuildID: guildID, ChannelID: &channelID, ExternalBotUserID: &externalBotUserID, ChatRoleID: &chatRoleID, Enabled: true}, nil
 	}
 
 	firstStarted := make(chan struct{})
@@ -3103,8 +3141,8 @@ func TestOnGuildCreateStartupSafeRunCoalescesLiveVoiceStateEvent(t *testing.T) {
 	}
 
 	b.onVoiceStateUpdate(&discordVoiceStateUpdate{VoiceState: &discordVoiceState{GuildID: "guild-1"}})
-	if got := liveLookups.Load(); got != 0 {
-		t.Fatalf("expected live event during startup-safe reconcile to avoid extra config lookup, got %d lookups", got)
+	if got := liveLookups.Load(); got != 1 {
+		t.Fatalf("expected live event during startup-safe reconcile to confirm active config, got %d lookups", got)
 	}
 
 	select {
@@ -5596,6 +5634,15 @@ func TestReconcileTTSAccessTreatsMissingActiveUnknownGuildAsInactiveForCleanup(t
 	}
 	if !deleted {
 		t.Fatal("expected reconcile to delete the stale tracked grant for an unknown active guild")
+	}
+}
+
+func TestComputeDesiredTTSAccessMembersClassifiesMissingStateCacheAsRetryable(t *testing.T) {
+	b := &Bot{}
+
+	_, _, _, _, err := b.computeDesiredTTSAccessMembers(context.Background(), "guild-1", "bot-holder")
+	if !stdErrors.Is(err, errTTSAccessCachedGuildStateUnavailable) {
+		t.Fatalf("expected missing state cache to be retryable, got %v", err)
 	}
 }
 
@@ -8891,7 +8938,15 @@ func TestOnVoiceStateUpdateHydratesSparseJoinWhileLiveReconcileIsInFlight(t *tes
 	b := newTestBot()
 	session := newTTSReconcileSession(t, "guild-1", nil, nil)
 	bindTestDiscordSession(b, session)
-	b.setTTSAccessGuildConfigInterest("guild-1", true)
+	channelID := "tts-channel"
+	externalBotUserID := "bot-holder"
+	chatRoleID := "role-chat"
+	b.getTTSChannelConfigFn = func(guildID string) (*models.TTSChannel, error) {
+		if guildID != "guild-1" {
+			t.Fatalf("unexpected TTS config lookup guild %s", guildID)
+		}
+		return &models.TTSChannel{GuildID: guildID, ChannelID: &channelID, ExternalBotUserID: &externalBotUserID, ChatRoleID: &chatRoleID, Enabled: true}, nil
+	}
 	if !b.tryBeginGuildTTSAccessReconcile("guild-1", true) {
 		t.Fatal("expected in-flight live reconcile state to begin")
 	}
@@ -8933,6 +8988,15 @@ func TestOnVoiceStateUpdateHydratesSparseJoinWhileStartupSafeReconcileIsInFlight
 	b := newTestBot()
 	session := newTTSReconcileSession(t, "guild-1", nil, nil)
 	bindTestDiscordSession(b, session)
+	channelID := "tts-channel"
+	externalBotUserID := "bot-holder"
+	chatRoleID := "role-chat"
+	b.getTTSChannelConfigFn = func(guildID string) (*models.TTSChannel, error) {
+		if guildID != "guild-1" {
+			t.Fatalf("unexpected TTS config lookup guild %s", guildID)
+		}
+		return &models.TTSChannel{GuildID: guildID, ChannelID: &channelID, ExternalBotUserID: &externalBotUserID, ChatRoleID: &chatRoleID, Enabled: true}, nil
+	}
 	if !b.tryBeginGuildTTSAccessReconcile("guild-1", false) {
 		t.Fatal("expected in-flight startup-safe reconcile state to begin")
 	}
@@ -8970,117 +9034,6 @@ func TestOnVoiceStateUpdateHydratesSparseJoinWhileStartupSafeReconcileIsInFlight
 	}
 }
 
-func TestShouldHydrateDuringInFlightLiveTTSAccessReconcileUsesInterestedGuildSnapshot(t *testing.T) {
-	tests := []struct {
-		name            string
-		interestedState ttsAccessInterestedGuildState
-		interestedReady bool
-		want            bool
-	}{
-		{
-			name:            "interest data not ready",
-			interestedReady: false,
-			want:            true,
-		},
-		{
-			name:            "stale config interest",
-			interestedState: ttsAccessInterestedGuildState{configInterestStale: true},
-			interestedReady: true,
-			want:            true,
-		},
-		{
-			name:            "tracked grant interest",
-			interestedState: ttsAccessInterestedGuildState{hasTrackedGrant: true},
-			interestedReady: true,
-			want:            false,
-		},
-		{
-			name:            "no tracked interest",
-			interestedReady: true,
-			want:            false,
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			for _, allowTrackedGrantCleanup := range []bool{false, true} {
-				name := "startup-safe"
-				if allowTrackedGrantCleanup {
-					name = "destructive"
-				}
-				t.Run(name, func(t *testing.T) {
-					b := newTestBot()
-					b.ttsAccessInterestedGuilds = map[string]ttsAccessInterestedGuildState{"guild-1": tt.interestedState}
-					b.ttsAccessInterestedGuildsReady = tt.interestedReady
-					if !b.tryBeginGuildTTSAccessReconcile("guild-1", allowTrackedGrantCleanup) {
-						t.Fatal("expected in-flight reconcile state to begin")
-					}
-
-					if got := b.shouldHydrateDuringInFlightLiveTTSAccessReconcile("guild-1"); got != tt.want {
-						t.Fatalf("shouldHydrateDuringInFlightLiveTTSAccessReconcile() = %t, want %t", got, tt.want)
-					}
-				})
-			}
-		})
-	}
-}
-
-func TestShouldHydrateDuringInFlightLiveTTSAccessReconcileDoesNotRaceWithFinish(t *testing.T) {
-	b := newTestBot()
-	b.ttsAccessInterestedGuilds = map[string]ttsAccessInterestedGuildState{
-		"guild-1": {hasTrackedGrant: true},
-	}
-	b.ttsAccessInterestedGuildsReady = true
-	if !b.tryBeginGuildTTSAccessReconcile("guild-1", false) {
-		t.Fatal("expected initial in-flight reconcile state to begin")
-	}
-
-	start := make(chan struct{})
-	errCh := make(chan error, 2)
-	var wg sync.WaitGroup
-	wg.Add(2)
-
-	go func() {
-		defer wg.Done()
-		<-start
-		for range 20000 {
-			_ = b.shouldHydrateDuringInFlightLiveTTSAccessReconcile("guild-1")
-			runtime.Gosched()
-		}
-	}()
-
-	go func() {
-		defer wg.Done()
-		<-start
-		for i := range 20000 {
-			if b.tryBeginGuildTTSAccessReconcile("guild-1", i%2 == 0) {
-				errCh <- fmt.Errorf("unexpected new reconcile state at iteration %d", i)
-				return
-			}
-			shouldRerun, _ := b.finishGuildTTSAccessReconcile("guild-1")
-			if !shouldRerun {
-				errCh <- fmt.Errorf("expected queued rerun at iteration %d", i)
-				return
-			}
-			runtime.Gosched()
-		}
-
-		shouldRerun, allowTrackedGrantCleanup := b.finishGuildTTSAccessReconcile("guild-1")
-		if shouldRerun || allowTrackedGrantCleanup {
-			errCh <- fmt.Errorf("expected final reconcile completion to clear state, got rerun=%t cleanup=%t", shouldRerun, allowTrackedGrantCleanup)
-		}
-	}()
-
-	close(start)
-	wg.Wait()
-	close(errCh)
-	for err := range errCh {
-		if err != nil {
-			t.Fatal(err)
-		}
-	}
-}
-
 func TestOnVoiceStateUpdateSkipsHydrationWhileTrackedGrantCleanupReconcileIsInFlight(t *testing.T) {
 	b := newTestBot()
 	session := newTTSReconcileSession(t, "guild-1", nil, nil)
@@ -9095,6 +9048,18 @@ func TestOnVoiceStateUpdateSkipsHydrationWhileTrackedGrantCleanupReconcileIsInFl
 	b.ttsAccessInterestedGuilds["guild-1"] = state
 	b.ttsAccessInterestedGuildsMux.Unlock()
 	b.ttsAccessInterestedGuildsReady = true
+	b.getTTSChannelConfigFn = func(guildID string) (*models.TTSChannel, error) {
+		if guildID != "guild-1" {
+			t.Fatalf("unexpected TTS config lookup guild %s", guildID)
+		}
+		return nil, nil
+	}
+	b.listTTSRoleGrantsFn = func(guildID string) ([]*models.TTSRoleGrant, error) {
+		if guildID != "guild-1" {
+			t.Fatalf("unexpected TTS role grant lookup guild %s", guildID)
+		}
+		return []*models.TTSRoleGrant{{GuildID: guildID, UserID: "tracked-user", RoleID: "role-chat", State: models.TTSRoleGrantStateTracked}}, nil
+	}
 	if !b.tryBeginGuildTTSAccessReconcile("guild-1", true) {
 		t.Fatal("expected in-flight tracked-grant cleanup reconcile state to begin")
 	}

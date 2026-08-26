@@ -52,6 +52,7 @@ func TestFlowMatrixCoversCurrentBehavior(t *testing.T) {
 		"selected_bot_not_self",
 		"sidecar_not_ready",
 		"ffmpeg_failure",
+		"stale in-memory interest state cannot suppress an active role grant",
 		"idle_disconnect",
 		"queued canonical-voice lookahead",
 		"rapid queued TTS burst",
