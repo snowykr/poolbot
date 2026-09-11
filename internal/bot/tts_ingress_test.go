@@ -406,14 +406,14 @@ func TestTTSNormalizeMessageContentMapsSemicolonToSpokenAlias(t *testing.T) {
 	}
 }
 
-func TestTTSNormalizeMessageContentPreservesOldDenylistPunctuationInSpeakableText(t *testing.T) {
+func TestTTSNormalizeMessageContentFiltersBlacklistedAngleBrackets(t *testing.T) {
 	b := newTestBot()
 	b.config = &config.Config{TTSDefaultVoiceKey: tts.LegacyVoiceKeyKRDefault}
 
-	normalized := b.normalizeTTSMessageContent("guild-1", &discordMessage{Content: "기호 = @ { $ & + < > ` | } 유지"})
+	normalized := b.normalizeTTSMessageContent("guild-1", &discordMessage{Content: "그러게 왜 일숙을 안했어?> <기호>"})
 
-	if normalized != "기호 = @ { $ & + < > ` | } 유지" {
-		t.Fatalf("expected old denylist punctuation to be preserved, got %q", normalized)
+	if normalized != "그러게 왜 일숙을 안했어? 기호" {
+		t.Fatalf("expected angle brackets to be filtered, got %q", normalized)
 	}
 }
 
