@@ -8984,6 +8984,54 @@ func TestOnVoiceStateUpdateHydratesSparseJoinWhileLiveReconcileIsInFlight(t *tes
 	}
 }
 
+func TestOnVoiceStateUpdateRefreshesStaleRoleCacheBeforeLiveReconcile(t *testing.T) {
+	b := newTestBot()
+	channelID := "tts-channel"
+	externalBotUserID := "bot-holder"
+	chatRoleID := "role-chat"
+	userID := "listener"
+	session := newTTSReconcileSession(t, "guild-1", []*discordMember{
+		{GuildID: "guild-1", User: &discordUser{ID: externalBotUserID, Bot: true}, Roles: []string{"role-bot"}},
+		{GuildID: "guild-1", User: &discordUser{ID: userID}, Roles: []string{chatRoleID}},
+	}, nil)
+	bindTestDiscordSession(b, session)
+	b.getTTSChannelConfigFn = func(guildID string) (*models.TTSChannel, error) {
+		if guildID != "guild-1" {
+			t.Fatalf("unexpected TTS config lookup guild %s", guildID)
+		}
+		return &models.TTSChannel{GuildID: guildID, ChannelID: &channelID, ExternalBotUserID: &externalBotUserID, ChatRoleID: &chatRoleID, Enabled: true}, nil
+	}
+	hydrationCalls := 0
+	b.getGuildMemberFn = func(guildID, actualUserID string) (*discordMember, error) {
+		hydrationCalls++
+		if guildID != "guild-1" || actualUserID != userID {
+			t.Fatalf("unexpected fresh member lookup: %s/%s", guildID, actualUserID)
+		}
+		return &discordMember{GuildID: guildID, User: &discordUser{ID: actualUserID}}, nil
+	}
+	b.scheduleGuildTTSAccessReconcileFn = func(guildID string) {
+		if guildID != "guild-1" {
+			t.Fatalf("unexpected reconcile schedule for guild %s", guildID)
+		}
+	}
+
+	b.onVoiceStateUpdate(&discordVoiceStateUpdate{
+		VoiceState:   &discordVoiceState{GuildID: "guild-1", UserID: userID, ChannelID: "voice-1", Member: &discordMember{User: &discordUser{ID: userID}}},
+		BeforeUpdate: &discordVoiceState{GuildID: "guild-1", UserID: userID},
+	})
+
+	if hydrationCalls != 1 {
+		t.Fatalf("expected one fresh member lookup, got %d", hydrationCalls)
+	}
+	member, err := session.State.Member("guild-1", userID)
+	if err != nil || member == nil {
+		t.Fatalf("expected refreshed cached member, got member=%+v err=%v", member, err)
+	}
+	if memberHasRole(member, chatRoleID) {
+		t.Fatalf("expected stale chat role to be replaced by fresh member state, got %+v", member)
+	}
+}
+
 func TestOnVoiceStateUpdateHydratesSparseJoinWhileStartupSafeReconcileIsInFlight(t *testing.T) {
 	b := newTestBot()
 	session := newTTSReconcileSession(t, "guild-1", nil, nil)

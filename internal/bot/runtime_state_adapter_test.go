@@ -589,6 +589,28 @@ func TestDisgoRuntimeGuildRolesUsesRESTWhenRoleCacheIsPartial(t *testing.T) {
 	}
 }
 
+func TestDisgoRuntimeGuildMemberFreshBypassesMemberCache(t *testing.T) {
+	caches := disgocache.New(disgocache.WithCaches(disgocache.FlagMembers))
+	caches.AddMember(disgodiscord.Member{GuildID: snowflake.ID(321), User: disgodiscord.User{ID: snowflake.ID(654), Username: "listener"}, RoleIDs: []snowflake.ID{snowflake.ID(777)}})
+	fakeClient := &stubDisgoRESTClient{memberResponse: &disgodiscord.Member{GuildID: snowflake.ID(321), User: disgodiscord.User{ID: snowflake.ID(654), Username: "listener"}}}
+	runtime := newDisgoRuntime(&disgobot.Client{Caches: caches, Rest: disgorest.New(fakeClient)})
+	freshRuntime, ok := runtime.(discordFreshGuildMemberRuntime)
+	if !ok {
+		t.Fatal("expected disgo runtime to support fresh member hydration")
+	}
+
+	member, err := freshRuntime.GuildMemberFresh("321", "654")
+	if err != nil {
+		t.Fatalf("GuildMemberFresh returned error: %v", err)
+	}
+	if member == nil || member.User == nil || member.User.ID != "654" {
+		t.Fatalf("unexpected fresh member: %+v", member)
+	}
+	if len(member.Roles) != 0 {
+		t.Fatalf("expected fresh REST member to bypass cached roles, got %+v", member.Roles)
+	}
+}
+
 func TestDisgoRuntimeGuildRolesUsesCacheWhenRESTUnavailable(t *testing.T) {
 	caches := disgocache.New(disgocache.WithCaches(disgocache.FlagRoles))
 	caches.AddRole(disgodiscord.Role{ID: snowflake.ID(321), GuildID: snowflake.ID(321), Name: "@everyone", Permissions: disgodiscord.PermissionViewChannel})

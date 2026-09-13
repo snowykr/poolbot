@@ -12,11 +12,14 @@ const (
 	ttsLogEventAdmission = "tts_admission"
 	ttsLogEventPlayback  = "tts_playback"
 	ttsLogEventSession   = "tts_session"
+	ttsLogEventAccess    = "tts_access"
 
-	ttsLogOutcomeAccept  = "accept"
-	ttsLogOutcomeDrop    = "drop"
-	ttsLogOutcomeSuccess = "success"
-	ttsLogOutcomeFailure = "failure"
+	ttsLogOutcomeAccept    = "accept"
+	ttsLogOutcomeDrop      = "drop"
+	ttsLogOutcomeSuccess   = "success"
+	ttsLogOutcomeFailure   = "failure"
+	ttsLogOutcomeScheduled = "scheduled"
+	ttsLogOutcomeSkipped   = "skipped"
 
 	ttsLogReasonAccepted                 = "accepted"
 	ttsLogReasonQueueFull                = "queue_full"
@@ -48,6 +51,16 @@ const (
 	ttsLogReasonSendFailure              = "send_failure"
 	ttsLogReasonDisconnectFailure        = "disconnect_failure"
 	ttsLogReasonPlaybackCanceled         = "playback_canceled"
+	ttsLogReasonVoiceMembershipChanged   = "voice_membership_changed"
+	ttsLogReasonConfigLookupFailed       = "config_lookup_failed"
+	ttsLogReasonConfigInactive           = "config_inactive"
+	ttsLogReasonMemberHydrated           = "member_hydrated"
+	ttsLogReasonCandidateSnapshot        = "candidate_snapshot"
+	ttsLogReasonManualRoleAlreadyPresent = "manual_role_already_present"
+	ttsLogReasonRoleAddAttempt           = "role_add_attempt"
+	ttsLogReasonRoleAddSuccess           = "role_add_success"
+	ttsLogReasonRoleAddFailure           = "role_add_failure"
+	ttsLogReasonReconcileCompleted       = "reconcile_completed"
 	ttsLogReasonUnknown                  = "unknown"
 
 	ttsLogLevelDebug ttsLogLevel = iota
@@ -105,6 +118,48 @@ func ttsIngressMessageLogFields(handle ttsIngressMessageHandle) map[string]strin
 		fields["author_id"] = authorID
 	}
 	return fields
+}
+
+func ttsAccessVoiceStateLogFields(handle liveVoiceStateHandle) map[string]string {
+	return map[string]string{
+		"current_voice_channel_id":  strings.TrimSpace(handle.currentChannelID),
+		"guild_id":                  strings.TrimSpace(handle.guildID),
+		"membership_changed":        fmt.Sprintf("%t", handle.membershipChanged),
+		"previous_voice_channel_id": strings.TrimSpace(handle.previousChannelID),
+		"user_id":                   strings.TrimSpace(handle.userID),
+	}
+}
+
+func ttsAccessReconcileLogFields(guildID, externalBotUserID, chatRoleID string, desiredMembers map[string]*discordMember, unresolvedDesiredMemberCount int, desiredMemberResolutionIncomplete bool) map[string]string {
+	desiredUserIDs := make([]string, 0, len(desiredMembers))
+	for userID := range desiredMembers {
+		userID = strings.TrimSpace(userID)
+		if userID != "" {
+			desiredUserIDs = append(desiredUserIDs, userID)
+		}
+	}
+	sort.Strings(desiredUserIDs)
+
+	return map[string]string{
+		"chat_role_id":                         strings.TrimSpace(chatRoleID),
+		"desired_member_count":                 fmt.Sprintf("%d", len(desiredUserIDs)),
+		"desired_member_resolution_incomplete": fmt.Sprintf("%t", desiredMemberResolutionIncomplete),
+		"desired_user_ids":                     strings.Join(desiredUserIDs, ","),
+		"external_bot_user_id":                 strings.TrimSpace(externalBotUserID),
+		"guild_id":                             strings.TrimSpace(guildID),
+		"unresolved_desired_member_count":      fmt.Sprintf("%d", unresolvedDesiredMemberCount),
+	}
+}
+
+func ttsAccessRoleLogFields(guildID, userID, roleID, grantState, memberResolution string, extras map[string]string) map[string]string {
+	fields := map[string]string{
+		"chat_role_id":      strings.TrimSpace(roleID),
+		"grant_state":       strings.TrimSpace(grantState),
+		"guild_id":          strings.TrimSpace(guildID),
+		"member_resolution": strings.TrimSpace(memberResolution),
+		"user_id":           strings.TrimSpace(userID),
+	}
+	return mergeTTSLogFields(fields, extras)
 }
 
 func ttsSessionLogFields(guildID string, session *guildTTSSession) map[string]string {

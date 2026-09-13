@@ -1098,17 +1098,20 @@ func (b *Bot) tryHydrateAndScheduleLiveGuildTTSAccessReconcileHandle(handle live
 	}
 	shouldSchedule, shouldHydrate, err := b.shouldScheduleLiveGuildTTSAccessReconcile(guildID)
 	if err != nil {
+		logTTSEvent(ttsLogLevelWarn, ttsLogEventAccess, ttsLogOutcomeFailure, ttsLogReasonConfigLookupFailed, mergeTTSLogFields(ttsAccessVoiceStateLogFields(handle), ttsLogErrorDiagnosticFields(err)))
 		logger.Warn("Failed to load TTS access config for guild %s before live voice-state reconcile; scheduling retry with backoff: %v", guildID, err)
 		b.scheduleGuildTTSAccessReconcile(guildID)
 		return
 	}
 	if !shouldSchedule {
+		logTTSEvent(ttsLogLevelDebug, ttsLogEventAccess, ttsLogOutcomeSkipped, ttsLogReasonConfigInactive, ttsAccessVoiceStateLogFields(handle))
 		return
 	}
 
 	if shouldHydrate {
 		b.hydrateLiveTTSAccessVoiceStateMemberHandle(handle)
 	}
+	logTTSEvent(ttsLogLevelInfo, ttsLogEventAccess, ttsLogOutcomeScheduled, ttsLogReasonVoiceMembershipChanged, ttsAccessVoiceStateLogFields(handle))
 	b.scheduleGuildTTSAccessReconcile(guildID)
 }
 
@@ -1123,20 +1126,6 @@ func (b *Bot) hydrateLiveTTSAccessVoiceStateMemberHandle(handle liveVoiceStateHa
 	if !b.hasOwnedDiscordState() {
 		return
 	}
-	if member := b.ownedGuildMemberState(guildID, userID); memberHasAssignedRoles(member) {
-		return
-	}
-
-	fallbackMember := cloneVoiceStateMember(handle.member, guildID)
-	if memberHasAssignedRoles(fallbackMember) {
-		if err := b.cacheOwnedGuildMemberState(guildID, fallbackMember); err != nil {
-			logger.Warn("Failed to seed live TTS voice-state member %s in guild %s from event snapshot: %v", userID, guildID, err)
-		}
-		return
-	}
-	if fallbackMember != nil && !hasResolvedVoiceStateMemberIdentity(fallbackMember) {
-		return
-	}
 
 	var hydratedMember *discordMember
 	var err error
@@ -1146,6 +1135,8 @@ func (b *Bot) hydrateLiveTTSAccessVoiceStateMemberHandle(handle liveVoiceStateHa
 		runtime := b.resolveDiscordRuntime()
 		if runtime == nil {
 			err = fmt.Errorf("discord runtime is unavailable")
+		} else if freshRuntime, ok := runtime.(discordFreshGuildMemberRuntime); ok {
+			hydratedMember, err = freshRuntime.GuildMemberFresh(guildID, userID)
 		} else {
 			hydratedMember, err = runtime.GuildMember(guildID, userID)
 		}
@@ -1161,7 +1152,9 @@ func (b *Bot) hydrateLiveTTSAccessVoiceStateMemberHandle(handle liveVoiceStateHa
 	}
 	if err := b.cacheOwnedGuildMemberState(guildID, hydratedMember); err != nil {
 		logger.Warn("Failed to cache hydrated live TTS voice-state member %s in guild %s: %v", userID, guildID, err)
+		return
 	}
+	logTTSEvent(ttsLogLevelInfo, ttsLogEventAccess, ttsLogOutcomeSuccess, ttsLogReasonMemberHydrated, ttsAccessVoiceStateLogFields(handle))
 }
 
 func (b *Bot) disconnectTTSSessionIfBotLeftAloneHandle(handle liveVoiceStateHandle) {
@@ -2546,6 +2539,9 @@ func (b *Bot) reconcileGuildTTSAccessWithContextAndSkipSet(ctx context.Context, 
 				return err
 			}
 		}
+		if active {
+			logTTSEvent(ttsLogLevelInfo, ttsLogEventAccess, ttsLogOutcomeSuccess, ttsLogReasonCandidateSnapshot, ttsAccessReconcileLogFields(guildID, externalBotUserID, chatRoleID, desiredMembers, len(unresolvedDesiredUsers), desiredMemberResolutionIncomplete))
+		}
 	}
 
 	desiredUsers := make(map[string]struct{}, len(desiredMembers))
@@ -2726,6 +2722,9 @@ func (b *Bot) reconcileGuildTTSAccessWithContextAndSkipSet(ctx context.Context, 
 			}
 
 			if !unresolved && member != nil && memberHasRole(member, chatRoleID) {
+				if existingGrant == nil {
+					logTTSEvent(ttsLogLevelInfo, ttsLogEventAccess, ttsLogOutcomeSkipped, ttsLogReasonManualRoleAlreadyPresent, ttsAccessRoleLogFields(guildID, userID, chatRoleID, "", "resolved", nil))
+				}
 				shouldPromoteExistingRoleGrant := existingGrant != nil &&
 					(existingGrant.State == models.TTSRoleGrantStatePending ||
 						existingGrant.State == models.TTSRoleGrantStateIntentOnly ||
@@ -2764,7 +2763,13 @@ func (b *Bot) reconcileGuildTTSAccessWithContextAndSkipSet(ctx context.Context, 
 			if err := ctx.Err(); err != nil {
 				return err
 			}
+			memberResolution := "resolved"
+			if unresolved {
+				memberResolution = "unresolved"
+			}
+			logTTSEvent(ttsLogLevelInfo, ttsLogEventAccess, ttsLogOutcomeScheduled, ttsLogReasonRoleAddAttempt, ttsAccessRoleLogFields(guildID, userID, chatRoleID, existingGrant.State, memberResolution, nil))
 			if err := b.addMemberRole(guildID, userID, chatRoleID); err != nil {
+				logTTSEvent(ttsLogLevelWarn, ttsLogEventAccess, ttsLogOutcomeFailure, ttsLogReasonRoleAddFailure, ttsAccessRoleLogFields(guildID, userID, chatRoleID, existingGrant.State, memberResolution, ttsLogErrorDiagnosticFields(err)))
 				logger.Warn("Failed to add TTS chat role %s to user %s in guild %s during reconcile: %v", chatRoleID, userID, guildID, err)
 				if shouldPreservePendingTTSRoleGrantOnAddError(err) && retryableAddErr == nil {
 					retryableAddErr = &retryableTTSRoleGrantAddError{guildID: guildID, err: err}
@@ -2813,6 +2818,7 @@ func (b *Bot) reconcileGuildTTSAccessWithContextAndSkipSet(ctx context.Context, 
 				}
 				continue
 			}
+			logTTSEvent(ttsLogLevelInfo, ttsLogEventAccess, ttsLogOutcomeSuccess, ttsLogReasonRoleAddSuccess, ttsAccessRoleLogFields(guildID, userID, chatRoleID, existingGrant.State, memberResolution, nil))
 			if unresolved {
 				if existingGrant == nil || existingGrant.State == models.TTSRoleGrantStateIntentOnly || existingGrant.State == models.TTSRoleGrantStateUnconfirmed {
 					if err := b.upsertTTSRoleGrant(&models.TTSRoleGrant{GuildID: guildID, UserID: userID, RoleID: chatRoleID, State: models.TTSRoleGrantStateAppliedUnconfirmed}); err != nil {
@@ -3002,6 +3008,9 @@ func (b *Bot) reconcileGuildTTSAccessWithContextAndSkipSet(ctx context.Context, 
 	}
 	if active && desiredMemberResolutionIncomplete && shouldRetryIncompleteTTSAccessMemberResolution(ctx) {
 		return &retryableTTSAccessMemberResolutionError{guildID: guildID}
+	}
+	if active {
+		logTTSEvent(ttsLogLevelInfo, ttsLogEventAccess, ttsLogOutcomeSuccess, ttsLogReasonReconcileCompleted, ttsAccessReconcileLogFields(guildID, externalBotUserID, chatRoleID, desiredMembers, len(unresolvedDesiredUsers), desiredMemberResolutionIncomplete))
 	}
 
 	return nil
@@ -4226,10 +4235,6 @@ func memberNick(member *discordMember) string {
 
 func memberUserIsBot(member *discordMember) bool {
 	return userIsBot(memberUser(member))
-}
-
-func hasResolvedVoiceStateMemberIdentity(member *discordMember) bool {
-	return memberHasIdentity(member)
 }
 
 func memberHasRole(member *discordMember, roleID string) bool {
