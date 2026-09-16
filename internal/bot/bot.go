@@ -1150,7 +1150,7 @@ func (b *Bot) hydrateLiveTTSAccessVoiceStateMemberHandle(handle liveVoiceStateHa
 		return nil
 	}
 	if hydratedMember == nil || !memberHasIdentity(hydratedMember) {
-		return fmt.Errorf("Discord returned an invalid member for live TTS access refresh in guild %s user %s", guildID, userID)
+		return fmt.Errorf("discord returned an invalid member for live TTS access refresh in guild %s user %s", guildID, userID)
 	}
 	if err := b.cacheOwnedGuildMemberState(guildID, hydratedMember); err != nil {
 		logger.Warn("Failed to cache hydrated live TTS voice-state member %s in guild %s: %v", userID, guildID, err)

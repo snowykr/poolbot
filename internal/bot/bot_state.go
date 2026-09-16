@@ -155,7 +155,6 @@ type Bot struct {
 	bulkDeleteMessagesTargetFn                               func(channel cleanupChannelTarget, messageIDs []string) error
 	bulkDeleteMessagesFn                                     func(channelID string, messageIDs []string) error
 	timerNowFn                                               func() time.Time
-	ttsAccessMemberRefreshNowFn                              func() time.Time
 	cleanupNowFn                                             func() time.Time
 	cleanupWaitFn                                            func(ctx context.Context, delay time.Duration) bool
 	afterInactiveStartupDelayComputedFn                      func(taskKey string, task *CleanupTask, delay time.Duration)
