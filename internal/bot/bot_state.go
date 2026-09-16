@@ -26,6 +26,8 @@ type Bot struct {
 	cleanupTasksMux                  sync.RWMutex
 	guildTTSAccessReconciles         map[string]*guildTTSAccessReconcileState
 	guildTTSAccessReconcilesMux      sync.Mutex
+	liveTTSAccessMemberRefreshes     map[liveTTSAccessMemberRefreshKey]time.Time
+	liveTTSAccessMemberRefreshesMux  sync.Mutex
 	ttsAccessInterestedGuilds        map[string]ttsAccessInterestedGuildState
 	ttsAccessInterestedGuildsReady   bool
 	ttsAccessInterestedGuildsMux     sync.RWMutex
@@ -153,6 +155,7 @@ type Bot struct {
 	bulkDeleteMessagesTargetFn                               func(channel cleanupChannelTarget, messageIDs []string) error
 	bulkDeleteMessagesFn                                     func(channelID string, messageIDs []string) error
 	timerNowFn                                               func() time.Time
+	ttsAccessMemberRefreshNowFn                              func() time.Time
 	cleanupNowFn                                             func() time.Time
 	cleanupWaitFn                                            func(ctx context.Context, delay time.Duration) bool
 	afterInactiveStartupDelayComputedFn                      func(taskKey string, task *CleanupTask, delay time.Duration)

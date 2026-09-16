@@ -9019,9 +9019,13 @@ func TestOnVoiceStateUpdateRefreshesStaleRoleCacheBeforeLiveReconcile(t *testing
 		VoiceState:   &discordVoiceState{GuildID: "guild-1", UserID: userID, ChannelID: "voice-1", Member: &discordMember{User: &discordUser{ID: userID}}},
 		BeforeUpdate: &discordVoiceState{GuildID: "guild-1", UserID: userID},
 	})
+	b.onVoiceStateUpdate(&discordVoiceStateUpdate{
+		VoiceState:   &discordVoiceState{GuildID: "guild-1", UserID: userID, ChannelID: "voice-2", Member: &discordMember{User: &discordUser{ID: userID}}},
+		BeforeUpdate: &discordVoiceState{GuildID: "guild-1", UserID: userID, ChannelID: "voice-1"},
+	})
 
 	if hydrationCalls != 1 {
-		t.Fatalf("expected one fresh member lookup, got %d", hydrationCalls)
+		t.Fatalf("expected one coalesced fresh member lookup, got %d", hydrationCalls)
 	}
 	member, err := session.State.Member("guild-1", userID)
 	if err != nil || member == nil {
@@ -9029,6 +9033,26 @@ func TestOnVoiceStateUpdateRefreshesStaleRoleCacheBeforeLiveReconcile(t *testing
 	}
 	if memberHasRole(member, chatRoleID) {
 		t.Fatalf("expected stale chat role to be replaced by fresh member state, got %+v", member)
+	}
+}
+
+func TestLiveTTSAccessMemberRefreshCooldownBoundsRepeatedVoiceEvents(t *testing.T) {
+	b := newTestBot()
+	now := time.Date(2026, time.September, 16, 12, 0, 0, 0, time.UTC)
+	b.ttsAccessMemberRefreshNowFn = func() time.Time { return now }
+
+	if !b.beginLiveTTSAccessMemberRefresh("guild-1", "listener") {
+		t.Fatal("expected initial live member refresh to proceed")
+	}
+	if b.beginLiveTTSAccessMemberRefresh("guild-1", "listener") {
+		t.Fatal("expected repeated live member refresh during cooldown to be coalesced")
+	}
+	if !b.beginLiveTTSAccessMemberRefresh("guild-1", "other-listener") {
+		t.Fatal("expected independent user refresh to proceed")
+	}
+	now = now.Add(liveTTSAccessMemberRefreshCooldown)
+	if !b.beginLiveTTSAccessMemberRefresh("guild-1", "listener") {
+		t.Fatal("expected refresh after cooldown to proceed")
 	}
 }
 

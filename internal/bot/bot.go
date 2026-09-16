@@ -314,6 +314,7 @@ func newBotWithBackend(ctx context.Context, cancel context.CancelFunc, cfg *conf
 		cleanupTasks:                  make(map[string]*CleanupTask),
 		cleanupTaskStops:              make(map[string]int),
 		guildTTSAccessReconciles:      make(map[string]*guildTTSAccessReconcileState),
+		liveTTSAccessMemberRefreshes:  make(map[liveTTSAccessMemberRefreshKey]time.Time),
 		ttsAccessInterestedGuilds:     make(map[string]ttsAccessInterestedGuildState),
 		inactiveStartupRestores:       make(map[string]*inactiveStartupRestoreState),
 		messageCreateRecoveries:       make(map[string]*messageCreateRecoveryState),
@@ -1126,6 +1127,9 @@ func (b *Bot) hydrateLiveTTSAccessVoiceStateMemberHandle(handle liveVoiceStateHa
 	if !b.hasOwnedDiscordState() {
 		return
 	}
+	if !b.beginLiveTTSAccessMemberRefresh(guildID, userID) {
+		return
+	}
 
 	var hydratedMember *discordMember
 	var err error
@@ -1155,6 +1159,46 @@ func (b *Bot) hydrateLiveTTSAccessVoiceStateMemberHandle(handle liveVoiceStateHa
 		return
 	}
 	logTTSEvent(ttsLogLevelInfo, ttsLogEventAccess, ttsLogOutcomeSuccess, ttsLogReasonMemberHydrated, ttsAccessVoiceStateLogFields(handle))
+}
+
+const liveTTSAccessMemberRefreshCooldown = time.Second
+
+type liveTTSAccessMemberRefreshKey struct {
+	guildID string
+	userID  string
+}
+
+func (b *Bot) beginLiveTTSAccessMemberRefresh(guildID, userID string) bool {
+	if b == nil {
+		return false
+	}
+	guildID = strings.TrimSpace(guildID)
+	userID = strings.TrimSpace(userID)
+	if guildID == "" || userID == "" {
+		return false
+	}
+
+	now := time.Now()
+	if b.ttsAccessMemberRefreshNowFn != nil {
+		now = b.ttsAccessMemberRefreshNowFn()
+	}
+	key := liveTTSAccessMemberRefreshKey{guildID: guildID, userID: userID}
+	b.liveTTSAccessMemberRefreshesMux.Lock()
+	defer b.liveTTSAccessMemberRefreshesMux.Unlock()
+
+	if b.liveTTSAccessMemberRefreshes == nil {
+		b.liveTTSAccessMemberRefreshes = make(map[liveTTSAccessMemberRefreshKey]time.Time)
+	}
+	for staleKey, refreshedAt := range b.liveTTSAccessMemberRefreshes {
+		if now.Sub(refreshedAt) >= liveTTSAccessMemberRefreshCooldown {
+			delete(b.liveTTSAccessMemberRefreshes, staleKey)
+		}
+	}
+	if refreshedAt, ok := b.liveTTSAccessMemberRefreshes[key]; ok && now.Sub(refreshedAt) < liveTTSAccessMemberRefreshCooldown {
+		return false
+	}
+	b.liveTTSAccessMemberRefreshes[key] = now
+	return true
 }
 
 func (b *Bot) disconnectTTSSessionIfBotLeftAloneHandle(handle liveVoiceStateHandle) {
