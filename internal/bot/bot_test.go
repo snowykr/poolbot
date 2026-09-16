@@ -8782,6 +8782,9 @@ func TestOnVoiceStateUpdateHydratesSparseRolelessJoinForImmediateGrant(t *testin
 		return &discordMember{GuildID: guildID, User: &discordUser{ID: userID}, Roles: nil}, nil
 	}
 	b.scheduleGuildTTSAccessReconcileFn = func(guildID string) {
+		if err := b.refreshPendingLiveTTSAccessMembers(guildID); err != nil {
+			t.Fatalf("live member refresh returned error: %v", err)
+		}
 		if err := b.reconcileGuildTTSAccess(guildID); err != nil {
 			t.Fatalf("live hydrated reconcile returned error: %v", err)
 		}
@@ -8835,6 +8838,9 @@ func TestOnVoiceStateUpdateHydratesSparseManualGrantWithoutClaimingOwnership(t *
 		return setSessionMemberRole(state.session, guildID, userID, roleID, true)
 	}
 	b.scheduleGuildTTSAccessReconcileFn = func(guildID string) {
+		if err := b.refreshPendingLiveTTSAccessMembers(guildID); err != nil {
+			t.Fatalf("live member refresh returned error: %v", err)
+		}
 		if err := b.reconcileGuildTTSAccess(guildID); err != nil {
 			t.Fatalf("live hydrated manual-grant reconcile returned error: %v", err)
 		}
@@ -8972,11 +8978,17 @@ func TestOnVoiceStateUpdateHydratesSparseJoinWhileLiveReconcileIsInFlight(t *tes
 		BeforeUpdate: &discordVoiceState{GuildID: "guild-1", UserID: "roleless-listener", ChannelID: ""},
 	})
 
-	if hydrationCalls != 1 {
-		t.Fatalf("expected one in-flight live hydration lookup, got %d", hydrationCalls)
+	if hydrationCalls != 0 {
+		t.Fatalf("gateway callback must not perform in-flight hydration lookup, got %d", hydrationCalls)
 	}
 	if scheduleCalls != 1 {
 		t.Fatalf("expected one queued live reconcile schedule, got %d", scheduleCalls)
+	}
+	if err := b.refreshPendingLiveTTSAccessMembers("guild-1"); err != nil {
+		t.Fatalf("queued in-flight hydration returned error: %v", err)
+	}
+	if hydrationCalls != 1 {
+		t.Fatalf("expected one in-flight worker hydration lookup, got %d", hydrationCalls)
 	}
 	member, err := session.State.Member("guild-1", "roleless-listener")
 	if err != nil || member == nil {
@@ -9024,8 +9036,14 @@ func TestOnVoiceStateUpdateRefreshesStaleRoleCacheBeforeLiveReconcile(t *testing
 		BeforeUpdate: &discordVoiceState{GuildID: "guild-1", UserID: userID, ChannelID: "voice-1"},
 	})
 
+	if hydrationCalls != 0 {
+		t.Fatalf("gateway callback must not perform fresh member lookup, got %d", hydrationCalls)
+	}
+	if err := b.refreshPendingLiveTTSAccessMembers("guild-1"); err != nil {
+		t.Fatalf("queued fresh member refresh returned error: %v", err)
+	}
 	if hydrationCalls != 1 {
-		t.Fatalf("expected one coalesced fresh member lookup, got %d", hydrationCalls)
+		t.Fatalf("expected one coalesced fresh member lookup in reconcile worker, got %d", hydrationCalls)
 	}
 	member, err := session.State.Member("guild-1", userID)
 	if err != nil || member == nil {
@@ -9036,23 +9054,84 @@ func TestOnVoiceStateUpdateRefreshesStaleRoleCacheBeforeLiveReconcile(t *testing
 	}
 }
 
-func TestLiveTTSAccessMemberRefreshCooldownBoundsRepeatedVoiceEvents(t *testing.T) {
+func TestOnVoiceStateUpdateQueuesSlowLiveMemberRefreshOutsideGatewayCallback(t *testing.T) {
 	b := newTestBot()
-	now := time.Date(2026, time.September, 16, 12, 0, 0, 0, time.UTC)
-	b.ttsAccessMemberRefreshNowFn = func() time.Time { return now }
+	channelID := "tts-channel"
+	externalBotUserID := "bot-holder"
+	chatRoleID := "role-chat"
+	userID := "listener"
+	session := newTTSReconcileSession(t, "guild-1", nil, nil)
+	bindTestDiscordSession(b, session)
+	b.getTTSChannelConfigFn = func(guildID string) (*models.TTSChannel, error) {
+		return &models.TTSChannel{GuildID: guildID, ChannelID: &channelID, ExternalBotUserID: &externalBotUserID, ChatRoleID: &chatRoleID, Enabled: true}, nil
+	}
+	started := make(chan struct{}, 1)
+	release := make(chan struct{})
+	var hydrationCalls atomic.Int32
+	b.getGuildMemberFn = func(guildID, actualUserID string) (*discordMember, error) {
+		hydrationCalls.Add(1)
+		started <- struct{}{}
+		<-release
+		return &discordMember{GuildID: guildID, User: &discordUser{ID: actualUserID}}, nil
+	}
 
-	if !b.beginLiveTTSAccessMemberRefresh("guild-1", "listener") {
-		t.Fatal("expected initial live member refresh to proceed")
+	done := make(chan struct{})
+	go func() {
+		b.onVoiceStateUpdate(&discordVoiceStateUpdate{
+			VoiceState:   &discordVoiceState{GuildID: "guild-1", UserID: userID, ChannelID: "voice-1", Member: &discordMember{User: &discordUser{ID: userID}}},
+			BeforeUpdate: &discordVoiceState{GuildID: "guild-1", UserID: userID},
+		})
+		close(done)
+	}()
+
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		close(release)
+		t.Fatal("voice-state callback blocked on fresh member hydration")
 	}
-	if b.beginLiveTTSAccessMemberRefresh("guild-1", "listener") {
-		t.Fatal("expected repeated live member refresh during cooldown to be coalesced")
+	select {
+	case <-started:
+	case <-time.After(time.Second):
+		close(release)
+		t.Fatal("expected reconcile worker to start fresh member hydration")
 	}
-	if !b.beginLiveTTSAccessMemberRefresh("guild-1", "other-listener") {
-		t.Fatal("expected independent user refresh to proceed")
+
+	b.onVoiceStateUpdate(&discordVoiceStateUpdate{
+		VoiceState:   &discordVoiceState{GuildID: "guild-1", UserID: userID, ChannelID: "voice-2", Member: &discordMember{User: &discordUser{ID: userID}}},
+		BeforeUpdate: &discordVoiceState{GuildID: "guild-1", UserID: userID, ChannelID: "voice-1"},
+	})
+	close(release)
+
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		b.guildTTSAccessReconcilesMux.Lock()
+		_, active := b.guildTTSAccessReconciles["guild-1"]
+		b.guildTTSAccessReconcilesMux.Unlock()
+		if !active {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
-	now = now.Add(liveTTSAccessMemberRefreshCooldown)
-	if !b.beginLiveTTSAccessMemberRefresh("guild-1", "listener") {
-		t.Fatal("expected refresh after cooldown to proceed")
+	if got := hydrationCalls.Load(); got != 1 {
+		t.Fatalf("expected overlapping voice-state events to share one live member refresh, got %d", got)
+	}
+}
+
+func TestQueuedLiveTTSAccessMemberRefreshCoalescesRepeatedVoiceEvents(t *testing.T) {
+	b := newTestBot()
+	b.queueLiveTTSAccessMemberRefresh(liveVoiceStateHandle{guildID: "guild-1", userID: "listener", currentChannelID: "voice-1"})
+	b.queueLiveTTSAccessMemberRefresh(liveVoiceStateHandle{guildID: "guild-1", userID: "listener", previousChannelID: "voice-1", currentChannelID: "voice-2"})
+	b.queueLiveTTSAccessMemberRefresh(liveVoiceStateHandle{guildID: "guild-1", userID: "other-listener", currentChannelID: "voice-1"})
+
+	requests := b.pendingLiveTTSAccessMemberRefreshes("guild-1")
+	if len(requests) != 2 {
+		t.Fatalf("expected one queued refresh per user, got %d requests", len(requests))
+	}
+	for _, request := range requests {
+		if request.userID == "listener" && request.currentChannelID != "voice-2" {
+			t.Fatalf("expected latest listener event to replace queued refresh, got %+v", request)
+		}
 	}
 }
 
@@ -9094,11 +9173,17 @@ func TestOnVoiceStateUpdateHydratesSparseJoinWhileStartupSafeReconcileIsInFlight
 		BeforeUpdate: &discordVoiceState{GuildID: "guild-1", UserID: "roleless-listener", ChannelID: ""},
 	})
 
-	if hydrationCalls != 1 {
-		t.Fatalf("expected one startup-safe in-flight live hydration lookup, got %d", hydrationCalls)
+	if hydrationCalls != 0 {
+		t.Fatalf("gateway callback must not perform startup-safe in-flight hydration lookup, got %d", hydrationCalls)
 	}
 	if scheduleCalls != 1 {
 		t.Fatalf("expected one queued live reconcile schedule from startup-safe in-flight state, got %d", scheduleCalls)
+	}
+	if err := b.refreshPendingLiveTTSAccessMembers("guild-1"); err != nil {
+		t.Fatalf("queued startup-safe hydration returned error: %v", err)
+	}
+	if hydrationCalls != 1 {
+		t.Fatalf("expected one startup-safe worker hydration lookup, got %d", hydrationCalls)
 	}
 	member, err := session.State.Member("guild-1", "roleless-listener")
 	if err != nil || member == nil {
