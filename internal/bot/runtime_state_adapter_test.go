@@ -505,6 +505,21 @@ func TestDisgoStateCacheMemberFallbackUsesREST(t *testing.T) {
 	}
 }
 
+func TestDisgoStateCacheMemberCachedNeverFallsBackToREST(t *testing.T) {
+	fakeClient := &stubDisgoRESTClient{memberResponse: &disgodiscord.Member{GuildID: snowflake.ID(321), User: disgodiscord.User{ID: snowflake.ID(654), Username: "user-654"}}}
+	cache := &disgoStateCache{client: &disgobot.Client{Caches: disgocache.New(disgocache.WithCaches(disgocache.FlagMembers)), Rest: disgorest.New(fakeClient)}}
+	if member, err := cache.MemberCached("321", "654"); err == nil || member != nil {
+		t.Fatalf("cache miss must not fetch a member from REST, member=%+v err=%v", member, err)
+	}
+	if err := cache.MemberAdd(&discordMember{GuildID: "321", User: &discordUser{ID: "654"}, Roles: []string{"777"}}); err != nil {
+		t.Fatalf("seed cached member: %v", err)
+	}
+	member, err := cache.MemberCached("321", "654")
+	if err != nil || member == nil || !memberHasRole(member, "777") {
+		t.Fatalf("expected cached roles without REST, member=%+v err=%v", member, err)
+	}
+}
+
 func TestDisgoStateCacheRoleFallbackUsesREST(t *testing.T) {
 	fakeClient := &stubDisgoRESTClient{roleResponses: []disgodiscord.Role{{ID: snowflake.ID(999), GuildID: snowflake.ID(321), Name: "풀봇"}}}
 	cache := newDisgoStateCache(&disgobot.Client{Rest: disgorest.New(fakeClient)})
