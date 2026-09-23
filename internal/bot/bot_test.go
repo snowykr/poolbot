@@ -9065,7 +9065,7 @@ func TestOnVoiceStateUpdateQueuesSlowLiveMemberRefreshOutsideGatewayCallback(t *
 	b.getTTSChannelConfigFn = func(guildID string) (*models.TTSChannel, error) {
 		return &models.TTSChannel{GuildID: guildID, ChannelID: &channelID, ExternalBotUserID: &externalBotUserID, ChatRoleID: &chatRoleID, Enabled: true}, nil
 	}
-	started := make(chan struct{}, 1)
+	started := make(chan struct{}, 2)
 	release := make(chan struct{})
 	var hydrationCalls atomic.Int32
 	b.getGuildMemberFn = func(guildID, actualUserID string) (*discordMember, error) {
@@ -9113,8 +9113,42 @@ func TestOnVoiceStateUpdateQueuesSlowLiveMemberRefreshOutsideGatewayCallback(t *
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
-	if got := hydrationCalls.Load(); got != 1 {
-		t.Fatalf("expected overlapping voice-state events to share one live member refresh, got %d", got)
+	if got := hydrationCalls.Load(); got != 2 {
+		t.Fatalf("expected replacement queued during hydration to receive a fresh lookup on the queued rerun, got %d", got)
+	}
+}
+
+func TestRunGuildTTSAccessReconcileRetriesFailedMemberRefreshBeforeGrant(t *testing.T) {
+	b := newTestBot()
+	session := newTTSReconcileSession(t, "guild-1", nil, nil)
+	bindTestDiscordSession(b, session)
+	channelID, botID, roleID := "tts-channel", "bot-holder", "role-chat"
+	b.getTTSChannelConfigFn = func(guildID string) (*models.TTSChannel, error) {
+		return &models.TTSChannel{GuildID: guildID, ChannelID: &channelID, ExternalBotUserID: &botID, ChatRoleID: &roleID, Enabled: true}, nil
+	}
+	hydrationCalls := 0
+	b.getGuildMemberFn = func(guildID, userID string) (*discordMember, error) {
+		hydrationCalls++
+		if hydrationCalls == 1 {
+			return nil, fmt.Errorf("transient member lookup failure")
+		}
+		return &discordMember{GuildID: guildID, User: &discordUser{ID: userID}}, nil
+	}
+	waitCalls := 0
+	b.cleanupWaitFn = func(ctx context.Context, delay time.Duration) bool {
+		waitCalls++
+		return true
+	}
+	b.queueLiveTTSAccessMemberRefresh(liveVoiceStateHandle{guildID: "guild-1", userID: "listener", currentChannelID: "voice-1"})
+	if err := b.runGuildTTSAccessReconcile(context.Background(), "guild-1", true); err != nil {
+		t.Fatalf("expected transient refresh to recover, got %v", err)
+	}
+	if hydrationCalls != 2 || waitCalls != 1 || len(b.pendingLiveTTSAccessMemberRefreshes("guild-1")) != 0 {
+		t.Fatalf("expected one retry and drained refresh queue, hydration=%d waits=%d pending=%d", hydrationCalls, waitCalls, len(b.pendingLiveTTSAccessMemberRefreshes("guild-1")))
+	}
+	member, err := session.State.Member("guild-1", "listener")
+	if err != nil || member == nil {
+		t.Fatalf("expected fresh member cached after retry, member=%+v err=%v", member, err)
 	}
 }
 

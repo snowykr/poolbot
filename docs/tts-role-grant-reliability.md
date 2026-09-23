@@ -8,7 +8,7 @@ Zero-role or sparse users could be treated as unresolved too early and get skipp
 
 - Desired sparse/identity-only users stay in grant scope and can reach fail-open grant handling.
 - Cold startup/cache-miss paths now enter retry and deferred-retry recovery instead of terminating reconciliation.
-- Every active live voice membership change queues a Discord REST member refresh for the per-guild reconcile worker before it evaluates role eligibility, preventing stale cached role assignments from suppressing a required role add. Repeated events for the same guild/user are coalesced into one pending refresh.
+- Every active live voice membership change queues a Discord REST member refresh for the per-guild reconcile worker before it evaluates role eligibility, preventing stale cached role assignments from suppressing a required role add. Repeated events for the same guild/user are coalesced into one pending refresh; a newer request survives completion of an older in-flight lookup. Transient refresh failures retain the pending request and use the reconcile retry/backoff path rather than proceeding with stale roles.
 - Ownership is split across durable states:
   - `intent_only`: persisted pre-add intent, non-owning
   - `unconfirmed`: ambiguous add outcome, non-owning
