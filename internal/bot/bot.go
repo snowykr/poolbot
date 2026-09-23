@@ -990,6 +990,7 @@ type liveVoiceStateHandle struct {
 	currentChannelID  string
 	membershipChanged bool
 	member            *discordMember
+	configUnverified  bool
 }
 
 func newLiveVoiceStateHandle(voiceState *discordVoiceStateUpdate) liveVoiceStateHandle {
@@ -1117,6 +1118,10 @@ func (b *Bot) tryHydrateAndScheduleLiveGuildTTSAccessReconcileHandle(handle live
 	if err != nil {
 		logTTSEvent(ttsLogLevelWarn, ttsLogEventAccess, ttsLogOutcomeFailure, ttsLogReasonConfigLookupFailed, mergeTTSLogFields(ttsAccessVoiceStateLogFields(handle), ttsLogErrorDiagnosticFields(err)))
 		logger.Warn("Failed to load TTS access config for guild %s before live voice-state reconcile; scheduling retry with backoff: %v", guildID, err)
+		if strings.TrimSpace(handle.currentChannelID) != "" && strings.TrimSpace(handle.userID) != "" {
+			handle.configUnverified = true
+			b.queueLiveTTSAccessMemberRefresh(handle)
+		}
 		b.scheduleGuildTTSAccessReconcile(guildID)
 		return
 	}
@@ -1219,6 +1224,21 @@ func (b *Bot) refreshPendingLiveTTSAccessMembers(guildID string, freshMembers ma
 			return nil
 		}
 		for _, handle := range handles {
+			if handle.configUnverified {
+				config, err := b.getTTSChannelConfig(guildID)
+				if err != nil {
+					return &retryableTTSAccessConfigLookupError{guildID: guildID, err: err}
+				}
+				if active, _, _ := activeTTSAccessConfigIDs(config); !active {
+					key := liveTTSAccessMemberRefreshKey{guildID: strings.TrimSpace(handle.guildID), userID: strings.TrimSpace(handle.userID)}
+					b.liveTTSAccessMemberRefreshesMux.Lock()
+					if b.liveTTSAccessMemberRefreshes[key] == handle {
+						delete(b.liveTTSAccessMemberRefreshes, key)
+					}
+					b.liveTTSAccessMemberRefreshesMux.Unlock()
+					continue
+				}
+			}
 			member, err := b.hydrateLiveTTSAccessVoiceStateMemberHandle(*handle)
 			key := liveTTSAccessMemberRefreshKey{guildID: strings.TrimSpace(handle.guildID), userID: strings.TrimSpace(handle.userID)}
 			b.liveTTSAccessMemberRefreshesMux.Lock()

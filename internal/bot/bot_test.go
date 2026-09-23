@@ -2329,7 +2329,7 @@ func TestOnVoiceStateUpdateRetriesLiveReconcileWhenTTSConfigLookupFails(t *testi
 		switch lookups.Add(1) {
 		case 1, 2:
 			return nil, fmt.Errorf("boom")
-		case 3:
+		case 3, 4:
 			return nil, nil
 		default:
 			t.Fatalf("unexpected extra TTS config lookup")
@@ -2362,8 +2362,8 @@ func TestOnVoiceStateUpdateRetriesLiveReconcileWhenTTSConfigLookupFails(t *testi
 		t.Fatal("expected live reconcile to succeed after bounded retry")
 	}
 
-	if got := lookups.Load(); got != 3 {
-		t.Fatalf("expected preflight lookup, one failed reconcile lookup, and one successful retry lookup, got %d", got)
+	if got := lookups.Load(); got != 4 {
+		t.Fatalf("expected preflight lookup, failed config confirmation, successful confirmation, and reconcile lookup, got %d", got)
 	}
 	if got := waits.Load(); got != 1 {
 		t.Fatalf("expected exactly one retry wait before successful reconcile, got %d", got)
@@ -9286,6 +9286,66 @@ func TestLiveTTSAccessReconcileDrainsRefreshQueuedAfterInitialDrain(t *testing.T
 		t.Fatalf("expected restart and fresh manual role before mutation, config=%d lookups=%d adds=%d", configCalls, lookups, adds)
 	}
 	state.assertTrackedUsers(t)
+}
+
+func TestLiveTTSAccessPreflightFailureKeepsRefreshUntilConfigConfirmed(t *testing.T) {
+	for _, active := range []bool{true, false} {
+		name := "inactive config"
+		if active {
+			name = "active config"
+		}
+		t.Run(name, func(t *testing.T) {
+			b := newTestBot()
+			guildID, userID, botID, roleID := "guild-1", "listener", "bot-holder", "role-chat"
+			channelID := "tts-channel"
+			state := newLiveTTSAccessState(t, guildID, botID, roleID,
+				[]*discordMember{{GuildID: guildID, User: &discordUser{ID: botID, Bot: true}}, {GuildID: guildID, User: &discordUser{ID: userID}, Roles: []string{roleID}}},
+				[]*discordVoiceState{{GuildID: guildID, UserID: botID, ChannelID: "voice-1"}, {GuildID: guildID, UserID: userID, ChannelID: "voice-1", Member: &discordMember{User: &discordUser{ID: userID}, Roles: []string{roleID}}}}, nil)
+			bindTestDiscordSession(b, state.session)
+			state.bind(t, b)
+			lookups := 0
+			b.getTTSChannelConfigFn = func(guildID string) (*models.TTSChannel, error) {
+				lookups++
+				if lookups == 1 {
+					return nil, fmt.Errorf("transient config lookup failure")
+				}
+				if !active {
+					return nil, nil
+				}
+				return &models.TTSChannel{GuildID: guildID, ChannelID: &channelID, ExternalBotUserID: &botID, ChatRoleID: &roleID, Enabled: true}, nil
+			}
+			refreshes := 0
+			b.getGuildMemberFn = func(guildID, userID string) (*discordMember, error) {
+				refreshes++
+				return &discordMember{GuildID: guildID, User: &discordUser{ID: userID}}, nil
+			}
+			adds := 0
+			b.addMemberRoleFn = func(guildID, userID, roleID string) error {
+				adds++
+				return setSessionMemberRole(state.session, guildID, userID, roleID, true)
+			}
+			b.scheduleGuildTTSAccessReconcileFn = func(guildID string) {
+				if err := b.runGuildTTSAccessReconcile(context.Background(), guildID, true); err != nil {
+					t.Fatalf("reconcile after failed preflight: %v", err)
+				}
+			}
+			b.onVoiceStateUpdate(&discordVoiceStateUpdate{
+				VoiceState:   &discordVoiceState{GuildID: guildID, UserID: userID, ChannelID: "voice-1"},
+				BeforeUpdate: &discordVoiceState{GuildID: guildID, UserID: userID},
+			})
+			if len(b.pendingLiveTTSAccessMemberRefreshes(guildID)) != 0 {
+				t.Fatal("expected confirmed config to drain the pending refresh")
+			}
+			if active {
+				if refreshes != 1 || adds != 1 {
+					t.Fatalf("expected fresh role lookup and grant, refreshes=%d adds=%d", refreshes, adds)
+				}
+				state.assertTrackedUsers(t, userID)
+			} else if refreshes != 0 || adds != 0 {
+				t.Fatalf("inactive config must not fetch member or grant role, refreshes=%d adds=%d", refreshes, adds)
+			}
+		})
+	}
 }
 
 func TestRunGuildTTSAccessReconcileRetriesFailedMemberRefreshBeforeGrant(t *testing.T) {
