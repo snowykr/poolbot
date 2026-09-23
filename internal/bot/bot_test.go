@@ -9118,6 +9118,91 @@ func TestOnVoiceStateUpdateQueuesSlowLiveMemberRefreshOutsideGatewayCallback(t *
 	}
 }
 
+func TestLiveTTSAccessRefreshSupersededByManualRoleDoesNotClaimOwnership(t *testing.T) {
+	b := newTestBot()
+	guildID, userID, botID, roleID := "guild-1", "listener", "bot-holder", "role-chat"
+	channelID := "tts-channel"
+	state := newLiveTTSAccessState(t, guildID, botID, roleID,
+		[]*discordMember{
+			{GuildID: guildID, User: &discordUser{ID: botID, Bot: true}},
+			{GuildID: guildID, User: &discordUser{ID: userID}},
+		},
+		[]*discordVoiceState{
+			{GuildID: guildID, UserID: botID, ChannelID: "voice-1"},
+			{GuildID: guildID, UserID: userID, ChannelID: "voice-1"},
+		}, nil)
+	bindTestDiscordSession(b, state.session)
+	state.bind(t, b)
+	b.getTTSChannelConfigFn = func(guildID string) (*models.TTSChannel, error) {
+		return &models.TTSChannel{GuildID: guildID, ChannelID: &channelID, ExternalBotUserID: &botID, ChatRoleID: &roleID, Enabled: true}, nil
+	}
+	var adds atomic.Int32
+	b.addMemberRoleFn = func(guildID, userID, roleID string) error {
+		adds.Add(1)
+		return nil
+	}
+	started := make(chan struct{})
+	release := make(chan struct{})
+	rolePresentBeforeSecondLookup := make(chan bool, 1)
+	var lookups atomic.Int32
+	b.getGuildMemberFn = func(guildID, userID string) (*discordMember, error) {
+		if lookups.Add(1) == 1 {
+			close(started)
+			<-release
+			return &discordMember{GuildID: guildID, User: &discordUser{ID: userID}}, nil
+		}
+		cached, err := state.session.State.Member(guildID, userID)
+		rolePresentBeforeSecondLookup <- err == nil && memberHasRole(cached, roleID)
+		return &discordMember{GuildID: guildID, User: &discordUser{ID: userID}, Roles: []string{roleID}}, nil
+	}
+	b.onVoiceStateUpdate(&discordVoiceStateUpdate{
+		VoiceState:   &discordVoiceState{GuildID: guildID, UserID: userID, ChannelID: "voice-1"},
+		BeforeUpdate: &discordVoiceState{GuildID: guildID, UserID: userID},
+	})
+	select {
+	case <-started:
+	case <-time.After(time.Second):
+		close(release)
+		t.Fatal("expected first REST refresh to start")
+	}
+	if err := state.session.State.MemberAdd(&discordMember{GuildID: guildID, User: &discordUser{ID: userID}, Roles: []string{roleID}}); err != nil {
+		close(release)
+		t.Fatalf("failed to cache newer member state: %v", err)
+	}
+	b.onVoiceStateUpdate(&discordVoiceStateUpdate{
+		VoiceState:   &discordVoiceState{GuildID: guildID, UserID: userID, ChannelID: "voice-2"},
+		BeforeUpdate: &discordVoiceState{GuildID: guildID, UserID: userID, ChannelID: "voice-1"},
+	})
+	close(release)
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		b.guildTTSAccessReconcilesMux.Lock()
+		_, active := b.guildTTSAccessReconciles[guildID]
+		b.guildTTSAccessReconcilesMux.Unlock()
+		if !active {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if got := lookups.Load(); got != 2 {
+		t.Fatalf("expected both requests hydrated before reconcile, got %d", got)
+	}
+	select {
+	case present := <-rolePresentBeforeSecondLookup:
+		if !present {
+			t.Fatal("superseded REST response overwrote the newer cached manual role")
+		}
+	default:
+		t.Fatal("replacement refresh did not inspect the member cache")
+	}
+	if got := adds.Load(); got != 0 {
+		t.Fatalf("manual role must not be claimed via an add, got %d", got)
+	}
+	state.assertTrackedUsers(t)
+	state.assertUsersWithChatRole(t, roleID, userID)
+}
+
 func TestRunGuildTTSAccessReconcileRetriesFailedMemberRefreshBeforeGrant(t *testing.T) {
 	b := newTestBot()
 	session := newTTSReconcileSession(t, "guild-1", nil, nil)

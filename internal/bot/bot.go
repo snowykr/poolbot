@@ -1129,16 +1129,16 @@ func (b *Bot) tryHydrateAndScheduleLiveGuildTTSAccessReconcileHandle(handle live
 	b.scheduleGuildTTSAccessReconcile(guildID)
 }
 
-func (b *Bot) hydrateLiveTTSAccessVoiceStateMemberHandle(handle liveVoiceStateHandle) error {
+func (b *Bot) hydrateLiveTTSAccessVoiceStateMemberHandle(handle liveVoiceStateHandle) (*discordMember, error) {
 	guildID := strings.TrimSpace(handle.guildID)
 	userID := strings.TrimSpace(handle.userID)
 	channelID := strings.TrimSpace(handle.currentChannelID)
 	if guildID == "" || userID == "" || channelID == "" {
-		return nil
+		return nil, nil
 	}
 
 	if !b.hasOwnedDiscordState() {
-		return nil
+		return nil, nil
 	}
 
 	var hydratedMember *discordMember
@@ -1158,19 +1158,14 @@ func (b *Bot) hydrateLiveTTSAccessVoiceStateMemberHandle(handle liveVoiceStateHa
 	if err != nil {
 		if !isDiscordRESTErrorCode(err, discordErrCodeUnknownMember) {
 			logger.Warn("Failed to hydrate live TTS voice-state member %s in guild %s before reconcile: %v", userID, guildID, err)
-			return err
+			return nil, err
 		}
-		return nil
+		return nil, nil
 	}
 	if hydratedMember == nil || !memberHasIdentity(hydratedMember) {
-		return fmt.Errorf("discord returned an invalid member for live TTS access refresh in guild %s user %s", guildID, userID)
+		return nil, fmt.Errorf("discord returned an invalid member for live TTS access refresh in guild %s user %s", guildID, userID)
 	}
-	if err := b.cacheOwnedGuildMemberState(guildID, hydratedMember); err != nil {
-		logger.Warn("Failed to cache hydrated live TTS voice-state member %s in guild %s: %v", userID, guildID, err)
-		return err
-	}
-	logTTSEvent(ttsLogLevelInfo, ttsLogEventAccess, ttsLogOutcomeSuccess, ttsLogReasonMemberHydrated, ttsAccessVoiceStateLogFields(handle))
-	return nil
+	return hydratedMember, nil
 }
 
 type liveTTSAccessMemberRefreshKey struct {
@@ -1214,29 +1209,38 @@ func (b *Bot) pendingLiveTTSAccessMemberRefreshes(guildID string) []*liveVoiceSt
 	return handles
 }
 
-func (b *Bot) completeLiveTTSAccessMemberRefresh(handle *liveVoiceStateHandle) {
-	if b == nil || handle == nil {
-		return
-	}
-	key := liveTTSAccessMemberRefreshKey{guildID: strings.TrimSpace(handle.guildID), userID: strings.TrimSpace(handle.userID)}
-	if key.guildID == "" || key.userID == "" {
-		return
-	}
-	b.liveTTSAccessMemberRefreshesMux.Lock()
-	defer b.liveTTSAccessMemberRefreshesMux.Unlock()
-	if b.liveTTSAccessMemberRefreshes[key] == handle {
-		delete(b.liveTTSAccessMemberRefreshes, key)
-	}
-}
-
 func (b *Bot) refreshPendingLiveTTSAccessMembers(guildID string) error {
-	for _, handle := range b.pendingLiveTTSAccessMemberRefreshes(guildID) {
-		if err := b.hydrateLiveTTSAccessVoiceStateMemberHandle(*handle); err != nil {
-			return &retryableLiveTTSAccessMemberRefreshError{guildID: guildID, err: err}
+	for {
+		handles := b.pendingLiveTTSAccessMemberRefreshes(guildID)
+		if len(handles) == 0 {
+			return nil
 		}
-		b.completeLiveTTSAccessMemberRefresh(handle)
+		for _, handle := range handles {
+			member, err := b.hydrateLiveTTSAccessVoiceStateMemberHandle(*handle)
+			key := liveTTSAccessMemberRefreshKey{guildID: strings.TrimSpace(handle.guildID), userID: strings.TrimSpace(handle.userID)}
+			b.liveTTSAccessMemberRefreshesMux.Lock()
+			if b.liveTTSAccessMemberRefreshes[key] != handle {
+				b.liveTTSAccessMemberRefreshesMux.Unlock()
+				continue
+			}
+			if err != nil {
+				b.liveTTSAccessMemberRefreshesMux.Unlock()
+				return &retryableLiveTTSAccessMemberRefreshError{guildID: guildID, err: err}
+			}
+			if member != nil {
+				if err := b.cacheOwnedGuildMemberState(guildID, member); err != nil {
+					b.liveTTSAccessMemberRefreshesMux.Unlock()
+					logger.Warn("Failed to cache hydrated live TTS voice-state member %s in guild %s: %v", key.userID, guildID, err)
+					return &retryableLiveTTSAccessMemberRefreshError{guildID: guildID, err: err}
+				}
+			}
+			delete(b.liveTTSAccessMemberRefreshes, key)
+			b.liveTTSAccessMemberRefreshesMux.Unlock()
+			if member != nil {
+				logTTSEvent(ttsLogLevelInfo, ttsLogEventAccess, ttsLogOutcomeSuccess, ttsLogReasonMemberHydrated, ttsAccessVoiceStateLogFields(*handle))
+			}
+		}
 	}
-	return nil
 }
 
 func (b *Bot) disconnectTTSSessionIfBotLeftAloneHandle(handle liveVoiceStateHandle) {
