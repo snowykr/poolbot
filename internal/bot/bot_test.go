@@ -8782,7 +8782,7 @@ func TestOnVoiceStateUpdateHydratesSparseRolelessJoinForImmediateGrant(t *testin
 		return &discordMember{GuildID: guildID, User: &discordUser{ID: userID}, Roles: nil}, nil
 	}
 	b.scheduleGuildTTSAccessReconcileFn = func(guildID string) {
-		if err := b.refreshPendingLiveTTSAccessMembers(guildID); err != nil {
+		if err := b.refreshPendingLiveTTSAccessMembers(guildID, nil); err != nil {
 			t.Fatalf("live member refresh returned error: %v", err)
 		}
 		if err := b.reconcileGuildTTSAccess(guildID); err != nil {
@@ -8838,7 +8838,7 @@ func TestOnVoiceStateUpdateHydratesSparseManualGrantWithoutClaimingOwnership(t *
 		return setSessionMemberRole(state.session, guildID, userID, roleID, true)
 	}
 	b.scheduleGuildTTSAccessReconcileFn = func(guildID string) {
-		if err := b.refreshPendingLiveTTSAccessMembers(guildID); err != nil {
+		if err := b.refreshPendingLiveTTSAccessMembers(guildID, nil); err != nil {
 			t.Fatalf("live member refresh returned error: %v", err)
 		}
 		if err := b.reconcileGuildTTSAccess(guildID); err != nil {
@@ -8984,7 +8984,7 @@ func TestOnVoiceStateUpdateHydratesSparseJoinWhileLiveReconcileIsInFlight(t *tes
 	if scheduleCalls != 1 {
 		t.Fatalf("expected one queued live reconcile schedule, got %d", scheduleCalls)
 	}
-	if err := b.refreshPendingLiveTTSAccessMembers("guild-1"); err != nil {
+	if err := b.refreshPendingLiveTTSAccessMembers("guild-1", nil); err != nil {
 		t.Fatalf("queued in-flight hydration returned error: %v", err)
 	}
 	if hydrationCalls != 1 {
@@ -9039,7 +9039,7 @@ func TestOnVoiceStateUpdateRefreshesStaleRoleCacheBeforeLiveReconcile(t *testing
 	if hydrationCalls != 0 {
 		t.Fatalf("gateway callback must not perform fresh member lookup, got %d", hydrationCalls)
 	}
-	if err := b.refreshPendingLiveTTSAccessMembers("guild-1"); err != nil {
+	if err := b.refreshPendingLiveTTSAccessMembers("guild-1", nil); err != nil {
 		t.Fatalf("queued fresh member refresh returned error: %v", err)
 	}
 	if hydrationCalls != 1 {
@@ -9203,6 +9203,91 @@ func TestLiveTTSAccessRefreshSupersededByManualRoleDoesNotClaimOwnership(t *test
 	state.assertUsersWithChatRole(t, roleID, userID)
 }
 
+func TestLiveTTSAccessReconcileUsesFreshMemberOverVoiceStateRoles(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		voiceRoles []string
+		freshRoles []string
+		wantAdd    bool
+	}{
+		{name: "stale voice state omits manual role", freshRoles: []string{"role-chat"}},
+		{name: "stale voice state retains removed role", voiceRoles: []string{"role-chat"}, wantAdd: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b := newTestBot()
+			guildID, userID, botID, roleID := "guild-1", "listener", "bot-holder", "role-chat"
+			channelID := "tts-channel"
+			state := newLiveTTSAccessState(t, guildID, botID, roleID,
+				[]*discordMember{
+					{GuildID: guildID, User: &discordUser{ID: botID, Bot: true}},
+					{GuildID: guildID, User: &discordUser{ID: userID}, Roles: tc.voiceRoles},
+				},
+				[]*discordVoiceState{
+					{GuildID: guildID, UserID: botID, ChannelID: "voice-1"},
+					{GuildID: guildID, UserID: userID, ChannelID: "voice-1", Member: &discordMember{User: &discordUser{ID: userID}, Roles: tc.voiceRoles}},
+				}, nil)
+			bindTestDiscordSession(b, state.session)
+			state.bind(t, b)
+			b.getTTSChannelConfigFn = func(guildID string) (*models.TTSChannel, error) {
+				return &models.TTSChannel{GuildID: guildID, ChannelID: &channelID, ExternalBotUserID: &botID, ChatRoleID: &roleID, Enabled: true}, nil
+			}
+			b.getGuildMemberFn = func(guildID, userID string) (*discordMember, error) {
+				return &discordMember{GuildID: guildID, User: &discordUser{ID: userID}, Roles: tc.freshRoles}, nil
+			}
+			adds := 0
+			b.addMemberRoleFn = func(guildID, userID, roleID string) error {
+				adds++
+				return setSessionMemberRole(state.session, guildID, userID, roleID, true)
+			}
+			b.queueLiveTTSAccessMemberRefresh(liveVoiceStateHandle{guildID: guildID, userID: userID, currentChannelID: "voice-1"})
+			if err := b.runGuildTTSAccessReconcile(context.Background(), guildID, true); err != nil {
+				t.Fatalf("live access reconcile failed: %v", err)
+			}
+			if tc.wantAdd && adds != 1 || !tc.wantAdd && adds != 0 {
+				t.Fatalf("expected add=%t, got %d calls", tc.wantAdd, adds)
+			}
+			if tc.wantAdd {
+				state.assertTrackedUsers(t, userID)
+			} else {
+				state.assertTrackedUsers(t)
+			}
+		})
+	}
+}
+
+func TestLiveTTSAccessReconcileDrainsRefreshQueuedAfterInitialDrain(t *testing.T) {
+	b := newTestBot()
+	guildID, userID, botID, roleID := "guild-1", "listener", "bot-holder", "role-chat"
+	channelID := "tts-channel"
+	state := newLiveTTSAccessState(t, guildID, botID, roleID,
+		[]*discordMember{{GuildID: guildID, User: &discordUser{ID: botID, Bot: true}}, {GuildID: guildID, User: &discordUser{ID: userID}}},
+		[]*discordVoiceState{{GuildID: guildID, UserID: botID, ChannelID: "voice-1"}, {GuildID: guildID, UserID: userID, ChannelID: "voice-1"}}, nil)
+	bindTestDiscordSession(b, state.session)
+	state.bind(t, b)
+	configCalls := 0
+	b.getTTSChannelConfigFn = func(guildID string) (*models.TTSChannel, error) {
+		configCalls++
+		if configCalls == 1 {
+			b.queueLiveTTSAccessMemberRefresh(liveVoiceStateHandle{guildID: guildID, userID: userID, currentChannelID: "voice-1"})
+		}
+		return &models.TTSChannel{GuildID: guildID, ChannelID: &channelID, ExternalBotUserID: &botID, ChatRoleID: &roleID, Enabled: true}, nil
+	}
+	lookups := 0
+	b.getGuildMemberFn = func(guildID, userID string) (*discordMember, error) {
+		lookups++
+		return &discordMember{GuildID: guildID, User: &discordUser{ID: userID}, Roles: []string{roleID}}, nil
+	}
+	adds := 0
+	b.addMemberRoleFn = func(guildID, userID, roleID string) error { adds++; return nil }
+	if err := b.runGuildTTSAccessReconcile(context.Background(), guildID, true); err != nil {
+		t.Fatalf("reconcile after queued refresh failed: %v", err)
+	}
+	if configCalls < 2 || lookups == 0 || adds != 0 {
+		t.Fatalf("expected restart and fresh manual role before mutation, config=%d lookups=%d adds=%d", configCalls, lookups, adds)
+	}
+	state.assertTrackedUsers(t)
+}
+
 func TestRunGuildTTSAccessReconcileRetriesFailedMemberRefreshBeforeGrant(t *testing.T) {
 	b := newTestBot()
 	session := newTTSReconcileSession(t, "guild-1", nil, nil)
@@ -9298,7 +9383,7 @@ func TestOnVoiceStateUpdateHydratesSparseJoinWhileStartupSafeReconcileIsInFlight
 	if scheduleCalls != 1 {
 		t.Fatalf("expected one queued live reconcile schedule from startup-safe in-flight state, got %d", scheduleCalls)
 	}
-	if err := b.refreshPendingLiveTTSAccessMembers("guild-1"); err != nil {
+	if err := b.refreshPendingLiveTTSAccessMembers("guild-1", nil); err != nil {
 		t.Fatalf("queued startup-safe hydration returned error: %v", err)
 	}
 	if hydrationCalls != 1 {
