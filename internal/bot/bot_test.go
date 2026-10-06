@@ -9775,6 +9775,99 @@ func TestFailedLiveTTSAccessMemberRefreshStillFencesReplacement(t *testing.T) {
 	}
 }
 
+func TestRunGuildTTSAccessReconcilePreservesRefreshRecoveryAfterRepositoryFailure(t *testing.T) {
+	for _, allowCleanup := range []bool{false, true} {
+		for _, mode := range []string{"persistent", "transient", "interrupted"} {
+			t.Run(fmt.Sprintf("cleanup=%t/%s", allowCleanup, mode), func(t *testing.T) {
+				b := newTestBot()
+				defer b.lifecycleCancel()
+				guildID, channelID, botID, roleID := "guild-1", "tts-channel", "bot-holder", "role-chat"
+				bindTestDiscordSession(b, newTTSReconcileSession(t, guildID,
+					[]*discordMember{{GuildID: guildID, User: &discordUser{ID: "listener"}, Roles: []string{"role-member"}}},
+					[]*discordVoiceState{{GuildID: guildID, UserID: "listener", ChannelID: "voice-1"}}))
+				b.getTTSChannelConfigFn = func(string) (*models.TTSChannel, error) {
+					return &models.TTSChannel{GuildID: guildID, ChannelID: &channelID, ExternalBotUserID: &botID, ChatRoleID: &roleID, Enabled: true}, nil
+				}
+				refreshFailure := stdErrors.New("member REST failure during repository outage")
+				repositoryFailure := stdErrors.New("tracked grant repository unavailable")
+				hydrations, listings := 0, 0
+				b.getGuildMemberFn = func(guildID, userID string) (*discordMember, error) {
+					hydrations++
+					if mode != "transient" || hydrations == 1 {
+						return nil, refreshFailure
+					}
+					return &discordMember{GuildID: guildID, User: &discordUser{ID: userID}, Roles: []string{roleID}}, nil
+				}
+				b.listTTSRoleGrantsFn = func(string) ([]*models.TTSRoleGrant, error) {
+					listings++
+					if mode != "transient" || listings == 1 {
+						return nil, repositoryFailure
+					}
+					return nil, nil
+				}
+				var waits atomic.Int32
+				deferred := make(chan time.Duration, 1)
+				dispatched := make(chan bool, 1)
+				b.cleanupWaitFn = func(ctx context.Context, delay time.Duration) bool {
+					if mode == "interrupted" {
+						return false
+					}
+					if waits.Add(1) > int32(maxLiveTTSAccessConfigLookupRetries) {
+						deferred <- delay
+					}
+					return true
+				}
+				b.scheduleGuildTTSAccessReconcileFn = func(string) { dispatched <- true }
+				b.scheduleGuildTTSAccessStartupReconcileFn = func(string) { dispatched <- false }
+				b.queueLiveTTSAccessMemberRefresh(liveVoiceStateHandle{guildID: guildID, userID: "listener", currentChannelID: "voice-1"})
+				var runErr error
+				logs := captureBotLogsAtLevel(t, "info", func() {
+					runErr = b.runGuildTTSAccessReconcile(b.backgroundContext(), guildID, allowCleanup)
+				})
+				for _, failure := range []error{refreshFailure, repositoryFailure} {
+					if !strings.Contains(logs, failure.Error()) {
+						t.Fatalf("retry diagnostics lost %v: %s", failure, logs)
+					}
+				}
+				if mode == "interrupted" {
+					if !stdErrors.Is(runErr, refreshFailure) || !stdErrors.Is(runErr, repositoryFailure) {
+						t.Fatalf("both failures must remain inspectable, got %v", runErr)
+					}
+					return
+				}
+				if runErr != nil {
+					t.Fatalf("expected retry/deferred recovery, got %v", runErr)
+				}
+				if mode == "transient" {
+					if hydrations != 2 || listings != 2 || waits.Load() != 1 || len(b.pendingLiveTTSAccessMemberRefreshes(guildID)) != 0 {
+						t.Fatalf("transient failures did not recover: hydrations=%d listings=%d waits=%d", hydrations, listings, waits.Load())
+					}
+					return
+				}
+				if hydrations != maxLiveTTSAccessConfigLookupRetries+1 || listings != hydrations || len(b.pendingLiveTTSAccessMemberRefreshes(guildID)) != 1 {
+					t.Fatalf("expected bounded attempts and retained refresh: hydrations=%d listings=%d", hydrations, listings)
+				}
+				select {
+				case delay := <-deferred:
+					if delay != computeTimerRetryDelay(maxLiveTTSAccessConfigLookupRetries) {
+						t.Fatalf("unexpected deferred delay %v", delay)
+					}
+				case <-time.After(time.Second):
+					t.Fatal("combined failures must schedule deferred recovery")
+				}
+				select {
+				case cleanup := <-dispatched:
+					if cleanup != allowCleanup {
+						t.Fatalf("deferred retry changed cleanup mode: %t", cleanup)
+					}
+				case <-time.After(time.Second):
+					t.Fatal("deferred recovery was not dispatched")
+				}
+			})
+		}
+	}
+}
+
 func TestRunGuildTTSAccessReconcileRetriesFailedMemberRefreshBeforeGrant(t *testing.T) {
 	b := newTestBot()
 	session := newTTSReconcileSession(t, "guild-1", nil, nil)

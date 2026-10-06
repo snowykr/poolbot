@@ -4606,11 +4606,33 @@ func (b *Bot) runGuildTTSAccessReconcile(ctx context.Context, guildID string, al
 		var memberRefreshErr *retryableLiveTTSAccessMemberRefreshError
 		if err == nil || stdErrors.As(err, &memberRefreshErr) {
 			if reconcileErr := b.reconcileGuildTTSAccessWithContextAndSkipSet(ctx, guildID, allowTrackedGrantCleanup, skippedTrackedGrantIDs); reconcileErr != nil {
-				err = reconcileErr
+				if err == nil {
+					err = reconcileErr
+				} else {
+					err = stdErrors.Join(err, reconcileErr)
+				}
 			}
 		}
 		if err == nil || ctx.Err() != nil {
 			return err
+		}
+
+		// Reconciliation recovery work must survive even when a joined refresh
+		// failure takes precedence in the retry classification below.
+		var retryableMemberResolutionErr *retryableTTSAccessMemberResolutionError
+		if stdErrors.As(err, &retryableMemberResolutionErr) {
+			for userID, fresh := range freshMembers {
+				if fresh.member == nil && fresh.failedRefresh == nil {
+					b.queueLiveTTSAccessMemberRefresh(liveVoiceStateHandle{guildID: guildID, userID: userID, currentChannelID: fresh.voiceChannelID})
+					delete(freshMembers, userID)
+				}
+			}
+		}
+		var retryableCleanupErr *retryableTTSRoleGrantCleanupError
+		if stdErrors.As(err, &retryableCleanupErr) {
+			for grantKey := range retryableCleanupErr.skippedTrackedGrantIDs {
+				skippedTrackedGrantIDs[grantKey] = struct{}{}
+			}
 		}
 
 		var retryableErr *retryableTTSAccessConfigLookupError
@@ -4619,32 +4641,21 @@ func (b *Bot) runGuildTTSAccessReconcile(ctx context.Context, guildID string, al
 			if stdErrors.Is(err, errTTSAccessRefreshQueued) {
 				continue
 			}
-			retryableErr = &retryableTTSAccessConfigLookupError{guildID: guildID, err: refreshErr}
+			retryableErr = &retryableTTSAccessConfigLookupError{guildID: guildID, err: err}
 		} else if stdErrors.As(err, &retryableErr) {
 			if !allowTrackedGrantCleanup && len(b.pendingLiveTTSAccessMemberRefreshes(guildID)) == 0 {
 				return err
 			}
 		} else {
-			var retryableMemberResolutionErr *retryableTTSAccessMemberResolutionError
-			if stdErrors.As(err, &retryableMemberResolutionErr) {
-				for userID, fresh := range freshMembers {
-					if fresh.member == nil {
-						b.queueLiveTTSAccessMemberRefresh(liveVoiceStateHandle{guildID: guildID, userID: userID, currentChannelID: fresh.voiceChannelID})
-						delete(freshMembers, userID)
-					}
-				}
+			if retryableMemberResolutionErr != nil {
 				retryableErr = &retryableTTSAccessConfigLookupError{guildID: retryableMemberResolutionErr.guildID, err: retryableMemberResolutionErr}
 			} else {
 				var retryableGrantAddErr *retryableTTSRoleGrantAddError
 				if stdErrors.As(err, &retryableGrantAddErr) {
 					retryableErr = &retryableTTSAccessConfigLookupError{guildID: retryableGrantAddErr.guildID, err: retryableGrantAddErr}
 				} else {
-					var retryableCleanupErr *retryableTTSRoleGrantCleanupError
-					if !stdErrors.As(err, &retryableCleanupErr) {
+					if retryableCleanupErr == nil {
 						return err
-					}
-					for grantKey := range retryableCleanupErr.skippedTrackedGrantIDs {
-						skippedTrackedGrantIDs[grantKey] = struct{}{}
 					}
 					retryableErr = &retryableTTSAccessConfigLookupError{guildID: retryableCleanupErr.guildID, err: retryableCleanupErr.Unwrap()}
 				}
