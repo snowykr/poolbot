@@ -327,14 +327,40 @@ class ReadyzRouteTest(unittest.TestCase):
         self.assertNotIn(b"invalid-secret", voice.body)
 
     def test_legacy_voice_readiness_does_not_probe_cartesia(self) -> None:
-        probe = AsyncMock(return_value=(True, None, None))
-        with patch.object(app, "ffmpeg_path", return_value="/usr/bin/ffmpeg"), patch.object(
-            app, "cartesia_api_key", return_value="configured-secret"
-        ), patch.object(app, "cartesia_voice_catalog_readiness", new=probe):
-            response = self.readyz("gtts-ko")
+        for voice_key in ("edge-female", "edge-male", "gtts-ko"):
+            with self.subTest(voice_key=voice_key):
+                probe = AsyncMock(return_value=(True, None, None))
+                with patch.object(app, "ffmpeg_path", return_value="/usr/bin/ffmpeg"), patch.object(
+                    app, "cartesia_api_key", return_value="configured-secret"
+                ), patch.object(app, "cartesia_voice_catalog_readiness", new=probe):
+                    response = self.readyz(voice_key)
 
-        self.assertEqual(response.status_code, 200)
-        probe.assert_not_awaited()
+                self.assertEqual(response.status_code, 200)
+                body = json.loads(response.body)
+                self.assertTrue(body["cartesia"]["configured"])
+                self.assertEqual(body["cartesia"]["status"], "not_checked")
+                self.assertNotIn(b"configured-secret", response.body)
+                probe.assert_not_awaited()
+
+    def test_legacy_voice_after_cartesia_probe_reports_not_checked(self) -> None:
+        for ready, error_code, status_class in (
+            (True, None, None),
+            (False, "provider_auth_failed", "http_401"),
+        ):
+            with self.subTest(ready=ready):
+                probe = AsyncMock(return_value=(ready, error_code, status_class))
+                with patch.object(app, "ffmpeg_path", return_value="/usr/bin/ffmpeg"), patch.object(
+                    app, "cartesia_api_key", return_value="configured-secret"
+                ), patch.object(app, "cartesia_voice_catalog_readiness", new=probe):
+                    aggregate = self.readyz("")
+                    cartesia = self.readyz("cartesia-haeun")
+                    for voice_key in ("edge-female", "edge-male", "gtts-ko"):
+                        response = self.readyz(voice_key)
+                        self.assertEqual(response.status_code, 200)
+                        self.assertEqual(json.loads(response.body)["cartesia"]["status"], "not_checked")
+                self.assertEqual(json.loads(aggregate.body)["cartesia"]["status"], "ready" if ready else "unavailable")
+                self.assertEqual(cartesia.status_code, 200 if ready else 503)
+                self.assertEqual(probe.await_count, 2)
 
     def test_refresh_query_forces_cartesia_catalog_probe(self) -> None:
         probe = AsyncMock(return_value=(True, None, None))
