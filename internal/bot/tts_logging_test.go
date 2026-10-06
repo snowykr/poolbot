@@ -147,15 +147,24 @@ func TestTTSStructuredLogReasons(t *testing.T) {
 		}
 	})
 
-	t.Run("formats the complete desired-member snapshot", func(t *testing.T) {
+	t.Run("formats aggregate desired-member snapshot without exposing roster", func(t *testing.T) {
 		fields := ttsAccessReconcileLogFields("guild-1", "bot-1", "role-1", map[string]*discordMember{
 			"user-2": nil,
 			"user-1": nil,
+			"   ":    nil,
 		}, 1, true)
 		line := formatTTSEvent(ttsLogEventAccess, ttsLogOutcomeSuccess, ttsLogReasonCandidateSnapshot, fields)
-		for _, want := range []string{`desired_member_count="2"`, `desired_user_ids="user-1,user-2"`, `unresolved_desired_member_count="1"`, `desired_member_resolution_incomplete="true"`} {
+		for _, want := range []string{`desired_member_count="2"`, `unresolved_desired_member_count="1"`, `desired_member_resolution_incomplete="true"`} {
 			if !strings.Contains(line, want) {
 				t.Fatalf("expected %q in log line %q", want, line)
+			}
+		}
+		if _, exists := fields["desired_user_ids"]; exists {
+			t.Fatal("candidate snapshot must not contain the desired-member roster")
+		}
+		for _, privateValue := range []string{"user-1", "user-2"} {
+			if strings.Contains(line, privateValue) {
+				t.Fatalf("candidate snapshot exposes member ID %q: %q", privateValue, line)
 			}
 		}
 	})

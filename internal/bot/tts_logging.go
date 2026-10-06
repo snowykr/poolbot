@@ -131,20 +131,17 @@ func ttsAccessVoiceStateLogFields(handle liveVoiceStateHandle) map[string]string
 }
 
 func ttsAccessReconcileLogFields(guildID, externalBotUserID, chatRoleID string, desiredMembers map[string]*discordMember, unresolvedDesiredMemberCount int, desiredMemberResolutionIncomplete bool) map[string]string {
-	desiredUserIDs := make([]string, 0, len(desiredMembers))
+	desiredMemberCount := 0
 	for userID := range desiredMembers {
-		userID = strings.TrimSpace(userID)
-		if userID != "" {
-			desiredUserIDs = append(desiredUserIDs, userID)
+		if strings.TrimSpace(userID) != "" {
+			desiredMemberCount++
 		}
 	}
-	sort.Strings(desiredUserIDs)
 
 	return map[string]string{
 		"chat_role_id":                         strings.TrimSpace(chatRoleID),
-		"desired_member_count":                 fmt.Sprintf("%d", len(desiredUserIDs)),
+		"desired_member_count":                 fmt.Sprintf("%d", desiredMemberCount),
 		"desired_member_resolution_incomplete": fmt.Sprintf("%t", desiredMemberResolutionIncomplete),
-		"desired_user_ids":                     strings.Join(desiredUserIDs, ","),
 		"external_bot_user_id":                 strings.TrimSpace(externalBotUserID),
 		"guild_id":                             strings.TrimSpace(guildID),
 		"unresolved_desired_member_count":      fmt.Sprintf("%d", unresolvedDesiredMemberCount),

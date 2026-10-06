@@ -8,6 +8,7 @@ Zero-role or sparse users could be treated as unresolved too early and get skipp
 
 - Desired sparse/identity-only users stay in grant scope and can reach fail-open grant handling.
 - Cold startup/cache-miss paths now enter retry and deferred-retry recovery instead of terminating reconciliation.
+- Routine access candidate snapshots log member counts and resolution status, not the eligible-member ID roster. Individual role-operation diagnostics retain the affected user ID.
 - When config confirmation keeps failing for a queued member refresh, the worker retains that request and schedules a deferred retry after bounded immediate attempts, including startup-safe reconciles. Exhausted live config lookups also schedule deferred tracked-grant cleanup after departures.
 - The worker confirms active config before any queued member REST lookup; a deactivated config drops pending member refreshes, and departure cancels pending joins without requeuing snapshots for departed members so cleanup cannot be blocked by that lookup.
 - Fresh REST roles are kept in the reconcile worker rather than overwriting the gateway member cache. If gateway-cached roles change during a lookup or before a role mutation, the worker retries its snapshot rather than attributing a concurrently assigned manual role to the bot. An Unknown Member response remains unresolved, so old cached role bits cannot silently suppress a grant; unresolved adds remain non-owning until a fresh lookup confirms them.
