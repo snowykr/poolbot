@@ -26,6 +26,8 @@ type Bot struct {
 	cleanupTasksMux                  sync.RWMutex
 	guildTTSAccessReconciles         map[string]*guildTTSAccessReconcileState
 	guildTTSAccessReconcilesMux      sync.Mutex
+	liveTTSAccessMemberRefreshes     map[liveTTSAccessMemberRefreshKey]*liveVoiceStateHandle
+	liveTTSAccessMemberRefreshesMux  sync.Mutex
 	ttsAccessInterestedGuilds        map[string]ttsAccessInterestedGuildState
 	ttsAccessInterestedGuildsReady   bool
 	ttsAccessInterestedGuildsMux     sync.RWMutex

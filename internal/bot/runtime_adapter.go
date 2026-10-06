@@ -28,6 +28,10 @@ type discordRuntime interface {
 	ChannelMessagesBulkDelete(channelID string, messageIDs []string) error
 }
 
+type discordFreshGuildMemberRuntime interface {
+	GuildMemberFresh(guildID, userID string) (*discordMember, error)
+}
+
 type disgoRuntime struct {
 	client *disgobot.Client
 }
@@ -169,6 +173,26 @@ func (r *disgoRuntime) GuildMember(guildID, userID string) (*discordMember, erro
 		if member, ok := r.client.Caches.Member(gID, uID); ok {
 			return newDiscordMemberFromDisgo(member), nil
 		}
+	}
+	if r == nil || r.client == nil || r.client.Rest == nil {
+		return nil, fmt.Errorf("disgo rest is unavailable")
+	}
+	member, err := r.client.Rest.GetMember(gID, uID)
+	if err != nil {
+		return nil, err
+	}
+	return newDiscordMemberFromDisgo(*member), nil
+}
+
+// GuildMemberFresh bypasses the local cache and returns Discord's current member state.
+func (r *disgoRuntime) GuildMemberFresh(guildID, userID string) (*discordMember, error) {
+	gID, err := parseDisgoSnowflake(guildID)
+	if err != nil {
+		return nil, err
+	}
+	uID, err := parseDisgoSnowflake(userID)
+	if err != nil {
+		return nil, err
 	}
 	if r == nil || r.client == nil || r.client.Rest == nil {
 		return nil, fmt.Errorf("disgo rest is unavailable")
