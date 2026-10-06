@@ -253,6 +253,7 @@ func (b *Bot) normalizeTTSMessageContentPayload(guildID string, payload ttsIngre
 	normalized = ttsIngressCustomEmojiPattern.ReplaceAllString(normalized, " ")
 	normalized = stripTTSUnicodeEmoji(normalized)
 	normalized = normalizeTTSHangulJamoSequences(normalized)
+	normalized = strings.NewReplacer("<", "", ">", "").Replace(normalized)
 	normalized = strings.ReplaceAll(normalized, ";", " 땀 ")
 	normalized = strings.Join(strings.Fields(normalized), " ")
 	normalized = strings.TrimSpace(normalized)

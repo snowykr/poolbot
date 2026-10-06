@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -43,7 +44,10 @@ const (
 	maxLiveTTSAccessConfigLookupRetries     = 4
 )
 
-var errTTSAccessCachedGuildStateUnavailable = stdErrors.New("cached guild state is unavailable for TTS reconciliation")
+var (
+	errTTSAccessCachedGuildStateUnavailable = stdErrors.New("cached guild state is unavailable for TTS reconciliation")
+	errTTSAccessRefreshQueued               = stdErrors.New("new voice membership event queued during reconciliation")
+)
 
 var syncTTSRoleGrantJournalTempFile = func(file *os.File) error {
 	return file.Sync()
@@ -127,6 +131,11 @@ type retryableTTSAccessMemberResolutionError struct {
 	guildID string
 }
 
+type retryableLiveTTSAccessMemberRefreshError struct {
+	guildID string
+	err     error
+}
+
 type retryableTTSRoleGrantAddError struct {
 	guildID string
 	err     error
@@ -159,6 +168,14 @@ func (e *retryableTTSAccessMemberResolutionError) Error() string {
 		return "retryable TTS access member resolution error"
 	}
 	return fmt.Sprintf("eligible TTS access members in guild %s remain unresolved after hydration", e.guildID)
+}
+
+func (e *retryableLiveTTSAccessMemberRefreshError) Error() string {
+	return fmt.Sprintf("failed to refresh live TTS access member in guild %s: %v", e.guildID, e.err)
+}
+
+func (e *retryableLiveTTSAccessMemberRefreshError) Unwrap() error {
+	return e.err
 }
 
 func (e *retryableTTSRoleGrantAddError) Error() string {
@@ -314,6 +331,7 @@ func newBotWithBackend(ctx context.Context, cancel context.CancelFunc, cfg *conf
 		cleanupTasks:                  make(map[string]*CleanupTask),
 		cleanupTaskStops:              make(map[string]int),
 		guildTTSAccessReconciles:      make(map[string]*guildTTSAccessReconcileState),
+		liveTTSAccessMemberRefreshes:  make(map[liveTTSAccessMemberRefreshKey]*liveVoiceStateHandle),
 		ttsAccessInterestedGuilds:     make(map[string]ttsAccessInterestedGuildState),
 		inactiveStartupRestores:       make(map[string]*inactiveStartupRestoreState),
 		messageCreateRecoveries:       make(map[string]*messageCreateRecoveryState),
@@ -1096,78 +1114,41 @@ func (b *Bot) tryHydrateAndScheduleLiveGuildTTSAccessReconcileHandle(handle live
 	if guildID == "" {
 		return
 	}
-	if b.hasInFlightGuildTTSAccessReconcile(guildID) {
-		if b.shouldHydrateDuringInFlightLiveTTSAccessReconcile(guildID) {
-			b.hydrateLiveTTSAccessVoiceStateMemberHandle(handle)
-		}
-		b.scheduleGuildTTSAccessReconcile(guildID)
-		return
+	if strings.TrimSpace(handle.currentChannelID) == "" {
+		b.discardLiveTTSAccessMemberRefresh(guildID, handle.userID)
 	}
-
 	shouldSchedule, shouldHydrate, err := b.shouldScheduleLiveGuildTTSAccessReconcile(guildID)
 	if err != nil {
+		logTTSEvent(ttsLogLevelWarn, ttsLogEventAccess, ttsLogOutcomeFailure, ttsLogReasonConfigLookupFailed, mergeTTSLogFields(ttsAccessVoiceStateLogFields(handle), ttsLogErrorDiagnosticFields(err)))
 		logger.Warn("Failed to load TTS access config for guild %s before live voice-state reconcile; scheduling retry with backoff: %v", guildID, err)
+		if strings.TrimSpace(handle.currentChannelID) != "" && strings.TrimSpace(handle.userID) != "" {
+			b.queueLiveTTSAccessMemberRefresh(handle)
+		}
 		b.scheduleGuildTTSAccessReconcile(guildID)
 		return
 	}
 	if !shouldSchedule {
+		logTTSEvent(ttsLogLevelDebug, ttsLogEventAccess, ttsLogOutcomeSkipped, ttsLogReasonConfigInactive, ttsAccessVoiceStateLogFields(handle))
 		return
 	}
 
 	if shouldHydrate {
-		b.hydrateLiveTTSAccessVoiceStateMemberHandle(handle)
+		b.queueLiveTTSAccessMemberRefresh(handle)
 	}
+	logTTSEvent(ttsLogLevelInfo, ttsLogEventAccess, ttsLogOutcomeScheduled, ttsLogReasonVoiceMembershipChanged, ttsAccessVoiceStateLogFields(handle))
 	b.scheduleGuildTTSAccessReconcile(guildID)
 }
 
-func (b *Bot) shouldHydrateDuringInFlightLiveTTSAccessReconcile(guildID string) bool {
-	guildID = strings.TrimSpace(guildID)
-	if guildID == "" {
-		return false
-	}
-
-	b.guildTTSAccessReconcilesMux.Lock()
-	_, inFlight := b.guildTTSAccessReconciles[guildID]
-	b.guildTTSAccessReconcilesMux.Unlock()
-	if !inFlight {
-		return false
-	}
-
-	b.ttsAccessInterestedGuildsMux.RLock()
-	interestedState := b.ttsAccessInterestedGuilds[guildID]
-	interestedReady := b.ttsAccessInterestedGuildsReady
-	b.ttsAccessInterestedGuildsMux.RUnlock()
-	if !interestedReady {
-		return true
-	}
-
-	return interestedState.configInterestStale || interestedState.hasConfig
-}
-
-func (b *Bot) hydrateLiveTTSAccessVoiceStateMemberHandle(handle liveVoiceStateHandle) {
+func (b *Bot) hydrateLiveTTSAccessVoiceStateMemberHandle(handle liveVoiceStateHandle) (*discordMember, error) {
 	guildID := strings.TrimSpace(handle.guildID)
 	userID := strings.TrimSpace(handle.userID)
 	channelID := strings.TrimSpace(handle.currentChannelID)
 	if guildID == "" || userID == "" || channelID == "" {
-		return
+		return nil, nil
 	}
 
 	if !b.hasOwnedDiscordState() {
-		return
-	}
-	if member := b.ownedGuildMemberState(guildID, userID); memberHasAssignedRoles(member) {
-		return
-	}
-
-	fallbackMember := cloneVoiceStateMember(handle.member, guildID)
-	if memberHasAssignedRoles(fallbackMember) {
-		if err := b.cacheOwnedGuildMemberState(guildID, fallbackMember); err != nil {
-			logger.Warn("Failed to seed live TTS voice-state member %s in guild %s from event snapshot: %v", userID, guildID, err)
-		}
-		return
-	}
-	if fallbackMember != nil && !hasResolvedVoiceStateMemberIdentity(fallbackMember) {
-		return
+		return nil, nil
 	}
 
 	var hydratedMember *discordMember
@@ -1178,6 +1159,8 @@ func (b *Bot) hydrateLiveTTSAccessVoiceStateMemberHandle(handle liveVoiceStateHa
 		runtime := b.resolveDiscordRuntime()
 		if runtime == nil {
 			err = fmt.Errorf("discord runtime is unavailable")
+		} else if freshRuntime, ok := runtime.(discordFreshGuildMemberRuntime); ok {
+			hydratedMember, err = freshRuntime.GuildMemberFresh(guildID, userID)
 		} else {
 			hydratedMember, err = runtime.GuildMember(guildID, userID)
 		}
@@ -1185,15 +1168,185 @@ func (b *Bot) hydrateLiveTTSAccessVoiceStateMemberHandle(handle liveVoiceStateHa
 	if err != nil {
 		if !isDiscordRESTErrorCode(err, discordErrCodeUnknownMember) {
 			logger.Warn("Failed to hydrate live TTS voice-state member %s in guild %s before reconcile: %v", userID, guildID, err)
+			return nil, err
 		}
-		return
+		return nil, nil
 	}
 	if hydratedMember == nil || !memberHasIdentity(hydratedMember) {
+		return nil, fmt.Errorf("discord returned an invalid member for live TTS access refresh in guild %s user %s", guildID, userID)
+	}
+	return hydratedMember, nil
+}
+
+type liveTTSAccessMemberRefreshKey struct {
+	guildID string
+	userID  string
+}
+
+func (b *Bot) queueLiveTTSAccessMemberRefresh(handle liveVoiceStateHandle) {
+	if b == nil {
 		return
 	}
-	if err := b.cacheOwnedGuildMemberState(guildID, hydratedMember); err != nil {
-		logger.Warn("Failed to cache hydrated live TTS voice-state member %s in guild %s: %v", userID, guildID, err)
+	guildID := strings.TrimSpace(handle.guildID)
+	userID := strings.TrimSpace(handle.userID)
+	if guildID == "" || userID == "" {
+		return
 	}
+	key := liveTTSAccessMemberRefreshKey{guildID: guildID, userID: userID}
+	b.liveTTSAccessMemberRefreshesMux.Lock()
+	defer b.liveTTSAccessMemberRefreshesMux.Unlock()
+
+	if b.liveTTSAccessMemberRefreshes == nil {
+		b.liveTTSAccessMemberRefreshes = make(map[liveTTSAccessMemberRefreshKey]*liveVoiceStateHandle)
+	}
+	b.liveTTSAccessMemberRefreshes[key] = &handle
+}
+
+func (b *Bot) discardLiveTTSAccessMemberRefresh(guildID, userID string) {
+	key := liveTTSAccessMemberRefreshKey{guildID: strings.TrimSpace(guildID), userID: strings.TrimSpace(userID)}
+	if key.guildID == "" || key.userID == "" {
+		return
+	}
+	b.liveTTSAccessMemberRefreshesMux.Lock()
+	delete(b.liveTTSAccessMemberRefreshes, key)
+	b.liveTTSAccessMemberRefreshesMux.Unlock()
+}
+
+func (b *Bot) pendingLiveTTSAccessMemberRefreshes(guildID string) []*liveVoiceStateHandle {
+	guildID = strings.TrimSpace(guildID)
+	if b == nil || guildID == "" {
+		return nil
+	}
+	b.liveTTSAccessMemberRefreshesMux.Lock()
+	defer b.liveTTSAccessMemberRefreshesMux.Unlock()
+
+	handles := make([]*liveVoiceStateHandle, 0)
+	for key, handle := range b.liveTTSAccessMemberRefreshes {
+		if key.guildID == guildID {
+			handles = append(handles, handle)
+		}
+	}
+	return handles
+}
+
+type liveTTSAccessFreshMember struct {
+	member         *discordMember
+	cachedRoles    []string
+	voiceChannelID string
+	failedRefresh  *liveVoiceStateHandle
+}
+
+func (b *Bot) refreshPendingLiveTTSAccessMembers(guildID string, freshMembers map[string]liveTTSAccessFreshMember) error {
+	// Failed snapshots protect only their own member during reconciliation.
+	// Clear them before the next attempt so retained requests are retried.
+	for userID, fresh := range freshMembers {
+		if fresh.failedRefresh != nil {
+			delete(freshMembers, userID)
+		}
+	}
+	var refreshErr error
+	for {
+		handles := b.pendingLiveTTSAccessMemberRefreshes(guildID)
+		if len(handles) == 0 {
+			return nil
+		}
+		attempted := false
+		for _, handle := range handles {
+			if fresh := freshMembers[handle.userID]; fresh.failedRefresh == handle {
+				continue
+			}
+			attempted = true
+			config, err := b.getTTSChannelConfig(guildID)
+			if err != nil {
+				return &retryableTTSAccessConfigLookupError{guildID: guildID, err: err}
+			}
+			if active, _, _ := activeTTSAccessConfigIDs(config); !active {
+				key := liveTTSAccessMemberRefreshKey{guildID: strings.TrimSpace(handle.guildID), userID: strings.TrimSpace(handle.userID)}
+				b.liveTTSAccessMemberRefreshesMux.Lock()
+				if b.liveTTSAccessMemberRefreshes[key] == handle {
+					delete(b.liveTTSAccessMemberRefreshes, key)
+				}
+				b.liveTTSAccessMemberRefreshesMux.Unlock()
+				continue
+			}
+			beforeMember := b.cachedLiveTTSAccessMember(guildID, handle.userID)
+			beforeRoles := append([]string(nil), memberRoleIDs(beforeMember)...)
+			member, err := b.hydrateLiveTTSAccessVoiceStateMemberHandle(*handle)
+			key := liveTTSAccessMemberRefreshKey{guildID: strings.TrimSpace(handle.guildID), userID: strings.TrimSpace(handle.userID)}
+			b.liveTTSAccessMemberRefreshesMux.Lock()
+			if b.liveTTSAccessMemberRefreshes[key] != handle {
+				b.liveTTSAccessMemberRefreshesMux.Unlock()
+				continue
+			}
+			if !slices.Equal(beforeRoles, memberRoleIDs(b.cachedLiveTTSAccessMember(guildID, handle.userID))) {
+				b.liveTTSAccessMemberRefreshes[key] = &liveVoiceStateHandle{guildID: handle.guildID, userID: handle.userID, currentChannelID: handle.currentChannelID}
+				b.liveTTSAccessMemberRefreshesMux.Unlock()
+				return &retryableLiveTTSAccessMemberRefreshError{guildID: guildID, err: fmt.Errorf("member roles changed during refresh")}
+			}
+			if err != nil {
+				freshMembers[key.userID] = liveTTSAccessFreshMember{cachedRoles: beforeRoles, voiceChannelID: handle.currentChannelID, failedRefresh: handle}
+				b.liveTTSAccessMemberRefreshesMux.Unlock()
+				if refreshErr == nil {
+					refreshErr = &retryableLiveTTSAccessMemberRefreshError{guildID: guildID, err: err}
+				}
+				continue
+			}
+			if freshMembers != nil {
+				freshMembers[key.userID] = liveTTSAccessFreshMember{member: member, cachedRoles: beforeRoles, voiceChannelID: handle.currentChannelID}
+			}
+			delete(b.liveTTSAccessMemberRefreshes, key)
+			b.liveTTSAccessMemberRefreshesMux.Unlock()
+			if member != nil {
+				logTTSEvent(ttsLogLevelInfo, ttsLogEventAccess, ttsLogOutcomeSuccess, ttsLogReasonMemberHydrated, ttsAccessVoiceStateLogFields(*handle))
+			}
+		}
+		if !attempted {
+			return refreshErr
+		}
+	}
+}
+
+func (b *Bot) cachedLiveTTSAccessMember(guildID, userID string) *discordMember {
+	cache := b.resolveDiscordStateCache()
+	if cached, ok := cache.(interface {
+		MemberCached(guildID, userID string) (*discordMember, error)
+	}); ok {
+		member, _ := cached.MemberCached(guildID, userID)
+		return member
+	}
+	return b.ownedGuildMemberState(guildID, userID)
+}
+
+type liveTTSAccessFreshMembersContextKey struct{}
+
+func (b *Bot) checkPendingLiveTTSAccessMemberRefreshes(ctx context.Context, guildID string) error {
+	freshMembers, ok := ctx.Value(liveTTSAccessFreshMembersContextKey{}).(map[string]liveTTSAccessFreshMember)
+	if !ok {
+		return nil
+	}
+	for userID, fresh := range freshMembers {
+		if !slices.Equal(fresh.cachedRoles, memberRoleIDs(b.cachedLiveTTSAccessMember(guildID, userID))) {
+			channelID := ""
+			for _, voiceState := range guildVoiceStates(b.ownedGuildState(guildID)) {
+				if voiceStateUserID(voiceState) == userID {
+					channelID = voiceStateChannelID(voiceState)
+					break
+				}
+			}
+			if channelID != "" {
+				b.queueLiveTTSAccessMemberRefresh(liveVoiceStateHandle{guildID: guildID, userID: userID, currentChannelID: channelID})
+			}
+			delete(freshMembers, userID)
+		}
+	}
+	for _, handle := range b.pendingLiveTTSAccessMemberRefreshes(guildID) {
+		// A failed lookup defers only this exact request. A replacement event
+		// must still fence mutations until its newer snapshot is processed.
+		if fresh := freshMembers[handle.userID]; fresh.failedRefresh != handle {
+			return &retryableLiveTTSAccessMemberRefreshError{guildID: guildID, err: errTTSAccessRefreshQueued}
+		}
+	}
+	return nil
 }
 
 func (b *Bot) disconnectTTSSessionIfBotLeftAloneHandle(handle liveVoiceStateHandle) {
@@ -1370,14 +1523,6 @@ func (b *Bot) handleGuildSnapshotEvent(guildID string, snapshot *discordGuild) {
 func (b *Bot) shouldScheduleLiveGuildTTSAccessReconcile(guildID string) (bool, bool, error) {
 	guildID = strings.TrimSpace(guildID)
 	if guildID == "" {
-		return false, false, nil
-	}
-
-	b.ttsAccessInterestedGuildsMux.RLock()
-	interestedState := b.ttsAccessInterestedGuilds[guildID]
-	interestedReady := b.ttsAccessInterestedGuildsReady
-	b.ttsAccessInterestedGuildsMux.RUnlock()
-	if interestedReady && !interestedState.configInterestStale && !interestedState.hasConfig && !interestedState.hasTrackedGrant {
 		return false, false, nil
 	}
 
@@ -2586,6 +2731,12 @@ func (b *Bot) reconcileGuildTTSAccessWithContextAndSkipSet(ctx context.Context, 
 				return err
 			}
 		}
+		if active {
+			logTTSEvent(ttsLogLevelInfo, ttsLogEventAccess, ttsLogOutcomeSuccess, ttsLogReasonCandidateSnapshot, ttsAccessReconcileLogFields(guildID, externalBotUserID, chatRoleID, desiredMembers, len(unresolvedDesiredUsers), desiredMemberResolutionIncomplete))
+		}
+	}
+	if err := b.checkPendingLiveTTSAccessMemberRefreshes(ctx, guildID); err != nil {
+		return err
 	}
 
 	desiredUsers := make(map[string]struct{}, len(desiredMembers))
@@ -2756,6 +2907,14 @@ func (b *Bot) reconcileGuildTTSAccessWithContextAndSkipSet(ctx context.Context, 
 			if err := ctx.Err(); err != nil {
 				return err
 			}
+			if err := b.checkPendingLiveTTSAccessMemberRefreshes(ctx, guildID); err != nil {
+				return err
+			}
+			if freshMembers, ok := ctx.Value(liveTTSAccessFreshMembersContextKey{}).(map[string]liveTTSAccessFreshMember); ok {
+				if fresh := freshMembers[userID]; fresh.failedRefresh != nil {
+					continue
+				}
+			}
 			existingGrant := existingChatRoleGrantByUser[userID]
 			hadExistingGrant := existingGrant != nil
 			_, unresolved := unresolvedDesiredUsers[userID]
@@ -2766,6 +2925,9 @@ func (b *Bot) reconcileGuildTTSAccessWithContextAndSkipSet(ctx context.Context, 
 			}
 
 			if !unresolved && member != nil && memberHasRole(member, chatRoleID) {
+				if existingGrant == nil {
+					logTTSEvent(ttsLogLevelInfo, ttsLogEventAccess, ttsLogOutcomeSkipped, ttsLogReasonManualRoleAlreadyPresent, ttsAccessRoleLogFields(guildID, userID, chatRoleID, "", "resolved", nil))
+				}
 				shouldPromoteExistingRoleGrant := existingGrant != nil &&
 					(existingGrant.State == models.TTSRoleGrantStatePending ||
 						existingGrant.State == models.TTSRoleGrantStateIntentOnly ||
@@ -2804,7 +2966,16 @@ func (b *Bot) reconcileGuildTTSAccessWithContextAndSkipSet(ctx context.Context, 
 			if err := ctx.Err(); err != nil {
 				return err
 			}
+			if err := b.checkPendingLiveTTSAccessMemberRefreshes(ctx, guildID); err != nil {
+				return err
+			}
+			memberResolution := "resolved"
+			if unresolved {
+				memberResolution = "unresolved"
+			}
+			logTTSEvent(ttsLogLevelInfo, ttsLogEventAccess, ttsLogOutcomeScheduled, ttsLogReasonRoleAddAttempt, ttsAccessRoleLogFields(guildID, userID, chatRoleID, existingGrant.State, memberResolution, nil))
 			if err := b.addMemberRole(guildID, userID, chatRoleID); err != nil {
+				logTTSEvent(ttsLogLevelWarn, ttsLogEventAccess, ttsLogOutcomeFailure, ttsLogReasonRoleAddFailure, ttsAccessRoleLogFields(guildID, userID, chatRoleID, existingGrant.State, memberResolution, ttsLogErrorDiagnosticFields(err)))
 				logger.Warn("Failed to add TTS chat role %s to user %s in guild %s during reconcile: %v", chatRoleID, userID, guildID, err)
 				if shouldPreservePendingTTSRoleGrantOnAddError(err) && retryableAddErr == nil {
 					retryableAddErr = &retryableTTSRoleGrantAddError{guildID: guildID, err: err}
@@ -2853,6 +3024,20 @@ func (b *Bot) reconcileGuildTTSAccessWithContextAndSkipSet(ctx context.Context, 
 				}
 				continue
 			}
+			if freshMembers, ok := ctx.Value(liveTTSAccessFreshMembersContextKey{}).(map[string]liveTTSAccessFreshMember); ok {
+				if fresh, exists := freshMembers[userID]; exists {
+					observed := append([]string(nil), memberRoleIDs(b.cachedLiveTTSAccessMember(guildID, userID))...)
+					observedSorted := slices.Clone(observed)
+					expected := append(append([]string(nil), fresh.cachedRoles...), chatRoleID)
+					slices.Sort(observedSorted)
+					slices.Sort(expected)
+					if slices.Equal(observedSorted, expected) {
+						fresh.cachedRoles = observed
+						freshMembers[userID] = fresh
+					}
+				}
+			}
+			logTTSEvent(ttsLogLevelInfo, ttsLogEventAccess, ttsLogOutcomeSuccess, ttsLogReasonRoleAddSuccess, ttsAccessRoleLogFields(guildID, userID, chatRoleID, existingGrant.State, memberResolution, nil))
 			if unresolved {
 				if existingGrant == nil || existingGrant.State == models.TTSRoleGrantStateIntentOnly || existingGrant.State == models.TTSRoleGrantStateUnconfirmed {
 					if err := b.upsertTTSRoleGrant(&models.TTSRoleGrant{GuildID: guildID, UserID: userID, RoleID: chatRoleID, State: models.TTSRoleGrantStateAppliedUnconfirmed}); err != nil {
@@ -2957,6 +3142,9 @@ func (b *Bot) reconcileGuildTTSAccessWithContextAndSkipSet(ctx context.Context, 
 		if err := ctx.Err(); err != nil {
 			return err
 		}
+		if err := b.checkPendingLiveTTSAccessMemberRefreshes(ctx, guildID); err != nil {
+			return err
+		}
 		if grant == nil {
 			continue
 		}
@@ -3001,6 +3189,9 @@ func (b *Bot) reconcileGuildTTSAccessWithContextAndSkipSet(ctx context.Context, 
 		if err := ctx.Err(); err != nil {
 			return err
 		}
+		if err := b.checkPendingLiveTTSAccessMemberRefreshes(ctx, guildID); err != nil {
+			return err
+		}
 		if err := b.removeMemberRole(guildID, grantUserID, grantRoleID); err != nil {
 			if isTerminalTTSRoleRemovalError(err) {
 				logger.Warn("Failed to remove tracked TTS role %s from user %s in guild %s during reconcile because Discord reported terminal state; deleting tracked grant anyway: %v", grantRoleID, grantUserID, guildID, err)
@@ -3042,6 +3233,9 @@ func (b *Bot) reconcileGuildTTSAccessWithContextAndSkipSet(ctx context.Context, 
 	}
 	if active && desiredMemberResolutionIncomplete && shouldRetryIncompleteTTSAccessMemberResolution(ctx) {
 		return &retryableTTSAccessMemberResolutionError{guildID: guildID}
+	}
+	if active {
+		logTTSEvent(ttsLogLevelInfo, ttsLogEventAccess, ttsLogOutcomeSuccess, ttsLogReasonReconcileCompleted, ttsAccessReconcileLogFields(guildID, externalBotUserID, chatRoleID, desiredMembers, len(unresolvedDesiredUsers), desiredMemberResolutionIncomplete))
 	}
 
 	return nil
@@ -3347,7 +3541,7 @@ func (b *Bot) computeDesiredTTSAccessMembers(ctx context.Context, guildID, exter
 		return make(map[string]*discordMember), make(map[string]struct{}), false, false, nil
 	}
 	if !b.hasOwnedDiscordState() {
-		return nil, nil, false, false, fmt.Errorf("discord state cache is unavailable for guild %s TTS reconciliation", guildID)
+		return nil, nil, false, false, fmt.Errorf("%w for guild %s", errTTSAccessCachedGuildStateUnavailable, guildID)
 	}
 
 	guild := b.ownedGuildState(guildID)
@@ -3405,9 +3599,21 @@ func (b *Bot) computeDesiredTTSAccessMembers(ctx context.Context, guildID, exter
 		}
 
 		allowHydration := botChannelID == "" || channelID == botChannelID
-		member, unresolved, err := b.cachedGuildMemberForTTSAccess(guildID, voiceState, allowHydration)
-		if err != nil {
-			return nil, nil, false, false, err
+		var member *discordMember
+		var unresolved bool
+		freshMembers, hasFreshContext := ctx.Value(liveTTSAccessFreshMembersContextKey{}).(map[string]liveTTSAccessFreshMember)
+		if fresh, exists := freshMembers[userID]; hasFreshContext && exists {
+			member = fresh.member
+			if member == nil {
+				member = &discordMember{GuildID: guildID, User: &discordUser{ID: userID}}
+				unresolved = true
+			}
+		} else {
+			var err error
+			member, unresolved, err = b.cachedGuildMemberForTTSAccess(guildID, voiceState, allowHydration)
+			if err != nil {
+				return nil, nil, false, false, err
+			}
 		}
 		if member == nil {
 			memberResolutionIncomplete = true
@@ -4268,10 +4474,6 @@ func memberUserIsBot(member *discordMember) bool {
 	return userIsBot(memberUser(member))
 }
 
-func hasResolvedVoiceStateMemberIdentity(member *discordMember) bool {
-	return memberHasIdentity(member)
-}
-
 func memberHasRole(member *discordMember, roleID string) bool {
 	if member == nil {
 		return false
@@ -4389,19 +4591,6 @@ func (b *Bot) scheduleDelayedGuildTTSAccessReconcile(guildID string, allowTracke
 	}(ctx)
 }
 
-func (b *Bot) hasInFlightGuildTTSAccessReconcile(guildID string) bool {
-	guildID = strings.TrimSpace(guildID)
-	if guildID == "" {
-		return false
-	}
-
-	b.guildTTSAccessReconcilesMux.Lock()
-	defer b.guildTTSAccessReconcilesMux.Unlock()
-
-	_, exists := b.guildTTSAccessReconciles[guildID]
-	return exists
-}
-
 func (b *Bot) runGuildTTSAccessReconcile(ctx context.Context, guildID string, allowTrackedGrantCleanup bool) error {
 	failures := 0
 	skippedTrackedGrantIDs := make(map[string]struct{})
@@ -4409,39 +4598,75 @@ func (b *Bot) runGuildTTSAccessReconcile(ctx context.Context, guildID string, al
 		ctx = context.Background()
 	}
 	ctx = context.WithValue(ctx, ttsAccessRetryIncompleteMemberResolutionContextKey{}, true)
+	freshMembers := make(map[string]liveTTSAccessFreshMember)
+	ctx = context.WithValue(ctx, liveTTSAccessFreshMembersContextKey{}, freshMembers)
 
 	for {
-		err := b.reconcileGuildTTSAccessWithContextAndSkipSet(ctx, guildID, allowTrackedGrantCleanup, skippedTrackedGrantIDs)
+		err := b.refreshPendingLiveTTSAccessMembers(guildID, freshMembers)
+		var memberRefreshErr *retryableLiveTTSAccessMemberRefreshError
+		if err == nil || stdErrors.As(err, &memberRefreshErr) {
+			if reconcileErr := b.reconcileGuildTTSAccessWithContextAndSkipSet(ctx, guildID, allowTrackedGrantCleanup, skippedTrackedGrantIDs); reconcileErr != nil {
+				if err == nil {
+					err = reconcileErr
+				} else {
+					err = stdErrors.Join(err, reconcileErr)
+				}
+			}
+		}
 		if err == nil || ctx.Err() != nil {
 			return err
 		}
 
+		// Reconciliation recovery work must survive even when a joined refresh
+		// failure takes precedence in the retry classification below.
+		var retryableMemberResolutionErr *retryableTTSAccessMemberResolutionError
+		if stdErrors.As(err, &retryableMemberResolutionErr) {
+			for userID, fresh := range freshMembers {
+				if fresh.member == nil && fresh.failedRefresh == nil {
+					b.queueLiveTTSAccessMemberRefresh(liveVoiceStateHandle{guildID: guildID, userID: userID, currentChannelID: fresh.voiceChannelID})
+					delete(freshMembers, userID)
+				}
+			}
+		}
+		var retryableCleanupErr *retryableTTSRoleGrantCleanupError
+		if stdErrors.As(err, &retryableCleanupErr) {
+			for grantKey := range retryableCleanupErr.skippedTrackedGrantIDs {
+				skippedTrackedGrantIDs[grantKey] = struct{}{}
+			}
+		}
+
 		var retryableErr *retryableTTSAccessConfigLookupError
-		if stdErrors.As(err, &retryableErr) {
-			if !allowTrackedGrantCleanup {
+		var refreshErr *retryableLiveTTSAccessMemberRefreshError
+		if stdErrors.As(err, &refreshErr) {
+			if stdErrors.Is(err, errTTSAccessRefreshQueued) {
+				continue
+			}
+			retryableErr = &retryableTTSAccessConfigLookupError{guildID: guildID, err: err}
+		} else if stdErrors.As(err, &retryableErr) {
+			if !allowTrackedGrantCleanup && len(b.pendingLiveTTSAccessMemberRefreshes(guildID)) == 0 {
 				return err
 			}
 		} else {
-			var retryableMemberResolutionErr *retryableTTSAccessMemberResolutionError
-			if stdErrors.As(err, &retryableMemberResolutionErr) {
+			if retryableMemberResolutionErr != nil {
 				retryableErr = &retryableTTSAccessConfigLookupError{guildID: retryableMemberResolutionErr.guildID, err: retryableMemberResolutionErr}
 			} else {
 				var retryableGrantAddErr *retryableTTSRoleGrantAddError
 				if stdErrors.As(err, &retryableGrantAddErr) {
 					retryableErr = &retryableTTSAccessConfigLookupError{guildID: retryableGrantAddErr.guildID, err: retryableGrantAddErr}
 				} else {
-					var retryableCleanupErr *retryableTTSRoleGrantCleanupError
-					if !stdErrors.As(err, &retryableCleanupErr) {
+					if retryableCleanupErr == nil {
 						return err
-					}
-					for grantKey := range retryableCleanupErr.skippedTrackedGrantIDs {
-						skippedTrackedGrantIDs[grantKey] = struct{}{}
 					}
 					retryableErr = &retryableTTSAccessConfigLookupError{guildID: retryableCleanupErr.guildID, err: retryableCleanupErr.Unwrap()}
 				}
 			}
 		}
 		if failures >= maxLiveTTSAccessConfigLookupRetries {
+			var configLookupErr *retryableTTSAccessConfigLookupError
+			if refreshErr != nil || len(b.pendingLiveTTSAccessMemberRefreshes(guildID)) != 0 || (allowTrackedGrantCleanup && stdErrors.As(err, &configLookupErr)) {
+				b.scheduleDelayedGuildTTSAccessReconcile(guildID, allowTrackedGrantCleanup, computeTimerRetryDelay(failures))
+				return nil
+			}
 			if _, ok := err.(*retryableTTSAccessMemberResolutionError); ok {
 				b.scheduleDelayedGuildTTSAccessReconcile(guildID, allowTrackedGrantCleanup, computeTimerRetryDelay(failures))
 				return nil

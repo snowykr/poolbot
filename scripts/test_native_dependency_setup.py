@@ -98,9 +98,9 @@ class NativeDependencySetupTest(unittest.TestCase):
 
     def test_dockerfile_installs_pinned_yt_dlp_wheel_with_uv(self) -> None:
         dockerfile = self.read("Dockerfile")
-        self.assertIn("ARG YTDLP_PYPI_VERSION=2026.3.17", dockerfile)
+        self.assertIn("ARG YTDLP_PYPI_VERSION=2026.8.19", dockerfile)
         self.assertIn(
-            "ARG YTDLP_PYPI_SHA256=32992db94303a8a5d211a183f2174834fe7f8c29d83ed2e7a324eae97a8f26d8",
+            "ARG YTDLP_PYPI_SHA256=1d57897e94c6665a0a6f9bc54b34e584284e32c034ffab3a7df25d8f7b24eedf",
             dockerfile,
         )
         self.assertIn("ghcr.io/astral-sh/uv:0.10.7", dockerfile)

@@ -109,6 +109,14 @@ func TestTTSStructuredLogReasons(t *testing.T) {
 				fields:  map[string]string{"guild_id": "guild-1", "target_voice_channel_id": "voice-1"},
 				wants:   []string{`reason="bot_alone_disconnect"`, `target_voice_channel_id="voice-1"`},
 			},
+			{
+				name:    "access role add attempt",
+				event:   ttsLogEventAccess,
+				outcome: ttsLogOutcomeScheduled,
+				reason:  ttsLogReasonRoleAddAttempt,
+				fields:  ttsAccessRoleLogFields("guild-1", "user-1", "role-1", "intent_only", "resolved", nil),
+				wants:   []string{`event="tts_access"`, `outcome="scheduled"`, `reason="role_add_attempt"`, `guild_id="guild-1"`, `user_id="user-1"`, `chat_role_id="role-1"`, `grant_state="intent_only"`, `member_resolution="resolved"`},
+			},
 		}
 
 		for _, tc := range cases {
@@ -120,6 +128,44 @@ func TestTTSStructuredLogReasons(t *testing.T) {
 					}
 				}
 			})
+		}
+	})
+
+	t.Run("formats voice membership scheduling fields", func(t *testing.T) {
+		fields := ttsAccessVoiceStateLogFields(liveVoiceStateHandle{
+			guildID:           "guild-1",
+			userID:            "user-1",
+			previousChannelID: "voice-1",
+			currentChannelID:  "voice-2",
+			membershipChanged: true,
+		})
+		line := formatTTSEvent(ttsLogEventAccess, ttsLogOutcomeScheduled, ttsLogReasonVoiceMembershipChanged, fields)
+		for _, want := range []string{`current_voice_channel_id="voice-2"`, `previous_voice_channel_id="voice-1"`, `membership_changed="true"`, `user_id="user-1"`} {
+			if !strings.Contains(line, want) {
+				t.Fatalf("expected %q in log line %q", want, line)
+			}
+		}
+	})
+
+	t.Run("formats aggregate desired-member snapshot without exposing roster", func(t *testing.T) {
+		fields := ttsAccessReconcileLogFields("guild-1", "bot-1", "role-1", map[string]*discordMember{
+			"user-2": nil,
+			"user-1": nil,
+			"   ":    nil,
+		}, 1, true)
+		line := formatTTSEvent(ttsLogEventAccess, ttsLogOutcomeSuccess, ttsLogReasonCandidateSnapshot, fields)
+		for _, want := range []string{`desired_member_count="2"`, `unresolved_desired_member_count="1"`, `desired_member_resolution_incomplete="true"`} {
+			if !strings.Contains(line, want) {
+				t.Fatalf("expected %q in log line %q", want, line)
+			}
+		}
+		if _, exists := fields["desired_user_ids"]; exists {
+			t.Fatal("candidate snapshot must not contain the desired-member roster")
+		}
+		for _, privateValue := range []string{"user-1", "user-2"} {
+			if strings.Contains(line, privateValue) {
+				t.Fatalf("candidate snapshot exposes member ID %q: %q", privateValue, line)
+			}
 		}
 	})
 

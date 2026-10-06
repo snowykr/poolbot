@@ -130,6 +130,24 @@ func (c *disgoStateCache) Member(guildID, userID string) (*discordMember, error)
 	return newDiscordMemberFromDisgo(*member), nil
 }
 
+// MemberCached returns only locally observed member state, without a REST fallback.
+func (c *disgoStateCache) MemberCached(guildID, userID string) (*discordMember, error) {
+	gID, err := parseDisgoSnowflake(guildID)
+	if err != nil {
+		return nil, err
+	}
+	uID, err := parseDisgoSnowflake(userID)
+	if err != nil {
+		return nil, err
+	}
+	if c != nil && c.client != nil && c.client.Caches != nil {
+		if member, ok := c.client.Caches.Member(gID, uID); ok {
+			return newDiscordMemberFromDisgo(member), nil
+		}
+	}
+	return nil, fmt.Errorf("disgo member cache miss")
+}
+
 func (c *disgoStateCache) MemberAdd(member *discordMember) error {
 	if member == nil {
 		return nil
