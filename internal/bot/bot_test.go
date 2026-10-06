@@ -9635,6 +9635,146 @@ func TestLiveTTSAccessDepartedMemberIsNotRequeuedAfterCacheChange(t *testing.T) 
 	state.assertTrackedUsers(t)
 }
 
+func TestRunGuildTTSAccessReconcileIsolatesPersistentMemberRefreshFailure(t *testing.T) {
+	for _, tracked := range []bool{false, true} {
+		name := "failed member awaiting grant"
+		if tracked {
+			name = "failed member protected from cleanup"
+		}
+		t.Run(name, func(t *testing.T) {
+			b := newTestBot()
+			defer b.lifecycleCancel()
+			guildID, botID, roleID := "guild-1", "bot-holder", "role-chat"
+			channelID := "tts-channel"
+			failedRoles := []string{"role-member"}
+			failedChannel := "voice-1"
+			grants := []*models.TTSRoleGrant{{GuildID: guildID, UserID: "departed", RoleID: roleID, State: models.TTSRoleGrantStateTracked}}
+			if tracked {
+				failedRoles = append(failedRoles, roleID)
+				failedChannel = "voice-2"
+				grants = append(grants, &models.TTSRoleGrant{GuildID: guildID, UserID: "failed", RoleID: roleID, State: models.TTSRoleGrantStateTracked})
+			}
+			state := newLiveTTSAccessState(t, guildID, botID, roleID,
+				[]*discordMember{
+					{GuildID: guildID, User: &discordUser{ID: botID, Bot: true}},
+					{GuildID: guildID, User: &discordUser{ID: "failed"}, Roles: failedRoles},
+					{GuildID: guildID, User: &discordUser{ID: "healthy"}, Roles: []string{"role-member"}},
+					{GuildID: guildID, User: &discordUser{ID: "departed"}, Roles: []string{roleID}},
+				},
+				[]*discordVoiceState{
+					{GuildID: guildID, UserID: botID, ChannelID: "voice-1"},
+					{GuildID: guildID, UserID: "failed", ChannelID: failedChannel},
+					{GuildID: guildID, UserID: "healthy", ChannelID: "voice-1"},
+				}, grants)
+			bindTestDiscordSession(b, state.session)
+			state.bind(t, b)
+			b.getTTSChannelConfigFn = func(string) (*models.TTSChannel, error) {
+				return &models.TTSChannel{GuildID: guildID, ChannelID: &channelID, ExternalBotUserID: &botID, ChatRoleID: &roleID, Enabled: true}, nil
+			}
+			failedLookups, healthyLookups := 0, 0
+			b.getGuildMemberFn = func(guildID, userID string) (*discordMember, error) {
+				if userID == "failed" {
+					failedLookups++
+					return nil, fmt.Errorf("persistent member REST failure")
+				}
+				if userID != "healthy" {
+					t.Fatalf("unexpected hydration for %s", userID)
+				}
+				healthyLookups++
+				return &discordMember{GuildID: guildID, User: &discordUser{ID: userID}, Roles: []string{"role-member"}}, nil
+			}
+			addRole := b.addMemberRoleFn
+			b.addMemberRoleFn = func(guildID, userID, roleID string) error {
+				if userID != "healthy" {
+					t.Fatalf("failed refresh must not permit a role add for %s", userID)
+				}
+				return addRole(guildID, userID, roleID)
+			}
+			removeRole := b.removeMemberRoleFn
+			b.removeMemberRoleFn = func(guildID, userID, roleID string) error {
+				if userID != "departed" {
+					t.Fatalf("failed refresh must protect tracked role for %s", userID)
+				}
+				return removeRole(guildID, userID, roleID)
+			}
+			waits := 0
+			deferred := make(chan time.Duration, 1)
+			b.cleanupWaitFn = func(ctx context.Context, delay time.Duration) bool {
+				waits++
+				if waits > maxLiveTTSAccessConfigLookupRetries {
+					deferred <- delay
+					return false
+				}
+				// Unrelated grants and removals must finish before the first retry.
+				if tracked {
+					state.assertTrackedUsers(t, "failed", "healthy")
+					state.assertUsersWithChatRole(t, roleID, "failed", "healthy")
+				} else {
+					state.assertTrackedUsers(t, "healthy")
+					state.assertUsersWithChatRole(t, roleID, "healthy")
+				}
+				return true
+			}
+			b.queueLiveTTSAccessMemberRefresh(liveVoiceStateHandle{guildID: guildID, userID: "failed", currentChannelID: failedChannel})
+			b.queueLiveTTSAccessMemberRefresh(liveVoiceStateHandle{guildID: guildID, userID: "healthy", currentChannelID: "voice-1"})
+			logs := captureBotLogsAtLevel(t, "info", func() {
+				if err := b.runGuildTTSAccessReconcile(b.backgroundContext(), guildID, true); err != nil {
+					t.Fatalf("expected isolated failure and deferred recovery, got %v", err)
+				}
+			})
+			for _, reason := range []string{ttsLogReasonCandidateSnapshot, ttsLogReasonRoleAddAttempt, ttsLogReasonRoleAddSuccess} {
+				if !strings.Contains(logs, `reason="`+reason+`"`) {
+					t.Fatalf("expected actual reconcile diagnostic %s in %s", reason, logs)
+				}
+			}
+			if strings.Contains(logs, "desired_user_ids") {
+				t.Fatal("reconciliation logs must not expose the eligible-member roster")
+			}
+			if failedLookups != maxLiveTTSAccessConfigLookupRetries+1 || healthyLookups != 1 {
+				t.Fatalf("unexpected refresh attempts: failed=%d healthy=%d", failedLookups, healthyLookups)
+			}
+			pending := b.pendingLiveTTSAccessMemberRefreshes(guildID)
+			if len(pending) != 1 || pending[0].userID != "failed" {
+				t.Fatalf("only failed member should remain pending, got %+v", pending)
+			}
+			select {
+			case delay := <-deferred:
+				if delay != computeTimerRetryDelay(maxLiveTTSAccessConfigLookupRetries) {
+					t.Fatalf("unexpected deferred delay: %v", delay)
+				}
+			case <-time.After(time.Second):
+				t.Fatal("failed member must retain deferred recovery")
+			}
+		})
+	}
+}
+
+func TestFailedLiveTTSAccessMemberRefreshStillFencesReplacement(t *testing.T) {
+	b := newTestBot()
+	defer b.lifecycleCancel()
+	guildID, channelID, botID, roleID := "guild-1", "tts-channel", "bot-holder", "role-chat"
+	bindTestDiscordSession(b, newTTSReconcileSession(t, guildID, nil, nil))
+	b.getTTSChannelConfigFn = func(string) (*models.TTSChannel, error) {
+		return &models.TTSChannel{GuildID: guildID, ChannelID: &channelID, ExternalBotUserID: &botID, ChatRoleID: &roleID, Enabled: true}, nil
+	}
+	b.getGuildMemberFn = func(string, string) (*discordMember, error) {
+		return nil, fmt.Errorf("member lookup failed")
+	}
+	b.queueLiveTTSAccessMemberRefresh(liveVoiceStateHandle{guildID: guildID, userID: "failed", currentChannelID: "voice-1"})
+	fresh := make(map[string]liveTTSAccessFreshMember)
+	if err := b.refreshPendingLiveTTSAccessMembers(guildID, fresh); err == nil {
+		t.Fatal("expected failed member lookup")
+	}
+	ctx := context.WithValue(context.Background(), liveTTSAccessFreshMembersContextKey{}, fresh)
+	if err := b.checkPendingLiveTTSAccessMemberRefreshes(ctx, guildID); err != nil {
+		t.Fatalf("processed failure must not block unrelated mutations: %v", err)
+	}
+	b.queueLiveTTSAccessMemberRefresh(liveVoiceStateHandle{guildID: guildID, userID: "failed", currentChannelID: "voice-2"})
+	if err := b.checkPendingLiveTTSAccessMemberRefreshes(ctx, guildID); !stdErrors.Is(err, errTTSAccessRefreshQueued) {
+		t.Fatalf("replacement refresh must fence stale decisions, got %v", err)
+	}
+}
+
 func TestRunGuildTTSAccessReconcileRetriesFailedMemberRefreshBeforeGrant(t *testing.T) {
 	b := newTestBot()
 	session := newTTSReconcileSession(t, "guild-1", nil, nil)
