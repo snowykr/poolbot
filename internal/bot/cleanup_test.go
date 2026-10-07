@@ -416,9 +416,11 @@ func TestComputeTimerSweepInterval(t *testing.T) {
 func TestTimerWorkerRunsCatchUpSweep(t *testing.T) {
 	b := newTestBot()
 	channel := &discordChannel{ID: "channel-1", GuildID: "guild-1", Name: "timer-room"}
+	defer b.cancelCleanupTaskRuntime(channel.GuildID, channel.ID)
 	delays := make(chan time.Duration, 2)
 	fetchStarted := make(chan struct{})
 	secondWait := make(chan struct{})
+	cancellationObserved := make(chan struct{})
 	waitCalls := 0
 
 	b.getChannelConfigFn = func(guildID, channelID string) (*models.Channel, error) {
@@ -432,6 +434,7 @@ func TestTimerWorkerRunsCatchUpSweep(t *testing.T) {
 		}
 		close(secondWait)
 		<-ctx.Done()
+		close(cancellationObserved)
 		return false
 	}
 	b.fetchChannelMessagesPageFn = func(channelID, beforeID string) ([]*discordMessage, error) {
@@ -457,12 +460,20 @@ func TestTimerWorkerRunsCatchUpSweep(t *testing.T) {
 		t.Fatal("expected catch-up sweep to run immediately")
 	}
 
-	b.cancelCleanupTaskRuntime(channel.GuildID, channel.ID)
-
 	select {
 	case <-secondWait:
 	case <-time.After(time.Second):
 		t.Fatal("expected worker to reach the next wait before cancellation")
+	}
+	if delay := <-delays; delay != computeTimerSweepInterval(600*time.Second) {
+		t.Fatalf("expected normal sweep cadence after catch-up, got %v", delay)
+	}
+
+	b.cancelCleanupTaskRuntime(channel.GuildID, channel.ID)
+	select {
+	case <-cancellationObserved:
+	case <-time.After(time.Second):
+		t.Fatal("expected next wait to stop on cancellation")
 	}
 }
 
