@@ -544,6 +544,8 @@ PY
 ```
 200이면 네 Cartesia 목소리가 함께 표시되고, 실패하면 네 목소리는 모두 숨겨집니다. API key 또는 보간된 Compose 환경을 출력하거나 로그에 남기지 마세요.
 
+`/readyz?voice_key=edge-female`, `edge-male`, `gtts-ko` 요청은 Cartesia 외부 검사를 수행하지 않습니다. 키가 설정되어 있으면 응답의 `cartesia.status`는 `not_checked`(미검사)이며 장애를 뜻하지 않습니다. 키 미설정은 `not_configured`, 실제 Cartesia 카탈로그 검사 성공은 `ready`, 실패는 `unavailable`로 구분합니다. Cartesia 상태 확인에는 위의 Cartesia 전용 요청 또는 `/readyz`를 사용하세요. readiness 성공은 실제 음성 합성 성공을 보장하지 않습니다.
+
 **사용 예시:**
 ```
 /풀봇 tts 채널 채널:#voice-chat
