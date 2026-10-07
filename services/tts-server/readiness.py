@@ -17,17 +17,16 @@ def build_readiness_payload(
     cartesia_ready: bool | None = None,
 ) -> dict[str, object]:
     local_status = "ready" if ffmpeg_available else "error"
-    if cartesia_ready is None:
-        cartesia_ready = cartesia_configured
     streaming_voice_modes = {
         voice: STREAMING_VOICE_MODES[voice]
         for voice in supported_voice_keys
         if voice in STREAMING_VOICE_MODES
     }
     cartesia_status = (
-        "ready" if cartesia_ready
-        else "unavailable" if cartesia_configured
-        else "not_configured"
+        "not_configured" if not cartesia_configured
+        else "not_checked" if cartesia_ready is None
+        else "ready" if cartesia_ready
+        else "unavailable"
     )
     payload: dict[str, object] = {
         "status": "ready" if ffmpeg_available else "degraded",
@@ -65,8 +64,6 @@ def cartesia_readiness_error_code_for_voice(
     cartesia_ready: bool | None = None,
     cartesia_error_code: str | None = None,
 ) -> str | None:
-    if cartesia_ready is None:
-        cartesia_ready = cartesia_configured
     if not voice_key.startswith(CARTESIA_VOICE_KEY_PREFIX):
         return None
     if voice_key not in supported_voice_keys:
@@ -88,8 +85,6 @@ def readiness_status_code_for_voice(
     cartesia_configured: bool,
     cartesia_ready: bool | None = None,
 ) -> int:
-    if cartesia_ready is None:
-        cartesia_ready = cartesia_configured
     if voice_key and voice_key not in supported_voice_keys:
         return 400
     if not ffmpeg_available:

@@ -18,6 +18,27 @@ VOICE_KEYS = (*LEGACY_VOICE_KEYS, *CARTESIA_VOICE_KEYS)
 
 
 class ReadyzSemanticsTest(unittest.TestCase):
+    def test_provider_payload_distinguishes_unchecked_from_observed_results(self) -> None:
+        for configured, ready, expected in (
+            (False, None, "not_configured"),
+            (True, None, "not_checked"),
+            (True, False, "unavailable"),
+            (True, True, "ready"),
+        ):
+            with self.subTest(configured=configured, ready=ready):
+                payload = readiness.build_readiness_payload(VOICE_KEYS, True, CARTESIA_VOICE_KEYS, configured, ready)
+                self.assertEqual(payload["cartesia"]["status"], expected)
+
+    def test_unchecked_configured_provider_cannot_admit_cartesia_voice(self) -> None:
+        self.assertEqual(
+            readiness.readiness_status_code_for_voice("cartesia-haeun", VOICE_KEYS, True, CARTESIA_VOICE_KEYS, True, None),
+            503,
+        )
+        self.assertEqual(
+            readiness.cartesia_readiness_error_code_for_voice("cartesia-haeun", VOICE_KEYS, True, CARTESIA_VOICE_KEYS, True, None),
+            "provider_unavailable",
+        )
+
     def test_payload_extends_legacy_catalog_and_preserves_gtts_streaming(self) -> None:
         payload = readiness.build_readiness_payload(VOICE_KEYS, True, CARTESIA_VOICE_KEYS, False)
         self.assertEqual(payload["status"], "ready")

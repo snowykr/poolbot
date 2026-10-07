@@ -1513,7 +1513,7 @@ async def readyz(request: FastAPIRequest):
             force_refresh=force_cartesia_refresh,
         )
         if cartesia_configured and ffmpeg_available and should_probe_cartesia
-        else (False, None, None)
+        else (None, None, None)
     )
     status_code = readiness_status_code_for_voice(
         voice_key,
