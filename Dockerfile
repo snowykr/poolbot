@@ -1,5 +1,5 @@
 # Build stage
-FROM golang:1.25.9-trixie AS builder
+FROM golang:1.26.10-trixie AS builder
 
 WORKDIR /build
 
