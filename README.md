@@ -27,7 +27,7 @@ PoolBot은 디스코드 채널에서 오래된 메시지를 자동으로 정리�
 
 ### 사전 요구사항
 
-- Go 1.25.3+
+- Go 1.26.10+ (`go.mod` 기준)
 - CGO가 활성화된 Go toolchain 및 `pkg-config`
 - Docker & Docker Compose (권장)
 - PostgreSQL 16+ (로컬 실행 시)
@@ -623,7 +623,7 @@ YouTube 메타데이터와 스트림 조회는 런타임의 `yt-dlp`를 사용�
 
 ## 기술 스택
 
-- **언어**: Go 1.25.3+ (`godave/libdave` 기반 DAVE 음성 경로 때문에 CGO 및 `pkg-config` 필요)
+- **언어**: Go 1.26.10+ (`go.mod` 기준, `godave/libdave` 기반 DAVE 음성 경로 때문에 CGO 및 `pkg-config` 필요)
 - **Discord 라이브러리**: 기본 gateway/backend 및 self TTS voice 경로는 `github.com/disgoorg/disgo` + `github.com/disgoorg/godave/golibdave` 사용
 - **데이터베이스**: PostgreSQL 16 (pgx/v5 드라이버)
 - **로깅**: logrus v1.9.3 + lumberjack (자동 로그 로테이션)

@@ -55,7 +55,7 @@ poolbot/
 
 ## CONVENTIONS
 
-- Use Go 1.25.9 from `go.mod`; Go targets require CGO because `godave/libdave` is linked through `pkg-config`.
+- Use Go 1.26.10 from `go.mod`; Go targets require CGO because `godave/libdave` is linked through `pkg-config`.
 - Prefer `make` targets over ad hoc commands; CI is intentionally close to `Makefile`.
 - Keep Discord production paths on `disgo` and the SDK-neutral adapter/boundary models. `discordgo` is not part of the current runtime path.
 - User-facing Discord command names/descriptions are Korean; preserve wording unless the task is product-copy work.
