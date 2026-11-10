@@ -52,9 +52,10 @@ services:
         condition: service_healthy
     volumes:
       - ./logs:/app/logs
+    env_file:
+      - .env
     environment:
       - TZ=${TZ:-Asia/Seoul}
-      - DISCORD_TOKEN=${DISCORD_TOKEN:-}
       - DATABASE_HOST=poolbot_postgresql
       - DATABASE_PORT=${DATABASE_PORT:-5432}
       - DATABASE_USER=${DATABASE_USER:-poolbot}
@@ -63,7 +64,6 @@ services:
       - DATABASE_SSLMODE=${DATABASE_SSLMODE:-disable}
       - LOG_LEVEL=${LOG_LEVEL:-info}
       - DISCORD_LOG_LEVEL=${DISCORD_LOG_LEVEL:-info}
-      - MUSIC_DISCORD_TOKEN=${MUSIC_DISCORD_TOKEN:-}
       - MUSIC_ACTIVE_SPOOL_MAX_BYTES_PER_GUILD=${MUSIC_ACTIVE_SPOOL_MAX_BYTES_PER_GUILD:-3221225472}
       - MUSIC_PLAYBACK_TIMEOUT_GRACE=${MUSIC_PLAYBACK_TIMEOUT_GRACE:-10m}
       - YTDLP_PROXY=${YTDLP_PROXY:-}
