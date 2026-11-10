@@ -88,37 +88,6 @@ func newDiscordGuildFromDisgoGuild(guild disgodiscord.Guild) *discordGuild {
 	}
 }
 
-func mapDiscordGuildFromDisgoGatewayGuild(guild disgodiscord.GatewayGuild) *discordGuild {
-	converted := newDiscordGuildFromDisgoGuild(guild.Guild)
-	if converted == nil {
-		return nil
-	}
-	converted.Unavailable = guild.Unavailable
-	if len(guild.Roles) > 0 {
-		converted.Roles = newDiscordRolesFromDisgo(guild.Roles)
-	}
-	if len(guild.Members) > 0 {
-		converted.Members = newDiscordMembersFromDisgo(guild.Members)
-	}
-	if len(guild.Channels) > 0 {
-		converted.Channels = newDiscordChannelsFromDisgo(guild.Channels)
-	}
-	if len(guild.VoiceStates) > 0 {
-		converted.VoiceStates = newDiscordVoiceStatesFromDisgo(guild.VoiceStates)
-	}
-	for _, voiceState := range converted.VoiceStates {
-		if voiceState != nil && voiceState.GuildID == "" {
-			voiceState.GuildID = converted.ID
-		}
-	}
-	for _, member := range converted.Members {
-		if member != nil && member.GuildID == "" {
-			member.GuildID = converted.ID
-		}
-	}
-	return converted
-}
-
 func newDiscordMemberFromDisgo(member disgodiscord.Member) *discordMember {
 	converted := &discordMember{
 		GuildID: member.GuildID.String(),

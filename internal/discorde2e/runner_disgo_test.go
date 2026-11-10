@@ -12,6 +12,7 @@ import (
 	"github.com/disgoorg/disgo/discord"
 	"github.com/disgoorg/disgo/gateway"
 	"github.com/disgoorg/disgo/voice"
+	"github.com/disgoorg/godave"
 	"github.com/disgoorg/snowflake/v2"
 )
 
@@ -23,7 +24,7 @@ func TestNewDisgoProbeClientCreateConnDoesNotUseNoopDaveSession(t *testing.T) {
 	})
 	slog.SetDefault(slog.New(slog.NewTextHandler(&logs, nil)))
 
-	client, err := newDisgoProbeClient("MTIz.x.y")
+	client, err := newDisgoProbeClient("MTIz.x.y", nil)
 	if err != nil {
 		t.Fatalf("newDisgoProbeClient returned error: %v", err)
 	}
@@ -170,6 +171,7 @@ type stubDisgoProbeConn struct {
 
 func (c *stubDisgoProbeConn) Gateway() voice.Gateway { return nil }
 func (c *stubDisgoProbeConn) UDP() voice.UDPConn     { return nil }
+func (c *stubDisgoProbeConn) DAVE() godave.Session   { return nil }
 func (c *stubDisgoProbeConn) ChannelID() *snowflake.ID {
 	return nil
 }
@@ -181,7 +183,6 @@ func (c *stubDisgoProbeConn) SetOpusFrameReceiver(receiver voice.OpusFrameReceiv
 	c.receiver = receiver
 	c.setReceiverCalls++
 }
-func (c *stubDisgoProbeConn) SetEventHandlerFunc(voice.EventHandlerFunc) {}
 func (c *stubDisgoProbeConn) Open(context.Context, snowflake.ID, bool, bool) error {
 	return nil
 }

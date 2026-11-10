@@ -19,11 +19,11 @@ func TestDisgoVoiceManagerInvokesDependencyCloseHandlerBeforeObserver(t *testing
 	}
 	gateway := &stubVoiceGateway{}
 	manager.rememberGatewayTarget(gateway, "guild-1", "voice-1")
-	handler := manager.observedGatewayCloseHandler(func(disgovoice.Gateway, error, bool) {
+	handler := manager.observedGatewayCloseHandler(func(disgovoice.Gateway, error) {
 		events = append(events, "dependency")
 	})
 
-	handler(gateway, errors.New("terminal close"), false)
+	handler(gateway, errors.New("terminal close"))
 
 	if got, want := strings.Join(events, ","), "dependency,observer"; got != want {
 		t.Fatalf("gateway close order = %s, want %s", got, want)
@@ -42,7 +42,7 @@ func TestDisgoVoiceManagerObservesGatewayCloseWhenDependencyCloseHandlerMissing(
 	gateway := &stubVoiceGateway{}
 	manager.rememberGatewayTarget(gateway, "guild-1", "voice-1")
 
-	manager.observedGatewayCloseHandler(nil)(gateway, errors.New("terminal close"), false)
+	manager.observedGatewayCloseHandler(nil)(gateway, errors.New("terminal close"))
 
 	select {
 	case got := <-observed:
@@ -63,9 +63,9 @@ func TestDisgoVoiceManagerRunsDependencyCloseHandlerWhenObserverMissing(t *testi
 	gateway := &stubVoiceGateway{}
 	manager.rememberGatewayTarget(gateway, "guild-1", "voice-1")
 
-	manager.observedGatewayCloseHandler(func(disgovoice.Gateway, error, bool) {
+	manager.observedGatewayCloseHandler(func(disgovoice.Gateway, error) {
 		handled <- struct{}{}
-	})(gateway, errors.New("terminal close"), false)
+	})(gateway, errors.New("terminal close"))
 
 	select {
 	case <-handled:

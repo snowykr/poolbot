@@ -2,8 +2,36 @@ package bot
 
 import "poolbot/internal/logger"
 
+// FatalErrors reports process-fatal bot failures to the process supervisor.
+// The channel is buffered and receives at most one error.
+func (b *Bot) FatalErrors() <-chan error {
+	if b == nil {
+		return nil
+	}
+	return b.fatalCh
+}
+
+func (b *Bot) reportFatal(err error) {
+	if b == nil || err == nil {
+		return
+	}
+	b.fatalOnce.Do(func() {
+		if b.fatalCh != nil {
+			b.fatalCh <- err
+		}
+	})
+}
+
 // Stop shuts down background workers, voice sessions, and the Discord runtime.
+// It is safe to call more than once.
 func (b *Bot) Stop() {
+	if b == nil {
+		return
+	}
+	b.stopOnce.Do(b.stop)
+}
+
+func (b *Bot) stop() {
 	if b.lifecycleCancel != nil {
 		b.lifecycleCancel()
 	}
