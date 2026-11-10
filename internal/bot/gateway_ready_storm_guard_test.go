@@ -40,6 +40,19 @@ func TestGatewayReadyStormGuardResumedResetsStreak(t *testing.T) {
 	}
 }
 
+func TestGatewayReadyStormGuardResetsSlowAccumulation(t *testing.T) {
+	now := time.Date(2026, 11, 10, 9, 0, 0, 0, time.UTC)
+	guard := newGatewayReadyStormGuard(3)
+	guard.now = func() time.Time { return now }
+
+	guard.RecordReady("main")
+	now = now.Add(gatewayReadyStormMaxElapsed + time.Second)
+
+	if count, _, tripped := guard.RecordReady("main"); tripped || count != 1 {
+		t.Fatalf("slow READY = (%d, %t), want (1, false)", count, tripped)
+	}
+}
+
 func TestGatewayReadyStormGuardStaysTripped(t *testing.T) {
 	guard := newGatewayReadyStormGuard(2)
 	guard.RecordReady("main")

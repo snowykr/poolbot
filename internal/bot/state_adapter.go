@@ -100,17 +100,24 @@ func disgoGuildSnapshot(client *disgobot.Client, guild disgodiscord.CacheGuild) 
 		}
 		converted.VoiceStates = newDiscordVoiceStatesFromDisgo(voiceStates)
 	}
-	for _, voiceState := range converted.VoiceStates {
-		if voiceState != nil && voiceState.GuildID == "" {
-			voiceState.GuildID = converted.ID
-		}
-	}
-	for _, member := range converted.Members {
-		if member != nil && member.GuildID == "" {
-			member.GuildID = converted.ID
-		}
-	}
+	normalizeGuildSnapshotGuildIDs(converted)
 	return converted
+}
+
+func normalizeGuildSnapshotGuildIDs(guild *discordGuild) {
+	if guild == nil {
+		return
+	}
+	for _, voiceState := range guild.VoiceStates {
+		if voiceState != nil && voiceState.GuildID == "" {
+			voiceState.GuildID = guild.ID
+		}
+	}
+	for _, member := range guild.Members {
+		if member != nil && member.GuildID == "" {
+			member.GuildID = guild.ID
+		}
+	}
 }
 
 func (c *disgoStateCache) Member(guildID, userID string) (*discordMember, error) {

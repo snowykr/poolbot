@@ -12,7 +12,12 @@ import (
 // gatewayReadyStormThreshold is the number of consecutive READY events without
 // an intervening RESUMED that indicates a fresh-IDENTIFY loop. A healthy bot
 // produces one READY per process start and resumes subsequent reconnects.
-const gatewayReadyStormThreshold = 3
+const (
+	gatewayReadyStormThreshold = 3
+	// gatewayReadyStormMaxElapsed prevents rare fresh IDENTIFYs spread over a
+	// long period from accumulating into a false positive.
+	gatewayReadyStormMaxElapsed = 10 * time.Minute
+)
 
 type gatewayReadyStormState struct {
 	consecutive  int
@@ -66,6 +71,10 @@ func (g *gatewayReadyStormGuard) RecordReady(key string) (int, time.Duration, bo
 	}
 
 	now := g.now()
+	if state.consecutive > 0 && now.Sub(state.firstReadyAt) > gatewayReadyStormMaxElapsed {
+		state.consecutive = 0
+		state.firstReadyAt = time.Time{}
+	}
 	state.consecutive++
 	if state.consecutive == 1 {
 		state.firstReadyAt = now
@@ -88,6 +97,9 @@ func (g *gatewayReadyStormGuard) RecordResumed(key string) {
 	}
 	g.mu.Lock()
 	defer g.mu.Unlock()
+	if state := g.states[key]; state != nil && state.tripped {
+		return
+	}
 	delete(g.states, key)
 }
 
@@ -106,6 +118,14 @@ func (b *Bot) closeGatewayOnReadyStorm(botKey string) bool {
 	if b == nil || b.gatewayReadyStormGuard == nil {
 		return false
 	}
+
+	b.gatewayStormCloseMu.Lock()
+	if b.gatewayStormClosed[botKey] {
+		b.gatewayStormCloseMu.Unlock()
+		return true
+	}
+	b.gatewayStormCloseMu.Unlock()
+
 	count, elapsed, tripped := b.gatewayReadyStormGuard.RecordReady(botKey)
 	if !tripped {
 		return false
@@ -115,26 +135,21 @@ func (b *Bot) closeGatewayOnReadyStorm(botKey string) bool {
 	if b.gatewayStormClosed == nil {
 		b.gatewayStormClosed = map[string]bool{}
 	}
-	alreadyTripped := b.gatewayStormClosed[botKey]
+	if b.gatewayStormClosed[botKey] {
+		b.gatewayStormCloseMu.Unlock()
+		return true
+	}
 	b.gatewayStormClosed[botKey] = true
 	b.gatewayStormCloseMu.Unlock()
 
-	action := "terminate"
-	if alreadyTripped {
-		action = "already_terminating"
-	}
 	logger.Error(
 		"event=%q bot=%q readies=%d elapsed=%s action=%q",
 		"gateway_ready_storm",
 		botKey,
 		count,
 		elapsed,
-		action,
+		"terminate",
 	)
-
-	if alreadyTripped {
-		return true
-	}
 
 	// The terminal action is process exit: reportFatal wakes the main
 	// orchestration select and Stop closes both runtimes. Closing only the

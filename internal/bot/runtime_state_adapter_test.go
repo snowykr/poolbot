@@ -432,6 +432,23 @@ func TestDisgoGuildSnapshotPreservesGuildSubCaches(t *testing.T) {
 	}
 }
 
+func TestNormalizeGuildSnapshotGuildIDsBackfillsMissingIDs(t *testing.T) {
+	guild := &discordGuild{
+		ID:          "123",
+		Members:     []*discordMember{{User: &discordUser{ID: "321"}}},
+		VoiceStates: []*discordVoiceState{{UserID: "321"}},
+	}
+
+	normalizeGuildSnapshotGuildIDs(guild)
+
+	if guild.Members[0].GuildID != "123" {
+		t.Fatalf("expected member guild ID 123, got %q", guild.Members[0].GuildID)
+	}
+	if guild.VoiceStates[0].GuildID != "123" {
+		t.Fatalf("expected voice-state guild ID 123, got %q", guild.VoiceStates[0].GuildID)
+	}
+}
+
 func disgoCacheGuildSnapshot(guildID snowflake.ID) disgodiscord.CacheGuild {
 	return disgodiscord.CacheGuild{Guild: disgodiscord.Guild{ID: guildID}}
 }
