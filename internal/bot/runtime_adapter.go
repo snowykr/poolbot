@@ -5,6 +5,7 @@ import (
 	"fmt"
 
 	disgobot "github.com/disgoorg/disgo/bot"
+	disgodiscord "github.com/disgoorg/disgo/discord"
 	"github.com/disgoorg/snowflake/v2"
 	"poolbot/internal/disgovoice"
 )
@@ -133,7 +134,7 @@ func (r *disgoRuntime) Guild(guildID string) (*discordGuild, error) {
 	if err != nil {
 		return nil, err
 	}
-	return disgoGuildSnapshot(r.client, guild.Guild)
+	return disgoGuildSnapshot(r.client, disgodiscord.CacheGuild{Guild: guild.Guild})
 }
 
 func (r *disgoRuntime) GuildRoles(guildID string) ([]*discordRole, error) {

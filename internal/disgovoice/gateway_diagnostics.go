@@ -33,12 +33,14 @@ func (m *managerImpl) newObservedGateway(daveManager godave.Session, eventHandle
 }
 
 func (m *managerImpl) observedGatewayCloseHandler(closeHandlerFunc disgovoice.CloseHandlerFunc) disgovoice.CloseHandlerFunc {
-	return func(gateway disgovoice.Gateway, err error, reconnect bool) {
+	return func(gateway disgovoice.Gateway, err error) {
 		if closeHandlerFunc != nil {
-			closeHandlerFunc(gateway, err, reconnect)
+			closeHandlerFunc(gateway, err)
 		}
 		if m != nil {
-			m.observeGatewayCloseTarget(gateway, reconnect, err)
+			// disgo v0.20+ invokes the close handler only when the gateway
+			// terminates, so the close is never a reconnectable one.
+			m.observeGatewayCloseTarget(gateway, false, err)
 		}
 	}
 }

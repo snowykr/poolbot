@@ -61,13 +61,13 @@ func (c *disgoStateCache) Guild(guildID string) (*discordGuild, error) {
 		return nil, err
 	}
 	if c.client.Caches != nil && c.client.Caches.CacheFlags().Has(disgocache.FlagGuilds) {
-		c.client.Caches.AddGuild(guild.Guild)
+		c.client.Caches.AddGuild(disgodiscord.CacheGuild{Guild: guild.Guild})
 	}
-	return disgoGuildSnapshot(c.client, guild.Guild)
+	return disgoGuildSnapshot(c.client, disgodiscord.CacheGuild{Guild: guild.Guild})
 }
 
-func disgoGuildSnapshot(client *disgobot.Client, guild disgodiscord.Guild) (*discordGuild, error) {
-	converted := newDiscordGuildFromDisgoGuild(guild)
+func disgoGuildSnapshot(client *disgobot.Client, guild disgodiscord.CacheGuild) (*discordGuild, error) {
+	converted := newDiscordGuildFromDisgoGuild(guild.Guild)
 	if client == nil || client.Caches == nil || guild.ID == 0 {
 		return converted, nil
 	}

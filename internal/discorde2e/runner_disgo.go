@@ -18,10 +18,14 @@ import (
 
 type disgoProbeSession struct {
 	inner *bot.Client
+
+	voiceMu          sync.RWMutex
+	voiceConnections map[voice.Gateway]*disgoProbeVoiceConnection
 }
 
 type disgoProbeVoiceConnection struct {
 	inner                    voice.Conn
+	session                  *disgoProbeSession
 	speakingHandlers         []func(userID string, ssrc uint32, speaking bool)
 	listenerSpeakingHandlers []func(speaking bool, at time.Time)
 	speakingMu               sync.RWMutex
@@ -53,22 +57,65 @@ const (
 )
 
 func newDisgoProbeSessionAdapter(token string) (probeSession, error) {
-	client, err := newDisgoProbeClient(token)
+	session := &disgoProbeSession{voiceConnections: map[voice.Gateway]*disgoProbeVoiceConnection{}}
+	client, err := newDisgoProbeClient(token, session.handleVoiceGatewayEvent)
 	if err != nil {
 		return nil, err
 	}
-	return &disgoProbeSession{inner: client}, nil
+	session.inner = client
+	return session, nil
 }
 
-func newDisgoProbeClient(token string) (*bot.Client, error) {
+func newDisgoProbeClient(token string, eventHandler voice.EventHandlerFunc) (*bot.Client, error) {
 	client, err := disgo.New(strings.TrimSpace(token),
 		bot.WithGatewayConfigOpts(gateway.WithIntents(disgoProbeSessionIntents())),
-		bot.WithVoiceManagerConfigOpts(voice.WithDaveSessionCreateFunc(golibdave.NewSession)),
+		bot.WithVoiceManagerConfigOpts(
+			voice.WithDaveSessionCreateFunc(golibdave.NewSession),
+			voice.WithConnConfigOpts(voice.WithConnEventHandlerFunc(eventHandler)),
+		),
 	)
 	if err != nil {
 		return nil, fmt.Errorf("create disgo client: %w", err)
 	}
 	return client, nil
+}
+
+func (s *disgoProbeSession) rememberVoiceConnection(gateway voice.Gateway, vc *disgoProbeVoiceConnection) {
+	if s == nil || gateway == nil || vc == nil {
+		return
+	}
+	s.voiceMu.Lock()
+	defer s.voiceMu.Unlock()
+	if s.voiceConnections == nil {
+		s.voiceConnections = map[voice.Gateway]*disgoProbeVoiceConnection{}
+	}
+	s.voiceConnections[gateway] = vc
+}
+
+func (s *disgoProbeSession) forgetVoiceConnection(gateway voice.Gateway) {
+	if s == nil || gateway == nil {
+		return
+	}
+	s.voiceMu.Lock()
+	defer s.voiceMu.Unlock()
+	delete(s.voiceConnections, gateway)
+}
+
+func (s *disgoProbeSession) handleVoiceGatewayEvent(gateway voice.Gateway, _ voice.Opcode, _ int, data voice.GatewayMessageData) {
+	if s == nil || gateway == nil {
+		return
+	}
+	s.voiceMu.RLock()
+	vc := s.voiceConnections[gateway]
+	s.voiceMu.RUnlock()
+	if vc == nil {
+		return
+	}
+	speakingData, ok := data.(voice.GatewayMessageDataSpeaking)
+	if !ok {
+		return
+	}
+	vc.dispatchSpeakingEvent(speakingData)
 }
 
 func disgoProbeSessionIntents() gateway.Intents {
@@ -145,10 +192,13 @@ func (s *disgoProbeSession) JoinVoice(ctx context.Context, guildID, channelID st
 	if conn == nil {
 		return nil, fmt.Errorf("create disgo voice connection: voice manager returned nil")
 	}
+	vc := &disgoProbeVoiceConnection{inner: conn, session: s}
+	s.rememberVoiceConnection(conn.Gateway(), vc)
 	if err := conn.Open(ctx, channelSnowflake, cfg.Mute, cfg.Deaf); err != nil {
+		s.forgetVoiceConnection(conn.Gateway())
 		return nil, err
 	}
-	return &disgoProbeVoiceConnection{inner: conn}, nil
+	return vc, nil
 }
 
 func (s *disgoProbeSession) currentUserID() string {
@@ -226,7 +276,11 @@ func (vc *disgoProbeVoiceConnection) Disconnect(ctx context.Context) error {
 	if vc == nil || vc.inner == nil {
 		return nil
 	}
+	gateway := vc.inner.Gateway()
 	vc.inner.Close(ctx)
+	if vc.session != nil {
+		vc.session.forgetVoiceConnection(gateway)
+	}
 	return nil
 }
 
@@ -247,7 +301,6 @@ func (vc *disgoProbeVoiceConnection) AddSpeakingHandler(handler func(userID stri
 	vc.speakingMu.Lock()
 	vc.speakingHandlers = append(vc.speakingHandlers, handler)
 	vc.speakingMu.Unlock()
-	vc.installSpeakingEventHandler()
 }
 
 func (vc *disgoProbeVoiceConnection) AddListenerSpeakingHandler(handler func(speaking bool, at time.Time)) {
@@ -257,20 +310,6 @@ func (vc *disgoProbeVoiceConnection) AddListenerSpeakingHandler(handler func(spe
 	vc.speakingMu.Lock()
 	vc.listenerSpeakingHandlers = append(vc.listenerSpeakingHandlers, handler)
 	vc.speakingMu.Unlock()
-	vc.installSpeakingEventHandler()
-}
-
-func (vc *disgoProbeVoiceConnection) installSpeakingEventHandler() {
-	if vc == nil || vc.inner == nil {
-		return
-	}
-	vc.inner.SetEventHandlerFunc(func(_ voice.Gateway, _ voice.Opcode, _ int, data voice.GatewayMessageData) {
-		speakingData, ok := data.(voice.GatewayMessageDataSpeaking)
-		if !ok {
-			return
-		}
-		vc.dispatchSpeakingEvent(speakingData)
-	})
 }
 
 func (vc *disgoProbeVoiceConnection) ConsumeOpusPackets(ctx context.Context, obs *observation) error {

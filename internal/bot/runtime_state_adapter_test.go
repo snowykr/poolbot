@@ -141,9 +141,9 @@ func TestNewDisgoBackendBundleBuildsBinder(t *testing.T) {
 	if adapter.OnGuildJoin == nil || adapter.OnGuildAvailable == nil || adapter.OnGuildReady == nil {
 		t.Fatal("expected guild lifecycle listeners to be registered")
 	}
-	adapter.OnGuildJoin(&disgoevents.GuildJoin{Guild: disgodiscord.GatewayGuild{RestGuild: disgodiscord.RestGuild{Guild: disgodiscord.Guild{ID: snowflake.ID(123)}}}})
-	adapter.OnGuildAvailable(&disgoevents.GuildAvailable{Guild: disgodiscord.GatewayGuild{RestGuild: disgodiscord.RestGuild{Guild: disgodiscord.Guild{ID: snowflake.ID(456)}}}})
-	adapter.OnGuildReady(&disgoevents.GuildReady{Guild: disgodiscord.GatewayGuild{RestGuild: disgodiscord.RestGuild{Guild: disgodiscord.Guild{ID: snowflake.ID(789)}}}})
+	adapter.OnGuildJoin(&disgoevents.GuildJoin{Guild: disgodiscord.CacheGuild{Guild: disgodiscord.Guild{ID: snowflake.ID(123)}}})
+	adapter.OnGuildAvailable(&disgoevents.GuildAvailable{Guild: disgodiscord.CacheGuild{Guild: disgodiscord.Guild{ID: snowflake.ID(456)}}})
+	adapter.OnGuildReady(&disgoevents.GuildReady{Guild: disgodiscord.CacheGuild{Guild: disgodiscord.Guild{ID: snowflake.ID(789)}}})
 	if len(startupScheduled) != 3 || startupScheduled[0] != "123" || startupScheduled[1] != "456" || startupScheduled[2] != "789" {
 		t.Fatalf("expected startup reconcile scheduling for unhydrated guild lifecycle snapshots, got %#v", startupScheduled)
 	}
@@ -269,9 +269,18 @@ func TestNewDisgoBackendBundleBuildsBinder(t *testing.T) {
 
 func TestDisgoGuildLifecycleHydratedSnapshotsUseTTSAccessSnapshotReconcile(t *testing.T) {
 	eventManager := &stubDisgoEventManager{}
+	caches := disgocache.New(disgocache.WithCaches(disgocache.FlagVoiceStates))
+	voiceChannelID := snowflake.ID(654)
+	for _, guildID := range []snowflake.ID{123, 456, 789} {
+		caches.AddVoiceState(disgodiscord.VoiceState{
+			GuildID:   guildID,
+			UserID:    snowflake.ID(321),
+			ChannelID: &voiceChannelID,
+		})
+	}
 	client := &disgobot.Client{
 		Rest:         disgorest.New(disgorest.NewClient("Bot test-token")),
-		Caches:       disgocache.New(),
+		Caches:       caches,
 		EventManager: eventManager,
 	}
 	bot := newTestBot()
@@ -296,9 +305,9 @@ func TestDisgoGuildLifecycleHydratedSnapshotsUseTTSAccessSnapshotReconcile(t *te
 		t.Fatal("expected guild lifecycle listeners to be registered")
 	}
 
-	adapter.OnGuildJoin(&disgoevents.GuildJoin{Guild: disgoGatewayGuildSnapshot(123, 321, 654)})
-	adapter.OnGuildAvailable(&disgoevents.GuildAvailable{Guild: disgoGatewayGuildSnapshot(456, 321, 654)})
-	adapter.OnGuildReady(&disgoevents.GuildReady{Guild: disgoGatewayGuildSnapshot(789, 321, 654)})
+	adapter.OnGuildJoin(&disgoevents.GuildJoin{Guild: disgoCacheGuildSnapshot(123)})
+	adapter.OnGuildAvailable(&disgoevents.GuildAvailable{Guild: disgoCacheGuildSnapshot(456)})
+	adapter.OnGuildReady(&disgoevents.GuildReady{Guild: disgoCacheGuildSnapshot(789)})
 
 	expected := []string{"123", "456", "789"}
 	if len(snapshotScheduled) != len(expected) {
@@ -363,8 +372,22 @@ func TestDisgoReadyBinderForwardsIdentityAndGuildCount(t *testing.T) {
 	}
 }
 
-func TestNewDiscordGuildFromDisgoGatewayGuildPreservesVoiceSnapshot(t *testing.T) {
-	guild := newDiscordGuildFromDisgoGatewayGuild(disgoGatewayGuildSnapshot(123, 321, 654))
+func TestDisgoGuildSnapshotPreservesVoiceSnapshot(t *testing.T) {
+	caches := disgocache.New(disgocache.WithCaches(disgocache.FlagVoiceStates))
+	guildID := snowflake.ID(123)
+	userID := snowflake.ID(321)
+	channelID := snowflake.ID(654)
+	caches.AddVoiceState(disgodiscord.VoiceState{
+		GuildID:   guildID,
+		ChannelID: &channelID,
+		UserID:    userID,
+	})
+	client := &disgobot.Client{Caches: caches}
+
+	guild, err := disgoGuildSnapshot(client, disgodiscord.CacheGuild{Guild: disgodiscord.Guild{ID: guildID}})
+	if err != nil {
+		t.Fatalf("disgoGuildSnapshot returned error: %v", err)
+	}
 	if guild == nil {
 		t.Fatal("expected converted guild snapshot")
 	}
@@ -382,14 +405,8 @@ func TestNewDiscordGuildFromDisgoGatewayGuildPreservesVoiceSnapshot(t *testing.T
 	}
 }
 
-func disgoGatewayGuildSnapshot(guildID, userID, channelID snowflake.ID) disgodiscord.GatewayGuild {
-	return disgodiscord.GatewayGuild{
-		RestGuild: disgodiscord.RestGuild{Guild: disgodiscord.Guild{ID: guildID}},
-		VoiceStates: []disgodiscord.VoiceState{{
-			ChannelID: &channelID,
-			UserID:    userID,
-		}},
-	}
+func disgoCacheGuildSnapshot(guildID snowflake.ID) disgodiscord.CacheGuild {
+	return disgodiscord.CacheGuild{Guild: disgodiscord.Guild{ID: guildID}}
 }
 
 func TestNewDisgoStateCacheUsesSelfUserCache(t *testing.T) {
@@ -465,7 +482,7 @@ func TestDisgoStateCacheGuildAssemblesSubCaches(t *testing.T) {
 		disgocache.FlagRoles,
 		disgocache.FlagVoiceStates,
 	))
-	caches.AddGuild(disgodiscord.Guild{ID: snowflake.ID(321), Name: "guild-321", OwnerID: snowflake.ID(999)})
+	caches.AddGuild(disgodiscord.CacheGuild{Guild: disgodiscord.Guild{ID: snowflake.ID(321), Name: "guild-321", OwnerID: snowflake.ID(999)}})
 	caches.AddMember(disgodiscord.Member{GuildID: snowflake.ID(321), User: disgodiscord.User{ID: snowflake.ID(654), Username: "listener"}, RoleIDs: []snowflake.ID{snowflake.ID(777)}})
 	caches.AddRole(disgodiscord.Role{ID: snowflake.ID(777), GuildID: snowflake.ID(321), Name: "tts-listener"})
 	caches.AddChannel(channel)

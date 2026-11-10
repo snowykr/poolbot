@@ -213,19 +213,31 @@ func bindDisgoBotHandlers(client *disgobot.Client, bot *Bot) {
 			if event == nil {
 				return
 			}
-			bot.handleGuildSnapshotEvent(event.Guild.ID.String(), newDiscordGuildFromDisgoGatewayGuild(event.Guild))
+			snapshot, err := disgoGuildSnapshot(client, event.Guild)
+			if err != nil {
+				return
+			}
+			bot.handleGuildSnapshotEvent(event.Guild.ID.String(), snapshot)
 		},
 		OnGuildAvailable: func(event *disgoevents.GuildAvailable) {
 			if event == nil {
 				return
 			}
-			bot.handleGuildSnapshotEvent(event.Guild.ID.String(), newDiscordGuildFromDisgoGatewayGuild(event.Guild))
+			snapshot, err := disgoGuildSnapshot(client, event.Guild)
+			if err != nil {
+				return
+			}
+			bot.handleGuildSnapshotEvent(event.Guild.ID.String(), snapshot)
 		},
 		OnGuildReady: func(event *disgoevents.GuildReady) {
 			if event == nil {
 				return
 			}
-			bot.handleGuildSnapshotEvent(event.Guild.ID.String(), newDiscordGuildFromDisgoGatewayGuild(event.Guild))
+			snapshot, err := disgoGuildSnapshot(client, event.Guild)
+			if err != nil {
+				return
+			}
+			bot.handleGuildSnapshotEvent(event.Guild.ID.String(), snapshot)
 		},
 		OnVoiceServerUpdate: func(event *disgoevents.VoiceServerUpdate) {
 			if event == nil {
@@ -315,10 +327,6 @@ func bindDisgoMusicBotHandlers(client *disgobot.Client, bot *Bot) {
 			bot.handleMusicVoiceStateUpdate(newDisgoVoiceStateUpdate(event))
 		},
 	})
-}
-
-func newDiscordGuildFromDisgoGatewayGuild(guild disgodiscord.GatewayGuild) *discordGuild {
-	return mapDiscordGuildFromDisgoGatewayGuild(guild)
 }
 
 func newDisgoVoiceStateUpdate(event *disgoevents.GuildVoiceStateUpdate) *discordVoiceStateUpdate {

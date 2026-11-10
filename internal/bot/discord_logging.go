@@ -47,6 +47,11 @@ func (h poolbotDisgoLogHandler) Handle(_ context.Context, record slog.Record) er
 	}
 
 	displayMessage := sanitizeDiscordDependencyLogMessage(message)
+	if message == "error while parsing gateway message" {
+		if cause := discordGatewayParseErrorCause(record); cause != "" {
+			displayMessage = displayMessage + " cause=" + cause
+		}
+	}
 	fields := h.formatAttrs(record, message)
 	if fields != "" {
 		displayMessage = displayMessage + " " + fields
@@ -68,6 +73,43 @@ func (h poolbotDisgoLogHandler) observeVoiceGatewayCloseLog(message string, reco
 	}
 
 	h.voiceGatewayCloseObserver(reconnect, sanitizedVoiceGatewayCloseLogError(record))
+}
+
+func discordGatewayParseErrorCause(record slog.Record) string {
+	var parseErr error
+	record.Attrs(func(attr slog.Attr) bool {
+		if attr.Key != "err" {
+			return true
+		}
+		attr.Value = attr.Value.Resolve()
+		if attr.Value.Kind() != slog.KindAny {
+			return false
+		}
+		if err, ok := attr.Value.Any().(error); ok {
+			parseErr = err
+		}
+		return false
+	})
+	if parseErr == nil {
+		return ""
+	}
+
+	// disgo wraps decode errors with the full gateway payload. Only keep the
+	// deepest cause so the log stays useful without leaking raw Discord data.
+	for {
+		next := stdErrors.Unwrap(parseErr)
+		if next == nil {
+			break
+		}
+		parseErr = next
+	}
+
+	cause := sanitizeMusicLogString(parseErr.Error())
+	const maxGatewayParseCauseLength = 200
+	if len(cause) > maxGatewayParseCauseLength {
+		cause = cause[:maxGatewayParseCauseLength] + "..."
+	}
+	return cause
 }
 
 func recordBoolAttr(record slog.Record, key string) (bool, bool) {

@@ -14,6 +14,7 @@ import (
 	disgodiscord "github.com/disgoorg/disgo/discord"
 	disgogateway "github.com/disgoorg/disgo/gateway"
 	disgovoice "github.com/disgoorg/disgo/voice"
+	"github.com/disgoorg/godave"
 	"github.com/disgoorg/snowflake/v2"
 )
 
@@ -418,6 +419,8 @@ type stubDisgoConn struct {
 }
 
 func (c *stubDisgoConn) Gateway() disgovoice.Gateway { return c.gateway }
+
+func (c *stubDisgoConn) DAVE() godave.Session { return nil }
 
 func (c *stubDisgoConn) ChannelID() *snowflake.ID {
 	if c == nil || c.openChannelID == 0 {
