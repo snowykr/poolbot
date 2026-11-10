@@ -5,6 +5,7 @@ import (
 	"os"
 	"strings"
 	"testing"
+	"time"
 
 	"poolbot/internal/config"
 )
@@ -263,6 +264,34 @@ func TestRunAppStartsAndStopsOnSignal(t *testing.T) {
 	}
 	if len(infoLogs) != 3 {
 		t.Fatalf("expected 3 info logs, got %d (%v)", len(infoLogs), infoLogs)
+	}
+}
+
+func TestRunAppFatalPathArmsForcedExitWatchdog(t *testing.T) {
+	db := &fakeDatabase{}
+	bot := &fakeBot{fatalCh: make(chan error, 1)}
+	bot.fatalCh <- fmt.Errorf("gateway READY storm detected")
+	exitCh := make(chan struct{}, 1)
+	deps := runtimeDeps{
+		loadConfig:           func() (*config.Config, error) { return testConfig(), nil },
+		initLogger:           func(string) {},
+		closeLogger:          func() error { return nil },
+		loggerInfo:           func(string, ...interface{}) {},
+		loggerError:          func(string, ...interface{}) {},
+		newDatabase:          func(string) (databaseRunner, error) { return db, nil },
+		newBot:               func(*config.Config, databaseRunner) (botRunner, error) { return bot, nil },
+		fatalShutdownTimeout: time.Millisecond,
+		forceExit:            func() { exitCh <- struct{}{} },
+	}
+
+	err := runApp(deps, make(chan os.Signal))
+	if err == nil || !strings.Contains(err.Error(), "gateway READY storm detected") {
+		t.Fatalf("runApp error = %v, want gateway READY storm", err)
+	}
+	select {
+	case <-exitCh:
+	case <-time.After(time.Second):
+		t.Fatal("expected forced exit watchdog to fire")
 	}
 }
 

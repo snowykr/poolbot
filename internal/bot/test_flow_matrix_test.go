@@ -89,6 +89,8 @@ func TestFlowMatrixCoversCurrentBehavior(t *testing.T) {
 		"matching non-reconnectable gateway closes",
 		"gateway READY storm",
 		"three consecutive READY events without RESUMED",
+		"10-minute window",
+		"10-second watchdog",
 		"fatal bot error",
 		"repeated calls are idempotent",
 		"clear matching TTS sessions",

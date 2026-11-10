@@ -59,8 +59,9 @@ func TestGatewayReadyStormGuardStaysTripped(t *testing.T) {
 	if _, _, tripped := guard.RecordReady("main"); !tripped {
 		t.Fatal("expected guard to trip")
 	}
+	guard.RecordResumed("main")
 	if count, _, tripped := guard.RecordReady("main"); !tripped || count != 2 {
-		t.Fatalf("tripped guard = (%d, %t), want (2, true)", count, tripped)
+		t.Fatalf("tripped guard after RESUMED = (%d, %t), want (2, true)", count, tripped)
 	}
 }
 
