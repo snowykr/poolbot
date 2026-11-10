@@ -30,6 +30,7 @@ type fakeBot struct {
 	startCalls int
 	stopCalls  int
 	startErr   error
+	fatalCh    chan error
 }
 
 func (f *fakeBot) Start() error {
@@ -39,6 +40,10 @@ func (f *fakeBot) Start() error {
 
 func (f *fakeBot) Stop() {
 	f.stopCalls++
+}
+
+func (f *fakeBot) FatalErrors() <-chan error {
+	return f.fatalCh
 }
 
 func testConfig() *config.Config {
@@ -258,5 +263,37 @@ func TestRunAppStartsAndStopsOnSignal(t *testing.T) {
 	}
 	if len(infoLogs) != 3 {
 		t.Fatalf("expected 3 info logs, got %d (%v)", len(infoLogs), infoLogs)
+	}
+}
+
+func TestRunAppReturnsFatalBotError(t *testing.T) {
+	db := &fakeDatabase{}
+	bot := &fakeBot{fatalCh: make(chan error, 1)}
+	bot.fatalCh <- fmt.Errorf("gateway READY storm detected")
+	closeLoggerCalls := 0
+	deps := runtimeDeps{
+		loadConfig:  func() (*config.Config, error) { return testConfig(), nil },
+		initLogger:  func(string) {},
+		closeLogger: func() error { closeLoggerCalls++; return nil },
+		loggerInfo:  func(string, ...interface{}) {},
+		loggerError: func(string, ...interface{}) {},
+		newDatabase: func(string) (databaseRunner, error) { return db, nil },
+		newBot: func(*config.Config, databaseRunner) (botRunner, error) {
+			return bot, nil
+		},
+	}
+
+	err := runApp(deps, make(chan os.Signal))
+	if err == nil || !strings.Contains(err.Error(), "gateway READY storm detected") {
+		t.Fatalf("runApp error = %v, want gateway READY storm", err)
+	}
+	if bot.stopCalls != 1 {
+		t.Fatalf("expected bot stop to run once, got %d", bot.stopCalls)
+	}
+	if db.closeCalls != 1 {
+		t.Fatalf("expected database close to run once, got %d", db.closeCalls)
+	}
+	if closeLoggerCalls != 1 {
+		t.Fatalf("expected logger close to run once, got %d", closeLoggerCalls)
 	}
 }

@@ -21,6 +21,7 @@ type databaseRunner interface {
 type botRunner interface {
 	Start() error
 	Stop()
+	FatalErrors() <-chan error
 }
 
 type runtimeDeps struct {
@@ -98,10 +99,13 @@ func runApp(deps runtimeDeps, signalCh <-chan os.Signal) error {
 	defer poolBot.Stop()
 
 	deps.loggerInfo("Bot is now running. Press CTRL+C to exit.")
-	<-signalCh
-	deps.loggerInfo("Shutting down gracefully...")
-
-	return nil
+	select {
+	case <-signalCh:
+		deps.loggerInfo("Shutting down gracefully...")
+		return nil
+	case err := <-poolBot.FatalErrors():
+		return fmt.Errorf("fatal bot error: %w", err)
+	}
 }
 
 func main() {

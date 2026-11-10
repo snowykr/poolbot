@@ -49,7 +49,7 @@ func (h poolbotDisgoLogHandler) Handle(_ context.Context, record slog.Record) er
 	displayMessage := sanitizeDiscordDependencyLogMessage(message)
 	if message == "error while parsing gateway message" {
 		if cause := discordGatewayParseErrorCause(record); cause != "" {
-			displayMessage = displayMessage + " cause=" + cause
+			displayMessage = displayMessage + fmt.Sprintf(" cause=%q", cause)
 		}
 	}
 	fields := h.formatAttrs(record, message)
@@ -104,10 +104,10 @@ func discordGatewayParseErrorCause(record slog.Record) string {
 		parseErr = next
 	}
 
-	cause := sanitizeMusicLogString(parseErr.Error())
+	cause := sanitizeDiscordDependencyMessageDetail(parseErr.Error())
 	const maxGatewayParseCauseLength = 200
-	if len(cause) > maxGatewayParseCauseLength {
-		cause = cause[:maxGatewayParseCauseLength] + "..."
+	if runes := []rune(cause); len(runes) > maxGatewayParseCauseLength {
+		cause = string(runes[:maxGatewayParseCauseLength]) + "..."
 	}
 	return cause
 }

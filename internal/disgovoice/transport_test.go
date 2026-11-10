@@ -545,8 +545,6 @@ func (c *stubDisgoConn) SetOpusFrameProvider(provider disgovoice.OpusFrameProvid
 
 func (c *stubDisgoConn) SetOpusFrameReceiver(disgovoice.OpusFrameReceiver) {}
 
-func (c *stubDisgoConn) SetEventHandlerFunc(disgovoice.EventHandlerFunc) {}
-
 func (c *stubDisgoConn) HandleVoiceStateUpdate(disgogateway.EventVoiceStateUpdate) {}
 
 func (c *stubDisgoConn) HandleVoiceServerUpdate(disgogateway.EventVoiceServerUpdate) {}

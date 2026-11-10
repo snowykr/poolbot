@@ -349,8 +349,9 @@ func newBotWithBackend(ctx context.Context, cancel context.CancelFunc, cfg *conf
 		timezone:                      timezone,
 		lifecycleCtx:                  ctx,
 		lifecycleCancel:               cancel,
-		gatewayReadyStormGuard:        newGatewayReadyStormGuard(gatewayReadyStormWindow, gatewayReadyStormThreshold),
+		gatewayReadyStormGuard:        newGatewayReadyStormGuard(gatewayReadyStormThreshold),
 		gatewayStormClosed:            map[string]bool{},
+		fatalCh:                       make(chan error, 1),
 	}
 	if backend != nil {
 		bot.runtime = backend.runtime
@@ -474,7 +475,7 @@ func shouldSuppressDiscordGatewayLog(level int, message string) bool {
 }
 
 func (b *Bot) handleReadyEvent(username, userID string, guildCount int) {
-	if b.closeGatewayOnReadyStorm("main", b.runtime) {
+	if b.closeGatewayOnReadyStorm("main") {
 		return
 	}
 
@@ -507,6 +508,8 @@ func (b *Bot) onResumed(event *discordResumed) {
 }
 
 func (b *Bot) handleResumedEvent(event *discordResumed) {
+	b.recordGatewayResumed("main")
+
 	traceCount := 0
 	if event != nil {
 		traceCount = len(event.Trace)

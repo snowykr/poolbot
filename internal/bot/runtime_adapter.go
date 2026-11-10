@@ -124,7 +124,7 @@ func (r *disgoRuntime) Guild(guildID string) (*discordGuild, error) {
 	}
 	if r != nil && r.client != nil && r.client.Caches != nil {
 		if guild, ok := r.client.Caches.Guild(id); ok {
-			return disgoGuildSnapshot(r.client, guild)
+			return disgoGuildSnapshot(r.client, guild), nil
 		}
 	}
 	if r == nil || r.client == nil || r.client.Rest == nil {
@@ -134,7 +134,7 @@ func (r *disgoRuntime) Guild(guildID string) (*discordGuild, error) {
 	if err != nil {
 		return nil, err
 	}
-	return disgoGuildSnapshot(r.client, disgodiscord.CacheGuild{Guild: guild.Guild})
+	return disgoGuildSnapshot(r.client, disgodiscord.CacheGuild{Guild: guild.Guild}), nil
 }
 
 func (r *disgoRuntime) GuildRoles(guildID string) ([]*discordRole, error) {

@@ -67,6 +67,9 @@ func newDisgoProbeSessionAdapter(token string) (probeSession, error) {
 }
 
 func newDisgoProbeClient(token string, eventHandler voice.EventHandlerFunc) (*bot.Client, error) {
+	if eventHandler == nil {
+		eventHandler = func(voice.Gateway, voice.Opcode, int, voice.GatewayMessageData) {}
+	}
 	client, err := disgo.New(strings.TrimSpace(token),
 		bot.WithGatewayConfigOpts(gateway.WithIntents(disgoProbeSessionIntents())),
 		bot.WithVoiceManagerConfigOpts(

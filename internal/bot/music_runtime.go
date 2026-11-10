@@ -28,7 +28,7 @@ func newMusicDisgoClientIfConfigured(discordToken, musicDiscordToken, discordLog
 }
 
 func (b *Bot) handleMusicReadyEvent(username, userID string, guildCount int) {
-	if b.closeGatewayOnReadyStorm("music", b.musicRuntime) {
+	if b.closeGatewayOnReadyStorm("music") {
 		return
 	}
 

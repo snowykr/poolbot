@@ -372,11 +372,32 @@ func TestDisgoReadyBinderForwardsIdentityAndGuildCount(t *testing.T) {
 	}
 }
 
-func TestDisgoGuildSnapshotPreservesVoiceSnapshot(t *testing.T) {
-	caches := disgocache.New(disgocache.WithCaches(disgocache.FlagVoiceStates))
+func TestDisgoGuildSnapshotPreservesGuildSubCaches(t *testing.T) {
+	caches := disgocache.New(disgocache.WithCaches(
+		disgocache.FlagMembers,
+		disgocache.FlagRoles,
+		disgocache.FlagChannels,
+		disgocache.FlagVoiceStates,
+	))
 	guildID := snowflake.ID(123)
 	userID := snowflake.ID(321)
 	channelID := snowflake.ID(654)
+	roleID := snowflake.ID(777)
+	caches.AddMember(disgodiscord.Member{
+		GuildID: guildID,
+		User:    disgodiscord.User{ID: userID, Username: "user-321"},
+		RoleIDs: []snowflake.ID{roleID},
+	})
+	caches.AddRole(disgodiscord.Role{ID: roleID, GuildID: guildID, Name: "role-777"})
+	var unmarshalChannel disgodiscord.UnmarshalChannel
+	if err := json.Unmarshal([]byte(`{"id":"654","guild_id":"123","type":0,"name":"general"}`), &unmarshalChannel); err != nil {
+		t.Fatalf("failed to unmarshal channel fixture: %v", err)
+	}
+	guildChannel, ok := unmarshalChannel.Channel.(disgodiscord.GuildChannel)
+	if !ok {
+		t.Fatalf("expected guild channel, got %T", unmarshalChannel.Channel)
+	}
+	caches.AddChannel(guildChannel)
 	caches.AddVoiceState(disgodiscord.VoiceState{
 		GuildID:   guildID,
 		ChannelID: &channelID,
@@ -384,21 +405,27 @@ func TestDisgoGuildSnapshotPreservesVoiceSnapshot(t *testing.T) {
 	})
 	client := &disgobot.Client{Caches: caches}
 
-	guild, err := disgoGuildSnapshot(client, disgodiscord.CacheGuild{Guild: disgodiscord.Guild{ID: guildID}})
-	if err != nil {
-		t.Fatalf("disgoGuildSnapshot returned error: %v", err)
-	}
+	guild := disgoGuildSnapshot(client, disgodiscord.CacheGuild{Guild: disgodiscord.Guild{ID: guildID}})
 	if guild == nil {
 		t.Fatal("expected converted guild snapshot")
 	}
 	if guild.ID != "123" {
 		t.Fatalf("expected converted guild ID 123, got %q", guild.ID)
 	}
+	if len(guild.Members) != 1 || guild.Members[0].User == nil || guild.Members[0].User.ID != "321" {
+		t.Fatalf("expected converted member snapshot, got %+v", guild.Members)
+	}
+	if len(guild.Roles) != 1 || guild.Roles[0].ID != "777" {
+		t.Fatalf("expected converted role snapshot, got %+v", guild.Roles)
+	}
+	if len(guild.Channels) != 1 || guild.Channels[0].ID != "654" {
+		t.Fatalf("expected converted channel snapshot, got %+v", guild.Channels)
+	}
 	if len(guild.VoiceStates) != 1 {
 		t.Fatalf("expected one converted voice state, got %+v", guild.VoiceStates)
 	}
 	if guild.VoiceStates[0].GuildID != "123" {
-		t.Fatalf("expected missing disgo voice-state guild ID to be normalized, got %+v", guild.VoiceStates[0])
+		t.Fatalf("expected converted voice-state guild ID 123, got %+v", guild.VoiceStates[0])
 	}
 	if guild.VoiceStates[0].UserID != "321" || guild.VoiceStates[0].ChannelID != "654" {
 		t.Fatalf("expected converted voice-state user/channel IDs, got %+v", guild.VoiceStates[0])

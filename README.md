@@ -829,3 +829,9 @@ poolbot/
 ├── go.mod                   # Go 모듈 정의
 └── README.md               # 이 문서
 ```
+
+## Gateway READY storm 대응
+
+`event="gateway_ready_storm"` 로그가 보이면 RESUMED 없이 3회 연속 READY가 발생한 것입니다. 봇은 `fatal bot error`를 반환하고 `Stop`으로 세션을 정리한 뒤 프로세스를 종료합니다. Docker Compose의 `restart: unless-stopped`가 프로세스를 재시작합니다.
+
+재시작 후에도 같은 로그가 반복되면 `DISCORD_TOKEN`/`MUSIC_DISCORD_TOKEN`을 재발급하고, `error while parsing gateway message`의 `cause=` 값과 disgo 버전을 확인하세요. READY storm 가드는 토큰 보호를 위한 최후 방어선이며, 근본 원인은 gateway decode 오류를 reconnect로 처리하지 않는 disgo 버전(0.20.0+)과 identify rate limiter입니다.

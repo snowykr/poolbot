@@ -43,7 +43,10 @@ func productionDisgoClientOptions(discordLogLevel string) []disgobot.ConfigOpt {
 func productionDisgoClientOptionsWithObserver(discordLogLevel string, observer voiceGatewayCloseLogObserver) []disgobot.ConfigOpt {
 	return []disgobot.ConfigOpt{
 		disgobot.WithLogger(newDisgoLoggerWithVoiceGatewayCloseObserver(discordLogLevel, observer)),
-		disgobot.WithGatewayConfigOpts(disgogateway.WithIntents(poolbotDisgoGatewayIntents())),
+		disgobot.WithGatewayConfigOpts(
+			disgogateway.WithIntents(poolbotDisgoGatewayIntents()),
+			disgogateway.WithIdentifyRateLimiter(disgogateway.NewIdentifyRateLimiter()),
+		),
 		disgobot.WithCacheConfigOpts(disgocache.WithCaches(
 			disgocache.FlagGuilds,
 			disgocache.FlagMembers,
@@ -57,7 +60,10 @@ func productionDisgoClientOptionsWithObserver(discordLogLevel string, observer v
 func musicDisgoClientOptionsWithObserver(discordLogLevel string, observer voiceGatewayCloseLogObserver) []disgobot.ConfigOpt {
 	return []disgobot.ConfigOpt{
 		disgobot.WithLogger(newDisgoLoggerWithVoiceGatewayCloseObserver(discordLogLevel, observer)),
-		disgobot.WithGatewayConfigOpts(disgogateway.WithIntents(musicDisgoGatewayIntents())),
+		disgobot.WithGatewayConfigOpts(
+			disgogateway.WithIntents(musicDisgoGatewayIntents()),
+			disgogateway.WithIdentifyRateLimiter(disgogateway.NewIdentifyRateLimiter()),
+		),
 		disgobot.WithCacheConfigOpts(disgocache.WithCaches(
 			disgocache.FlagGuilds,
 			disgocache.FlagChannels,
@@ -213,31 +219,19 @@ func bindDisgoBotHandlers(client *disgobot.Client, bot *Bot) {
 			if event == nil {
 				return
 			}
-			snapshot, err := disgoGuildSnapshot(client, event.Guild)
-			if err != nil {
-				return
-			}
-			bot.handleGuildSnapshotEvent(event.Guild.ID.String(), snapshot)
+			bot.handleGuildSnapshotEvent(event.Guild.ID.String(), disgoGuildSnapshot(client, event.Guild))
 		},
 		OnGuildAvailable: func(event *disgoevents.GuildAvailable) {
 			if event == nil {
 				return
 			}
-			snapshot, err := disgoGuildSnapshot(client, event.Guild)
-			if err != nil {
-				return
-			}
-			bot.handleGuildSnapshotEvent(event.Guild.ID.String(), snapshot)
+			bot.handleGuildSnapshotEvent(event.Guild.ID.String(), disgoGuildSnapshot(client, event.Guild))
 		},
 		OnGuildReady: func(event *disgoevents.GuildReady) {
 			if event == nil {
 				return
 			}
-			snapshot, err := disgoGuildSnapshot(client, event.Guild)
-			if err != nil {
-				return
-			}
-			bot.handleGuildSnapshotEvent(event.Guild.ID.String(), snapshot)
+			bot.handleGuildSnapshotEvent(event.Guild.ID.String(), disgoGuildSnapshot(client, event.Guild))
 		},
 		OnVoiceServerUpdate: func(event *disgoevents.VoiceServerUpdate) {
 			if event == nil {
@@ -309,6 +303,10 @@ func bindDisgoMusicBotHandlers(client *disgobot.Client, bot *Bot) {
 				return
 			}
 			bot.handleMusicReadyEvent(event.User.Username, event.User.ID.String(), len(event.Guilds))
+		},
+		OnResumed: func(event *disgoevents.Resumed) {
+			_ = event
+			bot.recordGatewayResumed("music")
 		},
 		OnVoiceServerUpdate: func(event *disgoevents.VoiceServerUpdate) {
 			if event == nil {

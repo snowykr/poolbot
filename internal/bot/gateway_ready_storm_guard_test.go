@@ -8,52 +8,46 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+	"unicode/utf8"
 )
 
-func TestGatewayReadyStormGuardTripsAfterThreshold(t *testing.T) {
+func TestGatewayReadyStormGuardTripsAfterConsecutiveReadies(t *testing.T) {
 	now := time.Date(2026, 11, 10, 9, 0, 0, 0, time.UTC)
-	guard := newGatewayReadyStormGuard(time.Minute, 2)
+	guard := newGatewayReadyStormGuard(3)
 	guard.now = func() time.Time { return now }
 
-	if count, tripped := guard.Record("main"); tripped || count != 1 {
+	if count, _, tripped := guard.RecordReady("main"); tripped || count != 1 {
 		t.Fatalf("first READY = (%d, %t), want (1, false)", count, tripped)
 	}
-	if count, tripped := guard.Record("main"); tripped || count != 2 {
+	now = now.Add(30 * time.Second)
+	if count, _, tripped := guard.RecordReady("main"); tripped || count != 2 {
 		t.Fatalf("second READY = (%d, %t), want (2, false)", count, tripped)
 	}
-	if count, tripped := guard.Record("main"); !tripped || count != 3 {
-		t.Fatalf("third READY = (%d, %t), want (3, true)", count, tripped)
-	}
-	if count, tripped := guard.Record("main"); !tripped || count != 4 {
-		t.Fatalf("tripped guard must stay tripped, got (%d, %t)", count, tripped)
+	now = now.Add(30 * time.Second)
+	if count, elapsed, tripped := guard.RecordReady("main"); !tripped || count != 3 || elapsed != time.Minute {
+		t.Fatalf("third READY = (%d, %s, %t), want (3, 1m0s, true)", count, elapsed, tripped)
 	}
 }
 
-func TestGatewayReadyStormGuardPrunesExpiredEvents(t *testing.T) {
-	now := time.Date(2026, 11, 10, 9, 0, 0, 0, time.UTC)
-	guard := newGatewayReadyStormGuard(time.Minute, 2)
-	guard.now = func() time.Time { return now }
+func TestGatewayReadyStormGuardResumedResetsStreak(t *testing.T) {
+	guard := newGatewayReadyStormGuard(3)
+	guard.RecordReady("main")
+	guard.RecordReady("main")
+	guard.RecordResumed("main")
 
-	guard.Record("main")
-	guard.Record("main")
-	now = now.Add(2 * time.Minute)
-
-	if count, tripped := guard.Record("main"); tripped || count != 1 {
-		t.Fatalf("READY after window = (%d, %t), want (1, false)", count, tripped)
+	if count, _, tripped := guard.RecordReady("main"); tripped || count != 1 {
+		t.Fatalf("READY after RESUMED = (%d, %t), want (1, false)", count, tripped)
 	}
 }
 
-func TestGatewayReadyStormGuardResetClearsState(t *testing.T) {
-	guard := newGatewayReadyStormGuard(time.Minute, 1)
-	guard.Record("main")
-	guard.Record("main")
-	if _, tripped := guard.Record("main"); !tripped {
+func TestGatewayReadyStormGuardStaysTripped(t *testing.T) {
+	guard := newGatewayReadyStormGuard(2)
+	guard.RecordReady("main")
+	if _, _, tripped := guard.RecordReady("main"); !tripped {
 		t.Fatal("expected guard to trip")
 	}
-
-	guard.Reset("main")
-	if count, tripped := guard.Record("main"); tripped || count != 1 {
-		t.Fatalf("READY after reset = (%d, %t), want (1, false)", count, tripped)
+	if count, _, tripped := guard.RecordReady("main"); !tripped || count != 2 {
+		t.Fatalf("tripped guard = (%d, %t), want (2, true)", count, tripped)
 	}
 }
 
@@ -74,51 +68,49 @@ func (r *gatewayStormRuntime) Close() error {
 	return nil
 }
 
-func TestCloseGatewayOnReadyStormClosesRuntimeOnce(t *testing.T) {
-	guard := newGatewayReadyStormGuard(time.Minute, 1)
+func TestCloseGatewayOnReadyStormReportsFatalAndStops(t *testing.T) {
 	runtime := &gatewayStormRuntime{
 		stubDiscordRuntime: &stubDiscordRuntime{},
 		closeCh:            make(chan struct{}, 1),
 	}
-	bot := &Bot{
-		gatewayReadyStormGuard: guard,
-		gatewayStormClosed:     map[string]bool{},
-		runtime:                runtime,
-	}
+	bot := newTestBot()
+	bot.gatewayReadyStormGuard = newGatewayReadyStormGuard(2)
+	bot.gatewayStormClosed = map[string]bool{}
+	bot.fatalCh = make(chan error, 1)
+	bot.runtime = runtime
 
-	if bot.closeGatewayOnReadyStorm("main", runtime) {
+	if bot.closeGatewayOnReadyStorm("main") {
 		t.Fatal("first READY must not trip the guard")
 	}
-	if !bot.closeGatewayOnReadyStorm("main", runtime) {
+	if !bot.closeGatewayOnReadyStorm("main") {
 		t.Fatal("second READY must trip the guard")
+	}
+
+	select {
+	case err := <-bot.FatalErrors():
+		if err == nil || !strings.Contains(err.Error(), "gateway READY storm detected") {
+			t.Fatalf("fatal error = %v, want gateway READY storm", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("expected fatal error after READY storm")
 	}
 	select {
 	case <-runtime.closeCh:
 	case <-time.After(time.Second):
 		t.Fatal("expected runtime close after READY storm")
 	}
-
-	if !bot.closeGatewayOnReadyStorm("main", runtime) {
-		t.Fatal("tripped guard must keep returning true")
-	}
-	time.Sleep(50 * time.Millisecond)
-	if got := runtime.closeCalls.Load(); got != 1 {
-		t.Fatalf("runtime close calls = %d, want 1", got)
-	}
 }
 
 func TestHandleReadyEventStopsSideEffectsWhenStormTripped(t *testing.T) {
-	guard := newGatewayReadyStormGuard(time.Minute, 1)
-	guard.threshold = 0
 	runtime := &gatewayStormRuntime{
 		stubDiscordRuntime: &stubDiscordRuntime{},
 		closeCh:            make(chan struct{}, 1),
 	}
-	bot := &Bot{
-		gatewayReadyStormGuard: guard,
-		gatewayStormClosed:     map[string]bool{},
-		runtime:                runtime,
-	}
+	bot := newTestBot()
+	bot.gatewayReadyStormGuard = newGatewayReadyStormGuard(1)
+	bot.gatewayStormClosed = map[string]bool{}
+	bot.fatalCh = make(chan error, 1)
+	bot.runtime = runtime
 
 	bot.handleReadyEvent("poolbot", "1234", 1)
 
@@ -126,9 +118,65 @@ func TestHandleReadyEventStopsSideEffectsWhenStormTripped(t *testing.T) {
 		t.Fatalf("ready bot user id = %q, want empty after storm trip", got)
 	}
 	select {
+	case err := <-bot.FatalErrors():
+		if err == nil || !strings.Contains(err.Error(), "gateway READY storm detected") {
+			t.Fatalf("fatal error = %v, want gateway READY storm", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("expected fatal error after READY storm")
+	}
+	select {
 	case <-runtime.closeCh:
 	case <-time.After(time.Second):
 		t.Fatal("expected runtime close after READY storm")
+	}
+}
+
+func TestHandleMusicReadyEventStopsSideEffectsWhenStormTripped(t *testing.T) {
+	runtime := &gatewayStormRuntime{
+		stubDiscordRuntime: &stubDiscordRuntime{},
+		closeCh:            make(chan struct{}, 1),
+	}
+	bot := newTestBot()
+	bot.gatewayReadyStormGuard = newGatewayReadyStormGuard(1)
+	bot.gatewayStormClosed = map[string]bool{}
+	bot.fatalCh = make(chan error, 1)
+	bot.runtime = runtime
+	bot.musicRuntime = nil
+
+	bot.handleMusicReadyEvent("poolbot-music", "5678", 1)
+
+	if got := bot.readyMusicBotUserIDSnapshot(); got != "" {
+		t.Fatalf("ready music bot user id = %q, want empty after storm trip", got)
+	}
+	select {
+	case err := <-bot.FatalErrors():
+		if err == nil || !strings.Contains(err.Error(), "gateway READY storm detected") {
+			t.Fatalf("fatal error = %v, want gateway READY storm", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("expected fatal error after READY storm")
+	}
+	select {
+	case <-runtime.closeCh:
+	case <-time.After(time.Second):
+		t.Fatal("expected runtime close after READY storm")
+	}
+}
+
+func TestDiscordGatewayParseErrorCauseTruncatesOnRuneBoundary(t *testing.T) {
+	record := slog.NewRecord(time.Time{}, slog.LevelError, "error while parsing gateway message", 0)
+	record.AddAttrs(slog.Any("err", errors.New(strings.Repeat("가", 300))))
+
+	cause := discordGatewayParseErrorCause(record)
+	if cause == "" {
+		t.Fatal("expected non-empty cause")
+	}
+	if !utf8.ValidString(cause) {
+		t.Fatalf("expected valid UTF-8 cause, got %q", cause)
+	}
+	if runes := []rune(cause); len(runes) > 203 {
+		t.Fatalf("expected cause bounded to 203 runes, got %d", len(runes))
 	}
 }
 
@@ -146,7 +194,7 @@ func TestDisgoLoggerIncludesGatewayParseCauseWithoutPayload(t *testing.T) {
 		)
 	})
 
-	if !strings.Contains(logs, "cause=unknown channel with type 99 received") {
+	if !strings.Contains(logs, `cause="unknown channel with type 99 received"`) {
 		t.Fatalf("expected gateway parse cause in logs, got:\n%s", logs)
 	}
 	if strings.Contains(logs, "do-not-log") || strings.Contains(logs, "secret-name") {

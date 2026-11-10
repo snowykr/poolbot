@@ -77,6 +77,9 @@ type Bot struct {
 	gatewayReadyStormGuard           *gatewayReadyStormGuard
 	gatewayStormCloseMu              sync.Mutex
 	gatewayStormClosed               map[string]bool
+	fatalCh                          chan error
+	fatalOnce                        sync.Once
+	stopOnce                         sync.Once
 	cartesiaVoiceCommandsEnabled     bool
 	cartesiaVoiceCommandsMux         sync.RWMutex
 	expiryWorkerMux                  sync.Mutex
