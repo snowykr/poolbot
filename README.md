@@ -293,11 +293,8 @@ while time.time() < deadline:
 sys.exit(1)
 PY
 
-# Sidecar runtime QA (GitHub CI runs the commands below; the voice-specific /readyz poll above is an additional local verification step)
-docker compose exec -T poolbot_tts python /app/test_readyz_unit.py
-docker compose exec -T poolbot_tts python -m unittest discover -s /app -p 'test_app.py'
-docker compose exec -T poolbot_tts python -m unittest discover -s /app -p 'test_log_diagnostics*.py'
-docker compose exec -T poolbot_tts python -m unittest discover -s /app -p 'test_volume.py'
+# Sidecar runtime QA (GitHub CI runs the command below; the voice-specific /readyz poll above is an additional local verification step)
+docker compose exec -T poolbot_tts python -m unittest discover -s /app -p 'test_*.py'
 
 # Optional manual live synth smoke check (requires outbound network to the configured provider)
 docker compose exec -T poolbot_tts python /app/test_app.py

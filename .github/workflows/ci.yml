@@ -184,23 +184,8 @@ jobs:
           sys.exit(1)
           PY
 
-      - name: Ready endpoint unit checks
-        run: docker compose exec -T poolbot_tts python /app/test_readyz_unit.py
-
-      - name: Sidecar unit tests
-        run: docker compose exec -T poolbot_tts python -m unittest discover -s /app -p 'test_app.py'
-
-      - name: Sidecar log diagnostics unit tests
-        run: docker compose exec -T poolbot_tts python -m unittest discover -s /app -p 'test_log_diagnostics*.py'
-
-      - name: Sidecar Cartesia unit tests
-        run: docker compose exec -T poolbot_tts python -m unittest discover -s /app -p 'test_cartesia*.py'
-
-      - name: Streaming helper unit tests
-        run: docker compose exec -T poolbot_tts python -m unittest discover -s /app -p 'test_streaming_unit.py'
-
-      - name: Volume helper unit tests
-        run: docker compose exec -T poolbot_tts python -m unittest discover -s /app -p 'test_volume.py'
+      - name: Run every sidecar unit test
+        run: docker compose exec -T poolbot_tts python -m unittest discover -s /app -p 'test_*.py'
 
       - name: Verify libopus is present in runtime image
         run: docker compose run --rm poolbot ffmpeg -hide_banner -encoders | grep libopus
