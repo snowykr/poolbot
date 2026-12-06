@@ -332,10 +332,19 @@ func TestDeleteCommandsEvaluatePermissionOnTargetChannel(t *testing.T) {
 			fixture: targetChannelCommandFixture{
 				leaf: "설정", channelOption: targetChannelTestTargetChannelID, deleteOption: "즉시 삭제",
 				invokingPermissions: targetChannelTestManageMessages,
-				resolved:            sameGuildTarget(targetChannelTestManageMessages, 0),
+				resolved:            sameGuildTarget(targetChannelTestManageMessages, disgodiscord.PermissionSendMessages),
 			},
 			wantTitle:       "❌ 권한 없음",
 			wantDescription: "봇에 대상 채널의 채널 보기, 메시지 기록 보기, 메시지 관리 권한이 없어 메시지를 삭제할 수 없습니다.",
+		},
+		{
+			name: "setup proceeds when discord reports no app permissions for the target",
+			fixture: targetChannelCommandFixture{
+				leaf: "설정", channelOption: targetChannelTestTargetChannelID, deleteOption: "즉시 삭제",
+				invokingPermissions: targetChannelTestViewOnly,
+				resolved:            sameGuildTarget(targetChannelTestManageMessages, 0),
+			},
+			acceptedFor: targetChannelTestTargetChannelID,
 		},
 		{
 			name: "disable stays available on a target the bot lost access to",

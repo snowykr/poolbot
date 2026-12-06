@@ -155,7 +155,8 @@ func resolveCommandTargetChannel(ctx poolBotInteractionContext, options []*comma
 	if resolved == nil {
 		return commandTargetChannel{}, errCommandTargetChannelUnverified
 	}
-	if ctx.GuildID == "" || resolved.GuildID != ctx.GuildID || resolved.Type != discordChannelTypeGuildText {
+	belongsToAnotherGuild := resolved.GuildID != "" && resolved.GuildID != ctx.GuildID
+	if ctx.GuildID == "" || belongsToAnotherGuild || resolved.Type != discordChannelTypeGuildText {
 		return commandTargetChannel{}, errCommandTargetChannelNotFound
 	}
 	return commandTargetChannel{explicit: true, resolved: *resolved}, nil
@@ -173,7 +174,8 @@ func (t commandTargetChannel) memberPermissions(invokingChannelPermissions int64
 }
 
 func (t commandTargetChannel) missingCleanupAppPermissionLabels() []string {
-	if !t.explicit || t.resolved.AppPermissions&discordPermissionAdministrator != 0 {
+	appPermissionsUnreported := t.resolved.AppPermissions == 0
+	if !t.explicit || appPermissionsUnreported || t.resolved.AppPermissions&discordPermissionAdministrator != 0 {
 		return nil
 	}
 	var missing []string

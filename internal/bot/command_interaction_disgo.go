@@ -109,9 +109,13 @@ func buildDisgoInteractionContext(event *disgoevents.ApplicationCommandInteracti
 			}
 		}
 		for id, channel := range data.Resolved.Channels {
+			resolvedGuildID := ""
+			if channel.GuildID != 0 {
+				resolvedGuildID = channel.GuildID.String()
+			}
 			ctx.ResolvedChannels[id.String()] = &commandResolvedChannel{
 				ID:                channel.ID.String(),
-				GuildID:           channel.GuildID.String(),
+				GuildID:           resolvedGuildID,
 				Type:              discordChannelType(channel.Type),
 				MemberPermissions: int64(channel.Permissions),
 				AppPermissions:    int64(channel.AppPermissions),
