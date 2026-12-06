@@ -550,6 +550,22 @@ class MigrateLegacyDBGateOrderTest(unittest.TestCase):
         self.assertTrue(docker.containers[DATABASE]["State"]["Running"])
         self.assertIn(f"Restarting containers stopped by this run: {DATABASE}", output)
 
+    def test_removed_running_database_is_brought_back_together_with_the_apps_that_were_running(self) -> None:
+        database_start_fails_once = only_first(runs("compose", "up", DATABASE))
+        docker = RecordingDocker(
+            self.already_migrated_host(),
+            named_volume_report=DIVERGED_REPORT,
+            failing=database_start_fails_once,
+        )
+
+        _, error, _ = self.migrate(docker, allow_target_overwrite=True)
+
+        self.assertIsInstance(error, subprocess.CalledProcessError)
+        self.assertEqual(
+            [("compose-up", DATABASE, *APP_CONTAINERS)],
+            docker.lifecycle(since=docker.index_of(runs("compose", "up", DATABASE)) + 1),
+        )
+
     def test_possibly_replaced_target_is_reported_when_no_app_container_was_running(self) -> None:
         containers = self.already_migrated_host()
         for app in APP_CONTAINERS:
