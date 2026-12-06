@@ -153,6 +153,11 @@ class NativeDependencySetupTest(unittest.TestCase):
             for image in (runtime_image, *copied_images):
                 self.assertRegex(image, digest_pinned, relative)
 
+    def test_dockerfile_installs_ffmpeg_only_in_the_runtime_stage(self) -> None:
+        builder_stage, runtime_stage = self.read("Dockerfile").split("\nFROM debian:trixie-slim", 1)
+        self.assertNotIn("ffmpeg", builder_stage)
+        self.assertIn("ffmpeg", runtime_stage)
+
     def test_runtime_images_run_as_unprivileged_users(self) -> None:
         for relative in ("Dockerfile", "services/tts-server/Dockerfile"):
             runtime_stage = self.read(relative).rsplit("\nFROM ", 1)[-1]
