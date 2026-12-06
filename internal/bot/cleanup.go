@@ -1435,7 +1435,7 @@ func (b *Bot) executeInactiveCleanupTarget(ctx context.Context, channel cleanupC
 		return nil
 	}
 
-	var channelDeleteErr error
+	var batchDeleteErr error
 	deleted, err := runCutoffPurge(
 		func(beforeID string) ([]cleanupMessageSnapshot, error) {
 			messages, err := b.fetchChannelMessagesPageTarget(channel, beforeID)
@@ -1445,9 +1445,9 @@ func (b *Bot) executeInactiveCleanupTarget(ctx context.Context, channel cleanupC
 			return cleanupMessageSnapshotsFromMessages(messages), nil
 		},
 		func(messageIDs []string) int {
-			pageDeleted, channelErr := b.deleteMessagesReportingChannelFailureTarget(channel, messageIDs)
-			if channelErr != nil {
-				channelDeleteErr = channelErr
+			pageDeleted, batchErr := b.deleteMessagesReportingBatchFailureTarget(channel, messageIDs)
+			if batchErr != nil {
+				batchDeleteErr = batchErr
 			}
 			return pageDeleted
 		},
@@ -1458,8 +1458,8 @@ func (b *Bot) executeInactiveCleanupTarget(ctx context.Context, channel cleanupC
 		time.Sleep,
 	)
 	if err != nil {
-		if channelDeleteErr != nil && stdErrors.Is(err, errPartialDelete) {
-			return fmt.Errorf("failed to delete messages: %w", channelDeleteErr)
+		if batchDeleteErr != nil && stdErrors.Is(err, errPartialDelete) {
+			return fmt.Errorf("failed to delete messages: %w", batchDeleteErr)
 		}
 		return err
 	}
@@ -1535,7 +1535,11 @@ func (b *Bot) executeImmediateCleanupTarget(channel cleanupChannelTarget, durati
 			break
 		}
 
-		deleted += b.deleteMessagesTarget(channel, messageIDs)
+		pageDeleted, batchErr := b.deleteMessagesReportingBatchFailureTarget(channel, messageIDs)
+		deleted += pageDeleted
+		if batchErr != nil {
+			return deleted, fmt.Errorf("failed to delete messages: %w", batchErr)
+		}
 
 		if len(messageSnapshots) < MessageFetchBatchSize {
 			break
@@ -1798,11 +1802,11 @@ func waitForCleanupRetry(ctx context.Context, delay time.Duration) bool {
 }
 
 func (b *Bot) deleteMessagesTarget(channel cleanupChannelTarget, messageIDs []string) int {
-	deleted, _ := b.deleteMessagesReportingChannelFailureTarget(channel, messageIDs)
+	deleted, _ := b.deleteMessagesReportingBatchFailureTarget(channel, messageIDs)
 	return deleted
 }
 
-func (b *Bot) deleteMessagesReportingChannelFailureTarget(channel cleanupChannelTarget, messageIDs []string) (int, error) {
+func (b *Bot) deleteMessagesReportingBatchFailureTarget(channel cleanupChannelTarget, messageIDs []string) (int, error) {
 	if b.deleteChannelMessagesTargetFn != nil {
 		return b.deleteChannelMessagesTargetFn(channel, messageIDs), nil
 	}
@@ -1818,7 +1822,10 @@ func (b *Bot) deleteMessagesReportingChannelFailureTarget(channel cleanupChannel
 		}
 	}
 
-	return deleted, report.channelErr
+	if report.channelErr != nil {
+		return deleted, report.channelErr
+	}
+	return deleted, report.batchRetryErr
 }
 
 type messageDeleteOutcome string
@@ -1859,8 +1866,9 @@ type singleMessageDeletePolicy struct {
 }
 
 type messageDeleteReport struct {
-	results    []messageDeleteResult
-	channelErr error
+	results       []messageDeleteResult
+	channelErr    error
+	batchRetryErr error
 }
 
 func (r *messageDeleteReport) settleWithoutRequest(messageIDs []string, outcome messageDeleteOutcome, cause error, retryDelay time.Duration) {
@@ -1909,6 +1917,7 @@ func (b *Bot) executeMessageDeletes(channel cleanupChannelTarget, messageIDs []s
 			return report, nil
 		case bulkDeleteFailureRetriesBatch:
 			logger.Warn("Failed to bulk delete messages, leaving the batch for retry: %v", err)
+			report.batchRetryErr = err
 			report.settleWithoutRequest(slices.Concat(chunk, bulkEligible, individual, individualOnly), messageDeleteOutcomeRetry, err, classifyDiscordAPIError(err).retryAfter)
 			return report, nil
 		}

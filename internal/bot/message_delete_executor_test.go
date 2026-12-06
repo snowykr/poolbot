@@ -374,6 +374,58 @@ func TestExpiryWorkerKeepsLeaseContractForClassifiedBulkErrors(t *testing.T) {
 	}
 }
 
+func TestExpiryWorkerSettlesEachRowByItsOwnResultInAMixedAgeBatch(t *testing.T) {
+	now := normalizeTimestamp(time.Date(2026, time.November, 20, 12, 0, 0, 0, time.UTC))
+	oldID := snowflakeID(now.Add(-30 * 24 * time.Hour))
+	recentA := snowflakeID(now.Add(-3 * time.Minute))
+	recentB := snowflakeID(now.Add(-2 * time.Minute))
+
+	b := newTestBot()
+	b.cleanupNowFn = func() time.Time { return now }
+	leaseToken := "lease-a"
+	claimed := []*models.MessageExpiry{
+		{ID: 1, GuildID: "guild-1", ChannelID: "channel-1", MessageID: oldID, ExpiresAt: now.Add(-3 * time.Second), Attempts: 1, LeaseToken: &leaseToken},
+		{ID: 2, GuildID: "guild-1", ChannelID: "channel-1", MessageID: recentA, ExpiresAt: now.Add(-2 * time.Second), Attempts: 1, LeaseToken: &leaseToken},
+		{ID: 3, GuildID: "guild-1", ChannelID: "channel-1", MessageID: recentB, ExpiresAt: now.Add(-time.Second), Attempts: 1, LeaseToken: &leaseToken},
+	}
+	recorded := recordMessageDeletes(b, nil, map[string]error{oldID: disgoRESTError(http.StatusBadGateway, 0, "")})
+
+	var released, finalized []int64
+	b.releaseClaimedMessageExpiriesFn = func(_ context.Context, rows []*models.MessageExpiry, _ time.Duration, _ string) (int64, error) {
+		for _, row := range rows {
+			released = append(released, row.ID)
+		}
+		return int64(len(rows)), nil
+	}
+	b.markClaimedMessageExpiriesFailedFn = func(_ context.Context, rows []*models.MessageExpiry, _ string) (int64, error) {
+		t.Fatalf("expected no rows to be marked failed, got %d", len(rows))
+		return 0, nil
+	}
+	b.deleteClaimedMessageExpiriesFn = func(_ context.Context, rows []*models.MessageExpiry) (int64, error) {
+		for _, row := range rows {
+			finalized = append(finalized, row.ID)
+		}
+		return int64(len(rows)), nil
+	}
+
+	if err := b.processClaimedMessageExpiries(context.Background(), claimed); err != nil {
+		t.Fatalf("processClaimedMessageExpiries returned error: %v", err)
+	}
+
+	if want := [][]string{{recentA, recentB}}; !reflect.DeepEqual(recorded.bulk, want) {
+		t.Fatalf("bulk delete calls = %v, want %v", recorded.bulk, want)
+	}
+	if want := []string{oldID}; !reflect.DeepEqual(recorded.singles, want) {
+		t.Fatalf("single delete calls = %v, want %v", recorded.singles, want)
+	}
+	if want := []int64{1}; !reflect.DeepEqual(released, want) {
+		t.Fatalf("released rows = %v, want %v", released, want)
+	}
+	if want := []int64{2, 3}; !reflect.DeepEqual(finalized, want) {
+		t.Fatalf("finalized rows = %v, want %v", finalized, want)
+	}
+}
+
 func TestOverdueTimerBackfillRoutesDeletesThroughTheSharedExecutor(t *testing.T) {
 	now := normalizeTimestamp(time.Date(2026, time.November, 20, 12, 0, 0, 0, time.UTC))
 	config := &models.Channel{GuildID: "guild-1", ChannelID: "channel-1", Enabled: true, Option: CleanupModeTimer, Interval: 600, ConfigGeneration: 7}
