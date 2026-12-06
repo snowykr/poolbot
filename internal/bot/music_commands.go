@@ -260,6 +260,8 @@ func musicAdmissionLogSource(source string) string {
 	return source
 }
 
+const musicStopInProgressMessage = "이전 재생을 정지하는 중입니다. 잠시 후 다시 시도해 주세요."
+
 func musicAddTrackErrorMessage(err error) string {
 	switch {
 	case errors.Is(err, errMusicMetadataResolutionPending):
@@ -268,7 +270,7 @@ func musicAddTrackErrorMessage(err error) string {
 		return musicPanelMissingVoiceMessage
 	case errors.Is(err, errMusicLiveTrackUnsupported):
 		return musicTrackPolicyErrorMessage(err)
-	case errors.Is(err, music.ErrQueueFull), errors.Is(err, music.ErrVoiceChannelConflict), errors.Is(err, errMusicDiscordTokenUnconfigured), errors.Is(err, errMusicDisgoVoiceManagerUnavailable):
+	case errors.Is(err, music.ErrStopInProgress), errors.Is(err, music.ErrQueueFull), errors.Is(err, music.ErrVoiceChannelConflict), errors.Is(err, errMusicDiscordTokenUnconfigured), errors.Is(err, errMusicDisgoVoiceManagerUnavailable):
 		return musicAdmissionErrorMessage(err)
 	default:
 		return musicMetadataErrorMessage(err)
@@ -476,6 +478,8 @@ func musicAdmissionErrorMessage(err error) string {
 		return "음악 재생을 사용하려면 MUSIC_DISCORD_TOKEN을 설정해 주세요."
 	case errors.Is(err, errMusicDisgoVoiceManagerUnavailable):
 		return "음악 재생 봇이 아직 준비 중입니다. 잠시 후 다시 시도해 주세요."
+	case errors.Is(err, music.ErrStopInProgress):
+		return musicStopInProgressMessage
 	case errors.Is(err, music.ErrVoiceChannelConflict):
 		return "이미 다른 음성 채널에서 재생 중입니다."
 	case errors.Is(err, music.ErrQueueFull):
