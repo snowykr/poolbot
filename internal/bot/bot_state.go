@@ -81,6 +81,7 @@ type Bot struct {
 	fatalOnce                        sync.Once
 	stopOnce                         sync.Once
 	backgroundWork                   backgroundWork
+	gatewayBootstrap                 gatewayBootstrapState
 	immediateCleanups                immediateCleanupFlights
 	cartesiaVoiceCommandsEnabled     bool
 	cartesiaVoiceCommandsMux         sync.RWMutex

@@ -647,6 +647,7 @@ func TestHandleReadyEventKeepsCleanupLoadAndAddsTTSStartupHook(t *testing.T) {
 	bindTestDiscordSession(b, session)
 
 	b.handleReadyEvent("poolbot", "bot-user", 1)
+	waitForBackgroundWork(t, b)
 
 	if !slices.Equal(order, []string{"commands", "cleanup", "tts"}) {
 		t.Fatalf("expected handleReadyEvent order [commands cleanup tts], got %v", order)
@@ -669,6 +670,7 @@ func TestOnResumedReloadsPersistentTTSAccessData(t *testing.T) {
 	}
 
 	b.onResumed(&discordResumed{Trace: []string{"resume"}})
+	waitForBackgroundWork(t, b)
 
 	if loads != 1 {
 		t.Fatalf("expected resumed event to reload persistent TTS access data once, got %d", loads)
@@ -725,6 +727,7 @@ func TestOnResumedTTSAccessUsesCurrentSnapshotForCleanup(t *testing.T) {
 	}
 
 	b.onResumed(&discordResumed{Trace: []string{"resume"}})
+	waitForBackgroundWork(t, b)
 
 	if !removed {
 		t.Fatal("expected resumed TTS access reconcile to use the current snapshot and clean up stale tracked grant")
@@ -10746,6 +10749,7 @@ func TestOnResumedSkipsTTSAccessReloadWhenDisabled(t *testing.T) {
 	}
 
 	b.onResumed(&discordResumed{Trace: []string{"resume"}})
+	waitForBackgroundWork(t, b)
 }
 
 func TestScheduleGuildTTSAccessStartupReconcileSkipsWhenDisabled(t *testing.T) {

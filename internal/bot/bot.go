@@ -488,6 +488,10 @@ func (b *Bot) handleReadyEvent(username, userID string, guildCount int) {
 		logger.Error("Failed to initialize disgo TTS voice manager: %v", err)
 	}
 
+	b.requestGatewayBootstrap(gatewayBootstrapReady)
+}
+
+func (b *Bot) runReadyBootstrap() {
 	if err := b.registerCommands(); err != nil {
 		logger.Error("Failed to register commands: %v", err)
 	}
@@ -517,6 +521,10 @@ func (b *Bot) handleResumedEvent(event *discordResumed) {
 	logger.Info("Bot resumed Discord gateway session (trace entries: %d)", traceCount)
 	b.logVoiceGatewayResumeDiagnostics()
 
+	b.requestGatewayBootstrap(gatewayBootstrapResumed)
+}
+
+func (b *Bot) runResumedBootstrap() {
 	if err := b.reconcilePersistentMusicPanels(); err != nil {
 		logger.Error("Failed to reload persistent music panels after resume: %v", err)
 	}
