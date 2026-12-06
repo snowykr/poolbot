@@ -2,6 +2,7 @@ package bot
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"sync"
@@ -5569,7 +5570,8 @@ func TestApplyAutoCleanupConfigRecoversWhenOverlappingStopResolvesBeforeEnsureSa
 	close(allowDeleteReturn)
 	select {
 	case err := <-stopErrCh:
-		if err != nil {
+		replacementWonTheGuardedDelete := errors.Is(err, errCleanupConfigSurvivedStop)
+		if err != nil && !replacementWonTheGuardedDelete {
 			t.Fatalf("stopCleanupTask returned error: %v", err)
 		}
 	case <-time.After(time.Second):
