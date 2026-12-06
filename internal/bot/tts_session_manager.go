@@ -211,7 +211,14 @@ func (m *ttsSessionManager) CancelGuildWithReason(guildID string, reason ttsSess
 
 	m.mux.Lock()
 	session := m.sessions[guildID]
-	if session == nil || session.clearing {
+	m.mux.Unlock()
+
+	m.cancelSessionWithReason(guildID, session, reason)
+}
+
+func (m *ttsSessionManager) cancelSessionWithReason(guildID string, session *guildTTSSession, reason ttsSessionClearReason) {
+	m.mux.Lock()
+	if session == nil || m.sessions[guildID] != session || session.clearing {
 		m.mux.Unlock()
 		return
 	}
@@ -293,7 +300,7 @@ func (m *ttsSessionManager) runGuildWorker(guildID string, session *guildTTSSess
 		})
 		if err != nil {
 			if stdErrors.Is(err, context.Canceled) || session.ctx.Err() != nil {
-				m.CancelGuildWithReason(guildID, ttsSessionClearReasonPlaybackCanceled)
+				m.cancelSessionWithReason(guildID, session, ttsSessionClearReasonPlaybackCanceled)
 				return
 			}
 			if classifyTTSPlaybackFailure(err) == ttsPlaybackFailureActionJobScoped {
@@ -304,7 +311,7 @@ func (m *ttsSessionManager) runGuildWorker(guildID string, session *guildTTSSess
 			}
 			logTTSEvent(ttsLogLevelWarn, ttsLogEventPlayback, ttsLogOutcomeFailure, ttsLogReasonTerminalPlaybackFailure, ttsPlaybackErrorLogFields(job, err, nil))
 			logger.Warn("Clearing TTS session for guild %s after terminal playback failure: %s", guildID, formatTTSProseErrorDiagnostic(err, ttsJobPrivateLogText(job)...))
-			m.CancelGuildWithReason(guildID, ttsSessionClearReasonForTerminalPlaybackFailure(err))
+			m.cancelSessionWithReason(guildID, session, ttsSessionClearReasonForTerminalPlaybackFailure(err))
 			return
 		}
 

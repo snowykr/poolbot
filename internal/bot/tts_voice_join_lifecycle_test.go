@@ -240,3 +240,50 @@ func TestTTSSessionManagerFailsOnlyTheSessionWhenPlaybackPanics(t *testing.T) {
 		t.Fatal("timed out waiting for the later message after a playback panic")
 	}
 }
+
+func TestTTSGuildWorkerOfClearedSessionDoesNotCancelReplacementSession(t *testing.T) {
+	b := newTTSSessionLifecycleTestBot()
+	replacementStarted := make(chan struct{})
+	finishReplacement := make(chan struct{})
+	replacementResult := make(chan error, 1)
+	var manager *ttsSessionManager
+	b.runTTSPlaybackJobFn = func(ctx context.Context, _ *ttsSessionPlaybackControl, job *ttsIngressJob) error {
+		if job.MessageID == "job-replacement" {
+			close(replacementStarted)
+			<-finishReplacement
+			replacementResult <- ctx.Err()
+			return ctx.Err()
+		}
+		manager.CancelGuild(job.GuildID)
+		if err := manager.Enqueue(&ttsIngressJob{GuildID: "guild-1", MessageID: "job-replacement", AuthorID: "user-2", TargetVoiceChannelID: "voice-1", VoiceKey: tts.VoiceKeyEdgeFemale, ConfigGeneration: 1, NormalizedText: "다음"}); err != nil {
+			t.Errorf("enqueue into the replacement session returned error: %v", err)
+		}
+		<-replacementStarted
+		return context.Canceled
+	}
+	manager = b.getTTSSessionManager()
+	t.Cleanup(manager.Shutdown)
+
+	clearedCtx, cancelCleared := context.WithCancel(context.Background())
+	clearedSession := &guildTTSSession{
+		guildID: "guild-1",
+		ctx:     clearedCtx,
+		cancel:  cancelCleared,
+		wakeCh:  make(chan struct{}, 1),
+		state:   ttsSessionStateIdle,
+		queue:   []*ttsIngressJob{{GuildID: "guild-1", MessageID: "job-cleared", AuthorID: "user-1", TargetVoiceChannelID: "voice-1", VoiceKey: tts.VoiceKeyEdgeFemale, ConfigGeneration: 1, NormalizedText: "첫번째"}},
+	}
+	manager.mux.Lock()
+	manager.sessions["guild-1"] = clearedSession
+	manager.mux.Unlock()
+
+	manager.runGuildWorker("guild-1", clearedSession)
+
+	if _, _, _, _, ok := manager.sessionSnapshot("guild-1"); !ok {
+		t.Fatal("expected the replacement session to survive the cleared session's worker exit")
+	}
+	close(finishReplacement)
+	if err := <-replacementResult; err != nil {
+		t.Fatalf("expected the replacement session context to stay live, got %v", err)
+	}
+}
