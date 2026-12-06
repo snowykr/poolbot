@@ -9,7 +9,7 @@
 | Task | Location | Notes |
 | --- | --- | --- |
 | Native libdave | `install_libdave.sh`, `test_native_dependency_setup.py`, `test_install_libdave_extraction.py` | Checksum-pinned prebuilt path plus source-build fallback. An existing install is reused only when its version matches the pin and the library file exists. |
-| Legacy DB migration | `migrate_legacy_db.py`, `test_migrate_legacy_db.py`, `test_migrate_legacy_db_gate_order.py` | Moves old bind-mount PostgreSQL data into the named-volume target. Gates that can refuse run before any container is stopped; an overwrite dumps the target first and resets and restores in one transaction. |
+| Legacy DB migration | `migrate_legacy_db.py`, `test_migrate_legacy_db.py`, `test_migrate_legacy_db_gate_order.py` | Moves old bind-mount PostgreSQL data into the named-volume target. Source compatibility is checked before any container is stopped, and so is the overwrite gate when the named-volume target is already running; with a running legacy source container or a target that is not on a volume, the overwrite gate can only run after containers were stopped and removed. An overwrite dumps the target first and resets and restores in one transaction. |
 | Latency gates | `tts_latency_gate.py`, `tts_latency_harness_verification.py`, `test_tts_latency_harness_verification.py` | Writes `.sisyphus/evidence` artifacts and validates expected gate decisions. |
 
 ## CONVENTIONS

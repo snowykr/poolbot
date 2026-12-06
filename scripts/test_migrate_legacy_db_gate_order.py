@@ -72,17 +72,21 @@ class RecordingDocker:
         named_volume_report: dict[str, Any],
         restored_report: dict[str, Any] = LEGACY_REPORT,
         failing: Callable[[list[str]], bool] = never,
+        interrupted_at: Callable[[list[str]], bool] = never,
     ) -> None:
         self.containers = containers
         self.named_volume_report = named_volume_report
         self.restored_report = restored_report
         self.failing = failing
+        self.interrupted_at = interrupted_at
         self.commands: list[list[str]] = []
         self.dump_targets: dict[str, str] = {}
 
     def run(self, command: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
         command = list(command)
         self.commands.append(command)
+        if self.interrupted_at(command):
+            raise KeyboardInterrupt
         if self.failing(command):
             raise subprocess.CalledProcessError(1, command, output="", stderr="injected failure")
         returncode, stdout = self.respond(command, kwargs)
@@ -211,10 +215,10 @@ class MigrateLegacyDBGateOrderTest(unittest.TestCase):
         *,
         allow_target_overwrite: bool,
         compatibility_error: Exception | None = None,
-    ) -> tuple[migrate_legacy_db.MigrationResult | None, Exception | None, str]:
+    ) -> tuple[migrate_legacy_db.MigrationResult | None, BaseException | None, str]:
         output = io.StringIO()
         result: migrate_legacy_db.MigrationResult | None = None
-        error: Exception | None = None
+        error: BaseException | None = None
         with (
             mock.patch.object(migrate_legacy_db.subprocess, "run", side_effect=docker.run),
             mock.patch.object(
@@ -231,7 +235,7 @@ class MigrateLegacyDBGateOrderTest(unittest.TestCase):
                 result = migrate_legacy_db.perform_migration(
                     self.settings(allow_target_overwrite=allow_target_overwrite)
                 )
-            except (ValueError, subprocess.CalledProcessError) as exc:
+            except (ValueError, subprocess.CalledProcessError, KeyboardInterrupt) as exc:
                 error = exc
         return result, error, output.getvalue()
 
@@ -352,6 +356,72 @@ class MigrateLegacyDBGateOrderTest(unittest.TestCase):
                 self.assertNotIn(("start", "poolbot"), docker.lifecycle())
                 self.assertEqual([("compose-up", DATABASE)], docker.lifecycle()[-1:])
                 self.assertIn(f"Leaving {', '.join(APP_CONTAINERS)} stopped because", output)
+
+    def test_containers_stay_stopped_when_cleanup_fails_after_the_restore_committed(self) -> None:
+        cases = (
+            (
+                "overwrite of a live named-volume target",
+                self.already_migrated_host(),
+                DIVERGED_REPORT,
+                resets_target,
+            ),
+            (
+                "first restore into an empty named-volume target",
+                self.legacy_host(),
+                EMPTY_REPORT,
+                runs("pg_restore", DATABASE, "--single-transaction"),
+            ),
+        )
+        for name, containers, named_volume_report, commits_restore in cases:
+            with self.subTest(name):
+                restore_committed = False
+
+                def cleanup_after_commit(command: list[str]) -> bool:
+                    nonlocal restore_committed
+                    if commits_restore(command):
+                        restore_committed = True
+                        return False
+                    removes_container_file = command[1] == "exec" and "rm" in command
+                    return restore_committed and removes_container_file
+
+                docker = RecordingDocker(
+                    containers, named_volume_report=named_volume_report, failing=cleanup_after_commit
+                )
+
+                _, error, output = self.migrate(docker, allow_target_overwrite=True)
+
+                self.assertIsInstance(error, subprocess.CalledProcessError)
+                self.assertEqual([], docker.lifecycle(since=docker.index_of(commits_restore) + 1))
+                self.assertIn(f"Leaving {', '.join(APP_CONTAINERS)} stopped because", output)
+
+    def test_interrupted_migration_restarts_the_containers_this_run_stopped(self) -> None:
+        cases = (
+            (
+                "interrupted while dumping the source, before any container is removed",
+                runs("pg_dump", SNAPSHOT_SOURCE),
+                [("start", name) for name in APP_CONTAINERS],
+            ),
+            (
+                "interrupted during the overwrite transaction, after containers were removed",
+                resets_target,
+                [("compose-up", *APP_CONTAINERS)],
+            ),
+        )
+        for name, interrupted_at, expected_restart in cases:
+            with self.subTest(name):
+                docker = RecordingDocker(
+                    self.already_migrated_host(),
+                    named_volume_report=DIVERGED_REPORT,
+                    interrupted_at=interrupted_at,
+                )
+
+                _, error, _ = self.migrate(docker, allow_target_overwrite=True)
+
+                self.assertIsInstance(error, KeyboardInterrupt)
+                self.assertEqual(
+                    expected_restart,
+                    docker.lifecycle(since=docker.index_of(interrupted_at) + 1),
+                )
 
     def test_overwrite_dumps_the_target_before_resetting_and_restoring_in_one_transaction(self) -> None:
         docker = RecordingDocker(self.already_migrated_host(), named_volume_report=DIVERGED_REPORT)

@@ -924,6 +924,8 @@ def run_postgres_client_text(
     db: DatabaseConfig,
     executable: str,
     extra_args: list[str],
+    *,
+    on_success: Callable[[], None] | None = None,
 ) -> subprocess.CompletedProcess[str]:
     def operation(pgpass_path: str) -> subprocess.CompletedProcess[str]:
         command = postgres_client_command(
@@ -933,7 +935,10 @@ def run_postgres_client_text(
             extra_args,
             pgpass_path=pgpass_path,
         )
-        return run_command(command, capture_output=True)
+        completed = run_command(command, capture_output=True)
+        if on_success is not None:
+            on_success()
+        return completed
 
     return with_container_pgpass(container, db, operation)
 
@@ -946,6 +951,7 @@ def run_postgres_client_file(
     *,
     stdin_path: Path | None = None,
     stdout_path: Path | None = None,
+    on_success: Callable[[], None] | None = None,
 ) -> subprocess.CompletedProcess[bytes]:
     def operation(pgpass_path: str) -> subprocess.CompletedProcess[bytes]:
         command = postgres_client_command(
@@ -956,7 +962,10 @@ def run_postgres_client_file(
             pgpass_path=pgpass_path,
             stdin=stdin_path is not None,
         )
-        return run_command_bytes(command, stdin_path=stdin_path, stdout_path=stdout_path)
+        completed = run_command_bytes(command, stdin_path=stdin_path, stdout_path=stdout_path)
+        if on_success is not None:
+            on_success()
+        return completed
 
     return with_container_pgpass(container, db, operation)
 
@@ -1256,7 +1265,9 @@ def create_logical_backup(container: str, db: DatabaseConfig, dump_path: Path) -
     )
 
 
-def restore_logical_backup(container: str, db: DatabaseConfig, dump_path: Path) -> None:
+def restore_logical_backup(
+    container: str, db: DatabaseConfig, dump_path: Path, on_committed: Callable[[], None]
+) -> None:
     log("Restoring logical backup into named-volume target")
     _ = run_postgres_client_file(
         container,
@@ -1271,10 +1282,13 @@ def restore_logical_backup(container: str, db: DatabaseConfig, dump_path: Path) 
             "--single-transaction",
         ],
         stdin_path=dump_path,
+        on_success=on_committed,
     )
 
 
-def reset_and_restore_logical_backup(container: str, db: DatabaseConfig, dump_path: Path) -> None:
+def reset_and_restore_logical_backup(
+    container: str, db: DatabaseConfig, dump_path: Path, on_committed: Callable[[], None]
+) -> None:
     log("Resetting the non-empty named-volume target and restoring the logical backup in one transaction")
     script_path = temporary_restore_script_path()
     try:
@@ -1308,6 +1322,7 @@ def reset_and_restore_logical_backup(container: str, db: DatabaseConfig, dump_pa
                 "-f",
                 script_path,
             ],
+            on_success=on_committed,
         )
     finally:
         remove_container_file(container, script_path)
@@ -1524,6 +1539,10 @@ def migrate_with_app_stack_stopped(
             started_app_stack=started_app_stack,
             source_mode=source_mode,
         )
+
+    def mark_target_replaced() -> None:
+        app_stack.left_stopped_reason = "the named-volume target database was replaced during this run"
+
     if action == "reset-and-restore":
         target_dump_path = workspace / TARGET_BEFORE_OVERWRITE_DUMP_NAME
         create_logical_backup(CONTAINER_NAME, settings.db, target_dump_path)
@@ -1532,10 +1551,9 @@ def migrate_with_app_stack_stopped(
             workspace / f"{target_dump_path.name}.sha256",
             f"{target_checksum}  {target_dump_path.name}\n",
         )
-        reset_and_restore_logical_backup(CONTAINER_NAME, settings.db, dump_path)
+        reset_and_restore_logical_backup(CONTAINER_NAME, settings.db, dump_path, mark_target_replaced)
     else:
-        restore_logical_backup(CONTAINER_NAME, settings.db, dump_path)
-    app_stack.left_stopped_reason = "the named-volume target database was replaced during this run"
+        restore_logical_backup(CONTAINER_NAME, settings.db, dump_path, mark_target_replaced)
     analyze_database(CONTAINER_NAME, settings.db)
 
     target_after = capture_database_report(CONTAINER_NAME, settings.db)
@@ -1596,7 +1614,7 @@ def perform_migration(settings: RuntimeSettings) -> MigrationResult:
                 target_is_live,
                 app_stack,
             )
-        except Exception:
+        except BaseException:
             recover_stopped_app_stack(settings.project_dir, app_stack)
             raise
     finally:
