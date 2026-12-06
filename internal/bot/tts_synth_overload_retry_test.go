@@ -16,10 +16,11 @@ import (
 )
 
 type ttsOverloadScriptedSynthClient struct {
-	mu          sync.Mutex
-	synthCalls  map[string]int
-	streamCalls map[string]int
-	answer      func(messageID string, call int) error
+	mu           sync.Mutex
+	synthCalls   map[string]int
+	streamCalls  map[string]int
+	answer       func(messageID string, call int) error
+	streamAnswer func(messageID string, call int) error
 }
 
 func (c *ttsOverloadScriptedSynthClient) WaitReady(context.Context, string) error { return nil }
@@ -42,7 +43,11 @@ func (c *ttsOverloadScriptedSynthClient) Synthesize(_ context.Context, req tts.S
 }
 
 func (c *ttsOverloadScriptedSynthClient) SynthesizeStream(_ context.Context, req tts.SynthesizeRequest) (*tts.SynthesizeStreamResponse, error) {
-	if err := c.answer(req.MessageID, c.countCall(&c.streamCalls, req.MessageID)); err != nil {
+	answer := c.answer
+	if c.streamAnswer != nil {
+		answer = c.streamAnswer
+	}
+	if err := answer(req.MessageID, c.countCall(&c.streamCalls, req.MessageID)); err != nil {
 		return nil, err
 	}
 	body := append(buildTestOggPage(1, 0, 0, []byte{8}, []byte("OpusHead")), buildTestOggPage(1, 1, 0, []byte{byte(len(req.MessageID))}, []byte(req.MessageID))...)
@@ -121,7 +126,9 @@ func newTTSOverloadTestPlayback(t *testing.T, voiceKey string, answer func(messa
 			return ctx.Err()
 		}
 	})
-	b.newTTSSynthClientFn = func() ttsSynthClient { return playback.synth }
+	b.newTTSSynthClientFn = func() ttsSynthClient {
+		return newCachedTTSSynthClient(playback.synth, b.config.TTSSynthBaseURL, b.ttsReadinessCache)
+	}
 	b.encodeTTSAudioFn = func(_ context.Context, audio []byte) ([]byte, error) {
 		return buildTestOggPage(1, 0, 0, []byte{byte(len(audio))}, audio), nil
 	}
@@ -269,6 +276,72 @@ func TestTTSPlaybackDropsOnlyTheJobWhenSynthOverloadOutlastsItsRetries(t *testin
 			if len(playback.retryWaits) != 0 {
 				t.Fatalf("expected no retry wait beyond the bound, got %d more", len(playback.retryWaits))
 			}
+		})
+	}
+}
+
+func TestTTSPlaybackSharesOneOverloadRetryAcrossStreamAndBufferedFallback(t *testing.T) {
+	streamUnavailable := &tts.HTTPStatusError{Operation: "synthesize-stream", StatusCode: http.StatusInternalServerError, Body: `{"error": "stream failed"}`}
+	tests := []struct {
+		name            string
+		streamAnswer    func(call int) error
+		bufferedAnswer  func(call int) error
+		wantPlayed      bool
+		wantStreamCalls int
+		wantSynthCalls  int
+	}{
+		{
+			name:         "overload on the buffered fallback is retried there",
+			streamAnswer: func(int) error { return streamUnavailable },
+			bufferedAnswer: func(call int) error {
+				if call == 1 {
+					return ttsSynthCapacityExhaustedErrorForTest("synthesize")
+				}
+				return nil
+			},
+			wantPlayed:      true,
+			wantStreamCalls: 1,
+			wantSynthCalls:  2,
+		},
+		{
+			name: "retry spent on the stream is not granted again to the fallback",
+			streamAnswer: func(call int) error {
+				if call == 1 {
+					return ttsSynthCapacityExhaustedErrorForTest("synthesize-stream")
+				}
+				return streamUnavailable
+			},
+			bufferedAnswer:  func(int) error { return ttsSynthCapacityExhaustedErrorForTest("synthesize") },
+			wantStreamCalls: 2,
+			wantSynthCalls:  1,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			playback := newTTSOverloadTestPlayback(t, tts.VoiceKeyGTTSKo, func(_ string, call int) error { return tt.bufferedAnswer(call) })
+			playback.synth.streamAnswer = func(_ string, call int) error { return tt.streamAnswer(call) }
+			close(playback.endWait)
+
+			playback.enqueue(t, "job-overloaded")
+			err := playback.awaitResult(t, "job-overloaded")
+
+			if tt.wantPlayed {
+				if err != nil {
+					t.Fatalf("expected the job to play after the buffered retry, got %v", err)
+				}
+				playback.assertPlayed(t, "job-overloaded")
+			} else if !stdErrors.Is(err, tts.ErrSynthCapacityExhausted) || classifyTTSPlaybackFailure(err) != ttsPlaybackFailureActionJobScoped {
+				t.Fatalf("expected a job-scoped synth overload, got %v", err)
+			}
+			if got := len(playback.retryWaits); got != ttsSynthOverloadMaxRetries {
+				t.Fatalf("expected %d retry wait across both synth paths, got %d", ttsSynthOverloadMaxRetries, got)
+			}
+			synthCalls, streamCalls := playback.synth.calls("job-overloaded")
+			if synthCalls != tt.wantSynthCalls || streamCalls != tt.wantStreamCalls {
+				t.Fatalf("expected synth=%d stream=%d requests, got synth=%d stream=%d", tt.wantSynthCalls, tt.wantStreamCalls, synthCalls, streamCalls)
+			}
+			playback.assertVoiceConnectionKept(t)
 		})
 	}
 }
