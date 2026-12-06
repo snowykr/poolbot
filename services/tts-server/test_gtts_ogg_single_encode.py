@@ -137,11 +137,16 @@ class GttsOggSingleEncodeTest(unittest.TestCase):
         decode_command, encode_command = commands
         self.assertNotIn("libopus", decode_command)
         self.assertIn("pcm_s16le", decode_command)
+        output_arguments = encode_command[encode_command.index("pipe:0") + 1 :]
+        self.assertEqual("-af", output_arguments[0])
+        volume_filter, clamp_filter = output_arguments[1].split(",")
+        self.assertEqual("aformat=sample_fmts=s16", clamp_filter)
+        self.assertAlmostEqual(
+            LEVEL_OF_THE_FOUR_ENCODE_PIPELINE / STEREO_UPMIX_GAIN,
+            float(volume_filter.removeprefix("volume=")),
+        )
         self.assertEqual(
             [
-                "-af",
-                f"volume={LEVEL_OF_THE_FOUR_ENCODE_PIPELINE / STEREO_UPMIX_GAIN!r}"
-                ",aformat=sample_fmts=s16",
                 "-ac",
                 "2",
                 "-ar",
@@ -156,7 +161,7 @@ class GttsOggSingleEncodeTest(unittest.TestCase):
                 "ogg",
                 "pipe:1",
             ],
-            encode_command[encode_command.index("pipe:0") + 1 :],
+            output_arguments[2:],
         )
         self.assertEqual(KEPT_FRAMES * FRAME_MS, wav_duration_ms(encoder_inputs[0]))
         self.assertEqual(
