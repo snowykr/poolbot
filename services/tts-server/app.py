@@ -240,6 +240,10 @@ class ProviderFailureError(SynthesizerError):
         self.transcode_ms = max(0, transcode_ms)
 
 
+class AudioTranscodeError(ProviderFailureError):
+    pass
+
+
 class TextModelRejectionError(SynthesizerError):
     code = ""
     default_message = "text/model rejected"
@@ -626,9 +630,9 @@ def decode_audio_probe_wav(audio: bytes, content_type: str) -> bytes:
         )
     except subprocess.CalledProcessError as exc:
         stderr = exc.stderr.decode("utf-8", errors="ignore").strip()
-        raise ProviderFailureError(f"ffmpeg failed to decode audio probe wav: {stderr}") from exc
+        raise AudioTranscodeError(f"ffmpeg failed to decode audio probe wav: {stderr}") from exc
     except subprocess.TimeoutExpired as exc:
-        raise ProviderFailureError("ffmpeg timed out decoding audio probe wav") from exc
+        raise AudioTranscodeError("ffmpeg timed out decoding audio probe wav") from exc
     return completed.stdout
 
 
@@ -792,9 +796,9 @@ def transcode_wav_bytes(
         )
     except subprocess.CalledProcessError as exc:
         stderr = exc.stderr.decode("utf-8", errors="ignore").strip()
-        raise ProviderFailureError(f"ffmpeg failed to trim audio to {content_type}: {stderr}") from exc
+        raise AudioTranscodeError(f"ffmpeg failed to trim audio to {content_type}: {stderr}") from exc
     except subprocess.TimeoutExpired as exc:
-        raise ProviderFailureError(f"ffmpeg timed out trimming audio to {content_type}") from exc
+        raise AudioTranscodeError(f"ffmpeg timed out trimming audio to {content_type}") from exc
     return completed.stdout
 
 
@@ -1016,23 +1020,23 @@ def transcode_mp3_bytes(
         audio = completed.stdout
         if content_type == MEDIA_TYPE_WAV:
             if len(audio) < 12 or audio[:4] != b"RIFF" or audio[8:12] != b"WAVE":
-                raise ProviderFailureError(
+                raise AudioTranscodeError(
                     f"{provider_name} synthesis produced corrupt wav output"
                 )
         else:
             if len(audio) < 4 or audio[:4] != b"OggS":
-                raise ProviderFailureError(
+                raise AudioTranscodeError(
                     f"{provider_name} synthesis produced corrupt ogg output"
                 )
         return audio, elapsed_ms(started_at)
     except subprocess.CalledProcessError as exc:
         stderr = exc.stderr.decode("utf-8", errors="ignore").strip()
-        raise ProviderFailureError(
+        raise AudioTranscodeError(
             f"ffmpeg failed to transcode {provider_name} audio to {content_type}: {stderr}",
             transcode_ms=elapsed_ms(started_at),
         ) from exc
     except subprocess.TimeoutExpired as exc:
-        raise ProviderFailureError(
+        raise AudioTranscodeError(
             f"ffmpeg timed out transcoding {provider_name} audio to {content_type}",
             transcode_ms=elapsed_ms(started_at),
         ) from exc
@@ -1112,7 +1116,7 @@ def render_gtts_ogg(mp3_audio: bytes) -> SynthesizeResult:
         volume=GTTS_VOLUME_GAIN * GTTS_OGG_LEVEL_CALIBRATION,
     )
     if audio[:4] != b"OggS":
-        raise ProviderFailureError("gtts synthesis produced corrupt ogg output")
+        raise AudioTranscodeError("gtts synthesis produced corrupt ogg output")
     return SynthesizeResult(
         audio=audio,
         provider_name="gtts",
@@ -1530,6 +1534,8 @@ def synthesize_audio(
             )
             edge_recent_failure.record_success()
             return result
+        except AudioTranscodeError:
+            raise
         except ProviderFailureError as exc:
             edge_recent_failure.record_failure()
             remaining_seconds = budget.remaining()
