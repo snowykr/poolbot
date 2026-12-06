@@ -746,7 +746,7 @@ func (b *Bot) persistedActivityIsStillNewest(ctx context.Context, channel cleanu
 
 func (b *Bot) newestHumanActivityInChannel(ctx context.Context, channel cleanupChannelTarget, persistedLastActivity *time.Time) (*time.Time, error) {
 	beforeID := ""
-	for page := 0; page < inactiveDowntimeVerificationMaxPages; page++ {
+	for page := 0; persistedLastActivity != nil || page < inactiveDowntimeVerificationMaxPages; page++ {
 		if page > 0 && !b.waitForCleanupDelay(ctx, PageSleep) {
 			return nil, fmt.Errorf("stopped paging newest messages: %w", errInactiveActivityUnverified)
 		}
@@ -794,7 +794,7 @@ func (b *Bot) newestHumanActivityInChannel(ctx context.Context, channel cleanupC
 		beforeID = oldestID
 	}
 
-	return nil, fmt.Errorf("no human message within %d pages of newest messages: %w", inactiveDowntimeVerificationMaxPages, errInactiveActivityUnverified)
+	return nil, fmt.Errorf("no human message found while paging newest messages: %w", errInactiveActivityUnverified)
 }
 
 func (b *Bot) persistedInactiveCleanupConfigMatches(guildID, channelID string, interval int, lastActivity *time.Time, generation int64) (bool, error) {

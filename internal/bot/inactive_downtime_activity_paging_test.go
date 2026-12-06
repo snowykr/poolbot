@@ -167,11 +167,15 @@ func TestInactiveStartupRestoreDoesNotArmWhenPagingCannotVerifyActivity(t *testi
 			wantFetches: 2,
 		},
 		{
-			name: "every page up to the cap holds only bot messages",
-			pageFor: func(fetchIndex int, _ string) ([]*discordMessage, error) {
-				return fullBotOnlyPage(now.Add(-time.Duration(fetchIndex*MessageFetchBatchSize+1) * time.Second)), nil
+			name: "a full page holds no usable message IDs",
+			pageFor: func(int, string) ([]*discordMessage, error) {
+				page := make([]*discordMessage, MessageFetchBatchSize)
+				for i := range page {
+					page[i] = &discordMessage{Author: &discordUser{ID: "bot-2", Bot: true}}
+				}
+				return page, nil
 			},
-			wantFetches: inactiveDowntimeVerificationMaxPages,
+			wantFetches: 1,
 		},
 	}
 
@@ -205,6 +209,77 @@ func TestInactiveStartupRestoreDoesNotArmWhenPagingCannotVerifyActivity(t *testi
 			}
 			if persisted := harness.persisted.snapshot(); !persisted.LastActivity.Equal(overdue) {
 				t.Fatalf("persisted last_activity = %v, want it kept at %v", persisted.LastActivity, overdue)
+			}
+		})
+	}
+}
+
+func TestInactiveStartupRestorePagesPastTheVerificationCapForAnArmedRow(t *testing.T) {
+	now := normalizeTimestamp(time.Date(2026, time.November, 20, 11, 59, 0, 0, time.UTC))
+	const day = 24 * 60 * 60
+	const pageSpan = MessageFetchBatchSize * time.Second
+	botOnlyPagesNewerThanActivity := inactiveDowntimeVerificationMaxPages + 2
+	lastActivity := now.Add(-time.Duration(botOnlyPagesNewerThanActivity)*pageSpan - pageSpan/2)
+	humanBeyondCapAt := now.Add(-time.Duration(inactiveDowntimeVerificationMaxPages+1)*pageSpan - time.Second)
+	botOnlyPage := func(fetchIndex int) []*discordMessage {
+		return fullBotOnlyPage(now.Add(-time.Duration(fetchIndex)*pageSpan - time.Second))
+	}
+
+	tests := []struct {
+		name        string
+		pageFor     func(fetchIndex int, beforeID string) ([]*discordMessage, error)
+		wantArmedAt time.Time
+		wantFetches int
+	}{
+		{
+			name: "bot-only pages all the way back to the persisted activity",
+			pageFor: func(fetchIndex int, _ string) ([]*discordMessage, error) {
+				return botOnlyPage(fetchIndex), nil
+			},
+			wantArmedAt: lastActivity,
+			wantFetches: botOnlyPagesNewerThanActivity + 1,
+		},
+		{
+			name: "a human message on a page beyond the cap",
+			pageFor: func(fetchIndex int, _ string) ([]*discordMessage, error) {
+				page := botOnlyPage(fetchIndex)
+				if fetchIndex == inactiveDowntimeVerificationMaxPages+1 {
+					page[0] = &discordMessage{ID: snowflakeID(humanBeyondCapAt), Author: &discordUser{ID: "user-1"}}
+				}
+				return page, nil
+			},
+			wantArmedAt: humanBeyondCapAt,
+			wantFetches: inactiveDowntimeVerificationMaxPages + 2,
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			harness := newInactiveRestoreHarness(t, now, day, &lastActivity, nil, nil)
+			b := harness.bot
+			history := &pagedChannelHistory{pageFor: test.pageFor}
+			b.fetchChannelMessagesPageFn = history.fetch
+			backoffs := make(chan time.Duration, 1)
+			b.cleanupWaitFn = passPagePacingAndHoldBackoff(backoffs)
+
+			harness.loadPersistentDataWithoutWaitingForDiscord(t)
+
+			select {
+			case armed := <-harness.armed:
+				if !armed.armedAt.Equal(test.wantArmedAt) {
+					t.Fatalf("runtime armed at %v, want %v", armed.armedAt, test.wantArmedAt)
+				}
+				select {
+				case delay := <-backoffs:
+					t.Fatalf("expected only page pacing before arming, got a backoff of %v", delay)
+				default:
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatalf("expected the inactive runtime to be armed after paging past the cap, got %d fetches", len(history.fetchedCursors()))
+			}
+
+			if fetches := len(history.fetchedCursors()); fetches != test.wantFetches {
+				t.Fatalf("page fetches = %d, want %d", fetches, test.wantFetches)
 			}
 		})
 	}
