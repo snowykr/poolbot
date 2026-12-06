@@ -625,7 +625,7 @@ YouTube 메타데이터와 스트림 조회는 런타임의 `yt-dlp`를 사용�
 - **언어**: Go 1.26.11+ (`go.mod` 기준, `godave/libdave` 기반 DAVE 음성 경로 때문에 CGO 및 `pkg-config` 필요)
 - **Discord 라이브러리**: 기본 gateway/backend 및 self TTS voice 경로는 `github.com/disgoorg/disgo` + `github.com/disgoorg/godave/golibdave` 사용
 - **데이터베이스**: PostgreSQL 16 (pgx/v5 드라이버)
-- **로깅**: logrus v1.9.3 + lumberjack (자동 로그 로테이션)
+- **로깅**: logrus v1.10.2 + lumberjack (자동 로그 로테이션)
 - **환경변수**: godotenv v1.5.1
 - **컨테이너**: Docker + `docker compose` (Multi-stage build)
 
