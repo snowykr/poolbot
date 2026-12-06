@@ -17,8 +17,26 @@ import (
 	"poolbot/internal/logger"
 )
 
+// ConnectionOwner names the PoolBot feature whose audio a manager's connections carry.
+type ConnectionOwner string
+
+const (
+	// ConnectionOwnerMusic marks connections that carry music playback.
+	ConnectionOwnerMusic ConnectionOwner = "music"
+	// ConnectionOwnerTTS marks connections that carry TTS playback.
+	ConnectionOwnerTTS ConnectionOwner = "tts"
+)
+
+func (o ConnectionOwner) transportLogEvent() string {
+	if o == ConnectionOwnerTTS {
+		return "tts_voice_transport"
+	}
+	return "music_voice_transport"
+}
+
 type transportConnection struct {
 	conn      disgovoice.Conn
+	owner     ConnectionOwner
 	guildID   string
 	channelID string
 	closedCh  chan struct{}
@@ -78,7 +96,7 @@ func (c *transportConnection) Speaking(state bool) error {
 	ctx, cancel := context.WithTimeout(context.Background(), defaultSpeakingTimeout)
 	defer cancel()
 	if err := c.conn.SetSpeaking(ctx, flags); err != nil {
-		logger.Warn("event=%q action=%q outcome=%q guild_id=%q voice_channel_id=%q speaking=%q error_class=%q error_detail=%q error_fingerprint=%q", "music_voice_transport", "set_speaking", "failure", c.guildID, c.channelID, fmt.Sprintf("%t", state), voiceTransportSpeakingErrorClass(err), voiceTransportSafeErrorDetail(err), voiceTransportErrorFingerprint(err))
+		logger.Warn("event=%q action=%q outcome=%q guild_id=%q voice_channel_id=%q speaking=%q error_class=%q error_detail=%q error_fingerprint=%q", c.owner.transportLogEvent(), "set_speaking", "failure", c.guildID, c.channelID, fmt.Sprintf("%t", state), voiceTransportSpeakingErrorClass(err), voiceTransportSafeErrorDetail(err), voiceTransportErrorFingerprint(err))
 		return err
 	}
 	c.stateMu.Lock()
@@ -115,19 +133,19 @@ func (c *transportConnection) SendOpusFrame(ctx context.Context, frame []byte) e
 	}
 	udp := c.conn.UDP()
 	if udp == nil {
-		logger.Warn("event=%q action=%q outcome=%q guild_id=%q voice_channel_id=%q reason=%q", "music_voice_transport", "send_opus", "failure", c.guildID, c.channelID, "udp_unavailable")
+		logger.Warn("event=%q action=%q outcome=%q guild_id=%q voice_channel_id=%q reason=%q", c.owner.transportLogEvent(), "send_opus", "failure", c.guildID, c.channelID, "udp_unavailable")
 		return wrapRecoverableVoiceTransportError("udp_unavailable", ErrVoiceTransportNotReady)
 	}
 	written, err := udp.Write(append([]byte(nil), frame...))
 	if err != nil {
-		logger.Warn("event=%q action=%q outcome=%q guild_id=%q voice_channel_id=%q error_class=%q error_detail=%q error_fingerprint=%q", "music_voice_transport", "send_opus", "failure", c.guildID, c.channelID, voiceTransportWriteErrorClass(err), voiceTransportSafeErrorDetail(err), voiceTransportErrorFingerprint(err))
+		logger.Warn("event=%q action=%q outcome=%q guild_id=%q voice_channel_id=%q error_class=%q error_detail=%q error_fingerprint=%q", c.owner.transportLogEvent(), "send_opus", "failure", c.guildID, c.channelID, voiceTransportWriteErrorClass(err), voiceTransportSafeErrorDetail(err), voiceTransportErrorFingerprint(err))
 		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 			return err
 		}
 		return wrapRecoverableVoiceTransportError("udp_write", err)
 	}
 	if written != len(frame) {
-		logger.Warn("event=%q action=%q outcome=%q guild_id=%q voice_channel_id=%q reason=%q written=%q expected=%q", "music_voice_transport", "send_opus", "failure", c.guildID, c.channelID, "short_write", fmt.Sprintf("%d", written), fmt.Sprintf("%d", len(frame)))
+		logger.Warn("event=%q action=%q outcome=%q guild_id=%q voice_channel_id=%q reason=%q written=%q expected=%q", c.owner.transportLogEvent(), "send_opus", "failure", c.guildID, c.channelID, "short_write", fmt.Sprintf("%d", written), fmt.Sprintf("%d", len(frame)))
 		return wrapRecoverableVoiceTransportError("short_write", io.ErrShortWrite)
 	}
 	c.recordTransportEgress(time.Now())
