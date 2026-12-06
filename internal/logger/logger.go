@@ -5,6 +5,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sync"
 	"time"
 
@@ -18,27 +19,71 @@ var (
 	logRotator *lumberjack.Logger
 )
 
+var (
+	ansiColorSequence = regexp.MustCompile("\x1b\\[[0-9;]*m")
+
+	stdoutIsTerminal = func() bool {
+		info, err := os.Stdout.Stat()
+		return err == nil && info.Mode()&os.ModeCharDevice != 0
+	}
+)
+
+type colorlessFormatter struct {
+	colored logrus.Formatter
+}
+
+func (f colorlessFormatter) Format(entry *logrus.Entry) ([]byte, error) {
+	formatted, err := f.colored.Format(entry)
+	if err != nil {
+		return nil, err
+	}
+	return ansiColorSequence.ReplaceAll(formatted, nil), nil
+}
+
+type colorlessWriter struct {
+	target io.Writer
+}
+
+func (w colorlessWriter) Write(p []byte) (int, error) {
+	if _, err := w.target.Write(ansiColorSequence.ReplaceAll(p, nil)); err != nil {
+		return 0, err
+	}
+	return len(p), nil
+}
+
 // Init initializes the logger with the specified log level and configures log rotation.
 // Logs are written to both stdout and a rotating file using lumberjack.
 func Init(level string) {
 	newLog := logrus.New()
 
-	logLevel, err := logrus.ParseLevel(level)
-	if err != nil {
+	logLevel, levelErr := logrus.ParseLevel(level)
+	if levelErr != nil {
 		logLevel = logrus.InfoLevel
 	}
 	newLog.SetLevel(logLevel)
+	warnAboutRejectedLevel := func() {
+		if levelErr != nil && level != "" {
+			newLog.Warnf("LOG_LEVEL %q is not a valid log level; using %q", level, logLevel.String())
+		}
+	}
 
-	newLog.SetFormatter(&logrus.TextFormatter{
+	coloredFormatter := &logrus.TextFormatter{
 		FullTimestamp:   true,
 		TimestampFormat: "2006-01-02 15:04:05",
 		ForceColors:     true,
-	})
+	}
+	colorStdout := stdoutIsTerminal()
+	if colorStdout {
+		newLog.SetFormatter(coloredFormatter)
+	} else {
+		newLog.SetFormatter(colorlessFormatter{colored: coloredFormatter})
+	}
 
 	logDir := "./logs"
 	if err := os.MkdirAll(logDir, 0755); err != nil {
 		newLog.SetOutput(os.Stdout)
 		newLog.Warnf("Failed to create log directory: %v", err)
+		warnAboutRejectedLevel()
 		logMu.Lock()
 		previousRotator := logRotator
 		log = newLog
@@ -50,7 +95,6 @@ func Init(level string) {
 		return
 	}
 
-	// Use lumberjack for log rotation
 	newLogRotator := &lumberjack.Logger{
 		Filename:   filepath.Join(logDir, "poolbot.log"),
 		MaxSize:    100, // megabytes
@@ -59,8 +103,12 @@ func Init(level string) {
 		Compress:   true,
 	}
 
-	multiWriter := io.MultiWriter(os.Stdout, newLogRotator)
-	newLog.SetOutput(multiWriter)
+	var logFile io.Writer = newLogRotator
+	if colorStdout {
+		logFile = colorlessWriter{target: newLogRotator}
+	}
+	newLog.SetOutput(io.MultiWriter(os.Stdout, logFile))
+	warnAboutRejectedLevel()
 
 	logMu.Lock()
 	previousRotator := logRotator
@@ -144,11 +192,4 @@ func LogUnfiltered(level string, format string, args ...interface{}) {
 		return
 	}
 	_, _ = current.Out.Write(formatted)
-}
-
-// Fatal logs a formatted fatal-level message and exits.
-func Fatal(format string, args ...interface{}) {
-	if current := currentLogger(); current != nil {
-		current.Fatalf(format, args...)
-	}
 }

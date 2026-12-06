@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"log"
 	"os"
@@ -26,16 +27,18 @@ type botRunner interface {
 }
 
 type runtimeDeps struct {
-	loadConfig           func() (*config.Config, error)
-	initLogger           func(level string)
-	closeLogger          func() error
-	loggerInfo           func(format string, args ...interface{})
-	loggerError          func(format string, args ...interface{})
-	newDatabase          func(dsn string) (databaseRunner, error)
-	newBot               func(cfg *config.Config, db databaseRunner) (botRunner, error)
-	notifySignal         func(c chan<- os.Signal, sig ...os.Signal)
-	fatalShutdownTimeout time.Duration
-	forceExit            func()
+	loadConfig      func() (*config.Config, error)
+	initLogger      func(level string)
+	closeLogger     func() error
+	loggerInfo      func(format string, args ...interface{})
+	loggerWarn      func(format string, args ...interface{})
+	loggerError     func(format string, args ...interface{})
+	newDatabase     func(dsn string) (databaseRunner, error)
+	newBot          func(cfg *config.Config, db databaseRunner) (botRunner, error)
+	notifySignal    func(c chan<- os.Signal, sig ...os.Signal)
+	startupTimeout  time.Duration
+	shutdownTimeout time.Duration
+	forceExit       func(code int)
 }
 
 func defaultRuntimeDeps() runtimeDeps {
@@ -44,6 +47,7 @@ func defaultRuntimeDeps() runtimeDeps {
 		initLogger:  logger.Init,
 		closeLogger: logger.Close,
 		loggerInfo:  logger.Info,
+		loggerWarn:  logger.Warn,
 		loggerError: logger.Error,
 		newDatabase: func(dsn string) (databaseRunner, error) {
 			return database.New(dsn)
@@ -55,11 +59,10 @@ func defaultRuntimeDeps() runtimeDeps {
 			}
 			return bot.New(cfg, realDB)
 		},
-		notifySignal:         signal.Notify,
-		fatalShutdownTimeout: fatalShutdownTimeout,
-		forceExit: func() {
-			forceExitAfterFatalShutdown(fatalShutdownTimeout)
-		},
+		notifySignal:    signal.Notify,
+		startupTimeout:  startupTimeout,
+		shutdownTimeout: shutdownTimeout,
+		forceExit:       os.Exit,
 	}
 }
 
@@ -75,7 +78,20 @@ func runApp(deps runtimeDeps, signalCh <-chan os.Signal) error {
 			log.Printf("Failed to close logger: %v", err)
 		}
 	}()
+	for _, warning := range cfg.LoadWarnings {
+		deps.loggerWarn("%s", warning)
+	}
 	deps.loggerInfo("Starting PoolBot...")
+
+	shutdown := superviseShutdown(signalCh, deps.shutdownTimeout, deps.forceExit)
+	defer shutdown.release()
+	startupInterrupted := func() bool {
+		if shutdown.requested.Err() == nil {
+			return false
+		}
+		deps.loggerInfo("Shutdown requested during startup, exiting...")
+		return true
+	}
 
 	db, err := deps.newDatabase(cfg.DatabaseDSN())
 	if err != nil {
@@ -87,10 +103,16 @@ func runApp(deps runtimeDeps, signalCh <-chan os.Signal) error {
 			deps.loggerError("Failed to close database: %v", err)
 		}
 	}()
+	if startupInterrupted() {
+		return nil
+	}
 
 	if err := db.Migrate(); err != nil {
 		deps.loggerError("Failed to run migrations: %v", err)
 		return fmt.Errorf("failed to run migrations: %w", err)
+	}
+	if startupInterrupted() {
+		return nil
 	}
 
 	poolBot, err := deps.newBot(cfg, db)
@@ -98,8 +120,14 @@ func runApp(deps runtimeDeps, signalCh <-chan os.Signal) error {
 		deps.loggerError("Failed to create bot: %v", err)
 		return fmt.Errorf("failed to create bot: %w", err)
 	}
+	if startupInterrupted() {
+		return nil
+	}
 
-	if err := poolBot.Start(); err != nil {
+	if err := startBot(shutdown.requested, deps.startupTimeout, poolBot); err != nil {
+		if startupInterrupted() {
+			return nil
+		}
 		deps.loggerError("Failed to start bot: %v", err)
 		return fmt.Errorf("failed to start bot: %w", err)
 	}
@@ -107,31 +135,130 @@ func runApp(deps runtimeDeps, signalCh <-chan os.Signal) error {
 
 	deps.loggerInfo("Bot is now running. Press CTRL+C to exit.")
 	select {
-	case <-signalCh:
+	case <-shutdown.requested.Done():
 		deps.loggerInfo("Shutting down gracefully...")
 		return nil
 	case err := <-poolBot.FatalErrors():
-		if deps.fatalShutdownTimeout > 0 && deps.forceExit != nil {
-			timeout := deps.fatalShutdownTimeout
-			forceExit := deps.forceExit
-			go func() {
-				time.Sleep(timeout)
-				forceExit()
-			}()
-		}
+		shutdown.beginFatalShutdown()
 		return fmt.Errorf("fatal bot error: %w", err)
 	}
 }
 
-const fatalShutdownTimeout = 10 * time.Second
+func startBot(shutdownRequested context.Context, timeout time.Duration, poolBot botRunner) error {
+	ctx := shutdownRequested
+	if timeout > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(shutdownRequested, timeout)
+		defer cancel()
+	}
 
-func forceExitAfterFatalShutdown(timeout time.Duration) {
-	log.Printf("Forcing exit after fatal bot error shutdown timeout (%s)", timeout)
-	os.Exit(1)
+	started := make(chan error, 1)
+	go func() { started <- poolBot.Start() }()
+
+	select {
+	case err := <-started:
+		return err
+	case <-ctx.Done():
+	}
+	select {
+	case err := <-started:
+		return err
+	default:
+		return fmt.Errorf("gave up waiting for the Discord session to open: %w", ctx.Err())
+	}
+}
+
+const (
+	startupTimeout  = 2 * time.Minute
+	shutdownTimeout = 10 * time.Second
+
+	exitCodeShutdownTimedOut    = 1
+	exitCodeInterruptedShutdown = 130
+)
+
+type shutdownSupervisor struct {
+	signalCh      <-chan os.Signal
+	timeout       time.Duration
+	forceExit     func(code int)
+	requested     context.Context
+	markRequested context.CancelFunc
+	fatalShutdown chan struct{}
+	released      chan struct{}
+}
+
+func superviseShutdown(signalCh <-chan os.Signal, timeout time.Duration, forceExit func(code int)) *shutdownSupervisor {
+	requested, markRequested := context.WithCancel(context.Background())
+	s := &shutdownSupervisor{
+		signalCh:      signalCh,
+		timeout:       timeout,
+		forceExit:     forceExit,
+		requested:     requested,
+		markRequested: markRequested,
+		fatalShutdown: make(chan struct{}),
+		released:      make(chan struct{}),
+	}
+	go s.run()
+	return s
+}
+
+func (s *shutdownSupervisor) beginFatalShutdown() {
+	close(s.fatalShutdown)
+}
+
+func (s *shutdownSupervisor) fatalShutdownBegun() bool {
+	select {
+	case <-s.fatalShutdown:
+		return true
+	default:
+		return false
+	}
+}
+
+func (s *shutdownSupervisor) release() {
+	close(s.released)
+}
+
+func (s *shutdownSupervisor) run() {
+	select {
+	case <-s.signalCh:
+		if s.fatalShutdownBegun() {
+			s.exitInterruptedShutdown()
+			return
+		}
+		s.markRequested()
+	case <-s.fatalShutdown:
+	case <-s.released:
+		return
+	}
+
+	var timedOut <-chan time.Time
+	if s.timeout > 0 {
+		timer := time.NewTimer(s.timeout)
+		defer timer.Stop()
+		timedOut = timer.C
+	}
+	select {
+	case <-timedOut:
+		if s.forceExit != nil {
+			log.Printf("Forcing exit: shutdown did not complete within %s", s.timeout)
+			s.forceExit(exitCodeShutdownTimedOut)
+		}
+	case <-s.signalCh:
+		s.exitInterruptedShutdown()
+	case <-s.released:
+	}
+}
+
+func (s *shutdownSupervisor) exitInterruptedShutdown() {
+	if s.forceExit == nil {
+		return
+	}
+	log.Printf("Forcing exit: received a shutdown signal while already shutting down")
+	s.forceExit(exitCodeInterruptedShutdown)
 }
 
 func main() {
-	sc := make(chan os.Signal, 1)
+	sc := make(chan os.Signal, 2)
 	deps := defaultRuntimeDeps()
 	deps.notifySignal(sc, syscall.SIGINT, syscall.SIGTERM, os.Interrupt)
 
