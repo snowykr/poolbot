@@ -342,8 +342,9 @@ type discordApplicationCommandData struct {
 }
 
 type discordApplicationCommandInteractionDataResolved struct {
-	Users   map[string]*discordUser   `json:"users"`
-	Members map[string]*discordMember `json:"members"`
+	Users    map[string]*discordUser            `json:"users"`
+	Members  map[string]*discordMember          `json:"members"`
+	Channels map[string]*commandResolvedChannel `json:"channels"`
 }
 
 type discordApplicationCommandDataOption struct {
