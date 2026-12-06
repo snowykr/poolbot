@@ -54,8 +54,7 @@ func TestGatewayBootstrapRunsOffTheGatewayGoroutine(t *testing.T) {
 	ready := func(b *Bot) { b.handleReadyEvent("poolbot", "bot-1", 1) }
 	resumed := func(b *Bot) { b.handleResumedEvent(&discordResumed{}) }
 	readyBootstrap := []string{"commands", "cleanup", "tts", "music_configs"}
-	resumeDiagnostics := []string{"music_configs"}
-	resumedBootstrap := []string{"music_configs", "tts"}
+	resumedBootstrap := []string{"music_configs", "music_configs", "tts"}
 
 	tests := []struct {
 		name             string
@@ -76,8 +75,8 @@ func TestGatewayBootstrapRunsOffTheGatewayGoroutine(t *testing.T) {
 			name:             "RESUMED returns while the TTS access reload is blocked",
 			trigger:          resumed,
 			blockedStage:     "tts",
-			wantWhileBlocked: slices.Concat(resumeDiagnostics, resumedBootstrap),
-			wantStages:       slices.Concat(resumeDiagnostics, resumedBootstrap),
+			wantWhileBlocked: resumedBootstrap,
+			wantStages:       resumedBootstrap,
 		},
 		{
 			name:             "READY events during a running bootstrap coalesce into one serialized rerun",
@@ -92,16 +91,16 @@ func TestGatewayBootstrapRunsOffTheGatewayGoroutine(t *testing.T) {
 			trigger:          ready,
 			blockedStage:     "commands",
 			duringBlock:      []func(b *Bot){resumed},
-			wantWhileBlocked: slices.Concat([]string{"commands"}, resumeDiagnostics),
-			wantStages:       slices.Concat([]string{"commands"}, resumeDiagnostics, readyBootstrap[1:], resumedBootstrap),
+			wantWhileBlocked: []string{"commands"},
+			wantStages:       slices.Concat(readyBootstrap, resumedBootstrap),
 		},
 		{
 			name:             "READY supersedes a pending RESUMED reload",
 			trigger:          ready,
 			blockedStage:     "commands",
 			duringBlock:      []func(b *Bot){resumed, ready},
-			wantWhileBlocked: slices.Concat([]string{"commands"}, resumeDiagnostics),
-			wantStages:       slices.Concat([]string{"commands"}, resumeDiagnostics, readyBootstrap[1:], readyBootstrap),
+			wantWhileBlocked: []string{"commands"},
+			wantStages:       slices.Concat(readyBootstrap, readyBootstrap),
 		},
 	}
 

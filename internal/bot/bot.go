@@ -519,12 +519,13 @@ func (b *Bot) handleResumedEvent(event *discordResumed) {
 		traceCount = len(event.Trace)
 	}
 	logger.Info("Bot resumed Discord gateway session (trace entries: %d)", traceCount)
-	b.logVoiceGatewayResumeDiagnostics()
 
 	b.requestGatewayBootstrap(gatewayBootstrapResumed)
 }
 
 func (b *Bot) runResumedBootstrap() {
+	b.logVoiceGatewayResumeDiagnostics()
+
 	if err := b.reconcilePersistentMusicPanels(); err != nil {
 		logger.Error("Failed to reload persistent music panels after resume: %v", err)
 	}
