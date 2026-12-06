@@ -396,6 +396,8 @@ func isYouTubeSingleVideoPath(parsed *url.URL) bool {
 		return id != "videoseries"
 	case hasSingleVideoPathID(path, "v"):
 		return true
+	case hasSingleVideoPathID(path, "clip"):
+		return true
 	default:
 		return false
 	}

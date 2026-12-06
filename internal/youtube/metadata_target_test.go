@@ -54,6 +54,8 @@ func TestResolveMetadataAcceptsSingleVideoURLForms(t *testing.T) {
 		"https://www.youtube.com/embed/dQw4w9WgXcQ",
 		"https://www.youtube-nocookie.com/embed/dQw4w9WgXcQ",
 		"https://www.youtube.com/v/dQw4w9WgXcQ",
+		"https://www.youtube.com/clip/UgkxU2HSeGL_NvmDJ-nQJrlLwllwMDBdGZFs",
+		"https://youtube.com/clip/UgkxU2HSeGL_NvmDJ-nQJrlLwllwMDBdGZFs?si=share",
 	}
 	for _, query := range tests {
 		t.Run(query, func(t *testing.T) {
