@@ -17,10 +17,11 @@ func TestPendingMigrationVersionsReportsUnappliedMigrationsWithoutTouchingTheDat
 	}()
 	ctx := context.Background()
 
-	pending, err := db.PendingMigrationVersions(ctx)
+	status, err := db.InspectMigrationHistory(ctx)
 	if err != nil {
-		t.Fatalf("PendingMigrationVersions on a fresh database returned error: %v", err)
+		t.Fatalf("InspectMigrationHistory on a fresh database returned error: %v", err)
 	}
+	pending := status.PendingVersions
 	if len(pending) != len(embeddedMigrations) {
 		t.Fatalf("fresh database pending = %v, want all %d embedded migrations", pending, len(embeddedMigrations))
 	}
@@ -29,7 +30,7 @@ func TestPendingMigrationVersionsReportsUnappliedMigrationsWithoutTouchingTheDat
 		t.Fatalf("failed to look up schema_migrations: %v", err)
 	}
 	if history.Valid {
-		t.Fatalf("PendingMigrationVersions created %s on a fresh database", history.String)
+		t.Fatalf("InspectMigrationHistory created %s on a fresh database", history.String)
 	}
 
 	if err := db.Migrate(); err != nil {
@@ -38,10 +39,11 @@ func TestPendingMigrationVersionsReportsUnappliedMigrationsWithoutTouchingTheDat
 	if _, err := db.DB().ExecContext(ctx, `DELETE FROM schema_migrations WHERE version = $1`, embeddedMigrations[len(embeddedMigrations)-1].version); err != nil {
 		t.Fatalf("failed to forget the newest migration: %v", err)
 	}
-	pending, err = db.PendingMigrationVersions(ctx)
+	status, err = db.InspectMigrationHistory(ctx)
 	if err != nil {
-		t.Fatalf("PendingMigrationVersions returned error: %v", err)
+		t.Fatalf("InspectMigrationHistory returned error: %v", err)
 	}
+	pending = status.PendingVersions
 	newest := embeddedMigrations[len(embeddedMigrations)-1].version
 	if len(pending) != 1 || pending[0] != newest {
 		t.Fatalf("pending = %v, want only version %d", pending, newest)
