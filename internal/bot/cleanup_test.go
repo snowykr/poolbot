@@ -1981,8 +1981,8 @@ func TestStopCleanupTaskKeepsReplacementRuntimeWhenInvalidConfigDeleteMissesGene
 
 	select {
 	case err := <-errCh:
-		if err != nil {
-			t.Fatalf("expected invalid-config stop to return nil when delete misses replacement generation, got %v", err)
+		if !stdErrors.Is(err, errCleanupConfigSurvivedStop) {
+			t.Fatalf("expected invalid-config stop to report the surviving replacement config when delete misses its generation, got %v", err)
 		}
 	case <-time.After(time.Second):
 		t.Fatal("expected invalid-config stop to return after generation-guarded delete completes")
@@ -4754,8 +4754,8 @@ func TestStopCleanupTaskTimerAtomicTeardownGuardMissKeepsRuntimeRegistered(t *te
 	}
 
 	err := b.stopCleanupTask(channel.GuildID, channel.ID)
-	if err != nil {
-		t.Fatalf("expected stopCleanupTask to return nil on atomic teardown guarded miss, got %v", err)
+	if !stdErrors.Is(err, errCleanupConfigSurvivedStop) {
+		t.Fatalf("expected stopCleanupTask to report the surviving config on atomic teardown guarded miss, got %v", err)
 	}
 	if cancelled != 0 {
 		t.Fatalf("expected timer runtime not to be cancelled on atomic teardown guarded miss, got %d cancellations", cancelled)

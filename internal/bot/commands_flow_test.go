@@ -5218,8 +5218,8 @@ func TestApplyAutoCleanupConfigWaitsForOverlappingStopBeforeInstallingInactiveRu
 
 	select {
 	case err := <-stopErrCh:
-		if err != nil {
-			t.Fatalf("stopCleanupTask returned error: %v", err)
+		if err == nil {
+			t.Fatal("expected stopCleanupTask to report the surviving replacement config")
 		}
 	case <-time.After(time.Second):
 		t.Fatal("expected stopCleanupTask to finish after the guarded delete resumed")

@@ -1274,13 +1274,16 @@ func (b *Bot) removePersistedInvalidCleanupStopSnapshot(guildID, channelID strin
 	return removed, nil
 }
 
-func (b *Bot) invalidCleanupStopMissLeavesNoPersistedConfig(guildID, channelID string) bool {
-	config, err := b.getChannelConfig(guildID, channelID)
+func (b *Bot) requireNoCleanupConfigSurvivesStop(guildID, channelID string) error {
+	surviving, _, err := b.observeCleanupStopConfigSnapshot(guildID, channelID)
 	if err != nil {
-		return false
+		return err
+	}
+	if surviving != nil {
+		return fmt.Errorf("%w: channel %s", errCleanupConfigSurvivedStop, channelID)
 	}
 
-	return config == nil || !config.Enabled
+	return nil
 }
 
 func (b *Bot) cleanupStopSnapshotMatchesCurrentConfig(guildID, channelID string, snapshot *cleanupStopConfigSnapshot) (bool, error) {
@@ -2069,11 +2072,9 @@ func (b *Bot) stopCleanupTask(guildID, channelID string) (err error) {
 			return err
 		}
 		if !removedConfig {
-			if b.invalidCleanupStopMissLeavesNoPersistedConfig(guildID, channelID) {
-				removedTask, _ := b.removeObservedCleanupTask(taskKey, observedTask)
-				cancelObservedCleanupTask(removedTask)
+			if err := b.requireNoCleanupConfigSurvivesStop(guildID, channelID); err != nil {
+				return err
 			}
-			return nil
 		}
 
 		removedTask, _ := b.removeObservedCleanupTask(taskKey, observedTask)
@@ -2087,7 +2088,9 @@ func (b *Bot) stopCleanupTask(guildID, channelID string) (err error) {
 			return err
 		}
 		if !removedConfig {
-			return nil
+			if err := b.requireNoCleanupConfigSurvivesStop(guildID, channelID); err != nil {
+				return err
+			}
 		}
 		removedTask, _ := b.removeObservedCleanupTask(taskKey, observedTask)
 		cancelObservedCleanupTask(removedTask)
