@@ -56,6 +56,7 @@ type guildTTSSession struct {
 	configGeneration          int64
 	voiceConn                 voiceConnection
 	voiceConnGeneration       int64
+	voiceConnectedAt          time.Time
 	lastPlaybackAt            time.Time
 	playedAudioForJob         bool
 	deferredSpeakingStopAt    time.Time
@@ -211,7 +212,14 @@ func (m *ttsSessionManager) CancelGuildWithReason(guildID string, reason ttsSess
 
 	m.mux.Lock()
 	session := m.sessions[guildID]
-	if session == nil || session.clearing {
+	m.mux.Unlock()
+
+	m.cancelSessionWithReason(guildID, session, reason)
+}
+
+func (m *ttsSessionManager) cancelSessionWithReason(guildID string, session *guildTTSSession, reason ttsSessionClearReason) {
+	m.mux.Lock()
+	if session == nil || m.sessions[guildID] != session || session.clearing {
 		m.mux.Unlock()
 		return
 	}
@@ -272,42 +280,56 @@ func (m *ttsSessionManager) ensureSessionLocked(guildID string) *guildTTSSession
 }
 
 func (m *ttsSessionManager) runGuildWorker(guildID string, session *guildTTSSession) {
-	for {
-		job, ok := m.waitForNextJob(guildID, session)
-		if !ok {
-			return
-		}
-		if err := m.reserveJob(guildID, session, job); err != nil {
-			if stdErrors.Is(err, context.Canceled) || session.ctx.Err() != nil {
-				return
-			}
-			m.discardLookahead(guildID, job)
-			logTTSEvent(ttsLogLevelWarn, ttsLogEventPlayback, ttsLogOutcomeDrop, ttsPlaybackFailureReason(err), ttsPlaybackErrorLogFields(job, err, nil))
-			m.setSessionIdleIfDrained(guildID, session)
-			continue
-		}
-
-		control := &ttsSessionPlaybackControl{manager: m, guildID: guildID, job: cloneTTSIngressJob(job)}
-		err := m.executor(session.ctx, control, cloneTTSIngressJob(job))
-		if err != nil {
-			if stdErrors.Is(err, context.Canceled) || session.ctx.Err() != nil {
-				m.CancelGuildWithReason(guildID, ttsSessionClearReasonPlaybackCanceled)
-				return
-			}
-			if classifyTTSPlaybackFailure(err) == ttsPlaybackFailureActionJobScoped {
-				m.discardLookahead(guildID, job)
-				logTTSEvent(ttsLogLevelWarn, ttsLogEventPlayback, ttsLogOutcomeDrop, ttsPlaybackFailureReason(err), ttsPlaybackErrorLogFields(job, err, nil))
-				m.finishJob(guildID, session, job)
-				continue
-			}
-			logTTSEvent(ttsLogLevelWarn, ttsLogEventPlayback, ttsLogOutcomeFailure, ttsLogReasonTerminalPlaybackFailure, ttsPlaybackErrorLogFields(job, err, nil))
-			logger.Warn("Clearing TTS session for guild %s after terminal playback failure: %s", guildID, formatTTSProseErrorDiagnostic(err, ttsJobPrivateLogText(job)...))
-			m.CancelGuildWithReason(guildID, ttsSessionClearReasonForTerminalPlaybackFailure(err))
-			return
-		}
-
-		m.finishJob(guildID, session, job)
+	for m.runNextGuildJob(guildID, session) {
 	}
+}
+
+func (m *ttsSessionManager) runNextGuildJob(guildID string, session *guildTTSSession) (keepRunning bool) {
+	defer func() {
+		if recovered := recover(); recovered != nil {
+			err := ttsRecoveredPanicError("tts guild worker panicked", recovered)
+			logTTSEvent(ttsLogLevelWarn, ttsLogEventPlayback, ttsLogOutcomeFailure, ttsLogReasonTerminalPlaybackFailure, ttsSessionErrorLogFields(guildID, err, nil))
+			m.clearSessionResources(guildID, session, true)
+			keepRunning = false
+		}
+	}()
+
+	job, ok := m.waitForNextJob(guildID, session)
+	if !ok {
+		return false
+	}
+	if err := m.reserveJob(guildID, session, job); err != nil {
+		if stdErrors.Is(err, context.Canceled) || session.ctx.Err() != nil {
+			return false
+		}
+		m.discardLookahead(guildID, job)
+		logTTSEvent(ttsLogLevelWarn, ttsLogEventPlayback, ttsLogOutcomeDrop, ttsPlaybackFailureReason(err), ttsPlaybackErrorLogFields(job, err, nil))
+		m.setSessionIdleIfDrained(guildID, session)
+		return true
+	}
+
+	control := &ttsSessionPlaybackControl{manager: m, guildID: guildID, job: cloneTTSIngressJob(job)}
+	err := runTTSAsyncWithPanicRecovery("tts playback job panicked", func() error {
+		return m.executor(session.ctx, control, cloneTTSIngressJob(job))
+	})
+	if err == nil {
+		m.finishJob(guildID, session, job)
+		return true
+	}
+	if stdErrors.Is(err, context.Canceled) || session.ctx.Err() != nil {
+		m.cancelSessionWithReason(guildID, session, ttsSessionClearReasonPlaybackCanceled)
+		return false
+	}
+	if classifyTTSPlaybackFailure(err) == ttsPlaybackFailureActionJobScoped {
+		m.discardLookahead(guildID, job)
+		logTTSEvent(ttsLogLevelWarn, ttsLogEventPlayback, ttsLogOutcomeDrop, ttsPlaybackFailureReason(err), ttsPlaybackErrorLogFields(job, err, nil))
+		m.finishJob(guildID, session, job)
+		return !m.clearSessionIfBotLeftAlone(guildID, session)
+	}
+	logTTSEvent(ttsLogLevelWarn, ttsLogEventPlayback, ttsLogOutcomeFailure, ttsLogReasonTerminalPlaybackFailure, ttsPlaybackErrorLogFields(job, err, nil))
+	logger.Warn("Clearing TTS session for guild %s after terminal playback failure: %s", guildID, formatTTSProseErrorDiagnostic(err, ttsJobPrivateLogText(job)...))
+	m.cancelSessionWithReason(guildID, session, ttsSessionClearReasonForTerminalPlaybackFailure(err))
+	return false
 }
 
 func (m *ttsSessionManager) waitForNextJob(guildID string, session *guildTTSSession) (*ttsIngressJob, bool) {
@@ -502,17 +524,28 @@ func (m *ttsSessionManager) finishJob(guildID string, session *guildTTSSession, 
 		return
 	}
 	session.state = ttsSessionStateIdle
+	if len(session.queue) == 0 {
+		session.targetVoiceChannelID = ""
+		session.configGeneration = 0
+	}
 }
 
 func (m *ttsSessionManager) nextIdleWaitLocked(session *guildTTSSession) time.Duration {
 	if m == nil || m.idleTimeout <= 0 {
 		return time.Millisecond
 	}
-	if session == nil || session.voiceConn == nil || session.lastPlaybackAt.IsZero() {
+	if session == nil || session.voiceConn == nil {
+		return m.idleTimeout
+	}
+	idleSince := session.lastPlaybackAt
+	if idleSince.IsZero() {
+		idleSince = session.voiceConnectedAt
+	}
+	if idleSince.IsZero() {
 		return m.idleTimeout
 	}
 
-	remaining := time.Until(session.lastPlaybackAt.Add(m.idleTimeout))
+	remaining := time.Until(idleSince.Add(m.idleTimeout))
 	if remaining <= 0 {
 		return time.Millisecond
 	}
@@ -520,7 +553,27 @@ func (m *ttsSessionManager) nextIdleWaitLocked(session *guildTTSSession) time.Du
 	return remaining
 }
 
+func (m *ttsSessionManager) clearSessionIfBotLeftAlone(guildID string, session *guildTTSSession) bool {
+	if m.bot == nil {
+		return false
+	}
+
+	m.mux.Lock()
+	connectedAndDrained := m.sessions[guildID] == session && !session.clearing && session.voiceConn != nil && session.currentJob == nil && len(session.queue) == 0
+	targetVoiceChannelID := session.targetVoiceChannelID
+	m.mux.Unlock()
+
+	if !connectedAndDrained || !m.bot.ttsVoiceChannelHasOnlyBot(guildID, targetVoiceChannelID) {
+		return false
+	}
+	return m.clearDrainedSession(guildID, session, ttsSessionClearReasonBotAloneDisconnect)
+}
+
 func (m *ttsSessionManager) clearIdleSession(guildID string, session *guildTTSSession) bool {
+	return m.clearDrainedSession(guildID, session, ttsSessionClearReasonIdleDisconnect)
+}
+
+func (m *ttsSessionManager) clearDrainedSession(guildID string, session *guildTTSSession, reason ttsSessionClearReason) bool {
 	m.mux.Lock()
 	liveSession := m.sessions[guildID]
 	if liveSession != session || session.clearing || session.currentJob != nil || len(session.queue) > 0 {
@@ -531,7 +584,7 @@ func (m *ttsSessionManager) clearIdleSession(guildID string, session *guildTTSSe
 	fields := ttsSessionLogFields(guildID, session)
 	m.mux.Unlock()
 
-	logTTSEvent(ttsLogLevelInfo, ttsLogEventSession, ttsLogOutcomeSuccess, ttsSessionClearReasonValue(ttsSessionClearReasonIdleDisconnect), fields)
+	logTTSEvent(ttsLogLevelInfo, ttsLogEventSession, ttsLogOutcomeSuccess, ttsSessionClearReasonValue(reason), fields)
 	m.clearSessionResources(guildID, session, false)
 	return true
 }
@@ -670,9 +723,15 @@ func (c *ttsSessionPlaybackControl) SetConnecting() {
 	c.setState(ttsSessionStateConnecting)
 }
 
-func (c *ttsSessionPlaybackControl) SetConnected(conn voiceConnection) {
-	c.setVoiceConnection(conn)
+func (c *ttsSessionPlaybackControl) SetConnected(conn voiceConnection) bool {
+	if c == nil || c.manager == nil {
+		return true
+	}
+	if !c.attachVoiceConnection(conn) {
+		return false
+	}
 	c.setState(ttsSessionStateConnected)
+	return true
 }
 
 func (c *ttsSessionPlaybackControl) SetPlaying() {
@@ -918,25 +977,23 @@ func (c *ttsSessionPlaybackControl) setState(state ttsSessionState) {
 	session.state = state
 }
 
-func (c *ttsSessionPlaybackControl) setVoiceConnection(conn voiceConnection) {
-	if c == nil || c.manager == nil {
-		return
-	}
-
+func (c *ttsSessionPlaybackControl) attachVoiceConnection(conn voiceConnection) bool {
 	c.manager.mux.Lock()
 	defer c.manager.mux.Unlock()
 
 	session := c.manager.sessions[strings.TrimSpace(c.guildID)]
 	if session == nil || !session.matchesJob(c.job) {
-		return
+		return false
 	}
 	if conn != nil && session.voiceConn != conn {
 		session.voiceConnGeneration++
+		session.voiceConnectedAt = time.Now()
 		session.deferredSpeakingStopAt = time.Time{}
 		session.deferredSpeakingOwnsState = false
 	}
 	session.voiceConn = conn
 	session.suppressSelfVoiceLeave = false
+	return true
 }
 
 func (m *ttsSessionManager) suppressesSelfVoiceLeave(guildID string) bool {
