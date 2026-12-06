@@ -3169,10 +3169,6 @@ func TestOpusEncoderFFmpegTimeout(t *testing.T) {
 	}
 }
 
-func TestTTSPlaybackManagerAllowsRecoveryAfterFFmpegFailure(t *testing.T) {
-	TestRunTTSPlaybackJobKeepsSessionConnectedAfterFFmpegFailure(t)
-}
-
 func TestTTSPlaybackManagerHandlesConnectFailure(t *testing.T) {
 	b, synth, adapter, conn, currentConfig := newPlaybackTestBot(t)
 	adapter.err = fmt.Errorf("join unavailable")
