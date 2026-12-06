@@ -16,7 +16,7 @@ import tempfile
 import time
 import wave
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Final
 
@@ -174,6 +174,9 @@ TIMING_HEADER_SYNTH_MS = "X-PoolBot-Synth-Ms"
 TIMING_HEADER_SIDECAR_TRANSCODE_MS = "X-PoolBot-Sidecar-Transcode-Ms"
 TIMING_HEADER_FIRST_AUDIBLE_MS = "X-PoolBot-First-Audible-Ms"
 TIMING_HEADER_INITIAL_LOW_ENERGY_FRAMES = "X-PoolBot-Initial-Low-Energy-Frames"
+PROVIDER_HEADER = "X-PoolBot-Provider"
+FALLBACK_FROM_HEADER = "X-PoolBot-Fallback-From"
+EDGE_PROVIDER_NAME = "edge"
 MEDIA_TYPE_WAV = "audio/wav"
 MEDIA_TYPE_OGG = "audio/ogg"
 PCM_ANALYSIS_FRAME_MS = 20
@@ -262,6 +265,7 @@ class SynthesizeResult:
     content_type: str
     first_audible_ms: int = 0
     initial_low_energy_frames: int = 0
+    fallback_from: str = ""
 
 
 @dataclass(frozen=True)
@@ -371,6 +375,19 @@ def provider_exception_status(exc: BaseException) -> int | None:
         if isinstance(status, int):
             return status
     return None
+
+
+def provider_failure_cause_fields(exc: BaseException) -> dict[str, str]:
+    cause = exc.__cause__ or exc
+    upstream_status = next(
+        (
+            str(status)
+            for status in map(provider_exception_status, exception_chain(exc))
+            if status is not None
+        ),
+        "",
+    )
+    return {"cause_class": type(cause).__name__, "upstream_status": upstream_status}
 
 
 def provider_exception_text(exc: BaseException) -> str:
@@ -845,6 +862,13 @@ def timing_headers_with_audio_probe(
     }
 
 
+def provider_headers(result: SynthesizeResult) -> dict[str, str]:
+    headers = {PROVIDER_HEADER: result.provider_name}
+    if result.fallback_from:
+        headers[FALLBACK_FROM_HEADER] = result.fallback_from
+    return headers
+
+
 def ffmpeg_path() -> str | None:
     return shutil.which("ffmpeg")
 
@@ -1294,9 +1318,16 @@ def synthesize_audio(
                 exc,
                 operation="edge_fallback",
                 fallback="edge synthesis failed; falling back to gtts",
-                fields={"voice_key": voice_key, "fallback_voice_key": GTTS_VOICE_KEY},
+                fields={
+                    "voice_key": voice_key,
+                    "fallback_voice_key": GTTS_VOICE_KEY,
+                    **provider_failure_cause_fields(exc),
+                },
             )
-            return synthesize_gtts(text=text, content_type=content_type)
+            return replace(
+                synthesize_gtts(text=text, content_type=content_type),
+                fallback_from=EDGE_PROVIDER_NAME,
+            )
 
     voice_id = CARTESIA_VOICE_KEYS.get(voice_key)
     if voice_id is None:
@@ -1721,12 +1752,15 @@ async def synthesize(request: FastAPIRequest):
     return Response(
         content=result.audio,
         media_type=result.content_type,
-        headers=timing_headers_with_audio_probe(
-            synth_ms=synth_ms,
-            sidecar_transcode_ms=result.sidecar_transcode_ms,
-            first_audible_ms=result.first_audible_ms,
-            initial_low_energy_frames=result.initial_low_energy_frames,
-        ),
+        headers={
+            **timing_headers_with_audio_probe(
+                synth_ms=synth_ms,
+                sidecar_transcode_ms=result.sidecar_transcode_ms,
+                first_audible_ms=result.first_audible_ms,
+                initial_low_energy_frames=result.initial_low_energy_frames,
+            ),
+            **provider_headers(result),
+        },
     )
 
 
@@ -1922,6 +1956,7 @@ async def synthesize_stream(request: FastAPIRequest):
                     first_audible_ms=result.first_audible_ms,
                     initial_low_energy_frames=result.initial_low_energy_frames,
                 ),
+                **provider_headers(result),
                 "X-Accel-Buffering": "no",
             },
         )

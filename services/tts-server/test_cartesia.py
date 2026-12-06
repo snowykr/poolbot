@@ -212,7 +212,9 @@ class CartesiaSynthesisTest(unittest.TestCase):
         ), patch.object(app, "synthesize_gtts", return_value=expected) as gtts:
             self.assertEqual(
                 app.synthesize_audio("text", "edge-female", 1.0, app.MEDIA_TYPE_OGG),
-                expected,
+                app.SynthesizeResult(
+                    b"ogg", "gtts", 0, app.MEDIA_TYPE_OGG, fallback_from="edge"
+                ),
             )
         gtts.assert_called_once_with(text="text", content_type=app.MEDIA_TYPE_OGG)
     def test_legacy_accept_negotiates_buffered_ogg_for_edge_and_gtts(self) -> None:
