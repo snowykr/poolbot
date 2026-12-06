@@ -293,11 +293,8 @@ while time.time() < deadline:
 sys.exit(1)
 PY
 
-# Sidecar runtime QA (GitHub CI runs the commands below; the voice-specific /readyz poll above is an additional local verification step)
-docker compose exec -T poolbot_tts python /app/test_readyz_unit.py
-docker compose exec -T poolbot_tts python -m unittest discover -s /app -p 'test_app.py'
-docker compose exec -T poolbot_tts python -m unittest discover -s /app -p 'test_log_diagnostics*.py'
-docker compose exec -T poolbot_tts python -m unittest discover -s /app -p 'test_volume.py'
+# Sidecar runtime QA (GitHub CI runs the command below; the voice-specific /readyz poll above is an additional local verification step)
+docker compose exec -T poolbot_tts python -m unittest discover -s /app -p 'test_*.py'
 
 # Optional manual live synth smoke check (requires outbound network to the configured provider)
 docker compose exec -T poolbot_tts python /app/test_app.py
@@ -305,6 +302,8 @@ docker compose exec -T poolbot_tts python /app/test_app.py
 # Opus encoder check
 docker compose run --rm poolbot ffmpeg -hide_banner -encoders | grep libopus
 ```
+
+GitHub Actions CI(`.github/workflows/ci.yml`)는 pull request(열기·새 커밋·다시 열기), `develop`/`main` 브랜치로의 push, 수동 실행(`workflow_dispatch`)에서만 실행됩니다. 그 밖의 브랜치는 push 만으로는 CI가 실행되지 않으므로 PR을 열어야 검증됩니다. 같은 PR에 새 커밋이 올라오면 진행 중이던 이전 실행은 취소됩니다. CI는 Go 빌드/테스트/lint 와 Docker runtime QA 외에 `actionlint` 로 워크플로 파일을, `shellcheck` 로 `scripts/*.sh` 를 검사합니다.
 
 `make tts-latency-verify` 는 live provider 없이도 동작하도록 기존 deterministic harness를 사용해 `.sisyphus/evidence/tts-latency-harness-warm.json`, `.sisyphus/evidence/tts-latency-harness-cold.json`, `.sisyphus/evidence/tts-latency-harness-backlog.json` 를 생성합니다. clean checkout 에서 current-track candidate artifact(`task-9-warm-candidate.json`, `task-9-cold-candidate.json`, `task-10-backlog-candidate.json`) 가 없으면 같은 deterministic 출력으로 먼저 materialize 한 뒤, 고정 threshold 로 Task 7~10 gate artifact를 계산해 `skip/implement` 기대값(7 skip, 8 implement, 9 implement, 10 skip)과 일치하는지 검증합니다.
 

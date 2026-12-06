@@ -187,12 +187,13 @@ func (p *StreamPipe) Close() error {
 		}
 		return nil
 	case <-time.After(p.closeTimeout):
+		cause := ErrStreamProcessForced
 		if p.cmd != nil && p.cmd.Process != nil {
 			_ = p.cmd.Process.Kill()
-			<-done
+			cause = errors.Join(ErrStreamProcessForced, <-done)
 		}
 		p.waitForStderrDrain()
-		return newStreamCommandError("close", p.stderrRaw(ErrStreamProcessForced), ErrStreamProcessForced)
+		return newStreamCommandError("close", p.stderrRaw(ErrStreamProcessForced), cause)
 	}
 }
 

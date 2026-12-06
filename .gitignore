@@ -1,43 +1,32 @@
-# Binaries for programs and plugins
 *.exe
 *.exe~
 *.dll
 *.so
 *.dylib
 
-# Test binary, built with `go test -c`
 *.test
 
-# Output of the go coverage tool
 *.out
 
-# Go workspace file
 go.work
 
-# Dependency directories
 vendor/
 
-# Build output
-poolbot
+/poolbot
 
-# Database files
 data/
 
-# Logs
 logs/
 *.log
 
-# Environment variables
 .env
 
-# IDE
 .idea/
 .vscode/
 *.swp
 *.swo
 *~
 
-# OS files
 .DS_Store
 Thumbs.db
 .claude
@@ -46,14 +35,13 @@ Thumbs.db
 .sisyphus/
 .omo/
 .gjc/
+.wt/
 
-# Temporary files
 *.tmp
 *.bak
 backup.sql
 *_backup.sql
 *.dump
 
-# Python cache artifacts
 __pycache__/
 *.py[cod]
