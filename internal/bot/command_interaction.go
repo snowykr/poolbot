@@ -12,8 +12,17 @@ type commandApplicationCommandData struct {
 }
 
 type commandApplicationCommandResolvedData struct {
-	Users   map[string]*commandResolvedUser
-	Members map[string]*commandResolvedMember
+	Users    map[string]*commandResolvedUser
+	Members  map[string]*commandResolvedMember
+	Channels map[string]*commandResolvedChannel
+}
+
+type commandResolvedChannel struct {
+	ID                string
+	GuildID           string
+	Type              discordChannelType
+	MemberPermissions int64
+	AppPermissions    int64
 }
 
 type commandInteractionOption struct {
@@ -132,8 +141,9 @@ func newCommandApplicationCommandResolvedDataFromDiscord(resolved *discordApplic
 		return nil
 	}
 	return &commandApplicationCommandResolvedData{
-		Users:   resolved.Users,
-		Members: resolved.Members,
+		Users:    resolved.Users,
+		Members:  resolved.Members,
+		Channels: resolved.Channels,
 	}
 }
 

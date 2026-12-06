@@ -73,7 +73,7 @@ func TestMusicChannelCommandSavesConfiguredTextChannel(t *testing.T) {
 		description = gotDescription
 	}
 
-	b.handlePoolBotCommandInvocationHandle(commandInteractionHandle{}, poolBotInteractionContext{GuildID: "guild-1", MemberPermissions: discordPermissionAdministrator}, poolBotCommandInvocation{
+	b.handlePoolBotCommandInvocationHandle(commandInteractionHandle{}, interactionContextTargetingChannel("guild-1", discordPermissionAdministrator, "music-text-1"), poolBotCommandInvocation{
 		PrimaryName: "음악",
 		LeafName:    "채널",
 		Options: newCommandOptions([]*discordApplicationCommandDataOption{
@@ -114,7 +114,7 @@ func TestMusicChannelCommandRejectsWithoutConfigPermission(t *testing.T) {
 		return nil
 	}
 
-	b.handlePoolBotCommandInvocationHandle(commandInteractionHandle{}, poolBotInteractionContext{GuildID: "guild-1"}, poolBotCommandInvocation{
+	b.handlePoolBotCommandInvocationHandle(commandInteractionHandle{}, interactionContextTargetingChannel("guild-1", 0, "music-text-1"), poolBotCommandInvocation{
 		PrimaryName: "음악",
 		LeafName:    "채널",
 		Options: newCommandOptions([]*discordApplicationCommandDataOption{
@@ -153,7 +153,7 @@ func TestMusicChannelCommandRejectsCrossGuildChannel(t *testing.T) {
 		description = gotDescription
 	}
 
-	b.handlePoolBotCommandInvocationHandle(commandInteractionHandle{}, poolBotInteractionContext{GuildID: "guild-1", MemberPermissions: discordPermissionAdministrator}, poolBotCommandInvocation{
+	b.handlePoolBotCommandInvocationHandle(commandInteractionHandle{}, interactionContextTargetingChannel("guild-1", discordPermissionAdministrator, "music-text-2"), poolBotCommandInvocation{
 		PrimaryName: "음악",
 		LeafName:    "채널",
 		Options: newCommandOptions([]*discordApplicationCommandDataOption{
@@ -217,7 +217,7 @@ func TestMusicChannelCommandRejectsTTSChannel(t *testing.T) {
 		description = gotDescription
 	}
 
-	b.handlePoolBotCommandInvocationHandle(commandInteractionHandle{}, poolBotInteractionContext{GuildID: "guild-1", MemberPermissions: discordPermissionAdministrator}, poolBotCommandInvocation{
+	b.handlePoolBotCommandInvocationHandle(commandInteractionHandle{}, interactionContextTargetingChannel("guild-1", discordPermissionAdministrator, channel.ID), poolBotCommandInvocation{
 		PrimaryName: "음악",
 		LeafName:    "채널",
 		Options: newCommandOptions([]*discordApplicationCommandDataOption{
@@ -248,7 +248,7 @@ func TestMusicChannelCommandAllowsDifferentFromTTSChannel(t *testing.T) {
 	}
 	b.followUpWithEmbedHandleFn = func(commandInteractionHandle, string, string, int) {}
 
-	b.handlePoolBotCommandInvocationHandle(commandInteractionHandle{}, poolBotInteractionContext{GuildID: "guild-1", MemberPermissions: discordPermissionAdministrator}, poolBotCommandInvocation{
+	b.handlePoolBotCommandInvocationHandle(commandInteractionHandle{}, interactionContextTargetingChannel("guild-1", discordPermissionAdministrator, channel.ID), poolBotCommandInvocation{
 		PrimaryName: "음악",
 		LeafName:    "채널",
 		Options: newCommandOptions([]*discordApplicationCommandDataOption{
@@ -279,7 +279,7 @@ func TestMusicChannelCommandFailsClosedWhenTTSLookupFails(t *testing.T) {
 		description = gotDescription
 	}
 
-	b.handlePoolBotCommandInvocationHandle(commandInteractionHandle{}, poolBotInteractionContext{GuildID: "guild-1", MemberPermissions: discordPermissionAdministrator}, poolBotCommandInvocation{
+	b.handlePoolBotCommandInvocationHandle(commandInteractionHandle{}, interactionContextTargetingChannel("guild-1", discordPermissionAdministrator, channel.ID), poolBotCommandInvocation{
 		PrimaryName: "음악",
 		LeafName:    "채널",
 		Options: newCommandOptions([]*discordApplicationCommandDataOption{
@@ -312,7 +312,7 @@ func TestMusicChannelCommandAllowsDisabledOrEmptyTTSChannel(t *testing.T) {
 		}
 		b.followUpWithEmbedHandleFn = func(commandInteractionHandle, string, string, int) {}
 
-		b.handlePoolBotCommandInvocationHandle(commandInteractionHandle{}, poolBotInteractionContext{GuildID: "guild-1", MemberPermissions: discordPermissionAdministrator}, poolBotCommandInvocation{
+		b.handlePoolBotCommandInvocationHandle(commandInteractionHandle{}, interactionContextTargetingChannel("guild-1", discordPermissionAdministrator, channel.ID), poolBotCommandInvocation{
 			PrimaryName: "음악",
 			LeafName:    "채널",
 			Options: newCommandOptions([]*discordApplicationCommandDataOption{
