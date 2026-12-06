@@ -9,10 +9,13 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
+	"time"
 
-	// Register the pgx driver for database/sql connections.
-	_ "github.com/jackc/pgx/v5/stdlib"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/stdlib"
 	"poolbot/internal/logger"
 )
 
@@ -24,19 +27,42 @@ type Database struct {
 	db *sql.DB
 }
 
+const (
+	connectTimeout                  = 10 * time.Second
+	startupPingTimeout              = 15 * time.Second
+	statementTimeout                = 30 * time.Second
+	lockTimeout                     = 10 * time.Second
+	idleInTransactionSessionTimeout = 60 * time.Second
+)
+
 // New creates a new Database instance and opens a connection to the PostgreSQL database.
 // It configures connection pooling and verifies connectivity.
 func New(dsn string) (*Database, error) {
-	db, err := sql.Open("pgx", dsn)
+	connConfig, err := pgx.ParseConfig(dsn)
 	if err != nil {
 		return nil, fmt.Errorf("failed to open database: %w", err)
 	}
+	if connConfig.ConnectTimeout == 0 {
+		connConfig.ConnectTimeout = connectTimeout
+	}
+	for setting, timeout := range map[string]time.Duration{
+		"statement_timeout":                   statementTimeout,
+		"lock_timeout":                        lockTimeout,
+		"idle_in_transaction_session_timeout": idleInTransactionSessionTimeout,
+	} {
+		if _, configured := connConfig.RuntimeParams[setting]; !configured {
+			connConfig.RuntimeParams[setting] = strconv.FormatInt(timeout.Milliseconds(), 10)
+		}
+	}
+	db := stdlib.OpenDB(*connConfig)
 
-	if err := db.Ping(); err != nil {
+	pingCtx, cancelPing := context.WithTimeout(context.Background(), startupPingTimeout)
+	defer cancelPing()
+	if err := db.PingContext(pingCtx); err != nil {
+		_ = db.Close()
 		return nil, fmt.Errorf("failed to ping database: %w", err)
 	}
 
-	// Set reasonable connection pool limits
 	db.SetMaxOpenConns(25)
 	db.SetMaxIdleConns(5)
 
@@ -56,7 +82,11 @@ func (d *Database) Close() error {
 // ErrMigrationChecksumMismatch reports that an applied migration differs from its embedded file.
 var ErrMigrationChecksumMismatch = errors.New("applied migration does not match its embedded file")
 
-const migrationAdvisoryLockKey int64 = 0x706f6f6c626f7401
+const (
+	migrationAdvisoryLockKey int64 = 0x706f6f6c626f7401
+	migrationLockWaitTimeout       = 2 * time.Minute
+	postgresLockNotAvailable       = "55P03"
+)
 
 type embeddedMigration struct {
 	version int
@@ -186,8 +216,29 @@ func (d *Database) Migrate() error {
 }
 
 func (s *migrationSession) acquireAdvisoryLock() error {
-	if _, err := s.conn.ExecContext(s.ctx, `SELECT pg_advisory_lock($1)`, migrationAdvisoryLockKey); err != nil {
+	tx, err := s.conn.BeginTx(s.ctx, nil)
+	if err != nil {
+		return fmt.Errorf("failed to begin migration lock acquisition: %w", err)
+	}
+	defer func() {
+		_ = tx.Rollback()
+	}()
+
+	if _, err := tx.ExecContext(s.ctx, fmt.Sprintf(
+		`SET LOCAL statement_timeout = 0; SET LOCAL lock_timeout = %d`,
+		migrationLockWaitTimeout.Milliseconds(),
+	)); err != nil {
+		return fmt.Errorf("failed to configure migration lock wait: %w", err)
+	}
+	if _, err := tx.ExecContext(s.ctx, `SELECT pg_advisory_lock($1)`, migrationAdvisoryLockKey); err != nil {
+		var pgErr *pgconn.PgError
+		if errors.As(err, &pgErr) && pgErr.Code == postgresLockNotAvailable {
+			return fmt.Errorf("another migration run still held the migration lock after %s: %w", migrationLockWaitTimeout, err)
+		}
 		return fmt.Errorf("failed to acquire migration lock: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("failed to commit migration lock acquisition: %w", err)
 	}
 	return nil
 }
@@ -244,6 +295,10 @@ func (s *migrationSession) apply(migration loadedMigration) error {
 	defer func() {
 		_ = tx.Rollback()
 	}()
+
+	if _, err := tx.ExecContext(s.ctx, `SET LOCAL statement_timeout = 0`); err != nil {
+		return fmt.Errorf("failed to lift statement timeout for migration %d: %w", migration.version, err)
+	}
 
 	if _, err := tx.ExecContext(s.ctx, migration.sql); err != nil {
 		return fmt.Errorf("failed to execute migration %d: %w", migration.version, err)

@@ -3,6 +3,7 @@ package config
 
 import (
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -46,8 +47,27 @@ type Config struct {
 
 // DatabaseDSN returns the PostgreSQL connection string.
 func (c *Config) DatabaseDSN() string {
-	return fmt.Sprintf("host=%s port=%s user=%s password=%s dbname=%s sslmode=%s",
-		c.DatabaseHost, c.DatabasePort, c.DatabaseUser, c.DatabasePassword, c.DatabaseName, c.DatabaseSSLMode)
+	dsn := url.URL{Scheme: "postgres", Path: "/"}
+	if c.DatabasePassword != "" {
+		dsn.User = url.UserPassword(c.DatabaseUser, c.DatabasePassword)
+	} else if c.DatabaseUser != "" {
+		dsn.User = url.User(c.DatabaseUser)
+	}
+
+	params := url.Values{}
+	for name, value := range map[string]string{
+		"host":    c.DatabaseHost,
+		"port":    c.DatabasePort,
+		"dbname":  c.DatabaseName,
+		"sslmode": c.DatabaseSSLMode,
+	} {
+		if value != "" {
+			params.Set(name, value)
+		}
+	}
+	dsn.RawQuery = params.Encode()
+
+	return dsn.String()
 }
 
 // Load reads configuration from .env files and environment variables.
