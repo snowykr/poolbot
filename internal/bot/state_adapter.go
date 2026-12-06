@@ -50,7 +50,7 @@ func (c *disgoStateCache) Guild(guildID string) (*discordGuild, error) {
 	}
 	if c != nil && c.client != nil && c.client.Caches != nil {
 		if guild, ok := c.client.Caches.Guild(id); ok {
-			return disgoGuildSnapshot(c.client, guild)
+			return disgoGuildSnapshot(c.client, guild), nil
 		}
 	}
 	if c == nil || c.client == nil || c.client.Rest == nil {
@@ -61,15 +61,15 @@ func (c *disgoStateCache) Guild(guildID string) (*discordGuild, error) {
 		return nil, err
 	}
 	if c.client.Caches != nil && c.client.Caches.CacheFlags().Has(disgocache.FlagGuilds) {
-		c.client.Caches.AddGuild(guild.Guild)
+		c.client.Caches.AddGuild(disgodiscord.CacheGuild{Guild: guild.Guild})
 	}
-	return disgoGuildSnapshot(c.client, guild.Guild)
+	return disgoGuildSnapshot(c.client, disgodiscord.CacheGuild{Guild: guild.Guild}), nil
 }
 
-func disgoGuildSnapshot(client *disgobot.Client, guild disgodiscord.Guild) (*discordGuild, error) {
-	converted := newDiscordGuildFromDisgoGuild(guild)
+func disgoGuildSnapshot(client *disgobot.Client, guild disgodiscord.CacheGuild) *discordGuild {
+	converted := newDiscordGuildFromDisgoGuild(guild.Guild)
 	if client == nil || client.Caches == nil || guild.ID == 0 {
-		return converted, nil
+		return converted
 	}
 	flags := client.Caches.CacheFlags()
 	if flags.Has(disgocache.FlagMembers) {
@@ -87,7 +87,7 @@ func disgoGuildSnapshot(client *disgobot.Client, guild disgodiscord.Guild) (*dis
 		converted.Roles = newDiscordRolesFromDisgo(roles)
 	}
 	if flags.Has(disgocache.FlagChannels) {
-		channels := make([]disgodiscord.GuildChannel, 0, client.Caches.ChannelsLen())
+		var channels []disgodiscord.GuildChannel
 		for channel := range client.Caches.ChannelsForGuild(guild.ID) {
 			channels = append(channels, channel)
 		}
@@ -100,7 +100,24 @@ func disgoGuildSnapshot(client *disgobot.Client, guild disgodiscord.Guild) (*dis
 		}
 		converted.VoiceStates = newDiscordVoiceStatesFromDisgo(voiceStates)
 	}
-	return converted, nil
+	normalizeGuildSnapshotGuildIDs(converted)
+	return converted
+}
+
+func normalizeGuildSnapshotGuildIDs(guild *discordGuild) {
+	if guild == nil {
+		return
+	}
+	for _, voiceState := range guild.VoiceStates {
+		if voiceState != nil && voiceState.GuildID == "" {
+			voiceState.GuildID = guild.ID
+		}
+	}
+	for _, member := range guild.Members {
+		if member != nil && member.GuildID == "" {
+			member.GuildID = guild.ID
+		}
+	}
 }
 
 func (c *disgoStateCache) Member(guildID, userID string) (*discordMember, error) {

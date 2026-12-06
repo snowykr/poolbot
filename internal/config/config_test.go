@@ -148,10 +148,20 @@ func TestDockerComposeForwardsPoolBotEnvironmentWithoutCartesiaSecret(t *testing
 	if strings.Contains(poolbotSection[0], "./.env:/app/.env:ro") {
 		t.Fatal("poolbot service must not mount .env")
 	}
+	if !strings.Contains(poolbotSection[0], "env_file:\n      - .env") {
+		t.Fatal("poolbot service must load bot tokens from .env via env_file")
+	}
+	for _, unwanted := range []string{
+		"DISCORD_TOKEN=${DISCORD_TOKEN:-}",
+		"MUSIC_DISCORD_TOKEN=${MUSIC_DISCORD_TOKEN:-}",
+	} {
+		if strings.Contains(poolbotSection[0], unwanted) {
+			t.Errorf("poolbot service must not interpolate %q; tokens come from env_file", unwanted)
+		}
+	}
 
 	for _, want := range []string{
 		"TZ=${TZ:-Asia/Seoul}",
-		"DISCORD_TOKEN=${DISCORD_TOKEN:-}",
 		"DATABASE_HOST=poolbot_postgresql",
 		"DATABASE_PORT=${DATABASE_PORT:-5432}",
 		"DATABASE_USER=${DATABASE_USER:-poolbot}",
@@ -160,7 +170,6 @@ func TestDockerComposeForwardsPoolBotEnvironmentWithoutCartesiaSecret(t *testing
 		"DATABASE_SSLMODE=${DATABASE_SSLMODE:-disable}",
 		"LOG_LEVEL=${LOG_LEVEL:-info}",
 		"DISCORD_LOG_LEVEL=${DISCORD_LOG_LEVEL:-info}",
-		"MUSIC_DISCORD_TOKEN=${MUSIC_DISCORD_TOKEN:-}",
 		"MUSIC_ACTIVE_SPOOL_MAX_BYTES_PER_GUILD=${MUSIC_ACTIVE_SPOOL_MAX_BYTES_PER_GUILD:-3221225472}",
 		"MUSIC_PLAYBACK_TIMEOUT_GRACE=${MUSIC_PLAYBACK_TIMEOUT_GRACE:-10m}",
 		"YTDLP_PROXY=${YTDLP_PROXY:-}",

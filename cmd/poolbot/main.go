@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/signal"
 	"syscall"
+	"time"
 
 	"poolbot/internal/bot"
 	"poolbot/internal/config"
@@ -21,17 +22,20 @@ type databaseRunner interface {
 type botRunner interface {
 	Start() error
 	Stop()
+	FatalErrors() <-chan error
 }
 
 type runtimeDeps struct {
-	loadConfig   func() (*config.Config, error)
-	initLogger   func(level string)
-	closeLogger  func() error
-	loggerInfo   func(format string, args ...interface{})
-	loggerError  func(format string, args ...interface{})
-	newDatabase  func(dsn string) (databaseRunner, error)
-	newBot       func(cfg *config.Config, db databaseRunner) (botRunner, error)
-	notifySignal func(c chan<- os.Signal, sig ...os.Signal)
+	loadConfig           func() (*config.Config, error)
+	initLogger           func(level string)
+	closeLogger          func() error
+	loggerInfo           func(format string, args ...interface{})
+	loggerError          func(format string, args ...interface{})
+	newDatabase          func(dsn string) (databaseRunner, error)
+	newBot               func(cfg *config.Config, db databaseRunner) (botRunner, error)
+	notifySignal         func(c chan<- os.Signal, sig ...os.Signal)
+	fatalShutdownTimeout time.Duration
+	forceExit            func()
 }
 
 func defaultRuntimeDeps() runtimeDeps {
@@ -51,7 +55,11 @@ func defaultRuntimeDeps() runtimeDeps {
 			}
 			return bot.New(cfg, realDB)
 		},
-		notifySignal: signal.Notify,
+		notifySignal:         signal.Notify,
+		fatalShutdownTimeout: fatalShutdownTimeout,
+		forceExit: func() {
+			forceExitAfterFatalShutdown(fatalShutdownTimeout)
+		},
 	}
 }
 
@@ -98,10 +106,28 @@ func runApp(deps runtimeDeps, signalCh <-chan os.Signal) error {
 	defer poolBot.Stop()
 
 	deps.loggerInfo("Bot is now running. Press CTRL+C to exit.")
-	<-signalCh
-	deps.loggerInfo("Shutting down gracefully...")
+	select {
+	case <-signalCh:
+		deps.loggerInfo("Shutting down gracefully...")
+		return nil
+	case err := <-poolBot.FatalErrors():
+		if deps.fatalShutdownTimeout > 0 && deps.forceExit != nil {
+			timeout := deps.fatalShutdownTimeout
+			forceExit := deps.forceExit
+			go func() {
+				time.Sleep(timeout)
+				forceExit()
+			}()
+		}
+		return fmt.Errorf("fatal bot error: %w", err)
+	}
+}
 
-	return nil
+const fatalShutdownTimeout = 10 * time.Second
+
+func forceExitAfterFatalShutdown(timeout time.Duration) {
+	log.Printf("Forcing exit after fatal bot error shutdown timeout (%s)", timeout)
+	os.Exit(1)
 }
 
 func main() {

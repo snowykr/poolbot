@@ -74,6 +74,12 @@ type Bot struct {
 	readyMusicBotUserID              string
 	readyBotUserIDMux                sync.RWMutex
 	readyMusicBotUserIDMux           sync.RWMutex
+	gatewayReadyStormGuard           *gatewayReadyStormGuard
+	gatewayStormCloseMu              sync.Mutex
+	gatewayStormClosed               map[string]bool
+	fatalCh                          chan error
+	fatalOnce                        sync.Once
+	stopOnce                         sync.Once
 	cartesiaVoiceCommandsEnabled     bool
 	cartesiaVoiceCommandsMux         sync.RWMutex
 	expiryWorkerMux                  sync.Mutex
