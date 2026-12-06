@@ -164,5 +164,22 @@ class GttsResponseDeadlineTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual("edge", result.fallback_from)
 
 
+class SeveredBeforeConnectingTest(unittest.TestCase):
+    def test_socket_connected_after_the_deadline_is_shut_down_on_adoption(
+        self,
+    ) -> None:
+        connected, peer = socket.socketpair()
+        self.addCleanup(connected.close)
+        self.addCleanup(peer.close)
+        peer.settimeout(RETURN_MARGIN_SECONDS)
+        sockets = app.SeverableSockets()
+        self.addCleanup(sockets.close)
+
+        sockets.sever()
+        sockets.adopt(connected)
+
+        self.assertEqual(b"", peer.recv(1))
+
+
 if __name__ == "__main__":
     unittest.main()
