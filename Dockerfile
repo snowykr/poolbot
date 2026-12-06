@@ -52,7 +52,7 @@ COPY . .
 RUN CGO_ENABLED=1 GOOS=linux go build -o poolbot ./cmd/poolbot
 
 # Runtime stage
-FROM debian:trixie-slim
+FROM debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0
 
 WORKDIR /app
 
@@ -61,7 +61,7 @@ ARG YTDLP_PYPI_SHA256=68889fa4cd4a5fc89487cd0c53bb7e33ec1ec8213df249604a6a6bb7ad
 ARG DENO_VERSION=2.9.8
 ARG DENO_LINUX_X64_SHA256=e890975bc2549807bbcc0b584ffafda72cc7c93349dd99c80483dd784f6c4609
 ARG DENO_LINUX_ARM64_SHA256=d49596c20b9788cf8f5d8ddf644103d4bde56ed239753f0bdb92ba9361d51905
-COPY --from=ghcr.io/astral-sh/uv:0.13.13 /uv /uvx /usr/local/bin/
+COPY --from=ghcr.io/astral-sh/uv:0.13.13@sha256:b22461f453ec935bce4a4c3f81f6a0b108868936a28d19ba268187a561bb27af /uv /uvx /usr/local/bin/
 ENV PATH="/opt/yt-dlp/bin:$PATH"
 
 

@@ -137,6 +137,22 @@ class NativeDependencySetupTest(unittest.TestCase):
         self.assertNotIn("deno.land/install.sh", dockerfile)
         self.assertNotIn("curl -fsSL https://deno.land", dockerfile)
 
+    def test_dockerfiles_pin_runtime_and_tool_images_by_digest(self) -> None:
+        digest_pinned = re.compile(r"^[^@\s]+:[^@\s]+@sha256:[0-9a-f]{64}$")
+        for relative in ("Dockerfile", "services/tts-server/Dockerfile"):
+            dockerfile = self.read(relative)
+            stage_images = re.findall(r"(?m)^FROM\s+(\S+)(?:\s+AS\s+(\S+))?\s*$", dockerfile)
+            stage_names = {name for _, name in stage_images if name}
+            runtime_image = stage_images[-1][0]
+            copied_images = [
+                source
+                for source in re.findall(r"(?m)^COPY\s+--from=(\S+)", dockerfile)
+                if source not in stage_names
+            ]
+            self.assertTrue(copied_images, relative)
+            for image in (runtime_image, *copied_images):
+                self.assertRegex(image, digest_pinned, relative)
+
     def test_installer_is_pinned_and_idempotent(self) -> None:
         installer = self.read("scripts/install_libdave.sh")
         self.assertIn("GODAVE_INSTALLER_COMMIT", installer)
