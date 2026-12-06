@@ -452,11 +452,25 @@ func (b *Bot) handleImmediateCleanupTargetHandle(handle commandInteractionHandle
 		return
 	}
 
-	deleted, err := b.executeImmediateCleanupTarget(channel, duration)
+	release, reserved := b.immediateCleanups.reserve(channel.ID)
+	if !reserved {
+		b.followUpWithEmbedHandle(handle, immediateCleanupBusyTitle, immediateCleanupBusyMessage, 0x5865F2)
+		return
+	}
+	started := b.goBackground("immediate_cleanup", func() {
+		defer release()
+		b.runImmediateCleanup(handle, channel, duration, formattedTime)
+	})
+	if !started {
+		release()
+	}
+}
+
+func (b *Bot) runImmediateCleanup(handle commandInteractionHandle, channel cleanupChannelTarget, duration *time.Duration, formattedTime string) {
+	deleted, err := b.executeImmediateCleanupTarget(b.backgroundContext(), channel, duration)
 	if err != nil {
-		logger.Error("Failed to execute immediate cleanup: %v", err)
-		b.followUpWithEmbedHandle(handle, "❌ 오류 발생",
-			fmt.Sprintf("메시지 삭제 중 오류가 발생했습니다: %v", err), 0xED4245)
+		logger.Error("Failed to execute immediate cleanup for channel %s after deleting %d messages: %v", channel.ID, deleted, err)
+		b.followUpWithEmbedHandle(handle, "❌ 오류 발생", immediateCleanupFailureMessage, 0xED4245)
 		return
 	}
 

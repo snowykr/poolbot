@@ -1330,7 +1330,7 @@ func (b *Bot) executeInactiveCleanupTarget(ctx context.Context, channel cleanupC
 	return nil
 }
 
-func (b *Bot) executeImmediateCleanupTarget(channel cleanupChannelTarget, duration *time.Duration) (int, error) {
+func (b *Bot) executeImmediateCleanupTarget(ctx context.Context, channel cleanupChannelTarget, duration *time.Duration) (int, error) {
 	if b.executeImmediateCleanupFn != nil {
 		return b.executeImmediateCleanupFn(channel.discordChannel(), duration)
 	}
@@ -1344,6 +1344,10 @@ func (b *Bot) executeImmediateCleanupTarget(channel cleanupChannelTarget, durati
 	}
 
 	for {
+		if ctx.Err() != nil {
+			return deleted, fmt.Errorf("%w: %w", errImmediateCleanupInterrupted, ctx.Err())
+		}
+
 		messages, err := b.fetchChannelMessagesPageTarget(channel, beforeID)
 		if err != nil {
 			return deleted, fmt.Errorf("failed to fetch messages: %w", err)
@@ -1372,14 +1376,16 @@ func (b *Bot) executeImmediateCleanupTarget(channel cleanupChannelTarget, durati
 			break
 		}
 
-		deleted += b.deleteMessagesTarget(channel, messageIDs)
+		deleted += b.deleteMessagesTargetContext(ctx, channel, messageIDs)
 
 		if len(messageSnapshots) < MessageFetchBatchSize {
 			break
 		}
 
 		beforeID = messageSnapshots[len(messageSnapshots)-1].ID
-		time.Sleep(PageSleep)
+		if !b.waitForCleanupDelay(ctx, PageSleep) {
+			return deleted, errImmediateCleanupInterrupted
+		}
 	}
 
 	return deleted, nil
@@ -1635,6 +1641,10 @@ func waitForCleanupRetry(ctx context.Context, delay time.Duration) bool {
 }
 
 func (b *Bot) deleteMessagesTarget(channel cleanupChannelTarget, messageIDs []string) int {
+	return b.deleteMessagesTargetContext(context.Background(), channel, messageIDs)
+}
+
+func (b *Bot) deleteMessagesTargetContext(ctx context.Context, channel cleanupChannelTarget, messageIDs []string) int {
 	if b.deleteChannelMessagesTargetFn != nil {
 		return b.deleteChannelMessagesTargetFn(channel, messageIDs)
 	}
@@ -1642,7 +1652,7 @@ func (b *Bot) deleteMessagesTarget(channel cleanupChannelTarget, messageIDs []st
 		return b.deleteChannelMessagesFn(channel.ID, messageIDs)
 	}
 
-	results := b.deleteMessagesDetailedTarget(channel, messageIDs)
+	results := b.deleteMessagesDetailedTargetContext(ctx, channel, messageIDs)
 	deleted := 0
 	for _, result := range results {
 		if result.outcome == messageDeleteOutcomeDeleted || result.outcome == messageDeleteOutcomeUnknown {
@@ -1681,6 +1691,10 @@ func (b *Bot) deleteChannelMessagesDetailedTarget(channel cleanupChannelTarget, 
 }
 
 func (b *Bot) deleteMessagesDetailedTarget(channel cleanupChannelTarget, messageIDs []string) []messageDeleteResult {
+	return b.deleteMessagesDetailedTargetContext(context.Background(), channel, messageIDs)
+}
+
+func (b *Bot) deleteMessagesDetailedTargetContext(ctx context.Context, channel cleanupChannelTarget, messageIDs []string) []messageDeleteResult {
 	if len(messageIDs) == 0 {
 		return nil
 	}
@@ -1704,7 +1718,9 @@ func (b *Bot) deleteMessagesDetailedTarget(channel cleanupChannelTarget, message
 				logger.Warn("Failed to delete message: %v", result.err)
 			}
 			results = append(results, result)
-			time.Sleep(SingleDeleteSleep)
+			if !waitForCleanupRetry(ctx, SingleDeleteSleep) {
+				return results
+			}
 		}
 		return results
 	}

@@ -5676,6 +5676,7 @@ func TestHandleImmediateCleanupReportsDeletedAllMessages(t *testing.T) {
 	}
 
 	b.handleImmediateCleanupTargetHandle(commandInteractionHandle{}, newCleanupChannelTarget(channel), "전체")
+	waitForBackgroundWork(t, b)
 
 	if title != "✅ general 채널 청소 완료" {
 		t.Fatalf("unexpected immediate cleanup title: %q", title)
@@ -5705,6 +5706,7 @@ func TestHandleImmediateCleanupAcceptsAllAliasForFullDelete(t *testing.T) {
 	}
 
 	b.handleImmediateCleanupTargetHandle(commandInteractionHandle{}, newCleanupChannelTarget(channel), "all")
+	waitForBackgroundWork(t, b)
 
 	if title != "✅ general 채널 청소 완료" {
 		t.Fatalf("unexpected immediate cleanup title for all alias: %q", title)
@@ -5734,6 +5736,7 @@ func TestHandleImmediateCleanupFormatsUnitlessMinutesInFollowup(t *testing.T) {
 	}
 
 	b.handleImmediateCleanupTargetHandle(commandInteractionHandle{}, newCleanupChannelTarget(channel), "10")
+	waitForBackgroundWork(t, b)
 
 	if title != "✅ general 채널 청소 완료" {
 		t.Fatalf("unexpected immediate cleanup title for unitless time: %q", title)
@@ -5771,7 +5774,7 @@ func TestExecuteImmediateCleanupUsesHooksAndDurationFilter(t *testing.T) {
 	}
 
 	duration := time.Hour
-	deleted, err := b.executeImmediateCleanupTarget(newCleanupChannelTarget(channel), &duration)
+	deleted, err := b.executeImmediateCleanupTarget(context.Background(), newCleanupChannelTarget(channel), &duration)
 	if err != nil {
 		t.Fatalf("executeImmediateCleanup returned error: %v", err)
 	}
@@ -5799,7 +5802,7 @@ func TestExecuteImmediateCleanupReturnsFetchError(t *testing.T) {
 		return nil, fmt.Errorf("discord unavailable")
 	}
 
-	deleted, err := b.executeImmediateCleanupTarget(newCleanupChannelTarget(channel), nil)
+	deleted, err := b.executeImmediateCleanupTarget(context.Background(), newCleanupChannelTarget(channel), nil)
 	if err == nil {
 		t.Fatal("expected fetch error")
 	}
@@ -5914,6 +5917,7 @@ func TestHandleReadyEventLoadsPersistentDataEvenWhenRegisterCommandsFails(t *tes
 	}
 
 	b.handleReadyEvent("poolbot", "app-1", 0)
+	waitForBackgroundWork(t, b)
 
 	if registerCalls != 1 {
 		t.Fatalf("expected 1 register call, got %d", registerCalls)
