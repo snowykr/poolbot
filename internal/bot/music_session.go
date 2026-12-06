@@ -2,6 +2,7 @@ package bot
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -44,12 +45,14 @@ func (l musicSessionVoiceLifecycle) Join(ctx context.Context, guildID, channelID
 	return musicSessionVoiceConnection{voiceConnection: conn}, nil
 }
 
+var errMusicVoiceJoin = errors.New("music voice join")
+
 func joinMusicVoice(ctx context.Context, adapter voiceAdapter, guildID, channelID string, timeout time.Duration) (voiceConnection, error) {
 	joinCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	conn, err := adapter.Join(joinCtx, guildID, channelID, false, false)
 	if err != nil {
-		return nil, fmt.Errorf("music voice join: %w", err)
+		return nil, fmt.Errorf("%w: %w", errMusicVoiceJoin, err)
 	}
 	return conn, nil
 }
