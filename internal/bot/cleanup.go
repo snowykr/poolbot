@@ -710,6 +710,10 @@ func (b *Bot) persistedActivityIsStillNewest(ctx context.Context, channel cleanu
 		if missedActivity == nil || !missedActivity.After(*task.armedAt) {
 			return true
 		}
+		if ctx.Err() != nil {
+			b.discardCurrentCleanupTask(taskKey, task)
+			return false
+		}
 
 		if err := b.refreshInactiveLastActivity(channel.GuildID, channel.ID, missedActivity); err != nil {
 			logger.Warn("Retrying inactive cleanup restore for channel %s after last activity update failed: %v", channel.Name, err)
@@ -2094,6 +2098,9 @@ func (b *Bot) stopCleanupTask(guildID, channelID string) (err error) {
 		b.endCleanupStop(taskKey)
 		if err != nil && snapshotObserved {
 			b.maybeRestoreCleanupRuntimeAfterStopFailure(guildID, channelID, taskKey, observedTask, snapshot)
+		}
+		if err == nil {
+			b.supersedeCleanupRecoveryBackoff(guildID, channelID)
 		}
 	}()
 

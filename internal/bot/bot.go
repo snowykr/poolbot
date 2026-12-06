@@ -84,6 +84,9 @@ type inactiveStartupRestoreSnapshot struct {
 type inactiveStartupRestoreState struct {
 	active  inactiveStartupRestoreSnapshot
 	pending *inactiveStartupRestoreSnapshot
+
+	activeCtx       context.Context
+	supersedeActive context.CancelFunc
 }
 
 type messageCreateRecoverySnapshot struct {
@@ -120,6 +123,9 @@ type timerQueueRecoveryState struct {
 	wakeRetry      context.CancelFunc
 	wakeRetryAfter time.Time
 	wokenByMessage bool
+
+	messageWakesRetry      bool
+	supersededWhileRunning bool
 }
 
 type timerQueueRecoveryOutcome int
@@ -5516,10 +5522,60 @@ func (b *Bot) startInactiveStartupRestore(taskKey, guildID, channelID string, sn
 		return
 	}
 
+	restoreCtx := b.activeInactiveStartupRestoreContext(taskKey)
 	go func(snapshot inactiveStartupRestoreSnapshot) {
-		b.runInactiveStartupRestore(b.backgroundContext(), guildID, channelID, snapshot.interval, snapshot.lastActivity, snapshot.generation)
+		b.runInactiveStartupRestore(restoreCtx, guildID, channelID, snapshot.interval, snapshot.lastActivity, snapshot.generation)
 		b.completeInactiveStartupRestore(taskKey, guildID, channelID)
 	}(snapshot)
+}
+
+func (b *Bot) activeInactiveStartupRestoreContext(taskKey string) context.Context {
+	b.inactiveStartupRestoresMux.Lock()
+	defer b.inactiveStartupRestoresMux.Unlock()
+
+	if state := b.inactiveStartupRestores[taskKey]; state != nil && state.activeCtx != nil {
+		return state.activeCtx
+	}
+	return b.backgroundContext()
+}
+
+func (s *inactiveStartupRestoreState) activate(parent context.Context, snapshot inactiveStartupRestoreSnapshot) {
+	s.endActive()
+	s.active = snapshot
+	s.pending = nil
+	s.activeCtx, s.supersedeActive = context.WithCancel(parent)
+}
+
+func (s *inactiveStartupRestoreState) endActive() {
+	if s.supersedeActive != nil {
+		s.supersedeActive()
+	}
+}
+
+func (b *Bot) endInactiveStartupRestoreIfConfigMovedOn(taskKey, guildID, channelID string) {
+	if b.getChannelConfigFn == nil && b.db == nil {
+		return
+	}
+
+	b.inactiveStartupRestoresMux.Lock()
+	state := b.inactiveStartupRestores[taskKey]
+	if state == nil || state.activeCtx == nil {
+		b.inactiveStartupRestoresMux.Unlock()
+		return
+	}
+	snapshot, observedCtx := state.active, state.activeCtx
+	b.inactiveStartupRestoresMux.Unlock()
+
+	stillCurrent, err := b.persistedInactiveCleanupConfigMatches(guildID, channelID, snapshot.interval, snapshot.lastActivity, snapshot.generation)
+	if err != nil || stillCurrent {
+		return
+	}
+
+	b.inactiveStartupRestoresMux.Lock()
+	defer b.inactiveStartupRestoresMux.Unlock()
+	if state := b.inactiveStartupRestores[taskKey]; state != nil && state.activeCtx == observedCtx {
+		state.endActive()
+	}
 }
 
 func (b *Bot) tryBeginInactiveStartupRestore(taskKey string, snapshot inactiveStartupRestoreSnapshot) bool {
@@ -5531,7 +5587,9 @@ func (b *Bot) tryBeginInactiveStartupRestore(taskKey string, snapshot inactiveSt
 	}
 	state, exists := b.inactiveStartupRestores[taskKey]
 	if !exists {
-		b.inactiveStartupRestores[taskKey] = &inactiveStartupRestoreState{active: snapshot}
+		state = &inactiveStartupRestoreState{}
+		state.activate(b.backgroundContext(), snapshot)
+		b.inactiveStartupRestores[taskKey] = state
 		return true
 	}
 	if state.active.equal(snapshot) {
@@ -5547,6 +5605,7 @@ func (b *Bot) tryBeginInactiveStartupRestore(taskKey string, snapshot inactiveSt
 
 	pending := snapshot
 	state.pending = &pending
+	state.endActive()
 	return false
 }
 
@@ -5575,11 +5634,11 @@ func (b *Bot) finishInactiveStartupRestore(taskKey string) *inactiveStartupResto
 	}
 	if state.pending != nil {
 		nextSnapshot := *state.pending
-		state.active = nextSnapshot
-		state.pending = nil
+		state.activate(b.backgroundContext(), nextSnapshot)
 		return &nextSnapshot
 	}
 
+	state.endActive()
 	delete(b.inactiveStartupRestores, taskKey)
 	return nil
 }
@@ -5752,7 +5811,7 @@ func (b *Bot) runInactiveStartupRestore(ctx context.Context, guildID, channelID 
 			}
 		}
 
-		if b.restoreInactiveCleanupRuntimeIfMissingTarget(ctx, channel, config.Interval, config.LastActivity, config.ConfigGeneration) {
+		if b.restoreInactiveCleanupRuntimeIfMissingTarget(b.backgroundContext(), channel, config.Interval, config.LastActivity, config.ConfigGeneration) {
 			logger.Info("Restored inactive cleanup task for channel %s", channel.Name)
 			return
 		}
@@ -5827,7 +5886,7 @@ func (b *Bot) armSuspendedInactiveCleanupFromMissedActivity(ctx context.Context,
 			}
 			continue
 		}
-		if missedActivity == nil {
+		if missedActivity == nil || ctx.Err() != nil {
 			return
 		}
 
@@ -6066,6 +6125,7 @@ func (b *Bot) finishTimerQueueRecovery(taskKey string) bool {
 		state.pending = false
 		state.failures = 0
 		state.wokenByMessage = false
+		state.supersededWhileRunning = false
 		return true
 	}
 
@@ -6105,10 +6165,17 @@ func (b *Bot) nextTimerQueueRecoveryRetryDelay(taskKey string, wake context.Canc
 		return 0, false
 	}
 
+	if state.supersededWhileRunning {
+		state.supersededWhileRunning = false
+		wake()
+		return 0, true
+	}
+
 	delay := computeTimerRetryDelay(state.failures)
 	state.failures++
-	if wakeOnChannelMessage && !state.wokenByMessage {
-		state.wakeRetry = wake
+	state.wakeRetry = wake
+	state.messageWakesRetry = wakeOnChannelMessage && !state.wokenByMessage
+	if state.messageWakesRetry {
 		state.wakeRetryAfter = b.cleanupNow().Add(timerRetryBaseDelay)
 	}
 	return delay, true
@@ -6127,10 +6194,33 @@ func (b *Bot) wakeTimerQueueRecoveryRetryOnReceivedMessage(guildID, channelID st
 	b.timerQueueRecoveriesMux.Lock()
 	var wake context.CancelFunc
 	state := b.timerQueueRecoveries[fmt.Sprintf("%s:%s", guildID, channelID)]
-	if state != nil && state.wakeRetry != nil && !b.cleanupNow().Before(state.wakeRetryAfter) {
+	if state != nil && state.wakeRetry != nil && state.messageWakesRetry && !b.cleanupNow().Before(state.wakeRetryAfter) {
 		wake = state.wakeRetry
 		state.wakeRetry = nil
 		state.wokenByMessage = true
+	}
+	b.timerQueueRecoveriesMux.Unlock()
+
+	if wake != nil {
+		wake()
+	}
+}
+
+func (b *Bot) supersedeCleanupRecoveryBackoff(guildID, channelID string) {
+	taskKey := fmt.Sprintf("%s:%s", guildID, channelID)
+	b.restartTimerQueueRecoveryBackoff(taskKey)
+	b.endInactiveStartupRestoreIfConfigMovedOn(taskKey, guildID, channelID)
+}
+
+func (b *Bot) restartTimerQueueRecoveryBackoff(taskKey string) {
+	b.timerQueueRecoveriesMux.Lock()
+	var wake context.CancelFunc
+	if state := b.timerQueueRecoveries[taskKey]; state != nil {
+		wake = state.wakeRetry
+		state.wakeRetry = nil
+		state.failures = 0
+		state.wokenByMessage = false
+		state.supersededWhileRunning = wake == nil
 	}
 	b.timerQueueRecoveriesMux.Unlock()
 
