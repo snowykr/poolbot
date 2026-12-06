@@ -184,7 +184,10 @@ func NewManager(session Session, selfUserID string, options ...ManagerOption) (M
 	}
 	disgoOptions := []disgovoice.ManagerConfigOpt{
 		disgovoice.WithDaveSessionCreateFunc(golibdave.NewSession),
-		disgovoice.WithConnConfigOpts(disgovoice.WithConnGatewayCreateFunc(manager.newObservedGateway)),
+		disgovoice.WithConnConfigOpts(
+			disgovoice.WithConnGatewayCreateFunc(manager.newObservedGateway),
+			disgovoice.WithUDPConnCreateFunc(newMediaKeyTrackingUDPConn),
+		),
 	}
 	if manager.log != nil {
 		disgoOptions = append(disgoOptions, disgovoice.WithLogger(manager.log))
@@ -243,6 +246,7 @@ func (m *managerImpl) Join(ctx context.Context, guildID, channelID string, cfg J
 	}
 	gateway := rawConn.Gateway()
 	m.rememberGatewayTarget(gateway, parsedGuildID.String(), parsedChannelID.String())
+	m.attachGatewayTargetMediaKey(gateway, rawConn.UDP())
 	if err := rawConn.Open(ctx, parsedChannelID, cfg.Mute, cfg.Deaf); err != nil {
 		m.forgetGatewayTarget(gateway)
 		closeCtx, cancel := context.WithTimeout(context.Background(), defaultSpeakingTimeout)

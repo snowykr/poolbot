@@ -155,6 +155,35 @@ func TestGatewayCloseDuringJoinHandshakeIsNotReportedAsRecovered(t *testing.T) {
 	}
 }
 
+func TestGatewayCloseIsNotRecoveredWhenTheFreshSessionKeyCannotBeInstalled(t *testing.T) {
+	h := newGatewayCloseRecoveryHarness(t)
+	if err := h.connection.SendOpusFrame(context.Background(), []byte{0x01}); err != nil {
+		t.Fatalf("SendOpusFrame before the close returned error: %v", err)
+	}
+
+	h.udp.rejectSecretKeys(errors.New("unsupported encryption mode"))
+	h.gateway.dropConnection(errors.New("voice gateway read failed"))
+
+	select {
+	case got := <-h.observed:
+		want := observedGatewayClose{guildID: "11", voiceChannelID: "22", reconnect: false}
+		if got != want {
+			t.Fatalf("observed close = %+v, want %+v", got, want)
+		}
+	default:
+		t.Fatal("close was not reported to the observer")
+	}
+	if got := h.gateway.Status(); got != disgovoice.StatusReady {
+		t.Fatalf("gateway status after disgo reopened it = %v, want ready", got)
+	}
+	if err := h.connection.SendOpusFrame(context.Background(), []byte{0x02}); !errors.Is(err, errMediaKeyNotInstalled) {
+		t.Fatalf("SendOpusFrame with the previous session key = %v, want %v", err, errMediaKeyNotInstalled)
+	}
+	if got := trackedGatewayTargetCountForTest(h.manager); got != 0 {
+		t.Fatalf("tracked gateway targets = %d, want 0", got)
+	}
+}
+
 type observedGatewayClose struct {
 	guildID        string
 	voiceChannelID string
@@ -165,6 +194,7 @@ type gatewayCloseRecoveryHarness struct {
 	manager    *managerImpl
 	discord    *simulatedDiscordVoiceBackend
 	gateway    *scriptedVoiceGateway
+	udp        *stubUDPConn
 	connection Connection
 	observed   chan observedGatewayClose
 }
@@ -186,6 +216,7 @@ func newGatewayCloseRecoveryHarness(t *testing.T) *gatewayCloseRecoveryHarness {
 func newUnjoinedGatewayCloseRecoveryHarness(scriptGateway func(*scriptedVoiceGateway)) *gatewayCloseRecoveryHarness {
 	h := &gatewayCloseRecoveryHarness{
 		discord:  &simulatedDiscordVoiceBackend{},
+		udp:      &stubUDPConn{},
 		observed: make(chan observedGatewayClose, 4),
 	}
 	h.manager = &managerImpl{
@@ -206,7 +237,7 @@ func newUnjoinedGatewayCloseRecoveryHarness(scriptGateway func(*scriptedVoiceGat
 				return h.gateway
 			}),
 			disgovoice.WithUDPConnCreateFunc(func(godave.Session, disgovoice.SsrcLookupFunc, ...disgovoice.UDPConnConfigOpt) disgovoice.UDPConn {
-				return &stubUDPConn{}
+				return trackMediaKey(h.udp)
 			}),
 		),
 	)

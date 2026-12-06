@@ -58,6 +58,7 @@ func TestDisgoVoiceManagerObservesTrackedGatewayCloseTarget(t *testing.T) {
 	gateway := &stubVoiceGateway{}
 	manager.rememberGatewayTarget(gateway, " guild-1 ", " voice-1 ")
 	manager.attachGatewayTargetConnection(gateway, &transportConnection{})
+	manager.attachGatewayTargetMediaKey(gateway, installedMediaKeyForTest(t))
 
 	logs := captureDisgoVoiceLogsAtLevel(t, "info", func() {
 		manager.observeGatewayCloseTarget(gateway, true, errors.New("voice gateway closed: secret websocket detail"))
@@ -115,6 +116,7 @@ func TestVoiceGatewayCloseRetainsTrackedTargetAcrossReconnectCloses(t *testing.T
 	gateway := &stubVoiceGateway{}
 	manager.rememberGatewayTarget(gateway, "guild-1", "voice-1")
 	manager.attachGatewayTargetConnection(gateway, &transportConnection{})
+	manager.attachGatewayTargetMediaKey(gateway, installedMediaKeyForTest(t))
 
 	manager.observeGatewayCloseTarget(gateway, true, errors.New("first close secret detail"))
 	manager.observeGatewayCloseTarget(gateway, true, errors.New("second close secret detail"))
@@ -252,4 +254,14 @@ func trackedGatewayTargetCountForTest(manager *managerImpl) int {
 	manager.targetMu.Lock()
 	defer manager.targetMu.Unlock()
 	return len(manager.targets)
+}
+
+func installedMediaKeyForTest(t *testing.T) *mediaKeyTrackingUDPConn {
+	t.Helper()
+
+	mediaKey := trackMediaKey(&stubUDPConn{})
+	if err := mediaKey.SetSecretKey("", nil); err != nil {
+		t.Fatalf("SetSecretKey returned error: %v", err)
+	}
+	return mediaKey
 }
