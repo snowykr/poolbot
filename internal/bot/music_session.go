@@ -113,6 +113,7 @@ func (b *Bot) getMusicSessionManager() *music.SessionManager {
 			music.WithRecoverableRetryPolicy(func(guildID, voiceChannelID string) bool {
 				return !b.musicVoiceChannelHasOnlyBots(guildID, voiceChannelID)
 			}),
+			music.WithOwnVoiceChannel(b.musicBotVoiceChannel),
 		}
 		if b.playMusicTrackFn == nil {
 			options = append(options, music.WithVoiceLifecycle(musicSessionVoiceLifecycle{bot: b}, music.TrackPlayerFunc(func(ctx context.Context, conn music.VoiceConnection, track music.Track) error {
@@ -148,6 +149,8 @@ func (b *Bot) handleMusicSessionLogEvent(event music.SessionLogEvent) {
 		b.notifyMusicPlaybackFailure(event)
 	case event.Action == "play_track" && event.Outcome == "success":
 		b.discardMusicPlaybackFailureNotifierForEvent(event)
+	case event.Reason == music.SessionLogReasonRemovedFromVoiceChannel:
+		b.discardMusicPlaybackFailureNotifiersForGuild(event.GuildID)
 	}
 }
 

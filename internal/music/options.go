@@ -72,3 +72,11 @@ func WithRecoverableRetryPolicy(policy RecoverableRetryPolicy) SessionOption {
 		manager.recoverableRetryPolicy = policy
 	}
 }
+
+// WithOwnVoiceChannel lets the session tell its own voice departures from
+// external ones by asking where the music bot currently is.
+func WithOwnVoiceChannel(ownVoiceChannel OwnVoiceChannelFunc) SessionOption {
+	return func(manager *SessionManager) {
+		manager.ownVoiceChannelFn = ownVoiceChannel
+	}
+}

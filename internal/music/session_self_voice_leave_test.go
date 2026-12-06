@@ -39,7 +39,7 @@ func TestSessionSelfInitiatedVoiceLeaveIsConsumedOnceWithinGrace(t *testing.T) {
 	}{
 		{name: "playback error rejoin", firstTrackErr: plainFailure, resumedTitle: "second", leaveChannelID: "voice-1", wantConsumed: true},
 		{name: "voice transport failure retry", firstTrackErr: transportFailure, resumedTitle: "first", leaveChannelID: "voice-1", wantConsumed: false},
-		{name: "failed join", failFirstJoin: true, resumedTitle: "second", leaveChannelID: "voice-1", wantConsumed: true},
+		{name: "failed join without knowing where the bot is", failFirstJoin: true, resumedTitle: "second", leaveChannelID: "voice-1", wantConsumed: false},
 		{name: "just inside grace", firstTrackErr: plainFailure, resumedTitle: "second", leaveChannelID: "voice-1", elapsed: selfVoiceLeaveGrace - time.Nanosecond, wantConsumed: true},
 		{name: "grace elapsed", firstTrackErr: plainFailure, resumedTitle: "second", leaveChannelID: "voice-1", elapsed: selfVoiceLeaveGrace, wantConsumed: false},
 		{name: "other channel", firstTrackErr: plainFailure, resumedTitle: "second", leaveChannelID: "voice-2", wantConsumed: false},

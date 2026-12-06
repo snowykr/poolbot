@@ -33,7 +33,7 @@ func (b *Bot) stopMusicSessionIfVoiceChannelHasNoHumansHandle(handle liveVoiceSt
 	if musicBotUpdated && handle.previousChannelID == targetVoiceChannelID && handle.currentChannelID != targetVoiceChannelID {
 		logger.Info("event=%q action=%q outcome=%q reason=%q guild_id=%q target_voice_channel_id=%q", "music_session", "stop", "success", "bot_alone_disconnect", guildID, targetVoiceChannelID)
 		b.discardMusicPlaybackFailureNotifiersForGuild(guildID)
-		manager.RequestStop(guildID)
+		manager.RequestStopAfterObservedVoiceLeave(guildID)
 		return
 	}
 	if handle.previousChannelID != targetVoiceChannelID && handle.currentChannelID != targetVoiceChannelID {

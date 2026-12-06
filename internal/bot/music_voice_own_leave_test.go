@@ -14,13 +14,21 @@ type ownLeaveMusicHarness struct {
 	manager *music.SessionManager
 	started chan music.Track
 
-	mu                   sync.Mutex
-	release              map[string]chan struct{}
-	leaveDuringTeardown  bool
-	failFirstJoin        bool
-	failFirstTrackWith   error
-	failedFirstJoinOnce  sync.Once
-	failedFirstTrackOnce sync.Once
+	mu                  sync.Mutex
+	release             map[string]chan struct{}
+	leaveDuringTeardown bool
+	duringTeardown      func()
+	failFirstJoin       bool
+	holdFirstJoin       chan struct{}
+	firstJoinEntered    chan struct{}
+	failTracksWith      []error
+	failedTracks        int
+	ownVoiceChannel     music.OwnVoiceChannelFunc
+	firstJoinOnce       sync.Once
+}
+
+func musicBotInVoiceChannel(channelID string) music.OwnVoiceChannelFunc {
+	return func(string) (string, bool) { return channelID, true }
 }
 
 type ownLeaveMusicConn struct {
@@ -30,6 +38,9 @@ type ownLeaveMusicConn struct {
 func (c *ownLeaveMusicConn) GuildID() string   { return "guild-1" }
 func (c *ownLeaveMusicConn) ChannelID() string { return "voice-1" }
 func (c *ownLeaveMusicConn) Disconnect() error {
+	if c.harness.duringTeardown != nil {
+		c.harness.duringTeardown()
+	}
 	if c.harness.leaveDuringTeardown {
 		c.harness.deliverMusicBotVoiceState("voice-1", "")
 	}
@@ -51,30 +62,30 @@ func newOwnLeaveMusicHarness(t *testing.T, configure func(*ownLeaveMusicHarness)
 	}
 
 	harness := &ownLeaveMusicHarness{
-		bot:     b,
-		started: make(chan music.Track, 8),
-		release: make(map[string]chan struct{}),
+		bot:              b,
+		started:          make(chan music.Track, 8),
+		release:          make(map[string]chan struct{}),
+		firstJoinEntered: make(chan struct{}),
 	}
 	configure(harness)
 	lifecycle := music.VoiceLifecycleFunc(func(context.Context, string, string) (music.VoiceConnection, error) {
-		failed := false
-		if harness.failFirstJoin {
-			harness.failedFirstJoinOnce.Do(func() { failed = true })
-		}
-		if failed {
-			harness.deliverMusicBotVoiceState("voice-1", "")
-			return nil, errors.New("voice join timed out")
+		first := false
+		harness.firstJoinOnce.Do(func() { first = true })
+		if first {
+			close(harness.firstJoinEntered)
+			if harness.holdFirstJoin != nil {
+				<-harness.holdFirstJoin
+			}
+			if harness.failFirstJoin {
+				return nil, errors.New("voice join timed out")
+			}
 		}
 		return &ownLeaveMusicConn{harness: harness}, nil
 	})
 	player := music.TrackPlayerFunc(func(ctx context.Context, _ music.VoiceConnection, track music.Track) error {
 		harness.started <- track
-		failed := false
-		if harness.failFirstTrackWith != nil {
-			harness.failedFirstTrackOnce.Do(func() { failed = true })
-		}
-		if failed {
-			return harness.failFirstTrackWith
+		if failure := harness.nextTrackFailure(); failure != nil {
+			return failure
 		}
 		select {
 		case <-harness.releaseFor(track.Title):
@@ -83,10 +94,26 @@ func newOwnLeaveMusicHarness(t *testing.T, configure func(*ownLeaveMusicHarness)
 			return ctx.Err()
 		}
 	})
-	harness.manager = music.NewSessionManager(nil, music.WithVoiceLifecycle(lifecycle, player))
+	harness.manager = music.NewSessionManager(nil, music.WithVoiceLifecycle(lifecycle, player), music.WithLogCallback(b.handleMusicSessionLogEvent), music.WithOwnVoiceChannel(func(guildID string) (string, bool) {
+		if harness.ownVoiceChannel == nil {
+			return "", false
+		}
+		return harness.ownVoiceChannel(guildID)
+	}))
 	b.musicSessionManager = harness.manager
 	t.Cleanup(harness.manager.Shutdown)
 	return harness
+}
+
+func (h *ownLeaveMusicHarness) nextTrackFailure() error {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.failedTracks >= len(h.failTracksWith) {
+		return nil
+	}
+	failure := h.failTracksWith[h.failedTracks]
+	h.failedTracks++
+	return failure
 }
 
 func (h *ownLeaveMusicHarness) releaseFor(title string) chan struct{} {
@@ -123,47 +150,77 @@ func (h *ownLeaveMusicHarness) mustStart(t *testing.T, title string) {
 
 func TestMusicBotOwnLeaveAfterSelfDisconnectKeepsRemainingQueue(t *testing.T) {
 	plainFailure := errors.New("yt-dlp stream failed")
+	transportFailure := &music.RecoverableTransportPlaybackError{SentPackets: 12, ResumeMS: 240, Classification: "udp_write", Err: errors.New("udp write closed")}
 	tests := []struct {
 		name              string
 		configure         func(*ownLeaveMusicHarness)
-		resumedTitle      string
-		leaveAfterResumed bool
+		startsBeforeLeave []string
+		leaveAfterStarts  bool
+		remainingStarts   []string
 	}{
 		{
 			name: "leave arrives before rejoin after failed track",
 			configure: func(h *ownLeaveMusicHarness) {
-				h.failFirstTrackWith = plainFailure
+				h.failTracksWith = []error{plainFailure}
 				h.leaveDuringTeardown = true
 			},
-			resumedTitle: "good-1",
+			startsBeforeLeave: []string{"bad", "good-1"},
+			remainingStarts:   []string{"good-2"},
 		},
 		{
 			name:              "leave arrives after rejoin after failed track",
-			configure:         func(h *ownLeaveMusicHarness) { h.failFirstTrackWith = plainFailure },
-			resumedTitle:      "good-1",
-			leaveAfterResumed: true,
+			configure:         func(h *ownLeaveMusicHarness) { h.failTracksWith = []error{plainFailure} },
+			startsBeforeLeave: []string{"bad", "good-1"},
+			leaveAfterStarts:  true,
+			remainingStarts:   []string{"good-2"},
 		},
 		{
-			name:         "leave from a failed join that closed its own connection",
-			configure:    func(h *ownLeaveMusicHarness) { h.failFirstJoin = true },
-			resumedTitle: "good-1",
+			name: "leave from a failed join after the bot reached the channel",
+			configure: func(h *ownLeaveMusicHarness) {
+				h.failFirstJoin = true
+				h.ownVoiceChannel = musicBotInVoiceChannel("voice-1")
+			},
+			startsBeforeLeave: []string{"good-1"},
+			leaveAfterStarts:  true,
+			remainingStarts:   []string{"good-2"},
+		},
+		{
+			name: "own leave while reconnecting after a voice transport failure",
+			configure: func(h *ownLeaveMusicHarness) {
+				h.failTracksWith = []error{transportFailure}
+				h.leaveDuringTeardown = true
+				h.ownVoiceChannel = musicBotInVoiceChannel("voice-1")
+			},
+			startsBeforeLeave: []string{"bad", "bad"},
+			remainingStarts:   []string{"good-1", "good-2"},
+		},
+		{
+			name: "own leaves after a second consecutive voice transport failure",
+			configure: func(h *ownLeaveMusicHarness) {
+				h.failTracksWith = []error{transportFailure, transportFailure}
+				h.leaveDuringTeardown = true
+				h.ownVoiceChannel = musicBotInVoiceChannel("voice-1")
+			},
+			startsBeforeLeave: []string{"bad", "bad", "good-1"},
+			remainingStarts:   []string{"good-2"},
 		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			harness := newOwnLeaveMusicHarness(t, tt.configure)
 			harness.enqueue(t, "bad", "good-1", "good-2")
-			if !harness.failFirstJoin {
-				harness.mustStart(t, "bad")
+			for _, title := range tt.startsBeforeLeave {
+				harness.mustStart(t, title)
 			}
-			harness.mustStart(t, tt.resumedTitle)
-			if tt.leaveAfterResumed {
+			if tt.leaveAfterStarts {
 				harness.deliverMusicBotVoiceState("voice-1", "")
 			}
 
-			close(harness.releaseFor(tt.resumedTitle))
-			harness.mustStart(t, "good-2")
-			close(harness.releaseFor("good-2"))
+			close(harness.releaseFor(tt.startsBeforeLeave[len(tt.startsBeforeLeave)-1]))
+			for _, title := range tt.remainingStarts {
+				harness.mustStart(t, title)
+				close(harness.releaseFor(title))
+			}
 			waitMusicSessionStopped(t, harness.manager, "guild-1", "queue drained")
 		})
 	}
@@ -184,14 +241,23 @@ func TestMusicBotExternalLeaveStopsSessionOwnedVoiceConnection(t *testing.T) {
 		},
 		{
 			name:         "moved while a self leave is still expected",
-			configure:    func(h *ownLeaveMusicHarness) { h.failFirstTrackWith = errors.New("yt-dlp stream failed") },
+			configure:    func(h *ownLeaveMusicHarness) { h.failTracksWith = []error{errors.New("yt-dlp stream failed")} },
 			resumedTitle: "good-1",
 			deliver:      func(h *ownLeaveMusicHarness) { h.deliverMusicBotVoiceState("voice-1", "voice-2") },
 		},
 		{
-			name: "leave observed while reconnecting after a voice transport failure",
+			name: "kick first seen as a voice transport failure",
 			configure: func(h *ownLeaveMusicHarness) {
-				h.failFirstTrackWith = transportFailure
+				h.failTracksWith = []error{transportFailure}
+				h.leaveDuringTeardown = true
+				h.ownVoiceChannel = musicBotInVoiceChannel("")
+			},
+			deliver: func(*ownLeaveMusicHarness) {},
+		},
+		{
+			name: "leave while reconnecting after a voice transport failure without knowing where the bot is",
+			configure: func(h *ownLeaveMusicHarness) {
+				h.failTracksWith = []error{transportFailure}
 				h.leaveDuringTeardown = true
 			},
 			deliver: func(*ownLeaveMusicHarness) {},
