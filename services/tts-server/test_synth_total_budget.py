@@ -289,7 +289,7 @@ class SlotWaitBudgetTest(unittest.IsolatedAsyncioTestCase):
         with patch.object(app, "synth_slots", app.SynthSlots(1)), patch.object(
             app, "synthesize_audio", side_effect=synthesize
         ):
-            for voice_key in ("edge-female", "gtts-ko", "cartesia-female"):
+            for voice_key in ("edge-female", "gtts-ko", "cartesia-haeun"):
                 await app.run_synthesis("안녕하세요", voice_key, 1.0, app.MEDIA_TYPE_WAV)
 
         edge_remaining, gtts_remaining, cartesia_remaining = remaining_in_worker

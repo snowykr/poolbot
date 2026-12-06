@@ -11,6 +11,7 @@ SIDECAR_DIR = Path(__file__).resolve().parent
 if str(SIDECAR_DIR) not in sys.path:
     sys.path.insert(0, str(SIDECAR_DIR))
 app = import_module("app")
+TestClient = import_module("fastapi.testclient").TestClient
 FALLBACK_RESULT = app.SynthesizeResult(b"OggS", "gtts", 0, app.MEDIA_TYPE_OGG)
 
 
@@ -67,6 +68,27 @@ class EdgeTranscodeFailureTest(unittest.TestCase):
 
                 gtts.assert_not_called()
                 self.assertFalse(app.edge_recent_failure.active())
+
+    def test_endpoint_answers_an_edge_ffmpeg_failure_as_a_provider_failure(
+        self,
+    ) -> None:
+        with patch.object(
+            app, "import_module", return_value=edge_module_returning(b"edge-mp3")
+        ), patch.object(app.subprocess, "run", side_effect=hung_ffmpeg), patch.object(
+            app, "synthesize_gtts", return_value=FALLBACK_RESULT
+        ) as gtts:
+            response = TestClient(app.app).post(
+                "/synthesize",
+                json={"text": "안녕하세요", "voice_key": "edge-female", "speed": 1.0},
+            )
+
+        gtts.assert_not_called()
+        self.assertEqual(503, response.status_code)
+        self.assertEqual(
+            {"error": "speech provider temporarily unavailable"}, response.json()
+        )
+        self.assertIn("x-poolbot-sidecar-transcode-ms", response.headers)
+        self.assertNotIn(app.FALLBACK_FROM_HEADER.lower(), response.headers)
 
     def test_empty_edge_audio_still_falls_back(self) -> None:
         with patch.object(

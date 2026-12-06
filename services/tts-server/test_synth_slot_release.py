@@ -76,7 +76,7 @@ class SynthSlotReleaseTest(unittest.IsolatedAsyncioTestCase):
             )
         )
         queued = self.start("queued behind the only worker")
-        await self.until_submitted(2)
+        await self.until_submitted(2, queued)
 
         queued.cancel()
         with self.assertRaises(asyncio.CancelledError):
