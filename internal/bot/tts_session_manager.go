@@ -70,6 +70,8 @@ type ttsSessionPlaybackControl struct {
 	guildID string
 	job     *ttsIngressJob
 
+	synthOverloadRetriesUsed int
+
 	deferredBridgeMu     sync.Mutex
 	deferredBridgeCancel context.CancelFunc
 	deferredBridgeDone   chan struct{}
