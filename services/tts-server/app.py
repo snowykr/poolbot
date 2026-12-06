@@ -19,6 +19,8 @@ import wave
 from collections import deque
 from collections.abc import Callable, Coroutine, Mapping
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Final
@@ -42,6 +44,7 @@ JSONResponse = import_module("fastapi.responses").JSONResponse
 Response = import_module("fastapi.responses").Response
 StreamingResponse = import_module("fastapi.responses").StreamingResponse
 volume_module = import_module("volume")
+GttsRequestTimeout = import_module("urllib3").Timeout
 
 if TYPE_CHECKING:
     from fastapi import Request as FastAPIRequest
@@ -160,6 +163,7 @@ FFMPEG_TIMEOUT_SECONDS = resolve_float_env(
 EDGE_SYNTH_BUDGET_SECONDS = resolve_float_env(
     "TTS_SERVER_EDGE_SYNTH_BUDGET_SECONDS", 20.0, min_exclusive=0.0
 )
+SPENT_BUDGET_REQUEST_TIMEOUT_SECONDS = 0.001
 EDGE_PROVIDER_TIMEOUT_SECONDS = min(
     resolve_float_env(
         "TTS_SERVER_EDGE_PROVIDER_TIMEOUT_SECONDS", 10.0, min_exclusive=0.0
@@ -177,8 +181,10 @@ SYNTH_MAX_CONCURRENCY = max(
     1,
     int(resolve_float_env("TTS_SERVER_SYNTH_MAX_CONCURRENCY", 8.0, min_exclusive=0.0)),
 )
-SYNTH_SLOT_WAIT_SECONDS = max(
-    0.0, resolve_float_env("TTS_SERVER_SYNTH_SLOT_WAIT_SECONDS", 3.0)
+SYNTH_SLOT_WAIT_MAX_BUDGET_SHARE = 0.25
+SYNTH_SLOT_WAIT_SECONDS = min(
+    max(0.0, resolve_float_env("TTS_SERVER_SYNTH_SLOT_WAIT_SECONDS", 3.0)),
+    EDGE_SYNTH_BUDGET_SECONDS * SYNTH_SLOT_WAIT_MAX_BUDGET_SHARE,
 )
 SYNTH_CAPACITY_RETRY_AFTER_SECONDS = 1
 CARTESIA_API_URL = "https://api.cartesia.ai/tts/bytes"
@@ -300,6 +306,40 @@ class SynthBudget:
 
     def remaining(self) -> float:
         return max(0.0, self._deadline - self._clock())
+
+
+active_synth_budget: ContextVar[SynthBudget | None] = ContextVar(
+    "active_synth_budget", default=None
+)
+
+
+@contextmanager
+def synth_budget_scope(budget: SynthBudget | None):
+    token = active_synth_budget.set(budget)
+    try:
+        yield
+    finally:
+        active_synth_budget.reset(token)
+
+
+def remaining_budget_seconds() -> float:
+    budget = active_synth_budget.get()
+    return math.inf if budget is None else budget.remaining()
+
+
+def ffmpeg_timeout_seconds() -> float:
+    return min(FFMPEG_TIMEOUT_SECONDS, remaining_budget_seconds())
+
+
+def gtts_request_timeout() -> object:
+    remaining_seconds = remaining_budget_seconds()
+    return GttsRequestTimeout(
+        total=None
+        if math.isinf(remaining_seconds)
+        else max(remaining_seconds, SPENT_BUDGET_REQUEST_TIMEOUT_SECONDS),
+        connect=GTTS_TIMEOUT[0],
+        read=GTTS_TIMEOUT[1],
+    )
 
 
 class RecentFailureMemory:
@@ -626,7 +666,7 @@ def decode_audio_probe_wav(audio: bytes, content_type: str) -> bytes:
             check=True,
             input=audio,
             capture_output=True,
-            timeout=FFMPEG_TIMEOUT_SECONDS,
+            timeout=ffmpeg_timeout_seconds(),
         )
     except subprocess.CalledProcessError as exc:
         stderr = exc.stderr.decode("utf-8", errors="ignore").strip()
@@ -792,7 +832,7 @@ def transcode_wav_bytes(
             check=True,
             input=wav_audio,
             capture_output=True,
-            timeout=FFMPEG_TIMEOUT_SECONDS,
+            timeout=ffmpeg_timeout_seconds(),
         )
     except subprocess.CalledProcessError as exc:
         stderr = exc.stderr.decode("utf-8", errors="ignore").strip()
@@ -1015,7 +1055,7 @@ def transcode_mp3_bytes(
             check=True,
             input=mp3_audio,
             capture_output=True,
-            timeout=FFMPEG_TIMEOUT_SECONDS,
+            timeout=ffmpeg_timeout_seconds(),
         )
         audio = completed.stdout
         if content_type == MEDIA_TYPE_WAV:
@@ -1078,7 +1118,8 @@ def synthesize_edge(
                 rate=edge_rate_for_speed(speed),
             )
             run_without_joining_executor_threads(
-                communicate.save(str(mp3_path)), EDGE_PROVIDER_TIMEOUT_SECONDS
+                communicate.save(str(mp3_path)),
+                min(EDGE_PROVIDER_TIMEOUT_SECONDS, remaining_budget_seconds()),
             )
         except Exception as exc:
             rejection = provider_rejection_error("edge", exc)
@@ -1127,20 +1168,21 @@ def render_gtts_ogg(mp3_audio: bytes) -> SynthesizeResult:
     )
 
 
-def synthesize_gtts(
-    text: str, content_type: str, timeout: tuple[float, float] = GTTS_TIMEOUT
-) -> SynthesizeResult:
+def synthesize_gtts(text: str, content_type: str) -> SynthesizeResult:
     gTTS = import_module("gtts").gTTS
 
     buffer = io.BytesIO()
     try:
-        gTTS(
+        speech = gTTS(
             text=text,
             lang=GTTS_LANGUAGE,
             tld=GTTS_TLD,
-            timeout=timeout,
+            timeout=gtts_request_timeout(),
             lang_check=False,
-        ).write_to_fp(buffer)
+        )
+        for audio_part in speech.stream():
+            buffer.write(audio_part)
+            speech.timeout = gtts_request_timeout()
     except Exception as exc:
         rejection = provider_rejection_error("gtts", exc)
         if rejection is not None:
@@ -1519,15 +1561,12 @@ def synthesize_audio(
     voice_key: str,
     speed: float,
     content_type: str = MEDIA_TYPE_WAV,
-    *,
-    edge_budget: SynthBudget | None = None,
 ) -> SynthesizeResult:
     if voice_key == GTTS_VOICE_KEY:
         return synthesize_gtts(text=text, content_type=content_type)
 
     edge_voice = EDGE_VOICE_KEYS.get(voice_key)
     if edge_voice is not None:
-        budget = edge_budget or SynthBudget(EDGE_SYNTH_BUDGET_SECONDS)
         try:
             result = synthesize_edge(
                 text=text, edge_voice=edge_voice, speed=speed, content_type=content_type
@@ -1538,8 +1577,7 @@ def synthesize_audio(
             raise
         except ProviderFailureError as exc:
             edge_recent_failure.record_failure()
-            remaining_seconds = budget.remaining()
-            fallback_skipped = remaining_seconds <= 0.0
+            fallback_skipped = remaining_budget_seconds() <= 0.0
             log_sidecar_diagnostic(
                 logging.WARNING,
                 "edge_fallback_skipped" if fallback_skipped else "edge_fallback",
@@ -1555,14 +1593,7 @@ def synthesize_audio(
             if fallback_skipped:
                 raise
             return replace(
-                synthesize_gtts(
-                    text=text,
-                    content_type=content_type,
-                    timeout=(
-                        min(GTTS_TIMEOUT[0], remaining_seconds),
-                        min(GTTS_TIMEOUT[1], remaining_seconds),
-                    ),
-                ),
+                synthesize_gtts(text=text, content_type=content_type),
                 fallback_from=EDGE_PROVIDER_NAME,
             )
 
@@ -1687,16 +1718,28 @@ synth_executor = ThreadPoolExecutor(
 
 
 async def run_synthesis(
-    text: str, voice_key: str, speed: float, content_type: str
+    text: str,
+    voice_key: str,
+    speed: float,
+    content_type: str,
+    budget: SynthBudget | None = None,
 ) -> SynthesizeResult:
+    request_budget = budget
+    if request_budget is None and voice_key in EDGE_VOICE_KEYS:
+        request_budget = SynthBudget(EDGE_SYNTH_BUDGET_SECONDS)
+    slot_wait_seconds = SYNTH_SLOT_WAIT_SECONDS
+    if request_budget is not None:
+        slot_wait_seconds = min(slot_wait_seconds, request_budget.remaining())
     slots = synth_slots
-    if not await slots.acquire(SYNTH_SLOT_WAIT_SECONDS):
+    if not await slots.acquire(slot_wait_seconds):
         raise SynthCapacityError("synthesis capacity exhausted")
 
+    def synthesize_within_budget() -> SynthesizeResult:
+        with synth_budget_scope(request_budget):
+            return synthesize_audio(text, voice_key, speed, content_type)
+
     try:
-        admitted = synth_executor.submit(
-            synthesize_audio, text, voice_key, speed, content_type
-        )
+        admitted = synth_executor.submit(synthesize_within_budget)
     except BaseException:
         slots.release()
         raise

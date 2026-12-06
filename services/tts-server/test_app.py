@@ -12,7 +12,7 @@ import urllib.request
 import wave
 from importlib import import_module
 from pathlib import Path
-from unittest.mock import ANY, MagicMock, patch
+from unittest.mock import MagicMock, patch
 
 
 app_module = import_module("app")
@@ -347,7 +347,7 @@ class AppUnitTest(unittest.TestCase):
             content_type=app_module.MEDIA_TYPE_WAV,
         )
         gtts_mock.assert_called_once_with(
-            text=TEST_TEXT, content_type=app_module.MEDIA_TYPE_WAV, timeout=ANY
+            text=TEST_TEXT, content_type=app_module.MEDIA_TYPE_WAV
         )
 
     def test_synthesize_audio_does_not_fallback_on_local_configuration_error(
@@ -371,9 +371,9 @@ class AppUnitTest(unittest.TestCase):
             def __init__(self, **kwargs: object) -> None:
                 self.kwargs = kwargs
 
-            def write_to_fp(self, buffer: io.BytesIO) -> None:
-                calls.append("write_to_fp")
-                buffer.write(b"raw-mp3")
+            def stream(self):
+                calls.append("stream")
+                yield b"raw-mp3"
 
         def fake_import_module(name: str):
             self.assertEqual("gtts", name)
@@ -418,7 +418,7 @@ class AppUnitTest(unittest.TestCase):
         self.assertEqual(13, result.sidecar_transcode_ms)
         self.assertEqual(24, result.first_audible_ms)
         self.assertEqual(2, result.initial_low_energy_frames)
-        self.assertEqual(["write_to_fp", "transcode", "leading", "trailing"], calls)
+        self.assertEqual(["stream", "transcode", "leading", "trailing"], calls)
 
     def test_synthesize_edge_trims_leading_then_trailing_audio(self) -> None:
         calls: list[str] = []
@@ -486,7 +486,7 @@ class AppUnitTest(unittest.TestCase):
             def __init__(self, **_kwargs: object) -> None:
                 pass
 
-            def write_to_fp(self, _buffer: io.BytesIO) -> None:
+            def stream(self):
                 raise build_gtts_error(
                     status_code=400,
                     reason="Bad Request",
@@ -510,7 +510,7 @@ class AppUnitTest(unittest.TestCase):
             def __init__(self, **_kwargs: object) -> None:
                 pass
 
-            def write_to_fp(self, _buffer: io.BytesIO) -> None:
+            def stream(self):
                 raise build_gtts_error(
                     status_code=403,
                     reason="Forbidden",
@@ -582,7 +582,7 @@ class AppUnitTest(unittest.TestCase):
             def __init__(self, **_kwargs: object) -> None:
                 pass
 
-            def write_to_fp(self, _buffer: io.BytesIO) -> None:
+            def stream(self):
                 raise build_gtts_error(
                     status_code=400,
                     reason="Bad Request",

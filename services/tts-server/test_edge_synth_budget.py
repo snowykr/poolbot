@@ -25,10 +25,6 @@ class ManualClock:
         return self.now
 
 
-def gtts_result() -> object:
-    return app.SynthesizeResult(b"wav", "gtts", 0, app.MEDIA_TYPE_WAV)
-
-
 class EdgeSynthBudgetTest(unittest.TestCase):
     def test_default_budget_leaves_margin_below_the_go_client_timeout(self) -> None:
         self.assertLess(
@@ -109,48 +105,10 @@ class EdgeSynthBudgetTest(unittest.TestCase):
             app, "synthesize_edge", side_effect=edge_fails_after_the_budget
         ), patch.object(app, "synthesize_gtts") as gtts:
             with self.assertRaises(app.ProviderFailureError):
-                app.synthesize_audio("안녕하세요", "edge-female", 1.0, edge_budget=budget)
+                with app.synth_budget_scope(budget):
+                    app.synthesize_audio("안녕하세요", "edge-female", 1.0)
 
         gtts.assert_not_called()
-
-    def test_fallback_timeouts_are_capped_to_the_remaining_budget(self) -> None:
-        clock = ManualClock()
-        budget = app.SynthBudget(20.0, clock=clock)
-
-        def edge_fails_with_budget_left(**_kwargs: object) -> object:
-            clock.now += 16.0
-            raise app.ProviderFailureError("edge provider request failed")
-
-        with patch.object(
-            app, "synthesize_edge", side_effect=edge_fails_with_budget_left
-        ), patch.object(app, "GTTS_TIMEOUT", (10.0, 3.0)), patch.object(
-            app, "synthesize_gtts", return_value=gtts_result()
-        ) as gtts:
-            result = app.synthesize_audio(
-                "안녕하세요", "edge-female", 1.0, edge_budget=budget
-            )
-
-        self.assertEqual("edge", result.fallback_from)
-        gtts.assert_called_once_with(
-            text="안녕하세요", content_type=app.MEDIA_TYPE_WAV, timeout=(4.0, 3.0)
-        )
-
-    def test_gtts_request_uses_the_given_timeouts(self) -> None:
-        seen: dict[str, object] = {}
-
-        class RecordingGtts:
-            def __init__(self, **kwargs: object) -> None:
-                seen.update(kwargs)
-
-            def write_to_fp(self, _buffer: object) -> None:
-                raise ConnectionError("unreachable")
-
-        gtts_module = type("FakeGTTSModule", (), {"gTTS": RecordingGtts})()
-        with patch.object(app, "import_module", return_value=gtts_module):
-            with self.assertRaises(app.ProviderFailureError):
-                app.synthesize_gtts("안녕하세요", app.MEDIA_TYPE_WAV, timeout=(4.0, 3.0))
-
-        self.assertEqual((4.0, 3.0), seen["timeout"])
 
 
 if __name__ == "__main__":

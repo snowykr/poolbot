@@ -10,7 +10,7 @@ import unittest
 import wave
 from importlib import import_module
 from pathlib import Path
-from unittest.mock import ANY, AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 SIDECAR_DIR = Path(__file__).resolve().parent
 if str(SIDECAR_DIR) not in sys.path:
@@ -216,9 +216,7 @@ class CartesiaSynthesisTest(unittest.TestCase):
                     b"ogg", "gtts", 0, app.MEDIA_TYPE_OGG, fallback_from="edge"
                 ),
             )
-        gtts.assert_called_once_with(
-            text="text", content_type=app.MEDIA_TYPE_OGG, timeout=ANY
-        )
+        gtts.assert_called_once_with(text="text", content_type=app.MEDIA_TYPE_OGG)
     def test_legacy_accept_negotiates_buffered_ogg_for_edge_and_gtts(self) -> None:
         request = MagicMock(headers={"accept": "audio/ogg, audio/wav"})
         content_type = app.synth_content_type_for_voice(request, "edge-female")

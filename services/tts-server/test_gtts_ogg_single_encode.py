@@ -97,8 +97,8 @@ def synthesize_gtts_ogg(provider_bytes: bytes) -> object:
         def __init__(self, **_kwargs: object) -> None:
             pass
 
-        def write_to_fp(self, buffer: io.BytesIO) -> None:
-            buffer.write(provider_bytes)
+        def stream(self):
+            yield provider_bytes
 
     gtts_module = type("FakeGTTSModule", (), {"gTTS": FakeGtts})()
     with patch.object(app, "import_module", return_value=gtts_module), patch.object(
