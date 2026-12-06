@@ -80,6 +80,7 @@ type Bot struct {
 	fatalCh                          chan error
 	fatalOnce                        sync.Once
 	stopOnce                         sync.Once
+	backgroundWork                   backgroundWork
 	cartesiaVoiceCommandsEnabled     bool
 	cartesiaVoiceCommandsMux         sync.RWMutex
 	expiryWorkerMux                  sync.Mutex

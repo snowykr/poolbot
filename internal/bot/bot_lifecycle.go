@@ -36,6 +36,9 @@ func (b *Bot) stop() {
 		b.lifecycleCancel()
 	}
 	b.markVoiceFeatureShutdownStarted()
+	if !b.stopBackgroundWork(backgroundWorkStopTimeout) {
+		logger.Warn("event=%q outcome=%q timeout=%s", "background_work", "stop_wait_timed_out", backgroundWorkStopTimeout)
+	}
 
 	b.cleanupTasksMux.Lock()
 	tasks := make([]*CleanupTask, 0, len(b.cleanupTasks))
