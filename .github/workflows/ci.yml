@@ -185,3 +185,33 @@ jobs:
       - name: Tear down compose services
         if: always()
         run: docker compose down -v
+
+  workflow-lint:
+    name: Workflow and Shell Lint
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    env:
+      ACTIONLINT_VERSION: "1.7.12"
+      ACTIONLINT_LINUX_AMD64_SHA256: 8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Lint shell scripts with shellcheck
+        run: shellcheck scripts/*.sh
+
+      - name: Install checksum-verified actionlint
+        run: |
+          archive="actionlint_${ACTIONLINT_VERSION}_linux_amd64.tar.gz"
+          curl --fail --silent --show-error --location --retry 3 \
+            --output "${RUNNER_TEMP}/${archive}" \
+            "https://github.com/rhysd/actionlint/releases/download/v${ACTIONLINT_VERSION}/${archive}"
+          echo "${ACTIONLINT_LINUX_AMD64_SHA256}  ${RUNNER_TEMP}/${archive}" | sha256sum --check
+          tar --extract --gzip --file "${RUNNER_TEMP}/${archive}" --directory "${RUNNER_TEMP}" actionlint
+
+      - name: Lint workflows with actionlint and shellcheck
+        run: |
+          "${RUNNER_TEMP}/actionlint" -color -shellcheck "$(command -v shellcheck)" .github/workflows/*.yml
