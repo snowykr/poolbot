@@ -775,7 +775,7 @@ def legacy_bind_mount_from_inspect(
             continue
         source = Path(str(mount.get("Source", ""))).resolve()
         destination = str(mount.get("Destination", ""))
-        if source == legacy_data_dir and destination == POSTGRES_DATA_DIR:
+        if source == legacy_data_dir.resolve() and destination == POSTGRES_DATA_DIR:
             return mount
     return None
 

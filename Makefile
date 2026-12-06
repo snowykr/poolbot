@@ -140,7 +140,7 @@ migrate-legacy-db:
 
 migrate-legacy-db-verify:
 	@echo "Running legacy DB migration workflow regression checks..."
-	@$(PYTHON) -m unittest scripts.test_migrate_legacy_db
+	@$(PYTHON) -m unittest scripts.test_migrate_legacy_db scripts.test_migrate_legacy_db_gate_order
 	@echo "Legacy DB migration workflow regression checks passed"
 
 # Docker 로그
@@ -156,7 +156,7 @@ native-deps:
 
 native-deps-verify:
 	@echo "Verifying native dependency setup wiring..."
-	@$(PYTHON) -m unittest scripts.test_native_dependency_setup
+	@$(PYTHON) -m unittest scripts.test_native_dependency_setup scripts.test_install_libdave_extraction
 	@echo "Native dependency setup wiring verified"
 
 # 의존성 다운로드

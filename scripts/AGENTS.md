@@ -8,8 +8,8 @@
 
 | Task | Location | Notes |
 | --- | --- | --- |
-| Native libdave | `install_libdave.sh`, `test_native_dependency_setup.py` | Checksum-pinned prebuilt path plus source-build fallback. |
-| Legacy DB migration | `migrate_legacy_db.py`, `test_migrate_legacy_db.py` | Moves old bind-mount PostgreSQL data into the named-volume target. |
+| Native libdave | `install_libdave.sh`, `test_native_dependency_setup.py`, `test_install_libdave_extraction.py` | Checksum-pinned prebuilt path plus source-build fallback. An existing install is reused only when its version matches the pin and the library file exists. |
+| Legacy DB migration | `migrate_legacy_db.py`, `test_migrate_legacy_db.py`, `test_migrate_legacy_db_gate_order.py` | Moves old bind-mount PostgreSQL data into the named-volume target. Gates that can refuse run before any container is stopped; an overwrite dumps the target first and resets and restores in one transaction. |
 | Latency gates | `tts_latency_gate.py`, `tts_latency_harness_verification.py`, `test_tts_latency_harness_verification.py` | Writes `.sisyphus/evidence` artifacts and validates expected gate decisions. |
 
 ## CONVENTIONS
@@ -32,8 +32,8 @@
 ## TESTS
 
 ```bash
-python -m unittest scripts.test_native_dependency_setup
-python -m unittest scripts.test_migrate_legacy_db
+python -m unittest scripts.test_native_dependency_setup scripts.test_install_libdave_extraction
+python -m unittest scripts.test_migrate_legacy_db scripts.test_migrate_legacy_db_gate_order
 python -m unittest scripts.test_tts_latency_harness_verification
 make native-deps-verify
 make migrate-legacy-db-verify
