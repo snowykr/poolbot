@@ -12,7 +12,7 @@ go.work
 
 vendor/
 
-poolbot
+/poolbot
 
 data/
 
