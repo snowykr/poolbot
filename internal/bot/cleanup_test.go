@@ -2345,6 +2345,11 @@ func TestStopCleanupTaskDoesNotCancelReplacementTask(t *testing.T) {
 		if guildID != channel.GuildID || channelID != channel.ID {
 			return nil, fmt.Errorf("unexpected config lookup: %s/%s", guildID, channelID)
 		}
+		select {
+		case <-replacementClaimed:
+			return &models.Channel{GuildID: guildID, ChannelID: channelID, Enabled: true, Option: CleanupModeTimer, Interval: 600, ConfigGeneration: 2}, nil
+		default:
+		}
 		return &models.Channel{
 			GuildID:      guildID,
 			ChannelID:    channelID,
@@ -2470,8 +2475,8 @@ func TestStopCleanupTaskDoesNotCancelReplacementTask(t *testing.T) {
 
 	select {
 	case err := <-errCh:
-		if err != nil {
-			t.Fatalf("expected stopCleanupTask to return nil after config delete resumed, got %v", err)
+		if !stdErrors.Is(err, errCleanupConfigSurvivedStop) {
+			t.Fatalf("expected stopCleanupTask to report the surviving replacement config after config delete resumed, got %v", err)
 		}
 	case <-time.After(time.Second):
 		t.Fatal("expected stopCleanupTask to return after config delete resumed")

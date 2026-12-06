@@ -4951,37 +4951,29 @@ func (b *Bot) deleteOverdueTimerMessagesForConfigTarget(channel cleanupChannelTa
 	if b.deleteChannelMessagesDetailedTargetFn != nil || b.deleteChannelMessagesDetailedFn != nil {
 		return verifyOverdueTimerDeleteResults(overdueIDs, b.deleteChannelMessagesDetailedTarget(channel, overdueIDs))
 	}
-	if b.resolveDiscordRuntime() != nil && len(overdueIDs) > 1 {
-		err := b.bulkDeleteMessagesTarget(channel, overdueIDs)
-		if err == nil {
-			return nil
-		}
-		logger.Warn("Failed to bulk delete overdue timer messages for channel %s, falling back to individual deletion: %v", config.ChannelID, err)
-		return b.deleteOverdueTimerMessagesIndividuallyTarget(channel, config, overdueIDs, expectedInterval, expectedGeneration, true)
+
+	report, err := b.executeMessageDeletes(channel, overdueIDs, singleMessageDeletePolicy{
+		continueBefore: func(messageID string) (bool, error) {
+			matches, err := b.validateExpectedTimerCleanupConfigForBackfill(config.GuildID, config.ChannelID, expectedInterval, expectedGeneration)
+			if err != nil {
+				return false, fmt.Errorf("failed to verify timer cleanup config before deleting overdue timer message %s for channel %s: %w", messageID, config.ChannelID, err)
+			}
+			return matches, nil
+		},
+		stopAfterFailure: true,
+	})
+	if err != nil {
+		return err
+	}
+	if report.channelErr != nil {
+		return fmt.Errorf("failed to delete overdue timer messages for channel %s: %w", config.ChannelID, report.channelErr)
 	}
 
-	return b.deleteOverdueTimerMessagesIndividuallyTarget(channel, config, overdueIDs, expectedInterval, expectedGeneration, false)
-}
-
-func (b *Bot) deleteOverdueTimerMessagesIndividuallyTarget(channel cleanupChannelTarget, config *models.Channel, overdueIDs []string, expectedInterval int, expectedGeneration int64, sleepBetweenDeletes bool) error {
-	for i, messageID := range overdueIDs {
-		matches, err := b.validateExpectedTimerCleanupConfigForBackfill(config.GuildID, config.ChannelID, expectedInterval, expectedGeneration)
-		if err != nil {
-			return fmt.Errorf("failed to verify timer cleanup config before deleting overdue timer message %s for channel %s: %w", messageID, config.ChannelID, err)
-		}
-		if !matches {
-			return nil
-		}
-
-		if err := verifyOverdueTimerDeleteResults([]string{messageID}, []messageDeleteResult{b.deleteSingleMessageDetailedTarget(channel, messageID)}); err != nil {
-			return err
-		}
-		if sleepBetweenDeletes && i < len(overdueIDs)-1 {
-			time.Sleep(SingleDeleteSleep)
-		}
+	attemptedIDs := make([]string, 0, len(report.results))
+	for _, result := range report.results {
+		attemptedIDs = append(attemptedIDs, result.messageID)
 	}
-
-	return nil
+	return verifyOverdueTimerDeleteResults(attemptedIDs, report.results)
 }
 
 func verifyOverdueTimerDeleteResults(overdueIDs []string, results []messageDeleteResult) error {

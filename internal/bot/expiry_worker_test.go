@@ -645,12 +645,15 @@ func TestExpiryWorkerDeletesDueRows(t *testing.T) {
 	b := newTestBot()
 	b.cleanupNowFn = func() time.Time { return now }
 
+	firstChannelOneID := snowflakeID(now.Add(-13 * time.Second))
+	secondChannelOneID := snowflakeID(now.Add(-12 * time.Second))
+	channelTwoID := snowflakeID(now.Add(-11 * time.Second))
 	leaseTokenA := "lease-a"
 	leaseTokenB := "lease-b"
 	claimed := []*models.MessageExpiry{
-		{ID: 1, ChannelID: "channel-2", MessageID: "201", ExpiresAt: now.Add(-time.Second), Attempts: 1, LeaseToken: &leaseTokenB},
-		{ID: 2, ChannelID: "channel-1", MessageID: "101", ExpiresAt: now.Add(-3 * time.Second), Attempts: 1, LeaseToken: &leaseTokenA},
-		{ID: 3, ChannelID: "channel-1", MessageID: "102", ExpiresAt: now.Add(-2 * time.Second), Attempts: 1, LeaseToken: &leaseTokenA},
+		{ID: 1, ChannelID: "channel-2", MessageID: channelTwoID, ExpiresAt: now.Add(-time.Second), Attempts: 1, LeaseToken: &leaseTokenB},
+		{ID: 2, ChannelID: "channel-1", MessageID: firstChannelOneID, ExpiresAt: now.Add(-3 * time.Second), Attempts: 1, LeaseToken: &leaseTokenA},
+		{ID: 3, ChannelID: "channel-1", MessageID: secondChannelOneID, ExpiresAt: now.Add(-2 * time.Second), Attempts: 1, LeaseToken: &leaseTokenA},
 	}
 
 	var deleteCalls []struct {
@@ -698,10 +701,10 @@ func TestExpiryWorkerDeletesDueRows(t *testing.T) {
 	if len(deleteCalls) != 2 {
 		t.Fatalf("expected 2 grouped delete calls, got %d", len(deleteCalls))
 	}
-	if deleteCalls[0].channelID != "channel-1" || len(deleteCalls[0].messageIDs) != 2 || deleteCalls[0].messageIDs[0] != "101" || deleteCalls[0].messageIDs[1] != "102" {
+	if deleteCalls[0].channelID != "channel-1" || len(deleteCalls[0].messageIDs) != 2 || deleteCalls[0].messageIDs[0] != firstChannelOneID || deleteCalls[0].messageIDs[1] != secondChannelOneID {
 		t.Fatalf("expected first delete call to batch channel-1 messages in expiry order, got %+v", deleteCalls[0])
 	}
-	if deleteCalls[1].channelID != "channel-2" || len(deleteCalls[1].messageIDs) != 1 || deleteCalls[1].messageIDs[0] != "201" {
+	if deleteCalls[1].channelID != "channel-2" || len(deleteCalls[1].messageIDs) != 1 || deleteCalls[1].messageIDs[0] != channelTwoID {
 		t.Fatalf("expected second delete call to target channel-2, got %+v", deleteCalls[1])
 	}
 	if len(finalized) != 2 {
@@ -720,7 +723,7 @@ func TestExpiryWorkerDeletesDueRowsInBatchesOf100(t *testing.T) {
 		claimed = append(claimed, &models.MessageExpiry{
 			ID:         int64(i + 1),
 			ChannelID:  "channel-1",
-			MessageID:  fmt.Sprintf("msg-%03d", i+1),
+			MessageID:  snowflakeID(now.Add(-time.Duration(i+1) * time.Second)),
 			ExpiresAt:  now.Add(-time.Duration(i+1) * time.Second),
 			Attempts:   1,
 			LeaseToken: &leaseToken,
@@ -1393,10 +1396,12 @@ func TestExpiryWorkerDeleteBatchPrefersTargetAwareBulkDeleteHook(t *testing.T) {
 	now := normalizeTimestamp(time.Date(2026, time.March, 28, 12, 56, 45, 0, time.UTC))
 	b := newTestBot()
 	b.cleanupNowFn = func() time.Time { return now }
+	firstID := snowflakeID(now.Add(-12 * time.Second))
+	secondID := snowflakeID(now.Add(-11 * time.Second))
 	leaseToken := "lease-a"
 	claimed := []*models.MessageExpiry{
-		{ID: 1, GuildID: "guild-1", ChannelID: "channel-1", MessageID: "101", ExpiresAt: now.Add(-2 * time.Second), Attempts: 1, LeaseToken: &leaseToken},
-		{ID: 2, GuildID: "guild-1", ChannelID: "channel-1", MessageID: "102", ExpiresAt: now.Add(-time.Second), Attempts: 1, LeaseToken: &leaseToken},
+		{ID: 1, GuildID: "guild-1", ChannelID: "channel-1", MessageID: firstID, ExpiresAt: now.Add(-2 * time.Second), Attempts: 1, LeaseToken: &leaseToken},
+		{ID: 2, GuildID: "guild-1", ChannelID: "channel-1", MessageID: secondID, ExpiresAt: now.Add(-time.Second), Attempts: 1, LeaseToken: &leaseToken},
 	}
 
 	targetBulkDeleteCalls := 0
@@ -1405,7 +1410,7 @@ func TestExpiryWorkerDeleteBatchPrefersTargetAwareBulkDeleteHook(t *testing.T) {
 		if channel.GuildID != "guild-1" || channel.ID != "channel-1" {
 			t.Fatalf("unexpected target channel: %+v", channel)
 		}
-		if len(messageIDs) != 2 || messageIDs[0] != "101" || messageIDs[1] != "102" {
+		if len(messageIDs) != 2 || messageIDs[0] != firstID || messageIDs[1] != secondID {
 			t.Fatalf("unexpected bulk delete IDs: %v", messageIDs)
 		}
 		return nil

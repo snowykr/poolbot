@@ -11249,6 +11249,13 @@ func TestBackfillMissingTimerMessageExpiriesRechecksConfigBeforeAndAfterOverdueP
 		deletedMessageIDs = append(deletedMessageIDs, messageID)
 		return nil
 	}
+	b.bulkDeleteMessagesFn = func(channelID string, messageIDs []string) error {
+		if channelID != "channel-1" {
+			return fmt.Errorf("unexpected bulk delete channel %s", channelID)
+		}
+		deletedMessageIDs = append(deletedMessageIDs, messageIDs...)
+		return nil
+	}
 	b.cleanupWaitFn = func(context.Context, time.Duration) bool {
 		t.Fatal("single-page overdue delete should not wait")
 		return false
@@ -11440,6 +11447,7 @@ func TestDeleteOverdueTimerMessagesForConfigStopsFallbackSingleDeletesWhenConfig
 
 	b := newTestBot()
 	bindTestDiscordSession(b, &discordSession{})
+	b.cleanupNowFn = func() time.Time { return now }
 	configChanged := false
 	lookupCalls := 0
 	b.getChannelConfigFn = func(guildID, channelID string) (*models.Channel, error) {
@@ -11475,7 +11483,7 @@ func TestDeleteOverdueTimerMessagesForConfigStopsFallbackSingleDeletesWhenConfig
 		if len(messageIDs) != 2 || messageIDs[0] != overdueID1 || messageIDs[1] != overdueID2 {
 			return fmt.Errorf("unexpected bulk delete ids %v", messageIDs)
 		}
-		return fmt.Errorf("bulk delete failed")
+		return disgoRESTError(http.StatusBadRequest, 50034, "You can only bulk delete messages that are under 14 days old.")
 	}
 	deletedMessageIDs := make([]string, 0, 2)
 	b.deleteSingleMessageFn = func(channelID, messageID string) error {
@@ -11523,6 +11531,7 @@ func TestDeleteOverdueTimerMessagesForConfigCompletesFallbackSingleDeletesWhenCo
 
 	b := newTestBot()
 	bindTestDiscordSession(b, &discordSession{})
+	b.cleanupNowFn = func() time.Time { return now }
 	b.getChannelConfigFn = func(guildID, channelID string) (*models.Channel, error) {
 		if guildID != config.GuildID || channelID != config.ChannelID {
 			return nil, fmt.Errorf("unexpected config lookup %s/%s", guildID, channelID)
@@ -11545,7 +11554,7 @@ func TestDeleteOverdueTimerMessagesForConfigCompletesFallbackSingleDeletesWhenCo
 		if len(messageIDs) != 2 || messageIDs[0] != overdueID1 || messageIDs[1] != overdueID2 {
 			return fmt.Errorf("unexpected bulk delete ids %v", messageIDs)
 		}
-		return fmt.Errorf("bulk delete failed")
+		return disgoRESTError(http.StatusBadRequest, 50034, "You can only bulk delete messages that are under 14 days old.")
 	}
 	deletedMessageIDs := make([]string, 0, len(messages))
 	b.deleteSingleMessageFn = func(channelID, messageID string) error {
@@ -11651,6 +11660,13 @@ func TestBackfillMissingTimerMessageExpiriesContinuesDeletingOlderPagesAfterOver
 			return fmt.Errorf("unexpected delete channel %s", channelID)
 		}
 		deletedMessageIDs = append(deletedMessageIDs, messageID)
+		return nil
+	}
+	b.bulkDeleteMessagesFn = func(channelID string, messageIDs []string) error {
+		if channelID != "channel-1" {
+			return fmt.Errorf("unexpected bulk delete channel %s", channelID)
+		}
+		deletedMessageIDs = append(deletedMessageIDs, messageIDs...)
 		return nil
 	}
 	waitCalls := 0
@@ -11793,6 +11809,13 @@ func TestBackfillMissingTimerMessageExpiriesStopsDeleteOnlyContinuationWhenConfi
 		deletedMessageIDs = append(deletedMessageIDs, messageID)
 		return nil
 	}
+	b.bulkDeleteMessagesFn = func(channelID string, messageIDs []string) error {
+		if channelID != "channel-1" {
+			return fmt.Errorf("unexpected bulk delete channel %s", channelID)
+		}
+		deletedMessageIDs = append(deletedMessageIDs, messageIDs...)
+		return nil
+	}
 	waitCalls := 0
 	b.cleanupWaitFn = func(context.Context, time.Duration) bool {
 		waitCalls++
@@ -11933,6 +11956,13 @@ func TestBackfillMissingTimerMessageExpiriesStopsDeleteOnlyContinuationOnFullPag
 			return fmt.Errorf("unexpected delete channel %s", channelID)
 		}
 		deletedMessageIDs = append(deletedMessageIDs, messageID)
+		return nil
+	}
+	b.bulkDeleteMessagesFn = func(channelID string, messageIDs []string) error {
+		if channelID != "channel-1" {
+			return fmt.Errorf("unexpected bulk delete channel %s", channelID)
+		}
+		deletedMessageIDs = append(deletedMessageIDs, messageIDs...)
 		return nil
 	}
 	waitCalls := 0
