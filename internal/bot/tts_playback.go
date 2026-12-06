@@ -701,16 +701,10 @@ func (b *Bot) streamTTSPlayback(ctx context.Context, control *ttsSessionPlayback
 			}
 			return sentPackets > 0, readErr
 		}
-		if stdErrors.Is(readErr, context.DeadlineExceeded) {
-			if sentPackets == 0 {
-				return false, errTTSPlaybackStreamNeedsFallback
-			}
-			return true, fmt.Errorf("read tts synth stream: %w", readErr)
-		}
 		if sentPackets == 0 {
 			return false, errTTSPlaybackStreamNeedsFallback
 		}
-		return true, fmt.Errorf("read tts synth stream: %w", readErr)
+		return true, fmt.Errorf("%w: %w: read tts synth stream: %w", errTTSPlaybackSynthFailed, tts.ErrSynthTransport, readErr)
 	}
 
 	if sentPackets == 0 {
