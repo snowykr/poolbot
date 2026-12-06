@@ -33,6 +33,8 @@ const (
 	synthStreamErrorBodyTimeout   = 5 * time.Second
 	synthCodeCapacityExhausted    = "synth_capacity_exhausted"
 	synthHeaderRetryAfter         = "Retry-After"
+	synthHeaderProvider           = "X-PoolBot-Provider"
+	synthHeaderFallbackFrom       = "X-PoolBot-Fallback-From"
 
 	synthCapacityRetryAfterDefault = time.Second
 )
@@ -75,6 +77,8 @@ type SynthesizeResponse struct {
 	SidecarTranscodeMS     int64
 	FirstAudibleMS         int64
 	InitialLowEnergyFrames int64
+	Provider               string
+	FallbackFrom           string
 }
 
 // SynthesizeStreamResponse captures streaming synth metadata and the caller-owned body.
@@ -84,6 +88,8 @@ type SynthesizeStreamResponse struct {
 	SidecarTranscodeMS     int64
 	FirstAudibleMS         int64
 	InitialLowEnergyFrames int64
+	Provider               string
+	FallbackFrom           string
 }
 
 // HTTPStatusError captures non-200 responses returned by the synth HTTP API.
@@ -468,7 +474,10 @@ func (c *SynthClient) Synthesize(ctx context.Context, req SynthesizeRequest) (*S
 		contentType = "audio/wav"
 	}
 
-	return &SynthesizeResponse{Audio: body, ContentType: contentType, SidecarTranscodeMS: sidecarTranscodeMS, FirstAudibleMS: firstAudibleMS, InitialLowEnergyFrames: initialLowEnergyFrames}, nil
+	return &SynthesizeResponse{
+		Audio: body, ContentType: contentType, SidecarTranscodeMS: sidecarTranscodeMS, FirstAudibleMS: firstAudibleMS, InitialLowEnergyFrames: initialLowEnergyFrames,
+		Provider: parseSynthProviderHeader(resp.Header, synthHeaderProvider), FallbackFrom: parseSynthProviderHeader(resp.Header, synthHeaderFallbackFrom),
+	}, nil
 }
 
 // SynthesizeStream sends a bounded `/synthesize-stream` request and returns the streaming response body.
@@ -561,7 +570,10 @@ func (c *SynthClient) SynthesizeStream(ctx context.Context, req SynthesizeReques
 		body = &cancelOnCloseReadCloser{body: resp.Body, cancel: cancel}
 	}
 
-	return &SynthesizeStreamResponse{Body: body, ContentType: contentType, SidecarTranscodeMS: sidecarTranscodeMS, FirstAudibleMS: firstAudibleMS, InitialLowEnergyFrames: initialLowEnergyFrames}, nil
+	return &SynthesizeStreamResponse{
+		Body: body, ContentType: contentType, SidecarTranscodeMS: sidecarTranscodeMS, FirstAudibleMS: firstAudibleMS, InitialLowEnergyFrames: initialLowEnergyFrames,
+		Provider: parseSynthProviderHeader(resp.Header, synthHeaderProvider), FallbackFrom: parseSynthProviderHeader(resp.Header, synthHeaderFallbackFrom),
+	}, nil
 }
 
 type synthStreamResult struct {
@@ -774,6 +786,15 @@ func parseTimingHeaderMillis(headers http.Header, name string) int64 {
 		return 0
 	}
 	return int64(parsed / time.Millisecond)
+}
+
+func parseSynthProviderHeader(headers http.Header, name string) string {
+	switch provider := strings.ToLower(strings.TrimSpace(headers.Get(name))); provider {
+	case "edge", "gtts", "cartesia":
+		return provider
+	default:
+		return ""
+	}
 }
 
 func parseInitialLowEnergyFramesHeader(headers http.Header) int64 {

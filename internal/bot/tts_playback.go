@@ -495,6 +495,7 @@ func (b *Bot) synthesizeAndPrepareTTSOpusPackets(ctx context.Context, synthClien
 		job.SynthMS += durationMillis(fallbackStartedAt)
 		if fallbackResp != nil {
 			job.SidecarTranscodeMS = fallbackResp.SidecarTranscodeMS
+			logTTSSynthProviderFallback(job, fallbackResp.Provider, fallbackResp.FallbackFrom)
 		}
 		if fallbackErr != nil {
 			var statusErr *tts.HTTPStatusError
@@ -560,6 +561,7 @@ func (b *Bot) prepareBufferedTTSPlaybackWithRequest(ctx context.Context, synthCl
 		job.SidecarTranscodeMS = synthResp.SidecarTranscodeMS
 		job.SidecarFirstAudibleMS = synthResp.FirstAudibleMS
 		job.SidecarInitialLowEnergyFrames = synthResp.InitialLowEnergyFrames
+		logTTSSynthProviderFallback(job, synthResp.Provider, synthResp.FallbackFrom)
 	}
 	if err != nil {
 		var statusErr *tts.HTTPStatusError
@@ -584,6 +586,18 @@ func (b *Bot) prepareBufferedTTSPlaybackWithRequest(ctx context.Context, synthCl
 	}
 
 	return &ttsPreparedPlayback{job: cloneTTSIngressJob(job), audioPackets: audioPackets}, nil
+}
+
+const ttsLogReasonSynthProviderFallback = "synth_provider_fallback"
+
+func logTTSSynthProviderFallback(job *ttsIngressJob, provider, fallbackFrom string) {
+	if fallbackFrom == "" {
+		return
+	}
+	logTTSEvent(ttsLogLevelWarn, ttsLogEventPlayback, ttsLogOutcomeSuccess, ttsLogReasonSynthProviderFallback, ttsPlaybackLogFields(job, map[string]string{
+		"provider":      provider,
+		"fallback_from": fallbackFrom,
+	}))
 }
 
 func applyPreparedPlaybackMetrics(job *ttsIngressJob, preparedJob *ttsIngressJob) {
@@ -664,6 +678,7 @@ func (b *Bot) streamTTSPlayback(ctx context.Context, control *ttsSessionPlayback
 	job.SidecarTranscodeMS = streamResp.SidecarTranscodeMS
 	job.SidecarFirstAudibleMS = streamResp.FirstAudibleMS
 	job.SidecarInitialLowEnergyFrames = streamResp.InitialLowEnergyFrames
+	logTTSSynthProviderFallback(job, streamResp.Provider, streamResp.FallbackFrom)
 	defer closeTTSStreamBody(streamResp.Body)
 	stopClosingBody := closeStreamBodyOnContextDone(ctx, streamResp.Body)
 	defer stopClosingBody()
