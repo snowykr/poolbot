@@ -73,23 +73,42 @@ func (b *Bot) handleMusicURLMessageIngressHandle(handle musicURLMessageHandle) m
 		}
 		return musicURLIngressResult{reason: "music_channel_mismatch"}
 	}
+	result := musicURLIngressResult{consumed: true, reason: "consumed"}
 	voiceChannelID := b.currentMusicUserVoiceChannelID(guildID, userID)
-	if !b.goBackground("music_url_ingress", func() {
-		b.addMusicTrackFromURLMessage(guildID, channelID, messageID, userID, voiceChannelID, query)
-	}) {
-		logger.Warn("event=%q action=%q outcome=%q guild_id=%q channel_id=%q message_id=%q user_id=%q", "music_url_ingress", "add_track", "shutdown", guildID, channelID, messageID, userID)
+	if voiceChannelID == "" {
+		b.goBackground("music_url_ingress_missing_voice", func() {
+			b.rejectMusicURLMessage(guildID, channelID, messageID, userID, "missing_voice", errMusicUserVoiceChannelRequired)
+		})
+		return result
 	}
-	return musicURLIngressResult{consumed: true, reason: "consumed"}
+	slot, reserved := b.reserveMusicGuildWork(guildID)
+	if !reserved {
+		b.goBackground("music_url_ingress_busy", func() {
+			b.rejectMusicURLMessage(guildID, channelID, messageID, userID, "guild_busy", errMusicMetadataResolutionPending)
+		})
+		return result
+	}
+	slot.start(musicGuildWork{
+		run: func() {
+			b.addMusicTrackFromURLMessage(guildID, channelID, messageID, userID, voiceChannelID, query)
+		},
+		refused: func() {
+			logger.Warn("event=%q action=%q outcome=%q guild_id=%q channel_id=%q message_id=%q user_id=%q", "music_url_ingress", "add_track", "shutdown", guildID, channelID, messageID, userID)
+		},
+	})
+	return result
+}
+
+func (b *Bot) rejectMusicURLMessage(guildID, channelID, messageID, userID, outcome string, reason error) {
+	defer b.deleteConsumedMusicURLMessage(guildID, channelID, messageID, userID)
+
+	logger.Warn("event=%q action=%q outcome=%q guild_id=%q channel_id=%q message_id=%q user_id=%q", "music_url_ingress", "add_track", outcome, guildID, channelID, messageID, userID)
+	b.notifyMusicURLIngressFailure(guildID, channelID, messageID, userID, reason)
 }
 
 func (b *Bot) addMusicTrackFromURLMessage(guildID, channelID, messageID, userID, voiceChannelID, query string) {
 	defer b.deleteConsumedMusicURLMessage(guildID, channelID, messageID, userID)
 
-	if voiceChannelID == "" {
-		logger.Warn("event=%q action=%q outcome=%q guild_id=%q channel_id=%q message_id=%q user_id=%q", "music_url_ingress", "add_track", "missing_voice", guildID, channelID, messageID, userID)
-		b.notifyMusicURLIngressFailure(guildID, channelID, messageID, userID, errMusicUserVoiceChannelRequired)
-		return
-	}
 	ctx, cancel := context.WithTimeout(b.musicCommandContext(), musicMetadataTimeout)
 	defer cancel()
 	_, err := b.addMusicTrack(ctx, musicAddTrackRequest{

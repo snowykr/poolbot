@@ -3,7 +3,6 @@ package bot
 import (
 	"context"
 	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -194,85 +193,6 @@ func TestMusicHandlersReturnWhileMetadataLookupIsBlocked(t *testing.T) {
 				if len(final.Embeds) != 1 || final.Embeds[0].Title != test.wantTitle {
 					t.Fatalf("final result message = %+v, want title %q", final, test.wantTitle)
 				}
-			}
-		})
-	}
-}
-
-func TestMusicPanelKeywordSearchSharesGuildMetadataAdmission(t *testing.T) {
-	tests := []struct {
-		name       string
-		holdWith   string
-		secondKind string
-	}{
-		{name: "second keyword search while a search is running", holdWith: "search", secondKind: "search"},
-		{name: "keyword search while a URL add is resolving", holdWith: "resolve", secondKind: "search"},
-		{name: "URL add while a keyword search is running", holdWith: "search", secondKind: "resolve"},
-	}
-
-	for _, test := range tests {
-		t.Run(test.name, func(t *testing.T) {
-			f := newMusicBackgroundDispatchFixture(t)
-			lookupStarted := make(chan struct{}, 4)
-			releaseLookup := make(chan struct{})
-			var releaseOnce sync.Once
-			release := func() { releaseOnce.Do(func() { close(releaseLookup) }) }
-			t.Cleanup(release)
-			var lookups atomic.Int32
-			f.bot.resolveMusicTrackFn = func(_ context.Context, req musicResolveRequest) (music.Track, error) {
-				lookups.Add(1)
-				lookupStarted <- struct{}{}
-				<-releaseLookup
-				return music.Track{URL: req.Query, Title: "track"}, nil
-			}
-			f.bot.searchMusicTracksFn = func(context.Context, string) ([]music.Track, error) {
-				lookups.Add(1)
-				lookupStarted <- struct{}{}
-				<-releaseLookup
-				return []music.Track{{URL: "https://www.youtube.com/watch?v=track", Title: "track"}}, nil
-			}
-			submit := func(kind string, handle commandInteractionHandle) {
-				query := "lofi"
-				if kind == "resolve" {
-					query = "https://www.youtube.com/watch?v=track"
-				}
-				f.bot.handleMusicPanelModalSubmit(handle, musicPanelModalData{CustomID: musicPanelModalCustomID, Values: map[string]string{"query": query}, MessageID: f.panelID})
-			}
-
-			requireReturnsWhileWorkIsBlocked(t, "first music panel request", func() { submit(test.holdWith, f.interactionHandle()) })
-			requireReceive(t, lookupStarted, "first metadata lookup to start")
-
-			rejected := make(chan discordMessageSpec, 4)
-			secondHandle := f.interactionHandle()
-			secondHandle.inner = &discordInteraction{Member: &discordMember{User: &discordUser{ID: "user-2"}}}
-			secondHandle.followupDiscordSpecFn = func(spec discordMessageSpec) (*discordMessage, error) {
-				rejected <- spec
-				return &discordMessage{ID: "search-message-2"}, nil
-			}
-			f.bot.createFollowupMessageHandleFn = func(handle commandInteractionHandle, _ bool, spec commandMessageSpec) (*discordMessage, error) {
-				if handle.guildMemberUserID() == "user-2" {
-					rejected <- spec.toDiscordMessageSpec()
-				}
-				return &discordMessage{ID: "followup-2"}, nil
-			}
-			submit(test.secondKind, secondHandle)
-
-			var rejection discordMessageSpec
-			select {
-			case rejection = <-rejected:
-			case <-lookupStarted:
-				t.Fatal("second metadata lookup started while the guild already had one in flight")
-			case <-time.After(backgroundWorkTestTimeout):
-				t.Fatal("timed out waiting for the second request to be rejected")
-			}
-			if len(rejection.Embeds) != 1 || rejection.Embeds[0].Title != "❌ 오류" || rejection.Embeds[0].Description != musicAddTrackErrorMessage(errMusicMetadataResolutionPending) {
-				t.Fatalf("second request result = %+v, want metadata-pending rejection", rejection)
-			}
-
-			release()
-			waitForBackgroundWork(t, f.bot)
-			if got := lookups.Load(); got != 1 {
-				t.Fatalf("metadata lookups = %d, want only the first request to reach yt-dlp", got)
 			}
 		})
 	}

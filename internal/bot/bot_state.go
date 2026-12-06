@@ -83,6 +83,7 @@ type Bot struct {
 	backgroundWork                   backgroundWork
 	gatewayBootstrap                 gatewayBootstrapState
 	immediateCleanups                immediateCleanupFlights
+	musicGuildWork                   musicGuildWorkLanes
 	cartesiaVoiceCommandsEnabled     bool
 	cartesiaVoiceCommandsMux         sync.RWMutex
 	expiryWorkerMux                  sync.Mutex
