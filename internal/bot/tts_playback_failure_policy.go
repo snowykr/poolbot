@@ -40,6 +40,7 @@ var ttsJobScopedPlaybackFailures = []error{
 	errTTSPlaybackStreamNeedsFallback,
 	tts.ErrSynthTransport,
 	tts.ErrSynthResponseTooLarge,
+	tts.ErrSynthCapacityExhausted,
 }
 
 func classifyTTSPlaybackFailure(err error) ttsPlaybackFailureAction {

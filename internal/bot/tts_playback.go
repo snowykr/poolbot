@@ -288,6 +288,17 @@ func (b *Bot) runTTSPlaybackJob(ctx context.Context, control *ttsSessionPlayback
 		applyPreparedPlaybackMetrics(job, prepared.job)
 	} else {
 		prepared, err = b.prepareBufferedTTSPlaybackWithRequest(ctx, synthClient, job, synthReq)
+		for err != nil {
+			retry, stopErr := b.waitToRetryTTSSynthAfterOverload(ctx, control, job, err)
+			if stopErr != nil {
+				err = stopErr
+				break
+			}
+			if !retry {
+				break
+			}
+			prepared, err = b.prepareBufferedTTSPlaybackWithRequest(ctx, synthClient, job, synthReq)
+		}
 		if err != nil {
 			if logTTSPlaybackCancellationIfNeeded(ctx, job, err) {
 				return err
@@ -621,6 +632,16 @@ func waitForTTSSynthReadyAsync(ctx context.Context, synthClient ttsSynthClient, 
 
 func (b *Bot) streamTTSPlayback(ctx context.Context, control *ttsSessionPlaybackControl, conn voiceConnection, synthClient ttsSynthClient, job *ttsIngressJob, synthReq tts.SynthesizeRequest, synthStartedAt time.Time) (bool, error) {
 	streamResp, err := synthClient.SynthesizeStream(ctx, synthReq)
+	for err != nil {
+		retry, stopErr := b.waitToRetryTTSSynthAfterOverload(ctx, control, job, err)
+		if stopErr != nil {
+			return false, stopErr
+		}
+		if !retry {
+			break
+		}
+		streamResp, err = synthClient.SynthesizeStream(ctx, synthReq)
+	}
 	job.SynthMS += durationMillis(synthStartedAt)
 	if err != nil {
 		if ctx.Err() != nil || stdErrors.Is(err, context.Canceled) {
@@ -629,7 +650,7 @@ func (b *Bot) streamTTSPlayback(ctx context.Context, control *ttsSessionPlayback
 		var statusErr *tts.HTTPStatusError
 		if stdErrors.As(err, &statusErr) {
 			job.SidecarTranscodeMS = statusErr.SidecarTranscodeMS
-			if isTTSJobScopedTextModelRejection(err) {
+			if isTTSJobScopedTextModelRejection(err) || stdErrors.Is(err, tts.ErrSynthCapacityExhausted) {
 				return false, fmt.Errorf("%w: %w", errTTSPlaybackSynthFailed, err)
 			}
 		}
