@@ -73,18 +73,26 @@ func (b *Bot) handleMusicURLMessageIngressHandle(handle musicURLMessageHandle) m
 		}
 		return musicURLIngressResult{reason: "music_channel_mismatch"}
 	}
-	result := musicURLIngressResult{consumed: true, reason: "consumed"}
+	voiceChannelID := b.currentMusicUserVoiceChannelID(guildID, userID)
+	if !b.goBackground("music_url_ingress", func() {
+		b.addMusicTrackFromURLMessage(guildID, channelID, messageID, userID, voiceChannelID, query)
+	}) {
+		logger.Warn("event=%q action=%q outcome=%q guild_id=%q channel_id=%q message_id=%q user_id=%q", "music_url_ingress", "add_track", "shutdown", guildID, channelID, messageID, userID)
+	}
+	return musicURLIngressResult{consumed: true, reason: "consumed"}
+}
+
+func (b *Bot) addMusicTrackFromURLMessage(guildID, channelID, messageID, userID, voiceChannelID, query string) {
 	defer b.deleteConsumedMusicURLMessage(guildID, channelID, messageID, userID)
 
-	voiceChannelID := b.currentMusicUserVoiceChannelID(guildID, userID)
 	if voiceChannelID == "" {
 		logger.Warn("event=%q action=%q outcome=%q guild_id=%q channel_id=%q message_id=%q user_id=%q", "music_url_ingress", "add_track", "missing_voice", guildID, channelID, messageID, userID)
 		b.notifyMusicURLIngressFailure(guildID, channelID, messageID, userID, errMusicUserVoiceChannelRequired)
-		return result
+		return
 	}
 	ctx, cancel := context.WithTimeout(b.musicCommandContext(), musicMetadataTimeout)
 	defer cancel()
-	_, err = b.addMusicTrack(ctx, musicAddTrackRequest{
+	_, err := b.addMusicTrack(ctx, musicAddTrackRequest{
 		GuildID:        guildID,
 		UserID:         userID,
 		VoiceChannelID: voiceChannelID,
@@ -100,11 +108,10 @@ func (b *Bot) handleMusicURLMessageIngressHandle(handle musicURLMessageHandle) m
 		message, args = appendMusicOperatorErrorFields(message, args, err, "youtube_metadata", "resolve_metadata", query)
 		logger.Warn(message, args...)
 		b.notifyMusicURLIngressFailure(guildID, channelID, messageID, userID, err)
-		return result
+		return
 	}
 	b.refreshMusicPanel(guildID)
 	logger.Info("event=%q action=%q outcome=%q guild_id=%q channel_id=%q message_id=%q user_id=%q", "music_url_ingress", "add_track", "queued", guildID, channelID, messageID, userID)
-	return result
 }
 
 func (b *Bot) registerMusicURLPlaybackFailureNotifier(track music.Track, guildID, channelID, messageID, userID string) {

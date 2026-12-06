@@ -71,6 +71,7 @@ func TestMusicPanelKeywordSearchActualEnvNearE2E(t *testing.T) {
 		b.currentMusicUserVoiceChannelIDFn = func(string, string) string { return "voice-1" }
 
 		b.handleMusicPanelModalSubmit(newDisgoModalSubmitInteractionHandle(event), musicPanelModalDataFromDisgo(event))
+		waitForBackgroundWork(t, b)
 	})
 	t.Logf("captured logs:\n%s", logs)
 

@@ -102,6 +102,7 @@ func TestHandleMusicURLMessageIngressConsumesAddsAndDeletes(t *testing.T) {
 		content:     "https://www.youtube.com/watch?v=track",
 		messageType: discordMessageTypeDefaultRaw,
 	})
+	waitForBackgroundWork(t, b)
 
 	if !result.consumed {
 		t.Fatalf("expected URL message to be consumed, got %+v", result)
@@ -151,6 +152,7 @@ func TestHandleMusicURLMessageIngressConsumesMissingVoiceAndDeletes(t *testing.T
 		content:     "https://youtu.be/track",
 		messageType: discordMessageTypeDefaultRaw,
 	})
+	waitForBackgroundWork(t, b)
 
 	if !result.consumed {
 		t.Fatalf("expected missing-voice URL to be consumed, got %+v", result)
@@ -194,6 +196,7 @@ func TestHandleMusicURLMessageIngressAdmissionFailureDeletes(t *testing.T) {
 		content:     "https://youtu.be/track",
 		messageType: discordMessageTypeDefaultRaw,
 	})
+	waitForBackgroundWork(t, b)
 
 	if !result.consumed {
 		t.Fatalf("expected failed admission URL to be consumed, got %+v", result)
@@ -246,6 +249,7 @@ func TestMusicURLIngressCountryRestrictionNotifiesRequesterAndDeletes(t *testing
 			content:     "https://www.youtube.com/watch?v=country-blocked",
 			messageType: discordMessageTypeDefaultRaw,
 		})
+		waitForBackgroundWork(t, b)
 	})
 
 	if !result.consumed {
@@ -351,6 +355,7 @@ func TestMusicURLIngressUnplayableURLNotifiesRequesterAndDeletes(t *testing.T) {
 				content:     tt.content,
 				messageType: discordMessageTypeDefaultRaw,
 			})
+			waitForBackgroundWork(t, b)
 
 			if !result.consumed {
 				t.Fatalf("expected %s raw URL ingress to be consumed, got %+v", tt.name, result)
@@ -398,6 +403,7 @@ func TestHandleMusicURLMessageIngressIgnoresUnknownMessageDelete(t *testing.T) {
 		content:     "https://youtu.be/track",
 		messageType: discordMessageTypeDefaultRaw,
 	})
+	waitForBackgroundWork(t, b)
 
 	if !result.consumed {
 		t.Fatalf("expected URL to remain consumed despite unknown-message delete, got %+v", result)

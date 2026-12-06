@@ -432,6 +432,7 @@ func TestMusicURLIngressLogsSafeDiagnosticForAddFailure(t *testing.T) {
 			authorID:  "user-1",
 			content:   rawQuery,
 		})
+		waitForBackgroundWork(t, b)
 	})
 
 	for _, want := range []string{

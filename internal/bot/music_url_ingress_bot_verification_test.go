@@ -59,6 +59,7 @@ func TestMusicURLIngressBotVerificationNotifiesRequesterAndDeletes(t *testing.T)
 			content:     "https://www.youtube.com/watch?v=bot-check",
 			messageType: discordMessageTypeDefaultRaw,
 		})
+		waitForBackgroundWork(t, b)
 	})
 
 	// Then

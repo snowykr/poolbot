@@ -50,6 +50,7 @@ func TestMusicURLIngressNotifiesRequester_whenAuthorMissingVoice(t *testing.T) {
 		content:     "https://youtu.be/track",
 		messageType: discordMessageTypeDefaultRaw,
 	})
+	waitForBackgroundWork(t, b)
 
 	if !result.consumed {
 		t.Fatalf("expected missing-voice URL to be consumed, got %+v", result)
@@ -107,6 +108,7 @@ func TestMusicURLIngressNotifiesRequester_whenAdmissionFails(t *testing.T) {
 		content:     "https://youtu.be/track",
 		messageType: discordMessageTypeDefaultRaw,
 	})
+	waitForBackgroundWork(t, b)
 
 	if !result.consumed {
 		t.Fatalf("expected admission-failure URL to be consumed, got %+v", result)
@@ -245,6 +247,7 @@ func TestMusicURLIngressNotifiesRequester_whenQueuedRawURLPlaybackFails(t *testi
 		content:     "https://youtu.be/track",
 		messageType: discordMessageTypeDefaultRaw,
 	})
+	waitForBackgroundWork(t, b)
 	if !result.consumed {
 		t.Fatalf("expected queued raw URL to be consumed, got %+v", result)
 	}
@@ -385,6 +388,7 @@ func TestMusicURLIngressDeletesOriginalMessage_whenFailureNoticeCannotBeSent(t *
 		content:     "https://youtu.be/track",
 		messageType: discordMessageTypeDefaultRaw,
 	})
+	waitForBackgroundWork(t, b)
 
 	if !result.consumed {
 		t.Fatalf("expected missing-voice URL to remain consumed, got %+v", result)
@@ -421,6 +425,7 @@ func TestMusicURLIngressNoticeHidesOperationalConfigIdentifier_whenMusicTokenUnc
 		content:     "https://youtu.be/track",
 		messageType: discordMessageTypeDefaultRaw,
 	})
+	waitForBackgroundWork(t, b)
 
 	if !result.consumed {
 		t.Fatalf("expected unconfigured-runtime URL to be consumed, got %+v", result)
@@ -465,6 +470,7 @@ func TestMusicURLIngressNoticeHidesInternalFailureDetails_whenUnexpectedAdmissio
 		content:     "https://youtu.be/track",
 		messageType: discordMessageTypeDefaultRaw,
 	})
+	waitForBackgroundWork(t, b)
 
 	if !result.consumed {
 		t.Fatalf("expected unexpected-admission-error URL to be consumed, got %+v", result)

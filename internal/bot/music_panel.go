@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -571,8 +572,8 @@ func (b *Bot) handleMusicPanelComponent(handle commandInteractionHandle, data mu
 		b.suppressNextMusicPanelRefresh(handle.guildID)
 		_, changed = manager.TogglePause(handle.guildID)
 	case "stop":
-		b.suppressNextMusicPanelRefresh(handle.guildID)
-		changed = manager.Stop(handle.guildID)
+		changed = manager.RequestStop(handle.guildID)
+		deferUpdate = true
 	case "next":
 		changed = manager.Next(handle.guildID)
 		deferUpdate = true
@@ -627,13 +628,21 @@ func (b *Bot) handleMusicPanelModalSubmit(handle commandInteractionHandle, data 
 			b.logMusicPanelInteractionFailure("initial_search_defer", handle, nil, err)
 			return
 		}
-		b.createMusicPanelSearchSession(handle, panelMessageID, userID, query)
+		b.goBackground("music_panel_initial_search", func() {
+			b.createMusicPanelSearchSession(handle, panelMessageID, userID, query)
+		})
 		return
 	}
 	if err := handle.respondDiscordMessageSpec(discordMessageSpec{Ephemeral: true}, commandInteractionResponseDeferredMessage); err != nil {
 		b.logMusicPanelInteractionFailure("url_add_defer", handle, nil, err)
 		return
 	}
+	b.goBackground("music_panel_url_add", func() {
+		b.addMusicTrackFromPanelModal(handle, data, userID, voiceChannelID, query)
+	})
+}
+
+func (b *Bot) addMusicTrackFromPanelModal(handle commandInteractionHandle, data musicPanelModalData, userID, voiceChannelID, query string) {
 	ctx, cancel := context.WithTimeout(b.musicCommandContext(), musicMetadataTimeout)
 	defer cancel()
 	playbackResultGate := &musicPanelPlaybackResultGate{}
@@ -679,7 +688,19 @@ func (b *Bot) handleMusicPanelSearchModalSubmit(handle commandInteractionHandle,
 		b.logMusicPanelInteractionFailure("keyword_change_defer", handle, session, err)
 		return
 	}
-	b.replaceMusicPanelSearchSession(handle, data, session, query)
+	b.goBackground("music_panel_keyword_change", func() {
+		b.replaceMusicPanelSearchSession(handle, data, session, query)
+	})
+}
+
+func (b *Bot) searchMusicPanelTracks(ctx context.Context, req musicSearchRequest) (musicSearchResult, error) {
+	release, reserved := b.reserveMusicMetadataResolution(req.GuildID)
+	if !reserved {
+		logger.Warn("event=%q action=%q source=%q outcome=%q guild_id=%q user_id=%q", "music_search", "search_tracks", musicAdmissionLogSource(req.Source), "metadata_busy", strings.TrimSpace(req.GuildID), strings.TrimSpace(req.UserID))
+		return musicSearchResult{}, errMusicMetadataResolutionPending
+	}
+	defer release()
+	return b.searchMusicTracksWithStats(ctx, req)
 }
 
 func (b *Bot) replaceMusicPanelSearchSession(handle commandInteractionHandle, data musicPanelModalData, session *musicPanelSearchSession, query string) {
@@ -736,7 +757,7 @@ func (b *Bot) replaceMusicPanelSearchSession(handle commandInteractionHandle, da
 
 	ctx, cancel := context.WithTimeout(b.musicCommandContext(), musicMetadataTimeout)
 	defer cancel()
-	result, searchErr := b.searchMusicTracksWithStats(ctx, musicSearchRequest{Query: query, Source: "panel_keyword_change", GuildID: handle.guildID, UserID: handle.guildMemberUserID()})
+	result, searchErr := b.searchMusicPanelTracks(ctx, musicSearchRequest{Query: query, Source: "panel_keyword_change", GuildID: handle.guildID, UserID: handle.guildMemberUserID()})
 	replacement.results = result.Tracks
 	spec := renderMusicPanelSearchMessage(*replacement, searchErr)
 
@@ -781,7 +802,7 @@ func (b *Bot) replaceMusicPanelSearchSession(handle commandInteractionHandle, da
 func (b *Bot) createMusicPanelSearchSession(handle commandInteractionHandle, panelMessageID, userID, query string) {
 	ctx, cancel := context.WithTimeout(b.musicCommandContext(), musicMetadataTimeout)
 	defer cancel()
-	result, err := b.searchMusicTracksWithStats(ctx, musicSearchRequest{Query: query, Source: "panel_initial_keyword", GuildID: handle.guildID, UserID: userID})
+	result, err := b.searchMusicPanelTracks(ctx, musicSearchRequest{Query: query, Source: "panel_initial_keyword", GuildID: handle.guildID, UserID: userID})
 	session := &musicPanelSearchSession{
 		id:             newMusicPanelSearchSessionID(),
 		guildID:        handle.guildID,
@@ -1011,7 +1032,7 @@ func renderMusicPanelSearchMessage(session musicPanelSearchSession, searchErr er
 		title := "🔎 검색 결과 없음"
 		if searchErr != nil {
 			title = "❌ 오류"
-			description = musicMetadataErrorMessage(searchErr)
+			description = musicSearchErrorMessage(searchErr)
 		}
 		return discordMessageSpec{
 			Embeds: []discordEmbedSpec{{Title: title, Description: description, Color: musicCommandErrorColor}},
@@ -1051,6 +1072,13 @@ func renderMusicPanelSearchMessage(session musicPanelSearchSession, searchErr er
 		},
 		Ephemeral: true,
 	}
+}
+
+func musicSearchErrorMessage(err error) string {
+	if errors.Is(err, errMusicMetadataResolutionPending) {
+		return musicAddTrackErrorMessage(err)
+	}
+	return musicMetadataErrorMessage(err)
 }
 
 func musicPanelTrackTitleDescription(track music.Track) string {
