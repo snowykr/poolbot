@@ -13,9 +13,11 @@ import subprocess
 import struct
 import sys
 import tempfile
+import threading
 import time
 import wave
 from collections.abc import Callable, Mapping
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Final
@@ -165,6 +167,11 @@ EDGE_PROVIDER_TIMEOUT_SECONDS = min(
 GTTS_VOLUME_GAIN = volume_module.resolve_gtts_volume_gain(
     os.getenv("TTS_SERVER_GTTS_VOLUME_GAIN")
 )
+SYNTH_MAX_CONCURRENCY = max(
+    1,
+    int(resolve_float_env("TTS_SERVER_SYNTH_MAX_CONCURRENCY", 8.0, min_exclusive=0.0)),
+)
+SYNTH_CAPACITY_RETRY_AFTER_SECONDS = 1
 CARTESIA_API_URL = "https://api.cartesia.ai/tts/bytes"
 CARTESIA_API_VERSION = "2026-03-01"
 CARTESIA_VOICES_API_URL = "https://api.cartesia.ai/voices"
@@ -210,6 +217,10 @@ class LocalConfigurationError(SynthesizerError):
 
 
 class RequestValidationError(SynthesizerError):
+    pass
+
+
+class SynthCapacityError(SynthesizerError):
     pass
 
 
@@ -1440,6 +1451,80 @@ def synthesize_audio(
     )
 
 
+synth_slots = threading.BoundedSemaphore(SYNTH_MAX_CONCURRENCY)
+synth_executor = ThreadPoolExecutor(
+    max_workers=SYNTH_MAX_CONCURRENCY, thread_name_prefix="tts-synth"
+)
+
+
+async def run_synthesis(
+    text: str, voice_key: str, speed: float, content_type: str
+) -> SynthesizeResult:
+    slots = synth_slots
+    if not slots.acquire(blocking=False):
+        raise SynthCapacityError("synthesis capacity exhausted")
+
+    def synthesize_then_release() -> SynthesizeResult:
+        try:
+            return synthesize_audio(text, voice_key, speed, content_type)
+        finally:
+            slots.release()
+
+    try:
+        pending = asyncio.get_running_loop().run_in_executor(
+            synth_executor, synthesize_then_release
+        )
+    except BaseException:
+        slots.release()
+        raise
+    return await pending
+
+
+def synth_capacity_response(
+    *,
+    request_started_at: float,
+    voice_key: str,
+    guild_id: str,
+    message_id: str,
+    job_id: str,
+) -> FastAPIJSONResponse:
+    synth_ms = elapsed_ms(request_started_at)
+    log_tts_event(
+        logging.WARNING,
+        SIDECAREVENT,
+        "failure",
+        "synth_capacity_exhausted",
+        build_tts_log_fields(
+            voice_key=voice_key,
+            guild_id=guild_id,
+            message_id=message_id,
+            job_id=job_id,
+            synth_ms=synth_ms,
+        ),
+    )
+    if voice_key in CARTESIA_VOICE_KEYS:
+        return cartesia_error_response(
+            CartesiaProviderError(
+                "provider_unavailable",
+                "cartesia provider is unavailable",
+                retryable=True,
+                upstream_status_class="transport",
+                error_class="provider_unavailable",
+            )
+        )
+    return JSONResponse(
+        status_code=503,
+        content={
+            "code": "synth_capacity_exhausted",
+            "error": "synthesis capacity exhausted",
+        },
+        headers={
+            **timing_headers(synth_ms=synth_ms, sidecar_transcode_ms=0),
+            "Retry-After": str(SYNTH_CAPACITY_RETRY_AFTER_SECONDS),
+        },
+    )
+
+
 def requested_synth_content_type(request: FastAPIRequest) -> str:
     accept = request.headers.get("accept", "")
     if MEDIA_TYPE_OGG in accept.lower():
@@ -1650,12 +1735,19 @@ async def synthesize(request: FastAPIRequest):
     job_id = str(fields["job_id"])
     response_content_type = synth_content_type_for_voice(request, voice_key)
     try:
-        result = await asyncio.to_thread(
-            synthesize_audio,
+        result = await run_synthesis(
             text_value,
             voice_key,
             speed_value,
             response_content_type,
+        )
+    except SynthCapacityError:
+        return synth_capacity_response(
+            request_started_at=request_started_at,
+            voice_key=voice_key,
+            guild_id=guild_id,
+            message_id=message_id,
+            job_id=job_id,
         )
     except TextModelRejectionError as exc:
         return text_model_rejection_response(
@@ -1851,12 +1943,19 @@ async def synthesize_stream(request: FastAPIRequest):
 
     if voice_key == GTTS_VOICE_KEY:
         try:
-            result = await asyncio.to_thread(
-                synthesize_audio,
+            result = await run_synthesis(
                 text_value,
                 voice_key,
                 speed_value,
                 MEDIA_TYPE_OGG,
+            )
+        except SynthCapacityError:
+            return synth_capacity_response(
+                request_started_at=request_started_at,
+                voice_key=voice_key,
+                guild_id=guild_id,
+                message_id=message_id,
+                job_id=job_id,
             )
         except TextModelRejectionError as exc:
             return text_model_rejection_response(
