@@ -117,6 +117,7 @@ var embeddedMigrations = []embeddedMigration{
 	{21, "migrations/021_add_music_channels.sql"},
 	{22, "migrations/022_add_music_panel_message_id.sql"},
 	{23, "migrations/023_allow_music_url_notice_message_expiry_source.sql"},
+	{24, "migrations/024_drop_redundant_updated_at_triggers_and_use_timestamptz.sql"},
 }
 
 type loadedMigration struct {
