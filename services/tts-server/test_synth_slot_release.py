@@ -40,7 +40,8 @@ class SynthSlotReleaseTest(unittest.IsolatedAsyncioTestCase):
         self.blocked_work_may_finish = threading.Event()
         self.addCleanup(self.blocked_work_may_finish.set)
         for patcher in (
-            patch.object(app, "synth_slots", threading.BoundedSemaphore(SLOT_COUNT)),
+            patch.object(app, "synth_slots", app.SynthSlots(SLOT_COUNT)),
+            patch.object(app, "SYNTH_SLOT_WAIT_SECONDS", 0.0),
             patch.object(app, "synth_executor", self.executor),
             patch.object(app, "synthesize_audio", side_effect=self.synthesize),
         ):

@@ -16,6 +16,7 @@ import tempfile
 import threading
 import time
 import wave
+from collections import deque
 from collections.abc import Callable, Coroutine, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
@@ -175,6 +176,9 @@ EDGE_FAILURE_MEMORY_SECONDS = 60.0
 SYNTH_MAX_CONCURRENCY = max(
     1,
     int(resolve_float_env("TTS_SERVER_SYNTH_MAX_CONCURRENCY", 8.0, min_exclusive=0.0)),
+)
+SYNTH_SLOT_WAIT_SECONDS = max(
+    0.0, resolve_float_env("TTS_SERVER_SYNTH_SLOT_WAIT_SECONDS", 3.0)
 )
 SYNTH_CAPACITY_RETRY_AFTER_SECONDS = 1
 CARTESIA_API_URL = "https://api.cartesia.ai/tts/bytes"
@@ -1623,7 +1627,54 @@ def synthesize_audio(
     )
 
 
-synth_slots = threading.BoundedSemaphore(SYNTH_MAX_CONCURRENCY)
+class SynthSlots:
+    def __init__(self, capacity: int) -> None:
+        self._guard = threading.Lock()
+        self._free = capacity
+        self._waiters: deque[
+            tuple[asyncio.AbstractEventLoop, asyncio.Future[None]]
+        ] = deque()
+
+    @property
+    def waiting(self) -> int:
+        with self._guard:
+            return len(self._waiters)
+
+    async def acquire(self, wait_seconds: float) -> bool:
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + wait_seconds
+        while True:
+            remaining_seconds = deadline - loop.time()
+            waiter = (loop, loop.create_future())
+            with self._guard:
+                if self._free > 0:
+                    self._free -= 1
+                    return True
+                if remaining_seconds <= 0.0:
+                    return False
+                self._waiters.append(waiter)
+            try:
+                await asyncio.wait_for(waiter[1], remaining_seconds)
+            except asyncio.TimeoutError:
+                continue
+            finally:
+                with self._guard:
+                    self._waiters.remove(waiter)
+
+    def release(self) -> None:
+        with self._guard:
+            self._free += 1
+            waiters = tuple(self._waiters)
+        for loop, freed in waiters:
+            loop.call_soon_threadsafe(self._wake, freed)
+
+    @staticmethod
+    def _wake(freed: asyncio.Future[None]) -> None:
+        if not freed.done():
+            freed.set_result(None)
+
+
+synth_slots = SynthSlots(SYNTH_MAX_CONCURRENCY)
 synth_executor = ThreadPoolExecutor(
     max_workers=SYNTH_MAX_CONCURRENCY, thread_name_prefix="tts-synth"
 )
@@ -1633,7 +1684,7 @@ async def run_synthesis(
     text: str, voice_key: str, speed: float, content_type: str
 ) -> SynthesizeResult:
     slots = synth_slots
-    if not slots.acquire(blocking=False):
+    if not await slots.acquire(SYNTH_SLOT_WAIT_SECONDS):
         raise SynthCapacityError("synthesis capacity exhausted")
 
     try:

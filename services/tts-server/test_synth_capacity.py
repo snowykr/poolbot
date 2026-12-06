@@ -18,23 +18,22 @@ SYNTH_ARGS = ("안녕하세요", "gtts-ko", 1.0, app.MEDIA_TYPE_WAV)
 BLOCKING_WAIT_SECONDS = 10.0
 
 
-class ObservedSlots:
+class ObservedSlots(app.SynthSlots):
     def __init__(self, capacity: int) -> None:
-        self._slots = threading.BoundedSemaphore(capacity)
+        super().__init__(capacity)
         self.released = threading.Event()
 
-    def acquire(self, blocking: bool = True) -> bool:
-        return self._slots.acquire(blocking=blocking)
-
     def release(self) -> None:
-        self._slots.release()
+        super().release()
         self.released.set()
 
 
-def full_slots() -> ObservedSlots:
-    slots = ObservedSlots(1)
-    slots.acquire()
-    return slots
+def full_slots() -> object:
+    return app.SynthSlots(0)
+
+
+def without_slot_wait():
+    return patch.object(app, "SYNTH_SLOT_WAIT_SECONDS", 0.0)
 
 
 def gtts_result() -> object:
@@ -56,7 +55,7 @@ class SynthCapacityTest(unittest.IsolatedAsyncioTestCase):
             return gtts_result()
 
         loop = asyncio.get_running_loop()
-        with patch.object(app, "synth_slots", slots), patch.object(
+        with without_slot_wait(), patch.object(app, "synth_slots", slots), patch.object(
             app, "synthesize_audio", side_effect=blocked_synthesis
         ):
             abandoned = asyncio.ensure_future(app.run_synthesis(*SYNTH_ARGS))
@@ -101,9 +100,9 @@ class SynthCapacityResponseTest(unittest.TestCase):
     client = TestClient(app.app)
 
     def synthesize(self, voice_key: str, path: str):
-        with patch.object(app, "synth_slots", full_slots()), patch.object(
-            app, "synthesize_audio"
-        ) as synthesize_audio:
+        with without_slot_wait(), patch.object(
+            app, "synth_slots", full_slots()
+        ), patch.object(app, "synthesize_audio") as synthesize_audio:
             response = self.client.post(
                 path, json={"text": "안녕하세요", "voice_key": voice_key, "speed": 1.0}
             )
