@@ -46,6 +46,7 @@ Thumbs.db
 .sisyphus/
 .omo/
 .gjc/
+.wt/
 
 # Temporary files
 *.tmp
