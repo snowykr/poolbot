@@ -92,7 +92,7 @@ class NativeDependencySetupTest(unittest.TestCase):
 
     def test_dockerfile_reuses_shared_libdave_installer(self) -> None:
         dockerfile = self.read("Dockerfile")
-        self.assertIn("FROM golang:1.26.10-trixie AS builder", dockerfile)
+        self.assertIn("FROM golang:1.26.11-trixie AS builder", dockerfile)
         self.assertIn("FROM debian:trixie-slim", dockerfile)
         self.assertIn("COPY scripts/install_libdave.sh", dockerfile)
         self.assertRegex(dockerfile, re.compile(r"RUN .*scripts/install_libdave\.sh", re.S))

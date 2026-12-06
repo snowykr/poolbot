@@ -1,6 +1,6 @@
 module poolbot
 
-go 1.26.10
+go 1.26.11
 
 require (
 	github.com/disgoorg/disgo v0.20.0
