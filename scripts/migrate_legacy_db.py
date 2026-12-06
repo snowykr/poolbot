@@ -10,9 +10,11 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import signal
 import subprocess
 import sys
 import time
+from types import FrameType
 from typing import Any, Callable, Iterator, TypeVar, cast
 import uuid
 
@@ -455,6 +457,8 @@ TARGET_POSSIBLY_REPLACED_REASON = (
     "verify it before starting the stack"
 )
 TARGET_REPLACED_REASON = "the named-volume target database was replaced during this run"
+SIGTERM_EXIT_STATUS = 128 + signal.SIGTERM
+RECOVERY_SHIELDED_SIGNALS = (signal.SIGINT, signal.SIGTERM)
 
 
 @dataclass(frozen=True)
@@ -497,6 +501,10 @@ class MigrationResult:
     action: str
     started_app_stack: bool
     source_mode: str
+
+
+class MigrationTerminated(BaseException):
+    pass
 
 
 def log(message: str) -> None:
@@ -1496,6 +1504,32 @@ def target_replacement(
     app_stack.left_stopped_reason = TARGET_REPLACED_REASON
 
 
+def terminate_migration(_signum: int, _frame: FrameType | None) -> None:
+    raise MigrationTerminated
+
+
+def keep_recovering(_signum: int, _frame: FrameType | None) -> None:
+    return
+
+
+def restore_signal_handler(
+    signum: int, handler: Callable[[int, FrameType | None], Any] | int | None
+) -> None:
+    _ = signal.signal(signum, signal.SIG_DFL if handler is None else handler)
+
+
+@contextmanager
+def recovery_shielded_from_signals() -> Iterator[None]:
+    handlers_before_recovery = {
+        signum: signal.signal(signum, keep_recovering) for signum in RECOVERY_SHIELDED_SIGNALS
+    }
+    try:
+        yield
+    finally:
+        for signum, handler in handlers_before_recovery.items():
+            restore_signal_handler(signum, handler)
+
+
 def recover_stopped_app_stack(project_dir: Path, app_stack: StoppedAppStack) -> None:
     if app_stack.left_stopped_reason:
         left_stopped = ", ".join(app_stack.containers) or "the app stack"
@@ -1639,7 +1673,8 @@ def perform_migration(settings: RuntimeSettings) -> MigrationResult:
                 app_stack,
             )
         except BaseException:
-            recover_stopped_app_stack(settings.project_dir, app_stack)
+            with recovery_shielded_from_signals():
+                recover_stopped_app_stack(settings.project_dir, app_stack)
             raise
     finally:
         if source_mode == "snapshot-container":
@@ -1667,12 +1702,18 @@ def print_success_summary(settings: RuntimeSettings, result: MigrationResult) ->
 def main() -> int:
     args = parse_args()
     settings = resolve_runtime_settings(args)
+    sigterm_handler_before_migration = signal.signal(signal.SIGTERM, terminate_migration)
     try:
         result = perform_migration(settings)
+    except MigrationTerminated:
+        _ = fatal("migration terminated by SIGTERM")
+        return SIGTERM_EXIT_STATUS
     except subprocess.CalledProcessError as exc:
         return fatal(called_process_error_message(exc))
     except (ValueError, OSError) as exc:
         return fatal(str(exc))
+    finally:
+        restore_signal_handler(signal.SIGTERM, sigterm_handler_before_migration)
     print_success_summary(settings, result)
     return 0
 

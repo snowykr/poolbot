@@ -580,6 +580,39 @@ class MigrateLegacyDBGateOrderTest(unittest.TestCase):
             docker.lifecycle(since=docker.index_of(stops_first_app) + 1),
         )
 
+    def test_sigterm_recovers_stopped_containers_and_exits_with_the_signal_status(self) -> None:
+        dumps_source = runs("pg_dump", SNAPSHOT_SOURCE)
+        starts_first_app = runs("start", APP_CONTAINERS[0])
+        cases = (
+            ("sigterm after the app containers were stopped", dumps_source),
+            (
+                "second sigterm while recovery is restarting containers",
+                lambda command: dumps_source(command) or starts_first_app(command),
+            ),
+        )
+        for name, sigterm_at in cases:
+            with self.subTest(name):
+                handler_before = signal.signal(signal.SIGTERM, fail_on_unhandled_sigterm)
+                self.addCleanup(signal.signal, signal.SIGTERM, handler_before)
+                docker = RecordingDocker(
+                    self.already_migrated_host(),
+                    named_volume_report=DIVERGED_REPORT,
+                    sigterm_at=sigterm_at,
+                )
+
+                exit_status, output = self.run_main(docker, allow_target_overwrite=True)
+
+                self.assertEqual(SIGTERM_EXIT_STATUS, exit_status)
+                self.assertEqual(
+                    [("start", app) for app in APP_CONTAINERS],
+                    docker.lifecycle(since=docker.index_of(dumps_source) + 1),
+                )
+                self.assertTrue(
+                    all(docker.containers[app]["State"]["Running"] for app in APP_CONTAINERS)
+                )
+                self.assertIn("SIGTERM", output)
+                self.assertIs(fail_on_unhandled_sigterm, signal.getsignal(signal.SIGTERM))
+
     def test_overwrite_dumps_the_target_before_resetting_and_restoring_in_one_transaction(self) -> None:
         docker = RecordingDocker(self.already_migrated_host(), named_volume_report=DIVERGED_REPORT)
 
