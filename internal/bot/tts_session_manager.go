@@ -56,6 +56,7 @@ type guildTTSSession struct {
 	configGeneration          int64
 	voiceConn                 voiceConnection
 	voiceConnGeneration       int64
+	voiceConnectedAt          time.Time
 	lastPlaybackAt            time.Time
 	playedAudioForJob         bool
 	deferredSpeakingStopAt    time.Time
@@ -524,11 +525,18 @@ func (m *ttsSessionManager) nextIdleWaitLocked(session *guildTTSSession) time.Du
 	if m == nil || m.idleTimeout <= 0 {
 		return time.Millisecond
 	}
-	if session == nil || session.voiceConn == nil || session.lastPlaybackAt.IsZero() {
+	if session == nil || session.voiceConn == nil {
+		return m.idleTimeout
+	}
+	idleSince := session.lastPlaybackAt
+	if idleSince.IsZero() {
+		idleSince = session.voiceConnectedAt
+	}
+	if idleSince.IsZero() {
 		return m.idleTimeout
 	}
 
-	remaining := time.Until(session.lastPlaybackAt.Add(m.idleTimeout))
+	remaining := time.Until(idleSince.Add(m.idleTimeout))
 	if remaining <= 0 {
 		return time.Millisecond
 	}
@@ -970,6 +978,7 @@ func (c *ttsSessionPlaybackControl) attachVoiceConnection(conn voiceConnection) 
 	}
 	if conn != nil && session.voiceConn != conn {
 		session.voiceConnGeneration++
+		session.voiceConnectedAt = time.Now()
 		session.deferredSpeakingStopAt = time.Time{}
 		session.deferredSpeakingOwnsState = false
 	}
