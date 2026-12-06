@@ -146,43 +146,8 @@ jobs:
       - name: Build PoolBot and TTS server images
         run: docker compose build poolbot poolbot_tts
 
-      - name: Start PostgreSQL and TTS sidecar
-        run: |
-          for attempt in 1 2 3; do
-            if docker compose up -d poolbot_postgresql poolbot_tts; then
-              exit 0
-            fi
-
-            if [ "$attempt" -eq 3 ]; then
-              exit 1
-            fi
-
-            echo "docker compose up failed on attempt ${attempt}; retrying after cleanup"
-            docker compose down -v --remove-orphans || true
-            sleep $((attempt * 10))
-          done
-
-      - name: Wait for TTS sidecar liveness
-        run: |
-          docker compose exec -T poolbot_tts python - <<'PY'
-          import sys
-          import time
-          import urllib.request
-
-          deadline = time.time() + 240
-          url = 'http://localhost:8080/healthz'
-
-          while time.time() < deadline:
-              try:
-                  with urllib.request.urlopen(url, timeout=5) as resp:
-                      if resp.status == 200:
-                          sys.exit(0)
-              except Exception:
-                  pass
-              time.sleep(2)
-
-          sys.exit(1)
-          PY
+      - name: Start PostgreSQL and TTS sidecar and wait until healthy
+        run: docker compose up -d --wait --wait-timeout 240 poolbot_postgresql poolbot_tts
 
       - name: Run every sidecar unit test
         run: docker compose exec -T poolbot_tts python -m unittest discover -s /app -p 'test_*.py'
@@ -194,9 +159,9 @@ jobs:
         if: always()
         run: docker compose ps
 
-      - name: Show sidecar logs on failure
+      - name: Show PostgreSQL and sidecar logs on failure
         if: failure()
-        run: docker compose logs poolbot_tts
+        run: docker compose logs poolbot_postgresql poolbot_tts
 
       - name: Tear down compose services
         if: always()

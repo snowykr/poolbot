@@ -95,18 +95,7 @@ docker-build-source:
 # Docker 실행
 docker-up:
 	@echo "Starting Docker containers..."
-	@$(DOCKER_COMPOSE) up -d poolbot_postgresql poolbot_tts
-	@echo "Waiting for TTS server liveness..."
-	@for attempt in $$(seq 1 120); do \
-		if $(DOCKER_COMPOSE) exec -T poolbot_tts python -c "import sys, urllib.request; sys.exit(0) if urllib.request.urlopen('http://localhost:8080/healthz', timeout=5).status == 200 else sys.exit(1)" >/dev/null 2>&1; then \
-			break; \
-		fi; \
-		if [ $$attempt -eq 120 ]; then \
-			echo "TTS server did not become live in time"; \
-			exit 1; \
-		fi; \
-		sleep 2; \
-	done
+	@$(DOCKER_COMPOSE) up -d --wait --wait-timeout 240 poolbot_postgresql poolbot_tts
 	@$(DOCKER_COMPOSE) up -d poolbot
 	@echo "Containers started. Use 'make docker-logs' to view logs"
 
