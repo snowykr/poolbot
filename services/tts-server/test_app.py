@@ -12,7 +12,7 @@ import urllib.request
 import wave
 from importlib import import_module
 from pathlib import Path
-from unittest.mock import MagicMock, patch
+from unittest.mock import ANY, MagicMock, patch
 
 
 app_module = import_module("app")
@@ -347,7 +347,7 @@ class AppUnitTest(unittest.TestCase):
             content_type=app_module.MEDIA_TYPE_WAV,
         )
         gtts_mock.assert_called_once_with(
-            text=TEST_TEXT, content_type=app_module.MEDIA_TYPE_WAV
+            text=TEST_TEXT, content_type=app_module.MEDIA_TYPE_WAV, timeout=ANY
         )
 
     def test_synthesize_audio_does_not_fallback_on_local_configuration_error(
@@ -427,8 +427,8 @@ class AppUnitTest(unittest.TestCase):
             def __init__(self, **kwargs: object) -> None:
                 self.kwargs = kwargs
 
-            def save_sync(self, path: str) -> None:
-                calls.append("save_sync")
+            async def save(self, path: str) -> None:
+                calls.append("save")
                 Path(path).write_bytes(b"raw-edge-mp3")
 
         def fake_import_module(name: str):
@@ -477,7 +477,7 @@ class AppUnitTest(unittest.TestCase):
         self.assertEqual(19, result.sidecar_transcode_ms)
         self.assertEqual(30, result.first_audible_ms)
         self.assertEqual(3, result.initial_low_energy_frames)
-        self.assertEqual(["save_sync", "transcode", "leading", "trailing"], calls)
+        self.assertEqual(["save", "transcode", "leading", "trailing"], calls)
 
     def test_synthesize_gtts_maps_http_400_gtts_error_to_text_rejection(
         self,
@@ -532,7 +532,7 @@ class AppUnitTest(unittest.TestCase):
             def __init__(self, **_kwargs: object) -> None:
                 pass
 
-            def save_sync(self, _path: str) -> None:
+            async def save(self, _path: str) -> None:
                 raise NoAudioReceived(
                     "No audio was received. Please verify that your parameters are correct."
                 )
@@ -559,7 +559,7 @@ class AppUnitTest(unittest.TestCase):
             def __init__(self, **_kwargs: object) -> None:
                 pass
 
-            def save_sync(self, _path: str) -> None:
+            async def save(self, _path: str) -> None:
                 raise WebSocketError("temporary websocket disconnect")
 
         def fake_import_module(name: str):

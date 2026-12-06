@@ -15,7 +15,7 @@ import sys
 import tempfile
 import time
 import wave
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Final
@@ -153,6 +153,15 @@ GTTS_TIMEOUT = (
 FFMPEG_TIMEOUT_SECONDS = resolve_float_env(
     "TTS_SERVER_FFMPEG_TIMEOUT_SECONDS", 15.0, min_exclusive=0.0
 )
+EDGE_SYNTH_BUDGET_SECONDS = resolve_float_env(
+    "TTS_SERVER_EDGE_SYNTH_BUDGET_SECONDS", 20.0, min_exclusive=0.0
+)
+EDGE_PROVIDER_TIMEOUT_SECONDS = min(
+    resolve_float_env(
+        "TTS_SERVER_EDGE_PROVIDER_TIMEOUT_SECONDS", 10.0, min_exclusive=0.0
+    ),
+    EDGE_SYNTH_BUDGET_SECONDS,
+)
 GTTS_VOLUME_GAIN = volume_module.resolve_gtts_volume_gain(
     os.getenv("TTS_SERVER_GTTS_VOLUME_GAIN")
 )
@@ -255,6 +264,17 @@ PROVIDER_MODEL_REJECTION_PHRASES: Final[tuple[str, ...]] = (
     "unknown voice",
     "voice not found",
 )
+
+
+class SynthBudget:
+    def __init__(
+        self, seconds: float, clock: Callable[[], float] = time.monotonic
+    ) -> None:
+        self._clock = clock
+        self._deadline = clock() + seconds
+
+    def remaining(self) -> float:
+        return max(0.0, self._deadline - self._clock())
 
 
 @dataclass(frozen=True)
@@ -976,11 +996,16 @@ def synthesize_edge(
 
     try:
         try:
-            Communicate(
+            communicate = Communicate(
                 text=text,
                 voice=edge_voice,
                 rate=edge_rate_for_speed(speed),
-            ).save_sync(str(mp3_path))
+            )
+            asyncio.run(
+                asyncio.wait_for(
+                    communicate.save(str(mp3_path)), EDGE_PROVIDER_TIMEOUT_SECONDS
+                )
+            )
         except Exception as exc:
             rejection = provider_rejection_error("edge", exc)
             if rejection is not None:
@@ -1004,7 +1029,9 @@ def synthesize_edge(
         mp3_path.unlink(missing_ok=True)
 
 
-def synthesize_gtts(text: str, content_type: str) -> SynthesizeResult:
+def synthesize_gtts(
+    text: str, content_type: str, timeout: tuple[float, float] = GTTS_TIMEOUT
+) -> SynthesizeResult:
     gTTS = import_module("gtts").gTTS
 
     buffer = io.BytesIO()
@@ -1013,7 +1040,7 @@ def synthesize_gtts(text: str, content_type: str) -> SynthesizeResult:
             text=text,
             lang=GTTS_LANGUAGE,
             tld=GTTS_TLD,
-            timeout=GTTS_TIMEOUT,
+            timeout=timeout,
             lang_check=False,
         ).write_to_fp(buffer)
     except Exception as exc:
@@ -1300,32 +1327,49 @@ def validate_cartesia_wav(audio: bytes) -> None:
 
 
 def synthesize_audio(
-    text: str, voice_key: str, speed: float, content_type: str = MEDIA_TYPE_WAV
+    text: str,
+    voice_key: str,
+    speed: float,
+    content_type: str = MEDIA_TYPE_WAV,
+    *,
+    edge_budget: SynthBudget | None = None,
 ) -> SynthesizeResult:
     if voice_key == GTTS_VOICE_KEY:
         return synthesize_gtts(text=text, content_type=content_type)
 
     edge_voice = EDGE_VOICE_KEYS.get(voice_key)
     if edge_voice is not None:
+        budget = edge_budget or SynthBudget(EDGE_SYNTH_BUDGET_SECONDS)
         try:
             return synthesize_edge(
                 text=text, edge_voice=edge_voice, speed=speed, content_type=content_type
             )
         except ProviderFailureError as exc:
+            remaining_seconds = budget.remaining()
+            fallback_skipped = remaining_seconds <= 0.0
             log_sidecar_diagnostic(
                 logging.WARNING,
-                "edge_fallback",
+                "edge_fallback_skipped" if fallback_skipped else "edge_fallback",
                 exc,
                 operation="edge_fallback",
-                fallback="edge synthesis failed; falling back to gtts",
+                fallback="edge synthesis failed",
                 fields={
                     "voice_key": voice_key,
                     "fallback_voice_key": GTTS_VOICE_KEY,
                     **provider_failure_cause_fields(exc),
                 },
             )
+            if fallback_skipped:
+                raise
             return replace(
-                synthesize_gtts(text=text, content_type=content_type),
+                synthesize_gtts(
+                    text=text,
+                    content_type=content_type,
+                    timeout=(
+                        min(GTTS_TIMEOUT[0], remaining_seconds),
+                        min(GTTS_TIMEOUT[1], remaining_seconds),
+                    ),
+                ),
                 fallback_from=EDGE_PROVIDER_NAME,
             )
 
