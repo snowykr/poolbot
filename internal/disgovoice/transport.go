@@ -116,6 +116,7 @@ type managerImpl struct {
 	inner         disgovoice.Manager
 	log           *slog.Logger
 	closeObserver GatewayCloseDiagnosticsObserver
+	owner         ConnectionOwner
 	opMu          sync.Mutex
 	targetMu      sync.Mutex
 	targets       map[disgovoice.Gateway]voiceGatewayDiagnosticsTarget
@@ -142,6 +143,14 @@ type ManagerOption func(*managerImpl)
 func WithLogger(log *slog.Logger) ManagerOption {
 	return func(m *managerImpl) {
 		m.log = log
+	}
+}
+
+// WithConnectionOwner labels the manager's transport logs with the feature
+// that owns its connections.
+func WithConnectionOwner(owner ConnectionOwner) ManagerOption {
+	return func(m *managerImpl) {
+		m.owner = owner
 	}
 }
 
@@ -175,7 +184,10 @@ func NewManager(session Session, selfUserID string, options ...ManagerOption) (M
 	}
 	disgoOptions := []disgovoice.ManagerConfigOpt{
 		disgovoice.WithDaveSessionCreateFunc(golibdave.NewSession),
-		disgovoice.WithConnConfigOpts(disgovoice.WithConnGatewayCreateFunc(manager.newObservedGateway)),
+		disgovoice.WithConnConfigOpts(
+			disgovoice.WithConnGatewayCreateFunc(manager.newObservedGateway),
+			disgovoice.WithUDPConnCreateFunc(newMediaKeyTrackingUDPConn),
+		),
 	}
 	if manager.log != nil {
 		disgoOptions = append(disgoOptions, disgovoice.WithLogger(manager.log))
@@ -234,6 +246,7 @@ func (m *managerImpl) Join(ctx context.Context, guildID, channelID string, cfg J
 	}
 	gateway := rawConn.Gateway()
 	m.rememberGatewayTarget(gateway, parsedGuildID.String(), parsedChannelID.String())
+	m.attachGatewayTargetMediaKey(gateway, rawConn.UDP())
 	if err := rawConn.Open(ctx, parsedChannelID, cfg.Mute, cfg.Deaf); err != nil {
 		m.forgetGatewayTarget(gateway)
 		closeCtx, cancel := context.WithTimeout(context.Background(), defaultSpeakingTimeout)
@@ -241,9 +254,12 @@ func (m *managerImpl) Join(ctx context.Context, guildID, channelID string, cfg J
 		rawConn.Close(closeCtx)
 		return nil, err
 	}
-	return newTransportConnection(rawConn, parsedGuildID.String(), parsedChannelID.String(), func() {
+	connection := newTransportConnection(rawConn, parsedGuildID.String(), parsedChannelID.String(), func() {
 		m.forgetGatewayTarget(gateway)
-	}), nil
+	})
+	connection.owner = m.owner
+	m.attachGatewayTargetConnection(gateway, connection)
+	return connection, nil
 }
 
 func (m *managerImpl) Close(ctx context.Context) {

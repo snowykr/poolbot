@@ -603,17 +603,28 @@ func (c *stubDisgoConn) closeCount() int {
 }
 
 type stubUDPConn struct {
-	mu         sync.Mutex
-	writes     [][]byte
-	writeErr   error
-	shortWrite bool
+	mu           sync.Mutex
+	writes       [][]byte
+	writeErr     error
+	shortWrite   bool
+	secretKeyErr error
+}
+
+func (c *stubUDPConn) rejectSecretKeys(err error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.secretKeyErr = err
 }
 
 func (c *stubUDPConn) LocalAddr() net.Addr { return nil }
 
 func (c *stubUDPConn) RemoteAddr() net.Addr { return nil }
 
-func (c *stubUDPConn) SetSecretKey(disgovoice.EncryptionMode, []byte) error { return nil }
+func (c *stubUDPConn) SetSecretKey(disgovoice.EncryptionMode, []byte) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.secretKeyErr
+}
 
 func (c *stubUDPConn) SetDeadline(time.Time) error { return nil }
 

@@ -66,7 +66,7 @@ func (c *transportConnection) ensureSpeaking(ctx context.Context) error {
 	speakCtx, cancel := speakingContext(ctx)
 	defer cancel()
 	if err := c.conn.SetSpeaking(speakCtx, disgovoice.SpeakingFlagMicrophone); err != nil {
-		logger.Warn("event=%q action=%q outcome=%q guild_id=%q voice_channel_id=%q speaking=%q error_class=%q error_detail=%q error_fingerprint=%q", "music_voice_transport", "ensure_speaking", "failure", c.guildID, c.channelID, fmt.Sprintf("%t", true), voiceTransportSpeakingErrorClass(err), voiceTransportSafeErrorDetail(err), voiceTransportErrorFingerprint(err))
+		logger.Warn("event=%q action=%q outcome=%q guild_id=%q voice_channel_id=%q speaking=%q error_class=%q error_detail=%q error_fingerprint=%q", c.owner.transportLogEvent(), "ensure_speaking", "failure", c.guildID, c.channelID, fmt.Sprintf("%t", true), voiceTransportSpeakingErrorClass(err), voiceTransportSafeErrorDetail(err), voiceTransportErrorFingerprint(err))
 		return err
 	}
 	c.stateMu.Lock()
@@ -93,6 +93,15 @@ func (c *transportConnection) recordSpeakingSignalLocked(at time.Time) {
 		return
 	}
 	c.speakingSignaledAt = at
+}
+
+func (c *transportConnection) announceSpeakingOnNextSend() {
+	if c == nil {
+		return
+	}
+	c.stateMu.Lock()
+	c.speaking = false
+	c.stateMu.Unlock()
 }
 
 func (c *transportConnection) isSpeaking() bool {
