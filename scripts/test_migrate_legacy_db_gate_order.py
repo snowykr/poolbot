@@ -564,6 +564,22 @@ class MigrateLegacyDBGateOrderTest(unittest.TestCase):
         self.assertEqual([], docker.lifecycle(since=docker.index_of(resets_target) + 1))
         self.assertIn(f"Leaving the app stack stopped because {TARGET_POSSIBLY_REPLACED}", output)
 
+    def test_container_whose_stop_was_interrupted_is_restarted(self) -> None:
+        stops_first_app = runs("stop", APP_CONTAINERS[0])
+        docker = RecordingDocker(
+            self.already_migrated_host(),
+            named_volume_report=DIVERGED_REPORT,
+            interrupted_after=stops_first_app,
+        )
+
+        _, error, _ = self.migrate(docker, allow_target_overwrite=True)
+
+        self.assertIsInstance(error, KeyboardInterrupt)
+        self.assertEqual(
+            [("start", APP_CONTAINERS[0])],
+            docker.lifecycle(since=docker.index_of(stops_first_app) + 1),
+        )
+
     def test_overwrite_dumps_the_target_before_resetting_and_restoring_in_one_transaction(self) -> None:
         docker = RecordingDocker(self.already_migrated_host(), named_volume_report=DIVERGED_REPORT)
 

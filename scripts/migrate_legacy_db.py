@@ -828,16 +828,16 @@ def resolve_source_db_config(
     )
 
 
-def stop_container_if_running(name: str) -> bool:
+def stop_container_if_running(name: str, record_stopping: Callable[[str], None]) -> None:
     payload = inspect_container(name)
     if payload is None:
-        return False
+        return
     state = cast(dict[str, Any], payload.get("State") or {})
     if not state.get("Running"):
-        return False
+        return
+    record_stopping(name)
     log(f"Stopping running container {name}")
     _ = run_command([*DOCKER, "stop", name], capture_output=True)
-    return True
 
 
 def remove_container_if_present(name: str) -> None:
@@ -1527,8 +1527,7 @@ def migrate_with_app_stack_stopped(
     app_stack: StoppedAppStack,
 ) -> MigrationResult:
     for name in APP_CONTAINER_NAMES:
-        if stop_container_if_running(name):
-            app_stack.containers.append(name)
+        stop_container_if_running(name, app_stack.containers.append)
 
     source_report = capture_database_report(source_container.name, source_db)
     write_json(workspace / "source-report.json", source_report)
