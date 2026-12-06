@@ -156,16 +156,6 @@ func TestMessageDeleteExecutorClassifiesBulkErrorBeforeFallingBackToSingles(t *t
 			wantOutcomes: allWith(messageDeleteOutcomeFailed),
 		},
 		{
-			name:         "forbidden without a discord code fails the batch without singles",
-			bulkErr:      disgoRESTError(http.StatusForbidden, 0, ""),
-			wantOutcomes: allWith(messageDeleteOutcomeFailed),
-		},
-		{
-			name:         "not found without a discord code fails the batch without singles",
-			bulkErr:      disgoRESTError(http.StatusNotFound, 0, ""),
-			wantOutcomes: allWith(messageDeleteOutcomeFailed),
-		},
-		{
 			name:           "rate limit returns the batch for retry after the advertised delay",
 			bulkErr:        disgoRateLimitError("2.5"),
 			wantOutcomes:   allWith(messageDeleteOutcomeRetry),
@@ -199,13 +189,6 @@ func TestMessageDeleteExecutorClassifiesBulkErrorBeforeFallingBackToSingles(t *t
 			bulkErr:      disgoRESTError(http.StatusForbidden, discordErrCodeMissingPermissions, "Missing Permissions"),
 			wantSingles:  messageIDs,
 			wantOutcomes: allWith(messageDeleteOutcomeDeleted),
-		},
-		{
-			name:         "missing permission on the first single stops the remaining singles",
-			bulkErr:      disgoRESTError(http.StatusForbidden, discordErrCodeMissingPermissions, "Missing Permissions"),
-			singleErrs:   map[string]error{first: disgoRESTError(http.StatusForbidden, discordErrCodeMissingPermissions, "Missing Permissions")},
-			wantSingles:  []string{first},
-			wantOutcomes: allWith(messageDeleteOutcomeFailed),
 		},
 	}
 

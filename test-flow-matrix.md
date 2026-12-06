@@ -14,7 +14,7 @@
 | 1C | Immediate cleanup | full cleanup | `handleImmediateCleanup` reports full-delete success count |
 | 1C | Immediate cleanup | duration filter | `executeImmediateCleanup` deletes only messages within duration window |
 | 1C | Immediate cleanup | fetch failure | `executeImmediateCleanup` returns fetch errors without reporting false deletions |
-| 1C | Delete fallback | bulk delete failure | `deleteMessages` falls back to single deletes and reports partial success |
+| 1C | Delete fallback | bulk delete failure | `deleteMessages` falls back to single deletes and reports partial success when the bulk request is rejected; unknown-channel or missing-access bulk errors fail the batch and retryable bulk errors leave it for retry, both without single deletes |
 | 1D | Handler wrappers | inactive cleanup success | inactive config persists and runtime starts with success follow-up |
 | 1D | Handler wrappers | `/풀봇 삭제 끄기` disable success | dedicated delete disable path removes config and returns disabled follow-up |
 | 1D | Handler wrappers | timer cleanup success | timer config persists and runtime starts with success follow-up |

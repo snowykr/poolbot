@@ -4960,7 +4960,8 @@ func (b *Bot) deleteOverdueTimerMessagesForConfigTarget(channel cleanupChannelTa
 			}
 			return matches, nil
 		},
-		stopAfterFailure: true,
+		stopAfterFailure:            true,
+		stopAfterMissingPermissions: true,
 	})
 	if err != nil {
 		return err

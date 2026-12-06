@@ -1814,7 +1814,7 @@ func (b *Bot) deleteMessagesReportingBatchFailureTarget(channel cleanupChannelTa
 		return b.deleteChannelMessagesFn(channel.ID, messageIDs), nil
 	}
 
-	report, _ := b.executeMessageDeletes(channel, messageIDs, singleMessageDeletePolicy{})
+	report, _ := b.executeMessageDeletes(channel, messageIDs, singleMessageDeletePolicy{stopAfterMissingPermissions: true})
 	deleted := 0
 	for _, result := range report.results {
 		if result.outcome == messageDeleteOutcomeDeleted || result.outcome == messageDeleteOutcomeUnknown {
@@ -1861,8 +1861,9 @@ func (b *Bot) deleteMessagesDetailedTarget(channel cleanupChannelTarget, message
 }
 
 type singleMessageDeletePolicy struct {
-	continueBefore   func(messageID string) (bool, error)
-	stopAfterFailure bool
+	continueBefore              func(messageID string) (bool, error)
+	stopAfterFailure            bool
+	stopAfterMissingPermissions bool
 }
 
 type messageDeleteReport struct {
@@ -1928,6 +1929,9 @@ func (b *Bot) executeMessageDeletes(channel cleanupChannelTarget, messageIDs []s
 	individual = append(individual, individualOnly...)
 
 	for i, messageID := range individual {
+		if i > 0 {
+			time.Sleep(SingleDeleteSleep)
+		}
 		if singles.continueBefore != nil {
 			proceed, err := singles.continueBefore(messageID)
 			if err != nil {
@@ -1937,9 +1941,6 @@ func (b *Bot) executeMessageDeletes(channel cleanupChannelTarget, messageIDs []s
 				return report, nil
 			}
 		}
-		if i > 0 {
-			time.Sleep(SingleDeleteSleep)
-		}
 
 		result := b.deleteSingleMessageDetailedTarget(channel, messageID)
 		report.results = append(report.results, result)
@@ -1948,9 +1949,14 @@ func (b *Bot) executeMessageDeletes(channel cleanupChannelTarget, messageIDs []s
 		}
 
 		logger.Warn("Failed to delete message: %v", result.err)
-		if singleDeleteFailureMakesChannelUnusable(result.err) {
+		if deleteFailureMakesChannelUnusable(result.err) {
 			report.channelErr = result.err
 			report.settleWithoutRequest(individual[i+1:], messageDeleteOutcomeFailed, result.err, 0)
+			return report, nil
+		}
+		if singles.stopAfterMissingPermissions && isDiscordRESTErrorCode(result.err, discordErrCodeMissingPermissions) {
+			report.channelErr = result.err
+			report.settleWithoutRequest(individual[i+1:], messageDeleteOutcomeRetry, result.err, 0)
 			return report, nil
 		}
 		if singles.stopAfterFailure {
@@ -1984,22 +1990,18 @@ const (
 )
 
 func resolveBulkDeleteFailure(err error) bulkDeleteFailureResolution {
-	if isDiscordRESTErrorCode(err, discordErrCodeMissingPermissions) {
-		return bulkDeleteFailureFallsBackToSingles
-	}
-
-	switch failure := classifyDiscordRequestFailure(err); {
-	case failure.channelUnusable():
+	switch {
+	case deleteFailureMakesChannelUnusable(err):
 		return bulkDeleteFailureFailsBatch
-	case failure == discordRequestFailureRetryable:
+	case classifyDiscordRequestFailure(err) == discordRequestFailureRetryable:
 		return bulkDeleteFailureRetriesBatch
 	default:
 		return bulkDeleteFailureFallsBackToSingles
 	}
 }
 
-func singleDeleteFailureMakesChannelUnusable(err error) bool {
-	return isDiscordRESTErrorCode(err, discordErrCodeUnknownChannel, discordErrCodeMissingAccess, discordErrCodeMissingPermissions)
+func deleteFailureMakesChannelUnusable(err error) bool {
+	return isDiscordRESTErrorCode(err, discordErrCodeUnknownChannel, discordErrCodeMissingAccess)
 }
 
 func (b *Bot) deleteSingleMessageDetailedTarget(channel cleanupChannelTarget, messageID string) messageDeleteResult {
