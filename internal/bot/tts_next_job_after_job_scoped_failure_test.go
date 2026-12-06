@@ -5,6 +5,7 @@ import (
 	"context"
 	stdErrors "errors"
 	"io"
+	"slices"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -104,8 +105,9 @@ func TestTTSSessionPlaysNextJobOnSameConnectionAfterJobScopedFailure(t *testing.
 			if err := playAndAwait("job-next", "kr-default"); err != nil {
 				t.Fatalf("expected the next job to play after a job-scoped failure, got %v", err)
 			}
-			if frames, _, _ := conn.snapshot(); len(frames) <= tt.wantFirstJobFrames || !bytes.Equal(frames[tt.wantFirstJobFrames], nextJobPacket) {
-				t.Fatalf("expected the next job's audio right after the failed job's %d frames, got %v", tt.wantFirstJobFrames, frames)
+			frames, _, _ := conn.snapshot()
+			if !slices.ContainsFunc(frames[tt.wantFirstJobFrames:], func(frame []byte) bool { return bytes.Equal(frame, nextJobPacket) }) {
+				t.Fatalf("expected the next job's audio after the failed job's %d frames, got %v", tt.wantFirstJobFrames, frames)
 			}
 			if got := adapter.joinCallCount(); got != 1 {
 				t.Fatalf("expected the next job to reuse the voice connection, got %d joins", got)

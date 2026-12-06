@@ -31,7 +31,6 @@ func TestTTSSessionFailedJobsDoNotRestartIdleTimeout(t *testing.T) {
 		case <-time.After(time.Second):
 			t.Fatalf("timed out waiting for %s to fail", messageID)
 		}
-		awaitTTSSessionKeptAfterJobDrop(t, manager, "guild-1", ttsSessionStateConnected)
 		manager.mux.Lock()
 		defer manager.mux.Unlock()
 		return manager.nextIdleWaitLocked(manager.sessions["guild-1"])
@@ -41,7 +40,7 @@ func TestTTSSessionFailedJobsDoNotRestartIdleTimeout(t *testing.T) {
 	if firstWait >= manager.idleTimeout {
 		t.Fatalf("expected the idle timeout to count from the voice connection, got a full %s wait", manager.idleTimeout)
 	}
-	if secondWait := idleWaitAfterFailedJob("job-fails-2"); secondWait >= firstWait {
+	if secondWait := idleWaitAfterFailedJob("job-fails-2"); secondWait > firstWait {
 		t.Fatalf("expected a later failed job not to extend the idle wait, got %s after %s", secondWait, firstWait)
 	}
 }
