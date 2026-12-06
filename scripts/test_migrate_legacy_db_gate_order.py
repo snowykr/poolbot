@@ -1,12 +1,14 @@
 from __future__ import annotations
 
-from contextlib import redirect_stdout
+from contextlib import contextmanager, redirect_stderr, redirect_stdout
 import io
 import json
 from pathlib import Path
+import signal
 import subprocess
 import tempfile
-from typing import Any, Callable
+from types import FrameType
+from typing import Any, Callable, Iterator
 import unittest
 from unittest import mock
 
@@ -18,6 +20,9 @@ SNAPSHOT_SOURCE = migrate_legacy_db.TEMP_SOURCE_CONTAINER_NAME
 APP_CONTAINERS = migrate_legacy_db.APP_CONTAINER_NAMES
 DATA_DIR = migrate_legacy_db.POSTGRES_DATA_DIR
 TARGET_DUMP_NAME = "poolbot-target-before-overwrite.dump"
+TARGET_POSSIBLY_REPLACED = "the named-volume target database may have been replaced during this run"
+PSQL_SCRIPT_ERROR_EXIT_STATUS = 3
+SIGTERM_EXIT_STATUS = 143
 
 LEGACY_REPORT = {
     "tables": ["public.channels"],
@@ -72,24 +77,36 @@ class RecordingDocker:
         named_volume_report: dict[str, Any],
         restored_report: dict[str, Any] = LEGACY_REPORT,
         failing: Callable[[list[str]], bool] = never,
+        failure_status: int = 1,
         interrupted_at: Callable[[list[str]], bool] = never,
+        interrupted_after: Callable[[list[str]], bool] = never,
+        sigterm_at: Callable[[list[str]], bool] = never,
     ) -> None:
         self.containers = containers
         self.named_volume_report = named_volume_report
         self.restored_report = restored_report
         self.failing = failing
+        self.failure_status = failure_status
         self.interrupted_at = interrupted_at
+        self.interrupted_after = interrupted_after
+        self.sigterm_at = sigterm_at
         self.commands: list[list[str]] = []
         self.dump_targets: dict[str, str] = {}
 
     def run(self, command: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
         command = list(command)
         self.commands.append(command)
+        if self.sigterm_at(command):
+            signal.raise_signal(signal.SIGTERM)
         if self.interrupted_at(command):
             raise KeyboardInterrupt
         if self.failing(command):
-            raise subprocess.CalledProcessError(1, command, output="", stderr="injected failure")
+            raise subprocess.CalledProcessError(
+                self.failure_status, command, output="", stderr="injected failure"
+            )
         returncode, stdout = self.respond(command, kwargs)
+        if self.interrupted_after(command):
+            raise KeyboardInterrupt
         return subprocess.CompletedProcess(command, returncode, stdout=stdout, stderr="")
 
     def respond(self, command: list[str], kwargs: dict[str, Any]) -> tuple[int, str]:
@@ -172,6 +189,27 @@ def resets_target(command: list[str]) -> bool:
     return any("DROP SCHEMA" in argument for argument in command)
 
 
+def only_first(predicate: Callable[[list[str]], bool]) -> Callable[[list[str]], bool]:
+    matched = False
+
+    def first_match(command: list[str]) -> bool:
+        nonlocal matched
+        if matched or not predicate(command):
+            return False
+        matched = True
+        return True
+
+    return first_match
+
+
+class UnhandledSigterm(BaseException):
+    pass
+
+
+def fail_on_unhandled_sigterm(_signum: int, _frame: FrameType | None) -> None:
+    raise UnhandledSigterm
+
+
 class MigrateLegacyDBGateOrderTest(unittest.TestCase):
     def setUp(self) -> None:
         tmp = tempfile.TemporaryDirectory()
@@ -219,6 +257,19 @@ class MigrateLegacyDBGateOrderTest(unittest.TestCase):
         output = io.StringIO()
         result: migrate_legacy_db.MigrationResult | None = None
         error: BaseException | None = None
+        with self.docker_replaced_by(docker, compatibility_error), redirect_stdout(output):
+            try:
+                result = migrate_legacy_db.perform_migration(
+                    self.settings(allow_target_overwrite=allow_target_overwrite)
+                )
+            except (ValueError, subprocess.CalledProcessError, KeyboardInterrupt) as exc:
+                error = exc
+        return result, error, output.getvalue()
+
+    @contextmanager
+    def docker_replaced_by(
+        self, docker: RecordingDocker, compatibility_error: Exception | None = None
+    ) -> Iterator[None]:
         with (
             mock.patch.object(migrate_legacy_db.subprocess, "run", side_effect=docker.run),
             mock.patch.object(
@@ -229,15 +280,24 @@ class MigrateLegacyDBGateOrderTest(unittest.TestCase):
                 "assert_runtime_migration_compatibility",
                 side_effect=compatibility_error,
             ),
-            redirect_stdout(output),
         ):
-            try:
-                result = migrate_legacy_db.perform_migration(
-                    self.settings(allow_target_overwrite=allow_target_overwrite)
-                )
-            except (ValueError, subprocess.CalledProcessError, KeyboardInterrupt) as exc:
-                error = exc
-        return result, error, output.getvalue()
+            yield
+
+    def run_main(self, docker: RecordingDocker, *, allow_target_overwrite: bool) -> tuple[int, str]:
+        output = io.StringIO()
+        with (
+            self.docker_replaced_by(docker),
+            mock.patch.object(migrate_legacy_db, "parse_args", return_value=mock.Mock()),
+            mock.patch.object(
+                migrate_legacy_db,
+                "resolve_runtime_settings",
+                return_value=self.settings(allow_target_overwrite=allow_target_overwrite),
+            ),
+            redirect_stdout(output),
+            redirect_stderr(output),
+        ):
+            exit_status = migrate_legacy_db.main()
+        return exit_status, output.getvalue()
 
     def test_already_migrated_host_is_refused_before_anything_is_stopped(self) -> None:
         docker = RecordingDocker(self.already_migrated_host(), named_volume_report=DIVERGED_REPORT)
@@ -271,29 +331,42 @@ class MigrateLegacyDBGateOrderTest(unittest.TestCase):
             (
                 "source dump fails before any container is removed",
                 runs("pg_dump", SNAPSHOT_SOURCE),
+                1,
                 APP_CONTAINERS,
                 [("start", name) for name in APP_CONTAINERS],
             ),
             (
                 "only the container that was running is restarted",
                 runs("pg_dump", SNAPSHOT_SOURCE),
+                1,
                 ("poolbot_tts",),
                 [("start", "poolbot_tts")],
             ),
             (
-                "overwrite transaction fails after containers were removed",
+                "restore script converter fails before the overwrite transaction starts",
+                runs("pg_restore", DATABASE),
+                1,
+                APP_CONTAINERS,
+                [("compose-up", *APP_CONTAINERS)],
+            ),
+            (
+                "psql reports a restore script error, so the overwrite transaction rolled back",
                 resets_target,
+                PSQL_SCRIPT_ERROR_EXIT_STATUS,
                 APP_CONTAINERS,
                 [("compose-up", *APP_CONTAINERS)],
             ),
         )
-        for name, failing, running_apps, expected_restart in cases:
+        for name, failing, failure_status, running_apps, expected_restart in cases:
             with self.subTest(name):
                 containers = self.already_migrated_host()
                 for app in APP_CONTAINERS:
                     containers[app]["State"]["Running"] = app in running_apps
                 docker = RecordingDocker(
-                    containers, named_volume_report=DIVERGED_REPORT, failing=failing
+                    containers,
+                    named_volume_report=DIVERGED_REPORT,
+                    failing=failing,
+                    failure_status=failure_status,
                 )
 
                 _, error, output = self.migrate(docker, allow_target_overwrite=True)
@@ -402,8 +475,8 @@ class MigrateLegacyDBGateOrderTest(unittest.TestCase):
                 [("start", name) for name in APP_CONTAINERS],
             ),
             (
-                "interrupted during the overwrite transaction, after containers were removed",
-                resets_target,
+                "interrupted while dumping the target, after containers were removed",
+                runs("pg_dump", DATABASE),
                 [("compose-up", *APP_CONTAINERS)],
             ),
         )
@@ -421,6 +494,41 @@ class MigrateLegacyDBGateOrderTest(unittest.TestCase):
                 self.assertEqual(
                     expected_restart,
                     docker.lifecycle(since=docker.index_of(interrupted_at) + 1),
+                )
+
+    def test_apps_stay_stopped_once_the_restore_transaction_started_without_a_proven_rollback(self) -> None:
+        overwrite = (self.already_migrated_host, DIVERGED_REPORT, resets_target)
+        first_restore = (
+            self.already_migrated_host,
+            EMPTY_REPORT,
+            runs("pg_restore", DATABASE, "--single-transaction"),
+        )
+        cases = (
+            ("overwrite commits, then an interrupt arrives", overwrite, {"interrupted_after": True}),
+            ("interrupt while the overwrite client is in flight", overwrite, {"interrupted_at": True}),
+            ("overwrite client exits 1", overwrite, {"failing": True, "failure_status": 1}),
+            ("overwrite client exits 2", overwrite, {"failing": True, "failure_status": 2}),
+            ("first restore commits, then an interrupt arrives", first_restore, {"interrupted_after": True}),
+            ("first restore client exits 1", first_restore, {"failing": True, "failure_status": 1}),
+        )
+        for name, (containers, named_volume_report, transaction), outcome in cases:
+            with self.subTest(name):
+                docker = RecordingDocker(
+                    containers(),
+                    named_volume_report=named_volume_report,
+                    **{
+                        option: transaction if value is True else value
+                        for option, value in outcome.items()
+                    },
+                )
+
+                _, error, output = self.migrate(docker, allow_target_overwrite=True)
+
+                self.assertIsNotNone(error)
+                self.assertEqual([], docker.lifecycle(since=docker.index_of(transaction) + 1))
+                self.assertIn(
+                    f"Leaving {', '.join(APP_CONTAINERS)} stopped because {TARGET_POSSIBLY_REPLACED}",
+                    output,
                 )
 
     def test_overwrite_dumps_the_target_before_resetting_and_restoring_in_one_transaction(self) -> None:

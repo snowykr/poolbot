@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import hashlib
@@ -12,7 +13,7 @@ from pathlib import Path
 import subprocess
 import sys
 import time
-from typing import Any, Callable, TypeVar, cast
+from typing import Any, Callable, Iterator, TypeVar, cast
 import uuid
 
 
@@ -25,6 +26,7 @@ DEFAULT_BACKUP_DIR = Path.home() / "poolbot-backups"
 DEFAULT_LEGACY_DATA_DIR = REPO_ROOT / "data" / "postgres"
 RUNTIME_COMPATIBILITY_OWNER = "internal/database/database.go"
 T = TypeVar("T")
+TargetReplacement = Callable[[frozenset[int]], AbstractContextManager[None]]
 SOURCE_TABLES_SQL = """
 SELECT COALESCE(
   json_agg(format('%I.%I', schemaname, tablename) ORDER BY format('%I.%I', schemaname, tablename)),
@@ -447,6 +449,12 @@ SCHEMA_MIGRATIONS_TABLE = "public.schema_migrations"
 POSTGRES_DATA_DIR = "/var/lib/postgresql/data"
 TARGET_BEFORE_OVERWRITE_DUMP_NAME = "poolbot-target-before-overwrite.dump"
 RESET_TARGET_SQL = "DROP SCHEMA IF EXISTS public CASCADE; CREATE SCHEMA public;"
+PSQL_SCRIPT_ERROR_EXIT_STATUS = 3
+TARGET_POSSIBLY_REPLACED_REASON = (
+    "the named-volume target database may have been replaced during this run; "
+    "verify it before starting the stack"
+)
+TARGET_REPLACED_REASON = "the named-volume target database was replaced during this run"
 
 
 @dataclass(frozen=True)
@@ -925,7 +933,7 @@ def run_postgres_client_text(
     executable: str,
     extra_args: list[str],
     *,
-    on_success: Callable[[], None] | None = None,
+    transaction: AbstractContextManager[None] | None = None,
 ) -> subprocess.CompletedProcess[str]:
     def operation(pgpass_path: str) -> subprocess.CompletedProcess[str]:
         command = postgres_client_command(
@@ -935,10 +943,8 @@ def run_postgres_client_text(
             extra_args,
             pgpass_path=pgpass_path,
         )
-        completed = run_command(command, capture_output=True)
-        if on_success is not None:
-            on_success()
-        return completed
+        with transaction or nullcontext():
+            return run_command(command, capture_output=True)
 
     return with_container_pgpass(container, db, operation)
 
@@ -951,7 +957,7 @@ def run_postgres_client_file(
     *,
     stdin_path: Path | None = None,
     stdout_path: Path | None = None,
-    on_success: Callable[[], None] | None = None,
+    transaction: AbstractContextManager[None] | None = None,
 ) -> subprocess.CompletedProcess[bytes]:
     def operation(pgpass_path: str) -> subprocess.CompletedProcess[bytes]:
         command = postgres_client_command(
@@ -962,10 +968,8 @@ def run_postgres_client_file(
             pgpass_path=pgpass_path,
             stdin=stdin_path is not None,
         )
-        completed = run_command_bytes(command, stdin_path=stdin_path, stdout_path=stdout_path)
-        if on_success is not None:
-            on_success()
-        return completed
+        with transaction or nullcontext():
+            return run_command_bytes(command, stdin_path=stdin_path, stdout_path=stdout_path)
 
     return with_container_pgpass(container, db, operation)
 
@@ -1266,7 +1270,7 @@ def create_logical_backup(container: str, db: DatabaseConfig, dump_path: Path) -
 
 
 def restore_logical_backup(
-    container: str, db: DatabaseConfig, dump_path: Path, on_committed: Callable[[], None]
+    container: str, db: DatabaseConfig, dump_path: Path, replacing_target: TargetReplacement
 ) -> None:
     log("Restoring logical backup into named-volume target")
     _ = run_postgres_client_file(
@@ -1282,12 +1286,12 @@ def restore_logical_backup(
             "--single-transaction",
         ],
         stdin_path=dump_path,
-        on_success=on_committed,
+        transaction=replacing_target(frozenset()),
     )
 
 
 def reset_and_restore_logical_backup(
-    container: str, db: DatabaseConfig, dump_path: Path, on_committed: Callable[[], None]
+    container: str, db: DatabaseConfig, dump_path: Path, replacing_target: TargetReplacement
 ) -> None:
     log("Resetting the non-empty named-volume target and restoring the logical backup in one transaction")
     script_path = temporary_restore_script_path()
@@ -1322,7 +1326,7 @@ def reset_and_restore_logical_backup(
                 "-f",
                 script_path,
             ],
-            on_success=on_committed,
+            transaction=replacing_target(frozenset({PSQL_SCRIPT_ERROR_EXIT_STATUS})),
         )
     finally:
         remove_container_file(container, script_path)
@@ -1476,6 +1480,21 @@ def refuse_unapproved_overwrite_of_running_target(
     )
 
 
+@contextmanager
+def target_replacement(
+    app_stack: StoppedAppStack, proven_rollback_exit_statuses: frozenset[int]
+) -> Iterator[None]:
+    reason_before_transaction = app_stack.left_stopped_reason
+    app_stack.left_stopped_reason = TARGET_POSSIBLY_REPLACED_REASON
+    try:
+        yield
+    except subprocess.CalledProcessError as exc:
+        if exc.returncode in proven_rollback_exit_statuses:
+            app_stack.left_stopped_reason = reason_before_transaction
+        raise
+    app_stack.left_stopped_reason = TARGET_REPLACED_REASON
+
+
 def recover_stopped_app_stack(project_dir: Path, app_stack: StoppedAppStack) -> None:
     if not app_stack.containers:
         return
@@ -1540,8 +1559,8 @@ def migrate_with_app_stack_stopped(
             source_mode=source_mode,
         )
 
-    def mark_target_replaced() -> None:
-        app_stack.left_stopped_reason = "the named-volume target database was replaced during this run"
+    def replacing_target(proven_rollback_exit_statuses: frozenset[int]) -> AbstractContextManager[None]:
+        return target_replacement(app_stack, proven_rollback_exit_statuses)
 
     if action == "reset-and-restore":
         target_dump_path = workspace / TARGET_BEFORE_OVERWRITE_DUMP_NAME
@@ -1551,9 +1570,9 @@ def migrate_with_app_stack_stopped(
             workspace / f"{target_dump_path.name}.sha256",
             f"{target_checksum}  {target_dump_path.name}\n",
         )
-        reset_and_restore_logical_backup(CONTAINER_NAME, settings.db, dump_path, mark_target_replaced)
+        reset_and_restore_logical_backup(CONTAINER_NAME, settings.db, dump_path, replacing_target)
     else:
-        restore_logical_backup(CONTAINER_NAME, settings.db, dump_path, mark_target_replaced)
+        restore_logical_backup(CONTAINER_NAME, settings.db, dump_path, replacing_target)
     analyze_database(CONTAINER_NAME, settings.db)
 
     target_after = capture_database_report(CONTAINER_NAME, settings.db)
