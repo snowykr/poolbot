@@ -6,6 +6,8 @@ const (
 	defaultMaxQueueSize     = 25
 	unlimitedPlaybackTime   = 0
 	unlimitedMusicQueueSize = 0
+
+	defaultStopTeardownEnqueueWait = 20 * time.Second
 )
 
 // SessionOption configures a SessionManager.

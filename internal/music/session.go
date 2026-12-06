@@ -18,6 +18,10 @@ var ErrQueueFull = errors.New("music queue is full")
 // ErrVoiceChannelConflict reports that a guild session is owned by another voice channel.
 var ErrVoiceChannelConflict = errors.New("music session is locked to another voice channel")
 
+// ErrStopInProgress reports that a track could not be queued because the guild
+// session was still tearing down a stop when the caller gave up waiting.
+var ErrStopInProgress = errors.New("music session stop is in progress")
+
 // Track describes a resolved music item queued for playback.
 type Track struct {
 	GuildID        string
@@ -121,6 +125,7 @@ type SessionManager struct {
 	eventCallback                SessionEventCallback
 	logCallback                  SessionLogCallback
 	recoverableRetryPolicy       RecoverableRetryPolicy
+	stopTeardownEnqueueWait      time.Duration
 }
 
 type guildSession struct {
@@ -140,6 +145,7 @@ type guildSession struct {
 	generation              uint64
 	skipRequested           bool
 	stopRequested           bool
+	queueClearingTeardown   bool
 	previousRequested       bool
 	paused                  bool
 	restartArmed            bool
@@ -171,6 +177,8 @@ func NewSessionManager(playback PlaybackFunc, options ...SessionOption) *Session
 		maxQueueSize:    defaultMaxQueueSize,
 		playbackTimeout: defaultPlaybackTimeout,
 		now:             time.Now,
+
+		stopTeardownEnqueueWait: defaultStopTeardownEnqueueWait,
 	}
 	for _, option := range options {
 		if option != nil {
@@ -194,11 +202,9 @@ func (m *SessionManager) Enqueue(ctx context.Context, guildID string, track Trac
 	}
 
 	var event *SessionEvent
-	m.mu.Lock()
-	session := m.sessions[normalizedGuildID]
-	if session == nil {
-		session = &guildSession{queue: NewQueueWithCapacity(m.maxQueueSize)}
-		m.sessions[normalizedGuildID] = session
+	session, err := m.lockSessionAcceptingTracks(ctx, normalizedGuildID)
+	if err != nil {
+		return err
 	}
 	previousTargetVoiceChannelID := session.targetVoiceChannelID
 	trackVoiceChannelID := strings.TrimSpace(track.VoiceChannelID)
@@ -227,6 +233,7 @@ func (m *SessionManager) Enqueue(ctx context.Context, guildID string, track Trac
 	session.generation++
 	session.skipRequested = false
 	session.stopRequested = false
+	session.queueClearingTeardown = false
 	session.previousRequested = false
 	generation := session.generation
 	session.playing = true

@@ -1,6 +1,8 @@
 package music
 
 import (
+	"context"
+	"fmt"
 	"strings"
 	"time"
 )
@@ -114,6 +116,7 @@ func (s *guildSession) takeVoiceConnectionLocked() VoiceConnection {
 func (s *guildSession) finishTerminalLocked(clearQueue bool) {
 	s.playing = false
 	s.prepareTerminalLocked(clearQueue)
+	s.queueClearingTeardown = false
 	s.terminalDiagnostics = sessionPendingDiagnostics{}
 }
 
@@ -132,6 +135,7 @@ func (s *guildSession) prepareTerminalLocked(clearQueue bool) {
 	s.returnSlot = nil
 	s.previousSlot = nil
 	if clearQueue {
+		s.queueClearingTeardown = true
 		s.queue.Clear()
 		s.queueGeneration++
 	}
@@ -186,6 +190,7 @@ func (s *guildSession) hasActiveStopWorkLocked(activeDone <-chan struct{}) bool 
 func (s *guildSession) applyStopIntentLocked() {
 	s.rememberTerminalDiagnosticsLocked(s.pendingDiagnosticsLocked())
 	s.stopRequested = true
+	s.queueClearingTeardown = true
 	s.skipRequested = false
 	s.previousRequested = false
 	s.paused = false
@@ -199,4 +204,41 @@ func (s *guildSession) applyStopIntentLocked() {
 	s.previousSlot = nil
 	s.clearRetryLocked()
 	s.queue.Clear()
+}
+
+func (s *guildSession) queueClearingTeardownDoneLocked() <-chan struct{} {
+	if !s.queueClearingTeardown {
+		return nil
+	}
+	return s.activeDoneLocked()
+}
+
+func (m *SessionManager) lockSessionAcceptingTracks(ctx context.Context, guildID string) (*guildSession, error) {
+	var waitLimit <-chan time.Time
+	for {
+		m.mu.Lock()
+		session := m.sessions[guildID]
+		if session == nil {
+			session = &guildSession{queue: NewQueueWithCapacity(m.maxQueueSize)}
+			m.sessions[guildID] = session
+		}
+		teardownDone := session.queueClearingTeardownDoneLocked()
+		if teardownDone == nil {
+			return session, nil
+		}
+		m.mu.Unlock()
+
+		if waitLimit == nil {
+			timer := time.NewTimer(m.stopTeardownEnqueueWait)
+			defer timer.Stop()
+			waitLimit = timer.C
+		}
+		select {
+		case <-teardownDone:
+		case <-ctx.Done():
+			return nil, fmt.Errorf("%w: %w", ErrStopInProgress, ctx.Err())
+		case <-waitLimit:
+			return nil, ErrStopInProgress
+		}
+	}
 }
