@@ -102,6 +102,7 @@ func newCommandOptions(options []*discordApplicationCommandDataOption) []*comman
 }
 
 func invokePoolBotCommand(b *Bot, session *discordSession, i *discordInteractionCreate) {
+	resolveInteractionChannelOptions(i)
 	b.handleApplicationCommandInteractionHandle(newCommandInteractionHandleWithIdentity(i, func() string {
 		if session == nil || session.State == nil || session.State.User == nil {
 			return ""
@@ -120,6 +121,7 @@ func invokeDeleteLeafCommand(b *Bot, i *discordInteractionCreate, leafName strin
 		GuildID:           i.GuildID,
 		ChannelID:         i.ChannelID,
 		MemberPermissions: discordPermissionAdministrator,
+		ResolvedChannels:  resolvedChannelsForOptions(i.GuildID, discordPermissionAdministrator, options),
 	}
 	b.handlePoolBotCommandInvocationHandle(handle, ctx, poolBotCommandInvocation{
 		PrimaryName: "삭제",
@@ -506,6 +508,7 @@ func TestOnInteractionCreateRoutesDeleteStatusFlow(t *testing.T) {
 		),
 	})
 	i.Member.Permissions = discordPermissionAdministrator
+	resolveInteractionChannelOptions(i)
 
 	b.onInteractionCreate(i)
 
