@@ -239,6 +239,49 @@ class MigrateLegacyDBGateOrderTest(unittest.TestCase):
             all(docker.containers[name]["State"]["Running"] for name in (DATABASE, *APP_CONTAINERS))
         )
 
+    def test_overwrite_dumps_the_target_before_resetting_and_restoring_in_one_transaction(self) -> None:
+        docker = RecordingDocker(self.already_migrated_host(), named_volume_report=DIVERGED_REPORT)
+
+        result, error, _ = self.migrate(docker, allow_target_overwrite=True)
+
+        self.assertIsNone(error)
+        assert result is not None
+        self.assertEqual("reset-and-restore", result.action)
+
+        target_dump = result.workspace / TARGET_DUMP_NAME
+        self.assertEqual(str(target_dump), docker.dump_targets.get(DATABASE))
+        self.assertEqual(f"dump of {DATABASE}".encode(), target_dump.read_bytes())
+        self.assertTrue((result.workspace / f"{TARGET_DUMP_NAME}.sha256").exists())
+
+        reset_commands = [command for command in docker.commands if resets_target(command)]
+        self.assertEqual(1, len(reset_commands))
+        reset_and_restore = reset_commands[0]
+        self.assertLess(
+            docker.index_of(runs("pg_dump", DATABASE)),
+            docker.index_of(resets_target),
+        )
+        self.assertIn("psql", reset_and_restore)
+        self.assertIn("--single-transaction", reset_and_restore)
+        self.assertEqual("ON_ERROR_STOP=1", reset_and_restore[reset_and_restore.index("-v") + 1])
+        restore_script = reset_and_restore[reset_and_restore.index("-f") + 1]
+        self.assertLess(
+            next(index for index, argument in enumerate(reset_and_restore) if "DROP SCHEMA" in argument),
+            reset_and_restore.index("-f"),
+        )
+
+        script_writers = [
+            command
+            for command in docker.commands
+            if "pg_restore" in command and restore_script in command
+        ]
+        self.assertEqual(1, len(script_writers))
+        self.assertNotIn("-d", script_writers[0])
+        self.assertNotIn("--single-transaction", script_writers[0])
+        self.assertLess(docker.commands.index(script_writers[0]), docker.index_of(resets_target))
+        self.assertFalse(
+            [command for command in docker.commands if "pg_restore" in command and "-d" in command]
+        )
+
 
 if __name__ == "__main__":
     _ = unittest.main()

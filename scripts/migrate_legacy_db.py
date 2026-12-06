@@ -445,6 +445,8 @@ FROM schema_lines;
 """
 SCHEMA_MIGRATIONS_TABLE = "public.schema_migrations"
 POSTGRES_DATA_DIR = "/var/lib/postgresql/data"
+TARGET_BEFORE_OVERWRITE_DUMP_NAME = "poolbot-target-before-overwrite.dump"
+RESET_TARGET_SQL = "DROP SCHEMA IF EXISTS public CASCADE; CREATE SCHEMA public;"
 
 
 @dataclass(frozen=True)
@@ -876,6 +878,10 @@ def temporary_pgpass_path() -> str:
     return f"/tmp/poolbot-migration-pgpass-{uuid.uuid4().hex}"
 
 
+def temporary_restore_script_path() -> str:
+    return f"/tmp/poolbot-migration-restore-{uuid.uuid4().hex}.sql"
+
+
 def install_container_pgpass(container: str, db: DatabaseConfig, pgpass_path: str) -> None:
     command = docker_exec_command(
         container,
@@ -1199,17 +1205,6 @@ def assert_runtime_migration_compatibility(container: str, db: DatabaseConfig) -
         )
 
 
-def reset_target_database(container: str, db: DatabaseConfig) -> None:
-    log("Resetting existing non-empty named-volume target database")
-    reset_sql = "DROP SCHEMA IF EXISTS public CASCADE; CREATE SCHEMA public;"
-    _ = run_postgres_client_text(
-        container,
-        db,
-        "psql",
-        ["-X", "-v", "ON_ERROR_STOP=1", "-c", reset_sql],
-    )
-
-
 def backup_workspace(backup_root: Path, max_attempts: int = 5) -> Path:
     os.umask(0o077)
     backup_root.mkdir(parents=True, exist_ok=True)
@@ -1269,6 +1264,45 @@ def restore_logical_backup(container: str, db: DatabaseConfig, dump_path: Path) 
         ],
         stdin_path=dump_path,
     )
+
+
+def reset_and_restore_logical_backup(container: str, db: DatabaseConfig, dump_path: Path) -> None:
+    log("Resetting the non-empty named-volume target and restoring the logical backup in one transaction")
+    script_path = temporary_restore_script_path()
+    try:
+        _ = run_command_bytes(
+            docker_exec_command(
+                container,
+                [
+                    "pg_restore",
+                    "--clean",
+                    "--if-exists",
+                    "--no-owner",
+                    "--no-privileges",
+                    "-f",
+                    script_path,
+                ],
+                stdin=True,
+            ),
+            stdin_path=dump_path,
+        )
+        _ = run_postgres_client_text(
+            container,
+            db,
+            "psql",
+            [
+                "-X",
+                "-v",
+                "ON_ERROR_STOP=1",
+                "--single-transaction",
+                "-c",
+                RESET_TARGET_SQL,
+                "-f",
+                script_path,
+            ],
+        )
+    finally:
+        remove_container_file(container, script_path)
 
 
 def analyze_database(container: str, db: DatabaseConfig) -> None:
@@ -1479,9 +1513,16 @@ def perform_migration(settings: RuntimeSettings) -> MigrationResult:
                 source_mode=source_mode,
             )
         if action == "reset-and-restore":
-            reset_target_database(CONTAINER_NAME, settings.db)
-
-        restore_logical_backup(CONTAINER_NAME, settings.db, dump_path)
+            target_dump_path = workspace / TARGET_BEFORE_OVERWRITE_DUMP_NAME
+            create_logical_backup(CONTAINER_NAME, settings.db, target_dump_path)
+            target_checksum = sha256_file(target_dump_path)
+            write_text(
+                workspace / f"{target_dump_path.name}.sha256",
+                f"{target_checksum}  {target_dump_path.name}\n",
+            )
+            reset_and_restore_logical_backup(CONTAINER_NAME, settings.db, dump_path)
+        else:
+            restore_logical_backup(CONTAINER_NAME, settings.db, dump_path)
         analyze_database(CONTAINER_NAME, settings.db)
 
         target_after = capture_database_report(CONTAINER_NAME, settings.db)
@@ -1509,6 +1550,8 @@ def print_success_summary(settings: RuntimeSettings, result: MigrationResult) ->
     print("Legacy database migration completed.")
     print(f"Artifacts: {result.workspace}")
     print(f"Backup dump: {result.workspace / 'poolbot-legacy.dump'}")
+    if result.action == "reset-and-restore":
+        print(f"Overwritten target dump: {result.workspace / TARGET_BEFORE_OVERWRITE_DUMP_NAME}")
     print(f"Legacy bind mount preserved at: {settings.legacy_data_dir}")
     print(f"Source mode: {result.source_mode}")
     print(f"Migration action: {result.action}")
