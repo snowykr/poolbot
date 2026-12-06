@@ -241,9 +241,11 @@ func (m *managerImpl) Join(ctx context.Context, guildID, channelID string, cfg J
 		rawConn.Close(closeCtx)
 		return nil, err
 	}
-	return newTransportConnection(rawConn, parsedGuildID.String(), parsedChannelID.String(), func() {
+	connection := newTransportConnection(rawConn, parsedGuildID.String(), parsedChannelID.String(), func() {
 		m.forgetGatewayTarget(gateway)
-	}), nil
+	})
+	m.attachGatewayTargetConnection(gateway, connection)
+	return connection, nil
 }
 
 func (m *managerImpl) Close(ctx context.Context) {

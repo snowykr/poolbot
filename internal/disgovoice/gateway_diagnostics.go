@@ -18,6 +18,7 @@ type GatewayCloseDiagnosticsObserver func(guildID string, voiceChannelID string,
 type voiceGatewayDiagnosticsTarget struct {
 	guildID        string
 	voiceChannelID string
+	connection     *transportConnection
 }
 
 // WithGatewayCloseDiagnosticsObserver registers a bounded diagnostic observer
@@ -37,11 +38,11 @@ func (m *managerImpl) observedGatewayCloseHandler(closeHandlerFunc disgovoice.Cl
 		if closeHandlerFunc != nil {
 			closeHandlerFunc(gateway, err)
 		}
-		if m != nil {
-			// disgo v0.20+ invokes the close handler only when the gateway
-			// terminates, so the close is never a reconnectable one.
-			m.observeGatewayCloseTarget(gateway, false, err)
+		if m == nil || gateway == nil {
+			return
 		}
+		reopenedByDependency := gateway.Status() == disgovoice.StatusReady
+		m.observeGatewayCloseTarget(gateway, reopenedByDependency, err)
 	}
 }
 
@@ -59,6 +60,9 @@ func (m *managerImpl) observeGatewayCloseTarget(gateway disgovoice.Gateway, reco
 	if !ok {
 		return
 	}
+	if reconnect {
+		target.connection.announceSpeakingOnNextSend()
+	}
 	m.ObserveGatewayCloseDiagnostics(target.guildID, target.voiceChannelID, reconnect, err)
 	if observer != nil {
 		observer(target.guildID, target.voiceChannelID, reconnect, err)
@@ -75,6 +79,20 @@ func (m *managerImpl) rememberGatewayTarget(gateway disgovoice.Gateway, guildID,
 		m.targets = map[disgovoice.Gateway]voiceGatewayDiagnosticsTarget{}
 	}
 	m.targets[gateway] = voiceGatewayDiagnosticsTarget{guildID: strings.TrimSpace(guildID), voiceChannelID: strings.TrimSpace(voiceChannelID)}
+}
+
+func (m *managerImpl) attachGatewayTargetConnection(gateway disgovoice.Gateway, connection *transportConnection) {
+	if m == nil || gateway == nil {
+		return
+	}
+	m.targetMu.Lock()
+	defer m.targetMu.Unlock()
+	target, ok := m.targets[gateway]
+	if !ok {
+		return
+	}
+	target.connection = connection
+	m.targets[gateway] = target
 }
 
 func (m *managerImpl) forgetGatewayTarget(gateway disgovoice.Gateway) {

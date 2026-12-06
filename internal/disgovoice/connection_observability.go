@@ -95,6 +95,15 @@ func (c *transportConnection) recordSpeakingSignalLocked(at time.Time) {
 	c.speakingSignaledAt = at
 }
 
+func (c *transportConnection) announceSpeakingOnNextSend() {
+	if c == nil {
+		return
+	}
+	c.stateMu.Lock()
+	c.speaking = false
+	c.stateMu.Unlock()
+}
+
 func (c *transportConnection) isSpeaking() bool {
 	if c == nil {
 		return false
