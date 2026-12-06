@@ -536,6 +536,7 @@ func (b *Bot) restoreInactiveCleanupRuntimeIfMissingTarget(parent context.Contex
 
 	ctx, cancel := b.newCleanupTaskContext(parent)
 	task := newInactiveCleanupTask(channel.ID, interval, lastActivity, generation, cancel)
+	task.armedFromPersistedActivity = true
 
 	b.cleanupTasksMux.Lock()
 	if ctx.Err() != nil {
@@ -617,6 +618,10 @@ func (b *Bot) launchInactiveCleanupRuntimeTarget(ctx context.Context, channel cl
 			break
 		}
 
+		if task.armedFromPersistedActivity && !b.persistedActivityIsStillNewest(ctx, channel, taskKey, task) {
+			return
+		}
+
 		delay := computeInactiveCleanupDelayAt(b.cleanupNow(), task.Interval, armedLastActivity)
 		if b.afterInactiveStartupDelayComputedFn != nil {
 			b.afterInactiveStartupDelayComputedFn(taskKey, task, delay)
@@ -642,6 +647,127 @@ func (b *Bot) launchInactiveCleanupRuntimeTarget(ctx context.Context, channel cl
 			b.discardCurrentCleanupTask(taskKey, task)
 		}
 	}()
+}
+
+func (b *Bot) persistedActivityIsStillNewest(ctx context.Context, channel cleanupChannelTarget, taskKey string, task *CleanupTask) bool {
+	failures := 0
+	waitBeforeRetry := func() bool {
+		delay := computeTimerRetryDelay(failures)
+		failures++
+		if b.waitForCleanupDelay(ctx, delay) {
+			return true
+		}
+		b.discardCurrentCleanupTask(taskKey, task)
+		return false
+	}
+
+	for {
+		missedActivity, err := b.newestHumanActivityInChannel(channel)
+		if err != nil {
+			switch classifyDiscordRequestFailure(err) {
+			case discordRequestFailureChannelGone:
+				_, retireErr := b.retireTerminalInactiveCleanupTask(channel.GuildID, channel.ID, taskKey, task)
+				if retireErr == nil {
+					logger.Warn("Stopping inactive cleanup restore for channel %s and retiring its config because the channel no longer exists: %v", channel.Name, err)
+					b.discardCurrentCleanupTask(taskKey, task)
+					return false
+				}
+				err = retireErr
+			case discordRequestFailureAccessDenied:
+				logger.Warn("Suspending inactive cleanup for channel %s until its next activity and keeping its config because the bot cannot access the channel: %v", channel.Name, err)
+				b.discardCurrentCleanupTask(taskKey, task)
+				return false
+			}
+			logger.Warn("Retrying inactive cleanup restore for channel %s before arming from persisted activity: %v", channel.Name, err)
+			if !waitBeforeRetry() {
+				return false
+			}
+			continue
+		}
+		if missedActivity == nil || !missedActivity.After(*task.armedAt) {
+			return true
+		}
+
+		if err := b.refreshInactiveLastActivity(channel.GuildID, channel.ID, missedActivity); err != nil {
+			logger.Warn("Retrying inactive cleanup restore for channel %s after last activity update failed: %v", channel.Name, err)
+			if !waitBeforeRetry() {
+				return false
+			}
+			continue
+		}
+		if !b.isCleanupTaskCurrent(taskKey, task) {
+			return false
+		}
+
+		_, stillArmedFromStaleActivity, err := b.currentInactiveSnapshotConfig(channel.GuildID, channel.ID, task.Interval, task.armedAt, inactiveCleanupTaskGeneration(task))
+		if err != nil {
+			logger.Warn("Retrying inactive cleanup restore for channel %s after config revalidation failed: %v", channel.Name, err)
+			if !waitBeforeRetry() {
+				return false
+			}
+			continue
+		}
+		if stillArmedFromStaleActivity {
+			logger.Warn("Retrying inactive cleanup restore for channel %s because newer activity at %s was not persisted", channel.Name, missedActivity.Format(time.RFC3339Nano))
+			if !waitBeforeRetry() {
+				return false
+			}
+			continue
+		}
+
+		b.discardCurrentCleanupTask(taskKey, task)
+		b.maybeRestoreCleanupRuntimeAfterStopFailure(channel.GuildID, channel.ID, taskKey, task, nil)
+		return false
+	}
+}
+
+func (b *Bot) newestHumanActivityInChannel(channel cleanupChannelTarget) (*time.Time, error) {
+	messages, err := b.fetchChannelMessagesPageTarget(channel, "")
+	if err != nil {
+		return nil, fmt.Errorf("failed to fetch newest messages: %w", err)
+	}
+
+	var newest *time.Time
+	for _, message := range messages {
+		if !hasMessageID(message) || messageAuthorIsBot(message) {
+			continue
+		}
+		postedAt, err := messageSnowflakeTimestamp(messageID(message))
+		if err != nil {
+			continue
+		}
+		postedAt = normalizeTimestamp(postedAt)
+		if newest == nil || postedAt.After(*newest) {
+			newest = &postedAt
+		}
+	}
+
+	return newest, nil
+}
+
+func (b *Bot) persistedInactiveCleanupConfigMatches(guildID, channelID string, interval int, lastActivity *time.Time, generation int64) (bool, error) {
+	if lastActivity == nil {
+		return b.suspendedInactiveCleanupConfigMatchesCurrent(guildID, channelID, interval, generation)
+	}
+
+	return b.inactiveCleanupConfigMatchesCurrent(guildID, channelID, interval, lastActivity, generation)
+}
+
+func (b *Bot) suspendedInactiveCleanupConfigMatchesCurrent(guildID, channelID string, interval int, generation int64) (bool, error) {
+	config, err := b.getChannelConfig(guildID, channelID)
+	if err != nil {
+		return false, fmt.Errorf("failed to get channel config for suspended inactive validation: %w", err)
+	}
+	if config == nil || !config.Enabled || config.LastActivity != nil {
+		return false, nil
+	}
+
+	normalizedMode, err := normalizePersistedCleanupConfig(config.Option, config.Interval)
+	if err != nil || normalizedMode != CleanupModeInactive || config.Interval != interval {
+		return false, nil
+	}
+
+	return normalizeInactiveCleanupGeneration(config.ConfigGeneration) == normalizeInactiveCleanupGeneration(generation), nil
 }
 
 func (b *Bot) runInactivePurgeUntilSettled(ctx context.Context, channel cleanupChannelTarget, taskKey string, task *CleanupTask, armedLastActivity *time.Time, purgeCutoff time.Time) {
@@ -1004,7 +1130,7 @@ func (b *Bot) retirePersistedInactiveCleanupConfigWithGeneration(guildID, channe
 	expectedGeneration = normalizeInactiveCleanupGeneration(expectedGeneration)
 
 	if b.removeChannelConfigIfMatchesFn != nil {
-		matches, err := b.inactiveCleanupConfigMatchesCurrent(guildID, channelID, expectedInterval, expectedLastActivity, expectedGeneration)
+		matches, err := b.persistedInactiveCleanupConfigMatches(guildID, channelID, expectedInterval, expectedLastActivity, expectedGeneration)
 		if err != nil {
 			return false, fmt.Errorf("failed to retire inactive cleanup config: %w", err)
 		}

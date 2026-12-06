@@ -10673,8 +10673,15 @@ func TestLoadPersistentDataRestoresInactiveRuntimeWithoutPersistenceWrite(t *tes
 	b.cancelCleanupTaskRuntime(channel.GuildID, channel.ID)
 }
 
-func TestLoadPersistentDataSkipsSuspendedInactiveRuntime(t *testing.T) {
+func TestLoadPersistentDataDefersSuspendedInactiveRuntimeToMissedActivityRestore(t *testing.T) {
 	b := newTestBot()
+	deferredRestores := 0
+	b.launchInactiveStartupRestoreFn = func(guildID, channelID string, interval int, lastActivity *time.Time) {
+		deferredRestores++
+		if guildID != "guild-1" || channelID != "channel-1" || interval != 300 || lastActivity != nil {
+			t.Fatalf("unexpected deferred restore %s/%s interval=%d lastActivity=%v", guildID, channelID, interval, lastActivity)
+		}
+	}
 	b.getAllEnabledChannelsFn = func() ([]*models.Channel, error) {
 		return []*models.Channel{{
 			GuildID:   "guild-1",
@@ -10718,6 +10725,9 @@ func TestLoadPersistentDataSkipsSuspendedInactiveRuntime(t *testing.T) {
 	b.cleanupTasksMux.RUnlock()
 	if exists {
 		t.Fatal("expected suspended inactive startup not to register a runtime")
+	}
+	if deferredRestores != 1 {
+		t.Fatalf("expected suspended inactive startup to defer one missed activity restore, got %d", deferredRestores)
 	}
 }
 
@@ -17491,11 +17501,10 @@ func TestRunInactiveStartupRestoreRetriesConfigLookupErrors(t *testing.T) {
 	}
 }
 
-func TestRunInactiveStartupRestoreSkipsSuspendedInactiveSnapshot(t *testing.T) {
+func TestRunInactiveStartupRestoreLeavesSuspendedInactiveSnapshotUnarmedWithoutMissedActivity(t *testing.T) {
 	b := newTestBot()
-	b.getChannelConfigFn = func(string, string) (*models.Channel, error) {
-		t.Fatal("suspended inactive snapshot should not re-read config")
-		return nil, nil
+	b.getChannelConfigFn = func(guildID, channelID string) (*models.Channel, error) {
+		return &models.Channel{GuildID: guildID, ChannelID: channelID, Enabled: true, Option: CleanupModeInactive, Interval: 300}, nil
 	}
 	b.getCachedChannelFn = func(string) (*discordChannel, error) {
 		t.Fatal("suspended inactive snapshot should not look up the channel")

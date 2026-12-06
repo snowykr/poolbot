@@ -71,6 +71,8 @@ type CleanupTask struct {
 	armedAt    *time.Time
 	generation int64
 	cancel     context.CancelFunc
+
+	armedFromPersistedActivity bool
 }
 
 type inactiveStartupRestoreSnapshot struct {
@@ -572,7 +574,7 @@ func (b *Bot) loadPersistentData() error {
 		}
 
 		if normalizedMode == CleanupModeInactive && ch.LastActivity == nil {
-			logger.Debug("Skipping suspended inactive cleanup runtime restore for channel ID %s", ch.ChannelID)
+			b.launchInactiveStartupRestoreWithGeneration(ch.GuildID, ch.ChannelID, ch.Interval, nil, ch.ConfigGeneration)
 			continue
 		}
 
@@ -5621,6 +5623,7 @@ func (b *Bot) inactiveRuntimeSatisfiesSnapshot(taskKey string, interval int, las
 
 func (b *Bot) runInactiveStartupRestore(ctx context.Context, guildID, channelID string, snapshotInterval int, snapshotLastActivity *time.Time, snapshotGeneration int64) {
 	if snapshotLastActivity == nil {
+		b.armSuspendedInactiveCleanupFromMissedActivity(ctx, guildID, channelID, snapshotInterval, snapshotGeneration)
 		return
 	}
 
@@ -5777,6 +5780,67 @@ func (b *Bot) runInactiveStartupRestore(ctx context.Context, guildID, channelID 
 
 		logger.Debug("Retrying inactive cleanup startup restore for channel %s because runtime ownership changed during final install", channelID)
 		continue
+	}
+}
+
+func (b *Bot) armSuspendedInactiveCleanupFromMissedActivity(ctx context.Context, guildID, channelID string, interval int, generation int64) {
+	channel := cleanupChannelTarget{GuildID: guildID, ID: channelID}
+	failures := 0
+	waitBeforeRetry := func() bool {
+		delay := computeTimerRetryDelay(failures)
+		failures++
+		return b.waitForCleanupDelay(ctx, delay)
+	}
+
+	for {
+		if ctx.Err() != nil {
+			return
+		}
+
+		stillSuspended, err := b.suspendedInactiveCleanupConfigMatchesCurrent(guildID, channelID, interval, generation)
+		if err != nil {
+			logger.Warn("Retrying suspended inactive cleanup restore for channel %s after config lookup failed: %v", channelID, err)
+			if !waitBeforeRetry() {
+				return
+			}
+			continue
+		}
+		if !stillSuspended {
+			return
+		}
+
+		missedActivity, err := b.newestHumanActivityInChannel(channel)
+		if err != nil {
+			switch classifyDiscordRequestFailure(err) {
+			case discordRequestFailureChannelGone:
+				_, retireErr := b.retirePersistedInactiveCleanupConfigWithGeneration(guildID, channelID, interval, nil, generation)
+				if retireErr == nil {
+					logger.Warn("Stopping suspended inactive cleanup restore for channel %s and retiring its config because the channel no longer exists: %v", channelID, err)
+					return
+				}
+				err = retireErr
+			case discordRequestFailureAccessDenied:
+				logger.Warn("Stopping suspended inactive cleanup restore for channel %s and keeping its config because the bot cannot access the channel: %v", channelID, err)
+				return
+			}
+			logger.Warn("Retrying suspended inactive cleanup restore for channel %s: %v", channelID, err)
+			if !waitBeforeRetry() {
+				return
+			}
+			continue
+		}
+		if missedActivity == nil {
+			return
+		}
+
+		if err := b.refreshInactiveLastActivity(guildID, channelID, missedActivity); err != nil {
+			logger.Warn("Retrying suspended inactive cleanup restore for channel %s after last activity update failed: %v", channelID, err)
+			if !waitBeforeRetry() {
+				return
+			}
+			continue
+		}
+		return
 	}
 }
 
