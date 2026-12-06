@@ -44,12 +44,13 @@ type StreamPipe struct {
 	cancel       context.CancelFunc
 	closeTimeout time.Duration
 	closed       atomic.Bool
-	readBytes    atomic.Int64
 	closeMu      sync.Mutex
 	waitOnce     sync.Once
 	waitErr      error
 	stderrDone   chan struct{}
 	stderrBuffer *streamDiagnosticBuffer
+
+	endOfStreamErr error
 }
 
 // BuildStreamArgs builds yt-dlp arguments for streaming validated YouTube audio.
@@ -132,30 +133,29 @@ func (p *StreamPipe) Read(buffer []byte) (int, error) {
 	if p == nil || p.stdout == nil {
 		return 0, io.EOF
 	}
-	n, err := p.stdout.Read(buffer)
-	if n > 0 {
-		p.readBytes.Add(int64(n))
+	if p.endOfStreamErr != nil {
+		return 0, p.endOfStreamErr
 	}
+	n, err := p.stdout.Read(buffer)
 	if err == nil {
 		return n, nil
 	}
 	if errors.Is(err, io.EOF) {
-		if n > 0 || p.readBytes.Load() > 0 {
-			return n, err
-		}
-		if !p.waitForStderrDrainWithin(p.closeTimeout) {
-			return n, err
-		}
-		completed, waitErr := p.waitForCommandWithin(p.closeTimeout)
-		if !completed {
-			return n, err
-		}
-		if waitErr != nil {
-			return n, newStreamCommandError("read", p.stderrRaw(waitErr), waitErr)
-		}
-		return n, err
+		p.endOfStreamErr = p.commandResultAtEndOfStream()
+		return n, p.endOfStreamErr
 	}
 	return n, newStreamCommandError("read", "", err)
+}
+
+func (p *StreamPipe) commandResultAtEndOfStream() error {
+	if !p.waitForStderrDrainWithin(p.closeTimeout) {
+		return io.EOF
+	}
+	completed, waitErr := p.waitForCommandWithin(p.closeTimeout)
+	if !completed || waitErr == nil {
+		return io.EOF
+	}
+	return newStreamCommandError("read", p.stderrRaw(waitErr), waitErr)
 }
 
 // Close terminates the underlying stream process and waits for cleanup.

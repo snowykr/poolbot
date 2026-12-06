@@ -24,15 +24,17 @@ type musicDownloadSpool struct {
 	path   string
 	done   chan struct{}
 
-	mu       sync.Mutex
-	cond     *sync.Cond
-	size     int64
-	offset   int64
-	complete bool
-	err      error
-	closed   bool
+	mu              sync.Mutex
+	cond            *sync.Cond
+	size            int64
+	offset          int64
+	complete        bool
+	err             error
+	downloadFailure error
+	closed          bool
 
 	closeOnce       sync.Once
+	closeErr        error
 	sourceCloseOnce sync.Once
 	quota           musicDownloadSpoolQuota
 }
@@ -93,11 +95,11 @@ func (s *musicDownloadSpool) copySource() {
 		n, readErr := s.source.Read(buffer)
 		if n > 0 {
 			if err := s.quota.Reserve(int64(n)); err != nil {
-				s.finishCopy(fmt.Errorf("reserve music download spool: %w", err))
+				s.failCopy(fmt.Errorf("reserve music download spool: %w", err))
 				return
 			}
 			if _, err := s.file.Write(buffer[:n]); err != nil {
-				s.finishCopy(fmt.Errorf("write music download spool: %w", err))
+				s.failCopy(fmt.Errorf("write music download spool: %w", err))
 				return
 			}
 			s.mu.Lock()
@@ -116,16 +118,25 @@ func (s *musicDownloadSpool) copySource() {
 			s.finishCopy(err)
 			return
 		}
-		s.finishCopy(fmt.Errorf("read music download source: %w", readErr))
+		s.failCopy(fmt.Errorf("read music download source: %w", readErr))
 		return
 	}
 }
 
+func (s *musicDownloadSpool) failCopy(failure error) {
+	s.completeCopy(failure, failure)
+}
+
 func (s *musicDownloadSpool) finishCopy(err error) {
+	s.completeCopy(err, nil)
+}
+
+func (s *musicDownloadSpool) completeCopy(err, downloadFailure error) {
 	s.mu.Lock()
 	if !s.complete {
 		s.complete = true
 		s.err = err
+		s.downloadFailure = downloadFailure
 		s.closeSource()
 	}
 	s.cond.Broadcast()
@@ -231,7 +242,6 @@ func (s *musicDownloadSpool) Close() error {
 	if s == nil {
 		return nil
 	}
-	var closeErr error
 	s.closeOnce.Do(func() {
 		s.mu.Lock()
 		s.closed = true
@@ -243,6 +253,9 @@ func (s *musicDownloadSpool) Close() error {
 		if s.done != nil {
 			<-s.done
 		}
+		s.mu.Lock()
+		closeErr := s.downloadFailure
+		s.mu.Unlock()
 		if s.quota != nil {
 			s.quota.Release()
 		}
@@ -256,6 +269,7 @@ func (s *musicDownloadSpool) Close() error {
 				closeErr = err
 			}
 		}
+		s.closeErr = closeErr
 	})
-	return closeErr
+	return s.closeErr
 }
