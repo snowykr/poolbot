@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"poolbot/internal/disgovoice"
 	"poolbot/internal/logger"
 	"poolbot/internal/music"
 )
@@ -40,9 +41,17 @@ func (l musicSessionVoiceLifecycle) Join(ctx context.Context, guildID, channelID
 	}
 	conn, err := joinMusicVoice(ctx, adapter, guildID, channelID, joinTimeout)
 	if err != nil {
-		return nil, err
+		return nil, attributeMusicJoinCleanupLeave(err)
 	}
 	return musicSessionVoiceConnection{voiceConnection: conn}, nil
+}
+
+func attributeMusicJoinCleanupLeave(err error) error {
+	var cleanupLeave *disgovoice.JoinCleanupLeaveError
+	if !errors.As(err, &cleanupLeave) {
+		return err
+	}
+	return &music.JoinCleanupLeaveError{ChannelID: cleanupLeave.ChannelID, Err: err}
 }
 
 var errMusicVoiceJoin = errors.New("music voice join")

@@ -12,6 +12,7 @@ import (
 	disgogateway "github.com/disgoorg/disgo/gateway"
 	"github.com/disgoorg/snowflake/v2"
 
+	"poolbot/internal/disgovoice"
 	"poolbot/internal/music"
 )
 
@@ -150,20 +151,21 @@ func pendingMusicPlaybackFailureNotifiers(b *Bot) int {
 }
 
 type failFirstJoinMusicVoiceAdapter struct {
-	failed bool
+	failed  bool
+	failure error
 }
 
 func (a *failFirstJoinMusicVoiceAdapter) Join(context.Context, string, string, bool, bool) (voiceConnection, error) {
 	if !a.failed {
 		a.failed = true
-		return nil, errors.New("voice handshake timed out")
+		return nil, a.failure
 	}
 	return &recordingMusicVoiceConnection{guildID: "guild-1", channelID: "voice-1"}, nil
 }
 
 func TestMusicSessionManagerAsksBotWhereMusicBotIs(t *testing.T) {
 	b := newTestBot()
-	adapter := &failFirstJoinMusicVoiceAdapter{}
+	adapter := &failFirstJoinMusicVoiceAdapter{failure: &disgovoice.JoinCleanupLeaveError{ChannelID: "voice-1", Err: errors.New("voice handshake timed out")}}
 	b.newMusicVoiceAdapterFn = func() voiceAdapter { return adapter }
 	b.musicBotVoiceChannelFn = func(guildID string) (string, bool) { return "voice-1", guildID == "guild-1" }
 	manager := b.getMusicSessionManager()

@@ -212,7 +212,7 @@ func TestSessionFailedVoiceJoinExpectsLeaveOnlyWhenBotReachedChannel(t *testing.
 		known        bool
 		wantConsumed bool
 	}{
-		{name: "bot reached the channel before the join failed", channelID: "voice-1", known: true, wantConsumed: true},
+		{name: "gateway still shows the bot in the channel", channelID: "voice-1", known: true, wantConsumed: false},
 		{name: "bot never reached the channel", known: true, wantConsumed: false},
 		{name: "presence unknown", wantConsumed: false},
 	}
