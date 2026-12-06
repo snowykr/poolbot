@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import sys
+import threading
 import unittest
 from importlib import import_module
 from pathlib import Path
@@ -13,6 +14,7 @@ if str(SIDECAR_DIR) not in sys.path:
 app = import_module("app")
 
 GO_CLIENT_DEFAULT_SYNTH_TIMEOUT_SECONDS = 30.0
+BLOCKED_RESOLVER_SECONDS = 5.0
 
 
 class ManualClock:
@@ -64,6 +66,36 @@ class EdgeSynthBudgetTest(unittest.TestCase):
 
         self.assertEqual(["cancelled"], outcomes)
         self.assertIsInstance(raised.exception.__cause__, asyncio.TimeoutError)
+
+    def test_edge_timeout_does_not_wait_for_a_blocked_resolver_thread(self) -> None:
+        resolver_may_return = threading.Event()
+        resolver_returned = threading.Event()
+        self.addCleanup(resolver_may_return.set)
+
+        def blocked_resolver() -> None:
+            resolver_may_return.wait(BLOCKED_RESOLVER_SECONDS)
+            resolver_returned.set()
+
+        class ResolvingCommunicate:
+            def __init__(self, **_kwargs: object) -> None:
+                pass
+
+            async def save(self, _path: str) -> None:
+                await asyncio.get_running_loop().run_in_executor(None, blocked_resolver)
+
+        edge_module = type("FakeEdgeModule", (), {"Communicate": ResolvingCommunicate})()
+        with patch.object(app, "import_module", return_value=edge_module), patch.object(
+            app, "EDGE_PROVIDER_TIMEOUT_SECONDS", 0.001
+        ):
+            with self.assertRaises(app.ProviderFailureError):
+                app.synthesize_edge(
+                    "안녕하세요",
+                    app.EDGE_VOICE_KEYS["edge-female"],
+                    1.0,
+                    app.MEDIA_TYPE_WAV,
+                )
+
+        self.assertFalse(resolver_returned.is_set())
 
     def test_fallback_is_skipped_once_the_budget_is_spent(self) -> None:
         clock = ManualClock()

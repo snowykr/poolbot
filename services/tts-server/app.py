@@ -16,7 +16,7 @@ import tempfile
 import threading
 import time
 import wave
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Coroutine, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -1034,6 +1034,26 @@ def transcode_mp3_bytes(
         ) from exc
 
 
+def run_without_joining_executor_threads(
+    request: Coroutine[object, object, None], timeout_seconds: float
+) -> None:
+    loop = asyncio.new_event_loop()
+    try:
+        loop.run_until_complete(asyncio.wait_for(request, timeout_seconds))
+    finally:
+        try:
+            abandoned = asyncio.all_tasks(loop)
+            for task in abandoned:
+                task.cancel()
+            if abandoned:
+                loop.run_until_complete(
+                    asyncio.gather(*abandoned, return_exceptions=True)
+                )
+            loop.run_until_complete(loop.shutdown_asyncgens())
+        finally:
+            loop.close()
+
+
 def synthesize_edge(
     text: str, edge_voice: str, speed: float, content_type: str
 ) -> SynthesizeResult:
@@ -1049,10 +1069,8 @@ def synthesize_edge(
                 voice=edge_voice,
                 rate=edge_rate_for_speed(speed),
             )
-            asyncio.run(
-                asyncio.wait_for(
-                    communicate.save(str(mp3_path)), EDGE_PROVIDER_TIMEOUT_SECONDS
-                )
+            run_without_joining_executor_threads(
+                communicate.save(str(mp3_path)), EDGE_PROVIDER_TIMEOUT_SECONDS
             )
         except Exception as exc:
             rejection = provider_rejection_error("edge", exc)
