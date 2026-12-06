@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 import asyncio
+import subprocess
 import sys
 import threading
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from importlib import import_module
 from pathlib import Path
 from unittest.mock import patch
@@ -15,6 +17,21 @@ app = import_module("app")
 
 GO_CLIENT_DEFAULT_SYNTH_TIMEOUT_SECONDS = 30.0
 BLOCKED_RESOLVER_SECONDS = 5.0
+ATTEMPTS_BEYOND_THE_RESOLVER_BOUND = 3
+STUCK_PROCESS_EXIT_SECONDS = 10.0
+PROCESS_WITH_A_STUCK_RESOLVER = '''
+import asyncio, sys, threading
+sys.path.insert(0, sys.argv[1])
+import app
+
+async def resolve_forever():
+    await asyncio.get_running_loop().run_in_executor(None, threading.Event().wait)
+
+try:
+    app.run_without_joining_executor_threads(resolve_forever(), 0.05)
+except asyncio.TimeoutError:
+    print("edge attempt timed out")
+'''
 
 
 class ManualClock:
@@ -92,6 +109,77 @@ class EdgeSynthBudgetTest(unittest.TestCase):
                 )
 
         self.assertFalse(resolver_returned.is_set())
+
+    def test_blocked_resolvers_never_outnumber_the_synthesis_slots(self) -> None:
+        resolver_bound = app.SYNTH_MAX_CONCURRENCY
+        attempts = resolver_bound + ATTEMPTS_BEYOND_THE_RESOLVER_BOUND
+        resolver_may_return = threading.Event()
+        self.addCleanup(resolver_may_return.set)
+        entered: list[threading.Thread] = []
+
+        def blocked_resolver() -> None:
+            entered.append(threading.current_thread())
+            resolver_may_return.wait(BLOCKED_RESOLVER_SECONDS)
+
+        class ResolvingCommunicate:
+            def __init__(self, **_kwargs: object) -> None:
+                pass
+
+            async def save(self, _path: str) -> None:
+                await asyncio.get_running_loop().run_in_executor(None, blocked_resolver)
+
+        def attempt(_index: int) -> BaseException | None:
+            try:
+                app.synthesize_edge(
+                    "안녕하세요",
+                    app.EDGE_VOICE_KEYS["edge-female"],
+                    1.0,
+                    app.MEDIA_TYPE_WAV,
+                )
+            except app.ProviderFailureError as exc:
+                return exc.__cause__
+            return None
+
+        edge_module = type("FakeEdgeModule", (), {"Communicate": ResolvingCommunicate})()
+        with patch.object(app, "import_module", return_value=edge_module), patch.object(
+            app, "EDGE_PROVIDER_TIMEOUT_SECONDS", 0.05
+        ), ThreadPoolExecutor(max_workers=attempts) as callers:
+            causes = list(callers.map(attempt, range(attempts)))
+
+        self.assertEqual(
+            [asyncio.TimeoutError] * attempts, [type(cause) for cause in causes]
+        )
+        self.assertLessEqual(len(entered), resolver_bound)
+        self.assertLessEqual(
+            sum(thread.is_alive() for thread in entered), resolver_bound
+        )
+
+        resolver_may_return.set()
+        resolved: list[str] = []
+
+        async def resolve_after_the_outage() -> None:
+            await asyncio.get_running_loop().run_in_executor(
+                None, resolved.append, "resolved"
+            )
+
+        app.run_without_joining_executor_threads(
+            resolve_after_the_outage(), BLOCKED_RESOLVER_SECONDS
+        )
+
+        self.assertEqual(["resolved"], resolved)
+        self.assertLessEqual(len(entered), resolver_bound)
+
+    def test_stuck_resolver_does_not_keep_the_process_alive(self) -> None:
+        finished = subprocess.run(
+            [sys.executable, "-c", PROCESS_WITH_A_STUCK_RESOLVER, str(SIDECAR_DIR)],
+            capture_output=True,
+            text=True,
+            timeout=STUCK_PROCESS_EXIT_SECONDS,
+            check=False,
+        )
+
+        self.assertEqual(0, finished.returncode, finished.stderr)
+        self.assertIn("edge attempt timed out", finished.stdout)
 
     def test_fallback_is_skipped_once_the_budget_is_spent(self) -> None:
         clock = ManualClock()

@@ -8,6 +8,7 @@ import io
 from importlib import import_module
 import math
 import os
+import queue
 import shutil
 import socket
 import subprocess
@@ -19,10 +20,11 @@ import time
 import wave
 from collections import deque
 from collections.abc import Callable, Coroutine, Mapping
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
+from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Final
 
@@ -1198,10 +1200,53 @@ def transcode_mp3_bytes(
         ) from exc
 
 
+class EdgeResolverExecutor(ThreadPoolExecutor):
+    def __init__(self, max_workers: int) -> None:
+        super().__init__(max_workers=max_workers)
+        self._bound = max_workers
+        self._guard = threading.Lock()
+        self._started = 0
+        self._lookups: queue.SimpleQueue[
+            tuple[Future[object], Callable[[], object]]
+        ] = queue.SimpleQueue()
+
+    def submit(
+        self, fn: Callable[..., object], /, *args: object, **kwargs: object
+    ) -> Future[object]:
+        lookup: Future[object] = Future()
+        self._lookups.put((lookup, partial(fn, *args, **kwargs)))
+        with self._guard:
+            if self._started < self._bound:
+                self._started += 1
+                threading.Thread(
+                    target=self._run_lookups,
+                    name=f"tts-edge-resolver-{self._started}",
+                    daemon=True,
+                ).start()
+        return lookup
+
+    def shutdown(self, wait: bool = True, *, cancel_futures: bool = False) -> None:
+        return None
+
+    def _run_lookups(self) -> None:
+        while True:
+            lookup, resolve = self._lookups.get()
+            if not lookup.set_running_or_notify_cancel():
+                continue
+            try:
+                lookup.set_result(resolve())
+            except BaseException as exc:
+                lookup.set_exception(exc)
+
+
+edge_resolver_executor = EdgeResolverExecutor(SYNTH_MAX_CONCURRENCY)
+
+
 def run_without_joining_executor_threads(
     request: Coroutine[object, object, None], timeout_seconds: float
 ) -> None:
     loop = asyncio.new_event_loop()
+    loop.set_default_executor(edge_resolver_executor)
     try:
         loop.run_until_complete(asyncio.wait_for(request, timeout_seconds))
     finally:
