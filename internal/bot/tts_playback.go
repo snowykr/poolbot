@@ -17,6 +17,7 @@ import (
 
 const ttsPlaybackFrameDuration = 20 * time.Millisecond
 const defaultTTSPlaybackFirstSendTimeout = 5 * time.Second
+const defaultTTSPlaybackVoiceJoinTimeout = 15 * time.Second
 const ttsPlaybackSpeakingLeadDuration = 60 * time.Millisecond
 const ttsPlaybackTerminalSilenceFrameCount = 5
 const ttsDeferredSpeakingBridgeStopTimeout = 250 * time.Millisecond
@@ -36,6 +37,8 @@ var ttsPlaybackFirstSendTimeout = defaultTTSPlaybackFirstSendTimeout
 var ttsPlaybackFirstSendTimeoutMu sync.RWMutex
 var ttsPlaybackSpeakingBoundaryWait = waitForTTSPlaybackFrame
 var ttsPlaybackSpeakingBoundaryWaitMu sync.RWMutex
+var ttsPlaybackVoiceJoinTimeout = defaultTTSPlaybackVoiceJoinTimeout
+var ttsPlaybackVoiceJoinTimeoutMu sync.RWMutex
 
 func currentTTSPlaybackFrameWait() func(context.Context, time.Duration) error {
 	ttsPlaybackFrameWaitMu.RLock()
@@ -53,6 +56,12 @@ func currentTTSPlaybackSpeakingBoundaryWait() func(context.Context, time.Duratio
 	ttsPlaybackSpeakingBoundaryWaitMu.RLock()
 	defer ttsPlaybackSpeakingBoundaryWaitMu.RUnlock()
 	return ttsPlaybackSpeakingBoundaryWait
+}
+
+func currentTTSPlaybackVoiceJoinTimeout() time.Duration {
+	ttsPlaybackVoiceJoinTimeoutMu.RLock()
+	defer ttsPlaybackVoiceJoinTimeoutMu.RUnlock()
+	return ttsPlaybackVoiceJoinTimeout
 }
 
 var (
@@ -190,7 +199,9 @@ func (b *Bot) runTTSPlaybackJob(ctx context.Context, control *ttsSessionPlayback
 		defer cancel()
 		control.SetConnecting()
 		joinStartedAt := time.Now()
-		conn, err = adapter.Join(ctx, job.GuildID, job.TargetVoiceChannelID, false, false)
+		joinCtx, cancelJoin := context.WithTimeout(ctx, currentTTSPlaybackVoiceJoinTimeout())
+		conn, err = adapter.Join(joinCtx, job.GuildID, job.TargetVoiceChannelID, false, false)
+		cancelJoin()
 		job.JoinMS = durationMillis(joinStartedAt)
 		if err != nil {
 			if logTTSPlaybackCancellationIfNeeded(ctx, job, err) {
@@ -199,7 +210,9 @@ func (b *Bot) runTTSPlaybackJob(ctx context.Context, control *ttsSessionPlayback
 			logTTSEvent(ttsLogLevelWarn, ttsLogEventPlayback, ttsLogOutcomeFailure, ttsLogReasonConnectFailure, ttsPlaybackErrorLogFields(job, err, nil))
 			return fmt.Errorf("%w: %w", errTTSPlaybackConnectFailed, err)
 		}
-		control.SetConnected(conn)
+		if !control.SetConnected(conn) {
+			return disconnectTTSVoiceConnectionJoinedAfterSessionEnd(ctx, job, conn)
+		}
 		job.VoiceConnectionGeneration = control.VoiceConnectionGeneration()
 	} else if strings.TrimSpace(conn.ChannelID()) != job.TargetVoiceChannelID {
 		logTTSEvent(ttsLogLevelWarn, ttsLogEventPlayback, ttsLogOutcomeDrop, ttsLogReasonVoiceChannelChanged, ttsPlaybackLogFields(job, map[string]string{"current_channel_id": strings.TrimSpace(conn.ChannelID())}))
@@ -417,6 +430,17 @@ func (b *Bot) runTTSPlaybackJob(ctx context.Context, control *ttsSessionPlayback
 	logTTSEvent(ttsLogLevelDebug, ttsLogEventPlayback, ttsLogOutcomeSuccess, ttsLogReasonPlaybackSenderCompletion, ttsPlaybackLogFields(job, map[string]string{"completion_boundary": "sender_local", "packets_sent": fmt.Sprintf("%d", sentPackets)}))
 
 	return nil
+}
+
+func disconnectTTSVoiceConnectionJoinedAfterSessionEnd(ctx context.Context, job *ttsIngressJob, conn voiceConnection) error {
+	if conn != nil {
+		if err := conn.Disconnect(); err != nil {
+			logTTSEvent(ttsLogLevelWarn, ttsLogEventSession, ttsLogOutcomeFailure, ttsLogReasonDisconnectFailure, ttsPlaybackErrorLogFields(job, err, nil))
+		}
+	}
+	err := fmt.Errorf("tts session ended during voice join: %w", context.Canceled)
+	logTTSPlaybackCancellationIfNeeded(ctx, job, err)
+	return err
 }
 
 func (b *Bot) shouldForceTTSVoiceReconnect() bool {

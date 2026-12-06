@@ -502,6 +502,10 @@ func (m *ttsSessionManager) finishJob(guildID string, session *guildTTSSession, 
 		return
 	}
 	session.state = ttsSessionStateIdle
+	if len(session.queue) == 0 {
+		session.targetVoiceChannelID = ""
+		session.configGeneration = 0
+	}
 }
 
 func (m *ttsSessionManager) nextIdleWaitLocked(session *guildTTSSession) time.Duration {
@@ -670,9 +674,15 @@ func (c *ttsSessionPlaybackControl) SetConnecting() {
 	c.setState(ttsSessionStateConnecting)
 }
 
-func (c *ttsSessionPlaybackControl) SetConnected(conn voiceConnection) {
-	c.setVoiceConnection(conn)
+func (c *ttsSessionPlaybackControl) SetConnected(conn voiceConnection) bool {
+	if c == nil || c.manager == nil {
+		return true
+	}
+	if !c.attachVoiceConnection(conn) {
+		return false
+	}
 	c.setState(ttsSessionStateConnected)
+	return true
 }
 
 func (c *ttsSessionPlaybackControl) SetPlaying() {
@@ -918,17 +928,13 @@ func (c *ttsSessionPlaybackControl) setState(state ttsSessionState) {
 	session.state = state
 }
 
-func (c *ttsSessionPlaybackControl) setVoiceConnection(conn voiceConnection) {
-	if c == nil || c.manager == nil {
-		return
-	}
-
+func (c *ttsSessionPlaybackControl) attachVoiceConnection(conn voiceConnection) bool {
 	c.manager.mux.Lock()
 	defer c.manager.mux.Unlock()
 
 	session := c.manager.sessions[strings.TrimSpace(c.guildID)]
 	if session == nil || !session.matchesJob(c.job) {
-		return
+		return false
 	}
 	if conn != nil && session.voiceConn != conn {
 		session.voiceConnGeneration++
@@ -937,6 +943,7 @@ func (c *ttsSessionPlaybackControl) setVoiceConnection(conn voiceConnection) {
 	}
 	session.voiceConn = conn
 	session.suppressSelfVoiceLeave = false
+	return true
 }
 
 func (m *ttsSessionManager) suppressesSelfVoiceLeave(guildID string) bool {
