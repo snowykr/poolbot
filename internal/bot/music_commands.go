@@ -25,6 +25,7 @@ const (
 	musicMetadataTimeout          = 15 * time.Second
 	musicStreamBitrateKbps        = 128
 	musicDownloadStartupRunway    = 30 * time.Second
+	musicDownloadPrebufferTimeout = 60 * time.Second
 )
 
 const (
@@ -621,7 +622,7 @@ func (b *Bot) playMusicTrackWithConnection(ctx context.Context, conn music.Voice
 
 	prebufferBytes := musicDownloadStartupPrebufferBytes(musicStreamBitrateKbps)
 	logger.Info("event=%q action=%q outcome=%q guild_id=%q voice_channel_id=%q queue_item_id=%q track_url_fingerprint=%q prebuffer_bytes=%q", "music_playback", "download_prebuffer", "start", track.GuildID, track.VoiceChannelID, track.QueueItemID, musicQueryFingerprint(track.URL), fmt.Sprintf("%d", prebufferBytes))
-	if err := spool.WaitForBuffered(ctx, prebufferBytes); err != nil {
+	if err := spool.WaitForBufferedWithin(ctx, prebufferBytes, musicDownloadPrebufferTimeout); err != nil {
 		message := "event=%q action=%q outcome=%q guild_id=%q voice_channel_id=%q queue_item_id=%q track_url_fingerprint=%q buffered_bytes=%q"
 		args := []interface{}{"music_playback", "download_prebuffer", "failure", track.GuildID, track.VoiceChannelID, track.QueueItemID, musicQueryFingerprint(track.URL), fmt.Sprintf("%d", spool.BufferedBytes())}
 		message, args = appendMusicOperatorErrorFields(message, args, err, "music_playback", "download_prebuffer", track.URL, track.Title)

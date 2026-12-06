@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"sync"
+	"time"
 )
 
 const musicDownloadSpoolBufferSize = 128 * 1024
@@ -189,6 +190,15 @@ func (s *musicDownloadSpool) WaitForBuffered(ctx context.Context, bytes int64) e
 		return s.err
 	}
 	return nil
+}
+
+func (s *musicDownloadSpool) WaitForBufferedWithin(ctx context.Context, bytes int64, timeout time.Duration) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	waitCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	return s.WaitForBuffered(waitCtx, bytes)
 }
 
 func (s *musicDownloadSpool) BufferedBytes() int64 {
