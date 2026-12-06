@@ -6,6 +6,10 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"poolbot/internal/config"
+	"poolbot/internal/models"
+	"poolbot/internal/tts"
 )
 
 type ttsJoinLifecycleVoiceAdapter func(ctx context.Context) (voiceConnection, error)
@@ -29,6 +33,17 @@ func setTTSPlaybackVoiceJoinTimeoutForTest(t *testing.T, timeout time.Duration) 
 
 func twoPacketTTSOggForTest() []byte {
 	return append(buildTestOggPage(1, 0, 0, []byte{3}, []byte{0x01, 0x02, 0x03}), buildTestOggPage(1, 1, 0, []byte{2}, []byte{0x04, 0x05})...)
+}
+
+func newTTSSessionLifecycleTestBot() *Bot {
+	b := newTestBot()
+	b.config = &config.Config{TTSPlaybackIdleTimeout: time.Hour, TTSQueueCapacityPerGuild: 4}
+	bindTestDiscordSession(b, newSessionWithUser("poolbot"))
+	selectedBotUserID := "poolbot"
+	b.getTTSChannelConfigFn = func(guildID string) (*models.TTSChannel, error) {
+		return &models.TTSChannel{GuildID: guildID, ExternalBotUserID: &selectedBotUserID, ConfigGeneration: 1, Enabled: true}, nil
+	}
+	return b
 }
 
 func TestTTSVoiceJoinThatNeverCompletesFailsConnectAndReleasesSession(t *testing.T) {
@@ -189,5 +204,39 @@ func TestTTSSessionReleasesVoiceChannelLockAfterSpeakStopFailure(t *testing.T) {
 	otherChannelJob := &ttsIngressJob{GuildID: "guild-1", MessageID: "job-other-channel", AuthorID: "author-2", TargetVoiceChannelID: "voice-2", VoiceKey: "kr-default", ConfigGeneration: currentConfig.ConfigGeneration, NormalizedText: "다른 채널"}
 	if err := manager.Enqueue(otherChannelJob); err != nil {
 		t.Fatalf("expected a session without a voice connection to accept another voice channel, got %v", err)
+	}
+}
+
+func TestTTSSessionManagerFailsOnlyTheSessionWhenPlaybackPanics(t *testing.T) {
+	b := newTTSSessionLifecycleTestBot()
+	conn := &fakeTTSVoiceConnection{guildID: "guild-1", channelID: "voice-1"}
+	completed := make(chan string, 1)
+	b.runTTSPlaybackJobFn = func(_ context.Context, control *ttsSessionPlaybackControl, job *ttsIngressJob) error {
+		if job.MessageID == "job-panics" {
+			control.SetConnected(conn)
+			panic("playback exploded")
+		}
+		completed <- job.MessageID
+		return nil
+	}
+	manager := b.getTTSSessionManager()
+	t.Cleanup(manager.Shutdown)
+
+	if err := manager.Enqueue(&ttsIngressJob{GuildID: "guild-1", MessageID: "job-panics", AuthorID: "user-1", TargetVoiceChannelID: "voice-1", VoiceKey: tts.VoiceKeyEdgeFemale, ConfigGeneration: 1, NormalizedText: "첫번째"}); err != nil {
+		t.Fatalf("enqueue returned error: %v", err)
+	}
+	awaitTTSVoiceDisconnectCount(t, conn, 1)
+	awaitTTSSessionClear(t, manager, "guild-1")
+
+	if err := manager.Enqueue(&ttsIngressJob{GuildID: "guild-1", MessageID: "job-after-panic", AuthorID: "user-2", TargetVoiceChannelID: "voice-1", VoiceKey: tts.VoiceKeyEdgeFemale, ConfigGeneration: 1, NormalizedText: "다음"}); err != nil {
+		t.Fatalf("expected a later message to be accepted after a playback panic, got %v", err)
+	}
+	select {
+	case got := <-completed:
+		if got != "job-after-panic" {
+			t.Fatalf("expected the later message to play, got %s", got)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for the later message after a playback panic")
 	}
 }

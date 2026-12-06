@@ -288,7 +288,9 @@ func (m *ttsSessionManager) runGuildWorker(guildID string, session *guildTTSSess
 		}
 
 		control := &ttsSessionPlaybackControl{manager: m, guildID: guildID, job: cloneTTSIngressJob(job)}
-		err := m.executor(session.ctx, control, cloneTTSIngressJob(job))
+		err := runTTSAsyncWithPanicRecovery("tts playback job panicked", func() error {
+			return m.executor(session.ctx, control, cloneTTSIngressJob(job))
+		})
 		if err != nil {
 			if stdErrors.Is(err, context.Canceled) || session.ctx.Err() != nil {
 				m.CancelGuildWithReason(guildID, ttsSessionClearReasonPlaybackCanceled)
