@@ -73,14 +73,18 @@ func (b *Bot) goBackground(name string, work func()) bool {
 
 	go func() {
 		defer b.backgroundWork.end()
-		defer func() {
-			if recovered := recover(); recovered != nil {
-				logger.Error("event=%q name=%q outcome=%q panic=%q stack=%q", "background_work", name, "panic", fmt.Sprint(recovered), string(debug.Stack()))
-			}
-		}()
-		work()
+		runRecovered(name, work)
 	}()
 	return true
+}
+
+func runRecovered(name string, work func()) {
+	defer func() {
+		if recovered := recover(); recovered != nil {
+			logger.Error("event=%q name=%q outcome=%q panic=%q stack=%q", "background_work", name, "panic", fmt.Sprint(recovered), string(debug.Stack()))
+		}
+	}()
+	work()
 }
 
 func (b *Bot) stopBackgroundWork(timeout time.Duration) bool {

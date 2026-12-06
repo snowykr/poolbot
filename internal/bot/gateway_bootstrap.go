@@ -67,24 +67,17 @@ func (b *Bot) requestGatewayBootstrap(kind gatewayBootstrapKind) {
 }
 
 func (b *Bot) runPendingGatewayBootstraps() {
-	drained := false
-	defer func() {
-		if !drained {
-			b.gatewayBootstrap.abandon()
-		}
-	}()
-
 	for b.backgroundContext().Err() == nil {
 		kind, ok := b.gatewayBootstrap.next()
 		if !ok {
-			drained = true
 			return
 		}
 		switch kind {
 		case gatewayBootstrapReady:
-			b.runReadyBootstrap()
+			runRecovered("gateway_ready_bootstrap", b.runReadyBootstrap)
 		case gatewayBootstrapResumed:
-			b.runResumedBootstrap()
+			runRecovered("gateway_resumed_bootstrap", b.runResumedBootstrap)
 		}
 	}
+	b.gatewayBootstrap.abandon()
 }
