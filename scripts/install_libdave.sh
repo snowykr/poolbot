@@ -105,11 +105,15 @@ require_installed_library() {
     library_present_in "$LOCAL_PREFIX/lib" || fatal "libdave library is missing from $LOCAL_PREFIX/lib after install"
 }
 
-if command -v pkg-config >/dev/null 2>&1 && [ -z "${FORCE_BUILD:-}" ]; then
-    if pkg-config --exists dave; then
-        log "libdave already available via pkg-config ($(pkg-config --modversion dave 2>/dev/null || printf 'unknown version'))"
-        exit 0
-    fi
+pinned_libdave_installed() {
+    pkg-config --exists dave || return 1
+    [ "$(pkg-config --modversion dave 2>/dev/null)" = "$LIBDAVE_RELEASE_TAG" ] || return 1
+    library_present_in "$(pkg-config --variable=libdir dave 2>/dev/null)"
+}
+
+if command -v pkg-config >/dev/null 2>&1 && [ -z "${FORCE_BUILD:-}" ] && pinned_libdave_installed; then
+    log "libdave already available via pkg-config ($LIBDAVE_RELEASE_TAG)"
+    exit 0
 fi
 
 download_prebuilt_asset() {

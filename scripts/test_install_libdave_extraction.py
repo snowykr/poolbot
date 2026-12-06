@@ -3,6 +3,7 @@ import os
 from pathlib import Path
 import subprocess
 import tempfile
+import textwrap
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -90,6 +91,28 @@ class InstallerSandbox:
             return []
         return self.curl_urls.read_text(encoding="utf-8").splitlines()
 
+    def seed_install(self, *, version: str, library: str | None) -> None:
+        self.pkg_config_file.parent.mkdir(parents=True)
+        self.pkg_config_file.write_text(
+            textwrap.dedent(
+                f"""\
+                prefix={self.prefix}
+                exec_prefix=${{prefix}}
+                libdir=${{exec_prefix}}/lib
+                includedir=${{prefix}}/include
+
+                Name: dave
+                Description: seeded libdave
+                Version: {version}
+                Libs: -L${{libdir}} -ldave
+                Cflags: -I${{includedir}}
+                """
+            ),
+            encoding="utf-8",
+        )
+        if library is not None:
+            (self.prefix / "lib" / library).touch()
+
     def run(self, **overrides: str) -> subprocess.CompletedProcess[str]:
         env = os.environ.copy()
         env.pop("FORCE_BUILD", None)
@@ -146,6 +169,33 @@ class InstallLibdaveExtractionTest(unittest.TestCase):
                 self.assertEqual(2, len(sandbox.downloads()), msg=self.describe(retried))
                 self.assertTrue((sandbox.prefix / "lib/libdave.so").exists())
                 self.assertTrue(sandbox.pkg_config_file.exists())
+
+    def test_existing_install_is_reused_only_when_pinned_version_and_library_are_present(self) -> None:
+        cases = (
+            ("pinned version with shared object", PINNED_RELEASE_TAG, "libdave.so", False),
+            ("pinned version with dylib", PINNED_RELEASE_TAG, "libdave.dylib", False),
+            ("older version", "v1.0.0/cpp", "libdave.so", True),
+            ("pinned version without library", PINNED_RELEASE_TAG, None, True),
+        )
+        for name, version, library, reinstall_expected in cases:
+            with self.subTest(name), tempfile.TemporaryDirectory() as tmp:
+                sandbox = InstallerSandbox(Path(tmp))
+                sandbox.seed_install(version=version, library=library)
+
+                result = sandbox.run()
+
+                self.assertEqual(0, result.returncode, msg=self.describe(result))
+                self.assertEqual(
+                    reinstall_expected,
+                    bool(sandbox.downloads()),
+                    msg=self.describe(result),
+                )
+                if reinstall_expected:
+                    self.assertTrue((sandbox.prefix / "lib/libdave.so").exists())
+                    self.assertIn(
+                        f"Version: {PINNED_RELEASE_TAG}",
+                        sandbox.pkg_config_file.read_text(encoding="utf-8"),
+                    )
 
     def test_source_install_that_produces_no_library_fails(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
