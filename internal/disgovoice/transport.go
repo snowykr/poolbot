@@ -68,7 +68,7 @@ const defaultSpeakingTimeout = 5 * time.Second
 
 // Session is the minimal Discord gateway contract required for voice state updates.
 type Session interface {
-	VoiceStateUpdate(guildID, channelID string, mute, deaf bool) error
+	VoiceStateUpdate(ctx context.Context, guildID, channelID string, mute, deaf bool) error
 }
 
 // JoinConfig configures how the bot joins a Discord voice channel.
@@ -162,7 +162,7 @@ func NewManager(session Session, selfUserID string, options ...ManagerOption) (M
 		if channelID != nil {
 			channel = channelID.String()
 		}
-		return session.VoiceStateUpdate(guildID.String(), channel, selfMute, selfDeaf)
+		return session.VoiceStateUpdate(ctx, guildID.String(), channel, selfMute, selfDeaf)
 	}
 	manager := &managerImpl{
 		session: session,
