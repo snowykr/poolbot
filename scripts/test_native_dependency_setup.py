@@ -79,6 +79,17 @@ class NativeDependencySetupTest(unittest.TestCase):
             verify_section.index("run: make deps"),
         )
 
+    def test_ci_pins_every_action_to_a_full_commit_sha(self) -> None:
+        workflows = sorted((ROOT / ".github/workflows").glob("*.y*ml"))
+        self.assertTrue(workflows)
+        for workflow in workflows:
+            references = re.findall(
+                r"(?m)^\s*(?:-\s+)?uses:\s*(\S+)", workflow.read_text(encoding="utf-8")
+            )
+            self.assertTrue(references, workflow.name)
+            for reference in references:
+                self.assertRegex(reference, r"@[0-9a-f]{40}$", workflow.name)
+
     def test_dockerfile_reuses_shared_libdave_installer(self) -> None:
         dockerfile = self.read("Dockerfile")
         self.assertIn("FROM golang:1.26.10-trixie AS builder", dockerfile)

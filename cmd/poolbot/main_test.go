@@ -32,6 +32,7 @@ type fakeBot struct {
 	stopCalls  int
 	startErr   error
 	fatalCh    chan error
+	stopHook   func()
 }
 
 func (f *fakeBot) Start() error {
@@ -41,6 +42,9 @@ func (f *fakeBot) Start() error {
 
 func (f *fakeBot) Stop() {
 	f.stopCalls++
+	if f.stopHook != nil {
+		f.stopHook()
+	}
 }
 
 func (f *fakeBot) FatalErrors() <-chan error {
@@ -229,12 +233,16 @@ func TestRunAppStartsAndStopsOnSignal(t *testing.T) {
 	bot := &fakeBot{}
 	closeLoggerCalls := 0
 	var infoLogs []string
+	signalCh := make(chan os.Signal, 1)
 	deps := runtimeDeps{
 		loadConfig:  func() (*config.Config, error) { return testConfig(), nil },
 		initLogger:  func(string) {},
 		closeLogger: func() error { closeLoggerCalls++; return nil },
 		loggerInfo: func(format string, args ...interface{}) {
 			infoLogs = append(infoLogs, fmt.Sprintf(format, args...))
+			if strings.HasPrefix(format, "Bot is now running") {
+				signalCh <- os.Interrupt
+			}
 		},
 		loggerError: func(string, ...interface{}) {},
 		newDatabase: func(string) (databaseRunner, error) { return db, nil },
@@ -242,9 +250,6 @@ func TestRunAppStartsAndStopsOnSignal(t *testing.T) {
 			return bot, nil
 		},
 	}
-
-	signalCh := make(chan os.Signal, 1)
-	signalCh <- os.Interrupt
 
 	err := runApp(deps, signalCh)
 	if err != nil {
@@ -269,29 +274,30 @@ func TestRunAppStartsAndStopsOnSignal(t *testing.T) {
 
 func TestRunAppFatalPathArmsForcedExitWatchdog(t *testing.T) {
 	db := &fakeDatabase{}
-	bot := &fakeBot{fatalCh: make(chan error, 1)}
+	exitCh := make(chan struct{})
+	bot := &fakeBot{fatalCh: make(chan error, 1), stopHook: func() {
+		select {
+		case <-exitCh:
+		case <-time.After(time.Second):
+			t.Error("expected forced exit watchdog to fire")
+		}
+	}}
 	bot.fatalCh <- fmt.Errorf("gateway READY storm detected")
-	exitCh := make(chan struct{}, 1)
 	deps := runtimeDeps{
-		loadConfig:           func() (*config.Config, error) { return testConfig(), nil },
-		initLogger:           func(string) {},
-		closeLogger:          func() error { return nil },
-		loggerInfo:           func(string, ...interface{}) {},
-		loggerError:          func(string, ...interface{}) {},
-		newDatabase:          func(string) (databaseRunner, error) { return db, nil },
-		newBot:               func(*config.Config, databaseRunner) (botRunner, error) { return bot, nil },
-		fatalShutdownTimeout: time.Millisecond,
-		forceExit:            func() { exitCh <- struct{}{} },
+		loadConfig:      func() (*config.Config, error) { return testConfig(), nil },
+		initLogger:      func(string) {},
+		closeLogger:     func() error { return nil },
+		loggerInfo:      func(string, ...interface{}) {},
+		loggerError:     func(string, ...interface{}) {},
+		newDatabase:     func(string) (databaseRunner, error) { return db, nil },
+		newBot:          func(*config.Config, databaseRunner) (botRunner, error) { return bot, nil },
+		shutdownTimeout: time.Millisecond,
+		forceExit:       func(int) { close(exitCh) },
 	}
 
 	err := runApp(deps, make(chan os.Signal))
 	if err == nil || !strings.Contains(err.Error(), "gateway READY storm detected") {
 		t.Fatalf("runApp error = %v, want gateway READY storm", err)
-	}
-	select {
-	case <-exitCh:
-	case <-time.After(time.Second):
-		t.Fatal("expected forced exit watchdog to fire")
 	}
 }
 
