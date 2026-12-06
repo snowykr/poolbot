@@ -18,8 +18,11 @@ func (c musicSessionVoiceConnection) botVoiceConnection() voiceConnection {
 	return c.voiceConnection
 }
 
+const musicVoiceJoinTimeout = 15 * time.Second
+
 type musicSessionVoiceLifecycle struct {
-	bot *Bot
+	bot         *Bot
+	joinTimeout time.Duration
 }
 
 func (l musicSessionVoiceLifecycle) Join(ctx context.Context, guildID, channelID string) (music.VoiceConnection, error) {
@@ -30,11 +33,25 @@ func (l musicSessionVoiceLifecycle) Join(ctx context.Context, guildID, channelID
 	if adapter == nil {
 		return nil, fmt.Errorf("music voice adapter is unavailable")
 	}
-	conn, err := adapter.Join(ctx, guildID, channelID, false, false)
+	joinTimeout := l.joinTimeout
+	if joinTimeout <= 0 {
+		joinTimeout = musicVoiceJoinTimeout
+	}
+	conn, err := joinMusicVoice(ctx, adapter, guildID, channelID, joinTimeout)
+	if err != nil {
+		return nil, err
+	}
+	return musicSessionVoiceConnection{voiceConnection: conn}, nil
+}
+
+func joinMusicVoice(ctx context.Context, adapter voiceAdapter, guildID, channelID string, timeout time.Duration) (voiceConnection, error) {
+	joinCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	conn, err := adapter.Join(joinCtx, guildID, channelID, false, false)
 	if err != nil {
 		return nil, fmt.Errorf("music voice join: %w", err)
 	}
-	return musicSessionVoiceConnection{voiceConnection: conn}, nil
+	return conn, nil
 }
 
 func (b *Bot) musicPlaybackContext() context.Context {
