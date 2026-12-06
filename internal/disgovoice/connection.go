@@ -41,9 +41,10 @@ type transportConnection struct {
 	channelID string
 	closedCh  chan struct{}
 
-	closeOnce sync.Once
-	stateMu   sync.Mutex
-	speaking  bool
+	closeOnce                  sync.Once
+	stateMu                    sync.Mutex
+	speaking                   bool
+	speakingMediaKeyGeneration uint64
 
 	speakingSignaledAt     time.Time
 	speakingStoppedAt      time.Time
@@ -93,6 +94,7 @@ func (c *transportConnection) Speaking(state bool) error {
 	if state {
 		flags = disgovoice.SpeakingFlagMicrophone
 	}
+	mediaKey := currentMediaKeyGeneration(c.conn.UDP())
 	ctx, cancel := context.WithTimeout(context.Background(), defaultSpeakingTimeout)
 	defer cancel()
 	if err := c.conn.SetSpeaking(ctx, flags); err != nil {
@@ -106,6 +108,7 @@ func (c *transportConnection) Speaking(state bool) error {
 		c.speakingStoppedAt = time.Now()
 	}
 	c.speaking = state
+	c.speakingMediaKeyGeneration = mediaKey.sequence
 	c.stateMu.Unlock()
 	return nil
 }
@@ -128,15 +131,18 @@ func (c *transportConnection) SendOpusFrame(ctx context.Context, frame []byte) e
 		return wrapRecoverableVoiceTransportError("closed_transport", ErrVoiceTransportNotReady)
 	default:
 	}
-	if err := c.ensureSpeaking(ctx); err != nil {
-		return err
-	}
 	udp := c.conn.UDP()
+	mediaKey := currentMediaKeyGeneration(udp)
+	if mediaKey.installed {
+		if err := c.ensureSpeaking(ctx, mediaKey); err != nil {
+			return err
+		}
+	}
 	if udp == nil {
 		logger.Warn("event=%q action=%q outcome=%q guild_id=%q voice_channel_id=%q reason=%q", c.owner.transportLogEvent(), "send_opus", "failure", c.guildID, c.channelID, "udp_unavailable")
 		return wrapRecoverableVoiceTransportError("udp_unavailable", ErrVoiceTransportNotReady)
 	}
-	written, err := udp.Write(append([]byte(nil), frame...))
+	written, err := mediaKey.write(udp, append([]byte(nil), frame...))
 	if err != nil {
 		logger.Warn("event=%q action=%q outcome=%q guild_id=%q voice_channel_id=%q error_class=%q error_detail=%q error_fingerprint=%q", c.owner.transportLogEvent(), "send_opus", "failure", c.guildID, c.channelID, voiceTransportWriteErrorClass(err), voiceTransportSafeErrorDetail(err), voiceTransportErrorFingerprint(err))
 		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {

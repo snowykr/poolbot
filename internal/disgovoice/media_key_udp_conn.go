@@ -13,7 +13,14 @@ var errMediaKeyNotInstalled = errors.New("voice media key is not installed for t
 type mediaKeyTrackingUDPConn struct {
 	disgovoice.UDPConn
 
-	mu        sync.Mutex
+	mu         sync.Mutex
+	installed  bool
+	generation uint64
+}
+
+type mediaKeyGeneration struct {
+	tracker   *mediaKeyTrackingUDPConn
+	sequence  uint64
 	installed bool
 }
 
@@ -25,14 +32,42 @@ func trackMediaKey(conn disgovoice.UDPConn) *mediaKeyTrackingUDPConn {
 	return &mediaKeyTrackingUDPConn{UDPConn: conn}
 }
 
+func currentMediaKeyGeneration(udp disgovoice.UDPConn) mediaKeyGeneration {
+	tracker, tracked := udp.(*mediaKeyTrackingUDPConn)
+	if !tracked || tracker == nil {
+		return mediaKeyGeneration{installed: true}
+	}
+	tracker.mu.Lock()
+	defer tracker.mu.Unlock()
+	return mediaKeyGeneration{tracker: tracker, sequence: tracker.generation, installed: tracker.installed}
+}
+
+func (g mediaKeyGeneration) write(udp disgovoice.UDPConn, p []byte) (int, error) {
+	if g.tracker == nil {
+		return udp.Write(p)
+	}
+	g.tracker.mu.Lock()
+	defer g.tracker.mu.Unlock()
+	if !g.tracker.installed || g.tracker.generation != g.sequence {
+		return 0, errMediaKeyNotInstalled
+	}
+	return g.tracker.UDPConn.Write(p)
+}
+
 func (c *mediaKeyTrackingUDPConn) SetSecretKey(mode disgovoice.EncryptionMode, secretKey []byte) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	err := c.UDPConn.SetSecretKey(mode, secretKey)
-	c.setInstalled(err == nil)
+	c.installed = err == nil
+	c.generation++
 	return err
 }
 
 func (c *mediaKeyTrackingUDPConn) Close() error {
-	c.setInstalled(false)
+	c.mu.Lock()
+	c.installed = false
+	c.generation++
+	c.mu.Unlock()
 	return c.UDPConn.Close()
 }
 
@@ -50,10 +85,4 @@ func (c *mediaKeyTrackingUDPConn) mediaKeyInstalled() bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return c.installed
-}
-
-func (c *mediaKeyTrackingUDPConn) setInstalled(installed bool) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.installed = installed
 }
