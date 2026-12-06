@@ -167,6 +167,9 @@ EDGE_PROVIDER_TIMEOUT_SECONDS = min(
 GTTS_VOLUME_GAIN = volume_module.resolve_gtts_volume_gain(
     os.getenv("TTS_SERVER_GTTS_VOLUME_GAIN")
 )
+STEREO_ROUND_TRIP_GAIN = math.sqrt(0.5)
+GTTS_OGG_REPLACED_ROUND_TRIPS = 3
+GTTS_OGG_LEVEL_CALIBRATION = STEREO_ROUND_TRIP_GAIN**GTTS_OGG_REPLACED_ROUND_TRIPS
 EDGE_FAILURE_MEMORY_SECONDS = 60.0
 SYNTH_MAX_CONCURRENCY = max(
     1,
@@ -735,7 +738,15 @@ def detect_trailing_silence_trim_frames(wav_audio: bytes) -> int:
         )
 
 
-def transcode_wav_bytes(wav_audio: bytes, content_type: str) -> bytes:
+def volume_filter_arguments(volume: float | None) -> list[str]:
+    if volume is None:
+        return []
+    return ["-af", f"volume={volume!r},aformat=sample_fmts=s16"]
+
+
+def transcode_wav_bytes(
+    wav_audio: bytes, content_type: str, volume: float | None = None
+) -> bytes:
     if content_type == MEDIA_TYPE_WAV:
         return wav_audio
     if content_type != MEDIA_TYPE_OGG:
@@ -753,6 +764,7 @@ def transcode_wav_bytes(wav_audio: bytes, content_type: str) -> bytes:
                 "-y",
                 "-i",
                 "pipe:0",
+                *volume_filter_arguments(volume),
                 "-ac",
                 "2",
                 "-ar",
@@ -1063,6 +1075,30 @@ def synthesize_edge(
         mp3_path.unlink(missing_ok=True)
 
 
+def render_gtts_ogg(mp3_audio: bytes) -> SynthesizeResult:
+    wav_audio, decode_ms = transcode_mp3_bytes(
+        mp3_audio, provider_name="gtts", content_type=MEDIA_TYPE_WAV
+    )
+    wav_audio, metrics = trim_leading_audio_safely(wav_audio, MEDIA_TYPE_WAV)
+    wav_audio = trim_trailing_audio_safely(wav_audio, MEDIA_TYPE_WAV)
+    encode_started_at = time.perf_counter()
+    audio = transcode_wav_bytes(
+        wav_audio,
+        MEDIA_TYPE_OGG,
+        volume=GTTS_VOLUME_GAIN * GTTS_OGG_LEVEL_CALIBRATION,
+    )
+    if audio[:4] != b"OggS":
+        raise ProviderFailureError("gtts synthesis produced corrupt ogg output")
+    return SynthesizeResult(
+        audio=audio,
+        provider_name="gtts",
+        sidecar_transcode_ms=decode_ms + elapsed_ms(encode_started_at),
+        content_type=MEDIA_TYPE_OGG,
+        first_audible_ms=metrics.first_audible_ms,
+        initial_low_energy_frames=metrics.initial_low_energy_frames,
+    )
+
+
 def synthesize_gtts(
     text: str, content_type: str, timeout: tuple[float, float] = GTTS_TIMEOUT
 ) -> SynthesizeResult:
@@ -1082,6 +1118,9 @@ def synthesize_gtts(
         if rejection is not None:
             raise rejection from exc
         raise ProviderFailureError("gtts provider request failed") from exc
+
+    if content_type == MEDIA_TYPE_OGG:
+        return render_gtts_ogg(buffer.getvalue())
 
     audio, sidecar_transcode_ms = transcode_mp3_bytes(
         buffer.getvalue(), provider_name="gtts", content_type=content_type
