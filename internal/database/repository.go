@@ -35,11 +35,11 @@ func normalizeTrimmedOptionalString(value *string) *string {
 	return &trimmed
 }
 
-func nullableTimePtr(value sql.NullTime) *time.Time {
+func nullableUTCTimePtr(value sql.NullTime) *time.Time {
 	if !value.Valid {
 		return nil
 	}
-	normalized := value.Time
+	normalized := value.Time.UTC()
 	return &normalized
 }
 
@@ -74,9 +74,7 @@ func (d *Database) GetChannelConfig(guildID, channelID string) (*models.Channel,
 		return nil, fmt.Errorf("failed to get channel config: %w", err)
 	}
 
-	if lastActivity.Valid {
-		ch.LastActivity = &lastActivity.Time
-	}
+	ch.LastActivity = nullableUTCTimePtr(lastActivity)
 
 	return &ch, nil
 }
@@ -1074,11 +1072,12 @@ func (d *Database) RestoreTTSUserVoice(voice *models.TTSUserVoice) error {
 
 // RestoreProbeTTSStateIfUnchanged restores the pre-probe TTS config and voice state
 // only when the current rows still match the probe-owned rows observed during setup.
-// Both table updates are applied atomically in one transaction.
-func (d *Database) RestoreProbeTTSStateIfUnchanged(previousChannelConfig, probeChannelConfig *models.TTSChannel, previousUserVoice, probeUserVoice *models.TTSUserVoice, guildID, listenerUserID string) error {
+// Both table updates are applied atomically in one transaction. It reports false when
+// a probe-owned row had changed and was therefore left as it is.
+func (d *Database) RestoreProbeTTSStateIfUnchanged(previousChannelConfig, probeChannelConfig *models.TTSChannel, previousUserVoice, probeUserVoice *models.TTSUserVoice, guildID, listenerUserID string) (bool, error) {
 	tx, err := d.db.Begin()
 	if err != nil {
-		return fmt.Errorf("failed to begin atomic probe TTS restore transaction: %w", err)
+		return false, fmt.Errorf("failed to begin atomic probe TTS restore transaction: %w", err)
 	}
 	defer func() {
 		_ = tx.Rollback()
@@ -1086,29 +1085,31 @@ func (d *Database) RestoreProbeTTSStateIfUnchanged(previousChannelConfig, probeC
 
 	shouldRestoreChannel, err := deleteProbeOwnedTTSChannelTx(tx, guildID, probeChannelConfig)
 	if err != nil {
-		return fmt.Errorf("failed to claim probe-owned TTS config for restore: %w", err)
+		return false, fmt.Errorf("failed to claim probe-owned TTS config for restore: %w", err)
 	}
 	if shouldRestoreChannel {
 		if err := restoreOrDeleteProbeTTSChannelTx(tx, previousChannelConfig); err != nil {
-			return fmt.Errorf("failed to restore prior probe TTS config: %w", err)
+			return false, fmt.Errorf("failed to restore prior probe TTS config: %w", err)
 		}
 	}
 
 	shouldRestoreVoice, err := deleteProbeOwnedTTSUserVoiceTx(tx, guildID, listenerUserID, probeUserVoice)
 	if err != nil {
-		return fmt.Errorf("failed to claim probe-owned TTS user voice for restore: %w", err)
+		return false, fmt.Errorf("failed to claim probe-owned TTS user voice for restore: %w", err)
 	}
 	if shouldRestoreVoice {
 		if err := restoreOrDeleteProbeTTSUserVoiceTx(tx, previousUserVoice); err != nil {
-			return fmt.Errorf("failed to restore prior probe TTS user voice: %w", err)
+			return false, fmt.Errorf("failed to restore prior probe TTS user voice: %w", err)
 		}
 	}
 
 	if err := tx.Commit(); err != nil {
-		return fmt.Errorf("failed to commit atomic probe TTS restore transaction: %w", err)
+		return false, fmt.Errorf("failed to commit atomic probe TTS restore transaction: %w", err)
 	}
 
-	return nil
+	channelRestored := probeChannelConfig == nil || shouldRestoreChannel
+	voiceRestored := probeUserVoice == nil || shouldRestoreVoice
+	return channelRestored && voiceRestored, nil
 }
 
 // ListTTSRoleGrants returns the tracked bot-managed TTS chat-role grants for one guild.
@@ -1445,9 +1446,7 @@ func (d *Database) GetAllEnabledChannels() ([]*models.Channel, error) {
 			return nil, fmt.Errorf("failed to scan channel: %w", err)
 		}
 
-		if lastActivity.Valid {
-			ch.LastActivity = &lastActivity.Time
-		}
+		ch.LastActivity = nullableUTCTimePtr(lastActivity)
 
 		channels = append(channels, &ch)
 	}
@@ -2105,7 +2104,7 @@ func scanMusicChannel(scanner rowScanner, channel *models.MusicChannel) error {
 
 	channel.ChannelID = nullableStringPtr(channelID)
 	channel.PanelMessageID = nullableStringPtr(panelMessageID)
-	channel.PanelRepostAfter = nullableTimePtr(panelRepostAfter)
+	channel.PanelRepostAfter = nullableUTCTimePtr(panelRepostAfter)
 	return nil
 }
 
@@ -2127,7 +2126,7 @@ func scanMusicChannelConfig(scanner rowScanner, config *models.MusicChannelConfi
 
 	config.ChannelID = nullableStringPtr(channelID)
 	config.PanelMessageID = nullableStringPtr(panelMessageID)
-	config.PanelRepostAfter = nullableTimePtr(panelRepostAfter)
+	config.PanelRepostAfter = nullableUTCTimePtr(panelRepostAfter)
 	return nil
 }
 

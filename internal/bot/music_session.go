@@ -2,6 +2,7 @@ package bot
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -18,8 +19,11 @@ func (c musicSessionVoiceConnection) botVoiceConnection() voiceConnection {
 	return c.voiceConnection
 }
 
+const musicVoiceJoinTimeout = 15 * time.Second
+
 type musicSessionVoiceLifecycle struct {
-	bot *Bot
+	bot         *Bot
+	joinTimeout time.Duration
 }
 
 func (l musicSessionVoiceLifecycle) Join(ctx context.Context, guildID, channelID string) (music.VoiceConnection, error) {
@@ -30,11 +34,27 @@ func (l musicSessionVoiceLifecycle) Join(ctx context.Context, guildID, channelID
 	if adapter == nil {
 		return nil, fmt.Errorf("music voice adapter is unavailable")
 	}
-	conn, err := adapter.Join(ctx, guildID, channelID, false, false)
+	joinTimeout := l.joinTimeout
+	if joinTimeout <= 0 {
+		joinTimeout = musicVoiceJoinTimeout
+	}
+	conn, err := joinMusicVoice(ctx, adapter, guildID, channelID, joinTimeout)
 	if err != nil {
-		return nil, fmt.Errorf("music voice join: %w", err)
+		return nil, err
 	}
 	return musicSessionVoiceConnection{voiceConnection: conn}, nil
+}
+
+var errMusicVoiceJoin = errors.New("music voice join")
+
+func joinMusicVoice(ctx context.Context, adapter voiceAdapter, guildID, channelID string, timeout time.Duration) (voiceConnection, error) {
+	joinCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	conn, err := adapter.Join(joinCtx, guildID, channelID, false, false)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %w", errMusicVoiceJoin, err)
+	}
+	return conn, nil
 }
 
 func (b *Bot) musicPlaybackContext() context.Context {
@@ -93,6 +113,7 @@ func (b *Bot) getMusicSessionManager() *music.SessionManager {
 			music.WithRecoverableRetryPolicy(func(guildID, voiceChannelID string) bool {
 				return !b.musicVoiceChannelHasOnlyBots(guildID, voiceChannelID)
 			}),
+			music.WithOwnVoiceChannel(b.musicBotVoiceChannel),
 		}
 		if b.playMusicTrackFn == nil {
 			options = append(options, music.WithVoiceLifecycle(musicSessionVoiceLifecycle{bot: b}, music.TrackPlayerFunc(func(ctx context.Context, conn music.VoiceConnection, track music.Track) error {
@@ -128,6 +149,8 @@ func (b *Bot) handleMusicSessionLogEvent(event music.SessionLogEvent) {
 		b.notifyMusicPlaybackFailure(event)
 	case event.Action == "play_track" && event.Outcome == "success":
 		b.discardMusicPlaybackFailureNotifierForEvent(event)
+	case event.Reason == music.SessionLogReasonRemovedFromVoiceChannel:
+		b.discardMusicPlaybackFailureNotifiersForGuild(event.GuildID)
 	}
 }
 

@@ -52,7 +52,8 @@ func (s *fakeProbeTTSStateStore) ReplaceTTSChannelConfig(config *models.TTSChann
 	return &stored, nil
 }
 
-func (s *fakeProbeTTSStateStore) RestoreProbeTTSStateIfUnchanged(previousChannelConfig, probeChannelConfig *models.TTSChannel, previousUserVoice, probeUserVoice *models.TTSUserVoice, guildID, listenerUserID string) error {
+func (s *fakeProbeTTSStateStore) RestoreProbeTTSStateIfUnchanged(previousChannelConfig, probeChannelConfig *models.TTSChannel, previousUserVoice, probeUserVoice *models.TTSUserVoice, guildID, listenerUserID string) (bool, error) {
+	restored := true
 	if fakeProbeTTSChannelsEqual(s.channelConfig, probeChannelConfig) {
 		if previousChannelConfig == nil {
 			s.channelConfig = nil
@@ -61,6 +62,8 @@ func (s *fakeProbeTTSStateStore) RestoreProbeTTSStateIfUnchanged(previousChannel
 			stored := *previousChannelConfig
 			s.channelConfig = &stored
 		}
+	} else if probeChannelConfig != nil {
+		restored = false
 	}
 
 	if fakeProbeTTSUserVoicesEqual(s.userVoice, probeUserVoice) {
@@ -71,9 +74,11 @@ func (s *fakeProbeTTSStateStore) RestoreProbeTTSStateIfUnchanged(previousChannel
 			stored := *previousUserVoice
 			s.userVoice = &stored
 		}
+	} else if probeUserVoice != nil {
+		restored = false
 	}
 
-	return nil
+	return restored, nil
 }
 
 func (s *fakeProbeTTSStateStore) RestoreTTSChannelConfig(config *models.TTSChannel) error {
@@ -406,8 +411,8 @@ func TestRestoreProbeTTSStatePreservesConcurrentChannelConfigChange(t *testing.T
 		Enabled:           true,
 	})
 
-	if err := restoreProbeTTSState(store, state); err != nil {
-		t.Fatalf("restoreProbeTTSState returned error: %v", err)
+	if err := restoreProbeTTSState(store, state); !errors.Is(err, errProbeTTSStateNotRestored) {
+		t.Fatalf("expected restoreProbeTTSState to report the skipped restore, got %v", err)
 	}
 
 	if store.channelConfig == nil || store.channelConfig.ChannelID == nil || *store.channelConfig.ChannelID != "live-channel" {
@@ -446,8 +451,8 @@ func TestRestoreProbeTTSStatePreservesConcurrentUserVoiceChange(t *testing.T) {
 		t.Fatalf("UpsertTTSUserVoice returned error for concurrent live change: %v", err)
 	}
 
-	if err := restoreProbeTTSState(store, state); err != nil {
-		t.Fatalf("restoreProbeTTSState returned error: %v", err)
+	if err := restoreProbeTTSState(store, state); !errors.Is(err, errProbeTTSStateNotRestored) {
+		t.Fatalf("expected restoreProbeTTSState to report the skipped restore, got %v", err)
 	}
 
 	if store.channelConfig == nil || store.channelConfig.ChannelID == nil || *store.channelConfig.ChannelID != "channel-before" {

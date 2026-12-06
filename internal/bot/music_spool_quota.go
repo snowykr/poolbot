@@ -7,7 +7,10 @@ import (
 	"sync"
 )
 
-const defaultMusicActiveSpoolMaxBytesPerGuild int64 = 3221225472
+const (
+	defaultMusicActiveSpoolMaxBytesPerGuild int64 = 3221225472
+	musicActiveSpoolMaxBytesHost            int64 = 8589934592
+)
 
 var errMusicDownloadSpoolQuotaExceeded = errors.New("music active download spool quota exceeded")
 
@@ -25,6 +28,7 @@ type botMusicDownloadSpoolQuota struct {
 	bot     *Bot
 	guildID string
 	max     int64
+	hostMax int64
 
 	mu       sync.Mutex
 	reserved int64
@@ -43,7 +47,7 @@ func (b *Bot) newMusicDownloadSpoolQuota(guildID string) musicDownloadSpoolQuota
 	if maxBytes <= 0 {
 		return noopMusicDownloadSpoolQuota{}
 	}
-	return &botMusicDownloadSpoolQuota{bot: b, guildID: normalizedGuildID, max: maxBytes}
+	return &botMusicDownloadSpoolQuota{bot: b, guildID: normalizedGuildID, max: maxBytes, hostMax: max(musicActiveSpoolMaxBytesHost, maxBytes)}
 }
 
 func (q *botMusicDownloadSpoolQuota) Reserve(bytes int64) error {
@@ -61,6 +65,13 @@ func (q *botMusicDownloadSpoolQuota) Reserve(bytes int64) error {
 	current := q.bot.musicDownloadSpools[q.guildID]
 	if current+bytes > q.max {
 		return fmt.Errorf("reserve music download spool bytes: %w", errMusicDownloadSpoolQuotaExceeded)
+	}
+	var hostTotal int64
+	for _, guildBytes := range q.bot.musicDownloadSpools {
+		hostTotal += guildBytes
+	}
+	if hostTotal+bytes > q.hostMax {
+		return fmt.Errorf("reserve music download spool bytes across guilds: %w", errMusicDownloadSpoolQuotaExceeded)
 	}
 	q.bot.musicDownloadSpools[q.guildID] = current + bytes
 	q.reserved += bytes

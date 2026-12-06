@@ -68,7 +68,7 @@ const defaultSpeakingTimeout = 5 * time.Second
 
 // Session is the minimal Discord gateway contract required for voice state updates.
 type Session interface {
-	VoiceStateUpdate(guildID, channelID string, mute, deaf bool) error
+	VoiceStateUpdate(ctx context.Context, guildID, channelID string, mute, deaf bool) error
 }
 
 // JoinConfig configures how the bot joins a Discord voice channel.
@@ -116,6 +116,7 @@ type managerImpl struct {
 	inner         disgovoice.Manager
 	log           *slog.Logger
 	closeObserver GatewayCloseDiagnosticsObserver
+	owner         ConnectionOwner
 	opMu          sync.Mutex
 	targetMu      sync.Mutex
 	targets       map[disgovoice.Gateway]voiceGatewayDiagnosticsTarget
@@ -145,6 +146,14 @@ func WithLogger(log *slog.Logger) ManagerOption {
 	}
 }
 
+// WithConnectionOwner labels the manager's transport logs with the feature
+// that owns its connections.
+func WithConnectionOwner(owner ConnectionOwner) ManagerOption {
+	return func(m *managerImpl) {
+		m.owner = owner
+	}
+}
+
 // NewManager constructs a disgo-backed voice manager for PoolBot's TTS path.
 func NewManager(session Session, selfUserID string, options ...ManagerOption) (Manager, error) {
 	if session == nil {
@@ -162,7 +171,7 @@ func NewManager(session Session, selfUserID string, options ...ManagerOption) (M
 		if channelID != nil {
 			channel = channelID.String()
 		}
-		return session.VoiceStateUpdate(guildID.String(), channel, selfMute, selfDeaf)
+		return session.VoiceStateUpdate(ctx, guildID.String(), channel, selfMute, selfDeaf)
 	}
 	manager := &managerImpl{
 		session: session,
@@ -175,7 +184,10 @@ func NewManager(session Session, selfUserID string, options ...ManagerOption) (M
 	}
 	disgoOptions := []disgovoice.ManagerConfigOpt{
 		disgovoice.WithDaveSessionCreateFunc(golibdave.NewSession),
-		disgovoice.WithConnConfigOpts(disgovoice.WithConnGatewayCreateFunc(manager.newObservedGateway)),
+		disgovoice.WithConnConfigOpts(
+			disgovoice.WithConnGatewayCreateFunc(manager.newObservedGateway),
+			disgovoice.WithUDPConnCreateFunc(newMediaKeyTrackingUDPConn),
+		),
 	}
 	if manager.log != nil {
 		disgoOptions = append(disgoOptions, disgovoice.WithLogger(manager.log))
@@ -234,6 +246,7 @@ func (m *managerImpl) Join(ctx context.Context, guildID, channelID string, cfg J
 	}
 	gateway := rawConn.Gateway()
 	m.rememberGatewayTarget(gateway, parsedGuildID.String(), parsedChannelID.String())
+	m.attachGatewayTargetMediaKey(gateway, rawConn.UDP())
 	if err := rawConn.Open(ctx, parsedChannelID, cfg.Mute, cfg.Deaf); err != nil {
 		m.forgetGatewayTarget(gateway)
 		closeCtx, cancel := context.WithTimeout(context.Background(), defaultSpeakingTimeout)
@@ -241,9 +254,12 @@ func (m *managerImpl) Join(ctx context.Context, guildID, channelID string, cfg J
 		rawConn.Close(closeCtx)
 		return nil, err
 	}
-	return newTransportConnection(rawConn, parsedGuildID.String(), parsedChannelID.String(), func() {
+	connection := newTransportConnection(rawConn, parsedGuildID.String(), parsedChannelID.String(), func() {
 		m.forgetGatewayTarget(gateway)
-	}), nil
+	})
+	connection.owner = m.owner
+	m.attachGatewayTargetConnection(gateway, connection)
+	return connection, nil
 }
 
 func (m *managerImpl) Close(ctx context.Context) {

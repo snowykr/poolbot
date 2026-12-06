@@ -16,7 +16,9 @@ import (
 )
 
 const ttsPlaybackFrameDuration = 20 * time.Millisecond
+const ttsPlaybackPacingResyncThreshold = 3 * ttsPlaybackFrameDuration
 const defaultTTSPlaybackFirstSendTimeout = 5 * time.Second
+const defaultTTSPlaybackVoiceJoinTimeout = 15 * time.Second
 const ttsPlaybackSpeakingLeadDuration = 60 * time.Millisecond
 const ttsPlaybackTerminalSilenceFrameCount = 5
 const ttsDeferredSpeakingBridgeStopTimeout = 250 * time.Millisecond
@@ -36,6 +38,10 @@ var ttsPlaybackFirstSendTimeout = defaultTTSPlaybackFirstSendTimeout
 var ttsPlaybackFirstSendTimeoutMu sync.RWMutex
 var ttsPlaybackSpeakingBoundaryWait = waitForTTSPlaybackFrame
 var ttsPlaybackSpeakingBoundaryWaitMu sync.RWMutex
+var ttsPlaybackVoiceJoinTimeout = defaultTTSPlaybackVoiceJoinTimeout
+var ttsPlaybackVoiceJoinTimeoutMu sync.RWMutex
+var ttsPlaybackPacingNow = time.Now
+var ttsPlaybackPacingNowMu sync.RWMutex
 
 func currentTTSPlaybackFrameWait() func(context.Context, time.Duration) error {
 	ttsPlaybackFrameWaitMu.RLock()
@@ -53,6 +59,19 @@ func currentTTSPlaybackSpeakingBoundaryWait() func(context.Context, time.Duratio
 	ttsPlaybackSpeakingBoundaryWaitMu.RLock()
 	defer ttsPlaybackSpeakingBoundaryWaitMu.RUnlock()
 	return ttsPlaybackSpeakingBoundaryWait
+}
+
+func currentTTSPlaybackPacingNow() time.Time {
+	ttsPlaybackPacingNowMu.RLock()
+	now := ttsPlaybackPacingNow
+	ttsPlaybackPacingNowMu.RUnlock()
+	return now()
+}
+
+func currentTTSPlaybackVoiceJoinTimeout() time.Duration {
+	ttsPlaybackVoiceJoinTimeoutMu.RLock()
+	defer ttsPlaybackVoiceJoinTimeoutMu.RUnlock()
+	return ttsPlaybackVoiceJoinTimeout
 }
 
 var (
@@ -190,7 +209,9 @@ func (b *Bot) runTTSPlaybackJob(ctx context.Context, control *ttsSessionPlayback
 		defer cancel()
 		control.SetConnecting()
 		joinStartedAt := time.Now()
-		conn, err = adapter.Join(ctx, job.GuildID, job.TargetVoiceChannelID, false, false)
+		joinCtx, cancelJoin := context.WithTimeout(ctx, currentTTSPlaybackVoiceJoinTimeout())
+		conn, err = adapter.Join(joinCtx, job.GuildID, job.TargetVoiceChannelID, false, false)
+		cancelJoin()
 		job.JoinMS = durationMillis(joinStartedAt)
 		if err != nil {
 			if logTTSPlaybackCancellationIfNeeded(ctx, job, err) {
@@ -199,7 +220,9 @@ func (b *Bot) runTTSPlaybackJob(ctx context.Context, control *ttsSessionPlayback
 			logTTSEvent(ttsLogLevelWarn, ttsLogEventPlayback, ttsLogOutcomeFailure, ttsLogReasonConnectFailure, ttsPlaybackErrorLogFields(job, err, nil))
 			return fmt.Errorf("%w: %w", errTTSPlaybackConnectFailed, err)
 		}
-		control.SetConnected(conn)
+		if !control.SetConnected(conn) {
+			return disconnectTTSVoiceConnectionJoinedAfterSessionEnd(ctx, job, conn)
+		}
 		job.VoiceConnectionGeneration = control.VoiceConnectionGeneration()
 	} else if strings.TrimSpace(conn.ChannelID()) != job.TargetVoiceChannelID {
 		logTTSEvent(ttsLogLevelWarn, ttsLogEventPlayback, ttsLogOutcomeDrop, ttsLogReasonVoiceChannelChanged, ttsPlaybackLogFields(job, map[string]string{"current_channel_id": strings.TrimSpace(conn.ChannelID())}))
@@ -299,6 +322,7 @@ func (b *Bot) runTTSPlaybackJob(ctx context.Context, control *ttsSessionPlayback
 	}()
 
 	sentPackets := 0
+	var pacer ttsPlaybackFramePacer
 	for index, packet := range audioPackets {
 		if index == 0 {
 			if err := control.StopDeferredSpeakingBridge(); err != nil {
@@ -306,7 +330,7 @@ func (b *Bot) runTTSPlaybackJob(ctx context.Context, control *ttsSessionPlayback
 			}
 		}
 		if sentPackets > 0 {
-			if err := currentTTSPlaybackFrameWait()(ctx, ttsPlaybackFrameDuration); err != nil {
+			if err := pacer.WaitForNextFrame(ctx); err != nil {
 				if logTTSPlaybackCancellationIfNeeded(ctx, job, err) {
 					return err
 				}
@@ -354,6 +378,7 @@ func (b *Bot) runTTSPlaybackJob(ctx context.Context, control *ttsSessionPlayback
 			cancel()
 		}
 		if sentPackets == 0 {
+			pacer.Start()
 			speakingEnabled = true
 			control.SetPlaying()
 			job.TimeToFirstSendMS = durationMillis(job.IngressStartedAt)
@@ -365,7 +390,7 @@ func (b *Bot) runTTSPlaybackJob(ctx context.Context, control *ttsSessionPlayback
 		sentPackets++
 	}
 	if sentPackets > 0 {
-		if err := currentTTSPlaybackFrameWait()(ctx, ttsPlaybackFrameDuration); err != nil {
+		if err := pacer.WaitForNextFrame(ctx); err != nil {
 			if logTTSPlaybackCancellationIfNeeded(ctx, job, err) {
 				return err
 			}
@@ -417,6 +442,17 @@ func (b *Bot) runTTSPlaybackJob(ctx context.Context, control *ttsSessionPlayback
 	logTTSEvent(ttsLogLevelDebug, ttsLogEventPlayback, ttsLogOutcomeSuccess, ttsLogReasonPlaybackSenderCompletion, ttsPlaybackLogFields(job, map[string]string{"completion_boundary": "sender_local", "packets_sent": fmt.Sprintf("%d", sentPackets)}))
 
 	return nil
+}
+
+func disconnectTTSVoiceConnectionJoinedAfterSessionEnd(ctx context.Context, job *ttsIngressJob, conn voiceConnection) error {
+	if conn != nil {
+		if err := conn.Disconnect(); err != nil {
+			logTTSEvent(ttsLogLevelWarn, ttsLogEventSession, ttsLogOutcomeFailure, ttsLogReasonDisconnectFailure, ttsPlaybackErrorLogFields(job, err, nil))
+		}
+	}
+	err := fmt.Errorf("tts session ended during voice join: %w", context.Canceled)
+	logTTSPlaybackCancellationIfNeeded(ctx, job, err)
+	return err
 }
 
 func (b *Bot) shouldForceTTSVoiceReconnect() bool {
@@ -635,6 +671,7 @@ func (b *Bot) streamTTSPlayback(ctx context.Context, control *ttsSessionPlayback
 
 	buffer := make([]byte, 4096)
 	sentPackets := 0
+	var pacer ttsPlaybackFramePacer
 	streamReadIdleTimeout := b.ttsStreamReadIdleTimeout()
 	for {
 		n, readErr := readTTSStreamChunkWithIdleTimeout(streamResp.Body, buffer, streamReadIdleTimeout)
@@ -650,7 +687,7 @@ func (b *Bot) streamTTSPlayback(ctx context.Context, control *ttsSessionPlayback
 				return true, fmt.Errorf("%w: %w", errTTSPlaybackPacketReadFailed, parseErr)
 			}
 			audioPackets := filterTTSAudioPackets(packets)
-			sentCount, sendErr := b.sendStreamingTTSOpusPackets(ctx, control, conn, job, audioPackets, sentPackets, handlesOwnSpeaking, &speakingEnabled)
+			sentCount, sendErr := b.sendStreamingTTSOpusPackets(ctx, control, conn, job, audioPackets, sentPackets, handlesOwnSpeaking, &speakingEnabled, &pacer)
 			sentPackets += sentCount
 			if sendErr != nil {
 				return sentPackets > 0, sendErr
@@ -677,22 +714,16 @@ func (b *Bot) streamTTSPlayback(ctx context.Context, control *ttsSessionPlayback
 			}
 			return sentPackets > 0, readErr
 		}
-		if stdErrors.Is(readErr, context.DeadlineExceeded) {
-			if sentPackets == 0 {
-				return false, errTTSPlaybackStreamNeedsFallback
-			}
-			return true, fmt.Errorf("read tts synth stream: %w", readErr)
-		}
 		if sentPackets == 0 {
 			return false, errTTSPlaybackStreamNeedsFallback
 		}
-		return true, fmt.Errorf("read tts synth stream: %w", readErr)
+		return true, fmt.Errorf("%w: %w: read tts synth stream: %w", errTTSPlaybackSynthFailed, tts.ErrSynthTransport, readErr)
 	}
 
 	if sentPackets == 0 {
 		return false, errTTSPlaybackStreamNeedsFallback
 	}
-	if err := currentTTSPlaybackFrameWait()(ctx, ttsPlaybackFrameDuration); err != nil {
+	if err := pacer.WaitForNextFrame(ctx); err != nil {
 		return true, err
 	}
 	drainStartedAt := time.Now()
@@ -736,7 +767,7 @@ func (b *Bot) streamTTSPlayback(ctx context.Context, control *ttsSessionPlayback
 	return true, nil
 }
 
-func (b *Bot) sendStreamingTTSOpusPackets(ctx context.Context, control *ttsSessionPlaybackControl, conn voiceConnection, job *ttsIngressJob, packets [][]byte, sentPackets int, handlesOwnSpeaking bool, speakingEnabled *bool) (int, error) {
+func (b *Bot) sendStreamingTTSOpusPackets(ctx context.Context, control *ttsSessionPlaybackControl, conn voiceConnection, job *ttsIngressJob, packets [][]byte, sentPackets int, handlesOwnSpeaking bool, speakingEnabled *bool, pacer *ttsPlaybackFramePacer) (int, error) {
 	sentNow := 0
 	for _, packet := range packets {
 		if isOggOpusHeaderPacket(packet) {
@@ -753,7 +784,7 @@ func (b *Bot) sendStreamingTTSOpusPackets(ctx context.Context, control *ttsSessi
 		}
 		recordTTSPlaybackInitialDTXMetrics(job, packet, packetObservedAt, sentPackets+sentNow == 0)
 		if sentPackets+sentNow > 0 {
-			if err := currentTTSPlaybackFrameWait()(ctx, ttsPlaybackFrameDuration); err != nil {
+			if err := pacer.WaitForNextFrame(ctx); err != nil {
 				return sentNow, err
 			}
 		}
@@ -797,6 +828,7 @@ func (b *Bot) sendStreamingTTSOpusPackets(ctx context.Context, control *ttsSessi
 			cancel()
 		}
 		if sentPackets+sentNow == 0 {
+			pacer.Start()
 			setTTSPlaybackFirstSendDuration(job, sendStartedAt, time.Now())
 			*speakingEnabled = true
 			control.SetPlaying()
@@ -1209,6 +1241,24 @@ func isOggOpusHeaderPacket(packet []byte) bool {
 	return bytes.HasPrefix(packet, []byte("OpusHead")) || bytes.HasPrefix(packet, []byte("OpusTags"))
 }
 
+type ttsPlaybackFramePacer struct {
+	nextFrameDueAt time.Time
+}
+
+func (p *ttsPlaybackFramePacer) Start() {
+	p.nextFrameDueAt = currentTTSPlaybackPacingNow().Add(ttsPlaybackFrameDuration)
+}
+
+func (p *ttsPlaybackFramePacer) WaitForNextFrame(ctx context.Context) error {
+	now := currentTTSPlaybackPacingNow()
+	if now.Sub(p.nextFrameDueAt) > ttsPlaybackPacingResyncThreshold {
+		p.nextFrameDueAt = now
+	}
+	delay := max(p.nextFrameDueAt.Sub(now), 0)
+	p.nextFrameDueAt = p.nextFrameDueAt.Add(ttsPlaybackFrameDuration)
+	return currentTTSPlaybackFrameWait()(ctx, delay)
+}
+
 func waitForTTSPlaybackFrame(ctx context.Context, delay time.Duration) error {
 	if delay <= 0 {
 		return nil
@@ -1236,6 +1286,8 @@ func finalizeTTSPlaybackSpeakingCycle(ctx context.Context, conn voiceConnection,
 		return false, fmt.Errorf("%w: voice connection is nil", errTTSPlaybackSpeakStopFailed)
 	}
 	if ctx.Err() == nil {
+		var pacer ttsPlaybackFramePacer
+		pacer.Start()
 		for range ttsPlaybackTerminalSilenceFrameCount {
 			if err := conn.SendOpusFrame(ctx, []byte{0xF8, 0xFF, 0xFE}); err != nil {
 				if ctx.Err() != nil || stdErrors.Is(err, context.Canceled) || stdErrors.Is(err, context.DeadlineExceeded) {
@@ -1244,7 +1296,7 @@ func finalizeTTSPlaybackSpeakingCycle(ctx context.Context, conn voiceConnection,
 				*speakingEnabled = false
 				return false, fmt.Errorf("%w: send terminal silence frame: %w", errTTSPlaybackSpeakStopFailed, err)
 			}
-			if err := currentTTSPlaybackFrameWait()(ctx, ttsPlaybackFrameDuration); err != nil {
+			if err := pacer.WaitForNextFrame(ctx); err != nil {
 				return connectionReusable, err
 			}
 		}
