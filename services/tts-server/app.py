@@ -1636,20 +1636,15 @@ async def run_synthesis(
     if not slots.acquire(blocking=False):
         raise SynthCapacityError("synthesis capacity exhausted")
 
-    def synthesize_then_release() -> SynthesizeResult:
-        try:
-            return synthesize_audio(text, voice_key, speed, content_type)
-        finally:
-            slots.release()
-
     try:
-        pending = asyncio.get_running_loop().run_in_executor(
-            synth_executor, synthesize_then_release
+        admitted = synth_executor.submit(
+            synthesize_audio, text, voice_key, speed, content_type
         )
     except BaseException:
         slots.release()
         raise
-    return await pending
+    admitted.add_done_callback(lambda _finished: slots.release())
+    return await asyncio.wrap_future(admitted)
 
 
 def synth_capacity_response(
