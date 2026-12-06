@@ -147,18 +147,12 @@ class SynthTotalBudgetTest(unittest.TestCase):
         started_at = self.clock.now
 
         with patch.object(app, "GTTS_TIMEOUT", (1.0, 2.0)):
-            result = self.run_stages(stages, "gtts-ko", 8.0)
+            with self.assertRaises(app.ProviderFailureError):
+                self.run_stages(stages, "gtts-ko", 8.0)
 
-        self.assertEqual("gtts", result.provider_name)
-        self.assertGreater(len(stages.gtts_timeouts), 3)
         self.assertEqual(
-            [8.0, 5.0, 2.0],
-            [timeout.total for timeout in stages.gtts_timeouts[:3]],
+            [8.0, 5.0, 2.0], [timeout.total for timeout in stages.gtts_timeouts]
         )
-        for request_after_the_deadline in stages.gtts_timeouts[3:]:
-            self.assertLessEqual(
-                request_after_the_deadline.total, SPENT_BUDGET_SLACK_SECONDS
-            )
         self.assertLessEqual(
             self.clock.now - started_at, 8.0 + SPENT_BUDGET_SLACK_SECONDS
         )

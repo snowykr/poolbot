@@ -9,6 +9,7 @@ from importlib import import_module
 import math
 import os
 import shutil
+import socket
 import subprocess
 import struct
 import sys
@@ -45,6 +46,8 @@ Response = import_module("fastapi.responses").Response
 StreamingResponse = import_module("fastapi.responses").StreamingResponse
 volume_module = import_module("volume")
 GttsRequestTimeout = import_module("urllib3").Timeout
+requests_module = import_module("requests")
+gtts_transport = import_module("gtts.tts")
 
 if TYPE_CHECKING:
     from fastapi import Request as FastAPIRequest
@@ -340,6 +343,119 @@ def gtts_request_timeout() -> object:
         connect=GTTS_TIMEOUT[0],
         read=GTTS_TIMEOUT[1],
     )
+
+
+class SeverableSockets:
+    def __init__(self) -> None:
+        self._guard = threading.Lock()
+        self._handles: list[socket.socket] = []
+        self.severed = False
+
+    def adopt(self, connected: socket.socket) -> None:
+        handle = connected.dup()
+        with self._guard:
+            self._handles.append(handle)
+            if self.severed:
+                self._shut_down(handle)
+
+    def sever(self) -> None:
+        with self._guard:
+            self.severed = True
+            for handle in self._handles:
+                self._shut_down(handle)
+
+    def close(self) -> None:
+        with self._guard:
+            for handle in self._handles:
+                handle.close()
+            self._handles.clear()
+
+    @staticmethod
+    def _shut_down(handle: socket.socket) -> None:
+        try:
+            handle.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+
+
+def adopting_connection_class(
+    connection_class: type, sockets: SeverableSockets
+) -> type:
+    class AdoptedConnection(connection_class):
+        def _new_conn(self) -> socket.socket:
+            connected = super()._new_conn()
+            sockets.adopt(connected)
+            return connected
+
+    return AdoptedConnection
+
+
+class SeverableAdapter(requests_module.adapters.HTTPAdapter):
+    def __init__(self, sockets: SeverableSockets) -> None:
+        self._sockets = sockets
+        super().__init__()
+
+    def get_connection_with_tls_context(
+        self,
+        request: object,
+        verify: object,
+        proxies: object = None,
+        cert: object = None,
+    ) -> object:
+        pool = super().get_connection_with_tls_context(
+            request, verify, proxies=proxies, cert=cert
+        )
+        if "ConnectionCls" not in vars(pool):
+            pool.ConnectionCls = adopting_connection_class(
+                pool.ConnectionCls, self._sockets
+            )
+        return pool
+
+
+class GttsDeadlineSession(requests_module.Session):
+    def __init__(self, budget: SynthBudget) -> None:
+        super().__init__()
+        self._budget = budget
+        self._sockets = SeverableSockets()
+        adapter = SeverableAdapter(self._sockets)
+        self.mount("https://", adapter)
+        self.mount("http://", adapter)
+
+    def send(self, request: object, **kwargs: object) -> object:
+        remaining_seconds = self._budget.remaining()
+        if remaining_seconds <= 0.0:
+            raise requests_module.exceptions.Timeout("synthesis budget is spent")
+        deadline = threading.Timer(remaining_seconds, self._sockets.sever)
+        deadline.daemon = True
+        deadline.start()
+        try:
+            response = super().send(request, **kwargs)
+        finally:
+            deadline.cancel()
+        if self._sockets.severed:
+            raise requests_module.exceptions.Timeout(
+                "gtts response outlived the synthesis budget"
+            )
+        return response
+
+    def close(self) -> None:
+        super().close()
+        self._sockets.close()
+
+
+class GttsRequests:
+    def __getattr__(self, name: str) -> object:
+        return getattr(requests_module, name)
+
+    @staticmethod
+    def Session() -> object:
+        budget = active_synth_budget.get()
+        if budget is None:
+            return requests_module.Session()
+        return GttsDeadlineSession(budget)
+
+
+gtts_transport.requests = GttsRequests()
 
 
 class RecentFailureMemory:
