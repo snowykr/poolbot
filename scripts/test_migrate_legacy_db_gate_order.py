@@ -239,6 +239,98 @@ class MigrateLegacyDBGateOrderTest(unittest.TestCase):
             all(docker.containers[name]["State"]["Running"] for name in (DATABASE, *APP_CONTAINERS))
         )
 
+    def test_failure_after_stop_restarts_the_containers_this_run_stopped(self) -> None:
+        cases = (
+            (
+                "source dump fails before any container is removed",
+                runs("pg_dump", SNAPSHOT_SOURCE),
+                APP_CONTAINERS,
+                [("start", name) for name in APP_CONTAINERS],
+            ),
+            (
+                "only the container that was running is restarted",
+                runs("pg_dump", SNAPSHOT_SOURCE),
+                ("poolbot_tts",),
+                [("start", "poolbot_tts")],
+            ),
+            (
+                "overwrite transaction fails after containers were removed",
+                resets_target,
+                APP_CONTAINERS,
+                [("compose-up", *APP_CONTAINERS)],
+            ),
+        )
+        for name, failing, running_apps, expected_restart in cases:
+            with self.subTest(name):
+                containers = self.already_migrated_host()
+                for app in APP_CONTAINERS:
+                    containers[app]["State"]["Running"] = app in running_apps
+                docker = RecordingDocker(
+                    containers, named_volume_report=DIVERGED_REPORT, failing=failing
+                )
+
+                _, error, output = self.migrate(docker, allow_target_overwrite=True)
+
+                self.assertIsInstance(error, subprocess.CalledProcessError)
+                self.assertEqual(
+                    expected_restart,
+                    docker.lifecycle(since=docker.index_of(failing) + 1),
+                )
+                self.assertIn(
+                    f"Restarting containers stopped by this run: {', '.join(running_apps)}",
+                    output,
+                )
+                self.assertIs(DIVERGED_REPORT, docker.named_volume_report)
+
+    def test_failed_restart_does_not_replace_the_original_failure(self) -> None:
+        def failing(command: list[str]) -> bool:
+            return runs("pg_dump", SNAPSHOT_SOURCE)(command) or command[1] == "start"
+
+        docker = RecordingDocker(
+            self.already_migrated_host(), named_volume_report=DIVERGED_REPORT, failing=failing
+        )
+
+        _, error, output = self.migrate(docker, allow_target_overwrite=True)
+
+        assert isinstance(error, subprocess.CalledProcessError)
+        self.assertIn("pg_dump", error.cmd)
+        self.assertIn("make docker-up", output)
+
+    def test_containers_stay_stopped_when_their_previous_database_cannot_be_restored(self) -> None:
+        cases = (
+            (
+                "legacy database container was replaced by the named-volume target",
+                self.legacy_host(),
+                EMPTY_REPORT,
+                LEGACY_REPORT,
+                runs("pg_restore", DATABASE),
+                subprocess.CalledProcessError,
+            ),
+            (
+                "target was overwritten and failed verification",
+                self.already_migrated_host(),
+                DIVERGED_REPORT,
+                EMPTY_REPORT,
+                never,
+                ValueError,
+            ),
+        )
+        for name, containers, named_volume_report, restored_report, failing, error_type in cases:
+            with self.subTest(name):
+                docker = RecordingDocker(
+                    containers,
+                    named_volume_report=named_volume_report,
+                    restored_report=restored_report,
+                    failing=failing,
+                )
+
+                _, error, output = self.migrate(docker, allow_target_overwrite=True)
+
+                self.assertIsInstance(error, error_type)
+                self.assertNotIn(("start", "poolbot"), docker.lifecycle())
+                self.assertEqual([("compose-up", DATABASE)], docker.lifecycle()[-1:])
+                self.assertIn(f"Leaving {', '.join(APP_CONTAINERS)} stopped because", output)
+
     def test_overwrite_dumps_the_target_before_resetting_and_restoring_in_one_transaction(self) -> None:
         docker = RecordingDocker(self.already_migrated_host(), named_volume_report=DIVERGED_REPORT)
 

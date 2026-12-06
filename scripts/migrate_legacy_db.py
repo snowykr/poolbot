@@ -475,6 +475,13 @@ class SourceContainer:
     mount_destination: str
 
 
+@dataclass
+class StoppedAppStack:
+    containers: list[str]
+    containers_removed: bool = False
+    left_stopped_reason: str = ""
+
+
 @dataclass(frozen=True)
 class MigrationResult:
     workspace: Path
@@ -812,15 +819,16 @@ def resolve_source_db_config(
     )
 
 
-def stop_container_if_running(name: str) -> None:
+def stop_container_if_running(name: str) -> bool:
     payload = inspect_container(name)
     if payload is None:
-        return
+        return False
     state = cast(dict[str, Any], payload.get("State") or {})
     if not state.get("Running"):
-        return
+        return False
     log(f"Stopping running container {name}")
     _ = run_command([*DOCKER, "stop", name], capture_output=True)
+    return True
 
 
 def remove_container_if_present(name: str) -> None:
@@ -1453,6 +1461,100 @@ def refuse_unapproved_overwrite_of_running_target(
     )
 
 
+def recover_stopped_app_stack(project_dir: Path, app_stack: StoppedAppStack) -> None:
+    if not app_stack.containers:
+        return
+    names = ", ".join(app_stack.containers)
+    if app_stack.left_stopped_reason:
+        log(f"Leaving {names} stopped because {app_stack.left_stopped_reason}")
+        return
+    log(f"Restarting containers stopped by this run: {names}")
+    try:
+        if app_stack.containers_removed:
+            compose_up(project_dir, app_stack.containers)
+        else:
+            for name in app_stack.containers:
+                _ = run_command([*DOCKER, "start", name], capture_output=True)
+    except (subprocess.CalledProcessError, OSError) as exc:
+        log(f"Could not restart {names}; start them with make docker-up ({exc})")
+
+
+def migrate_with_app_stack_stopped(
+    settings: RuntimeSettings,
+    workspace: Path,
+    source_container: SourceContainer,
+    source_db: DatabaseConfig,
+    source_mode: str,
+    target_is_live: bool,
+    app_stack: StoppedAppStack,
+) -> MigrationResult:
+    for name in APP_CONTAINER_NAMES:
+        if stop_container_if_running(name):
+            app_stack.containers.append(name)
+
+    source_report = capture_database_report(source_container.name, source_db)
+    write_json(workspace / "source-report.json", source_report)
+
+    dump_path = workspace / "poolbot-legacy.dump"
+    create_logical_backup(source_container.name, source_db, dump_path)
+    checksum = sha256_file(dump_path)
+    write_text(workspace / "poolbot-legacy.dump.sha256", f"{checksum}  {dump_path.name}\n")
+
+    app_stack.containers_removed = True
+    if not target_is_live:
+        app_stack.left_stopped_reason = (
+            "they were not running on the named-volume target database before this run"
+        )
+    for name in (*APP_CONTAINER_NAMES, CONTAINER_NAME):
+        remove_container_if_present(name)
+
+    compose_up(settings.project_dir, [CONTAINER_NAME])
+    wait_for_postgres(CONTAINER_NAME, settings.db)
+
+    target_before = capture_database_report(CONTAINER_NAME, settings.db)
+    write_json(workspace / "target-before-report.json", target_before)
+    action = plan_target_action(source_report, target_before, settings.allow_target_overwrite)
+    if action == "noop":
+        log("Named-volume target already matches the legacy source; nothing to restore")
+        assert_runtime_migration_compatibility(CONTAINER_NAME, settings.db)
+        started_app_stack = maybe_start_app_stack(settings)
+        return MigrationResult(
+            workspace=workspace,
+            action=action,
+            started_app_stack=started_app_stack,
+            source_mode=source_mode,
+        )
+    if action == "reset-and-restore":
+        target_dump_path = workspace / TARGET_BEFORE_OVERWRITE_DUMP_NAME
+        create_logical_backup(CONTAINER_NAME, settings.db, target_dump_path)
+        target_checksum = sha256_file(target_dump_path)
+        write_text(
+            workspace / f"{target_dump_path.name}.sha256",
+            f"{target_checksum}  {target_dump_path.name}\n",
+        )
+        reset_and_restore_logical_backup(CONTAINER_NAME, settings.db, dump_path)
+    else:
+        restore_logical_backup(CONTAINER_NAME, settings.db, dump_path)
+    app_stack.left_stopped_reason = "the named-volume target database was replaced during this run"
+    analyze_database(CONTAINER_NAME, settings.db)
+
+    target_after = capture_database_report(CONTAINER_NAME, settings.db)
+    write_json(workspace / "target-after-report.json", target_after)
+    if not reports_match(source_report, target_after):
+        raise ValueError(
+            "restored named-volume target does not match the legacy source report; inspect the preserved artifacts before starting the app stack"
+        )
+    assert_runtime_migration_compatibility(CONTAINER_NAME, settings.db)
+
+    started_app_stack = maybe_start_app_stack(settings)
+    return MigrationResult(
+        workspace=workspace,
+        action=action,
+        started_app_stack=started_app_stack,
+        source_mode=source_mode,
+    )
+
+
 def perform_migration(settings: RuntimeSettings) -> MigrationResult:
     ensure_host_dependencies()
     ensure_safe_paths(settings)
@@ -1476,70 +1578,27 @@ def perform_migration(settings: RuntimeSettings) -> MigrationResult:
         )
 
         assert_runtime_migration_compatibility(source_container.name, source_db)
-        if source_mode == "snapshot-container" and named_volume_target_is_running(
+        target_is_live = source_mode == "snapshot-container" and named_volume_target_is_running(
             inspect_container(CONTAINER_NAME)
-        ):
+        )
+        if target_is_live:
             refuse_unapproved_overwrite_of_running_target(settings, source_container, source_db)
 
         announce_container_lifecycle_boundary(workspace)
-        for name in APP_CONTAINER_NAMES:
-            stop_container_if_running(name)
-
-        source_report = capture_database_report(source_container.name, source_db)
-        write_json(workspace / "source-report.json", source_report)
-
-        dump_path = workspace / "poolbot-legacy.dump"
-        create_logical_backup(source_container.name, source_db, dump_path)
-        checksum = sha256_file(dump_path)
-        write_text(workspace / "poolbot-legacy.dump.sha256", f"{checksum}  {dump_path.name}\n")
-
-        for name in (*APP_CONTAINER_NAMES, CONTAINER_NAME):
-            remove_container_if_present(name)
-
-        compose_up(settings.project_dir, [CONTAINER_NAME])
-        wait_for_postgres(CONTAINER_NAME, settings.db)
-
-        target_before = capture_database_report(CONTAINER_NAME, settings.db)
-        write_json(workspace / "target-before-report.json", target_before)
-        action = plan_target_action(source_report, target_before, settings.allow_target_overwrite)
-        if action == "noop":
-            log("Named-volume target already matches the legacy source; nothing to restore")
-            assert_runtime_migration_compatibility(CONTAINER_NAME, settings.db)
-            started_app_stack = maybe_start_app_stack(settings)
-            return MigrationResult(
-                workspace=workspace,
-                action=action,
-                started_app_stack=started_app_stack,
-                source_mode=source_mode,
+        app_stack = StoppedAppStack(containers=[])
+        try:
+            return migrate_with_app_stack_stopped(
+                settings,
+                workspace,
+                source_container,
+                source_db,
+                source_mode,
+                target_is_live,
+                app_stack,
             )
-        if action == "reset-and-restore":
-            target_dump_path = workspace / TARGET_BEFORE_OVERWRITE_DUMP_NAME
-            create_logical_backup(CONTAINER_NAME, settings.db, target_dump_path)
-            target_checksum = sha256_file(target_dump_path)
-            write_text(
-                workspace / f"{target_dump_path.name}.sha256",
-                f"{target_checksum}  {target_dump_path.name}\n",
-            )
-            reset_and_restore_logical_backup(CONTAINER_NAME, settings.db, dump_path)
-        else:
-            restore_logical_backup(CONTAINER_NAME, settings.db, dump_path)
-        analyze_database(CONTAINER_NAME, settings.db)
-
-        target_after = capture_database_report(CONTAINER_NAME, settings.db)
-        write_json(workspace / "target-after-report.json", target_after)
-        if not reports_match(source_report, target_after):
-            raise ValueError(
-                "restored named-volume target does not match the legacy source report; inspect the preserved artifacts before starting the app stack"
-            )
-        assert_runtime_migration_compatibility(CONTAINER_NAME, settings.db)
-
-        started_app_stack = maybe_start_app_stack(settings)
-        return MigrationResult(
-            workspace=workspace,
-            action=action,
-            started_app_stack=started_app_stack,
-            source_mode=source_mode,
-        )
+        except Exception:
+            recover_stopped_app_stack(settings.project_dir, app_stack)
+            raise
     finally:
         if source_mode == "snapshot-container":
             remove_container_if_present(TEMP_SOURCE_CONTAINER_NAME)
