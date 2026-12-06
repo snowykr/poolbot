@@ -97,7 +97,7 @@ TTS_E2E_RUN_LIVE_TEST=true go test ./internal/discorde2e -run TestRunLiveDiscord
 
 ## NOTES
 
-- `make lint` requires `golangci-lint` v2.11.3 on `PATH`; CI installs it explicitly.
+- `make lint` requires `golangci-lint` v2.15.0 on `PATH`; CI installs the prebuilt release binary.
 - `make tts-latency-verify` runs Python `unittest`, then a deterministic Go harness, and writes `.sisyphus/evidence` gate artifacts.
 - Database migration/concurrency tests use Docker-backed PostgreSQL helpers and skip when Docker is unavailable.
 - `make docker-qa` assumes containers are already running from `make docker-up` or equivalent Compose setup.
