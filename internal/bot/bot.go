@@ -5809,7 +5809,11 @@ func (b *Bot) armSuspendedInactiveCleanupFromMissedActivity(ctx context.Context,
 			return
 		}
 
-		missedActivity, err := b.newestHumanActivityInChannel(channel)
+		missedActivity, err := b.newestHumanActivityInChannel(ctx, channel, nil)
+		if stdErrors.Is(err, errInactiveActivityUnverified) {
+			logger.Warn("Leaving inactive cleanup suspended for channel %s until its next activity: %v", channelID, err)
+			return
+		}
 		if err != nil {
 			switch classifyDiscordRequestFailure(err) {
 			case discordRequestFailureChannelGone:

@@ -14,8 +14,9 @@ import (
 )
 
 var (
-	errPartialDelete             = stdErrors.New("partial delete in cutoff purge")
-	errCleanupConfigSurvivedStop = stdErrors.New("cleanup config is still enabled after stop")
+	errPartialDelete              = stdErrors.New("partial delete in cutoff purge")
+	errCleanupConfigSurvivedStop  = stdErrors.New("cleanup config is still enabled after stop")
+	errInactiveActivityUnverified = stdErrors.New("inactive channel activity is unverified")
 )
 
 const (
@@ -30,9 +31,10 @@ const (
 )
 
 const (
-	inactivePartialDeleteMaxRetries  = 5
-	cleanupStopGuardedDeleteAttempts = 3
-	bulkDeleteMaxMessageAge          = 14*24*time.Hour - time.Hour
+	inactivePartialDeleteMaxRetries      = 5
+	cleanupStopGuardedDeleteAttempts     = 3
+	inactiveDowntimeVerificationMaxPages = 10
+	bulkDeleteMaxMessageAge              = 14*24*time.Hour - time.Hour
 )
 
 var timerCleanupTaskGenerations sync.Map
@@ -670,7 +672,7 @@ func (b *Bot) persistedActivityIsStillNewest(ctx context.Context, channel cleanu
 	}
 
 	for {
-		missedActivity, err := b.newestHumanActivityInChannel(channel)
+		missedActivity, err := b.newestHumanActivityInChannel(ctx, channel, task.armedAt)
 		if err != nil {
 			switch classifyDiscordRequestFailure(err) {
 			case discordRequestFailureChannelGone:
@@ -729,28 +731,57 @@ func (b *Bot) persistedActivityIsStillNewest(ctx context.Context, channel cleanu
 	}
 }
 
-func (b *Bot) newestHumanActivityInChannel(channel cleanupChannelTarget) (*time.Time, error) {
-	messages, err := b.fetchChannelMessagesPageTarget(channel, "")
-	if err != nil {
-		return nil, fmt.Errorf("failed to fetch newest messages: %w", err)
-	}
-
-	var newest *time.Time
-	for _, message := range messages {
-		if !hasMessageID(message) || messageAuthorIsBot(message) {
-			continue
+func (b *Bot) newestHumanActivityInChannel(ctx context.Context, channel cleanupChannelTarget, persistedLastActivity *time.Time) (*time.Time, error) {
+	beforeID := ""
+	for page := 0; page < inactiveDowntimeVerificationMaxPages; page++ {
+		if page > 0 && !b.waitForCleanupDelay(ctx, PageSleep) {
+			return nil, fmt.Errorf("stopped paging newest messages: %w", errInactiveActivityUnverified)
 		}
-		postedAt, err := messageSnowflakeTimestamp(messageID(message))
+
+		messages, err := b.fetchChannelMessagesPageTarget(channel, beforeID)
 		if err != nil {
-			continue
+			return nil, fmt.Errorf("failed to fetch newest messages: %w", err)
 		}
-		postedAt = normalizeTimestamp(postedAt)
-		if newest == nil || postedAt.After(*newest) {
-			newest = &postedAt
+
+		var newestHuman, oldest *time.Time
+		oldestID := ""
+		for _, message := range messages {
+			if !hasMessageID(message) {
+				continue
+			}
+			postedAt, err := messageSnowflakeTimestamp(messageID(message))
+			if err != nil {
+				continue
+			}
+			postedAt = normalizeTimestamp(postedAt)
+			if oldest == nil || postedAt.Before(*oldest) {
+				oldest = &postedAt
+				oldestID = messageID(message)
+			}
+			if messageAuthorIsBot(message) {
+				continue
+			}
+			if newestHuman == nil || postedAt.After(*newestHuman) {
+				newestHuman = &postedAt
+			}
 		}
+
+		if newestHuman != nil {
+			return newestHuman, nil
+		}
+		if len(messages) < MessageFetchBatchSize {
+			return nil, nil
+		}
+		if oldest == nil {
+			break
+		}
+		if persistedLastActivity != nil && !oldest.After(*persistedLastActivity) {
+			return nil, nil
+		}
+		beforeID = oldestID
 	}
 
-	return newest, nil
+	return nil, fmt.Errorf("no human message within %d pages of newest messages: %w", inactiveDowntimeVerificationMaxPages, errInactiveActivityUnverified)
 }
 
 func (b *Bot) persistedInactiveCleanupConfigMatches(guildID, channelID string, interval int, lastActivity *time.Time, generation int64) (bool, error) {
