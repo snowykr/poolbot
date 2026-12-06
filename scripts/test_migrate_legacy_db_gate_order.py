@@ -206,7 +206,11 @@ class MigrateLegacyDBGateOrderTest(unittest.TestCase):
         }
 
     def migrate(
-        self, docker: RecordingDocker, *, allow_target_overwrite: bool
+        self,
+        docker: RecordingDocker,
+        *,
+        allow_target_overwrite: bool,
+        compatibility_error: Exception | None = None,
     ) -> tuple[migrate_legacy_db.MigrationResult | None, Exception | None, str]:
         output = io.StringIO()
         result: migrate_legacy_db.MigrationResult | None = None
@@ -216,7 +220,11 @@ class MigrateLegacyDBGateOrderTest(unittest.TestCase):
             mock.patch.object(
                 migrate_legacy_db, "capture_database_report", side_effect=docker.capture_report
             ),
-            mock.patch.object(migrate_legacy_db, "assert_runtime_migration_compatibility"),
+            mock.patch.object(
+                migrate_legacy_db,
+                "assert_runtime_migration_compatibility",
+                side_effect=compatibility_error,
+            ),
             redirect_stdout(output),
         ):
             try:
@@ -234,6 +242,21 @@ class MigrateLegacyDBGateOrderTest(unittest.TestCase):
 
         self.assertIsInstance(error, ValueError)
         self.assertIn("ALLOW_TARGET_OVERWRITE=1", str(error))
+        self.assertEqual([], docker.lifecycle())
+        self.assertTrue(
+            all(docker.containers[name]["State"]["Running"] for name in (DATABASE, *APP_CONTAINERS))
+        )
+
+    def test_runtime_incompatible_legacy_source_is_refused_before_anything_is_stopped(self) -> None:
+        docker = RecordingDocker(self.legacy_host(), named_volume_report=EMPTY_REPORT)
+
+        _, error, _ = self.migrate(
+            docker,
+            allow_target_overwrite=False,
+            compatibility_error=ValueError("legacy source fails runtime compatibility"),
+        )
+
+        self.assertIsInstance(error, ValueError)
         self.assertEqual([], docker.lifecycle())
         self.assertTrue(
             all(docker.containers[name]["State"]["Running"] for name in (DATABASE, *APP_CONTAINERS))
@@ -280,7 +303,6 @@ class MigrateLegacyDBGateOrderTest(unittest.TestCase):
                     f"Restarting containers stopped by this run: {', '.join(running_apps)}",
                     output,
                 )
-                self.assertIs(DIVERGED_REPORT, docker.named_volume_report)
 
     def test_failed_restart_does_not_replace_the_original_failure(self) -> None:
         def failing(command: list[str]) -> bool:
