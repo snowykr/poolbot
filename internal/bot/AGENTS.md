@@ -22,7 +22,7 @@
 - Keep command schema changes in `command_schema.go`; do not duplicate command trees in tests or handlers.
 - Treat `ttsIngressJob` fields as an observable timing contract. E2E, latency harness, and logs depend on those names.
 - Session state is per guild. Preserve queue capacity, voice-channel conflict handling, and stale generation checks.
-- Playback failure scope lives in `classifyTTSPlaybackFailure`: synth transport and text/model rejection are job-scoped; generic synth, voice, and cancellation failures are terminal.
+- Playback failure scope lives in `classifyTTSPlaybackFailure`: failures of one message (synth transport or oversized response, text/model rejection, ffmpeg/packet errors, author left/moved/unavailable, stale config generation, selected bot unavailable) are job-scoped and keep the session and voice connection; voice connect/speak failures, voice-channel changes, cancellation, recovered panics, and unclassified errors are terminal. After a job-scoped drop the worker still leaves when the queue is drained and only the bot remains in the channel.
 - `bot.go` uses injected function fields heavily. Prefer existing seams when testing behavior instead of adding global state.
 - TTS logs use structured event/outcome/reason fields from the local TTS logging helpers.
 - Caches (`ttsChannelConfigCache`, readiness, lookup, user voice) must be invalidated on writes that change their backing state.
