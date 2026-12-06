@@ -40,7 +40,7 @@ func TestImmediateCleanupHandlerReturnsWhilePurgeIsBlocked(t *testing.T) {
 			close(releasePurge)
 		}
 	})
-	b.executeImmediateCleanupFn = func(*discordChannel, *time.Duration) (int, error) {
+	b.executeImmediateCleanupFn = func(context.Context, *discordChannel, *time.Duration) (int, error) {
 		close(purgeStarted)
 		<-releasePurge
 		return 7, nil
@@ -71,7 +71,7 @@ func TestImmediateCleanupRejectsSecondRequestForSameChannelWhileRunning(t *testi
 	followUps := captureImmediateCleanupFollowUps(b)
 	started := make(chan string, 4)
 	releasePurge := make(chan struct{})
-	b.executeImmediateCleanupFn = func(target *discordChannel, _ *time.Duration) (int, error) {
+	b.executeImmediateCleanupFn = func(_ context.Context, target *discordChannel, _ *time.Duration) (int, error) {
 		started <- target.ID
 		<-releasePurge
 		return 1, nil
@@ -114,7 +114,7 @@ func TestImmediateCleanupFailureFollowUpHidesErrorDetail(t *testing.T) {
 	b := newTestBot()
 	channel := newCleanupChannelTarget(&discordChannel{ID: "channel-1", GuildID: "guild-1", Name: "general"})
 	followUps := captureImmediateCleanupFollowUps(b)
-	b.executeImmediateCleanupFn = func(*discordChannel, *time.Duration) (int, error) {
+	b.executeImmediateCleanupFn = func(context.Context, *discordChannel, *time.Duration) (int, error) {
 		return 2, fmt.Errorf("failed to fetch messages: Get \"https://discord.com/api/v10/channels/channel-1/messages\": token=secret")
 	}
 
@@ -164,8 +164,9 @@ func TestStopInterruptsImmediateCleanupPageWait(t *testing.T) {
 	requireSignal(t, stopped, "Stop to return after interrupting the purge")
 
 	followUp := requireImmediateCleanupFollowUp(t, followUps)
-	if followUp.title != "❌ 오류 발생" || followUp.description != immediateCleanupFailureMessage {
-		t.Fatalf("interrupted purge follow-up = %+v, want fixed failure message", followUp)
+	want := immediateCleanupFollowUp{title: immediateCleanupInterruptedTitle, description: fmt.Sprintf(immediateCleanupInterruptedMessage, MessageFetchBatchSize)}
+	if followUp != want {
+		t.Fatalf("interrupted purge follow-up = %+v, want %+v", followUp, want)
 	}
 }
 

@@ -1332,7 +1332,7 @@ func (b *Bot) executeInactiveCleanupTarget(ctx context.Context, channel cleanupC
 
 func (b *Bot) executeImmediateCleanupTarget(ctx context.Context, channel cleanupChannelTarget, duration *time.Duration) (int, error) {
 	if b.executeImmediateCleanupFn != nil {
-		return b.executeImmediateCleanupFn(channel.discordChannel(), duration)
+		return b.executeImmediateCleanupFn(ctx, channel.discordChannel(), duration)
 	}
 
 	deleted := 0
@@ -1377,6 +1377,9 @@ func (b *Bot) executeImmediateCleanupTarget(ctx context.Context, channel cleanup
 		}
 
 		deleted += b.deleteMessagesTargetContext(ctx, channel, messageIDs)
+		if ctx.Err() != nil {
+			return deleted, fmt.Errorf("%w: %w", errImmediateCleanupInterrupted, ctx.Err())
+		}
 
 		if len(messageSnapshots) < MessageFetchBatchSize {
 			break

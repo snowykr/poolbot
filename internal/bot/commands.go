@@ -2,6 +2,7 @@ package bot
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strconv"
 	"strings"
@@ -463,11 +464,17 @@ func (b *Bot) handleImmediateCleanupTargetHandle(handle commandInteractionHandle
 	})
 	if !started {
 		release()
+		b.followUpWithEmbedHandle(handle, "❌ 오류 발생", immediateCleanupShutdownMessage, 0xED4245)
 	}
 }
 
 func (b *Bot) runImmediateCleanup(handle commandInteractionHandle, channel cleanupChannelTarget, duration *time.Duration, formattedTime string) {
 	deleted, err := b.executeImmediateCleanupTarget(b.backgroundContext(), channel, duration)
+	if errors.Is(err, errImmediateCleanupInterrupted) {
+		logger.Warn("Immediate cleanup for channel %s was interrupted after deleting %d messages: %v", channel.ID, deleted, err)
+		b.followUpWithEmbedHandle(handle, immediateCleanupInterruptedTitle, fmt.Sprintf(immediateCleanupInterruptedMessage, deleted), 0xED4245)
+		return
+	}
 	if err != nil {
 		logger.Error("Failed to execute immediate cleanup for channel %s after deleting %d messages: %v", channel.ID, deleted, err)
 		b.followUpWithEmbedHandle(handle, "❌ 오류 발생", immediateCleanupFailureMessage, 0xED4245)

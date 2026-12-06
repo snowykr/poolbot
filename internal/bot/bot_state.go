@@ -176,7 +176,7 @@ type Bot struct {
 	removeMemberRoleFn                                       func(guildID, userID, roleID string) error
 	registerGlobalCommandsFn                                 func(applicationID string, commands []commandSpec) ([]registeredCommand, error)
 	probeCartesiaVoiceCommandsFn                             func(ctx context.Context) cartesiaCommandCapabilityOutcome
-	executeImmediateCleanupFn                                func(channel *discordChannel, duration *time.Duration) (int, error)
+	executeImmediateCleanupFn                                func(ctx context.Context, channel *discordChannel, duration *time.Duration) (int, error)
 	sessionOpenFn                                            func() error
 	sessionCloseFn                                           func() error
 	loadPersistentTTSAccessDataFn                            func() error

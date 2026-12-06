@@ -5640,7 +5640,7 @@ func TestHandleImmediateCleanupRejectsWhitespaceOnlyInput(t *testing.T) {
 	channel := &discordChannel{ID: "channel-1", GuildID: "guild-1", Name: "general"}
 
 	var title, description string
-	b.executeImmediateCleanupFn = func(*discordChannel, *time.Duration) (int, error) {
+	b.executeImmediateCleanupFn = func(context.Context, *discordChannel, *time.Duration) (int, error) {
 		t.Fatal("whitespace-only immediate cleanup input should not execute deletion")
 		return 0, nil
 	}
@@ -5661,7 +5661,7 @@ func TestHandleImmediateCleanupReportsDeletedAllMessages(t *testing.T) {
 	channel := &discordChannel{ID: "channel-1", GuildID: "guild-1", Name: "general"}
 
 	var title, description string
-	b.executeImmediateCleanupFn = func(gotChannel *discordChannel, duration *time.Duration) (int, error) {
+	b.executeImmediateCleanupFn = func(_ context.Context, gotChannel *discordChannel, duration *time.Duration) (int, error) {
 		if gotChannel != channel {
 			t.Fatal("expected immediate cleanup to use target channel")
 		}
@@ -5691,7 +5691,7 @@ func TestHandleImmediateCleanupAcceptsAllAliasForFullDelete(t *testing.T) {
 	channel := &discordChannel{ID: "channel-1", GuildID: "guild-1", Name: "general"}
 
 	var title, description string
-	b.executeImmediateCleanupFn = func(gotChannel *discordChannel, duration *time.Duration) (int, error) {
+	b.executeImmediateCleanupFn = func(_ context.Context, gotChannel *discordChannel, duration *time.Duration) (int, error) {
 		if gotChannel != channel {
 			t.Fatal("expected immediate cleanup to use target channel")
 		}
@@ -5721,7 +5721,7 @@ func TestHandleImmediateCleanupFormatsUnitlessMinutesInFollowup(t *testing.T) {
 	channel := &discordChannel{ID: "channel-1", GuildID: "guild-1", Name: "general"}
 
 	var title, description string
-	b.executeImmediateCleanupFn = func(gotChannel *discordChannel, duration *time.Duration) (int, error) {
+	b.executeImmediateCleanupFn = func(_ context.Context, gotChannel *discordChannel, duration *time.Duration) (int, error) {
 		if gotChannel != channel {
 			t.Fatal("expected immediate cleanup to use target channel")
 		}
