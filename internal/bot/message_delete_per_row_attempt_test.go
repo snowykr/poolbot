@@ -147,7 +147,7 @@ func TestMessageDeleteExecutorReportsUnattemptedRowsForRetryWhenACallerStopsOnMi
 	}
 }
 
-func TestInactivePurgeSuspendsAfterOneSingleWhenMessageDeletesLackPermission(t *testing.T) {
+func TestInactivePurgeBacksOffAfterOneSingleWhenMessageDeletesLackPermission(t *testing.T) {
 	harness := newInactivePurgeHarness(t)
 	b := harness.bot
 	firstID := snowflakeID(harness.armedAt.Add(time.Minute))
@@ -160,26 +160,35 @@ func TestInactivePurgeSuspendsAfterOneSingleWhenMessageDeletesLackPermission(t *
 		t.Error("a permission error must not retire the persisted config")
 		return false, nil
 	}
+	backoffs := make(chan time.Duration, 1)
+	b.cleanupWaitFn = func(ctx context.Context, delay time.Duration) bool {
+		backoffs <- delay
+		<-ctx.Done()
+		return false
+	}
 
 	harness.start(t)
 
 	select {
+	case delay := <-backoffs:
+		if want := computeTimerRetryDelay(0); delay != want {
+			t.Fatalf("backoff = %v, want %v", delay, want)
+		}
 	case <-harness.runtimeEnded:
-	case delay := <-harness.retryDelays:
-		t.Fatalf("expected the runtime to be suspended without retrying, got a retry wait of %v", delay)
+		t.Fatal("expected the runtime to keep rechecking after the permission error")
 	case <-time.After(2 * time.Second):
-		t.Fatal("expected the runtime to be suspended after the permission error")
+		t.Fatal("expected the runtime to back off after the permission error")
 	}
 
 	if want := []string{firstID}; !reflect.DeepEqual(recorded.singles, want) {
 		t.Fatalf("single delete calls = %v, want %v", recorded.singles, want)
 	}
-	if harness.runtimeRegistered() {
-		t.Fatal("expected the suspended runtime to be unregistered")
+	if !harness.runtimeRegistered() {
+		t.Fatal("expected the runtime to stay registered while it rechecks")
 	}
 }
 
-func TestTimerQueueRecoverySettlesWhenOverdueDeletesLackPermission(t *testing.T) {
+func TestTimerQueueRecoveryRetriesAfterBackoffWhenOverdueDeletesLackPermission(t *testing.T) {
 	now := normalizeTimestamp(time.Date(2026, time.November, 20, 12, 0, 0, 0, time.UTC))
 	firstID := snowflakeID(now.Add(-11 * time.Minute))
 	secondID := snowflakeID(now.Add(-12 * time.Minute))
@@ -201,8 +210,8 @@ func TestTimerQueueRecoverySettlesWhenOverdueDeletesLackPermission(t *testing.T)
 
 	outcome := b.runTimerQueueRecovery(context.Background(), "guild-1", "channel-1")
 
-	if outcome != timerQueueRecoverySettled {
-		t.Fatalf("recovery outcome = %v, want it settled without a retry", outcome)
+	if outcome != timerQueueRecoveryRetryAfterBackoff {
+		t.Fatalf("recovery outcome = %v, want a recheck after backoff", outcome)
 	}
 	if want := []string{firstID}; !reflect.DeepEqual(recorded.singles, want) {
 		t.Fatalf("single delete calls = %v, want %v", recorded.singles, want)

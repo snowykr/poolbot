@@ -628,7 +628,7 @@ func (b *Bot) launchInactiveCleanupRuntimeTarget(ctx context.Context, channel cl
 			break
 		}
 
-		if task.armedFromPersistedActivity && !b.persistedActivityIsStillNewest(ctx, channel, taskKey, task) {
+		if task.armedFromPersistedActivity && !b.persistedActivityIsStillNewest(ctx, channel, taskKey, task, 0) {
 			return
 		}
 
@@ -659,8 +659,7 @@ func (b *Bot) launchInactiveCleanupRuntimeTarget(ctx context.Context, channel cl
 	}()
 }
 
-func (b *Bot) persistedActivityIsStillNewest(ctx context.Context, channel cleanupChannelTarget, taskKey string, task *CleanupTask) bool {
-	failures := 0
+func (b *Bot) persistedActivityIsStillNewest(ctx context.Context, channel cleanupChannelTarget, taskKey string, task *CleanupTask, failures int) bool {
 	waitBeforeRetry := func() bool {
 		delay := computeTimerRetryDelay(failures)
 		failures++
@@ -672,10 +671,28 @@ func (b *Bot) persistedActivityIsStillNewest(ctx context.Context, channel cleanu
 	}
 
 	for {
+		if failures > 0 {
+			_, stillArmed, err := b.currentInactiveSnapshotConfig(channel.GuildID, channel.ID, task.Interval, task.armedAt, inactiveCleanupTaskGeneration(task))
+			if err != nil {
+				logger.Warn("Retrying inactive cleanup restore for channel %s after config revalidation failed: %v", channel.Name, err)
+				if !waitBeforeRetry() {
+					return false
+				}
+				continue
+			}
+			if !b.isCleanupTaskCurrent(taskKey, task) {
+				return false
+			}
+			if !stillArmed {
+				b.discardCurrentCleanupTask(taskKey, task)
+				b.maybeRestoreCleanupRuntimeAfterStopFailure(channel.GuildID, channel.ID, taskKey, task, nil)
+				return false
+			}
+		}
+
 		missedActivity, err := b.newestHumanActivityInChannel(ctx, channel, task.armedAt)
 		if err != nil {
-			switch classifyDiscordRequestFailure(err) {
-			case discordRequestFailureChannelGone:
+			if classifyDiscordRequestFailure(err) == discordRequestFailureChannelGone {
 				_, retireErr := b.retireTerminalInactiveCleanupTask(channel.GuildID, channel.ID, taskKey, task)
 				if retireErr == nil {
 					logger.Warn("Stopping inactive cleanup restore for channel %s and retiring its config because the channel no longer exists: %v", channel.Name, err)
@@ -683,10 +700,6 @@ func (b *Bot) persistedActivityIsStillNewest(ctx context.Context, channel cleanu
 					return false
 				}
 				err = retireErr
-			case discordRequestFailureAccessDenied:
-				logger.Warn("Suspending inactive cleanup for channel %s until its next activity and keeping its config because the bot cannot access the channel: %v", channel.Name, err)
-				b.discardCurrentCleanupTask(taskKey, task)
-				return false
 			}
 			logger.Warn("Retrying inactive cleanup restore for channel %s before arming from persisted activity: %v", channel.Name, err)
 			if !waitBeforeRetry() {
@@ -820,8 +833,9 @@ func (b *Bot) runInactivePurgeUntilSettled(ctx context.Context, channel cleanupC
 			return
 		}
 
-		switch classifyDiscordRequestFailure(err) {
-		case discordRequestFailureChannelGone:
+		failure := classifyDiscordRequestFailure(err)
+		accessDenied := failure == discordRequestFailureAccessDenied
+		if failure == discordRequestFailureChannelGone {
 			retired, retireErr := b.retireTerminalInactiveCleanupTask(channel.GuildID, channel.ID, taskKey, task)
 			if retireErr == nil {
 				if retired {
@@ -833,10 +847,6 @@ func (b *Bot) runInactivePurgeUntilSettled(ctx context.Context, channel cleanupC
 				return
 			}
 			err = retireErr
-		case discordRequestFailureAccessDenied:
-			logger.Warn("Suspending inactive cleanup for channel %s until its next activity and keeping its config because the bot cannot access the channel: %v", channel.Name, err)
-			b.discardCurrentCleanupTask(taskKey, task)
-			return
 		}
 
 		logger.Error("Failed to execute cleanup for channel %s: %v", channel.Name, err)
@@ -853,6 +863,9 @@ func (b *Bot) runInactivePurgeUntilSettled(ctx context.Context, channel cleanupC
 		if !b.waitForCleanupDelay(ctx, delay) {
 			logger.Debug("Cleanup task cancelled for channel %s", channel.Name)
 			b.discardCurrentCleanupTask(taskKey, task)
+			return
+		}
+		if accessDenied && !b.persistedActivityIsStillNewest(ctx, channel, taskKey, task, failures) {
 			return
 		}
 	}

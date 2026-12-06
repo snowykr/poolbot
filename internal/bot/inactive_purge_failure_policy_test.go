@@ -2,7 +2,6 @@ package bot
 
 import (
 	"context"
-	"fmt"
 	"net/http"
 	"sync/atomic"
 	"testing"
@@ -67,50 +66,6 @@ func (h *inactivePurgeHarness) start(t *testing.T) {
 
 func (h *inactivePurgeHarness) runtimeRegistered() bool {
 	return h.bot.currentCleanupTask(h.channel.taskKey()) != nil
-}
-
-func TestInactivePurgeSuspendsRuntimeAndKeepsConfigWhenChannelAccessIsDenied(t *testing.T) {
-	tests := []struct {
-		name string
-		err  error
-	}{
-		{name: "missing access", err: disgoRESTError(http.StatusForbidden, discordErrCodeMissingAccess, "Missing Access")},
-		{name: "missing permissions", err: disgoRESTError(http.StatusForbidden, discordErrCodeMissingPermissions, "Missing Permissions")},
-		{name: "forbidden without a discord code", err: disgoRESTError(http.StatusForbidden, 0, "")},
-	}
-
-	for _, test := range tests {
-		t.Run(test.name, func(t *testing.T) {
-			harness := newInactivePurgeHarness(t)
-			b := harness.bot
-			var fetches atomic.Int32
-			b.fetchChannelMessagesPageFn = func(string, string) ([]*discordMessage, error) {
-				fetches.Add(1)
-				return nil, fmt.Errorf("inactive fetch failed: %w", test.err)
-			}
-			b.removeChannelConfigIfMatchesFn = func(string, string, string, int, *time.Time) (bool, error) {
-				t.Error("a permission error must not retire the persisted config")
-				return false, nil
-			}
-
-			harness.start(t)
-
-			select {
-			case <-harness.runtimeEnded:
-			case delay := <-harness.retryDelays:
-				t.Fatalf("expected the runtime to stop retrying after a permission error, got a retry wait of %v", delay)
-			case <-time.After(2 * time.Second):
-				t.Fatal("expected the runtime to be suspended after a permission error")
-			}
-
-			if harness.runtimeRegistered() {
-				t.Fatal("expected the suspended runtime to be unregistered")
-			}
-			if got := fetches.Load(); got != 1 {
-				t.Fatalf("fetch attempts = %d, want 1", got)
-			}
-		})
-	}
 }
 
 func TestInactivePurgeBacksOffWithACapOnRetryableFetchErrors(t *testing.T) {

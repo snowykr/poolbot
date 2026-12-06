@@ -19,43 +19,55 @@ func TestTimerQueueRecoveryScansHealthyChannelWhileFailingChannelsBackOff(t *tes
 	const healthyChannelID = "healthy"
 	failingChannelCount := timerQueueRecoveryMaxConcurrentLaunches
 
-	b := newTestBot()
-	t.Cleanup(b.Stop)
-	b.getChannelConfigFn = func(guildID, channelID string) (*models.Channel, error) {
-		return enabledTimerConfig(guildID, channelID), nil
-	}
-	healthyScanned := make(chan struct{}, 1)
-	b.fetchChannelMessagesPageFn = func(channelID, _ string) ([]*discordMessage, error) {
-		if channelID == healthyChannelID {
-			healthyScanned <- struct{}{}
-			return nil, nil
-		}
-		return nil, disgoRESTError(http.StatusBadGateway, 0, "")
-	}
-	backingOff := make(chan struct{}, failingChannelCount)
-	b.cleanupWaitFn = func(ctx context.Context, _ time.Duration) bool {
-		backingOff <- struct{}{}
-		<-ctx.Done()
-		return false
+	tests := []struct {
+		name string
+		err  error
+	}{
+		{name: "retryable failure", err: disgoRESTError(http.StatusBadGateway, 0, "")},
+		{name: "access denied", err: disgoRESTError(http.StatusForbidden, discordErrCodeMissingAccess, "Missing Access")},
 	}
 
-	for i := 0; i < failingChannelCount; i++ {
-		b.launchTimerStartupRestore("guild-1", fmt.Sprintf("failing-%d", i), 0)
-	}
-	for i := 0; i < failingChannelCount; i++ {
-		select {
-		case <-backingOff:
-		case <-time.After(2 * time.Second):
-			t.Fatalf("expected failing channel %d to enter its retry backoff", i)
-		}
-	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			b := newTestBot()
+			t.Cleanup(b.Stop)
+			b.getChannelConfigFn = func(guildID, channelID string) (*models.Channel, error) {
+				return enabledTimerConfig(guildID, channelID), nil
+			}
+			healthyScanned := make(chan struct{}, 1)
+			b.fetchChannelMessagesPageFn = func(channelID, _ string) ([]*discordMessage, error) {
+				if channelID == healthyChannelID {
+					healthyScanned <- struct{}{}
+					return nil, nil
+				}
+				return nil, test.err
+			}
+			backingOff := make(chan struct{}, failingChannelCount)
+			b.cleanupWaitFn = func(ctx context.Context, _ time.Duration) bool {
+				backingOff <- struct{}{}
+				<-ctx.Done()
+				return false
+			}
 
-	b.launchTimerStartupRestore("guild-1", healthyChannelID, 0)
+			for i := 0; i < failingChannelCount; i++ {
+				b.launchTimerStartupRestore("guild-1", fmt.Sprintf("failing-%d", i), 0)
+			}
+			for i := 0; i < failingChannelCount; i++ {
+				select {
+				case <-backingOff:
+				case <-time.After(2 * time.Second):
+					t.Fatalf("expected failing channel %d to enter its retry backoff", i)
+				}
+			}
 
-	select {
-	case <-healthyScanned:
-	case <-time.After(2 * time.Second):
-		t.Fatalf("expected the healthy channel to be scanned while %d failing channels back off", failingChannelCount)
+			b.launchTimerStartupRestore("guild-1", healthyChannelID, 0)
+
+			select {
+			case <-healthyScanned:
+			case <-time.After(2 * time.Second):
+				t.Fatalf("expected the healthy channel to be scanned while %d failing channels back off", failingChannelCount)
+			}
+		})
 	}
 }
 
@@ -100,7 +112,7 @@ func TestTimerQueueRecoveryRequeuesFailingChannelWithGrowingBackoff(t *testing.T
 	}
 }
 
-func TestTimerQueueRecoveryStopsWithoutRetiringConfigWhenChannelAccessIsDenied(t *testing.T) {
+func TestTimerQueueRecoveryKeepsConfigAndRetriesAfterBackoffWhenChannelAccessIsDenied(t *testing.T) {
 	tests := []struct {
 		name string
 		err  error
@@ -136,13 +148,16 @@ func TestTimerQueueRecoveryStopsWithoutRetiringConfigWhenChannelAccessIsDenied(t
 				return false
 			}
 
-			b.runTimerQueueRecovery(context.Background(), "guild-1", "channel-1")
+			outcome := b.runTimerQueueRecovery(context.Background(), "guild-1", "channel-1")
 
+			if outcome == timerQueueRecoverySettled {
+				t.Fatal("expected a permission error to leave the recovery scheduled for a recheck")
+			}
 			if fetches != 1 {
 				t.Fatalf("fetch attempts = %d, want 1", fetches)
 			}
 			if waits != 0 {
-				t.Fatalf("retry waits = %d, want none after a permission error", waits)
+				t.Fatalf("in-slot waits = %d, want none after a permission error", waits)
 			}
 		})
 	}

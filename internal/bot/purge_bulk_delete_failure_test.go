@@ -1,6 +1,7 @@
 package bot
 
 import (
+	"context"
 	stdErrors "errors"
 	"net/http"
 	"sync/atomic"
@@ -8,15 +9,17 @@ import (
 	"time"
 )
 
-func TestInactivePurgeSettlesImmediatelyWhenBulkDeleteReportsAnUnusableChannel(t *testing.T) {
+func TestInactivePurgeDoesNotFallBackToSinglesWhenBulkDeleteReportsAnUnusableChannel(t *testing.T) {
 	tests := []struct {
 		name        string
 		bulkErr     error
 		wantRetired int32
+		wantRecheck bool
 	}{
 		{
-			name:    "missing access suspends the runtime and keeps the config",
-			bulkErr: disgoRESTError(http.StatusForbidden, discordErrCodeMissingAccess, "Missing Access"),
+			name:        "missing access keeps the config and schedules a recheck",
+			bulkErr:     disgoRESTError(http.StatusForbidden, discordErrCodeMissingAccess, "Missing Access"),
+			wantRecheck: true,
 		},
 		{
 			name:        "unknown channel retires the config",
@@ -40,15 +43,26 @@ func TestInactivePurgeSettlesImmediatelyWhenBulkDeleteReportsAnUnusableChannel(t
 				retired.Add(1)
 				return true, nil
 			}
+			rechecks := make(chan time.Duration, 1)
+			b.cleanupWaitFn = func(ctx context.Context, delay time.Duration) bool {
+				rechecks <- delay
+				<-ctx.Done()
+				return false
+			}
 
 			harness.start(t)
 
 			select {
 			case <-harness.runtimeEnded:
-			case delay := <-harness.retryDelays:
-				t.Fatalf("expected the runtime to settle without retrying, got a retry wait of %v", delay)
+				if test.wantRecheck {
+					t.Fatal("expected the runtime to keep rechecking the denied channel")
+				}
+			case delay := <-rechecks:
+				if !test.wantRecheck {
+					t.Fatalf("expected the runtime to settle without a recheck, got a wait of %v", delay)
+				}
 			case <-time.After(2 * time.Second):
-				t.Fatal("expected the runtime to settle after the bulk delete failure")
+				t.Fatal("expected the runtime to settle or schedule a recheck after the bulk delete failure")
 			}
 
 			if len(recorded.bulk) != 1 {
@@ -60,8 +74,8 @@ func TestInactivePurgeSettlesImmediatelyWhenBulkDeleteReportsAnUnusableChannel(t
 			if got := retired.Load(); got != test.wantRetired {
 				t.Fatalf("config retirements = %d, want %d", got, test.wantRetired)
 			}
-			if harness.runtimeRegistered() {
-				t.Fatal("expected the settled runtime to be unregistered")
+			if harness.runtimeRegistered() != test.wantRecheck {
+				t.Fatalf("runtime registered = %v, want %v", harness.runtimeRegistered(), test.wantRecheck)
 			}
 		})
 	}

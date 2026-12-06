@@ -200,42 +200,6 @@ func TestInactiveStartupRestoreArmsFromMessagesPostedWhileTheBotWasDown(t *testi
 	}
 }
 
-func TestInactiveStartupRestoreDoesNotArmWhenTheDowntimeCheckIsDenied(t *testing.T) {
-	now := normalizeTimestamp(time.Date(2026, time.November, 20, 11, 59, 0, 0, time.UTC))
-	overdue := now.Add(-48 * time.Hour)
-	harness := newInactiveRestoreHarness(t, now, 24*60*60, &overdue, nil, disgoRESTError(http.StatusForbidden, discordErrCodeMissingAccess, "Missing Access"))
-	b := harness.bot
-	b.removeChannelConfigIfMatchesFn = func(string, string, string, int, *time.Time) (bool, error) {
-		t.Error("a permission error must not retire the persisted config")
-		return false, nil
-	}
-	suspended := make(chan struct{})
-	var suspendOnce sync.Once
-	b.afterConditionalCleanupTaskSetFn = func(_ string, task *CleanupTask) {
-		cancel := task.cancel
-		task.cancel = func() {
-			cancel()
-			suspendOnce.Do(func() { close(suspended) })
-		}
-	}
-
-	harness.loadPersistentDataWithoutWaitingForDiscord(t)
-
-	select {
-	case <-suspended:
-	case armed := <-harness.armed:
-		t.Fatalf("expected no purge to be armed without a downtime check, got %+v", armed)
-	case <-time.After(2 * time.Second):
-		t.Fatal("expected the restored runtime to be suspended after the denied downtime check")
-	}
-	if b.currentCleanupTask("guild-1:channel-1") != nil {
-		t.Fatal("expected the suspended runtime to be unregistered")
-	}
-	if persisted := harness.persisted.snapshot(); persisted.LastActivity == nil || !persisted.LastActivity.Equal(overdue) {
-		t.Fatalf("persisted last_activity = %v, want it kept at %v", persisted.LastActivity, overdue)
-	}
-}
-
 func TestInactiveStartupRestoreBacksOffInsteadOfArmingFromUnverifiedActivity(t *testing.T) {
 	now := normalizeTimestamp(time.Date(2026, time.November, 20, 11, 59, 0, 0, time.UTC))
 	overdue := now.Add(-48 * time.Hour)
@@ -252,6 +216,10 @@ func TestInactiveStartupRestoreBacksOffInsteadOfArmingFromUnverifiedActivity(t *
 			fetchErr: disgoRESTError(http.StatusBadGateway, 0, ""),
 		},
 		{
+			name:     "newest message fetch is denied",
+			fetchErr: disgoRESTError(http.StatusForbidden, discordErrCodeMissingAccess, "Missing Access"),
+		},
+		{
 			name:               "newer activity is found but the guarded update matches nothing",
 			newestPage:         []*discordMessage{downtimeMessage},
 			activityUpdateMiss: true,
@@ -262,6 +230,10 @@ func TestInactiveStartupRestoreBacksOffInsteadOfArmingFromUnverifiedActivity(t *
 		t.Run(test.name, func(t *testing.T) {
 			harness := newInactiveRestoreHarness(t, now, 24*60*60, &overdue, test.newestPage, test.fetchErr)
 			b := harness.bot
+			b.removeChannelConfigIfMatchesFn = func(string, string, string, int, *time.Time) (bool, error) {
+				t.Error("an unverified downtime check must not retire the persisted config")
+				return false, nil
+			}
 			if test.activityUpdateMiss {
 				b.updateInactiveLastActivityIfCurrentFn = func(string, string, *time.Time) (*models.InactiveRearmDecision, error) {
 					return nil, nil

@@ -113,16 +113,13 @@ type ttsAccessInterestedGuildState struct {
 type persistentDataRecoveryState struct{}
 
 type timerQueueRecoveryState struct {
-	pending   bool
-	scheduled bool
-	failures  int
-	request   timerQueueRecoveryLaunchRequest
-}
-
-type timerQueueAccessSuspension struct {
-	denials     int
-	resumeAfter time.Time
-	resumed     bool
+	pending        bool
+	scheduled      bool
+	failures       int
+	request        timerQueueRecoveryLaunchRequest
+	wakeRetry      context.CancelFunc
+	wakeRetryAfter time.Time
+	wokenByMessage bool
 }
 
 type timerQueueRecoveryOutcome int
@@ -130,6 +127,7 @@ type timerQueueRecoveryOutcome int
 const (
 	timerQueueRecoverySettled timerQueueRecoveryOutcome = iota
 	timerQueueRecoveryRetryAfterBackoff
+	timerQueueRecoveryRetryAfterBackoffOrChannelMessage
 )
 
 type timerQueueRecoveryLaunchRequest struct {
@@ -987,7 +985,7 @@ func (b *Bot) handleMessageCreateActivityHandle(handle *messageCreateHandle) boo
 				}
 			case CleanupModeTimer:
 				b.enqueueGuardedTimerExpiry(guildID, channelID, handle.messageID, models.MessageExpirySourceUserMessage, config.Interval, config.ConfigGeneration)
-				b.resumeTimerQueueRecoveryAfterAccessSuspension(guildID, channelID)
+				b.wakeTimerQueueRecoveryRetryOnReceivedMessage(guildID, channelID)
 			}
 		}
 	}
@@ -5815,17 +5813,13 @@ func (b *Bot) armSuspendedInactiveCleanupFromMissedActivity(ctx context.Context,
 			return
 		}
 		if err != nil {
-			switch classifyDiscordRequestFailure(err) {
-			case discordRequestFailureChannelGone:
+			if classifyDiscordRequestFailure(err) == discordRequestFailureChannelGone {
 				_, retireErr := b.retirePersistedInactiveCleanupConfigWithGeneration(guildID, channelID, interval, nil, generation)
 				if retireErr == nil {
 					logger.Warn("Stopping suspended inactive cleanup restore for channel %s and retiring its config because the channel no longer exists: %v", channelID, err)
 					return
 				}
 				err = retireErr
-			case discordRequestFailureAccessDenied:
-				logger.Warn("Stopping suspended inactive cleanup restore for channel %s and keeping its config because the bot cannot access the channel: %v", channelID, err)
-				return
 			}
 			logger.Warn("Retrying suspended inactive cleanup restore for channel %s: %v", channelID, err)
 			if !waitBeforeRetry() {
@@ -5914,8 +5908,8 @@ func (b *Bot) runTimerQueueRecoveryLaunchWorker() {
 				if ctx.Err() != nil {
 					return
 				}
-				if outcome == timerQueueRecoveryRetryAfterBackoff {
-					b.requeueTimerQueueRecoveryAfterBackoff(ctx, request)
+				if outcome != timerQueueRecoverySettled {
+					b.requeueTimerQueueRecoveryAfterBackoff(ctx, request, outcome == timerQueueRecoveryRetryAfterBackoffOrChannelMessage)
 					break
 				}
 				if !b.finishTimerQueueRecovery(request.taskKey) {
@@ -6071,6 +6065,7 @@ func (b *Bot) finishTimerQueueRecovery(taskKey string) bool {
 	if state.pending {
 		state.pending = false
 		state.failures = 0
+		state.wokenByMessage = false
 		return true
 	}
 
@@ -6078,14 +6073,20 @@ func (b *Bot) finishTimerQueueRecovery(taskKey string) bool {
 	return false
 }
 
-func (b *Bot) requeueTimerQueueRecoveryAfterBackoff(ctx context.Context, request timerQueueRecoveryLaunchRequest) {
-	delay, tracked := b.nextTimerQueueRecoveryRetryDelay(request.taskKey)
+func (b *Bot) requeueTimerQueueRecoveryAfterBackoff(ctx context.Context, request timerQueueRecoveryLaunchRequest, wakeOnChannelMessage bool) {
+	waitCtx, wake := context.WithCancel(ctx)
+	delay, tracked := b.nextTimerQueueRecoveryRetryDelay(request.taskKey, wake, wakeOnChannelMessage)
 	if !tracked {
+		wake()
 		return
 	}
 
 	go func() {
-		if !b.waitForCleanupDelay(ctx, delay) {
+		defer wake()
+
+		elapsed := b.waitForCleanupDelay(waitCtx, delay)
+		b.clearTimerQueueRecoveryRetryWake(request.taskKey)
+		if ctx.Err() != nil || (!elapsed && waitCtx.Err() == nil) {
 			b.abandonTimerQueueRecovery(request.taskKey)
 			return
 		}
@@ -6095,7 +6096,7 @@ func (b *Bot) requeueTimerQueueRecoveryAfterBackoff(ctx context.Context, request
 	}()
 }
 
-func (b *Bot) nextTimerQueueRecoveryRetryDelay(taskKey string) (time.Duration, bool) {
+func (b *Bot) nextTimerQueueRecoveryRetryDelay(taskKey string, wake context.CancelFunc, wakeOnChannelMessage bool) (time.Duration, bool) {
 	b.timerQueueRecoveriesMux.Lock()
 	defer b.timerQueueRecoveriesMux.Unlock()
 
@@ -6106,7 +6107,36 @@ func (b *Bot) nextTimerQueueRecoveryRetryDelay(taskKey string) (time.Duration, b
 
 	delay := computeTimerRetryDelay(state.failures)
 	state.failures++
+	if wakeOnChannelMessage && !state.wokenByMessage {
+		state.wakeRetry = wake
+		state.wakeRetryAfter = b.cleanupNow().Add(timerRetryBaseDelay)
+	}
 	return delay, true
+}
+
+func (b *Bot) clearTimerQueueRecoveryRetryWake(taskKey string) {
+	b.timerQueueRecoveriesMux.Lock()
+	defer b.timerQueueRecoveriesMux.Unlock()
+
+	if state := b.timerQueueRecoveries[taskKey]; state != nil {
+		state.wakeRetry = nil
+	}
+}
+
+func (b *Bot) wakeTimerQueueRecoveryRetryOnReceivedMessage(guildID, channelID string) {
+	b.timerQueueRecoveriesMux.Lock()
+	var wake context.CancelFunc
+	state := b.timerQueueRecoveries[fmt.Sprintf("%s:%s", guildID, channelID)]
+	if state != nil && state.wakeRetry != nil && !b.cleanupNow().Before(state.wakeRetryAfter) {
+		wake = state.wakeRetry
+		state.wakeRetry = nil
+		state.wokenByMessage = true
+	}
+	b.timerQueueRecoveriesMux.Unlock()
+
+	if wake != nil {
+		wake()
+	}
 }
 
 func (b *Bot) abandonTimerQueueRecovery(taskKey string) {
@@ -6160,7 +6190,6 @@ func (b *Bot) runTimerQueueRecovery(ctx context.Context, guildID, channelID stri
 
 	err = b.scanExistingTimerMessagesForConfigTarget(cleanupChannelTarget{GuildID: config.GuildID, ID: config.ChannelID}, config, true)
 	if err == nil {
-		b.clearTimerQueueRecoveryAccessSuspension(guildID, channelID)
 		return timerQueueRecoverySettled
 	}
 
@@ -6178,53 +6207,15 @@ func (b *Bot) runTimerQueueRecovery(ctx context.Context, guildID, channelID stri
 		}
 		return timerQueueRecoverySettled
 	case discordRequestFailureAccessDenied:
-		logger.Warn("Stopping timer expiry queue recovery for channel %s and keeping its config because the bot cannot access the channel: %v", channelID, err)
-		b.suspendTimerQueueRecoveryUntilChannelActivity(guildID, channelID)
-		return timerQueueRecoverySettled
+		logger.Warn("Retrying timer expiry queue recovery for channel %s and keeping its config because the bot cannot access the channel: %v", channelID, err)
+		if isDiscordRESTErrorCode(err, discordErrCodeMissingAccess) {
+			return timerQueueRecoveryRetryAfterBackoffOrChannelMessage
+		}
+		return timerQueueRecoveryRetryAfterBackoff
 	}
 
 	logger.Warn("Retrying timer expiry queue recovery for channel %s after backfill failed: %v", channelID, err)
 	return timerQueueRecoveryRetryAfterBackoff
-}
-
-func (b *Bot) suspendTimerQueueRecoveryUntilChannelActivity(guildID, channelID string) {
-	taskKey := fmt.Sprintf("%s:%s", guildID, channelID)
-
-	b.timerQueueRecoveriesMux.Lock()
-	defer b.timerQueueRecoveriesMux.Unlock()
-
-	if b.timerQueueAccessSuspensions == nil {
-		b.timerQueueAccessSuspensions = make(map[string]*timerQueueAccessSuspension)
-	}
-	suspension := b.timerQueueAccessSuspensions[taskKey]
-	if suspension == nil {
-		suspension = &timerQueueAccessSuspension{}
-		b.timerQueueAccessSuspensions[taskKey] = suspension
-	}
-	suspension.resumeAfter = b.cleanupNow().Add(computeTimerRetryDelay(suspension.denials))
-	suspension.denials++
-	suspension.resumed = false
-}
-
-func (b *Bot) clearTimerQueueRecoveryAccessSuspension(guildID, channelID string) {
-	b.timerQueueRecoveriesMux.Lock()
-	defer b.timerQueueRecoveriesMux.Unlock()
-
-	delete(b.timerQueueAccessSuspensions, fmt.Sprintf("%s:%s", guildID, channelID))
-}
-
-func (b *Bot) resumeTimerQueueRecoveryAfterAccessSuspension(guildID, channelID string) {
-	b.timerQueueRecoveriesMux.Lock()
-	suspension := b.timerQueueAccessSuspensions[fmt.Sprintf("%s:%s", guildID, channelID)]
-	resume := suspension != nil && !suspension.resumed && !b.cleanupNow().Before(suspension.resumeAfter)
-	if resume {
-		suspension.resumed = true
-	}
-	b.timerQueueRecoveriesMux.Unlock()
-
-	if resume {
-		b.launchTimerStartupRestore(guildID, channelID, 0)
-	}
 }
 
 // Deprecated: runTimerStartupRestore preserves the discord timer startup/restore

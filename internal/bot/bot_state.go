@@ -49,7 +49,6 @@ type Bot struct {
 	persistentDataRecoveries         map[string]*persistentDataRecoveryState
 	persistentDataRecoveriesMux      sync.Mutex
 	timerQueueRecoveries             map[string]*timerQueueRecoveryState
-	timerQueueAccessSuspensions      map[string]*timerQueueAccessSuspension
 	timerQueueRecoveriesMux          sync.Mutex
 	ttsRoleGrantJournalMux           sync.Mutex
 	timerQueueRecoveryLaunchQueue    chan timerQueueRecoveryLaunchRequest
