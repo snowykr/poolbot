@@ -1,19 +1,34 @@
 package bot
 
 import (
+	"errors"
 	"fmt"
 
 	"poolbot/internal/logger"
 )
 
 func (b *Bot) handlePoolBotCommandInvocationHandle(handle commandInteractionHandle, ctx poolBotInteractionContext, invocation poolBotCommandInvocation) {
+	target, err := resolveCommandTargetChannel(ctx, invocation.Options)
+	if err != nil {
+		b.respondCommandTargetChannelRejectionHandle(handle, err)
+		return
+	}
+	permissionCtx := ctx
+	permissionCtx.MemberPermissions = target.memberPermissions(ctx.MemberPermissions)
+
 	switch invocation.PrimaryName {
 	case "삭제":
-		if !b.checkUserPermissionsContext(ctx) {
+		if !b.checkUserPermissionsContext(permissionCtx) {
 			b.respondWithEmbedHandle(handle, "❌ 권한 없음",
 				"이 명령어를 실행할 권한이 없습니다.\n\n필요한 권한: '관리자' or '봇 관리자' or '봇관리자' or '풀봇' 역할",
 				0xED4245, true)
 			return
+		}
+		if invocation.LeafName == "설정" {
+			if missing := target.missingCleanupAppPermissionLabels(); len(missing) > 0 {
+				b.respondWithEmbedHandle(handle, "❌ 권한 없음", cleanupAppPermissionDeniedMessage(missing), 0xED4245, true)
+				return
+			}
 		}
 
 		if err := b.respondInteractionDeferredHandle(handle); err != nil {
@@ -82,7 +97,7 @@ func (b *Bot) handlePoolBotCommandInvocationHandle(handle commandInteractionHand
 	case "tts":
 		switch invocation.LeafName {
 		case "채널":
-			if !b.checkTTSConfigPermissionsContext(ctx) {
+			if !b.checkTTSConfigPermissionsContext(permissionCtx) {
 				b.respondWithEmbedHandle(handle, "❌ 권한 없음",
 					ttsConfigPermissionDeniedMessage,
 					0xED4245, true)
@@ -113,7 +128,7 @@ func (b *Bot) handlePoolBotCommandInvocationHandle(handle commandInteractionHand
 		}
 
 	case "음악":
-		if invocation.LeafName == "채널" && !b.checkTTSConfigPermissionsContext(ctx) {
+		if invocation.LeafName == "채널" && !b.checkTTSConfigPermissionsContext(permissionCtx) {
 			b.respondWithEmbedHandle(handle, "❌ 권한 없음",
 				ttsConfigPermissionDeniedMessage,
 				0xED4245, true)
@@ -121,6 +136,14 @@ func (b *Bot) handlePoolBotCommandInvocationHandle(handle commandInteractionHand
 		}
 		b.handleMusicCommandInvocationHandle(handle, ctx, invocation)
 	}
+}
+
+func (b *Bot) respondCommandTargetChannelRejectionHandle(handle commandInteractionHandle, err error) {
+	if errors.Is(err, errCommandTargetChannelUnverified) {
+		b.respondWithEmbedHandle(handle, "❌ 권한 없음", commandTargetChannelUnverifiedMessage, 0xED4245, true)
+		return
+	}
+	b.respondWithEmbedHandle(handle, "❌ 오류", commandTargetChannelNotFoundMessage, 0xED4245, true)
 }
 
 func (b *Bot) handleCleanupStatusTargetHandle(handle commandInteractionHandle, target cleanupChannelTarget) {
