@@ -167,6 +167,7 @@ EDGE_PROVIDER_TIMEOUT_SECONDS = min(
 GTTS_VOLUME_GAIN = volume_module.resolve_gtts_volume_gain(
     os.getenv("TTS_SERVER_GTTS_VOLUME_GAIN")
 )
+EDGE_FAILURE_MEMORY_SECONDS = 60.0
 SYNTH_MAX_CONCURRENCY = max(
     1,
     int(resolve_float_env("TTS_SERVER_SYNTH_MAX_CONCURRENCY", 8.0, min_exclusive=0.0)),
@@ -286,6 +287,28 @@ class SynthBudget:
 
     def remaining(self) -> float:
         return max(0.0, self._deadline - self._clock())
+
+
+class RecentFailureMemory:
+    def __init__(
+        self, ttl_seconds: float, clock: Callable[[], float] = time.monotonic
+    ) -> None:
+        self._ttl_seconds = ttl_seconds
+        self._clock = clock
+        self._failed_at: float | None = None
+
+    def record_failure(self) -> None:
+        self._failed_at = self._clock()
+
+    def record_success(self) -> None:
+        self._failed_at = None
+
+    def active(self) -> bool:
+        failed_at = self._failed_at
+        return failed_at is not None and self._clock() - failed_at < self._ttl_seconds
+
+
+edge_recent_failure = RecentFailureMemory(EDGE_FAILURE_MEMORY_SECONDS)
 
 
 @dataclass(frozen=True)
@@ -1352,10 +1375,13 @@ def synthesize_audio(
     if edge_voice is not None:
         budget = edge_budget or SynthBudget(EDGE_SYNTH_BUDGET_SECONDS)
         try:
-            return synthesize_edge(
+            result = synthesize_edge(
                 text=text, edge_voice=edge_voice, speed=speed, content_type=content_type
             )
+            edge_recent_failure.record_success()
+            return result
         except ProviderFailureError as exc:
+            edge_recent_failure.record_failure()
             remaining_seconds = budget.remaining()
             fallback_skipped = remaining_seconds <= 0.0
             log_sidecar_diagnostic(
@@ -1707,6 +1733,7 @@ async def readyz(request: FastAPIRequest):
             tuple(CARTESIA_VOICE_KEYS),
             cartesia_configured,
             cartesia_ready,
+            edge_recently_failed=edge_recent_failure.active(),
         ),
     )
 
