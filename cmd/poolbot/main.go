@@ -31,6 +31,7 @@ type runtimeDeps struct {
 	initLogger      func(level string)
 	closeLogger     func() error
 	loggerInfo      func(format string, args ...interface{})
+	loggerWarn      func(format string, args ...interface{})
 	loggerError     func(format string, args ...interface{})
 	newDatabase     func(dsn string) (databaseRunner, error)
 	newBot          func(cfg *config.Config, db databaseRunner) (botRunner, error)
@@ -46,6 +47,7 @@ func defaultRuntimeDeps() runtimeDeps {
 		initLogger:  logger.Init,
 		closeLogger: logger.Close,
 		loggerInfo:  logger.Info,
+		loggerWarn:  logger.Warn,
 		loggerError: logger.Error,
 		newDatabase: func(dsn string) (databaseRunner, error) {
 			return database.New(dsn)
@@ -76,6 +78,9 @@ func runApp(deps runtimeDeps, signalCh <-chan os.Signal) error {
 			log.Printf("Failed to close logger: %v", err)
 		}
 	}()
+	for _, warning := range cfg.LoadWarnings {
+		deps.loggerWarn("%s", warning)
+	}
 	deps.loggerInfo("Starting PoolBot...")
 
 	shutdown := superviseShutdown(signalCh, deps.shutdownTimeout, deps.forceExit)
