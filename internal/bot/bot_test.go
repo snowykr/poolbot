@@ -17317,21 +17317,21 @@ func TestRunTimerQueueRecoveryRetriesWhenTerminalBackfillRetirementFails(t *test
 		retireCalls++
 		return false, fmt.Errorf("db unavailable")
 	}
-	b.cleanupWaitFn = func(_ context.Context, delay time.Duration) bool {
+	b.cleanupWaitFn = func(context.Context, time.Duration) bool {
 		waitCalls++
-		if delay != computeTimerRetryDelay(0) {
-			t.Fatalf("expected first retry delay %v, got %v", computeTimerRetryDelay(0), delay)
-		}
 		return false
 	}
 
-	b.runTimerQueueRecovery(context.Background(), "guild-1", "channel-1")
+	outcome := b.runTimerQueueRecovery(context.Background(), "guild-1", "channel-1")
 
 	if retireCalls != 1 {
 		t.Fatalf("expected 1 retirement attempt before retry wait, got %d", retireCalls)
 	}
-	if waitCalls != 1 {
-		t.Fatalf("expected 1 retry wait after retirement failure, got %d", waitCalls)
+	if outcome != timerQueueRecoveryRetryAfterBackoff {
+		t.Fatalf("expected retirement failure to request a retry after backoff, got outcome %d", outcome)
+	}
+	if waitCalls != 0 {
+		t.Fatalf("expected the retry wait to happen outside the recovery slot, got %d in-slot waits", waitCalls)
 	}
 	if configCalls != 2 {
 		t.Fatalf("expected config lookup plus retirement guard lookup before wait interruption, got %d", configCalls)

@@ -494,33 +494,17 @@ func classifyMessageDeleteError(err error) messageDeleteClassification {
 		return messageDeleteClassification{outcome: messageDeleteOutcomeDeleted}
 	}
 
-	info := classifyDiscordAPIError(err)
-	if isUnknownMessageDeleteError(err) {
+	failure := classifyDiscordRequestFailure(err)
+	if failure == discordRequestFailureMessageGone {
 		return messageDeleteClassification{outcome: messageDeleteOutcomeUnknown, reason: err.Error()}
 	}
-	if isPermanentMessageDeleteError(err) {
+
+	info := classifyDiscordAPIError(err)
+	if failure.channelUnusable() || info.statusCodeIs(http.StatusNotFound) || info.statusCodeIs(http.StatusForbidden) {
 		return messageDeleteClassification{outcome: messageDeleteOutcomeFailed, reason: err.Error()}
 	}
-	if info.hasRetryAfter {
-		return messageDeleteClassification{outcome: messageDeleteOutcomeRetry, retryDelay: info.retryAfter, reason: err.Error()}
-	}
-	if info.statusCodeAtLeast(http.StatusInternalServerError) {
-		return messageDeleteClassification{outcome: messageDeleteOutcomeRetry, retryDelay: 0, reason: err.Error()}
-	}
 
-	return messageDeleteClassification{outcome: messageDeleteOutcomeRetry, retryDelay: 0, reason: err.Error()}
-}
-
-func isUnknownMessageDeleteError(err error) bool {
-	return classifyDiscordAPIError(err).hasCode(discordErrCodeUnknownMessage)
-}
-
-func isPermanentMessageDeleteError(err error) bool {
-	info := classifyDiscordAPIError(err)
-	if info.hasCode(discordErrCodeUnknownChannel, discordErrCodeMissingAccess, discordErrCodeMissingPermissions) {
-		return true
-	}
-	return info.statusCodeIs(http.StatusNotFound) || info.statusCodeIs(http.StatusForbidden)
+	return messageDeleteClassification{outcome: messageDeleteOutcomeRetry, retryDelay: info.retryAfter, reason: err.Error()}
 }
 
 func computeExpiryRetryDelay(attempts int) time.Duration {

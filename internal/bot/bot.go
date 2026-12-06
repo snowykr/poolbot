@@ -113,8 +113,16 @@ type persistentDataRecoveryState struct{}
 type timerQueueRecoveryState struct {
 	pending   bool
 	scheduled bool
+	failures  int
 	request   timerQueueRecoveryLaunchRequest
 }
+
+type timerQueueRecoveryOutcome int
+
+const (
+	timerQueueRecoverySettled timerQueueRecoveryOutcome = iota
+	timerQueueRecoveryRetryAfterBackoff
+)
 
 type timerQueueRecoveryLaunchRequest struct {
 	taskKey   string
@@ -5089,11 +5097,7 @@ func (b *Bot) lookupCleanupChannelTarget(channelID string) (cleanupChannelTarget
 }
 
 func isTerminalChannelLookupError(err error) bool {
-	info := classifyDiscordAPIError(err)
-	if info.hasCode(discordErrCodeUnknownChannel) {
-		return true
-	}
-	return info.statusCodeIs(http.StatusNotFound)
+	return classifyDiscordRequestFailure(err) == discordRequestFailureChannelGone
 }
 
 func isTerminalTTSRoleRemovalError(err error) bool {
@@ -5838,9 +5842,13 @@ func (b *Bot) runTimerQueueRecoveryLaunchWorker() {
 		case request := <-b.timerQueueRecoveryLaunchQueue:
 			b.signalTimerQueueRecoveryDispatch()
 			for {
-				b.runTimerQueueRecovery(ctx, request.guildID, request.channelID)
+				outcome := b.runTimerQueueRecovery(ctx, request.guildID, request.channelID)
 				if ctx.Err() != nil {
 					return
+				}
+				if outcome == timerQueueRecoveryRetryAfterBackoff {
+					b.requeueTimerQueueRecoveryAfterBackoff(ctx, request)
+					break
 				}
 				if !b.finishTimerQueueRecovery(request.taskKey) {
 					break
@@ -5994,6 +6002,7 @@ func (b *Bot) finishTimerQueueRecovery(taskKey string) bool {
 	}
 	if state.pending {
 		state.pending = false
+		state.failures = 0
 		return true
 	}
 
@@ -6001,87 +6010,111 @@ func (b *Bot) finishTimerQueueRecovery(taskKey string) bool {
 	return false
 }
 
-func (b *Bot) runTimerQueueRecovery(ctx context.Context, guildID, channelID string) {
-	failures := 0
-
-	for {
-		if ctx.Err() != nil {
-			return
-		}
-
-		config, err := b.getChannelConfig(guildID, channelID)
-		if err != nil {
-			delay := computeTimerRetryDelay(failures)
-			failures++
-			logger.Warn("Retrying timer expiry queue recovery for channel %s after config lookup failed: %v", channelID, err)
-			if !b.waitForCleanupDelay(ctx, delay) {
-				return
-			}
-			continue
-		}
-		if config == nil || !config.Enabled {
-			logger.Debug("Stopping timer expiry queue recovery for channel %s because config is missing or disabled", channelID)
-			return
-		}
-
-		normalizedMode, err := normalizePersistedCleanupConfig(config.Option, config.Interval)
-		if err != nil {
-			if strings.EqualFold(strings.TrimSpace(config.Option), CleanupModeTimer) && config.Interval > models.TimerCleanupMaximumIntervalSeconds {
-				retired, retireErr := b.retirePersistedTimerCleanupConfigWithGeneration(guildID, channelID, config.Interval, config.ConfigGeneration)
-				if retireErr != nil {
-					logger.Warn("Stopping timer expiry queue recovery for channel %s after discord interval retirement failed: %v", channelID, retireErr)
-					return
-				}
-				if retired {
-					logger.Warn("Stopping timer expiry queue recovery for channel %s after retiring discord interval above the supported maximum: %v", channelID, err)
-				} else {
-					logger.Warn("Stopping timer expiry queue recovery for channel %s after discord interval was already retired or changed: %v", channelID, err)
-				}
-				return
-			}
-
-			logger.Warn("Stopping timer expiry queue recovery for channel %s due to invalid config: %v", channelID, err)
-			return
-		}
-		if normalizedMode != CleanupModeTimer {
-			logger.Debug("Stopping timer expiry queue recovery for channel %s because mode is %s", channelID, normalizedMode)
-			return
-		}
-		if ctx.Err() != nil {
-			return
-		}
-
-		if err := b.scanExistingTimerMessagesForConfigTarget(cleanupChannelTarget{GuildID: config.GuildID, ID: config.ChannelID}, config, true); err != nil {
-			if isTerminalChannelLookupError(err) {
-				retired, retireErr := b.retirePersistedTimerCleanupConfigWithGeneration(guildID, channelID, config.Interval, config.ConfigGeneration)
-				if retireErr != nil {
-					delay := computeTimerRetryDelay(failures)
-					failures++
-					logger.Warn("Retrying timer expiry queue recovery for channel %s after terminal backfill retirement failed: %v", channelID, retireErr)
-					if !b.waitForCleanupDelay(ctx, delay) {
-						return
-					}
-					continue
-				}
-				if retired {
-					logger.Warn("Stopping timer expiry queue recovery for channel %s after terminal backfill failure and retiring persisted config: %v", channelID, err)
-				} else {
-					logger.Warn("Stopping timer expiry queue recovery for channel %s after terminal backfill failure: %v", channelID, err)
-				}
-				return
-			}
-
-			delay := computeTimerRetryDelay(failures)
-			failures++
-			logger.Warn("Retrying timer expiry queue recovery for channel %s after backfill failed: %v", channelID, err)
-			if !b.waitForCleanupDelay(ctx, delay) {
-				return
-			}
-			continue
-		}
-
+func (b *Bot) requeueTimerQueueRecoveryAfterBackoff(ctx context.Context, request timerQueueRecoveryLaunchRequest) {
+	delay, tracked := b.nextTimerQueueRecoveryRetryDelay(request.taskKey)
+	if !tracked {
 		return
 	}
+
+	go func() {
+		if !b.waitForCleanupDelay(ctx, delay) {
+			b.abandonTimerQueueRecovery(request.taskKey)
+			return
+		}
+
+		b.releaseTimerQueueRecoverySchedule(request.taskKey)
+		b.launchTimerQueueRecovery(request.taskKey, request.guildID, request.channelID)
+	}()
+}
+
+func (b *Bot) nextTimerQueueRecoveryRetryDelay(taskKey string) (time.Duration, bool) {
+	b.timerQueueRecoveriesMux.Lock()
+	defer b.timerQueueRecoveriesMux.Unlock()
+
+	state, exists := b.timerQueueRecoveries[taskKey]
+	if !exists || state == nil {
+		return 0, false
+	}
+
+	delay := computeTimerRetryDelay(state.failures)
+	state.failures++
+	return delay, true
+}
+
+func (b *Bot) abandonTimerQueueRecovery(taskKey string) {
+	b.timerQueueRecoveriesMux.Lock()
+	defer b.timerQueueRecoveriesMux.Unlock()
+
+	delete(b.timerQueueRecoveries, taskKey)
+}
+
+func (b *Bot) runTimerQueueRecovery(ctx context.Context, guildID, channelID string) timerQueueRecoveryOutcome {
+	if ctx.Err() != nil {
+		return timerQueueRecoverySettled
+	}
+
+	config, err := b.getChannelConfig(guildID, channelID)
+	if err != nil {
+		logger.Warn("Retrying timer expiry queue recovery for channel %s after config lookup failed: %v", channelID, err)
+		return timerQueueRecoveryRetryAfterBackoff
+	}
+	if config == nil || !config.Enabled {
+		logger.Debug("Stopping timer expiry queue recovery for channel %s because config is missing or disabled", channelID)
+		return timerQueueRecoverySettled
+	}
+
+	normalizedMode, err := normalizePersistedCleanupConfig(config.Option, config.Interval)
+	if err != nil {
+		if strings.EqualFold(strings.TrimSpace(config.Option), CleanupModeTimer) && config.Interval > models.TimerCleanupMaximumIntervalSeconds {
+			retired, retireErr := b.retirePersistedTimerCleanupConfigWithGeneration(guildID, channelID, config.Interval, config.ConfigGeneration)
+			if retireErr != nil {
+				logger.Warn("Stopping timer expiry queue recovery for channel %s after discord interval retirement failed: %v", channelID, retireErr)
+				return timerQueueRecoverySettled
+			}
+			if retired {
+				logger.Warn("Stopping timer expiry queue recovery for channel %s after retiring discord interval above the supported maximum: %v", channelID, err)
+			} else {
+				logger.Warn("Stopping timer expiry queue recovery for channel %s after discord interval was already retired or changed: %v", channelID, err)
+			}
+			return timerQueueRecoverySettled
+		}
+
+		logger.Warn("Stopping timer expiry queue recovery for channel %s due to invalid config: %v", channelID, err)
+		return timerQueueRecoverySettled
+	}
+	if normalizedMode != CleanupModeTimer {
+		logger.Debug("Stopping timer expiry queue recovery for channel %s because mode is %s", channelID, normalizedMode)
+		return timerQueueRecoverySettled
+	}
+	if ctx.Err() != nil {
+		return timerQueueRecoverySettled
+	}
+
+	err = b.scanExistingTimerMessagesForConfigTarget(cleanupChannelTarget{GuildID: config.GuildID, ID: config.ChannelID}, config, true)
+	if err == nil {
+		return timerQueueRecoverySettled
+	}
+
+	switch classifyDiscordRequestFailure(err) {
+	case discordRequestFailureChannelGone:
+		retired, retireErr := b.retirePersistedTimerCleanupConfigWithGeneration(guildID, channelID, config.Interval, config.ConfigGeneration)
+		if retireErr != nil {
+			logger.Warn("Retrying timer expiry queue recovery for channel %s after terminal backfill retirement failed: %v", channelID, retireErr)
+			return timerQueueRecoveryRetryAfterBackoff
+		}
+		if retired {
+			logger.Warn("Stopping timer expiry queue recovery for channel %s after terminal backfill failure and retiring persisted config: %v", channelID, err)
+		} else {
+			logger.Warn("Stopping timer expiry queue recovery for channel %s after terminal backfill failure: %v", channelID, err)
+		}
+		return timerQueueRecoverySettled
+	case discordRequestFailureAccessDenied:
+		logger.Warn("Stopping timer expiry queue recovery for channel %s and keeping its config because the bot cannot access the channel: %v", channelID, err)
+		return timerQueueRecoverySettled
+	}
+
+	logger.Warn("Retrying timer expiry queue recovery for channel %s after backfill failed: %v", channelID, err)
+	return timerQueueRecoveryRetryAfterBackoff
 }
 
 // Deprecated: runTimerStartupRestore preserves the discord timer startup/restore

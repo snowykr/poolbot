@@ -25,6 +25,8 @@ const (
 	defaultTimerGeneration  int64 = 1
 )
 
+const inactivePartialDeleteMaxRetries = 5
+
 var timerCleanupTaskGenerations sync.Map
 
 type cleanupMessageSnapshot struct {
@@ -627,37 +629,7 @@ func (b *Bot) launchInactiveCleanupRuntimeTarget(ctx context.Context, channel cl
 		select {
 		case <-timer.C:
 			purgeCutoff := time.Now().UTC().Truncate(time.Millisecond)
-			for {
-				logger.Info("Executing scheduled cleanup for channel %s", channel.Name)
-				if err := b.executeInactiveCleanupTarget(ctx, channel, taskKey, task, armedLastActivity, purgeCutoff); err != nil {
-					if isTerminalChannelLookupError(err) {
-						retired, retireErr := b.retireTerminalInactiveCleanupTask(channel.GuildID, channel.ID, taskKey, task)
-						if retireErr == nil {
-							if retired {
-								logger.Warn("Stopping inactive cleanup for channel %s after terminal fetch failure and retiring persisted config: %v", channel.Name, err)
-							} else {
-								logger.Warn("Stopping inactive cleanup for channel %s after terminal fetch failure: %v", channel.Name, err)
-							}
-							b.discardCurrentCleanupTask(taskKey, task)
-							return
-						}
-						err = retireErr
-					}
-
-					logger.Error("Failed to execute cleanup for channel %s: %v", channel.Name, err)
-					if stdErrors.Is(err, errPartialDelete) {
-						b.discardCurrentCleanupTask(taskKey, task)
-						return
-					}
-					if !b.waitForCleanupDelay(ctx, PageSleep) {
-						logger.Debug("Cleanup task cancelled for channel %s", channel.Name)
-						b.discardCurrentCleanupTask(taskKey, task)
-						return
-					}
-					continue
-				}
-				return
-			}
+			b.runInactivePurgeUntilSettled(ctx, channel, taskKey, task, armedLastActivity, purgeCutoff)
 		case <-ctx.Done():
 			// Drain timer if not fired
 			if !timer.Stop() {
@@ -670,6 +642,55 @@ func (b *Bot) launchInactiveCleanupRuntimeTarget(ctx context.Context, channel cl
 			b.discardCurrentCleanupTask(taskKey, task)
 		}
 	}()
+}
+
+func (b *Bot) runInactivePurgeUntilSettled(ctx context.Context, channel cleanupChannelTarget, taskKey string, task *CleanupTask, armedLastActivity *time.Time, purgeCutoff time.Time) {
+	failures := 0
+	partialDeleteRetries := 0
+
+	for {
+		logger.Info("Executing scheduled cleanup for channel %s", channel.Name)
+		err := b.executeInactiveCleanupTarget(ctx, channel, taskKey, task, armedLastActivity, purgeCutoff)
+		if err == nil {
+			return
+		}
+
+		switch classifyDiscordRequestFailure(err) {
+		case discordRequestFailureChannelGone:
+			retired, retireErr := b.retireTerminalInactiveCleanupTask(channel.GuildID, channel.ID, taskKey, task)
+			if retireErr == nil {
+				if retired {
+					logger.Warn("Stopping inactive cleanup for channel %s after terminal fetch failure and retiring persisted config: %v", channel.Name, err)
+				} else {
+					logger.Warn("Stopping inactive cleanup for channel %s after terminal fetch failure: %v", channel.Name, err)
+				}
+				b.discardCurrentCleanupTask(taskKey, task)
+				return
+			}
+			err = retireErr
+		case discordRequestFailureAccessDenied:
+			logger.Warn("Suspending inactive cleanup for channel %s until its next activity and keeping its config because the bot cannot access the channel: %v", channel.Name, err)
+			b.discardCurrentCleanupTask(taskKey, task)
+			return
+		}
+
+		logger.Error("Failed to execute cleanup for channel %s: %v", channel.Name, err)
+		if stdErrors.Is(err, errPartialDelete) {
+			if partialDeleteRetries >= inactivePartialDeleteMaxRetries {
+				b.discardCurrentCleanupTask(taskKey, task)
+				return
+			}
+			partialDeleteRetries++
+		}
+
+		delay := computeTimerRetryDelay(failures)
+		failures++
+		if !b.waitForCleanupDelay(ctx, delay) {
+			logger.Debug("Cleanup task cancelled for channel %s", channel.Name)
+			b.discardCurrentCleanupTask(taskKey, task)
+			return
+		}
+	}
 }
 
 func computeInactiveCleanupDelayAt(now time.Time, interval int, lastActivity *time.Time) time.Duration {

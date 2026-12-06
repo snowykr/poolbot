@@ -3839,33 +3839,32 @@ func TestExecuteInactiveCleanupRetiresPersistedConfigOnTerminalUnknownChannel(t 
 	}
 }
 
-func TestExecuteInactiveCleanupKeepsRetryingMissingAccessFetchErrors(t *testing.T) {
+func TestExecuteInactiveCleanupSuspendsRuntimeOnMissingAccessFetchError(t *testing.T) {
 	b := newTestBot()
 	channel := &discordChannel{ID: "channel-1", GuildID: "guild-1", Name: "inactive-room"}
 	taskKey := fmt.Sprintf("%s:%s", channel.GuildID, channel.ID)
 	armedAt := normalizeTimestamp(time.Now().UTC().Add(-10 * time.Minute))
 	delays := make(chan time.Duration, 1)
-	readyToCancel := make(chan struct{})
-	stopped := make(chan struct{})
-	waitCalls := 0
+	suspended := make(chan struct{})
 
 	b.getChannelConfigFn = func(guildID, channelID string) (*models.Channel, error) {
 		return &models.Channel{GuildID: guildID, ChannelID: channelID, Enabled: true, Option: CleanupModeInactive, Interval: 300, LastActivity: &armedAt}, nil
 	}
 	b.removeChannelConfigIfMatchesFn = func(string, string, string, int, *time.Time) (bool, error) {
-		t.Fatal("expected retryable missing access error not to retire persisted config")
+		t.Error("expected missing access error not to retire persisted config")
 		return false, nil
 	}
 	b.cleanupWaitFn = func(ctx context.Context, delay time.Duration) bool {
-		waitCalls++
 		delays <- delay
-		if waitCalls == 1 {
-			close(readyToCancel)
-			<-ctx.Done()
-			close(stopped)
-			return false
+		<-ctx.Done()
+		return false
+	}
+	b.afterConditionalCleanupTaskSetFn = func(_ string, task *CleanupTask) {
+		cancel := task.cancel
+		task.cancel = func() {
+			cancel()
+			close(suspended)
 		}
-		return true
 	}
 	b.fetchChannelMessagesPageFn = func(channelID, beforeID string) ([]*discordMessage, error) {
 		return nil, fmt.Errorf("inactive fetch failed: %w", terminalChannelLookupError(403, 50001, "Missing Access"))
@@ -3876,28 +3875,18 @@ func TestExecuteInactiveCleanupKeepsRetryingMissingAccessFetchErrors(t *testing.
 	}
 
 	select {
-	case <-readyToCancel:
+	case <-suspended:
+	case delay := <-delays:
+		t.Fatalf("expected missing access inactive error not to enter retry wait, got delay %v", delay)
 	case <-time.After(time.Second):
-		t.Fatal("expected missing access inactive error to enter retry wait")
-	}
-
-	if delay := <-delays; delay != PageSleep {
-		t.Fatalf("expected retry delay %v, got %v", PageSleep, delay)
+		t.Fatal("expected missing access inactive error to suspend the runtime")
 	}
 
 	b.cleanupTasksMux.RLock()
 	_, exists := b.cleanupTasks[taskKey]
 	b.cleanupTasksMux.RUnlock()
-	if !exists {
-		t.Fatal("expected retryable missing access error to keep inactive task registered")
-	}
-
-	b.cancelCleanupTaskRuntime(channel.GuildID, channel.ID)
-
-	select {
-	case <-stopped:
-	case <-time.After(time.Second):
-		t.Fatal("expected inactive worker to stop after cancellation")
+	if exists {
+		t.Fatal("expected missing access error to unregister the inactive task")
 	}
 }
 
