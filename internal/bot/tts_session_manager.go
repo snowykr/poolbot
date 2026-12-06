@@ -307,6 +307,9 @@ func (m *ttsSessionManager) runGuildWorker(guildID string, session *guildTTSSess
 				m.discardLookahead(guildID, job)
 				logTTSEvent(ttsLogLevelWarn, ttsLogEventPlayback, ttsLogOutcomeDrop, ttsPlaybackFailureReason(err), ttsPlaybackErrorLogFields(job, err, nil))
 				m.finishJob(guildID, session, job)
+				if m.clearSessionIfBotLeftAlone(guildID, session) {
+					return
+				}
 				continue
 			}
 			logTTSEvent(ttsLogLevelWarn, ttsLogEventPlayback, ttsLogOutcomeFailure, ttsLogReasonTerminalPlaybackFailure, ttsPlaybackErrorLogFields(job, err, nil))
@@ -533,7 +536,27 @@ func (m *ttsSessionManager) nextIdleWaitLocked(session *guildTTSSession) time.Du
 	return remaining
 }
 
+func (m *ttsSessionManager) clearSessionIfBotLeftAlone(guildID string, session *guildTTSSession) bool {
+	if m.bot == nil {
+		return false
+	}
+
+	m.mux.Lock()
+	connectedAndDrained := m.sessions[guildID] == session && !session.clearing && session.voiceConn != nil && session.currentJob == nil && len(session.queue) == 0
+	targetVoiceChannelID := session.targetVoiceChannelID
+	m.mux.Unlock()
+
+	if !connectedAndDrained || !m.bot.ttsVoiceChannelHasOnlyBot(guildID, targetVoiceChannelID) {
+		return false
+	}
+	return m.clearDrainedSession(guildID, session, ttsSessionClearReasonBotAloneDisconnect)
+}
+
 func (m *ttsSessionManager) clearIdleSession(guildID string, session *guildTTSSession) bool {
+	return m.clearDrainedSession(guildID, session, ttsSessionClearReasonIdleDisconnect)
+}
+
+func (m *ttsSessionManager) clearDrainedSession(guildID string, session *guildTTSSession, reason ttsSessionClearReason) bool {
 	m.mux.Lock()
 	liveSession := m.sessions[guildID]
 	if liveSession != session || session.clearing || session.currentJob != nil || len(session.queue) > 0 {
@@ -544,7 +567,7 @@ func (m *ttsSessionManager) clearIdleSession(guildID string, session *guildTTSSe
 	fields := ttsSessionLogFields(guildID, session)
 	m.mux.Unlock()
 
-	logTTSEvent(ttsLogLevelInfo, ttsLogEventSession, ttsLogOutcomeSuccess, ttsSessionClearReasonValue(ttsSessionClearReasonIdleDisconnect), fields)
+	logTTSEvent(ttsLogLevelInfo, ttsLogEventSession, ttsLogOutcomeSuccess, ttsSessionClearReasonValue(reason), fields)
 	m.clearSessionResources(guildID, session, false)
 	return true
 }
