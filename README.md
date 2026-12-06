@@ -303,6 +303,8 @@ docker compose exec -T poolbot_tts python /app/test_app.py
 docker compose run --rm poolbot ffmpeg -hide_banner -encoders | grep libopus
 ```
 
+GitHub Actions CI(`.github/workflows/ci.yml`)는 pull request(열기·새 커밋·다시 열기), `develop`/`main` 브랜치로의 push, 수동 실행(`workflow_dispatch`)에서만 실행됩니다. 그 밖의 브랜치는 push 만으로는 CI가 실행되지 않으므로 PR을 열어야 검증됩니다. 같은 PR에 새 커밋이 올라오면 진행 중이던 이전 실행은 취소됩니다. CI는 Go 빌드/테스트/lint 와 Docker runtime QA 외에 `actionlint` 로 워크플로 파일을, `shellcheck` 로 `scripts/*.sh` 를 검사합니다.
+
 `make tts-latency-verify` 는 live provider 없이도 동작하도록 기존 deterministic harness를 사용해 `.sisyphus/evidence/tts-latency-harness-warm.json`, `.sisyphus/evidence/tts-latency-harness-cold.json`, `.sisyphus/evidence/tts-latency-harness-backlog.json` 를 생성합니다. clean checkout 에서 current-track candidate artifact(`task-9-warm-candidate.json`, `task-9-cold-candidate.json`, `task-10-backlog-candidate.json`) 가 없으면 같은 deterministic 출력으로 먼저 materialize 한 뒤, 고정 threshold 로 Task 7~10 gate artifact를 계산해 `skip/implement` 기대값(7 skip, 8 implement, 9 implement, 10 skip)과 일치하는지 검증합니다.
 
 실제 Discord 음성 E2E probe 는 `make tts-discord-e2e` 로 실행합니다. 이 probe 는 `DISCORD_TOKEN` 으로 실제 PoolBot 런타임을 새로 띄우고, `TTS_TEST_BOT_TOKEN` 으로 두 번째 봇을 접속시켜 같은 음성 채널에 참가시킨 뒤, 그 두 번째 봇이 `TTS_E2E_TEXT_CHANNEL_ID` 로 실제 트리거 메시지를 보내서 PoolBot의 일반 TTS ingress → admission → playback 경로를 통과시킵니다. 리스너 봇 기준의 `speaking` 시작 시점과 **sender SSRC로 식별된** 첫 non-DTX Opus 수신 시점 차이는 항상 JSON 으로 출력되며, 이 전이 기록은 로컬 evidence 로만 사용하고 Discord 원격 UI acknowledgement 를 deterministic 하다고 보지는 않습니다.
