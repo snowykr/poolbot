@@ -21,8 +21,9 @@ type musicDownloadSpool struct {
 	cancel context.CancelFunc
 	source io.ReadCloser
 	file   *os.File
-	path   string
 	done   chan struct{}
+
+	pathStillOnDisk string
 
 	mu              sync.Mutex
 	cond            *sync.Cond
@@ -54,15 +55,20 @@ func startMusicDownloadSpool(ctx context.Context, source io.ReadCloser, quotas .
 	if err != nil {
 		return nil, fmt.Errorf("create music download spool: %w", err)
 	}
+	pathStillOnDisk := file.Name()
+	if err := os.Remove(pathStillOnDisk); err == nil {
+		pathStillOnDisk = ""
+	}
 	spoolCtx, cancel := context.WithCancel(ctx)
 	spool := &musicDownloadSpool{
 		ctx:    spoolCtx,
 		cancel: cancel,
 		source: source,
 		file:   file,
-		path:   file.Name(),
 		done:   make(chan struct{}),
 		quota:  quota,
+
+		pathStillOnDisk: pathStillOnDisk,
 	}
 	spool.cond = sync.NewCond(&spool.mu)
 	go spool.closeSourceOnCancel()
@@ -264,8 +270,8 @@ func (s *musicDownloadSpool) Close() error {
 				closeErr = err
 			}
 		}
-		if s.path != "" {
-			if err := os.Remove(s.path); err != nil && !errors.Is(err, os.ErrNotExist) && closeErr == nil {
+		if s.pathStillOnDisk != "" {
+			if err := os.Remove(s.pathStillOnDisk); err != nil && !errors.Is(err, os.ErrNotExist) && closeErr == nil {
 				closeErr = err
 			}
 		}
