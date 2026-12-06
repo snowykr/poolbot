@@ -109,6 +109,52 @@ func TestConnectionAnnouncesSpeakingAgainAfterRecoveredGatewayClose(t *testing.T
 	}
 }
 
+func TestGatewayCloseDuringJoinHandshakeIsNotReportedAsRecovered(t *testing.T) {
+	readyWithoutSessionDescription := make(chan (<-chan struct{}), 1)
+	h := newUnjoinedGatewayCloseRecoveryHarness(func(gateway *scriptedVoiceGateway) {
+		readyWithoutSessionDescription <- gateway.withholdNextSessionDescription()
+	})
+
+	joinCtx, cancelJoin := context.WithCancel(context.Background())
+	defer cancelJoin()
+	joined := make(chan error, 1)
+	go func() {
+		_, err := h.manager.Join(joinCtx, recoveryTestGuildID.String(), recoveryTestChannelID.String(), JoinConfig{})
+		joined <- err
+	}()
+
+	select {
+	case <-<-readyWithoutSessionDescription:
+	case <-time.After(5 * time.Second):
+		t.Fatal("voice gateway never reached READY during the join handshake")
+	}
+
+	h.gateway.dropConnection(errors.New("voice gateway read failed"))
+
+	select {
+	case got := <-h.observed:
+		want := observedGatewayClose{guildID: "11", voiceChannelID: "22", reconnect: false}
+		if got != want {
+			t.Fatalf("observed close during the join handshake = %+v, want %+v", got, want)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("close during the join handshake was not reported to the observer")
+	}
+	if got := h.gateway.Status(); got != disgovoice.StatusReady {
+		t.Fatalf("gateway status after disgo reopened it = %v, want ready", got)
+	}
+
+	cancelJoin()
+	select {
+	case <-joined:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Join did not return after its context was cancelled")
+	}
+	if got := trackedGatewayTargetCountForTest(h.manager); got != 0 {
+		t.Fatalf("tracked gateway targets = %d, want 0", got)
+	}
+}
+
 type observedGatewayClose struct {
 	guildID        string
 	voiceChannelID string
@@ -126,6 +172,18 @@ type gatewayCloseRecoveryHarness struct {
 func newGatewayCloseRecoveryHarness(t *testing.T) *gatewayCloseRecoveryHarness {
 	t.Helper()
 
+	h := newUnjoinedGatewayCloseRecoveryHarness(func(*scriptedVoiceGateway) {})
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	connection, err := h.manager.Join(ctx, recoveryTestGuildID.String(), recoveryTestChannelID.String(), JoinConfig{})
+	if err != nil {
+		t.Fatalf("Join returned error: %v", err)
+	}
+	h.connection = connection
+	return h
+}
+
+func newUnjoinedGatewayCloseRecoveryHarness(scriptGateway func(*scriptedVoiceGateway)) *gatewayCloseRecoveryHarness {
 	h := &gatewayCloseRecoveryHarness{
 		discord:  &simulatedDiscordVoiceBackend{},
 		observed: make(chan observedGatewayClose, 4),
@@ -144,6 +202,7 @@ func newGatewayCloseRecoveryHarness(t *testing.T) *gatewayCloseRecoveryHarness {
 		disgovoice.WithConnConfigOpts(
 			disgovoice.WithConnGatewayCreateFunc(func(_ godave.Session, onEvent disgovoice.EventHandlerFunc, onClose disgovoice.CloseHandlerFunc, _ ...disgovoice.GatewayConfigOpt) disgovoice.Gateway {
 				h.gateway = &scriptedVoiceGateway{onEvent: onEvent, onClose: h.manager.observedGatewayCloseHandler(onClose)}
+				scriptGateway(h.gateway)
 				return h.gateway
 			}),
 			disgovoice.WithUDPConnCreateFunc(func(godave.Session, disgovoice.SsrcLookupFunc, ...disgovoice.UDPConnConfigOpt) disgovoice.UDPConn {
@@ -152,14 +211,6 @@ func newGatewayCloseRecoveryHarness(t *testing.T) *gatewayCloseRecoveryHarness {
 		),
 	)
 	h.discord.voice = h.manager.inner
-
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	connection, err := h.manager.Join(ctx, recoveryTestGuildID.String(), recoveryTestChannelID.String(), JoinConfig{})
-	if err != nil {
-		t.Fatalf("Join returned error: %v", err)
-	}
-	h.connection = connection
 	return h
 }
 
@@ -212,11 +263,27 @@ func (d *simulatedDiscordVoiceBackend) updateVoiceState(_ context.Context, guild
 }
 
 type scriptedVoiceGateway struct {
-	mu            sync.Mutex
-	status        disgovoice.Status
-	announcements int
-	onEvent       disgovoice.EventHandlerFunc
-	onClose       disgovoice.CloseHandlerFunc
+	mu                         sync.Mutex
+	status                     disgovoice.Status
+	announcements              int
+	withheldSessionDescription chan struct{}
+	onEvent                    disgovoice.EventHandlerFunc
+	onClose                    disgovoice.CloseHandlerFunc
+}
+
+func (g *scriptedVoiceGateway) withholdNextSessionDescription() <-chan struct{} {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.withheldSessionDescription = make(chan struct{})
+	return g.withheldSessionDescription
+}
+
+func (g *scriptedVoiceGateway) takeWithheldSessionDescription() chan struct{} {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	withheld := g.withheldSessionDescription
+	g.withheldSessionDescription = nil
+	return withheld
 }
 
 func (g *scriptedVoiceGateway) dropConnection(err error) {
@@ -240,6 +307,10 @@ func (g *scriptedVoiceGateway) SSRC() uint32 { return 0 }
 
 func (g *scriptedVoiceGateway) Open(context.Context, disgovoice.State) error {
 	g.setStatus(disgovoice.StatusReady)
+	if withheld := g.takeWithheldSessionDescription(); withheld != nil {
+		close(withheld)
+		return nil
+	}
 	g.onEvent(g, disgovoice.OpcodeSessionDescription, 0, disgovoice.GatewayMessageDataSessionDescription{})
 	return nil
 }

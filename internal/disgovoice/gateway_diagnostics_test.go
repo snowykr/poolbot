@@ -57,6 +57,7 @@ func TestDisgoVoiceManagerObservesTrackedGatewayCloseTarget(t *testing.T) {
 	}
 	gateway := &stubVoiceGateway{}
 	manager.rememberGatewayTarget(gateway, " guild-1 ", " voice-1 ")
+	manager.attachGatewayTargetConnection(gateway, &transportConnection{})
 
 	logs := captureDisgoVoiceLogsAtLevel(t, "info", func() {
 		manager.observeGatewayCloseTarget(gateway, true, errors.New("voice gateway closed: secret websocket detail"))
@@ -113,6 +114,7 @@ func TestVoiceGatewayCloseRetainsTrackedTargetAcrossReconnectCloses(t *testing.T
 	}
 	gateway := &stubVoiceGateway{}
 	manager.rememberGatewayTarget(gateway, "guild-1", "voice-1")
+	manager.attachGatewayTargetConnection(gateway, &transportConnection{})
 
 	manager.observeGatewayCloseTarget(gateway, true, errors.New("first close secret detail"))
 	manager.observeGatewayCloseTarget(gateway, true, errors.New("second close secret detail"))

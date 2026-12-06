@@ -46,12 +46,14 @@ func (m *managerImpl) observedGatewayCloseHandler(closeHandlerFunc disgovoice.Cl
 	}
 }
 
-func (m *managerImpl) observeGatewayCloseTarget(gateway disgovoice.Gateway, reconnect bool, err error) {
+func (m *managerImpl) observeGatewayCloseTarget(gateway disgovoice.Gateway, reopenedByDependency bool, err error) {
 	if m == nil || gateway == nil {
 		return
 	}
 	m.targetMu.Lock()
 	target, ok := m.targets[gateway]
+	joinHadCompleted := target.connection != nil
+	reconnect := reopenedByDependency && joinHadCompleted
 	if !reconnect {
 		delete(m.targets, gateway)
 	}
