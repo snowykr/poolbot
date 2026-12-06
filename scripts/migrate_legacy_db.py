@@ -487,6 +487,7 @@ class SourceContainer:
 class StoppedAppStack:
     containers: list[str]
     containers_removed: bool = False
+    running_database_removed: bool = False
     left_stopped_reason: str = ""
 
 
@@ -1496,16 +1497,19 @@ def target_replacement(
 
 
 def recover_stopped_app_stack(project_dir: Path, app_stack: StoppedAppStack) -> None:
-    if not app_stack.containers:
-        return
-    names = ", ".join(app_stack.containers)
     if app_stack.left_stopped_reason:
-        log(f"Leaving {names} stopped because {app_stack.left_stopped_reason}")
+        left_stopped = ", ".join(app_stack.containers) or "the app stack"
+        log(f"Leaving {left_stopped} stopped because {app_stack.left_stopped_reason}")
         return
+    removed_database = [CONTAINER_NAME] if app_stack.running_database_removed else []
+    restarted = [*removed_database, *app_stack.containers]
+    if not restarted:
+        return
+    names = ", ".join(restarted)
     log(f"Restarting containers stopped by this run: {names}")
     try:
         if app_stack.containers_removed:
-            compose_up(project_dir, app_stack.containers)
+            compose_up(project_dir, restarted)
         else:
             for name in app_stack.containers:
                 _ = run_command([*DOCKER, "start", name], capture_output=True)
@@ -1537,12 +1541,14 @@ def migrate_with_app_stack_stopped(
     app_stack.containers_removed = True
     if not target_is_live:
         app_stack.left_stopped_reason = (
-            "they were not running on the named-volume target database before this run"
+            "the named-volume target database was not serving the app stack before this run"
         )
-    for name in (*APP_CONTAINER_NAMES, CONTAINER_NAME):
+    for name in APP_CONTAINER_NAMES:
         remove_container_if_present(name)
-
+    app_stack.running_database_removed = target_is_live
+    remove_container_if_present(CONTAINER_NAME)
     compose_up(settings.project_dir, [CONTAINER_NAME])
+    app_stack.running_database_removed = False
     wait_for_postgres(CONTAINER_NAME, settings.db)
 
     target_before = capture_database_report(CONTAINER_NAME, settings.db)

@@ -531,6 +531,39 @@ class MigrateLegacyDBGateOrderTest(unittest.TestCase):
                     output,
                 )
 
+    def test_running_database_is_brought_back_when_no_app_container_was_running(self) -> None:
+        containers = self.already_migrated_host()
+        for app in APP_CONTAINERS:
+            containers[app]["State"]["Running"] = False
+        database_start_fails_once = only_first(runs("compose", "up", DATABASE))
+        docker = RecordingDocker(
+            containers, named_volume_report=DIVERGED_REPORT, failing=database_start_fails_once
+        )
+
+        _, error, output = self.migrate(docker, allow_target_overwrite=True)
+
+        self.assertIsInstance(error, subprocess.CalledProcessError)
+        self.assertEqual(
+            [("compose-up", DATABASE)],
+            docker.lifecycle(since=docker.index_of(runs("compose", "up", DATABASE)) + 1),
+        )
+        self.assertTrue(docker.containers[DATABASE]["State"]["Running"])
+        self.assertIn(f"Restarting containers stopped by this run: {DATABASE}", output)
+
+    def test_possibly_replaced_target_is_reported_when_no_app_container_was_running(self) -> None:
+        containers = self.already_migrated_host()
+        for app in APP_CONTAINERS:
+            containers[app]["State"]["Running"] = False
+        docker = RecordingDocker(
+            containers, named_volume_report=DIVERGED_REPORT, interrupted_after=resets_target
+        )
+
+        _, error, output = self.migrate(docker, allow_target_overwrite=True)
+
+        self.assertIsInstance(error, KeyboardInterrupt)
+        self.assertEqual([], docker.lifecycle(since=docker.index_of(resets_target) + 1))
+        self.assertIn(f"Leaving the app stack stopped because {TARGET_POSSIBLY_REPLACED}", output)
+
     def test_overwrite_dumps_the_target_before_resetting_and_restoring_in_one_transaction(self) -> None:
         docker = RecordingDocker(self.already_migrated_host(), named_volume_report=DIVERGED_REPORT)
 
