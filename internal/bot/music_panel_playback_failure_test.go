@@ -397,6 +397,7 @@ func TestHandleMusicPanelSearchConfirmPlaybackFailureWinsWhenFailureArrivesDurin
 	case <-time.After(time.Second):
 		t.Fatal("search confirm did not finish")
 	}
+	waitForBackgroundWork(t, b)
 	select {
 	case <-failureSent:
 	case <-time.After(time.Second):

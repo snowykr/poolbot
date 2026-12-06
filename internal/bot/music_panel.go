@@ -961,15 +961,33 @@ func (b *Bot) handleMusicPanelSearchConfirm(handle commandInteractionHandle, dat
 		return
 	}
 	selected := session.results[session.selectedIndex]
+	slot, reserved := b.reserveMusicGuildWork(handle.guildID)
+	if !reserved {
+		b.respondMusicPanelGuildBusy(handle)
+		return
+	}
 	if err := handle.respondDiscordMessageSpec(renderMusicPanelSearchEnqueueLoadingMessage(selected), commandInteractionResponseUpdateMessage); err != nil {
+		slot.cancel()
 		b.logMusicPanelInteractionFailure("confirm_loading_update", handle, session, err)
 		return
 	}
 	b.discardMusicPanelSearchSession(session.id)
 	if handle.updateOriginalResponseFn == nil {
+		slot.cancel()
 		b.logMusicPanelInteractionFailure("confirm_final_update_unavailable", handle, session, fmt.Errorf("interaction original response updater is unavailable"))
 		return
 	}
+	slot.start(musicGuildWork{
+		run: func() { b.enqueueMusicPanelSearchSelection(handle, session, userID, voiceChannelID, selected) },
+		refused: func() {
+			if _, err := handle.updateOriginalResponse(musicPanelShutdownMessageSpec()); err != nil {
+				b.logMusicPanelInteractionFailure("confirm_shutdown_update", handle, session, err)
+			}
+		},
+	})
+}
+
+func (b *Bot) enqueueMusicPanelSearchSelection(handle commandInteractionHandle, session *musicPanelSearchSession, userID, voiceChannelID string, selected music.Track) {
 	playbackResultGate := &musicPanelPlaybackResultGate{}
 	track, err := b.enqueueResolvedMusicTrack(musicAddResolvedTrackRequest{
 		GuildID:        handle.guildID,

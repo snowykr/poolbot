@@ -1328,6 +1328,7 @@ func TestHandleMusicPanelKeywordSearchConfirmReusesSelectedTrack(t *testing.T) {
 	}
 
 	b.handleMusicPanelComponent(componentHandle, musicPanelComponentData{CustomID: musicPanelSearchConfirmPrefix + sessionID, MessageID: "search-message-1"})
+	waitForBackgroundWork(t, b)
 	if strings.Join(events, ",") != "loading_update,enqueue,final_update" {
 		t.Fatalf("events = %v, want loading_update, enqueue, final_update", events)
 	}
@@ -1389,6 +1390,7 @@ func TestHandleMusicPanelSearchConfirmRequiresOriginalResponseUpdate(t *testing.
 		},
 	}
 	b.handleMusicPanelComponent(handle, musicPanelComponentData{CustomID: musicPanelSearchConfirmPrefix + session.id, MessageID: "search-message-1"})
+	waitForBackgroundWork(t, b)
 	if enqueueCalled {
 		t.Fatal("confirm must not enqueue when original response updater is unavailable after loading")
 	}
@@ -1481,6 +1483,7 @@ func TestHandleMusicPanelSearchConfirmFailureUpdatesOriginalResponse(t *testing.
 		},
 	}
 	b.handleMusicPanelComponent(handle, musicPanelComponentData{CustomID: musicPanelSearchConfirmPrefix + session.id, MessageID: "search-message-1"})
+	waitForBackgroundWork(t, b)
 	if strings.Join(events, ",") != "loading_update,final_update" {
 		t.Fatalf("events = %v, want loading_update, final_update", events)
 	}
