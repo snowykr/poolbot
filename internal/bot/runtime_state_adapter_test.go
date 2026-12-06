@@ -926,7 +926,7 @@ func TestDisgoApplicationCommandBinderSupportsDeferredFollowup(t *testing.T) {
 			"id":"2",
 			"name":"풀봇",
 			"type":1,
-			"resolved":{},
+			"resolved":{"channels":{"123456789012345678":{"id":"123456789012345678","name":"general","type":0,"guild_id":"321","permissions":"8","app_permissions":"8"}}},
 			"options":[
 				{"name":"삭제","type":2,"options":[
 					{"name":"설정","type":1,"options":[
