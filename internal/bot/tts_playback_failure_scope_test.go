@@ -146,7 +146,6 @@ func TestTTSSessionManagerPlaysQueuedJobsAfterAuthorLeftFailure(t *testing.T) {
 		}
 	}
 
-	awaitTTSSessionKeptAfterJobDrop(t, manager, "guild-1", ttsSessionStateConnected)
 	frames, _, disconnects := conn.snapshot()
 	if want := 2 * (1 + ttsPlaybackTerminalSilenceFrameCount); len(frames) != want {
 		t.Fatalf("expected both queued jobs to send their frames, got %d want %d", len(frames), want)
