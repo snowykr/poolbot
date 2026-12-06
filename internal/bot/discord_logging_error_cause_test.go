@@ -70,7 +70,7 @@ func TestDisgoLogErrAttrKeepsSanitizedInnermostCause(t *testing.T) {
 		{
 			name: "authorization header with bot token",
 			err:  fmt.Errorf("identify failed: %w", errors.New("handshake rejected: Authorization: Bot "+token)),
-			want: `err="handshake rejected: Authorization: <redacted> <redacted>"`,
+			want: `err="handshake rejected: Authorization: <redacted>"`,
 		},
 		{
 			name: "bot token without a header label",
