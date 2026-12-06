@@ -280,47 +280,56 @@ func (m *ttsSessionManager) ensureSessionLocked(guildID string) *guildTTSSession
 }
 
 func (m *ttsSessionManager) runGuildWorker(guildID string, session *guildTTSSession) {
-	for {
-		job, ok := m.waitForNextJob(guildID, session)
-		if !ok {
-			return
-		}
-		if err := m.reserveJob(guildID, session, job); err != nil {
-			if stdErrors.Is(err, context.Canceled) || session.ctx.Err() != nil {
-				return
-			}
-			m.discardLookahead(guildID, job)
-			logTTSEvent(ttsLogLevelWarn, ttsLogEventPlayback, ttsLogOutcomeDrop, ttsPlaybackFailureReason(err), ttsPlaybackErrorLogFields(job, err, nil))
-			m.setSessionIdleIfDrained(guildID, session)
-			continue
-		}
-
-		control := &ttsSessionPlaybackControl{manager: m, guildID: guildID, job: cloneTTSIngressJob(job)}
-		err := runTTSAsyncWithPanicRecovery("tts playback job panicked", func() error {
-			return m.executor(session.ctx, control, cloneTTSIngressJob(job))
-		})
-		if err != nil {
-			if stdErrors.Is(err, context.Canceled) || session.ctx.Err() != nil {
-				m.cancelSessionWithReason(guildID, session, ttsSessionClearReasonPlaybackCanceled)
-				return
-			}
-			if classifyTTSPlaybackFailure(err) == ttsPlaybackFailureActionJobScoped {
-				m.discardLookahead(guildID, job)
-				logTTSEvent(ttsLogLevelWarn, ttsLogEventPlayback, ttsLogOutcomeDrop, ttsPlaybackFailureReason(err), ttsPlaybackErrorLogFields(job, err, nil))
-				m.finishJob(guildID, session, job)
-				if m.clearSessionIfBotLeftAlone(guildID, session) {
-					return
-				}
-				continue
-			}
-			logTTSEvent(ttsLogLevelWarn, ttsLogEventPlayback, ttsLogOutcomeFailure, ttsLogReasonTerminalPlaybackFailure, ttsPlaybackErrorLogFields(job, err, nil))
-			logger.Warn("Clearing TTS session for guild %s after terminal playback failure: %s", guildID, formatTTSProseErrorDiagnostic(err, ttsJobPrivateLogText(job)...))
-			m.cancelSessionWithReason(guildID, session, ttsSessionClearReasonForTerminalPlaybackFailure(err))
-			return
-		}
-
-		m.finishJob(guildID, session, job)
+	for m.runNextGuildJob(guildID, session) {
 	}
+}
+
+func (m *ttsSessionManager) runNextGuildJob(guildID string, session *guildTTSSession) (keepRunning bool) {
+	defer func() {
+		if recovered := recover(); recovered != nil {
+			err := ttsRecoveredPanicError("tts guild worker panicked", recovered)
+			logTTSEvent(ttsLogLevelWarn, ttsLogEventPlayback, ttsLogOutcomeFailure, ttsLogReasonTerminalPlaybackFailure, ttsSessionErrorLogFields(guildID, err, nil))
+			m.clearSessionResources(guildID, session, true)
+			keepRunning = false
+		}
+	}()
+
+	job, ok := m.waitForNextJob(guildID, session)
+	if !ok {
+		return false
+	}
+	if err := m.reserveJob(guildID, session, job); err != nil {
+		if stdErrors.Is(err, context.Canceled) || session.ctx.Err() != nil {
+			return false
+		}
+		m.discardLookahead(guildID, job)
+		logTTSEvent(ttsLogLevelWarn, ttsLogEventPlayback, ttsLogOutcomeDrop, ttsPlaybackFailureReason(err), ttsPlaybackErrorLogFields(job, err, nil))
+		m.setSessionIdleIfDrained(guildID, session)
+		return true
+	}
+
+	control := &ttsSessionPlaybackControl{manager: m, guildID: guildID, job: cloneTTSIngressJob(job)}
+	err := runTTSAsyncWithPanicRecovery("tts playback job panicked", func() error {
+		return m.executor(session.ctx, control, cloneTTSIngressJob(job))
+	})
+	if err == nil {
+		m.finishJob(guildID, session, job)
+		return true
+	}
+	if stdErrors.Is(err, context.Canceled) || session.ctx.Err() != nil {
+		m.cancelSessionWithReason(guildID, session, ttsSessionClearReasonPlaybackCanceled)
+		return false
+	}
+	if classifyTTSPlaybackFailure(err) == ttsPlaybackFailureActionJobScoped {
+		m.discardLookahead(guildID, job)
+		logTTSEvent(ttsLogLevelWarn, ttsLogEventPlayback, ttsLogOutcomeDrop, ttsPlaybackFailureReason(err), ttsPlaybackErrorLogFields(job, err, nil))
+		m.finishJob(guildID, session, job)
+		return !m.clearSessionIfBotLeftAlone(guildID, session)
+	}
+	logTTSEvent(ttsLogLevelWarn, ttsLogEventPlayback, ttsLogOutcomeFailure, ttsLogReasonTerminalPlaybackFailure, ttsPlaybackErrorLogFields(job, err, nil))
+	logger.Warn("Clearing TTS session for guild %s after terminal playback failure: %s", guildID, formatTTSProseErrorDiagnostic(err, ttsJobPrivateLogText(job)...))
+	m.cancelSessionWithReason(guildID, session, ttsSessionClearReasonForTerminalPlaybackFailure(err))
+	return false
 }
 
 func (m *ttsSessionManager) waitForNextJob(guildID string, session *guildTTSSession) (*ttsIngressJob, bool) {

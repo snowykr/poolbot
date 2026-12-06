@@ -3,11 +3,20 @@ package bot
 import (
 	"errors"
 	"fmt"
+	"runtime/debug"
+
+	"poolbot/internal/logger"
 )
+
+const ttsLogReasonPanicRecovered = "panic_recovered"
 
 var errTTSPanicRecovered = errors.New("tts async worker panicked")
 
-func ttsRecoveredPanicError(prefix string, _ any) error {
+func ttsRecoveredPanicError(prefix string, recovered any) error {
+	logger.Error("%s stack=%q", formatTTSEvent(ttsLogEventPlayback, ttsLogOutcomeFailure, ttsLogReasonPanicRecovered, map[string]string{
+		"operation": prefix,
+		"panic":     fmt.Sprint(recovered),
+	}), debug.Stack())
 	return fmt.Errorf("%s: %w", prefix, errTTSPanicRecovered)
 }
 
