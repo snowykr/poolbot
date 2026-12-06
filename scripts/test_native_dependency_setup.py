@@ -153,6 +153,24 @@ class NativeDependencySetupTest(unittest.TestCase):
             for image in (runtime_image, *copied_images):
                 self.assertRegex(image, digest_pinned, relative)
 
+    def test_runtime_images_run_as_unprivileged_users(self) -> None:
+        for relative in ("Dockerfile", "services/tts-server/Dockerfile"):
+            runtime_stage = self.read(relative).rsplit("\nFROM ", 1)[-1]
+            users = re.findall(r"(?m)^USER\s+(\S+)", runtime_stage)
+            self.assertTrue(users, relative)
+            self.assertNotIn(users[-1].split(":")[0], ("root", "0"), relative)
+            self.assertLess(runtime_stage.rindex("\nUSER "), runtime_stage.rindex("\nCMD "), relative)
+
+    def test_sidecar_sources_are_root_owned_and_readable_by_the_runtime_user(self) -> None:
+        dockerfile = self.read("services/tts-server/Dockerfile")
+        copy_sources = "COPY services/tts-server/*.py /app/"
+        make_readable = "RUN chmod 0644 /app/*.py"
+        runtime_user = "USER 10001:10001"
+        self.assertIn("useradd --uid 10001 --gid 10001", dockerfile)
+        self.assertNotIn("--chown", dockerfile)
+        self.assertLess(dockerfile.index(copy_sources), dockerfile.index(make_readable))
+        self.assertLess(dockerfile.index(make_readable), dockerfile.index(runtime_user))
+
     def test_installer_is_pinned_and_idempotent(self) -> None:
         installer = self.read("scripts/install_libdave.sh")
         self.assertIn("GODAVE_INSTALLER_COMMIT", installer)
