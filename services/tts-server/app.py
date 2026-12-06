@@ -80,10 +80,12 @@ def resolve_bool_env(name: str, default: bool) -> bool:
     return default
 
 
-logging.basicConfig(
-    level=resolve_log_level(os.getenv("LOG_LEVEL", "INFO")), stream=sys.stdout
-)
+THIRD_PARTY_LOG_LEVEL = logging.WARNING
+
+logging.basicConfig(stream=sys.stdout)
+logging.getLogger().setLevel(THIRD_PARTY_LOG_LEVEL)
 logger = logging.getLogger("tts-server")
+logger.setLevel(resolve_log_level(os.getenv("LOG_LEVEL", "INFO")))
 
 FFMPEG_REQUIRED_ERROR = readiness_module.FFMPEG_REQUIRED_ERROR
 
