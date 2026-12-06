@@ -185,6 +185,7 @@ type Bot struct {
 	runTTSPlaybackJobFn                                      func(ctx context.Context, control *ttsSessionPlaybackControl, job *ttsIngressJob) error
 	newTTSVoiceAdapterFn                                     func() voiceAdapter
 	newMusicVoiceAdapterFn                                   func() voiceAdapter
+	musicBotVoiceChannelFn                                   func(guildID string) (channelID string, known bool)
 	newTTSSynthClientFn                                      func() ttsSynthClient
 	resolveMusicTrackFn                                      func(ctx context.Context, req musicResolveRequest) (music.Track, error)
 	searchMusicTracksFn                                      func(ctx context.Context, query string) ([]music.Track, error)

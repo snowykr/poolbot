@@ -155,24 +155,36 @@ func TestMusicDownloadSpoolDownloadsAheadWithoutPlaybackReads(t *testing.T) {
 	}
 }
 
-func TestMusicDownloadSpoolCloseRemovesTempFile(t *testing.T) {
+func TestMusicDownloadSpoolKeepsNoTempFileOnDisk(t *testing.T) {
+	tempDir := t.TempDir()
+	t.Setenv("TMPDIR", tempDir)
 	source := &scriptedReadCloser{chunks: [][]byte{[]byte("data")}}
 	spool, err := startMusicDownloadSpool(context.Background(), source)
 	if err != nil {
 		t.Fatalf("startMusicDownloadSpool returned error: %v", err)
 	}
-	path := spool.path
-	if path == "" {
-		t.Fatal("expected temp path")
+	if err := spool.WaitForBuffered(context.Background(), 4); err != nil {
+		t.Fatalf("WaitForBuffered returned error: %v", err)
 	}
-	if _, err := os.Stat(path); err != nil {
-		t.Fatalf("expected spool temp file to exist: %v", err)
+	assertNoMusicSpoolFiles(t, tempDir, "while the spool is active")
+	data, err := io.ReadAll(spool)
+	if err != nil || string(data) != "data" {
+		t.Fatalf("ReadAll = (%q, %v), want spooled data readable without a file on disk", data, err)
 	}
 	if err := spool.Close(); err != nil {
 		t.Fatalf("Close returned error: %v", err)
 	}
-	if _, err := os.Stat(path); !os.IsNotExist(err) {
-		t.Fatalf("expected spool temp file to be removed, stat err=%v", err)
+	assertNoMusicSpoolFiles(t, tempDir, "after Close")
+}
+
+func assertNoMusicSpoolFiles(t *testing.T, tempDir, when string) {
+	t.Helper()
+	leftovers, err := filepath.Glob(filepath.Join(tempDir, "poolbot-music-*.media"))
+	if err != nil {
+		t.Fatalf("glob spool temp files: %v", err)
+	}
+	if len(leftovers) != 0 {
+		t.Fatalf("spool temp files on disk %s: %v", when, leftovers)
 	}
 }
 

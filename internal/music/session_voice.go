@@ -57,35 +57,38 @@ func (m *SessionManager) ensureVoiceConnection(ctx context.Context, guildID stri
 	if channelID == "" {
 		channelID = strings.TrimSpace(track.VoiceChannelID)
 	}
-	m.mu.Unlock()
-
 	if channelID == "" {
+		m.mu.Unlock()
 		return nil, fmt.Errorf("%w: voice channel id is empty", ErrInvalidTrack)
 	}
+	m.mu.Unlock()
+
 	conn, err := m.voiceLifecycle.Join(ctx, guildID, channelID)
 	if err != nil {
+		m.expectSelfVoiceLeave(guildID, session, channelID, false)
 		return nil, err
 	}
 
 	m.mu.Lock()
 	if err := ctx.Err(); err != nil {
 		m.mu.Unlock()
-		m.disconnectVoiceConnection(conn)
+		m.disconnectSessionVoiceConnection(guildID, session, conn)
 		return nil, err
 	}
 	if m.sessions[guildID] != session || session.generation != generation {
 		m.mu.Unlock()
-		m.disconnectVoiceConnection(conn)
+		m.disconnectSessionVoiceConnection(guildID, session, conn)
 		return nil, context.Canceled
 	}
 	if session.voiceConn != nil {
 		existing := session.voiceConn
 		m.mu.Unlock()
-		m.disconnectVoiceConnection(conn)
+		m.disconnectSessionVoiceConnection(guildID, session, conn)
 		return existing, nil
 	}
 	session.voiceConn = conn
 	session.voiceConnGeneration = generation
+	session.voiceTransportFailed = false
 	m.mu.Unlock()
 	return conn, nil
 }

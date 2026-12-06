@@ -397,6 +397,7 @@ func New(cfg *config.Config, db *database.Database) (*Bot, error) {
 		bundle.bindHandlers(bot)
 	}
 	if musicClient != nil {
+		bot.musicBotVoiceChannelFn = disgoOwnVoiceChannelLookup(musicClient)
 		musicBundle := newDisgoMusicBackendBundle(musicClient)
 		if musicBundle != nil && musicBundle.backend != nil {
 			bot.musicRuntime = musicBundle.backend.runtime

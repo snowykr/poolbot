@@ -138,9 +138,9 @@ func (b *Bot) runMusicPlayback(ctx context.Context, req musicPlaybackRequest) er
 	if adapter == nil {
 		return fmt.Errorf("music voice adapter is unavailable")
 	}
-	conn, err := adapter.Join(ctx, guildID, voiceChannelID, false, false)
+	conn, err := joinMusicVoice(ctx, adapter, guildID, voiceChannelID, musicVoiceJoinTimeout)
 	if err != nil {
-		return fmt.Errorf("music voice join: %w", err)
+		return err
 	}
 	defer func() {
 		_ = conn.Disconnect()
