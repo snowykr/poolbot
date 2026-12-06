@@ -111,6 +111,34 @@ func TestStreamPipeCloseKillsHungProcess(t *testing.T) {
 	}
 }
 
+func TestStreamPipeForcedCloseKeepsSentinelAndWaitError(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	pipe, err := StartStream(ctx, StreamCommand{
+		Binary:       "sleep",
+		Args:         []string{"30"},
+		CloseTimeout: 20 * time.Millisecond,
+		CommandContext: func(ctx context.Context, name string, args ...string) *exec.Cmd {
+			cmd := exec.CommandContext(ctx, name, args...)
+			cmd.Cancel = func() error { return nil }
+			return cmd
+		},
+	})
+	if err != nil {
+		t.Fatalf("StartStream returned error: %v", err)
+	}
+
+	err = pipe.Close()
+	if !errors.Is(err, ErrStreamProcessForced) {
+		t.Fatalf("Close error = %v, want ErrStreamProcessForced", err)
+	}
+	var exitErr *exec.ExitError
+	if !errors.As(err, &exitErr) {
+		t.Fatalf("Close error = %v, want the killed process wait error in the chain", err)
+	}
+}
+
 func TestStreamCommandErrorPreservesForcedProcessSentinel(t *testing.T) {
 	err := newStreamCommandError("close", "", ErrStreamProcessForced)
 
