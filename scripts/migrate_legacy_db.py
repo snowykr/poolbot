@@ -771,6 +771,19 @@ def legacy_bind_mount_from_inspect(
     return None
 
 
+def named_volume_target_is_running(inspect_payload: dict[str, Any] | None) -> bool:
+    if inspect_payload is None:
+        return False
+    state = cast(dict[str, Any], inspect_payload.get("State") or {})
+    if not state.get("Running"):
+        return False
+    mounts = cast(list[dict[str, Any]], inspect_payload.get("Mounts") or [])
+    return any(
+        mount.get("Type") == "volume" and str(mount.get("Destination", "")) == POSTGRES_DATA_DIR
+        for mount in mounts
+    )
+
+
 def env_map_from_container_inspect(inspect_payload: dict[str, Any] | None) -> dict[str, str]:
     if inspect_payload is None:
         return {}
@@ -1395,6 +1408,17 @@ def maybe_start_app_stack(settings: RuntimeSettings) -> bool:
     return True
 
 
+def refuse_unapproved_overwrite_of_running_target(
+    settings: RuntimeSettings, source_container: SourceContainer, source_db: DatabaseConfig
+) -> None:
+    log("Checking the running named-volume target before stopping any container")
+    _ = plan_target_action(
+        capture_database_report(source_container.name, source_db),
+        capture_database_report(CONTAINER_NAME, settings.db),
+        settings.allow_target_overwrite,
+    )
+
+
 def perform_migration(settings: RuntimeSettings) -> MigrationResult:
     ensure_host_dependencies()
     ensure_safe_paths(settings)
@@ -1416,6 +1440,12 @@ def perform_migration(settings: RuntimeSettings) -> MigrationResult:
                 "source_mode": source_mode,
             },
         )
+
+        assert_runtime_migration_compatibility(source_container.name, source_db)
+        if source_mode == "snapshot-container" and named_volume_target_is_running(
+            inspect_container(CONTAINER_NAME)
+        ):
+            refuse_unapproved_overwrite_of_running_target(settings, source_container, source_db)
 
         announce_container_lifecycle_boundary(workspace)
         for name in APP_CONTAINER_NAMES:

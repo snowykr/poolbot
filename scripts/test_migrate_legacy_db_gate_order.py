@@ -1,0 +1,244 @@
+from __future__ import annotations
+
+from contextlib import redirect_stdout
+import io
+import json
+from pathlib import Path
+import subprocess
+import tempfile
+from typing import Any, Callable
+import unittest
+from unittest import mock
+
+import scripts.migrate_legacy_db as migrate_legacy_db
+
+
+DATABASE = migrate_legacy_db.CONTAINER_NAME
+SNAPSHOT_SOURCE = migrate_legacy_db.TEMP_SOURCE_CONTAINER_NAME
+APP_CONTAINERS = migrate_legacy_db.APP_CONTAINER_NAMES
+DATA_DIR = migrate_legacy_db.POSTGRES_DATA_DIR
+TARGET_DUMP_NAME = "poolbot-target-before-overwrite.dump"
+
+LEGACY_REPORT = {
+    "tables": ["public.channels"],
+    "row_counts": {"public.channels": 2},
+    "schema_migrations": [1, 2],
+    "sequences": {},
+    "content_fingerprints": {"public.channels": "legacy"},
+    "schema_fingerprint": "schema",
+}
+DIVERGED_REPORT = {
+    **LEGACY_REPORT,
+    "row_counts": {"public.channels": 9},
+    "content_fingerprints": {"public.channels": "diverged"},
+}
+EMPTY_REPORT = {
+    "tables": [],
+    "row_counts": {},
+    "schema_migrations": [],
+    "sequences": {},
+    "content_fingerprints": {},
+    "schema_fingerprint": "empty",
+}
+
+
+def running_container(name: str, mounts: list[dict[str, str]]) -> dict[str, Any]:
+    return {
+        "Id": f"{name}-id",
+        "Name": f"/{name}",
+        "State": {"Running": True},
+        "Mounts": mounts,
+        "Config": {"Env": []},
+    }
+
+
+def named_volume_mount() -> dict[str, str]:
+    return {"Type": "volume", "Name": "poolbot_postgres_data", "Destination": DATA_DIR}
+
+
+def legacy_bind_mount(legacy_data_dir: Path) -> dict[str, str]:
+    return {"Type": "bind", "Source": str(legacy_data_dir), "Destination": DATA_DIR}
+
+
+def never(_command: list[str]) -> bool:
+    return False
+
+
+class RecordingDocker:
+    def __init__(
+        self,
+        containers: dict[str, dict[str, Any]],
+        *,
+        named_volume_report: dict[str, Any],
+        restored_report: dict[str, Any] = LEGACY_REPORT,
+        failing: Callable[[list[str]], bool] = never,
+    ) -> None:
+        self.containers = containers
+        self.named_volume_report = named_volume_report
+        self.restored_report = restored_report
+        self.failing = failing
+        self.commands: list[list[str]] = []
+        self.dump_targets: dict[str, str] = {}
+
+    def run(self, command: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        command = list(command)
+        self.commands.append(command)
+        if self.failing(command):
+            raise subprocess.CalledProcessError(1, command, output="", stderr="injected failure")
+        returncode, stdout = self.respond(command, kwargs)
+        return subprocess.CompletedProcess(command, returncode, stdout=stdout, stderr="")
+
+    def respond(self, command: list[str], kwargs: dict[str, Any]) -> tuple[int, str]:
+        arguments = command[1:]
+        if command[0] != "docker":
+            raise AssertionError(f"unexpected command: {command}")
+        if arguments in (["--version"], ["compose", "version"]):
+            return 0, ""
+        if arguments[0] == "inspect":
+            payload = self.containers.get(arguments[1])
+            return (1, "") if payload is None else (0, json.dumps([payload]))
+        if arguments[0] in ("stop", "start"):
+            self.containers[arguments[1]]["State"]["Running"] = arguments[0] == "start"
+            return 0, ""
+        if arguments[:2] == ["rm", "-f"]:
+            del self.containers[arguments[2]]
+            return 0, ""
+        if arguments[:3] == ["compose", "up", "-d"]:
+            for service in arguments[3:]:
+                mounts = [named_volume_mount()] if service == DATABASE else []
+                self.containers[service] = running_container(service, mounts)
+            return 0, ""
+        if arguments[:2] == ["run", "--rm"]:
+            return 0, ""
+        if arguments[:3] == ["run", "-d", "--name"]:
+            self.containers[arguments[3]] = running_container(arguments[3], [])
+            return 0, ""
+        if arguments[0] == "exec":
+            return self.exec(arguments, kwargs)
+        raise AssertionError(f"unexpected command: {command}")
+
+    def exec(self, arguments: list[str], kwargs: dict[str, Any]) -> tuple[int, str]:
+        container, executable, *client_arguments = arguments[arguments.index("-u") + 2 :]
+        if not self.containers[container]["State"]["Running"]:
+            raise AssertionError(f"exec into stopped container: {arguments}")
+        if executable in ("sh", "rm", "pg_isready"):
+            return 0, ""
+        if executable == "pg_dump":
+            kwargs["stdout"].write(f"dump of {container}".encode())
+            self.dump_targets[container] = kwargs["stdout"].name
+            return 0, ""
+        if executable == "pg_restore" and "-d" not in client_arguments:
+            return 0, ""
+        if executable in ("pg_restore", "psql") and container == DATABASE:
+            if executable == "pg_restore" or "-f" in client_arguments:
+                self.named_volume_report = self.restored_report
+            return 0, ""
+        raise AssertionError(f"unexpected exec: {arguments}")
+
+    def capture_report(self, container: str, _db: migrate_legacy_db.DatabaseConfig) -> dict[str, Any]:
+        mounts = self.containers[container]["Mounts"]
+        if container == DATABASE and mounts == [named_volume_mount()]:
+            return self.named_volume_report
+        return LEGACY_REPORT
+
+    def lifecycle(self, since: int = 0) -> list[tuple[str, ...]]:
+        events: list[tuple[str, ...]] = []
+        for command in self.commands[since:]:
+            arguments = command[1:]
+            if arguments[0] in ("stop", "start"):
+                events.append((arguments[0], arguments[1]))
+            elif arguments[:2] == ["rm", "-f"]:
+                events.append(("rm", arguments[2]))
+            elif arguments[:3] == ["compose", "up", "-d"]:
+                events.append(("compose-up", *arguments[3:]))
+        return [event for event in events if SNAPSHOT_SOURCE not in event]
+
+    def index_of(self, predicate: Callable[[list[str]], bool]) -> int:
+        return next(index for index, command in enumerate(self.commands) if predicate(command))
+
+
+def runs(executable: str, *required: str) -> Callable[[list[str]], bool]:
+    def predicate(command: list[str]) -> bool:
+        return executable in command and all(argument in command for argument in required)
+
+    return predicate
+
+
+def resets_target(command: list[str]) -> bool:
+    return any("DROP SCHEMA" in argument for argument in command)
+
+
+class MigrateLegacyDBGateOrderTest(unittest.TestCase):
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name).resolve()
+        self.legacy_data_dir = root / "legacy"
+        self.legacy_data_dir.mkdir()
+        (self.legacy_data_dir / "PG_VERSION").write_text("16\n", encoding="utf-8")
+        self.project_dir = root / "project"
+        self.project_dir.mkdir()
+        (self.project_dir / "docker-compose.yml").write_text("services: {}\n", encoding="utf-8")
+        self.backup_root = root / "backups"
+
+    def settings(self, *, allow_target_overwrite: bool) -> migrate_legacy_db.RuntimeSettings:
+        db = migrate_legacy_db.DatabaseConfig("poolbot", "secret", "poolbot")
+        return migrate_legacy_db.RuntimeSettings(
+            backup_root=self.backup_root,
+            legacy_data_dir=self.legacy_data_dir,
+            start_after_migrate=False,
+            allow_target_overwrite=allow_target_overwrite,
+            project_dir=self.project_dir,
+            db=db,
+            source_db=db,
+        )
+
+    def already_migrated_host(self) -> dict[str, dict[str, Any]]:
+        return {
+            DATABASE: running_container(DATABASE, [named_volume_mount()]),
+            **{name: running_container(name, []) for name in APP_CONTAINERS},
+        }
+
+    def legacy_host(self) -> dict[str, dict[str, Any]]:
+        return {
+            DATABASE: running_container(DATABASE, [legacy_bind_mount(self.legacy_data_dir)]),
+            **{name: running_container(name, []) for name in APP_CONTAINERS},
+        }
+
+    def migrate(
+        self, docker: RecordingDocker, *, allow_target_overwrite: bool
+    ) -> tuple[migrate_legacy_db.MigrationResult | None, Exception | None, str]:
+        output = io.StringIO()
+        result: migrate_legacy_db.MigrationResult | None = None
+        error: Exception | None = None
+        with (
+            mock.patch.object(migrate_legacy_db.subprocess, "run", side_effect=docker.run),
+            mock.patch.object(
+                migrate_legacy_db, "capture_database_report", side_effect=docker.capture_report
+            ),
+            mock.patch.object(migrate_legacy_db, "assert_runtime_migration_compatibility"),
+            redirect_stdout(output),
+        ):
+            try:
+                result = migrate_legacy_db.perform_migration(
+                    self.settings(allow_target_overwrite=allow_target_overwrite)
+                )
+            except (ValueError, subprocess.CalledProcessError) as exc:
+                error = exc
+        return result, error, output.getvalue()
+
+    def test_already_migrated_host_is_refused_before_anything_is_stopped(self) -> None:
+        docker = RecordingDocker(self.already_migrated_host(), named_volume_report=DIVERGED_REPORT)
+
+        _, error, _ = self.migrate(docker, allow_target_overwrite=False)
+
+        self.assertIsInstance(error, ValueError)
+        self.assertIn("ALLOW_TARGET_OVERWRITE=1", str(error))
+        self.assertEqual([], docker.lifecycle())
+        self.assertTrue(
+            all(docker.containers[name]["State"]["Running"] for name in (DATABASE, *APP_CONTAINERS))
+        )
+
+
+if __name__ == "__main__":
+    _ = unittest.main()
