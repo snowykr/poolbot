@@ -76,7 +76,7 @@ type sessionPendingDiagnostics struct {
 }
 
 func (m *SessionManager) disconnectThenFinishTerminal(guildID string, session *guildSession, generation uint64, conn VoiceConnection, clearQueue bool, allowContinue bool, diagnostics sessionPendingDiagnostics) (*SessionEvent, bool) {
-	m.disconnectVoiceConnection(conn)
+	m.disconnectSessionVoiceConnection(session, conn)
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.sessions[guildID] != session || session.generation != generation {

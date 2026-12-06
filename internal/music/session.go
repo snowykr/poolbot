@@ -146,6 +146,7 @@ type guildSession struct {
 	skipRequested           bool
 	stopRequested           bool
 	queueClearingTeardown   bool
+	voiceTransportFailed    bool
 	previousRequested       bool
 	paused                  bool
 	restartArmed            bool
@@ -156,6 +157,7 @@ type guildSession struct {
 	terminalDiagnostics     sessionPendingDiagnostics
 	queueGeneration         uint64
 	nextQueueItemNumber     uint64
+	selfVoiceLeaves         []*selfVoiceLeave
 }
 
 type sessionPlaybackControl struct {
@@ -234,6 +236,7 @@ func (m *SessionManager) Enqueue(ctx context.Context, guildID string, track Trac
 	session.skipRequested = false
 	session.stopRequested = false
 	session.queueClearingTeardown = false
+	session.voiceTransportFailed = false
 	session.previousRequested = false
 	generation := session.generation
 	session.playing = true
@@ -433,6 +436,9 @@ func (m *SessionManager) playLoop(ctx context.Context, guildID string, session *
 			retryAllowed = m.recoverableRetryPolicy(guildID, track.VoiceChannelID)
 		}
 		recoverableTransportFailure := err != nil && errors.As(err, &recoverable)
+		if recoverableTransportFailure {
+			session.voiceTransportFailed = true
+		}
 		if recoverableTransportFailure && !skipped && !previousRequested && retryAllowed && m.voiceLifecycle != nil && attempt.ResumeAttempt == 0 && finishedTrack != nil {
 			conn := session.takeVoiceConnectionLocked()
 			session.installRetryLocked(*finishedTrack, attempt, recoverable)
@@ -463,7 +469,7 @@ func (m *SessionManager) playLoop(ctx context.Context, guildID string, session *
 				RetryPending:         diagnostics.retryPending,
 			}
 			m.mu.Unlock()
-			m.disconnectVoiceConnection(conn)
+			m.disconnectSessionVoiceConnection(session, conn)
 			m.emitLog(retryLog)
 			continue
 		}
