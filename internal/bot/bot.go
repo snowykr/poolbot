@@ -2111,6 +2111,7 @@ func (b *Bot) initTTSDisgoVoiceManager() error {
 	manager, err := disgovoice.NewManager(
 		voiceSession,
 		selfUserID,
+		disgovoice.WithConnectionOwner(disgovoice.ConnectionOwnerTTS),
 		disgovoice.WithGatewayCloseDiagnosticsObserver(b.logTTSVoiceGatewayCloseDiagnostics),
 		disgovoice.WithLogger(newDisgoLoggerWithVoiceGatewayCloseObserver(b.configuredDiscordLogLevel(), b.logVoiceGatewayCloseDiagnosticsFromDependencyLog)),
 	)

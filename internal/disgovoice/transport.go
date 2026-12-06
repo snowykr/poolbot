@@ -116,6 +116,7 @@ type managerImpl struct {
 	inner         disgovoice.Manager
 	log           *slog.Logger
 	closeObserver GatewayCloseDiagnosticsObserver
+	owner         ConnectionOwner
 	opMu          sync.Mutex
 	targetMu      sync.Mutex
 	targets       map[disgovoice.Gateway]voiceGatewayDiagnosticsTarget
@@ -142,6 +143,14 @@ type ManagerOption func(*managerImpl)
 func WithLogger(log *slog.Logger) ManagerOption {
 	return func(m *managerImpl) {
 		m.log = log
+	}
+}
+
+// WithConnectionOwner labels the manager's transport logs with the feature
+// that owns its connections.
+func WithConnectionOwner(owner ConnectionOwner) ManagerOption {
+	return func(m *managerImpl) {
+		m.owner = owner
 	}
 }
 
@@ -244,6 +253,7 @@ func (m *managerImpl) Join(ctx context.Context, guildID, channelID string, cfg J
 	connection := newTransportConnection(rawConn, parsedGuildID.String(), parsedChannelID.String(), func() {
 		m.forgetGatewayTarget(gateway)
 	})
+	connection.owner = m.owner
 	m.attachGatewayTargetConnection(gateway, connection)
 	return connection, nil
 }
