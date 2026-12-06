@@ -402,9 +402,9 @@ func startPoolBot(cfg *Config, listenerUserID, senderUserID, guildID string) (*i
 	if err != nil {
 		return nil, nil, nil, fmt.Errorf("initialize PoolBot database: %w", err)
 	}
-	if err := db.Migrate(); err != nil {
+	if err := requireMigratedProbeDatabase(context.Background(), db); err != nil {
 		_ = db.Close()
-		return nil, nil, nil, fmt.Errorf("run PoolBot migrations: %w", err)
+		return nil, nil, nil, err
 	}
 	ttsState, err := provisionProbeTTSState(db, cfg, listenerUserID, senderUserID, guildID)
 	if err != nil {

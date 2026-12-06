@@ -312,6 +312,8 @@ docker compose run --rm poolbot ffmpeg -hide_banner -encoders | grep libopus
 
 저장소에는 live 실행용 Go test 진입점도 포함되어 있습니다. `TTS_E2E_RUN_LIVE_TEST=true` 와 필요한 Discord/DB/TTS env 가 모두 설정된 상태에서 `go test ./internal/discorde2e -run TestRunLiveDiscordE2EProbe -v` 를 실행하면 실제 Discord E2E probe 를 테스트 형태로 돌릴 수 있습니다. env 가 없으면 이 테스트는 자동으로 skip 됩니다.
 
+probe 는 PoolBot 이 쓰는 DB 를 빌려 쓰기만 하고 마이그레이션은 적용하지 않습니다. 적용되지 않은 마이그레이션이 있으면 실행을 거부하므로, 먼저 현재 빌드의 PoolBot 을 기동해 마이그레이션을 끝낸 뒤 probe 를 실행하세요.
+
 최종 TTS latency 후속 수정(transport drain + delayed speaking)과 해당 검증 요약은 `docs/tts-latency-followup-verification.md` 에 문서화되어 있습니다.
 
 ## PostgreSQL 데이터베이스 관리

@@ -216,6 +216,48 @@ func (d *Database) Migrate() error {
 	return nil
 }
 
+// PendingMigrationVersions lists the embedded migrations the database has not applied, without changing it.
+func (d *Database) PendingMigrationVersions(ctx context.Context) ([]int, error) {
+	migrations, err := loadEmbeddedMigrations()
+	if err != nil {
+		return nil, err
+	}
+
+	var historyExists bool
+	if err := d.db.QueryRowContext(ctx, `SELECT to_regclass('public.schema_migrations') IS NOT NULL`).Scan(&historyExists); err != nil {
+		return nil, fmt.Errorf("failed to check migration history existence: %w", err)
+	}
+
+	applied := make(map[int]struct{})
+	if historyExists {
+		rows, err := d.db.QueryContext(ctx, `SELECT version FROM schema_migrations`)
+		if err != nil {
+			return nil, fmt.Errorf("failed to load migration history: %w", err)
+		}
+		defer func() {
+			_ = rows.Close()
+		}()
+		for rows.Next() {
+			var version int
+			if err := rows.Scan(&version); err != nil {
+				return nil, fmt.Errorf("failed to scan migration history: %w", err)
+			}
+			applied[version] = struct{}{}
+		}
+		if err := rows.Err(); err != nil {
+			return nil, fmt.Errorf("failed to iterate migration history: %w", err)
+		}
+	}
+
+	var pending []int
+	for _, migration := range migrations {
+		if _, ok := applied[migration.version]; !ok {
+			pending = append(pending, migration.version)
+		}
+	}
+	return pending, nil
+}
+
 func (s *migrationSession) acquireAdvisoryLock() error {
 	tx, err := s.conn.BeginTx(s.ctx, nil)
 	if err != nil {
