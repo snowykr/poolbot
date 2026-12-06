@@ -123,8 +123,14 @@ func TestGatewayCloseDuringJoinHandshakeIsNotReportedAsRecovered(t *testing.T) {
 		joined <- err
 	}()
 
+	var readyGateway <-chan struct{}
 	select {
-	case <-<-readyWithoutSessionDescription:
+	case readyGateway = <-readyWithoutSessionDescription:
+	case <-time.After(5 * time.Second):
+		t.Fatal("voice gateway was never created during the join handshake")
+	}
+	select {
+	case <-readyGateway:
 	case <-time.After(5 * time.Second):
 		t.Fatal("voice gateway never reached READY during the join handshake")
 	}
