@@ -109,24 +109,24 @@ class NativeDependencySetupTest(unittest.TestCase):
 
     def test_dockerfile_installs_pinned_yt_dlp_wheel_with_uv(self) -> None:
         dockerfile = self.read("Dockerfile")
-        self.assertIn("ARG YTDLP_PYPI_VERSION=2026.8.19", dockerfile)
+        self.assertIn("ARG YTDLP_PYPI_VERSION=2026.12.6", dockerfile)
         self.assertIn(
-            "ARG YTDLP_PYPI_SHA256=1d57897e94c6665a0a6f9bc54b34e584284e32c034ffab3a7df25d8f7b24eedf",
+            "ARG YTDLP_PYPI_SHA256=68889fa4cd4a5fc89487cd0c53bb7e33ec1ec8213df249604a6a6bb7adde1992",
             dockerfile,
         )
-        self.assertIn("ghcr.io/astral-sh/uv:0.10.7", dockerfile)
+        self.assertIn("ghcr.io/astral-sh/uv:0.13.13", dockerfile)
         self.assertNotIn("python3-pip", dockerfile)
         self.assertIn("yt-dlp==%s --hash=sha256:%s", dockerfile)
         self.assertIn("uv venv /opt/yt-dlp --python /usr/bin/python3", dockerfile)
         self.assertIn("uv pip install --python /opt/yt-dlp/bin/python --no-cache --no-deps --require-hashes", dockerfile)
         self.assertIn("yt-dlp --version", dockerfile)
-        self.assertIn("ARG DENO_VERSION=2.5.6", dockerfile)
+        self.assertIn("ARG DENO_VERSION=2.9.8", dockerfile)
         self.assertIn(
-            "ARG DENO_LINUX_X64_SHA256=fd4f6abc1b6a134fa9a4dba56519f1631f44c88e04e4e3e9a8ff5975dfa66e1a",
+            "ARG DENO_LINUX_X64_SHA256=e890975bc2549807bbcc0b584ffafda72cc7c93349dd99c80483dd784f6c4609",
             dockerfile,
         )
         self.assertIn(
-            "ARG DENO_LINUX_ARM64_SHA256=f5e60ae3dfceb61e5e5a41f22129e40a8bc17f6393b59e75d7ca19ceef32d824",
+            "ARG DENO_LINUX_ARM64_SHA256=d49596c20b9788cf8f5d8ddf644103d4bde56ed239753f0bdb92ba9361d51905",
             dockerfile,
         )
         self.assertIn('amd64) DENO_TARGET="x86_64-unknown-linux-gnu"', dockerfile)

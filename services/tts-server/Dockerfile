@@ -20,7 +20,7 @@ RUN apt-get update && \
         ca-certificates \
         ffmpeg && \
     rm -rf /var/lib/apt/lists/*
-COPY --from=ghcr.io/astral-sh/uv:0.10.7 /uv /uvx /usr/local/bin/
+COPY --from=ghcr.io/astral-sh/uv:0.13.13 /uv /uvx /usr/local/bin/
 
 
 COPY services/tts-server/pyproject.toml services/tts-server/uv.lock /app/
