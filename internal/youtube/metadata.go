@@ -344,9 +344,24 @@ func metadataTarget(query string) (string, error) {
 		if isPlaylistURL(trimmed) {
 			return "", ErrPlaylistURLUnsupported
 		}
+		if !isSingleVideoURL(trimmed) {
+			return "", fmt.Errorf("%w: not a single video URL", ErrUnsupportedURL)
+		}
 		return trimmed, nil
 	}
 	return "ytsearch1:" + trimmed, nil
+}
+
+func isSingleVideoURL(raw string) bool {
+	parsed, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil {
+		return false
+	}
+	path := strings.TrimRight(strings.ToLower(parsed.EscapedPath()), "/")
+	if path == "/watch" {
+		return strings.TrimSpace(parsed.Query().Get("v")) != ""
+	}
+	return isYouTubeSingleVideoPath(parsed)
 }
 
 func isPlaylistURL(raw string) bool {
