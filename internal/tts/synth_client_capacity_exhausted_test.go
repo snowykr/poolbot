@@ -144,9 +144,9 @@ func TestSynthClientReadinessDoesNotReportCapacityExhaustion(t *testing.T) {
 	}
 }
 
-func TestSynthClientKeepsCartesiaCapacityResponseInItsProviderEnvelope(t *testing.T) {
-	const cartesiaCapacityBody = `{"code": "provider_unavailable", "error": "cartesia provider is unavailable", "provider": "cartesia", "retryable": true, "upstream_status_class": "transport", "error_class": "provider_unavailable", "error_detail": "cartesia provider is unavailable"}`
-	client := newSynthClientAnsweringForTest(http.StatusServiceUnavailable, cartesiaCapacityBody, nil)
+func TestSynthClientKeepsCartesiaProviderUnavailableOutOfTheCapacityPath(t *testing.T) {
+	const cartesiaUnavailableBody = `{"code": "provider_unavailable", "error": "cartesia provider is unavailable", "provider": "cartesia", "retryable": true, "upstream_status_class": "transport", "error_class": "provider_unavailable", "error_detail": "cartesia provider is unavailable"}`
+	client := newSynthClientAnsweringForTest(http.StatusServiceUnavailable, cartesiaUnavailableBody, nil)
 
 	_, err := client.Synthesize(context.Background(), SynthesizeRequest{Text: "안녕하세요", VoiceKey: VoiceKeyCartesiaHaeun, Speed: 1.0})
 

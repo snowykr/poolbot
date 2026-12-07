@@ -129,7 +129,7 @@ class SynthCapacityResponseTest(unittest.TestCase):
                 self.assertEqual("1", response.headers["retry-after"])
                 self.assertIn("x-poolbot-synth-ms", response.headers)
 
-    def test_full_sidecar_answers_cartesia_voices_with_a_retryable_envelope(
+    def test_full_sidecar_answers_cartesia_voices_with_a_capacity_envelope(
         self,
     ) -> None:
         response = self.synthesize("cartesia-haeun", "/synthesize")
@@ -137,16 +137,18 @@ class SynthCapacityResponseTest(unittest.TestCase):
         self.assertEqual(503, response.status_code)
         self.assertEqual(
             {
-                "code": "provider_unavailable",
-                "error": "cartesia provider is unavailable",
+                "code": "synth_capacity_exhausted",
+                "error": "synthesis capacity exhausted",
                 "provider": "cartesia",
                 "retryable": True,
-                "upstream_status_class": "transport",
-                "error_class": "provider_unavailable",
-                "error_detail": "cartesia provider is unavailable",
+                "upstream_status_class": "none",
+                "error_class": "capacity_exhausted",
+                "error_detail": "synthesis capacity exhausted",
             },
             response.json(),
         )
+        self.assertEqual("1", response.headers["retry-after"])
+        self.assertIn("x-poolbot-synth-ms", response.headers)
 
 
 if __name__ == "__main__":

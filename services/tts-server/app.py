@@ -1441,11 +1441,13 @@ CARTESIA_ERROR_CONTRACTS: Final[dict[str, tuple[int, str, str, bool, str, str]]]
     "provider_unavailable": (503, "cartesia provider is unavailable", "cartesia", True, "http_5xx", "provider_unavailable"),
     "provider_invalid_response": (503, "cartesia provider returned invalid audio", "cartesia", False, "invalid_audio", "provider_invalid_response"),
     "provider_request_rejected": (503, "cartesia provider rejected the request", "cartesia", False, "", "provider_request_rejected"),
+    "synth_capacity_exhausted": (503, "synthesis capacity exhausted", "cartesia", True, "none", "capacity_exhausted"),
 }
 
 
 def cartesia_error_response(
     exc: CartesiaProviderError | LocalConfigurationError,
+    headers: Mapping[str, str] | None = None,
 ) -> FastAPIJSONResponse:
     if isinstance(exc, LocalConfigurationError):
         code = "not_configured"
@@ -1471,6 +1473,7 @@ def cartesia_error_response(
             "error_class": error_class,
             "error_detail": error,
         },
+        headers=headers,
     )
 def cartesia_readiness_error_response(
     code: str,
@@ -1979,15 +1982,20 @@ def synth_capacity_response(
             synth_ms=synth_ms,
         ),
     )
+    headers = {
+        **timing_headers(synth_ms=synth_ms, sidecar_transcode_ms=0),
+        "Retry-After": str(SYNTH_CAPACITY_RETRY_AFTER_SECONDS),
+    }
     if voice_key in CARTESIA_VOICE_KEYS:
         return cartesia_error_response(
             CartesiaProviderError(
-                "provider_unavailable",
-                "cartesia provider is unavailable",
+                "synth_capacity_exhausted",
+                "synthesis capacity exhausted",
                 retryable=True,
-                upstream_status_class="transport",
-                error_class="provider_unavailable",
-            )
+                upstream_status_class="none",
+                error_class="capacity_exhausted",
+            ),
+            headers,
         )
     return JSONResponse(
         status_code=503,
@@ -1995,10 +2003,7 @@ def synth_capacity_response(
             "code": "synth_capacity_exhausted",
             "error": "synthesis capacity exhausted",
         },
-        headers={
-            **timing_headers(synth_ms=synth_ms, sidecar_transcode_ms=0),
-            "Retry-After": str(SYNTH_CAPACITY_RETRY_AFTER_SECONDS),
-        },
+        headers=headers,
     )
 
 

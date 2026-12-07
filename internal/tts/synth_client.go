@@ -305,8 +305,30 @@ func safeStatusBody(code string) string {
 	return string(body)
 }
 
+var cartesiaSynthCapacityContract = cartesiaErrorContract{http.StatusServiceUnavailable, "synthesis capacity exhausted", "cartesia", true, "none", "capacity_exhausted"}
+
+func newCartesiaSynthCapacityError(operation string, resp *http.Response, body []byte, sidecarTranscodeMS int64) (*HTTPStatusError, bool) {
+	envelope, ok := parseCartesiaErrorEnvelope(body)
+	contract := cartesiaSynthCapacityContract
+	if !ok || envelope.Code != synthCodeCapacityExhausted || resp.StatusCode != contract.statusCode ||
+		envelope.Error != contract.error || envelope.Provider != contract.provider || envelope.Retryable != contract.retryable ||
+		envelope.UpstreamStatusClass != contract.upstreamStatusClass || envelope.ErrorClass != contract.errorClass {
+		return nil, false
+	}
+	return &HTTPStatusError{
+		Operation: operation, StatusCode: resp.StatusCode, Body: safeStatusBody(envelope.Code), SidecarTranscodeMS: sidecarTranscodeMS,
+		Code: envelope.Code, Provider: envelope.Provider, Retryable: envelope.Retryable,
+		RetryAfter:          parseSynthCapacityRetryAfter(resp.Header),
+		UpstreamStatusClass: envelope.UpstreamStatusClass, ErrorClass: envelope.ErrorClass,
+		SafeErrorDetail: envelope.ErrorDetail, cartesiaEnvelope: true,
+	}, true
+}
+
 func newSynthHTTPStatusError(operation, voiceKey string, resp *http.Response, body []byte, sidecarTranscodeMS int64) *HTTPStatusError {
 	if IsCartesiaVoice(voiceKey) {
+		if capacityErr, ok := newCartesiaSynthCapacityError(operation, resp, body, sidecarTranscodeMS); ok {
+			return capacityErr
+		}
 		return newCartesiaHTTPStatusError(operation, resp.StatusCode, body, sidecarTranscodeMS)
 	}
 	statusErr := &HTTPStatusError{Operation: operation, StatusCode: resp.StatusCode, Body: string(body), SidecarTranscodeMS: sidecarTranscodeMS}

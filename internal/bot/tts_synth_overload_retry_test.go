@@ -414,7 +414,8 @@ func TestTTSPlaybackFailureScopeForSidecarOverload(t *testing.T) {
 	}{
 		{name: "capacity exhausted", err: ttsSynthCapacityExhaustedErrorForTest("synthesize"), want: ttsPlaybackFailureActionJobScoped},
 		{name: "capacity exhausted wrapped as synth failure", err: fmt.Errorf("%w: %w", errTTSPlaybackSynthFailed, ttsSynthCapacityExhaustedErrorForTest("synthesize-stream")), want: ttsPlaybackFailureActionJobScoped},
-		{name: "cartesia capacity envelope", err: fmt.Errorf("%w: %w", errTTSPlaybackSynthFailed, &tts.HTTPStatusError{Operation: "synthesize", StatusCode: http.StatusServiceUnavailable, Code: "provider_unavailable", Provider: "cartesia", Retryable: true, UpstreamStatusClass: "transport"}), want: ttsPlaybackFailureActionJobScoped},
+		{name: "cartesia capacity envelope", err: fmt.Errorf("%w: %w", errTTSPlaybackSynthFailed, ttsCartesiaCapacityExhaustedErrorForTest(t)), want: ttsPlaybackFailureActionJobScoped},
+		{name: "cartesia provider unavailable envelope", err: fmt.Errorf("%w: %w", errTTSPlaybackSynthFailed, &tts.HTTPStatusError{Operation: "synthesize", StatusCode: http.StatusServiceUnavailable, Code: "provider_unavailable", Provider: "cartesia", Retryable: true, UpstreamStatusClass: "transport"}), want: ttsPlaybackFailureActionJobScoped},
 		{name: "plain 503 synth failure stays terminal", err: fmt.Errorf("%w: %w", errTTSPlaybackSynthFailed, &tts.HTTPStatusError{Operation: "synthesize", StatusCode: http.StatusServiceUnavailable, Body: `{"error": "boom"}`}), want: ttsPlaybackFailureActionTerminalSession},
 		{name: "cancel during the retry wait stays terminal", err: fmt.Errorf("%w: %w", context.Canceled, ttsSynthCapacityExhaustedErrorForTest("synthesize")), want: ttsPlaybackFailureActionTerminalSession},
 	}
