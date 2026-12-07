@@ -199,6 +199,12 @@ CARTESIA_READINESS_CACHE_TTL_SECONDS = 60.0
 CARTESIA_RETRYABLE_FAILURE_CACHE_TTL_SECONDS = 2.0
 CARTESIA_RATE_LIMIT_BACKOFF_INITIAL_SECONDS = 4.0
 CARTESIA_RATE_LIMIT_BACKOFF_MAX_SECONDS = 60.0
+CARTESIA_RATE_LIMIT_BACKOFF_STREAK_AT_MAX = 1 + math.ceil(
+    math.log2(
+        CARTESIA_RATE_LIMIT_BACKOFF_MAX_SECONDS
+        / CARTESIA_RATE_LIMIT_BACKOFF_INITIAL_SECONDS
+    )
+)
 CARTESIA_TIMEOUT = (10.0, 30.0, 30.0, 5.0)
 DEFAULT_HOST = "0.0.0.0"
 DEFAULT_PORT = 8080
@@ -1578,7 +1584,11 @@ class CartesiaReadinessProbe:
     def _remember(self, key_fingerprint: str, readiness: CartesiaReadiness) -> None:
         ready, error_code, upstream_status_class = readiness
         rate_limited = error_code == "rate_limited"
-        self._rate_limit_streak = self._rate_limit_streak + 1 if rate_limited else 0
+        self._rate_limit_streak = (
+            min(self._rate_limit_streak + 1, CARTESIA_RATE_LIMIT_BACKOFF_STREAK_AT_MAX)
+            if rate_limited
+            else 0
+        )
         if rate_limited:
             ttl_seconds = min(
                 CARTESIA_RATE_LIMIT_BACKOFF_MAX_SECONDS,
