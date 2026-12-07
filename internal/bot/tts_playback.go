@@ -22,7 +22,6 @@ const defaultTTSPlaybackVoiceJoinTimeout = 15 * time.Second
 const ttsPlaybackSpeakingLeadDuration = 60 * time.Millisecond
 const ttsPlaybackTerminalSilenceFrameCount = 5
 
-const ttsPlaybackSpeakingStopDwellDuration = 0 * time.Second
 const defaultTTSStreamReadIdleTimeout = 30 * time.Second
 const defaultTTSPlaybackTransportDrainTimeout = 500 * time.Millisecond
 
@@ -35,8 +34,6 @@ var ttsPlaybackFrameWait = waitForTTSPlaybackFrame
 var ttsPlaybackFrameWaitMu sync.RWMutex
 var ttsPlaybackFirstSendTimeout = defaultTTSPlaybackFirstSendTimeout
 var ttsPlaybackFirstSendTimeoutMu sync.RWMutex
-var ttsPlaybackSpeakingBoundaryWait = waitForTTSPlaybackFrame
-var ttsPlaybackSpeakingBoundaryWaitMu sync.RWMutex
 var ttsPlaybackVoiceJoinTimeout = defaultTTSPlaybackVoiceJoinTimeout
 var ttsPlaybackVoiceJoinTimeoutMu sync.RWMutex
 var ttsPlaybackPacingNow = time.Now
@@ -52,12 +49,6 @@ func currentTTSPlaybackFirstSendTimeout() time.Duration {
 	ttsPlaybackFirstSendTimeoutMu.RLock()
 	defer ttsPlaybackFirstSendTimeoutMu.RUnlock()
 	return ttsPlaybackFirstSendTimeout
-}
-
-func currentTTSPlaybackSpeakingBoundaryWait() func(context.Context, time.Duration) error {
-	ttsPlaybackSpeakingBoundaryWaitMu.RLock()
-	defer ttsPlaybackSpeakingBoundaryWaitMu.RUnlock()
-	return ttsPlaybackSpeakingBoundaryWait
 }
 
 func currentTTSPlaybackPacingNow() time.Time {
@@ -1322,9 +1313,6 @@ func finalizeTTSPlaybackSpeakingCycle(ctx context.Context, conn voiceConnection,
 		}
 	}
 	*speakingEnabled = false
-	if err := currentTTSPlaybackSpeakingBoundaryWait()(ctx, ttsPlaybackSpeakingStopDwellDuration); err != nil {
-		return connectionReusable, err
-	}
 	return connectionReusable, nil
 }
 

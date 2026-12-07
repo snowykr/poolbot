@@ -311,7 +311,9 @@ GitHub Actions CI(`.github/workflows/ci.yml`)는 pull request(열기·새 커밋
 
 probe 는 PoolBot 이 쓰는 DB 를 빌려 쓰기만 하고 마이그레이션은 적용하지 않습니다. 적용되지 않은 마이그레이션이 있으면 실행을 거부하므로, 먼저 현재 빌드의 PoolBot 을 기동해 마이그레이션을 끝낸 뒤 probe 를 실행하세요.
 
-최종 TTS latency 후속 수정(transport drain + delayed speaking)과 해당 검증 요약은 `docs/tts-latency-followup-verification.md` 에 문서화되어 있습니다.
+TTS 재생이 끝나면, 대기 중인 Opus 프레임을 보고하는 전송 계층에서만 그 backlog 가 비기를 기다립니다. Disgo 직접 전송에는 이 backlog 가 없습니다. 이후 20 ms 간격으로 종료용 무음 Opus 프레임을 5개 전송하고, 재생 계층이 speaking 상태를 제어하는 경우 `Speaking(false)` 호출이 반환되면 별도 대기 없이 다음 재생으로 넘어갑니다. Disgo 직접 전송의 일반 음성은 첫 Opus 전송 시 speaking 을 켜지만, 명시적 사전 신호를 요청하는 전송 계층(Disgo 포함)에서 gTTS 는 `Speaking(true)` 를 호출하고 60 ms 뒤에 첫 오디오 프레임을 보냅니다. 이 순서는 송신 측 기준이며 Discord 원격 UI 갱신 시점을 보장하지 않습니다.
+
+TTS latency 후속 수정과 검증 요약은 `docs/tts-latency-followup-verification.md` 에 문서화되어 있습니다.
 
 ## PostgreSQL 데이터베이스 관리
 
