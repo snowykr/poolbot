@@ -37,6 +37,29 @@ func requireMusicCapacity(t *testing.T, b *Bot, accepted, active, guilds int) {
 	if lanes.accepted != accepted || len(lanes.active) != active || len(lanes.lanes) != guilds {
 		t.Fatalf("music capacity = accepted:%d active:%d guilds:%d, want %d/%d/%d", lanes.accepted, len(lanes.active), len(lanes.lanes), accepted, active, guilds)
 	}
+	if lanes.accepted > maxMusicGuildWorkAccepted || len(lanes.active) > maxMusicGuildWorkActive || len(lanes.lanes) > maxMusicGuildWorkOwners {
+		t.Fatal("music capacity exceeded its live, execution, or lane-owner bound")
+	}
+	live := 0
+	for guildID, lane := range lanes.lanes {
+		live += len(lane.slots)
+		if len(lane.slots)+len(lane.notices) > maxMusicGuildWorkDepth {
+			t.Fatalf("guild %s exceeded live plus notification depth", guildID)
+		}
+		for _, slot := range lane.slots {
+			if slot.released {
+				t.Fatalf("released slot remained live in guild %s", guildID)
+			}
+		}
+		for _, slot := range lane.notices {
+			if !slot.released || slot.running || slot.work == nil {
+				t.Fatalf("guild %s notification retained live or execution ownership", guildID)
+			}
+		}
+	}
+	if live != lanes.accepted {
+		t.Fatalf("live slots = %d, accepted accounting = %d", live, lanes.accepted)
+	}
 }
 
 func requireMusicCapacityRecovered(t *testing.T, b *Bot) {
@@ -434,6 +457,7 @@ func TestMusicGuildWorkCanceledResponseRemainsTrackedBehindReservation(t *testin
 				if ran.Load() || !answering.Load() || answered.Load() {
 					t.Fatal("canceled response did not reach its blocked notification callback")
 				}
+				requireMusicCapacity(t, b, 0, 0, 1)
 				b.backgroundWork.mu.Lock()
 				idle := b.backgroundWork.idle
 				running := b.backgroundWork.running
@@ -458,6 +482,60 @@ func TestMusicGuildWorkCanceledResponseRemainsTrackedBehindReservation(t *testin
 			})
 		})
 	}
+}
+
+func TestMusicGuildWorkCanceledNotificationsHaveBoundedLaneOwnership(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		b := newTestBot()
+		t.Cleanup(b.Stop)
+		release, unblock := musicCapacityBarrier(t)
+		var runs atomic.Int32
+		var answers atomic.Int32
+		for index := range maxMusicGuildWorkOwners {
+			guildID := fmt.Sprintf("notifying-%d", index)
+			reserveMusicCapacitySlot(t, b, guildID)
+			reserveMusicCapacitySlot(t, b, guildID).start(musicGuildWork{
+				run: func(context.Context) { runs.Add(1) },
+				abandoned: func(reason error) {
+					if !errors.Is(reason, errMusicRequestStopped) {
+						t.Errorf("notification reason = %v, want stopped", reason)
+					}
+					<-release
+					answers.Add(1)
+				},
+			})
+			synctest.Wait()
+			b.cancelMusicGuildWorkForStop(guildID)
+			synctest.Wait()
+			requireMusicCapacity(t, b, 0, 0, index+1)
+		}
+		if slot, ok := b.reserveMusicGuildWork("owner-overflow"); ok || slot != nil {
+			t.Fatal("new guild exceeded the notification lane-owner bound despite zero live admission")
+		}
+		b.backgroundWork.mu.Lock()
+		workers := b.backgroundWork.running
+		b.backgroundWork.mu.Unlock()
+		if workers != maxMusicGuildWorkOwners || runs.Load() != 0 || answers.Load() != 0 {
+			t.Fatalf("blocked notification ownership = workers:%d runs:%d answers:%d", workers, runs.Load(), answers.Load())
+		}
+		for range maxMusicGuildWorkDepth - 1 {
+			reserveMusicCapacitySlot(t, b, "notifying-0")
+		}
+		if slot, ok := b.reserveMusicGuildWork("notifying-0"); ok || slot != nil {
+			t.Fatal("existing guild exceeded live-slot plus pending-notification depth")
+		}
+		b.cancelMusicGuildWorkForStop("notifying-0")
+		synctest.Wait()
+		requireMusicCapacity(t, b, 0, 0, maxMusicGuildWorkOwners)
+		unblock()
+		synctest.Wait()
+		waitForBackgroundWork(t, b)
+		if runs.Load() != 0 || answers.Load() != maxMusicGuildWorkOwners {
+			t.Fatal("bounded cancellation notifications did not finish exactly once")
+		}
+		requireMusicCapacity(t, b, 0, 0, 0)
+		requireMusicCapacityRecovered(t, b)
+	})
 }
 
 func TestMusicGuildWorkRefusedDrainReleasesRuntimeCapacity(t *testing.T) {

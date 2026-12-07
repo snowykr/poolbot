@@ -87,15 +87,20 @@ func TestMusicPanelSearchConfirmQueuedBeforePanelReplacementGetsStaleReply(t *te
 
 func TestMusicPanelKeywordChangeRestoresResultsWhenItNeverRuns(t *testing.T) {
 	tests := []struct {
-		name      string
-		interrupt func(t *testing.T, f *musicGuildOrderFixture)
+		name         string
+		interrupt    func(t *testing.T, f *musicGuildOrderFixture)
+		wantRestored bool
+		wantMessage  string
 	}{
 		{
-			name:      "cancelled by stop",
-			interrupt: func(_ *testing.T, f *musicGuildOrderFixture) { f.pressStop() },
+			name:        "cancelled by stop",
+			interrupt:   func(_ *testing.T, f *musicGuildOrderFixture) { f.pressStop() },
+			wantMessage: musicStoppedRequestTestMessage,
 		},
 		{
-			name: "refused by shutdown",
+			name:         "refused by shutdown",
+			wantRestored: true,
+			wantMessage:  musicShutdownMessage,
 			interrupt: func(t *testing.T, f *musicGuildOrderFixture) {
 				stopped := make(chan struct{})
 				go func() {
@@ -121,8 +126,21 @@ func TestMusicPanelKeywordChangeRestoresResultsWhenItNeverRuns(t *testing.T) {
 			f.releaseLookup()
 			waitForBackgroundWork(t, f.bot)
 
-			if stored := f.bot.musicPanelSearchSession(session.id); stored == nil || stored.keyword != "first" {
-				t.Fatalf("search session after an abandoned keyword change = %+v, want the existing results kept", stored)
+			stored := f.bot.musicPanelSearchSession(session.id)
+			if test.wantRestored {
+				if stored == nil || stored.keyword != "first" {
+					t.Fatalf("search session after a refused keyword change = %+v, want the existing results kept", stored)
+				}
+			} else if stored != nil {
+				t.Fatalf("search session after Stop = %+v, want no restored results", stored)
+			}
+			answers := drainMusicFollowUps(f.followUps)
+			if len(answers) != 1 {
+				t.Fatalf("abandoned keyword change answers = %+v, want exactly one", answers)
+			}
+			requireMusicErrorSpec(t, answers[0], test.wantMessage)
+			if len(answers[0].Components) != 0 {
+				t.Fatalf("abandoned keyword change controls = %+v, want none", answers[0].Components)
 			}
 			if _, _, lookups := f.snapshot(); slices.Contains(lookups, "jazz") {
 				t.Fatalf("lookups = %v, want the abandoned keyword change not to search", lookups)

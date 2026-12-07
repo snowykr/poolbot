@@ -2,7 +2,10 @@ package bot
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"slices"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 
@@ -137,6 +140,95 @@ func TestMusicStopCancelsRequestsReservedBeforeIt(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestMusicStopReleasesQueuedCapacityBeforeActiveCallbackSettles(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		b := newTestBot()
+		t.Cleanup(b.Stop)
+		release, unblock := musicCapacityBarrier(t)
+		active := reserveMusicCapacitySlot(t, b, "stopped")
+		var activeSettled atomic.Bool
+		active.start(musicGuildWork{run: func(ctx context.Context) {
+			<-ctx.Done()
+			<-release
+			activeSettled.Store(true)
+		}})
+		synctest.Wait()
+
+		var canceledRuns atomic.Int32
+		reasons := make(chan error, maxMusicGuildWorkDepth-1)
+		var canceled []*musicGuildWorkSlot
+		for range maxMusicGuildWorkDepth - 1 {
+			slot := reserveMusicCapacitySlot(t, b, "stopped")
+			canceled = append(canceled, slot)
+			slot.start(musicGuildWork{
+				run:       func(context.Context) { canceledRuns.Add(1) },
+				abandoned: func(reason error) { reasons <- reason },
+			})
+		}
+		var reserved []*musicGuildWorkSlot
+		for index := maxMusicGuildWorkDepth; index < maxMusicGuildWorkAccepted; index++ {
+			reserved = append(reserved, reserveMusicCapacitySlot(t, b, fmt.Sprintf("reserved-%d", index)))
+		}
+		requireMusicCapacity(t, b, maxMusicGuildWorkAccepted, 1, len(reserved)+1)
+		if slot, ok := b.reserveMusicGuildWork("overflow"); ok || slot != nil {
+			t.Fatal("full runtime admitted another request")
+		}
+
+		if !b.cancelMusicGuildWorkForStop("stopped") {
+			t.Fatal("stop did not find the active guild")
+		}
+		requireMusicCapacity(t, b, len(reserved)+1, 1, len(reserved)+1)
+		b.musicGuildWork.mu.Lock()
+		lane := b.musicGuildWork.lanes["stopped"]
+		detached := len(lane.slots) == 1 && lane.slots[0] == active && len(lane.notices) == len(canceled)
+		for _, slot := range canceled {
+			detached = detached && slot.released && !slot.running
+		}
+		b.musicGuildWork.mu.Unlock()
+		if !detached {
+			t.Fatal("stop did not detach exactly the nonrunning slots and their live admission")
+		}
+		if slot, ok := b.reserveMusicGuildWork("stopped"); ok || slot != nil {
+			t.Fatal("guild depth ignored its pending cancellation notifications")
+		}
+		for _, slot := range canceled {
+			slot.cancelUnlessStarted()
+			slot.cancel(errMusicRequestStopped)
+		}
+		synctest.Wait()
+		var unrelatedRan atomic.Bool
+		reserveMusicCapacitySlot(t, b, "unrelated").start(musicGuildWork{run: func(context.Context) { unrelatedRan.Store(true) }})
+		synctest.Wait()
+		if !unrelatedRan.Load() || activeSettled.Load() || canceledRuns.Load() != 0 || len(reasons) != 0 {
+			t.Fatal("unrelated admission waited for canceled active work, or canceled work escaped its drain")
+		}
+		requireMusicCapacity(t, b, len(reserved)+1, 1, len(reserved)+1)
+
+		var replacements []*musicGuildWorkSlot
+		for index := range len(canceled) {
+			replacements = append(replacements, reserveMusicCapacitySlot(t, b, fmt.Sprintf("replacement-%d", index)))
+		}
+		if slot, ok := b.reserveMusicGuildWork("overflow"); ok || slot != nil {
+			t.Fatal("repeated cancellation released admission more than once")
+		}
+		for _, slot := range append(reserved, replacements...) {
+			slot.cancelUnlessStarted()
+		}
+		unblock()
+		synctest.Wait()
+		if !activeSettled.Load() || canceledRuns.Load() != 0 || len(reasons) != len(canceled) {
+			t.Fatal("canceled FIFO callbacks ran or failed to notify exactly once")
+		}
+		for range canceled {
+			if reason := <-reasons; !errors.Is(reason, errMusicRequestStopped) {
+				t.Fatalf("cancellation reason = %v, want stopped", reason)
+			}
+		}
+		requireMusicCapacity(t, b, 0, 0, 0)
+		requireMusicCapacityRecovered(t, b)
+	})
 }
 
 func TestMusicStopDuringEnqueueStopsTheTrackItRacedWith(t *testing.T) {
