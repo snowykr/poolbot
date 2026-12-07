@@ -109,9 +109,9 @@ native-deps:
 	@echo "Native dependencies installed"
 
 native-deps-verify:
-	@echo "Verifying native dependency setup wiring..."
+	@echo "Running libdave installer regression checks..."
 	@$(PYTHON) -m unittest scripts.test_native_dependency_setup scripts.test_install_libdave_extraction
-	@echo "Native dependency setup wiring verified"
+	@echo "libdave installer regression checks passed"
 
 deps: native-deps
 	@echo "Downloading Go dependencies..."

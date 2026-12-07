@@ -58,7 +58,7 @@ jobs:
             zip \
             unzip
 
-      - name: Verify native dependency setup wiring
+      - name: Run libdave installer regression checks
         run: make native-deps-verify
         env:
           PYTHON: uv run --no-project python
