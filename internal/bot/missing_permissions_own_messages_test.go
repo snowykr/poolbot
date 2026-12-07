@@ -53,7 +53,7 @@ func (m mixedAuthorBatch) assertOnlyOwnMessageWasTriedAfterTheDenial(t *testing.
 }
 
 func TestInactivePurgeStillDeletesItsOwnMessageWithoutManageMessages(t *testing.T) {
-	harness := newInactivePurgeHarness(t)
+	harness, _, _ := newInactivePurgePermissionHarness(t)
 	b := harness.bot
 	batch := newMixedAuthorBatch(harness.armedAt)
 	b.fetchChannelMessagesPageFn = func(string, string) ([]*discordMessage, error) {
@@ -96,13 +96,27 @@ func TestOverdueTimerBackfillStillDeletesItsOwnMessageWithoutManageMessages(t *t
 		return batch.messages, nil
 	}
 	recorded := batch.recordDeletesWithoutManageMessages(b)
+	writes := 0
+	b.recordCleanupPermissionDenialFn = func(_ context.Context, guildID, channelID string, _ int64, observed int, retryAt time.Time) (*models.Channel, error) {
+		batch.assertOnlyOwnMessageWasTriedAfterTheDenial(t, recorded)
+		writes++
+		if observed != 0 || !retryAt.Equal(now.Add(computeTimerRetryDelay(0))) {
+			t.Fatalf("unexpected first denial: attempts=%d retryAt=%v", observed, retryAt)
+		}
+		updated := enabledTimerConfig(guildID, channelID)
+		updated.DeniedAttempts = 1
+		updated.DeniedRetryAt = &retryAt
+		return updated, nil
+	}
 
 	outcome := b.runTimerQueueRecovery(context.Background(), "guild-1", "channel-1")
 
 	if outcome != timerQueueRecoveryRetryAfterBackoff {
 		t.Fatalf("recovery outcome = %v, want a recheck after backoff", outcome)
 	}
-	batch.assertOnlyOwnMessageWasTriedAfterTheDenial(t, recorded)
+	if writes != 1 {
+		t.Fatalf("denial writes = %d, want one after own-message deletion", writes)
+	}
 }
 
 func TestImmediateCleanupStillDeletesItsOwnMessageWithoutManageMessages(t *testing.T) {
