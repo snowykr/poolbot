@@ -2,6 +2,7 @@ package bot
 
 import (
 	"context"
+	"slices"
 	"sync"
 	"testing"
 
@@ -50,6 +51,37 @@ func TestMusicPanelSearchConfirmReturnsWhileEnqueueIsBlocked(t *testing.T) {
 	release()
 	waitForBackgroundWork(t, f.bot)
 
+	results := drainMusicFollowUps(f.followUps)
+	if len(results) != 1 || len(results[0].Embeds) != 1 || results[0].Embeds[0].Title != "🎵 대기열 추가" {
+		t.Fatalf("confirm results = %+v, want one queued confirmation", results)
+	}
+}
+
+func TestMusicPanelSearchConfirmQueuedBehindGuildWorkStillEnqueues(t *testing.T) {
+	f := newMusicGuildOrderFixture(t)
+	session := f.storeSearchSession()
+	f.postURL(1)
+	requireSignal(t, f.lookupStarted, "first metadata lookup to block the guild lane")
+
+	f.bot.handleMusicPanelComponent(f.interactionHandle(), musicPanelComponentData{CustomID: musicPanelSearchConfirmPrefix + session.id, MessageID: session.messageID})
+
+	if stored := f.bot.musicPanelSearchSession(session.id); stored != nil {
+		t.Fatalf("search session after confirm admission = %+v, want it consumed", stored)
+	}
+	if enqueued, _, _ := f.snapshot(); len(enqueued) != 0 {
+		t.Fatalf("enqueued while the guild lane was blocked = %v, want none", enqueued)
+	}
+	if early := drainMusicFollowUps(f.followUps); len(early) != 0 {
+		t.Fatalf("confirm completed while the guild lane was blocked: %+v", early)
+	}
+
+	f.releaseLookup()
+	waitForBackgroundWork(t, f.bot)
+
+	wantEnqueued := []string{musicGuildOrderTrackURL(1), session.results[session.selectedIndex].URL}
+	if enqueued, _, _ := f.snapshot(); !slices.Equal(enqueued, wantEnqueued) {
+		t.Fatalf("enqueued = %v, want %v in arrival order", enqueued, wantEnqueued)
+	}
 	results := drainMusicFollowUps(f.followUps)
 	if len(results) != 1 || len(results[0].Embeds) != 1 || results[0].Embeds[0].Title != "🎵 대기열 추가" {
 		t.Fatalf("confirm results = %+v, want one queued confirmation", results)

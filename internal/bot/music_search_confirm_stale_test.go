@@ -41,6 +41,50 @@ func TestMusicPanelSearchConfirmBehindKeywordChangeGetsStaleReply(t *testing.T) 
 	requireMusicErrorSpec(t, responses[0].spec, stale.Embeds[0].Description)
 }
 
+func TestMusicPanelSearchConfirmQueuedBeforePanelReplacementGetsStaleReply(t *testing.T) {
+	f := newMusicGuildOrderFixture(t)
+	session := f.storeSearchSession()
+	f.postURL(1)
+	requireSignal(t, f.lookupStarted, "first metadata lookup to block the guild lane")
+
+	handle := f.interactionHandle()
+	var responses []discordMessageSpec
+	handle.respondMessageSpecFn = func(spec discordMessageSpec, responseType commandInteractionResponseType) error {
+		if responseType != commandInteractionResponseUpdateMessage {
+			t.Errorf("confirm response type = %s, want update message", responseType)
+		}
+		responses = append(responses, spec)
+		return nil
+	}
+	f.bot.handleMusicPanelComponent(handle, musicPanelComponentData{CustomID: musicPanelSearchConfirmPrefix + session.id, MessageID: session.messageID})
+
+	if len(responses) != 1 || len(responses[0].Embeds) != 1 || responses[0].Embeds[0].Title != "🎵 대기열 등록 중" {
+		t.Fatalf("confirm responses = %+v, want one loading acknowledgement", responses)
+	}
+	if stored := f.bot.musicPanelSearchSession(session.id); stored != nil {
+		t.Fatalf("search session after confirm admission = %+v, want it consumed", stored)
+	}
+	if early := drainMusicFollowUps(f.followUps); len(early) != 0 {
+		t.Fatalf("confirm completed while the guild lane was blocked: %+v", early)
+	}
+
+	f.panelID = "replacement-panel"
+	f.releaseLookup()
+	waitForBackgroundWork(t, f.bot)
+
+	if enqueued, _, _ := f.snapshot(); !slices.Equal(enqueued, []string{musicGuildOrderTrackURL(1)}) {
+		t.Fatalf("enqueued = %v, want only the earlier URL and no stale search selection", enqueued)
+	}
+	results := drainMusicFollowUps(f.followUps)
+	if len(results) != 1 {
+		t.Fatalf("confirm results = %+v, want one stale update", results)
+	}
+	requireMusicErrorSpec(t, results[0], renderMusicPanelSearchStaleMessage().Embeds[0].Description)
+	if len(results[0].Components) != 0 {
+		t.Fatalf("stale result components = %+v, want no search controls", results[0].Components)
+	}
+}
+
 func TestMusicPanelKeywordChangeRestoresResultsWhenItNeverRuns(t *testing.T) {
 	tests := []struct {
 		name      string

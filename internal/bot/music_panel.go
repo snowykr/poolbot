@@ -1013,6 +1013,12 @@ func (b *Bot) handleMusicPanelSearchConfirm(handle commandInteractionHandle, dat
 }
 
 func (b *Bot) enqueueMusicPanelSearchSelection(requestCtx context.Context, handle commandInteractionHandle, session *musicPanelSearchSession, userID string, selected music.Track) {
+	if !b.validMusicPanelSearchSession(handle, session) {
+		if _, updateErr := handle.updateOriginalResponse(renderMusicPanelSearchStaleMessage()); updateErr != nil {
+			b.logMusicPanelInteractionFailure("confirm_stale_update", handle, session, updateErr)
+		}
+		return
+	}
 	voiceChannelID := b.currentMusicUserVoiceChannelID(handle.guildID, userID)
 	if voiceChannelID == "" {
 		if _, updateErr := handle.updateOriginalResponse(musicPanelMissingVoiceMessageSpec()); updateErr != nil {
