@@ -195,7 +195,7 @@ func NewManager(session Session, selfUserID string, options ...ManagerOption) (M
 	if manager.log != nil {
 		disgoOptions = append(disgoOptions, disgovoice.WithLogger(manager.log))
 	}
-	manager.inner = disgovoice.NewManager(stateUpdate, userID, disgoOptions...)
+	manager.inner = disgovoice.NewManager(recordJoinCleanupLeaveSend(stateUpdate), userID, disgoOptions...)
 	return manager, nil
 }
 
@@ -257,8 +257,8 @@ func (m *managerImpl) Join(ctx context.Context, guildID, channelID string, cfg J
 		enteredChannelID := rawConn.ChannelID()
 		closeCtx, cancel := joinTeardownContext(ctx)
 		defer cancel()
-		rawConn.Close(closeCtx)
-		if enteredChannelID != nil {
+		cleanupLeaveDelivered := closeFailedJoin(closeCtx, rawConn)
+		if enteredChannelID != nil && cleanupLeaveDelivered {
 			return nil, &JoinCleanupLeaveError{ChannelID: enteredChannelID.String(), Err: err}
 		}
 		return nil, err
