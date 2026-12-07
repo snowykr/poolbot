@@ -1127,7 +1127,7 @@ func TestNextPendingMessageExpiryDueAtQuery(t *testing.T) {
 			{channel: "empty-retrying-channel", retry: time.Minute},
 		} {
 			config := &models.ChannelConfig{GuildID: "guild-1", ChannelID: fixture.channel, Enabled: true, Option: "timer", Interval: 600}
-			if err := db.ReplaceTimerConfigAndRequeueMessageExpiries(config); err != nil {
+			if err := db.ReplaceTimerConfigAndRequeueMessageExpiries(t.Context(), config); err != nil {
 				t.Fatalf("configure timer: %v", err)
 			}
 			if fixture.retry > 0 {
@@ -1162,7 +1162,7 @@ func TestTimerMessageExpiriesRespectCleanupPermissionHold(t *testing.T) {
 			const guildID, channelID, healthyChannelID = "guild-1", "channel-1", "healthy"
 			for _, id := range []string{channelID, healthyChannelID} {
 				config := &models.ChannelConfig{GuildID: guildID, ChannelID: id, Enabled: true, Option: "timer", Interval: 600}
-				if err := db.ReplaceTimerConfigAndRequeueMessageExpiries(config); err != nil {
+				if err := db.ReplaceTimerConfigAndRequeueMessageExpiries(t.Context(), config); err != nil {
 					t.Fatalf("configure timer: %v", err)
 				}
 			}

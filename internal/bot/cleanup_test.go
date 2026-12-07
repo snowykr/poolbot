@@ -649,7 +649,7 @@ func TestModeSwitchReplacesExistingCleanupTask(t *testing.T) {
 		return &models.Channel{GuildID: guildID, ChannelID: channelID, Enabled: true, Option: CleanupModeTimer, Interval: 600}, nil
 	}
 
-	if err := b.applyAutoCleanupConfigTarget(newCleanupChannelTarget(channel), CleanupModeTimer, 600); err != nil {
+	if err := b.applyAutoCleanupConfigTarget(t.Context(), newCleanupChannelTarget(channel), CleanupModeTimer, 600); err != nil {
 		t.Fatalf("applyAutoCleanupConfig returned error: %v", err)
 	}
 	if cancelled != 1 {
@@ -4106,7 +4106,7 @@ func TestApplyAutoCleanupConfigDoesNotRegisterRuntimeAfterStop(t *testing.T) {
 			b.Stop()
 
 			channel := &discordChannel{ID: "channel-1", GuildID: "guild-1", Name: "room"}
-			if err := b.applyAutoCleanupConfigTarget(newCleanupChannelTarget(channel), test.mode, test.interval); err != nil {
+			if err := b.applyAutoCleanupConfigTarget(t.Context(), newCleanupChannelTarget(channel), test.mode, test.interval); err != nil {
 				t.Fatalf("applyAutoCleanupConfig returned error: %v", err)
 			}
 
@@ -4144,7 +4144,7 @@ func TestApplyAutoCleanupConfigReusesNormalizedInactiveTimestamp(t *testing.T) {
 		return nil
 	}
 
-	if err := b.applyAutoCleanupConfigTarget(newCleanupChannelTarget(channel), CleanupModeInactive, 300); err != nil {
+	if err := b.applyAutoCleanupConfigTarget(t.Context(), newCleanupChannelTarget(channel), CleanupModeInactive, 300); err != nil {
 		t.Fatalf("applyAutoCleanupConfig returned error: %v", err)
 	}
 	if armedAt == nil {

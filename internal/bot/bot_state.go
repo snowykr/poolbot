@@ -81,6 +81,8 @@ type Bot struct {
 	fatalOnce                        sync.Once
 	stopOnce                         sync.Once
 	backgroundWork                   backgroundWork
+	cleanupSetupPermissionSlots      chan struct{}
+	cleanupSetupPermissionSlotsOnce  sync.Once
 	gatewayBootstrap                 gatewayBootstrapState
 	immediateCleanups                immediateCleanupFlights
 	musicGuildWork                   musicGuildWorkLanes

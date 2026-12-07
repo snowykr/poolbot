@@ -196,7 +196,7 @@ func (d *Database) UpsertChannelConfig(config *models.ChannelConfig) error {
 }
 
 // ReplaceChannelConfig replaces a channel cleanup configuration with normalized values.
-func (d *Database) ReplaceChannelConfig(config *models.ChannelConfig, now time.Time) error {
+func (d *Database) ReplaceChannelConfig(ctx context.Context, config *models.ChannelConfig, now time.Time) error {
 	if config == nil {
 		return fmt.Errorf("channel config is nil")
 	}
@@ -204,7 +204,7 @@ func (d *Database) ReplaceChannelConfig(config *models.ChannelConfig, now time.T
 	option := strings.TrimSpace(strings.ToLower(config.Option))
 	normalizedNow := normalizeLastActivityTimestamp(now)
 	if !config.Enabled || option == "off" {
-		if _, err := d.db.Exec(
+		if _, err := d.db.ExecContext(ctx,
 			`DELETE FROM channels WHERE guild_id = $1 AND channel_id = $2`,
 			config.GuildID,
 			config.ChannelID,
@@ -254,7 +254,7 @@ func (d *Database) ReplaceChannelConfig(config *models.ChannelConfig, now time.T
 	`
 
 	var generation int64
-	if err := d.db.QueryRow(query,
+	if err := d.db.QueryRowContext(ctx, query,
 		config.GuildID,
 		config.ChannelID,
 		true,
@@ -274,7 +274,7 @@ func (d *Database) ReplaceChannelConfig(config *models.ChannelConfig, now time.T
 }
 
 // ReplaceTimerConfigAndRequeueMessageExpiries atomically persists a timer config update and requeues active expiry rows.
-func (d *Database) ReplaceTimerConfigAndRequeueMessageExpiries(config *models.ChannelConfig) error {
+func (d *Database) ReplaceTimerConfigAndRequeueMessageExpiries(ctx context.Context, config *models.ChannelConfig) error {
 	if config == nil {
 		return fmt.Errorf("channel config is nil")
 	}
@@ -289,7 +289,7 @@ func (d *Database) ReplaceTimerConfigAndRequeueMessageExpiries(config *models.Ch
 		return fmt.Errorf("timer cleanup interval must be at most %d seconds: %d", models.TimerCleanupMaximumIntervalSeconds, config.Interval)
 	}
 
-	tx, err := d.db.Begin()
+	tx, err := d.db.BeginTx(ctx, nil)
 	if err != nil {
 		return fmt.Errorf("failed to begin atomic timer config requeue transaction: %w", err)
 	}
@@ -320,7 +320,7 @@ func (d *Database) ReplaceTimerConfigAndRequeueMessageExpiries(config *models.Ch
 	`
 
 	var generation int64
-	if err := tx.QueryRow(query,
+	if err := tx.QueryRowContext(ctx, query,
 		config.GuildID,
 		config.ChannelID,
 		true,
@@ -334,7 +334,7 @@ func (d *Database) ReplaceTimerConfigAndRequeueMessageExpiries(config *models.Ch
 		return fmt.Errorf("failed to replace timer config atomically: %w", err)
 	}
 
-	result, err := tx.Exec(`
+	result, err := tx.ExecContext(ctx, `
 		UPDATE message_expiries
 		SET expires_at = created_at + ($3 * interval '1 microsecond'),
 		    available_at = created_at + ($3 * interval '1 microsecond'),

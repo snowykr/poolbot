@@ -11,6 +11,82 @@ import (
 	"poolbot/internal/models"
 )
 
+func TestCanceledCleanupConfigWriteDoesNotReplaceLockedPolicy(t *testing.T) {
+	for _, mode := range []string{"inactive", "timer"} {
+		t.Run(mode, func(t *testing.T) {
+			db := newTestDatabase(t)
+			const guildID, channelID = "guild-1", "channel-1"
+			original := &models.ChannelConfig{GuildID: guildID, ChannelID: channelID, Enabled: true, Option: "inactive", Interval: 600}
+			if err := db.ReplaceChannelConfig(t.Context(), original, time.Now()); err != nil {
+				t.Fatal(err)
+			}
+			before, err := db.GetChannelConfig(guildID, channelID)
+			if err != nil || before == nil {
+				t.Fatalf("read original policy: %+v, %v", before, err)
+			}
+			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+			defer cancel()
+			holder, err := db.db.BeginTx(ctx, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = holder.Rollback() }()
+			if _, err := holder.ExecContext(ctx, `SELECT 1 FROM channels WHERE guild_id = $1 AND channel_id = $2 FOR UPDATE`, guildID, channelID); err != nil {
+				t.Fatal(err)
+			}
+			var holderPID int
+			if err := holder.QueryRowContext(ctx, `SELECT pg_backend_pid()`).Scan(&holderPID); err != nil {
+				t.Fatal(err)
+			}
+			writeCtx, cancelWrite := context.WithCancel(ctx)
+			defer cancelWrite()
+			done := make(chan error, 1)
+			go func() {
+				config := &models.ChannelConfig{GuildID: guildID, ChannelID: channelID, Enabled: true, Option: mode, Interval: 300}
+				if mode == "timer" {
+					done <- db.ReplaceTimerConfigAndRequeueMessageExpiries(writeCtx, config)
+					return
+				}
+				done <- db.ReplaceChannelConfig(writeCtx, config, time.Now())
+			}()
+			ticker := time.NewTicker(10 * time.Millisecond)
+			defer ticker.Stop()
+			for {
+				var blocked bool
+				if err := db.db.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE datname = current_database() AND query LIKE '%INSERT INTO channels%' AND $1 = ANY(pg_blocking_pids(pid)))`, holderPID).Scan(&blocked); err != nil {
+					t.Fatal(err)
+				}
+				if blocked {
+					break
+				}
+				select {
+				case err := <-done:
+					t.Fatalf("write returned before waiting on the held row: %v", err)
+				case <-ctx.Done():
+					t.Fatal("write never waited on the held row")
+				case <-ticker.C:
+				}
+			}
+			cancelWrite()
+			select {
+			case err := <-done:
+				if !errors.Is(err, context.Canceled) {
+					t.Fatalf("blocked write returned %v, want context cancellation", err)
+				}
+			case <-ctx.Done():
+				t.Fatal("canceled write did not return while the row remained locked")
+			}
+			if err := holder.Rollback(); err != nil {
+				t.Fatal(err)
+			}
+			after, err := db.GetChannelConfig(guildID, channelID)
+			if err != nil || after == nil || after.PolicyRevision != before.PolicyRevision || after.ConfigGeneration != before.ConfigGeneration || after.Option != before.Option || after.Interval != before.Interval {
+				t.Fatalf("canceled write changed policy: before=%+v after=%+v err=%v", before, after, err)
+			}
+		})
+	}
+}
+
 func TestChannelPolicyRevisionChangesOnlyOnReconfiguration(t *testing.T) {
 	t.Parallel()
 	const guildID, channelID = "guild-1", "channel-1"
@@ -31,7 +107,7 @@ func TestChannelPolicyRevisionChangesOnlyOnReconfiguration(t *testing.T) {
 		t.Helper()
 
 		config := &models.ChannelConfig{GuildID: guildID, ChannelID: channelID, Enabled: true, Option: "inactive", Interval: interval}
-		if err := db.ReplaceChannelConfig(config, configuredAt); err != nil {
+		if err := db.ReplaceChannelConfig(t.Context(), config, configuredAt); err != nil {
 			t.Fatalf("ReplaceChannelConfig returned error: %v", err)
 		}
 	}
@@ -69,7 +145,7 @@ func TestChannelPolicyRevisionChangesOnlyOnReconfiguration(t *testing.T) {
 		{name: "the inactive interval changes", reconfigure: func() { replaceInactive(600) }},
 		{name: "a timer config replaces it", reconfigure: func() {
 			config := &models.ChannelConfig{GuildID: guildID, ChannelID: channelID, Enabled: true, Option: "timer", Interval: 300}
-			if err := db.ReplaceTimerConfigAndRequeueMessageExpiries(config); err != nil {
+			if err := db.ReplaceTimerConfigAndRequeueMessageExpiries(t.Context(), config); err != nil {
 				t.Fatalf("ReplaceTimerConfigAndRequeueMessageExpiries returned error: %v", err)
 			}
 		}},
@@ -106,7 +182,7 @@ func TestCleanupPermissionDenialPersistsAndSuspendsOnThirdRound(t *testing.T) {
 	const guildID, channelID = "guild-1", "channel-1"
 	activityAt := time.Date(2026, time.March, 11, 16, 0, 0, 0, time.UTC)
 	config := &models.ChannelConfig{GuildID: guildID, ChannelID: channelID, Enabled: true, Option: "inactive", Interval: 300}
-	if err := db.ReplaceChannelConfig(config, activityAt); err != nil {
+	if err := db.ReplaceChannelConfig(t.Context(), config, activityAt); err != nil {
 		t.Fatalf("failed to configure inactive policy: %v", err)
 	}
 	original := mustReadCleanupPolicy(t, db, guildID, channelID)
@@ -239,12 +315,12 @@ func TestCleanupPermissionDenialPreservedUntilPolicyReplacement(t *testing.T) {
 	t.Parallel()
 	for _, replace := range []struct {
 		name string
-		call func(*Database, *models.ChannelConfig, time.Time) error
+		call func(*Database, context.Context, *models.ChannelConfig, time.Time) error
 	}{
 		{name: "inactive replacement", call: (*Database).ReplaceChannelConfig},
-		{name: "atomic timer replacement", call: func(db *Database, c *models.ChannelConfig, _ time.Time) error {
+		{name: "atomic timer replacement", call: func(db *Database, ctx context.Context, c *models.ChannelConfig, _ time.Time) error {
 			c.Option = "timer"
-			return db.ReplaceTimerConfigAndRequeueMessageExpiries(c)
+			return db.ReplaceTimerConfigAndRequeueMessageExpiries(ctx, c)
 		}},
 	} {
 		t.Run(replace.name, func(t *testing.T) {
@@ -283,7 +359,7 @@ func TestCleanupPermissionDenialPreservedUntilPolicyReplacement(t *testing.T) {
 				t.Fatalf("legacy upsert did not preserve policy and activity: %+v", upserted)
 			}
 
-			if err := replace.call(db, config, laterActivity); !errors.Is(err, ErrCleanupPermissionSuspended) {
+			if err := replace.call(db, t.Context(), config, laterActivity); !errors.Is(err, ErrCleanupPermissionSuspended) {
 				t.Fatalf("replacement of suspended policy = %v, want ErrCleanupPermissionSuspended", err)
 			}
 			resumed, err := db.ReactivateCleanupPermissionSuspension(t.Context(), original.GuildID, original.ChannelID, upserted.PolicyRevision, laterActivity)
@@ -295,7 +371,7 @@ func TestCleanupPermissionDenialPreservedUntilPolicyReplacement(t *testing.T) {
 			// Ordinary replacement is still allowed to clear a nonterminal retry.
 			waiting := mustRecordCleanupDenial(t, db, resumed, retryAt)
 			assertCleanupPermissionState(t, waiting, 1, &retryAt, nil)
-			if err := replace.call(db, config, laterActivity); err != nil {
+			if err := replace.call(db, t.Context(), config, laterActivity); err != nil {
 				t.Fatalf("replacement during retry wait failed: %v", err)
 			}
 			fresh := mustReadCleanupPolicy(t, db, original.GuildID, original.ChannelID)
@@ -312,11 +388,11 @@ func TestCleanupPermissionSuspensionGuardsConcurrentReplacement(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
 		mode string
-		call func(*Database, *models.ChannelConfig, time.Time) error
+		call func(*Database, context.Context, *models.ChannelConfig, time.Time) error
 	}{
 		{mode: "inactive", call: (*Database).ReplaceChannelConfig},
-		{mode: "timer", call: func(db *Database, c *models.ChannelConfig, _ time.Time) error {
-			return db.ReplaceTimerConfigAndRequeueMessageExpiries(c)
+		{mode: "timer", call: func(db *Database, ctx context.Context, c *models.ChannelConfig, _ time.Time) error {
+			return db.ReplaceTimerConfigAndRequeueMessageExpiries(ctx, c)
 		}},
 	} {
 		t.Run(tc.mode, func(t *testing.T) {
@@ -362,7 +438,7 @@ func TestCleanupPermissionSuspensionGuardsConcurrentReplacement(t *testing.T) {
 				ConfigGeneration: &generation,
 			}
 			finished := make(chan error, 1)
-			go func() { finished <- tc.call(db, config, now) }()
+			go func() { finished <- tc.call(db, ctx, config, now) }()
 			waitForPostgresBlock(ctx, t, raw, finished, writerPID, holderPID)
 			if err := holder.Commit(); err != nil {
 				t.Fatalf("commit terminal denial: %v", err)
@@ -382,7 +458,7 @@ func TestCleanupPermissionSuspensionGuardsConcurrentReplacement(t *testing.T) {
 			if affected, err := db.DeleteClaimedMessageExpiries(leased); err != nil || affected != 1 {
 				t.Fatalf("original lease did not survive rejected replacement: affected=%d, err=%v", affected, err)
 			}
-			if err := db.ReplaceChannelConfig(&models.ChannelConfig{GuildID: second.GuildID, ChannelID: second.ChannelID, Option: "off"}, now); err != nil {
+			if err := db.ReplaceChannelConfig(t.Context(), &models.ChannelConfig{GuildID: second.GuildID, ChannelID: second.ChannelID, Option: "off"}, now); err != nil {
 				t.Fatalf("explicit disable rejected on a suspended policy: %v", err)
 			}
 			if stored, err := db.GetChannelConfig(second.GuildID, second.ChannelID); err != nil || stored != nil {
