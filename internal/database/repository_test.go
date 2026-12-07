@@ -700,7 +700,7 @@ func TestCartesiaVoiceKeysPersistAcrossUserAndProbeState(t *testing.T) {
 				t.Fatalf("expected probe voice %q, got %+v", testCase.voiceKey, probeVoice)
 			}
 
-			if err := db.RestoreProbeTTSStateIfUnchanged(nil, probeChannel, snapshot, probeVoice, guildID, userID); err != nil {
+			if _, err := db.RestoreProbeTTSStateIfUnchanged(nil, probeChannel, snapshot, probeVoice, guildID, userID); err != nil {
 				t.Fatalf("RestoreProbeTTSStateIfUnchanged returned error: %v", err)
 			}
 			restored, err := db.GetTTSUserVoice(guildID, userID)
@@ -778,7 +778,7 @@ func TestProvisionProbeTTSStateIfUnchangedReturnsPersistedRowsAndRestores(t *tes
 		t.Fatalf("expected probe voice %q, got %+v", tts.VoiceKeyEdgeFemale, probeVoice)
 	}
 
-	if err := db.RestoreProbeTTSStateIfUnchanged(previousChannel, probeChannel, previousVoice, probeVoice, "guild-1", "user-1"); err != nil {
+	if _, err := db.RestoreProbeTTSStateIfUnchanged(previousChannel, probeChannel, previousVoice, probeVoice, "guild-1", "user-1"); err != nil {
 		t.Fatalf("RestoreProbeTTSStateIfUnchanged returned error: %v", err)
 	}
 
@@ -927,7 +927,7 @@ func TestRestoreProbeTTSStateIfUnchangedRestoresPriorStateAtomically(t *testing.
 		t.Fatalf("GetTTSUserVoice returned error for probe state: %v", err)
 	}
 
-	if err := db.RestoreProbeTTSStateIfUnchanged(previousChannel, probeChannel, previousVoice, probeVoice, "guild-1", "user-1"); err != nil {
+	if _, err := db.RestoreProbeTTSStateIfUnchanged(previousChannel, probeChannel, previousVoice, probeVoice, "guild-1", "user-1"); err != nil {
 		t.Fatalf("RestoreProbeTTSStateIfUnchanged returned error: %v", err)
 	}
 
@@ -1001,7 +1001,7 @@ func TestRestoreProbeTTSStateIfUnchangedPreservesConcurrentChannelConfigChange(t
 		t.Fatalf("ReplaceTTSChannelConfig returned error for concurrent live config change: %v", err)
 	}
 
-	if err := db.RestoreProbeTTSStateIfUnchanged(previousChannel, probeChannel, previousVoice, probeVoice, "guild-1", "user-1"); err != nil {
+	if _, err := db.RestoreProbeTTSStateIfUnchanged(previousChannel, probeChannel, previousVoice, probeVoice, "guild-1", "user-1"); err != nil {
 		t.Fatalf("RestoreProbeTTSStateIfUnchanged returned error: %v", err)
 	}
 
@@ -1061,7 +1061,7 @@ func TestRestoreProbeTTSStateIfUnchangedPreservesConcurrentUserVoiceChange(t *te
 		t.Fatalf("UpsertTTSUserVoice returned error for concurrent live voice change: %v", err)
 	}
 
-	if err := db.RestoreProbeTTSStateIfUnchanged(previousChannel, probeChannel, previousVoice, probeVoice, "guild-1", "user-1"); err != nil {
+	if _, err := db.RestoreProbeTTSStateIfUnchanged(previousChannel, probeChannel, previousVoice, probeVoice, "guild-1", "user-1"); err != nil {
 		t.Fatalf("RestoreProbeTTSStateIfUnchanged returned error: %v", err)
 	}
 
@@ -1120,7 +1120,7 @@ func TestRestoreProbeTTSStateIfUnchangedRollsBackWhenVoiceRestoreFails(t *testin
 	brokenPreviousVoice := *previousVoice
 	brokenPreviousVoice.VoiceKey = "   "
 
-	if err := db.RestoreProbeTTSStateIfUnchanged(previousChannel, probeChannel, &brokenPreviousVoice, probeVoice, "guild-1", "user-1"); err == nil {
+	if _, err := db.RestoreProbeTTSStateIfUnchanged(previousChannel, probeChannel, &brokenPreviousVoice, probeVoice, "guild-1", "user-1"); err == nil {
 		t.Fatal("expected RestoreProbeTTSStateIfUnchanged to fail with invalid prior voice snapshot")
 	}
 

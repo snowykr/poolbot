@@ -20,6 +20,8 @@ import (
 
 var errSenderPacketsDropped = errors.New("listener dropped sender-attributed opus packets")
 
+var errProbeTTSStateNotRestored = errors.New("probe TTS state was not restored because the TTS config or listener voice changed during the probe; check the guild's TTS settings")
+
 // Result captures the sender-local and listener-observed timings from a live probe run.
 type Result struct {
 	GuildID                            string               `json:"guild_id"`
@@ -122,7 +124,7 @@ type probeTTSStateStore interface {
 	GetTTSChannelConfig(guildID string) (*models.TTSChannel, error)
 	GetTTSUserVoice(guildID, userID string) (*models.TTSUserVoice, error)
 	ProvisionProbeTTSStateIfUnchanged(previousChannelConfig *models.TTSChannel, previousUserVoice *models.TTSUserVoice, probeChannelConfig *models.TTSChannelConfig, guildID, listenerUserID, voiceKey string) (*models.TTSChannel, *models.TTSUserVoice, error)
-	RestoreProbeTTSStateIfUnchanged(previousChannelConfig, probeChannelConfig *models.TTSChannel, previousUserVoice, probeUserVoice *models.TTSUserVoice, guildID, listenerUserID string) error
+	RestoreProbeTTSStateIfUnchanged(previousChannelConfig, probeChannelConfig *models.TTSChannel, previousUserVoice, probeUserVoice *models.TTSUserVoice, guildID, listenerUserID string) (bool, error)
 }
 
 type probeTTSStateSnapshot struct {
@@ -400,9 +402,9 @@ func startPoolBot(cfg *Config, listenerUserID, senderUserID, guildID string) (*i
 	if err != nil {
 		return nil, nil, nil, fmt.Errorf("initialize PoolBot database: %w", err)
 	}
-	if err := db.Migrate(); err != nil {
+	if err := requireMigratedProbeDatabase(context.Background(), db); err != nil {
 		_ = db.Close()
-		return nil, nil, nil, fmt.Errorf("run PoolBot migrations: %w", err)
+		return nil, nil, nil, err
 	}
 	ttsState, err := provisionProbeTTSState(db, cfg, listenerUserID, senderUserID, guildID)
 	if err != nil {
@@ -492,15 +494,19 @@ func restoreProbeTTSState(store probeTTSStateStore, state *probeTTSStateSnapshot
 	if store == nil || state == nil {
 		return nil
 	}
-	if err := store.RestoreProbeTTSStateIfUnchanged(
+	restored, err := store.RestoreProbeTTSStateIfUnchanged(
 		state.previousChannelConfig,
 		state.probeChannelConfig,
 		state.previousUserVoice,
 		state.probeUserVoice,
 		state.guildID,
 		state.listenerUserID,
-	); err != nil {
+	)
+	if err != nil {
 		return fmt.Errorf("restore probe TTS state: %w", err)
+	}
+	if !restored {
+		return fmt.Errorf("%w: guild %s listener %s", errProbeTTSStateNotRestored, state.guildID, state.listenerUserID)
 	}
 
 	return nil

@@ -6,6 +6,8 @@ const (
 	defaultMaxQueueSize     = 25
 	unlimitedPlaybackTime   = 0
 	unlimitedMusicQueueSize = 0
+
+	defaultStopTeardownEnqueueWait = 20 * time.Second
 )
 
 // SessionOption configures a SessionManager.
@@ -68,5 +70,13 @@ func WithVoiceLifecycle(lifecycle VoiceLifecycle, player TrackPlayer) SessionOpt
 func WithRecoverableRetryPolicy(policy RecoverableRetryPolicy) SessionOption {
 	return func(manager *SessionManager) {
 		manager.recoverableRetryPolicy = policy
+	}
+}
+
+// WithOwnVoiceChannel lets the session tell its own voice departures from
+// external ones by asking where the music bot currently is.
+func WithOwnVoiceChannel(ownVoiceChannel OwnVoiceChannelFunc) SessionOption {
+	return func(manager *SessionManager) {
+		manager.ownVoiceChannelFn = ownVoiceChannel
 	}
 }

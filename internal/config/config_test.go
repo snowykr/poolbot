@@ -121,7 +121,7 @@ func TestLoadAppliesDefaultsForOptionalValues(t *testing.T) {
 	if cfg.DisableTTSAccessStartupReconcile {
 		t.Fatalf("expected TTS access reconcile suppression to default off: %+v", cfg)
 	}
-	if got := cfg.DatabaseDSN(); got != "host=localhost port=5432 user=poolbot password=secret dbname=poolbot sslmode=disable" {
+	if got := cfg.DatabaseDSN(); got != "postgres://poolbot:secret@/?dbname=poolbot&host=localhost&port=5432&sslmode=disable" {
 		t.Fatalf("unexpected DSN %q", got)
 	}
 }

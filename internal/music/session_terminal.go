@@ -1,19 +1,29 @@
 package music
 
 import (
+	"context"
+	"fmt"
 	"strings"
 	"time"
 )
 
 // RequestStop requests guild playback shutdown without waiting for disconnect completion.
 func (m *SessionManager) RequestStop(guildID string) bool {
-	_, stopped := m.requestStopIntent(guildID)
+	_, stopped := m.requestStopIntent(guildID, false)
+	return stopped
+}
+
+// RequestStopAfterObservedVoiceLeave is RequestStop for a stop caused by the
+// music bot having already left its voice channel, so the teardown that
+// follows produces no further leave of its own.
+func (m *SessionManager) RequestStopAfterObservedVoiceLeave(guildID string) bool {
+	_, stopped := m.requestStopIntent(guildID, true)
 	return stopped
 }
 
 // Stop cancels guild playback, clears the pending queue, and waits for completion.
 func (m *SessionManager) Stop(guildID string) bool {
-	done, stopped := m.requestStopIntent(guildID)
+	done, stopped := m.requestStopIntent(guildID, false)
 	if !stopped {
 		return false
 	}
@@ -21,7 +31,7 @@ func (m *SessionManager) Stop(guildID string) bool {
 	return true
 }
 
-func (m *SessionManager) requestStopIntent(guildID string) (<-chan struct{}, bool) {
+func (m *SessionManager) requestStopIntent(guildID string, voiceLeaveObserved bool) (<-chan struct{}, bool) {
 	if m == nil {
 		return nil, false
 	}
@@ -37,6 +47,9 @@ func (m *SessionManager) requestStopIntent(guildID string) (<-chan struct{}, boo
 		return nil, false
 	}
 	activeDone := session.activeDoneLocked()
+	if voiceLeaveObserved {
+		session.voiceLeaveObserved = true
+	}
 	if !session.hasActiveStopWorkLocked(activeDone) && !session.hasPendingTrackLocked() {
 		m.mu.Unlock()
 		return nil, false
@@ -74,7 +87,7 @@ type sessionPendingDiagnostics struct {
 }
 
 func (m *SessionManager) disconnectThenFinishTerminal(guildID string, session *guildSession, generation uint64, conn VoiceConnection, clearQueue bool, allowContinue bool, diagnostics sessionPendingDiagnostics) (*SessionEvent, bool) {
-	m.disconnectVoiceConnection(conn)
+	m.disconnectSessionVoiceConnection(guildID, session, conn)
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.sessions[guildID] != session || session.generation != generation {
@@ -114,6 +127,7 @@ func (s *guildSession) takeVoiceConnectionLocked() VoiceConnection {
 func (s *guildSession) finishTerminalLocked(clearQueue bool) {
 	s.playing = false
 	s.prepareTerminalLocked(clearQueue)
+	s.queueClearingTeardown = false
 	s.terminalDiagnostics = sessionPendingDiagnostics{}
 }
 
@@ -132,6 +146,7 @@ func (s *guildSession) prepareTerminalLocked(clearQueue bool) {
 	s.returnSlot = nil
 	s.previousSlot = nil
 	if clearQueue {
+		s.queueClearingTeardown = true
 		s.queue.Clear()
 		s.queueGeneration++
 	}
@@ -186,6 +201,7 @@ func (s *guildSession) hasActiveStopWorkLocked(activeDone <-chan struct{}) bool 
 func (s *guildSession) applyStopIntentLocked() {
 	s.rememberTerminalDiagnosticsLocked(s.pendingDiagnosticsLocked())
 	s.stopRequested = true
+	s.queueClearingTeardown = true
 	s.skipRequested = false
 	s.previousRequested = false
 	s.paused = false
@@ -199,4 +215,41 @@ func (s *guildSession) applyStopIntentLocked() {
 	s.previousSlot = nil
 	s.clearRetryLocked()
 	s.queue.Clear()
+}
+
+func (s *guildSession) queueClearingTeardownDoneLocked() <-chan struct{} {
+	if !s.queueClearingTeardown {
+		return nil
+	}
+	return s.activeDoneLocked()
+}
+
+func (m *SessionManager) lockSessionAcceptingTracks(ctx context.Context, guildID string) (*guildSession, error) {
+	var waitLimit <-chan time.Time
+	for {
+		m.mu.Lock()
+		session := m.sessions[guildID]
+		if session == nil {
+			session = &guildSession{queue: NewQueueWithCapacity(m.maxQueueSize)}
+			m.sessions[guildID] = session
+		}
+		teardownDone := session.queueClearingTeardownDoneLocked()
+		if teardownDone == nil {
+			return session, nil
+		}
+		m.mu.Unlock()
+
+		if waitLimit == nil {
+			timer := time.NewTimer(m.stopTeardownEnqueueWait)
+			defer timer.Stop()
+			waitLimit = timer.C
+		}
+		select {
+		case <-teardownDone:
+		case <-ctx.Done():
+			return nil, fmt.Errorf("%w: %w", ErrStopInProgress, ctx.Err())
+		case <-waitLimit:
+			return nil, ErrStopInProgress
+		}
+	}
 }

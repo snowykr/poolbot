@@ -424,12 +424,12 @@ func testTTSSessionManagerSerializesJobsPerGuild(t *testing.T) {
 	deadline := time.Now().Add(time.Second)
 	for time.Now().Before(deadline) {
 		state, targetVoiceChannelID, queueLen, _, ok = manager.sessionSnapshot("guild-1")
-		if ok && state == ttsSessionStateIdle && targetVoiceChannelID == "voice-1" && queueLen == 0 {
+		if ok && state == ttsSessionStateIdle && targetVoiceChannelID == "" && queueLen == 0 {
 			return
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
-	t.Fatalf("expected session to settle idle with retained guild lock, got state=%s target=%s queue=%d exists=%t", state, targetVoiceChannelID, queueLen, ok)
+	t.Fatalf("expected session without a voice connection to settle idle with released guild lock, got state=%s target=%s queue=%d exists=%t", state, targetVoiceChannelID, queueLen, ok)
 }
 
 func TestTTSSessionManagerDropsNewJobsWhenQueueIsFull(t *testing.T) {

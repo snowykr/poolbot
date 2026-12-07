@@ -15,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 )
@@ -27,6 +28,9 @@ const (
 	synthHeaderInitialLowEnergy   = "X-PoolBot-Initial-Low-Energy-Frames"
 	httpStatusErrorDetailMaxBytes = 240
 	httpStatusErrorCodeMaxBytes   = 64
+	synthAudioResponseMaxBytes    = 32 << 20
+	synthErrorResponseMaxBytes    = 64 << 10
+	synthStreamErrorBodyTimeout   = 5 * time.Second
 )
 
 // ErrSynthServiceNotReady reports that the synth service failed to become ready before the caller's deadline.
@@ -34,6 +38,9 @@ var ErrSynthServiceNotReady = errors.New("tts synth service not ready")
 
 // ErrSynthTransport reports a transport-level failure while exchanging a synth request.
 var ErrSynthTransport = errors.New("tts synth transport failed")
+
+// ErrSynthResponseTooLarge reports a synth audio response larger than the client accepts.
+var ErrSynthResponseTooLarge = errors.New("tts synth response exceeds size limit")
 
 // HTTPClient is the minimal HTTP transport interface used by the synth client.
 type HTTPClient interface {
@@ -280,6 +287,8 @@ type SynthClient struct {
 	synthTimeout time.Duration
 	httpClient   HTTPClient
 	pollInterval time.Duration
+
+	maxAudioResponseBytes int64
 }
 
 // NewSynthClient constructs a SynthClient for the configured synth-service base URL.
@@ -293,6 +302,8 @@ func NewSynthClient(baseURL string, synthTimeout time.Duration, httpClient HTTPC
 		synthTimeout: synthTimeout,
 		httpClient:   httpClient,
 		pollInterval: defaultReadyPollInterval,
+
+		maxAudioResponseBytes: synthAudioResponseMaxBytes,
 	}
 }
 
@@ -392,18 +403,25 @@ func (c *SynthClient) Synthesize(ctx context.Context, req SynthesizeRequest) (*S
 	}
 	defer closeResponseBody(resp.Body)
 
-	body, readErr := io.ReadAll(resp.Body)
-	if readErr != nil {
-		return nil, fmt.Errorf("read tts synth synthesis response: %w", readErr)
-	}
 	sidecarTranscodeMS := parseTimingHeaderMillis(resp.Header, synthHeaderSidecarTranscodeMS)
 	firstAudibleMS := parseTimingHeaderMillis(resp.Header, synthHeaderFirstAudibleMS)
 	initialLowEnergyFrames := parseInitialLowEnergyFramesHeader(resp.Header)
 	if resp.StatusCode != http.StatusOK {
+		body, readErr := readErrorResponseBody(resp.Body)
+		if readErr != nil {
+			return nil, fmt.Errorf("%w: read tts synth synthesis response: %w", ErrSynthTransport, readErr)
+		}
 		if IsCartesiaVoice(req.VoiceKey) {
 			return nil, newCartesiaHTTPStatusError("synthesize", resp.StatusCode, body, sidecarTranscodeMS)
 		}
 		return nil, &HTTPStatusError{Operation: "synthesize", StatusCode: resp.StatusCode, Body: string(body), SidecarTranscodeMS: sidecarTranscodeMS}
+	}
+	body, readErr := readAudioResponseBody(resp.Body, c.maxAudioResponseBytes)
+	if errors.Is(readErr, ErrSynthResponseTooLarge) {
+		return nil, fmt.Errorf("read tts synth synthesis response: %w", readErr)
+	}
+	if readErr != nil {
+		return nil, fmt.Errorf("%w: read tts synth synthesis response: %w", ErrSynthTransport, readErr)
 	}
 	contentType := strings.TrimSpace(resp.Header.Get("Content-Type"))
 	if contentType == "" {
@@ -487,7 +505,7 @@ func (c *SynthClient) SynthesizeStream(ctx context.Context, req SynthesizeReques
 			defer cancel()
 		}
 		defer closeResponseBody(resp.Body)
-		body, readErr := io.ReadAll(resp.Body)
+		body, readErr := readErrorResponseBodyWithDeadline(resp.Body, c.streamErrorBodyTimeout())
 		if readErr != nil {
 			return nil, fmt.Errorf("read tts synth stream response: %w", readErr)
 		}
@@ -584,10 +602,11 @@ func (c *SynthClient) checkReadyOnce(ctx context.Context, voiceKey string) (bool
 	defer closeResponseBody(resp.Body)
 
 	if resp.StatusCode == http.StatusOK {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, synthErrorResponseMaxBytes))
 		return true, nil
 	}
 
-	body, readErr := io.ReadAll(resp.Body)
+	body, readErr := readErrorResponseBody(resp.Body)
 	if readErr != nil {
 		return false, fmt.Errorf("read tts synth ready response: %w", readErr)
 	}
@@ -628,6 +647,43 @@ func (c *SynthClient) validate() error {
 		return fmt.Errorf("tts synth http client is required")
 	}
 	return nil
+}
+
+func (c *SynthClient) streamErrorBodyTimeout() time.Duration {
+	if c.synthTimeout > 0 && c.synthTimeout < synthStreamErrorBodyTimeout {
+		return c.synthTimeout
+	}
+	return synthStreamErrorBodyTimeout
+}
+
+func readAudioResponseBody(body io.Reader, maxBytes int64) ([]byte, error) {
+	audio, err := io.ReadAll(io.LimitReader(body, maxBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(audio)) > maxBytes {
+		return nil, fmt.Errorf("%w: more than %d bytes", ErrSynthResponseTooLarge, maxBytes)
+	}
+	return audio, nil
+}
+
+func readErrorResponseBody(body io.Reader) ([]byte, error) {
+	return io.ReadAll(io.LimitReader(body, synthErrorResponseMaxBytes))
+}
+
+func readErrorResponseBodyWithDeadline(body io.ReadCloser, timeout time.Duration) ([]byte, error) {
+	var deadlineExceeded atomic.Bool
+	deadline := time.AfterFunc(timeout, func() {
+		deadlineExceeded.Store(true)
+		closeResponseBody(body)
+	})
+	defer deadline.Stop()
+
+	data, err := readErrorResponseBody(body)
+	if err != nil && deadlineExceeded.Load() {
+		return nil, fmt.Errorf("%w: %w", context.DeadlineExceeded, err)
+	}
+	return data, err
 }
 
 func closeResponseBody(body io.Closer) {

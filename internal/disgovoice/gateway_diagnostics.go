@@ -18,6 +18,8 @@ type GatewayCloseDiagnosticsObserver func(guildID string, voiceChannelID string,
 type voiceGatewayDiagnosticsTarget struct {
 	guildID        string
 	voiceChannelID string
+	connection     *transportConnection
+	mediaKey       *mediaKeyTrackingUDPConn
 }
 
 // WithGatewayCloseDiagnosticsObserver registers a bounded diagnostic observer
@@ -37,20 +39,22 @@ func (m *managerImpl) observedGatewayCloseHandler(closeHandlerFunc disgovoice.Cl
 		if closeHandlerFunc != nil {
 			closeHandlerFunc(gateway, err)
 		}
-		if m != nil {
-			// disgo v0.20+ invokes the close handler only when the gateway
-			// terminates, so the close is never a reconnectable one.
-			m.observeGatewayCloseTarget(gateway, false, err)
+		if m == nil || gateway == nil {
+			return
 		}
+		reopenedByDependency := gateway.Status() == disgovoice.StatusReady
+		m.observeGatewayCloseTarget(gateway, reopenedByDependency, err)
 	}
 }
 
-func (m *managerImpl) observeGatewayCloseTarget(gateway disgovoice.Gateway, reconnect bool, err error) {
+func (m *managerImpl) observeGatewayCloseTarget(gateway disgovoice.Gateway, reopenedByDependency bool, err error) {
 	if m == nil || gateway == nil {
 		return
 	}
 	m.targetMu.Lock()
 	target, ok := m.targets[gateway]
+	joinHadCompleted := target.connection != nil
+	reconnect := reopenedByDependency && joinHadCompleted && target.mediaKey.mediaKeyInstalled()
 	if !reconnect {
 		delete(m.targets, gateway)
 	}
@@ -75,6 +79,38 @@ func (m *managerImpl) rememberGatewayTarget(gateway disgovoice.Gateway, guildID,
 		m.targets = map[disgovoice.Gateway]voiceGatewayDiagnosticsTarget{}
 	}
 	m.targets[gateway] = voiceGatewayDiagnosticsTarget{guildID: strings.TrimSpace(guildID), voiceChannelID: strings.TrimSpace(voiceChannelID)}
+}
+
+func (m *managerImpl) attachGatewayTargetConnection(gateway disgovoice.Gateway, connection *transportConnection) {
+	if m == nil || gateway == nil {
+		return
+	}
+	m.targetMu.Lock()
+	defer m.targetMu.Unlock()
+	target, ok := m.targets[gateway]
+	if !ok {
+		return
+	}
+	target.connection = connection
+	m.targets[gateway] = target
+}
+
+func (m *managerImpl) attachGatewayTargetMediaKey(gateway disgovoice.Gateway, udp disgovoice.UDPConn) {
+	if m == nil || gateway == nil {
+		return
+	}
+	mediaKey, tracked := udp.(*mediaKeyTrackingUDPConn)
+	if !tracked {
+		return
+	}
+	m.targetMu.Lock()
+	defer m.targetMu.Unlock()
+	target, ok := m.targets[gateway]
+	if !ok {
+		return
+	}
+	target.mediaKey = mediaKey
+	m.targets[gateway] = target
 }
 
 func (m *managerImpl) forgetGatewayTarget(gateway disgovoice.Gateway) {

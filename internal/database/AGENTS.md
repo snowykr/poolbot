@@ -20,7 +20,7 @@ internal/database/
 
 | Task | Location | Notes |
 | --- | --- | --- |
-| Add schema | `migrations/NNN_name.sql`, `database.go` | Add the SQL file and the explicit `Migrate` slice entry. |
+| Add schema | `migrations/NNN_name.sql`, `database.go` | Add the SQL file and its `embeddedMigrations` entry. Never edit an applied file: its checksum is recorded and a mismatch stops startup. |
 | Cleanup config | `repository.go`, `internal/models/channel.go` | Generation and mode canonicalization matter. |
 | Message expiries | `repository.go`, `internal/models/message_expiry.go` | Claim/release/delete paths use lease semantics. |
 | TTS config/roles | `repository.go`, `internal/models/tts.go` | Role grants, recoveries, receipts, and fallback markers are bot reconciliation inputs. |
@@ -29,7 +29,7 @@ internal/database/
 ## CONVENTIONS
 
 - Migration filenames are zero-padded and ordered: `NNN_description.sql`.
-- `database.go` embeds `migrations/*.sql`, but `Database.Migrate` also has an explicit version/file list. Keep both in sync.
+- `database.go` embeds `migrations/*.sql`, and `embeddedMigrations` lists each version and file explicitly. Keep both in sync.
 - Keep repository methods transactional where they already are. Many writes rely on generation matching, CTEs, row locks, or lease tokens.
 - Preserve nullable string normalization helpers; empty-string versus `NULL` changes behavior in TTS config and role grants.
 - Update `internal/models` with schema changes, then update bot/database tests that consume those fields.

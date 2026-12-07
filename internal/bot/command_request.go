@@ -59,6 +59,7 @@ type poolBotInteractionContext struct {
 	MemberUserID      string
 	ResolvedUsers     map[string]*commandResolvedUser
 	ResolvedMembers   map[string]*commandResolvedMember
+	ResolvedChannels  map[string]*commandResolvedChannel
 }
 
 func parsePoolBotInteractionContextHandle(handle commandInteractionHandle) (poolBotInteractionContext, error) {
@@ -70,10 +71,11 @@ func parsePoolBotInteractionContextHandle(handle commandInteractionHandle) (pool
 	}
 
 	ctx := poolBotInteractionContext{
-		GuildID:         strings.TrimSpace(handle.guildID),
-		ChannelID:       strings.TrimSpace(handle.channelID),
-		ResolvedUsers:   map[string]*commandResolvedUser{},
-		ResolvedMembers: map[string]*commandResolvedMember{},
+		GuildID:          strings.TrimSpace(handle.guildID),
+		ChannelID:        strings.TrimSpace(handle.channelID),
+		ResolvedUsers:    map[string]*commandResolvedUser{},
+		ResolvedMembers:  map[string]*commandResolvedMember{},
+		ResolvedChannels: map[string]*commandResolvedChannel{},
 	}
 	if handle.inner.Member != nil {
 		ctx.MemberPermissions = handle.inner.Member.Permissions
@@ -95,9 +97,98 @@ func parsePoolBotInteractionContextHandle(handle commandInteractionHandle) (pool
 		if resolved.Members != nil {
 			ctx.ResolvedMembers = resolved.Members
 		}
+		if resolved.Channels != nil {
+			ctx.ResolvedChannels = resolved.Channels
+		}
 	}
 
 	return ctx, nil
+}
+
+const (
+	discordPermissionViewChannel        int64 = 1 << 10
+	discordPermissionReadMessageHistory int64 = 1 << 16
+)
+
+const (
+	commandTargetChannelOptionName        = "채널"
+	commandTargetChannelNotFoundMessage   = "채널을 찾을 수 없습니다."
+	commandTargetChannelUnverifiedMessage = "대상 채널의 권한을 확인할 수 없어 이 명령어를 실행할 수 없습니다."
+)
+
+var (
+	errCommandTargetChannelUnverified = errors.New("command target channel is missing from resolved interaction data")
+	errCommandTargetChannelNotFound   = errors.New("command target channel is not a text channel of the invoking guild")
+)
+
+var cleanupTargetAppPermissions = []struct {
+	bit   int64
+	label string
+}{
+	{discordPermissionViewChannel, "채널 보기"},
+	{discordPermissionReadMessageHistory, "메시지 기록 보기"},
+	{discordPermissionManageMessages, "메시지 관리"},
+}
+
+type commandTargetChannel struct {
+	explicit bool
+	resolved commandResolvedChannel
+}
+
+func resolveCommandTargetChannel(ctx poolBotInteractionContext, options []*commandInteractionOption) (commandTargetChannel, error) {
+	channelID := ""
+	for _, opt := range options {
+		if opt.Name != commandTargetChannelOptionName {
+			continue
+		}
+		value, err := parseCommandOptionStringValue(opt)
+		if err != nil || (channelID != "" && value != channelID) {
+			return commandTargetChannel{}, errCommandTargetChannelNotFound
+		}
+		channelID = value
+	}
+	if channelID == "" {
+		return commandTargetChannel{}, nil
+	}
+
+	resolved := ctx.ResolvedChannels[channelID]
+	if resolved == nil {
+		return commandTargetChannel{}, errCommandTargetChannelUnverified
+	}
+	belongsToAnotherGuild := resolved.GuildID != "" && resolved.GuildID != ctx.GuildID
+	if ctx.GuildID == "" || belongsToAnotherGuild || resolved.Type != discordChannelTypeGuildText {
+		return commandTargetChannel{}, errCommandTargetChannelNotFound
+	}
+	return commandTargetChannel{explicit: true, resolved: *resolved}, nil
+}
+
+func (t commandTargetChannel) memberPermissions(invokingChannelPermissions int64) int64 {
+	if !t.explicit {
+		return invokingChannelPermissions
+	}
+	permissions := t.resolved.MemberPermissions
+	if permissions&(discordPermissionAdministrator|discordPermissionViewChannel) == 0 {
+		return 0
+	}
+	return permissions
+}
+
+func (t commandTargetChannel) missingCleanupAppPermissionLabels() []string {
+	appPermissionsUnreported := t.resolved.AppPermissions == 0
+	if !t.explicit || appPermissionsUnreported || t.resolved.AppPermissions&discordPermissionAdministrator != 0 {
+		return nil
+	}
+	var missing []string
+	for _, required := range cleanupTargetAppPermissions {
+		if t.resolved.AppPermissions&required.bit == 0 {
+			missing = append(missing, required.label)
+		}
+	}
+	return missing
+}
+
+func cleanupAppPermissionDeniedMessage(missingPermissionLabels []string) string {
+	return fmt.Sprintf("봇에 대상 채널의 %s 권한이 없어 메시지를 삭제할 수 없습니다.", strings.Join(missingPermissionLabels, ", "))
 }
 
 type deleteCommandRequest struct {

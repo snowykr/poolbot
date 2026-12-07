@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 import io
-from contextlib import redirect_stdout
+from contextlib import nullcontext, redirect_stdout
 from pathlib import Path
 import subprocess
 import tempfile
@@ -287,7 +287,7 @@ class MigrateLegacyDBTests(unittest.TestCase):
 
             with mock.patch.object(migrate_legacy_db, "run_postgres_client_file") as run_client:
                 migrate_legacy_db.create_logical_backup("source", db, dump_path)
-                migrate_legacy_db.restore_logical_backup("target", db, dump_path)
+                migrate_legacy_db.restore_logical_backup("target", db, dump_path, lambda _statuses: nullcontext())
 
         backup_args = run_client.call_args_list[0].args[3]
         restore_args = run_client.call_args_list[1].args[3]
@@ -786,7 +786,7 @@ class MigrateLegacyDBTests(unittest.TestCase):
             dump_path.write_bytes(b"dump-bytes")
 
             with mock.patch.object(migrate_legacy_db.subprocess, "run") as subprocess_run:
-                migrate_legacy_db.restore_logical_backup("poolbot_postgresql", db, dump_path)
+                migrate_legacy_db.restore_logical_backup("poolbot_postgresql", db, dump_path, lambda _statuses: nullcontext())
 
         commands = [call.args[0] for call in subprocess_run.call_args_list]
         restore_command = next(command for command in commands if "pg_restore" in command)

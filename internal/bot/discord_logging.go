@@ -93,23 +93,7 @@ func discordGatewayParseErrorCause(record slog.Record) string {
 	if parseErr == nil {
 		return ""
 	}
-
-	// disgo wraps decode errors with the full gateway payload. Only keep the
-	// deepest cause so the log stays useful without leaking raw Discord data.
-	for {
-		next := stdErrors.Unwrap(parseErr)
-		if next == nil {
-			break
-		}
-		parseErr = next
-	}
-
-	cause := sanitizeDiscordDependencyMessageDetail(parseErr.Error())
-	const maxGatewayParseCauseLength = 200
-	if runes := []rune(cause); len(runes) > maxGatewayParseCauseLength {
-		cause = string(runes[:maxGatewayParseCauseLength]) + "..."
-	}
-	return cause
+	return sanitizedInnermostErrorCause(parseErr)
 }
 
 func recordBoolAttr(record slog.Record, key string) (bool, bool) {
