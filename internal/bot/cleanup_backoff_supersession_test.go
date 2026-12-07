@@ -20,6 +20,7 @@ func (p *persistedInactiveConfig) replace(config *models.ChannelConfig, now time
 	p.config.Interval = config.Interval
 	p.config.LastActivity = &lastActivity
 	p.config.ConfigGeneration++
+	p.config.PolicyRevision++
 	generation := p.config.ConfigGeneration
 	config.ConfigGeneration = &generation
 	return nil

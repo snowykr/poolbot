@@ -19,6 +19,7 @@ type Channel struct {
 	Option           string     `db:"option"`
 	Interval         int        `db:"interval"`
 	ConfigGeneration int64      `db:"config_generation"`
+	PolicyRevision   int64      `db:"policy_revision"`
 	LastActivity     *time.Time `db:"last_activity"`
 	CreatedAt        time.Time  `db:"created_at"`
 	UpdatedAt        time.Time  `db:"updated_at"`

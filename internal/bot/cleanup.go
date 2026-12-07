@@ -1233,6 +1233,7 @@ type cleanupStopConfigSnapshot struct {
 	interval         int
 	lastActivity     *time.Time
 	configGeneration int64
+	policyRevision   int64
 }
 
 func (b *Bot) observeCleanupStopConfigSnapshot(guildID, channelID string) (*cleanupStopConfigSnapshot, bool, error) {
@@ -1251,6 +1252,7 @@ func (b *Bot) observeCleanupStopConfigSnapshot(guildID, channelID string) (*clea
 	snapshot := &cleanupStopConfigSnapshot{
 		interval:         config.Interval,
 		configGeneration: normalizeTimerGeneration(config.ConfigGeneration),
+		policyRevision:   config.PolicyRevision,
 	}
 
 	mode, err := normalizePersistedCleanupConfig(config.Option, config.Interval)
@@ -2148,7 +2150,11 @@ func (b *Bot) stopCleanupTask(guildID, channelID string) (err error) {
 		return nil
 	}
 
-	for attempt := 0; attempt < cleanupStopGuardedDeleteAttempts && snapshot != nil && snapshot.mode == CleanupModeInactive; attempt++ {
+	stoppedPolicyRevision := snapshot.policyRevision
+	stillTheStoppedPolicy := func() bool {
+		return snapshot != nil && snapshot.mode == CleanupModeInactive && snapshot.policyRevision == stoppedPolicyRevision
+	}
+	for attempt := 0; attempt < cleanupStopGuardedDeleteAttempts && stillTheStoppedPolicy(); attempt++ {
 		removedConfig, err := b.removePersistedCleanupStopSnapshot(guildID, channelID, snapshot)
 		if err != nil {
 			return err
@@ -2162,6 +2168,9 @@ func (b *Bot) stopCleanupTask(guildID, channelID string) (err error) {
 		if err != nil {
 			return err
 		}
+	}
+	if snapshot != nil && !stillTheStoppedPolicy() {
+		return fmt.Errorf("%w: channel %s was reconfigured while it was being stopped", errCleanupConfigSurvivedStop, channelID)
 	}
 	if snapshot != nil {
 		return fmt.Errorf("%w: channel %s", errCleanupConfigSurvivedStop, channelID)

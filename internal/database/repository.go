@@ -46,7 +46,7 @@ func nullableTimePtr(value sql.NullTime) *time.Time {
 // GetChannelConfig returns the stored cleanup configuration for a channel.
 func (d *Database) GetChannelConfig(guildID, channelID string) (*models.Channel, error) {
 	query := `
-		SELECT id, guild_id, channel_id, enabled, option, interval, config_generation, last_activity, created_at, updated_at
+		SELECT id, guild_id, channel_id, enabled, option, interval, config_generation, policy_revision, last_activity, created_at, updated_at
 		FROM channels
 		WHERE guild_id = $1 AND channel_id = $2
 	`
@@ -62,6 +62,7 @@ func (d *Database) GetChannelConfig(guildID, channelID string) (*models.Channel,
 		&ch.Option,
 		&ch.Interval,
 		&ch.ConfigGeneration,
+		&ch.PolicyRevision,
 		&lastActivity,
 		&ch.CreatedAt,
 		&ch.UpdatedAt,
@@ -167,6 +168,7 @@ func (d *Database) ReplaceChannelConfig(config *models.ChannelConfig, now time.T
 			option = excluded.option,
 			interval = excluded.interval,
 			config_generation = channels.config_generation + 1,
+			policy_revision = nextval('channels_policy_revision_seq'),
 			last_activity = excluded.last_activity,
 			updated_at = CURRENT_TIMESTAMP
 		RETURNING config_generation
@@ -225,6 +227,7 @@ func (d *Database) ReplaceTimerConfigAndRequeueMessageExpiries(config *models.Ch
 			option = excluded.option,
 			interval = excluded.interval,
 			config_generation = channels.config_generation + 1,
+			policy_revision = nextval('channels_policy_revision_seq'),
 			last_activity = excluded.last_activity,
 			updated_at = CURRENT_TIMESTAMP
 		RETURNING config_generation
@@ -1411,7 +1414,7 @@ func (d *Database) RemoveChannelConfig(guildID, channelID string) error {
 // GetAllEnabledChannels returns every enabled channel cleanup configuration.
 func (d *Database) GetAllEnabledChannels() ([]*models.Channel, error) {
 	query := `
-		SELECT id, guild_id, channel_id, enabled, option, interval, config_generation, last_activity, created_at, updated_at
+		SELECT id, guild_id, channel_id, enabled, option, interval, config_generation, policy_revision, last_activity, created_at, updated_at
 		FROM channels
 		WHERE enabled = true
 	`
@@ -1437,6 +1440,7 @@ func (d *Database) GetAllEnabledChannels() ([]*models.Channel, error) {
 			&ch.Option,
 			&ch.Interval,
 			&ch.ConfigGeneration,
+			&ch.PolicyRevision,
 			&lastActivity,
 			&ch.CreatedAt,
 			&ch.UpdatedAt,
