@@ -84,8 +84,8 @@ TTS_SERVER_ACCESS_LOG=false
 TZ=Asia/Seoul
 
 # Cartesia Korean TTS (optional; Docker Compose only)
-# For local Compose testing, set CARTESIA_API_KEY in your untracked root .env.
-# Compose injects it only into poolbot_tts; it is never mounted or forwarded to PoolBot, command lines, logs, documentation, or version control.
+# Set the key in your untracked root .env. Compose delivers the value only to poolbot_tts.
+# CARTESIA_API_KEY=
 ```
 
 **참고:**
@@ -93,11 +93,14 @@ TZ=Asia/Seoul
 - `DATABASE_SSLMODE=disable`는 Docker 환경에서 권장됩니다. 두 컨테이너가 격리된 브리지 네트워크 내에서만 통신하므로 SSL 암호화가 불필요하며, 오히려 성능 오버헤드만 추가됩니다.
 - 외부 PostgreSQL 서버(AWS RDS, Google Cloud SQL 등)를 사용하는 경우에만 `DATABASE_SSLMODE=require`로 변경하세요.
 - 음악 재생을 TTS와 별도 Discord 봇 계정으로 분리하려면 `MUSIC_DISCORD_TOKEN`에 두 번째 봇 토큰을 설정하세요. 이 값은 `DISCORD_TOKEN`과 같으면 안 됩니다.
-- Cartesia를 사용하려면 untracked root `.env`에 `CARTESIA_API_KEY`를 설정하세요. 로컬 Compose는 이 값을 `poolbot_tts`에만 주입하며, `.env`를 컨테이너에 mount하거나 PoolBot 컨테이너에 전달하지 않습니다. Cartesia 구성 또는 교체 뒤에는 `poolbot_tts`와 `poolbot`을 함께 재생성하세요. 키는 version control에 추가하지 마세요.
+- Compose에서 `DISCORD_TOKEN`과 `MUSIC_DISCORD_TOKEN`은 루트 `.env`에 직접 설정하세요. `poolbot`은 이 파일을 서비스의 `env_file`로 읽으므로 같은 이름의 쉘 환경 변수는 파일에 설정된 토큰 값을 덮어쓰지 않습니다.
+- Cartesia를 사용하려면 Git으로 추적하지 않는 루트 `.env`에 `CARTESIA_API_KEY`를 설정하세요. Compose는 키 값을 `poolbot_tts`에만 전달하고, `poolbot`에서는 명시적으로 빈 값으로 덮어씁니다. `.env` 파일 자체는 컨테이너에 마운트하지 않습니다. Cartesia 설정 또는 키 교체 뒤에는 `poolbot_tts`와 `poolbot`을 함께 재생성하세요. 키를 커밋하지 마세요.
 
 ### 3-A. Docker를 사용한 실행 (권장)
 
-`docker compose`를 사용하면 PostgreSQL, gTTS 및 선택적 Cartesia 합성을 담당하는 TTS 사이드카, PoolBot 런타임을 같은 네트워크에서 실행할 수 있습니다. Edge TTS 합성은 PoolBot 런타임에서 직접 요청합니다:
+`docker compose`를 사용하면 PostgreSQL, gTTS 및 선택적 Cartesia 합성을 담당하는 TTS 사이드카, PoolBot 런타임을 같은 네트워크에서 실행할 수 있습니다. Edge TTS 합성은 PoolBot 런타임에서 직접 요청합니다.
+
+구성 검증에는 `docker compose config --quiet`를 사용하세요. `--no-interpolate`만 사용하면 서비스의 `env_file`은 여전히 해석되므로 출력에 비밀값이 포함될 수 있습니다.
 
 ```bash
 # .env 준비
@@ -110,8 +113,8 @@ cp .env.example .env
 # 브랜치 정리 전 로컬 DB를 썼다면 체인 재작성 반영을 위해 먼저 초기화
 docker compose down -v
 
-# 보간된 비밀값을 출력하지 않고 Compose 구성 확인
-docker compose config --no-interpolate
+# 해석된 Compose 구성을 출력하지 않고 검증
+docker compose config --quiet
 
 # 런타임 이미지 빌드
 docker compose build poolbot poolbot_tts
@@ -253,7 +256,7 @@ make test
 make race
 TTS_E2E_VOICE_CHANNEL_ID=<voice-channel-id> TTS_E2E_TEXT_CHANNEL_ID=<text-channel-id> make tts-discord-e2e
 make lint
-docker compose config --no-interpolate
+docker compose config --quiet
 docker compose build poolbot poolbot_tts
 # Source-build audit path:
 # docker compose build --build-arg LIBDAVE_FORCE_BUILD=1 poolbot

@@ -710,7 +710,6 @@ def provider_rejection_error(
 
         status = provider_exception_status(current)
         text = provider_exception_text(current).lower()
-        class_name = type(current).__name__
 
         if any(phrase in text for phrase in PROVIDER_MODEL_REJECTION_PHRASES):
             return ModelRejectedError(
@@ -729,15 +728,6 @@ def provider_rejection_error(
 
         if status in PROVIDER_MODEL_STATUS_CODES and any(
             phrase in text for phrase in ("language", "model", "voice")
-        ):
-            return ModelRejectedError(
-                provider_rejection_message(provider_name, "model", current)
-            )
-
-        if (
-            provider_name == "edge"
-            and class_name == "NoAudioReceived"
-            and "parameter" in text
         ):
             return ModelRejectedError(
                 provider_rejection_message(provider_name, "model", current)
@@ -1377,6 +1367,12 @@ def run_without_joining_executor_threads(
 def synthesize_edge(
     text: str, edge_voice: str, speed: float, content_type: str
 ) -> SynthesizeResult:
+    from edge_tts.exceptions import (
+        ConnectionClosedBeforeAudio,
+        EdgeTTSException,
+        NoAudioReceived,
+    )
+
     Communicate = import_module("edge_tts").Communicate
 
     with tempfile.NamedTemporaryFile(suffix=".mp3", delete=False) as handle:
@@ -1388,15 +1384,27 @@ def synthesize_edge(
                 text=text,
                 voice=edge_voice,
                 rate=edge_rate_for_speed(speed),
+                # Leave recovery from early closes to the app's gTTS fallback.
+                max_retries=0,
             )
+            # Bound the entire save, including the SDK's separate one-time 403 recovery.
             run_without_joining_executor_threads(
                 communicate.save(str(mp3_path)),
                 min(EDGE_PROVIDER_TIMEOUT_SECONDS, remaining_budget_seconds()),
             )
         except Exception as exc:
-            rejection = provider_rejection_error("edge", exc)
-            if rejection is not None:
-                raise rejection from exc
+            # An early disconnect is transient, even though the SDK makes it a
+            # subclass of the completed-but-empty turn error.
+            if isinstance(exc, NoAudioReceived) and not isinstance(
+                exc, ConnectionClosedBeforeAudio
+            ):
+                raise ModelRejectedError(
+                    provider_rejection_message("edge", "model", exc)
+                ) from exc
+            if not isinstance(exc, EdgeTTSException):
+                rejection = provider_rejection_error("edge", exc)
+                if rejection is not None:
+                    raise rejection from exc
             raise ProviderFailureError("edge provider request failed") from exc
 
         audio, sidecar_transcode_ms = transcode_mp3_bytes(
