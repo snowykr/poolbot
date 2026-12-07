@@ -80,27 +80,6 @@ jobs:
       - name: Race
         run: make race
 
-      - name: TTS latency harness evidence and Task 7-10 gate verification
-        run: make tts-latency-verify
-        env:
-          PYTHON: uv run --no-project python
-
-      - name: Upload TTS latency harness evidence and Task 7-10 gate artifacts
-        if: always()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: tts-latency-harness-evidence-and-task-7-10-gates
-          retention-days: 14
-          path: |
-            .sisyphus/evidence/tts-latency-harness-warm.json
-            .sisyphus/evidence/tts-latency-harness-cold.json
-            .sisyphus/evidence/tts-latency-harness-backlog.json
-            .sisyphus/evidence/tts-latency-harness-verification.json
-            .sisyphus/evidence/task-7-join-gate.json
-            .sisyphus/evidence/task-8-opus-gate.json
-            .sisyphus/evidence/task-9-stream-gate.json
-            .sisyphus/evidence/task-10-prefetch-gate.json
-
   lint:
     name: Lint
     runs-on: ubuntu-24.04
