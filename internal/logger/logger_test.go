@@ -214,18 +214,22 @@ func TestInitAndCloseAreSafeDuringConcurrentLogging(t *testing.T) {
 
 	stop := make(chan struct{})
 	var wg sync.WaitGroup
-	wg.Go(func() {
-		ticker := time.NewTicker(time.Millisecond)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-stop:
-				return
-			case <-ticker.C:
-				Debug("concurrent debug log")
+	var started sync.WaitGroup
+	for range 4 {
+		started.Add(1)
+		wg.Go(func() {
+			started.Done()
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+					Debug("concurrent debug log")
+				}
 			}
-		}
-	})
+		})
+	}
+	started.Wait()
 
 	for i := range 50 {
 		if err := Close(); err != nil {
