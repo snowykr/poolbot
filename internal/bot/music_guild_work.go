@@ -62,12 +62,17 @@ func (s *musicGuildWorkSlot) start(work musicGuildWork) {
 	s.bot.drainMusicGuildWorkIfReady(s.guildID)
 }
 
-func (s *musicGuildWorkSlot) cancel() {
+func (s *musicGuildWorkSlot) cancelUnlessStarted() {
 	lanes := &s.bot.musicGuildWork
 	lanes.mu.Lock()
-	lanes.removeLocked(s)
+	started := s.work != nil
+	if !started {
+		lanes.removeLocked(s)
+	}
 	lanes.mu.Unlock()
-	s.bot.drainMusicGuildWorkIfReady(s.guildID)
+	if !started {
+		s.bot.drainMusicGuildWorkIfReady(s.guildID)
+	}
 }
 
 func (l *musicGuildWorkLanes) removeLocked(slot *musicGuildWorkSlot) {

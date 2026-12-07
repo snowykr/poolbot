@@ -627,9 +627,9 @@ func (b *Bot) handleMusicPanelModalSubmit(handle commandInteractionHandle, data 
 		b.respondMusicPanelGuildBusy(handle)
 		return
 	}
+	defer slot.cancelUnlessStarted()
 	if !musicPanelQueryIsURL(query) {
 		if err := handle.respondDiscordMessageSpec(discordMessageSpec{Ephemeral: true}, commandInteractionResponseDeferredMessage); err != nil {
-			slot.cancel()
 			b.logMusicPanelInteractionFailure("initial_search_defer", handle, nil, err)
 			return
 		}
@@ -640,7 +640,6 @@ func (b *Bot) handleMusicPanelModalSubmit(handle commandInteractionHandle, data 
 		return
 	}
 	if err := handle.respondDiscordMessageSpec(discordMessageSpec{Ephemeral: true}, commandInteractionResponseDeferredMessage); err != nil {
-		slot.cancel()
 		b.logMusicPanelInteractionFailure("url_add_defer", handle, nil, err)
 		return
 	}
@@ -714,8 +713,8 @@ func (b *Bot) handleMusicPanelSearchModalSubmit(handle commandInteractionHandle,
 		b.respondMusicPanelGuildBusy(handle)
 		return
 	}
+	defer slot.cancelUnlessStarted()
 	if err := handle.respondDiscordMessageSpec(discordMessageSpec{}, commandInteractionResponseDeferredUpdateMessage); err != nil {
-		slot.cancel()
 		b.logMusicPanelInteractionFailure("keyword_change_defer", handle, session, err)
 		return
 	}
@@ -966,14 +965,13 @@ func (b *Bot) handleMusicPanelSearchConfirm(handle commandInteractionHandle, dat
 		b.respondMusicPanelGuildBusy(handle)
 		return
 	}
+	defer slot.cancelUnlessStarted()
 	if err := handle.respondDiscordMessageSpec(renderMusicPanelSearchEnqueueLoadingMessage(selected), commandInteractionResponseUpdateMessage); err != nil {
-		slot.cancel()
 		b.logMusicPanelInteractionFailure("confirm_loading_update", handle, session, err)
 		return
 	}
 	b.discardMusicPanelSearchSession(session.id)
 	if handle.updateOriginalResponseFn == nil {
-		slot.cancel()
 		b.logMusicPanelInteractionFailure("confirm_final_update_unavailable", handle, session, fmt.Errorf("interaction original response updater is unavailable"))
 		return
 	}

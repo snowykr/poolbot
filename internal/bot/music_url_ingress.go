@@ -88,6 +88,7 @@ func (b *Bot) handleMusicURLMessageIngressHandle(handle musicURLMessageHandle) m
 		})
 		return result
 	}
+	defer slot.cancelUnlessStarted()
 	slot.start(musicGuildWork{
 		run: func() {
 			b.addMusicTrackFromURLMessage(guildID, channelID, messageID, userID, voiceChannelID, query)
