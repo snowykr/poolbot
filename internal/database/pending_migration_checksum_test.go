@@ -11,6 +11,8 @@ import (
 )
 
 func TestPendingMigrationInspectionComparesRecordedChecksumsWithoutChangingHistory(t *testing.T) {
+	t.Parallel()
+
 	tests := []struct {
 		name         string
 		alterHistory string
@@ -35,15 +37,9 @@ func TestPendingMigrationInspectionComparesRecordedChecksumsWithoutChangingHisto
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			fresh := newFreshPostgresTestDatabase(t)
-			db, err := New(fresh.dsn)
-			if err != nil {
-				t.Fatalf("failed to open fresh database: %v", err)
-			}
-			defer func() {
-				_ = db.Close()
-			}()
-			ctx := context.Background()
+			t.Parallel()
+			db := newEmptyTestDatabase(t).connect(t)
+			ctx := t.Context()
 
 			if err := db.Migrate(); err != nil {
 				t.Fatalf("Migrate returned error: %v", err)

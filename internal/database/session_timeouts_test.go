@@ -3,30 +3,17 @@ package database
 import (
 	"context"
 	"database/sql"
-	"errors"
 	"testing"
 	"time"
-
-	"github.com/jackc/pgx/v5/pgconn"
 )
 
 func TestNewAppliesSessionTimeoutsToEveryPooledConnection(t *testing.T) {
-	tc := newFreshPostgresTestDatabase(t)
-	db, err := New(tc.dsn)
-	if err != nil {
-		t.Fatalf("failed to open database wrapper: %v", err)
-	}
-	defer func() {
-		_ = db.Close()
-	}()
-
-	ctx := context.Background()
+	t.Parallel()
+	db := newEmptyTestDatabase(t).connect(t)
+	ctx := t.Context()
 	const pooledConnections = 3
 	for range pooledConnections {
 		conn := mustConn(ctx, t, db.DB())
-		defer func() {
-			_ = conn.Close()
-		}()
 
 		for setting, want := range map[string]time.Duration{
 			"statement_timeout":                   statementTimeout,
@@ -45,14 +32,9 @@ func TestNewAppliesSessionTimeoutsToEveryPooledConnection(t *testing.T) {
 }
 
 func TestRepositoryCallBlockedOnRowLockTimesOutAndLeavesPoolUsable(t *testing.T) {
-	tc := newFreshPostgresTestDatabase(t)
-	db, err := New(tc.dsn + "&lock_timeout=250")
-	if err != nil {
-		t.Fatalf("failed to open database wrapper: %v", err)
-	}
-	defer func() {
-		_ = db.Close()
-	}()
+	t.Parallel()
+	target := newEmptyTestDatabase(t)
+	db := target.connect(t, "lock_timeout=250")
 	if err := db.Migrate(); err != nil {
 		t.Fatalf("Migrate returned error: %v", err)
 	}
@@ -61,12 +43,8 @@ func TestRepositoryCallBlockedOnRowLockTimesOutAndLeavesPoolUsable(t *testing.T)
 	stored := time.Date(2026, time.March, 11, 16, 0, 0, 0, time.UTC)
 	insertPostgresChannel(t, db.DB(), true, "inactive", 600, &stored)
 
-	ctx := context.Background()
-	holderDB := tc.open(t)
-	defer func() {
-		_ = holderDB.Close()
-	}()
-	holder, err := holderDB.BeginTx(ctx, nil)
+	ctx := t.Context()
+	holder, err := target.open(t).BeginTx(ctx, nil)
 	if err != nil {
 		t.Fatalf("failed to begin row-lock holder transaction: %v", err)
 	}
@@ -79,8 +57,7 @@ func TestRepositoryCallBlockedOnRowLockTimesOutAndLeavesPoolUsable(t *testing.T)
 
 	later := stored.Add(time.Hour)
 	_, err = db.UpdateLastActivityIfInactiveAndEnabled("guild-1", "channel-1", &later)
-	var pgErr *pgconn.PgError
-	if !errors.As(err, &pgErr) || pgErr.Code != postgresLockNotAvailable {
+	if !isPostgresError(err, postgresLockNotAvailable) {
 		t.Fatalf("expected blocked repository call to fail with lock timeout, got %v", err)
 	}
 
@@ -97,6 +74,8 @@ func TestRepositoryCallBlockedOnRowLockTimesOutAndLeavesPoolUsable(t *testing.T)
 }
 
 func TestMigrateOutlivesPooledTimeoutsWhileBlocked(t *testing.T) {
+	t.Parallel()
+
 	for _, tc := range []struct {
 		name            string
 		pooledSetting   string
@@ -121,23 +100,14 @@ func TestMigrateOutlivesPooledTimeoutsWhileBlocked(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			container := newFreshPostgresTestDatabase(t)
-			ctx := context.Background()
-			rawDB := container.open(t)
-			defer func() {
-				_ = rawDB.Close()
-			}()
-
-			createSchemaMigrationsTable(t, rawDB)
-			for _, migration := range embeddedMigrations[:tc.appliedVersions] {
-				applyEmbeddedMigration(t, rawDB, migration.file)
-				markMigrationAppliedForTest(t, rawDB, migration.version)
-			}
+			t.Parallel()
+			target := newEmptyTestDatabase(t)
+			ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+			defer cancel()
+			rawDB := target.open(t)
+			applyEmbeddedMigrationsThrough(t, rawDB, tc.appliedVersions)
 
 			holderConn := mustConn(ctx, t, rawDB)
-			defer func() {
-				_ = holderConn.Close()
-			}()
 			holderPID := backendPID(ctx, t, holderConn)
 			holder, err := holderConn.BeginTx(ctx, nil)
 			if err != nil {
@@ -150,13 +120,7 @@ func TestMigrateOutlivesPooledTimeoutsWhileBlocked(t *testing.T) {
 				t.Fatalf("failed to take blocking lock: %v", err)
 			}
 
-			db, err := New(container.dsn + "&" + tc.pooledSetting + "=" + tc.pooledTimeout.String())
-			if err != nil {
-				t.Fatalf("failed to open database wrapper: %v", err)
-			}
-			defer func() {
-				_ = db.Close()
-			}()
+			db := target.connect(t, tc.pooledSetting+"="+tc.pooledTimeout.String())
 
 			migrated := make(chan error, 1)
 			go func() {
@@ -168,7 +132,7 @@ func TestMigrateOutlivesPooledTimeoutsWhileBlocked(t *testing.T) {
 			if err := holder.Rollback(); err != nil {
 				t.Fatalf("failed to release blocking lock: %v", err)
 			}
-			if err := <-migrated; err != nil {
+			if err := awaitPostgresResult(ctx, t, migrated); err != nil {
 				t.Fatalf("Migrate returned error after the blocking lock was released: %v", err)
 			}
 			assertMigrationApplied(t, rawDB, len(embeddedMigrations))

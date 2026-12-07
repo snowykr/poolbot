@@ -11,10 +11,6 @@ import (
 	"poolbot/internal/models"
 )
 
-type queryRower interface {
-	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
-}
-
 type ttsChannelRow struct {
 	guildID           string
 	channelID         *string
@@ -25,66 +21,33 @@ type ttsChannelRow struct {
 }
 
 const (
-	postgresChannelsUpdateBarrierLockID    = 2955616683
-	postgresTTSChannelsUpdateBarrierLockID = 2955616684
+	postgresRowUpdateBarrierLockID int64 = 2955616683
+	postgresProofTimeout                 = 25 * time.Second
+	postgresModeSwitchSQL                = `
+		UPDATE channels
+		SET option = 'timer', interval = 300, updated_at = CURRENT_TIMESTAMP
+		WHERE guild_id = 'guild-1' AND channel_id = 'channel-1'
+	`
 )
 
 func TestPostgresLastActivityLockProof(t *testing.T) {
-	tc := newPostgresTestContainer(t)
-	db, err := New(tc.dsn)
-	if err != nil {
-		t.Fatalf("failed to open database wrapper: %v", err)
-	}
-	defer func() {
-		_ = db.Close()
-	}()
-
-	if err := db.Migrate(); err != nil {
-		t.Fatalf("Migrate returned error: %v", err)
-	}
-
+	t.Parallel()
+	target := newMigratedTestDatabase(t)
+	raw := target.open(t)
 	stored := time.Date(2026, time.March, 11, 16, 0, 0, 0, time.UTC)
-	insertPostgresChannel(t, db.DB(), true, "inactive", 600, &stored)
+	insertPostgresChannel(t, raw, true, "inactive", 600, &stored)
 
-	ctx := context.Background()
-	updaterDB := tc.open(t)
-	defer func() {
-		_ = updaterDB.Close()
-	}()
-	writerDB := tc.open(t)
-	defer func() {
-		_ = writerDB.Close()
-	}()
-	observerDB := tc.open(t)
-	defer func() {
-		_ = observerDB.Close()
-	}()
-
-	updaterConn := mustConn(ctx, t, updaterDB)
-	defer func() {
-		_ = updaterConn.Close()
-	}()
-	writerConn := mustConn(ctx, t, writerDB)
-	defer func() {
-		_ = writerConn.Close()
-	}()
-
-	updaterPID := backendPID(ctx, t, updaterConn)
-	writerPID := backendPID(ctx, t, writerConn)
-	if updaterPID == writerPID {
-		t.Fatalf("expected distinct postgres sessions, got shared pid %d", updaterPID)
-	}
-
-	txA, err := updaterConn.BeginTx(ctx, nil)
+	ctx, cancel := context.WithTimeout(t.Context(), postgresProofTimeout)
+	defer cancel()
+	updater := mustConn(ctx, t, raw)
+	updaterPID := backendPID(ctx, t, updater)
+	tx, err := updater.BeginTx(ctx, nil)
 	if err != nil {
 		t.Fatalf("failed to begin updater transaction: %v", err)
 	}
-	defer func() {
-		_ = txA.Rollback()
-	}()
+	defer func() { _ = tx.Rollback() }()
 
-	updatedAt := time.Date(2026, time.March, 11, 18, 0, 0, 123456000, time.UTC)
-	result, err := txA.ExecContext(ctx, `
+	result, err := tx.ExecContext(ctx, `
 		UPDATE channels
 		SET last_activity = $1, updated_at = CURRENT_TIMESTAMP
 		WHERE guild_id = $2
@@ -92,314 +55,153 @@ func TestPostgresLastActivityLockProof(t *testing.T) {
 		  AND enabled = true
 		  AND LOWER(TRIM(option)) IN ('inactive', 'periodic')
 		  AND (last_activity IS NULL OR last_activity < $1)
-	`, updatedAt, "guild-1", "channel-1")
+	`, stored.Add(time.Hour), "guild-1", "channel-1")
 	if err != nil {
 		t.Fatalf("failed to run conditional updater statement: %v", err)
 	}
-
-	rowsAffected, err := result.RowsAffected()
-	if err != nil {
-		t.Fatalf("failed to get updater rows affected: %v", err)
-	}
-	if rowsAffected != 1 {
-		t.Fatalf("expected updater to affect 1 row, got %d", rowsAffected)
+	if affected, err := result.RowsAffected(); err != nil || affected != 1 {
+		t.Fatalf("expected updater to affect 1 row, got %d: %v", affected, err)
 	}
 
-	writerErrCh := make(chan error, 1)
-	go func() {
-		txB, err := writerConn.BeginTx(ctx, nil)
-		if err != nil {
-			writerErrCh <- fmt.Errorf("failed to begin writer transaction: %w", err)
-			return
-		}
-		defer func() {
-			_ = txB.Rollback()
-		}()
-
-		if _, err := txB.ExecContext(ctx, "SET LOCAL lock_timeout = '750ms'"); err != nil {
-			writerErrCh <- fmt.Errorf("failed to set writer lock_timeout: %w", err)
-			return
-		}
-
-		if _, err := txB.ExecContext(ctx, `
-			UPDATE channels
-			SET option = 'timer', interval = 300, updated_at = CURRENT_TIMESTAMP
-			WHERE guild_id = $1 AND channel_id = $2
-		`, "guild-1", "channel-1"); err != nil {
-			writerErrCh <- err
-			return
-		}
-
-		writerErrCh <- txB.Commit()
-	}()
-
-	waitForBlockingPID(ctx, t, observerDB, writerPID, updaterPID)
-
-	writerErr := <-writerErrCh
-	if writerErr == nil {
-		t.Fatal("expected conflicting writer to fail with lock timeout while updater transaction remained open")
-	}
-	if !strings.Contains(writerErr.Error(), "lock timeout") {
-		t.Fatalf("expected lock timeout error from conflicting writer, got %v", writerErr)
-	}
+	assertModeSwitchTimesOut(ctx, t, raw, updaterPID)
 }
 
 func TestPostgresInactiveRearmDecisionDirectMethodPath(t *testing.T) {
-	t.Run("same-row writer cannot interleave before method select", func(t *testing.T) {
-		tc := newPostgresTestContainer(t)
-		db, err := New(tc.dsn)
-		if err != nil {
-			t.Fatalf("failed to open database wrapper: %v", err)
-		}
-		defer func() {
-			_ = db.Close()
-		}()
-
-		if err := db.Migrate(); err != nil {
-			t.Fatalf("Migrate returned error: %v", err)
-		}
-		db.DB().SetMaxOpenConns(1)
-		db.DB().SetMaxIdleConns(1)
-
+	t.Parallel()
+	t.Run("same-row writer cannot interleave before method returns its decision", func(t *testing.T) {
+		t.Parallel()
+		target := newMigratedTestDatabase(t)
+		db := target.connect(t)
+		raw := target.open(t)
 		stored := time.Date(2026, time.March, 11, 16, 0, 0, 0, time.UTC)
-		insertPostgresChannel(t, db.DB(), true, "inactive", 600, &stored)
+		insertPostgresChannel(t, raw, true, "inactive", 600, &stored)
 
-		ctx := context.Background()
-		methodPID := backendPID(ctx, t, db.DB())
-
-		holderDB := tc.open(t)
-		defer func() {
-			_ = holderDB.Close()
-		}()
-		writerDB := tc.open(t)
-		defer func() {
-			_ = writerDB.Close()
-		}()
-		observerDB := tc.open(t)
-		defer func() {
-			_ = observerDB.Close()
-		}()
-
-		holderConn := mustConn(ctx, t, holderDB)
-		defer func() {
-			_ = holderConn.Close()
-		}()
-		writerConn := mustConn(ctx, t, writerDB)
-		defer func() {
-			_ = writerConn.Close()
-		}()
-
-		if _, err := holderConn.ExecContext(ctx, fmt.Sprintf(`SELECT pg_advisory_lock(%d)`, postgresChannelsUpdateBarrierLockID)); err != nil {
-			t.Fatalf("failed to acquire advisory barrier lock: %v", err)
-		}
-		lockHeld := true
-		defer func() {
-			if lockHeld {
-				releasePostgresAdvisoryLock(context.Background(), t, holderConn, postgresChannelsUpdateBarrierLockID)
-			}
-		}()
-
-		installPostgresUpdateBarrier(t, db.DB())
+		ctx, cancel := context.WithTimeout(t.Context(), postgresProofTimeout)
+		defer cancel()
+		methodPID := singleSessionPID(ctx, t, db)
+		holder := holdPostgresRowUpdate(ctx, t, raw, methodPID, "channels")
+		holderPID := backendPID(ctx, t, holder)
 
 		updatedAt := time.Date(2026, time.March, 11, 18, 30, 0, 654321000, time.UTC)
-		decisionCh := make(chan *inactiveDecisionResult, 1)
+		finished := make(chan error, 1)
+		var decision *models.InactiveRearmDecision
 		go func() {
-			decision, err := db.UpdateLastActivityIfInactiveAndEnabled("guild-1", "channel-1", &updatedAt)
-			decisionCh <- &inactiveDecisionResult{decision: decision, err: err}
+			var err error
+			decision, err = db.UpdateLastActivityIfInactiveAndEnabled("guild-1", "channel-1", &updatedAt)
+			finished <- err
 		}()
+		waitForPostgresBlock(ctx, t, raw, finished, methodPID, holderPID)
+		assertModeSwitchTimesOut(ctx, t, raw, methodPID)
+		unlockPostgresRowUpdate(ctx, t, holder)
 
-		waitForSessionWaitOnUpdate(ctx, t, observerDB, methodPID)
-
-		writerPID := backendPID(ctx, t, writerConn)
-		if writerPID == methodPID {
-			t.Fatalf("expected distinct postgres sessions, got shared pid %d", writerPID)
+		if err := awaitPostgresResult(ctx, t, finished); err != nil {
+			t.Fatalf("UpdateLastActivityIfInactiveAndEnabled returned error: %v", err)
 		}
-
-		writerErrCh := make(chan error, 1)
-		go func() {
-			txB, err := writerConn.BeginTx(ctx, nil)
-			if err != nil {
-				writerErrCh <- fmt.Errorf("failed to begin writer transaction: %w", err)
-				return
-			}
-			defer func() {
-				_ = txB.Rollback()
-			}()
-
-			if _, err := txB.ExecContext(ctx, "SET LOCAL lock_timeout = '750ms'"); err != nil {
-				writerErrCh <- fmt.Errorf("failed to set writer lock_timeout: %w", err)
-				return
-			}
-
-			if _, err := txB.ExecContext(ctx, `
-				UPDATE channels
-				SET option = 'timer', interval = 300, updated_at = CURRENT_TIMESTAMP
-				WHERE guild_id = $1 AND channel_id = $2
-			`, "guild-1", "channel-1"); err != nil {
-				writerErrCh <- err
-				return
-			}
-
-			writerErrCh <- txB.Commit()
-		}()
-
-		waitForBlockingPID(ctx, t, observerDB, writerPID, methodPID)
-
-		writerErr := <-writerErrCh
-		if writerErr == nil {
-			t.Fatal("expected conflicting writer to fail with lock timeout while method transaction was paused before select")
+		if decision == nil || decision.Option != "inactive" || decision.Interval != 600 || decision.ConfigGeneration != 2 {
+			t.Fatalf("expected inactive rearm for interval 600 at generation 2, got %+v", decision)
 		}
-		if !strings.Contains(writerErr.Error(), "lock timeout") {
-			t.Fatalf("expected lock timeout error from conflicting writer, got %v", writerErr)
-		}
-
-		releasePostgresAdvisoryLock(ctx, t, holderConn, postgresChannelsUpdateBarrierLockID)
-		lockHeld = false
-
-		result := <-decisionCh
-		if result.err != nil {
-			t.Fatalf("UpdateLastActivityIfInactiveAndEnabled returned error: %v", result.err)
-		}
-		if result.decision == nil {
-			t.Fatal("expected direct method-path call to return a rearm decision")
-		}
-		if result.decision.Option != "inactive" || result.decision.Interval != 600 {
-			t.Fatalf("expected inactive rearm decision with interval 600, got %+v", result.decision)
-		}
-
-		expectedLastActivity := updatedAt.UTC().Truncate(time.Microsecond)
-		assertPostgresChannelRow(t, db.DB(), &postgresChannelRow{
+		assertPostgresChannelRow(t, raw, &postgresChannelRow{
 			enabled:      true,
 			option:       "inactive",
 			interval:     600,
-			lastActivity: &expectedLastActivity,
+			lastActivity: &updatedAt,
 		})
+		if config, err := db.GetChannelConfig("guild-1", "channel-1"); err != nil || config == nil || config.ConfigGeneration != decision.ConfigGeneration {
+			t.Fatalf("expected the decision's generation to be persisted, got %+v: %v", config, err)
+		}
 	})
 
 	t.Run("non-applicable timer row remains a no-op", func(t *testing.T) {
-		tc := newPostgresTestContainer(t)
-		db, err := New(tc.dsn)
-		if err != nil {
-			t.Fatalf("failed to open database wrapper: %v", err)
-		}
-		defer func() {
-			_ = db.Close()
-		}()
-
-		if err := db.Migrate(); err != nil {
-			t.Fatalf("Migrate returned error: %v", err)
-		}
-
+		t.Parallel()
+		db := newTestDatabase(t)
 		insertPostgresChannel(t, db.DB(), true, "timer", 600, nil)
 		now := time.Date(2026, time.March, 11, 19, 0, 0, 0, time.UTC)
 
 		decision, err := db.UpdateLastActivityIfInactiveAndEnabled("guild-1", "channel-1", &now)
-		if err != nil {
-			t.Fatalf("UpdateLastActivityIfInactiveAndEnabled returned error: %v", err)
+		if err != nil || decision != nil {
+			t.Fatalf("expected timer row to remain a no-op, got %+v: %v", decision, err)
 		}
-		if decision != nil {
-			t.Fatal("expected timer row to remain a no-op in Postgres as well")
-		}
-
-		assertPostgresChannelRow(t, db.DB(), &postgresChannelRow{
-			enabled:      true,
-			option:       "timer",
-			interval:     600,
-			lastActivity: nil,
-		})
+		assertPostgresChannelRow(t, db.DB(), &postgresChannelRow{enabled: true, option: "timer", interval: 600})
 	})
 }
 
+func TestUpdateLastActivityIfInactiveAndEnabledHonoursConcurrentModeSwitch(t *testing.T) {
+	t.Parallel()
+	target := newMigratedTestDatabase(t)
+	db := target.connect(t)
+	raw := target.open(t)
+	stored := time.Date(2026, time.March, 11, 16, 0, 0, 0, time.UTC)
+	insertPostgresChannel(t, raw, true, "inactive", 600, &stored)
+
+	ctx, cancel := context.WithTimeout(t.Context(), postgresProofTimeout)
+	defer cancel()
+	methodPID := singleSessionPID(ctx, t, db)
+	switcher := mustConn(ctx, t, raw)
+	switcherPID := backendPID(ctx, t, switcher)
+	tx, err := switcher.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatalf("failed to begin mode switch transaction: %v", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	if _, err := tx.ExecContext(ctx, postgresModeSwitchSQL); err != nil {
+		t.Fatalf("failed to stage mode switch: %v", err)
+	}
+
+	later := stored.Add(time.Hour)
+	finished := make(chan error, 1)
+	var decision *models.InactiveRearmDecision
+	go func() {
+		var err error
+		decision, err = db.UpdateLastActivityIfInactiveAndEnabled("guild-1", "channel-1", &later)
+		finished <- err
+	}()
+	// Wait for the repository UPDATE to contend for the row, not merely start.
+	waitForPostgresBlock(ctx, t, raw, finished, methodPID, switcherPID)
+	if err := tx.Commit(); err != nil {
+		t.Fatalf("failed to commit mode switch: %v", err)
+	}
+	if err := awaitPostgresResult(ctx, t, finished); err != nil || decision != nil {
+		t.Fatalf("expected no rearm after the winning mode switch, got %+v: %v", decision, err)
+	}
+	assertPostgresChannelRow(t, raw, &postgresChannelRow{enabled: true, option: "timer", interval: 300, lastActivity: &stored})
+}
+
 func TestPostgresConcurrentTTSExternalBotUserAndChatRoleUpsertsBothPersist(t *testing.T) {
-	tc := newPostgresTestContainer(t)
-	botDB, err := New(tc.dsn)
-	if err != nil {
-		t.Fatalf("failed to open bot database wrapper: %v", err)
-	}
-	defer func() {
-		_ = botDB.Close()
-	}()
-	chatDB, err := New(tc.dsn)
-	if err != nil {
-		t.Fatalf("failed to open chat database wrapper: %v", err)
-	}
-	defer func() {
-		_ = chatDB.Close()
-	}()
+	t.Parallel()
+	target := newMigratedTestDatabase(t)
+	botDB := target.connect(t)
+	chatDB := target.connect(t)
+	raw := target.open(t)
+	insertPostgresTTSChannelConfig(t, raw, &ttsChannelRow{guildID: "guild-1", channelID: stringPtr("tts-text"), enabled: true})
 
-	if err := botDB.Migrate(); err != nil {
-		t.Fatalf("Migrate returned error: %v", err)
-	}
-	botDB.DB().SetMaxOpenConns(1)
-	botDB.DB().SetMaxIdleConns(1)
-	chatDB.DB().SetMaxOpenConns(1)
-	chatDB.DB().SetMaxIdleConns(1)
+	ctx, cancel := context.WithTimeout(t.Context(), postgresProofTimeout)
+	defer cancel()
+	botPID := singleSessionPID(ctx, t, botDB)
+	chatPID := singleSessionPID(ctx, t, chatDB)
+	holder := holdPostgresRowUpdate(ctx, t, raw, botPID, "tts_channels")
+	holderPID := backendPID(ctx, t, holder)
 
-	insertPostgresTTSChannelConfig(t, botDB.DB(), &ttsChannelRow{
-		guildID:   "guild-1",
-		channelID: stringPtr("tts-text"),
-		enabled:   true,
-	})
-
-	ctx := context.Background()
-	holderDB := tc.open(t)
-	defer func() {
-		_ = holderDB.Close()
-	}()
-	observerDB := tc.open(t)
-	defer func() {
-		_ = observerDB.Close()
-	}()
-
-	holderConn := mustConn(ctx, t, holderDB)
-	defer func() {
-		_ = holderConn.Close()
-	}()
-
-	if _, err := holderConn.ExecContext(ctx, fmt.Sprintf(`SELECT pg_advisory_lock(%d)`, postgresTTSChannelsUpdateBarrierLockID)); err != nil {
-		t.Fatalf("failed to acquire TTS advisory barrier lock: %v", err)
-	}
-	lockHeld := true
-	defer func() {
-		if lockHeld {
-			releasePostgresAdvisoryLock(context.Background(), t, holderConn, postgresTTSChannelsUpdateBarrierLockID)
-		}
-	}()
-
-	installPostgresTTSChannelsUpdateBarrier(t, botDB.DB())
-
-	botPID := backendPID(ctx, t, botDB.DB())
-	chatPID := backendPID(ctx, t, chatDB.DB())
-	if botPID == chatPID {
-		t.Fatalf("expected distinct postgres sessions for concurrent TTS upserts, got shared pid %d", botPID)
-	}
-
-	botErrCh := make(chan error, 1)
+	botFinished := make(chan error, 1)
 	go func() {
 		_, err := botDB.UpsertTTSExternalBotUserID("guild-1", "external-bot-user")
-		botErrCh <- err
+		botFinished <- err
 	}()
+	waitForPostgresBlock(ctx, t, raw, botFinished, botPID, holderPID)
 
-	waitForSessionWaitOnQuery(ctx, t, observerDB, botPID, "INSERT INTO tts_channels")
-
-	chatErrCh := make(chan error, 1)
+	chatFinished := make(chan error, 1)
 	go func() {
 		_, err := chatDB.UpsertTTSChatRoleID("guild-1", "shared-role")
-		chatErrCh <- err
+		chatFinished <- err
 	}()
+	waitForPostgresBlock(ctx, t, raw, chatFinished, chatPID, botPID)
+	unlockPostgresRowUpdate(ctx, t, holder)
 
-	waitForBlockingPID(ctx, t, observerDB, chatPID, botPID)
-
-	releasePostgresAdvisoryLock(ctx, t, holderConn, postgresTTSChannelsUpdateBarrierLockID)
-	lockHeld = false
-
-	if err := <-botErrCh; err != nil {
-		t.Fatalf("expected first concurrent external-bot-user upsert to succeed, got %v", err)
+	if err := awaitPostgresResult(ctx, t, botFinished); err != nil {
+		t.Fatalf("expected concurrent external-bot-user upsert to succeed, got %v", err)
 	}
-	if err := <-chatErrCh; err != nil {
+	if err := awaitPostgresResult(ctx, t, chatFinished); err != nil {
 		t.Fatalf("expected concurrent chat-role upsert to succeed, got %v", err)
 	}
-
 	config, err := botDB.GetTTSChannelConfig("guild-1")
 	if err != nil {
 		t.Fatalf("failed to load final TTS config after concurrent upserts: %v", err)
@@ -413,11 +215,6 @@ func TestPostgresConcurrentTTSExternalBotUserAndChatRoleUpsertsBothPersist(t *te
 	})
 }
 
-type inactiveDecisionResult struct {
-	decision *models.InactiveRearmDecision
-	err      error
-}
-
 type postgresChannelRow struct {
 	enabled      bool
 	option       string
@@ -425,92 +222,94 @@ type postgresChannelRow struct {
 	lastActivity *time.Time
 }
 
-func mustConn(ctx context.Context, t *testing.T, db *sql.DB) *sql.Conn {
+func singleSessionPID(ctx context.Context, t *testing.T, db *Database) int {
 	t.Helper()
-
-	conn, err := db.Conn(ctx)
-	if err != nil {
-		t.Fatalf("failed to pin postgres connection: %v", err)
-	}
-
-	return conn
+	db.DB().SetMaxOpenConns(1)
+	db.DB().SetMaxIdleConns(1)
+	return backendPID(ctx, t, db.DB())
 }
 
-func backendPID(ctx context.Context, t *testing.T, q queryRower) int {
+func holdPostgresRowUpdate(ctx context.Context, t *testing.T, raw *sql.DB, pid int, table string) *sql.Conn {
 	t.Helper()
 
-	var pid int
-	if err := q.QueryRowContext(ctx, `SELECT pg_backend_pid()`).Scan(&pid); err != nil {
-		t.Fatalf("failed to query pg_backend_pid: %v", err)
+	holder := mustConn(ctx, t, raw)
+	if _, err := holder.ExecContext(ctx, `SELECT pg_advisory_lock($1)`, postgresRowUpdateBarrierLockID); err != nil {
+		t.Fatalf("failed to hold advisory barrier: %v", err)
 	}
-
-	return pid
+	// Only the repository session pauses, after obtaining the row lock. The
+	// trigger's transaction-scoped advisory lock releases automatically.
+	if _, err := raw.ExecContext(ctx, fmt.Sprintf(`
+		CREATE FUNCTION poolbot_test_row_update_barrier() RETURNS TRIGGER AS $$
+		BEGIN
+			IF pg_backend_pid() = %d THEN
+				PERFORM pg_advisory_xact_lock(%d);
+			END IF;
+			RETURN NEW;
+		END;
+		$$ LANGUAGE plpgsql;
+		CREATE TRIGGER poolbot_test_row_update_barrier AFTER UPDATE ON %s
+		FOR EACH ROW EXECUTE FUNCTION poolbot_test_row_update_barrier();
+	`, pid, postgresRowUpdateBarrierLockID, table)); err != nil {
+		t.Fatalf("failed to install row update barrier on %s: %v", table, err)
+	}
+	return holder
 }
 
-func releasePostgresAdvisoryLock(ctx context.Context, t *testing.T, q queryRower, lockID int) {
+func unlockPostgresRowUpdate(ctx context.Context, t *testing.T, holder *sql.Conn) {
 	t.Helper()
 
 	var released bool
-	if err := q.QueryRowContext(ctx, fmt.Sprintf(`SELECT pg_advisory_unlock(%d)`, lockID)).Scan(&released); err != nil {
-		t.Fatalf("failed to release advisory lock %d: %v", lockID, err)
-	}
-	if !released {
-		t.Fatalf("expected advisory lock %d to be held before release", lockID)
+	if err := holder.QueryRowContext(ctx, `SELECT pg_advisory_unlock($1)`, postgresRowUpdateBarrierLockID).Scan(&released); err != nil || !released {
+		t.Fatalf("failed to release row update barrier: released=%t err=%v", released, err)
 	}
 }
 
-func waitForBlockingPID(ctx context.Context, t *testing.T, observer *sql.DB, blockedPID, blockerPID int) {
+func waitForPostgresBlock(ctx context.Context, t *testing.T, raw *sql.DB, finished <-chan error, blockedPID, blockerPID int) {
 	t.Helper()
 
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
-		var blocked bool
-		if err := observer.QueryRowContext(ctx, `
-			SELECT $2 = ANY(pg_blocking_pids($1))
-		`, blockedPID, blockerPID).Scan(&blocked); err != nil {
-			t.Fatalf("failed to query pg_blocking_pids: %v", err)
-		}
-
-		if blocked {
-			return
-		}
-
-		time.Sleep(10 * time.Millisecond)
+	if blockedPID == blockerPID {
+		t.Fatalf("expected distinct postgres sessions, got shared pid %d", blockedPID)
 	}
-
-	t.Fatalf("timed out waiting for pid %d to be blocked by pid %d", blockedPID, blockerPID)
+	awaitDatabaseCondition(ctx, t, raw, finished, fmt.Sprintf("pid %d to be blocked by pid %d", blockedPID, blockerPID), `
+		SELECT $2 = ANY(pg_blocking_pids($1))
+	`, blockedPID, blockerPID)
 }
 
-func waitForSessionWaitOnUpdate(ctx context.Context, t *testing.T, observer *sql.DB, pid int) {
-	t.Helper()
-	waitForSessionWaitOnQuery(ctx, t, observer, pid, "UPDATE channels")
-}
-
-func waitForSessionWaitOnQuery(ctx context.Context, t *testing.T, observer *sql.DB, pid int, queryFragment string) {
+func assertModeSwitchTimesOut(ctx context.Context, t *testing.T, raw *sql.DB, blockerPID int) {
 	t.Helper()
 
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
-		var waitType string
-		var waitEvent string
-		var state string
-		var query string
-		if err := observer.QueryRowContext(ctx, `
-			SELECT COALESCE(wait_event_type, ''), COALESCE(wait_event, ''), COALESCE(state, ''), COALESCE(query, '')
-			FROM pg_stat_activity
-			WHERE pid = $1
-		`, pid).Scan(&waitType, &waitEvent, &state, &query); err != nil {
-			t.Fatalf("failed to query pg_stat_activity: %v", err)
-		}
-
-		if waitType == "Lock" && strings.Contains(query, queryFragment) {
-			return
-		}
-
-		time.Sleep(10 * time.Millisecond)
+	writer := mustConn(ctx, t, raw)
+	writerPID := backendPID(ctx, t, writer)
+	tx, err := writer.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatalf("failed to begin competing mode switch: %v", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	if _, err := tx.ExecContext(ctx, `SET LOCAL lock_timeout = '2s'`); err != nil {
+		t.Fatalf("failed to bound competing writer's lock wait: %v", err)
 	}
 
-	t.Fatalf("timed out waiting for pid %d to block while running query containing %q", pid, queryFragment)
+	finished := make(chan error, 1)
+	go func() {
+		_, err := tx.ExecContext(ctx, postgresModeSwitchSQL)
+		finished <- err
+	}()
+	waitForPostgresBlock(ctx, t, raw, finished, writerPID, blockerPID)
+	if err := awaitPostgresResult(ctx, t, finished); !isPostgresError(err, postgresLockNotAvailable) {
+		t.Fatalf("expected lock timeout from the competing mode switch, got %v", err)
+	}
+}
+
+func awaitPostgresResult(ctx context.Context, t *testing.T, finished <-chan error) error {
+	t.Helper()
+
+	select {
+	case err := <-finished:
+		return err
+	case <-ctx.Done():
+		t.Fatalf("timed out waiting for PostgreSQL operation: %v", ctx.Err())
+		return ctx.Err()
+	}
 }
 
 func insertPostgresChannel(t *testing.T, db *sql.DB, enabled bool, option string, interval int, lastActivity *time.Time) {
@@ -651,76 +450,4 @@ func assertPostgresChannelRow(t *testing.T, db *sql.DB, expected *postgresChanne
 	if !lastActivity.Time.UTC().Equal(expected.lastActivity.UTC()) {
 		t.Fatalf("expected last_activity %v, got %v", expected.lastActivity.UTC(), lastActivity.Time.UTC())
 	}
-}
-
-func installPostgresUpdateBarrier(t *testing.T, db *sql.DB) {
-	t.Helper()
-
-	if _, err := db.Exec(fmt.Sprintf(`
-		CREATE OR REPLACE FUNCTION poolbot_test_block_after_channels_update()
-		RETURNS TRIGGER AS $$
-		BEGIN
-			PERFORM pg_advisory_lock(%d);
-			PERFORM pg_advisory_unlock(%d);
-			RETURN NEW;
-		END;
-		$$ LANGUAGE plpgsql;
-
-		DROP TRIGGER IF EXISTS poolbot_test_block_after_channels_update ON channels;
-		CREATE TRIGGER poolbot_test_block_after_channels_update
-		AFTER UPDATE ON channels
-		FOR EACH ROW
-		WHEN (NEW.guild_id = 'guild-1' AND NEW.channel_id = 'channel-1')
-		EXECUTE FUNCTION poolbot_test_block_after_channels_update();
-	`, postgresChannelsUpdateBarrierLockID, postgresChannelsUpdateBarrierLockID)); err != nil {
-		t.Fatalf("failed to install postgres update barrier trigger: %v", err)
-	}
-
-	t.Cleanup(func() {
-		if _, err := db.Exec(`
-			DROP TRIGGER IF EXISTS poolbot_test_block_after_channels_update ON channels;
-			DROP FUNCTION IF EXISTS poolbot_test_block_after_channels_update();
-		`); err != nil {
-			if strings.Contains(err.Error(), "database is closed") {
-				return
-			}
-			t.Fatalf("failed to remove postgres update barrier trigger: %v", err)
-		}
-	})
-}
-
-func installPostgresTTSChannelsUpdateBarrier(t *testing.T, db *sql.DB) {
-	t.Helper()
-
-	if _, err := db.Exec(fmt.Sprintf(`
-		CREATE OR REPLACE FUNCTION poolbot_test_block_after_tts_channels_update()
-		RETURNS TRIGGER AS $$
-		BEGIN
-			PERFORM pg_advisory_lock(%d);
-			PERFORM pg_advisory_unlock(%d);
-			RETURN NEW;
-		END;
-		$$ LANGUAGE plpgsql;
-
-		DROP TRIGGER IF EXISTS poolbot_test_block_after_tts_channels_update ON tts_channels;
-		CREATE TRIGGER poolbot_test_block_after_tts_channels_update
-		AFTER UPDATE ON tts_channels
-		FOR EACH ROW
-		WHEN (NEW.guild_id = 'guild-1')
-		EXECUTE FUNCTION poolbot_test_block_after_tts_channels_update();
-	`, postgresTTSChannelsUpdateBarrierLockID, postgresTTSChannelsUpdateBarrierLockID)); err != nil {
-		t.Fatalf("failed to install postgres TTS update barrier trigger: %v", err)
-	}
-
-	t.Cleanup(func() {
-		if _, err := db.Exec(`
-			DROP TRIGGER IF EXISTS poolbot_test_block_after_tts_channels_update ON tts_channels;
-			DROP FUNCTION IF EXISTS poolbot_test_block_after_tts_channels_update();
-		`); err != nil {
-			if strings.Contains(err.Error(), "database is closed") {
-				return
-			}
-			t.Fatalf("failed to remove postgres TTS update barrier trigger: %v", err)
-		}
-	})
 }
