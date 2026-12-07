@@ -23,7 +23,6 @@ var ttsSessionScopedPlaybackFailures = []error{
 	errTTSPlaybackSpeakPermission,
 	errTTSPlaybackSpeakFailed,
 	errTTSPlaybackSpeakStopFailed,
-	errTTSPlaybackSpeakingBridgeStop,
 	errTTSPlaybackVoiceChannelChanged,
 	errTTSPlaybackVoiceStateUnavailable,
 }
