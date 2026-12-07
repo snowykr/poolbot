@@ -172,6 +172,10 @@ func (b *Bot) addMusicTrack(ctx context.Context, req musicAddTrackRequest) (musi
 		logMusicAddTrackFailure(req, guildID, userID, voiceChannelID, queryKind, queryFingerprint, query, "policy_rejected", time.Since(metadataStartedAt), err)
 		return music.Track{}, err
 	}
+	if err := context.Cause(ctx); err != nil {
+		logMusicAddTrackFailure(req, guildID, userID, voiceChannelID, queryKind, queryFingerprint, query, "request_cancelled", time.Since(metadataStartedAt), err)
+		return music.Track{}, err
+	}
 	track.RequestedByID = userID
 	track.GuildID = guildID
 	track.VoiceChannelID = voiceChannelID

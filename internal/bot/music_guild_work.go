@@ -1,6 +1,7 @@
 package bot
 
 import (
+	"context"
 	"errors"
 	"slices"
 	"strings"
@@ -11,30 +12,54 @@ const (
 	maxMusicGuildWorkDepth = 10
 	musicShutdownMessage   = "봇이 종료 중이라 요청을 처리하지 못했습니다. 잠시 후 다시 시도해 주세요."
 
-	musicRequestFailedMessage = "요청을 처리하는 중 오류가 발생했습니다. 잠시 후 다시 시도해 주세요."
+	musicRequestFailedMessage  = "요청을 처리하는 중 오류가 발생했습니다. 잠시 후 다시 시도해 주세요."
+	musicRequestStoppedMessage = "재생 정지로 요청이 취소되었습니다. 다시 시도해 주세요."
 )
 
 var (
 	errMusicRequestShutdown = errors.New("music request refused during shutdown")
 	errMusicRequestFailed   = errors.New("music request failed unexpectedly")
+	errMusicRequestStopped  = errors.New("music request cancelled by stop")
 )
 
 type musicGuildWork struct {
-	run       func()
+	run       func(ctx context.Context)
 	abandoned func(reason error)
 }
 
 func musicGuildWorkAbandonedMessage(reason error) string {
-	if errors.Is(reason, errMusicRequestShutdown) {
+	switch {
+	case errors.Is(reason, errMusicRequestShutdown):
 		return musicShutdownMessage
+	case errors.Is(reason, errMusicRequestStopped):
+		return musicRequestStoppedMessage
+	default:
+		return musicRequestFailedMessage
 	}
-	return musicRequestFailedMessage
 }
 
 type musicGuildWorkSlot struct {
 	bot     *Bot
 	guildID string
 	work    *musicGuildWork
+	ctx     context.Context
+	cancel  context.CancelCauseFunc
+}
+
+func (s *musicGuildWorkSlot) abandonReason() error {
+	cause := context.Cause(s.ctx)
+	switch {
+	case cause == nil:
+		return nil
+	case errors.Is(cause, errMusicRequestStopped):
+		return errMusicRequestStopped
+	default:
+		return errMusicRequestShutdown
+	}
+}
+
+func musicRequestStopped(ctx context.Context) bool {
+	return errors.Is(context.Cause(ctx), errMusicRequestStopped)
 }
 
 type musicGuildWorkLane struct {
@@ -64,9 +89,25 @@ func (b *Bot) reserveMusicGuildWork(guildID string) (*musicGuildWorkSlot, bool) 
 	if len(lane.slots) >= maxMusicGuildWorkDepth {
 		return nil, false
 	}
-	slot := &musicGuildWorkSlot{bot: b, guildID: guildID}
+	ctx, cancel := context.WithCancelCause(b.musicCommandContext())
+	slot := &musicGuildWorkSlot{bot: b, guildID: guildID, ctx: ctx, cancel: cancel}
 	lane.slots = append(lane.slots, slot)
 	return slot, true
+}
+
+func (b *Bot) cancelMusicGuildWorkForStop(guildID string) bool {
+	lanes := &b.musicGuildWork
+	lanes.mu.Lock()
+	defer lanes.mu.Unlock()
+
+	lane := lanes.lanes[strings.TrimSpace(guildID)]
+	if lane == nil {
+		return false
+	}
+	for _, slot := range lane.slots {
+		slot.cancel(errMusicRequestStopped)
+	}
+	return len(lane.slots) > 0
 }
 
 func (s *musicGuildWorkSlot) start(work musicGuildWork) {
@@ -86,6 +127,7 @@ func (s *musicGuildWorkSlot) cancelUnlessStarted() {
 	}
 	lanes.mu.Unlock()
 	if !started {
+		s.cancel(nil)
 		s.bot.drainMusicGuildWorkIfReady(s.guildID)
 	}
 }
@@ -132,21 +174,21 @@ func (l *musicGuildWorkLanes) next(guildID string, finished *musicGuildWorkSlot)
 	return nil
 }
 
-func (l *musicGuildWorkLanes) abandon(guildID string) []*musicGuildWork {
+func (l *musicGuildWorkLanes) abandon(guildID string) []*musicGuildWorkSlot {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	lane := l.lanes[guildID]
 	if lane == nil {
 		return nil
 	}
-	var abandoned []*musicGuildWork
+	var abandoned []*musicGuildWorkSlot
 	var undecided []*musicGuildWorkSlot
 	for _, slot := range lane.slots {
 		if slot.work == nil {
 			undecided = append(undecided, slot)
 			continue
 		}
-		abandoned = append(abandoned, slot.work)
+		abandoned = append(abandoned, slot)
 	}
 	lane.slots = undecided
 	lane.draining = false
@@ -163,8 +205,9 @@ func (b *Bot) drainMusicGuildWorkIfReady(guildID string) {
 	if b.goBackground("music_guild_work", func() { b.drainMusicGuildWork(guildID) }) {
 		return
 	}
-	for _, work := range b.musicGuildWork.abandon(guildID) {
-		abandonMusicGuildWork(work, errMusicRequestShutdown)
+	for _, slot := range b.musicGuildWork.abandon(guildID) {
+		slot.abandon(errMusicRequestShutdown)
+		slot.cancel(nil)
 	}
 }
 
@@ -175,18 +218,26 @@ func (b *Bot) drainMusicGuildWork(guildID string) {
 		if slot == nil {
 			return
 		}
-		if b.backgroundContext().Err() != nil {
-			abandonMusicGuildWork(slot.work, errMusicRequestShutdown)
-		} else if runRecovered("music_guild_work", slot.work.run) {
-			abandonMusicGuildWork(slot.work, errMusicRequestFailed)
+		if reason := slot.abandonReason(); reason != nil {
+			slot.abandon(reason)
+		} else if runRecovered("music_guild_work", func() { slot.work.run(slot.ctx) }) {
+			slot.abandon(errMusicRequestFailed)
 		}
+		slot.cancel(nil)
 		finished = slot
 	}
 }
 
-func abandonMusicGuildWork(work *musicGuildWork, reason error) {
-	if work.abandoned == nil {
+func (s *musicGuildWorkSlot) abandon(reason error) {
+	if s.work.abandoned == nil {
 		return
 	}
-	runRecovered("music_guild_work_abandoned", func() { work.abandoned(reason) })
+	runRecovered("music_guild_work_abandoned", func() { s.work.abandoned(reason) })
+}
+
+func (b *Bot) stopMusicAfterStoppedRequestWasQueued(guildID string) {
+	b.discardMusicPlaybackFailureNotifiersForGuild(guildID)
+	if manager := b.getMusicSessionManager(); manager != nil {
+		manager.RequestStop(guildID)
+	}
 }

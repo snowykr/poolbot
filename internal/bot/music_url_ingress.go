@@ -86,15 +86,19 @@ func (b *Bot) handleMusicURLMessageIngressHandle(handle musicURLMessageHandle) m
 	}
 	defer slot.cancelUnlessStarted()
 	slot.start(musicGuildWork{
-		run: func() {
-			b.addMusicTrackFromURLMessage(guildID, channelID, messageID, userID, voiceChannelID, query)
+		run: func(ctx context.Context) {
+			b.addMusicTrackFromURLMessage(ctx, guildID, channelID, messageID, userID, voiceChannelID, query)
 		},
 		abandoned: func(reason error) {
-			if errors.Is(reason, errMusicRequestShutdown) {
-				b.rejectMusicURLMessage(guildID, channelID, messageID, userID, "shutdown", reason)
+			if errors.Is(reason, errMusicRequestFailed) {
+				b.notifyMusicURLIngressFailure(guildID, channelID, messageID, userID, reason)
 				return
 			}
-			b.notifyMusicURLIngressFailure(guildID, channelID, messageID, userID, reason)
+			outcome := "shutdown"
+			if errors.Is(reason, errMusicRequestStopped) {
+				outcome = "cancelled_by_stop"
+			}
+			b.rejectMusicURLMessage(guildID, channelID, messageID, userID, outcome, reason)
 		},
 	})
 	return result
@@ -116,10 +120,10 @@ func (b *Bot) rejectMusicURLMessage(guildID, channelID, messageID, userID, outco
 	b.notifyMusicURLIngressFailure(guildID, channelID, messageID, userID, reason)
 }
 
-func (b *Bot) addMusicTrackFromURLMessage(guildID, channelID, messageID, userID, voiceChannelID, query string) {
+func (b *Bot) addMusicTrackFromURLMessage(requestCtx context.Context, guildID, channelID, messageID, userID, voiceChannelID, query string) {
 	defer b.deleteConsumedMusicURLMessage(guildID, channelID, messageID, userID)
 
-	ctx, cancel := context.WithTimeout(b.musicCommandContext(), musicMetadataTimeout)
+	ctx, cancel := context.WithTimeout(requestCtx, musicMetadataTimeout)
 	defer cancel()
 	_, err := b.addMusicTrack(ctx, musicAddTrackRequest{
 		GuildID:        guildID,
@@ -131,6 +135,14 @@ func (b *Bot) addMusicTrackFromURLMessage(guildID, channelID, messageID, userID,
 			b.registerMusicURLPlaybackFailureNotifier(track, guildID, channelID, messageID, userID)
 		},
 	})
+	if musicRequestStopped(requestCtx) {
+		if err == nil {
+			b.stopMusicAfterStoppedRequestWasQueued(guildID)
+		}
+		logger.Info("event=%q action=%q outcome=%q guild_id=%q channel_id=%q message_id=%q user_id=%q", "music_url_ingress", "add_track", "cancelled_by_stop", guildID, channelID, messageID, userID)
+		b.notifyMusicURLIngressFailure(guildID, channelID, messageID, userID, errMusicRequestStopped)
+		return
+	}
 	if err != nil {
 		message := "event=%q action=%q outcome=%q guild_id=%q channel_id=%q message_id=%q user_id=%q"
 		args := []interface{}{"music_url_ingress", "add_track", "failed", guildID, channelID, messageID, userID}
@@ -217,8 +229,8 @@ func musicURLIngressFailureNoticeDescription(err error) string {
 		return ""
 	}
 	switch {
-	case errors.Is(err, errMusicRequestShutdown):
-		return musicShutdownMessage
+	case errors.Is(err, errMusicRequestShutdown), errors.Is(err, errMusicRequestStopped):
+		return musicGuildWorkAbandonedMessage(err)
 	case errors.Is(err, errMusicDiscordTokenUnconfigured), errors.Is(err, errMusicDisgoVoiceManagerUnavailable):
 		return "음악 재생 봇이 아직 준비 중입니다. 잠시 후 다시 시도해 주세요."
 	case errors.Is(err, errMusicUserVoiceChannelRequired),
