@@ -23,6 +23,7 @@ type ownLeaveMusicHarness struct {
 	holdFirstJoin       chan struct{}
 	firstJoinEntered    chan struct{}
 	failTracksWith      []error
+	allowTrackFailure   <-chan struct{}
 	failedTracks        int
 	ownVoiceChannel     music.OwnVoiceChannelFunc
 	firstJoinOnce       sync.Once
@@ -89,6 +90,13 @@ func newOwnLeaveMusicHarness(t *testing.T, configure func(*ownLeaveMusicHarness)
 	player := music.TrackPlayerFunc(func(ctx context.Context, _ music.VoiceConnection, track music.Track) error {
 		harness.started <- track
 		if failure := harness.nextTrackFailure(); failure != nil {
+			if harness.allowTrackFailure != nil {
+				select {
+				case <-harness.allowTrackFailure:
+				case <-ctx.Done():
+					return ctx.Err()
+				}
+			}
 			return failure
 		}
 		select {
@@ -269,9 +277,21 @@ func TestMusicBotExternalLeaveStopsSessionOwnedVoiceConnection(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			harness := newOwnLeaveMusicHarness(t, tt.configure)
+			allowFailure := make(chan struct{})
+			releaseFailure := sync.OnceFunc(func() { close(allowFailure) })
+			defer releaseFailure()
+			harness := newOwnLeaveMusicHarness(t, func(h *ownLeaveMusicHarness) {
+				tt.configure(h)
+				h.allowTrackFailure = allowFailure
+			})
 			harness.enqueue(t, "bad", "good-1", "good-2")
 			harness.mustStart(t, "bad")
+			snapshot := harness.manager.Snapshot("guild-1")
+			if snapshot.Current == nil || snapshot.Current.Title != "bad" || len(snapshot.Queue) != 2 ||
+				snapshot.Queue[0].Title != "good-1" || snapshot.Queue[1].Title != "good-2" {
+				t.Fatalf("before voice leave: snapshot = %+v, want bad playing with both successors queued", snapshot)
+			}
+			releaseFailure()
 			if tt.resumedTitle != "" {
 				harness.mustStart(t, tt.resumedTitle)
 			}
