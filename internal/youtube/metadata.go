@@ -17,16 +17,13 @@ import (
 // ErrUnsupportedURL reports a URL outside the supported YouTube host set.
 var ErrUnsupportedURL = errors.New("unsupported youtube URL")
 
-// ErrPlaylistURLUnsupported reports playlist URLs, which music playback does not
-// support while it resolves only one track per command.
+// ErrPlaylistURLUnsupported reports a playlist URL where a single video is required.
 var ErrPlaylistURLUnsupported = errors.New("youtube playlist URL unsupported")
 
-// ErrBotVerificationRequired reports YouTube rejecting yt-dlp as automated
-// traffic and asking for sign-in or cookies.
+// ErrBotVerificationRequired reports YouTube asking yt-dlp to prove it is not a bot.
 var ErrBotVerificationRequired = errors.New("youtube bot verification required")
 
-// ErrCountryRestricted reports YouTube rejecting playback metadata because the
-// video is unavailable from the current country or region.
+// ErrCountryRestricted reports a video that is unavailable in the current country or region.
 var ErrCountryRestricted = errors.New("youtube country restricted")
 
 // Metadata contains the resolved YouTube track details used by music playback.
@@ -134,8 +131,7 @@ func SearchMetadata(ctx context.Context, query string, limit int, command Metada
 	return result.Results, nil
 }
 
-// SearchMetadataWithStats resolves a keyword into validated YouTube metadata
-// candidates and reports raw yt-dlp entry, valid metadata, and invalid payload counts.
+// SearchMetadataWithStats resolves a keyword into validated YouTube metadata candidates with extraction counts.
 func SearchMetadataWithStats(ctx context.Context, query string, limit int, command MetadataCommand) (MetadataSearchResult, error) {
 	if ctx == nil {
 		return MetadataSearchResult{}, fmt.Errorf("metadata context is nil")

@@ -1,427 +1,253 @@
 package music
 
 import (
-	"context"
 	"errors"
+	"slices"
+	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
-func TestSessionRecoverableTransportRetryIsBounded(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
-	defer cancel()
+func transportFailure(resumeMS int) error {
+	return &RecoverableTransportPlaybackError{SentPackets: 3118, ResumeMS: resumeMS, Classification: "udp_write", Err: errors.New("closed udp")}
+}
 
-	lifecycle := &recordingLifecycle{}
-	started := make(chan Track, 3)
-	manager := NewSessionManager(nil, WithVoiceLifecycle(lifecycle, TrackPlayerFunc(func(_ context.Context, _ VoiceConnection, track Track) error {
-		started <- track
-		if track.Title == "first" {
-			return &RecoverableTransportPlaybackError{SentPackets: 10, ResumeMS: 0, ResumeAttempt: -1, Classification: "udp_write", Err: errors.New("closed udp")}
+func TestRecoverableTransportFailureRetriesTheTrackOnceFromWhereItStopped(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		h := newHarness(t)
+		h.enqueue("first", "second")
+		first := h.expectPlay("first")
+		if first.Attempt != (PlaybackAttempt{}) {
+			t.Fatalf("first attempt = %+v, want a fresh start", first.Attempt)
 		}
-		return nil
-	})))
 
-	if err := manager.Enqueue(ctx, "guild-1", Track{URL: "https://example.test/1", Title: "first", VoiceChannelID: "voice-1"}); err != nil {
-		t.Fatalf("enqueue first returned error: %v", err)
-	}
-	if err := manager.Enqueue(ctx, "guild-1", Track{URL: "https://example.test/2", Title: "second", VoiceChannelID: "voice-1"}); err != nil {
-		t.Fatalf("enqueue second returned error: %v", err)
+		first.finish(transportFailure(59360))
+
+		retry := h.expectPlay("first")
+		if want := (PlaybackAttempt{ResumeMS: 59360, ResumeAttempt: 1, SentPackets: 3118, Classification: "udp_write"}); retry.Attempt != want {
+			t.Fatalf("retry attempt = %+v, want %+v", retry.Attempt, want)
+		}
+		h.expectCounts(2, 1)
+		if failures := h.failureLogs(); len(failures) != 0 {
+			t.Fatalf("a retried failure was reported as a playback failure: %+v", failures)
+		}
+		retrying := h.logsWhere(func(event SessionLogEvent) bool { return event.Outcome == "retrying" })
+		if len(retrying) != 1 || retrying[0].QueueItemID != "q-1" || !retrying[0].HiddenPending || !retrying[0].RetryPending {
+			t.Fatalf("retrying logs = %+v, want one for q-1 with the retry pending", retrying)
+		}
+
+		retry.finish(transportFailure(60000))
+
+		h.expectPlay("second").finish(nil)
+		h.expectIdle()
+		h.expectCounts(3, 3)
+		if failures := h.failureLogs(); len(failures) != 1 || failures[0].QueueItemID != "q-1" {
+			t.Fatalf("failure logs = %+v, want the failed retry of q-1", failures)
+		}
+	})
+}
+
+func TestRecoverableTransportFailureIsNotRetried(t *testing.T) {
+	tests := []struct {
+		name         string
+		refuse       bool
+		control      func(*SessionManager) bool
+		wantNext     string
+		wantFailures int
+	}{
+		{name: "when the retry policy refuses", refuse: true, wantFailures: 1},
+		{name: "after Next", control: func(m *SessionManager) bool { return m.Next(testGuild) }, wantNext: "second"},
+		{name: "after Previous", control: func(m *SessionManager) bool { return m.Previous(testGuild) }, wantNext: "first"},
 	}
 
-	mustStartTrack(ctx, t, started, "first")
-	mustStartTrack(ctx, t, started, "first")
-	mustStartTrack(ctx, t, started, "second")
-	select {
-	case track := <-started:
-		t.Fatalf("unexpected extra playback %q", track.Title)
-	case <-time.After(25 * time.Millisecond):
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				var policyCalls recorder[[2]string]
+				h := newHarness(t, WithRecoverableRetryPolicy(func(guildID, channelID string) bool {
+					policyCalls.add([2]string{guildID, channelID})
+					return !tt.refuse
+				}))
+				h.onCancel = func(Track) error { return transportFailure(1000) }
+				h.enqueue("first", "second")
+				first := h.expectPlay("first")
+
+				if tt.control != nil {
+					if !tt.control(h.manager) {
+						t.Fatal("control returned false while a track was playing")
+					}
+				} else {
+					first.finish(transportFailure(1000))
+				}
+
+				if tt.wantNext == "" {
+					h.expectIdle()
+					h.expectNoPlay()
+					h.expectCounts(1, 1)
+				} else {
+					next := h.expectPlay(tt.wantNext)
+					if next.Attempt != (PlaybackAttempt{}) {
+						t.Fatalf("%s started with retry metadata %+v", tt.wantNext, next.Attempt)
+					}
+				}
+				if failures := h.failureLogs(); len(failures) != tt.wantFailures {
+					t.Fatalf("failure logs = %+v, want %d", failures, tt.wantFailures)
+				}
+				calls := policyCalls.all()
+				if len(calls) == 0 || slices.ContainsFunc(calls, func(call [2]string) bool { return call != [2]string{testGuild, testChannel} }) {
+					t.Fatalf("retry policy calls = %q, want only %s/%s", calls, testGuild, testChannel)
+				}
+			})
+		})
 	}
 }
 
-func TestSessionRecoverableTransportRetryPolicyBlocksRetryAndClearsQueue(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
-	defer cancel()
-
-	lifecycle := &recordingLifecycle{}
-	started := make(chan Track, 3)
-	releaseFirst := make(chan struct{})
-	logged := make(chan SessionLogEvent, 4)
-	manager := NewSessionManager(nil,
-		WithVoiceLifecycle(lifecycle, TrackPlayerFunc(func(_ context.Context, _ VoiceConnection, track Track) error {
-			started <- track
-			if track.Title == "first" {
-				<-releaseFirst
-				return &RecoverableTransportPlaybackError{SentPackets: 10, ResumeMS: 1000, ResumeAttempt: 0, Classification: "udp_write", Err: errors.New("closed udp")}
+func TestControlsDuringTheHiddenRetryGap(t *testing.T) {
+	const resumed = " (resumed)"
+	tests := []struct {
+		name            string
+		control         func(*testing.T, *harness)
+		wantPlays       []string
+		wantRetryPaused bool
+	}{
+		{name: "none", wantPlays: []string{"first" + resumed, "second"}},
+		{name: "Enqueue publishes no idle snapshot", control: func(t *testing.T, h *harness) {
+			h.events.reset()
+			h.enqueue("third")
+			synctest.Wait()
+			if events := h.events.all(); len(events) != 0 {
+				t.Fatalf("published %d snapshots while the retry was hidden: %+v", len(events), events)
 			}
-			return nil
-		})),
-		WithRecoverableRetryPolicy(func(_, _ string) bool { return false }),
-		WithLogCallback(func(event SessionLogEvent) { logged <- event }),
-	)
-
-	if err := manager.Enqueue(ctx, "guild-1", Track{URL: "https://example.test/1", Title: "first", VoiceChannelID: "voice-1"}); err != nil {
-		t.Fatalf("enqueue first returned error: %v", err)
-	}
-	mustStartTrack(ctx, t, started, "first")
-	if err := manager.Enqueue(ctx, "guild-1", Track{URL: "https://example.test/2", Title: "second", VoiceChannelID: "voice-1"}); err != nil {
-		t.Fatalf("enqueue second returned error: %v", err)
-	}
-	close(releaseFirst)
-
-	select {
-	case track := <-started:
-		t.Fatalf("unexpected retry or queued playback after retry policy blocked recovery: %q", track.Title)
-	case <-time.After(50 * time.Millisecond):
-	}
-	snapshot := manager.Snapshot("guild-1")
-	if snapshot.Playing || snapshot.Current != nil || len(snapshot.Queue) != 0 {
-		t.Fatalf("snapshot after blocked retry = %+v, want terminal empty session", snapshot)
-	}
-	joins, disconnects := lifecycle.counts()
-	if joins != 1 || disconnects != 1 {
-		t.Fatalf("joins/disconnects = %d/%d, want 1/1", joins, disconnects)
-	}
-
-	foundBlockedLog := false
-	for {
-		select {
-		case event := <-logged:
-			if event.Reason == "recoverable_voice_transport_retry_blocked" && event.ClearQueue {
-				foundBlockedLog = true
+		}, wantPlays: []string{"first" + resumed, "second", "third"}},
+		{name: "Next skips the interrupted track", control: func(t *testing.T, h *harness) {
+			if !h.manager.Next(testGuild) {
+				t.Fatal("Next returned false")
 			}
-		default:
-			if !foundBlockedLog {
-				t.Fatal("missing retry blocked log with clear_queue=true")
+			if !h.manager.Snapshot(testGuild).PreviousAvailable {
+				t.Fatal("the skipped track is not available to Previous")
 			}
-			return
-		}
-	}
-}
-
-func TestSessionRecoverableTransportFailureDoesNotOverrideSkip(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
-	defer cancel()
-
-	lifecycle := &recordingLifecycle{}
-	started := make(chan Track, 3)
-	release := make(chan struct{})
-	manager := NewSessionManager(nil, WithVoiceLifecycle(lifecycle, TrackPlayerFunc(func(playCtx context.Context, _ VoiceConnection, track Track) error {
-		started <- track
-		if track.Title == "first" {
-			<-release
-			return &RecoverableTransportPlaybackError{SentPackets: 10, ResumeMS: 0, ResumeAttempt: 0, Classification: "udp_write", Err: errors.New("closed udp")}
-		}
-		return nil
-	})))
-
-	if err := manager.Enqueue(ctx, "guild-1", Track{URL: "https://example.test/1", Title: "first", VoiceChannelID: "voice-1"}); err != nil {
-		t.Fatalf("enqueue first returned error: %v", err)
-	}
-	if err := manager.Enqueue(ctx, "guild-1", Track{URL: "https://example.test/2", Title: "second", VoiceChannelID: "voice-1"}); err != nil {
-		t.Fatalf("enqueue second returned error: %v", err)
-	}
-	mustStartTrack(ctx, t, started, "first")
-	if !manager.Skip("guild-1") {
-		t.Fatal("Skip returned false")
-	}
-	close(release)
-	mustStartTrack(ctx, t, started, "second")
-}
-
-type retryBlockingDisconnectLifecycle struct {
-	disconnectStarted chan struct{}
-	releaseDisconnect chan struct{}
-	joins             int
-}
-
-func (l *retryBlockingDisconnectLifecycle) Join(context.Context, string, string) (VoiceConnection, error) {
-	l.joins++
-	return &retryBlockingDisconnectConn{lifecycle: l, guildID: "guild-1", channelID: "voice-1"}, nil
-}
-
-type retryBlockingDisconnectConn struct {
-	lifecycle *retryBlockingDisconnectLifecycle
-	guildID   string
-	channelID string
-}
-
-func (c *retryBlockingDisconnectConn) GuildID() string   { return c.guildID }
-func (c *retryBlockingDisconnectConn) ChannelID() string { return c.channelID }
-func (c *retryBlockingDisconnectConn) Disconnect() error {
-	select {
-	case <-c.lifecycle.disconnectStarted:
-	default:
-		close(c.lifecycle.disconnectStarted)
-	}
-	<-c.lifecycle.releaseDisconnect
-	return nil
-}
-
-func TestSessionRetryGapSuppressesMisleadingIdleEvent(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
-	defer cancel()
-
-	lifecycle := &retryBlockingDisconnectLifecycle{disconnectStarted: make(chan struct{}), releaseDisconnect: make(chan struct{})}
-	started := make(chan Track, 3)
-	events := make(chan SessionEvent, 8)
-	manager := NewSessionManager(nil,
-		WithVoiceLifecycle(lifecycle, TrackPlayerFunc(func(playCtx context.Context, _ VoiceConnection, track Track) error {
-			started <- track
-			if track.Title == "first" {
-				return &RecoverableTransportPlaybackError{SentPackets: 10, ResumeMS: 0, ResumeAttempt: 0, Classification: "udp_write", Err: errors.New("closed udp")}
+		}, wantPlays: []string{"second"}},
+		{name: "Previous restarts the interrupted track", control: func(t *testing.T, h *harness) {
+			if !h.manager.Previous(testGuild) {
+				t.Fatal("Previous returned false")
 			}
-			return nil
-		})),
-		WithEventCallback(func(event SessionEvent) { events <- event }),
-	)
-
-	if err := manager.Enqueue(ctx, "guild-1", Track{URL: "https://example.test/1", Title: "first", VoiceChannelID: "voice-1"}); err != nil {
-		t.Fatalf("enqueue first returned error: %v", err)
-	}
-	mustStartTrack(ctx, t, started, "first")
-	<-lifecycle.disconnectStarted
-	time.Sleep(25 * time.Millisecond)
-
-	drainEvents := true
-	for drainEvents {
-		select {
-		case <-events:
-		default:
-			drainEvents = false
-		}
-	}
-
-	if err := manager.Enqueue(ctx, "guild-1", Track{URL: "https://example.test/2", Title: "second", VoiceChannelID: "voice-1"}); err != nil {
-		t.Fatalf("enqueue second returned error: %v", err)
-	}
-	select {
-	case event := <-events:
-		if event.Snapshot.Current == nil {
-			t.Fatalf("received misleading idle event while retry hidden: %#v", event.Snapshot)
-		}
-	case <-time.After(25 * time.Millisecond):
-	}
-
-	close(lifecycle.releaseDisconnect)
-	mustStartTrack(ctx, t, started, "first")
-	mustStartTrack(ctx, t, started, "second")
-}
-
-func TestSessionSkipClearsHiddenRetryDuringDisconnectGap(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
-	defer cancel()
-
-	lifecycle := &retryBlockingDisconnectLifecycle{disconnectStarted: make(chan struct{}), releaseDisconnect: make(chan struct{})}
-	started := make(chan Track, 3)
-	manager := NewSessionManager(nil, WithVoiceLifecycle(lifecycle, TrackPlayerFunc(func(playCtx context.Context, _ VoiceConnection, track Track) error {
-		started <- track
-		if track.Title == "first" {
-			return &RecoverableTransportPlaybackError{SentPackets: 10, ResumeMS: 0, ResumeAttempt: 0, Classification: "udp_write", Err: errors.New("closed udp")}
-		}
-		return nil
-	})))
-
-	if err := manager.Enqueue(ctx, "guild-1", Track{URL: "https://example.test/1", Title: "first", VoiceChannelID: "voice-1"}); err != nil {
-		t.Fatalf("enqueue first returned error: %v", err)
-	}
-	if err := manager.Enqueue(ctx, "guild-1", Track{URL: "https://example.test/2", Title: "second", VoiceChannelID: "voice-1"}); err != nil {
-		t.Fatalf("enqueue second returned error: %v", err)
-	}
-	mustStartTrack(ctx, t, started, "first")
-	<-lifecycle.disconnectStarted
-
-	if !manager.Skip("guild-1") {
-		t.Fatal("Skip returned false during hidden retry gap")
-	}
-	close(lifecycle.releaseDisconnect)
-	mustStartTrack(ctx, t, started, "second")
-	select {
-	case track := <-started:
-		t.Fatalf("unexpected retry after skip during gap: %q", track.Title)
-	case <-time.After(25 * time.Millisecond):
-	}
-}
-
-func TestSessionPreviousDuringHiddenRetryRestartsInterruptedTrack(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
-	defer cancel()
-
-	lifecycle := &retryBlockingDisconnectLifecycle{disconnectStarted: make(chan struct{}), releaseDisconnect: make(chan struct{})}
-	started := make(chan Track, 3)
-	attempts := make(chan PlaybackAttempt, 3)
-	failedFirst := false
-	manager := NewSessionManager(nil, WithVoiceLifecycle(lifecycle, TrackPlayerFunc(func(playCtx context.Context, _ VoiceConnection, track Track) error {
-		started <- track
-		attempt, _ := PlaybackAttemptFromContext(playCtx)
-		attempts <- attempt
-		if track.Title == "first" && !failedFirst {
-			failedFirst = true
-			return &RecoverableTransportPlaybackError{SentPackets: 10, ResumeMS: 0, ResumeAttempt: 0, Classification: "udp_write", Err: errors.New("closed udp")}
-		}
-		return nil
-	})))
-
-	if err := manager.Enqueue(ctx, "guild-1", Track{URL: "https://example.test/1", Title: "first", VoiceChannelID: "voice-1"}); err != nil {
-		t.Fatalf("enqueue first returned error: %v", err)
-	}
-	if err := manager.Enqueue(ctx, "guild-1", Track{URL: "https://example.test/2", Title: "second", VoiceChannelID: "voice-1"}); err != nil {
-		t.Fatalf("enqueue second returned error: %v", err)
-	}
-	mustStartTrack(ctx, t, started, "first")
-	<-lifecycle.disconnectStarted
-	<-attempts
-
-	if !manager.Previous("guild-1") {
-		t.Fatal("Previous returned false during hidden retry gap")
-	}
-	close(lifecycle.releaseDisconnect)
-	mustStartTrack(ctx, t, started, "first")
-	restartAttempt := <-attempts
-	if restartAttempt.ResumeAttempt != 0 || restartAttempt.ResumeMS != 0 {
-		t.Fatalf("previous restart attempt metadata = %#v, want normal restart metadata", restartAttempt)
-	}
-	mustStartTrack(ctx, t, started, "second")
-}
-
-func TestSessionPauseAppliesToHiddenRetryDuringDisconnectGap(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
-	defer cancel()
-
-	lifecycle := &retryBlockingDisconnectLifecycle{disconnectStarted: make(chan struct{}), releaseDisconnect: make(chan struct{})}
-	started := make(chan Track, 3)
-	retryStarted := make(chan struct{})
-	releaseRetry := make(chan struct{})
-	failedFirst := false
-	manager := NewSessionManager(nil, WithVoiceLifecycle(lifecycle, TrackPlayerFunc(func(playCtx context.Context, _ VoiceConnection, track Track) error {
-		started <- track
-		attempt, _ := PlaybackAttemptFromContext(playCtx)
-		if track.Title == "first" && !failedFirst {
-			failedFirst = true
-			return &RecoverableTransportPlaybackError{SentPackets: 10, ResumeMS: 0, ResumeAttempt: 0, Classification: "udp_write", Err: errors.New("closed udp")}
-		}
-		if attempt.ResumeAttempt == 1 {
-			close(retryStarted)
-			<-releaseRetry
-		}
-		return nil
-	})))
-
-	if err := manager.Enqueue(ctx, "guild-1", Track{URL: "https://example.test/1", Title: "first", VoiceChannelID: "voice-1"}); err != nil {
-		t.Fatalf("enqueue first returned error: %v", err)
-	}
-	mustStartTrack(ctx, t, started, "first")
-	<-lifecycle.disconnectStarted
-
-	if !manager.Pause("guild-1") {
-		t.Fatal("Pause returned false during hidden retry gap")
-	}
-	close(lifecycle.releaseDisconnect)
-	mustStartTrack(ctx, t, started, "first")
-	<-retryStarted
-	if snapshot := manager.Snapshot("guild-1"); !snapshot.Paused {
-		t.Fatalf("retry snapshot Paused = false, want true")
-	}
-	if !manager.Resume("guild-1") {
-		t.Fatal("Resume returned false for paused retry")
-	}
-	close(releaseRetry)
-}
-
-func TestFixedPlaybackTimeoutIsNotResumeAdjusted(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
-	defer cancel()
-
-	lifecycle := &recordingLifecycle{}
-	retryStarted := make(chan PlaybackAttempt, 1)
-	retrySurvivedInitialWindow := make(chan struct{}, 1)
-	retryCancelled := make(chan struct{}, 1)
-	failedFirst := false
-	manager := NewSessionManager(nil,
-		WithVoiceLifecycle(lifecycle, TrackPlayerFunc(func(playCtx context.Context, _ VoiceConnection, track Track) error {
-			attempt, _ := PlaybackAttemptFromContext(playCtx)
-			if track.Title == "first" && !failedFirst {
-				failedFirst = true
-				return &RecoverableTransportPlaybackError{SentPackets: 100, ResumeMS: 1000, ResumeAttempt: attempt.ResumeAttempt, Classification: "udp_write", Err: errors.New("closed udp")}
+		}, wantPlays: []string{"first", "second"}},
+		{name: "Pause carries over to the retry", control: func(t *testing.T, h *harness) {
+			if paused, changed := h.manager.TogglePause(testGuild); !paused || !changed {
+				t.Fatalf("TogglePause = %t, %t", paused, changed)
 			}
-			retryStarted <- attempt
-			select {
-			case <-playCtx.Done():
-				t.Fatalf("fixed timeout retry was canceled immediately after resume offset: %v", playCtx.Err())
-			case <-time.After(20 * time.Millisecond):
-				retrySurvivedInitialWindow <- struct{}{}
+		}, wantPlays: []string{"first" + resumed, "second"}, wantRetryPaused: true},
+		{name: "RequestStop drops the retry without waiting", control: func(t *testing.T, h *harness) {
+			h.manager.TogglePause(testGuild)
+			h.enqueue("third")
+			if !h.manager.RequestStop(testGuild) {
+				t.Fatal("RequestStop returned false")
 			}
-			<-playCtx.Done()
-			retryCancelled <- struct{}{}
-			return playCtx.Err()
-		})),
-		WithPlaybackTimeout(50*time.Millisecond),
-	)
-	defer manager.Shutdown()
+			if snapshot := h.manager.Snapshot(testGuild); snapshot.Paused || len(snapshot.Queue) != 0 || snapshot.PreviousAvailable {
+				t.Fatalf("snapshot after RequestStop = %+v, want nothing left to play", snapshot)
+			}
+			if _, changed := h.manager.TogglePause(testGuild); changed {
+				t.Fatal("TogglePause still controls the dropped retry")
+			}
+			if h.manager.Previous(testGuild) {
+				t.Fatal("Previous still restarts the dropped retry")
+			}
+		}},
+	}
 
-	if err := manager.Enqueue(ctx, "guild-1", Track{URL: "https://example.test/1", Title: "first", VoiceChannelID: "voice-1"}); err != nil {
-		t.Fatalf("enqueue returned error: %v", err)
-	}
-	select {
-	case attempt := <-retryStarted:
-		if attempt.ResumeAttempt != 1 || attempt.ResumeMS != 1000 {
-			t.Fatalf("retry attempt metadata = %#v, want resume attempt metadata", attempt)
-		}
-	case <-ctx.Done():
-		t.Fatal("retry attempt did not start")
-	}
-	select {
-	case <-retrySurvivedInitialWindow:
-	case <-ctx.Done():
-		t.Fatal("retry did not survive initial fixed-timeout window")
-	}
-	select {
-	case <-retryCancelled:
-	case <-ctx.Done():
-		t.Fatal("retry was not eventually canceled by fixed timeout")
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				h := newHarness(t)
+				releaseGap := h.holdDisconnect(1)
+				h.enqueue("first", "second")
+				h.expectPlay("first").finish(transportFailure(1000))
+				synctest.Wait()
+
+				if tt.control != nil {
+					tt.control(t, h)
+				}
+				releaseGap()
+
+				for i, want := range tt.wantPlays {
+					title, isRetry := strings.CutSuffix(want, resumed)
+					p := h.expectPlay(title)
+					if got := p.Attempt.ResumeAttempt == 1 && p.Attempt.ResumeMS == 1000; got != isRetry {
+						t.Fatalf("%s attempt = %+v, want resumed %t", title, p.Attempt, isRetry)
+					}
+					if i == 0 && h.manager.Snapshot(testGuild).Paused != tt.wantRetryPaused {
+						t.Fatalf("Paused when %s started = %t, want %t", title, !tt.wantRetryPaused, tt.wantRetryPaused)
+					}
+					p.finish(nil)
+				}
+				h.expectIdle()
+				h.expectNoPlay()
+				if len(tt.wantPlays) == 0 {
+					terminal := h.logsWhere(func(event SessionLogEvent) bool { return event.Action == "terminal_clear" })
+					if len(terminal) != 1 || !terminal[0].HiddenPending || !terminal[0].RetryPending || !terminal[0].ClearQueue {
+						t.Fatalf("terminal logs = %+v, want one recording the dropped retry", terminal)
+					}
+				}
+			})
+		})
 	}
 }
 
-func TestPlaybackTimeoutFuncRetryResumeOffsetCanExhaustBudget(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
-	defer cancel()
+func TestArmedPreviousDuringTheHiddenRetryGapStepsBack(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		h := newHarness(t)
+		releaseGap := h.holdDisconnect(1)
+		h.enqueue("zero", "first", "second")
+		h.expectPlay("zero").finish(nil)
+		h.expectPlay("first")
+		if !h.manager.Previous(testGuild) {
+			t.Fatal("Previous returned false")
+		}
+		h.expectPlay("first").finish(transportFailure(1000))
+		synctest.Wait()
 
-	lifecycle := &recordingLifecycle{}
-	retryStarted := make(chan PlaybackAttempt, 1)
-	retryCancelled := make(chan error, 1)
-	failedFirst := false
-	manager := NewSessionManager(nil,
-		WithVoiceLifecycle(lifecycle, TrackPlayerFunc(func(playCtx context.Context, _ VoiceConnection, track Track) error {
-			attempt, _ := PlaybackAttemptFromContext(playCtx)
-			if track.Title == "first" && !failedFirst {
-				failedFirst = true
-				return &RecoverableTransportPlaybackError{SentPackets: 100, ResumeMS: 1000, ResumeAttempt: attempt.ResumeAttempt, Classification: "udp_write", Err: errors.New("closed udp")}
+		if !h.manager.Previous(testGuild) {
+			t.Fatal("Previous returned false during the hidden retry gap")
+		}
+		releaseGap()
+
+		for _, title := range []string{"zero", "first", "second"} {
+			p := h.expectPlay(title)
+			if p.Attempt != (PlaybackAttempt{}) {
+				t.Fatalf("%s started with retry metadata %+v", title, p.Attempt)
 			}
-			retryStarted <- attempt
-			<-playCtx.Done()
-			retryCancelled <- playCtx.Err()
-			return playCtx.Err()
-		})),
-		WithPlaybackTimeoutFunc(func(Track) time.Duration { return 50 * time.Millisecond }),
-	)
-	defer manager.Shutdown()
+			p.finish(nil)
+		}
+	})
+}
 
-	if err := manager.Enqueue(ctx, "guild-1", Track{URL: "https://example.test/1", Title: "first", VoiceChannelID: "voice-1"}); err != nil {
-		t.Fatalf("enqueue returned error: %v", err)
+func TestRetryPlaybackTimeoutBudget(t *testing.T) {
+	tests := []struct {
+		name   string
+		option SessionOption
+		want   time.Duration
+	}{
+		{name: "fixed timeout starts over", option: WithPlaybackTimeout(3 * time.Second), want: 3 * time.Second},
+		{name: "policy timeout keeps what is left after the resume point", option: WithPlaybackTimeoutFunc(func(Track) time.Duration { return 3 * time.Second }), want: 2 * time.Second},
+		{name: "policy timeout already spent", option: WithPlaybackTimeoutFunc(func(Track) time.Duration { return 500 * time.Millisecond }), want: 0},
 	}
-	select {
-	case attempt := <-retryStarted:
-		if attempt.ResumeAttempt != 1 || attempt.ResumeMS != 1000 {
-			t.Fatalf("retry attempt metadata = %#v, want resume attempt metadata", attempt)
-		}
-	case <-ctx.Done():
-		t.Fatal("retry attempt did not start")
-	}
-	select {
-	case err := <-retryCancelled:
-		if !errors.Is(err, context.Canceled) {
-			t.Fatalf("retry cancellation error = %v, want context cancellation", err)
-		}
-	case <-time.After(100 * time.Millisecond):
-		t.Fatal("retry with exhausted timeout budget was not canceled")
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				h := newHarness(t, tt.option)
+				h.enqueue("first")
+				h.expectPlay("first").finish(transportFailure(1000))
+				retry := h.expectPlay("first")
+				startedAt := time.Now()
+
+				<-retry.Ctx.Done()
+
+				if elapsed := time.Since(startedAt); elapsed < tt.want || elapsed > tt.want+activePlaybackTimeoutCheckInterval(tt.want) {
+					t.Fatalf("retry cancelled after %v, want %v", elapsed, tt.want)
+				}
+			})
+		})
 	}
 }

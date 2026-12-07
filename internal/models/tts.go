@@ -9,11 +9,11 @@ const (
 	TTSRoleGrantStatePending = "pending"
 	// TTSRoleGrantStateTracked marks a bot-owned grant that is durably tracked and eligible for cleanup.
 	TTSRoleGrantStateTracked = "tracked"
-	// TTSRoleGrantStateIntentOnly marks a persisted pre-add intent that must remain non-owning until a later confirmed add path upgrades it.
+	// TTSRoleGrantStateIntentOnly marks a recorded pre-add intent that does not own the role.
 	TTSRoleGrantStateIntentOnly = "intent_only"
-	// TTSRoleGrantStateUnconfirmed marks an ambiguous grant whose ownership must not be inferred from passive role presence.
+	// TTSRoleGrantStateUnconfirmed marks an ambiguous grant whose ownership is unknown.
 	TTSRoleGrantStateUnconfirmed = "unconfirmed"
-	// TTSRoleGrantStateAppliedUnconfirmed marks a successful unresolved add that remains explicitly non-owning until a later safe recovery path reclaims ownership.
+	// TTSRoleGrantStateAppliedUnconfirmed marks an applied but unresolved add that does not own the role.
 	TTSRoleGrantStateAppliedUnconfirmed = "applied_unconfirmed"
 )
 
@@ -73,8 +73,7 @@ type TTSRoleGrant struct {
 	UpdatedAt time.Time `db:"updated_at"`
 }
 
-// TTSRoleGrantRecovery stores a durable fallback ownership marker when the main
-// TTS role-grant row could not be persisted after a Discord role add attempt.
+// TTSRoleGrantRecovery is the fallback ownership marker kept when the role-grant row could not be written.
 type TTSRoleGrantRecovery struct {
 	GuildID   string    `db:"guild_id"`
 	UserID    string    `db:"user_id"`
@@ -84,8 +83,7 @@ type TTSRoleGrantRecovery struct {
 	UpdatedAt time.Time `db:"updated_at"`
 }
 
-// TTSRoleGrantReceipt stores a second durable fallback marker when both the
-// main role-grant row and the recovery row could not be persisted.
+// TTSRoleGrantReceipt is the last-resort ownership marker kept when the recovery row could not be written either.
 type TTSRoleGrantReceipt struct {
 	GuildID   string    `db:"guild_id"`
 	UserID    string    `db:"user_id"`

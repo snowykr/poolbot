@@ -28,9 +28,7 @@ func WithPlaybackTimeout(timeout time.Duration) SessionOption {
 	}
 }
 
-// WithPlaybackTimeoutFunc sets the per-track playback timeout policy. A zero
-// timeout leaves playback cancel-only, without a total deadline. Retry attempts
-// subtract their resume offset from finite policy timeouts.
+// WithPlaybackTimeoutFunc sets a per-track playback timeout policy where zero means no limit.
 func WithPlaybackTimeoutFunc(timeout func(Track) time.Duration) SessionOption {
 	return func(manager *SessionManager) {
 		if timeout == nil {
@@ -65,16 +63,14 @@ func WithVoiceLifecycle(lifecycle VoiceLifecycle, player TrackPlayer) SessionOpt
 	}
 }
 
-// WithRecoverableRetryPolicy controls whether recoverable voice transport
-// failures should reconnect and retry playback for the same voice channel.
+// WithRecoverableRetryPolicy decides whether a recoverable transport failure is retried.
 func WithRecoverableRetryPolicy(policy RecoverableRetryPolicy) SessionOption {
 	return func(manager *SessionManager) {
 		manager.recoverableRetryPolicy = policy
 	}
 }
 
-// WithOwnVoiceChannel lets the session tell its own voice departures from
-// external ones by asking where the music bot currently is.
+// WithOwnVoiceChannel reports where the music bot currently is in a guild.
 func WithOwnVoiceChannel(ownVoiceChannel OwnVoiceChannelFunc) SessionOption {
 	return func(manager *SessionManager) {
 		manager.ownVoiceChannelFn = ownVoiceChannel

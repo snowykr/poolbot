@@ -51,8 +51,7 @@ func (w colorlessWriter) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
-// Init initializes the logger with the specified log level and configures log rotation.
-// Logs are written to both stdout and a rotating file using lumberjack.
+// Init configures the global logger to write to stdout and a rotating log file.
 func Init(level string) {
 	newLog := logrus.New()
 
@@ -97,9 +96,9 @@ func Init(level string) {
 
 	newLogRotator := &lumberjack.Logger{
 		Filename:   filepath.Join(logDir, "poolbot.log"),
-		MaxSize:    100, // megabytes
+		MaxSize:    100,
 		MaxBackups: 3,
-		MaxAge:     7, // days
+		MaxAge:     7,
 		Compress:   true,
 	}
 
@@ -127,7 +126,7 @@ func currentLogger() *logrus.Logger {
 	return current
 }
 
-// Close closes the log file and releases resources
+// Close releases the global logger and its log file.
 func Close() error {
 	logMu.Lock()
 	defer logMu.Unlock()
@@ -169,9 +168,7 @@ func Error(format string, args ...interface{}) {
 	}
 }
 
-// LogUnfiltered writes a message at the requested severity without applying the
-// global logger level. Use this for dependency-specific loggers that own their
-// own verbosity setting.
+// LogUnfiltered logs at the given level regardless of the global log level.
 func LogUnfiltered(level string, format string, args ...interface{}) {
 	current := currentLogger()
 	if current == nil {
