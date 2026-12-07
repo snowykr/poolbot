@@ -3,7 +3,6 @@ package bot
 import (
 	"context"
 	"crypto/rand"
-	"database/sql"
 	"encoding/hex"
 	"fmt"
 	"net/http"
@@ -158,6 +157,7 @@ type messageDeleteClassification struct {
 
 type claimedMessageExpiryTarget struct {
 	row       *models.MessageExpiry
+	policy    *models.Channel
 	channel   cleanupChannelTarget
 	messageID string
 	attempts  int
@@ -345,6 +345,7 @@ func (b *Bot) partitionClaimedMessageExpiryTargetsByCurrentTimerConfig(targets [
 			return nil, nil, err
 		}
 		if matches {
+			target.policy = config
 			current = append(current, target)
 			continue
 		}
@@ -357,6 +358,14 @@ func (b *Bot) partitionClaimedMessageExpiryTargetsByCurrentTimerConfig(targets [
 func (b *Bot) deleteReadyClaimedMessageExpiryBatch(ctx context.Context, batch claimedMessageExpiryBatch) error {
 	if len(batch.targets) == 0 {
 		return nil
+	}
+
+	var observedPolicy *models.Channel
+	for _, target := range batch.targets {
+		if target.policy != nil {
+			observedPolicy = target.policy
+			break
+		}
 	}
 
 	authorizedTargets, err := b.authorizeClaimedMessageExpiryTargetsForDelete(ctx, batch.targets)
@@ -390,7 +399,7 @@ func (b *Bot) deleteReadyClaimedMessageExpiryBatch(ctx context.Context, batch cl
 		errorReason string
 	}
 
-	var successful []claimedMessageExpiryTarget
+	var successful, denied []claimedMessageExpiryTarget
 	retryGroups := make(map[retryGroupKey][]claimedMessageExpiryTarget)
 	retryOrder := make([]retryGroupKey, 0)
 	failedGroups := make(map[string][]claimedMessageExpiryTarget)
@@ -406,6 +415,11 @@ func (b *Bot) deleteReadyClaimedMessageExpiryBatch(ctx context.Context, batch cl
 				retryDelay:  computeExpiryRetryDelay(target.attempts),
 				errorReason: "delete wrapper returned no result",
 			}
+		}
+
+		if observedPolicy != nil && target.requiresTimerConfig() && classifyDiscordRequestFailure(result.err) == discordRequestFailureAccessDenied {
+			denied = append(denied, target)
+			continue
 		}
 
 		switch result.outcome {
@@ -447,6 +461,17 @@ func (b *Bot) deleteReadyClaimedMessageExpiryBatch(ctx context.Context, batch cl
 		}
 	}
 
+	if len(denied) > 0 {
+		if _, err := b.recordCleanupPermissionDenial(ctx, observedPolicy); err != nil {
+			return err
+		}
+		// The channel policy, not a per-message retry delay, holds these rows.
+		// A newer policy or an already-advanced denial round owns the next attempt.
+		if _, err := b.releaseClaimedMessageExpiryTargets(ctx, denied, 0, "cleanup permission denied"); err != nil {
+			return err
+		}
+	}
+
 	return nil
 }
 
@@ -460,6 +485,9 @@ func groupClaimedMessageExpiryTargetBatches(targets []claimedMessageExpiryTarget
 		if leftKey != rightKey {
 			return leftKey < rightKey
 		}
+		if ordered[i].requiresTimerConfig() != ordered[j].requiresTimerConfig() {
+			return ordered[i].requiresTimerConfig()
+		}
 		if !ordered[i].row.ExpiresAt.Equal(ordered[j].row.ExpiresAt) {
 			return ordered[i].row.ExpiresAt.Before(ordered[j].row.ExpiresAt)
 		}
@@ -471,7 +499,7 @@ func groupClaimedMessageExpiryTargetBatches(targets []claimedMessageExpiryTarget
 	currentChannelKey := ""
 	for _, target := range ordered {
 		channelKey := target.channel.taskKey()
-		if len(current) == 0 || channelKey != currentChannelKey || len(current) >= MessageDeleteBatchSize {
+		if len(current) == 0 || channelKey != currentChannelKey || target.requiresTimerConfig() != current[0].requiresTimerConfig() || len(current) >= MessageDeleteBatchSize {
 			if len(current) > 0 {
 				batches = append(batches, newClaimedMessageExpiryBatchFromTargets(current))
 			}
@@ -634,10 +662,6 @@ func (b *Bot) releaseClaimedMessageExpiries(ctx context.Context, claimed []*mode
 	if b.db == nil {
 		return 0, fmt.Errorf("database is unavailable")
 	}
-	if retryDelay <= 0 {
-		retryDelay = computeExpiryRetryDelay(maxClaimAttempts(claimed))
-	}
-
 	return b.db.ReleaseClaimedMessageExpiries(claimed, retryDelay, lastError)
 }
 
@@ -657,16 +681,6 @@ func (b *Bot) markClaimedMessageExpiriesFailed(ctx context.Context, claimed []*m
 	}
 
 	return b.db.MarkClaimedMessageExpiriesFailed(claimed, lastError)
-}
-
-func maxClaimAttempts(claimed []*models.MessageExpiry) int {
-	maxAttempts := 0
-	for _, expiry := range claimed {
-		if expiry != nil && expiry.Attempts > maxAttempts {
-			maxAttempts = expiry.Attempts
-		}
-	}
-	return maxAttempts
 }
 
 func (b *Bot) reapExpiredMessageExpiryLeases(ctx context.Context) (int64, error) {
@@ -694,21 +708,5 @@ func (b *Bot) nextPendingMessageExpiryDueAt(ctx context.Context) (*time.Time, er
 		return nil, fmt.Errorf("database is unavailable")
 	}
 
-	var nextDueAt time.Time
-	err := b.db.DB().QueryRowContext(ctx, `
-		SELECT GREATEST(available_at, expires_at) AS due_at
-		FROM message_expiries
-		WHERE state = 'pending'
-		ORDER BY GREATEST(available_at, expires_at), id
-		LIMIT 1
-	`).Scan(&nextDueAt)
-	if err != nil {
-		if err == sql.ErrNoRows {
-			return nil, nil
-		}
-		return nil, fmt.Errorf("failed to query next pending message expiry due time: %w", err)
-	}
-
-	nextDueAt = normalizeTimestamp(nextDueAt)
-	return &nextDueAt, nil
+	return b.db.NextPendingMessageExpiryDueAt(ctx)
 }

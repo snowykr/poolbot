@@ -969,11 +969,97 @@ func TestClaimDueMessageExpiriesSkipsLockedRow(t *testing.T) {
 	}
 }
 
+func TestTimerExpiryEnsureAndReactivationLockOrdering(t *testing.T) {
+	t.Parallel()
+	for _, ensureFirst := range []bool{true, false} {
+		name := "reactivation wins before stale ensure"
+		if ensureFirst {
+			name = "reactivation sees expiry committed by ensure"
+		}
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			target := newMigratedTestDatabase(t)
+			ensurer, resumer := target.connect(t), target.connect(t)
+			raw := target.open(t)
+			const id = "racing-expiry"
+			seedDueMessageExpiry(t, raw, id)
+			if _, err := raw.Exec(`UPDATE message_expiries SET state = 'failed', attempts = 2 WHERE message_id = $1`, id); err != nil {
+				t.Fatalf("seed a failed expiry eligible for ensure: %v", err)
+			}
+			expiry := queryMessageExpiryByMessageID(t, raw, id)
+			now := queryDatabaseClock(t, raw)
+			original := mustReadCleanupPolicy(t, resumer, expiry.GuildID, expiry.ChannelID)
+			suspended := mustSuspendCleanupPolicy(t, resumer, original, now)
+			ctx, cancel := context.WithTimeout(t.Context(), postgresProofTimeout)
+			defer cancel()
+			ensurePID, resumePID := singleSessionPID(ctx, t, ensurer), singleSessionPID(ctx, t, resumer)
+
+			ensureDone, resumeDone := make(chan error, 1), make(chan error, 1)
+			var changed bool
+			var resumed *models.Channel
+			ensure := func() {
+				var err error
+				changed, err = ensurer.EnsureMessageExpiryIfTimerConfigMatches(expiry, original.Interval, original.ConfigGeneration)
+				ensureDone <- err
+			}
+			resume := func() {
+				var err error
+				resumed, err = resumer.ReactivateCleanupPermissionSuspension(ctx, suspended.GuildID, suspended.ChannelID, suspended.PolicyRevision, now)
+				resumeDone <- err
+			}
+			firstPID, secondPID, barrierTable := resumePID, ensurePID, "channels"
+			first, second, firstDone, secondDone := resume, ensure, resumeDone, ensureDone
+			if ensureFirst {
+				firstPID, secondPID, barrierTable = ensurePID, resumePID, "message_expiries"
+				first, second, firstDone, secondDone = ensure, resume, ensureDone, resumeDone
+			}
+			holder := holdPostgresRowUpdate(ctx, t, raw, firstPID, barrierTable)
+			defer func() { _, _ = holder.ExecContext(t.Context(), `SELECT pg_advisory_unlock_all()`) }()
+			holderPID := backendPID(ctx, t, holder)
+			go first()
+			waitForPostgresBlock(ctx, t, raw, firstDone, firstPID, holderPID)
+			if ensureFirst {
+				// A non-key channel writer conflicts with SHARE, but not KEY SHARE.
+				var rowID int64
+				err := raw.QueryRowContext(ctx, `SELECT id FROM channels WHERE id = $1 FOR NO KEY UPDATE NOWAIT`, original.ID).Scan(&rowID)
+				if !isPostgresError(err, postgresLockNotAvailable) {
+					t.Fatalf("ensure did not lock out a non-key channel write: %v", err)
+				}
+			}
+			go second()
+			waitForPostgresBlock(ctx, t, raw, secondDone, secondPID, firstPID)
+			unlockPostgresRowUpdate(ctx, t, holder)
+			if err := awaitPostgresResult(ctx, t, firstDone); err != nil {
+				t.Fatalf("first operation failed: %v", err)
+			}
+			if err := awaitPostgresResult(ctx, t, secondDone); err != nil {
+				t.Fatalf("second operation failed: %v", err)
+			}
+
+			assertResumedCleanupPolicy(t, suspended, resumed)
+			if changed != ensureFirst {
+				t.Fatalf("ensure changed = %t, want %t", changed, ensureFirst)
+			}
+			stored := queryMessageExpiryByMessageID(t, raw, id)
+			if stored == nil || stored.ID != expiry.ID || !stored.ExpiresAt.Equal(expiry.ExpiresAt) || !stored.AvailableAt.Equal(expiry.AvailableAt) {
+				t.Fatalf("expiry identity or schedule changed: got %+v, before %+v", stored, expiry)
+			}
+			if ensureFirst {
+				if stored.State != models.MessageExpiryStatePending || stored.ConfigGeneration != resumed.ConfigGeneration || stored.Attempts != 0 {
+					t.Fatalf("expiry revived while resume waited was not transferred: %+v", stored)
+				}
+			} else if stored.State != models.MessageExpiryStateFailed || stored.ConfigGeneration != original.ConfigGeneration || stored.Attempts != expiry.Attempts || !stored.UpdatedAt.Equal(expiry.UpdatedAt) {
+				t.Fatalf("stale ensure changed the old failed expiry: %+v", stored)
+			}
+		})
+	}
+}
+
 func TestNextPendingMessageExpiryDueAtQuery(t *testing.T) {
 	t.Run("returns nil for empty queue", func(t *testing.T) {
 		db := newTestDatabase(t)
 
-		dueAt := queryNextPendingMessageExpiryDueAt(t, db.db)
+		dueAt := queryNextPendingMessageExpiryDueAt(t, db)
 		if dueAt != nil {
 			t.Fatalf("expected nil due time for empty queue, got %v", *dueAt)
 		}
@@ -1017,7 +1103,7 @@ func TestNextPendingMessageExpiryDueAtQuery(t *testing.T) {
 			State:            models.MessageExpiryStateFailed,
 		})
 
-		dueAt := queryNextPendingMessageExpiryDueAt(t, db.db)
+		dueAt := queryNextPendingMessageExpiryDueAt(t, db)
 		if dueAt == nil {
 			t.Fatal("expected pending queue to return next due time")
 		}
@@ -1026,6 +1112,172 @@ func TestNextPendingMessageExpiryDueAtQuery(t *testing.T) {
 			t.Fatalf("expected next due time %v, got %v", expected, *dueAt)
 		}
 	})
+
+	t.Run("prefers the earliest effective retry and ignores retrying channels without pending rows", func(t *testing.T) {
+		db := newTestDatabase(t)
+		base := queryDatabaseClock(t, db.db)
+		for _, fixture := range []struct {
+			channel string
+			due     time.Duration
+			retry   time.Duration
+		}{
+			{channel: "healthy", due: 40 * time.Minute},
+			{channel: "retry-delays-early-row", due: 10 * time.Minute, retry: 45 * time.Minute},
+			{channel: "row-later-than-retry", due: 30 * time.Minute, retry: 20 * time.Minute},
+			{channel: "empty-retrying-channel", retry: time.Minute},
+		} {
+			config := &models.ChannelConfig{GuildID: "guild-1", ChannelID: fixture.channel, Enabled: true, Option: "timer", Interval: 600}
+			if err := db.ReplaceTimerConfigAndRequeueMessageExpiries(config); err != nil {
+				t.Fatalf("configure timer: %v", err)
+			}
+			if fixture.retry > 0 {
+				policy := mustReadCleanupPolicy(t, db, config.GuildID, config.ChannelID)
+				mustRecordCleanupDenial(t, db, policy, base.Add(fixture.retry))
+			}
+			if fixture.due > 0 {
+				insertMessageExpiryRow(t, db.db, &models.MessageExpiry{
+					GuildID: config.GuildID, ChannelID: config.ChannelID, MessageID: fixture.channel,
+					CreatedAt: base, ExpiresAt: base.Add(10 * time.Minute), AvailableAt: base.Add(fixture.due),
+					ConfigGeneration: *config.ConfigGeneration,
+				})
+			}
+		}
+		want := base.Add(30 * time.Minute)
+		if dueAt := queryNextPendingMessageExpiryDueAt(t, db); !timePtrsEqual(dueAt, &want) {
+			t.Fatalf("next due = %v, want %v", dueAt, want)
+		}
+	})
+}
+
+func TestTimerMessageExpiriesRespectCleanupPermissionHold(t *testing.T) {
+	t.Parallel()
+	for _, suspended := range []bool{false, true} {
+		name := "waiting for retry"
+		if suspended {
+			name = "suspended"
+		}
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			db := newTestDatabase(t)
+			const guildID, channelID, healthyChannelID = "guild-1", "channel-1", "healthy"
+			for _, id := range []string{channelID, healthyChannelID} {
+				config := &models.ChannelConfig{GuildID: guildID, ChannelID: id, Enabled: true, Option: "timer", Interval: 600}
+				if err := db.ReplaceTimerConfigAndRequeueMessageExpiries(config); err != nil {
+					t.Fatalf("configure timer: %v", err)
+				}
+			}
+			policy := mustReadCleanupPolicy(t, db, guildID, channelID)
+			healthyPolicy := mustReadCleanupPolicy(t, db, guildID, healthyChannelID)
+			now := queryDatabaseClock(t, db.db)
+			createdAt := now.Add(-20 * time.Minute)
+			base := &models.MessageExpiry{
+				GuildID: guildID, ChannelID: channelID, Source: models.MessageExpirySourceUserMessage,
+				CreatedAt: createdAt, ExpiresAt: createdAt.Add(10 * time.Minute), AvailableAt: now.Add(-5 * time.Minute),
+				ConfigGeneration: policy.ConfigGeneration, State: models.MessageExpiryStatePending,
+			}
+			seed := func(row *models.MessageExpiry, id string) {
+				t.Helper()
+				row.MessageID = id
+				row.ID = insertMessageExpiryRow(t, db.db, row)
+			}
+			heldLease := *base
+			heldLease.State, heldLease.Attempts = models.MessageExpiryStateLeased, 1
+			leaseToken, worker, lastError := "held-lease", "old-worker", "prior retry"
+			leaseUntil := now.Add(time.Minute)
+			heldLease.LeaseToken, heldLease.WorkerID, heldLease.LastError = &leaseToken, &worker, &lastError
+			heldLease.LeaseUntil = &leaseUntil
+			seed(&heldLease, "held-lease")
+			heldDeleting := heldLease
+			heldDeleting.State = models.MessageExpiryStateDeleting
+			seed(&heldDeleting, "held-deleting")
+
+			seed(base, "held-pending")
+			later := *base
+			later.AvailableAt = now.Add(2 * time.Hour)
+			seed(&later, "held-later")
+			staleGeneration := *base
+			staleGeneration.ConfigGeneration++
+			seed(&staleGeneration, "stale-generation")
+			staleInterval := *base
+			staleInterval.ExpiresAt = staleInterval.ExpiresAt.Add(time.Second)
+			seed(&staleInterval, "stale-interval")
+			// Use matching generation and duration so only the source exemption lets the notice through.
+			notice := *base
+			notice.Source = models.MessageExpirySourceMusicURLNotice
+			seed(&notice, "notice")
+			healthy := *base
+			healthy.ChannelID, healthy.ConfigGeneration = healthyChannelID, healthyPolicy.ConfigGeneration
+			seed(&healthy, "healthy")
+
+			retryAt := now.Add(time.Hour)
+			if suspended {
+				mustSuspendCleanupPolicy(t, db, policy, retryAt)
+			} else {
+				mustRecordCleanupDenial(t, db, policy, retryAt)
+			}
+			if dueAt := queryNextPendingMessageExpiryDueAt(t, db); !timePtrsEqual(dueAt, &base.AvailableAt) {
+				t.Fatalf("next due must include unrelated work: got %v, want %v", dueAt, base.AvailableAt)
+			}
+
+			claimed, err := db.ClaimDueMessageExpiries("new-worker")
+			if err != nil || len(claimed) != 4 {
+				t.Fatalf("claim should include healthy, stale and notice rows only: got %d, %v", len(claimed), err)
+			}
+			for i, id := range []int64{staleGeneration.ID, staleInterval.ID, notice.ID, healthy.ID} {
+				if claimed[i].ID != id {
+					t.Fatalf("claimed row %d = %d, want %d", i, claimed[i].ID, id)
+				}
+			}
+
+			authorized, err := db.AuthorizeClaimedMessageExpiriesForDelete(append(claimed, &heldLease, &heldDeleting))
+			if err != nil || len(authorized) != 2 || authorized[0].ID != notice.ID || authorized[1].ID != healthy.ID {
+				t.Fatalf("authorization should include only notice and healthy rows: got %d, %v", len(authorized), err)
+			}
+			for _, expected := range []*models.MessageExpiry{base, &later, &heldLease, &heldDeleting} {
+				stored := queryMessageExpiryByMessageID(t, db.db, expected.MessageID)
+				if stored == nil || stored.State != models.MessageExpiryStatePending || stored.LeaseToken != nil || stored.LeaseUntil != nil || stored.WorkerID != nil ||
+					!stored.AvailableAt.Equal(expected.AvailableAt) || !stored.ExpiresAt.Equal(expected.ExpiresAt) || stored.Attempts != expected.Attempts ||
+					(expected.LastError != nil && (stored.LastError == nil || *stored.LastError != *expected.LastError)) {
+					t.Fatalf("permission hold did not preserve pending row %q: %+v", expected.MessageID, stored)
+				}
+			}
+			if affected, err := db.DeleteClaimedMessageExpiries(claimed[:2]); err != nil || affected != 2 {
+				t.Fatalf("stale leases should remain settleable: affected=%d, err=%v", affected, err)
+			}
+			if affected, err := db.DeleteClaimedMessageExpiries([]*models.MessageExpiry{&heldLease, &heldDeleting}); err != nil || affected != 0 {
+				t.Fatalf("old leases must not delete paused rows: affected=%d, err=%v", affected, err)
+			}
+			var wantDueAt *time.Time
+			if !suspended {
+				wantDueAt = &retryAt
+			}
+			if dueAt := queryNextPendingMessageExpiryDueAt(t, db); !timePtrsEqual(dueAt, wantDueAt) {
+				t.Fatalf("next due with only held rows = %v, want %v", dueAt, wantDueAt)
+			}
+			if claimed, err := db.ClaimDueMessageExpiries("new-worker"); err != nil || len(claimed) != 0 {
+				t.Fatalf("held rows should not be reclaimed: got %d, %v", len(claimed), err)
+			}
+			if suspended {
+				return
+			}
+
+			// Move the stored deadline into the database clock's past without waiting on wall time.
+			if _, err := db.db.Exec(`UPDATE channels SET denied_retry_at = clock_timestamp() - interval '1 second' WHERE id = $1`, policy.ID); err != nil {
+				t.Fatalf("advance past retry time: %v", err)
+			}
+			claimed, err = db.ClaimDueMessageExpiries("retry-worker")
+			if err != nil || len(claimed) != 3 {
+				t.Fatalf("expected three rows to be reclaimed after retry deadline: got %d, %v", len(claimed), err)
+			}
+			authorized, err = db.AuthorizeClaimedMessageExpiriesForDelete(claimed)
+			if err != nil || len(authorized) != 3 {
+				t.Fatalf("expected three eligible timer rows to authorize: got %d, %v", len(authorized), err)
+			}
+			if dueAt := queryNextPendingMessageExpiryDueAt(t, db); !timePtrsEqual(dueAt, &later.AvailableAt) {
+				t.Fatalf("next due must honor later availability: got %v, want %v", dueAt, later.AvailableAt)
+			}
+		})
+	}
 }
 
 func TestDeleteClaimedMessageExpiries(t *testing.T) {
@@ -2100,24 +2352,12 @@ func queryMessageExpiryByMessageID(t *testing.T, db *sql.DB, messageID string) *
 	return expiry
 }
 
-func queryNextPendingMessageExpiryDueAt(t *testing.T, db *sql.DB) *time.Time {
+func queryNextPendingMessageExpiryDueAt(t *testing.T, db *Database) *time.Time {
 	t.Helper()
 
-	var dueAt time.Time
-	err := db.QueryRow(`
-		SELECT GREATEST(available_at, expires_at) AS due_at
-		FROM message_expiries
-		WHERE state = 'pending'
-		ORDER BY GREATEST(available_at, expires_at), id
-		LIMIT 1
-	`).Scan(&dueAt)
+	dueAt, err := db.NextPendingMessageExpiryDueAt(t.Context())
 	if err != nil {
-		if err == sql.ErrNoRows {
-			return nil
-		}
 		t.Fatalf("failed to query next pending message expiry due time: %v", err)
 	}
-
-	normalized := dueAt.UTC().Truncate(time.Microsecond)
-	return &normalized
+	return dueAt
 }

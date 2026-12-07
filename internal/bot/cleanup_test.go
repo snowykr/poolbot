@@ -2978,13 +2978,15 @@ func TestExecuteInactiveCleanupRemovesStaleTaskWhenModeChanges(t *testing.T) {
 	b := newTestBot()
 	taskKey := "guild-1:channel-1"
 	armedAt := time.Date(2026, time.March, 12, 1, 0, 0, 0, time.UTC)
-	task := &CleanupTask{ChannelID: "channel-1", Interval: 300, Mode: CleanupModeInactive}
+	task := newInactiveCleanupTask("channel-1", 300, &armedAt, defaultTimerGeneration, nil)
 	b.cleanupTasks[taskKey] = task
 	b.getChannelConfigFn = func(guildID, channelID string) (*models.Channel, error) {
 		return &models.Channel{GuildID: guildID, ChannelID: channelID, Enabled: true, Option: CleanupModeTimer, Interval: 600}, nil
 	}
 
-	err := b.executeInactiveCleanupTarget(context.Background(), cleanupChannelTarget{GuildID: "guild-1", ID: "channel-1", Name: "room"}, taskKey, task, &armedAt, armedAt)
+	target := cleanupChannelTarget{GuildID: "guild-1", ID: "channel-1", Name: "room"}
+	observed := &models.Channel{GuildID: target.GuildID, ChannelID: target.ID, Enabled: true, Option: CleanupModeInactive, Interval: 300, LastActivity: &armedAt, ConfigGeneration: defaultTimerGeneration}
+	err := b.executeInactiveCleanupTarget(context.Background(), inactiveCleanupRun{channel: target, taskKey: taskKey, task: task}, armedAt, observed)
 	if err != nil {
 		t.Fatalf("executeInactiveCleanup returned error: %v", err)
 	}
@@ -3007,7 +3009,7 @@ func TestInactiveGenerationFinalizeSkipsLastActivityClearWhenGenerationAdvancesA
 	b.getChannelConfigFn = func(guildID, channelID string) (*models.Channel, error) {
 		configLookups++
 		generation := taskGeneration
-		if configLookups >= 4 {
+		if configLookups >= 3 {
 			generation = advancedGeneration
 		}
 		return &models.Channel{
@@ -3039,7 +3041,9 @@ func TestInactiveGenerationFinalizeSkipsLastActivityClearWhenGenerationAdvancesA
 		return nil
 	}
 
-	err := b.executeInactiveCleanupTarget(context.Background(), newCleanupChannelTarget(channel), taskKey, task, &armedAt, armedAt)
+	target := newCleanupChannelTarget(channel)
+	observed := &models.Channel{GuildID: target.GuildID, ChannelID: target.ID, Enabled: true, Option: CleanupModeInactive, Interval: 300, LastActivity: &armedAt, ConfigGeneration: taskGeneration}
+	err := b.executeInactiveCleanupTarget(context.Background(), inactiveCleanupRun{channel: target, taskKey: taskKey, task: task}, armedAt, observed)
 	if err != nil {
 		t.Fatalf("executeInactiveCleanup returned error: %v", err)
 	}
@@ -3844,18 +3848,28 @@ func TestExecuteInactiveCleanupRetiresPersistedConfigOnTerminalUnknownChannel(t 
 	}
 }
 
-func TestExecuteInactiveCleanupKeepsRetryingMissingAccessFetchErrors(t *testing.T) {
+func TestExecuteInactiveCleanupWaitsForPersistedMissingAccessRetryUntilCanceled(t *testing.T) {
 	b := newTestBot()
 	channel := &discordChannel{ID: "channel-1", GuildID: "guild-1", Name: "inactive-room"}
 	taskKey := fmt.Sprintf("%s:%s", channel.GuildID, channel.ID)
-	armedAt := normalizeTimestamp(time.Now().UTC().Add(-10 * time.Minute))
+	now := time.Date(2026, time.November, 20, 12, 0, 0, 0, time.UTC)
+	b.cleanupNowFn = func() time.Time { return now }
+	armedAt := now.Add(-10 * time.Minute)
 	delays := make(chan time.Duration, 1)
 	readyToCancel := make(chan struct{})
 	stopped := make(chan struct{})
 	waitCalls := 0
 
-	b.getChannelConfigFn = func(guildID, channelID string) (*models.Channel, error) {
-		return &models.Channel{GuildID: guildID, ChannelID: channelID, Enabled: true, Option: CleanupModeInactive, Interval: 300, LastActivity: &armedAt}, nil
+	policy := &models.Channel{GuildID: channel.GuildID, ChannelID: channel.ID, Enabled: true, Option: CleanupModeInactive, Interval: 300, LastActivity: &armedAt}
+	b.getChannelConfigFn = func(string, string) (*models.Channel, error) {
+		snapshot := *policy
+		return &snapshot, nil
+	}
+	b.recordCleanupPermissionDenialFn = func(_ context.Context, _, _ string, _ int64, _ int, retryAt time.Time) (*models.Channel, error) {
+		policy.DeniedAttempts++
+		policy.DeniedRetryAt = &retryAt
+		snapshot := *policy
+		return &snapshot, nil
 	}
 	b.removeChannelConfigIfMatchesFn = func(string, string, string, int, *time.Time) (bool, error) {
 		t.Fatal("expected retryable missing access error not to retire persisted config")

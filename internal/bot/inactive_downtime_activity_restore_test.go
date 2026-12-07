@@ -229,6 +229,7 @@ func TestInactiveStartupRestoreBacksOffInsteadOfArmingFromUnverifiedActivity(t *
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
 			harness := newInactiveRestoreHarness(t, now, 24*60*60, &overdue, test.newestPage, test.fetchErr)
+			bindInactiveRestorePermissionState(harness, now)
 			b := harness.bot
 			b.removeChannelConfigIfMatchesFn = func(string, string, string, int, *time.Time) (bool, error) {
 				t.Error("an unverified downtime check must not retire the persisted config")

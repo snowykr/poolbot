@@ -168,6 +168,7 @@ type Bot struct {
 	timerNowFn                                               func() time.Time
 	cleanupNowFn                                             func() time.Time
 	cleanupWaitFn                                            func(ctx context.Context, delay time.Duration) bool
+	recordCleanupPermissionDenialFn                          func(ctx context.Context, guildID, channelID string, policyRevision int64, observedAttempts int, retryAt time.Time) (*models.Channel, error)
 	afterInactiveStartupDelayComputedFn                      func(taskKey string, task *CleanupTask, delay time.Duration)
 	afterInactiveStartupLookupFn                             func(guildID, channelID string, channel *discordChannel)
 	followUpWithEmbedHandleFn                                func(handle commandInteractionHandle, title, description string, color int)

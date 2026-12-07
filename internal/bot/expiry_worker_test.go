@@ -1093,7 +1093,82 @@ func TestExpiryWorkerMarksUnknownChannelDeleteFailuresPermanent(t *testing.T) {
 	}
 }
 
-func TestExpiryWorkerMarksPermissionDeleteFailuresPermanent(t *testing.T) {
+func TestExpiryWorkerRetainsTimerRowsAfterPermissionDenial(t *testing.T) {
+	now := time.Date(2026, time.March, 28, 12, 50, 0, 0, time.UTC)
+	lease := "lease-a"
+	for _, casMiss := range []bool{false, true} {
+		t.Run(fmt.Sprintf("cas_miss_%t", casMiss), func(t *testing.T) {
+			b := newTestBot()
+			b.cleanupNowFn = func() time.Time { return now }
+			policy := &models.Channel{GuildID: "guild-1", ChannelID: "channel-1", Enabled: true, Option: CleanupModeTimer, Interval: 300, ConfigGeneration: 7, PolicyRevision: 9, DeniedAttempts: 1}
+			b.getChannelConfigFn = func(string, string) (*models.Channel, error) { return policy, nil }
+			row := func(id int64, messageID, source string) *models.MessageExpiry {
+				return &models.MessageExpiry{ID: id, GuildID: policy.GuildID, ChannelID: policy.ChannelID, MessageID: messageID, Source: source, CreatedAt: now.Add(-6 * time.Minute), ExpiresAt: now.Add(-time.Minute), ConfigGeneration: 7, LeaseToken: &lease}
+			}
+			claimed := []*models.MessageExpiry{row(1, "101", ""), row(2, "102", ""), row(3, "103", ""), row(4, "104", models.MessageExpirySourceMusicURLNotice)}
+			wireNoopExpiryWorkerProcessingHooks(b)
+			failure := terminalChannelLookupError(http.StatusForbidden, discordErrCodeMissingPermissions, "Missing Permissions")
+			b.deleteChannelMessagesDetailedFn = func(_ string, ids []string) []messageDeleteResult {
+				switch strings.Join(ids, ",") {
+				case "101,102,103":
+					return []messageDeleteResult{
+						{messageID: "101", outcome: messageDeleteOutcomeDeleted},
+						{messageID: "102", outcome: messageDeleteOutcomeFailed, err: failure},
+						{messageID: "103", outcome: messageDeleteOutcomeFailed, err: failure},
+					}
+				case "104":
+					return []messageDeleteResult{{messageID: "104", outcome: messageDeleteOutcomeFailed, err: failure}}
+				default:
+					t.Fatalf("unexpected expiry delete batch %v", ids)
+					return nil
+				}
+			}
+			var events []string
+			b.markClaimedMessageExpiriesFailedFn = func(_ context.Context, rows []*models.MessageExpiry, _ string) (int64, error) {
+				if len(rows) != 1 || rows[0].ID != 4 {
+					t.Fatalf("failed rows = %v; only the separate notice can fail permanently", rows)
+				}
+				events = append(events, "fail-notice")
+				return 1, nil
+			}
+			b.deleteClaimedMessageExpiriesFn = func(_ context.Context, rows []*models.MessageExpiry) (int64, error) {
+				if len(rows) != 1 || rows[0].ID != 1 {
+					t.Fatalf("completed rows = %v; want only the successful timer row", rows)
+				}
+				events = append(events, "complete-success")
+				return 1, nil
+			}
+			b.recordCleanupPermissionDenialFn = func(_ context.Context, guild, channel string, revision int64, observed int, retryAt time.Time) (*models.Channel, error) {
+				if guild != policy.GuildID || channel != policy.ChannelID || revision != 9 || observed != 1 || !retryAt.Equal(now.Add(computeTimerRetryDelay(1))) {
+					t.Fatalf("unexpected denial observation: %s/%s rev=%d attempts=%d retry=%v", guild, channel, revision, observed, retryAt)
+				}
+				events = append(events, "record-once")
+				if casMiss {
+					return nil, nil
+				}
+				committed := *policy
+				committed.DeniedAttempts++
+				committed.DeniedRetryAt = &retryAt
+				return &committed, nil
+			}
+			b.releaseClaimedMessageExpiriesFn = func(_ context.Context, rows []*models.MessageExpiry, delay time.Duration, _ string) (int64, error) {
+				if len(rows) != 2 || rows[0].ID != 2 || rows[1].ID != 3 || delay != 0 {
+					t.Fatalf("released rows = %v after %v; want both denied rows held by the channel policy", rows, delay)
+				}
+				events = append(events, "release-denied")
+				return 2, nil
+			}
+			if err := b.processClaimedMessageExpiries(context.Background(), claimed); err != nil {
+				t.Fatal(err)
+			}
+			if got := strings.Join(events, ","); got != "complete-success,record-once,release-denied,fail-notice" {
+				t.Fatalf("expiry settlement = %s", got)
+			}
+		})
+	}
+}
+
+func TestExpiryWorkerMarksNoticePermissionDeleteFailuresPermanent(t *testing.T) {
 	tests := []struct {
 		name string
 		err  error
@@ -1109,7 +1184,7 @@ func TestExpiryWorkerMarksPermissionDeleteFailuresPermanent(t *testing.T) {
 			b := newTestBot()
 			b.cleanupNowFn = func() time.Time { return now }
 			leaseToken := "lease-a"
-			claimed := []*models.MessageExpiry{{ID: 1, ChannelID: "channel-1", MessageID: "101", ExpiresAt: now.Add(-time.Second), Attempts: 2, LeaseToken: &leaseToken}}
+			claimed := []*models.MessageExpiry{{ID: 1, ChannelID: "channel-1", MessageID: "101", ExpiresAt: now.Add(-time.Second), Attempts: 2, LeaseToken: &leaseToken, Source: models.MessageExpirySourceMusicURLNotice}}
 
 			b.deleteSingleMessageFn = func(channelID, messageID string) error {
 				return test.err
