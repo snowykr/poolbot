@@ -25,10 +25,6 @@ type voiceConnection interface {
 	Disconnect() error
 }
 
-type internalSpeakingVoiceConnection interface {
-	HandlesOwnSpeaking() bool
-}
-
 type disgoWrappedVoiceConnection struct {
 	inner disgovoice.Connection
 }
