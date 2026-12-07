@@ -347,6 +347,34 @@ func TestRunAppForcesExitWhenShutdownHangs(t *testing.T) {
 	}
 }
 
+func TestShutdownSupervisorTreatsSignalRacingFatalShutdownAsInterrupt(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		for attempt := range 32 {
+			signals := make(chan os.Signal, 1)
+			signals <- os.Interrupt
+			exitCodes := make(chan int, 1)
+			requested, markRequested := context.WithCancel(context.Background())
+			supervisor := &shutdownSupervisor{
+				signalCh:      signals,
+				timeout:       shutdownTimeout,
+				forceExit:     func(code int) { exitCodes <- code },
+				requested:     requested,
+				markRequested: markRequested,
+				fatalShutdown: make(chan struct{}),
+				released:      make(chan struct{}),
+			}
+			supervisor.beginFatalShutdown()
+
+			supervisor.run()
+
+			if got := <-exitCodes; got != exitCodeInterruptedShutdown {
+				t.Fatalf("attempt %d: forced exit code = %d, want %d", attempt, got, exitCodeInterruptedShutdown)
+			}
+			markRequested()
+		}
+	})
+}
+
 func TestRunAppForcesExitWhenSignalledDuringBlockedMigration(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		h := newAppHarness()
