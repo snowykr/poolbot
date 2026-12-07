@@ -5842,7 +5842,7 @@ func TestDeleteMessagesFallsBackToIndividualDeletes(t *testing.T) {
 		return nil
 	}
 
-	deleted := b.deleteMessagesTarget(cleanupChannelTarget{ID: "channel-1"}, messageIDs)
+	deleted := b.deleteMessagesTarget(cleanupChannelTarget{ID: "channel-1"}, messageIDs, nil)
 
 	if bulkCalls != 1 {
 		t.Fatalf("expected 1 bulk delete attempt, got %d", bulkCalls)

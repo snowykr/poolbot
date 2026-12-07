@@ -1084,16 +1084,18 @@ func (b *Bot) runTimerCleanupSweepTarget(ctx context.Context, channel cleanupCha
 	}
 
 	cutoff := computeTimerCutoff(b.timerNow(), ttl)
+	var pageAuthors messageAuthors
 	if _, err := runCutoffPurge(
 		func(beforeID string) ([]cleanupMessageSnapshot, error) {
 			messages, err := b.fetchChannelMessagesPageTarget(channel, beforeID)
 			if err != nil {
 				return nil, err
 			}
+			pageAuthors = messageAuthorsOf(messages)
 			return cleanupMessageSnapshotsFromMessages(messages), nil
 		},
 		func(messageIDs []string) int {
-			return b.deleteMessagesTarget(channel, messageIDs)
+			return b.deleteMessagesTarget(channel, messageIDs, pageAuthors)
 		},
 		func() (bool, error) {
 			return b.shouldContinueTimerCleanupRun(ctx, channel.GuildID, channel.ID, taskKey, task)
@@ -1489,16 +1491,18 @@ func (b *Bot) executeInactiveCleanupTarget(ctx context.Context, channel cleanupC
 	}
 
 	var batchDeleteErr error
+	var pageAuthors messageAuthors
 	deleted, err := runCutoffPurge(
 		func(beforeID string) ([]cleanupMessageSnapshot, error) {
 			messages, err := b.fetchChannelMessagesPageTarget(channel, beforeID)
 			if err != nil {
 				return nil, err
 			}
+			pageAuthors = messageAuthorsOf(messages)
 			return cleanupMessageSnapshotsFromMessages(messages), nil
 		},
 		func(messageIDs []string) int {
-			pageDeleted, batchErr := b.deleteMessagesReportingBatchFailureTarget(channel, messageIDs)
+			pageDeleted, batchErr := b.deleteMessagesReportingBatchFailureTarget(channel, messageIDs, pageAuthors)
 			if batchErr != nil {
 				batchDeleteErr = batchErr
 			}
@@ -1588,7 +1592,7 @@ func (b *Bot) executeImmediateCleanupTarget(channel cleanupChannelTarget, durati
 			break
 		}
 
-		pageDeleted, batchErr := b.deleteMessagesReportingBatchFailureTarget(channel, messageIDs)
+		pageDeleted, batchErr := b.deleteMessagesReportingBatchFailureTarget(channel, messageIDs, messageAuthorsOf(messages))
 		deleted += pageDeleted
 		if batchErr != nil {
 			return deleted, fmt.Errorf("failed to delete messages: %w", batchErr)
@@ -1854,12 +1858,32 @@ func waitForCleanupRetry(ctx context.Context, delay time.Duration) bool {
 	}
 }
 
-func (b *Bot) deleteMessagesTarget(channel cleanupChannelTarget, messageIDs []string) int {
-	deleted, _ := b.deleteMessagesReportingBatchFailureTarget(channel, messageIDs)
+func (b *Bot) deleteMessagesTarget(channel cleanupChannelTarget, messageIDs []string, authors messageAuthors) int {
+	deleted, _ := b.deleteMessagesReportingBatchFailureTarget(channel, messageIDs, authors)
 	return deleted
 }
 
-func (b *Bot) deleteMessagesReportingBatchFailureTarget(channel cleanupChannelTarget, messageIDs []string) (int, error) {
+type messageAuthors map[string]string
+
+func messageAuthorsOf(messages []*discordMessage) messageAuthors {
+	authors := make(messageAuthors, len(messages))
+	for _, message := range messages {
+		if authorID := messageAuthorID(message); hasMessageID(message) && authorID != "" {
+			authors[messageID(message)] = authorID
+		}
+	}
+	return authors
+}
+
+func (b *Bot) messagesAuthoredByOthers(authors messageAuthors) func(messageID string) bool {
+	return func(messageID string) bool {
+		ownUserID := b.ownedBotUserID()
+		authorID := authors[messageID]
+		return ownUserID != "" && authorID != "" && authorID != ownUserID
+	}
+}
+
+func (b *Bot) deleteMessagesReportingBatchFailureTarget(channel cleanupChannelTarget, messageIDs []string, authors messageAuthors) (int, error) {
 	if b.deleteChannelMessagesTargetFn != nil {
 		return b.deleteChannelMessagesTargetFn(channel, messageIDs), nil
 	}
@@ -1867,7 +1891,7 @@ func (b *Bot) deleteMessagesReportingBatchFailureTarget(channel cleanupChannelTa
 		return b.deleteChannelMessagesFn(channel.ID, messageIDs), nil
 	}
 
-	report, _ := b.executeMessageDeletes(channel, messageIDs, singleMessageDeletePolicy{stopAfterMissingPermissions: true})
+	report, _ := b.executeMessageDeletes(channel, messageIDs, singleMessageDeletePolicy{needsManageMessages: b.messagesAuthoredByOthers(authors)})
 	deleted := 0
 	for _, result := range report.results {
 		if result.outcome == messageDeleteOutcomeDeleted || result.outcome == messageDeleteOutcomeUnknown {
@@ -1914,9 +1938,9 @@ func (b *Bot) deleteMessagesDetailedTarget(channel cleanupChannelTarget, message
 }
 
 type singleMessageDeletePolicy struct {
-	continueBefore              func(messageID string) (bool, error)
-	stopAfterFailure            bool
-	stopAfterMissingPermissions bool
+	continueBefore      func(messageID string) (bool, error)
+	stopAfterFailure    bool
+	needsManageMessages func(messageID string) bool
 }
 
 type messageDeleteReport struct {
@@ -1981,10 +2005,17 @@ func (b *Bot) executeMessageDeletes(channel cleanupChannelTarget, messageIDs []s
 	}
 	individual = append(individual, individualOnly...)
 
+	requested := false
+	var missingPermissionsErr error
 	for i, messageID := range individual {
-		if i > 0 {
+		if missingPermissionsErr != nil && singles.needsManageMessages(messageID) {
+			report.settleWithoutRequest([]string{messageID}, messageDeleteOutcomeRetry, missingPermissionsErr, 0)
+			continue
+		}
+		if requested {
 			time.Sleep(SingleDeleteSleep)
 		}
+		requested = true
 		if singles.continueBefore != nil {
 			proceed, err := singles.continueBefore(messageID)
 			if err != nil {
@@ -2007,10 +2038,12 @@ func (b *Bot) executeMessageDeletes(channel cleanupChannelTarget, messageIDs []s
 			report.settleWithoutRequest(individual[i+1:], messageDeleteOutcomeFailed, result.err, 0)
 			return report, nil
 		}
-		if singles.stopAfterMissingPermissions && isDiscordRESTErrorCode(result.err, discordErrCodeMissingPermissions) {
-			report.channelErr = result.err
-			report.settleWithoutRequest(individual[i+1:], messageDeleteOutcomeRetry, result.err, 0)
-			return report, nil
+		if singles.needsManageMessages != nil && isDiscordRESTErrorCode(result.err, discordErrCodeMissingPermissions) {
+			if missingPermissionsErr == nil {
+				missingPermissionsErr = result.err
+				report.channelErr = result.err
+			}
+			continue
 		}
 		if singles.stopAfterFailure {
 			return report, nil

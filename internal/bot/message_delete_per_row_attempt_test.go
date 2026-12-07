@@ -129,7 +129,7 @@ func TestMessageDeleteExecutorReportsUnattemptedRowsForRetryWhenACallerStopsOnMi
 	report, err := b.executeMessageDeletes(
 		cleanupChannelTarget{GuildID: "guild-1", ID: "channel-1"},
 		[]string{first, second, third},
-		singleMessageDeletePolicy{stopAfterMissingPermissions: true},
+		singleMessageDeletePolicy{needsManageMessages: func(string) bool { return true }},
 	)
 	if err != nil {
 		t.Fatalf("executeMessageDeletes returned error: %v", err)
@@ -152,8 +152,9 @@ func TestInactivePurgeBacksOffAfterOneSingleWhenMessageDeletesLackPermission(t *
 	b := harness.bot
 	firstID := snowflakeID(harness.armedAt.Add(time.Minute))
 	secondID := snowflakeID(harness.armedAt)
+	b.rememberReadyBotUserID("bot-1")
 	b.fetchChannelMessagesPageFn = func(string, string) ([]*discordMessage, error) {
-		return []*discordMessage{{ID: firstID}, {ID: secondID}}, nil
+		return []*discordMessage{{ID: firstID, Author: &discordUser{ID: "user-1"}}, {ID: secondID, Author: &discordUser{ID: "user-2"}}}, nil
 	}
 	recorded := recordMessageDeletes(b, missingPermissionsError(), map[string]error{firstID: missingPermissionsError(), secondID: missingPermissionsError()})
 	b.removeChannelConfigIfMatchesFn = func(string, string, string, int, *time.Time) (bool, error) {
@@ -199,8 +200,9 @@ func TestTimerQueueRecoveryRetriesAfterBackoffWhenOverdueDeletesLackPermission(t
 	b.getChannelConfigFn = func(guildID, channelID string) (*models.Channel, error) {
 		return enabledTimerConfig(guildID, channelID), nil
 	}
+	b.rememberReadyBotUserID("bot-1")
 	b.fetchChannelMessagesPageFn = func(string, string) ([]*discordMessage, error) {
-		return []*discordMessage{{ID: firstID}, {ID: secondID}}, nil
+		return []*discordMessage{{ID: firstID, Author: &discordUser{ID: "user-1"}}, {ID: secondID, Author: &discordUser{ID: "user-2"}}}, nil
 	}
 	recorded := recordMessageDeletes(b, missingPermissionsError(), map[string]error{firstID: missingPermissionsError(), secondID: missingPermissionsError()})
 	b.removeTimerConfigIfMatchesAndInvalidateMessageExpiriesFn = func(string, string, int, int64) (bool, error) {
