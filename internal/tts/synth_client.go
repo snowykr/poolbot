@@ -42,6 +42,12 @@ const (
 // SynthCapacityRetryAfterMax is the longest retry delay the client reports for a capacity-exhausted synth response.
 const SynthCapacityRetryAfterMax = 2 * time.Second
 
+// Body codes the synth service gives a synthesis that failed for one message while the service itself stays usable.
+const (
+	SynthCodeProviderUnavailable = "synth_provider_unavailable"
+	SynthCodeFailed              = "synth_failed"
+)
+
 // ErrSynthServiceNotReady reports that the synth service failed to become ready before the caller's deadline.
 var ErrSynthServiceNotReady = errors.New("tts synth service not ready")
 
@@ -174,7 +180,7 @@ func safeHTTPStatusBodyCode(raw string) string {
 		"unsupported_voice", "streaming_not_supported", "ffmpeg_missing", "not_configured",
 		"provider_auth_failed", "voice_access_failed", "provider_request_rejected",
 		"provider_unavailable", "provider_invalid_response", "sidecar_contract_invalid",
-		synthCodeCapacityExhausted:
+		synthCodeCapacityExhausted, SynthCodeProviderUnavailable, SynthCodeFailed:
 		return code
 	default:
 		return ""

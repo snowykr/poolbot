@@ -85,7 +85,11 @@ class EdgeTranscodeFailureTest(unittest.TestCase):
         gtts.assert_not_called()
         self.assertEqual(503, response.status_code)
         self.assertEqual(
-            {"error": "speech provider temporarily unavailable"}, response.json()
+            {
+                "code": "synth_provider_unavailable",
+                "error": "speech provider temporarily unavailable",
+            },
+            response.json(),
         )
         self.assertIn("x-poolbot-sidecar-transcode-ms", response.headers)
         self.assertNotIn(app.FALLBACK_FROM_HEADER.lower(), response.headers)

@@ -104,7 +104,10 @@ class LogDiagnosticsTest(unittest.TestCase):
 
         self.assertEqual(503, response.status_code)
         self.assertEqual(
-            {"error": "speech provider temporarily unavailable"},
+            {
+                "code": "synth_provider_unavailable",
+                "error": "speech provider temporarily unavailable",
+            },
             response.json(),
         )
         logs = "\n".join(captured.output)

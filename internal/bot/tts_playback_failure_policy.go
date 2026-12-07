@@ -47,7 +47,7 @@ func classifyTTSPlaybackFailure(err error) ttsPlaybackFailureAction {
 	if matchesAnyTTSPlaybackFailure(err, ttsSessionScopedPlaybackFailures) {
 		return ttsPlaybackFailureActionTerminalSession
 	}
-	if isTTSJobScopedTextModelRejection(err) || isTTSJobScopedCartesiaFailure(err) {
+	if isTTSJobScopedTextModelRejection(err) || isTTSJobScopedCartesiaFailure(err) || isTTSJobScopedSidecarSynthFailure(err) {
 		return ttsPlaybackFailureActionJobScoped
 	}
 	if matchesAnyTTSPlaybackFailure(err, ttsJobScopedPlaybackFailures) {
@@ -63,6 +63,24 @@ func matchesAnyTTSPlaybackFailure(err error, failures []error) bool {
 		}
 	}
 	return false
+}
+
+func isTTSJobScopedSidecarSynthFailure(err error) bool {
+	var statusErr *tts.HTTPStatusError
+	if !stdErrors.As(err, &statusErr) || statusErr == nil {
+		return false
+	}
+	switch statusErr.Operation {
+	case "synthesize", "synthesize-stream":
+	default:
+		return false
+	}
+	switch statusErr.BodyCode() {
+	case tts.SynthCodeProviderUnavailable, tts.SynthCodeFailed:
+		return true
+	default:
+		return false
+	}
 }
 
 func isTTSJobScopedCartesiaFailure(err error) bool {

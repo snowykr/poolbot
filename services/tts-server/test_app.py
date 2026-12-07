@@ -849,7 +849,11 @@ class AppUnitTest(unittest.TestCase):
 
         self.assertEqual(503, response.status_code)
         self.assertEqual(
-            {"error": "speech provider temporarily unavailable"}, response.json()
+            {
+                "code": "synth_provider_unavailable",
+                "error": "speech provider temporarily unavailable",
+            },
+            response.json(),
         )
         self.assertIn("x-poolbot-synth-ms", response.headers)
         self.assertEqual("9", response.headers["x-poolbot-sidecar-transcode-ms"])

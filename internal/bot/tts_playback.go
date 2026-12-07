@@ -664,7 +664,7 @@ func (b *Bot) streamTTSPlayback(ctx context.Context, control *ttsSessionPlayback
 		var statusErr *tts.HTTPStatusError
 		if stdErrors.As(err, &statusErr) {
 			job.SidecarTranscodeMS = statusErr.SidecarTranscodeMS
-			if isTTSJobScopedTextModelRejection(err) || stdErrors.Is(err, tts.ErrSynthCapacityExhausted) {
+			if isTTSJobScopedTextModelRejection(err) || isTTSJobScopedSidecarSynthFailure(err) || stdErrors.Is(err, tts.ErrSynthCapacityExhausted) {
 				return false, fmt.Errorf("%w: %w", errTTSPlaybackSynthFailed, err)
 			}
 		}

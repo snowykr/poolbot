@@ -2327,7 +2327,10 @@ async def synthesize(request: FastAPIRequest):
             return cartesia_error_response(exc)
         return JSONResponse(
             status_code=503,
-            content={"error": "speech provider temporarily unavailable"},
+            content={
+                "code": "synth_provider_unavailable",
+                "error": "speech provider temporarily unavailable",
+            },
             headers=timing_headers(
                 synth_ms=synth_ms,
                 sidecar_transcode_ms=sidecar_transcode_ms,
@@ -2357,7 +2360,10 @@ async def synthesize(request: FastAPIRequest):
         )
         return JSONResponse(
             status_code=500,
-            content={"error": "failed to synthesize audio"},
+            content={
+                "code": "synth_failed",
+                "error": "failed to synthesize audio",
+            },
             headers=timing_headers(synth_ms=synth_ms, sidecar_transcode_ms=0),
         )
 
@@ -2531,7 +2537,10 @@ async def synthesize_stream(request: FastAPIRequest):
             )
             return JSONResponse(
                 status_code=503,
-                content={"error": "speech provider temporarily unavailable"},
+                content={
+                    "code": "synth_provider_unavailable",
+                    "error": "speech provider temporarily unavailable",
+                },
                 headers=timing_headers(
                     synth_ms=synth_ms,
                     sidecar_transcode_ms=sidecar_transcode_ms,
@@ -2561,7 +2570,10 @@ async def synthesize_stream(request: FastAPIRequest):
             )
             return JSONResponse(
                 status_code=500,
-                content={"error": "failed to synthesize audio"},
+                content={
+                    "code": "synth_failed",
+                    "error": "failed to synthesize audio",
+                },
                 headers=timing_headers(synth_ms=synth_ms, sidecar_transcode_ms=0),
             )
 
