@@ -160,7 +160,7 @@ func TestInactiveReconfigurationRacingAStopEndsWithTheNewerPolicyArmed(t *testin
 			reconfigureErr := make(chan error, 1)
 			reconfigureConcurrently := func() {
 				go func() {
-					reconfigureErr <- b.applyAutoCleanupConfigTarget(target, CleanupModeInactive, 600)
+					reconfigureErr <- b.applyAutoCleanupConfigTarget(t.Context(), target, CleanupModeInactive, 600)
 				}()
 				<-reconfigured
 			}

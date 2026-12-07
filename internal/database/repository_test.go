@@ -1645,7 +1645,7 @@ func TestReplaceChannelConfigClearsLastActivity(t *testing.T) {
 		stored := time.Date(2026, time.March, 11, 16, 0, 0, 123000000, time.UTC)
 		insertChannel(t, db.db, "inactive", 600, &stored)
 
-		err := db.ReplaceChannelConfig(&models.ChannelConfig{
+		err := db.ReplaceChannelConfig(t.Context(), &models.ChannelConfig{
 			GuildID:   "guild-1",
 			ChannelID: "channel-1",
 			Enabled:   true,
@@ -1669,7 +1669,7 @@ func TestReplaceChannelConfigClearsLastActivity(t *testing.T) {
 		stored := time.Date(2026, time.March, 11, 16, 0, 0, 0, time.UTC)
 		insertChannel(t, db.db, "inactive", 600, &stored)
 
-		err := db.ReplaceChannelConfig(&models.ChannelConfig{
+		err := db.ReplaceChannelConfig(t.Context(), &models.ChannelConfig{
 			GuildID:   "guild-1",
 			ChannelID: "channel-1",
 			Enabled:   false,
@@ -1686,7 +1686,7 @@ func TestReplaceChannelConfigClearsLastActivity(t *testing.T) {
 		db := newTestDatabase(t)
 		insertChannel(t, db.db, "timer", 300, nil)
 
-		err := db.ReplaceChannelConfig(&models.ChannelConfig{
+		err := db.ReplaceChannelConfig(t.Context(), &models.ChannelConfig{
 			GuildID:   "guild-1",
 			ChannelID: "channel-1",
 			Enabled:   true,
@@ -1703,7 +1703,7 @@ func TestReplaceChannelConfigClearsLastActivity(t *testing.T) {
 func TestTimerModeClearsLastActivity(t *testing.T) {
 	db := newTestDatabase(t)
 
-	err := db.ReplaceChannelConfig(&models.ChannelConfig{
+	err := db.ReplaceChannelConfig(t.Context(), &models.ChannelConfig{
 		GuildID:   "guild-1",
 		ChannelID: "channel-1",
 		Enabled:   true,
@@ -1726,7 +1726,7 @@ func TestTimerTTLChangeKeepsLastActivityNil(t *testing.T) {
 	db := newTestDatabase(t)
 	insertChannel(t, db.db, "timer", 600, nil)
 
-	err := db.ReplaceChannelConfig(&models.ChannelConfig{
+	err := db.ReplaceChannelConfig(t.Context(), &models.ChannelConfig{
 		GuildID:   "guild-1",
 		ChannelID: "channel-1",
 		Enabled:   true,
@@ -1761,7 +1761,7 @@ func TestReplaceChannelConfigRejectsInvalidIntervals(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			db := newTestDatabase(t)
 
-			err := db.ReplaceChannelConfig(&models.ChannelConfig{
+			err := db.ReplaceChannelConfig(t.Context(), &models.ChannelConfig{
 				GuildID:   "guild-1",
 				ChannelID: "channel-1",
 				Enabled:   true,
@@ -1793,7 +1793,7 @@ func TestReplaceTimerConfigAndRequeueMessageExpiriesRollsBackOnRequeueFailure(t 
 		}
 	}()
 
-	err := db.ReplaceTimerConfigAndRequeueMessageExpiries(&models.ChannelConfig{
+	err := db.ReplaceTimerConfigAndRequeueMessageExpiries(t.Context(), &models.ChannelConfig{
 		GuildID:   "guild-1",
 		ChannelID: "channel-1",
 		Enabled:   true,
@@ -1891,7 +1891,7 @@ func TestReplaceTimerConfigAndRequeueMessageExpiriesUpdatesConfigAndRequeuesRows
 		Option:    "timer",
 		Interval:  300,
 	}
-	if err := db.ReplaceTimerConfigAndRequeueMessageExpiries(config); err != nil {
+	if err := db.ReplaceTimerConfigAndRequeueMessageExpiries(t.Context(), config); err != nil {
 		t.Fatalf("ReplaceTimerConfigAndRequeueMessageExpiries returned error: %v", err)
 	}
 
@@ -2248,7 +2248,7 @@ func TestInactiveEnableSetsCurrentLastActivity(t *testing.T) {
 		now := time.Date(2026, time.March, 11, 18, 30, 0, 987654321, time.FixedZone("KST", 9*60*60))
 		expected := now.UTC().Truncate(time.Microsecond)
 
-		err := db.ReplaceChannelConfig(&models.ChannelConfig{
+		err := db.ReplaceChannelConfig(t.Context(), &models.ChannelConfig{
 			GuildID:   "guild-1",
 			ChannelID: "channel-1",
 			Enabled:   true,
@@ -2274,7 +2274,7 @@ func TestInactiveEnableSetsCurrentLastActivity(t *testing.T) {
 		now := time.Date(2026, time.March, 11, 19, 0, 0, 111222333, time.UTC)
 		expected := now.UTC().Truncate(time.Microsecond)
 
-		err := db.ReplaceChannelConfig(&models.ChannelConfig{
+		err := db.ReplaceChannelConfig(t.Context(), &models.ChannelConfig{
 			GuildID:   "guild-1",
 			ChannelID: "channel-1",
 			Enabled:   true,
@@ -2299,7 +2299,7 @@ func TestInactiveEnableSetsCurrentLastActivity(t *testing.T) {
 		now := time.Date(2026, time.March, 11, 20, 0, 0, 444555666, time.UTC)
 		expected := now.UTC().Truncate(time.Microsecond)
 
-		err := db.ReplaceChannelConfig(&models.ChannelConfig{
+		err := db.ReplaceChannelConfig(t.Context(), &models.ChannelConfig{
 			GuildID:   "guild-1",
 			ChannelID: "channel-1",
 			Enabled:   true,
@@ -2322,7 +2322,7 @@ func TestInactiveEnableSetsCurrentLastActivity(t *testing.T) {
 		db := newTestDatabase(t)
 		now := time.Date(2026, time.March, 11, 18, 30, 0, 987654321, time.UTC)
 
-		err := db.ReplaceChannelConfig(&models.ChannelConfig{
+		err := db.ReplaceChannelConfig(t.Context(), &models.ChannelConfig{
 			GuildID:   "guild-1",
 			ChannelID: "channel-1",
 			Enabled:   true,
@@ -2349,7 +2349,7 @@ func TestInactiveEnableSetsCurrentLastActivity(t *testing.T) {
 		db := newTestDatabase(t)
 		now := time.Date(2026, time.March, 11, 18, 30, 0, 987654321, time.UTC)
 
-		err := db.ReplaceChannelConfig(&models.ChannelConfig{
+		err := db.ReplaceChannelConfig(t.Context(), &models.ChannelConfig{
 			GuildID:   "guild-1",
 			ChannelID: "channel-1",
 			Enabled:   true,

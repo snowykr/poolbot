@@ -1,10 +1,18 @@
 package bot
 
 import (
+	"context"
 	"errors"
 	"fmt"
 
 	"poolbot/internal/logger"
+)
+
+const (
+	cleanupSetupPermissionLimit = 4
+	cleanupSetupBusyMessage     = "삭제 설정 요청이 많습니다. 잠시 후 다시 시도해 주세요."
+	cleanupSetupShutdownMessage = "봇이 종료 중이라 삭제 설정을 시작하지 못했습니다. 잠시 후 다시 시도해 주세요."
+	deleteCommandDeniedMessage  = "이 명령어를 실행할 권한이 없습니다.\n\n필요한 권한: '관리자' or '봇 관리자' or '봇관리자' or '풀봇' 역할"
 )
 
 func (b *Bot) handlePoolBotCommandInvocationHandle(handle commandInteractionHandle, ctx poolBotInteractionContext, invocation poolBotCommandInvocation) {
@@ -18,14 +26,22 @@ func (b *Bot) handlePoolBotCommandInvocationHandle(handle commandInteractionHand
 
 	switch invocation.PrimaryName {
 	case "삭제":
-		if !b.checkUserPermissionsContext(permissionCtx) {
-			b.respondWithEmbedHandle(handle, "❌ 권한 없음",
-				"이 명령어를 실행할 권한이 없습니다.\n\n필요한 권한: '관리자' or '봇 관리자' or '봇관리자' or '풀봇' 역할",
-				0xED4245, true)
+		explicitSetup := invocation.LeafName == "설정" && target.explicit
+		// Only an interaction's zero mask is ambiguous. A successful lookup can prove zero.
+		if explicitSetup && target.resolved.AppPermissions == 0 {
+			if len(permissionCtx.MemberRoleIDs) == 0 && !b.checkUserPermissionsContext(permissionCtx) {
+				b.respondWithEmbedHandle(handle, "❌ 권한 없음", deleteCommandDeniedMessage, 0xED4245, true)
+				return
+			}
+			b.startCleanupSetupWithPermissionLookup(handle, permissionCtx, invocation.Options)
 			return
 		}
-		if invocation.LeafName == "설정" {
-			if missing := target.missingCleanupAppPermissionLabels(); len(missing) > 0 {
+		if !b.checkUserPermissionsContext(permissionCtx) {
+			b.respondWithEmbedHandle(handle, "❌ 권한 없음", deleteCommandDeniedMessage, 0xED4245, true)
+			return
+		}
+		if explicitSetup {
+			if missing := missingCleanupAppPermissionLabels(target.resolved.AppPermissions); len(missing) > 0 {
 				b.respondWithEmbedHandle(handle, "❌ 권한 없음", cleanupAppPermissionDeniedMessage(missing), 0xED4245, true)
 				return
 			}
@@ -44,23 +60,7 @@ func (b *Bot) handlePoolBotCommandInvocationHandle(handle commandInteractionHand
 				return
 			}
 
-			channel, err := b.getChannel(req.ChannelID)
-			if err != nil {
-				b.followUpWithEmbedHandle(handle, "❌ 오류", "채널을 찾을 수 없습니다.", 0xED4245)
-				return
-			}
-			target := newCleanupChannelTarget(channel)
-
-			switch req.Option {
-			case "비활성시 삭제", discordDeleteOptionPeriodic:
-				b.handleInactiveCleanupTargetHandle(handle, target, req.TimeStr)
-			case "타이머 삭제":
-				b.handleTimerCleanupTargetHandle(handle, target, req.TimeStr)
-			case "즉시 삭제":
-				b.handleImmediateCleanupTargetHandle(handle, target, req.TimeStr)
-			default:
-				b.followUpWithEmbedHandle(handle, "❌ 오류", autoCleanupUnknownOptionMessage, 0xED4245)
-			}
+			b.handleDeferredCleanupSetupHandle(context.Background(), handle, req)
 
 		case "상태":
 			req, err := parseDeleteStatusCommandRequest(invocation.Options, ctx.ChannelID)
@@ -135,6 +135,107 @@ func (b *Bot) handlePoolBotCommandInvocationHandle(handle commandInteractionHand
 			return
 		}
 		b.handleMusicCommandInvocationHandle(handle, ctx, invocation)
+	}
+}
+
+func (b *Bot) startCleanupSetupWithPermissionLookup(handle commandInteractionHandle, permissionCtx poolBotInteractionContext, options []*commandInteractionOption) {
+	ctx := b.backgroundContext()
+	if ctx.Err() != nil {
+		b.respondCleanupSetupAdmissionRejectionHandle(handle, cleanupSetupShutdownMessage)
+		return
+	}
+	b.cleanupSetupPermissionSlotsOnce.Do(func() {
+		b.cleanupSetupPermissionSlots = make(chan struct{}, cleanupSetupPermissionLimit)
+	})
+	slots := b.cleanupSetupPermissionSlots
+	select {
+	case slots <- struct{}{}:
+	default:
+		b.respondCleanupSetupAdmissionRejectionHandle(handle, cleanupSetupBusyMessage)
+		return
+	}
+
+	// Admit the worker before sending the ACK, but do not let it proceed until the ACK succeeds.
+	ack := make(chan struct{})
+	acknowledged := false
+	if !b.goBackground("cleanup_setup_permissions", func() {
+		defer func() { <-slots }()
+		select {
+		case <-ctx.Done():
+			return
+		case <-ack:
+		}
+		if !acknowledged || ctx.Err() != nil {
+			return
+		}
+		allowed := b.checkUserPermissionsContext(permissionCtx)
+		if ctx.Err() != nil {
+			return
+		}
+		if !allowed {
+			b.followUpWithEmbedHandle(handle, "❌ 권한 없음", deleteCommandDeniedMessage, 0xED4245)
+			return
+		}
+		req, err := parseDeleteCommandRequest(options)
+		if err != nil {
+			b.followUpWithEmbedHandle(handle, "❌ 오류", commandInputErrorDescription(err), 0xED4245)
+			return
+		}
+		appPermissions, err := b.ownedBotChannelPermissions(req.ChannelID)
+		if ctx.Err() != nil {
+			return
+		}
+		if err == nil {
+			if missing := missingCleanupAppPermissionLabels(appPermissions); len(missing) > 0 {
+				b.followUpWithEmbedHandle(handle, "❌ 권한 없음", cleanupAppPermissionDeniedMessage(missing), 0xED4245)
+				return
+			}
+		}
+		b.handleDeferredCleanupSetupHandle(ctx, handle, req)
+	}) {
+		<-slots
+		b.respondCleanupSetupAdmissionRejectionHandle(handle, cleanupSetupShutdownMessage)
+		return
+	}
+	defer close(ack)
+	if ctx.Err() != nil {
+		b.respondCleanupSetupAdmissionRejectionHandle(handle, cleanupSetupShutdownMessage)
+		return
+	}
+	if err := b.respondToInteractionHandle(handle, commandMessageSpec{Ephemeral: true}, commandInteractionResponseDeferredMessage); err != nil {
+		logger.Warn("Failed to defer cleanup setup before checking target permissions: %v", err)
+		return
+	}
+	acknowledged = true
+}
+
+func (b *Bot) respondCleanupSetupAdmissionRejectionHandle(handle commandInteractionHandle, description string) {
+	spec := newCommandEmbedMessageSpec("❌ 오류", description, 0xED4245, true)
+	if err := b.respondToInteractionHandle(handle, spec, commandInteractionResponseCreateMessage); err != nil {
+		logger.Warn("Failed to respond to refused cleanup setup: %v", err)
+	}
+}
+
+func (b *Bot) handleDeferredCleanupSetupHandle(ctx context.Context, handle commandInteractionHandle, req deleteCommandRequest) {
+	channel, err := b.getChannel(req.ChannelID)
+	if ctx.Err() != nil {
+		return
+	}
+	if err != nil {
+		b.followUpWithEmbedHandle(handle, "❌ 오류", "채널을 찾을 수 없습니다.", 0xED4245)
+		return
+	}
+	target := newCleanupChannelTarget(channel)
+
+	switch req.Option {
+	case "비활성시 삭제", discordDeleteOptionPeriodic:
+		b.handleInactiveCleanupTargetHandle(ctx, handle, target, req.TimeStr)
+	case "타이머 삭제":
+		b.handleTimerCleanupTargetHandle(ctx, handle, target, req.TimeStr)
+	case "즉시 삭제":
+		b.handleImmediateCleanupTargetHandle(handle, target, req.TimeStr)
+	default:
+		b.followUpWithEmbedHandle(handle, "❌ 오류", autoCleanupUnknownOptionMessage, 0xED4245)
 	}
 }
 

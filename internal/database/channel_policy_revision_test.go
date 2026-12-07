@@ -1,12 +1,90 @@
 package database
 
 import (
+	"context"
+	"errors"
 	"slices"
 	"testing"
 	"time"
 
 	"poolbot/internal/models"
 )
+
+func TestCanceledCleanupConfigWriteDoesNotReplaceLockedPolicy(t *testing.T) {
+	for _, mode := range []string{"inactive", "timer"} {
+		t.Run(mode, func(t *testing.T) {
+			db := newTestDatabase(t)
+			const guildID, channelID = "guild-1", "channel-1"
+			original := &models.ChannelConfig{GuildID: guildID, ChannelID: channelID, Enabled: true, Option: "inactive", Interval: 600}
+			if err := db.ReplaceChannelConfig(t.Context(), original, time.Now()); err != nil {
+				t.Fatal(err)
+			}
+			before, err := db.GetChannelConfig(guildID, channelID)
+			if err != nil || before == nil {
+				t.Fatalf("read original policy: %+v, %v", before, err)
+			}
+			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+			defer cancel()
+			holder, err := db.db.BeginTx(ctx, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = holder.Rollback() }()
+			if _, err := holder.ExecContext(ctx, `SELECT 1 FROM channels WHERE guild_id = $1 AND channel_id = $2 FOR UPDATE`, guildID, channelID); err != nil {
+				t.Fatal(err)
+			}
+			var holderPID int
+			if err := holder.QueryRowContext(ctx, `SELECT pg_backend_pid()`).Scan(&holderPID); err != nil {
+				t.Fatal(err)
+			}
+			writeCtx, cancelWrite := context.WithCancel(ctx)
+			defer cancelWrite()
+			done := make(chan error, 1)
+			go func() {
+				config := &models.ChannelConfig{GuildID: guildID, ChannelID: channelID, Enabled: true, Option: mode, Interval: 300}
+				if mode == "timer" {
+					done <- db.ReplaceTimerConfigAndRequeueMessageExpiries(writeCtx, config)
+					return
+				}
+				done <- db.ReplaceChannelConfig(writeCtx, config, time.Now())
+			}()
+			ticker := time.NewTicker(10 * time.Millisecond)
+			defer ticker.Stop()
+			for {
+				var blocked bool
+				if err := db.db.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE datname = current_database() AND query LIKE '%INSERT INTO channels%' AND $1 = ANY(pg_blocking_pids(pid)))`, holderPID).Scan(&blocked); err != nil {
+					t.Fatal(err)
+				}
+				if blocked {
+					break
+				}
+				select {
+				case err := <-done:
+					t.Fatalf("write returned before waiting on the held row: %v", err)
+				case <-ctx.Done():
+					t.Fatal("write never waited on the held row")
+				case <-ticker.C:
+				}
+			}
+			cancelWrite()
+			select {
+			case err := <-done:
+				if !errors.Is(err, context.Canceled) {
+					t.Fatalf("blocked write returned %v, want context cancellation", err)
+				}
+			case <-ctx.Done():
+				t.Fatal("canceled write did not return while the row remained locked")
+			}
+			if err := holder.Rollback(); err != nil {
+				t.Fatal(err)
+			}
+			after, err := db.GetChannelConfig(guildID, channelID)
+			if err != nil || after == nil || after.PolicyRevision != before.PolicyRevision || after.ConfigGeneration != before.ConfigGeneration || after.Option != before.Option || after.Interval != before.Interval {
+				t.Fatalf("canceled write changed policy: before=%+v after=%+v err=%v", before, after, err)
+			}
+		})
+	}
+}
 
 func TestChannelPolicyRevisionChangesOnlyOnReconfiguration(t *testing.T) {
 	const guildID, channelID = "guild-1", "channel-1"
@@ -27,7 +105,7 @@ func TestChannelPolicyRevisionChangesOnlyOnReconfiguration(t *testing.T) {
 		t.Helper()
 
 		config := &models.ChannelConfig{GuildID: guildID, ChannelID: channelID, Enabled: true, Option: "inactive", Interval: interval}
-		if err := db.ReplaceChannelConfig(config, configuredAt); err != nil {
+		if err := db.ReplaceChannelConfig(t.Context(), config, configuredAt); err != nil {
 			t.Fatalf("ReplaceChannelConfig returned error: %v", err)
 		}
 	}
@@ -65,7 +143,7 @@ func TestChannelPolicyRevisionChangesOnlyOnReconfiguration(t *testing.T) {
 		{name: "the inactive interval changes", reconfigure: func() { replaceInactive(600) }},
 		{name: "a timer config replaces it", reconfigure: func() {
 			config := &models.ChannelConfig{GuildID: guildID, ChannelID: channelID, Enabled: true, Option: "timer", Interval: 300}
-			if err := db.ReplaceTimerConfigAndRequeueMessageExpiries(config); err != nil {
+			if err := db.ReplaceTimerConfigAndRequeueMessageExpiries(t.Context(), config); err != nil {
 				t.Fatalf("ReplaceTimerConfigAndRequeueMessageExpiries returned error: %v", err)
 			}
 		}},
