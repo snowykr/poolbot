@@ -54,8 +54,7 @@ audible playback lagged behind queued transport drain.
 
 ## Verification performed
 
-After the final follow-up code changes and the reviewer-discoverability doc updates (`README.md`
-pointer plus `test-flow-matrix.md` rows), the final tree was rerun against the full repository
+After the final follow-up code changes, the final tree was rerun against the full repository
 validation stack:
 
 - `go test ./internal/bot`

@@ -61,7 +61,6 @@ poolbot/
 - Environment defaults live in `.env.example`; Docker overrides `TTS_SYNTH_BASE_URL` to `http://poolbot_tts:8080`.
 - Runtime images run unprivileged (bot uid 1000, sidecar uid 10001) and pin the runtime base image and the uv image as `tag@sha256:<index digest>`; when bumping a tag, re-resolve the digest with `docker buildx imagetools inspect <image>:<tag>`.
 - Structured errors belong in `internal/errors`; use typed helpers and preserve wrapping for `errors.Is` / `errors.As`.
-- `test-flow-matrix.md` is a test-backed artifact. Update it with behavior changes covered by `internal/bot/test_flow_matrix_test.go`.
 
 ## ANTI-PATTERNS
 
