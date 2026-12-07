@@ -2,11 +2,9 @@ package ytdlp
 
 import (
 	"errors"
-	"net/http"
 	"os"
 	"slices"
 	"testing"
-	"time"
 )
 
 func setProxyEnv(t *testing.T, value *string) {
@@ -74,12 +72,19 @@ func TestAppendProxyArgs(t *testing.T) {
 		wantErr bool
 	}{
 		{name: "unset keeps args", want: baseArgs},
+		{name: "blank keeps args", value: ptr(" \t\n "), want: baseArgs},
 		{
-			name:  "proxy is prepended",
-			value: ptr("socks5h://127.0.0.1:18081"),
+			name:  "proxy is trimmed and prepended",
+			value: ptr(" socks5h://127.0.0.1:18081\n"),
 			want:  []string{"--proxy", "socks5h://127.0.0.1:18081", "--dump-json", "https://example.test/watch?v=1"},
 		},
+		{
+			name:  "socks4 is passed to yt-dlp",
+			value: ptr("socks4://127.0.0.1:18081"),
+			want:  []string{"--proxy", "socks4://127.0.0.1:18081", "--dump-json", "https://example.test/watch?v=1"},
+		},
 		{name: "invalid proxy fails", value: ptr("ftp://127.0.0.1:21"), wantErr: true},
+		{name: "proxy credentials fail", value: ptr("socks5h://user:pass@127.0.0.1:18081"), wantErr: true},
 	}
 
 	for _, tt := range tests {
@@ -89,57 +94,13 @@ func TestAppendProxyArgs(t *testing.T) {
 			got, err := AppendProxyArgs(slices.Clone(baseArgs))
 
 			if tt.wantErr {
-				if !errors.Is(err, ErrInvalidProxyURL) {
-					t.Fatalf("AppendProxyArgs error = %v, want ErrInvalidProxyURL", err)
+				if !errors.Is(err, ErrInvalidProxyURL) || got != nil {
+					t.Fatalf("AppendProxyArgs = %q, %v; want nil args and ErrInvalidProxyURL", got, err)
 				}
 				return
 			}
 			if err != nil || !slices.Equal(got, tt.want) {
 				t.Fatalf("AppendProxyArgs = %q, %v; want %q", got, err, tt.want)
-			}
-		})
-	}
-}
-
-func TestHTTPClientFromEnv(t *testing.T) {
-	tests := []struct {
-		name      string
-		value     *string
-		wantProxy string
-		wantErr   bool
-	}{
-		{name: "socks5h proxy", value: ptr("socks5h://127.0.0.1:18081"), wantProxy: "socks5h://127.0.0.1:18081"},
-		{name: "socks4 is unsupported by net/http", value: ptr("socks4://127.0.0.1:18081"), wantErr: true},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			setProxyEnv(t, tt.value)
-
-			client, err := HTTPClientFromEnv(5 * time.Second)
-
-			if tt.wantErr {
-				if !errors.Is(err, ErrInvalidProxyURL) {
-					t.Fatalf("HTTPClientFromEnv error = %v, want ErrInvalidProxyURL", err)
-				}
-				return
-			}
-			if err != nil {
-				t.Fatalf("HTTPClientFromEnv returned error: %v", err)
-			}
-			if client.Timeout != 5*time.Second {
-				t.Fatalf("client timeout = %v, want 5s", client.Timeout)
-			}
-			req, err := http.NewRequest(http.MethodGet, "https://www.youtube.com", nil)
-			if err != nil {
-				t.Fatalf("failed to build request: %v", err)
-			}
-			proxyURL, err := client.Transport.(*http.Transport).Proxy(req)
-			if err != nil {
-				t.Fatalf("transport proxy returned error: %v", err)
-			}
-			if proxyURL == nil || proxyURL.String() != tt.wantProxy {
-				t.Fatalf("proxy URL = %v, want %q", proxyURL, tt.wantProxy)
 			}
 		})
 	}

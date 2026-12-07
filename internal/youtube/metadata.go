@@ -122,15 +122,6 @@ func ResolveMetadata(ctx context.Context, query string, command MetadataCommand)
 	return metadata, nil
 }
 
-// SearchMetadata resolves a keyword into up to limit validated YouTube metadata candidates.
-func SearchMetadata(ctx context.Context, query string, limit int, command MetadataCommand) ([]Metadata, error) {
-	result, err := SearchMetadataWithStats(ctx, query, limit, command)
-	if err != nil {
-		return nil, err
-	}
-	return result.Results, nil
-}
-
 // SearchMetadataWithStats resolves a keyword into validated YouTube metadata candidates with extraction counts.
 func SearchMetadataWithStats(ctx context.Context, query string, limit int, command MetadataCommand) (MetadataSearchResult, error) {
 	if ctx == nil {
