@@ -49,7 +49,7 @@ func TestMusicURLIngressBotVerificationNotifiesRequesterAndDeletes(t *testing.T)
 	}
 
 	// When
-	var result musicURLIngressResult
+	var result musicURLIngressAdmission
 	logs := captureBotLogsAtLevel(t, "info", func() {
 		result = b.handleMusicURLMessageIngressHandle(musicURLMessageHandle{
 			guildID:     "guild-1",
@@ -58,13 +58,13 @@ func TestMusicURLIngressBotVerificationNotifiesRequesterAndDeletes(t *testing.T)
 			authorID:    "user-1",
 			content:     "https://www.youtube.com/watch?v=bot-check",
 			messageType: discordMessageTypeDefaultRaw,
-		})
+		}, nil)
 		waitForBackgroundWork(t, b)
 	})
 
 	// Then
-	if !result.consumed {
-		t.Fatalf("expected bot-verification raw URL ingress to be consumed, got %+v", result)
+	if result != musicURLIngressScheduled {
+		t.Fatalf("expected bot-verification raw URL ingress to be scheduled, got %v", result)
 	}
 	if deleted != "message-1" {
 		t.Fatalf("expected bot-verification raw URL message delete, got %q", deleted)

@@ -42,6 +42,7 @@ func TestMusicStopCancelsRequestsReservedBeforeIt(t *testing.T) {
 		name                 string
 		beforeStop           []func(f *musicGuildOrderFixture)
 		wantLookups          []string
+		wantUntouched        []string
 		wantCancelledNotices int
 		wantCancelledAnswers int
 	}{
@@ -58,7 +59,8 @@ func TestMusicStopCancelsRequestsReservedBeforeIt(t *testing.T) {
 				func(f *musicGuildOrderFixture) { f.postURL(2) },
 			},
 			wantLookups:          []string{musicGuildOrderTrackURL(1), musicGuildOrderTrackURL(9)},
-			wantCancelledNotices: 2,
+			wantUntouched:        []string{"message-2"},
+			wantCancelledNotices: 1,
 		},
 		{
 			name: "panel URL modal being resolved",
@@ -105,7 +107,15 @@ func TestMusicStopCancelsRequestsReservedBeforeIt(t *testing.T) {
 			f.releaseLookup()
 			waitForBackgroundWork(t, f.bot)
 
-			enqueued, _, lookups := f.snapshot()
+			enqueued, deleted, lookups := f.snapshot()
+			for _, messageID := range test.wantUntouched {
+				if slices.Contains(deleted, messageID) {
+					t.Fatalf("preauthorization message %s was deleted after stop: %v", messageID, deleted)
+				}
+			}
+			if test.wantCancelledNotices > 0 && !slices.Contains(deleted, "message-1") {
+				t.Fatalf("authorized message was not deleted after stop: %v", deleted)
+			}
 			if !slices.Equal(enqueued, []string{musicGuildOrderTrackURL(9)}) {
 				t.Fatalf("enqueued = %v, want only the request made after the stop", enqueued)
 			}

@@ -253,15 +253,11 @@ func bindDisgoBotHandlers(client *disgobot.Client, bot *Bot) {
 			if event == nil {
 				return
 			}
-			handle := newDisgoMessageCreateHandle(event)
-			if !bot.handleMessageCreateActivityHandle(&handle) {
-				return
-			}
-			if bot.handleMusicURLMessageIngressHandle(newDisgoMusicURLMessageHandle(event)).consumed {
-				return
-			}
-			bot.handleMusicPanelMessageCreateRepositionHandle(&handle)
-			bot.handleTTSIngressHandle(newDisgoTTSIngressMessageHandle(event))
+			bot.handleMessageCreateRoutingHandles(
+				newDisgoMessageCreateHandle(event),
+				newDisgoMusicURLMessageHandle(event),
+				newDisgoTTSIngressMessageHandle(event),
+			)
 		},
 		OnApplicationCommandInteraction: func(event *disgoevents.ApplicationCommandInteractionCreate) {
 			if event == nil {

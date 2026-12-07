@@ -3,6 +3,7 @@ package bot
 import (
 	"context"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -82,6 +83,60 @@ func drainMusicFollowUps(followUps <-chan discordMessageSpec) []discordMessageSp
 	}
 }
 
+func TestMusicURLMessageCallbackReturnsWhileConfigLookupIsBlocked(t *testing.T) {
+	f := newMusicBackgroundDispatchFixture(t)
+	b := f.bot
+	configStarted := make(chan struct{})
+	releaseConfig := make(chan struct{})
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(releaseConfig) }) }
+	t.Cleanup(release)
+	var configLookups, metadataLookups, ttsLookups atomic.Int32
+	b.getChannelConfigFn = func(string, string) (*models.Channel, error) { return nil, nil }
+	b.getMusicPanelConfigFn = func(string) (*models.MusicChannel, error) {
+		if configLookups.Add(1) == 1 {
+			close(configStarted)
+			<-releaseConfig
+		}
+		return &models.MusicChannel{GuildID: "guild-1", ChannelID: &f.channelID, PanelMessageID: &f.panelID, Enabled: true}, nil
+	}
+	b.getTTSChannelConfigFn = func(string) (*models.TTSChannel, error) {
+		ttsLookups.Add(1)
+		return nil, nil
+	}
+	b.resolveMusicTrackFn = func(_ context.Context, req musicResolveRequest) (music.Track, error) {
+		metadataLookups.Add(1)
+		return music.Track{URL: req.Query, Title: "track"}, nil
+	}
+
+	requireReturnsWhileWorkIsBlocked(t, "raw URL message callback during config lookup", func() {
+		b.onMessageCreate(&discordMessageCreate{Message: &discordMessage{
+			ID: "message-1", GuildID: "guild-1", ChannelID: f.channelID,
+			Content: "https://youtu.be/track", Author: &discordUser{ID: "user-1"}, Type: discordMessageTypeDefaultRaw,
+		}})
+	})
+	requireSignal(t, configStarted, "music config lookup to start in the worker")
+	if configLookups.Load() != 1 || metadataLookups.Load() != 0 || ttsLookups.Load() != 0 || len(f.enqueued) != 0 || len(f.deleted) != 0 {
+		t.Fatalf("effects before authorization: config=%d metadata=%d TTS=%d enqueued=%d deleted=%d, want config only", configLookups.Load(), metadataLookups.Load(), ttsLookups.Load(), len(f.enqueued), len(f.deleted))
+	}
+
+	release()
+	waitForBackgroundWork(t, b)
+	if metadataLookups.Load() != 1 || ttsLookups.Load() != 0 {
+		t.Fatalf("lookups after authorization: metadata=%d TTS=%d, want 1/0", metadataLookups.Load(), ttsLookups.Load())
+	}
+	if len(f.enqueued) != 1 || len(f.deleted) != 1 {
+		t.Fatalf("effects after authorization: enqueued=%d deleted=%d, want one each", len(f.enqueued), len(f.deleted))
+	}
+	track := <-f.enqueued
+	if track.URL != "https://youtu.be/track" || track.GuildID != "guild-1" || track.VoiceChannelID != "voice-1" || track.RequestedByID != "user-1" {
+		t.Fatalf("unexpected authorized track: %+v", track)
+	}
+	if deleted := <-f.deleted; deleted != "message-1" {
+		t.Fatalf("deleted = %q, want message-1", deleted)
+	}
+}
+
 func TestMusicHandlersReturnWhileMetadataLookupIsBlocked(t *testing.T) {
 	const trackURL = "https://www.youtube.com/watch?v=track"
 
@@ -103,9 +158,9 @@ func TestMusicHandlersReturnWhileMetadataLookupIsBlocked(t *testing.T) {
 					authorID:    "user-1",
 					content:     trackURL,
 					messageType: discordMessageTypeDefaultRaw,
-				})
-				if !result.consumed {
-					panic("raw URL message was not consumed")
+				}, nil)
+				if result != musicURLIngressScheduled {
+					panic("raw URL message was not scheduled")
 				}
 			},
 			wantQueued: true,

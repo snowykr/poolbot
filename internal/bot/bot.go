@@ -911,15 +911,26 @@ func (b *Bot) runMessageCreateRecovery(ctx context.Context, taskKey, guildID, ch
 }
 
 func (b *Bot) onMessageCreate(m *discordMessageCreate) {
-	handle := newMessageCreateHandleWithIdentity(m, b.ownedBotUserID())
-	if !b.handleMessageCreateActivityHandle(&handle) {
+	b.handleMessageCreateRoutingHandles(
+		newMessageCreateHandleWithIdentity(m, b.ownedBotUserID()),
+		newMusicURLMessageHandle(m),
+		newTTSIngressMessageHandle(m),
+	)
+}
+
+func (b *Bot) handleMessageCreateRoutingHandles(activity messageCreateHandle, musicURL musicURLMessageHandle, tts ttsIngressMessageHandle) {
+	if !b.handleMessageCreateActivityHandle(&activity) {
 		return
 	}
-	if b.handleMusicURLMessageIngressHandle(newMusicURLMessageHandle(m)).consumed {
+	admission := b.handleMusicURLMessageIngressHandle(musicURL, func(config *models.MusicChannel) {
+		b.handleMusicPanelMessageCreateRepositionWithConfigHandle(&activity, config)
+		b.handleTTSIngressHandle(tts)
+	})
+	if admission != musicURLIngressNotCandidate {
 		return
 	}
-	b.handleMusicPanelMessageCreateRepositionHandle(&handle)
-	b.handleTTSIngressHandle(newTTSIngressMessageHandle(m))
+	b.handleMusicPanelMessageCreateRepositionHandle(&activity)
+	b.handleTTSIngressHandle(tts)
 }
 
 func (b *Bot) handleMusicPanelMessageCreateRepositionHandle(handle *messageCreateHandle) {
@@ -940,7 +951,17 @@ func (b *Bot) handleMusicPanelMessageCreateRepositionHandle(handle *messageCreat
 		logger.Warn("Skipping music panel reposition for guild %s channel %s after config lookup failed: %v", guildID, channelID, err)
 		return
 	}
-	if config == nil || !config.Enabled || config.ChannelID == nil || strings.TrimSpace(*config.ChannelID) != channelID || config.PanelMessageID == nil {
+	b.handleMusicPanelMessageCreateRepositionWithConfigHandle(handle, config)
+}
+
+func (b *Bot) handleMusicPanelMessageCreateRepositionWithConfigHandle(handle *messageCreateHandle, config *models.MusicChannel) {
+	if b == nil || handle == nil || handle.authorIsBot {
+		return
+	}
+	guildID := strings.TrimSpace(handle.guildID)
+	channelID := strings.TrimSpace(handle.channelID)
+	messageID := strings.TrimSpace(handle.messageID)
+	if guildID == "" || channelID == "" || messageID == "" || config == nil || !config.Enabled || config.ChannelID == nil || strings.TrimSpace(*config.ChannelID) != channelID || config.PanelMessageID == nil {
 		return
 	}
 	panelMessageID := strings.TrimSpace(*config.PanelMessageID)

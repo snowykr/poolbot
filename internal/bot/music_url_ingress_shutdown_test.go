@@ -1,42 +1,100 @@
 package bot
 
 import (
+	"context"
+	"fmt"
 	"slices"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
+
+	"poolbot/internal/models"
+	"poolbot/internal/music"
 )
 
-func TestMusicURLMessageRefusedDuringShutdownIsAnsweredAndDeleted(t *testing.T) {
-	const shutdownNotice = "봇이 종료 중이라 요청을 처리하지 못했습니다. 잠시 후 다시 시도해 주세요."
+func TestMusicURLMessageRefusedDuringShutdownStaysUntouched(t *testing.T) {
+	for _, voiceChannelID := range []string{"voice-1", ""} {
+		t.Run(fmt.Sprintf("voice_%s", voiceChannelID), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				f := newMusicGuildOrderFixture(t)
+				f.bot.currentMusicUserVoiceChannelIDFn = func(string, string) string { return voiceChannelID }
+				var configLookups, continuations atomic.Int32
+				f.bot.getMusicPanelConfigFn = func(string) (*models.MusicChannel, error) {
+					configLookups.Add(1)
+					return &models.MusicChannel{ChannelID: &f.channelID, Enabled: true}, nil
+				}
+				f.bot.Stop()
 
-	tests := []struct {
-		name           string
-		voiceChannelID string
-	}{
-		{name: "requester in a voice channel", voiceChannelID: "voice-1"},
-		{name: "requester outside voice", voiceChannelID: ""},
-	}
-
-	for _, test := range tests {
-		t.Run(test.name, func(t *testing.T) {
-			f := newMusicGuildOrderFixture(t)
-			f.bot.currentMusicUserVoiceChannelIDFn = func(string, string) string { return test.voiceChannelID }
-			f.bot.Stop()
-
-			f.postURL(1)
-
-			select {
-			case notice := <-f.notices:
-				requireMusicErrorSpec(t, notice, shutdownNotice)
-			default:
-				t.Fatal("URL message refused during shutdown was left unanswered")
-			}
-			enqueued, deleted, lookups := f.snapshot()
-			if !slices.Equal(deleted, []string{"message-1"}) {
-				t.Fatalf("deleted messages = %v, want the refused URL message removed", deleted)
-			}
-			if len(enqueued) != 0 || len(lookups) != 0 {
-				t.Fatalf("refused request still ran: lookups=%v enqueued=%v", lookups, enqueued)
-			}
+				got := f.bot.handleMusicURLMessageIngressHandle(musicURLMessageHandle{
+					guildID: "guild-1", channelID: f.channelID, messageID: "message-1", authorID: "user-1",
+					content: musicGuildOrderTrackURL(1), messageType: discordMessageTypeDefaultRaw,
+				}, func(*models.MusicChannel) { continuations.Add(1) })
+				synctest.Wait()
+				if got != musicURLIngressDropped {
+					t.Fatalf("shutdown admission = %v, want dropped", got)
+				}
+				if configLookups.Load() != 0 || continuations.Load() != 0 {
+					t.Fatalf("shutdown config lookups=%d continuations=%d, want none", configLookups.Load(), continuations.Load())
+				}
+				enqueued, deleted, lookups := f.snapshot()
+				if len(enqueued)+len(deleted)+len(lookups)+len(f.notices) != 0 {
+					t.Fatalf("refused request was touched: lookups=%v enqueued=%v deleted=%v notices=%d", lookups, enqueued, deleted, len(f.notices))
+				}
+				requireMusicCapacity(t, f.bot, 0, 0, 0)
+			})
 		})
 	}
+}
+
+func TestMusicURLShutdownCancelsAuthorizedWorkButLeavesQueuedMessageUntouched(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newMusicGuildOrderFixture(t)
+		var configLookups, continuations atomic.Int32
+		getConfig := f.bot.getMusicPanelConfigFn
+		f.bot.getMusicPanelConfigFn = func(guildID string) (*models.MusicChannel, error) {
+			configLookups.Add(1)
+			return getConfig(guildID)
+		}
+		f.bot.resolveMusicTrackFn = func(ctx context.Context, req musicResolveRequest) (music.Track, error) {
+			f.mu.Lock()
+			f.lookups = append(f.lookups, req.Query)
+			f.mu.Unlock()
+			<-ctx.Done()
+			return music.Track{}, ctx.Err()
+		}
+		post := func(index int) musicURLIngressAdmission {
+			return f.bot.handleMusicURLMessageIngressHandle(musicURLMessageHandle{
+				guildID: "guild-1", channelID: f.channelID, messageID: fmt.Sprintf("message-%d", index), authorID: "user-1",
+				content: musicGuildOrderTrackURL(index), messageType: discordMessageTypeDefaultRaw,
+			}, func(*models.MusicChannel) { continuations.Add(1) })
+		}
+		if got := post(1); got != musicURLIngressScheduled {
+			t.Fatalf("active admission = %v, want scheduled", got)
+		}
+		synctest.Wait()
+		if _, _, lookups := f.snapshot(); !slices.Equal(lookups, []string{musicGuildOrderTrackURL(1)}) {
+			t.Fatalf("active metadata lookups = %v, want first authorized URL", lookups)
+		}
+		if got := post(2); got != musicURLIngressScheduled {
+			t.Fatalf("queued admission = %v, want scheduled", got)
+		}
+		synctest.Wait()
+		requireMusicCapacity(t, f.bot, 2, 1, 1)
+
+		f.bot.Stop()
+		synctest.Wait()
+
+		if configLookups.Load() != 1 || continuations.Load() != 0 {
+			t.Fatalf("shutdown config lookups=%d continuations=%d, want 1/0", configLookups.Load(), continuations.Load())
+		}
+		enqueued, deleted, lookups := f.snapshot()
+		if len(enqueued) != 0 || !slices.Equal(lookups, []string{musicGuildOrderTrackURL(1)}) || !slices.Equal(deleted, []string{"message-1"}) {
+			t.Fatalf("shutdown effects: lookups=%v enqueued=%v deleted=%v, want only active URL looked up and deleted", lookups, enqueued, deleted)
+		}
+		if len(f.notices) != 1 {
+			t.Fatalf("shutdown notices = %d, want one for authorized work only", len(f.notices))
+		}
+		requireMusicErrorSpec(t, <-f.notices, musicURLIngressFailureNoticeDescription(context.Canceled))
+		requireMusicCapacity(t, f.bot, 0, 0, 0)
+	})
 }

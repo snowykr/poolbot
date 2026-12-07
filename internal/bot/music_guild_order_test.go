@@ -9,6 +9,7 @@ import (
 	"testing"
 	"testing/synctest"
 
+	"poolbot/internal/models"
 	"poolbot/internal/music"
 )
 
@@ -80,15 +81,15 @@ func musicGuildOrderTrackURL(index int) string {
 	return fmt.Sprintf("https://www.youtube.com/watch?v=track%d", index)
 }
 
-func (f *musicGuildOrderFixture) postURL(index int) {
-	f.bot.handleMusicURLMessageIngressHandle(musicURLMessageHandle{
+func (f *musicGuildOrderFixture) postURL(index int) musicURLIngressAdmission {
+	return f.bot.handleMusicURLMessageIngressHandle(musicURLMessageHandle{
 		guildID:     "guild-1",
 		channelID:   f.channelID,
 		messageID:   fmt.Sprintf("message-%d", index),
 		authorID:    "user-1",
 		content:     musicGuildOrderTrackURL(index),
 		messageType: discordMessageTypeDefaultRaw,
-	})
+	}, nil)
 }
 
 func (f *musicGuildOrderFixture) submitPanelModal(query string) {
@@ -210,12 +211,59 @@ func TestMusicRequestsForOneGuildRunInArrivalOrder(t *testing.T) {
 	}
 }
 
+func TestMusicURLsKeepArrivalOrderWhileConfigLookupIsBlocked(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newMusicGuildOrderFixture(t)
+		releaseConfig := make(chan struct{})
+		var releaseOnce sync.Once
+		release := func() { releaseOnce.Do(func() { close(releaseConfig) }) }
+		t.Cleanup(release)
+		var configLookups atomic.Int32
+		f.bot.getMusicPanelConfigFn = func(string) (*models.MusicChannel, error) {
+			if configLookups.Add(1) == 1 {
+				<-releaseConfig
+			}
+			return &models.MusicChannel{GuildID: "guild-1", ChannelID: &f.channelID, PanelMessageID: &f.panelID, Enabled: true}, nil
+		}
+		var wantURLs, wantDeleted []string
+		for index := range 4 {
+			if got := f.postURL(index); got != musicURLIngressScheduled {
+				t.Fatalf("URL %d admission = %v, want scheduled", index, got)
+			}
+			synctest.Wait()
+			wantURLs = append(wantURLs, musicGuildOrderTrackURL(index))
+			wantDeleted = append(wantDeleted, fmt.Sprintf("message-%d", index))
+		}
+		if configLookups.Load() != 1 {
+			t.Fatalf("config lookups while first is blocked = %d, want 1", configLookups.Load())
+		}
+		if enqueued, deleted, lookups := f.snapshot(); len(enqueued) != 0 || len(deleted) != 0 || len(lookups) != 0 {
+			t.Fatalf("effects before authorization: enqueued=%v deleted=%v metadata=%v, want none", enqueued, deleted, lookups)
+		}
+
+		f.releaseLookup()
+		release()
+		synctest.Wait()
+		enqueued, deleted, lookups := f.snapshot()
+		if !slices.Equal(enqueued, wantURLs) || !slices.Equal(lookups, wantURLs) || !slices.Equal(deleted, wantDeleted) {
+			t.Fatalf("FIFO results: enqueued=%v metadata=%v deleted=%v, want URLs=%v messages=%v", enqueued, lookups, deleted, wantURLs, wantDeleted)
+		}
+		select {
+		case notice := <-f.notices:
+			t.Fatalf("admitted URL received an unexpected notice: %+v", notice)
+		default:
+		}
+	})
+}
+
 func TestMusicGuildRejectsRequestsBeyondQueueDepth(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		f := newMusicGuildOrderFixture(t)
 		var wantEnqueued []string
 		for index := range maxMusicGuildWorkDepth {
-			f.postURL(index)
+			if got := f.postURL(index); got != musicURLIngressScheduled {
+				t.Fatalf("URL %d admission = %v, want scheduled", index, got)
+			}
 			synctest.Wait()
 			wantEnqueued = append(wantEnqueued, musicGuildOrderTrackURL(index))
 		}
@@ -225,25 +273,33 @@ func TestMusicGuildRejectsRequestsBeyondQueueDepth(t *testing.T) {
 		default:
 		}
 
-		f.postURL(maxMusicGuildWorkDepth)
+		if got := f.postURL(maxMusicGuildWorkDepth); got != musicURLIngressDropped {
+			t.Fatalf("overflow URL admission = %v, want dropped", got)
+		}
 		synctest.Wait()
 
 		select {
 		case notice := <-f.notices:
-			requireMusicErrorSpec(t, notice, musicAddTrackErrorMessage(errMusicMetadataResolutionPending))
+			t.Fatalf("unauthorized overflow URL received a music notice: %+v", notice)
 		default:
-			t.Fatal("the request beyond the queue depth was not rejected")
 		}
-		overflow := fmt.Sprintf("message-%d", maxMusicGuildWorkDepth)
-		if _, deleted, _ := f.snapshot(); !slices.Equal(deleted, []string{overflow}) {
-			t.Fatalf("deleted messages = %v, want only the rejected %s removed", deleted, overflow)
+		if _, deleted, lookups := f.snapshot(); len(deleted) != 0 || !slices.Equal(lookups, []string{musicGuildOrderTrackURL(0)}) {
+			t.Fatalf("work while first lookup is blocked: deleted=%v lookups=%v, want no deletes and only first lookup", deleted, lookups)
 		}
 
 		f.releaseLookup()
 		synctest.Wait()
 
-		if enqueued, _, _ := f.snapshot(); !slices.Equal(enqueued, wantEnqueued) {
-			t.Fatalf("enqueued = %v, want %v", enqueued, wantEnqueued)
+		enqueued, deleted, lookups := f.snapshot()
+		if !slices.Equal(enqueued, wantEnqueued) || !slices.Equal(lookups, wantEnqueued) {
+			t.Fatalf("enqueued=%v lookups=%v, want admitted URLs %v in order", enqueued, lookups, wantEnqueued)
+		}
+		wantDeleted := make([]string, maxMusicGuildWorkDepth)
+		for index := range wantDeleted {
+			wantDeleted[index] = fmt.Sprintf("message-%d", index)
+		}
+		if !slices.Equal(deleted, wantDeleted) {
+			t.Fatalf("deleted = %v, want only admitted URLs %v", deleted, wantDeleted)
 		}
 		select {
 		case extra := <-f.notices:

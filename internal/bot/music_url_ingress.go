@@ -8,16 +8,20 @@ import (
 	"time"
 
 	"poolbot/internal/logger"
+	"poolbot/internal/models"
 	"poolbot/internal/music"
 	"poolbot/internal/youtube"
 )
 
 const musicURLIngressNoticeTTL = time.Minute
 
-type musicURLIngressResult struct {
-	consumed bool
-	reason   string
-}
+type musicURLIngressAdmission uint8
+
+const (
+	musicURLIngressNotCandidate musicURLIngressAdmission = iota
+	musicURLIngressScheduled
+	musicURLIngressDropped
+)
 
 type musicURLMessageHandle struct {
 	guildID     string
@@ -48,66 +52,71 @@ func newMusicURLMessageHandle(message *discordMessageCreate) musicURLMessageHand
 	}
 }
 
-func (b *Bot) handleMusicURLMessageIngressHandle(handle musicURLMessageHandle) musicURLIngressResult {
+func (b *Bot) handleMusicURLMessageIngressHandle(handle musicURLMessageHandle, continueNonMusic func(*models.MusicChannel)) musicURLIngressAdmission {
 	if b == nil {
-		return musicURLIngressResult{reason: "bot_unavailable"}
+		return musicURLIngressNotCandidate
 	}
 	guildID := strings.TrimSpace(handle.guildID)
 	channelID := strings.TrimSpace(handle.channelID)
 	messageID := strings.TrimSpace(handle.messageID)
 	userID := strings.TrimSpace(handle.authorID)
 	if guildID == "" || channelID == "" || messageID == "" || userID == "" || handle.authorIsBot || strings.TrimSpace(handle.webhookID) != "" || handle.messageType != discordMessageTypeDefaultRaw {
-		return musicURLIngressResult{reason: "unsupported_message"}
+		return musicURLIngressNotCandidate
 	}
 	query, ok := plainYouTubeMusicURL(handle.content)
 	if !ok {
-		return musicURLIngressResult{reason: "not_plain_youtube_url"}
+		return musicURLIngressNotCandidate
 	}
-	config, err := b.getMusicPanelConfig(guildID)
-	if err != nil || config == nil || !config.Enabled || config.ChannelID == nil || strings.TrimSpace(*config.ChannelID) != channelID {
-		if err != nil {
-			message := "event=%q action=%q outcome=%q guild_id=%q channel_id=%q message_id=%q"
-			args := []interface{}{"music_url_ingress", "config_lookup", "ignored", guildID, channelID, messageID}
-			message, args = appendMusicOperatorErrorFields(message, args, err, "discord_panel", "config_lookup")
-			logger.Warn(message, args...)
-		}
-		return musicURLIngressResult{reason: "music_channel_mismatch"}
+	discard := func(outcome string) {
+		logger.Warn("event=%q action=%q outcome=%q guild_id=%q channel_id=%q message_id=%q user_id=%q", "music_url_ingress", "preflight", outcome, guildID, channelID, messageID, userID)
 	}
-	result := musicURLIngressResult{consumed: true, reason: "consumed"}
-	if b.currentMusicUserVoiceChannelID(guildID, userID) == "" {
-		b.rejectMusicURLMessageInBackground(guildID, channelID, messageID, userID, "missing_voice", errMusicUserVoiceChannelRequired)
-		return result
+	if b.musicCommandContext().Err() != nil {
+		discard("shutdown")
+		return musicURLIngressDropped
 	}
 	slot, reserved := b.reserveMusicGuildWork(guildID)
 	if !reserved {
-		b.rejectMusicURLMessageInBackground(guildID, channelID, messageID, userID, "guild_busy", errMusicMetadataResolutionPending)
-		return result
+		discard("guild_busy")
+		return musicURLIngressDropped
 	}
 	defer slot.cancelUnlessStarted()
+	authorized := false
 	slot.start(musicGuildWork{
 		run: func(ctx context.Context) {
+			if reason := slot.abandonReason(); reason != nil {
+				discard("cancelled_before_authorization")
+				return
+			}
+			config, err := b.getMusicPanelConfig(guildID)
+			if reason := slot.abandonReason(); reason != nil {
+				discard("cancelled_before_authorization")
+				return
+			}
+			if err != nil || config == nil || !config.Enabled || config.ChannelID == nil || strings.TrimSpace(*config.ChannelID) != channelID {
+				if err != nil {
+					message := "event=%q action=%q outcome=%q guild_id=%q channel_id=%q message_id=%q"
+					args := []interface{}{"music_url_ingress", "config_lookup", "ignored", guildID, channelID, messageID}
+					message, args = appendMusicOperatorErrorFields(message, args, err, "discord_panel", "config_lookup")
+					logger.Warn(message, args...)
+					config = nil
+				}
+				if continueNonMusic != nil {
+					continueNonMusic(config)
+				}
+				return
+			}
+			authorized = true
 			b.addMusicTrackFromURLMessage(ctx, guildID, channelID, messageID, userID, query)
 		},
 		abandoned: func(reason error) {
-			if errors.Is(reason, errMusicRequestFailed) {
-				b.notifyMusicURLIngressFailure(guildID, channelID, messageID, userID, reason)
+			if !authorized {
+				discard("abandoned_before_authorization")
 				return
 			}
-			outcome := "shutdown"
-			if errors.Is(reason, errMusicRequestStopped) {
-				outcome = "cancelled_by_stop"
-			}
-			b.rejectMusicURLMessage(guildID, channelID, messageID, userID, outcome, reason)
+			b.notifyMusicURLIngressFailure(guildID, channelID, messageID, userID, reason)
 		},
 	})
-	return result
-}
-
-func (b *Bot) rejectMusicURLMessage(guildID, channelID, messageID, userID, outcome string, reason error) {
-	defer b.deleteConsumedMusicURLMessage(guildID, channelID, messageID, userID)
-
-	logger.Warn("event=%q action=%q outcome=%q guild_id=%q channel_id=%q message_id=%q user_id=%q", "music_url_ingress", "add_track", outcome, guildID, channelID, messageID, userID)
-	b.notifyMusicURLIngressFailure(guildID, channelID, messageID, userID, reason)
+	return musicURLIngressScheduled
 }
 
 func (b *Bot) addMusicTrackFromURLMessage(requestCtx context.Context, guildID, channelID, messageID, userID, query string) {

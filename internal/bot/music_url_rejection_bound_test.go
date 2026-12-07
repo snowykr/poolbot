@@ -1,53 +1,87 @@
 package bot
 
 import (
-	"sync"
+	"fmt"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
+
+	"poolbot/internal/models"
 )
 
-func runningBackgroundWork(b *Bot) int {
-	b.backgroundWork.mu.Lock()
-	defer b.backgroundWork.mu.Unlock()
-	return b.backgroundWork.running
-}
-
-func TestMusicURLRejectionsAreBoundedWhileNoticeSendingIsBlocked(t *testing.T) {
-	const overflow = 6
-	total := 1 + maxMusicURLRejectionsPerGuild + overflow
-
-	f := newMusicGuildOrderFixture(t)
-	f.bot.currentMusicUserVoiceChannelIDFn = func(string, string) string { return "" }
-	noticeStarted := make(chan struct{})
-	releaseNotices := make(chan struct{})
-	var startOnce, releaseOnce sync.Once
-	release := func() { releaseOnce.Do(func() { close(releaseNotices) }) }
-	t.Cleanup(release)
-	var notices atomic.Int32
-	testRuntimeSession(f.bot.runtime).CreateChannelMessageFn = func(string, discordMessageSpec) (*discordMessage, error) {
-		notices.Add(1)
-		startOnce.Do(func() { close(noticeStarted) })
-		<-releaseNotices
-		return nil, nil
+func TestMusicURLPreflightAdmissionIsBoundedAndRecovers(t *testing.T) {
+	tests := []struct {
+		name     string
+		accepted int
+		active   int
+		guilds   int
+	}{
+		{name: "per guild", accepted: maxMusicGuildWorkDepth, active: 1, guilds: 1},
+		{name: "runtime", accepted: maxMusicGuildWorkAccepted, active: maxMusicGuildWorkActive, guilds: maxMusicGuildWorkAccepted},
 	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				f := newMusicGuildOrderFixture(t)
+				blocked, release := musicCapacityBarrier(t)
+				var lookups, continuations atomic.Int32
+				f.bot.getMusicPanelConfigFn = func(string) (*models.MusicChannel, error) {
+					lookups.Add(1)
+					<-blocked
+					return nil, nil
+				}
+				post := func(index int) musicURLIngressAdmission {
+					guildID := "guild-1"
+					if test.guilds > 1 {
+						guildID = fmt.Sprintf("guild-%d", index)
+					}
+					return f.bot.handleMusicURLMessageIngressHandle(musicURLMessageHandle{
+						guildID: guildID, channelID: f.channelID, messageID: fmt.Sprintf("message-%d", index),
+						authorID: "user-1", content: musicGuildOrderTrackURL(index), messageType: discordMessageTypeDefaultRaw,
+					}, func(*models.MusicChannel) { continuations.Add(1) })
+				}
+				for index := range test.accepted {
+					if got := post(index); got != musicURLIngressScheduled {
+						t.Fatalf("admission %d = %v, want scheduled", index, got)
+					}
+				}
+				synctest.Wait()
+				requireMusicCapacity(t, f.bot, test.accepted, test.active, test.guilds)
+				if got := int(lookups.Load()); got != test.active {
+					t.Fatalf("active config lookups = %d, want %d", got, test.active)
+				}
+				for index := test.accepted; index < test.accepted+2*maxMusicGuildWorkAccepted; index++ {
+					if got := post(index); got != musicURLIngressDropped {
+						t.Fatalf("overflow admission %d = %v, want dropped", index, got)
+					}
+				}
+				synctest.Wait()
+				requireMusicCapacity(t, f.bot, test.accepted, test.active, test.guilds)
+				if got := int(lookups.Load()); got != test.active || continuations.Load() != 0 {
+					t.Fatalf("blocked preflight lookups=%d continuations=%d, want %d/0", got, continuations.Load(), test.active)
+				}
+				if enqueued, deleted, metadata := f.snapshot(); len(enqueued)+len(deleted)+len(metadata)+len(f.notices) != 0 {
+					t.Fatalf("unvalidated or dropped messages were touched: enqueued=%v deleted=%v metadata=%v notices=%d", enqueued, deleted, metadata, len(f.notices))
+				}
 
-	f.postURL(0)
-	requireSignal(t, noticeStarted, "first rejection notice to start sending")
-	for index := 1; index < total; index++ {
-		requireReturnsWhileWorkIsBlocked(t, "music URL handler behind a blocked rejection notice", func() { f.postURL(index) })
-	}
-
-	if got := runningBackgroundWork(f.bot); got != 1 {
-		t.Fatalf("background workers while the notice sender is blocked = %d, want 1 for %d rejections", got, total)
-	}
-
-	release()
-	waitForBackgroundWork(t, f.bot)
-
-	if got, want := int(notices.Load()), 1+maxMusicURLRejectionNoticesPerGuild; got != want {
-		t.Fatalf("rejection notices sent = %d, want %d", got, want)
-	}
-	if _, deleted, _ := f.snapshot(); len(deleted) != 1+maxMusicURLRejectionsPerGuild {
-		t.Fatalf("deleted URL messages = %d, want %d with the other %d dropped", len(deleted), 1+maxMusicURLRejectionsPerGuild, overflow)
+				release()
+				synctest.Wait()
+				requireMusicCapacity(t, f.bot, 0, 0, 0)
+				if got := int(lookups.Load()); got != test.accepted || int(continuations.Load()) != test.accepted {
+					t.Fatalf("completed lookups=%d continuations=%d, want %d each", got, continuations.Load(), test.accepted)
+				}
+				if got := post(test.accepted + 2*maxMusicGuildWorkAccepted); got != musicURLIngressScheduled {
+					t.Fatalf("admission after recovery = %v, want scheduled", got)
+				}
+				synctest.Wait()
+				requireMusicCapacity(t, f.bot, 0, 0, 0)
+				if got := int(lookups.Load()); got != test.accepted+1 || int(continuations.Load()) != test.accepted+1 {
+					t.Fatalf("recovered lookups=%d continuations=%d, want %d each", got, continuations.Load(), test.accepted+1)
+				}
+				if enqueued, deleted, metadata := f.snapshot(); len(enqueued)+len(deleted)+len(metadata)+len(f.notices) != 0 {
+					t.Fatalf("non-music preflights produced music effects: enqueued=%v deleted=%v metadata=%v notices=%d", enqueued, deleted, metadata, len(f.notices))
+				}
+			})
+		})
 	}
 }
