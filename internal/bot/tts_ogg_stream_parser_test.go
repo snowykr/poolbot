@@ -85,6 +85,30 @@ func TestOggOpusStreamParserBoundsUnfinishedContinuedPacketAcrossFeeds(t *testin
 	}
 }
 
+func TestOggOpusStreamParserRejectsIncompleteInputAtEOF(t *testing.T) {
+	page := buildTestOggPage(1, 0, 0, []byte{1, 2}, []byte{1, 2, 3})
+	for _, tc := range []struct {
+		name string
+		data []byte
+		want string
+	}{
+		{"page header", page[:26], "truncated ogg page header"},
+		{"lacing table", page[:28], "truncated ogg lacing table"},
+		{"packet data", page[:len(page)-1], "truncated ogg packet data"},
+		{"packet continuation", buildTestOggPage(1, 0, 0, []byte{255}, bytes.Repeat([]byte{0x42}, 255)), "unterminated ogg opus packet"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			parser := newOggOpusStreamParser()
+			if packets, err := parser.Feed(tc.data); err != nil || len(packets) != 0 {
+				t.Fatalf("Feed() = (%x, %v), want no packets and no error before EOF", packets, err)
+			}
+			if err := parser.Finish(); err == nil || err.Error() != tc.want {
+				t.Fatalf("Finish() = %v, want %q", err, tc.want)
+			}
+		})
+	}
+}
+
 func buildLargeTestOggPacket(packet []byte) []byte {
 	remaining := append([]byte(nil), packet...)
 	sequence := uint32(0)
