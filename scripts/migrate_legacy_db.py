@@ -1541,14 +1541,17 @@ def recover_stopped_app_stack(project_dir: Path, app_stack: StoppedAppStack) -> 
         return
     names = ", ".join(restarted)
     log(f"Restarting containers stopped by this run: {names}")
-    try:
-        if app_stack.containers_removed:
+    if app_stack.containers_removed:
+        try:
             compose_up(project_dir, restarted)
-        else:
-            for name in app_stack.containers:
-                _ = run_command([*DOCKER, "start", name], capture_output=True)
-    except (subprocess.CalledProcessError, OSError) as exc:
-        log(f"Could not restart {names}; start them with make docker-up ({exc})")
+        except (subprocess.CalledProcessError, OSError) as exc:
+            log(f"Could not restart {names}; start them with make docker-up ({exc})")
+        return
+    for name in app_stack.containers:
+        try:
+            _ = run_command([*DOCKER, "start", name], capture_output=True)
+        except (subprocess.CalledProcessError, OSError) as exc:
+            log(f"Could not restart {name}; start it with make docker-up ({exc})")
 
 
 def migrate_with_app_stack_stopped(
