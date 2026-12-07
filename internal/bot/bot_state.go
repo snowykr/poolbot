@@ -84,6 +84,7 @@ type Bot struct {
 	gatewayBootstrap                 gatewayBootstrapState
 	immediateCleanups                immediateCleanupFlights
 	musicGuildWork                   musicGuildWorkLanes
+	musicURLRejections               musicURLRejectionQueues
 	cartesiaVoiceCommandsEnabled     bool
 	cartesiaVoiceCommandsMux         sync.RWMutex
 	expiryWorkerMux                  sync.Mutex

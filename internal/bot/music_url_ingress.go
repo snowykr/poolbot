@@ -103,15 +103,6 @@ func (b *Bot) handleMusicURLMessageIngressHandle(handle musicURLMessageHandle) m
 	return result
 }
 
-func (b *Bot) rejectMusicURLMessageInBackground(guildID, channelID, messageID, userID, outcome string, reason error) {
-	if b.goBackground("music_url_ingress_reject", func() {
-		b.rejectMusicURLMessage(guildID, channelID, messageID, userID, outcome, reason)
-	}) {
-		return
-	}
-	b.rejectMusicURLMessage(guildID, channelID, messageID, userID, "shutdown", errMusicRequestShutdown)
-}
-
 func (b *Bot) rejectMusicURLMessage(guildID, channelID, messageID, userID, outcome string, reason error) {
 	defer b.deleteConsumedMusicURLMessage(guildID, channelID, messageID, userID)
 
