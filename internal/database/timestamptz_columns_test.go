@@ -7,17 +7,10 @@ import (
 	"poolbot/internal/models"
 )
 
-const seoulSessionTimeZone = "&timezone=Asia/Seoul"
+const seoulSessionTimeZone = "timezone=Asia/Seoul"
 
 func TestActivityAndRepostInstantsRoundTripUnderNonUTCSession(t *testing.T) {
-	db, err := New(repositoryTestHarnessFor(t).dsn + seoulSessionTimeZone)
-	if err != nil {
-		t.Fatalf("failed to open database wrapper with a Seoul session: %v", err)
-	}
-	defer func() {
-		_ = db.Close()
-	}()
-	resetRepositoryTestDatabase(t, db.db)
+	db := newMigratedTestDatabase(t).connect(t, seoulSessionTimeZone)
 
 	instant := time.Date(2026, time.March, 12, 1, 0, 0, 123456000, time.FixedZone("KST", 9*60*60))
 	assertStoredInstant := func(t *testing.T, column string, stored *time.Time) {
@@ -88,11 +81,8 @@ func TestActivityAndRepostInstantsRoundTripUnderNonUTCSession(t *testing.T) {
 }
 
 func TestMigrateConvertsNaiveUTCTimestampsWithoutShiftingThem(t *testing.T) {
-	tc := newFreshPostgresTestDatabase(t)
+	tc := newEmptyTestDatabase(t)
 	legacyDB := tc.open(t)
-	defer func() {
-		_ = legacyDB.Close()
-	}()
 
 	const naiveColumnVersions = 23
 	createSchemaMigrationsTable(t, legacyDB)
@@ -110,13 +100,7 @@ func TestMigrateConvertsNaiveUTCTimestampsWithoutShiftingThem(t *testing.T) {
 	}
 	storedInstant := time.Date(2026, time.March, 11, 16, 0, 0, 123456000, time.UTC)
 
-	db, err := New(tc.dsn + seoulSessionTimeZone)
-	if err != nil {
-		t.Fatalf("failed to open database wrapper with a Seoul session: %v", err)
-	}
-	defer func() {
-		_ = db.Close()
-	}()
+	db := tc.connect(t, seoulSessionTimeZone)
 	if err := db.Migrate(); err != nil {
 		t.Fatalf("Migrate returned error: %v", err)
 	}

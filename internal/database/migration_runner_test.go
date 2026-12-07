@@ -7,43 +7,44 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"net/url"
 	"testing"
 	"time"
 )
 
 func TestMigrateSerializesConcurrentRunsBehindAdvisoryLock(t *testing.T) {
-	tc := newFreshPostgresTestDatabase(t)
-	ctx := context.Background()
+	t.Parallel()
+	target := newEmptyTestDatabase(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
 
-	observerDB := tc.open(t)
-	defer func() {
-		_ = observerDB.Close()
-	}()
-	holder := mustConn(ctx, t, observerDB)
-	defer func() {
-		_ = holder.Close()
-	}()
-	if _, err := holder.ExecContext(ctx, `SELECT pg_advisory_lock($1)`, migrationAdvisoryLockKey); err != nil {
+	observerDB := target.open(t)
+	holder, err := observerDB.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatalf("failed to start advisory lock holder: %v", err)
+	}
+	// Release the blocker before fixture cleanup closes the migrators' pools.
+	defer func() { _ = holder.Rollback() }()
+	if _, err := holder.ExecContext(ctx, `SELECT pg_advisory_xact_lock($1)`, migrationAdvisoryLockKey); err != nil {
 		t.Fatalf("failed to hold migration advisory lock: %v", err)
 	}
 
 	const migrators = 2
 	results := make(chan error, migrators)
 	for range migrators {
-		db, err := New(tc.dsn)
-		if err != nil {
-			t.Fatalf("failed to open database wrapper: %v", err)
-		}
-		defer func() {
-			_ = db.Close()
-		}()
+		db := target.connect(t)
 		go func() {
 			results <- db.Migrate()
 		}()
 	}
 
-	waitForMigrationLockWaiters(ctx, t, observerDB, migrators)
+	awaitDatabaseCondition(ctx, t, observerDB, results, "both migrators to queue on the advisory lock", `
+		SELECT COUNT(*) = $2
+		FROM pg_locks
+		WHERE locktype = 'advisory'
+		  AND NOT granted
+		  AND database = (SELECT oid FROM pg_database WHERE datname = current_database())
+		  AND ((classid::bigint << 32) | objid::bigint) = $1
+	`, migrationAdvisoryLockKey, migrators)
 
 	var migrationsTable sql.NullString
 	if err := observerDB.QueryRowContext(ctx, `SELECT to_regclass('public.schema_migrations')::text`).Scan(&migrationsTable); err != nil {
@@ -53,13 +54,12 @@ func TestMigrateSerializesConcurrentRunsBehindAdvisoryLock(t *testing.T) {
 		t.Fatal("expected no migration work before the advisory lock is granted")
 	}
 
-	var released bool
-	if err := holder.QueryRowContext(ctx, `SELECT pg_advisory_unlock($1)`, migrationAdvisoryLockKey).Scan(&released); err != nil || !released {
-		t.Fatalf("failed to release migration advisory lock: released=%t err=%v", released, err)
+	if err := holder.Rollback(); err != nil {
+		t.Fatalf("failed to release migration advisory lock: %v", err)
 	}
 
 	for range migrators {
-		if err := <-results; err != nil {
+		if err := awaitPostgresResult(ctx, t, results); err != nil {
 			t.Fatalf("concurrent Migrate returned error: %v", err)
 		}
 	}
@@ -68,11 +68,9 @@ func TestMigrateSerializesConcurrentRunsBehindAdvisoryLock(t *testing.T) {
 }
 
 func TestMigrateRollsBackMigrationWhenVersionRowInsertFails(t *testing.T) {
-	tc := newFreshPostgresTestDatabase(t)
-	rawDB := tc.open(t)
-	defer func() {
-		_ = rawDB.Close()
-	}()
+	t.Parallel()
+	target := newEmptyTestDatabase(t)
+	rawDB := target.open(t)
 
 	const rejectedVersion = 4
 	createSchemaMigrationsTable(t, rawDB)
@@ -80,13 +78,7 @@ func TestMigrateRollsBackMigrationWhenVersionRowInsertFails(t *testing.T) {
 		t.Fatalf("failed to install version-row rejection: %v", err)
 	}
 
-	db, err := New(tc.dsn)
-	if err != nil {
-		t.Fatalf("failed to open database wrapper: %v", err)
-	}
-	defer func() {
-		_ = db.Close()
-	}()
+	db := target.connect(t)
 
 	if err := db.Migrate(); err == nil {
 		t.Fatal("expected Migrate to fail when the version row cannot be inserted")
@@ -110,14 +102,8 @@ func TestMigrateRollsBackMigrationWhenVersionRowInsertFails(t *testing.T) {
 }
 
 func TestMigrateRejectsAppliedMigrationWithDifferentChecksum(t *testing.T) {
-	tc := newFreshPostgresTestDatabase(t)
-	db, err := New(tc.dsn)
-	if err != nil {
-		t.Fatalf("failed to open database wrapper: %v", err)
-	}
-	defer func() {
-		_ = db.Close()
-	}()
+	t.Parallel()
+	db := newEmptyTestDatabase(t).connect(t)
 
 	if err := db.Migrate(); err != nil {
 		t.Fatalf("Migrate returned error: %v", err)
@@ -126,88 +112,23 @@ func TestMigrateRejectsAppliedMigrationWithDifferentChecksum(t *testing.T) {
 		t.Fatalf("failed to record a different checksum: %v", err)
 	}
 
-	err = db.Migrate()
-	if !errors.Is(err, ErrMigrationChecksumMismatch) {
+	if err := db.Migrate(); !errors.Is(err, ErrMigrationChecksumMismatch) {
 		t.Fatalf("expected ErrMigrationChecksumMismatch, got %v", err)
 	}
 }
 
 func TestMigrateBackfillsChecksumsForHistoryRecordedWithoutThem(t *testing.T) {
-	tc := newFreshPostgresTestDatabase(t)
-	legacyDB := tc.open(t)
-	defer func() {
-		_ = legacyDB.Close()
-	}()
+	t.Parallel()
+	target := newEmptyTestDatabase(t)
+	legacyDB := target.open(t)
+	applyEmbeddedMigrationsThrough(t, legacyDB, 23)
 
-	const legacyVersions = 23
-	createSchemaMigrationsTable(t, legacyDB)
-	for _, migration := range embeddedMigrations[:legacyVersions] {
-		applyEmbeddedMigration(t, legacyDB, migration.file)
-		markMigrationAppliedForTest(t, legacyDB, migration.version)
-	}
-
-	db, err := New(tc.dsn)
-	if err != nil {
-		t.Fatalf("failed to open database wrapper: %v", err)
-	}
-	defer func() {
-		_ = db.Close()
-	}()
+	db := target.connect(t)
 
 	if err := db.Migrate(); err != nil {
 		t.Fatalf("Migrate returned error for history without checksums: %v", err)
 	}
 	assertRecordedMigrationChecksumsMatchEmbeddedFiles(t, legacyDB)
-}
-
-func newFreshPostgresTestDatabase(t *testing.T) postgresTestContainer {
-	t.Helper()
-
-	shared, err := url.Parse(repositoryTestHarnessFor(t).dsn)
-	if err != nil {
-		t.Fatalf("failed to parse shared postgres test DSN: %v", err)
-	}
-	admin, err := sql.Open("pgx", shared.String())
-	if err != nil {
-		t.Fatalf("failed to open shared postgres test server: %v", err)
-	}
-	defer func() {
-		_ = admin.Close()
-	}()
-
-	name := fmt.Sprintf("poolbot_fresh_%d", time.Now().UnixNano())
-	if _, err := admin.Exec("CREATE DATABASE " + name); err != nil {
-		t.Fatalf("failed to create fresh postgres test database: %v", err)
-	}
-
-	shared.Path = "/" + name
-	return postgresTestContainer{dsn: shared.String()}
-}
-
-func waitForMigrationLockWaiters(ctx context.Context, t *testing.T, observer *sql.DB, want int) {
-	t.Helper()
-
-	deadline := time.Now().Add(10 * time.Second)
-	for time.Now().Before(deadline) {
-		var waiting int
-		if err := observer.QueryRowContext(ctx, `
-			SELECT COUNT(*)
-			FROM pg_locks
-			WHERE locktype = 'advisory'
-			  AND NOT granted
-			  AND database = (SELECT oid FROM pg_database WHERE datname = current_database())
-			  AND ((classid::bigint << 32) | objid::bigint) = $1
-		`, migrationAdvisoryLockKey).Scan(&waiting); err != nil {
-			t.Fatalf("failed to query advisory lock waiters: %v", err)
-		}
-		if waiting == want {
-			return
-		}
-
-		time.Sleep(10 * time.Millisecond)
-	}
-
-	t.Fatalf("timed out waiting for %d sessions to queue on the migration advisory lock", want)
 }
 
 func assertRecordedMigrationChecksumsMatchEmbeddedFiles(t *testing.T, db *sql.DB) {
