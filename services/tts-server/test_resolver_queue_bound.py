@@ -68,8 +68,9 @@ class ResolverQueueBoundTest(unittest.TestCase):
 
     def block_every_resolver_thread(self) -> None:
         for _thread in range(RESOLVER_THREADS):
-            self.edge_attempt(0.01)
-        for _thread in range(RESOLVER_THREADS):
+            lookup = self.pool.submit(self.stuck_lookup)
+            self.addCleanup(lookup.result, timeout=STUCK_LOOKUP_SECONDS)
+            self.addCleanup(self.lookups_may_return.set)
             self.assertTrue(self.lookups_entered.acquire(timeout=STUCK_LOOKUP_SECONDS))
 
     def test_attempts_beyond_the_queue_fail_at_once_as_edge_timeouts(self) -> None:
