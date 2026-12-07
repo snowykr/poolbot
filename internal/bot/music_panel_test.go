@@ -993,6 +993,7 @@ func TestHandleMusicPanelModalSubmitAddsTrack(t *testing.T) {
 		return nil
 	}
 	b.handleMusicPanelModalSubmit(handle, musicPanelModalData{CustomID: musicPanelModalCustomID, Values: map[string]string{"query": "https://www.youtube.com/watch?v=lofi"}, MessageID: panelID})
+	waitForBackgroundWork(t, b)
 	if description != "resolved http://<redacted_url>" {
 		t.Fatalf("modal add description = %q, want redacted resolved URL title", description)
 	}
@@ -1045,6 +1046,7 @@ func TestHandleMusicPanelURLModalShowsCountryRestrictionError(t *testing.T) {
 	}
 
 	b.handleMusicPanelModalSubmit(handle, musicPanelModalData{CustomID: musicPanelModalCustomID, Values: map[string]string{"query": "https://www.youtube.com/watch?v=country-blocked"}, MessageID: panelID})
+	waitForBackgroundWork(t, b)
 
 	if !deferred {
 		t.Fatal("expected URL modal submit to defer before country-restriction followup")
@@ -1114,7 +1116,9 @@ func TestHandleMusicPanelModalSubmitReplacesPreviousPanelUserEphemeral(t *testin
 	}
 
 	b.handleMusicPanelModalSubmit(handle, musicPanelModalData{CustomID: musicPanelModalCustomID, Values: map[string]string{"query": "https://www.youtube.com/watch?v=first"}, MessageID: panelID})
+	waitForBackgroundWork(t, b)
 	b.handleMusicPanelModalSubmit(handle, musicPanelModalData{CustomID: musicPanelModalCustomID, Values: map[string]string{"query": "https://www.youtube.com/watch?v=second"}, MessageID: panelID})
+	waitForBackgroundWork(t, b)
 
 	if createCalls != 2 {
 		t.Fatalf("create calls = %d, want one create per modal submit", createCalls)
@@ -1166,7 +1170,9 @@ func TestHandleMusicPanelModalSubmitCreatesNewEphemeralWhenPreviousDeleteFails(t
 	}
 
 	b.handleMusicPanelModalSubmit(handle, musicPanelModalData{CustomID: musicPanelModalCustomID, Values: map[string]string{"query": "https://www.youtube.com/watch?v=first"}, MessageID: panelID})
+	waitForBackgroundWork(t, b)
 	b.handleMusicPanelModalSubmit(handle, musicPanelModalData{CustomID: musicPanelModalCustomID, Values: map[string]string{"query": "https://www.youtube.com/watch?v=second"}, MessageID: panelID})
+	waitForBackgroundWork(t, b)
 
 	if deleteCalls != 1 {
 		t.Fatalf("delete calls = %d, want attempted previous delete", deleteCalls)
@@ -1273,6 +1279,7 @@ func TestHandleMusicPanelKeywordSearchConfirmReusesSelectedTrack(t *testing.T) {
 	}
 
 	b.handleMusicPanelModalSubmit(handle, musicPanelModalData{CustomID: musicPanelModalCustomID, Values: map[string]string{"query": "lofi"}, MessageID: panelID})
+	waitForBackgroundWork(t, b)
 	if !deferred {
 		t.Fatal("expected keyword modal submit to defer before search followup")
 	}
@@ -1321,6 +1328,7 @@ func TestHandleMusicPanelKeywordSearchConfirmReusesSelectedTrack(t *testing.T) {
 	}
 
 	b.handleMusicPanelComponent(componentHandle, musicPanelComponentData{CustomID: musicPanelSearchConfirmPrefix + sessionID, MessageID: "search-message-1"})
+	waitForBackgroundWork(t, b)
 	if strings.Join(events, ",") != "loading_update,enqueue,final_update" {
 		t.Fatalf("events = %v, want loading_update, enqueue, final_update", events)
 	}
@@ -1382,6 +1390,7 @@ func TestHandleMusicPanelSearchConfirmRequiresOriginalResponseUpdate(t *testing.
 		},
 	}
 	b.handleMusicPanelComponent(handle, musicPanelComponentData{CustomID: musicPanelSearchConfirmPrefix + session.id, MessageID: "search-message-1"})
+	waitForBackgroundWork(t, b)
 	if enqueueCalled {
 		t.Fatal("confirm must not enqueue when original response updater is unavailable after loading")
 	}
@@ -1474,6 +1483,7 @@ func TestHandleMusicPanelSearchConfirmFailureUpdatesOriginalResponse(t *testing.
 		},
 	}
 	b.handleMusicPanelComponent(handle, musicPanelComponentData{CustomID: musicPanelSearchConfirmPrefix + session.id, MessageID: "search-message-1"})
+	waitForBackgroundWork(t, b)
 	if strings.Join(events, ",") != "loading_update,final_update" {
 		t.Fatalf("events = %v, want loading_update, final_update", events)
 	}
@@ -1541,6 +1551,7 @@ func TestHandleMusicPanelKeywordSearchNoResultsAndCancel(t *testing.T) {
 		return &discordMessage{ID: "search-message-2"}, nil
 	}
 	b.handleMusicPanelModalSubmit(handle, musicPanelModalData{CustomID: musicPanelModalCustomID, Values: map[string]string{"query": "missing"}, MessageID: panelID})
+	waitForBackgroundWork(t, b)
 	if len(searchSpec.Components) != 1 || len(searchSpec.Components[0].Buttons) != 2 || searchSpec.Components[0].Buttons[0].Label != "키워드 변경" {
 		t.Fatalf("unexpected no-result spec: %+v", searchSpec)
 	}
@@ -1631,6 +1642,7 @@ func TestHandleMusicPanelKeywordSearchErrorShowsChangeAndCancelOnly(t *testing.T
 		return &discordMessage{ID: "search-message-error"}, nil
 	}
 	b.handleMusicPanelModalSubmit(handle, musicPanelModalData{CustomID: musicPanelModalCustomID, Values: map[string]string{"query": "broken"}, MessageID: panelID})
+	waitForBackgroundWork(t, b)
 	if len(searchSpec.Components) != 1 || len(searchSpec.Components[0].Buttons) != 2 || strings.Contains(searchSpec.Embeds[0].Description, "search failed") {
 		t.Fatalf("unexpected search-error spec: %+v", searchSpec)
 	}
@@ -1707,6 +1719,7 @@ func TestHandleMusicPanelKeywordChangeDeletesOldEphemeralBeforeSearchAndUsesFres
 		return &discordMessage{ID: fmt.Sprintf("search-message-%d", followups)}, nil
 	}
 	b.handleMusicPanelModalSubmit(handle, musicPanelModalData{CustomID: musicPanelModalCustomID, Values: map[string]string{"query": "first"}, MessageID: panelID})
+	waitForBackgroundWork(t, b)
 	firstSessionID := strings.TrimPrefix(searchSpec.Components[0].StringSelect.CustomID, musicPanelSearchSelectPrefix)
 
 	componentHandle := handle
@@ -1744,6 +1757,7 @@ func TestHandleMusicPanelKeywordChangeDeletesOldEphemeralBeforeSearchAndUsesFres
 		return nil
 	}
 	b.handleMusicPanelModalSubmit(componentHandle, musicPanelModalData{CustomID: musicPanelSearchModalPrefix + firstSessionID, Values: map[string]string{"query": "second"}, MessageID: "search-message-1"})
+	waitForBackgroundWork(t, b)
 	secondSessionID := strings.TrimPrefix(searchSpec.Components[0].StringSelect.CustomID, musicPanelSearchSelectPrefix)
 	if firstSessionID == secondSessionID {
 		t.Fatal("keyword replacement should issue fresh session custom IDs")
@@ -1800,6 +1814,7 @@ func TestHandleMusicPanelKeywordChangeKeepsOldSessionWhenLoadingFollowupFails(t 
 	}
 
 	b.handleMusicPanelModalSubmit(handle, musicPanelModalData{CustomID: musicPanelModalCustomID, Values: map[string]string{"query": "first"}, MessageID: panelID})
+	waitForBackgroundWork(t, b)
 	firstSessionID := strings.TrimPrefix(searchSpec.Components[0].StringSelect.CustomID, musicPanelSearchSelectPrefix)
 
 	componentHandle := handle
@@ -1811,6 +1826,7 @@ func TestHandleMusicPanelKeywordChangeKeepsOldSessionWhenLoadingFollowupFails(t 
 	}
 	componentHandle.deleteOriginalResponseFn = func() error { return nil }
 	b.handleMusicPanelModalSubmit(componentHandle, musicPanelModalData{CustomID: musicPanelSearchModalPrefix + firstSessionID, Values: map[string]string{"query": "second"}, MessageID: "search-message-1"})
+	waitForBackgroundWork(t, b)
 
 	if strings.Join(searches, ",") != "first" {
 		t.Fatalf("searches = %v, want only initial search", searches)
@@ -1865,6 +1881,7 @@ func TestHandleMusicPanelKeywordChangeKeepsLoadingWhenFinalFollowupFails(t *test
 	}
 
 	b.handleMusicPanelModalSubmit(handle, musicPanelModalData{CustomID: musicPanelModalCustomID, Values: map[string]string{"query": "first"}, MessageID: panelID})
+	waitForBackgroundWork(t, b)
 	firstSessionID := strings.TrimPrefix(searchSpec.Components[0].StringSelect.CustomID, musicPanelSearchSelectPrefix)
 
 	componentHandle := handle
@@ -1880,6 +1897,7 @@ func TestHandleMusicPanelKeywordChangeKeepsLoadingWhenFinalFollowupFails(t *test
 		return nil
 	}
 	b.handleMusicPanelModalSubmit(componentHandle, musicPanelModalData{CustomID: musicPanelSearchModalPrefix + firstSessionID, Values: map[string]string{"query": "second"}, MessageID: "search-message-1"})
+	waitForBackgroundWork(t, b)
 
 	if b.musicPanelSearchSession(firstSessionID) != nil {
 		t.Fatal("old session should be discarded after loading succeeds and replacement search starts")
@@ -1927,6 +1945,7 @@ func TestHandleMusicPanelKeywordChangeKeepsFinalWhenLoadingDeleteFails(t *testin
 	}
 
 	b.handleMusicPanelModalSubmit(handle, musicPanelModalData{CustomID: musicPanelModalCustomID, Values: map[string]string{"query": "first"}, MessageID: panelID})
+	waitForBackgroundWork(t, b)
 	firstSessionID := strings.TrimPrefix(searchSpec.Components[0].StringSelect.CustomID, musicPanelSearchSelectPrefix)
 
 	componentHandle := handle
@@ -1946,6 +1965,7 @@ func TestHandleMusicPanelKeywordChangeKeepsFinalWhenLoadingDeleteFails(t *testin
 		return errors.New("loading delete failed")
 	}
 	b.handleMusicPanelModalSubmit(componentHandle, musicPanelModalData{CustomID: musicPanelSearchModalPrefix + firstSessionID, Values: map[string]string{"query": "second"}, MessageID: "search-message-1"})
+	waitForBackgroundWork(t, b)
 
 	if !deleteAttempted {
 		t.Fatal("expected best-effort loading delete after final followup")
@@ -1992,6 +2012,7 @@ func TestHandleMusicPanelKeywordChangeFallsBackToLoadingBeforeSearch(t *testing.
 	}
 
 	b.handleMusicPanelModalSubmit(handle, musicPanelModalData{CustomID: musicPanelModalCustomID, Values: map[string]string{"query": "first"}, MessageID: panelID})
+	waitForBackgroundWork(t, b)
 	firstSessionID := strings.TrimPrefix(searchSpec.Components[0].StringSelect.CustomID, musicPanelSearchSelectPrefix)
 
 	componentHandle := handle
@@ -2018,6 +2039,7 @@ func TestHandleMusicPanelKeywordChangeFallsBackToLoadingBeforeSearch(t *testing.
 	}
 
 	b.handleMusicPanelModalSubmit(componentHandle, musicPanelModalData{CustomID: musicPanelSearchModalPrefix + firstSessionID, Values: map[string]string{"query": "second"}, MessageID: "search-message-1"})
+	waitForBackgroundWork(t, b)
 	if !loadingShown {
 		t.Fatal("expected loading state before replacement search")
 	}

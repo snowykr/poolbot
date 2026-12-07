@@ -1550,9 +1550,9 @@ func (b *Bot) executeInactiveCleanupTarget(ctx context.Context, channel cleanupC
 	return nil
 }
 
-func (b *Bot) executeImmediateCleanupTarget(channel cleanupChannelTarget, duration *time.Duration) (int, error) {
+func (b *Bot) executeImmediateCleanupTarget(ctx context.Context, channel cleanupChannelTarget, duration *time.Duration) (int, error) {
 	if b.executeImmediateCleanupFn != nil {
-		return b.executeImmediateCleanupFn(channel.discordChannel(), duration)
+		return b.executeImmediateCleanupFn(ctx, channel.discordChannel(), duration)
 	}
 
 	deleted := 0
@@ -1564,7 +1564,14 @@ func (b *Bot) executeImmediateCleanupTarget(channel cleanupChannelTarget, durati
 	}
 
 	for {
+		if ctx.Err() != nil {
+			return deleted, fmt.Errorf("%w: %w", errImmediateCleanupInterrupted, ctx.Err())
+		}
+
 		messages, err := b.fetchChannelMessagesPageTarget(channel, beforeID)
+		if ctx.Err() != nil {
+			return deleted, fmt.Errorf("%w: %w", errImmediateCleanupInterrupted, ctx.Err())
+		}
 		if err != nil {
 			return deleted, fmt.Errorf("failed to fetch messages: %w", err)
 		}
@@ -1592,9 +1599,15 @@ func (b *Bot) executeImmediateCleanupTarget(channel cleanupChannelTarget, durati
 			break
 		}
 
-		pageDeleted, batchErr := b.deleteMessagesReportingBatchFailureTarget(channel, messageIDs, messageAuthorsOf(messages))
+		pageDeleted, batchErr := b.deleteMessagesReportingBatchFailureTargetContext(ctx, channel, messageIDs, messageAuthorsOf(messages))
 		deleted += pageDeleted
 		if batchErr != nil {
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return deleted, fmt.Errorf("%w: %w: failed to delete messages: %w", errImmediateCleanupInterrupted, ctxErr, batchErr)
+			}
+			if stdErrors.Is(batchErr, context.Canceled) || stdErrors.Is(batchErr, context.DeadlineExceeded) {
+				return deleted, fmt.Errorf("%w: %w", errImmediateCleanupInterrupted, batchErr)
+			}
 			return deleted, fmt.Errorf("failed to delete messages: %w", batchErr)
 		}
 
@@ -1603,7 +1616,9 @@ func (b *Bot) executeImmediateCleanupTarget(channel cleanupChannelTarget, durati
 		}
 
 		beforeID = messageSnapshots[len(messageSnapshots)-1].ID
-		time.Sleep(PageSleep)
+		if !b.waitForCleanupDelay(ctx, PageSleep) {
+			return deleted, errImmediateCleanupInterrupted
+		}
 	}
 
 	return deleted, nil
@@ -1884,14 +1899,27 @@ func (b *Bot) messagesAuthoredByOthers(authors messageAuthors) func(messageID st
 }
 
 func (b *Bot) deleteMessagesReportingBatchFailureTarget(channel cleanupChannelTarget, messageIDs []string, authors messageAuthors) (int, error) {
-	if b.deleteChannelMessagesTargetFn != nil {
-		return b.deleteChannelMessagesTargetFn(channel, messageIDs), nil
+	return b.deleteMessagesReportingBatchFailureTargetContext(context.Background(), channel, messageIDs, authors)
+}
+
+func (b *Bot) deleteMessagesReportingBatchFailureTargetContext(ctx context.Context, channel cleanupChannelTarget, messageIDs []string, authors messageAuthors) (int, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, err
 	}
-	if b.deleteChannelMessagesFn != nil {
-		return b.deleteChannelMessagesFn(channel.ID, messageIDs), nil
+	if b.deleteChannelMessagesTargetFn != nil || b.deleteChannelMessagesFn != nil {
+		var deleted int
+		if b.deleteChannelMessagesTargetFn != nil {
+			deleted = b.deleteChannelMessagesTargetFn(channel, messageIDs)
+		} else {
+			deleted = b.deleteChannelMessagesFn(channel.ID, messageIDs)
+		}
+		if deleted != len(messageIDs) {
+			return deleted, ctx.Err()
+		}
+		return deleted, nil
 	}
 
-	report, _ := b.executeMessageDeletes(channel, messageIDs, singleMessageDeletePolicy{needsManageMessages: b.messagesAuthoredByOthers(authors)})
+	report, err := b.executeMessageDeletesContext(ctx, channel, messageIDs, singleMessageDeletePolicy{needsManageMessages: b.messagesAuthoredByOthers(authors)})
 	deleted := 0
 	for _, result := range report.results {
 		if result.outcome == messageDeleteOutcomeDeleted || result.outcome == messageDeleteOutcomeUnknown {
@@ -1899,6 +1927,9 @@ func (b *Bot) deleteMessagesReportingBatchFailureTarget(channel cleanupChannelTa
 		}
 	}
 
+	if err != nil {
+		return deleted, err
+	}
 	if report.channelErr != nil {
 		return deleted, report.channelErr
 	}
@@ -1962,6 +1993,10 @@ func (r *messageDeleteReport) settleWithoutRequest(messageIDs []string, outcome 
 }
 
 func (b *Bot) executeMessageDeletes(channel cleanupChannelTarget, messageIDs []string, singles singleMessageDeletePolicy) (messageDeleteReport, error) {
+	return b.executeMessageDeletesContext(context.Background(), channel, messageIDs, singles)
+}
+
+func (b *Bot) executeMessageDeletesContext(ctx context.Context, channel cleanupChannelTarget, messageIDs []string, singles singleMessageDeletePolicy) (messageDeleteReport, error) {
 	report := messageDeleteReport{}
 	if len(messageIDs) == 0 {
 		return report, nil
@@ -1972,6 +2007,9 @@ func (b *Bot) executeMessageDeletes(channel cleanupChannelTarget, messageIDs []s
 	individual := make([]string, 0, len(messageIDs))
 
 	for len(bulkEligible) > 0 {
+		if err := ctx.Err(); err != nil {
+			return report, err
+		}
 		chunk := bulkEligible[:min(len(bulkEligible), MessageDeleteBatchSize)]
 		bulkEligible = bulkEligible[len(chunk):]
 		if len(chunk) == 1 {
@@ -2008,12 +2046,15 @@ func (b *Bot) executeMessageDeletes(channel cleanupChannelTarget, messageIDs []s
 	requested := false
 	var missingPermissionsErr error
 	for i, messageID := range individual {
+		if err := ctx.Err(); err != nil {
+			return report, err
+		}
 		if missingPermissionsErr != nil && singles.needsManageMessages(messageID) {
 			report.settleWithoutRequest([]string{messageID}, messageDeleteOutcomeRetry, missingPermissionsErr, 0)
 			continue
 		}
-		if requested {
-			time.Sleep(SingleDeleteSleep)
+		if requested && !waitForCleanupRetry(ctx, SingleDeleteSleep) {
+			return report, ctx.Err()
 		}
 		requested = true
 		if singles.continueBefore != nil {
@@ -2026,6 +2067,9 @@ func (b *Bot) executeMessageDeletes(channel cleanupChannelTarget, messageIDs []s
 			}
 		}
 
+		if err := ctx.Err(); err != nil {
+			return report, err
+		}
 		result := b.deleteSingleMessageDetailedTarget(channel, messageID)
 		report.results = append(report.results, result)
 		if result.outcome != messageDeleteOutcomeRetry && result.outcome != messageDeleteOutcomeFailed {

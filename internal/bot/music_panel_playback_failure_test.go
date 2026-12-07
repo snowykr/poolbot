@@ -164,6 +164,7 @@ func TestHandleMusicPanelModalSubmitKeepsImmediatePlaybackFailureEphemeral(t *te
 	}
 
 	b.handleMusicPanelModalSubmit(handle, musicPanelModalData{CustomID: musicPanelModalCustomID, Values: map[string]string{"query": "https://www.youtube.com/watch?v=blocked"}, MessageID: panelID})
+	waitForBackgroundWork(t, b)
 
 	if len(followups) != 1 {
 		t.Fatalf("followups = %d, want only immediate playback failure", len(followups))
@@ -275,6 +276,7 @@ func TestHandleMusicPanelModalSubmitPlaybackFailureWinsWhenFailureArrivesDuringS
 	case <-time.After(time.Second):
 		t.Fatal("modal submit did not finish")
 	}
+	waitForBackgroundWork(t, b)
 	select {
 	case <-failureSent:
 	case <-time.After(time.Second):
@@ -395,6 +397,7 @@ func TestHandleMusicPanelSearchConfirmPlaybackFailureWinsWhenFailureArrivesDurin
 	case <-time.After(time.Second):
 		t.Fatal("search confirm did not finish")
 	}
+	waitForBackgroundWork(t, b)
 	select {
 	case <-failureSent:
 	case <-time.After(time.Second):

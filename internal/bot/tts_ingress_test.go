@@ -1000,6 +1000,7 @@ func TestOnMessageCreateSameChannelMusicURLSkipsTTSDefensively(t *testing.T) {
 		Author:    &discordUser{ID: "user-1", Username: "author"},
 		Type:      discordMessageTypeDefaultRaw,
 	}})
+	waitForBackgroundWork(t, b)
 
 	if len(jobs) != 0 {
 		t.Fatalf("expected consumed music URL to skip TTS, got jobs=%d", len(jobs))

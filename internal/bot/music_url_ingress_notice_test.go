@@ -49,10 +49,11 @@ func TestMusicURLIngressNotifiesRequester_whenAuthorMissingVoice(t *testing.T) {
 		authorID:    "user-1",
 		content:     "https://youtu.be/track",
 		messageType: discordMessageTypeDefaultRaw,
-	})
+	}, nil)
+	waitForBackgroundWork(t, b)
 
-	if !result.consumed {
-		t.Fatalf("expected missing-voice URL to be consumed, got %+v", result)
+	if result != musicURLIngressScheduled {
+		t.Fatalf("expected missing-voice URL to be scheduled, got %v", result)
 	}
 	if deleted != "message-1" {
 		t.Fatalf("expected missing-voice URL message delete, got %q", deleted)
@@ -106,10 +107,11 @@ func TestMusicURLIngressNotifiesRequester_whenAdmissionFails(t *testing.T) {
 		authorID:    "user-1",
 		content:     "https://youtu.be/track",
 		messageType: discordMessageTypeDefaultRaw,
-	})
+	}, nil)
+	waitForBackgroundWork(t, b)
 
-	if !result.consumed {
-		t.Fatalf("expected admission-failure URL to be consumed, got %+v", result)
+	if result != musicURLIngressScheduled {
+		t.Fatalf("expected admission-failure URL to be scheduled, got %v", result)
 	}
 	if deleted != "message-1" {
 		t.Fatalf("expected admission-failure URL message delete, got %q", deleted)
@@ -244,9 +246,10 @@ func TestMusicURLIngressNotifiesRequester_whenQueuedRawURLPlaybackFails(t *testi
 		authorID:    "user-1",
 		content:     "https://youtu.be/track",
 		messageType: discordMessageTypeDefaultRaw,
-	})
-	if !result.consumed {
-		t.Fatalf("expected queued raw URL to be consumed, got %+v", result)
+	}, nil)
+	waitForBackgroundWork(t, b)
+	if result != musicURLIngressScheduled {
+		t.Fatalf("expected queued raw URL to be scheduled, got %v", result)
 	}
 	if queued.QueueItemID == "" {
 		t.Fatalf("queued raw URL track queue item id = %q, want generated id", queued.QueueItemID)
@@ -384,10 +387,11 @@ func TestMusicURLIngressDeletesOriginalMessage_whenFailureNoticeCannotBeSent(t *
 		authorID:    "user-1",
 		content:     "https://youtu.be/track",
 		messageType: discordMessageTypeDefaultRaw,
-	})
+	}, nil)
+	waitForBackgroundWork(t, b)
 
-	if !result.consumed {
-		t.Fatalf("expected missing-voice URL to remain consumed, got %+v", result)
+	if result != musicURLIngressScheduled {
+		t.Fatalf("expected missing-voice URL to remain scheduled, got %v", result)
 	}
 	if deleted != "message-1" {
 		t.Fatalf("expected original raw URL message delete after notice send failure, got %q", deleted)
@@ -420,10 +424,11 @@ func TestMusicURLIngressNoticeHidesOperationalConfigIdentifier_whenMusicTokenUnc
 		authorID:    "user-1",
 		content:     "https://youtu.be/track",
 		messageType: discordMessageTypeDefaultRaw,
-	})
+	}, nil)
+	waitForBackgroundWork(t, b)
 
-	if !result.consumed {
-		t.Fatalf("expected unconfigured-runtime URL to be consumed, got %+v", result)
+	if result != musicURLIngressScheduled {
+		t.Fatalf("expected unconfigured-runtime URL to be scheduled, got %v", result)
 	}
 	if len(notice.Embeds) != 1 {
 		t.Fatalf("expected one operational fallback notice embed, got %+v", notice)
@@ -464,10 +469,11 @@ func TestMusicURLIngressNoticeHidesInternalFailureDetails_whenUnexpectedAdmissio
 		authorID:    "user-1",
 		content:     "https://youtu.be/track",
 		messageType: discordMessageTypeDefaultRaw,
-	})
+	}, nil)
+	waitForBackgroundWork(t, b)
 
-	if !result.consumed {
-		t.Fatalf("expected unexpected-admission-error URL to be consumed, got %+v", result)
+	if result != musicURLIngressScheduled {
+		t.Fatalf("expected unexpected-admission-error URL to be scheduled, got %v", result)
 	}
 	if len(notice.Embeds) != 1 || notice.Embeds[0].Description != "노래를 대기열에 추가하지 못했습니다. 잠시 후 다시 시도해 주세요." {
 		t.Fatalf("unexpected-admission-error notice = %+v, want public-safe generic guidance", notice)

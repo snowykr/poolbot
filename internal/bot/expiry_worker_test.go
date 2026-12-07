@@ -65,6 +65,7 @@ func TestExpiryWorkerLifecycleStartsOnceAndStops(t *testing.T) {
 	}
 
 	b.handleReadyEvent("poolbot", "bot-1", 0)
+	waitForBackgroundWork(t, b)
 
 	select {
 	case <-started:
@@ -73,6 +74,7 @@ func TestExpiryWorkerLifecycleStartsOnceAndStops(t *testing.T) {
 	}
 
 	b.handleReadyEvent("poolbot", "bot-1", 0)
+	waitForBackgroundWork(t, b)
 	time.Sleep(25 * time.Millisecond)
 
 	if got := atomic.LoadInt32(&nextDueCalls); got != 1 {
@@ -159,6 +161,7 @@ func TestHandleReadyEventSkipsExpiryWorkerWithoutDatabaseOrCoreHooks(t *testing.
 	}
 
 	b.handleReadyEvent("poolbot", "bot-1", 0)
+	waitForBackgroundWork(t, b)
 
 	select {
 	case <-waitCalled:

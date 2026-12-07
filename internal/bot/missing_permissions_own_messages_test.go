@@ -113,7 +113,7 @@ func TestImmediateCleanupStillDeletesItsOwnMessageWithoutManageMessages(t *testi
 	}
 	recorded := batch.recordDeletesWithoutManageMessages(b)
 
-	deleted, err := b.executeImmediateCleanupTarget(cleanupChannelTarget{GuildID: "guild-1", ID: "channel-1"}, nil)
+	deleted, err := b.executeImmediateCleanupTarget(context.Background(), cleanupChannelTarget{GuildID: "guild-1", ID: "channel-1"}, nil)
 
 	if !isDiscordRESTErrorCode(err, discordErrCodeMissingPermissions) {
 		t.Fatalf("executeImmediateCleanupTarget error = %v, want it to report the missing permission", err)

@@ -1,6 +1,7 @@
 package bot
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"strconv"
@@ -139,7 +140,7 @@ func (f targetChannelCommandFixture) run(t *testing.T) targetChannelCommandOutco
 		outcome.lookedUpChannelIDs = append(outcome.lookedUpChannelIDs, channelID)
 		return nil, errTargetChannelTestLookupStops
 	}
-	b.executeImmediateCleanupFn = func(channel *discordChannel, _ *time.Duration) (int, error) {
+	b.executeImmediateCleanupFn = func(_ context.Context, channel *discordChannel, _ *time.Duration) (int, error) {
 		outcome.purgedChannelIDs = append(outcome.purgedChannelIDs, channel.ID)
 		return 0, nil
 	}
@@ -164,6 +165,7 @@ func (f targetChannelCommandFixture) run(t *testing.T) targetChannelCommandOutco
 	}
 
 	b.handleApplicationCommandInteractionHandle(newDisgoCommandInteractionHandle(event))
+	waitForBackgroundWork(t, b)
 	return outcome
 }
 

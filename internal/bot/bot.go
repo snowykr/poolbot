@@ -509,13 +509,27 @@ func (b *Bot) handleReadyEvent(username, userID string, guildCount int) {
 		logger.Error("Failed to initialize disgo TTS voice manager: %v", err)
 	}
 
+	b.requestGatewayBootstrap(gatewayBootstrapReady)
+}
+
+func (b *Bot) runReadyBootstrap() {
+	ctx := b.backgroundContext()
 	if err := b.registerCommands(); err != nil {
 		logger.Error("Failed to register commands: %v", err)
 	}
+	if ctx.Err() != nil {
+		return
+	}
 
 	if err := b.loadPersistentData(); err != nil {
+		if ctx.Err() != nil {
+			return
+		}
 		logger.Error("Failed to load persistent data: %v", err)
 		b.launchPersistentDataRecovery()
+	}
+	if ctx.Err() != nil {
+		return
 	}
 	if err := b.reconcilePersistentMusicPanels(); err != nil {
 		logger.Error("Failed to reconcile persistent music panels: %v", err)
@@ -536,12 +550,21 @@ func (b *Bot) handleResumedEvent(event *discordResumed) {
 		traceCount = len(event.Trace)
 	}
 	logger.Info("Bot resumed Discord gateway session (trace entries: %d)", traceCount)
+
+	b.requestGatewayBootstrap(gatewayBootstrapResumed)
+}
+
+func (b *Bot) runResumedBootstrap() {
+	ctx := b.backgroundContext()
 	b.logVoiceGatewayResumeDiagnostics()
+	if ctx.Err() != nil {
+		return
+	}
 
 	if err := b.reconcilePersistentMusicPanels(); err != nil {
 		logger.Error("Failed to reload persistent music panels after resume: %v", err)
 	}
-	if b.ttsAccessAutomaticReconcileDisabled() {
+	if ctx.Err() != nil || b.ttsAccessAutomaticReconcileDisabled() {
 		return
 	}
 
@@ -550,7 +573,15 @@ func (b *Bot) handleResumedEvent(event *discordResumed) {
 	}
 }
 
+func persistentDataLoadInterrupted(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("persistent data load interrupted by shutdown: %w", err)
+	}
+	return nil
+}
+
 func (b *Bot) loadPersistentData() error {
+	ctx := b.backgroundContext()
 	var channels []*models.Channel
 	var err error
 	if b.getAllEnabledChannelsFn != nil {
@@ -565,6 +596,9 @@ func (b *Bot) loadPersistentData() error {
 	logger.Info("Found %d enabled channels in configuration", len(channels))
 
 	for _, ch := range channels {
+		if err := persistentDataLoadInterrupted(ctx); err != nil {
+			return err
+		}
 		normalizedMode, err := normalizePersistedCleanupConfig(ch.Option, ch.Interval)
 		if err != nil {
 			if strings.EqualFold(strings.TrimSpace(ch.Option), CleanupModeTimer) && ch.Interval > models.TimerCleanupMaximumIntervalSeconds {
@@ -596,6 +630,9 @@ func (b *Bot) loadPersistentData() error {
 		}
 
 		channel, err := b.lookupCleanupChannelTarget(ch.ChannelID)
+		if interrupted := persistentDataLoadInterrupted(ctx); interrupted != nil {
+			return interrupted
+		}
 		if err != nil {
 			if isTerminalChannelLookupError(err) {
 				retired, retireErr := b.retirePersistedInactiveCleanupConfigWithGeneration(ch.GuildID, ch.ChannelID, ch.Interval, ch.LastActivity, ch.ConfigGeneration)
@@ -627,8 +664,11 @@ func (b *Bot) loadPersistentData() error {
 				var matches bool
 				var config *models.Channel
 				config, matches, restoreErr = b.currentInactiveSnapshotConfig(channel.GuildID, channel.ID, ch.Interval, ch.LastActivity, ch.ConfigGeneration)
+				if interrupted := persistentDataLoadInterrupted(ctx); interrupted != nil {
+					return interrupted
+				}
 				if restoreErr == nil && matches {
-					started = b.restoreInactiveCleanupRuntimeIfMissingTarget(b.backgroundContext(), channel, config.Interval, config.LastActivity, config.ConfigGeneration)
+					started = b.restoreInactiveCleanupRuntimeIfMissingTarget(ctx, channel, config.Interval, config.LastActivity, config.ConfigGeneration)
 				}
 			}
 			if restoreErr != nil {
@@ -659,6 +699,9 @@ func (b *Bot) loadPersistentData() error {
 		logger.Info("Channel loaded: %s (ID: %s), mode: %s, interval: %s", channel.Name, ch.ChannelID, normalizedMode, formatIntervalForLog(ch.Interval))
 	}
 
+	if err := persistentDataLoadInterrupted(ctx); err != nil {
+		return err
+	}
 	if b.ttsAccessAutomaticReconcileDisabled() {
 		return nil
 	}
@@ -868,15 +911,43 @@ func (b *Bot) runMessageCreateRecovery(ctx context.Context, taskKey, guildID, ch
 }
 
 func (b *Bot) onMessageCreate(m *discordMessageCreate) {
-	handle := newMessageCreateHandleWithIdentity(m, b.ownedBotUserID())
-	if !b.handleMessageCreateActivityHandle(&handle) {
+	b.handleMessageCreateRoutingHandles(
+		newMessageCreateHandleWithIdentity(m, b.ownedBotUserID()),
+		newMusicURLMessageHandle(m),
+		newTTSIngressMessageHandle(m),
+	)
+}
+
+func (b *Bot) handleMessageCreateRoutingHandles(activity messageCreateHandle, musicURL musicURLMessageHandle, tts ttsIngressMessageHandle) {
+	if !b.handleMessageCreateActivityHandle(&activity) {
 		return
 	}
-	if b.handleMusicURLMessageIngressHandle(newMusicURLMessageHandle(m)).consumed {
+	guildID := strings.TrimSpace(activity.guildID)
+	if _, candidate := musicURLCandidateQuery(musicURL); candidate {
+		reservation, err := b.admitMessageRouting(guildID, nil)
+		if err != nil {
+			logger.Warn("event=%q outcome=%q guild_id=%q channel_id=%q message_id=%q error=%q", "message_routing", "routing_overload", guildID, activity.channelID, activity.messageID, err)
+			return
+		}
+		b.handleMusicURLMessageIngressHandle(musicURL, func(config *models.MusicChannel, nonMusic bool) {
+			if !nonMusic {
+				reservation.resolve(nil)
+				return
+			}
+			reservation.resolve(func() {
+				b.handleMusicPanelMessageCreateRepositionWithConfigHandle(&activity, config)
+				b.handleTTSIngressHandle(tts)
+			})
+		})
 		return
 	}
-	b.handleMusicPanelMessageCreateRepositionHandle(&handle)
-	b.handleTTSIngressHandle(newTTSIngressMessageHandle(m))
+	_, err := b.admitMessageRouting(guildID, func() {
+		b.handleMusicPanelMessageCreateRepositionHandle(&activity)
+		b.handleTTSIngressHandle(tts)
+	})
+	if err != nil {
+		logger.Warn("event=%q outcome=%q guild_id=%q channel_id=%q message_id=%q error=%q", "message_routing", "routing_overload", guildID, activity.channelID, activity.messageID, err)
+	}
 }
 
 func (b *Bot) handleMusicPanelMessageCreateRepositionHandle(handle *messageCreateHandle) {
@@ -897,7 +968,17 @@ func (b *Bot) handleMusicPanelMessageCreateRepositionHandle(handle *messageCreat
 		logger.Warn("Skipping music panel reposition for guild %s channel %s after config lookup failed: %v", guildID, channelID, err)
 		return
 	}
-	if config == nil || !config.Enabled || config.ChannelID == nil || strings.TrimSpace(*config.ChannelID) != channelID || config.PanelMessageID == nil {
+	b.handleMusicPanelMessageCreateRepositionWithConfigHandle(handle, config)
+}
+
+func (b *Bot) handleMusicPanelMessageCreateRepositionWithConfigHandle(handle *messageCreateHandle, config *models.MusicChannel) {
+	if b == nil || handle == nil || handle.authorIsBot {
+		return
+	}
+	guildID := strings.TrimSpace(handle.guildID)
+	channelID := strings.TrimSpace(handle.channelID)
+	messageID := strings.TrimSpace(handle.messageID)
+	if guildID == "" || channelID == "" || messageID == "" || config == nil || !config.Enabled || config.ChannelID == nil || strings.TrimSpace(*config.ChannelID) != channelID || config.PanelMessageID == nil {
 		return
 	}
 	panelMessageID := strings.TrimSpace(*config.PanelMessageID)
@@ -2144,7 +2225,7 @@ func (b *Bot) initTTSDisgoVoiceManager() error {
 	return nil
 }
 
-func (b *Bot) shutdownTTSDisgoVoiceManager() {
+func (b *Bot) shutdownTTSDisgoVoiceManager(ctx context.Context) {
 	if b == nil {
 		return
 	}
@@ -2155,8 +2236,6 @@ func (b *Bot) shutdownTTSDisgoVoiceManager() {
 	b.ttsDisgoVoiceManagerMux.Unlock()
 
 	if manager != nil {
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
 		manager.Close(ctx)
 	}
 }

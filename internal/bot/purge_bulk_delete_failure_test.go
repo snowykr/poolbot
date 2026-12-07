@@ -148,7 +148,7 @@ func TestImmediateCleanupStopsAndReportsBulkDeleteFailure(t *testing.T) {
 			}
 			recorded := recordMessageDeletes(b, test.bulkErr, nil)
 
-			deleted, err := b.executeImmediateCleanupTarget(cleanupChannelTarget{GuildID: "guild-1", ID: "channel-1"}, nil)
+			deleted, err := b.executeImmediateCleanupTarget(context.Background(), cleanupChannelTarget{GuildID: "guild-1", ID: "channel-1"}, nil)
 
 			if !stdErrors.Is(err, test.bulkErr) {
 				t.Fatalf("executeImmediateCleanupTarget error = %v, want it to wrap %v", err, test.bulkErr)

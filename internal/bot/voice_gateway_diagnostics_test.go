@@ -18,6 +18,7 @@ func TestHandleResumedEventLogsActiveVoiceSessionSnapshots(t *testing.T) {
 
 	resumeLogs := captureBotLogsAtLevel(t, "info", func() {
 		b.handleResumedEvent(&discordResumed{Trace: []string{"gateway-trace"}})
+		waitForBackgroundWork(t, b)
 	})
 
 	requireLogLineWithFragments(t, resumeLogs, []string{
@@ -121,6 +122,7 @@ func TestHandleResumedEventLogsActiveMusicOnlySnapshotWhenConfigLookupFails(t *t
 
 	resumeLogs := captureBotLogsAtLevel(t, "info", func() {
 		b.handleResumedEvent(&discordResumed{Trace: []string{"gateway-trace"}})
+		waitForBackgroundWork(t, b)
 	})
 
 	requireLogLineWithFragments(t, resumeLogs, []string{

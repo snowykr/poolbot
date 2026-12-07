@@ -2,6 +2,7 @@ package bot
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strconv"
 	"strings"
@@ -453,11 +454,33 @@ func (b *Bot) handleImmediateCleanupTargetHandle(handle commandInteractionHandle
 		return
 	}
 
-	deleted, err := b.executeImmediateCleanupTarget(channel, duration)
+	release, reserved := b.immediateCleanups.reserve(channel.ID)
+	if !reserved {
+		b.followUpWithEmbedHandle(handle, immediateCleanupBusyTitle, immediateCleanupBusyMessage, 0x5865F2)
+		return
+	}
+	started := b.goBackground("immediate_cleanup", func() {
+		defer release()
+		if runRecovered("immediate_cleanup", func() { b.runImmediateCleanup(handle, channel, duration, formattedTime) }) {
+			b.followUpWithEmbedHandle(handle, "❌ 오류 발생", immediateCleanupFailureMessage, 0xED4245)
+		}
+	})
+	if !started {
+		release()
+		b.followUpWithEmbedHandle(handle, "❌ 오류 발생", immediateCleanupShutdownMessage, 0xED4245)
+	}
+}
+
+func (b *Bot) runImmediateCleanup(handle commandInteractionHandle, channel cleanupChannelTarget, duration *time.Duration, formattedTime string) {
+	deleted, err := b.executeImmediateCleanupTarget(b.backgroundContext(), channel, duration)
+	if errors.Is(err, errImmediateCleanupInterrupted) {
+		logger.Warn("Immediate cleanup for channel %s was interrupted after deleting %d messages: %v", channel.ID, deleted, err)
+		b.followUpWithEmbedHandle(handle, immediateCleanupInterruptedTitle, fmt.Sprintf(immediateCleanupInterruptedMessage, deleted), 0xED4245)
+		return
+	}
 	if err != nil {
-		logger.Error("Failed to execute immediate cleanup: %v", err)
-		b.followUpWithEmbedHandle(handle, "❌ 오류 발생",
-			fmt.Sprintf("메시지 삭제 중 오류가 발생했습니다: %v", err), 0xED4245)
+		logger.Error("Failed to execute immediate cleanup for channel %s after deleting %d messages: %v", channel.ID, deleted, err)
+		b.followUpWithEmbedHandle(handle, "❌ 오류 발생", immediateCleanupFailureMessage, 0xED4245)
 		return
 	}
 

@@ -6,6 +6,8 @@ import (
 	"errors"
 	"net/http"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -264,6 +266,132 @@ func TestNewDisgoBackendBundleBuildsBinder(t *testing.T) {
 	nilBundle := newDisgoBackendBundle(nil)
 	if nilBundle == nil || nilBundle.bindHandlers == nil {
 		t.Fatal("expected nil-client bundle to still expose binder slot")
+	}
+}
+
+func TestDisgoURLMessageRoutingWaitsForMusicAuthorization(t *testing.T) {
+	channelID, otherChannelID, panelID := "654", "655", "900"
+	matched := &models.MusicChannel{GuildID: "321", ChannelID: &channelID, PanelMessageID: &panelID, Enabled: true}
+	for _, test := range []struct {
+		name      string
+		config    *models.MusicChannel
+		lookupErr error
+		wantMusic int32
+		wantTTS   int32
+	}{
+		{name: "matching music channel", config: matched, wantMusic: 1},
+		{name: "wrong channel", config: &models.MusicChannel{GuildID: "321", ChannelID: &otherChannelID, PanelMessageID: &panelID, Enabled: true}, wantTTS: 1},
+		{name: "disabled", config: &models.MusicChannel{GuildID: "321", ChannelID: &channelID, PanelMessageID: &panelID}, wantTTS: 1},
+		{name: "nil config", wantTTS: 1},
+		{name: "config error", config: matched, lookupErr: errors.New("music config unavailable"), wantTTS: 1},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			bot := newTestBot()
+			t.Cleanup(bot.Stop)
+			session := &discordSession{}
+			bot.runtime = newDiscordRuntime(session)
+			var inactiveUpdated, configLookups, ttsLookups, voiceLookups, metadataLookups, enqueued, deleted, notices atomic.Int32
+			bot.getChannelConfigFn = func(guildID, channelID string) (*models.Channel, error) {
+				return &models.Channel{GuildID: guildID, ChannelID: channelID, Enabled: true, Option: CleanupModeInactive, Interval: 60}, nil
+			}
+			bot.refreshInactiveLastActivityFn = func(guildID, channelID string, lastActivity *time.Time) error {
+				if guildID != "321" || channelID != "654" || lastActivity == nil {
+					t.Errorf("unexpected inactive refresh: guild=%s channel=%s activity=%v", guildID, channelID, lastActivity)
+				}
+				inactiveUpdated.Add(1)
+				return nil
+			}
+			configStarted := make(chan struct{})
+			releaseConfig := make(chan struct{})
+			var releaseOnce sync.Once
+			release := func() { releaseOnce.Do(func() { close(releaseConfig) }) }
+			t.Cleanup(release)
+			bot.getMusicPanelConfigFn = func(guildID string) (*models.MusicChannel, error) {
+				if guildID != "321" {
+					t.Errorf("music config guild = %q, want 321", guildID)
+				}
+				if configLookups.Add(1) == 1 {
+					close(configStarted)
+					<-releaseConfig
+					return test.config, test.lookupErr
+				}
+				return matched, nil
+			}
+			bot.getTTSChannelConfigFn = func(guildID string) (*models.TTSChannel, error) {
+				if guildID != "321" {
+					t.Errorf("TTS config guild = %q, want 321", guildID)
+				}
+				ttsLookups.Add(1)
+				return nil, nil
+			}
+			bot.currentMusicUserVoiceChannelIDFn = func(string, string) string {
+				voiceLookups.Add(1)
+				return "voice-1"
+			}
+			bot.resolveMusicTrackFn = func(context.Context, musicResolveRequest) (music.Track, error) {
+				metadataLookups.Add(1)
+				return music.Track{}, errors.New("metadata unavailable")
+			}
+			bot.enqueueMusicTrackFn = func(_ context.Context, guildID string, track music.Track) error {
+				if guildID != "321" || track.URL != "https://youtu.be/track" || track.GuildID != "321" || track.RequestedByID != "111" || track.VoiceChannelID != "voice-1" {
+					t.Errorf("unexpected music enqueue: guild=%s track=%+v", guildID, track)
+				}
+				enqueued.Add(1)
+				return nil
+			}
+			session.ChannelMessageDeleteFn = func(channelID, messageID string) error {
+				if channelID != "654" || messageID != "987" {
+					t.Errorf("unexpected music delete: channel=%s message=%s", channelID, messageID)
+				}
+				deleted.Add(1)
+				return nil
+			}
+			session.CreateChannelMessageFn = func(string, discordMessageSpec) (*discordMessage, error) {
+				notices.Add(1)
+				return nil, nil
+			}
+			eventManager := &stubDisgoEventManager{}
+			bindDisgoBotHandlers(&disgobot.Client{EventManager: eventManager}, bot)
+			if len(eventManager.listeners) != 1 {
+				t.Fatalf("listener registrations = %d, want 1", len(eventManager.listeners))
+			}
+			adapter, ok := eventManager.listeners[0].(*disgoevents.ListenerAdapter)
+			if !ok || adapter.OnGuildMessageCreate == nil {
+				t.Fatalf("missing disgo message callback: %T", eventManager.listeners[0])
+			}
+			requireReturnsWhileWorkIsBlocked(t, "disgo URL callback during config lookup", func() {
+				adapter.OnGuildMessageCreate(&disgoevents.GuildMessageCreate{GenericGuildMessage: &disgoevents.GenericGuildMessage{
+					GuildID: snowflake.ID(321), ChannelID: snowflake.ID(654), MessageID: snowflake.ID(987),
+					Message: disgodiscord.Message{Content: "https://youtu.be/track", Type: disgodiscord.MessageTypeDefault, Author: disgodiscord.User{ID: snowflake.ID(111)}},
+				}})
+			})
+			requireSignal(t, configStarted, "disgo URL config lookup to start in the worker")
+			if inactiveUpdated.Load() != 1 || ttsLookups.Load() != 0 || voiceLookups.Load() != 0 || metadataLookups.Load() != 0 || enqueued.Load() != 0 || deleted.Load() != 0 || notices.Load() != 0 {
+				t.Fatalf("effects before authorization: activity=%d TTS=%d voice=%d metadata=%d enqueued=%d deleted=%d notices=%d, want activity only", inactiveUpdated.Load(), ttsLookups.Load(), voiceLookups.Load(), metadataLookups.Load(), enqueued.Load(), deleted.Load(), notices.Load())
+			}
+			release()
+			// Music authorization and deferred ordinary routing have separate tracked owners.
+			waitForBackgroundWork(t, bot)
+			requireMusicCapacity(t, bot, 0, 0, 0)
+			bot.messageRouting.mu.Lock()
+			routingOwners := len(bot.messageRouting.owners)
+			bot.messageRouting.mu.Unlock()
+			if routingOwners != 0 {
+				t.Fatalf("message routing owners after background drain = %d, want none", routingOwners)
+			}
+			if inactiveUpdated.Load() != 1 || configLookups.Load() != 1 || ttsLookups.Load() != test.wantTTS {
+				t.Fatalf("routing after authorization: activity=%d config=%d TTS=%d, want 1/1/%d", inactiveUpdated.Load(), configLookups.Load(), ttsLookups.Load(), test.wantTTS)
+			}
+			if voiceLookups.Load() != test.wantMusic || metadataLookups.Load() != test.wantMusic || enqueued.Load() != 0 || deleted.Load() != test.wantMusic || notices.Load() != test.wantMusic {
+				t.Fatalf("music effects: voice=%d metadata=%d enqueued=%d deleted=%d notices=%d, want %d/%d/0/%d/%d", voiceLookups.Load(), metadataLookups.Load(), enqueued.Load(), deleted.Load(), notices.Load(), test.wantMusic, test.wantMusic, test.wantMusic, test.wantMusic)
+			}
+			bot.musicPanelRefreshesMux.Lock()
+			refresh := bot.musicPanelRefreshes["321"]
+			bot.musicPanelRefreshesMux.Unlock()
+			if test.wantMusic == 0 && refresh != nil {
+				t.Fatalf("nonmusic URL reused a newer config for panel reposition: %+v", refresh)
+			}
+		})
 	}
 }
 

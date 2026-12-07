@@ -5,19 +5,24 @@ import (
 	"errors"
 	"net/url"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"poolbot/internal/logger"
+	"poolbot/internal/models"
 	"poolbot/internal/music"
 	"poolbot/internal/youtube"
 )
 
 const musicURLIngressNoticeTTL = time.Minute
 
-type musicURLIngressResult struct {
-	consumed bool
-	reason   string
-}
+type musicURLIngressAdmission uint8
+
+const (
+	musicURLIngressNotCandidate musicURLIngressAdmission = iota
+	musicURLIngressScheduled
+	musicURLIngressDropped
+)
 
 type musicURLMessageHandle struct {
 	guildID     string
@@ -48,43 +53,106 @@ func newMusicURLMessageHandle(message *discordMessageCreate) musicURLMessageHand
 	}
 }
 
-func (b *Bot) handleMusicURLMessageIngressHandle(handle musicURLMessageHandle) musicURLIngressResult {
-	if b == nil {
-		return musicURLIngressResult{reason: "bot_unavailable"}
+func musicURLCandidateQuery(handle musicURLMessageHandle) (string, bool) {
+	if strings.TrimSpace(handle.guildID) == "" || strings.TrimSpace(handle.channelID) == "" || strings.TrimSpace(handle.messageID) == "" || strings.TrimSpace(handle.authorID) == "" || handle.authorIsBot || strings.TrimSpace(handle.webhookID) != "" || handle.messageType != discordMessageTypeDefaultRaw {
+		return "", false
+	}
+	return plainYouTubeMusicURL(handle.content)
+}
+
+func (b *Bot) handleMusicURLMessageIngressHandle(handle musicURLMessageHandle, complete func(config *models.MusicChannel, nonMusic bool)) musicURLIngressAdmission {
+	query, ok := musicURLCandidateQuery(handle)
+	if b == nil || !ok {
+		return musicURLIngressNotCandidate
 	}
 	guildID := strings.TrimSpace(handle.guildID)
 	channelID := strings.TrimSpace(handle.channelID)
 	messageID := strings.TrimSpace(handle.messageID)
 	userID := strings.TrimSpace(handle.authorID)
-	if guildID == "" || channelID == "" || messageID == "" || userID == "" || handle.authorIsBot || strings.TrimSpace(handle.webhookID) != "" || handle.messageType != discordMessageTypeDefaultRaw {
-		return musicURLIngressResult{reason: "unsupported_message"}
-	}
-	query, ok := plainYouTubeMusicURL(handle.content)
-	if !ok {
-		return musicURLIngressResult{reason: "not_plain_youtube_url"}
-	}
-	config, err := b.getMusicPanelConfig(guildID)
-	if err != nil || config == nil || !config.Enabled || config.ChannelID == nil || strings.TrimSpace(*config.ChannelID) != channelID {
-		if err != nil {
-			message := "event=%q action=%q outcome=%q guild_id=%q channel_id=%q message_id=%q"
-			args := []interface{}{"music_url_ingress", "config_lookup", "ignored", guildID, channelID, messageID}
-			message, args = appendMusicOperatorErrorFields(message, args, err, "discord_panel", "config_lookup")
-			logger.Warn(message, args...)
+	var completed atomic.Bool
+	decisionCtx := b.musicCommandContext()
+	settle := func(config *models.MusicChannel, nonMusic bool) {
+		if !completed.CompareAndSwap(false, true) {
+			return
 		}
-		return musicURLIngressResult{reason: "music_channel_mismatch"}
+		if decisionCtx.Err() != nil {
+			config, nonMusic = nil, false
+		}
+		if complete != nil {
+			runRecovered("music_url_ingress_completion", func() { complete(config, nonMusic) })
+		}
 	}
-	result := musicURLIngressResult{consumed: true, reason: "consumed"}
+	discard := func(outcome string) {
+		logger.Warn("event=%q action=%q outcome=%q guild_id=%q channel_id=%q message_id=%q user_id=%q", "music_url_ingress", "preflight", outcome, guildID, channelID, messageID, userID)
+	}
+	if b.musicCommandContext().Err() != nil {
+		discard("shutdown")
+		settle(nil, false)
+		return musicURLIngressDropped
+	}
+	slot, reserved := b.reserveMusicGuildWork(guildID)
+	if !reserved {
+		discard("guild_busy")
+		settle(nil, false)
+		return musicURLIngressDropped
+	}
+	defer slot.cancelUnlessStarted()
+	decisionCtx = slot.ctx
+	context.AfterFunc(slot.ctx, func() { settle(nil, false) })
+	authorized := false
+	slot.start(musicGuildWork{
+		run: func(ctx context.Context) {
+			defer settle(nil, false)
+			if reason := slot.abandonReason(); reason != nil {
+				discard("cancelled_before_authorization")
+				return
+			}
+			config, err := b.getMusicPanelConfig(guildID)
+			if reason := slot.abandonReason(); reason != nil {
+				discard("cancelled_before_authorization")
+				return
+			}
+			if err != nil || config == nil || !config.Enabled || config.ChannelID == nil || strings.TrimSpace(*config.ChannelID) != channelID {
+				if err != nil {
+					message := "event=%q action=%q outcome=%q guild_id=%q channel_id=%q message_id=%q"
+					args := []interface{}{"music_url_ingress", "config_lookup", "ignored", guildID, channelID, messageID}
+					message, args = appendMusicOperatorErrorFields(message, args, err, "discord_panel", "config_lookup")
+					logger.Warn(message, args...)
+					config = nil
+				}
+				if slot.abandonReason() == nil {
+					settle(config, true)
+				}
+				return
+			}
+			authorized = true
+			settle(nil, false)
+			b.addMusicTrackFromURLMessage(ctx, guildID, channelID, messageID, userID, query)
+		},
+		abandoned: func(reason error) {
+			settle(nil, false)
+			if !authorized {
+				discard("abandoned_before_authorization")
+				return
+			}
+			b.notifyMusicURLIngressFailure(guildID, channelID, messageID, userID, reason)
+		},
+	})
+	return musicURLIngressScheduled
+}
+
+func (b *Bot) addMusicTrackFromURLMessage(requestCtx context.Context, guildID, channelID, messageID, userID, query string) {
 	defer b.deleteConsumedMusicURLMessage(guildID, channelID, messageID, userID)
 
 	voiceChannelID := b.currentMusicUserVoiceChannelID(guildID, userID)
 	if voiceChannelID == "" {
 		logger.Warn("event=%q action=%q outcome=%q guild_id=%q channel_id=%q message_id=%q user_id=%q", "music_url_ingress", "add_track", "missing_voice", guildID, channelID, messageID, userID)
 		b.notifyMusicURLIngressFailure(guildID, channelID, messageID, userID, errMusicUserVoiceChannelRequired)
-		return result
+		return
 	}
-	ctx, cancel := context.WithTimeout(b.musicCommandContext(), musicMetadataTimeout)
+	ctx, cancel := context.WithTimeout(requestCtx, musicMetadataTimeout)
 	defer cancel()
-	_, err = b.addMusicTrack(ctx, musicAddTrackRequest{
+	_, err := b.addMusicTrack(ctx, musicAddTrackRequest{
 		GuildID:        guildID,
 		UserID:         userID,
 		VoiceChannelID: voiceChannelID,
@@ -94,17 +162,24 @@ func (b *Bot) handleMusicURLMessageIngressHandle(handle musicURLMessageHandle) m
 			b.registerMusicURLPlaybackFailureNotifier(track, guildID, channelID, messageID, userID)
 		},
 	})
+	if musicRequestStopped(requestCtx) {
+		if err == nil {
+			b.stopMusicAfterStoppedRequestWasQueued(guildID)
+		}
+		logger.Info("event=%q action=%q outcome=%q guild_id=%q channel_id=%q message_id=%q user_id=%q", "music_url_ingress", "add_track", "cancelled_by_stop", guildID, channelID, messageID, userID)
+		b.notifyMusicURLIngressFailure(guildID, channelID, messageID, userID, errMusicRequestStopped)
+		return
+	}
 	if err != nil {
 		message := "event=%q action=%q outcome=%q guild_id=%q channel_id=%q message_id=%q user_id=%q"
 		args := []interface{}{"music_url_ingress", "add_track", "failed", guildID, channelID, messageID, userID}
 		message, args = appendMusicOperatorErrorFields(message, args, err, "youtube_metadata", "resolve_metadata", query)
 		logger.Warn(message, args...)
 		b.notifyMusicURLIngressFailure(guildID, channelID, messageID, userID, err)
-		return result
+		return
 	}
 	b.refreshMusicPanel(guildID)
 	logger.Info("event=%q action=%q outcome=%q guild_id=%q channel_id=%q message_id=%q user_id=%q", "music_url_ingress", "add_track", "queued", guildID, channelID, messageID, userID)
-	return result
 }
 
 func (b *Bot) registerMusicURLPlaybackFailureNotifier(track music.Track, guildID, channelID, messageID, userID string) {
@@ -181,6 +256,8 @@ func musicURLIngressFailureNoticeDescription(err error) string {
 		return ""
 	}
 	switch {
+	case errors.Is(err, errMusicRequestShutdown), errors.Is(err, errMusicRequestStopped):
+		return musicGuildWorkAbandonedMessage(err)
 	case errors.Is(err, errMusicDiscordTokenUnconfigured), errors.Is(err, errMusicDisgoVoiceManagerUnavailable):
 		return "음악 재생 봇이 아직 준비 중입니다. 잠시 후 다시 시도해 주세요."
 	case errors.Is(err, errMusicUserVoiceChannelRequired),
