@@ -14,8 +14,10 @@ import (
 )
 
 const (
-	composeStopGraceMargin = 5 * time.Second
-	sidecarPortEnv         = "TTS_SERVER_PORT"
+	composeHealthcheckMinStartPeriod = 30 * time.Second
+	composeStopGraceMargin           = 5 * time.Second
+	cartesiaAPIKeyEnv                = "CARTESIA_API_KEY"
+	sidecarPortEnv                   = "TTS_SERVER_PORT"
 )
 
 var (
@@ -35,6 +37,69 @@ func TestComposeStopGracePeriodOutlastsShutdownWatchdog(t *testing.T) {
 	}
 	if minimum := shutdownTimeout + composeStopGraceMargin; grace < minimum {
 		t.Fatalf("poolbot stop_grace_period %s is below %s: Docker would SIGKILL before the %s shutdown watchdog fires", grace, minimum, shutdownTimeout)
+	}
+}
+
+func TestComposeHealthcheckStartPeriods(t *testing.T) {
+	for name, service := range loadCompose(t).Services {
+		if err := validateComposeHealthcheckStartPeriod(service.Healthcheck); err != nil {
+			t.Errorf("compose service %s: %v", name, err)
+		}
+	}
+}
+
+func TestComposeHealthcheckStartPeriodValidation(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		serviceYAML string
+		wantError   string
+	}{
+		{name: "no probe", serviceYAML: "image: test"},
+		{name: "missing", serviceYAML: "healthcheck: {test: ['CMD', 'true']} # start_period: 60s", wantError: "required"},
+		{name: "invalid", serviceYAML: "healthcheck: {start_period: not-a-duration}", wantError: "invalid"},
+		{name: "below minimum", serviceYAML: "healthcheck: {start_period: 29999ms}", wantError: "below"},
+		{name: "at minimum", serviceYAML: "healthcheck: {start_period: 30s}"},
+		{name: "above minimum", serviceYAML: "healthcheck: {start_period: 1m5s}"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var service composeService
+			if err := yaml.Unmarshal([]byte(tc.serviceYAML), &service); err != nil {
+				t.Fatal(err)
+			}
+			err := validateComposeHealthcheckStartPeriod(service.Healthcheck)
+			if tc.wantError == "" {
+				if err != nil {
+					t.Fatal(err)
+				}
+			} else if err == nil || !strings.Contains(err.Error(), tc.wantError) {
+				t.Errorf("validation error = %v, want error containing %q", err, tc.wantError)
+			}
+		})
+	}
+}
+
+func TestComposeCartesiaAPIKeyIsScopedToSidecar(t *testing.T) {
+	compose := loadCompose(t)
+	bot := composeEnvironment(t, compose.service(t, "poolbot").Environment)
+	if key := bot[cartesiaAPIKeyEnv]; !key.explicit || key.value != "" {
+		t.Errorf("poolbot must explicitly set %s to an empty value to override env_file", cartesiaAPIKeyEnv)
+	}
+	sidecar := composeEnvironment(t, compose.service(t, "poolbot_tts").Environment)
+	if key := sidecar[cartesiaAPIKeyEnv]; key.value != "${CARTESIA_API_KEY:-}" {
+		t.Errorf("poolbot_tts must receive the optional %s from Compose interpolation", cartesiaAPIKeyEnv)
+	}
+}
+
+func TestComposeDiscordTokensComeFromRootEnvFile(t *testing.T) {
+	bot := loadCompose(t).service(t, "poolbot")
+	if len(bot.EnvFile) != 1 || bot.EnvFile[0] != ".env" {
+		t.Error("poolbot must load the root .env as its service env_file")
+	}
+	environment := composeEnvironment(t, bot.Environment)
+	for _, token := range []string{"DISCORD_TOKEN", "MUSIC_DISCORD_TOKEN"} {
+		if _, ok := environment[token]; ok {
+			t.Errorf("poolbot environment must not override %s from the root .env", token)
+		}
 	}
 }
 
@@ -135,7 +200,7 @@ func TestRuntimeImagesRunAsNonRootUser(t *testing.T) {
 
 func TestBotSynthURLTargetsSidecarServiceAndListeningPort(t *testing.T) {
 	compose := loadCompose(t)
-	raw := composeEnvironment(t, compose.service(t, "poolbot").Environment)["TTS_SYNTH_BASE_URL"]
+	raw := composeEnvironment(t, compose.service(t, "poolbot").Environment)["TTS_SYNTH_BASE_URL"].value
 	synthURL, err := url.Parse(raw)
 	if err != nil || synthURL.Hostname() == "" {
 		t.Fatalf("poolbot TTS_SYNTH_BASE_URL %q is not an absolute URL", raw)
@@ -144,7 +209,7 @@ func TestBotSynthURLTargetsSidecarServiceAndListeningPort(t *testing.T) {
 	if !ok {
 		t.Fatalf("poolbot TTS_SYNTH_BASE_URL %q points at %q, which is not a service in docker-compose.yml", raw, synthURL.Hostname())
 	}
-	listening := composeEnvironment(t, sidecar.Environment)[sidecarPortEnv]
+	listening := composeEnvironment(t, sidecar.Environment)[sidecarPortEnv].value
 	if listening == "" {
 		stages := parseDockerfile(t, composeDockerfile(t, synthURL.Hostname(), sidecar.Build)).stages
 		listening = stages[len(stages)-1].env[sidecarPortEnv]
@@ -207,10 +272,33 @@ type composeFile struct {
 }
 
 type composeService struct {
-	Build           any    `yaml:"build"`
-	Environment     any    `yaml:"environment"`
-	User            string `yaml:"user"`
-	StopGracePeriod string `yaml:"stop_grace_period"`
+	Build           any                 `yaml:"build"`
+	EnvFile         []string            `yaml:"env_file"`
+	Environment     any                 `yaml:"environment"`
+	Healthcheck     *composeHealthcheck `yaml:"healthcheck"`
+	User            string              `yaml:"user"`
+	StopGracePeriod string              `yaml:"stop_grace_period"`
+}
+
+type composeHealthcheck struct {
+	StartPeriod string `yaml:"start_period"`
+}
+
+func validateComposeHealthcheckStartPeriod(healthcheck *composeHealthcheck) error {
+	if healthcheck == nil {
+		return nil
+	}
+	if healthcheck.StartPeriod == "" {
+		return fmt.Errorf("healthcheck start_period is required (minimum %s)", composeHealthcheckMinStartPeriod)
+	}
+	startPeriod, err := time.ParseDuration(healthcheck.StartPeriod)
+	if err != nil {
+		return fmt.Errorf("invalid healthcheck start_period: %w", err)
+	}
+	if startPeriod < composeHealthcheckMinStartPeriod {
+		return fmt.Errorf("healthcheck start_period %s is below %s", startPeriod, composeHealthcheckMinStartPeriod)
+	}
+	return nil
 }
 
 func loadCompose(t *testing.T) composeFile {
@@ -229,20 +317,27 @@ func (c composeFile) service(t *testing.T, name string) composeService {
 	return service
 }
 
-func composeEnvironment(t *testing.T, environment any) map[string]string {
+type composeEnvValue struct {
+	value    string
+	explicit bool // A bare list entry or null mapping value can inherit from the host.
+}
+
+func composeEnvironment(t *testing.T, environment any) map[string]composeEnvValue {
 	t.Helper()
-	values := map[string]string{}
+	values := map[string]composeEnvValue{}
 	switch environment := environment.(type) {
 	case nil:
 	case []any:
 		for _, entry := range environment {
-			name, value, _ := strings.Cut(fmt.Sprint(entry), "=")
-			values[name] = value
+			name, value, explicit := strings.Cut(fmt.Sprint(entry), "=")
+			values[name] = composeEnvValue{value: value, explicit: explicit}
 		}
 	case map[string]any:
 		for name, value := range environment {
-			if value != nil {
-				values[name] = fmt.Sprint(value)
+			if value == nil {
+				values[name] = composeEnvValue{}
+			} else {
+				values[name] = composeEnvValue{value: fmt.Sprint(value), explicit: true}
 			}
 		}
 	default:
