@@ -1376,8 +1376,9 @@ func (b *Bot) executeImmediateCleanupTarget(ctx context.Context, channel cleanup
 			break
 		}
 
-		deleted += b.deleteMessagesTargetContext(ctx, channel, messageIDs)
-		if ctx.Err() != nil {
+		pageDeleted, pageAttempted := b.deleteMessagesTargetContext(ctx, channel, messageIDs)
+		deleted += pageDeleted
+		if !pageAttempted {
 			return deleted, fmt.Errorf("%w: %w", errImmediateCleanupInterrupted, ctx.Err())
 		}
 
@@ -1644,26 +1645,28 @@ func waitForCleanupRetry(ctx context.Context, delay time.Duration) bool {
 }
 
 func (b *Bot) deleteMessagesTarget(channel cleanupChannelTarget, messageIDs []string) int {
-	return b.deleteMessagesTargetContext(context.Background(), channel, messageIDs)
+	deleted, _ := b.deleteMessagesTargetContext(context.Background(), channel, messageIDs)
+	return deleted
 }
 
-func (b *Bot) deleteMessagesTargetContext(ctx context.Context, channel cleanupChannelTarget, messageIDs []string) int {
+func (b *Bot) deleteMessagesTargetContext(ctx context.Context, channel cleanupChannelTarget, messageIDs []string) (deleted int, attemptedAll bool) {
 	if b.deleteChannelMessagesTargetFn != nil {
-		return b.deleteChannelMessagesTargetFn(channel, messageIDs)
+		deleted = b.deleteChannelMessagesTargetFn(channel, messageIDs)
+		return deleted, deleted == len(messageIDs) || ctx.Err() == nil
 	}
 	if b.deleteChannelMessagesFn != nil {
-		return b.deleteChannelMessagesFn(channel.ID, messageIDs)
+		deleted = b.deleteChannelMessagesFn(channel.ID, messageIDs)
+		return deleted, deleted == len(messageIDs) || ctx.Err() == nil
 	}
 
 	results := b.deleteMessagesDetailedTargetContext(ctx, channel, messageIDs)
-	deleted := 0
 	for _, result := range results {
 		if result.outcome == messageDeleteOutcomeDeleted || result.outcome == messageDeleteOutcomeUnknown {
 			deleted++
 		}
 	}
 
-	return deleted
+	return deleted, len(results) == len(messageIDs)
 }
 
 type messageDeleteOutcome string
