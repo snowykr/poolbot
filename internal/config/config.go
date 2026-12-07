@@ -62,7 +62,7 @@ func (c *Config) DatabaseDSN() string {
 			params.Set(name, value)
 		}
 	}
-	dsn.RawQuery = params.Encode()
+	dsn.RawQuery = strings.ReplaceAll(params.Encode(), "+", "%20")
 
 	return dsn.String()
 }
