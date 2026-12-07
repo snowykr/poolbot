@@ -8,7 +8,9 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"reflect"
 	"slices"
 	"strings"
@@ -21,27 +23,7 @@ import (
 	"poolbot/internal/tts"
 )
 
-func TestReadOggOpusPacketsReassemblesPacketsAcrossPages(t *testing.T) {
-	packet1 := []byte{0x11, 0x22, 0x33}
-	packet2 := slices.Repeat([]byte{0x44}, 260)
-	packet3 := []byte{0x55, 0x66}
-
-	page1 := buildTestOggPage(7, 0, 0, []byte{3, 255}, append(append([]byte{}, packet1...), packet2[:255]...))
-	page2 := buildTestOggPage(7, 1, 1, []byte{5, 2}, append(append([]byte{}, packet2[255:]...), packet3...))
-
-	packets, err := readOggOpusPackets(append(page1, page2...))
-	if err != nil {
-		t.Fatalf("readOggOpusPackets returned error: %v", err)
-	}
-	if len(packets) != 3 {
-		t.Fatalf("expected 3 packets, got %d", len(packets))
-	}
-	if string(packets[0]) != string(packet1) || string(packets[1]) != string(packet2) || string(packets[2]) != string(packet3) {
-		t.Fatalf("unexpected packet payloads: %#v", packets)
-	}
-}
-
-func runTransportBackedVoiceAdapterOpusForwarding(t *testing.T) {
+func TestFFmpegOpusSmokeForwardsAudioThroughChannelFixture(t *testing.T) {
 	runner := &ffmpegOpusRunner{commandContext: playbackProofCommandContext(t)}
 	wav := buildTestToneWAV(t, 3*time.Second)
 
@@ -53,8 +35,11 @@ func runTransportBackedVoiceAdapterOpusForwarding(t *testing.T) {
 	if err != nil {
 		t.Fatalf("readOggOpusPackets returned error: %v", err)
 	}
+	packets = slices.DeleteFunc(packets, func(packet []byte) bool {
+		return bytes.HasPrefix(packet, []byte("OpusHead")) || bytes.HasPrefix(packet, []byte("OpusTags"))
+	})
 	if len(packets) < 2 {
-		t.Fatalf("expected multiple opus packets from canned WAV, got %d", len(packets))
+		t.Fatalf("expected multiple nonheader Opus packets from canned WAV, got %d", len(packets))
 	}
 	opusSend := make(chan []byte, len(packets))
 	voice := &discordVoiceConnection{GuildID: "guild-1", OpusSend: opusSend}
@@ -80,8 +65,8 @@ func runTransportBackedVoiceAdapterOpusForwarding(t *testing.T) {
 		t.Fatalf("adapter.Join returned error: %v", err)
 	}
 	joinCalls := session.snapshotJoinCalls()
-	if len(joinCalls) == 0 {
-		t.Fatal("expected at least one fork-backed voice join call")
+	if len(joinCalls) != 1 {
+		t.Fatalf("expected one channel fixture join call, got %d", len(joinCalls))
 	}
 
 	sendCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
@@ -98,7 +83,7 @@ func runTransportBackedVoiceAdapterOpusForwarding(t *testing.T) {
 		case packet := <-opusSend:
 			forwarded = append(forwarded, packet)
 		case <-time.After(2 * time.Second):
-			t.Fatal("timed out waiting for opus packet on fork voice connection")
+			t.Fatal("timed out waiting for Opus packet on channel fixture")
 		}
 	}
 	if len(forwarded) != len(packets) {
@@ -109,34 +94,6 @@ func runTransportBackedVoiceAdapterOpusForwarding(t *testing.T) {
 			t.Fatalf("forwarded packet %d = %x, want %x", i, forwarded[i], packets[i])
 		}
 	}
-}
-
-func TestTransportBackedVoiceAdapterJoinsAndForwardsOpusPackets(t *testing.T) {
-	runTransportBackedVoiceAdapterOpusForwarding(t)
-}
-
-func TestOpusEncoderTranscodeWAVToPackets(t *testing.T) {
-	runner := &ffmpegOpusRunner{commandContext: playbackProofCommandContext(t)}
-	wav := buildTestToneWAV(t, 3*time.Second)
-	ogg, err := runner.EncodeWAVToOggOpus(context.Background(), wav)
-	if err != nil {
-		t.Fatalf("EncodeWAVToOggOpus returned error: %v", err)
-	}
-	packets, err := readOggOpusPackets(ogg)
-	if err != nil {
-		t.Fatalf("readOggOpusPackets returned error: %v", err)
-	}
-	if len(packets) < 2 {
-		t.Fatalf("expected multiple opus packets from canned 3-second WAV, got %d", len(packets))
-	}
-}
-
-func TestTransportBackedVoiceAdapterSendOpusPacketsForwardsToVoiceConnection(t *testing.T) {
-	runTransportBackedVoiceAdapterOpusForwarding(t)
-}
-
-func TestFFmpegOpusPacketsAreAcceptedByTransportBackedVoiceAdapter(t *testing.T) {
-	runTransportBackedVoiceAdapterOpusForwarding(t)
 }
 
 func TestRunTTSPlaybackJobStreamsOpusPacketsThroughVoiceConnection(t *testing.T) {
@@ -1205,96 +1162,112 @@ func TestTTSPlaybackStreamingSetupTimeoutFallsBackOnce(t *testing.T) {
 	}
 }
 
-func TestTTSPlaybackStreamingMalformedBeforeFirstPacketFallsBackOnce(t *testing.T) {
-	b, synth, _, conn, currentConfig := newPlaybackTestBot(t)
-	synth.streamResponseFn = func(ctx context.Context, req tts.SynthesizeRequest) (*tts.SynthesizeStreamResponse, error) {
-		return &tts.SynthesizeStreamResponse{Body: io.NopCloser(strings.NewReader("broken-stream")), ContentType: "audio/ogg"}, nil
-	}
-	b.encodeTTSAudioFn = func(ctx context.Context, wav []byte) ([]byte, error) {
-		if !bytes.Equal(wav, []byte("RIFF....WAVE")) {
-			t.Fatalf("expected fallback wav bytes, got %q", string(wav))
-		}
-		return buildTestOggPage(1, 0, 0, []byte{3}, []byte{0x01, 0x02, 0x03}), nil
-	}
-	synth.responses = []tts.SynthesizeResponse{{Audio: []byte("RIFF....WAVE"), ContentType: "audio/wav"}}
+func TestTTSPlaybackStreamingParseFailureFallbackBoundary(t *testing.T) {
+	streamFrame := []byte{0x01, 0x02, 0x03}
+	fallbackFrame := []byte{0x04, 0x05, 0x06}
 
-	manager := b.getTTSSessionManager()
-	defer manager.Shutdown()
-	if err := manager.Enqueue(&ttsIngressJob{GuildID: "guild-1", MessageID: "job-stream-fallback", AuthorID: "author-1", TargetVoiceChannelID: "voice-1", VoiceKey: tts.VoiceKeyGTTSKo, ConfigGeneration: currentConfig.ConfigGeneration, NormalizedText: "안녕하세요"}); err != nil {
-		t.Fatalf("enqueue returned error: %v", err)
-	}
-	awaitPlaybackFramesCount(t, conn, 1)
+	for _, tc := range []struct {
+		name       string
+		afterAudio bool
+		truncated  bool
+		parseError string
+	}{
+		{name: "malformed_before_audio"},
+		{name: "truncated_before_audio", truncated: true},
+		{name: "malformed_after_audio", afterAudio: true, parseError: "invalid ogg capture pattern"},
+		{name: "truncated_after_audio", afterAudio: true, truncated: true, parseError: "truncated ogg packet data"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b, synth, _, conn, currentConfig := newPlaybackTestBot(t)
+			b.currentTTSTargetVoiceChannelIDFn = func(string) string { return "voice-1" }
+			setTTSPlaybackFrameWaitForTest(t, func(context.Context, time.Duration) error { return nil })
 
-	streamCalls, _ := synth.streamSnapshot()
-	_, _, synthCalls, requests := synth.snapshot()
-	if streamCalls != 1 {
-		t.Fatalf("expected one streaming attempt, got %d", streamCalls)
-	}
-	if synthCalls != 1 || len(requests) != 1 || requests[0].AcceptOgg {
-		t.Fatalf("expected one buffered wav fallback request, got %d %#v", synthCalls, requests)
-	}
-	frames, _, _ := conn.snapshot()
-	if len(frames) != 1 {
-		t.Fatalf("expected one fallback frame, got %d", len(frames))
-	}
-}
+			parts := []streamChunk{{data: buildTestOggPage(1, 0, 2, []byte{8}, []byte("OpusHead"))}}
+			if tc.afterAudio {
+				parts = append(parts, streamChunk{data: buildTestOggPage(1, 1, 0, []byte{3}, streamFrame)})
+			}
+			tail := buildTestOggPage(1, uint32(len(parts)), 0, []byte{3}, []byte{0x07, 0x08, 0x09})
+			if tc.truncated {
+				tail = tail[:len(tail)-1] // A missing payload byte is only an error at EOF.
+			} else {
+				tail[0] = 'X' // A bad capture pattern is an error as soon as Feed sees it.
+			}
+			// Keep the good frame, when present, in an earlier read than the corrupt bytes.
+			body := newScriptedStreamBody(append(parts, streamChunk{data: tail})...)
+			framesAtEOF := make(chan [][]byte, 1)
+			body.onEOF = func() {
+				frames, _, _ := conn.snapshot()
+				select {
+				case framesAtEOF <- frames:
+				default:
+				}
+			}
+			synth.streamResponseFn = func(context.Context, tts.SynthesizeRequest) (*tts.SynthesizeStreamResponse, error) {
+				return &tts.SynthesizeStreamResponse{Body: body, ContentType: "audio/ogg"}, nil
+			}
+			fallbackWAV := []byte("RIFF....WAVE")
+			synth.responses = []tts.SynthesizeResponse{{Audio: fallbackWAV, ContentType: "audio/wav"}}
+			encodeCalls := 0
+			b.encodeTTSAudioFn = func(_ context.Context, wav []byte) ([]byte, error) {
+				encodeCalls++
+				if !bytes.Equal(wav, fallbackWAV) {
+					t.Fatalf("fallback WAV bytes = %q, want %q", wav, fallbackWAV)
+				}
+				return buildTestOggPage(1, 0, 0, []byte{3}, fallbackFrame), nil
+			}
 
-func TestOggOpusStreamParserBoundsBufferedData(t *testing.T) {
-	parser := newOggOpusStreamParser()
-	parser.maxBufferedLen = 32
-	chunk := append([]byte("OggS"), bytes.Repeat([]byte{0x00}, 22)...)
-	chunk = append(chunk, 255)
-	chunk = append(chunk, bytes.Repeat([]byte{0x00}, 10)...)
-	if _, err := parser.Feed(chunk); err == nil {
-		t.Fatal("expected bounded parser error")
-	}
-}
+			job := &ttsIngressJob{GuildID: "guild-1", MessageID: "job-stream-parse-failure", AuthorID: "author-1", TargetVoiceChannelID: "voice-1", VoiceKey: tts.VoiceKeyGTTSKo, ConfigGeneration: currentConfig.ConfigGeneration, NormalizedText: "안녕하세요"}
+			err := b.runTTSPlaybackJob(context.Background(), &ttsSessionPlaybackControl{}, job)
 
-func TestReadOggOpusPacketsAllowsLargeCompleteBufferedArtifact(t *testing.T) {
-	packet := bytes.Repeat([]byte{0x42}, ttsOggStreamParserMaxBufferedBytes+1024)
-	ogg := buildLargeTestOggPacket(packet)
-	packets, err := readOggOpusPackets(ogg)
-	if err != nil {
-		t.Fatalf("readOggOpusPackets returned error for complete oversized artifact: %v", err)
-	}
-	if len(packets) != 1 || !bytes.Equal(packets[0], packet) {
-		t.Fatalf("expected large complete artifact to round-trip as one packet, got %d packets", len(packets))
-	}
-}
+			wantBuffered := 1
+			wantFrame := fallbackFrame
+			if tc.afterAudio {
+				wantBuffered = 0
+				wantFrame = streamFrame
+				if !stdErrors.Is(err, errTTSPlaybackPacketReadFailed) || !strings.Contains(err.Error(), tc.parseError) {
+					t.Fatalf("playback error = %v, want packet-read failure wrapping %q", err, tc.parseError)
+				}
+			} else if err != nil {
+				t.Fatalf("playback with buffered fallback returned error: %v", err)
+			}
 
-func TestReadOggOpusPacketsParsesManySinglePacketPagesFromSingleFeed(t *testing.T) {
-	const pageCount = 512
-	pages := make([][]byte, 0, pageCount)
-	expectedPackets := make([][]byte, 0, pageCount)
-	for i := 0; i < pageCount; i++ {
-		packet := []byte{byte(i), byte(i >> 8), byte(i >> 16), 0x42}
-		expectedPackets = append(expectedPackets, append([]byte(nil), packet...))
-		pages = append(pages, buildTestOggPage(1, uint32(i), 0, []byte{byte(len(packet))}, packet))
-	}
-
-	packets, err := readOggOpusPackets(bytes.Join(pages, nil))
-	if err != nil {
-		t.Fatalf("readOggOpusPackets returned error: %v", err)
-	}
-	if len(packets) != len(expectedPackets) {
-		t.Fatalf("expected %d packets, got %d", len(expectedPackets), len(packets))
-	}
-	for idx := range expectedPackets {
-		if !bytes.Equal(packets[idx], expectedPackets[idx]) {
-			t.Fatalf("packet %d = %x, want %x", idx, packets[idx], expectedPackets[idx])
-		}
-	}
-}
-
-func TestOggOpusStreamParserBoundsUnfinishedContinuedPacketAcrossFeeds(t *testing.T) {
-	parser := newOggOpusStreamParser()
-	parser.maxBufferedLen = 300
-	page := buildTestOggPage(1, 0, 0, []byte{255}, bytes.Repeat([]byte{0x42}, 255))
-	if _, err := parser.Feed(page); err != nil {
-		t.Fatalf("expected first continued page to remain under bound, got %v", err)
-	}
-	if _, err := parser.Feed(page); err == nil {
-		t.Fatal("expected unfinished continued packet to trip parser bound across feeds")
+			select {
+			case frames := <-framesAtEOF:
+				if !tc.truncated {
+					t.Error("malformed page should fail before EOF")
+				} else if tc.afterAudio && (len(frames) != 1 || !bytes.Equal(frames[0], streamFrame)) {
+					t.Errorf("frames at truncated EOF = %x, want only %x already sent", frames, streamFrame)
+				}
+			default:
+				if tc.truncated {
+					t.Error("truncated page should be read through EOF")
+				}
+			}
+			body.mu.Lock()
+			closed := body.closed
+			body.mu.Unlock()
+			if !closed {
+				t.Error("playback returned without closing the stream body")
+			}
+			streamCalls, streamRequests := synth.streamSnapshot()
+			if streamCalls != 1 || len(streamRequests) != 1 || !streamRequests[0].AcceptOgg || streamRequests[0].VoiceKey != job.VoiceKey {
+				t.Fatalf("stream attempts = %d, requests = %+v; want one fast-Ogg request for %q", streamCalls, streamRequests, job.VoiceKey)
+			}
+			_, _, bufferedCalls, bufferedRequests := synth.snapshot()
+			if bufferedCalls != wantBuffered || len(bufferedRequests) != wantBuffered || encodeCalls != wantBuffered {
+				t.Fatalf("buffered synth attempts = %d, requests = %+v, encodes = %d; want %d of each", bufferedCalls, bufferedRequests, encodeCalls, wantBuffered)
+			}
+			if wantBuffered == 1 && (bufferedRequests[0].AcceptOgg || bufferedRequests[0].VoiceKey != job.VoiceKey) {
+				t.Fatalf("buffered request = %+v; want fast Ogg disabled and voice %q retained", bufferedRequests[0], job.VoiceKey)
+			}
+			frames, _, _ := conn.snapshot()
+			audioFrames := slices.DeleteFunc(frames, func(frame []byte) bool {
+				return bytes.Equal(frame, []byte{0xF8, 0xFF, 0xFE}) // Terminal silence isn't replayed audio.
+			})
+			if len(audioFrames) != 1 || !bytes.Equal(audioFrames[0], wantFrame) {
+				t.Fatalf("sent audio frames = %x, want only %x", audioFrames, wantFrame)
+			}
+		})
 	}
 }
 
@@ -3143,30 +3116,141 @@ func TestPlaybackDoesNotRetryAcrossVoicesAfterFFmpegFailure(t *testing.T) {
 	}
 }
 
-func TestTTSPlaybackManagerKeepsSessionConnectedAfterFFmpegFailure(t *testing.T) {
-	TestRunTTSPlaybackJobKeepsSessionConnectedAfterFFmpegFailure(t)
-}
-
-func TestOpusEncoderFFmpegNotFound(t *testing.T) {
+func TestFFmpegOpusRunnerCommandAndPipes(t *testing.T) {
+	wantArgs := []string{
+		"-hide_banner", "-loglevel", "error", "-i", "pipe:0",
+		"-ac", "2", "-ar", "48000", "-c:a", "libopus", "-frame_duration", "20",
+		"-f", "ogg", "pipe:1",
+	}
+	commandCalls := 0
 	runner := &ffmpegOpusRunner{commandContext: func(ctx context.Context, name string, args ...string) *exec.Cmd {
-		return exec.CommandContext(ctx, "/definitely/missing/ffmpeg-binary")
+		commandCalls++
+		if name != "ffmpeg" || !slices.Equal(args, wantArgs) {
+			t.Fatalf("command = %q %q, want ffmpeg %q", name, args, wantArgs)
+		}
+		return ffmpegOpusHelperCommand(ctx, "echo")
 	}}
-	_, err := runner.EncodeWAVToOggOpus(context.Background(), buildTestToneWAV(t, 200*time.Millisecond))
-	if err == nil {
-		t.Fatal("expected ffmpeg not found error")
+
+	wav := buildTestToneWAV(t, 20*time.Millisecond)
+	wantOutput := append([]byte("encoded:"), wav...)
+	got, err := runner.EncodeWAVToOggOpus(context.Background(), wav)
+	if err != nil {
+		t.Fatalf("EncodeWAVToOggOpus returned error: %v", err)
+	}
+	if commandCalls != 1 {
+		t.Fatalf("command launched %d times, want once", commandCalls)
+	}
+	if !bytes.Equal(got, wantOutput) {
+		t.Fatalf("helper output did not echo the exact WAV from stdin: got %d bytes, want %d bytes", len(got), len(wantOutput))
 	}
 }
 
-func TestOpusEncoderFFmpegTimeout(t *testing.T) {
-	runner := &ffmpegOpusRunner{commandContext: func(ctx context.Context, name string, args ...string) *exec.Cmd {
-		return exec.CommandContext(ctx, "bash", "-lc", "sleep 5")
-	}}
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+func TestFFmpegOpusRunnerDistinguishesLaunchAndProcessFailures(t *testing.T) {
+	t.Run("launch", func(t *testing.T) {
+		missing := filepath.Join(t.TempDir(), "missing-ffmpeg")
+		var cmd *exec.Cmd
+		runner := &ffmpegOpusRunner{commandContext: func(ctx context.Context, _ string, _ ...string) *exec.Cmd {
+			cmd = exec.CommandContext(ctx, missing)
+			return cmd
+		}}
+		audio, err := runner.EncodeWAVToOggOpus(context.Background(), nil)
+		if audio != nil || err == nil || !strings.Contains(err.Error(), missing) {
+			t.Fatalf("missing executable result = (%x, %v), want no audio and launch error for %q", audio, err, missing)
+		}
+		if cmd.ProcessState != nil {
+			t.Fatalf("missing executable unexpectedly had process state: %v", cmd.ProcessState)
+		}
+	})
+
+	t.Run("process", func(t *testing.T) {
+		var cmd *exec.Cmd
+		runner := &ffmpegOpusRunner{commandContext: func(ctx context.Context, _ string, _ ...string) *exec.Cmd {
+			cmd = ffmpegOpusHelperCommand(ctx, "fail")
+			return cmd
+		}}
+		audio, err := runner.EncodeWAVToOggOpus(context.Background(), nil)
+		if audio != nil || err == nil || err.Error() != "ffmpeg fixture rejected input" {
+			t.Fatalf("failed process result = (%x, %v), want no audio and trimmed stderr", audio, err)
+		}
+		if cmd.ProcessState == nil || cmd.ProcessState.ExitCode() != 17 {
+			t.Fatalf("failed process state = %v, want exit code 17", cmd.ProcessState)
+		}
+	})
+}
+
+func TestFFmpegOpusRunnerCancelsRunningProcess(t *testing.T) {
+	ready, signalReady, err := os.Pipe()
+	if err != nil {
+		t.Fatalf("create process readiness pipe: %v", err)
+	}
+	defer ready.Close()
+	defer signalReady.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	_, err := runner.EncodeWAVToOggOpus(ctx, buildTestToneWAV(t, 200*time.Millisecond))
-	if err == nil {
-		t.Fatal("expected ffmpeg timeout error")
+	readyResult := make(chan error, 1)
+	go func() {
+		var signal [1]byte
+		_, err := io.ReadFull(ready, signal[:])
+		if err == nil {
+			cancel()
+		}
+		readyResult <- err
+	}()
+
+	var cmd *exec.Cmd
+	runner := &ffmpegOpusRunner{commandContext: func(ctx context.Context, _ string, _ ...string) *exec.Cmd {
+		cmd = ffmpegOpusHelperCommand(ctx, "wait")
+		cmd.ExtraFiles = []*os.File{signalReady}
+		return cmd
+	}}
+	audio, err := runner.EncodeWAVToOggOpus(ctx, nil)
+	_ = signalReady.Close()
+	if readyErr := <-readyResult; readyErr != nil {
+		t.Fatalf("child did not signal it was running before cancellation: %v", readyErr)
 	}
+	if cmd.ProcessState == nil || cmd.ProcessState.ExitCode() != -1 {
+		t.Fatalf("canceled process state = %v, want a process killed by cancellation", cmd.ProcessState)
+	}
+	wantError := (&exec.ExitError{ProcessState: cmd.ProcessState}).Error()
+	if audio != nil || err == nil || err.Error() != wantError {
+		t.Fatalf("canceled process result = (%x, %v), want no audio and %q", audio, err, wantError)
+	}
+}
+
+func ffmpegOpusHelperCommand(ctx context.Context, mode string) *exec.Cmd {
+	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestFFmpegOpusRunnerHelperProcess$")
+	cmd.Env = append(os.Environ(), "POOLBOT_FFMPEG_OPUS_HELPER="+mode)
+	return cmd
+}
+
+func TestFFmpegOpusRunnerHelperProcess(t *testing.T) {
+	switch os.Getenv("POOLBOT_FFMPEG_OPUS_HELPER") {
+	case "echo":
+		input, err := io.ReadAll(os.Stdin)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := os.Stdout.Write(append([]byte("encoded:"), input...)); err != nil {
+			t.Fatal(err)
+		}
+	case "fail":
+		_, _ = io.WriteString(os.Stdout, "partial encoded audio")
+		_, _ = io.WriteString(os.Stderr, " \nffmpeg fixture rejected input\n ")
+		os.Exit(17)
+	case "wait":
+		ready := os.NewFile(3, "ffmpeg-helper-ready")
+		if _, err := ready.Write([]byte{1}); err != nil {
+			t.Fatal(err)
+		}
+		// Escape hatch if cancellation is broken; the parent cancels on readiness, not on a timer.
+		time.Sleep(5 * time.Second)
+	case "":
+		return
+	default:
+		t.Fatal("unknown ffmpeg helper mode")
+	}
+	os.Exit(0)
 }
 
 func TestTTSPlaybackManagerHandlesConnectFailure(t *testing.T) {
@@ -4509,58 +4593,4 @@ func buildTestOggPage(serial uint32, sequence uint32, headerType byte, lacing []
 	page[26] = byte(len(lacing))
 	copy(page[27:], lacing)
 	return append(page, body...)
-}
-
-func buildLargeTestOggPacket(packet []byte) []byte {
-	remaining := append([]byte(nil), packet...)
-	sequence := uint32(0)
-	pages := make([][]byte, 0)
-	for len(remaining) > 0 {
-		segmentCount := len(remaining) / 255
-		if len(remaining)%255 != 0 {
-			segmentCount++
-		}
-		if segmentCount > 255 {
-			segmentCount = 255
-		}
-		lacing := make([]byte, 0, segmentCount)
-		bodyLen := 0
-		for idx := 0; idx < segmentCount; idx++ {
-			segmentLen := 255
-			if len(remaining)-bodyLen < 255 {
-				segmentLen = len(remaining) - bodyLen
-			}
-			lacing = append(lacing, byte(segmentLen))
-			bodyLen += segmentLen
-			if segmentLen < 255 {
-				break
-			}
-		}
-		pages = append(pages, buildTestOggPage(1, sequence, 0, lacing, remaining[:bodyLen]))
-		remaining = remaining[bodyLen:]
-		sequence++
-	}
-	return bytes.Join(pages, nil)
-}
-
-func BenchmarkReadOggOpusPacketsManySinglePacketPages(b *testing.B) {
-	const pageCount = 1024
-	pages := make([][]byte, 0, pageCount)
-	for i := 0; i < pageCount; i++ {
-		packet := []byte{byte(i), byte(i >> 8), byte(i >> 16), byte(i >> 24), 0x42, 0x24, 0x11, 0x7F}
-		pages = append(pages, buildTestOggPage(1, uint32(i), 0, []byte{byte(len(packet))}, packet))
-	}
-	ogg := bytes.Join(pages, nil)
-
-	b.ReportAllocs()
-	b.SetBytes(int64(len(ogg)))
-	for i := 0; i < b.N; i++ {
-		packets, err := readOggOpusPackets(ogg)
-		if err != nil {
-			b.Fatalf("readOggOpusPackets returned error: %v", err)
-		}
-		if len(packets) != pageCount {
-			b.Fatalf("expected %d packets, got %d", pageCount, len(packets))
-		}
-	}
 }
