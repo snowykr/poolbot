@@ -13,7 +13,7 @@ import (
 
 func startShellStream(t *testing.T, closeTimeout time.Duration, script string, args ...string) *StreamPipe {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
 	pipe, err := StartStream(ctx, StreamCommand{
 		Binary:       "/bin/sh",
@@ -153,7 +153,7 @@ func TestStreamPipeFailuresCarrySafeDiagnostics(t *testing.T) {
 }
 
 func TestStreamPipeCloseCancelsARunningProcessWithoutForcing(t *testing.T) {
-	pipe := startShellStream(t, 30*time.Second, `sleep 30`)
+	pipe := startShellStream(t, 5*time.Second, `sleep 30`)
 
 	err := pipe.Close()
 
@@ -192,17 +192,21 @@ func TestStreamPipeForcedCloseKeepsSentinelAndWaitError(t *testing.T) {
 }
 
 func TestStreamPipeReadEOFDoesNotWaitForAProcessThatKeepsRunning(t *testing.T) {
-	pipe := startShellStream(t, 20*time.Millisecond, `exec 1>&-; sleep 30`)
-	t.Cleanup(func() { _ = pipe.Close() })
-	startedAt := time.Now()
+	for _, script := range []string{`exec 1>&-; sleep 30`, `exec 1>&- 2>&-; sleep 30`} {
+		t.Run(script, func(t *testing.T) {
+			pipe := startShellStream(t, 20*time.Millisecond, script)
+			t.Cleanup(func() { _ = pipe.Close() })
+			startedAt := time.Now()
 
-	n, err := pipe.Read(make([]byte, 16))
+			n, err := pipe.Read(make([]byte, 16))
 
-	if n != 0 || err != io.EOF {
-		t.Fatalf("Read = (%d, %v), want (0, io.EOF)", n, err)
-	}
-	if elapsed := time.Since(startedAt); elapsed > 10*time.Second {
-		t.Fatalf("Read took %s, want it bounded by CloseTimeout rather than the process lifetime", elapsed)
+			if n != 0 || err != io.EOF {
+				t.Fatalf("Read = (%d, %v), want (0, io.EOF)", n, err)
+			}
+			if elapsed := time.Since(startedAt); elapsed > 10*time.Second {
+				t.Fatalf("Read took %s, want it bounded by CloseTimeout rather than the process lifetime", elapsed)
+			}
+		})
 	}
 }
 
