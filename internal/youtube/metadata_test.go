@@ -386,6 +386,11 @@ func TestMetadataCommandFailuresAreClassifiedWithoutLeakingOutput(t *testing.T) 
 			wantDetail: "country restricted",
 		},
 		{
+			name:       "private video sign-in is not bot verification",
+			fake:       fakeYtDlp{stderr: "ERROR: [youtube] SECRET_VIDEO_ID: Private video. Sign in if you've been granted access to this video", exitCode: 1},
+			wantDetail: "yt-dlp command failed",
+		},
+		{
 			name:       "generic unavailability is not a country restriction",
 			fake:       fakeYtDlp{stderr: "ERROR: [youtube] SECRET_VIDEO_ID: Video unavailable", exitCode: 1},
 			wantDetail: "yt-dlp command failed",
