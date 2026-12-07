@@ -19,8 +19,7 @@ type VoiceLifecycle interface {
 	Join(context.Context, string, string) (VoiceConnection, error)
 }
 
-// JoinCleanupLeaveError is a VoiceLifecycle.Join failure whose cleanup
-// disconnected the music bot from a voice channel that attempt had entered.
+// JoinCleanupLeaveError is a Join failure whose cleanup left the voice channel it had entered.
 type JoinCleanupLeaveError struct {
 	ChannelID string
 	Err       error

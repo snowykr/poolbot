@@ -5,9 +5,7 @@ import (
 	"time"
 )
 
-// TrackDuration parses a track duration returned by yt-dlp metadata.
-// It accepts whole seconds, MM:SS, and HH:MM:SS. Unknown, empty,
-// malformed, negative, or non-decimal values return false.
+// TrackDuration parses a yt-dlp duration given as seconds, MM:SS or HH:MM:SS.
 func TrackDuration(value string) (time.Duration, bool) {
 	trimmed := strings.TrimSpace(value)
 	if trimmed == "" {

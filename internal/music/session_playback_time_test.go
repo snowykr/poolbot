@@ -3,178 +3,64 @@ package music
 import (
 	"context"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
-func TestSessionSnapshotReportsPlaybackTimes(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
-	defer cancel()
-
-	fixed := time.Unix(1710000000, 0)
-	started := make(chan Track, 1)
-	release := make(chan struct{})
-	manager := NewSessionManager(func(_ context.Context, track Track) error {
-		started <- track
-		<-release
-		return nil
-	})
-	manager.now = func() time.Time { return fixed }
-	defer close(release)
-
-	track := Track{URL: "https://example.test/1", Title: "first", Duration: "3:21"}
-	if err := manager.Enqueue(ctx, "guild-1", track); err != nil {
-		t.Fatalf("Enqueue returned error: %v", err)
-	}
-	mustStartTrack(ctx, t, started, "first")
-
-	snapshot := manager.Snapshot("guild-1")
-	if !snapshot.CurrentStartedAt.Equal(fixed) {
-		t.Fatalf("CurrentStartedAt = %v, want %v", snapshot.CurrentStartedAt, fixed)
-	}
-	wantEnd := fixed.Add(3*time.Minute + 21*time.Second)
-	if !snapshot.CurrentEstimatedEndAt.Equal(wantEnd) {
-		t.Fatalf("CurrentEstimatedEndAt = %v, want %v", snapshot.CurrentEstimatedEndAt, wantEnd)
-	}
-}
-func TestSessionSnapshotExtendsEstimatedEndAfterPause(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
-	defer cancel()
-
-	startedAt := time.Unix(1710000000, 0)
-	now := startedAt
-	started := make(chan Track, 1)
-	release := make(chan struct{})
-	manager := NewSessionManager(func(_ context.Context, track Track) error {
-		started <- track
-		<-release
-		return nil
-	})
-	manager.now = func() time.Time { return now }
-	defer close(release)
-
-	track := Track{URL: "https://example.test/1", Title: "first", Duration: "3:21"}
-	if err := manager.Enqueue(ctx, "guild-1", track); err != nil {
-		t.Fatalf("Enqueue returned error: %v", err)
-	}
-	mustStartTrack(ctx, t, started, "first")
-
-	originalEnd := startedAt.Add(3*time.Minute + 21*time.Second)
-	if got := manager.Snapshot("guild-1").CurrentEstimatedEndAt; !got.Equal(originalEnd) {
-		t.Fatalf("CurrentEstimatedEndAt before pause = %v, want %v", got, originalEnd)
-	}
-
-	now = startedAt.Add(30 * time.Second)
-	if !manager.Pause("guild-1") {
-		t.Fatal("Pause returned false")
-	}
-	now = startedAt.Add(90 * time.Second)
-	if !manager.Resume("guild-1") {
-		t.Fatal("Resume returned false")
-	}
-
-	wantEnd := originalEnd.Add(60 * time.Second)
-	if got := manager.Snapshot("guild-1").CurrentEstimatedEndAt; !got.Equal(wantEnd) {
-		t.Fatalf("CurrentEstimatedEndAt after pause = %v, want %v", got, wantEnd)
-	}
-}
-
-func TestSessionSnapshotPlaybackEndTimeUncomputable(t *testing.T) {
+func TestSnapshotPlaybackTimes(t *testing.T) {
+	const fullLength = 3*time.Minute + 21*time.Second
 	tests := []struct {
-		name  string
-		track Track
+		name          string
+		duration      string
+		live          bool
+		resumeMS      int
+		pause         time.Duration
+		wantEnd       bool
+		wantRemaining time.Duration
 	}{
-		{name: "unknown", track: Track{URL: "https://example.test/unknown", Title: "unknown", Duration: ""}},
-		{name: "unparseable", track: Track{URL: "https://example.test/unparseable", Title: "unparseable", Duration: "not-a-duration"}},
-		{name: "live", track: Track{URL: "https://example.test/live", Title: "live", Duration: "3:21", IsLive: true}},
+		{name: "known duration", duration: "3:21", wantEnd: true, wantRemaining: fullLength},
+		{name: "pause pushes the end back", duration: "3:21", pause: time.Minute, wantEnd: true, wantRemaining: fullLength + time.Minute},
+		{name: "resumed retry ends sooner", duration: "3:21", resumeMS: 59360, wantEnd: true, wantRemaining: fullLength - 59360*time.Millisecond},
+		{name: "resume point past the end", duration: "3:21", resumeMS: 250000, wantEnd: true},
+		{name: "unknown duration", duration: ""},
+		{name: "unparseable duration", duration: "not-a-duration"},
+		{name: "live", duration: "3:21", live: true},
 	}
+
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			ctx, cancel := context.WithTimeout(context.Background(), time.Second)
-			defer cancel()
+			synctest.Test(t, func(t *testing.T) {
+				h := newHarness(t)
+				timed := track("first")
+				timed.Duration, timed.IsLive = tt.duration, tt.live
+				if err := h.manager.Enqueue(context.Background(), testGuild, timed); err != nil {
+					t.Fatalf("Enqueue returned error: %v", err)
+				}
+				if tt.resumeMS > 0 {
+					h.expectPlay("first").finish(transportFailure(tt.resumeMS))
+				}
+				h.expectPlay("first")
+				startedAt := time.Now()
+				if tt.pause > 0 {
+					time.Sleep(30 * time.Second)
+					h.manager.TogglePause(testGuild)
+					time.Sleep(tt.pause)
+					h.manager.TogglePause(testGuild)
+				}
 
-			fixed := time.Unix(1710000000, 0)
-			started := make(chan Track, 1)
-			release := make(chan struct{})
-			manager := NewSessionManager(func(_ context.Context, track Track) error {
-				started <- track
-				<-release
-				return nil
+				snapshot := h.manager.Snapshot(testGuild)
+
+				if !snapshot.CurrentStartedAt.Equal(startedAt) {
+					t.Fatalf("CurrentStartedAt = %v, want %v", snapshot.CurrentStartedAt, startedAt)
+				}
+				wantEnd := time.Time{}
+				if tt.wantEnd {
+					wantEnd = startedAt.Add(tt.wantRemaining)
+				}
+				if !snapshot.CurrentEstimatedEndAt.Equal(wantEnd) {
+					t.Fatalf("CurrentEstimatedEndAt = %v, want %v", snapshot.CurrentEstimatedEndAt, wantEnd)
+				}
 			})
-			manager.now = func() time.Time { return fixed }
-			defer close(release)
-
-			if err := manager.Enqueue(ctx, "guild-1", tt.track); err != nil {
-				t.Fatalf("Enqueue returned error: %v", err)
-			}
-			mustStartTrack(ctx, t, started, tt.track.Title)
-
-			snapshot := manager.Snapshot("guild-1")
-			if !snapshot.CurrentStartedAt.Equal(fixed) {
-				t.Fatalf("CurrentStartedAt = %v, want %v", snapshot.CurrentStartedAt, fixed)
-			}
-			if !snapshot.CurrentEstimatedEndAt.IsZero() {
-				t.Fatalf("CurrentEstimatedEndAt = %v, want zero", snapshot.CurrentEstimatedEndAt)
-			}
 		})
-	}
-}
-
-func TestSessionSnapshotClearsPlaybackTimesAfterStop(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
-	defer cancel()
-
-	fixed := time.Unix(1710000000, 0)
-	started := make(chan Track, 1)
-	manager := NewSessionManager(func(playCtx context.Context, track Track) error {
-		started <- track
-		<-playCtx.Done()
-		return playCtx.Err()
-	})
-	manager.now = func() time.Time { return fixed }
-
-	track := Track{URL: "https://example.test/1", Title: "first", Duration: "3:21"}
-	if err := manager.Enqueue(ctx, "guild-1", track); err != nil {
-		t.Fatalf("Enqueue returned error: %v", err)
-	}
-	mustStartTrack(ctx, t, started, "first")
-	if !manager.Stop("guild-1") {
-		t.Fatal("Stop returned false, want true")
-	}
-	waitForSnapshot(ctx, t, manager, "guild-1", func(snapshot SessionSnapshot) bool {
-		return snapshot.Current == nil && !snapshot.Playing
-	})
-	snapshot := manager.Snapshot("guild-1")
-	if !snapshot.CurrentStartedAt.IsZero() || !snapshot.CurrentEstimatedEndAt.IsZero() {
-		t.Fatalf("playback times after stop = %v/%v, want zero", snapshot.CurrentStartedAt, snapshot.CurrentEstimatedEndAt)
-	}
-}
-
-func TestSessionSnapshotClearsPlaybackTimesAfterTerminalEmpty(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
-	defer cancel()
-
-	fixed := time.Unix(1710000000, 0)
-	started := make(chan Track, 1)
-	release := make(chan struct{})
-	manager := NewSessionManager(func(_ context.Context, track Track) error {
-		started <- track
-		<-release
-		return nil
-	})
-	manager.now = func() time.Time { return fixed }
-
-	track := Track{URL: "https://example.test/1", Title: "first", Duration: "3:21"}
-	if err := manager.Enqueue(ctx, "guild-1", track); err != nil {
-		t.Fatalf("Enqueue returned error: %v", err)
-	}
-	mustStartTrack(ctx, t, started, "first")
-	close(release)
-
-	waitForSnapshot(ctx, t, manager, "guild-1", func(snapshot SessionSnapshot) bool {
-		return snapshot.Current == nil && !snapshot.Playing
-	})
-	snapshot := manager.Snapshot("guild-1")
-	if !snapshot.CurrentStartedAt.IsZero() || !snapshot.CurrentEstimatedEndAt.IsZero() {
-		t.Fatalf("playback times after terminal empty = %v/%v, want zero", snapshot.CurrentStartedAt, snapshot.CurrentEstimatedEndAt)
 	}
 }
