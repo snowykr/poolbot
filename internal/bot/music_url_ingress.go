@@ -16,6 +16,8 @@ import (
 
 const musicURLIngressNoticeTTL = time.Minute
 
+var errMusicFailureNoticeRuntimeUnavailable = errors.New("discord runtime is unavailable")
+
 type musicURLIngressAdmission uint8
 
 const (
@@ -184,21 +186,7 @@ func (b *Bot) addMusicTrackFromURLMessage(requestCtx context.Context, guildID, c
 
 func (b *Bot) registerMusicURLPlaybackFailureNotifier(track music.Track, guildID, channelID, messageID, userID string) {
 	b.registerMusicPlaybackFailureNotifierWithFailureSender(track, commandInteractionHandle{}, messageID, nil, func(spec commandMessageSpec) error {
-		runtime := b.resolveDiscordRuntime()
-		if runtime == nil {
-			return errors.New("discord runtime is unavailable")
-		}
-		noticeSpec := spec.toDiscordMessageSpec()
-		noticeSpec.Content = requesterMention(userID, "")
-		noticeSpec.Ephemeral = false
-		notice, err := runtime.CreateChannelMessage(channelID, noticeSpec)
-		if err != nil {
-			return err
-		}
-		if hasMessage(notice) {
-			b.scheduleMusicNoticeDelete(guildID, channelID, notice.ID, musicURLIngressNoticeTTL)
-		}
-		return nil
+		return b.sendMusicFailureChannelNotice(guildID, channelID, userID, spec)
 	})
 }
 
@@ -225,30 +213,35 @@ func (b *Bot) notifyMusicURLIngressFailure(guildID, channelID, messageID, userID
 	if description == "" {
 		return
 	}
-	runtime := b.resolveDiscordRuntime()
-	if runtime == nil {
-		logger.Warn("event=%q action=%q outcome=%q guild_id=%q channel_id=%q message_id=%q user_id=%q", "music_url_ingress", "notify_failure", "runtime_unavailable", guildID, channelID, messageID, userID)
-		return
-	}
-	spec := discordMessageSpec{
-		Content: requesterMention(userID, ""),
-		Embeds: []discordEmbedSpec{{
-			Title:       "❌ 오류",
-			Description: description,
-			Color:       musicCommandErrorColor,
-		}},
-	}
-	notice, sendErr := runtime.CreateChannelMessage(channelID, spec)
-	if sendErr != nil {
+	spec := newCommandEmbedMessageSpec("❌ 오류", description, musicCommandErrorColor, false)
+	if sendErr := b.sendMusicFailureChannelNotice(guildID, channelID, userID, spec); sendErr != nil {
+		if sendErr == errMusicFailureNoticeRuntimeUnavailable {
+			logger.Warn("event=%q action=%q outcome=%q guild_id=%q channel_id=%q message_id=%q user_id=%q", "music_url_ingress", "notify_failure", "runtime_unavailable", guildID, channelID, messageID, userID)
+			return
+		}
 		message := "event=%q action=%q outcome=%q guild_id=%q channel_id=%q message_id=%q user_id=%q"
 		args := []interface{}{"music_url_ingress", "notify_failure", "send_failed", guildID, channelID, messageID, userID}
 		message, args = appendMusicOperatorErrorFields(message, args, sendErr, "discord_panel", "url_ingress_notify")
 		logger.Warn(message, args...)
-		return
+	}
+}
+
+func (b *Bot) sendMusicFailureChannelNotice(guildID, channelID, userID string, spec commandMessageSpec) error {
+	runtime := b.resolveDiscordRuntime()
+	if runtime == nil {
+		return errMusicFailureNoticeRuntimeUnavailable
+	}
+	noticeSpec := spec.toDiscordMessageSpec()
+	noticeSpec.Content = requesterMention(userID, "")
+	noticeSpec.Ephemeral = false
+	notice, err := runtime.CreateChannelMessage(channelID, noticeSpec)
+	if err != nil {
+		return err
 	}
 	if hasMessage(notice) {
 		b.scheduleMusicNoticeDelete(guildID, channelID, notice.ID, musicURLIngressNoticeTTL)
 	}
+	return nil
 }
 
 func musicURLIngressFailureNoticeDescription(err error) string {

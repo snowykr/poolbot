@@ -7,6 +7,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	disgorest "github.com/disgoorg/disgo/rest"
 )
 
 type discordAPIErrorInfo struct {
@@ -156,6 +158,24 @@ func (i discordAPIErrorInfo) statusCodeIs(statusCode int) bool {
 
 func (i discordAPIErrorInfo) statusCodeAtLeast(statusCode int) bool {
 	return i.hasStatusCode && i.statusCode >= statusCode
+}
+
+// Only explicit interaction/webhook rejections or a missing edit target prove non-delivery.
+func discordInteractionResponseUndeliverable(err error, editsOriginalResponse bool) bool {
+	var restErr *disgorest.Error
+	if !stdErrors.As(err, &restErr) || restErr == nil || restErr.Response == nil {
+		return false
+	}
+	switch restErr.Code {
+	case disgorest.JSONErrorCodeUnknownInteraction, disgorest.JSONErrorCodeUnknownWebhook:
+		return restErr.Response.StatusCode == http.StatusNotFound
+	case disgorest.JSONErrorCodeUnknownMessage:
+		return editsOriginalResponse && restErr.Response.StatusCode == http.StatusNotFound
+	case disgorest.JSONErrorCodeInvalidWebhookToken:
+		return restErr.Response.StatusCode == http.StatusUnauthorized
+	default:
+		return false
+	}
 }
 
 type discordRequestFailure int
