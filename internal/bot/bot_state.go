@@ -203,6 +203,7 @@ type Bot struct {
 	playMusicTrackFn                                         func(ctx context.Context, track music.Track) error
 	upsertMusicChannelIDFn                                   func(guildID, channelID string) error
 	getMusicPanelConfigFn                                    func(guildID string) (*models.MusicChannel, error)
+	getMusicPanelConfigContextFn                             func(ctx context.Context, guildID string) (*models.MusicChannel, error)
 	listAllMusicChannelConfigsFn                             func() ([]*models.MusicChannel, error)
 	storeMusicPanelMessageIDFn                               func(config *models.MusicChannel, messageID string, repostAfter *time.Time) (bool, error)
 	clearMusicPanelMessageIDFn                               func(config *models.MusicChannel, expected *string) (bool, error)
