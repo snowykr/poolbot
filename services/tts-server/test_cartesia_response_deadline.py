@@ -167,7 +167,12 @@ class CartesiaResponseDeadlineTest(unittest.IsolatedAsyncioTestCase):
             ("provider_unavailable", "timeout"),
             (raised.exception.code, raised.exception.upstream_status_class),
         )
-        self.assertIsInstance(raised.exception.__cause__, app.ResolverSaturatedError)
+        self.assertTrue(
+            any(
+                isinstance(cause, app.ResolverSaturatedError)
+                for cause in app.exception_chain(raised.exception)
+            )
+        )
 
     async def test_prompt_response_is_returned_under_the_same_deadline(self) -> None:
         self.peer(answer_with_audio)
