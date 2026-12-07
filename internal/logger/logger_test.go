@@ -130,6 +130,27 @@ func TestColorsReachOnlyATerminalAndNeverTheLogFile(t *testing.T) {
 	}
 }
 
+func TestStdoutTerminalCheckRejectsNonTTYCharacterDevice(t *testing.T) {
+	device, err := os.OpenFile(os.DevNull, os.O_WRONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = device.Close() })
+	info, err := device.Stat()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Mode()&os.ModeCharDevice == 0 {
+		t.Skip("null device is not a character device on this platform")
+	}
+	stdOut := os.Stdout
+	os.Stdout = device
+	t.Cleanup(func() { os.Stdout = stdOut })
+	if stdoutIsTerminal() {
+		t.Fatal("non-TTY character device enabled terminal colors")
+	}
+}
+
 func TestInitFallsBackToStdoutWhenLogDirCannotBeCreated(t *testing.T) {
 	dir := t.TempDir()
 	t.Chdir(dir)

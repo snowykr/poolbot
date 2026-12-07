@@ -16,6 +16,7 @@ import (
 
 type hookedDatabase struct {
 	migrate func() error
+	onClose func()
 	closed  chan struct{}
 }
 
@@ -27,12 +28,15 @@ func (d *hookedDatabase) Migrate() error {
 }
 
 func (d *hookedDatabase) Close() error {
+	if d.onClose != nil {
+		d.onClose()
+	}
 	close(d.closed)
 	return nil
 }
 
 type hookedBot struct {
-	start      func() error
+	start      func(context.Context) error
 	stop       func()
 	fatal      chan error
 	stopped    chan struct{}
@@ -40,9 +44,9 @@ type hookedBot struct {
 	superOnce  sync.Once
 }
 
-func (b *hookedBot) Start() error {
+func (b *hookedBot) Start(ctx context.Context) error {
 	if b.start != nil {
-		return b.start()
+		return b.start(ctx)
 	}
 	return nil
 }
@@ -159,6 +163,7 @@ func TestRunAppReleasesWhatStartupAcquiredWhenAStepFails(t *testing.T) {
 		wantLoggerInit   bool
 		wantDBClosed     bool
 		wantBotRequested bool
+		wantBotStopped   bool
 	}{
 		{
 			name: "config",
@@ -184,10 +189,11 @@ func TestRunAppReleasesWhatStartupAcquiredWhenAStepFails(t *testing.T) {
 		},
 		{
 			name:             "bot start",
-			fail:             func(h *appHarness) { h.bot.start = func() error { return errStep } },
+			fail:             func(h *appHarness) { h.bot.start = func(context.Context) error { return errStep } },
 			wantLoggerInit:   true,
 			wantDBClosed:     true,
 			wantBotRequested: true,
+			wantBotStopped:   true,
 		},
 	}
 
@@ -211,8 +217,8 @@ func TestRunAppReleasesWhatStartupAcquiredWhenAStepFails(t *testing.T) {
 			if got := isClosed(h.botBuilt); got != tt.wantBotRequested {
 				t.Fatalf("bot creation requested = %t, want %t", got, tt.wantBotRequested)
 			}
-			if isClosed(h.bot.stopped) {
-				t.Fatal("Stop ran for a bot that never started")
+			if got := isClosed(h.bot.stopped); got != tt.wantBotStopped {
+				t.Fatalf("bot stopped = %t, want %t", got, tt.wantBotStopped)
 			}
 		})
 	}
@@ -411,69 +417,158 @@ func TestRunAppForcesExitWhenSignalledDuringBlockedMigration(t *testing.T) {
 	})
 }
 
-func TestRunAppReturnsWhenSignalledDuringBlockedStart(t *testing.T) {
+func TestRunAppJoinsInterruptedStartBeforeStoppingAndClosingDatabase(t *testing.T) {
+	for _, signal := range []bool{true, false} {
+		t.Run(fmt.Sprintf("signal=%t", signal), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				h := newAppHarness()
+				h.shutdownTimeout = shutdownTimeout
+				h.startupTimeout = startupTimeout
+				entered, canceled, joined := make(chan struct{}), make(chan error, 1), make(chan struct{})
+				release := make(chan struct{})
+				unblock := sync.OnceFunc(func() { close(release) })
+				defer unblock()
+				h.bot.start = func(ctx context.Context) error {
+					defer close(joined)
+					close(entered)
+					<-ctx.Done()
+					canceled <- ctx.Err()
+					<-release
+					return nil
+				}
+				h.bot.stop = func() {
+					if !isClosed(joined) || isClosed(h.db.closed) {
+						t.Error("Stop must run after startup joins and before the database closes")
+					}
+				}
+				startedAt := time.Now()
+				result := h.start()
+				<-entered
+				wantCancel := context.DeadlineExceeded
+				if signal {
+					h.signals <- os.Interrupt
+					wantCancel = context.Canceled
+				}
+				if got := <-canceled; !errors.Is(got, wantCancel) {
+					t.Fatalf("startup context error = %v, want %v", got, wantCancel)
+				}
+				synctest.Wait()
+				if isClosed(h.bot.stopped) || isClosed(h.db.closed) {
+					t.Fatal("startup still running when resources were closed")
+				}
+				if !signal {
+					if code := <-h.exitCodes; code != exitCodeShutdownTimedOut || time.Since(startedAt) != startupTimeout+shutdownTimeout {
+						t.Fatalf("startup deadline watchdog: code=%d elapsed=%v", code, time.Since(startedAt))
+					}
+				}
+				unblock()
+				err := <-result
+				if signal && err != nil || !signal && !errors.Is(err, context.DeadlineExceeded) {
+					t.Fatalf("runApp error = %v (signal=%t)", err, signal)
+				}
+				if !isClosed(h.bot.stopped) || !isClosed(h.db.closed) {
+					t.Fatal("startup joined without closing bot and database")
+				}
+			})
+		})
+	}
+}
+
+func TestRunAppWatchesPartialTeardownWithoutSignal(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		h := newAppHarness()
 		h.shutdownTimeout = shutdownTimeout
-		startEntered := make(chan struct{})
-		releaseStart := make(chan struct{})
-		defer close(releaseStart)
-		h.bot.start = func() error {
-			close(startEntered)
-			<-releaseStart
-			return nil
+		failure := errors.New("music gateway open failed")
+		h.bot.start = func(context.Context) error { return failure }
+		release := make(chan struct{})
+		unblock := sync.OnceFunc(func() { close(release) })
+		defer unblock()
+		h.bot.stop = func() { <-release }
+		startedAt := time.Now()
+		done := h.start()
+		if code := <-h.exitCodes; code != exitCodeShutdownTimedOut || time.Since(startedAt) != shutdownTimeout {
+			t.Fatalf("partial teardown forced exit = %d after %v", code, time.Since(startedAt))
 		}
-		result := h.start()
-		<-startEntered
-
-		signalledAt := time.Now()
-		h.signals <- os.Interrupt
-
-		if err := <-result; err != nil {
-			t.Fatalf("runApp error = %v, want nil for a signal-initiated shutdown", err)
+		if !isClosed(h.bot.stopped) || isClosed(h.db.closed) {
+			t.Fatal("watchdog must cover partial Stop before database close")
 		}
-		if elapsed := time.Since(signalledAt); elapsed != 0 {
-			t.Fatalf("runApp returned %v after the signal, want immediately", elapsed)
-		}
-		if !isClosed(h.db.closed) {
-			t.Fatal("expected the database to be closed")
-		}
-		if isClosed(h.bot.stopped) {
-			t.Fatal("Stop ran for a bot that never finished starting")
-		}
-		select {
-		case code := <-h.exitCodes:
-			t.Fatalf("unexpected forced exit with code %d", code)
-		default:
+		unblock()
+		if err := <-done; !errors.Is(err, failure) || !isClosed(h.db.closed) {
+			t.Fatalf("partial teardown result = %v, database closed=%t", err, isClosed(h.db.closed))
 		}
 	})
 }
 
-func TestRunAppFailsWhenStartOutlivesStartupTimeout(t *testing.T) {
+func TestRunAppWatchesDatabaseCloseAfterMigrationFailure(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		h := newAppHarness()
-		h.startupTimeout = startupTimeout
-		releaseStart := make(chan struct{})
-		defer close(releaseStart)
-		h.bot.start = func() error {
-			<-releaseStart
-			return nil
+		h.shutdownTimeout = shutdownTimeout
+		failure := errors.New("migration failed")
+		h.db.migrate = func() error { return failure }
+		entered, release := make(chan struct{}), make(chan struct{})
+		unblock := sync.OnceFunc(func() { close(release) })
+		defer unblock()
+		h.db.onClose = func() { close(entered); <-release }
+		start := time.Now()
+		done := h.start()
+		<-entered
+		if code := <-h.exitCodes; code != exitCodeShutdownTimedOut || time.Since(start) != shutdownTimeout {
+			t.Fatalf("migration failure forced exit = %d after %v", code, time.Since(start))
 		}
-		startedAt := time.Now()
-
-		err := <-h.start()
-
-		if !errors.Is(err, context.DeadlineExceeded) {
-			t.Fatalf("runApp error = %v, want context.DeadlineExceeded", err)
-		}
-		if elapsed := time.Since(startedAt); elapsed != startupTimeout {
-			t.Fatalf("runApp gave up after %v, want %v", elapsed, startupTimeout)
-		}
-		if !isClosed(h.db.closed) {
-			t.Fatal("expected the database to be closed")
-		}
-		if isClosed(h.bot.stopped) {
-			t.Fatal("Stop ran for a bot that never finished starting")
+		unblock()
+		if err := <-done; !errors.Is(err, failure) || !isClosed(h.db.closed) {
+			t.Fatalf("migration failure result = %v, database closed=%t", err, isClosed(h.db.closed))
 		}
 	})
+}
+
+func TestRunAppSupervisesBlockedConfigInitAndLoggerClose(t *testing.T) {
+	for _, phase := range []string{"config", "logger init", "logger close"} {
+		for _, secondSignal := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/second signal=%t", phase, secondSignal), func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					h := newAppHarness()
+					h.shutdownTimeout = shutdownTimeout
+					deps := h.deps()
+					entered, release := make(chan struct{}), make(chan struct{})
+					unblock := sync.OnceFunc(func() { close(release) })
+					defer unblock()
+					block := func() { close(entered); <-release }
+					switch phase {
+					case "config":
+						deps.loadConfig = func() (*config.Config, error) { block(); return h.cfg, nil }
+					case "logger init":
+						deps.initLogger = func(string) { block() }
+					case "logger close":
+						deps.closeLogger = func() error { block(); return nil }
+					}
+					done := make(chan error, 1)
+					go func() { done <- runApp(deps, h.signals) }()
+					if phase == "logger close" {
+						<-h.bot.supervised
+					} else {
+						<-entered
+					}
+					start := time.Now()
+					h.signals <- os.Interrupt
+					synctest.Wait()
+					if !isClosed(entered) {
+						t.Fatal("shutdown did not reach the blocked phase")
+					}
+					want, elapsed := exitCodeShutdownTimedOut, shutdownTimeout
+					if secondSignal {
+						h.signals <- os.Interrupt
+						want, elapsed = exitCodeInterruptedShutdown, 0
+					}
+					if code := <-h.exitCodes; code != want || time.Since(start) != elapsed {
+						t.Fatalf("forced exit = %d after %v, want %d after %v", code, time.Since(start), want, elapsed)
+					}
+					unblock()
+					if err := <-done; err != nil {
+						t.Fatalf("runApp: %v", err)
+					}
+				})
+			})
+		}
+	}
 }
