@@ -395,6 +395,27 @@ class MigrateLegacyDBGateOrderTest(unittest.TestCase):
         self.assertIn("pg_dump", error.cmd)
         self.assertIn("make docker-up", output)
 
+    def test_a_container_that_fails_to_restart_does_not_keep_the_others_stopped(self) -> None:
+        first, *others = APP_CONTAINERS
+
+        def failing(command: list[str]) -> bool:
+            restarting_first = command[1:] == ["start", first]
+            return runs("pg_dump", SNAPSHOT_SOURCE)(command) or restarting_first
+
+        docker = RecordingDocker(
+            self.already_migrated_host(), named_volume_report=DIVERGED_REPORT, failing=failing
+        )
+
+        _, error, output = self.migrate(docker, allow_target_overwrite=True)
+
+        assert isinstance(error, subprocess.CalledProcessError)
+        self.assertIn("pg_dump", error.cmd)
+        restarted = [event for event in docker.lifecycle() if event[0] == "start"]
+        self.assertEqual([("start", name) for name in APP_CONTAINERS], restarted)
+        self.assertIn(f"Could not restart {first}", output)
+        for name in others:
+            self.assertNotIn(f"Could not restart {name}", output)
+
     def test_containers_stay_stopped_when_their_previous_database_cannot_be_restored(self) -> None:
         cases = (
             (
