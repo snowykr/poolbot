@@ -949,17 +949,21 @@ func TestTTSPlaybackStreamingSendsFirstPacketBeforeStreamCompletes(t *testing.T)
 
 func TestTTSPlaybackStreamingCancellationClosesBody(t *testing.T) {
 	b, synth, _, _, currentConfig := newPlaybackTestBot(t)
-	closed := make(chan struct{}, 1)
-	blocking := &blockingStreamBody{closed: closed}
+	b.config.TTSSynthTimeout = time.Minute
+	closed := make(chan struct{})
+	readEntered := make(chan struct{})
+	blocking := &blockingStreamBody{closed: closed, readEntered: readEntered}
+	t.Cleanup(func() { _ = blocking.Close() })
 	synth.streamResponseFn = func(ctx context.Context, req tts.SynthesizeRequest) (*tts.SynthesizeStreamResponse, error) {
 		return &tts.SynthesizeStreamResponse{Body: blocking, ContentType: "audio/ogg"}, nil
 	}
 
 	manager := b.getTTSSessionManager()
+	defer manager.Shutdown()
 	if err := manager.Enqueue(&ttsIngressJob{GuildID: "guild-1", MessageID: "job-stream-cancel", AuthorID: "author-1", TargetVoiceChannelID: "voice-1", VoiceKey: tts.VoiceKeyGTTSKo, ConfigGeneration: currentConfig.ConfigGeneration, NormalizedText: "안녕하세요"}); err != nil {
 		t.Fatalf("enqueue returned error: %v", err)
 	}
-	awaitPlaybackState(t, manager, "guild-1", ttsSessionStateConnected)
+	requireSignal(t, readEntered, "stream body read before shutdown")
 	manager.Shutdown()
 	awaitPlaybackSessionClear(t, manager, "guild-1")
 	select {
@@ -971,8 +975,11 @@ func TestTTSPlaybackStreamingCancellationClosesBody(t *testing.T) {
 
 func TestTTSPlaybackStreamingVoiceDisconnectClosesBody(t *testing.T) {
 	b, synth, _, _, currentConfig := newPlaybackTestBot(t)
-	closed := make(chan struct{}, 1)
-	blocking := &blockingStreamBody{closed: closed}
+	b.config.TTSSynthTimeout = time.Minute
+	closed := make(chan struct{})
+	readEntered := make(chan struct{})
+	blocking := &blockingStreamBody{closed: closed, readEntered: readEntered}
+	t.Cleanup(func() { _ = blocking.Close() })
 	synth.streamResponseFn = func(ctx context.Context, req tts.SynthesizeRequest) (*tts.SynthesizeStreamResponse, error) {
 		return &tts.SynthesizeStreamResponse{Body: blocking, ContentType: "audio/ogg"}, nil
 	}
@@ -982,7 +989,7 @@ func TestTTSPlaybackStreamingVoiceDisconnectClosesBody(t *testing.T) {
 	if err := manager.Enqueue(&ttsIngressJob{GuildID: "guild-1", MessageID: "job-stream-disconnect", AuthorID: "author-1", TargetVoiceChannelID: "voice-1", VoiceKey: tts.VoiceKeyGTTSKo, ConfigGeneration: currentConfig.ConfigGeneration, NormalizedText: "안녕하세요"}); err != nil {
 		t.Fatalf("enqueue returned error: %v", err)
 	}
-	awaitPlaybackState(t, manager, "guild-1", ttsSessionStateConnected)
+	requireSignal(t, readEntered, "stream body read before guild cancellation")
 	manager.CancelGuild("guild-1")
 	awaitPlaybackSessionClear(t, manager, "guild-1")
 	select {
@@ -4447,13 +4454,18 @@ func (b *scriptedStreamBody) Close() error {
 }
 
 type blockingStreamBody struct {
-	closed chan struct{}
-	once   sync.Once
+	closed      chan struct{}
+	readEntered chan struct{}
+	readOnce    sync.Once
+	once        sync.Once
 }
 
 func (b *blockingStreamBody) Read(_ []byte) (int, error) {
 	if b == nil || b.closed == nil {
 		select {}
+	}
+	if b.readEntered != nil {
+		b.readOnce.Do(func() { close(b.readEntered) })
 	}
 	<-b.closed
 	return 0, io.EOF
