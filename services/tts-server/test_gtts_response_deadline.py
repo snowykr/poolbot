@@ -149,6 +149,29 @@ class GttsResponseDeadlineTest(unittest.IsolatedAsyncioTestCase):
                     )
                 )
 
+    async def test_direct_gtts_voice_ends_a_trickled_response_at_its_budget(
+        self,
+    ) -> None:
+        peer = self.peer(trickle_the_body)
+        started_at = time.monotonic()
+
+        with patch.object(app, "SYNTH_BUDGET_SECONDS", BUDGET_SECONDS):
+            with self.assertRaises(app.ProviderFailureError):
+                await app.run_synthesis(
+                    "안녕하세요", "gtts-ko", 1.0, app.MEDIA_TYPE_OGG
+                )
+
+        self.assertLess(
+            time.monotonic() - started_at, BUDGET_SECONDS + RETURN_MARGIN_SECONDS
+        )
+        self.assertTrue(await self.slots.acquire(0.0))
+        self.slots.release()
+        self.assertTrue(
+            await asyncio.get_running_loop().run_in_executor(
+                None, peer.client_left.wait, RETURN_MARGIN_SECONDS
+            )
+        )
+
     async def test_prompt_response_is_returned_under_the_same_deadline(self) -> None:
         self.peer(answer_at_once)
         fetched: list[bytes] = []

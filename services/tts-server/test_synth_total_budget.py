@@ -3,7 +3,6 @@ from __future__ import annotations
 import asyncio
 import base64
 import io
-import math
 import subprocess
 import sys
 import unittest
@@ -203,7 +202,7 @@ class SynthTotalBudgetTest(unittest.TestCase):
                     clock, edge_answers=edge_answers, gtts_answers=gtts_answers
                 )
                 request_arrived_at = clock.now
-                clock_budget = app.SynthBudget(app.EDGE_SYNTH_BUDGET_SECONDS, clock=clock)
+                clock_budget = app.SynthBudget(app.SYNTH_BUDGET_SECONDS, clock=clock)
                 clock.now += app.SYNTH_SLOT_WAIT_SECONDS
                 patchers = stages.patched()
                 for patcher in patchers:
@@ -228,7 +227,7 @@ class SynthTotalBudgetTest(unittest.TestCase):
                 )
                 self.assertLessEqual(
                     elapsed_seconds,
-                    app.EDGE_SYNTH_BUDGET_SECONDS + SPENT_BUDGET_SLACK_SECONDS,
+                    app.SYNTH_BUDGET_SECONDS + SPENT_BUDGET_SLACK_SECONDS,
                 )
                 self.assertLessEqual(
                     elapsed_seconds + REQUIRED_MARGIN_SECONDS,
@@ -273,7 +272,7 @@ class SlotWaitBudgetTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([3.0, 2.0], granted_waits)
         self.assertEqual([17.0, 0.0], remaining_in_worker)
 
-    async def test_only_edge_voice_requests_run_under_the_budget(self) -> None:
+    async def test_every_voice_runs_under_the_budget(self) -> None:
         remaining_in_worker: list[float] = []
 
         def synthesize(*_args: object) -> object:
@@ -283,16 +282,16 @@ class SlotWaitBudgetTest(unittest.IsolatedAsyncioTestCase):
         with patch.object(app, "synth_slots", app.SynthSlots(1)), patch.object(
             app, "synthesize_audio", side_effect=synthesize
         ):
-            for voice_key in ("edge-female", "gtts-ko", "cartesia-haeun"):
+            for voice_key in app.SUPPORTED_VOICE_KEYS:
                 await app.run_synthesis("안녕하세요", voice_key, 1.0, app.MEDIA_TYPE_WAV)
 
-        edge_remaining, gtts_remaining, cartesia_remaining = remaining_in_worker
-        self.assertLessEqual(edge_remaining, app.EDGE_SYNTH_BUDGET_SECONDS)
-        self.assertEqual([math.inf, math.inf], [gtts_remaining, cartesia_remaining])
+        self.assertEqual(len(app.SUPPORTED_VOICE_KEYS), len(remaining_in_worker))
+        for remaining_seconds in remaining_in_worker:
+            self.assertLessEqual(remaining_seconds, app.SYNTH_BUDGET_SECONDS)
 
     def test_default_slot_wait_leaves_most_of_the_budget_for_synthesis(self) -> None:
         self.assertLessEqual(
-            app.SYNTH_SLOT_WAIT_SECONDS, app.EDGE_SYNTH_BUDGET_SECONDS / 4
+            app.SYNTH_SLOT_WAIT_SECONDS, app.SYNTH_BUDGET_SECONDS / 4
         )
 
 

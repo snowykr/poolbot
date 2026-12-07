@@ -25,7 +25,7 @@ STUCK_LOOKUP_SECONDS = 10.0
 
 class ResolverQueueBoundTest(unittest.TestCase):
     def setUp(self) -> None:
-        self.pool = app.EdgeResolverExecutor(RESOLVER_THREADS, QUEUE_CAPACITY)
+        self.pool = app.ResolverExecutor(RESOLVER_THREADS, QUEUE_CAPACITY)
         self.lookups_may_return = threading.Event()
         self.addCleanup(self.lookups_may_return.set)
         self.lookups_entered = threading.Semaphore(0)
@@ -42,7 +42,7 @@ class ResolverQueueBoundTest(unittest.TestCase):
 
         edge_module = type("FakeEdgeModule", (), {"Communicate": ResolvingCommunicate})()
         for patcher in (
-            patch.object(app, "edge_resolver_executor", self.pool),
+            patch.object(app, "resolver_executor", self.pool),
             patch.object(app, "import_module", return_value=edge_module),
         ):
             patcher.start()

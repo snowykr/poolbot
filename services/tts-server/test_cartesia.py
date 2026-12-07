@@ -10,7 +10,7 @@ import unittest
 import wave
 from importlib import import_module
 from pathlib import Path
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import ANY, AsyncMock, MagicMock, patch
 
 SIDECAR_DIR = Path(__file__).resolve().parent
 if str(SIDECAR_DIR) not in sys.path:
@@ -150,14 +150,14 @@ class CartesiaSynthesisTest(unittest.TestCase):
         self.assertEqual(body["error_class"], "local_configuration")
         self.assertNotIn(b"private transcript", response.body)
 
-    def test_synchronous_request_locks_timeouts_and_negotiates_wav(self) -> None:
+    def test_request_locks_timeouts_and_negotiates_wav(self) -> None:
         response = MagicMock(status_code=200, content=wav_bytes())
         response.headers = {"content-type": "audio/wav; charset=binary"}
         client = MagicMock()
-        client.__enter__.return_value = client
-        client.post.return_value = response
+        client.__aenter__.return_value = client
+        client.post = AsyncMock(return_value=response)
         fake_httpx = MagicMock()
-        fake_httpx.Client.return_value = client
+        fake_httpx.AsyncClient.return_value = client
         fake_httpx.Timeout.return_value = object()
         with patch.dict(os.environ, {"CARTESIA_API_KEY": " key "}, clear=False), patch.object(
             app, "import_module", return_value=fake_httpx
@@ -186,17 +186,18 @@ class CartesiaSynthesisTest(unittest.TestCase):
                     "sample_rate": 44100,
                 },
             },
+            extensions=ANY,
         )
-        client.__exit__.assert_called_once()
+        client.__aexit__.assert_called_once()
 
     def test_rejects_wrong_content_type_before_success(self) -> None:
         response = MagicMock(status_code=200, content=wav_bytes())
         response.headers = {"content-type": "audio/mpeg"}
         client = MagicMock()
-        client.__enter__.return_value = client
-        client.post.return_value = response
+        client.__aenter__.return_value = client
+        client.post = AsyncMock(return_value=response)
         fake_httpx = MagicMock()
-        fake_httpx.Client.return_value = client
+        fake_httpx.AsyncClient.return_value = client
         with patch.dict(os.environ, {"CARTESIA_API_KEY": "key"}, clear=False), patch.object(
             app, "import_module", return_value=fake_httpx
         ):

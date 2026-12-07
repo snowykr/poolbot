@@ -34,10 +34,13 @@ services/tts-server/
 - `gtts-ko` uses the streaming mode named `chunked_complete_ogg`; keep the Go client and README in sync when changing this.
 - `ffmpeg` with `libopus` is a runtime dependency, not a test-only dependency.
 - Provider failures are normalized into local exception/response shapes; keep HTTP status mapping covered by tests.
+- Every synthesis that holds a slot runs under one wall-clock budget, `TTS_SERVER_SYNTH_BUDGET_SECONDS` (default 20, all voices; keep it below the Go client's `TTS_SYNTH_TIMEOUT`). It covers the slot wait, every provider request, and `ffmpeg`, and the provider connection is closed when it runs out: gTTS through `GttsDeadlineSession`, Edge and Cartesia by cancelling the per-attempt event loop. A spent budget fails gTTS as a provider failure and Cartesia as the retryable `provider_unavailable` envelope with `upstream_status_class` `timeout`.
+- A full sidecar answers 503 with code `synth_capacity_exhausted` and `Retry-After`; Cartesia voices get the same code inside the Cartesia envelope. Keep `internal/tts/synth_client.go` in sync when changing either shape.
 
 ## ANTI-PATTERNS
 
-- Do not import heavy provider modules at test import time if the existing lazy import pattern is enough.
+- Do not import `edge_tts` or `httpx` at module import time; they stay lazy. `gtts`, `requests`, and `urllib3` load with `app.py` because the gTTS deadline transport is installed there.
+- Do not add a provider request that can outlive the synthesis budget; a blocked read must be interruptible, not just timed per operation.
 - Do not treat Edge and gTTS failures as identical unless the response contract says so.
 - Do not remove timing headers or audio probe fields without checking Go playback metrics.
 

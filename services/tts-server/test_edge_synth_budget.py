@@ -45,10 +45,10 @@ class ManualClock:
 class EdgeSynthBudgetTest(unittest.TestCase):
     def test_default_budget_leaves_margin_below_the_go_client_timeout(self) -> None:
         self.assertLess(
-            app.EDGE_SYNTH_BUDGET_SECONDS, GO_CLIENT_DEFAULT_SYNTH_TIMEOUT_SECONDS
+            app.SYNTH_BUDGET_SECONDS, GO_CLIENT_DEFAULT_SYNTH_TIMEOUT_SECONDS
         )
         self.assertLess(
-            app.EDGE_PROVIDER_TIMEOUT_SECONDS, app.EDGE_SYNTH_BUDGET_SECONDS
+            app.EDGE_PROVIDER_TIMEOUT_SECONDS, app.SYNTH_BUDGET_SECONDS
         )
 
     def test_stalled_edge_request_is_cancelled_at_the_provider_timeout(self) -> None:

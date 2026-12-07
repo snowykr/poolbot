@@ -25,7 +25,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from functools import partial
 from pathlib import Path
-from typing import TYPE_CHECKING, Final
+from typing import TYPE_CHECKING, Final, TypeVar
 
 from log_diagnostics import (
     error_class_for,
@@ -164,15 +164,15 @@ GTTS_TIMEOUT = (
 FFMPEG_TIMEOUT_SECONDS = resolve_float_env(
     "TTS_SERVER_FFMPEG_TIMEOUT_SECONDS", 15.0, min_exclusive=0.0
 )
-EDGE_SYNTH_BUDGET_SECONDS = resolve_float_env(
-    "TTS_SERVER_EDGE_SYNTH_BUDGET_SECONDS", 20.0, min_exclusive=0.0
+SYNTH_BUDGET_SECONDS = resolve_float_env(
+    "TTS_SERVER_SYNTH_BUDGET_SECONDS", 20.0, min_exclusive=0.0
 )
 SPENT_BUDGET_REQUEST_TIMEOUT_SECONDS = 0.001
 EDGE_PROVIDER_TIMEOUT_SECONDS = min(
     resolve_float_env(
         "TTS_SERVER_EDGE_PROVIDER_TIMEOUT_SECONDS", 10.0, min_exclusive=0.0
     ),
-    EDGE_SYNTH_BUDGET_SECONDS,
+    SYNTH_BUDGET_SECONDS,
 )
 GTTS_VOLUME_GAIN = volume_module.resolve_gtts_volume_gain(
     os.getenv("TTS_SERVER_GTTS_VOLUME_GAIN")
@@ -188,7 +188,7 @@ SYNTH_MAX_CONCURRENCY = max(
 SYNTH_SLOT_WAIT_MAX_BUDGET_SHARE = 0.25
 SYNTH_SLOT_WAIT_SECONDS = min(
     max(0.0, resolve_float_env("TTS_SERVER_SYNTH_SLOT_WAIT_SECONDS", 3.0)),
-    EDGE_SYNTH_BUDGET_SECONDS * SYNTH_SLOT_WAIT_MAX_BUDGET_SHARE,
+    SYNTH_BUDGET_SECONDS * SYNTH_SLOT_WAIT_MAX_BUDGET_SHARE,
 )
 SYNTH_CAPACITY_RETRY_AFTER_SECONDS = 1
 CARTESIA_API_URL = "https://api.cartesia.ai/tts/bytes"
@@ -205,6 +205,7 @@ CARTESIA_RATE_LIMIT_BACKOFF_STREAK_AT_MAX = 1 + math.ceil(
     )
 )
 CARTESIA_TIMEOUT = (10.0, 30.0, 30.0, 5.0)
+CARTESIA_CONNECTED_TRACE_EVENT: Final = "connection.connect_tcp.complete"
 DEFAULT_HOST = "0.0.0.0"
 DEFAULT_PORT = 8080
 MIN_SPEED = 0.8
@@ -1205,11 +1206,14 @@ def transcode_mp3_bytes(
         ) from exc
 
 
+ProviderAnswer = TypeVar("ProviderAnswer")
+
+
 class ResolverSaturatedError(asyncio.TimeoutError):
     pass
 
 
-class EdgeResolverExecutor(ThreadPoolExecutor):
+class ResolverExecutor(ThreadPoolExecutor):
     def __init__(self, max_workers: int, queue_capacity: int) -> None:
         super().__init__(max_workers=max_workers)
         self._bound = max_workers
@@ -1240,7 +1244,7 @@ class EdgeResolverExecutor(ThreadPoolExecutor):
                 self._started += 1
                 threading.Thread(
                     target=self._run_lookups,
-                    name=f"tts-edge-resolver-{self._started}",
+                    name=f"tts-resolver-{self._started}",
                     daemon=True,
                 ).start()
             self._work.notify()
@@ -1281,19 +1285,20 @@ class EdgeResolverExecutor(ThreadPoolExecutor):
                     self._busy -= 1
 
 
-EDGE_RESOLVER_QUEUE_CAPACITY = max(1, SYNTH_MAX_CONCURRENCY // 4)
-edge_resolver_executor = EdgeResolverExecutor(
-    SYNTH_MAX_CONCURRENCY, EDGE_RESOLVER_QUEUE_CAPACITY
+RESOLVER_QUEUE_CAPACITY = max(1, SYNTH_MAX_CONCURRENCY // 4)
+resolver_executor = ResolverExecutor(
+    SYNTH_MAX_CONCURRENCY, RESOLVER_QUEUE_CAPACITY
 )
 
 
 def run_without_joining_executor_threads(
-    request: Coroutine[object, object, None], timeout_seconds: float
-) -> None:
+    request: Coroutine[object, object, ProviderAnswer],
+    timeout_seconds: float | None,
+) -> ProviderAnswer:
     loop = asyncio.new_event_loop()
-    loop.set_default_executor(edge_resolver_executor)
+    loop.set_default_executor(resolver_executor)
     try:
-        loop.run_until_complete(asyncio.wait_for(request, timeout_seconds))
+        return loop.run_until_complete(asyncio.wait_for(request, timeout_seconds))
     finally:
         try:
             abandoned = asyncio.all_tasks(loop)
@@ -1835,18 +1840,36 @@ def synthesize_audio(
             "container": "wav", "encoding": "pcm_s16le", "sample_rate": 44100,
         },
     }
+    async def request_audio() -> object:
+        connections: list[object] = []
+
+        async def remember_connection(event: str, info: Mapping[str, object]) -> None:
+            if event == CARTESIA_CONNECTED_TRACE_EVENT:
+                connections.append(info["return_value"])
+
+        try:
+            async with httpx.AsyncClient(timeout=timeout) as client:
+                return await client.post(
+                    CARTESIA_API_URL,
+                    headers={
+                        "Authorization": f"Bearer {api_key}",
+                        "Cartesia-Version": CARTESIA_API_VERSION,
+                        "Accept": MEDIA_TYPE_WAV,
+                    },
+                    json=payload,
+                    extensions={"trace": remember_connection},
+                )
+        finally:
+            for connection in connections:
+                await connection.aclose()
+
+    remaining_seconds = remaining_budget_seconds()
     try:
-        with httpx.Client(timeout=timeout) as client:
-            response = client.post(
-                CARTESIA_API_URL,
-                headers={
-                    "Authorization": f"Bearer {api_key}",
-                    "Cartesia-Version": CARTESIA_API_VERSION,
-                    "Accept": MEDIA_TYPE_WAV,
-                },
-                json=payload,
-            )
-    except httpx.TimeoutException as exc:
+        response = run_without_joining_executor_threads(
+            request_audio(),
+            None if math.isinf(remaining_seconds) else remaining_seconds,
+        )
+    except (asyncio.TimeoutError, httpx.TimeoutException) as exc:
         raise CartesiaProviderError(
             "provider_unavailable", "cartesia provider is unavailable",
             retryable=True, upstream_status_class="timeout", error_class="provider_unavailable",
@@ -1937,14 +1960,13 @@ async def run_synthesis(
     content_type: str,
     budget: SynthBudget | None = None,
 ) -> SynthesizeResult:
-    request_budget = budget
-    if request_budget is None and voice_key in EDGE_VOICE_KEYS:
-        request_budget = SynthBudget(EDGE_SYNTH_BUDGET_SECONDS)
-    slot_wait_seconds = SYNTH_SLOT_WAIT_SECONDS
-    if request_budget is not None:
-        slot_wait_seconds = min(slot_wait_seconds, request_budget.remaining())
+    request_budget = (
+        budget if budget is not None else SynthBudget(SYNTH_BUDGET_SECONDS)
+    )
     slots = synth_slots
-    if not await slots.acquire(slot_wait_seconds):
+    if not await slots.acquire(
+        min(SYNTH_SLOT_WAIT_SECONDS, request_budget.remaining())
+    ):
         raise SynthCapacityError("synthesis capacity exhausted")
 
     def synthesize_within_budget() -> SynthesizeResult:
