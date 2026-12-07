@@ -164,7 +164,7 @@ func TestInactiveOwnerInBackoffExitsWhenTheConfigIsReplacedOrStopped(t *testing.
 		{
 			name: "config command re-run",
 			supersede: func(b *Bot) error {
-				return b.applyAutoCleanupConfigTarget(target, CleanupModeInactive, 2*day)
+				return b.applyAutoCleanupConfigTarget(t.Context(), target, CleanupModeInactive, 2*day)
 			},
 			wantGeneration: 4,
 		},
@@ -395,7 +395,7 @@ func TestTimerQueueRecoveryInBackoffRescansAtOnceUnderAReplacedConfig(t *testing
 			b.launchTimerStartupRestore(target.GuildID, target.ID, 0)
 			harness.backoffs.awaitStart(t)
 
-			if err := b.applyAutoCleanupConfigTarget(target, CleanupModeTimer, wantScan.interval); err != nil {
+			if err := b.applyAutoCleanupConfigTarget(t.Context(), target, CleanupModeTimer, wantScan.interval); err != nil {
 				t.Fatalf("applyAutoCleanupConfigTarget returned error: %v", err)
 			}
 
@@ -414,7 +414,7 @@ func TestTimerQueueRecoverySkipsTheBackoffWhenTheConfigIsReplacedDuringTheDenied
 	target := cleanupChannelTarget{GuildID: "guild-1", ID: "channel-1", Name: "timer-room"}
 	wantScan := timerConfigScan{interval: 300, generation: 5}
 	harness := newTimerBackoffSupersessionHarness(t, missingAccessError(), func(b *Bot) {
-		if err := b.applyAutoCleanupConfigTarget(target, CleanupModeTimer, wantScan.interval); err != nil {
+		if err := b.applyAutoCleanupConfigTarget(t.Context(), target, CleanupModeTimer, wantScan.interval); err != nil {
 			t.Errorf("applyAutoCleanupConfigTarget returned error: %v", err)
 		}
 	})
@@ -457,7 +457,7 @@ func TestTimerQueueRecoveryKeepsOneBackoffOwnerAcrossRepeatedConfigReplacements(
 	harness.backoffs.awaitStart(t)
 
 	for replacement := 1; replacement <= replacements; replacement++ {
-		if err := b.applyAutoCleanupConfigTarget(target, CleanupModeTimer, 300+60*replacement); err != nil {
+		if err := b.applyAutoCleanupConfigTarget(t.Context(), target, CleanupModeTimer, 300+60*replacement); err != nil {
 			t.Fatalf("applyAutoCleanupConfigTarget returned error: %v", err)
 		}
 
