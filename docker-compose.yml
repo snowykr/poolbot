@@ -59,6 +59,8 @@ services:
     env_file:
       - .env
     environment:
+      # Keep the root .env for bot tokens, but never forward the Cartesia credential.
+      - CARTESIA_API_KEY=
       - TZ=${TZ:-Asia/Seoul}
       - DATABASE_HOST=poolbot_postgresql
       - DATABASE_PORT=${DATABASE_PORT:-5432}
