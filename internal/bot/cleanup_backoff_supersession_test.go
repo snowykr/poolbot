@@ -497,7 +497,7 @@ func TestTimerQueueRecoveryDiscardsAnUnrecordedDenialAfterConfigReplacement(t *t
 
 	b.launchTimerStartupRestore(target.GuildID, target.ID, 0)
 	harness.backoffs.awaitStart(t)
-	if err := b.applyAutoCleanupConfigTarget(target, CleanupModeTimer, wantScan.interval); err != nil {
+	if err := b.applyAutoCleanupConfigTarget(t.Context(), target, CleanupModeTimer, wantScan.interval); err != nil {
 		t.Fatalf("applyAutoCleanupConfigTarget returned error: %v", err)
 	}
 	if scan := harness.awaitScan(t); scan != wantScan {

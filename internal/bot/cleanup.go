@@ -2047,7 +2047,52 @@ func (b *Bot) deleteMessagesDetailedTarget(channel cleanupChannelTarget, message
 	return report.results
 }
 
+// A nil dispatch keeps the existing unscoped REST behavior.
+type cleanupMessageDispatch struct {
+	ctx         context.Context
+	checkPolicy func() (bool, error)
+}
+
+type cleanupMessageDispatchRejected struct {
+	cause error
+}
+
+func (e *cleanupMessageDispatchRejected) Error() string {
+	if e.cause != nil {
+		return fmt.Sprintf("cleanup message dispatch rejected: %v", e.cause)
+	}
+	return "cleanup message dispatch rejected: timer policy changed"
+}
+
+func (e *cleanupMessageDispatchRejected) Unwrap() error { return e.cause }
+
+func (d *cleanupMessageDispatch) validate() error {
+	if d == nil {
+		return nil
+	}
+	matches, err := d.checkPolicy()
+	if err != nil || !matches {
+		return &cleanupMessageDispatchRejected{cause: err}
+	}
+	return nil
+}
+
+func (d *cleanupMessageDispatch) interruption(err error) error {
+	if d == nil || err == nil {
+		return nil
+	}
+	if ctxErr := d.ctx.Err(); ctxErr != nil {
+		return ctxErr
+	}
+	var rejected *cleanupMessageDispatchRejected
+	if stdErrors.As(err, &rejected) {
+		return err
+	}
+	return nil
+}
+
 type singleMessageDeletePolicy struct {
+	dispatch            *cleanupMessageDispatch
 	continueBefore      func(messageID string) (bool, error)
 	stopAfterFailure    bool
 	needsManageMessages func(messageID string) bool
@@ -2097,7 +2142,10 @@ func (b *Bot) executeMessageDeletesContext(ctx context.Context, channel cleanupC
 			continue
 		}
 
-		err := b.bulkDeleteMessagesTarget(channel, chunk)
+		err := b.bulkDeleteMessagesTarget(singles.dispatch, channel, chunk)
+		if interrupted := singles.dispatch.interruption(err); interrupted != nil {
+			return report, interrupted
+		}
 		if err == nil {
 			for _, messageID := range chunk {
 				report.results = append(report.results, messageDeleteResult{messageID: messageID, outcome: messageDeleteOutcomeDeleted})
@@ -2150,7 +2198,11 @@ func (b *Bot) executeMessageDeletesContext(ctx context.Context, channel cleanupC
 		if err := ctx.Err(); err != nil {
 			return report, err
 		}
-		result := b.deleteSingleMessageDetailedTarget(channel, messageID)
+		err := b.deleteSingleMessageTarget(singles.dispatch, channel, messageID)
+		if interrupted := singles.dispatch.interruption(err); interrupted != nil {
+			return report, interrupted
+		}
+		result := messageDeleteResultForError(messageID, err)
 		report.results = append(report.results, result)
 		if result.outcome != messageDeleteOutcomeRetry && result.outcome != messageDeleteOutcomeFailed {
 			continue
@@ -2220,20 +2272,31 @@ func deleteFailureMakesChannelUnusable(err error, stopOnBareForbidden bool) bool
 	return stopOnBareForbidden && !info.hasAPICode && info.statusCodeIs(http.StatusForbidden)
 }
 
-func (b *Bot) deleteSingleMessageDetailedTarget(channel cleanupChannelTarget, messageID string) messageDeleteResult {
-	var err error
-	if b.deleteSingleMessageTargetFn != nil {
-		err = b.deleteSingleMessageTargetFn(channel, messageID)
-	} else if b.deleteSingleMessageFn != nil {
-		err = b.deleteSingleMessageFn(channel.ID, messageID)
-	} else {
-		runtime, runtimeErr := b.ownedDiscordRuntimeOrError()
-		if runtimeErr != nil {
-			err = runtimeErr
-		} else {
-			err = runtime.ChannelMessageDelete(channel.ID, messageID)
+func (b *Bot) deleteSingleMessageTarget(dispatch *cleanupMessageDispatch, channel cleanupChannelTarget, messageID string) error {
+	if b.deleteSingleMessageTargetFn != nil || b.deleteSingleMessageFn != nil {
+		if err := dispatch.validate(); err != nil {
+			return err
 		}
+		if b.deleteSingleMessageTargetFn != nil {
+			return b.deleteSingleMessageTargetFn(channel, messageID)
+		}
+		return b.deleteSingleMessageFn(channel.ID, messageID)
 	}
+	if dispatch != nil {
+		runtime, err := b.ownedGuardedCleanupMessageRuntime()
+		if err != nil {
+			return err
+		}
+		return runtime.channelMessageDeleteWithDispatch(dispatch, channel.ID, messageID)
+	}
+	runtime, err := b.ownedDiscordRuntimeOrError()
+	if err != nil {
+		return err
+	}
+	return runtime.ChannelMessageDelete(channel.ID, messageID)
+}
+
+func messageDeleteResultForError(messageID string, err error) messageDeleteResult {
 	if err == nil {
 		return messageDeleteResult{messageID: messageID, outcome: messageDeleteOutcomeDeleted}
 	}

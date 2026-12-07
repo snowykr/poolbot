@@ -41,6 +41,28 @@ type discordFreshCleanupPermissionsRuntime interface {
 	FreshCleanupReactivationPermissions(ctx context.Context, guildID, channelID, memberID string, memberRoleIDs []string) (botPermissions int64, memberHasNamedCleanupRole bool, err error)
 }
 
+type discordGuardedCleanupMessageRuntime interface {
+	channelMessagesWithDispatch(dispatch *cleanupMessageDispatch, channelID string, limit int, beforeID, afterID, aroundID string) ([]*discordMessage, error)
+	channelMessageDeleteWithDispatch(dispatch *cleanupMessageDispatch, channelID, messageID string) error
+	channelMessagesBulkDeleteWithDispatch(dispatch *cleanupMessageDispatch, channelID string, messageIDs []string) error
+}
+
+func (d *cleanupMessageDispatch) sendREST(send func(...disgorest.RequestOpt) error) error {
+	if d == nil {
+		return send()
+	}
+	var rejected error
+	err := send(disgorest.WithCtx(d.ctx), disgorest.WithCheck(func() bool {
+		// disgo runs this after rate-limit waiting, including on each internal retry.
+		rejected = d.validate()
+		return rejected == nil
+	}))
+	if rejected != nil {
+		return rejected
+	}
+	return err
+}
+
 type disgoRuntime struct {
 	client *disgobot.Client
 }
@@ -266,7 +288,7 @@ func (r *disgoRuntime) FreshCleanupReactivationPermissions(ctx context.Context, 
 		return 0, false, fmt.Errorf("fetch cleanup guild: %w", err)
 	}
 	if guild == nil || guild.ID != gID || guild.OwnerID == 0 {
-		return 0, false, fmt.Errorf("Discord returned an invalid cleanup guild")
+		return 0, false, fmt.Errorf("invalid cleanup guild returned by Discord")
 	}
 
 	// The disgo calculator uses its caches for guild ownership and role permissions.
@@ -286,15 +308,15 @@ func (r *disgoRuntime) FreshCleanupReactivationPermissions(ctx context.Context, 
 	}
 	for _, role := range roles {
 		if role.ID == 0 || (role.GuildID != nil && *role.GuildID != gID) || role.Permissions == nil || *role.Permissions < 0 || role.Name == "" {
-			return 0, false, fmt.Errorf("Discord returned an invalid cleanup guild role")
+			return 0, false, fmt.Errorf("invalid cleanup guild role returned by Discord")
 		}
 		if _, duplicate := proof.Role(gID, role.ID); duplicate {
-			return 0, false, fmt.Errorf("Discord returned duplicate cleanup guild roles")
+			return 0, false, fmt.Errorf("duplicate cleanup guild roles returned by Discord")
 		}
 		proof.AddRole(disgodiscord.Role{ID: role.ID, GuildID: gID, Name: role.Name, Permissions: *role.Permissions})
 	}
 	if _, ok := proof.Role(gID, gID); !ok {
-		return 0, false, fmt.Errorf("Discord did not return the cleanup guild's everyone role")
+		return 0, false, fmt.Errorf("missing everyone role in Discord cleanup guild response")
 	}
 
 	botMember, err := freshCleanupMember(rest, opts, proof, gID, self.ID)
@@ -302,7 +324,7 @@ func (r *disgoRuntime) FreshCleanupReactivationPermissions(ctx context.Context, 
 		return 0, false, err
 	}
 	if !botMember.User.Bot {
-		return 0, false, fmt.Errorf("Discord returned a non-bot member for the authenticated bot")
+		return 0, false, fmt.Errorf("non-bot member returned for the authenticated bot")
 	}
 	if callerID != 0 {
 		caller, err := freshCleanupMember(rest, opts, proof, gID, callerID)
@@ -357,16 +379,16 @@ func freshCleanupTextChannel(rest disgorest.Client, opts disgorest.RequestOpt, g
 		return channel, fmt.Errorf("decode cleanup channel: %w", err)
 	}
 	if response.Type == nil || *response.Type != disgodiscord.ChannelTypeGuildText || response.Overwrites == nil {
-		return channel, fmt.Errorf("Discord did not return a complete cleanup text channel")
+		return channel, fmt.Errorf("incomplete cleanup text channel returned by Discord")
 	}
 	seen := make(map[snowflake.ID]struct{}, len(response.Overwrites))
 	for _, overwrite := range response.Overwrites {
 		if overwrite.ID == 0 || overwrite.Type == nil || (*overwrite.Type != disgodiscord.PermissionOverwriteTypeRole && *overwrite.Type != disgodiscord.PermissionOverwriteTypeMember) ||
 			overwrite.Allow == nil || overwrite.Deny == nil || *overwrite.Allow < 0 || *overwrite.Deny < 0 {
-			return channel, fmt.Errorf("Discord returned an invalid cleanup channel overwrite")
+			return channel, fmt.Errorf("invalid cleanup channel overwrite returned by Discord")
 		}
 		if _, duplicate := seen[overwrite.ID]; duplicate {
-			return channel, fmt.Errorf("Discord returned duplicate cleanup channel overwrites")
+			return channel, fmt.Errorf("duplicate cleanup channel overwrites returned by Discord")
 		}
 		seen[overwrite.ID] = struct{}{}
 	}
@@ -374,7 +396,7 @@ func freshCleanupTextChannel(rest disgorest.Client, opts disgorest.RequestOpt, g
 		return channel, fmt.Errorf("decode cleanup text channel: %w", err)
 	}
 	if channel.GuildID() != guildID || channel.ID() != channelID {
-		return channel, fmt.Errorf("Discord returned a different cleanup channel or guild")
+		return channel, fmt.Errorf("mismatched cleanup channel or guild returned by Discord")
 	}
 	return channel, nil
 }
@@ -389,11 +411,11 @@ func freshCleanupMember(rest disgorest.Client, opts disgorest.RequestOpt, roles 
 	}
 	member := response.Member
 	if member.User.ID != userID || (response.GuildID != nil && *response.GuildID != guildID) || member.RoleIDs == nil {
-		return disgodiscord.Member{}, fmt.Errorf("Discord returned an incomplete or mismatched cleanup guild member")
+		return disgodiscord.Member{}, fmt.Errorf("incomplete or mismatched cleanup guild member returned by Discord")
 	}
 	for _, roleID := range member.RoleIDs {
 		if _, ok := roles.Role(guildID, roleID); !ok {
-			return disgodiscord.Member{}, fmt.Errorf("Discord did not return a member's cleanup guild role")
+			return disgodiscord.Member{}, fmt.Errorf("missing member role in Discord cleanup guild response")
 		}
 	}
 	member.GuildID = guildID
@@ -439,6 +461,10 @@ func (r *disgoRuntime) GuildMemberRoleRemove(guildID, userID, roleID string) err
 }
 
 func (r *disgoRuntime) ChannelMessages(channelID string, limit int, beforeID, afterID, aroundID string) ([]*discordMessage, error) {
+	return r.channelMessagesWithDispatch(nil, channelID, limit, beforeID, afterID, aroundID)
+}
+
+func (r *disgoRuntime) channelMessagesWithDispatch(dispatch *cleanupMessageDispatch, channelID string, limit int, beforeID, afterID, aroundID string) ([]*discordMessage, error) {
 	cID, err := parseDisgoSnowflake(channelID)
 	if err != nil {
 		return nil, err
@@ -458,7 +484,12 @@ func (r *disgoRuntime) ChannelMessages(channelID string, limit int, beforeID, af
 	if r == nil || r.client == nil || r.client.Rest == nil {
 		return nil, fmt.Errorf("disgo rest is unavailable")
 	}
-	messages, err := r.client.Rest.GetMessages(cID, around, before, after, limit)
+	var messages []disgodiscord.Message
+	err = dispatch.sendREST(func(opts ...disgorest.RequestOpt) error {
+		var err error
+		messages, err = r.client.Rest.GetMessages(cID, around, before, after, limit, opts...)
+		return err
+	})
 	if err != nil {
 		return nil, err
 	}
@@ -523,6 +554,10 @@ func (r *disgoRuntime) ClassifyMessageRESTError(err error) discordMessageRESTErr
 }
 
 func (r *disgoRuntime) ChannelMessageDelete(channelID, messageID string) error {
+	return r.channelMessageDeleteWithDispatch(nil, channelID, messageID)
+}
+
+func (r *disgoRuntime) channelMessageDeleteWithDispatch(dispatch *cleanupMessageDispatch, channelID, messageID string) error {
 	cID, err := parseDisgoSnowflake(channelID)
 	if err != nil {
 		return err
@@ -534,10 +569,16 @@ func (r *disgoRuntime) ChannelMessageDelete(channelID, messageID string) error {
 	if r == nil || r.client == nil || r.client.Rest == nil {
 		return fmt.Errorf("disgo rest is unavailable")
 	}
-	return r.client.Rest.DeleteMessage(cID, mID)
+	return dispatch.sendREST(func(opts ...disgorest.RequestOpt) error {
+		return r.client.Rest.DeleteMessage(cID, mID, opts...)
+	})
 }
 
 func (r *disgoRuntime) ChannelMessagesBulkDelete(channelID string, messageIDs []string) error {
+	return r.channelMessagesBulkDeleteWithDispatch(nil, channelID, messageIDs)
+}
+
+func (r *disgoRuntime) channelMessagesBulkDeleteWithDispatch(dispatch *cleanupMessageDispatch, channelID string, messageIDs []string) error {
 	cID, err := parseDisgoSnowflake(channelID)
 	if err != nil {
 		return err
@@ -553,7 +594,9 @@ func (r *disgoRuntime) ChannelMessagesBulkDelete(channelID string, messageIDs []
 	if r == nil || r.client == nil || r.client.Rest == nil {
 		return fmt.Errorf("disgo rest is unavailable")
 	}
-	return r.client.Rest.BulkDeleteMessages(cID, ids)
+	return dispatch.sendREST(func(opts ...disgorest.RequestOpt) error {
+		return r.client.Rest.BulkDeleteMessages(cID, ids, opts...)
+	})
 }
 
 func parseDisgoSnowflake(value string) (snowflake.ID, error) {

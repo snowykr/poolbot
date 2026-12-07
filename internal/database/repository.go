@@ -52,10 +52,15 @@ const channelConfigColumns = `id, guild_id, channel_id, enabled, option, interva
 
 // GetChannelConfig returns the stored cleanup configuration for a channel.
 func (d *Database) GetChannelConfig(guildID, channelID string) (*models.Channel, error) {
+	return d.GetChannelConfigContext(context.Background(), guildID, channelID)
+}
+
+// GetChannelConfigContext reads the stored cleanup configuration with caller cancellation.
+func (d *Database) GetChannelConfigContext(ctx context.Context, guildID, channelID string) (*models.Channel, error) {
 	query := `SELECT ` + channelConfigColumns + ` FROM channels WHERE guild_id = $1 AND channel_id = $2`
 
 	var ch models.Channel
-	if err := scanChannel(d.db.QueryRow(query, guildID, channelID), &ch); err != nil {
+	if err := scanChannel(d.db.QueryRowContext(ctx, query, guildID, channelID), &ch); err != nil {
 		if err == sql.ErrNoRows {
 			return nil, nil
 		}
@@ -203,8 +208,13 @@ func (d *Database) ReplaceChannelConfig(ctx context.Context, config *models.Chan
 
 	option := strings.TrimSpace(strings.ToLower(config.Option))
 	normalizedNow := normalizeLastActivityTimestamp(now)
+	tx, err := d.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("begin channel config replacement: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
 	if !config.Enabled || option == "off" {
-		if _, err := d.db.ExecContext(ctx,
+		if _, err := tx.ExecContext(ctx,
 			`DELETE FROM channels WHERE guild_id = $1 AND channel_id = $2`,
 			config.GuildID,
 			config.ChannelID,
@@ -212,7 +222,7 @@ func (d *Database) ReplaceChannelConfig(ctx context.Context, config *models.Chan
 			return fmt.Errorf("failed to replace channel config: %w", err)
 		}
 
-		return nil
+		return tx.Commit()
 	}
 
 	var lastActivity *time.Time
@@ -254,7 +264,7 @@ func (d *Database) ReplaceChannelConfig(ctx context.Context, config *models.Chan
 	`
 
 	var generation int64
-	if err := d.db.QueryRowContext(ctx, query,
+	if err := tx.QueryRowContext(ctx, query,
 		config.GuildID,
 		config.ChannelID,
 		true,
@@ -268,6 +278,9 @@ func (d *Database) ReplaceChannelConfig(ctx context.Context, config *models.Chan
 		return fmt.Errorf("failed to replace channel config: %w", err)
 	}
 
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit channel config replacement: %w", err)
+	}
 	config.ConfigGeneration = int64Ptr(generation)
 
 	return nil
@@ -409,8 +422,16 @@ func (d *Database) RemoveTimerConfigIfMatchesAndInvalidateMessageExpiries(guildI
 	if expectedConfigGeneration < 1 {
 		expectedConfigGeneration = 1
 	}
+	return d.removeTimerConfigIfMatchesAndInvalidateMessageExpiries(context.Background(), guildID, channelID, expectedInterval, expectedConfigGeneration, nil)
+}
 
-	tx, err := d.db.Begin()
+// RemoveTimerPolicyIfMatchesAndInvalidateMessageExpiries also requires the exact policy revision.
+func (d *Database) RemoveTimerPolicyIfMatchesAndInvalidateMessageExpiries(ctx context.Context, guildID, channelID string, expectedInterval int, expectedConfigGeneration, expectedPolicyRevision int64) (bool, error) {
+	return d.removeTimerConfigIfMatchesAndInvalidateMessageExpiries(ctx, guildID, channelID, expectedInterval, expectedConfigGeneration, &expectedPolicyRevision)
+}
+
+func (d *Database) removeTimerConfigIfMatchesAndInvalidateMessageExpiries(ctx context.Context, guildID, channelID string, expectedInterval int, expectedConfigGeneration int64, expectedPolicyRevision *int64) (bool, error) {
+	tx, err := d.db.BeginTx(ctx, nil)
 	if err != nil {
 		return false, fmt.Errorf("failed to begin atomic timer config remove and expiry invalidation transaction: %w", err)
 	}
@@ -421,13 +442,13 @@ func (d *Database) RemoveTimerConfigIfMatchesAndInvalidateMessageExpiries(guildI
 		}
 	}()
 
-	result, err := tx.Exec(
-		`DELETE FROM channels WHERE guild_id = $1 AND channel_id = $2 AND enabled = true AND LOWER(TRIM(option)) = 'timer' AND interval = $3 AND config_generation = $4`,
-		guildID,
-		channelID,
-		expectedInterval,
-		expectedConfigGeneration,
-	)
+	result, err := tx.ExecContext(ctx, `
+		DELETE FROM channels
+		WHERE guild_id = $1 AND channel_id = $2
+		  AND enabled = true AND LOWER(TRIM(option)) = 'timer'
+		  AND interval = $3 AND config_generation = $4
+		  AND ($5::bigint IS NULL OR policy_revision = $5)
+	`, guildID, channelID, expectedInterval, expectedConfigGeneration, expectedPolicyRevision)
 	if err != nil {
 		return false, fmt.Errorf("failed to atomically remove matching timer config: %w", err)
 	}
@@ -439,7 +460,7 @@ func (d *Database) RemoveTimerConfigIfMatchesAndInvalidateMessageExpiries(guildI
 		return false, nil
 	}
 
-	result, err = tx.Exec(`DELETE FROM message_expiries WHERE guild_id = $1 AND channel_id = $2 AND source <> 'music_url_notice'`, guildID, channelID)
+	result, err = tx.ExecContext(ctx, `DELETE FROM message_expiries WHERE guild_id = $1 AND channel_id = $2 AND source <> 'music_url_notice'`, guildID, channelID)
 	if err != nil {
 		return false, fmt.Errorf("failed to atomically invalidate message expiries for matching timer config: %w", err)
 	}
@@ -1644,23 +1665,30 @@ func (d *Database) InsertMissingMessageExpiry(expiry *models.MessageExpiry) (boo
 // It returns true only when it inserts a new row or refreshes an existing failed/stale row. It returns false
 // when the live timer config no longer matches or when the existing row is already current and unchanged.
 func (d *Database) EnsureMessageExpiryIfTimerConfigMatches(expiry *models.MessageExpiry, expectedInterval int, expectedConfigGeneration int64) (bool, error) {
+	return d.ensureMessageExpiryIfTimerConfigMatches(context.Background(), expiry, expectedInterval, expectedConfigGeneration, nil)
+}
+
+// EnsureMessageExpiryIfTimerPolicyMatches also requires the exact policy revision.
+func (d *Database) EnsureMessageExpiryIfTimerPolicyMatches(ctx context.Context, expiry *models.MessageExpiry, expectedInterval int, expectedConfigGeneration, expectedPolicyRevision int64) (bool, error) {
+	return d.ensureMessageExpiryIfTimerConfigMatches(ctx, expiry, expectedInterval, expectedConfigGeneration, &expectedPolicyRevision)
+}
+
+func (d *Database) ensureMessageExpiryIfTimerConfigMatches(ctx context.Context, expiry *models.MessageExpiry, expectedInterval int, expectedConfigGeneration int64, expectedPolicyRevision *int64) (bool, error) {
 	if expiry == nil {
 		return false, fmt.Errorf("message expiry is nil")
 	}
-	normalizedExpiryGeneration := expiry.ConfigGeneration
-	if normalizedExpiryGeneration < 1 {
-		normalizedExpiryGeneration = 1
+	expiryGeneration := expiry.ConfigGeneration
+	if expectedPolicyRevision == nil {
+		expiryGeneration = max(expiryGeneration, 1)
+		expectedConfigGeneration = max(expectedConfigGeneration, 1)
 	}
-	if expectedConfigGeneration < 1 {
-		expectedConfigGeneration = 1
-	}
-	if normalizedExpiryGeneration != expectedConfigGeneration {
-		return false, fmt.Errorf("message expiry config generation %d does not match expected timer config generation %d", normalizedExpiryGeneration, expectedConfigGeneration)
+	if expiryGeneration != expectedConfigGeneration {
+		return false, fmt.Errorf("message expiry config generation %d does not match expected timer config generation %d", expiryGeneration, expectedConfigGeneration)
 	}
 
-	// Share the channel lock before writing the expiry, so reactivation either requeues
-	// this write or makes the old timer generation fail the match below.
-	result, err := d.db.Exec(`
+	// Lock the matching channel before writing the expiry, so reactivation either requeues
+	// this write or makes the old snapshot fail the match below.
+	result, err := d.db.ExecContext(ctx, `
 		WITH timer_config AS (
 			SELECT 1
 			FROM channels
@@ -1670,6 +1698,7 @@ func (d *Database) EnsureMessageExpiryIfTimerConfigMatches(expiry *models.Messag
 			  AND LOWER(TRIM(option)) = 'timer'
 			  AND interval = $9
 			  AND config_generation = $10
+			  AND ($11::bigint IS NULL OR policy_revision = $11)
 			FOR SHARE
 		)
 		INSERT INTO message_expiries (
@@ -1718,9 +1747,10 @@ func (d *Database) EnsureMessageExpiryIfTimerConfigMatches(expiry *models.Messag
 		expiry.CreatedAt,
 		expiry.ExpiresAt,
 		expiry.AvailableAt,
-		normalizedExpiryGeneration,
+		expiryGeneration,
 		expectedInterval,
 		expectedConfigGeneration,
+		expectedPolicyRevision,
 	)
 	if err != nil {
 		return false, fmt.Errorf("failed to ensure guarded message expiry: %w", err)

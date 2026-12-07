@@ -43,6 +43,7 @@ type targetChannelCommandFixture struct {
 	leaf                string
 	channelOption       string
 	deleteOption        string
+	deleteTime          string
 	invokingPermissions disgodiscord.Permissions
 	memberRoleName      string
 	resolved            *targetChannelResolvedFixture
@@ -66,9 +67,13 @@ func (f targetChannelCommandFixture) event(t *testing.T) *disgoevents.Applicatio
 		leafOptions = append(leafOptions, map[string]any{"name": "채널", "type": 7, "value": f.channelOption})
 	}
 	if f.deleteOption != "" {
+		deleteTime := f.deleteTime
+		if deleteTime == "" {
+			deleteTime = "5분"
+		}
 		leafOptions = append(leafOptions,
 			map[string]any{"name": "옵션", "type": 3, "value": f.deleteOption},
-			map[string]any{"name": "시간", "type": 3, "value": "5분"},
+			map[string]any{"name": "시간", "type": 3, "value": deleteTime},
 		)
 	}
 	data := map[string]any{
@@ -238,6 +243,7 @@ func TestDeleteCommandsEvaluatePermissionOnTargetChannel(t *testing.T) {
 		name            string
 		fixture         targetChannelCommandFixture
 		acceptedFor     string
+		deferredReject  bool
 		wantAppLookups  int
 		wantTitle       string
 		wantDescription string
@@ -346,6 +352,7 @@ func TestDeleteCommandsEvaluatePermissionOnTargetChannel(t *testing.T) {
 				invokingPermissions: targetChannelTestManageMessages,
 				resolved:            sameGuildTarget(targetChannelTestManageMessages, disgodiscord.PermissionViewChannel),
 			},
+			deferredReject:  true,
 			wantTitle:       "❌ 권한 없음",
 			wantDescription: "봇에 대상 채널의 메시지 기록 보기, 메시지 관리 권한이 없어 메시지를 삭제할 수 없습니다.",
 		},
@@ -426,6 +433,13 @@ func TestDeleteCommandsEvaluatePermissionOnTargetChannel(t *testing.T) {
 			}
 			if tt.acceptedFor != "" {
 				outcome.requireAcceptedFor(t, tt.acceptedFor)
+				return
+			}
+			if tt.deferredReject {
+				outcome.requireDeferred(t)
+				if outcome.title != tt.wantTitle || outcome.description != tt.wantDescription || len(outcome.lookedUpChannelIDs) != 0 {
+					t.Fatalf("expected deferred permission rejection before channel lookup: %+v", outcome)
+				}
 				return
 			}
 			outcome.requireRejected(t, tt.wantTitle, tt.wantDescription)
@@ -795,14 +809,13 @@ func TestCleanupSetupPermissionCancellationPreventsWrites(t *testing.T) {
 				case "channel lookup":
 					close(started)
 					<-release
-				case "permission resolution":
-					t.Error("cancelled permission lookup continued into command channel lookup")
+				case "permission resolution", "previous config snapshot":
+					t.Error("cancelled permission or policy lookup continued into command channel lookup")
 				}
 				return &discordChannel{ID: channelID, GuildID: targetChannelTestGuildID, Name: "target", Type: discordChannelTypeGuildText}, nil
 			}
 			b.getChannelConfigFn = func(guildID, channelID string) (*models.Channel, error) {
 				if blockedAt != "previous config snapshot" {
-					t.Error("cancelled Discord lookup continued into previous config lookup")
 					return nil, nil
 				}
 				close(started)

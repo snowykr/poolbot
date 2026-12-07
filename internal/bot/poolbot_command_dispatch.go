@@ -26,15 +26,25 @@ func (b *Bot) handlePoolBotCommandInvocationHandle(handle commandInteractionHand
 
 	switch invocation.PrimaryName {
 	case "삭제":
-		explicitSetup := invocation.LeafName == "설정" && target.explicit
-		// Only an interaction's zero mask is ambiguous. A successful lookup can prove zero.
-		if explicitSetup && target.resolved.AppPermissions == 0 {
-			if len(permissionCtx.MemberRoleIDs) == 0 && !b.checkUserPermissionsContext(permissionCtx) {
-				b.respondWithEmbedHandle(handle, "❌ 권한 없음", deleteCommandDeniedMessage, 0xED4245, true)
+		var req deleteCommandRequest
+		var parseErr error
+		isSetup := invocation.LeafName == "설정"
+		if isSetup {
+			req, parseErr = parseDeleteCommandRequest(invocation.Options)
+		}
+		explicitSetup := isSetup && target.explicit
+		if explicitSetup {
+			mode := persistentCleanupSetupMode(req.Option)
+			// A persistent setup must read the policy before trusting either interaction mask.
+			// Immediate cleanup keeps the existing zero-mask lookup path.
+			if mode != "" || target.resolved.AppPermissions == 0 {
+				if len(permissionCtx.MemberRoleIDs) == 0 && !hasSelectedCleanupManagementPermission(permissionCtx) {
+					b.respondWithEmbedHandle(handle, "❌ 권한 없음", deleteCommandDeniedMessage, 0xED4245, true)
+					return
+				}
+				b.startCleanupSetupWithPermissionLookup(handle, permissionCtx, target, req, mode, parseErr)
 				return
 			}
-			b.startCleanupSetupWithPermissionLookup(handle, permissionCtx, invocation.Options)
-			return
 		}
 		if !b.checkUserPermissionsContext(permissionCtx) {
 			b.respondWithEmbedHandle(handle, "❌ 권한 없음", deleteCommandDeniedMessage, 0xED4245, true)
@@ -54,9 +64,8 @@ func (b *Bot) handlePoolBotCommandInvocationHandle(handle commandInteractionHand
 
 		switch invocation.LeafName {
 		case "설정":
-			req, err := parseDeleteCommandRequest(invocation.Options)
-			if err != nil {
-				b.followUpWithEmbedHandle(handle, "❌ 오류", commandInputErrorDescription(err), 0xED4245)
+			if parseErr != nil {
+				b.followUpWithEmbedHandle(handle, "❌ 오류", commandInputErrorDescription(parseErr), 0xED4245)
 				return
 			}
 
@@ -138,7 +147,22 @@ func (b *Bot) handlePoolBotCommandInvocationHandle(handle commandInteractionHand
 	}
 }
 
-func (b *Bot) startCleanupSetupWithPermissionLookup(handle commandInteractionHandle, permissionCtx poolBotInteractionContext, options []*commandInteractionOption) {
+func persistentCleanupSetupMode(option string) string {
+	switch option {
+	case "비활성시 삭제", discordDeleteOptionPeriodic:
+		return CleanupModeInactive
+	case "타이머 삭제":
+		return CleanupModeTimer
+	default:
+		return ""
+	}
+}
+
+func hasSelectedCleanupManagementPermission(ctx poolBotInteractionContext) bool {
+	return ctx.MemberPermissions >= 0 && ctx.MemberPermissions&(discordPermissionAdministrator|discordPermissionManageMessages) != 0
+}
+
+func (b *Bot) startCleanupSetupWithPermissionLookup(handle commandInteractionHandle, permissionCtx poolBotInteractionContext, selected commandTargetChannel, req deleteCommandRequest, mode string, parseErr error) {
 	ctx := b.backgroundContext()
 	if ctx.Err() != nil {
 		b.respondCleanupSetupAdmissionRejectionHandle(handle, cleanupSetupShutdownMessage)
@@ -168,30 +192,20 @@ func (b *Bot) startCleanupSetupWithPermissionLookup(handle commandInteractionHan
 		if !acknowledged || ctx.Err() != nil {
 			return
 		}
-		allowed := b.checkUserPermissionsContext(permissionCtx)
-		if ctx.Err() != nil {
+		if mode != "" && parseErr == nil {
+			b.handleDeferredPersistentCleanupSetupHandle(ctx, handle, permissionCtx, selected, req, mode)
 			return
 		}
-		if !allowed {
-			b.followUpWithEmbedHandle(handle, "❌ 권한 없음", deleteCommandDeniedMessage, 0xED4245)
+		if !b.allowOrdinaryCleanupSetupCaller(ctx, handle, permissionCtx) {
 			return
 		}
-		req, err := parseDeleteCommandRequest(options)
-		if err != nil {
-			b.followUpWithEmbedHandle(handle, "❌ 오류", commandInputErrorDescription(err), 0xED4245)
+		if parseErr != nil {
+			b.followUpWithEmbedHandle(handle, "❌ 오류", commandInputErrorDescription(parseErr), 0xED4245)
 			return
 		}
-		appPermissions, err := b.ownedBotChannelPermissions(req.ChannelID)
-		if ctx.Err() != nil {
-			return
+		if b.allowOrdinaryCleanupSetupBotPermissions(ctx, handle, req.ChannelID, selected.resolved.AppPermissions) {
+			b.handleDeferredCleanupSetupHandle(ctx, handle, req)
 		}
-		if err == nil {
-			if missing := missingCleanupAppPermissionLabels(appPermissions); len(missing) > 0 {
-				b.followUpWithEmbedHandle(handle, "❌ 권한 없음", cleanupAppPermissionDeniedMessage(missing), 0xED4245)
-				return
-			}
-		}
-		b.handleDeferredCleanupSetupHandle(ctx, handle, req)
 	}) {
 		<-slots
 		b.respondCleanupSetupAdmissionRejectionHandle(handle, cleanupSetupShutdownMessage)
@@ -207,6 +221,35 @@ func (b *Bot) startCleanupSetupWithPermissionLookup(handle commandInteractionHan
 		return
 	}
 	acknowledged = true
+}
+
+func (b *Bot) allowOrdinaryCleanupSetupCaller(ctx context.Context, handle commandInteractionHandle, permissionCtx poolBotInteractionContext) bool {
+	allowed := b.checkUserPermissionsContext(permissionCtx)
+	if ctx.Err() != nil {
+		return false
+	}
+	if !allowed {
+		b.followUpWithEmbedHandle(handle, "❌ 권한 없음", deleteCommandDeniedMessage, 0xED4245)
+	}
+	return allowed
+}
+
+func (b *Bot) allowOrdinaryCleanupSetupBotPermissions(ctx context.Context, handle commandInteractionHandle, channelID string, appPermissions int64) bool {
+	var err error
+	// Only an interaction's zero mask is ambiguous. A successful lookup can prove zero.
+	if appPermissions == 0 {
+		appPermissions, err = b.ownedBotChannelPermissions(channelID)
+	}
+	if ctx.Err() != nil {
+		return false
+	}
+	if err == nil {
+		if missing := missingCleanupAppPermissionLabels(appPermissions); len(missing) > 0 {
+			b.followUpWithEmbedHandle(handle, "❌ 권한 없음", cleanupAppPermissionDeniedMessage(missing), 0xED4245)
+			return false
+		}
+	}
+	return true
 }
 
 func (b *Bot) respondCleanupSetupAdmissionRejectionHandle(handle commandInteractionHandle, description string) {

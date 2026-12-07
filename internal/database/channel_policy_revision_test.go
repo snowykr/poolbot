@@ -51,12 +51,16 @@ func TestCanceledCleanupConfigWriteDoesNotReplaceLockedPolicy(t *testing.T) {
 			}()
 			ticker := time.NewTicker(10 * time.Millisecond)
 			defer ticker.Stop()
+			var writerPID int
 			for {
-				var blocked bool
-				if err := db.db.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE datname = current_database() AND query LIKE '%INSERT INTO channels%' AND $1 = ANY(pg_blocking_pids(pid)))`, holderPID).Scan(&blocked); err != nil {
+				if err := db.db.QueryRowContext(ctx, `
+					SELECT COALESCE((SELECT pid FROM pg_stat_activity
+					WHERE datname = current_database() AND query LIKE '%INSERT INTO channels%'
+					AND $1 = ANY(pg_blocking_pids(pid)) LIMIT 1), 0)
+				`, holderPID).Scan(&writerPID); err != nil {
 					t.Fatal(err)
 				}
-				if blocked {
+				if writerPID != 0 {
 					break
 				}
 				select {
@@ -78,6 +82,23 @@ func TestCanceledCleanupConfigWriteDoesNotReplaceLockedPolicy(t *testing.T) {
 			}
 			if err := holder.Rollback(); err != nil {
 				t.Fatal(err)
+			}
+			for {
+				var unfinished bool
+				if err := db.db.QueryRowContext(ctx, `
+					SELECT EXISTS (SELECT 1 FROM pg_stat_activity
+					WHERE pid = $1 AND datname = current_database() AND state IS DISTINCT FROM 'idle')
+				`, writerPID).Scan(&unfinished); err != nil {
+					t.Fatal(err)
+				}
+				if !unfinished {
+					break
+				}
+				select {
+				case <-ctx.Done():
+					t.Fatalf("canceled writer backend %d did not settle: %v", writerPID, ctx.Err())
+				case <-ticker.C:
+				}
 			}
 			after, err := db.GetChannelConfig(guildID, channelID)
 			if err != nil || after == nil || after.PolicyRevision != before.PolicyRevision || after.ConfigGeneration != before.ConfigGeneration || after.Option != before.Option || after.Interval != before.Interval {
@@ -172,6 +193,102 @@ func TestChannelPolicyRevisionChangesOnlyOnReconfiguration(t *testing.T) {
 	}
 	if want := seenRevisions[len(seenRevisions)-1]; enabled[0].PolicyRevision != want {
 		t.Fatalf("policy revision from GetAllEnabledChannels = %d, want %d", enabled[0].PolicyRevision, want)
+	}
+}
+
+func TestScopedTimerRecoveryRejectsRecreatedPolicyWithSameGeneration(t *testing.T) {
+	t.Parallel()
+	db := newTestDatabase(t)
+	ctx := t.Context()
+	const guildID, channelID = "guild-1", "channel-1"
+	config := models.ChannelConfig{GuildID: guildID, ChannelID: channelID, Enabled: true, Option: "timer", Interval: 600}
+	configure := func() {
+		t.Helper()
+		if err := db.ReplaceTimerConfigAndRequeueMessageExpiries(ctx, &config); err != nil {
+			t.Fatalf("configure timer policy: %v", err)
+		}
+	}
+
+	configure()
+	configured := mustReadCleanupPolicy(t, db, guildID, channelID)
+	now := queryDatabaseClock(t, db.DB())
+	suspended := mustSuspendCleanupPolicy(t, db, configured, now)
+	resumed, err := db.ReactivateCleanupPermissionSuspension(ctx, guildID, channelID, suspended.PolicyRevision, now)
+	if err != nil || resumed == nil {
+		t.Fatalf("resume original timer policy: %+v, %v", resumed, err)
+	}
+	if err := db.RemoveChannelConfigAndInvalidateMessageExpiries(guildID, channelID); err != nil {
+		t.Fatalf("stop original timer policy: %v", err)
+	}
+	configure()
+	configure() // Reuse the generation advanced by the old resume, with a different revision.
+	replacement := mustReadCleanupPolicy(t, db, guildID, channelID)
+	if replacement.ID == resumed.ID || replacement.PolicyRevision == resumed.PolicyRevision ||
+		replacement.Interval != resumed.Interval || replacement.ConfigGeneration != resumed.ConfigGeneration {
+		t.Fatalf("fixture did not recreate the timer with the same interval and generation: resumed=%+v replacement=%+v", resumed, replacement)
+	}
+
+	const messageID = "replacement-timer-expiry"
+	expiresAt := now.Add(time.Duration(config.Interval) * time.Second)
+	insertMessageExpiryRow(t, db.DB(), &models.MessageExpiry{
+		GuildID:          guildID,
+		ChannelID:        channelID,
+		MessageID:        messageID,
+		Source:           models.MessageExpirySourceUserMessage,
+		CreatedAt:        now,
+		ExpiresAt:        expiresAt,
+		AvailableAt:      expiresAt,
+		ConfigGeneration: replacement.ConfigGeneration,
+		Attempts:         2,
+		State:            models.MessageExpiryStateFailed,
+	})
+	before := queryMessageExpiryByMessageID(t, db.DB(), messageID)
+	if before == nil {
+		t.Fatal("replacement expiry was not stored")
+	}
+	for _, tc := range []struct {
+		name                 string
+		generation, revision int64
+	}{
+		{name: "stale revision", generation: resumed.ConfigGeneration, revision: resumed.PolicyRevision},
+		{name: "stale generation", generation: configured.ConfigGeneration, revision: replacement.PolicyRevision},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			candidate := *before
+			candidate.ConfigGeneration = tc.generation
+			ensured, err := db.EnsureMessageExpiryIfTimerPolicyMatches(t.Context(), &candidate, replacement.Interval, tc.generation, tc.revision)
+			if err != nil || ensured {
+				t.Fatalf("stale ensure = %t, %v; want no change", ensured, err)
+			}
+			retired, err := db.RemoveTimerPolicyIfMatchesAndInvalidateMessageExpiries(t.Context(), guildID, channelID, replacement.Interval, tc.generation, tc.revision)
+			if err != nil || retired {
+				t.Fatalf("stale retirement = %t, %v; want no change", retired, err)
+			}
+			if got := mustReadCleanupPolicy(t, db, guildID, channelID); !reflect.DeepEqual(got, replacement) {
+				t.Fatalf("replacement policy changed: got %+v, want %+v", got, replacement)
+			}
+			if got := queryMessageExpiryByMessageID(t, db.DB(), messageID); !reflect.DeepEqual(got, before) {
+				t.Fatalf("replacement expiry changed: got %+v, want %+v", got, before)
+			}
+		})
+	}
+
+	ensured, err := db.EnsureMessageExpiryIfTimerPolicyMatches(ctx, before, replacement.Interval, replacement.ConfigGeneration, replacement.PolicyRevision)
+	if err != nil || !ensured {
+		t.Fatalf("current ensure = %t, %v; want changed", ensured, err)
+	}
+	if got := queryMessageExpiryByMessageID(t, db.DB(), messageID); got == nil || got.ID != before.ID || got.State != models.MessageExpiryStatePending || got.Attempts != 0 {
+		t.Fatalf("current ensure did not revive the replacement expiry: %+v", got)
+	}
+	retired, err := db.RemoveTimerPolicyIfMatchesAndInvalidateMessageExpiries(ctx, guildID, channelID, replacement.Interval, replacement.ConfigGeneration, replacement.PolicyRevision)
+	if err != nil || !retired {
+		t.Fatalf("current retirement = %t, %v; want removed", retired, err)
+	}
+	if got, err := db.GetChannelConfig(guildID, channelID); err != nil || got != nil {
+		t.Fatalf("current retirement left timer policy: %+v, %v", got, err)
+	}
+	if got := queryMessageExpiryByMessageID(t, db.DB(), messageID); got != nil {
+		t.Fatalf("current retirement left timer expiry: %+v", got)
 	}
 }
 
