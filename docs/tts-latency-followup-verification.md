@@ -54,8 +54,7 @@ audible playback lagged behind queued transport drain.
 
 ## Verification performed
 
-After the final follow-up code changes and the reviewer-discoverability doc updates (`README.md`
-pointer plus `test-flow-matrix.md` rows), the final tree was rerun against the full repository
+After the final follow-up code changes, the final tree was rerun against the full repository
 validation stack:
 
 - `go test ./internal/bot`
@@ -63,23 +62,6 @@ validation stack:
 - `make build`
 - `make test`
 - `make race`
-- `make tts-latency-verify`
 - `make lint`
 - `make docker-build`
 - `make docker-up && make docker-qa && make docker-down`
-
-## Evidence location
-
-This repository treats TTS latency harness evidence as generated verification output rather than a
-committed golden blob. `make tts-latency-verify` regenerates the TTS latency harness artifacts under
-`.sisyphus/evidence/`. On a clean checkout, if the current-track candidate artifacts are absent,
-the command materializes them from the same deterministic harness outputs before deriving the Task
-7~10 gate artifacts with fixed thresholds and checking those gate decisions against the expected
-outcomes. The key generated files are:
-
-- `.sisyphus/evidence/tts-latency-harness-warm.json`
-- `.sisyphus/evidence/tts-latency-harness-cold.json`
-- `.sisyphus/evidence/tts-latency-harness-backlog.json`
-- `.sisyphus/evidence/tts-latency-harness-verification.json`
-
-GitHub CI uploads those files as the `tts-latency-harness-evidence-and-task-7-10-gates` artifact.

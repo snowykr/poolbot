@@ -230,8 +230,6 @@ make native-deps  # libdave 네이티브 의존성만 설치/확인
 make build        # Go 빌드
 make test         # 전체 테스트
 make race         # race detector 테스트
-make tts-latency-evidence # TTS latency harness warm/cold/backlog evidence 생성
-make tts-latency-verify # TTS latency harness evidence 생성 + Task 7~10 gate 검증
 make tts-discord-e2e # 두 봇을 사용한 실제 Discord 음성 E2E probe 실행
 make lint         # golangci-lint 실행
 make docker-build # docker compose build 실행
@@ -253,7 +251,6 @@ make tidy
 make build
 make test
 make race
-make tts-latency-verify
 TTS_E2E_VOICE_CHANNEL_ID=<voice-channel-id> TTS_E2E_TEXT_CHANNEL_ID=<text-channel-id> make tts-discord-e2e
 make lint
 docker compose config --no-interpolate
@@ -304,8 +301,6 @@ docker compose run --rm poolbot ffmpeg -hide_banner -encoders | grep libopus
 ```
 
 GitHub Actions CI(`.github/workflows/ci.yml`)는 pull request(열기·새 커밋·다시 열기), `develop`/`main` 브랜치로의 push, 수동 실행(`workflow_dispatch`)에서만 실행됩니다. 그 밖의 브랜치는 push 만으로는 CI가 실행되지 않으므로 PR을 열어야 검증됩니다. 같은 PR에 새 커밋이 올라오면 진행 중이던 이전 실행은 취소됩니다. CI는 Go 빌드/테스트/lint 와 Docker runtime QA 외에 `actionlint` 로 워크플로 파일을, `shellcheck` 로 `scripts/*.sh` 를 검사합니다.
-
-`make tts-latency-verify` 는 live provider 없이도 동작하도록 기존 deterministic harness를 사용해 `.sisyphus/evidence/tts-latency-harness-warm.json`, `.sisyphus/evidence/tts-latency-harness-cold.json`, `.sisyphus/evidence/tts-latency-harness-backlog.json` 를 생성합니다. clean checkout 에서 current-track candidate artifact(`task-9-warm-candidate.json`, `task-9-cold-candidate.json`, `task-10-backlog-candidate.json`) 가 없으면 같은 deterministic 출력으로 먼저 materialize 한 뒤, 고정 threshold 로 Task 7~10 gate artifact를 계산해 `skip/implement` 기대값(7 skip, 8 implement, 9 implement, 10 skip)과 일치하는지 검증합니다.
 
 실제 Discord 음성 E2E probe 는 `make tts-discord-e2e` 로 실행합니다. 이 probe 는 `DISCORD_TOKEN` 으로 실제 PoolBot 런타임을 새로 띄우고, `TTS_TEST_BOT_TOKEN` 으로 두 번째 봇을 접속시켜 같은 음성 채널에 참가시킨 뒤, 그 두 번째 봇이 `TTS_E2E_TEXT_CHANNEL_ID` 로 실제 트리거 메시지를 보내서 PoolBot의 일반 TTS ingress → admission → playback 경로를 통과시킵니다. 리스너 봇 기준의 `speaking` 시작 시점과 **sender SSRC로 식별된** 첫 non-DTX Opus 수신 시점 차이는 항상 JSON 으로 출력되며, 이 전이 기록은 로컬 evidence 로만 사용하고 Discord 원격 UI acknowledgement 를 deterministic 하다고 보지는 않습니다.
 
@@ -409,7 +404,7 @@ START_AFTER_MIGRATE=1 make migrate-legacy-db
 - legacy 컨테이너가 이미 내려갔다면, helper 가 Docker root-assisted copy 로 `./data/postgres` 를 timestamped snapshot 으로 복사한 뒤 그 snapshot 으로 임시 PostgreSQL 컨테이너를 띄워 논리 백업을 생성합니다. Docker rootless/bind-mount 권한 때문에 이 복사가 실패하면 running legacy 컨테이너 경로로 다시 시도하라는 안내와 함께 restore 전에 중단합니다.
 - 실행 중인 legacy 컨테이너가 현재 checkout 의 `.env` 와 다른 `POSTGRES_USER` / `POSTGRES_DB` 를 사용 중이라면 helper 가 그 컨테이너 설정을 우선 사용합니다. 컨테이너가 이미 없고 snapshot 경로를 쓰는 경우에는 필요하면 `SOURCE_DATABASE_USER`, `SOURCE_DATABASE_PASSWORD`, `SOURCE_DATABASE_NAME` 으로 source 쪽 접속값을 명시하세요. DB password 는 host process argv 에 직접 싣지 않고 대상 컨테이너 내부의 임시 protected pgpass 파일로 전달한 뒤 명령 종료 시 삭제합니다.
 - 백업 산출물은 기본적으로 저장소 밖 `$(HOME)/poolbot-backups` 아래에 timestamped 디렉터리로 보존됩니다. **Do not delete the backup** dump or `./data/postgres` bind mount data until you verify the current stack.
-- 현재 named-volume 대상 DB 가 비어 있지 않고 legacy source 와 다르면 기본적으로 중단합니다. 정말 덮어써야 할 때만 `ALLOW_TARGET_OVERWRITE=1 make migrate-legacy-db` 로 명시적으로 허용하세요.
+- 현재 named-volume 대상 DB 가 비어 있지 않고 legacy source 와 다르면 기본적으로 중단합니다. 정말 덮어써야 할 때만 `ALLOW_TARGET_OVERWRITE=1 make migrate-legacy-db` 로 명시적으로 허용하세요. 대상 DB 가 이미 named volume 위에서 실행 중이면 이 판단은 컨테이너를 내리기 전에 이뤄지고, 덮어쓰는 경우에는 기존 대상 DB 를 `poolbot-target-before-overwrite.dump` 로 먼저 백업한 뒤 초기화와 restore 를 하나의 트랜잭션으로 수행합니다. restore 트랜잭션을 시작하기 전에 실패하거나 중단(Ctrl-C, `SIGTERM`)되면 이번 실행이 내린 컨테이너를 다시 올립니다. 트랜잭션을 시작한 뒤에는 롤백이 확인된 경우(restore 스크립트 오류로 `psql` 이 종료 코드 3 을 반환)에만 다시 올리고, 그 밖의 실패나 중단에서는 대상 DB 가 교체되었을 수 있으므로 앱 컨테이너를 내려 둔 채 확인이 필요하다는 로그를 남깁니다. 실행 전 앱이 named-volume 대상 DB 를 사용하고 있지 않았다면(legacy 컨테이너가 source 인 경우 등) 컨테이너 교체 이후의 실패에서도 앱 컨테이너를 다시 올리지 않습니다. 그 밖의 신호(`SIGKILL`, `SIGHUP` 등)나 호스트 장애에서는 이 복구가 실행되지 않습니다.
 - helper 가 source 백업을 보존한 뒤 컨테이너를 중단/삭제/재생성할 수 있는 지점에 진입하면 명시적인 lifecycle boundary 로그를 먼저 출력합니다. 데이터 보호의 기준은 named volume 과 백업 dump 이므로, 로그에 표시된 artifact 경로를 함께 보존하세요.
 - restore 뒤에는 현재 런타임이 요구하는 local migration compatibility 검사(`schema_migrations`, `tts_user_voices`, migration 16 constraint shape`)를 같은 DB 에 대해 먼저 점검하고, 이 단계에서 실패하면 앱 스택을 올리기 전에 중단합니다. 이 정책의 소유자는 Go 런타임(`internal/database/database.go`)이며 helper 의 검사는 앱 기동 전 fail-fast mirror 입니다.
 - 기본 완료 조건은 **restore + 데이터 검증 완료** 입니다. Discord/TTS 런타임까지 자동으로 올리는 것은 별도 부작용이 있을 수 있으므로 기본값에서는 하지 않습니다.

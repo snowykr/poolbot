@@ -97,14 +97,26 @@ Cflags: -I\${includedir}
 EOF_PC
 }
 
-if command -v pkg-config >/dev/null 2>&1 && [ -z "${FORCE_BUILD:-}" ]; then
-    if pkg-config --exists dave; then
-        log "libdave already available via pkg-config ($(pkg-config --modversion dave 2>/dev/null || printf 'unknown version'))"
-        exit 0
-    fi
+library_present_in() {
+    [ -f "$1/libdave.so" ] || [ -f "$1/libdave.dylib" ]
+}
+
+require_installed_library() {
+    library_present_in "$LOCAL_PREFIX/lib" || fatal "libdave library is missing from $LOCAL_PREFIX/lib after install"
+}
+
+pinned_libdave_installed() {
+    pkg-config --exists dave || return 1
+    [ "$(pkg-config --modversion dave 2>/dev/null)" = "$LIBDAVE_RELEASE_TAG" ] || return 1
+    library_present_in "$(pkg-config --variable=libdir dave 2>/dev/null)"
+}
+
+if command -v pkg-config >/dev/null 2>&1 && [ -z "${FORCE_BUILD:-}" ] && pinned_libdave_installed; then
+    log "libdave already available via pkg-config ($LIBDAVE_RELEASE_TAG)"
+    exit 0
 fi
 
-try_install_prebuilt() {
+download_prebuilt_asset() {
     [ -z "${FORCE_BUILD:-}" ] || return 1
     os="$(uname -s)"
     arch="$(uname -m)"
@@ -124,18 +136,25 @@ try_install_prebuilt() {
         return 1
     fi
     verify_sha256 "$checksum" "$zip_path" || fatal "Prebuilt libdave asset checksum mismatch"
+}
 
+extract_prebuilt_member() {
+    unzip -j -o "$zip_path" "$1" -d "$2" >/dev/null || fatal "Failed to extract $1 from the prebuilt libdave asset"
+}
+
+install_prebuilt_asset() {
     mkdir -p "$LOCAL_PREFIX/lib" "$LOCAL_PREFIX/include" "$LOCAL_PREFIX/lib/pkgconfig"
-    unzip -j -o "$zip_path" "include/dave/dave.h" -d "$LOCAL_PREFIX/include" >/dev/null
-    unzip -j -o "$zip_path" "lib/libdave.so" -d "$LOCAL_PREFIX/lib" >/dev/null
+    extract_prebuilt_member "include/dave/dave.h" "$LOCAL_PREFIX/include"
+    extract_prebuilt_member "lib/libdave.so" "$LOCAL_PREFIX/lib"
+    require_installed_library
     generate_pkg_config
     pkg-config --exists dave || fatal "prebuilt libdave installed but pkg-config cannot find dave"
     log "libdave prebuilt asset installed at $LOCAL_PREFIX"
-    exit 0
 }
 
-if ! try_install_prebuilt; then
-    :
+if download_prebuilt_asset; then
+    install_prebuilt_asset
+    exit 0
 fi
 
 installer_url="https://raw.githubusercontent.com/disgoorg/godave/${GODAVE_INSTALLER_COMMIT}/scripts/libdave_install.sh"
@@ -158,6 +177,7 @@ SHELL="${SHELL:-/bin/sh}" \
 NON_INTERACTIVE=1 \
     "$installer_path" "$LIBDAVE_COMMIT"
 
+require_installed_library
 generate_pkg_config
 pkg-config --exists dave || fatal "libdave installer completed but pkg-config cannot find dave"
 log "libdave pkg-config metadata is available at $LOCAL_PREFIX/lib/pkgconfig/dave.pc"
