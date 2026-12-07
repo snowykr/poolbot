@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 import io
+import json
 from contextlib import nullcontext, redirect_stdout
 from pathlib import Path
 import shlex
@@ -49,21 +50,46 @@ class MigrateLegacyDBTests(unittest.TestCase):
             timeout=10,
         )
 
-    def dry_run_make_target(self, target: str, *variables: str) -> tuple[str, list[str]]:
+    def capture_make_recipe(
+        self, target: str, *variables: str, fail: bool = False
+    ) -> tuple[str, list[str]]:
         with tempfile.TemporaryDirectory() as tmpdir:
             directory = Path(tmpdir)
             # A same-named file must not prevent an operational target from running.
             (directory / target).touch()
-            # Even under -n make may execute forced or recursive recipes.
-            result = self.run_make_target(directory, target, "--dry-run", "SHELL=/dev/null", *variables)
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        commands = []
-        for line in result.stdout.splitlines():
-            tokens = shlex.split(line)
-            if tokens and tokens[0] != "echo":
-                commands.append((line, tokens))
-        self.assertEqual(len(commands), 1, result.stdout)
-        return commands[0]
+            # A custom shell works with GNU Make 3.81, which lacks .SHELLFLAGS.
+            (directory / "contract-shell-python").symlink_to(sys.executable)
+            shell = directory / "contract-shell"
+            shell.write_text(
+                "#!/usr/bin/env -S contract-shell-python -I -S -B\n"
+                + dedent(f"""\
+                    import json
+                    import shlex
+                    import sys
+
+                    # Capture make's recipe argument as data without dispatching it.
+                    if len(sys.argv) != 3 or sys.argv[1] != "-c":
+                        raise SystemExit(97)
+                    line = sys.argv[2]
+                    tokens = shlex.split(line)
+                    if len(tokens) == 2 and tokens[0] == "echo":
+                        raise SystemExit(0)
+                    print(json.dumps([line, tokens]))
+                    raise SystemExit({23 if fail else 0})
+                    """),
+                encoding="utf-8",
+            )
+            shell.chmod(0o700)
+            result = self.run_make_target(directory, target, f"SHELL=./{shell.name}", *variables)
+        diagnostics = result.stdout + result.stderr
+        if fail:
+            self.assertGreater(result.returncode, 0, diagnostics)
+        else:
+            self.assertEqual(result.returncode, 0, diagnostics)
+        lines = result.stdout.splitlines()
+        self.assertEqual(len(lines), 1, diagnostics)
+        line, tokens = json.loads(lines[0])
+        return line, tokens
 
     def test_make_migrate_legacy_db_selects_migration_with_safe_defaults_and_overrides(self) -> None:
         paths = ("BACKUP_DIR=fixture backup", "LEGACY_DATA_DIR=fixture legacy")
@@ -71,7 +97,7 @@ class MigrateLegacyDBTests(unittest.TestCase):
         overrides = ("START_AFTER_MIGRATE=fixture-start", "ALLOW_TARGET_OVERWRITE=fixture-overwrite")
         for variables, flags in (((), defaults), (overrides, overrides)):
             with self.subTest(variables=variables):
-                line, command = self.dry_run_make_target("migrate-legacy-db", *paths, *variables)
+                line, command = self.capture_make_recipe("migrate-legacy-db", *paths, *variables)
                 self.assertEqual(command[-3:], [*CONTRACT_PYTHON, "scripts/migrate_legacy_db.py"])
                 assignments = command[:-3]
                 self.assertCountEqual(assignments, (*paths, *flags))
@@ -91,49 +117,14 @@ class MigrateLegacyDBTests(unittest.TestCase):
                     lexer.get_token()
 
     def test_make_migrate_legacy_db_verify_selects_both_unittest_suites(self) -> None:
-        _, command = self.dry_run_make_target("migrate-legacy-db-verify")
+        _, command = self.capture_make_recipe("migrate-legacy-db-verify")
         self.assertEqual(command[:4], VERIFY_COMMAND)
         self.assertCountEqual(command[4:], VERIFY_SUITES)
 
     def test_make_migrate_legacy_db_verify_propagates_unittest_failure(self) -> None:
-        marker = "contract-unittest-failed"
-        with tempfile.TemporaryDirectory() as tmpdir:
-            directory = Path(tmpdir)
-            # A fixture executable works with GNU Make 3.81, which lacks .SHELLFLAGS.
-            (directory / "contract-shell-python").symlink_to(sys.executable)
-            shell = directory / "contract-shell"
-            shell.write_text(
-                "#!/usr/bin/env -S contract-shell-python -I -S -B\n"
-                + dedent(f"""\
-                    import shlex
-                    import sys
-
-                    # Treat make's -c argument only as data; never dispatch it.
-                    command = []
-                    if len(sys.argv) == 3 and sys.argv[1] == "-c":
-                        try:
-                            command = shlex.split(sys.argv[2])
-                        except ValueError:
-                            pass
-                    if len(command) == 2 and command[0] == "echo":
-                        raise SystemExit(0)
-                    expected_command = {VERIFY_COMMAND!r}
-                    expected_suites = {sorted(VERIFY_SUITES)!r}
-                    if command[:4] == expected_command and sorted(command[4:]) == expected_suites:
-                        print({marker!r})
-                        raise SystemExit(23)
-                    print(f"unexpected fixture shell arguments: {{sys.argv[1:]!r}}")
-                    raise SystemExit(97)
-                    """),
-                encoding="utf-8",
-            )
-            shell.chmod(0o700)
-            result = self.run_make_target(
-                directory, "migrate-legacy-db-verify", f"SHELL=./{shell.name}"
-            )
-        diagnostics = result.stdout + result.stderr
-        self.assertEqual(result.stdout.splitlines(), [marker], diagnostics)
-        self.assertGreater(result.returncode, 0, diagnostics)
+        _, command = self.capture_make_recipe("migrate-legacy-db-verify", fail=True)
+        self.assertEqual(command[:4], VERIFY_COMMAND)
+        self.assertCountEqual(command[4:], VERIFY_SUITES)
 
     def test_load_dotenv_reads_simple_assignments(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
