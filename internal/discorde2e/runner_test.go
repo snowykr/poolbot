@@ -254,6 +254,33 @@ func TestComputeResultDerivesListenerMetrics(t *testing.T) {
 	}
 }
 
+func TestComputeResultFlagsOnlyGapsBeyondTheThreshold(t *testing.T) {
+	start := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+	tests := []struct {
+		threshold int64
+		want      bool
+	}{
+		{threshold: 129, want: true},
+		{threshold: 130},
+		{threshold: 0},
+	}
+
+	for _, tt := range tests {
+		result := &Result{
+			ListenerSpeakingStartedAt:    start,
+			ListenerFirstPacketAt:        start.Add(-20 * time.Millisecond),
+			ListenerFirstNonDTXPacketAt:  start.Add(130 * time.Millisecond),
+			MaxSpeakingToFirstAudioGapMS: tt.threshold,
+		}
+
+		computeResult(result)
+
+		if result.ListenerSpeakingToAudioGapExceeded != tt.want || result.ListenerSpeakingToFirstPacketMS != 0 {
+			t.Errorf("threshold %dms: exceeded %t, speaking-to-early-packet %dms; want exceeded %t and 0ms", tt.threshold, result.ListenerSpeakingToAudioGapExceeded, result.ListenerSpeakingToFirstPacketMS, tt.want)
+		}
+	}
+}
+
 func TestValidateResult(t *testing.T) {
 	start := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
 	healthy := func() *Result {
@@ -417,8 +444,8 @@ func TestObservationCountsOnlySenderDrops(t *testing.T) {
 
 			applyObservationResult(result, obs)
 
-			if result.SenderPacketsDropped != 1 {
-				t.Fatalf("SenderPacketsDropped = %d, want 1", result.SenderPacketsDropped)
+			if result.SenderPacketsDropped != 1 || result.SenderBotUserID != "sender" {
+				t.Fatalf("SenderPacketsDropped = %d for %q, want 1 for sender", result.SenderPacketsDropped, result.SenderBotUserID)
 			}
 		})
 	}
