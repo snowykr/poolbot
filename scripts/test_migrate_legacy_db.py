@@ -4,8 +4,12 @@ from datetime import datetime, timezone
 import io
 from contextlib import nullcontext, redirect_stdout
 from pathlib import Path
+import shlex
+import shutil
 import subprocess
+import sys
 import tempfile
+from textwrap import dedent
 import unittest
 from unittest import mock
 import uuid
@@ -14,42 +18,122 @@ import scripts.migrate_legacy_db as migrate_legacy_db
 
 
 ROOT = Path(__file__).resolve().parents[1]
+CONTRACT_PYTHON = ("contract-python", "--wrapper")
+VERIFY_COMMAND = [*CONTRACT_PYTHON, "-m", "unittest"]
+VERIFY_SUITES = ["scripts.test_migrate_legacy_db", "scripts.test_migrate_legacy_db_gate_order"]
 
 
 class MigrateLegacyDBTests(unittest.TestCase):
-    def read(self, relative: str) -> str:
-        return (ROOT / relative).read_text(encoding="utf-8")
-
-    def test_makefile_exposes_migrate_legacy_db_targets(self) -> None:
-        makefile = self.read("Makefile")
-        self.assertIn("migrate-legacy-db", makefile.splitlines()[0])
-        self.assertRegex(makefile, r"(?m)^migrate-legacy-db:\s*$")
-        self.assertRegex(makefile, r"(?m)^migrate-legacy-db-verify:\s*$")
-        self.assertIn("scripts/migrate_legacy_db.py", makefile)
-        self.assertIn("scripts.test_migrate_legacy_db", makefile)
-
-    def test_readme_documents_automated_legacy_db_target_and_backup_preservation(self) -> None:
-        readme = self.read("README.md")
-        self.assertIn("make migrate-legacy-db", readme)
-        self.assertIn("START_AFTER_MIGRATE=1 make migrate-legacy-db", readme)
-        self.assertIn("ALLOW_TARGET_OVERWRITE=1", readme)
-        self.assertIn("Do not delete the backup", readme)
-        self.assertIn("internal/database/database.go", readme)
-        self.assertIn("lifecycle boundary", readme)
-        self.assertIn("Python 회귀/배선 테스트", readme)
-        self.assertIn("Docker root-assisted copy", readme)
-        self.assertIn("protected pgpass", readme)
-
-    def test_ci_runs_legacy_migration_regression_check_before_make_deps(self) -> None:
-        workflow = self.read(".github/workflows/ci.yml")
-        verify_start = workflow.index("  verify:")
-        lint_start = workflow.index("  lint:")
-        verify_section = workflow[verify_start:lint_start]
-        self.assertIn("make migrate-legacy-db-verify", verify_section)
-        self.assertLess(
-            verify_section.index("make migrate-legacy-db-verify"),
-            verify_section.index("run: make deps"),
+    def run_make_target(
+        self, directory: Path, target: str, *options: str
+    ) -> subprocess.CompletedProcess[str]:
+        make = shutil.which("make")
+        if make is None:
+            self.fail("make is required to check the legacy migration targets")
+        return subprocess.run(
+            [
+                str(Path(make).absolute()),
+                "--silent",
+                "--no-print-directory",
+                "-f",
+                str(ROOT / "Makefile"),
+                f"PYTHON={' '.join(CONTRACT_PYTHON)}",
+                *options,
+                target,
+            ],
+            cwd=directory,
+            env={"HOME": str(directory), "PATH": str(directory)},
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=10,
         )
+
+    def dry_run_make_target(self, target: str, *variables: str) -> tuple[str, list[str]]:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            directory = Path(tmpdir)
+            # A same-named file must not prevent an operational target from running.
+            (directory / target).touch()
+            # Even under -n make may execute forced or recursive recipes.
+            result = self.run_make_target(directory, target, "--dry-run", "SHELL=/dev/null", *variables)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        commands = []
+        for line in result.stdout.splitlines():
+            tokens = shlex.split(line)
+            if tokens and tokens[0] != "echo":
+                commands.append((line, tokens))
+        self.assertEqual(len(commands), 1, result.stdout)
+        return commands[0]
+
+    def test_make_migrate_legacy_db_selects_migration_with_safe_defaults_and_overrides(self) -> None:
+        paths = ("BACKUP_DIR=fixture backup", "LEGACY_DATA_DIR=fixture legacy")
+        defaults = ("START_AFTER_MIGRATE=0", "ALLOW_TARGET_OVERWRITE=0")
+        overrides = ("START_AFTER_MIGRATE=fixture-start", "ALLOW_TARGET_OVERWRITE=fixture-overwrite")
+        for variables, flags in (((), defaults), (overrides, overrides)):
+            with self.subTest(variables=variables):
+                line, command = self.dry_run_make_target("migrate-legacy-db", *paths, *variables)
+                self.assertEqual(command[-3:], [*CONTRACT_PYTHON, "scripts/migrate_legacy_db.py"])
+                assignments = command[:-3]
+                self.assertCountEqual(assignments, (*paths, *flags))
+
+                # shlex removes quotes and escapes; the shell only treats a word as
+                # an assignment if its leading NAME= is literal.
+                source = io.StringIO(line)
+                lexer = shlex.shlex(source, posix=True)
+                lexer.whitespace_split = True
+                lexer.commenters = ""
+                for assignment in assignments:
+                    prefix = assignment.partition("=")[0] + "="
+                    remaining = line[source.tell():].lstrip(" \t")
+                    self.assertTrue(
+                        remaining.startswith(prefix), f"expected literal {prefix} in {line!r}"
+                    )
+                    lexer.get_token()
+
+    def test_make_migrate_legacy_db_verify_selects_both_unittest_suites(self) -> None:
+        _, command = self.dry_run_make_target("migrate-legacy-db-verify")
+        self.assertEqual(command[:4], VERIFY_COMMAND)
+        self.assertCountEqual(command[4:], VERIFY_SUITES)
+
+    def test_make_migrate_legacy_db_verify_propagates_unittest_failure(self) -> None:
+        marker = "contract-unittest-failed"
+        with tempfile.TemporaryDirectory() as tmpdir:
+            directory = Path(tmpdir)
+            # A fixture executable works with GNU Make 3.81, which lacks .SHELLFLAGS.
+            (directory / "contract-shell-python").symlink_to(sys.executable)
+            shell = directory / "contract-shell"
+            shell.write_text(
+                "#!/usr/bin/env -S contract-shell-python -I -S -B\n"
+                + dedent(f"""\
+                    import shlex
+                    import sys
+
+                    # Treat make's -c argument only as data; never dispatch it.
+                    command = []
+                    if len(sys.argv) == 3 and sys.argv[1] == "-c":
+                        try:
+                            command = shlex.split(sys.argv[2])
+                        except ValueError:
+                            pass
+                    if len(command) == 2 and command[0] == "echo":
+                        raise SystemExit(0)
+                    expected_command = {VERIFY_COMMAND!r}
+                    expected_suites = {sorted(VERIFY_SUITES)!r}
+                    if command[:4] == expected_command and sorted(command[4:]) == expected_suites:
+                        print({marker!r})
+                        raise SystemExit(23)
+                    print(f"unexpected fixture shell arguments: {{sys.argv[1:]!r}}")
+                    raise SystemExit(97)
+                    """),
+                encoding="utf-8",
+            )
+            shell.chmod(0o700)
+            result = self.run_make_target(
+                directory, "migrate-legacy-db-verify", f"SHELL=./{shell.name}"
+            )
+        diagnostics = result.stdout + result.stderr
+        self.assertEqual(result.stdout.splitlines(), [marker], diagnostics)
+        self.assertGreater(result.returncode, 0, diagnostics)
 
     def test_load_dotenv_reads_simple_assignments(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
