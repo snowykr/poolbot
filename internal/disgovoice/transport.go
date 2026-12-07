@@ -249,9 +249,13 @@ func (m *managerImpl) Join(ctx context.Context, guildID, channelID string, cfg J
 	m.attachGatewayTargetMediaKey(gateway, rawConn.UDP())
 	if err := rawConn.Open(ctx, parsedChannelID, cfg.Mute, cfg.Deaf); err != nil {
 		m.forgetGatewayTarget(gateway)
+		enteredChannelID := rawConn.ChannelID()
 		closeCtx, cancel := context.WithTimeout(context.Background(), defaultSpeakingTimeout)
 		defer cancel()
 		rawConn.Close(closeCtx)
+		if enteredChannelID != nil {
+			return nil, &JoinCleanupLeaveError{ChannelID: enteredChannelID.String(), Err: err}
+		}
 		return nil, err
 	}
 	connection := newTransportConnection(rawConn, parsedGuildID.String(), parsedChannelID.String(), func() {

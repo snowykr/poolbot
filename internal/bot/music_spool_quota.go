@@ -44,14 +44,11 @@ func (b *Bot) newMusicDownloadSpoolQuota(guildID string) musicDownloadSpoolQuota
 		return noopMusicDownloadSpoolQuota{}
 	}
 	maxBytes := b.musicActiveSpoolMaxBytesPerGuild()
-	if maxBytes <= 0 {
-		return noopMusicDownloadSpoolQuota{}
-	}
 	return &botMusicDownloadSpoolQuota{bot: b, guildID: normalizedGuildID, max: maxBytes, hostMax: max(musicActiveSpoolMaxBytesHost, maxBytes)}
 }
 
 func (q *botMusicDownloadSpoolQuota) Reserve(bytes int64) error {
-	if q == nil || q.bot == nil || bytes <= 0 || q.max <= 0 {
+	if q == nil || q.bot == nil || bytes <= 0 {
 		return nil
 	}
 	q.mu.Lock()
@@ -63,7 +60,7 @@ func (q *botMusicDownloadSpoolQuota) Reserve(bytes int64) error {
 		q.bot.musicDownloadSpools = make(map[string]int64)
 	}
 	current := q.bot.musicDownloadSpools[q.guildID]
-	if current+bytes > q.max {
+	if q.max > 0 && current+bytes > q.max {
 		return fmt.Errorf("reserve music download spool bytes: %w", errMusicDownloadSpoolQuotaExceeded)
 	}
 	var hostTotal int64

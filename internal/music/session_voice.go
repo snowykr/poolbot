@@ -2,6 +2,7 @@ package music
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 )
@@ -16,6 +17,21 @@ type VoiceConnection interface {
 // VoiceLifecycle joins a guild voice channel for a music session.
 type VoiceLifecycle interface {
 	Join(context.Context, string, string) (VoiceConnection, error)
+}
+
+// JoinCleanupLeaveError is a VoiceLifecycle.Join failure whose cleanup
+// disconnected the music bot from a voice channel that attempt had entered.
+type JoinCleanupLeaveError struct {
+	ChannelID string
+	Err       error
+}
+
+func (e *JoinCleanupLeaveError) Error() string {
+	return e.Err.Error()
+}
+
+func (e *JoinCleanupLeaveError) Unwrap() error {
+	return e.Err
 }
 
 // VoiceLifecycleFunc adapts a function into a VoiceLifecycle.
@@ -65,7 +81,10 @@ func (m *SessionManager) ensureVoiceConnection(ctx context.Context, guildID stri
 
 	conn, err := m.voiceLifecycle.Join(ctx, guildID, channelID)
 	if err != nil {
-		m.expectSelfVoiceLeave(guildID, session, channelID, false)
+		var cleanupLeave *JoinCleanupLeaveError
+		if errors.As(err, &cleanupLeave) {
+			m.expectSelfVoiceLeave(guildID, session, cleanupLeave.ChannelID, false)
+		}
 		return nil, err
 	}
 

@@ -19,6 +19,7 @@ type ownLeaveMusicHarness struct {
 	leaveDuringTeardown bool
 	duringTeardown      func()
 	failFirstJoin       bool
+	firstJoinFailure    error
 	holdFirstJoin       chan struct{}
 	firstJoinEntered    chan struct{}
 	failTracksWith      []error
@@ -75,6 +76,9 @@ func newOwnLeaveMusicHarness(t *testing.T, configure func(*ownLeaveMusicHarness)
 			close(harness.firstJoinEntered)
 			if harness.holdFirstJoin != nil {
 				<-harness.holdFirstJoin
+			}
+			if harness.firstJoinFailure != nil {
+				return nil, harness.firstJoinFailure
 			}
 			if harness.failFirstJoin {
 				return nil, errors.New("voice join timed out")
@@ -177,7 +181,7 @@ func TestMusicBotOwnLeaveAfterSelfDisconnectKeepsRemainingQueue(t *testing.T) {
 		{
 			name: "leave from a failed join after the bot reached the channel",
 			configure: func(h *ownLeaveMusicHarness) {
-				h.failFirstJoin = true
+				h.firstJoinFailure = &music.JoinCleanupLeaveError{ChannelID: "voice-1", Err: errors.New("voice join timed out")}
 				h.ownVoiceChannel = musicBotInVoiceChannel("voice-1")
 			},
 			startsBeforeLeave: []string{"good-1"},
