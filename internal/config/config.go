@@ -39,10 +39,6 @@ type Config struct {
 	TTSE2EAllowedBotAuthorID         string
 	MusicActiveSpoolMaxBytesPerGuild int64
 	MusicPlaybackTimeoutGrace        time.Duration
-	// DisableTTSAccessStartupReconcile disables all automatic TTS access reconciliation
-	// entry points, despite the historical "Startup" name: initial startup loading,
-	// Discord gateway resume reloads, live voice-state reconciles, guild-create
-	// snapshot reconciles, and deferred startup-safe reconcile scheduling.
 	DisableTTSAccessStartupReconcile bool
 }
 
@@ -72,8 +68,6 @@ func (c *Config) DatabaseDSN() string {
 }
 
 // Load reads configuration from .env files and environment variables.
-// It searches for .env files in multiple locations (working directory, executable directory).
-// Returns an error if required configuration (DISCORD_TOKEN) is missing.
 func Load() (*Config, error) {
 	envPaths := []string{}
 
