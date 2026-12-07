@@ -176,15 +176,12 @@ func (d *Database) Migrate() error {
 		return err
 	}
 
-	recorded, err := session.recordedChecksums()
+	recorded, err := recordedMigrationChecksums(session.ctx, session.conn)
 	if err != nil {
 		return err
 	}
-	for _, migration := range migrations {
-		stored, applied := recorded[migration.version]
-		if applied && stored.Valid && stored.String != migration.checksum {
-			return fmt.Errorf("%w: version %d (%s) is recorded with checksum %s but the embedded file has %s", ErrMigrationChecksumMismatch, migration.version, migration.file, stored.String, migration.checksum)
-		}
+	if err := firstMigrationChecksumMismatch(migrations, recorded); err != nil {
+		return err
 	}
 
 	appliedCount := 0
@@ -216,46 +213,49 @@ func (d *Database) Migrate() error {
 	return nil
 }
 
-// PendingMigrationVersions lists the embedded migrations the database has not applied, without changing it.
-func (d *Database) PendingMigrationVersions(ctx context.Context) ([]int, error) {
+// MigrationHistoryStatus describes how the recorded migration history compares with the embedded files.
+type MigrationHistoryStatus struct {
+	PendingVersions  []int
+	ChecksumMismatch error
+}
+
+// InspectMigrationHistory compares the recorded migration history with the embedded files, without changing the database.
+func (d *Database) InspectMigrationHistory(ctx context.Context) (MigrationHistoryStatus, error) {
 	migrations, err := loadEmbeddedMigrations()
 	if err != nil {
-		return nil, err
+		return MigrationHistoryStatus{}, err
 	}
 
 	var historyExists bool
 	if err := d.db.QueryRowContext(ctx, `SELECT to_regclass('public.schema_migrations') IS NOT NULL`).Scan(&historyExists); err != nil {
-		return nil, fmt.Errorf("failed to check migration history existence: %w", err)
+		return MigrationHistoryStatus{}, fmt.Errorf("failed to check migration history existence: %w", err)
 	}
 
-	applied := make(map[int]struct{})
+	recorded := map[int]sql.NullString{}
 	if historyExists {
-		rows, err := d.db.QueryContext(ctx, `SELECT version FROM schema_migrations`)
+		recorded, err = recordedMigrationChecksums(ctx, d.db)
 		if err != nil {
-			return nil, fmt.Errorf("failed to load migration history: %w", err)
-		}
-		defer func() {
-			_ = rows.Close()
-		}()
-		for rows.Next() {
-			var version int
-			if err := rows.Scan(&version); err != nil {
-				return nil, fmt.Errorf("failed to scan migration history: %w", err)
-			}
-			applied[version] = struct{}{}
-		}
-		if err := rows.Err(); err != nil {
-			return nil, fmt.Errorf("failed to iterate migration history: %w", err)
+			return MigrationHistoryStatus{}, err
 		}
 	}
 
-	var pending []int
+	status := MigrationHistoryStatus{ChecksumMismatch: firstMigrationChecksumMismatch(migrations, recorded)}
 	for _, migration := range migrations {
-		if _, ok := applied[migration.version]; !ok {
-			pending = append(pending, migration.version)
+		if _, applied := recorded[migration.version]; !applied {
+			status.PendingVersions = append(status.PendingVersions, migration.version)
 		}
 	}
-	return pending, nil
+	return status, nil
+}
+
+func firstMigrationChecksumMismatch(migrations []loadedMigration, recorded map[int]sql.NullString) error {
+	for _, migration := range migrations {
+		stored, applied := recorded[migration.version]
+		if applied && stored.Valid && stored.String != migration.checksum {
+			return fmt.Errorf("%w: version %d (%s) is recorded with checksum %s but the embedded file has %s", ErrMigrationChecksumMismatch, migration.version, migration.file, stored.String, migration.checksum)
+		}
+	}
+	return nil
 }
 
 func (s *migrationSession) acquireAdvisoryLock() error {
@@ -295,8 +295,12 @@ func (s *migrationSession) end() {
 	_ = s.conn.Close()
 }
 
-func (s *migrationSession) recordedChecksums() (map[int]sql.NullString, error) {
-	rows, err := s.conn.QueryContext(s.ctx, `SELECT version, checksum FROM schema_migrations`)
+type migrationHistoryQuerier interface {
+	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
+}
+
+func recordedMigrationChecksums(ctx context.Context, history migrationHistoryQuerier) (map[int]sql.NullString, error) {
+	rows, err := history.QueryContext(ctx, `SELECT version, to_jsonb(recorded)->>'checksum' FROM schema_migrations AS recorded`)
 	if err != nil {
 		return nil, fmt.Errorf("failed to load migration history: %w", err)
 	}
