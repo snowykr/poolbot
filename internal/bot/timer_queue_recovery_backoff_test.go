@@ -12,7 +12,7 @@ import (
 )
 
 func enabledTimerConfig(guildID, channelID string) *models.Channel {
-	return &models.Channel{GuildID: guildID, ChannelID: channelID, Enabled: true, Option: CleanupModeTimer, Interval: 600, ConfigGeneration: 4}
+	return &models.Channel{GuildID: guildID, ChannelID: channelID, Enabled: true, Option: CleanupModeTimer, Interval: 600, ConfigGeneration: 4, PolicyRevision: 4}
 }
 
 func TestTimerQueueRecoveryScansHealthyChannelWhileFailingChannelsBackOff(t *testing.T) {
@@ -20,25 +20,50 @@ func TestTimerQueueRecoveryScansHealthyChannelWhileFailingChannelsBackOff(t *tes
 	failingChannelCount := timerQueueRecoveryMaxConcurrentLaunches
 
 	tests := []struct {
-		name string
-		err  error
+		name           string
+		err            error
+		startInBackoff bool
+		wantDenials    int
 	}{
 		{name: "retryable failure", err: disgoRESTError(http.StatusBadGateway, 0, "")},
-		{name: "access denied", err: disgoRESTError(http.StatusForbidden, discordErrCodeMissingAccess, "Missing Access")},
+		{name: "access denied", err: missingAccessError(), wantDenials: 1},
+		{name: "persisted retry deadline", startInBackoff: true, wantDenials: 1},
 	}
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
 			b := newTestBot()
 			t.Cleanup(b.Stop)
+			now := time.Date(2026, time.November, 20, 12, 0, 0, 0, time.UTC)
+			b.cleanupNowFn = func() time.Time { return now }
+			configs := make(map[string]*replaceableTimerConfig, failingChannelCount)
+			for i := 0; i < failingChannelCount; i++ {
+				id := fmt.Sprintf("failing-%d", i)
+				row := enabledTimerConfig("guild-1", id)
+				if test.startInBackoff {
+					retryAt := now.Add(time.Minute)
+					row.DeniedRetryAt = &retryAt
+					row.DeniedAttempts = 1
+				}
+				configs[id] = &replaceableTimerConfig{config: row}
+			}
 			b.getChannelConfigFn = func(guildID, channelID string) (*models.Channel, error) {
-				return enabledTimerConfig(guildID, channelID), nil
+				if channelID == healthyChannelID {
+					return enabledTimerConfig(guildID, channelID), nil
+				}
+				return configs[channelID].current(guildID, channelID)
+			}
+			b.recordCleanupPermissionDenialFn = func(ctx context.Context, guildID, channelID string, revision int64, attempts int, retryAt time.Time) (*models.Channel, error) {
+				return configs[channelID].recordDenial(ctx, guildID, channelID, revision, attempts, retryAt)
 			}
 			healthyScanned := make(chan struct{}, 1)
 			b.fetchChannelMessagesPageFn = func(channelID, _ string) ([]*discordMessage, error) {
 				if channelID == healthyChannelID {
 					healthyScanned <- struct{}{}
 					return nil, nil
+				}
+				if test.startInBackoff {
+					t.Errorf("unexpected scan of %s before its persisted deadline", channelID)
 				}
 				return nil, test.err
 			}
@@ -57,6 +82,13 @@ func TestTimerQueueRecoveryScansHealthyChannelWhileFailingChannelsBackOff(t *tes
 				case <-backingOff:
 				case <-time.After(2 * time.Second):
 					t.Fatalf("expected failing channel %d to enter its retry backoff", i)
+				}
+			}
+
+			for channelID, config := range configs {
+				row, _ := config.current("guild-1", channelID)
+				if row.DeniedAttempts != test.wantDenials {
+					t.Fatalf("%s denied attempts = %d, want %d", channelID, row.DeniedAttempts, test.wantDenials)
 				}
 			}
 
@@ -126,9 +158,9 @@ func TestTimerQueueRecoveryKeepsConfigAndRetriesAfterBackoffWhenChannelAccessIsD
 		t.Run(test.name, func(t *testing.T) {
 			b := newTestBot()
 			t.Cleanup(b.Stop)
-			b.getChannelConfigFn = func(guildID, channelID string) (*models.Channel, error) {
-				return enabledTimerConfig(guildID, channelID), nil
-			}
+			state := &replaceableTimerConfig{config: enabledTimerConfig("guild-1", "channel-1")}
+			b.getChannelConfigFn = state.current
+			b.recordCleanupPermissionDenialFn = state.recordDenial
 			fetches := 0
 			b.fetchChannelMessagesPageFn = func(string, string) ([]*discordMessage, error) {
 				fetches++
@@ -150,8 +182,12 @@ func TestTimerQueueRecoveryKeepsConfigAndRetriesAfterBackoffWhenChannelAccessIsD
 
 			outcome := b.runTimerQueueRecovery(context.Background(), "guild-1", "channel-1")
 
-			if outcome == timerQueueRecoverySettled {
-				t.Fatal("expected a permission error to leave the recovery scheduled for a recheck")
+			if outcome != timerQueueRecoveryRetryAfterBackoff {
+				t.Fatalf("recovery outcome = %v, want a recheck after the persisted backoff", outcome)
+			}
+			row, _ := state.current("guild-1", "channel-1")
+			if row.DeniedAttempts != 1 || row.DeniedRetryAt == nil || row.PermissionSuspendedAt != nil {
+				t.Fatalf("expected one recorded denial with a future retry, got %+v", row)
 			}
 			if fetches != 1 {
 				t.Fatalf("fetch attempts = %d, want 1", fetches)
