@@ -11,6 +11,8 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+
+	"poolbot/internal/ytdlp"
 )
 
 type fakeYtDlp struct {
@@ -218,50 +220,53 @@ func TestResolveMetadataRejectsUnusablePayloads(t *testing.T) {
 }
 
 func TestSearchMetadataWithStats(t *testing.T) {
-	one := videoPayload("https://www.youtube.com/watch?v=one", "one")
-	two := videoPayload("https://youtu.be/two", "two")
+	one := `{"webpage_url":"https://www.youtube.com/watch?v=one","title":"one","duration":185,"thumbnail":"https://i.ytimg.com/one.jpg","uploader":"Artist"}`
+	two := `{"url":"https://youtu.be/two","title":"two","live_status":"is_live"}`
 	bad := videoPayload("https://example.com/watch?v=bad", "bad")
+	wantOne := Metadata{URL: "https://www.youtube.com/watch?v=one", Title: "one", Duration: "185", Thumbnail: "https://i.ytimg.com/one.jpg", Uploader: "Artist"}
+	wantTwo := Metadata{URL: "https://youtu.be/two", Title: "two", IsLive: true}
 	tests := []struct {
-		name       string
-		limit      int
-		fake       fakeYtDlp
-		wantTitles []string
-		wantStats  MetadataSearchStats
-		wantErr    bool
+		name      string
+		limit     int
+		proxy     string
+		fake      fakeYtDlp
+		want      []Metadata
+		wantStats MetadataSearchStats
+		wantErr   bool
 	}{
 		{
-			name:       "entries wrapper drops invalid payloads",
-			limit:      5,
-			fake:       fakeYtDlp{stdout: `{"entries":[` + one + `,` + bad + `,{"title":"missing url"},` + two + `]}`},
-			wantTitles: []string{"one", "two"},
-			wantStats:  MetadataSearchStats{RawEntryCount: 4, ValidMetadataCount: 2, InvalidPayloadDropCount: 2},
+			name:      "entries wrapper drops invalid payloads",
+			limit:     5,
+			fake:      fakeYtDlp{stdout: `{"entries":[` + one + `,` + bad + `,{"title":"missing url"},` + two + `]}`},
+			want:      []Metadata{wantOne, wantTwo},
+			wantStats: MetadataSearchStats{RawEntryCount: 4, ValidMetadataCount: 2, InvalidPayloadDropCount: 2},
 		},
 		{
-			name:       "JSON lines skip empty objects",
-			limit:      5,
-			fake:       fakeYtDlp{stdout: one + "\n{}\n" + two + "\n"},
-			wantTitles: []string{"one", "two"},
-			wantStats:  MetadataSearchStats{RawEntryCount: 2, ValidMetadataCount: 2},
+			name:      "JSON lines skip empty objects",
+			limit:     5,
+			proxy:     "socks5h://127.0.0.1:18081",
+			fake:      fakeYtDlp{stdout: one + "\n{}\n" + two + "\n"},
+			want:      []Metadata{wantOne, wantTwo},
+			wantStats: MetadataSearchStats{RawEntryCount: 2, ValidMetadataCount: 2},
 		},
 		{
-			name:       "limit caps results but every entry is counted",
-			limit:      1,
-			fake:       fakeYtDlp{stdout: `{"entries":[` + one + `,` + two + `,` + bad + `]}`},
-			wantTitles: []string{"one"},
-			wantStats:  MetadataSearchStats{RawEntryCount: 3, ValidMetadataCount: 2, InvalidPayloadDropCount: 1},
+			name:      "limit caps results but every entry is counted",
+			limit:     1,
+			fake:      fakeYtDlp{stdout: `{"entries":[` + one + `,` + two + `,` + bad + `]}`},
+			want:      []Metadata{wantOne},
+			wantStats: MetadataSearchStats{RawEntryCount: 3, ValidMetadataCount: 2, InvalidPayloadDropCount: 1},
 		},
 		{
-			name:       "no entries",
-			limit:      5,
-			fake:       fakeYtDlp{stdout: `{"entries":[]}`},
-			wantTitles: []string{},
+			name:  "no entries",
+			limit: 5,
+			fake:  fakeYtDlp{stdout: `{"entries":[]}`},
 		},
 		{
-			name:       "valid stdout survives a failing command",
-			limit:      5,
-			fake:       fakeYtDlp{stdout: one + "\n" + two, stderr: "ERROR: [youtube] unavailable trailing candidate", exitCode: 1},
-			wantTitles: []string{"one", "two"},
-			wantStats:  MetadataSearchStats{RawEntryCount: 2, ValidMetadataCount: 2},
+			name:      "valid stdout survives a failing command",
+			limit:     5,
+			fake:      fakeYtDlp{stdout: one + "\n" + two, stderr: "ERROR: [youtube] unavailable trailing candidate", exitCode: 1},
+			want:      []Metadata{wantOne, wantTwo},
+			wantStats: MetadataSearchStats{RawEntryCount: 2, ValidMetadataCount: 2},
 		},
 		{
 			name:    "failing command without valid stdout",
@@ -279,16 +284,21 @@ func TestSearchMetadataWithStats(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			t.Setenv("YTDLP_PROXY", "")
+			t.Setenv("YTDLP_PROXY", tt.proxy)
 			fake := tt.fake
 
 			result, err := SearchMetadataWithStats(context.Background(), " lofi hip hop ", tt.limit, fake.command())
 
-			wantArgs, buildErr := BuildSearchMetadataArgs(fmt.Sprintf("ytsearch%d:lofi hip hop", tt.limit))
-			if buildErr != nil {
-				t.Fatalf("BuildSearchMetadataArgs returned error: %v", buildErr)
+			want := []string{"yt-dlp"}
+			if tt.proxy != "" {
+				want = append(want, "--proxy", tt.proxy)
 			}
-			if want := append([]string{"yt-dlp"}, wantArgs...); len(fake.calls) != 1 || !slices.Equal(fake.calls[0], want) {
+			want = append(want,
+				"--ignore-config", "--no-cache-dir", "--remote-components", "ejs:github",
+				"--flat-playlist", "--dump-json", "--no-playlist", "--skip-download",
+				fmt.Sprintf("ytsearch%d:lofi hip hop", tt.limit),
+			)
+			if len(fake.calls) != 1 || !slices.Equal(fake.calls[0], want) {
 				t.Fatalf("yt-dlp calls = %q, want one call with %q", fake.calls, want)
 			}
 			if tt.wantErr {
@@ -300,22 +310,15 @@ func TestSearchMetadataWithStats(t *testing.T) {
 			if err != nil {
 				t.Fatalf("SearchMetadataWithStats returned error: %v", err)
 			}
-			titles := []string{}
-			for _, metadata := range result.Results {
-				titles = append(titles, metadata.Title)
-			}
-			if !slices.Equal(titles, tt.wantTitles) || result.Stats != tt.wantStats {
-				t.Fatalf("SearchMetadataWithStats titles = %q stats = %+v, want %q %+v", titles, result.Stats, tt.wantTitles, tt.wantStats)
-			}
-			plain, err := SearchMetadata(context.Background(), " lofi hip hop ", tt.limit, fake.command())
-			if err != nil || !reflect.DeepEqual(plain, result.Results) {
-				t.Fatalf("SearchMetadata = %+v, %v; want the WithStats results", plain, err)
+			if !slices.Equal(result.Results, tt.want) || result.Stats != tt.wantStats {
+				t.Fatalf("SearchMetadataWithStats = %+v, want results %+v and stats %+v", result, tt.want, tt.wantStats)
 			}
 		})
 	}
 }
 
 func TestSearchMetadataRejectsQueriesBeforeYtDlp(t *testing.T) {
+	t.Setenv("YTDLP_PROXY", "")
 	tests := []struct {
 		query string
 		limit int
@@ -364,7 +367,23 @@ var metadataOperations = []struct {
 	},
 }
 
+func TestMetadataCommandRejectsInvalidProxyBeforeYtDlp(t *testing.T) {
+	t.Setenv("YTDLP_PROXY", "socks5h://user:pass@127.0.0.1:18081")
+	for _, operation := range metadataOperations {
+		t.Run(operation.name, func(t *testing.T) {
+			fake := &fakeYtDlp{stdout: videoPayload(testVideoURL, "unexpected")}
+
+			err := operation.run(context.Background(), fake.command())
+
+			if !errors.Is(err, ytdlp.ErrInvalidProxyURL) || len(fake.calls) != 0 {
+				t.Fatalf("error = %v, calls = %q; want ErrInvalidProxyURL before yt-dlp runs", err, fake.calls)
+			}
+		})
+	}
+}
+
 func TestMetadataCommandFailuresAreClassifiedWithoutLeakingOutput(t *testing.T) {
+	t.Setenv("YTDLP_PROXY", "")
 	tests := []struct {
 		name       string
 		fake       fakeYtDlp
@@ -455,6 +474,7 @@ func TestMetadataCommandFailuresAreClassifiedWithoutLeakingOutput(t *testing.T) 
 }
 
 func TestMetadataCommandReportsContextCancellation(t *testing.T) {
+	t.Setenv("YTDLP_PROXY", "")
 	for _, operation := range metadataOperations {
 		t.Run(operation.name, func(t *testing.T) {
 			ctx, cancel := context.WithCancel(context.Background())
