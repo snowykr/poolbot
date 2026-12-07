@@ -87,7 +87,7 @@ class GttsConnectionSetupDeadlineTest(unittest.IsolatedAsyncioTestCase):
             patch.object(app, "SYNTH_BUDGET_SECONDS", BUDGET_SECONDS),
             patch.object(app, "synthesize_edge", side_effect=peers.edge_is_down),
             patch.object(app, "edge_recent_failure", app.RecentFailureMemory(60.0)),
-            patch.object(app, "resolver_executor", app.ResolverExecutor(2, 1)),
+            patch.object(app, "gtts_resolver_executor", app.ResolverExecutor(2, 1)),
             patch.object(
                 gtts_transport.urllib.request, "getproxies", return_value={}
             ),
@@ -138,7 +138,7 @@ class GttsConnectionSetupDeadlineTest(unittest.IsolatedAsyncioTestCase):
         pool.submit(self.look_up, PROVIDER_HOST)
         self.assertTrue(self.lookup_entered.wait(peers.TRICKLE_SECONDS))
 
-        with patch.object(app, "resolver_executor", pool), patch.object(
+        with patch.object(app, "gtts_resolver_executor", pool), patch.object(
             app, "SYNTH_BUDGET_SECONDS", peers.TRICKLE_SECONDS
         ):
             for voice_key in VOICE_PATHS:

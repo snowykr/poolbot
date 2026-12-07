@@ -392,7 +392,7 @@ class SeverableSockets:
 def resolve_within_budget(
     host: str, port: int, budget: SynthBudget
 ) -> list[tuple[object, ...]]:
-    lookup = resolver_executor.submit(
+    lookup = gtts_resolver_executor.submit(
         socket.getaddrinfo,
         host.strip("[]") if host.startswith("[") else host,
         port,
@@ -1345,6 +1345,9 @@ class ResolverExecutor(ThreadPoolExecutor):
 
 RESOLVER_QUEUE_CAPACITY = max(1, SYNTH_MAX_CONCURRENCY // 4)
 resolver_executor = ResolverExecutor(
+    SYNTH_MAX_CONCURRENCY, RESOLVER_QUEUE_CAPACITY
+)
+gtts_resolver_executor = ResolverExecutor(
     SYNTH_MAX_CONCURRENCY, RESOLVER_QUEUE_CAPACITY
 )
 
