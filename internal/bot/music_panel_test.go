@@ -552,44 +552,49 @@ func TestScheduleMusicPanelRefreshPreservesDelayedRecreateAcrossOrdinaryRefresh(
 }
 
 func TestScheduleMusicPanelRefreshCoalescesOrdinaryRefreshes(t *testing.T) {
-	b := newTestBot()
-	t.Cleanup(func() {
-		b.lifecycleCancel()
-	})
-	channelID := "channel-1"
-	panelID := "100"
-	b.getMusicPanelConfigFn = func(string) (*models.MusicChannel, error) {
-		return &models.MusicChannel{GuildID: "guild-1", ChannelID: &channelID, PanelMessageID: &panelID, ConfigGeneration: 1, Enabled: true}, nil
-	}
-	session := &discordSession{}
-	session.ChannelMessageFn = func(_ string, messageID string) (*discordMessage, error) {
-		return &discordMessage{ID: messageID, ChannelID: channelID}, nil
-	}
-	var edits atomic.Int32
-	edited := make(chan struct{}, 1)
-	session.EditChannelMessageFn = func(_ string, messageID string, _ discordMessageSpec) (*discordMessage, error) {
-		edits.Add(1)
-		select {
-		case edited <- struct{}{}:
-		default:
+	synctest.Test(t, func(t *testing.T) {
+		b := newTestBot()
+		defer b.lifecycleCancel()
+		channelID := "channel-1"
+		panelID := "100"
+		b.getMusicPanelConfigFn = func(string) (*models.MusicChannel, error) {
+			return &models.MusicChannel{GuildID: "guild-1", ChannelID: &channelID, PanelMessageID: &panelID, ConfigGeneration: 1, Enabled: true}, nil
 		}
-		return &discordMessage{ID: messageID, ChannelID: channelID}, nil
-	}
-	b.runtime = newDiscordRuntime(session)
+		session := &discordSession{}
+		session.ChannelMessageFn = func(_ string, messageID string) (*discordMessage, error) {
+			return &discordMessage{ID: messageID, ChannelID: channelID}, nil
+		}
+		var edits atomic.Int32
+		session.EditChannelMessageFn = func(_ string, messageID string, _ discordMessageSpec) (*discordMessage, error) {
+			edits.Add(1)
+			return &discordMessage{ID: messageID, ChannelID: channelID}, nil
+		}
+		b.runtime = newDiscordRuntime(session)
 
-	b.scheduleMusicPanelRefresh(musicPanelRefreshRequest{guildID: "guild-1", delay: 20 * time.Millisecond})
-	b.scheduleMusicPanelRefresh(musicPanelRefreshRequest{guildID: "guild-1", delay: 20 * time.Millisecond})
-	b.scheduleMusicPanelRefresh(musicPanelRefreshRequest{guildID: "guild-1", delay: 20 * time.Millisecond})
+		const delay = 20 * time.Millisecond
+		req := musicPanelRefreshRequest{guildID: "guild-1", delay: delay}
+		// Stagger admissions so both superseded deadlines pass before the latest one.
+		b.scheduleMusicPanelRefresh(req)
+		synctest.Wait()
+		time.Sleep(5 * time.Millisecond)
+		b.scheduleMusicPanelRefresh(req)
+		synctest.Wait()
+		time.Sleep(5 * time.Millisecond)
+		b.scheduleMusicPanelRefresh(req)
+		synctest.Wait()
 
-	select {
-	case <-edited:
-	case <-time.After(time.Second):
-		t.Fatal("timed out waiting for coalesced ordinary panel edit")
-	}
-	<-time.After(50 * time.Millisecond)
-	if got := edits.Load(); got != 1 {
-		t.Fatalf("ordinary refresh edits = %d, want one coalesced edit", got)
-	}
+		time.Sleep(delay - time.Nanosecond)
+		synctest.Wait()
+		if got := edits.Load(); got != 0 {
+			t.Fatalf("ordinary refresh edits before latest deadline = %d, want 0", got)
+		}
+
+		time.Sleep(time.Nanosecond)
+		synctest.Wait()
+		if got := edits.Load(); got != 1 {
+			t.Fatalf("ordinary refresh edits at latest deadline = %d, want 1", got)
+		}
+	})
 }
 
 func TestScheduleMusicPanelRefreshDropsSupersededOrdinaryRefreshQueuedBehindEdit(t *testing.T) {
