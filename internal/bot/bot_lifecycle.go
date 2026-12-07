@@ -78,7 +78,7 @@ func (b *Bot) stop() {
 		cancelObservedCleanupTask(task)
 	}
 
-	b.runStopStep(deadline, "discord_runtime", b.closeDiscordRuntimes)
+	b.runStopStep(deadline, "discord_runtime", func() { b.closeDiscordRuntimes(deadline) })
 	logger.Info("Bot disconnected from Discord")
 }
 
@@ -108,19 +108,26 @@ func (b *Bot) closeVoiceManagers(deadline time.Time) {
 	closes.Wait()
 }
 
-func (b *Bot) closeDiscordRuntimes() {
+func (b *Bot) closeDiscordRuntimes(deadline time.Time) {
+	ctx, cancel := context.WithDeadline(context.Background(), deadline)
+	defer cancel()
+	var closes sync.WaitGroup
+	closeRuntime := func(name string, closeFn func() error) {
+		closes.Go(func() {
+			runRecovered("bot_stop_"+name, func() {
+				if err := closeFn(); err != nil {
+					logger.Error("Failed to close %s: %v", name, err)
+				}
+			})
+		})
+	}
 	if b.sessionCloseFn != nil {
-		if err := b.sessionCloseFn(); err != nil {
-			logger.Error("Failed to close Discord session: %v", err)
-		}
+		closeRuntime("Discord session", b.sessionCloseFn)
 	} else if b.runtime != nil {
-		if err := b.runtime.Close(); err != nil {
-			logger.Error("Failed to close Discord runtime: %v", err)
-		}
+		closeRuntime("Discord runtime", func() error { return b.runtime.Close(ctx) })
 	}
 	if b.musicRuntime != nil {
-		if err := b.musicRuntime.Close(); err != nil {
-			logger.Error("Failed to close music Discord runtime: %v", err)
-		}
+		closeRuntime("music Discord runtime", func() error { return b.musicRuntime.Close(ctx) })
 	}
+	closes.Wait()
 }

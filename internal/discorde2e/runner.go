@@ -209,7 +209,7 @@ func Run(ctx context.Context, cfg *Config) (result *Result, err error) {
 	if err != nil {
 		return nil, fmt.Errorf("resolve sender bot user id: %w", err)
 	}
-	poolBot, db, ttsState, err := startPoolBot(cfg, listenerUserID, senderUserID, guildID)
+	poolBot, db, ttsState, err := startPoolBot(ctx, cfg, listenerUserID, senderUserID, guildID)
 	if err != nil {
 		return nil, err
 	}
@@ -392,7 +392,7 @@ func applyE2EConfigToPoolBotBaseConfig(baseCfg *baseconfig.Config, cfg *Config, 
 	baseCfg.DisableTTSAccessStartupReconcile = true
 }
 
-func startPoolBot(cfg *Config, listenerUserID, senderUserID, guildID string) (*internalbot.Bot, *database.Database, *probeTTSStateSnapshot, error) {
+func startPoolBot(ctx context.Context, cfg *Config, listenerUserID, senderUserID, guildID string) (*internalbot.Bot, *database.Database, *probeTTSStateSnapshot, error) {
 	baseCfg, err := loadPoolBotBaseConfig(cfg, listenerUserID)
 	if err != nil {
 		return nil, nil, nil, err
@@ -419,7 +419,8 @@ func startPoolBot(cfg *Config, listenerUserID, senderUserID, guildID string) (*i
 		_ = db.Close()
 		return nil, nil, nil, fmt.Errorf("create PoolBot runtime: %w", err)
 	}
-	if err := poolBot.Start(); err != nil {
+	if err := poolBot.Start(ctx); err != nil {
+		poolBot.Stop()
 		if restoreErr := restoreProbeTTSState(db, ttsState); restoreErr != nil {
 			err = fmt.Errorf("%w; additionally failed to restore probe TTS state: %v", err, restoreErr)
 		}

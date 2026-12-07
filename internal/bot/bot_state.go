@@ -91,6 +91,8 @@ type Bot struct {
 	expiryWorkerStarted              bool
 	expiryWorkerID                   string
 	timezone                         *time.Location
+	startupMu                        sync.Mutex
+	startupCtx                       context.Context
 	lifecycleCtx                     context.Context
 	lifecycleCancel                  context.CancelFunc
 	commandRegistrar                 commandRegistrar
@@ -180,7 +182,7 @@ type Bot struct {
 	registerGlobalCommandsFn                                 func(applicationID string, commands []commandSpec) ([]registeredCommand, error)
 	probeCartesiaVoiceCommandsFn                             func(ctx context.Context) cartesiaCommandCapabilityOutcome
 	executeImmediateCleanupFn                                func(ctx context.Context, channel *discordChannel, duration *time.Duration) (int, error)
-	sessionOpenFn                                            func() error
+	sessionOpenFn                                            func(context.Context) error
 	sessionCloseFn                                           func() error
 	loadPersistentTTSAccessDataFn                            func() error
 	reconcileGuildTTSAccessFn                                func(guildID string, allowTrackedGrantCleanup bool) error

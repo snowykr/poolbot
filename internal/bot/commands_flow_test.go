@@ -5936,12 +5936,12 @@ func TestHandleReadyEventLoadsPersistentDataEvenWhenRegisterCommandsFails(t *tes
 func TestStartUsesSessionOpenHook(t *testing.T) {
 	b := newTestBot()
 	openCalls := 0
-	b.sessionOpenFn = func() error {
+	b.sessionOpenFn = func(context.Context) error {
 		openCalls++
 		return nil
 	}
 
-	if err := b.Start(); err != nil {
+	if err := b.Start(t.Context()); err != nil {
 		t.Fatalf("Start returned error: %v", err)
 	}
 	if openCalls != 1 {
@@ -5952,12 +5952,12 @@ func TestStartUsesSessionOpenHook(t *testing.T) {
 func TestStartReturnsSessionOpenError(t *testing.T) {
 	b := newTestBot()
 	openCalls := 0
-	b.sessionOpenFn = func() error {
+	b.sessionOpenFn = func(context.Context) error {
 		openCalls++
 		return fmt.Errorf("gateway offline")
 	}
 
-	err := b.Start()
+	err := b.Start(t.Context())
 	if err == nil {
 		t.Fatal("expected start error")
 	}
@@ -5971,11 +5971,11 @@ func TestStartReturnsSessionOpenError(t *testing.T) {
 
 func TestStartAnnotatesDisallowedIntentError(t *testing.T) {
 	b := newTestBot()
-	b.sessionOpenFn = func() error {
+	b.sessionOpenFn = func(context.Context) error {
 		return fmt.Errorf("websocket: close 4014: Disallowed intent(s)")
 	}
 
-	err := b.Start()
+	err := b.Start(t.Context())
 	if err == nil {
 		t.Fatal("expected start error")
 	}
