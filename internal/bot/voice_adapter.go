@@ -98,13 +98,6 @@ func (c *disgoWrappedVoiceConnection) Disconnect() error {
 	return c.inner.Disconnect()
 }
 
-func (c *disgoWrappedVoiceConnection) PendingOpusFrames() int {
-	if c == nil || c.inner == nil {
-		return 0
-	}
-	return c.inner.PendingOpusFrames()
-}
-
 func (c *disgoWrappedVoiceConnection) ForcePreSignalTTSPlaybackSpeaking() bool {
 	if c == nil || c.inner == nil {
 		return false

@@ -49,8 +49,9 @@ audible playback lagged behind queued transport drain.
 - E2E transition tracking records ordered speaking start/stop transitions as evidence for the local
   contract, without treating remote Discord UI acknowledgement as deterministic.
 - Drain-timeout recovery clears the session instead of wedging the guild worker.
-- Transport wrapper coverage includes pending-frame counting and transport-ready/dead-channel
-  behavior.
+- Direct disgo transport tests cover synchronous UDP writes, speaking and egress timing, and
+  transport-ready/dead-channel behavior. Playback tests exercise drain with a transport that
+  exposes a nonzero backlog.
 
 ## Verification performed
 
