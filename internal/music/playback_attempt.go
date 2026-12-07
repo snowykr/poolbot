@@ -5,8 +5,7 @@ import (
 	"fmt"
 )
 
-// RecoverableTransportPlaybackError reports a playback failure that can be
-// retried after reconnecting voice transport and seeking to the recorded offset.
+// RecoverableTransportPlaybackError reports a playback failure that a reconnect and seek can recover.
 type RecoverableTransportPlaybackError struct {
 	SentPackets    int
 	ResumeMS       int
@@ -32,9 +31,7 @@ func (e *RecoverableTransportPlaybackError) Unwrap() error {
 	return e.Err
 }
 
-// PlaybackAttempt carries session-owned retry metadata for the active playback
-// attempt. It is read-only to callers and never represents user-supplied queue
-// metadata.
+// PlaybackAttempt carries retry metadata for the active playback attempt.
 type PlaybackAttempt struct {
 	ResumeMS       int
 	ResumeAttempt  int
@@ -61,8 +58,7 @@ func (a playbackAttempt) contextValue() PlaybackAttempt {
 	}
 }
 
-// PlaybackAttemptFromContext returns retry metadata attached by SessionManager
-// to the current playback attempt.
+// PlaybackAttemptFromContext returns the retry metadata attached to a playback context.
 func PlaybackAttemptFromContext(ctx context.Context) (PlaybackAttempt, bool) {
 	if ctx == nil {
 		return PlaybackAttempt{}, false

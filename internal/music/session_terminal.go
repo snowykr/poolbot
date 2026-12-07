@@ -13,9 +13,7 @@ func (m *SessionManager) RequestStop(guildID string) bool {
 	return stopped
 }
 
-// RequestStopAfterObservedVoiceLeave is RequestStop for a stop caused by the
-// music bot having already left its voice channel, so the teardown that
-// follows produces no further leave of its own.
+// RequestStopAfterObservedVoiceLeave is RequestStop for a bot that has already left its voice channel.
 func (m *SessionManager) RequestStopAfterObservedVoiceLeave(guildID string) bool {
 	_, stopped := m.requestStopIntent(guildID, true)
 	return stopped

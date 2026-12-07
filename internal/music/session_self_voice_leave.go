@@ -8,8 +8,7 @@ import (
 
 const selfVoiceLeaveGrace = 5 * time.Second
 
-// SessionLogReasonRemovedFromVoiceChannel marks a session that stopped because
-// the music bot was no longer in its voice channel when the transport failed.
+// SessionLogReasonRemovedFromVoiceChannel marks a session stopped because the bot left its voice channel.
 const SessionLogReasonRemovedFromVoiceChannel = "removed_from_voice_channel"
 
 type selfVoiceLeave struct {
@@ -17,14 +16,10 @@ type selfVoiceLeave struct {
 	expiresAt time.Time
 }
 
-// OwnVoiceChannelFunc reports the voice channel the music bot currently
-// occupies in a guild. known is false when that cannot be determined.
+// OwnVoiceChannelFunc reports the music bot's current voice channel in a guild, if known.
 type OwnVoiceChannelFunc func(guildID string) (channelID string, known bool)
 
-// ConsumeSelfInitiatedVoiceLeave reports whether the music bot leaving
-// channelID is a departure the guild session caused itself. Each departure is
-// matched at most once and only for a bounded time, so any other leave is
-// treated as external.
+// ConsumeSelfInitiatedVoiceLeave reports, once per departure, whether the session itself caused the bot to leave channelID.
 func (m *SessionManager) ConsumeSelfInitiatedVoiceLeave(guildID, channelID string) bool {
 	if m == nil {
 		return false
