@@ -730,9 +730,13 @@ func (b *Bot) handleMusicPanelSearchModalSubmit(handle commandInteractionHandle,
 		b.logMusicPanelInteractionFailure("keyword_change_defer", handle, session, err)
 		return
 	}
+	b.discardMusicPanelSearchSession(session.id)
 	slot.start(musicGuildWork{
-		run:       func(context.Context) { b.replaceMusicPanelSearchSession(handle, data, session, query) },
-		abandoned: func(reason error) { b.followUpMusicPanelAbandoned("keyword_change_abandoned", handle, session, reason) },
+		run: func(context.Context) { b.replaceMusicPanelSearchSession(handle, data, session, query) },
+		abandoned: func(reason error) {
+			b.storeMusicPanelSearchSession(session)
+			b.followUpMusicPanelAbandoned("keyword_change_abandoned", handle, session, reason)
+		},
 	})
 }
 
