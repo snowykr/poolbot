@@ -2,14 +2,19 @@ package bot
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"net/http"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	disgobot "github.com/disgoorg/disgo/bot"
 	disgorest "github.com/disgoorg/disgo/rest"
 	"poolbot/internal/models"
 )
@@ -1580,6 +1585,213 @@ func TestExpiryWorkerRevalidatesAuthorizationImmediatelyBeforeDiscordDelete(t *t
 	}
 	if deleteCalls != 0 {
 		t.Fatalf("expected revalidation miss to skip Discord delete, got %d delete calls", deleteCalls)
+	}
+}
+
+func TestExpiryWorkerReauthorizesExactTimerDeletesAfterDisgoWait(t *testing.T) {
+	now := time.Date(2026, time.November, 25, 12, 0, 0, 0, time.UTC)
+	const channelID = "123456789"
+	const bulk = "POST /channels/" + channelID + "/messages/bulk-delete"
+	firstOldID := snowflakeID(now.Add(-16 * 24 * time.Hour))
+	firstSingle := "DELETE /channels/" + channelID + "/messages/" + firstOldID
+	// Even a local fault that wraps a Discord-shaped error must not consume a denial.
+	storeErr := fmt.Errorf("authorization query failed: %w", terminalChannelLookupError(http.StatusForbidden, discordErrCodeMissingPermissions, "Missing Permissions"))
+	for _, tt := range []struct {
+		name           string
+		changeOnWait   int
+		change         string
+		mixed          bool
+		rateLimitSend  int
+		wantWaits      int
+		wantRequests   []string
+		wantFinalized  []int64
+		wantReleased   []int64
+		wantRetryDelay time.Duration
+		wantErr        error
+	}{
+		{name: "current policy", wantWaits: 1, wantRequests: []string{bulk}, wantFinalized: []int64{1, 2}},
+		{name: "suspension before first send", changeOnWait: 1, change: "suspend", wantWaits: 1, wantReleased: []int64{1, 2}},
+		{name: "suspension before bulk retry", changeOnWait: 2, change: "suspend", rateLimitSend: 1, wantWaits: 2, wantRequests: []string{bulk}, wantReleased: []int64{1, 2}},
+		{name: "future denial retry", changeOnWait: 1, change: "hold", wantWaits: 1, wantReleased: []int64{1, 2}},
+		{name: "same generation policy replacement", changeOnWait: 1, change: "replace", wantWaits: 1, wantReleased: []int64{1, 2}},
+		{name: "part of bulk lost ownership", changeOnWait: 1, change: "retoken", wantWaits: 1, wantReleased: []int64{1, 2}},
+		{name: "same sized authorization for wrong IDs", changeOnWait: 1, change: "wrong set", wantWaits: 1, wantReleased: []int64{1, 2}},
+		{name: "missing authorizer cannot send", change: "no authorizer", wantWaits: 1, wantReleased: []int64{1, 2}, wantRetryDelay: computeExpiryRetryDelay(2)},
+		{name: "bulk success then singleton retry refused", changeOnWait: 3, change: "suspend", mixed: true, rateLimitSend: 2, wantWaits: 3,
+			wantRequests: []string{bulk, firstSingle}, wantFinalized: []int64{1, 2}, wantReleased: []int64{3, 4}},
+		{name: "bulk success then singleton authorization fault", changeOnWait: 2, change: "fault", mixed: true, wantWaits: 2,
+			wantRequests: []string{bulk}, wantFinalized: []int64{1, 2}, wantReleased: []int64{3, 4}, wantRetryDelay: computeExpiryRetryDelay(2), wantErr: storeErr},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			b := newTestBot()
+			b.cleanupNowFn = func() time.Time { return now }
+			policy := models.Channel{GuildID: "guild-1", ChannelID: channelID, Enabled: true, Option: "timer", Interval: 600, ConfigGeneration: 7, PolicyRevision: 31}
+			live := policy
+			b.getChannelConfigFn = func(string, string) (*models.Channel, error) { return &policy, nil }
+			var claimed []*models.MessageExpiry
+			liveTokens := map[int64]string{}
+			for i, age := range []time.Duration{30 * time.Minute, 20 * time.Minute, 16 * 24 * time.Hour, 15 * 24 * time.Hour} {
+				if i >= 2 && !tt.mixed {
+					break
+				}
+				id := int64(i + 1)
+				token := fmt.Sprintf("lease-%d", id)
+				created := now.Add(-age)
+				claimed = append(claimed, &models.MessageExpiry{ID: id, MessageID: snowflakeID(created), GuildID: policy.GuildID, ChannelID: policy.ChannelID,
+					Source: models.MessageExpirySourceUserMessage, CreatedAt: created, ExpiresAt: created.Add(10 * time.Minute),
+					ConfigGeneration: policy.ConfigGeneration, Attempts: 2, LeaseToken: &token})
+				liveTokens[id] = token
+			}
+			var preflights int
+			b.authorizeClaimedMessageExpiriesForDeleteFn = func(_ context.Context, rows []*models.MessageExpiry) ([]*models.MessageExpiry, error) {
+				preflights++
+				return rows, nil
+			}
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			var waits, checks int
+			var requests, settlements []string
+			var finalized, released []int64
+			limiter := &cleanupPolicyReadRateLimiter{RateLimiter: disgorest.NewRateLimiter(), afterWait: func() {
+				waits++
+				if waits != tt.changeOnWait {
+					return
+				}
+				switch tt.change {
+				case "suspend":
+					live.PermissionSuspendedAt = &now
+				case "hold":
+					retryAt := now.Add(time.Minute)
+					live.DeniedRetryAt = &retryAt
+				case "replace":
+					live.PolicyRevision++
+				case "retoken":
+					liveTokens[1] = "different owner"
+				}
+			}}
+			ids := func(rows []*models.MessageExpiry) []int64 {
+				t.Helper()
+				var got []int64
+				for _, row := range rows {
+					if row.ID < 1 || row.ID > int64(len(claimed)) || row.LeaseToken == nil || *row.LeaseToken != *claimed[row.ID-1].LeaseToken {
+						t.Fatalf("operation did not use the original expiry lease: %+v", row)
+					}
+					got = append(got, row.ID)
+				}
+				return got
+			}
+			authorize := func(checkCtx context.Context, rows []*models.MessageExpiry, revision int64) ([]*models.MessageExpiry, error) {
+				checks++
+				wantIDs := []int64{1, 2}
+				if tt.mixed && waits > 1 {
+					wantIDs = []int64{3}
+				}
+				if preflights != 2 || !limiter.locked || waits != checks || ctx != checkCtx || revision != policy.PolicyRevision || !slices.Equal(ids(rows), wantIDs) {
+					t.Fatalf("bad check at wait %d: preflights=%d, checks=%d, locked=%v, revision=%d, rows=%v; want exact rows %v",
+						waits, preflights, checks, limiter.locked, revision, ids(rows), wantIDs)
+				}
+				if waits == tt.changeOnWait {
+					switch tt.change {
+					case "fault":
+						return nil, storeErr
+					case "wrong set":
+						return []*models.MessageExpiry{rows[0], rows[0]}, nil
+					}
+				}
+				if revision != live.PolicyRevision || live.PermissionSuspendedAt != nil || (live.DeniedRetryAt != nil && live.DeniedRetryAt.After(now)) {
+					return nil, nil
+				}
+				var authorized []*models.MessageExpiry
+				for _, row := range rows {
+					if liveTokens[row.ID] == *row.LeaseToken {
+						authorized = append(authorized, row)
+					}
+				}
+				return authorized, nil
+			}
+			transport := cleanupProofTransport(func(req *http.Request) (*http.Response, error) {
+				request := req.Method + " " + req.URL.Path
+				requests = append(requests, request)
+				if waits != checks || !limiter.locked {
+					t.Fatalf("request reached transport without post-wait check: waits=%d, checks=%d", waits, checks)
+				}
+				if request == bulk {
+					var payload struct {
+						Messages []string `json:"messages"`
+					}
+					if err := json.NewDecoder(req.Body).Decode(&payload); err != nil || !slices.Equal(payload.Messages, []string{claimed[0].MessageID, claimed[1].MessageID}) {
+						t.Fatalf("bulk payload = %v, %v; want the two checked messages", payload, err)
+					}
+				}
+				status, body := http.StatusNoContent, ""
+				headers := make(http.Header)
+				if len(requests) == tt.rateLimitSend {
+					status, body = http.StatusTooManyRequests, `{}`
+					headers.Set("X-RateLimit-Bucket", "test-bucket")
+					headers.Set("Retry-After", "0")
+					headers.Set("Via", "1.1 discord")
+				} else if tt.mixed && request == bulk {
+					// The next guarded singleton must not require the earlier chunk's leases.
+					delete(liveTokens, 1)
+					delete(liveTokens, 2)
+				}
+				return &http.Response{StatusCode: status, Header: headers, Body: io.NopCloser(strings.NewReader(body))}, nil
+			})
+			b.runtime = newDisgoRuntime(&disgobot.Client{Rest: disgorest.New(disgorest.NewClient("test-token",
+				disgorest.WithURL("https://expiry-worker.invalid"), disgorest.WithRateLimiter(limiter),
+				disgorest.WithHTTPClient(&http.Client{Transport: transport})))})
+			b.deleteClaimedMessageExpiriesFn = func(_ context.Context, rows []*models.MessageExpiry) (int64, error) {
+				settlements = append(settlements, "finalize")
+				finalized = append(finalized, ids(rows)...)
+				return int64(len(rows)), nil
+			}
+			b.releaseClaimedMessageExpiriesFn = func(_ context.Context, rows []*models.MessageExpiry, delay time.Duration, _ string) (int64, error) {
+				if delay != tt.wantRetryDelay {
+					t.Errorf("release delay = %v, want %v", delay, tt.wantRetryDelay)
+				}
+				settlements = append(settlements, "release")
+				released = append(released, ids(rows)...)
+				return int64(len(rows)), nil
+			}
+			b.markClaimedMessageExpiriesFailedFn = func(context.Context, []*models.MessageExpiry, string) (int64, error) {
+				t.Fatal("local authorization refusal must not permanently fail an expiry")
+				return 0, nil
+			}
+			b.recordCleanupPermissionDenialFn = func(context.Context, string, string, int64, int, time.Time) (*models.Channel, error) {
+				t.Fatal("local authorization refusal must not count as a Discord permission denial")
+				return nil, nil
+			}
+			targets, err := newClaimedMessageExpiryTargets(claimed)
+			if err != nil {
+				t.Fatal(err)
+			}
+			current, stale, err := b.partitionClaimedMessageExpiryTargetsByCurrentTimerConfig(targets)
+			if err != nil || len(current) != len(claimed) || len(stale) != 0 {
+				t.Fatalf("could not admit fixture before Discord wait: current=%d stale=%d, err=%v", len(current), len(stale), err)
+			}
+			wantChecks := tt.wantWaits
+			if tt.change == "no authorizer" {
+				wantChecks = 0
+				var rejected *cleanupMessageDispatchRejected
+				if err := b.processClaimedMessageExpiries(ctx, claimed); !errors.As(err, &rejected) || rejected.cause == nil {
+					t.Fatalf("missing guarded storage must reject real REST, got %v", err)
+				}
+			} else {
+				batch := groupClaimedMessageExpiryTargetBatches(current)[0]
+				if err := b.deleteReadyClaimedMessageExpiryBatch(ctx, batch, authorize); !errors.Is(err, tt.wantErr) {
+					t.Fatalf("expiry batch error = %v, want %v", err, tt.wantErr)
+				}
+			}
+			if !slices.Equal(requests, tt.wantRequests) || waits != tt.wantWaits || checks != wantChecks || limiter.locked {
+				t.Fatalf("requests=%v waits=%d checks=%d locked=%t; want requests=%v, %d waits, %d checks and unlocked", requests, waits, checks, limiter.locked, tt.wantRequests, tt.wantWaits, wantChecks)
+			}
+			if !slices.Equal(finalized, tt.wantFinalized) || !slices.Equal(released, tt.wantReleased) {
+				t.Fatalf("finalized=%v released=%v; want finalized=%v released=%v", finalized, released, tt.wantFinalized, tt.wantReleased)
+			}
+			if tt.mixed && !slices.Equal(settlements, []string{"finalize", "release"}) {
+				t.Fatalf("settlement order = %v, want first request finalized before unattempted rows are released", settlements)
+			}
+		})
 	}
 }
 

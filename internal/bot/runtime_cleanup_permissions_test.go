@@ -171,10 +171,15 @@ func TestFreshCleanupReactivationPermissionsVerifiesNamedCallerRole(t *testing.T
 			ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 			defer cancel()
 			got, named, err := b.freshCleanupReactivationPermissions(ctx, "100", "200", "900", []string{tc.snapshotRole})
-			if got != cleanupProofRequired || named != tc.want || err != nil {
-				t.Fatalf("permissions = %d, named = %t, error = %v; want %d, %t, nil", got, named, err, cleanupProofRequired, tc.want)
+			var wantPermissions int64
+			wantRoutes := []string{cleanupProofRolesPath, cleanupProofCallerPath}
+			if tc.want {
+				wantPermissions = cleanupProofRequired
+				wantRoutes = append(wantRoutes, cleanupProofChannelPath, cleanupProofGuildPath, cleanupProofBotPath)
 			}
-			wantRoutes := []string{cleanupProofChannelPath, cleanupProofGuildPath, cleanupProofRolesPath, cleanupProofBotPath, cleanupProofCallerPath}
+			if got != wantPermissions || named != tc.want || err != nil {
+				t.Fatalf("permissions = %d, named = %t, error = %v; want %d, %t, nil", got, named, err, wantPermissions, tc.want)
+			}
 			if !slices.Equal(*requested, wantRoutes) {
 				t.Fatalf("routes = %v, want %v", *requested, wantRoutes)
 			}
@@ -205,6 +210,7 @@ func TestFreshCleanupReactivationPermissionsRejectsUnknownEvidence(t *testing.T)
 		{"unlisted bot role", cleanupProofBotPath, `{"user":{"id":"800","bot":true},"roles":["999"]}`, 200},
 		{"wrong caller", cleanupProofCallerPath, `{"user":{"id":"901"},"roles":["301"]}`, 200},
 		{"unlisted caller role", cleanupProofCallerPath, `{"user":{"id":"900"},"roles":["301","999"]}`, 200},
+		{"caller unavailable", cleanupProofCallerPath, `{"code":10007,"message":"Unknown Member"}`, 404},
 		{"REST failure", cleanupProofRolesPath, `{"code":50001,"message":"Missing Access"}`, 403},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -219,6 +225,16 @@ func TestFreshCleanupReactivationPermissionsRejectsUnknownEvidence(t *testing.T)
 			got, named, err := b.freshCleanupReactivationPermissions(ctx, "100", "200", "900", []string{"301"})
 			if got != 0 || named || err == nil || !slices.Contains(*requested, tc.path) {
 				t.Fatalf("permissions = %d, named = %t, error = %v, routes = %v; want failed proof at %s", got, named, err, *requested, tc.path)
+			}
+			var wantRoutes []string
+			switch tc.path {
+			case cleanupProofRolesPath:
+				wantRoutes = []string{cleanupProofRolesPath}
+			case cleanupProofCallerPath:
+				wantRoutes = []string{cleanupProofRolesPath, cleanupProofCallerPath}
+			}
+			if wantRoutes != nil && !slices.Equal(*requested, wantRoutes) {
+				t.Fatalf("routes on unproved caller = %v, want %v", *requested, wantRoutes)
 			}
 		})
 	}
@@ -237,8 +253,9 @@ func TestFreshCleanupReactivationPermissionsDiscardsCanceledRESTProof(t *testing
 		return 0, ""
 	})
 	got, named, err := b.freshCleanupReactivationPermissions(ctx, "100", "200", "900", []string{"301"})
-	if got != 0 || named || !errors.Is(err, context.Canceled) || !slices.Contains(*requested, cleanupProofCallerPath) {
-		t.Fatalf("permissions = %d, named = %t, error = %v, routes = %v; want canceled proof", got, named, err, *requested)
+	wantRoutes := []string{cleanupProofRolesPath, cleanupProofCallerPath}
+	if got != 0 || named || !errors.Is(err, context.Canceled) || !slices.Equal(*requested, wantRoutes) {
+		t.Fatalf("permissions = %d, named = %t, error = %v, routes = %v; want canceled proof with routes %v", got, named, err, *requested, wantRoutes)
 	}
 }
 

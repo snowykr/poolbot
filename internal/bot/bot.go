@@ -1765,13 +1765,11 @@ func (b *Bot) getChannelConfig(guildID, channelID string) (*models.Channel, erro
 }
 
 func (b *Bot) getTimerRecoveryChannelConfig(ctx context.Context, guildID, channelID string, scope timerQueueRecoveryScope) (*models.Channel, error) {
-	if scope.isScoped() {
-		if b.getScopedTimerChannelConfigFn != nil {
-			return b.getScopedTimerChannelConfigFn(ctx, guildID, channelID)
-		}
-		if b.getChannelConfigFn == nil && b.db != nil {
-			return b.db.GetChannelConfigContext(ctx, guildID, channelID)
-		}
+	if scope.isScoped() && b.getScopedTimerChannelConfigFn != nil {
+		return b.getScopedTimerChannelConfigFn(ctx, guildID, channelID)
+	}
+	if b.getChannelConfigFn == nil && b.db != nil {
+		return b.db.GetChannelConfigContext(ctx, guildID, channelID)
 	}
 	return b.getChannelConfig(guildID, channelID)
 }
@@ -4999,22 +4997,23 @@ func (b *Bot) scanTimerRecoveryMessages(ctx context.Context, channel cleanupChan
 		generation = scope.configGeneration
 	}
 	validateConfig := func() (bool, error) {
-		if scope.isScoped() && ctx.Err() != nil {
-			return false, ctx.Err()
+		if err := ctx.Err(); err != nil {
+			return false, err
 		}
-		matches, err := b.validateExpectedTimerCleanupConfigForBackfill(ctx, config.GuildID, config.ChannelID, snapshotInterval, generation, scope)
-		if scope.isScoped() && ctx.Err() != nil {
+		matches, err := b.validateExpectedTimerCleanupConfigForBackfill(ctx, config.GuildID, config.ChannelID, snapshotInterval, generation, config.PolicyRevision, scope)
+		if ctx.Err() != nil {
 			return false, ctx.Err()
 		}
 		return matches, err
 	}
-	var dispatch *cleanupMessageDispatch
+	deleteDispatch := &cleanupMessageDispatch{ctx: ctx, checkPolicy: validateConfig}
+	var historyDispatch *cleanupMessageDispatch
 	if scope.isScoped() {
-		dispatch = &cleanupMessageDispatch{ctx: ctx, checkPolicy: validateConfig}
+		historyDispatch = deleteDispatch
 	}
 
 	for {
-		messages, err := b.fetchChannelMessagesPageWithDispatch(dispatch, channel, beforeID)
+		messages, err := b.fetchChannelMessagesPageWithDispatch(historyDispatch, channel, beforeID)
 		if err != nil {
 			return fmt.Errorf("failed to fetch timer channel messages while scanning existing timer messages: %w", err)
 		}
@@ -5028,7 +5027,7 @@ func (b *Bot) scanTimerRecoveryMessages(ctx context.Context, channel cleanupChan
 			}
 		}
 		if deleteOnly {
-			if err := b.deleteOverdueTimerMessagesTarget(dispatch, channel, messages, messages[0].ID, validateConfig); err != nil {
+			if err := b.deleteOverdueTimerMessagesTarget(deleteDispatch, channel, messages, messages[0].ID, validateConfig); err != nil {
 				return err
 			}
 		} else {
@@ -5051,7 +5050,7 @@ func (b *Bot) scanTimerRecoveryMessages(ctx context.Context, channel cleanupChan
 					if !deleteOverdue {
 						return nil
 					}
-					if err := b.deleteOverdueTimerMessagesTarget(dispatch, channel, messages, messageID(message), validateConfig); err != nil {
+					if err := b.deleteOverdueTimerMessagesTarget(deleteDispatch, channel, messages, messageID(message), validateConfig); err != nil {
 						return err
 					}
 					deleteOnly = true
@@ -5111,7 +5110,7 @@ func (b *Bot) ensureTimerRecoveryExpiry(ctx context.Context, expiry *models.Mess
 
 func (b *Bot) deleteOverdueTimerMessagesForConfigTarget(channel cleanupChannelTarget, config *models.Channel, messages []*discordMessage, firstOverdueMessageID string, expectedInterval int, expectedGeneration int64) error {
 	return b.deleteOverdueTimerMessagesTarget(nil, channel, messages, firstOverdueMessageID, func() (bool, error) {
-		return b.validateExpectedTimerCleanupConfigForBackfill(context.Background(), config.GuildID, config.ChannelID, expectedInterval, expectedGeneration, timerQueueRecoveryScope{})
+		return b.validateExpectedTimerCleanupConfigForBackfill(context.Background(), config.GuildID, config.ChannelID, expectedInterval, expectedGeneration, config.PolicyRevision, timerQueueRecoveryScope{})
 	})
 }
 
@@ -5209,7 +5208,7 @@ func verifyOverdueTimerDeleteResults(overdueIDs []string, results []messageDelet
 	return nil
 }
 
-func (b *Bot) validateExpectedTimerCleanupConfigForBackfill(ctx context.Context, guildID, channelID string, expectedInterval int, expectedGeneration int64, scope timerQueueRecoveryScope) (bool, error) {
+func (b *Bot) validateExpectedTimerCleanupConfigForBackfill(ctx context.Context, guildID, channelID string, expectedInterval int, expectedGeneration, expectedPolicyRevision int64, scope timerQueueRecoveryScope) (bool, error) {
 	if !scope.isScoped() && b.getChannelConfigFn == nil && b.db == nil {
 		return true, nil
 	}
@@ -5226,7 +5225,7 @@ func (b *Bot) validateExpectedTimerCleanupConfigForBackfill(ctx context.Context,
 	if err != nil {
 		return false, nil
 	}
-	if mode != CleanupModeTimer || config.Interval != expectedInterval || !scope.matches(config) ||
+	if mode != CleanupModeTimer || config.Interval != expectedInterval || config.PolicyRevision != expectedPolicyRevision || !scope.matches(config) ||
 		normalizeTimerGeneration(config.ConfigGeneration) != normalizeTimerGeneration(expectedGeneration) ||
 		scope.isScoped() && (config.GuildID != guildID || config.ChannelID != channelID) {
 		return false, nil
@@ -6629,11 +6628,7 @@ func (b *Bot) runTimerQueueRecoveryRequest(ctx context.Context, request timerQue
 
 	observed := *config
 	target := cleanupChannelTarget{GuildID: observed.GuildID, ID: observed.ChannelID}
-	if !request.scope.isScoped() {
-		err = b.scanExistingTimerMessagesForConfigTarget(target, &observed, true)
-	} else {
-		err = b.scanTimerRecoveryMessages(ctx, target, &observed, true, request.scope)
-	}
+	err = b.scanTimerRecoveryMessages(ctx, target, &observed, true, request.scope)
 	if err == nil || ctx.Err() != nil {
 		return timerQueueRecoverySettled
 	}
@@ -6645,7 +6640,7 @@ func (b *Bot) runTimerQueueRecoveryRequest(ctx context.Context, request timerQue
 		return timerQueueRecoveryRecheck
 	}
 	if request.scope.isScoped() {
-		matches, checkErr := b.validateExpectedTimerCleanupConfigForBackfill(ctx, guildID, channelID, observed.Interval, observed.ConfigGeneration, request.scope)
+		matches, checkErr := b.validateExpectedTimerCleanupConfigForBackfill(ctx, guildID, channelID, observed.Interval, observed.ConfigGeneration, observed.PolicyRevision, request.scope)
 		if ctx.Err() != nil {
 			return timerQueueRecoverySettled
 		}

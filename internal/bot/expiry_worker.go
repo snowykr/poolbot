@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	stdErrors "errors"
 	"fmt"
 	"net/http"
 	"sort"
@@ -296,13 +297,17 @@ func (b *Bot) processClaimedMessageExpiries(ctx context.Context, claimed []*mode
 		return nil
 	}
 
+	var authorizeTimerDelete timerExpiryDeleteAuthorizer
+	if b.db != nil {
+		authorizeTimerDelete = b.db.AuthorizeClaimedTimerMessageExpiriesForDelete
+	}
 	batches := groupClaimedMessageExpiryTargetBatches(currentTargets)
 	for _, batch := range batches {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
 
-		if err := b.deleteReadyClaimedMessageExpiryBatch(ctx, batch); err != nil {
+		if err := b.deleteReadyClaimedMessageExpiryBatch(ctx, batch, authorizeTimerDelete); err != nil {
 			return err
 		}
 	}
@@ -355,7 +360,9 @@ func (b *Bot) partitionClaimedMessageExpiryTargetsByCurrentTimerConfig(targets [
 	return current, stale, nil
 }
 
-func (b *Bot) deleteReadyClaimedMessageExpiryBatch(ctx context.Context, batch claimedMessageExpiryBatch) error {
+type timerExpiryDeleteAuthorizer func(context.Context, []*models.MessageExpiry, int64) ([]*models.MessageExpiry, error)
+
+func (b *Bot) deleteReadyClaimedMessageExpiryBatch(ctx context.Context, batch claimedMessageExpiryBatch, authorizeTimerDelete timerExpiryDeleteAuthorizer) error {
 	if len(batch.targets) == 0 {
 		return nil
 	}
@@ -363,7 +370,8 @@ func (b *Bot) deleteReadyClaimedMessageExpiryBatch(ctx context.Context, batch cl
 	var observedPolicy *models.Channel
 	for _, target := range batch.targets {
 		if target.policy != nil {
-			observedPolicy = target.policy
+			snapshot := *target.policy
+			observedPolicy = &snapshot
 			break
 		}
 	}
@@ -388,7 +396,20 @@ func (b *Bot) deleteReadyClaimedMessageExpiryBatch(ctx context.Context, batch cl
 	}
 
 	authorizedBatch := newClaimedMessageExpiryBatchFromTargets(authorizedTargets)
-	results := b.deleteChannelMessagesDetailedTarget(authorizedBatch.channel, authorizedBatch.messageIDs())
+	messageIDs := authorizedBatch.messageIDs()
+	var results []messageDeleteResult
+	var dispatchErr error
+	// Detailed delete hooks replace the whole executor in DB-less tests only.
+	if !batch.targets[0].requiresTimerConfig() || (authorizeTimerDelete == nil && b.db == nil &&
+		(b.deleteChannelMessagesDetailedTargetFn != nil || b.deleteChannelMessagesDetailedFn != nil)) {
+		results = b.deleteChannelMessagesDetailedTarget(authorizedBatch.channel, messageIDs)
+	} else {
+		policy := b.timerExpiryDeletePolicy(ctx, observedPolicy, authorizedTargets, authorizeTimerDelete)
+		report, err := b.executeMessageDeletesContext(ctx, authorizedBatch.channel, messageIDs, policy)
+		results, dispatchErr = report.results, err
+	}
+	var rejected *cleanupMessageDispatchRejected
+	locallyRefused := stdErrors.As(dispatchErr, &rejected) && rejected.cause == nil
 	deleteByMessageID := make(map[string]messageDeleteResult, len(results))
 	for _, result := range results {
 		deleteByMessageID[result.messageID] = result
@@ -399,7 +420,7 @@ func (b *Bot) deleteReadyClaimedMessageExpiryBatch(ctx context.Context, batch cl
 		errorReason string
 	}
 
-	var successful, denied []claimedMessageExpiryTarget
+	var successful, denied, unattempted []claimedMessageExpiryTarget
 	retryGroups := make(map[retryGroupKey][]claimedMessageExpiryTarget)
 	retryOrder := make([]retryGroupKey, 0)
 	failedGroups := make(map[string][]claimedMessageExpiryTarget)
@@ -410,10 +431,17 @@ func (b *Bot) deleteReadyClaimedMessageExpiryBatch(ctx context.Context, batch cl
 		}
 		result, ok := deleteByMessageID[target.messageID]
 		if !ok {
+			if locallyRefused {
+				unattempted = append(unattempted, target)
+				continue
+			}
 			result = messageDeleteResult{
 				outcome:     messageDeleteOutcomeRetry,
 				retryDelay:  computeExpiryRetryDelay(target.attempts),
 				errorReason: "delete wrapper returned no result",
+			}
+			if dispatchErr != nil {
+				result.errorReason = dispatchErr.Error()
 			}
 		}
 
@@ -443,15 +471,27 @@ func (b *Bot) deleteReadyClaimedMessageExpiryBatch(ctx context.Context, batch cl
 		}
 	}
 
+	interrupted := dispatchErr != nil
+	if locallyRefused {
+		dispatchErr = nil
+	}
+	// Settle earlier Discord successes before releasing any interrupted rows.
+	if interrupted && len(successful) > 0 {
+		if _, err := b.deleteClaimedMessageExpiryTargets(ctx, successful); err != nil {
+			return stdErrors.Join(dispatchErr, err)
+		}
+		successful = nil
+	}
+
 	for _, key := range retryOrder {
 		if _, err := b.releaseClaimedMessageExpiryTargets(ctx, retryGroups[key], key.retryDelay, key.errorReason); err != nil {
-			return err
+			return stdErrors.Join(dispatchErr, err)
 		}
 	}
 
 	for _, errorReason := range failedOrder {
 		if _, err := b.markClaimedMessageExpiryTargetsFailed(ctx, failedGroups[errorReason], errorReason); err != nil {
-			return err
+			return stdErrors.Join(dispatchErr, err)
 		}
 	}
 
@@ -463,16 +503,76 @@ func (b *Bot) deleteReadyClaimedMessageExpiryBatch(ctx context.Context, batch cl
 
 	if len(denied) > 0 {
 		if _, err := b.recordCleanupPermissionDenial(ctx, observedPolicy); err != nil {
-			return err
+			return stdErrors.Join(dispatchErr, err)
 		}
 		// The channel policy, not a per-message retry delay, holds these rows.
 		// A newer policy or an already-advanced denial round owns the next attempt.
 		if _, err := b.releaseClaimedMessageExpiryTargets(ctx, denied, 0, "cleanup permission denied"); err != nil {
-			return err
+			return stdErrors.Join(dispatchErr, err)
 		}
 	}
 
-	return nil
+	if len(unattempted) > 0 {
+		// A hold may have already returned these rows to pending. The same token
+		// CAS also leaves any row retokened by a different owner alone.
+		_, err := b.releaseClaimedMessageExpiryTargets(ctx, unattempted, 0, "timer expiry delete no longer authorized")
+		return err
+	}
+	return dispatchErr
+}
+
+func (b *Bot) timerExpiryDeletePolicy(ctx context.Context, observedPolicy *models.Channel, targets []claimedMessageExpiryTarget, authorize timerExpiryDeleteAuthorizer) singleMessageDeletePolicy {
+	rowsByMessageID := make(map[string]*models.MessageExpiry, len(targets))
+	for _, target := range targets {
+		rowsByMessageID[target.messageID] = target.row
+	}
+	return singleMessageDeletePolicy{dispatchForRequest: func(messageIDs []string) *cleanupMessageDispatch {
+		return &cleanupMessageDispatch{ctx: ctx, checkPolicy: func() (bool, error) {
+			if authorize == nil {
+				// Legacy DB-less tests may inject the exact delete operation. Never
+				// let a missing authorizer send through the real Discord runtime.
+				if b.db == nil && ((len(messageIDs) == 1 && (b.deleteSingleMessageTargetFn != nil || b.deleteSingleMessageFn != nil)) ||
+					(len(messageIDs) > 1 && (b.bulkDeleteMessagesTargetFn != nil || b.bulkDeleteMessagesFn != nil))) {
+					return true, nil
+				}
+				return false, fmt.Errorf("timer expiry delete authorizer is unavailable")
+			}
+			if observedPolicy == nil {
+				return false, nil
+			}
+			return authorizeTimerExpiryDeleteRequest(ctx, messageIDs, rowsByMessageID, observedPolicy.PolicyRevision, authorize)
+		}}
+	}}
+}
+
+func authorizeTimerExpiryDeleteRequest(ctx context.Context, messageIDs []string, rowsByMessageID map[string]*models.MessageExpiry, revision int64, authorize timerExpiryDeleteAuthorizer) (bool, error) {
+	claimed := make([]*models.MessageExpiry, 0, len(messageIDs))
+	remaining := make(map[string]*models.MessageExpiry, len(messageIDs))
+	for _, messageID := range messageIDs {
+		row := rowsByMessageID[messageID]
+		if row == nil || row.LeaseToken == nil || *row.LeaseToken == "" || remaining[messageID] != nil {
+			return false, nil
+		}
+		claimed = append(claimed, row)
+		remaining[messageID] = row
+	}
+	rows, err := authorize(ctx, claimed, revision)
+	if err != nil {
+		return false, err
+	}
+	// An already-built bulk request cannot be shrunk to an authorized subset.
+	for _, row := range rows {
+		if row == nil || row.LeaseToken == nil {
+			return false, nil
+		}
+		original := remaining[row.MessageID]
+		if original == nil || row.ID != original.ID || *row.LeaseToken != *original.LeaseToken ||
+			row.GuildID != original.GuildID || row.ChannelID != original.ChannelID || row.ConfigGeneration != original.ConfigGeneration {
+			return false, nil
+		}
+		delete(remaining, row.MessageID)
+	}
+	return len(remaining) == 0, nil
 }
 
 func groupClaimedMessageExpiryTargetBatches(targets []claimedMessageExpiryTarget) []claimedMessageExpiryBatch {
@@ -645,7 +745,7 @@ func (b *Bot) authorizeClaimedMessageExpiriesForDelete(ctx context.Context, clai
 		return nil, fmt.Errorf("database is unavailable")
 	}
 
-	return b.db.AuthorizeClaimedMessageExpiriesForDelete(claimed)
+	return b.db.AuthorizeClaimedMessageExpiriesForDeleteContext(ctx, claimed)
 }
 
 func (b *Bot) releaseClaimedMessageExpiryTargets(ctx context.Context, targets []claimedMessageExpiryTarget, retryDelay time.Duration, lastError string) (int64, error) {

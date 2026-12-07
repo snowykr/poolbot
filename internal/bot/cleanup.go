@@ -2093,10 +2093,18 @@ func (d *cleanupMessageDispatch) interruption(err error) error {
 
 type singleMessageDeletePolicy struct {
 	dispatch            *cleanupMessageDispatch
+	dispatchForRequest  func([]string) *cleanupMessageDispatch
 	continueBefore      func(messageID string) (bool, error)
 	stopAfterFailure    bool
 	needsManageMessages func(messageID string) bool
 	stopOnBareForbidden bool
+}
+
+func (p singleMessageDeletePolicy) requestDispatch(messageIDs []string) *cleanupMessageDispatch {
+	if p.dispatchForRequest != nil {
+		return p.dispatchForRequest(messageIDs)
+	}
+	return p.dispatch
 }
 
 type messageDeleteReport struct {
@@ -2142,8 +2150,9 @@ func (b *Bot) executeMessageDeletesContext(ctx context.Context, channel cleanupC
 			continue
 		}
 
-		err := b.bulkDeleteMessagesTarget(singles.dispatch, channel, chunk)
-		if interrupted := singles.dispatch.interruption(err); interrupted != nil {
+		dispatch := singles.requestDispatch(chunk)
+		err := b.bulkDeleteMessagesTarget(dispatch, channel, chunk)
+		if interrupted := dispatch.interruption(err); interrupted != nil {
 			return report, interrupted
 		}
 		if err == nil {
@@ -2198,8 +2207,9 @@ func (b *Bot) executeMessageDeletesContext(ctx context.Context, channel cleanupC
 		if err := ctx.Err(); err != nil {
 			return report, err
 		}
-		err := b.deleteSingleMessageTarget(singles.dispatch, channel, messageID)
-		if interrupted := singles.dispatch.interruption(err); interrupted != nil {
+		dispatch := singles.requestDispatch([]string{messageID})
+		err := b.deleteSingleMessageTarget(dispatch, channel, messageID)
+		if interrupted := dispatch.interruption(err); interrupted != nil {
 			return report, interrupted
 		}
 		result := messageDeleteResultForError(messageID, err)

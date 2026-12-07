@@ -3,6 +3,7 @@ package database
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"strings"
 	"testing"
@@ -1229,7 +1230,15 @@ func TestTimerMessageExpiriesRespectCleanupPermissionHold(t *testing.T) {
 				}
 			}
 
-			authorized, err := db.AuthorizeClaimedMessageExpiriesForDelete(append(claimed, &heldLease, &heldDeleting))
+			// The dispatch check must release a deleting row even if the hold starts
+			// after it passed the ordinary worker preflight.
+			if authorized, err := db.AuthorizeClaimedTimerMessageExpiriesForDelete(t.Context(), []*models.MessageExpiry{&heldDeleting}, policy.PolicyRevision); err != nil || len(authorized) != 0 {
+				t.Fatalf("scoped dispatch authorized held deleting row: got %d, %v", len(authorized), err)
+			}
+			if affected, err := db.ReleaseClaimedMessageExpiries([]*models.MessageExpiry{&heldDeleting}, 0, "dispatch rejected"); err != nil || affected != 0 {
+				t.Fatalf("worker release must not overwrite the held row's schedule: affected=%d err=%v", affected, err)
+			}
+			authorized, err := db.AuthorizeClaimedMessageExpiriesForDelete(append(claimed, &heldLease))
 			if err != nil || len(authorized) != 2 || authorized[0].ID != notice.ID || authorized[1].ID != healthy.ID {
 				t.Fatalf("authorization should include only notice and healthy rows: got %d, %v", len(authorized), err)
 			}
@@ -1269,9 +1278,9 @@ func TestTimerMessageExpiriesRespectCleanupPermissionHold(t *testing.T) {
 			if err != nil || len(claimed) != 3 {
 				t.Fatalf("expected three rows to be reclaimed after retry deadline: got %d, %v", len(claimed), err)
 			}
-			authorized, err = db.AuthorizeClaimedMessageExpiriesForDelete(claimed)
+			authorized, err = db.AuthorizeClaimedTimerMessageExpiriesForDelete(t.Context(), claimed, policy.PolicyRevision)
 			if err != nil || len(authorized) != 3 {
-				t.Fatalf("expected three eligible timer rows to authorize: got %d, %v", len(authorized), err)
+				t.Fatalf("expected three eligible timer rows to authorize past the DB retry deadline: got %d, %v", len(authorized), err)
 			}
 			if dueAt := queryNextPendingMessageExpiryDueAt(t, db); !timePtrsEqual(dueAt, &later.AvailableAt) {
 				t.Fatalf("next due must honor later availability: got %v, want %v", dueAt, later.AvailableAt)
@@ -1559,6 +1568,78 @@ func TestAuthorizeClaimedMessageExpiriesForDelete(t *testing.T) {
 			})
 		}
 	})
+}
+
+func TestAuthorizeClaimedTimerMessageExpiriesForDeleteChecksLiveRevisionAndOwnership(t *testing.T) {
+	db := newTestDatabase(t)
+	seedDueMessageExpiry(t, db.db, "dispatch-owned")
+	seedDueMessageExpiry(t, db.db, "dispatch-retokened")
+	seedDueMessageExpiry(t, db.db, "dispatch-notice")
+	policy := mustReadCleanupPolicy(t, db, "guild-1", "channel-1")
+	ctx := t.Context()
+	update := func(query string, args ...any) {
+		t.Helper()
+		if _, err := db.db.ExecContext(ctx, query, args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	update(`UPDATE message_expiries SET source = 'music_url_notice' WHERE message_id = 'dispatch-notice'`)
+	claims, err := db.ClaimDueMessageExpiries("dispatch-worker")
+	if err != nil || len(claims) != 3 {
+		t.Fatalf("claimed %d rows, want all three: %v", len(claims), err)
+	}
+	preflight, err := db.AuthorizeClaimedMessageExpiriesForDeleteContext(ctx, claims)
+	if err != nil || len(preflight) != 3 {
+		t.Fatalf("preflight authorized %d rows, want both timers and the notice: %v", len(preflight), err)
+	}
+	byMessage := make(map[string]*models.MessageExpiry)
+	for _, row := range preflight {
+		byMessage[row.MessageID] = row
+	}
+	owned, retokened := byMessage["dispatch-owned"], byMessage["dispatch-retokened"]
+	originalToken := *owned.LeaseToken
+	update(`UPDATE message_expiries SET lease_until = clock_timestamp() + interval '1 minute'`)
+	update(`UPDATE message_expiries SET lease_token = 'new-owner' WHERE id = $1`, retokened.ID)
+	before := queryMessageExpiryByMessageID(t, db.db, owned.MessageID)
+	canceled, cancel := context.WithCancel(ctx)
+	cancel()
+	if rows, err := db.AuthorizeClaimedTimerMessageExpiriesForDelete(canceled, preflight, policy.PolicyRevision); !errors.Is(err, context.Canceled) || len(rows) != 0 {
+		t.Fatalf("canceled dispatch authorization: rows=%d err=%v", len(rows), err)
+	}
+	afterCancel := queryMessageExpiryByMessageID(t, db.db, owned.MessageID)
+	if !timePtrsEqual(afterCancel.LeaseUntil, before.LeaseUntil) {
+		t.Fatalf("canceled dispatch refreshed the lease before=%v after=%v", before.LeaseUntil, afterCancel.LeaseUntil)
+	}
+
+	rows, err := db.AuthorizeClaimedTimerMessageExpiriesForDelete(ctx, preflight, policy.PolicyRevision)
+	if err != nil || len(rows) != 1 || rows[0].ID != owned.ID || rows[0].State != models.MessageExpiryStateDeleting ||
+		rows[0].LeaseToken == nil || *rows[0].LeaseToken != originalToken || rows[0].LeaseUntil == nil || !rows[0].LeaseUntil.After(*before.LeaseUntil) {
+		t.Fatalf("scoped authorization should refresh only the still-owned timer: rows=%v err=%v", rows, err)
+	}
+	update(`UPDATE channels SET policy_revision = nextval('channels_policy_revision_seq') WHERE id = $1`, policy.ID)
+	replacement := mustReadCleanupPolicy(t, db, policy.GuildID, policy.ChannelID)
+	if replacement.PolicyRevision == policy.PolicyRevision || replacement.ConfigGeneration != policy.ConfigGeneration {
+		t.Fatalf("fixture must change only policy identity: before=%+v after=%+v", policy, replacement)
+	}
+	if rows, err := db.AuthorizeClaimedTimerMessageExpiriesForDelete(ctx, preflight, policy.PolicyRevision); err != nil || len(rows) != 0 {
+		t.Fatalf("superseded same-generation policy authorized rows=%d err=%v", len(rows), err)
+	}
+	update(`UPDATE channels SET config_generation = config_generation + 1 WHERE id = $1`, policy.ID)
+	if rows, err := db.AuthorizeClaimedTimerMessageExpiriesForDelete(ctx, preflight, replacement.PolicyRevision); err != nil || len(rows) != 0 {
+		t.Fatalf("stale-generation timer authorized rows=%d err=%v", len(rows), err)
+	}
+
+	if released, err := db.ReleaseClaimedMessageExpiries([]*models.MessageExpiry{owned, retokened}, 0, "dispatch rejected"); err != nil || released != 1 {
+		t.Fatalf("release must touch only the still-owned rejected row: affected=%d err=%v", released, err)
+	}
+	stored := queryMessageExpiryByMessageID(t, db.db, retokened.MessageID)
+	if stored == nil || stored.State != models.MessageExpiryStateDeleting || stored.LeaseToken == nil || *stored.LeaseToken != "new-owner" {
+		t.Fatalf("dispatch and release disturbed the new owner: %+v", stored)
+	}
+	stored = queryMessageExpiryByMessageID(t, db.db, owned.MessageID)
+	if stored == nil || stored.State != models.MessageExpiryStatePending || stored.LeaseToken != nil {
+		t.Fatalf("dispatch release must retain the still-owned expiry pending: %+v", stored)
+	}
 }
 
 func TestReleaseClaimedMessageExpiries(t *testing.T) {

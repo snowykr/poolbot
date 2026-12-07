@@ -685,14 +685,89 @@ func TestCleanupPermissionReactivationGuardsScopedTimerRESTDispatch(t *testing.T
 	}
 }
 
+func TestOrdinaryTimerRecoveryRechecksPolicyAfterDiscordRateLimitWait(t *testing.T) {
+	now := time.Date(2026, time.November, 25, 12, 0, 0, 0, time.UTC)
+	for _, tt := range []struct {
+		name         string
+		bulk         bool
+		blockOnWait  int
+		replace      bool
+		wantRequests int
+		wantOutcome  timerQueueRecoveryOutcome
+	}{
+		{name: "bulk current", bulk: true, wantRequests: 1, wantOutcome: timerQueueRecoverySettled},
+		{name: "bulk suspension after wait", bulk: true, blockOnWait: 1, wantOutcome: timerQueueRecoveryRecheck},
+		{name: "bulk suspension on retry", bulk: true, blockOnWait: 2, wantRequests: 1, wantOutcome: timerQueueRecoveryRecheck},
+		{name: "single suspension after wait", blockOnWait: 1, wantOutcome: timerQueueRecoveryRecheck},
+		{name: "single replacement on retry", blockOnWait: 2, replace: true, wantRequests: 1, wantOutcome: timerQueueRecoverySettled},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			initial := resumedCleanupCommandConfig(suspendedCleanupCommandConfig(CleanupModeTimer), now)
+			b, live := newCleanupReactivationCommandHarness(t, initial)
+			b.cleanupNowFn = func() time.Time { return now }
+			messages := []*discordMessage{{ID: snowflakeID(now.Add(-10 * time.Minute))}}
+			if tt.bulk {
+				messages = append(messages, &discordMessage{ID: snowflakeID(now.Add(-11 * time.Minute))})
+			}
+			b.fetchChannelMessagesPageFn = func(_ string, before string) ([]*discordMessage, error) {
+				if before != "" {
+					return nil, nil
+				}
+				return messages, nil
+			}
+			var waits, requests int
+			limiter := &cleanupPolicyReadRateLimiter{RateLimiter: disgorest.NewRateLimiter(), afterWait: func() {
+				waits++
+				if waits == tt.blockOnWait {
+					changed := *initial
+					if tt.replace {
+						changed.PolicyRevision++ // Same generation and interval.
+					} else {
+						changed.PermissionSuspendedAt = &now
+					}
+					live.Store(&changed)
+				}
+			}}
+			transport := cleanupProofTransport(func(req *http.Request) (*http.Response, error) {
+				requests++
+				wantMethod := http.MethodDelete
+				if tt.bulk {
+					wantMethod = http.MethodPost
+				}
+				if req.Method != wantMethod {
+					t.Errorf("REST request method = %s, want %s", req.Method, wantMethod)
+				}
+				status, body := http.StatusNoContent, ""
+				if tt.blockOnWait == 2 && requests == 1 {
+					status, body = http.StatusTooManyRequests, `{}`
+				}
+				return &http.Response{StatusCode: status, Body: io.NopCloser(strings.NewReader(body))}, nil
+			})
+			b.runtime = newDisgoRuntime(&disgobot.Client{Rest: disgorest.New(disgorest.NewClient("test-token",
+				disgorest.WithURL("https://cleanup-restore.invalid"), disgorest.WithRateLimiter(limiter),
+				disgorest.WithHTTPClient(&http.Client{Transport: transport})))})
+			request := timerQueueRecoveryLaunchRequest{guildID: initial.GuildID, channelID: initial.ChannelID}
+			outcome := b.runTimerQueueRecoveryRequest(t.Context(), request)
+			if outcome != tt.wantOutcome || requests != tt.wantRequests || limiter.locked {
+				t.Fatalf("recovery = %v, sent %d REST requests, locked=%t; want %v, %d requests, unlocked",
+					outcome, requests, limiter.locked, tt.wantOutcome, tt.wantRequests)
+			}
+		})
+	}
+}
+
 type cleanupPolicyReadRateLimiter struct {
 	disgorest.RateLimiter
-	locked bool
+	locked    bool
+	afterWait func()
 }
 
 func (l *cleanupPolicyReadRateLimiter) Wait(ctx context.Context, endpoint *disgorest.CompiledEndpoint) error {
 	err := l.RateLimiter.Wait(ctx, endpoint)
 	l.locked = err == nil
+	if l.locked && l.afterWait != nil {
+		l.afterWait()
+	}
 	return err
 }
 

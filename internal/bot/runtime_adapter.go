@@ -279,54 +279,14 @@ func (r *disgoRuntime) FreshCleanupReactivationPermissions(ctx context.Context, 
 
 	rest := r.client.Rest
 	opts := disgorest.WithCtx(ctx)
-	channel, err := freshCleanupTextChannel(rest, opts, gID, cID)
-	if err != nil {
-		return 0, false, err
-	}
-	guild, err := rest.GetGuild(gID, false, opts)
-	if err != nil {
-		return 0, false, fmt.Errorf("fetch cleanup guild: %w", err)
-	}
-	if guild == nil || guild.ID != gID || guild.OwnerID == 0 {
-		return 0, false, fmt.Errorf("invalid cleanup guild returned by Discord")
-	}
-
 	// The disgo calculator uses its caches for guild ownership and role permissions.
 	// Populate a throwaway instance, never the client's event-driven caches.
 	proof := disgocache.New(disgocache.WithCaches(disgocache.FlagGuilds, disgocache.FlagRoles))
-	proof.AddGuild(disgodiscord.CacheGuild{Guild: guild.Guild})
-	var roles []struct {
-		ID          snowflake.ID              `json:"id"`
-		GuildID     *snowflake.ID             `json:"guild_id"`
-		Name        string                    `json:"name"`
-		Permissions *disgodiscord.Permissions `json:"permissions"`
-	}
-	// GetRoles and GetMember fill GuildID from the request, hiding conflicting
-	// values. Keep the route's guild scope and validate any explicit wire ID.
-	if err := rest.Do(disgorest.GetRoles.Compile(nil, gID), nil, &roles, opts); err != nil {
-		return 0, false, fmt.Errorf("fetch cleanup guild roles: %w", err)
-	}
-	for _, role := range roles {
-		if role.ID == 0 || (role.GuildID != nil && *role.GuildID != gID) || role.Permissions == nil || *role.Permissions < 0 || role.Name == "" {
-			return 0, false, fmt.Errorf("invalid cleanup guild role returned by Discord")
-		}
-		if _, duplicate := proof.Role(gID, role.ID); duplicate {
-			return 0, false, fmt.Errorf("duplicate cleanup guild roles returned by Discord")
-		}
-		proof.AddRole(disgodiscord.Role{ID: role.ID, GuildID: gID, Name: role.Name, Permissions: *role.Permissions})
-	}
-	if _, ok := proof.Role(gID, gID); !ok {
-		return 0, false, fmt.Errorf("missing everyone role in Discord cleanup guild response")
-	}
-
-	botMember, err := freshCleanupMember(rest, opts, proof, gID, self.ID)
-	if err != nil {
-		return 0, false, err
-	}
-	if !botMember.User.Bot {
-		return 0, false, fmt.Errorf("non-bot member returned for the authenticated bot")
-	}
 	if callerID != 0 {
+		// Reject an unverified caller before fetching evidence about the bot.
+		if err := loadFreshCleanupRoles(rest, opts, proof, gID); err != nil {
+			return 0, false, err
+		}
 		caller, err := freshCleanupMember(rest, opts, proof, gID, callerID)
 		if err != nil {
 			return 0, false, err
@@ -346,6 +306,37 @@ func (r *disgoRuntime) FreshCleanupReactivationPermissions(ctx context.Context, 
 				break
 			}
 		}
+		if err := ctx.Err(); err != nil {
+			return 0, false, err
+		}
+		if !memberHasNamedCleanupRole {
+			return 0, false, nil
+		}
+	}
+
+	channel, err := freshCleanupTextChannel(rest, opts, gID, cID)
+	if err != nil {
+		return 0, false, err
+	}
+	guild, err := rest.GetGuild(gID, false, opts)
+	if err != nil {
+		return 0, false, fmt.Errorf("fetch cleanup guild: %w", err)
+	}
+	if guild == nil || guild.ID != gID || guild.OwnerID == 0 {
+		return 0, false, fmt.Errorf("invalid cleanup guild returned by Discord")
+	}
+	proof.AddGuild(disgodiscord.CacheGuild{Guild: guild.Guild})
+	if callerID == 0 {
+		if err := loadFreshCleanupRoles(rest, opts, proof, gID); err != nil {
+			return 0, false, err
+		}
+	}
+	botMember, err := freshCleanupMember(rest, opts, proof, gID, self.ID)
+	if err != nil {
+		return 0, false, err
+	}
+	if !botMember.User.Bot {
+		return 0, false, fmt.Errorf("non-bot member returned for the authenticated bot")
 	}
 	permissions := proof.MemberPermissionsInChannel(channel, botMember)
 	// Administrator is a guild permission, not a channel overwrite grant.
@@ -356,6 +347,33 @@ func (r *disgoRuntime) FreshCleanupReactivationPermissions(ctx context.Context, 
 		return 0, false, err
 	}
 	return int64(permissions), memberHasNamedCleanupRole, nil
+}
+
+func loadFreshCleanupRoles(rest disgorest.Client, opts disgorest.RequestOpt, proof disgocache.RoleCache, guildID snowflake.ID) error {
+	var roles []struct {
+		ID          snowflake.ID              `json:"id"`
+		GuildID     *snowflake.ID             `json:"guild_id"`
+		Name        string                    `json:"name"`
+		Permissions *disgodiscord.Permissions `json:"permissions"`
+	}
+	// GetRoles and GetMember fill GuildID from the request, hiding conflicting
+	// values. Keep the route's guild scope and validate any explicit wire ID.
+	if err := rest.Do(disgorest.GetRoles.Compile(nil, guildID), nil, &roles, opts); err != nil {
+		return fmt.Errorf("fetch cleanup guild roles: %w", err)
+	}
+	for _, role := range roles {
+		if role.ID == 0 || (role.GuildID != nil && *role.GuildID != guildID) || role.Permissions == nil || *role.Permissions < 0 || role.Name == "" {
+			return fmt.Errorf("invalid cleanup guild role returned by Discord")
+		}
+		if _, duplicate := proof.Role(guildID, role.ID); duplicate {
+			return fmt.Errorf("duplicate cleanup guild roles returned by Discord")
+		}
+		proof.AddRole(disgodiscord.Role{ID: role.ID, GuildID: guildID, Name: role.Name, Permissions: *role.Permissions})
+	}
+	if _, ok := proof.Role(guildID, guildID); !ok {
+		return fmt.Errorf("missing everyone role in Discord cleanup guild response")
+	}
+	return nil
 }
 
 func freshCleanupTextChannel(rest disgorest.Client, opts disgorest.RequestOpt, guildID, channelID snowflake.ID) (disgodiscord.GuildTextChannel, error) {

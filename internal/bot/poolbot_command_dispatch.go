@@ -38,10 +38,6 @@ func (b *Bot) handlePoolBotCommandInvocationHandle(handle commandInteractionHand
 			// A persistent setup must read the policy before trusting either interaction mask.
 			// Immediate cleanup keeps the existing zero-mask lookup path.
 			if mode != "" || target.resolved.AppPermissions == 0 {
-				if len(permissionCtx.MemberRoleIDs) == 0 && !hasSelectedCleanupManagementPermission(permissionCtx) {
-					b.respondWithEmbedHandle(handle, "❌ 권한 없음", deleteCommandDeniedMessage, 0xED4245, true)
-					return
-				}
 				b.startCleanupSetupWithPermissionLookup(handle, permissionCtx, target, req, mode, parseErr)
 				return
 			}
@@ -162,19 +158,48 @@ func hasSelectedCleanupManagementPermission(ctx poolBotInteractionContext) bool 
 	return ctx.MemberPermissions >= 0 && ctx.MemberPermissions&(discordPermissionAdministrator|discordPermissionManageMessages) != 0
 }
 
+func (b *Bot) reserveCleanupSetupPermission(memberID string) func() {
+	b.cleanupSetupPermissionMu.Lock()
+	defer b.cleanupSetupPermissionMu.Unlock()
+	if _, busy := b.cleanupSetupPermissionCallers[memberID]; busy {
+		return nil
+	}
+	if b.cleanupSetupPermissionInFlight >= cleanupSetupPermissionLimit {
+		return nil
+	}
+	b.cleanupSetupPermissionInFlight++
+	if memberID != "" {
+		if b.cleanupSetupPermissionCallers == nil {
+			b.cleanupSetupPermissionCallers = make(map[string]struct{})
+		}
+		b.cleanupSetupPermissionCallers[memberID] = struct{}{}
+	}
+	return func() {
+		b.cleanupSetupPermissionMu.Lock()
+		defer b.cleanupSetupPermissionMu.Unlock()
+		delete(b.cleanupSetupPermissionCallers, memberID)
+		b.cleanupSetupPermissionInFlight--
+	}
+}
+
 func (b *Bot) startCleanupSetupWithPermissionLookup(handle commandInteractionHandle, permissionCtx poolBotInteractionContext, selected commandTargetChannel, req deleteCommandRequest, mode string, parseErr error) {
+	var memberID string
+	if !hasSelectedCleanupManagementPermission(permissionCtx) {
+		id, err := parseDisgoSnowflake(permissionCtx.MemberUserID)
+		if err != nil || id == 0 || len(permissionCtx.MemberRoleIDs) == 0 {
+			b.respondWithEmbedHandle(handle, "❌ 권한 없음", deleteCommandDeniedMessage, 0xED4245, true)
+			return
+		}
+		// A role snapshot permits only one outstanding attempt per authenticated caller.
+		memberID = id.String()
+	}
 	ctx := b.backgroundContext()
 	if ctx.Err() != nil {
 		b.respondCleanupSetupAdmissionRejectionHandle(handle, cleanupSetupShutdownMessage)
 		return
 	}
-	b.cleanupSetupPermissionSlotsOnce.Do(func() {
-		b.cleanupSetupPermissionSlots = make(chan struct{}, cleanupSetupPermissionLimit)
-	})
-	slots := b.cleanupSetupPermissionSlots
-	select {
-	case slots <- struct{}{}:
-	default:
+	release := b.reserveCleanupSetupPermission(memberID)
+	if release == nil {
 		b.respondCleanupSetupAdmissionRejectionHandle(handle, cleanupSetupBusyMessage)
 		return
 	}
@@ -183,7 +208,7 @@ func (b *Bot) startCleanupSetupWithPermissionLookup(handle commandInteractionHan
 	ack := make(chan struct{})
 	acknowledged := false
 	if !b.goBackground("cleanup_setup_permissions", func() {
-		defer func() { <-slots }()
+		defer release()
 		select {
 		case <-ctx.Done():
 			return
@@ -207,7 +232,7 @@ func (b *Bot) startCleanupSetupWithPermissionLookup(handle commandInteractionHan
 			b.handleDeferredCleanupSetupHandle(ctx, handle, req)
 		}
 	}) {
-		<-slots
+		release()
 		b.respondCleanupSetupAdmissionRejectionHandle(handle, cleanupSetupShutdownMessage)
 		return
 	}

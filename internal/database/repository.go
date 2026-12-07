@@ -1885,6 +1885,21 @@ func (d *Database) ClaimDueMessageExpiries(workerID string) ([]*models.MessageEx
 // AuthorizeClaimedMessageExpiriesForDelete moves or refreshes still-owned eligible rows into deleting.
 // A current timer row under a permission hold returns to pending, not to the caller's authorized set.
 func (d *Database) AuthorizeClaimedMessageExpiriesForDelete(claimed []*models.MessageExpiry) ([]*models.MessageExpiry, error) {
+	return d.AuthorizeClaimedMessageExpiriesForDeleteContext(context.Background(), claimed)
+}
+
+// AuthorizeClaimedMessageExpiriesForDeleteContext is the cancellable worker preflight.
+func (d *Database) AuthorizeClaimedMessageExpiriesForDeleteContext(ctx context.Context, claimed []*models.MessageExpiry) ([]*models.MessageExpiry, error) {
+	return d.authorizeClaimedMessageExpiriesForDelete(ctx, claimed, nil)
+}
+
+// AuthorizeClaimedTimerMessageExpiriesForDelete rechecks still-owned timers under
+// the original policy revision immediately before a Discord request can send.
+func (d *Database) AuthorizeClaimedTimerMessageExpiriesForDelete(ctx context.Context, claimed []*models.MessageExpiry, policyRevision int64) ([]*models.MessageExpiry, error) {
+	return d.authorizeClaimedMessageExpiriesForDelete(ctx, claimed, &policyRevision)
+}
+
+func (d *Database) authorizeClaimedMessageExpiriesForDelete(ctx context.Context, claimed []*models.MessageExpiry, policyRevision *int64) ([]*models.MessageExpiry, error) {
 	query, args, err := buildMessageExpiryLeaseMatchCTE(claimed, `
 		, authorization_now AS (
 			SELECT clock_timestamp() AS value
@@ -1895,13 +1910,15 @@ func (d *Database) AuthorizeClaimedMessageExpiriesForDelete(claimed []*models.Me
 			FROM claimed
 			JOIN message_expiries ON message_expiries.id = claimed.id AND message_expiries.lease_token = claimed.lease_token
 			LEFT JOIN channels ON `+messageExpiryCurrentTimerPolicyMatch+`
+			  AND ($%[2]d::bigint IS NULL OR channels.policy_revision = $%[2]d)
 			CROSS JOIN authorization_now
-			WHERE message_expiries.source = 'music_url_notice' OR channels.id IS NOT NULL
+			WHERE channels.id IS NOT NULL
+			   OR ($%[2]d::bigint IS NULL AND message_expiries.source = 'music_url_notice')
 		), settled AS (
 			UPDATE message_expiries
 			SET state = CASE WHEN eligible.paused THEN 'pending' ELSE 'deleting' END,
 			    lease_token = CASE WHEN NOT eligible.paused THEN message_expiries.lease_token END,
-			    lease_until = CASE WHEN NOT eligible.paused THEN clock_timestamp() + ($%d * interval '1 microsecond') END,
+			    lease_until = CASE WHEN NOT eligible.paused THEN clock_timestamp() + ($%[1]d * interval '1 microsecond') END,
 			    worker_id = CASE WHEN NOT eligible.paused THEN message_expiries.worker_id END,
 			    updated_at = CURRENT_TIMESTAMP
 			FROM eligible
@@ -1914,7 +1931,7 @@ func (d *Database) AuthorizeClaimedMessageExpiriesForDelete(claimed []*models.Me
 		FROM settled
 		WHERE state = 'deleting'
 		ORDER BY expires_at, id
-	`, messageExpiryDeleteLeaseDuration.Microseconds())
+	`, messageExpiryDeleteLeaseDuration.Microseconds(), policyRevision)
 	if err != nil {
 		return nil, fmt.Errorf("failed to authorize claimed message expiries for delete: %w", err)
 	}
@@ -1922,7 +1939,7 @@ func (d *Database) AuthorizeClaimedMessageExpiriesForDelete(claimed []*models.Me
 		return nil, nil
 	}
 
-	rows, err := d.db.Query(query, args...)
+	rows, err := d.db.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, fmt.Errorf("failed to authorize claimed message expiries for delete: %w", err)
 	}
