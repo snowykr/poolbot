@@ -594,6 +594,12 @@ func TestScheduleMusicPanelRefreshCoalescesOrdinaryRefreshes(t *testing.T) {
 		if got := edits.Load(); got != 1 {
 			t.Fatalf("ordinary refresh edits at latest deadline = %d, want 1", got)
 		}
+
+		time.Sleep(50 * time.Millisecond)
+		synctest.Wait()
+		if got := edits.Load(); got != 1 {
+			t.Fatalf("ordinary refresh edits after latest deadline = %d, want 1", got)
+		}
 	})
 }
 
