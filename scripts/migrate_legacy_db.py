@@ -3,16 +3,19 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import hashlib
 import json
 import os
 from pathlib import Path
+import signal
 import subprocess
 import sys
 import time
-from typing import Any, Callable, TypeVar, cast
+from types import FrameType
+from typing import Any, Callable, Iterator, TypeVar, cast
 import uuid
 
 
@@ -25,6 +28,7 @@ DEFAULT_BACKUP_DIR = Path.home() / "poolbot-backups"
 DEFAULT_LEGACY_DATA_DIR = REPO_ROOT / "data" / "postgres"
 RUNTIME_COMPATIBILITY_OWNER = "internal/database/database.go"
 T = TypeVar("T")
+TargetReplacement = Callable[[frozenset[int]], AbstractContextManager[None]]
 SOURCE_TABLES_SQL = """
 SELECT COALESCE(
   json_agg(format('%I.%I', schemaname, tablename) ORDER BY format('%I.%I', schemaname, tablename)),
@@ -445,6 +449,16 @@ FROM schema_lines;
 """
 SCHEMA_MIGRATIONS_TABLE = "public.schema_migrations"
 POSTGRES_DATA_DIR = "/var/lib/postgresql/data"
+TARGET_BEFORE_OVERWRITE_DUMP_NAME = "poolbot-target-before-overwrite.dump"
+RESET_TARGET_SQL = "DROP SCHEMA IF EXISTS public CASCADE; CREATE SCHEMA public;"
+PSQL_SCRIPT_ERROR_EXIT_STATUS = 3
+TARGET_POSSIBLY_REPLACED_REASON = (
+    "the named-volume target database may have been replaced during this run; "
+    "verify it before starting the stack"
+)
+TARGET_REPLACED_REASON = "the named-volume target database was replaced during this run"
+SIGTERM_EXIT_STATUS = 128 + signal.SIGTERM
+RECOVERY_SHIELDED_SIGNALS = (signal.SIGINT, signal.SIGTERM)
 
 
 @dataclass(frozen=True)
@@ -473,12 +487,24 @@ class SourceContainer:
     mount_destination: str
 
 
+@dataclass
+class StoppedAppStack:
+    containers: list[str]
+    containers_removed: bool = False
+    running_database_removed: bool = False
+    left_stopped_reason: str = ""
+
+
 @dataclass(frozen=True)
 class MigrationResult:
     workspace: Path
     action: str
     started_app_stack: bool
     source_mode: str
+
+
+class MigrationTerminated(BaseException):
+    pass
 
 
 def log(message: str) -> None:
@@ -766,9 +792,22 @@ def legacy_bind_mount_from_inspect(
             continue
         source = Path(str(mount.get("Source", ""))).resolve()
         destination = str(mount.get("Destination", ""))
-        if source == legacy_data_dir and destination == POSTGRES_DATA_DIR:
+        if source == legacy_data_dir.resolve() and destination == POSTGRES_DATA_DIR:
             return mount
     return None
+
+
+def named_volume_target_is_running(inspect_payload: dict[str, Any] | None) -> bool:
+    if inspect_payload is None:
+        return False
+    state = cast(dict[str, Any], inspect_payload.get("State") or {})
+    if not state.get("Running"):
+        return False
+    mounts = cast(list[dict[str, Any]], inspect_payload.get("Mounts") or [])
+    return any(
+        mount.get("Type") == "volume" and str(mount.get("Destination", "")) == POSTGRES_DATA_DIR
+        for mount in mounts
+    )
 
 
 def env_map_from_container_inspect(inspect_payload: dict[str, Any] | None) -> dict[str, str]:
@@ -797,13 +836,14 @@ def resolve_source_db_config(
     )
 
 
-def stop_container_if_running(name: str) -> None:
+def stop_container_if_running(name: str, record_stopping: Callable[[str], None]) -> None:
     payload = inspect_container(name)
     if payload is None:
         return
     state = cast(dict[str, Any], payload.get("State") or {})
     if not state.get("Running"):
         return
+    record_stopping(name)
     log(f"Stopping running container {name}")
     _ = run_command([*DOCKER, "stop", name], capture_output=True)
 
@@ -863,6 +903,10 @@ def temporary_pgpass_path() -> str:
     return f"/tmp/poolbot-migration-pgpass-{uuid.uuid4().hex}"
 
 
+def temporary_restore_script_path() -> str:
+    return f"/tmp/poolbot-migration-restore-{uuid.uuid4().hex}.sql"
+
+
 def install_container_pgpass(container: str, db: DatabaseConfig, pgpass_path: str) -> None:
     command = docker_exec_command(
         container,
@@ -897,6 +941,8 @@ def run_postgres_client_text(
     db: DatabaseConfig,
     executable: str,
     extra_args: list[str],
+    *,
+    transaction: AbstractContextManager[None] | None = None,
 ) -> subprocess.CompletedProcess[str]:
     def operation(pgpass_path: str) -> subprocess.CompletedProcess[str]:
         command = postgres_client_command(
@@ -906,7 +952,8 @@ def run_postgres_client_text(
             extra_args,
             pgpass_path=pgpass_path,
         )
-        return run_command(command, capture_output=True)
+        with transaction or nullcontext():
+            return run_command(command, capture_output=True)
 
     return with_container_pgpass(container, db, operation)
 
@@ -919,6 +966,7 @@ def run_postgres_client_file(
     *,
     stdin_path: Path | None = None,
     stdout_path: Path | None = None,
+    transaction: AbstractContextManager[None] | None = None,
 ) -> subprocess.CompletedProcess[bytes]:
     def operation(pgpass_path: str) -> subprocess.CompletedProcess[bytes]:
         command = postgres_client_command(
@@ -929,7 +977,8 @@ def run_postgres_client_file(
             pgpass_path=pgpass_path,
             stdin=stdin_path is not None,
         )
-        return run_command_bytes(command, stdin_path=stdin_path, stdout_path=stdout_path)
+        with transaction or nullcontext():
+            return run_command_bytes(command, stdin_path=stdin_path, stdout_path=stdout_path)
 
     return with_container_pgpass(container, db, operation)
 
@@ -1186,17 +1235,6 @@ def assert_runtime_migration_compatibility(container: str, db: DatabaseConfig) -
         )
 
 
-def reset_target_database(container: str, db: DatabaseConfig) -> None:
-    log("Resetting existing non-empty named-volume target database")
-    reset_sql = "DROP SCHEMA IF EXISTS public CASCADE; CREATE SCHEMA public;"
-    _ = run_postgres_client_text(
-        container,
-        db,
-        "psql",
-        ["-X", "-v", "ON_ERROR_STOP=1", "-c", reset_sql],
-    )
-
-
 def backup_workspace(backup_root: Path, max_attempts: int = 5) -> Path:
     os.umask(0o077)
     backup_root.mkdir(parents=True, exist_ok=True)
@@ -1240,7 +1278,9 @@ def create_logical_backup(container: str, db: DatabaseConfig, dump_path: Path) -
     )
 
 
-def restore_logical_backup(container: str, db: DatabaseConfig, dump_path: Path) -> None:
+def restore_logical_backup(
+    container: str, db: DatabaseConfig, dump_path: Path, replacing_target: TargetReplacement
+) -> None:
     log("Restoring logical backup into named-volume target")
     _ = run_postgres_client_file(
         container,
@@ -1255,7 +1295,50 @@ def restore_logical_backup(container: str, db: DatabaseConfig, dump_path: Path) 
             "--single-transaction",
         ],
         stdin_path=dump_path,
+        transaction=replacing_target(frozenset()),
     )
+
+
+def reset_and_restore_logical_backup(
+    container: str, db: DatabaseConfig, dump_path: Path, replacing_target: TargetReplacement
+) -> None:
+    log("Resetting the non-empty named-volume target and restoring the logical backup in one transaction")
+    script_path = temporary_restore_script_path()
+    try:
+        _ = run_command_bytes(
+            docker_exec_command(
+                container,
+                [
+                    "pg_restore",
+                    "--clean",
+                    "--if-exists",
+                    "--no-owner",
+                    "--no-privileges",
+                    "-f",
+                    script_path,
+                ],
+                stdin=True,
+            ),
+            stdin_path=dump_path,
+        )
+        _ = run_postgres_client_text(
+            container,
+            db,
+            "psql",
+            [
+                "-X",
+                "-v",
+                "ON_ERROR_STOP=1",
+                "--single-transaction",
+                "-c",
+                RESET_TARGET_SQL,
+                "-f",
+                script_path,
+            ],
+            transaction=replacing_target(frozenset({PSQL_SCRIPT_ERROR_EXIT_STATUS})),
+        )
+    finally:
+        remove_container_file(container, script_path)
 
 
 def analyze_database(container: str, db: DatabaseConfig) -> None:
@@ -1395,6 +1478,159 @@ def maybe_start_app_stack(settings: RuntimeSettings) -> bool:
     return True
 
 
+def refuse_unapproved_overwrite_of_running_target(
+    settings: RuntimeSettings, source_container: SourceContainer, source_db: DatabaseConfig
+) -> None:
+    log("Checking the running named-volume target before stopping any container")
+    _ = plan_target_action(
+        capture_database_report(source_container.name, source_db),
+        capture_database_report(CONTAINER_NAME, settings.db),
+        settings.allow_target_overwrite,
+    )
+
+
+@contextmanager
+def target_replacement(
+    app_stack: StoppedAppStack, proven_rollback_exit_statuses: frozenset[int]
+) -> Iterator[None]:
+    reason_before_transaction = app_stack.left_stopped_reason
+    app_stack.left_stopped_reason = TARGET_POSSIBLY_REPLACED_REASON
+    try:
+        yield
+    except subprocess.CalledProcessError as exc:
+        if exc.returncode in proven_rollback_exit_statuses:
+            app_stack.left_stopped_reason = reason_before_transaction
+        raise
+    app_stack.left_stopped_reason = TARGET_REPLACED_REASON
+
+
+def terminate_migration(_signum: int, _frame: FrameType | None) -> None:
+    raise MigrationTerminated
+
+
+def keep_recovering(_signum: int, _frame: FrameType | None) -> None:
+    return
+
+
+def restore_signal_handler(
+    signum: int, handler: Callable[[int, FrameType | None], Any] | int | None
+) -> None:
+    _ = signal.signal(signum, signal.SIG_DFL if handler is None else handler)
+
+
+@contextmanager
+def recovery_shielded_from_signals() -> Iterator[None]:
+    handlers_before_recovery = {
+        signum: signal.signal(signum, keep_recovering) for signum in RECOVERY_SHIELDED_SIGNALS
+    }
+    try:
+        yield
+    finally:
+        for signum, handler in handlers_before_recovery.items():
+            restore_signal_handler(signum, handler)
+
+
+def recover_stopped_app_stack(project_dir: Path, app_stack: StoppedAppStack) -> None:
+    if app_stack.left_stopped_reason:
+        left_stopped = ", ".join(app_stack.containers) or "the app stack"
+        log(f"Leaving {left_stopped} stopped because {app_stack.left_stopped_reason}")
+        return
+    removed_database = [CONTAINER_NAME] if app_stack.running_database_removed else []
+    restarted = [*removed_database, *app_stack.containers]
+    if not restarted:
+        return
+    names = ", ".join(restarted)
+    log(f"Restarting containers stopped by this run: {names}")
+    try:
+        if app_stack.containers_removed:
+            compose_up(project_dir, restarted)
+        else:
+            for name in app_stack.containers:
+                _ = run_command([*DOCKER, "start", name], capture_output=True)
+    except (subprocess.CalledProcessError, OSError) as exc:
+        log(f"Could not restart {names}; start them with make docker-up ({exc})")
+
+
+def migrate_with_app_stack_stopped(
+    settings: RuntimeSettings,
+    workspace: Path,
+    source_container: SourceContainer,
+    source_db: DatabaseConfig,
+    source_mode: str,
+    target_is_live: bool,
+    app_stack: StoppedAppStack,
+) -> MigrationResult:
+    for name in APP_CONTAINER_NAMES:
+        stop_container_if_running(name, app_stack.containers.append)
+
+    source_report = capture_database_report(source_container.name, source_db)
+    write_json(workspace / "source-report.json", source_report)
+
+    dump_path = workspace / "poolbot-legacy.dump"
+    create_logical_backup(source_container.name, source_db, dump_path)
+    checksum = sha256_file(dump_path)
+    write_text(workspace / "poolbot-legacy.dump.sha256", f"{checksum}  {dump_path.name}\n")
+
+    app_stack.containers_removed = True
+    if not target_is_live:
+        app_stack.left_stopped_reason = (
+            "the named-volume target database was not serving the app stack before this run"
+        )
+    for name in APP_CONTAINER_NAMES:
+        remove_container_if_present(name)
+    app_stack.running_database_removed = target_is_live
+    remove_container_if_present(CONTAINER_NAME)
+    compose_up(settings.project_dir, [CONTAINER_NAME])
+    app_stack.running_database_removed = False
+    wait_for_postgres(CONTAINER_NAME, settings.db)
+
+    target_before = capture_database_report(CONTAINER_NAME, settings.db)
+    write_json(workspace / "target-before-report.json", target_before)
+    action = plan_target_action(source_report, target_before, settings.allow_target_overwrite)
+    if action == "noop":
+        log("Named-volume target already matches the legacy source; nothing to restore")
+        assert_runtime_migration_compatibility(CONTAINER_NAME, settings.db)
+        started_app_stack = maybe_start_app_stack(settings)
+        return MigrationResult(
+            workspace=workspace,
+            action=action,
+            started_app_stack=started_app_stack,
+            source_mode=source_mode,
+        )
+
+    def replacing_target(proven_rollback_exit_statuses: frozenset[int]) -> AbstractContextManager[None]:
+        return target_replacement(app_stack, proven_rollback_exit_statuses)
+
+    if action == "reset-and-restore":
+        target_dump_path = workspace / TARGET_BEFORE_OVERWRITE_DUMP_NAME
+        create_logical_backup(CONTAINER_NAME, settings.db, target_dump_path)
+        target_checksum = sha256_file(target_dump_path)
+        write_text(
+            workspace / f"{target_dump_path.name}.sha256",
+            f"{target_checksum}  {target_dump_path.name}\n",
+        )
+        reset_and_restore_logical_backup(CONTAINER_NAME, settings.db, dump_path, replacing_target)
+    else:
+        restore_logical_backup(CONTAINER_NAME, settings.db, dump_path, replacing_target)
+    analyze_database(CONTAINER_NAME, settings.db)
+
+    target_after = capture_database_report(CONTAINER_NAME, settings.db)
+    write_json(workspace / "target-after-report.json", target_after)
+    if not reports_match(source_report, target_after):
+        raise ValueError(
+            "restored named-volume target does not match the legacy source report; inspect the preserved artifacts before starting the app stack"
+        )
+    assert_runtime_migration_compatibility(CONTAINER_NAME, settings.db)
+
+    started_app_stack = maybe_start_app_stack(settings)
+    return MigrationResult(
+        workspace=workspace,
+        action=action,
+        started_app_stack=started_app_stack,
+        source_mode=source_mode,
+    )
+
+
 def perform_migration(settings: RuntimeSettings) -> MigrationResult:
     ensure_host_dependencies()
     ensure_safe_paths(settings)
@@ -1417,58 +1653,29 @@ def perform_migration(settings: RuntimeSettings) -> MigrationResult:
             },
         )
 
-        announce_container_lifecycle_boundary(workspace)
-        for name in APP_CONTAINER_NAMES:
-            stop_container_if_running(name)
-
-        source_report = capture_database_report(source_container.name, source_db)
-        write_json(workspace / "source-report.json", source_report)
-
-        dump_path = workspace / "poolbot-legacy.dump"
-        create_logical_backup(source_container.name, source_db, dump_path)
-        checksum = sha256_file(dump_path)
-        write_text(workspace / "poolbot-legacy.dump.sha256", f"{checksum}  {dump_path.name}\n")
-
-        for name in (*APP_CONTAINER_NAMES, CONTAINER_NAME):
-            remove_container_if_present(name)
-
-        compose_up(settings.project_dir, [CONTAINER_NAME])
-        wait_for_postgres(CONTAINER_NAME, settings.db)
-
-        target_before = capture_database_report(CONTAINER_NAME, settings.db)
-        write_json(workspace / "target-before-report.json", target_before)
-        action = plan_target_action(source_report, target_before, settings.allow_target_overwrite)
-        if action == "noop":
-            log("Named-volume target already matches the legacy source; nothing to restore")
-            assert_runtime_migration_compatibility(CONTAINER_NAME, settings.db)
-            started_app_stack = maybe_start_app_stack(settings)
-            return MigrationResult(
-                workspace=workspace,
-                action=action,
-                started_app_stack=started_app_stack,
-                source_mode=source_mode,
-            )
-        if action == "reset-and-restore":
-            reset_target_database(CONTAINER_NAME, settings.db)
-
-        restore_logical_backup(CONTAINER_NAME, settings.db, dump_path)
-        analyze_database(CONTAINER_NAME, settings.db)
-
-        target_after = capture_database_report(CONTAINER_NAME, settings.db)
-        write_json(workspace / "target-after-report.json", target_after)
-        if not reports_match(source_report, target_after):
-            raise ValueError(
-                "restored named-volume target does not match the legacy source report; inspect the preserved artifacts before starting the app stack"
-            )
-        assert_runtime_migration_compatibility(CONTAINER_NAME, settings.db)
-
-        started_app_stack = maybe_start_app_stack(settings)
-        return MigrationResult(
-            workspace=workspace,
-            action=action,
-            started_app_stack=started_app_stack,
-            source_mode=source_mode,
+        assert_runtime_migration_compatibility(source_container.name, source_db)
+        target_is_live = source_mode == "snapshot-container" and named_volume_target_is_running(
+            inspect_container(CONTAINER_NAME)
         )
+        if target_is_live:
+            refuse_unapproved_overwrite_of_running_target(settings, source_container, source_db)
+
+        announce_container_lifecycle_boundary(workspace)
+        app_stack = StoppedAppStack(containers=[])
+        try:
+            return migrate_with_app_stack_stopped(
+                settings,
+                workspace,
+                source_container,
+                source_db,
+                source_mode,
+                target_is_live,
+                app_stack,
+            )
+        except BaseException:
+            with recovery_shielded_from_signals():
+                recover_stopped_app_stack(settings.project_dir, app_stack)
+            raise
     finally:
         if source_mode == "snapshot-container":
             remove_container_if_present(TEMP_SOURCE_CONTAINER_NAME)
@@ -1479,6 +1686,8 @@ def print_success_summary(settings: RuntimeSettings, result: MigrationResult) ->
     print("Legacy database migration completed.")
     print(f"Artifacts: {result.workspace}")
     print(f"Backup dump: {result.workspace / 'poolbot-legacy.dump'}")
+    if result.action == "reset-and-restore":
+        print(f"Overwritten target dump: {result.workspace / TARGET_BEFORE_OVERWRITE_DUMP_NAME}")
     print(f"Legacy bind mount preserved at: {settings.legacy_data_dir}")
     print(f"Source mode: {result.source_mode}")
     print(f"Migration action: {result.action}")
@@ -1493,12 +1702,18 @@ def print_success_summary(settings: RuntimeSettings, result: MigrationResult) ->
 def main() -> int:
     args = parse_args()
     settings = resolve_runtime_settings(args)
+    sigterm_handler_before_migration = signal.signal(signal.SIGTERM, terminate_migration)
     try:
         result = perform_migration(settings)
+    except MigrationTerminated:
+        _ = fatal("migration terminated by SIGTERM")
+        return SIGTERM_EXIT_STATUS
     except subprocess.CalledProcessError as exc:
         return fatal(called_process_error_message(exc))
     except (ValueError, OSError) as exc:
         return fatal(str(exc))
+    finally:
+        restore_signal_handler(signal.SIGTERM, sigterm_handler_before_migration)
     print_success_summary(settings, result)
     return 0
 
