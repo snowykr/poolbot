@@ -9,7 +9,7 @@ import (
 	"poolbot/internal/logger"
 )
 
-const backgroundWorkStopTimeout = 5 * time.Second
+const backgroundWorkStopTimeout = 3 * time.Second
 
 type backgroundWork struct {
 	mu       sync.Mutex

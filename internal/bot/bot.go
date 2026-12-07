@@ -493,13 +493,23 @@ func (b *Bot) handleReadyEvent(username, userID string, guildCount int) {
 }
 
 func (b *Bot) runReadyBootstrap() {
+	ctx := b.backgroundContext()
 	if err := b.registerCommands(); err != nil {
 		logger.Error("Failed to register commands: %v", err)
 	}
+	if ctx.Err() != nil {
+		return
+	}
 
 	if err := b.loadPersistentData(); err != nil {
+		if ctx.Err() != nil {
+			return
+		}
 		logger.Error("Failed to load persistent data: %v", err)
 		b.launchPersistentDataRecovery()
+	}
+	if ctx.Err() != nil {
+		return
 	}
 	if err := b.reconcilePersistentMusicPanels(); err != nil {
 		logger.Error("Failed to reconcile persistent music panels: %v", err)
@@ -525,12 +535,16 @@ func (b *Bot) handleResumedEvent(event *discordResumed) {
 }
 
 func (b *Bot) runResumedBootstrap() {
+	ctx := b.backgroundContext()
 	b.logVoiceGatewayResumeDiagnostics()
+	if ctx.Err() != nil {
+		return
+	}
 
 	if err := b.reconcilePersistentMusicPanels(); err != nil {
 		logger.Error("Failed to reload persistent music panels after resume: %v", err)
 	}
-	if b.ttsAccessAutomaticReconcileDisabled() {
+	if ctx.Err() != nil || b.ttsAccessAutomaticReconcileDisabled() {
 		return
 	}
 
@@ -539,7 +553,15 @@ func (b *Bot) runResumedBootstrap() {
 	}
 }
 
+func persistentDataLoadInterrupted(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("persistent data load interrupted by shutdown: %w", err)
+	}
+	return nil
+}
+
 func (b *Bot) loadPersistentData() error {
+	ctx := b.backgroundContext()
 	var channels []*models.Channel
 	var err error
 	if b.getAllEnabledChannelsFn != nil {
@@ -554,6 +576,9 @@ func (b *Bot) loadPersistentData() error {
 	logger.Info("Found %d enabled channels in configuration", len(channels))
 
 	for _, ch := range channels {
+		if err := persistentDataLoadInterrupted(ctx); err != nil {
+			return err
+		}
 		normalizedMode, err := normalizePersistedCleanupConfig(ch.Option, ch.Interval)
 		if err != nil {
 			if strings.EqualFold(strings.TrimSpace(ch.Option), CleanupModeTimer) && ch.Interval > models.TimerCleanupMaximumIntervalSeconds {
@@ -585,6 +610,9 @@ func (b *Bot) loadPersistentData() error {
 		}
 
 		channel, err := b.lookupCleanupChannelTarget(ch.ChannelID)
+		if interrupted := persistentDataLoadInterrupted(ctx); interrupted != nil {
+			return interrupted
+		}
 		if err != nil {
 			if isTerminalChannelLookupError(err) {
 				retired, retireErr := b.retirePersistedInactiveCleanupConfigWithGeneration(ch.GuildID, ch.ChannelID, ch.Interval, ch.LastActivity, ch.ConfigGeneration)
@@ -616,8 +644,11 @@ func (b *Bot) loadPersistentData() error {
 				var matches bool
 				var config *models.Channel
 				config, matches, restoreErr = b.currentInactiveSnapshotConfig(channel.GuildID, channel.ID, ch.Interval, ch.LastActivity, ch.ConfigGeneration)
+				if interrupted := persistentDataLoadInterrupted(ctx); interrupted != nil {
+					return interrupted
+				}
 				if restoreErr == nil && matches {
-					started = b.restoreInactiveCleanupRuntimeIfMissingTarget(b.backgroundContext(), channel, config.Interval, config.LastActivity, config.ConfigGeneration)
+					started = b.restoreInactiveCleanupRuntimeIfMissingTarget(ctx, channel, config.Interval, config.LastActivity, config.ConfigGeneration)
 				}
 			}
 			if restoreErr != nil {
@@ -648,6 +679,9 @@ func (b *Bot) loadPersistentData() error {
 		logger.Info("Channel loaded: %s (ID: %s), mode: %s, interval: %s", channel.Name, ch.ChannelID, normalizedMode, formatIntervalForLog(ch.Interval))
 	}
 
+	if err := persistentDataLoadInterrupted(ctx); err != nil {
+		return err
+	}
 	if b.ttsAccessAutomaticReconcileDisabled() {
 		return nil
 	}
@@ -2132,7 +2166,7 @@ func (b *Bot) initTTSDisgoVoiceManager() error {
 	return nil
 }
 
-func (b *Bot) shutdownTTSDisgoVoiceManager() {
+func (b *Bot) shutdownTTSDisgoVoiceManager(ctx context.Context) {
 	if b == nil {
 		return
 	}
@@ -2143,8 +2177,6 @@ func (b *Bot) shutdownTTSDisgoVoiceManager() {
 	b.ttsDisgoVoiceManagerMux.Unlock()
 
 	if manager != nil {
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
 		manager.Close(ctx)
 	}
 }

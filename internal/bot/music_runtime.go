@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 	"strings"
-	"time"
 
 	disgobot "github.com/disgoorg/disgo/bot"
 	disgogateway "github.com/disgoorg/disgo/gateway"
@@ -112,7 +111,7 @@ func (b *Bot) initMusicDisgoVoiceManager() error {
 	return nil
 }
 
-func (b *Bot) shutdownMusicDisgoVoiceManager() {
+func (b *Bot) shutdownMusicDisgoVoiceManager(ctx context.Context) {
 	if b == nil {
 		return
 	}
@@ -123,8 +122,6 @@ func (b *Bot) shutdownMusicDisgoVoiceManager() {
 	b.musicDisgoVoiceManagerMux.Unlock()
 
 	if manager != nil {
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
 		manager.Close(ctx)
 	}
 }
