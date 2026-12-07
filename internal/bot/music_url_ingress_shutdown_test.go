@@ -18,7 +18,7 @@ func TestMusicURLMessageRefusedDuringShutdownStaysUntouched(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				f := newMusicGuildOrderFixture(t)
 				f.bot.currentMusicUserVoiceChannelIDFn = func(string, string) string { return voiceChannelID }
-				var configLookups, continuations atomic.Int32
+				var configLookups, continuations, completions atomic.Int32
 				f.bot.getMusicPanelConfigFn = func(string) (*models.MusicChannel, error) {
 					configLookups.Add(1)
 					return &models.MusicChannel{ChannelID: &f.channelID, Enabled: true}, nil
@@ -28,10 +28,18 @@ func TestMusicURLMessageRefusedDuringShutdownStaysUntouched(t *testing.T) {
 				got := f.bot.handleMusicURLMessageIngressHandle(musicURLMessageHandle{
 					guildID: "guild-1", channelID: f.channelID, messageID: "message-1", authorID: "user-1",
 					content: musicGuildOrderTrackURL(1), messageType: discordMessageTypeDefaultRaw,
-				}, func(*models.MusicChannel) { continuations.Add(1) })
+				}, func(_ *models.MusicChannel, nonMusic bool) {
+					completions.Add(1)
+					if nonMusic {
+						continuations.Add(1)
+					}
+				})
 				synctest.Wait()
 				if got != musicURLIngressDropped {
 					t.Fatalf("shutdown admission = %v, want dropped", got)
+				}
+				if completions.Load() != 1 {
+					t.Fatalf("shutdown completions = %d, want one skip", completions.Load())
 				}
 				if configLookups.Load() != 0 || continuations.Load() != 0 {
 					t.Fatalf("shutdown config lookups=%d continuations=%d, want none", configLookups.Load(), continuations.Load())
@@ -49,7 +57,7 @@ func TestMusicURLMessageRefusedDuringShutdownStaysUntouched(t *testing.T) {
 func TestMusicURLShutdownCancelsAuthorizedWorkButLeavesQueuedMessageUntouched(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		f := newMusicGuildOrderFixture(t)
-		var configLookups, continuations atomic.Int32
+		var configLookups, continuations, completions atomic.Int32
 		getConfig := f.bot.getMusicPanelConfigFn
 		f.bot.getMusicPanelConfigFn = func(guildID string) (*models.MusicChannel, error) {
 			configLookups.Add(1)
@@ -66,7 +74,12 @@ func TestMusicURLShutdownCancelsAuthorizedWorkButLeavesQueuedMessageUntouched(t 
 			return f.bot.handleMusicURLMessageIngressHandle(musicURLMessageHandle{
 				guildID: "guild-1", channelID: f.channelID, messageID: fmt.Sprintf("message-%d", index), authorID: "user-1",
 				content: musicGuildOrderTrackURL(index), messageType: discordMessageTypeDefaultRaw,
-			}, func(*models.MusicChannel) { continuations.Add(1) })
+			}, func(_ *models.MusicChannel, nonMusic bool) {
+				completions.Add(1)
+				if nonMusic {
+					continuations.Add(1)
+				}
+			})
 		}
 		if got := post(1); got != musicURLIngressScheduled {
 			t.Fatalf("active admission = %v, want scheduled", got)
@@ -84,6 +97,9 @@ func TestMusicURLShutdownCancelsAuthorizedWorkButLeavesQueuedMessageUntouched(t 
 		f.bot.Stop()
 		synctest.Wait()
 
+		if completions.Load() != 2 {
+			t.Fatalf("shutdown completions = %d, want one per candidate", completions.Load())
+		}
 		if configLookups.Load() != 1 || continuations.Load() != 0 {
 			t.Fatalf("shutdown config lookups=%d continuations=%d, want 1/0", configLookups.Load(), continuations.Load())
 		}

@@ -86,19 +86,23 @@ type ttsPreparedPlaybackFuture struct {
 	cancel   context.CancelFunc
 }
 
+func (b *Bot) ttsQueueCapacityPerGuild() int {
+	if b != nil && b.config != nil && b.config.TTSQueueCapacityPerGuild > 0 {
+		return b.config.TTSQueueCapacityPerGuild
+	}
+	return defaultTTSQueueCapacityPerGuild
+}
+
 func newTTSSessionManager(bot *Bot) *ttsSessionManager {
 	manager := &ttsSessionManager{
 		bot:           bot,
 		idleTimeout:   defaultTTSPlaybackIdleTimeout,
-		queueCapacity: defaultTTSQueueCapacityPerGuild,
+		queueCapacity: bot.ttsQueueCapacityPerGuild(),
 		sessions:      make(map[string]*guildTTSSession),
 	}
 	if bot != nil && bot.config != nil {
 		if bot.config.TTSPlaybackIdleTimeout > 0 {
 			manager.idleTimeout = bot.config.TTSPlaybackIdleTimeout
-		}
-		if bot.config.TTSQueueCapacityPerGuild > 0 {
-			manager.queueCapacity = bot.config.TTSQueueCapacityPerGuild
 		}
 	}
 	manager.executor = manager.defaultExecutor

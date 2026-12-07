@@ -24,7 +24,7 @@ func TestMusicURLPreflightAdmissionIsBoundedAndRecovers(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				f := newMusicGuildOrderFixture(t)
 				blocked, release := musicCapacityBarrier(t)
-				var lookups, continuations atomic.Int32
+				var lookups, continuations, completions atomic.Int32
 				f.bot.getMusicPanelConfigFn = func(string) (*models.MusicChannel, error) {
 					lookups.Add(1)
 					<-blocked
@@ -38,7 +38,12 @@ func TestMusicURLPreflightAdmissionIsBoundedAndRecovers(t *testing.T) {
 					return f.bot.handleMusicURLMessageIngressHandle(musicURLMessageHandle{
 						guildID: guildID, channelID: f.channelID, messageID: fmt.Sprintf("message-%d", index),
 						authorID: "user-1", content: musicGuildOrderTrackURL(index), messageType: discordMessageTypeDefaultRaw,
-					}, func(*models.MusicChannel) { continuations.Add(1) })
+					}, func(_ *models.MusicChannel, nonMusic bool) {
+						completions.Add(1)
+						if nonMusic {
+							continuations.Add(1)
+						}
+					})
 				}
 				for index := range test.accepted {
 					if got := post(index); got != musicURLIngressScheduled {
@@ -57,6 +62,9 @@ func TestMusicURLPreflightAdmissionIsBoundedAndRecovers(t *testing.T) {
 				}
 				synctest.Wait()
 				requireMusicCapacity(t, f.bot, test.accepted, test.active, test.guilds)
+				if got := int(completions.Load()); got != 2*maxMusicGuildWorkAccepted {
+					t.Fatalf("overflow completions = %d, want one per dropped candidate", got)
+				}
 				if got := int(lookups.Load()); got != test.active || continuations.Load() != 0 {
 					t.Fatalf("blocked preflight lookups=%d continuations=%d, want %d/0", got, continuations.Load(), test.active)
 				}
@@ -75,6 +83,9 @@ func TestMusicURLPreflightAdmissionIsBoundedAndRecovers(t *testing.T) {
 				}
 				synctest.Wait()
 				requireMusicCapacity(t, f.bot, 0, 0, 0)
+				if got := int(completions.Load()); got != test.accepted+2*maxMusicGuildWorkAccepted+1 {
+					t.Fatalf("total completions = %d, want one per admitted or dropped candidate", got)
+				}
 				if got := int(lookups.Load()); got != test.accepted+1 || int(continuations.Load()) != test.accepted+1 {
 					t.Fatalf("recovered lookups=%d continuations=%d, want %d each", got, continuations.Load(), test.accepted+1)
 				}

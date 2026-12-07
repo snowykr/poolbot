@@ -370,7 +370,15 @@ func TestDisgoURLMessageRoutingWaitsForMusicAuthorization(t *testing.T) {
 				t.Fatalf("effects before authorization: activity=%d TTS=%d voice=%d metadata=%d enqueued=%d deleted=%d notices=%d, want activity only", inactiveUpdated.Load(), ttsLookups.Load(), voiceLookups.Load(), metadataLookups.Load(), enqueued.Load(), deleted.Load(), notices.Load())
 			}
 			release()
+			// Music authorization and deferred ordinary routing have separate tracked owners.
 			waitForBackgroundWork(t, bot)
+			requireMusicCapacity(t, bot, 0, 0, 0)
+			bot.messageRouting.mu.Lock()
+			routingOwners := len(bot.messageRouting.owners)
+			bot.messageRouting.mu.Unlock()
+			if routingOwners != 0 {
+				t.Fatalf("message routing owners after background drain = %d, want none", routingOwners)
+			}
 			if inactiveUpdated.Load() != 1 || configLookups.Load() != 1 || ttsLookups.Load() != test.wantTTS {
 				t.Fatalf("routing after authorization: activity=%d config=%d TTS=%d, want 1/1/%d", inactiveUpdated.Load(), configLookups.Load(), ttsLookups.Load(), test.wantTTS)
 			}

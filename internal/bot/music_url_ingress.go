@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net/url"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"poolbot/internal/logger"
@@ -52,37 +53,56 @@ func newMusicURLMessageHandle(message *discordMessageCreate) musicURLMessageHand
 	}
 }
 
-func (b *Bot) handleMusicURLMessageIngressHandle(handle musicURLMessageHandle, continueNonMusic func(*models.MusicChannel)) musicURLIngressAdmission {
-	if b == nil {
+func musicURLCandidateQuery(handle musicURLMessageHandle) (string, bool) {
+	if strings.TrimSpace(handle.guildID) == "" || strings.TrimSpace(handle.channelID) == "" || strings.TrimSpace(handle.messageID) == "" || strings.TrimSpace(handle.authorID) == "" || handle.authorIsBot || strings.TrimSpace(handle.webhookID) != "" || handle.messageType != discordMessageTypeDefaultRaw {
+		return "", false
+	}
+	return plainYouTubeMusicURL(handle.content)
+}
+
+func (b *Bot) handleMusicURLMessageIngressHandle(handle musicURLMessageHandle, complete func(config *models.MusicChannel, nonMusic bool)) musicURLIngressAdmission {
+	query, ok := musicURLCandidateQuery(handle)
+	if b == nil || !ok {
 		return musicURLIngressNotCandidate
 	}
 	guildID := strings.TrimSpace(handle.guildID)
 	channelID := strings.TrimSpace(handle.channelID)
 	messageID := strings.TrimSpace(handle.messageID)
 	userID := strings.TrimSpace(handle.authorID)
-	if guildID == "" || channelID == "" || messageID == "" || userID == "" || handle.authorIsBot || strings.TrimSpace(handle.webhookID) != "" || handle.messageType != discordMessageTypeDefaultRaw {
-		return musicURLIngressNotCandidate
-	}
-	query, ok := plainYouTubeMusicURL(handle.content)
-	if !ok {
-		return musicURLIngressNotCandidate
+	var completed atomic.Bool
+	decisionCtx := b.musicCommandContext()
+	settle := func(config *models.MusicChannel, nonMusic bool) {
+		if !completed.CompareAndSwap(false, true) {
+			return
+		}
+		if decisionCtx.Err() != nil {
+			config, nonMusic = nil, false
+		}
+		if complete != nil {
+			runRecovered("music_url_ingress_completion", func() { complete(config, nonMusic) })
+		}
 	}
 	discard := func(outcome string) {
 		logger.Warn("event=%q action=%q outcome=%q guild_id=%q channel_id=%q message_id=%q user_id=%q", "music_url_ingress", "preflight", outcome, guildID, channelID, messageID, userID)
 	}
 	if b.musicCommandContext().Err() != nil {
 		discard("shutdown")
+		settle(nil, false)
 		return musicURLIngressDropped
 	}
 	slot, reserved := b.reserveMusicGuildWork(guildID)
 	if !reserved {
 		discard("guild_busy")
+		settle(nil, false)
 		return musicURLIngressDropped
 	}
 	defer slot.cancelUnlessStarted()
+	decisionCtx = slot.ctx
+	context.AfterFunc(slot.ctx, func() { settle(nil, false) })
 	authorized := false
 	slot.start(musicGuildWork{
 		run: func(ctx context.Context) {
+			defer settle(nil, false)
 			if reason := slot.abandonReason(); reason != nil {
 				discard("cancelled_before_authorization")
 				return
@@ -100,15 +120,17 @@ func (b *Bot) handleMusicURLMessageIngressHandle(handle musicURLMessageHandle, c
 					logger.Warn(message, args...)
 					config = nil
 				}
-				if continueNonMusic != nil {
-					continueNonMusic(config)
+				if slot.abandonReason() == nil {
+					settle(config, true)
 				}
 				return
 			}
 			authorized = true
+			settle(nil, false)
 			b.addMusicTrackFromURLMessage(ctx, guildID, channelID, messageID, userID, query)
 		},
 		abandoned: func(reason error) {
+			settle(nil, false)
 			if !authorized {
 				discard("abandoned_before_authorization")
 				return

@@ -922,15 +922,32 @@ func (b *Bot) handleMessageCreateRoutingHandles(activity messageCreateHandle, mu
 	if !b.handleMessageCreateActivityHandle(&activity) {
 		return
 	}
-	admission := b.handleMusicURLMessageIngressHandle(musicURL, func(config *models.MusicChannel) {
-		b.handleMusicPanelMessageCreateRepositionWithConfigHandle(&activity, config)
-		b.handleTTSIngressHandle(tts)
-	})
-	if admission != musicURLIngressNotCandidate {
+	guildID := strings.TrimSpace(activity.guildID)
+	if _, candidate := musicURLCandidateQuery(musicURL); candidate {
+		reservation, err := b.admitMessageRouting(guildID, nil)
+		if err != nil {
+			logger.Warn("event=%q outcome=%q guild_id=%q channel_id=%q message_id=%q error=%q", "message_routing", "routing_overload", guildID, activity.channelID, activity.messageID, err)
+			return
+		}
+		b.handleMusicURLMessageIngressHandle(musicURL, func(config *models.MusicChannel, nonMusic bool) {
+			if !nonMusic {
+				reservation.resolve(nil)
+				return
+			}
+			reservation.resolve(func() {
+				b.handleMusicPanelMessageCreateRepositionWithConfigHandle(&activity, config)
+				b.handleTTSIngressHandle(tts)
+			})
+		})
 		return
 	}
-	b.handleMusicPanelMessageCreateRepositionHandle(&activity)
-	b.handleTTSIngressHandle(tts)
+	_, err := b.admitMessageRouting(guildID, func() {
+		b.handleMusicPanelMessageCreateRepositionHandle(&activity)
+		b.handleTTSIngressHandle(tts)
+	})
+	if err != nil {
+		logger.Warn("event=%q outcome=%q guild_id=%q channel_id=%q message_id=%q error=%q", "message_routing", "routing_overload", guildID, activity.channelID, activity.messageID, err)
+	}
 }
 
 func (b *Bot) handleMusicPanelMessageCreateRepositionHandle(handle *messageCreateHandle) {

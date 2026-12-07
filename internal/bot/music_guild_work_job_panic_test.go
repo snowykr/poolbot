@@ -11,17 +11,17 @@ import (
 
 func TestMusicGuildWorkQueuedURLPanicBeforeAuthorizationLeavesMessageUntouched(t *testing.T) {
 	tests := []struct {
-		name              string
-		panicInConfig     bool
-		wantContinuations int32
+		name          string
+		panicInConfig bool
+		wantNonMusic  int32
 	}{
 		{name: "config lookup panic", panicInConfig: true},
-		{name: "ordinary continuation panic", wantContinuations: 1},
+		{name: "nonmusic completion panic", wantNonMusic: 1},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
 			f := newMusicBackgroundDispatchFixture(t)
-			var configLookups, continuations, voiceLookups, metadataLookups, deletes, notices atomic.Int32
+			var configLookups, completions, nonMusicCompletions, voiceLookups, metadataLookups, deletes, notices atomic.Int32
 			f.bot.getMusicPanelConfigFn = func(string) (*models.MusicChannel, error) {
 				configLookups.Add(1)
 				if test.panicInConfig {
@@ -56,17 +56,20 @@ func TestMusicGuildWorkQueuedURLPanicBeforeAuthorizationLeavesMessageUntouched(t
 				authorID:    "user-1",
 				content:     musicGuildOrderTrackURL(1),
 				messageType: discordMessageTypeDefaultRaw,
-			}, func(config *models.MusicChannel) {
-				continuations.Add(1)
-				if config != nil {
-					t.Error("ordinary continuation received a config not returned by lookup")
+			}, func(config *models.MusicChannel, nonMusic bool) {
+				completions.Add(1)
+				if nonMusic {
+					nonMusicCompletions.Add(1)
+					if config != nil {
+						t.Error("nonmusic completion received a config not returned by lookup")
+					}
+					panic("nonmusic completion exploded")
 				}
-				panic("ordinary route exploded")
 			})
 			if admission != musicURLIngressScheduled {
 				t.Fatalf("queued URL admission = %v, want scheduled", admission)
 			}
-			if configLookups.Load() != 0 || continuations.Load() != 0 || voiceLookups.Load() != 0 || metadataLookups.Load() != 0 || deletes.Load() != 0 || notices.Load() != 0 {
+			if configLookups.Load() != 0 || completions.Load() != 0 || voiceLookups.Load() != 0 || metadataLookups.Load() != 0 || deletes.Load() != 0 || notices.Load() != 0 {
 				t.Fatal("queued URL ran routing or music effects before its reserved predecessor started")
 			}
 
@@ -76,8 +79,11 @@ func TestMusicGuildWorkQueuedURLPanicBeforeAuthorizationLeavesMessageUntouched(t
 			if got := configLookups.Load(); got != 1 {
 				t.Fatalf("config lookups = %d, want one", got)
 			}
-			if got := continuations.Load(); got != test.wantContinuations {
-				t.Fatalf("ordinary continuations = %d, want %d with no retry after panic", got, test.wantContinuations)
+			if got := completions.Load(); got != 1 {
+				t.Fatalf("preflight completions = %d, want exactly one with no retry after panic", got)
+			}
+			if got := nonMusicCompletions.Load(); got != test.wantNonMusic {
+				t.Fatalf("nonmusic completions = %d, want %d", got, test.wantNonMusic)
 			}
 			if voiceLookups.Load() != 0 || metadataLookups.Load() != 0 || len(f.enqueued) != 0 {
 				t.Fatal("unauthorized URL reached music voice, metadata, or enqueue work")

@@ -10,7 +10,7 @@ import (
 	"poolbot/internal/music"
 )
 
-func TestMusicURLPreflightAuthorizationOwnsContinuationAndEffects(t *testing.T) {
+func TestMusicURLPreflightAuthorizationSettlesDecisionAndOwnsEffects(t *testing.T) {
 	channelID, otherChannelID := "channel-1", "other-channel"
 	matched := &models.MusicChannel{ChannelID: &channelID, Enabled: true}
 	lookupErr := errors.New("config lookup failed")
@@ -31,8 +31,11 @@ func TestMusicURLPreflightAuthorizationOwnsContinuationAndEffects(t *testing.T) 
 		t.Run(test.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				b := &Bot{runtime: newDiscordRuntime(&discordSession{})}
-				var lookups, continuations, voiceChecks, resolutions, deletions, notices int
-				var observed *models.MusicChannel
+				var lookups, voiceChecks, resolutions, deletions, notices int
+				completions := make(chan struct {
+					config   *models.MusicChannel
+					nonMusic bool
+				}, 2)
 				b.getMusicPanelConfigFn = func(string) (*models.MusicChannel, error) {
 					lookups++
 					return test.config, test.err
@@ -55,9 +58,11 @@ func TestMusicURLPreflightAuthorizationOwnsContinuationAndEffects(t *testing.T) 
 				admission := b.handleMusicURLMessageIngressHandle(musicURLMessageHandle{
 					guildID: "guild-1", channelID: channelID, messageID: "message-1", authorID: "user-1",
 					content: "https://youtu.be/track", messageType: discordMessageTypeDefaultRaw,
-				}, func(config *models.MusicChannel) {
-					continuations++
-					observed = config
+				}, func(config *models.MusicChannel, nonMusic bool) {
+					completions <- struct {
+						config   *models.MusicChannel
+						nonMusic bool
+					}{config: config, nonMusic: nonMusic}
 				})
 				if admission != musicURLIngressScheduled {
 					t.Fatalf("admission = %v, want scheduled", admission)
@@ -66,17 +71,24 @@ func TestMusicURLPreflightAuthorizationOwnsContinuationAndEffects(t *testing.T) 
 				if lookups != 1 {
 					t.Fatalf("config lookups = %d, want 1", lookups)
 				}
+				if got := len(completions); got != 1 {
+					t.Fatalf("preflight completions = %d, want exactly one", got)
+				}
+				completion := <-completions
+				if completion.nonMusic != !test.authorized {
+					t.Fatalf("preflight nonMusic = %v, want %v", completion.nonMusic, !test.authorized)
+				}
 				if test.authorized {
-					if continuations != 0 || voiceChecks != 1 || resolutions != 1 || deletions != 1 || notices != 1 {
-						t.Fatalf("authorized effects = continuation:%d voice:%d metadata:%d delete:%d notice:%d, want 0/1/1/1/1", continuations, voiceChecks, resolutions, deletions, notices)
+					if voiceChecks != 1 || resolutions != 1 || deletions != 1 || notices != 1 {
+						t.Fatalf("authorized effects = voice:%d metadata:%d delete:%d notice:%d, want 1/1/1/1", voiceChecks, resolutions, deletions, notices)
 					}
 				} else {
 					wantConfig := test.config
 					if test.err != nil {
 						wantConfig = nil
 					}
-					if continuations != 1 || observed != wantConfig {
-						t.Fatalf("continuation = calls:%d config:%p, want 1/%p", continuations, observed, wantConfig)
+					if completion.config != wantConfig {
+						t.Fatalf("nonmusic completion config = %p, want observed config %p", completion.config, wantConfig)
 					}
 					if voiceChecks != 0 || resolutions != 0 || deletions != 0 || notices != 0 {
 						t.Fatalf("unauthorized effects = voice:%d metadata:%d delete:%d notice:%d, want none", voiceChecks, resolutions, deletions, notices)
@@ -101,7 +113,8 @@ func TestMusicURLPreflightCancellationDuringLookupLeavesMessageUntouched(t *test
 					ctx, cancel := context.WithCancel(context.Background())
 					defer cancel()
 					b := &Bot{lifecycleCtx: ctx, runtime: newDiscordRuntime(&discordSession{})}
-					var lookups, continuations, voiceChecks, resolutions, deletions, notices int
+					var lookups, voiceChecks, resolutions, deletions, notices int
+					completions := make(chan bool, 2)
 					b.getMusicPanelConfigFn = func(string) (*models.MusicChannel, error) {
 						lookups++
 						<-blocked
@@ -125,7 +138,7 @@ func TestMusicURLPreflightCancellationDuringLookupLeavesMessageUntouched(t *test
 					admission := b.handleMusicURLMessageIngressHandle(musicURLMessageHandle{
 						guildID: "guild-1", channelID: "channel-1", messageID: "message-1", authorID: "user-1",
 						content: "https://youtu.be/track", messageType: discordMessageTypeDefaultRaw,
-					}, func(*models.MusicChannel) { continuations++ })
+					}, func(_ *models.MusicChannel, nonMusic bool) { completions <- nonMusic })
 					if admission != musicURLIngressScheduled {
 						t.Fatalf("admission = %v, want scheduled", admission)
 					}
@@ -140,10 +153,20 @@ func TestMusicURLPreflightCancellationDuringLookupLeavesMessageUntouched(t *test
 					} else {
 						cancel()
 					}
+					synctest.Wait()
+					if got := len(completions); got != 1 {
+						t.Fatalf("cancelled preflight completions = %d, want exactly one", got)
+					}
+					if nonMusic := <-completions; nonMusic {
+						t.Fatal("cancelled preflight completed as nonmusic, want skipped routing")
+					}
 					release()
 					synctest.Wait()
-					if continuations != 0 || voiceChecks != 0 || resolutions != 0 || deletions != 0 || notices != 0 {
-						t.Fatalf("cancelled preflight effects = continuation:%d voice:%d metadata:%d delete:%d notice:%d, want none", continuations, voiceChecks, resolutions, deletions, notices)
+					if got := len(completions); got != 0 {
+						t.Fatalf("late config lookup repeated cancellation completion %d times", got)
+					}
+					if voiceChecks != 0 || resolutions != 0 || deletions != 0 || notices != 0 {
+						t.Fatalf("cancelled preflight effects = voice:%d metadata:%d delete:%d notice:%d, want none", voiceChecks, resolutions, deletions, notices)
 					}
 					requireMusicCapacity(t, b, 0, 0, 0)
 				})

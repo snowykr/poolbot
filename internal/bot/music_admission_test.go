@@ -99,7 +99,7 @@ func TestHandleMusicURLMessageIngressNonCandidatesRemainOrdinary(t *testing.T) {
 				content: "https://youtu.be/track", messageType: discordMessageTypeDefaultRaw,
 			}
 			test.change(&handle)
-			admission := b.handleMusicURLMessageIngressHandle(handle, func(*models.MusicChannel) { continuations++ })
+			admission := b.handleMusicURLMessageIngressHandle(handle, func(*models.MusicChannel, bool) { continuations++ })
 			waitForBackgroundWork(t, b)
 			if admission != musicURLIngressNotCandidate || configLookups != 0 || continuations != 0 {
 				t.Fatalf("noncandidate admission=%v config lookups=%d continuations=%d, want NotCandidate/0/0 for caller-owned ordinary routing", admission, configLookups, continuations)
@@ -131,7 +131,7 @@ func TestHandleMusicURLMessageIngressSchedulesAddsAndDeletes(t *testing.T) {
 		return nil
 	}
 
-	continuations := 0
+	completions := make(chan bool, 2)
 	result := b.handleMusicURLMessageIngressHandle(musicURLMessageHandle{
 		guildID:     "guild-1",
 		channelID:   channelID,
@@ -139,14 +139,17 @@ func TestHandleMusicURLMessageIngressSchedulesAddsAndDeletes(t *testing.T) {
 		authorID:    "user-1",
 		content:     "https://www.youtube.com/watch?v=track",
 		messageType: discordMessageTypeDefaultRaw,
-	}, func(*models.MusicChannel) { continuations++ })
+	}, func(_ *models.MusicChannel, nonMusic bool) { completions <- nonMusic })
 	waitForBackgroundWork(t, b)
 
 	if result != musicURLIngressScheduled {
 		t.Fatalf("expected URL message to be scheduled, got %+v", result)
 	}
-	if continuations != 0 {
-		t.Fatalf("matching music URL continued ordinary routing %d times, want none", continuations)
+	if got := len(completions); got != 1 {
+		t.Fatalf("matching music URL completions = %d, want exactly one", got)
+	}
+	if nonMusic := <-completions; nonMusic {
+		t.Fatal("matching music URL completed as nonmusic, want consumed routing")
 	}
 	if resolved.Query != "https://www.youtube.com/watch?v=track" || resolved.RequestedByID != "user-1" {
 		t.Fatalf("unexpected resolve request: %+v", resolved)
