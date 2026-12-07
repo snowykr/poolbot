@@ -20,6 +20,7 @@ import wave
 from collections import deque
 from collections.abc import Callable, Coroutine, Mapping
 from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import TimeoutError as LookupTimeoutError
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
@@ -47,6 +48,8 @@ Response = import_module("fastapi.responses").Response
 StreamingResponse = import_module("fastapi.responses").StreamingResponse
 volume_module = import_module("volume")
 GttsRequestTimeout = import_module("urllib3").Timeout
+urllib3_exceptions = import_module("urllib3.exceptions")
+urllib3_sockets = import_module("urllib3.util.connection")
 requests_module = import_module("requests")
 gtts_transport = import_module("gtts.tts")
 
@@ -386,21 +389,76 @@ class SeverableSockets:
             pass
 
 
-def adopting_connection_class(
-    connection_class: type, sockets: SeverableSockets
+def resolve_within_budget(
+    host: str, port: int, budget: SynthBudget
+) -> list[tuple[object, ...]]:
+    lookup = resolver_executor.submit(
+        socket.getaddrinfo,
+        host.strip("[]") if host.startswith("[") else host,
+        port,
+        urllib3_sockets.allowed_gai_family(),
+        socket.SOCK_STREAM,
+    )
+    try:
+        return lookup.result(max(budget.remaining(), 0.0))
+    except LookupTimeoutError:
+        lookup.cancel()
+        raise
+
+
+def connect_within_budget(connection: object, budget: SynthBudget) -> socket.socket:
+    failure = OSError("getaddrinfo returns an empty list")
+    for *_, address in resolve_within_budget(
+        connection._dns_host, connection.port, budget
+    ):
+        remaining_seconds = budget.remaining()
+        if remaining_seconds <= 0.0:
+            raise socket.timeout("synthesis budget is spent")
+        connect_timeout = GttsRequestTimeout.resolve_default_timeout(connection.timeout)
+        try:
+            return urllib3_sockets.create_connection(
+                address[:2],
+                remaining_seconds
+                if connect_timeout is None
+                else min(connect_timeout, remaining_seconds),
+                source_address=connection.source_address,
+                socket_options=connection.socket_options,
+            )
+        except OSError as exc:
+            failure = exc
+    raise failure
+
+
+def deadline_connection_class(
+    connection_class: type, sockets: SeverableSockets, budget: SynthBudget
 ) -> type:
-    class AdoptedConnection(connection_class):
+    class DeadlineConnection(connection_class):
         def _new_conn(self) -> socket.socket:
-            connected = super()._new_conn()
+            try:
+                connected = connect_within_budget(self, budget)
+            except socket.gaierror as exc:
+                raise urllib3_exceptions.NameResolutionError(
+                    self.host, self, exc
+                ) from exc
+            except (socket.timeout, LookupTimeoutError, asyncio.TimeoutError) as exc:
+                raise urllib3_exceptions.ConnectTimeoutError(
+                    self, "gtts connection setup outlived the synthesis budget"
+                ) from exc
+            except OSError as exc:
+                raise urllib3_exceptions.NewConnectionError(
+                    self, f"Failed to establish a new connection: {exc}"
+                ) from exc
+            sys.audit("http.client.connect", self, self.host, self.port)
             sockets.adopt(connected)
             return connected
 
-    return AdoptedConnection
+    return DeadlineConnection
 
 
 class SeverableAdapter(requests_module.adapters.HTTPAdapter):
-    def __init__(self, sockets: SeverableSockets) -> None:
+    def __init__(self, sockets: SeverableSockets, budget: SynthBudget) -> None:
         self._sockets = sockets
+        self._budget = budget
         super().__init__()
 
     def get_connection_with_tls_context(
@@ -414,8 +472,8 @@ class SeverableAdapter(requests_module.adapters.HTTPAdapter):
             request, verify, proxies=proxies, cert=cert
         )
         if "ConnectionCls" not in vars(pool):
-            pool.ConnectionCls = adopting_connection_class(
-                pool.ConnectionCls, self._sockets
+            pool.ConnectionCls = deadline_connection_class(
+                pool.ConnectionCls, self._sockets, self._budget
             )
         return pool
 
@@ -425,7 +483,7 @@ class GttsDeadlineSession(requests_module.Session):
         super().__init__()
         self._budget = budget
         self._sockets = SeverableSockets()
-        adapter = SeverableAdapter(self._sockets)
+        adapter = SeverableAdapter(self._sockets, budget)
         self.mount("https://", adapter)
         self.mount("http://", adapter)
 
