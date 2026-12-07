@@ -296,10 +296,12 @@ func TestPauseControls(t *testing.T) {
 		}
 		h.enqueue("first")
 		first := h.expectPlay("first")
-		if !h.manager.Previous(testGuild) {
-			t.Fatal("Previous returned false")
+		armRestart := func() {
+			if !h.manager.Previous(testGuild) {
+				t.Fatal("Previous returned false")
+			}
+			first = h.expectPlay("first")
 		}
-		first = h.expectPlay("first")
 
 		steps := []struct {
 			name       string
@@ -315,6 +317,9 @@ func TestPauseControls(t *testing.T) {
 			{name: "toggle off", apply: func() bool { paused, changed := h.manager.TogglePause(testGuild); return !paused && changed }, wantOK: true},
 		}
 		for _, step := range steps {
+			if step.wantOK {
+				armRestart()
+			}
 			if got := step.apply(); got != step.wantOK {
 				t.Fatalf("%s returned %t, want %t", step.name, got, step.wantOK)
 			}
