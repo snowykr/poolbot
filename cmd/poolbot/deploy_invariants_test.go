@@ -1,6 +1,8 @@
 package main
 
 import (
+	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -11,7 +13,10 @@ import (
 	"go.yaml.in/yaml/v3"
 )
 
-const composeStopGraceMargin = 5 * time.Second
+const (
+	composeStopGraceMargin = 5 * time.Second
+	sidecarPortEnv         = "TTS_SERVER_PORT"
+)
 
 var (
 	shippedDockerfiles = []string{"Dockerfile", "services/tts-server/Dockerfile"}
@@ -23,17 +28,7 @@ var (
 )
 
 func TestComposeStopGracePeriodOutlastsShutdownWatchdog(t *testing.T) {
-	var compose struct {
-		Services map[string]struct {
-			StopGracePeriod string `yaml:"stop_grace_period"`
-		} `yaml:"services"`
-	}
-	decodeRepoYAML(t, "docker-compose.yml", &compose)
-
-	bot, ok := compose.Services["poolbot"]
-	if !ok {
-		t.Fatal("docker-compose.yml has no poolbot service")
-	}
+	bot := loadCompose(t).service(t, "poolbot")
 	grace, err := time.ParseDuration(bot.StopGracePeriod)
 	if err != nil {
 		t.Fatalf("poolbot stop_grace_period %q: %v", bot.StopGracePeriod, err)
@@ -124,6 +119,48 @@ func TestShippedImagesArePinnedByDigest(t *testing.T) {
 	}
 }
 
+func TestRuntimeImagesRunAsNonRootUser(t *testing.T) {
+	for _, path := range shippedDockerfiles {
+		stages := parseDockerfile(t, path).stages
+		if user := stages[len(stages)-1].user; !isNonRootUser(user) {
+			t.Errorf("%s final stage runs as %q; it needs a USER that is neither root nor 0", path, user)
+		}
+	}
+	for name, service := range loadCompose(t).Services {
+		if service.User != "" && !isNonRootUser(service.User) {
+			t.Errorf("compose service %s overrides its image user with %q", name, service.User)
+		}
+	}
+}
+
+func TestBotSynthURLTargetsSidecarServiceAndListeningPort(t *testing.T) {
+	compose := loadCompose(t)
+	raw := composeEnvironment(t, compose.service(t, "poolbot").Environment)["TTS_SYNTH_BASE_URL"]
+	synthURL, err := url.Parse(raw)
+	if err != nil || synthURL.Hostname() == "" {
+		t.Fatalf("poolbot TTS_SYNTH_BASE_URL %q is not an absolute URL", raw)
+	}
+	sidecar, ok := compose.Services[synthURL.Hostname()]
+	if !ok {
+		t.Fatalf("poolbot TTS_SYNTH_BASE_URL %q points at %q, which is not a service in docker-compose.yml", raw, synthURL.Hostname())
+	}
+	listening := composeEnvironment(t, sidecar.Environment)[sidecarPortEnv]
+	if listening == "" {
+		stages := parseDockerfile(t, composeDockerfile(t, synthURL.Hostname(), sidecar.Build)).stages
+		listening = stages[len(stages)-1].env[sidecarPortEnv]
+	}
+	if listening == "" {
+		t.Fatalf("service %s sets %s neither in docker-compose.yml nor in its Dockerfile", synthURL.Hostname(), sidecarPortEnv)
+	}
+	port := synthURL.Port()
+	if port == "" {
+		port = map[string]string{"http": "80", "https": "443"}[synthURL.Scheme]
+	}
+	if port != listening {
+		t.Errorf("poolbot TTS_SYNTH_BASE_URL %q uses port %q but %s listens on %s", raw, port, synthURL.Hostname(), listening)
+	}
+}
+
 func TestDockerfileChecksumArgsAreSHA256Digests(t *testing.T) {
 	checksums := 0
 	for _, path := range shippedDockerfiles {
@@ -165,9 +202,82 @@ func TestLibdavePinsAgreeAcrossMakefileDockerfileAndInstaller(t *testing.T) {
 	}
 }
 
+type composeFile struct {
+	Services map[string]composeService `yaml:"services"`
+}
+
+type composeService struct {
+	Build           any    `yaml:"build"`
+	Environment     any    `yaml:"environment"`
+	User            string `yaml:"user"`
+	StopGracePeriod string `yaml:"stop_grace_period"`
+}
+
+func loadCompose(t *testing.T) composeFile {
+	t.Helper()
+	var compose composeFile
+	decodeRepoYAML(t, "docker-compose.yml", &compose)
+	return compose
+}
+
+func (c composeFile) service(t *testing.T, name string) composeService {
+	t.Helper()
+	service, ok := c.Services[name]
+	if !ok {
+		t.Fatalf("docker-compose.yml has no %s service", name)
+	}
+	return service
+}
+
+func composeEnvironment(t *testing.T, environment any) map[string]string {
+	t.Helper()
+	values := map[string]string{}
+	switch environment := environment.(type) {
+	case nil:
+	case []any:
+		for _, entry := range environment {
+			name, value, _ := strings.Cut(fmt.Sprint(entry), "=")
+			values[name] = value
+		}
+	case map[string]any:
+		for name, value := range environment {
+			if value != nil {
+				values[name] = fmt.Sprint(value)
+			}
+		}
+	default:
+		t.Fatalf("unsupported compose environment shape %T", environment)
+	}
+	return values
+}
+
+func composeDockerfile(t *testing.T, service string, build any) string {
+	t.Helper()
+	switch build := build.(type) {
+	case string:
+		return filepath.Join(build, "Dockerfile")
+	case map[string]any:
+		buildContext, _ := build["context"].(string)
+		dockerfile, _ := build["dockerfile"].(string)
+		if dockerfile == "" {
+			dockerfile = "Dockerfile"
+		}
+		return filepath.Join(buildContext, dockerfile)
+	}
+	t.Fatalf("compose service %s is not built from a Dockerfile in this repository", service)
+	return ""
+}
+
+func isNonRootUser(user string) bool {
+	name, _, _ := strings.Cut(user, ":")
+	return name != "" && name != "root" && name != "0"
+}
+
 type dockerfileStage struct {
 	base     string
 	name     string
+	user     string
+	env      map[string]string
 	copyFrom []string
 }
 
@@ -179,18 +289,15 @@ type dockerfile struct {
 func parseDockerfile(t *testing.T, path string) dockerfile {
 	t.Helper()
 	parsed := dockerfile{args: map[string]string{}}
-	continued := false
-	for _, line := range strings.Split(readRepoFile(t, path), "\n") {
-		trimmed := strings.TrimSpace(line)
-		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
-			continue
+	for _, instruction := range dockerfileInstructions(readRepoFile(t, path)) {
+		fields := strings.Fields(instruction)
+		if strings.ToUpper(fields[0]) != "FROM" && strings.ToUpper(fields[0]) != "ARG" && len(parsed.stages) == 0 {
+			t.Fatalf("%s: %q before the first FROM", path, instruction)
 		}
-		insideInstruction := continued
-		continued = strings.HasSuffix(trimmed, `\`)
-		if insideInstruction {
-			continue
+		var current *dockerfileStage
+		if len(parsed.stages) > 0 {
+			current = &parsed.stages[len(parsed.stages)-1]
 		}
-		fields := strings.Fields(trimmed)
 		switch strings.ToUpper(fields[0]) {
 		case "FROM":
 			var operands []string
@@ -200,9 +307,9 @@ func parseDockerfile(t *testing.T, path string) dockerfile {
 				}
 			}
 			if len(operands) == 0 {
-				t.Fatalf("%s: FROM without an image: %q", path, trimmed)
+				t.Fatalf("%s: FROM without an image: %q", path, instruction)
 			}
-			stage := dockerfileStage{base: operands[0]}
+			stage := dockerfileStage{base: operands[0], env: map[string]string{}}
 			if len(operands) == 3 && strings.EqualFold(operands[1], "AS") {
 				stage.name = strings.ToLower(operands[2])
 			}
@@ -210,10 +317,6 @@ func parseDockerfile(t *testing.T, path string) dockerfile {
 		case "COPY":
 			for _, field := range fields[1:] {
 				if source, ok := strings.CutPrefix(field, "--from="); ok {
-					if len(parsed.stages) == 0 {
-						t.Fatalf("%s: COPY before the first FROM: %q", path, trimmed)
-					}
-					current := &parsed.stages[len(parsed.stages)-1]
 					current.copyFrom = append(current.copyFrom, source)
 				}
 			}
@@ -223,12 +326,44 @@ func parseDockerfile(t *testing.T, path string) dockerfile {
 					parsed.args[name] = value
 				}
 			}
+		case "ENV":
+			for _, field := range fields[1:] {
+				if name, value, ok := strings.Cut(field, "="); ok {
+					current.env[name] = strings.Trim(value, `"`)
+				}
+			}
+		case "USER":
+			if len(fields) > 1 {
+				current.user = fields[1]
+			}
 		}
 	}
 	if len(parsed.stages) == 0 {
 		t.Fatalf("%s has no FROM instruction", path)
 	}
 	return parsed
+}
+
+func dockerfileInstructions(content string) []string {
+	var instructions []string
+	var pending strings.Builder
+	for _, line := range strings.Split(content, "\n") {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+			continue
+		}
+		body, continued := strings.CutSuffix(trimmed, `\`)
+		pending.WriteString(body)
+		pending.WriteString(" ")
+		if !continued {
+			instructions = append(instructions, strings.TrimSpace(pending.String()))
+			pending.Reset()
+		}
+	}
+	if pending.Len() > 0 {
+		instructions = append(instructions, strings.TrimSpace(pending.String()))
+	}
+	return instructions
 }
 
 func isStageIndex(reference string) bool {
