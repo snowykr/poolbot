@@ -4,16 +4,169 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
+	disgobot "github.com/disgoorg/disgo/bot"
+	disgodiscord "github.com/disgoorg/disgo/discord"
+	disgoevents "github.com/disgoorg/disgo/events"
+	"github.com/disgoorg/snowflake/v2"
 	"poolbot/internal/models"
 	"poolbot/internal/music"
 	"poolbot/internal/youtube"
 )
+
+func newOrdinaryPanelGatewayDispatch(t *testing.T, b *Bot) func(snowflake.ID, snowflake.ID) <-chan struct{} {
+	t.Helper()
+	events := &stubDisgoEventManager{}
+	bindDisgoBotHandlers(&disgobot.Client{EventManager: events}, b)
+	if len(events.listeners) != 1 {
+		t.Fatalf("listener registrations = %d, want 1", len(events.listeners))
+	}
+	listener, ok := events.listeners[0].(*disgoevents.ListenerAdapter)
+	if !ok || listener.OnGuildMessageCreate == nil {
+		t.Fatalf("missing guild message create listener: %T", events.listeners[0])
+	}
+	return func(guildID, messageID snowflake.ID) <-chan struct{} {
+		returned := make(chan struct{})
+		go func() {
+			defer close(returned)
+			listener.OnGuildMessageCreate(&disgoevents.GuildMessageCreate{GenericGuildMessage: &disgoevents.GenericGuildMessage{
+				GuildID: guildID, ChannelID: 654, MessageID: messageID,
+				Message: disgodiscord.Message{Content: "ordinary text", Type: disgodiscord.MessageTypeDefault, Author: disgodiscord.User{ID: 111}},
+			}})
+		}()
+		return returned
+	}
+}
+
+func requireOrdinaryPanelGatewayReturned(t *testing.T, returned <-chan struct{}) {
+	t.Helper()
+	select {
+	case <-returned:
+	default:
+		t.Fatal("ordinary message gateway callback did not return during panel preflight")
+	}
+}
+
+func TestOrdinaryPanelGatewayPreflightPreservesOrderAndOtherGuildProgress(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		b := newTestBot()
+		defer b.lifecycleCancel()
+		blocked, release := musicCapacityBarrier(t)
+		defer release()
+		var route []string
+		var panelLookups int
+		channelID, panelID := "654", "900"
+		b.getChannelConfigFn = func(string, string) (*models.Channel, error) { return nil, nil }
+		b.getMusicPanelConfigFn = func(guildID string) (*models.MusicChannel, error) {
+			route = append(route, "panel-"+guildID)
+			if guildID != "321" {
+				return nil, nil
+			}
+			panelLookups++
+			if panelLookups == 1 {
+				<-blocked
+			}
+			return &models.MusicChannel{GuildID: guildID, ChannelID: &channelID, PanelMessageID: &panelID, Enabled: true}, nil
+		}
+		b.getTTSChannelConfigFn = func(guildID string) (*models.TTSChannel, error) {
+			route = append(route, "tts-"+guildID)
+			if guildID == "321" {
+				b.musicPanelRefreshesMux.Lock()
+				refresh := b.musicPanelRefreshes[guildID]
+				scheduled := refresh != nil && refresh.recreateToken == 1 && refresh.ordinaryToken == 0
+				b.musicPanelRefreshesMux.Unlock()
+				if !scheduled {
+					t.Error("ordinary message did not schedule exactly one recreate before TTS evaluation")
+				}
+			}
+			return nil, nil
+		}
+		dispatch := newOrdinaryPanelGatewayDispatch(t, b)
+		first := dispatch(321, 987)
+		synctest.Wait()
+		requireOrdinaryPanelGatewayReturned(t, first)
+		if !slices.Equal(route, []string{"panel-321"}) {
+			t.Fatalf("route while the first preflight blocks = %v, want only the first panel lookup", route)
+		}
+
+		later := dispatch(321, 899) // This older snowflake must not schedule a second recreate.
+		other := dispatch(322, 988)
+		synctest.Wait()
+		requireOrdinaryPanelGatewayReturned(t, later)
+		requireOrdinaryPanelGatewayReturned(t, other)
+		if want := []string{"panel-321", "panel-322", "tts-322"}; !slices.Equal(route, want) {
+			t.Fatalf("route before release = %v, want %v", route, want)
+		}
+		requireRoutingCounts(t, b, 1, 2)
+
+		release()
+		synctest.Wait()
+		if want := []string{"panel-321", "panel-322", "tts-322", "tts-321", "panel-321", "tts-321"}; !slices.Equal(route, want) {
+			t.Fatalf("route after release = %v, want %v", route, want)
+		}
+		requireRoutingCounts(t, b, 0, 0)
+	})
+}
+
+func TestOrdinaryPanelGatewayPreflightShutdownCancelsLookupAndDropsQueuedRouting(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		b := newTestBot()
+		defer b.lifecycleCancel()
+		escape, release := musicCapacityBarrier(t)
+		defer release()
+		var lookups, ttsLookups int
+		canceled := make(chan struct{})
+		channelID, panelID := "654", "900"
+		b.getChannelConfigFn = func(string, string) (*models.Channel, error) { return nil, nil }
+		b.getMusicPanelConfigContextFn = func(ctx context.Context, guildID string) (*models.MusicChannel, error) {
+			lookups++
+			if lookups != 1 {
+				return nil, nil
+			}
+			select {
+			case <-ctx.Done():
+				close(canceled)
+			case <-escape:
+			}
+			// Simulate a successful query result racing with cancellation.
+			return &models.MusicChannel{GuildID: guildID, ChannelID: &channelID, PanelMessageID: &panelID, Enabled: true}, nil
+		}
+		b.getTTSChannelConfigFn = func(string) (*models.TTSChannel, error) { ttsLookups++; return nil, nil }
+		dispatch := newOrdinaryPanelGatewayDispatch(t, b)
+		first := dispatch(321, 987)
+		synctest.Wait()
+		requireOrdinaryPanelGatewayReturned(t, first)
+		later := dispatch(321, 988)
+		synctest.Wait()
+		requireOrdinaryPanelGatewayReturned(t, later)
+		requireRoutingCounts(t, b, 1, 2)
+		if lookups != 1 {
+			t.Fatalf("lookups before shutdown = %d, want one running lookup", lookups)
+		}
+
+		b.lifecycleCancel()
+		synctest.Wait()
+		select {
+		case <-canceled:
+		default:
+			t.Fatal("ordinary panel lookup did not observe shutdown through its context")
+		}
+		requireRoutingCounts(t, b, 0, 0)
+		if !b.backgroundWork.wait(0) {
+			t.Fatal("shutdown retained the ordinary panel routing worker")
+		}
+		if lookups != 1 || ttsLookups != 0 || b.musicPanelRefreshes["321"] != nil {
+			t.Fatalf("effects after shutdown: panel lookups=%d TTS lookups=%d refresh=%+v", lookups, ttsLookups, b.musicPanelRefreshes["321"])
+		}
+	})
+}
 
 func TestRenderMusicPanelMessagePlaying(t *testing.T) {
 	snapshot := music.SessionSnapshot{

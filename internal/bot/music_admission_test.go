@@ -496,6 +496,9 @@ func TestMusicPanelNonURLTextMessageOutsideMusicChannelNoop(t *testing.T) {
 		Type:      discordMessageTypeDefaultRaw,
 	}})
 
+	waitForBackgroundWork(t, b)
+	b.musicPanelRefreshesMux.Lock()
+	defer b.musicPanelRefreshesMux.Unlock()
 	if len(b.musicPanelRefreshes) != 0 {
 		t.Fatalf("non-URL text outside the music channel scheduled music panel refresh: %+v", b.musicPanelRefreshes)
 	}
@@ -526,9 +529,10 @@ func TestMusicPanelNonURLTextMessageSchedulesRecreateInMusicChannel(t *testing.T
 		Type:      discordMessageTypeDefaultRaw,
 	}})
 
+	waitForBackgroundWork(t, b)
 	b.musicPanelRefreshesMux.Lock()
+	defer b.musicPanelRefreshesMux.Unlock()
 	refresh := b.musicPanelRefreshes["guild-1"]
-	b.musicPanelRefreshesMux.Unlock()
 	if refresh == nil || refresh.recreateToken != 1 || refresh.ordinaryToken != 0 {
 		t.Fatalf("music-channel non-URL text refresh = %+v, want one recreate", refresh)
 	}
