@@ -2,6 +2,7 @@ package bot
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"sync"
@@ -5221,8 +5222,8 @@ func TestApplyAutoCleanupConfigWaitsForOverlappingStopBeforeInstallingInactiveRu
 
 	select {
 	case err := <-stopErrCh:
-		if err != nil {
-			t.Fatalf("stopCleanupTask returned error: %v", err)
+		if err == nil {
+			t.Fatal("expected stopCleanupTask to report the surviving replacement config")
 		}
 	case <-time.After(time.Second):
 		t.Fatal("expected stopCleanupTask to finish after the guarded delete resumed")
@@ -5417,8 +5418,8 @@ func TestApplyAutoCleanupConfigWaitsForOverlappingStopBeforeInstallingTimerRunti
 
 	select {
 	case err := <-stopErrCh:
-		if err != nil {
-			t.Fatalf("stopCleanupTask returned error: %v", err)
+		if err == nil {
+			t.Fatal("expected stopCleanupTask to report the surviving replacement config")
 		}
 	case <-time.After(time.Second):
 		t.Fatal("expected stopCleanupTask to finish after the guarded delete resumed")
@@ -5572,7 +5573,8 @@ func TestApplyAutoCleanupConfigRecoversWhenOverlappingStopResolvesBeforeEnsureSa
 	close(allowDeleteReturn)
 	select {
 	case err := <-stopErrCh:
-		if err != nil {
+		replacementWonTheGuardedDelete := errors.Is(err, errCleanupConfigSurvivedStop)
+		if err != nil && !replacementWonTheGuardedDelete {
 			t.Fatalf("stopCleanupTask returned error: %v", err)
 		}
 	case <-time.After(time.Second):
@@ -5819,6 +5821,7 @@ func TestExecuteImmediateCleanupReturnsFetchError(t *testing.T) {
 
 func TestDeleteMessagesFallsBackToIndividualDeletes(t *testing.T) {
 	b := newTestBot()
+	messageIDs := []string{snowflakeID(time.Now().Add(-2 * time.Minute)), snowflakeID(time.Now().Add(-time.Minute))}
 	bulkCalls := 0
 	var singleDeletes []string
 	b.bulkDeleteMessagesFn = func(channelID string, messageIDs []string) error {
@@ -5829,20 +5832,20 @@ func TestDeleteMessagesFallsBackToIndividualDeletes(t *testing.T) {
 		if len(messageIDs) != 2 {
 			t.Fatalf("expected 2 bulk delete IDs, got %d", len(messageIDs))
 		}
-		return fmt.Errorf("bulk delete failed")
+		return disgoRESTError(400, 50034, "You can only bulk delete messages that are under 14 days old.")
 	}
 	b.deleteSingleMessageFn = func(channelID, messageID string) error {
 		if channelID != "channel-1" {
 			t.Fatalf("unexpected single delete channel %q", channelID)
 		}
 		singleDeletes = append(singleDeletes, messageID)
-		if messageID == "message-2" {
+		if messageID == messageIDs[1] {
 			return fmt.Errorf("single delete failed")
 		}
 		return nil
 	}
 
-	deleted := b.deleteMessagesTarget(cleanupChannelTarget{ID: "channel-1"}, []string{"message-1", "message-2"})
+	deleted := b.deleteMessagesTarget(cleanupChannelTarget{ID: "channel-1"}, messageIDs, nil)
 
 	if bulkCalls != 1 {
 		t.Fatalf("expected 1 bulk delete attempt, got %d", bulkCalls)

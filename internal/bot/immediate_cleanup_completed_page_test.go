@@ -2,9 +2,10 @@ package bot
 
 import (
 	"context"
-	"errors"
+	"net/http"
 	"testing"
 	"testing/synctest"
+	"time"
 )
 
 func TestExecuteImmediateCleanupReportsCompletionWhenLastPageFinishedAsShutdownBegan(t *testing.T) {
@@ -26,7 +27,7 @@ func TestExecuteImmediateCleanupReportsCompletionWhenLastPageFinishedAsShutdownB
 		{
 			name: "fallback deleted every message on the last page",
 			install: func(b *Bot, cancel context.CancelFunc) {
-				b.bulkDeleteMessagesFn = func(string, []string) error { return errors.New("bulk delete rejected") }
+				b.bulkDeleteMessagesFn = func(string, []string) error { return disgoRESTError(http.StatusBadRequest, 50035, "Invalid Form Body") }
 				singleDeletes := 0
 				b.deleteSingleMessageFn = func(string, string) error {
 					singleDeletes++
@@ -51,10 +52,12 @@ func TestExecuteImmediateCleanupReportsCompletionWhenLastPageFinishedAsShutdownB
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
+				now := time.Date(2026, time.December, 7, 0, 0, 0, 0, time.UTC)
 				b := newTestBot()
+				b.cleanupNowFn = func() time.Time { return now }
 				channel := newCleanupChannelTarget(&discordChannel{ID: "channel-1", GuildID: "guild-1", Name: "general"})
 				b.fetchChannelMessagesPageFn = func(string, string) ([]*discordMessage, error) {
-					return immediateCleanupTestPage(shortPageSize), nil
+					return immediateCleanupTestPageAt(shortPageSize, now), nil
 				}
 				ctx, cancel := context.WithCancel(context.Background())
 				defer cancel()

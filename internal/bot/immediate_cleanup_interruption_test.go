@@ -4,22 +4,28 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
 func immediateCleanupTestPage(size int) []*discordMessage {
+	return immediateCleanupTestPageAt(size, time.Now().UTC())
+}
+
+func immediateCleanupTestPageAt(size int, now time.Time) []*discordMessage {
 	page := make([]*discordMessage, size)
 	for index := range page {
-		page[index] = &discordMessage{ID: fmt.Sprintf("message-%d", index)}
+		page[index] = &discordMessage{ID: snowflakeID(now.Add(-time.Duration(index+1) * time.Second))}
 	}
 	return page
 }
 
 func TestExecuteImmediateCleanupReportsInterruptionAfterPartialPageDelete(t *testing.T) {
 	const shortPageSize = 5
-	errBulkDeleteRejected := errors.New("bulk delete rejected")
+	errBulkDeleteRejected := disgoRESTError(http.StatusBadRequest, 50035, "Invalid Form Body")
 
 	tests := []struct {
 		name              string
@@ -83,7 +89,7 @@ func TestInterruptedImmediateCleanupFollowUpDoesNotClaimCompletion(t *testing.T)
 	b.fetchChannelMessagesPageFn = func(string, string) ([]*discordMessage, error) {
 		return immediateCleanupTestPage(5), nil
 	}
-	b.bulkDeleteMessagesFn = func(string, []string) error { return errors.New("bulk delete rejected") }
+	b.bulkDeleteMessagesFn = func(string, []string) error { return disgoRESTError(http.StatusBadRequest, 50035, "Invalid Form Body") }
 	deleteStarted := make(chan struct{}, 8)
 	b.deleteSingleMessageFn = func(string, string) error {
 		deleteStarted <- struct{}{}

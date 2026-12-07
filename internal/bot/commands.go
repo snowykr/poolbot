@@ -228,6 +228,7 @@ func (b *Bot) applyAutoCleanupConfigTarget(channel cleanupChannelTarget, mode st
 			return err
 		}
 	}
+	b.supersedeCleanupRecoveryBackoff(channel.GuildID, channel.ID)
 
 	var requestedLastActivity *time.Time
 	if mode == CleanupModeInactive {
