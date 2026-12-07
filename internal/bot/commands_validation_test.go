@@ -183,7 +183,7 @@ func TestHandleInactiveCleanupRejectsDisableTokenWithoutStoppingCleanup(t *testi
 		description = gotDescription
 	}
 
-	b.handleInactiveCleanupTargetHandle(commandInteractionHandle{}, newCleanupChannelTarget(channel), "끄기")
+	b.handleInactiveCleanupTargetHandle(t.Context(), commandInteractionHandle{}, newCleanupChannelTarget(channel), "끄기")
 
 	if removed {
 		t.Fatal("expected inactive cleanup setup not to remove config for disable token")
@@ -208,7 +208,7 @@ func TestHandleTimerCleanupRejectsDisableTokenWithoutStoppingCleanup(t *testing.
 		description = gotDescription
 	}
 
-	b.handleTimerCleanupTargetHandle(commandInteractionHandle{}, newCleanupChannelTarget(channel), "끄기")
+	b.handleTimerCleanupTargetHandle(t.Context(), commandInteractionHandle{}, newCleanupChannelTarget(channel), "끄기")
 
 	if removed {
 		t.Fatal("expected timer cleanup setup not to remove config for disable token")

@@ -118,14 +118,17 @@ func (b *Bot) handleApplicationCommandInteractionHandle(handle commandInteractio
 	}
 }
 
-func (b *Bot) handleInactiveCleanupTargetHandle(handle commandInteractionHandle, channel cleanupChannelTarget, timeStr string) {
+func (b *Bot) handleInactiveCleanupTargetHandle(ctx context.Context, handle commandInteractionHandle, channel cleanupChannelTarget, timeStr string) {
 	interval, _, validationMessage := parseAutoCleanupTime(CleanupModeInactive, timeStr)
 	if validationMessage != "" {
 		b.followUpWithEmbedHandle(handle, "❌ 오류", validationMessage, 0xED4245)
 		return
 	}
 
-	if err := b.applyAutoCleanupConfigTarget(channel, CleanupModeInactive, interval); err != nil {
+	if err := b.applyAutoCleanupConfigTarget(ctx, channel, CleanupModeInactive, interval); err != nil {
+		if ctx.Err() != nil {
+			return
+		}
 		logger.Error("Failed to start cleanup task: %v", err)
 		b.followUpWithEmbedHandle(handle, "❌ 오류",
 			"비활성시 삭제 설정에 실패했습니다.", 0xED4245)
@@ -138,14 +141,17 @@ func (b *Bot) handleInactiveCleanupTargetHandle(handle commandInteractionHandle,
 	b.followUpWithEmbedHandle(handle, fmt.Sprintf("✅ %s 채널 설정 완료", channel.Name), description, 0x57F287)
 }
 
-func (b *Bot) handleTimerCleanupTargetHandle(handle commandInteractionHandle, channel cleanupChannelTarget, timeStr string) {
+func (b *Bot) handleTimerCleanupTargetHandle(ctx context.Context, handle commandInteractionHandle, channel cleanupChannelTarget, timeStr string) {
 	interval, _, validationMessage := parseAutoCleanupTime(CleanupModeTimer, timeStr)
 	if validationMessage != "" {
 		b.followUpWithEmbedHandle(handle, "❌ 오류", validationMessage, 0xED4245)
 		return
 	}
 
-	if err := b.applyAutoCleanupConfigTarget(channel, CleanupModeTimer, interval); err != nil {
+	if err := b.applyAutoCleanupConfigTarget(ctx, channel, CleanupModeTimer, interval); err != nil {
+		if ctx.Err() != nil {
+			return
+		}
 		logger.Error("Failed to configure timer cleanup: %v", err)
 		b.followUpWithEmbedHandle(handle, "❌ 오류",
 			"타이머 삭제 설정에 실패했습니다.", 0xED4245)
@@ -168,7 +174,7 @@ func (b *Bot) handleDisableCleanupTargetHandle(handle commandInteractionHandle, 
 		autoCleanupDisabledMessage, 0x57F287)
 }
 
-func (b *Bot) applyAutoCleanupConfigTarget(channel cleanupChannelTarget, mode string, interval int) error {
+func (b *Bot) applyAutoCleanupConfigTarget(ctx context.Context, channel cleanupChannelTarget, mode string, interval int) error {
 	now := normalizeTimestamp(time.Now())
 	taskKey := channel.taskKey()
 	observedOwner := b.currentCleanupTask(taskKey)
@@ -180,6 +186,9 @@ func (b *Bot) applyAutoCleanupConfigTarget(channel cleanupChannelTarget, mode st
 	if shouldLoadPersistedSnapshot && (b.getChannelConfigFn != nil || b.db != nil) {
 		var err error
 		previousConfig, err = b.getChannelConfig(channel.GuildID, channel.ID)
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
 		if err != nil {
 			logger.Warn("Proceeding with cleanup config apply for channel %s without previous config snapshot: %v", channel.ID, err)
 			previousConfig = nil
@@ -214,9 +223,12 @@ func (b *Bot) applyAutoCleanupConfigTarget(channel cleanupChannelTarget, mode st
 		}
 	}
 
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
 	timerQueueReconciled := false
 	if mode == CleanupModeTimer && (!previousSnapshotKnown || hadTimerConfig) {
-		if err := b.replaceTimerConfigAndRequeueMessageExpiries(config); err != nil {
+		if err := b.replaceTimerConfigAndRequeueMessageExpiries(ctx, config); err != nil {
 			return err
 		}
 		if !previousSnapshotKnown {
@@ -224,7 +236,7 @@ func (b *Bot) applyAutoCleanupConfigTarget(channel cleanupChannelTarget, mode st
 		}
 		timerQueueReconciled = true
 	} else {
-		if err := b.replaceChannelConfig(config, now); err != nil {
+		if err := b.replaceChannelConfig(ctx, config, now); err != nil {
 			return err
 		}
 	}

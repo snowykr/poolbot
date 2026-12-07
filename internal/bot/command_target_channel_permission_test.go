@@ -5,8 +5,12 @@ import (
 	"encoding/json"
 	"errors"
 	"strconv"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
+
+	"poolbot/internal/models"
 
 	disgodiscord "github.com/disgoorg/disgo/discord"
 	disgoevents "github.com/disgoorg/disgo/events"
@@ -51,6 +55,7 @@ type targetChannelCommandOutcome struct {
 	ephemeral          bool
 	lookedUpChannelIDs []string
 	purgedChannelIDs   []string
+	permissionLookups  int
 }
 
 func (f targetChannelCommandFixture) event(t *testing.T) *disgoevents.ApplicationCommandInteractionCreate {
@@ -133,6 +138,10 @@ func (f targetChannelCommandFixture) run(t *testing.T) targetChannelCommandOutco
 
 	outcome := targetChannelCommandOutcome{}
 	b := newTestBot()
+	b.stateCache = cleanupSetupPermissionTestCache{lookup: func(_, _ string) (int64, error) {
+		outcome.permissionLookups++
+		return 0, errors.New("unknown permissions")
+	}}
 	b.getRoleFn = func(_, roleID string) (*discordRole, error) {
 		return &discordRole{ID: roleID, Name: f.memberRoleName}, nil
 	}
@@ -149,12 +158,20 @@ func (f targetChannelCommandFixture) run(t *testing.T) targetChannelCommandOutco
 		outcome.description = description
 	}
 
+	b.handleApplicationCommandInteractionHandle(f.captureHandle(t, &outcome))
+	waitForBackgroundWork(t, b)
+	return outcome
+}
+
+func (f targetChannelCommandFixture) captureHandle(t *testing.T, outcome *targetChannelCommandOutcome) commandInteractionHandle {
+	t.Helper()
 	event := f.event(t)
 	event.Respond = func(responseType disgodiscord.InteractionResponseType, data disgodiscord.InteractionResponseData, _ ...disgorest.RequestOpt) error {
 		outcome.responseTypes = append(outcome.responseTypes, responseType)
 		message, ok := data.(disgodiscord.MessageCreate)
 		if !ok {
-			t.Fatalf("unexpected interaction response data %T", data)
+			t.Errorf("unexpected interaction response data %T", data)
+			return errors.New("unexpected interaction response data")
 		}
 		outcome.ephemeral = message.Flags.Has(disgodiscord.MessageFlagEphemeral)
 		if len(message.Embeds) > 0 {
@@ -164,9 +181,7 @@ func (f targetChannelCommandFixture) run(t *testing.T) targetChannelCommandOutco
 		return nil
 	}
 
-	b.handleApplicationCommandInteractionHandle(newDisgoCommandInteractionHandle(event))
-	waitForBackgroundWork(t, b)
-	return outcome
+	return newDisgoCommandInteractionHandle(event)
 }
 
 var errTargetChannelTestLookupStops = errors.New("target channel lookup stops the handler")
@@ -194,12 +209,16 @@ func (o targetChannelCommandOutcome) requireRejected(t *testing.T, title, descri
 	}
 }
 
+func (o *targetChannelCommandOutcome) requireDeferred(t *testing.T) {
+	t.Helper()
+	if len(o.responseTypes) != 1 || o.responseTypes[0] != disgodiscord.InteractionResponseTypeDeferredCreateMessage || !o.ephemeral {
+		t.Fatalf("expected a single ephemeral deferral, got %v (ephemeral=%t)", o.responseTypes, o.ephemeral)
+	}
+}
+
 func (o targetChannelCommandOutcome) requireAcceptedFor(t *testing.T, channelID string) {
 	t.Helper()
-
-	if len(o.responseTypes) != 1 || o.responseTypes[0] != disgodiscord.InteractionResponseTypeDeferredCreateMessage {
-		t.Fatalf("expected the command to be deferred, got %v (%s: %s)", o.responseTypes, o.title, o.description)
-	}
+	o.requireDeferred(t)
 	if len(o.lookedUpChannelIDs) != 1 || o.lookedUpChannelIDs[0] != channelID {
 		t.Fatalf("expected the handler to act on channel %s, got %v", channelID, o.lookedUpChannelIDs)
 	}
@@ -219,6 +238,7 @@ func TestDeleteCommandsEvaluatePermissionOnTargetChannel(t *testing.T) {
 		name            string
 		fixture         targetChannelCommandFixture
 		acceptedFor     string
+		wantAppLookups  int
 		wantTitle       string
 		wantDescription string
 	}{
@@ -227,7 +247,7 @@ func TestDeleteCommandsEvaluatePermissionOnTargetChannel(t *testing.T) {
 			fixture: targetChannelCommandFixture{
 				leaf: "설정", channelOption: targetChannelTestTargetChannelID, deleteOption: "즉시 삭제",
 				invokingPermissions: targetChannelTestManageMessages,
-				resolved:            sameGuildTarget(targetChannelTestViewOnly, targetChannelTestCleanupCapable),
+				resolved:            sameGuildTarget(targetChannelTestViewOnly, 0),
 			},
 			wantTitle:       "❌ 권한 없음",
 			wantDescription: targetChannelTestDeleteDenied,
@@ -340,13 +360,14 @@ func TestDeleteCommandsEvaluatePermissionOnTargetChannel(t *testing.T) {
 			wantDescription: "봇에 대상 채널의 채널 보기, 메시지 기록 보기, 메시지 관리 권한이 없어 메시지를 삭제할 수 없습니다.",
 		},
 		{
-			name: "setup proceeds when discord reports no app permissions for the target",
+			name: "setup proceeds when discord reports zero and no authoritative state is available",
 			fixture: targetChannelCommandFixture{
 				leaf: "설정", channelOption: targetChannelTestTargetChannelID, deleteOption: "즉시 삭제",
 				invokingPermissions: targetChannelTestViewOnly,
 				resolved:            sameGuildTarget(targetChannelTestManageMessages, 0),
 			},
-			acceptedFor: targetChannelTestTargetChannelID,
+			acceptedFor:    targetChannelTestTargetChannelID,
+			wantAppLookups: 1,
 		},
 		{
 			name: "disable stays available on a target the bot lost access to",
@@ -400,12 +421,466 @@ func TestDeleteCommandsEvaluatePermissionOnTargetChannel(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			tt.fixture.group = "삭제"
 			outcome := tt.fixture.run(t)
+			if outcome.permissionLookups != tt.wantAppLookups {
+				t.Fatalf("app permission lookup count = %d, want %d", outcome.permissionLookups, tt.wantAppLookups)
+			}
 			if tt.acceptedFor != "" {
 				outcome.requireAcceptedFor(t, tt.acceptedFor)
 				return
 			}
 			outcome.requireRejected(t, tt.wantTitle, tt.wantDescription)
 		})
+	}
+}
+
+const targetChannelTestBotID = "301"
+
+type cleanupSetupPermissionTestCache struct {
+	discordStateCache
+	lookup func(userID, channelID string) (int64, error)
+}
+
+func (c cleanupSetupPermissionTestCache) User() *discordUser {
+	return &discordUser{ID: targetChannelTestBotID, Bot: true}
+}
+
+func (c cleanupSetupPermissionTestCache) UserChannelPermissions(userID, channelID string) (int64, error) {
+	return c.lookup(userID, channelID)
+}
+
+func cleanupSetupPermissionFixture(deleteOption string) targetChannelCommandFixture {
+	return targetChannelCommandFixture{
+		group: "삭제", leaf: "설정", channelOption: targetChannelTestTargetChannelID, deleteOption: deleteOption,
+		invokingPermissions: targetChannelTestViewOnly,
+		resolved: &targetChannelResolvedFixture{
+			guildID: targetChannelTestGuildID, channelType: disgodiscord.ChannelTypeGuildText,
+			memberPermissions: targetChannelTestManageMessages,
+		},
+	}
+}
+
+func TestCleanupSetupResolvesAmbiguousAppPermissionsOnSelectedChannel(t *testing.T) {
+	for _, tt := range []struct {
+		name, option  string
+		permissions   disgodiscord.Permissions
+		lookupErr     error
+		wantMissing   string
+		wantWriteMode string
+		wantPurge     bool
+	}{
+		{name: "authoritative zero denies inactive setup", option: "비활성시 삭제", wantMissing: "채널 보기, 메시지 기록 보기, 메시지 관리"},
+		{name: "authoritative partial denies timer setup", option: "타이머 삭제", permissions: targetChannelTestViewOnly, wantMissing: "메시지 기록 보기, 메시지 관리"},
+		{name: "authoritative zero denies immediate purge", option: "즉시 삭제", wantMissing: "채널 보기, 메시지 기록 보기, 메시지 관리"},
+		{name: "adequate allows timer write", option: "타이머 삭제", permissions: targetChannelTestCleanupCapable, wantWriteMode: CleanupModeTimer},
+		{name: "unknown allows inactive write", option: "비활성시 삭제", lookupErr: errors.New("cache unavailable"), wantWriteMode: CleanupModeInactive},
+		{name: "administrator allows immediate purge", option: "즉시 삭제", permissions: disgodiscord.PermissionAdministrator, wantPurge: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			b := newTestBot()
+			t.Cleanup(b.Stop)
+			var outcome targetChannelCommandOutcome
+			var lookups [][2]string
+			b.stateCache = cleanupSetupPermissionTestCache{lookup: func(userID, channelID string) (int64, error) {
+				lookups = append(lookups, [2]string{userID, channelID})
+				if len(outcome.responseTypes) != 1 || outcome.responseTypes[0] != disgodiscord.InteractionResponseTypeDeferredCreateMessage {
+					t.Error("app permissions resolved before the interaction was deferred")
+				}
+				return int64(tt.permissions), tt.lookupErr
+			}}
+			b.getChannelFn = func(channelID string) (*discordChannel, error) {
+				outcome.lookedUpChannelIDs = append(outcome.lookedUpChannelIDs, channelID)
+				return &discordChannel{ID: channelID, GuildID: targetChannelTestGuildID, Name: "target", Type: discordChannelTypeGuildText}, nil
+			}
+			b.getChannelConfigFn = func(string, string) (*models.Channel, error) { return nil, nil }
+			var writes []models.ChannelConfig
+			recordWrite := func(config *models.ChannelConfig) error {
+				writes = append(writes, *config)
+				return nil
+			}
+			b.replaceChannelConfigFn = func(config *models.ChannelConfig, _ time.Time) error { return recordWrite(config) }
+			b.replaceTimerConfigAndRequeueMessageExpiriesFn = recordWrite
+			b.launchTimerStartupRestoreFn = func(string, string, time.Duration) {}
+			b.startInactiveCleanupRuntimeFn = func(*discordChannel, int, *time.Time) error { return nil }
+			b.executeImmediateCleanupFn = func(_ context.Context, channel *discordChannel, _ *time.Duration) (int, error) {
+				outcome.purgedChannelIDs = append(outcome.purgedChannelIDs, channel.ID)
+				return 1, nil
+			}
+			followups := 0
+			b.followUpWithEmbedHandleFn = func(_ commandInteractionHandle, title, description string, _ int) {
+				followups++
+				outcome.title, outcome.description = title, description
+			}
+
+			b.handleApplicationCommandInteractionHandle(cleanupSetupPermissionFixture(tt.option).captureHandle(t, &outcome))
+			waitForBackgroundWork(t, b)
+			outcome.requireDeferred(t)
+			if len(lookups) != 1 || lookups[0] != [2]string{targetChannelTestBotID, targetChannelTestTargetChannelID} {
+				t.Fatalf("permission lookup identities = %v, want bot and selected channel", lookups)
+			}
+			if followups != 1 {
+				t.Fatalf("followup count = %d, want 1", followups)
+			}
+			if tt.wantMissing != "" {
+				want := "봇에 대상 채널의 " + tt.wantMissing + " 권한이 없어 메시지를 삭제할 수 없습니다."
+				if outcome.title != "❌ 권한 없음" || outcome.description != want || len(outcome.lookedUpChannelIDs) != 0 {
+					t.Fatalf("expected permission denial before cleanup handoff: %+v", outcome)
+				}
+			} else {
+				outcome.requireAcceptedFor(t, targetChannelTestTargetChannelID)
+				wantTitle := "✅ target 채널 설정 완료"
+				if tt.wantPurge {
+					wantTitle = "✅ target 채널 청소 완료"
+				}
+				if outcome.title != wantTitle {
+					t.Fatalf("followup title = %q, want %q", outcome.title, wantTitle)
+				}
+			}
+			if tt.wantWriteMode == "" {
+				if len(writes) != 0 {
+					t.Fatalf("unexpected cleanup writes: %+v", writes)
+				}
+			} else if len(writes) != 1 || writes[0].GuildID != targetChannelTestGuildID || writes[0].ChannelID != targetChannelTestTargetChannelID || !writes[0].Enabled || writes[0].Option != tt.wantWriteMode || writes[0].Interval != 300 {
+				t.Fatalf("expected one %s config write for selected channel, got %+v", tt.wantWriteMode, writes)
+			}
+			if tt.wantPurge {
+				if len(outcome.purgedChannelIDs) != 1 || outcome.purgedChannelIDs[0] != targetChannelTestTargetChannelID {
+					t.Fatalf("expected one purge of selected channel, got %v", outcome.purgedChannelIDs)
+				}
+			} else if len(outcome.purgedChannelIDs) != 0 {
+				t.Fatalf("unexpected purges: %v", outcome.purgedChannelIDs)
+			}
+		})
+	}
+}
+
+func TestCleanupSetupDoesNotResolvePermissionsWhenDeferralFails(t *testing.T) {
+	for _, failure := range []string{"error", "panic"} {
+		t.Run(failure, func(t *testing.T) {
+			b := newTestBot()
+			t.Cleanup(b.Stop)
+			b.stateCache = cleanupSetupPermissionTestCache{lookup: func(_, _ string) (int64, error) {
+				t.Error("permission lookup started without a successful deferral")
+				return 0, nil
+			}}
+			event := cleanupSetupPermissionFixture("타이머 삭제").event(t)
+			attempts := 0
+			event.Respond = func(responseType disgodiscord.InteractionResponseType, _ disgodiscord.InteractionResponseData, _ ...disgorest.RequestOpt) error {
+				attempts++
+				if responseType != disgodiscord.InteractionResponseTypeDeferredCreateMessage {
+					t.Errorf("unexpected response after a failed deferral: %v", responseType)
+				}
+				if failure == "panic" {
+					panic("deferral panic")
+				}
+				return errors.New("deferral failed")
+			}
+			panicked := runRecovered("test_cleanup_setup_ack", func() {
+				b.handleApplicationCommandInteractionHandle(newDisgoCommandInteractionHandle(event))
+			})
+			waitForBackgroundWork(t, b)
+			if panicked != (failure == "panic") || attempts != 1 || len(b.cleanupSetupPermissionSlots) != 0 {
+				t.Fatalf("deferral failure: panicked=%v, attempts=%d, occupied slots=%d", panicked, attempts, len(b.cleanupSetupPermissionSlots))
+			}
+		})
+	}
+}
+
+func TestCleanupSetupDefersBeforeNamedRoleAuthorization(t *testing.T) {
+	for _, roleName := range []string{"풀봇", "다른 역할"} {
+		t.Run(roleName, func(t *testing.T) {
+			b := newTestBot()
+			t.Cleanup(b.Stop)
+			started := make(chan struct{})
+			release := make(chan struct{})
+			unblock := sync.OnceFunc(func() { close(release) })
+			t.Cleanup(unblock)
+			b.getRoleFn = func(guildID, roleID string) (*discordRole, error) {
+				if guildID != targetChannelTestGuildID || roleID != targetChannelTestMemberRoleID {
+					t.Errorf("role lookup = %s/%s, want invoker's guild and role", guildID, roleID)
+				}
+				close(started)
+				<-release
+				return &discordRole{ID: roleID, Name: roleName}, nil
+			}
+			b.stateCache = cleanupSetupPermissionTestCache{lookup: func(_, _ string) (int64, error) {
+				select {
+				case <-release:
+				default:
+					t.Error("app permission lookup ran before invoker role resolution")
+				}
+				if roleName != "풀봇" {
+					t.Error("unauthorized invoker triggered app permission resolution")
+				}
+				return int64(targetChannelTestCleanupCapable), nil
+			}}
+			var outcome targetChannelCommandOutcome
+			b.getChannelFn = func(channelID string) (*discordChannel, error) {
+				outcome.lookedUpChannelIDs = append(outcome.lookedUpChannelIDs, channelID)
+				return nil, errTargetChannelTestLookupStops
+			}
+			b.followUpWithEmbedHandleFn = func(_ commandInteractionHandle, title, description string, _ int) {
+				outcome.title, outcome.description = title, description
+			}
+			fixture := cleanupSetupPermissionFixture("타이머 삭제")
+			fixture.memberRoleName = roleName
+			fixture.resolved.memberPermissions = targetChannelTestViewOnly
+			handle := fixture.captureHandle(t, &outcome)
+			requireReturnsWhileWorkIsBlocked(t, "named-role cleanup setup callback", func() { b.handleApplicationCommandInteractionHandle(handle) })
+			outcome.requireDeferred(t)
+			requireSignal(t, started, "invoker role lookup to start")
+			unblock()
+			waitForBackgroundWork(t, b)
+			if roleName == "풀봇" {
+				outcome.requireAcceptedFor(t, targetChannelTestTargetChannelID)
+			} else if outcome.title != "❌ 권한 없음" || outcome.description != targetChannelTestDeleteDenied || len(outcome.lookedUpChannelIDs) != 0 {
+				t.Fatalf("expected invoker denial before cleanup handoff: %+v", outcome)
+			}
+		})
+	}
+}
+
+func TestCleanupSetupPermissionLookupAllowsOtherCallbacksAndBoundsInFlightWork(t *testing.T) {
+	b := newTestBot()
+	t.Cleanup(b.Stop)
+	started := make(chan struct{}, cleanupSetupPermissionLimit+1)
+	release := make(chan struct{})
+	unblock := sync.OnceFunc(func() { close(release) })
+	t.Cleanup(unblock)
+	var lookups atomic.Int32
+	b.stateCache = cleanupSetupPermissionTestCache{lookup: func(_, _ string) (int64, error) {
+		lookups.Add(1)
+		select {
+		case started <- struct{}{}:
+		default:
+		}
+		<-release
+		return 0, nil
+	}}
+	var statusChannelID string
+	b.getChannelFn = func(channelID string) (*discordChannel, error) {
+		if channelID != targetChannelTestInvokingChannelID {
+			t.Errorf("cleanup proceeded for channel %s despite pending or denied permissions", channelID)
+			return nil, errTargetChannelTestLookupStops
+		}
+		statusChannelID = channelID
+		return nil, errTargetChannelTestLookupStops
+	}
+	followups := make(chan string, cleanupSetupPermissionLimit+3)
+	b.followUpWithEmbedHandleFn = func(_ commandInteractionHandle, _, description string, _ int) { followups <- description }
+
+	fixture := cleanupSetupPermissionFixture("타이머 삭제")
+	for range cleanupSetupPermissionLimit - 1 {
+		var outcome targetChannelCommandOutcome
+		handle := fixture.captureHandle(t, &outcome)
+		requireReturnsWhileWorkIsBlocked(t, "cleanup setup callback", func() { b.handleApplicationCommandInteractionHandle(handle) })
+		outcome.requireDeferred(t)
+		requireSignal(t, started, "app permission lookup to start")
+	}
+
+	// The last slot is occupied before the deferred response returns; no lookup can start yet.
+	ackStarted := make(chan struct{})
+	ackRelease := make(chan struct{})
+	unblockAck := sync.OnceFunc(func() { close(ackRelease) })
+	t.Cleanup(unblockAck)
+	var pendingOutcome targetChannelCommandOutcome
+	pendingHandle := fixture.captureHandle(t, &pendingOutcome)
+	respond := pendingHandle.respondSpecFn
+	pendingHandle.respondSpecFn = func(spec commandMessageSpec, responseType commandInteractionResponseType) error {
+		close(ackStarted)
+		<-ackRelease
+		return respond(spec, responseType)
+	}
+	pendingReturned := make(chan struct{})
+	go func() {
+		defer close(pendingReturned)
+		b.handleApplicationCommandInteractionHandle(pendingHandle)
+	}()
+	requireSignal(t, ackStarted, "last admitted setup to start deferral")
+
+	var statusOutcome targetChannelCommandOutcome
+	status := targetChannelCommandFixture{group: "삭제", leaf: "상태", invokingPermissions: disgodiscord.PermissionAdministrator}
+	statusHandle := status.captureHandle(t, &statusOutcome)
+	requireReturnsWhileWorkIsBlocked(t, "unrelated cleanup status callback", func() { b.handleApplicationCommandInteractionHandle(statusHandle) })
+	statusOutcome.requireDeferred(t)
+	if statusChannelID != targetChannelTestInvokingChannelID || requireReceive(t, followups, "status followup") != targetChannelTestChannelNotFound {
+		t.Fatal("status callback did not reach its regular handler while the lookups were blocked")
+	}
+
+	var busyOutcome targetChannelCommandOutcome
+	busyHandle := fixture.captureHandle(t, &busyOutcome)
+	requireReturnsWhileWorkIsBlocked(t, "saturated cleanup setup callback", func() { b.handleApplicationCommandInteractionHandle(busyHandle) })
+	busyOutcome.requireRejected(t, "❌ 오류", cleanupSetupBusyMessage)
+	select {
+	case got := <-followups:
+		t.Fatalf("unexpected followup while lookups are blocked: %q", got)
+	default:
+	}
+	if got := lookups.Load(); got != cleanupSetupPermissionLimit-1 {
+		t.Fatalf("started %d lookups while final ACK was blocked, want %d", got, cleanupSetupPermissionLimit-1)
+	}
+
+	unblockAck()
+	requireSignal(t, pendingReturned, "final admitted callback to finish")
+	pendingOutcome.requireDeferred(t)
+	requireSignal(t, started, "last admitted permission lookup to start")
+	unblock()
+	waitForBackgroundWork(t, b)
+	var retryOutcome targetChannelCommandOutcome
+	b.handleApplicationCommandInteractionHandle(fixture.captureHandle(t, &retryOutcome))
+	waitForBackgroundWork(t, b)
+	retryOutcome.requireDeferred(t)
+	if got := lookups.Load(); got != cleanupSetupPermissionLimit+1 {
+		t.Fatalf("retry did not claim a released slot: %d lookups", got)
+	}
+}
+
+func TestCleanupSetupShutdownReleasesSlotWhileDeferralIsBlocked(t *testing.T) {
+	b := newTestBot()
+	t.Cleanup(b.Stop)
+	b.stateCache = cleanupSetupPermissionTestCache{lookup: func(_, _ string) (int64, error) {
+		t.Error("lookup started after shutdown during deferral")
+		return 0, nil
+	}}
+	b.followUpWithEmbedHandleFn = func(_ commandInteractionHandle, _, description string, _ int) {
+		t.Errorf("unexpected cleanup setup followup during shutdown: %s", description)
+	}
+	started := make(chan struct{})
+	release := make(chan struct{})
+	returned := make(chan struct{})
+	unblock := sync.OnceFunc(func() { close(release) })
+	var outcome targetChannelCommandOutcome
+	handle := cleanupSetupPermissionFixture("타이머 삭제").captureHandle(t, &outcome)
+	respond := handle.respondSpecFn
+	handle.respondSpecFn = func(spec commandMessageSpec, responseType commandInteractionResponseType) error {
+		close(started)
+		<-release
+		return respond(spec, responseType)
+	}
+	go func() {
+		defer close(returned)
+		b.handleApplicationCommandInteractionHandle(handle)
+	}()
+	t.Cleanup(func() {
+		unblock()
+		requireSignal(t, returned, "setup callback to finish")
+	})
+	requireSignal(t, started, "setup callback to begin deferral")
+	b.Stop()
+	if got := len(b.cleanupSetupPermissionSlots); got != 0 {
+		t.Fatalf("Stop left %d setup slots occupied while deferral was blocked", got)
+	}
+	unblock()
+	requireSignal(t, returned, "setup callback to finish after deferral")
+	outcome.requireDeferred(t)
+}
+
+func TestCleanupSetupPermissionCancellationPreventsWrites(t *testing.T) {
+	for _, blockedAt := range []string{"permission resolution", "channel lookup", "previous config snapshot"} {
+		t.Run(blockedAt, func(t *testing.T) {
+			b := newTestBot()
+			t.Cleanup(b.Stop)
+			started := make(chan struct{})
+			release := make(chan struct{})
+			unblock := sync.OnceFunc(func() { close(release) })
+			t.Cleanup(unblock)
+			b.stateCache = cleanupSetupPermissionTestCache{lookup: func(_, _ string) (int64, error) {
+				if blockedAt == "permission resolution" {
+					close(started)
+					<-release
+				}
+				return int64(targetChannelTestCleanupCapable), nil
+			}}
+			b.getChannelFn = func(channelID string) (*discordChannel, error) {
+				switch blockedAt {
+				case "channel lookup":
+					close(started)
+					<-release
+				case "permission resolution":
+					t.Error("cancelled permission lookup continued into command channel lookup")
+				}
+				return &discordChannel{ID: channelID, GuildID: targetChannelTestGuildID, Name: "target", Type: discordChannelTypeGuildText}, nil
+			}
+			b.getChannelConfigFn = func(guildID, channelID string) (*models.Channel, error) {
+				if blockedAt != "previous config snapshot" {
+					t.Error("cancelled Discord lookup continued into previous config lookup")
+					return nil, nil
+				}
+				close(started)
+				<-release
+				return &models.Channel{GuildID: guildID, ChannelID: channelID, Enabled: true, Option: CleanupModeTimer, Interval: 60}, nil
+			}
+			unexpectedWrite := func(*models.ChannelConfig) error {
+				t.Error("cancelled cleanup setup reached the config write")
+				return errors.New("unexpected config write")
+			}
+			b.replaceChannelConfigFn = func(config *models.ChannelConfig, _ time.Time) error { return unexpectedWrite(config) }
+			b.replaceTimerConfigAndRequeueMessageExpiriesFn = unexpectedWrite
+			b.followUpWithEmbedHandleFn = func(_ commandInteractionHandle, _, description string, _ int) {
+				t.Errorf("unexpected cleanup setup followup during shutdown: %s", description)
+			}
+			var outcome targetChannelCommandOutcome
+			fixture := cleanupSetupPermissionFixture("타이머 삭제")
+			handle := fixture.captureHandle(t, &outcome)
+			requireReturnsWhileWorkIsBlocked(t, "cleanup setup callback", func() { b.handleApplicationCommandInteractionHandle(handle) })
+			outcome.requireDeferred(t)
+			requireSignal(t, started, blockedAt)
+
+			stopped := make(chan struct{})
+			go func() {
+				b.Stop()
+				close(stopped)
+			}()
+			requireSignal(t, b.backgroundContext().Done(), "shutdown cancellation")
+			select {
+			case <-stopped:
+				t.Fatal("Stop returned before the cleanup setup worker finished")
+			default:
+			}
+			unblock()
+			requireSignal(t, stopped, "Stop after the in-flight lookup returned")
+			waitForBackgroundWork(t, b)
+			if got := len(b.cleanupSetupPermissionSlots); got != 0 {
+				t.Fatalf("shutdown retained %d in-flight slots", got)
+			}
+		})
+	}
+}
+
+func TestCleanupSetupPermissionSlotsReturnAfterPanicAndAdmissionRefusal(t *testing.T) {
+	b := newTestBot()
+	t.Cleanup(b.Stop)
+	lookups := 0
+	b.stateCache = cleanupSetupPermissionTestCache{lookup: func(_, _ string) (int64, error) {
+		lookups++
+		panic("permission lookup panic")
+	}}
+	b.followUpWithEmbedHandleFn = func(_ commandInteractionHandle, _, description string, _ int) {
+		t.Errorf("unexpected followup for panicked or refused setup: %s", description)
+	}
+	fixture := cleanupSetupPermissionFixture("타이머 삭제")
+	for range cleanupSetupPermissionLimit + 1 {
+		var outcome targetChannelCommandOutcome
+		b.handleApplicationCommandInteractionHandle(fixture.captureHandle(t, &outcome))
+		waitForBackgroundWork(t, b)
+		outcome.requireDeferred(t)
+	}
+	if lookups != cleanupSetupPermissionLimit+1 {
+		t.Fatalf("panics leaked admission slots: ran %d lookups", lookups)
+	}
+
+	// Model the tracker refusing work after closing admissions, before a reservation can start.
+	if !b.stopBackgroundWork(backgroundWorkTestTimeout) {
+		t.Fatal("expected the tracker to be idle")
+	}
+	var trackerRefusal targetChannelCommandOutcome
+	b.handleApplicationCommandInteractionHandle(fixture.captureHandle(t, &trackerRefusal))
+	trackerRefusal.requireRejected(t, "❌ 오류", cleanupSetupShutdownMessage)
+	b.Stop()
+	var shutdownRefusal targetChannelCommandOutcome
+	b.handleApplicationCommandInteractionHandle(fixture.captureHandle(t, &shutdownRefusal))
+	shutdownRefusal.requireRejected(t, "❌ 오류", cleanupSetupShutdownMessage)
+	if got := len(b.cleanupSetupPermissionSlots); got != 0 || lookups != cleanupSetupPermissionLimit+1 {
+		t.Fatalf("admission refusal: slots=%d, lookups=%d", got, lookups)
 	}
 }
 

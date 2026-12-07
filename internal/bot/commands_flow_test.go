@@ -3736,7 +3736,7 @@ func TestHandleInactiveCleanupSuccess(t *testing.T) {
 		description = gotDescription
 	}
 
-	b.handleInactiveCleanupTargetHandle(commandInteractionHandle{}, newCleanupChannelTarget(channel), "10분")
+	b.handleInactiveCleanupTargetHandle(t.Context(), commandInteractionHandle{}, newCleanupChannelTarget(channel), "10분")
 
 	if savedConfig == nil || savedConfig.Option != CleanupModeInactive || savedConfig.Interval != 600 {
 		t.Fatalf("unexpected inactive cleanup config: %+v", savedConfig)
@@ -3759,7 +3759,7 @@ func TestHandleInactiveCleanupRequiresTime(t *testing.T) {
 		description = gotDescription
 	}
 
-	b.handleInactiveCleanupTargetHandle(commandInteractionHandle{}, newCleanupChannelTarget(channel), "")
+	b.handleInactiveCleanupTargetHandle(t.Context(), commandInteractionHandle{}, newCleanupChannelTarget(channel), "")
 
 	if title != "❌ 오류" || description != autoCleanupTimeRequiredMessage {
 		t.Fatalf("unexpected inactive required-time followup: %q / %q", title, description)
@@ -3829,7 +3829,7 @@ func TestHandleTimerModeDoesNotStartDiscordSweep(t *testing.T) {
 		description = gotDescription
 	}
 
-	b.handleTimerCleanupTargetHandle(commandInteractionHandle{}, newCleanupChannelTarget(channel), "10분")
+	b.handleTimerCleanupTargetHandle(t.Context(), commandInteractionHandle{}, newCleanupChannelTarget(channel), "10분")
 
 	if savedConfig == nil || savedConfig.Option != CleanupModeTimer || savedConfig.Interval != 600 {
 		t.Fatalf("unexpected timer cleanup config: %+v", savedConfig)
@@ -3852,7 +3852,7 @@ func TestHandleTimerCleanupRequiresTime(t *testing.T) {
 		description = gotDescription
 	}
 
-	b.handleTimerCleanupTargetHandle(commandInteractionHandle{}, newCleanupChannelTarget(channel), "")
+	b.handleTimerCleanupTargetHandle(t.Context(), commandInteractionHandle{}, newCleanupChannelTarget(channel), "")
 
 	if title != "❌ 오류" || description != autoCleanupTimeRequiredMessage {
 		t.Fatalf("unexpected timer required-time followup: %q / %q", title, description)
@@ -3934,7 +3934,7 @@ func TestTimerConfigChangeRequeuesActiveRows(t *testing.T) {
 		return nil
 	}
 
-	if err := b.applyAutoCleanupConfigTarget(newCleanupChannelTarget(channel), CleanupModeTimer, 300); err != nil {
+	if err := b.applyAutoCleanupConfigTarget(t.Context(), newCleanupChannelTarget(channel), CleanupModeTimer, 300); err != nil {
 		t.Fatalf("applyAutoCleanupConfig returned error: %v", err)
 	}
 	if lookupCalls != 1 {
@@ -4008,7 +4008,7 @@ func TestTimerEnableSchedulesQueueRecoveryForExistingMessages(t *testing.T) {
 		return 0, nil
 	}
 
-	if err := b.applyAutoCleanupConfigTarget(newCleanupChannelTarget(channel), CleanupModeTimer, 600); err != nil {
+	if err := b.applyAutoCleanupConfigTarget(t.Context(), newCleanupChannelTarget(channel), CleanupModeTimer, 600); err != nil {
 		t.Fatalf("applyAutoCleanupConfig returned error: %v", err)
 	}
 	if recoveryCalls != 1 {
@@ -4086,7 +4086,7 @@ func TestTimerEnableReconciliationStopsWhenConfigChangesBeforeDelete(t *testing.
 		return 0, nil
 	}
 
-	if err := b.applyAutoCleanupConfigTarget(newCleanupChannelTarget(channel), CleanupModeTimer, 600); err != nil {
+	if err := b.applyAutoCleanupConfigTarget(t.Context(), newCleanupChannelTarget(channel), CleanupModeTimer, 600); err != nil {
 		t.Fatalf("applyAutoCleanupConfig returned error: %v", err)
 	}
 }
@@ -4136,7 +4136,7 @@ func TestTimerConfigChangeRequeuesActiveRowsWhenPreviousSnapshotLookupFails(t *t
 		}
 	}
 
-	if err := b.applyAutoCleanupConfigTarget(newCleanupChannelTarget(channel), CleanupModeTimer, 300); err != nil {
+	if err := b.applyAutoCleanupConfigTarget(t.Context(), newCleanupChannelTarget(channel), CleanupModeTimer, 300); err != nil {
 		t.Fatalf("applyAutoCleanupConfig returned error: %v", err)
 	}
 	if lookupCalls != 1 {
@@ -4198,7 +4198,7 @@ func TestTimerConfigChangeRequeuesActiveRowsWhenObservedOwnerIsStaleInactive(t *
 		}
 	}
 
-	if err := b.applyAutoCleanupConfigTarget(newCleanupChannelTarget(channel), CleanupModeTimer, 300); err != nil {
+	if err := b.applyAutoCleanupConfigTarget(t.Context(), newCleanupChannelTarget(channel), CleanupModeTimer, 300); err != nil {
 		t.Fatalf("applyAutoCleanupConfig returned error: %v", err)
 	}
 	if lookupCalls != 1 {
@@ -4307,7 +4307,7 @@ func TestTimerDisableInvalidatesPendingRows(t *testing.T) {
 			return nil
 		}
 
-		if err := b.applyAutoCleanupConfigTarget(newCleanupChannelTarget(channel), CleanupModeInactive, 300); err != nil {
+		if err := b.applyAutoCleanupConfigTarget(t.Context(), newCleanupChannelTarget(channel), CleanupModeInactive, 300); err != nil {
 			t.Fatalf("applyAutoCleanupConfig returned error: %v", err)
 		}
 		if invalidateCalls != 1 {
@@ -4392,7 +4392,7 @@ func TestApplyAutoCleanupConfigInactiveReloadsPersistedTimerSnapshotBeforeQueueT
 		return 2, nil
 	}
 
-	if err := b.applyAutoCleanupConfigTarget(newCleanupChannelTarget(channel), CleanupModeInactive, 300); err != nil {
+	if err := b.applyAutoCleanupConfigTarget(t.Context(), newCleanupChannelTarget(channel), CleanupModeInactive, 300); err != nil {
 		t.Fatalf("applyAutoCleanupConfig returned error: %v", err)
 	}
 	if invalidateCalls != 1 {
@@ -4468,7 +4468,7 @@ func TestApplyAutoCleanupConfigInactiveInvalidatesTimerQueueWhenSnapshotLookupFa
 		return 2, nil
 	}
 
-	if err := b.applyAutoCleanupConfigTarget(newCleanupChannelTarget(channel), CleanupModeInactive, 300); err != nil {
+	if err := b.applyAutoCleanupConfigTarget(t.Context(), newCleanupChannelTarget(channel), CleanupModeInactive, 300); err != nil {
 		t.Fatalf("applyAutoCleanupConfig returned error: %v", err)
 	}
 	if invalidateCalls != 1 {
@@ -4526,7 +4526,7 @@ func TestApplyAutoCleanupConfigReplacesObservedInactiveOwnerOnTransientTimerVali
 		}
 	}
 
-	if err := b.applyAutoCleanupConfigTarget(newCleanupChannelTarget(channel), CleanupModeTimer, 600); err != nil {
+	if err := b.applyAutoCleanupConfigTarget(t.Context(), newCleanupChannelTarget(channel), CleanupModeTimer, 600); err != nil {
 		t.Fatalf("applyAutoCleanupConfig returned error: %v", err)
 	}
 	if got := lookupCalls.Load(); got != 1 {
@@ -4596,7 +4596,7 @@ func TestApplyAutoCleanupConfigReplacesObservedTimerOwnerOnTransientInactiveVali
 		return false
 	}
 
-	if err := b.applyAutoCleanupConfigTarget(newCleanupChannelTarget(channel), CleanupModeInactive, 300); err != nil {
+	if err := b.applyAutoCleanupConfigTarget(t.Context(), newCleanupChannelTarget(channel), CleanupModeInactive, 300); err != nil {
 		t.Fatalf("applyAutoCleanupConfig returned error: %v", err)
 	}
 
@@ -4687,7 +4687,7 @@ func TestApplyAutoCleanupConfigReplacesObservedInactiveOwnerOnTransientInactiveV
 		return false
 	}
 
-	if err := b.applyAutoCleanupConfigTarget(newCleanupChannelTarget(channel), CleanupModeInactive, 300); err != nil {
+	if err := b.applyAutoCleanupConfigTarget(t.Context(), newCleanupChannelTarget(channel), CleanupModeInactive, 300); err != nil {
 		t.Fatalf("applyAutoCleanupConfig returned error: %v", err)
 	}
 
@@ -4771,7 +4771,7 @@ func TestApplyAutoCleanupConfigReplacesObservedTimerOwnerOnTransientTimerValidat
 		}
 	}
 
-	if err := b.applyAutoCleanupConfigTarget(newCleanupChannelTarget(channel), CleanupModeTimer, 600); err != nil {
+	if err := b.applyAutoCleanupConfigTarget(t.Context(), newCleanupChannelTarget(channel), CleanupModeTimer, 600); err != nil {
 		t.Fatalf("applyAutoCleanupConfig returned error: %v", err)
 	}
 	if got := lookupCalls.Load(); got != 1 {
@@ -4828,7 +4828,7 @@ func TestApplyAutoCleanupConfigDoesNotReplaceNewerInactiveOwnerOnTransientValida
 
 	errCh := make(chan error, 1)
 	go func() {
-		errCh <- b.applyAutoCleanupConfigTarget(newCleanupChannelTarget(channel), CleanupModeInactive, 300)
+		errCh <- b.applyAutoCleanupConfigTarget(t.Context(), newCleanupChannelTarget(channel), CleanupModeInactive, 300)
 	}()
 
 	select {
@@ -4908,7 +4908,7 @@ func TestApplyAutoCleanupConfigDoesNotReplaceNewerTimerOwnerOnTransientValidatio
 		}
 	}
 
-	if err := b.applyAutoCleanupConfigTarget(newCleanupChannelTarget(channel), CleanupModeTimer, 600); err != nil {
+	if err := b.applyAutoCleanupConfigTarget(t.Context(), newCleanupChannelTarget(channel), CleanupModeTimer, 600); err != nil {
 		t.Fatalf("applyAutoCleanupConfig returned error: %v", err)
 	}
 
@@ -4971,7 +4971,7 @@ func TestApplyAutoCleanupConfigReplacesObservedSameIntervalTimerOwnerOnTransient
 		}
 	}
 
-	if err := b.applyAutoCleanupConfigTarget(newCleanupChannelTarget(channel), CleanupModeTimer, 600); err != nil {
+	if err := b.applyAutoCleanupConfigTarget(t.Context(), newCleanupChannelTarget(channel), CleanupModeTimer, 600); err != nil {
 		t.Fatalf("applyAutoCleanupConfig returned error: %v", err)
 	}
 	if got := lookupCalls.Load(); got != 1 {
@@ -5029,7 +5029,7 @@ func TestApplyAutoCleanupConfigInstallsInactiveRuntimeWhenTransientValidationFai
 		return false
 	}
 
-	if err := b.applyAutoCleanupConfigTarget(newCleanupChannelTarget(channel), CleanupModeInactive, 300); err != nil {
+	if err := b.applyAutoCleanupConfigTarget(t.Context(), newCleanupChannelTarget(channel), CleanupModeInactive, 300); err != nil {
 		t.Fatalf("applyAutoCleanupConfig returned error: %v", err)
 	}
 
@@ -5203,7 +5203,7 @@ func TestApplyAutoCleanupConfigWaitsForOverlappingStopBeforeInstallingInactiveRu
 
 	applyErrCh := make(chan error, 1)
 	go func() {
-		applyErrCh <- b.applyAutoCleanupConfigTarget(newCleanupChannelTarget(channel), CleanupModeInactive, 300)
+		applyErrCh <- b.applyAutoCleanupConfigTarget(t.Context(), newCleanupChannelTarget(channel), CleanupModeInactive, 300)
 	}()
 
 	select {
@@ -5396,7 +5396,7 @@ func TestApplyAutoCleanupConfigWaitsForOverlappingStopBeforeInstallingTimerRunti
 
 	applyErrCh := make(chan error, 1)
 	go func() {
-		applyErrCh <- b.applyAutoCleanupConfigTarget(newCleanupChannelTarget(channel), CleanupModeTimer, 600)
+		applyErrCh <- b.applyAutoCleanupConfigTarget(t.Context(), newCleanupChannelTarget(channel), CleanupModeTimer, 600)
 	}()
 
 	select {
@@ -5567,7 +5567,7 @@ func TestApplyAutoCleanupConfigRecoversWhenOverlappingStopResolvesBeforeEnsureSa
 
 	applyErrCh := make(chan error, 1)
 	go func() {
-		applyErrCh <- b.applyAutoCleanupConfigTarget(newCleanupChannelTarget(channel), CleanupModeTimer, 600)
+		applyErrCh <- b.applyAutoCleanupConfigTarget(t.Context(), newCleanupChannelTarget(channel), CleanupModeTimer, 600)
 	}()
 
 	close(allowDeleteReturn)

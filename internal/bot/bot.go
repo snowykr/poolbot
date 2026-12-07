@@ -5283,23 +5283,23 @@ func (b *Bot) updateInactiveLastActivityIfCurrent(guildID, channelID string, las
 	return b.db.UpdateLastActivityIfInactiveAndEnabled(guildID, channelID, lastActivity)
 }
 
-func (b *Bot) replaceChannelConfig(config *models.ChannelConfig, now time.Time) error {
+func (b *Bot) replaceChannelConfig(ctx context.Context, config *models.ChannelConfig, now time.Time) error {
 	if b.replaceChannelConfigFn != nil {
 		return b.replaceChannelConfigFn(config, now)
 	}
 
-	return b.db.ReplaceChannelConfig(config, now)
+	return b.db.ReplaceChannelConfig(ctx, config, now)
 }
 
-func (b *Bot) replaceTimerConfigAndRequeueMessageExpiries(config *models.ChannelConfig) error {
+func (b *Bot) replaceTimerConfigAndRequeueMessageExpiries(ctx context.Context, config *models.ChannelConfig) error {
 	if b.replaceTimerConfigAndRequeueMessageExpiriesFn != nil {
 		return b.replaceTimerConfigAndRequeueMessageExpiriesFn(config)
 	}
 	if b.db != nil {
-		return b.db.ReplaceTimerConfigAndRequeueMessageExpiries(config)
+		return b.db.ReplaceTimerConfigAndRequeueMessageExpiries(ctx, config)
 	}
 	now := time.Now().UTC()
-	if err := b.replaceChannelConfig(config, now); err != nil {
+	if err := b.replaceChannelConfig(ctx, config, now); err != nil {
 		return err
 	}
 

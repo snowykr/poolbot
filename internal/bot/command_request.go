@@ -173,14 +173,13 @@ func (t commandTargetChannel) memberPermissions(invokingChannelPermissions int64
 	return permissions
 }
 
-func (t commandTargetChannel) missingCleanupAppPermissionLabels() []string {
-	appPermissionsUnreported := t.resolved.AppPermissions == 0
-	if !t.explicit || appPermissionsUnreported || t.resolved.AppPermissions&discordPermissionAdministrator != 0 {
+func missingCleanupAppPermissionLabels(appPermissions int64) []string {
+	if appPermissions&discordPermissionAdministrator != 0 {
 		return nil
 	}
 	var missing []string
 	for _, required := range cleanupTargetAppPermissions {
-		if t.resolved.AppPermissions&required.bit == 0 {
+		if appPermissions&required.bit == 0 {
 			missing = append(missing, required.label)
 		}
 	}
