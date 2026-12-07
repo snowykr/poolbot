@@ -371,9 +371,9 @@ class AppUnitTest(unittest.TestCase):
             def __init__(self, **kwargs: object) -> None:
                 self.kwargs = kwargs
 
-            def write_to_fp(self, buffer: io.BytesIO) -> None:
-                calls.append("write_to_fp")
-                buffer.write(b"raw-mp3")
+            def stream(self):
+                calls.append("stream")
+                yield b"raw-mp3"
 
         def fake_import_module(name: str):
             self.assertEqual("gtts", name)
@@ -418,7 +418,7 @@ class AppUnitTest(unittest.TestCase):
         self.assertEqual(13, result.sidecar_transcode_ms)
         self.assertEqual(24, result.first_audible_ms)
         self.assertEqual(2, result.initial_low_energy_frames)
-        self.assertEqual(["write_to_fp", "transcode", "leading", "trailing"], calls)
+        self.assertEqual(["stream", "transcode", "leading", "trailing"], calls)
 
     def test_synthesize_edge_trims_leading_then_trailing_audio(self) -> None:
         calls: list[str] = []
@@ -427,8 +427,8 @@ class AppUnitTest(unittest.TestCase):
             def __init__(self, **kwargs: object) -> None:
                 self.kwargs = kwargs
 
-            def save_sync(self, path: str) -> None:
-                calls.append("save_sync")
+            async def save(self, path: str) -> None:
+                calls.append("save")
                 Path(path).write_bytes(b"raw-edge-mp3")
 
         def fake_import_module(name: str):
@@ -477,7 +477,7 @@ class AppUnitTest(unittest.TestCase):
         self.assertEqual(19, result.sidecar_transcode_ms)
         self.assertEqual(30, result.first_audible_ms)
         self.assertEqual(3, result.initial_low_energy_frames)
-        self.assertEqual(["save_sync", "transcode", "leading", "trailing"], calls)
+        self.assertEqual(["save", "transcode", "leading", "trailing"], calls)
 
     def test_synthesize_gtts_maps_http_400_gtts_error_to_text_rejection(
         self,
@@ -486,7 +486,7 @@ class AppUnitTest(unittest.TestCase):
             def __init__(self, **_kwargs: object) -> None:
                 pass
 
-            def write_to_fp(self, _buffer: io.BytesIO) -> None:
+            def stream(self):
                 raise build_gtts_error(
                     status_code=400,
                     reason="Bad Request",
@@ -510,7 +510,7 @@ class AppUnitTest(unittest.TestCase):
             def __init__(self, **_kwargs: object) -> None:
                 pass
 
-            def write_to_fp(self, _buffer: io.BytesIO) -> None:
+            def stream(self):
                 raise build_gtts_error(
                     status_code=403,
                     reason="Forbidden",
@@ -532,7 +532,7 @@ class AppUnitTest(unittest.TestCase):
             def __init__(self, **_kwargs: object) -> None:
                 pass
 
-            def save_sync(self, _path: str) -> None:
+            async def save(self, _path: str) -> None:
                 raise NoAudioReceived(
                     "No audio was received. Please verify that your parameters are correct."
                 )
@@ -559,7 +559,7 @@ class AppUnitTest(unittest.TestCase):
             def __init__(self, **_kwargs: object) -> None:
                 pass
 
-            def save_sync(self, _path: str) -> None:
+            async def save(self, _path: str) -> None:
                 raise WebSocketError("temporary websocket disconnect")
 
         def fake_import_module(name: str):
@@ -582,7 +582,7 @@ class AppUnitTest(unittest.TestCase):
             def __init__(self, **_kwargs: object) -> None:
                 pass
 
-            def write_to_fp(self, _buffer: io.BytesIO) -> None:
+            def stream(self):
                 raise build_gtts_error(
                     status_code=400,
                     reason="Bad Request",
@@ -849,7 +849,11 @@ class AppUnitTest(unittest.TestCase):
 
         self.assertEqual(503, response.status_code)
         self.assertEqual(
-            {"error": "speech provider temporarily unavailable"}, response.json()
+            {
+                "code": "synth_provider_unavailable",
+                "error": "speech provider temporarily unavailable",
+            },
+            response.json(),
         )
         self.assertIn("x-poolbot-synth-ms", response.headers)
         self.assertEqual("9", response.headers["x-poolbot-sidecar-transcode-ms"])
