@@ -18,19 +18,22 @@ func (b *Bot) stopMusicSessionIfVoiceChannelHasNoHumansHandle(handle liveVoiceSt
 	if manager == nil {
 		return
 	}
-	targetVoiceChannelID := strings.TrimSpace(manager.CurrentTargetVoiceChannelID(guildID))
-	if targetVoiceChannelID == "" {
-		return
-	}
 	musicBotUserID := b.readyMusicBotUserIDSnapshot()
 	if musicBotUserID == "" {
 		musicBotUserID = b.ownedBotUserID()
 	}
-	updatedUserID := strings.TrimSpace(handle.userID)
-	if musicBotUserID != "" && updatedUserID == musicBotUserID && handle.previousChannelID == targetVoiceChannelID && handle.currentChannelID != targetVoiceChannelID {
+	musicBotUpdated := musicBotUserID != "" && strings.TrimSpace(handle.userID) == musicBotUserID
+	if musicBotUpdated && handle.currentChannelID == "" && manager.ConsumeSelfInitiatedVoiceLeave(guildID, handle.previousChannelID) {
+		return
+	}
+	targetVoiceChannelID := strings.TrimSpace(manager.CurrentTargetVoiceChannelID(guildID))
+	if targetVoiceChannelID == "" {
+		return
+	}
+	if musicBotUpdated && handle.previousChannelID == targetVoiceChannelID && handle.currentChannelID != targetVoiceChannelID {
 		logger.Info("event=%q action=%q outcome=%q reason=%q guild_id=%q target_voice_channel_id=%q", "music_session", "stop", "success", "bot_alone_disconnect", guildID, targetVoiceChannelID)
 		b.discardMusicPlaybackFailureNotifiersForGuild(guildID)
-		manager.RequestStop(guildID)
+		manager.RequestStopAfterObservedVoiceLeave(guildID)
 		return
 	}
 	if handle.previousChannelID != targetVoiceChannelID && handle.currentChannelID != targetVoiceChannelID {

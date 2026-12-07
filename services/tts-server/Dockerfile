@@ -1,4 +1,4 @@
-FROM python:3.10-slim
+FROM python:3.10-slim@sha256:6ff506466f8b1e981719b468cc0023b8ef000b983cdec0eafe119d01f379e31d
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
@@ -19,28 +19,20 @@ RUN apt-get update && \
     apt-get install -y --no-install-recommends \
         ca-certificates \
         ffmpeg && \
-    rm -rf /var/lib/apt/lists/*
-COPY --from=ghcr.io/astral-sh/uv:0.10.7 /uv /uvx /usr/local/bin/
+    rm -rf /var/lib/apt/lists/* && \
+    groupadd --gid 10001 tts && \
+    useradd --uid 10001 --gid 10001 --create-home --shell /usr/sbin/nologin tts
+COPY --from=ghcr.io/astral-sh/uv:0.13.13@sha256:b22461f453ec935bce4a4c3f81f6a0b108868936a28d19ba268187a561bb27af /uv /uvx /usr/local/bin/
 
 
 COPY services/tts-server/pyproject.toml services/tts-server/uv.lock /app/
 
 RUN uv sync --locked --no-dev --no-install-project
 
-COPY services/tts-server/app.py /app/app.py
-COPY services/tts-server/log_diagnostics.py /app/log_diagnostics.py
-COPY services/tts-server/readiness.py /app/readiness.py
-COPY services/tts-server/streaming.py /app/streaming.py
-COPY services/tts-server/volume.py /app/volume.py
-COPY services/tts-server/test_readyz_unit.py /app/test_readyz_unit.py
-COPY services/tts-server/test_app.py /app/test_app.py
-COPY services/tts-server/test_log_diagnostics.py /app/test_log_diagnostics.py
-COPY services/tts-server/test_log_diagnostics_auth_redaction.py /app/test_log_diagnostics_auth_redaction.py
-COPY services/tts-server/test_log_diagnostics_redaction.py /app/test_log_diagnostics_redaction.py
-COPY services/tts-server/test_cartesia.py /app/test_cartesia.py
-COPY services/tts-server/test_cartesia_log_diagnostics.py /app/test_cartesia_log_diagnostics.py
-COPY services/tts-server/test_streaming_unit.py /app/test_streaming_unit.py
-COPY services/tts-server/test_volume.py /app/test_volume.py
+COPY services/tts-server/*.py /app/
+RUN chmod 0644 /app/*.py
+
+USER 10001:10001
 
 EXPOSE 8080
 

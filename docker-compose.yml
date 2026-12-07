@@ -17,7 +17,7 @@ services:
       interval: 10s
       timeout: 5s
       retries: 5
-      start_period: 10s
+      start_period: 60s
 
   poolbot_tts:
     build:
@@ -37,7 +37,7 @@ services:
       interval: 10s
       timeout: 5s
       retries: 5
-      start_period: 10s
+      start_period: 60s
 
   poolbot:
     build:
@@ -83,14 +83,8 @@ services:
     networks:
       - poolbot_network
     working_dir: /app
-    stdin_open: true
-    tty: true
-    # healthcheck:
-      # test: ["CMD", "pgrep", "-f", "poolbot"]
-      # interval: 30s
-      # timeout: 10s
-      # retries: 3
-      # start_period: 10s
+    init: true
+    stop_grace_period: 20s
 
 networks:
   poolbot_network:

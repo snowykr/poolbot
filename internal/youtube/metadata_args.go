@@ -10,6 +10,7 @@ func BuildMetadataArgs(url string) ([]string, error) {
 		"--remote-components", "ejs:github",
 		"--dump-json",
 		"--no-playlist",
+		"--playlist-items", "1",
 		"--skip-download",
 		url,
 	}

@@ -79,9 +79,20 @@ class NativeDependencySetupTest(unittest.TestCase):
             verify_section.index("run: make deps"),
         )
 
+    def test_ci_pins_every_action_to_a_full_commit_sha(self) -> None:
+        workflows = sorted((ROOT / ".github/workflows").glob("*.y*ml"))
+        self.assertTrue(workflows)
+        for workflow in workflows:
+            references = re.findall(
+                r"(?m)^\s*(?:-\s+)?uses:\s*(\S+)", workflow.read_text(encoding="utf-8")
+            )
+            self.assertTrue(references, workflow.name)
+            for reference in references:
+                self.assertRegex(reference, r"@[0-9a-f]{40}$", workflow.name)
+
     def test_dockerfile_reuses_shared_libdave_installer(self) -> None:
         dockerfile = self.read("Dockerfile")
-        self.assertIn("FROM golang:1.26.10-trixie AS builder", dockerfile)
+        self.assertIn("FROM golang:1.26.11-trixie AS builder", dockerfile)
         self.assertIn("FROM debian:trixie-slim", dockerfile)
         self.assertIn("COPY scripts/install_libdave.sh", dockerfile)
         self.assertRegex(dockerfile, re.compile(r"RUN .*scripts/install_libdave\.sh", re.S))
@@ -98,24 +109,24 @@ class NativeDependencySetupTest(unittest.TestCase):
 
     def test_dockerfile_installs_pinned_yt_dlp_wheel_with_uv(self) -> None:
         dockerfile = self.read("Dockerfile")
-        self.assertIn("ARG YTDLP_PYPI_VERSION=2026.8.19", dockerfile)
+        self.assertIn("ARG YTDLP_PYPI_VERSION=2026.12.6", dockerfile)
         self.assertIn(
-            "ARG YTDLP_PYPI_SHA256=1d57897e94c6665a0a6f9bc54b34e584284e32c034ffab3a7df25d8f7b24eedf",
+            "ARG YTDLP_PYPI_SHA256=68889fa4cd4a5fc89487cd0c53bb7e33ec1ec8213df249604a6a6bb7adde1992",
             dockerfile,
         )
-        self.assertIn("ghcr.io/astral-sh/uv:0.10.7", dockerfile)
+        self.assertIn("ghcr.io/astral-sh/uv:0.13.13", dockerfile)
         self.assertNotIn("python3-pip", dockerfile)
         self.assertIn("yt-dlp==%s --hash=sha256:%s", dockerfile)
         self.assertIn("uv venv /opt/yt-dlp --python /usr/bin/python3", dockerfile)
         self.assertIn("uv pip install --python /opt/yt-dlp/bin/python --no-cache --no-deps --require-hashes", dockerfile)
         self.assertIn("yt-dlp --version", dockerfile)
-        self.assertIn("ARG DENO_VERSION=2.5.6", dockerfile)
+        self.assertIn("ARG DENO_VERSION=2.9.8", dockerfile)
         self.assertIn(
-            "ARG DENO_LINUX_X64_SHA256=fd4f6abc1b6a134fa9a4dba56519f1631f44c88e04e4e3e9a8ff5975dfa66e1a",
+            "ARG DENO_LINUX_X64_SHA256=e890975bc2549807bbcc0b584ffafda72cc7c93349dd99c80483dd784f6c4609",
             dockerfile,
         )
         self.assertIn(
-            "ARG DENO_LINUX_ARM64_SHA256=f5e60ae3dfceb61e5e5a41f22129e40a8bc17f6393b59e75d7ca19ceef32d824",
+            "ARG DENO_LINUX_ARM64_SHA256=d49596c20b9788cf8f5d8ddf644103d4bde56ed239753f0bdb92ba9361d51905",
             dockerfile,
         )
         self.assertIn('amd64) DENO_TARGET="x86_64-unknown-linux-gnu"', dockerfile)
@@ -125,6 +136,45 @@ class NativeDependencySetupTest(unittest.TestCase):
         self.assertIn("deno --version", dockerfile)
         self.assertNotIn("deno.land/install.sh", dockerfile)
         self.assertNotIn("curl -fsSL https://deno.land", dockerfile)
+
+    def test_dockerfiles_pin_runtime_and_tool_images_by_digest(self) -> None:
+        digest_pinned = re.compile(r"^[^@\s]+:[^@\s]+@sha256:[0-9a-f]{64}$")
+        for relative in ("Dockerfile", "services/tts-server/Dockerfile"):
+            dockerfile = self.read(relative)
+            stage_images = re.findall(r"(?m)^FROM\s+(\S+)(?:\s+AS\s+(\S+))?\s*$", dockerfile)
+            stage_names = {name for _, name in stage_images if name}
+            runtime_image = stage_images[-1][0]
+            copied_images = [
+                source
+                for source in re.findall(r"(?m)^COPY\s+--from=(\S+)", dockerfile)
+                if source not in stage_names
+            ]
+            self.assertTrue(copied_images, relative)
+            for image in (runtime_image, *copied_images):
+                self.assertRegex(image, digest_pinned, relative)
+
+    def test_dockerfile_installs_ffmpeg_only_in_the_runtime_stage(self) -> None:
+        builder_stage, runtime_stage = self.read("Dockerfile").split("\nFROM debian:trixie-slim", 1)
+        self.assertNotIn("ffmpeg", builder_stage)
+        self.assertIn("ffmpeg", runtime_stage)
+
+    def test_runtime_images_run_as_unprivileged_users(self) -> None:
+        for relative in ("Dockerfile", "services/tts-server/Dockerfile"):
+            runtime_stage = self.read(relative).rsplit("\nFROM ", 1)[-1]
+            users = re.findall(r"(?m)^USER\s+(\S+)", runtime_stage)
+            self.assertTrue(users, relative)
+            self.assertNotIn(users[-1].split(":")[0], ("root", "0"), relative)
+            self.assertLess(runtime_stage.rindex("\nUSER "), runtime_stage.rindex("\nCMD "), relative)
+
+    def test_sidecar_sources_are_root_owned_and_readable_by_the_runtime_user(self) -> None:
+        dockerfile = self.read("services/tts-server/Dockerfile")
+        copy_sources = "COPY services/tts-server/*.py /app/"
+        make_readable = "RUN chmod 0644 /app/*.py"
+        runtime_user = "USER 10001:10001"
+        self.assertIn("useradd --uid 10001 --gid 10001", dockerfile)
+        self.assertNotIn("--chown", dockerfile)
+        self.assertLess(dockerfile.index(copy_sources), dockerfile.index(make_readable))
+        self.assertLess(dockerfile.index(make_readable), dockerfile.index(runtime_user))
 
     def test_installer_is_pinned_and_idempotent(self) -> None:
         installer = self.read("scripts/install_libdave.sh")

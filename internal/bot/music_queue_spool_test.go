@@ -2,7 +2,6 @@ package bot
 
 import (
 	"context"
-	"os"
 	"testing"
 	"time"
 
@@ -69,7 +68,9 @@ func TestMusicSpoolCleanupOnSkipStopShutdown(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			started := make(chan string, 1)
+			tempDir := t.TempDir()
+			t.Setenv("TMPDIR", tempDir)
+			started := make(chan struct{}, 1)
 			done := make(chan struct{}, 1)
 			b := &Bot{}
 			b.playMusicTrackFn = func(ctx context.Context, track music.Track) error {
@@ -83,7 +84,7 @@ func TestMusicSpoolCleanupOnSkipStopShutdown(t *testing.T) {
 					_ = spool.Close()
 					return err
 				}
-				started <- spool.path
+				started <- struct{}{}
 				<-ctx.Done()
 				err = spool.Close()
 				done <- struct{}{}
@@ -93,14 +94,10 @@ func TestMusicSpoolCleanupOnSkipStopShutdown(t *testing.T) {
 			if err := manager.Enqueue(context.Background(), "guild-1", music.Track{Title: "track", URL: "https://www.youtube.com/watch?v=1"}); err != nil {
 				t.Fatalf("enqueue returned error: %v", err)
 			}
-			var path string
 			select {
-			case path = <-started:
+			case <-started:
 			case <-time.After(time.Second):
 				t.Fatal("playback did not start")
-			}
-			if _, err := os.Stat(path); err != nil {
-				t.Fatalf("expected temp file before control: %v", err)
 			}
 			tt.control(manager)
 			select {
@@ -108,9 +105,7 @@ func TestMusicSpoolCleanupOnSkipStopShutdown(t *testing.T) {
 			case <-time.After(time.Second):
 				t.Fatal("playback did not finish after control")
 			}
-			if _, err := os.Stat(path); !os.IsNotExist(err) {
-				t.Fatalf("expected temp file cleanup after %s, stat err=%v", tt.name, err)
-			}
+			assertNoMusicSpoolFiles(t, tempDir, "after "+tt.name)
 		})
 	}
 }

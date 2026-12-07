@@ -56,7 +56,7 @@ func newDisgoVoiceGatewaySessionFromRuntime(runtime discordRuntime) disgovoice.S
 	return &disgoVoiceGatewaySession{client: r.client}
 }
 
-func (s *disgoVoiceGatewaySession) VoiceStateUpdate(guildID, channelID string, mute, deaf bool) error {
+func (s *disgoVoiceGatewaySession) VoiceStateUpdate(ctx context.Context, guildID, channelID string, mute, deaf bool) error {
 	if s == nil || s.client == nil {
 		return disgovoice.ErrNilSession
 	}
@@ -72,7 +72,7 @@ func (s *disgoVoiceGatewaySession) VoiceStateUpdate(guildID, channelID string, m
 	if parsedChannelID != 0 {
 		channelIDPtr = &parsedChannelID
 	}
-	return s.client.UpdateVoiceState(context.Background(), parsedGuildID, channelIDPtr, mute, deaf)
+	return s.client.UpdateVoiceState(ctx, parsedGuildID, channelIDPtr, mute, deaf)
 }
 
 func (r *disgoRuntime) SupportsGuildMemberHydration() bool {

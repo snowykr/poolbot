@@ -1142,7 +1142,7 @@ func TestTTSPlaybackStreamingIdleReadTimeoutBeforeFirstPacketIgnoresLateBytesAnd
 	}
 }
 
-func TestTTSPlaybackStreamingIdleReadTimeoutAfterFirstPacketIsTerminal(t *testing.T) {
+func TestTTSPlaybackStreamingIdleReadTimeoutAfterFirstPacketDropsOnlyThatJob(t *testing.T) {
 	b, synth, _, conn, currentConfig := newPlaybackTestBot(t)
 	b.config.TTSSynthTimeout = 20 * time.Millisecond
 	closed := make(chan struct{}, 1)
@@ -1156,7 +1156,7 @@ func TestTTSPlaybackStreamingIdleReadTimeoutAfterFirstPacketIsTerminal(t *testin
 	if err := manager.Enqueue(&ttsIngressJob{GuildID: "guild-1", MessageID: "job-stream-midstream-idle-timeout", AuthorID: "author-1", TargetVoiceChannelID: "voice-1", VoiceKey: tts.VoiceKeyGTTSKo, ConfigGeneration: currentConfig.ConfigGeneration, NormalizedText: "안녕하세요"}); err != nil {
 		t.Fatalf("enqueue returned error: %v", err)
 	}
-	awaitPlaybackSessionClear(t, manager, "guild-1")
+	awaitTTSSessionKeptAfterJobDrop(t, manager, "guild-1", ttsSessionStateConnected)
 	select {
 	case <-closed:
 	case <-time.After(time.Second):
@@ -1169,7 +1169,7 @@ func TestTTSPlaybackStreamingIdleReadTimeoutAfterFirstPacketIsTerminal(t *testin
 	}
 	frames, _, _ := conn.snapshot()
 	if len(frames) != 1 {
-		t.Fatalf("expected one streamed frame before terminal idle timeout, got %d", len(frames))
+		t.Fatalf("expected one streamed frame before idle timeout, got %d", len(frames))
 	}
 }
 
@@ -1320,7 +1320,7 @@ func TestRunTTSPlaybackJobDropsWhenSelectedBotIsExternalBeforeConnect(t *testing
 	}
 }
 
-func TestRunTTSPlaybackJobClearsSessionAndDisconnectsOnFFmpegFailure(t *testing.T) {
+func TestRunTTSPlaybackJobKeepsSessionConnectedAfterFFmpegFailure(t *testing.T) {
 	b, _, adapter, conn, currentConfig := newPlaybackTestBot(t)
 	b.encodeTTSAudioFn = func(ctx context.Context, wav []byte) ([]byte, error) {
 		return nil, stdErrors.New("ffmpeg exploded")
@@ -1332,13 +1332,13 @@ func TestRunTTSPlaybackJobClearsSessionAndDisconnectsOnFFmpegFailure(t *testing.
 	if err := manager.Enqueue(&ttsIngressJob{GuildID: "guild-1", MessageID: "job-1", AuthorID: "author-1", TargetVoiceChannelID: "voice-1", VoiceKey: "kr-default", ConfigGeneration: currentConfig.ConfigGeneration, NormalizedText: "안녕하세요"}); err != nil {
 		t.Fatalf("enqueue returned error: %v", err)
 	}
-	awaitPlaybackSessionClear(t, manager, "guild-1")
+	awaitTTSSessionKeptAfterJobDrop(t, manager, "guild-1", ttsSessionStateConnected)
 
 	if adapter.joinCallCount() != 1 {
 		t.Fatalf("expected join before ffmpeg failure, got %d", adapter.joinCallCount())
 	}
-	if conn.disconnectCount() != 1 {
-		t.Fatalf("expected disconnect on terminal ffmpeg failure, got %d", conn.disconnectCount())
+	if conn.disconnectCount() != 0 {
+		t.Fatalf("expected job-scoped ffmpeg failure to keep the voice connection, got %d disconnects", conn.disconnectCount())
 	}
 }
 
@@ -1350,6 +1350,9 @@ func TestRunTTSPlaybackJobClearsSessionWhenFirstPacketSendTimesOut(t *testing.T)
 	}
 	setTTSPlaybackFirstSendTimeoutForTest(t, 50*time.Millisecond)
 	b, _, _, currentConfig := newPlaybackTestBotWithConnection(t, conn)
+	b.encodeTTSAudioFn = func(context.Context, []byte) ([]byte, error) {
+		return buildTestOggPage(1, 0, 0, []byte{3}, []byte{0x01, 0x02, 0x03}), nil
+	}
 	manager := b.getTTSSessionManager()
 	t.Cleanup(manager.Shutdown)
 
@@ -3112,7 +3115,7 @@ func TestPlaybackDoesNotRetryAcrossVoicesAfterFFmpegFailure(t *testing.T) {
 	if err := manager.Enqueue(&ttsIngressJob{GuildID: "guild-1", MessageID: "job-no-retry-ffmpeg", AuthorID: "author-1", TargetVoiceChannelID: "voice-1", VoiceKey: tts.VoiceKeyGTTSKo, ConfigGeneration: currentConfig.ConfigGeneration, NormalizedText: "안녕하세요"}); err != nil {
 		t.Fatalf("enqueue returned error: %v", err)
 	}
-	awaitPlaybackSessionClear(t, manager, "guild-1")
+	awaitTTSSessionKeptAfterJobDrop(t, manager, "guild-1", ttsSessionStateConnected)
 
 	waitReadyCalls, waitReadyVoices, synthCalls, requests := synth.snapshot()
 	if waitReadyCalls != 1 || synthCalls != 1 {
@@ -3135,13 +3138,13 @@ func TestPlaybackDoesNotRetryAcrossVoicesAfterFFmpegFailure(t *testing.T) {
 	if len(frames) != 0 {
 		t.Fatalf("expected no opus frames after ffmpeg failure, got %d", len(frames))
 	}
-	if disconnectCalls != 1 {
-		t.Fatalf("expected disconnect on terminal ffmpeg failure, got %d", disconnectCalls)
+	if disconnectCalls != 0 {
+		t.Fatalf("expected job-scoped ffmpeg failure to keep the voice connection, got %d disconnects", disconnectCalls)
 	}
 }
 
-func TestTTSPlaybackManagerClearsSessionAndDisconnectsOnFFmpegFailure(t *testing.T) {
-	TestRunTTSPlaybackJobClearsSessionAndDisconnectsOnFFmpegFailure(t)
+func TestTTSPlaybackManagerKeepsSessionConnectedAfterFFmpegFailure(t *testing.T) {
+	TestRunTTSPlaybackJobKeepsSessionConnectedAfterFFmpegFailure(t)
 }
 
 func TestOpusEncoderFFmpegNotFound(t *testing.T) {
@@ -3164,10 +3167,6 @@ func TestOpusEncoderFFmpegTimeout(t *testing.T) {
 	if err == nil {
 		t.Fatal("expected ffmpeg timeout error")
 	}
-}
-
-func TestTTSPlaybackManagerAllowsRecoveryAfterFFmpegFailure(t *testing.T) {
-	TestRunTTSPlaybackJobClearsSessionAndDisconnectsOnFFmpegFailure(t)
 }
 
 func TestTTSPlaybackManagerHandlesConnectFailure(t *testing.T) {
@@ -3293,7 +3292,7 @@ func TestRunTTSPlaybackJobRevalidatesAgainBeforeFirstSend(t *testing.T) {
 	if err := manager.Enqueue(&ttsIngressJob{GuildID: "guild-1", MessageID: "job-1", AuthorID: "author-1", TargetVoiceChannelID: "voice-1", VoiceKey: "kr-default", ConfigGeneration: currentConfig.ConfigGeneration, NormalizedText: "안녕하세요"}); err != nil {
 		t.Fatalf("enqueue returned error: %v", err)
 	}
-	awaitPlaybackSessionClear(t, manager, "guild-1")
+	awaitTTSSessionKeptAfterJobDrop(t, manager, "guild-1", ttsSessionStateConnected)
 
 	if adapter.joinCallCount() != 1 {
 		t.Fatalf("expected one join before revalidation failure, got %d", adapter.joinCallCount())
@@ -3305,8 +3304,8 @@ func TestRunTTSPlaybackJobRevalidatesAgainBeforeFirstSend(t *testing.T) {
 	if len(speakingStates) != 0 {
 		t.Fatalf("expected speaking to stay disabled, got %v", speakingStates)
 	}
-	if disconnectCalls != 1 {
-		t.Fatalf("expected disconnect on failed second revalidation, got %d", disconnectCalls)
+	if disconnectCalls != 0 {
+		t.Fatalf("expected job-scoped second revalidation failure to keep the voice connection, got %d disconnects", disconnectCalls)
 	}
 }
 
@@ -3366,7 +3365,7 @@ func TestRunTTSPlaybackJobDropsWhenAuthorLeftTargetVoiceChannel(t *testing.T) {
 	if err := manager.Enqueue(&ttsIngressJob{GuildID: "guild-1", MessageID: "job-author-left", AuthorID: "author-1", TargetVoiceChannelID: "voice-1", VoiceKey: "kr-default", ConfigGeneration: currentConfig.ConfigGeneration, NormalizedText: "안녕하세요"}); err != nil {
 		t.Fatalf("enqueue returned error: %v", err)
 	}
-	awaitPlaybackSessionClear(t, manager, "guild-1")
+	awaitTTSSessionKeptAfterJobDrop(t, manager, "guild-1", ttsSessionStateIdle)
 
 	if !stdErrors.Is(playbackErr, errTTSPlaybackAuthorLeft) {
 		t.Fatalf("expected author-left drop, got %v", playbackErr)
@@ -3399,7 +3398,7 @@ func TestRunTTSPlaybackJobDropsWhenAuthorMovedOutOfTargetVoiceChannel(t *testing
 	if err := manager.Enqueue(&ttsIngressJob{GuildID: "guild-1", MessageID: "job-author-moved", AuthorID: "author-1", TargetVoiceChannelID: "voice-1", VoiceKey: "kr-default", ConfigGeneration: currentConfig.ConfigGeneration, NormalizedText: "안녕하세요"}); err != nil {
 		t.Fatalf("enqueue returned error: %v", err)
 	}
-	awaitPlaybackSessionClear(t, manager, "guild-1")
+	awaitTTSSessionKeptAfterJobDrop(t, manager, "guild-1", ttsSessionStateIdle)
 
 	if !stdErrors.Is(playbackErr, errTTSPlaybackAuthorMoved) {
 		t.Fatalf("expected author-moved drop, got %v", playbackErr)
@@ -3440,7 +3439,7 @@ func TestRunTTSPlaybackJobDropsWhenTargetVoiceChannelIsStageChannel(t *testing.T
 	if err := manager.Enqueue(&ttsIngressJob{GuildID: "guild-1", MessageID: "job-stage-channel", AuthorID: "author-1", TargetVoiceChannelID: "stage-1", VoiceKey: "kr-default", ConfigGeneration: currentConfig.ConfigGeneration, NormalizedText: "안녕하세요"}); err != nil {
 		t.Fatalf("enqueue returned error: %v", err)
 	}
-	awaitPlaybackSessionClear(t, manager, "guild-1")
+	awaitTTSSessionKeptAfterJobDrop(t, manager, "guild-1", ttsSessionStateIdle)
 
 	if !stdErrors.Is(playbackErr, errTTSPlaybackAuthorUnavailable) {
 		t.Fatalf("expected stage-channel drop, got %v", playbackErr)

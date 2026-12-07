@@ -3,6 +3,7 @@ package config
 
 import (
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -26,6 +27,7 @@ type Config struct {
 	LogLevel                         string
 	DiscordLogLevel                  string
 	Timezone                         string
+	LoadWarnings                     []string
 	TTSSynthBaseURL                  string
 	TTSReadyTimeout                  time.Duration
 	TTSSynthTimeout                  time.Duration
@@ -46,8 +48,27 @@ type Config struct {
 
 // DatabaseDSN returns the PostgreSQL connection string.
 func (c *Config) DatabaseDSN() string {
-	return fmt.Sprintf("host=%s port=%s user=%s password=%s dbname=%s sslmode=%s",
-		c.DatabaseHost, c.DatabasePort, c.DatabaseUser, c.DatabasePassword, c.DatabaseName, c.DatabaseSSLMode)
+	dsn := url.URL{Scheme: "postgres", Path: "/"}
+	if c.DatabasePassword != "" {
+		dsn.User = url.UserPassword(c.DatabaseUser, c.DatabasePassword)
+	} else if c.DatabaseUser != "" {
+		dsn.User = url.User(c.DatabaseUser)
+	}
+
+	params := url.Values{}
+	for name, value := range map[string]string{
+		"host":    c.DatabaseHost,
+		"port":    c.DatabasePort,
+		"dbname":  c.DatabaseName,
+		"sslmode": c.DatabaseSSLMode,
+	} {
+		if value != "" {
+			params.Set(name, value)
+		}
+	}
+	dsn.RawQuery = params.Encode()
+
+	return dsn.String()
 }
 
 // Load reads configuration from .env files and environment variables.
@@ -142,26 +163,28 @@ func Load() (*Config, error) {
 		ttsSynthBaseURL = "http://localhost:8080"
 	}
 
-	ttsReadyTimeout, err := loadDurationEnv("TTS_READY_TIMEOUT", 60*time.Second)
+	var loadWarnings []string
+
+	ttsReadyTimeout, err := loadPositiveDurationEnv("TTS_READY_TIMEOUT", 60*time.Second, &loadWarnings)
 	if err != nil {
 		return nil, err
 	}
 
-	ttsSynthTimeout, err := loadDurationEnv("TTS_SYNTH_TIMEOUT", 30*time.Second)
+	ttsSynthTimeout, err := loadPositiveDurationEnv("TTS_SYNTH_TIMEOUT", 30*time.Second, &loadWarnings)
 	if err != nil {
 		return nil, err
 	}
 
-	opusEncoderTimeout, err := loadDurationEnv("OPUS_ENCODER_TIMEOUT", 10*time.Second)
+	opusEncoderTimeout, err := loadPositiveDurationEnv("OPUS_ENCODER_TIMEOUT", 10*time.Second, &loadWarnings)
 	if err != nil {
 		return nil, err
 	}
 
-	ttsPlaybackIdleTimeout, err := loadDurationEnv("TTS_PLAYBACK_IDLE_TIMEOUT", time.Hour)
+	ttsPlaybackIdleTimeout, err := loadPositiveDurationEnv("TTS_PLAYBACK_IDLE_TIMEOUT", time.Hour, &loadWarnings)
 	if err != nil {
 		return nil, err
 	}
-	ttsQueueCapacityPerGuild, err := loadIntEnv("TTS_QUEUE_CAPACITY_PER_GUILD", 32)
+	ttsQueueCapacityPerGuild, err := loadPositiveIntEnv("TTS_QUEUE_CAPACITY_PER_GUILD", 32, &loadWarnings)
 	if err != nil {
 		return nil, err
 	}
@@ -183,7 +206,7 @@ func Load() (*Config, error) {
 		return nil, err
 	}
 
-	ttsDefaultVoiceKey := normalizeConfiguredDefaultVoiceKey(os.Getenv("TTS_DEFAULT_VOICE_KEY"))
+	ttsDefaultVoiceKey := loadDefaultVoiceKeyEnv("TTS_DEFAULT_VOICE_KEY", &loadWarnings)
 
 	return &Config{
 		DiscordToken:                     token,
@@ -197,6 +220,7 @@ func Load() (*Config, error) {
 		LogLevel:                         logLevel,
 		DiscordLogLevel:                  discordLogLevel,
 		Timezone:                         timezone,
+		LoadWarnings:                     loadWarnings,
 		TTSSynthBaseURL:                  ttsSynthBaseURL,
 		TTSReadyTimeout:                  ttsReadyTimeout,
 		TTSSynthTimeout:                  ttsSynthTimeout,
@@ -212,8 +236,8 @@ func Load() (*Config, error) {
 	}, nil
 }
 
-func normalizeConfiguredDefaultVoiceKey(voiceKey string) string {
-	trimmed := strings.TrimSpace(voiceKey)
+func loadDefaultVoiceKeyEnv(key string, warnings *[]string) string {
+	trimmed := strings.TrimSpace(os.Getenv(key))
 	if trimmed == "" {
 		return tts.VoiceKeyEdgeFemale
 	}
@@ -224,7 +248,32 @@ func normalizeConfiguredDefaultVoiceKey(voiceKey string) string {
 		return trimmed
 	}
 
+	*warnings = append(*warnings, fmt.Sprintf("%s=%q is not a known voice key; using default %s", key, trimmed, tts.VoiceKeyEdgeFemale))
 	return tts.VoiceKeyEdgeFemale
+}
+
+func loadPositiveDurationEnv(key string, defaultValue time.Duration, warnings *[]string) (time.Duration, error) {
+	parsed, err := loadDurationEnv(key, defaultValue)
+	if err != nil {
+		return 0, err
+	}
+	if parsed <= 0 {
+		*warnings = append(*warnings, fmt.Sprintf("%s=%s is not a positive duration; using default %s", key, parsed, defaultValue))
+		return defaultValue, nil
+	}
+	return parsed, nil
+}
+
+func loadPositiveIntEnv(key string, defaultValue int, warnings *[]string) (int, error) {
+	parsed, err := loadIntEnv(key, defaultValue)
+	if err != nil {
+		return 0, err
+	}
+	if parsed <= 0 {
+		*warnings = append(*warnings, fmt.Sprintf("%s=%d is not a positive integer; using default %d", key, parsed, defaultValue))
+		return defaultValue, nil
+	}
+	return parsed, nil
 }
 
 func loadDurationEnv(key string, defaultValue time.Duration) (time.Duration, error) {
