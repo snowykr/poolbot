@@ -74,8 +74,7 @@ func (b *Bot) handleMusicURLMessageIngressHandle(handle musicURLMessageHandle) m
 		return musicURLIngressResult{reason: "music_channel_mismatch"}
 	}
 	result := musicURLIngressResult{consumed: true, reason: "consumed"}
-	voiceChannelID := b.currentMusicUserVoiceChannelID(guildID, userID)
-	if voiceChannelID == "" {
+	if b.currentMusicUserVoiceChannelID(guildID, userID) == "" {
 		b.rejectMusicURLMessageInBackground(guildID, channelID, messageID, userID, "missing_voice", errMusicUserVoiceChannelRequired)
 		return result
 	}
@@ -87,7 +86,7 @@ func (b *Bot) handleMusicURLMessageIngressHandle(handle musicURLMessageHandle) m
 	defer slot.cancelUnlessStarted()
 	slot.start(musicGuildWork{
 		run: func(ctx context.Context) {
-			b.addMusicTrackFromURLMessage(ctx, guildID, channelID, messageID, userID, voiceChannelID, query)
+			b.addMusicTrackFromURLMessage(ctx, guildID, channelID, messageID, userID, query)
 		},
 		abandoned: func(reason error) {
 			if errors.Is(reason, errMusicRequestFailed) {
@@ -120,9 +119,15 @@ func (b *Bot) rejectMusicURLMessage(guildID, channelID, messageID, userID, outco
 	b.notifyMusicURLIngressFailure(guildID, channelID, messageID, userID, reason)
 }
 
-func (b *Bot) addMusicTrackFromURLMessage(requestCtx context.Context, guildID, channelID, messageID, userID, voiceChannelID, query string) {
+func (b *Bot) addMusicTrackFromURLMessage(requestCtx context.Context, guildID, channelID, messageID, userID, query string) {
 	defer b.deleteConsumedMusicURLMessage(guildID, channelID, messageID, userID)
 
+	voiceChannelID := b.currentMusicUserVoiceChannelID(guildID, userID)
+	if voiceChannelID == "" {
+		logger.Warn("event=%q action=%q outcome=%q guild_id=%q channel_id=%q message_id=%q user_id=%q", "music_url_ingress", "add_track", "missing_voice", guildID, channelID, messageID, userID)
+		b.notifyMusicURLIngressFailure(guildID, channelID, messageID, userID, errMusicUserVoiceChannelRequired)
+		return
+	}
 	ctx, cancel := context.WithTimeout(requestCtx, musicMetadataTimeout)
 	defer cancel()
 	_, err := b.addMusicTrack(ctx, musicAddTrackRequest{

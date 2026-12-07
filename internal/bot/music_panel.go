@@ -618,9 +618,8 @@ func (b *Bot) handleMusicPanelModalSubmit(handle commandInteractionHandle, data 
 	}
 	panelMessageID := strings.TrimSpace(*config.PanelMessageID)
 	userID := handle.guildMemberUserID()
-	voiceChannelID := b.currentMusicUserVoiceChannelID(handle.guildID, userID)
-	if voiceChannelID == "" {
-		_ = handle.respondDiscordMessageSpec(discordMessageSpec{Embeds: []discordEmbedSpec{{Title: "❌ 오류", Description: musicPanelMissingVoiceMessage, Color: musicCommandErrorColor}}, Ephemeral: true}, commandInteractionResponseCreateMessage)
+	if b.currentMusicUserVoiceChannelID(handle.guildID, userID) == "" {
+		_ = handle.respondDiscordMessageSpec(musicPanelMissingVoiceMessageSpec(), commandInteractionResponseCreateMessage)
 		return
 	}
 	slot, reserved := b.reserveMusicGuildWork(handle.guildID)
@@ -646,7 +645,7 @@ func (b *Bot) handleMusicPanelModalSubmit(handle commandInteractionHandle, data 
 	}
 	slot.start(musicGuildWork{
 		run: func(ctx context.Context) {
-			b.addMusicTrackFromPanelModal(ctx, handle, data, userID, voiceChannelID, query)
+			b.addMusicTrackFromPanelModal(ctx, handle, data, userID, query)
 		},
 		abandoned: func(reason error) { b.followUpMusicPanelAbandoned("url_add_abandoned", handle, nil, reason) },
 	})
@@ -669,7 +668,18 @@ func (b *Bot) followUpMusicPanelAbandoned(action string, handle commandInteracti
 	}
 }
 
-func (b *Bot) addMusicTrackFromPanelModal(requestCtx context.Context, handle commandInteractionHandle, data musicPanelModalData, userID, voiceChannelID, query string) {
+func musicPanelMissingVoiceMessageSpec() discordMessageSpec {
+	return discordMessageSpec{Embeds: []discordEmbedSpec{{Title: "❌ 오류", Description: musicPanelMissingVoiceMessage, Color: musicCommandErrorColor}}, Ephemeral: true}
+}
+
+func (b *Bot) addMusicTrackFromPanelModal(requestCtx context.Context, handle commandInteractionHandle, data musicPanelModalData, userID, query string) {
+	voiceChannelID := b.currentMusicUserVoiceChannelID(handle.guildID, userID)
+	if voiceChannelID == "" {
+		if _, sendErr := b.sendOrUpdateMusicPanelUserEphemeral(handle, data.MessageID, musicPanelMissingVoiceMessageSpec().toCommandMessageSpec()); sendErr != nil {
+			b.logMusicPanelInteractionFailure("url_add_missing_voice_ephemeral", handle, nil, sendErr)
+		}
+		return
+	}
 	ctx, cancel := context.WithTimeout(requestCtx, musicMetadataTimeout)
 	defer cancel()
 	playbackResultGate := &musicPanelPlaybackResultGate{}
@@ -969,10 +979,9 @@ func (b *Bot) handleMusicPanelSearchConfirm(handle commandInteractionHandle, dat
 		return
 	}
 	userID := handle.guildMemberUserID()
-	voiceChannelID := b.currentMusicUserVoiceChannelID(handle.guildID, userID)
-	if voiceChannelID == "" {
+	if b.currentMusicUserVoiceChannelID(handle.guildID, userID) == "" {
 		b.discardMusicPanelSearchSession(session.id)
-		_ = handle.respondDiscordMessageSpec(discordMessageSpec{Embeds: []discordEmbedSpec{{Title: "❌ 오류", Description: musicPanelMissingVoiceMessage, Color: musicCommandErrorColor}}, Ephemeral: true}, commandInteractionResponseUpdateMessage)
+		_ = handle.respondDiscordMessageSpec(musicPanelMissingVoiceMessageSpec(), commandInteractionResponseUpdateMessage)
 		return
 	}
 	selected := session.results[session.selectedIndex]
@@ -993,7 +1002,7 @@ func (b *Bot) handleMusicPanelSearchConfirm(handle commandInteractionHandle, dat
 	}
 	slot.start(musicGuildWork{
 		run: func(ctx context.Context) {
-			b.enqueueMusicPanelSearchSelection(ctx, handle, session, userID, voiceChannelID, selected)
+			b.enqueueMusicPanelSearchSelection(ctx, handle, session, userID, selected)
 		},
 		abandoned: func(reason error) {
 			if _, err := handle.updateOriginalResponse(musicPanelAbandonedMessageSpec(reason)); err != nil {
@@ -1003,7 +1012,14 @@ func (b *Bot) handleMusicPanelSearchConfirm(handle commandInteractionHandle, dat
 	})
 }
 
-func (b *Bot) enqueueMusicPanelSearchSelection(requestCtx context.Context, handle commandInteractionHandle, session *musicPanelSearchSession, userID, voiceChannelID string, selected music.Track) {
+func (b *Bot) enqueueMusicPanelSearchSelection(requestCtx context.Context, handle commandInteractionHandle, session *musicPanelSearchSession, userID string, selected music.Track) {
+	voiceChannelID := b.currentMusicUserVoiceChannelID(handle.guildID, userID)
+	if voiceChannelID == "" {
+		if _, updateErr := handle.updateOriginalResponse(musicPanelMissingVoiceMessageSpec()); updateErr != nil {
+			b.logMusicPanelInteractionFailure("confirm_missing_voice_update", handle, session, updateErr)
+		}
+		return
+	}
 	playbackResultGate := &musicPanelPlaybackResultGate{}
 	track, err := b.enqueueResolvedMusicTrack(musicAddResolvedTrackRequest{
 		GuildID:        handle.guildID,
