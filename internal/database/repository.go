@@ -127,8 +127,13 @@ func (d *Database) ReplaceChannelConfig(ctx context.Context, config *models.Chan
 
 	option := strings.TrimSpace(strings.ToLower(config.Option))
 	normalizedNow := normalizeLastActivityTimestamp(now)
+	tx, err := d.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("begin channel config replacement: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
 	if !config.Enabled || option == "off" {
-		if _, err := d.db.ExecContext(ctx,
+		if _, err := tx.ExecContext(ctx,
 			`DELETE FROM channels WHERE guild_id = $1 AND channel_id = $2`,
 			config.GuildID,
 			config.ChannelID,
@@ -136,7 +141,7 @@ func (d *Database) ReplaceChannelConfig(ctx context.Context, config *models.Chan
 			return fmt.Errorf("failed to replace channel config: %w", err)
 		}
 
-		return nil
+		return tx.Commit()
 	}
 
 	var lastActivity *time.Time
@@ -174,7 +179,7 @@ func (d *Database) ReplaceChannelConfig(ctx context.Context, config *models.Chan
 	`
 
 	var generation int64
-	if err := d.db.QueryRowContext(ctx, query,
+	if err := tx.QueryRowContext(ctx, query,
 		config.GuildID,
 		config.ChannelID,
 		true,
@@ -185,6 +190,9 @@ func (d *Database) ReplaceChannelConfig(ctx context.Context, config *models.Chan
 		return fmt.Errorf("failed to replace channel config: %w", err)
 	}
 
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit channel config replacement: %w", err)
+	}
 	config.ConfigGeneration = int64Ptr(generation)
 
 	return nil

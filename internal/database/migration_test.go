@@ -1,25 +1,18 @@
 package database
 
 import (
-	"crypto/rand"
 	"database/sql"
-	"encoding/hex"
-	"fmt"
-	"os/exec"
 	"strings"
 	"testing"
 	"time"
 
-	_ "github.com/jackc/pgx/v5/stdlib"
 	"poolbot/internal/models"
 )
 
 func TestMigratePeriodicToInactive(t *testing.T) {
-	tc := newPostgresTestContainer(t)
-	legacyDB := tc.open(t)
-	defer func() {
-		_ = legacyDB.Close()
-	}()
+	t.Parallel()
+	target := newEmptyTestDatabase(t)
+	legacyDB := target.open(t)
 
 	applyEmbeddedMigration(t, legacyDB, "migrations/001_initial_schema.sql")
 	createSchemaMigrationsTable(t, legacyDB)
@@ -32,17 +25,12 @@ func TestMigratePeriodicToInactive(t *testing.T) {
 		t.Fatalf("failed to insert legacy channel config: %v", err)
 	}
 
-	db, err := New(tc.dsn)
-	if err != nil {
-		t.Fatalf("failed to open database wrapper: %v", err)
-	}
-	defer func() {
-		_ = db.Close()
-	}()
+	db := target.connect(t)
 
 	if err := db.Migrate(); err != nil {
 		t.Fatalf("Migrate returned error: %v", err)
 	}
+	assertRecordedMigrationChecksumsMatchEmbeddedFiles(t, db.DB())
 
 	var option string
 	if err := db.DB().QueryRow(`
@@ -64,11 +52,9 @@ func TestMigratePeriodicToInactive(t *testing.T) {
 }
 
 func TestMigratePeriodicToInactiveNormalizesCaseAndWhitespace(t *testing.T) {
-	tc := newPostgresTestContainer(t)
-	legacyDB := tc.open(t)
-	defer func() {
-		_ = legacyDB.Close()
-	}()
+	t.Parallel()
+	target := newEmptyTestDatabase(t)
+	legacyDB := target.open(t)
 
 	applyEmbeddedMigration(t, legacyDB, "migrations/001_initial_schema.sql")
 	createSchemaMigrationsTable(t, legacyDB)
@@ -81,17 +67,12 @@ func TestMigratePeriodicToInactiveNormalizesCaseAndWhitespace(t *testing.T) {
 		t.Fatalf("failed to insert legacy channel config: %v", err)
 	}
 
-	db, err := New(tc.dsn)
-	if err != nil {
-		t.Fatalf("failed to open database wrapper: %v", err)
-	}
-	defer func() {
-		_ = db.Close()
-	}()
+	db := target.connect(t)
 
 	if err := db.Migrate(); err != nil {
 		t.Fatalf("Migrate returned error: %v", err)
 	}
+	assertRecordedMigrationChecksumsMatchEmbeddedFiles(t, db.DB())
 
 	var option string
 	if err := db.DB().QueryRow(`
@@ -106,18 +87,8 @@ func TestMigratePeriodicToInactiveNormalizesCaseAndWhitespace(t *testing.T) {
 }
 
 func TestMigrationsApplyCanonicalCleanupDefault(t *testing.T) {
-	tc := newPostgresTestContainer(t)
-	db, err := New(tc.dsn)
-	if err != nil {
-		t.Fatalf("failed to open database wrapper: %v", err)
-	}
-	defer func() {
-		_ = db.Close()
-	}()
-
-	if err := db.Migrate(); err != nil {
-		t.Fatalf("Migrate returned error: %v", err)
-	}
+	t.Parallel()
+	db := newTestDatabase(t)
 
 	if _, err := db.DB().Exec(`
 		INSERT INTO channels (guild_id, channel_id)
@@ -145,11 +116,9 @@ func TestMigrationsApplyCanonicalCleanupDefault(t *testing.T) {
 }
 
 func TestMigrateAddsAndBackfillsChannelConfigGeneration(t *testing.T) {
-	tc := newPostgresTestContainer(t)
-	legacyDB := tc.open(t)
-	defer func() {
-		_ = legacyDB.Close()
-	}()
+	t.Parallel()
+	target := newEmptyTestDatabase(t)
+	legacyDB := target.open(t)
 
 	applyEmbeddedMigration(t, legacyDB, "migrations/001_initial_schema.sql")
 	applyEmbeddedMigration(t, legacyDB, "migrations/002_add_tts_tables.sql")
@@ -166,17 +135,12 @@ func TestMigrateAddsAndBackfillsChannelConfigGeneration(t *testing.T) {
 		t.Fatalf("failed to insert pre-004 channel config: %v", err)
 	}
 
-	db, err := New(tc.dsn)
-	if err != nil {
-		t.Fatalf("failed to open database wrapper: %v", err)
-	}
-	defer func() {
-		_ = db.Close()
-	}()
+	db := target.connect(t)
 
 	if err := db.Migrate(); err != nil {
 		t.Fatalf("Migrate returned error: %v", err)
 	}
+	assertRecordedMigrationChecksumsMatchEmbeddedFiles(t, db.DB())
 
 	var configGeneration int64
 	if err := db.DB().QueryRow(`
@@ -216,18 +180,8 @@ func TestMigrateAddsAndBackfillsChannelConfigGeneration(t *testing.T) {
 }
 
 func TestMessageExpiryMigrationCreatesSchema(t *testing.T) {
-	tc := newPostgresTestContainer(t)
-	db, err := New(tc.dsn)
-	if err != nil {
-		t.Fatalf("failed to open database wrapper: %v", err)
-	}
-	defer func() {
-		_ = db.Close()
-	}()
-
-	if err := db.Migrate(); err != nil {
-		t.Fatalf("Migrate returned error: %v", err)
-	}
+	t.Parallel()
+	db := newTestDatabase(t)
 
 	rows, err := db.DB().Query(`
 		SELECT column_name
@@ -289,18 +243,8 @@ func TestMessageExpiryMigrationCreatesSchema(t *testing.T) {
 }
 
 func TestMessageExpiryIndexMigrationCreatesPlannedIndexes(t *testing.T) {
-	tc := newPostgresTestContainer(t)
-	db, err := New(tc.dsn)
-	if err != nil {
-		t.Fatalf("failed to open database wrapper: %v", err)
-	}
-	defer func() {
-		_ = db.Close()
-	}()
-
-	if err := db.Migrate(); err != nil {
-		t.Fatalf("Migrate returned error: %v", err)
-	}
+	t.Parallel()
+	db := newTestDatabase(t)
 
 	indexDefs := map[string]string{}
 	rows, err := db.DB().Query(`
@@ -340,18 +284,8 @@ func TestMessageExpiryIndexMigrationCreatesPlannedIndexes(t *testing.T) {
 }
 
 func TestMessageExpiryDeletingStateMigrationAllowsAuthorizedDeleteState(t *testing.T) {
-	tc := newPostgresTestContainer(t)
-	db, err := New(tc.dsn)
-	if err != nil {
-		t.Fatalf("failed to open database wrapper: %v", err)
-	}
-	defer func() {
-		_ = db.Close()
-	}()
-
-	if err := db.Migrate(); err != nil {
-		t.Fatalf("Migrate returned error: %v", err)
-	}
+	t.Parallel()
+	db := newTestDatabase(t)
 
 	createdAt := time.Date(2026, time.March, 28, 12, 0, 0, 0, time.UTC)
 	leaseUntil := createdAt.Add(2 * time.Minute)
@@ -367,18 +301,8 @@ func TestMessageExpiryDeletingStateMigrationAllowsAuthorizedDeleteState(t *testi
 }
 
 func TestMessageExpirySourceMigrationAllowsMusicURLNotice(t *testing.T) {
-	tc := newPostgresTestContainer(t)
-	db, err := New(tc.dsn)
-	if err != nil {
-		t.Fatalf("failed to open database wrapper: %v", err)
-	}
-	defer func() {
-		_ = db.Close()
-	}()
-
-	if err := db.Migrate(); err != nil {
-		t.Fatalf("Migrate returned error: %v", err)
-	}
+	t.Parallel()
+	db := newTestDatabase(t)
 
 	createdAt := time.Date(2026, time.July, 7, 9, 45, 0, 0, time.UTC)
 	if _, err := db.DB().Exec(`
@@ -393,18 +317,8 @@ func TestMessageExpirySourceMigrationAllowsMusicURLNotice(t *testing.T) {
 }
 
 func TestMessageExpiryUniqueMessageID(t *testing.T) {
-	tc := newPostgresTestContainer(t)
-	db, err := New(tc.dsn)
-	if err != nil {
-		t.Fatalf("failed to open database wrapper: %v", err)
-	}
-	defer func() {
-		_ = db.Close()
-	}()
-
-	if err := db.Migrate(); err != nil {
-		t.Fatalf("Migrate returned error: %v", err)
-	}
+	t.Parallel()
+	db := newTestDatabase(t)
 
 	createdAt := time.Date(2026, time.March, 28, 12, 0, 0, 0, time.UTC)
 	if _, err := db.DB().Exec(`
@@ -415,7 +329,7 @@ func TestMessageExpiryUniqueMessageID(t *testing.T) {
 		t.Fatalf("failed to insert first message expiry row: %v", err)
 	}
 
-	_, err = db.DB().Exec(`
+	_, err := db.DB().Exec(`
 		INSERT INTO message_expiries (
 			guild_id, channel_id, message_id, source, created_at, expires_at, available_at, config_generation
 		) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
@@ -429,18 +343,8 @@ func TestMessageExpiryUniqueMessageID(t *testing.T) {
 }
 
 func TestMigrateApplies008TTSAccessConfig(t *testing.T) {
-	tc := newPostgresTestContainer(t)
-	db, err := New(tc.dsn)
-	if err != nil {
-		t.Fatalf("failed to open database wrapper: %v", err)
-	}
-	defer func() {
-		_ = db.Close()
-	}()
-
-	if err := db.Migrate(); err != nil {
-		t.Fatalf("Migrate returned error: %v", err)
-	}
+	t.Parallel()
+	db := newTestDatabase(t)
 
 	applyEmbeddedMigration(t, db.DB(), "migrations/008_add_tts_access_config_and_role_grants.sql")
 
@@ -495,11 +399,9 @@ func TestMigrateApplies008TTSAccessConfig(t *testing.T) {
 }
 
 func TestMigratePreservesLatestLegacyTTSChannelPerGuild(t *testing.T) {
-	tc := newPostgresTestContainer(t)
-	legacyDB := tc.open(t)
-	defer func() {
-		_ = legacyDB.Close()
-	}()
+	t.Parallel()
+	target := newEmptyTestDatabase(t)
+	legacyDB := target.open(t)
 
 	applyEmbeddedMigration(t, legacyDB, "migrations/001_initial_schema.sql")
 	applyEmbeddedMigration(t, legacyDB, "migrations/002_add_tts_tables.sql")
@@ -513,17 +415,12 @@ func TestMigratePreservesLatestLegacyTTSChannelPerGuild(t *testing.T) {
 	insertLegacyTTSChannel(t, legacyDB, "guild-b", "channel-first", baseTime.Add(-30*time.Minute), baseTime)
 	winningID := insertLegacyTTSChannel(t, legacyDB, "guild-b", "channel-winning", baseTime.Add(-15*time.Minute), baseTime)
 
-	db, err := New(tc.dsn)
-	if err != nil {
-		t.Fatalf("failed to open database wrapper: %v", err)
-	}
-	defer func() {
-		_ = db.Close()
-	}()
+	db := target.connect(t)
 
 	if err := db.Migrate(); err != nil {
 		t.Fatalf("Migrate returned error: %v", err)
 	}
+	assertRecordedMigrationChecksumsMatchEmbeddedFiles(t, db.DB())
 
 	assertExactRowCount(t, db.DB(), `SELECT COUNT(*) FROM tts_channels WHERE guild_id = 'guild-a'`, 1)
 	assertExactRowCount(t, db.DB(), `SELECT COUNT(*) FROM tts_channels WHERE guild_id = 'guild-b'`, 1)
@@ -569,11 +466,9 @@ func TestMigratePreservesLatestLegacyTTSChannelPerGuild(t *testing.T) {
 }
 
 func TestMigrateAddsTTSRoleGrantStateWithTrackedDefault(t *testing.T) {
-	tc := newPostgresTestContainer(t)
-	legacyDB := tc.open(t)
-	defer func() {
-		_ = legacyDB.Close()
-	}()
+	t.Parallel()
+	target := newEmptyTestDatabase(t)
+	legacyDB := target.open(t)
 
 	applyEmbeddedMigration(t, legacyDB, "migrations/001_initial_schema.sql")
 	applyEmbeddedMigration(t, legacyDB, "migrations/002_add_tts_tables.sql")
@@ -600,17 +495,12 @@ func TestMigrateAddsTTSRoleGrantStateWithTrackedDefault(t *testing.T) {
 		t.Fatalf("failed to insert pre-009 tts_role_grants row: %v", err)
 	}
 
-	db, err := New(tc.dsn)
-	if err != nil {
-		t.Fatalf("failed to open database wrapper: %v", err)
-	}
-	defer func() {
-		_ = db.Close()
-	}()
+	db := target.connect(t)
 
 	if err := db.Migrate(); err != nil {
 		t.Fatalf("Migrate returned error: %v", err)
 	}
+	assertRecordedMigrationChecksumsMatchEmbeddedFiles(t, db.DB())
 
 	grantColumns := loadColumnMetadataByName(t, db.DB(), "tts_role_grants")
 	assertColumnNullable(t, grantColumns, "state", false)
@@ -638,11 +528,9 @@ func TestMigrateAddsTTSRoleGrantStateWithTrackedDefault(t *testing.T) {
 }
 
 func TestMigrateMovesLegacyBotRoleIDToExternalBotUserID(t *testing.T) {
-	tc := newPostgresTestContainer(t)
-	legacyDB := tc.open(t)
-	defer func() {
-		_ = legacyDB.Close()
-	}()
+	t.Parallel()
+	target := newEmptyTestDatabase(t)
+	legacyDB := target.open(t)
 
 	applyEmbeddedMigration(t, legacyDB, "migrations/001_initial_schema.sql")
 	applyEmbeddedMigration(t, legacyDB, "migrations/002_add_tts_tables.sql")
@@ -674,17 +562,12 @@ func TestMigrateMovesLegacyBotRoleIDToExternalBotUserID(t *testing.T) {
 		t.Fatalf("failed to insert pre-010 legacy TTS row: %v", err)
 	}
 
-	db, err := New(tc.dsn)
-	if err != nil {
-		t.Fatalf("failed to open database wrapper: %v", err)
-	}
-	defer func() {
-		_ = db.Close()
-	}()
+	db := target.connect(t)
 
 	if err := db.Migrate(); err != nil {
 		t.Fatalf("Migrate returned error: %v", err)
 	}
+	assertRecordedMigrationChecksumsMatchEmbeddedFiles(t, db.DB())
 
 	var externalBotUserID sql.NullString
 	var chatRoleID sql.NullString
@@ -723,18 +606,8 @@ func TestMigrateMovesLegacyBotRoleIDToExternalBotUserID(t *testing.T) {
 }
 
 func TestMigrateEnforcesDistinctExternalBotUserAndChatRoleIDs(t *testing.T) {
-	tc := newPostgresTestContainer(t)
-	db, err := New(tc.dsn)
-	if err != nil {
-		t.Fatalf("failed to open database wrapper: %v", err)
-	}
-	defer func() {
-		_ = db.Close()
-	}()
-
-	if err := db.Migrate(); err != nil {
-		t.Fatalf("Migrate returned error: %v", err)
-	}
+	t.Parallel()
+	db := newTestDatabase(t)
 
 	if _, err := db.DB().Exec(`
 		INSERT INTO tts_channels (guild_id, external_tts_bot_user_id, chat_role_id, enabled)
@@ -745,11 +618,9 @@ func TestMigrateEnforcesDistinctExternalBotUserAndChatRoleIDs(t *testing.T) {
 }
 
 func TestMigrateAllowsUnconfirmedTTSRoleGrantState(t *testing.T) {
-	tc := newPostgresTestContainer(t)
-	legacyDB := tc.open(t)
-	defer func() {
-		_ = legacyDB.Close()
-	}()
+	t.Parallel()
+	target := newEmptyTestDatabase(t)
+	legacyDB := target.open(t)
 
 	applyEmbeddedMigration(t, legacyDB, "migrations/001_initial_schema.sql")
 	applyEmbeddedMigration(t, legacyDB, "migrations/002_add_tts_tables.sql")
@@ -767,17 +638,12 @@ func TestMigrateAllowsUnconfirmedTTSRoleGrantState(t *testing.T) {
 		markMigrationAppliedForTest(t, legacyDB, version+1)
 	}
 
-	db, err := New(tc.dsn)
-	if err != nil {
-		t.Fatalf("failed to open database wrapper: %v", err)
-	}
-	defer func() {
-		_ = db.Close()
-	}()
+	db := target.connect(t)
 
 	if err := db.Migrate(); err != nil {
 		t.Fatalf("Migrate returned error: %v", err)
 	}
+	assertRecordedMigrationChecksumsMatchEmbeddedFiles(t, db.DB())
 
 	if _, err := db.DB().Exec(`
 		INSERT INTO tts_role_grants (guild_id, user_id, role_id, state)
@@ -790,18 +656,8 @@ func TestMigrateAllowsUnconfirmedTTSRoleGrantState(t *testing.T) {
 }
 
 func TestMigrateAllowsAppliedUnconfirmedTTSRoleGrantState(t *testing.T) {
-	tc := newPostgresTestContainer(t)
-	db, err := New(tc.dsn)
-	if err != nil {
-		t.Fatalf("failed to open database wrapper: %v", err)
-	}
-	defer func() {
-		_ = db.Close()
-	}()
-
-	if err := db.Migrate(); err != nil {
-		t.Fatalf("Migrate returned error: %v", err)
-	}
+	t.Parallel()
+	db := newTestDatabase(t)
 
 	if _, err := db.DB().Exec(`
 		INSERT INTO tts_role_grants (guild_id, user_id, role_id, state)
@@ -814,18 +670,8 @@ func TestMigrateAllowsAppliedUnconfirmedTTSRoleGrantState(t *testing.T) {
 }
 
 func TestMigrateAllowsIntentOnlyTTSRoleGrantState(t *testing.T) {
-	tc := newPostgresTestContainer(t)
-	db, err := New(tc.dsn)
-	if err != nil {
-		t.Fatalf("failed to open database wrapper: %v", err)
-	}
-	defer func() {
-		_ = db.Close()
-	}()
-
-	if err := db.Migrate(); err != nil {
-		t.Fatalf("Migrate returned error: %v", err)
-	}
+	t.Parallel()
+	db := newTestDatabase(t)
 
 	if _, err := db.DB().Exec(`
 		INSERT INTO tts_role_grants (guild_id, user_id, role_id, state)
@@ -838,16 +684,8 @@ func TestMigrateAllowsIntentOnlyTTSRoleGrantState(t *testing.T) {
 }
 
 func TestMigrateCreatesTTSRoleGrantRecoveriesTable(t *testing.T) {
-	tc := newPostgresTestContainer(t)
-	db, err := New(tc.dsn)
-	if err != nil {
-		t.Fatalf("failed to open database wrapper: %v", err)
-	}
-	defer func() { _ = db.Close() }()
-
-	if err := db.Migrate(); err != nil {
-		t.Fatalf("Migrate returned error: %v", err)
-	}
+	t.Parallel()
+	db := newTestDatabase(t)
 
 	if _, err := db.DB().Exec(`
 		INSERT INTO tts_role_grant_recoveries (guild_id, user_id, role_id, state)
@@ -860,16 +698,8 @@ func TestMigrateCreatesTTSRoleGrantRecoveriesTable(t *testing.T) {
 }
 
 func TestMigrateCreatesTTSRoleGrantReceiptsTable(t *testing.T) {
-	tc := newPostgresTestContainer(t)
-	db, err := New(tc.dsn)
-	if err != nil {
-		t.Fatalf("failed to open database wrapper: %v", err)
-	}
-	defer func() { _ = db.Close() }()
-
-	if err := db.Migrate(); err != nil {
-		t.Fatalf("Migrate returned error: %v", err)
-	}
+	t.Parallel()
+	db := newTestDatabase(t)
 
 	if _, err := db.DB().Exec(`
 		INSERT INTO tts_role_grant_receipts (guild_id, user_id, role_id, state)
@@ -882,16 +712,8 @@ func TestMigrateCreatesTTSRoleGrantReceiptsTable(t *testing.T) {
 }
 
 func TestMigrateAllowsUnconfirmedTTSRoleGrantFallbackStates(t *testing.T) {
-	tc := newPostgresTestContainer(t)
-	db, err := New(tc.dsn)
-	if err != nil {
-		t.Fatalf("failed to open database wrapper: %v", err)
-	}
-	defer func() { _ = db.Close() }()
-
-	if err := db.Migrate(); err != nil {
-		t.Fatalf("Migrate returned error: %v", err)
-	}
+	t.Parallel()
+	db := newTestDatabase(t)
 
 	if _, err := db.DB().Exec(`
 		INSERT INTO tts_role_grant_recoveries (guild_id, user_id, role_id, state)
@@ -911,11 +733,9 @@ func TestMigrateAllowsUnconfirmedTTSRoleGrantFallbackStates(t *testing.T) {
 }
 
 func TestMigrateRewritesLegacyPendingTTSRoleGrantStateToUnconfirmed(t *testing.T) {
-	tc := newPostgresTestContainer(t)
-	legacyDB := tc.open(t)
-	defer func() {
-		_ = legacyDB.Close()
-	}()
+	t.Parallel()
+	target := newEmptyTestDatabase(t)
+	legacyDB := target.open(t)
 
 	applyEmbeddedMigration(t, legacyDB, "migrations/001_initial_schema.sql")
 	applyEmbeddedMigration(t, legacyDB, "migrations/002_add_tts_tables.sql")
@@ -941,17 +761,12 @@ func TestMigrateRewritesLegacyPendingTTSRoleGrantStateToUnconfirmed(t *testing.T
 		t.Fatalf("failed to seed legacy tts_role_grants rows before migration 013: %v", err)
 	}
 
-	db, err := New(tc.dsn)
-	if err != nil {
-		t.Fatalf("failed to open database wrapper: %v", err)
-	}
-	defer func() {
-		_ = db.Close()
-	}()
+	db := target.connect(t)
 
 	if err := db.Migrate(); err != nil {
 		t.Fatalf("Migrate returned error: %v", err)
 	}
+	assertRecordedMigrationChecksumsMatchEmbeddedFiles(t, db.DB())
 
 	rows, err := db.DB().Query(`
 		SELECT user_id, state
@@ -990,11 +805,9 @@ func TestMigrateRewritesLegacyPendingTTSRoleGrantStateToUnconfirmed(t *testing.T
 }
 
 func TestMigrateClearsConflictingLegacyBotRoleIDBeforeDistinctConstraint(t *testing.T) {
-	tc := newPostgresTestContainer(t)
-	legacyDB := tc.open(t)
-	defer func() {
-		_ = legacyDB.Close()
-	}()
+	t.Parallel()
+	target := newEmptyTestDatabase(t)
+	legacyDB := target.open(t)
 
 	applyEmbeddedMigration(t, legacyDB, "migrations/001_initial_schema.sql")
 	applyEmbeddedMigration(t, legacyDB, "migrations/002_add_tts_tables.sql")
@@ -1026,17 +839,12 @@ func TestMigrateClearsConflictingLegacyBotRoleIDBeforeDistinctConstraint(t *test
 		t.Fatalf("failed to insert conflicting pre-010 legacy TTS row: %v", err)
 	}
 
-	db, err := New(tc.dsn)
-	if err != nil {
-		t.Fatalf("failed to open database wrapper: %v", err)
-	}
-	defer func() {
-		_ = db.Close()
-	}()
+	db := target.connect(t)
 
 	if err := db.Migrate(); err != nil {
 		t.Fatalf("Migrate returned error: %v", err)
 	}
+	assertRecordedMigrationChecksumsMatchEmbeddedFiles(t, db.DB())
 
 	var externalBotUserID sql.NullString
 	var chatRoleID sql.NullString
@@ -1059,11 +867,9 @@ func TestMigrateClearsConflictingLegacyBotRoleIDBeforeDistinctConstraint(t *test
 }
 
 func TestMigrateAddsTTSChannelConfigGenerationForPlaybackSafety(t *testing.T) {
-	tc := newPostgresTestContainer(t)
-	legacyDB := tc.open(t)
-	defer func() {
-		_ = legacyDB.Close()
-	}()
+	t.Parallel()
+	target := newEmptyTestDatabase(t)
+	legacyDB := target.open(t)
 
 	applyEmbeddedMigration(t, legacyDB, "migrations/001_initial_schema.sql")
 	applyEmbeddedMigration(t, legacyDB, "migrations/002_add_tts_tables.sql")
@@ -1090,17 +896,12 @@ func TestMigrateAddsTTSChannelConfigGenerationForPlaybackSafety(t *testing.T) {
 		t.Fatalf("failed to seed pre-014 tts_channels row: %v", err)
 	}
 
-	db, err := New(tc.dsn)
-	if err != nil {
-		t.Fatalf("failed to open database wrapper: %v", err)
-	}
-	defer func() {
-		_ = db.Close()
-	}()
+	db := target.connect(t)
 
 	if err := db.Migrate(); err != nil {
 		t.Fatalf("Migrate returned error: %v", err)
 	}
+	assertRecordedMigrationChecksumsMatchEmbeddedFiles(t, db.DB())
 
 	columns := loadColumnMetadataByName(t, db.DB(), "tts_channels")
 	assertColumnNullable(t, columns, "config_generation", false)
@@ -1153,11 +954,9 @@ func TestMigrateAddsTTSChannelConfigGenerationForPlaybackSafety(t *testing.T) {
 }
 
 func TestMigrateReplacesLegacyTTSUserVoiceWithVoiceKey(t *testing.T) {
-	tc := newPostgresTestContainer(t)
-	legacyDB := tc.open(t)
-	defer func() {
-		_ = legacyDB.Close()
-	}()
+	t.Parallel()
+	target := newEmptyTestDatabase(t)
+	legacyDB := target.open(t)
 
 	applyEmbeddedMigration(t, legacyDB, "migrations/001_initial_schema.sql")
 	applyEmbeddedMigration(t, legacyDB, "migrations/002_add_tts_tables.sql")
@@ -1190,17 +989,12 @@ func TestMigrateReplacesLegacyTTSUserVoiceWithVoiceKey(t *testing.T) {
 		t.Fatalf("failed to seed pre-015 tts_user_voices rows: %v", err)
 	}
 
-	db, err := New(tc.dsn)
-	if err != nil {
-		t.Fatalf("failed to open database wrapper: %v", err)
-	}
-	defer func() {
-		_ = db.Close()
-	}()
+	db := target.connect(t)
 
 	if err := db.Migrate(); err != nil {
 		t.Fatalf("Migrate returned error: %v", err)
 	}
+	assertRecordedMigrationChecksumsMatchEmbeddedFiles(t, db.DB())
 
 	columns := loadColumnMetadataByName(t, db.DB(), "tts_user_voices")
 	assertColumnNullable(t, columns, "voice_key", false)
@@ -1284,18 +1078,13 @@ func TestMigrateReplacesLegacyTTSUserVoiceWithVoiceKey(t *testing.T) {
 }
 
 func TestMigrateAllowsCurrentMigration23HistoryOnRestart(t *testing.T) {
-	tc := newPostgresTestContainer(t)
-	db, err := New(tc.dsn)
-	if err != nil {
-		t.Fatalf("failed to open database wrapper: %v", err)
-	}
-	defer func() {
-		_ = db.Close()
-	}()
+	t.Parallel()
+	db := newEmptyTestDatabase(t).connect(t)
 
 	if err := db.Migrate(); err != nil {
 		t.Fatalf("initial Migrate returned error: %v", err)
 	}
+	assertRecordedMigrationChecksumsMatchEmbeddedFiles(t, db.DB())
 	assertMigrationApplied(t, db.DB(), 21)
 	assertMigrationApplied(t, db.DB(), 22)
 	assertMigrationApplied(t, db.DB(), 23)
@@ -1303,6 +1092,7 @@ func TestMigrateAllowsCurrentMigration23HistoryOnRestart(t *testing.T) {
 	if err := db.Migrate(); err != nil {
 		t.Fatalf("second Migrate after current migration 23 returned error: %v", err)
 	}
+	assertRecordedMigrationChecksumsMatchEmbeddedFiles(t, db.DB())
 	channelColumns := loadColumnMetadataByName(t, db.DB(), "music_channels")
 	for _, column := range []string{"channel_id", "panel_message_id", "panel_repost_after"} {
 		if _, ok := channelColumns[column]; !ok {
@@ -1312,11 +1102,9 @@ func TestMigrateAllowsCurrentMigration23HistoryOnRestart(t *testing.T) {
 }
 
 func TestMigrateAppliesCurrentMigrationsToVersion21History(t *testing.T) {
-	tc := newPostgresTestContainer(t)
-	legacyDB := tc.open(t)
-	defer func() {
-		_ = legacyDB.Close()
-	}()
+	t.Parallel()
+	target := newEmptyTestDatabase(t)
+	legacyDB := target.open(t)
 
 	migrationFiles := []string{
 		"migrations/001_initial_schema.sql",
@@ -1352,17 +1140,12 @@ func TestMigrateAppliesCurrentMigrationsToVersion21History(t *testing.T) {
 		t.Fatalf("failed to insert migration 21 music channel row: %v", err)
 	}
 
-	db, err := New(tc.dsn)
-	if err != nil {
-		t.Fatalf("failed to open database wrapper: %v", err)
-	}
-	defer func() {
-		_ = db.Close()
-	}()
+	db := target.connect(t)
 
 	if err := db.Migrate(); err != nil {
 		t.Fatalf("Migrate returned error for version 21 history: %v", err)
 	}
+	assertRecordedMigrationChecksumsMatchEmbeddedFiles(t, db.DB())
 	assertMigrationApplied(t, db.DB(), 22)
 	assertMigrationApplied(t, db.DB(), 23)
 
@@ -1423,25 +1206,17 @@ func TestMigrateRejectsVersion21HistoryWithoutCurrentMusicChannelsSchema(t *test
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			container := newPostgresTestContainer(t)
-			legacyDB := container.open(t)
-			defer func() {
-				_ = legacyDB.Close()
-			}()
+			t.Parallel()
+			target := newEmptyTestDatabase(t)
+			legacyDB := target.open(t)
 
 			createSchemaMigrationsTable(t, legacyDB)
 			markMigrationAppliedForTest(t, legacyDB, 21)
 			tc.setup(t, legacyDB)
 
-			db, err := New(container.dsn)
-			if err != nil {
-				t.Fatalf("failed to open database wrapper: %v", err)
-			}
-			defer func() {
-				_ = db.Close()
-			}()
-
-			err = db.Migrate()
+			before := recordedMigrationState(t, legacyDB)
+			err := target.connect(t).Migrate()
+			assertMigrationStateUnchanged(t, legacyDB, before)
 			if err == nil {
 				t.Fatal("expected Migrate to reject unsupported migration 21 history")
 			}
@@ -1456,11 +1231,9 @@ func TestMigrateRejectsVersion21HistoryWithoutCurrentMusicChannelsSchema(t *test
 }
 
 func TestMigrateRejectsLegacyVersion16HistoryWithoutCurrentMigration16Schema(t *testing.T) {
-	tc := newPostgresTestContainer(t)
-	legacyDB := tc.open(t)
-	defer func() {
-		_ = legacyDB.Close()
-	}()
+	t.Parallel()
+	target := newEmptyTestDatabase(t)
+	legacyDB := target.open(t)
 
 	applyEmbeddedMigration(t, legacyDB, "migrations/001_initial_schema.sql")
 	applyEmbeddedMigration(t, legacyDB, "migrations/002_add_tts_tables.sql")
@@ -1482,15 +1255,9 @@ func TestMigrateRejectsLegacyVersion16HistoryWithoutCurrentMigration16Schema(t *
 		markMigrationAppliedForTest(t, legacyDB, version+1)
 	}
 
-	db, err := New(tc.dsn)
-	if err != nil {
-		t.Fatalf("failed to open database wrapper: %v", err)
-	}
-	defer func() {
-		_ = db.Close()
-	}()
-
-	err = db.Migrate()
+	before := recordedMigrationState(t, legacyDB)
+	err := target.connect(t).Migrate()
+	assertMigrationStateUnchanged(t, legacyDB, before)
 	if err == nil {
 		t.Fatal("expected Migrate to reject legacy version 16 history without the current migration 16 schema")
 	}
@@ -1503,11 +1270,9 @@ func TestMigrateRejectsLegacyVersion16HistoryWithoutCurrentMigration16Schema(t *
 }
 
 func TestMigrateAllowsCurrentMigration16SchemaHistory(t *testing.T) {
-	tc := newPostgresTestContainer(t)
-	legacyDB := tc.open(t)
-	defer func() {
-		_ = legacyDB.Close()
-	}()
+	t.Parallel()
+	target := newEmptyTestDatabase(t)
+	legacyDB := target.open(t)
 
 	applyEmbeddedMigration(t, legacyDB, "migrations/001_initial_schema.sql")
 	applyEmbeddedMigration(t, legacyDB, "migrations/002_add_tts_tables.sql")
@@ -1530,17 +1295,12 @@ func TestMigrateAllowsCurrentMigration16SchemaHistory(t *testing.T) {
 		markMigrationAppliedForTest(t, legacyDB, version+1)
 	}
 
-	db, err := New(tc.dsn)
-	if err != nil {
-		t.Fatalf("failed to open database wrapper: %v", err)
-	}
-	defer func() {
-		_ = db.Close()
-	}()
+	db := target.connect(t)
 
 	if err := db.Migrate(); err != nil {
 		t.Fatalf("Migrate returned error: %v", err)
 	}
+	assertRecordedMigrationChecksumsMatchEmbeddedFiles(t, db.DB())
 
 	if _, err := db.DB().Exec(`
 		INSERT INTO tts_role_grants (guild_id, user_id, role_id, state)
@@ -1553,11 +1313,9 @@ func TestMigrateAllowsCurrentMigration16SchemaHistory(t *testing.T) {
 }
 
 func TestMigrateRejectsIncompatibleLocalTTSVoiceSchemaWhenMigration15AlreadyMarkedApplied(t *testing.T) {
-	tc := newPostgresTestContainer(t)
-	legacyDB := tc.open(t)
-	defer func() {
-		_ = legacyDB.Close()
-	}()
+	t.Parallel()
+	target := newEmptyTestDatabase(t)
+	legacyDB := target.open(t)
 
 	applyEmbeddedMigration(t, legacyDB, "migrations/001_initial_schema.sql")
 	applyEmbeddedMigration(t, legacyDB, "migrations/002_add_tts_tables.sql")
@@ -1578,15 +1336,9 @@ func TestMigrateRejectsIncompatibleLocalTTSVoiceSchemaWhenMigration15AlreadyMark
 		markMigrationAppliedForTest(t, legacyDB, version+1)
 	}
 
-	db, err := New(tc.dsn)
-	if err != nil {
-		t.Fatalf("failed to open database wrapper: %v", err)
-	}
-	defer func() {
-		_ = db.Close()
-	}()
-
-	err = db.Migrate()
+	before := recordedMigrationState(t, legacyDB)
+	err := target.connect(t).Migrate()
+	assertMigrationStateUnchanged(t, legacyDB, before)
 	if err == nil {
 		t.Fatal("expected Migrate to reject incompatible local tts_user_voices schema when migration 15 is already marked applied")
 	}
@@ -1599,11 +1351,9 @@ func TestMigrateRejectsIncompatibleLocalTTSVoiceSchemaWhenMigration15AlreadyMark
 }
 
 func TestMigration015IsSafeWhenLegacyVoiceColumnIsAlreadyAbsent(t *testing.T) {
-	tc := newPostgresTestContainer(t)
-	legacyDB := tc.open(t)
-	defer func() {
-		_ = legacyDB.Close()
-	}()
+	t.Parallel()
+	target := newEmptyTestDatabase(t)
+	legacyDB := target.open(t)
 
 	applyEmbeddedMigration(t, legacyDB, "migrations/001_initial_schema.sql")
 	applyEmbeddedMigration(t, legacyDB, "migrations/002_add_tts_tables.sql")
@@ -1659,11 +1409,9 @@ func TestMigration015IsSafeWhenLegacyVoiceColumnIsAlreadyAbsent(t *testing.T) {
 }
 
 func TestMigrateRejectsPost015SchemaWhenMigration15IsNotMarkedApplied(t *testing.T) {
-	tc := newPostgresTestContainer(t)
-	legacyDB := tc.open(t)
-	defer func() {
-		_ = legacyDB.Close()
-	}()
+	t.Parallel()
+	target := newEmptyTestDatabase(t)
+	legacyDB := target.open(t)
 
 	applyEmbeddedMigration(t, legacyDB, "migrations/001_initial_schema.sql")
 	applyEmbeddedMigration(t, legacyDB, "migrations/002_add_tts_tables.sql")
@@ -1703,15 +1451,9 @@ func TestMigrateRejectsPost015SchemaWhenMigration15IsNotMarkedApplied(t *testing
 		t.Fatalf("failed to drop legacy voice column while preparing post-015 schema fixture: %v", err)
 	}
 
-	db, err := New(tc.dsn)
-	if err != nil {
-		t.Fatalf("failed to open database wrapper: %v", err)
-	}
-	defer func() {
-		_ = db.Close()
-	}()
-
-	err = db.Migrate()
+	before := recordedMigrationState(t, legacyDB)
+	err := target.connect(t).Migrate()
+	assertMigrationStateUnchanged(t, legacyDB, before)
 	if err == nil {
 		t.Fatal("expected Migrate to reject post-015 tts_user_voices schema when migration 15 is not marked applied")
 	}
@@ -1821,88 +1563,40 @@ func mapsKeys[V any](values map[string]V) []string {
 	return keys
 }
 
-type postgresTestContainer struct {
-	dsn string
-}
-
-func requireDockerPostgres(t *testing.T) {
+func applyEmbeddedMigrationsThrough(t *testing.T, db *sql.DB, version int) {
 	t.Helper()
 
-	if testing.Short() {
-		t.Skip("skipping Docker-backed Postgres migration test in short mode")
-	}
-
-	if _, err := exec.LookPath("docker"); err != nil {
-		t.Skipf("skipping Docker-backed Postgres migration test: docker not found: %v", err)
-	}
-
-	cmd := exec.Command("docker", "info")
-	if output, err := cmd.CombinedOutput(); err != nil {
-		t.Skipf("skipping Docker-backed Postgres migration test: docker unavailable: %v\n%s", err, strings.TrimSpace(string(output)))
-	}
-}
-
-func newPostgresTestContainer(t *testing.T) postgresTestContainer {
-	t.Helper()
-	requireDockerPostgres(t)
-
-	name := fmt.Sprintf("poolbot-db-test-%d", time.Now().UnixNano())
-	password := randomTestPassword(t)
-	runDockerCommand(t, "run", "-d", "--rm", "--name", name, "-e", "POSTGRES_DB=poolbot_test", "-e", "POSTGRES_USER=poolbot", "-e", "POSTGRES_PASSWORD="+password, "-p", "127.0.0.1::5432", "postgres:16-alpine")
-	t.Cleanup(func() {
-		runDockerCommand(t, "rm", "-f", name)
-	})
-
-	hostPort := strings.TrimSpace(runDockerCommand(t, "inspect", "-f", `{{(index (index .NetworkSettings.Ports "5432/tcp") 0).HostPort}}`, name))
-	if hostPort == "" {
-		t.Fatal("failed to resolve mapped postgres port")
-	}
-
-	tc := postgresTestContainer{
-		dsn: fmt.Sprintf("postgres://poolbot:%s@127.0.0.1:%s/poolbot_test?sslmode=disable", password, hostPort),
-	}
-
-	deadline := time.Now().Add(60 * time.Second)
-	var lastErr error
-	for time.Now().Before(deadline) {
-		db, err := sql.Open("pgx", tc.dsn)
-		if err == nil {
-			lastErr = db.Ping()
-			_ = db.Close()
-			if lastErr == nil {
-				return tc
-			}
-		} else {
-			lastErr = err
+	createSchemaMigrationsTable(t, db)
+	for _, migration := range embeddedMigrations {
+		if migration.version > version {
+			break
 		}
-
-		time.Sleep(500 * time.Millisecond)
+		applyEmbeddedMigration(t, db, migration.file)
+		markMigrationAppliedForTest(t, db, migration.version)
 	}
-
-	t.Fatalf("postgres test container did not become ready: %v", lastErr)
-	return postgresTestContainer{}
 }
 
-func randomTestPassword(t *testing.T) string {
+func recordedMigrationState(t *testing.T, db *sql.DB) string {
 	t.Helper()
 
-	buf := make([]byte, 16)
-	if _, err := rand.Read(buf); err != nil {
-		t.Fatalf("failed to generate test database password: %v", err)
+	// Migrate may add a nullable checksum column before refusing legacy history.
+	// Treat missing and null alike, but detect changes to any recorded value.
+	var state string
+	if err := db.QueryRow(`
+		SELECT COALESCE(jsonb_agg(jsonb_build_array(version, applied_at, to_jsonb(m)->'checksum') ORDER BY version), '[]')::text
+		FROM schema_migrations m
+	`).Scan(&state); err != nil {
+		t.Fatalf("failed to read recorded migration state: %v", err)
 	}
-
-	return hex.EncodeToString(buf)
+	return state
 }
 
-func (tc postgresTestContainer) open(t *testing.T) *sql.DB {
+func assertMigrationStateUnchanged(t *testing.T, db *sql.DB, before string) {
 	t.Helper()
 
-	db, err := sql.Open("pgx", tc.dsn)
-	if err != nil {
-		t.Fatalf("failed to open postgres connection: %v", err)
+	if after := recordedMigrationState(t, db); after != before {
+		t.Fatalf("expected refused history to stay unchanged:\nbefore %s\nafter  %s", before, after)
 	}
-
-	return db
 }
 
 func applyEmbeddedMigration(t *testing.T, db *sql.DB, file string) {
@@ -1950,16 +1644,4 @@ func assertMigrationApplied(t *testing.T, db *sql.DB, version int) {
 	if count != 1 {
 		t.Fatalf("expected migration %d to be marked applied once, got %d", version, count)
 	}
-}
-
-func runDockerCommand(t *testing.T, args ...string) string {
-	t.Helper()
-
-	cmd := exec.Command("docker", args...)
-	output, err := cmd.CombinedOutput()
-	if err != nil {
-		t.Fatalf("docker %s failed: %v\n%s", strings.Join(args, " "), err, output)
-	}
-
-	return string(output)
 }

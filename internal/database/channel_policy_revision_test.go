@@ -87,6 +87,7 @@ func TestCanceledCleanupConfigWriteDoesNotReplaceLockedPolicy(t *testing.T) {
 }
 
 func TestChannelPolicyRevisionChangesOnlyOnReconfiguration(t *testing.T) {
+	t.Parallel()
 	const guildID, channelID = "guild-1", "channel-1"
 	db := newTestDatabase(t)
 	configuredAt := time.Date(2026, time.March, 11, 16, 0, 0, 0, time.UTC)
@@ -174,19 +175,11 @@ func TestChannelPolicyRevisionChangesOnlyOnReconfiguration(t *testing.T) {
 }
 
 func TestMigrateGivesExistingChannelsDistinctPolicyRevisions(t *testing.T) {
-	tc := newPostgresTestContainer(t)
-	legacyDB := tc.open(t)
-	defer func() {
-		_ = legacyDB.Close()
-	}()
+	t.Parallel()
+	target := newEmptyTestDatabase(t)
+	legacyDB := target.open(t)
+	applyEmbeddedMigrationsThrough(t, legacyDB, 3)
 
-	applyEmbeddedMigration(t, legacyDB, "migrations/001_initial_schema.sql")
-	applyEmbeddedMigration(t, legacyDB, "migrations/002_add_tts_tables.sql")
-	applyEmbeddedMigration(t, legacyDB, "migrations/003_cleanup_mode_canonicalization.sql")
-	createSchemaMigrationsTable(t, legacyDB)
-	for version := 1; version <= 3; version++ {
-		markMigrationAppliedForTest(t, legacyDB, version)
-	}
 	insertChannel := func(channelID string) {
 		t.Helper()
 
@@ -200,17 +193,12 @@ func TestMigrateGivesExistingChannelsDistinctPolicyRevisions(t *testing.T) {
 	insertChannel("channel-before-1")
 	insertChannel("channel-before-2")
 
-	db, err := New(tc.dsn)
-	if err != nil {
-		t.Fatalf("failed to open database wrapper: %v", err)
-	}
-	defer func() {
-		_ = db.Close()
-	}()
+	db := target.connect(t)
 	if err := db.Migrate(); err != nil {
 		t.Fatalf("Migrate returned error: %v", err)
 	}
 	assertMigrationApplied(t, db.DB(), 25)
+	assertRecordedMigrationChecksumsMatchEmbeddedFiles(t, db.DB())
 	insertChannel("channel-after")
 
 	var revisions []int64
