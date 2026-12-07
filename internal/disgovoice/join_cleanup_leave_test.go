@@ -20,10 +20,12 @@ func TestManagerJoinFailureReportsCleanupLeaveOnlyForChannelTheAttemptEntered(t 
 	tests := []struct {
 		name                  string
 		voiceStatesDuringJoin []*snowflake.ID
+		leaveSendErr          error
 		wantLeftChannelID     string
 	}{
 		{name: "join never acknowledged"},
 		{name: "join acknowledged before the handshake failed", voiceStatesDuringJoin: []*snowflake.ID{&targetChannelID}, wantLeftChannelID: "22"},
+		{name: "join acknowledged but the cleanup leave send expired", voiceStatesDuringJoin: []*snowflake.ID{&targetChannelID}, leaveSendErr: context.DeadlineExceeded},
 		{name: "bot removed from the channel before the handshake failed", voiceStatesDuringJoin: []*snowflake.ID{&targetChannelID, nil}},
 	}
 	for _, tt := range tests {
@@ -32,10 +34,10 @@ func TestManagerJoinFailureReportsCleanupLeaveOnlyForChannelTheAttemptEntered(t 
 			defer abortHandshake()
 			manager := &managerImpl{}
 			leavesSent := 0
-			manager.inner = disgovoice.NewManager(func(_ context.Context, _ snowflake.ID, channelID *snowflake.ID, _ bool, _ bool) error {
+			manager.inner = disgovoice.NewManager(recordJoinCleanupLeaveSend(func(_ context.Context, _ snowflake.ID, channelID *snowflake.ID, _ bool, _ bool) error {
 				if channelID == nil {
 					leavesSent++
-					return nil
+					return tt.leaveSendErr
 				}
 				for _, acknowledgedChannelID := range tt.voiceStatesDuringJoin {
 					manager.HandleVoiceStateUpdate(disgogateway.EventVoiceStateUpdate{VoiceState: disgodiscord.VoiceState{
@@ -47,7 +49,7 @@ func TestManagerJoinFailureReportsCleanupLeaveOnlyForChannelTheAttemptEntered(t 
 				}
 				abortHandshake()
 				return nil
-			}, selfUserID)
+			}), selfUserID)
 
 			_, err := manager.Join(ctx, "11", "22", JoinConfig{})
 
