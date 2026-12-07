@@ -38,21 +38,9 @@ const (
 // New creates a new Database instance and opens a connection to the PostgreSQL database.
 // It configures connection pooling and verifies connectivity.
 func New(dsn string) (*Database, error) {
-	connConfig, err := pgx.ParseConfig(dsn)
+	connConfig, err := connConfigFromDSN(dsn)
 	if err != nil {
-		return nil, fmt.Errorf("failed to open database: %w", err)
-	}
-	if connConfig.ConnectTimeout == 0 {
-		connConfig.ConnectTimeout = connectTimeout
-	}
-	for setting, timeout := range map[string]time.Duration{
-		"statement_timeout":                   statementTimeout,
-		"lock_timeout":                        lockTimeout,
-		"idle_in_transaction_session_timeout": idleInTransactionSessionTimeout,
-	} {
-		if _, configured := connConfig.RuntimeParams[setting]; !configured {
-			connConfig.RuntimeParams[setting] = strconv.FormatInt(timeout.Milliseconds(), 10)
-		}
+		return nil, err
 	}
 	db := stdlib.OpenDB(*connConfig)
 
@@ -69,6 +57,26 @@ func New(dsn string) (*Database, error) {
 	logger.Info("Database connection established to PostgreSQL")
 
 	return &Database{db: db}, nil
+}
+
+func connConfigFromDSN(dsn string) (*pgx.ConnConfig, error) {
+	connConfig, err := pgx.ParseConfig(dsn)
+	if err != nil {
+		return nil, fmt.Errorf("failed to open database: %w", err)
+	}
+	if connConfig.ConnectTimeout == 0 {
+		connConfig.ConnectTimeout = connectTimeout
+	}
+	for setting, timeout := range map[string]time.Duration{
+		"statement_timeout":                   statementTimeout,
+		"lock_timeout":                        lockTimeout,
+		"idle_in_transaction_session_timeout": idleInTransactionSessionTimeout,
+	} {
+		if _, configured := connConfig.RuntimeParams[setting]; !configured {
+			connConfig.RuntimeParams[setting] = strconv.FormatInt(timeout.Milliseconds(), 10)
+		}
+	}
+	return connConfig, nil
 }
 
 // Close closes the database connection and releases associated resources.
@@ -118,6 +126,7 @@ var embeddedMigrations = []embeddedMigration{
 	{22, "migrations/022_add_music_panel_message_id.sql"},
 	{23, "migrations/023_allow_music_url_notice_message_expiry_source.sql"},
 	{24, "migrations/024_drop_redundant_updated_at_triggers_and_use_timestamptz.sql"},
+	{25, "migrations/025_add_channel_policy_revision.sql"},
 }
 
 type loadedMigration struct {

@@ -157,3 +157,41 @@ func (i discordAPIErrorInfo) statusCodeIs(statusCode int) bool {
 func (i discordAPIErrorInfo) statusCodeAtLeast(statusCode int) bool {
 	return i.hasStatusCode && i.statusCode >= statusCode
 }
+
+type discordRequestFailure int
+
+const (
+	discordRequestFailureRetryable discordRequestFailure = iota
+	discordRequestFailureMessageGone
+	discordRequestFailureChannelGone
+	discordRequestFailureAccessDenied
+	discordRequestFailureRejected
+)
+
+func classifyDiscordRequestFailure(err error) discordRequestFailure {
+	info := classifyDiscordAPIError(err)
+	switch {
+	case info.hasCode(discordErrCodeUnknownMessage):
+		return discordRequestFailureMessageGone
+	case info.hasCode(discordErrCodeUnknownChannel):
+		return discordRequestFailureChannelGone
+	case info.hasCode(discordErrCodeMissingAccess, discordErrCodeMissingPermissions):
+		return discordRequestFailureAccessDenied
+	case !info.hasStatusCode:
+		return discordRequestFailureRetryable
+	case info.statusCodeIs(http.StatusTooManyRequests), info.statusCodeIs(http.StatusRequestTimeout), info.statusCodeAtLeast(http.StatusInternalServerError):
+		return discordRequestFailureRetryable
+	case !info.hasAPICode && info.statusCodeIs(http.StatusNotFound):
+		return discordRequestFailureChannelGone
+	case !info.hasAPICode && info.statusCodeIs(http.StatusForbidden):
+		return discordRequestFailureAccessDenied
+	case info.statusCodeAtLeast(http.StatusBadRequest):
+		return discordRequestFailureRejected
+	default:
+		return discordRequestFailureRetryable
+	}
+}
+
+func (f discordRequestFailure) channelUnusable() bool {
+	return f == discordRequestFailureChannelGone || f == discordRequestFailureAccessDenied
+}

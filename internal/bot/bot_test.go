@@ -10673,8 +10673,15 @@ func TestLoadPersistentDataRestoresInactiveRuntimeWithoutPersistenceWrite(t *tes
 	b.cancelCleanupTaskRuntime(channel.GuildID, channel.ID)
 }
 
-func TestLoadPersistentDataSkipsSuspendedInactiveRuntime(t *testing.T) {
+func TestLoadPersistentDataDefersSuspendedInactiveRuntimeToMissedActivityRestore(t *testing.T) {
 	b := newTestBot()
+	deferredRestores := 0
+	b.launchInactiveStartupRestoreFn = func(guildID, channelID string, interval int, lastActivity *time.Time) {
+		deferredRestores++
+		if guildID != "guild-1" || channelID != "channel-1" || interval != 300 || lastActivity != nil {
+			t.Fatalf("unexpected deferred restore %s/%s interval=%d lastActivity=%v", guildID, channelID, interval, lastActivity)
+		}
+	}
 	b.getAllEnabledChannelsFn = func() ([]*models.Channel, error) {
 		return []*models.Channel{{
 			GuildID:   "guild-1",
@@ -10718,6 +10725,9 @@ func TestLoadPersistentDataSkipsSuspendedInactiveRuntime(t *testing.T) {
 	b.cleanupTasksMux.RUnlock()
 	if exists {
 		t.Fatal("expected suspended inactive startup not to register a runtime")
+	}
+	if deferredRestores != 1 {
+		t.Fatalf("expected suspended inactive startup to defer one missed activity restore, got %d", deferredRestores)
 	}
 }
 
@@ -11239,6 +11249,13 @@ func TestBackfillMissingTimerMessageExpiriesRechecksConfigBeforeAndAfterOverdueP
 		deletedMessageIDs = append(deletedMessageIDs, messageID)
 		return nil
 	}
+	b.bulkDeleteMessagesFn = func(channelID string, messageIDs []string) error {
+		if channelID != "channel-1" {
+			return fmt.Errorf("unexpected bulk delete channel %s", channelID)
+		}
+		deletedMessageIDs = append(deletedMessageIDs, messageIDs...)
+		return nil
+	}
 	b.cleanupWaitFn = func(context.Context, time.Duration) bool {
 		t.Fatal("single-page overdue delete should not wait")
 		return false
@@ -11430,6 +11447,7 @@ func TestDeleteOverdueTimerMessagesForConfigStopsFallbackSingleDeletesWhenConfig
 
 	b := newTestBot()
 	bindTestDiscordSession(b, &discordSession{})
+	b.cleanupNowFn = func() time.Time { return now }
 	configChanged := false
 	lookupCalls := 0
 	b.getChannelConfigFn = func(guildID, channelID string) (*models.Channel, error) {
@@ -11465,7 +11483,7 @@ func TestDeleteOverdueTimerMessagesForConfigStopsFallbackSingleDeletesWhenConfig
 		if len(messageIDs) != 2 || messageIDs[0] != overdueID1 || messageIDs[1] != overdueID2 {
 			return fmt.Errorf("unexpected bulk delete ids %v", messageIDs)
 		}
-		return fmt.Errorf("bulk delete failed")
+		return disgoRESTError(http.StatusBadRequest, 50034, "You can only bulk delete messages that are under 14 days old.")
 	}
 	deletedMessageIDs := make([]string, 0, 2)
 	b.deleteSingleMessageFn = func(channelID, messageID string) error {
@@ -11513,6 +11531,7 @@ func TestDeleteOverdueTimerMessagesForConfigCompletesFallbackSingleDeletesWhenCo
 
 	b := newTestBot()
 	bindTestDiscordSession(b, &discordSession{})
+	b.cleanupNowFn = func() time.Time { return now }
 	b.getChannelConfigFn = func(guildID, channelID string) (*models.Channel, error) {
 		if guildID != config.GuildID || channelID != config.ChannelID {
 			return nil, fmt.Errorf("unexpected config lookup %s/%s", guildID, channelID)
@@ -11535,7 +11554,7 @@ func TestDeleteOverdueTimerMessagesForConfigCompletesFallbackSingleDeletesWhenCo
 		if len(messageIDs) != 2 || messageIDs[0] != overdueID1 || messageIDs[1] != overdueID2 {
 			return fmt.Errorf("unexpected bulk delete ids %v", messageIDs)
 		}
-		return fmt.Errorf("bulk delete failed")
+		return disgoRESTError(http.StatusBadRequest, 50034, "You can only bulk delete messages that are under 14 days old.")
 	}
 	deletedMessageIDs := make([]string, 0, len(messages))
 	b.deleteSingleMessageFn = func(channelID, messageID string) error {
@@ -11641,6 +11660,13 @@ func TestBackfillMissingTimerMessageExpiriesContinuesDeletingOlderPagesAfterOver
 			return fmt.Errorf("unexpected delete channel %s", channelID)
 		}
 		deletedMessageIDs = append(deletedMessageIDs, messageID)
+		return nil
+	}
+	b.bulkDeleteMessagesFn = func(channelID string, messageIDs []string) error {
+		if channelID != "channel-1" {
+			return fmt.Errorf("unexpected bulk delete channel %s", channelID)
+		}
+		deletedMessageIDs = append(deletedMessageIDs, messageIDs...)
 		return nil
 	}
 	waitCalls := 0
@@ -11783,6 +11809,13 @@ func TestBackfillMissingTimerMessageExpiriesStopsDeleteOnlyContinuationWhenConfi
 		deletedMessageIDs = append(deletedMessageIDs, messageID)
 		return nil
 	}
+	b.bulkDeleteMessagesFn = func(channelID string, messageIDs []string) error {
+		if channelID != "channel-1" {
+			return fmt.Errorf("unexpected bulk delete channel %s", channelID)
+		}
+		deletedMessageIDs = append(deletedMessageIDs, messageIDs...)
+		return nil
+	}
 	waitCalls := 0
 	b.cleanupWaitFn = func(context.Context, time.Duration) bool {
 		waitCalls++
@@ -11923,6 +11956,13 @@ func TestBackfillMissingTimerMessageExpiriesStopsDeleteOnlyContinuationOnFullPag
 			return fmt.Errorf("unexpected delete channel %s", channelID)
 		}
 		deletedMessageIDs = append(deletedMessageIDs, messageID)
+		return nil
+	}
+	b.bulkDeleteMessagesFn = func(channelID string, messageIDs []string) error {
+		if channelID != "channel-1" {
+			return fmt.Errorf("unexpected bulk delete channel %s", channelID)
+		}
+		deletedMessageIDs = append(deletedMessageIDs, messageIDs...)
 		return nil
 	}
 	waitCalls := 0
@@ -17317,21 +17357,21 @@ func TestRunTimerQueueRecoveryRetriesWhenTerminalBackfillRetirementFails(t *test
 		retireCalls++
 		return false, fmt.Errorf("db unavailable")
 	}
-	b.cleanupWaitFn = func(_ context.Context, delay time.Duration) bool {
+	b.cleanupWaitFn = func(context.Context, time.Duration) bool {
 		waitCalls++
-		if delay != computeTimerRetryDelay(0) {
-			t.Fatalf("expected first retry delay %v, got %v", computeTimerRetryDelay(0), delay)
-		}
 		return false
 	}
 
-	b.runTimerQueueRecovery(context.Background(), "guild-1", "channel-1")
+	outcome := b.runTimerQueueRecovery(context.Background(), "guild-1", "channel-1")
 
 	if retireCalls != 1 {
 		t.Fatalf("expected 1 retirement attempt before retry wait, got %d", retireCalls)
 	}
-	if waitCalls != 1 {
-		t.Fatalf("expected 1 retry wait after retirement failure, got %d", waitCalls)
+	if outcome != timerQueueRecoveryRetryAfterBackoff {
+		t.Fatalf("expected retirement failure to request a retry after backoff, got outcome %d", outcome)
+	}
+	if waitCalls != 0 {
+		t.Fatalf("expected the retry wait to happen outside the recovery slot, got %d in-slot waits", waitCalls)
 	}
 	if configCalls != 2 {
 		t.Fatalf("expected config lookup plus retirement guard lookup before wait interruption, got %d", configCalls)
@@ -17491,11 +17531,10 @@ func TestRunInactiveStartupRestoreRetriesConfigLookupErrors(t *testing.T) {
 	}
 }
 
-func TestRunInactiveStartupRestoreSkipsSuspendedInactiveSnapshot(t *testing.T) {
+func TestRunInactiveStartupRestoreLeavesSuspendedInactiveSnapshotUnarmedWithoutMissedActivity(t *testing.T) {
 	b := newTestBot()
-	b.getChannelConfigFn = func(string, string) (*models.Channel, error) {
-		t.Fatal("suspended inactive snapshot should not re-read config")
-		return nil, nil
+	b.getChannelConfigFn = func(guildID, channelID string) (*models.Channel, error) {
+		return &models.Channel{GuildID: guildID, ChannelID: channelID, Enabled: true, Option: CleanupModeInactive, Interval: 300}, nil
 	}
 	b.getCachedChannelFn = func(string) (*discordChannel, error) {
 		t.Fatal("suspended inactive snapshot should not look up the channel")

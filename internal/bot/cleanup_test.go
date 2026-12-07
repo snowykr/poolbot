@@ -1981,8 +1981,8 @@ func TestStopCleanupTaskKeepsReplacementRuntimeWhenInvalidConfigDeleteMissesGene
 
 	select {
 	case err := <-errCh:
-		if err != nil {
-			t.Fatalf("expected invalid-config stop to return nil when delete misses replacement generation, got %v", err)
+		if !stdErrors.Is(err, errCleanupConfigSurvivedStop) {
+			t.Fatalf("expected invalid-config stop to report the surviving replacement config when delete misses its generation, got %v", err)
 		}
 	case <-time.After(time.Second):
 		t.Fatal("expected invalid-config stop to return after generation-guarded delete completes")
@@ -2345,6 +2345,11 @@ func TestStopCleanupTaskDoesNotCancelReplacementTask(t *testing.T) {
 		if guildID != channel.GuildID || channelID != channel.ID {
 			return nil, fmt.Errorf("unexpected config lookup: %s/%s", guildID, channelID)
 		}
+		select {
+		case <-replacementClaimed:
+			return &models.Channel{GuildID: guildID, ChannelID: channelID, Enabled: true, Option: CleanupModeTimer, Interval: 600, ConfigGeneration: 2}, nil
+		default:
+		}
 		return &models.Channel{
 			GuildID:      guildID,
 			ChannelID:    channelID,
@@ -2470,8 +2475,8 @@ func TestStopCleanupTaskDoesNotCancelReplacementTask(t *testing.T) {
 
 	select {
 	case err := <-errCh:
-		if err != nil {
-			t.Fatalf("expected stopCleanupTask to return nil after config delete resumed, got %v", err)
+		if !stdErrors.Is(err, errCleanupConfigSurvivedStop) {
+			t.Fatalf("expected stopCleanupTask to report the surviving replacement config after config delete resumed, got %v", err)
 		}
 	case <-time.After(time.Second):
 		t.Fatal("expected stopCleanupTask to return after config delete resumed")
@@ -3881,8 +3886,8 @@ func TestExecuteInactiveCleanupKeepsRetryingMissingAccessFetchErrors(t *testing.
 		t.Fatal("expected missing access inactive error to enter retry wait")
 	}
 
-	if delay := <-delays; delay != PageSleep {
-		t.Fatalf("expected retry delay %v, got %v", PageSleep, delay)
+	if delay, want := <-delays, computeTimerRetryDelay(0); delay != want {
+		t.Fatalf("expected retry delay %v, got %v", want, delay)
 	}
 
 	b.cleanupTasksMux.RLock()
@@ -4760,8 +4765,8 @@ func TestStopCleanupTaskTimerAtomicTeardownGuardMissKeepsRuntimeRegistered(t *te
 	}
 
 	err := b.stopCleanupTask(channel.GuildID, channel.ID)
-	if err != nil {
-		t.Fatalf("expected stopCleanupTask to return nil on atomic teardown guarded miss, got %v", err)
+	if !stdErrors.Is(err, errCleanupConfigSurvivedStop) {
+		t.Fatalf("expected stopCleanupTask to report the surviving config on atomic teardown guarded miss, got %v", err)
 	}
 	if cancelled != 0 {
 		t.Fatalf("expected timer runtime not to be cancelled on atomic teardown guarded miss, got %d cancellations", cancelled)
