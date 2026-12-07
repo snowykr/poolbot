@@ -6,9 +6,14 @@ import sys
 import threading
 import unittest
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import asynccontextmanager
 from importlib import import_module
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
+
+from aiohttp import ClientSession, WSServerHandshakeError
+from edge_tts.drm import DRM
 
 SIDECAR_DIR = Path(__file__).resolve().parent
 if str(SIDECAR_DIR) not in sys.path:
@@ -40,6 +45,145 @@ class ManualClock:
 
     def __call__(self) -> float:
         return self.now
+
+
+class ClosedEdgeWebSocket:
+    close_code = 1011
+
+    async def send_str(self, _message: str) -> None:
+        pass
+
+    def __aiter__(self):
+        return self
+
+    async def __anext__(self):
+        raise StopAsyncIteration
+
+
+def clock_skew_handshake_error() -> WSServerHandshakeError:
+    return WSServerHandshakeError(
+        SimpleNamespace(real_url="wss://edge.invalid/synthesize"),
+        (),
+        status=403,
+        message="Forbidden",
+        headers={"Date": "Sun, 06 Nov 1994 08:49:37 GMT"},
+    )
+
+
+class EdgeSDKBudgetTest(unittest.IsolatedAsyncioTestCase):
+    def setUp(self) -> None:
+        self.slots = app.SynthSlots(1)
+        self.enterContext(patch.object(app, "synth_slots", self.slots))
+        self.enterContext(patch.object(app, "SYNTH_SLOT_WAIT_SECONDS", 0.0))
+        self.enterContext(patch.object(app, "EDGE_PROVIDER_TIMEOUT_SECONDS", 8.0))
+        self.enterContext(
+            patch.object(app, "edge_recent_failure", app.RecentFailureMemory(60.0))
+        )
+
+    async def synthesize(self, budget_seconds: float) -> app.SynthesizeResult:
+        return await app.run_synthesis(
+            "안녕하세요",
+            "edge-female",
+            1.0,
+            app.MEDIA_TYPE_WAV,
+            budget=app.SynthBudget(budget_seconds),
+        )
+
+    async def test_early_close_does_not_retry_before_one_gtts_fallback(self) -> None:
+        @asynccontextmanager
+        async def close_before_audio(*_args, **_kwargs):
+            # No frames, no turn.end: the actual SDK raises its retryable subtype.
+            yield ClosedEdgeWebSocket()
+
+        with (
+            patch.object(
+                ClientSession, "ws_connect", side_effect=close_before_audio
+            ) as transport,
+            patch.object(app, "synthesize_edge", wraps=app.synthesize_edge) as edge,
+            patch.object(
+                app,
+                "synthesize_gtts",
+                return_value=app.SynthesizeResult(b"wav", "gtts", 0, app.MEDIA_TYPE_WAV),
+            ) as gtts,
+        ):
+            result = await self.synthesize(8.0)
+
+        self.assertEqual(1, transport.call_count)
+        edge.assert_called_once()
+        gtts.assert_called_once_with(text="안녕하세요", content_type=app.MEDIA_TYPE_WAV)
+        self.assertEqual(
+            {app.PROVIDER_HEADER: "gtts", app.FALLBACK_FROM_HEADER: "edge"},
+            app.provider_headers(result),
+        )
+
+    async def test_403_clock_skew_recovery_has_at_most_one_retry(self) -> None:
+        with (
+            patch.object(
+                ClientSession, "ws_connect", side_effect=clock_skew_handshake_error()
+            ) as transport,
+            patch.object(DRM, "adj_clock_skew_seconds") as adjust_skew,
+            patch.object(app, "synthesize_edge", wraps=app.synthesize_edge) as edge,
+            patch.object(
+                app,
+                "synthesize_gtts",
+                side_effect=app.ProviderFailureError("gtts provider request failed"),
+            ) as gtts,
+        ):
+            with self.assertRaises(app.ProviderFailureError) as raised:
+                await self.synthesize(8.0)
+
+        self.assertEqual(2, transport.call_count)
+        adjust_skew.assert_called_once()
+        edge.assert_called_once()
+        gtts.assert_called_once_with(text="안녕하세요", content_type=app.MEDIA_TYPE_WAV)
+        self.assertTrue(
+            any(
+                isinstance(cause, WSServerHandshakeError) and cause.status == 403
+                for cause in app.exception_chain(raised.exception)
+            )
+        )
+
+    async def test_stalled_403_recovery_is_cancelled_at_budget_and_releases_slot(
+        self,
+    ) -> None:
+        events: list[str] = []
+
+        class StalledWebSocket(ClosedEdgeWebSocket):
+            async def __anext__(self):
+                events.append("receiving")
+                try:
+                    # This longer guard prevents a lost sidecar timeout from hanging the test.
+                    await asyncio.wait_for(asyncio.Event().wait(), timeout=4.0)
+                except asyncio.CancelledError:
+                    events.append("cancelled")
+                    raise
+
+        @asynccontextmanager
+        async def stall_on_recovery(*_args, **_kwargs):
+            if not events:
+                events.append("403")
+                raise clock_skew_handshake_error()
+            try:
+                yield StalledWebSocket()
+            finally:
+                events.append("closed")
+
+        with (
+            patch.object(
+                ClientSession, "ws_connect", side_effect=stall_on_recovery
+            ) as transport,
+            patch.object(DRM, "adj_clock_skew_seconds"),
+            patch.object(app, "synthesize_gtts") as gtts,
+        ):
+            with self.assertRaises(app.ProviderFailureError) as raised:
+                await self.synthesize(0.5)
+
+        self.assertIsInstance(raised.exception.__cause__, asyncio.TimeoutError)
+        self.assertEqual(["403", "receiving", "cancelled", "closed"], events)
+        self.assertEqual(2, transport.call_count)
+        gtts.assert_not_called()
+        self.assertTrue(await self.slots.acquire(0.0))
+        self.slots.release()
 
 
 class EdgeSynthBudgetTest(unittest.TestCase):
