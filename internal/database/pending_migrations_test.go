@@ -1,21 +1,14 @@
 package database
 
 import (
-	"context"
 	"database/sql"
 	"testing"
 )
 
 func TestPendingMigrationVersionsReportsUnappliedMigrationsWithoutTouchingTheDatabase(t *testing.T) {
-	fresh := newFreshPostgresTestDatabase(t)
-	db, err := New(fresh.dsn)
-	if err != nil {
-		t.Fatalf("failed to open fresh database: %v", err)
-	}
-	defer func() {
-		_ = db.Close()
-	}()
-	ctx := context.Background()
+	t.Parallel()
+	db := newEmptyTestDatabase(t).connect(t)
+	ctx := t.Context()
 
 	status, err := db.InspectMigrationHistory(ctx)
 	if err != nil {
