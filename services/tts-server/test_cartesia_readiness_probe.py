@@ -15,7 +15,7 @@ httpx = import_module("httpx")
 API_KEY = "sk-cartesia-secret"
 VOICE_COUNT = len(app.CARTESIA_VOICE_KEYS)
 FIRST_VOICE_ID = next(iter(app.CARTESIA_VOICE_KEYS.values()))
-LONG_OUTAGE_PROBES = 1100
+LONG_OUTAGE_PROBES = 5000
 
 
 class ManualClock:
@@ -186,18 +186,18 @@ class CartesiaReadinessProbeTest(unittest.IsolatedAsyncioTestCase):
         self,
     ) -> None:
         self.api.status_code = 429
-        cap = app.CARTESIA_RATE_LIMIT_BACKOFF_MAX_SECONDS
+        self.probe._rate_limit_streak = LONG_OUTAGE_PROBES
 
-        for _probe in range(LONG_OUTAGE_PROBES):
-            self.assertEqual(
-                (False, "rate_limited", "http_429"), await self.probe.check(API_KEY)
-            )
-            self.clock.now += cap
+        self.assertEqual(
+            (False, "rate_limited", "http_429"), await self.probe.check(API_KEY)
+        )
 
-        self.assertEqual(LONG_OUTAGE_PROBES, self.api.probe_rounds)
-        self.clock.now -= 0.5
+        self.clock.now += app.CARTESIA_RATE_LIMIT_BACKOFF_MAX_SECONDS - 0.5
         await self.probe.check(API_KEY)
-        self.assertEqual(LONG_OUTAGE_PROBES, self.api.probe_rounds)
+        self.assertEqual(1, self.api.probe_rounds)
+        self.clock.now += 0.5
+        await self.probe.check(API_KEY)
+        self.assertEqual(2, self.api.probe_rounds)
 
     async def test_forced_refresh_does_not_bypass_a_rate_limit_backoff(self) -> None:
         self.api.status_code = 429
