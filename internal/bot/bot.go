@@ -1006,34 +1006,10 @@ func (b *Bot) handleMessageCreateRoutingHandles(activity messageCreateHandle, mu
 		})
 		return
 	}
-	_, err := b.admitMessageRouting(guildID, func() {
-		b.handleMusicPanelMessageCreateRepositionHandle(&activity)
-		b.handleTTSIngressHandle(tts)
-	})
+	err := b.handleOrdinaryMessageCreateRoutingHandles(activity, tts)
 	if err != nil {
 		logger.Warn("event=%q outcome=%q guild_id=%q channel_id=%q message_id=%q error=%q", "message_routing", "routing_overload", guildID, activity.channelID, activity.messageID, err)
 	}
-}
-
-func (b *Bot) handleMusicPanelMessageCreateRepositionHandle(handle *messageCreateHandle) {
-	if b == nil || handle == nil || handle.authorIsBot {
-		return
-	}
-	if b.getMusicPanelConfigFn == nil && b.db == nil {
-		return
-	}
-	guildID := strings.TrimSpace(handle.guildID)
-	channelID := strings.TrimSpace(handle.channelID)
-	messageID := strings.TrimSpace(handle.messageID)
-	if guildID == "" || channelID == "" || messageID == "" {
-		return
-	}
-	config, err := b.getMusicPanelConfig(guildID)
-	if err != nil {
-		logger.Warn("Skipping music panel reposition for guild %s channel %s after config lookup failed: %v", guildID, channelID, err)
-		return
-	}
-	b.handleMusicPanelMessageCreateRepositionWithConfigHandle(handle, config)
 }
 
 func (b *Bot) handleMusicPanelMessageCreateRepositionWithConfigHandle(handle *messageCreateHandle, config *models.MusicChannel) {

@@ -1,7 +1,9 @@
 package database
 
 import (
+	"context"
 	"database/sql"
+	"errors"
 	"strings"
 	"testing"
 	"time"
@@ -711,6 +713,12 @@ func TestUpsertMusicChannelIDCreatesGuildScopedRow(t *testing.T) {
 	}
 	if loaded == nil || loaded.ChannelID == nil || *loaded.ChannelID != "music-channel-1" {
 		t.Fatalf("unexpected loaded music channel: %+v", loaded)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	loaded, err = db.GetMusicChannelConfigContext(ctx, "guild-1")
+	if loaded != nil || !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled lookup returned config=%+v, error=%v; want nil and context.Canceled", loaded, err)
 	}
 }
 

@@ -619,6 +619,11 @@ func (d *Database) ListAllTTSChannelConfigs() ([]*models.TTSChannel, error) {
 
 // GetMusicChannelConfig returns the persisted music channel configuration for one guild.
 func (d *Database) GetMusicChannelConfig(guildID string) (*models.MusicChannel, error) {
+	return d.GetMusicChannelConfigContext(context.Background(), guildID)
+}
+
+// GetMusicChannelConfigContext loads the music channel until ctx is canceled.
+func (d *Database) GetMusicChannelConfigContext(ctx context.Context, guildID string) (*models.MusicChannel, error) {
 	query := `
 		SELECT id, guild_id, channel_id, panel_message_id, panel_repost_after, config_generation, enabled, created_at, updated_at
 		FROM music_channels
@@ -626,7 +631,7 @@ func (d *Database) GetMusicChannelConfig(guildID string) (*models.MusicChannel, 
 	`
 
 	config := &models.MusicChannel{}
-	if err := scanMusicChannel(d.db.QueryRow(query, guildID), config); err != nil {
+	if err := scanMusicChannel(d.db.QueryRowContext(ctx, query, guildID), config); err != nil {
 		if err == sql.ErrNoRows {
 			return nil, nil
 		}
