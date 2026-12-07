@@ -1,4 +1,4 @@
-.PHONY: all build run clean test race lint docker-build docker-build-source docker-up docker-qa docker-live-qa docker-down docker-logs migrate-legacy-db migrate-legacy-db-verify deps native-deps native-deps-verify tidy tts-latency-evidence tts-latency-verify tts-discord-e2e help
+.PHONY: all build run clean test race lint docker-build docker-build-source docker-up docker-qa docker-live-qa docker-down docker-logs migrate-legacy-db migrate-legacy-db-verify deps native-deps native-deps-verify tidy tts-discord-e2e help
 
 BINARY_NAME=poolbot
 GO_PACKAGES=./cmd/... ./internal/...
@@ -45,17 +45,6 @@ test:
 race:
 	@echo "Running race detector..."
 	@go test -race $(GO_PACKAGES)
-
-tts-latency-evidence:
-	@echo "Generating TTS latency harness evidence..."
-	@$(PYTHON) scripts/tts_latency_harness_verification.py --generate-only
-	@echo "TTS latency harness evidence generated"
-
-tts-latency-verify:
-	@echo "Generating TTS latency harness evidence and verifying Task 7-10 gates..."
-	@$(PYTHON) -m unittest scripts.test_tts_latency_harness_verification
-	@$(PYTHON) scripts/tts_latency_harness_verification.py
-	@echo "TTS latency harness evidence and Task 7-10 gate verification complete"
 
 tts-discord-e2e:
 	@echo "Running live Discord voice E2E probe..."
@@ -120,9 +109,9 @@ native-deps:
 	@echo "Native dependencies installed"
 
 native-deps-verify:
-	@echo "Verifying native dependency setup wiring..."
+	@echo "Running libdave installer regression checks..."
 	@$(PYTHON) -m unittest scripts.test_native_dependency_setup scripts.test_install_libdave_extraction
-	@echo "Native dependency setup wiring verified"
+	@echo "libdave installer regression checks passed"
 
 deps: native-deps
 	@echo "Downloading Go dependencies..."
@@ -141,8 +130,6 @@ help:
 	@echo "  make clean        - Remove the built binary"
 	@echo "  make test         - Run tests"
 	@echo "  make race         - Run tests with race detector"
-	@echo "  make tts-latency-evidence - Generate TTS latency harness evidence artifacts"
-	@echo "  make tts-latency-verify - Generate TTS latency harness evidence and verify Task 7-10 gates"
 	@echo "  make tts-discord-e2e - Run live two-bot Discord voice E2E probe"
 	@echo "  make lint         - Run golangci-lint"
 	@echo "  make docker-build - Build Docker image"

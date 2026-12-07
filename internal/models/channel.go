@@ -36,8 +36,7 @@ type ChannelConfig struct {
 	LastActivity     *time.Time
 }
 
-// InactiveRearmDecision is the narrow scheduling metadata returned after a
-// successful inactive-mode activity update.
+// InactiveRearmDecision is the scheduling metadata returned by an inactive-mode activity update.
 type InactiveRearmDecision struct {
 	Option           string
 	Interval         int

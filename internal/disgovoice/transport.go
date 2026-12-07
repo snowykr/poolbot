@@ -64,7 +64,10 @@ func IsRecoverableVoiceTransportSendError(err error) bool {
 	return errors.As(err, &recoverable)
 }
 
-const defaultSpeakingTimeout = 5 * time.Second
+const (
+	defaultSpeakingTimeout = 5 * time.Second
+	joinTeardownReserve    = 2 * time.Second
+)
 
 // Session is the minimal Discord gateway contract required for voice state updates.
 type Session interface {
@@ -192,7 +195,7 @@ func NewManager(session Session, selfUserID string, options ...ManagerOption) (M
 	if manager.log != nil {
 		disgoOptions = append(disgoOptions, disgovoice.WithLogger(manager.log))
 	}
-	manager.inner = disgovoice.NewManager(stateUpdate, userID, disgoOptions...)
+	manager.inner = disgovoice.NewManager(recordJoinCleanupLeaveSend(stateUpdate), userID, disgoOptions...)
 	return manager, nil
 }
 
@@ -247,13 +250,15 @@ func (m *managerImpl) Join(ctx context.Context, guildID, channelID string, cfg J
 	gateway := rawConn.Gateway()
 	m.rememberGatewayTarget(gateway, parsedGuildID.String(), parsedChannelID.String())
 	m.attachGatewayTargetMediaKey(gateway, rawConn.UDP())
-	if err := rawConn.Open(ctx, parsedChannelID, cfg.Mute, cfg.Deaf); err != nil {
+	openCtx, cancelOpen := withJoinTeardownReserve(ctx)
+	defer cancelOpen()
+	if err := rawConn.Open(openCtx, parsedChannelID, cfg.Mute, cfg.Deaf); err != nil {
 		m.forgetGatewayTarget(gateway)
 		enteredChannelID := rawConn.ChannelID()
-		closeCtx, cancel := context.WithTimeout(context.Background(), defaultSpeakingTimeout)
+		closeCtx, cancel := joinTeardownContext(ctx)
 		defer cancel()
-		rawConn.Close(closeCtx)
-		if enteredChannelID != nil {
+		cleanupLeaveDelivered := closeFailedJoin(closeCtx, rawConn)
+		if enteredChannelID != nil && cleanupLeaveDelivered {
 			return nil, &JoinCleanupLeaveError{ChannelID: enteredChannelID.String(), Err: err}
 		}
 		return nil, err
@@ -264,6 +269,23 @@ func (m *managerImpl) Join(ctx context.Context, guildID, channelID string, cfg J
 	connection.owner = m.owner
 	m.attachGatewayTargetConnection(gateway, connection)
 	return connection, nil
+}
+
+func withJoinTeardownReserve(joinCtx context.Context) (context.Context, context.CancelFunc) {
+	joinDeadline, ok := joinCtx.Deadline()
+	if !ok {
+		return context.WithCancel(joinCtx)
+	}
+	reserve := min(joinTeardownReserve, time.Until(joinDeadline)/4)
+	return context.WithDeadline(joinCtx, joinDeadline.Add(-reserve))
+}
+
+func joinTeardownContext(joinCtx context.Context) (context.Context, context.CancelFunc) {
+	teardownDeadline := time.Now().Add(defaultSpeakingTimeout)
+	if joinDeadline, ok := joinCtx.Deadline(); ok && joinDeadline.Before(teardownDeadline) {
+		teardownDeadline = joinDeadline
+	}
+	return context.WithDeadline(context.Background(), teardownDeadline)
 }
 
 func (m *managerImpl) Close(ctx context.Context) {

@@ -20,7 +20,7 @@
 ## CONVENTIONS
 
 - Keep command schema changes in `command_schema.go`; do not duplicate command trees in tests or handlers.
-- Treat `ttsIngressJob` fields as an observable timing contract. E2E, latency harness, and logs depend on those names.
+- Treat `ttsIngressJob` fields as an observable timing contract. E2E and logs depend on those names.
 - Session state is per guild. Preserve queue capacity, voice-channel conflict handling, and stale generation checks.
 - Playback failure scope lives in `classifyTTSPlaybackFailure`: failures of one message (synth transport or oversized response, text/model rejection, ffmpeg/packet errors, author left/moved/unavailable, stale config generation, selected bot unavailable) are job-scoped and keep the session and voice connection; voice connect/speak failures, voice-channel changes, cancellation, recovered panics, and unclassified errors are terminal. After a job-scoped drop the worker still leaves when the queue is drained and only the bot remains in the channel.
 - `bot.go` uses injected function fields heavily. Prefer existing seams when testing behavior instead of adding global state.
@@ -37,7 +37,6 @@
 
 ```bash
 go test ./internal/bot
-go test ./internal/bot -run TestDeterministicTTSLatencyHarnessReportRoundtripAndFIFO -count=1
 ```
 
 High-signal files:
@@ -45,4 +44,3 @@ High-signal files:
 - `commands_flow_test.go` for command routing and responses.
 - `cleanup_test.go` and `expiry_worker_test.go` for cleanup behavior.
 - `tts_ingress_test.go`, `tts_session_manager_test.go`, `tts_playback_test.go`, and `tts_playback_failure_policy_test.go` for TTS flow.
-- `test_flow_matrix_test.go` for the checked-in flow matrix contract.

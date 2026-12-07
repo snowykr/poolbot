@@ -18,8 +18,7 @@ var ErrQueueFull = errors.New("music queue is full")
 // ErrVoiceChannelConflict reports that a guild session is owned by another voice channel.
 var ErrVoiceChannelConflict = errors.New("music session is locked to another voice channel")
 
-// ErrStopInProgress reports that a track could not be queued because the guild
-// session was still tearing down a stop when the caller gave up waiting.
+// ErrStopInProgress reports that a stop was still tearing down when Enqueue gave up waiting.
 var ErrStopInProgress = errors.New("music session stop is in progress")
 
 // Track describes a resolved music item queued for playback.
@@ -37,8 +36,7 @@ type Track struct {
 	QueueItemID    string
 }
 
-// PlaybackControl is passed through playback contexts so frame delivery can
-// backpressure while a session is paused without restarting the track.
+// PlaybackControl lets frame delivery wait while the session is paused.
 type PlaybackControl interface {
 	WaitIfPaused(context.Context) error
 }
@@ -63,7 +61,7 @@ type SessionEvent struct {
 	Snapshot SessionSnapshot
 }
 
-// SessionEventCallback observes state changes. It is invoked after mutation and outside manager locks.
+// SessionEventCallback observes session state changes and runs asynchronously.
 type SessionEventCallback func(SessionEvent)
 
 // SessionLogEvent reports operationally relevant music session transitions.
@@ -91,11 +89,10 @@ type SessionLogEvent struct {
 	RetryPending         bool
 }
 
-// SessionLogCallback observes session diagnostic events. It is invoked outside manager locks.
+// SessionLogCallback observes session diagnostic events and runs asynchronously.
 type SessionLogCallback func(SessionLogEvent)
 
-// RecoverableRetryPolicy decides whether a recoverable transport failure should
-// reconnect and retry playback for the same voice channel.
+// RecoverableRetryPolicy decides whether a recoverable transport failure is retried in a voice channel.
 type RecoverableRetryPolicy func(guildID, voiceChannelID string) bool
 
 // SessionSnapshot captures a guild session's current playback and queued tracks.
