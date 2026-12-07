@@ -1,6 +1,7 @@
 package bot
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -71,7 +72,7 @@ type gatewayStormRuntime struct {
 	closeCh    chan struct{}
 }
 
-func (r *gatewayStormRuntime) Close() error {
+func (r *gatewayStormRuntime) Close(context.Context) error {
 	r.closeCalls.Add(1)
 	if r.closeCh != nil {
 		select {

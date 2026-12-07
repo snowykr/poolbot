@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/sirupsen/logrus"
+	"golang.org/x/term"
 	"gopkg.in/natefinch/lumberjack.v2"
 )
 
@@ -22,10 +23,7 @@ var (
 var (
 	ansiColorSequence = regexp.MustCompile("\x1b\\[[0-9;]*m")
 
-	stdoutIsTerminal = func() bool {
-		info, err := os.Stdout.Stat()
-		return err == nil && info.Mode()&os.ModeCharDevice != 0
-	}
+	stdoutIsTerminal = func() bool { return term.IsTerminal(int(os.Stdout.Fd())) }
 )
 
 type colorlessFormatter struct {

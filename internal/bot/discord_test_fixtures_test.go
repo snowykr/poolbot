@@ -2,6 +2,7 @@ package bot
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -255,13 +256,13 @@ func (r *discordSessionRuntime) Session() *discordSession {
 	}
 	return r.session
 }
-func (r *discordSessionRuntime) Open() error {
+func (r *discordSessionRuntime) Open(context.Context) error {
 	if r == nil || r.session == nil {
 		return fmt.Errorf("discord test runtime is unavailable")
 	}
 	return r.session.Open()
 }
-func (r *discordSessionRuntime) Close() error {
+func (r *discordSessionRuntime) Close(context.Context) error {
 	if r == nil || r.session == nil {
 		return nil
 	}

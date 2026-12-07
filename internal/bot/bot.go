@@ -430,13 +430,37 @@ func New(cfg *config.Config, db *database.Database) (*Bot, error) {
 	return bot, nil
 }
 
-// Start opens the Discord session and connects the bot to Discord.
-func (b *Bot) Start() error {
+// Start opens the Discord runtimes. The caller must Stop the bot even if startup fails.
+func (b *Bot) Start(ctx context.Context) (err error) {
+	b.startupMu.Lock()
+	b.startupCtx = ctx
+	b.startupMu.Unlock()
+	defer func() {
+		b.startupMu.Lock()
+		b.startupCtx = nil
+		b.startupMu.Unlock()
+	}()
+
+	if b.lifecycleCancel != nil {
+		stop := context.AfterFunc(ctx, b.lifecycleCancel)
+		defer func() {
+			stop()
+			if err != nil || ctx.Err() != nil {
+				b.lifecycleCancel()
+			}
+		}()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if b.sessionOpenFn != nil {
-		if err := b.sessionOpenFn(); err != nil {
+		if err := b.sessionOpenFn(ctx); err != nil {
 			return fmt.Errorf("failed to open Discord session: %w", annotateDiscordSessionOpenError(err))
 		}
 
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		logger.Info("Bot connected to Discord")
 		return nil
 	}
@@ -445,16 +469,19 @@ func (b *Bot) Start() error {
 	if err != nil {
 		return fmt.Errorf("failed to open Discord session: %w", err)
 	}
-	if err := runtime.Open(); err != nil {
+	if err := runtime.Open(ctx); err != nil {
 		return fmt.Errorf("failed to open Discord session: %w", annotateDiscordSessionOpenError(err))
 	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if b.musicRuntime != nil {
-		if err := b.musicRuntime.Open(); err != nil {
-			if closeErr := runtime.Close(); closeErr != nil {
-				return fmt.Errorf("failed to open music Discord session: %w (also failed to close primary Discord session: %v)", annotateDiscordSessionOpenError(err), closeErr)
-			}
+		if err := b.musicRuntime.Open(ctx); err != nil {
 			return fmt.Errorf("failed to open music Discord session: %w", annotateDiscordSessionOpenError(err))
 		}
+	}
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 
 	logger.Info("Bot connected to Discord")
@@ -495,8 +522,14 @@ func shouldSuppressDiscordGatewayLog(level int, message string) bool {
 	return false
 }
 
+func (b *Bot) gatewayReadyCanceled() bool {
+	b.startupMu.Lock()
+	defer b.startupMu.Unlock()
+	return b.backgroundContext().Err() != nil || (b.startupCtx != nil && b.startupCtx.Err() != nil)
+}
+
 func (b *Bot) handleReadyEvent(username, userID string, guildCount int) {
-	if b.closeGatewayOnReadyStorm("main") {
+	if b.gatewayReadyCanceled() || b.closeGatewayOnReadyStorm("main") {
 		return
 	}
 

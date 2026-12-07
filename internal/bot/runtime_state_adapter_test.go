@@ -29,10 +29,10 @@ func TestDiscordRuntimeNilSafety(t *testing.T) {
 	if runtime.Session() != nil {
 		t.Fatal("expected nil session for nil runtime")
 	}
-	if err := runtime.Close(); err != nil {
+	if err := runtime.Close(t.Context()); err != nil {
 		t.Fatalf("expected nil runtime close to succeed, got %v", err)
 	}
-	if err := runtime.Open(); err == nil {
+	if err := runtime.Open(t.Context()); err == nil {
 		t.Fatal("expected nil runtime open to fail")
 	}
 }
@@ -1371,8 +1371,8 @@ func (r *stubDiscordRuntime) Session() *discordSession { return r.session }
 func (r *stubDiscordRuntime) SupportsGuildMemberHydration() bool {
 	return r.supportsGuildMemberHydrationResult
 }
-func (r *stubDiscordRuntime) Open() error                                       { return nil }
-func (r *stubDiscordRuntime) Close() error                                      { return nil }
+func (r *stubDiscordRuntime) Open(context.Context) error                        { return nil }
+func (r *stubDiscordRuntime) Close(context.Context) error                       { return nil }
 func (r *stubDiscordRuntime) Channel(channelID string) (*discordChannel, error) { return nil, nil }
 func (r *stubDiscordRuntime) Guild(guildID string) (*discordGuild, error) {
 	if r.guildFn != nil {

@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"os"
@@ -21,7 +22,7 @@ type databaseRunner interface {
 }
 
 type botRunner interface {
-	Start() error
+	Start(context.Context) error
 	Stop()
 	FatalErrors() <-chan error
 }
@@ -67,11 +68,17 @@ func defaultRuntimeDeps() runtimeDeps {
 }
 
 func runApp(deps runtimeDeps, signalCh <-chan os.Signal) error {
+	shutdown := superviseShutdown(signalCh, deps.shutdownTimeout, deps.forceExit)
+	defer shutdown.release()
+
 	cfg, err := deps.loadConfig()
 	if err != nil {
 		return fmt.Errorf("failed to load config: %w", err)
 	}
 
+	if shutdown.requested.Err() != nil {
+		return nil
+	}
 	deps.initLogger(cfg.LogLevel)
 	defer func() {
 		if err := deps.closeLogger(); err != nil {
@@ -83,8 +90,6 @@ func runApp(deps runtimeDeps, signalCh <-chan os.Signal) error {
 	}
 	deps.loggerInfo("Starting PoolBot...")
 
-	shutdown := superviseShutdown(signalCh, deps.shutdownTimeout, deps.forceExit)
-	defer shutdown.release()
 	startupInterrupted := func() bool {
 		if shutdown.requested.Err() == nil {
 			return false
@@ -93,8 +98,13 @@ func runApp(deps runtimeDeps, signalCh <-chan os.Signal) error {
 		return true
 	}
 
+	if startupInterrupted() {
+		return nil
+	}
+
 	db, err := deps.newDatabase(cfg.DatabaseDSN())
 	if err != nil {
+		shutdown.beginFatalShutdown()
 		deps.loggerError("Failed to initialize database: %v", err)
 		return fmt.Errorf("failed to initialize database: %w", err)
 	}
@@ -108,6 +118,7 @@ func runApp(deps runtimeDeps, signalCh <-chan os.Signal) error {
 	}
 
 	if err := db.Migrate(); err != nil {
+		shutdown.beginFatalShutdown()
 		deps.loggerError("Failed to run migrations: %v", err)
 		return fmt.Errorf("failed to run migrations: %w", err)
 	}
@@ -117,21 +128,22 @@ func runApp(deps runtimeDeps, signalCh <-chan os.Signal) error {
 
 	poolBot, err := deps.newBot(cfg, db)
 	if err != nil {
+		shutdown.beginFatalShutdown()
 		deps.loggerError("Failed to create bot: %v", err)
 		return fmt.Errorf("failed to create bot: %w", err)
 	}
+	defer poolBot.Stop()
 	if startupInterrupted() {
 		return nil
 	}
 
-	if err := startBot(shutdown.requested, deps.startupTimeout, poolBot); err != nil {
+	if err := startBot(shutdown, deps.startupTimeout, poolBot); err != nil {
 		if startupInterrupted() {
 			return nil
 		}
 		deps.loggerError("Failed to start bot: %v", err)
 		return fmt.Errorf("failed to start bot: %w", err)
 	}
-	defer poolBot.Stop()
 
 	deps.loggerInfo("Bot is now running. Press CTRL+C to exit.")
 	select {
@@ -144,28 +156,36 @@ func runApp(deps runtimeDeps, signalCh <-chan os.Signal) error {
 	}
 }
 
-func startBot(shutdownRequested context.Context, timeout time.Duration, poolBot botRunner) error {
-	ctx := shutdownRequested
+func startBot(shutdown *shutdownSupervisor, timeout time.Duration, poolBot botRunner) error {
+	ctx := shutdown.requested
 	if timeout > 0 {
 		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(shutdownRequested, timeout)
+		ctx, cancel = context.WithTimeout(ctx, timeout)
 		defer cancel()
 	}
 
 	started := make(chan error, 1)
-	go func() { started <- poolBot.Start() }()
+	go func() { started <- poolBot.Start(ctx) }()
 
+	var startErr error
 	select {
-	case err := <-started:
-		return err
+	case startErr = <-started:
+		if ctx.Err() == nil {
+			if startErr != nil {
+				shutdown.beginFatalShutdown()
+			}
+			return startErr
+		}
+		if shutdown.requested.Err() == nil {
+			shutdown.beginFatalShutdown()
+		}
 	case <-ctx.Done():
+		if shutdown.requested.Err() == nil {
+			shutdown.beginFatalShutdown()
+		}
+		startErr = <-started
 	}
-	select {
-	case err := <-started:
-		return err
-	default:
-		return fmt.Errorf("gave up waiting for the Discord session to open: %w", ctx.Err())
-	}
+	return fmt.Errorf("startup interrupted while opening Discord session: %w", errors.Join(ctx.Err(), startErr))
 }
 
 const (
