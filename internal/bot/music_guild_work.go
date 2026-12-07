@@ -1,6 +1,7 @@
 package bot
 
 import (
+	"errors"
 	"slices"
 	"strings"
 	"sync"
@@ -9,11 +10,25 @@ import (
 const (
 	maxMusicGuildWorkDepth = 10
 	musicShutdownMessage   = "봇이 종료 중이라 요청을 처리하지 못했습니다. 잠시 후 다시 시도해 주세요."
+
+	musicRequestFailedMessage = "요청을 처리하는 중 오류가 발생했습니다. 잠시 후 다시 시도해 주세요."
+)
+
+var (
+	errMusicRequestShutdown = errors.New("music request refused during shutdown")
+	errMusicRequestFailed   = errors.New("music request failed unexpectedly")
 )
 
 type musicGuildWork struct {
-	run     func()
-	refused func()
+	run       func()
+	abandoned func(reason error)
+}
+
+func musicGuildWorkAbandonedMessage(reason error) string {
+	if errors.Is(reason, errMusicRequestShutdown) {
+		return musicShutdownMessage
+	}
+	return musicRequestFailedMessage
 }
 
 type musicGuildWorkSlot struct {
@@ -149,7 +164,7 @@ func (b *Bot) drainMusicGuildWorkIfReady(guildID string) {
 		return
 	}
 	for _, work := range b.musicGuildWork.abandon(guildID) {
-		refuseMusicGuildWork(work)
+		abandonMusicGuildWork(work, errMusicRequestShutdown)
 	}
 }
 
@@ -161,17 +176,17 @@ func (b *Bot) drainMusicGuildWork(guildID string) {
 			return
 		}
 		if b.backgroundContext().Err() != nil {
-			refuseMusicGuildWork(slot.work)
-		} else {
-			runRecovered("music_guild_work", slot.work.run)
+			abandonMusicGuildWork(slot.work, errMusicRequestShutdown)
+		} else if runRecovered("music_guild_work", slot.work.run) {
+			abandonMusicGuildWork(slot.work, errMusicRequestFailed)
 		}
 		finished = slot
 	}
 }
 
-func refuseMusicGuildWork(work *musicGuildWork) {
-	if work.refused == nil {
+func abandonMusicGuildWork(work *musicGuildWork, reason error) {
+	if work.abandoned == nil {
 		return
 	}
-	runRecovered("music_guild_work_refused", work.refused)
+	runRecovered("music_guild_work_abandoned", func() { work.abandoned(reason) })
 }

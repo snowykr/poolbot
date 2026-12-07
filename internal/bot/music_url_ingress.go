@@ -93,8 +93,12 @@ func (b *Bot) handleMusicURLMessageIngressHandle(handle musicURLMessageHandle) m
 		run: func() {
 			b.addMusicTrackFromURLMessage(guildID, channelID, messageID, userID, voiceChannelID, query)
 		},
-		refused: func() {
-			logger.Warn("event=%q action=%q outcome=%q guild_id=%q channel_id=%q message_id=%q user_id=%q", "music_url_ingress", "add_track", "shutdown", guildID, channelID, messageID, userID)
+		abandoned: func(reason error) {
+			if errors.Is(reason, errMusicRequestShutdown) {
+				logger.Warn("event=%q action=%q outcome=%q guild_id=%q channel_id=%q message_id=%q user_id=%q", "music_url_ingress", "add_track", "shutdown", guildID, channelID, messageID, userID)
+				return
+			}
+			b.notifyMusicURLIngressFailure(guildID, channelID, messageID, userID, reason)
 		},
 	})
 	return result

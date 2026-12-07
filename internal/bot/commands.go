@@ -460,7 +460,9 @@ func (b *Bot) handleImmediateCleanupTargetHandle(handle commandInteractionHandle
 	}
 	started := b.goBackground("immediate_cleanup", func() {
 		defer release()
-		b.runImmediateCleanup(handle, channel, duration, formattedTime)
+		if runRecovered("immediate_cleanup", func() { b.runImmediateCleanup(handle, channel, duration, formattedTime) }) {
+			b.followUpWithEmbedHandle(handle, "❌ 오류 발생", immediateCleanupFailureMessage, 0xED4245)
+		}
 	})
 	if !started {
 		release()

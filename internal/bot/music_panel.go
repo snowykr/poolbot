@@ -634,8 +634,8 @@ func (b *Bot) handleMusicPanelModalSubmit(handle commandInteractionHandle, data 
 			return
 		}
 		slot.start(musicGuildWork{
-			run:     func() { b.createMusicPanelSearchSession(handle, panelMessageID, userID, query) },
-			refused: func() { b.followUpMusicPanelShutdown("initial_search_shutdown", handle, nil) },
+			run:       func() { b.createMusicPanelSearchSession(handle, panelMessageID, userID, query) },
+			abandoned: func(reason error) { b.followUpMusicPanelAbandoned("initial_search_abandoned", handle, nil, reason) },
 		})
 		return
 	}
@@ -644,13 +644,13 @@ func (b *Bot) handleMusicPanelModalSubmit(handle commandInteractionHandle, data 
 		return
 	}
 	slot.start(musicGuildWork{
-		run:     func() { b.addMusicTrackFromPanelModal(handle, data, userID, voiceChannelID, query) },
-		refused: func() { b.followUpMusicPanelShutdown("url_add_shutdown", handle, nil) },
+		run:       func() { b.addMusicTrackFromPanelModal(handle, data, userID, voiceChannelID, query) },
+		abandoned: func(reason error) { b.followUpMusicPanelAbandoned("url_add_abandoned", handle, nil, reason) },
 	})
 }
 
-func musicPanelShutdownMessageSpec() discordMessageSpec {
-	return discordMessageSpec{Embeds: []discordEmbedSpec{{Title: "❌ 오류", Description: musicShutdownMessage, Color: musicCommandErrorColor}}, Ephemeral: true}
+func musicPanelAbandonedMessageSpec(reason error) discordMessageSpec {
+	return discordMessageSpec{Embeds: []discordEmbedSpec{{Title: "❌ 오류", Description: musicGuildWorkAbandonedMessage(reason), Color: musicCommandErrorColor}}, Ephemeral: true}
 }
 
 func (b *Bot) respondMusicPanelGuildBusy(handle commandInteractionHandle) {
@@ -660,8 +660,8 @@ func (b *Bot) respondMusicPanelGuildBusy(handle commandInteractionHandle) {
 	}
 }
 
-func (b *Bot) followUpMusicPanelShutdown(action string, handle commandInteractionHandle, session *musicPanelSearchSession) {
-	if _, err := b.createMusicPanelSearchFollowupMessage(handle, musicPanelShutdownMessageSpec()); err != nil {
+func (b *Bot) followUpMusicPanelAbandoned(action string, handle commandInteractionHandle, session *musicPanelSearchSession, reason error) {
+	if _, err := b.createMusicPanelSearchFollowupMessage(handle, musicPanelAbandonedMessageSpec(reason)); err != nil {
 		b.logMusicPanelInteractionFailure(action, handle, session, err)
 	}
 }
@@ -719,8 +719,8 @@ func (b *Bot) handleMusicPanelSearchModalSubmit(handle commandInteractionHandle,
 		return
 	}
 	slot.start(musicGuildWork{
-		run:     func() { b.replaceMusicPanelSearchSession(handle, data, session, query) },
-		refused: func() { b.followUpMusicPanelShutdown("keyword_change_shutdown", handle, session) },
+		run:       func() { b.replaceMusicPanelSearchSession(handle, data, session, query) },
+		abandoned: func(reason error) { b.followUpMusicPanelAbandoned("keyword_change_abandoned", handle, session, reason) },
 	})
 }
 
@@ -977,9 +977,9 @@ func (b *Bot) handleMusicPanelSearchConfirm(handle commandInteractionHandle, dat
 	}
 	slot.start(musicGuildWork{
 		run: func() { b.enqueueMusicPanelSearchSelection(handle, session, userID, voiceChannelID, selected) },
-		refused: func() {
-			if _, err := handle.updateOriginalResponse(musicPanelShutdownMessageSpec()); err != nil {
-				b.logMusicPanelInteractionFailure("confirm_shutdown_update", handle, session, err)
+		abandoned: func(reason error) {
+			if _, err := handle.updateOriginalResponse(musicPanelAbandonedMessageSpec(reason)); err != nil {
+				b.logMusicPanelInteractionFailure("confirm_abandoned_update", handle, session, err)
 			}
 		},
 	})
