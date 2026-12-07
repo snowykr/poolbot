@@ -245,7 +245,6 @@ func (closeOnWriteWriter) Write(p []byte) (int, error) {
 }
 
 func TestDebugDoesNotHoldLoggerLockDuringWrite(t *testing.T) {
-	resetLoggerAfter(t)
 	logMu.Lock()
 	log = logrus.New()
 	log.SetLevel(logrus.DebugLevel)
