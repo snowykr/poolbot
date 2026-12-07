@@ -8,7 +8,6 @@ import io
 from importlib import import_module
 import math
 import os
-import queue
 import shutil
 import socket
 import subprocess
@@ -1206,46 +1205,86 @@ def transcode_mp3_bytes(
         ) from exc
 
 
+class ResolverSaturatedError(asyncio.TimeoutError):
+    pass
+
+
 class EdgeResolverExecutor(ThreadPoolExecutor):
-    def __init__(self, max_workers: int) -> None:
+    def __init__(self, max_workers: int, queue_capacity: int) -> None:
         super().__init__(max_workers=max_workers)
         self._bound = max_workers
-        self._guard = threading.Lock()
+        self._queue_capacity = queue_capacity
+        self._work = threading.Condition()
         self._started = 0
-        self._lookups: queue.SimpleQueue[
-            tuple[Future[object], Callable[[], object]]
-        ] = queue.SimpleQueue()
+        self._busy = 0
+        self._waiting: deque[tuple[Future[object], Callable[[], object]]] = deque()
+
+    @property
+    def queued(self) -> int:
+        with self._work:
+            return len(self._waiting)
 
     def submit(
         self, fn: Callable[..., object], /, *args: object, **kwargs: object
     ) -> Future[object]:
         lookup: Future[object] = Future()
-        self._lookups.put((lookup, partial(fn, *args, **kwargs)))
-        with self._guard:
-            if self._started < self._bound:
+        entry = (lookup, partial(fn, *args, **kwargs))
+        with self._work:
+            free_workers = self._bound - self._busy
+            if len(self._waiting) >= free_workers + self._queue_capacity:
+                raise ResolverSaturatedError("resolver queue is full")
+            self._waiting.append(entry)
+            if self._started < self._bound and self._started - self._busy < len(
+                self._waiting
+            ):
                 self._started += 1
                 threading.Thread(
                     target=self._run_lookups,
                     name=f"tts-edge-resolver-{self._started}",
                     daemon=True,
                 ).start()
+            self._work.notify()
+        lookup.add_done_callback(partial(self._forget_cancelled, entry))
         return lookup
 
     def shutdown(self, wait: bool = True, *, cancel_futures: bool = False) -> None:
         return None
 
+    def _forget_cancelled(
+        self,
+        entry: tuple[Future[object], Callable[[], object]],
+        lookup: Future[object],
+    ) -> None:
+        if not lookup.cancelled():
+            return
+        with self._work:
+            try:
+                self._waiting.remove(entry)
+            except ValueError:
+                pass
+
     def _run_lookups(self) -> None:
         while True:
-            lookup, resolve = self._lookups.get()
-            if not lookup.set_running_or_notify_cancel():
-                continue
+            with self._work:
+                while not self._waiting:
+                    self._work.wait()
+                lookup, resolve = self._waiting.popleft()
+                self._busy += 1
             try:
-                lookup.set_result(resolve())
-            except BaseException as exc:
-                lookup.set_exception(exc)
+                if lookup.set_running_or_notify_cancel():
+                    try:
+                        lookup.set_result(resolve())
+                    except BaseException as exc:
+                        lookup.set_exception(exc)
+            finally:
+                with self._work:
+                    self._busy -= 1
 
 
-edge_resolver_executor = EdgeResolverExecutor(SYNTH_MAX_CONCURRENCY)
+EDGE_RESOLVER_QUEUE_CAPACITY = max(1, SYNTH_MAX_CONCURRENCY // 4)
+edge_resolver_executor = EdgeResolverExecutor(
+    SYNTH_MAX_CONCURRENCY, EDGE_RESOLVER_QUEUE_CAPACITY
+)
 
 
 def run_without_joining_executor_threads(

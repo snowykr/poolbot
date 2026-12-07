@@ -146,9 +146,9 @@ class EdgeSynthBudgetTest(unittest.TestCase):
         ), ThreadPoolExecutor(max_workers=attempts) as callers:
             causes = list(callers.map(attempt, range(attempts)))
 
-        self.assertEqual(
-            [asyncio.TimeoutError] * attempts, [type(cause) for cause in causes]
-        )
+        self.assertEqual(attempts, len(causes))
+        for cause in causes:
+            self.assertIsInstance(cause, asyncio.TimeoutError)
         self.assertLessEqual(len(entered), resolver_bound)
         self.assertLessEqual(
             sum(thread.is_alive() for thread in entered), resolver_bound
