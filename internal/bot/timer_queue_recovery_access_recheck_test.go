@@ -2,18 +2,31 @@ package bot
 
 import (
 	"context"
+	"errors"
 	"net/http"
-	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"poolbot/internal/models"
 )
 
-func TestTimerQueueRecoveryResumesOnAScheduledRecheckAfterAccessReturns(t *testing.T) {
-	const deniedAttempts = 6
+func timerPermissionRecoveryTestClock() func() time.Time {
+	start := time.Now()
+	base := time.Date(2026, time.November, 20, 12, 0, 0, 0, time.UTC)
+	return func() time.Time { return base.Add(time.Since(start)) }
+}
 
+func newTimerPermissionRecoveryTestBot(state *replaceableTimerConfig, now func() time.Time) *Bot {
+	b := newTestBot()
+	b.cleanupNowFn = now
+	b.getChannelConfigFn = state.current
+	b.recordCleanupPermissionDenialFn = state.recordDenial
+	return b
+}
+
+func TestTimerQueueRecoverySuspendsAfterThreeDeniedRoundsWithoutAutoResuming(t *testing.T) {
 	tests := []struct {
 		name string
 		err  error
@@ -25,246 +38,266 @@ func TestTimerQueueRecoveryResumesOnAScheduledRecheckAfterAccessReturns(t *testi
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			b := newTestBot()
-			t.Cleanup(b.Stop)
-			b.getChannelConfigFn = func(guildID, channelID string) (*models.Channel, error) {
-				return enabledTimerConfig(guildID, channelID), nil
-			}
-			var fetches atomic.Int32
-			recovered := make(chan struct{})
-			b.fetchChannelMessagesPageFn = func(string, string) ([]*discordMessage, error) {
-				if fetches.Add(1) <= deniedAttempts {
+			synctest.Test(t, func(t *testing.T) {
+				now := timerPermissionRecoveryTestClock()
+				state := &replaceableTimerConfig{config: enabledTimerConfig("guild-1", "channel-1")}
+				b := newTimerPermissionRecoveryTestBot(state, now)
+				defer b.Stop()
+				var fetches atomic.Int32
+				fetch := func(string, string) ([]*discordMessage, error) {
+					if fetches.Add(1) > 3 {
+						return nil, nil
+					}
 					return nil, test.err
 				}
-				close(recovered)
-				return nil, nil
-			}
-			b.removeTimerConfigIfMatchesAndInvalidateMessageExpiriesFn = func(string, string, int, int64) (bool, error) {
-				t.Error("a permission error must not retire the persisted timer config")
-				return false, nil
-			}
-			delays := make(chan time.Duration, deniedAttempts)
-			b.cleanupWaitFn = func(_ context.Context, delay time.Duration) bool {
-				delays <- delay
-				return true
-			}
-
-			b.launchTimerStartupRestore("guild-1", "channel-1", 0)
-
-			select {
-			case <-recovered:
-			case <-time.After(2 * time.Second):
-				t.Fatal("expected the queue recovery to resume on a scheduled recheck once access returned")
-			}
-			for attempt := 0; attempt < deniedAttempts; attempt++ {
-				delay := <-delays
-				if want := computeTimerRetryDelay(attempt); delay != want {
-					t.Fatalf("recheck %d delay = %v, want %v", attempt, delay, want)
+				b.fetchChannelMessagesPageFn = fetch
+				b.removeTimerConfigIfMatchesAndInvalidateMessageExpiriesFn = func(string, string, int, int64) (bool, error) {
+					t.Error("a permission error must not retire the persisted timer config")
+					return false, nil
 				}
-				if delay > maxTimerRetryDelay {
-					t.Fatalf("recheck %d delay = %v exceeds the cap %v", attempt, delay, maxTimerRetryDelay)
+
+				b.launchTimerStartupRestore("guild-1", "channel-1", 0)
+				for attempt, delay := range []time.Duration{30 * time.Second, time.Minute} {
+					synctest.Wait()
+					row, _ := state.current("guild-1", "channel-1")
+					if fetches.Load() != int32(attempt+1) || row.DeniedAttempts != attempt+1 || row.DeniedRetryAt == nil || !row.DeniedRetryAt.Equal(now().Add(delay)) {
+						t.Fatalf("attempt %d: got %d scans and policy %+v, want one scan and a %v retry", attempt+1, fetches.Load(), row, delay)
+					}
+					time.Sleep(delay - time.Second)
+					b.handleMessageCreateActivityHandle(&messageCreateHandle{guildID: "guild-1", channelID: "channel-1", messageID: snowflakeID(now()), authorID: "user-1"})
+					synctest.Wait()
+					if fetches.Load() != int32(attempt+1) {
+						t.Fatalf("message activity bypassed the persisted deadline: %d scans, want %d", fetches.Load(), attempt+1)
+					}
+					time.Sleep(time.Second)
 				}
-			}
+				synctest.Wait()
+				row, _ := state.current("guild-1", "channel-1")
+				if fetches.Load() != 3 || row.DeniedAttempts != 3 || row.PermissionSuspendedAt == nil || row.DeniedRetryAt != nil || !row.Enabled {
+					t.Fatalf("after three denials got %d scans and policy %+v, want suspension without disabling config", fetches.Load(), row)
+				}
+
+				time.Sleep(48 * time.Hour)
+				b.handleMessageCreateActivityHandle(&messageCreateHandle{guildID: "guild-1", channelID: "channel-1", messageID: snowflakeID(now()), authorID: "user-1"})
+				synctest.Wait()
+				b.Stop()
+				restarted := newTimerPermissionRecoveryTestBot(state, now)
+				defer restarted.Stop()
+				restarted.fetchChannelMessagesPageFn = fetch
+				restarted.launchTimerStartupRestore("guild-1", "channel-1", 0)
+				time.Sleep(48 * time.Hour)
+				synctest.Wait()
+				if fetches.Load() != 3 {
+					t.Fatalf("suspended recovery made %d scans, want no scans after the third denial", fetches.Load())
+				}
+			})
 		})
 	}
 }
 
-func TestTimerQueueRecoveryRecheckExitsWithoutActingWhenTheConfigIsGone(t *testing.T) {
-	b := newTestBot()
-	t.Cleanup(b.Stop)
-	var configDeleted atomic.Bool
-	revalidated := make(chan struct{}, 1)
-	b.getChannelConfigFn = func(guildID, channelID string) (*models.Channel, error) {
-		if configDeleted.Load() {
-			revalidated <- struct{}{}
+func TestTimerQueueRecoveryRestartPreservesRemainingRetryWindow(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		now := timerPermissionRecoveryTestClock()
+		state := &replaceableTimerConfig{config: enabledTimerConfig("guild-1", "channel-1")}
+		b := newTimerPermissionRecoveryTestBot(state, now)
+		defer b.Stop()
+		b.fetchChannelMessagesPageFn = func(string, string) ([]*discordMessage, error) {
+			return nil, missingAccessError()
+		}
+		b.launchTimerStartupRestore("guild-1", "channel-1", 0)
+		synctest.Wait()
+		time.Sleep(17 * time.Second)
+		b.Stop()
+
+		restarted := newTimerPermissionRecoveryTestBot(state, now)
+		defer restarted.Stop()
+		var fetches atomic.Int32
+		restarted.fetchChannelMessagesPageFn = func(string, string) ([]*discordMessage, error) {
+			fetches.Add(1)
 			return nil, nil
 		}
-		return enabledTimerConfig(guildID, channelID), nil
-	}
-	var fetches atomic.Int32
-	b.fetchChannelMessagesPageFn = func(string, string) ([]*discordMessage, error) {
-		fetches.Add(1)
-		return nil, missingAccessError()
-	}
-	var rechecks atomic.Int32
-	b.cleanupWaitFn = func(context.Context, time.Duration) bool {
-		rechecks.Add(1)
-		configDeleted.Store(true)
-		return true
-	}
+		restarted.launchTimerStartupRestore("guild-1", "channel-1", 0)
+		time.Sleep(12 * time.Second)
+		synctest.Wait()
+		if fetches.Load() != 0 {
+			t.Fatalf("restart attempted %d Discord scans before the persisted deadline", fetches.Load())
+		}
+		time.Sleep(time.Second)
+		synctest.Wait()
+		if fetches.Load() != 1 {
+			t.Fatalf("restart attempted %d Discord scans at the original deadline, want 1", fetches.Load())
+		}
+	})
+}
 
-	b.launchTimerStartupRestore("guild-1", "channel-1", 0)
-
-	select {
-	case <-revalidated:
-	case <-time.After(2 * time.Second):
-		t.Fatal("expected the scheduled recheck to re-read the config")
-	}
-	if got := rechecks.Load(); got != 1 {
-		t.Fatalf("scheduled rechecks = %d, want 1", got)
-	}
-	if got := fetches.Load(); got != 1 {
-		t.Fatalf("fetch attempts = %d, want 1", got)
-	}
+func TestTimerQueueRecoveryRecheckExitsWithoutActingWhenTheConfigIsGone(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		state := &replaceableTimerConfig{config: enabledTimerConfig("guild-1", "channel-1")}
+		b := newTimerPermissionRecoveryTestBot(state, timerPermissionRecoveryTestClock())
+		defer b.Stop()
+		var reads atomic.Int32
+		b.getChannelConfigFn = func(guildID, channelID string) (*models.Channel, error) {
+			reads.Add(1)
+			return state.current(guildID, channelID)
+		}
+		var fetches atomic.Int32
+		b.fetchChannelMessagesPageFn = func(string, string) ([]*discordMessage, error) {
+			fetches.Add(1)
+			return nil, missingAccessError()
+		}
+		b.launchTimerStartupRestore("guild-1", "channel-1", 0)
+		synctest.Wait()
+		_, _ = state.remove("guild-1", "channel-1", 600, 4)
+		time.Sleep(30 * time.Second)
+		synctest.Wait()
+		if reads.Load() != 2 || fetches.Load() != 1 {
+			t.Fatalf("config reads = %d, fetch attempts = %d; want two reads and the original scan only", reads.Load(), fetches.Load())
+		}
+	})
 }
 
 func TestTimerQueueRecoveryKeepsOneRecheckOwnerUntilStop(t *testing.T) {
-	b := newTestBot()
-	t.Cleanup(b.Stop)
-	b.getChannelConfigFn = func(guildID, channelID string) (*models.Channel, error) {
-		return enabledTimerConfig(guildID, channelID), nil
-	}
-	var fetches atomic.Int32
-	b.fetchChannelMessagesPageFn = func(string, string) ([]*discordMessage, error) {
-		fetches.Add(1)
-		return nil, missingAccessError()
-	}
-	var waiting atomic.Int32
-	backingOff := make(chan struct{}, 8)
-	released := make(chan struct{}, 8)
-	b.cleanupWaitFn = func(ctx context.Context, _ time.Duration) bool {
-		waiting.Add(1)
-		backingOff <- struct{}{}
-		<-ctx.Done()
-		waiting.Add(-1)
-		released <- struct{}{}
-		return false
-	}
-
-	b.launchTimerStartupRestore("guild-1", "channel-1", 0)
-
-	select {
-	case <-backingOff:
-	case <-time.After(2 * time.Second):
-		t.Fatal("expected the denied queue recovery to back off")
-	}
-	for relaunch := 0; relaunch < 3; relaunch++ {
-		b.launchTimerStartupRestore("guild-1", "channel-1", 0)
-	}
-	if got := waiting.Load(); got != 1 {
-		t.Fatalf("in-flight recheck waits = %d, want 1", got)
-	}
-	if got := fetches.Load(); got != 1 {
-		t.Fatalf("fetch attempts = %d, want 1", got)
-	}
-
-	b.Stop()
-
-	select {
-	case <-released:
-	case <-time.After(2 * time.Second):
-		t.Fatal("expected the recheck owner to exit on Stop")
-	}
-	if got := fetches.Load(); got != 1 {
-		t.Fatalf("fetch attempts after Stop = %d, want 1", got)
-	}
-}
-
-type timerMessageWakeHarness struct {
-	bot        *Bot
-	mu         sync.Mutex
-	now        time.Time
-	fetchErr   error
-	rescanned  chan struct{}
-	backingOff chan context.Context
-}
-
-func newTimerMessageWakeHarness(t *testing.T, fetchErr error) *timerMessageWakeHarness {
-	t.Helper()
-
-	harness := &timerMessageWakeHarness{
-		bot:        newTestBot(),
-		now:        normalizeTimestamp(time.Date(2026, time.November, 20, 12, 0, 0, 0, time.UTC)),
-		fetchErr:   fetchErr,
-		rescanned:  make(chan struct{}, 8),
-		backingOff: make(chan context.Context, 8),
-	}
-	b := harness.bot
-	t.Cleanup(b.Stop)
-	b.cleanupNowFn = func() time.Time {
-		harness.mu.Lock()
-		defer harness.mu.Unlock()
-		return harness.now
-	}
-	b.getChannelConfigFn = func(guildID, channelID string) (*models.Channel, error) {
-		return enabledTimerConfig(guildID, channelID), nil
-	}
-	b.ensureMessageExpiryIfTimerConfigMatchesFn = func(*models.MessageExpiry, int, int64) (bool, error) {
-		return true, nil
-	}
-	fetches := 0
-	b.fetchChannelMessagesPageFn = func(string, string) ([]*discordMessage, error) {
-		harness.mu.Lock()
-		defer harness.mu.Unlock()
-		fetches++
-		if fetches > 1 {
-			harness.rescanned <- struct{}{}
+	synctest.Test(t, func(t *testing.T) {
+		state := &replaceableTimerConfig{config: enabledTimerConfig("guild-1", "channel-1")}
+		b := newTimerPermissionRecoveryTestBot(state, timerPermissionRecoveryTestClock())
+		defer b.Stop()
+		var fetches atomic.Int32
+		b.fetchChannelMessagesPageFn = func(string, string) ([]*discordMessage, error) {
+			fetches.Add(1)
+			return nil, missingAccessError()
 		}
-		return nil, harness.fetchErr
-	}
-	b.cleanupWaitFn = func(ctx context.Context, _ time.Duration) bool {
-		harness.backingOff <- ctx
-		<-ctx.Done()
-		return false
-	}
-
-	return harness
+		var started, released atomic.Int32
+		b.cleanupWaitFn = func(ctx context.Context, _ time.Duration) bool {
+			started.Add(1)
+			<-ctx.Done()
+			released.Add(1)
+			return false
+		}
+		b.launchTimerStartupRestore("guild-1", "channel-1", 0)
+		synctest.Wait()
+		for range 3 {
+			b.launchTimerStartupRestore("guild-1", "channel-1", 0)
+		}
+		synctest.Wait()
+		if started.Load() != 1 || released.Load() != 0 || fetches.Load() != 1 {
+			t.Fatalf("started/released waits and scans = %d/%d/%d, want 1/0/1 while pending", started.Load(), released.Load(), fetches.Load())
+		}
+		b.Stop()
+		synctest.Wait()
+		if released.Load() != 1 || fetches.Load() != 1 {
+			t.Fatalf("released waits = %d, scans = %d, want 1/1 after shutdown", released.Load(), fetches.Load())
+		}
+	})
 }
 
-func (h *timerMessageWakeHarness) awaitBackoff(t *testing.T) context.Context {
-	t.Helper()
+func TestTimerQueueRecoveryRetriesTheSameDenialWriteBeforeMakingAnotherDiscordRequest(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		now := timerPermissionRecoveryTestClock()
+		state := &replaceableTimerConfig{config: enabledTimerConfig("guild-1", "channel-1")}
+		b := newTimerPermissionRecoveryTestBot(state, now)
+		defer b.Stop()
+		var fetches, writes atomic.Int32
+		b.fetchChannelMessagesPageFn = func(string, string) ([]*discordMessage, error) {
+			if fetches.Add(1) == 1 {
+				return nil, missingPermissionsError()
+			}
+			return nil, nil
+		}
+		b.recordCleanupPermissionDenialFn = func(ctx context.Context, guildID, channelID string, revision int64, attempts int, retryAt time.Time) (*models.Channel, error) {
+			write := writes.Add(1)
+			if revision != 4 || attempts != 0 {
+				t.Errorf("denial write %d used (%d, %d), want the observed (4, 0)", write, revision, attempts)
+			}
+			if write <= 2 {
+				return nil, errors.New("database temporarily unavailable")
+			}
+			return state.recordDenial(ctx, guildID, channelID, revision, attempts, retryAt)
+		}
 
-	select {
-	case waitCtx := <-h.backingOff:
-		return waitCtx
-	case <-time.After(2 * time.Second):
-		t.Fatal("expected the denied queue recovery to back off")
-		return nil
-	}
+		b.launchTimerStartupRestore("guild-1", "channel-1", 0)
+		synctest.Wait()
+		for attempt, delay := range []time.Duration{30 * time.Second, time.Minute} {
+			if writes.Load() != int32(attempt+1) || fetches.Load() != 1 {
+				t.Fatalf("during persistence backoff got %d writes, %d scans; want %d writes, 1 scan", writes.Load(), fetches.Load(), attempt+1)
+			}
+			time.Sleep(delay)
+			synctest.Wait()
+		}
+		row, _ := state.current("guild-1", "channel-1")
+		if writes.Load() != 3 || fetches.Load() != 1 || row.DeniedAttempts != 1 || row.DeniedRetryAt == nil || !row.DeniedRetryAt.Equal(now().Add(30*time.Second)) {
+			t.Fatalf("after persistence recovered got %d writes, %d scans and policy %+v", writes.Load(), fetches.Load(), row)
+		}
+		time.Sleep(30 * time.Second)
+		synctest.Wait()
+		if fetches.Load() != 2 {
+			t.Fatalf("fetches at the persisted deadline = %d, want 2", fetches.Load())
+		}
+	})
 }
 
-func (h *timerMessageWakeHarness) receiveMessageAfter(elapsed time.Duration) {
-	h.mu.Lock()
-	h.now = h.now.Add(elapsed)
-	messageID := snowflakeID(h.now)
-	h.mu.Unlock()
+func TestTimerQueueRecoveryCASMissRechecksAuthoritativePermissionHold(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		state := &replaceableTimerConfig{config: enabledTimerConfig("guild-1", "channel-1")}
+		b := newTimerPermissionRecoveryTestBot(state, timerPermissionRecoveryTestClock())
+		defer b.Stop()
+		var fetches, writes atomic.Int32
+		b.fetchChannelMessagesPageFn = func(string, string) ([]*discordMessage, error) {
+			if fetches.Add(1) == 1 {
+				return nil, missingAccessError()
+			}
+			return nil, nil
+		}
+		b.recordCleanupPermissionDenialFn = func(ctx context.Context, guildID, channelID string, revision int64, attempts int, retryAt time.Time) (*models.Channel, error) {
+			if writes.Add(1) == 1 {
+				// Another lane persisted the denial before this lane's CAS.
+				_, _ = state.recordDenial(ctx, guildID, channelID, revision, attempts, retryAt)
+			}
+			return state.recordDenial(ctx, guildID, channelID, revision, attempts, retryAt)
+		}
 
-	h.bot.handleMessageCreateActivityHandle(&messageCreateHandle{guildID: "guild-1", channelID: "channel-1", messageID: messageID, authorID: "user-1"})
+		b.launchTimerStartupRestore("guild-1", "channel-1", 0)
+		time.Sleep(29 * time.Second)
+		synctest.Wait()
+		if fetches.Load() != 1 || writes.Load() != 1 {
+			t.Fatalf("before authoritative deadline got %d scans and %d writes, want 1 each", fetches.Load(), writes.Load())
+		}
+		time.Sleep(time.Second)
+		synctest.Wait()
+		if fetches.Load() != 2 || writes.Load() != 1 {
+			t.Fatalf("at the authoritative deadline got %d scans and %d writes, want 2 scans and no replay", fetches.Load(), writes.Load())
+		}
+	})
 }
 
-func TestTimerQueueRecoveryWakesItsRecheckOnceWhenAReceivedMessageProvesAccessReturned(t *testing.T) {
-	harness := newTimerMessageWakeHarness(t, missingAccessError())
+func TestTimerQueueRecoveryStopsOverdueDeletesWhenRevalidationFindsPermissionHold(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		now := timerPermissionRecoveryTestClock()
+		state := &replaceableTimerConfig{config: enabledTimerConfig("guild-1", "channel-1")}
+		b := newTimerPermissionRecoveryTestBot(state, now)
+		defer b.Stop()
+		var fetches atomic.Int32
+		b.fetchChannelMessagesPageFn = func(string, string) ([]*discordMessage, error) {
+			if fetches.Add(1) > 1 {
+				return nil, nil
+			}
+			_, _ = state.recordDenial(context.Background(), "guild-1", "channel-1", 4, 0, now().Add(30*time.Second))
+			return []*discordMessage{{ID: snowflakeID(now().Add(-time.Hour)), Author: &discordUser{ID: "user-1"}}}, nil
+		}
+		b.deleteSingleMessageFn = func(string, string) error {
+			t.Error("overdue deletion proceeded under a permission hold")
+			return nil
+		}
 
-	harness.bot.launchTimerStartupRestore("guild-1", "channel-1", 0)
-	firstWait := harness.awaitBackoff(t)
-
-	harness.receiveMessageAfter(timerRetryBaseDelay - time.Second)
-	if firstWait.Err() != nil {
-		t.Fatal("expected a message right after the denial not to wake the recheck")
-	}
-
-	harness.receiveMessageAfter(time.Second)
-	select {
-	case <-harness.rescanned:
-	case <-time.After(2 * time.Second):
-		t.Fatal("expected the received message to wake the recheck")
-	}
-
-	secondWait := harness.awaitBackoff(t)
-	harness.receiveMessageAfter(time.Hour)
-	if secondWait.Err() != nil {
-		t.Fatal("expected only one message wake while the channel stays denied")
-	}
-}
-
-func TestTimerQueueRecoveryDoesNotWakeItsRecheckOnAMessageWhenPermissionsAreMissing(t *testing.T) {
-	harness := newTimerMessageWakeHarness(t, missingPermissionsError())
-
-	harness.bot.launchTimerStartupRestore("guild-1", "channel-1", 0)
-	waitCtx := harness.awaitBackoff(t)
-
-	harness.receiveMessageAfter(time.Hour)
-	if waitCtx.Err() != nil {
-		t.Fatal("expected a received message not to wake the recheck when it proves nothing about delete permission")
-	}
+		b.launchTimerStartupRestore("guild-1", "channel-1", 0)
+		time.Sleep(29 * time.Second)
+		synctest.Wait()
+		if fetches.Load() != 1 {
+			t.Fatalf("fetches before the new deadline = %d, want 1", fetches.Load())
+		}
+		time.Sleep(time.Second)
+		synctest.Wait()
+		if fetches.Load() != 2 {
+			t.Fatalf("fetches at the new deadline = %d, want 2", fetches.Load())
+		}
+	})
 }
