@@ -160,7 +160,7 @@ func TestNewDisgoBackendBundleBuildsBinder(t *testing.T) {
 	bot.getTTSChannelConfigFn = func(guildID string) (*models.TTSChannel, error) {
 		ttsConfigLookups++
 		if guildID != "321" {
-			t.Fatalf("unexpected TTS config guild lookup: %s", guildID)
+			t.Errorf("unexpected TTS config guild lookup: %s", guildID)
 		}
 		return &models.TTSChannel{GuildID: guildID, Enabled: true}, nil
 	}
@@ -184,6 +184,7 @@ func TestNewDisgoBackendBundleBuildsBinder(t *testing.T) {
 			Author:  disgodiscord.User{ID: snowflake.ID(111), Bot: false},
 		},
 	}})
+	waitForBackgroundWork(t, bot)
 	if inactiveUpdated != 1 {
 		t.Fatalf("expected disgo guild message create to reuse activity preflight, got %d refreshes", inactiveUpdated)
 	}
@@ -195,13 +196,13 @@ func TestNewDisgoBackendBundleBuildsBinder(t *testing.T) {
 	bot.getChannelConfigFn = func(string, string) (*models.Channel, error) { return nil, nil }
 	bot.getTTSChannelConfigFn = func(guildID string) (*models.TTSChannel, error) {
 		if guildID != "321" {
-			t.Fatalf("unexpected TTS config guild lookup: %s", guildID)
+			t.Errorf("unexpected TTS config guild lookup: %s", guildID)
 		}
 		return &models.TTSChannel{GuildID: guildID, Enabled: false}, nil
 	}
 	bot.getMusicPanelConfigFn = func(guildID string) (*models.MusicChannel, error) {
 		if guildID != "321" {
-			t.Fatalf("unexpected music panel config guild lookup: %s", guildID)
+			t.Errorf("unexpected music panel config guild lookup: %s", guildID)
 		}
 		return &models.MusicChannel{GuildID: guildID, ChannelID: &musicChannelID, PanelMessageID: &panelID, Enabled: true}, nil
 	}
@@ -218,6 +219,7 @@ func TestNewDisgoBackendBundleBuildsBinder(t *testing.T) {
 			Author:  disgodiscord.User{ID: snowflake.ID(111), Bot: false},
 		},
 	}})
+	waitForBackgroundWork(t, bot)
 	bot.musicPanelRefreshesMux.Lock()
 	refresh := bot.musicPanelRefreshes["321"]
 	bot.musicPanelRefreshesMux.Unlock()
