@@ -9,8 +9,11 @@ import (
 )
 
 const (
-	maxMusicGuildWorkDepth = 10
-	musicShutdownMessage   = "봇이 종료 중이라 요청을 처리하지 못했습니다. 잠시 후 다시 시도해 주세요."
+	maxMusicGuildWorkDepth    = 10
+	maxMusicGuildWorkAccepted = 32
+	maxMusicGuildWorkActive   = 4
+
+	musicShutdownMessage = "봇이 종료 중이라 요청을 처리하지 못했습니다. 잠시 후 다시 시도해 주세요."
 
 	musicRequestFailedMessage  = "요청을 처리하는 중 오류가 발생했습니다. 잠시 후 다시 시도해 주세요."
 	musicRequestStoppedMessage = "재생 정지로 요청이 취소되었습니다. 다시 시도해 주세요."
@@ -39,17 +42,19 @@ func musicGuildWorkAbandonedMessage(reason error) string {
 }
 
 type musicGuildWorkSlot struct {
-	bot     *Bot
-	guildID string
-	work    *musicGuildWork
-	ctx     context.Context
-	cancel  context.CancelCauseFunc
+	bot      *Bot
+	guildID  string
+	work     *musicGuildWork
+	ctx      context.Context
+	cancel   context.CancelCauseFunc
+	ready    chan struct{}
+	released bool
 }
 
 func (s *musicGuildWorkSlot) abandonReason() error {
 	cause := context.Cause(s.ctx)
 	switch {
-	case cause == nil:
+	case cause == nil && s.bot.musicCommandContext().Err() == nil:
 		return nil
 	case errors.Is(cause, errMusicRequestStopped):
 		return errMusicRequestStopped
@@ -68,8 +73,10 @@ type musicGuildWorkLane struct {
 }
 
 type musicGuildWorkLanes struct {
-	mu    sync.Mutex
-	lanes map[string]*musicGuildWorkLane
+	mu       sync.Mutex
+	lanes    map[string]*musicGuildWorkLane
+	accepted int
+	active   chan struct{}
 }
 
 func (b *Bot) reserveMusicGuildWork(guildID string) (*musicGuildWorkSlot, bool) {
@@ -78,8 +85,12 @@ func (b *Bot) reserveMusicGuildWork(guildID string) (*musicGuildWorkSlot, bool) 
 	lanes.mu.Lock()
 	defer lanes.mu.Unlock()
 
+	if lanes.accepted >= maxMusicGuildWorkAccepted {
+		return nil, false
+	}
 	if lanes.lanes == nil {
 		lanes.lanes = make(map[string]*musicGuildWorkLane)
+		lanes.active = make(chan struct{}, maxMusicGuildWorkActive)
 	}
 	lane := lanes.lanes[guildID]
 	if lane == nil {
@@ -90,8 +101,10 @@ func (b *Bot) reserveMusicGuildWork(guildID string) (*musicGuildWorkSlot, bool) 
 		return nil, false
 	}
 	ctx, cancel := context.WithCancelCause(b.musicCommandContext())
-	slot := &musicGuildWorkSlot{bot: b, guildID: guildID, ctx: ctx, cancel: cancel}
+	slot := &musicGuildWorkSlot{bot: b, guildID: guildID, ctx: ctx, cancel: cancel, ready: make(chan struct{})}
 	lane.slots = append(lane.slots, slot)
+	lanes.accepted++
+	context.AfterFunc(ctx, slot.cancelUnlessStarted)
 	return slot, true
 }
 
@@ -114,7 +127,16 @@ func (s *musicGuildWorkSlot) start(work musicGuildWork) {
 	lanes := &s.bot.musicGuildWork
 	lanes.mu.Lock()
 	s.work = &work
+	close(s.ready)
+	if s.abandonReason() != nil {
+		lanes.removeLocked(s)
+	}
+	released := s.released
 	lanes.mu.Unlock()
+	if released {
+		s.abandon(s.abandonReason())
+		return
+	}
 	s.bot.drainMusicGuildWorkIfReady(s.guildID)
 }
 
@@ -128,11 +150,15 @@ func (s *musicGuildWorkSlot) cancelUnlessStarted() {
 	lanes.mu.Unlock()
 	if !started {
 		s.cancel(nil)
-		s.bot.drainMusicGuildWorkIfReady(s.guildID)
 	}
 }
 
 func (l *musicGuildWorkLanes) removeLocked(slot *musicGuildWorkSlot) {
+	if slot.released {
+		return
+	}
+	slot.released = true
+	l.accepted--
 	lane := l.lanes[slot.guildID]
 	if lane == nil {
 		return
@@ -147,7 +173,7 @@ func (l *musicGuildWorkLanes) beginDrain(guildID string) bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	lane := l.lanes[guildID]
-	if lane == nil || lane.draining || len(lane.slots) == 0 || lane.slots[0].work == nil {
+	if lane == nil || lane.draining || len(lane.slots) == 0 {
 		return false
 	}
 	lane.draining = true
@@ -157,21 +183,35 @@ func (l *musicGuildWorkLanes) beginDrain(guildID string) bool {
 func (l *musicGuildWorkLanes) next(guildID string, finished *musicGuildWorkSlot) *musicGuildWorkSlot {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	lane := l.lanes[guildID]
-	if lane == nil {
-		return nil
-	}
 	if finished != nil {
-		lane.slots = slices.DeleteFunc(lane.slots, func(queued *musicGuildWorkSlot) bool { return queued == finished })
+		l.removeLocked(finished)
 	}
-	if len(lane.slots) > 0 && lane.slots[0].work != nil {
-		return lane.slots[0]
+	for {
+		lane := l.lanes[guildID]
+		if lane == nil {
+			return nil
+		}
+		if len(lane.slots) == 0 {
+			lane.draining = false
+			delete(l.lanes, guildID)
+			return nil
+		}
+		slot := lane.slots[0]
+		if slot.work != nil {
+			return slot
+		}
+		if slot.abandonReason() != nil {
+			l.removeLocked(slot)
+			continue
+		}
+		l.mu.Unlock()
+		select {
+		case <-slot.ready:
+		case <-slot.ctx.Done():
+		case <-slot.bot.musicCommandContext().Done():
+		}
+		l.mu.Lock()
 	}
-	lane.draining = false
-	if len(lane.slots) == 0 {
-		delete(l.lanes, guildID)
-	}
-	return nil
 }
 
 func (l *musicGuildWorkLanes) abandon(guildID string) []*musicGuildWorkSlot {
@@ -182,15 +222,12 @@ func (l *musicGuildWorkLanes) abandon(guildID string) []*musicGuildWorkSlot {
 		return nil
 	}
 	var abandoned []*musicGuildWorkSlot
-	var undecided []*musicGuildWorkSlot
-	for _, slot := range lane.slots {
-		if slot.work == nil {
-			undecided = append(undecided, slot)
-			continue
+	for _, slot := range slices.Clone(lane.slots) {
+		if slot.work != nil {
+			l.removeLocked(slot)
+			abandoned = append(abandoned, slot)
 		}
-		abandoned = append(abandoned, slot)
 	}
-	lane.slots = undecided
 	lane.draining = false
 	if len(lane.slots) == 0 {
 		delete(l.lanes, guildID)
@@ -218,14 +255,35 @@ func (b *Bot) drainMusicGuildWork(guildID string) {
 		if slot == nil {
 			return
 		}
-		if reason := slot.abandonReason(); reason != nil {
-			slot.abandon(reason)
-		} else if runRecovered("music_guild_work", func() { slot.work.run(slot.ctx) }) {
-			slot.abandon(errMusicRequestFailed)
+		if b.musicGuildWork.acquire(slot) {
+			if reason := slot.abandonReason(); reason != nil {
+				slot.abandon(reason)
+			} else if runRecovered("music_guild_work", func() { slot.work.run(slot.ctx) }) {
+				slot.abandon(errMusicRequestFailed)
+			}
+			<-b.musicGuildWork.active
+		} else {
+			slot.abandon(slot.abandonReason())
 		}
 		slot.cancel(nil)
 		finished = slot
 	}
+}
+
+func (l *musicGuildWorkLanes) acquire(slot *musicGuildWorkSlot) bool {
+	select {
+	case l.active <- struct{}{}:
+		l.mu.Lock()
+		admitted := slot.abandonReason() == nil
+		l.mu.Unlock()
+		if admitted {
+			return true
+		}
+		<-l.active
+	case <-slot.ctx.Done():
+	case <-slot.bot.musicCommandContext().Done():
+	}
+	return false
 }
 
 func (s *musicGuildWorkSlot) abandon(reason error) {

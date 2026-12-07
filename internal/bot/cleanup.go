@@ -1602,6 +1602,9 @@ func (b *Bot) executeImmediateCleanupTarget(ctx context.Context, channel cleanup
 		pageDeleted, batchErr := b.deleteMessagesReportingBatchFailureTargetContext(ctx, channel, messageIDs, messageAuthorsOf(messages))
 		deleted += pageDeleted
 		if batchErr != nil {
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return deleted, fmt.Errorf("%w: %w: failed to delete messages: %w", errImmediateCleanupInterrupted, ctxErr, batchErr)
+			}
 			if stdErrors.Is(batchErr, context.Canceled) || stdErrors.Is(batchErr, context.DeadlineExceeded) {
 				return deleted, fmt.Errorf("%w: %w", errImmediateCleanupInterrupted, batchErr)
 			}

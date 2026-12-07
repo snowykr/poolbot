@@ -82,6 +82,101 @@ func TestExecuteImmediateCleanupReportsInterruptionAfterPartialPageDelete(t *tes
 	}
 }
 
+func TestExecuteImmediateCleanupClassifiesBulkFailureAfterSuccessfulPage(t *testing.T) {
+	for _, cancelDuringDelete := range []bool{true, false} {
+		name := "active context reports generic failure"
+		if cancelDuringDelete {
+			name = "cancelled context reports interruption"
+		}
+		t.Run(name, func(t *testing.T) {
+			b := newTestBot()
+			now := time.Date(2026, time.December, 7, 0, 0, 0, 0, time.UTC)
+			b.cleanupNowFn = func() time.Time { return now }
+			channel := newCleanupChannelTarget(&discordChannel{ID: "channel-1", GuildID: "guild-1", Name: "general"})
+			pages := [][]*discordMessage{
+				immediateCleanupTestPageAt(MessageFetchBatchSize, now),
+				immediateCleanupTestPageAt(5, now.Add(-time.Duration(MessageFetchBatchSize)*time.Second)),
+			}
+			fetches := 0
+			b.fetchChannelMessagesPageFn = func(channelID, beforeID string) ([]*discordMessage, error) {
+				if channelID != channel.ID {
+					t.Fatalf("fetch channel = %q, want %q", channelID, channel.ID)
+				}
+				if fetches >= len(pages) {
+					t.Fatal("purge fetched another page after the failed delete")
+				}
+				wantBeforeID := ""
+				if fetches > 0 {
+					previous := pages[fetches-1]
+					wantBeforeID = previous[len(previous)-1].ID
+				}
+				if beforeID != wantBeforeID {
+					t.Fatalf("fetch cursor = %q, want %q", beforeID, wantBeforeID)
+				}
+				page := pages[fetches]
+				fetches++
+				return page, nil
+			}
+			waits := 0
+			b.cleanupWaitFn = func(ctx context.Context, delay time.Duration) bool {
+				if delay != PageSleep {
+					t.Fatalf("cleanup delay = %s, want %s", delay, PageSleep)
+				}
+				waits++
+				return ctx.Err() == nil
+			}
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			bulkErr := disgoRESTError(http.StatusBadGateway, 0, "")
+			bulkDeletes := 0
+			b.bulkDeleteMessagesFn = func(channelID string, messageIDs []string) error {
+				if bulkDeletes >= len(pages) {
+					t.Fatal("purge issued another bulk delete after the failed delete")
+				}
+				page := pages[bulkDeletes]
+				if channelID != channel.ID || len(messageIDs) != len(page) {
+					t.Fatalf("bulk delete channel/count = %q/%d, want %q/%d", channelID, len(messageIDs), channel.ID, len(page))
+				}
+				for i, messageID := range messageIDs {
+					if messageID != page[i].ID {
+						t.Fatalf("bulk delete message %d = %q, want %q", i, messageID, page[i].ID)
+					}
+				}
+				bulkDeletes++
+				if bulkDeletes == 1 {
+					return nil
+				}
+				if cancelDuringDelete {
+					cancel()
+				}
+				return bulkErr
+			}
+			b.deleteSingleMessageFn = func(string, string) error {
+				t.Fatal("retryable bulk failure must not fall back to single deletes")
+				return nil
+			}
+
+			deleted, err := b.executeImmediateCleanupTarget(ctx, channel, nil)
+
+			if deleted != MessageFetchBatchSize {
+				t.Fatalf("deleted = %d, want %d from the successful page", deleted, MessageFetchBatchSize)
+			}
+			if !errors.Is(err, bulkErr) {
+				t.Fatalf("error = %v, want underlying bulk error %v", err, bulkErr)
+			}
+			if errors.Is(err, errImmediateCleanupInterrupted) != cancelDuringDelete || errors.Is(err, context.Canceled) != cancelDuringDelete {
+				t.Fatalf("error = %v, want interrupted/cancelled classification %t", err, cancelDuringDelete)
+			}
+			if !cancelDuringDelete && !strings.HasPrefix(err.Error(), "failed to delete messages:") {
+				t.Fatalf("error = %v, want generic delete failure", err)
+			}
+			if fetches != 2 || bulkDeletes != 2 || waits != 1 {
+				t.Fatalf("fetches/bulk deletes/page waits = %d/%d/%d, want 2/2/1", fetches, bulkDeletes, waits)
+			}
+		})
+	}
+}
+
 func TestInterruptedImmediateCleanupFollowUpDoesNotClaimCompletion(t *testing.T) {
 	b := newTestBot()
 	channel := newCleanupChannelTarget(&discordChannel{ID: "channel-1", GuildID: "guild-1", Name: "general"})
