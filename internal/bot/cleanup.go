@@ -1349,6 +1349,9 @@ func (b *Bot) executeImmediateCleanupTarget(ctx context.Context, channel cleanup
 		}
 
 		messages, err := b.fetchChannelMessagesPageTarget(channel, beforeID)
+		if ctx.Err() != nil {
+			return deleted, fmt.Errorf("%w: %w", errImmediateCleanupInterrupted, ctx.Err())
+		}
 		if err != nil {
 			return deleted, fmt.Errorf("failed to fetch messages: %w", err)
 		}
