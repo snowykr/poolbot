@@ -28,12 +28,13 @@ func TestEnqueueDuringStopTeardown(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				h := newHarness(t)
-				hold := make(chan struct{})
-				release := sync.OnceFunc(func() { close(hold) })
-				t.Cleanup(release)
+				var release func()
 				if tt.holdInDisconnect {
-					h.voice.onDisconnect = func(int) { <-hold }
+					release = h.holdDisconnect(0)
 				} else {
+					hold := make(chan struct{})
+					release = sync.OnceFunc(func() { close(hold) })
+					t.Cleanup(release)
 					h.onCancel = func(Track) error {
 						<-hold
 						return nil
@@ -82,13 +83,7 @@ func TestEnqueueDuringStopTeardown(t *testing.T) {
 func TestEnqueueDuringQueueEndDisconnectRejoinsAfterIt(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		h := newHarness(t)
-		release := make(chan struct{})
-		t.Cleanup(sync.OnceFunc(func() { close(release) }))
-		h.voice.onDisconnect = func(attempt int) {
-			if attempt == 1 {
-				<-release
-			}
-		}
+		release := h.holdDisconnect(1)
 		h.enqueue("first")
 		h.expectPlay("first").finish(nil)
 		synctest.Wait()
@@ -97,7 +92,7 @@ func TestEnqueueDuringQueueEndDisconnectRejoinsAfterIt(t *testing.T) {
 
 		h.expectNoPlay()
 		h.expectCounts(1, 0)
-		release <- struct{}{}
+		release()
 		h.expectPlay("second").finish(nil)
 		h.expectIdle()
 		h.expectCounts(2, 2)

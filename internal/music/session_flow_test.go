@@ -249,6 +249,42 @@ func TestPreviousRestartsThenStepsBackThroughHistory(t *testing.T) {
 		if h.manager.Previous("other-guild") {
 			t.Fatal("Previous returned true for a guild without a session")
 		}
+
+		h.events.reset()
+		h.manager.Next(testGuild)
+		synctest.Wait()
+		for _, event := range h.events.all() {
+			if event.Snapshot.RestartArmed {
+				t.Fatalf("Next published a snapshot with the restart still armed: %+v", event.Snapshot)
+			}
+		}
+	})
+}
+
+func TestPreviousStepsBackThroughAtMostTheLast25Tracks(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const finished = 27
+		h := newHarness(t, WithMaxQueueSize(0))
+		for i := 1; i <= finished; i++ {
+			h.enqueue(fmt.Sprintf("t%d", i))
+		}
+		h.enqueue("current")
+		for i := 1; i <= finished; i++ {
+			h.expectPlay(fmt.Sprintf("t%d", i)).finish(nil)
+		}
+		h.expectPlay("current")
+
+		want := []string{"current"}
+		for i := finished; i > finished-25; i-- {
+			want = append(want, fmt.Sprintf("t%d", i))
+		}
+		want = append(want, want[len(want)-1])
+		for _, title := range want {
+			if !h.manager.Previous(testGuild) {
+				t.Fatalf("Previous returned false before %s", title)
+			}
+			h.expectPlay(title)
+		}
 	})
 }
 
@@ -440,9 +476,7 @@ func TestStopWaitsForTheVoiceDisconnect(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				h := newHarness(t)
-				release := make(chan struct{})
-				h.voice.onDisconnect = func(int) { <-release }
-				t.Cleanup(func() { close(release) })
+				release := h.holdDisconnect(1)
 				h.enqueue("first")
 				h.expectPlay("first")
 
@@ -451,7 +485,7 @@ func TestStopWaitsForTheVoiceDisconnect(t *testing.T) {
 
 				if tt.waitsFor {
 					expectPending(t, stopped, "Stop before the disconnect finished")
-					release <- struct{}{}
+					release()
 				}
 				if !await(t, stopped, "stop to return") {
 					t.Fatal("stop returned false while a track was playing")
@@ -492,7 +526,10 @@ func TestStopOrShutdownDuringAVoiceJoin(t *testing.T) {
 
 				tt.terminate(h.manager)
 
-				h.expectNoPlay()
+				synctest.Wait()
+				if started := h.started.all(); len(started) != 0 {
+					t.Fatalf("player ran for %q after its join was cancelled", started)
+				}
 				h.expectCounts(tt.wantJoins, tt.wantDisconnects)
 				if got := h.manager.CurrentTargetVoiceChannelID(testGuild); got != "" {
 					t.Fatalf("target voice channel = %q, want it released", got)
@@ -521,19 +558,20 @@ func TestTerminationDoesNotAdvanceTheQueue(t *testing.T) {
 				h := newHarness(t)
 				ctx, cancel := context.WithCancel(context.Background())
 				defer cancel()
-				for _, title := range []string{"A", "B"} {
+				for _, title := range []string{"Z", "A", "B"} {
 					if err := h.manager.Enqueue(ctx, testGuild, track(title)); err != nil {
 						t.Fatalf("Enqueue(%q) returned error: %v", title, err)
 					}
 				}
+				h.expectPlay("Z").finish(nil)
 				first := h.expectPlay("A")
 
 				tt.end(h, first, cancel)
 
 				h.expectNoPlay()
 				h.expectCounts(1, 1)
-				if snapshot := h.manager.Snapshot(testGuild); snapshot.Playing || len(snapshot.Queue) != 0 {
-					t.Fatalf("snapshot = %+v, want the queue dropped", snapshot)
+				if snapshot := h.manager.Snapshot(testGuild); snapshot.Playing || len(snapshot.Queue) != 0 || snapshot.PreviousAvailable {
+					t.Fatalf("snapshot = %+v, want the queue and history dropped", snapshot)
 				}
 			})
 		})
@@ -620,6 +658,7 @@ func TestPlaybackFuncWithoutVoiceLifecycleAdvancesAfterAnError(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		started := make(chan Track)
 		results := make(chan error)
+		var logs recorder[SessionLogEvent]
 		manager := NewSessionManager(func(ctx context.Context, track Track) error {
 			started <- track
 			select {
@@ -628,7 +667,7 @@ func TestPlaybackFuncWithoutVoiceLifecycleAdvancesAfterAnError(t *testing.T) {
 			case <-ctx.Done():
 				return ctx.Err()
 			}
-		})
+		}, WithLogCallback(logs.add))
 		t.Cleanup(manager.Shutdown)
 		for _, title := range []string{"first", "second"} {
 			if err := manager.Enqueue(context.Background(), testGuild, Track{URL: "https://example.test/" + title, Title: title}); err != nil {
@@ -647,6 +686,15 @@ func TestPlaybackFuncWithoutVoiceLifecycleAdvancesAfterAnError(t *testing.T) {
 		synctest.Wait()
 		if snapshot := manager.Snapshot(testGuild); snapshot.Playing || snapshot.Current != nil {
 			t.Fatalf("snapshot = %+v, want the session idle after its last track failed", snapshot)
+		}
+		var failed []string
+		for _, event := range logs.all() {
+			if event.Outcome == "failure" {
+				failed = append(failed, event.QueueItemID)
+			}
+		}
+		if want := []string{"q-2"}; !slices.Equal(failed, want) {
+			t.Fatalf("failure logs for %q, want only the last track %q", failed, want)
 		}
 	})
 }
@@ -714,6 +762,19 @@ func TestStalePlayLoopDoesNotStartDequeuedTrack(t *testing.T) {
 	if got := session.queue.Snapshot(); len(got) != 1 || got[0].Title != "stale" {
 		t.Fatalf("queue = %+v, want the stale track preserved", got)
 	}
+}
+
+func TestSlowCallbacksDoNotStallPlayback(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		stuck := make(chan struct{})
+		h := newHarness(t, WithEventCallback(func(SessionEvent) { <-stuck }), WithLogCallback(func(SessionLogEvent) { <-stuck }))
+		t.Cleanup(func() { close(stuck) })
+
+		h.enqueue("first", "second")
+
+		h.expectPlay("first").finish(nil)
+		h.expectPlay("second")
+	})
 }
 
 func TestCallbacksMayCallBackIntoTheManager(t *testing.T) {

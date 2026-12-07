@@ -27,16 +27,6 @@ func (p *presenceProbe) lookup(string) (string, bool) {
 	return p.channelID, p.known
 }
 
-func blockFirstDisconnect(t *testing.T, h *harness) {
-	release := make(chan struct{})
-	t.Cleanup(func() { close(release) })
-	h.voice.onDisconnect = func(attempt int) {
-		if attempt == 1 {
-			<-release
-		}
-	}
-}
-
 func rejoinAfterPlaybackError(t *testing.T, h *harness) {
 	h.enqueue("first", "second")
 	h.expectPlay("first").finish(errors.New("stream failed"))
@@ -100,11 +90,11 @@ func TestSessionExpectsOnlyTheVoiceLeavesItCauses(t *testing.T) {
 		{name: "user stop", scenario: stopWith((*SessionManager).RequestStop), wantConsumed: true},
 		{name: "stop after the leave was observed", scenario: stopWith((*SessionManager).RequestStopAfterObservedVoiceLeave)},
 		{name: "disconnect still running inside the grace", scenario: func(t *testing.T, h *harness) {
-			blockFirstDisconnect(t, h)
+			h.holdDisconnect(1)
 			stopWith((*SessionManager).RequestStop)(t, h)
 		}, elapsed: selfVoiceLeaveGrace - time.Nanosecond, wantConsumed: true},
 		{name: "disconnect outlasts the grace", scenario: func(t *testing.T, h *harness) {
-			blockFirstDisconnect(t, h)
+			h.holdDisconnect(1)
 			stopWith((*SessionManager).RequestStop)(t, h)
 		}, elapsed: selfVoiceLeaveGrace},
 	}

@@ -111,6 +111,7 @@ type harness struct {
 	manager  *SessionManager
 	voice    *fakeVoice
 	plays    chan *play
+	started  *recorder[string]
 	logs     *recorder[SessionLogEvent]
 	events   *recorder[SessionEvent]
 	onCancel func(Track) error
@@ -119,11 +120,12 @@ type harness struct {
 func newHarness(t *testing.T, options ...SessionOption) *harness {
 	t.Helper()
 	h := &harness{
-		t:      t,
-		voice:  &fakeVoice{},
-		plays:  make(chan *play),
-		logs:   &recorder[SessionLogEvent]{},
-		events: &recorder[SessionEvent]{},
+		t:       t,
+		voice:   &fakeVoice{},
+		plays:   make(chan *play),
+		started: &recorder[string]{},
+		logs:    &recorder[SessionLogEvent]{},
+		events:  &recorder[SessionEvent]{},
 	}
 	defaults := []SessionOption{
 		WithVoiceLifecycle(h.voice, TrackPlayerFunc(h.play)),
@@ -136,6 +138,7 @@ func newHarness(t *testing.T, options ...SessionOption) *harness {
 }
 
 func (h *harness) play(ctx context.Context, _ VoiceConnection, track Track) error {
+	h.started.add(track.Title)
 	attempt, _ := PlaybackAttemptFromContext(ctx)
 	p := &play{Track: track, Attempt: attempt, Ctx: ctx, result: make(chan error, 1)}
 	select {
@@ -154,6 +157,18 @@ func (h *harness) play(ctx context.Context, _ VoiceConnection, track Track) erro
 		}
 		return ctx.Err()
 	}
+}
+
+func (h *harness) holdDisconnect(attempt int) (release func()) {
+	hold := make(chan struct{})
+	release = sync.OnceFunc(func() { close(hold) })
+	h.t.Cleanup(release)
+	h.voice.onDisconnect = func(n int) {
+		if attempt == 0 || n == attempt {
+			<-hold
+		}
+	}
+	return release
 }
 
 func (h *harness) enqueue(titles ...string) {

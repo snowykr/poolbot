@@ -4,7 +4,6 @@ import (
 	"errors"
 	"slices"
 	"strings"
-	"sync"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -125,6 +124,9 @@ func TestControlsDuringTheHiddenRetryGap(t *testing.T) {
 			if !h.manager.Next(testGuild) {
 				t.Fatal("Next returned false")
 			}
+			if !h.manager.Snapshot(testGuild).PreviousAvailable {
+				t.Fatal("the skipped track is not available to Previous")
+			}
 		}, wantPlays: []string{"second"}},
 		{name: "Previous restarts the interrupted track", control: func(t *testing.T, h *harness) {
 			if !h.manager.Previous(testGuild) {
@@ -158,14 +160,7 @@ func TestControlsDuringTheHiddenRetryGap(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				h := newHarness(t)
-				gap := make(chan struct{})
-				releaseGap := sync.OnceFunc(func() { close(gap) })
-				t.Cleanup(releaseGap)
-				h.voice.onDisconnect = func(attempt int) {
-					if attempt == 1 {
-						<-gap
-					}
-				}
+				releaseGap := h.holdDisconnect(1)
 				h.enqueue("first", "second")
 				h.expectPlay("first").finish(transportFailure(1000))
 				synctest.Wait()
@@ -197,6 +192,34 @@ func TestControlsDuringTheHiddenRetryGap(t *testing.T) {
 			})
 		})
 	}
+}
+
+func TestArmedPreviousDuringTheHiddenRetryGapStepsBack(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		h := newHarness(t)
+		releaseGap := h.holdDisconnect(1)
+		h.enqueue("zero", "first", "second")
+		h.expectPlay("zero").finish(nil)
+		h.expectPlay("first")
+		if !h.manager.Previous(testGuild) {
+			t.Fatal("Previous returned false")
+		}
+		h.expectPlay("first").finish(transportFailure(1000))
+		synctest.Wait()
+
+		if !h.manager.Previous(testGuild) {
+			t.Fatal("Previous returned false during the hidden retry gap")
+		}
+		releaseGap()
+
+		for _, title := range []string{"zero", "first", "second"} {
+			p := h.expectPlay(title)
+			if p.Attempt != (PlaybackAttempt{}) {
+				t.Fatalf("%s started with retry metadata %+v", title, p.Attempt)
+			}
+			p.finish(nil)
+		}
+	})
 }
 
 func TestRetryPlaybackTimeoutBudget(t *testing.T) {
