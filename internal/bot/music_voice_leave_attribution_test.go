@@ -84,8 +84,10 @@ func TestMusicBotKickSeenAsVoiceGatewayCloseBeforeVoiceStateStopsSession(t *test
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
+			allowFailure := make(chan struct{})
 			var harness *ownLeaveMusicHarness
 			harness = newOwnLeaveMusicHarness(t, func(h *ownLeaveMusicHarness) {
+				h.allowTrackFailure = allowFailure
 				h.failTracksWith = []error{transportFailure}
 				h.ownVoiceChannel = musicBotInVoiceChannel("voice-1")
 				h.duringTeardown = func() {
@@ -95,6 +97,16 @@ func TestMusicBotKickSeenAsVoiceGatewayCloseBeforeVoiceStateStopsSession(t *test
 			})
 			harness.enqueue(t, tt.titles...)
 			harness.mustStart(t, "bad")
+			snapshot := harness.manager.Snapshot("guild-1")
+			if snapshot.Current == nil || snapshot.Current.Title != "bad" || len(snapshot.Queue) != len(tt.titles)-1 {
+				t.Fatalf("before kick: snapshot = %+v, want %q active then queued", snapshot, tt.titles)
+			}
+			for i, track := range snapshot.Queue {
+				if track.Title != tt.titles[i+1] {
+					t.Fatalf("before kick: queued track %d = %q, want %q", i, track.Title, tt.titles[i+1])
+				}
+			}
+			close(allowFailure)
 
 			waitMusicSessionStopped(t, harness.manager, "guild-1", "kick reported by the voice gateway close")
 			select {
