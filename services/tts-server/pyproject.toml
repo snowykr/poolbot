@@ -3,7 +3,7 @@ name = "poolbot-tts-server"
 version = "0.1.0"
 requires-python = ">=3.14,<3.15"
 dependencies = [
-    "edge-tts==7.3.1",
+    "edge-tts==7.4.2",
     "fastapi==0.165.2",
     "starlette==1.10.0",
     "gTTS==2.5.4",
