@@ -38,21 +38,9 @@ const (
 // New creates a new Database instance and opens a connection to the PostgreSQL database.
 // It configures connection pooling and verifies connectivity.
 func New(dsn string) (*Database, error) {
-	connConfig, err := pgx.ParseConfig(dsn)
+	connConfig, err := connConfigFromDSN(dsn)
 	if err != nil {
-		return nil, fmt.Errorf("failed to open database: %w", err)
-	}
-	if connConfig.ConnectTimeout == 0 {
-		connConfig.ConnectTimeout = connectTimeout
-	}
-	for setting, timeout := range map[string]time.Duration{
-		"statement_timeout":                   statementTimeout,
-		"lock_timeout":                        lockTimeout,
-		"idle_in_transaction_session_timeout": idleInTransactionSessionTimeout,
-	} {
-		if _, configured := connConfig.RuntimeParams[setting]; !configured {
-			connConfig.RuntimeParams[setting] = strconv.FormatInt(timeout.Milliseconds(), 10)
-		}
+		return nil, err
 	}
 	db := stdlib.OpenDB(*connConfig)
 
@@ -69,6 +57,26 @@ func New(dsn string) (*Database, error) {
 	logger.Info("Database connection established to PostgreSQL")
 
 	return &Database{db: db}, nil
+}
+
+func connConfigFromDSN(dsn string) (*pgx.ConnConfig, error) {
+	connConfig, err := pgx.ParseConfig(dsn)
+	if err != nil {
+		return nil, fmt.Errorf("failed to open database: %w", err)
+	}
+	if connConfig.ConnectTimeout == 0 {
+		connConfig.ConnectTimeout = connectTimeout
+	}
+	for setting, timeout := range map[string]time.Duration{
+		"statement_timeout":                   statementTimeout,
+		"lock_timeout":                        lockTimeout,
+		"idle_in_transaction_session_timeout": idleInTransactionSessionTimeout,
+	} {
+		if _, configured := connConfig.RuntimeParams[setting]; !configured {
+			connConfig.RuntimeParams[setting] = strconv.FormatInt(timeout.Milliseconds(), 10)
+		}
+	}
+	return connConfig, nil
 }
 
 // Close closes the database connection and releases associated resources.
