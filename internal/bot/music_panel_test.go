@@ -111,6 +111,13 @@ func TestOrdinaryPanelGatewayPreflightPreservesOrderAndOtherGuildProgress(t *tes
 		if want := []string{"panel-321", "panel-322", "tts-322", "tts-321", "panel-321", "tts-321"}; !slices.Equal(route, want) {
 			t.Fatalf("route after release = %v, want %v", route, want)
 		}
+		b.musicPanelRefreshesMux.Lock()
+		refresh := b.musicPanelRefreshes["321"]
+		scheduledOnce := refresh != nil && refresh.recreateToken == 1 && refresh.ordinaryToken == 0
+		b.musicPanelRefreshesMux.Unlock()
+		if !scheduledOnce {
+			t.Fatal("settled ordinary routes must schedule exactly one recreate and no ordinary refresh")
+		}
 		requireRoutingCounts(t, b, 0, 0)
 	})
 }
