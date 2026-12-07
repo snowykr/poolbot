@@ -239,7 +239,7 @@ func TestTransportEnsureSpeakingClosedTransportIsRecoverable(t *testing.T) {
 	conn := newTransportConnection(&stubDisgoConn{udp: &stubUDPConn{}}, "guild-1", "voice-1")
 	close(conn.closedCh)
 
-	err := conn.ensureSpeaking(context.Background())
+	err := conn.ensureSpeaking(context.Background(), mediaKeyGeneration{})
 	if !errors.Is(err, ErrVoiceTransportNotReady) {
 		t.Fatalf("expected not-ready error identity, got %v", err)
 	}

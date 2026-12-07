@@ -63,9 +63,6 @@ func (m *managerImpl) observeGatewayCloseTarget(gateway disgovoice.Gateway, reop
 	if !ok {
 		return
 	}
-	if reconnect {
-		target.connection.announceSpeakingOnNextSend()
-	}
 	m.ObserveGatewayCloseDiagnostics(target.guildID, target.voiceChannelID, reconnect, err)
 	if observer != nil {
 		observer(target.guildID, target.voiceChannelID, reconnect, err)
