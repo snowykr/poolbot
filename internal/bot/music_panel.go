@@ -381,6 +381,50 @@ func (b *Bot) getMusicPanelConfig(guildID string) (*models.MusicChannel, error) 
 	return b.db.GetMusicChannelConfig(strings.TrimSpace(guildID))
 }
 
+func (b *Bot) handleOrdinaryMessageCreateRoutingHandles(activity messageCreateHandle, tts ttsIngressMessageHandle) error {
+	guildID := strings.TrimSpace(activity.guildID)
+	channelID := strings.TrimSpace(activity.channelID)
+	if activity.authorIsBot || guildID == "" || channelID == "" || strings.TrimSpace(activity.messageID) == "" ||
+		(b.getMusicPanelConfigContextFn == nil && b.getMusicPanelConfigFn == nil && b.db == nil) {
+		_, err := b.admitMessageRouting(guildID, func() { b.handleTTSIngressHandle(tts) })
+		return err
+	}
+
+	// A pending reservation puts the lookup on the bounded routing owner even for an idle guild.
+	// Keep panel and TTS effects in source order without waiting for the music metadata lane.
+	reservation, err := b.admitMessageRouting(guildID, nil)
+	if err != nil {
+		return err
+	}
+	ctx := b.backgroundContext()
+	reservation.resolve(func() {
+		if ctx.Err() != nil {
+			return
+		}
+		config, err := b.getMusicPanelConfigContext(ctx, guildID)
+		if ctx.Err() != nil {
+			return
+		}
+		if err != nil {
+			logger.Warn("Skipping music panel reposition for guild %s channel %s after config lookup failed: %v", guildID, channelID, err)
+		} else {
+			b.handleMusicPanelMessageCreateRepositionWithConfigHandle(&activity, config)
+		}
+		b.handleTTSIngressHandle(tts)
+	})
+	return nil
+}
+
+func (b *Bot) getMusicPanelConfigContext(ctx context.Context, guildID string) (*models.MusicChannel, error) {
+	if b.getMusicPanelConfigContextFn != nil {
+		return b.getMusicPanelConfigContextFn(ctx, guildID)
+	}
+	if b.getMusicPanelConfigFn != nil {
+		return b.getMusicPanelConfig(guildID)
+	}
+	return b.db.GetMusicChannelConfigContext(ctx, guildID)
+}
+
 func (b *Bot) storeMusicPanelMessageID(config *models.MusicChannel, messageID string, repostAfter *time.Time) (bool, error) {
 	if b == nil || config == nil || config.ChannelID == nil {
 		return false, fmt.Errorf("database is unavailable")
