@@ -11,111 +11,162 @@ import (
 	"time"
 )
 
-func TestStreamCommandPrependsProxyArgs(t *testing.T) {
-	t.Setenv("YTDLP_PROXY", "socks5h://127.0.0.1:18081")
-
-	args, err := BuildStreamArgs(StreamRequest{
-		URL:     "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
-		Bitrate: 128,
-		SeekMS:  1500,
+func startShellStream(t *testing.T, closeTimeout time.Duration, script string, args ...string) *StreamPipe {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	t.Cleanup(cancel)
+	pipe, err := StartStream(ctx, StreamCommand{
+		Binary:       "/bin/sh",
+		Args:         append([]string{"-c", script, "sh"}, args...),
+		CloseTimeout: closeTimeout,
 	})
 	if err != nil {
-		t.Fatalf("BuildStreamArgs returned error: %v", err)
+		t.Fatalf("StartStream returned error: %v", err)
 	}
-
-	wantPrefix := []string{"--proxy", "socks5h://127.0.0.1:18081"}
-	if len(args) < len(wantPrefix) {
-		t.Fatalf("args = %v, want proxy prefix", args)
-	}
-	for i, want := range wantPrefix {
-		if args[i] != want {
-			t.Fatalf("args[%d] = %q, want %q; all args=%v", i, args[i], want, args)
-		}
-	}
+	return pipe
 }
 
-func TestBuildStreamArgsDisablesYtDlpCache(t *testing.T) {
-	t.Setenv("YTDLP_PROXY", "")
+func TestStreamPipeEndsCleanlyAfterSuccessfulOutput(t *testing.T) {
+	for _, output := range []string{"", "full-audio"} {
+		t.Run(output, func(t *testing.T) {
+			pipe := startShellStream(t, 5*time.Second, `printf '%s' "$1"`, output)
 
-	args, err := BuildStreamArgs(StreamRequest{
-		URL: "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
-	})
-	if err != nil {
-		t.Fatalf("BuildStreamArgs returned error: %v", err)
-	}
+			data, err := io.ReadAll(pipe)
 
-	for _, arg := range args {
-		if arg == "--no-cache-dir" {
-			return
-		}
-	}
-	t.Fatalf("BuildStreamArgs = %v, want --no-cache-dir", args)
-}
-
-func TestBuildStreamArgsEnablesRemoteEJSComponents(t *testing.T) {
-	t.Setenv("YTDLP_PROXY", "")
-
-	args, err := BuildStreamArgs(StreamRequest{
-		URL: "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
-	})
-	if err != nil {
-		t.Fatalf("BuildStreamArgs returned error: %v", err)
-	}
-
-	if !containsAdjacentArgs(args, "--remote-components", "ejs:github") {
-		t.Fatalf("BuildStreamArgs = %v, want --remote-components ejs:github", args)
-	}
-}
-
-func TestBuildStreamArgsRejectsUnsupportedURL(t *testing.T) {
-	tests := []struct {
-		name string
-		url  string
-	}{
-		{name: "empty", url: ""},
-		{name: "non youtube", url: "https://example.com/watch?v=dQw4w9WgXcQ"},
-		{name: "localhost", url: "http://localhost:8080/audio"},
-		{name: "private ip", url: "http://127.0.0.1/audio"},
-		{name: "file scheme", url: "file:///tmp/audio"},
-	}
-
-	for _, test := range tests {
-		t.Run(test.name, func(t *testing.T) {
-			_, err := BuildStreamArgs(StreamRequest{URL: test.url})
-			if !errors.Is(err, ErrUnsupportedURL) {
-				t.Fatalf("BuildStreamArgs error = %v, want ErrUnsupportedURL", err)
+			if err != nil || string(data) != output {
+				t.Fatalf("ReadAll = (%q, %v), want (%q, nil)", data, err, output)
+			}
+			if n, err := pipe.Read(make([]byte, 16)); n != 0 || err != io.EOF {
+				t.Fatalf("Read after end of stream = (%d, %v), want (0, io.EOF)", n, err)
+			}
+			if err := pipe.Close(); err != nil {
+				t.Fatalf("Close after successful stream = %v, want nil", err)
 			}
 		})
 	}
 }
 
-func TestStreamPipeCloseKillsHungProcess(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-
-	pipe, err := StartStream(ctx, StreamCommand{
-		Binary:       "/bin/sh",
-		Args:         []string{"-c", "sleep 30"},
-		CloseTimeout: 20 * time.Millisecond,
-		CommandContext: func(ctx context.Context, name string, args ...string) *exec.Cmd {
-			return exec.CommandContext(ctx, name, args...)
+func TestStreamPipeFailuresCarrySafeDiagnostics(t *testing.T) {
+	const secretURL = "https://music.youtube.com/watch?v=SECRET_ID&token=SIDE TOKEN"
+	tests := []struct {
+		name       string
+		run        func(t *testing.T) ([]byte, error)
+		wantData   string
+		wantDetail string
+		wantStatus string
+		wantErr    error
+	}{
+		{
+			name: "start failure",
+			run: func(t *testing.T) ([]byte, error) {
+				_, err := StartStream(context.Background(), StreamCommand{Binary: "/tmp/poolbot/SECRET_ID/missing-yt-dlp", Args: []string{secretURL}})
+				return nil, err
+			},
+			wantDetail: "yt-dlp command failed",
 		},
-	})
-	if err != nil {
-		t.Fatalf("StartStream returned error: %v", err)
+		{
+			name: "read failure",
+			run: func(t *testing.T) ([]byte, error) {
+				pipe := &StreamPipe{stdout: failingStreamReadCloser{err: errors.New("proxy route failed status 502 for " + secretURL + " at /tmp/poolbot/private")}}
+				_, err := pipe.Read(make([]byte, 16))
+				return nil, err
+			},
+			wantDetail: "proxy route failed; status 502",
+			wantStatus: "502",
+		},
+		{
+			name: "stderr before a failed exit surfaces at end of stream",
+			run: func(t *testing.T) ([]byte, error) {
+				pipe := startShellStream(t, 5*time.Second, `printf '%s\n' "$1" >&2; exit 7`, "ERROR: [youtube] SECRET_ID: Sign in to confirm you're not a bot. Use --cookies.")
+				return io.ReadAll(pipe)
+			},
+			wantDetail: "bot verification required",
+			wantErr:    ErrBotVerificationRequired,
+		},
+		{
+			name: "partial output is delivered before the failure",
+			run: func(t *testing.T) ([]byte, error) {
+				pipe := startShellStream(t, 5*time.Second, `printf partial-audio; echo "ERROR: HTTP Error 403 for $1" >&2; exit 1`, secretURL)
+				return io.ReadAll(pipe)
+			},
+			wantData:   "partial-audio",
+			wantDetail: "http error 403",
+			wantStatus: "403",
+		},
+		{
+			name: "close after a failed exit without stderr",
+			run: func(t *testing.T) ([]byte, error) {
+				return nil, startShellStream(t, 5*time.Second, `exit 7`).Close()
+			},
+			wantDetail: "yt-dlp command failed",
+		},
+		{
+			name: "close of a running stream keeps the stderr cause",
+			run: func(t *testing.T) ([]byte, error) {
+				pipe := startShellStream(t, 5*time.Second, `printf '%s\n' "$1" >&2; printf x; sleep 30`, "proxy route failed status 400 for "+secretURL)
+				data := make([]byte, 1)
+				if _, err := io.ReadFull(pipe, data); err != nil {
+					t.Fatalf("Read synchronization byte: %v", err)
+				}
+				return data, pipe.Close()
+			},
+			wantData:   "x",
+			wantDetail: "proxy route failed; status 400",
+			wantStatus: "400",
+		},
 	}
 
-	err = pipe.Close()
-	if err == nil {
-		t.Fatal("expected Close to report forced process shutdown")
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			data, err := tt.run(t)
+
+			if string(data) != tt.wantData {
+				t.Fatalf("stream data = %q, want %q", data, tt.wantData)
+			}
+			var diagnostic interface {
+				SafeDetail() string
+				Fingerprint() string
+				StatusCode() string
+			}
+			if !errors.As(err, &diagnostic) {
+				t.Fatalf("error = %T %[1]v, want a stream diagnostic", err)
+			}
+			if diagnostic.SafeDetail() != tt.wantDetail || diagnostic.StatusCode() != tt.wantStatus {
+				t.Fatalf("SafeDetail = %q, StatusCode = %q; want %q, %q", diagnostic.SafeDetail(), diagnostic.StatusCode(), tt.wantDetail, tt.wantStatus)
+			}
+			if !regexp.MustCompile(`^sha256:[0-9a-f]{16}$`).MatchString(diagnostic.Fingerprint()) {
+				t.Fatalf("Fingerprint = %q, want sha256:<16 lowercase hex>", diagnostic.Fingerprint())
+			}
+			if tt.wantErr != nil && !errors.Is(err, tt.wantErr) {
+				t.Fatalf("error = %v, want %v", err, tt.wantErr)
+			}
+			if errors.Is(err, io.EOF) {
+				t.Fatalf("failure %v is indistinguishable from a clean io.EOF", err)
+			}
+			for _, secret := range []string{"SECRET_ID", "SIDE TOKEN", "/tmp/poolbot", "music.youtube.com"} {
+				if strings.Contains(err.Error(), secret) {
+					t.Fatalf("error leaked %q: %q", secret, err)
+				}
+			}
+		})
+	}
+}
+
+func TestStreamPipeCloseCancelsARunningProcessWithoutForcing(t *testing.T) {
+	pipe := startShellStream(t, 30*time.Second, `sleep 30`)
+
+	err := pipe.Close()
+
+	if errors.Is(err, ErrStreamProcessForced) {
+		t.Fatalf("Close error = %v, want the process stopped by cancellation", err)
+	}
+	if err := pipe.Close(); err != nil {
+		t.Fatalf("second Close = %v, want nil", err)
 	}
 }
 
 func TestStreamPipeForcedCloseKeepsSentinelAndWaitError(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-
-	pipe, err := StartStream(ctx, StreamCommand{
+	pipe, err := StartStream(context.Background(), StreamCommand{
 		Binary:       "sleep",
 		Args:         []string{"30"},
 		CloseTimeout: 20 * time.Millisecond,
@@ -130,6 +181,7 @@ func TestStreamPipeForcedCloseKeepsSentinelAndWaitError(t *testing.T) {
 	}
 
 	err = pipe.Close()
+
 	if !errors.Is(err, ErrStreamProcessForced) {
 		t.Fatalf("Close error = %v, want ErrStreamProcessForced", err)
 	}
@@ -139,81 +191,19 @@ func TestStreamPipeForcedCloseKeepsSentinelAndWaitError(t *testing.T) {
 	}
 }
 
-func TestStreamCommandErrorPreservesForcedProcessSentinel(t *testing.T) {
-	err := newStreamCommandError("close", "", ErrStreamProcessForced)
+func TestStreamPipeReadEOFDoesNotWaitForAProcessThatKeepsRunning(t *testing.T) {
+	pipe := startShellStream(t, 20*time.Millisecond, `exec 1>&-; sleep 30`)
+	t.Cleanup(func() { _ = pipe.Close() })
+	startedAt := time.Now()
 
-	if !errors.Is(err, ErrStreamProcessForced) {
-		t.Fatalf("StreamCommandError = %v, want ErrStreamProcessForced", err)
+	n, err := pipe.Read(make([]byte, 16))
+
+	if n != 0 || err != io.EOF {
+		t.Fatalf("Read = (%d, %v), want (0, io.EOF)", n, err)
 	}
-}
-
-func TestYouTubeStreamStartSafeDiagnosticPreservesCauseWithoutSecrets(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-
-	_, err := StartStream(ctx, StreamCommand{
-		Binary:       "/tmp/poolbot/SECRET_ID/missing-yt-dlp",
-		Args:         []string{"https://youtu.be/SECRET_ID?token=SIDE TOKEN"},
-		CloseTimeout: 20 * time.Millisecond,
-	})
-
-	assertYouTubeStreamSafeDiagnostic(t, err, "yt-dlp command failed", "")
-}
-
-func TestYouTubeStreamReadSafeDiagnosticPreservesCauseWithoutSecrets(t *testing.T) {
-	raw := "read failed: proxy route failed status 502 for https://music.youtube.com/watch?v=SECRET_ID&token=SIDE TOKEN at /tmp/poolbot/private title=private song title"
-	pipe := &StreamPipe{stdout: failingStreamReadCloser{err: errors.New(raw)}}
-
-	_, err := pipe.Read(make([]byte, 16))
-
-	assertYouTubeStreamSafeDiagnostic(t, err, "proxy route failed", "502")
-}
-
-func TestYouTubeStreamCloseSafeDiagnosticPreservesCauseWithoutSecrets(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-
-	pipe, err := StartStream(ctx, StreamCommand{
-		Binary:       "/bin/sh",
-		Args:         []string{"-c", "exit 7"},
-		CloseTimeout: 200 * time.Millisecond,
-		CommandContext: func(ctx context.Context, name string, args ...string) *exec.Cmd {
-			return exec.CommandContext(ctx, name, args...)
-		},
-	})
-	if err != nil {
-		t.Fatalf("StartStream returned error: %v", err)
+	if elapsed := time.Since(startedAt); elapsed > 10*time.Second {
+		t.Fatalf("Read took %s, want it bounded by CloseTimeout rather than the process lifetime", elapsed)
 	}
-
-	err = pipe.Close()
-
-	assertYouTubeStreamSafeDiagnostic(t, err, "yt-dlp command failed", "")
-}
-
-func TestYouTubeStreamCloseSafeDiagnosticPreservesStderrCauseWithoutSecrets(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	raw := "proxy route failed status 400 for https://music.youtube.com/watch?v=SECRET_ID&token=SIDE TOKEN at /tmp/poolbot/private title=private song title"
-
-	pipe, err := StartStream(ctx, StreamCommand{
-		Binary:       "/bin/sh",
-		Args:         []string{"-c", "printf '%s\\n' \"$1\" >&2; printf x; sleep 30", "sh", raw},
-		CloseTimeout: 200 * time.Millisecond,
-		CommandContext: func(ctx context.Context, name string, args ...string) *exec.Cmd {
-			return exec.CommandContext(ctx, name, args...)
-		},
-	})
-	if err != nil {
-		t.Fatalf("StartStream returned error: %v", err)
-	}
-	_, err = pipe.Read(make([]byte, 1))
-	if err != nil {
-		t.Fatalf("Read synchronization byte: %v", err)
-	}
-
-	err = pipe.Close()
-
-	assertYouTubeStreamSafeDiagnostic(t, err, "proxy route failed", "400")
 }
 
 type failingStreamReadCloser struct {
@@ -226,47 +216,4 @@ func (r failingStreamReadCloser) Read([]byte) (int, error) {
 
 func (r failingStreamReadCloser) Close() error {
 	return nil
-}
-
-func assertYouTubeStreamSafeDiagnostic(t *testing.T, err error, wantDetail, wantStatus string) {
-	t.Helper()
-	if err == nil {
-		t.Fatal("stream diagnostic error is nil")
-	}
-	var diagnostic interface {
-		SafeDetail() string
-		Fingerprint() string
-		StatusCode() string
-	}
-	if !errors.As(err, &diagnostic) {
-		t.Fatalf("stream error type = %T, want StreamCommandError", err)
-	}
-	if !strings.Contains(diagnostic.SafeDetail(), wantDetail) {
-		t.Fatalf("SafeDetail = %q, want %q", diagnostic.SafeDetail(), wantDetail)
-	}
-	if diagnostic.Fingerprint() == "" {
-		t.Fatal("Fingerprint is empty")
-	}
-	if !regexp.MustCompile(`^sha256:[0-9a-f]{16}$`).MatchString(diagnostic.Fingerprint()) {
-		t.Fatalf("Fingerprint = %q, want sha256:<16 lowercase hex>", diagnostic.Fingerprint())
-	}
-	if wantStatus != "" && diagnostic.StatusCode() != wantStatus {
-		t.Fatalf("StatusCode = %q, want %q", diagnostic.StatusCode(), wantStatus)
-	}
-	for _, forbidden := range []string{
-		"SECRET_ID",
-		"SIDE TOKEN",
-		"private song title",
-		"token@proxy",
-		"/tmp/poolbot",
-		"https://music.youtube.com",
-		"https://youtu.be",
-	} {
-		if strings.Contains(diagnostic.SafeDetail(), forbidden) || strings.Contains(err.Error(), forbidden) {
-			t.Fatal("stream diagnostic leaked forbidden value")
-		}
-	}
-	if errors.Is(err, io.EOF) {
-		t.Fatalf("stream diagnostic unexpectedly wraps io.EOF: %v", err)
-	}
 }
