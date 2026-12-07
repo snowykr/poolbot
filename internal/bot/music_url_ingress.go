@@ -76,16 +76,12 @@ func (b *Bot) handleMusicURLMessageIngressHandle(handle musicURLMessageHandle) m
 	result := musicURLIngressResult{consumed: true, reason: "consumed"}
 	voiceChannelID := b.currentMusicUserVoiceChannelID(guildID, userID)
 	if voiceChannelID == "" {
-		b.goBackground("music_url_ingress_missing_voice", func() {
-			b.rejectMusicURLMessage(guildID, channelID, messageID, userID, "missing_voice", errMusicUserVoiceChannelRequired)
-		})
+		b.rejectMusicURLMessageInBackground(guildID, channelID, messageID, userID, "missing_voice", errMusicUserVoiceChannelRequired)
 		return result
 	}
 	slot, reserved := b.reserveMusicGuildWork(guildID)
 	if !reserved {
-		b.goBackground("music_url_ingress_busy", func() {
-			b.rejectMusicURLMessage(guildID, channelID, messageID, userID, "guild_busy", errMusicMetadataResolutionPending)
-		})
+		b.rejectMusicURLMessageInBackground(guildID, channelID, messageID, userID, "guild_busy", errMusicMetadataResolutionPending)
 		return result
 	}
 	defer slot.cancelUnlessStarted()
@@ -95,13 +91,22 @@ func (b *Bot) handleMusicURLMessageIngressHandle(handle musicURLMessageHandle) m
 		},
 		abandoned: func(reason error) {
 			if errors.Is(reason, errMusicRequestShutdown) {
-				logger.Warn("event=%q action=%q outcome=%q guild_id=%q channel_id=%q message_id=%q user_id=%q", "music_url_ingress", "add_track", "shutdown", guildID, channelID, messageID, userID)
+				b.rejectMusicURLMessage(guildID, channelID, messageID, userID, "shutdown", reason)
 				return
 			}
 			b.notifyMusicURLIngressFailure(guildID, channelID, messageID, userID, reason)
 		},
 	})
 	return result
+}
+
+func (b *Bot) rejectMusicURLMessageInBackground(guildID, channelID, messageID, userID, outcome string, reason error) {
+	if b.goBackground("music_url_ingress_reject", func() {
+		b.rejectMusicURLMessage(guildID, channelID, messageID, userID, outcome, reason)
+	}) {
+		return
+	}
+	b.rejectMusicURLMessage(guildID, channelID, messageID, userID, "shutdown", errMusicRequestShutdown)
 }
 
 func (b *Bot) rejectMusicURLMessage(guildID, channelID, messageID, userID, outcome string, reason error) {
@@ -212,6 +217,8 @@ func musicURLIngressFailureNoticeDescription(err error) string {
 		return ""
 	}
 	switch {
+	case errors.Is(err, errMusicRequestShutdown):
+		return musicShutdownMessage
 	case errors.Is(err, errMusicDiscordTokenUnconfigured), errors.Is(err, errMusicDisgoVoiceManagerUnavailable):
 		return "음악 재생 봇이 아직 준비 중입니다. 잠시 후 다시 시도해 주세요."
 	case errors.Is(err, errMusicUserVoiceChannelRequired),
