@@ -35,7 +35,7 @@ poolbot/
 | TTS sidecar client | `internal/tts/synth_client.go`, `internal/tts/voice_catalog.go` | `/readyz` and `/synthesize` contract; voice keys are canonical here. |
 | Database/schema | `internal/database/`, `internal/models/` | Repository methods and model structs must evolve together. |
 | Live Discord probe | `cmd/tts-discord-e2e/`, `internal/discorde2e/` | Env-gated; `TTS_E2E_RUN_LIVE_TEST=true` is required for the Go live test. |
-| Native dependency setup | `scripts/install_libdave.sh`, `Makefile`, `Dockerfile`, `.github/workflows/ci.yml` | Tests assert this wiring. |
+| Native dependency setup | `scripts/install_libdave.sh`, `Makefile`, `Dockerfile`, `.github/workflows/ci.yml` | `cmd/poolbot/deploy_invariants_test.go` checks the cross-file pins: libdave versions, Go version, action SHAs, image digests. |
 | Sidecar runtime QA | `services/tts-server/`, `docker-compose.yml`, `make docker-qa` | Docker QA runs every sidecar `test_*.py` and checks `ffmpeg` `libopus`. |
 
 ## CODE MAP
