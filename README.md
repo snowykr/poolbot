@@ -696,7 +696,7 @@ YouTube 메타데이터와 스트림 조회는 런타임의 `yt-dlp`를 사용�
 - Go 멀티스테이지 빌드로 이미지 크기 최소화
 - Healthcheck 지원 (PostgreSQL 및 TTS sidecar, `start_period` 60초). PoolBot 컨테이너는 HTTP endpoint가 없어 healthcheck를 두지 않습니다.
 - 비루트 사용자 실행 (PoolBot uid 1000, TTS sidecar uid 10001)
-- PoolBot 컨테이너는 `init: true`로 yt-dlp/ffmpeg 자식 프로세스를 회수하고, `stop_grace_period: 20s`로 10초 shutdown watchdog보다 길게 종료를 기다립니다.
+- PoolBot 컨테이너는 `init: true`로 yt-dlp/ffmpeg 자식 프로세스를 회수하고, `stop_grace_period: 20s`로 10초 shutdown watchdog보다 길게 종료를 기다립니다. 시작 중 종료 신호나 Discord 접속 시간 초과가 발생하면 진행 중인 접속을 취소한 뒤 런타임·DB·로그를 순서대로 닫습니다. 이 정리가 멈춰도 watchdog이 프로세스를 종료합니다.
 - 런타임 base image와 uv image는 tag와 digest를 함께 고정
 - 네트워크 격리 및 서비스 간 자동 연결
 

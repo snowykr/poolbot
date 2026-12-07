@@ -12,8 +12,8 @@ import (
 
 type discordRuntime interface {
 	SupportsGuildMemberHydration() bool
-	Open() error
-	Close() error
+	Open(context.Context) error
+	Close(context.Context) error
 	Channel(channelID string) (*discordChannel, error)
 	Guild(guildID string) (*discordGuild, error)
 	GuildRoles(guildID string) ([]*discordRole, error)
@@ -79,21 +79,21 @@ func (r *disgoRuntime) SupportsGuildMemberHydration() bool {
 	return r != nil && r.client != nil && r.client.Rest != nil
 }
 
-func (r *disgoRuntime) Open() error {
+func (r *disgoRuntime) Open(ctx context.Context) error {
 	if r == nil || r.client == nil {
 		return fmt.Errorf("disgo client is unavailable")
 	}
 	if !r.client.HasGateway() {
 		return nil
 	}
-	return r.client.OpenGateway(context.Background())
+	return r.client.OpenGateway(ctx)
 }
 
-func (r *disgoRuntime) Close() error {
+func (r *disgoRuntime) Close(ctx context.Context) error {
 	if r == nil || r.client == nil {
 		return nil
 	}
-	r.client.Close(context.Background())
+	r.client.Close(ctx)
 	return nil
 }
 
