@@ -401,7 +401,7 @@ func TestMigrateApplies008TTSAccessConfig(t *testing.T) {
 func TestMigratePreservesLatestLegacyTTSChannelPerGuild(t *testing.T) {
 	t.Parallel()
 	target := newEmptyTestDatabase(t)
-	legacyDB := target.open(t)
+	legacyDB := target.connect(t, utcSessionTimeZone).DB()
 
 	applyEmbeddedMigration(t, legacyDB, "migrations/001_initial_schema.sql")
 	applyEmbeddedMigration(t, legacyDB, "migrations/002_add_tts_tables.sql")
@@ -415,7 +415,7 @@ func TestMigratePreservesLatestLegacyTTSChannelPerGuild(t *testing.T) {
 	insertLegacyTTSChannel(t, legacyDB, "guild-b", "channel-first", baseTime.Add(-30*time.Minute), baseTime)
 	winningID := insertLegacyTTSChannel(t, legacyDB, "guild-b", "channel-winning", baseTime.Add(-15*time.Minute), baseTime)
 
-	db := target.connect(t)
+	db := target.connect(t, utcSessionTimeZone, migration029VerifiedUTC)
 
 	if err := db.Migrate(); err != nil {
 		t.Fatalf("Migrate returned error: %v", err)
@@ -530,7 +530,7 @@ func TestMigrateAddsTTSRoleGrantStateWithTrackedDefault(t *testing.T) {
 func TestMigrateMovesLegacyBotRoleIDToExternalBotUserID(t *testing.T) {
 	t.Parallel()
 	target := newEmptyTestDatabase(t)
-	legacyDB := target.open(t)
+	legacyDB := target.connect(t, utcSessionTimeZone).DB()
 
 	applyEmbeddedMigration(t, legacyDB, "migrations/001_initial_schema.sql")
 	applyEmbeddedMigration(t, legacyDB, "migrations/002_add_tts_tables.sql")
@@ -562,7 +562,7 @@ func TestMigrateMovesLegacyBotRoleIDToExternalBotUserID(t *testing.T) {
 		t.Fatalf("failed to insert pre-010 legacy TTS row: %v", err)
 	}
 
-	db := target.connect(t)
+	db := target.connect(t, utcSessionTimeZone, migration029VerifiedUTC)
 
 	if err := db.Migrate(); err != nil {
 		t.Fatalf("Migrate returned error: %v", err)
@@ -807,7 +807,7 @@ func TestMigrateRewritesLegacyPendingTTSRoleGrantStateToUnconfirmed(t *testing.T
 func TestMigrateClearsConflictingLegacyBotRoleIDBeforeDistinctConstraint(t *testing.T) {
 	t.Parallel()
 	target := newEmptyTestDatabase(t)
-	legacyDB := target.open(t)
+	legacyDB := target.connect(t, utcSessionTimeZone).DB()
 
 	applyEmbeddedMigration(t, legacyDB, "migrations/001_initial_schema.sql")
 	applyEmbeddedMigration(t, legacyDB, "migrations/002_add_tts_tables.sql")
@@ -839,7 +839,7 @@ func TestMigrateClearsConflictingLegacyBotRoleIDBeforeDistinctConstraint(t *test
 		t.Fatalf("failed to insert conflicting pre-010 legacy TTS row: %v", err)
 	}
 
-	db := target.connect(t)
+	db := target.connect(t, utcSessionTimeZone, migration029VerifiedUTC)
 
 	if err := db.Migrate(); err != nil {
 		t.Fatalf("Migrate returned error: %v", err)
@@ -869,7 +869,7 @@ func TestMigrateClearsConflictingLegacyBotRoleIDBeforeDistinctConstraint(t *test
 func TestMigrateAddsTTSChannelConfigGenerationForPlaybackSafety(t *testing.T) {
 	t.Parallel()
 	target := newEmptyTestDatabase(t)
-	legacyDB := target.open(t)
+	legacyDB := target.connect(t, utcSessionTimeZone).DB()
 
 	applyEmbeddedMigration(t, legacyDB, "migrations/001_initial_schema.sql")
 	applyEmbeddedMigration(t, legacyDB, "migrations/002_add_tts_tables.sql")
@@ -896,7 +896,7 @@ func TestMigrateAddsTTSChannelConfigGenerationForPlaybackSafety(t *testing.T) {
 		t.Fatalf("failed to seed pre-014 tts_channels row: %v", err)
 	}
 
-	db := target.connect(t)
+	db := target.connect(t, utcSessionTimeZone, migration029VerifiedUTC)
 
 	if err := db.Migrate(); err != nil {
 		t.Fatalf("Migrate returned error: %v", err)
@@ -956,7 +956,7 @@ func TestMigrateAddsTTSChannelConfigGenerationForPlaybackSafety(t *testing.T) {
 func TestMigrateReplacesLegacyTTSUserVoiceWithVoiceKey(t *testing.T) {
 	t.Parallel()
 	target := newEmptyTestDatabase(t)
-	legacyDB := target.open(t)
+	legacyDB := target.connect(t, utcSessionTimeZone).DB()
 
 	applyEmbeddedMigration(t, legacyDB, "migrations/001_initial_schema.sql")
 	applyEmbeddedMigration(t, legacyDB, "migrations/002_add_tts_tables.sql")
@@ -989,7 +989,7 @@ func TestMigrateReplacesLegacyTTSUserVoiceWithVoiceKey(t *testing.T) {
 		t.Fatalf("failed to seed pre-015 tts_user_voices rows: %v", err)
 	}
 
-	db := target.connect(t)
+	db := target.connect(t, utcSessionTimeZone, migration029VerifiedUTC)
 
 	if err := db.Migrate(); err != nil {
 		t.Fatalf("Migrate returned error: %v", err)
