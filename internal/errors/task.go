@@ -110,15 +110,3 @@ func NewTaskStartFailedError(cause error, channelID, guildID string, interval in
 		Interval:  interval,
 	}
 }
-
-// NewTaskStopFailedError creates a new task stop failed error
-func NewTaskStopFailedError(cause error, taskKey string) *TaskError {
-	return &TaskError{
-		Code:      ErrTaskStopFailed,
-		Message:   "Failed to stop cleanup task",
-		Cause:     cause,
-		Category:  CategoryTransient,
-		Timestamp: time.Now().UTC(),
-		TaskKey:   taskKey,
-	}
-}

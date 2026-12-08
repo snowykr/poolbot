@@ -126,7 +126,7 @@ func TestDisgoBinderForwardsVoiceStateUpdateToDisgoManager(t *testing.T) {
 
 func TestTTSVoiceAdapterUsesDisgoManagerWhenAvailable(t *testing.T) {
 	b := newTestBot()
-	manager := &recordingDisgoVoiceManager{joinConn: &recordingDisgoConnection{guildID: "guild-1", channelID: "voice-1", delaySpeaking: true, pendingFrames: 3}}
+	manager := &recordingDisgoVoiceManager{joinConn: &recordingDisgoConnection{guildID: "guild-1", channelID: "voice-1", delaySpeaking: true}}
 	b.ttsDisgoVoiceManager = manager
 	adapter := b.ttsVoiceAdapter()
 	if adapter == nil {
@@ -148,10 +148,6 @@ func TestTTSVoiceAdapterUsesDisgoManagerWhenAvailable(t *testing.T) {
 	delayedConn, ok := conn.(interface{ DelaySpeakingUntilFirstOpusSend() bool })
 	if !ok || !delayedConn.DelaySpeakingUntilFirstOpusSend() {
 		t.Fatal("expected wrapped disgo connection to expose delayed-speaking semantics")
-	}
-	pendingConn, ok := conn.(interface{ PendingOpusFrames() int })
-	if !ok || pendingConn.PendingOpusFrames() != 3 {
-		t.Fatalf("expected wrapped disgo connection to expose pending frames, got %#v", pendingConn)
 	}
 }
 
@@ -286,7 +282,6 @@ func (m *recordingDisgoVoiceManager) Close(context.Context) {}
 type recordingDisgoConnection struct {
 	guildID       string
 	channelID     string
-	pendingFrames int
 	delaySpeaking bool
 	snapshot      disgovoice.PlaybackObservabilitySnapshot
 	resetCalls    int
@@ -310,13 +305,6 @@ func (c *recordingDisgoConnection) ChannelID() string {
 func (c *recordingDisgoConnection) Speaking(bool) error { return nil }
 
 func (c *recordingDisgoConnection) SendOpusFrame(context.Context, []byte) error { return c.sendErr }
-
-func (c *recordingDisgoConnection) PendingOpusFrames() int {
-	if c == nil {
-		return 0
-	}
-	return c.pendingFrames
-}
 
 func (c *recordingDisgoConnection) ForcePreSignalTTSPlaybackSpeaking() bool {
 	return true

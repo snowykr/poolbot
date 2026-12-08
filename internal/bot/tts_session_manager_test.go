@@ -230,7 +230,7 @@ func TestTTSSessionManagerStopsSpeakingImmediatelyWithoutBlockingNextJob(t *test
 		control.SetConnected(conn)
 		control.SetPlaying()
 		speakingEnabled := true
-		if _, err := finalizeTTSPlaybackSpeakingCycle(ctx, conn, &speakingEnabled, false); err != nil {
+		if _, err := finalizeTTSPlaybackSpeakingCycle(ctx, conn, &speakingEnabled); err != nil {
 			return err
 		}
 		completed <- job.MessageID
@@ -301,7 +301,7 @@ func TestTTSSessionManagerStopsSpeakingWhenSuccessorDoesNotPlayAudio(t *testing.
 			control.SetConnected(conn)
 			control.SetPlaying()
 			speakingEnabled := true
-			if _, err := finalizeTTSPlaybackSpeakingCycle(context.Background(), conn, &speakingEnabled, false); err != nil {
+			if _, err := finalizeTTSPlaybackSpeakingCycle(context.Background(), conn, &speakingEnabled); err != nil {
 				return err
 			}
 			close(firstFinished)
@@ -355,7 +355,7 @@ func TestTTSSessionManagerDoesNotBridgeA900MillisecondInterJobGap(t *testing.T) 
 		control.SetConnected(conn)
 		control.SetPlaying()
 		speakingEnabled := true
-		if _, err := finalizeTTSPlaybackSpeakingCycle(ctx, conn, &speakingEnabled, false); err != nil {
+		if _, err := finalizeTTSPlaybackSpeakingCycle(ctx, conn, &speakingEnabled); err != nil {
 			return err
 		}
 		completed <- job.MessageID
