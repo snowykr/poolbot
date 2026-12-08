@@ -2,6 +2,7 @@ package bot
 
 import (
 	"context"
+	"fmt"
 	"sync"
 	"time"
 
@@ -37,6 +38,11 @@ func (b *Bot) Stop() {
 		return
 	}
 	b.stopOnce.Do(b.stop)
+}
+
+// ShutdownError reports a failed durable journal drain after Stop returns.
+func (b *Bot) ShutdownError() error {
+	return b.cleanupTopology.shutdownErr
 }
 
 func (b *Bot) stop() {
@@ -79,10 +85,23 @@ func (b *Bot) stop() {
 	}
 
 	b.runStopStep(deadline, "discord_runtime", func() { b.closeDiscordRuntimes(deadline) })
+	if b.cleanupTopology.journal != nil {
+		var err error
+		if !b.runStopStep(deadline, "cleanup_topology_journal", func() {
+			err = b.cleanupTopology.drainJournal(deadline)
+		}) {
+			b.cleanupTopology.shutdownErr = fmt.Errorf("cleanup topology journal drain: %w", context.DeadlineExceeded)
+		} else if err != nil {
+			b.cleanupTopology.shutdownErr = fmt.Errorf("cleanup topology journal drain: %w", err)
+		}
+		if err := b.cleanupTopology.shutdownErr; err != nil {
+			logger.Error("Cleanup topology removals still not durable at shutdown: %v", err)
+		}
+	}
 	logger.Info("Bot disconnected from Discord")
 }
 
-func (b *Bot) runStopStep(deadline time.Time, name string, step func()) {
+func (b *Bot) runStopStep(deadline time.Time, name string, step func()) bool {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
@@ -93,8 +112,10 @@ func (b *Bot) runStopStep(deadline time.Time, name string, step func()) {
 	defer timer.Stop()
 	select {
 	case <-done:
+		return true
 	case <-timer.C:
 		logger.Warn("event=%q step=%q outcome=%q budget=%s", "bot_stop", name, "timed_out", stopBudget)
+		return false
 	}
 }
 

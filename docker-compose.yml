@@ -55,6 +55,7 @@ services:
       poolbot_tts:
         condition: service_healthy
     volumes:
+      # Contains .cleanup-topology, a pending-removal journal; preserve on recreation.
       - ./logs:/app/logs
     env_file:
       - .env

@@ -199,12 +199,25 @@ func newDisgoMusicURLMessageHandle(event *disgoevents.GuildMessageCreate) musicU
 	return handle
 }
 
+// Keep SDK delivery separate from application handoff. Shutdown can prevent
+// new topology handlers from starting and join the ones it already admitted.
+func primaryTopologyCallback[T any](state *cleanupTopologyWorker, next func(*T)) func(*T) {
+	return func(event *T) {
+		if !state.beginTopologyDispatch() {
+			return
+		}
+		defer state.endTopologyDispatch()
+		next(event)
+	}
+}
+
 func bindDisgoBotHandlers(client *disgobot.Client, bot *Bot) {
 	if client == nil || bot == nil || client.EventManager == nil {
 		return
 	}
+	state := &bot.cleanupTopology
 	client.AddEventListeners(&disgoevents.ListenerAdapter{
-		OnReady: func(event *disgoevents.Ready) {
+		OnReady: primaryTopologyCallback(state, func(event *disgoevents.Ready) {
 			if event == nil {
 				bot.handleReadyEvent("", "", 0)
 				return
@@ -227,7 +240,7 @@ func bindDisgoBotHandlers(client *disgobot.Client, bot *Bot) {
 				}
 			}
 			bot.handleReadyEvent(event.User.Username, event.User.ID.String(), len(event.Guilds))
-		},
+		}),
 		OnResumed: func(event *disgoevents.Resumed) {
 			_ = event
 			bot.handleResumedEvent(&discordResumed{})
@@ -253,16 +266,16 @@ func bindDisgoBotHandlers(client *disgobot.Client, bot *Bot) {
 			bot.observeCleanupTopology(event.Guild.ID.String(), "", false)
 			bot.handleGuildSnapshotEvent(event.Guild.ID.String(), disgoGuildSnapshot(client, event.Guild))
 		},
-		OnGuildLeave: func(event *disgoevents.GuildLeave) {
+		OnGuildLeave: primaryTopologyCallback(state, func(event *disgoevents.GuildLeave) {
 			if event != nil && event.GenericGuild != nil {
 				bot.observeCleanupTopology(event.GuildID.String(), "", true)
 			}
-		},
-		OnGuildChannelDelete: func(event *disgoevents.GuildChannelDelete) {
+		}),
+		OnGuildChannelDelete: primaryTopologyCallback(state, func(event *disgoevents.GuildChannelDelete) {
 			if event != nil && event.GenericGuildChannel != nil && event.ChannelID != 0 {
 				bot.observeCleanupTopology(event.GuildID.String(), event.ChannelID.String(), true)
 			}
-		},
+		}),
 		OnVoiceServerUpdate: func(event *disgoevents.VoiceServerUpdate) {
 			if event == nil {
 				return

@@ -24,6 +24,7 @@ type databaseRunner interface {
 type botRunner interface {
 	Start(context.Context) error
 	Stop()
+	ShutdownError() error
 	FatalErrors() <-chan error
 }
 
@@ -67,7 +68,7 @@ func defaultRuntimeDeps() runtimeDeps {
 	}
 }
 
-func runApp(deps runtimeDeps, signalCh <-chan os.Signal) error {
+func runApp(deps runtimeDeps, signalCh <-chan os.Signal) (result error) {
 	shutdown := superviseShutdown(signalCh, deps.shutdownTimeout, deps.forceExit)
 	defer shutdown.release()
 
@@ -132,7 +133,12 @@ func runApp(deps runtimeDeps, signalCh <-chan os.Signal) error {
 		deps.loggerError("Failed to create bot: %v", err)
 		return fmt.Errorf("failed to create bot: %w", err)
 	}
-	defer poolBot.Stop()
+	defer func() {
+		poolBot.Stop()
+		if err := poolBot.ShutdownError(); err != nil {
+			result = errors.Join(result, fmt.Errorf("failed to shut down bot: %w", err))
+		}
+	}()
 	if startupInterrupted() {
 		return nil
 	}

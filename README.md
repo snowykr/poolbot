@@ -102,6 +102,8 @@ TZ=Asia/Seoul
 
 구성 검증에는 `docker compose config --quiet`를 사용하세요. `--no-interpolate`만 사용하면 서비스의 `env_file`은 여전히 해석되므로 출력에 비밀값이 포함될 수 있습니다.
 
+첫 기동이나 업그레이드 전에 컨테이너의 봇 사용자(UID 1000)가 영속 `./logs` 바인드 마운트를 열고 동기화하며 그 아래 `./logs/.cleanup-topology/`를 만들 수 있는지 확인하세요. 기존 로그 파일에 추가할 수 있는 권한만으로는 충분하지 않습니다. 이미 있는 저널 디렉터리는 봇만 읽고 쓸 수 있게 `0700`을 유지하세요.
+
 ```bash
 # .env 준비
 cp .env.example .env
@@ -109,9 +111,6 @@ cp .env.example .env
 # 기존 bind mount(`./data/postgres`) 데이터를 계속 쓸 계획이라면,
 # 전환 전에 반드시 논리 백업(pg_dump) 후 새 named volume에 복원하세요.
 # 이 경로는 새 Compose 설정에서 자동으로 재사용되지 않습니다.
-
-# 브랜치 정리 전 로컬 DB를 썼다면 체인 재작성 반영을 위해 먼저 초기화
-docker compose down -v
 
 # 해석된 Compose 구성을 출력하지 않고 검증
 docker compose config --quiet
@@ -367,30 +366,21 @@ docker exec poolbot_postgresql psql -U poolbot -d poolbot -c "SELECT * FROM chan
 docker exec poolbot_postgresql psql -U poolbot -d poolbot -c "SELECT * FROM schema_migrations;"
 ```
 
-### 데이터베이스 백업 및 복원
+### 데이터베이스와 삭제 저널 백업 및 복원
 
-**백업:**
+**백업:** 봇을 중지한 뒤 같은 시점의 DB와 삭제 저널을 함께 보존합니다. PostgreSQL 서비스는 덤프를 위해 실행 상태로 둡니다.
 ```bash
 # 민감한 DB dump는 저장소 바깥의 보호된 경로에 저장하는 것을 권장
 umask 077
 export BACKUP_DIR="$HOME/poolbot-backups"
 mkdir -p "$BACKUP_DIR"
 
-# 전체 데이터베이스 백업
+docker compose stop poolbot
 docker exec poolbot_postgresql pg_dump -U poolbot poolbot > "$BACKUP_DIR/poolbot-backup.sql"
-
-# 특정 테이블만 백업
-docker exec poolbot_postgresql pg_dump -U poolbot -t channels poolbot > "$BACKUP_DIR/channels_backup.sql"
+tar -C ./logs -cpf "$BACKUP_DIR/poolbot-cleanup-topology.tar" .cleanup-topology
 ```
 
-**복원:**
-```bash
-# 백업 파일로부터 복원
-docker exec -i poolbot_postgresql psql -U poolbot -d poolbot < "$BACKUP_DIR/poolbot-backup.sql"
-
-# 더 이상 백업이 필요 없다면 복원 후 즉시 삭제
-rm -f "$BACKUP_DIR/poolbot-backup.sql"
-```
+**복원:** 봇을 중지한 상태에서 DB 덤프와 같은 시점의 저널을 먼저 별도 경로에 풀어 확인하세요. 원본과 현재 상태를 보존하고, 검증된 DB와 저널만 함께 복원하세요. 백업 이후 관찰된 탈퇴·삭제를 별도로 정리할 수 없다면 봇을 다시 시작하지 마세요. 저널을 모르는 이전 바이너리로 롤백할 때도 미처리 기록이 남아 있으면 기동하지 마세요. 저널을 지원하는 버전으로 먼저 삭제 작업이 처리되었는지 확인하거나 봇을 중지한 상태로 유지하세요.
 
 ### 기존 `./data/postgres` 에서 named volume 으로 옮기기
 
@@ -402,9 +392,11 @@ rm -f "$BACKUP_DIR/poolbot-backup.sql"
 # 기본값: DB restore/검증까지만 수행하고, 현재 스택 기동은 하지 않음
 make migrate-legacy-db
 
-# 복원 검증 뒤 현재 poolbot_tts + poolbot 까지 이어서 기동하려면 명시적으로 opt-in
+# 삭제 저널이 도입되기 전의 DB에서만, 복원 검증 뒤 이어서 기동하려면 명시적으로 opt-in
 START_AFTER_MIGRATE=1 make migrate-legacy-db
 ```
+
+DB 마이그레이션 헬퍼는 삭제 저널을 옮기거나 검증하지 않습니다. 저널을 이미 사용 중인 데이터베이스는 위의 공동 백업·복원 절차를 적용하고 `START_AFTER_MIGRATE`를 사용하지 마세요.
 
 이 명령은 다음 안전 규칙을 따릅니다.
 
@@ -687,6 +679,8 @@ YouTube 메타데이터와 스트림 조회는 런타임의 `yt-dlp`를 사용�
 - lumberjack을 통한 자동 로그 로테이션 (100MB, 3 백업, 7일 보관)
 - 파일 핸들 정리 및 graceful shutdown
 - PostgreSQL 연결 풀 관리 (최대 25개 연결, 유휴 5개)
+- `./logs/.cleanup-topology/`는 로그가 아니라 Discord 길드 탈퇴·채널 삭제의 미처리 기록입니다. 컨테이너를 교체하거나 로그를 정리할 때 지우지 마세요. 봇 한 인스턴스만 이 디렉터리를 사용해야 하며, 파일 및 디렉터리 동기화(`fsync`)가 지원되는 영속 파일시스템이 필요합니다.
+- DB 백업·복원 또는 호스트 이전 시 봇을 중지하고 DB와 이 디렉터리를 함께 보존하세요. 디렉터리 유실이나 서로 다른 시점의 복원 후에는 이전 삭제 작업이 안전하다고 가정하지 말고 봇을 중지한 상태에서 확인하세요. 복구는 저널에 동기화된 기록에 한합니다. 핸들러에 전달되지 않았거나, 저장소 장애나 강제 종료로 동기화가 끝나지 않은 이벤트까지 복구하지는 못합니다. 종료는 이미 시작된 저널 쓰기와 알려진 재시도를 남은 종료 시간 동안 기다립니다. 저널 종료 오류가 발생하면 새 인스턴스의 안전한 기동을 가정하지 말고 저장소와 미처리 범위를 먼저 확인하세요.
 
 ### 시간 일관성
 - UTC 기반 데이터 저장으로 타임존 문제 해결

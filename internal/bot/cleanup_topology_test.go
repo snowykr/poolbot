@@ -13,6 +13,14 @@ import (
 	"poolbot/internal/models"
 )
 
+func (b *Bot) publishCleanupTopology(scope cleanupTopologyScope, removed bool) bool {
+	return b.publishCleanupTopologyReceipt(scope, removed, false, cleanupTopologyJournalEntry{}) != nil
+}
+
+func (q *cleanupTopologyInbox) publish(scope cleanupTopologyScope, removed bool) bool {
+	return q.publishReceipt(scope, removed, false, cleanupTopologyJournalEntry{}) != nil
+}
+
 func requireOpenCleanupTopology(t *testing.T, b *Bot, key string) cleanupTopologyWitness {
 	t.Helper()
 	witness, open := b.captureCleanupTopology(key)

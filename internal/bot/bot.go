@@ -506,11 +506,12 @@ func (b *Bot) Start(ctx context.Context) (err error) {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if err := b.seedCleanupTopologyGuilds(ctx); err != nil {
-		return fmt.Errorf("failed to seed cleanup topology inventory: %w", err)
-	}
+	// Register policy cells before replay can retire their persisted revisions.
 	if err := b.seedInactiveActivityInventory(ctx); err != nil {
 		return fmt.Errorf("failed to seed cleanup policy inventory: %w", err)
+	}
+	if err := b.seedCleanupTopologyGuilds(ctx); err != nil {
+		return fmt.Errorf("failed to seed cleanup topology inventory: %w", err)
 	}
 	if b.sessionOpenFn != nil {
 		if err := b.sessionOpenFn(ctx); err != nil {
