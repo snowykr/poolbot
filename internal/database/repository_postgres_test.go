@@ -152,8 +152,12 @@ func TestPostgresAdvanceInactiveActivityHonoursConcurrentModeSwitch(t *testing.T
 	defer func() { _ = tx.Rollback() }()
 	want := *expected
 	want.Option = "timer"
-	want.Interval = 300
-	if err := tx.QueryRowContext(ctx, postgresModeSwitchSQL+` RETURNING updated_at`).Scan(&want.UpdatedAt); err != nil {
+	// Keep the other CAS fields fixed so only the mode guard can reject the advance.
+	if err := tx.QueryRowContext(ctx, `
+		UPDATE channels SET option = 'timer'
+		WHERE guild_id = $1 AND channel_id = $2
+		RETURNING updated_at
+	`, expected.GuildID, expected.ChannelID).Scan(&want.UpdatedAt); err != nil {
 		t.Fatalf("failed to stage mode switch: %v", err)
 	}
 
