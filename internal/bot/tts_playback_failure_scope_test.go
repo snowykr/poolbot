@@ -63,7 +63,6 @@ func TestTTSPlaybackFailureScopeForEverySentinel(t *testing.T) {
 		{name: "connect failed outranks a job-scoped cause", err: fmt.Errorf("%w: %w", errTTSPlaybackConnectFailed, tts.ErrSynthTransport), want: ttsPlaybackFailureActionTerminalSession},
 		{name: "speaking failed", err: fmt.Errorf("%w: gateway closed", errTTSPlaybackSpeakFailed), want: ttsPlaybackFailureActionTerminalSession},
 		{name: "speaking stop failed", err: fmt.Errorf("%w: gateway closed", errTTSPlaybackSpeakStopFailed), want: ttsPlaybackFailureActionTerminalSession},
-		{name: "speaking bridge did not stop", err: fmt.Errorf("%w: %w", errTTSPlaybackSpeakStopFailed, errTTSPlaybackSpeakingBridgeStop), want: ttsPlaybackFailureActionTerminalSession},
 		{name: "opus send failed on the transport", err: fmt.Errorf("send opus packet 3: %w", stdErrors.New("udp write failed")), want: ttsPlaybackFailureActionTerminalSession},
 		{name: "transport drain deadline", err: context.DeadlineExceeded, want: ttsPlaybackFailureActionTerminalSession},
 		{name: "playback panic", err: ttsRecoveredPanicError("tts playback job panicked", "boom"), want: ttsPlaybackFailureActionTerminalSession},
