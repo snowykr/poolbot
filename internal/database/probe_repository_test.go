@@ -287,11 +287,12 @@ func TestProvisionProbeTTSStateIfUnchangedRejectsConcurrentChannelChange(t *test
 }
 
 func TestRestoreProbeTTSStateIfUnchangedRestoresPriorStateAtomically(t *testing.T) {
-	db := newTestDatabase(t)
-	channelCreatedAt := time.Date(2026, time.April, 1, 12, 0, 0, 0, time.UTC)
-	channelUpdatedAt := channelCreatedAt.Add(10 * time.Minute)
-	voiceCreatedAt := time.Date(2026, time.April, 2, 9, 0, 0, 0, time.UTC)
-	voiceUpdatedAt := voiceCreatedAt.Add(15 * time.Minute)
+	db := newNonUTCTTSTestDatabase(t)
+	kst := time.FixedZone("KST", 9*60*60)
+	channelCreatedAt := time.Date(2026, time.April, 1, 21, 0, 0, 123456000, kst)
+	channelUpdatedAt := channelCreatedAt.Add(10*time.Minute + time.Microsecond)
+	voiceCreatedAt := time.Date(2026, time.April, 2, 18, 0, 0, 654321000, kst)
+	voiceUpdatedAt := voiceCreatedAt.Add(15*time.Minute + 2*time.Microsecond)
 
 	if _, err := db.db.Exec(`
 		INSERT INTO tts_channels (
@@ -327,7 +328,14 @@ func TestRestoreProbeTTSStateIfUnchangedRestoresPriorStateAtomically(t *testing.
 	if previousChannel == nil || previousVoice == nil {
 		t.Fatalf("expected seeded snapshot rows, got channel=%+v voice=%+v", previousChannel, previousVoice)
 	}
+	assertTTSTimestampsUTC(t, previousChannel.CreatedAt, previousChannel.UpdatedAt)
+	assertTTSTimestampsUTC(t, previousVoice.CreatedAt, previousVoice.UpdatedAt)
+	if !previousChannel.CreatedAt.Equal(channelCreatedAt) || !previousChannel.UpdatedAt.Equal(channelUpdatedAt) ||
+		!previousVoice.CreatedAt.Equal(voiceCreatedAt) || !previousVoice.UpdatedAt.Equal(voiceUpdatedAt) {
+		t.Fatalf("expected exact seeded timestamps, got channel=%+v voice=%+v", previousChannel, previousVoice)
+	}
 
+	beforeApply := queryDatabaseClock(t, db.db)
 	probeChannel, probeVoice, err := db.ProvisionProbeTTSStateIfUnchanged(
 		previousChannel,
 		previousVoice,
@@ -344,9 +352,17 @@ func TestRestoreProbeTTSStateIfUnchangedRestoresPriorStateAtomically(t *testing.
 	if err != nil {
 		t.Fatalf("ProvisionProbeTTSStateIfUnchanged returned error: %v", err)
 	}
+	afterApply := queryDatabaseClock(t, db.db)
 	if probeChannel == nil || probeChannel.ConfigGeneration != 13 || probeVoice == nil || probeVoice.VoiceKey != tts.VoiceKeyEdgeFemale {
 		t.Fatalf("expected probe state to differ from the prior snapshot, got channel=%+v voice=%+v", probeChannel, probeVoice)
 	}
+	assertTTSTimestampsUTC(t, probeChannel.CreatedAt, probeChannel.UpdatedAt)
+	assertTTSTimestampsUTC(t, probeVoice.CreatedAt, probeVoice.UpdatedAt)
+	if !probeChannel.CreatedAt.Equal(channelCreatedAt) || !probeVoice.CreatedAt.Equal(voiceCreatedAt) {
+		t.Fatalf("probe apply changed created_at: channel=%+v voice=%+v", probeChannel, probeVoice)
+	}
+	assertTimeBetween(t, probeChannel.UpdatedAt, beforeApply, afterApply)
+	assertTimeBetween(t, probeVoice.UpdatedAt, beforeApply, afterApply)
 
 	if restored, err := db.RestoreProbeTTSStateIfUnchanged(previousChannel, probeChannel, previousVoice, probeVoice, "guild-1", "user-1"); err != nil || !restored {
 		t.Fatalf("expected probe state to restore, got restored=%t err=%v", restored, err)
@@ -366,6 +382,7 @@ func TestRestoreProbeTTSStateIfUnchangedRestoresPriorStateAtomically(t *testing.
 	if restoredChannel.ID != 11 || restoredChannel.ConfigGeneration != 12 {
 		t.Fatalf("expected restored channel ID 11 and config_generation 12, got ID=%d generation=%d", restoredChannel.ID, restoredChannel.ConfigGeneration)
 	}
+	assertTTSTimestampsUTC(t, restoredChannel.CreatedAt, restoredChannel.UpdatedAt)
 	if !restoredChannel.CreatedAt.Equal(channelCreatedAt) || !restoredChannel.UpdatedAt.Equal(channelUpdatedAt) {
 		t.Fatalf("expected restored channel timestamps (%s, %s), got (%s, %s)", channelCreatedAt, channelUpdatedAt, restoredChannel.CreatedAt, restoredChannel.UpdatedAt)
 	}
@@ -383,8 +400,84 @@ func TestRestoreProbeTTSStateIfUnchangedRestoresPriorStateAtomically(t *testing.
 	if restoredVoice.ID != 44 {
 		t.Fatalf("expected restored voice ID 44, got %d", restoredVoice.ID)
 	}
+	assertTTSTimestampsUTC(t, restoredVoice.CreatedAt, restoredVoice.UpdatedAt)
 	if !restoredVoice.CreatedAt.Equal(voiceCreatedAt) || !restoredVoice.UpdatedAt.Equal(voiceUpdatedAt) {
 		t.Fatalf("expected restored voice timestamps (%s, %s), got (%s, %s)", voiceCreatedAt, voiceUpdatedAt, restoredVoice.CreatedAt, restoredVoice.UpdatedAt)
+	}
+}
+
+func TestProbeTTSStateCASPreservesTimestampOnlyChanges(t *testing.T) {
+	db := newNonUTCTTSTestDatabase(t)
+
+	for _, tc := range []struct {
+		table  string
+		update string
+	}{
+		{table: "tts_channels", update: `UPDATE tts_channels SET updated_at = updated_at + interval '1 microsecond' WHERE guild_id = $1 RETURNING updated_at`},
+		{table: "tts_user_voices", update: `UPDATE tts_user_voices SET updated_at = updated_at WHERE guild_id = $1 RETURNING updated_at`},
+	} {
+		t.Run(tc.table, func(t *testing.T) {
+			guildID := "guild-" + tc.table
+			const userID = "user-1"
+			config := &models.TTSChannelConfig{GuildID: guildID, ChannelID: stringPtr("probe-channel"), Enabled: true}
+			owner := mustConn(t.Context(), t, db.db)
+			beforeApply := queryDatabaseClock(t, db.db)
+			channel, voice, err := db.ProvisionProbeTTSStateIfUnchanged(nil, nil, config, guildID, userID, tts.VoiceKeyEdgeFemale)
+			afterApply := queryDatabaseClock(t, db.db)
+			if err != nil || channel == nil || voice == nil {
+				t.Fatalf("expected probe-created rows, got channel=%+v voice=%+v err=%v", channel, voice, err)
+			}
+			assertTTSTimestampsUTC(t, channel.CreatedAt, channel.UpdatedAt)
+			assertTTSTimestampsUTC(t, voice.CreatedAt, voice.UpdatedAt)
+			assertTimeBetween(t, channel.CreatedAt, beforeApply, afterApply)
+			assertTimeBetween(t, channel.UpdatedAt, beforeApply, afterApply)
+			assertTimeBetween(t, voice.CreatedAt, beforeApply, afterApply)
+			assertTimeBetween(t, voice.UpdatedAt, beforeApply, afterApply)
+
+			// A different session changes only updated_at. For user voices the
+			// installed BEFORE UPDATE trigger supplies the actual value.
+			var ownerUpdatedAt time.Time
+			if err := owner.QueryRowContext(t.Context(), tc.update, guildID).Scan(&ownerUpdatedAt); err != nil {
+				t.Fatalf("failed to advance %s updated_at: %v", tc.table, err)
+			}
+			previousUpdatedAt := channel.UpdatedAt
+			if tc.table == "tts_user_voices" {
+				previousUpdatedAt = voice.UpdatedAt
+			}
+			if !ownerUpdatedAt.After(previousUpdatedAt) {
+				t.Fatalf("%s fixture must advance updated_at: got %v after %v", tc.table, ownerUpdatedAt, previousUpdatedAt)
+			}
+			nextConfig := &models.TTSChannelConfig{GuildID: guildID, ChannelID: stringPtr("other-channel"), Enabled: true}
+			if _, _, err := db.ProvisionProbeTTSStateIfUnchanged(channel, voice, nextConfig, guildID, userID, tts.VoiceKeyEdgeMale); !errors.Is(err, ErrProbeTTSStateChanged) {
+				t.Fatalf("expected stale probe apply to reject newer %s timestamp, got %v", tc.table, err)
+			}
+			if restored, err := db.RestoreProbeTTSStateIfUnchanged(nil, channel, nil, voice, guildID, userID); err != nil || restored {
+				t.Fatalf("expected partial restore to preserve newer %s row, got restored=%t err=%v", tc.table, restored, err)
+			}
+
+			storedChannel, err := db.GetTTSChannelConfig(guildID)
+			if err != nil {
+				t.Fatalf("GetTTSChannelConfig after restore: %v", err)
+			}
+			storedVoice, err := db.GetTTSUserVoice(guildID, userID)
+			if err != nil {
+				t.Fatalf("GetTTSUserVoice after restore: %v", err)
+			}
+			if tc.table == "tts_channels" {
+				assertTTSChannelConfig(t, storedChannel, &ttsChannelRow{guildID: guildID, channelID: config.ChannelID, enabled: true})
+				assertTTSTimestampsUTC(t, storedChannel.CreatedAt, storedChannel.UpdatedAt)
+				if storedChannel.ID != channel.ID || storedChannel.ConfigGeneration != channel.ConfigGeneration ||
+					!storedChannel.CreatedAt.Equal(channel.CreatedAt) || !storedChannel.UpdatedAt.Equal(ownerUpdatedAt) || storedVoice != nil {
+					t.Fatalf("expected newer channel preserved and unchanged probe voice removed, got channel=%+v voice=%+v", storedChannel, storedVoice)
+				}
+			} else {
+				wantVoice := *voice
+				wantVoice.UpdatedAt = ownerUpdatedAt.UTC()
+				if storedVoice == nil || *storedVoice != wantVoice || storedChannel != nil {
+					t.Fatalf("expected newer voice %+v preserved and unchanged probe channel removed, got channel=%+v voice=%+v", wantVoice, storedChannel, storedVoice)
+				}
+			}
+		})
 	}
 }
 

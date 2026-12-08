@@ -368,6 +368,8 @@ docker exec poolbot_postgresql psql -U poolbot -d poolbot -c "SELECT * FROM sche
 
 ### 데이터베이스와 삭제 저널 백업 및 복원
 
+**TTS 타임스탬프 업그레이드(029):** `tts_channels`와 `tts_user_voices`의 기존 `created_at`/`updated_at` 값은 UTC로 해석해 `timestamptz`로 변환합니다. 운영 DB에 적용하기 전에 과거 쓰기 세션과 가져오기 경로가 이 값을 UTC로 기록했는지 확인하세요. 현재 세션의 `TimeZone`만으로는 과거 기록을 확인할 수 없습니다. UTC 기록이 확인되지 않거나 다른 시간대로 기록된 값이 있다면, 원래 시각을 별도 복원본에서 검증하기 전에는 새 버전을 기동하지 마세요.
+
 **백업:** 봇을 중지한 뒤 같은 시점의 DB와 삭제 저널을 함께 보존합니다. PostgreSQL 서비스는 덤프를 위해 실행 상태로 둡니다.
 ```bash
 # 민감한 DB dump는 저장소 바깥의 보호된 경로에 저장하는 것을 권장

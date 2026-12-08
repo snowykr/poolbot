@@ -140,3 +140,112 @@ func TestMigrateConvertsNaiveUTCTimestampsWithoutShiftingThem(t *testing.T) {
 		  AND tgname = 'update_channels_timestamp'
 	`, 1)
 }
+
+func TestMigrateTTSConfigTimestampsPreservesUTCInstants(t *testing.T) {
+	target := newEmptyTestDatabase(t)
+	legacyDB := target.open(t)
+	applyEmbeddedMigrationsThrough(t, legacyDB, 28)
+	assertExactRowCount(t, legacyDB, `SELECT COUNT(*) FROM schema_migrations`, 28)
+
+	if _, err := legacyDB.Exec(`
+		INSERT INTO tts_channels (guild_id, channel_id, created_at, updated_at)
+		VALUES ('guild-tts', 'channel-tts', TIMESTAMP '2026-03-11 16:00:00.123456', TIMESTAMP '2026-03-12 17:01:02.234567');
+		INSERT INTO tts_user_voices (guild_id, user_id, created_at, updated_at)
+		VALUES ('guild-tts', 'user-tts', TIMESTAMP '2026-07-05 00:15:12.345678', TIMESTAMP '2026-07-06 01:16:13.456789');
+	`); err != nil {
+		t.Fatalf("failed to seed pre-029 TTS timestamps: %v", err)
+	}
+	channelCreatedAt := time.Date(2026, time.March, 11, 16, 0, 0, 123456000, time.UTC)
+	channelUpdatedAt := time.Date(2026, time.March, 12, 17, 1, 2, 234567000, time.UTC)
+	voiceCreatedAt := time.Date(2026, time.July, 5, 0, 15, 12, 345678000, time.UTC)
+	voiceUpdatedAt := time.Date(2026, time.July, 6, 1, 16, 13, 456789000, time.UTC)
+
+	// Startup parameters apply to each pool connection, including the one acquired by Migrate.
+	db := target.connect(t, seoulSessionTimeZone)
+	var zone string
+	if err := db.DB().QueryRow(`SHOW TimeZone`).Scan(&zone); err != nil {
+		t.Fatalf("failed to read migration session time zone: %v", err)
+	}
+	if zone != "Asia/Seoul" {
+		t.Fatalf("expected migration session time zone Asia/Seoul, got %q", zone)
+	}
+	if err := db.Migrate(); err != nil {
+		t.Fatalf("Migrate returned error: %v", err)
+	}
+
+	assertMigrationApplied(t, legacyDB, 29)
+	assertRecordedMigrationChecksumsMatchEmbeddedFiles(t, legacyDB)
+	assertStoredInstants := func() {
+		t.Helper()
+		// Compare server-side epoch microseconds independently of Go's timestamp decoding.
+		var got [4]int64
+		if err := db.DB().QueryRow(`
+			SELECT (EXTRACT(EPOCH FROM c.created_at) * 1000000)::bigint,
+			       (EXTRACT(EPOCH FROM c.updated_at) * 1000000)::bigint,
+			       (EXTRACT(EPOCH FROM v.created_at) * 1000000)::bigint,
+			       (EXTRACT(EPOCH FROM v.updated_at) * 1000000)::bigint
+			FROM tts_channels c JOIN tts_user_voices v USING (guild_id)
+			WHERE c.guild_id = 'guild-tts' AND v.user_id = 'user-tts'
+		`).Scan(&got[0], &got[1], &got[2], &got[3]); err != nil {
+			t.Fatalf("failed to read migrated TTS timestamp epochs: %v", err)
+		}
+		want := [...]time.Time{channelCreatedAt, channelUpdatedAt, voiceCreatedAt, voiceUpdatedAt}
+		for i, column := range [...]string{"tts_channels.created_at", "tts_channels.updated_at", "tts_user_voices.created_at", "tts_user_voices.updated_at"} {
+			if got[i] != want[i].UnixMicro() {
+				t.Errorf("%s: expected instant %s, got %s", column, want[i], time.UnixMicro(got[i]).UTC())
+			}
+		}
+	}
+	assertStoredInstants()
+
+	for _, table := range []string{"tts_channels", "tts_user_voices"} {
+		for _, column := range []string{"created_at", "updated_at"} {
+			var dataType, columnDefault, nullable string
+			if err := db.DB().QueryRow(`
+				SELECT data_type, COALESCE(column_default, ''), is_nullable
+				FROM information_schema.columns
+				WHERE table_schema = 'public' AND table_name = $1 AND column_name = $2
+			`, table, column).Scan(&dataType, &columnDefault, &nullable); err != nil {
+				t.Fatalf("failed to read column metadata for %s.%s: %v", table, column, err)
+			}
+			if dataType != "timestamp with time zone" || columnDefault != "CURRENT_TIMESTAMP" || nullable != "YES" {
+				t.Errorf("%s.%s: expected nullable timestamptz with CURRENT_TIMESTAMP default, got type=%q default=%q is_nullable=%q", table, column, dataType, columnDefault, nullable)
+			}
+		}
+	}
+	assertExactRowCount(t, legacyDB, `
+		SELECT COUNT(*) FROM pg_trigger WHERE tgrelid = 'tts_channels'::regclass AND NOT tgisinternal
+	`, 0)
+	assertExactRowCount(t, legacyDB, `
+		SELECT COUNT(*) FROM pg_trigger
+		WHERE tgrelid = 'tts_user_voices'::regclass AND NOT tgisinternal
+		  AND tgname = 'update_tts_user_voices_timestamp' AND tgenabled = 'O'
+		  AND tgfoid = 'update_tts_user_voices_timestamp()'::regprocedure
+	`, 1)
+
+	assertUTCRead := func(column string, got, want time.Time) {
+		t.Helper()
+		if !got.Equal(want) || got.Location() != time.UTC {
+			t.Errorf("%s: got %s (location %s), want %s in UTC", column, got, got.Location(), want)
+		}
+	}
+	channel, err := db.GetTTSChannelConfig("guild-tts")
+	if err != nil || channel == nil {
+		t.Fatalf("GetTTSChannelConfig returned channel=%+v err=%v", channel, err)
+	}
+	assertUTCRead("GetTTSChannelConfig.created_at", channel.CreatedAt, channelCreatedAt)
+	assertUTCRead("GetTTSChannelConfig.updated_at", channel.UpdatedAt, channelUpdatedAt)
+	voice, err := db.GetTTSUserVoice("guild-tts", "user-tts")
+	if err != nil || voice == nil {
+		t.Fatalf("GetTTSUserVoice returned voice=%+v err=%v", voice, err)
+	}
+	assertUTCRead("GetTTSUserVoice.created_at", voice.CreatedAt, voiceCreatedAt)
+	assertUTCRead("GetTTSUserVoice.updated_at", voice.UpdatedAt, voiceUpdatedAt)
+
+	history := recordedMigrationState(t, legacyDB)
+	if err := db.Migrate(); err != nil {
+		t.Fatalf("second Migrate returned error: %v", err)
+	}
+	assertMigrationStateUnchanged(t, legacyDB, history)
+	assertStoredInstants()
+}
