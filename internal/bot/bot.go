@@ -605,11 +605,11 @@ func (b *Bot) runReadyBootstrap() {
 	if ctx.Err() != nil {
 		return
 	}
+	b.startExpiryWorker()
+	b.startMusicNoticeRecoveryWorker()
 	if err := b.reconcilePersistentMusicPanels(); err != nil {
 		logger.Error("Failed to reconcile persistent music panels: %v", err)
 	}
-
-	b.startExpiryWorker()
 }
 
 func (b *Bot) onResumed(event *discordResumed) {

@@ -128,6 +128,7 @@ var embeddedMigrations = []embeddedMigration{
 	{24, "migrations/024_drop_redundant_updated_at_triggers_and_use_timestamptz.sql"},
 	{25, "migrations/025_add_channel_policy_revision.sql"},
 	{26, "migrations/026_cleanup_permission_suspension.sql"},
+	{27, "migrations/027_music_notice_intents.sql"},
 }
 
 type loadedMigration struct {

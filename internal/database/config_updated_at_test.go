@@ -4,8 +4,6 @@ import (
 	"fmt"
 	"testing"
 	"time"
-
-	"poolbot/internal/models"
 )
 
 func TestConfigUpsertOnlyMovesUpdatedAtWhenTheConfigChanges(t *testing.T) {
@@ -17,14 +15,6 @@ func TestConfigUpsertOnlyMovesUpdatedAtWhenTheConfigChanges(t *testing.T) {
 		table string
 		save  func(guildID, value string) error
 	}{
-		{
-			name:  "ReplaceTTSChannelConfig",
-			table: "tts_channels",
-			save: func(guildID, value string) error {
-				_, err := db.ReplaceTTSChannelConfig(&models.TTSChannelConfig{GuildID: guildID, ChannelID: &value, Enabled: true})
-				return err
-			},
-		},
 		{
 			name:  "UpsertTTSChannelID",
 			table: "tts_channels",

@@ -547,6 +547,49 @@ func TestRemoveChannelConfigAndInvalidateMessageExpiriesDeletesConfigAndQueueTog
 	}
 }
 
+func TestRemoveTimerPolicyRequiresExactRevisionBeforeInvalidatingExpiry(t *testing.T) {
+	db := newTestDatabase(t)
+	insertChannel(t, db.db, "timer", 600, nil)
+	// A replacement may keep the timer generation and interval unchanged.
+	if _, err := db.db.Exec(`UPDATE channels SET policy_revision = 2 WHERE guild_id = $1 AND channel_id = $2`, "guild-1", "channel-1"); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().Add(-time.Minute)
+	for _, row := range []*models.MessageExpiry{
+		{MessageID: "same-generation-timer", Source: models.MessageExpirySourceUserMessage, ConfigGeneration: 1},
+		{MessageID: "same-generation-notice", Source: models.MessageExpirySourceMusicURLNotice},
+	} {
+		row.GuildID, row.ChannelID = "guild-1", "channel-1"
+		row.CreatedAt, row.ExpiresAt, row.AvailableAt = now, now, now
+		row.State = models.MessageExpiryStatePending
+		insertMessageExpiryRow(t, db.db, row)
+	}
+
+	removed, err := db.RemoveTimerPolicyIfMatchesAndInvalidateMessageExpiries(t.Context(), "guild-1", "channel-1", 600, 1, 1)
+	if err != nil || removed {
+		t.Fatalf("stale revision removed = %v, err = %v; want false, nil", removed, err)
+	}
+	assertChannelRow(t, db.db, &channelRow{Enabled: true, Option: "timer", Interval: 600, ConfigGeneration: int64Ptr(1)})
+	if row := queryMessageExpiryByMessageID(t, db.db, "same-generation-timer"); row == nil || row.ConfigGeneration != 1 || row.State != models.MessageExpiryStatePending {
+		t.Fatalf("stale teardown disturbed the successor expiry: %+v", row)
+	}
+	if row := queryMessageExpiryByMessageID(t, db.db, "same-generation-notice"); row == nil || row.Source != models.MessageExpirySourceMusicURLNotice {
+		t.Fatalf("stale teardown disturbed the notice: %+v", row)
+	}
+
+	removed, err = db.RemoveTimerPolicyIfMatchesAndInvalidateMessageExpiries(t.Context(), "guild-1", "channel-1", 600, 1, 2)
+	if err != nil || !removed {
+		t.Fatalf("current revision removed = %v, err = %v; want true, nil", removed, err)
+	}
+	assertChannelRow(t, db.db, nil)
+	if row := queryMessageExpiryByMessageID(t, db.db, "same-generation-timer"); row != nil {
+		t.Fatalf("current teardown left a timer expiry: %+v", row)
+	}
+	if row := queryMessageExpiryByMessageID(t, db.db, "same-generation-notice"); row == nil || row.Source != models.MessageExpirySourceMusicURLNotice {
+		t.Fatalf("current teardown disturbed the notice: %+v", row)
+	}
+}
+
 func TestRemoveTimerConfigIfMatchesAndInvalidateMessageExpiries(t *testing.T) {
 	t.Run("matching generation deletes config and queue", func(t *testing.T) {
 		db := newTestDatabase(t)

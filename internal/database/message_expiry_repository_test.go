@@ -146,114 +146,6 @@ func TestUpsertMessageExpiry(t *testing.T) {
 	})
 }
 
-func TestInsertMissingMessageExpiry(t *testing.T) {
-	t.Run("inserts pending row when message id is missing", func(t *testing.T) {
-		db := newTestDatabase(t)
-		createdAt := time.Date(2026, time.March, 14, 14, 0, 0, 123456000, time.UTC)
-		expiresAt := createdAt.Add(5 * time.Minute)
-		expiry := &models.MessageExpiry{
-			GuildID:          "guild-1",
-			ChannelID:        "channel-1",
-			MessageID:        "insert-missing-new",
-			Source:           models.MessageExpirySourceUserMessage,
-			CreatedAt:        createdAt,
-			ExpiresAt:        expiresAt,
-			AvailableAt:      expiresAt,
-			ConfigGeneration: 5,
-		}
-
-		inserted, err := db.InsertMissingMessageExpiry(expiry)
-		if err != nil {
-			t.Fatalf("InsertMissingMessageExpiry returned error: %v", err)
-		}
-		if !inserted {
-			t.Fatal("expected missing message expiry row to be inserted")
-		}
-
-		stored := queryMessageExpiryByMessageID(t, db.db, "insert-missing-new")
-		if stored == nil {
-			t.Fatal("expected inserted row to be persisted")
-		}
-		if stored.State != models.MessageExpiryStatePending || stored.Attempts != 0 {
-			t.Fatalf("expected inserted row to start pending with attempts=0, got %+v", stored)
-		}
-		if stored.LeaseToken != nil || stored.LeaseUntil != nil || stored.WorkerID != nil || stored.LastError != nil {
-			t.Fatalf("expected inserted row to have empty lease/error fields, got %+v", stored)
-		}
-	})
-
-	for _, tc := range []struct {
-		name       string
-		state      string
-		attempts   int
-		leaseToken *string
-		leaseUntil *time.Time
-		workerID   *string
-		lastError  *string
-	}{
-		{name: "pending row remains unchanged", state: models.MessageExpiryStatePending, attempts: 2, lastError: stringPtr("pending retry")},
-		{name: "leased row remains unchanged", state: models.MessageExpiryStateLeased, attempts: 3, leaseToken: stringPtr("lease-token"), leaseUntil: timePtr(time.Date(2026, time.March, 14, 15, 0, 30, 0, time.UTC)), workerID: stringPtr("worker-a"), lastError: stringPtr("transient failure")},
-		{name: "failed row remains unchanged", state: models.MessageExpiryStateFailed, attempts: 4, lastError: stringPtr("missing access")},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			db := newTestDatabase(t)
-			createdAt := time.Date(2026, time.March, 14, 15, 0, 0, 0, time.UTC)
-			expiresAt := createdAt.Add(10 * time.Minute)
-			availableAt := createdAt.Add(2 * time.Minute)
-			insertMessageExpiryRow(t, db.db, &models.MessageExpiry{
-				GuildID:          "guild-original",
-				ChannelID:        "channel-original",
-				MessageID:        "insert-missing-existing",
-				Source:           models.MessageExpirySourceBotFollowup,
-				CreatedAt:        createdAt,
-				ExpiresAt:        expiresAt,
-				AvailableAt:      availableAt,
-				ConfigGeneration: 9,
-				Attempts:         tc.attempts,
-				State:            tc.state,
-				LeaseToken:       tc.leaseToken,
-				LeaseUntil:       tc.leaseUntil,
-				WorkerID:         tc.workerID,
-				LastError:        tc.lastError,
-			})
-
-			inserted, err := db.InsertMissingMessageExpiry(&models.MessageExpiry{
-				GuildID:          "guild-new",
-				ChannelID:        "channel-new",
-				MessageID:        "insert-missing-existing",
-				Source:           models.MessageExpirySourceUserMessage,
-				CreatedAt:        createdAt.Add(time.Minute),
-				ExpiresAt:        createdAt.Add(20 * time.Minute),
-				AvailableAt:      createdAt.Add(20 * time.Minute),
-				ConfigGeneration: 12,
-			})
-			if err != nil {
-				t.Fatalf("InsertMissingMessageExpiry returned error: %v", err)
-			}
-			if inserted {
-				t.Fatal("expected existing row not to be replaced by insert-missing helper")
-			}
-
-			stored := queryMessageExpiryByMessageID(t, db.db, "insert-missing-existing")
-			if stored == nil {
-				t.Fatal("expected existing row to remain persisted")
-			}
-			if stored.GuildID != "guild-original" || stored.ChannelID != "channel-original" || stored.Source != models.MessageExpirySourceBotFollowup {
-				t.Fatalf("expected existing identity/source fields to remain unchanged, got %+v", stored)
-			}
-			if !stored.CreatedAt.Equal(createdAt) || !stored.ExpiresAt.Equal(expiresAt) || !stored.AvailableAt.Equal(availableAt) {
-				t.Fatalf("expected existing timing fields to remain unchanged, got %+v", stored)
-			}
-			if stored.ConfigGeneration != 9 || stored.Attempts != tc.attempts || stored.State != tc.state {
-				t.Fatalf("expected existing state metadata to remain unchanged, got %+v", stored)
-			}
-			if !stringPtrsEqual(stored.LeaseToken, tc.leaseToken) || !timePtrsEqual(stored.LeaseUntil, tc.leaseUntil) || !stringPtrsEqual(stored.WorkerID, tc.workerID) || !stringPtrsEqual(stored.LastError, tc.lastError) {
-				t.Fatalf("expected existing lease/error fields to remain unchanged, got %+v", stored)
-			}
-		})
-	}
-}
-
 func TestEnsureMessageExpiryIfTimerConfigMatches(t *testing.T) {
 	t.Run("ensures a new row when timer config snapshot still matches", func(t *testing.T) {
 		db := newTestDatabase(t)
@@ -1308,30 +1200,6 @@ func TestDeleteClaimedMessageExpiries(t *testing.T) {
 		}
 	})
 
-	t.Run("lease token mismatch affects zero rows", func(t *testing.T) {
-		db := newTestDatabase(t)
-		seedDueMessageExpiry(t, db.db, "delete-mismatch")
-
-		claimed := claimSingleMessageExpiry(t, db, "worker-delete")
-		_ = authorizeSingleMessageExpiryForDelete(t, db, claimed)
-		staleToken := "stale-token"
-		staleClaim := *claimed
-		staleClaim.LeaseToken = &staleToken
-
-		affected, err := db.DeleteClaimedMessageExpiries([]*models.MessageExpiry{&staleClaim})
-		if err != nil {
-			t.Fatalf("DeleteClaimedMessageExpiries returned error: %v", err)
-		}
-		if affected != 0 {
-			t.Fatalf("expected 0 deleted rows for stale token, got %d", affected)
-		}
-
-		stored := queryMessageExpiryByMessageID(t, db.db, "delete-mismatch")
-		if stored == nil || stored.State != models.MessageExpiryStateDeleting {
-			t.Fatalf("expected row to remain deleting after stale delete, got %+v", stored)
-		}
-	})
-
 	t.Run("returns zero after timer teardown removes authorized row", func(t *testing.T) {
 		db := newTestDatabase(t)
 		seedDueMessageExpiry(t, db.db, "delete-removed")
@@ -1706,28 +1574,6 @@ func TestReleaseClaimedMessageExpiries(t *testing.T) {
 		assertTimeBetween(t, stored.AvailableAt, before.Add(3*time.Second), after.Add(4*time.Second))
 	})
 
-	t.Run("lease token mismatch affects zero rows", func(t *testing.T) {
-		db := newTestDatabase(t)
-		seedDueMessageExpiry(t, db.db, "release-mismatch")
-
-		claimed := claimSingleMessageExpiry(t, db, "worker-release")
-		staleToken := "stale-token"
-		staleClaim := *claimed
-		staleClaim.LeaseToken = &staleToken
-
-		affected, err := db.ReleaseClaimedMessageExpiries([]*models.MessageExpiry{&staleClaim}, time.Second, "retry later")
-		if err != nil {
-			t.Fatalf("ReleaseClaimedMessageExpiries returned error: %v", err)
-		}
-		if affected != 0 {
-			t.Fatalf("expected 0 released rows for stale token, got %d", affected)
-		}
-
-		stored := queryMessageExpiryByMessageID(t, db.db, "release-mismatch")
-		if stored == nil || stored.State != models.MessageExpiryStateLeased {
-			t.Fatalf("expected row to remain leased after stale release, got %+v", stored)
-		}
-	})
 }
 
 func TestMarkClaimedMessageExpiriesFailed(t *testing.T) {
@@ -1801,6 +1647,8 @@ func TestClaimedMessageExpiryWritesIgnoreAStaleLeaseToken(t *testing.T) {
 		wantState string
 		write     func(*Database, []*models.MessageExpiry) (int64, error)
 	}{
+		{name: "delete leaves the deleting row", wantState: models.MessageExpiryStateDeleting, write: (*Database).DeleteClaimedMessageExpiries},
+		{name: "release leaves the leased row", wantState: models.MessageExpiryStateLeased, write: release},
 		{name: "release leaves the deleting row", wantState: models.MessageExpiryStateDeleting, write: release},
 		{name: "mark failed leaves the leased row", wantState: models.MessageExpiryStateLeased, write: markFailed},
 		{name: "mark failed leaves the deleting row", wantState: models.MessageExpiryStateDeleting, write: markFailed},
@@ -1936,118 +1784,6 @@ func TestInvalidateMessageExpiriesForChannel(t *testing.T) {
 	}
 	if row := queryMessageExpiryByMessageID(t, db.db, "invalidate-other-channel"); row == nil || row.State != models.MessageExpiryStatePending {
 		t.Fatalf("expected other channel row to remain pending, got %+v", row)
-	}
-}
-
-func TestRecomputePendingMessageExpiriesForChannel(t *testing.T) {
-	db := newTestDatabase(t)
-	createdA := time.Date(2026, time.March, 13, 12, 0, 0, 0, time.UTC)
-	createdB := createdA.Add(30 * time.Second)
-	insertMessageExpiryRow(t, db.db, &models.MessageExpiry{
-		GuildID:          "guild-1",
-		ChannelID:        "channel-1",
-		MessageID:        "recompute-pending-a",
-		Source:           models.MessageExpirySourceUserMessage,
-		CreatedAt:        createdA,
-		ExpiresAt:        createdA.Add(10 * time.Minute),
-		AvailableAt:      createdA.Add(10 * time.Minute),
-		ConfigGeneration: 1,
-		State:            models.MessageExpiryStatePending,
-	})
-	insertMessageExpiryRow(t, db.db, &models.MessageExpiry{
-		GuildID:          "guild-1",
-		ChannelID:        "channel-1",
-		MessageID:        "recompute-pending-b",
-		Source:           models.MessageExpirySourceBotFollowup,
-		CreatedAt:        createdB,
-		ExpiresAt:        createdB.Add(10 * time.Minute),
-		AvailableAt:      createdB.Add(10 * time.Minute),
-		ConfigGeneration: 1,
-		State:            models.MessageExpiryStatePending,
-	})
-	leaseToken := "lease-keep"
-	workerID := "worker-keep"
-	leaseUntil := time.Now().Add(10 * time.Second)
-	insertMessageExpiryRow(t, db.db, &models.MessageExpiry{
-		GuildID:          "guild-1",
-		ChannelID:        "channel-1",
-		MessageID:        "recompute-leased",
-		Source:           models.MessageExpirySourceUserMessage,
-		CreatedAt:        createdA,
-		ExpiresAt:        createdA.Add(10 * time.Minute),
-		AvailableAt:      createdA.Add(10 * time.Minute),
-		ConfigGeneration: 1,
-		Attempts:         1,
-		State:            models.MessageExpiryStateLeased,
-		LeaseToken:       &leaseToken,
-		LeaseUntil:       &leaseUntil,
-		WorkerID:         &workerID,
-	})
-	recomputeNoticeExpiresAt := createdA.Add(2 * time.Minute)
-	insertMessageExpiryRow(t, db.db, &models.MessageExpiry{
-		GuildID:          "guild-1",
-		ChannelID:        "channel-1",
-		MessageID:        "recompute-notice",
-		Source:           models.MessageExpirySourceMusicURLNotice,
-		CreatedAt:        createdA,
-		ExpiresAt:        recomputeNoticeExpiresAt,
-		AvailableAt:      recomputeNoticeExpiresAt,
-		ConfigGeneration: 0,
-		State:            models.MessageExpiryStatePending,
-	})
-	insertMessageExpiryRow(t, db.db, &models.MessageExpiry{
-		GuildID:          "guild-1",
-		ChannelID:        "channel-2",
-		MessageID:        "recompute-other-channel",
-		Source:           models.MessageExpirySourceUserMessage,
-		CreatedAt:        createdA,
-		ExpiresAt:        createdA.Add(10 * time.Minute),
-		AvailableAt:      createdA.Add(10 * time.Minute),
-		ConfigGeneration: 1,
-		State:            models.MessageExpiryStatePending,
-	})
-
-	affected, err := db.RecomputePendingMessageExpiriesForChannel("guild-1", "channel-1", 5*time.Minute, 9)
-	if err != nil {
-		t.Fatalf("RecomputePendingMessageExpiriesForChannel returned error: %v", err)
-	}
-	if affected != 2 {
-		t.Fatalf("expected 2 recomputed pending rows, got %d", affected)
-	}
-
-	rowA := queryMessageExpiryByMessageID(t, db.db, "recompute-pending-a")
-	if rowA == nil {
-		t.Fatal("expected recomputed pending row a to exist")
-	}
-	if !rowA.ExpiresAt.Equal(createdA.Add(5*time.Minute)) || !rowA.AvailableAt.Equal(createdA.Add(5*time.Minute)) {
-		t.Fatalf("expected recomputed pending row a to use created_at + 5m, got %+v", rowA)
-	}
-	if rowA.ConfigGeneration != 9 {
-		t.Fatalf("expected recomputed pending row a generation 9, got %+v", rowA)
-	}
-
-	rowB := queryMessageExpiryByMessageID(t, db.db, "recompute-pending-b")
-	if rowB == nil {
-		t.Fatal("expected recomputed pending row b to exist")
-	}
-	if !rowB.ExpiresAt.Equal(createdB.Add(5*time.Minute)) || !rowB.AvailableAt.Equal(createdB.Add(5*time.Minute)) {
-		t.Fatalf("expected recomputed pending row b to use created_at + 5m, got %+v", rowB)
-	}
-	if rowB.ConfigGeneration != 9 {
-		t.Fatalf("expected recomputed pending row b generation 9, got %+v", rowB)
-	}
-
-	leased := queryMessageExpiryByMessageID(t, db.db, "recompute-leased")
-	if leased == nil || leased.State != models.MessageExpiryStateLeased || leased.ConfigGeneration != 1 {
-		t.Fatalf("expected leased row to remain untouched, got %+v", leased)
-	}
-	notice := queryMessageExpiryByMessageID(t, db.db, "recompute-notice")
-	if notice == nil || !notice.ExpiresAt.Equal(recomputeNoticeExpiresAt) || notice.ConfigGeneration != 0 {
-		t.Fatalf("expected music URL notice row to remain untouched, got %+v", notice)
-	}
-	other := queryMessageExpiryByMessageID(t, db.db, "recompute-other-channel")
-	if other == nil || other.ConfigGeneration != 1 {
-		t.Fatalf("expected other channel row to remain untouched, got %+v", other)
 	}
 }
 

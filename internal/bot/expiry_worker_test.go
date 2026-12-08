@@ -1018,6 +1018,229 @@ func TestExpiryWorkerRetriesMusicURLNoticeDeleteWithoutTimerConfig(t *testing.T)
 	}
 }
 
+func TestExpiryWorkerRetriesUncertainNoticeDeletesUntilSuccess(t *testing.T) {
+	for _, test := range []struct {
+		name   string
+		err    error
+		reason string
+		delay  time.Duration
+	}{
+		{name: "missing access", err: disgoRESTError(http.StatusForbidden, discordErrCodeMissingAccess, "private body"), reason: "access_denied"},
+		{name: "missing permissions", err: disgoRESTError(http.StatusForbidden, discordErrCodeMissingPermissions, "private body"), reason: "access_denied"},
+		{name: "bare 403", err: disgoRESTError(http.StatusForbidden, 0, ""), reason: "access_denied"},
+		{name: "bare 404", err: disgoRESTError(http.StatusNotFound, 0, ""), reason: "channel_unavailable"},
+		{name: "unknown channel code without 404", err: disgoRESTError(http.StatusBadGateway, discordErrCodeUnknownChannel, "private body"), reason: "channel_unavailable"},
+		{name: "rate limited", err: disgoRateLimitError("2.5"), reason: "rate_limited", delay: 2500 * time.Millisecond},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			b := &Bot{}
+			wireNoopExpiryWorkerProcessingHooks(b)
+			lease := "notice-lease"
+			notice := &models.MessageExpiry{ID: 1, GuildID: "guild-1", ChannelID: "music-text", MessageID: "notice-1", Source: models.MessageExpirySourceMusicURLNotice, Attempts: 2, LeaseToken: &lease}
+			deleteErr := test.err
+			b.deleteSingleMessageTargetFn = func(target cleanupChannelTarget, id string) error {
+				if target.GuildID != notice.GuildID || target.ID != notice.ChannelID || id != notice.MessageID {
+					t.Fatalf("delete target = %+v/%s, want notice", target, id)
+				}
+				return deleteErr
+			}
+			wantDelay := test.delay
+			if wantDelay == 0 {
+				wantDelay = computeExpiryRetryDelay(notice.Attempts)
+			}
+			released, finalized := 0, 0
+			b.releaseClaimedMessageExpiriesFn = func(_ context.Context, rows []*models.MessageExpiry, delay time.Duration, reason string) (int64, error) {
+				if len(rows) != 1 || rows[0] != notice || delay != wantDelay || reason != test.reason {
+					t.Fatalf("release = %v / %v / %q, want notice / %v / %q", rows, delay, reason, wantDelay, test.reason)
+				}
+				released++
+				return 1, nil
+			}
+			b.deleteClaimedMessageExpiriesFn = func(_ context.Context, rows []*models.MessageExpiry) (int64, error) {
+				if len(rows) != 1 || rows[0] != notice {
+					t.Fatalf("finalization = %v, want only the notice", rows)
+				}
+				finalized++
+				return 1, nil
+			}
+			b.markClaimedMessageExpiriesFailedFn = func(context.Context, []*models.MessageExpiry, string) (int64, error) {
+				t.Fatal("uncertain delete must not permanently fail a notice")
+				return 0, nil
+			}
+			if err := b.processClaimedMessageExpiries(t.Context(), []*models.MessageExpiry{notice}); err != nil || released != 1 || finalized != 0 {
+				t.Fatalf("after uncertain delete: released=%d finalized=%d err=%v", released, finalized, err)
+			}
+			deleteErr = nil
+			lease = "new-lease"
+			if err := b.processClaimedMessageExpiries(t.Context(), []*models.MessageExpiry{notice}); err != nil || released != 1 || finalized != 1 {
+				t.Fatalf("after successful delete: released=%d finalized=%d err=%v", released, finalized, err)
+			}
+		})
+	}
+}
+
+func TestExpiryWorkerSettlesSameChannelNoticesIndependently(t *testing.T) {
+	b := &Bot{}
+	retryLease, goneLease := "retry-lease", "gone-lease"
+	retry := &models.MessageExpiry{ID: 1, GuildID: "guild-1", ChannelID: "music-text", MessageID: "101", Source: models.MessageExpirySourceMusicURLNotice, Attempts: 2, LeaseToken: &retryLease}
+	gone := &models.MessageExpiry{ID: 2, GuildID: retry.GuildID, ChannelID: retry.ChannelID, MessageID: "102", Source: models.MessageExpirySourceMusicURLNotice, LeaseToken: &goneLease}
+	channelGone := &models.MessageExpiry{ID: 3, GuildID: retry.GuildID, ChannelID: retry.ChannelID, MessageID: "103", Source: models.MessageExpirySourceMusicURLNotice, LeaseToken: &goneLease}
+
+	var events []string
+	b.authorizeClaimedMessageExpiriesForDeleteFn = func(_ context.Context, rows []*models.MessageExpiry) ([]*models.MessageExpiry, error) {
+		if len(rows) != 1 || (rows[0] != retry && rows[0] != gone && rows[0] != channelGone) {
+			t.Fatalf("notice authorization must receive one exact row: %v", rows)
+		}
+		events = append(events, "authorize "+rows[0].MessageID)
+		return rows, nil
+	}
+	b.deleteSingleMessageTargetFn = func(target cleanupChannelTarget, id string) error {
+		if target.GuildID != retry.GuildID || target.ID != retry.ChannelID {
+			t.Fatalf("unexpected notice channel %v", target)
+		}
+		events = append(events, "delete "+id)
+		switch id {
+		case retry.MessageID:
+			return disgoRESTError(http.StatusNotFound, 0, "")
+		case gone.MessageID:
+			return disgoRESTError(http.StatusNotFound, discordErrCodeUnknownMessage, "Unknown Message")
+		case channelGone.MessageID:
+			return disgoRESTError(http.StatusNotFound, discordErrCodeUnknownChannel, "Unknown Channel")
+		default:
+			t.Fatalf("unexpected notice ID %q", id)
+			return nil
+		}
+	}
+	b.releaseClaimedMessageExpiriesFn = func(_ context.Context, rows []*models.MessageExpiry, delay time.Duration, reason string) (int64, error) {
+		if len(rows) != 1 || rows[0] != retry || delay != computeExpiryRetryDelay(retry.Attempts) || reason != "channel_unavailable" {
+			t.Fatalf("release = %v / %v / %q, want only the bare-404 notice with its own backoff", rows, delay, reason)
+		}
+		events = append(events, "release "+rows[0].MessageID)
+		return 1, nil
+	}
+	b.deleteClaimedMessageExpiriesFn = func(_ context.Context, rows []*models.MessageExpiry) (int64, error) {
+		if len(rows) != 1 || (rows[0] != gone && rows[0] != channelGone) {
+			t.Fatalf("finalized %v, want only the exact gone notice", rows)
+		}
+		events = append(events, "finalize "+rows[0].MessageID)
+		return 1, nil
+	}
+	b.markClaimedMessageExpiriesFailedFn = func(context.Context, []*models.MessageExpiry, string) (int64, error) {
+		t.Fatal("no notice should fail permanently")
+		return 0, nil
+	}
+	if err := b.processClaimedMessageExpiries(t.Context(), []*models.MessageExpiry{gone, retry, channelGone}); err != nil {
+		t.Fatal(err)
+	}
+	want := []string{
+		"authorize 101", "authorize 101", "delete 101", "release 101",
+		"authorize 102", "authorize 102", "delete 102", "finalize 102",
+		"authorize 103", "authorize 103", "delete 103", "finalize 103",
+	}
+	if !slices.Equal(events, want) {
+		t.Fatalf("notice processing = %v, want %v", events, want)
+	}
+}
+
+func TestExpiryWorkerDoesNotSettleNoticeWithUnrelatedTimerBulkFailure(t *testing.T) {
+	now := normalizeTimestamp(time.Date(2026, time.July, 7, 10, 5, 0, 0, time.UTC))
+	b := &Bot{cleanupNowFn: func() time.Time { return now }}
+	wireNoopExpiryWorkerProcessingHooks(b)
+	lease := "batch-lease"
+	timerA := &models.MessageExpiry{ID: 1, GuildID: "guild-1", ChannelID: "music-text", MessageID: snowflakeID(now.Add(-3 * time.Minute)), ExpiresAt: now.Add(-3 * time.Second), LeaseToken: &lease}
+	notice := &models.MessageExpiry{ID: 2, GuildID: timerA.GuildID, ChannelID: timerA.ChannelID, MessageID: snowflakeID(now.Add(-2 * time.Minute)), ExpiresAt: now.Add(-2 * time.Second), Source: models.MessageExpirySourceMusicURLNotice, LeaseToken: &lease}
+	timerB := &models.MessageExpiry{ID: 3, GuildID: timerA.GuildID, ChannelID: timerA.ChannelID, MessageID: snowflakeID(now.Add(-time.Minute)), ExpiresAt: now.Add(-time.Second), LeaseToken: &lease}
+	bulkCalls, singleCalls, failed, finalized := 0, 0, 0, 0
+	b.bulkDeleteMessagesFn = func(channelID string, ids []string) error {
+		if channelID != timerA.ChannelID || len(ids) != 2 || ids[0] != timerA.MessageID || ids[1] != timerB.MessageID {
+			t.Fatalf("bulk delete = %s/%v, want timer rows only", channelID, ids)
+		}
+		bulkCalls++
+		return disgoRESTError(http.StatusForbidden, discordErrCodeMissingAccess, "Missing Access")
+	}
+	b.deleteSingleMessageTargetFn = func(target cleanupChannelTarget, id string) error {
+		if target.GuildID != notice.GuildID || target.ID != notice.ChannelID || id != notice.MessageID {
+			t.Fatalf("single delete = %+v/%s, want only notice", target, id)
+		}
+		singleCalls++
+		return disgoRESTError(http.StatusNotFound, discordErrCodeUnknownMessage, "Unknown Message")
+	}
+	b.markClaimedMessageExpiriesFailedFn = func(_ context.Context, rows []*models.MessageExpiry, _ string) (int64, error) {
+		if len(rows) != 2 || rows[0] != timerA || rows[1] != timerB {
+			t.Fatalf("failed rows = %+v, want timer rows only", rows)
+		}
+		failed += len(rows)
+		return int64(len(rows)), nil
+	}
+	b.deleteClaimedMessageExpiriesFn = func(_ context.Context, rows []*models.MessageExpiry) (int64, error) {
+		if len(rows) != 1 || rows[0] != notice {
+			t.Fatalf("finalized rows = %+v, want only notice", rows)
+		}
+		finalized++
+		return 1, nil
+	}
+	if err := b.processClaimedMessageExpiries(t.Context(), []*models.MessageExpiry{timerA, notice, timerB}); err != nil {
+		t.Fatalf("processClaimedMessageExpiries: %v", err)
+	}
+	if bulkCalls != 1 || singleCalls != 1 || failed != 2 || finalized != 1 {
+		t.Fatalf("bulk=%d single=%d failed=%d finalized=%d", bulkCalls, singleCalls, failed, finalized)
+	}
+}
+
+func TestExpiryWorkerAuthorizesNoticeEvenWhenTimerStorageFails(t *testing.T) {
+	for _, failure := range []string{"config", "settlement"} {
+		t.Run(failure, func(t *testing.T) {
+			b := &Bot{}
+			timerLease, noticeLease := "timer-lease", "notice-lease"
+			timer := &models.MessageExpiry{ID: 1, GuildID: "guild-1", ChannelID: "timer-channel", MessageID: "101", LeaseToken: &timerLease}
+			notice := &models.MessageExpiry{ID: 2, GuildID: "guild-1", ChannelID: "music-channel", MessageID: "102", LeaseToken: &noticeLease, Source: models.MessageExpirySourceMusicURLNotice}
+			timerFailure := errors.New("injected timer-only storage error")
+			calls := 0
+			b.getChannelConfigFn = func(_, channelID string) (*models.Channel, error) {
+				if channelID != timer.ChannelID {
+					t.Fatalf("looked up timer config for independent notice channel %s", channelID)
+				}
+				if failure == "config" {
+					return nil, timerFailure
+				}
+				return nil, nil // stale timer row, so its settlement hook fails below
+			}
+			authorizations := 0
+			b.authorizeClaimedMessageExpiriesForDeleteFn = func(_ context.Context, rows []*models.MessageExpiry) ([]*models.MessageExpiry, error) {
+				if len(rows) != 1 || rows[0].ID != notice.ID || rows[0].LeaseToken == nil || *rows[0].LeaseToken != noticeLease {
+					t.Fatalf("authorization did not use the exact notice lease: %+v", rows)
+				}
+				authorizations++
+				return rows, nil
+			}
+			b.deleteSingleMessageTargetFn = func(channel cleanupChannelTarget, id string) error {
+				if authorizations != 2 || channel.ID != notice.ChannelID || id != notice.MessageID {
+					t.Fatalf("delete had %d authorizations or wrong scope %s/%s", authorizations, channel.ID, id)
+				}
+				calls++
+				return nil
+			}
+			settled := 0
+			b.deleteClaimedMessageExpiriesFn = func(_ context.Context, rows []*models.MessageExpiry) (int64, error) {
+				if len(rows) != 1 || rows[0].LeaseToken == nil {
+					t.Fatalf("unexpected settlement rows: %+v", rows)
+				}
+				if rows[0].ID == timer.ID && failure == "settlement" {
+					return 0, timerFailure
+				}
+				if rows[0].ID != notice.ID || *rows[0].LeaseToken != noticeLease || calls != 1 {
+					t.Fatalf("invalid notice settlement: %+v", rows[0])
+				}
+				settled++
+				return 1, nil
+			}
+			if err := b.processClaimedMessageExpiries(t.Context(), []*models.MessageExpiry{timer, notice}); !errors.Is(err, timerFailure) || calls != 1 || settled != 1 {
+				t.Fatalf("err=%v notice deletes=%d settled=%d, want surfaced timer failure and successful notice delete", err, calls, settled)
+			}
+		})
+	}
+}
+
 func TestExpiryWorkerRetriesWhenDeleteResultMissing(t *testing.T) {
 	now := normalizeTimestamp(time.Date(2026, time.March, 28, 12, 42, 0, 0, time.UTC))
 	b := newTestBot()
@@ -1110,31 +1333,32 @@ func TestExpiryWorkerRetainsTimerRowsAfterPermissionDenial(t *testing.T) {
 			row := func(id int64, messageID, source string) *models.MessageExpiry {
 				return &models.MessageExpiry{ID: id, GuildID: policy.GuildID, ChannelID: policy.ChannelID, MessageID: messageID, Source: source, CreatedAt: now.Add(-6 * time.Minute), ExpiresAt: now.Add(-time.Minute), ConfigGeneration: 7, LeaseToken: &lease}
 			}
-			claimed := []*models.MessageExpiry{row(1, "101", ""), row(2, "102", ""), row(3, "103", ""), row(4, "104", models.MessageExpirySourceMusicURLNotice)}
+			notice := row(4, "104", models.MessageExpirySourceMusicURLNotice)
+			notice.Attempts = 2
+			claimed := []*models.MessageExpiry{row(1, "101", ""), row(2, "102", ""), row(3, "103", ""), notice}
 			wireNoopExpiryWorkerProcessingHooks(b)
-			failure := terminalChannelLookupError(http.StatusForbidden, discordErrCodeMissingPermissions, "Missing Permissions")
-			b.deleteChannelMessagesDetailedFn = func(_ string, ids []string) []messageDeleteResult {
-				switch strings.Join(ids, ",") {
-				case "101,102,103":
-					return []messageDeleteResult{
-						{messageID: "101", outcome: messageDeleteOutcomeDeleted},
-						{messageID: "102", outcome: messageDeleteOutcomeFailed, err: failure},
-						{messageID: "103", outcome: messageDeleteOutcomeFailed, err: failure},
-					}
-				case "104":
-					return []messageDeleteResult{{messageID: "104", outcome: messageDeleteOutcomeFailed, err: failure}}
-				default:
-					t.Fatalf("unexpected expiry delete batch %v", ids)
-					return nil
+			failure := disgoRESTError(http.StatusForbidden, discordErrCodeMissingPermissions, "Missing Permissions")
+			b.deleteChannelMessagesDetailedFn = func(channelID string, ids []string) []messageDeleteResult {
+				if channelID != policy.ChannelID || !slices.Equal(ids, []string{"101", "102", "103"}) {
+					t.Fatalf("unexpected timer delete batch %s/%v", channelID, ids)
+				}
+				return []messageDeleteResult{
+					{messageID: "101", outcome: messageDeleteOutcomeDeleted},
+					{messageID: "102", outcome: messageDeleteOutcomeFailed, err: failure},
+					{messageID: "103", outcome: messageDeleteOutcomeFailed, err: failure},
 				}
 			}
 			var events []string
-			b.markClaimedMessageExpiriesFailedFn = func(_ context.Context, rows []*models.MessageExpiry, _ string) (int64, error) {
-				if len(rows) != 1 || rows[0].ID != 4 {
-					t.Fatalf("failed rows = %v; only the separate notice can fail permanently", rows)
+			b.deleteSingleMessageTargetFn = func(channel cleanupChannelTarget, id string) error {
+				if channel.GuildID != notice.GuildID || channel.ID != notice.ChannelID || id != notice.MessageID {
+					t.Fatalf("unexpected notice delete %v/%s", channel, id)
 				}
-				events = append(events, "fail-notice")
-				return 1, nil
+				events = append(events, "delete-notice")
+				return failure
+			}
+			b.markClaimedMessageExpiriesFailedFn = func(context.Context, []*models.MessageExpiry, string) (int64, error) {
+				t.Fatal("permission denial must not permanently fail timers or notices")
+				return 0, nil
 			}
 			b.deleteClaimedMessageExpiriesFn = func(_ context.Context, rows []*models.MessageExpiry) (int64, error) {
 				if len(rows) != 1 || rows[0].ID != 1 {
@@ -1156,9 +1380,16 @@ func TestExpiryWorkerRetainsTimerRowsAfterPermissionDenial(t *testing.T) {
 				committed.DeniedRetryAt = &retryAt
 				return &committed, nil
 			}
-			b.releaseClaimedMessageExpiriesFn = func(_ context.Context, rows []*models.MessageExpiry, delay time.Duration, _ string) (int64, error) {
-				if len(rows) != 2 || rows[0].ID != 2 || rows[1].ID != 3 || delay != 0 {
-					t.Fatalf("released rows = %v after %v; want both denied rows held by the channel policy", rows, delay)
+			b.releaseClaimedMessageExpiriesFn = func(_ context.Context, rows []*models.MessageExpiry, delay time.Duration, reason string) (int64, error) {
+				if len(rows) == 1 && rows[0] == notice {
+					if delay != computeExpiryRetryDelay(notice.Attempts) || reason != "access_denied" {
+						t.Fatalf("notice released after %v with reason %q; want its own backoff and access_denied", delay, reason)
+					}
+					events = append(events, "retry-notice")
+					return 1, nil
+				}
+				if !slices.Equal(rows, claimed[1:3]) || delay != 0 {
+					t.Fatalf("released rows = %v after %v; want both denied timer rows held by the channel policy", rows, delay)
 				}
 				events = append(events, "release-denied")
 				return 2, nil
@@ -1166,57 +1397,8 @@ func TestExpiryWorkerRetainsTimerRowsAfterPermissionDenial(t *testing.T) {
 			if err := b.processClaimedMessageExpiries(context.Background(), claimed); err != nil {
 				t.Fatal(err)
 			}
-			if got := strings.Join(events, ","); got != "complete-success,record-once,release-denied,fail-notice" {
+			if got := strings.Join(events, ","); got != "complete-success,record-once,release-denied,delete-notice,retry-notice" {
 				t.Fatalf("expiry settlement = %s", got)
-			}
-		})
-	}
-}
-
-func TestExpiryWorkerMarksNoticePermissionDeleteFailuresPermanent(t *testing.T) {
-	tests := []struct {
-		name string
-		err  error
-	}{
-		{name: "missing access", err: terminalChannelLookupError(http.StatusForbidden, 50001, "Missing Access")},
-		{name: "missing permissions", err: terminalChannelLookupError(http.StatusForbidden, 50013, "Missing Permissions")},
-		{name: "generic forbidden", err: &discordRESTError{Response: &http.Response{StatusCode: http.StatusForbidden}}},
-	}
-
-	for _, test := range tests {
-		t.Run(test.name, func(t *testing.T) {
-			now := normalizeTimestamp(time.Date(2026, time.March, 28, 12, 50, 0, 0, time.UTC))
-			b := newTestBot()
-			b.cleanupNowFn = func() time.Time { return now }
-			leaseToken := "lease-a"
-			claimed := []*models.MessageExpiry{{ID: 1, ChannelID: "channel-1", MessageID: "101", ExpiresAt: now.Add(-time.Second), Attempts: 2, LeaseToken: &leaseToken, Source: models.MessageExpirySourceMusicURLNotice}}
-
-			b.deleteSingleMessageFn = func(channelID, messageID string) error {
-				return test.err
-			}
-
-			failed := 0
-			b.deleteClaimedMessageExpiriesFn = func(context.Context, []*models.MessageExpiry) (int64, error) {
-				t.Fatal("permission delete failures should not finalize rows")
-				return 0, nil
-			}
-			b.releaseClaimedMessageExpiriesFn = func(context.Context, []*models.MessageExpiry, time.Duration, string) (int64, error) {
-				t.Fatal("permission delete failures should not release rows")
-				return 0, nil
-			}
-			b.markClaimedMessageExpiriesFailedFn = func(ctx context.Context, claimed []*models.MessageExpiry, lastError string) (int64, error) {
-				failed += len(claimed)
-				if lastError == "" {
-					t.Fatal("expected permission failure to preserve last error")
-				}
-				return int64(len(claimed)), nil
-			}
-
-			if err := b.processClaimedMessageExpiries(context.Background(), claimed); err != nil {
-				t.Fatalf("processClaimedMessageExpiries returned error: %v", err)
-			}
-			if failed != 1 {
-				t.Fatalf("expected permission failure to mark one row failed, got %d", failed)
 			}
 		})
 	}
@@ -1585,6 +1767,117 @@ func TestExpiryWorkerRevalidatesAuthorizationImmediatelyBeforeDiscordDelete(t *t
 	}
 	if deleteCalls != 0 {
 		t.Fatalf("expected revalidation miss to skip Discord delete, got %d delete calls", deleteCalls)
+	}
+}
+
+func TestExpiryWorkerSkipsNoticeAfterSecondLeasePreflight(t *testing.T) {
+	b := &Bot{}
+	lease := "notice-lease"
+	notice := &models.MessageExpiry{ID: 1, GuildID: "guild-1", ChannelID: "music-text", MessageID: "101", Source: models.MessageExpirySourceMusicURLNotice, LeaseToken: &lease}
+
+	authorizations := 0
+	b.authorizeClaimedMessageExpiriesForDeleteFn = func(_ context.Context, rows []*models.MessageExpiry) ([]*models.MessageExpiry, error) {
+		if len(rows) != 1 || rows[0].ID != notice.ID || rows[0].LeaseToken == nil || *rows[0].LeaseToken != lease {
+			t.Fatalf("authorization did not use the exact notice lease: %v", rows)
+		}
+		authorizations++
+		if authorizations == 1 {
+			return rows, nil
+		}
+		return nil, nil
+	}
+	b.deleteSingleMessageTargetFn = func(cleanupChannelTarget, string) error {
+		t.Fatal("lost notice lease must prevent the singleton DELETE")
+		return nil
+	}
+	b.deleteClaimedMessageExpiriesFn = func(context.Context, []*models.MessageExpiry) (int64, error) {
+		t.Fatal("lost notice lease must prevent finalization")
+		return 0, nil
+	}
+	b.releaseClaimedMessageExpiriesFn = func(context.Context, []*models.MessageExpiry, time.Duration, string) (int64, error) {
+		t.Fatal("lost notice lease must prevent release")
+		return 0, nil
+	}
+	b.markClaimedMessageExpiriesFailedFn = func(context.Context, []*models.MessageExpiry, string) (int64, error) {
+		t.Fatal("lost notice lease must prevent permanent failure")
+		return 0, nil
+	}
+
+	if err := b.processClaimedMessageExpiries(t.Context(), []*models.MessageExpiry{notice}); err != nil {
+		t.Fatal(err)
+	}
+	if authorizations != 2 {
+		t.Fatalf("notice authorizations = %d, want two preflights", authorizations)
+	}
+}
+
+func TestExpiryWorkerSettlesLateNoticeResponsesWithOriginalLease(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		err  error
+		want string
+	}{
+		{name: "success", want: "finalize old"},
+		{name: "uncertain", err: disgoRESTError(http.StatusNotFound, 0, ""), want: "release old"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b := &Bot{}
+			oldLease, newLease := "old", "new"
+			old := &models.MessageExpiry{ID: 1, GuildID: "guild-1", ChannelID: "music-text", MessageID: "101", Source: models.MessageExpirySourceMusicURLNotice, LeaseToken: &oldLease}
+			successor := *old
+			successor.LeaseToken = &newLease
+			current := oldLease
+			var events []string
+			claimToken := func(rows []*models.MessageExpiry) string {
+				t.Helper()
+				if len(rows) != 1 || rows[0].ID != old.ID || rows[0].MessageID != old.MessageID || rows[0].LeaseToken == nil {
+					t.Fatalf("not the exact leased notice: %v", rows)
+				}
+				return *rows[0].LeaseToken
+			}
+			b.authorizeClaimedMessageExpiriesForDeleteFn = func(_ context.Context, rows []*models.MessageExpiry) ([]*models.MessageExpiry, error) {
+				if claimToken(rows) != current {
+					return nil, nil
+				}
+				return rows, nil
+			}
+			b.deleteSingleMessageTargetFn = func(target cleanupChannelTarget, id string) error {
+				if target.GuildID != old.GuildID || target.ID != old.ChannelID || id != old.MessageID {
+					t.Fatalf("delete targeted %v / %q, want the original notice", target, id)
+				}
+				events = append(events, "delete "+current)
+				if current == oldLease {
+					// Ownership turns over after dispatch but before the response.
+					current = newLease
+					return tc.err
+				}
+				return disgoRESTError(http.StatusNotFound, discordErrCodeUnknownMessage, "Unknown Message")
+			}
+			settle := func(action string, rows []*models.MessageExpiry) (int64, error) {
+				token := claimToken(rows)
+				events = append(events, action+" "+token)
+				if token != current {
+					return 0, nil
+				}
+				current = ""
+				return 1, nil
+			}
+			b.deleteClaimedMessageExpiriesFn = func(_ context.Context, rows []*models.MessageExpiry) (int64, error) {
+				return settle("finalize", rows)
+			}
+			b.releaseClaimedMessageExpiriesFn = func(_ context.Context, rows []*models.MessageExpiry, _ time.Duration, _ string) (int64, error) {
+				return settle("release", rows)
+			}
+			if err := b.processClaimedMessageExpiries(t.Context(), []*models.MessageExpiry{old}); err != nil || current != newLease {
+				t.Fatalf("late response changed successor lease to %q, err=%v", current, err)
+			}
+			if err := b.processClaimedMessageExpiries(t.Context(), []*models.MessageExpiry{&successor}); err != nil || current != "" {
+				t.Fatalf("successor failed to settle notice: lease=%q err=%v", current, err)
+			}
+			if want := []string{"delete old", tc.want, "delete new", "finalize new"}; !slices.Equal(events, want) {
+				t.Fatalf("notice events = %v, want %v", events, want)
+			}
+		})
 	}
 }
 

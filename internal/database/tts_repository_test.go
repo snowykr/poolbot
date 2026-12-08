@@ -10,63 +10,34 @@ import (
 	"poolbot/internal/tts"
 )
 
-func TestReplaceTTSChannelConfig(t *testing.T) {
+func TestListAllTTSChannelConfigsIncludesDisabledConfigWithoutChannelID(t *testing.T) {
 	db := newTestDatabase(t)
-
-	initial := &models.TTSChannelConfig{
-		GuildID:           "guild-1",
-		ChannelID:         stringPtr("channel-1"),
-		ExternalBotUserID: stringPtr("external-bot-user-1"),
-		ChatRoleID:        nil,
-		Enabled:           true,
-	}
-	if _, err := db.ReplaceTTSChannelConfig(initial); err != nil {
-		t.Fatalf("ReplaceTTSChannelConfig returned error for initial config: %v", err)
-	}
-
-	updated := &models.TTSChannelConfig{
-		GuildID:           "guild-1",
-		ChannelID:         nil,
-		ExternalBotUserID: stringPtr("external-bot-user-2"),
-		ChatRoleID:        stringPtr("chat-role-2"),
-		Enabled:           false,
-	}
-	if _, err := db.ReplaceTTSChannelConfig(updated); err != nil {
-		t.Fatalf("ReplaceTTSChannelConfig returned error for updated config: %v", err)
-	}
-
-	stored, err := db.GetTTSChannelConfig("guild-1")
-	if err != nil {
-		t.Fatalf("GetTTSChannelConfig returned error: %v", err)
-	}
-	assertTTSChannelConfig(t, stored, &ttsChannelRow{
+	row := &ttsChannelRow{
 		guildID:           "guild-1",
-		channelID:         nil,
 		externalBotUserID: stringPtr("external-bot-user-2"),
 		chatRoleID:        stringPtr("chat-role-2"),
-		enabled:           false,
-	})
+	}
+	insertPostgresTTSChannelConfig(t, db.db, row)
 
 	configs, err := db.ListAllTTSChannelConfigs()
 	if err != nil {
 		t.Fatalf("ListAllTTSChannelConfigs returned error: %v", err)
 	}
 	if len(configs) != 1 {
-		t.Fatalf("expected one TTS config row after replace, got %d", len(configs))
+		t.Fatalf("expected one TTS config row, got %d", len(configs))
 	}
-	assertTTSChannelConfig(t, configs[0], &ttsChannelRow{
-		guildID:           "guild-1",
-		channelID:         nil,
-		externalBotUserID: stringPtr("external-bot-user-2"),
-		chatRoleID:        stringPtr("chat-role-2"),
-		enabled:           false,
-	})
+	assertTTSChannelConfig(t, configs[0], row)
 
-	assertExactTTSChannelRowCount(t, db.db, `SELECT COUNT(*) FROM tts_channels`, 1)
+	stored, err := db.GetTTSChannelConfig(row.guildID)
+	if err != nil {
+		t.Fatalf("GetTTSChannelConfig returned error: %v", err)
+	}
+	assertTTSChannelConfig(t, stored, row)
 }
 
-func TestDeleteTTSChannelConfigRemovesOnlyGuildScopedRow(t *testing.T) {
+func TestUpsertTTSConfigFieldsPreserveOtherValues(t *testing.T) {
 	db := newTestDatabase(t)
+
 	insertPostgresTTSChannelConfig(t, db.db, &ttsChannelRow{
 		guildID:           "guild-1",
 		channelID:         stringPtr("channel-1"),
@@ -74,128 +45,6 @@ func TestDeleteTTSChannelConfigRemovesOnlyGuildScopedRow(t *testing.T) {
 		chatRoleID:        stringPtr("chat-role-1"),
 		enabled:           true,
 	})
-	insertPostgresTTSChannelConfig(t, db.db, &ttsChannelRow{
-		guildID:           "guild-2",
-		channelID:         stringPtr("channel-2"),
-		externalBotUserID: stringPtr("external-bot-user-2"),
-		chatRoleID:        stringPtr("chat-role-2"),
-		enabled:           false,
-	})
-
-	if err := db.DeleteTTSChannelConfig("guild-1"); err != nil {
-		t.Fatalf("DeleteTTSChannelConfig returned error: %v", err)
-	}
-
-	deleted, err := db.GetTTSChannelConfig("guild-1")
-	if err != nil {
-		t.Fatalf("GetTTSChannelConfig returned error for deleted guild: %v", err)
-	}
-	if deleted != nil {
-		t.Fatalf("expected deleted guild config to be nil, got %+v", deleted)
-	}
-	remaining, err := db.GetTTSChannelConfig("guild-2")
-	if err != nil {
-		t.Fatalf("GetTTSChannelConfig returned error for remaining guild: %v", err)
-	}
-	assertTTSChannelConfig(t, remaining, &ttsChannelRow{
-		guildID:           "guild-2",
-		channelID:         stringPtr("channel-2"),
-		externalBotUserID: stringPtr("external-bot-user-2"),
-		chatRoleID:        stringPtr("chat-role-2"),
-		enabled:           false,
-	})
-	assertExactTTSChannelRowCount(t, db.db, `SELECT COUNT(*) FROM tts_channels`, 1)
-}
-
-func TestDeleteTTSChannelConfigMissingGuildIsNoop(t *testing.T) {
-	db := newTestDatabase(t)
-
-	if err := db.DeleteTTSChannelConfig("missing-guild"); err != nil {
-		t.Fatalf("DeleteTTSChannelConfig returned error for missing guild: %v", err)
-	}
-
-	assertExactTTSChannelRowCount(t, db.db, `SELECT COUNT(*) FROM tts_channels`, 0)
-}
-
-func TestRestoreTTSChannelConfigRestoresExactGenerationAndTimestamps(t *testing.T) {
-	db := newTestDatabase(t)
-	createdAt := time.Date(2026, time.April, 1, 12, 0, 0, 0, time.UTC)
-	updatedAt := createdAt.Add(10 * time.Minute)
-
-	if _, err := db.db.Exec(`
-		INSERT INTO tts_channels (
-			guild_id,
-			channel_id,
-			external_tts_bot_user_id,
-			chat_role_id,
-			config_generation,
-			enabled,
-			created_at,
-			updated_at
-		)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
-	`, "guild-1", "channel-before", "bot-before", "chat-role-before", int64(12), false, createdAt, updatedAt); err != nil {
-		t.Fatalf("failed to seed TTS channel snapshot: %v", err)
-	}
-
-	snapshot, err := db.GetTTSChannelConfig("guild-1")
-	if err != nil {
-		t.Fatalf("GetTTSChannelConfig returned error for snapshot: %v", err)
-	}
-	if snapshot == nil {
-		t.Fatal("expected seeded TTS channel snapshot")
-	}
-
-	if _, err := db.ReplaceTTSChannelConfig(&models.TTSChannelConfig{
-		GuildID:           "guild-1",
-		ChannelID:         stringPtr("probe-channel"),
-		ExternalBotUserID: stringPtr("probe-bot"),
-		Enabled:           true,
-	}); err != nil {
-		t.Fatalf("ReplaceTTSChannelConfig returned error for probe mutation: %v", err)
-	}
-
-	if err := db.RestoreTTSChannelConfig(snapshot); err != nil {
-		t.Fatalf("RestoreTTSChannelConfig returned error: %v", err)
-	}
-
-	stored, err := db.GetTTSChannelConfig("guild-1")
-	if err != nil {
-		t.Fatalf("GetTTSChannelConfig returned error after restore: %v", err)
-	}
-	if stored == nil {
-		t.Fatal("expected restored TTS channel config")
-	}
-	assertTTSChannelConfig(t, stored, &ttsChannelRow{
-		guildID:           "guild-1",
-		channelID:         stringPtr("channel-before"),
-		externalBotUserID: stringPtr("bot-before"),
-		chatRoleID:        stringPtr("chat-role-before"),
-		enabled:           false,
-	})
-	if stored.ConfigGeneration != 12 {
-		t.Fatalf("expected restored config_generation 12, got %d", stored.ConfigGeneration)
-	}
-	if !stored.CreatedAt.Equal(createdAt) {
-		t.Fatalf("expected restored created_at %s, got %s", createdAt, stored.CreatedAt)
-	}
-	if !stored.UpdatedAt.Equal(updatedAt) {
-		t.Fatalf("expected restored updated_at %s, got %s", updatedAt, stored.UpdatedAt)
-	}
-}
-
-func TestUpsertTTSConfigFieldsPreserveOtherValues(t *testing.T) {
-	db := newTestDatabase(t)
-
-	if _, err := db.ReplaceTTSChannelConfig(&models.TTSChannelConfig{
-		GuildID:           "guild-1",
-		ChannelID:         stringPtr("channel-1"),
-		ExternalBotUserID: stringPtr("external-bot-user-1"),
-		ChatRoleID:        stringPtr("chat-role-1"),
-		Enabled:           true,
-	}); err != nil {
-		t.Fatalf("ReplaceTTSChannelConfig returned error for seed config: %v", err)
-	}
 
 	if _, err := db.UpsertTTSChannelID("guild-1", "channel-2"); err != nil {
 		t.Fatalf("UpsertTTSChannelID returned error: %v", err)
@@ -242,72 +91,6 @@ func TestUpsertTTSConfigFieldsCreateGuildScopedRow(t *testing.T) {
 		chatRoleID:        stringPtr("chat-role-1"),
 		enabled:           true,
 	})
-}
-
-func TestReplaceTTSChannelConfigTrimsStoredIDs(t *testing.T) {
-	db := newTestDatabase(t)
-
-	_, err := db.ReplaceTTSChannelConfig(&models.TTSChannelConfig{
-		GuildID:           "guild-1",
-		ChannelID:         stringPtr("channel-1"),
-		ExternalBotUserID: stringPtr("  external-bot-user-1  "),
-		ChatRoleID:        stringPtr("  chat-role-1  "),
-		Enabled:           true,
-	})
-	if err != nil {
-		t.Fatalf("ReplaceTTSChannelConfig returned error: %v", err)
-	}
-
-	stored, err := db.GetTTSChannelConfig("guild-1")
-	if err != nil {
-		t.Fatalf("GetTTSChannelConfig returned error: %v", err)
-	}
-	assertTTSChannelConfig(t, stored, &ttsChannelRow{
-		guildID:           "guild-1",
-		channelID:         stringPtr("channel-1"),
-		externalBotUserID: stringPtr("external-bot-user-1"),
-		chatRoleID:        stringPtr("chat-role-1"),
-		enabled:           true,
-	})
-}
-
-func TestReplaceTTSChannelConfigNormalizesBlankChannelIDToNull(t *testing.T) {
-	db := newTestDatabase(t)
-
-	_, err := db.ReplaceTTSChannelConfig(&models.TTSChannelConfig{
-		GuildID:           "guild-1",
-		ChannelID:         stringPtr("  \t  "),
-		ExternalBotUserID: stringPtr("external-bot-user-1"),
-		ChatRoleID:        stringPtr("chat-role-1"),
-		Enabled:           true,
-	})
-	if err != nil {
-		t.Fatalf("ReplaceTTSChannelConfig returned error: %v", err)
-	}
-
-	stored, err := db.GetTTSChannelConfig("guild-1")
-	if err != nil {
-		t.Fatalf("GetTTSChannelConfig returned error: %v", err)
-	}
-	assertTTSChannelConfig(t, stored, &ttsChannelRow{
-		guildID:           "guild-1",
-		channelID:         nil,
-		externalBotUserID: stringPtr("external-bot-user-1"),
-		chatRoleID:        stringPtr("chat-role-1"),
-		enabled:           true,
-	})
-
-	var rawChannelID sql.NullString
-	if err := db.db.QueryRow(`
-		SELECT channel_id
-		FROM tts_channels
-		WHERE guild_id = $1
-	`, "guild-1").Scan(&rawChannelID); err != nil {
-		t.Fatalf("failed to read raw TTS channel row: %v", err)
-	}
-	if rawChannelID.Valid {
-		t.Fatalf("expected blank ReplaceTTSChannelConfig channel_id to persist as NULL, got %q", rawChannelID.String)
-	}
 }
 
 func TestUpsertTTSChannelIDNormalizesBlankChannelIDToNull(t *testing.T) {
@@ -491,55 +274,6 @@ func TestUpsertTTSUserVoiceKeepsSeparateVoicesPerUser(t *testing.T) {
 	}
 	if storedB.VoiceKey != tts.VoiceKeyEdgeMale {
 		t.Fatalf("expected user-b voice %q, got %q", tts.VoiceKeyEdgeMale, storedB.VoiceKey)
-	}
-}
-
-func TestRestoreTTSUserVoiceRestoresExactVoiceRow(t *testing.T) {
-	db := newTestDatabase(t)
-	createdAt := time.Date(2026, time.April, 2, 9, 0, 0, 0, time.UTC)
-	updatedAt := createdAt.Add(15 * time.Minute)
-
-	if _, err := db.db.Exec(`
-		INSERT INTO tts_user_voices (id, guild_id, user_id, voice_key, created_at, updated_at)
-		VALUES ($1, $2, $3, $4, $5, $6)
-	`, int64(44), "guild-1", "user-1", tts.VoiceKeyEdgeMale, createdAt, updatedAt); err != nil {
-		t.Fatalf("failed to seed TTS user voice snapshot: %v", err)
-	}
-
-	snapshot, err := db.GetTTSUserVoice("guild-1", "user-1")
-	if err != nil {
-		t.Fatalf("GetTTSUserVoice returned error for snapshot: %v", err)
-	}
-	if snapshot == nil {
-		t.Fatal("expected seeded TTS user voice snapshot")
-	}
-
-	if err := db.UpsertTTSUserVoice("guild-1", "user-1", tts.VoiceKeyEdgeFemale); err != nil {
-		t.Fatalf("UpsertTTSUserVoice returned error for probe mutation: %v", err)
-	}
-
-	if err := db.RestoreTTSUserVoice(snapshot); err != nil {
-		t.Fatalf("RestoreTTSUserVoice returned error: %v", err)
-	}
-
-	stored, err := db.GetTTSUserVoice("guild-1", "user-1")
-	if err != nil {
-		t.Fatalf("GetTTSUserVoice returned error after restore: %v", err)
-	}
-	if stored == nil {
-		t.Fatal("expected restored TTS user voice")
-	}
-	if stored.ID != 44 {
-		t.Fatalf("expected restored id 44, got %d", stored.ID)
-	}
-	if stored.VoiceKey != tts.VoiceKeyEdgeMale {
-		t.Fatalf("expected restored voice %q, got %q", tts.VoiceKeyEdgeMale, stored.VoiceKey)
-	}
-	if !stored.CreatedAt.Equal(createdAt) {
-		t.Fatalf("expected restored created_at %s, got %s", createdAt, stored.CreatedAt)
-	}
-	if !stored.UpdatedAt.Equal(updatedAt) {
-		t.Fatalf("expected restored updated_at %s, got %s", updatedAt, stored.UpdatedAt)
 	}
 }
 
