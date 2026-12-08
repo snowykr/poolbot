@@ -2,6 +2,7 @@ package bot
 
 import (
 	"context"
+	"errors"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -21,6 +22,9 @@ func (p *persistedInactiveConfig) replace(config *models.ChannelConfig, now time
 	p.config.LastActivity = &lastActivity
 	p.config.ConfigGeneration++
 	p.config.PolicyRevision++
+	p.config.DeniedAttempts = 0
+	p.config.DeniedRetryAt = nil
+	p.config.PermissionSuspendedAt = nil
 	generation := p.config.ConfigGeneration
 	config.ConfigGeneration = &generation
 	return nil
@@ -78,6 +82,7 @@ func TestSuspendedInactiveRestoreInBackoffYieldsToASupersedingRestore(t *testing
 	humanAt := now.Add(-time.Minute)
 
 	harness := newInactiveRestoreHarness(t, now, day, nil, nil, nil)
+	clock := bindInactiveRestorePermissionState(harness, now)
 	b := harness.bot
 	var accessReturned atomic.Bool
 	history := &pagedChannelHistory{pageFor: func(int, string) ([]*discordMessage, error) {
@@ -102,6 +107,11 @@ func TestSuspendedInactiveRestoreInBackoffYieldsToASupersedingRestore(t *testing
 	if err != nil || rearmed == nil {
 		t.Fatalf("expected the persisted row to accept the newer activity, got %+v, %v", rearmed, err)
 	}
+	current := harness.persisted.snapshot()
+	if current.DeniedRetryAt == nil {
+		t.Fatal("persisted activity changed without retaining the permission retry deadline")
+	}
+	clock.advance(current.DeniedRetryAt.Sub(clock.current()))
 	accessReturned.Store(true)
 	b.launchInactiveStartupRestoreWithGeneration("guild-1", "channel-1", day, &humanAt, rearmed.ConfigGeneration)
 
@@ -128,6 +138,7 @@ func TestInactiveRuntimeInstalledByARestoreOutlivesTheRestoreContext(t *testing.
 	lastActivity := now.Add(-time.Hour)
 
 	harness := newInactiveRestoreHarness(t, now, day, &lastActivity, nil, missingAccessError())
+	bindInactiveRestorePermissionState(harness, now)
 	b := harness.bot
 	backoffs := newHeldBackoffs()
 	b.cleanupWaitFn = backoffs.wait
@@ -180,6 +191,7 @@ func TestInactiveOwnerInBackoffExitsWhenTheConfigIsReplacedOrStopped(t *testing.
 		for _, supersession := range supersessions {
 			t.Run(row.name+"/"+supersession.name, func(t *testing.T) {
 				harness := newInactiveRestoreHarness(t, now, day, row.lastActivity, nil, nil)
+				bindInactiveRestorePermissionState(harness, now)
 				b := harness.bot
 				history := &pagedChannelHistory{pageFor: func(int, string) ([]*discordMessage, error) {
 					return nil, missingAccessError()
@@ -237,20 +249,23 @@ func TestSupersededInactiveOwnerDoesNotRecordActivityFoundByAFetchInFlight(t *te
 	tests := []struct {
 		name         string
 		lastActivity *time.Time
-		runOwner     func(ctx context.Context, b *Bot)
+		runOwner     func(ctx context.Context, b *Bot, row *models.Channel)
 	}{
 		{
 			name: "suspended row restore",
-			runOwner: func(ctx context.Context, b *Bot) {
-				b.armSuspendedInactiveCleanupFromMissedActivity(ctx, channel.GuildID, channel.ID, day, 3)
+			runOwner: func(ctx context.Context, b *Bot, row *models.Channel) {
+				b.armSuspendedInactiveCleanupFromMissedActivity(ctx, channel.GuildID, channel.ID, row.Interval, row.ConfigGeneration)
 			},
 		},
 		{
 			name:         "armed runtime",
 			lastActivity: &yesterdayNoon,
-			runOwner: func(ctx context.Context, b *Bot) {
-				task := newInactiveCleanupTask(channel.ID, day, &yesterdayNoon, 3, func() {})
-				if b.persistedActivityIsStillNewest(ctx, channel, channel.taskKey(), task, 0) {
+			runOwner: func(ctx context.Context, b *Bot, row *models.Channel) {
+				task := newInactiveCleanupTask(channel.ID, row.Interval, row.LastActivity, row.ConfigGeneration, func() {})
+				b.cleanupTasks[channel.taskKey()] = task
+				run := inactiveCleanupRun{channel: channel, taskKey: channel.taskKey(), task: task, policyRevision: row.PolicyRevision}
+				failures := 0
+				if b.persistedActivityIsStillNewest(ctx, run, &failures) != nil {
 					t.Error("expected a superseded runtime not to go on to arm its purge")
 				}
 			},
@@ -260,10 +275,13 @@ func TestSupersededInactiveOwnerDoesNotRecordActivityFoundByAFetchInFlight(t *te
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
 			harness := newInactiveRestoreHarness(t, now, day, test.lastActivity, nil, nil)
+			bindInactiveRestorePermissionState(harness, now)
 			b := harness.bot
 			ownerCtx, supersede := context.WithCancel(context.Background())
 			defer supersede()
+			fetches := 0
 			b.fetchChannelMessagesPageFn = func(string, string) ([]*discordMessage, error) {
+				fetches++
 				supersede()
 				return []*discordMessage{{ID: snowflakeID(humanAt), Author: &discordUser{ID: "user-1"}}}, nil
 			}
@@ -273,8 +291,16 @@ func TestSupersededInactiveOwnerDoesNotRecordActivityFoundByAFetchInFlight(t *te
 				return nil, nil
 			}
 
-			test.runOwner(ownerCtx, b)
+			b.refreshInactiveLastActivityFn = func(string, string, *time.Time) error {
+				activityWrites++
+				return nil
+			}
 
+			test.runOwner(ownerCtx, b, harness.persisted.snapshot())
+
+			if fetches != 1 {
+				t.Fatalf("fetches = %d, want one in-flight fetch before cancellation", fetches)
+			}
 			if activityWrites != 0 {
 				t.Fatalf("last activity writes = %d, want none from the superseded owner", activityWrites)
 			}
@@ -303,9 +329,31 @@ func (c *replaceableTimerConfig) replace(config *models.ChannelConfig) error {
 	defer c.mu.Unlock()
 
 	generation := c.config.ConfigGeneration + 1
-	c.config = &models.Channel{GuildID: config.GuildID, ChannelID: config.ChannelID, Enabled: true, Option: config.Option, Interval: config.Interval, ConfigGeneration: generation}
+	policyRevision := c.config.PolicyRevision + 1
+	c.config = &models.Channel{GuildID: config.GuildID, ChannelID: config.ChannelID, Enabled: true, Option: config.Option, Interval: config.Interval, ConfigGeneration: generation, PolicyRevision: policyRevision}
 	config.ConfigGeneration = &generation
 	return nil
+}
+
+func (c *replaceableTimerConfig) recordDenial(_ context.Context, guildID, channelID string, policyRevision int64, observedAttempts int, retryAt time.Time) (*models.Channel, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	config := c.config
+	if config == nil || !config.Enabled || config.GuildID != guildID || config.ChannelID != channelID ||
+		config.PolicyRevision != policyRevision || config.DeniedAttempts != observedAttempts || config.PermissionSuspendedAt != nil {
+		return nil, nil
+	}
+	config.DeniedAttempts++
+	if config.DeniedAttempts == models.CleanupPermissionDenialLimit {
+		suspendedAt := retryAt.Add(-computeTimerRetryDelay(observedAttempts))
+		config.PermissionSuspendedAt = &suspendedAt
+		config.DeniedRetryAt = nil
+	} else {
+		config.DeniedRetryAt = &retryAt
+	}
+	updated := *config
+	return &updated, nil
 }
 
 func (c *replaceableTimerConfig) remove(string, string, int, int64) (bool, error) {
@@ -342,7 +390,10 @@ func newTimerBackoffSupersessionHarness(t *testing.T, deniedErr error, duringDen
 	}
 	b := harness.bot
 	t.Cleanup(b.Stop)
+	now := time.Date(2026, time.November, 20, 12, 0, 0, 0, time.UTC)
+	b.cleanupNowFn = func() time.Time { return now }
 	b.getChannelConfigFn = harness.config.current
+	b.recordCleanupPermissionDenialFn = harness.config.recordDenial
 	b.replaceTimerConfigAndRequeueMessageExpiriesFn = harness.config.replace
 	b.removeTimerConfigIfMatchesAndInvalidateMessageExpiriesFn = harness.config.remove
 	b.fetchChannelMessagesPageFn = func(string, string) ([]*discordMessage, error) {
@@ -352,7 +403,7 @@ func newTimerBackoffSupersessionHarness(t *testing.T, deniedErr error, duringDen
 			}
 			return nil, deniedErr
 		}
-		return []*discordMessage{{ID: snowflakeID(time.Now()), Author: &discordUser{ID: "user-1"}}}, nil
+		return []*discordMessage{{ID: snowflakeID(now), Author: &discordUser{ID: "user-1"}}}, nil
 	}
 	b.ensureMessageExpiryIfTimerConfigMatchesFn = func(_ *models.MessageExpiry, interval int, generation int64) (bool, error) {
 		harness.scanned <- timerConfigScan{interval: interval, generation: generation}
@@ -426,6 +477,34 @@ func TestTimerQueueRecoverySkipsTheBackoffWhenTheConfigIsReplacedDuringTheDenied
 	}
 	if got := harness.fetches.Load(); got != 2 {
 		t.Fatalf("fetch attempts = %d, want the denied one and one rescan", got)
+	}
+	current, _ := harness.config.current(target.GuildID, target.ID)
+	if current.DeniedAttempts != 0 {
+		t.Fatalf("new policy was charged for an old denial: %+v", current)
+	}
+}
+
+func TestTimerQueueRecoveryDiscardsAnUnrecordedDenialAfterConfigReplacement(t *testing.T) {
+	target := cleanupChannelTarget{GuildID: "guild-1", ID: "channel-1", Name: "timer-room"}
+	wantScan := timerConfigScan{interval: 300, generation: 5}
+	harness := newTimerBackoffSupersessionHarness(t, missingAccessError(), nil)
+	b := harness.bot
+	var recordCalls atomic.Int32
+	b.recordCleanupPermissionDenialFn = func(context.Context, string, string, int64, int, time.Time) (*models.Channel, error) {
+		recordCalls.Add(1)
+		return nil, errors.New("database unavailable")
+	}
+
+	b.launchTimerStartupRestore(target.GuildID, target.ID, 0)
+	harness.backoffs.awaitStart(t)
+	if err := b.applyAutoCleanupConfigTarget(t.Context(), target, CleanupModeTimer, wantScan.interval); err != nil {
+		t.Fatalf("applyAutoCleanupConfigTarget returned error: %v", err)
+	}
+	if scan := harness.awaitScan(t); scan != wantScan {
+		t.Fatalf("rescan ran under %+v, want the replaced config %+v", scan, wantScan)
+	}
+	if got := recordCalls.Load(); got != 1 {
+		t.Fatalf("denial persistence calls = %d, want only the original policy's attempt", got)
 	}
 }
 

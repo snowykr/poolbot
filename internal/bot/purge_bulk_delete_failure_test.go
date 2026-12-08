@@ -30,7 +30,7 @@ func TestInactivePurgeDoesNotFallBackToSinglesWhenBulkDeleteReportsAnUnusableCha
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			harness := newInactivePurgeHarness(t)
+			harness, _, _ := newInactivePurgePermissionHarness(t)
 			b := harness.bot
 			firstID := snowflakeID(harness.armedAt.Add(time.Minute))
 			secondID := snowflakeID(harness.armedAt)

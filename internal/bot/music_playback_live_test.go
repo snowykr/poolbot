@@ -37,31 +37,34 @@ func TestPlayMusicTrackLiveYtDlpProxyCanary(t *testing.T) {
 	}
 	t.Setenv("PATH", tempDir+string(os.PathListSeparator)+os.Getenv("PATH"))
 
-	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 110*time.Second)
 	defer cancel()
+	playbackCtx, cancelPlayback := context.WithTimeout(ctx, 90*time.Second)
+	defer cancelPlayback()
 	conn := &recordingMusicVoiceConnection{
 		guildID:           "guild-live",
 		channelID:         "voice-live",
 		cancelAfterFrames: 3,
-		cancel:            cancel,
+		cancel:            cancelPlayback,
 	}
-	b := &Bot{newMusicVoiceAdapterFn: func() voiceAdapter {
-		return &recordingMusicVoiceAdapter{conn: conn}
-	}}
+	adapter := &recordingMusicVoiceAdapter{conn: conn}
+	b := &Bot{newMusicVoiceAdapterFn: func() voiceAdapter { return adapter }}
+	manager, results := newObservedManagedMusicPlayback(t, b)
 
-	err := b.playMusicTrack(ctx, music.Track{
+	track := music.Track{
 		GuildID:        "guild-live",
 		VoiceChannelID: "voice-live",
 		URL:            "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
-	})
+	}
+	enqueueManagedMusicTestTrack(playbackCtx, t, manager, track)
+	err := waitForManagedMusicPlaybackResult(ctx, t, results)
 	if err != nil && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
-		t.Fatalf("playMusicTrack returned unexpected error: %v", err)
+		t.Fatalf("managed music player returned unexpected error: %v", err)
 	}
-	if len(conn.frames) == 0 {
-		t.Fatal("expected live canary to send non-header opus frames")
-	}
-	if conn.disconnectCalls != 1 {
-		t.Fatalf("expected live canary to disconnect once, got %d", conn.disconnectCalls)
+	waitForManagedMusicPlaybackIdle(ctx, t, manager, track.GuildID)
+	assertManagedMusicAudioFrames(t, conn.frames)
+	if adapter.joinCalls != 1 || conn.disconnectCalls != 1 {
+		t.Fatalf("live canary joins/disconnects = %d/%d, want 1/1", adapter.joinCalls, conn.disconnectCalls)
 	}
 	t.Logf("LIVE_YTDLP_PROXY_CANARY_FRAMES=%d", len(conn.frames))
 }
