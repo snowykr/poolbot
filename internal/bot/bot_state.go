@@ -102,6 +102,7 @@ type Bot struct {
 
 	getAllEnabledChannelsFn                                  func() ([]*models.Channel, error)
 	getChannelConfigFn                                       func(guildID, channelID string) (*models.Channel, error)
+	getInactiveCleanupChannelConfigFn                        func(ctx context.Context, guildID, channelID string) (*models.Channel, error)
 	getScopedTimerChannelConfigFn                            func(ctx context.Context, guildID, channelID string) (*models.Channel, error)
 	getTTSChannelConfigFn                                    func(guildID string) (*models.TTSChannel, error)
 	getTTSUserVoiceFn                                        func(guildID, userID string) (*models.TTSUserVoice, error)
@@ -176,6 +177,7 @@ type Bot struct {
 	timerNowFn                                               func() time.Time
 	cleanupNowFn                                             func() time.Time
 	cleanupWaitFn                                            func(ctx context.Context, delay time.Duration) bool
+	clearLastActivityIfMatchesFn                             func(guildID, channelID string, expected *time.Time) (bool, error)
 	recordCleanupPermissionDenialFn                          func(ctx context.Context, guildID, channelID string, policyRevision int64, observedAttempts int, retryAt time.Time) (*models.Channel, error)
 	afterInactiveStartupDelayComputedFn                      func(taskKey string, task *CleanupTask, delay time.Duration)
 	afterInactiveStartupLookupFn                             func(guildID, channelID string, channel *discordChannel)

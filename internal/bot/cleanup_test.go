@@ -4,12 +4,19 @@ import (
 	"context"
 	stdErrors "errors"
 	"fmt"
+	"io"
+	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	disgobot "github.com/disgoorg/disgo/bot"
+	disgorest "github.com/disgoorg/disgo/rest"
 
 	"poolbot/internal/logger"
 	"poolbot/internal/models"
@@ -3005,13 +3012,8 @@ func TestInactiveGenerationFinalizeSkipsLastActivityClearWhenGenerationAdvancesA
 	task := newInactiveCleanupTask(channel.ID, 300, &armedAt, taskGeneration, nil)
 	b.cleanupTasks[taskKey] = task
 
-	configLookups := 0
+	generation := taskGeneration
 	b.getChannelConfigFn = func(guildID, channelID string) (*models.Channel, error) {
-		configLookups++
-		generation := taskGeneration
-		if configLookups >= 3 {
-			generation = advancedGeneration
-		}
 		return &models.Channel{
 			GuildID:          guildID,
 			ChannelID:        channelID,
@@ -3038,7 +3040,12 @@ func TestInactiveGenerationFinalizeSkipsLastActivityClearWhenGenerationAdvancesA
 	}
 	b.deleteSingleMessageFn = func(channelID, messageID string) error {
 		deleteCalls++
+		generation = advancedGeneration // Replace the arm at the same timestamp as the admitted delete completes.
 		return nil
+	}
+	b.clearLastActivityIfMatchesFn = func(string, string, *time.Time) (bool, error) {
+		t.Fatal("the completed delete does not allow clearing a replacement arm")
+		return false, nil
 	}
 
 	target := newCleanupChannelTarget(channel)
@@ -3055,6 +3062,357 @@ func TestInactiveGenerationFinalizeSkipsLastActivityClearWhenGenerationAdvancesA
 	}
 	if _, exists := b.cleanupTasks[taskKey]; exists {
 		t.Fatal("expected stale inactive runtime to exit without finalizing after generation advance")
+	}
+}
+
+func TestInactiveCleanupFencesDisgoDispatchAfterRateLimitWait(t *testing.T) {
+	now := time.Date(2026, time.November, 25, 12, 0, 0, 0, time.UTC)
+	armedAt := now.Add(-10 * time.Minute)
+	channel := cleanupChannelTarget{GuildID: "101", ID: "201", Name: "room"}
+	messagesPath := "/channels/" + channel.ID + "/messages"
+	firstID := snowflakeID(armedAt.Add(-time.Second))
+	secondID := snowflakeID(armedAt.Add(-2 * time.Second))
+	getPage := "GET " + messagesPath
+	bulk := "POST " + messagesPath + "/bulk-delete"
+	firstSingle := "DELETE " + messagesPath + "/" + firstID
+	secondSingle := "DELETE " + messagesPath + "/" + secondID
+	oldFirstID := snowflakeID(now.Add(-15 * 24 * time.Hour))
+	oldSecondID := snowflakeID(now.Add(-16 * 24 * time.Hour))
+	oldFirstSingle := "DELETE " + messagesPath + "/" + oldFirstID
+
+	for _, tt := range []struct {
+		name              string
+		singleton         bool
+		mixedSingles      bool
+		firstDeleteStatus int
+		changeOnWait      int
+		change            string
+		wantWaits         int
+		wantRequests      []string
+		wantClear         bool
+		wantDenial        bool
+		wantLocalRetry    bool
+	}{
+		{name: "current bulk retry", firstDeleteStatus: http.StatusTooManyRequests, wantWaits: 3, wantRequests: []string{getPage, bulk, bulk}, wantClear: true},
+		{name: "current singleton", singleton: true, wantWaits: 2, wantRequests: []string{getPage, firstSingle}, wantClear: true},
+		{name: "current fallback", firstDeleteStatus: http.StatusBadRequest, wantWaits: 4, wantRequests: []string{getPage, bulk, firstSingle, secondSingle}, wantClear: true},
+		{name: "revision changes before history", changeOnWait: 1, change: "revision", wantWaits: 1},
+		{name: "generation changes before bulk", changeOnWait: 2, change: "generation", wantWaits: 2, wantRequests: []string{getPage}},
+		{name: "revision changes on bulk retry", firstDeleteStatus: http.StatusTooManyRequests, changeOnWait: 3, change: "revision", wantWaits: 3, wantRequests: []string{getPage, bulk}},
+		{name: "generation changes on singleton retry", singleton: true, firstDeleteStatus: http.StatusTooManyRequests, changeOnWait: 3, change: "generation", wantWaits: 3, wantRequests: []string{getPage, firstSingle}},
+		{name: "revision changes before fallback", firstDeleteStatus: http.StatusBadRequest, changeOnWait: 3, change: "revision", wantWaits: 3, wantRequests: []string{getPage, bulk}},
+		{name: "denial state changes before bulk", changeOnWait: 2, change: "hold", wantWaits: 2, wantRequests: []string{getPage}},
+		{name: "cancel during initial policy read", change: "initial cancel"},
+		{name: "cancel during retry policy read", firstDeleteStatus: http.StatusTooManyRequests, changeOnWait: 3, change: "cancel", wantWaits: 3, wantRequests: []string{getPage, bulk}},
+		{name: "local lookup error is not Discord denial", changeOnWait: 2, change: "lookup error", wantWaits: 2, wantRequests: []string{getPage}, wantLocalRetry: true},
+		{name: "Discord missing access is recorded", firstDeleteStatus: http.StatusForbidden, wantWaits: 2, wantRequests: []string{getPage, bulk}, wantDenial: true},
+		{name: "stop begins after bulk policy read", changeOnWait: 2, change: "post-read stop", wantWaits: 2, wantRequests: []string{getPage}, wantLocalRetry: true},
+		{name: "failed stop completes during singleton policy read", singleton: true, changeOnWait: 2, change: "completed post-read stop", wantWaits: 2, wantRequests: []string{getPage}, wantLocalRetry: true},
+		{name: "stop begins after finalization policy read", changeOnWait: 2, change: "finalization stop", wantWaits: 2, wantRequests: []string{getPage, bulk}, wantLocalRetry: true},
+		{name: "singleton denial survives a later local refusal", mixedSingles: true, changeOnWait: 3, change: "lookup error", wantWaits: 3, wantRequests: []string{getPage, oldFirstSingle}, wantDenial: true},
+		{name: "singleton denial is dropped on cancellation", mixedSingles: true, changeOnWait: 3, change: "cancel", wantWaits: 3, wantRequests: []string{getPage, oldFirstSingle}},
+		{name: "singleton denial cannot charge a newer arm", mixedSingles: true, changeOnWait: 3, change: "lookup error after rearm", wantWaits: 3, wantRequests: []string{getPage, oldFirstSingle}},
+		{name: "singleton denial cannot charge a replacement owner", mixedSingles: true, changeOnWait: 3, change: "replace on denial read", wantWaits: 3, wantRequests: []string{getPage, oldFirstSingle}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			initial := models.Channel{
+				GuildID: channel.GuildID, ChannelID: channel.ID, Enabled: true, Option: CleanupModeInactive,
+				Interval: 300, LastActivity: &armedAt, ConfigGeneration: 5, PolicyRevision: 7,
+			}
+			live := initial
+			b := newTestBot()
+			b.cleanupNowFn = func() time.Time { return now }
+			b.fetchChannelMessagesPageFn = nil
+			task := newInactiveCleanupTask(channel.ID, initial.Interval, &armedAt, initial.ConfigGeneration, nil)
+			run := inactiveCleanupRun{channel: channel, taskKey: channel.taskKey(), task: task, policyRevision: initial.PolicyRevision}
+			b.cleanupTasks[run.taskKey] = task
+
+			var waits, guardedWait, clears, denials, retries int
+			var readsAfterStop, denialRechecks int
+			var stopStarted, stopResolved, localRefused bool
+			var replacement *CleanupTask
+			pendingStop := tt.change == "post-read stop" || tt.change == "finalization stop"
+			completedStop := tt.change == "completed post-read stop"
+			stopReading, releaseStop, stopDone := make(chan struct{}), make(chan struct{}), make(chan struct{})
+			var notifyStopReading, releasePendingStop sync.Once
+			var pendingStopErr error
+			releaseAndJoinPendingStop := func() {
+				releasePendingStop.Do(func() { close(releaseStop) })
+				<-stopDone
+			}
+			defer func() {
+				if pendingStop && stopStarted {
+					releaseAndJoinPendingStop()
+				}
+			}()
+			stopErr := stdErrors.New("stop snapshot unavailable")
+			verifyFailedStop := func(err error) {
+				if !stdErrors.Is(err, stopErr) || b.cleanupStopInProgress(run.taskKey) || !b.isCleanupTaskCurrent(run.taskKey, task) {
+					t.Fatalf("failed stop must release the key without replacing the owner: %v", err)
+				}
+				stopResolved = true
+			}
+			b.getChannelConfigFn = func(string, string) (*models.Channel, error) {
+				switch {
+				case pendingStop:
+					notifyStopReading.Do(func() { close(stopReading) })
+					<-releaseStop
+				case completedStop:
+					// The durable policy advances while the stop's snapshot lookup fails.
+					live.PolicyRevision++
+				default:
+					t.Error("unexpected unscoped config read")
+				}
+				return nil, stopErr
+			}
+			limiter := &cleanupPolicyReadRateLimiter{RateLimiter: disgorest.NewRateLimiter(), afterWait: func() {
+				waits++
+				if waits == tt.changeOnWait {
+					switch tt.change {
+					case "revision":
+						live.PolicyRevision++
+					case "generation":
+						live.ConfigGeneration++
+					case "hold":
+						live.PermissionSuspendedAt = &now
+					}
+				}
+			}}
+			b.getInactiveCleanupChannelConfigFn = func(readCtx context.Context, guildID, channelID string) (*models.Channel, error) {
+				if readCtx != ctx || guildID != channel.GuildID || channelID != channel.ID {
+					t.Fatalf("policy read did not use the worker context and channel: %v %s/%s", readCtx, guildID, channelID)
+				}
+				if tt.change == "initial cancel" {
+					cancel()
+					return nil, readCtx.Err()
+				}
+				if limiter.locked {
+					guardedWait = waits
+					if waits == tt.changeOnWait {
+						switch tt.change {
+						case "cancel":
+							cancel()
+							return nil, readCtx.Err()
+						case "lookup error", "lookup error after rearm", "replace on denial read":
+							localRefused = true
+							if tt.change == "lookup error after rearm" {
+								live.LastActivity = &now // Same revision and attempts: the arm check must reject it.
+							}
+							return nil, terminalChannelLookupError(http.StatusForbidden, 50001, "Missing Access")
+						}
+					}
+				}
+				snapshot := live
+				if stopResolved {
+					readsAfterStop++
+					if limiter.locked || retries != 1 {
+						t.Errorf("fresh policy read must follow an unlocked worker retry: locked=%t retries=%d", limiter.locked, retries)
+					}
+				}
+				if tt.mixedSingles && localRefused && !limiter.locked {
+					denialRechecks++
+					if tt.change == "replace on denial read" {
+						replacement = newInactiveCleanupTask(channel.ID, initial.Interval, &armedAt, initial.ConfigGeneration, nil)
+						b.cleanupTasksMux.Lock()
+						b.cleanupTasks[run.taskKey] = replacement
+						b.cleanupTasksMux.Unlock()
+					}
+				}
+				if !stopStarted && waits == tt.changeOnWait {
+					switch {
+					case limiter.locked && completedStop:
+						// Finish a real failed stop before returning the copied old row.
+						stopStarted = true
+						verifyFailedStop(b.stopCleanupTask(channel.GuildID, channel.ID))
+					case limiter.locked && tt.change == "post-read stop", !limiter.locked && tt.change == "finalization stop":
+						// Keep the real stop pending after copying the old row.
+						stopStarted = true
+						go func() {
+							defer close(stopDone)
+							pendingStopErr = b.stopCleanupTask(channel.GuildID, channel.ID)
+						}()
+						select {
+						case <-stopReading:
+						case <-time.After(time.Second):
+							t.Fatal("stop did not reach its snapshot lookup")
+						}
+					}
+				}
+				return &snapshot, nil
+			}
+			b.clearLastActivityIfMatchesFn = func(guildID, channelID string, expected *time.Time) (bool, error) {
+				clears++
+				if guildID != channel.GuildID || channelID != channel.ID || !timestampsEqual(expected, &armedAt) || limiter.locked {
+					t.Errorf("unexpected clear: %s/%s at %v, limiter locked=%t", guildID, channelID, expected, limiter.locked)
+				}
+				live.LastActivity = nil
+				return true, nil
+			}
+			b.recordCleanupPermissionDenialFn = func(writeCtx context.Context, guildID, channelID string, revision int64, attempts int, retryAt time.Time) (*models.Channel, error) {
+				denials++
+				if writeCtx != ctx || ctx.Err() != nil || limiter.locked || guildID != channel.GuildID || channelID != channel.ID ||
+					revision != initial.PolicyRevision || attempts != initial.DeniedAttempts || !retryAt.Equal(now.Add(computeTimerRetryDelay(attempts))) {
+					t.Errorf("unexpected denial write: %s/%s revision=%d attempts=%d retryAt=%v locked=%t ctxErr=%v", guildID, channelID, revision, attempts, retryAt, limiter.locked, ctx.Err())
+				}
+				live.DeniedAttempts++
+				live.PermissionSuspendedAt = &now
+				snapshot := live
+				return &snapshot, nil
+			}
+			b.cleanupWaitFn = func(waitCtx context.Context, delay time.Duration) bool {
+				retries++
+				if waitCtx != ctx || delay != timerRetryBaseDelay || limiter.locked || retries != 1 {
+					t.Errorf("unexpected inactive retry: delay=%v locked=%t retries=%d", delay, limiter.locked, retries)
+				}
+				if !stopStarted || retries != 1 {
+					return false
+				}
+				if pendingStop {
+					if !b.cleanupStopInProgress(run.taskKey) || !b.isCleanupTaskCurrent(run.taskKey, task) {
+						t.Fatal("transient stop must leave the owner installed until the retry")
+					}
+					live.PolicyRevision++
+					releaseAndJoinPendingStop()
+					verifyFailedStop(pendingStopErr)
+				}
+				return true
+			}
+
+			page := fmt.Sprintf(`[{"id":%q},{"id":%q}]`, firstID, secondID)
+			if tt.singleton {
+				page = fmt.Sprintf(`[{"id":%q}]`, firstID)
+			}
+			if tt.mixedSingles {
+				b.rememberReadyBotUserID("401")
+				page = fmt.Sprintf(`[{"id":%q,"author":{"id":"301"}},{"id":%q,"author":{"id":"401","bot":true}}]`, oldFirstID, oldSecondID)
+			}
+			var requests []string
+			transport := cleanupProofTransport(func(req *http.Request) (*http.Response, error) {
+				request := req.Method + " " + req.URL.Path
+				requests = append(requests, request)
+				if !limiter.locked || guardedWait != waits || req.Context() != ctx {
+					t.Errorf("request %s lacked worker context or post-wait validation: checked=%d waits=%d locked=%t", request, guardedWait, waits, limiter.locked)
+				}
+				status, body := http.StatusNoContent, ""
+				headers := make(http.Header)
+				if request == getPage {
+					status, body = http.StatusOK, page
+				} else if tt.mixedSingles && request == oldFirstSingle {
+					status, body = http.StatusForbidden, `{"code":50013,"message":"Missing Permissions"}`
+				} else if len(requests) == 2 && tt.firstDeleteStatus != 0 {
+					status = tt.firstDeleteStatus
+					switch status {
+					case http.StatusTooManyRequests:
+						body = `{}`
+						headers.Set("X-RateLimit-Bucket", "inactive-test-bucket")
+						headers.Set("Retry-After", "0")
+						headers.Set("Via", "1.1 discord")
+					case http.StatusBadRequest:
+						body = `{"code":50034,"message":"message too old for bulk delete"}`
+					case http.StatusForbidden:
+						body = `{"code":50001,"message":"Missing Access"}`
+					}
+				}
+				return &http.Response{StatusCode: status, Header: headers, Body: io.NopCloser(strings.NewReader(body))}, nil
+			})
+			b.runtime = newDisgoRuntime(&disgobot.Client{Rest: disgorest.New(disgorest.NewClient("test-token",
+				disgorest.WithURL("https://inactive-cleanup.invalid"), disgorest.WithRateLimiter(limiter),
+				disgorest.WithHTTPClient(&http.Client{Transport: transport})))})
+
+			b.runInactivePurgeUntilSettled(ctx, run, armedAt, initial.DeniedAttempts)
+			if !slices.Equal(requests, tt.wantRequests) || waits != tt.wantWaits || guardedWait != waits || limiter.locked {
+				t.Fatalf("requests=%v waits=%d checked=%d locked=%t; want %v, %d waits and checks, unlocked", requests, waits, guardedWait, limiter.locked, tt.wantRequests, tt.wantWaits)
+			}
+			wantSuspended := tt.change == "hold" || tt.wantDenial
+			if clears > 1 || (clears == 1) != tt.wantClear || (live.LastActivity == nil) != tt.wantClear ||
+				denials > 1 || (denials == 1) != tt.wantDenial || retries > 1 || (retries == 1) != tt.wantLocalRetry ||
+				live.DeniedAttempts != initial.DeniedAttempts+denials || (live.PermissionSuspendedAt != nil) != wantSuspended {
+				t.Fatalf("clears=%d activity=%v denials=%d retries=%d attempts=%d hold=%v; want clear=%t denial=%t retry=%t suspended=%t", clears, live.LastActivity, denials, retries, live.DeniedAttempts, live.PermissionSuspendedAt, tt.wantClear, tt.wantDenial, tt.wantLocalRetry, wantSuspended)
+			}
+			if pendingStop || completedStop {
+				if !stopResolved || readsAfterStop != 1 || live.PolicyRevision != initial.PolicyRevision+1 || !timestampsEqual(live.LastActivity, &armedAt) {
+					t.Fatalf("stop resolved=%t fresh reads=%d revision=%d activity=%v; want one read of the newer policy without clearing activity", stopResolved, readsAfterStop, live.PolicyRevision, live.LastActivity)
+				}
+			}
+			if tt.mixedSingles && tt.change != "cancel" && (!localRefused || denialRechecks != 1) {
+				t.Fatalf("local refused=%t denial eligibility reads=%d; want a refusal and exactly one fresh eligibility read", localRefused, denialRechecks)
+			}
+			if tt.change == "lookup error after rearm" && !timestampsEqual(live.LastActivity, &now) {
+				t.Fatalf("new activity was not preserved: %v", live.LastActivity)
+			}
+			if tt.change == "replace on denial read" && (replacement == nil || !b.isCleanupTaskCurrent(run.taskKey, replacement)) {
+				t.Fatal("replacement owner was not preserved")
+			}
+		})
+	}
+}
+
+func TestInactiveCleanupRefusesStalePageDeleteHook(t *testing.T) {
+	b := newTestBot()
+	channel := cleanupChannelTarget{GuildID: "101", ID: "201", Name: "room"}
+	armedAt := time.Date(2026, time.November, 25, 12, 0, 0, 0, time.UTC)
+	initial := models.Channel{
+		GuildID: channel.GuildID, ChannelID: channel.ID, Enabled: true, Option: CleanupModeInactive,
+		Interval: 300, LastActivity: &armedAt, ConfigGeneration: 5, PolicyRevision: 7,
+	}
+	live := initial
+	task := newInactiveCleanupTask(channel.ID, initial.Interval, &armedAt, initial.ConfigGeneration, nil)
+	run := inactiveCleanupRun{channel: channel, taskKey: channel.taskKey(), task: task, policyRevision: initial.PolicyRevision}
+	b.cleanupTasks[run.taskKey] = task
+	b.getChannelConfigFn = func(string, string) (*models.Channel, error) { return &live, nil }
+	b.fetchChannelMessagesPageFn = func(string, string) ([]*discordMessage, error) {
+		live.PolicyRevision++
+		return []*discordMessage{{ID: snowflakeID(armedAt.Add(-time.Second))}}, nil
+	}
+	b.deleteChannelMessagesFn = func(string, []string) int {
+		t.Fatal("stale policy reached the injected page delete")
+		return 0
+	}
+	b.clearLastActivityIfMatchesFn = func(string, string, *time.Time) (bool, error) {
+		t.Fatal("stale policy reached activity clear")
+		return false, nil
+	}
+	if err := b.executeInactiveCleanupTarget(t.Context(), run, armedAt, &initial); err != nil || b.isCleanupTaskCurrent(run.taskKey, task) {
+		t.Fatalf("stale round did not settle: %v", err)
+	}
+}
+
+func TestInactiveCleanupPageWaitCancellationPreservesCompletedDeletes(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	cutoff := time.Date(2026, time.November, 25, 12, 0, 0, 0, time.UTC)
+	channel := cleanupChannelTarget{GuildID: "101", ID: "201", Name: "room"}
+	b := newTestBot()
+	var fetches, deletes, waits int
+	b.fetchChannelMessagesPageFn = func(string, string) ([]*discordMessage, error) {
+		fetches++
+		if fetches != 1 {
+			t.Fatal("unexpected second fetch after page wait cancellation")
+		}
+		page := make([]*discordMessage, MessageFetchBatchSize)
+		for i := range page {
+			page[i] = &discordMessage{ID: snowflakeID(cutoff.Add(-time.Duration(i+1) * time.Second))}
+		}
+		return page, nil
+	}
+	b.deleteChannelMessagesFn = func(_ string, ids []string) int {
+		deletes++
+		return len(ids)
+	}
+	b.cleanupWaitFn = func(waitCtx context.Context, delay time.Duration) bool {
+		waits++
+		if waitCtx != ctx || delay != PageSleep || fetches != 1 || deletes != 1 {
+			t.Fatalf("unexpected wait: context=%v delay=%v fetches=%d deletes=%d", waitCtx, delay, fetches, deletes)
+		}
+		cancel()
+		return false
+	}
+	dispatch := &cleanupMessageDispatch{ctx: ctx, checkPolicy: func() (bool, error) { return true, nil }}
+	deleted, err := b.purgeInactiveCleanupMessages(channel, cutoff, dispatch)
+	if deleted != MessageFetchBatchSize || waits != 1 || !stdErrors.Is(err, context.Canceled) {
+		t.Fatalf("purge deleted %d, waited %d and returned %v; want %d completed deletes and cancellation at the page wait", deleted, waits, err, MessageFetchBatchSize)
 	}
 }
 
