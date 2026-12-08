@@ -21,20 +21,23 @@ audible playback lagged behind queued transport drain.
 
 ## Implemented fixes
 
-- Buffered playback and streaming playback now wait for transport backlog drain before they report
-  playback completion or allow the next queued job to begin.
+- Buffered and streaming playback share a sender-local completion boundary. The direct Disgo
+  transport writes Opus frames directly and reports no pending backlog. When a transport reports
+  queued Opus frames, playback waits for that audio backlog to drain before sending terminal silence.
 - Buffered sidecar synthesis trims a conservative trailing low-energy tail after the existing
   leading trim, and gTTS chunked stream playback inherits that buffered synthesis behavior.
-- Transport-backed connections advertise `DelaySpeakingUntilFirstOpusSend() == true`, and the
-  playback layer skips explicit pre-speak on those connections.
-- Speaking state cleanup only sends `Speaking(false)` after speaking was actually asserted.
-- Each played message now follows the local boundary contract: final audio drain, `Speaking(false)`,
-  a short local inter-cycle dwell, then the next queued message may start.
+- For packet-triggered playback, the transport asserts speaking on the first Opus send. On transports
+  that request explicit gTTS pre-signaling (including direct Disgo), PoolBot calls `Speaking(true)` and
+  waits 60 ms before sending the first audio packet.
+- After the final audio frame is paced and any reported backlog drains, playback sends five terminal
+  Opus silence frames at 20 ms cadence. If speaking was asserted and playback is responsible for
+  stopping it, playback then calls `Speaking(false)`. The next queued playback can start after that
+  call returns, with no extra post-stop dwell and no guarantee about when the remote Discord UI updates.
 - Transport drain waiting is bounded so a wedged sender clears the guild session instead of
   hanging the queue indefinitely, but the bound now scales with the observed pending Opus backlog
   so legitimate slow drain does not get misclassified as failure.
-- Buffered non-streaming voices still keep one-item lookahead preparation so the latency fix does
-  not regress earlier queue handoff improvements.
+- Eligible voices retain one-item buffered lookahead. This can prepare audio before the previous
+  speaking cycle ends, but it does not start the next playback.
 
 ## Regression coverage added
 
@@ -42,20 +45,22 @@ audible playback lagged behind queued transport drain.
 - Buffered repeated playback waits for the previous transport drain before the next job starts.
 - Streaming gTTS repeated playback waits for the previous transport drain before the next job
   starts.
-- Buffered transport-backed playback does not pre-signal speaking before the first real send.
-- Streaming transport-backed playback does not pre-signal speaking before the first real send.
+- Buffered and streaming tests cover packet-triggered speaking. Streaming gTTS tests also
+  check the explicit lead when the transport requests it.
+- Buffered queue handoff waits for `Speaking(false)` to return. Streamed-to-buffered handoff and
+  delayed-speaking playback without backlog preserve terminal silence and stop order across jobs.
 - Edge voices now default to the buffered synth path, so the same conservative trailing-trim
   behavior applies there as well.
 - E2E transition tracking records ordered speaking start/stop transitions as evidence for the local
   contract, without treating remote Discord UI acknowledgement as deterministic.
 - Drain-timeout recovery clears the session instead of wedging the guild worker.
-- Transport wrapper coverage includes pending-frame counting and transport-ready/dead-channel
-  behavior.
+- Direct disgo transport tests cover synchronous UDP writes, speaking and egress timing, and
+  transport-ready/dead-channel behavior. Playback tests exercise drain with a transport that
+  exposes a nonzero backlog.
 
-## Verification performed
+## Verification of the original follow-up
 
-After the final follow-up code changes, the final tree was rerun against the full repository
-validation stack:
+The original latency follow-up was verified against the full repository validation stack:
 
 - `go test ./internal/bot`
 - `go test ./internal/disgovoice`
