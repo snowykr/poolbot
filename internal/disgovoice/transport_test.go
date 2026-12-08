@@ -139,9 +139,6 @@ func TestTransportConnectionPreSignalsSpeakingAndWritesDirectly(t *testing.T) {
 	if err := conn.SendOpusFrame(context.Background(), []byte{0x01, 0x02, 0x03}); err != nil {
 		t.Fatalf("SendOpusFrame returned error: %v", err)
 	}
-	if pending := conn.PendingOpusFrames(); pending != 0 {
-		t.Fatalf("expected no pending frames for direct-write transport, got %d", pending)
-	}
 	flags := conn.conn.(*stubDisgoConn).speakingFlags()
 	if len(flags) < 1 || flags[0] != disgovoice.SpeakingFlagMicrophone {
 		t.Fatalf("expected speaking start flag, got %v", flags)

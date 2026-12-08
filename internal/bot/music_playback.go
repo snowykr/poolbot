@@ -171,18 +171,14 @@ func sendMusicOggOpus(ctx context.Context, conn voiceConnection, opusStream io.R
 	scheduler := musicOpusFrameScheduler{wait: currentMusicPlaybackFrameWait()}
 	sentPackets := 0
 	speaking := false
-	handlesOwnSpeaking := false
-	if managedConn, ok := conn.(internalSpeakingVoiceConnection); ok && managedConn.HandlesOwnSpeaking() {
-		handlesOwnSpeaking = true
-	}
 	defer func() {
-		if speaking && !handlesOwnSpeaking {
+		if speaking {
 			_ = conn.Speaking(false)
 		}
 	}()
 
 	for _, packet := range initialPackets {
-		sent, err := sendMusicOpusPacket(ctx, conn, packet, sentPackets, handlesOwnSpeaking, &speaking, &scheduler)
+		sent, err := sendMusicOpusPacket(ctx, conn, packet, sentPackets, &speaking, &scheduler)
 		if err != nil {
 			return musicRecoverablePlaybackError(ctx, sentPackets, err)
 		}
@@ -191,7 +187,7 @@ func sendMusicOggOpus(ctx context.Context, conn voiceConnection, opusStream io.R
 		}
 	}
 	for packet := range packetStream {
-		sent, err := sendMusicOpusPacket(ctx, conn, packet, sentPackets, handlesOwnSpeaking, &speaking, &scheduler)
+		sent, err := sendMusicOpusPacket(ctx, conn, packet, sentPackets, &speaking, &scheduler)
 		if err != nil {
 			return musicRecoverablePlaybackError(ctx, sentPackets, err)
 		}
@@ -279,7 +275,7 @@ func collectInitialMusicOpusPackets(ctx context.Context, packetStream <-chan []b
 	return packets, nil
 }
 
-func sendMusicOpusPacket(ctx context.Context, conn voiceConnection, packet []byte, sentPackets int, handlesOwnSpeaking bool, speaking *bool, scheduler *musicOpusFrameScheduler) (bool, error) {
+func sendMusicOpusPacket(ctx context.Context, conn voiceConnection, packet []byte, sentPackets int, speaking *bool, scheduler *musicOpusFrameScheduler) (bool, error) {
 	if isOggOpusHeaderPacket(packet) {
 		return false, nil
 	}
@@ -294,7 +290,7 @@ func sendMusicOpusPacket(ctx context.Context, conn voiceConnection, packet []byt
 			return false, err
 		}
 	}
-	if sentPackets == 0 && !handlesOwnSpeaking {
+	if sentPackets == 0 {
 		if err := conn.Speaking(true); err != nil {
 			message := "event=%q action=%q outcome=%q packet_index=%q"
 			args := []interface{}{"music_playback", "speaking", "failure", fmt.Sprintf("%d", sentPackets)}
@@ -310,9 +306,6 @@ func sendMusicOpusPacket(ctx context.Context, conn voiceConnection, packet []byt
 		message, args = appendMusicPlaybackOperatorErrorFields(message, args, err, "send_opus")
 		logger.Warn(message, args...)
 		return false, fmt.Errorf("send music opus packet %d: %w", sentPackets, err)
-	}
-	if sentPackets == 0 {
-		*speaking = true
 	}
 	if scheduler != nil {
 		scheduler.MarkSent()

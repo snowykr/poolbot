@@ -10,10 +10,6 @@ import (
 	"poolbot/internal/logger"
 )
 
-func (c *transportConnection) PendingOpusFrames() int {
-	return 0
-}
-
 func (c *transportConnection) ForcePreSignalTTSPlaybackSpeaking() bool {
 	return true
 }

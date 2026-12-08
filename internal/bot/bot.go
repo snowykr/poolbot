@@ -73,6 +73,7 @@ type CleanupTask struct {
 	cancel     context.CancelFunc
 
 	armedFromPersistedActivity bool
+	stopSequence               uint64 // guarded by Bot.cleanupTasksMux
 }
 
 type inactiveStartupRestoreSnapshot struct {
@@ -5687,10 +5688,24 @@ func (b *Bot) backgroundContext() context.Context {
 	return context.Background()
 }
 
+func (b *Bot) getInactiveCleanupChannelConfig(ctx context.Context, guildID, channelID string) (*models.Channel, error) {
+	if b.getInactiveCleanupChannelConfigFn != nil {
+		return b.getInactiveCleanupChannelConfigFn(ctx, guildID, channelID)
+	}
+	if b.getChannelConfigFn == nil && b.db != nil {
+		return b.db.GetChannelConfigContext(ctx, guildID, channelID)
+	}
+	return b.getChannelConfig(guildID, channelID)
+}
+
 func (b *Bot) currentInactiveSnapshotConfig(guildID, channelID string, snapshotInterval int, snapshotLastActivity *time.Time, snapshotGeneration int64) (*models.Channel, bool, error) {
+	return b.currentInactiveSnapshotConfigContext(context.Background(), guildID, channelID, snapshotInterval, snapshotLastActivity, snapshotGeneration)
+}
+
+func (b *Bot) currentInactiveSnapshotConfigContext(ctx context.Context, guildID, channelID string, snapshotInterval int, snapshotLastActivity *time.Time, snapshotGeneration int64) (*models.Channel, bool, error) {
 	snapshotGeneration = normalizeInactiveCleanupGeneration(snapshotGeneration)
 
-	config, err := b.getChannelConfig(guildID, channelID)
+	config, err := b.getInactiveCleanupChannelConfig(ctx, guildID, channelID)
 	if err != nil {
 		return nil, false, fmt.Errorf("failed to get channel config for inactive snapshot validation: %w", err)
 	}
