@@ -22,9 +22,17 @@ import (
 	"poolbot/internal/models"
 )
 
-func TestInactiveGatewayActivitySkipsFailedPreflightWithoutDroppingReceipt(t *testing.T) {
-	for _, firstContent := range []string{"ordinary text", "https://youtu.be/first"} {
-		t.Run(firstContent, func(t *testing.T) {
+func TestInactiveGatewayActivityAbandonsRoutingWithoutDroppingReceipt(t *testing.T) {
+	for _, tc := range []struct {
+		name, firstContent string
+		failureRead        int32 // Zero means the timer ensure fails.
+	}{
+		{"ordinary-preflight", "ordinary text", 1},
+		{"url-preflight", "https://youtu.be/first", 1},
+		{"inactive-persistence", "https://youtu.be/first", 2},
+		{"timer-ensure", "https://youtu.be/first", 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				b := newTestBot()
 				defer b.Stop()
@@ -40,13 +48,22 @@ func TestInactiveGatewayActivitySkipsFailedPreflightWithoutDroppingReceipt(t *te
 				timer := &models.Channel{GuildID: "321", ChannelID: "654", Enabled: true, Option: CleanupModeTimer,
 					Interval: 60, PolicyRevision: 7, ConfigGeneration: 3}
 				var firstReads atomic.Int32
+				readsBeforeRetry := max(int32(1), tc.failureRead)
 				b.getInactiveCleanupChannelConfigFn = func(_ context.Context, _, channel string) (*models.Channel, error) {
 					if channel == "654" {
-						if firstReads.Add(1) == 1 {
+						attempt := firstReads.Add(1)
+						if attempt == tc.failureRead {
 							<-blocked
 							return nil, errors.New("temporary policy read failure")
 						}
-						<-retry
+						if tc.failureRead == 2 && attempt == 1 {
+							inactive := *timer
+							inactive.Option = CleanupModeInactive
+							return &inactive, nil
+						}
+						if attempt > readsBeforeRetry {
+							<-retry
+						}
 						return timer, nil
 					}
 					return nil, nil
@@ -54,15 +71,19 @@ func TestInactiveGatewayActivitySkipsFailedPreflightWithoutDroppingReceipt(t *te
 				exactIDs := make(chan string, 4)
 				b.ensureTimerRecoveryExpiryFn = func(_ context.Context, expiry *models.MessageExpiry, _ int, _ timerQueueRecoveryScope) (bool, error) {
 					exactIDs <- expiry.MessageID
+					if tc.failureRead == 0 && firstReads.Load() == 1 {
+						<-blocked
+						return false, errors.New("temporary timer ensure failure")
+					}
 					return true, nil
 				}
 				routed := recordInactiveGatewayRouting(b)
-				urlFirst := firstContent != "ordinary text"
+				urlFirst := tc.firstContent != "ordinary text"
 
-				first := post(321, 654, 987, 111, false, firstContent)
+				first := post(321, 654, 987, 111, false, tc.firstContent)
 				synctest.Wait()
 				requireOrdinaryPanelGatewayReturned(t, first)
-				if firstReads.Load() != 1 || fence.snapshot("654").pending != 1 {
+				if firstReads.Load() != readsBeforeRetry || fence.snapshot("654").pending != 1 {
 					t.Fatal("the first gateway receipt did not remain pending during its policy read")
 				}
 				if urlFirst {
@@ -86,7 +107,7 @@ func TestInactiveGatewayActivitySkipsFailedPreflightWithoutDroppingReceipt(t *te
 
 				release()
 				synctest.Wait()
-				if firstReads.Load() != 1 || fence.snapshot("654").pending != 1 {
+				if firstReads.Load() != readsBeforeRetry || fence.snapshot("654").pending != 1 {
 					t.Fatal("a transient SQL failure released the receipt before retry")
 				}
 				wantSame := []string{"tts:321", "panel:321", "tts:321"}
@@ -98,14 +119,23 @@ func TestInactiveGatewayActivitySkipsFailedPreflightWithoutDroppingReceipt(t *te
 
 				time.Sleep(computeTimerRetryDelay(0))
 				synctest.Wait()
-				if firstReads.Load() != 2 || fence.snapshot("654").pending != 1 {
+				if firstReads.Load() != readsBeforeRetry+1 || fence.snapshot("654").pending != 1 {
 					t.Fatal("the original receipt did not remain actionable after skipping routing")
 				}
 				releaseRetry()
 				synctest.Wait()
 				requireInactiveGatewayRoutes(t, routed, nil)
-				if len(exactIDs) != 1 || <-exactIDs != "987" || firstReads.Load() != 3 || !fence.snapshot("654").clean() {
+				wantAttempts := 1
+				if tc.failureRead == 0 {
+					wantAttempts++
+				}
+				if len(exactIDs) != wantAttempts || firstReads.Load() != readsBeforeRetry+2 || !fence.snapshot("654").clean() {
 					t.Fatal("the retry did not settle the original receipt")
+				}
+				for range wantAttempts {
+					if id := <-exactIDs; id != "987" {
+						t.Fatalf("timer ensure used message %s, want original 987", id)
+					}
 				}
 				requireInactiveGatewayQueueIdle(t, b)
 				requireMusicCapacity(t, b, 0, 0, 0)
