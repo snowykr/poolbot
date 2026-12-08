@@ -5,10 +5,8 @@ import (
 	"errors"
 	"io"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
-	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -89,29 +87,23 @@ func TestMusicDownloadSpoolCloseIgnoresInterruptedDownload(t *testing.T) {
 }
 
 func TestPlayMusicTrackFailsWhenYtDlpFailsAfterPlaybackStarted(t *testing.T) {
-	if _, err := exec.LookPath("ffmpeg"); err != nil {
-		t.Skip("ffmpeg is required for music playback integration")
-	}
 	tempDir := t.TempDir()
 	wavPath := filepath.Join(tempDir, "input.wav")
-	generate := exec.Command("ffmpeg",
-		"-hide_banner",
-		"-loglevel", "error",
-		"-f", "lavfi",
-		"-i", "sine=frequency=440:duration=30",
-		"-ar", "48000",
-		"-ac", "2",
-		wavPath,
-	)
-	if output, err := generate.CombinedOutput(); err != nil {
-		t.Fatalf("generate wav: %v output=%s", err, output)
-	}
+	writeMusicPlaybackTestWAV(t, wavPath, "sine=frequency=440:duration=30")
 	failGate := filepath.Join(tempDir, "fail-gate")
 	if err := syscall.Mkfifo(failGate, 0o600); err != nil {
 		t.Skipf("named pipes are unavailable: %v", err)
 	}
+	// Keep both ends open so the test can signal the source without blocking
+	// on the child reaching its FIFO read after writing the WAV.
+	gate, err := os.OpenFile(failGate, os.O_RDWR, 0)
+	if err != nil {
+		t.Fatalf("open yt-dlp fail gate: %v", err)
+	}
+	defer gate.Close()
+
 	fakeYtDlp := filepath.Join(tempDir, "yt-dlp")
-	script := "#!/bin/sh\ncat \"$POOLBOT_TEST_WAV\"\nread _ < \"$POOLBOT_TEST_FAIL_GATE\"\necho 'ERROR: HTTP Error 403' >&2\nexit 1\n"
+	script := "#!/bin/sh\n/bin/cat \"$POOLBOT_TEST_WAV\" || exit 1\nread -r _ < \"$POOLBOT_TEST_FAIL_GATE\"\necho 'ERROR: HTTP Error 403' >&2\nexit 1\n"
 	if err := os.WriteFile(fakeYtDlp, []byte(script), 0o755); err != nil {
 		t.Fatalf("write fake yt-dlp: %v", err)
 	}
@@ -120,38 +112,39 @@ func TestPlayMusicTrackFailsWhenYtDlpFailsAfterPlaybackStarted(t *testing.T) {
 	t.Setenv("POOLBOT_TEST_FAIL_GATE", failGate)
 	t.Setenv("YTDLP_PROXY", "")
 
-	var openFailGate sync.Once
-	conn := &recordingMusicVoiceConnection{
-		guildID:           "guild-1",
-		channelID:         "voice-1",
-		cancelAfterFrames: 1,
-		cancel: func() {
-			openFailGate.Do(func() {
-				gate, err := os.OpenFile(failGate, os.O_WRONLY, 0)
-				if err != nil {
-					t.Errorf("open yt-dlp fail gate: %v", err)
-					return
-				}
-				_ = gate.Close()
-			})
-		},
+	releaseFirstFrame := make(chan struct{})
+	conn := &gatedMusicPlaybackConnection{
+		recordingMusicVoiceConnection: &recordingMusicVoiceConnection{guildID: "guild-1", channelID: "voice-1"},
+		firstFrame:                    make(chan struct{}),
+		releaseFirstFrame:             releaseFirstFrame,
 	}
-	b := &Bot{newMusicVoiceAdapterFn: func() voiceAdapter {
-		return &recordingMusicVoiceAdapter{conn: conn}
-	}}
-	reset := setMusicPlaybackFrameWaitForTest(func(context.Context, time.Duration) error { return nil })
-	defer reset()
+	adapter := &recordingMusicVoiceAdapter{conn: conn}
+	b := &Bot{newMusicVoiceAdapterFn: func() voiceAdapter { return adapter }}
+	t.Cleanup(setMusicPlaybackFrameWaitForTest(func(context.Context, time.Duration) error { return nil }))
+	manager, results := newObservedManagedMusicPlayback(t, b)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	err := b.playMusicTrack(ctx, music.Track{
+	track := music.Track{
 		GuildID:        "guild-1",
 		VoiceChannelID: "voice-1",
 		URL:            "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
-	})
+	}
+	enqueueManagedMusicTestTrack(ctx, t, manager, track)
+	waitForManagedMusicFirstFrame(ctx, t, conn.firstFrame)
+	if _, err := io.WriteString(gate, "fail\n"); err != nil {
+		t.Fatalf("release yt-dlp fail gate: %v", err)
+	}
+	close(releaseFirstFrame)
 
+	err = waitForManagedMusicPlaybackResult(ctx, t, results)
 	assertMusicDownloadSourceFailure(t, err)
-	if len(conn.frames) == 0 {
-		t.Fatal("expected the downloaded part of the track to be played before the failure was reported")
+	if !strings.Contains(err.Error(), "close music download spool") {
+		t.Fatalf("expected the player's close to report the source failure, got %v", err)
+	}
+	waitForManagedMusicPlaybackIdle(ctx, t, manager, track.GuildID)
+	assertManagedMusicAudioFrames(t, conn.frames)
+	if adapter.joinCalls != 1 || conn.disconnectCalls != 1 {
+		t.Fatalf("joins/disconnects after source failure = %d/%d, want 1/1", adapter.joinCalls, conn.disconnectCalls)
 	}
 }
