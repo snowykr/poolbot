@@ -3536,7 +3536,9 @@ func TestHandleDeleteCommandReportsChannelLookupFailure(t *testing.T) {
 	invokeDeleteCommand(b, i, []*discordApplicationCommandDataOption{
 		newChannelOption("채널", "channel-1"),
 		newStringOption("옵션", "타이머 삭제"),
+		newStringOption("시간", "10분"),
 	})
+	waitForBackgroundWork(t, b)
 
 	if deferredCalls != 1 {
 		t.Fatalf("expected 1 deferred response, got %d", deferredCalls)
@@ -3628,6 +3630,7 @@ func TestHandleDeleteCommandRoutesDiscordPeriodicOptionToInactiveCleanup(t *test
 		newStringOption("옵션", discordDeleteOptionPeriodic),
 		newStringOption("시간", "10분"),
 	})
+	waitForBackgroundWork(t, b)
 
 	if deferredCalls != 1 {
 		t.Fatalf("expected 1 deferred response, got %d", deferredCalls)
