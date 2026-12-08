@@ -82,13 +82,16 @@ func TestInactiveActivityRetirementSurvivesSetupAcknowledgementOrdering(t *testi
 				defer b.Stop()
 				f := newInactiveActivityFence(1, 1)
 				b.inactiveActivity = f
-				f.finishRegistration()
+				if mode != "later-unknown-write" {
+					f.finishRegistration()
+				}
 				row := models.Channel{GuildID: "g", ChannelID: "target", PolicyRevision: 12}
 				intent := f.beginInactivePolicyIntent(row.GuildID, row.ChannelID, 0)
 				if intent == nil {
 					t.Fatal("setup intent was refused")
 				}
 				intent.commitRevision = row.PolicyRevision
+				intentCell := intent.cell
 				b.getInactiveCleanupChannelConfigFn = func(context.Context, string, string) (*models.Channel, error) { return nil, nil }
 				b.removeInactivePolicyIfCurrentFn = func(context.Context, models.Channel) (bool, error) {
 					if mode == "setup-first" {
@@ -105,15 +108,27 @@ func TestInactiveActivityRetirementSurvivesSetupAcknowledgementOrdering(t *testi
 				case "lost-acknowledgement", "later-unknown-write":
 					b.finishCleanupPolicyIntent(intent, inactiveActivityPolicyAmbiguous, false)
 					if mode == "later-unknown-write" {
+						// Stage both writes before recovery can retire the old cell.
 						later := f.beginInactivePolicyIntent(row.GuildID, row.ChannelID, 0)
+						if later == nil || later.cell != intentCell {
+							t.Fatal("later setup did not reuse the cell with the retirement receipt")
+						}
 						b.finishCleanupPolicyIntent(later, inactiveActivityPolicyAmbiguous, false)
+						f.finishRegistration()
+						b.signalInactiveActivityRecovery()
 					}
 				}
 				synctest.Wait()
 				witness := f.snapshot(row.ChannelID)
 				if mode == "later-unknown-write" {
-					if witness.retired == nil || !witness.policyTransition {
-						t.Fatal("the old receipt covered a later unproven write")
+					if witness.cell != intentCell || witness.retired == nil || !witness.retired.acknowledged || witness.retired.revision != row.PolicyRevision || !witness.policyTransition {
+						t.Fatalf("the old receipt covered a later unproven write: %+v", witness)
+					}
+					f.mu.Lock()
+					uncertainty, retryAt := intentCell.policyUncertain, intentCell.retryDirtyAt
+					f.mu.Unlock()
+					if uncertainty == nil || !uncertainty.matchesReceipt(row.PolicyRevision) || !uncertainty.afterReceipt.unconditional || retryAt.IsZero() {
+						t.Fatalf("recovery must defer the later unproven write: uncertainty=%+v retry=%v", uncertainty, retryAt)
 					}
 				} else if witness.cell != nil {
 					t.Fatalf("the exact delete did not settle its own policy: %+v", witness)
