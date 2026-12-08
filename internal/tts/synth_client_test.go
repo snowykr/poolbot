@@ -57,24 +57,66 @@ func TestHTTPStatusErrorRejectsUnknownBodyCode(t *testing.T) {
 }
 
 func TestSynthClientWaitReadyPollsUntilReady(t *testing.T) {
-	var gotPath string
-	client := NewSynthClient("http://tts-server.local", time.Second, &sequenceHTTPClient{
-		onRequest: func(req *http.Request) {
-			gotPath = req.URL.RequestURI()
-		},
-		responses: []*http.Response{
-			newHTTPResponse(http.StatusServiceUnavailable, `{"status":"loading"}`),
-			newHTTPResponse(http.StatusOK, `{"status":"ready"}`),
-		},
-	})
-	client.pollInterval = time.Millisecond
+	synctest.Test(t, func(t *testing.T) {
+		const pollInterval = time.Millisecond
+		const wantURI = "/readyz?voice_key=" + VoiceKeyGTTSKo
+		var mu sync.Mutex
+		var uris []string
+		probeURIs := func() []string {
+			mu.Lock()
+			defer mu.Unlock()
+			return append([]string(nil), uris...)
+		}
+		client := NewSynthClient("http://tts-server.local", time.Second, &sequenceHTTPClient{
+			onRequest: func(req *http.Request) {
+				mu.Lock()
+				uris = append(uris, req.URL.RequestURI())
+				mu.Unlock()
+			},
+			responses: []*http.Response{
+				newHTTPResponse(http.StatusServiceUnavailable, `{"status":"loading"}`),
+				newHTTPResponse(http.StatusOK, `{"status":"ready"}`),
+			},
+		})
+		client.pollInterval = pollInterval
 
-	if err := client.WaitReady(context.Background(), VoiceKeyGTTSKo); err != nil {
-		t.Fatalf("WaitReady returned error: %v", err)
-	}
-	if gotPath != "/readyz?voice_key="+VoiceKeyGTTSKo {
-		t.Fatalf("unexpected ready path: %s", gotPath)
-	}
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		result := make(chan error, 1)
+		go func() {
+			result <- client.WaitReady(ctx, VoiceKeyGTTSKo)
+		}()
+
+		synctest.Wait()
+		if gotURIs := probeURIs(); len(gotURIs) != 1 || gotURIs[0] != wantURI {
+			t.Fatalf("expected one immediate readiness probe, got %q", gotURIs)
+		}
+
+		time.Sleep(pollInterval - time.Nanosecond)
+		synctest.Wait()
+		if gotURIs := probeURIs(); len(gotURIs) != 1 || gotURIs[0] != wantURI {
+			t.Fatalf("expected no retry before the first poll tick, got %q", gotURIs)
+		}
+		select {
+		case err := <-result:
+			t.Fatalf("WaitReady returned before the first poll tick: %v", err)
+		default:
+		}
+
+		time.Sleep(time.Nanosecond)
+		synctest.Wait()
+		if gotURIs := probeURIs(); len(gotURIs) != 2 || gotURIs[0] != wantURI || gotURIs[1] != wantURI {
+			t.Fatalf("at the first poll tick, expected two readiness probes to %q, got %q", wantURI, gotURIs)
+		}
+		select {
+		case err := <-result:
+			if err != nil {
+				t.Fatalf("WaitReady returned error: %v", err)
+			}
+		default:
+			t.Fatal("WaitReady did not return at the first poll tick")
+		}
+	})
 }
 
 func TestSynthClientWaitReadyTimesOutAsNotReady(t *testing.T) {
