@@ -1322,7 +1322,7 @@ func TestRunTTSPlaybackJobKeepsSessionConnectedAfterFFmpegFailure(t *testing.T) 
 }
 
 func TestRunTTSPlaybackJobClearsSessionWhenFirstPacketSendTimesOut(t *testing.T) {
-	conn := &playbackInternalSpeakingConnection{playbackVoiceConnection: playbackVoiceConnection{guildID: "guild-1", channelID: "voice-1"}}
+	conn := &playbackVoiceConnection{guildID: "guild-1", channelID: "voice-1"}
 	conn.sendFrameFn = func(ctx context.Context, frame []byte) error {
 		<-ctx.Done()
 		return ctx.Err()
@@ -1347,8 +1347,8 @@ func TestRunTTSPlaybackJobClearsSessionWhenFirstPacketSendTimesOut(t *testing.T)
 	if len(frames) != 0 {
 		t.Fatalf("expected timed out first send to avoid enqueuing frames, got %d", len(frames))
 	}
-	if len(speakingStates) != 0 {
-		t.Fatalf("expected no explicit speaking toggles for internal-speaking connection, got %v", speakingStates)
+	if len(speakingStates) != 2 || !speakingStates[0] || speakingStates[1] {
+		t.Fatalf("expected one speaking start and stop on first-send timeout, got %v", speakingStates)
 	}
 }
 
@@ -1670,7 +1670,7 @@ func TestTTSPlaybackSpeakingCycleFinalizerStopsWithoutTerminalFramesWhenAlreadyC
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	speakingEnabled := true
-	connectionReusable, err := finalizeTTSPlaybackSpeakingCycle(ctx, conn, &speakingEnabled, false)
+	connectionReusable, err := finalizeTTSPlaybackSpeakingCycle(ctx, conn, &speakingEnabled)
 	if err != nil {
 		t.Fatalf("finalizeTTSPlaybackSpeakingCycle returned error: %v", err)
 	}
@@ -1709,7 +1709,7 @@ func TestTTSPlaybackSpeakingCycleFinalizerSendsFivePacedTerminalSilenceFramesBef
 	})
 
 	speakingEnabled := true
-	connectionReusable, err := finalizeTTSPlaybackSpeakingCycle(context.Background(), conn, &speakingEnabled, false)
+	connectionReusable, err := finalizeTTSPlaybackSpeakingCycle(context.Background(), conn, &speakingEnabled)
 	if err != nil {
 		t.Fatalf("finalizeTTSPlaybackSpeakingCycle returned error: %v", err)
 	}
@@ -1741,7 +1741,7 @@ func TestTTSPlaybackSpeakingCycleFinalizerStopFailureMarksConnectionNotReusable(
 	}}
 
 	speakingEnabled := true
-	connectionReusable, err := finalizeTTSPlaybackSpeakingCycle(context.Background(), conn, &speakingEnabled, false)
+	connectionReusable, err := finalizeTTSPlaybackSpeakingCycle(context.Background(), conn, &speakingEnabled)
 	if !stdErrors.Is(err, errTTSPlaybackSpeakStopFailed) {
 		t.Fatalf("expected stop failure sentinel, got %v", err)
 	}
@@ -1768,7 +1768,7 @@ func TestTTSPlaybackSpeakingCycleFinalizerTerminalSilenceFailureMarksConnectionN
 	})
 
 	speakingEnabled := true
-	connectionReusable, err := finalizeTTSPlaybackSpeakingCycle(context.Background(), conn, &speakingEnabled, false)
+	connectionReusable, err := finalizeTTSPlaybackSpeakingCycle(context.Background(), conn, &speakingEnabled)
 	if !stdErrors.Is(err, errTTSPlaybackSpeakStopFailed) {
 		t.Fatalf("expected terminal silence failure sentinel, got %v", err)
 	}
@@ -4038,14 +4038,6 @@ func (c *playbackVoiceConnection) snapshot() ([][]byte, []bool, int) {
 func (c *playbackVoiceConnection) disconnectCount() int {
 	_, _, disconnectCalls := c.snapshot()
 	return disconnectCalls
-}
-
-type playbackInternalSpeakingConnection struct {
-	playbackVoiceConnection
-}
-
-func (c *playbackInternalSpeakingConnection) HandlesOwnSpeaking() bool {
-	return true
 }
 
 func playbackProofCommandContext(t *testing.T) func(context.Context, string, ...string) *exec.Cmd {

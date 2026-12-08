@@ -25,10 +25,6 @@ type voiceConnection interface {
 	Disconnect() error
 }
 
-type internalSpeakingVoiceConnection interface {
-	HandlesOwnSpeaking() bool
-}
-
 type disgoWrappedVoiceConnection struct {
 	inner disgovoice.Connection
 }
@@ -96,13 +92,6 @@ func (c *disgoWrappedVoiceConnection) Disconnect() error {
 		return nil
 	}
 	return c.inner.Disconnect()
-}
-
-func (c *disgoWrappedVoiceConnection) PendingOpusFrames() int {
-	if c == nil || c.inner == nil {
-		return 0
-	}
-	return c.inner.PendingOpusFrames()
 }
 
 func (c *disgoWrappedVoiceConnection) ForcePreSignalTTSPlaybackSpeaking() bool {
