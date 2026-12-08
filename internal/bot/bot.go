@@ -18,7 +18,6 @@ import (
 	"poolbot/internal/config"
 	"poolbot/internal/database"
 	"poolbot/internal/disgovoice"
-	"poolbot/internal/errors"
 	"poolbot/internal/logger"
 	"poolbot/internal/models"
 )
@@ -798,21 +797,19 @@ func (b *Bot) loadPersistentData() error {
 			continue
 		}
 
-		if normalizedMode == CleanupModeInactive {
-			if ch.PermissionSuspendedAt != nil {
-				continue
-			}
-			// Exact retirement can outlive the lookup that authorized it. Keep
-			// both under the tracked restore, off the startup load path.
-			if ch.LastActivity == nil || ch.DeniedRetryAt != nil || b.usesExactInactivePolicyRetirement() {
-				b.launchInactiveStartupRestoreSnapshot(ch.GuildID, ch.ChannelID, newInactiveStartupRestoreSnapshot(ch))
-				continue
-			}
-		}
-
 		if normalizedMode == CleanupModeTimer {
 			b.launchTimerStartupRestore(ch.GuildID, ch.ChannelID, 0)
 			logger.Info("Channel loaded: ID=%s, mode: %s, interval: %s (scheduled expiry queue recovery)", ch.ChannelID, normalizedMode, formatIntervalForLog(ch.Interval))
+			continue
+		}
+
+		if ch.PermissionSuspendedAt != nil {
+			continue
+		}
+		// Exact retirement can outlive the lookup that authorized it. Keep
+		// both under the tracked restore, off the startup load path.
+		if ch.LastActivity == nil || ch.DeniedRetryAt != nil || b.usesExactInactivePolicyRetirement() {
+			b.launchInactiveStartupRestoreSnapshot(ch.GuildID, ch.ChannelID, newInactiveStartupRestoreSnapshot(ch))
 			continue
 		}
 
@@ -844,46 +841,21 @@ func (b *Bot) loadPersistentData() error {
 			continue
 		}
 
-		if normalizedMode == CleanupModeInactive {
-			started := false
-			restoreErr := error(nil)
-			if ch.LastActivity != nil {
-				var matches bool
-				var config *models.Channel
-				config, matches, restoreErr = b.currentInactiveSnapshotConfigForPolicy(ctx, channel.GuildID, channel.ID, ch.Interval, ch.LastActivity, ch.ConfigGeneration, ch.PolicyRevision)
-				if interrupted := persistentDataLoadInterrupted(ctx); interrupted != nil {
-					return interrupted
-				}
-				if restoreErr == nil && matches {
-					started = b.restoreInactiveCleanupRuntimeIfMissingForPolicy(ctx, channel, config.Interval, config.LastActivity, config.ConfigGeneration, config.PolicyRevision)
-				}
-			}
-			if restoreErr != nil {
-				logger.Warn("Failed to validate inactive cleanup startup restore for channel %s, scheduling retry: %v", ch.ChannelID, restoreErr)
-				b.launchInactiveStartupRestoreSnapshot(ch.GuildID, ch.ChannelID, newInactiveStartupRestoreSnapshot(ch))
-				continue
-			}
-			if started {
-				logger.Info("Channel loaded: %s (ID: %s), mode: %s, interval: %s", channel.Name, ch.ChannelID, normalizedMode, formatIntervalForLog(ch.Interval))
-			}
+		if ch.LastActivity == nil {
 			continue
 		}
-
-		var startErr error
-		switch normalizedMode {
-		case CleanupModeInactive:
-			startErr = b.dispatchInactiveCleanupWorkerTarget(channel, ch.Interval, ch.LastActivity)
-		case CleanupModeTimer:
-			startErr = nil
-		default:
-			startErr = fmt.Errorf("unknown cleanup mode: %q", normalizedMode)
+		config, matches, restoreErr := b.currentInactiveSnapshotConfigForPolicy(ctx, channel.GuildID, channel.ID, ch.Interval, ch.LastActivity, ch.ConfigGeneration, ch.PolicyRevision)
+		if interrupted := persistentDataLoadInterrupted(ctx); interrupted != nil {
+			return interrupted
 		}
-		if startErr != nil {
-			logger.Error("Failed to start cleanup task for channel %s: %v", channel.Name, startErr)
+		if restoreErr != nil {
+			logger.Warn("Failed to validate inactive cleanup startup restore for channel %s, scheduling retry: %v", ch.ChannelID, restoreErr)
+			b.launchInactiveStartupRestoreSnapshot(ch.GuildID, ch.ChannelID, newInactiveStartupRestoreSnapshot(ch))
 			continue
 		}
-
-		logger.Info("Channel loaded: %s (ID: %s), mode: %s, interval: %s", channel.Name, ch.ChannelID, normalizedMode, formatIntervalForLog(ch.Interval))
+		if matches && b.restoreInactiveCleanupRuntimeIfMissingForPolicy(ctx, channel, config.Interval, config.LastActivity, config.ConfigGeneration, config.PolicyRevision) {
+			logger.Info("Channel loaded: %s (ID: %s), mode: %s, interval: %s", channel.Name, ch.ChannelID, normalizedMode, formatIntervalForLog(ch.Interval))
+		}
 	}
 
 	if err := persistentDataLoadInterrupted(ctx); err != nil {
@@ -5505,32 +5477,6 @@ func shouldPreservePendingTTSRoleGrantOnAddError(err error) bool {
 
 func isDiscordRESTErrorCode(err error, codes ...int) bool {
 	return classifyDiscordAPIError(err).hasCode(codes...)
-}
-
-func (b *Bot) dispatchInactiveCleanupWorkerTarget(channel cleanupChannelTarget, interval int, lastActivity *time.Time) error {
-	if b.startInactiveCleanupWorkerFn != nil {
-		return b.startInactiveCleanupWorkerFn(channel.discordChannel(), interval, lastActivity)
-	}
-
-	config := &models.ChannelConfig{
-		GuildID:      channel.GuildID,
-		ChannelID:    channel.ID,
-		Enabled:      true,
-		Option:       CleanupModeInactive,
-		Interval:     interval,
-		LastActivity: lastActivity,
-	}
-	if err := b.db.UpsertChannelConfig(config); err != nil {
-		dbErr := errors.NewDatabaseQueryError(err, "UpsertChannelConfig")
-		dbErr.Context = map[string]interface{}{
-			"guild_id":   channel.GuildID,
-			"channel_id": channel.ID,
-			"interval":   interval,
-		}
-		return errors.NewTaskStartFailedError(dbErr, channel.ID, channel.GuildID, interval)
-	}
-
-	return b.startInactiveCleanupRuntimeWithGenerationHintTarget(channel, interval, lastActivity, nil, defaultTimerGeneration)
 }
 
 // refreshInactiveLastActivity is reachable only from the nil-fence staging

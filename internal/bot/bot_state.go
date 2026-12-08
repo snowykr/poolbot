@@ -154,7 +154,6 @@ type Bot struct {
 	getChannelFn                                             func(channelID string) (*discordChannel, error)
 	getGuildRolesFn                                          func(guildID string) ([]*discordRole, error)
 	getGuildMemberFn                                         func(guildID, userID string) (*discordMember, error)
-	startInactiveCleanupWorkerFn                             func(channel *discordChannel, interval int, lastActivity *time.Time) error
 	startInactiveCleanupRuntimeFn                            func(channel *discordChannel, interval int, lastActivity *time.Time) error
 	startTimerCleanupWorkerFn                                func(channel *discordChannel, interval int, firstSweepDelay time.Duration) error
 	launchInactiveStartupRestoreFn                           func(guildID, channelID string, interval int, lastActivity *time.Time)
