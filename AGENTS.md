@@ -60,7 +60,7 @@ poolbot/
 - User-facing Discord command names/descriptions are Korean; preserve wording unless the task is product-copy work.
 - Environment defaults live in `.env.example`; Docker overrides `TTS_SYNTH_BASE_URL` to `http://poolbot_tts:8080`.
 - Runtime images run unprivileged (bot uid 1000, sidecar uid 10001) and pin the runtime base image and the uv image as `tag@sha256:<index digest>`; when bumping a tag, re-resolve the digest with `docker buildx imagetools inspect <image>:<tag>`.
-- Structured errors belong in `internal/errors`; use typed helpers and preserve wrapping for `errors.Is` / `errors.As`.
+- Use typed errors where callers distinguish failure kinds, and preserve wrapping for `errors.Is` / `errors.As`.
 
 ## ANTI-PATTERNS
 

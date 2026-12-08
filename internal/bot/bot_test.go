@@ -9299,8 +9299,8 @@ func TestLoadPersistentDataRestoresInactiveRuntimeWithoutPersistenceWrite(t *tes
 	b.getChannelFn = func(channelID string) (*discordChannel, error) {
 		return nil, fmt.Errorf("unexpected API fetch for %s", channelID)
 	}
-	b.startInactiveCleanupWorkerFn = func(*discordChannel, int, *time.Time) error {
-		t.Fatal("startup restore should not use the persistence-writing inactive worker path")
+	b.replaceChannelConfigFn = func(*models.ChannelConfig, time.Time) error {
+		t.Fatal("startup restore should not request cleanup policy replacement")
 		return nil
 	}
 	b.startTimerCleanupWorkerFn = func(*discordChannel, int, time.Duration) error {
@@ -9364,10 +9364,6 @@ func TestLoadPersistentDataDefersSuspendedInactiveRuntimeToMissedActivityRestore
 	b.cleanupWaitFn = func(context.Context, time.Duration) bool {
 		t.Fatal("suspended inactive startup should not schedule restore retries")
 		return false
-	}
-	b.startInactiveCleanupWorkerFn = func(*discordChannel, int, *time.Time) error {
-		t.Fatal("suspended inactive startup should not use inactive worker path")
-		return nil
 	}
 	b.startTimerCleanupWorkerFn = func(*discordChannel, int, time.Duration) error {
 		t.Fatal("suspended inactive startup should not use timer worker path")
@@ -9470,8 +9466,6 @@ func TestOnVoiceStateUpdateSkipsTTSAccessReconcileWhenReconcileDisabled(t *testi
 func TestLoadPersistentDataTimerUsesExpiryWorkerOnly(t *testing.T) {
 	channel := &discordChannel{ID: "channel-2", GuildID: "guild-1", Name: "timer-room"}
 
-	timerStarts := 0
-	inactiveStarts := 0
 	lookupCalls := 0
 	recoveryCalls := 0
 
@@ -9493,13 +9487,11 @@ func TestLoadPersistentDataTimerUsesExpiryWorkerOnly(t *testing.T) {
 		lookupCalls++
 		return nil, fmt.Errorf("unexpected timer API lookup: %s", channelID)
 	}
-	b.startInactiveCleanupWorkerFn = func(*discordChannel, int, *time.Time) error {
-		inactiveStarts++
-		return nil
+	b.afterConditionalCleanupTaskSetFn = func(taskKey string, _ *CleanupTask) {
+		t.Errorf("timer startup should not register a cleanup runtime for %s", taskKey)
 	}
-	b.startTimerCleanupWorkerFn = func(*discordChannel, int, time.Duration) error {
-		timerStarts++
-		return nil
+	b.launchInactiveStartupRestoreFn = func(guildID, channelID string, _ int, _ *time.Time) {
+		t.Fatalf("timer startup should not schedule inactive restore for %s/%s", guildID, channelID)
 	}
 	b.launchTimerStartupRestoreFn = func(guildID, channelID string, firstSweepDelay time.Duration) {
 		recoveryCalls++
@@ -9514,11 +9506,11 @@ func TestLoadPersistentDataTimerUsesExpiryWorkerOnly(t *testing.T) {
 	if err := b.loadPersistentData(); err != nil {
 		t.Fatalf("loadPersistentData returned error: %v", err)
 	}
-	if timerStarts != 0 {
-		t.Fatalf("expected timer startup to skip discord sweep worker, got %d starts", timerStarts)
-	}
-	if inactiveStarts != 0 {
-		t.Fatalf("expected no inactive worker starts, got %d", inactiveStarts)
+	b.cleanupTasksMux.RLock()
+	_, exists := b.cleanupTasks[channel.GuildID+":"+channel.ID]
+	b.cleanupTasksMux.RUnlock()
+	if exists {
+		t.Fatal("timer startup should not leave a Discord sweep task registered")
 	}
 	if lookupCalls != 0 {
 		t.Fatalf("expected timer startup to avoid channel lookup, got %d lookups", lookupCalls)
@@ -10961,9 +10953,8 @@ func TestLoadPersistentDataSkipsInactiveRestoreWhenLiveConfigDivergesFromSnapsho
 			b.getChannelFn = func(channelID string) (*discordChannel, error) {
 				return nil, fmt.Errorf("unexpected API fetch for %s", channelID)
 			}
-			b.startInactiveCleanupWorkerFn = func(*discordChannel, int, *time.Time) error {
-				t.Fatal("stale inactive startup snapshot should not use inactive worker path")
-				return nil
+			b.launchInactiveStartupRestoreFn = func(guildID, channelID string, _ int, _ *time.Time) {
+				t.Fatalf("stale inactive startup snapshot should not schedule a restore for %s/%s", guildID, channelID)
 			}
 
 			if err := b.loadPersistentData(); err != nil {
@@ -10980,7 +10971,7 @@ func TestLoadPersistentDataSkipsInactiveRestoreWhenLiveConfigDivergesFromSnapsho
 	}
 }
 
-func TestLoadPersistentDataRestoresInactiveRuntimeAfterTransientLookupFailure(t *testing.T) {
+func TestLoadPersistentDataSchedulesInactiveRestoreAfterTransientLookupFailure(t *testing.T) {
 	lastActivity := normalizeTimestamp(time.Now())
 	channel := &discordChannel{ID: "inactive-restore", GuildID: "guild-1", Name: "inactive-restore"}
 	lookupCalls := 0
@@ -11027,9 +11018,8 @@ func TestLoadPersistentDataRestoresInactiveRuntimeAfterTransientLookupFailure(t 
 		default:
 		}
 	}
-	b.startInactiveCleanupWorkerFn = func(*discordChannel, int, *time.Time) error {
-		t.Fatal("inactive startup restore retry should not use inactive worker path")
-		return nil
+	b.afterConditionalCleanupTaskSetFn = func(taskKey string, _ *CleanupTask) {
+		t.Errorf("inactive startup should not register a cleanup runtime for %s before a successful lookup", taskKey)
 	}
 
 	if err := b.loadPersistentData(); err != nil {
@@ -11106,10 +11096,6 @@ func TestLoadPersistentDataRetiresTerminalInactiveLookupFailure(t *testing.T) {
 				t.Fatal("terminal inactive lookup failure should not schedule startup restore retries")
 				return false
 			}
-			b.startInactiveCleanupWorkerFn = func(*discordChannel, int, *time.Time) error {
-				t.Fatal("inactive worker should not start when terminal lookup fails")
-				return nil
-			}
 
 			if err := b.loadPersistentData(); err != nil {
 				t.Fatalf("loadPersistentData returned error: %v", err)
@@ -11181,9 +11167,8 @@ func TestLoadPersistentDataSkipsTerminalInactiveRetirementWhenGenerationAdvanced
 		t.Fatal("terminal inactive lookup failure should not schedule startup restore retries")
 		return false
 	}
-	b.startInactiveCleanupWorkerFn = func(*discordChannel, int, *time.Time) error {
-		t.Fatal("inactive worker should not start when terminal lookup fails")
-		return nil
+	b.afterConditionalCleanupTaskSetFn = func(taskKey string, _ *CleanupTask) {
+		t.Errorf("terminal inactive lookup failure should not register a cleanup runtime for %s", taskKey)
 	}
 
 	if err := b.loadPersistentData(); err != nil {
@@ -11255,8 +11240,8 @@ func TestLoadPersistentDataDoesNotRetryInactiveTerminalRetirementErrorsInline(t 
 		t.Fatal("terminal retirement DB errors during initial inactive scan should not retry inline")
 		return false
 	}
-	b.startInactiveCleanupWorkerFn = func(*discordChannel, int, *time.Time) error {
-		t.Fatal("inactive startup restore should not use persistence-writing worker path")
+	b.replaceChannelConfigFn = func(*models.ChannelConfig, time.Time) error {
+		t.Fatal("startup restore should not request cleanup policy replacement")
 		return nil
 	}
 
@@ -11323,10 +11308,6 @@ func TestLoadPersistentDataStopsOnInactiveTerminalRetirementMiss(t *testing.T) {
 		t.Fatal("terminal inactive retirement miss should not schedule startup restore retries")
 		return false
 	}
-	b.startInactiveCleanupWorkerFn = func(*discordChannel, int, *time.Time) error {
-		t.Fatal("inactive worker should not start when terminal lookup retirement misses")
-		return nil
-	}
 
 	if err := b.loadPersistentData(); err != nil {
 		t.Fatalf("loadPersistentData returned error: %v", err)
@@ -11382,10 +11363,6 @@ func TestLoadPersistentDataDoesNotClobberExistingRuntimeDuringInactiveRestore(t 
 		t.Fatal("API lookup should not be needed when cached channel lookup succeeds")
 		return nil, nil
 	}
-	b.startInactiveCleanupWorkerFn = func(*discordChannel, int, *time.Time) error {
-		t.Fatal("inactive startup restore should not use inactive worker path")
-		return nil
-	}
 
 	if err := b.loadPersistentData(); err != nil {
 		t.Fatalf("loadPersistentData returned error: %v", err)
@@ -11417,13 +11394,11 @@ func TestLoadPersistentDataSkipsUnknownMode(t *testing.T) {
 		t.Fatalf("API fetch should not happen for invalid mode %s", channelID)
 		return nil, nil
 	}
-	b.startInactiveCleanupWorkerFn = func(*discordChannel, int, *time.Time) error {
-		t.Fatal("inactive worker should not start for invalid mode")
-		return nil
+	b.launchInactiveStartupRestoreFn = func(guildID, channelID string, _ int, _ *time.Time) {
+		t.Fatalf("invalid mode should not schedule inactive restore for %s/%s", guildID, channelID)
 	}
-	b.startTimerCleanupWorkerFn = func(*discordChannel, int, time.Duration) error {
-		t.Fatal("timer worker should not start for invalid mode")
-		return nil
+	b.launchTimerStartupRestoreFn = func(guildID, channelID string, _ time.Duration) {
+		t.Fatalf("invalid mode should not schedule timer recovery for %s/%s", guildID, channelID)
 	}
 
 	if err := b.loadPersistentData(); err != nil {
@@ -11461,9 +11436,11 @@ func TestLoadPersistentDataSkipsInvalidIntervalBeforeChannelFetch(t *testing.T) 
 				t.Fatalf("API fetch should not happen for %s", channelID)
 				return nil, nil
 			}
-			b.startInactiveCleanupWorkerFn = func(*discordChannel, int, *time.Time) error {
-				t.Fatal("inactive worker should not start for invalid interval")
-				return nil
+			b.launchInactiveStartupRestoreFn = func(guildID, channelID string, _ int, _ *time.Time) {
+				t.Fatalf("invalid interval should not schedule inactive restore for %s/%s", guildID, channelID)
+			}
+			b.launchTimerStartupRestoreFn = func(guildID, channelID string, _ time.Duration) {
+				t.Fatalf("invalid interval should not schedule timer queue recovery for %s/%s", guildID, channelID)
 			}
 			b.startTimerCleanupWorkerFn = func(*discordChannel, int, time.Duration) error {
 				t.Fatal("timer worker should not start for invalid interval")
