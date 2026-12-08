@@ -15313,6 +15313,63 @@ func TestLaunchTimerStartupRestoreCoalescesQueueRecoveryPerChannel(t *testing.T)
 	}
 }
 
+func TestTimerQueueRecoveryScopedRerunYieldsToAlreadyQueuedChannel(t *testing.T) {
+	b := newTestBot()
+	const guildID, hotChannel, otherChannel = "guild-1", "hot", "other"
+	scans := make(chan string, 3)
+	releaseFirst := make(chan struct{})
+	release := sync.OnceFunc(func() { close(releaseFirst) })
+	firstHot := true
+	b.getChannelConfigFn = func(guildID, channelID string) (*models.Channel, error) {
+		return &models.Channel{
+			GuildID:          guildID,
+			ChannelID:        channelID,
+			Enabled:          true,
+			Option:           CleanupModeTimer,
+			Interval:         600,
+			ConfigGeneration: 3,
+			PolicyRevision:   7,
+		}, nil
+	}
+	b.fetchChannelMessagesPageFn = func(channelID, _ string) ([]*discordMessage, error) {
+		scans <- channelID
+		if channelID == hotChannel && firstHot {
+			firstHot = false
+			<-releaseFirst
+		}
+		return nil, nil
+	}
+
+	// Drive the real scheduler with a single worker so scan order reflects queue order.
+	b.timerQueueRecoveryLaunchOnce.Do(func() {})
+	workerDone := make(chan struct{})
+	go func() {
+		defer close(workerDone)
+		b.runTimerQueueRecoveryLaunchWorker()
+	}()
+	t.Cleanup(func() {
+		b.lifecycleCancel()
+		release()
+		requireSignal(t, workerDone, "timer recovery worker shutdown")
+	})
+
+	b.launchTimerStartupRestore(guildID, hotChannel, 0)
+	if got := requireReceive(t, scans, "first timer recovery scan"); got != hotChannel {
+		t.Fatalf("first scan = %q, want %q", got, hotChannel)
+	}
+	b.launchTimerStartupRestore(guildID, otherChannel, 0)
+	b.launchReactivatedTimerRestore(cleanupChannelTarget{GuildID: guildID, ID: hotChannel}, &models.Channel{
+		PolicyRevision: 7, ConfigGeneration: 3,
+	})
+	release()
+
+	for i, want := range []string{otherChannel, hotChannel} {
+		if got := requireReceive(t, scans, "queued timer recovery scan"); got != want {
+			t.Fatalf("scan %d = %q, want %q", i+2, got, want)
+		}
+	}
+}
+
 func TestLaunchTimerStartupRestoreBoundsBlockedLaunchGoroutines(t *testing.T) {
 	const launchCount = 64
 

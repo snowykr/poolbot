@@ -89,7 +89,6 @@ type Connection interface {
 	// ForcePreSignalTTSPlaybackSpeaking reports whether playback must call
 	// Speaking(true) before handing packets to the transport.
 	ForcePreSignalTTSPlaybackSpeaking() bool
-	PendingOpusFrames() int
 	// DelaySpeakingUntilFirstOpusSend reports whether the transport owns the
 	// first Speaking(true) transition immediately before initial Opus egress.
 	DelaySpeakingUntilFirstOpusSend() bool

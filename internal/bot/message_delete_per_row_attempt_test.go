@@ -26,18 +26,25 @@ func TestExpiryWorkerDeletesBotNoticeAfterUserMessageDeleteLacksPermission(t *te
 		return rows, nil
 	}
 	leaseToken := "lease-a"
+	policy := enabledTimerConfig("guild-1", "channel-1")
+	b.getChannelConfigFn = func(string, string) (*models.Channel, error) { return policy, nil }
+	b.recordCleanupPermissionDenialFn = func(_ context.Context, _, _ string, _ int64, _ int, retryAt time.Time) (*models.Channel, error) {
+		updated := *policy
+		updated.DeniedAttempts = 1
+		updated.DeniedRetryAt = &retryAt
+		return &updated, nil
+	}
+	due := now.Add(-2 * time.Second)
 	claimed := []*models.MessageExpiry{
-		{ID: 1, GuildID: "guild-1", ChannelID: "channel-1", MessageID: userMessageID, Source: models.MessageExpirySourceUserMessage, ExpiresAt: now.Add(-2 * time.Second), Attempts: 1, LeaseToken: &leaseToken},
+		{ID: 1, GuildID: "guild-1", ChannelID: "channel-1", MessageID: userMessageID, Source: models.MessageExpirySourceUserMessage, CreatedAt: due.Add(-10 * time.Minute), ExpiresAt: due, ConfigGeneration: 4, Attempts: 1, LeaseToken: &leaseToken},
 		{ID: 2, GuildID: "guild-1", ChannelID: "channel-1", MessageID: noticeID, Source: models.MessageExpirySourceMusicURLNotice, ExpiresAt: now.Add(-time.Second), Attempts: 1, LeaseToken: &leaseToken},
 	}
 	recorded := recordMessageDeletes(b, missingPermissionsError(), map[string]error{userMessageID: missingPermissionsError()})
 
-	var failed, finalized []int64
+	var released, finalized []int64
 	b.markClaimedMessageExpiriesFailedFn = func(_ context.Context, rows []*models.MessageExpiry, _ string) (int64, error) {
-		for _, row := range rows {
-			failed = append(failed, row.ID)
-		}
-		return int64(len(rows)), nil
+		t.Fatalf("expected no permanently failed rows, got %d", len(rows))
+		return 0, nil
 	}
 	b.deleteClaimedMessageExpiriesFn = func(_ context.Context, rows []*models.MessageExpiry) (int64, error) {
 		for _, row := range rows {
@@ -46,8 +53,10 @@ func TestExpiryWorkerDeletesBotNoticeAfterUserMessageDeleteLacksPermission(t *te
 		return int64(len(rows)), nil
 	}
 	b.releaseClaimedMessageExpiriesFn = func(_ context.Context, rows []*models.MessageExpiry, _ time.Duration, _ string) (int64, error) {
-		t.Fatalf("expected no released rows, got %d", len(rows))
-		return 0, nil
+		for _, row := range rows {
+			released = append(released, row.ID)
+		}
+		return int64(len(rows)), nil
 	}
 
 	if err := b.processClaimedMessageExpiries(context.Background(), claimed); err != nil {
@@ -57,8 +66,8 @@ func TestExpiryWorkerDeletesBotNoticeAfterUserMessageDeleteLacksPermission(t *te
 	if want := []string{userMessageID, noticeID}; !reflect.DeepEqual(recorded.singles, want) {
 		t.Fatalf("single delete calls = %v, want %v", recorded.singles, want)
 	}
-	if want := []int64{1}; !reflect.DeepEqual(failed, want) {
-		t.Fatalf("failed rows = %v, want %v", failed, want)
+	if want := []int64{1}; !reflect.DeepEqual(released, want) {
+		t.Fatalf("released rows = %v, want %v", released, want)
 	}
 	if want := []int64{2}; !reflect.DeepEqual(finalized, want) {
 		t.Fatalf("finalized rows = %v, want %v", finalized, want)
@@ -148,7 +157,7 @@ func TestMessageDeleteExecutorReportsUnattemptedRowsForRetryWhenACallerStopsOnMi
 }
 
 func TestInactivePurgeBacksOffAfterOneSingleWhenMessageDeletesLackPermission(t *testing.T) {
-	harness := newInactivePurgeHarness(t)
+	harness, _, _ := newInactivePurgePermissionHarness(t)
 	b := harness.bot
 	firstID := snowflakeID(harness.armedAt.Add(time.Minute))
 	secondID := snowflakeID(harness.armedAt)
@@ -197,11 +206,26 @@ func TestTimerQueueRecoveryRetriesAfterBackoffWhenOverdueDeletesLackPermission(t
 	b := newTestBot()
 	t.Cleanup(b.Stop)
 	b.cleanupNowFn = func() time.Time { return now }
-	b.getChannelConfigFn = func(guildID, channelID string) (*models.Channel, error) {
-		return enabledTimerConfig(guildID, channelID), nil
+	policy := enabledTimerConfig("guild-1", "channel-1")
+	policy.PolicyRevision = 7
+	b.getChannelConfigFn = func(string, string) (*models.Channel, error) {
+		snapshot := *policy
+		return &snapshot, nil
+	}
+	writes, fetches := 0, 0
+	b.recordCleanupPermissionDenialFn = func(_ context.Context, guildID, channelID string, revision int64, attempts int, retryAt time.Time) (*models.Channel, error) {
+		writes++
+		if guildID != policy.GuildID || channelID != policy.ChannelID || revision != policy.PolicyRevision || attempts != 0 || !retryAt.Equal(now.Add(computeTimerRetryDelay(0))) {
+			t.Fatalf("unexpected denial: %s/%s revision=%d attempts=%d retryAt=%v", guildID, channelID, revision, attempts, retryAt)
+		}
+		policy.DeniedAttempts++
+		policy.DeniedRetryAt = &retryAt
+		snapshot := *policy
+		return &snapshot, nil
 	}
 	b.rememberReadyBotUserID("bot-1")
 	b.fetchChannelMessagesPageFn = func(string, string) ([]*discordMessage, error) {
+		fetches++
 		return []*discordMessage{{ID: firstID, Author: &discordUser{ID: "user-1"}}, {ID: secondID, Author: &discordUser{ID: "user-2"}}}, nil
 	}
 	recorded := recordMessageDeletes(b, missingPermissionsError(), map[string]error{firstID: missingPermissionsError(), secondID: missingPermissionsError()})
@@ -214,6 +238,9 @@ func TestTimerQueueRecoveryRetriesAfterBackoffWhenOverdueDeletesLackPermission(t
 
 	if outcome != timerQueueRecoveryRetryAfterBackoff {
 		t.Fatalf("recovery outcome = %v, want a recheck after backoff", outcome)
+	}
+	if outcome := b.runTimerQueueRecovery(context.Background(), "guild-1", "channel-1"); outcome != timerQueueRecoveryRetryAfterBackoff || writes != 1 || fetches != 1 {
+		t.Fatalf("persisted retry hold: outcome=%v writes=%d fetches=%d, want retry with no further Discord call or write", outcome, writes, fetches)
 	}
 	if want := []string{firstID}; !reflect.DeepEqual(recorded.singles, want) {
 		t.Fatalf("single delete calls = %v, want %v", recorded.singles, want)

@@ -10,6 +10,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"poolbot/internal/models"
 	"poolbot/internal/tts"
 )
@@ -22,6 +24,47 @@ const (
 
 // ErrProbeTTSStateChanged reports that live TTS state diverged before probe setup could safely overwrite it.
 var ErrProbeTTSStateChanged = errors.New("probe TTS state changed concurrently")
+
+// ErrCleanupPermissionSuspended reports that a suspended policy must be resumed before replacement.
+var ErrCleanupPermissionSuspended = errors.New("cleanup permission is suspended")
+
+// CleanupPolicyCommitError reports an indeterminate commit of a cleanup policy mutation.
+// PolicyRevision identifies the attempted write, not proof that it committed.
+// An old or absent durable row does not prove rollback.
+type CleanupPolicyCommitError struct {
+	PolicyRevision int64
+	err            error
+}
+
+func (e *CleanupPolicyCommitError) Error() string {
+	return fmt.Sprintf("cleanup policy commit outcome unknown for revision %d: %v", e.PolicyRevision, e.err)
+}
+
+func (e *CleanupPolicyCommitError) Unwrap() error { return e.err }
+
+func commitCleanupPolicy(ctx context.Context, tx *sql.Tx, policyRevision int64) error {
+	if err := ctx.Err(); err != nil {
+		return err // No COMMIT has been attempted.
+	}
+	err := tx.Commit()
+	// Each caller commits at most once, so ErrTxDone here can only be a rollback
+	// by database/sql. pgx also identifies a ROLLBACK response or a failure to send.
+	if err == nil || err == sql.ErrTxDone || errors.Is(err, pgx.ErrTxCommitRollback) || pgconn.SafeToRetry(err) {
+		return err
+	}
+
+	var serverErr *pgconn.PgError
+	if errors.As(err, &serverErr) && serverErr.SeverityUnlocalized == "ERROR" {
+		switch serverErr.Code {
+		case "23502", "23503", "23505", "23514", "23P01", "40001", "40P01":
+			// Integrity checks and explicit serialization/deadlock aborts reject COMMIT.
+			return err
+		}
+	}
+	// pgx can return a bare context.Canceled after sending COMMIT. Neither it
+	// nor an arbitrary server error (e.g. 40003 or connection termination) proves rollback.
+	return &CleanupPolicyCommitError{PolicyRevision: policyRevision, err: err}
+}
 
 func normalizeTrimmedOptionalString(value *string) *string {
 	if value == nil {
@@ -44,40 +87,119 @@ func nullableUTCTimePtr(value sql.NullTime) *time.Time {
 	return &normalized
 }
 
+const channelConfigColumns = `id, guild_id, channel_id, enabled, option, interval, config_generation, policy_revision,
+	denied_attempts, denied_retry_at, permission_suspended_at, last_activity, created_at, updated_at`
+
 // GetChannelConfig returns the stored cleanup configuration for a channel.
 func (d *Database) GetChannelConfig(guildID, channelID string) (*models.Channel, error) {
-	query := `
-		SELECT id, guild_id, channel_id, enabled, option, interval, config_generation, policy_revision, last_activity, created_at, updated_at
-		FROM channels
-		WHERE guild_id = $1 AND channel_id = $2
-	`
+	return d.GetChannelConfigContext(context.Background(), guildID, channelID)
+}
+
+// GetChannelConfigContext reads the stored cleanup configuration with caller cancellation.
+func (d *Database) GetChannelConfigContext(ctx context.Context, guildID, channelID string) (*models.Channel, error) {
+	query := `SELECT ` + channelConfigColumns + ` FROM channels WHERE guild_id = $1 AND channel_id = $2`
 
 	var ch models.Channel
-	var lastActivity sql.NullTime
+	if err := scanChannel(d.db.QueryRowContext(ctx, query, guildID, channelID), &ch); err != nil {
+		if err == sql.ErrNoRows {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("failed to get channel config: %w", err)
+	}
+	return &ch, nil
+}
 
-	err := d.db.QueryRow(query, guildID, channelID).Scan(
-		&ch.ID,
-		&ch.GuildID,
-		&ch.ChannelID,
-		&ch.Enabled,
-		&ch.Option,
-		&ch.Interval,
-		&ch.ConfigGeneration,
-		&ch.PolicyRevision,
-		&lastActivity,
-		&ch.CreatedAt,
-		&ch.UpdatedAt,
-	)
+// RecordCleanupPermissionDenial records one denial against the observed policy and attempt count.
+// It returns the updated channel, or nil on a CAS miss. The final denial suspends the policy instead of scheduling a retry.
+func (d *Database) RecordCleanupPermissionDenial(ctx context.Context, guildID, channelID string, policyRevision int64, observedAttempts int, retryAt time.Time) (*models.Channel, error) {
+	query := `
+		UPDATE channels
+		SET denied_attempts = denied_attempts + 1,
+		    denied_retry_at = CASE WHEN denied_attempts + 1 < $5 THEN $6::timestamptz END,
+		    permission_suspended_at = CASE WHEN denied_attempts + 1 = $5 THEN clock_timestamp() END
+		WHERE guild_id = $1 AND channel_id = $2
+		  AND enabled = true
+		  AND policy_revision = $3
+		  AND denied_attempts = $4
+		  AND denied_attempts < $5
+		  AND permission_suspended_at IS NULL
+		RETURNING ` + channelConfigColumns
 
+	var ch models.Channel
+	err := scanChannel(d.db.QueryRowContext(ctx, query, guildID, channelID, policyRevision, observedAttempts,
+		models.CleanupPermissionDenialLimit, retryAt.UTC()), &ch)
 	if err == sql.ErrNoRows {
 		return nil, nil
 	}
 	if err != nil {
-		return nil, fmt.Errorf("failed to get channel config: %w", err)
+		return nil, fmt.Errorf("failed to record cleanup permission denial: %w", err)
+	}
+	return &ch, nil
+}
+
+// ReactivateCleanupPermissionSuspension clears a suspended policy after the caller verifies permissions.
+// A stale or already resumed policy returns nil. Timer rows still belonging to the policy keep their schedule.
+// An indeterminate commit returns a wrapped *CleanupPolicyCommitError.
+func (d *Database) ReactivateCleanupPermissionSuspension(ctx context.Context, guildID, channelID string, policyRevision int64, now time.Time) (*models.Channel, error) {
+	tx, err := d.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
+	if err != nil {
+		return nil, fmt.Errorf("failed to begin cleanup permission reactivation: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	// Lock the channel before taking the snapshot that will requeue expiries. An enqueue
+	// that already holds a share lock may commit a timer row while this lock is waiting.
+	var channelRowID int64
+	err = tx.QueryRowContext(ctx, `
+		SELECT id
+		FROM channels
+		WHERE guild_id = $1 AND channel_id = $2
+		  AND enabled = true
+		  AND policy_revision = $3
+		  AND permission_suspended_at IS NOT NULL
+		FOR UPDATE
+	`, guildID, channelID, policyRevision).Scan(&channelRowID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("failed to lock suspended cleanup policy: %w", err)
 	}
 
-	ch.LastActivity = nullableUTCTimePtr(lastActivity)
+	query := `
+		WITH reactivated AS (
+			UPDATE channels
+			SET policy_revision = nextval('channels_policy_revision_seq'),
+			    config_generation = config_generation + 1,
+			    denied_attempts = DEFAULT,
+			    denied_retry_at = DEFAULT,
+			    permission_suspended_at = DEFAULT,
+			    last_activity = CASE WHEN LOWER(TRIM(option)) IN ('inactive', 'periodic') THEN $2::timestamptz ELSE last_activity END,
+			    updated_at = CURRENT_TIMESTAMP
+			WHERE id = $1
+			RETURNING ` + channelConfigColumns + `
+		), requeued AS (
+			UPDATE message_expiries
+			SET config_generation = channels.config_generation,
+			    state = 'pending',
+			    lease_token = NULL,
+			    lease_until = NULL,
+			    worker_id = NULL,
+			    updated_at = CURRENT_TIMESTAMP
+			FROM reactivated AS channels
+			WHERE ` + messageExpiryTimerPolicyMatch + `
+			  AND message_expiries.config_generation = channels.config_generation - 1
+			  AND message_expiries.state IN ('pending', 'leased', 'deleting')
+		)
+		SELECT ` + channelConfigColumns + ` FROM reactivated`
 
+	var ch models.Channel
+	if err := scanChannel(tx.QueryRowContext(ctx, query, channelRowID, normalizeLastActivityTimestamp(now)), &ch); err != nil {
+		return nil, fmt.Errorf("failed to reactivate cleanup permission suspension: %w", err)
+	}
+	if err := commitCleanupPolicy(ctx, tx, ch.PolicyRevision); err != nil {
+		return nil, fmt.Errorf("failed to commit cleanup permission reactivation: %w", err)
+	}
 	return &ch, nil
 }
 
@@ -120,6 +242,7 @@ func (d *Database) UpsertChannelConfig(config *models.ChannelConfig) error {
 }
 
 // ReplaceChannelConfig replaces a channel cleanup configuration with normalized values.
+// An indeterminate commit of an enabled replacement returns a wrapped *CleanupPolicyCommitError.
 func (d *Database) ReplaceChannelConfig(ctx context.Context, config *models.ChannelConfig, now time.Time) error {
 	if config == nil {
 		return fmt.Errorf("channel config is nil")
@@ -173,12 +296,16 @@ func (d *Database) ReplaceChannelConfig(ctx context.Context, config *models.Chan
 			interval = excluded.interval,
 			config_generation = channels.config_generation + 1,
 			policy_revision = nextval('channels_policy_revision_seq'),
+			denied_attempts = DEFAULT,
+			denied_retry_at = DEFAULT,
+			permission_suspended_at = DEFAULT,
 			last_activity = excluded.last_activity,
 			updated_at = CURRENT_TIMESTAMP
-		RETURNING config_generation
+		WHERE channels.permission_suspended_at IS NULL
+		RETURNING config_generation, policy_revision
 	`
 
-	var generation int64
+	var generation, policyRevision int64
 	if err := tx.QueryRowContext(ctx, query,
 		config.GuildID,
 		config.ChannelID,
@@ -186,11 +313,14 @@ func (d *Database) ReplaceChannelConfig(ctx context.Context, config *models.Chan
 		option,
 		config.Interval,
 		lastActivity,
-	).Scan(&generation); err != nil {
+	).Scan(&generation, &policyRevision); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrCleanupPermissionSuspended
+		}
 		return fmt.Errorf("failed to replace channel config: %w", err)
 	}
 
-	if err := tx.Commit(); err != nil {
+	if err := commitCleanupPolicy(ctx, tx, policyRevision); err != nil {
 		return fmt.Errorf("commit channel config replacement: %w", err)
 	}
 	config.ConfigGeneration = int64Ptr(generation)
@@ -199,6 +329,7 @@ func (d *Database) ReplaceChannelConfig(ctx context.Context, config *models.Chan
 }
 
 // ReplaceTimerConfigAndRequeueMessageExpiries atomically persists a timer config update and requeues active expiry rows.
+// An indeterminate commit returns a wrapped *CleanupPolicyCommitError.
 func (d *Database) ReplaceTimerConfigAndRequeueMessageExpiries(ctx context.Context, config *models.ChannelConfig) error {
 	if config == nil {
 		return fmt.Errorf("channel config is nil")
@@ -235,12 +366,16 @@ func (d *Database) ReplaceTimerConfigAndRequeueMessageExpiries(ctx context.Conte
 			interval = excluded.interval,
 			config_generation = channels.config_generation + 1,
 			policy_revision = nextval('channels_policy_revision_seq'),
+			denied_attempts = DEFAULT,
+			denied_retry_at = DEFAULT,
+			permission_suspended_at = DEFAULT,
 			last_activity = excluded.last_activity,
 			updated_at = CURRENT_TIMESTAMP
-		RETURNING config_generation
+		WHERE channels.permission_suspended_at IS NULL
+		RETURNING config_generation, policy_revision
 	`
 
-	var generation int64
+	var generation, policyRevision int64
 	if err := tx.QueryRowContext(ctx, query,
 		config.GuildID,
 		config.ChannelID,
@@ -248,7 +383,10 @@ func (d *Database) ReplaceTimerConfigAndRequeueMessageExpiries(ctx context.Conte
 		option,
 		config.Interval,
 		nil,
-	).Scan(&generation); err != nil {
+	).Scan(&generation, &policyRevision); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrCleanupPermissionSuspended
+		}
 		return fmt.Errorf("failed to replace timer config atomically: %w", err)
 	}
 
@@ -276,7 +414,7 @@ func (d *Database) ReplaceTimerConfigAndRequeueMessageExpiries(ctx context.Conte
 		return fmt.Errorf("failed to get atomically requeued rows affected: %w", err)
 	}
 
-	if err := tx.Commit(); err != nil {
+	if err := commitCleanupPolicy(ctx, tx, policyRevision); err != nil {
 		return fmt.Errorf("failed to commit atomic timer config requeue transaction: %w", err)
 	}
 	committed = true
@@ -327,8 +465,16 @@ func (d *Database) RemoveTimerConfigIfMatchesAndInvalidateMessageExpiries(guildI
 	if expectedConfigGeneration < 1 {
 		expectedConfigGeneration = 1
 	}
+	return d.removeTimerConfigIfMatchesAndInvalidateMessageExpiries(context.Background(), guildID, channelID, expectedInterval, expectedConfigGeneration, nil)
+}
 
-	tx, err := d.db.Begin()
+// RemoveTimerPolicyIfMatchesAndInvalidateMessageExpiries also requires the exact policy revision.
+func (d *Database) RemoveTimerPolicyIfMatchesAndInvalidateMessageExpiries(ctx context.Context, guildID, channelID string, expectedInterval int, expectedConfigGeneration, expectedPolicyRevision int64) (bool, error) {
+	return d.removeTimerConfigIfMatchesAndInvalidateMessageExpiries(ctx, guildID, channelID, expectedInterval, expectedConfigGeneration, &expectedPolicyRevision)
+}
+
+func (d *Database) removeTimerConfigIfMatchesAndInvalidateMessageExpiries(ctx context.Context, guildID, channelID string, expectedInterval int, expectedConfigGeneration int64, expectedPolicyRevision *int64) (bool, error) {
+	tx, err := d.db.BeginTx(ctx, nil)
 	if err != nil {
 		return false, fmt.Errorf("failed to begin atomic timer config remove and expiry invalidation transaction: %w", err)
 	}
@@ -339,13 +485,13 @@ func (d *Database) RemoveTimerConfigIfMatchesAndInvalidateMessageExpiries(guildI
 		}
 	}()
 
-	result, err := tx.Exec(
-		`DELETE FROM channels WHERE guild_id = $1 AND channel_id = $2 AND enabled = true AND LOWER(TRIM(option)) = 'timer' AND interval = $3 AND config_generation = $4`,
-		guildID,
-		channelID,
-		expectedInterval,
-		expectedConfigGeneration,
-	)
+	result, err := tx.ExecContext(ctx, `
+		DELETE FROM channels
+		WHERE guild_id = $1 AND channel_id = $2
+		  AND enabled = true AND LOWER(TRIM(option)) = 'timer'
+		  AND interval = $3 AND config_generation = $4
+		  AND ($5::bigint IS NULL OR policy_revision = $5)
+	`, guildID, channelID, expectedInterval, expectedConfigGeneration, expectedPolicyRevision)
 	if err != nil {
 		return false, fmt.Errorf("failed to atomically remove matching timer config: %w", err)
 	}
@@ -357,7 +503,7 @@ func (d *Database) RemoveTimerConfigIfMatchesAndInvalidateMessageExpiries(guildI
 		return false, nil
 	}
 
-	result, err = tx.Exec(`DELETE FROM message_expiries WHERE guild_id = $1 AND channel_id = $2 AND source <> 'music_url_notice'`, guildID, channelID)
+	result, err = tx.ExecContext(ctx, `DELETE FROM message_expiries WHERE guild_id = $1 AND channel_id = $2 AND source <> 'music_url_notice'`, guildID, channelID)
 	if err != nil {
 		return false, fmt.Errorf("failed to atomically invalidate message expiries for matching timer config: %w", err)
 	}
@@ -462,6 +608,114 @@ func (d *Database) ClearLastActivityIfMatches(guildID, channelID string, expecte
 	}
 
 	return rowsAffected > 0, nil
+}
+
+// AdvanceInactiveActivity advances activity for an observed inactive policy, or returns nil on a CAS miss.
+// protectArmed also lets the exact observed arm advance its generation without moving its timestamp backward.
+func (d *Database) AdvanceInactiveActivity(ctx context.Context, expected models.Channel, at time.Time, protectArmed bool) (*models.Channel, error) {
+	if !isEnabledInactivePolicy(expected) {
+		return nil, nil
+	}
+
+	var protectedArm *time.Time
+	if protectArmed && expected.LastActivity != nil {
+		normalized := normalizeLastActivityTimestamp(*expected.LastActivity)
+		protectedArm = &normalized
+	}
+
+	query := `
+		UPDATE channels
+		SET last_activity = GREATEST(last_activity, $6::timestamptz),
+		    config_generation = config_generation + 1,
+		    updated_at = CURRENT_TIMESTAMP
+		WHERE guild_id = $1 AND channel_id = $2
+		  AND enabled = true AND LOWER(TRIM(option)) IN ('inactive', 'periodic')
+		  AND interval = $3 AND config_generation = $4 AND policy_revision = $5
+		  AND (last_activity IS NULL OR last_activity < $6 OR last_activity = $7::timestamptz)
+		RETURNING ` + channelConfigColumns
+
+	var ch models.Channel
+	err := scanChannel(d.db.QueryRowContext(ctx, query, expected.GuildID, expected.ChannelID, expected.Interval,
+		expected.ConfigGeneration, expected.PolicyRevision, normalizeLastActivityTimestamp(at), protectedArm), &ch)
+	if err == sql.ErrNoRows {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("failed to advance inactive activity: %w", err)
+	}
+	return &ch, nil
+}
+
+// ClearInactiveActivityIfCurrent clears the exact eligible arm without changing its policy identity.
+func (d *Database) ClearInactiveActivityIfCurrent(ctx context.Context, expected models.Channel) (bool, error) {
+	if !isEnabledInactivePolicy(expected) || expected.LastActivity == nil || expected.PermissionSuspendedAt != nil {
+		return false, nil
+	}
+
+	query := `
+		UPDATE channels
+		SET last_activity = NULL, updated_at = CURRENT_TIMESTAMP
+		WHERE guild_id = $1 AND channel_id = $2
+		  AND enabled = true AND LOWER(TRIM(option)) IN ('inactive', 'periodic')
+		  AND interval = $3 AND config_generation = $4 AND policy_revision = $5
+		  AND last_activity = $6::timestamptz
+		  AND denied_attempts = $7 AND denied_retry_at IS NOT DISTINCT FROM $8::timestamptz
+		  AND permission_suspended_at IS NULL
+		  AND (denied_retry_at IS NULL OR denied_retry_at <= clock_timestamp())
+	`
+
+	result, err := d.db.ExecContext(ctx, query, expected.GuildID, expected.ChannelID, expected.Interval,
+		expected.ConfigGeneration, expected.PolicyRevision, normalizeLastActivityTimestamp(*expected.LastActivity),
+		expected.DeniedAttempts, expected.DeniedRetryAt)
+	if err != nil {
+		return false, fmt.Errorf("failed to clear inactive activity: %w", err)
+	}
+	rowsAffected, err := result.RowsAffected()
+	if err != nil {
+		return false, fmt.Errorf("failed to get cleared inactive activity rows affected: %w", err)
+	}
+	return rowsAffected > 0, nil
+}
+
+// RemoveInactivePolicyIfCurrent deletes the exact observed inactive policy, including its arm and permission state.
+// It returns false with no error when the snapshot is stale or the policy is absent.
+func (d *Database) RemoveInactivePolicyIfCurrent(ctx context.Context, expected models.Channel) (bool, error) {
+	if !isEnabledInactivePolicy(expected) {
+		return false, nil
+	}
+
+	var lastActivity *time.Time
+	if expected.LastActivity != nil {
+		normalized := normalizeLastActivityTimestamp(*expected.LastActivity)
+		lastActivity = &normalized
+	}
+
+	query := `
+		DELETE FROM channels
+		WHERE guild_id = $1 AND channel_id = $2
+		  AND enabled = true AND LOWER(TRIM(option)) IN ('inactive', 'periodic')
+		  AND interval = $3 AND config_generation = $4 AND policy_revision = $5
+		  AND last_activity IS NOT DISTINCT FROM $6::timestamptz
+		  AND denied_attempts = $7 AND denied_retry_at IS NOT DISTINCT FROM $8::timestamptz
+		  AND permission_suspended_at IS NOT DISTINCT FROM $9::timestamptz
+	`
+
+	result, err := d.db.ExecContext(ctx, query, expected.GuildID, expected.ChannelID, expected.Interval,
+		expected.ConfigGeneration, expected.PolicyRevision, lastActivity,
+		expected.DeniedAttempts, expected.DeniedRetryAt, expected.PermissionSuspendedAt)
+	if err != nil {
+		return false, fmt.Errorf("failed to remove inactive policy: %w", err)
+	}
+	rowsAffected, err := result.RowsAffected()
+	if err != nil {
+		return false, fmt.Errorf("failed to get removed inactive policy rows affected: %w", err)
+	}
+	return rowsAffected > 0, nil
+}
+
+func isEnabledInactivePolicy(ch models.Channel) bool {
+	mode := strings.ToLower(strings.TrimSpace(ch.Option))
+	return ch.Enabled && (mode == "inactive" || mode == "periodic")
 }
 
 // GetTTSChannelConfig returns the guild-scoped TTS access configuration for one guild.
@@ -1427,14 +1681,10 @@ func (d *Database) RemoveChannelConfig(guildID, channelID string) error {
 }
 
 // GetAllEnabledChannels returns every enabled channel cleanup configuration.
-func (d *Database) GetAllEnabledChannels() ([]*models.Channel, error) {
-	query := `
-		SELECT id, guild_id, channel_id, enabled, option, interval, config_generation, policy_revision, last_activity, created_at, updated_at
-		FROM channels
-		WHERE enabled = true
-	`
+func (d *Database) GetAllEnabledChannels(ctx context.Context) ([]*models.Channel, error) {
+	query := `SELECT ` + channelConfigColumns + ` FROM channels WHERE enabled = true`
 
-	rows, err := d.db.Query(query)
+	rows, err := d.db.QueryContext(ctx, query)
 	if err != nil {
 		return nil, fmt.Errorf("failed to get enabled channels: %w", err)
 	}
@@ -1445,26 +1695,9 @@ func (d *Database) GetAllEnabledChannels() ([]*models.Channel, error) {
 	var channels []*models.Channel
 	for rows.Next() {
 		var ch models.Channel
-		var lastActivity sql.NullTime
-
-		err := rows.Scan(
-			&ch.ID,
-			&ch.GuildID,
-			&ch.ChannelID,
-			&ch.Enabled,
-			&ch.Option,
-			&ch.Interval,
-			&ch.ConfigGeneration,
-			&ch.PolicyRevision,
-			&lastActivity,
-			&ch.CreatedAt,
-			&ch.UpdatedAt,
-		)
-		if err != nil {
+		if err := scanChannel(rows, &ch); err != nil {
 			return nil, fmt.Errorf("failed to scan channel: %w", err)
 		}
-
-		ch.LastActivity = nullableUTCTimePtr(lastActivity)
 
 		channels = append(channels, &ch)
 	}
@@ -1588,21 +1821,42 @@ func (d *Database) InsertMissingMessageExpiry(expiry *models.MessageExpiry) (boo
 // It returns true only when it inserts a new row or refreshes an existing failed/stale row. It returns false
 // when the live timer config no longer matches or when the existing row is already current and unchanged.
 func (d *Database) EnsureMessageExpiryIfTimerConfigMatches(expiry *models.MessageExpiry, expectedInterval int, expectedConfigGeneration int64) (bool, error) {
+	return d.ensureMessageExpiryIfTimerConfigMatches(context.Background(), expiry, expectedInterval, expectedConfigGeneration, nil)
+}
+
+// EnsureMessageExpiryIfTimerPolicyMatches also requires the exact policy revision.
+func (d *Database) EnsureMessageExpiryIfTimerPolicyMatches(ctx context.Context, expiry *models.MessageExpiry, expectedInterval int, expectedConfigGeneration, expectedPolicyRevision int64) (bool, error) {
+	return d.ensureMessageExpiryIfTimerConfigMatches(ctx, expiry, expectedInterval, expectedConfigGeneration, &expectedPolicyRevision)
+}
+
+func (d *Database) ensureMessageExpiryIfTimerConfigMatches(ctx context.Context, expiry *models.MessageExpiry, expectedInterval int, expectedConfigGeneration int64, expectedPolicyRevision *int64) (bool, error) {
 	if expiry == nil {
 		return false, fmt.Errorf("message expiry is nil")
 	}
-	normalizedExpiryGeneration := expiry.ConfigGeneration
-	if normalizedExpiryGeneration < 1 {
-		normalizedExpiryGeneration = 1
+	expiryGeneration := expiry.ConfigGeneration
+	if expectedPolicyRevision == nil {
+		expiryGeneration = max(expiryGeneration, 1)
+		expectedConfigGeneration = max(expectedConfigGeneration, 1)
 	}
-	if expectedConfigGeneration < 1 {
-		expectedConfigGeneration = 1
-	}
-	if normalizedExpiryGeneration != expectedConfigGeneration {
-		return false, fmt.Errorf("message expiry config generation %d does not match expected timer config generation %d", normalizedExpiryGeneration, expectedConfigGeneration)
+	if expiryGeneration != expectedConfigGeneration {
+		return false, fmt.Errorf("message expiry config generation %d does not match expected timer config generation %d", expiryGeneration, expectedConfigGeneration)
 	}
 
-	result, err := d.db.Exec(`
+	// Lock the matching channel before writing the expiry, so reactivation either requeues
+	// this write or makes the old snapshot fail the match below.
+	result, err := d.db.ExecContext(ctx, `
+		WITH timer_config AS (
+			SELECT 1
+			FROM channels
+			WHERE guild_id = $1
+			  AND channel_id = $2
+			  AND enabled = true
+			  AND LOWER(TRIM(option)) = 'timer'
+			  AND interval = $9
+			  AND config_generation = $10
+			  AND ($11::bigint IS NULL OR policy_revision = $11)
+			FOR SHARE
+		)
 		INSERT INTO message_expiries (
 			guild_id,
 			channel_id,
@@ -1620,16 +1874,7 @@ func (d *Database) EnsureMessageExpiryIfTimerConfigMatches(expiry *models.Messag
 			last_error
 		)
 		SELECT $1, $2, $3, $4, $5, $6, $7, $8, 0, 'pending', NULL, NULL, NULL, NULL
-		WHERE EXISTS (
-			SELECT 1
-			FROM channels
-			WHERE guild_id = $1
-			  AND channel_id = $2
-			  AND enabled = true
-			  AND LOWER(TRIM(option)) = 'timer'
-			  AND interval = $9
-			  AND config_generation = $10
-		)
+		FROM timer_config
 		ON CONFLICT (message_id) DO UPDATE
 		SET guild_id = EXCLUDED.guild_id,
 		    channel_id = EXCLUDED.channel_id,
@@ -1658,9 +1903,10 @@ func (d *Database) EnsureMessageExpiryIfTimerConfigMatches(expiry *models.Messag
 		expiry.CreatedAt,
 		expiry.ExpiresAt,
 		expiry.AvailableAt,
-		normalizedExpiryGeneration,
+		expiryGeneration,
 		expectedInterval,
 		expectedConfigGeneration,
+		expectedPolicyRevision,
 	)
 	if err != nil {
 		return false, fmt.Errorf("failed to ensure guarded message expiry: %w", err)
@@ -1674,6 +1920,56 @@ func (d *Database) EnsureMessageExpiryIfTimerConfigMatches(expiry *models.Messag
 	return rowsAffected > 0, nil
 }
 
+// Match only expiries still governed by a timer policy; stale rows and music notices do not inherit its hold.
+const messageExpiryTimerPolicyMatch = `
+	channels.guild_id = message_expiries.guild_id
+	AND channels.channel_id = message_expiries.channel_id
+	AND channels.enabled = true
+	AND LOWER(TRIM(channels.option)) = 'timer'
+	AND channels.interval > 0
+	AND message_expiries.expires_at = message_expiries.created_at + (channels.interval * interval '1 second')
+	AND message_expiries.source <> 'music_url_notice'`
+
+const messageExpiryCurrentTimerPolicyMatch = messageExpiryTimerPolicyMatch + `
+	AND message_expiries.config_generation = channels.config_generation`
+
+// NextPendingMessageExpiryDueAt returns the next eligible pending expiry time, or nil when none can run.
+func (d *Database) NextPendingMessageExpiryDueAt(ctx context.Context) (*time.Time, error) {
+	var dueAt sql.NullTime
+	err := d.db.QueryRowContext(ctx, `
+		SELECT LEAST(
+			(
+				SELECT GREATEST(message_expiries.available_at, message_expiries.expires_at)
+				FROM message_expiries
+				WHERE message_expiries.state = 'pending'
+				  AND NOT EXISTS (
+					SELECT 1 FROM channels
+					WHERE `+messageExpiryCurrentTimerPolicyMatch+`
+					  AND (channels.permission_suspended_at IS NOT NULL OR channels.denied_retry_at IS NOT NULL)
+				  )
+				ORDER BY GREATEST(message_expiries.available_at, message_expiries.expires_at), message_expiries.id
+				LIMIT 1
+			),
+			(
+				SELECT MIN(GREATEST(channels.denied_retry_at, retry_due.due_at))
+				FROM channels
+				CROSS JOIN LATERAL (
+					SELECT MIN(GREATEST(message_expiries.available_at, message_expiries.expires_at)) AS due_at
+					FROM message_expiries
+					WHERE message_expiries.state = 'pending'
+					  AND `+messageExpiryCurrentTimerPolicyMatch+`
+				) AS retry_due
+				WHERE channels.denied_retry_at IS NOT NULL
+				  AND retry_due.due_at IS NOT NULL
+			)
+		)
+	`).Scan(&dueAt)
+	if err != nil {
+		return nil, fmt.Errorf("failed to query next pending message expiry due time: %w", err)
+	}
+	return nullableUTCTimePtr(dueAt), nil
+}
+
 // ClaimDueMessageExpiries leases due expiry rows for a worker to process.
 func (d *Database) ClaimDueMessageExpiries(workerID string) ([]*models.MessageExpiry, error) {
 	leaseToken, err := newMessageExpiryLeaseToken()
@@ -1685,14 +1981,17 @@ func (d *Database) ClaimDueMessageExpiries(workerID string) ([]*models.MessageEx
 		WITH claim_now AS (
 			SELECT clock_timestamp() AS value
 		), due AS (
-			SELECT id
+			SELECT message_expiries.id
 			FROM message_expiries
+			LEFT JOIN channels ON ` + messageExpiryCurrentTimerPolicyMatch + `
 			CROSS JOIN claim_now
-			WHERE state = 'pending'
-			  AND GREATEST(available_at, expires_at) <= claim_now.value
-			ORDER BY GREATEST(available_at, expires_at), id
+			WHERE message_expiries.state = 'pending'
+			  AND GREATEST(message_expiries.available_at, message_expiries.expires_at) <= claim_now.value
+			  AND channels.permission_suspended_at IS NULL
+			  AND (channels.denied_retry_at IS NULL OR channels.denied_retry_at <= claim_now.value)
+			ORDER BY GREATEST(message_expiries.available_at, message_expiries.expires_at), message_expiries.id
 			LIMIT $3
-			FOR UPDATE SKIP LOCKED
+			FOR UPDATE OF message_expiries SKIP LOCKED
 		), claimed AS (
 			UPDATE message_expiries AS message_expiries
 			SET state = 'leased',
@@ -1734,38 +2033,56 @@ func (d *Database) ClaimDueMessageExpiries(workerID string) ([]*models.MessageEx
 	return claimed, nil
 }
 
-// AuthorizeClaimedMessageExpiriesForDelete moves or refreshes still-owned rows into deleting so Discord deletion can proceed safely.
+// AuthorizeClaimedMessageExpiriesForDelete moves or refreshes still-owned eligible rows into deleting.
+// A current timer row under a permission hold returns to pending, not to the caller's authorized set.
 func (d *Database) AuthorizeClaimedMessageExpiriesForDelete(claimed []*models.MessageExpiry) ([]*models.MessageExpiry, error) {
+	return d.AuthorizeClaimedMessageExpiriesForDeleteContext(context.Background(), claimed)
+}
+
+// AuthorizeClaimedMessageExpiriesForDeleteContext is the cancellable worker preflight.
+func (d *Database) AuthorizeClaimedMessageExpiriesForDeleteContext(ctx context.Context, claimed []*models.MessageExpiry) ([]*models.MessageExpiry, error) {
+	return d.authorizeClaimedMessageExpiriesForDelete(ctx, claimed, nil)
+}
+
+// AuthorizeClaimedTimerMessageExpiriesForDelete rechecks still-owned timers under
+// the original policy revision immediately before a Discord request can send.
+func (d *Database) AuthorizeClaimedTimerMessageExpiriesForDelete(ctx context.Context, claimed []*models.MessageExpiry, policyRevision int64) ([]*models.MessageExpiry, error) {
+	return d.authorizeClaimedMessageExpiriesForDelete(ctx, claimed, &policyRevision)
+}
+
+func (d *Database) authorizeClaimedMessageExpiriesForDelete(ctx context.Context, claimed []*models.MessageExpiry, policyRevision *int64) ([]*models.MessageExpiry, error) {
 	query, args, err := buildMessageExpiryLeaseMatchCTE(claimed, `
-		, authorized AS (
-			UPDATE message_expiries AS message_expiries
-			SET state = 'deleting',
-			    lease_until = clock_timestamp() + ($%d * interval '1 microsecond'),
-			    updated_at = CURRENT_TIMESTAMP
+		, authorization_now AS (
+			SELECT clock_timestamp() AS value
+		), eligible AS (
+			SELECT claimed.id, claimed.lease_token,
+			       channels.permission_suspended_at IS NOT NULL
+			         OR COALESCE(channels.denied_retry_at > authorization_now.value, false) AS paused
 			FROM claimed
-			WHERE message_expiries.id = claimed.id
-			  AND message_expiries.lease_token = claimed.lease_token
+			JOIN message_expiries ON message_expiries.id = claimed.id AND message_expiries.lease_token = claimed.lease_token
+			LEFT JOIN channels ON `+messageExpiryCurrentTimerPolicyMatch+`
+			  AND ($%[2]d::bigint IS NULL OR channels.policy_revision = $%[2]d)
+			CROSS JOIN authorization_now
+			WHERE channels.id IS NOT NULL
+			   OR ($%[2]d::bigint IS NULL AND message_expiries.source = 'music_url_notice')
+		), settled AS (
+			UPDATE message_expiries
+			SET state = CASE WHEN eligible.paused THEN 'pending' ELSE 'deleting' END,
+			    lease_token = CASE WHEN NOT eligible.paused THEN message_expiries.lease_token END,
+			    lease_until = CASE WHEN NOT eligible.paused THEN clock_timestamp() + ($%[1]d * interval '1 microsecond') END,
+			    worker_id = CASE WHEN NOT eligible.paused THEN message_expiries.worker_id END,
+			    updated_at = CURRENT_TIMESTAMP
+			FROM eligible
+			WHERE message_expiries.id = eligible.id
+			  AND message_expiries.lease_token = eligible.lease_token
 			  AND message_expiries.state IN ('leased', 'deleting')
-			  AND (
-			    message_expiries.source = 'music_url_notice'
-			    OR EXISTS (
-			      SELECT 1
-			      FROM channels
-			      WHERE channels.guild_id = message_expiries.guild_id
-			        AND channels.channel_id = message_expiries.channel_id
-			        AND channels.enabled = true
-			        AND LOWER(TRIM(channels.option)) = 'timer'
-			        AND channels.interval > 0
-			        AND message_expiries.expires_at = message_expiries.created_at + (channels.interval * interval '1 second')
-			        AND message_expiries.config_generation = channels.config_generation
-			    )
-			  )
 			RETURNING message_expiries.id, message_expiries.guild_id, message_expiries.channel_id, message_expiries.message_id, message_expiries.source, message_expiries.created_at, message_expiries.expires_at, message_expiries.available_at, message_expiries.config_generation, message_expiries.attempts, message_expiries.state, message_expiries.lease_token, message_expiries.lease_until, message_expiries.worker_id, message_expiries.last_error, message_expiries.inserted_at, message_expiries.updated_at
 		)
 		SELECT id, guild_id, channel_id, message_id, source, created_at, expires_at, available_at, config_generation, attempts, state, lease_token, lease_until, worker_id, last_error, inserted_at, updated_at
-		FROM authorized
+		FROM settled
+		WHERE state = 'deleting'
 		ORDER BY expires_at, id
-	`, messageExpiryDeleteLeaseDuration.Microseconds())
+	`, messageExpiryDeleteLeaseDuration.Microseconds(), policyRevision)
 	if err != nil {
 		return nil, fmt.Errorf("failed to authorize claimed message expiries for delete: %w", err)
 	}
@@ -1773,7 +2090,7 @@ func (d *Database) AuthorizeClaimedMessageExpiriesForDelete(claimed []*models.Me
 		return nil, nil
 	}
 
-	rows, err := d.db.Query(query, args...)
+	rows, err := d.db.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, fmt.Errorf("failed to authorize claimed message expiries for delete: %w", err)
 	}
@@ -1999,6 +2316,32 @@ func (d *Database) ReapExpiredMessageExpiryLeases() (int64, error) {
 
 type rowScanner interface {
 	Scan(dest ...any) error
+}
+
+func scanChannel(scanner rowScanner, ch *models.Channel) error {
+	var lastActivity, deniedRetryAt, suspendedAt sql.NullTime
+	if err := scanner.Scan(
+		&ch.ID,
+		&ch.GuildID,
+		&ch.ChannelID,
+		&ch.Enabled,
+		&ch.Option,
+		&ch.Interval,
+		&ch.ConfigGeneration,
+		&ch.PolicyRevision,
+		&ch.DeniedAttempts,
+		&deniedRetryAt,
+		&suspendedAt,
+		&lastActivity,
+		&ch.CreatedAt,
+		&ch.UpdatedAt,
+	); err != nil {
+		return err
+	}
+	ch.LastActivity = nullableUTCTimePtr(lastActivity)
+	ch.DeniedRetryAt = nullableUTCTimePtr(deniedRetryAt)
+	ch.PermissionSuspendedAt = nullableUTCTimePtr(suspendedAt)
+	return nil
 }
 
 func scanMessageExpiry(scanner rowScanner, expiry *models.MessageExpiry) error {

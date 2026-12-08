@@ -398,75 +398,7 @@ func TestFollowUpWithEmbedNoQueueOnSendFailure(t *testing.T) {
 	}
 }
 
-func TestOnInteractionCreateIgnoresUnsupportedInteractionTypes(t *testing.T) {
-	b := newTestBot()
-	called := false
-	b.interactionRespondHandleFn = func(_ commandInteractionHandle, spec commandMessageSpec, responseType commandInteractionResponseType) error {
-		response := spec.discordInteractionResponse(responseType)
-		_ = response
-		called = true
-		return nil
-	}
-
-	i := &discordInteractionCreate{Interaction: &discordInteraction{Type: discordInteractionMessageComponent}}
-	b.onInteractionCreate(i)
-
-	if called {
-		t.Fatal("expected non-command interaction to be ignored")
-	}
-}
-
-func TestOnInteractionCreateIgnoresMusicPanelComponentWithoutGenericResponder(t *testing.T) {
-	b := newTestBot()
-	panelConfigTouched := false
-	b.getMusicPanelConfigFn = func(string) (*models.MusicChannel, error) {
-		panelConfigTouched = true
-		t.Fatal("generic interaction route must not enter music panel component handler")
-		return nil, nil
-	}
-
-	i := &discordInteractionCreate{
-		Interaction: &discordInteraction{
-			Type:      discordInteractionMessageComponent,
-			GuildID:   "guild-1",
-			ChannelID: "channel-1",
-			Member:    &discordMember{User: &discordUser{ID: "user-1"}},
-			Data:      musicPanelComponentData{CustomID: musicPanelAddCustomID, MessageID: "panel-1"},
-		},
-	}
-	b.onInteractionCreate(i)
-
-	if panelConfigTouched {
-		t.Fatal("expected generic music panel component interaction to be ignored")
-	}
-}
-
-func TestOnInteractionCreateIgnoresMusicPanelModalWithoutGenericResponder(t *testing.T) {
-	b := newTestBot()
-	panelConfigTouched := false
-	b.getMusicPanelConfigFn = func(string) (*models.MusicChannel, error) {
-		panelConfigTouched = true
-		t.Fatal("generic interaction route must not enter music panel modal handler")
-		return nil, nil
-	}
-
-	i := &discordInteractionCreate{
-		Interaction: &discordInteraction{
-			Type:      discordInteractionModalSubmit,
-			GuildID:   "guild-1",
-			ChannelID: "channel-1",
-			Member:    &discordMember{User: &discordUser{ID: "user-1"}},
-			Data:      musicPanelModalData{CustomID: musicPanelModalCustomID, Values: map[string]string{"query": "lofi"}, MessageID: "panel-1"},
-		},
-	}
-	b.onInteractionCreate(i)
-
-	if panelConfigTouched {
-		t.Fatal("expected generic music panel modal interaction to be ignored")
-	}
-}
-
-func TestOnInteractionCreateRoutesDeleteStatusFlow(t *testing.T) {
+func TestHandleApplicationCommandInteractionRoutesDeleteStatusFlow(t *testing.T) {
 	b := newTestBot()
 	now := time.Date(2026, time.March, 13, 10, 0, 0, 0, time.UTC)
 	channel := &discordChannel{ID: "channel-1", GuildID: "guild-1", Name: "general"}
@@ -511,7 +443,7 @@ func TestOnInteractionCreateRoutesDeleteStatusFlow(t *testing.T) {
 	i.Member.Permissions = discordPermissionAdministrator
 	resolveInteractionChannelOptions(i)
 
-	b.onInteractionCreate(i)
+	b.handleApplicationCommandInteractionHandle(newCommandInteractionHandleWithIdentity(i, b.resolvedBotUserID()))
 
 	if deferredCalls != 1 {
 		t.Fatalf("expected 1 deferred response, got %d", deferredCalls)
@@ -748,7 +680,7 @@ func TestDeleteDisableRejectsLegacyDirectShapeWithoutStoppingCleanup(t *testing.
 	}
 }
 
-func TestOnInteractionCreateUnknownCommandDoesNothing(t *testing.T) {
+func TestHandleApplicationCommandInteractionIgnoresUnknownCommand(t *testing.T) {
 	b := newTestBot()
 	called := false
 	b.interactionRespondHandleFn = func(_ commandInteractionHandle, spec commandMessageSpec, responseType commandInteractionResponseType) error {
@@ -758,7 +690,8 @@ func TestOnInteractionCreateUnknownCommandDoesNothing(t *testing.T) {
 		return nil
 	}
 
-	b.onInteractionCreate(newInteraction("다른명령", nil))
+	i := newInteraction("다른명령", nil)
+	b.handleApplicationCommandInteractionHandle(newCommandInteractionHandleWithIdentity(i, b.resolvedBotUserID()))
 
 	if called {
 		t.Fatal("expected unknown command to be ignored")
@@ -3603,7 +3536,9 @@ func TestHandleDeleteCommandReportsChannelLookupFailure(t *testing.T) {
 	invokeDeleteCommand(b, i, []*discordApplicationCommandDataOption{
 		newChannelOption("채널", "channel-1"),
 		newStringOption("옵션", "타이머 삭제"),
+		newStringOption("시간", "10분"),
 	})
+	waitForBackgroundWork(t, b)
 
 	if deferredCalls != 1 {
 		t.Fatalf("expected 1 deferred response, got %d", deferredCalls)
@@ -3695,6 +3630,7 @@ func TestHandleDeleteCommandRoutesDiscordPeriodicOptionToInactiveCleanup(t *test
 		newStringOption("옵션", discordDeleteOptionPeriodic),
 		newStringOption("시간", "10분"),
 	})
+	waitForBackgroundWork(t, b)
 
 	if deferredCalls != 1 {
 		t.Fatalf("expected 1 deferred response, got %d", deferredCalls)

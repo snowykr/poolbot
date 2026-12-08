@@ -24,6 +24,12 @@ type Bot struct {
 	cleanupTasks                     map[string]*CleanupTask
 	cleanupTaskStops                 map[string]int
 	cleanupTasksMux                  sync.RWMutex
+	inactiveActivity                 *inactiveActivityFence
+	inactiveActivityQueue            inactiveActivityQueue
+	inactiveActivityRecovery         inactiveActivityRecovery
+	removeInactivePolicyIfCurrentFn  func(context.Context, models.Channel) (bool, error)
+	ensureTimerRecoveryExpiryFn      func(context.Context, *models.MessageExpiry, int, timerQueueRecoveryScope) (bool, error)
+	inactiveActivityIngressMux       sync.Mutex // Gateway source ordering only; never under cleanupTasksMux or across I/O.
 	guildTTSAccessReconciles         map[string]*guildTTSAccessReconcileState
 	guildTTSAccessReconcilesMux      sync.Mutex
 	liveTTSAccessMemberRefreshes     map[liveTTSAccessMemberRefreshKey]*liveVoiceStateHandle
@@ -81,8 +87,9 @@ type Bot struct {
 	fatalOnce                        sync.Once
 	stopOnce                         sync.Once
 	backgroundWork                   backgroundWork
-	cleanupSetupPermissionSlots      chan struct{}
-	cleanupSetupPermissionSlotsOnce  sync.Once
+	cleanupSetupPermissionMu         sync.Mutex
+	cleanupSetupPermissionInFlight   int
+	cleanupSetupPermissionCallers    map[string]struct{}
 	gatewayBootstrap                 gatewayBootstrapState
 	immediateCleanups                immediateCleanupFlights
 	musicGuildWork                   musicGuildWorkLanes
@@ -101,6 +108,8 @@ type Bot struct {
 
 	getAllEnabledChannelsFn                                  func() ([]*models.Channel, error)
 	getChannelConfigFn                                       func(guildID, channelID string) (*models.Channel, error)
+	getInactiveCleanupChannelConfigFn                        func(ctx context.Context, guildID, channelID string) (*models.Channel, error)
+	getScopedTimerChannelConfigFn                            func(ctx context.Context, guildID, channelID string) (*models.Channel, error)
 	getTTSChannelConfigFn                                    func(guildID string) (*models.TTSChannel, error)
 	getTTSUserVoiceFn                                        func(guildID, userID string) (*models.TTSUserVoice, error)
 	loadTTSChannelConfigUncachedFn                           func(guildID string) (*models.TTSChannel, error)
@@ -154,6 +163,8 @@ type Bot struct {
 	updateInactiveLastActivityIfCurrentFn                    func(guildID, channelID string, lastActivity *time.Time) (*models.InactiveRearmDecision, error)
 	replaceChannelConfigFn                                   func(config *models.ChannelConfig, now time.Time) error
 	replaceTimerConfigAndRequeueMessageExpiriesFn            func(config *models.ChannelConfig) error
+	freshCleanupReactivationPermissionsFn                    func(ctx context.Context, guildID, channelID, memberID string, memberRoleIDs []string) (int64, bool, error)
+	reactivateCleanupPermissionSuspensionFn                  func(ctx context.Context, guildID, channelID string, policyRevision int64, now time.Time) (*models.Channel, error)
 	removeChannelConfigFn                                    func(guildID, channelID string) error
 	removeChannelConfigAndInvalidateMessageExpiriesFn        func(guildID, channelID string) error
 	removeChannelConfigIfMatchesFn                           func(guildID, channelID, expectedMode string, expectedInterval int, expectedLastActivity *time.Time) (bool, error)
@@ -172,6 +183,8 @@ type Bot struct {
 	timerNowFn                                               func() time.Time
 	cleanupNowFn                                             func() time.Time
 	cleanupWaitFn                                            func(ctx context.Context, delay time.Duration) bool
+	clearInactiveActivityIfCurrentFn                         func(ctx context.Context, expected models.Channel) (bool, error)
+	recordCleanupPermissionDenialFn                          func(ctx context.Context, guildID, channelID string, policyRevision int64, observedAttempts int, retryAt time.Time) (*models.Channel, error)
 	afterInactiveStartupDelayComputedFn                      func(taskKey string, task *CleanupTask, delay time.Duration)
 	afterInactiveStartupLookupFn                             func(guildID, channelID string, channel *discordChannel)
 	followUpWithEmbedHandleFn                                func(handle commandInteractionHandle, title, description string, color int)

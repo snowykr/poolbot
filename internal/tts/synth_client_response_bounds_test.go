@@ -8,9 +8,11 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"testing/iotest"
+	"testing/synctest"
 	"time"
 )
 
@@ -78,26 +80,59 @@ func TestSynthClientSynthesizeBoundsResponseBodies(t *testing.T) {
 }
 
 func TestSynthClientSynthesizeStreamBoundsErrorBodyRead(t *testing.T) {
-	stalledBody, sidecar := io.Pipe()
-	t.Cleanup(func() { _ = sidecar.Close() })
-	client := NewSynthClient("http://tts-server.local", 20*time.Millisecond, roundTripFunc(func(*http.Request) (*http.Response, error) {
-		return &http.Response{StatusCode: http.StatusServiceUnavailable, Body: stalledBody, Header: make(http.Header)}, nil
-	}))
+	synctest.Test(t, func(t *testing.T) {
+		const synthTimeout = 20 * time.Millisecond
+		reader, sidecar := io.Pipe()
+		// Release the blocked read on failure even if the client never closes the body.
+		defer func() { _ = sidecar.Close() }()
+		body := &readSignalingPipeBody{PipeReader: reader, started: make(chan struct{})}
+		client := NewSynthClient("http://tts-server.local", synthTimeout, roundTripFunc(func(*http.Request) (*http.Response, error) {
+			return &http.Response{StatusCode: http.StatusServiceUnavailable, Body: body, Header: make(http.Header)}, nil
+		}))
 
-	result := make(chan error, 1)
-	go func() {
-		_, err := client.SynthesizeStream(context.Background(), SynthesizeRequest{Text: "안녕하세요", VoiceKey: VoiceKeyEdgeFemale, Speed: 1.0})
-		result <- err
-	}()
+		result := make(chan error, 1)
+		go func() {
+			_, err := client.SynthesizeStream(context.Background(), SynthesizeRequest{Text: "안녕하세요", VoiceKey: VoiceKeyEdgeFemale, Speed: 1.0})
+			result <- err
+		}()
 
-	select {
-	case err := <-result:
-		if !errors.Is(err, context.DeadlineExceeded) {
-			t.Fatalf("expected a stalled error body to end with a deadline error, got %v", err)
+		synctest.Wait()
+		select {
+		case <-body.started:
+		default:
+			t.Fatal("expected the stream error body read to start")
 		}
-	case <-time.After(2 * time.Second):
-		t.Fatal("expected reading a stalled stream error body to be bounded by a deadline")
-	}
+
+		time.Sleep(synthTimeout - time.Nanosecond)
+		synctest.Wait()
+		select {
+		case err := <-result:
+			t.Fatalf("stalled error body read finished before the deadline: %v", err)
+		default:
+		}
+
+		time.Sleep(time.Nanosecond)
+		synctest.Wait()
+		select {
+		case err := <-result:
+			if !errors.Is(err, context.DeadlineExceeded) {
+				t.Fatalf("expected a stalled error body to end with a deadline error, got %v", err)
+			}
+		default:
+			t.Fatal("stalled error body read did not finish at the deadline")
+		}
+	})
+}
+
+type readSignalingPipeBody struct {
+	*io.PipeReader
+	started chan struct{}
+	once    sync.Once
+}
+
+func (b *readSignalingPipeBody) Read(p []byte) (int, error) {
+	b.once.Do(func() { close(b.started) })
+	return b.PipeReader.Read(p)
 }
 
 func TestSynthClientWaitReadyReusesConnectionAfterReadyResponse(t *testing.T) {

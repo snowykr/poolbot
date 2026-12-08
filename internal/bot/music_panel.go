@@ -383,10 +383,9 @@ func (b *Bot) getMusicPanelConfig(guildID string) (*models.MusicChannel, error) 
 
 func (b *Bot) handleOrdinaryMessageCreateRoutingHandles(activity messageCreateHandle, tts ttsIngressMessageHandle) error {
 	guildID := strings.TrimSpace(activity.guildID)
-	channelID := strings.TrimSpace(activity.channelID)
-	if activity.authorIsBot || guildID == "" || channelID == "" || strings.TrimSpace(activity.messageID) == "" ||
-		(b.getMusicPanelConfigContextFn == nil && b.getMusicPanelConfigFn == nil && b.db == nil) {
-		_, err := b.admitMessageRouting(guildID, func() { b.handleTTSIngressHandle(tts) })
+	run, preflight := b.ordinaryMessageRoutingWork(activity, tts)
+	if !preflight {
+		_, err := b.admitMessageRouting(guildID, run)
 		return err
 	}
 
@@ -396,8 +395,21 @@ func (b *Bot) handleOrdinaryMessageCreateRoutingHandles(activity messageCreateHa
 	if err != nil {
 		return err
 	}
-	ctx := b.backgroundContext()
-	reservation.resolve(func() {
+	reservation.resolve(run)
+	return nil
+}
+
+// ordinaryMessageRoutingWork can resolve a reservation made at gateway admission.
+func (b *Bot) ordinaryMessageRoutingWork(activity messageCreateHandle, tts ttsIngressMessageHandle) (run func(), preflight bool) {
+	guildID := strings.TrimSpace(activity.guildID)
+	channelID := strings.TrimSpace(activity.channelID)
+	if activity.authorIsBot || guildID == "" || channelID == "" || strings.TrimSpace(activity.messageID) == "" ||
+		(b.getMusicPanelConfigContextFn == nil && b.getMusicPanelConfigFn == nil && b.db == nil) {
+		return func() { b.handleTTSIngressHandle(tts) }, false
+	}
+
+	return func() {
+		ctx := b.backgroundContext()
 		if ctx.Err() != nil {
 			return
 		}
@@ -411,8 +423,7 @@ func (b *Bot) handleOrdinaryMessageCreateRoutingHandles(activity messageCreateHa
 			b.handleMusicPanelMessageCreateRepositionWithConfigHandle(&activity, config)
 		}
 		b.handleTTSIngressHandle(tts)
-	})
-	return nil
+	}, true
 }
 
 func (b *Bot) getMusicPanelConfigContext(ctx context.Context, guildID string) (*models.MusicChannel, error) {

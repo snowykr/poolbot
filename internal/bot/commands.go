@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"poolbot/internal/database"
 	"poolbot/internal/logger"
 	"poolbot/internal/models"
 	"poolbot/internal/tts"
@@ -26,6 +27,13 @@ const (
 )
 
 const discordDeleteOptionPeriodic = "주기적 삭제"
+
+const (
+	cleanupReactivationProofTimeout = 5 * time.Second
+	cleanupResumeExistingMessage    = "권한 문제로 자동 삭제가 일시 중지되었습니다. 봇 권한을 복구한 뒤 /풀봇 삭제 상태에서 모드와 시간을 확인하고, 같은 값으로 /풀봇 삭제 설정을 실행해 재개해 주세요."
+	cleanupResumePolicyChanged      = "삭제 설정이 이미 변경되었거나 재개되었습니다. /풀봇 삭제 상태를 확인해 주세요."
+	cleanupResumeInstallFailed      = "자동 삭제 설정의 일시 중지는 해제됐지만 실행 상태를 확인하지 못했습니다. /풀봇 삭제 상태를 확인해 주세요."
+)
 
 const ttsVoiceSaveExternalMessage = "목소리 설정을 저장했어요. 이 설정은 /풀봇 tts 봇에서 PoolBot을 선택한 경우에만 적용돼요."
 
@@ -119,49 +127,313 @@ func (b *Bot) handleApplicationCommandInteractionHandle(handle commandInteractio
 }
 
 func (b *Bot) handleInactiveCleanupTargetHandle(ctx context.Context, handle commandInteractionHandle, channel cleanupChannelTarget, timeStr string) {
-	interval, _, validationMessage := parseAutoCleanupTime(CleanupModeInactive, timeStr)
+	b.handleOrdinaryCleanupSetupTargetHandle(ctx, handle, channel, CleanupModeInactive, timeStr)
+}
+
+func (b *Bot) handleTimerCleanupTargetHandle(ctx context.Context, handle commandInteractionHandle, channel cleanupChannelTarget, timeStr string) {
+	b.handleOrdinaryCleanupSetupTargetHandle(ctx, handle, channel, CleanupModeTimer, timeStr)
+}
+
+func (b *Bot) handleOrdinaryCleanupSetupTargetHandle(ctx context.Context, handle commandInteractionHandle, channel cleanupChannelTarget, mode, timeStr string) {
+	interval, _, validationMessage := parseAutoCleanupTime(mode, timeStr)
 	if validationMessage != "" {
 		b.followUpWithEmbedHandle(handle, "❌ 오류", validationMessage, 0xED4245)
 		return
 	}
+	b.finishOrdinaryCleanupSetupHandle(ctx, handle, channel, mode, timeStr, b.applyAutoCleanupConfigTarget(ctx, channel, mode, interval))
+}
 
-	if err := b.applyAutoCleanupConfigTarget(ctx, channel, CleanupModeInactive, interval); err != nil {
+func (b *Bot) finishOrdinaryCleanupSetupHandle(ctx context.Context, handle commandInteractionHandle, channel cleanupChannelTarget, mode, timeStr string, err error) {
+	modeLabel := "비활성시 삭제"
+	if mode == CleanupModeTimer {
+		modeLabel = "타이머 삭제"
+	}
+	if err != nil {
 		if ctx.Err() != nil {
 			return
 		}
-		logger.Error("Failed to start cleanup task: %v", err)
-		b.followUpWithEmbedHandle(handle, "❌ 오류",
-			"비활성시 삭제 설정에 실패했습니다.", 0xED4245)
+		if errors.Is(err, database.ErrCleanupPermissionSuspended) {
+			b.followUpWithEmbedHandle(handle, "❌ 삭제 설정 변경됨", "삭제 설정이 변경되었습니다. /풀봇 삭제 상태를 확인해 주세요.", 0xED4245)
+			return
+		}
+		logger.Error("Failed to configure %s cleanup: %v", mode, err)
+		b.followUpWithEmbedHandle(handle, "❌ 오류", modeLabel+" 설정에 실패했습니다.", 0xED4245)
 		return
 	}
 
 	formattedTime := formatTimeDisplay(timeStr)
 	description := buildInactiveEnableDescription(formattedTime)
-
+	if mode == CleanupModeTimer {
+		description = buildTimerEnableDescription(formattedTime)
+	}
 	b.followUpWithEmbedHandle(handle, fmt.Sprintf("✅ %s 채널 설정 완료", channel.Name), description, 0x57F287)
 }
 
-func (b *Bot) handleTimerCleanupTargetHandle(ctx context.Context, handle commandInteractionHandle, channel cleanupChannelTarget, timeStr string) {
-	interval, _, validationMessage := parseAutoCleanupTime(CleanupModeTimer, timeStr)
+func (b *Bot) handleDeferredPersistentCleanupSetupHandle(ctx context.Context, handle commandInteractionHandle, permissionCtx poolBotInteractionContext, selected commandTargetChannel, req deleteCommandRequest, mode string) {
+	if req.ChannelID != selected.resolved.ID {
+		b.followUpWithEmbedHandle(handle, "❌ 오류", commandTargetChannelNotFoundMessage, 0xED4245)
+		return
+	}
+	interval, _, validationMessage := parseAutoCleanupTime(mode, req.TimeStr)
 	if validationMessage != "" {
 		b.followUpWithEmbedHandle(handle, "❌ 오류", validationMessage, 0xED4245)
 		return
 	}
-
-	if err := b.applyAutoCleanupConfigTarget(ctx, channel, CleanupModeTimer, interval); err != nil {
-		if ctx.Err() != nil {
-			return
-		}
-		logger.Error("Failed to configure timer cleanup: %v", err)
-		b.followUpWithEmbedHandle(handle, "❌ 오류",
-			"타이머 삭제 설정에 실패했습니다.", 0xED4245)
+	guildID, channelID := permissionCtx.GuildID, req.ChannelID
+	// This confidential probe selects the authorization path; it is not the
+	// ordinary setup baseline. Publish intent only after the selected path
+	// has authorized the caller and bot.
+	previous, err := b.getChannelConfig(guildID, channelID)
+	if ctx.Err() != nil {
+		return
+	}
+	if err != nil {
+		logger.Error("Failed to read cleanup config before setup: %v", err)
+		b.followUpWithEmbedHandle(handle, "❌ 오류", "자동 삭제 설정을 확인하지 못했습니다.", 0xED4245)
+		return
+	}
+	if previous != nil && previous.PermissionSuspendedAt != nil {
+		target := cleanupChannelTarget{GuildID: guildID, ID: channelID, Name: channelID}
+		b.handleCleanupPermissionReactivationHandle(ctx, handle, permissionCtx, target, mode, interval, previous)
 		return
 	}
 
-	formattedTime := formatTimeDisplay(timeStr)
-	description := buildTimerEnableDescription(formattedTime)
-	b.followUpWithEmbedHandle(handle, fmt.Sprintf("✅ %s 채널 설정 완료", channel.Name), description, 0x57F287)
+	if !b.allowOrdinaryCleanupSetupCaller(ctx, handle, permissionCtx) ||
+		!b.allowOrdinaryCleanupSetupBotPermissions(ctx, handle, channelID, selected.resolved.AppPermissions) {
+		return
+	}
+	channel, err := b.getChannel(channelID)
+	if ctx.Err() != nil {
+		return
+	}
+	if err != nil || channel == nil || channel.ID != channelID || channel.GuildID != guildID || channel.Type != discordChannelTypeGuildText {
+		b.followUpWithEmbedHandle(handle, "❌ 오류", commandTargetChannelNotFoundMessage, 0xED4245)
+		return
+	}
+	target := newCleanupChannelTarget(channel)
+	err = b.applyAutoCleanupConfigTarget(ctx, target, mode, interval)
+	b.finishOrdinaryCleanupSetupHandle(ctx, handle, target, mode, req.TimeStr, err)
 }
+
+func (b *Bot) handleCleanupPermissionReactivationHandle(ctx context.Context, handle commandInteractionHandle, permissionCtx poolBotInteractionContext, target cleanupChannelTarget, mode string, interval int, held *models.Channel) {
+	var memberID string
+	var roleIDs []string
+	if !hasSelectedCleanupManagementPermission(permissionCtx) {
+		memberID, roleIDs = permissionCtx.MemberUserID, permissionCtx.MemberRoleIDs
+		if strings.TrimSpace(memberID) == "" || len(roleIDs) == 0 {
+			b.followUpWithEmbedHandle(handle, "❌ 권한 없음", deleteCommandDeniedMessage, 0xED4245)
+			return
+		}
+	}
+	observedRevision, observedGeneration := held.PolicyRevision, held.ConfigGeneration
+	observedOwner := b.currentCleanupTask(target.taskKey())
+	proofCtx, cancelProof := context.WithTimeout(ctx, cleanupReactivationProofTimeout)
+	defer cancelProof()
+	freshPermissions := b.freshCleanupReactivationPermissions
+	if b.freshCleanupReactivationPermissionsFn != nil {
+		freshPermissions = b.freshCleanupReactivationPermissionsFn
+	}
+	var permissions int64
+	var err error
+	if memberID != "" {
+		var roleAllowed bool
+		permissions, roleAllowed, err = freshPermissions(proofCtx, target.GuildID, target.ID, memberID, roleIDs)
+		if ctx.Err() != nil {
+			return
+		}
+		// Only disclose the held policy to an authorized caller.
+		if err != nil || proofCtx.Err() != nil || !roleAllowed {
+			b.followUpWithEmbedHandle(handle, "❌ 권한 없음", deleteCommandDeniedMessage, 0xED4245)
+			return
+		}
+	}
+
+	storedMode, configErr := normalizePersistedCleanupConfig(held.Option, held.Interval)
+	if configErr != nil || !held.Enabled || held.PolicyRevision <= 0 || held.ConfigGeneration <= 0 ||
+		held.GuildID != target.GuildID || held.ChannelID != target.ID {
+		b.followUpWithEmbedHandle(handle, "❌ 오류", autoCleanupInvalidConfigStatus, 0xED4245)
+		return
+	}
+	if mode != storedMode || interval != held.Interval {
+		b.followUpWithEmbedHandle(handle, "❌ 삭제 설정 일시 중지", cleanupResumeExistingMessage, 0xED4245)
+		return
+	}
+
+	if memberID == "" {
+		permissions, _, err = freshPermissions(proofCtx, target.GuildID, target.ID, "", nil)
+	}
+	if ctx.Err() != nil {
+		return
+	}
+	if err != nil || proofCtx.Err() != nil || permissions < 0 {
+		b.followUpWithEmbedHandle(handle, "❌ 권한 확인 실패", commandTargetChannelUnverifiedMessage, 0xED4245)
+		return
+	}
+	if missing := missingCleanupAppPermissionLabels(permissions); len(missing) > 0 {
+		b.followUpWithEmbedHandle(handle, "❌ 권한 없음", cleanupAppPermissionDeniedMessage(missing), 0xED4245)
+		return
+	}
+
+	intent, err := b.beginCleanupPolicyIntent(proofCtx, target, observedRevision)
+	result := inactiveActivityPolicyUnchanged
+	defer func() { b.finishCleanupPolicyIntent(intent, result, true) }()
+	var committed *models.Channel
+	if err == nil {
+		if proofCtx.Err() == nil && (b.db != nil || b.reactivateCleanupPermissionSuspensionFn != nil) {
+			result = inactiveActivityPolicyAmbiguous
+		}
+		committed, err = b.reactivateCleanupPermissionSuspension(proofCtx, target.GuildID, target.ID, observedRevision, b.cleanupNow())
+		if err == nil {
+			result = inactiveActivityPolicyUnchanged // The reactivation CAS missed.
+			if committed != nil {
+				result = inactiveActivityPolicyCommitted
+			}
+		} else if result == inactiveActivityPolicyAmbiguous {
+			result = cleanupPolicyWriteFailure(intent, err, b.db != nil && b.reactivateCleanupPermissionSuspensionFn == nil)
+		}
+	}
+	if err != nil {
+		logger.Error("Failed to reactivate cleanup after permission proof: %v", err)
+		if ctx.Err() == nil {
+			b.followUpWithEmbedHandle(handle, "❌ 오류", "자동 삭제 재개에 실패했습니다. /풀봇 삭제 상태를 확인해 주세요.", 0xED4245)
+		}
+		return
+	}
+	cancelProof()
+	if ctx.Err() != nil {
+		return
+	}
+	if committed == nil {
+		b.followUpWithEmbedHandle(handle, "❌ 삭제 설정 변경됨", cleanupResumePolicyChanged, 0xED4245)
+		return
+	}
+
+	committedMode, err := normalizePersistedCleanupConfig(committed.Option, committed.Interval)
+	if err != nil || committedMode != mode || committed.Interval != interval ||
+		committed.GuildID != target.GuildID || committed.ChannelID != target.ID || !committed.Enabled ||
+		committed.PolicyRevision <= observedRevision || committed.ConfigGeneration <= observedGeneration ||
+		committed.PermissionSuspendedAt != nil || committed.DeniedRetryAt != nil || committed.DeniedAttempts != 0 ||
+		(committedMode == CleanupModeInactive && committed.LastActivity == nil) {
+		logger.Error("Invalid committed cleanup reactivation state for channel %s", target.ID)
+		b.followUpWithEmbedHandle(handle, "❌ 실행 상태 확인 실패", cleanupResumeInstallFailed, 0xED4245)
+		return
+	}
+	current, err := b.installReactivatedCleanupRuntimeTarget(ctx, target, committedMode, committed, observedOwner)
+	if ctx.Err() != nil {
+		return
+	}
+	if err != nil {
+		logger.Error("Failed to install reactivated cleanup runtime for channel %s: %v", target.ID, err)
+		b.followUpWithEmbedHandle(handle, "❌ 실행 상태 확인 실패", cleanupResumeInstallFailed, 0xED4245)
+		return
+	}
+	if !current {
+		b.followUpWithEmbedHandle(handle, "❌ 삭제 설정 변경됨", cleanupResumePolicyChanged, 0xED4245)
+		return
+	}
+	b.followUpWithEmbedHandle(handle, "✅ 자동 삭제 재개", fmt.Sprintf("<#%s> 채널의 자동 삭제를 기존 설정으로 재개했습니다.", target.ID), 0x57F287)
+}
+
+func (b *Bot) reactivateCleanupPermissionSuspension(ctx context.Context, guildID, channelID string, policyRevision int64, now time.Time) (*models.Channel, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if b.reactivateCleanupPermissionSuspensionFn != nil {
+		return b.reactivateCleanupPermissionSuspensionFn(ctx, guildID, channelID, policyRevision, now)
+	}
+	if b.db == nil {
+		return nil, fmt.Errorf("database is unavailable")
+	}
+	return b.db.ReactivateCleanupPermissionSuspension(ctx, guildID, channelID, policyRevision, now)
+}
+
+func (b *Bot) installReactivatedCleanupRuntimeTarget(ctx context.Context, target cleanupChannelTarget, mode string, committed *models.Channel, observedOwner *CleanupTask) (bool, error) {
+	taskKey := target.taskKey()
+	for b.waitForCleanupTaskStopResolution(ctx, taskKey, nil) && ctx.Err() == nil {
+		owner := b.currentCleanupTask(taskKey)
+		current, err := b.currentReactivatedCleanupConfig(ctx, target, mode, committed)
+		if err != nil || current == nil || ctx.Err() != nil {
+			return false, err
+		}
+		if mode == CleanupModeTimer {
+			ownerGeneration := inactiveCleanupTaskGeneration(owner)
+			if owner != nil {
+				if owner != observedOwner || ownerGeneration >= committed.ConfigGeneration {
+					return false, nil
+				}
+				removedTask, removed := b.removeObservedCleanupTask(taskKey, observedOwner)
+				if !removed && b.currentCleanupTask(taskKey) != nil {
+					return false, nil
+				}
+				cancelObservedCleanupTask(removedTask)
+			}
+			// Cancellation can run while a competing policy is installed. Recheck before admitting recovery.
+			if !b.waitForCleanupTaskStopResolution(ctx, taskKey, nil) || ctx.Err() != nil {
+				return false, nil
+			}
+			current, err = b.currentReactivatedCleanupConfig(ctx, target, mode, committed)
+			if err != nil || current == nil || ctx.Err() != nil {
+				return false, err
+			}
+			if b.cleanupStopInProgress(taskKey) {
+				continue
+			}
+			if b.currentCleanupTask(taskKey) != nil {
+				return false, nil
+			}
+			// The CAS already requeued existing expiry rows. Only scan for messages missed during the hold.
+			b.launchReactivatedTimerRestore(target, committed)
+			return true, nil
+		}
+
+		if matchesInactiveCleanupTaskPolicy(owner, current) {
+			_, owned, err := b.inactiveCleanupRunOwner(ctx, taskKey, owner)
+			if owned {
+				return true, nil
+			}
+			if err != nil && !errors.Is(err, errInactiveCleanupStopOverlap) {
+				return false, err
+			}
+			continue
+		}
+		if owner != nil && owner != observedOwner {
+			return false, fmt.Errorf("inactive cleanup runtime ownership changed")
+		}
+		installed := b.installInactiveCleanupRuntime(b.backgroundContext(), target, current, owner)
+		if installed || matchesInactiveCleanupTaskPolicy(b.currentCleanupTask(taskKey), current) {
+			current, err = b.currentReactivatedCleanupConfig(ctx, target, mode, committed)
+			return current != nil && ctx.Err() == nil && matchesInactiveCleanupTaskPolicy(b.currentCleanupTask(taskKey), current), err
+		}
+		if b.cleanupStopInProgress(taskKey) || (owner != nil && b.currentCleanupTask(taskKey) == nil) {
+			continue
+		}
+		current, err = b.currentReactivatedCleanupConfig(ctx, target, mode, committed)
+		if err != nil || current == nil {
+			return false, err
+		}
+		return false, fmt.Errorf("inactive cleanup runtime did not converge")
+	}
+	return false, nil
+}
+
+func (b *Bot) currentReactivatedCleanupConfig(ctx context.Context, target cleanupChannelTarget, mode string, committed *models.Channel) (*models.Channel, error) {
+	current, err := b.getInactiveCleanupChannelConfig(ctx, target.GuildID, target.ID)
+	if err != nil {
+		return nil, err
+	}
+	if current == nil || !current.Enabled || current.PermissionSuspendedAt != nil ||
+		current.GuildID != committed.GuildID || current.ChannelID != committed.ChannelID ||
+		current.PolicyRevision != committed.PolicyRevision || current.ConfigGeneration != committed.ConfigGeneration ||
+		current.Interval != committed.Interval || !timestampsEqual(current.LastActivity, committed.LastActivity) {
+		return nil, nil
+	}
+	currentMode, err := normalizePersistedCleanupConfig(current.Option, current.Interval)
+	if err != nil || currentMode != mode {
+		return nil, nil
+	}
+	return current, nil
+}
+
 func (b *Bot) handleDisableCleanupTargetHandle(handle commandInteractionHandle, channel cleanupChannelTarget) {
 	if err := b.stopCleanupTask(channel.GuildID, channel.ID); err != nil {
 		logger.Error("Failed to disable cleanup: %v", err)
@@ -175,6 +447,14 @@ func (b *Bot) handleDisableCleanupTargetHandle(handle commandInteractionHandle, 
 }
 
 func (b *Bot) applyAutoCleanupConfigTarget(ctx context.Context, channel cleanupChannelTarget, mode string, interval int) error {
+	intent, err := b.beginCleanupPolicyIntent(ctx, channel, 0)
+	if err != nil {
+		return err
+	}
+	result := inactiveActivityPolicyUnchanged
+	observedPolicy := false
+	defer func() { b.finishCleanupPolicyIntent(intent, result, observedPolicy) }()
+
 	now := normalizeTimestamp(time.Now())
 	taskKey := channel.taskKey()
 	observedOwner := b.currentCleanupTask(taskKey)
@@ -183,9 +463,8 @@ func (b *Bot) applyAutoCleanupConfigTarget(ctx context.Context, channel cleanupC
 	persistedSnapshotLoaded := false
 	previousSnapshotLookupFailed := false
 	shouldLoadPersistedSnapshot := observedOwner == nil || mode == CleanupModeTimer || observedOwner.Mode != CleanupModeTimer
-	if shouldLoadPersistedSnapshot && (b.getChannelConfigFn != nil || b.db != nil) {
-		var err error
-		previousConfig, err = b.getChannelConfig(channel.GuildID, channel.ID)
+	if shouldLoadPersistedSnapshot && (b.getInactiveCleanupChannelConfigFn != nil || b.getChannelConfigFn != nil || b.db != nil) {
+		previousConfig, err = b.getInactiveCleanupChannelConfig(ctx, channel.GuildID, channel.ID)
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
@@ -197,7 +476,12 @@ func (b *Bot) applyAutoCleanupConfigTarget(ctx context.Context, channel cleanupC
 		} else {
 			previousSnapshotKnown = true
 			persistedSnapshotLoaded = true
+			observedPolicy = inactiveActivityReconcileMode(previousConfig) != "" &&
+				previousConfig.GuildID == channel.GuildID && previousConfig.ChannelID == channel.ID
 		}
+	}
+	if previousConfig != nil && previousConfig.PermissionSuspendedAt != nil {
+		return database.ErrCleanupPermissionSuspended
 	}
 	config := &models.ChannelConfig{
 		GuildID:   channel.GuildID,
@@ -226,19 +510,22 @@ func (b *Bot) applyAutoCleanupConfigTarget(ctx context.Context, channel cleanupC
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
-	timerQueueReconciled := false
-	if mode == CleanupModeTimer && (!previousSnapshotKnown || hadTimerConfig) {
-		if err := b.replaceTimerConfigAndRequeueMessageExpiries(ctx, config); err != nil {
-			return err
-		}
-		if !previousSnapshotKnown {
-			b.launchTimerStartupRestore(channel.GuildID, channel.ID, 0)
-		}
-		timerQueueReconciled = true
+	timerQueueReconciled := mode == CleanupModeTimer && (!previousSnapshotKnown || hadTimerConfig)
+	authoritativeWrite := b.db != nil && b.replaceChannelConfigFn == nil
+	result = inactiveActivityPolicyAmbiguous
+	if timerQueueReconciled {
+		authoritativeWrite = b.db != nil && b.replaceTimerConfigAndRequeueMessageExpiriesFn == nil
+		err = b.replaceTimerConfigAndRequeueMessageExpiries(ctx, config)
 	} else {
-		if err := b.replaceChannelConfig(ctx, config, now); err != nil {
-			return err
-		}
+		err = b.replaceChannelConfig(ctx, config, now)
+	}
+	if err != nil {
+		result = cleanupPolicyWriteFailure(intent, err, authoritativeWrite)
+		return err
+	}
+	result = inactiveActivityPolicyCommitted
+	if timerQueueReconciled && !previousSnapshotKnown {
+		b.launchTimerStartupRestore(channel.GuildID, channel.ID, 0)
 	}
 	b.supersedeCleanupRecoveryBackoff(channel.GuildID, channel.ID)
 
@@ -524,6 +811,14 @@ func buildCleanupStatusDescription(config *models.Channel, timezone *time.Locati
 	normalizedMode, err := NormalizeCleanupMode(config.Option)
 	if err != nil || !isAutoCleanupIntervalValid(normalizedMode, config.Interval) {
 		return autoCleanupInvalidConfigStatus
+	}
+
+	if config.PermissionSuspendedAt != nil {
+		modeLabel := "비활성시 삭제"
+		if normalizedMode == CleanupModeTimer {
+			modeLabel = "타이머 삭제"
+		}
+		return fmt.Sprintf("**• 상태**: 권한 문제로 일시 중지\n**• 삭제 모드**: %s\n**• 설정 시간**: %s\n\n봇 권한을 복구한 뒤 같은 모드, 시간 `%d초`로 /풀봇 삭제 설정을 실행해 재개해 주세요.", modeLabel, formatInterval(config.Interval), config.Interval)
 	}
 
 	if normalizedMode == CleanupModeInactive {
