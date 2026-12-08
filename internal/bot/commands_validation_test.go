@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	disgobot "github.com/disgoorg/disgo/bot"
 	disgocache "github.com/disgoorg/disgo/cache"
@@ -15,8 +16,85 @@ import (
 	disgoevents "github.com/disgoorg/disgo/events"
 	"github.com/disgoorg/snowflake/v2"
 	"poolbot/internal/config"
+	"poolbot/internal/models"
 	"poolbot/internal/tts"
 )
+
+func TestNormalizeImmediateCleanupInputDurations(t *testing.T) {
+	tests := []struct {
+		name        string
+		input       string
+		wantSeconds int
+		wantDisplay string
+	}{
+		{name: "Korean seconds", input: "15초", wantSeconds: 15, wantDisplay: "15초"},
+		{name: "normalized English seconds", input: "\t15S\n", wantSeconds: 15, wantDisplay: "15s"},
+		{name: "Korean minutes", input: "3분", wantSeconds: 180, wantDisplay: "3분"},
+		{name: "English minutes", input: "3m", wantSeconds: 180, wantDisplay: "3m"},
+		{name: "Korean hours", input: "2시간", wantSeconds: 7200, wantDisplay: "2시간"},
+		{name: "English hours", input: "2h", wantSeconds: 7200, wantDisplay: "2h"},
+		{name: "Korean days", input: "2일", wantSeconds: 172800, wantDisplay: "2일"},
+		{name: "English days", input: "2d", wantSeconds: 172800, wantDisplay: "2d"},
+		{name: "trimmed unitless minutes", input: " 3 ", wantSeconds: 180, wantDisplay: "3분"},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			duration, display, ok := normalizeImmediateCleanupInput(test.input)
+			if !ok || duration == nil {
+				t.Fatalf("expected %q to produce a duration, got duration=%v display=%q ok=%t", test.input, duration, display, ok)
+			}
+			if want := time.Duration(test.wantSeconds) * time.Second; *duration != want {
+				t.Errorf("duration for %q = %v, want %v", test.input, *duration, want)
+			}
+			if display != test.wantDisplay {
+				t.Errorf("display for %q = %q, want %q", test.input, display, test.wantDisplay)
+			}
+		})
+	}
+}
+
+func TestParseAutoCleanupTimeRejectsInvalidDurations(t *testing.T) {
+	const wantMessage = "잘못된 시간 형식입니다.\n예: 30초, 10분, 1시간, 1일"
+	for _, input := range []string{"0초", "-1M", "1.5h", "1h30m", "5w", "1 분", "9223372036854775808s"} {
+		t.Run(input, func(t *testing.T) {
+			interval, disable, message := parseAutoCleanupTime(CleanupModeInactive, input)
+			if interval != 0 || disable || message != wantMessage {
+				t.Fatalf("validation for %q = (%d, %t, %q), want (0, false, %q)", input, interval, disable, message, wantMessage)
+			}
+		})
+	}
+}
+
+func TestCleanupStatusFormatsIntervals(t *testing.T) {
+	tests := []struct {
+		seconds int
+		want    string
+	}{
+		{seconds: 59, want: "59초"},
+		{seconds: 60, want: "1분"},
+		{seconds: 61, want: "1분 1초"},
+		{seconds: 3599, want: "59분 59초"},
+		{seconds: 3600, want: "1시간"},
+		{seconds: 3601, want: "1시간 1초"},
+		{seconds: 3660, want: "1시간 1분"},
+		{seconds: 86399, want: "23시간 59분 59초"},
+		{seconds: 86400, want: "1일"},
+		{seconds: 86461, want: "1일 1분 1초"},
+		{seconds: 90061, want: "1일 1시간 1분 1초"},
+	}
+
+	for _, test := range tests {
+		t.Run(fmt.Sprint(test.seconds), func(t *testing.T) {
+			config := &models.Channel{Enabled: true, Option: CleanupModeInactive, Interval: test.seconds}
+			description := buildCleanupStatusDescription(config, time.UTC, time.Time{})
+			line, _, _ := strings.Cut(description, "\n")
+			if want := "**• 비활성 기준 시간**: " + test.want; line != want {
+				t.Fatalf("interval display for %d seconds = %q, want %q", test.seconds, line, want)
+			}
+		})
+	}
+}
 
 func TestParseAutoCleanupTimeRejectsSubMinuteTimerTTL(t *testing.T) {
 	inputs := []string{"59s", "30초", "1초"}
@@ -46,8 +124,8 @@ func TestParseAutoCleanupTimeTimerRange(t *testing.T) {
 	}{
 		{name: "accepts minimum timer", input: "60s", wantInterval: 60},
 		{name: "accepts maximum timer", input: "10m", wantInterval: 600},
-		{name: "rejects below minimum", input: "59s", wantMessage: timerCleanupMinimumTTLMessage},
-		{name: "rejects above maximum", input: "11m", wantMessage: timerCleanupMaximumTTLMessage},
+		{name: "rejects below minimum", input: "59s", wantMessage: "타이머 삭제는 최소 1분부터 설정할 수 있습니다."},
+		{name: "rejects above maximum", input: "601s", wantMessage: "타이머 삭제는 최대 10분까지 설정할 수 있습니다."},
 	}
 
 	for _, test := range tests {

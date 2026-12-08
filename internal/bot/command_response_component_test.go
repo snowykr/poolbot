@@ -2,10 +2,15 @@ package bot
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"net/http"
+	"net/http/httptest"
 	"testing"
 
+	disgobot "github.com/disgoorg/disgo/bot"
 	disgodiscord "github.com/disgoorg/disgo/discord"
+	disgorest "github.com/disgoorg/disgo/rest"
 )
 
 func TestDiscordMessageSpecMapsRichEmbedComponentsAndModal(t *testing.T) {
@@ -167,24 +172,111 @@ func TestCommandInteractionResponseTypesIncludeComponentsAndModals(t *testing.T)
 	}
 }
 
-func TestClassifyDiscordMessageRESTError(t *testing.T) {
+func TestDisgoRuntimeClassifiesMessageRESTError(t *testing.T) {
 	tests := []struct {
-		name string
-		err  error
-		want discordMessageRESTErrorKind
+		name   string
+		status int
+		body   string
+		code   disgorest.JSONErrorCode
+		want   discordMessageRESTErrorKind
 	}{
-		{name: "unknown message", err: terminalChannelLookupError(http.StatusNotFound, discordErrCodeUnknownMessage, "Unknown Message"), want: discordMessageRESTErrorUnknownMessage},
-		{name: "unknown channel", err: terminalChannelLookupError(http.StatusNotFound, discordErrCodeUnknownChannel, "Unknown Channel"), want: discordMessageRESTErrorUnknownChannel},
-		{name: "forbidden", err: terminalChannelLookupError(http.StatusForbidden, discordErrCodeMissingPermissions, "Missing Permissions"), want: discordMessageRESTErrorForbidden},
-		{name: "transient", err: terminalChannelLookupError(http.StatusBadGateway, 0, "Bad Gateway"), want: discordMessageRESTErrorTransient},
-		{name: "rate limited without retry header", err: terminalChannelLookupError(http.StatusTooManyRequests, 0, "rate limited"), want: discordMessageRESTErrorTransient},
-		{name: "network timeout", err: context.DeadlineExceeded, want: discordMessageRESTErrorTransient},
+		{
+			name:   "unknown message",
+			status: http.StatusNotFound,
+			body:   `{"code":10008,"message":"Unknown Message"}`,
+			code:   disgorest.JSONErrorCodeUnknownMessage,
+			want:   discordMessageRESTErrorUnknownMessage,
+		},
+		{
+			name:   "unknown channel",
+			status: http.StatusNotFound,
+			body:   `{"code":10003,"message":"Unknown Channel"}`,
+			code:   disgorest.JSONErrorCodeUnknownChannel,
+			want:   discordMessageRESTErrorUnknownChannel,
+		},
+		{
+			name:   "not found without a resource code",
+			status: http.StatusNotFound,
+			body:   `{"code":0,"message":"404: Not Found"}`,
+			want:   discordMessageRESTErrorOther,
+		},
+		{
+			name:   "missing permissions",
+			status: http.StatusForbidden,
+			body:   `{"code":50013,"message":"Missing Permissions"}`,
+			code:   disgorest.JSONErrorCodeLackPermissionsToPerformAction,
+			want:   discordMessageRESTErrorForbidden,
+		},
+		{
+			name:   "missing access",
+			status: http.StatusForbidden,
+			body:   `{"code":50001,"message":"Missing Access"}`,
+			code:   disgorest.JSONErrorCodeMissingAccess,
+			want:   discordMessageRESTErrorForbidden,
+		},
+		{
+			name:   "forbidden without a Discord code",
+			status: http.StatusForbidden,
+			body:   "Forbidden",
+			want:   discordMessageRESTErrorForbidden,
+		},
+		{
+			name:   "bad gateway with a non-JSON body",
+			status: http.StatusBadGateway,
+			body:   "Bad Gateway",
+			want:   discordMessageRESTErrorTransient,
+		},
+		{
+			name:   "rate limited without retry header",
+			status: http.StatusTooManyRequests,
+			body:   `{"message":"You are being rate limited.","retry_after":0.25,"global":false}`,
+			want:   discordMessageRESTErrorTransient,
+		},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			if got := classifyDiscordMessageRESTError(test.err); got != test.want {
-				t.Fatalf("classifyDiscordMessageRESTError() = %q, want %q", got, test.want)
+			transport := messageRESTRoundTripper(func(req *http.Request) (*http.Response, error) {
+				if req.Method != http.MethodDelete || req.URL.Path != "/channels/123/messages/456" {
+					t.Fatalf("unexpected message request: %s %s", req.Method, req.URL.Path)
+				}
+				response := httptest.NewRecorder()
+				response.WriteHeader(test.status)
+				response.WriteString(test.body)
+				return response.Result(), nil
+			})
+			client := disgorest.NewClient("",
+				disgorest.WithURL("https://discord.invalid"),
+				disgorest.WithHTTPClient(&http.Client{Transport: transport}),
+				disgorest.WithRateLimiter(disgorest.NewNoopRateLimiter()),
+			)
+			runtime := newDisgoRuntime(&disgobot.Client{Rest: disgorest.New(client)})
+
+			err := runtime.ChannelMessageDelete("123", "456")
+			var restErr *disgorest.Error
+			if !errors.As(err, &restErr) || restErr == nil || restErr.Response == nil {
+				t.Fatalf("ChannelMessageDelete() error = %T %v, want a Disgo REST error with an HTTP response", err, err)
+			}
+			if restErr.Response.StatusCode != test.status || restErr.Code != test.code {
+				t.Fatalf("decoded status/code = %d/%d, want %d/%d", restErr.Response.StatusCode, restErr.Code, test.status, test.code)
+			}
+			if got := runtime.ClassifyMessageRESTError(err); got != test.want {
+				t.Errorf("ClassifyMessageRESTError() = %q, want %q", got, test.want)
+			}
+			if got := runtime.ClassifyMessageRESTError(fmt.Errorf("delete panel message: %w", err)); got != test.want {
+				t.Errorf("ClassifyMessageRESTError(wrapped) = %q, want %q", got, test.want)
 			}
 		})
 	}
+}
+
+func TestClassifyDiscordMessageRESTErrorDeadlineExceeded(t *testing.T) {
+	if got := classifyDiscordMessageRESTError(context.DeadlineExceeded); got != discordMessageRESTErrorTransient {
+		t.Fatalf("classifyDiscordMessageRESTError(deadline exceeded) = %q, want %q", got, discordMessageRESTErrorTransient)
+	}
+}
+
+type messageRESTRoundTripper func(*http.Request) (*http.Response, error)
+
+func (f messageRESTRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	return f(req)
 }
