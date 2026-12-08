@@ -837,7 +837,6 @@ func TestTTSSessionManagerAllowsLookaheadForStreamingGTTSVoice(t *testing.T) {
 func TestQueuedGTTSPlaybackConsumesBufferedLookaheadBeforeStreaming(t *testing.T) {
 	b, synth, _, conn, currentConfig := newPlaybackTestBot(t)
 	setTTSPlaybackFrameWaitForTest(t, func(ctx context.Context, delay time.Duration) error { return nil })
-	setTTSPlaybackSpeakingBoundaryWaitForTest(t, func(ctx context.Context, delay time.Duration) error { return nil })
 	streamAudio := append(buildTestOggPage(1, 0, 0, []byte{8}, []byte("OpusHead")), buildTestOggPage(1, 1, 0, []byte{3}, []byte{0x01, 0x02, 0x03})...)
 	synth.streamResponseFn = func(ctx context.Context, req tts.SynthesizeRequest) (*tts.SynthesizeStreamResponse, error) {
 		if req.MessageID != "job-gtts-1" {
@@ -1662,27 +1661,16 @@ func TestTTSPlaybackStreamSetupDiagnosticLog(t *testing.T) {
 	assertNoLegacyTTSErrorField(t, line)
 }
 
-func TestTTSPlaybackSpeakingCycleFinalizerStopsBeforeBoundaryWait(t *testing.T) {
-	events := make([]string, 0, 2)
-	conn := &playbackVoiceConnection{}
-	conn.speakingFn = func(state bool) error {
-		if state {
-			events = append(events, "speak:true")
-		} else {
-			events = append(events, "speak:false")
-		}
+func TestTTSPlaybackSpeakingCycleFinalizerStopsWithoutTerminalFramesWhenAlreadyCanceled(t *testing.T) {
+	conn := &playbackVoiceConnection{sendFrameFn: func(context.Context, []byte) error {
+		t.Fatal("expected already-canceled finalizer not to send terminal frames")
 		return nil
-	}
-	setTTSPlaybackSpeakingBoundaryWaitForTest(t, func(ctx context.Context, delay time.Duration) error {
-		if delay != ttsPlaybackSpeakingStopDwellDuration {
-			t.Fatalf("expected speaking stop dwell %s, got %s", ttsPlaybackSpeakingStopDwellDuration, delay)
-		}
-		events = append(events, "boundary-wait")
-		return nil
-	})
+	}}
 
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
 	speakingEnabled := true
-	connectionReusable, err := finalizeTTSPlaybackSpeakingCycle(context.Background(), conn, &speakingEnabled, false)
+	connectionReusable, err := finalizeTTSPlaybackSpeakingCycle(ctx, conn, &speakingEnabled, false)
 	if err != nil {
 		t.Fatalf("finalizeTTSPlaybackSpeakingCycle returned error: %v", err)
 	}
@@ -1692,9 +1680,9 @@ func TestTTSPlaybackSpeakingCycleFinalizerStopsBeforeBoundaryWait(t *testing.T) 
 	if speakingEnabled {
 		t.Fatal("expected speaking finalizer to clear caller-owned speaking flag")
 	}
-	want := []string{"speak:false", "boundary-wait"}
-	if !slices.Equal(events, want) {
-		t.Fatalf("unexpected finalizer event order: got %v want %v", events, want)
+	_, speakingStates, _ := conn.snapshot()
+	if !slices.Equal(speakingStates, []bool{false}) {
+		t.Fatalf("expected exactly one speaking stop after cancellation, got %v", speakingStates)
 	}
 }
 
@@ -1719,10 +1707,6 @@ func TestTTSPlaybackSpeakingCycleFinalizerSendsFivePacedTerminalSilenceFramesBef
 		events = append(events, "frame-wait")
 		return nil
 	})
-	setTTSPlaybackSpeakingBoundaryWaitForTest(t, func(context.Context, time.Duration) error {
-		events = append(events, "boundary-wait")
-		return nil
-	})
 
 	speakingEnabled := true
 	connectionReusable, err := finalizeTTSPlaybackSpeakingCycle(context.Background(), conn, &speakingEnabled, false)
@@ -1741,64 +1725,20 @@ func TestTTSPlaybackSpeakingCycleFinalizerSendsFivePacedTerminalSilenceFramesBef
 		"silence", "frame-wait",
 		"silence", "frame-wait",
 		"silence", "frame-wait",
-		"speak:false", "boundary-wait",
+		"speak:false",
 	}
 	if !slices.Equal(events, want) {
 		t.Fatalf("unexpected terminal silence finalizer order: got %v want %v", events, want)
 	}
 }
 
-func TestTTSPlaybackSpeakingStopDwellDefaultDurationIsZero(t *testing.T) {
-	if got, want := ttsPlaybackSpeakingStopDwellDuration, time.Duration(0); got != want {
-		t.Fatalf("unexpected speaking stop dwell: got %s want %s", got, want)
-	}
-}
-
-func TestTTSPlaybackSpeakingCycleFinalizerCancelAbortsBoundaryDwell(t *testing.T) {
-	events := make([]string, 0, 2)
-	conn := &playbackVoiceConnection{speakingFn: func(state bool) error {
-		if !state {
-			events = append(events, "speak:false")
-		}
-		return nil
-	}}
-	setTTSPlaybackSpeakingBoundaryWaitForTest(t, func(ctx context.Context, delay time.Duration) error {
-		events = append(events, "boundary-wait")
-		<-ctx.Done()
-		return ctx.Err()
-	})
-
-	ctx, cancel := context.WithCancel(context.Background())
-	cancel()
-	speakingEnabled := true
-	connectionReusable, err := finalizeTTSPlaybackSpeakingCycle(ctx, conn, &speakingEnabled, false)
-	if !stdErrors.Is(err, context.Canceled) {
-		t.Fatalf("expected canceled boundary dwell, got %v", err)
-	}
-	if !connectionReusable {
-		t.Fatal("expected cancellation during boundary dwell to keep connection reusable")
-	}
-	if speakingEnabled {
-		t.Fatal("expected speaking finalizer to clear caller-owned speaking flag before canceled dwell")
-	}
-	want := []string{"speak:false", "boundary-wait"}
-	if !slices.Equal(events, want) {
-		t.Fatalf("unexpected canceled finalizer event order: got %v want %v", events, want)
-	}
-}
-
 func TestTTSPlaybackSpeakingCycleFinalizerStopFailureMarksConnectionNotReusable(t *testing.T) {
-	waitCalled := false
 	conn := &playbackVoiceConnection{speakingFn: func(state bool) error {
 		if !state {
 			return stdErrors.New("stop failed")
 		}
 		return nil
 	}}
-	setTTSPlaybackSpeakingBoundaryWaitForTest(t, func(ctx context.Context, delay time.Duration) error {
-		waitCalled = true
-		return nil
-	})
 
 	speakingEnabled := true
 	connectionReusable, err := finalizeTTSPlaybackSpeakingCycle(context.Background(), conn, &speakingEnabled, false)
@@ -1810,9 +1750,6 @@ func TestTTSPlaybackSpeakingCycleFinalizerStopFailureMarksConnectionNotReusable(
 	}
 	if speakingEnabled {
 		t.Fatal("expected speaking flag to clear after failed stop attempt")
-	}
-	if waitCalled {
-		t.Fatal("expected boundary dwell to be skipped after speaking stop failure")
 	}
 }
 
@@ -1826,10 +1763,6 @@ func TestTTSPlaybackSpeakingCycleFinalizerTerminalSilenceFailureMarksConnectionN
 		return nil
 	}}
 	setTTSPlaybackFrameWaitForTest(t, func(context.Context, time.Duration) error {
-		waitCalled = true
-		return nil
-	})
-	setTTSPlaybackSpeakingBoundaryWaitForTest(t, func(context.Context, time.Duration) error {
 		waitCalled = true
 		return nil
 	})
@@ -1849,30 +1782,28 @@ func TestTTSPlaybackSpeakingCycleFinalizerTerminalSilenceFailureMarksConnectionN
 		t.Fatal("expected terminal silence send failure to clear speaking state")
 	}
 	if waitCalled {
-		t.Fatal("expected terminal silence send failure to skip waits")
+		t.Fatal("expected terminal silence send failure to skip frame pacing")
 	}
 }
 
-func appendTTSPlaybackTerminalSilenceCycleEvents(events []string, jobID string, preSignaled bool) []string {
-	if preSignaled {
-		events = append(events, jobID+":speak:true")
-	}
-	events = append(events, jobID+":audio")
-	for range ttsPlaybackTerminalSilenceFrameCount {
+func appendTTSPlaybackTerminalSilenceCycleEvents(events []string, jobID string) []string {
+	events = append(events, jobID+":start", jobID+":speak:true", jobID+":audio")
+	for range 5 {
 		events = append(events, jobID+":terminal-silence")
 	}
-	return append(events, jobID+":speak:false", jobID+":boundary-wait")
+	return append(events, jobID+":speak:false", jobID+":complete")
 }
 
 func appendTTSPlaybackPacketTriggeredTerminalSilenceCycleEvents(events []string, jobID string) []string {
-	events = append(events, jobID+":audio", jobID+":speak:true")
-	for range ttsPlaybackTerminalSilenceFrameCount {
+	events = append(events, jobID+":start", jobID+":audio", jobID+":speak:true")
+	for range 5 {
 		events = append(events, jobID+":terminal-silence")
 	}
-	return append(events, jobID+":speak:false", jobID+":boundary-wait")
+	return append(events, jobID+":speak:false", jobID+":complete")
 }
 
-func TestBufferedPlaybackSpeakingCycleBoundaryOrdersNextJobAfterStopDwell(t *testing.T) {
+func TestBufferedPlaybackSpeakingCycleBoundaryWaitsForStopReturn(t *testing.T) {
+	const firstJobID, secondJobID = "job1", "job2"
 	b, _, _, conn, currentConfig := newPlaybackTestBot(t)
 	b.encodeTTSAudioFn = func(ctx context.Context, wav []byte) ([]byte, error) {
 		return buildTestOggPage(1, 0, 0, []byte{3}, []byte{0x01, 0x02, 0x03}), nil
@@ -1881,17 +1812,13 @@ func TestBufferedPlaybackSpeakingCycleBoundaryOrdersNextJobAfterStopDwell(t *tes
 	setTTSPlaybackFrameWaitForTest(t, func(ctx context.Context, delay time.Duration) error { return nil })
 
 	var eventsMu sync.Mutex
-	events := make([]string, 0, 24)
-	eventCh := make(chan struct{}, 24)
+	var events []string
+	done := make(chan struct{})
 	currentJobID := ""
 	appendEvent := func(event string) {
 		eventsMu.Lock()
 		events = append(events, event)
 		eventsMu.Unlock()
-		select {
-		case eventCh <- struct{}{}:
-		default:
-		}
 	}
 	jobID := func() string {
 		eventsMu.Lock()
@@ -1901,14 +1828,30 @@ func TestBufferedPlaybackSpeakingCycleBoundaryOrdersNextJobAfterStopDwell(t *tes
 	b.runTTSPlaybackJobFn = func(ctx context.Context, control *ttsSessionPlaybackControl, job *ttsIngressJob) error {
 		eventsMu.Lock()
 		currentJobID = job.MessageID
+		events = append(events, job.MessageID+":start")
 		eventsMu.Unlock()
-		return b.runTTSPlaybackJob(ctx, control, job)
+		err := b.runTTSPlaybackJob(ctx, control, job)
+		if err == nil {
+			appendEvent(job.MessageID + ":complete")
+		}
+		if job.MessageID == secondJobID {
+			close(done)
+		}
+		return err
 	}
+	firstStopEntered, allowFirstStopReturn := make(chan struct{}), make(chan struct{})
+	notifyFirstStop := sync.OnceFunc(func() { close(firstStopEntered) })
+	releaseFirstStop := sync.OnceFunc(func() { close(allowFirstStopReturn) })
 	conn.speakingFn = func(state bool) error {
+		id := jobID()
 		if state {
-			appendEvent(jobID() + ":speak:true")
+			appendEvent(id + ":speak:true")
 		} else {
-			appendEvent(jobID() + ":speak:false")
+			if id == firstJobID {
+				notifyFirstStop()
+				<-allowFirstStopReturn
+			}
+			appendEvent(id + ":speak:false")
 		}
 		return nil
 	}
@@ -1923,43 +1866,29 @@ func TestBufferedPlaybackSpeakingCycleBoundaryOrdersNextJobAfterStopDwell(t *tes
 		}
 		return nil
 	}
-	setTTSPlaybackSpeakingBoundaryWaitForTest(t, func(ctx context.Context, delay time.Duration) error {
-		if id := jobID(); id == "job1" || id == "job2" {
-			appendEvent(id + ":boundary-wait")
-		}
-		return nil
-	})
 
 	manager := b.getTTSSessionManager()
 	t.Cleanup(manager.Shutdown)
-	if err := manager.Enqueue(&ttsIngressJob{GuildID: "guild-1", MessageID: "job1", AuthorID: "author-1", TargetVoiceChannelID: "voice-1", VoiceKey: "kr-default", ConfigGeneration: currentConfig.ConfigGeneration, NormalizedText: "첫번째"}); err != nil {
+	t.Cleanup(releaseFirstStop)
+	if err := manager.Enqueue(&ttsIngressJob{GuildID: "guild-1", MessageID: firstJobID, AuthorID: "author-1", TargetVoiceChannelID: "voice-1", VoiceKey: "kr-default", ConfigGeneration: currentConfig.ConfigGeneration, NormalizedText: "첫번째"}); err != nil {
 		t.Fatalf("enqueue job1 returned error: %v", err)
 	}
-	if err := manager.Enqueue(&ttsIngressJob{GuildID: "guild-1", MessageID: "job2", AuthorID: "author-1", TargetVoiceChannelID: "voice-1", VoiceKey: "kr-default", ConfigGeneration: currentConfig.ConfigGeneration, NormalizedText: "두번째"}); err != nil {
+	requireSignal(t, firstStopEntered, "first buffered job Speaking(false) call")
+	if err := manager.Enqueue(&ttsIngressJob{GuildID: "guild-1", MessageID: secondJobID, AuthorID: "author-1", TargetVoiceChannelID: "voice-1", VoiceKey: "kr-default", ConfigGeneration: currentConfig.ConfigGeneration, NormalizedText: "두번째"}); err != nil {
 		t.Fatalf("enqueue job2 returned error: %v", err)
 	}
+	if state, _, queued, _, ok := manager.sessionSnapshot("guild-1"); !ok || state != ttsSessionStatePlaying || queued != 1 {
+		t.Fatalf("expected next job to stay queued while speaking stop is blocked, got state=%q queued=%d session=%t", state, queued, ok)
+	}
+	releaseFirstStop()
 
-	want := appendTTSPlaybackTerminalSilenceCycleEvents(nil, "job1", true)
-	want = appendTTSPlaybackTerminalSilenceCycleEvents(want, "job2", true)
-	timeout := time.After(time.Second)
-	for {
-		select {
-		case <-eventCh:
-			eventsMu.Lock()
-			got := append([]string(nil), events...)
-			eventsMu.Unlock()
-			if slices.Equal(got, want) {
-				return
-			}
-			if len(got) >= len(want) {
-				t.Fatalf("unexpected buffered speaking boundary order: got %v want %v", got, want)
-			}
-		case <-timeout:
-			eventsMu.Lock()
-			got := append([]string(nil), events...)
-			eventsMu.Unlock()
-			t.Fatalf("timed out waiting for buffered speaking boundary order: got %v want %v", got, want)
-		}
+	requireSignal(t, done, "second buffered job completion")
+	want := appendTTSPlaybackTerminalSilenceCycleEvents(nil, firstJobID)
+	want = appendTTSPlaybackTerminalSilenceCycleEvents(want, secondJobID)
+	eventsMu.Lock()
+	defer eventsMu.Unlock()
+	if !slices.Equal(events, want) {
+		t.Fatalf("unexpected buffered speaking boundary order: got %v want %v", events, want)
 	}
 }
 
@@ -1971,7 +1900,6 @@ func TestBufferedPlaybackSpeakingStopFailureReplacesConnectionAndKeepsQueuedJob(
 		return buildTestOggPage(1, 0, 0, []byte{3}, []byte{0x01, 0x02, 0x03}), nil
 	}
 	setTTSPlaybackFrameWaitForTest(t, func(ctx context.Context, delay time.Duration) error { return nil })
-	setTTSPlaybackSpeakingBoundaryWaitForTest(t, func(ctx context.Context, delay time.Duration) error { return nil })
 	conn1.speakingFn = func(state bool) error {
 		if !state {
 			return stdErrors.New("stop speaking failed")
@@ -2021,30 +1949,27 @@ func TestBufferedPlaybackSpeakingStopFailureReplacesConnectionAndKeepsQueuedJob(
 	}
 }
 
-func TestStreamingPlaybackSpeakingCycleBoundaryOrdersNextJobAfterStopDwell(t *testing.T) {
+func TestStreamingPlaybackSpeakingCycleCompletesBeforeNextBufferedJob(t *testing.T) {
+	const firstJobID, secondJobID = "job-stream-boundary-1", "job-stream-boundary-2"
 	b, synth, _, conn, currentConfig := newPlaybackTestBot(t)
 	synth.streamResponseFn = func(ctx context.Context, req tts.SynthesizeRequest) (*tts.SynthesizeStreamResponse, error) {
 		stream := append(buildTestOggPage(1, 0, 0, []byte{8}, []byte("OpusHead")), buildTestOggPage(1, 1, 0, []byte{3}, []byte{0x01, 0x02, 0x03})...)
 		return &tts.SynthesizeStreamResponse{Body: io.NopCloser(bytes.NewReader(stream)), ContentType: "audio/ogg"}, nil
 	}
 	b.encodeTTSAudioFn = func(context.Context, []byte) ([]byte, error) {
-		return buildTestOggPage(1, 0, 0, []byte{3}, []byte{0x01, 0x02, 0x03}), nil
+		return buildTestOggPage(1, 0, 0, []byte{3}, []byte{0x04, 0x05, 0x06}), nil
 	}
 
 	setTTSPlaybackFrameWaitForTest(t, func(ctx context.Context, delay time.Duration) error { return nil })
 
 	var eventsMu sync.Mutex
-	events := make([]string, 0, 24)
-	eventCh := make(chan struct{}, 24)
+	var events []string
+	done := make(chan struct{})
 	currentJobID := ""
 	appendEvent := func(event string) {
 		eventsMu.Lock()
 		events = append(events, event)
 		eventsMu.Unlock()
-		select {
-		case eventCh <- struct{}{}:
-		default:
-		}
 	}
 	jobID := func() string {
 		eventsMu.Lock()
@@ -2054,8 +1979,16 @@ func TestStreamingPlaybackSpeakingCycleBoundaryOrdersNextJobAfterStopDwell(t *te
 	b.runTTSPlaybackJobFn = func(ctx context.Context, control *ttsSessionPlaybackControl, job *ttsIngressJob) error {
 		eventsMu.Lock()
 		currentJobID = job.MessageID
+		events = append(events, job.MessageID+":start")
 		eventsMu.Unlock()
-		return b.runTTSPlaybackJob(ctx, control, job)
+		err := b.runTTSPlaybackJob(ctx, control, job)
+		if err == nil {
+			appendEvent(job.MessageID + ":complete")
+		}
+		if job.MessageID == secondJobID {
+			close(done)
+		}
+		return err
 	}
 	conn.forcePreSignalFn = func() bool { return true }
 	conn.speakingFn = func(state bool) error {
@@ -2077,47 +2010,32 @@ func TestStreamingPlaybackSpeakingCycleBoundaryOrdersNextJobAfterStopDwell(t *te
 		}
 		return nil
 	}
-	setTTSPlaybackSpeakingBoundaryWaitForTest(t, func(ctx context.Context, delay time.Duration) error {
-		if id := jobID(); id == "job-stream-boundary-1" || id == "job-stream-boundary-2" {
-			appendEvent(id + ":boundary-wait")
-		}
-		return nil
-	})
 
 	manager := b.getTTSSessionManager()
 	t.Cleanup(manager.Shutdown)
-	if err := manager.Enqueue(&ttsIngressJob{GuildID: "guild-1", MessageID: "job-stream-boundary-1", AuthorID: "author-1", TargetVoiceChannelID: "voice-1", VoiceKey: tts.VoiceKeyGTTSKo, ConfigGeneration: currentConfig.ConfigGeneration, NormalizedText: "첫번째"}); err != nil {
+	if err := manager.Enqueue(&ttsIngressJob{GuildID: "guild-1", MessageID: firstJobID, AuthorID: "author-1", TargetVoiceChannelID: "voice-1", VoiceKey: tts.VoiceKeyGTTSKo, ConfigGeneration: currentConfig.ConfigGeneration, NormalizedText: "첫번째"}); err != nil {
 		t.Fatalf("enqueue job-stream-boundary-1 returned error: %v", err)
 	}
-	if err := manager.Enqueue(&ttsIngressJob{GuildID: "guild-1", MessageID: "job-stream-boundary-2", AuthorID: "author-1", TargetVoiceChannelID: "voice-1", VoiceKey: tts.VoiceKeyGTTSKo, ConfigGeneration: currentConfig.ConfigGeneration, NormalizedText: "두번째"}); err != nil {
+	if err := manager.Enqueue(&ttsIngressJob{GuildID: "guild-1", MessageID: secondJobID, AuthorID: "author-1", TargetVoiceChannelID: "voice-1", VoiceKey: tts.VoiceKeyEdgeFemale, ConfigGeneration: currentConfig.ConfigGeneration, NormalizedText: "두번째"}); err != nil {
 		t.Fatalf("enqueue job-stream-boundary-2 returned error: %v", err)
 	}
 
-	want := appendTTSPlaybackTerminalSilenceCycleEvents(nil, "job-stream-boundary-1", true)
-	want = appendTTSPlaybackTerminalSilenceCycleEvents(want, "job-stream-boundary-2", true)
-	timeout := time.After(time.Second)
-	for {
-		select {
-		case <-eventCh:
-			eventsMu.Lock()
-			got := append([]string(nil), events...)
-			eventsMu.Unlock()
-			if slices.Equal(got, want) {
-				return
-			}
-			if len(got) >= len(want) {
-				t.Fatalf("unexpected streaming speaking boundary order: got %v want %v", got, want)
-			}
-		case <-timeout:
-			eventsMu.Lock()
-			got := append([]string(nil), events...)
-			eventsMu.Unlock()
-			t.Fatalf("timed out waiting for streaming speaking boundary order: got %v want %v", got, want)
-		}
+	requireSignal(t, done, "queued job completion after streaming playback")
+	want := appendTTSPlaybackTerminalSilenceCycleEvents(nil, firstJobID)
+	want = appendTTSPlaybackTerminalSilenceCycleEvents(want, secondJobID)
+	eventsMu.Lock()
+	defer eventsMu.Unlock()
+	if !slices.Equal(events, want) {
+		t.Fatalf("unexpected streaming speaking boundary order: got %v want %v", events, want)
+	}
+	frames, _, _ := conn.snapshot()
+	if len(frames) != 12 || !bytes.Equal(frames[0], []byte{0x01, 0x02, 0x03}) || !bytes.Equal(frames[6], []byte{0x04, 0x05, 0x06}) {
+		t.Fatalf("expected streamed and buffered audio in order, got frames %x", frames)
 	}
 }
 
-func TestPendingZeroDelayedTransportSpeakingCycleBoundaryOrdersNextJobAfterStopDwell(t *testing.T) {
+func TestPendingZeroDelayedTransportCompletesPacketTriggeredSpeakingCycleBeforeNextJob(t *testing.T) {
+	const firstJobID, secondJobID = "job-pending-zero-boundary-1", "job-pending-zero-boundary-2"
 	b, synth, _, conn, currentConfig := newPlaybackTestBot(t)
 	synth.streamResponseFn = func(ctx context.Context, req tts.SynthesizeRequest) (*tts.SynthesizeStreamResponse, error) {
 		stream := append(buildTestOggPage(1, 0, 0, []byte{8}, []byte("OpusHead")), buildTestOggPage(1, 1, 0, []byte{3}, []byte{0x01, 0x02, 0x03})...)
@@ -2130,17 +2048,13 @@ func TestPendingZeroDelayedTransportSpeakingCycleBoundaryOrdersNextJobAfterStopD
 	setTTSPlaybackFrameWaitForTest(t, func(ctx context.Context, delay time.Duration) error { return nil })
 
 	var eventsMu sync.Mutex
-	events := make([]string, 0, 24)
-	eventCh := make(chan struct{}, 24)
+	var events []string
+	done := make(chan struct{})
 	currentJobID := ""
 	appendEvent := func(event string) {
 		eventsMu.Lock()
 		events = append(events, event)
 		eventsMu.Unlock()
-		select {
-		case eventCh <- struct{}{}:
-		default:
-		}
 	}
 	jobID := func() string {
 		eventsMu.Lock()
@@ -2150,8 +2064,16 @@ func TestPendingZeroDelayedTransportSpeakingCycleBoundaryOrdersNextJobAfterStopD
 	b.runTTSPlaybackJobFn = func(ctx context.Context, control *ttsSessionPlaybackControl, job *ttsIngressJob) error {
 		eventsMu.Lock()
 		currentJobID = job.MessageID
+		events = append(events, job.MessageID+":start")
 		eventsMu.Unlock()
-		return b.runTTSPlaybackJob(ctx, control, job)
+		err := b.runTTSPlaybackJob(ctx, control, job)
+		if err == nil {
+			appendEvent(job.MessageID + ":complete")
+		}
+		if job.MessageID == secondJobID {
+			close(done)
+		}
+		return err
 	}
 	conn.delaySpeakingFn = func() bool { return true }
 	conn.pendingFramesFn = func() int { return 0 }
@@ -2174,43 +2096,23 @@ func TestPendingZeroDelayedTransportSpeakingCycleBoundaryOrdersNextJobAfterStopD
 		appendEvent(jobID() + ":audio")
 		return conn.Speaking(true)
 	}
-	setTTSPlaybackSpeakingBoundaryWaitForTest(t, func(ctx context.Context, delay time.Duration) error {
-		if id := jobID(); id == "job-pending-zero-boundary-1" || id == "job-pending-zero-boundary-2" {
-			appendEvent(id + ":boundary-wait")
-		}
-		return nil
-	})
 
 	manager := b.getTTSSessionManager()
 	t.Cleanup(manager.Shutdown)
-	if err := manager.Enqueue(&ttsIngressJob{GuildID: "guild-1", MessageID: "job-pending-zero-boundary-1", AuthorID: "author-1", TargetVoiceChannelID: "voice-1", VoiceKey: tts.VoiceKeyGTTSKo, ConfigGeneration: currentConfig.ConfigGeneration, NormalizedText: "첫번째"}); err != nil {
+	if err := manager.Enqueue(&ttsIngressJob{GuildID: "guild-1", MessageID: firstJobID, AuthorID: "author-1", TargetVoiceChannelID: "voice-1", VoiceKey: tts.VoiceKeyGTTSKo, ConfigGeneration: currentConfig.ConfigGeneration, NormalizedText: "첫번째"}); err != nil {
 		t.Fatalf("enqueue job-pending-zero-boundary-1 returned error: %v", err)
 	}
-	if err := manager.Enqueue(&ttsIngressJob{GuildID: "guild-1", MessageID: "job-pending-zero-boundary-2", AuthorID: "author-1", TargetVoiceChannelID: "voice-1", VoiceKey: tts.VoiceKeyGTTSKo, ConfigGeneration: currentConfig.ConfigGeneration, NormalizedText: "두번째"}); err != nil {
+	if err := manager.Enqueue(&ttsIngressJob{GuildID: "guild-1", MessageID: secondJobID, AuthorID: "author-1", TargetVoiceChannelID: "voice-1", VoiceKey: tts.VoiceKeyEdgeFemale, ConfigGeneration: currentConfig.ConfigGeneration, NormalizedText: "두번째"}); err != nil {
 		t.Fatalf("enqueue job-pending-zero-boundary-2 returned error: %v", err)
 	}
 
-	want := appendTTSPlaybackPacketTriggeredTerminalSilenceCycleEvents(nil, "job-pending-zero-boundary-1")
-	want = appendTTSPlaybackPacketTriggeredTerminalSilenceCycleEvents(want, "job-pending-zero-boundary-2")
-	timeout := time.After(time.Second)
-	for {
-		select {
-		case <-eventCh:
-			eventsMu.Lock()
-			got := append([]string(nil), events...)
-			eventsMu.Unlock()
-			if slices.Equal(got, want) {
-				return
-			}
-			if len(got) >= len(want) {
-				t.Fatalf("unexpected pending-zero speaking boundary order: got %v want %v", got, want)
-			}
-		case <-timeout:
-			eventsMu.Lock()
-			got := append([]string(nil), events...)
-			eventsMu.Unlock()
-			t.Fatalf("timed out waiting for pending-zero speaking boundary order: got %v want %v", got, want)
-		}
+	requireSignal(t, done, "second packet-triggered job completion")
+	want := appendTTSPlaybackPacketTriggeredTerminalSilenceCycleEvents(nil, firstJobID)
+	want = appendTTSPlaybackPacketTriggeredTerminalSilenceCycleEvents(want, secondJobID)
+	eventsMu.Lock()
+	defer eventsMu.Unlock()
+	if !slices.Equal(events, want) {
+		t.Fatalf("unexpected pending-zero speaking boundary order: got %v want %v", events, want)
 	}
 }
 
@@ -2226,7 +2128,6 @@ func TestStreamingPlaybackSpeakingStopFailureReplacesConnectionAndKeepsQueuedJob
 		return buildTestOggPage(1, 0, 0, []byte{3}, []byte{0x01, 0x02, 0x03}), nil
 	}
 	setTTSPlaybackFrameWaitForTest(t, func(ctx context.Context, delay time.Duration) error { return nil })
-	setTTSPlaybackSpeakingBoundaryWaitForTest(t, func(ctx context.Context, delay time.Duration) error { return nil })
 	conn1.forcePreSignalFn = func() bool { return true }
 	conn2.forcePreSignalFn = func() bool { return true }
 	conn1.speakingFn = func(state bool) error {
@@ -3667,7 +3568,6 @@ func newPlaybackTestBot(t *testing.T) (*Bot, *stubTTSSynthClient, *stubVoiceAdap
 
 func newPlaybackTestBotWithConnection(t *testing.T, conn voiceConnection) (*Bot, *stubTTSSynthClient, *stubVoiceAdapter, *models.TTSChannel) {
 	t.Helper()
-	setTTSPlaybackSpeakingBoundaryWaitForTest(t, func(ctx context.Context, delay time.Duration) error { return nil })
 
 	b := newTestBot()
 	b.config = &config.Config{
@@ -3729,19 +3629,6 @@ func setTTSPlaybackFirstSendTimeoutForTest(t *testing.T, timeout time.Duration) 
 		ttsPlaybackFirstSendTimeoutMu.Lock()
 		ttsPlaybackFirstSendTimeout = previous
 		ttsPlaybackFirstSendTimeoutMu.Unlock()
-	})
-}
-
-func setTTSPlaybackSpeakingBoundaryWaitForTest(t *testing.T, waitFn func(context.Context, time.Duration) error) {
-	t.Helper()
-	ttsPlaybackSpeakingBoundaryWaitMu.Lock()
-	previous := ttsPlaybackSpeakingBoundaryWait
-	ttsPlaybackSpeakingBoundaryWait = waitFn
-	ttsPlaybackSpeakingBoundaryWaitMu.Unlock()
-	t.Cleanup(func() {
-		ttsPlaybackSpeakingBoundaryWaitMu.Lock()
-		ttsPlaybackSpeakingBoundaryWait = previous
-		ttsPlaybackSpeakingBoundaryWaitMu.Unlock()
 	})
 }
 
