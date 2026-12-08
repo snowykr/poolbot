@@ -47,6 +47,8 @@ type panelFailureNoticeFixture struct {
 	channelSendErr    error
 	historyErr        error
 	armErr            error
+	afterArm          func()
+	abandon           func(context.Context) error
 	promoteErr        error
 	armedMarker       string
 	moveAfterResponse bool
@@ -121,6 +123,9 @@ func (s panelNoticeFixtureStore) ArmMusicNoticeIntent(_ context.Context, guildID
 		return false, f.armErr
 	}
 	f.armedMarker = marker
+	if f.afterArm != nil {
+		f.afterArm()
+	}
 	return true, nil
 }
 
@@ -138,14 +143,24 @@ func (s panelNoticeFixtureStore) PromoteMusicNoticeIntent(_ context.Context, mar
 	return true, nil
 }
 
-func (s panelNoticeFixtureStore) AbandonMusicNoticeIntent(_ context.Context, marker string) (bool, error) {
+func (s panelNoticeFixtureStore) AbandonMusicNoticeIntent(ctx context.Context, marker string) (bool, error) {
 	f := s.fixture
 	f.calls = append(f.calls, "abandon")
 	if marker == "" || marker != f.armedMarker {
 		s.t.Errorf("abandonment was not bound to the original send intent")
 	}
+	if f.abandon != nil {
+		if err := f.abandon(ctx); err != nil {
+			return false, err
+		}
+	}
 	f.armedMarker = ""
 	return true, nil
+}
+
+func (s panelNoticeFixtureStore) RetireClaimedMusicNoticeIntent(context.Context, string, string) (bool, error) {
+	s.t.Fatal("panel send must not retire a recovery lease")
+	return false, nil
 }
 
 func (s panelNoticeFixtureStore) ClaimDueMusicNoticeIntent(context.Context) (*models.MusicNoticeIntent, error) {
@@ -425,6 +440,35 @@ func TestMusicPanelFailureNoticeBoundsConfigRead(t *testing.T) {
 					t.Fatal("fallback did not return after its config read was canceled")
 				}
 			})
+		})
+	}
+}
+
+func TestMusicPanelDurableNoticeAbandonsKnownUnsentIntent(t *testing.T) {
+	for _, test := range []struct {
+		name       string
+		abandonErr error
+	}{
+		{name: "acknowledged cleanup"},
+		{name: "unconfirmed cleanup", abandonErr: errors.New("storage unavailable")},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			f := newPanelFailureNoticeFixture(t)
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			f.afterArm = cancel
+			f.abandon = func(cleanup context.Context) error {
+				deadline, ok := cleanup.Deadline()
+				if !ok || time.Until(deadline) <= 0 || time.Until(deadline) > musicPanelNoticeSendTimeout || cleanup.Err() != nil {
+					t.Errorf("cleanup needs a live, short deadline: deadline=%v ok=%v err=%v", deadline, ok, cleanup.Err())
+				}
+				return test.abandonErr
+			}
+			err := f.bot.sendDurableMusicPanelFailureNotice(ctx, "guild-1", f.channelID, "user-1", 1, commandMessageSpec{})
+			if !errors.Is(err, context.Canceled) || !slices.Equal(f.calls, []string{"history", "arm", "abandon"}) ||
+				(f.armedMarker != "") != (test.abandonErr != nil) || len(f.notices) != 0 || len(f.expiries) != 0 {
+				t.Fatalf("err=%v calls=%q armed=%v notices=%d expiries=%d", err, f.calls, f.armedMarker != "", len(f.notices), len(f.expiries))
+			}
 		})
 	}
 }

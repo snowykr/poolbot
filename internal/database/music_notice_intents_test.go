@@ -87,6 +87,50 @@ func TestPostgresMusicNoticeIntentClaimAndLeaseFencing(t *testing.T) {
 	claimMusicNoticeTestIntent(t, db, "")
 }
 
+func TestPostgresMusicNoticeIntentRetirementFencesLeaseAndMatchesExactMarker(t *testing.T) {
+	db := newMusicNoticeIntentTestDatabase(t)
+	ctx := t.Context()
+	generation := setMusicNoticeTestChannel(t, db, "guild", "channel")
+	for _, marker := range []string{"target", "leased-sibling", "unleased-sibling", "promoted-sibling"} {
+		armMusicNoticeTestIntent(t, db, "guild", "channel", marker, generation, true)
+	}
+	createdAt := queryDatabaseClock(t, db.DB()).Truncate(time.Millisecond)
+	promoteMusicNoticeTestIntent(t, db, "promoted-sibling", "", "existing-notice", createdAt, true)
+	existing := assertMusicNoticeTestExpiry(t, db, "existing-notice", "guild", "channel", generation, createdAt)
+
+	setMusicNoticeTestDue(t, db, "target")
+	first := claimMusicNoticeTestIntent(t, db, "target")
+	setMusicNoticeTestDue(t, db, "leased-sibling")
+	sibling := claimMusicNoticeTestIntent(t, db, "leased-sibling")
+	retire := func(marker, token string, want bool) {
+		t.Helper()
+		if got, err := db.RetireClaimedMusicNoticeIntent(ctx, marker, token); err != nil || got != want {
+			t.Fatalf("retire %q = %v, %v; want %v, nil", marker, got, err, want)
+		}
+	}
+	retire(sibling.Marker, first.LeaseToken, false)
+	retire(first.Marker, sibling.LeaseToken, false)
+	retire("unleased-sibling", first.LeaseToken, false)
+	if ok, err := db.RetireClaimedMusicNoticeIntent(ctx, "unleased-sibling", ""); err == nil || ok {
+		t.Fatalf("retire without a token = %v, %v; want false and an error", ok, err)
+	}
+
+	if _, err := db.DB().ExecContext(ctx, `UPDATE music_notice_intents SET lease_until = clock_timestamp() WHERE marker = $1`, first.Marker); err != nil {
+		t.Fatal(err)
+	}
+	retire(first.Marker, first.LeaseToken, false) // The expired token still matches the row.
+	current := claimMusicNoticeTestIntent(t, db, first.Marker)
+	retire(current.Marker, first.LeaseToken, false) // The old worker cannot settle after takeover.
+	retire(current.Marker, current.LeaseToken, true)
+	retire(current.Marker, current.LeaseToken, false) // A replay changes nothing.
+
+	assertExactRowCount(t, db.DB(), `SELECT count(*) FROM music_notice_intents`, 2)
+	assertExactRowCount(t, db.DB(), `SELECT count(*) FROM music_notice_intents WHERE marker IN ('leased-sibling', 'unleased-sibling')`, 2)
+	if got := queryMessageExpiryByMessageID(t, db.DB(), "existing-notice"); !reflect.DeepEqual(got, existing) {
+		t.Fatalf("retiring the intent changed an existing expiry: got %+v, want %+v", got, existing)
+	}
+}
+
 func TestPostgresMusicNoticeIntentClaimSkipsLockedRows(t *testing.T) {
 	db := newMusicNoticeIntentTestDatabase(t)
 	ctx := t.Context()

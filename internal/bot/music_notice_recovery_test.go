@@ -63,6 +63,7 @@ type recoveryTestStore struct {
 	claim      func(context.Context) (*models.MusicNoticeIntent, error)
 	reschedule func(context.Context, string, string, string, time.Duration) (bool, error)
 	promote    func(context.Context, string, string, string, time.Time, time.Time) (bool, error)
+	retire     func(context.Context, string, string) (bool, error)
 }
 
 func (s recoveryTestStore) ArmMusicNoticeIntent(context.Context, string, string, string, string, int64) (bool, error) {
@@ -73,6 +74,14 @@ func (s recoveryTestStore) ArmMusicNoticeIntent(context.Context, string, string,
 func (s recoveryTestStore) AbandonMusicNoticeIntent(context.Context, string) (bool, error) {
 	s.t.Error("recovery must not abandon an uncertain intent")
 	return false, nil
+}
+
+func (s recoveryTestStore) RetireClaimedMusicNoticeIntent(ctx context.Context, marker, token string) (bool, error) {
+	if s.retire == nil {
+		s.t.Error("unexpected terminal retirement")
+		return false, nil
+	}
+	return s.retire(ctx, marker, token)
 }
 
 func (s recoveryTestStore) ClaimDueMusicNoticeIntent(ctx context.Context) (*models.MusicNoticeIntent, error) {
@@ -238,6 +247,58 @@ func TestMusicNoticeRecoveryDoesNotRetrySettlementAfterLeaseMiss(t *testing.T) {
 	}
 }
 
+func TestMusicNoticeRecoveryRetiresOnlyTheClaimAfterTypedUnknownChannel(t *testing.T) {
+	const secret = "raw-database-credentials"
+	for _, tt := range []struct {
+		name      string
+		retired   bool
+		retireErr error
+		wantDelay time.Duration
+	}{
+		{name: "retired", retired: true, wantDelay: musicNoticeRecoveryPagePace},
+		{name: "lost lease", wantDelay: musicNoticeRecoveryPagePace},
+		{name: "store failure", retireErr: errors.New(secret), wantDelay: musicNoticeRecoveryIdlePoll},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			intent := testRecoveryIntent()
+			intent.BeforeMessageID = "existing-cursor"
+			var reads, retires int
+			store := recoveryTestStore{
+				claim: func(context.Context) (*models.MusicNoticeIntent, error) { return &intent, nil },
+				retire: func(ctx context.Context, marker, token string) (bool, error) {
+					retires++
+					if marker != intent.Marker || token != intent.LeaseToken {
+						t.Errorf("retirement scope = %q/%q, want exact claim", marker, token)
+					}
+					if deadline, ok := ctx.Deadline(); ctx.Err() != nil || !ok || time.Until(deadline) > musicNoticeRecoveryBudget {
+						t.Errorf("retirement context: deadline=%v err=%v, want live and bounded", deadline, ctx.Err())
+					}
+					return tt.retired, tt.retireErr
+				},
+			}
+			b := newRecoveryTestBot(t, store, func(_ context.Context, channel, bot, marker, before string) (string, string, error) {
+				reads++
+				if channel != intent.ChannelID || bot != intent.BotUserID || marker != intent.Marker || before != intent.BeforeMessageID {
+					t.Error("history did not use the claimed intent scope and cursor")
+				}
+				return "", "", fmt.Errorf("history: %w", disgoRESTError(http.StatusNotFound, discordErrCodeUnknownChannel, "Unknown Channel"))
+			})
+			logs := captureBotLogsAtLevel(t, "warn", func() {
+				if delay := b.recoverMusicNoticePage(t.Context()); delay != tt.wantDelay {
+					t.Errorf("poll delay = %v, want %v", delay, tt.wantDelay)
+				}
+			})
+			if reads != 1 || retires != 1 {
+				t.Errorf("history reads = %d, retirements = %d; want one each", reads, retires)
+			}
+			if !strings.Contains(logs, `outcome="channel_unavailable"`) ||
+				strings.Contains(logs, `outcome="retire_failed"`) != (tt.retireErr != nil) || strings.Contains(logs, secret) {
+				t.Error("retirement did not log only the expected safe outcome categories")
+			}
+		})
+	}
+}
+
 func TestMusicNoticeRecoveryKeepsCursorAndLogsOnlySafeErrorCategories(t *testing.T) {
 	secret := "raw-rest-body-and-db-credentials"
 	matchedID := snowflakeID(time.Date(2026, time.November, 18, 12, 0, 0, 0, time.UTC))
@@ -251,7 +312,10 @@ func TestMusicNoticeRecoveryKeepsCursorAndLogsOnlySafeErrorCategories(t *testing
 	}{
 		{name: "transport failure", category: "discord_request_failed", historyErr: errors.New(secret)},
 		{name: "missing history permissions", category: "access_denied", historyErr: disgoRESTError(http.StatusForbidden, discordErrCodeMissingPermissions, secret)},
-		{name: "unavailable channel", category: "channel_unavailable", historyErr: disgoRESTError(http.StatusNotFound, discordErrCodeUnknownChannel, secret)},
+		{name: "bare 404", category: "channel_unavailable", historyErr: disgoRESTError(http.StatusNotFound, 0, secret)},
+		{name: "404 with a different Discord code", category: "discord_request_failed", historyErr: disgoRESTError(http.StatusNotFound, discordErrCodeUnknownMessage, secret)},
+		{name: "unknown channel without 404", category: "channel_unavailable", historyErr: disgoRESTError(http.StatusBadGateway, discordErrCodeUnknownChannel, secret)},
+		{name: "lookalike error", category: "channel_unavailable", historyErr: terminalChannelLookupError(http.StatusNotFound, discordErrCodeUnknownChannel, secret)},
 		{name: "long rate limit", category: "rate_limited", historyErr: disgoRateLimitError("42"), minDelay: 42 * time.Second},
 		{name: "claim error", category: "claim_failed", claimErr: errors.New(secret)},
 		{name: "reschedule error", category: "reschedule_failed", historyErr: errors.New(secret), settlementErr: errors.New(secret)},

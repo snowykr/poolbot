@@ -609,12 +609,12 @@ func (b *Bot) deleteClaimedMusicNotice(ctx context.Context, target claimedMessag
 	// unrelated bulk or single-delete failure settle this exact-ID obligation.
 	deleteErr := b.deleteMusicNoticeTarget(ctx, target)
 	rows := []*models.MessageExpiry{target.row}
-	// Only Discord's typed Unknown Message proves this message is gone. A bare
-	// 404 or channel/access failure does not retire the obligation.
+	// Discord's typed Unknown Message or Unknown Channel proves this notice
+	// is gone. A bare 404 or an access failure does not.
 	var restErr *disgorest.Error
 	messageGone := errors.As(deleteErr, &restErr) && restErr != nil && restErr.Response != nil &&
 		restErr.Response.StatusCode == http.StatusNotFound && restErr.Code == disgorest.JSONErrorCodeUnknownMessage
-	if deleteErr == nil || messageGone {
+	if deleteErr == nil || messageGone || musicNoticeChannelGone(deleteErr) {
 		_, err := b.deleteClaimedMessageExpiries(ctx, rows)
 		return err
 	}

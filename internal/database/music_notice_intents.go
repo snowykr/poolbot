@@ -237,7 +237,34 @@ func (d *Database) PromoteMusicNoticeIntent(ctx context.Context, marker, leaseTo
 	return true, nil
 }
 
-// AbandonMusicNoticeIntent retires an unleased arm after a definitive send rejection.
+// RetireClaimedMusicNoticeIntent deletes only the exact intent under a live recovery lease.
+func (d *Database) RetireClaimedMusicNoticeIntent(ctx context.Context, marker, leaseToken string) (bool, error) {
+	if marker == "" || leaseToken == "" {
+		return false, fmt.Errorf("invalid music notice intent retirement")
+	}
+
+	var retiredMarker string
+	err := d.db.QueryRowContext(ctx, `
+		WITH locked AS MATERIALIZED (
+			SELECT marker, lease_token, lease_until
+			FROM music_notice_intents WHERE marker = $1 FOR UPDATE
+		)
+		DELETE FROM music_notice_intents AS intent
+		USING locked
+		WHERE intent.marker = locked.marker
+		  AND locked.lease_token = $2 AND locked.lease_until > clock_timestamp()
+		RETURNING intent.marker
+	`, marker, leaseToken).Scan(&retiredMarker)
+	if err == sql.ErrNoRows {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("retire claimed music notice intent: %w", err)
+	}
+	return true, nil
+}
+
+// AbandonMusicNoticeIntent retires an unleased arm when the caller knows no notice was created.
 func (d *Database) AbandonMusicNoticeIntent(ctx context.Context, marker string) (bool, error) {
 	var abandonedMarker string
 	err := d.db.QueryRowContext(ctx, `

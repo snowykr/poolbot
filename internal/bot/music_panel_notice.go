@@ -11,7 +11,10 @@ import (
 	"poolbot/internal/models"
 )
 
-const musicPanelNoticeSendTimeout = 10 * time.Second
+const (
+	musicPanelNoticeSendTimeout    = 10 * time.Second
+	musicPanelNoticeAbandonTimeout = time.Second
+)
 
 var (
 	errMusicNoticeIntentUnavailable = errors.New("music notice intent storage is unavailable")
@@ -24,6 +27,7 @@ type musicNoticeIntentRepository interface {
 	RescheduleMusicNoticeIntent(ctx context.Context, marker, leaseToken, beforeMessageID string, retryDelay time.Duration) (bool, error)
 	PromoteMusicNoticeIntent(ctx context.Context, marker, leaseToken, messageID string, createdAt, expiresAt time.Time) (bool, error)
 	AbandonMusicNoticeIntent(ctx context.Context, marker string) (bool, error)
+	RetireClaimedMusicNoticeIntent(ctx context.Context, marker, leaseToken string) (bool, error)
 }
 
 func (b *Bot) musicNoticeIntentStore() musicNoticeIntentRepository {
@@ -68,8 +72,13 @@ func (b *Bot) sendDurableMusicPanelFailureNotice(ctx context.Context, guildID, c
 	if !armed {
 		return errMusicNoticeIntentNotArmed
 	}
-	if ctx.Err() != nil {
-		return ctx.Err()
+	if err := ctx.Err(); err != nil {
+		// No create has started. Release the unleased arm even though the send
+		// context is canceled, without delaying the caller beyond a short bound.
+		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), musicPanelNoticeAbandonTimeout)
+		defer cancel()
+		_, _ = store.AbandonMusicNoticeIntent(cleanupCtx, marker)
+		return err
 	}
 
 	messageID, err := runtime.CreateMarkedMusicNotice(ctx, channelID, userID, spec, marker)

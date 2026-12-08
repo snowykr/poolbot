@@ -1029,7 +1029,7 @@ func TestExpiryWorkerRetriesUncertainNoticeDeletesUntilSuccess(t *testing.T) {
 		{name: "missing permissions", err: disgoRESTError(http.StatusForbidden, discordErrCodeMissingPermissions, "private body"), reason: "access_denied"},
 		{name: "bare 403", err: disgoRESTError(http.StatusForbidden, 0, ""), reason: "access_denied"},
 		{name: "bare 404", err: disgoRESTError(http.StatusNotFound, 0, ""), reason: "channel_unavailable"},
-		{name: "unknown channel", err: disgoRESTError(http.StatusNotFound, discordErrCodeUnknownChannel, "private body"), reason: "channel_unavailable"},
+		{name: "unknown channel code without 404", err: disgoRESTError(http.StatusBadGateway, discordErrCodeUnknownChannel, "private body"), reason: "channel_unavailable"},
 		{name: "rate limited", err: disgoRateLimitError("2.5"), reason: "rate_limited", delay: 2500 * time.Millisecond},
 	} {
 		t.Run(test.name, func(t *testing.T) {
@@ -1084,10 +1084,11 @@ func TestExpiryWorkerSettlesSameChannelNoticesIndependently(t *testing.T) {
 	retryLease, goneLease := "retry-lease", "gone-lease"
 	retry := &models.MessageExpiry{ID: 1, GuildID: "guild-1", ChannelID: "music-text", MessageID: "101", Source: models.MessageExpirySourceMusicURLNotice, Attempts: 2, LeaseToken: &retryLease}
 	gone := &models.MessageExpiry{ID: 2, GuildID: retry.GuildID, ChannelID: retry.ChannelID, MessageID: "102", Source: models.MessageExpirySourceMusicURLNotice, LeaseToken: &goneLease}
+	channelGone := &models.MessageExpiry{ID: 3, GuildID: retry.GuildID, ChannelID: retry.ChannelID, MessageID: "103", Source: models.MessageExpirySourceMusicURLNotice, LeaseToken: &goneLease}
 
 	var events []string
 	b.authorizeClaimedMessageExpiriesForDeleteFn = func(_ context.Context, rows []*models.MessageExpiry) ([]*models.MessageExpiry, error) {
-		if len(rows) != 1 || (rows[0] != retry && rows[0] != gone) {
+		if len(rows) != 1 || (rows[0] != retry && rows[0] != gone && rows[0] != channelGone) {
 			t.Fatalf("notice authorization must receive one exact row: %v", rows)
 		}
 		events = append(events, "authorize "+rows[0].MessageID)
@@ -1103,6 +1104,8 @@ func TestExpiryWorkerSettlesSameChannelNoticesIndependently(t *testing.T) {
 			return disgoRESTError(http.StatusNotFound, 0, "")
 		case gone.MessageID:
 			return disgoRESTError(http.StatusNotFound, discordErrCodeUnknownMessage, "Unknown Message")
+		case channelGone.MessageID:
+			return disgoRESTError(http.StatusNotFound, discordErrCodeUnknownChannel, "Unknown Channel")
 		default:
 			t.Fatalf("unexpected notice ID %q", id)
 			return nil
@@ -1116,22 +1119,23 @@ func TestExpiryWorkerSettlesSameChannelNoticesIndependently(t *testing.T) {
 		return 1, nil
 	}
 	b.deleteClaimedMessageExpiriesFn = func(_ context.Context, rows []*models.MessageExpiry) (int64, error) {
-		if len(rows) != 1 || rows[0] != gone {
-			t.Fatalf("finalized %v, want only the Unknown Message notice", rows)
+		if len(rows) != 1 || (rows[0] != gone && rows[0] != channelGone) {
+			t.Fatalf("finalized %v, want only the exact gone notice", rows)
 		}
 		events = append(events, "finalize "+rows[0].MessageID)
 		return 1, nil
 	}
 	b.markClaimedMessageExpiriesFailedFn = func(context.Context, []*models.MessageExpiry, string) (int64, error) {
-		t.Fatal("neither notice should fail permanently")
+		t.Fatal("no notice should fail permanently")
 		return 0, nil
 	}
-	if err := b.processClaimedMessageExpiries(t.Context(), []*models.MessageExpiry{gone, retry}); err != nil {
+	if err := b.processClaimedMessageExpiries(t.Context(), []*models.MessageExpiry{gone, retry, channelGone}); err != nil {
 		t.Fatal(err)
 	}
 	want := []string{
 		"authorize 101", "authorize 101", "delete 101", "release 101",
 		"authorize 102", "authorize 102", "delete 102", "finalize 102",
+		"authorize 103", "authorize 103", "delete 103", "finalize 103",
 	}
 	if !slices.Equal(events, want) {
 		t.Fatalf("notice processing = %v, want %v", events, want)

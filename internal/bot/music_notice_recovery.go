@@ -90,6 +90,17 @@ func (b *Bot) recoverMusicNoticePage(ctx context.Context) (pollDelay time.Durati
 	case err != nil:
 		category := musicNoticeDiscordFailureCategory(err)
 		logMusicNoticeRecoveryFailure(category)
+		if musicNoticeChannelGone(err) {
+			// A false result means ownership was lost; never fall back to an
+			// unleased settlement or reschedule under this token.
+			if _, err := store.RetireClaimedMusicNoticeIntent(stepCtx, intent.Marker, intent.LeaseToken); err != nil {
+				if ctx.Err() == nil {
+					logMusicNoticeRecoveryFailure("retire_failed")
+				}
+				return musicNoticeRecoveryIdlePoll
+			}
+			return pollDelay
+		}
 		nextBefore = intent.BeforeMessageID
 		retryDelay = backoff
 		if category == "rate_limited" {
@@ -126,6 +137,11 @@ func (b *Bot) recoverMusicNoticePage(ctx context.Context) (pollDelay time.Durati
 		return max(pollDelay, musicNoticeRecoveryIdlePoll)
 	}
 	return pollDelay
+}
+
+// A bare 404 can mask missing access and does not prove the channel is gone.
+func musicNoticeChannelGone(err error) bool {
+	return isExactDiscordChannelGone(err)
 }
 
 func musicNoticeDiscordFailureCategory(err error) string {
