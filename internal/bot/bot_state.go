@@ -141,10 +141,8 @@ type Bot struct {
 	deleteTTSRoleGrantRecoveryFn                             func(guildID, userID, roleID string) error
 	deleteTTSRoleGrantReceiptFn                              func(guildID, userID, roleID string) error
 	deleteTTSRoleGrantJournalReceiptFn                       func(guildID, userID, roleID string) error
-	insertMissingMessageExpiryFn                             func(expiry *models.MessageExpiry) (bool, error)
 	ensureMessageExpiryIfTimerConfigMatchesFn                func(expiry *models.MessageExpiry, expectedInterval int, expectedConfigGeneration int64) (bool, error)
 	invalidateMessageExpiriesForChannelFn                    func(guildID, channelID string) (int64, error)
-	recomputePendingMessageExpiriesForChannelFn              func(guildID, channelID string, interval time.Duration, configGeneration int64) (int64, error)
 	requeueMessageExpiriesForChannelFn                       func(guildID, channelID string, interval time.Duration, configGeneration int64) (int64, error)
 	claimDueMessageExpiriesFn                                func(ctx context.Context, workerID string) ([]*models.MessageExpiry, error)
 	authorizeClaimedMessageExpiriesForDeleteFn               func(ctx context.Context, claimed []*models.MessageExpiry) ([]*models.MessageExpiry, error)

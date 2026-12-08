@@ -23,7 +23,6 @@ const ttsPlaybackSpeakingLeadDuration = 60 * time.Millisecond
 const ttsPlaybackTerminalSilenceFrameCount = 5
 
 const defaultTTSStreamReadIdleTimeout = 30 * time.Second
-const defaultTTSPlaybackTransportDrainTimeout = 500 * time.Millisecond
 
 const (
 	discordPermissionVoiceConnect int64 = 1 << 20
@@ -109,10 +108,6 @@ type ttsPreparedPlayback struct {
 type ttsReadyWaitResult struct {
 	err         error
 	completedAt time.Time
-}
-
-type pendingOpusFramesVoiceConnection interface {
-	PendingOpusFrames() int
 }
 
 type delayedSpeakingVoiceConnection interface {
@@ -386,18 +381,7 @@ func (b *Bot) runTTSPlaybackJob(ctx context.Context, control *ttsSessionPlayback
 			logTTSEvent(ttsLogLevelWarn, ttsLogEventPlayback, ttsLogOutcomeFailure, ttsPlaybackFailureReason(err), ttsPlaybackErrorLogFields(job, err, nil))
 			return err
 		}
-		drainStartedAt := time.Now()
-		initialPendingFrames, err := waitForTTSPlaybackTransportDrain(ctx, conn, ttsPlaybackFrameDuration)
-		job.TransportDrainMS = durationMillisBetween(drainStartedAt, time.Now())
-		job.TransportInitialPendingFrames = int64(initialPendingFrames)
 		applyTTSPlaybackTransportMetrics(job, conn)
-		if err != nil {
-			if logTTSPlaybackCancellationIfNeeded(ctx, job, err) {
-				return err
-			}
-			logTTSEvent(ttsLogLevelWarn, ttsLogEventPlayback, ttsLogOutcomeFailure, ttsPlaybackFailureReason(err), ttsPlaybackErrorLogFields(job, err, nil))
-			return err
-		}
 		var finalizeErr error
 		connectionReusable, finalizeErr = finalizeTTSPlaybackSpeakingCycle(ctx, conn, &speakingEnabled)
 		if finalizeErr != nil {
@@ -732,14 +716,7 @@ func (b *Bot) streamTTSPlayback(ctx context.Context, control *ttsSessionPlayback
 	if err := pacer.WaitForNextFrame(ctx); err != nil {
 		return true, err
 	}
-	drainStartedAt := time.Now()
-	initialPendingFrames, err := waitForTTSPlaybackTransportDrain(ctx, conn, ttsPlaybackFrameDuration)
-	job.TransportDrainMS = durationMillisBetween(drainStartedAt, time.Now())
-	job.TransportInitialPendingFrames = int64(initialPendingFrames)
 	applyTTSPlaybackTransportMetrics(job, conn)
-	if err != nil {
-		return true, err
-	}
 	var finalizeErr error
 	connectionReusable, finalizeErr = finalizeTTSPlaybackSpeakingCycle(ctx, conn, &speakingEnabled)
 	if finalizeErr != nil {
@@ -1304,38 +1281,6 @@ func finalizeTTSPlaybackSpeakingCycle(ctx context.Context, conn voiceConnection,
 	}
 	*speakingEnabled = false
 	return connectionReusable, nil
-}
-
-func waitForTTSPlaybackTransportDrain(ctx context.Context, conn voiceConnection, frameDuration time.Duration) (int, error) {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	if frameDuration <= 0 {
-		frameDuration = ttsPlaybackFrameDuration
-	}
-	pendingConn, ok := conn.(pendingOpusFramesVoiceConnection)
-	if !ok {
-		return 0, nil
-	}
-	initialPending := pendingConn.PendingOpusFrames()
-	if initialPending <= 0 {
-		return 0, nil
-	}
-	maxDrainWait := time.Duration(initialPending)*frameDuration + defaultTTSPlaybackTransportDrainTimeout
-	if maxDrainWait < defaultTTSPlaybackTransportDrainTimeout {
-		maxDrainWait = defaultTTSPlaybackTransportDrainTimeout
-	}
-	drainCtx, cancel := context.WithTimeout(ctx, maxDrainWait)
-	defer cancel()
-	for {
-		pending := pendingConn.PendingOpusFrames()
-		if pending <= 0 {
-			return initialPending, nil
-		}
-		if err := waitForTTSPlaybackFrame(drainCtx, time.Duration(pending)*frameDuration); err != nil {
-			return initialPending, err
-		}
-	}
 }
 
 func setTTSPlaybackSpeakingSignalMetrics(job *ttsIngressJob, signaledAt time.Time) {

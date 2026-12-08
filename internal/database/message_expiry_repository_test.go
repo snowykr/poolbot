@@ -12,196 +12,7 @@ import (
 	"poolbot/internal/models"
 )
 
-func TestUpsertMessageExpiry(t *testing.T) {
-	t.Run("initial insert persists expected row values", func(t *testing.T) {
-		db := newTestDatabase(t)
-		createdAt := time.Date(2026, time.March, 14, 12, 0, 0, 123456000, time.UTC)
-		expiresAt := createdAt.Add(5 * time.Minute)
-		availableAt := expiresAt
-		expiry := &models.MessageExpiry{
-			GuildID:          "guild-1",
-			ChannelID:        "channel-1",
-			MessageID:        "upsert-insert",
-			Source:           models.MessageExpirySourceUserMessage,
-			CreatedAt:        createdAt,
-			ExpiresAt:        expiresAt,
-			AvailableAt:      availableAt,
-			ConfigGeneration: 7,
-		}
-
-		if err := db.UpsertMessageExpiry(t.Context(), expiry, CleanupTopologyVersion{}); err != nil {
-			t.Fatalf("UpsertMessageExpiry returned error: %v", err)
-		}
-
-		if expiry.ID == 0 {
-			t.Fatalf("expected inserted row id to be populated, got %+v", expiry)
-		}
-		if expiry.State != models.MessageExpiryStatePending {
-			t.Fatalf("expected inserted row state pending, got %+v", expiry)
-		}
-		if expiry.Attempts != 0 {
-			t.Fatalf("expected inserted row attempts=0, got %+v", expiry)
-		}
-		if expiry.LeaseToken != nil || expiry.LeaseUntil != nil || expiry.WorkerID != nil || expiry.LastError != nil {
-			t.Fatalf("expected inserted row to have cleared lease/error fields, got %+v", expiry)
-		}
-
-		stored := queryMessageExpiryByMessageID(t, db.db, "upsert-insert")
-		if stored == nil {
-			t.Fatal("expected inserted row to be persisted")
-		}
-		if stored.GuildID != expiry.GuildID || stored.ChannelID != expiry.ChannelID || stored.MessageID != expiry.MessageID {
-			t.Fatalf("expected persisted row identity to match insert, got %+v", stored)
-		}
-		if stored.Source != expiry.Source || !stored.CreatedAt.Equal(createdAt) || !stored.ExpiresAt.Equal(expiresAt) || !stored.AvailableAt.Equal(availableAt) {
-			t.Fatalf("expected persisted timing fields to match insert, got %+v", stored)
-		}
-		if stored.ConfigGeneration != 7 {
-			t.Fatalf("expected persisted config_generation=7, got %+v", stored)
-		}
-		if stored.State != models.MessageExpiryStatePending || stored.Attempts != 0 {
-			t.Fatalf("expected persisted row to be pending with attempts=0, got %+v", stored)
-		}
-		if stored.LeaseToken != nil || stored.LeaseUntil != nil || stored.WorkerID != nil || stored.LastError != nil {
-			t.Fatalf("expected persisted row to have no stale lease/error fields, got %+v", stored)
-		}
-	})
-
-	t.Run("conflict on message id resets stale state back to pending", func(t *testing.T) {
-		db := newTestDatabase(t)
-		createdAt := time.Date(2026, time.March, 14, 13, 0, 0, 0, time.UTC)
-		originalExpiresAt := createdAt.Add(10 * time.Minute)
-		originalAvailableAt := originalExpiresAt
-		leaseToken := "stale-lease-token"
-		workerID := "worker-stale"
-		leaseUntil := time.Date(2026, time.March, 14, 13, 0, 20, 0, time.UTC)
-		lastError := "transient delete failure"
-		originalID := insertMessageExpiryRow(t, db.db, &models.MessageExpiry{
-			GuildID:          "guild-1",
-			ChannelID:        "channel-1",
-			MessageID:        "upsert-conflict",
-			Source:           models.MessageExpirySourceUserMessage,
-			CreatedAt:        createdAt,
-			ExpiresAt:        originalExpiresAt,
-			AvailableAt:      originalAvailableAt,
-			ConfigGeneration: 3,
-			Attempts:         4,
-			State:            models.MessageExpiryStateLeased,
-			LeaseToken:       &leaseToken,
-			LeaseUntil:       &leaseUntil,
-			WorkerID:         &workerID,
-			LastError:        &lastError,
-		})
-
-		updatedCreatedAt := createdAt.Add(30 * time.Second)
-		updatedExpiresAt := updatedCreatedAt.Add(5 * time.Minute)
-		updatedAvailableAt := updatedCreatedAt.Add(2 * time.Minute)
-		expiry := &models.MessageExpiry{
-			GuildID:          "guild-2",
-			ChannelID:        "channel-2",
-			MessageID:        "upsert-conflict",
-			Source:           models.MessageExpirySourceBotFollowup,
-			CreatedAt:        updatedCreatedAt,
-			ExpiresAt:        updatedExpiresAt,
-			AvailableAt:      updatedAvailableAt,
-			ConfigGeneration: 11,
-		}
-
-		if err := db.UpsertMessageExpiry(t.Context(), expiry, CleanupTopologyVersion{}); err != nil {
-			t.Fatalf("UpsertMessageExpiry returned error: %v", err)
-		}
-
-		if expiry.ID != originalID {
-			t.Fatalf("expected conflict upsert to keep row id %d, got %+v", originalID, expiry)
-		}
-		if expiry.State != models.MessageExpiryStatePending || expiry.Attempts != 0 {
-			t.Fatalf("expected conflict upsert to reset to pending attempts=0, got %+v", expiry)
-		}
-		if expiry.LeaseToken != nil || expiry.LeaseUntil != nil || expiry.WorkerID != nil || expiry.LastError != nil {
-			t.Fatalf("expected conflict upsert to clear stale lease/error fields, got %+v", expiry)
-		}
-
-		stored := queryMessageExpiryByMessageID(t, db.db, "upsert-conflict")
-		if stored == nil {
-			t.Fatal("expected conflict row to remain persisted")
-		}
-		if stored.ID != originalID {
-			t.Fatalf("expected conflict row id to remain %d, got %+v", originalID, stored)
-		}
-		if stored.GuildID != "guild-2" || stored.ChannelID != "channel-2" || stored.Source != models.MessageExpirySourceBotFollowup {
-			t.Fatalf("expected conflict upsert to replace identifying fields, got %+v", stored)
-		}
-		if !stored.CreatedAt.Equal(updatedCreatedAt) || !stored.ExpiresAt.Equal(updatedExpiresAt) || !stored.AvailableAt.Equal(updatedAvailableAt) {
-			t.Fatalf("expected conflict upsert to replace timing fields, got %+v", stored)
-		}
-		if stored.ConfigGeneration != 11 {
-			t.Fatalf("expected conflict upsert to replace config_generation=11, got %+v", stored)
-		}
-		if stored.State != models.MessageExpiryStatePending || stored.Attempts != 0 {
-			t.Fatalf("expected conflict upsert to reset state and attempts, got %+v", stored)
-		}
-		if stored.LeaseToken != nil || stored.LeaseUntil != nil || stored.WorkerID != nil || stored.LastError != nil {
-			t.Fatalf("expected conflict upsert to clear stale lease and error fields, got %+v", stored)
-		}
-	})
-}
-
-func TestPostgresUpsertMessageExpiryRequiresOriginalTopologyLifetime(t *testing.T) {
-	db := newTestDatabase(t)
-	ctx := t.Context()
-	createdAt := time.Date(2026, time.March, 14, 12, 0, 0, 0, time.UTC)
-	expiry := &models.MessageExpiry{
-		GuildID:     "guild-1",
-		ChannelID:   "channel-1",
-		MessageID:   "notice-upsert",
-		Source:      models.MessageExpirySourceMusicURLNotice,
-		CreatedAt:   createdAt,
-		ExpiresAt:   createdAt.Add(time.Minute),
-		AvailableAt: createdAt.Add(time.Minute),
-	}
-	observed, active, err := db.ReadCleanupTopology(ctx, expiry.GuildID, expiry.ChannelID)
-	if err != nil || !active {
-		t.Fatalf("observe original topology = %+v, %v, %v; want active", observed, active, err)
-	}
-	current := func() bool { return true }
-	if applied, _, err := db.RetireCleanupTopology(ctx, expiry.GuildID, "", observed, current); err != nil || !applied {
-		t.Fatalf("retire = %v, %v; want true, nil", applied, err)
-	}
-	retired, active, err := db.ReadCleanupTopology(ctx, expiry.GuildID, expiry.ChannelID)
-	if err != nil || active {
-		t.Fatalf("observe retired topology = %+v, %v, %v; want inactive", retired, active, err)
-	}
-	if err := db.UpsertMessageExpiry(ctx, expiry, retired); !errors.Is(err, ErrCleanupTopologyChanged) {
-		t.Fatalf("upsert in retired topology = %v; want ErrCleanupTopologyChanged", err)
-	}
-	if applied, err := db.ActivateCleanupTopologyGuild(ctx, expiry.GuildID, current); err != nil || !applied {
-		t.Fatalf("activate = %v, %v; want true, nil", applied, err)
-	}
-	if err := db.UpsertMessageExpiry(ctx, expiry, observed); !errors.Is(err, ErrCleanupTopologyChanged) {
-		t.Fatalf("old lifetime upsert after rejoin = %v; want ErrCleanupTopologyChanged", err)
-	}
-	if got := queryMessageExpiryByMessageID(t, db.DB(), expiry.MessageID); got != nil || expiry.ID != 0 {
-		t.Fatalf("rejected upserts mutated expiry: row = %+v, expiry = %+v", got, expiry)
-	}
-
-	fresh, active, err := db.ReadCleanupTopology(ctx, expiry.GuildID, expiry.ChannelID)
-	if err != nil || !active || fresh == observed {
-		t.Fatalf("observe rejoined topology = %+v, %v, %v; want a new active lifetime", fresh, active, err)
-	}
-	if err := db.UpsertMessageExpiry(ctx, expiry, fresh); err != nil {
-		t.Fatalf("new lifetime upsert: %v", err)
-	}
-	stale := *expiry
-	stale.ExpiresAt = stale.ExpiresAt.Add(time.Minute)
-	if err := db.UpsertMessageExpiry(ctx, &stale, observed); !errors.Is(err, ErrCleanupTopologyChanged) {
-		t.Fatalf("old lifetime upsert conflicting with new row = %v; want ErrCleanupTopologyChanged", err)
-	}
-	if got := queryMessageExpiryByMessageID(t, db.DB(), expiry.MessageID); got == nil || got.ID != expiry.ID || !got.ExpiresAt.Equal(expiry.ExpiresAt) {
-		t.Fatalf("new lifetime row = %+v; want %+v", got, expiry)
-	}
-}
-
-func TestEnsureMessageExpiryIfTimerConfigMatches(t *testing.T) {
+func TestEnsureMessageExpiryIfTimerPolicyMatches(t *testing.T) {
 	t.Run("ensures a new row when timer config snapshot still matches", func(t *testing.T) {
 		db := newTestDatabase(t)
 		insertChannel(t, db.db, "timer", 600, nil)
@@ -213,10 +24,11 @@ func TestEnsureMessageExpiryIfTimerConfigMatches(t *testing.T) {
 		`, "guild-1", "channel-1", generation); err != nil {
 			t.Fatalf("failed to seed timer config_generation: %v", err)
 		}
+		policy := mustReadCleanupPolicy(t, db, "guild-1", "channel-1")
 
 		createdAt := time.Date(2026, time.March, 14, 16, 0, 0, 0, time.UTC)
 		expiresAt := createdAt.Add(10 * time.Minute)
-		ensured, err := db.EnsureMessageExpiryIfTimerConfigMatches(&models.MessageExpiry{
+		ensured, err := db.EnsureMessageExpiryIfTimerPolicyMatches(t.Context(), &models.MessageExpiry{
 			GuildID:          "guild-1",
 			ChannelID:        "channel-1",
 			MessageID:        "guarded-insert-match",
@@ -225,9 +37,9 @@ func TestEnsureMessageExpiryIfTimerConfigMatches(t *testing.T) {
 			ExpiresAt:        expiresAt,
 			AvailableAt:      expiresAt,
 			ConfigGeneration: generation,
-		}, 600, generation)
+		}, 600, generation, policy.PolicyRevision)
 		if err != nil {
-			t.Fatalf("EnsureMessageExpiryIfTimerConfigMatches returned error: %v", err)
+			t.Fatalf("EnsureMessageExpiryIfTimerPolicyMatches returned error: %v", err)
 		}
 		if !ensured {
 			t.Fatal("expected guarded ensure to succeed for matching timer config snapshot")
@@ -250,19 +62,20 @@ func TestEnsureMessageExpiryIfTimerConfigMatches(t *testing.T) {
 		`, "guild-1", "channel-1", generation); err != nil {
 			t.Fatalf("failed to seed timer config_generation: %v", err)
 		}
+		policy := mustReadCleanupPolicy(t, db, "guild-1", "channel-1")
 
 		createdAt := time.Date(2026, time.March, 14, 16, 30, 0, 0, time.UTC)
 		expiresAt := createdAt.Add(10 * time.Minute)
-		ensured, err := db.EnsureMessageExpiryIfTimerConfigMatches(&models.MessageExpiry{
+		ensured, err := db.EnsureMessageExpiryIfTimerPolicyMatches(t.Context(), &models.MessageExpiry{
 			GuildID:          "guild-1",
 			ChannelID:        "channel-1",
-			MessageID:        "guarded-insert-normalized-generation",
+			MessageID:        "guarded-insert-mismatched-generation",
 			Source:           models.MessageExpirySourceUserMessage,
 			CreatedAt:        createdAt,
 			ExpiresAt:        expiresAt,
 			AvailableAt:      expiresAt,
 			ConfigGeneration: generation + 10,
-		}, 600, generation)
+		}, 600, generation, policy.PolicyRevision)
 		if err == nil {
 			t.Fatal("expected guarded ensure to reject mismatched payload generation")
 		}
@@ -273,40 +86,38 @@ func TestEnsureMessageExpiryIfTimerConfigMatches(t *testing.T) {
 			t.Fatalf("expected explicit generation mismatch error, got %v", err)
 		}
 
-		if row := queryMessageExpiryByMessageID(t, db.db, "guarded-insert-normalized-generation"); row != nil {
+		if row := queryMessageExpiryByMessageID(t, db.db, "guarded-insert-mismatched-generation"); row != nil {
 			t.Fatalf("expected mismatched guarded ensure not to persist a row, got %+v", row)
 		}
 	})
 
-	t.Run("accepts normalized default generation when payload and expectation agree", func(t *testing.T) {
+	t.Run("does not normalize a zero generation to the persisted default", func(t *testing.T) {
 		db := newTestDatabase(t)
 		insertChannel(t, db.db, "timer", 600, nil)
+		policy := mustReadCleanupPolicy(t, db, "guild-1", "channel-1")
 
 		createdAt := time.Date(2026, time.March, 14, 16, 35, 0, 0, time.UTC)
 		expiresAt := createdAt.Add(10 * time.Minute)
-		ensured, err := db.EnsureMessageExpiryIfTimerConfigMatches(&models.MessageExpiry{
+		expiry := &models.MessageExpiry{
 			GuildID:          "guild-1",
 			ChannelID:        "channel-1",
-			MessageID:        "guarded-insert-default-generation",
+			MessageID:        "guarded-insert-zero-generation",
 			Source:           models.MessageExpirySourceUserMessage,
 			CreatedAt:        createdAt,
 			ExpiresAt:        expiresAt,
 			AvailableAt:      expiresAt,
 			ConfigGeneration: 0,
-		}, 600, 1)
-		if err != nil {
-			t.Fatalf("EnsureMessageExpiryIfTimerConfigMatches returned error: %v", err)
 		}
-		if !ensured {
-			t.Fatal("expected guarded ensure to accept normalized default generation")
+		ensured, err := db.EnsureMessageExpiryIfTimerPolicyMatches(t.Context(), expiry, 600, policy.ConfigGeneration, policy.PolicyRevision)
+		if ensured || err == nil || !strings.Contains(err.Error(), "does not match expected timer config generation") {
+			t.Fatalf("zero payload generation against the persisted default = %t, %v; want mismatch error", ensured, err)
 		}
-
-		stored := queryMessageExpiryByMessageID(t, db.db, "guarded-insert-default-generation")
-		if stored == nil {
-			t.Fatal("expected normalized guarded ensure row to persist")
+		ensured, err = db.EnsureMessageExpiryIfTimerPolicyMatches(t.Context(), expiry, 600, 0, policy.PolicyRevision)
+		if ensured || err != nil {
+			t.Fatalf("zero expected generation against the persisted default = %t, %v; want no change", ensured, err)
 		}
-		if stored.ConfigGeneration != 1 {
-			t.Fatalf("expected stored config generation 1 after normalization, got %+v", stored)
+		if row := queryMessageExpiryByMessageID(t, db.db, expiry.MessageID); row != nil {
+			t.Fatalf("expected zero generation not to persist a row, got %+v", row)
 		}
 	})
 
@@ -321,6 +132,7 @@ func TestEnsureMessageExpiryIfTimerConfigMatches(t *testing.T) {
 		`, "guild-1", "channel-1", generation); err != nil {
 			t.Fatalf("failed to seed timer config_generation: %v", err)
 		}
+		policy := mustReadCleanupPolicy(t, db, "guild-1", "channel-1")
 
 		originalCreatedAt := time.Date(2026, time.March, 14, 16, 45, 0, 0, time.UTC)
 		insertMessageExpiryRow(t, db.db, &models.MessageExpiry{
@@ -339,7 +151,7 @@ func TestEnsureMessageExpiryIfTimerConfigMatches(t *testing.T) {
 
 		revivedCreatedAt := time.Date(2026, time.March, 14, 17, 0, 0, 0, time.UTC)
 		revivedExpiresAt := revivedCreatedAt.Add(10 * time.Minute)
-		ensured, err := db.EnsureMessageExpiryIfTimerConfigMatches(&models.MessageExpiry{
+		ensured, err := db.EnsureMessageExpiryIfTimerPolicyMatches(t.Context(), &models.MessageExpiry{
 			GuildID:          "guild-1",
 			ChannelID:        "channel-1",
 			MessageID:        "guarded-insert-revive-failed",
@@ -348,9 +160,9 @@ func TestEnsureMessageExpiryIfTimerConfigMatches(t *testing.T) {
 			ExpiresAt:        revivedExpiresAt,
 			AvailableAt:      revivedExpiresAt,
 			ConfigGeneration: generation,
-		}, 600, generation)
+		}, 600, generation, policy.PolicyRevision)
 		if err != nil {
-			t.Fatalf("EnsureMessageExpiryIfTimerConfigMatches returned error: %v", err)
+			t.Fatalf("EnsureMessageExpiryIfTimerPolicyMatches returned error: %v", err)
 		}
 		if !ensured {
 			t.Fatal("expected guarded ensure to revive failed row for matching timer config snapshot")
@@ -385,6 +197,7 @@ func TestEnsureMessageExpiryIfTimerConfigMatches(t *testing.T) {
 		`, "guild-1", "channel-1", currentGeneration); err != nil {
 			t.Fatalf("failed to seed current timer config_generation: %v", err)
 		}
+		policy := mustReadCleanupPolicy(t, db, "guild-1", "channel-1")
 
 		staleCreatedAt := time.Date(2026, time.March, 14, 16, 50, 0, 0, time.UTC)
 		staleExpiresAt := staleCreatedAt.Add(10 * time.Minute)
@@ -404,7 +217,7 @@ func TestEnsureMessageExpiryIfTimerConfigMatches(t *testing.T) {
 
 		freshCreatedAt := time.Date(2026, time.March, 14, 17, 5, 0, 0, time.UTC)
 		freshExpiresAt := freshCreatedAt.Add(5 * time.Minute)
-		ensured, err := db.EnsureMessageExpiryIfTimerConfigMatches(&models.MessageExpiry{
+		ensured, err := db.EnsureMessageExpiryIfTimerPolicyMatches(t.Context(), &models.MessageExpiry{
 			GuildID:          "guild-1",
 			ChannelID:        "channel-1",
 			MessageID:        "guarded-insert-rewrite-stale-pending",
@@ -413,9 +226,9 @@ func TestEnsureMessageExpiryIfTimerConfigMatches(t *testing.T) {
 			ExpiresAt:        freshExpiresAt,
 			AvailableAt:      freshExpiresAt,
 			ConfigGeneration: currentGeneration,
-		}, 300, currentGeneration)
+		}, 300, currentGeneration, policy.PolicyRevision)
 		if err != nil {
-			t.Fatalf("EnsureMessageExpiryIfTimerConfigMatches returned error: %v", err)
+			t.Fatalf("EnsureMessageExpiryIfTimerPolicyMatches returned error: %v", err)
 		}
 		if !ensured {
 			t.Fatal("expected guarded ensure to rewrite stale pending row for current timer snapshot")
@@ -450,6 +263,7 @@ func TestEnsureMessageExpiryIfTimerConfigMatches(t *testing.T) {
 		`, "guild-1", "channel-1", generation); err != nil {
 			t.Fatalf("failed to seed timer config_generation: %v", err)
 		}
+		policy := mustReadCleanupPolicy(t, db, "guild-1", "channel-1")
 
 		noticeCreatedAt := time.Date(2026, time.July, 7, 9, 30, 0, 0, time.UTC)
 		noticeExpiresAt := noticeCreatedAt.Add(time.Minute)
@@ -467,7 +281,7 @@ func TestEnsureMessageExpiryIfTimerConfigMatches(t *testing.T) {
 
 		timerCreatedAt := noticeCreatedAt
 		timerExpiresAt := timerCreatedAt.Add(10 * time.Minute)
-		ensured, err := db.EnsureMessageExpiryIfTimerConfigMatches(&models.MessageExpiry{
+		ensured, err := db.EnsureMessageExpiryIfTimerPolicyMatches(t.Context(), &models.MessageExpiry{
 			GuildID:          "guild-1",
 			ChannelID:        "channel-1",
 			MessageID:        "guarded-insert-notice-conflict",
@@ -476,9 +290,9 @@ func TestEnsureMessageExpiryIfTimerConfigMatches(t *testing.T) {
 			ExpiresAt:        timerExpiresAt,
 			AvailableAt:      timerExpiresAt,
 			ConfigGeneration: generation,
-		}, 600, generation)
+		}, 600, generation, policy.PolicyRevision)
 		if err != nil {
-			t.Fatalf("EnsureMessageExpiryIfTimerConfigMatches returned error: %v", err)
+			t.Fatalf("EnsureMessageExpiryIfTimerPolicyMatches returned error: %v", err)
 		}
 		if ensured {
 			t.Fatal("expected timer ensure not to rewrite music URL notice ownership")
@@ -507,6 +321,7 @@ func TestEnsureMessageExpiryIfTimerConfigMatches(t *testing.T) {
 		`, "guild-1", "channel-1", generation); err != nil {
 			t.Fatalf("failed to seed timer config_generation: %v", err)
 		}
+		policy := mustReadCleanupPolicy(t, db, "guild-1", "channel-1")
 
 		createdAt := time.Date(2026, time.March, 14, 17, 10, 0, 0, time.UTC)
 		expiresAt := createdAt.Add(10 * time.Minute)
@@ -523,7 +338,7 @@ func TestEnsureMessageExpiryIfTimerConfigMatches(t *testing.T) {
 			State:            models.MessageExpiryStatePending,
 		})
 
-		changed, err := db.EnsureMessageExpiryIfTimerConfigMatches(&models.MessageExpiry{
+		changed, err := db.EnsureMessageExpiryIfTimerPolicyMatches(t.Context(), &models.MessageExpiry{
 			GuildID:          "guild-1",
 			ChannelID:        "channel-1",
 			MessageID:        "guarded-insert-current-row",
@@ -532,9 +347,9 @@ func TestEnsureMessageExpiryIfTimerConfigMatches(t *testing.T) {
 			ExpiresAt:        expiresAt.Add(5 * time.Minute),
 			AvailableAt:      expiresAt.Add(5 * time.Minute),
 			ConfigGeneration: generation,
-		}, 600, generation)
+		}, 600, generation, policy.PolicyRevision)
 		if err != nil {
-			t.Fatalf("EnsureMessageExpiryIfTimerConfigMatches returned error: %v", err)
+			t.Fatalf("EnsureMessageExpiryIfTimerPolicyMatches returned error: %v", err)
 		}
 		if changed {
 			t.Fatal("expected guarded ensure to report no change when the current row is already up to date")
@@ -611,11 +426,12 @@ func TestEnsureMessageExpiryIfTimerConfigMatches(t *testing.T) {
 			`, "guild-1", "channel-1", snapshotGeneration); err != nil {
 				t.Fatalf("failed to seed timer config_generation: %v", err)
 			}
+			policy := mustReadCleanupPolicy(t, db, "guild-1", "channel-1")
 			tc.mutate(t, db)
 
 			createdAt := time.Date(2026, time.March, 14, 17, 0, 0, 0, time.UTC)
 			expiresAt := createdAt.Add(10 * time.Minute)
-			ensured, err := db.EnsureMessageExpiryIfTimerConfigMatches(&models.MessageExpiry{
+			ensured, err := db.EnsureMessageExpiryIfTimerPolicyMatches(t.Context(), &models.MessageExpiry{
 				GuildID:          "guild-1",
 				ChannelID:        "channel-1",
 				MessageID:        "guarded-insert-stale",
@@ -624,9 +440,9 @@ func TestEnsureMessageExpiryIfTimerConfigMatches(t *testing.T) {
 				ExpiresAt:        expiresAt,
 				AvailableAt:      expiresAt,
 				ConfigGeneration: snapshotGeneration,
-			}, 600, snapshotGeneration)
+			}, 600, snapshotGeneration, policy.PolicyRevision)
 			if err != nil {
-				t.Fatalf("EnsureMessageExpiryIfTimerConfigMatches returned error: %v", err)
+				t.Fatalf("EnsureMessageExpiryIfTimerPolicyMatches returned error: %v", err)
 			}
 			if ensured {
 				t.Fatal("expected guarded ensure to skip stale startup snapshot")
@@ -947,7 +763,7 @@ func TestTimerExpiryEnsureAndReactivationLockOrdering(t *testing.T) {
 			var resumed *models.Channel
 			ensure := func() {
 				var err error
-				changed, err = ensurer.EnsureMessageExpiryIfTimerConfigMatches(expiry, original.Interval, original.ConfigGeneration)
+				changed, err = ensurer.EnsureMessageExpiryIfTimerPolicyMatches(ctx, expiry, original.Interval, original.ConfigGeneration, original.PolicyRevision)
 				ensureDone <- err
 			}
 			resume := func() {
@@ -1185,7 +1001,7 @@ func TestTimerMessageExpiriesRespectCleanupPermissionHold(t *testing.T) {
 			if affected, err := db.ReleaseClaimedMessageExpiries([]*models.MessageExpiry{&heldDeleting}, 0, "dispatch rejected"); err != nil || affected != 0 {
 				t.Fatalf("worker release must not overwrite the held row's schedule: affected=%d err=%v", affected, err)
 			}
-			authorized, err := db.AuthorizeClaimedMessageExpiriesForDelete(append(claimed, &heldLease))
+			authorized, err := db.AuthorizeClaimedMessageExpiriesForDeleteContext(t.Context(), append(claimed, &heldLease))
 			if err != nil || len(authorized) != 2 || authorized[0].ID != notice.ID || authorized[1].ID != healthy.ID {
 				t.Fatalf("authorization should include only notice and healthy rows: got %d, %v", len(authorized), err)
 			}
@@ -1288,9 +1104,9 @@ func TestAuthorizeClaimedMessageExpiriesForDelete(t *testing.T) {
 		seedDueMessageExpiry(t, db.db, "authorize-success")
 
 		claimed := claimSingleMessageExpiry(t, db, "worker-authorize")
-		authorized, err := db.AuthorizeClaimedMessageExpiriesForDelete([]*models.MessageExpiry{claimed})
+		authorized, err := db.AuthorizeClaimedMessageExpiriesForDeleteContext(t.Context(), []*models.MessageExpiry{claimed})
 		if err != nil {
-			t.Fatalf("AuthorizeClaimedMessageExpiriesForDelete returned error: %v", err)
+			t.Fatalf("AuthorizeClaimedMessageExpiriesForDeleteContext returned error: %v", err)
 		}
 		if len(authorized) != 1 || authorized[0].ID != claimed.ID {
 			t.Fatalf("expected matching claim to authorize, got %+v", authorized)
@@ -1321,9 +1137,9 @@ func TestAuthorizeClaimedMessageExpiriesForDelete(t *testing.T) {
 			t.Fatalf("failed to force near-expired lease: %v", err)
 		}
 
-		authorized, err := db.AuthorizeClaimedMessageExpiriesForDelete([]*models.MessageExpiry{claimed})
+		authorized, err := db.AuthorizeClaimedMessageExpiriesForDeleteContext(t.Context(), []*models.MessageExpiry{claimed})
 		if err != nil {
-			t.Fatalf("AuthorizeClaimedMessageExpiriesForDelete returned error: %v", err)
+			t.Fatalf("AuthorizeClaimedMessageExpiriesForDeleteContext returned error: %v", err)
 		}
 		if len(authorized) != 1 {
 			t.Fatalf("expected 1 authorized row, got %+v", authorized)
@@ -1351,17 +1167,17 @@ func TestAuthorizeClaimedMessageExpiriesForDelete(t *testing.T) {
 		seedDueMessageExpiry(t, db.db, "authorize-revalidate")
 
 		claimed := claimSingleMessageExpiry(t, db, "worker-authorize")
-		authorized, err := db.AuthorizeClaimedMessageExpiriesForDelete([]*models.MessageExpiry{claimed})
+		authorized, err := db.AuthorizeClaimedMessageExpiriesForDeleteContext(t.Context(), []*models.MessageExpiry{claimed})
 		if err != nil {
-			t.Fatalf("first AuthorizeClaimedMessageExpiriesForDelete returned error: %v", err)
+			t.Fatalf("first AuthorizeClaimedMessageExpiriesForDeleteContext returned error: %v", err)
 		}
 		if len(authorized) != 1 || authorized[0].ID != claimed.ID {
 			t.Fatalf("expected first authorize to return claimed row, got %+v", authorized)
 		}
 
-		reauthorized, err := db.AuthorizeClaimedMessageExpiriesForDelete(authorized)
+		reauthorized, err := db.AuthorizeClaimedMessageExpiriesForDeleteContext(t.Context(), authorized)
 		if err != nil {
-			t.Fatalf("second AuthorizeClaimedMessageExpiriesForDelete returned error: %v", err)
+			t.Fatalf("second AuthorizeClaimedMessageExpiriesForDeleteContext returned error: %v", err)
 		}
 		if len(reauthorized) != 1 || reauthorized[0].ID != claimed.ID {
 			t.Fatalf("expected re-authorization to keep owned deleting row, got %+v", reauthorized)
@@ -1393,9 +1209,9 @@ func TestAuthorizeClaimedMessageExpiriesForDelete(t *testing.T) {
 		})
 
 		claimed := claimSingleMessageExpiry(t, db, "worker-authorize")
-		authorized, err := db.AuthorizeClaimedMessageExpiriesForDelete([]*models.MessageExpiry{claimed})
+		authorized, err := db.AuthorizeClaimedMessageExpiriesForDeleteContext(t.Context(), []*models.MessageExpiry{claimed})
 		if err != nil {
-			t.Fatalf("AuthorizeClaimedMessageExpiriesForDelete returned error: %v", err)
+			t.Fatalf("AuthorizeClaimedMessageExpiriesForDeleteContext returned error: %v", err)
 		}
 		if len(authorized) != 1 || authorized[0].ID != claimed.ID {
 			t.Fatalf("expected music URL notice claim to authorize, got %+v", authorized)
@@ -1425,9 +1241,9 @@ func TestAuthorizeClaimedMessageExpiriesForDelete(t *testing.T) {
 
 		staleToken := "stale-token"
 		mixed := []*models.MessageExpiry{claimed[0], {ID: claimed[1].ID, LeaseToken: &staleToken}}
-		authorized, err := db.AuthorizeClaimedMessageExpiriesForDelete(mixed)
+		authorized, err := db.AuthorizeClaimedMessageExpiriesForDeleteContext(t.Context(), mixed)
 		if err != nil {
-			t.Fatalf("AuthorizeClaimedMessageExpiriesForDelete returned error: %v", err)
+			t.Fatalf("AuthorizeClaimedMessageExpiriesForDeleteContext returned error: %v", err)
 		}
 		if len(authorized) != 1 || authorized[0].ID != claimed[0].ID {
 			t.Fatalf("expected only owned subset to authorize, got %+v", authorized)
@@ -1476,9 +1292,9 @@ func TestAuthorizeClaimedMessageExpiriesForDelete(t *testing.T) {
 					t.Fatalf("failed to update live config for %s: %v", tc.name, err)
 				}
 
-				authorized, err := db.AuthorizeClaimedMessageExpiriesForDelete([]*models.MessageExpiry{claimed})
+				authorized, err := db.AuthorizeClaimedMessageExpiriesForDeleteContext(t.Context(), []*models.MessageExpiry{claimed})
 				if err != nil {
-					t.Fatalf("AuthorizeClaimedMessageExpiriesForDelete returned error: %v", err)
+					t.Fatalf("AuthorizeClaimedMessageExpiriesForDeleteContext returned error: %v", err)
 				}
 				if len(authorized) != 0 {
 					t.Fatalf("expected no authorization after %s, got %+v", tc.name, authorized)
@@ -2127,9 +1943,9 @@ func claimSingleMessageExpiry(t *testing.T, db *Database, workerID string) *mode
 func authorizeSingleMessageExpiryForDelete(t *testing.T, db *Database, claimed *models.MessageExpiry) *models.MessageExpiry {
 	t.Helper()
 
-	authorized, err := db.AuthorizeClaimedMessageExpiriesForDelete([]*models.MessageExpiry{claimed})
+	authorized, err := db.AuthorizeClaimedMessageExpiriesForDeleteContext(t.Context(), []*models.MessageExpiry{claimed})
 	if err != nil {
-		t.Fatalf("AuthorizeClaimedMessageExpiriesForDelete returned error: %v", err)
+		t.Fatalf("AuthorizeClaimedMessageExpiriesForDeleteContext returned error: %v", err)
 	}
 	if len(authorized) != 1 {
 		t.Fatalf("expected one authorized row, got %d", len(authorized))

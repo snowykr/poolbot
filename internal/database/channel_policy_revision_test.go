@@ -258,21 +258,32 @@ func TestChannelPolicyRevisionChangesOnlyOnReconfiguration(t *testing.T) {
 	}
 	seenRevisions := []int64{configured.PolicyRevision}
 
-	if decision, err := db.UpdateLastActivityIfInactiveAndEnabled(guildID, channelID, &activityAt); err != nil || decision == nil {
-		t.Fatalf("UpdateLastActivityIfInactiveAndEnabled returned %+v, %v", decision, err)
+	advanced, err := db.AdvanceInactiveActivity(t.Context(), *configured, activityAt, false)
+	if err != nil || advanced == nil {
+		t.Fatalf("AdvanceInactiveActivity returned %+v, %v", advanced, err)
 	}
 	afterActivity := current()
-	if afterActivity.ConfigGeneration == configured.ConfigGeneration {
-		t.Fatal("expected the activity update to advance config_generation")
+	if !reflect.DeepEqual(advanced, afterActivity) {
+		t.Fatalf("returned activity row = %+v, want persisted row %+v", advanced, afterActivity)
+	}
+	if afterActivity.ConfigGeneration != configured.ConfigGeneration+1 {
+		t.Fatalf("config generation after activity = %d, want %d", afterActivity.ConfigGeneration, configured.ConfigGeneration+1)
 	}
 	if afterActivity.PolicyRevision != configured.PolicyRevision {
 		t.Fatalf("policy revision after an activity update = %d, want it kept at %d", afterActivity.PolicyRevision, configured.PolicyRevision)
 	}
 
-	if cleared, err := db.ClearLastActivityIfMatches(guildID, channelID, &activityAt); err != nil || !cleared {
-		t.Fatalf("ClearLastActivityIfMatches returned %v, %v", cleared, err)
+	if afterActivity.LastActivity == nil || !afterActivity.LastActivity.Equal(activityAt) {
+		t.Fatalf("last activity after activity update = %v, want %v", afterActivity.LastActivity, activityAt)
 	}
-	if afterPurge := current(); afterPurge.PolicyRevision != configured.PolicyRevision {
+	if cleared, err := db.ClearInactiveActivityIfCurrent(t.Context(), *afterActivity); err != nil || !cleared {
+		t.Fatalf("ClearInactiveActivityIfCurrent returned %v, %v", cleared, err)
+	}
+	afterPurge := current()
+	if afterPurge.LastActivity != nil {
+		t.Fatalf("last activity after clearing = %v, want nil", afterPurge.LastActivity)
+	}
+	if afterPurge.PolicyRevision != configured.PolicyRevision {
 		t.Fatalf("policy revision after clearing last activity = %d, want it kept at %d", afterPurge.PolicyRevision, configured.PolicyRevision)
 	}
 
@@ -289,8 +300,9 @@ func TestChannelPolicyRevisionChangesOnlyOnReconfiguration(t *testing.T) {
 			}
 		}},
 		{name: "it is removed and configured again", reconfigure: func() {
-			if err := db.RemoveChannelConfig(guildID, channelID); err != nil {
-				t.Fatalf("RemoveChannelConfig returned error: %v", err)
+			timer := current()
+			if removed, err := db.RemoveTimerPolicyIfMatchesAndInvalidateMessageExpiries(t.Context(), guildID, channelID, timer.Interval, timer.ConfigGeneration, timer.PolicyRevision); err != nil || !removed {
+				t.Fatalf("retire timer policy before recreating channel: removed=%t, err=%v", removed, err)
 			}
 			replaceInactive(300)
 		}},
@@ -335,8 +347,8 @@ func TestScopedTimerRecoveryRejectsRecreatedPolicyWithSameGeneration(t *testing.
 	if err != nil || resumed == nil {
 		t.Fatalf("resume original timer policy: %+v, %v", resumed, err)
 	}
-	if err := db.RemoveChannelConfigAndInvalidateMessageExpiries(guildID, channelID); err != nil {
-		t.Fatalf("stop original timer policy: %v", err)
+	if removed, err := db.RemoveTimerPolicyIfMatchesAndInvalidateMessageExpiries(ctx, guildID, channelID, resumed.Interval, resumed.ConfigGeneration, resumed.PolicyRevision); err != nil || !removed {
+		t.Fatalf("stop original timer policy: removed=%t, err=%v", removed, err)
 	}
 	configure()
 	configure() // Reuse the generation advanced by the old resume, with a different revision.
@@ -568,11 +580,14 @@ func TestCleanupPermissionDenialPreservedUntilPolicyReplacement(t *testing.T) {
 			first := mustRecordCleanupDenial(t, db, original, retryAt)
 
 			laterActivity := activityAt.Add(10 * time.Second)
-			decision, err := db.UpdateLastActivityIfInactiveAndEnabled(original.GuildID, original.ChannelID, &laterActivity)
-			if err != nil || decision == nil || decision.ConfigGeneration != original.ConfigGeneration+1 {
-				t.Fatalf("activity should advance only work generation: %+v, %v", decision, err)
+			advanced, err := db.AdvanceInactiveActivity(t.Context(), *first, laterActivity, false)
+			if err != nil || advanced == nil || advanced.ConfigGeneration != original.ConfigGeneration+1 {
+				t.Fatalf("activity should advance only work generation: %+v, %v", advanced, err)
 			}
 			active := mustReadCleanupPolicy(t, db, original.GuildID, original.ChannelID)
+			if !reflect.DeepEqual(advanced, active) || !timePtrsEqual(active.LastActivity, &laterActivity) {
+				t.Fatalf("activity update did not return and persist the advanced row: returned=%+v persisted=%+v (last activity=%v), want activity %v", advanced, active, active.LastActivity, laterActivity)
+			}
 			assertCleanupPermissionState(t, active, 1, &retryAt, nil)
 			if active.PolicyRevision != original.PolicyRevision {
 				t.Fatal("activity changed the policy revision")
@@ -585,23 +600,17 @@ func TestCleanupPermissionDenialPreservedUntilPolicyReplacement(t *testing.T) {
 				t.Fatal("expected a suspended policy before reconfiguration")
 			}
 			config := &models.ChannelConfig{GuildID: original.GuildID, ChannelID: original.ChannelID, Enabled: true, Option: "inactive", Interval: 300}
-			if err := db.UpsertChannelConfig(config); err != nil {
-				t.Fatalf("legacy upsert failed: %v", err)
-			}
-			upserted := mustReadCleanupPolicy(t, db, original.GuildID, original.ChannelID)
-			assertCleanupPermissionState(t, upserted, 3, nil, suspended.PermissionSuspendedAt)
-			if upserted.PolicyRevision != original.PolicyRevision || !timePtrsEqual(upserted.LastActivity, &laterActivity) {
-				t.Fatalf("legacy upsert did not preserve policy and activity: %+v", upserted)
-			}
-
 			if err := replace.call(db, t.Context(), config, laterActivity, CleanupTopologyVersion{}); !errors.Is(err, ErrCleanupPermissionSuspended) {
 				t.Fatalf("replacement of suspended policy = %v, want ErrCleanupPermissionSuspended", err)
 			}
-			resumed, err := db.ReactivateCleanupPermissionSuspension(t.Context(), original.GuildID, original.ChannelID, upserted.PolicyRevision, laterActivity)
+			unchanged := mustReadCleanupPolicy(t, db, original.GuildID, original.ChannelID)
+			assertUnchangedCleanupPolicy(t, suspended, unchanged)
+			assertCleanupPermissionState(t, unchanged, 3, nil, suspended.PermissionSuspendedAt)
+			resumed, err := db.ReactivateCleanupPermissionSuspension(t.Context(), original.GuildID, original.ChannelID, unchanged.PolicyRevision, laterActivity)
 			if err != nil {
 				t.Fatalf("reactivation failed: %v", err)
 			}
-			assertResumedCleanupPolicy(t, upserted, resumed)
+			assertResumedCleanupPolicy(t, unchanged, resumed)
 
 			// Ordinary replacement is still allowed to clear a nonterminal retry.
 			waiting := mustRecordCleanupDenial(t, db, resumed, retryAt)
@@ -711,8 +720,9 @@ func TestCleanupPermissionDenialMissesDisabledAndMissingPolicy(t *testing.T) {
 	retryAt := time.Date(2026, time.March, 11, 17, 0, 0, 0, time.UTC)
 	mustMissCleanupDenial(t, db, disabled, retryAt)
 	assertCleanupPermissionState(t, mustReadCleanupPolicy(t, db, disabled.GuildID, disabled.ChannelID), 0, nil, nil)
-	if err := db.RemoveChannelConfig(disabled.GuildID, disabled.ChannelID); err != nil {
-		t.Fatalf("failed to remove disabled policy: %v", err)
+	// Contrast a missing fixture row with a persisted but disabled one.
+	if _, err := db.db.ExecContext(t.Context(), `DELETE FROM channels WHERE id = $1`, disabled.ID); err != nil {
+		t.Fatalf("failed to remove disabled fixture policy: %v", err)
 	}
 	mustMissCleanupDenial(t, db, disabled, retryAt)
 	if ch, err := db.GetChannelConfig(disabled.GuildID, disabled.ChannelID); err != nil || ch != nil {

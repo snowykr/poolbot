@@ -3928,10 +3928,6 @@ func TestTimerEnableSchedulesQueueRecoveryForExistingMessages(t *testing.T) {
 		t.Fatal("timer enable should not synchronously enqueue existing messages during command handling")
 		return false, nil
 	}
-	b.recomputePendingMessageExpiriesForChannelFn = func(string, string, time.Duration, int64) (int64, error) {
-		t.Fatal("fresh timer enable should not recompute pending rows")
-		return 0, nil
-	}
 
 	if err := b.applyAutoCleanupConfigTarget(t.Context(), newCleanupChannelTarget(channel), CleanupModeTimer, 600); err != nil {
 		t.Fatalf("applyAutoCleanupConfig returned error: %v", err)
@@ -4005,10 +4001,6 @@ func TestTimerEnableReconciliationStopsWhenConfigChangesBeforeDelete(t *testing.
 	b.ensureMessageExpiryIfTimerConfigMatchesFn = func(*models.MessageExpiry, int, int64) (bool, error) {
 		t.Fatal("reconciliation should not enqueue overdue messages once config changes mid-scan")
 		return false, nil
-	}
-	b.recomputePendingMessageExpiriesForChannelFn = func(string, string, time.Duration, int64) (int64, error) {
-		t.Fatal("fresh timer enable path should not recompute pending rows")
-		return 0, nil
 	}
 
 	if err := b.applyAutoCleanupConfigTarget(t.Context(), newCleanupChannelTarget(channel), CleanupModeTimer, 600); err != nil {
@@ -4192,7 +4184,6 @@ func TestTimerDisableInvalidatesPendingRows(t *testing.T) {
 		channel := &discordChannel{ID: "channel-2", GuildID: "guild-1", Name: "general-2"}
 		newGeneration := int64(9)
 		invalidateCalls := 0
-		recomputeCalls := 0
 
 		b.getChannelConfigFn = func(guildID, channelID string) (*models.Channel, error) {
 			if guildID != channel.GuildID || channelID != channel.ID {
@@ -4221,10 +4212,6 @@ func TestTimerDisableInvalidatesPendingRows(t *testing.T) {
 			}
 			return 2, nil
 		}
-		b.recomputePendingMessageExpiriesForChannelFn = func(string, string, time.Duration, int64) (int64, error) {
-			recomputeCalls++
-			return 0, nil
-		}
 		b.startInactiveCleanupRuntimeFn = func(startedChannel *discordChannel, interval int, lastActivity *time.Time) error {
 			if startedChannel != channel || interval != 300 || lastActivity == nil {
 				return fmt.Errorf("unexpected inactive runtime args: channel=%p interval=%d lastActivity=%v", startedChannel, interval, lastActivity)
@@ -4237,9 +4224,6 @@ func TestTimerDisableInvalidatesPendingRows(t *testing.T) {
 		}
 		if invalidateCalls != 1 {
 			t.Fatalf("expected 1 queue invalidation on timer mode switch, got %d", invalidateCalls)
-		}
-		if recomputeCalls != 0 {
-			t.Fatalf("expected no timer recompute on mode switch, got %d", recomputeCalls)
 		}
 	})
 }

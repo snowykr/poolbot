@@ -3,6 +3,7 @@ package database
 import (
 	"context"
 	"database/sql"
+	"reflect"
 	"testing"
 	"time"
 )
@@ -42,6 +43,7 @@ func TestRepositoryCallBlockedOnRowLockTimesOutAndLeavesPoolUsable(t *testing.T)
 
 	stored := time.Date(2026, time.March, 11, 16, 0, 0, 0, time.UTC)
 	insertPostgresChannel(t, db.DB(), true, "inactive", 600, &stored)
+	expected := mustReadCleanupPolicy(t, db, "guild-1", "channel-1")
 
 	ctx := t.Context()
 	holder, err := target.open(t).BeginTx(ctx, nil)
@@ -56,20 +58,30 @@ func TestRepositoryCallBlockedOnRowLockTimesOutAndLeavesPoolUsable(t *testing.T)
 	}
 
 	later := stored.Add(time.Hour)
-	_, err = db.UpdateLastActivityIfInactiveAndEnabled("guild-1", "channel-1", &later)
-	if !isPostgresError(err, postgresLockNotAvailable) {
-		t.Fatalf("expected blocked repository call to fail with lock timeout, got %v", err)
+	advanced, err := db.AdvanceInactiveActivity(ctx, *expected, later, false)
+	if advanced != nil || !isPostgresError(err, postgresLockNotAvailable) {
+		t.Fatalf("expected blocked advance to fail with lock timeout, got %+v: %v", advanced, err)
 	}
 
 	if err := holder.Rollback(); err != nil {
 		t.Fatalf("failed to release channel row lock: %v", err)
 	}
-	decision, err := db.UpdateLastActivityIfInactiveAndEnabled("guild-1", "channel-1", &later)
-	if err != nil {
-		t.Fatalf("expected pooled connection to stay usable after the timeout, got %v", err)
+	if persisted := mustReadCleanupPolicy(t, db, expected.GuildID, expected.ChannelID); !reflect.DeepEqual(persisted, expected) {
+		t.Fatalf("timed-out advance changed row: before %+v, after %+v", expected, persisted)
 	}
-	if decision == nil {
-		t.Fatal("expected repository call to update the row once the lock was released")
+	advanced, err = db.AdvanceInactiveActivity(ctx, *expected, later, false)
+	if err != nil || advanced == nil {
+		t.Fatalf("expected pooled connection to advance after the lock was released, got %+v: %v", advanced, err)
+	}
+	want := *expected
+	want.LastActivity = &later
+	want.ConfigGeneration++
+	want.UpdatedAt = advanced.UpdatedAt
+	if !reflect.DeepEqual(advanced, &want) {
+		t.Fatalf("advance returned %+v, want the original policy with arm %v at generation %d", advanced, later, want.ConfigGeneration)
+	}
+	if persisted := mustReadCleanupPolicy(t, db, expected.GuildID, expected.ChannelID); !reflect.DeepEqual(persisted, advanced) {
+		t.Fatalf("advance returned %+v, but persisted %+v", advanced, persisted)
 	}
 }
 
