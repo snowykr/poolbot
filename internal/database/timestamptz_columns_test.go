@@ -24,15 +24,14 @@ func TestActivityAndRepostInstantsRoundTripUnderNonUTCSession(t *testing.T) {
 	}
 
 	t.Run("channels.last_activity", func(t *testing.T) {
-		if err := db.UpsertChannelConfig(&models.ChannelConfig{
-			GuildID:      "guild-1",
-			ChannelID:    "channel-1",
-			Enabled:      true,
-			Option:       "inactive",
-			Interval:     600,
-			LastActivity: &instant,
-		}); err != nil {
-			t.Fatalf("UpsertChannelConfig returned error: %v", err)
+		if err := db.ReplaceChannelConfig(t.Context(), &models.ChannelConfig{
+			GuildID:   "guild-1",
+			ChannelID: "channel-1",
+			Enabled:   true,
+			Option:    "inactive",
+			Interval:  600,
+		}, instant, CleanupTopologyVersion{}); err != nil {
+			t.Fatalf("ReplaceChannelConfig returned error: %v", err)
 		}
 
 		channel, err := db.GetChannelConfig("guild-1", "channel-1")
@@ -47,13 +46,15 @@ func TestActivityAndRepostInstantsRoundTripUnderNonUTCSession(t *testing.T) {
 		}
 		assertStoredInstant(t, "last_activity", enabled[0].LastActivity)
 
-		cleared, err := db.ClearLastActivityIfMatches("guild-1", "channel-1", &instant)
+		channel.LastActivity = &instant
+		cleared, err := db.ClearInactiveActivityIfCurrent(t.Context(), *channel)
 		if err != nil {
-			t.Fatalf("ClearLastActivityIfMatches returned error: %v", err)
+			t.Fatalf("ClearInactiveActivityIfCurrent returned error: %v", err)
 		}
 		if !cleared {
 			t.Fatal("expected the stored last_activity to match the instant that was written")
 		}
+		assertLastActivity(t, db.db, nil)
 	})
 
 	t.Run("music_channels.panel_repost_after", func(t *testing.T) {

@@ -70,9 +70,9 @@ func TestPostgresLastActivityLockProof(t *testing.T) {
 	assertModeSwitchTimesOut(ctx, t, raw, updaterPID)
 }
 
-func TestPostgresInactiveRearmDecisionDirectMethodPath(t *testing.T) {
+func TestPostgresAdvanceInactiveActivityDirectMethodPath(t *testing.T) {
 	t.Parallel()
-	t.Run("same-row writer cannot interleave before method returns its decision", func(t *testing.T) {
+	t.Run("same-row writer cannot interleave before advance returns its row", func(t *testing.T) {
 		t.Parallel()
 		target := newMigratedTestDatabase(t)
 		db := target.connect(t)
@@ -83,35 +83,34 @@ func TestPostgresInactiveRearmDecisionDirectMethodPath(t *testing.T) {
 		ctx, cancel := context.WithTimeout(t.Context(), postgresProofTimeout)
 		defer cancel()
 		methodPID := singleSessionPID(ctx, t, db)
+		expected := mustReadCleanupPolicy(t, db, "guild-1", "channel-1")
 		holder := holdPostgresRowUpdate(ctx, t, raw, methodPID, "channels")
 		holderPID := backendPID(ctx, t, holder)
 
 		updatedAt := time.Date(2026, time.March, 11, 18, 30, 0, 654321000, time.UTC)
 		finished := make(chan error, 1)
-		var decision *models.InactiveRearmDecision
+		var advanced *models.Channel
 		go func() {
 			var err error
-			decision, err = db.UpdateLastActivityIfInactiveAndEnabled("guild-1", "channel-1", &updatedAt)
+			advanced, err = db.AdvanceInactiveActivity(ctx, *expected, updatedAt, false)
 			finished <- err
 		}()
 		waitForPostgresBlock(ctx, t, raw, finished, methodPID, holderPID)
 		assertModeSwitchTimesOut(ctx, t, raw, methodPID)
 		unlockPostgresRowUpdate(ctx, t, holder)
 
-		if err := awaitPostgresResult(ctx, t, finished); err != nil {
-			t.Fatalf("UpdateLastActivityIfInactiveAndEnabled returned error: %v", err)
+		if err := awaitPostgresResult(ctx, t, finished); err != nil || advanced == nil {
+			t.Fatalf("expected the inactive policy to advance, got %+v: %v", advanced, err)
 		}
-		if decision == nil || decision.Option != "inactive" || decision.Interval != 600 || decision.ConfigGeneration != 2 {
-			t.Fatalf("expected inactive rearm for interval 600 at generation 2, got %+v", decision)
+		want := *expected
+		want.LastActivity = &updatedAt
+		want.ConfigGeneration++
+		want.UpdatedAt = advanced.UpdatedAt
+		if !reflect.DeepEqual(advanced, &want) {
+			t.Fatalf("advance returned %+v, want the original policy with arm %v at generation %d", advanced, updatedAt, want.ConfigGeneration)
 		}
-		assertPostgresChannelRow(t, raw, &postgresChannelRow{
-			enabled:      true,
-			option:       "inactive",
-			interval:     600,
-			lastActivity: &updatedAt,
-		})
-		if config, err := db.GetChannelConfig("guild-1", "channel-1"); err != nil || config == nil || config.ConfigGeneration != decision.ConfigGeneration {
-			t.Fatalf("expected the decision's generation to be persisted, got %+v: %v", config, err)
+		if persisted := mustReadCleanupPolicy(t, db, expected.GuildID, expected.ChannelID); !reflect.DeepEqual(persisted, advanced) {
+			t.Fatalf("advance returned %+v, but persisted %+v", advanced, persisted)
 		}
 	})
 
@@ -119,17 +118,20 @@ func TestPostgresInactiveRearmDecisionDirectMethodPath(t *testing.T) {
 		t.Parallel()
 		db := newTestDatabase(t)
 		insertPostgresChannel(t, db.DB(), true, "timer", 600, nil)
+		expected := mustReadCleanupPolicy(t, db, "guild-1", "channel-1")
 		now := time.Date(2026, time.March, 11, 19, 0, 0, 0, time.UTC)
 
-		decision, err := db.UpdateLastActivityIfInactiveAndEnabled("guild-1", "channel-1", &now)
-		if err != nil || decision != nil {
-			t.Fatalf("expected timer row to remain a no-op, got %+v: %v", decision, err)
+		advanced, err := db.AdvanceInactiveActivity(t.Context(), *expected, now, false)
+		if err != nil || advanced != nil {
+			t.Fatalf("expected timer row to remain a no-op, got %+v: %v", advanced, err)
 		}
-		assertPostgresChannelRow(t, db.DB(), &postgresChannelRow{enabled: true, option: "timer", interval: 600})
+		if persisted := mustReadCleanupPolicy(t, db, expected.GuildID, expected.ChannelID); !reflect.DeepEqual(persisted, expected) {
+			t.Fatalf("advance changed timer row: before %+v, after %+v", expected, persisted)
+		}
 	})
 }
 
-func TestUpdateLastActivityIfInactiveAndEnabledHonoursConcurrentModeSwitch(t *testing.T) {
+func TestPostgresAdvanceInactiveActivityHonoursConcurrentModeSwitch(t *testing.T) {
 	t.Parallel()
 	target := newMigratedTestDatabase(t)
 	db := target.connect(t)
@@ -140,6 +142,7 @@ func TestUpdateLastActivityIfInactiveAndEnabledHonoursConcurrentModeSwitch(t *te
 	ctx, cancel := context.WithTimeout(t.Context(), postgresProofTimeout)
 	defer cancel()
 	methodPID := singleSessionPID(ctx, t, db)
+	expected := mustReadCleanupPolicy(t, db, "guild-1", "channel-1")
 	switcher := mustConn(ctx, t, raw)
 	switcherPID := backendPID(ctx, t, switcher)
 	tx, err := switcher.BeginTx(ctx, nil)
@@ -147,16 +150,19 @@ func TestUpdateLastActivityIfInactiveAndEnabledHonoursConcurrentModeSwitch(t *te
 		t.Fatalf("failed to begin mode switch transaction: %v", err)
 	}
 	defer func() { _ = tx.Rollback() }()
-	if _, err := tx.ExecContext(ctx, postgresModeSwitchSQL); err != nil {
+	want := *expected
+	want.Option = "timer"
+	want.Interval = 300
+	if err := tx.QueryRowContext(ctx, postgresModeSwitchSQL+` RETURNING updated_at`).Scan(&want.UpdatedAt); err != nil {
 		t.Fatalf("failed to stage mode switch: %v", err)
 	}
 
 	later := stored.Add(time.Hour)
 	finished := make(chan error, 1)
-	var decision *models.InactiveRearmDecision
+	var advanced *models.Channel
 	go func() {
 		var err error
-		decision, err = db.UpdateLastActivityIfInactiveAndEnabled("guild-1", "channel-1", &later)
+		advanced, err = db.AdvanceInactiveActivity(ctx, *expected, later, false)
 		finished <- err
 	}()
 	// Wait for the repository UPDATE to contend for the row, not merely start.
@@ -164,10 +170,12 @@ func TestUpdateLastActivityIfInactiveAndEnabledHonoursConcurrentModeSwitch(t *te
 	if err := tx.Commit(); err != nil {
 		t.Fatalf("failed to commit mode switch: %v", err)
 	}
-	if err := awaitPostgresResult(ctx, t, finished); err != nil || decision != nil {
-		t.Fatalf("expected no rearm after the winning mode switch, got %+v: %v", decision, err)
+	if err := awaitPostgresResult(ctx, t, finished); err != nil || advanced != nil {
+		t.Fatalf("expected no rearm after the winning mode switch, got %+v: %v", advanced, err)
 	}
-	assertPostgresChannelRow(t, raw, &postgresChannelRow{enabled: true, option: "timer", interval: 300, lastActivity: &stored})
+	if persisted := mustReadCleanupPolicy(t, db, expected.GuildID, expected.ChannelID); !reflect.DeepEqual(persisted, &want) {
+		t.Fatalf("expected only the mode switch to persist: got %+v, want %+v", persisted, &want)
+	}
 }
 
 func TestPostgresCleanupPolicyCommitReceipt(t *testing.T) {
@@ -747,13 +755,6 @@ func TestPostgresConcurrentTTSExternalBotUserAndChatRoleUpsertsBothPersist(t *te
 	})
 }
 
-type postgresChannelRow struct {
-	enabled      bool
-	option       string
-	interval     int
-	lastActivity *time.Time
-}
-
 func singleSessionPID(ctx context.Context, t *testing.T, db *Database) int {
 	t.Helper()
 	db.DB().SetMaxOpenConns(1)
@@ -829,6 +830,9 @@ func assertModeSwitchTimesOut(ctx context.Context, t *testing.T, raw *sql.DB, bl
 	waitForPostgresBlock(ctx, t, raw, finished, writerPID, blockerPID)
 	if err := awaitPostgresResult(ctx, t, finished); !isPostgresError(err, postgresLockNotAvailable) {
 		t.Fatalf("expected lock timeout from the competing mode switch, got %v", err)
+	}
+	if err := tx.Rollback(); err != nil {
+		t.Fatalf("failed to roll back the timed-out mode switch: %v", err)
 	}
 }
 
@@ -939,47 +943,4 @@ func assertExactTTSChannelRowCount(t *testing.T, db *sql.DB, query string, want 
 func assertExactTTSRoleGrantRowCount(t *testing.T, db *sql.DB, query string, want int) {
 	t.Helper()
 	assertExactRowCount(t, db, query, want)
-}
-
-func assertPostgresChannelRow(t *testing.T, db *sql.DB, expected *postgresChannelRow) {
-	t.Helper()
-
-	var (
-		enabled      bool
-		option       string
-		interval     int
-		lastActivity sql.NullTime
-	)
-
-	err := db.QueryRow(`
-		SELECT enabled, option, interval, last_activity
-		FROM channels
-		WHERE guild_id = $1 AND channel_id = $2
-	`, "guild-1", "channel-1").Scan(&enabled, &option, &interval, &lastActivity)
-	if err != nil {
-		t.Fatalf("failed to query postgres channel row: %v", err)
-	}
-
-	if enabled != expected.enabled {
-		t.Fatalf("expected enabled=%t, got %t", expected.enabled, enabled)
-	}
-	if option != expected.option {
-		t.Fatalf("expected option=%q, got %q", expected.option, option)
-	}
-	if interval != expected.interval {
-		t.Fatalf("expected interval=%d, got %d", expected.interval, interval)
-	}
-
-	if expected.lastActivity == nil {
-		if lastActivity.Valid {
-			t.Fatalf("expected nil last_activity, got %v", lastActivity.Time.UTC())
-		}
-		return
-	}
-	if !lastActivity.Valid {
-		t.Fatal("expected non-nil last_activity, got nil")
-	}
-	if !lastActivity.Time.UTC().Equal(expected.lastActivity.UTC()) {
-		t.Fatalf("expected last_activity %v, got %v", expected.lastActivity.UTC(), lastActivity.Time.UTC())
-	}
 }

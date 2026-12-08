@@ -9557,10 +9557,6 @@ func TestBackfillMissingTimerMessageExpiriesInsertsVisibleMessages(t *testing.T)
 	}
 	insertedMessageIDs := make([]string, 0, 2)
 	deletedMessageIDs := make([]string, 0, 1)
-	b.insertMissingMessageExpiryFn = func(*models.MessageExpiry) (bool, error) {
-		t.Fatal("startup backfill should use the guarded timer-config insert path")
-		return false, nil
-	}
 	b.ensureMessageExpiryIfTimerConfigMatchesFn = func(expiry *models.MessageExpiry, expectedInterval int, expectedConfigGeneration int64) (bool, error) {
 		if expiry == nil {
 			t.Fatal("expected backfill expiry payload")
@@ -10693,11 +10689,6 @@ func TestBackfillMissingTimerMessageExpiriesSkipsInsertWhenGuardedConfigNoLonger
 				}
 				return []*discordMessage{{ID: recentMessageID, ChannelID: channelID, Author: &discordUser{ID: "user-1"}}}, nil
 			}
-			unguardedCalls := 0
-			b.insertMissingMessageExpiryFn = func(*models.MessageExpiry) (bool, error) {
-				unguardedCalls++
-				return false, nil
-			}
 			guardedCalls := 0
 			b.ensureMessageExpiryIfTimerConfigMatchesFn = func(expiry *models.MessageExpiry, expectedInterval int, expectedConfigGeneration int64) (bool, error) {
 				guardedCalls++
@@ -10706,9 +10697,6 @@ func TestBackfillMissingTimerMessageExpiriesSkipsInsertWhenGuardedConfigNoLonger
 
 			if err := b.scanExistingTimerMessagesForConfigTarget(cleanupChannelTarget{GuildID: config.GuildID, ID: config.ChannelID}, config, true); err != nil {
 				t.Fatalf("backfillMissingTimerMessageExpiries returned error: %v", err)
-			}
-			if unguardedCalls != 0 {
-				t.Fatalf("expected startup backfill to avoid unguarded inserts, got %d calls", unguardedCalls)
 			}
 			if guardedCalls != 1 {
 				t.Fatalf("expected exactly 1 guarded insert attempt, got %d", guardedCalls)
@@ -17233,16 +17221,10 @@ func newTestBot() *Bot {
 		fetchChannelMessagesPageFn: func(string, string) ([]*discordMessage, error) {
 			return nil, nil
 		},
-		insertMissingMessageExpiryFn: func(*models.MessageExpiry) (bool, error) {
-			return false, nil
-		},
 		ensureMessageExpiryIfTimerConfigMatchesFn: func(*models.MessageExpiry, int, int64) (bool, error) {
 			return false, nil
 		},
 		invalidateMessageExpiriesForChannelFn: func(string, string) (int64, error) {
-			return 0, nil
-		},
-		recomputePendingMessageExpiriesForChannelFn: func(string, string, time.Duration, int64) (int64, error) {
 			return 0, nil
 		},
 		requeueMessageExpiriesForChannelFn: func(string, string, time.Duration, int64) (int64, error) {

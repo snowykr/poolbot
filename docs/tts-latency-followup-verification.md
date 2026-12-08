@@ -21,42 +21,36 @@ audible playback lagged behind queued transport drain.
 
 ## Implemented fixes
 
-- Buffered and streaming playback share a sender-local completion boundary. The direct Disgo
-  transport writes Opus frames directly and reports no pending backlog. When a transport reports
-  queued Opus frames, playback waits for that audio backlog to drain before sending terminal silence.
+- Buffered and streaming playback share a sender-local completion boundary. The Disgo transport
+  writes Opus frames synchronously to UDP; there is no playback transport queue to poll. The
+  structured timing fields `transport_drain_ms` and `transport_initial_pending_frames` remain
+  present and are zero for direct sends.
 - Buffered sidecar synthesis trims a conservative trailing low-energy tail after the existing
   leading trim, and gTTS chunked stream playback inherits that buffered synthesis behavior.
 - For packet-triggered playback, the transport asserts speaking on the first Opus send. On transports
   that request explicit gTTS pre-signaling (including direct Disgo), PoolBot calls `Speaking(true)` and
   waits 60 ms before sending the first audio packet.
-- After the final audio frame is paced and any reported backlog drains, playback sends five terminal
-  Opus silence frames at 20 ms cadence. If speaking was asserted and playback is responsible for
-  stopping it, playback then calls `Speaking(false)`. The next queued playback can start after that
-  call returns, with no extra post-stop dwell and no guarantee about when the remote Discord UI updates.
-- Transport drain waiting is bounded so a wedged sender clears the guild session instead of
-  hanging the queue indefinitely, but the bound now scales with the observed pending Opus backlog
-  so legitimate slow drain does not get misclassified as failure.
+- After the final audio frame is sent and paced, playback sends five terminal Opus silence frames
+  at 20 ms cadence. If speaking was asserted and playback is responsible for stopping it, playback
+  then calls `Speaking(false)`. The next queued playback can start after that call returns, with no
+  extra post-stop dwell and no guarantee about when the remote Discord UI updates.
 - Eligible voices retain one-item buffered lookahead. This can prepare audio before the previous
   speaking cycle ends, but it does not start the next playback.
 
 ## Regression coverage added
 
-- Buffered playback waits for pending Opus frames before completion.
-- Buffered repeated playback waits for the previous transport drain before the next job starts.
-- Streaming gTTS repeated playback waits for the previous transport drain before the next job
-  starts.
-- Buffered and streaming tests cover packet-triggered speaking. Streaming gTTS tests also
-  check the explicit lead when the transport requests it.
-- Buffered queue handoff waits for `Speaking(false)` to return. Streamed-to-buffered handoff and
-  delayed-speaking playback without backlog preserve terminal silence and stop order across jobs.
+- Buffered and streaming tests cover packet-triggered speaking. Streaming gTTS tests also check
+  the explicit lead when the transport requests it.
+- Buffered and streaming queue handoff waits for `Speaking(false)` to return. The streamed
+  successor test also holds the previous stream at EOF and verifies connection reuse.
+  Streamed-to-buffered handoff and packet-triggered speaking preserve terminal silence and
+  stop order across jobs.
 - Edge voices now default to the buffered synth path, so the same conservative trailing-trim
   behavior applies there as well.
 - E2E transition tracking records ordered speaking start/stop transitions as evidence for the local
   contract, without treating remote Discord UI acknowledgement as deterministic.
-- Drain-timeout recovery clears the session instead of wedging the guild worker.
-- Direct disgo transport tests cover synchronous UDP writes, speaking and egress timing, and
-  transport-ready/dead-channel behavior. Playback tests exercise drain with a transport that
-  exposes a nonzero backlog.
+- Direct Disgo transport tests cover synchronous UDP writes, speaking and egress timing, and
+  transport-ready/dead-channel behavior.
 
 ## Verification of the original follow-up
 

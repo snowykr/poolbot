@@ -1064,8 +1064,8 @@ func computeInactiveCleanupDelayAt(now time.Time, interval int, lastActivity *ti
 
 func (b *Bot) retirePersistedTimerCleanupConfigWithGeneration(guildID, channelID string, expectedInterval int, expectedGeneration int64) (bool, error) {
 	expectedGeneration = normalizeTimerGeneration(expectedGeneration)
-	if b.removeTimerConfigIfMatchesAndInvalidateMessageExpiriesFn != nil || b.db != nil {
-		retired, err := b.removeTimerConfigIfMatchesAndInvalidateMessageExpiries(guildID, channelID, expectedInterval, expectedGeneration)
+	if b.removeTimerConfigIfMatchesAndInvalidateMessageExpiriesFn != nil {
+		retired, err := b.removeTimerConfigIfMatchesAndInvalidateMessageExpiriesFn(guildID, channelID, expectedInterval, expectedGeneration)
 		if err != nil {
 			return false, fmt.Errorf("failed to retire timer cleanup config: %w", err)
 		}
@@ -1073,25 +1073,16 @@ func (b *Bot) retirePersistedTimerCleanupConfigWithGeneration(guildID, channelID
 		return retired, nil
 	}
 
-	var (
-		retired bool
-		err     error
-	)
-	if b.removeChannelConfigIfMatchesFn != nil {
-		if matchesExpectedConfig, checked := b.isExpectedTimerCleanupConfig(guildID, channelID, expectedInterval, expectedGeneration); checked && !matchesExpectedConfig {
-			mismatchedLastActivity := normalizeTimestamp(time.Unix(0, 0))
-			_, _ = b.removeChannelConfigIfMatchesFn(guildID, channelID, CleanupModeTimer, expectedInterval, &mismatchedLastActivity)
-			return false, nil
-		}
-
-		retired, err = b.removeChannelConfigIfMatchesFn(guildID, channelID, CleanupModeTimer, expectedInterval, nil)
-	} else {
-		if b.db == nil {
-			return false, nil
-		}
-
-		retired, err = b.db.RemoveChannelConfigIfMatches(guildID, channelID, CleanupModeTimer, expectedInterval, nil, expectedGeneration)
+	if b.removeChannelConfigIfMatchesFn == nil {
+		return false, nil
 	}
+	if matchesExpectedConfig, checked := b.isExpectedTimerCleanupConfig(guildID, channelID, expectedInterval, expectedGeneration); checked && !matchesExpectedConfig {
+		mismatchedLastActivity := normalizeTimestamp(time.Unix(0, 0))
+		_, _ = b.removeChannelConfigIfMatchesFn(guildID, channelID, CleanupModeTimer, expectedInterval, &mismatchedLastActivity)
+		return false, nil
+	}
+
+	retired, err := b.removeChannelConfigIfMatchesFn(guildID, channelID, CleanupModeTimer, expectedInterval, nil)
 	if err != nil {
 		return false, fmt.Errorf("failed to retire timer cleanup config: %w", err)
 	}
@@ -1183,29 +1174,19 @@ func (b *Bot) retireTerminalInactiveCleanupTask(guildID, channelID, taskKey stri
 }
 
 func (b *Bot) retirePersistedInactiveCleanupConfigWithGeneration(guildID, channelID string, expectedInterval int, expectedLastActivity *time.Time, expectedGeneration int64) (bool, error) {
-	expectedGeneration = normalizeInactiveCleanupGeneration(expectedGeneration)
-
-	if b.removeChannelConfigIfMatchesFn != nil {
-		matches, err := b.persistedInactiveCleanupConfigMatches(guildID, channelID, expectedInterval, expectedLastActivity, expectedGeneration)
-		if err != nil {
-			return false, fmt.Errorf("failed to retire inactive cleanup config: %w", err)
-		}
-		if !matches {
-			return false, nil
-		}
-
-		retired, err := b.removeChannelConfigIfMatchesFn(guildID, channelID, CleanupModeInactive, expectedInterval, expectedLastActivity)
-		if err != nil {
-			return false, fmt.Errorf("failed to retire inactive cleanup config: %w", err)
-		}
-
-		return retired, nil
-	}
-	if b.db == nil {
+	if b.removeChannelConfigIfMatchesFn == nil {
 		return false, nil
 	}
 
-	retired, err := b.db.RemoveChannelConfigIfMatches(guildID, channelID, CleanupModeInactive, expectedInterval, expectedLastActivity, expectedGeneration)
+	matches, err := b.persistedInactiveCleanupConfigMatches(guildID, channelID, expectedInterval, expectedLastActivity, normalizeInactiveCleanupGeneration(expectedGeneration))
+	if err != nil {
+		return false, fmt.Errorf("failed to retire inactive cleanup config: %w", err)
+	}
+	if !matches {
+		return false, nil
+	}
+
+	retired, err := b.removeChannelConfigIfMatchesFn(guildID, channelID, CleanupModeInactive, expectedInterval, expectedLastActivity)
 	if err != nil {
 		return false, fmt.Errorf("failed to retire inactive cleanup config: %w", err)
 	}
@@ -1302,22 +1283,11 @@ func cancelObservedCleanupTask(task *CleanupTask) {
 	}
 }
 
-func (b *Bot) removePersistedCleanupStopSnapshot(guildID, channelID string, snapshot *cleanupStopConfigSnapshot) (bool, error) {
-	if snapshot == nil {
-		return false, nil
+func (b *Bot) removePersistedInactiveCleanupStopSnapshot(guildID, channelID string, snapshot *cleanupStopConfigSnapshot) (bool, error) {
+	if b.usesExactInactivePolicyRetirement() {
+		return b.retireInactivePolicyWithLifetime(b.backgroundContext(), snapshot.policy)
 	}
-
-	switch snapshot.mode {
-	case CleanupModeInactive:
-		if b.usesExactInactivePolicyRetirement() {
-			return b.retireInactivePolicyWithLifetime(b.backgroundContext(), snapshot.policy)
-		}
-		return b.retirePersistedInactiveCleanupConfigWithGeneration(guildID, channelID, snapshot.interval, snapshot.lastActivity, snapshot.configGeneration)
-	case CleanupModeTimer:
-		return b.retirePersistedTimerCleanupConfigWithGeneration(guildID, channelID, snapshot.interval, snapshot.configGeneration)
-	default:
-		return false, nil
-	}
+	return b.retirePersistedInactiveCleanupConfigWithGeneration(guildID, channelID, snapshot.interval, snapshot.lastActivity, snapshot.configGeneration)
 }
 
 func (b *Bot) removePersistedInvalidCleanupStopSnapshot(guildID, channelID string, snapshot *cleanupStopConfigSnapshot) (bool, error) {
@@ -1427,7 +1397,7 @@ func (b *Bot) stopCleanupTaskWithoutSnapshot(guildID, channelID, taskKey string,
 		return fmt.Errorf("inactive cleanup retirement requires a persisted policy snapshot")
 	}
 	hasAtomicTimerTeardown := observedTask != nil && observedTask.Mode == CleanupModeTimer && b.removeChannelConfigAndInvalidateMessageExpiriesFn != nil
-	if b.removeChannelConfigFn == nil && b.db == nil && !hasAtomicTimerTeardown {
+	if b.removeChannelConfigFn == nil && !hasAtomicTimerTeardown {
 		removedTask, _ := b.removeObservedCleanupTask(taskKey, observedTask)
 		cancelObservedCleanupTask(removedTask)
 		return nil
@@ -1441,7 +1411,7 @@ func (b *Bot) stopCleanupTaskWithoutSnapshot(guildID, channelID, taskKey string,
 			return err
 		}
 	} else {
-		if err := b.removeChannelConfig(guildID, channelID); err != nil {
+		if err := b.removeChannelConfigFn(guildID, channelID); err != nil {
 			return err
 		}
 	}
@@ -2357,7 +2327,7 @@ func (b *Bot) stopCleanupTask(guildID, channelID string) (err error) {
 		return snapshot != nil && snapshot.mode == CleanupModeInactive && snapshot.policyRevision == stoppedPolicyRevision
 	}
 	for attempt := 0; attempt < cleanupStopGuardedDeleteAttempts && stillTheStoppedPolicy(); attempt++ {
-		removedConfig, err := b.removePersistedCleanupStopSnapshot(guildID, channelID, snapshot)
+		removedConfig, err := b.removePersistedInactiveCleanupStopSnapshot(guildID, channelID, snapshot)
 		if err != nil {
 			return err
 		}

@@ -27,13 +27,12 @@ func TestTTSSessionManagerSerializesJobsPerGuild(t *testing.T) {
 	requireTTSTimingFields(t, logs, `event="tts_playback"`, `inter_job_gap_ms="`, `message_id="job-2"`, `job_id="guild-1:job-2"`)
 }
 
-func TestTTSSessionManagerStreamsQueuedSuccessorAfterDrainAndSpeakingStop(t *testing.T) {
+func TestTTSSessionManagerStreamsQueuedSuccessorAfterEOFAndSpeakingStop(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		b, synth, adapter, conn, currentConfig := newPlaybackTestBot(t)
 		first := []byte{0x11, 0x22, 0x33}
 		second := []byte{0x44, 0x55, 0x66}
 		eofWaiting, releaseEOF := make(chan struct{}), make(chan struct{})
-		drainWaiting := make(chan struct{})
 		stopWaiting, releaseStop := make(chan struct{}), make(chan struct{})
 		notifyEOF := sync.OnceFunc(func() { close(eofWaiting) })
 		notifyStop := sync.OnceFunc(func() { close(stopWaiting) })
@@ -41,7 +40,6 @@ func TestTTSSessionManagerStreamsQueuedSuccessorAfterDrainAndSpeakingStop(t *tes
 
 		var mu sync.Mutex
 		var trace []string
-		var firstAudioPending, drainObserved, drainReleased bool
 		record := func(event string) {
 			mu.Lock()
 			defer mu.Unlock()
@@ -106,31 +104,8 @@ func TestTTSSessionManagerStreamsQueuedSuccessorAfterDrainAndSpeakingStop(t *tes
 			return nil
 		}
 		conn.sendFrameFn = func(_ context.Context, frame []byte) error {
-			mu.Lock()
-			defer mu.Unlock()
-			trace = append(trace, fmt.Sprintf("send:%x", frame))
-			if bytes.Equal(frame, first) {
-				firstAudioPending = true
-			}
+			record(fmt.Sprintf("send:%x", frame))
 			return nil
-		}
-		conn.pendingFramesFn = func() int {
-			mu.Lock()
-			defer mu.Unlock()
-			if !firstAudioPending {
-				return 0
-			}
-			if !drainObserved {
-				drainObserved = true
-				trace = append(trace, "drain:pending")
-				close(drainWaiting)
-			}
-			if !drainReleased {
-				return 1
-			}
-			firstAudioPending = false
-			trace = append(trace, "drain:empty")
-			return 0
 		}
 		conn.disconnectFn = func() error {
 			record("disconnect")
@@ -166,16 +141,9 @@ func TestTTSSessionManagerStreamsQueuedSuccessorAfterDrainAndSpeakingStop(t *tes
 		}
 
 		close(releaseEOF)
-		await("first transport drain", drainWaiting)
-		want = append(want, "eof:return", "drain:pending")
-		assertTrace("first audio still pending", want)
-		mu.Lock()
-		drainReleased = true
-		mu.Unlock()
-
 		await("first speaking stop", stopWaiting)
 		terminal := slices.Repeat([]string{"send:f8fffe"}, 5)
-		want = append(want, "drain:empty")
+		want = append(want, "eof:return")
 		want = append(want, terminal...)
 		want = append(want, "stop:attempt")
 		assertTrace("first speaking stop has not returned", want)
@@ -194,7 +162,7 @@ func TestTTSSessionManagerStreamsQueuedSuccessorAfterDrainAndSpeakingStop(t *tes
 		want = append(want, "stop:return", "complete:job-1", "run:job-2", "stream:job-2", "speaking:start", "send:445566")
 		want = append(want, terminal...)
 		want = append(want, "stop:attempt", "stop:return", "complete:job-2")
-		assertTrace("both jobs drained", want)
+		assertTrace("both jobs completed", want)
 		manager.Shutdown()
 		assertTrace("session shut down", append(want, "disconnect"))
 

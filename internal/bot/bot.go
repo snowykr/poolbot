@@ -5048,11 +5048,7 @@ func (b *Bot) ensureMessageExpiryIfTimerConfigMatches(expiry *models.MessageExpi
 	if b.ensureMessageExpiryIfTimerConfigMatchesFn != nil {
 		return b.ensureMessageExpiryIfTimerConfigMatchesFn(expiry, expectedInterval, expectedConfigGeneration)
 	}
-	if b.db == nil {
-		return false, fmt.Errorf("database is unavailable")
-	}
-
-	return b.db.EnsureMessageExpiryIfTimerConfigMatches(expiry, expectedInterval, expectedConfigGeneration)
+	return false, fmt.Errorf("database is unavailable")
 }
 
 func (b *Bot) enqueueGuardedTimerExpiry(guildID, channelID, messageID, source string, interval int, configGeneration, policyRevision int64) {
@@ -5553,7 +5549,7 @@ func (b *Bot) updateInactiveLastActivityIfCurrent(guildID, channelID string, las
 		return b.updateInactiveLastActivityIfCurrentFn(guildID, channelID, lastActivity)
 	}
 
-	return b.db.UpdateLastActivityIfInactiveAndEnabled(guildID, channelID, lastActivity)
+	return nil, stdErrors.New("inactive activity update fixture is not configured")
 }
 
 func (b *Bot) replaceChannelConfig(ctx context.Context, config *models.ChannelConfig, now time.Time, version database.CleanupTopologyVersion) error {
@@ -5588,22 +5584,11 @@ func (b *Bot) replaceTimerConfigAndRequeueMessageExpiries(ctx context.Context, c
 	return nil
 }
 
-func (b *Bot) removeChannelConfig(guildID, channelID string) error {
-	if b.removeChannelConfigFn != nil {
-		return b.removeChannelConfigFn(guildID, channelID)
-	}
-
-	return b.db.RemoveChannelConfig(guildID, channelID)
-}
-
 func (b *Bot) removeChannelConfigAndInvalidateMessageExpiries(guildID, channelID string) error {
 	if b.removeChannelConfigAndInvalidateMessageExpiriesFn != nil {
 		return b.removeChannelConfigAndInvalidateMessageExpiriesFn(guildID, channelID)
 	}
-	if b.db != nil {
-		return b.db.RemoveChannelConfigAndInvalidateMessageExpiries(guildID, channelID)
-	}
-	if err := b.removeChannelConfig(guildID, channelID); err != nil {
+	if err := b.removeChannelConfigFn(guildID, channelID); err != nil {
 		return err
 	}
 	if _, err := b.invalidateMessageExpiriesForChannel(guildID, channelID); err != nil {
@@ -5628,9 +5613,6 @@ func (b *Bot) removeTimerConfigIfMatchesAndInvalidateMessageExpiries(guildID, ch
 	expectedConfigGeneration = normalizeTimerGeneration(expectedConfigGeneration)
 	if b.removeTimerConfigIfMatchesAndInvalidateMessageExpiriesFn != nil {
 		return b.removeTimerConfigIfMatchesAndInvalidateMessageExpiriesFn(guildID, channelID, expectedInterval, expectedConfigGeneration)
-	}
-	if b.db != nil {
-		return b.db.RemoveTimerConfigIfMatchesAndInvalidateMessageExpiries(guildID, channelID, expectedInterval, expectedConfigGeneration)
 	}
 
 	removed, err := b.retirePersistedTimerCleanupConfigWithGeneration(guildID, channelID, expectedInterval, expectedConfigGeneration)
