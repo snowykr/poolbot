@@ -84,7 +84,7 @@ func (b *Bot) resolveInactiveActivityRecovery(ctx context.Context, snapshot inac
 	}
 	var block *inactiveActivityReconcileBlocked
 	if errors.As(snapshot.recoveryBlock, &block) {
-		blocked, retryAt, err := b.retryInactiveActivityReconcileBlock(ctx, block)
+		blocked, retryAt, err := b.retryInactiveActivityReconcileBlockForSnapshot(ctx, block, snapshot)
 		if blocked || err != nil {
 			b.deferInactiveActivityRecovery(ctx, snapshot, retryAt, err)
 			return

@@ -240,8 +240,8 @@ func (b *Bot) classifyInactiveActivityPolicyLifetime(ctx context.Context, s inac
 		// The acknowledged DELETE could only remove the exact revision
 		// assigned by a committed write. Absence alone proves nothing, and
 		// this receipt does not cover any later unproven attempt.
-		retiredProof = current == nil && s.retired != nil && uncertainty.matchesReceipt(s.retired.revision) &&
-			uncertainty.afterReceipt == (inactiveActivityPolicyScopes{})
+		retiredProof = current == nil && s.retired != nil && s.retired.acknowledged &&
+			uncertainty.matchesReceipt(s.retired.revision) && uncertainty.afterReceipt == (inactiveActivityPolicyScopes{})
 		if !liveProof && !retiredProof {
 			return true, quietRetry, nil
 		}

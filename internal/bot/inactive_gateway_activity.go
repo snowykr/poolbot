@@ -47,16 +47,18 @@ func (b *Bot) admitInactiveGatewayActivity(fence *inactiveActivityFence, activit
 		}
 	}
 	credit := fence.admit(target.GuildID, channelID, humanAt, true)
-	if credit == nil {
-		// Saturation leaves the appropriate exact or overflow witness dirty.
-		// Do not admit routing effects without a credit to process this receipt.
-		b.signalInactiveActivityRecovery()
-		return
-	}
-
 	var startRouting, abandonRouting func()
-	if guildID != "" && !activity.authorIsBot {
+	if guildID != "" && (!activity.authorIsBot || b.isAllowedTTSE2EBotAuthor(activity.authorID)) {
 		startRouting, abandonRouting = b.reserveInactiveGatewayRouting(guildID, activity, musicURL, tts)
+	}
+	if credit == nil {
+		// The dirty witness already fences cleanup. Routing has its own
+		// bounded reservations and must not wait for aggregate repair.
+		b.signalInactiveActivityRecovery()
+		if startRouting != nil {
+			startRouting()
+		}
+		return
 	}
 	// The queue serializes run and abandonment. Consume these callbacks once,
 	// independently of the cleanup credit and its exact message ID.
@@ -97,6 +99,9 @@ func (b *Bot) reserveInactiveGatewayRouting(guildID string, activity messageCrea
 	if err != nil {
 		logger.Warn("event=%q outcome=%q guild_id=%q channel_id=%q message_id=%q error=%q", "message_routing", "routing_overload", guildID, activity.channelID, activity.messageID, err)
 		return nil, nil
+	}
+	if activity.authorIsBot {
+		return func() { reservation.resolve(func() { b.handleTTSIngressHandle(tts) }) }, func() { reservation.resolve(nil) }
 	}
 	start, cancelMusic, admission := b.reserveMusicURLMessageIngress(musicURL, func(config *models.MusicChannel, nonMusic bool) {
 		if !nonMusic {

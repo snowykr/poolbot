@@ -230,7 +230,14 @@ func TestInactiveSaturatedGatewayActivityFencesDisgoTransport(t *testing.T) {
 					t.Errorf("requests=%v want %v; bulk unlocks=%v want %v; bulk waits=%d want %d; denial writes=%d want 0",
 						requests, wantRequests, limiter.bulkUnlocks, wantUnlocks, limiter.bulkWaits, tt.pauseAt, denials)
 				}
-				requireInactiveGatewayRoutes(t, routed, nil)
+				var wantRoutes []string
+				switch {
+				case tt.postActivity && !tt.omitActivityGuild:
+					wantRoutes = []string{"url:101", "tts:101"}
+				case tt.preReadySaturation:
+					wantRoutes = []string{"panel:102", "tts:102"}
+				}
+				requireInactiveGatewayRoutes(t, routed, wantRoutes)
 			})
 		})
 	}

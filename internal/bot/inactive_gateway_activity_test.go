@@ -29,21 +29,31 @@ func TestInactiveGatewayActivitySettlesRoutingBeforeRetryingReceipt(t *testing.T
 	for _, tc := range []struct {
 		name, firstContent string
 		failureRead        int32 // 1 is preflight, 2 is the inactive persistence read, 0 is timer ensure.
+		overflow           bool
 	}{
-		{"ordinary-preflight", ordinary, 1},
-		{"url-preflight", firstURL, 1},
-		{"ordinary-inactive-persistence", ordinary, 2},
-		{"url-inactive-persistence", firstURL, 2},
-		{"ordinary-timer-ensure", ordinary, 0},
-		{"url-timer-ensure", firstURL, 0},
+		{"ordinary-preflight", ordinary, 1, false},
+		{"url-preflight", firstURL, 1, false},
+		{"ordinary-inactive-persistence", ordinary, 2, false},
+		{"url-inactive-persistence", firstURL, 2, false},
+		{"url-inactive-persistence-overflow", firstURL, 2, true},
+		{"ordinary-timer-ensure", ordinary, 0, false},
+		{"url-timer-ensure", firstURL, 0, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				b := newTestBot()
 				defer b.Stop()
-				fence := newInactiveActivityFence(4, 4)
+				guildLimit := 4
+				if tc.overflow {
+					guildLimit = 1
+				}
+				fence := newInactiveActivityFence(4, guildLimit)
 				b.inactiveActivity = fence
 				fence.register("321", "654")
+				if tc.overflow {
+					fence.register("321", "655")
+					fence.register("321", "657")
+				}
 				fence.finishRegistration()
 				post := inactiveGatewayTestDispatch(t, b)
 				blocked, release := musicCapacityBarrier(t)
@@ -102,6 +112,12 @@ func TestInactiveGatewayActivitySettlesRoutingBeforeRetryingReceipt(t *testing.T
 				second := post(321, 655, secondID, 111, false, "https://youtu.be/second")
 				synctest.Wait()
 				requireOrdinaryPanelGatewayReturned(t, second)
+				if tc.overflow {
+					s := fence.snapshot("655")
+					if s.pending != 0 || s.exact.humanAt.IsZero() || !s.exact.repair {
+						t.Fatalf("later URL did not overflow cleanup while reserving a route: %+v", s)
+					}
+				}
 				if urlFirst {
 					requireInactiveGatewayRoutes(t, routed, nil)
 				} else {
@@ -533,11 +549,12 @@ func TestInactiveGatewayActivityPanicRetainsEvidenceAndReleasesRouting(t *testin
 	})
 }
 
-func TestInactiveGatewayActivityKeepsScopedOverflowWithoutRouting(t *testing.T) {
+func TestInactiveGatewayActivityKeepsScopedOverflowWhileRouting(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		b := newTestBot()
 		defer b.Stop()
 		b.readyBotUserID = "111"
+		b.config = &config.Config{TTSE2EAllowedBotAuthorID: "114"}
 		fence := newInactiveActivityFence(1, 1)
 		b.inactiveActivity = fence
 		fence.register("321", "654")
@@ -551,8 +568,9 @@ func TestInactiveGatewayActivityKeepsScopedOverflowWithoutRouting(t *testing.T) 
 			t.Error("guild-less gateway receipt used Discord I/O")
 			return nil, nil
 		}
-		b.getTTSChannelConfigFn = func(string) (*models.TTSChannel, error) {
-			t.Error("refused or guild-less receipt acquired routing")
+		routed := make(chan string, 8)
+		b.getTTSChannelConfigFn = func(guild string) (*models.TTSChannel, error) {
+			routed <- guild
 			return nil, nil
 		}
 		var reads []string
@@ -580,12 +598,19 @@ func TestInactiveGatewayActivityKeepsScopedOverflowWithoutRouting(t *testing.T) 
 			t.Fatalf("guild-less exact policy reads = %v", reads)
 		}
 		botMsg := post(321, 654, 989, 113, true, "other bot")
+		allowedBot := post(321, 654, 992, 114, true, "https://youtu.be/listener-trigger")
+		synctest.Wait()
+		requireOrdinaryPanelGatewayReturned(t, botMsg)
+		requireOrdinaryPanelGatewayReturned(t, allowedBot)
+		requireInactiveGatewayRoutes(t, routed, []string{"321"})
+		requireMusicCapacity(t, b, 0, 0, 0)
 		exact := post(321, 655, 990, 112, false, "exact overflow")
 		overflow := post(321, 657, 991, 112, false, "guild overflow")
 		synctest.Wait()
-		for _, returned := range []<-chan struct{}{botMsg, exact, overflow} {
+		for _, returned := range []<-chan struct{}{exact, overflow} {
 			requireOrdinaryPanelGatewayReturned(t, returned)
 		}
+		requireInactiveGatewayRoutes(t, routed, []string{"321", "321"})
 		a, sibling, unrelated := fence.snapshot("654"), fence.snapshot("655"), fence.snapshot("656")
 		if len(reads) != 1 || a.pending != 1 || !a.exact.repair || !a.exact.humanAt.IsZero() ||
 			sibling.exact.humanAt.IsZero() || !sibling.exact.repair || sibling.overflow.humanAt.IsZero() || !sibling.overflow.repair || !unrelated.clean() {

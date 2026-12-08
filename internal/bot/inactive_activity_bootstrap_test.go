@@ -294,7 +294,7 @@ func TestInactiveActivityBootstrapGatewayReceiptCannotAdoptUnmanagedPolicy(t *te
 		b.inactiveActivity = fence
 		b.sessionOpenFn = func(context.Context) error { return nil }
 		b.listAllMusicChannelConfigsFn = func() ([]*models.MusicChannel, error) { return nil, nil }
-		forbidInactiveGatewayRouting(t, b)
+		routed := recordInactiveGatewayRouting(b)
 		at := normalizeTimestamp(time.Now())
 		oldArm := at.Add(-time.Hour)
 		seeded := &models.Channel{GuildID: "321", ChannelID: "654", Enabled: true, Option: CleanupModeInactive,
@@ -370,9 +370,10 @@ func TestInactiveActivityBootstrapGatewayReceiptCannotAdoptUnmanagedPolicy(t *te
 		if holderReads.Load() != 1 || fence.snapshot(seeded.ChannelID).pending != 1 {
 			t.Fatal("the managed gateway receipt did not saturate the fence")
 		}
-		human := post(322, 655, 988, 112, false, "https://youtu.be/refused")
+		human := post(322, 655, 988, 112, false, "https://youtu.be/overflow")
 		synctest.Wait()
 		requireOrdinaryPanelGatewayReturned(t, human)
+		requireInactiveGatewayRoutes(t, routed, []string{"url:322", "tts:322"})
 		fence.mu.Lock()
 		_, hasUnmanagedGuild := fence.guilds[unmanaged.GuildID]
 		fence.mu.Unlock()
@@ -406,6 +407,7 @@ func TestInactiveActivityBootstrapGatewayReceiptCannotAdoptUnmanagedPolicy(t *te
 
 		releaseRetry()
 		synctest.Wait()
+		requireInactiveGatewayRoutes(t, routed, nil)
 		if !fence.snapshot(seeded.ChannelID).clean() || fence.snapshot(unmanaged.ChannelID).cell != nil ||
 			b.currentCleanupTask(unmanaged.GuildID+":"+unmanaged.ChannelID) != nil || policyReads.Load() != 1 || lookups.Load() != 1 || cleanupRequests.Load() != 0 {
 			t.Fatalf("stale READY retry authorized cleanup of the unmanaged arm: policy reads=%d, lookups=%d, cleanup requests=%d",

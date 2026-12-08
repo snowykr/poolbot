@@ -318,11 +318,15 @@ func (b *Bot) resolveInactiveActivityReconcileFailure(ctx context.Context, obser
 // Retry the same durable transition, never the Discord request that caused it.
 // Returning blocked=false allows the scheduler to discard this observation and
 // obtain a fresh policy on a later pass. It does not acknowledge the witness.
-func (b *Bot) retryInactiveActivityReconcileBlock(ctx context.Context, block *inactiveActivityReconcileBlocked) (blocked bool, retryAt time.Time, err error) {
+func (b *Bot) retryInactiveActivityReconcileBlock(ctx context.Context, block *inactiveActivityReconcileBlocked) (bool, time.Time, error) {
+	return b.retryInactiveActivityReconcileBlockForSnapshot(ctx, block, inactiveActivitySnapshot{})
+}
+
+func (b *Bot) retryInactiveActivityReconcileBlockForSnapshot(ctx context.Context, block *inactiveActivityReconcileBlocked, s inactiveActivitySnapshot) (blocked bool, retryAt time.Time, err error) {
 	observed := &block.observed
 	target := cleanupChannelTarget{GuildID: observed.GuildID, ID: observed.ChannelID}
 	if block.isInactiveRetirement() {
-		return b.retryInactiveActivityRetirement(ctx, target, block)
+		return b.retryInactiveActivityRetirement(ctx, target, block, s)
 	}
 	current, err := b.readInactiveActivityReconcilePolicy(ctx, target)
 	if err != nil {
@@ -379,7 +383,7 @@ func (b *Bot) retryInactiveActivityReconcileBlock(ctx context.Context, block *in
 	return !retired, time.Time{}, nil
 }
 
-func (b *Bot) retryInactiveActivityRetirement(ctx context.Context, target cleanupChannelTarget, block *inactiveActivityReconcileBlocked) (bool, time.Time, error) {
+func (b *Bot) retryInactiveActivityRetirement(ctx context.Context, target cleanupChannelTarget, block *inactiveActivityReconcileBlocked, s inactiveActivitySnapshot) (bool, time.Time, error) {
 	if err := ctx.Err(); err != nil {
 		return true, time.Time{}, err
 	}
@@ -398,12 +402,17 @@ func (b *Bot) retryInactiveActivityRetirement(ctx context.Context, target cleanu
 		return false, time.Time{}, nil
 	}
 
-	// A definite miss of this attempt does not resolve an earlier uncertain
-	// write. Only a positively identified successor can make the original CAS
-	// permanently obsolete; absence and same-version reads are not receipts.
+	// A miss does not acknowledge an earlier uncertain write. A successor
+	// makes the CAS obsolete; absence permits a guarded local drain only.
 	current, err := b.readInactiveActivityReconcilePolicy(ctx, target)
 	if err != nil {
 		return true, time.Time{}, err
+	}
+	if current == nil && previouslyAmbiguous {
+		if f := b.inactiveActivity; f != nil && !f.stageAbsentInactiveActivityRetirement(ctx, s, block) {
+			return true, time.Time{}, ctx.Err()
+		}
+		return false, time.Time{}, nil
 	}
 	if inactiveRetirementPolicySuperseded(current, observed) {
 		return false, time.Time{}, nil

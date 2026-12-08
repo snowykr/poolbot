@@ -7,13 +7,14 @@ import (
 	"poolbot/internal/models"
 )
 
-// retirement records an acknowledged SQL delete for one local policy lifetime.
-// It never stands in for the real durable row or for a setup intent.
+// Retirement drains one local policy lifetime. Only an acknowledged exact
+// DELETE can witness the revision of a previous setup write.
 type inactiveActivityRetirement struct {
-	revision   int64
-	prune      bool
-	epoch      uint64
-	guildEpoch uint64
+	acknowledged bool
+	revision     int64
+	prune        bool
+	epoch        uint64
+	guildEpoch   uint64
 }
 
 func (b *Bot) retireInactivePolicyWithLifetime(ctx context.Context, expected models.Channel) (bool, error) {
@@ -47,7 +48,7 @@ func (b *Bot) retireCleanupPolicyWithLifetime(expected models.Channel, remove fu
 
 	fence.mu.Lock()
 	if fence.channels[expected.ChannelID] == cell {
-		cell.retired = &inactiveActivityRetirement{revision: expected.PolicyRevision}
+		cell.retired = &inactiveActivityRetirement{acknowledged: true, revision: expected.PolicyRevision}
 		cell.epoch++
 		cell.retryDirtyAt = time.Time{}
 	}
@@ -69,7 +70,7 @@ func (b *Bot) handoffInactiveActivityRetirement(block *inactiveActivityReconcile
 	// A matching acknowledged retirement already covers this late result.
 	// An unregistered cell is not by itself proof of durable absence.
 	if cell != nil && cell.registered && cell.guildID == row.GuildID &&
-		cell.retired != nil && cell.retired.revision == row.PolicyRevision {
+		cell.retired != nil && cell.retired.acknowledged && cell.retired.revision == row.PolicyRevision {
 		fence.mu.Unlock()
 		return true
 	}
@@ -84,6 +85,26 @@ func (b *Bot) handoffInactiveActivityRetirement(block *inactiveActivityReconcile
 		b.signalInactiveActivityRecovery()
 	}
 	return ok
+}
+
+// Transfer only the recovery credit's own block. A racing registration,
+// intent, or activity invalidates the absence read; a later pass rechecks it.
+// The drain will read again before discarding any local evidence.
+func (f *inactiveActivityFence) stageAbsentInactiveActivityRetirement(ctx context.Context, s inactiveActivitySnapshot, block *inactiveActivityReconcileBlocked) bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if ctx.Err() != nil || !s.registered || s.recoveryBlock != block ||
+		!f.matchesLocked(s) || s.cell.recoveryBlock != block {
+		return false
+	}
+	cell := s.cell
+	cell.recoveryBlock = nil
+	if cell.retired == nil {
+		cell.retired = &inactiveActivityRetirement{revision: block.observed.PolicyRevision}
+	}
+	cell.epoch++
+	cell.retryDirtyAt = time.Time{}
+	return true
 }
 
 func (b *Bot) classifyInactiveActivityRetirement(ctx context.Context, s inactiveActivitySnapshot) (time.Time, error) {
@@ -110,9 +131,9 @@ func (b *Bot) classifyInactiveActivityRetirement(ctx context.Context, s inactive
 	if cell.pins != 0 || cell.pending != 1 || cell.finalizing != nil || cell.recoveryBlock != nil || cell.policyIntentSlots() != 0 {
 		return retryAt, nil
 	}
-	// The acknowledged delete and same-lifetime absence make only this
-	// channel's old evidence irrelevant. Unlink after the queue returns
-	// its own credit, provided nothing else changes before that settlement.
+	// Same-lifetime absence makes only this channel's old evidence irrelevant.
+	// Unlink after the queue returns its own credit, provided nothing else
+	// changes before that settlement.
 	cell.exact = inactiveActivityEvidence{}
 	guild := f.guilds[cell.guildID]
 	cell.humanAck, cell.repairAck = guild.overflow.humanEpoch, guild.overflow.repairEpoch

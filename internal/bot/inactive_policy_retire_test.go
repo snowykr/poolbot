@@ -224,9 +224,6 @@ func TestInactivePolicyRetireTerminalRoundRetriesWithoutAnotherDiscordRead(t *te
 				t.Fatalf("terminal Discord outcome lost before first SQL: block=%v fetches=%d writes=%d", block, fetches, writes)
 			}
 			pass()
-			if producer != "overflow" {
-				live = nil // Absence after a lost reply is not an acknowledged deletion.
-			}
 			now = now.Add(computeTimerRetryDelay(0))
 			pass()
 			if f.snapshot(run.channel.ID).recoveryBlock != block || fetches != 1 || writes != 2 {
@@ -244,4 +241,204 @@ func TestInactivePolicyRetireTerminalRoundRetriesWithoutAnotherDiscordRead(t *te
 			}
 		})
 	}
+}
+
+func TestInactivePolicyRetireAmbiguousAbsenceDrains(t *testing.T) {
+	now := time.Date(2026, time.November, 25, 12, 0, 0, 0, time.UTC)
+	b, run, observed := newInactiveActivityDispatchFixture(t, now)
+	b.lifecycleCtx = t.Context()
+	b.cleanupNowFn = func() time.Time { return now }
+	b.discardCurrentCleanupTask(run.taskKey, run.task)
+	f := b.inactiveActivity
+	_, pin := f.pin(observed.ChannelID)
+	evidence := f.admit(observed.GuildID, observed.ChannelID, now, true)
+	if evidence == nil || !f.retain(evidence, now, true) || !f.settle(evidence) {
+		t.Fatal("could not retain old policy evidence")
+	}
+	block := handoffInactivePolicyRetirementTestBlock(t, b, observed)
+	live := &observed
+	reads, writes := 0, 0
+	b.getInactiveCleanupChannelConfigFn = func(context.Context, string, string) (*models.Channel, error) {
+		reads++
+		return live, nil
+	}
+	b.removeInactivePolicyIfCurrentFn = func(_ context.Context, expected models.Channel) (bool, error) {
+		writes++
+		if !reflect.DeepEqual(expected, observed) {
+			t.Fatalf("retry changed the DELETE predicate: %+v", expected)
+		}
+		if writes == 1 {
+			live = nil
+			return false, errors.New("committed DELETE reply lost")
+		}
+		return false, nil
+	}
+	pass := func() {
+		if !f.settle(resolveInactivePolicyRetirementTestPass(t, b, now)) {
+			t.Fatal("recovery did not return its credit")
+		}
+	}
+	pass()
+	if s := f.snapshot(observed.ChannelID); s.recoveryBlock != block || s.retired != nil {
+		t.Fatalf("ambiguous write without a definite miss consumed its block: %+v", s)
+	}
+	delay := computeTimerRetryDelay(0)
+	now = now.Add(delay)
+	pass() // Definite retry miss, then the first authoritative absent read.
+	for range 2 {
+		pass() // Repeated absence cannot discard a pin or old evidence yet.
+		if s := f.snapshot(observed.ChannelID); s.recoveryBlock != nil || s.retired == nil ||
+			s.retired.acknowledged || s.retired.prune || s.exact.clean() || s.pending != 0 {
+			t.Fatalf("absence was not retained solely as a local drain: %+v", s)
+		}
+		now = now.Add(delay)
+	}
+	f.unpin(pin)
+	pass()
+	if s := f.snapshot(observed.ChannelID); s.cell != nil {
+		t.Fatalf("repeated absence pinned the drained lifetime: %+v", s)
+	}
+	for range 2 {
+		now = now.Add(maxTimerRetryDelay)
+		if _, credit, next := f.claimDirty(now); credit != nil || !next.IsZero() {
+			t.Fatalf("retired lifetime kept scheduling work at %v (next %v)", now, next)
+		}
+	}
+	if reads != 4 || writes != 2 {
+		t.Fatalf("local drain repeated the DELETE or skipped absence checks: reads=%d writes=%d", reads, writes)
+	}
+}
+
+func TestInactivePolicyRetireAmbiguousAbsenceFencesConcurrentSetup(t *testing.T) {
+	for _, crossing := range []string{"miss read", "drain read", "settlement", "matching setup receipt"} {
+		t.Run(crossing, func(t *testing.T) {
+			now := time.Date(2026, time.November, 25, 12, 0, 0, 0, time.UTC)
+			b, run, observed := newInactiveActivityDispatchFixture(t, now)
+			b.lifecycleCtx = t.Context()
+			b.cleanupNowFn = func() time.Time { return now }
+			b.discardCurrentCleanupTask(run.taskKey, run.task)
+			f := b.inactiveActivity
+			original := f.snapshot(observed.ChannelID).cell
+			block := handoffInactivePolicyRetirementTestBlock(t, b, observed)
+			live := &observed
+			reads, writes := 0, 0
+			successor := observed
+			successor.PolicyRevision++
+			successorAt := now.Add(time.Minute)
+			successor.LastActivity = &successorAt
+			owner := newInactiveCleanupTaskFromConfig(successor.ChannelID, &successor, nil)
+			installSuccessor := func() {
+				t.Helper()
+				intent := f.beginInactivePolicyIntent(successor.GuildID, successor.ChannelID, 0)
+				if intent == nil {
+					t.Fatal("successor setup was refused")
+				}
+				live = &successor
+				b.cleanupTasksMux.Lock()
+				b.cleanupTasks[run.taskKey] = owner
+				b.cleanupTasksMux.Unlock()
+				if crossing != "settlement" && f.admit(successor.GuildID, successor.ChannelID, successorAt, true) != nil {
+					t.Fatal("the recovery credit should retain concurrent evidence in the fence")
+				}
+				if !f.finishInactivePolicyIntent(intent, inactiveActivityPolicyCommitted, true) {
+					t.Fatal("successor setup did not finish")
+				}
+			}
+			b.getInactiveCleanupChannelConfigFn = func(context.Context, string, string) (*models.Channel, error) {
+				reads++
+				current := live
+				if crossing == "miss read" && reads == 1 || crossing == "drain read" && reads == 2 {
+					installSuccessor() // Return the absence sampled before the setup committed.
+				}
+				return current, nil
+			}
+			b.removeInactivePolicyIfCurrentFn = func(_ context.Context, expected models.Channel) (bool, error) {
+				writes++
+				if !reflect.DeepEqual(expected, observed) {
+					t.Fatalf("old retirement targeted the successor: %+v", expected)
+				}
+				if writes == 1 {
+					live = nil
+					return false, errors.New("committed DELETE reply lost")
+				}
+				return false, nil
+			}
+			settle := func(credit *inactiveActivityCredit) {
+				t.Helper()
+				if !f.settle(credit) {
+					t.Fatal("recovery did not return its credit")
+				}
+			}
+			pass := func() { settle(resolveInactivePolicyRetirementTestPass(t, b, now)) }
+			pass()
+			now = now.Add(computeTimerRetryDelay(0))
+			pass()
+			wantWrites := 2
+			switch crossing {
+			case "miss read":
+				if s := f.snapshot(observed.ChannelID); s.retired != nil || s.recoveryBlock != block {
+					t.Fatalf("stale absence replaced the terminal observation: %+v", s)
+				}
+				wantWrites++
+			case "drain read":
+				pass()
+				if s := f.snapshot(observed.ChannelID); s.retired == nil || s.retired.prune {
+					t.Fatalf("a crossed absence read prepared the successor for pruning: %+v", s)
+				}
+			case "settlement":
+				credit := resolveInactivePolicyRetirementTestPass(t, b, now)
+				if s := f.snapshot(observed.ChannelID); s.retired == nil || !s.retired.prune {
+					t.Fatalf("expected a drain armed before recovery returned its credit: %+v", s)
+				}
+				installSuccessor()
+				settle(credit)
+				if s := f.snapshot(successor.ChannelID); s.cell != original || !s.registered {
+					t.Fatalf("returning the stale drain credit pruned the successor: %+v", s)
+				}
+			case "matching setup receipt":
+				intent := f.beginInactivePolicyIntent(observed.GuildID, observed.ChannelID, 0)
+				if intent == nil {
+					t.Fatal("setup intent was refused")
+				}
+				intent.commitRevision = observed.PolicyRevision
+				if !f.finishInactivePolicyIntent(intent, inactiveActivityPolicyAmbiguous, false) {
+					t.Fatal("could not retain the setup receipt")
+				}
+				pass()
+				if s := f.snapshot(observed.ChannelID); s.cell != original || !s.policyTransition || s.retired == nil || s.retired.acknowledged || writes != wantWrites {
+					t.Fatalf("absence proved a separate write: %+v writes=%d", s, writes)
+				}
+				return
+			}
+			pass() // The successor resolves only the old block or drain marker.
+			if s := f.snapshot(successor.ChannelID); s.cell != original || !s.registered || s.retired != nil || s.recoveryBlock != nil ||
+				live != &successor || b.currentCleanupTask(run.taskKey) != owner || writes != wantWrites ||
+				crossing != "settlement" && (s.exact.humanAt != successorAt || !s.exact.repair) {
+				t.Fatalf("old retirement affected the successor: %+v live=%+v writes=%d", s, live, writes)
+			}
+		})
+	}
+}
+
+func handoffInactivePolicyRetirementTestBlock(t *testing.T, b *Bot, observed models.Channel) *inactiveActivityReconcileBlocked {
+	t.Helper()
+	block := &inactiveActivityReconcileBlocked{
+		observed: copyInactiveRetirementPolicy(observed),
+		failure:  discordRequestFailureChannelGone,
+		request:  disgoRESTError(http.StatusNotFound, discordErrCodeUnknownChannel, "Unknown Channel"),
+	}
+	if !b.handoffInactiveActivityRetirement(block) {
+		t.Fatal("terminal result did not transfer to recovery")
+	}
+	return block
+}
+
+func resolveInactivePolicyRetirementTestPass(t *testing.T, b *Bot, now time.Time) *inactiveActivityCredit {
+	t.Helper()
+	snapshot, credit, next := b.inactiveActivity.claimDirty(now)
+	if credit == nil {
+		t.Fatalf("expected retirement work at %v (next %v)", now, next)
+	}
+	b.resolveInactiveActivityRecovery(t.Context(), snapshot)
+	return credit
 }
