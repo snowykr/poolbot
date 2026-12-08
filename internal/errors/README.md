@@ -148,7 +148,6 @@ Represents errors during cleanup task operations.
 - `ErrTaskCancelled`: Task was cancelled
 - `ErrTaskFailed`: Task execution failed
 - `ErrTaskStartFailed`: Failed to start task
-- `ErrTaskStopFailed`: Failed to stop task
 
 **Example:**
 ```go

@@ -41,7 +41,6 @@ const (
 	ErrTaskCancelled      ErrorCode = "TASK_CANCELLED"
 	ErrTaskFailed         ErrorCode = "TASK_FAILED"
 	ErrTaskStartFailed    ErrorCode = "TASK_START_FAILED"
-	ErrTaskStopFailed     ErrorCode = "TASK_STOP_FAILED"
 
 	// Validation error codes
 	ErrInvalidInterval  ErrorCode = "INVALID_INTERVAL"
