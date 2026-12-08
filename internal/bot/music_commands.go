@@ -587,13 +587,6 @@ func (b *Bot) currentMusicUserVoiceChannelID(guildID, userID string) string {
 	}
 	return ""
 }
-func (b *Bot) playMusicTrack(ctx context.Context, track music.Track) (err error) {
-	if b != nil && b.playMusicTrackFn != nil {
-		return b.playMusicTrackFn(ctx, track)
-	}
-	return b.playMusicTrackWithConnection(ctx, nil, track)
-}
-
 func (b *Bot) playMusicTrackWithConnection(ctx context.Context, conn music.VoiceConnection, track music.Track) (err error) {
 	streamReq := musicStreamRequestForTrack(ctx, track)
 	logger.Info("event=%q action=%q outcome=%q guild_id=%q voice_channel_id=%q queue_item_id=%q track_url_fingerprint=%q", "music_playback", "prepare_track", "start", track.GuildID, track.VoiceChannelID, track.QueueItemID, musicQueryFingerprint(track.URL))
@@ -653,13 +646,6 @@ func (b *Bot) playMusicTrackWithConnection(ctx context.Context, conn music.Voice
 		}
 	}()
 
-	if conn == nil {
-		return b.runMusicPlayback(ctx, musicPlaybackRequest{
-			GuildID:        track.GuildID,
-			VoiceChannelID: track.VoiceChannelID,
-			OggOpus:        opus,
-		})
-	}
 	botConn, ok := conn.(interface{ botVoiceConnection() voiceConnection })
 	if !ok {
 		return fmt.Errorf("music voice connection adapter is unavailable")

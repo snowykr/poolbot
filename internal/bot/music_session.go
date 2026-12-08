@@ -125,13 +125,9 @@ func (b *Bot) getMusicSessionManager() *music.SessionManager {
 			music.WithOwnVoiceChannel(b.musicBotVoiceChannel),
 		}
 		if b.playMusicTrackFn == nil {
-			options = append(options, music.WithVoiceLifecycle(musicSessionVoiceLifecycle{bot: b}, music.TrackPlayerFunc(func(ctx context.Context, conn music.VoiceConnection, track music.Track) error {
-				return b.playMusicTrackWithConnection(ctx, conn, track)
-			})))
+			options = append(options, music.WithVoiceLifecycle(musicSessionVoiceLifecycle{bot: b}, music.TrackPlayerFunc(b.playMusicTrackWithConnection)))
 		}
-		b.musicSessionManager = music.NewSessionManager(func(ctx context.Context, track music.Track) error {
-			return b.playMusicTrack(ctx, track)
-		}, options...)
+		b.musicSessionManager = music.NewSessionManager(b.playMusicTrackFn, options...)
 	}
 	return b.musicSessionManager
 }

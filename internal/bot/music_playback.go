@@ -28,12 +28,6 @@ var (
 	musicPlaybackFrameWaitMu  sync.RWMutex
 )
 
-type musicPlaybackRequest struct {
-	GuildID        string
-	VoiceChannelID string
-	OggOpus        io.Reader
-}
-
 type musicOpusPacketReadResult struct {
 	err error
 }
@@ -113,40 +107,6 @@ func musicRecoverablePlaybackError(ctx context.Context, sentPackets int, err err
 		Classification: classification,
 		Err:            err,
 	}
-}
-
-func (b *Bot) runMusicPlayback(ctx context.Context, req musicPlaybackRequest) error {
-	if ctx == nil {
-		return fmt.Errorf("music playback context is nil")
-	}
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	guildID := strings.TrimSpace(req.GuildID)
-	if guildID == "" {
-		return fmt.Errorf("music playback guild id is empty")
-	}
-	voiceChannelID := strings.TrimSpace(req.VoiceChannelID)
-	if voiceChannelID == "" {
-		return fmt.Errorf("music playback voice channel id is empty")
-	}
-	if req.OggOpus == nil {
-		return fmt.Errorf("music playback opus stream is nil")
-	}
-
-	adapter := b.musicVoiceAdapter()
-	if adapter == nil {
-		return fmt.Errorf("music voice adapter is unavailable")
-	}
-	conn, err := joinMusicVoice(ctx, adapter, guildID, voiceChannelID, musicVoiceJoinTimeout)
-	if err != nil {
-		return err
-	}
-	defer func() {
-		_ = conn.Disconnect()
-	}()
-
-	return sendMusicOggOpus(ctx, conn, req.OggOpus)
 }
 
 func sendMusicOggOpus(ctx context.Context, conn voiceConnection, opusStream io.Reader) error {
