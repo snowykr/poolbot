@@ -187,7 +187,7 @@ func TestChannelPolicyRevisionChangesOnlyOnReconfiguration(t *testing.T) {
 		seenRevisions = append(seenRevisions, revision)
 	}
 
-	enabled, err := db.GetAllEnabledChannels()
+	enabled, err := db.GetAllEnabledChannels(t.Context())
 	if err != nil || len(enabled) != 1 {
 		t.Fatalf("GetAllEnabledChannels returned %+v, %v", enabled, err)
 	}
@@ -319,7 +319,7 @@ func TestCleanupPermissionDenialPersistsAndSuspendsOnThirdRound(t *testing.T) {
 	persisted := mustReadCleanupPolicy(t, db, guildID, channelID)
 	assertCleanupPermissionState(t, persisted, 1, &firstRetry, nil)
 	assertUnchangedCleanupPolicy(t, original, persisted)
-	enabled, err := db.GetAllEnabledChannels()
+	enabled, err := db.GetAllEnabledChannels(t.Context())
 	if err != nil || len(enabled) != 1 {
 		t.Fatalf("policy waiting to retry disappeared from enabled channel read: %+v, %v", enabled, err)
 	}
@@ -348,7 +348,7 @@ func TestCleanupPermissionDenialPersistsAndSuspendsOnThirdRound(t *testing.T) {
 	stored := mustReadCleanupPolicy(t, db, guildID, channelID)
 	assertCleanupPermissionState(t, stored, 3, nil, suspended.PermissionSuspendedAt)
 	assertUnchangedCleanupPolicy(t, original, stored)
-	enabled, err = db.GetAllEnabledChannels()
+	enabled, err = db.GetAllEnabledChannels(t.Context())
 	if err != nil || len(enabled) != 1 {
 		t.Fatalf("suspended policy disappeared from enabled channel read: %+v, %v", enabled, err)
 	}

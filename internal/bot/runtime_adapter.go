@@ -3,7 +3,9 @@ package bot
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"net/http"
 	"strings"
 
 	disgobot "github.com/disgoorg/disgo/bot"
@@ -31,6 +33,10 @@ type discordRuntime interface {
 	ClassifyMessageRESTError(error) discordMessageRESTErrorKind
 	ChannelMessageDelete(channelID, messageID string) error
 	ChannelMessagesBulkDelete(channelID string, messageIDs []string) error
+}
+
+type discordContextChannelRuntime interface {
+	channelWithContext(ctx context.Context, channelID string) (*discordChannel, error)
 }
 
 type discordFreshGuildMemberRuntime interface {
@@ -128,6 +134,14 @@ func (r *disgoRuntime) Close(ctx context.Context) error {
 }
 
 func (r *disgoRuntime) Channel(channelID string) (*discordChannel, error) {
+	return r.channel(channelID)
+}
+
+func (r *disgoRuntime) channelWithContext(ctx context.Context, channelID string) (*discordChannel, error) {
+	return r.channel(channelID, disgorest.WithCtx(ctx))
+}
+
+func (r *disgoRuntime) channel(channelID string, opts ...disgorest.RequestOpt) (*discordChannel, error) {
 	id, err := parseDisgoSnowflake(channelID)
 	if err != nil {
 		return nil, err
@@ -140,11 +154,22 @@ func (r *disgoRuntime) Channel(channelID string) (*discordChannel, error) {
 	if r == nil || r.client == nil || r.client.Rest == nil {
 		return nil, fmt.Errorf("disgo rest is unavailable")
 	}
-	channel, err := r.client.Rest.GetChannel(id)
+	channel, err := r.client.Rest.GetChannel(id, opts...)
 	if err != nil {
 		return nil, err
 	}
 	return newDiscordChannelFromDisgoChannel(channel), nil
+}
+
+func isExactDiscordChannelGone(err error) bool {
+	var apiErr *disgorest.Error
+	return errors.As(err, &apiErr) && apiErr != nil && apiErr.Code == disgorest.JSONErrorCodeUnknownChannel &&
+		apiErr.Response != nil && apiErr.Response.StatusCode == http.StatusNotFound
+}
+
+func isDiscordNonGuildChannel(channel *discordChannel) bool {
+	kind := disgodiscord.ChannelType(channel.Type)
+	return channel.GuildID == "" && (kind == disgodiscord.ChannelTypeDM || kind == disgodiscord.ChannelTypeGroupDM)
 }
 
 func (r *disgoRuntime) Guild(guildID string) (*discordGuild, error) {

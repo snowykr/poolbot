@@ -138,8 +138,10 @@ func TestCleanupPermissionReactivationDefersBeforeFreshProofAndInstallsCommitted
 				live.Store(committed)
 				return committed, nil
 			}
+			followedUp := make(chan struct{})
 			b.followUpWithEmbedHandleFn = func(_ commandInteractionHandle, title, description string, _ int) {
 				outcome.title, outcome.description = title, description
+				close(followedUp)
 			}
 			handle := fixture.captureHandle(t, &outcome)
 			requireReturnsWhileWorkIsBlocked(t, "cleanup resume callback", func() { b.handleApplicationCommandInteractionHandle(handle) })
@@ -148,7 +150,7 @@ func TestCleanupPermissionReactivationDefersBeforeFreshProofAndInstallsCommitted
 				t.Fatal("CAS started before proof returned")
 			}
 			unblock()
-			waitForBackgroundWork(t, b)
+			requireSignal(t, followedUp, "reactivation follow-up")
 			if casCalls.Load() != 1 || outcome.title != "✅ 자동 삭제 재개" {
 				t.Fatalf("expected one successful resume: CAS calls=%d follow-up=%+v", casCalls.Load(), outcome)
 			}

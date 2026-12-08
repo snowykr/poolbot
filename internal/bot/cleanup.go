@@ -20,6 +20,9 @@ var (
 	errInactiveActivityUnverified        = stdErrors.New("inactive channel activity is unverified")
 	errInactiveCleanupDenialStateChanged = stdErrors.New("inactive cleanup denial state changed")
 	errInactiveCleanupStopOverlap        = stdErrors.New("stop overlaps inactive cleanup validation")
+	errInactiveCleanupActivityPending    = stdErrors.New("local inactive cleanup activity is pending or changed")
+	errInactiveCleanupClearInterrupted   = stdErrors.New("inactive cleanup clear did not return")
+	errInactiveCleanupClearMiss          = stdErrors.New("inactive cleanup clear did not match the persisted arm")
 )
 
 const (
@@ -62,15 +65,20 @@ func (b *Bot) startInactiveCleanupRuntimeWithGenerationHintTarget(channel cleanu
 		return nil
 	}
 
-	for {
-		config, matches, err := b.validateInactiveCleanupStartConfig(channel.GuildID, channel.ID, interval, snapshotLastActivity)
+	parent := b.backgroundContext()
+	for parent.Err() == nil {
+		currentTask := b.currentCleanupTask(taskKey)
+		config, matches, err := b.validateInactiveCleanupStartConfig(parent, channel.GuildID, channel.ID, interval, snapshotLastActivity)
+		if parent.Err() != nil {
+			return nil
+		}
 		if err != nil {
+			// The legacy write returns a generation hint, not a policy revision.
+			// Only the worker's first successful read can authorize this fallback.
 			targetGeneration := normalizeInactiveCleanupGeneration(generationHint)
 			if targetGeneration == defaultTimerGeneration && observedOwner != nil {
 				targetGeneration = inactiveCleanupTaskGeneration(observedOwner)
 			}
-
-			currentTask := b.currentCleanupTask(taskKey)
 			installMode := cleanupTaskInstallIfEmpty
 			var expectedTask *CleanupTask
 
@@ -79,7 +87,7 @@ func (b *Bot) startInactiveCleanupRuntimeWithGenerationHintTarget(channel cleanu
 					return nil
 				}
 			} else {
-				switch inactiveCleanupTaskGenerationState(currentTask, interval, snapshotLastActivity, targetGeneration) {
+				switch inactiveCleanupTaskGenerationStateForPolicy(currentTask, interval, snapshotLastActivity, targetGeneration, 0) {
 				case inactiveCleanupTaskGenerationEqual, inactiveCleanupTaskGenerationFresh:
 					return nil
 				}
@@ -106,23 +114,20 @@ func (b *Bot) startInactiveCleanupRuntimeWithGenerationHintTarget(channel cleanu
 				if b.cleanupStopInProgress(taskKey) {
 					return nil
 				}
-				if observedOwner == nil || b.backgroundContext().Err() != nil {
+				if observedOwner == nil || parent.Err() != nil {
 					return nil
 				}
 				continue
 			}
 
-			b.launchInactiveCleanupRuntimeTarget(ctx, channel, taskKey, task, nil)
+			b.launchInactiveCleanupRuntimeTarget(ctx, channel, taskKey, task)
 			return nil
 		}
 		if !matches || config.PermissionSuspendedAt != nil {
 			return nil
 		}
 
-		armedAt := normalizeTimePtr(config.LastActivity)
-		configGeneration := normalizeInactiveCleanupGeneration(config.ConfigGeneration)
-		currentTask := b.currentCleanupTask(taskKey)
-		switch inactiveCleanupTaskGenerationState(currentTask, config.Interval, armedAt, configGeneration) {
+		switch inactiveCleanupTaskGenerationStateForPolicy(currentTask, config.Interval, config.LastActivity, config.ConfigGeneration, config.PolicyRevision) {
 		case inactiveCleanupTaskGenerationEqual, inactiveCleanupTaskGenerationFresh:
 			return nil
 		}
@@ -138,7 +143,7 @@ func (b *Bot) startInactiveCleanupRuntimeWithGenerationHintTarget(channel cleanu
 			installMode,
 			currentTask,
 			func(cancel context.CancelFunc) *CleanupTask {
-				return newInactiveCleanupTask(channel.ID, config.Interval, armedAt, configGeneration, cancel)
+				return newInactiveCleanupTaskFromConfig(channel.ID, config, cancel)
 			},
 		)
 		if !installed {
@@ -151,13 +156,32 @@ func (b *Bot) startInactiveCleanupRuntimeWithGenerationHintTarget(channel cleanu
 			continue
 		}
 
-		b.launchInactiveCleanupRuntimeTarget(ctx, channel, taskKey, task, config)
+		b.launchInactiveCleanupRuntimeTarget(ctx, channel, taskKey, task)
 		return nil
 	}
+	return nil
 }
 
 func (b *Bot) newCleanupTaskContext(parent context.Context) (context.Context, context.CancelFunc) {
 	return context.WithCancel(parent)
+}
+
+func (b *Bot) newInactiveCleanupTaskContext(parent context.Context) (context.Context, context.CancelFunc) {
+	ctx, cancel := b.newCleanupTaskContext(parent)
+	lifecycle := b.backgroundContext()
+	if lifecycle.Done() == nil || lifecycle.Done() == parent.Done() {
+		return ctx, cancel
+	}
+	// A scoped caller may not descend from the lifecycle context. Stop must
+	// still cancel a blocked read before joining tracked inactive work.
+	stop := context.AfterFunc(lifecycle, cancel)
+	if lifecycle.Err() != nil {
+		cancel()
+	}
+	return ctx, func() {
+		stop()
+		cancel()
+	}
 }
 
 type cleanupTaskInstallMode int
@@ -269,12 +293,12 @@ func (b *Bot) installCleanupTaskConditionally(
 	return ctx, task, true
 }
 
-func (b *Bot) validateInactiveCleanupStartConfig(guildID, channelID string, snapshotInterval int, snapshotLastActivity *time.Time) (*models.Channel, bool, error) {
+func (b *Bot) validateInactiveCleanupStartConfig(ctx context.Context, guildID, channelID string, snapshotInterval int, snapshotLastActivity *time.Time) (*models.Channel, bool, error) {
 	if snapshotLastActivity == nil {
 		return nil, false, nil
 	}
 
-	config, err := b.getChannelConfig(guildID, channelID)
+	config, err := b.getInactiveCleanupChannelConfig(ctx, guildID, channelID)
 	if err != nil {
 		return nil, false, err
 	}
@@ -380,6 +404,25 @@ func newInactiveCleanupTask(channelID string, interval int, armedAt *time.Time, 
 	}
 }
 
+func newInactiveCleanupTaskFromConfig(channelID string, config *models.Channel, cancel context.CancelFunc) *CleanupTask {
+	task := newInactiveCleanupTask(channelID, config.Interval, config.LastActivity, config.ConfigGeneration, cancel)
+	task.policyRevision = config.PolicyRevision
+	return task
+}
+
+func inactiveCleanupTaskGenerationStateForPolicy(task *CleanupTask, interval int, armedAt *time.Time, generation, policyRevision int64) inactiveCleanupTaskGenerationStateValue {
+	if task == nil || task.policyRevision != policyRevision {
+		return inactiveCleanupTaskGenerationDifferentIdentity
+	}
+	return inactiveCleanupTaskGenerationState(task, interval, armedAt, generation)
+}
+
+func matchesInactiveCleanupTaskPolicy(task *CleanupTask, config *models.Channel) bool {
+	return inactiveCleanupTaskGenerationStateForPolicy(task, config.Interval, config.LastActivity, config.ConfigGeneration, config.PolicyRevision) == inactiveCleanupTaskGenerationEqual
+}
+
+// This unscoped comparison is also used by legacy generation-only seams.
+// Config-derived decisions must use inactiveCleanupTaskGenerationStateForPolicy.
 func inactiveCleanupTaskGenerationState(task *CleanupTask, interval int, armedAt *time.Time, generation int64) inactiveCleanupTaskGenerationStateValue {
 	if task == nil || task.Mode != CleanupModeInactive || task.Interval != interval || !timestampsEqual(task.armedAt, armedAt) {
 		return inactiveCleanupTaskGenerationDifferentIdentity
@@ -473,17 +516,32 @@ func matchesTimerCleanupTask(task *CleanupTask, interval int, generation int64) 
 }
 
 func (b *Bot) restartInactiveCleanupRuntimeIfCurrentTarget(channel cleanupChannelTarget, interval int, lastActivity *time.Time, generation int64, expectedTask *CleanupTask) (bool, error) {
-	taskKey := channel.taskKey()
-	config, matches, err := b.currentInactiveSnapshotConfig(channel.GuildID, channel.ID, interval, lastActivity, generation)
+	return b.restartInactiveCleanupRuntimeForPolicy(b.backgroundContext(), channel, interval, lastActivity, generation, 0, expectedTask)
+}
+
+func (b *Bot) restartInactiveCleanupRuntimeForPolicy(ctx context.Context, channel cleanupChannelTarget, interval int, lastActivity *time.Time, generation, policyRevision int64, expectedTask *CleanupTask) (bool, error) {
+	if ctx.Err() != nil || lastActivity == nil {
+		return false, nil
+	}
+	config, matches, err := b.currentInactiveSnapshotConfigForPolicy(ctx, channel.GuildID, channel.ID, interval, lastActivity, generation, policyRevision)
 	if err != nil {
 		return false, err
 	}
-	if !matches || config.PermissionSuspendedAt != nil {
+	if ctx.Err() != nil || !matches || config.PermissionSuspendedAt != nil {
 		return false, nil
 	}
+	return b.installInactiveCleanupRuntime(b.backgroundContext(), channel, config, expectedTask), nil
+}
 
-	ctx, cancel := b.newCleanupTaskContext(b.backgroundContext())
-	task := newInactiveCleanupTask(channel.ID, interval, lastActivity, generation, cancel)
+// installInactiveCleanupRuntime is the owner-local half of an exact policy read.
+// The caller must supply a freshly validated enabled inactive policy.
+func (b *Bot) installInactiveCleanupRuntime(parent context.Context, channel cleanupChannelTarget, config *models.Channel, expectedTask *CleanupTask) bool {
+	taskKey := channel.taskKey()
+	if config.LastActivity == nil {
+		return false
+	}
+	ctx, cancel := b.newInactiveCleanupTaskContext(parent)
+	task := newInactiveCleanupTaskFromConfig(channel.ID, config, cancel)
 	var displacedTask *CleanupTask
 
 	b.cleanupTasksMux.Lock()
@@ -492,30 +550,25 @@ func (b *Bot) restartInactiveCleanupRuntimeIfCurrentTarget(channel cleanupChanne
 	case ctx.Err() != nil:
 		b.cleanupTasksMux.Unlock()
 		cancel()
-		return false, nil
-	case b.cleanupTaskStops != nil && b.cleanupTaskStops[taskKey] > 0:
+		return false
+	case b.cleanupTaskStops[taskKey] > 0:
 		b.cleanupTasksMux.Unlock()
 		cancel()
-		return false, nil
+		return false
 	case expectedTask == nil && exists:
-		if inactiveCleanupTaskGenerationState(currentTask, interval, lastActivity, generation) == inactiveCleanupTaskGenerationEqual {
-			b.cleanupTasksMux.Unlock()
-			cancel()
-			return false, nil
-		}
 		b.cleanupTasksMux.Unlock()
 		cancel()
-		return false, nil
+		return false
 	case expectedTask != nil && (!exists || currentTask != expectedTask || currentTask.Mode != CleanupModeInactive):
 		b.cleanupTasksMux.Unlock()
 		cancel()
-		return false, nil
+		return false
 	case expectedTask != nil:
-		switch inactiveCleanupTaskGenerationState(currentTask, interval, lastActivity, generation) {
+		switch inactiveCleanupTaskGenerationStateForPolicy(currentTask, config.Interval, config.LastActivity, config.ConfigGeneration, config.PolicyRevision) {
 		case inactiveCleanupTaskGenerationEqual, inactiveCleanupTaskGenerationFresh:
 			b.cleanupTasksMux.Unlock()
 			cancel()
-			return false, nil
+			return false
 		}
 	}
 	displacedTask = currentTask
@@ -531,7 +584,7 @@ func (b *Bot) restartInactiveCleanupRuntimeIfCurrentTarget(channel cleanupChanne
 		}
 		b.cleanupTasksMux.Unlock()
 		cancel()
-		return false, nil
+		return false
 	}
 	b.cleanupTasksMux.Unlock()
 
@@ -539,22 +592,25 @@ func (b *Bot) restartInactiveCleanupRuntimeIfCurrentTarget(channel cleanupChanne
 		displacedTask.cancel()
 	}
 
-	b.launchInactiveCleanupRuntimeTarget(ctx, channel, taskKey, task, config)
-	return true, nil
+	return b.launchInactiveCleanupRuntimeTarget(ctx, channel, taskKey, task)
 }
 
 func (b *Bot) restoreInactiveCleanupRuntimeIfMissingTarget(parent context.Context, channel cleanupChannelTarget, interval int, lastActivity *time.Time, generation int64) bool {
+	return b.restoreInactiveCleanupRuntimeIfMissingForPolicy(parent, channel, interval, lastActivity, generation, 0)
+}
+
+func (b *Bot) restoreInactiveCleanupRuntimeIfMissingForPolicy(parent context.Context, channel cleanupChannelTarget, interval int, lastActivity *time.Time, generation, policyRevision int64) bool {
 	taskKey := channel.taskKey()
-	if parent.Err() != nil {
+	if parent.Err() != nil || lastActivity == nil {
 		return false
 	}
-	config, matches, err := b.currentInactiveSnapshotConfig(channel.GuildID, channel.ID, interval, lastActivity, generation)
+	config, matches, err := b.currentInactiveSnapshotConfigForPolicy(parent, channel.GuildID, channel.ID, interval, lastActivity, generation, policyRevision)
 	if err != nil || !matches || config.PermissionSuspendedAt != nil {
 		return false
 	}
 
-	ctx, cancel := b.newCleanupTaskContext(parent)
-	task := newInactiveCleanupTask(channel.ID, interval, lastActivity, generation, cancel)
+	ctx, cancel := b.newInactiveCleanupTaskContext(parent)
+	task := newInactiveCleanupTaskFromConfig(channel.ID, config, cancel)
 	task.armedFromPersistedActivity = true
 
 	b.cleanupTasksMux.Lock()
@@ -568,12 +624,7 @@ func (b *Bot) restoreInactiveCleanupRuntimeIfMissingTarget(parent context.Contex
 		cancel()
 		return false
 	}
-	if currentTask, exists := b.cleanupTasks[taskKey]; exists {
-		if inactiveCleanupTaskGenerationState(currentTask, interval, lastActivity, generation) == inactiveCleanupTaskGenerationEqual {
-			b.cleanupTasksMux.Unlock()
-			cancel()
-			return false
-		}
+	if _, exists := b.cleanupTasks[taskKey]; exists {
 		b.cleanupTasksMux.Unlock()
 		cancel()
 		return false
@@ -590,8 +641,7 @@ func (b *Bot) restoreInactiveCleanupRuntimeIfMissingTarget(parent context.Contex
 	}
 	b.cleanupTasksMux.Unlock()
 
-	b.launchInactiveCleanupRuntimeTarget(ctx, channel, taskKey, task, config)
-	return true
+	return b.launchInactiveCleanupRuntimeTarget(ctx, channel, taskKey, task)
 }
 
 type inactiveCleanupRun struct {
@@ -601,14 +651,23 @@ type inactiveCleanupRun struct {
 	policyRevision int64
 }
 
-func (b *Bot) launchInactiveCleanupRuntimeTarget(ctx context.Context, channel cleanupChannelTarget, taskKey string, task *CleanupTask, startConfig *models.Channel) {
-	go func() {
+func (b *Bot) launchInactiveCleanupRuntimeTarget(ctx context.Context, channel cleanupChannelTarget, taskKey string, task *CleanupTask) bool {
+	canRun := func() bool {
+		return ctx.Err() == nil && b.backgroundContext().Err() == nil && b.isCleanupTaskCurrent(taskKey, task)
+	}
+	if canRun() && b.goBackground("inactive_cleanup_runtime", func() {
 		defer b.discardCurrentCleanupTask(taskKey, task)
 		armedLastActivity := task.armedAt
 		run := inactiveCleanupRun{channel: channel, taskKey: taskKey, task: task}
 
 		for {
-			dbConfig, err := b.getChannelConfig(channel.GuildID, channel.ID)
+			if !canRun() {
+				return
+			}
+			dbConfig, err := b.getInactiveCleanupChannelConfig(ctx, channel.GuildID, channel.ID)
+			if !canRun() {
+				return
+			}
 			if err != nil {
 				logger.Warn("Retrying inactive cleanup startup validation for channel %s after config lookup failed: %v", channel.Name, err)
 				if !b.waitForCleanupDelay(ctx, PageSleep) {
@@ -639,8 +698,8 @@ func (b *Bot) launchInactiveCleanupRuntimeTarget(ctx context.Context, channel cl
 				return
 			}
 			if dbConfig.PermissionSuspendedAt != nil ||
-				normalizeInactiveCleanupGeneration(dbConfig.ConfigGeneration) != inactiveCleanupTaskGeneration(task) ||
-				(startConfig != nil && startConfig.PolicyRevision != dbConfig.PolicyRevision) {
+				(task.policyRevision != 0 && task.policyRevision != dbConfig.PolicyRevision) ||
+				normalizeInactiveCleanupGeneration(dbConfig.ConfigGeneration) != inactiveCleanupTaskGeneration(task) {
 				return
 			}
 			run.policyRevision = dbConfig.PolicyRevision
@@ -668,8 +727,10 @@ func (b *Bot) launchInactiveCleanupRuntimeTarget(ctx context.Context, channel cl
 
 		select {
 		case <-timer.C:
-			purgeCutoff := b.cleanupNow().UTC().Truncate(time.Millisecond)
-			b.runInactivePurgeUntilSettled(ctx, run, purgeCutoff, verifiedAttempts)
+			if canRun() {
+				purgeCutoff := b.cleanupNow().UTC().Truncate(time.Millisecond)
+				b.runInactivePurgeUntilSettled(ctx, run, purgeCutoff, verifiedAttempts)
+			}
 		case <-ctx.Done():
 			// Drain timer if not fired
 			if !timer.Stop() {
@@ -680,7 +741,11 @@ func (b *Bot) launchInactiveCleanupRuntimeTarget(ctx context.Context, channel cl
 			}
 			logger.Debug("Cleanup task cancelled for channel %s", channel.Name)
 		}
-	}()
+	}) {
+		return true
+	}
+	b.discardCurrentCleanupTask(taskKey, task)
+	return false
 }
 
 func (b *Bot) persistedActivityIsStillNewest(ctx context.Context, run inactiveCleanupRun, failures *int) *models.Channel {
@@ -691,23 +756,43 @@ func (b *Bot) persistedActivityIsStillNewest(ctx context.Context, run inactiveCl
 			return nil
 		}
 
-		shouldContinue := func() (bool, error) {
-			current, err := b.inactiveCleanupRoundIsCurrent(ctx, run, observed)
-			if err != nil {
-				return false, &cleanupMessageDispatchRejected{cause: err}
-			}
-			return current, nil
-		}
-		missedActivity, err := b.newestHumanActivityInChannel(ctx, channel, task.armedAt, shouldContinue)
-		if ctx.Err() != nil {
-			return nil
-		}
-		if err == nil {
-			var current bool
-			current, err = shouldContinue()
-			if err == nil && !current {
+		var missedActivity *time.Time
+		var err error
+		if b.inactiveActivity != nil {
+			var verified bool
+			verified, err = b.verifyInactiveActivityHistory(ctx, channel, *observed, func(scope *models.Channel) (bool, error) {
+				current, err := b.currentInactiveCleanupRoundConfig(ctx, run, scope)
+				return current != nil && sameInactiveActivityPolicy(current, scope) && timestampsEqual(current.LastActivity, scope.LastActivity), err
+			})
+			if err == nil {
+				if verified {
+					return observed
+				}
 				return nil
 			}
+		} else {
+			// Nil-fence staging fixtures use the legacy history and refresh seams.
+			shouldContinue := func() (bool, error) {
+				config, err := b.currentInactiveCleanupRoundConfig(ctx, run, observed)
+				if err != nil {
+					return false, &cleanupMessageDispatchRejected{cause: err}
+				}
+				return config != nil, nil
+			}
+			missedActivity, err = b.newestHumanActivityInChannel(ctx, channel, task.armedAt, nil, shouldContinue)
+			if ctx.Err() != nil {
+				return nil
+			}
+			if err == nil {
+				var current bool
+				current, err = shouldContinue()
+				if err == nil && !current {
+					return nil
+				}
+			}
+		}
+		if b.handoffTerminalInactiveCleanupRound(channel, observed, err) || ctx.Err() != nil {
+			return nil
 		}
 		if err == nil {
 			if missedActivity == nil || !missedActivity.After(*task.armedAt) {
@@ -718,7 +803,7 @@ func (b *Bot) persistedActivityIsStillNewest(ctx context.Context, run inactiveCl
 					if ctx.Err() != nil || !b.isCleanupTaskCurrent(run.taskKey, task) {
 						return nil
 					}
-					_, stillArmed, revalidateErr := b.currentInactiveSnapshotConfig(channel.GuildID, channel.ID, task.Interval, task.armedAt, inactiveCleanupTaskGeneration(task))
+					_, stillArmed, revalidateErr := b.currentInactiveSnapshotConfigForPolicy(ctx, channel.GuildID, channel.ID, task.Interval, task.armedAt, inactiveCleanupTaskGeneration(task), run.policyRevision)
 					if revalidateErr != nil {
 						logger.Warn("Retrying inactive cleanup activity confirmation for channel %s: %v", channel.Name, revalidateErr)
 						if !b.waitForInactiveCleanupRetry(ctx, failures) {
@@ -761,7 +846,7 @@ func (b *Bot) persistedActivityIsStillNewest(ctx context.Context, run inactiveCl
 	}
 }
 
-func (b *Bot) newestHumanActivityInChannel(ctx context.Context, channel cleanupChannelTarget, persistedLastActivity *time.Time, shouldContinue func() (bool, error)) (*time.Time, error) {
+func (b *Bot) newestHumanActivityInChannel(ctx context.Context, channel cleanupChannelTarget, persistedLastActivity *time.Time, dispatch *cleanupMessageDispatch, shouldContinue func() (bool, error)) (*time.Time, error) {
 	beforeID := ""
 	for page := 0; persistedLastActivity != nil || page < inactiveDowntimeVerificationMaxPages; page++ {
 		if page > 0 && !b.waitForCleanupDelay(ctx, PageSleep) {
@@ -777,7 +862,7 @@ func (b *Bot) newestHumanActivityInChannel(ctx context.Context, channel cleanupC
 				return nil, err
 			}
 		}
-		messages, err := b.fetchChannelMessagesPageTarget(channel, beforeID)
+		messages, err := b.fetchChannelMessagesPageWithDispatch(dispatch, channel, beforeID)
 		if err != nil {
 			return nil, fmt.Errorf("failed to fetch newest messages: %w", err)
 		}
@@ -797,7 +882,7 @@ func (b *Bot) newestHumanActivityInChannel(ctx context.Context, channel cleanupC
 				oldest = &postedAt
 				oldestID = messageID(message)
 			}
-			if messageAuthorIsBot(message) {
+			if messageAuthorIsBot(message) || (dispatch != nil && !hasMessageAuthor(message)) {
 				continue
 			}
 			if newestHuman == nil || postedAt.After(*newestHuman) {
@@ -868,18 +953,36 @@ func (b *Bot) runInactivePurgeUntilSettled(ctx context.Context, run inactiveClea
 
 		logger.Info("Executing scheduled cleanup for channel %s", channel.Name)
 		err := b.executeInactiveCleanupTarget(ctx, run, purgeCutoff, observed)
-		if err == nil || ctx.Err() != nil {
+		if err == nil {
 			return
 		}
-		if stdErrors.Is(err, errInactiveCleanupDenialStateChanged) {
-			continue
-		}
-
 		requestErr := err
 		var interrupted *inactiveCleanupDeletesInterrupted
 		if stdErrors.As(err, &interrupted) {
 			requestErr = interrupted.denial
 		}
+		if b.handoffTerminalInactiveCleanupRound(channel, observed, requestErr) || ctx.Err() != nil {
+			return
+		}
+		if stdErrors.Is(err, errInactiveCleanupDenialStateChanged) {
+			continue
+		}
+		if stdErrors.Is(err, errInactiveCleanupClearMiss) {
+			// The SQL predicate includes denial state; a miss need not mean the
+			// current owner or its arm is obsolete. Revalidate before retiring it.
+			config, readErr := b.currentInactiveCleanupRun(ctx, run)
+			if readErr == nil && (config == nil || config.PermissionSuspendedAt != nil) {
+				return
+			}
+			if readErr != nil {
+				logger.Warn("Retrying inactive cleanup for channel %s after clear miss and config lookup failed: %v", channel.Name, readErr)
+			}
+			if !b.waitForInactiveCleanupRetry(ctx, &failures) {
+				return
+			}
+			continue
+		}
+
 		switch classifyInactiveCleanupRequestFailure(requestErr) {
 		case discordRequestFailureAccessDenied:
 			logger.Warn("Permission denied executing inactive cleanup for channel %s: %v", channel.Name, requestErr)
@@ -896,6 +999,14 @@ func (b *Bot) runInactivePurgeUntilSettled(ctx context.Context, run inactiveClea
 			err = retireErr
 		}
 
+		if stdErrors.Is(err, errInactiveCleanupActivityPending) {
+			// Local activity is not a failed Discord operation. Keep the round's
+			// owner and retry budget while the admitted work settles.
+			if !b.waitForCleanupDelay(ctx, timerRetryBaseDelay) {
+				return
+			}
+			continue
+		}
 		logger.Error("Failed to execute cleanup for channel %s: %v", channel.Name, err)
 		if stdErrors.Is(err, errPartialDelete) {
 			if partialDeleteRetries >= inactivePartialDeleteMaxRetries {
@@ -961,29 +1072,36 @@ func (b *Bot) waitForInactiveCleanupRunReady(ctx context.Context, run inactiveCl
 	return nil
 }
 
-func (b *Bot) inactiveCleanupRoundIsCurrent(ctx context.Context, run inactiveCleanupRun, observed *models.Channel) (bool, error) {
+func (b *Bot) currentInactiveCleanupRoundConfig(ctx context.Context, run inactiveCleanupRun, observed *models.Channel) (*models.Channel, error) {
 	config, err := b.currentInactiveCleanupRun(ctx, run)
 	if err != nil || config == nil {
-		return false, err
+		return nil, err
 	}
+	if err := b.checkInactiveCleanupRoundPolicy(config, observed); err != nil {
+		return nil, err
+	}
+	return config, nil
+}
+
+func (b *Bot) checkInactiveCleanupRoundPolicy(config, observed *models.Channel) error {
 	if config.PermissionSuspendedAt != nil || config.DeniedAttempts != observed.DeniedAttempts || !timestampsEqual(config.DeniedRetryAt, observed.DeniedRetryAt) {
-		return false, errInactiveCleanupDenialStateChanged
+		return errInactiveCleanupDenialStateChanged
 	}
 	if config.DeniedRetryAt != nil && b.cleanupNow().Before(*config.DeniedRetryAt) {
-		return false, errInactiveCleanupDenialStateChanged
+		return errInactiveCleanupDenialStateChanged
 	}
-	return true, nil
+	return nil
 }
 
 func (b *Bot) recordInactiveCleanupRoundDenial(ctx context.Context, run inactiveCleanupRun, observed *models.Channel) bool {
 	failures := 0
 	for ctx.Err() == nil && b.waitForCleanupTaskStopResolution(ctx, run.taskKey, run.task) {
 		// Recheck outside the REST limiter, after any stop wait and before each write.
-		current, err := b.inactiveCleanupRoundIsCurrent(ctx, run, observed)
+		config, err := b.currentInactiveCleanupRoundConfig(ctx, run, observed)
 		if stdErrors.Is(err, errInactiveCleanupDenialStateChanged) {
 			return true
 		}
-		if ctx.Err() != nil || (err == nil && !current) {
+		if ctx.Err() != nil || (err == nil && config == nil) {
 			return false
 		}
 		if err != nil {
@@ -1311,6 +1429,81 @@ func (b *Bot) retirePersistedTimerCleanupConfigWithGeneration(guildID, channelID
 	return retired, nil
 }
 
+func (b *Bot) usesExactInactivePolicyRetirement() bool {
+	return b.inactiveActivity != nil || b.db != nil || b.removeInactivePolicyIfCurrentFn != nil
+}
+
+func (b *Bot) removeInactivePolicyIfCurrent(ctx context.Context, expected models.Channel) (bool, error) {
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	if b.removeInactivePolicyIfCurrentFn != nil {
+		return b.removeInactivePolicyIfCurrentFn(ctx, expected)
+	}
+	if b.db == nil {
+		return false, fmt.Errorf("database is unavailable for retiring inactive cleanup policy")
+	}
+	return b.db.RemoveInactivePolicyIfCurrent(ctx, expected)
+}
+
+// A terminal observation can outlive the task that authorized the request.
+// Keep that exact row in the bounded recovery scheduler, not the REST loop.
+func (b *Bot) handoffTerminalInactiveCleanupRound(channel cleanupChannelTarget, observed *models.Channel, requestErr error) bool {
+	if !b.usesExactInactivePolicyRetirement() || classifyInactiveCleanupRequestFailure(requestErr) != discordRequestFailureChannelGone {
+		return false
+	}
+	ctx := b.backgroundContext()
+	block := &inactiveActivityReconcileBlocked{
+		observed: copyInactiveRetirementPolicy(*observed),
+		failure:  discordRequestFailureChannelGone,
+		request:  requestErr,
+	}
+	logger.Warn("Stopping inactive cleanup for channel %s after terminal failure: %v", channel.Name, requestErr)
+	for failures := 0; ctx.Err() == nil; {
+		if b.inactiveActivity != nil {
+			if b.handoffInactiveActivityRetirement(block) {
+				break
+			}
+			snapshot := b.inactiveActivity.snapshot(channel.ID)
+			if !snapshot.registered || snapshot.guildID != channel.GuildID {
+				// A disable may have drained the old lifetime during REST. No
+				// terminal CAS was attempted, so absence can end this handoff.
+				current, err := b.readInactiveActivityReconcilePolicy(ctx, channel)
+				if err == nil && (current == nil || inactiveRetirementPolicySuperseded(current, block.observed)) {
+					break
+				}
+			}
+		} else {
+			// Without a registry, the tracked task itself retains the observation
+			// until classification or lifecycle shutdown, even if its owner changed.
+			blocked, retryAt, err := b.retryInactiveActivityReconcileBlock(ctx, block)
+			if !blocked {
+				break
+			}
+			if err != nil {
+				logger.Warn("Retrying terminal inactive cleanup retirement for channel %s: %v", channel.Name, err)
+			}
+			if delay := retryAt.Sub(b.cleanupNow()); delay > 0 {
+				if !b.waitForCleanupDelay(ctx, delay) {
+					break
+				}
+				continue
+			}
+		}
+		if !b.waitForInactiveCleanupRetry(ctx, &failures) {
+			break
+		}
+	}
+	return true
+}
+
+func copyInactiveRetirementPolicy(observed models.Channel) models.Channel {
+	observed.LastActivity = copyInactiveActivityTime(observed.LastActivity)
+	observed.DeniedRetryAt = copyInactiveActivityTime(observed.DeniedRetryAt)
+	observed.PermissionSuspendedAt = copyInactiveActivityTime(observed.PermissionSuspendedAt)
+	return observed
+}
+
 func (b *Bot) retireTerminalInactiveCleanupTask(guildID, channelID, taskKey string, task *CleanupTask) (bool, error) {
 	if !b.isCleanupTaskCurrent(taskKey, task) {
 		return false, nil
@@ -1371,14 +1564,18 @@ type cleanupStopConfigSnapshot struct {
 	lastActivity     *time.Time
 	configGeneration int64
 	policyRevision   int64
+	policy           models.Channel
 }
 
 func (b *Bot) observeCleanupStopConfigSnapshot(guildID, channelID string) (*cleanupStopConfigSnapshot, bool, error) {
-	if b.getChannelConfigFn == nil && b.db == nil {
+	if b.getChannelConfigFn == nil && b.getInactiveCleanupChannelConfigFn == nil && b.db == nil {
+		if b.usesExactInactivePolicyRetirement() {
+			return nil, true, fmt.Errorf("database is unavailable for observing cleanup policy before stop")
+		}
 		return nil, false, nil
 	}
 
-	config, err := b.getChannelConfig(guildID, channelID)
+	config, err := b.getInactiveCleanupChannelConfig(b.backgroundContext(), guildID, channelID)
 	if err != nil {
 		return nil, true, err
 	}
@@ -1400,6 +1597,12 @@ func (b *Bot) observeCleanupStopConfigSnapshot(guildID, channelID string) (*clea
 	snapshot.mode = mode
 	if mode == CleanupModeInactive {
 		snapshot.lastActivity = normalizeTimePtr(config.LastActivity)
+	}
+	if b.db != nil || mode == CleanupModeInactive && b.usesExactInactivePolicyRetirement() {
+		if config.GuildID != guildID || config.ChannelID != channelID {
+			return nil, true, fmt.Errorf("cleanup stop policy belongs to a different channel")
+		}
+		snapshot.policy = copyInactiveRetirementPolicy(*config)
 	}
 
 	return snapshot, true, nil
@@ -1440,6 +1643,9 @@ func (b *Bot) removePersistedCleanupStopSnapshot(guildID, channelID string, snap
 
 	switch snapshot.mode {
 	case CleanupModeInactive:
+		if b.usesExactInactivePolicyRetirement() {
+			return b.retireInactivePolicyWithLifetime(b.backgroundContext(), snapshot.policy)
+		}
 		return b.retirePersistedInactiveCleanupConfigWithGeneration(guildID, channelID, snapshot.interval, snapshot.lastActivity, snapshot.configGeneration)
 	case CleanupModeTimer:
 		return b.retirePersistedTimerCleanupConfigWithGeneration(guildID, channelID, snapshot.interval, snapshot.configGeneration)
@@ -1495,7 +1701,7 @@ func (b *Bot) cleanupStopSnapshotMatchesCurrentConfig(guildID, channelID string,
 	}
 
 	if snapshot.mode == CleanupModeInactive {
-		_, matches, err := b.currentInactiveSnapshotConfig(guildID, channelID, snapshot.interval, snapshot.lastActivity, snapshot.configGeneration)
+		_, matches, err := b.currentInactiveSnapshotConfigForPolicy(b.backgroundContext(), guildID, channelID, snapshot.interval, snapshot.lastActivity, snapshot.configGeneration, snapshot.policyRevision)
 		if err != nil {
 			return false, err
 		}
@@ -1520,7 +1726,9 @@ func (b *Bot) maybeRestoreCleanupRuntimeAfterStopFailure(guildID, channelID, tas
 
 		switch snapshot.mode {
 		case CleanupModeInactive:
-			b.launchInactiveStartupRestoreWithGeneration(guildID, channelID, snapshot.interval, snapshot.lastActivity, snapshot.configGeneration)
+			restoreSnapshot := newInactiveStartupRestoreSnapshotWithGeneration(snapshot.interval, snapshot.lastActivity, snapshot.configGeneration)
+			restoreSnapshot.policyRevision = snapshot.policyRevision
+			b.launchInactiveStartupRestoreSnapshot(guildID, channelID, restoreSnapshot)
 		case CleanupModeTimer:
 			logger.Debug("Skipping discord timer runtime restore after stop failure for channel %s; expiry worker owns timer execution", channelID)
 		}
@@ -1542,13 +1750,16 @@ func (b *Bot) maybeRestoreCleanupRuntimeAfterStopFailure(guildID, channelID, tas
 		if config.LastActivity == nil {
 			return
 		}
-		b.launchInactiveStartupRestoreWithGeneration(guildID, channelID, config.Interval, config.LastActivity, config.ConfigGeneration)
+		b.launchInactiveStartupRestoreSnapshot(guildID, channelID, newInactiveStartupRestoreSnapshot(config))
 	case CleanupModeTimer:
 		logger.Debug("Skipping discord timer runtime restore after stop failure for channel %s; expiry worker owns timer execution", channelID)
 	}
 }
 
 func (b *Bot) stopCleanupTaskWithoutSnapshot(guildID, channelID, taskKey string, observedTask *CleanupTask) error {
+	if b.usesExactInactivePolicyRetirement() && (observedTask == nil || observedTask.Mode != CleanupModeTimer) {
+		return fmt.Errorf("inactive cleanup retirement requires a persisted policy snapshot")
+	}
 	hasAtomicTimerTeardown := observedTask != nil && observedTask.Mode == CleanupModeTimer && b.removeChannelConfigAndInvalidateMessageExpiriesFn != nil
 	if b.removeChannelConfigFn == nil && b.db == nil && !hasAtomicTimerTeardown {
 		removedTask, _ := b.removeObservedCleanupTask(taskKey, observedTask)
@@ -1615,14 +1826,66 @@ func (b *Bot) shouldContinueTimerCleanupRun(ctx context.Context, guildID, channe
 	return true, nil
 }
 
+// Authorize one actual purge request, or reserve the same witness for SQL clear.
+// History eligibility and permission denial recording do not use this fence.
+func (b *Bot) authorizeInactiveCleanupDispatch(ctx context.Context, run inactiveCleanupRun, observed *models.Channel, finalizing bool) (*models.Channel, *inactiveActivityFinalization, error) {
+	stopSequence, current, err := b.inactiveCleanupRunOwner(ctx, run.taskKey, run.task)
+	if !current {
+		return nil, nil, err
+	}
+
+	fence := b.inactiveActivity
+	var snapshot inactiveActivitySnapshot
+	if fence != nil {
+		var pin *inactiveActivityPin
+		snapshot, pin = fence.pin(run.channel.ID)
+		defer fence.unpin(pin)
+		if !snapshot.clean() || snapshot.guildID != run.channel.GuildID {
+			return nil, nil, errInactiveCleanupActivityPending
+		}
+	}
+
+	config, matches, policyErr := b.currentInactiveSnapshotConfigForPolicy(ctx, run.channel.GuildID, run.channel.ID, run.task.Interval, run.task.armedAt, inactiveCleanupTaskGeneration(run.task), run.policyRevision)
+	if !matches || config.PolicyRevision != run.policyRevision {
+		config = nil
+	} else {
+		policyErr = b.checkInactiveCleanupRoundPolicy(config, observed)
+	}
+
+	// Nothing that can wait or perform I/O belongs under either lock. Keep the
+	// owner stable while checking the epoch (or installing the clear token).
+	b.cleanupTasksMux.RLock()
+	defer b.cleanupTasksMux.RUnlock()
+	latestStopSequence, current, err := b.inactiveCleanupRunOwnerLocked(ctx, run.taskKey, run.task)
+	if !current {
+		return nil, nil, err
+	}
+	if latestStopSequence != stopSequence {
+		return nil, nil, errInactiveCleanupStopOverlap
+	}
+	if fence != nil {
+		if finalizing && config != nil && policyErr == nil {
+			token := fence.beginFinalization(snapshot, *config)
+			if token == nil {
+				return nil, nil, errInactiveCleanupActivityPending
+			}
+			return config, token, nil
+		}
+		if !fence.recheck(snapshot) {
+			return nil, nil, errInactiveCleanupActivityPending
+		}
+	}
+	if policyErr != nil {
+		return nil, nil, policyErr
+	}
+	return config, nil, nil
+}
+
 func (b *Bot) executeInactiveCleanupTarget(ctx context.Context, run inactiveCleanupRun, purgeCutoff time.Time, observed *models.Channel) error {
 	channel, taskKey, task := run.channel, run.taskKey, run.task
 	dispatch := &cleanupMessageDispatch{ctx: ctx, checkPolicy: func() (bool, error) {
-		current, err := b.inactiveCleanupRoundIsCurrent(ctx, run, observed)
-		if ctxErr := ctx.Err(); ctxErr != nil {
-			return false, ctxErr
-		}
-		return current, err
+		config, _, err := b.authorizeInactiveCleanupDispatch(ctx, run, observed, false)
+		return config != nil, err
 	}}
 	deleted, err := b.purgeInactiveCleanupMessages(channel, purgeCutoff, dispatch)
 	finalized := false
@@ -1632,10 +1895,19 @@ func (b *Bot) executeInactiveCleanupTarget(ctx context.Context, run inactiveClea
 		}
 	}()
 
+	var config *models.Channel
+	var token *inactiveActivityFinalization
 	if err == nil {
-		err = dispatch.validate()
+		config, token, err = b.authorizeInactiveCleanupDispatch(ctx, run, observed, true)
+		if err != nil || config == nil {
+			err = &cleanupMessageDispatchRejected{cause: err}
+		}
 	}
 	if err != nil {
+		var interrupted *inactiveCleanupDeletesInterrupted
+		if stdErrors.As(err, &interrupted) {
+			return err // Revalidate the genuine denial separately from the refusal.
+		}
 		var rejected *cleanupMessageDispatchRejected
 		if stdErrors.As(err, &rejected) && rejected.cause == nil {
 			b.discardCurrentCleanupTask(taskKey, task)
@@ -1644,20 +1916,14 @@ func (b *Bot) executeInactiveCleanupTarget(ctx context.Context, run inactiveClea
 		return err
 	}
 
-	clearLastActivity := b.clearLastActivityIfMatchesFn
-	if clearLastActivity == nil {
-		clearLastActivity = b.db.ClearLastActivityIfMatches
-	}
-	cleared, err := clearLastActivity(channel.GuildID, channel.ID, task.armedAt)
+	cleared, err := b.clearInactiveCleanupRound(ctx, run, config, token)
 	if err != nil {
 		return fmt.Errorf("failed to clear last activity: %w", err)
 	}
 	if !cleared {
-		logger.Debug("Skipping cleanup finalization for channel %s because activity changed during purge", channel.Name)
-		return nil
+		return errInactiveCleanupClearMiss
 	}
 
-	b.discardCurrentCleanupTask(taskKey, task)
 	finalized = true
 
 	if deleted > 0 {
@@ -1667,6 +1933,34 @@ func (b *Bot) executeInactiveCleanupTarget(ctx context.Context, run inactiveClea
 	}
 
 	return nil
+}
+
+func (b *Bot) clearInactiveCleanupRound(ctx context.Context, run inactiveCleanupRun, config *models.Channel, token *inactiveActivityFinalization) (cleared bool, err error) {
+	if token != nil {
+		// A panic (or Goexit) must release any crossing receipts without
+		// presenting the possibly attempted write as a confirmed CAS miss.
+		err = errInactiveCleanupClearInterrupted
+		defer func() {
+			if b.inactiveActivity.completeFinalization(token, cleared, err) {
+				b.signalInactiveActivityRecovery()
+			}
+		}()
+		config = &token.expected
+	}
+	clearInactiveActivity := b.clearInactiveActivityIfCurrentFn
+	if clearInactiveActivity == nil {
+		clearInactiveActivity = b.db.ClearInactiveActivityIfCurrent
+	}
+	cleared, err = clearInactiveActivity(ctx, *config)
+	if err != nil {
+		return false, err
+	}
+	if cleared {
+		// A crossing receipt can rearm after success. It must not see the
+		// spent owner when the token wakes it, nor may we remove a replacement.
+		b.discardCurrentCleanupTask(run.taskKey, run.task)
+	}
+	return cleared, nil
 }
 
 func (b *Bot) purgeInactiveCleanupMessages(channel cleanupChannelTarget, cutoff time.Time, dispatch *cleanupMessageDispatch) (int, error) {
@@ -1883,7 +2177,7 @@ func (b *Bot) inactiveCleanupRunConfig(ctx context.Context, guildID, channelID, 
 		return nil, err
 	}
 
-	config, matches, readErr := b.currentInactiveSnapshotConfigContext(ctx, guildID, channelID, task.Interval, armedLastActivity, inactiveCleanupTaskGeneration(task))
+	config, matches, readErr := b.currentInactiveSnapshotConfigForPolicy(ctx, guildID, channelID, task.Interval, armedLastActivity, inactiveCleanupTaskGeneration(task), task.policyRevision)
 	// A stop can fail during the read, leaving the same owner and no active stop.
 	// Reject the row without waiting here: the worker retries outside the REST bucket.
 	latestStopSequence, current, err := b.inactiveCleanupRunOwner(ctx, taskKey, task)
@@ -1902,6 +2196,10 @@ func (b *Bot) inactiveCleanupRunConfig(ctx context.Context, guildID, channelID, 
 func (b *Bot) inactiveCleanupRunOwner(ctx context.Context, taskKey string, task *CleanupTask) (stopSequence uint64, current bool, err error) {
 	b.cleanupTasksMux.RLock()
 	defer b.cleanupTasksMux.RUnlock()
+	return b.inactiveCleanupRunOwnerLocked(ctx, taskKey, task)
+}
+
+func (b *Bot) inactiveCleanupRunOwnerLocked(ctx context.Context, taskKey string, task *CleanupTask) (stopSequence uint64, current bool, err error) {
 	if err := ctx.Err(); err != nil {
 		return 0, false, err
 	}
@@ -2240,6 +2538,8 @@ func (b *Bot) executeMessageDeletesContext(ctx context.Context, channel cleanupC
 
 	bulkEligible, individualOnly := partitionMessageIDsByBulkDeleteAge(b.cleanupNow(), messageIDs)
 	individual := make([]string, 0, len(messageIDs))
+	var fallbackDenial error
+	fallbackDenialEnd := 0
 
 	for len(bulkEligible) > 0 {
 		if err := ctx.Err(); err != nil {
@@ -2255,6 +2555,7 @@ func (b *Bot) executeMessageDeletesContext(ctx context.Context, channel cleanupC
 		dispatch := singles.requestDispatch(chunk)
 		err := b.bulkDeleteMessagesTarget(dispatch, channel, chunk)
 		if interrupted := dispatch.interruption(err); interrupted != nil {
+			report.channelErr = fallbackDenial
 			return report, interrupted
 		}
 		if err == nil {
@@ -2279,6 +2580,11 @@ func (b *Bot) executeMessageDeletesContext(ctx context.Context, channel cleanupC
 
 		logger.Warn("Failed to bulk delete messages, falling back to individual deletion: %v", err)
 		individual = append(individual, chunk...)
+		if singles.dispatch != nil && isDiscordRESTErrorCode(err, discordErrCodeMissingPermissions) {
+			// Keep the genuine denial only while this fallback is outstanding.
+			// It must not affect the result of a completed singleton fallback.
+			fallbackDenial, fallbackDenialEnd = err, len(individual)
+		}
 	}
 	individual = append(individual, individualOnly...)
 
@@ -2312,6 +2618,9 @@ func (b *Bot) executeMessageDeletesContext(ctx context.Context, channel cleanupC
 		dispatch := singles.requestDispatch([]string{messageID})
 		err := b.deleteSingleMessageTarget(dispatch, channel, messageID)
 		if interrupted := dispatch.interruption(err); interrupted != nil {
+			if report.channelErr == nil && i < fallbackDenialEnd {
+				report.channelErr = fallbackDenial
+			}
 			return report, interrupted
 		}
 		result := messageDeleteResultForError(messageID, err)
@@ -2428,6 +2737,7 @@ func (b *Bot) stopCleanupTask(guildID, channelID string) (err error) {
 	var observedTask *CleanupTask
 	var snapshot *cleanupStopConfigSnapshot
 	var snapshotObserved bool
+	var exactInactiveStop bool
 
 	b.beginCleanupStop(taskKey)
 	if b.afterBeginCleanupStopFn != nil {
@@ -2436,6 +2746,10 @@ func (b *Bot) stopCleanupTask(guildID, channelID string) (err error) {
 	observedTask = b.currentCleanupTask(taskKey)
 	defer func() {
 		b.endCleanupStop(taskKey)
+		if exactInactiveStop {
+			b.restoreSurvivingInactivePolicyAfterStop(cleanupChannelTarget{GuildID: guildID, ID: channelID})
+			return // Do not supersede a possible replacement's recovery by key.
+		}
 		if err != nil && snapshotObserved {
 			b.maybeRestoreCleanupRuntimeAfterStopFailure(guildID, channelID, taskKey, observedTask, snapshot)
 		}
@@ -2445,6 +2759,8 @@ func (b *Bot) stopCleanupTask(guildID, channelID string) (err error) {
 	}()
 
 	snapshot, snapshotObserved, err = b.observeCleanupStopConfigSnapshot(guildID, channelID)
+	exactInactiveStop = b.usesExactInactivePolicyRetirement() && (snapshot != nil && snapshot.mode == CleanupModeInactive ||
+		snapshot == nil && observedTask != nil && observedTask.Mode == CleanupModeInactive)
 	if err != nil {
 		return err
 	}
@@ -2474,7 +2790,13 @@ func (b *Bot) stopCleanupTask(guildID, channelID string) (err error) {
 	}
 
 	if snapshot.mode == CleanupModeTimer {
-		removedConfig, err := b.removeTimerConfigIfMatchesAndInvalidateMessageExpiries(guildID, channelID, snapshot.interval, snapshot.configGeneration)
+		var removedConfig bool
+		var err error
+		if b.db != nil {
+			removedConfig, err = b.retireTimerPolicyWithLifetime(b.backgroundContext(), snapshot.policy)
+		} else {
+			removedConfig, err = b.removeTimerConfigIfMatchesAndInvalidateMessageExpiries(guildID, channelID, snapshot.interval, snapshot.configGeneration)
+		}
 		if err != nil {
 			return err
 		}
@@ -2514,8 +2836,27 @@ func (b *Bot) stopCleanupTask(guildID, channelID string) (err error) {
 		return fmt.Errorf("%w: channel %s", errCleanupConfigSurvivedStop, channelID)
 	}
 
-	removedTask, _ := b.removeObservedCleanupTask(taskKey, observedTask)
-	cancelObservedCleanupTask(removedTask)
-
+	if !exactInactiveStop || observedTask != nil && observedTask.Mode == CleanupModeInactive && observedTask.policyRevision == stoppedPolicyRevision {
+		removedTask, _ := b.removeObservedCleanupTask(taskKey, observedTask)
+		cancelObservedCleanupTask(removedTask)
+	}
 	return nil
+}
+
+// Setup may commit while the stop gate prevents its runtime installation. A
+// fresh read after releasing the gate is for runtime convergence only, never
+// evidence that a retirement succeeded or a reason to retry the delete.
+func (b *Bot) restoreSurvivingInactivePolicyAfterStop(target cleanupChannelTarget) {
+	ctx := b.backgroundContext()
+	current, err := b.readInactiveActivityReconcilePolicy(ctx, target)
+	if err != nil {
+		if ctx.Err() == nil {
+			logger.Warn("Could not read surviving inactive cleanup policy after stop for channel %s: %v", target.ID, err)
+		}
+		return
+	}
+	if inactiveActivityReconcileMode(current) == CleanupModeInactive && current.LastActivity != nil && current.PermissionSuspendedAt == nil &&
+		!matchesInactiveCleanupTaskPolicy(b.currentCleanupTask(target.taskKey()), current) {
+		b.launchInactiveStartupRestoreSnapshot(target.GuildID, target.ID, newInactiveStartupRestoreSnapshot(current))
+	}
 }
