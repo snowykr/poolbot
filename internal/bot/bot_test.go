@@ -15,6 +15,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"poolbot/internal/config"
@@ -11905,10 +11906,7 @@ func TestOnMessageCreateEnqueueTimerExpiry(t *testing.T) {
 		t.Fatal("timer mode should not update last activity")
 		return nil
 	}
-	b.upsertMessageExpiryFn = func(*models.MessageExpiry) error {
-		t.Fatal("timer live enqueue should use guarded insert instead of unguarded upsert")
-		return nil
-	}
+
 	b.ensureMessageExpiryIfTimerConfigMatchesFn = func(expiry *models.MessageExpiry, expectedInterval int, expectedConfigGeneration int64) (bool, error) {
 		inserts++
 		if expiry == nil {
@@ -12000,10 +11998,7 @@ func TestOnMessageCreateEnqueueFailureLaunchesTimerQueueRecovery(t *testing.T) {
 			Interval:  300,
 		}, nil
 	}
-	b.upsertMessageExpiryFn = func(*models.MessageExpiry) error {
-		t.Fatal("timer live enqueue should use guarded insert instead of unguarded upsert")
-		return nil
-	}
+
 	b.ensureMessageExpiryIfTimerConfigMatchesFn = func(*models.MessageExpiry, int, int64) (bool, error) {
 		return false, fmt.Errorf("database unavailable")
 	}
@@ -12263,10 +12258,7 @@ func TestOnMessageCreateConfigChangeBeforeGuardedInsertLaunchesTimerQueueRecover
 		}
 		return &models.Channel{GuildID: guildID, ChannelID: channelID, Enabled: true, Option: CleanupModeTimer, Interval: 600, ConfigGeneration: 10}, nil
 	}
-	b.upsertMessageExpiryFn = func(*models.MessageExpiry) error {
-		t.Fatal("timer live enqueue should not fall back to unguarded upsert on config drift")
-		return nil
-	}
+
 	b.ensureMessageExpiryIfTimerConfigMatchesFn = func(expiry *models.MessageExpiry, expectedInterval int, expectedConfigGeneration int64) (bool, error) {
 		inserts++
 		if expiry == nil || expiry.MessageID != messageID {
@@ -12338,7 +12330,7 @@ func TestEnqueueGuardedTimerExpiryInsertedRowStillLaunchesRecoveryWhenConfigChan
 		}
 	}
 
-	b.enqueueGuardedTimerExpiry("guild-1", "channel-1", messageID, models.MessageExpirySourceUserMessage, 300, 9)
+	b.enqueueGuardedTimerExpiry("guild-1", "channel-1", messageID, models.MessageExpirySourceUserMessage, 300, 9, 1)
 
 	if launches != 1 {
 		t.Fatalf("expected inserted stale row to trigger one timer queue recovery launch, got %d", launches)
@@ -12346,47 +12338,6 @@ func TestEnqueueGuardedTimerExpiryInsertedRowStillLaunchesRecoveryWhenConfigChan
 	if lookupCalls != 1 {
 		t.Fatalf("expected one live config revalidation after guarded insert, got %d", lookupCalls)
 	}
-}
-
-func TestOnMessageCreateUsesSnowflakeTimestamp(t *testing.T) {
-	messageTime := time.Date(2025, time.December, 1, 8, 0, 0, 123000000, time.UTC)
-	messageID := snowflakeID(messageTime)
-	localReceiptTime := normalizeTimestamp(messageTime.Add(2 * time.Hour))
-
-	b := newTestBot()
-	b.getChannelConfigFn = func(guildID, channelID string) (*models.Channel, error) {
-		return &models.Channel{
-			GuildID:   guildID,
-			ChannelID: channelID,
-			Enabled:   true,
-			Option:    CleanupModeTimer,
-			Interval:  120,
-		}, nil
-	}
-	b.refreshInactiveLastActivityFn = func(string, string, *time.Time) error {
-		t.Fatal("timer mode should not update last activity")
-		return nil
-	}
-	b.upsertMessageExpiryFn = func(expiry *models.MessageExpiry) error {
-		expectedCreatedAt := normalizeTimestamp(messageTime)
-		if !expiry.CreatedAt.Equal(expectedCreatedAt) {
-			t.Fatalf("expected snowflake timestamp %v, got %+v", expectedCreatedAt, expiry)
-		}
-		if expiry.CreatedAt.Equal(localReceiptTime) {
-			t.Fatalf("created_at should come from snowflake time, not local receipt time %v", localReceiptTime)
-		}
-		if !expiry.ExpiresAt.Equal(expectedCreatedAt.Add(120 * time.Second)) {
-			t.Fatalf("expected expires_at derived from snowflake time, got %+v", expiry)
-		}
-		return nil
-	}
-
-	b.onMessageCreate(&discordMessageCreate{Message: &discordMessage{
-		GuildID:   "guild-1",
-		ChannelID: "channel-1",
-		ID:        messageID,
-		Author:    &discordUser{ID: "user-1"},
-	}})
 }
 
 func TestOnMessageCreateSkipsInactive(t *testing.T) {
@@ -12400,9 +12351,9 @@ func TestOnMessageCreateSkipsInactive(t *testing.T) {
 			Interval:  300,
 		}, nil
 	}
-	b.upsertMessageExpiryFn = func(*models.MessageExpiry) error {
+	b.ensureMessageExpiryIfTimerConfigMatchesFn = func(*models.MessageExpiry, int, int64) (bool, error) {
 		t.Fatal("inactive mode should not enqueue timer expiry rows")
-		return nil
+		return false, nil
 	}
 	b.refreshInactiveLastActivityFn = func(string, string, *time.Time) error {
 		return nil
@@ -12651,10 +12602,7 @@ func TestCreateFollowupMessageEnqueueTimerExpiry(t *testing.T) {
 		t.Fatalf("channel fetch should not be needed when interaction guild ID is present for %s", channelID)
 		return nil, nil
 	}
-	b.upsertMessageExpiryFn = func(*models.MessageExpiry) error {
-		t.Fatal("followup enqueue should use guarded insert instead of unguarded upsert")
-		return nil
-	}
+
 	b.ensureMessageExpiryIfTimerConfigMatchesFn = func(expiry *models.MessageExpiry, expectedInterval int, expectedConfigGeneration int64) (bool, error) {
 		inserts++
 		if expiry == nil {
@@ -12850,10 +12798,7 @@ func TestCreateFollowupMessageEnqueueFailureLaunchesTimerQueueRecovery(t *testin
 			Interval:  180,
 		}, nil
 	}
-	b.upsertMessageExpiryFn = func(*models.MessageExpiry) error {
-		t.Fatal("followup enqueue should use guarded insert instead of unguarded upsert")
-		return nil
-	}
+
 	b.ensureMessageExpiryIfTimerConfigMatchesFn = func(*models.MessageExpiry, int, int64) (bool, error) {
 		return false, fmt.Errorf("database unavailable")
 	}
@@ -12902,10 +12847,7 @@ func TestCreateFollowupMessageConfigChangeBeforeGuardedInsertLaunchesTimerQueueR
 		}
 		return &models.Channel{GuildID: guildID, ChannelID: channelID, Enabled: true, Option: CleanupModeTimer, Interval: 300, ConfigGeneration: 12}, nil
 	}
-	b.upsertMessageExpiryFn = func(*models.MessageExpiry) error {
-		t.Fatal("followup enqueue should not fall back to unguarded upsert on config drift")
-		return nil
-	}
+
 	b.ensureMessageExpiryIfTimerConfigMatchesFn = func(expiry *models.MessageExpiry, expectedInterval int, expectedConfigGeneration int64) (bool, error) {
 		inserts++
 		if expiry == nil || expiry.MessageID != messageID {
@@ -13039,10 +12981,6 @@ func TestCreateFollowupMessageSkipsEphemeral(t *testing.T) {
 	b.getChannelConfigFn = func(string, string) (*models.Channel, error) {
 		t.Fatal("ephemeral followups should skip config lookup")
 		return nil, nil
-	}
-	b.upsertMessageExpiryFn = func(*models.MessageExpiry) error {
-		t.Fatal("ephemeral followups should not enqueue timer expiry rows")
-		return nil
 	}
 
 	message, err := b.createFollowupMessageHandle(newCommandInteractionHandleWithIdentity(&discordInteractionCreate{Interaction: &discordInteraction{
@@ -14738,6 +14676,11 @@ func TestTimerQueueRecoveryScopedRerunYieldsToAlreadyQueuedChannel(t *testing.T)
 	releaseFirst := make(chan struct{})
 	release := sync.OnceFunc(func() { close(releaseFirst) })
 	firstHot := true
+	var scopedLookups atomic.Int32
+	b.getScopedTimerChannelConfigFn = func(_ context.Context, guildID, channelID string) (*models.Channel, error) {
+		scopedLookups.Add(1)
+		return b.getChannelConfigFn(guildID, channelID)
+	}
 	b.getChannelConfigFn = func(guildID, channelID string) (*models.Channel, error) {
 		return &models.Channel{
 			GuildID:          guildID,
@@ -14776,6 +14719,7 @@ func TestTimerQueueRecoveryScopedRerunYieldsToAlreadyQueuedChannel(t *testing.T)
 		t.Fatalf("first scan = %q, want %q", got, hotChannel)
 	}
 	b.launchTimerStartupRestore(guildID, otherChannel, 0)
+	b.restartTimerQueueRecoveryBackoff(guildID + ":" + hotChannel)
 	b.launchReactivatedTimerRestore(cleanupChannelTarget{GuildID: guildID, ID: hotChannel}, &models.Channel{
 		PolicyRevision: 7, ConfigGeneration: 3,
 	})
@@ -14785,6 +14729,231 @@ func TestTimerQueueRecoveryScopedRerunYieldsToAlreadyQueuedChannel(t *testing.T)
 		if got := requireReceive(t, scans, "queued timer recovery scan"); got != want {
 			t.Fatalf("scan %d = %q, want %q", i+2, got, want)
 		}
+	}
+	if scopedLookups.Load() == 0 {
+		t.Fatal("synthetic unscoped recheck replaced the real scoped request")
+	}
+}
+
+func TestTimerQueueRecoveryTopologyCancelsStaleWorkWithoutTouchingSuccessor(t *testing.T) {
+	for _, phase := range []string{"queued", "history", "backoff"} {
+		t.Run(phase, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				b := newTestBot()
+				defer b.lifecycleCancel()
+				b.timerQueueRecoveryLaunchOnce.Do(func() {})
+				b.timerQueueRecoveryDispatchOnce.Do(func() {})
+				const guildID, channelID, otherChannel = "guild-1", "hot", "other"
+				target := cleanupChannelTarget{GuildID: guildID, ID: channelID}
+				old := enabledTimerConfig(guildID, channelID)
+				fresh := *old
+				fresh.PolicyRevision++ // Reuse the generation, not the policy revision.
+				var row atomic.Pointer[models.Channel]
+				row.Store(old)
+				b.getChannelConfigFn = func(guild, channel string) (*models.Channel, error) {
+					if guild == guildID {
+						return row.Load(), nil
+					}
+					return enabledTimerConfig(guild, channel), nil
+				}
+				b.getScopedTimerChannelConfigFn = func(_ context.Context, guild, channel string) (*models.Channel, error) {
+					return b.getChannelConfigFn(guild, channel)
+				}
+				lane := func(key string) (request, pending timerQueueRecoveryLaunchRequest, retrying bool) {
+					b.timerQueueRecoveriesMux.Lock()
+					defer b.timerQueueRecoveriesMux.Unlock()
+					if state := b.timerQueueRecoveries[key]; state != nil {
+						return state.request, state.pending, state.wakeRetry != nil
+					}
+					return request, pending, false
+				}
+
+				now := time.Date(2026, time.March, 1, 12, 0, 0, 0, time.UTC)
+				b.cleanupNowFn = func() time.Time { return now }
+				staleMessage := &discordMessage{ID: snowflakeID(now.Add(-time.Second))}
+				overdueMessage := &discordMessage{ID: snowflakeID(now.Add(-time.Hour))}
+				freshMessage := &discordMessage{ID: snowflakeID(now)}
+				historyStarted, releaseOld := make(chan struct{}), make(chan struct{})
+				release := sync.OnceFunc(func() { close(releaseOld) })
+				defer release()
+				var scans []string
+				b.fetchChannelMessagesPageFn = func(channel, _ string) ([]*discordMessage, error) {
+					scans = append(scans, channel)
+					if channel == otherChannel {
+						return nil, nil
+					}
+					if phase == "backoff" {
+						return nil, fmt.Errorf("transient history error")
+					}
+					if phase == "history" && row.Load() == old {
+						close(historyStarted)
+						<-releaseOld // Simulate a response returning after its cancellation.
+						return []*discordMessage{staleMessage, overdueMessage}, nil
+					}
+					return []*discordMessage{freshMessage}, nil
+				}
+				var ensures int
+				b.ensureTimerRecoveryExpiryFn = func(ctx context.Context, expiry *models.MessageExpiry, _ int, scope timerQueueRecoveryScope) (bool, error) {
+					ensures++
+					if expiry.MessageID != freshMessage.ID || !scope.matches(&fresh) || !scope.isScoped() || ctx.Err() != nil {
+						t.Errorf("unexpected timer ensure: message=%s scope=%+v err=%v", expiry.MessageID, scope, ctx.Err())
+					}
+					return true, nil
+				}
+				b.ensureMessageExpiryIfTimerConfigMatchesFn = func(*models.MessageExpiry, int, int64) (bool, error) {
+					t.Error("stale or retargeted unscoped recovery reached ensure")
+					return false, nil
+				}
+				b.deleteChannelMessagesFn = func(string, []string) int {
+					t.Error("stale recovery reached delete")
+					return 0
+				}
+				waits := make(chan context.Context, 4)
+				var waitCount int
+				b.cleanupWaitFn = func(ctx context.Context, _ time.Duration) bool {
+					waitCount++
+					first := waitCount == 1
+					waits <- ctx
+					<-ctx.Done()
+					if first {
+						<-releaseOld // Force the stale retry callback behind the successor's wait.
+					}
+					return false
+				}
+
+				if phase == "queued" {
+					b.launchTimerStartupRestore(guildID, channelID, 0)
+				} else {
+					b.launchReactivatedTimerRestore(target, old)
+					go b.runTimerQueueRecoveryLaunchWorker()
+				}
+				var oldWait context.Context
+				switch phase {
+				case "history":
+					requireSignal(t, historyStarted, "old timer history")
+				case "backoff":
+					oldWait = requireReceive(t, waits, "old timer backoff")
+				}
+				b.launchTimerStartupRestore(guildID, channelID, 0)
+				oldRequest, oldPending, _ := lane(target.taskKey())
+				if oldRequest.owner == nil || oldPending.owner == nil {
+					t.Fatal("expected distinct active and pending recovery work before retirement")
+				}
+				b.launchTimerStartupRestore(guildID+"0", otherChannel, 0)
+
+				// Delay timer recovery cancellation (not durable retirement) until
+				// after activation and successor admission.
+				scope := cleanupTopologyScope{guildID: guildID}
+				inbox := &b.cleanupTopology.inbox
+				b.cleanupTasksMux.Lock()
+				removed := inbox.publish(scope, true)
+				b.cleanupTasksMux.Unlock()
+				if !removed {
+					t.Fatal("removal was not published")
+				}
+				b.launchTimerStartupRestore(guildID, "blocked", 0)
+				if blocked, _, _ := lane(guildID + ":blocked"); blocked.owner != nil {
+					t.Fatal("timer recovery was admitted while the topology was closed")
+				}
+				if !b.publishCleanupTopology(scope, false) {
+					t.Fatal("activation was not published")
+				}
+				leave := requireCleanupTopologyHead(t, inbox, now, scope, true)
+				row.Store(nil) // Model the committed sweep before settling the leave.
+				inbox.settle(leave, time.Time{})
+				inbox.settle(requireCleanupTopologyHead(t, inbox, now, scope, false), time.Time{})
+				row.Store(&fresh)
+				b.launchReactivatedTimerRestore(target, &fresh)
+				_, successor, _ := lane(target.taskKey())
+				b.cancelStaleTimerTopologyRecoveries()
+				if oldRequest.owner.ctx.Err() == nil || oldPending.owner.ctx.Err() == nil || oldWait != nil && oldWait.Err() == nil {
+					t.Fatal("old active, pending, or retry work survived retirement")
+				}
+				if current, _, _ := lane(target.taskKey()); successor.owner == nil || current != successor || successor.owner.ctx.Err() != nil {
+					t.Fatal("retirement failed to preserve and promote the later scoped request")
+				}
+
+				if phase == "queued" {
+					go b.runTimerQueueRecoveryLaunchWorker()
+				}
+				if phase == "backoff" {
+					requireReceive(t, waits, "successor timer backoff")
+				}
+				release()
+				synctest.Wait()
+				wantScans := []string{otherChannel, channelID}
+				if phase != "queued" {
+					wantScans = append([]string{channelID}, wantScans...)
+				}
+				if !slices.Equal(scans, wantScans) {
+					t.Errorf("history scans = %v, want %v", scans, wantScans)
+				}
+				current, _, retrying := lane(target.taskKey())
+				if phase == "backoff" {
+					if current != successor || !retrying {
+						t.Fatal("stale retry removed the successor's live backoff")
+					}
+				} else if current.owner != nil || ensures != 1 {
+					t.Fatalf("successor did not ensure and settle exactly once: ensures=%d", ensures)
+				}
+				if b.backgroundContext().Err() != nil {
+					t.Fatal("channel retirement canceled the bot lifecycle")
+				}
+			})
+		})
+	}
+}
+
+func TestTimerQueueRecoveryRejectsHistoryWhenTopologyChangesDuringPolicyGuard(t *testing.T) {
+	b := newTestBot()
+	defer b.lifecycleCancel()
+	row := enabledTimerConfig("guild", "channel")
+	target := cleanupChannelTarget{GuildID: row.GuildID, ID: row.ChannelID}
+	request, ok := b.beginTimerQueueRecovery(timerQueueRecoveryLaunchRequest{
+		taskKey: target.taskKey(), guildID: row.GuildID, channelID: row.ChannelID,
+		scope: timerQueueRecoveryScope{policyRevision: row.PolicyRevision, configGeneration: row.ConfigGeneration},
+	})
+	if !ok || !b.reserveTimerQueueRecoverySchedule(request) {
+		t.Fatal("recovery could not reserve a schedule")
+	}
+	var reads, fetches int
+	b.getScopedTimerChannelConfigFn = func(context.Context, string, string) (*models.Channel, error) {
+		reads++
+		if reads == 2 {
+			// The policy still matches. Publish just the fence, without the cancel sweep.
+			b.cleanupTasksMux.Lock()
+			b.cleanupTopology.inbox.publish(cleanupTopologyScope{guildID: row.GuildID, channelID: row.ChannelID}, true)
+			b.cleanupTasksMux.Unlock()
+		}
+		return row, nil
+	}
+	b.fetchChannelMessagesPageFn = func(string, string) ([]*discordMessage, error) {
+		fetches++
+		return nil, nil
+	}
+	if outcome := b.runTimerQueueRecoveryRequest(request.owner.ctx, request); outcome != timerQueueRecoverySettled || reads != 2 || fetches != 0 || request.owner.ctx.Err() != nil {
+		t.Fatalf("recovery outcome=%v reads=%d fetches=%d context err=%v; want witness rejection before REST", outcome, reads, fetches, request.owner.ctx.Err())
+	}
+}
+
+func TestTimerQueueRecoveryObsoleteOwnerCannotReleaseSameTopologySchedule(t *testing.T) {
+	b := newTestBot()
+	defer b.lifecycleCancel()
+	intent := timerQueueRecoveryLaunchRequest{taskKey: "guild:channel", guildID: "guild", channelID: "channel"}
+	old, ok := b.beginTimerQueueRecovery(intent)
+	if !ok || !b.reserveTimerQueueRecoverySchedule(old) {
+		t.Fatal("old recovery could not reserve a schedule")
+	}
+	b.beginTimerQueueRecovery(intent)
+	fresh := b.finishTimerQueueRecovery(old)
+	if fresh.owner == nil || fresh.owner == old.owner || fresh.owner.topology != old.owner.topology || !b.reserveTimerQueueRecoverySchedule(fresh) {
+		t.Fatal("coalesced request did not reserve its own schedule in the same topology")
+	}
+	if b.releaseTimerQueueRecoverySchedule(old) || b.beginTimerQueueRecoveryAttempt(old) != nil || b.finishTimerQueueRecovery(old).owner != nil {
+		t.Fatal("old request could mutate its same-topology successor")
+	}
+	if b.beginTimerQueueRecoveryAttempt(fresh) == nil {
+		t.Fatal("successor lost its reservation")
 	}
 }
 
@@ -15226,141 +15395,41 @@ func TestStopClearsOverflowTimerQueueRecoveryState(t *testing.T) {
 	}
 }
 
-type observedCancelContext struct {
-	done                      chan struct{}
-	releaseFirstPostCancelErr chan struct{}
-	postCancelErrCalls        chan int
-	cancelOnce                sync.Once
-	cancelled                 atomic.Bool
-	errCalls                  atomic.Int32
-}
-
-func newObservedCancelContext() *observedCancelContext {
-	return &observedCancelContext{
-		done:                      make(chan struct{}),
-		releaseFirstPostCancelErr: make(chan struct{}),
-		postCancelErrCalls:        make(chan int, 8),
-	}
-}
-
-func (c *observedCancelContext) Deadline() (time.Time, bool) {
-	return time.Time{}, false
-}
-
-func (c *observedCancelContext) Done() <-chan struct{} {
-	return c.done
-}
-
-func (c *observedCancelContext) Err() error {
-	if !c.cancelled.Load() {
-		return nil
-	}
-
-	call := int(c.errCalls.Add(1))
-	if call == 1 {
-		c.postCancelErrCalls <- call
-		<-c.releaseFirstPostCancelErr
-		return context.Canceled
-	}
-	c.postCancelErrCalls <- call
-	return context.Canceled
-}
-
-func (c *observedCancelContext) Value(any) any {
-	return nil
-}
-
-func (c *observedCancelContext) cancel() {
-	c.cancelOnce.Do(func() {
-		c.cancelled.Store(true)
-		close(c.done)
-	})
-}
-
 func assertTimerQueueRecoveryLaunchWorkerExitsOnShutdown(t *testing.T, shutdown func(*Bot)) {
 	t.Helper()
-
 	b := newTestBot()
-	observedCtx := newObservedCancelContext()
-	b.lifecycleCtx = observedCtx
-	b.lifecycleCancel = observedCtx.cancel
-	b.timerQueueRecoveryLaunchQueue = make(chan timerQueueRecoveryLaunchRequest)
+	defer b.lifecycleCancel()
+	b.timerQueueRecoveryLaunchOnce.Do(func() {})
+	b.timerQueueRecoveryDispatchOnce.Do(func() {})
+	const guildID, channelID = "guild-1", "channel-1"
 
-	const guildID = "guild-1"
-	const channelID = "channel-1"
-	const taskKey = guildID + ":" + channelID
-
-	if !b.tryBeginTimerQueueRecovery(taskKey, guildID, channelID) {
-		t.Fatal("expected initial timer queue recovery state to be created")
-	}
-
-	recoveryEntered := make(chan struct{})
-	releaseRecovery := make(chan struct{})
-	var recoveryEntryOnce sync.Once
+	recoveryEntered, releaseRecovery := make(chan struct{}), make(chan struct{})
+	release := sync.OnceFunc(func() { close(releaseRecovery) })
+	defer release()
+	var lookups int
 	b.getChannelConfigFn = func(string, string) (*models.Channel, error) {
-		recoveryEntryOnce.Do(func() {
+		lookups++
+		if lookups == 1 {
 			close(recoveryEntered)
-		})
-		<-releaseRecovery
+			<-releaseRecovery
+		}
 		return nil, nil
 	}
-
 	workerDone := make(chan struct{})
 	go func() {
+		defer close(workerDone)
 		b.runTimerQueueRecoveryLaunchWorker()
-		close(workerDone)
 	}()
 
-	request := timerQueueRecoveryLaunchRequest{taskKey: taskKey, guildID: guildID, channelID: channelID}
-	requestSent := make(chan struct{})
-	go func() {
-		b.timerQueueRecoveryLaunchQueue <- request
-		close(requestSent)
-	}()
-
-	select {
-	case <-requestSent:
-	case <-time.After(time.Second):
-		t.Fatal("expected timer queue recovery launch worker to receive request")
-	}
-
-	select {
-	case <-recoveryEntered:
-	case <-time.After(time.Second):
-		t.Fatal("expected timer queue recovery to start before shutdown")
-	}
-
-	b.tryBeginTimerQueueRecovery(taskKey, guildID, channelID)
-
+	b.launchTimerStartupRestore(guildID, channelID, 0)
+	requireSignal(t, recoveryEntered, "timer recovery before shutdown")
+	b.launchTimerStartupRestore(guildID, channelID, 0)
 	shutdown(b)
-	b.tryBeginTimerQueueRecovery(taskKey, guildID, channelID)
-	b.tryBeginTimerQueueRecovery(taskKey, guildID, channelID)
-
-	close(releaseRecovery)
-
-	select {
-	case call := <-observedCtx.postCancelErrCalls:
-		if call != 1 {
-			t.Fatalf("expected first post-cancel timer queue recovery attempt, got call %d", call)
-		}
-	case <-time.After(time.Second):
-		t.Fatal("expected cancelled timer queue recovery attempt after pending rerun")
-	}
-
-	b.tryBeginTimerQueueRecovery(taskKey, guildID, channelID)
-	b.tryBeginTimerQueueRecovery(taskKey, guildID, channelID)
-	close(observedCtx.releaseFirstPostCancelErr)
-
-	select {
-	case call := <-observedCtx.postCancelErrCalls:
-		t.Fatalf("expected launch worker to stop after first post-cancel recovery attempt, got extra call %d", call)
-	case <-time.After(50 * time.Millisecond):
-	}
-
-	select {
-	case <-workerDone:
-	case <-time.After(200 * time.Millisecond):
-		t.Fatal("expected timer queue recovery launch worker to exit promptly after shutdown")
+	b.launchTimerStartupRestore(guildID, channelID, 0)
+	release()
+	requireSignal(t, workerDone, "timer recovery worker shutdown")
+	if lookups != 1 {
+		t.Fatalf("configuration reads = %d; pending recovery ran after shutdown", lookups)
 	}
 }
 
@@ -16737,12 +16806,12 @@ func TestLaunchInactiveStartupRestorePromotedPendingSnapshotReplacesStaleInactiv
 	snapshot := normalizeTimestamp(time.Now())
 	const firstGeneration int64 = 1
 	const secondGeneration int64 = 2
-	firstInstalled := make(chan struct{}, 1)
+	firstReadStarted := make(chan struct{})
+	releaseFirstRead := make(chan struct{})
 	secondInstalled := make(chan struct{}, 1)
-	releaseFirstInstall := make(chan struct{})
-	var releaseOnce sync.Once
+	oldCanceled := make(chan struct{})
+	var firstRead, releaseOnce sync.Once
 	var configMu sync.Mutex
-	var installCalls int32
 	liveConfig := &models.Channel{
 		GuildID:          channel.GuildID,
 		ChannelID:        channel.ID,
@@ -16754,13 +16823,20 @@ func TestLaunchInactiveStartupRestorePromotedPendingSnapshotReplacesStaleInactiv
 	}
 
 	b := newTestBot()
+	defer b.Stop()
+	defer releaseOnce.Do(func() { close(releaseFirstRead) })
+	b.cleanupTasks[taskKey] = newInactiveCleanupTaskFromConfig(channel.ID, liveConfig, func() { close(oldCanceled) })
 	b.getChannelConfigFn = func(guildID, channelID string) (*models.Channel, error) {
-		configMu.Lock()
-		defer configMu.Unlock()
 		if guildID != channel.GuildID || channelID != channel.ID {
 			return nil, fmt.Errorf("unexpected config lookup: %s/%s", guildID, channelID)
 		}
+		configMu.Lock()
 		configCopy := *liveConfig
+		configMu.Unlock()
+		firstRead.Do(func() {
+			close(firstReadStarted)
+			<-releaseFirstRead
+		})
 		return &configCopy, nil
 	}
 	b.getCachedChannelFn = func(channelID string) (*discordChannel, error) {
@@ -16778,35 +16854,17 @@ func TestLaunchInactiveStartupRestorePromotedPendingSnapshotReplacesStaleInactiv
 			t.Errorf("unexpected installed task key: %s", installedTaskKey)
 			return
 		}
-		switch atomic.AddInt32(&installCalls, 1) {
-		case 1:
-			if got := inactiveCleanupTaskGeneration(task); got != firstGeneration {
-				t.Errorf("expected first installed runtime generation %d, got %d", firstGeneration, got)
-			}
-			select {
-			case firstInstalled <- struct{}{}:
-			default:
-			}
-			<-releaseFirstInstall
-		case 2:
-			if got := inactiveCleanupTaskGeneration(task); got != secondGeneration {
-				t.Errorf("expected replacement runtime generation %d, got %d", secondGeneration, got)
-			}
-			select {
-			case secondInstalled <- struct{}{}:
-			default:
-			}
+		if got := inactiveCleanupTaskGeneration(task); got != secondGeneration {
+			t.Errorf("expected replacement runtime generation %d, got %d", secondGeneration, got)
+		}
+		select {
+		case secondInstalled <- struct{}{}:
+		default:
 		}
 	}
-	defer releaseOnce.Do(func() { close(releaseFirstInstall) })
 
-	go b.launchInactiveStartupRestoreWithGeneration(channel.GuildID, channel.ID, 300, &snapshot, firstGeneration)
-
-	select {
-	case <-firstInstalled:
-	case <-time.After(time.Second):
-		t.Fatal("expected first inactive startup restore to install the initial runtime")
-	}
+	b.launchInactiveStartupRestoreWithGeneration(channel.GuildID, channel.ID, 300, &snapshot, firstGeneration)
+	requireSignal(t, firstReadStarted, "first restore to read its policy")
 
 	configMu.Lock()
 	liveConfig = &models.Channel{
@@ -16821,7 +16879,14 @@ func TestLaunchInactiveStartupRestorePromotedPendingSnapshotReplacesStaleInactiv
 	configMu.Unlock()
 
 	b.launchInactiveStartupRestoreWithGeneration(channel.GuildID, channel.ID, 300, &snapshot, secondGeneration)
-	releaseOnce.Do(func() { close(releaseFirstInstall) })
+	b.inactiveStartupRestoresMux.Lock()
+	state := b.inactiveStartupRestores[taskKey]
+	pending := state != nil && state.pending != nil && state.pending.generation == secondGeneration
+	b.inactiveStartupRestoresMux.Unlock()
+	if !pending {
+		t.Fatal("replacement snapshot did not queue behind the blocked active read")
+	}
+	releaseOnce.Do(func() { close(releaseFirstRead) })
 
 	select {
 	case <-secondInstalled:
@@ -16838,6 +16903,7 @@ func TestLaunchInactiveStartupRestorePromotedPendingSnapshotReplacesStaleInactiv
 	if got := inactiveCleanupTaskGeneration(task); got != secondGeneration {
 		t.Fatalf("expected replacement inactive runtime generation %d, got %d", secondGeneration, got)
 	}
+	requireSignal(t, oldCanceled, "the displaced inactive owner to cancel")
 
 	b.cancelCleanupTaskRuntime(channel.GuildID, channel.ID)
 }

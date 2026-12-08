@@ -55,7 +55,13 @@ services:
       poolbot_tts:
         condition: service_healthy
     volumes:
-      - ./logs:/app/logs
+      # Pre-provision this real directory: UID 1000 owns it; no group/other writes.
+      # Preserve its .cleanup-topology pending-removal journal on recreation.
+      - type: bind
+        source: ./logs
+        target: /app/logs
+        bind:
+          create_host_path: false
     env_file:
       - .env
     environment:

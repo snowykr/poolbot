@@ -386,10 +386,6 @@ func TestFollowUpWithEmbedNoQueueOnSendFailure(t *testing.T) {
 		}
 		return nil, fmt.Errorf("followup send failed")
 	}
-	b.upsertMessageExpiryFn = func(*models.MessageExpiry) error {
-		t.Fatal("failed followup sends must not enqueue timer expiry rows")
-		return nil
-	}
 
 	b.followUpWithEmbedHandle(newCommandInteractionHandleWithIdentity(i, ""), "done", "ok", 0x57F287)
 

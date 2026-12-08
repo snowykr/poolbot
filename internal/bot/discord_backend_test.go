@@ -2,15 +2,20 @@ package bot
 
 import (
 	"context"
+	"encoding/json"
+	"sync"
 	"testing"
 	"testing/synctest"
 	"time"
 
 	disgobot "github.com/disgoorg/disgo/bot"
+	disgohandlers "github.com/disgoorg/disgo/bot/handlers"
 	disgocache "github.com/disgoorg/disgo/cache"
 	disgodiscord "github.com/disgoorg/disgo/discord"
 	disgoevents "github.com/disgoorg/disgo/events"
+	disgogateway "github.com/disgoorg/disgo/gateway"
 	"github.com/disgoorg/snowflake/v2"
+	"poolbot/internal/database"
 	"poolbot/internal/models"
 )
 
@@ -213,4 +218,296 @@ func TestCreateDisgoFollowupMessageEnqueueTimerExpiry(t *testing.T) {
 	if handle.inner != nil {
 		t.Fatal("expected disgo followup handle to remain legacy-interaction-free")
 	}
+}
+
+type cleanupTopologyTestGateway struct{ disgogateway.Gateway }
+
+func (cleanupTopologyTestGateway) ShardID() int { return 0 }
+
+type cleanupTopologyTestStore struct {
+	read     func(cleanupTopologyScope) (database.CleanupTopologyVersion, bool, error)
+	retire   func(context.Context, cleanupTopologyScope, func() bool) (bool, []database.CleanupTopologyDeletedPolicy, error)
+	activate func(string)
+}
+
+func (s cleanupTopologyTestStore) ReadCleanupTopology(_ context.Context, guildID, channelID string) (database.CleanupTopologyVersion, bool, error) {
+	if s.read != nil {
+		return s.read(cleanupTopologyScope{guildID: guildID, channelID: channelID})
+	}
+	return database.CleanupTopologyVersion{}, true, nil
+}
+
+func (s cleanupTopologyTestStore) RetireCleanupTopology(ctx context.Context, guildID, channelID string, _ database.CleanupTopologyVersion, current func() bool) (bool, []database.CleanupTopologyDeletedPolicy, error) {
+	return s.retire(ctx, cleanupTopologyScope{guildID: guildID, channelID: channelID}, current)
+}
+
+func (s cleanupTopologyTestStore) ActivateCleanupTopologyGuild(_ context.Context, guildID string, current func() bool) (bool, error) {
+	if !current() {
+		return false, nil
+	}
+	s.activate(guildID)
+	return true, nil
+}
+
+func TestDisgoCleanupTopologyOnlyRetiresFromCompleteReadyRoster(t *testing.T) {
+	for _, tc := range []struct {
+		name, payload            string
+		wantRetired, wantPresent bool
+	}{
+		{"empty", `{"user":{"id":"999"},"guilds":[]}`, true, false},
+		{"missing", `{"user":{"id":"999"}}`, false, false},
+		{"duplicate", `{"user":{"id":"999"},"guilds":[{"id":"654"},{"id":"654"}]}`, false, true},
+		{"zero ID", `{"user":{"id":"999"},"guilds":[{"id":"654"},{"id":"0"}]}`, false, true},
+		{"shard subset", `{"user":{"id":"999"},"shard":[0,2],"guilds":[{"id":"654"}]}`, false, true},
+		{"missing user", `{"guilds":[{"id":"654"}]}`, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				b := newTestBot()
+				defer b.Stop()
+				b.cleanupTopology.inbox.seedGuilds([]string{"321"})
+				b.getAllEnabledChannelsFn = func() ([]*models.Channel, error) { return nil, nil }
+				retired := false
+				b.cleanupTopology.storeOverride = cleanupTopologyTestStore{
+					retire: func(_ context.Context, scope cleanupTopologyScope, _ func() bool) (bool, []database.CleanupTopologyDeletedPolicy, error) {
+						if retired || scope != (cleanupTopologyScope{guildID: "321"}) {
+							t.Errorf("unexpected retry or retirement scope: %+v", scope)
+						}
+						retired = true
+						return true, nil, nil
+					},
+					activate: func(string) {},
+				}
+				client := &disgobot.Client{Caches: disgocache.New()}
+				client.EventManager = disgobot.NewEventManager(client, disgobot.WithGatewayHandlers(disgohandlers.GetGatewayHandlers()))
+				bindDisgoBotHandlers(client, b)
+				var ready disgogateway.EventReady
+				if err := json.Unmarshal([]byte(tc.payload), &ready); err != nil {
+					t.Fatal(err)
+				}
+				client.EventManager.HandleGatewayEvent(cleanupTopologyTestGateway{}, disgogateway.EventTypeReady, 1, ready)
+				synctest.Wait()
+				_, present := b.captureCleanupTopology("654:222")
+				if retired != tc.wantRetired || present != tc.wantPresent {
+					t.Fatalf("retired=%v present=%v; want %v/%v", retired, present, tc.wantRetired, tc.wantPresent)
+				}
+			})
+		})
+	}
+}
+
+func TestDisgoCleanupTopologyRetiresPersistedAbsentGuildBeforeRejoin(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		b := newTestBot()
+		defer b.Stop()
+		const absent, present = "321", "654"
+		b.cleanupTopology.inbox.seedGuilds([]string{absent, present})
+		b.getAllEnabledChannelsFn = func() ([]*models.Channel, error) {
+			return []*models.Channel{enabledTimerConfig(absent, "111"), enabledTimerConfig(present, "222")}, nil
+		}
+		var restored []string
+		b.launchTimerStartupRestoreFn = func(guildID, _ string, _ time.Duration) {
+			restored = append(restored, guildID)
+		}
+		retirementStarted, release := make(chan struct{}), make(chan struct{})
+		retired, rejoined := false, false
+		b.cleanupTopology.storeOverride = cleanupTopologyTestStore{
+			retire: func(ctx context.Context, scope cleanupTopologyScope, current func() bool) (bool, []database.CleanupTopologyDeletedPolicy, error) {
+				if scope != (cleanupTopologyScope{guildID: absent}) {
+					t.Errorf("unexpected retirement of %+v", scope)
+					return false, nil, ctx.Err()
+				}
+				close(retirementStarted)
+				select {
+				case <-release:
+					retired = current()
+					return retired, nil, nil
+				case <-ctx.Done():
+					return false, nil, ctx.Err()
+				}
+			},
+			activate: func(id string) {
+				if id == absent {
+					if _, open := b.captureCleanupTopology(absent + ":111"); !retired || open {
+						t.Error("rejoin overtook retirement or opened before activation settled")
+					}
+					rejoined = true
+				}
+			},
+		}
+		client := &disgobot.Client{Caches: disgocache.New()}
+		client.EventManager = disgobot.NewEventManager(client, disgobot.WithGatewayHandlers(disgohandlers.GetGatewayHandlers()))
+		bindDisgoBotHandlers(client, b)
+		gateway := cleanupTopologyTestGateway{}
+		var ready disgogateway.EventReady
+		if err := json.Unmarshal([]byte(`{"user":{"id":"999","username":"poolbot"},"guilds":[{"id":"654","unavailable":true}]}`), &ready); err != nil {
+			t.Fatal(err)
+		}
+		client.EventManager.HandleGatewayEvent(gateway, disgogateway.EventTypeReady, 1, ready)
+		synctest.Wait()
+		select {
+		case <-retirementStarted:
+		default:
+			t.Fatal("READY did not schedule startup retirement for the omitted persisted guild")
+		}
+		if len(restored) != 1 || restored[0] != present {
+			t.Fatalf("startup restores = %v, want only the listed unavailable guild", restored)
+		}
+		client.EventManager.HandleGatewayEvent(gateway, disgogateway.EventTypeGuildCreate, 2, disgogateway.EventGuildCreate{GatewayGuild: disgodiscord.GatewayGuild{CacheGuild: disgodiscord.CacheGuild{Guild: disgodiscord.Guild{ID: 321}}}})
+		synctest.Wait()
+		if _, open := b.captureCleanupTopology(absent + ":111"); open || rejoined {
+			t.Fatal("rejoining guild opened while the old retirement was blocked")
+		}
+		close(release)
+		synctest.Wait()
+		if _, open := b.captureCleanupTopology(absent + ":111"); !open || !rejoined {
+			t.Fatal("successor did not open after retirement and activation settled")
+		}
+	})
+}
+
+func TestDisgoCleanupTopologyPreservesColdCacheDeleteDuringBlockedLeave(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		b := newTestBot()
+		defer b.Stop()
+		leave := cleanupTopologyScope{guildID: "321"}
+		channel := cleanupTopologyScope{guildID: "654", channelID: "987"}
+		outage := cleanupTopologyScope{guildID: "222"}
+		permanent := cleanupTopologyScope{guildID: "777"}
+		const leaveKey = "321:111"
+		deletedPolicy := database.CleanupTopologyDeletedPolicy{GuildID: leave.guildID, ChannelID: "111", PolicyRevision: 7}
+		b.inactiveActivity = newInactiveActivityFence(1, 1)
+		if !b.inactiveActivity.register("654", "988") || !b.inactiveActivity.register(deletedPolicy.GuildID, deletedPolicy.ChannelID) {
+			t.Fatal("could not register the activity credit holder or guild policy")
+		}
+		b.inactiveActivity.finishRegistration()
+		activityBlocked := make(chan struct{})
+		var signalActivityBlocked sync.Once
+		b.getInactiveCleanupChannelConfigFn = func(ctx context.Context, _, _ string) (*models.Channel, error) {
+			signalActivityBlocked.Do(func() { close(activityBlocked) })
+			<-ctx.Done()
+			return nil, ctx.Err()
+		}
+		recordInactiveGatewayRouting(b)
+		ownerContexts := make(map[string]context.Context)
+		for _, key := range []string{leaveKey, "654:987", "654:988", "222:111", "777:111", "777:112", "7770:111"} {
+			ctx, cancel := context.WithCancel(t.Context())
+			ownerContexts[key] = ctx
+			b.cleanupTasks[key] = &CleanupTask{cancel: cancel}
+		}
+		var retired []cleanupTopologyScope
+		var activated []string
+		started, release := make(chan struct{}), make(chan struct{})
+		b.cleanupTopology.storeOverride = cleanupTopologyTestStore{
+			retire: func(ctx context.Context, scope cleanupTopologyScope, current func() bool) (bool, []database.CleanupTopologyDeletedPolicy, error) {
+				if scope == leave {
+					close(started)
+					select {
+					case <-release:
+					case <-ctx.Done():
+						return false, nil, ctx.Err()
+					}
+				}
+				if !current() {
+					return false, nil, nil
+				}
+				retired = append(retired, scope)
+				if scope == leave {
+					return true, []database.CleanupTopologyDeletedPolicy{deletedPolicy}, nil
+				}
+				return true, nil, nil
+			},
+			activate: func(guildID string) {
+				activated = append(activated, guildID)
+				if guildID != leave.guildID {
+					return
+				}
+				if _, open := b.captureCleanupTopology(leaveKey); open {
+					t.Error("guild gate reopened before durable activation settled")
+				}
+				if b.currentCleanupTask(leaveKey) != nil || ownerContexts[leaveKey].Err() == nil {
+					t.Error("guild activation ran before retirement removed and canceled the old owner")
+				}
+				b.inactiveActivity.mu.Lock()
+				cell := b.inactiveActivity.channels[deletedPolicy.ChannelID]
+				acknowledged := cell != nil && cell.retired != nil && cell.retired.acknowledged && cell.retired.revision == deletedPolicy.PolicyRevision
+				b.inactiveActivity.mu.Unlock()
+				if !acknowledged {
+					t.Error("guild activation ran before the exact policy revision was acknowledged")
+				}
+			},
+		}
+		client := &disgobot.Client{Caches: disgocache.New()}
+		client.EventManager = disgobot.NewEventManager(client, disgobot.WithGatewayHandlers(disgohandlers.GetGatewayHandlers()))
+		bindDisgoBotHandlers(client, b)
+		gateway := cleanupTopologyTestGateway{}
+		dispatch := func(typ disgogateway.EventType, sequence int, event disgogateway.EventData) {
+			client.EventManager.HandleGatewayEvent(gateway, typ, sequence, event)
+		}
+		var activity disgogateway.EventMessageCreate
+		if err := json.Unmarshal([]byte(`{"id":"123","guild_id":"654","channel_id":"988","author":{"id":"999"},"content":"message"}`), &activity); err != nil {
+			t.Fatal(err)
+		}
+		dispatch(disgogateway.EventTypeMessageCreate, 1, activity)
+		synctest.Wait()
+		select {
+		case <-activityBlocked:
+		default:
+			t.Fatal("native activity did not occupy the cleanup worker")
+		}
+		b.inactiveActivity.mu.Lock()
+		capacityAvailable := b.inactiveActivity.hasCreditLocked(nil)
+		b.inactiveActivity.mu.Unlock()
+		if capacityAvailable {
+			t.Fatal("native activity did not exhaust cleanup credits")
+		}
+		dispatch(disgogateway.EventTypeGuildDelete, 2, disgogateway.EventGuildDelete{UnavailableGuild: disgodiscord.UnavailableGuild{ID: 321}})
+		synctest.Wait()
+		select {
+		case <-started:
+		default:
+			t.Fatal("permanent cold-cache leave did not reach storage")
+		}
+		callbacks := make(chan struct{})
+		var deleted disgogateway.EventChannelDelete
+		if err := json.Unmarshal([]byte(`{"id":"987","guild_id":"654","type":0}`), &deleted); err != nil {
+			t.Fatal(err)
+		}
+		go func() {
+			dispatch(disgogateway.EventTypeGuildDelete, 3, disgogateway.EventGuildDelete{UnavailableGuild: disgodiscord.UnavailableGuild{ID: 222, Unavailable: true}})
+			dispatch(disgogateway.EventTypeChannelDelete, 4, deleted)
+			dispatch(disgogateway.EventTypeGuildCreate, 5, disgogateway.EventGuildCreate{GatewayGuild: disgodiscord.GatewayGuild{CacheGuild: disgodiscord.CacheGuild{Guild: disgodiscord.Guild{ID: 321}}}})
+			dispatch(disgogateway.EventTypeGuildDelete, 6, disgogateway.EventGuildDelete{UnavailableGuild: disgodiscord.UnavailableGuild{ID: 777}})
+			close(callbacks)
+		}()
+		synctest.Wait()
+		select {
+		case <-callbacks:
+		default:
+			t.Error("native callbacks waited for the blocked retirement worker")
+		}
+		if _, open := b.captureCleanupTopology(leaveKey); open || len(activated) != 0 {
+			t.Error("native rejoin reopened the guild before the blocked retirement finished")
+		}
+		close(release)
+		synctest.Wait()
+		if len(retired) != 3 || retired[0] != leave || retired[1] != channel || retired[2] != permanent {
+			t.Errorf("retired = %v, want %v then %v then %v; outage %v is not retirement", retired, leave, channel, permanent, outage)
+		}
+		if len(activated) != 1 || activated[0] != leave.guildID {
+			t.Errorf("activated = %v, want rejoined guild %s", activated, leave.guildID)
+		}
+		if _, open := b.captureCleanupTopology(leaveKey); !open {
+			t.Error("native guild rejoin did not reopen the local gate after retirement")
+		}
+		for key, ctx := range ownerContexts {
+			removed := key == leaveKey || key == "654:987" || key == "777:111" || key == "777:112"
+			b.cleanupTasksMux.RLock()
+			_, registered := b.cleanupTasks[key]
+			b.cleanupTasksMux.RUnlock()
+			if (ctx.Err() != nil) != removed || registered == removed {
+				t.Errorf("owner %s: context error = %v, registered = %v, want removed = %v", key, ctx.Err(), registered, removed)
+			}
+		}
+	})
 }

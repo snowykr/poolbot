@@ -152,7 +152,7 @@ func (b *Bot) finishOrdinaryCleanupSetupHandle(ctx context.Context, handle comma
 		if ctx.Err() != nil {
 			return
 		}
-		if errors.Is(err, database.ErrCleanupPermissionSuspended) {
+		if errors.Is(err, database.ErrCleanupPermissionSuspended) || errors.Is(err, database.ErrCleanupTopologyChanged) {
 			b.followUpWithEmbedHandle(handle, "❌ 삭제 설정 변경됨", "삭제 설정이 변경되었습니다. /풀봇 삭제 상태를 확인해 주세요.", 0xED4245)
 			return
 		}
@@ -180,6 +180,12 @@ func (b *Bot) handleDeferredPersistentCleanupSetupHandle(ctx context.Context, ha
 		return
 	}
 	guildID, channelID := permissionCtx.GuildID, req.ChannelID
+	scope := cleanupChannelTarget{GuildID: guildID, ID: channelID, Name: channelID}
+	version, err := b.readSetupTopology(ctx, scope)
+	if err != nil {
+		b.finishOrdinaryCleanupSetupHandle(ctx, handle, scope, mode, req.TimeStr, err)
+		return
+	}
 	// This confidential probe selects the authorization path; it is not the
 	// ordinary setup baseline. Publish intent only after the selected path
 	// has authorized the caller and bot.
@@ -211,7 +217,7 @@ func (b *Bot) handleDeferredPersistentCleanupSetupHandle(ctx context.Context, ha
 		return
 	}
 	target := newCleanupChannelTarget(channel)
-	err = b.applyAutoCleanupConfigTarget(ctx, target, mode, interval)
+	err = b.applyAutoCleanupConfigInTopology(ctx, target, mode, interval, version)
 	b.finishOrdinaryCleanupSetupHandle(ctx, handle, target, mode, req.TimeStr, err)
 }
 
@@ -349,7 +355,8 @@ func (b *Bot) reactivateCleanupPermissionSuspension(ctx context.Context, guildID
 
 func (b *Bot) installReactivatedCleanupRuntimeTarget(ctx context.Context, target cleanupChannelTarget, mode string, committed *models.Channel, observedOwner *CleanupTask) (bool, error) {
 	taskKey := target.taskKey()
-	for b.waitForCleanupTaskStopResolution(ctx, taskKey, nil) && ctx.Err() == nil {
+	topology, open := b.captureCleanupTopology(taskKey)
+	for open && b.waitForCleanupTaskStopResolution(ctx, taskKey, nil) && ctx.Err() == nil && b.cleanupTopologyMatches(topology) {
 		owner := b.currentCleanupTask(taskKey)
 		current, err := b.currentReactivatedCleanupConfig(ctx, target, mode, committed)
 		if err != nil || current == nil || ctx.Err() != nil {
@@ -399,7 +406,7 @@ func (b *Bot) installReactivatedCleanupRuntimeTarget(ctx context.Context, target
 		if owner != nil && owner != observedOwner {
 			return false, fmt.Errorf("inactive cleanup runtime ownership changed")
 		}
-		installed := b.installInactiveCleanupRuntime(b.backgroundContext(), target, current, owner)
+		installed := b.installInactiveCleanupRuntime(b.backgroundContext(), target, current, owner, topology)
 		if installed || matchesInactiveCleanupTaskPolicy(b.currentCleanupTask(taskKey), current) {
 			current, err = b.currentReactivatedCleanupConfig(ctx, target, mode, committed)
 			return current != nil && ctx.Err() == nil && matchesInactiveCleanupTaskPolicy(b.currentCleanupTask(taskKey), current), err
@@ -446,7 +453,33 @@ func (b *Bot) handleDisableCleanupTargetHandle(handle commandInteractionHandle, 
 		autoCleanupDisabledMessage, 0x57F287)
 }
 
+func (b *Bot) readSetupTopology(ctx context.Context, channel cleanupChannelTarget) (database.CleanupTopologyVersion, error) {
+	if b.db == nil {
+		return database.CleanupTopologyVersion{}, nil
+	}
+	witness, open := b.captureCleanupTopology(channel.taskKey())
+	if !open {
+		return database.CleanupTopologyVersion{}, database.ErrCleanupTopologyChanged
+	}
+	version, active, err := b.db.ReadCleanupTopology(ctx, channel.GuildID, channel.ID)
+	if err != nil {
+		return database.CleanupTopologyVersion{}, err
+	}
+	if !active || !b.cleanupTopologyMatches(witness) {
+		return database.CleanupTopologyVersion{}, database.ErrCleanupTopologyChanged
+	}
+	return version, nil
+}
+
 func (b *Bot) applyAutoCleanupConfigTarget(ctx context.Context, channel cleanupChannelTarget, mode string, interval int) error {
+	version, err := b.readSetupTopology(ctx, channel)
+	if err != nil {
+		return err
+	}
+	return b.applyAutoCleanupConfigInTopology(ctx, channel, mode, interval, version)
+}
+
+func (b *Bot) applyAutoCleanupConfigInTopology(ctx context.Context, channel cleanupChannelTarget, mode string, interval int, version database.CleanupTopologyVersion) error {
 	intent, err := b.beginCleanupPolicyIntent(ctx, channel, 0)
 	if err != nil {
 		return err
@@ -515,9 +548,9 @@ func (b *Bot) applyAutoCleanupConfigTarget(ctx context.Context, channel cleanupC
 	result = inactiveActivityPolicyAmbiguous
 	if timerQueueReconciled {
 		authoritativeWrite = b.db != nil && b.replaceTimerConfigAndRequeueMessageExpiriesFn == nil
-		err = b.replaceTimerConfigAndRequeueMessageExpiries(ctx, config)
+		err = b.replaceTimerConfigAndRequeueMessageExpiries(ctx, config, version)
 	} else {
-		err = b.replaceChannelConfig(ctx, config, now)
+		err = b.replaceChannelConfig(ctx, config, now, version)
 	}
 	if err != nil {
 		result = cleanupPolicyWriteFailure(intent, err, authoritativeWrite)

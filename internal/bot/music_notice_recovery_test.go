@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"poolbot/internal/database"
 	"poolbot/internal/models"
 )
 
@@ -18,7 +19,7 @@ type recoveryTestRuntime struct {
 	read func(context.Context, string, string, string, string) (string, string, error)
 }
 
-func (r recoveryTestRuntime) ReadMarkedMusicNoticePage(ctx context.Context, channel, bot, marker, before string) (string, string, error) {
+func (r recoveryTestRuntime) ReadMarkedMusicNoticePage(ctx context.Context, channel, bot, marker, before string, allowDispatch func() bool) (string, string, error) {
 	if deadline, ok := ctx.Deadline(); !ok || time.Until(deadline) > musicNoticeHistoryBudget {
 		r.t.Errorf("read deadline %v, want a bounded context", deadline)
 	}
@@ -26,17 +27,20 @@ func (r recoveryTestRuntime) ReadMarkedMusicNoticePage(ctx context.Context, chan
 		r.t.Error("unexpected history read")
 		return "", "", nil
 	}
+	if allowDispatch == nil || !allowDispatch() {
+		return "", "", errMusicNoticeDiscordDispatchRefused
+	}
 	return r.read(ctx, channel, bot, marker, before)
 }
 
 func (r recoveryTestRuntime) MusicNoticeBotUserID() string { return testRecoveryIntent().BotUserID }
 
-func (r recoveryTestRuntime) VerifyMusicNoticeHistory(context.Context, string) error {
+func (r recoveryTestRuntime) VerifyMusicNoticeHistory(context.Context, string, func() bool) error {
 	r.t.Error("recovery must not use the send preflight")
 	return nil
 }
 
-func (r recoveryTestRuntime) CreateMarkedMusicNotice(context.Context, string, string, commandMessageSpec, string) (string, error) {
+func (r recoveryTestRuntime) CreateMarkedMusicNotice(context.Context, string, string, commandMessageSpec, string, func() bool) (string, error) {
 	r.t.Error("recovery must not post a marked message")
 	return "", nil
 }
@@ -59,14 +63,25 @@ func (r recoveryTestRuntime) ChannelMessagesBulkDelete(string, []string) error {
 func (r recoveryTestRuntime) Close(context.Context) error { return nil }
 
 type recoveryTestStore struct {
-	t          *testing.T
-	claim      func(context.Context) (*models.MusicNoticeIntent, error)
-	reschedule func(context.Context, string, string, string, time.Duration) (bool, error)
-	promote    func(context.Context, string, string, string, time.Time, time.Time) (bool, error)
-	retire     func(context.Context, string, string) (bool, error)
+	t               *testing.T
+	guildID         string
+	topologyVersion database.CleanupTopologyVersion
+	readTopology    func(context.Context, string, string) (database.CleanupTopologyVersion, bool, error)
+	claim           func(context.Context) (*models.MusicNoticeIntent, error)
+	reschedule      func(context.Context, string, string, string, time.Duration) (bool, error)
+	promote         func(context.Context, string, string, string, time.Time, time.Time) (bool, error)
+	retire          func(context.Context, string, string) (bool, error)
+	settlementWait  func()
 }
 
-func (s recoveryTestStore) ArmMusicNoticeIntent(context.Context, string, string, string, string, int64) (bool, error) {
+func (s recoveryTestStore) ReadCleanupTopology(ctx context.Context, guild, channel string) (database.CleanupTopologyVersion, bool, error) {
+	if s.readTopology != nil {
+		return s.readTopology(ctx, guild, channel)
+	}
+	return s.topologyVersion, true, nil
+}
+
+func (s recoveryTestStore) ArmMusicNoticeIntent(context.Context, string, string, string, string, int64, database.CleanupTopologyVersion) (bool, error) {
 	s.t.Error("recovery must not arm an intent")
 	return false, nil
 }
@@ -76,35 +91,69 @@ func (s recoveryTestStore) AbandonMusicNoticeIntent(context.Context, string) (bo
 	return false, nil
 }
 
-func (s recoveryTestStore) RetireClaimedMusicNoticeIntent(ctx context.Context, marker, token string) (bool, error) {
+func (s recoveryTestStore) RetireClaimedMusicNoticeIntent(ctx context.Context, marker, token string, stillCurrent func() bool) (bool, error) {
 	if s.retire == nil {
 		s.t.Error("unexpected terminal retirement")
+		return false, nil
+	}
+	if !s.settlementCurrent(stillCurrent) {
 		return false, nil
 	}
 	return s.retire(ctx, marker, token)
 }
 
-func (s recoveryTestStore) ClaimDueMusicNoticeIntent(ctx context.Context) (*models.MusicNoticeIntent, error) {
+func (s recoveryTestStore) ClaimDueMusicNoticeIntent(ctx context.Context, confirmedGuildIDs []string) (*models.MusicNoticeIntent, database.CleanupTopologyVersion, error) {
 	if deadline, ok := ctx.Deadline(); !ok || time.Until(deadline) > musicNoticeRecoveryBudget {
 		s.t.Errorf("claim deadline %v, want a bounded context", deadline)
 	}
-	return s.claim(ctx)
+	wantGuild := s.guildID
+	if wantGuild == "" {
+		wantGuild = testRecoveryIntent().GuildID
+	}
+	if len(confirmedGuildIDs) != 1 || confirmedGuildIDs[0] != wantGuild {
+		s.t.Errorf("claim guilds = %q, want [%q]", confirmedGuildIDs, wantGuild)
+	}
+	if s.claim == nil {
+		s.t.Fatal("unexpected claim")
+	}
+	intent, err := s.claim(ctx)
+	return intent, s.topologyVersion, err
 }
 
-func (s recoveryTestStore) RescheduleMusicNoticeIntent(ctx context.Context, marker, token, before string, delay time.Duration) (bool, error) {
+func (s recoveryTestStore) RescheduleMusicNoticeIntent(ctx context.Context, marker, token, before string, delay time.Duration, stillCurrent func() bool) (bool, error) {
 	if s.reschedule == nil {
 		s.t.Error("unexpected reschedule")
+		return false, nil
+	}
+	if !s.settlementCurrent(stillCurrent) {
 		return false, nil
 	}
 	return s.reschedule(ctx, marker, token, before, delay)
 }
 
-func (s recoveryTestStore) PromoteMusicNoticeIntent(ctx context.Context, marker, token, id string, createdAt, expiresAt time.Time) (bool, error) {
+func (s recoveryTestStore) PromoteMusicNoticeIntent(ctx context.Context, marker, token, id string, createdAt, expiresAt time.Time, expectedTopology database.CleanupTopologyVersion, stillCurrent func() bool) (bool, error) {
+	if expectedTopology != s.topologyVersion {
+		s.t.Errorf("promotion topology = %+v, want %+v", expectedTopology, s.topologyVersion)
+	}
 	if s.promote == nil {
 		s.t.Error("unexpected promotion without an exact match")
 		return false, nil
 	}
+	if !s.settlementCurrent(stillCurrent) {
+		return false, nil
+	}
 	return s.promote(ctx, marker, token, id, createdAt, expiresAt)
+}
+
+func (s recoveryTestStore) settlementCurrent(stillCurrent func() bool) bool {
+	if stillCurrent == nil || !stillCurrent() {
+		s.t.Error("settlement did not enter the store with a current witness")
+		return false
+	}
+	if s.settlementWait != nil {
+		s.settlementWait()
+	}
+	return stillCurrent()
 }
 
 func testRecoveryIntent() models.MusicNoticeIntent {
@@ -121,7 +170,23 @@ func newRecoveryTestBot(t *testing.T, store recoveryTestStore, read func(context
 	store.t = t
 	b.musicNoticeIntentStoreOverride = store
 	b.runtime = recoveryTestRuntime{discordRuntime: b.runtime, t: t, read: read}
+	settleMusicNoticeTestTopology(t, b, testRecoveryIntent().GuildID, false)
 	return b
+}
+
+func settleMusicNoticeTestTopology(t *testing.T, b *Bot, guild string, removed bool) {
+	t.Helper()
+	scope := cleanupTopologyScope{guildID: guild}
+	if !b.publishCleanupTopology(scope, removed) {
+		t.Fatal("topology receipt was not published")
+	}
+	settleMusicNoticeTestReceipt(t, b, scope, removed)
+}
+
+func settleMusicNoticeTestReceipt(t *testing.T, b *Bot, scope cleanupTopologyScope, removed bool) {
+	t.Helper()
+	receipt := requireCleanupTopologyHead(t, &b.cleanupTopology.inbox, time.Now(), scope, removed)
+	b.settleCleanupTopologyReceipt(receipt, time.Time{})
 }
 
 func TestMusicNoticeRecoveryPersistsCursorAcrossRestartAndRediscoversDelayedNotice(t *testing.T) {
@@ -377,6 +442,156 @@ func TestMusicNoticeRecoveryKeepsCursorAndLogsOnlySafeErrorCategories(t *testing
 			}
 			if reads != wantReads || reschedules != wantReschedules || promotions != wantPromotions {
 				t.Errorf("reads=%d reschedules=%d promotions=%d, want %d/%d/%d", reads, reschedules, promotions, wantReads, wantReschedules, wantPromotions)
+			}
+		})
+	}
+}
+
+func TestMusicNoticeRecoveryRequiresCurrentTopologyAfterClaim(t *testing.T) {
+	const secret = "durable-topology-credentials"
+	const readFailure = `outcome="topology_read_failed"`
+	claimed := database.CleanupTopologyVersion{Guild: 4, Channel: 2}
+	for _, tc := range []struct {
+		name       string
+		current    database.CleanupTopologyVersion
+		active     bool
+		readErr    error
+		closeClaim bool
+	}{
+		{name: "durable read failed", readErr: errors.New(secret)},
+		{name: "durable scope inactive", current: claimed},
+		{name: "durable guild changed", current: database.CleanupTopologyVersion{Guild: 5, Channel: 2}, active: true},
+		{name: "durable channel changed", current: database.CleanupTopologyVersion{Guild: 4, Channel: 3}, active: true},
+		{name: "local scope closed at claim", closeClaim: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			intent := testRecoveryIntent()
+			var b *Bot
+			var claims, topologyReads int
+			b = newRecoveryTestBot(t, recoveryTestStore{
+				topologyVersion: claimed,
+				claim: func(context.Context) (*models.MusicNoticeIntent, error) {
+					claims++
+					if tc.closeClaim {
+						b.publishCleanupTopology(cleanupTopologyScope{guildID: intent.GuildID}, true)
+					}
+					return &intent, nil
+				},
+				readTopology: func(_ context.Context, guild, channel string) (database.CleanupTopologyVersion, bool, error) {
+					topologyReads++
+					if guild != intent.GuildID || channel != intent.ChannelID {
+						t.Fatalf("topology read used wrong scope %s/%s", guild, channel)
+					}
+					return tc.current, tc.active, tc.readErr
+				},
+			}, nil)
+			logs := captureBotLogsAtLevel(t, "warn", func() {
+				if delay := b.recoverMusicNoticePage(t.Context()); delay != musicNoticeRecoveryIdlePoll {
+					t.Errorf("poll delay = %v, want idle poll", delay)
+				}
+			})
+			wantReads := 1
+			if tc.closeClaim {
+				wantReads = 0
+			}
+			if claims != 1 || topologyReads != wantReads {
+				t.Errorf("claims=%d topology reads=%d, want 1/%d", claims, topologyReads, wantReads)
+			}
+			if strings.Contains(logs, secret) || strings.Contains(logs, readFailure) != (tc.readErr != nil) {
+				t.Errorf("unexpected durable topology failure log: %s", logs)
+			}
+		})
+	}
+}
+
+func TestMusicNoticeRecoveryDoesNotSettleAfterLocalTopologyChanges(t *testing.T) {
+	const secret = "raw-discord-error-details"
+	for _, tc := range []struct {
+		name        string
+		match, next string
+		err         error
+	}{
+		{name: "exact match", match: snowflakeID(time.Date(2026, time.November, 18, 12, 0, 0, 0, time.UTC))},
+		{name: "next cursor", next: "next-cursor"},
+		{name: "typed unknown channel", err: disgoRESTError(http.StatusNotFound, discordErrCodeUnknownChannel, secret)},
+		{name: "transport failure", err: errors.New(secret)},
+		{name: "local veto", err: fmt.Errorf("history: %w", errMusicNoticeDiscordDispatchRefused)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			intent := testRecoveryIntent()
+			var b *Bot
+			var reads int
+			b = newRecoveryTestBot(t, recoveryTestStore{
+				claim: func(context.Context) (*models.MusicNoticeIntent, error) { return &intent, nil },
+			}, func(context.Context, string, string, string, string) (string, string, error) {
+				reads++
+				if !errors.Is(tc.err, errMusicNoticeDiscordDispatchRefused) {
+					settleMusicNoticeTestTopology(t, b, intent.GuildID, true)
+					settleMusicNoticeTestTopology(t, b, intent.GuildID, false)
+				}
+				return tc.match, tc.next, tc.err
+			})
+			logs := captureBotLogsAtLevel(t, "warn", func() {
+				if delay := b.recoverMusicNoticePage(t.Context()); delay != musicNoticeRecoveryIdlePoll {
+					t.Errorf("poll delay = %v, want idle poll", delay)
+				}
+			})
+			if reads != 1 || strings.Contains(logs, "music_notice_recovery") {
+				t.Errorf("reads=%d, logs=%q; want one read and no retry log for stale result", reads, logs)
+			}
+		})
+	}
+}
+
+func TestMusicNoticeRecoveryPublicationVetoesSettlementDuringStoreWait(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		match, next string
+		err         error
+	}{
+		{name: "promote", match: snowflakeID(time.Date(2026, time.November, 18, 12, 0, 0, 0, time.UTC))},
+		{name: "reschedule", next: "next-cursor"},
+		{name: "retire", err: disgoRESTError(http.StatusNotFound, discordErrCodeUnknownChannel, "Unknown Channel")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			intent := testRecoveryIntent()
+			var b *Bot
+			var claims, reads, waits, writes int
+			store := recoveryTestStore{
+				topologyVersion: database.CleanupTopologyVersion{Guild: 4, Channel: 2},
+				claim: func(context.Context) (*models.MusicNoticeIntent, error) {
+					claims++
+					return &intent, nil
+				},
+				settlementWait: func() {
+					waits++
+					// Close only the local witness while durable topology still matches.
+					if !b.publishCleanupTopology(cleanupTopologyScope{guildID: intent.GuildID}, true) {
+						t.Fatal("guild removal was not published during settlement")
+					}
+				},
+			}
+			commit := func() (bool, error) {
+				writes++
+				return true, nil
+			}
+			switch tc.name {
+			case "promote":
+				store.promote = func(context.Context, string, string, string, time.Time, time.Time) (bool, error) { return commit() }
+			case "reschedule":
+				store.reschedule = func(context.Context, string, string, string, time.Duration) (bool, error) { return commit() }
+			case "retire":
+				store.retire = func(context.Context, string, string) (bool, error) { return commit() }
+			}
+			b = newRecoveryTestBot(t, store, func(context.Context, string, string, string, string) (string, string, error) {
+				reads++
+				return tc.match, tc.next, tc.err
+			})
+			if delay := b.recoverMusicNoticePage(t.Context()); delay != musicNoticeRecoveryPagePace {
+				t.Errorf("poll delay = %v, want %v", delay, musicNoticeRecoveryPagePace)
+			}
+			if claims != 1 || reads != 1 || waits != 1 || writes != 0 {
+				t.Errorf("claims=%d reads=%d settlement waits=%d writes=%d, want 1/1/1/0", claims, reads, waits, writes)
 			}
 		})
 	}

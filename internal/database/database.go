@@ -129,6 +129,7 @@ var embeddedMigrations = []embeddedMigration{
 	{25, "migrations/025_add_channel_policy_revision.sql"},
 	{26, "migrations/026_cleanup_permission_suspension.sql"},
 	{27, "migrations/027_music_notice_intents.sql"},
+	{28, "migrations/028_cleanup_topology_fences.sql"},
 }
 
 type loadedMigration struct {

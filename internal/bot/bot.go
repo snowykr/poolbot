@@ -84,12 +84,18 @@ type inactiveStartupRestoreSnapshot struct {
 	observedDenial *models.Channel
 }
 
-type inactiveStartupRestoreState struct {
-	active  inactiveStartupRestoreSnapshot
-	pending *inactiveStartupRestoreSnapshot
+type inactiveStartupRestoreAttempt struct {
+	inactiveStartupRestoreSnapshot
+	taskKey  string
+	ctx      context.Context
+	cancel   context.CancelFunc
+	topology cleanupTopologyWitness
+}
 
-	activeCtx       context.Context
-	supersedeActive context.CancelFunc
+type inactiveStartupRestoreState struct {
+	active     *inactiveStartupRestoreAttempt
+	pending    *inactiveStartupRestoreSnapshot
+	superseded bool
 }
 
 type messageCreateRecoverySnapshot struct {
@@ -150,6 +156,15 @@ type timerQueueRecoveryLaunchRequest struct {
 	guildID   string
 	channelID string
 	scope     timerQueueRecoveryScope
+	owner     *timerQueueRecoveryOwner
+}
+
+// Each admission owns its context independently of the lane key and scope.
+// An old queued envelope or retry callback may outlive the owner in the map.
+type timerQueueRecoveryOwner struct {
+	ctx      context.Context
+	cancel   context.CancelFunc
+	topology cleanupTopologyWitness
 }
 
 // The zero value is an ordinary recovery of the channel's current timer policy.
@@ -468,7 +483,8 @@ func New(cfg *config.Config, db *database.Database) (*Bot, error) {
 }
 
 // Start seeds the cleanup policy inventory, then opens the Discord runtimes.
-// The caller must Stop the bot even if startup fails.
+// The caller must Stop the bot after Start returns, even on error, to drain
+// admitted callbacks and release resources such as the pinned journal.
 func (b *Bot) Start(ctx context.Context) (err error) {
 	b.startupMu.Lock()
 	b.startupCtx = ctx
@@ -491,8 +507,15 @@ func (b *Bot) Start(ctx context.Context) (err error) {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	// Register policy cells before replay can retire their persisted revisions.
 	if err := b.seedInactiveActivityInventory(ctx); err != nil {
 		return fmt.Errorf("failed to seed cleanup policy inventory: %w", err)
+	}
+	if err := b.seedCleanupTopologyGuilds(ctx); err != nil {
+		return fmt.Errorf("failed to seed cleanup topology inventory: %w", err)
+	}
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 	if b.sessionOpenFn != nil {
 		if err := b.sessionOpenFn(ctx); err != nil {
@@ -766,6 +789,9 @@ func (b *Bot) loadPersistentData() error {
 		if ch == nil || !ch.Enabled {
 			continue
 		}
+		if _, open := b.captureCleanupTopology(ch.GuildID + ":" + ch.ChannelID); !open {
+			continue
+		}
 		normalizedMode, err := normalizePersistedCleanupConfig(ch.Option, ch.Interval)
 		if err != nil {
 			if strings.EqualFold(strings.TrimSpace(ch.Option), CleanupModeTimer) && ch.Interval > models.TimerCleanupMaximumIntervalSeconds {
@@ -814,9 +840,17 @@ func (b *Bot) loadPersistentData() error {
 		}
 
 		// Only the legacy nil-fence fixtures reach this inline inactive lookup.
-		channel, err := b.lookupCleanupChannelTarget(ch.ChannelID)
+		topology, open := b.captureCleanupTopology(fmt.Sprintf("%s:%s", ch.GuildID, ch.ChannelID))
+		if !open {
+			continue
+		}
+		validation := inactiveCleanupInstallValidation{ctx: ctx, topology: topology}
+		channel, err := b.lookupInactiveStartupCleanupChannelTarget(ctx, ch.ChannelID)
 		if interrupted := persistentDataLoadInterrupted(ctx); interrupted != nil {
 			return interrupted
+		}
+		if !b.inactiveCleanupValidationCurrent(validation) {
+			continue
 		}
 		if err != nil {
 			if isTerminalChannelLookupError(err) {
@@ -853,7 +887,7 @@ func (b *Bot) loadPersistentData() error {
 			b.launchInactiveStartupRestoreSnapshot(ch.GuildID, ch.ChannelID, newInactiveStartupRestoreSnapshot(ch))
 			continue
 		}
-		if matches && b.restoreInactiveCleanupRuntimeIfMissingForPolicy(ctx, channel, config.Interval, config.LastActivity, config.ConfigGeneration, config.PolicyRevision) {
+		if matches && b.restoreInactiveCleanupRuntimeIfMissingWithValidation(ctx, validation, channel, config.Interval, config.LastActivity, config.ConfigGeneration, config.PolicyRevision) {
 			logger.Info("Channel loaded: %s (ID: %s), mode: %s, interval: %s", channel.Name, ch.ChannelID, normalizedMode, formatIntervalForLog(ch.Interval))
 		}
 	}
@@ -1211,7 +1245,7 @@ func (b *Bot) handleMessageCreateActivityHandle(handle *messageCreateHandle) boo
 					logger.Error("Failed to update last activity: %v", err)
 				}
 			case CleanupModeTimer:
-				b.enqueueGuardedTimerExpiry(guildID, channelID, handle.messageID, models.MessageExpirySourceUserMessage, config.Interval, config.ConfigGeneration)
+				b.enqueueGuardedTimerExpiry(guildID, channelID, handle.messageID, models.MessageExpirySourceUserMessage, config.Interval, config.ConfigGeneration, config.PolicyRevision)
 			}
 		}
 	}
@@ -5021,18 +5055,7 @@ func (b *Bot) ensureMessageExpiryIfTimerConfigMatches(expiry *models.MessageExpi
 	return b.db.EnsureMessageExpiryIfTimerConfigMatches(expiry, expectedInterval, expectedConfigGeneration)
 }
 
-func (b *Bot) upsertMessageExpiry(expiry *models.MessageExpiry) error {
-	if b.upsertMessageExpiryFn != nil {
-		return b.upsertMessageExpiryFn(expiry)
-	}
-	if b.db == nil {
-		return fmt.Errorf("database is unavailable")
-	}
-
-	return b.db.UpsertMessageExpiry(expiry)
-}
-
-func (b *Bot) enqueueGuardedTimerExpiry(guildID, channelID, messageID, source string, interval int, configGeneration int64) {
+func (b *Bot) enqueueGuardedTimerExpiry(guildID, channelID, messageID, source string, interval int, configGeneration, policyRevision int64) {
 	createdAt, err := messageSnowflakeTimestamp(messageID)
 	if err != nil {
 		logger.Warn("Skipping timer expiry enqueue for message %s in channel %s due to invalid snowflake timestamp: %v", messageID, channelID, err)
@@ -5053,7 +5076,13 @@ func (b *Bot) enqueueGuardedTimerExpiry(guildID, channelID, messageID, source st
 		AvailableAt:      expiresAt,
 		ConfigGeneration: expectedGeneration,
 	}
-	changed, err := b.ensureMessageExpiryIfTimerConfigMatches(expiry, interval, expectedGeneration)
+	var changed bool
+	if b.db != nil {
+		// Generations restart when a retired channel policy is recreated.
+		changed, err = b.db.EnsureMessageExpiryIfTimerPolicyMatches(b.backgroundContext(), expiry, interval, expectedGeneration, policyRevision)
+	} else {
+		changed, err = b.ensureMessageExpiryIfTimerConfigMatches(expiry, interval, expectedGeneration)
+	}
 	if err != nil {
 		logger.Error("Failed to enqueue timer expiry for message %s in channel %s: %v", messageID, channelID, err)
 		b.launchTimerStartupRestore(guildID, channelID, 0)
@@ -5082,6 +5111,14 @@ func (b *Bot) scanExistingTimerMessagesForConfigTarget(channel cleanupChannelTar
 }
 
 func (b *Bot) scanTimerRecoveryMessages(ctx context.Context, channel cleanupChannelTarget, config *models.Channel, deleteOverdue bool, scope timerQueueRecoveryScope) error {
+	topology, open := b.captureCleanupTopology(channel.taskKey())
+	if !open {
+		return context.Canceled
+	}
+	return b.scanTimerRecoveryMessagesWithTopology(ctx, channel, config, deleteOverdue, scope, topology)
+}
+
+func (b *Bot) scanTimerRecoveryMessagesWithTopology(ctx context.Context, channel cleanupChannelTarget, config *models.Channel, deleteOverdue bool, scope timerQueueRecoveryScope, topology cleanupTopologyWitness) error {
 	if config == nil || !config.Enabled {
 		return nil
 	}
@@ -5103,26 +5140,41 @@ func (b *Bot) scanTimerRecoveryMessages(ctx context.Context, channel cleanupChan
 	if scope.isScoped() {
 		generation = scope.configGeneration
 	}
-	validateConfig := func() (bool, error) {
+	checkTopology := func() (bool, error) {
 		if err := ctx.Err(); err != nil {
 			return false, err
 		}
+		if !b.cleanupTopologyMatches(topology) {
+			return false, context.Canceled
+		}
+		return true, nil
+	}
+	validateConfig := func() (bool, error) {
+		if ok, err := checkTopology(); !ok {
+			return false, err
+		}
 		matches, err := b.validateExpectedTimerCleanupConfigForBackfill(ctx, config.GuildID, config.ChannelID, snapshotInterval, generation, config.PolicyRevision, scope)
-		if ctx.Err() != nil {
-			return false, ctx.Err()
+		if ok, contextErr := checkTopology(); !ok {
+			return false, contextErr
 		}
 		return matches, err
 	}
 	deleteDispatch := &cleanupMessageDispatch{ctx: ctx, checkPolicy: validateConfig}
-	var historyDispatch *cleanupMessageDispatch
-	if scope.isScoped() {
-		historyDispatch = deleteDispatch
+	historyDispatch := deleteDispatch
+	if !scope.isScoped() {
+		historyDispatch = &cleanupMessageDispatch{ctx: ctx, checkPolicy: checkTopology}
 	}
 
 	for {
+		if ok, err := checkTopology(); !ok {
+			return err
+		}
 		messages, err := b.fetchChannelMessagesPageWithDispatch(historyDispatch, channel, beforeID)
 		if err != nil {
 			return fmt.Errorf("failed to fetch timer channel messages while scanning existing timer messages: %w", err)
+		}
+		if ok, err := checkTopology(); !ok {
+			return err
 		}
 		if len(messages) == 0 {
 			return nil
@@ -5170,6 +5222,9 @@ func (b *Bot) scanTimerRecoveryMessages(ctx context.Context, channel cleanupChan
 						source = models.MessageExpirySourceBotFollowup
 					}
 				}
+				if ok, err := checkTopology(); !ok {
+					return err
+				}
 				if _, err := b.ensureTimerRecoveryExpiry(ctx, &models.MessageExpiry{
 					GuildID:          config.GuildID,
 					ChannelID:        config.ChannelID,
@@ -5206,6 +5261,9 @@ func (b *Bot) scanTimerRecoveryMessages(ctx context.Context, channel cleanupChan
 }
 
 func (b *Bot) ensureTimerRecoveryExpiry(ctx context.Context, expiry *models.MessageExpiry, interval int, scope timerQueueRecoveryScope) (bool, error) {
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
 	if !scope.isScoped() {
 		return b.ensureMessageExpiryIfTimerConfigMatches(expiry, interval, expiry.ConfigGeneration)
 	}
@@ -5498,23 +5556,23 @@ func (b *Bot) updateInactiveLastActivityIfCurrent(guildID, channelID string, las
 	return b.db.UpdateLastActivityIfInactiveAndEnabled(guildID, channelID, lastActivity)
 }
 
-func (b *Bot) replaceChannelConfig(ctx context.Context, config *models.ChannelConfig, now time.Time) error {
+func (b *Bot) replaceChannelConfig(ctx context.Context, config *models.ChannelConfig, now time.Time, version database.CleanupTopologyVersion) error {
 	if b.replaceChannelConfigFn != nil {
 		return b.replaceChannelConfigFn(config, now)
 	}
 
-	return b.db.ReplaceChannelConfig(ctx, config, now)
+	return b.db.ReplaceChannelConfig(ctx, config, now, version)
 }
 
-func (b *Bot) replaceTimerConfigAndRequeueMessageExpiries(ctx context.Context, config *models.ChannelConfig) error {
+func (b *Bot) replaceTimerConfigAndRequeueMessageExpiries(ctx context.Context, config *models.ChannelConfig, version database.CleanupTopologyVersion) error {
 	if b.replaceTimerConfigAndRequeueMessageExpiriesFn != nil {
 		return b.replaceTimerConfigAndRequeueMessageExpiriesFn(config)
 	}
 	if b.db != nil {
-		return b.db.ReplaceTimerConfigAndRequeueMessageExpiries(ctx, config)
+		return b.db.ReplaceTimerConfigAndRequeueMessageExpiries(ctx, config, version)
 	}
 	now := time.Now().UTC()
-	if err := b.replaceChannelConfig(ctx, config, now); err != nil {
+	if err := b.replaceChannelConfig(ctx, config, now, version); err != nil {
 		return err
 	}
 
@@ -5555,15 +5613,15 @@ func (b *Bot) removeChannelConfigAndInvalidateMessageExpiries(guildID, channelID
 	return nil
 }
 
-func (b *Bot) removeChannelConfigIfGenerationMatches(guildID, channelID string, expectedConfigGeneration int64) (bool, error) {
-	if b.removeChannelConfigIfGenerationMatchesFn != nil {
-		return b.removeChannelConfigIfGenerationMatchesFn(guildID, channelID, expectedConfigGeneration)
+func (b *Bot) removeChannelConfigIfVersionMatches(guildID, channelID string, expectedConfigGeneration, expectedPolicyRevision int64) (bool, error) {
+	if b.removeChannelConfigIfVersionMatchesFn != nil {
+		return b.removeChannelConfigIfVersionMatchesFn(guildID, channelID, expectedConfigGeneration, expectedPolicyRevision)
 	}
 	if b.db == nil {
 		return false, nil
 	}
 
-	return b.db.RemoveChannelConfigIfGenerationMatches(guildID, channelID, expectedConfigGeneration)
+	return b.db.RemoveChannelConfigIfVersionMatches(guildID, channelID, expectedConfigGeneration, expectedPolicyRevision)
 }
 
 func (b *Bot) removeTimerConfigIfMatchesAndInvalidateMessageExpiries(guildID, channelID string, expectedInterval int, expectedConfigGeneration int64) (bool, error) {
@@ -5766,7 +5824,7 @@ func (b *Bot) enqueueTimerExpiryForFollowupHandle(handle commandInteractionHandl
 		return
 	}
 
-	b.enqueueGuardedTimerExpiry(guildID, channelID, messageID(message), models.MessageExpirySourceBotFollowup, config.Interval, config.ConfigGeneration)
+	b.enqueueGuardedTimerExpiry(guildID, channelID, messageID(message), models.MessageExpirySourceBotFollowup, config.Interval, config.ConfigGeneration, config.PolicyRevision)
 }
 
 func (b *Bot) registerGlobalCommands(applicationID string, commands []commandSpec) ([]registeredCommand, error) {
@@ -5852,57 +5910,55 @@ func (b *Bot) launchInactiveStartupRestoreWithGeneration(guildID, channelID stri
 
 func (b *Bot) launchInactiveStartupRestoreSnapshot(guildID, channelID string, snapshot inactiveStartupRestoreSnapshot) {
 	taskKey := fmt.Sprintf("%s:%s", guildID, channelID)
-	if !b.tryBeginInactiveStartupRestore(taskKey, snapshot) {
-		logger.Debug("Coalescing inactive cleanup startup restore launch for channel %s", channelID)
-		return
+	if attempt := b.tryBeginInactiveStartupRestore(taskKey, snapshot); attempt != nil {
+		b.startInactiveStartupRestore(attempt, false)
 	}
-
-	b.startInactiveStartupRestore(taskKey, guildID, channelID, snapshot)
 }
 
-func (b *Bot) startInactiveStartupRestore(taskKey, guildID, channelID string, snapshot inactiveStartupRestoreSnapshot) {
+func (b *Bot) startInactiveStartupRestore(attempt *inactiveStartupRestoreAttempt, revalidate bool) {
+	validation := inactiveCleanupInstallValidation{ctx: attempt.ctx, topology: attempt.topology, startup: attempt}
+	scope := attempt.topology.scope
+	snapshot := attempt.inactiveStartupRestoreSnapshot
+	run := func() {
+		defer b.completeInactiveStartupRestore(attempt)
+		if !b.inactiveCleanupValidationCurrent(validation) ||
+			revalidate && !b.shouldStartInactiveStartupRestoreSnapshot(validation, snapshot) {
+			return
+		}
+		if b.launchInactiveStartupRestoreFn != nil {
+			b.launchInactiveStartupRestoreFn(scope.guildID, scope.channelID, snapshot.interval, snapshot.lastActivity)
+			return
+		}
+		if snapshot.observedDenial != nil && !b.recordInactiveStartupDenial(attempt.ctx, snapshot.observedDenial) {
+			return
+		}
+		b.runInactiveStartupRestoreWithValidation(validation, snapshot)
+	}
 	if b.launchInactiveStartupRestoreFn != nil {
-		b.launchInactiveStartupRestoreFn(guildID, channelID, snapshot.interval, snapshot.lastActivity)
-		b.completeInactiveStartupRestore(taskKey, guildID, channelID)
-		return
-	}
-
-	restoreCtx := b.activeInactiveStartupRestoreContext(taskKey)
-	if !b.goBackground("inactive_startup_restore", func() {
-		defer b.completeInactiveStartupRestore(taskKey, guildID, channelID)
-		if restoreCtx.Err() != nil {
-			return
-		}
-		if snapshot.observedDenial != nil && !b.recordInactiveStartupDenial(restoreCtx, snapshot.observedDenial) {
-			return
-		}
-		b.runInactiveStartupRestoreSnapshot(restoreCtx, guildID, channelID, snapshot)
-	}) {
-		b.completeInactiveStartupRestore(taskKey, guildID, channelID)
+		run()
+	} else if !b.goBackground("inactive_startup_restore", run) {
+		b.completeInactiveStartupRestore(attempt)
 	}
 }
 
-func (b *Bot) activeInactiveStartupRestoreContext(taskKey string) context.Context {
+func (b *Bot) newInactiveStartupRestoreAttempt(taskKey string, topology cleanupTopologyWitness, snapshot inactiveStartupRestoreSnapshot) *inactiveStartupRestoreAttempt {
+	ctx, cancel := context.WithCancel(b.backgroundContext())
+	return &inactiveStartupRestoreAttempt{
+		inactiveStartupRestoreSnapshot: snapshot,
+		taskKey:                        taskKey,
+		ctx:                            ctx,
+		cancel:                         cancel,
+		topology:                       topology,
+	}
+}
+
+// The caller holds cleanupTasksMux. Supersession invalidates the exact
+// attempt before its context is canceled, which happens outside both locks.
+func (b *Bot) isInactiveStartupRestoreCurrentLocked(attempt *inactiveStartupRestoreAttempt) bool {
 	b.inactiveStartupRestoresMux.Lock()
 	defer b.inactiveStartupRestoresMux.Unlock()
-
-	if state := b.inactiveStartupRestores[taskKey]; state != nil && state.activeCtx != nil {
-		return state.activeCtx
-	}
-	return b.backgroundContext()
-}
-
-func (s *inactiveStartupRestoreState) activate(parent context.Context, snapshot inactiveStartupRestoreSnapshot) {
-	s.endActive()
-	s.active = snapshot
-	s.pending = nil
-	s.activeCtx, s.supersedeActive = context.WithCancel(parent)
-}
-
-func (s *inactiveStartupRestoreState) endActive() {
-	if s.supersedeActive != nil {
-		s.supersedeActive()
-	}
+	state := b.inactiveStartupRestores[attempt.taskKey]
+	return state != nil && state.active == attempt && !state.superseded
 }
 
 func (b *Bot) endInactiveStartupRestoreIfConfigMovedOn(taskKey, guildID, channelID string) {
@@ -5912,121 +5968,127 @@ func (b *Bot) endInactiveStartupRestoreIfConfigMovedOn(taskKey, guildID, channel
 
 	b.inactiveStartupRestoresMux.Lock()
 	state := b.inactiveStartupRestores[taskKey]
-	if state == nil || state.activeCtx == nil {
+	if state == nil || state.active == nil || state.superseded {
 		b.inactiveStartupRestoresMux.Unlock()
 		return
 	}
-	snapshot, observedCtx := state.active, state.activeCtx
+	attempt := state.active
 	b.inactiveStartupRestoresMux.Unlock()
 
-	_, stillCurrent, err := b.currentInactiveSnapshotConfigForPolicy(observedCtx, guildID, channelID, snapshot.interval, snapshot.lastActivity, snapshot.generation, snapshot.policyRevision)
+	_, stillCurrent, err := b.currentInactiveSnapshotConfigForPolicy(attempt.ctx, guildID, channelID, attempt.interval, attempt.lastActivity, attempt.generation, attempt.policyRevision)
 	if err != nil || stillCurrent {
 		return
 	}
 
+	b.cleanupTasksMux.RLock()
 	b.inactiveStartupRestoresMux.Lock()
-	defer b.inactiveStartupRestoresMux.Unlock()
-	if state := b.inactiveStartupRestores[taskKey]; state != nil && state.activeCtx == observedCtx {
-		state.endActive()
+	current := b.inactiveStartupRestores[taskKey]
+	ownsAttempt := current != nil && current.active == attempt
+	if ownsAttempt {
+		current.superseded = true
+	}
+	b.inactiveStartupRestoresMux.Unlock()
+	b.cleanupTasksMux.RUnlock()
+	if ownsAttempt {
+		attempt.cancel()
 	}
 }
 
-func (b *Bot) tryBeginInactiveStartupRestore(taskKey string, snapshot inactiveStartupRestoreSnapshot) bool {
-	b.inactiveStartupRestoresMux.Lock()
-	defer b.inactiveStartupRestoresMux.Unlock()
-
-	if b.inactiveStartupRestores == nil {
-		b.inactiveStartupRestores = make(map[string]*inactiveStartupRestoreState)
-	}
-	state, exists := b.inactiveStartupRestores[taskKey]
-	if !exists {
-		state = &inactiveStartupRestoreState{}
-		state.activate(b.backgroundContext(), snapshot)
-		b.inactiveStartupRestores[taskKey] = state
-		return true
-	}
-	if state.active.equal(snapshot) {
-		return false
-	}
-	if state.pending != nil {
-		if state.pending.equal(snapshot) || !snapshot.supersedes(*state.pending) {
-			return false
-		}
-	} else if !snapshot.supersedes(state.active) {
-		return false
-	}
-
-	pending := snapshot
-	state.pending = &pending
-	state.endActive()
-	return false
-}
-
-func (b *Bot) completeInactiveStartupRestore(taskKey, guildID, channelID string) {
-	for {
-		nextSnapshot := b.finishInactiveStartupRestore(taskKey)
-		if nextSnapshot == nil {
-			return
-		}
-		if !b.shouldStartInactiveStartupRestoreSnapshot(taskKey, guildID, channelID, *nextSnapshot) {
-			continue
-		}
-
-		b.startInactiveStartupRestore(taskKey, guildID, channelID, *nextSnapshot)
-		return
-	}
-}
-
-func (b *Bot) finishInactiveStartupRestore(taskKey string) *inactiveStartupRestoreSnapshot {
-	b.inactiveStartupRestoresMux.Lock()
-	defer b.inactiveStartupRestoresMux.Unlock()
-
-	state, exists := b.inactiveStartupRestores[taskKey]
-	if !exists {
+func (b *Bot) tryBeginInactiveStartupRestore(taskKey string, snapshot inactiveStartupRestoreSnapshot) *inactiveStartupRestoreAttempt {
+	b.cleanupTasksMux.RLock()
+	topology, open := b.captureCleanupTopology(taskKey)
+	if !open || b.backgroundContext().Err() != nil {
+		b.cleanupTasksMux.RUnlock()
 		return nil
 	}
-	if state.pending != nil {
-		nextSnapshot := *state.pending
-		state.activate(b.backgroundContext(), nextSnapshot)
-		return &nextSnapshot
+	b.inactiveStartupRestoresMux.Lock()
+	state := b.inactiveStartupRestores[taskKey]
+	var attempt *inactiveStartupRestoreAttempt
+	var cancel context.CancelFunc
+	if state == nil {
+		attempt = b.newInactiveStartupRestoreAttempt(taskKey, topology, snapshot)
+		if b.inactiveStartupRestores == nil {
+			b.inactiveStartupRestores = make(map[string]*inactiveStartupRestoreState)
+		}
+		b.inactiveStartupRestores[taskKey] = &inactiveStartupRestoreState{active: attempt}
+	} else if !state.active.equal(snapshot) &&
+		(state.pending == nil && snapshot.supersedes(state.active.inactiveStartupRestoreSnapshot) ||
+			state.pending != nil && snapshot.supersedes(*state.pending)) {
+		state.pending = &snapshot
+		state.superseded = true
+		cancel = state.active.cancel
 	}
-
-	state.endActive()
-	delete(b.inactiveStartupRestores, taskKey)
-	return nil
+	b.inactiveStartupRestoresMux.Unlock()
+	b.cleanupTasksMux.RUnlock()
+	if cancel != nil {
+		cancel()
+	}
+	return attempt
 }
 
-func (b *Bot) shouldStartInactiveStartupRestoreSnapshot(taskKey, guildID, channelID string, snapshot inactiveStartupRestoreSnapshot) bool {
+func (b *Bot) completeInactiveStartupRestore(attempt *inactiveStartupRestoreAttempt) {
+	if next := b.finishInactiveStartupRestore(attempt); next != nil {
+		b.startInactiveStartupRestore(next, true)
+	}
+}
+
+func (b *Bot) finishInactiveStartupRestore(attempt *inactiveStartupRestoreAttempt) *inactiveStartupRestoreAttempt {
 	b.cleanupTasksMux.RLock()
-	currentTask, exists := b.cleanupTasks[taskKey]
-	b.cleanupTasksMux.RUnlock()
-	if exists && currentTask.Mode == CleanupModeInactive {
-		if !shouldReplaceInactiveTask(currentTask, snapshot.interval, snapshot.lastActivity, snapshot.generation, snapshot.policyRevision) {
-			logger.Debug("Skipping inactive cleanup startup restore launch for channel %s because equal or fresher inactive runtime already exists", channelID)
-			return false
+	b.inactiveStartupRestoresMux.Lock()
+	state := b.inactiveStartupRestores[attempt.taskKey]
+	var next *inactiveStartupRestoreAttempt
+	if state != nil && state.active == attempt {
+		if state.pending == nil || b.backgroundContext().Err() != nil {
+			delete(b.inactiveStartupRestores, attempt.taskKey)
+		} else if b.cleanupTopologyMatches(attempt.topology) {
+			next = b.newInactiveStartupRestoreAttempt(attempt.taskKey, attempt.topology, *state.pending)
+			b.inactiveStartupRestores[attempt.taskKey] = &inactiveStartupRestoreState{active: next}
 		}
 	}
-	ctx := b.activeInactiveStartupRestoreContext(taskKey)
-	if ctx.Err() != nil {
+	b.inactiveStartupRestoresMux.Unlock()
+	b.cleanupTasksMux.RUnlock()
+	attempt.cancel()
+	return next
+}
+
+// Called with cleanupTasksMux held at removal publication. Detach old
+// attempts before canceling so even a late completion cannot own the lane.
+func (b *Bot) detachStaleInactiveStartupRestoresLocked() []context.CancelFunc {
+	b.inactiveStartupRestoresMux.Lock()
+	defer b.inactiveStartupRestoresMux.Unlock()
+	var cancellations []context.CancelFunc
+	for key, state := range b.inactiveStartupRestores {
+		if !b.cleanupTopologyMatches(state.active.topology) {
+			cancellations = append(cancellations, state.active.cancel)
+			delete(b.inactiveStartupRestores, key)
+		}
+	}
+	return cancellations
+}
+
+func (b *Bot) shouldStartInactiveStartupRestoreSnapshot(validation inactiveCleanupInstallValidation, snapshot inactiveStartupRestoreSnapshot) bool {
+	scope := validation.topology.scope
+	currentTask := b.currentCleanupTask(validation.startup.taskKey)
+	if currentTask != nil && currentTask.Mode == CleanupModeInactive &&
+		!shouldReplaceInactiveTask(currentTask, snapshot.interval, snapshot.lastActivity, snapshot.generation, snapshot.policyRevision) {
+		logger.Debug("Skipping inactive cleanup startup restore launch for channel %s because equal or fresher inactive runtime already exists", scope.channelID)
 		return false
 	}
 	if b.getInactiveCleanupChannelConfigFn == nil && b.getChannelConfigFn == nil && b.db == nil {
-		return true
+		return b.inactiveCleanupValidationCurrent(validation)
 	}
 
-	_, matches, err := b.currentInactiveSnapshotConfigForPolicy(ctx, guildID, channelID, snapshot.interval, snapshot.lastActivity, snapshot.generation, snapshot.policyRevision)
-	if ctx.Err() != nil {
+	_, matches, err := b.currentInactiveSnapshotConfigForPolicy(validation.ctx, scope.guildID, scope.channelID, snapshot.interval, snapshot.lastActivity, snapshot.generation, snapshot.policyRevision)
+	if !b.inactiveCleanupValidationCurrent(validation) {
 		return false
 	}
 	if err != nil {
 		return true
 	}
 	if !matches {
-		logger.Debug("Skipping inactive cleanup startup restore launch for channel %s because live config no longer matches startup snapshot", channelID)
-		return false
+		logger.Debug("Skipping inactive cleanup startup restore launch for channel %s because live config no longer matches startup snapshot", scope.channelID)
 	}
-
-	return true
+	return matches
 }
 
 func (b *Bot) inactiveRuntimeSatisfiesSnapshot(taskKey string, config *models.Channel) bool {
@@ -6043,15 +6105,24 @@ func (b *Bot) runInactiveStartupRestore(ctx context.Context, guildID, channelID 
 }
 
 func (b *Bot) runInactiveStartupRestoreSnapshot(ctx context.Context, guildID, channelID string, snapshot inactiveStartupRestoreSnapshot) {
+	topology, open := b.captureCleanupTopology(fmt.Sprintf("%s:%s", guildID, channelID))
+	if open {
+		b.runInactiveStartupRestoreWithValidation(inactiveCleanupInstallValidation{ctx: ctx, topology: topology}, snapshot)
+	}
+}
+
+func (b *Bot) runInactiveStartupRestoreWithValidation(validation inactiveCleanupInstallValidation, snapshot inactiveStartupRestoreSnapshot) {
 	if snapshot.lastActivity == nil {
-		b.armSuspendedInactiveCleanupFromMissedActivitySnapshot(ctx, guildID, channelID, snapshot)
+		b.armSuspendedInactiveCleanupFromMissedActivityWithValidation(validation, snapshot)
 		return
 	}
 
+	ctx := validation.ctx
+	guildID, channelID := validation.topology.scope.guildID, validation.topology.scope.channelID
 	failures := 0
 	taskKey := fmt.Sprintf("%s:%s", guildID, channelID)
 
-	for ctx.Err() == nil {
+	for b.inactiveCleanupValidationCurrent(validation) {
 		config, matches, err := b.currentInactiveSnapshotConfigForPolicy(ctx, guildID, channelID, snapshot.interval, snapshot.lastActivity, snapshot.generation, snapshot.policyRevision)
 		if err != nil {
 			delay := computeTimerRetryDelay(failures)
@@ -6092,7 +6163,7 @@ func (b *Bot) runInactiveStartupRestoreSnapshot(ctx context.Context, guildID, ch
 			}
 		}
 
-		if config.PermissionSuspendedAt != nil || ctx.Err() != nil {
+		if config.PermissionSuspendedAt != nil || !b.inactiveCleanupValidationCurrent(validation) {
 			return
 		}
 		if config.DeniedRetryAt != nil {
@@ -6114,7 +6185,7 @@ func (b *Bot) runInactiveStartupRestoreSnapshot(ctx context.Context, guildID, ch
 		}
 		if err != nil {
 			target := cleanupChannelTarget{GuildID: guildID, ID: channelID, Name: channelID}
-			if ctx.Err() != nil || b.handoffTerminalInactiveCleanupRound(target, &observed, err) {
+			if !b.inactiveCleanupValidationCurrent(validation) || b.handoffTerminalInactiveCleanupRound(target, &observed, err) {
 				return
 			}
 			failure := classifyInactiveCleanupRequestFailure(err)
@@ -6140,6 +6211,9 @@ func (b *Bot) runInactiveStartupRestoreSnapshot(ctx context.Context, guildID, ch
 					return
 				}
 
+				if !b.inactiveCleanupValidationCurrent(validation) {
+					return
+				}
 				retired, retireErr := b.retirePersistedInactiveCleanupConfigWithGeneration(guildID, channelID, config.Interval, config.LastActivity, config.ConfigGeneration)
 				if retireErr != nil {
 					delay := computeTimerRetryDelay(failures)
@@ -6169,11 +6243,14 @@ func (b *Bot) runInactiveStartupRestoreSnapshot(ctx context.Context, guildID, ch
 			continue
 		}
 
-		if ctx.Err() != nil {
+		if !b.inactiveCleanupValidationCurrent(validation) {
 			return
 		}
 		if b.afterInactiveStartupLookupFn != nil {
 			b.afterInactiveStartupLookupFn(guildID, channelID, channel.discordChannel())
+		}
+		if !b.inactiveCleanupValidationCurrent(validation) {
+			return
 		}
 
 		config, matches, err = b.currentInactiveSnapshotConfigForPolicy(ctx, guildID, channelID, snapshot.interval, snapshot.lastActivity, snapshot.generation, snapshot.policyRevision)
@@ -6191,14 +6268,14 @@ func (b *Bot) runInactiveStartupRestoreSnapshot(ctx context.Context, guildID, ch
 			return
 		}
 
-		if ctx.Err() != nil || config.PermissionSuspendedAt != nil {
+		if !b.inactiveCleanupValidationCurrent(validation) || config.PermissionSuspendedAt != nil {
 			return
 		}
 		if config.DeniedRetryAt != nil && config.DeniedRetryAt.After(b.cleanupNow()) {
 			continue
 		}
 		if observedInactiveTask != nil {
-			started, restartErr := b.restartInactiveCleanupRuntimeForPolicy(ctx, channel, config.Interval, config.LastActivity, config.ConfigGeneration, config.PolicyRevision, observedInactiveTask)
+			started, restartErr := b.restartInactiveCleanupRuntimeWithValidation(validation, channel, config.Interval, config.LastActivity, config.ConfigGeneration, config.PolicyRevision, observedInactiveTask)
 			if restartErr != nil {
 				delay := computeTimerRetryDelay(failures)
 				failures++
@@ -6214,11 +6291,11 @@ func (b *Bot) runInactiveStartupRestoreSnapshot(ctx context.Context, guildID, ch
 			}
 		}
 
-		if ctx.Err() != nil {
+		if b.restoreInactiveCleanupRuntimeIfMissingWithValidation(b.backgroundContext(), validation, channel, config.Interval, config.LastActivity, config.ConfigGeneration, config.PolicyRevision) {
+			logger.Info("Restored inactive cleanup task for channel %s", channel.Name)
 			return
 		}
-		if b.restoreInactiveCleanupRuntimeIfMissingForPolicy(b.backgroundContext(), channel, config.Interval, config.LastActivity, config.ConfigGeneration, config.PolicyRevision) {
-			logger.Info("Restored inactive cleanup task for channel %s", channel.Name)
+		if !b.inactiveCleanupValidationCurrent(validation) {
 			return
 		}
 
@@ -6284,6 +6361,15 @@ func (b *Bot) armSuspendedInactiveCleanupFromMissedActivity(ctx context.Context,
 }
 
 func (b *Bot) armSuspendedInactiveCleanupFromMissedActivitySnapshot(ctx context.Context, guildID, channelID string, snapshot inactiveStartupRestoreSnapshot) {
+	topology, open := b.captureCleanupTopology(fmt.Sprintf("%s:%s", guildID, channelID))
+	if open {
+		b.armSuspendedInactiveCleanupFromMissedActivityWithValidation(inactiveCleanupInstallValidation{ctx: ctx, topology: topology}, snapshot)
+	}
+}
+
+func (b *Bot) armSuspendedInactiveCleanupFromMissedActivityWithValidation(validation inactiveCleanupInstallValidation, snapshot inactiveStartupRestoreSnapshot) {
+	ctx := validation.ctx
+	guildID, channelID := validation.topology.scope.guildID, validation.topology.scope.channelID
 	channel := cleanupChannelTarget{GuildID: guildID, ID: channelID, Name: channelID}
 	failures := 0
 	waitBeforeRetry := func() bool {
@@ -6292,11 +6378,7 @@ func (b *Bot) armSuspendedInactiveCleanupFromMissedActivitySnapshot(ctx context.
 		return b.waitForCleanupDelay(ctx, delay)
 	}
 
-	for {
-		if ctx.Err() != nil {
-			return
-		}
-
+	for b.inactiveCleanupValidationCurrent(validation) {
 		if b.inactiveActivity != nil && !b.waitForCleanupTaskStopResolution(ctx, channel.taskKey(), nil) {
 			return
 		}
@@ -6308,7 +6390,7 @@ func (b *Bot) armSuspendedInactiveCleanupFromMissedActivitySnapshot(ctx context.
 			}
 			continue
 		}
-		if ctx.Err() != nil || !matches || config.PermissionSuspendedAt != nil {
+		if !matches || config.PermissionSuspendedAt != nil || !b.inactiveCleanupValidationCurrent(validation) {
 			return
 		}
 		if config.DeniedRetryAt != nil {
@@ -6322,7 +6404,7 @@ func (b *Bot) armSuspendedInactiveCleanupFromMissedActivitySnapshot(ctx context.
 		snapshot.policyRevision = config.PolicyRevision
 		stillCurrent := func() (bool, error) {
 			current, matches, err := b.currentInactiveSnapshotConfigForPolicy(ctx, guildID, channelID, snapshot.interval, nil, snapshot.generation, snapshot.policyRevision)
-			if err != nil || !matches || ctx.Err() != nil || current.PolicyRevision != config.PolicyRevision {
+			if err != nil || !matches || !b.inactiveCleanupValidationCurrent(validation) || current.PolicyRevision != config.PolicyRevision {
 				return false, err
 			}
 			if current.PermissionSuspendedAt != nil || current.DeniedAttempts != config.DeniedAttempts {
@@ -6348,6 +6430,9 @@ func (b *Bot) armSuspendedInactiveCleanupFromMissedActivitySnapshot(ctx context.
 				if b.cleanupStopInProgress(channel.taskKey()) {
 					return false, errInactiveCleanupStopOverlap
 				}
+				if !b.inactiveCleanupValidationCurrent(validation) {
+					return false, nil
+				}
 				err = b.checkInactiveCleanupRoundPolicy(current, scope)
 				return err == nil, err
 			})
@@ -6358,7 +6443,7 @@ func (b *Bot) armSuspendedInactiveCleanupFromMissedActivitySnapshot(ctx context.
 			// Nil-fence staging fixtures use the unscoped history seam.
 			missedActivity, err = b.newestHumanActivityInChannel(ctx, channel, nil, nil, stillCurrent)
 		}
-		if ctx.Err() != nil || b.handoffTerminalInactiveCleanupRound(channel, &observed, err) {
+		if !b.inactiveCleanupValidationCurrent(validation) || b.handoffTerminalInactiveCleanupRound(channel, &observed, err) {
 			return
 		}
 		if stdErrors.Is(err, errInactiveCleanupDenialStateChanged) {
@@ -6420,7 +6505,7 @@ func (b *Bot) armSuspendedInactiveCleanupFromMissedActivitySnapshot(ctx context.
 
 func (b *Bot) launchTimerStartupRestore(guildID, channelID string, firstSweepDelay time.Duration) {
 	request := timerQueueRecoveryLaunchRequest{taskKey: fmt.Sprintf("%s:%s", guildID, channelID), guildID: guildID, channelID: channelID}
-	if b.tryBeginTimerQueueRecovery(request.taskKey, guildID, channelID) {
+	if request, admitted := b.beginTimerQueueRecovery(request); admitted {
 		b.dispatchTimerStartupRestore(request, firstSweepDelay)
 	}
 }
@@ -6432,7 +6517,7 @@ func (b *Bot) launchReactivatedTimerRestore(target cleanupChannelTarget, committ
 		channelID: target.ID,
 		scope:     timerQueueRecoveryScope{policyRevision: committed.PolicyRevision, configGeneration: committed.ConfigGeneration},
 	}
-	if b.beginTimerQueueRecovery(request) {
+	if request, admitted := b.beginTimerQueueRecovery(request); admitted {
 		b.dispatchTimerStartupRestore(request, 0)
 	}
 }
@@ -6443,19 +6528,20 @@ func (b *Bot) dispatchTimerStartupRestore(request timerQueueRecoveryLaunchReques
 		return
 	}
 
-	b.launchTimerStartupRestoreFn(request.guildID, request.channelID, firstSweepDelay)
-	for {
-		next, ok := b.finishTimerQueueRecovery(request.taskKey)
-		if !ok {
-			return
-		}
-		if next.scope.isScoped() {
-			config, err := b.getChannelConfig(next.guildID, next.channelID)
-			if err != nil || !next.scope.matches(config) || !config.Enabled || config.PermissionSuspendedAt != nil {
-				continue
+	for initial := true; request.owner != nil; initial = false {
+		ctx := request.owner.ctx
+		if b.timerQueueRecoveryContextErr(ctx, request.owner) == nil {
+			matches := true
+			if !initial && request.scope.isScoped() {
+				config, err := b.getTimerRecoveryChannelConfig(ctx, request.guildID, request.channelID, request.scope)
+				matches = err == nil && request.scope.matches(config) && config.Enabled && config.PermissionSuspendedAt == nil
+			}
+			if matches && b.timerQueueRecoveryContextErr(ctx, request.owner) == nil {
+				b.launchTimerStartupRestoreFn(request.guildID, request.channelID, firstSweepDelay)
 			}
 		}
-		b.launchTimerStartupRestoreFn(next.guildID, next.channelID, 0)
+		firstSweepDelay = 0
+		request = b.finishTimerQueueRecovery(request)
 	}
 }
 
@@ -6477,16 +6563,9 @@ func (b *Bot) launchTimerQueueRecovery(request timerQueueRecoveryLaunchRequest) 
 	b.startTimerQueueRecoveryLaunchWorkers()
 	b.startTimerQueueRecoveryDispatchWorker()
 
-	scheduled, canceled := b.tryScheduleTimerQueueRecovery(b.backgroundContext(), request)
-	if canceled {
-		b.abandonTimerQueueRecovery(request.taskKey)
-		return
+	if !b.tryScheduleTimerQueueRecovery(request) {
+		b.signalTimerQueueRecoveryDispatch()
 	}
-	if scheduled {
-		return
-	}
-
-	b.signalTimerQueueRecoveryDispatch()
 }
 
 func (b *Bot) runTimerQueueRecoveryLaunchWorker() {
@@ -6498,66 +6577,83 @@ func (b *Bot) runTimerQueueRecoveryLaunchWorker() {
 			return
 		case request := <-b.timerQueueRecoveryLaunchQueue:
 			b.signalTimerQueueRecoveryDispatch()
-			outcome := b.runTimerQueueRecoveryRequest(ctx, request)
-			select {
-			case <-ctx.Done():
+			if ctx.Err() != nil {
 				return
-			default:
+			}
+			if request.owner == nil {
+				continue
+			}
+			outcome := b.runTimerQueueRecoveryRequest(request.owner.ctx, request)
+			if ctx.Err() != nil {
+				return
 			}
 			switch outcome {
 			case timerQueueRecoveryRecheck:
 				b.rescheduleTimerQueueRecovery(request)
 			case timerQueueRecoveryRetryAfterBackoff:
-				b.requeueTimerQueueRecoveryAfterBackoff(ctx, request)
+				b.requeueTimerQueueRecoveryAfterBackoff(request)
 			case timerQueueRecoverySettled:
-				if next, ok := b.finishTimerQueueRecovery(request.taskKey); ok {
-					// A rerun takes its turn behind other queued channels.
-					b.launchTimerQueueRecovery(next)
-				}
+				b.completeTimerQueueRecovery(request)
 			}
 		}
 	}
 }
 
-func (b *Bot) tryBeginTimerQueueRecovery(taskKey, guildID, channelID string) bool {
-	return b.beginTimerQueueRecovery(timerQueueRecoveryLaunchRequest{taskKey: taskKey, guildID: guildID, channelID: channelID})
-}
-
-func (b *Bot) beginTimerQueueRecovery(request timerQueueRecoveryLaunchRequest) bool {
+func (b *Bot) beginTimerQueueRecovery(request timerQueueRecoveryLaunchRequest) (timerQueueRecoveryLaunchRequest, bool) {
+	ctx, cancel := context.WithCancel(b.backgroundContext())
+	// Publication cannot interleave witness capture and admission to the lane.
+	b.cleanupTasksMux.RLock()
+	topology, open := b.captureCleanupTopology(request.taskKey)
+	if !open || ctx.Err() != nil {
+		b.cleanupTasksMux.RUnlock()
+		cancel()
+		return timerQueueRecoveryLaunchRequest{}, false
+	}
+	request.owner = &timerQueueRecoveryOwner{ctx: ctx, cancel: cancel, topology: topology}
 	b.timerQueueRecoveriesMux.Lock()
-	defer b.timerQueueRecoveriesMux.Unlock()
-
 	if b.timerQueueRecoveries == nil {
 		b.timerQueueRecoveries = make(map[string]*timerQueueRecoveryState)
 	}
+	admitted := false
 	if state := b.timerQueueRecoveries[request.taskKey]; state != nil {
-		// Keep a real unscoped request or the newest scoped request as the single pending rerun.
-		if state.pending.taskKey == "" || !request.scope.isScoped() ||
-			state.pending.scope.isScoped() && request.scope.policyRevision >= state.pending.scope.policyRevision {
-			state.pending = request
+		// Keep a real unscoped request or the newest scoped request within the same topology.
+		pending := state.pending
+		if pending.owner == nil || pending.owner.topology != topology || !request.scope.isScoped() ||
+			pending.scope.isScoped() && request.scope.policyRevision >= pending.scope.policyRevision {
+			state.pending, request = request, pending
 		}
-		logger.Debug("Coalescing timer expiry queue recovery launch for channel %s", request.channelID)
-		return false
+	} else {
+		b.timerQueueRecoveries[request.taskKey] = &timerQueueRecoveryState{request: request}
+		admitted = true
 	}
-
-	b.timerQueueRecoveries[request.taskKey] = &timerQueueRecoveryState{request: request}
-	return true
+	b.timerQueueRecoveriesMux.Unlock()
+	b.cleanupTasksMux.RUnlock()
+	if admitted {
+		return request, true
+	}
+	// On coalescing, request is the unused or superseded pending admission.
+	if request.owner != nil {
+		request.owner.cancel()
+	}
+	return timerQueueRecoveryLaunchRequest{}, false
 }
 
-func (b *Bot) tryScheduleTimerQueueRecovery(ctx context.Context, request timerQueueRecoveryLaunchRequest) (scheduled bool, canceled bool) {
+// Only a full queue needs another dispatch signal. An obsolete reservation
+// cannot release the schedule slot of its replacement.
+func (b *Bot) tryScheduleTimerQueueRecovery(request timerQueueRecoveryLaunchRequest) bool {
 	if !b.reserveTimerQueueRecoverySchedule(request) {
-		return true, false
+		return true
 	}
-
+	if b.timerQueueRecoveryContextErr(request.owner.ctx, request.owner) != nil {
+		b.completeTimerQueueRecovery(request)
+		return true
+	}
 	select {
-	case <-ctx.Done():
-		b.releaseTimerQueueRecoverySchedule(request.taskKey)
-		return false, true
 	case b.timerQueueRecoveryLaunchQueue <- request:
-		return true, false
+		return true
 	default:
-		b.releaseTimerQueueRecoverySchedule(request.taskKey)
-		return false, false
+		b.releaseTimerQueueRecoverySchedule(request)
+		return false
 	}
 }
 
@@ -6574,16 +6670,16 @@ func (b *Bot) reserveTimerQueueRecoverySchedule(request timerQueueRecoveryLaunch
 	return true
 }
 
-func (b *Bot) releaseTimerQueueRecoverySchedule(taskKey string) {
+func (b *Bot) releaseTimerQueueRecoverySchedule(request timerQueueRecoveryLaunchRequest) bool {
 	b.timerQueueRecoveriesMux.Lock()
 	defer b.timerQueueRecoveriesMux.Unlock()
 
-	state, exists := b.timerQueueRecoveries[taskKey]
-	if !exists || state == nil {
-		return
+	state := b.timerQueueRecoveries[request.taskKey]
+	if state == nil || state.request != request {
+		return false
 	}
-
 	state.scheduled = false
+	return true
 }
 
 func (b *Bot) signalTimerQueueRecoveryDispatch() {
@@ -6611,12 +6707,7 @@ func (b *Bot) runTimerQueueRecoveryDispatchWorker() {
 					break
 				}
 
-				scheduled, canceled := b.tryScheduleTimerQueueRecovery(ctx, request)
-				if canceled {
-					b.abandonTimerQueueRecovery(request.taskKey)
-					continue
-				}
-				if !scheduled {
+				if !b.tryScheduleTimerQueueRecovery(request) {
 					break
 				}
 			}
@@ -6639,43 +6730,117 @@ func (b *Bot) nextUnscheduledTimerQueueRecovery() (timerQueueRecoveryLaunchReque
 	return timerQueueRecoveryLaunchRequest{}, false
 }
 
-func (b *Bot) finishTimerQueueRecovery(taskKey string) (timerQueueRecoveryLaunchRequest, bool) {
-	b.timerQueueRecoveriesMux.Lock()
-	defer b.timerQueueRecoveriesMux.Unlock()
-
-	state := b.timerQueueRecoveries[taskKey]
-	if state == nil {
-		return timerQueueRecoveryLaunchRequest{}, false
-	}
-	if state.supersededWhileRunning && !state.request.scope.isScoped() {
-		state.pending = state.request
-	}
-	if state.pending.taskKey != "" {
-		if state.request.scope != state.pending.scope {
-			state.attempt = timerQueueRecoveryAttempt{}
+// Replace the active lane with its independently validated pending request.
+// Only normal settlement within the same policy scope and topology carries
+// denial evidence forward; a topology replacement starts a fresh attempt.
+func (b *Bot) promoteTimerQueueRecoveryLocked(state *timerQueueRecoveryState, preserveAttempt bool) timerQueueRecoveryLaunchRequest {
+	next := state.pending
+	if next.owner == nil {
+		delete(b.timerQueueRecoveries, state.request.taskKey)
+	} else {
+		successor := &timerQueueRecoveryState{request: next}
+		if preserveAttempt && state.request.scope == next.scope && state.request.owner.topology == next.owner.topology {
+			successor.attempt = state.attempt
 		}
-		state.request = state.pending
+		b.timerQueueRecoveries[next.taskKey] = successor
+	}
+	return next
+}
+
+// Called after publishing the removal and releasing the topology locks.
+// Do not cancel by key: admission after a later activation may already have
+// queued a successor whose witness still matches.
+func (b *Bot) cancelStaleTimerTopologyRecoveries() {
+	var cancellations []context.CancelFunc
+	var promoted []timerQueueRecoveryLaunchRequest
+	b.cleanupTasksMux.RLock()
+	b.timerQueueRecoveriesMux.Lock()
+	for _, state := range b.timerQueueRecoveries {
+		if pending := state.pending; pending.owner != nil && !b.cleanupTopologyMatches(pending.owner.topology) {
+			cancellations = append(cancellations, pending.owner.cancel)
+			state.pending = timerQueueRecoveryLaunchRequest{}
+		}
+		if !b.cleanupTopologyMatches(state.request.owner.topology) {
+			cancellations = append(cancellations, state.request.owner.cancel)
+			if next := b.promoteTimerQueueRecoveryLocked(state, false); next.owner != nil {
+				promoted = append(promoted, next)
+			}
+		}
+	}
+	b.timerQueueRecoveriesMux.Unlock()
+	b.cleanupTasksMux.RUnlock()
+	for _, cancel := range cancellations {
+		cancel()
+	}
+	for _, next := range promoted {
+		b.launchTimerQueueRecovery(next)
+	}
+}
+
+func (b *Bot) finishTimerQueueRecovery(request timerQueueRecoveryLaunchRequest) timerQueueRecoveryLaunchRequest {
+	b.cleanupTasksMux.RLock()
+	b.timerQueueRecoveriesMux.Lock()
+	state := b.timerQueueRecoveries[request.taskKey]
+	if state == nil || state.request != request {
+		b.timerQueueRecoveriesMux.Unlock()
+		b.cleanupTasksMux.RUnlock()
+		return timerQueueRecoveryLaunchRequest{}
+	}
+	var discard context.CancelFunc
+	if pending := state.pending; pending.owner != nil && b.timerQueueRecoveryContextErr(pending.owner.ctx, pending.owner) != nil {
+		discard = pending.owner.cancel
 		state.pending = timerQueueRecoveryLaunchRequest{}
+	}
+	active := b.timerQueueRecoveryContextErr(request.owner.ctx, request.owner) == nil
+	var next timerQueueRecoveryLaunchRequest
+	if active && state.pending.owner == nil && state.supersededWhileRunning && !request.scope.isScoped() {
+		// Recheck this same request only when no real pending request won.
 		state.scheduled = false
 		state.failures = 0
 		state.supersededWhileRunning = false
-		return state.request, true
+		next = request
+	} else {
+		next = b.promoteTimerQueueRecoveryLocked(state, active)
 	}
+	b.timerQueueRecoveriesMux.Unlock()
+	b.cleanupTasksMux.RUnlock()
+	if next != request {
+		request.owner.cancel()
+	}
+	if discard != nil {
+		discard()
+	}
+	return next
+}
 
-	delete(b.timerQueueRecoveries, taskKey)
-	return timerQueueRecoveryLaunchRequest{}, false
+func (b *Bot) completeTimerQueueRecovery(request timerQueueRecoveryLaunchRequest) {
+	if next := b.finishTimerQueueRecovery(request); next.owner != nil {
+		// A rerun takes its turn behind other queued channels.
+		b.launchTimerQueueRecovery(next)
+	}
 }
 
 func (b *Bot) rescheduleTimerQueueRecovery(request timerQueueRecoveryLaunchRequest) {
-	b.releaseTimerQueueRecoverySchedule(request.taskKey)
-	b.launchTimerQueueRecovery(request)
+	if b.timerQueueRecoveryContextErr(request.owner.ctx, request.owner) != nil {
+		b.completeTimerQueueRecovery(request)
+		return
+	}
+	if b.releaseTimerQueueRecoverySchedule(request) {
+		b.launchTimerQueueRecovery(request)
+	}
 }
 
-func (b *Bot) requeueTimerQueueRecoveryAfterBackoff(ctx context.Context, request timerQueueRecoveryLaunchRequest) {
+func (b *Bot) requeueTimerQueueRecoveryAfterBackoff(request timerQueueRecoveryLaunchRequest) {
+	ctx := request.owner.ctx
 	waitCtx, wake := context.WithCancel(ctx)
-	delay, tracked := b.nextTimerQueueRecoveryRetryDelay(request.taskKey, wake)
+	delay, tracked := b.nextTimerQueueRecoveryRetryDelay(request, wake)
 	if !tracked {
 		wake()
+		return
+	}
+	if b.timerQueueRecoveryContextErr(ctx, request.owner) != nil {
+		wake()
+		b.completeTimerQueueRecovery(request)
 		return
 	}
 	if delay <= 0 {
@@ -6688,9 +6853,9 @@ func (b *Bot) requeueTimerQueueRecoveryAfterBackoff(ctx context.Context, request
 		defer wake()
 
 		elapsed := b.waitForCleanupDelay(waitCtx, delay)
-		b.clearTimerQueueRecoveryRetryWake(request.taskKey)
+		b.clearTimerQueueRecoveryRetryWake(request)
 		if ctx.Err() != nil || (!elapsed && waitCtx.Err() == nil) {
-			b.abandonTimerQueueRecovery(request.taskKey)
+			b.completeTimerQueueRecovery(request)
 			return
 		}
 
@@ -6698,12 +6863,13 @@ func (b *Bot) requeueTimerQueueRecoveryAfterBackoff(ctx context.Context, request
 	}()
 }
 
-func (b *Bot) nextTimerQueueRecoveryRetryDelay(taskKey string, wake context.CancelFunc) (time.Duration, bool) {
+func (b *Bot) nextTimerQueueRecoveryRetryDelay(request timerQueueRecoveryLaunchRequest, wake context.CancelFunc) (time.Duration, bool) {
+	now := b.cleanupNow()
 	b.timerQueueRecoveriesMux.Lock()
 	defer b.timerQueueRecoveriesMux.Unlock()
 
-	state, exists := b.timerQueueRecoveries[taskKey]
-	if !exists || state == nil {
+	state := b.timerQueueRecoveries[request.taskKey]
+	if state == nil || state.request != request {
 		return 0, false
 	}
 
@@ -6712,7 +6878,7 @@ func (b *Bot) nextTimerQueueRecoveryRetryDelay(taskKey string, wake context.Canc
 	}
 	if retryAt := state.attempt.retryAt; !retryAt.IsZero() {
 		state.failures = 0
-		delay := retryAt.Sub(b.cleanupNow())
+		delay := retryAt.Sub(now)
 		if delay > 0 {
 			state.wakeRetry = wake
 		}
@@ -6725,11 +6891,11 @@ func (b *Bot) nextTimerQueueRecoveryRetryDelay(taskKey string, wake context.Canc
 	return delay, true
 }
 
-func (b *Bot) clearTimerQueueRecoveryRetryWake(taskKey string) {
+func (b *Bot) clearTimerQueueRecoveryRetryWake(request timerQueueRecoveryLaunchRequest) {
 	b.timerQueueRecoveriesMux.Lock()
 	defer b.timerQueueRecoveriesMux.Unlock()
 
-	if state := b.timerQueueRecoveries[taskKey]; state != nil {
+	if state := b.timerQueueRecoveries[request.taskKey]; state != nil && state.request == request {
 		state.wakeRetry = nil
 	}
 }
@@ -6756,23 +6922,30 @@ func (b *Bot) restartTimerQueueRecoveryBackoff(taskKey string) {
 	}
 }
 
-func (b *Bot) abandonTimerQueueRecovery(taskKey string) {
+func (b *Bot) beginTimerQueueRecoveryAttempt(request timerQueueRecoveryLaunchRequest) *timerQueueRecoveryAttempt {
+	if request.owner == nil {
+		return &timerQueueRecoveryAttempt{}
+	}
 	b.timerQueueRecoveriesMux.Lock()
 	defer b.timerQueueRecoveriesMux.Unlock()
 
-	delete(b.timerQueueRecoveries, taskKey)
+	state := b.timerQueueRecoveries[request.taskKey]
+	if state == nil || !state.scheduled || state.request != request {
+		return nil
+	}
+	state.supersededWhileRunning = false
+	state.attempt.retryAt = time.Time{}
+	return &state.attempt
 }
 
-func (b *Bot) beginTimerQueueRecoveryAttempt(guildID, channelID string) *timerQueueRecoveryAttempt {
-	b.timerQueueRecoveriesMux.Lock()
-	defer b.timerQueueRecoveriesMux.Unlock()
-
-	if state := b.timerQueueRecoveries[fmt.Sprintf("%s:%s", guildID, channelID)]; state != nil {
-		state.supersededWhileRunning = false
-		state.attempt.retryAt = time.Time{}
-		return &state.attempt
+func (b *Bot) timerQueueRecoveryContextErr(ctx context.Context, owner *timerQueueRecoveryOwner) error {
+	if err := ctx.Err(); err != nil {
+		return err
 	}
-	return &timerQueueRecoveryAttempt{}
+	if owner != nil && !b.cleanupTopologyMatches(owner.topology) {
+		return context.Canceled
+	}
+	return nil
 }
 
 func (b *Bot) runTimerQueueRecovery(ctx context.Context, guildID, channelID string) timerQueueRecoveryOutcome {
@@ -6780,14 +6953,17 @@ func (b *Bot) runTimerQueueRecovery(ctx context.Context, guildID, channelID stri
 }
 
 func (b *Bot) runTimerQueueRecoveryRequest(ctx context.Context, request timerQueueRecoveryLaunchRequest) timerQueueRecoveryOutcome {
-	if ctx.Err() != nil {
+	if b.timerQueueRecoveryContextErr(ctx, request.owner) != nil {
 		return timerQueueRecoverySettled
 	}
 
 	guildID, channelID := request.guildID, request.channelID
-	attempt := b.beginTimerQueueRecoveryAttempt(guildID, channelID)
+	attempt := b.beginTimerQueueRecoveryAttempt(request)
+	if attempt == nil || b.timerQueueRecoveryContextErr(ctx, request.owner) != nil {
+		return timerQueueRecoverySettled
+	}
 	config, err := b.getTimerRecoveryChannelConfig(ctx, guildID, channelID, request.scope)
-	if ctx.Err() != nil {
+	if b.timerQueueRecoveryContextErr(ctx, request.owner) != nil {
 		return timerQueueRecoverySettled
 	}
 	if err != nil {
@@ -6839,17 +7015,21 @@ func (b *Bot) runTimerQueueRecoveryRequest(ctx context.Context, request timerQue
 		attempt.retryAt = *config.DeniedRetryAt
 		return timerQueueRecoveryRetryAfterBackoff
 	}
-	if ctx.Err() != nil {
+	if b.timerQueueRecoveryContextErr(ctx, request.owner) != nil {
 		return timerQueueRecoverySettled
 	}
 	if attempt.unrecordedDenial != nil {
-		return b.persistTimerQueueRecoveryDenial(ctx, attempt)
+		return b.persistTimerQueueRecoveryDenial(ctx, request.owner, attempt)
 	}
 
 	observed := *config
 	target := cleanupChannelTarget{GuildID: observed.GuildID, ID: observed.ChannelID}
-	err = b.scanTimerRecoveryMessages(ctx, target, &observed, true, request.scope)
-	if err == nil || ctx.Err() != nil {
+	if request.owner == nil {
+		err = b.scanTimerRecoveryMessages(ctx, target, &observed, true, request.scope)
+	} else {
+		err = b.scanTimerRecoveryMessagesWithTopology(ctx, target, &observed, true, request.scope, request.owner.topology)
+	}
+	if err == nil || b.timerQueueRecoveryContextErr(ctx, request.owner) != nil {
 		return timerQueueRecoverySettled
 	}
 	var rejected *cleanupMessageDispatchRejected
@@ -6861,7 +7041,7 @@ func (b *Bot) runTimerQueueRecoveryRequest(ctx context.Context, request timerQue
 	}
 	if request.scope.isScoped() {
 		matches, checkErr := b.validateExpectedTimerCleanupConfigForBackfill(ctx, guildID, channelID, observed.Interval, observed.ConfigGeneration, observed.PolicyRevision, request.scope)
-		if ctx.Err() != nil {
+		if b.timerQueueRecoveryContextErr(ctx, request.owner) != nil {
 			return timerQueueRecoverySettled
 		}
 		if stdErrors.Is(checkErr, errTimerQueueRecoveryPermissionHold) {
@@ -6891,7 +7071,7 @@ func (b *Bot) runTimerQueueRecoveryRequest(ctx context.Context, request timerQue
 	case discordRequestFailureAccessDenied:
 		logger.Warn("Timer expiry queue recovery for channel %s was denied by Discord: %v", channelID, err)
 		attempt.unrecordedDenial = &observed
-		return b.persistTimerQueueRecoveryDenial(ctx, attempt)
+		return b.persistTimerQueueRecoveryDenial(ctx, request.owner, attempt)
 	}
 
 	logger.Warn("Retrying timer expiry queue recovery for channel %s after backfill failed: %v", channelID, err)
@@ -6899,6 +7079,9 @@ func (b *Bot) runTimerQueueRecoveryRequest(ctx context.Context, request timerQue
 }
 
 func (b *Bot) retireTimerQueueRecoveryConfig(ctx context.Context, request timerQueueRecoveryLaunchRequest, config *models.Channel) (bool, error) {
+	if err := b.timerQueueRecoveryContextErr(ctx, request.owner); err != nil {
+		return false, err
+	}
 	if config == nil || !request.scope.matches(config) {
 		return false, nil
 	}
@@ -6914,9 +7097,15 @@ func (b *Bot) retireTimerQueueRecoveryConfig(ctx context.Context, request timerQ
 	return b.retirePersistedTimerCleanupConfigWithGeneration(request.guildID, request.channelID, config.Interval, config.ConfigGeneration)
 }
 
-func (b *Bot) persistTimerQueueRecoveryDenial(ctx context.Context, attempt *timerQueueRecoveryAttempt) timerQueueRecoveryOutcome {
+func (b *Bot) persistTimerQueueRecoveryDenial(ctx context.Context, owner *timerQueueRecoveryOwner, attempt *timerQueueRecoveryAttempt) timerQueueRecoveryOutcome {
+	if b.timerQueueRecoveryContextErr(ctx, owner) != nil {
+		return timerQueueRecoverySettled
+	}
 	observed := attempt.unrecordedDenial
 	updated, err := b.recordCleanupPermissionDenial(ctx, observed)
+	if b.timerQueueRecoveryContextErr(ctx, owner) != nil {
+		return timerQueueRecoverySettled
+	}
 	if err != nil {
 		logger.Warn("Retrying permission denial persistence for timer channel %s: %v", observed.ChannelID, err)
 		return timerQueueRecoveryRetryAfterBackoff

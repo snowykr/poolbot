@@ -24,6 +24,7 @@ type Bot struct {
 	cleanupTasks                     map[string]*CleanupTask
 	cleanupTaskStops                 map[string]int
 	cleanupTasksMux                  sync.RWMutex
+	cleanupTopology                  cleanupTopologyWorker
 	inactiveActivity                 *inactiveActivityFence
 	inactiveActivityQueue            inactiveActivityQueue
 	inactiveActivityRecovery         inactiveActivityRecovery
@@ -101,6 +102,7 @@ type Bot struct {
 	expiryWorkerID                   string
 	musicNoticeRecoveryOnce          sync.Once
 	musicNoticeIntentStoreOverride   musicNoticeIntentRepository
+	musicURLNoticeHistory            musicURLNoticeHistoryBudget
 	timezone                         *time.Location
 	startupMu                        sync.Mutex
 	startupCtx                       context.Context
@@ -139,7 +141,6 @@ type Bot struct {
 	deleteTTSRoleGrantRecoveryFn                             func(guildID, userID, roleID string) error
 	deleteTTSRoleGrantReceiptFn                              func(guildID, userID, roleID string) error
 	deleteTTSRoleGrantJournalReceiptFn                       func(guildID, userID, roleID string) error
-	upsertMessageExpiryFn                                    func(expiry *models.MessageExpiry) error
 	insertMissingMessageExpiryFn                             func(expiry *models.MessageExpiry) (bool, error)
 	ensureMessageExpiryIfTimerConfigMatchesFn                func(expiry *models.MessageExpiry, expectedInterval int, expectedConfigGeneration int64) (bool, error)
 	invalidateMessageExpiriesForChannelFn                    func(guildID, channelID string) (int64, error)
@@ -168,7 +169,7 @@ type Bot struct {
 	removeChannelConfigFn                                    func(guildID, channelID string) error
 	removeChannelConfigAndInvalidateMessageExpiriesFn        func(guildID, channelID string) error
 	removeChannelConfigIfMatchesFn                           func(guildID, channelID, expectedMode string, expectedInterval int, expectedLastActivity *time.Time) (bool, error)
-	removeChannelConfigIfGenerationMatchesFn                 func(guildID, channelID string, expectedConfigGeneration int64) (bool, error)
+	removeChannelConfigIfVersionMatchesFn                    func(guildID, channelID string, expectedConfigGeneration, expectedPolicyRevision int64) (bool, error)
 	removeTimerConfigIfMatchesAndInvalidateMessageExpiriesFn func(guildID, channelID string, expectedInterval int, expectedConfigGeneration int64) (bool, error)
 	fetchChannelMessagesPageTargetFn                         func(channel cleanupChannelTarget, beforeID string) ([]*discordMessage, error)
 	fetchChannelMessagesPageFn                               func(channelID, beforeID string) ([]*discordMessage, error)

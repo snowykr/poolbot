@@ -112,7 +112,7 @@ func TestHandleMusicURLMessageIngressSchedulesAddsAndDeletes(t *testing.T) {
 	channelID := "music-text"
 	b := &Bot{runtime: newDiscordRuntime(&discordSession{})}
 	b.getMusicPanelConfigFn = func(string) (*models.MusicChannel, error) {
-		return &models.MusicChannel{GuildID: "guild-1", ChannelID: &channelID, Enabled: true}, nil
+		return &models.MusicChannel{GuildID: "guild-1", ChannelID: &channelID, Enabled: true, ConfigGeneration: 1}, nil
 	}
 	b.currentMusicUserVoiceChannelIDFn = func(string, string) string { return "voice-1" }
 	var resolved musicResolveRequest
@@ -169,7 +169,7 @@ func TestHandleMusicURLMessageIngressSchedulesMissingVoiceAndDeletes(t *testing.
 	channelID := "music-text"
 	b := &Bot{runtime: newDiscordRuntime(&discordSession{})}
 	b.getMusicPanelConfigFn = func(string) (*models.MusicChannel, error) {
-		return &models.MusicChannel{GuildID: "guild-1", ChannelID: &channelID, Enabled: true}, nil
+		return &models.MusicChannel{GuildID: "guild-1", ChannelID: &channelID, Enabled: true, ConfigGeneration: 1}, nil
 	}
 	b.currentMusicUserVoiceChannelIDFn = func(string, string) string { return "" }
 	b.resolveMusicTrackFn = func(context.Context, musicResolveRequest) (music.Track, error) {
@@ -183,10 +183,10 @@ func TestHandleMusicURLMessageIngressSchedulesMissingVoiceAndDeletes(t *testing.
 		return nil
 	}
 	var notice discordMessageSpec
-	session.CreateChannelMessageFn = func(_ string, spec discordMessageSpec) (*discordMessage, error) {
+	installMusicURLNoticeTestRuntime(t, b, channelID, func(_ string, spec discordMessageSpec) (*discordMessage, error) {
 		notice = spec
-		return &discordMessage{ID: "notice-1"}, nil
-	}
+		return &discordMessage{ID: snowflakeID(panelNoticeTestCreatedAt)}, nil
+	})
 
 	result := b.handleMusicURLMessageIngressHandle(musicURLMessageHandle{
 		guildID:     "guild-1",
@@ -213,7 +213,7 @@ func TestHandleMusicURLMessageIngressAdmissionFailureDeletes(t *testing.T) {
 	channelID := "music-text"
 	b := &Bot{runtime: newDiscordRuntime(&discordSession{})}
 	b.getMusicPanelConfigFn = func(string) (*models.MusicChannel, error) {
-		return &models.MusicChannel{GuildID: "guild-1", ChannelID: &channelID, Enabled: true}, nil
+		return &models.MusicChannel{GuildID: "guild-1", ChannelID: &channelID, Enabled: true, ConfigGeneration: 1}, nil
 	}
 	b.currentMusicUserVoiceChannelIDFn = func(string, string) string { return "voice-1" }
 	b.resolveMusicTrackFn = func(_ context.Context, req musicResolveRequest) (music.Track, error) {
@@ -228,9 +228,9 @@ func TestHandleMusicURLMessageIngressAdmissionFailureDeletes(t *testing.T) {
 		deleted = messageID
 		return nil
 	}
-	session.CreateChannelMessageFn = func(string, discordMessageSpec) (*discordMessage, error) {
-		return &discordMessage{ID: "notice-1"}, nil
-	}
+	installMusicURLNoticeTestRuntime(t, b, channelID, func(string, discordMessageSpec) (*discordMessage, error) {
+		return &discordMessage{ID: snowflakeID(panelNoticeTestCreatedAt)}, nil
+	})
 
 	result := b.handleMusicURLMessageIngressHandle(musicURLMessageHandle{
 		guildID:     "guild-1",
@@ -254,7 +254,7 @@ func TestMusicURLIngressCountryRestrictionNotifiesRequesterAndDeletes(t *testing
 	channelID := "music-text"
 	b := &Bot{runtime: newDiscordRuntime(&discordSession{})}
 	b.getMusicPanelConfigFn = func(string) (*models.MusicChannel, error) {
-		return &models.MusicChannel{GuildID: "guild-1", ChannelID: &channelID, Enabled: true}, nil
+		return &models.MusicChannel{GuildID: "guild-1", ChannelID: &channelID, Enabled: true, ConfigGeneration: 1}, nil
 	}
 	b.currentMusicUserVoiceChannelIDFn = func(string, string) string { return "voice-1" }
 	b.resolveMusicTrackFn = func(_ context.Context, req musicResolveRequest) (music.Track, error) {
@@ -271,13 +271,13 @@ func TestMusicURLIngressCountryRestrictionNotifiesRequesterAndDeletes(t *testing
 		return nil
 	}
 	var notice discordMessageSpec
-	session.CreateChannelMessageFn = func(gotChannelID string, spec discordMessageSpec) (*discordMessage, error) {
+	installMusicURLNoticeTestRuntime(t, b, channelID, func(gotChannelID string, spec discordMessageSpec) (*discordMessage, error) {
 		if gotChannelID != channelID {
 			t.Fatalf("country-restriction notice channel = %q, want %q", gotChannelID, channelID)
 		}
 		notice = spec
-		return &discordMessage{ID: "notice-1"}, nil
-	}
+		return &discordMessage{ID: snowflakeID(panelNoticeTestCreatedAt)}, nil
+	})
 	session.EditChannelMessageFn = func(string, string, discordMessageSpec) (*discordMessage, error) {
 		t.Fatal("raw URL metadata failure notice must be a short new channel message")
 		return nil, nil
@@ -366,7 +366,7 @@ func TestMusicURLIngressUnplayableURLNotifiesRequesterAndDeletes(t *testing.T) {
 			channelID := "music-text"
 			b := &Bot{runtime: newDiscordRuntime(&discordSession{})}
 			b.getMusicPanelConfigFn = func(string) (*models.MusicChannel, error) {
-				return &models.MusicChannel{GuildID: "guild-1", ChannelID: &channelID, Enabled: true}, nil
+				return &models.MusicChannel{GuildID: "guild-1", ChannelID: &channelID, Enabled: true, ConfigGeneration: 1}, nil
 			}
 			b.currentMusicUserVoiceChannelIDFn = func(string, string) string { return "voice-1" }
 			b.resolveMusicTrackFn = func(context.Context, musicResolveRequest) (music.Track, error) {
@@ -383,13 +383,13 @@ func TestMusicURLIngressUnplayableURLNotifiesRequesterAndDeletes(t *testing.T) {
 				return nil
 			}
 			var notice discordMessageSpec
-			session.CreateChannelMessageFn = func(gotChannelID string, spec discordMessageSpec) (*discordMessage, error) {
+			installMusicURLNoticeTestRuntime(t, b, channelID, func(gotChannelID string, spec discordMessageSpec) (*discordMessage, error) {
 				if gotChannelID != channelID {
 					t.Fatalf("%s notice channel = %q, want %q", tt.name, gotChannelID, channelID)
 				}
 				notice = spec
-				return &discordMessage{ID: "notice-" + tt.name}, nil
-			}
+				return &discordMessage{ID: snowflakeID(panelNoticeTestCreatedAt)}, nil
+			})
 
 			result := b.handleMusicURLMessageIngressHandle(musicURLMessageHandle{
 				guildID:     "guild-1",
@@ -435,7 +435,7 @@ func TestHandleMusicURLMessageIngressIgnoresUnknownMessageDelete(t *testing.T) {
 	}
 	b := &Bot{runtime: newDiscordRuntime(session)}
 	b.getMusicPanelConfigFn = func(string) (*models.MusicChannel, error) {
-		return &models.MusicChannel{GuildID: "guild-1", ChannelID: &channelID, Enabled: true}, nil
+		return &models.MusicChannel{GuildID: "guild-1", ChannelID: &channelID, Enabled: true, ConfigGeneration: 1}, nil
 	}
 	b.currentMusicUserVoiceChannelIDFn = func(string, string) string { return "" }
 

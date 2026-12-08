@@ -17,7 +17,7 @@ func TestCanceledCleanupConfigWriteDoesNotReplaceLockedPolicy(t *testing.T) {
 			db := newTestDatabase(t)
 			const guildID, channelID = "guild-1", "channel-1"
 			original := &models.ChannelConfig{GuildID: guildID, ChannelID: channelID, Enabled: true, Option: "inactive", Interval: 600}
-			if err := db.ReplaceChannelConfig(t.Context(), original, time.Now()); err != nil {
+			if err := db.ReplaceChannelConfig(t.Context(), original, time.Now(), CleanupTopologyVersion{}); err != nil {
 				t.Fatal(err)
 			}
 			before, err := db.GetChannelConfig(guildID, channelID)
@@ -44,10 +44,10 @@ func TestCanceledCleanupConfigWriteDoesNotReplaceLockedPolicy(t *testing.T) {
 			go func() {
 				config := &models.ChannelConfig{GuildID: guildID, ChannelID: channelID, Enabled: true, Option: mode, Interval: 300}
 				if mode == "timer" {
-					done <- db.ReplaceTimerConfigAndRequeueMessageExpiries(writeCtx, config)
+					done <- db.ReplaceTimerConfigAndRequeueMessageExpiries(writeCtx, config, CleanupTopologyVersion{})
 					return
 				}
-				done <- db.ReplaceChannelConfig(writeCtx, config, time.Now())
+				done <- db.ReplaceChannelConfig(writeCtx, config, time.Now(), CleanupTopologyVersion{})
 			}()
 			ticker := time.NewTicker(10 * time.Millisecond)
 			defer ticker.Stop()
@@ -108,6 +108,124 @@ func TestCanceledCleanupConfigWriteDoesNotReplaceLockedPolicy(t *testing.T) {
 	}
 }
 
+func TestPostgresCleanupConfigReplacementFencesPreviousGuildLifetime(t *testing.T) {
+	t.Parallel()
+	db := newTestDatabase(t)
+	ctx := t.Context()
+	const guildID, channelID = "guild-1", "channel-1"
+	configureTimer := func(version CleanupTopologyVersion) *models.Channel {
+		t.Helper()
+		config := &models.ChannelConfig{GuildID: guildID, ChannelID: channelID, Enabled: true, Option: "timer", Interval: 600}
+		if err := db.ReplaceTimerConfigAndRequeueMessageExpiries(ctx, config, version); err != nil {
+			t.Fatalf("configure timer policy: %v", err)
+		}
+		return mustReadCleanupPolicy(t, db, guildID, channelID)
+	}
+
+	oldTopology := CleanupTopologyVersion{}
+	original := configureTimer(oldTopology)
+	seedDueMessageExpiry(t, db.DB(), "old-expiry")
+	current := func() bool { return true }
+	if retired, _, err := db.RetireCleanupTopology(ctx, guildID, "", oldTopology, current); err != nil || !retired {
+		t.Fatalf("retire guild = %t, %v; want true, nil", retired, err)
+	}
+	assertCleanupTopologyRows(t, db, guildID, channelID, [3]int{})
+	if activated, err := db.ActivateCleanupTopologyGuild(ctx, guildID, current); err != nil || !activated {
+		t.Fatalf("activate guild = %t, %v; want true, nil", activated, err)
+	}
+
+	freshTopology := CleanupTopologyVersion{Guild: 2}
+	assertCleanupTopology(t, db, guildID, channelID, freshTopology, true)
+	successor := configureTimer(freshTopology)
+	if successor.ConfigGeneration != original.ConfigGeneration || successor.PolicyRevision == original.PolicyRevision {
+		t.Fatalf("successor must reuse the work generation, not the policy revision: original=%+v successor=%+v", original, successor)
+	}
+	const messageID = "successor-expiry"
+	seedDueMessageExpiry(t, db.DB(), messageID)
+	expiry := queryMessageExpiryByMessageID(t, db.DB(), messageID)
+	if expiry == nil || expiry.ConfigGeneration != successor.ConfigGeneration {
+		t.Fatalf("expiry does not belong to successor policy: %+v", expiry)
+	}
+
+	now := queryDatabaseClock(t, db.DB())
+	for _, mode := range []string{"inactive", "timer", "off"} {
+		t.Run(mode, func(t *testing.T) {
+			generation := original.ConfigGeneration
+			config := &models.ChannelConfig{
+				GuildID: guildID, ChannelID: channelID, Enabled: true, Option: mode, Interval: 300,
+				ConfigGeneration: &generation,
+			}
+			var err error
+			if mode == "timer" {
+				err = db.ReplaceTimerConfigAndRequeueMessageExpiries(ctx, config, oldTopology)
+			} else {
+				err = db.ReplaceChannelConfig(ctx, config, now, oldTopology)
+			}
+			if !errors.Is(err, ErrCleanupTopologyChanged) {
+				t.Fatalf("stale replacement = %v, want ErrCleanupTopologyChanged", err)
+			}
+			if config.ConfigGeneration != &generation || generation != original.ConfigGeneration {
+				t.Fatalf("stale replacement changed generation output: %+v", config)
+			}
+			if got := mustReadCleanupPolicy(t, db, guildID, channelID); !reflect.DeepEqual(got, successor) {
+				t.Fatalf("stale replacement changed successor policy: got %+v, want %+v", got, successor)
+			}
+			if got := queryMessageExpiryByMessageID(t, db.DB(), messageID); !reflect.DeepEqual(got, expiry) {
+				t.Fatalf("stale replacement changed successor expiry: got %+v, want %+v", got, expiry)
+			}
+		})
+	}
+
+	config := &models.ChannelConfig{GuildID: guildID, ChannelID: channelID, Enabled: true, Option: "timer", Interval: 300}
+	if err := db.ReplaceTimerConfigAndRequeueMessageExpiries(ctx, config, freshTopology); err != nil {
+		t.Fatalf("current timer replacement: %v", err)
+	}
+	wantGeneration := successor.ConfigGeneration + 1
+	if got := mustReadCleanupPolicy(t, db, guildID, channelID); got.ID != successor.ID || got.ConfigGeneration != wantGeneration ||
+		got.PolicyRevision == successor.PolicyRevision || got.Interval != config.Interval ||
+		config.ConfigGeneration == nil || *config.ConfigGeneration != wantGeneration {
+		t.Fatalf("current replacement did not update the successor: policy=%+v config=%+v", got, config)
+	}
+	wantExpiry := expiry.CreatedAt.Add(time.Duration(config.Interval) * time.Second)
+	if got := queryMessageExpiryByMessageID(t, db.DB(), messageID); got == nil || got.ID != expiry.ID ||
+		got.ConfigGeneration != wantGeneration || !got.ExpiresAt.Equal(wantExpiry) || !got.AvailableAt.Equal(wantExpiry) {
+		t.Fatalf("current replacement did not requeue the successor expiry for %v: %+v", wantExpiry, got)
+	}
+}
+
+func TestPostgresCleanupConfigReplacementRejectsChannelTombstone(t *testing.T) {
+	t.Parallel()
+	db := newTestDatabase(t)
+	ctx := t.Context()
+	const guildID, channelID = "guild-1", "channel-1"
+	seedDueMessageExpiry(t, db.DB(), "retired-expiry")
+	if retired, _, err := db.RetireCleanupTopology(ctx, guildID, channelID, CleanupTopologyVersion{}, func() bool { return true }); err != nil || !retired {
+		t.Fatalf("retire channel = %t, %v; want true, nil", retired, err)
+	}
+	// Even an exact version match cannot authorize writes to the retired channel.
+	tombstone := CleanupTopologyVersion{Channel: 1}
+	assertCleanupTopology(t, db, guildID, channelID, tombstone, false)
+	now := queryDatabaseClock(t, db.DB())
+	for _, mode := range []string{"inactive", "timer", "off"} {
+		t.Run(mode, func(t *testing.T) {
+			config := &models.ChannelConfig{GuildID: guildID, ChannelID: channelID, Enabled: true, Option: mode, Interval: 300}
+			var err error
+			if mode == "timer" {
+				err = db.ReplaceTimerConfigAndRequeueMessageExpiries(ctx, config, tombstone)
+			} else {
+				err = db.ReplaceChannelConfig(ctx, config, now, tombstone)
+			}
+			if !errors.Is(err, ErrCleanupTopologyChanged) {
+				t.Fatalf("replacement on tombstoned channel = %v, want ErrCleanupTopologyChanged", err)
+			}
+			if config.ConfigGeneration != nil {
+				t.Fatalf("rejected replacement set generation output: %+v", config)
+			}
+			assertCleanupTopologyRows(t, db, guildID, channelID, [3]int{})
+		})
+	}
+}
+
 func TestChannelPolicyRevisionChangesOnlyOnReconfiguration(t *testing.T) {
 	t.Parallel()
 	const guildID, channelID = "guild-1", "channel-1"
@@ -128,7 +246,7 @@ func TestChannelPolicyRevisionChangesOnlyOnReconfiguration(t *testing.T) {
 		t.Helper()
 
 		config := &models.ChannelConfig{GuildID: guildID, ChannelID: channelID, Enabled: true, Option: "inactive", Interval: interval}
-		if err := db.ReplaceChannelConfig(t.Context(), config, configuredAt); err != nil {
+		if err := db.ReplaceChannelConfig(t.Context(), config, configuredAt, CleanupTopologyVersion{}); err != nil {
 			t.Fatalf("ReplaceChannelConfig returned error: %v", err)
 		}
 	}
@@ -166,7 +284,7 @@ func TestChannelPolicyRevisionChangesOnlyOnReconfiguration(t *testing.T) {
 		{name: "the inactive interval changes", reconfigure: func() { replaceInactive(600) }},
 		{name: "a timer config replaces it", reconfigure: func() {
 			config := &models.ChannelConfig{GuildID: guildID, ChannelID: channelID, Enabled: true, Option: "timer", Interval: 300}
-			if err := db.ReplaceTimerConfigAndRequeueMessageExpiries(t.Context(), config); err != nil {
+			if err := db.ReplaceTimerConfigAndRequeueMessageExpiries(t.Context(), config, CleanupTopologyVersion{}); err != nil {
 				t.Fatalf("ReplaceTimerConfigAndRequeueMessageExpiries returned error: %v", err)
 			}
 		}},
@@ -204,7 +322,7 @@ func TestScopedTimerRecoveryRejectsRecreatedPolicyWithSameGeneration(t *testing.
 	config := models.ChannelConfig{GuildID: guildID, ChannelID: channelID, Enabled: true, Option: "timer", Interval: 600}
 	configure := func() {
 		t.Helper()
-		if err := db.ReplaceTimerConfigAndRequeueMessageExpiries(ctx, &config); err != nil {
+		if err := db.ReplaceTimerConfigAndRequeueMessageExpiries(ctx, &config, CleanupTopologyVersion{}); err != nil {
 			t.Fatalf("configure timer policy: %v", err)
 		}
 	}
@@ -299,7 +417,7 @@ func TestCleanupPermissionDenialPersistsAndSuspendsOnThirdRound(t *testing.T) {
 	const guildID, channelID = "guild-1", "channel-1"
 	activityAt := time.Date(2026, time.March, 11, 16, 0, 0, 0, time.UTC)
 	config := &models.ChannelConfig{GuildID: guildID, ChannelID: channelID, Enabled: true, Option: "inactive", Interval: 300}
-	if err := db.ReplaceChannelConfig(t.Context(), config, activityAt); err != nil {
+	if err := db.ReplaceChannelConfig(t.Context(), config, activityAt, CleanupTopologyVersion{}); err != nil {
 		t.Fatalf("failed to configure inactive policy: %v", err)
 	}
 	original := mustReadCleanupPolicy(t, db, guildID, channelID)
@@ -432,12 +550,12 @@ func TestCleanupPermissionDenialPreservedUntilPolicyReplacement(t *testing.T) {
 	t.Parallel()
 	for _, replace := range []struct {
 		name string
-		call func(*Database, context.Context, *models.ChannelConfig, time.Time) error
+		call func(*Database, context.Context, *models.ChannelConfig, time.Time, CleanupTopologyVersion) error
 	}{
 		{name: "inactive replacement", call: (*Database).ReplaceChannelConfig},
-		{name: "atomic timer replacement", call: func(db *Database, ctx context.Context, c *models.ChannelConfig, _ time.Time) error {
+		{name: "atomic timer replacement", call: func(db *Database, ctx context.Context, c *models.ChannelConfig, _ time.Time, expectedTopology CleanupTopologyVersion) error {
 			c.Option = "timer"
-			return db.ReplaceTimerConfigAndRequeueMessageExpiries(ctx, c)
+			return db.ReplaceTimerConfigAndRequeueMessageExpiries(ctx, c, expectedTopology)
 		}},
 	} {
 		t.Run(replace.name, func(t *testing.T) {
@@ -476,7 +594,7 @@ func TestCleanupPermissionDenialPreservedUntilPolicyReplacement(t *testing.T) {
 				t.Fatalf("legacy upsert did not preserve policy and activity: %+v", upserted)
 			}
 
-			if err := replace.call(db, t.Context(), config, laterActivity); !errors.Is(err, ErrCleanupPermissionSuspended) {
+			if err := replace.call(db, t.Context(), config, laterActivity, CleanupTopologyVersion{}); !errors.Is(err, ErrCleanupPermissionSuspended) {
 				t.Fatalf("replacement of suspended policy = %v, want ErrCleanupPermissionSuspended", err)
 			}
 			resumed, err := db.ReactivateCleanupPermissionSuspension(t.Context(), original.GuildID, original.ChannelID, upserted.PolicyRevision, laterActivity)
@@ -488,7 +606,7 @@ func TestCleanupPermissionDenialPreservedUntilPolicyReplacement(t *testing.T) {
 			// Ordinary replacement is still allowed to clear a nonterminal retry.
 			waiting := mustRecordCleanupDenial(t, db, resumed, retryAt)
 			assertCleanupPermissionState(t, waiting, 1, &retryAt, nil)
-			if err := replace.call(db, t.Context(), config, laterActivity); err != nil {
+			if err := replace.call(db, t.Context(), config, laterActivity, CleanupTopologyVersion{}); err != nil {
 				t.Fatalf("replacement during retry wait failed: %v", err)
 			}
 			fresh := mustReadCleanupPolicy(t, db, original.GuildID, original.ChannelID)
@@ -505,11 +623,11 @@ func TestCleanupPermissionSuspensionGuardsConcurrentReplacement(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
 		mode string
-		call func(*Database, context.Context, *models.ChannelConfig, time.Time) error
+		call func(*Database, context.Context, *models.ChannelConfig, time.Time, CleanupTopologyVersion) error
 	}{
 		{mode: "inactive", call: (*Database).ReplaceChannelConfig},
-		{mode: "timer", call: func(db *Database, ctx context.Context, c *models.ChannelConfig, _ time.Time) error {
-			return db.ReplaceTimerConfigAndRequeueMessageExpiries(ctx, c)
+		{mode: "timer", call: func(db *Database, ctx context.Context, c *models.ChannelConfig, _ time.Time, expectedTopology CleanupTopologyVersion) error {
+			return db.ReplaceTimerConfigAndRequeueMessageExpiries(ctx, c, expectedTopology)
 		}},
 	} {
 		t.Run(tc.mode, func(t *testing.T) {
@@ -555,7 +673,7 @@ func TestCleanupPermissionSuspensionGuardsConcurrentReplacement(t *testing.T) {
 				ConfigGeneration: &generation,
 			}
 			finished := make(chan error, 1)
-			go func() { finished <- tc.call(db, ctx, config, now) }()
+			go func() { finished <- tc.call(db, ctx, config, now, CleanupTopologyVersion{}) }()
 			waitForPostgresBlock(ctx, t, raw, finished, writerPID, holderPID)
 			if err := holder.Commit(); err != nil {
 				t.Fatalf("commit terminal denial: %v", err)
@@ -575,7 +693,7 @@ func TestCleanupPermissionSuspensionGuardsConcurrentReplacement(t *testing.T) {
 			if affected, err := db.DeleteClaimedMessageExpiries(leased); err != nil || affected != 1 {
 				t.Fatalf("original lease did not survive rejected replacement: affected=%d, err=%v", affected, err)
 			}
-			if err := db.ReplaceChannelConfig(t.Context(), &models.ChannelConfig{GuildID: second.GuildID, ChannelID: second.ChannelID, Option: "off"}, now); err != nil {
+			if err := db.ReplaceChannelConfig(t.Context(), &models.ChannelConfig{GuildID: second.GuildID, ChannelID: second.ChannelID, Option: "off"}, now, CleanupTopologyVersion{}); err != nil {
 				t.Fatalf("explicit disable rejected on a suspended policy: %v", err)
 			}
 			if stored, err := db.GetChannelConfig(second.GuildID, second.ChannelID); err != nil || stored != nil {

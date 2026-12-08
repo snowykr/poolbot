@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net/url"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -14,9 +15,64 @@ import (
 	"poolbot/internal/youtube"
 )
 
-const musicURLIngressNoticeTTL = time.Minute
+const (
+	musicURLIngressNoticeTTL     = time.Minute
+	musicURLIngressNoticeTimeout = 10 * time.Second
 
-var errMusicFailureNoticeRuntimeUnavailable = errors.New("discord runtime is unavailable")
+	// Match the durable per-guild arm cap, but count preflights regardless of
+	// whether the corresponding intent was abandoned, promoted or retained.
+	musicURLNoticeHistoryGuildLimit = 32
+	musicURLNoticeHistoryGuilds     = 1024
+)
+
+var (
+	errMusicFailureNoticeRuntimeUnavailable = errors.New("discord runtime is unavailable")
+	errMusicURLNoticeHistoryBudget          = errors.New("music URL notice history budget exhausted")
+)
+
+type musicURLNoticeHistoryBudget struct {
+	mu     sync.Mutex
+	guilds map[string]*musicURLNoticeHistoryWindow
+}
+
+type musicURLNoticeHistoryWindow struct {
+	admitted [musicURLNoticeHistoryGuildLimit]time.Time
+	next     int
+}
+
+func (b *musicURLNoticeHistoryBudget) take(guildID string) bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	now := time.Now()
+	cutoff := now.Add(-musicURLIngressNoticeTTL)
+	window := b.guilds[guildID]
+	if window == nil {
+		if len(b.guilds) == musicURLNoticeHistoryGuilds {
+			// Churn must not evict an active guild's budget and give it a
+			// fresh burst. Reclaim only empty windows, or fail closed.
+			for guild, entry := range b.guilds {
+				last := (entry.next + musicURLNoticeHistoryGuildLimit - 1) % musicURLNoticeHistoryGuildLimit
+				if !entry.admitted[last].After(cutoff) {
+					delete(b.guilds, guild)
+				}
+			}
+			if len(b.guilds) == musicURLNoticeHistoryGuilds {
+				return false
+			}
+		}
+		if b.guilds == nil {
+			b.guilds = make(map[string]*musicURLNoticeHistoryWindow)
+		}
+		window = &musicURLNoticeHistoryWindow{}
+		b.guilds[guildID] = window
+	}
+	if window.admitted[window.next].After(cutoff) {
+		return false
+	}
+	window.admitted[window.next] = now
+	window.next = (window.next + 1) % musicURLNoticeHistoryGuildLimit
+	return true
+}
 
 type musicURLIngressAdmission uint8
 
@@ -102,6 +158,9 @@ func (b *Bot) reserveMusicURLMessageIngress(handle musicURLMessageHandle, comple
 		settle(nil, false)
 		return nil, nil, musicURLIngressDropped
 	}
+	// Keep the lifetime observed by this message even if its ordered work
+	// starts only after the guild has left and rejoined.
+	topology, open := b.captureCleanupTopology(guildID + ":" + channelID)
 	slot, reserved := b.reserveMusicGuildWork(guildID)
 	if !reserved {
 		discard("guild_busy")
@@ -111,6 +170,7 @@ func (b *Bot) reserveMusicURLMessageIngress(handle musicURLMessageHandle, comple
 	decisionCtx = slot.ctx
 	context.AfterFunc(slot.ctx, func() { settle(nil, false) })
 	authorized := false
+	var sendFailure func(commandMessageSpec) error
 	work := musicGuildWork{
 		run: func(ctx context.Context) {
 			defer settle(nil, false)
@@ -138,7 +198,8 @@ func (b *Bot) reserveMusicURLMessageIngress(handle musicURLMessageHandle, comple
 			}
 			authorized = true
 			settle(nil, false)
-			b.addMusicTrackFromURLMessage(ctx, guildID, channelID, messageID, userID, query)
+			sendFailure = b.newMusicURLFailureNoticeSender(topology, open, userID, config.ConfigGeneration)
+			b.addMusicTrackFromURLMessage(ctx, guildID, channelID, messageID, userID, query, sendFailure)
 		},
 		abandoned: func(reason error) {
 			settle(nil, false)
@@ -146,7 +207,9 @@ func (b *Bot) reserveMusicURLMessageIngress(handle musicURLMessageHandle, comple
 				discard("abandoned_before_authorization")
 				return
 			}
-			b.notifyMusicURLIngressFailure(guildID, channelID, messageID, userID, reason)
+			if sendFailure != nil {
+				b.notifyMusicURLIngressFailure(guildID, channelID, messageID, userID, reason, sendFailure)
+			}
 		},
 	}
 	return func() {
@@ -155,13 +218,13 @@ func (b *Bot) reserveMusicURLMessageIngress(handle musicURLMessageHandle, comple
 	}, slot.cancelUnlessStarted, musicURLIngressScheduled
 }
 
-func (b *Bot) addMusicTrackFromURLMessage(requestCtx context.Context, guildID, channelID, messageID, userID, query string) {
+func (b *Bot) addMusicTrackFromURLMessage(requestCtx context.Context, guildID, channelID, messageID, userID, query string, sendFailure func(commandMessageSpec) error) {
 	defer b.deleteConsumedMusicURLMessage(guildID, channelID, messageID, userID)
 
 	voiceChannelID := b.currentMusicUserVoiceChannelID(guildID, userID)
 	if voiceChannelID == "" {
 		logger.Warn("event=%q action=%q outcome=%q guild_id=%q channel_id=%q message_id=%q user_id=%q", "music_url_ingress", "add_track", "missing_voice", guildID, channelID, messageID, userID)
-		b.notifyMusicURLIngressFailure(guildID, channelID, messageID, userID, errMusicUserVoiceChannelRequired)
+		b.notifyMusicURLIngressFailure(guildID, channelID, messageID, userID, errMusicUserVoiceChannelRequired, sendFailure)
 		return
 	}
 	ctx, cancel := context.WithTimeout(requestCtx, musicMetadataTimeout)
@@ -173,7 +236,7 @@ func (b *Bot) addMusicTrackFromURLMessage(requestCtx context.Context, guildID, c
 		Query:          query,
 		Source:         "message_url",
 		PlaybackFailureNotifier: func(track music.Track) {
-			b.registerMusicURLPlaybackFailureNotifier(track, guildID, channelID, messageID, userID)
+			b.registerMusicPlaybackFailureNotifierWithFailureSender(track, commandInteractionHandle{}, messageID, nil, sendFailure)
 		},
 	})
 	if musicRequestStopped(requestCtx) {
@@ -181,7 +244,7 @@ func (b *Bot) addMusicTrackFromURLMessage(requestCtx context.Context, guildID, c
 			b.stopMusicAfterStoppedRequestWasQueued(guildID)
 		}
 		logger.Info("event=%q action=%q outcome=%q guild_id=%q channel_id=%q message_id=%q user_id=%q", "music_url_ingress", "add_track", "cancelled_by_stop", guildID, channelID, messageID, userID)
-		b.notifyMusicURLIngressFailure(guildID, channelID, messageID, userID, errMusicRequestStopped)
+		b.notifyMusicURLIngressFailure(guildID, channelID, messageID, userID, errMusicRequestStopped, sendFailure)
 		return
 	}
 	if err != nil {
@@ -189,17 +252,11 @@ func (b *Bot) addMusicTrackFromURLMessage(requestCtx context.Context, guildID, c
 		args := []interface{}{"music_url_ingress", "add_track", "failed", guildID, channelID, messageID, userID}
 		message, args = appendMusicOperatorErrorFields(message, args, err, "youtube_metadata", "resolve_metadata", query)
 		logger.Warn(message, args...)
-		b.notifyMusicURLIngressFailure(guildID, channelID, messageID, userID, err)
+		b.notifyMusicURLIngressFailure(guildID, channelID, messageID, userID, err, sendFailure)
 		return
 	}
 	b.refreshMusicPanel(guildID)
 	logger.Info("event=%q action=%q outcome=%q guild_id=%q channel_id=%q message_id=%q user_id=%q", "music_url_ingress", "add_track", "queued", guildID, channelID, messageID, userID)
-}
-
-func (b *Bot) registerMusicURLPlaybackFailureNotifier(track music.Track, guildID, channelID, messageID, userID string) {
-	b.registerMusicPlaybackFailureNotifierWithFailureSender(track, commandInteractionHandle{}, messageID, nil, func(spec commandMessageSpec) error {
-		return b.sendMusicFailureChannelNotice(guildID, channelID, userID, spec)
-	})
 }
 
 func (b *Bot) deleteConsumedMusicURLMessage(guildID, channelID, messageID, userID string) {
@@ -220,13 +277,13 @@ func (b *Bot) deleteConsumedMusicURLMessage(guildID, channelID, messageID, userI
 	}
 }
 
-func (b *Bot) notifyMusicURLIngressFailure(guildID, channelID, messageID, userID string, err error) {
+func (b *Bot) notifyMusicURLIngressFailure(guildID, channelID, messageID, userID string, err error, sendFailure func(commandMessageSpec) error) {
 	description := musicURLIngressFailureNoticeDescription(err)
 	if description == "" {
 		return
 	}
 	spec := newCommandEmbedMessageSpec("❌ 오류", description, musicCommandErrorColor, false)
-	if sendErr := b.sendMusicFailureChannelNotice(guildID, channelID, userID, spec); sendErr != nil {
+	if sendErr := sendFailure(spec); sendErr != nil {
 		if sendErr == errMusicFailureNoticeRuntimeUnavailable {
 			logger.Warn("event=%q action=%q outcome=%q guild_id=%q channel_id=%q message_id=%q user_id=%q", "music_url_ingress", "notify_failure", "runtime_unavailable", guildID, channelID, messageID, userID)
 			return
@@ -238,22 +295,26 @@ func (b *Bot) notifyMusicURLIngressFailure(guildID, channelID, messageID, userID
 	}
 }
 
-func (b *Bot) sendMusicFailureChannelNotice(guildID, channelID, userID string, spec commandMessageSpec) error {
-	runtime := b.resolveDiscordRuntime()
-	if runtime == nil {
-		return errMusicFailureNoticeRuntimeUnavailable
+func (b *Bot) newMusicURLFailureNoticeSender(topology cleanupTopologyWitness, open bool, userID string, generation int64) func(commandMessageSpec) error {
+	commandCtx := b.musicCommandContext()
+	ctx, cancel := context.WithTimeout(commandCtx, musicURLIngressNoticeTimeout)
+	defer cancel()
+	// Bind the durable lifetime before metadata, voice, or playback can wait.
+	// Both failure paths share this one attempt; neither may take a fresh target.
+	target, targetErr := b.captureMusicNoticeSendTarget(ctx, topology, open)
+	var once sync.Once
+	return func(spec commandMessageSpec) (sendErr error) {
+		once.Do(func() {
+			if targetErr != nil {
+				sendErr = targetErr
+				return
+			}
+			ctx, cancel := context.WithTimeout(commandCtx, musicURLIngressNoticeTimeout)
+			defer cancel()
+			sendErr = b.sendDurableMusicFailureNotice(ctx, target, userID, generation, spec, true)
+		})
+		return sendErr
 	}
-	noticeSpec := spec.toDiscordMessageSpec()
-	noticeSpec.Content = requesterMention(userID, "")
-	noticeSpec.Ephemeral = false
-	notice, err := runtime.CreateChannelMessage(channelID, noticeSpec)
-	if err != nil {
-		return err
-	}
-	if hasMessage(notice) {
-		b.scheduleMusicNoticeDelete(guildID, channelID, notice.ID, musicURLIngressNoticeTTL)
-	}
-	return nil
 }
 
 func musicURLIngressFailureNoticeDescription(err error) string {

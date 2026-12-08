@@ -36,7 +36,22 @@ func (e *inactiveActivityReconcileBlocked) isInactiveRetirement() bool {
 // may acknowledge (against the original epochs), defer or return the credit.
 // A zero retryAt with unresolved evidence uses the scheduler's normal backoff.
 func (b *Bot) reconcileInactiveActivity(ctx context.Context, s inactiveActivitySnapshot) (exact, overflow inactiveActivityMask, retryAt time.Time, err error) {
+	if s.cell == nil || !s.registered || s.guildID == "" || s.cell.channelID == "" {
+		return 0, 0, time.Time{}, fmt.Errorf("inactive activity reconciliation requires a registered channel")
+	}
+	target := cleanupChannelTarget{GuildID: s.guildID, ID: s.cell.channelID}
+	recovery := b.beginCleanupTopologyRecovery(ctx, target.taskKey())
+	if recovery == nil {
+		return 0, 0, time.Time{}, ctx.Err()
+	}
+	defer b.endCleanupTopologyRecovery(recovery)
+	ctx = recovery.ctx
+	topology := recovery.topology
 	defer func() {
+		if !b.cleanupTopologyMatches(topology) {
+			exact, overflow, retryAt, err = 0, 0, time.Time{}, context.Canceled
+			return
+		}
 		if canceled := ctx.Err(); canceled != nil {
 			exact, overflow, retryAt = 0, 0, time.Time{}
 			if block, ok := err.(*inactiveActivityReconcileBlocked); !ok || !block.isInactiveRetirement() {
@@ -44,12 +59,8 @@ func (b *Bot) reconcileInactiveActivity(ctx context.Context, s inactiveActivityS
 			}
 		}
 	}()
-	if s.cell == nil || !s.registered || s.guildID == "" || s.cell.channelID == "" {
-		return 0, 0, time.Time{}, fmt.Errorf("inactive activity reconciliation requires a registered channel")
-	}
-	target := cleanupChannelTarget{GuildID: s.guildID, ID: s.cell.channelID}
 	config, err := b.readInactiveActivityReconcilePolicy(ctx, target)
-	if err != nil {
+	if err != nil || !b.cleanupTopologyMatches(topology) {
 		return 0, 0, time.Time{}, err
 	}
 	exact, overflow = inactiveActivityEvidenceMask(s.exact), inactiveActivityEvidenceMask(s.overflow)
@@ -70,7 +81,7 @@ func (b *Bot) reconcileInactiveActivity(ctx context.Context, s inactiveActivityS
 		if s.overflow.humanAt.IsZero() {
 			return exact, overflow, time.Time{}, nil
 		}
-		settled, retryAt, err := b.reconcileInactiveActivityGuildHuman(ctx, target, config, s.overflow)
+		settled, retryAt, err := b.reconcileInactiveActivityGuildHuman(ctx, target, config, s.overflow, topology)
 		if err != nil {
 			return 0, 0, retryAt, err
 		}
@@ -82,7 +93,7 @@ func (b *Bot) reconcileInactiveActivity(ctx context.Context, s inactiveActivityS
 		if (exact|overflow)&inactiveActivityTimerRepair == 0 {
 			return exact, overflow, time.Time{}, nil
 		}
-		settled, retryAt, err := b.reconcileInactiveActivityTimer(ctx, target, config)
+		settled, retryAt, err := b.reconcileInactiveActivityTimer(ctx, target, config, topology)
 		if !settled {
 			// Keep human evidence too until the timer observation holds;
 			// a replacement inactive policy may still need it.
@@ -146,6 +157,10 @@ func (b *Bot) inactiveActivityReconcilePermissionRetry(config *models.Channel) t
 }
 
 func (b *Bot) reconcileInactiveActivityReceipt(ctx context.Context, target cleanupChannelTarget, at time.Time, crossed *inactiveActivityFinalization, observed *models.Channel) (*models.Channel, bool, time.Time, error) {
+	topology, open := b.captureCleanupTopology(target.taskKey())
+	if !open {
+		return nil, false, time.Time{}, nil
+	}
 	disposition, armed, err := b.persistInactiveActivity(ctx, target, at, crossed, observed)
 	if err != nil || disposition != inactiveActivityPersistenceAdvanced && disposition != inactiveActivityPersistenceCovered {
 		return nil, false, time.Time{}, err
@@ -173,14 +188,14 @@ func (b *Bot) reconcileInactiveActivityReceipt(ctx context.Context, target clean
 		return current, owned, time.Time{}, err
 	}
 	if owner == nil || owner.Mode == CleanupModeInactive {
-		if b.installInactiveCleanupRuntime(ctx, target, current, owner) {
+		if b.installInactiveCleanupRuntime(ctx, target, current, owner, topology) {
 			return current, true, time.Time{}, nil
 		}
 	}
 	return nil, false, time.Time{}, nil
 }
 
-func (b *Bot) reconcileInactiveActivityGuildHuman(ctx context.Context, target cleanupChannelTarget, config *models.Channel, e inactiveActivityEvidence) (bool, time.Time, error) {
+func (b *Bot) reconcileInactiveActivityGuildHuman(ctx context.Context, target cleanupChannelTarget, config *models.Channel, e inactiveActivityEvidence, topology cleanupTopologyWitness) (bool, time.Time, error) {
 	observed := *config
 	lowerBound := e.humanAt.Add(time.Duration(observed.Interval) * time.Second)
 	if retryAt := b.inactiveActivityReconcilePermissionRetry(&observed); !retryAt.IsZero() {
@@ -196,9 +211,12 @@ func (b *Bot) reconcileInactiveActivityGuildHuman(ctx context.Context, target cl
 		}
 		b.cleanupTasksMux.RLock()
 		defer b.cleanupTasksMux.RUnlock()
-		return b.cleanupTaskStops[target.taskKey()] == 0 && ctx.Err() == nil, ctx.Err()
+		return b.cleanupTaskStops[target.taskKey()] == 0 && b.cleanupTopologyMatches(topology) && ctx.Err() == nil, ctx.Err()
 	}}
 	human, err := b.newestInactiveActivityReconcileHuman(ctx, target, observed.LastActivity, dispatch)
+	if ctx.Err() != nil || !b.cleanupTopologyMatches(topology) {
+		return false, time.Time{}, context.Canceled
+	}
 	if err != nil {
 		retryAt, err := b.resolveInactiveActivityReconcileFailure(ctx, &observed, err)
 		return false, retryAt, err
@@ -270,7 +288,7 @@ func (b *Bot) newestInactiveActivityReconcileHuman(ctx context.Context, target c
 	return nil, nil
 }
 
-func (b *Bot) reconcileInactiveActivityTimer(ctx context.Context, target cleanupChannelTarget, config *models.Channel) (bool, time.Time, error) {
+func (b *Bot) reconcileInactiveActivityTimer(ctx context.Context, target cleanupChannelTarget, config *models.Channel, topology cleanupTopologyWitness) (bool, time.Time, error) {
 	observed := *config
 	scope := timerQueueRecoveryScope{policyRevision: observed.PolicyRevision, configGeneration: observed.ConfigGeneration}
 	if !scope.isScoped() {
@@ -279,7 +297,10 @@ func (b *Bot) reconcileInactiveActivityTimer(ctx context.Context, target cleanup
 	if retryAt := b.inactiveActivityReconcilePermissionRetry(&observed); !retryAt.IsZero() {
 		return false, retryAt, nil
 	}
-	if err := b.scanTimerRecoveryMessages(ctx, target, &observed, true, scope); err != nil {
+	if err := b.scanTimerRecoveryMessagesWithTopology(ctx, target, &observed, true, scope, topology); err != nil {
+		if ctx.Err() != nil || !b.cleanupTopologyMatches(topology) {
+			return false, time.Time{}, context.Canceled
+		}
 		retryAt, err := b.resolveInactiveActivityReconcileFailure(ctx, &observed, err)
 		return false, retryAt, err
 	}
@@ -293,7 +314,7 @@ func (b *Bot) reconcileInactiveActivityTimer(ctx context.Context, target cleanup
 	// A permission hold is an error, not a nil policy miss. This final exact
 	// check therefore distinguishes completion from these interruptions.
 	matches, err := b.validateExpectedTimerCleanupConfigForBackfill(ctx, target.GuildID, target.ID, observed.Interval, observed.ConfigGeneration, observed.PolicyRevision, scope)
-	return matches, time.Time{}, err
+	return matches && b.cleanupTopologyMatches(topology), time.Time{}, err
 }
 
 func (b *Bot) resolveInactiveActivityReconcileFailure(ctx context.Context, observed *models.Channel, requestErr error) (time.Time, error) {

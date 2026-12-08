@@ -21,7 +21,7 @@ func TestMusicURLMessageRefusedDuringShutdownStaysUntouched(t *testing.T) {
 				var configLookups, continuations, completions atomic.Int32
 				f.bot.getMusicPanelConfigFn = func(string) (*models.MusicChannel, error) {
 					configLookups.Add(1)
-					return &models.MusicChannel{ChannelID: &f.channelID, Enabled: true}, nil
+					return &models.MusicChannel{ChannelID: &f.channelID, ConfigGeneration: 1, Enabled: true}, nil
 				}
 				f.bot.Stop()
 
@@ -45,8 +45,8 @@ func TestMusicURLMessageRefusedDuringShutdownStaysUntouched(t *testing.T) {
 					t.Fatalf("shutdown config lookups=%d continuations=%d, want none", configLookups.Load(), continuations.Load())
 				}
 				enqueued, deleted, lookups := f.snapshot()
-				if len(enqueued)+len(deleted)+len(lookups)+len(f.notices) != 0 {
-					t.Fatalf("refused request was touched: lookups=%v enqueued=%v deleted=%v notices=%d", lookups, enqueued, deleted, len(f.notices))
+				if len(enqueued)+len(deleted)+len(lookups)+len(f.notices)+len(f.noticeFixture.expiries) != 0 {
+					t.Fatalf("refused request was touched: lookups=%v enqueued=%v deleted=%v notices=%d expiries=%d", lookups, enqueued, deleted, len(f.notices), len(f.noticeFixture.expiries))
 				}
 				requireMusicCapacity(t, f.bot, 0, 0, 0)
 			})
@@ -107,10 +107,9 @@ func TestMusicURLShutdownCancelsAuthorizedWorkButLeavesQueuedMessageUntouched(t 
 		if len(enqueued) != 0 || !slices.Equal(lookups, []string{musicGuildOrderTrackURL(1)}) || !slices.Equal(deleted, []string{"message-1"}) {
 			t.Fatalf("shutdown effects: lookups=%v enqueued=%v deleted=%v, want only active URL looked up and deleted", lookups, enqueued, deleted)
 		}
-		if len(f.notices) != 1 {
-			t.Fatalf("shutdown notices = %d, want one for authorized work only", len(f.notices))
+		if len(f.notices) != 0 || len(f.noticeFixture.expiries) != 0 {
+			t.Fatalf("shutdown notices = %d, expiries = %d, want no dispatch after cancellation", len(f.notices), len(f.noticeFixture.expiries))
 		}
-		requireMusicErrorSpec(t, <-f.notices, musicURLIngressFailureNoticeDescription(context.Canceled))
 		requireMusicCapacity(t, f.bot, 0, 0, 0)
 	})
 }

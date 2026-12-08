@@ -352,8 +352,9 @@ func (b *Bot) convergeInactiveActivityRuntime(ctx context.Context, target cleanu
 		}
 	}
 	taskKey := target.taskKey()
+	topology, open := b.captureCleanupTopology(taskKey)
 	failures := 0
-	for ctx.Err() == nil && b.waitForCleanupTaskStopResolution(ctx, taskKey, nil) {
+	for open && ctx.Err() == nil && b.waitForCleanupTaskStopResolution(ctx, taskKey, nil) && b.cleanupTopologyMatches(topology) {
 		owner := b.currentCleanupTask(taskKey)
 		current, err := readPolicy(ctx, target)
 		if ctx.Err() != nil || err == errInactiveGatewayPolicyWitnessChanged {
@@ -380,7 +381,7 @@ func (b *Bot) convergeInactiveActivityRuntime(ctx context.Context, target cleanu
 					return nil, false
 				}
 			}
-			if b.installInactiveCleanupRuntime(ctx, target, current, owner) {
+			if b.installInactiveCleanupRuntime(ctx, target, current, owner, topology) {
 				return nil, true
 			}
 		}

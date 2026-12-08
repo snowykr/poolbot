@@ -122,7 +122,7 @@ func TestInactiveRuntimeStopCancelsAndJoinsFirstPolicyRead(t *testing.T) {
 	}
 
 	// This caller does not inherit cancellation from the bot lifecycle.
-	if !b.installInactiveCleanupRuntime(t.Context(), target, &live, nil) {
+	if !b.installInactiveCleanupRuntime(t.Context(), target, &live, nil, requireOpenCleanupTopology(t, b, target.taskKey())) {
 		t.Fatal("failed to start tracked inactive runtime")
 	}
 	requireSignal(t, reading, "inactive runtime to start the task-context read")

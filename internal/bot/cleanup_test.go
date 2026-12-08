@@ -743,7 +743,7 @@ func TestConditionalReplaceKeepsPreviousOwnerWhenNewContextCancels(t *testing.T)
 		installed bool
 	}, 1)
 	go func() {
-		ctx, task, installed := b.installCleanupTaskConditionally(parent, taskKey, cleanupTaskReplaceIfCurrent, previousTask, func(cancel context.CancelFunc) *CleanupTask {
+		ctx, task, installed := b.installCleanupTaskConditionally(parent, taskKey, requireOpenCleanupTopology(t, b, taskKey), cleanupTaskReplaceIfCurrent, previousTask, func(cancel context.CancelFunc) *CleanupTask {
 			return &CleanupTask{ChannelID: "channel-1", Interval: 600, Mode: CleanupModeTimer, cancel: cancel}
 		})
 		resultCh <- struct {
@@ -799,7 +799,7 @@ func TestConditionalInstallRemovesTaskWhenNewContextCancels(t *testing.T) {
 		installed bool
 	}, 1)
 	go func() {
-		ctx, task, installed := b.installCleanupTaskConditionally(parent, taskKey, cleanupTaskInstallIfEmpty, nil, func(cancel context.CancelFunc) *CleanupTask {
+		ctx, task, installed := b.installCleanupTaskConditionally(parent, taskKey, requireOpenCleanupTopology(t, b, taskKey), cleanupTaskInstallIfEmpty, nil, func(cancel context.CancelFunc) *CleanupTask {
 			return &CleanupTask{ChannelID: "channel-1", Interval: 600, Mode: CleanupModeTimer, cancel: cancel}
 		})
 		resultCh <- struct {
@@ -1089,6 +1089,7 @@ func TestStopCleanupTaskDeletesInvalidPersistedConfigByGeneration(t *testing.T) 
 			Option:           CleanupModeTimer,
 			Interval:         models.TimerCleanupMinimumIntervalSeconds - 1,
 			ConfigGeneration: 3,
+			PolicyRevision:   17,
 		}, nil
 	}
 	b.removeChannelConfigFn = func(guildID, channelID string) error {
@@ -1099,13 +1100,13 @@ func TestStopCleanupTaskDeletesInvalidPersistedConfigByGeneration(t *testing.T) 
 		guardedDeletes++
 		return false, fmt.Errorf("unexpected normalized guarded remove path: %s/%s mode=%s interval=%d", guildID, channelID, expectedMode, expectedInterval)
 	}
-	b.removeChannelConfigIfGenerationMatchesFn = func(guildID, channelID string, expectedConfigGeneration int64) (bool, error) {
+	b.removeChannelConfigIfVersionMatchesFn = func(guildID, channelID string, expectedConfigGeneration, expectedPolicyRevision int64) (bool, error) {
 		generationDeletes++
 		if guildID != "guild-1" || channelID != "channel-1" {
 			return false, fmt.Errorf("unexpected generation remove args: %s/%s", guildID, channelID)
 		}
-		if expectedConfigGeneration != 3 {
-			return false, fmt.Errorf("expected invalid-config delete generation 3, got %d", expectedConfigGeneration)
+		if expectedConfigGeneration != 3 || expectedPolicyRevision != 17 {
+			return false, fmt.Errorf("invalid-config delete version = (%d, %d), want (3, 17)", expectedConfigGeneration, expectedPolicyRevision)
 		}
 		return true, nil
 	}
@@ -1175,7 +1176,7 @@ func TestStopCleanupTaskKeepsReplacementRuntimeWhenInvalidConfigDeleteMissesGene
 	b.removeChannelConfigIfMatchesFn = func(guildID, channelID, expectedMode string, expectedInterval int, expectedLastActivity *time.Time) (bool, error) {
 		return false, fmt.Errorf("unexpected normalized guarded remove path: %s/%s mode=%s interval=%d", guildID, channelID, expectedMode, expectedInterval)
 	}
-	b.removeChannelConfigIfGenerationMatchesFn = func(guildID, channelID string, expectedConfigGeneration int64) (bool, error) {
+	b.removeChannelConfigIfVersionMatchesFn = func(guildID, channelID string, expectedConfigGeneration, expectedPolicyRevision int64) (bool, error) {
 		if expectedConfigGeneration != 2 {
 			return false, fmt.Errorf("expected invalid-config delete generation 2, got %d", expectedConfigGeneration)
 		}
@@ -1293,7 +1294,7 @@ func TestStopCleanupTaskCancelsObservedRuntimeWhenInvalidConfigDeleteMissesAndPe
 			b.removeChannelConfigIfMatchesFn = func(guildID, channelID, expectedMode string, expectedInterval int, expectedLastActivity *time.Time) (bool, error) {
 				return false, fmt.Errorf("unexpected normalized guarded remove path: %s/%s mode=%s interval=%d", guildID, channelID, expectedMode, expectedInterval)
 			}
-			b.removeChannelConfigIfGenerationMatchesFn = func(guildID, channelID string, expectedConfigGeneration int64) (bool, error) {
+			b.removeChannelConfigIfVersionMatchesFn = func(guildID, channelID string, expectedConfigGeneration, expectedPolicyRevision int64) (bool, error) {
 				if expectedConfigGeneration != 2 {
 					return false, fmt.Errorf("expected invalid-config delete generation 2, got %d", expectedConfigGeneration)
 				}
@@ -2077,7 +2078,7 @@ func TestStopTimerCleanupTaskBlocksFreshInstallWhileConditionalDeletePending(t *
 		t.Fatal("expected stopCleanupTask to begin guarded conditional delete for timer cleanup")
 	}
 
-	if _, _, installed := b.installCleanupTaskConditionally(context.Background(), taskKey, cleanupTaskInstallIfEmpty, nil, func(cancel context.CancelFunc) *CleanupTask {
+	if _, _, installed := b.installCleanupTaskConditionally(context.Background(), taskKey, requireOpenCleanupTopology(t, b, taskKey), cleanupTaskInstallIfEmpty, nil, func(cancel context.CancelFunc) *CleanupTask {
 		return &CleanupTask{ChannelID: channel.ID, Interval: 300, Mode: CleanupModeInactive, cancel: cancel}
 	}); installed {
 		t.Fatal("expected timer stop to block a fresh inactive owner during conditional deletion")
@@ -2171,7 +2172,7 @@ func TestStopTimerCleanupTaskBlocksFreshInstallDuringSnapshotLookup(t *testing.T
 		t.Fatal("expected stopCleanupTask to begin snapshot lookup")
 	}
 
-	if _, _, installed := b.installCleanupTaskConditionally(context.Background(), taskKey, cleanupTaskInstallIfEmpty, nil, func(cancel context.CancelFunc) *CleanupTask {
+	if _, _, installed := b.installCleanupTaskConditionally(context.Background(), taskKey, requireOpenCleanupTopology(t, b, taskKey), cleanupTaskInstallIfEmpty, nil, func(cancel context.CancelFunc) *CleanupTask {
 		return &CleanupTask{ChannelID: channel.ID, Interval: 300, Mode: CleanupModeInactive, cancel: cancel}
 	}); installed {
 		t.Fatal("expected timer stop to block a fresh inactive owner during snapshot lookup")

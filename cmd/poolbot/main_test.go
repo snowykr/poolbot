@@ -38,6 +38,7 @@ func (d *hookedDatabase) Close() error {
 type hookedBot struct {
 	start      func(context.Context) error
 	stop       func()
+	stopErr    error
 	fatal      chan error
 	stopped    chan struct{}
 	supervised chan struct{}
@@ -56,6 +57,10 @@ func (b *hookedBot) Stop() {
 	if b.stop != nil {
 		b.stop()
 	}
+}
+
+func (b *hookedBot) ShutdownError() error {
+	return b.stopErr
 }
 
 func (b *hookedBot) FatalErrors() <-chan error {
@@ -152,6 +157,20 @@ func isClosed(ch <-chan struct{}) bool {
 		return true
 	default:
 		return false
+	}
+}
+
+func TestRunAppReportsIncompleteBotShutdown(t *testing.T) {
+	h := newAppHarness()
+	h.bot.stop = func() { h.bot.stopErr = context.DeadlineExceeded }
+	result := h.start()
+	awaitWithin(t, h.bot.supervised, "running bot")
+	h.signals <- os.Interrupt
+	if err := awaitWithin(t, result, "shutdown result"); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("runApp exit error = %v, want failed durable shutdown", err)
+	}
+	if !isClosed(h.db.closed) || !h.loggerClosed() {
+		t.Fatal("database and logger must still close after a failed durable shutdown")
 	}
 }
 

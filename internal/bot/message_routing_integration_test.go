@@ -57,10 +57,10 @@ func newMessageRoutingIntegrationFixture(t *testing.T) *messageRoutingIntegratio
 		return music.Track{}, errors.New("metadata unavailable")
 	}
 	session.ChannelMessageDeleteFn = func(string, string) error { f.deletions++; return nil }
-	session.CreateChannelMessageFn = func(string, discordMessageSpec) (*discordMessage, error) {
+	installMusicURLNoticeTestRuntime(t, b, channelID, func(string, discordMessageSpec) (*discordMessage, error) {
 		f.notices++
-		return nil, nil
-	}
+		return &discordMessage{ID: snowflakeID(panelNoticeTestCreatedAt)}, nil
+	})
 	return f
 }
 
@@ -128,7 +128,7 @@ func TestMessageRoutingIntegrationConsumedURLReleasesBeforeMetadata(t *testing.T
 		f := newMessageRoutingIntegrationFixture(t)
 		channelID := "tts-text"
 		f.bot.getMusicPanelConfigFn = func(string) (*models.MusicChannel, error) {
-			return &models.MusicChannel{ChannelID: &channelID, Enabled: true}, nil
+			return &models.MusicChannel{ChannelID: &channelID, Enabled: true, ConfigGeneration: 1}, nil
 		}
 		blocked, release := musicCapacityBarrier(t)
 		f.bot.resolveMusicTrackFn = func(context.Context, musicResolveRequest) (music.Track, error) {
@@ -165,7 +165,7 @@ func TestMessageRoutingIntegrationCancellationSettlesBeforeUncooperativeWorkRetu
 							<-blocked
 							// Late authorization must not revive a canceled URL.
 							channelID := "tts-text"
-							return &models.MusicChannel{ChannelID: &channelID, Enabled: true}, nil
+							return &models.MusicChannel{ChannelID: &channelID, Enabled: true, ConfigGeneration: 1}, nil
 						}
 						return nil, nil
 					}

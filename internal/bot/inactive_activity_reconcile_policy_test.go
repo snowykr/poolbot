@@ -10,6 +10,8 @@ import (
 	"poolbot/internal/models"
 )
 
+type inactiveActivityReconcileContextKey struct{}
+
 func inactiveActivityReconcileFixture() (*Bot, inactiveActivitySnapshot, models.Channel) {
 	target, config := inactiveActivityPersistenceFixture()
 	config.ConfigGeneration = 7
@@ -25,8 +27,8 @@ func inactiveActivityReconcileFixture() (*Bot, inactiveActivitySnapshot, models.
 func TestInactiveActivityReconcileUsesReturnedExactArm(t *testing.T) {
 	for _, name := range []string{"current owner", "permission held without owner", "policy moved after persistence", "ambiguous crossed clear"} {
 		t.Run(name, func(t *testing.T) {
-			ctx := t.Context()
 			b, s, config := inactiveActivityReconcileFixture()
+			ctx := context.WithValue(t.Context(), inactiveActivityReconcileContextKey{}, s.cell)
 			s.exact = inactiveActivityEvidence{humanAt: config.LastActivity.Add(-time.Second), repair: true}
 			key := (cleanupChannelTarget{GuildID: s.guildID, ID: s.cell.channelID}).taskKey()
 			owner := newInactiveCleanupTaskFromConfig(s.cell.channelID, &config, nil)
@@ -42,7 +44,7 @@ func TestInactiveActivityReconcileUsesReturnedExactArm(t *testing.T) {
 			}
 			reads := 0
 			b.getInactiveCleanupChannelConfigFn = func(got context.Context, guildID, channelID string) (*models.Channel, error) {
-				if got != ctx || guildID != s.guildID || channelID != s.cell.channelID {
+				if got.Value(inactiveActivityReconcileContextKey{}) != s.cell || got.Err() != nil || guildID != s.guildID || channelID != s.cell.channelID {
 					t.Fatalf("wrong policy read: %v %s/%s", got, guildID, channelID)
 				}
 				reads++
@@ -187,7 +189,7 @@ func TestInactiveActivityReconcileTimerRequiresCompletedExactScan(t *testing.T) 
 			config.Option = CleanupModeTimer
 			s.exact.repair, s.overflow.repair = true, true
 			s.exact.humanAt = *config.LastActivity
-			ctx := t.Context()
+			ctx := context.WithValue(t.Context(), inactiveActivityReconcileContextKey{}, s.cell)
 			var wantRetry time.Time
 			if name == "permission held" {
 				wantRetry = b.cleanupNow().Add(time.Minute)
@@ -196,7 +198,7 @@ func TestInactiveActivityReconcileTimerRequiresCompletedExactScan(t *testing.T) 
 			b.getInactiveCleanupChannelConfigFn = func(context.Context, string, string) (*models.Channel, error) { return &config, nil }
 			scoped := config
 			b.getScopedTimerChannelConfigFn = func(got context.Context, guildID, channelID string) (*models.Channel, error) {
-				if got != ctx || guildID != s.guildID || channelID != s.cell.channelID {
+				if got.Value(inactiveActivityReconcileContextKey{}) != s.cell || got.Err() != nil || guildID != s.guildID || channelID != s.cell.channelID {
 					t.Fatalf("timer scanner used wrong read: %v %s/%s", got, guildID, channelID)
 				}
 				current := scoped
@@ -239,11 +241,11 @@ func TestInactiveActivityReconcileRetriesDeniedWriteWithoutAnotherRequest(t *tes
 		fetches++
 		return nil, missingPermissionsError()
 	}
-	ctx := t.Context()
+	ctx := context.WithValue(t.Context(), inactiveActivityReconcileContextKey{}, s.cell)
 	writes := 0
 	writeErr := errors.New("permission CAS response lost")
 	b.recordCleanupPermissionDenialFn = func(got context.Context, guildID, channelID string, revision int64, attempts int, retryAt time.Time) (*models.Channel, error) {
-		if got != ctx || guildID != s.guildID || channelID != s.cell.channelID || revision != config.PolicyRevision || attempts != 0 || fetches != 1 {
+		if got.Value(inactiveActivityReconcileContextKey{}) != s.cell || got.Err() != nil || guildID != s.guildID || channelID != s.cell.channelID || revision != config.PolicyRevision || attempts != 0 || fetches != 1 {
 			t.Fatalf("denial write changed scope: %v %s/%s revision=%d attempts=%d fetches=%d", got, guildID, channelID, revision, attempts, fetches)
 		}
 		writes++
