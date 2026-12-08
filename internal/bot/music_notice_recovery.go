@@ -1,0 +1,147 @@
+package bot
+
+import (
+	"context"
+	"net/http"
+	"time"
+
+	"poolbot/internal/logger"
+)
+
+const (
+	musicNoticeRecoveryIdlePoll = 2 * time.Second
+	musicNoticeRecoveryPagePace = 500 * time.Millisecond
+	musicNoticeRecoveryBudget   = 10 * time.Second
+	musicNoticeHistoryBudget    = 5 * time.Second
+)
+
+func (b *Bot) startMusicNoticeRecoveryWorker() {
+	if b.backgroundContext().Err() != nil || b.musicNoticeIntentStore() == nil {
+		return
+	}
+	if _, ok := b.resolveDiscordRuntime().(discordMusicNoticeRuntime); !ok {
+		return
+	}
+
+	b.musicNoticeRecoveryOnce.Do(func() {
+		b.goBackground("music_notice_recovery", func() {
+			b.runMusicNoticeRecoveryWorker(b.backgroundContext())
+		})
+	})
+}
+
+func (b *Bot) runMusicNoticeRecoveryWorker(ctx context.Context) {
+	for ctx.Err() == nil {
+		delay := b.recoverMusicNoticePage(ctx)
+		if !b.waitForCleanupDelay(ctx, delay) {
+			return
+		}
+	}
+}
+
+// recoverMusicNoticePage performs one claim and at most one authenticated read.
+// No outcome from history, including an empty page, authorizes another send.
+func (b *Bot) recoverMusicNoticePage(ctx context.Context) (pollDelay time.Duration) {
+	// Never pass an arbitrary dependency panic value to the background logger.
+	// A claimed intent remains recoverable after the lease expires.
+	defer func() {
+		if recover() != nil {
+			logMusicNoticeRecoveryFailure("panic")
+			pollDelay = musicNoticeRecoveryIdlePoll
+		}
+	}()
+
+	store := b.musicNoticeIntentStore()
+	runtime, ok := b.resolveDiscordRuntime().(discordMusicNoticeRuntime)
+	if store == nil || !ok || ctx.Err() != nil {
+		return musicNoticeRecoveryIdlePoll
+	}
+
+	stepCtx, cancel := context.WithTimeout(ctx, musicNoticeRecoveryBudget)
+	defer cancel()
+	intent, err := store.ClaimDueMusicNoticeIntent(stepCtx)
+	if err != nil {
+		if ctx.Err() == nil {
+			logMusicNoticeRecoveryFailure("claim_failed")
+		}
+		return musicNoticeRecoveryIdlePoll
+	}
+	if intent == nil || stepCtx.Err() != nil {
+		return musicNoticeRecoveryIdlePoll
+	}
+	if intent.LeaseToken == "" {
+		// The empty token is reserved for the original send path, never recovery.
+		logMusicNoticeRecoveryFailure("missing_lease")
+		return musicNoticeRecoveryIdlePoll
+	}
+
+	// Leave time in the operation budget to persist a retry after a REST timeout.
+	historyCtx, cancelHistory := context.WithTimeout(stepCtx, musicNoticeHistoryBudget)
+	defer cancelHistory()
+	matchedID, nextBefore, err := runtime.ReadMarkedMusicNoticePage(historyCtx, intent.ChannelID, intent.BotUserID, intent.Marker, intent.BeforeMessageID)
+	if ctx.Err() != nil {
+		return musicNoticeRecoveryIdlePoll
+	}
+
+	backoff := computeExpiryRetryDelay(int(min(intent.Attempts, 30)))
+	retryDelay := musicNoticeRecoveryPagePace
+	pollDelay = musicNoticeRecoveryPagePace
+	switch {
+	case err != nil:
+		category := musicNoticeDiscordFailureCategory(err)
+		logMusicNoticeRecoveryFailure(category)
+		nextBefore = intent.BeforeMessageID
+		retryDelay = backoff
+		if category == "rate_limited" {
+			// Honor Discord's hint even when it exceeds the ordinary retry cap.
+			// Also pause this worker so another intent cannot immediately hit the same bucket.
+			retryDelay = max(retryDelay, classifyDiscordAPIError(err).retryAfter)
+			pollDelay = retryDelay
+		}
+	case matchedID != "":
+		createdAt, parseErr := messageSnowflakeTimestamp(matchedID)
+		if parseErr == nil {
+			createdAt = normalizeTimestamp(createdAt)
+			// A false result is a lost lease; never retry settlement under that token.
+			if _, err := store.PromoteMusicNoticeIntent(stepCtx, intent.Marker, intent.LeaseToken, matchedID, createdAt, createdAt.Add(musicURLIngressNoticeTTL)); err != nil {
+				if ctx.Err() == nil {
+					logMusicNoticeRecoveryFailure("promote_failed")
+				}
+				return musicNoticeRecoveryIdlePoll
+			}
+			return pollDelay
+		}
+		logMusicNoticeRecoveryFailure("invalid_match_id")
+		nextBefore = intent.BeforeMessageID
+		retryDelay = backoff
+	case nextBefore == "":
+		// A later sweep can find a notice absent when this history snapshot was read.
+		retryDelay = backoff
+	}
+
+	if _, err := store.RescheduleMusicNoticeIntent(stepCtx, intent.Marker, intent.LeaseToken, nextBefore, retryDelay); err != nil {
+		if ctx.Err() == nil {
+			logMusicNoticeRecoveryFailure("reschedule_failed")
+		}
+		return max(pollDelay, musicNoticeRecoveryIdlePoll)
+	}
+	return pollDelay
+}
+
+func musicNoticeDiscordFailureCategory(err error) string {
+	info := classifyDiscordAPIError(err)
+	switch {
+	case info.statusCodeIs(http.StatusTooManyRequests):
+		return "rate_limited"
+	case info.statusCodeIs(http.StatusForbidden), info.statusCodeIs(http.StatusUnauthorized), info.hasCode(discordErrCodeMissingAccess, discordErrCodeMissingPermissions):
+		return "access_denied"
+	case classifyDiscordRequestFailure(err) == discordRequestFailureChannelGone:
+		return "channel_unavailable"
+	default:
+		return "discord_request_failed"
+	}
+}
+
+func logMusicNoticeRecoveryFailure(category string) {
+	logger.Warn("event=%q outcome=%q", "music_notice_recovery", category)
+}

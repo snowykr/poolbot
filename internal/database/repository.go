@@ -519,31 +519,6 @@ func (d *Database) removeTimerConfigIfMatchesAndInvalidateMessageExpiries(ctx co
 	return true, nil
 }
 
-// UpdateLastActivity updates the last activity timestamp for a channel.
-func (d *Database) UpdateLastActivity(guildID, channelID string, lastActivity *time.Time) error {
-	query := `
-		UPDATE channels
-		SET last_activity = $1, updated_at = CURRENT_TIMESTAMP
-		WHERE guild_id = $2 AND channel_id = $3
-	`
-
-	result, err := d.db.Exec(query, lastActivity, guildID, channelID)
-	if err != nil {
-		return fmt.Errorf("failed to update last activity: %w", err)
-	}
-
-	rowsAffected, err := result.RowsAffected()
-	if err != nil {
-		return fmt.Errorf("failed to get rows affected: %w", err)
-	}
-
-	if rowsAffected == 0 {
-		return fmt.Errorf("no rows updated for guild_id=%s, channel_id=%s", guildID, channelID)
-	}
-
-	return nil
-}
-
 // UpdateLastActivityIfInactiveAndEnabled updates last activity for active inactive-mode rows only.
 func (d *Database) UpdateLastActivityIfInactiveAndEnabled(guildID, channelID string, lastActivity *time.Time) (*models.InactiveRearmDecision, error) {
 	if lastActivity == nil {
@@ -906,129 +881,6 @@ func (d *Database) ListAllTTSRoleGrantReceiptGuildIDs() ([]string, error) {
 	return guildIDs, nil
 }
 
-// ReplaceTTSChannelConfig overwrites the guild-scoped TTS access configuration for one guild.
-func (d *Database) ReplaceTTSChannelConfig(config *models.TTSChannelConfig) (*models.TTSChannelConfig, error) {
-	if config == nil {
-		return nil, fmt.Errorf("tts channel config is nil")
-	}
-	normalizedChannelID := normalizeTrimmedOptionalString(config.ChannelID)
-	normalizedExternalBotUserID := normalizeTrimmedOptionalString(config.ExternalBotUserID)
-	normalizedChatRoleID := normalizeTrimmedOptionalString(config.ChatRoleID)
-
-	query := `
-		INSERT INTO tts_channels (guild_id, channel_id, external_tts_bot_user_id, chat_role_id, enabled)
-		VALUES ($1, $2, $3, $4, $5)
-		ON CONFLICT(guild_id)
-		DO UPDATE SET
-			channel_id = excluded.channel_id,
-			external_tts_bot_user_id = excluded.external_tts_bot_user_id,
-			chat_role_id = excluded.chat_role_id,
-			enabled = excluded.enabled,
-			config_generation = CASE
-				WHEN tts_channels.channel_id IS DISTINCT FROM excluded.channel_id
-					OR tts_channels.external_tts_bot_user_id IS DISTINCT FROM excluded.external_tts_bot_user_id
-					OR tts_channels.chat_role_id IS DISTINCT FROM excluded.chat_role_id
-					OR tts_channels.enabled IS DISTINCT FROM excluded.enabled
-				THEN tts_channels.config_generation + 1
-				ELSE tts_channels.config_generation
-			END,
-			updated_at = CASE
-				WHEN tts_channels.channel_id IS DISTINCT FROM excluded.channel_id
-					OR tts_channels.external_tts_bot_user_id IS DISTINCT FROM excluded.external_tts_bot_user_id
-					OR tts_channels.chat_role_id IS DISTINCT FROM excluded.chat_role_id
-					OR tts_channels.enabled IS DISTINCT FROM excluded.enabled
-				THEN CURRENT_TIMESTAMP
-				ELSE tts_channels.updated_at
-			END
-		RETURNING guild_id, channel_id, external_tts_bot_user_id, chat_role_id, config_generation, enabled
-	`
-
-	stored := &models.TTSChannelConfig{}
-	if err := scanTTSChannelConfig(d.db.QueryRow(query,
-		config.GuildID,
-		normalizedChannelID,
-		normalizedExternalBotUserID,
-		normalizedChatRoleID,
-		config.Enabled,
-	), stored); err != nil {
-		return nil, fmt.Errorf("failed to replace TTS channel config: %w", err)
-	}
-
-	*config = *stored
-
-	return stored, nil
-}
-
-// DeleteTTSChannelConfig removes the guild-scoped TTS access configuration for one guild.
-func (d *Database) DeleteTTSChannelConfig(guildID string) error {
-	if _, err := d.db.Exec(`
-		DELETE FROM tts_channels
-		WHERE guild_id = $1
-	`, guildID); err != nil {
-		return fmt.Errorf("failed to delete TTS channel config: %w", err)
-	}
-
-	return nil
-}
-
-// RestoreTTSChannelConfig restores the full guild-scoped TTS access configuration snapshot for one guild.
-func (d *Database) RestoreTTSChannelConfig(config *models.TTSChannel) error {
-	if config == nil {
-		return fmt.Errorf("tts channel snapshot is nil")
-	}
-	normalizedChannelID := normalizeTrimmedOptionalString(config.ChannelID)
-	normalizedExternalBotUserID := normalizeTrimmedOptionalString(config.ExternalBotUserID)
-	normalizedChatRoleID := normalizeTrimmedOptionalString(config.ChatRoleID)
-
-	tx, err := d.db.Begin()
-	if err != nil {
-		return fmt.Errorf("failed to begin TTS channel restore transaction: %w", err)
-	}
-	defer func() {
-		_ = tx.Rollback()
-	}()
-
-	if _, err := tx.Exec(`
-		DELETE FROM tts_channels
-		WHERE guild_id = $1
-	`, config.GuildID); err != nil {
-		return fmt.Errorf("failed to delete probe TTS channel config before restore: %w", err)
-	}
-
-	if _, err := tx.Exec(`
-		INSERT INTO tts_channels (
-			id,
-			guild_id,
-			channel_id,
-			external_tts_bot_user_id,
-			chat_role_id,
-			config_generation,
-			enabled,
-			created_at,
-			updated_at
-		)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
-	`,
-		config.ID,
-		config.GuildID,
-		normalizedChannelID,
-		normalizedExternalBotUserID,
-		normalizedChatRoleID,
-		config.ConfigGeneration,
-		config.Enabled,
-		config.CreatedAt,
-		config.UpdatedAt,
-	); err != nil {
-		return fmt.Errorf("failed to insert restored TTS channel config: %w", err)
-	}
-
-	if err := tx.Commit(); err != nil {
-		return fmt.Errorf("failed to commit TTS channel restore transaction: %w", err)
-	}
-
-	return nil
-}
-
 // UpsertTTSChannelID updates only the configured TTS channel for one guild.
 func (d *Database) UpsertTTSChannelID(guildID, channelID string) (*models.TTSChannelConfig, error) {
 	normalizedChannelID := normalizeTrimmedOptionalString(&channelID)
@@ -1296,46 +1148,6 @@ func (d *Database) DeleteTTSUserVoice(guildID, userID string) error {
 		WHERE guild_id = $1 AND user_id = $2
 	`, guildID, userID); err != nil {
 		return fmt.Errorf("failed to delete TTS user voice: %w", err)
-	}
-
-	return nil
-}
-
-// RestoreTTSUserVoice restores the full stored TTS voice snapshot for one guild/user pair.
-func (d *Database) RestoreTTSUserVoice(voice *models.TTSUserVoice) error {
-	if voice == nil {
-		return fmt.Errorf("tts user voice snapshot is nil")
-	}
-	normalizedVoiceKey := strings.TrimSpace(voice.VoiceKey)
-	if normalizedVoiceKey == "" {
-		return fmt.Errorf("tts user voice snapshot has empty voice key")
-	}
-	normalizedVoiceKey = tts.NormalizeVoiceKey(normalizedVoiceKey)
-
-	tx, err := d.db.Begin()
-	if err != nil {
-		return fmt.Errorf("failed to begin TTS user voice restore transaction: %w", err)
-	}
-	defer func() {
-		_ = tx.Rollback()
-	}()
-
-	if _, err := tx.Exec(`
-		DELETE FROM tts_user_voices
-		WHERE guild_id = $1 AND user_id = $2
-	`, voice.GuildID, voice.UserID); err != nil {
-		return fmt.Errorf("failed to delete probe TTS user voice before restore: %w", err)
-	}
-
-	if _, err := tx.Exec(`
-		INSERT INTO tts_user_voices (id, guild_id, user_id, voice_key, created_at, updated_at)
-		VALUES ($1, $2, $3, $4, $5, $6)
-	`, voice.ID, voice.GuildID, voice.UserID, normalizedVoiceKey, voice.CreatedAt, voice.UpdatedAt); err != nil {
-		return fmt.Errorf("failed to insert restored TTS user voice: %w", err)
-	}
-
-	if err := tx.Commit(); err != nil {
-		return fmt.Errorf("failed to commit TTS user voice restore transaction: %w", err)
 	}
 
 	return nil
@@ -1769,53 +1581,6 @@ func (d *Database) UpsertMessageExpiry(expiry *models.MessageExpiry) error {
 	return nil
 }
 
-// InsertMissingMessageExpiry inserts an expiry row only when the message is not already queued.
-func (d *Database) InsertMissingMessageExpiry(expiry *models.MessageExpiry) (bool, error) {
-	if expiry == nil {
-		return false, fmt.Errorf("message expiry is nil")
-	}
-
-	result, err := d.db.Exec(`
-		INSERT INTO message_expiries (
-			guild_id,
-			channel_id,
-			message_id,
-			source,
-			created_at,
-			expires_at,
-			available_at,
-			config_generation,
-			attempts,
-			state,
-			lease_token,
-			lease_until,
-			worker_id,
-			last_error
-		)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 0, 'pending', NULL, NULL, NULL, NULL)
-		ON CONFLICT (message_id) DO NOTHING
-	`,
-		expiry.GuildID,
-		expiry.ChannelID,
-		expiry.MessageID,
-		expiry.Source,
-		expiry.CreatedAt,
-		expiry.ExpiresAt,
-		expiry.AvailableAt,
-		expiry.ConfigGeneration,
-	)
-	if err != nil {
-		return false, fmt.Errorf("failed to insert missing message expiry: %w", err)
-	}
-
-	rowsAffected, err := result.RowsAffected()
-	if err != nil {
-		return false, fmt.Errorf("failed to get rows affected: %w", err)
-	}
-
-	return rowsAffected > 0, nil
-}
-
 // EnsureMessageExpiryIfTimerConfigMatches attempts to ensure the timer-config-matching expiry row is current.
 //
 // It returns true only when it inserts a new row or refreshes an existing failed/stale row. It returns false
@@ -2223,31 +1988,6 @@ func (d *Database) InvalidateMessageExpiriesForChannel(guildID, channelID string
 	`, guildID, channelID)
 	if err != nil {
 		return 0, fmt.Errorf("failed to invalidate message expiries for channel: %w", err)
-	}
-
-	rowsAffected, err := result.RowsAffected()
-	if err != nil {
-		return 0, fmt.Errorf("failed to get rows affected: %w", err)
-	}
-
-	return rowsAffected, nil
-}
-
-// RecomputePendingMessageExpiriesForChannel updates pending expiry rows for a channel to a new timer config.
-func (d *Database) RecomputePendingMessageExpiriesForChannel(guildID, channelID string, interval time.Duration, configGeneration int64) (int64, error) {
-	result, err := d.db.Exec(`
-		UPDATE message_expiries
-		SET expires_at = created_at + ($3 * interval '1 microsecond'),
-		    available_at = created_at + ($3 * interval '1 microsecond'),
-		    config_generation = $4,
-		    updated_at = CURRENT_TIMESTAMP
-		WHERE guild_id = $1
-		  AND channel_id = $2
-		  AND state = 'pending'
-		  AND source <> 'music_url_notice'
-	`, guildID, channelID, interval.Microseconds(), configGeneration)
-	if err != nil {
-		return 0, fmt.Errorf("failed to recompute pending message expiries for channel: %w", err)
 	}
 
 	rowsAffected, err := result.RowsAffected()

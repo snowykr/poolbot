@@ -39,8 +39,8 @@ func TestRestoreProbeTTSStateIfUnchangedReportsWhetherItRestored(t *testing.T) {
 			name: "identical TTS config saved again during the probe",
 			duringProbe: func(t *testing.T, db *Database) {
 				t.Helper()
-				if _, err := db.ReplaceTTSChannelConfig(probeConfig()); err != nil {
-					t.Fatalf("ReplaceTTSChannelConfig returned error for identical save: %v", err)
+				if _, err := db.UpsertTTSChannelID(guildID, "probe-channel"); err != nil {
+					t.Fatalf("UpsertTTSChannelID returned error for identical save: %v", err)
 				}
 			},
 			wantRestored:  true,
@@ -74,14 +74,12 @@ func TestRestoreProbeTTSStateIfUnchangedReportsWhetherItRestored(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			db := newTestDatabase(t)
-			if _, err := db.ReplaceTTSChannelConfig(&models.TTSChannelConfig{
-				GuildID:           guildID,
-				ChannelID:         stringPtr("channel-before"),
-				ExternalBotUserID: stringPtr("bot-before"),
-				Enabled:           true,
-			}); err != nil {
-				t.Fatalf("ReplaceTTSChannelConfig returned error for seed config: %v", err)
-			}
+			insertPostgresTTSChannelConfig(t, db.db, &ttsChannelRow{
+				guildID:           guildID,
+				channelID:         stringPtr("channel-before"),
+				externalBotUserID: stringPtr("bot-before"),
+				enabled:           true,
+			})
 			if err := db.UpsertTTSUserVoice(guildID, userID, tts.VoiceKeyEdgeMale); err != nil {
 				t.Fatalf("UpsertTTSUserVoice returned error for seed voice: %v", err)
 			}

@@ -4,12 +4,14 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
-	stdErrors "errors"
+	"errors"
 	"fmt"
 	"net/http"
 	"sort"
 	"strings"
 	"time"
+
+	disgorest "github.com/disgoorg/disgo/rest"
 
 	"poolbot/internal/logger"
 	"poolbot/internal/models"
@@ -284,6 +286,26 @@ func (b *Bot) processClaimedMessageExpiries(ctx context.Context, claimed []*mode
 		return err
 	}
 
+	timerTargets, notices := targets[:0], make([]claimedMessageExpiryTarget, 0)
+	for _, target := range targets {
+		if target.requiresTimerConfig() {
+			timerTargets = append(timerTargets, target)
+		} else {
+			notices = append(notices, target)
+		}
+	}
+
+	processingErr := b.processClaimedTimerExpiries(ctx, timerTargets)
+	for _, batch := range groupClaimedMessageExpiryTargetBatches(notices) {
+		if err := ctx.Err(); err != nil {
+			return errors.Join(processingErr, err)
+		}
+		processingErr = errors.Join(processingErr, b.deleteReadyClaimedMessageExpiryBatch(ctx, batch, nil))
+	}
+	return processingErr
+}
+
+func (b *Bot) processClaimedTimerExpiries(ctx context.Context, targets []claimedMessageExpiryTarget) error {
 	currentTargets, staleTargets, err := b.partitionClaimedMessageExpiryTargetsByCurrentTimerConfig(targets)
 	if err != nil {
 		return err
@@ -395,13 +417,17 @@ func (b *Bot) deleteReadyClaimedMessageExpiryBatch(ctx context.Context, batch cl
 		return nil
 	}
 
+	if target := authorizedTargets[0]; !target.requiresTimerConfig() {
+		return b.deleteClaimedMusicNotice(ctx, target)
+	}
+
 	authorizedBatch := newClaimedMessageExpiryBatchFromTargets(authorizedTargets)
 	messageIDs := authorizedBatch.messageIDs()
 	var results []messageDeleteResult
 	var dispatchErr error
 	// Detailed delete hooks replace the whole executor in DB-less tests only.
-	if !batch.targets[0].requiresTimerConfig() || (authorizeTimerDelete == nil && b.db == nil &&
-		(b.deleteChannelMessagesDetailedTargetFn != nil || b.deleteChannelMessagesDetailedFn != nil)) {
+	if authorizeTimerDelete == nil && b.db == nil &&
+		(b.deleteChannelMessagesDetailedTargetFn != nil || b.deleteChannelMessagesDetailedFn != nil) {
 		results = b.deleteChannelMessagesDetailedTarget(authorizedBatch.channel, messageIDs)
 	} else {
 		policy := b.timerExpiryDeletePolicy(ctx, observedPolicy, authorizedTargets, authorizeTimerDelete)
@@ -409,7 +435,7 @@ func (b *Bot) deleteReadyClaimedMessageExpiryBatch(ctx context.Context, batch cl
 		results, dispatchErr = report.results, err
 	}
 	var rejected *cleanupMessageDispatchRejected
-	locallyRefused := stdErrors.As(dispatchErr, &rejected) && rejected.cause == nil
+	locallyRefused := errors.As(dispatchErr, &rejected) && rejected.cause == nil
 	deleteByMessageID := make(map[string]messageDeleteResult, len(results))
 	for _, result := range results {
 		deleteByMessageID[result.messageID] = result
@@ -478,20 +504,20 @@ func (b *Bot) deleteReadyClaimedMessageExpiryBatch(ctx context.Context, batch cl
 	// Settle earlier Discord successes before releasing any interrupted rows.
 	if interrupted && len(successful) > 0 {
 		if _, err := b.deleteClaimedMessageExpiryTargets(ctx, successful); err != nil {
-			return stdErrors.Join(dispatchErr, err)
+			return errors.Join(dispatchErr, err)
 		}
 		successful = nil
 	}
 
 	for _, key := range retryOrder {
 		if _, err := b.releaseClaimedMessageExpiryTargets(ctx, retryGroups[key], key.retryDelay, key.errorReason); err != nil {
-			return stdErrors.Join(dispatchErr, err)
+			return errors.Join(dispatchErr, err)
 		}
 	}
 
 	for _, errorReason := range failedOrder {
 		if _, err := b.markClaimedMessageExpiryTargetsFailed(ctx, failedGroups[errorReason], errorReason); err != nil {
-			return stdErrors.Join(dispatchErr, err)
+			return errors.Join(dispatchErr, err)
 		}
 	}
 
@@ -503,12 +529,12 @@ func (b *Bot) deleteReadyClaimedMessageExpiryBatch(ctx context.Context, batch cl
 
 	if len(denied) > 0 {
 		if _, err := b.recordCleanupPermissionDenial(ctx, observedPolicy); err != nil {
-			return stdErrors.Join(dispatchErr, err)
+			return errors.Join(dispatchErr, err)
 		}
 		// The channel policy, not a per-message retry delay, holds these rows.
 		// A newer policy or an already-advanced denial round owns the next attempt.
 		if _, err := b.releaseClaimedMessageExpiryTargets(ctx, denied, 0, "cleanup permission denied"); err != nil {
-			return stdErrors.Join(dispatchErr, err)
+			return errors.Join(dispatchErr, err)
 		}
 	}
 
@@ -575,6 +601,50 @@ func authorizeTimerExpiryDeleteRequest(ctx context.Context, messageIDs []string,
 	return len(remaining) == 0, nil
 }
 
+func (b *Bot) deleteClaimedMusicNotice(ctx context.Context, target claimedMessageExpiryTarget) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	// The bot can delete its own notice without Manage Messages. Never let an
+	// unrelated bulk or single-delete failure settle this exact-ID obligation.
+	deleteErr := b.deleteMusicNoticeTarget(ctx, target)
+	rows := []*models.MessageExpiry{target.row}
+	// Only Discord's typed Unknown Message proves this message is gone. A bare
+	// 404 or channel/access failure does not retire the obligation.
+	var restErr *disgorest.Error
+	messageGone := errors.As(deleteErr, &restErr) && restErr != nil && restErr.Response != nil &&
+		restErr.Response.StatusCode == http.StatusNotFound && restErr.Code == disgorest.JSONErrorCodeUnknownMessage
+	if deleteErr == nil || messageGone {
+		_, err := b.deleteClaimedMessageExpiries(ctx, rows)
+		return err
+	}
+
+	reason := musicNoticeDiscordFailureCategory(deleteErr)
+	logger.Warn("event=%q outcome=%q reason=%q", "music_notice_expiry", messageDeleteOutcomeRetry, reason)
+	delay := classifyDiscordAPIError(deleteErr).retryAfter
+	if delay <= 0 {
+		delay = computeExpiryRetryDelay(target.attempts)
+	}
+	_, err := b.releaseClaimedMessageExpiries(ctx, rows, delay, reason)
+	return err
+}
+
+func (b *Bot) deleteMusicNoticeTarget(ctx context.Context, target claimedMessageExpiryTarget) error {
+	if b.deleteSingleMessageTargetFn != nil {
+		return b.deleteSingleMessageTargetFn(target.channel, target.messageID)
+	}
+	if b.deleteSingleMessageFn != nil {
+		return b.deleteSingleMessageFn(target.channel.ID, target.messageID)
+	}
+	runtime, ok := b.resolveDiscordRuntime().(interface {
+		DeleteMusicNotice(context.Context, string, string) error
+	})
+	if !ok {
+		return errMusicNoticeDiscordUnavailable
+	}
+	return runtime.DeleteMusicNotice(ctx, target.channel.ID, target.messageID)
+}
+
 func groupClaimedMessageExpiryTargetBatches(targets []claimedMessageExpiryTarget) []claimedMessageExpiryBatch {
 	ordered := append([]claimedMessageExpiryTarget(nil), targets...)
 	sort.SliceStable(ordered, func(i, j int) bool {
@@ -585,8 +655,8 @@ func groupClaimedMessageExpiryTargetBatches(targets []claimedMessageExpiryTarget
 		if leftKey != rightKey {
 			return leftKey < rightKey
 		}
-		if ordered[i].requiresTimerConfig() != ordered[j].requiresTimerConfig() {
-			return ordered[i].requiresTimerConfig()
+		if leftTimer, rightTimer := ordered[i].requiresTimerConfig(), ordered[j].requiresTimerConfig(); leftTimer != rightTimer {
+			return leftTimer
 		}
 		if !ordered[i].row.ExpiresAt.Equal(ordered[j].row.ExpiresAt) {
 			return ordered[i].row.ExpiresAt.Before(ordered[j].row.ExpiresAt)
@@ -598,6 +668,14 @@ func groupClaimedMessageExpiryTargetBatches(targets []claimedMessageExpiryTarget
 	var current []claimedMessageExpiryTarget
 	currentChannelKey := ""
 	for _, target := range ordered {
+		if !target.requiresTimerConfig() {
+			if len(current) > 0 {
+				batches = append(batches, newClaimedMessageExpiryBatchFromTargets(current))
+				current = nil
+			}
+			batches = append(batches, newClaimedMessageExpiryBatchFromTargets([]claimedMessageExpiryTarget{target}))
+			continue
+		}
 		channelKey := target.channel.taskKey()
 		if len(current) == 0 || channelKey != currentChannelKey || target.requiresTimerConfig() != current[0].requiresTimerConfig() || len(current) >= MessageDeleteBatchSize {
 			if len(current) > 0 {

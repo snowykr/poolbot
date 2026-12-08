@@ -10,10 +10,6 @@ func stringPtr(value string) *string {
 	return &value
 }
 
-func timePtr(value time.Time) *time.Time {
-	return &value
-}
-
 func stringPtrsEqual(a, b *string) bool {
 	if a == nil || b == nil {
 		return a == nil && b == nil

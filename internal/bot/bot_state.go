@@ -99,6 +99,8 @@ type Bot struct {
 	expiryWorkerMux                  sync.Mutex
 	expiryWorkerStarted              bool
 	expiryWorkerID                   string
+	musicNoticeRecoveryOnce          sync.Once
+	musicNoticeIntentStoreOverride   musicNoticeIntentRepository
 	timezone                         *time.Location
 	startupMu                        sync.Mutex
 	startupCtx                       context.Context

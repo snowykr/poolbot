@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 
 	"poolbot/internal/logger"
@@ -433,6 +434,9 @@ func (b *Bot) getMusicPanelConfigContext(ctx context.Context, guildID string) (*
 	if b.getMusicPanelConfigFn != nil {
 		return b.getMusicPanelConfig(guildID)
 	}
+	if b.db == nil {
+		return nil, fmt.Errorf("database is unavailable")
+	}
 	return b.db.GetMusicChannelConfigContext(ctx, guildID)
 }
 
@@ -700,15 +704,71 @@ func (b *Bot) handleMusicPanelModalSubmit(handle commandInteractionHandle, data 
 		return
 	}
 	if err := handle.respondDiscordMessageSpec(discordMessageSpec{Ephemeral: true}, commandInteractionResponseDeferredMessage); err != nil {
-		b.logMusicPanelInteractionFailure("url_add_defer", handle, nil, err)
+		b.logMusicPanelInteractionFailure("url_add_defer", handle, nil, musicPanelDeliveryError("interaction response", err))
 		return
+	}
+	fallback := b.newMusicPanelAddFailureFallback(handle, false)
+	sendFailure := func(spec commandMessageSpec, admissionErr error) error {
+		_, err := b.sendOrUpdateMusicPanelUserEphemeral(handle, data.MessageID, spec)
+		return fallback(spec, admissionErr, err)
 	}
 	slot.start(musicGuildWork{
 		run: func(ctx context.Context) {
-			b.addMusicTrackFromPanelModal(ctx, handle, data, userID, query)
+			b.addMusicTrackFromPanelModal(ctx, handle, data, userID, query, sendFailure)
 		},
-		abandoned: func(reason error) { b.followUpMusicPanelAbandoned("url_add_abandoned", handle, nil, reason) },
+		abandoned: func(reason error) {
+			spec := musicPanelAbandonedMessageSpec(reason)
+			_, err := b.createMusicPanelSearchFollowupMessage(handle, spec)
+			if err := fallback(spec.toCommandMessageSpec(), nil, err); err != nil {
+				b.logMusicPanelInteractionFailure("url_add_abandoned", handle, nil, err)
+			}
+		},
 	})
+}
+
+func (b *Bot) newMusicPanelAddFailureFallback(handle commandInteractionHandle, editsOriginalResponse bool) func(spec commandMessageSpec, admissionErr, deliveryErr error) error {
+	guildID := strings.TrimSpace(handle.guildID)
+	channelID := strings.TrimSpace(handle.channelID)
+	userID := handle.guildMemberUserID()
+	var once sync.Once
+	var noticeErr error
+	return func(spec commandMessageSpec, admissionErr, deliveryErr error) error {
+		if deliveryErr == nil {
+			return nil
+		}
+		if !discordInteractionResponseUndeliverable(deliveryErr, editsOriginalResponse) {
+			return musicPanelDeliveryError("interaction response", deliveryErr)
+		}
+		once.Do(func() {
+			noticeErr = musicPanelDeliveryError("interaction response", deliveryErr)
+			if guildID == "" || channelID == "" || userID == "" {
+				return
+			}
+			ctx, cancel := context.WithTimeout(b.backgroundContext(), musicPanelNoticeSendTimeout)
+			defer cancel()
+			// Do not redirect to a different channel or post in a channel that is no longer configured for music.
+			config, configErr := b.getMusicPanelConfigContext(ctx, guildID)
+			if ctx.Err() != nil || configErr != nil || config == nil || !config.Enabled || config.ChannelID == nil || strings.TrimSpace(*config.ChannelID) != channelID {
+				return
+			}
+			// Use public admission copy; playback already uses the shared sanitized embed.
+			if admissionErr != nil {
+				spec = newCommandEmbedMessageSpec("❌ 오류", musicURLIngressFailureNoticeDescription(admissionErr), musicCommandErrorColor, false)
+			}
+			if sendErr := b.sendDurableMusicPanelFailureNotice(ctx, guildID, channelID, userID, config.ConfigGeneration, spec); sendErr != nil {
+				noticeErr = musicPanelDeliveryError("channel notice", sendErr)
+				return
+			}
+			noticeErr = nil
+		})
+		return noticeErr
+	}
+}
+
+func musicPanelDeliveryError(operation string, err error) error {
+	// Discord and transport error strings can include raw payloads and webhook URLs.
+	info := classifyDiscordAPIError(err)
+	return fmt.Errorf("%s failed (%T, HTTP status %d, Discord code %d)", operation, err, info.statusCode, info.apiCode)
 }
 
 func musicPanelAbandonedMessageSpec(reason error) discordMessageSpec {
@@ -732,10 +792,10 @@ func musicPanelMissingVoiceMessageSpec() discordMessageSpec {
 	return discordMessageSpec{Embeds: []discordEmbedSpec{{Title: "❌ 오류", Description: musicPanelMissingVoiceMessage, Color: musicCommandErrorColor}}, Ephemeral: true}
 }
 
-func (b *Bot) addMusicTrackFromPanelModal(requestCtx context.Context, handle commandInteractionHandle, data musicPanelModalData, userID, query string) {
+func (b *Bot) addMusicTrackFromPanelModal(requestCtx context.Context, handle commandInteractionHandle, data musicPanelModalData, userID, query string, sendFailure func(commandMessageSpec, error) error) {
 	voiceChannelID := b.currentMusicUserVoiceChannelID(handle.guildID, userID)
 	if voiceChannelID == "" {
-		if _, sendErr := b.sendOrUpdateMusicPanelUserEphemeral(handle, data.MessageID, musicPanelMissingVoiceMessageSpec().toCommandMessageSpec()); sendErr != nil {
+		if sendErr := sendFailure(musicPanelMissingVoiceMessageSpec().toCommandMessageSpec(), nil); sendErr != nil {
 			b.logMusicPanelInteractionFailure("url_add_missing_voice_ephemeral", handle, nil, sendErr)
 		}
 		return
@@ -751,10 +811,7 @@ func (b *Bot) addMusicTrackFromPanelModal(requestCtx context.Context, handle com
 		Source:         "panel_modal",
 		PlaybackFailureNotifier: func(track music.Track) {
 			b.registerMusicPlaybackFailureNotifierWithFailureSender(track, handle, data.MessageID, nil, func(spec commandMessageSpec) error {
-				return playbackResultGate.sendFailure(func() error {
-					_, err := b.sendOrUpdateMusicPanelUserEphemeral(handle, data.MessageID, spec)
-					return err
-				})
+				return playbackResultGate.sendFailure(func() error { return sendFailure(spec, nil) })
 			})
 		},
 	})
@@ -762,13 +819,14 @@ func (b *Bot) addMusicTrackFromPanelModal(requestCtx context.Context, handle com
 		if err == nil {
 			b.stopMusicAfterStoppedRequestWasQueued(handle.guildID)
 		}
-		if _, sendErr := b.sendOrUpdateMusicPanelUserEphemeral(handle, data.MessageID, musicPanelAbandonedMessageSpec(errMusicRequestStopped).toCommandMessageSpec()); sendErr != nil {
+		if sendErr := sendFailure(musicPanelAbandonedMessageSpec(errMusicRequestStopped).toCommandMessageSpec(), nil); sendErr != nil {
 			b.logMusicPanelInteractionFailure("url_add_stopped_ephemeral", handle, nil, sendErr)
 		}
 		return
 	}
 	if err != nil {
-		if _, sendErr := b.sendOrUpdateMusicPanelUserEphemeral(handle, data.MessageID, discordMessageSpec{Embeds: []discordEmbedSpec{{Title: "❌ 오류", Description: musicPanelAdmissionErrorMessage(err), Color: musicCommandErrorColor}}, Ephemeral: true}.toCommandMessageSpec()); sendErr != nil {
+		spec := newCommandEmbedMessageSpec("❌ 오류", musicPanelAdmissionErrorMessage(err), musicCommandErrorColor, true)
+		if sendErr := sendFailure(spec, err); sendErr != nil {
 			b.logMusicPanelInteractionFailure("url_add_error_ephemeral", handle, nil, sendErr)
 		}
 		return
@@ -778,7 +836,7 @@ func (b *Bot) addMusicTrackFromPanelModal(requestCtx context.Context, handle com
 		_, err := b.sendOrUpdateMusicPanelUserEphemeral(handle, data.MessageID, discordMessageSpec{Embeds: []discordEmbedSpec{{Title: "🎵 대기열 추가", Description: musicPanelTrackTitleDescription(track), Color: musicCommandColor}}, Ephemeral: true}.toCommandMessageSpec())
 		return err
 	}); sendErr != nil {
-		b.logMusicPanelInteractionFailure("url_add_success_ephemeral", handle, nil, sendErr)
+		b.logMusicPanelInteractionFailure("url_add_success_ephemeral", handle, nil, musicPanelDeliveryError("interaction response", sendErr))
 	}
 }
 
@@ -1161,7 +1219,7 @@ func (b *Bot) handleMusicPanelSearchConfirm(handle commandInteractionHandle, dat
 	}
 	defer slot.cancelUnlessStarted()
 	if err := handle.respondDiscordMessageSpec(renderMusicPanelSearchEnqueueLoadingMessage(selected), commandInteractionResponseUpdateMessage); err != nil {
-		b.logMusicPanelInteractionFailure("confirm_loading_update", handle, session, err)
+		b.logMusicPanelInteractionFailure("confirm_loading_update", handle, session, musicPanelDeliveryError("interaction response", err))
 		return
 	}
 	b.discardMusicPanelSearchSession(session.id)
@@ -1169,29 +1227,34 @@ func (b *Bot) handleMusicPanelSearchConfirm(handle commandInteractionHandle, dat
 		b.logMusicPanelInteractionFailure("confirm_final_update_unavailable", handle, session, fmt.Errorf("interaction original response updater is unavailable"))
 		return
 	}
+	fallback := b.newMusicPanelAddFailureFallback(handle, true)
+	sendFailure := func(spec commandMessageSpec, admissionErr error) error {
+		_, err := handle.updateOriginalResponse(spec.toDiscordMessageSpec())
+		return fallback(spec, admissionErr, err)
+	}
 	slot.start(musicGuildWork{
 		run: func(ctx context.Context) {
-			b.enqueueMusicPanelSearchSelection(ctx, handle, session, userID, selected)
+			b.enqueueMusicPanelSearchSelection(ctx, handle, session, userID, selected, sendFailure)
 		},
 		abandoned: func(reason error) {
-			if _, err := handle.updateOriginalResponse(musicPanelAbandonedMessageSpec(reason)); err != nil {
+			if err := sendFailure(musicPanelAbandonedMessageSpec(reason).toCommandMessageSpec(), nil); err != nil {
 				b.logMusicPanelInteractionFailure("confirm_abandoned_update", handle, session, err)
 			}
 		},
 	})
 }
 
-func (b *Bot) enqueueMusicPanelSearchSelection(requestCtx context.Context, handle commandInteractionHandle, session *musicPanelSearchSession, userID string, selected music.Track) {
+func (b *Bot) enqueueMusicPanelSearchSelection(requestCtx context.Context, handle commandInteractionHandle, session *musicPanelSearchSession, userID string, selected music.Track, sendFailure func(commandMessageSpec, error) error) {
 	if !b.validMusicPanelSearchSession(handle, session) {
 		if _, updateErr := handle.updateOriginalResponse(renderMusicPanelSearchStaleMessage()); updateErr != nil {
-			b.logMusicPanelInteractionFailure("confirm_stale_update", handle, session, updateErr)
+			b.logMusicPanelInteractionFailure("confirm_stale_update", handle, session, musicPanelDeliveryError("interaction response", updateErr))
 		}
 		return
 	}
 	voiceChannelID := b.currentMusicUserVoiceChannelID(handle.guildID, userID)
 	if voiceChannelID == "" {
-		if _, updateErr := handle.updateOriginalResponse(musicPanelMissingVoiceMessageSpec()); updateErr != nil {
-			b.logMusicPanelInteractionFailure("confirm_missing_voice_update", handle, session, updateErr)
+		if err := sendFailure(musicPanelMissingVoiceMessageSpec().toCommandMessageSpec(), nil); err != nil {
+			b.logMusicPanelInteractionFailure("confirm_missing_voice_update", handle, session, err)
 		}
 		return
 	}
@@ -1204,10 +1267,7 @@ func (b *Bot) enqueueMusicPanelSearchSelection(requestCtx context.Context, handl
 		Source:         "panel_search_confirm",
 		PlaybackFailureNotifier: func(track music.Track) {
 			b.registerMusicPlaybackFailureNotifierWithFailureSender(track, handle, session.panelMessageID, nil, func(spec commandMessageSpec) error {
-				return playbackResultGate.sendFailure(func() error {
-					_, err := handle.updateOriginalResponse(spec.toDiscordMessageSpec())
-					return err
-				})
+				return playbackResultGate.sendFailure(func() error { return sendFailure(spec, nil) })
 			})
 		},
 	})
@@ -1215,14 +1275,16 @@ func (b *Bot) enqueueMusicPanelSearchSelection(requestCtx context.Context, handl
 		if err == nil {
 			b.stopMusicAfterStoppedRequestWasQueued(handle.guildID)
 		}
-		if _, updateErr := handle.updateOriginalResponse(musicPanelAbandonedMessageSpec(errMusicRequestStopped)); updateErr != nil {
-			b.logMusicPanelInteractionFailure("confirm_stopped_update", handle, session, updateErr)
+		if err := sendFailure(musicPanelAbandonedMessageSpec(errMusicRequestStopped).toCommandMessageSpec(), nil); err != nil {
+			b.logMusicPanelInteractionFailure("confirm_stopped_update", handle, session, err)
 		}
 		return
 	}
 	if err != nil {
-		spec := discordMessageSpec{Embeds: []discordEmbedSpec{{Title: "❌ 오류", Description: musicPanelAdmissionErrorMessage(err), Color: musicCommandErrorColor}}, Ephemeral: true}
-		_, _ = handle.updateOriginalResponse(spec)
+		spec := newCommandEmbedMessageSpec("❌ 오류", musicPanelAdmissionErrorMessage(err), musicCommandErrorColor, true)
+		if sendErr := sendFailure(spec, err); sendErr != nil {
+			b.logMusicPanelInteractionFailure("confirm_error_update", handle, session, sendErr)
+		}
 		return
 	}
 	b.refreshMusicPanel(handle.guildID)
@@ -1231,7 +1293,7 @@ func (b *Bot) enqueueMusicPanelSearchSelection(requestCtx context.Context, handl
 		_, err := handle.updateOriginalResponse(spec)
 		return err
 	}); sendErr != nil {
-		b.logMusicPanelInteractionFailure("confirm_final_update", handle, session, sendErr)
+		b.logMusicPanelInteractionFailure("confirm_final_update", handle, session, musicPanelDeliveryError("interaction response", sendErr))
 	}
 }
 
