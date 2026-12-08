@@ -273,7 +273,7 @@ func TestNewDisgoBackendBundleBuildsBinder(t *testing.T) {
 
 func TestDisgoURLMessageRoutingWaitsForMusicAuthorization(t *testing.T) {
 	channelID, otherChannelID, panelID := "654", "655", "900"
-	matched := &models.MusicChannel{GuildID: "321", ChannelID: &channelID, PanelMessageID: &panelID, Enabled: true}
+	matched := &models.MusicChannel{GuildID: "321", ChannelID: &channelID, PanelMessageID: &panelID, Enabled: true, ConfigGeneration: 1}
 	for _, test := range []struct {
 		name      string
 		config    *models.MusicChannel
@@ -348,10 +348,11 @@ func TestDisgoURLMessageRoutingWaitsForMusicAuthorization(t *testing.T) {
 				deleted.Add(1)
 				return nil
 			}
-			session.CreateChannelMessageFn = func(string, discordMessageSpec) (*discordMessage, error) {
+			noticeFixture := installMusicURLNoticeTestRuntime(t, bot, channelID, func(string, discordMessageSpec) (*discordMessage, error) {
 				notices.Add(1)
-				return nil, nil
-			}
+				return &discordMessage{ID: snowflakeID(panelNoticeTestCreatedAt)}, nil
+			})
+			noticeFixture.guildID = "321"
 			eventManager := &stubDisgoEventManager{}
 			bindDisgoBotHandlers(&disgobot.Client{EventManager: eventManager}, bot)
 			if len(eventManager.listeners) != 1 {

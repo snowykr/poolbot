@@ -31,6 +31,39 @@ func (d *Database) ReadCleanupTopology(ctx context.Context, guildID, channelID s
 	return scanCleanupTopology(d.db.QueryRowContext(ctx, readCleanupTopologyQuery, guildID, channelID))
 }
 
+// ListActiveCleanupTopologyGuildIDs includes legacy scopes with no fence row.
+// Feature configuration is not cleanup work and does not seed the inventory.
+func (d *Database) ListActiveCleanupTopologyGuildIDs(ctx context.Context) ([]string, error) {
+	rows, err := d.db.QueryContext(ctx, `
+		SELECT scope.guild_id
+		FROM (
+			SELECT guild_id FROM cleanup_topology_guilds
+			UNION SELECT guild_id FROM channels
+			UNION SELECT guild_id FROM message_expiries
+			UNION SELECT guild_id FROM music_notice_intents
+		) AS scope
+		LEFT JOIN cleanup_topology_guilds AS g ON g.guild_id = scope.guild_id
+		WHERE NOT COALESCE(g.retired, FALSE)
+		ORDER BY scope.guild_id
+	`)
+	if err != nil {
+		return nil, fmt.Errorf("list persisted cleanup guilds: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+	var ids []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, fmt.Errorf("scan persisted cleanup guild: %w", err)
+		}
+		ids = append(ids, id)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate persisted cleanup guilds: %w", err)
+	}
+	return ids, nil
+}
+
 func scanCleanupTopology(row rowScanner) (CleanupTopologyVersion, bool, error) {
 	var version CleanupTopologyVersion
 	var active bool

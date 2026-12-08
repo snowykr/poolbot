@@ -11906,10 +11906,7 @@ func TestOnMessageCreateEnqueueTimerExpiry(t *testing.T) {
 		t.Fatal("timer mode should not update last activity")
 		return nil
 	}
-	b.upsertMessageExpiryFn = func(*models.MessageExpiry) error {
-		t.Fatal("timer live enqueue should use guarded insert instead of unguarded upsert")
-		return nil
-	}
+
 	b.ensureMessageExpiryIfTimerConfigMatchesFn = func(expiry *models.MessageExpiry, expectedInterval int, expectedConfigGeneration int64) (bool, error) {
 		inserts++
 		if expiry == nil {
@@ -12001,10 +11998,7 @@ func TestOnMessageCreateEnqueueFailureLaunchesTimerQueueRecovery(t *testing.T) {
 			Interval:  300,
 		}, nil
 	}
-	b.upsertMessageExpiryFn = func(*models.MessageExpiry) error {
-		t.Fatal("timer live enqueue should use guarded insert instead of unguarded upsert")
-		return nil
-	}
+
 	b.ensureMessageExpiryIfTimerConfigMatchesFn = func(*models.MessageExpiry, int, int64) (bool, error) {
 		return false, fmt.Errorf("database unavailable")
 	}
@@ -12264,10 +12258,7 @@ func TestOnMessageCreateConfigChangeBeforeGuardedInsertLaunchesTimerQueueRecover
 		}
 		return &models.Channel{GuildID: guildID, ChannelID: channelID, Enabled: true, Option: CleanupModeTimer, Interval: 600, ConfigGeneration: 10}, nil
 	}
-	b.upsertMessageExpiryFn = func(*models.MessageExpiry) error {
-		t.Fatal("timer live enqueue should not fall back to unguarded upsert on config drift")
-		return nil
-	}
+
 	b.ensureMessageExpiryIfTimerConfigMatchesFn = func(expiry *models.MessageExpiry, expectedInterval int, expectedConfigGeneration int64) (bool, error) {
 		inserts++
 		if expiry == nil || expiry.MessageID != messageID {
@@ -12349,47 +12340,6 @@ func TestEnqueueGuardedTimerExpiryInsertedRowStillLaunchesRecoveryWhenConfigChan
 	}
 }
 
-func TestOnMessageCreateUsesSnowflakeTimestamp(t *testing.T) {
-	messageTime := time.Date(2025, time.December, 1, 8, 0, 0, 123000000, time.UTC)
-	messageID := snowflakeID(messageTime)
-	localReceiptTime := normalizeTimestamp(messageTime.Add(2 * time.Hour))
-
-	b := newTestBot()
-	b.getChannelConfigFn = func(guildID, channelID string) (*models.Channel, error) {
-		return &models.Channel{
-			GuildID:   guildID,
-			ChannelID: channelID,
-			Enabled:   true,
-			Option:    CleanupModeTimer,
-			Interval:  120,
-		}, nil
-	}
-	b.refreshInactiveLastActivityFn = func(string, string, *time.Time) error {
-		t.Fatal("timer mode should not update last activity")
-		return nil
-	}
-	b.upsertMessageExpiryFn = func(expiry *models.MessageExpiry) error {
-		expectedCreatedAt := normalizeTimestamp(messageTime)
-		if !expiry.CreatedAt.Equal(expectedCreatedAt) {
-			t.Fatalf("expected snowflake timestamp %v, got %+v", expectedCreatedAt, expiry)
-		}
-		if expiry.CreatedAt.Equal(localReceiptTime) {
-			t.Fatalf("created_at should come from snowflake time, not local receipt time %v", localReceiptTime)
-		}
-		if !expiry.ExpiresAt.Equal(expectedCreatedAt.Add(120 * time.Second)) {
-			t.Fatalf("expected expires_at derived from snowflake time, got %+v", expiry)
-		}
-		return nil
-	}
-
-	b.onMessageCreate(&discordMessageCreate{Message: &discordMessage{
-		GuildID:   "guild-1",
-		ChannelID: "channel-1",
-		ID:        messageID,
-		Author:    &discordUser{ID: "user-1"},
-	}})
-}
-
 func TestOnMessageCreateSkipsInactive(t *testing.T) {
 	b := newTestBot()
 	b.getChannelConfigFn = func(guildID, channelID string) (*models.Channel, error) {
@@ -12401,9 +12351,9 @@ func TestOnMessageCreateSkipsInactive(t *testing.T) {
 			Interval:  300,
 		}, nil
 	}
-	b.upsertMessageExpiryFn = func(*models.MessageExpiry) error {
+	b.ensureMessageExpiryIfTimerConfigMatchesFn = func(*models.MessageExpiry, int, int64) (bool, error) {
 		t.Fatal("inactive mode should not enqueue timer expiry rows")
-		return nil
+		return false, nil
 	}
 	b.refreshInactiveLastActivityFn = func(string, string, *time.Time) error {
 		return nil
@@ -12652,10 +12602,7 @@ func TestCreateFollowupMessageEnqueueTimerExpiry(t *testing.T) {
 		t.Fatalf("channel fetch should not be needed when interaction guild ID is present for %s", channelID)
 		return nil, nil
 	}
-	b.upsertMessageExpiryFn = func(*models.MessageExpiry) error {
-		t.Fatal("followup enqueue should use guarded insert instead of unguarded upsert")
-		return nil
-	}
+
 	b.ensureMessageExpiryIfTimerConfigMatchesFn = func(expiry *models.MessageExpiry, expectedInterval int, expectedConfigGeneration int64) (bool, error) {
 		inserts++
 		if expiry == nil {
@@ -12851,10 +12798,7 @@ func TestCreateFollowupMessageEnqueueFailureLaunchesTimerQueueRecovery(t *testin
 			Interval:  180,
 		}, nil
 	}
-	b.upsertMessageExpiryFn = func(*models.MessageExpiry) error {
-		t.Fatal("followup enqueue should use guarded insert instead of unguarded upsert")
-		return nil
-	}
+
 	b.ensureMessageExpiryIfTimerConfigMatchesFn = func(*models.MessageExpiry, int, int64) (bool, error) {
 		return false, fmt.Errorf("database unavailable")
 	}
@@ -12903,10 +12847,7 @@ func TestCreateFollowupMessageConfigChangeBeforeGuardedInsertLaunchesTimerQueueR
 		}
 		return &models.Channel{GuildID: guildID, ChannelID: channelID, Enabled: true, Option: CleanupModeTimer, Interval: 300, ConfigGeneration: 12}, nil
 	}
-	b.upsertMessageExpiryFn = func(*models.MessageExpiry) error {
-		t.Fatal("followup enqueue should not fall back to unguarded upsert on config drift")
-		return nil
-	}
+
 	b.ensureMessageExpiryIfTimerConfigMatchesFn = func(expiry *models.MessageExpiry, expectedInterval int, expectedConfigGeneration int64) (bool, error) {
 		inserts++
 		if expiry == nil || expiry.MessageID != messageID {
@@ -13040,10 +12981,6 @@ func TestCreateFollowupMessageSkipsEphemeral(t *testing.T) {
 	b.getChannelConfigFn = func(string, string) (*models.Channel, error) {
 		t.Fatal("ephemeral followups should skip config lookup")
 		return nil, nil
-	}
-	b.upsertMessageExpiryFn = func(*models.MessageExpiry) error {
-		t.Fatal("ephemeral followups should not enqueue timer expiry rows")
-		return nil
 	}
 
 	message, err := b.createFollowupMessageHandle(newCommandInteractionHandleWithIdentity(&discordInteractionCreate{Interaction: &discordInteraction{

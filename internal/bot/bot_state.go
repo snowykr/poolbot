@@ -140,7 +140,6 @@ type Bot struct {
 	deleteTTSRoleGrantRecoveryFn                             func(guildID, userID, roleID string) error
 	deleteTTSRoleGrantReceiptFn                              func(guildID, userID, roleID string) error
 	deleteTTSRoleGrantJournalReceiptFn                       func(guildID, userID, roleID string) error
-	upsertMessageExpiryFn                                    func(expiry *models.MessageExpiry) error
 	insertMissingMessageExpiryFn                             func(expiry *models.MessageExpiry) (bool, error)
 	ensureMessageExpiryIfTimerConfigMatchesFn                func(expiry *models.MessageExpiry, expectedInterval int, expectedConfigGeneration int64) (bool, error)
 	invalidateMessageExpiriesForChannelFn                    func(guildID, channelID string) (int64, error)

@@ -12,7 +12,7 @@ import (
 
 func TestMusicURLPreflightAuthorizationSettlesDecisionAndOwnsEffects(t *testing.T) {
 	channelID, otherChannelID := "channel-1", "other-channel"
-	matched := &models.MusicChannel{ChannelID: &channelID, Enabled: true}
+	matched := &models.MusicChannel{ChannelID: &channelID, ConfigGeneration: 1, Enabled: true}
 	lookupErr := errors.New("config lookup failed")
 	for _, test := range []struct {
 		name       string
@@ -21,7 +21,7 @@ func TestMusicURLPreflightAuthorizationSettlesDecisionAndOwnsEffects(t *testing.
 		authorized bool
 	}{
 		{name: "matched", config: matched, authorized: true},
-		{name: "mismatch", config: &models.MusicChannel{ChannelID: &otherChannelID, Enabled: true}},
+		{name: "mismatch", config: &models.MusicChannel{ChannelID: &otherChannelID, ConfigGeneration: 1, Enabled: true}},
 		{name: "disabled", config: &models.MusicChannel{ChannelID: &channelID}},
 		{name: "unconfigured channel", config: &models.MusicChannel{Enabled: true}},
 		{name: "nil"},
@@ -52,9 +52,13 @@ func TestMusicURLPreflightAuthorizationSettlesDecisionAndOwnsEffects(t *testing.
 				session := testRuntimeSession(b.runtime)
 				session.ChannelMessageDeleteFn = func(string, string) error { deletions++; return nil }
 				session.CreateChannelMessageFn = func(string, discordMessageSpec) (*discordMessage, error) {
-					notices++
+					t.Error("URL preflight unexpectedly created an unguarded channel message")
 					return nil, nil
 				}
+				noticeFixture := installMusicURLNoticeTestRuntime(t, b, channelID, func(string, discordMessageSpec) (*discordMessage, error) {
+					notices++
+					return &discordMessage{ID: snowflakeID(panelNoticeTestCreatedAt)}, nil
+				})
 				admission := b.handleMusicURLMessageIngressHandle(musicURLMessageHandle{
 					guildID: "guild-1", channelID: channelID, messageID: "message-1", authorID: "user-1",
 					content: "https://youtu.be/track", messageType: discordMessageTypeDefaultRaw,
@@ -82,6 +86,7 @@ func TestMusicURLPreflightAuthorizationSettlesDecisionAndOwnsEffects(t *testing.
 					if voiceChecks != 1 || resolutions != 1 || deletions != 1 || notices != 1 {
 						t.Fatalf("authorized effects = voice:%d metadata:%d delete:%d notice:%d, want 1/1/1/1", voiceChecks, resolutions, deletions, notices)
 					}
+					requireMusicURLNoticeExpiry(t, noticeFixture, channelID)
 				} else {
 					wantConfig := test.config
 					if test.err != nil {
@@ -90,8 +95,8 @@ func TestMusicURLPreflightAuthorizationSettlesDecisionAndOwnsEffects(t *testing.
 					if completion.config != wantConfig {
 						t.Fatalf("nonmusic completion config = %p, want observed config %p", completion.config, wantConfig)
 					}
-					if voiceChecks != 0 || resolutions != 0 || deletions != 0 || notices != 0 {
-						t.Fatalf("unauthorized effects = voice:%d metadata:%d delete:%d notice:%d, want none", voiceChecks, resolutions, deletions, notices)
+					if voiceChecks != 0 || resolutions != 0 || deletions != 0 || notices != 0 || len(noticeFixture.expiries) != 0 {
+						t.Fatalf("unauthorized effects = voice:%d metadata:%d delete:%d notice:%d expiry:%d, want none", voiceChecks, resolutions, deletions, notices, len(noticeFixture.expiries))
 					}
 				}
 				requireMusicCapacity(t, b, 0, 0, 0)
@@ -122,7 +127,7 @@ func TestMusicURLPreflightCancellationDuringLookupLeavesMessageUntouched(t *test
 						if matched {
 							channelID = "channel-1"
 						}
-						return &models.MusicChannel{ChannelID: &channelID, Enabled: true}, nil
+						return &models.MusicChannel{ChannelID: &channelID, ConfigGeneration: 1, Enabled: true}, nil
 					}
 					b.currentMusicUserVoiceChannelIDFn = func(string, string) string { voiceChecks++; return "voice-1" }
 					b.resolveMusicTrackFn = func(context.Context, musicResolveRequest) (music.Track, error) {
@@ -132,9 +137,13 @@ func TestMusicURLPreflightCancellationDuringLookupLeavesMessageUntouched(t *test
 					session := testRuntimeSession(b.runtime)
 					session.ChannelMessageDeleteFn = func(string, string) error { deletions++; return nil }
 					session.CreateChannelMessageFn = func(string, discordMessageSpec) (*discordMessage, error) {
-						notices++
+						t.Error("cancelled URL preflight unexpectedly created an unguarded channel message")
 						return nil, nil
 					}
+					noticeFixture := installMusicURLNoticeTestRuntime(t, b, "channel-1", func(string, discordMessageSpec) (*discordMessage, error) {
+						notices++
+						return &discordMessage{ID: snowflakeID(panelNoticeTestCreatedAt)}, nil
+					})
 					admission := b.handleMusicURLMessageIngressHandle(musicURLMessageHandle{
 						guildID: "guild-1", channelID: "channel-1", messageID: "message-1", authorID: "user-1",
 						content: "https://youtu.be/track", messageType: discordMessageTypeDefaultRaw,
@@ -165,8 +174,8 @@ func TestMusicURLPreflightCancellationDuringLookupLeavesMessageUntouched(t *test
 					if got := len(completions); got != 0 {
 						t.Fatalf("late config lookup repeated cancellation completion %d times", got)
 					}
-					if voiceChecks != 0 || resolutions != 0 || deletions != 0 || notices != 0 {
-						t.Fatalf("cancelled preflight effects = voice:%d metadata:%d delete:%d notice:%d, want none", voiceChecks, resolutions, deletions, notices)
+					if voiceChecks != 0 || resolutions != 0 || deletions != 0 || notices != 0 || len(noticeFixture.expiries) != 0 {
+						t.Fatalf("cancelled preflight effects = voice:%d metadata:%d delete:%d notice:%d expiry:%d, want none", voiceChecks, resolutions, deletions, notices, len(noticeFixture.expiries))
 					}
 					requireMusicCapacity(t, b, 0, 0, 0)
 				})

@@ -4,12 +4,8 @@ import (
 	"context"
 	"errors"
 	"strings"
-	"sync"
 	"testing"
-	"testing/synctest"
-	"time"
 
-	"poolbot/internal/database"
 	"poolbot/internal/models"
 	"poolbot/internal/music"
 	"poolbot/internal/youtube"
@@ -19,7 +15,7 @@ func TestMusicURLIngressNotifiesRequester_whenAuthorMissingVoice(t *testing.T) {
 	channelID := "music-text"
 	b := &Bot{runtime: newDiscordRuntime(&discordSession{})}
 	b.getMusicPanelConfigFn = func(string) (*models.MusicChannel, error) {
-		return &models.MusicChannel{GuildID: "guild-1", ChannelID: &channelID, Enabled: true}, nil
+		return &models.MusicChannel{GuildID: "guild-1", ChannelID: &channelID, ConfigGeneration: 1, Enabled: true}, nil
 	}
 	b.currentMusicUserVoiceChannelIDFn = func(string, string) string { return "" }
 	b.resolveMusicTrackFn = func(context.Context, musicResolveRequest) (music.Track, error) {
@@ -35,14 +31,14 @@ func TestMusicURLIngressNotifiesRequester_whenAuthorMissingVoice(t *testing.T) {
 		deleted = messageID
 		return nil
 	}
-	session.CreateChannelMessageFn = func(gotChannelID string, spec discordMessageSpec) (*discordMessage, error) {
+	noticeFixture := installMusicURLNoticeTestRuntime(t, b, channelID, func(gotChannelID string, spec discordMessageSpec) (*discordMessage, error) {
 		calls = append(calls, "notice")
 		if gotChannelID != channelID {
 			t.Fatalf("missing-voice notice channel = %q, want %q", gotChannelID, channelID)
 		}
 		notice = spec
-		return &discordMessage{ID: "notice-1"}, nil
-	}
+		return &discordMessage{ID: snowflakeID(panelNoticeTestCreatedAt)}, nil
+	})
 
 	result := b.handleMusicURLMessageIngressHandle(musicURLMessageHandle{
 		guildID:     "guild-1",
@@ -63,6 +59,7 @@ func TestMusicURLIngressNotifiesRequester_whenAuthorMissingVoice(t *testing.T) {
 	if len(calls) != 2 || calls[0] != "notice" || calls[1] != "delete" {
 		t.Fatalf("missing-voice calls = %+v, want notice before delete", calls)
 	}
+	requireMusicURLNoticeExpiry(t, noticeFixture, channelID)
 	if notice.Content != "<@user-1>" {
 		t.Fatalf("missing-voice notice content = %q, want requester mention", notice.Content)
 	}
@@ -75,7 +72,7 @@ func TestMusicURLIngressNotifiesRequester_whenAdmissionFails(t *testing.T) {
 	channelID := "music-text"
 	b := &Bot{runtime: newDiscordRuntime(&discordSession{})}
 	b.getMusicPanelConfigFn = func(string) (*models.MusicChannel, error) {
-		return &models.MusicChannel{GuildID: "guild-1", ChannelID: &channelID, Enabled: true}, nil
+		return &models.MusicChannel{GuildID: "guild-1", ChannelID: &channelID, ConfigGeneration: 1, Enabled: true}, nil
 	}
 	b.currentMusicUserVoiceChannelIDFn = func(string, string) string { return "voice-1" }
 	b.resolveMusicTrackFn = func(_ context.Context, req musicResolveRequest) (music.Track, error) {
@@ -93,14 +90,14 @@ func TestMusicURLIngressNotifiesRequester_whenAdmissionFails(t *testing.T) {
 		deleted = messageID
 		return nil
 	}
-	session.CreateChannelMessageFn = func(gotChannelID string, spec discordMessageSpec) (*discordMessage, error) {
+	noticeFixture := installMusicURLNoticeTestRuntime(t, b, channelID, func(gotChannelID string, spec discordMessageSpec) (*discordMessage, error) {
 		calls = append(calls, "notice")
 		if gotChannelID != channelID {
 			t.Fatalf("admission-failure notice channel = %q, want %q", gotChannelID, channelID)
 		}
 		notice = spec
-		return &discordMessage{ID: "notice-1"}, nil
-	}
+		return &discordMessage{ID: snowflakeID(panelNoticeTestCreatedAt)}, nil
+	})
 
 	result := b.handleMusicURLMessageIngressHandle(musicURLMessageHandle{
 		guildID:     "guild-1",
@@ -121,6 +118,7 @@ func TestMusicURLIngressNotifiesRequester_whenAdmissionFails(t *testing.T) {
 	if len(calls) != 2 || calls[0] != "notice" || calls[1] != "delete" {
 		t.Fatalf("admission-failure calls = %+v, want notice before delete", calls)
 	}
+	requireMusicURLNoticeExpiry(t, noticeFixture, channelID)
 	if notice.Content != "<@user-1>" {
 		t.Fatalf("admission-failure notice content = %q, want requester mention", notice.Content)
 	}
@@ -129,62 +127,27 @@ func TestMusicURLIngressNotifiesRequester_whenAdmissionFails(t *testing.T) {
 	}
 }
 
-func TestMusicURLIngressNoticeExpiryPersistsDedicatedRowWithoutTimerConfig(t *testing.T) {
-	noticeCreatedAt := time.Date(2026, time.July, 7, 9, 30, 0, 123000000, time.UTC)
-	noticeID := snowflakeID(noticeCreatedAt)
-	b := newTestBot()
-	defer b.lifecycleCancel()
-
-	var captured *models.MessageExpiry
-	b.upsertMessageExpiryFn = func(expiry *models.MessageExpiry) error {
-		if expiry == nil {
-			t.Fatal("expected notice expiry payload")
-		}
-		copied := *expiry
-		captured = &copied
-		return nil
+func requireMusicURLNoticeExpiry(t *testing.T, fixture *panelFailureNoticeFixture, channelID string) models.MessageExpiry {
+	t.Helper()
+	if len(fixture.expiries) != 1 {
+		t.Fatalf("notice expiries = %+v, want exactly one", fixture.expiries)
 	}
-	b.getChannelConfigFn = func(string, string) (*models.Channel, error) {
-		t.Fatal("music URL notice expiry must not depend on cleanup channel config")
-		return nil, nil
+	row := fixture.expiries[0]
+	createdAt := normalizeTimestamp(panelNoticeTestCreatedAt)
+	expiresAt := createdAt.Add(musicURLIngressNoticeTTL)
+	if row.GuildID != "guild-1" || row.ChannelID != channelID || row.MessageID != snowflakeID(createdAt) ||
+		row.Source != models.MessageExpirySourceMusicURLNotice || row.ConfigGeneration != 1 ||
+		!row.CreatedAt.Equal(createdAt) || !row.ExpiresAt.Equal(expiresAt) || !row.AvailableAt.Equal(expiresAt) {
+		t.Fatalf("notice expiry = %+v, want matching guild/channel/message, music generation 1 and cleanup-config-independent TTL %v", row, musicURLIngressNoticeTTL)
 	}
-	b.cleanupWaitFn = func(ctx context.Context, _ time.Duration) bool {
-		<-ctx.Done()
-		return false
-	}
-
-	b.scheduleMusicNoticeDelete(t.Context(), "guild-1", "music-text", noticeID, musicURLIngressNoticeTTL, database.CleanupTopologyVersion{})
-
-	if captured == nil {
-		t.Fatal("expected music URL notice expiry to be persisted")
-	}
-	if captured.GuildID != "guild-1" || captured.ChannelID != "music-text" || captured.MessageID != noticeID {
-		t.Fatalf("unexpected notice expiry identity: %+v", captured)
-	}
-	if captured.Source != models.MessageExpirySourceMusicURLNotice {
-		t.Fatalf("expected music URL notice source, got %+v", captured)
-	}
-	expectedCreatedAt := normalizeTimestamp(noticeCreatedAt)
-	if !captured.CreatedAt.Equal(expectedCreatedAt) {
-		t.Fatalf("expected notice created_at %v, got %+v", expectedCreatedAt, captured)
-	}
-	expectedExpiresAt := expectedCreatedAt.Add(musicURLIngressNoticeTTL)
-	if !captured.ExpiresAt.Equal(expectedExpiresAt) {
-		t.Fatalf("expected notice expires_at %v, got %+v", expectedExpiresAt, captured)
-	}
-	if !captured.AvailableAt.Equal(expectedExpiresAt) {
-		t.Fatalf("expected notice available_at %v, got %+v", expectedExpiresAt, captured)
-	}
-	if captured.ConfigGeneration != 0 {
-		t.Fatalf("expected config generation 0 for config-independent notice, got %+v", captured)
-	}
+	return row
 }
 
 func TestMusicURLIngressNotifiesRequester_whenQueuedRawURLPlaybackFails(t *testing.T) {
 	channelID := "music-text"
 	b := &Bot{runtime: newDiscordRuntime(&discordSession{})}
 	b.getMusicPanelConfigFn = func(string) (*models.MusicChannel, error) {
-		return &models.MusicChannel{GuildID: "guild-1", ChannelID: &channelID, Enabled: true}, nil
+		return &models.MusicChannel{GuildID: "guild-1", ChannelID: &channelID, ConfigGeneration: 1, Enabled: true}, nil
 	}
 	b.getChannelConfigFn = func(string, string) (*models.Channel, error) {
 		t.Fatal("music URL playback failure notice TTL must not depend on cleanup channel config")
@@ -200,46 +163,23 @@ func TestMusicURLIngressNotifiesRequester_whenQueuedRawURLPlaybackFails(t *testi
 		return nil
 	}
 	b.suppressNextMusicPanelRefresh("guild-1")
-	var callsMux sync.Mutex
-	var calls []string
-	playbackNoticeCh := make(chan discordMessageSpec, 1)
-	noticeTTLCh := make(chan time.Duration, 1)
-	noticeDeleteCh := make(chan struct{}, 1)
-	b.cleanupWaitFn = func(_ context.Context, delay time.Duration) bool {
-		select {
-		case noticeTTLCh <- delay:
-		default:
-		}
-		return true
-	}
+	var originalDeletes int
+	var notices []discordMessageSpec
 	session := testRuntimeSession(b.runtime)
-	session.ChannelMessageDeleteFn = func(_ string, messageID string) error {
-		callsMux.Lock()
-		defer callsMux.Unlock()
-		calls = append(calls, "delete:"+messageID)
-		if messageID == "notice-1" {
-			select {
-			case noticeDeleteCh <- struct{}{}:
-			default:
-			}
+	session.ChannelMessageDeleteFn = func(gotChannelID, messageID string) error {
+		if gotChannelID != channelID || messageID != "message-1" {
+			t.Errorf("inline delete = %s/%s, want only the original URL message", gotChannelID, messageID)
 		}
+		originalDeletes++
 		return nil
 	}
-	session.CreateChannelMessageFn = func(gotChannelID string, spec discordMessageSpec) (*discordMessage, error) {
-		callsMux.Lock()
-		calls = append(calls, "notice")
-		callsMux.Unlock()
+	noticeFixture := installMusicURLNoticeTestRuntime(t, b, channelID, func(gotChannelID string, spec discordMessageSpec) (*discordMessage, error) {
 		if gotChannelID != channelID {
-			t.Fatalf("playback-failure notice channel = %q, want %q", gotChannelID, channelID)
+			t.Errorf("playback-failure notice channel = %q, want %q", gotChannelID, channelID)
 		}
-		if spec.Content == "<@user-1>" {
-			select {
-			case playbackNoticeCh <- spec:
-			default:
-			}
-		}
-		return &discordMessage{ID: "notice-1"}, nil
-	}
+		notices = append(notices, spec)
+		return &discordMessage{ID: snowflakeID(panelNoticeTestCreatedAt)}, nil
+	})
 
 	result := b.handleMusicURLMessageIngressHandle(musicURLMessageHandle{
 		guildID:     "guild-1",
@@ -256,32 +196,25 @@ func TestMusicURLIngressNotifiesRequester_whenQueuedRawURLPlaybackFails(t *testi
 	if queued.QueueItemID == "" {
 		t.Fatalf("queued raw URL track queue item id = %q, want generated id", queued.QueueItemID)
 	}
-	callsMux.Lock()
-	deletedOriginal := false
-	for _, call := range calls {
-		if call == "delete:message-1" {
-			deletedOriginal = true
-		}
-	}
-	callsMux.Unlock()
-	if !deletedOriginal {
-		t.Fatal("expected original raw URL message to be deleted after successful enqueue")
+	if originalDeletes != 1 || len(notices) != 0 || len(noticeFixture.expiries) != 0 {
+		t.Fatalf("successful enqueue: original deletes=%d notices=%d expiries=%d, want only one source delete", originalDeletes, len(notices), len(noticeFixture.expiries))
 	}
 
-	b.notifyMusicPlaybackFailure(music.SessionLogEvent{
+	failure := music.SessionLogEvent{
 		GuildID:       queued.GuildID,
 		RequestedByID: queued.RequestedByID,
 		TrackURL:      queued.URL,
 		QueueItemID:   queued.QueueItemID,
 		Error:         youtube.ErrBotVerificationRequired,
-	})
-
-	var playbackNotice discordMessageSpec
-	select {
-	case playbackNotice = <-playbackNoticeCh:
-	case <-time.After(time.Second):
-		t.Fatal("timed out waiting for raw URL playback-failure notice")
 	}
+	b.notifyMusicPlaybackFailure(failure)
+	b.notifyMusicPlaybackFailure(failure)
+	waitForBackgroundWork(t, b)
+
+	if len(notices) != 1 {
+		t.Fatalf("playback notices = %d, want exactly one across repeated failure events", len(notices))
+	}
+	playbackNotice := notices[0]
 	if playbackNotice.Content != "<@user-1>" {
 		t.Fatalf("playback-failure notice content = %q, want requester mention", playbackNotice.Content)
 	}
@@ -292,117 +225,50 @@ func TestMusicURLIngressNotifiesRequester_whenQueuedRawURLPlaybackFails(t *testi
 	if len(playbackNotice.Embeds) != 1 || playbackNotice.Embeds[0].Title != "❌ 오류" || playbackNotice.Embeds[0].Description != wantDescription || playbackNotice.Embeds[0].Color != musicCommandErrorColor {
 		t.Fatalf("playback-failure notice = %+v, want canonical channel error embed", playbackNotice)
 	}
-	select {
-	case ttl := <-noticeTTLCh:
-		if ttl != musicURLIngressNoticeTTL {
-			t.Fatalf("playback-failure notice TTL = %v, want %v", ttl, musicURLIngressNoticeTTL)
+	row := requireMusicURLNoticeExpiry(t, noticeFixture, channelID)
+	lease := "playback-notice-lease"
+	row.ID, row.LeaseToken = 1, &lease
+	wireNoopExpiryWorkerProcessingHooks(b)
+	var noticeDeletes, finalized int
+	b.deleteSingleMessageFn = func(gotChannelID, messageID string) error {
+		if gotChannelID != channelID || messageID != row.MessageID {
+			t.Fatalf("expiry delete = %s/%s, want %s/%s", gotChannelID, messageID, channelID, row.MessageID)
 		}
-	case <-time.After(time.Second):
-		t.Fatal("timed out waiting for raw URL playback-failure notice TTL scheduling")
-	}
-	select {
-	case <-noticeDeleteCh:
-	case <-time.After(time.Second):
-		t.Fatal("timed out waiting for raw URL playback-failure notice delete")
-	}
-}
-
-func TestMusicURLIngressNoticeDeleteIgnoresUnknownMessage(t *testing.T) {
-	deleteErr := errors.New("unknown message")
-	b := &Bot{runtime: newDiscordRuntime(&discordSession{})}
-	session := testRuntimeSession(b.runtime)
-	deleted := make(chan string, 1)
-	session.ChannelMessageDeleteFn = func(_ string, messageID string) error {
-		deleted <- messageID
-		return deleteErr
-	}
-	session.ClassifyMessageRESTErrorFn = func(err error) discordMessageRESTErrorKind {
-		if errors.Is(err, deleteErr) {
-			return discordMessageRESTErrorUnknownMessage
-		}
-		return discordMessageRESTErrorOther
-	}
-
-	b.deleteMusicNoticeMessage("guild-1", "music-text", "notice-1")
-
-	select {
-	case got := <-deleted:
-		if got != "notice-1" {
-			t.Fatalf("deleted notice id = %q, want notice-1", got)
-		}
-	default:
-		t.Fatal("expected notice delete to be attempted")
-	}
-}
-
-func TestMusicURLIngressNoticeDeleteStopsAfterLifecycleCancel(t *testing.T) {
-	b := newTestBot()
-	b.runtime = newDiscordRuntime(&discordSession{})
-	waitStarted := make(chan struct{}, 1)
-	session := testRuntimeSession(b.runtime)
-	session.ChannelMessageDeleteFn = func(string, string) error {
-		t.Fatal("cancelled lifecycle must not delete scheduled music notice")
+		noticeDeletes++
 		return nil
 	}
-	b.cleanupWaitFn = func(ctx context.Context, delay time.Duration) bool {
-		if delay != musicURLIngressNoticeTTL {
-			t.Fatalf("notice TTL delay = %v, want %v", delay, musicURLIngressNoticeTTL)
+	b.deleteClaimedMessageExpiriesFn = func(_ context.Context, rows []*models.MessageExpiry) (int64, error) {
+		if len(rows) != 1 || rows[0] != &row {
+			t.Fatalf("finalized expiries = %+v, want only the claimed playback notice", rows)
 		}
-		select {
-		case waitStarted <- struct{}{}:
-		default:
-		}
-		<-ctx.Done()
-		return false
+		finalized++
+		return 1, nil
 	}
-
-	b.scheduleMusicNoticeDelete(b.musicCommandContext(), "guild-1", "music-text", "notice-1", musicURLIngressNoticeTTL, database.CleanupTopologyVersion{})
-	select {
-	case <-waitStarted:
-	case <-time.After(time.Second):
-		t.Fatal("timed out waiting for notice delete scheduler to wait on lifecycle context")
+	if err := b.processClaimedMessageExpiries(t.Context(), []*models.MessageExpiry{&row}); err != nil {
+		t.Fatal(err)
 	}
-	b.lifecycleCancel()
-}
-
-func TestMusicNoticeStaleExpiryDoesNotScheduleFallback(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		b := newTestBot()
-		defer b.Stop()
-		writes := 0
-		b.upsertMessageExpiryFn = func(*models.MessageExpiry) error {
-			writes++
-			return database.ErrCleanupTopologyChanged
-		}
-		b.cleanupWaitFn = func(context.Context, time.Duration) bool {
-			t.Error("stale expiry reached the in-memory delete scheduler")
-			return false
-		}
-		noticeID := snowflakeID(time.Date(2026, 3, 1, 12, 0, 0, 0, time.UTC))
-		b.scheduleMusicNoticeDelete(b.musicCommandContext(), "guild-1", "music-text", noticeID, musicURLIngressNoticeTTL, database.CleanupTopologyVersion{Guild: 1})
-		synctest.Wait()
-		if writes != 1 {
-			t.Fatalf("expiry writes = %d, want one guarded attempt", writes)
-		}
-	})
+	if noticeDeletes != 1 || finalized != 1 {
+		t.Fatalf("playback notice deletes=%d finalized=%d, want one each", noticeDeletes, finalized)
+	}
 }
 
 func TestMusicURLIngressDeletesOriginalMessage_whenFailureNoticeCannotBeSent(t *testing.T) {
 	channelID := "music-text"
 	b := &Bot{runtime: newDiscordRuntime(&discordSession{})}
 	b.getMusicPanelConfigFn = func(string) (*models.MusicChannel, error) {
-		return &models.MusicChannel{GuildID: "guild-1", ChannelID: &channelID, Enabled: true}, nil
+		return &models.MusicChannel{GuildID: "guild-1", ChannelID: &channelID, ConfigGeneration: 1, Enabled: true}, nil
 	}
 	b.currentMusicUserVoiceChannelIDFn = func(string, string) string { return "" }
-	deleted := ""
+	var calls []string
 	session := testRuntimeSession(b.runtime)
 	session.ChannelMessageDeleteFn = func(_ string, messageID string) error {
-		deleted = messageID
+		calls = append(calls, "delete:"+messageID)
 		return nil
 	}
-	session.CreateChannelMessageFn = func(string, discordMessageSpec) (*discordMessage, error) {
+	noticeFixture := installMusicURLNoticeTestRuntime(t, b, channelID, func(string, discordMessageSpec) (*discordMessage, error) {
+		calls = append(calls, "notice")
 		return nil, errors.New("send failed")
-	}
+	})
 
 	result := b.handleMusicURLMessageIngressHandle(musicURLMessageHandle{
 		guildID:     "guild-1",
@@ -417,8 +283,8 @@ func TestMusicURLIngressDeletesOriginalMessage_whenFailureNoticeCannotBeSent(t *
 	if result != musicURLIngressScheduled {
 		t.Fatalf("expected missing-voice URL to remain scheduled, got %v", result)
 	}
-	if deleted != "message-1" {
-		t.Fatalf("expected original raw URL message delete after notice send failure, got %q", deleted)
+	if len(calls) != 2 || calls[0] != "notice" || calls[1] != "delete:message-1" || len(noticeFixture.expiries) != 0 {
+		t.Fatalf("failed notice calls=%v expiries=%d, want one attempted POST then source delete, with no expiry", calls, len(noticeFixture.expiries))
 	}
 }
 
@@ -426,7 +292,7 @@ func TestMusicURLIngressNoticeHidesOperationalConfigIdentifier_whenMusicTokenUnc
 	channelID := "music-text"
 	b := &Bot{runtime: newDiscordRuntime(&discordSession{})}
 	b.getMusicPanelConfigFn = func(string) (*models.MusicChannel, error) {
-		return &models.MusicChannel{GuildID: "guild-1", ChannelID: &channelID, Enabled: true}, nil
+		return &models.MusicChannel{GuildID: "guild-1", ChannelID: &channelID, ConfigGeneration: 1, Enabled: true}, nil
 	}
 	b.currentMusicUserVoiceChannelIDFn = func(string, string) string { return "voice-1" }
 	b.resolveMusicTrackFn = func(context.Context, musicResolveRequest) (music.Track, error) {
@@ -436,10 +302,10 @@ func TestMusicURLIngressNoticeHidesOperationalConfigIdentifier_whenMusicTokenUnc
 	var notice discordMessageSpec
 	session := testRuntimeSession(b.runtime)
 	session.ChannelMessageDeleteFn = func(string, string) error { return nil }
-	session.CreateChannelMessageFn = func(_ string, spec discordMessageSpec) (*discordMessage, error) {
+	noticeFixture := installMusicURLNoticeTestRuntime(t, b, channelID, func(_ string, spec discordMessageSpec) (*discordMessage, error) {
 		notice = spec
-		return &discordMessage{ID: "notice-1"}, nil
-	}
+		return &discordMessage{ID: snowflakeID(panelNoticeTestCreatedAt)}, nil
+	})
 
 	result := b.handleMusicURLMessageIngressHandle(musicURLMessageHandle{
 		guildID:     "guild-1",
@@ -454,6 +320,7 @@ func TestMusicURLIngressNoticeHidesOperationalConfigIdentifier_whenMusicTokenUnc
 	if result != musicURLIngressScheduled {
 		t.Fatalf("expected unconfigured-runtime URL to be scheduled, got %v", result)
 	}
+	requireMusicURLNoticeExpiry(t, noticeFixture, channelID)
 	if len(notice.Embeds) != 1 {
 		t.Fatalf("expected one operational fallback notice embed, got %+v", notice)
 	}
@@ -469,7 +336,7 @@ func TestMusicURLIngressNoticeHidesInternalFailureDetails_whenUnexpectedAdmissio
 	channelID := "music-text"
 	b := &Bot{runtime: newDiscordRuntime(&discordSession{})}
 	b.getMusicPanelConfigFn = func(string) (*models.MusicChannel, error) {
-		return &models.MusicChannel{GuildID: "guild-1", ChannelID: &channelID, Enabled: true}, nil
+		return &models.MusicChannel{GuildID: "guild-1", ChannelID: &channelID, ConfigGeneration: 1, Enabled: true}, nil
 	}
 	b.currentMusicUserVoiceChannelIDFn = func(string, string) string { return "voice-1" }
 	b.resolveMusicTrackFn = func(_ context.Context, req musicResolveRequest) (music.Track, error) {
@@ -481,10 +348,10 @@ func TestMusicURLIngressNoticeHidesInternalFailureDetails_whenUnexpectedAdmissio
 	var notice discordMessageSpec
 	session := testRuntimeSession(b.runtime)
 	session.ChannelMessageDeleteFn = func(string, string) error { return nil }
-	session.CreateChannelMessageFn = func(_ string, spec discordMessageSpec) (*discordMessage, error) {
+	noticeFixture := installMusicURLNoticeTestRuntime(t, b, channelID, func(_ string, spec discordMessageSpec) (*discordMessage, error) {
 		notice = spec
-		return &discordMessage{ID: "notice-1"}, nil
-	}
+		return &discordMessage{ID: snowflakeID(panelNoticeTestCreatedAt)}, nil
+	})
 
 	result := b.handleMusicURLMessageIngressHandle(musicURLMessageHandle{
 		guildID:     "guild-1",
@@ -499,6 +366,7 @@ func TestMusicURLIngressNoticeHidesInternalFailureDetails_whenUnexpectedAdmissio
 	if result != musicURLIngressScheduled {
 		t.Fatalf("expected unexpected-admission-error URL to be scheduled, got %v", result)
 	}
+	requireMusicURLNoticeExpiry(t, noticeFixture, channelID)
 	if len(notice.Embeds) != 1 || notice.Embeds[0].Description != "노래를 대기열에 추가하지 못했습니다. 잠시 후 다시 시도해 주세요." {
 		t.Fatalf("unexpected-admission-error notice = %+v, want public-safe generic guidance", notice)
 	}

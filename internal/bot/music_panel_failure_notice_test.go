@@ -41,6 +41,7 @@ func panelNoticeTestRESTError(status int, code disgorest.JSONErrorCode) error {
 
 type panelFailureNoticeFixture struct {
 	*musicGuildOrderFixture
+	guildID           string
 	botUserID         string
 	calls             []string
 	replies           []discordMessageSpec
@@ -48,6 +49,7 @@ type panelFailureNoticeFixture struct {
 	expiries          []models.MessageExpiry
 	responseErr       error
 	channelSendErr    error
+	createNotice      func(string, discordMessageSpec) (*discordMessage, error)
 	historyErr        error
 	topologyVersion   database.CleanupTopologyVersion
 	topologyInactive  bool
@@ -58,6 +60,7 @@ type panelFailureNoticeFixture struct {
 	promoteErr        error
 	waitForPromotion  func()
 	armedMarker       string
+	armedGeneration   int64
 	moveAfterResponse bool
 }
 
@@ -65,13 +68,14 @@ func newPanelFailureNoticeFixture(t *testing.T) *panelFailureNoticeFixture {
 	t.Helper()
 	f := &panelFailureNoticeFixture{
 		musicGuildOrderFixture: newMusicGuildOrderFixture(t),
+		guildID:                "guild-1",
 		botUserID:              ownBotUserID,
 		topologyVersion:        database.CleanupTopologyVersion{Guild: 2},
 	}
 	f.bot.resolveMusicTrackFn = func(_ context.Context, req musicResolveRequest) (music.Track, error) {
 		return music.Track{URL: req.Query, Title: panelNoticeTestTitle}, nil
 	}
-	runtime := testRuntimeSession(f.bot.runtime)
+	runtime := f.session
 	runtime.ChannelMessageFn = func(string, string) (*discordMessage, error) { return &discordMessage{ID: f.panelID}, nil }
 	runtime.EditChannelMessageFn = func(string, string, discordMessageSpec) (*discordMessage, error) {
 		return &discordMessage{ID: f.panelID}, nil
@@ -121,6 +125,13 @@ func (r panelNoticeFixtureRuntime) CreateMarkedMusicNotice(_ context.Context, ch
 	if f.channelSendErr != nil {
 		return "", f.channelSendErr
 	}
+	if f.createNotice != nil {
+		notice, err := f.createNotice(channelID, spec)
+		if err != nil || notice == nil {
+			return "", err
+		}
+		return notice.ID, nil
+	}
 	return snowflakeID(panelNoticeTestCreatedAt), nil
 }
 
@@ -137,16 +148,16 @@ type panelNoticeFixtureStore struct {
 func (s panelNoticeFixtureStore) ReadCleanupTopology(_ context.Context, guildID, channelID string) (database.CleanupTopologyVersion, bool, error) {
 	f := s.fixture
 	f.calls = append(f.calls, "topology")
-	if guildID != "guild-1" || channelID != f.channelID {
+	if guildID != f.guildID || channelID != f.channelID {
 		s.t.Errorf("unexpected topology scope %q/%q", guildID, channelID)
 	}
 	return f.topologyVersion, !f.topologyInactive, nil
 }
 
-func (s panelNoticeFixtureStore) ArmMusicNoticeIntent(_ context.Context, guildID, channelID, botUserID, marker string, _ int64, topologyVersion database.CleanupTopologyVersion) (bool, error) {
+func (s panelNoticeFixtureStore) ArmMusicNoticeIntent(_ context.Context, guildID, channelID, botUserID, marker string, generation int64, topologyVersion database.CleanupTopologyVersion) (bool, error) {
 	f := s.fixture
 	f.calls = append(f.calls, "arm")
-	if guildID != "guild-1" || channelID != f.channelID || botUserID != f.botUserID || len(marker) != 32 || f.armedMarker != "" {
+	if guildID != f.guildID || channelID != f.channelID || botUserID != f.botUserID || len(marker) != 32 || f.armedMarker != "" || generation <= 0 {
 		s.t.Errorf("unexpected notice arm scope or repeated marker")
 	}
 	if f.topologyInactive || topologyVersion != f.topologyVersion {
@@ -156,6 +167,7 @@ func (s panelNoticeFixtureStore) ArmMusicNoticeIntent(_ context.Context, guildID
 		return false, f.armErr
 	}
 	f.armedMarker = marker
+	f.armedGeneration = generation
 	if f.afterArm != nil {
 		f.afterArm()
 	}
@@ -184,7 +196,7 @@ func (s panelNoticeFixtureStore) PromoteMusicNoticeIntent(_ context.Context, mar
 	if f.promoteErr != nil {
 		return false, f.promoteErr
 	}
-	f.expiries = append(f.expiries, models.MessageExpiry{GuildID: "guild-1", ChannelID: f.channelID, MessageID: id, Source: models.MessageExpirySourceMusicURLNotice, CreatedAt: createdAt, ExpiresAt: expiresAt, AvailableAt: expiresAt})
+	f.expiries = append(f.expiries, models.MessageExpiry{GuildID: f.guildID, ChannelID: f.channelID, MessageID: id, Source: models.MessageExpirySourceMusicURLNotice, CreatedAt: createdAt, ExpiresAt: expiresAt, AvailableAt: expiresAt, ConfigGeneration: f.armedGeneration})
 	f.armedMarker = ""
 	return true, nil
 }
@@ -273,7 +285,7 @@ func (f *panelFailureNoticeFixture) requireNotice(t *testing.T, wantDescription 
 	}
 	row := f.expiries[0]
 	expires := panelNoticeTestCreatedAt.Add(time.Minute)
-	if row.GuildID != "guild-1" || row.ChannelID != f.channelID || row.MessageID != snowflakeID(panelNoticeTestCreatedAt) || row.Source != models.MessageExpirySourceMusicURLNotice || row.ConfigGeneration != 0 || !row.CreatedAt.Equal(panelNoticeTestCreatedAt) || !row.ExpiresAt.Equal(expires) || !row.AvailableAt.Equal(expires) {
+	if row.GuildID != "guild-1" || row.ChannelID != f.channelID || row.MessageID != snowflakeID(panelNoticeTestCreatedAt) || row.Source != models.MessageExpirySourceMusicURLNotice || row.ConfigGeneration != 1 || !row.CreatedAt.Equal(panelNoticeTestCreatedAt) || !row.ExpiresAt.Equal(expires) || !row.AvailableAt.Equal(expires) {
 		t.Fatalf("expiry = %+v, want matching guild/channel/message with one-minute music notice TTL", row)
 	}
 }
@@ -713,7 +725,9 @@ func TestMusicPanelAddFailureNoticePreservesURLIngressRuntimeUnavailable(t *test
 	b := newTestBot()
 	t.Cleanup(b.Stop)
 	logs := captureBotLogs(t, func() {
-		b.notifyMusicURLIngressFailure("guild-1", "music-text", "message-1", "user-1", music.ErrQueueFull)
+		topology, open := b.captureCleanupTopology("guild-1:music-text")
+		send := b.newMusicURLFailureNoticeSender(topology, open, "user-1", 1)
+		b.notifyMusicURLIngressFailure("guild-1", "music-text", "message-1", "user-1", music.ErrQueueFull, send)
 	})
 	want := `action="notify_failure" outcome="runtime_unavailable" guild_id="guild-1" channel_id="music-text" message_id="message-1" user_id="user-1"`
 	if !strings.Contains(logs, want) || strings.Contains(logs, `outcome="send_failed"`) {

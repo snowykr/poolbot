@@ -43,37 +43,77 @@ func (b *Bot) musicNoticeIntentStore() musicNoticeIntentRepository {
 	return nil
 }
 
-func (b *Bot) sendDurableMusicPanelFailureNotice(ctx context.Context, guildID, channelID, userID string, generation int64, spec commandMessageSpec) error {
+type musicNoticeSendTarget struct {
+	topology        cleanupTopologyWitness
+	topologyVersion database.CleanupTopologyVersion
+	runtime         discordMusicNoticeRuntime
+	store           musicNoticeIntentRepository
+	botUserID       string
+}
+
+func (b *Bot) captureMusicNoticeSendTarget(ctx context.Context, topology cleanupTopologyWitness, open bool) (musicNoticeSendTarget, error) {
 	if err := ctx.Err(); err != nil {
-		return err
+		return musicNoticeSendTarget{}, err
 	}
 	runtime, ok := b.resolveDiscordRuntime().(discordMusicNoticeRuntime)
 	if !ok {
-		return errMusicFailureNoticeRuntimeUnavailable
+		return musicNoticeSendTarget{}, errMusicFailureNoticeRuntimeUnavailable
 	}
 	botUserID := runtime.MusicNoticeBotUserID()
 	if botUserID == "" {
-		return errMusicFailureNoticeRuntimeUnavailable
+		return musicNoticeSendTarget{}, errMusicFailureNoticeRuntimeUnavailable
 	}
 	store := b.musicNoticeIntentStore()
 	if store == nil {
-		return errMusicNoticeIntentUnavailable
+		return musicNoticeSendTarget{}, errMusicNoticeIntentUnavailable
+	}
+	if !open {
+		return musicNoticeSendTarget{}, errMusicNoticeIntentNotArmed
+	}
+	if !b.cleanupTopologyMatches(topology) {
+		return musicNoticeSendTarget{}, errMusicNoticeTopologyChanged
 	}
 
-	// Both lifetime observations must precede the Discord preflight. The durable
-	// version fences arm and promotion; the local witness also fences REST
-	// dispatch and promotion after storage lock waits.
-	topology, open := b.captureCleanupTopology(guildID + ":" + channelID)
-	if !open {
-		return errMusicNoticeIntentNotArmed
+	// Both lifetimes must be bound before Discord preflight. In particular, a
+	// storage read after a leave/rejoin must not rebind an older local witness.
+	topologyVersion, active, err := store.ReadCleanupTopology(ctx, topology.scope.guildID, topology.scope.channelID)
+	if err != nil {
+		return musicNoticeSendTarget{}, err
 	}
-	topologyVersion, active, err := store.ReadCleanupTopology(ctx, guildID, channelID)
+	if err := ctx.Err(); err != nil {
+		return musicNoticeSendTarget{}, err
+	}
+	if !active {
+		return musicNoticeSendTarget{}, errMusicNoticeIntentNotArmed
+	}
+	if !b.cleanupTopologyMatches(topology) {
+		return musicNoticeSendTarget{}, errMusicNoticeTopologyChanged
+	}
+	return musicNoticeSendTarget{
+		topology: topology, topologyVersion: topologyVersion,
+		runtime: runtime, store: store, botUserID: botUserID,
+	}, nil
+}
+
+func (b *Bot) sendDurableMusicPanelFailureNotice(ctx context.Context, guildID, channelID, userID string, generation int64, spec commandMessageSpec) error {
+	topology, open := b.captureCleanupTopology(guildID + ":" + channelID)
+	target, err := b.captureMusicNoticeSendTarget(ctx, topology, open)
 	if err != nil {
 		return err
 	}
-	if !active {
-		return errMusicNoticeIntentNotArmed
+	return b.sendDurableMusicFailureNotice(ctx, target, userID, generation, spec)
+}
+
+func (b *Bot) sendDurableMusicFailureNotice(ctx context.Context, target musicNoticeSendTarget, userID string, generation int64, spec commandMessageSpec) error {
+	if err := ctx.Err(); err != nil {
+		return err
 	}
+	topology, topologyVersion := target.topology, target.topologyVersion
+	if !b.cleanupTopologyMatches(topology) {
+		return errMusicNoticeTopologyChanged
+	}
+	guildID, channelID := topology.scope.guildID, topology.scope.channelID
+	runtime, store, botUserID := target.runtime, target.store, target.botUserID
 	allowDispatch := func() bool {
 		return ctx.Err() == nil && b.cleanupTopologyMatches(topology)
 	}

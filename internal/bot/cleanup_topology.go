@@ -21,6 +21,9 @@ type cleanupTopologyInbox struct {
 	queue     list.List // Only unclaimed scope heads, including retries.
 	pending   map[cleanupTopologyScope]cleanupTopologyPending
 	lifetimes map[cleanupTopologyScope]cleanupTopologyLifetime
+	// Non-nil after the pre-Open census. True means a positive primary
+	// gateway observation, not that a pending retirement has settled.
+	guilds map[string]bool
 }
 
 type cleanupTopologyLifetime struct {
@@ -124,7 +127,8 @@ func (q *cleanupTopologyInbox) witness(scope cleanupTopologyScope) (cleanupTopol
 func (q *cleanupTopologyInbox) witnessLocked(scope cleanupTopologyScope) (cleanupTopologyWitness, bool) {
 	guild := q.lifetimes[cleanupTopologyScope{guildID: scope.guildID}]
 	channel := q.lifetimes[scope]
-	return cleanupTopologyWitness{scope, guild.epoch, channel.epoch}, !guild.blocked && !channel.blocked
+	return cleanupTopologyWitness{scope, guild.epoch, channel.epoch},
+		(q.guilds == nil || q.guilds[scope.guildID]) && !guild.blocked && !channel.blocked
 }
 
 type cleanupTopologyStore interface {
@@ -170,6 +174,50 @@ func (b *Bot) endCleanupTopologyRecovery(recovery *cleanupTopologyRecovery) {
 	delete(b.cleanupTopology.recoveries, recovery)
 	b.cleanupTasksMux.Unlock()
 	recovery.cancel()
+}
+
+func (b *Bot) seedCleanupTopologyGuilds(ctx context.Context) error {
+	if b.db == nil {
+		return nil
+	}
+	ids, err := b.db.ListActiveCleanupTopologyGuildIDs(ctx)
+	if err != nil {
+		return err
+	}
+	b.cleanupTopology.inbox.seedGuilds(ids)
+	return nil
+}
+
+func (q *cleanupTopologyInbox) seedGuilds(ids []string) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	q.guilds = make(map[string]bool, len(ids))
+	for _, id := range ids {
+		q.guilds[id] = false
+	}
+}
+
+// observeCleanupTopologyReady runs synchronously at the primary, unsharded
+// gateway boundary. The pre-Open census includes version-zero cleanup rows;
+// subsequent snapshots also cover every guild observed by this process.
+// Publish the complement before bootstrap and before the gateway can deliver
+// a later join. A join can then queue activation, but cannot overtake retirement.
+func (b *Bot) observeCleanupTopologyReady(present map[string]struct{}) {
+	q := &b.cleanupTopology.inbox
+	q.mu.Lock()
+	var absent []string
+	for id := range q.guilds {
+		if _, ok := present[id]; !ok {
+			absent = append(absent, id)
+		}
+	}
+	q.mu.Unlock()
+	for _, id := range absent {
+		b.observeCleanupTopology(id, "", true)
+	}
+	for id := range present {
+		b.observeCleanupTopology(id, "", false)
+	}
 }
 
 // observeCleanupTopology runs at the primary typed callback boundary. The
@@ -326,6 +374,13 @@ func (q *cleanupTopologyInbox) publish(scope cleanupTopologyScope, removed bool)
 	defer q.mu.Unlock()
 	if q.pending == nil {
 		q.pending = make(map[cleanupTopologyScope]cleanupTopologyPending)
+	}
+	if scope.channelID == "" && q.guilds != nil {
+		if removed {
+			delete(q.guilds, scope.guildID)
+		} else {
+			q.guilds[scope.guildID] = true
+		}
 	}
 	pending := q.pending[scope]
 	if pending.tail != nil && pending.tail.removed == removed {

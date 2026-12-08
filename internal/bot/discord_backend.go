@@ -209,8 +209,22 @@ func bindDisgoBotHandlers(client *disgobot.Client, bot *Bot) {
 				bot.handleReadyEvent("", "", 0)
 				return
 			}
-			for _, guild := range event.Guilds {
-				bot.observeCleanupTopology(guild.ID.String(), "", false)
+			if event.Guilds != nil && event.User.ID != 0 {
+				guildIDs := make(map[string]struct{}, len(event.Guilds))
+				for _, guild := range event.Guilds {
+					if guild.ID != 0 {
+						guildIDs[guild.ID.String()] = struct{}{}
+					}
+				}
+				fullRoster := event.Shard == [2]int{} || event.Shard == [2]int{0, 1}
+				if fullRoster && len(guildIDs) == len(event.Guilds) {
+					bot.observeCleanupTopologyReady(guildIDs)
+				} else {
+					// A malformed or partial roster cannot prove absence.
+					for id := range guildIDs {
+						bot.observeCleanupTopology(id, "", false)
+					}
+				}
 			}
 			bot.handleReadyEvent(event.User.Username, event.User.ID.String(), len(event.Guilds))
 		},

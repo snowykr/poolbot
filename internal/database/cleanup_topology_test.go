@@ -10,6 +10,34 @@ import (
 	"poolbot/internal/models"
 )
 
+func TestPostgresCleanupTopologyInventoryIncludesVersionZeroWork(t *testing.T) {
+	t.Parallel()
+	db := newTestDatabase(t)
+	ctx := t.Context()
+	seedCleanupTopologyScope(t, db, "policy-only", "channel", true)
+	seedCleanupTopologyScope(t, db, "expiry-only", "channel", false)
+	seedCleanupTopologyScope(t, db, "intent-only", "channel", false)
+	seedCleanupTopologyScope(t, db, "retired", "channel", true)
+	if _, err := db.DB().ExecContext(ctx, `
+		DELETE FROM message_expiries WHERE guild_id IN ('policy-only', 'intent-only');
+		DELETE FROM music_notice_intents WHERE guild_id IN ('policy-only', 'expiry-only');
+		INSERT INTO cleanup_topology_guilds (guild_id, version) VALUES ('fence-only', 2);
+		INSERT INTO music_channels (guild_id, channel_id) VALUES ('music-only', 'channel');
+		INSERT INTO tts_channels (guild_id, channel_id) VALUES ('tts-only', 'channel');
+	`); err != nil {
+		t.Fatal(err)
+	}
+	if applied, _, err := db.RetireCleanupTopology(ctx, "retired", "", CleanupTopologyVersion{}, func() bool { return true }); err != nil || !applied {
+		t.Fatalf("retire seeded guild = %v, %v; want true, nil", applied, err)
+	}
+	assertCleanupTopologyRows(t, db, "retired", "channel", [3]int{0, 0, 2})
+	got, err := db.ListActiveCleanupTopologyGuildIDs(ctx)
+	want := []string{"expiry-only", "fence-only", "intent-only", "policy-only"}
+	if err != nil || !slices.Equal(got, want) {
+		t.Fatalf("active cleanup guild inventory = %v, %v; want %v, nil", got, err, want)
+	}
+}
+
 func TestPostgresCleanupTopologyRetirementScope(t *testing.T) {
 	t.Parallel()
 	db := newTestDatabase(t)

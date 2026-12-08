@@ -506,6 +506,9 @@ func (b *Bot) Start(ctx context.Context) (err error) {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	if err := b.seedCleanupTopologyGuilds(ctx); err != nil {
+		return fmt.Errorf("failed to seed cleanup topology inventory: %w", err)
+	}
 	if err := b.seedInactiveActivityInventory(ctx); err != nil {
 		return fmt.Errorf("failed to seed cleanup policy inventory: %w", err)
 	}
@@ -779,6 +782,9 @@ func (b *Bot) loadPersistentData() error {
 			return err
 		}
 		if ch == nil || !ch.Enabled {
+			continue
+		}
+		if _, open := b.captureCleanupTopology(ch.GuildID + ":" + ch.ChannelID); !open {
 			continue
 		}
 		normalizedMode, err := normalizePersistedCleanupConfig(ch.Option, ch.Interval)
@@ -5042,17 +5048,6 @@ func (b *Bot) ensureMessageExpiryIfTimerConfigMatches(expiry *models.MessageExpi
 	}
 
 	return b.db.EnsureMessageExpiryIfTimerConfigMatches(expiry, expectedInterval, expectedConfigGeneration)
-}
-
-func (b *Bot) upsertMessageExpiry(ctx context.Context, expiry *models.MessageExpiry, expectedTopology database.CleanupTopologyVersion) error {
-	if b.upsertMessageExpiryFn != nil {
-		return b.upsertMessageExpiryFn(expiry)
-	}
-	if b.db == nil {
-		return fmt.Errorf("database is unavailable")
-	}
-
-	return b.db.UpsertMessageExpiry(ctx, expiry, expectedTopology)
 }
 
 func (b *Bot) enqueueGuardedTimerExpiry(guildID, channelID, messageID, source string, interval int, configGeneration, policyRevision int64) {

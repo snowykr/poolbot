@@ -457,11 +457,15 @@ func (b *Bot) readSetupTopology(ctx context.Context, channel cleanupChannelTarge
 	if b.db == nil {
 		return database.CleanupTopologyVersion{}, nil
 	}
+	witness, open := b.captureCleanupTopology(channel.taskKey())
+	if !open {
+		return database.CleanupTopologyVersion{}, database.ErrCleanupTopologyChanged
+	}
 	version, active, err := b.db.ReadCleanupTopology(ctx, channel.GuildID, channel.ID)
 	if err != nil {
 		return database.CleanupTopologyVersion{}, err
 	}
-	if !active {
+	if !active || !b.cleanupTopologyMatches(witness) {
 		return database.CleanupTopologyVersion{}, database.ErrCleanupTopologyChanged
 	}
 	return version, nil

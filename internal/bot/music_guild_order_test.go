@@ -16,11 +16,13 @@ import (
 type musicGuildOrderFixture struct {
 	*musicBackgroundDispatchFixture
 
-	mu       sync.Mutex
-	enqueued []string
-	deleted  []string
-	lookups  []string
-	notices  chan discordMessageSpec
+	mu            sync.Mutex
+	enqueued      []string
+	deleted       []string
+	lookups       []string
+	notices       chan discordMessageSpec
+	session       *discordSession
+	noticeFixture *panelFailureNoticeFixture
 
 	lookupStarted chan struct{}
 	releaseLookup func()
@@ -49,17 +51,21 @@ func newMusicGuildOrderFixture(t *testing.T) *musicGuildOrderFixture {
 	}
 
 	b := f.bot
-	session := testRuntimeSession(b.runtime)
-	session.ChannelMessageDeleteFn = func(_ string, messageID string) error {
+	f.session = testRuntimeSession(b.runtime)
+	f.session.ChannelMessageDeleteFn = func(_ string, messageID string) error {
 		f.mu.Lock()
 		f.deleted = append(f.deleted, messageID)
 		f.mu.Unlock()
 		return nil
 	}
-	session.CreateChannelMessageFn = func(_ string, spec discordMessageSpec) (*discordMessage, error) {
-		f.notices <- spec
+	f.session.CreateChannelMessageFn = func(string, discordMessageSpec) (*discordMessage, error) {
+		t.Error("music request unexpectedly created an unguarded channel message")
 		return nil, nil
 	}
+	f.noticeFixture = installMusicURLNoticeTestRuntime(t, b, f.channelID, func(_ string, spec discordMessageSpec) (*discordMessage, error) {
+		f.notices <- spec
+		return &discordMessage{ID: snowflakeID(panelNoticeTestCreatedAt)}, nil
+	})
 	b.resolveMusicTrackFn = func(_ context.Context, req musicResolveRequest) (music.Track, error) {
 		lookup(req.Query)
 		return music.Track{URL: req.Query, Title: req.Query}, nil
@@ -223,7 +229,7 @@ func TestMusicURLsKeepArrivalOrderWhileConfigLookupIsBlocked(t *testing.T) {
 			if configLookups.Add(1) == 1 {
 				<-releaseConfig
 			}
-			return &models.MusicChannel{GuildID: "guild-1", ChannelID: &f.channelID, PanelMessageID: &f.panelID, Enabled: true}, nil
+			return &models.MusicChannel{GuildID: "guild-1", ChannelID: &f.channelID, PanelMessageID: &f.panelID, ConfigGeneration: 1, Enabled: true}, nil
 		}
 		var wantURLs, wantDeleted []string
 		for index := range 4 {
