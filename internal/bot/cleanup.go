@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"net/http"
 	"slices"
-	"sync"
 	"time"
 
 	"github.com/disgoorg/snowflake/v2"
@@ -26,12 +25,8 @@ var (
 )
 
 const (
-	minTimerSweepEvery            = time.Minute
-	maxTimerSweepEvery            = 5 * time.Minute
 	timerRetryBaseDelay           = 30 * time.Second
 	maxTimerRetryDelay            = 5 * time.Minute
-	timerStartupStep              = 250 * time.Millisecond
-	maxTimerStartupDelay          = 5 * time.Second
 	cleanupStopPollInterval       = 10 * time.Millisecond
 	defaultTimerGeneration  int64 = 1
 )
@@ -42,8 +37,6 @@ const (
 	inactiveDowntimeVerificationMaxPages = 10
 	bulkDeleteMaxMessageAge              = 14*24*time.Hour - time.Hour
 )
-
-var timerCleanupTaskGenerations sync.Map
 
 type cleanupMessageSnapshot struct {
 	ID string
@@ -247,22 +240,18 @@ func (b *Bot) installCleanupTaskConditionally(
 	switch {
 	case ctx.Err() != nil:
 		b.cleanupTasksMux.Unlock()
-		clearTimerCleanupTaskGeneration(task)
 		cancel()
 		return nil, nil, false
 	case b.cleanupTaskStops != nil && b.cleanupTaskStops[taskKey] > 0:
 		b.cleanupTasksMux.Unlock()
-		clearTimerCleanupTaskGeneration(task)
 		cancel()
 		return nil, nil, false
 	case mode == cleanupTaskInstallIfEmpty && exists:
 		b.cleanupTasksMux.Unlock()
-		clearTimerCleanupTaskGeneration(task)
 		cancel()
 		return nil, nil, false
 	case mode == cleanupTaskReplaceIfCurrent && currentTask != expectedTask:
 		b.cleanupTasksMux.Unlock()
-		clearTimerCleanupTaskGeneration(task)
 		cancel()
 		return nil, nil, false
 	}
@@ -279,7 +268,6 @@ func (b *Bot) installCleanupTaskConditionally(
 			delete(b.cleanupTasks, taskKey)
 		}
 		b.cleanupTasksMux.Unlock()
-		clearTimerCleanupTaskGeneration(task)
 		cancel()
 		return nil, nil, false
 	}
@@ -288,7 +276,6 @@ func (b *Bot) installCleanupTaskConditionally(
 	if displacedTask != nil && displacedTask.cancel != nil {
 		displacedTask.cancel()
 	}
-	clearTimerCleanupTaskGeneration(displacedTask)
 
 	return ctx, task, true
 }
@@ -321,40 +308,6 @@ func (b *Bot) validateInactiveCleanupStartConfig(ctx context.Context, guildID, c
 	}
 
 	return config, true, nil
-}
-
-func (b *Bot) validateTimerCleanupStartConfig(guildID, channelID string, snapshotInterval int) (*models.Channel, bool, error) {
-	config, err := b.getChannelConfig(guildID, channelID)
-	if err != nil {
-		return nil, false, err
-	}
-	if config == nil || !config.Enabled {
-		return nil, false, nil
-	}
-
-	normalizedMode, err := normalizePersistedCleanupConfig(config.Option, config.Interval)
-	if err != nil {
-		return nil, false, nil
-	}
-	if normalizedMode != CleanupModeTimer || config.Interval != snapshotInterval {
-		return nil, false, nil
-	}
-
-	return config, true, nil
-}
-
-func (b *Bot) resolveTimerCleanupGenerationForRestore(guildID, channelID string, interval int, generationHint int64) int64 {
-	generationHint = normalizeTimerGeneration(generationHint)
-	if b.getChannelConfigFn == nil && b.db == nil {
-		return generationHint
-	}
-
-	config, matches, err := b.validateTimerCleanupStartConfig(guildID, channelID, interval)
-	if err != nil || !matches {
-		return generationHint
-	}
-
-	return normalizeTimerGeneration(config.ConfigGeneration)
 }
 
 func (b *Bot) isExpectedTimerCleanupConfig(guildID, channelID string, expectedInterval int, expectedGeneration int64) (bool, bool) {
@@ -466,53 +419,6 @@ func normalizeTimerGeneration(generation int64) int64 {
 	}
 
 	return generation
-}
-
-func setTimerCleanupTaskGeneration(task *CleanupTask, generation int64) {
-	if task == nil || task.Mode != CleanupModeTimer {
-		return
-	}
-
-	timerCleanupTaskGenerations.Store(task, normalizeTimerGeneration(generation))
-}
-
-func timerCleanupTaskGeneration(task *CleanupTask) int64 {
-	if task == nil || task.Mode != CleanupModeTimer {
-		return 0
-	}
-
-	if generation, ok := timerCleanupTaskGenerations.Load(task); ok {
-		storedGeneration, ok := generation.(int64)
-		if ok {
-			return normalizeTimerGeneration(storedGeneration)
-		}
-	}
-
-	return defaultTimerGeneration
-}
-
-func clearTimerCleanupTaskGeneration(task *CleanupTask) {
-	if task == nil {
-		return
-	}
-
-	timerCleanupTaskGenerations.Delete(task)
-}
-
-func newTimerCleanupTask(channelID string, interval int, generation int64, cancel context.CancelFunc) *CleanupTask {
-	task := &CleanupTask{
-		ChannelID: channelID,
-		Interval:  interval,
-		Mode:      CleanupModeTimer,
-		cancel:    cancel,
-	}
-	setTimerCleanupTaskGeneration(task, generation)
-
-	return task
-}
-
-func matchesTimerCleanupTask(task *CleanupTask, interval int, generation int64) bool {
-	return task != nil && task.Mode == CleanupModeTimer && task.Interval == interval && timerCleanupTaskGeneration(task) == normalizeTimerGeneration(generation)
 }
 
 func (b *Bot) restartInactiveCleanupRuntimeIfCurrentTarget(channel cleanupChannelTarget, interval int, lastActivity *time.Time, generation int64, expectedTask *CleanupTask) (bool, error) {
@@ -1143,255 +1049,6 @@ func computeInactiveCleanupDelayAt(now time.Time, interval int, lastActivity *ti
 	return 0
 }
 
-func (b *Bot) startTimerCleanupTaskWithGenerationHintTarget(channel cleanupChannelTarget, interval int, firstSweepDelay time.Duration, observedOwner *CleanupTask, generationHint int64) error {
-	taskKey := channel.taskKey()
-
-	for {
-		config, matches, err := b.validateTimerCleanupStartConfig(channel.GuildID, channel.ID, interval)
-		if err != nil {
-			targetGeneration := normalizeTimerGeneration(generationHint)
-			if targetGeneration == defaultTimerGeneration && observedOwner != nil {
-				targetGeneration = timerCleanupTaskGeneration(observedOwner)
-			}
-
-			currentTask := b.currentCleanupTask(taskKey)
-			installMode := cleanupTaskInstallIfEmpty
-			var expectedTask *CleanupTask
-
-			if observedOwner == nil {
-				if currentTask != nil {
-					return nil
-				}
-			} else {
-				if matchesTimerCleanupTask(currentTask, interval, targetGeneration) {
-					return nil
-				}
-				switch currentTask {
-				case nil:
-				case observedOwner:
-					installMode = cleanupTaskReplaceIfCurrent
-					expectedTask = observedOwner
-				default:
-					return nil
-				}
-			}
-
-			ctx, task, installed := b.installCleanupTaskConditionally(
-				b.backgroundContext(),
-				taskKey,
-				installMode,
-				expectedTask,
-				func(cancel context.CancelFunc) *CleanupTask {
-					return newTimerCleanupTask(channel.ID, interval, targetGeneration, cancel)
-				},
-			)
-			if !installed {
-				if b.cleanupStopInProgress(taskKey) {
-					return nil
-				}
-				if observedOwner == nil || b.backgroundContext().Err() != nil {
-					return nil
-				}
-				continue
-			}
-
-			b.launchTimerCleanupRuntimeTarget(ctx, channel, taskKey, task, firstSweepDelay)
-			return nil
-		}
-		if !matches {
-			return nil
-		}
-
-		currentTask := b.currentCleanupTask(taskKey)
-		configGeneration := normalizeTimerGeneration(config.ConfigGeneration)
-		if matchesTimerCleanupTask(currentTask, config.Interval, configGeneration) {
-			return nil
-		}
-
-		installMode := cleanupTaskReplaceIfCurrent
-		if currentTask == nil {
-			installMode = cleanupTaskInstallIfEmpty
-		}
-
-		ctx, task, installed := b.installCleanupTaskConditionally(
-			b.backgroundContext(),
-			taskKey,
-			installMode,
-			currentTask,
-			func(cancel context.CancelFunc) *CleanupTask {
-				return newTimerCleanupTask(channel.ID, config.Interval, configGeneration, cancel)
-			},
-		)
-		if !installed {
-			if b.cleanupStopInProgress(taskKey) {
-				return nil
-			}
-			if b.backgroundContext().Err() != nil {
-				return nil
-			}
-			continue
-		}
-
-		b.launchTimerCleanupRuntimeTarget(ctx, channel, taskKey, task, firstSweepDelay)
-		return nil
-	}
-}
-
-func (b *Bot) launchTimerCleanupRuntimeTarget(ctx context.Context, channel cleanupChannelTarget, taskKey string, task *CleanupTask, firstSweepDelay time.Duration) {
-	ttl := time.Duration(task.Interval) * time.Second
-	sweepEvery := computeTimerSweepInterval(ttl)
-	go b.runTimerCleanupLoopTarget(ctx, channel, taskKey, task, ttl, firstSweepDelay, sweepEvery)
-}
-
-func (b *Bot) restoreTimerCleanupRuntimeIfMissingTarget(parent context.Context, channel cleanupChannelTarget, interval int, firstSweepDelay time.Duration, generationHint int64) bool {
-	taskKey := channel.taskKey()
-	ctx, cancel := b.newCleanupTaskContext(parent)
-	task := newTimerCleanupTask(channel.ID, interval, b.resolveTimerCleanupGenerationForRestore(channel.GuildID, channel.ID, interval, generationHint), cancel)
-
-	b.cleanupTasksMux.Lock()
-	if ctx.Err() != nil {
-		b.cleanupTasksMux.Unlock()
-		clearTimerCleanupTaskGeneration(task)
-		cancel()
-		return false
-	}
-	if b.cleanupTaskStops != nil && b.cleanupTaskStops[taskKey] > 0 {
-		b.cleanupTasksMux.Unlock()
-		clearTimerCleanupTaskGeneration(task)
-		cancel()
-		return false
-	}
-	if _, exists := b.cleanupTasks[taskKey]; exists {
-		b.cleanupTasksMux.Unlock()
-		clearTimerCleanupTaskGeneration(task)
-		cancel()
-		return false
-	}
-	b.setCleanupTaskLocked(taskKey, task)
-	if ctx.Err() != nil {
-		delete(b.cleanupTasks, taskKey)
-		b.cleanupTasksMux.Unlock()
-		clearTimerCleanupTaskGeneration(task)
-		cancel()
-		return false
-	}
-	b.cleanupTasksMux.Unlock()
-
-	b.launchTimerCleanupRuntimeTarget(ctx, channel, taskKey, task, firstSweepDelay)
-
-	return true
-}
-
-func (b *Bot) runTimerCleanupLoopTarget(ctx context.Context, channel cleanupChannelTarget, taskKey string, task *CleanupTask, ttl, firstSweepDelay, sweepEvery time.Duration) {
-	nextDelay := firstSweepDelay
-	failures := 0
-
-	for {
-		if !b.waitForCleanupDelay(ctx, nextDelay) {
-			logger.Debug("Timer cleanup task cancelled for channel %s", channel.Name)
-			b.discardCurrentCleanupTask(taskKey, task)
-			return
-		}
-
-		keepRunning, err := b.runTimerCleanupSweepTarget(ctx, channel, taskKey, task, ttl)
-		if err != nil {
-			if !b.isCleanupTaskCurrent(taskKey, task) {
-				logger.Debug("Timer cleanup task replaced for channel %s", channel.Name)
-				return
-			}
-			if stdErrors.Is(err, errPartialDelete) {
-				failures = 0
-				nextDelay = sweepEvery
-				logger.Warn("Timer cleanup sweep partially deleted messages for channel %s, resuming normal cadence in %v: %v", channel.Name, nextDelay, err)
-				continue
-			}
-
-			nextDelay = computeTimerRetryDelay(failures)
-			failures++
-			logger.Warn("Timer cleanup sweep failed for channel %s, retrying in %v: %v", channel.Name, nextDelay, err)
-			continue
-		}
-		if !keepRunning {
-			b.discardCurrentCleanupTask(taskKey, task)
-			logger.Debug("Timer cleanup task stopped for channel %s", channel.Name)
-			return
-		}
-
-		failures = 0
-		nextDelay = sweepEvery
-	}
-}
-
-func (b *Bot) runTimerCleanupSweepTarget(ctx context.Context, channel cleanupChannelTarget, taskKey string, task *CleanupTask, ttl time.Duration) (bool, error) {
-	shouldContinue, err := b.shouldContinueTimerCleanupRun(ctx, channel.GuildID, channel.ID, taskKey, task)
-	if err != nil {
-		return true, err
-	}
-	if !shouldContinue {
-		if b.isCleanupTaskCurrent(taskKey, task) {
-			if _, retireErr := b.retirePersistedTimerCleanupConfigWithGeneration(channel.GuildID, channel.ID, task.Interval, timerCleanupTaskGeneration(task)); retireErr != nil {
-				return false, retireErr
-			}
-		}
-		return false, nil
-	}
-
-	cutoff := computeTimerCutoff(b.timerNow(), ttl)
-	var pageAuthors messageAuthors
-	if _, err := runCutoffPurge(
-		func(beforeID string) ([]cleanupMessageSnapshot, error) {
-			messages, err := b.fetchChannelMessagesPageTarget(channel, beforeID)
-			if err != nil {
-				return nil, err
-			}
-			pageAuthors = messageAuthorsOf(messages)
-			return cleanupMessageSnapshotsFromMessages(messages), nil
-		},
-		func(messageIDs []string) int {
-			return b.deleteMessagesTarget(channel, messageIDs, pageAuthors)
-		},
-		func() (bool, error) {
-			return b.shouldContinueTimerCleanupRun(ctx, channel.GuildID, channel.ID, taskKey, task)
-		},
-		cutoff,
-		func(delay time.Duration) {
-			time.Sleep(delay)
-		},
-	); err != nil {
-		if isTerminalChannelLookupError(err) {
-			retired, retireErr := b.retireTerminalTimerCleanupTask(channel.GuildID, channel.ID, taskKey, task)
-			if retireErr != nil {
-				return true, retireErr
-			}
-			if retired {
-				logger.Warn("Stopping timer cleanup for channel %s after terminal fetch failure: %v", channel.Name, err)
-			}
-			return false, nil
-		}
-
-		return true, err
-	}
-
-	shouldContinue, err = b.shouldContinueTimerCleanupRun(ctx, channel.GuildID, channel.ID, taskKey, task)
-	if err != nil {
-		return true, err
-	}
-
-	return shouldContinue, nil
-}
-
-func (b *Bot) retireTerminalTimerCleanupTask(guildID, channelID, taskKey string, task *CleanupTask) (bool, error) {
-	if !b.isCleanupTaskCurrent(taskKey, task) {
-		return false, nil
-	}
-
-	return b.retirePersistedTimerCleanupConfigWithGeneration(guildID, channelID, task.Interval, timerCleanupTaskGeneration(task))
-}
-
-func (b *Bot) retirePersistedTimerCleanupConfig(guildID, channelID string, expectedInterval int) (bool, error) {
-	return b.retirePersistedTimerCleanupConfigWithGeneration(guildID, channelID, expectedInterval, defaultTimerGeneration)
-}
-
 func (b *Bot) retirePersistedTimerCleanupConfigWithGeneration(guildID, channelID string, expectedInterval int, expectedGeneration int64) (bool, error) {
 	expectedGeneration = normalizeTimerGeneration(expectedGeneration)
 	if b.removeTimerConfigIfMatchesAndInvalidateMessageExpiriesFn != nil || b.db != nil {
@@ -1550,9 +1207,6 @@ func (b *Bot) cancelCleanupTaskRuntime(guildID, channelID string) {
 	task, exists := b.removeCleanupTaskLocked(taskKey)
 	b.cleanupTasksMux.Unlock()
 
-	if exists {
-		clearTimerCleanupTaskGeneration(task)
-	}
 	if exists && task.cancel != nil {
 		task.cancel()
 	}
@@ -1630,7 +1284,6 @@ func cancelObservedCleanupTask(task *CleanupTask) {
 		return
 	}
 
-	clearTimerCleanupTaskGeneration(task)
 	if task.cancel != nil {
 		task.cancel()
 	}
@@ -1784,46 +1437,6 @@ func (b *Bot) stopCleanupTaskWithoutSnapshot(guildID, channelID, taskKey string,
 	cancelObservedCleanupTask(removedTask)
 
 	return nil
-}
-
-func (b *Bot) shouldContinueTimerCleanupRun(ctx context.Context, guildID, channelID, taskKey string, task *CleanupTask) (bool, error) {
-	select {
-	case <-ctx.Done():
-		return false, nil
-	default:
-	}
-
-	if b.cleanupStopInProgress(taskKey) {
-		if !b.waitForCleanupTaskStopResolution(ctx, taskKey, task) {
-			return false, nil
-		}
-	}
-
-	if !b.isCleanupTaskCurrent(taskKey, task) {
-		return false, nil
-	}
-
-	config, err := b.getChannelConfig(guildID, channelID)
-	if err != nil {
-		return false, fmt.Errorf("failed to get channel config during timer cleanup run: %w", err)
-	}
-	if config == nil || !config.Enabled {
-		return false, nil
-	}
-
-	mode, err := normalizePersistedCleanupConfig(config.Option, config.Interval)
-	if err != nil {
-		logger.Warn("Stopping timer cleanup for channel %s due to invalid persisted config: %v", channelID, err)
-		return false, nil
-	}
-	if mode != CleanupModeTimer || config.Interval != task.Interval {
-		return false, nil
-	}
-	if normalizeTimerGeneration(config.ConfigGeneration) != timerCleanupTaskGeneration(task) {
-		return false, nil
-	}
-
-	return true, nil
 }
 
 // Authorize one actual purge request, or reserve the same witness for SQL clear.
@@ -2074,69 +1687,6 @@ func (b *Bot) executeImmediateCleanupTarget(ctx context.Context, channel cleanup
 	return deleted, nil
 }
 
-func runCutoffPurge(
-	fetchPage func(beforeID string) ([]cleanupMessageSnapshot, error),
-	deletePage func(messageIDs []string) int,
-	shouldContinue func() (bool, error),
-	cutoff time.Time,
-	sleep func(time.Duration),
-) (int, error) {
-	deleted := 0
-	beforeID := ""
-
-	for {
-		shouldContinueRun, err := shouldContinue()
-		if err != nil {
-			return deleted, err
-		}
-		if !shouldContinueRun {
-			return deleted, nil
-		}
-
-		messages, err := fetchPage(beforeID)
-		if err != nil {
-			return deleted, fmt.Errorf("failed to fetch messages: %w", err)
-		}
-
-		if len(messages) == 0 {
-			return deleted, nil
-		}
-
-		messageIDs := filterMessageIDsBeforeCutoff(messages, cutoff)
-		if len(messageIDs) > 0 {
-			shouldContinueRun, err = shouldContinue()
-			if err != nil {
-				return deleted, err
-			}
-			if !shouldContinueRun {
-				return deleted, nil
-			}
-
-			pageDeleted := deletePage(messageIDs)
-			deleted += pageDeleted
-			if pageDeleted != len(messageIDs) {
-				return deleted, fmt.Errorf("%w: deleted %d of %d messages", errPartialDelete, pageDeleted, len(messageIDs))
-			}
-		}
-
-		if len(messages) < MessageFetchBatchSize {
-			return deleted, nil
-		}
-
-		beforeID = messages[len(messages)-1].ID
-
-		shouldContinueRun, err = shouldContinue()
-		if err != nil {
-			return deleted, err
-		}
-		if !shouldContinueRun {
-			return deleted, nil
-		}
-
-		sleep(PageSleep)
-	}
-}
-
 func filterMessageIDsBeforeCutoff(messages []cleanupMessageSnapshot, cutoff time.Time) []string {
 	messageIDs := make([]string, 0, len(messages))
 	for _, msg := range messages {
@@ -2229,7 +1779,6 @@ func (b *Bot) discardCurrentCleanupTask(taskKey string, task *CleanupTask) {
 	}
 	delete(b.cleanupTasks, taskKey)
 	b.cleanupTasksMux.Unlock()
-	clearTimerCleanupTaskGeneration(task)
 
 	if task.cancel != nil {
 		task.cancel()
@@ -2277,18 +1826,6 @@ func normalizeTimePtr(ts *time.Time) *time.Time {
 	return &normalized
 }
 
-func computeTimerSweepInterval(ttl time.Duration) time.Duration {
-	sweepEvery := ttl / 10
-	if sweepEvery < minTimerSweepEvery {
-		return minTimerSweepEvery
-	}
-	if sweepEvery > maxTimerSweepEvery {
-		return maxTimerSweepEvery
-	}
-
-	return sweepEvery
-}
-
 func computeTimerRetryDelay(failures int) time.Duration {
 	if failures <= 0 {
 		return timerRetryBaseDelay
@@ -2306,10 +1843,6 @@ func computeTimerRetryDelay(failures int) time.Duration {
 	}
 
 	return delay
-}
-
-func computeTimerCutoff(now time.Time, ttl time.Duration) time.Time {
-	return now.UTC().Add(-ttl).Truncate(time.Millisecond)
 }
 
 func normalizeTimestamp(ts time.Time) time.Time {
@@ -2334,11 +1867,6 @@ func waitForCleanupRetry(ctx context.Context, delay time.Duration) bool {
 	}
 }
 
-func (b *Bot) deleteMessagesTarget(channel cleanupChannelTarget, messageIDs []string, authors messageAuthors) int {
-	deleted, _ := b.deleteMessagesReportingBatchFailureTarget(channel, messageIDs, authors)
-	return deleted
-}
-
 type messageAuthors map[string]string
 
 func messageAuthorsOf(messages []*discordMessage) messageAuthors {
@@ -2357,12 +1885,6 @@ func (b *Bot) messagesAuthoredByOthers(authors messageAuthors) func(messageID st
 		authorID := authors[messageID]
 		return ownUserID != "" && authorID != "" && authorID != ownUserID
 	}
-}
-
-func (b *Bot) deleteMessagesReportingBatchFailureTarget(channel cleanupChannelTarget, messageIDs []string, authors messageAuthors) (int, error) {
-	return b.deleteMessagesReportingBatchFailureTargetContext(context.Background(), channel, messageIDs, singleMessageDeletePolicy{
-		needsManageMessages: b.messagesAuthoredByOthers(authors),
-	})
 }
 
 func (b *Bot) deleteMessagesReportingBatchFailureTargetContext(ctx context.Context, channel cleanupChannelTarget, messageIDs []string, policy singleMessageDeletePolicy) (int, error) {

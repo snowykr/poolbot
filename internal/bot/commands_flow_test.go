@@ -3750,16 +3750,12 @@ func TestHandleTimerModeDoesNotStartDiscordSweep(t *testing.T) {
 	channel := &discordChannel{ID: "channel-1", GuildID: "guild-1", Name: "general"}
 
 	var savedConfig *models.ChannelConfig
-	discordStarts := 0
 	var title, description string
 	b.replaceChannelConfigFn = func(config *models.ChannelConfig, _ time.Time) error {
 		savedConfig = config
 		return nil
 	}
-	b.startTimerCleanupWorkerFn = func(*discordChannel, int, time.Duration) error {
-		discordStarts++
-		return nil
-	}
+	b.launchTimerStartupRestoreFn = func(string, string, time.Duration) {}
 	b.followUpWithEmbedHandleFn = func(_ commandInteractionHandle, gotTitle, gotDescription string, _ int) {
 		title = gotTitle
 		description = gotDescription
@@ -3770,8 +3766,11 @@ func TestHandleTimerModeDoesNotStartDiscordSweep(t *testing.T) {
 	if savedConfig == nil || savedConfig.Option != CleanupModeTimer || savedConfig.Interval != 600 {
 		t.Fatalf("unexpected timer cleanup config: %+v", savedConfig)
 	}
-	if discordStarts != 0 {
-		t.Fatalf("expected timer command apply to skip discord sweep start, got %d starts", discordStarts)
+	b.cleanupTasksMux.RLock()
+	task := b.cleanupTasks[newCleanupChannelTarget(channel).taskKey()]
+	b.cleanupTasksMux.RUnlock()
+	if task != nil {
+		t.Fatalf("timer command installed a Discord cleanup runtime: %+v", task)
 	}
 	if title != "✅ general 채널 설정 완료" || description == "" {
 		t.Fatalf("unexpected timer success followup: %q / %q", title, description)
@@ -3862,12 +3861,6 @@ func TestTimerConfigChangeRequeuesActiveRows(t *testing.T) {
 			t.Fatalf("expected requeue generation %d, got %d", newGeneration, generation)
 		}
 		return 2, nil
-	}
-	b.startTimerCleanupWorkerFn = func(startedChannel *discordChannel, interval int, firstSweepDelay time.Duration) error {
-		if startedChannel != channel || interval != 300 || firstSweepDelay != 0 {
-			return fmt.Errorf("unexpected timer runtime args: channel=%p interval=%d delay=%v", startedChannel, interval, firstSweepDelay)
-		}
-		return nil
 	}
 
 	if err := b.applyAutoCleanupConfigTarget(t.Context(), newCleanupChannelTarget(channel), CleanupModeTimer, 300); err != nil {
@@ -4867,7 +4860,6 @@ func TestApplyAutoCleanupConfigReplacesObservedSameIntervalTimerOwnerOnTransient
 	b := newTestBot()
 	channel := &discordChannel{ID: "channel-1", GuildID: "guild-1", Name: "timer-room"}
 	taskKey := fmt.Sprintf("%s:%s", channel.GuildID, channel.ID)
-	observedGeneration := int64(1)
 	persistedGeneration := int64(2)
 	observedCancelled := 0
 	observedTask := &CleanupTask{
@@ -4878,7 +4870,6 @@ func TestApplyAutoCleanupConfigReplacesObservedSameIntervalTimerOwnerOnTransient
 			observedCancelled++
 		},
 	}
-	setTimerCleanupTaskGeneration(observedTask, observedGeneration)
 	b.cleanupTasks[taskKey] = observedTask
 
 	var lookupCalls atomic.Int32
@@ -5052,7 +5043,6 @@ func TestApplyAutoCleanupConfigWaitsForOverlappingStopBeforeInstallingInactiveRu
 			oldCancelled++
 		},
 	}
-	setTimerCleanupTaskGeneration(oldTask, oldGeneration)
 	b.cleanupTasks[taskKey] = oldTask
 
 	deleteStarted := make(chan struct{})
@@ -5426,7 +5416,6 @@ func TestApplyAutoCleanupConfigRecoversWhenOverlappingStopResolvesBeforeEnsureSa
 
 	deleteStarted := make(chan struct{})
 	allowDeleteReturn := make(chan struct{})
-	startCalls := 0
 
 	b.getChannelConfigFn = func(guildID, channelID string) (*models.Channel, error) {
 		if guildID != channel.GuildID || channelID != channel.ID {
@@ -5478,10 +5467,6 @@ func TestApplyAutoCleanupConfigRecoversWhenOverlappingStopResolvesBeforeEnsureSa
 		})
 		return nil
 	}
-	b.startTimerCleanupWorkerFn = func(*discordChannel, int, time.Duration) error {
-		startCalls++
-		return nil
-	}
 	b.cleanupWaitFn = func(ctx context.Context, delay time.Duration) bool {
 		if delay == cleanupStopPollInterval {
 			return true
@@ -5523,10 +5508,6 @@ func TestApplyAutoCleanupConfigRecoversWhenOverlappingStopResolvesBeforeEnsureSa
 		}
 	case <-time.After(time.Second):
 		t.Fatal("expected applyAutoCleanupConfig to recover after overlapping stop resolved")
-	}
-
-	if startCalls != 0 {
-		t.Fatalf("expected no discord timer dispatch attempts, got %d", startCalls)
 	}
 
 	b.cleanupTasksMux.RLock()
@@ -5781,16 +5762,20 @@ func TestDeleteMessagesFallsBackToIndividualDeletes(t *testing.T) {
 		return nil
 	}
 
-	deleted := b.deleteMessagesTarget(cleanupChannelTarget{ID: "channel-1"}, messageIDs, nil)
+	report, err := b.executeMessageDeletesContext(t.Context(), cleanupChannelTarget{ID: "channel-1"}, messageIDs, singleMessageDeletePolicy{})
+	if err != nil {
+		t.Fatalf("delete failed: %v", err)
+	}
 
 	if bulkCalls != 1 {
 		t.Fatalf("expected 1 bulk delete attempt, got %d", bulkCalls)
 	}
-	if deleted != 1 {
-		t.Fatalf("expected 1 successful fallback deletion, got %d", deleted)
+	if len(singleDeletes) != 2 || singleDeletes[0] != messageIDs[0] || singleDeletes[1] != messageIDs[1] {
+		t.Fatalf("fallback attempted %v, want %v", singleDeletes, messageIDs)
 	}
-	if len(singleDeletes) != 2 {
-		t.Fatalf("expected 2 single delete attempts, got %d", len(singleDeletes))
+	if len(report.results) != 2 || report.results[0].messageID != messageIDs[0] || report.results[0].outcome != messageDeleteOutcomeDeleted ||
+		report.results[1].messageID != messageIDs[1] || report.results[1].outcome != messageDeleteOutcomeRetry {
+		t.Fatalf("expected one successful fallback and one retry for %v, got %+v", messageIDs, report.results)
 	}
 }
 
@@ -5944,29 +5929,6 @@ func TestStopCancelsCleanupTasksAndClosesSession(t *testing.T) {
 	}
 	if len(b.cleanupTasks) != 0 {
 		t.Fatalf("expected cleanup task registry to be cleared, got %d entries", len(b.cleanupTasks))
-	}
-}
-
-func TestStopClearsTimerCleanupTaskGenerations(t *testing.T) {
-	b := newTestBot()
-	task := newTimerCleanupTask("channel-1", 600, 2, func() {})
-	b.cleanupTasks["guild-1:channel-1"] = task
-	t.Cleanup(func() { timerCleanupTaskGenerations.Delete(task) })
-
-	if _, ok := timerCleanupTaskGenerations.Load(task); !ok {
-		t.Fatal("expected timer generation entry to be present before Stop")
-	}
-
-	b.Stop()
-
-	if _, ok := timerCleanupTaskGenerations.Load(task); ok {
-		t.Fatal("expected timer generation entry to be cleared during Stop")
-	}
-
-	b.Stop()
-
-	if _, ok := timerCleanupTaskGenerations.Load(task); ok {
-		t.Fatal("expected timer generation entry to remain cleared after second Stop")
 	}
 }
 
