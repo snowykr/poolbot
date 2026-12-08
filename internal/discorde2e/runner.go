@@ -397,7 +397,7 @@ func startPoolBot(ctx context.Context, cfg *Config, listenerUserID, senderUserID
 	if err != nil {
 		return nil, nil, nil, err
 	}
-	logger.Init(baseCfg.LogLevel)
+	logger.Init(baseCfg.LogLevel, logger.DefaultLogDirectory)
 	db, err := database.New(baseCfg.DatabaseDSN())
 	if err != nil {
 		return nil, nil, nil, fmt.Errorf("initialize PoolBot database: %w", err)

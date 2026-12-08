@@ -14,6 +14,9 @@ import (
 	"gopkg.in/natefinch/lumberjack.v2"
 )
 
+// DefaultLogDirectory is the production directory for rotating log files.
+const DefaultLogDirectory = "./logs"
+
 var (
 	logMu      sync.RWMutex
 	log        *logrus.Logger
@@ -49,8 +52,8 @@ func (w colorlessWriter) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
-// Init configures the global logger to write to stdout and a rotating log file.
-func Init(level string) {
+// Init configures the global logger to write to stdout and a rotating log file in logDir.
+func Init(level, logDir string) {
 	newLog := logrus.New()
 
 	logLevel, levelErr := logrus.ParseLevel(level)
@@ -76,7 +79,6 @@ func Init(level string) {
 		newLog.SetFormatter(colorlessFormatter{colored: coloredFormatter})
 	}
 
-	logDir := "./logs"
 	if err := os.MkdirAll(logDir, 0755); err != nil {
 		newLog.SetOutput(os.Stdout)
 		newLog.Warnf("Failed to create log directory: %v", err)

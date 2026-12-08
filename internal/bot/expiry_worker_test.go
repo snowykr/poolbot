@@ -12,6 +12,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	disgobot "github.com/disgoorg/disgo/bot"
@@ -30,6 +31,38 @@ func wireNoopExpiryWorkerProcessingHooks(b *Bot) {
 		return 0, nil
 	}
 	b.markClaimedMessageExpiriesFailedFn = func(context.Context, []*models.MessageExpiry, string) (int64, error) {
+		return 0, nil
+	}
+}
+
+func wireExpiryWorkerNoticeSettlement(t *testing.T, b *Bot, notice models.MessageExpiry, record func(string)) {
+	wireNoopExpiryWorkerProcessingHooks(b)
+	lease := *notice.LeaseToken
+	b.deleteSingleMessageTargetFn = func(target cleanupChannelTarget, messageID string) error {
+		if target.GuildID != notice.GuildID || target.ID != notice.ChannelID || messageID != notice.MessageID {
+			t.Fatalf("delete = %+v/%s, want %s/%s/%s", target, messageID, notice.GuildID, notice.ChannelID, notice.MessageID)
+		}
+		record("delete")
+		return nil
+	}
+	b.deleteClaimedMessageExpiriesFn = func(_ context.Context, rows []*models.MessageExpiry) (int64, error) {
+		if len(rows) != 1 || rows[0] == nil {
+			t.Fatalf("finalize rows = %v, want exactly one notice", rows)
+		}
+		row := rows[0]
+		if row.ID != notice.ID || row.GuildID != notice.GuildID || row.ChannelID != notice.ChannelID || row.MessageID != notice.MessageID ||
+			row.LeaseToken == nil || *row.LeaseToken != lease {
+			t.Fatalf("finalize row = %+v, want notice %d with lease %q", row, notice.ID, lease)
+		}
+		record("finalize")
+		return 1, nil
+	}
+	b.releaseClaimedMessageExpiriesFn = func(context.Context, []*models.MessageExpiry, time.Duration, string) (int64, error) {
+		t.Fatal("worker should not release the successfully deleted notice")
+		return 0, nil
+	}
+	b.markClaimedMessageExpiriesFailedFn = func(context.Context, []*models.MessageExpiry, string) (int64, error) {
+		t.Fatal("worker should not mark the successfully deleted notice failed")
 		return 0, nil
 	}
 }
@@ -496,6 +529,124 @@ func TestExpiryWorkerClaimsRowsEvenWhenLocalClockLagsNextDueAt(t *testing.T) {
 	}
 }
 
+func TestExpiryWorkerBacksOffAfterNextDueLookupErrorAndRecovers(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), 4*expiryWorkerMaxPollDelay)
+		defer cancel()
+		lease := "notice-lease"
+		dueAt := time.Now()
+		notice := &models.MessageExpiry{ID: 1, GuildID: "guild-1", ChannelID: "music-text", MessageID: "101", Source: models.MessageExpirySourceMusicURLNotice, ExpiresAt: dueAt, LeaseToken: &lease}
+		b := &Bot{}
+		var events []string
+		record := func(event string) { events = append(events, event) }
+		wireExpiryWorkerNoticeSettlement(t, b, *notice, record)
+
+		lookups := 0
+		var failedAt time.Time
+		b.nextPendingMessageExpiryDueAtFn = func(context.Context) (*time.Time, error) {
+			lookups++
+			switch lookups {
+			case 1:
+				// Prime idle backoff so treating the error as an empty lookup waits too long.
+				record("empty lookup")
+				return nil, nil
+			case 2:
+				failedAt = time.Now()
+				record("lookup error")
+				return nil, errors.New("next due query failed")
+			case 3:
+				if elapsed := time.Since(failedAt); elapsed != expiryWorkerMaxPollDelay {
+					t.Fatalf("next lookup after error took %v, want %v", elapsed, expiryWorkerMaxPollDelay)
+				}
+				record("successful lookup")
+				return &dueAt, nil
+			case 4:
+				record("drained")
+				cancel()
+				return nil, nil
+			default:
+				t.Fatalf("unexpected next-due lookup %d", lookups)
+				return nil, nil
+			}
+		}
+		b.claimDueMessageExpiriesFn = func(_ context.Context, workerID string) ([]*models.MessageExpiry, error) {
+			if workerID != "worker-test" || lookups != 3 {
+				t.Fatalf("claim by %q on lookup %d, want worker-test only on the recovered lookup", workerID, lookups)
+			}
+			record("claim")
+			return []*models.MessageExpiry{notice}, nil
+		}
+
+		b.runExpiryWorker(ctx, "worker-test")
+		want := []string{"empty lookup", "lookup error", "successful lookup", "claim", "delete", "finalize", "drained"}
+		if !slices.Equal(events, want) {
+			t.Fatalf("worker events = %v, want %v", events, want)
+		}
+	})
+}
+
+func TestExpiryWorkerBacksOffAfterClaimErrorAndProcessesNextClaim(t *testing.T) {
+	now := time.Date(2026, time.July, 7, 9, 30, 0, 0, time.UTC)
+	dueAt := now.Add(200 * time.Millisecond) // An empty successful claim would wait until dueAt.
+	b := &Bot{cleanupNowFn: func() time.Time { return now }}
+	wireNoopExpiryWorkerProcessingHooks(b)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	lease := "notice-lease"
+	notice := &models.MessageExpiry{ID: 1, GuildID: "guild-1", ChannelID: "music-text", MessageID: "101", Source: models.MessageExpirySourceMusicURLNotice, LeaseToken: &lease}
+	var events []string
+	b.nextPendingMessageExpiryDueAtFn = func(context.Context) (*time.Time, error) {
+		events = append(events, "next due")
+		return &dueAt, nil
+	}
+	claims := 0
+	b.claimDueMessageExpiriesFn = func(_ context.Context, workerID string) ([]*models.MessageExpiry, error) {
+		if workerID != "worker-test" {
+			t.Fatalf("claim worker = %q, want worker-test", workerID)
+		}
+		claims++
+		switch claims {
+		case 1:
+			events = append(events, "failed claim")
+			return nil, errors.New("claim query failed")
+		case 2:
+			events = append(events, "successful claim")
+			return []*models.MessageExpiry{notice}, nil
+		default:
+			t.Fatalf("unexpected claim attempt %d", claims)
+			return nil, nil
+		}
+	}
+	b.cleanupWaitFn = func(_ context.Context, delay time.Duration) bool {
+		if delay != expiryWorkerMinPollDelay || claims != 1 {
+			t.Fatalf("wait = %v after %d claims, want claim-error backoff after the first claim", delay, claims)
+		}
+		events = append(events, "backoff")
+		return true
+	}
+	b.deleteSingleMessageTargetFn = func(target cleanupChannelTarget, id string) error {
+		if target.GuildID != notice.GuildID || target.ID != notice.ChannelID || id != notice.MessageID {
+			t.Fatalf("delete = %+v/%s, want the notice from the successful claim", target, id)
+		}
+		events = append(events, "delete notice")
+		return nil
+	}
+	b.deleteClaimedMessageExpiriesFn = func(_ context.Context, rows []*models.MessageExpiry) (int64, error) {
+		if !slices.Equal(rows, []*models.MessageExpiry{notice}) {
+			t.Fatalf("finalize = %v, want the notice from the successful claim", rows)
+		}
+		events = append(events, "finalize notice")
+		cancel()
+		return 1, nil
+	}
+
+	b.runExpiryWorker(ctx, "worker-test")
+	want := []string{"next due", "failed claim", "backoff", "next due", "successful claim", "delete notice", "finalize notice"}
+	if !slices.Equal(events, want) {
+		t.Fatalf("worker events = %v, want %v", events, want)
+	}
+}
+
 func TestComputeExpiryRetryDelayCapsLargeAttemptCounts(t *testing.T) {
 	if got := computeExpiryRetryDelay(1000); got != ExpiryRetryMaxDelay {
 		t.Fatalf("expected retry delay to cap at %v for huge attempt counts, got %v", ExpiryRetryMaxDelay, got)
@@ -542,6 +693,66 @@ func TestExpiryWorkerReapsStaleLeases(t *testing.T) {
 	if !reapedAt[0].Equal(expectedReapAt) {
 		t.Fatalf("expected stale-lease reap at %v, got %v", expectedReapAt, reapedAt[0])
 	}
+}
+
+func TestExpiryWorkerProcessesDueWorkAfterReapErrorAndRetriesOnSchedule(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const firstReap = expiryWorkerReapInterval
+		const secondReap = 2 * expiryWorkerReapInterval
+		ctx, cancel := context.WithTimeout(t.Context(), secondReap+expiryWorkerMaxPollDelay)
+		defer cancel()
+		start := time.Now()
+		dueAt := start.Add(firstReap)
+		lease := "notice-lease"
+		notice := &models.MessageExpiry{ID: 1, GuildID: "guild-1", ChannelID: "music-text", MessageID: "101", Source: models.MessageExpirySourceMusicURLNotice, ExpiresAt: dueAt, LeaseToken: &lease}
+		b := &Bot{}
+		type workerEvent struct {
+			name    string
+			elapsed time.Duration
+		}
+		var events []workerEvent
+		record := func(name string) { events = append(events, workerEvent{name, time.Since(start)}) }
+		wireExpiryWorkerNoticeSettlement(t, b, *notice, record)
+
+		reaps := 0
+		b.reapExpiredMessageExpiryLeasesFn = func(context.Context) (int64, error) {
+			reaps++
+			if reaps == 1 {
+				record("reap error")
+				return 0, errors.New("lease reap failed")
+			}
+			record("reap retry")
+			cancel()
+			return 1, nil
+		}
+		claimed := false
+		b.nextPendingMessageExpiryDueAtFn = func(context.Context) (*time.Time, error) {
+			if claimed || time.Now().Before(dueAt) {
+				return nil, nil
+			}
+			return &dueAt, nil
+		}
+		b.claimDueMessageExpiriesFn = func(_ context.Context, workerID string) ([]*models.MessageExpiry, error) {
+			if workerID != "worker-test" || claimed {
+				t.Fatalf("claim by %q with already claimed=%t, want one claim by worker-test", workerID, claimed)
+			}
+			claimed = true
+			record("claim")
+			return []*models.MessageExpiry{notice}, nil
+		}
+
+		b.runExpiryWorker(ctx, "worker-test")
+		want := []workerEvent{
+			{"reap error", firstReap},
+			{"claim", firstReap},
+			{"delete", firstReap},
+			{"finalize", firstReap},
+			{"reap retry", secondReap},
+		}
+		if !slices.Equal(events, want) {
+			t.Fatalf("worker events = %v, want %v", events, want)
+		}
+	})
 }
 
 func TestExpiryWorkerBacksOffIdlePollingWhenQueueStaysEmpty(t *testing.T) {
@@ -1241,6 +1452,83 @@ func TestExpiryWorkerAuthorizesNoticeEvenWhenTimerStorageFails(t *testing.T) {
 	}
 }
 
+func TestExpiryWorkerKeepsProcessingNoticesAfterDispositionWriteErrors(t *testing.T) {
+	now := time.Date(2026, time.July, 7, 10, 10, 0, 0, time.UTC)
+	b := &Bot{cleanupNowFn: func() time.Time { return now }}
+	wireNoopExpiryWorkerProcessingHooks(b)
+	newRow := func(id int64, source string) *models.MessageExpiry {
+		token := fmt.Sprintf("lease-%d", id)
+		return &models.MessageExpiry{ID: id, GuildID: "guild-1", ChannelID: "cleanup-text", MessageID: fmt.Sprint(100 + id),
+			Source: source, Attempts: 2, LeaseToken: &token, CreatedAt: now.Add(-2 * time.Minute), ExpiresAt: now.Add(-time.Minute)}
+	}
+	timer := newRow(1, models.MessageExpirySourceUserMessage)
+	timer.CreatedAt = now.Add(-6 * time.Minute)
+	timer.ConfigGeneration = 7
+	acceptedNotice := newRow(2, models.MessageExpirySourceMusicURLNotice)
+	retryNotice := newRow(3, models.MessageExpirySourceMusicURLNotice)
+	independentNotice := newRow(4, models.MessageExpirySourceMusicURLNotice)
+	b.getChannelConfigFn = func(guildID, channelID string) (*models.Channel, error) {
+		return &models.Channel{GuildID: guildID, ChannelID: channelID, Enabled: true, Option: CleanupModeTimer, Interval: 300, ConfigGeneration: 7}, nil
+	}
+	timerCompletionErr := errors.New("timer completion write failed")
+	noticeCompletionErr := errors.New("notice completion write failed")
+	noticeReleaseErr := errors.New("notice release write failed")
+	var events []string
+	b.deleteSingleMessageTargetFn = func(target cleanupChannelTarget, id string) error {
+		if target.GuildID != timer.GuildID || target.ID != timer.ChannelID {
+			t.Fatalf("delete target = %+v, want the claimed channel", target)
+		}
+		events = append(events, "delete "+id)
+		if id == retryNotice.MessageID {
+			return disgoRESTError(http.StatusNotFound, 0, "")
+		}
+		return nil
+	}
+	requireLease := func(rows []*models.MessageExpiry) *models.MessageExpiry {
+		t.Helper()
+		if len(rows) != 1 || rows[0] == nil || rows[0].LeaseToken == nil || *rows[0].LeaseToken != fmt.Sprintf("lease-%d", rows[0].ID) {
+			t.Fatalf("disposition must use one original claim and lease: %v", rows)
+		}
+		return rows[0]
+	}
+	b.deleteClaimedMessageExpiriesFn = func(_ context.Context, rows []*models.MessageExpiry) (int64, error) {
+		row := requireLease(rows)
+		events = append(events, "finalize "+row.MessageID)
+		switch row {
+		case timer:
+			return 0, timerCompletionErr
+		case acceptedNotice:
+			return 0, noticeCompletionErr
+		case independentNotice:
+			return 1, nil
+		default:
+			t.Fatalf("unexpected completion write for %+v", row)
+			return 0, nil
+		}
+	}
+	b.releaseClaimedMessageExpiriesFn = func(_ context.Context, rows []*models.MessageExpiry, delay time.Duration, reason string) (int64, error) {
+		row := requireLease(rows)
+		if row != retryNotice || delay != 2*ExpiryRetryInitialDelay || reason != "channel_unavailable" {
+			t.Fatalf("release = %+v/%v/%q, want only the uncertain notice with retry backoff", row, delay, reason)
+		}
+		events = append(events, "release "+row.MessageID)
+		return 0, noticeReleaseErr
+	}
+	b.markClaimedMessageExpiriesFailedFn = func(context.Context, []*models.MessageExpiry, string) (int64, error) {
+		t.Fatal("neither a successful delete nor an uncertain notice delete is a permanent failure")
+		return 0, nil
+	}
+
+	err := b.processClaimedMessageExpiries(t.Context(), []*models.MessageExpiry{timer, acceptedNotice, retryNotice, independentNotice})
+	if !errors.Is(err, timerCompletionErr) || !errors.Is(err, noticeCompletionErr) || !errors.Is(err, noticeReleaseErr) {
+		t.Fatalf("processing error = %v, want both completion errors and the notice release error", err)
+	}
+	want := []string{"delete 101", "finalize 101", "delete 102", "finalize 102", "delete 103", "release 103", "delete 104", "finalize 104"}
+	if !slices.Equal(events, want) {
+		t.Fatalf("worker events = %v, want %v", events, want)
+	}
+}
+
 func TestExpiryWorkerRetriesWhenDeleteResultMissing(t *testing.T) {
 	now := normalizeTimestamp(time.Date(2026, time.March, 28, 12, 42, 0, 0, time.UTC))
 	b := newTestBot()
@@ -1770,6 +2058,71 @@ func TestExpiryWorkerRevalidatesAuthorizationImmediatelyBeforeDiscordDelete(t *t
 	}
 }
 
+func TestExpiryWorkerReportsLeasePreflightErrorsAndProcessesOtherNotices(t *testing.T) {
+	for _, tt := range []struct {
+		name       string
+		source     string
+		failOnCall int
+	}{
+		{name: "timer first preflight", source: models.MessageExpirySourceUserMessage, failOnCall: 1},
+		{name: "timer second preflight", source: models.MessageExpirySourceUserMessage, failOnCall: 2},
+		{name: "notice first preflight", source: models.MessageExpirySourceMusicURLNotice, failOnCall: 1},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			b := &Bot{}
+			blockedLease, noticeLease := "blocked-lease", "notice-lease"
+			blocked := &models.MessageExpiry{ID: 1, GuildID: "guild-1", ChannelID: "cleanup-text", MessageID: "101", Source: tt.source, LeaseToken: &blockedLease}
+			notice := &models.MessageExpiry{ID: 2, GuildID: blocked.GuildID, ChannelID: blocked.ChannelID, MessageID: "102", Source: models.MessageExpirySourceMusicURLNotice, LeaseToken: &noticeLease}
+			authorizeErr := errors.New("lease authorization query failed")
+			blockedChecks, noticeChecks, deletes, completions := 0, 0, 0, 0
+			b.authorizeClaimedMessageExpiriesForDeleteFn = func(_ context.Context, rows []*models.MessageExpiry) ([]*models.MessageExpiry, error) {
+				if len(rows) != 1 {
+					t.Fatalf("authorization = %v, want a singleton claim", rows)
+				}
+				switch rows[0] {
+				case blocked:
+					blockedChecks++
+					if blockedChecks == tt.failOnCall {
+						return nil, authorizeErr
+					}
+				case notice:
+					noticeChecks++
+				default:
+					t.Fatalf("unexpected authorization of %v", rows)
+				}
+				return rows, nil
+			}
+			b.deleteSingleMessageTargetFn = func(target cleanupChannelTarget, id string) error {
+				if target.GuildID != notice.GuildID || target.ID != notice.ChannelID || id != notice.MessageID || noticeChecks != 2 {
+					t.Fatalf("delete = %+v/%s after %d notice checks, want only the fully authorized notice", target, id, noticeChecks)
+				}
+				deletes++
+				return nil
+			}
+			b.deleteClaimedMessageExpiriesFn = func(_ context.Context, rows []*models.MessageExpiry) (int64, error) {
+				if !slices.Equal(rows, []*models.MessageExpiry{notice}) || deletes != 1 {
+					t.Fatalf("finalization = %v after %d deletes, want only the deleted notice", rows, deletes)
+				}
+				completions++
+				return 1, nil
+			}
+			b.releaseClaimedMessageExpiriesFn = func(context.Context, []*models.MessageExpiry, time.Duration, string) (int64, error) {
+				t.Fatal("a lease preflight error must not be settled as a Discord retry")
+				return 0, nil
+			}
+			b.markClaimedMessageExpiriesFailedFn = func(context.Context, []*models.MessageExpiry, string) (int64, error) {
+				t.Fatal("a lease preflight error must not be settled as a permanent Discord failure")
+				return 0, nil
+			}
+
+			err := b.processClaimedMessageExpiries(t.Context(), []*models.MessageExpiry{blocked, notice})
+			if !errors.Is(err, authorizeErr) || blockedChecks != tt.failOnCall || deletes != 1 || completions != 1 {
+				t.Fatalf("preflight checks=%d deletes=%d completions=%d err=%v, want %d checks, the independent notice finalized and %v", blockedChecks, deletes, completions, err, tt.failOnCall, authorizeErr)
+			}
+		})
+	}
+}
+
 func TestExpiryWorkerSkipsNoticeAfterSecondLeasePreflight(t *testing.T) {
 	b := &Bot{}
 	lease := "notice-lease"
@@ -2108,6 +2461,8 @@ func TestExpiryWorkerReauthorizesExactTimerDeletesAfterDisgoWait(t *testing.T) {
 	firstSingle := "DELETE /channels/" + channelID + "/messages/" + firstOldID
 	// Even a local fault that wraps a Discord-shaped error must not consume a denial.
 	storeErr := fmt.Errorf("authorization query failed: %w", terminalChannelLookupError(http.StatusForbidden, discordErrCodeMissingPermissions, "Missing Permissions"))
+	completionErr := errors.New("accepted bulk delete completion write failed")
+	releaseErr := errors.New("interrupted singleton release write failed")
 	for _, tt := range []struct {
 		name           string
 		changeOnWait   int
@@ -2120,6 +2475,8 @@ func TestExpiryWorkerReauthorizesExactTimerDeletesAfterDisgoWait(t *testing.T) {
 		wantReleased   []int64
 		wantRetryDelay time.Duration
 		wantErr        error
+		completionErr  error
+		releaseErr     error
 	}{
 		{name: "current policy", wantWaits: 1, wantRequests: []string{bulk}, wantFinalized: []int64{1, 2}},
 		{name: "suspension before first send", changeOnWait: 1, change: "suspend", wantWaits: 1, wantReleased: []int64{1, 2}},
@@ -2136,6 +2493,10 @@ func TestExpiryWorkerReauthorizesExactTimerDeletesAfterDisgoWait(t *testing.T) {
 			wantRequests: []string{bulk, firstSingle}, wantFinalized: []int64{1, 2}, wantReleased: []int64{3, 4}},
 		{name: "bulk success then singleton authorization fault", changeOnWait: 2, change: "fault", mixed: true, wantWaits: 2,
 			wantRequests: []string{bulk}, wantFinalized: []int64{1, 2}, wantReleased: []int64{3, 4}, wantRetryDelay: computeExpiryRetryDelay(2), wantErr: storeErr},
+		{name: "bulk completion write fault after singleton authorization fault", changeOnWait: 2, change: "fault", mixed: true, wantWaits: 2,
+			wantRequests: []string{bulk}, wantFinalized: []int64{1, 2}, wantErr: storeErr, completionErr: completionErr},
+		{name: "release write fault after singleton authorization fault", changeOnWait: 2, change: "fault", mixed: true, wantWaits: 2,
+			wantRequests: []string{bulk}, wantFinalized: []int64{1, 2}, wantReleased: []int64{3, 4}, wantRetryDelay: computeExpiryRetryDelay(2), wantErr: storeErr, releaseErr: releaseErr},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			b := newTestBot()
@@ -2271,6 +2632,9 @@ func TestExpiryWorkerReauthorizesExactTimerDeletesAfterDisgoWait(t *testing.T) {
 			b.deleteClaimedMessageExpiriesFn = func(_ context.Context, rows []*models.MessageExpiry) (int64, error) {
 				settlements = append(settlements, "finalize")
 				finalized = append(finalized, ids(rows)...)
+				if tt.completionErr != nil {
+					return 0, tt.completionErr
+				}
 				return int64(len(rows)), nil
 			}
 			b.releaseClaimedMessageExpiriesFn = func(_ context.Context, rows []*models.MessageExpiry, delay time.Duration, _ string) (int64, error) {
@@ -2279,6 +2643,9 @@ func TestExpiryWorkerReauthorizesExactTimerDeletesAfterDisgoWait(t *testing.T) {
 				}
 				settlements = append(settlements, "release")
 				released = append(released, ids(rows)...)
+				if tt.releaseErr != nil {
+					return 0, tt.releaseErr
+				}
 				return int64(len(rows)), nil
 			}
 			b.markClaimedMessageExpiriesFailedFn = func(context.Context, []*models.MessageExpiry, string) (int64, error) {
@@ -2306,8 +2673,9 @@ func TestExpiryWorkerReauthorizesExactTimerDeletesAfterDisgoWait(t *testing.T) {
 				}
 			} else {
 				batch := groupClaimedMessageExpiryTargetBatches(current)[0]
-				if err := b.deleteReadyClaimedMessageExpiryBatch(ctx, batch, authorize); !errors.Is(err, tt.wantErr) {
-					t.Fatalf("expiry batch error = %v, want %v", err, tt.wantErr)
+				err := b.deleteReadyClaimedMessageExpiryBatch(ctx, batch, authorize)
+				if !errors.Is(err, tt.wantErr) || (tt.completionErr != nil && !errors.Is(err, tt.completionErr)) || (tt.releaseErr != nil && !errors.Is(err, tt.releaseErr)) {
+					t.Fatalf("expiry batch error = %v, want dispatch=%v completion=%v release=%v", err, tt.wantErr, tt.completionErr, tt.releaseErr)
 				}
 			}
 			if !slices.Equal(requests, tt.wantRequests) || waits != tt.wantWaits || checks != wantChecks || limiter.locked {
@@ -2316,8 +2684,14 @@ func TestExpiryWorkerReauthorizesExactTimerDeletesAfterDisgoWait(t *testing.T) {
 			if !slices.Equal(finalized, tt.wantFinalized) || !slices.Equal(released, tt.wantReleased) {
 				t.Fatalf("finalized=%v released=%v; want finalized=%v released=%v", finalized, released, tt.wantFinalized, tt.wantReleased)
 			}
-			if tt.mixed && !slices.Equal(settlements, []string{"finalize", "release"}) {
-				t.Fatalf("settlement order = %v, want first request finalized before unattempted rows are released", settlements)
+			if tt.mixed {
+				wantSettlements := []string{"finalize"}
+				if tt.completionErr == nil {
+					wantSettlements = append(wantSettlements, "release")
+				}
+				if !slices.Equal(settlements, wantSettlements) {
+					t.Fatalf("settlement order = %v, want %v", settlements, wantSettlements)
+				}
 			}
 		})
 	}

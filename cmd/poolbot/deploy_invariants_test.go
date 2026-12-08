@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -158,6 +159,69 @@ func TestWorkflowActionsArePinnedToCommitSHA(t *testing.T) {
 	if references == 0 {
 		t.Fatal("found no action references under .github/workflows")
 	}
+}
+
+func TestVerifyWorkflowGatesDependencyDownloadOnLegacyMigrationChecks(t *testing.T) {
+	var workflow struct {
+		Jobs map[string]struct {
+			If              string `yaml:"if"`
+			ContinueOnError string `yaml:"continue-on-error"`
+			Steps           []struct {
+				Run             string `yaml:"run"`
+				If              string `yaml:"if"`
+				ContinueOnError string `yaml:"continue-on-error"`
+				Env             struct {
+					Python string `yaml:"PYTHON"`
+				} `yaml:"env"`
+			} `yaml:"steps"`
+		} `yaml:"jobs"`
+	}
+	decodeRepoYAML(t, ".github/workflows/ci.yml", &workflow)
+	job, ok := workflow.Jobs["verify"]
+	if !ok {
+		t.Fatal("CI workflow has no verify job")
+	}
+	isRequired := func(condition, continueOnError string) bool {
+		return condition == "" && (continueOnError == "" || continueOnError == "false")
+	}
+	if !isRequired(job.If, job.ContinueOnError) {
+		t.Fatal("CI verify job must not be conditional or allow failure")
+	}
+
+	commandArgs := func(command string) []string {
+		if strings.ContainsAny(command, "\r\n") {
+			return nil
+		}
+		return strings.FieldsFunc(command, func(r rune) bool { return r == ' ' || r == '\t' })
+	}
+
+	migrationGateSeen := false
+	for _, step := range job.Steps {
+		// Count standalone invocations, not mentions in an echo, comment, or script body.
+		args := commandArgs(strings.Trim(step.Run, " \t\r\n"))
+		if len(args) != 2 || args[0] != "make" {
+			continue
+		}
+		switch args[1] {
+		case "migrate-legacy-db-verify":
+			if !isRequired(step.If, step.ContinueOnError) {
+				continue
+			}
+			if !slices.Equal(commandArgs(step.Env.Python), []string{"uv", "run", "--no-project", "python"}) {
+				t.Fatalf("CI verify job's make migrate-legacy-db-verify step must set env.PYTHON to uv run --no-project python, got %q", step.Env.Python)
+			}
+			migrationGateSeen = true
+		case "deps":
+			if !isRequired(step.If, step.ContinueOnError) {
+				t.Fatal("CI verify job's make deps step must not be conditional or allow failure")
+			}
+			if !migrationGateSeen {
+				t.Fatal("CI verify job must run a required make migrate-legacy-db-verify step before make deps")
+			}
+			return
+		}
+	}
+	t.Fatal("CI verify job has no standalone make deps step")
 }
 
 func TestShippedImagesArePinnedByDigest(t *testing.T) {

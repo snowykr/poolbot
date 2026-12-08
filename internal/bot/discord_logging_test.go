@@ -3,14 +3,11 @@ package bot
 import (
 	"context"
 	"log/slog"
-	"os"
-	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/disgoorg/disgo"
-	botlogger "poolbot/internal/logger"
 )
 
 func TestShouldSuppressDiscordLogSuppressesLowValueInfoNoise(t *testing.T) {
@@ -104,27 +101,12 @@ func TestProductionDisgoClientOptionsObserverSeesGatewayCloseReceived(t *testing
 }
 
 func TestDisgoLoggerBypassesGlobalLogLevel(t *testing.T) {
-	tmpDir := t.TempDir()
-	originalWD, err := os.Getwd()
-	if err != nil {
-		t.Fatalf("Getwd returned error: %v", err)
-	}
-	defer func() { _ = os.Chdir(originalWD) }()
-	if err := os.Chdir(tmpDir); err != nil {
-		t.Fatalf("Chdir returned error: %v", err)
-	}
-	botlogger.Init("warn")
-	defer func() { _ = botlogger.Close() }()
-
-	logger := newDisgoLogger("debug")
-	logger.Debug("gateway detail")
-
-	logData, err := os.ReadFile(filepath.Join(tmpDir, "logs", "poolbot.log"))
-	if err != nil {
-		t.Fatalf("ReadFile returned error: %v", err)
-	}
-	if !strings.Contains(string(logData), "disgo[debug] gateway detail") {
-		t.Fatalf("expected disgo debug log to bypass global warn level, got %q", string(logData))
+	logs := captureBotLogsAtLevel(t, "warn", func() {
+		logger := newDisgoLogger("debug")
+		logger.Debug("gateway detail")
+	})
+	if !strings.Contains(logs, "disgo[debug] gateway detail") {
+		t.Fatalf("expected disgo debug log to bypass global warn level, got %q", logs)
 	}
 }
 

@@ -45,8 +45,10 @@ type runtimeDeps struct {
 
 func defaultRuntimeDeps() runtimeDeps {
 	return runtimeDeps{
-		loadConfig:  config.Load,
-		initLogger:  logger.Init,
+		loadConfig: config.Load,
+		initLogger: func(level string) {
+			logger.Init(level, logger.DefaultLogDirectory)
+		},
 		closeLogger: logger.Close,
 		loggerInfo:  logger.Info,
 		loggerWarn:  logger.Warn,

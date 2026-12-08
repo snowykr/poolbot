@@ -6,8 +6,6 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"os"
-	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -25,46 +23,27 @@ import (
 const discordEpochMillis = 1420070400000
 
 func TestDeleteMessagesDetailedDoesNotWarnForUnknownMessageOutcome(t *testing.T) {
-	tempDir := t.TempDir()
-	previousWD, err := os.Getwd()
-	if err != nil {
-		t.Fatalf("failed to get working directory: %v", err)
-	}
-	if err := os.Chdir(tempDir); err != nil {
-		t.Fatalf("failed to change working directory: %v", err)
-	}
-	t.Cleanup(func() {
-		if err := os.Chdir(previousWD); err != nil {
-			t.Fatalf("failed to restore working directory: %v", err)
-		}
-		if err := logger.Close(); err != nil {
-			t.Fatalf("failed to close logger: %v", err)
-		}
-	})
-
-	logger.Init("debug")
 	b := newTestBot()
 	b.deleteSingleMessageFn = func(channelID, messageID string) error {
 		return terminalChannelLookupError(404, 10008, "Unknown Message")
 	}
 
-	results := b.deleteMessagesDetailedTarget(cleanupChannelTarget{ID: "channel-1"}, []string{"message-1"})
-	if len(results) != 1 {
-		t.Fatalf("expected 1 delete result, got %d", len(results))
-	}
-	if results[0].outcome != messageDeleteOutcomeUnknown {
-		t.Fatalf("expected unknown-message delete outcome, got %+v", results[0])
-	}
-
-	logBytes, err := os.ReadFile(filepath.Join(tempDir, "logs", "poolbot.log"))
-	if err != nil {
-		if os.IsNotExist(err) {
-			return
+	const controlWarning = "cleanup test capture control"
+	logs := captureBotLogs(t, func() {
+		logger.Warn(controlWarning)
+		results := b.deleteMessagesDetailedTarget(cleanupChannelTarget{ID: "channel-1"}, []string{"message-1"})
+		if len(results) != 1 {
+			t.Fatalf("expected 1 delete result, got %d", len(results))
 		}
-		t.Fatalf("failed to read log file: %v", err)
+		if results[0].outcome != messageDeleteOutcomeUnknown {
+			t.Fatalf("expected unknown-message delete outcome, got %+v", results[0])
+		}
+	})
+	if !strings.Contains(logs, controlWarning) {
+		t.Fatalf("expected warning output to be captured, got %q", logs)
 	}
-	if strings.Contains(string(logBytes), "Failed to delete message") {
-		t.Fatalf("expected semantically successful unknown-message delete not to log warn, got %q", string(logBytes))
+	if strings.Contains(logs, "Failed to delete message") {
+		t.Fatalf("expected semantically successful unknown-message delete not to log warn, got %q", logs)
 	}
 }
 
