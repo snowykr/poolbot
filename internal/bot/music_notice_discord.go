@@ -17,11 +17,12 @@ import (
 
 // discordMusicNoticeRuntime is limited to the panel's durable public fallback.
 // The caller must record the owned runtime's authenticated bot ID before creating a notice.
+// Every request requires allowDispatch, checked after the SDK rate limiter on each attempt.
 type discordMusicNoticeRuntime interface {
 	MusicNoticeBotUserID() string
-	VerifyMusicNoticeHistory(ctx context.Context, channelID string) error
-	CreateMarkedMusicNotice(ctx context.Context, channelID, userID string, spec commandMessageSpec, marker string) (messageID string, err error)
-	ReadMarkedMusicNoticePage(ctx context.Context, channelID, botUserID, marker, before string) (matchedID, nextBefore string, err error)
+	VerifyMusicNoticeHistory(ctx context.Context, channelID string, allowDispatch func() bool) error
+	CreateMarkedMusicNotice(ctx context.Context, channelID, userID string, spec commandMessageSpec, marker string, allowDispatch func() bool) (messageID string, err error)
+	ReadMarkedMusicNoticePage(ctx context.Context, channelID, botUserID, marker, before string, allowDispatch func() bool) (matchedID, nextBefore string, err error)
 }
 
 var _ discordMusicNoticeRuntime = (*disgoRuntime)(nil)
@@ -33,11 +34,12 @@ const (
 )
 
 var (
-	errMusicNoticeDiscordUnavailable = errors.New("music notice Discord runtime unavailable")
-	errMusicNoticeDiscordInput       = errors.New("invalid music notice Discord input")
-	errMusicNoticeDiscordResponse    = errors.New("unverified music notice Discord response")
-	errMusicNoticeDiscordHistory     = errors.New("music notice history not verified")
-	errMusicNoticeDiscordRequest     = errors.New("music notice Discord request failed")
+	errMusicNoticeDiscordUnavailable     = errors.New("music notice Discord runtime unavailable")
+	errMusicNoticeDiscordInput           = errors.New("invalid music notice Discord input")
+	errMusicNoticeDiscordResponse        = errors.New("unverified music notice Discord response")
+	errMusicNoticeDiscordHistory         = errors.New("music notice history not verified")
+	errMusicNoticeDiscordRequest         = errors.New("music notice Discord request failed")
+	errMusicNoticeDiscordDispatchRefused = errors.New("music notice Discord dispatch refused")
 )
 
 // Decode only correlation fields and keep absence of type distinct from a default message.
@@ -65,10 +67,10 @@ func (r *disgoRuntime) MusicNoticeBotUserID() string {
 	return self.ID.String()
 }
 
-func (r *disgoRuntime) CreateMarkedMusicNotice(ctx context.Context, channelID, userID string, spec commandMessageSpec, marker string) (string, error) {
+func (r *disgoRuntime) CreateMarkedMusicNotice(ctx context.Context, channelID, userID string, spec commandMessageSpec, marker string, allowDispatch func() bool) (string, error) {
 	channel, requester := musicNoticeDiscordID(channelID), musicNoticeDiscordID(userID)
 	markerLine := musicNoticeDiscordMarkerLine(marker)
-	if channel == 0 || requester == 0 || markerLine == "" || len(spec.Embeds) != 1 {
+	if channel == 0 || requester == 0 || markerLine == "" || len(spec.Embeds) != 1 || allowDispatch == nil {
 		return "", errMusicNoticeDiscordInput
 	}
 	botUserID := r.MusicNoticeBotUserID()
@@ -88,8 +90,7 @@ func (r *disgoRuntime) CreateMarkedMusicNotice(ctx context.Context, channelID, u
 	}
 
 	// Use the pinned SDK's endpoint and authenticated client (including its rate limiter).
-	// It retries explicit 429s only. Never replay an uncertain create here.
-	raw, err := r.doMusicNoticeDiscordRequest(ctx, disgorest.CreateMessage.Compile(nil, channel), body)
+	raw, err := r.doMusicNoticeDiscordRequest(ctx, disgorest.CreateMessage.Compile(nil, channel), body, allowDispatch)
 	if err != nil {
 		return "", err
 	}
@@ -100,21 +101,12 @@ func (r *disgoRuntime) CreateMarkedMusicNotice(ctx context.Context, channelID, u
 	return message.ID, nil
 }
 
-func (r *disgoRuntime) DeleteMusicNotice(ctx context.Context, channelID, messageID string) error {
-	channel, message := musicNoticeDiscordID(channelID), musicNoticeDiscordID(messageID)
-	if channel == 0 || message == 0 {
-		return errMusicNoticeDiscordInput
-	}
-	_, err := r.doMusicNoticeDiscordRequest(ctx, disgorest.DeleteMessage.Compile(nil, channel, message), nil)
-	return err
-}
-
-func (r *disgoRuntime) VerifyMusicNoticeHistory(ctx context.Context, channelID string) error {
+func (r *disgoRuntime) VerifyMusicNoticeHistory(ctx context.Context, channelID string, allowDispatch func() bool) error {
 	channel := musicNoticeDiscordID(channelID)
-	if channel == 0 {
+	if channel == 0 || allowDispatch == nil {
 		return errMusicNoticeDiscordInput
 	}
-	messages, err := r.readMusicNoticeDiscordMessages(ctx, channel, 0, 1)
+	messages, err := r.readMusicNoticeDiscordMessages(ctx, channel, 0, 1, allowDispatch)
 	if err != nil {
 		return err
 	}
@@ -129,13 +121,13 @@ func (r *disgoRuntime) VerifyMusicNoticeHistory(ctx context.Context, channelID s
 	return nil
 }
 
-func (r *disgoRuntime) ReadMarkedMusicNoticePage(ctx context.Context, channelID, botUserID, marker, before string) (string, string, error) {
+func (r *disgoRuntime) ReadMarkedMusicNoticePage(ctx context.Context, channelID, botUserID, marker, before string, allowDispatch func() bool) (string, string, error) {
 	channel, cursor := musicNoticeDiscordID(channelID), musicNoticeDiscordID(before)
 	markerLine := musicNoticeDiscordMarkerLine(marker)
-	if channel == 0 || musicNoticeDiscordID(botUserID) == 0 || markerLine == "" || (before != "" && cursor == 0) {
+	if channel == 0 || musicNoticeDiscordID(botUserID) == 0 || markerLine == "" || (before != "" && cursor == 0) || allowDispatch == nil {
 		return "", "", errMusicNoticeDiscordInput
 	}
-	messages, err := r.readMusicNoticeDiscordMessages(ctx, channel, cursor, musicNoticeHistoryLimit)
+	messages, err := r.readMusicNoticeDiscordMessages(ctx, channel, cursor, musicNoticeHistoryLimit, allowDispatch)
 	if err != nil || len(messages) == 0 {
 		return "", "", err
 	}
@@ -252,12 +244,12 @@ func (m musicNoticeDiscordMessage) matchesMarkerLine(markerLine string) bool {
 	return ok && musicNoticeDiscordID(requester) != 0
 }
 
-func (r *disgoRuntime) readMusicNoticeDiscordMessages(ctx context.Context, channel, before snowflake.ID, limit int) ([]json.RawMessage, error) {
+func (r *disgoRuntime) readMusicNoticeDiscordMessages(ctx context.Context, channel, before snowflake.ID, limit int, allowDispatch func() bool) ([]json.RawMessage, error) {
 	query := disgodiscord.QueryValues{"limit": limit}
 	if before != 0 {
 		query["before"] = before
 	}
-	raw, err := r.doMusicNoticeDiscordRequest(ctx, disgorest.GetMessages.Compile(query, channel), nil)
+	raw, err := r.doMusicNoticeDiscordRequest(ctx, disgorest.GetMessages.Compile(query, channel), nil, allowDispatch)
 	if err != nil {
 		return nil, err
 	}
@@ -268,7 +260,7 @@ func (r *disgoRuntime) readMusicNoticeDiscordMessages(ctx context.Context, chann
 	return messages, nil
 }
 
-func (r *disgoRuntime) doMusicNoticeDiscordRequest(ctx context.Context, endpoint *disgorest.CompiledEndpoint, body any) (json.RawMessage, error) {
+func (r *disgoRuntime) doMusicNoticeDiscordRequest(ctx context.Context, endpoint *disgorest.CompiledEndpoint, body any, allowDispatch func() bool) (json.RawMessage, error) {
 	if r == nil || r.client == nil || r.client.Rest == nil {
 		return nil, errMusicNoticeDiscordUnavailable
 	}
@@ -277,8 +269,18 @@ func (r *disgoRuntime) doMusicNoticeDiscordRequest(ctx context.Context, endpoint
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	refused := false
+	// Disgo checks after the rate limiter's Wait on each attempt. It
+	// retries only explicit 429s, so refusal leaves no possible create.
+	check := disgorest.WithCheck(func() bool {
+		refused = !allowDispatch()
+		return !refused
+	})
 	var raw json.RawMessage
-	if err := r.client.Rest.Do(endpoint, body, &raw, disgorest.WithCtx(ctx)); err != nil {
+	if err := r.client.Rest.Do(endpoint, body, &raw, disgorest.WithCtx(ctx), check); err != nil {
+		if refused && errors.Is(err, disgodiscord.ErrCheckFailed) {
+			return nil, errMusicNoticeDiscordDispatchRefused
+		}
 		return nil, safeMusicNoticeDiscordError(err)
 	}
 	return raw, nil

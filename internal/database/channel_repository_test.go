@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -108,7 +109,7 @@ func TestReplaceChannelConfigClearsLastActivity(t *testing.T) {
 			Enabled:   true,
 			Option:    "timer",
 			Interval:  300,
-		}, time.Date(2026, time.March, 11, 17, 30, 0, 456789123, time.UTC))
+		}, time.Date(2026, time.March, 11, 17, 30, 0, 456789123, time.UTC), CleanupTopologyVersion{})
 		if err != nil {
 			t.Fatalf("ReplaceChannelConfig returned error: %v", err)
 		}
@@ -131,7 +132,7 @@ func TestReplaceChannelConfigClearsLastActivity(t *testing.T) {
 			ChannelID: "channel-1",
 			Enabled:   false,
 			Option:    "off",
-		}, time.Now())
+		}, time.Now(), CleanupTopologyVersion{})
 		if err != nil {
 			t.Fatalf("ReplaceChannelConfig returned error: %v", err)
 		}
@@ -148,7 +149,7 @@ func TestReplaceChannelConfigClearsLastActivity(t *testing.T) {
 			ChannelID: "channel-1",
 			Enabled:   true,
 			Option:    "off",
-		}, time.Now())
+		}, time.Now(), CleanupTopologyVersion{})
 		if err != nil {
 			t.Fatalf("ReplaceChannelConfig returned error: %v", err)
 		}
@@ -166,7 +167,7 @@ func TestTimerModeClearsLastActivity(t *testing.T) {
 		Enabled:   true,
 		Option:    "timer",
 		Interval:  600,
-	}, time.Date(2026, time.March, 11, 18, 0, 0, 987654321, time.UTC))
+	}, time.Date(2026, time.March, 11, 18, 0, 0, 987654321, time.UTC), CleanupTopologyVersion{})
 	if err != nil {
 		t.Fatalf("ReplaceChannelConfig returned error: %v", err)
 	}
@@ -189,7 +190,7 @@ func TestTimerTTLChangeKeepsLastActivityNil(t *testing.T) {
 		Enabled:   true,
 		Option:    "timer",
 		Interval:  300,
-	}, time.Date(2026, time.March, 11, 18, 15, 0, 321654987, time.UTC))
+	}, time.Date(2026, time.March, 11, 18, 15, 0, 321654987, time.UTC), CleanupTopologyVersion{})
 	if err != nil {
 		t.Fatalf("ReplaceChannelConfig returned error: %v", err)
 	}
@@ -224,7 +225,7 @@ func TestReplaceChannelConfigRejectsInvalidIntervals(t *testing.T) {
 				Enabled:   true,
 				Option:    test.option,
 				Interval:  test.interval,
-			}, time.Now())
+			}, time.Now(), CleanupTopologyVersion{})
 			if err == nil {
 				t.Fatal("expected ReplaceChannelConfig to reject invalid interval")
 			}
@@ -256,7 +257,7 @@ func TestReplaceTimerConfigAndRequeueMessageExpiriesRollsBackOnRequeueFailure(t 
 		Enabled:   true,
 		Option:    "timer",
 		Interval:  300,
-	})
+	}, CleanupTopologyVersion{})
 	if err == nil {
 		t.Fatal("expected atomic timer config requeue to fail when message_expiries is unavailable")
 	}
@@ -348,7 +349,7 @@ func TestReplaceTimerConfigAndRequeueMessageExpiriesUpdatesConfigAndRequeuesRows
 		Option:    "timer",
 		Interval:  300,
 	}
-	if err := db.ReplaceTimerConfigAndRequeueMessageExpiries(t.Context(), config); err != nil {
+	if err := db.ReplaceTimerConfigAndRequeueMessageExpiries(t.Context(), config, CleanupTopologyVersion{}); err != nil {
 		t.Fatalf("ReplaceTimerConfigAndRequeueMessageExpiries returned error: %v", err)
 	}
 
@@ -754,7 +755,7 @@ func TestInactiveEnableSetsCurrentLastActivity(t *testing.T) {
 			Enabled:   true,
 			Option:    "inactive",
 			Interval:  600,
-		}, now)
+		}, now, CleanupTopologyVersion{})
 		if err != nil {
 			t.Fatalf("ReplaceChannelConfig returned error: %v", err)
 		}
@@ -780,7 +781,7 @@ func TestInactiveEnableSetsCurrentLastActivity(t *testing.T) {
 			Enabled:   true,
 			Option:    "inactive",
 			Interval:  1200,
-		}, now)
+		}, now, CleanupTopologyVersion{})
 		if err != nil {
 			t.Fatalf("ReplaceChannelConfig returned error: %v", err)
 		}
@@ -805,7 +806,7 @@ func TestInactiveEnableSetsCurrentLastActivity(t *testing.T) {
 			Enabled:   true,
 			Option:    "inactive",
 			Interval:  300,
-		}, now)
+		}, now, CleanupTopologyVersion{})
 		if err != nil {
 			t.Fatalf("ReplaceChannelConfig returned error: %v", err)
 		}
@@ -828,7 +829,7 @@ func TestInactiveEnableSetsCurrentLastActivity(t *testing.T) {
 			Enabled:   true,
 			Option:    "inactive",
 			Interval:  600,
-		}, now)
+		}, now, CleanupTopologyVersion{})
 		if err != nil {
 			t.Fatalf("ReplaceChannelConfig returned error: %v", err)
 		}
@@ -855,7 +856,7 @@ func TestInactiveEnableSetsCurrentLastActivity(t *testing.T) {
 			Enabled:   true,
 			Option:    "inactive",
 			Interval:  600,
-		}, now)
+		}, now, CleanupTopologyVersion{})
 		if err != nil {
 			t.Fatalf("ReplaceChannelConfig returned error: %v", err)
 		}
@@ -1282,70 +1283,117 @@ func TestRemoveChannelConfigIfMatchesInactiveDeletesOnMatchingGeneration(t *test
 	assertChannelRow(t, db.db, nil)
 }
 
-func TestRemoveChannelConfigIfGenerationMatches(t *testing.T) {
-	t.Run("removes matching enabled generation", func(t *testing.T) {
+func TestRemoveChannelConfigIfVersionMatches(t *testing.T) {
+	const guildID, channelID = "guild-1", "channel-1"
+	t.Run("enabled invalid policy requires an exact version", func(t *testing.T) {
 		db := newTestDatabase(t)
-		insertChannel(t, db.db, "timer", 900, nil)
-
-		const storedGeneration int64 = 7
-		if _, err := db.db.Exec(`
-			UPDATE channels
-			SET config_generation = $3
-			WHERE guild_id = $1 AND channel_id = $2
-		`, "guild-1", "channel-1", storedGeneration); err != nil {
-			t.Fatalf("failed to seed config_generation: %v", err)
+		insertChannel(t, db.db, "mystery", 900, nil)
+		stored := mustReadCleanupPolicy(t, db, guildID, channelID)
+		if stored.ConfigGeneration != 1 || stored.PolicyRevision <= 0 {
+			t.Fatalf("invalid policy must start at generation 1 with a durable revision: %+v", stored)
+		}
+		for _, tc := range []struct {
+			name                 string
+			generation, revision int64
+		}{
+			{"different generation", stored.ConfigGeneration + 1, stored.PolicyRevision},
+			{"zero generation is not defaulted", 0, stored.PolicyRevision},
+			{"different revision", stored.ConfigGeneration, stored.PolicyRevision + 1},
+			{"missing revision is not a wildcard", stored.ConfigGeneration, 0},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				if removed, err := db.RemoveChannelConfigIfVersionMatches(guildID, channelID, tc.generation, tc.revision); err != nil || removed {
+					t.Fatalf("remove channel config = %t, %v; want false, nil", removed, err)
+				}
+				if got := mustReadCleanupPolicy(t, db, guildID, channelID); !reflect.DeepEqual(got, stored) {
+					t.Fatalf("version miss changed policy: got %+v, want %+v", got, stored)
+				}
+			})
 		}
 
-		removed, err := db.RemoveChannelConfigIfGenerationMatches("guild-1", "channel-1", storedGeneration)
-		if err != nil {
-			t.Fatalf("RemoveChannelConfigIfGenerationMatches returned error: %v", err)
+		const messageID = "invalid-policy-expiry"
+		seedDueMessageExpiry(t, db.db, messageID)
+		expiry := queryMessageExpiryByMessageID(t, db.db, messageID)
+		if removed, err := db.RemoveChannelConfigIfVersionMatches(guildID, channelID, stored.ConfigGeneration, stored.PolicyRevision); err != nil || !removed {
+			t.Fatalf("remove exact invalid policy = %t, %v; want true, nil", removed, err)
 		}
-		if !removed {
-			t.Fatal("expected matching generation to remove row")
-		}
-
 		assertChannelRow(t, db.db, nil)
+		if got := queryMessageExpiryByMessageID(t, db.db, messageID); got == nil || !reflect.DeepEqual(got, expiry) {
+			t.Fatalf("exact remove changed queued expiry: got %+v, want %+v", got, expiry)
+		}
+		if removed, err := db.RemoveChannelConfigIfVersionMatches(guildID, channelID, stored.ConfigGeneration, stored.PolicyRevision); err != nil || removed {
+			t.Fatalf("remove absent config = %t, %v; want false, nil", removed, err)
+		}
 	})
 
-	t.Run("skips stale generation", func(t *testing.T) {
+	t.Run("skips disabled row even with an exact version", func(t *testing.T) {
 		db := newTestDatabase(t)
-		insertChannel(t, db.db, "timer", 900, nil)
+		insertPostgresChannel(t, db.db, false, "mystery", 900, nil)
+		stored := mustReadCleanupPolicy(t, db, guildID, channelID)
 
-		const storedGeneration int64 = 7
-		const staleGeneration int64 = 6
-		if _, err := db.db.Exec(`
-			UPDATE channels
-			SET config_generation = $3
-			WHERE guild_id = $1 AND channel_id = $2
-		`, "guild-1", "channel-1", storedGeneration); err != nil {
-			t.Fatalf("failed to seed config_generation: %v", err)
+		if removed, err := db.RemoveChannelConfigIfVersionMatches(guildID, channelID, stored.ConfigGeneration, stored.PolicyRevision); err != nil || removed {
+			t.Fatalf("remove disabled config = %t, %v; want false, nil", removed, err)
 		}
-
-		removed, err := db.RemoveChannelConfigIfGenerationMatches("guild-1", "channel-1", staleGeneration)
-		if err != nil {
-			t.Fatalf("RemoveChannelConfigIfGenerationMatches returned error: %v", err)
+		if got := mustReadCleanupPolicy(t, db, guildID, channelID); !reflect.DeepEqual(got, stored) {
+			t.Fatalf("remove changed disabled policy: got %+v, want %+v", got, stored)
 		}
-		if removed {
-			t.Fatal("expected stale generation not to remove row")
-		}
-
-		assertChannelRow(t, db.db, &channelRow{Enabled: true, Option: "timer", Interval: 900, LastActivity: nil, ConfigGeneration: int64Ptr(storedGeneration)})
 	})
+}
 
-	t.Run("skips disabled row", func(t *testing.T) {
-		db := newTestDatabase(t)
-		insertPostgresChannel(t, db.db, false, "timer", 900, nil)
+func TestPostgresInvalidCleanupStopFencesPreviousGuildLifetime(t *testing.T) {
+	t.Parallel()
+	db := newTestDatabase(t)
+	ctx := t.Context()
+	const guildID, channelID = "guild-1", "channel-1"
 
-		removed, err := db.RemoveChannelConfigIfGenerationMatches("guild-1", "channel-1", 1)
-		if err != nil {
-			t.Fatalf("RemoveChannelConfigIfGenerationMatches returned error: %v", err)
-		}
-		if removed {
-			t.Fatal("expected disabled row not to be removed")
-		}
+	// Capture the durable version an invalid stop would have observed before the guild left.
+	insertChannel(t, db.db, "mystery", 900, nil)
+	oldPolicy := mustReadCleanupPolicy(t, db, guildID, channelID)
+	current := func() bool { return true }
+	retired, deleted, err := db.RetireCleanupTopology(ctx, guildID, "", CleanupTopologyVersion{}, current)
+	if err != nil || !retired || len(deleted) != 1 || deleted[0].PolicyRevision != oldPolicy.PolicyRevision {
+		t.Fatalf("retire guild = %t, %+v, %v; want deleted policy revision %d", retired, deleted, err, oldPolicy.PolicyRevision)
+	}
+	assertChannelRow(t, db.db, nil)
+	if activated, err := db.ActivateCleanupTopologyGuild(ctx, guildID, current); err != nil || !activated {
+		t.Fatalf("activate guild = %t, %v; want true, nil", activated, err)
+	}
 
-		assertChannelRow(t, db.db, &channelRow{Enabled: false, Option: "timer", Interval: 900, LastActivity: nil, ConfigGeneration: int64Ptr(1)})
-	})
+	freshTopology := CleanupTopologyVersion{Guild: 2}
+	config := &models.ChannelConfig{GuildID: guildID, ChannelID: channelID, Enabled: true, Option: "timer", Interval: 600}
+	if err := db.ReplaceTimerConfigAndRequeueMessageExpiries(ctx, config, freshTopology); err != nil {
+		t.Fatalf("configure timer after rejoin: %v", err)
+	}
+	successor := mustReadCleanupPolicy(t, db, guildID, channelID)
+	if oldPolicy.ConfigGeneration != 1 || oldPolicy.PolicyRevision <= 0 ||
+		successor.ConfigGeneration != oldPolicy.ConfigGeneration || successor.PolicyRevision <= oldPolicy.PolicyRevision {
+		t.Fatalf("rejoin must reuse initial generation and advance the revision: old=%+v successor=%+v", oldPolicy, successor)
+	}
+
+	const messageID = "successor-expiry"
+	seedDueMessageExpiry(t, db.db, messageID)
+	expiry := queryMessageExpiryByMessageID(t, db.db, messageID)
+	if expiry == nil || expiry.ConfigGeneration != successor.ConfigGeneration {
+		t.Fatalf("queued expiry does not belong to successor: %+v", expiry)
+	}
+	music, err := db.UpsertMusicChannelID(guildID, channelID)
+	if err != nil {
+		t.Fatalf("configure music channel after rejoin: %v", err)
+	}
+	if armed, err := db.ArmMusicNoticeIntent(ctx, guildID, channelID, "bot", "successor-notice", music.ConfigGeneration, freshTopology); err != nil || !armed {
+		t.Fatalf("arm successor notice = %t, %v; want true, nil", armed, err)
+	}
+
+	if removed, err := db.RemoveChannelConfigIfVersionMatches(guildID, channelID, oldPolicy.ConfigGeneration, oldPolicy.PolicyRevision); err != nil || removed {
+		t.Fatalf("stale invalid stop = %t, %v; want false, nil", removed, err)
+	}
+	if got := mustReadCleanupPolicy(t, db, guildID, channelID); !reflect.DeepEqual(got, successor) {
+		t.Fatalf("stale invalid stop changed successor policy: got %+v, want %+v", got, successor)
+	}
+	if got := queryMessageExpiryByMessageID(t, db.db, messageID); !reflect.DeepEqual(got, expiry) {
+		t.Fatalf("stale invalid stop changed successor expiry: got %+v, want %+v", got, expiry)
+	}
+	assertCleanupTopologyRows(t, db, guildID, channelID, [3]int{1, 1, 1})
 }
 
 func TestUpsertMusicChannelIDCreatesGuildScopedRow(t *testing.T) {

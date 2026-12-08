@@ -191,13 +191,15 @@ func TestPostgresCleanupPolicyCommitReceipt(t *testing.T) {
 			var mutate func() error
 			switch path {
 			case "enabled replacement insert":
-				mutate = func() error { return db.ReplaceChannelConfig(ctx, config, now) }
+				mutate = func() error { return db.ReplaceChannelConfig(ctx, config, now, CleanupTopologyVersion{}) }
 			case "atomic timer replacement update":
 				config.Option = "timer"
 				seedDueMessageExpiry(t, db.DB(), messageID)
 				before = mustReadCleanupPolicy(t, db, guildID, channelID)
 				beforeExpiry = queryMessageExpiryByMessageID(t, db.DB(), messageID)
-				mutate = func() error { return db.ReplaceTimerConfigAndRequeueMessageExpiries(ctx, config) }
+				mutate = func() error {
+					return db.ReplaceTimerConfigAndRequeueMessageExpiries(ctx, config, CleanupTopologyVersion{})
+				}
 			case "reactivation":
 				insertPostgresChannel(t, db.DB(), true, "inactive", 300, &now)
 				before = mustSuspendCleanupPolicy(t, db, mustReadCleanupPolicy(t, db, guildID, channelID), now)

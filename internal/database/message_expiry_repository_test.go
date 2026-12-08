@@ -29,7 +29,7 @@ func TestUpsertMessageExpiry(t *testing.T) {
 			ConfigGeneration: 7,
 		}
 
-		if err := db.UpsertMessageExpiry(expiry); err != nil {
+		if err := db.UpsertMessageExpiry(t.Context(), expiry, CleanupTopologyVersion{}); err != nil {
 			t.Fatalf("UpsertMessageExpiry returned error: %v", err)
 		}
 
@@ -107,7 +107,7 @@ func TestUpsertMessageExpiry(t *testing.T) {
 			ConfigGeneration: 11,
 		}
 
-		if err := db.UpsertMessageExpiry(expiry); err != nil {
+		if err := db.UpsertMessageExpiry(t.Context(), expiry, CleanupTopologyVersion{}); err != nil {
 			t.Fatalf("UpsertMessageExpiry returned error: %v", err)
 		}
 
@@ -144,6 +144,61 @@ func TestUpsertMessageExpiry(t *testing.T) {
 			t.Fatalf("expected conflict upsert to clear stale lease and error fields, got %+v", stored)
 		}
 	})
+}
+
+func TestPostgresUpsertMessageExpiryRequiresOriginalTopologyLifetime(t *testing.T) {
+	db := newTestDatabase(t)
+	ctx := t.Context()
+	createdAt := time.Date(2026, time.March, 14, 12, 0, 0, 0, time.UTC)
+	expiry := &models.MessageExpiry{
+		GuildID:     "guild-1",
+		ChannelID:   "channel-1",
+		MessageID:   "notice-upsert",
+		Source:      models.MessageExpirySourceMusicURLNotice,
+		CreatedAt:   createdAt,
+		ExpiresAt:   createdAt.Add(time.Minute),
+		AvailableAt: createdAt.Add(time.Minute),
+	}
+	observed, active, err := db.ReadCleanupTopology(ctx, expiry.GuildID, expiry.ChannelID)
+	if err != nil || !active {
+		t.Fatalf("observe original topology = %+v, %v, %v; want active", observed, active, err)
+	}
+	current := func() bool { return true }
+	if applied, _, err := db.RetireCleanupTopology(ctx, expiry.GuildID, "", observed, current); err != nil || !applied {
+		t.Fatalf("retire = %v, %v; want true, nil", applied, err)
+	}
+	retired, active, err := db.ReadCleanupTopology(ctx, expiry.GuildID, expiry.ChannelID)
+	if err != nil || active {
+		t.Fatalf("observe retired topology = %+v, %v, %v; want inactive", retired, active, err)
+	}
+	if err := db.UpsertMessageExpiry(ctx, expiry, retired); !errors.Is(err, ErrCleanupTopologyChanged) {
+		t.Fatalf("upsert in retired topology = %v; want ErrCleanupTopologyChanged", err)
+	}
+	if applied, err := db.ActivateCleanupTopologyGuild(ctx, expiry.GuildID, current); err != nil || !applied {
+		t.Fatalf("activate = %v, %v; want true, nil", applied, err)
+	}
+	if err := db.UpsertMessageExpiry(ctx, expiry, observed); !errors.Is(err, ErrCleanupTopologyChanged) {
+		t.Fatalf("old lifetime upsert after rejoin = %v; want ErrCleanupTopologyChanged", err)
+	}
+	if got := queryMessageExpiryByMessageID(t, db.DB(), expiry.MessageID); got != nil || expiry.ID != 0 {
+		t.Fatalf("rejected upserts mutated expiry: row = %+v, expiry = %+v", got, expiry)
+	}
+
+	fresh, active, err := db.ReadCleanupTopology(ctx, expiry.GuildID, expiry.ChannelID)
+	if err != nil || !active || fresh == observed {
+		t.Fatalf("observe rejoined topology = %+v, %v, %v; want a new active lifetime", fresh, active, err)
+	}
+	if err := db.UpsertMessageExpiry(ctx, expiry, fresh); err != nil {
+		t.Fatalf("new lifetime upsert: %v", err)
+	}
+	stale := *expiry
+	stale.ExpiresAt = stale.ExpiresAt.Add(time.Minute)
+	if err := db.UpsertMessageExpiry(ctx, &stale, observed); !errors.Is(err, ErrCleanupTopologyChanged) {
+		t.Fatalf("old lifetime upsert conflicting with new row = %v; want ErrCleanupTopologyChanged", err)
+	}
+	if got := queryMessageExpiryByMessageID(t, db.DB(), expiry.MessageID); got == nil || got.ID != expiry.ID || !got.ExpiresAt.Equal(expiry.ExpiresAt) {
+		t.Fatalf("new lifetime row = %+v; want %+v", got, expiry)
+	}
 }
 
 func TestEnsureMessageExpiryIfTimerConfigMatches(t *testing.T) {
@@ -1020,7 +1075,7 @@ func TestNextPendingMessageExpiryDueAtQuery(t *testing.T) {
 			{channel: "empty-retrying-channel", retry: time.Minute},
 		} {
 			config := &models.ChannelConfig{GuildID: "guild-1", ChannelID: fixture.channel, Enabled: true, Option: "timer", Interval: 600}
-			if err := db.ReplaceTimerConfigAndRequeueMessageExpiries(t.Context(), config); err != nil {
+			if err := db.ReplaceTimerConfigAndRequeueMessageExpiries(t.Context(), config, CleanupTopologyVersion{}); err != nil {
 				t.Fatalf("configure timer: %v", err)
 			}
 			if fixture.retry > 0 {
@@ -1055,7 +1110,7 @@ func TestTimerMessageExpiriesRespectCleanupPermissionHold(t *testing.T) {
 			const guildID, channelID, healthyChannelID = "guild-1", "channel-1", "healthy"
 			for _, id := range []string{channelID, healthyChannelID} {
 				config := &models.ChannelConfig{GuildID: guildID, ChannelID: id, Enabled: true, Option: "timer", Interval: 600}
-				if err := db.ReplaceTimerConfigAndRequeueMessageExpiries(t.Context(), config); err != nil {
+				if err := db.ReplaceTimerConfigAndRequeueMessageExpiries(t.Context(), config, CleanupTopologyVersion{}); err != nil {
 					t.Fatalf("configure timer: %v", err)
 				}
 			}

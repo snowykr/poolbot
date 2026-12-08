@@ -209,6 +209,9 @@ func bindDisgoBotHandlers(client *disgobot.Client, bot *Bot) {
 				bot.handleReadyEvent("", "", 0)
 				return
 			}
+			for _, guild := range event.Guilds {
+				bot.observeCleanupTopology(guild.ID.String(), "", false)
+			}
 			bot.handleReadyEvent(event.User.Username, event.User.ID.String(), len(event.Guilds))
 		},
 		OnResumed: func(event *disgoevents.Resumed) {
@@ -219,19 +222,32 @@ func bindDisgoBotHandlers(client *disgobot.Client, bot *Bot) {
 			if event == nil {
 				return
 			}
+			bot.observeCleanupTopology(event.Guild.ID.String(), "", false)
 			bot.handleGuildSnapshotEvent(event.Guild.ID.String(), disgoGuildSnapshot(client, event.Guild))
 		},
 		OnGuildAvailable: func(event *disgoevents.GuildAvailable) {
 			if event == nil {
 				return
 			}
+			bot.observeCleanupTopology(event.Guild.ID.String(), "", false)
 			bot.handleGuildSnapshotEvent(event.Guild.ID.String(), disgoGuildSnapshot(client, event.Guild))
 		},
 		OnGuildReady: func(event *disgoevents.GuildReady) {
 			if event == nil {
 				return
 			}
+			bot.observeCleanupTopology(event.Guild.ID.String(), "", false)
 			bot.handleGuildSnapshotEvent(event.Guild.ID.String(), disgoGuildSnapshot(client, event.Guild))
+		},
+		OnGuildLeave: func(event *disgoevents.GuildLeave) {
+			if event != nil && event.GenericGuild != nil {
+				bot.observeCleanupTopology(event.GuildID.String(), "", true)
+			}
+		},
+		OnGuildChannelDelete: func(event *disgoevents.GuildChannelDelete) {
+			if event != nil && event.GenericGuildChannel != nil && event.ChannelID != 0 {
+				bot.observeCleanupTopology(event.GuildID.String(), event.ChannelID.String(), true)
+			}
 		},
 		OnVoiceServerUpdate: func(event *disgoevents.VoiceServerUpdate) {
 			if event == nil {

@@ -2,6 +2,7 @@ package bot
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -14,6 +15,7 @@ import (
 
 	disgorest "github.com/disgoorg/disgo/rest"
 
+	"poolbot/internal/database"
 	"poolbot/internal/logger"
 	"poolbot/internal/models"
 	"poolbot/internal/music"
@@ -39,6 +41,7 @@ func panelNoticeTestRESTError(status int, code disgorest.JSONErrorCode) error {
 
 type panelFailureNoticeFixture struct {
 	*musicGuildOrderFixture
+	botUserID         string
 	calls             []string
 	replies           []discordMessageSpec
 	notices           []discordMessageSpec
@@ -46,17 +49,25 @@ type panelFailureNoticeFixture struct {
 	responseErr       error
 	channelSendErr    error
 	historyErr        error
+	topologyVersion   database.CleanupTopologyVersion
+	topologyInactive  bool
+	advanceTopology   bool
 	armErr            error
 	afterArm          func()
 	abandon           func(context.Context) error
 	promoteErr        error
+	waitForPromotion  func()
 	armedMarker       string
 	moveAfterResponse bool
 }
 
 func newPanelFailureNoticeFixture(t *testing.T) *panelFailureNoticeFixture {
 	t.Helper()
-	f := &panelFailureNoticeFixture{musicGuildOrderFixture: newMusicGuildOrderFixture(t)}
+	f := &panelFailureNoticeFixture{
+		musicGuildOrderFixture: newMusicGuildOrderFixture(t),
+		botUserID:              ownBotUserID,
+		topologyVersion:        database.CleanupTopologyVersion{Guild: 2},
+	}
 	f.bot.resolveMusicTrackFn = func(_ context.Context, req musicResolveRequest) (music.Track, error) {
 		return music.Track{URL: req.Query, Title: panelNoticeTestTitle}, nil
 	}
@@ -76,17 +87,27 @@ type panelNoticeFixtureRuntime struct {
 	t       *testing.T
 }
 
-func (panelNoticeFixtureRuntime) MusicNoticeBotUserID() string { return ownBotUserID }
+func (r panelNoticeFixtureRuntime) MusicNoticeBotUserID() string { return r.fixture.botUserID }
 
-func (r panelNoticeFixtureRuntime) VerifyMusicNoticeHistory(context.Context, string) error {
-	r.fixture.calls = append(r.fixture.calls, "history")
-	return r.fixture.historyErr
+func (r panelNoticeFixtureRuntime) VerifyMusicNoticeHistory(_ context.Context, _ string, allowDispatch func() bool) error {
+	if allowDispatch == nil || !allowDispatch() {
+		return errMusicNoticeDiscordDispatchRefused
+	}
+	f := r.fixture
+	f.calls = append(f.calls, "history")
+	if f.advanceTopology {
+		f.topologyVersion.Guild++
+	}
+	return f.historyErr
 }
 
-func (r panelNoticeFixtureRuntime) CreateMarkedMusicNotice(_ context.Context, channelID, userID string, message commandMessageSpec, marker string) (string, error) {
+func (r panelNoticeFixtureRuntime) CreateMarkedMusicNotice(_ context.Context, channelID, userID string, message commandMessageSpec, marker string, allowDispatch func() bool) (string, error) {
 	f, t := r.fixture, r.t
 	if marker == "" || marker != f.armedMarker {
 		t.Errorf("channel send did not use its durably armed marker")
+	}
+	if !allowDispatch() {
+		return "", errMusicNoticeDiscordDispatchRefused
 	}
 	spec := message.toDiscordMessageSpec()
 	spec.Content = requesterMention(userID, "")
@@ -103,7 +124,7 @@ func (r panelNoticeFixtureRuntime) CreateMarkedMusicNotice(_ context.Context, ch
 	return snowflakeID(panelNoticeTestCreatedAt), nil
 }
 
-func (r panelNoticeFixtureRuntime) ReadMarkedMusicNoticePage(context.Context, string, string, string, string) (string, string, error) {
+func (r panelNoticeFixtureRuntime) ReadMarkedMusicNoticePage(context.Context, string, string, string, string, func() bool) (string, string, error) {
 	r.t.Error("panel send must not claim or recover intent inline")
 	return "", "", nil
 }
@@ -113,11 +134,23 @@ type panelNoticeFixtureStore struct {
 	t       *testing.T
 }
 
-func (s panelNoticeFixtureStore) ArmMusicNoticeIntent(_ context.Context, guildID, channelID, botUserID, marker string, _ int64) (bool, error) {
+func (s panelNoticeFixtureStore) ReadCleanupTopology(_ context.Context, guildID, channelID string) (database.CleanupTopologyVersion, bool, error) {
+	f := s.fixture
+	f.calls = append(f.calls, "topology")
+	if guildID != "guild-1" || channelID != f.channelID {
+		s.t.Errorf("unexpected topology scope %q/%q", guildID, channelID)
+	}
+	return f.topologyVersion, !f.topologyInactive, nil
+}
+
+func (s panelNoticeFixtureStore) ArmMusicNoticeIntent(_ context.Context, guildID, channelID, botUserID, marker string, _ int64, topologyVersion database.CleanupTopologyVersion) (bool, error) {
 	f := s.fixture
 	f.calls = append(f.calls, "arm")
-	if guildID != "guild-1" || channelID != f.channelID || botUserID != ownBotUserID || len(marker) != 32 || f.armedMarker != "" {
+	if guildID != "guild-1" || channelID != f.channelID || botUserID != f.botUserID || len(marker) != 32 || f.armedMarker != "" {
 		s.t.Errorf("unexpected notice arm scope or repeated marker")
+	}
+	if f.topologyInactive || topologyVersion != f.topologyVersion {
+		return false, nil
 	}
 	if f.armErr != nil {
 		return false, f.armErr
@@ -129,11 +162,24 @@ func (s panelNoticeFixtureStore) ArmMusicNoticeIntent(_ context.Context, guildID
 	return true, nil
 }
 
-func (s panelNoticeFixtureStore) PromoteMusicNoticeIntent(_ context.Context, marker, leaseToken, id string, createdAt, expiresAt time.Time) (bool, error) {
+func (s panelNoticeFixtureStore) PromoteMusicNoticeIntent(_ context.Context, marker, leaseToken, id string, createdAt, expiresAt time.Time, topology database.CleanupTopologyVersion, stillCurrent func() bool) (bool, error) {
 	f := s.fixture
 	f.calls = append(f.calls, "promote")
 	if marker == "" || marker != f.armedMarker || leaseToken != "" {
 		s.t.Errorf("promotion was not bound to the original send intent")
+	}
+	if topology != f.topologyVersion || f.topologyInactive {
+		return false, nil
+	}
+	if stillCurrent == nil || !stillCurrent() {
+		s.t.Error("promotion did not enter the store with a current witness")
+		return false, nil
+	}
+	if f.waitForPromotion != nil {
+		f.waitForPromotion()
+	}
+	if !stillCurrent() {
+		return false, nil
 	}
 	if f.promoteErr != nil {
 		return false, f.promoteErr
@@ -158,17 +204,17 @@ func (s panelNoticeFixtureStore) AbandonMusicNoticeIntent(ctx context.Context, m
 	return true, nil
 }
 
-func (s panelNoticeFixtureStore) RetireClaimedMusicNoticeIntent(context.Context, string, string) (bool, error) {
+func (s panelNoticeFixtureStore) RetireClaimedMusicNoticeIntent(context.Context, string, string, func() bool) (bool, error) {
 	s.t.Fatal("panel send must not retire a recovery lease")
 	return false, nil
 }
 
-func (s panelNoticeFixtureStore) ClaimDueMusicNoticeIntent(context.Context) (*models.MusicNoticeIntent, error) {
+func (s panelNoticeFixtureStore) ClaimDueMusicNoticeIntent(context.Context, []string) (*models.MusicNoticeIntent, database.CleanupTopologyVersion, error) {
 	s.t.Error("panel send must not claim intent inline")
-	return nil, nil
+	return nil, database.CleanupTopologyVersion{}, nil
 }
 
-func (s panelNoticeFixtureStore) RescheduleMusicNoticeIntent(context.Context, string, string, string, time.Duration) (bool, error) {
+func (s panelNoticeFixtureStore) RescheduleMusicNoticeIntent(context.Context, string, string, string, time.Duration, func() bool) (bool, error) {
 	s.t.Error("panel send must not reschedule intent inline")
 	return false, nil
 }
@@ -279,7 +325,7 @@ func TestMusicPanelAddFailureNoticeDelivery(t *testing.T) {
 						f.submit(t, flow.confirm)
 						wantCalls := []string{"ack", "interaction"}
 						if test.wantNotice {
-							wantCalls = append(wantCalls, "history", "arm", "channel", "promote")
+							wantCalls = append(wantCalls, "topology", "history", "arm", "channel", "promote")
 						}
 						if !slices.Equal(f.calls, wantCalls) || len(f.replies) != 1 || !f.replies[0].Ephemeral {
 							t.Fatalf("delivery order=%v replies=%+v, want %v and one ephemeral reply", f.calls, f.replies, wantCalls)
@@ -323,7 +369,7 @@ func TestMusicPanelAddFailureNoticePlaybackCallbackIsConsumed(t *testing.T) {
 					return nil
 				}
 				f.submit(t, flow.confirm)
-				if !slices.Equal(f.calls, []string{"ack", "interaction", "history", "arm", "channel", "promote"}) || len(f.replies) != 1 || !f.replies[0].Ephemeral {
+				if !slices.Equal(f.calls, []string{"ack", "interaction", "topology", "history", "arm", "channel", "promote"}) || len(f.replies) != 1 || !f.replies[0].Ephemeral {
 					t.Fatalf("delivery order=%v replies=%+v, want one playback error attempt, one notice and no success reply", f.calls, f.replies)
 				}
 				want := "재생 실패: 선택한 곡\n실패 이유: " + musicPlaybackFailureUnknownMessage
@@ -382,7 +428,7 @@ func TestMusicPanelAddFailureNoticeLateSearchPlaybackAfterOriginalExpires(t *tes
 			GuildID: track.GuildID, RequestedByID: track.RequestedByID, TrackURL: track.URL, TrackTitle: track.Title, QueueItemID: track.QueueItemID,
 			Error: playbackErr,
 		})
-		if !slices.Equal(f.calls, []string{"ack", "interaction", "interaction", "history", "arm", "channel", "promote"}) || len(f.replies) != 2 || !f.replies[1].Ephemeral {
+		if !slices.Equal(f.calls, []string{"ack", "interaction", "interaction", "topology", "history", "arm", "channel", "promote"}) || len(f.replies) != 2 || !f.replies[1].Ephemeral {
 			t.Fatalf("delivery order=%v replies=%+v, want queued reply, failed playback edit and one notice", f.calls, f.replies)
 		}
 		want := "재생 실패: 선택한 곡\n실패 이유: " + musicPlaybackFailureUnknownMessage
@@ -459,13 +505,13 @@ func TestMusicPanelDurableNoticeAbandonsKnownUnsentIntent(t *testing.T) {
 			f.afterArm = cancel
 			f.abandon = func(cleanup context.Context) error {
 				deadline, ok := cleanup.Deadline()
-				if !ok || time.Until(deadline) <= 0 || time.Until(deadline) > musicPanelNoticeSendTimeout || cleanup.Err() != nil {
+				if !ok || time.Until(deadline) <= 0 || time.Until(deadline) > musicPanelNoticeAbandonTimeout || cleanup.Err() != nil {
 					t.Errorf("cleanup needs a live, short deadline: deadline=%v ok=%v err=%v", deadline, ok, cleanup.Err())
 				}
 				return test.abandonErr
 			}
 			err := f.bot.sendDurableMusicPanelFailureNotice(ctx, "guild-1", f.channelID, "user-1", 1, commandMessageSpec{})
-			if !errors.Is(err, context.Canceled) || !slices.Equal(f.calls, []string{"history", "arm", "abandon"}) ||
+			if !errors.Is(err, context.Canceled) || !slices.Equal(f.calls, []string{"topology", "history", "arm", "abandon"}) ||
 				(f.armedMarker != "") != (test.abandonErr != nil) || len(f.notices) != 0 || len(f.expiries) != 0 {
 				t.Fatalf("err=%v calls=%q armed=%v notices=%d expiries=%d", err, f.calls, f.armedMarker != "", len(f.notices), len(f.expiries))
 			}
@@ -473,28 +519,188 @@ func TestMusicPanelDurableNoticeAbandonsKnownUnsentIntent(t *testing.T) {
 	}
 }
 
+func TestMusicPanelDurableNoticeRefusesDispatchAfterAcknowledgedArm(t *testing.T) {
+	const guild, channel, requester = "guild-1", "6001", "7002"
+	for _, tc := range []struct {
+		name    string
+		rejoin  bool
+		wantErr error
+	}{
+		{name: "guild rejoin", rejoin: true, wantErr: errMusicNoticeDiscordDispatchRefused},
+		{name: "canceled during rate wait", wantErr: context.Canceled},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newPanelFailureNoticeFixture(t)
+			f.channelID, f.botUserID = channel, "7001"
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			key := guild + ":" + channel
+			old := requireOpenCleanupTopology(t, f.bot, key)
+			f.abandon = func(cleanup context.Context) error {
+				deadline, ok := cleanup.Deadline()
+				if !ok || time.Until(deadline) > musicPanelNoticeAbandonTimeout || cleanup.Err() != nil {
+					t.Fatalf("abandonment did not get a live, bounded context: deadline=%v err=%v", deadline, cleanup.Err())
+				}
+				return nil
+			}
+			f.bot.runtime = musicNoticeTestRuntime(func(request *http.Request) (*http.Response, error) {
+				if request.Method != http.MethodGet {
+					t.Fatalf("refused notice reached transport: %s", request.Method)
+				}
+				f.calls = append(f.calls, "history")
+				return musicNoticeTestResponse(http.StatusOK, `[ {"id":"105","channel_id":"6001"} ]`)
+			}, disgorest.WithRateLimiter(musicNoticeRetryTestLimiter{
+				RateLimiter: disgorest.NewNoopRateLimiter(),
+				wait: func(_ context.Context, endpoint *disgorest.CompiledEndpoint) error {
+					if endpoint.Endpoint.Method != http.MethodPost {
+						return nil
+					}
+					if f.armedMarker == "" {
+						t.Fatal("POST started without an acknowledged arm")
+					}
+					f.calls = append(f.calls, "post wait")
+					if !tc.rejoin {
+						cancel()
+						return nil
+					}
+					scope := cleanupTopologyScope{guildID: guild}
+					inbox := &f.bot.cleanupTopology.inbox
+					now := time.Now()
+					if !f.bot.publishCleanupTopology(scope, true) {
+						t.Fatal("guild removal not published")
+					}
+					f.bot.settleCleanupTopologyReceipt(requireCleanupTopologyHead(t, inbox, now, scope, true), time.Time{})
+					if !f.bot.publishCleanupTopology(scope, false) {
+						t.Fatal("guild rejoin not published")
+					}
+					f.bot.settleCleanupTopologyReceipt(requireCleanupTopologyHead(t, inbox, now, scope, false), time.Time{})
+					if fresh := requireOpenCleanupTopology(t, f.bot, key); fresh == old {
+						t.Fatal("rejoined guild did not open a successor topology")
+					}
+					return nil
+				},
+			}))
+			spec := newCommandEmbedMessageSpec("error", "safe description", 1, false)
+			err := f.bot.sendDurableMusicPanelFailureNotice(ctx, guild, channel, requester, 1, spec)
+			if err != tc.wantErr || !slices.Equal(f.calls, []string{"topology", "history", "arm", "post wait", "abandon"}) || f.armedMarker != "" || len(f.expiries) != 0 {
+				t.Fatalf("notice returned %v after %v, armed=%v expiries=%d", err, f.calls, f.armedMarker != "", len(f.expiries))
+			}
+		})
+	}
+}
+
+func TestMusicPanelDurableNoticeKeepsAlreadyDispatchedEvidenceAcrossRejoin(t *testing.T) {
+	const guild, channel, requester = "guild-1", "6001", "7002"
+	for _, tc := range []struct {
+		name    string
+		lost    bool
+		wantErr error
+	}{
+		{name: "late acknowledged create", wantErr: errMusicNoticeTopologyChanged},
+		{name: "response lost after dispatch", lost: true, wantErr: errMusicNoticeDiscordRequest},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newPanelFailureNoticeFixture(t)
+			f.channelID, f.botUserID = channel, "7001"
+			old := requireOpenCleanupTopology(t, f.bot, guild+":"+channel)
+			var dispatchedMarker string
+			f.bot.runtime = musicNoticeTestRuntime(func(request *http.Request) (*http.Response, error) {
+				switch request.Method {
+				case http.MethodGet:
+					f.calls = append(f.calls, "history")
+					return musicNoticeTestResponse(http.StatusOK, `[{"id":"105","channel_id":"6001"}]`)
+				case http.MethodPost:
+					f.calls = append(f.calls, "post")
+					if f.armedMarker == "" || dispatchedMarker != "" {
+						t.Fatal("POST must reach the wire at most once with a committed marker")
+					}
+					dispatchedMarker = f.armedMarker
+					var sent struct{ Content string }
+					if err := json.NewDecoder(request.Body).Decode(&sent); err != nil || !strings.Contains(sent.Content, dispatchedMarker) {
+						t.Fatalf("create did not carry its committed marker: %v", err)
+					}
+					scope := cleanupTopologyScope{guildID: guild}
+					inbox := &f.bot.cleanupTopology.inbox
+					for _, removed := range []bool{true, false} {
+						if !f.bot.publishCleanupTopology(scope, removed) {
+							t.Fatalf("failed to publish topology removed=%t", removed)
+						}
+						f.bot.settleCleanupTopologyReceipt(requireCleanupTopologyHead(t, inbox, time.Now(), scope, removed), time.Time{})
+						f.topologyVersion.Guild++
+					}
+					if fresh := requireOpenCleanupTopology(t, f.bot, guild+":"+channel); fresh == old {
+						t.Fatal("transport did not cross into a new guild lifetime")
+					}
+					if tc.lost {
+						return nil, errors.New("response lost")
+					}
+					return musicNoticeTestResponse(http.StatusOK, fmt.Sprintf(`{"id":%q,"channel_id":"6001","type":0,"author":{"id":"7001","bot":true},"content":%q}`, snowflakeID(panelNoticeTestCreatedAt), sent.Content))
+				default:
+					t.Fatalf("unexpected notice request: %s", request.Method)
+					return nil, nil
+				}
+			})
+			spec := newCommandEmbedMessageSpec("error", "safe description", 1, false)
+			err := f.bot.sendDurableMusicPanelFailureNotice(t.Context(), guild, channel, requester, 1, spec)
+			if !errors.Is(err, tc.wantErr) ||
+				!slices.Equal(f.calls, []string{"topology", "history", "arm", "post"}) || dispatchedMarker == "" || f.armedMarker != dispatchedMarker || len(f.expiries) != 0 {
+				t.Fatalf("notice returned %v after %v, evidence retained=%t expiries=%d", err, f.calls, f.armedMarker == dispatchedMarker && dispatchedMarker != "", len(f.expiries))
+			}
+		})
+	}
+}
+
+func TestMusicPanelDurableNoticePublicationVetoesPromotionDuringStoreWait(t *testing.T) {
+	const guild = "guild-1"
+	f := newPanelFailureNoticeFixture(t)
+	var dispatchedMarker string
+	f.waitForPromotion = func() {
+		dispatchedMarker = f.armedMarker
+		// Publication closes the local witness before durable topology changes.
+		scope := cleanupTopologyScope{guildID: guild, channelID: f.channelID}
+		if !f.bot.publishCleanupTopology(scope, true) {
+			t.Fatal("channel removal was not published during promotion")
+		}
+	}
+	err := f.bot.sendDurableMusicPanelFailureNotice(t.Context(), guild, f.channelID, "user-1", 1, commandMessageSpec{})
+	if err == nil || !slices.Equal(f.calls, []string{"topology", "history", "arm", "channel", "promote"}) ||
+		dispatchedMarker == "" || f.armedMarker != dispatchedMarker || len(f.notices) != 1 || len(f.expiries) != 0 {
+		t.Fatalf("notice returned %v after %v, evidence retained=%t notices=%d expiries=%d", err, f.calls, f.armedMarker == dispatchedMarker && dispatchedMarker != "", len(f.notices), len(f.expiries))
+	}
+}
+
 func TestMusicPanelDurableNoticeIntentFailureBoundaries(t *testing.T) {
 	for _, test := range []struct {
 		name       string
+		inactive   bool
+		advance    bool
 		historyErr error
 		armErr     error
 		createErr  error
 		promoteErr error
 		wantCalls  []string
 		wantArmed  bool
+		wantErr    error
 	}{
-		{name: "history not verified", historyErr: errors.New("history unavailable"), wantCalls: []string{"history"}},
-		{name: "ambiguous arm commit", armErr: context.DeadlineExceeded, wantCalls: []string{"history", "arm"}},
-		{name: "definitive create rejection", createErr: panelNoticeTestRESTError(http.StatusForbidden, disgorest.JSONErrorCodeGeneral), wantCalls: []string{"history", "arm", "channel", "abandon"}},
-		{name: "Discord response lost", createErr: context.DeadlineExceeded, wantCalls: []string{"history", "arm", "channel"}, wantArmed: true},
-		{name: "expiry write unavailable", promoteErr: errors.New("storage unavailable"), wantCalls: []string{"history", "arm", "channel", "promote"}, wantArmed: true},
+		{name: "topology already inactive", inactive: true, wantCalls: []string{"topology"}, wantErr: errMusicNoticeIntentNotArmed},
+		{name: "topology advanced during history preflight", advance: true, wantCalls: []string{"topology", "history", "arm"}, wantErr: errMusicNoticeIntentNotArmed},
+		{name: "history not verified", historyErr: errors.New("history unavailable"), wantCalls: []string{"topology", "history"}},
+		{name: "ambiguous arm commit", armErr: context.DeadlineExceeded, wantCalls: []string{"topology", "history", "arm"}},
+		{name: "definitive create rejection", createErr: panelNoticeTestRESTError(http.StatusForbidden, disgorest.JSONErrorCodeGeneral), wantCalls: []string{"topology", "history", "arm", "channel", "abandon"}},
+		{name: "Discord response lost", createErr: context.DeadlineExceeded, wantCalls: []string{"topology", "history", "arm", "channel"}, wantArmed: true},
+		{name: "expiry write unavailable", promoteErr: errors.New("storage unavailable"), wantCalls: []string{"topology", "history", "arm", "channel", "promote"}, wantArmed: true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			f := newPanelFailureNoticeFixture(t)
+			f.topologyInactive, f.advanceTopology = test.inactive, test.advance
 			f.historyErr, f.armErr, f.channelSendErr, f.promoteErr = test.historyErr, test.armErr, test.createErr, test.promoteErr
 			spec := newCommandEmbedMessageSpec("❌ 오류", "대기열이 가득 찼습니다.", musicCommandErrorColor, false)
-			if err := f.bot.sendDurableMusicPanelFailureNotice(t.Context(), "guild-1", f.channelID, "user-1", 1, spec); err == nil {
+			err := f.bot.sendDurableMusicPanelFailureNotice(t.Context(), "guild-1", f.channelID, "user-1", 1, spec)
+			if err == nil {
 				t.Fatal("expected the injected failure")
+			}
+			if test.wantErr != nil && !errors.Is(err, test.wantErr) {
+				t.Fatalf("notice error = %v, want %v", err, test.wantErr)
 			}
 			if !slices.Equal(f.calls, test.wantCalls) || (f.armedMarker != "") != test.wantArmed || len(f.expiries) != 0 {
 				t.Fatalf("calls=%q armed=%v expiries=%d; want %q armed=%v no expiry", f.calls, f.armedMarker != "", len(f.expiries), test.wantCalls, test.wantArmed)
@@ -532,7 +738,7 @@ func TestMusicPanelAddFailureNoticeDeliveryLogsOmitRawDiscordData(t *testing.T) 
 				return music.ErrQueueFull
 			}
 			f.submit(t, false)
-			if !slices.Equal(f.calls, []string{"ack", "interaction", "history", "arm", "channel", "interaction"}) || len(f.expiries) != 0 || f.armedMarker == "" {
+			if !slices.Equal(f.calls, []string{"ack", "interaction", "topology", "history", "arm", "channel", "interaction"}) || len(f.expiries) != 0 || f.armedMarker == "" {
 				t.Fatalf("failed send should not be retried or scheduled for expiry: calls=%v expiries=%+v", f.calls, f.expiries)
 			}
 		})

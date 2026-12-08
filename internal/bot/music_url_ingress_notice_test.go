@@ -6,8 +6,10 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
+	"poolbot/internal/database"
 	"poolbot/internal/models"
 	"poolbot/internal/music"
 	"poolbot/internal/youtube"
@@ -151,7 +153,7 @@ func TestMusicURLIngressNoticeExpiryPersistsDedicatedRowWithoutTimerConfig(t *te
 		return false
 	}
 
-	b.scheduleMusicNoticeDelete("guild-1", "music-text", noticeID, musicURLIngressNoticeTTL)
+	b.scheduleMusicNoticeDelete(t.Context(), "guild-1", "music-text", noticeID, musicURLIngressNoticeTTL, database.CleanupTopologyVersion{})
 
 	if captured == nil {
 		t.Fatal("expected music URL notice expiry to be persisted")
@@ -354,13 +356,35 @@ func TestMusicURLIngressNoticeDeleteStopsAfterLifecycleCancel(t *testing.T) {
 		return false
 	}
 
-	b.scheduleMusicNoticeDelete("guild-1", "music-text", "notice-1", musicURLIngressNoticeTTL)
+	b.scheduleMusicNoticeDelete(b.musicCommandContext(), "guild-1", "music-text", "notice-1", musicURLIngressNoticeTTL, database.CleanupTopologyVersion{})
 	select {
 	case <-waitStarted:
 	case <-time.After(time.Second):
 		t.Fatal("timed out waiting for notice delete scheduler to wait on lifecycle context")
 	}
 	b.lifecycleCancel()
+}
+
+func TestMusicNoticeStaleExpiryDoesNotScheduleFallback(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		b := newTestBot()
+		defer b.Stop()
+		writes := 0
+		b.upsertMessageExpiryFn = func(*models.MessageExpiry) error {
+			writes++
+			return database.ErrCleanupTopologyChanged
+		}
+		b.cleanupWaitFn = func(context.Context, time.Duration) bool {
+			t.Error("stale expiry reached the in-memory delete scheduler")
+			return false
+		}
+		noticeID := snowflakeID(time.Date(2026, 3, 1, 12, 0, 0, 0, time.UTC))
+		b.scheduleMusicNoticeDelete(b.musicCommandContext(), "guild-1", "music-text", noticeID, musicURLIngressNoticeTTL, database.CleanupTopologyVersion{Guild: 1})
+		synctest.Wait()
+		if writes != 1 {
+			t.Fatalf("expiry writes = %d, want one guarded attempt", writes)
+		}
+	})
 }
 
 func TestMusicURLIngressDeletesOriginalMessage_whenFailureNoticeCannotBeSent(t *testing.T) {

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -161,6 +162,7 @@ type messageDeleteClassification struct {
 type claimedMessageExpiryTarget struct {
 	row       *models.MessageExpiry
 	policy    *models.Channel
+	topology  cleanupTopologyWitness
 	channel   cleanupChannelTarget
 	messageID string
 	attempts  int
@@ -310,6 +312,9 @@ func (b *Bot) processClaimedTimerExpiries(ctx context.Context, targets []claimed
 	if err != nil {
 		return err
 	}
+	staleTargets = slices.DeleteFunc(staleTargets, func(target claimedMessageExpiryTarget) bool {
+		return !b.cleanupTopologyMatches(target.topology)
+	})
 	if len(staleTargets) > 0 {
 		if _, err := b.deleteClaimedMessageExpiryTargets(ctx, staleTargets); err != nil {
 			return err
@@ -338,41 +343,49 @@ func (b *Bot) processClaimedTimerExpiries(ctx context.Context, targets []claimed
 }
 
 func (b *Bot) partitionClaimedMessageExpiryTargetsByCurrentTimerConfig(targets []claimedMessageExpiryTarget) ([]claimedMessageExpiryTarget, []claimedMessageExpiryTarget, error) {
-	if b.getChannelConfigFn == nil && b.db == nil {
-		return append([]claimedMessageExpiryTarget(nil), targets...), nil, nil
-	}
-
 	current := make([]claimedMessageExpiryTarget, 0, len(targets))
 	stale := make([]claimedMessageExpiryTarget, 0)
-	type channelConfigKey string
-	configCache := make(map[channelConfigKey]*models.Channel)
-	configLoaded := make(map[channelConfigKey]bool)
+	type channelConfigSnapshot struct {
+		config   *models.Channel
+		topology cleanupTopologyWitness
+		open     bool
+	}
+	configCache := make(map[string]channelConfigSnapshot)
+	hasConfigStore := b.getChannelConfigFn != nil || b.db != nil
 	for _, target := range targets {
 		if !target.requiresTimerConfig() {
 			current = append(current, target)
 			continue
 		}
 
-		var config *models.Channel
-		if b.getChannelConfigFn != nil || b.db != nil {
-			key := channelConfigKey(target.taskKey())
-			if !configLoaded[key] {
-				loadedConfig, err := b.getChannelConfig(target.channel.GuildID, target.channel.ID)
-				if err != nil {
+		key := target.taskKey()
+		snapshot, loaded := configCache[key]
+		if !loaded {
+			snapshot.topology, snapshot.open = b.captureCleanupTopology(key)
+			if snapshot.open && hasConfigStore {
+				var err error
+				snapshot.config, err = b.getChannelConfig(target.channel.GuildID, target.channel.ID)
+				if err != nil && b.cleanupTopologyMatches(snapshot.topology) {
 					return nil, nil, fmt.Errorf("failed to get current channel config for claimed message expiry %d: %w", target.row.ID, err)
 				}
-				configCache[key] = loadedConfig
-				configLoaded[key] = true
 			}
-			config = configCache[key]
+			configCache[key] = snapshot
+		}
+		if !snapshot.open || !b.cleanupTopologyMatches(snapshot.topology) {
+			continue
+		}
+		target.topology = snapshot.topology
+		if !hasConfigStore {
+			current = append(current, target)
+			continue
 		}
 
-		matches, err := target.matchesTimerConfig(config)
+		matches, err := target.matchesTimerConfig(snapshot.config)
 		if err != nil {
 			return nil, nil, err
 		}
 		if matches {
-			target.policy = config
+			target.policy = snapshot.config
 			current = append(current, target)
 			continue
 		}
@@ -389,36 +402,59 @@ func (b *Bot) deleteReadyClaimedMessageExpiryBatch(ctx context.Context, batch cl
 		return nil
 	}
 
+	first := batch.targets[0]
+	if !first.requiresTimerConfig() {
+		if len(batch.targets) != 1 {
+			return nil
+		}
+		return b.deleteClaimedMusicNotice(ctx, first)
+	}
+
+	// Keep the witness from before the timer policy read through every request.
+	// Never recapture after waiting: that could authorize old work in a new lifetime.
+	topology := first.topology
+	if topology.scope != (cleanupTopologyScope{guildID: batch.channel.GuildID, channelID: batch.channel.ID}) {
+		return nil
+	}
+	taskKey := batch.channel.taskKey()
 	var observedPolicy *models.Channel
 	for _, target := range batch.targets {
-		if target.policy != nil {
+		if target.topology != topology || target.taskKey() != taskKey || !target.requiresTimerConfig() {
+			return nil
+		}
+		if observedPolicy == nil && target.policy != nil {
 			snapshot := *target.policy
 			observedPolicy = &snapshot
-			break
 		}
 	}
 
-	authorizedTargets, err := b.authorizeClaimedMessageExpiryTargetsForDelete(ctx, batch.targets)
-	if err != nil {
+	// These preflights can drop rows that have already lost their lease. Once
+	// the executor builds a request, its final guard must approve the whole set.
+	preflight := func(targets []claimedMessageExpiryTarget) ([]claimedMessageExpiryTarget, error) {
+		if !b.cleanupTopologyMatches(topology) {
+			return nil, nil
+		}
+		authorized, err := b.authorizeClaimedMessageExpiryTargetsForDelete(ctx, targets)
+		if !b.cleanupTopologyMatches(topology) {
+			return nil, nil
+		}
+		if err != nil {
+			return nil, err
+		}
+		for _, target := range authorized {
+			if target.taskKey() != taskKey || !target.requiresTimerConfig() {
+				return nil, nil
+			}
+		}
+		return authorized, nil
+	}
+	authorizedTargets, err := preflight(batch.targets)
+	if err != nil || len(authorizedTargets) == 0 {
 		return err
 	}
-	if len(authorizedTargets) == 0 {
-		return nil
-	}
-
-	// Re-authorize immediately before the Discord delete so we refresh the deleting
-	// lease and drop any rows that lost ownership between the initial claim check
-	// and the external side effect.
-	authorizedTargets, err = b.authorizeClaimedMessageExpiryTargetsForDelete(ctx, authorizedTargets)
-	if err != nil {
+	authorizedTargets, err = preflight(authorizedTargets)
+	if err != nil || len(authorizedTargets) == 0 {
 		return err
-	}
-	if len(authorizedTargets) == 0 {
-		return nil
-	}
-
-	if target := authorizedTargets[0]; !target.requiresTimerConfig() {
-		return b.deleteClaimedMusicNotice(ctx, target)
 	}
 
 	authorizedBatch := newClaimedMessageExpiryBatchFromTargets(authorizedTargets)
@@ -428,9 +464,12 @@ func (b *Bot) deleteReadyClaimedMessageExpiryBatch(ctx context.Context, batch cl
 	// Detailed delete hooks replace the whole executor in DB-less tests only.
 	if authorizeTimerDelete == nil && b.db == nil &&
 		(b.deleteChannelMessagesDetailedTargetFn != nil || b.deleteChannelMessagesDetailedFn != nil) {
+		if !b.cleanupTopologyMatches(topology) {
+			return nil
+		}
 		results = b.deleteChannelMessagesDetailedTarget(authorizedBatch.channel, messageIDs)
 	} else {
-		policy := b.timerExpiryDeletePolicy(ctx, observedPolicy, authorizedTargets, authorizeTimerDelete)
+		policy := b.timerExpiryDeletePolicy(ctx, topology, observedPolicy, authorizedTargets, authorizeTimerDelete)
 		report, err := b.executeMessageDeletesContext(ctx, authorizedBatch.channel, messageIDs, policy)
 		results, dispatchErr = report.results, err
 	}
@@ -528,8 +567,11 @@ func (b *Bot) deleteReadyClaimedMessageExpiryBatch(ctx context.Context, batch cl
 	}
 
 	if len(denied) > 0 {
-		if _, err := b.recordCleanupPermissionDenial(ctx, observedPolicy); err != nil {
-			return errors.Join(dispatchErr, err)
+		// Do not advance the denial budget once the policy's scope is fenced.
+		if b.cleanupTopologyMatches(topology) {
+			if _, err := b.recordCleanupPermissionDenial(ctx, observedPolicy); err != nil {
+				return errors.Join(dispatchErr, err)
+			}
 		}
 		// The channel policy, not a per-message retry delay, holds these rows.
 		// A newer policy or an already-advanced denial round owns the next attempt.
@@ -547,13 +589,16 @@ func (b *Bot) deleteReadyClaimedMessageExpiryBatch(ctx context.Context, batch cl
 	return dispatchErr
 }
 
-func (b *Bot) timerExpiryDeletePolicy(ctx context.Context, observedPolicy *models.Channel, targets []claimedMessageExpiryTarget, authorize timerExpiryDeleteAuthorizer) singleMessageDeletePolicy {
+func (b *Bot) timerExpiryDeletePolicy(ctx context.Context, topology cleanupTopologyWitness, observedPolicy *models.Channel, targets []claimedMessageExpiryTarget, authorize timerExpiryDeleteAuthorizer) singleMessageDeletePolicy {
 	rowsByMessageID := make(map[string]*models.MessageExpiry, len(targets))
 	for _, target := range targets {
 		rowsByMessageID[target.messageID] = target.row
 	}
 	return singleMessageDeletePolicy{dispatchForRequest: func(messageIDs []string) *cleanupMessageDispatch {
 		return &cleanupMessageDispatch{ctx: ctx, checkPolicy: func() (bool, error) {
+			if !b.cleanupTopologyMatches(topology) {
+				return false, nil
+			}
 			if authorize == nil {
 				// Legacy DB-less tests may inject the exact delete operation. Never
 				// let a missing authorizer send through the real Discord runtime.
@@ -566,7 +611,11 @@ func (b *Bot) timerExpiryDeletePolicy(ctx context.Context, observedPolicy *model
 			if observedPolicy == nil {
 				return false, nil
 			}
-			return authorizeTimerExpiryDeleteRequest(ctx, messageIDs, rowsByMessageID, observedPolicy.PolicyRevision, authorize)
+			allowed, err := authorizeTimerExpiryDeleteRequest(ctx, messageIDs, rowsByMessageID, observedPolicy.PolicyRevision, authorize)
+			if !b.cleanupTopologyMatches(topology) {
+				return false, nil
+			}
+			return allowed, err
 		}}
 	}}
 }
@@ -588,12 +637,7 @@ func authorizeTimerExpiryDeleteRequest(ctx context.Context, messageIDs []string,
 	}
 	// An already-built bulk request cannot be shrunk to an authorized subset.
 	for _, row := range rows {
-		if row == nil || row.LeaseToken == nil {
-			return false, nil
-		}
-		original := remaining[row.MessageID]
-		if original == nil || row.ID != original.ID || *row.LeaseToken != *original.LeaseToken ||
-			row.GuildID != original.GuildID || row.ChannelID != original.ChannelID || row.ConfigGeneration != original.ConfigGeneration {
+		if row == nil || !matchesClaimedMessageExpiryLease(row, remaining[row.MessageID]) {
 			return false, nil
 		}
 		delete(remaining, row.MessageID)
@@ -601,14 +645,61 @@ func authorizeTimerExpiryDeleteRequest(ctx context.Context, messageIDs []string,
 	return len(remaining) == 0, nil
 }
 
+func matchesClaimedMessageExpiryLease(row, original *models.MessageExpiry) bool {
+	return row != nil && original != nil && row.LeaseToken != nil && original.LeaseToken != nil &&
+		*original.LeaseToken != "" && *row.LeaseToken == *original.LeaseToken && row.ID == original.ID &&
+		row.GuildID == original.GuildID && row.ChannelID == original.ChannelID && row.MessageID == original.MessageID &&
+		row.ConfigGeneration == original.ConfigGeneration && row.Source == original.Source
+}
+
 func (b *Bot) deleteClaimedMusicNotice(ctx context.Context, target claimedMessageExpiryTarget) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	// The bot can delete its own notice without Manage Messages. Never let an
-	// unrelated bulk or single-delete failure settle this exact-ID obligation.
-	deleteErr := b.deleteMusicNoticeTarget(ctx, target)
+	topology, open := b.captureCleanupTopology(target.taskKey())
+	if !open {
+		return nil
+	}
 	rows := []*models.MessageExpiry{target.row}
+	authorize := func(ctx context.Context) (bool, error) {
+		if !b.cleanupTopologyMatches(topology) {
+			return false, nil
+		}
+		authorized, err := b.authorizeClaimedMessageExpiriesForDelete(ctx, rows)
+		allowed := len(authorized) == 1 && matchesClaimedMessageExpiryLease(authorized[0], target.row)
+		if !b.cleanupTopologyMatches(topology) {
+			return false, nil
+		}
+		return allowed, err
+	}
+	if allowed, err := authorize(ctx); err != nil || !allowed {
+		return err
+	}
+
+	// The bot can delete its own notice without Manage Messages. The second
+	// exact lease check runs at each singleton dispatch, after disgo rate waits.
+	requestCtx, cancel := context.WithTimeout(ctx, musicNoticeRESTTimeout)
+	defer cancel()
+	dispatch := &cleanupMessageDispatch{ctx: requestCtx, checkPolicy: func() (bool, error) {
+		if err := requestCtx.Err(); err != nil {
+			return false, err
+		}
+		return authorize(requestCtx)
+	}}
+	deleteErr := b.deleteMusicNoticeTarget(dispatch, target)
+	var rejected *cleanupMessageDispatchRejected
+	if errors.As(deleteErr, &rejected) {
+		if rejected.cause == nil {
+			return nil // The original topology or lease no longer authorizes this delete.
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		// An inconclusive recheck must not strand the original token in the
+		// extended deleting lease or be classified as a Discord response.
+		_, err := b.releaseClaimedMessageExpiries(ctx, rows, computeExpiryRetryDelay(target.attempts), "delete_authorization_failed")
+		return errors.Join(deleteErr, err)
+	}
 	// Discord's typed Unknown Message or Unknown Channel proves this notice
 	// is gone. A bare 404 or an access failure does not.
 	var restErr *disgorest.Error
@@ -629,20 +720,19 @@ func (b *Bot) deleteClaimedMusicNotice(ctx context.Context, target claimedMessag
 	return err
 }
 
-func (b *Bot) deleteMusicNoticeTarget(ctx context.Context, target claimedMessageExpiryTarget) error {
-	if b.deleteSingleMessageTargetFn != nil {
-		return b.deleteSingleMessageTargetFn(target.channel, target.messageID)
+func (b *Bot) deleteMusicNoticeTarget(dispatch *cleanupMessageDispatch, target claimedMessageExpiryTarget) error {
+	if b.deleteSingleMessageTargetFn != nil || b.deleteSingleMessageFn != nil {
+		return b.deleteSingleMessageTarget(dispatch, target.channel, target.messageID)
 	}
-	if b.deleteSingleMessageFn != nil {
-		return b.deleteSingleMessageFn(target.channel.ID, target.messageID)
+	if musicNoticeDiscordID(target.channel.ID) == 0 || musicNoticeDiscordID(target.messageID) == 0 {
+		return errMusicNoticeDiscordInput
 	}
-	runtime, ok := b.resolveDiscordRuntime().(interface {
-		DeleteMusicNotice(context.Context, string, string) error
-	})
-	if !ok {
-		return errMusicNoticeDiscordUnavailable
+	err := b.deleteSingleMessageTarget(dispatch, target.channel, target.messageID)
+	var rejected *cleanupMessageDispatchRejected
+	if err == nil || errors.As(err, &rejected) {
+		return err
 	}
-	return runtime.DeleteMusicNotice(ctx, target.channel.ID, target.messageID)
+	return safeMusicNoticeDiscordError(err)
 }
 
 func groupClaimedMessageExpiryTargetBatches(targets []claimedMessageExpiryTarget) []claimedMessageExpiryBatch {

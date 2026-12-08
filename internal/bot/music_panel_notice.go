@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"time"
 
+	"poolbot/internal/database"
 	"poolbot/internal/models"
 )
 
@@ -19,15 +20,17 @@ const (
 var (
 	errMusicNoticeIntentUnavailable = errors.New("music notice intent storage is unavailable")
 	errMusicNoticeIntentNotArmed    = errors.New("music notice intent was not armed")
+	errMusicNoticeTopologyChanged   = errors.New("music notice cleanup topology changed")
 )
 
 type musicNoticeIntentRepository interface {
-	ArmMusicNoticeIntent(ctx context.Context, guildID, channelID, botUserID, marker string, generation int64) (bool, error)
-	ClaimDueMusicNoticeIntent(ctx context.Context) (*models.MusicNoticeIntent, error)
-	RescheduleMusicNoticeIntent(ctx context.Context, marker, leaseToken, beforeMessageID string, retryDelay time.Duration) (bool, error)
-	PromoteMusicNoticeIntent(ctx context.Context, marker, leaseToken, messageID string, createdAt, expiresAt time.Time) (bool, error)
+	ReadCleanupTopology(ctx context.Context, guildID, channelID string) (database.CleanupTopologyVersion, bool, error)
+	ArmMusicNoticeIntent(ctx context.Context, guildID, channelID, botUserID, marker string, generation int64, topologyVersion database.CleanupTopologyVersion) (bool, error)
+	ClaimDueMusicNoticeIntent(ctx context.Context, confirmedGuildIDs []string) (*models.MusicNoticeIntent, database.CleanupTopologyVersion, error)
+	RescheduleMusicNoticeIntent(ctx context.Context, marker, leaseToken, beforeMessageID string, retryDelay time.Duration, stillCurrent func() bool) (bool, error)
+	PromoteMusicNoticeIntent(ctx context.Context, marker, leaseToken, messageID string, createdAt, expiresAt time.Time, expectedTopology database.CleanupTopologyVersion, stillCurrent func() bool) (bool, error)
 	AbandonMusicNoticeIntent(ctx context.Context, marker string) (bool, error)
-	RetireClaimedMusicNoticeIntent(ctx context.Context, marker, leaseToken string) (bool, error)
+	RetireClaimedMusicNoticeIntent(ctx context.Context, marker, leaseToken string, stillCurrent func() bool) (bool, error)
 }
 
 func (b *Bot) musicNoticeIntentStore() musicNoticeIntentRepository {
@@ -57,32 +60,62 @@ func (b *Bot) sendDurableMusicPanelFailureNotice(ctx context.Context, guildID, c
 		return errMusicNoticeIntentUnavailable
 	}
 
-	if err := runtime.VerifyMusicNoticeHistory(ctx, channelID); err != nil {
+	// Both lifetime observations must precede the Discord preflight. The durable
+	// version fences arm and promotion; the local witness also fences REST
+	// dispatch and promotion after storage lock waits.
+	topology, open := b.captureCleanupTopology(guildID + ":" + channelID)
+	if !open {
+		return errMusicNoticeIntentNotArmed
+	}
+	topologyVersion, active, err := store.ReadCleanupTopology(ctx, guildID, channelID)
+	if err != nil {
 		return err
+	}
+	if !active {
+		return errMusicNoticeIntentNotArmed
+	}
+	allowDispatch := func() bool {
+		return ctx.Err() == nil && b.cleanupTopologyMatches(topology)
+	}
+	if err := runtime.VerifyMusicNoticeHistory(ctx, channelID, allowDispatch); err != nil {
+		return err
+	}
+	if !b.cleanupTopologyMatches(topology) {
+		return errMusicNoticeTopologyChanged
 	}
 	var correlation [16]byte
 	if _, err := rand.Read(correlation[:]); err != nil {
 		return err
 	}
 	marker := hex.EncodeToString(correlation[:])
-	armed, err := store.ArmMusicNoticeIntent(ctx, guildID, channelID, botUserID, marker, generation)
+	armed, err := store.ArmMusicNoticeIntent(ctx, guildID, channelID, botUserID, marker, generation, topologyVersion)
 	if err != nil {
 		return err
 	}
 	if !armed {
 		return errMusicNoticeIntentNotArmed
 	}
-	if err := ctx.Err(); err != nil {
-		// No create has started. Release the unleased arm even though the send
-		// context is canceled, without delaying the caller beyond a short bound.
+	abandonUnsent := func() {
+		// Release only this unleased arm, even when the send context was canceled.
 		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), musicPanelNoticeAbandonTimeout)
 		defer cancel()
 		_, _ = store.AbandonMusicNoticeIntent(cleanupCtx, marker)
+	}
+	if err := ctx.Err(); err != nil {
+		abandonUnsent()
 		return err
 	}
 
-	messageID, err := runtime.CreateMarkedMusicNotice(ctx, channelID, userID, spec, marker)
+	messageID, err := runtime.CreateMarkedMusicNotice(ctx, channelID, userID, spec, marker, allowDispatch)
 	if err != nil {
+		if errors.Is(err, errMusicNoticeDiscordDispatchRefused) {
+			canceled := ctx.Err()
+			abandonUnsent()
+			if canceled != nil {
+				return canceled
+			}
+			return err
+		}
 		if musicNoticeCreateDefinitelyRejected(err) {
 			if _, abandonErr := store.AbandonMusicNoticeIntent(ctx, marker); abandonErr != nil {
 				return abandonErr
@@ -97,7 +130,12 @@ func (b *Bot) sendDurableMusicPanelFailureNotice(ctx context.Context, guildID, c
 	if err != nil {
 		return err
 	}
-	promoted, err := store.PromoteMusicNoticeIntent(ctx, marker, "", messageID, createdAt, createdAt.Add(musicURLIngressNoticeTTL))
+	// A create authorized before a local removal can still succeed. Keep its
+	// marker for recovery rather than settling under the closed witness.
+	if !b.cleanupTopologyMatches(topology) {
+		return errMusicNoticeTopologyChanged
+	}
+	promoted, err := store.PromoteMusicNoticeIntent(ctx, marker, "", messageID, createdAt, createdAt.Add(musicURLIngressNoticeTTL), topologyVersion, allowDispatch)
 	if err != nil {
 		return err
 	}

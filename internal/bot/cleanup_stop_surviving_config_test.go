@@ -87,9 +87,9 @@ func TestStopCleanupTaskReportsFailureWhenATimerOrInvalidConfigSurvivesTheGuarde
 					return config.Interval == interval && config.ConfigGeneration == generation
 				})
 			}
-			b.removeChannelConfigIfGenerationMatchesFn = func(_, _ string, generation int64) (bool, error) {
+			b.removeChannelConfigIfVersionMatchesFn = func(_, _ string, generation, revision int64) (bool, error) {
 				return guardedDelete(func(config *models.Channel) bool {
-					return config.ConfigGeneration == generation
+					return config.ConfigGeneration == generation && config.PolicyRevision == revision
 				})
 			}
 

@@ -99,7 +99,7 @@ func TestInactivePolicyRetireDisableRestoresSurvivorAfterGate(t *testing.T) {
 		// stop gate prevents setup from installing the new runtime immediately.
 		live.PolicyRevision++
 		live.LastActivity = &now
-		if b.installInactiveCleanupRuntime(t.Context(), run.channel, &live, run.task) {
+		if b.installInactiveCleanupRuntime(t.Context(), run.channel, &live, run.task, requireOpenCleanupTopology(t, b, run.taskKey)) {
 			t.Fatal("replacement installed while the stop gate was active")
 		}
 		return true, nil

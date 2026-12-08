@@ -1,40 +1,59 @@
 package bot
 
 import (
+	"context"
+	"errors"
+	"fmt"
 	"strings"
 	"time"
 
+	"poolbot/internal/database"
 	"poolbot/internal/logger"
 	"poolbot/internal/models"
 )
 
-func (b *Bot) scheduleMusicNoticeDelete(guildID, channelID, noticeID string, ttl time.Duration) {
+func (b *Bot) scheduleMusicNoticeDelete(ctx context.Context, guildID, channelID, noticeID string, ttl time.Duration, expectedTopology database.CleanupTopologyVersion) {
 	guildID = strings.TrimSpace(guildID)
 	channelID = strings.TrimSpace(channelID)
 	noticeID = strings.TrimSpace(noticeID)
 	if guildID == "" || channelID == "" || noticeID == "" || ttl < 0 {
 		return
 	}
-	if b.enqueueMusicNoticeExpiry(guildID, channelID, noticeID, ttl) {
+	err := b.enqueueMusicNoticeExpiry(ctx, guildID, channelID, noticeID, ttl, expectedTopology)
+	if err == nil || errors.Is(err, database.ErrCleanupTopologyChanged) {
 		return
 	}
-	ctx := b.musicCommandContext()
-	if err := ctx.Err(); err != nil {
+	if ctx.Err() != nil || !b.musicNoticeTopologyMatches(ctx, guildID, channelID, expectedTopology) {
 		return
 	}
+	logger.Warn("Falling back to in-memory music URL notice delete for message %s in channel %s: %v", noticeID, channelID, err)
 	go func() {
 		if !b.waitForCleanupDelay(ctx, ttl) || ctx.Err() != nil {
+			return
+		}
+		if !b.musicNoticeTopologyMatches(ctx, guildID, channelID, expectedTopology) || ctx.Err() != nil {
 			return
 		}
 		b.deleteMusicNoticeMessage(guildID, channelID, noticeID)
 	}()
 }
 
-func (b *Bot) enqueueMusicNoticeExpiry(guildID, channelID, noticeID string, ttl time.Duration) bool {
+func (b *Bot) musicNoticeTopologyMatches(ctx context.Context, guildID, channelID string, expectedTopology database.CleanupTopologyVersion) bool {
+	if b.db == nil {
+		return true
+	}
+	current, active, err := b.db.ReadCleanupTopology(ctx, guildID, channelID)
+	if err != nil {
+		logger.Warn("Skipping in-memory music URL notice delete in channel %s: could not verify cleanup topology: %v", channelID, err)
+		return false
+	}
+	return active && current == expectedTopology
+}
+
+func (b *Bot) enqueueMusicNoticeExpiry(ctx context.Context, guildID, channelID, noticeID string, ttl time.Duration, expectedTopology database.CleanupTopologyVersion) error {
 	createdAt, err := messageSnowflakeTimestamp(noticeID)
 	if err != nil {
-		logger.Warn("Falling back to in-memory music URL notice delete for message %s in channel %s due to invalid snowflake timestamp: %v", noticeID, channelID, err)
-		return false
+		return fmt.Errorf("invalid snowflake timestamp: %w", err)
 	}
 	createdAt = normalizeTimestamp(createdAt)
 	expiresAt := createdAt.Add(ttl)
@@ -48,11 +67,7 @@ func (b *Bot) enqueueMusicNoticeExpiry(guildID, channelID, noticeID string, ttl 
 		AvailableAt:      expiresAt,
 		ConfigGeneration: 0,
 	}
-	if err := b.upsertMessageExpiry(expiry); err != nil {
-		logger.Warn("Falling back to in-memory music URL notice delete for message %s in channel %s after expiry enqueue failed: %v", noticeID, channelID, err)
-		return false
-	}
-	return true
+	return b.upsertMessageExpiry(ctx, expiry, expectedTopology)
 }
 
 func (b *Bot) deleteMusicNoticeMessage(guildID, channelID, noticeID string) {

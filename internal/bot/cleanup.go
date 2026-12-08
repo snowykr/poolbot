@@ -59,7 +59,8 @@ func (b *Bot) startInactiveCleanupRuntimeWithGenerationHintTarget(channel cleanu
 	}
 
 	parent := b.backgroundContext()
-	for parent.Err() == nil {
+	topology, open := b.captureCleanupTopology(taskKey)
+	for open && parent.Err() == nil && b.cleanupTopologyMatches(topology) {
 		currentTask := b.currentCleanupTask(taskKey)
 		config, matches, err := b.validateInactiveCleanupStartConfig(parent, channel.GuildID, channel.ID, interval, snapshotLastActivity)
 		if parent.Err() != nil {
@@ -97,6 +98,7 @@ func (b *Bot) startInactiveCleanupRuntimeWithGenerationHintTarget(channel cleanu
 			ctx, task, installed := b.installCleanupTaskConditionally(
 				b.backgroundContext(),
 				taskKey,
+				topology,
 				installMode,
 				expectedTask,
 				func(cancel context.CancelFunc) *CleanupTask {
@@ -133,6 +135,7 @@ func (b *Bot) startInactiveCleanupRuntimeWithGenerationHintTarget(channel cleanu
 		ctx, task, installed := b.installCleanupTaskConditionally(
 			b.backgroundContext(),
 			taskKey,
+			topology,
 			installMode,
 			currentTask,
 			func(cancel context.CancelFunc) *CleanupTask {
@@ -226,6 +229,7 @@ func (b *Bot) cleanupStopInProgress(taskKey string) bool {
 func (b *Bot) installCleanupTaskConditionally(
 	parent context.Context,
 	taskKey string,
+	topology cleanupTopologyWitness,
 	mode cleanupTaskInstallMode,
 	expectedTask *CleanupTask,
 	buildTask func(cancel context.CancelFunc) *CleanupTask,
@@ -238,7 +242,7 @@ func (b *Bot) installCleanupTaskConditionally(
 	b.cleanupTasksMux.Lock()
 	currentTask, exists := b.cleanupTasks[taskKey]
 	switch {
-	case ctx.Err() != nil:
+	case ctx.Err() != nil || !b.cleanupTopologyMatches(topology):
 		b.cleanupTasksMux.Unlock()
 		cancel()
 		return nil, nil, false
@@ -426,34 +430,68 @@ func (b *Bot) restartInactiveCleanupRuntimeIfCurrentTarget(channel cleanupChanne
 }
 
 func (b *Bot) restartInactiveCleanupRuntimeForPolicy(ctx context.Context, channel cleanupChannelTarget, interval int, lastActivity *time.Time, generation, policyRevision int64, expectedTask *CleanupTask) (bool, error) {
-	if ctx.Err() != nil || lastActivity == nil {
+	topology, open := b.captureCleanupTopology(channel.taskKey())
+	if !open {
 		return false, nil
 	}
-	config, matches, err := b.currentInactiveSnapshotConfigForPolicy(ctx, channel.GuildID, channel.ID, interval, lastActivity, generation, policyRevision)
+	validation := inactiveCleanupInstallValidation{ctx: ctx, topology: topology}
+	return b.restartInactiveCleanupRuntimeWithValidation(validation, channel, interval, lastActivity, generation, policyRevision, expectedTask)
+}
+
+func (b *Bot) restartInactiveCleanupRuntimeWithValidation(validation inactiveCleanupInstallValidation, channel cleanupChannelTarget, interval int, lastActivity *time.Time, generation, policyRevision int64, expectedTask *CleanupTask) (bool, error) {
+	if lastActivity == nil || !b.inactiveCleanupValidationCurrent(validation) {
+		return false, nil
+	}
+	config, matches, err := b.currentInactiveSnapshotConfigForPolicy(validation.ctx, channel.GuildID, channel.ID, interval, lastActivity, generation, policyRevision)
 	if err != nil {
 		return false, err
 	}
-	if ctx.Err() != nil || !matches || config.PermissionSuspendedAt != nil {
+	if !matches || config.PermissionSuspendedAt != nil {
 		return false, nil
 	}
-	return b.installInactiveCleanupRuntime(b.backgroundContext(), channel, config, expectedTask), nil
+	return b.installValidatedInactiveCleanupRuntime(b.backgroundContext(), validation, channel, config, expectedTask, false), nil
+}
+
+type inactiveCleanupInstallValidation struct {
+	ctx      context.Context
+	topology cleanupTopologyWitness
+	startup  *inactiveStartupRestoreAttempt
+}
+
+func (b *Bot) inactiveCleanupValidationCurrent(validation inactiveCleanupInstallValidation) bool {
+	b.cleanupTasksMux.RLock()
+	defer b.cleanupTasksMux.RUnlock()
+	return b.inactiveCleanupValidationCurrentLocked(validation)
+}
+
+func (b *Bot) inactiveCleanupValidationCurrentLocked(validation inactiveCleanupInstallValidation) bool {
+	return validation.ctx.Err() == nil && b.cleanupTopologyMatches(validation.topology) &&
+		(validation.startup == nil || b.isInactiveStartupRestoreCurrentLocked(validation.startup))
 }
 
 // installInactiveCleanupRuntime is the owner-local half of an exact policy read.
 // The caller must supply a freshly validated enabled inactive policy.
-func (b *Bot) installInactiveCleanupRuntime(parent context.Context, channel cleanupChannelTarget, config *models.Channel, expectedTask *CleanupTask) bool {
+func (b *Bot) installInactiveCleanupRuntime(parent context.Context, channel cleanupChannelTarget, config *models.Channel, expectedTask *CleanupTask, topology cleanupTopologyWitness) bool {
+	validation := inactiveCleanupInstallValidation{ctx: parent, topology: topology}
+	return b.installValidatedInactiveCleanupRuntime(parent, validation, channel, config, expectedTask, false)
+}
+
+// Separate validation authority from runtime lifetime: completing a startup
+// attempt must not cancel the runtime it installed.
+func (b *Bot) installValidatedInactiveCleanupRuntime(parent context.Context, validation inactiveCleanupInstallValidation, channel cleanupChannelTarget, config *models.Channel, expectedTask *CleanupTask, persistedArm bool) bool {
 	taskKey := channel.taskKey()
-	if config.LastActivity == nil {
+	if config.LastActivity == nil || validation.topology.scope != (cleanupTopologyScope{guildID: channel.GuildID, channelID: channel.ID}) {
 		return false
 	}
 	ctx, cancel := b.newInactiveCleanupTaskContext(parent)
 	task := newInactiveCleanupTaskFromConfig(channel.ID, config, cancel)
+	task.armedFromPersistedActivity = persistedArm
 	var displacedTask *CleanupTask
 
 	b.cleanupTasksMux.Lock()
 	currentTask, exists := b.cleanupTasks[taskKey]
 	switch {
-	case ctx.Err() != nil:
+	case ctx.Err() != nil || !b.inactiveCleanupValidationCurrentLocked(validation):
 		b.cleanupTasksMux.Unlock()
 		cancel()
 		return false
@@ -482,7 +520,7 @@ func (b *Bot) installInactiveCleanupRuntime(parent context.Context, channel clea
 	if b.afterConditionalCleanupTaskSetFn != nil {
 		b.afterConditionalCleanupTaskSetFn(taskKey, task)
 	}
-	if ctx.Err() != nil {
+	if ctx.Err() != nil || !b.inactiveCleanupValidationCurrentLocked(validation) {
 		if displacedTask != nil {
 			b.setCleanupTaskLocked(taskKey, displacedTask)
 		} else {
@@ -506,48 +544,23 @@ func (b *Bot) restoreInactiveCleanupRuntimeIfMissingTarget(parent context.Contex
 }
 
 func (b *Bot) restoreInactiveCleanupRuntimeIfMissingForPolicy(parent context.Context, channel cleanupChannelTarget, interval int, lastActivity *time.Time, generation, policyRevision int64) bool {
-	taskKey := channel.taskKey()
-	if parent.Err() != nil || lastActivity == nil {
+	topology, open := b.captureCleanupTopology(channel.taskKey())
+	if !open {
 		return false
 	}
-	config, matches, err := b.currentInactiveSnapshotConfigForPolicy(parent, channel.GuildID, channel.ID, interval, lastActivity, generation, policyRevision)
+	validation := inactiveCleanupInstallValidation{ctx: parent, topology: topology}
+	return b.restoreInactiveCleanupRuntimeIfMissingWithValidation(parent, validation, channel, interval, lastActivity, generation, policyRevision)
+}
+
+func (b *Bot) restoreInactiveCleanupRuntimeIfMissingWithValidation(parent context.Context, validation inactiveCleanupInstallValidation, channel cleanupChannelTarget, interval int, lastActivity *time.Time, generation, policyRevision int64) bool {
+	if lastActivity == nil || !b.inactiveCleanupValidationCurrent(validation) {
+		return false
+	}
+	config, matches, err := b.currentInactiveSnapshotConfigForPolicy(validation.ctx, channel.GuildID, channel.ID, interval, lastActivity, generation, policyRevision)
 	if err != nil || !matches || config.PermissionSuspendedAt != nil {
 		return false
 	}
-
-	ctx, cancel := b.newInactiveCleanupTaskContext(parent)
-	task := newInactiveCleanupTaskFromConfig(channel.ID, config, cancel)
-	task.armedFromPersistedActivity = true
-
-	b.cleanupTasksMux.Lock()
-	if ctx.Err() != nil {
-		b.cleanupTasksMux.Unlock()
-		cancel()
-		return false
-	}
-	if b.cleanupTaskStops != nil && b.cleanupTaskStops[taskKey] > 0 {
-		b.cleanupTasksMux.Unlock()
-		cancel()
-		return false
-	}
-	if _, exists := b.cleanupTasks[taskKey]; exists {
-		b.cleanupTasksMux.Unlock()
-		cancel()
-		return false
-	}
-	b.setCleanupTaskLocked(taskKey, task)
-	if b.afterConditionalCleanupTaskSetFn != nil {
-		b.afterConditionalCleanupTaskSetFn(taskKey, task)
-	}
-	if ctx.Err() != nil {
-		delete(b.cleanupTasks, taskKey)
-		b.cleanupTasksMux.Unlock()
-		cancel()
-		return false
-	}
-	b.cleanupTasksMux.Unlock()
-
-	return b.launchInactiveCleanupRuntimeTarget(ctx, channel, taskKey, task)
+	return b.installValidatedInactiveCleanupRuntime(parent, validation, channel, config, nil, true)
 }
 
 type inactiveCleanupRun struct {
@@ -1312,7 +1325,7 @@ func (b *Bot) removePersistedInvalidCleanupStopSnapshot(guildID, channelID strin
 		return false, nil
 	}
 
-	removed, err := b.removeChannelConfigIfGenerationMatches(guildID, channelID, snapshot.configGeneration)
+	removed, err := b.removeChannelConfigIfVersionMatches(guildID, channelID, snapshot.configGeneration, snapshot.policyRevision)
 	if err != nil {
 		return false, fmt.Errorf("failed to retire invalid cleanup config: %w", err)
 	}
@@ -1442,6 +1455,10 @@ func (b *Bot) stopCleanupTaskWithoutSnapshot(guildID, channelID, taskKey string,
 // Authorize one actual purge request, or reserve the same witness for SQL clear.
 // History eligibility and permission denial recording do not use this fence.
 func (b *Bot) authorizeInactiveCleanupDispatch(ctx context.Context, run inactiveCleanupRun, observed *models.Channel, finalizing bool) (*models.Channel, *inactiveActivityFinalization, error) {
+	topology, open := b.captureCleanupTopology(run.taskKey)
+	if !open {
+		return nil, nil, errInactiveCleanupActivityPending
+	}
 	stopSequence, current, err := b.inactiveCleanupRunOwner(ctx, run.taskKey, run.task)
 	if !current {
 		return nil, nil, err
@@ -1469,6 +1486,9 @@ func (b *Bot) authorizeInactiveCleanupDispatch(ctx context.Context, run inactive
 	// owner stable while checking the epoch (or installing the clear token).
 	b.cleanupTasksMux.RLock()
 	defer b.cleanupTasksMux.RUnlock()
+	if !b.cleanupTopologyMatches(topology) {
+		return nil, nil, errInactiveCleanupActivityPending
+	}
 	latestStopSequence, current, err := b.inactiveCleanupRunOwnerLocked(ctx, run.taskKey, run.task)
 	if !current {
 		return nil, nil, err

@@ -28,6 +28,9 @@ var ErrProbeTTSStateChanged = errors.New("probe TTS state changed concurrently")
 // ErrCleanupPermissionSuspended reports that a suspended policy must be resumed before replacement.
 var ErrCleanupPermissionSuspended = errors.New("cleanup permission is suspended")
 
+// ErrCleanupTopologyChanged reports that the expected cleanup scope is inactive or has changed.
+var ErrCleanupTopologyChanged = errors.New("cleanup topology changed")
+
 // CleanupPolicyCommitError reports an indeterminate commit of a cleanup policy mutation.
 // PolicyRevision identifies the attempted write, not proof that it committed.
 // An old or absent durable row does not prove rollback.
@@ -241,21 +244,52 @@ func (d *Database) UpsertChannelConfig(config *models.ChannelConfig) error {
 	return nil
 }
 
-// ReplaceChannelConfig replaces a channel cleanup configuration with normalized values.
+// ReplaceChannelConfig replaces a channel cleanup configuration with normalized values
+// only in the expected active topology lifetime.
 // An indeterminate commit of an enabled replacement returns a wrapped *CleanupPolicyCommitError.
-func (d *Database) ReplaceChannelConfig(ctx context.Context, config *models.ChannelConfig, now time.Time) error {
+func (d *Database) ReplaceChannelConfig(ctx context.Context, config *models.ChannelConfig, now time.Time, expectedTopology CleanupTopologyVersion) error {
 	if config == nil {
 		return fmt.Errorf("channel config is nil")
 	}
 
 	option := strings.TrimSpace(strings.ToLower(config.Option))
-	normalizedNow := normalizeLastActivityTimestamp(now)
-	tx, err := d.db.BeginTx(ctx, nil)
+	disable := !config.Enabled || option == "off"
+	var lastActivity *time.Time
+	if !disable {
+		switch option {
+		case "inactive":
+			if config.Interval <= 0 {
+				return fmt.Errorf("inactive cleanup interval must be greater than 0: %d", config.Interval)
+			}
+			normalizedNow := normalizeLastActivityTimestamp(now)
+			lastActivity = &normalizedNow
+		case "timer":
+			if config.Interval < models.TimerCleanupMinimumIntervalSeconds {
+				return fmt.Errorf("timer cleanup interval must be at least %d seconds: %d", models.TimerCleanupMinimumIntervalSeconds, config.Interval)
+			}
+			if config.Interval > models.TimerCleanupMaximumIntervalSeconds {
+				return fmt.Errorf("timer cleanup interval must be at most %d seconds: %d", models.TimerCleanupMaximumIntervalSeconds, config.Interval)
+			}
+		default:
+			return fmt.Errorf("unsupported channel config option: %q", config.Option)
+		}
+	}
+
+	tx, err := d.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
 	if err != nil {
 		return fmt.Errorf("begin channel config replacement: %w", err)
 	}
 	defer func() { _ = tx.Rollback() }()
-	if !config.Enabled || option == "off" {
+
+	current, active, err := lockCleanupTopology(ctx, tx, config.GuildID, config.ChannelID)
+	if err != nil {
+		return fmt.Errorf("fence channel config replacement: %w", err)
+	}
+	if !active || current != expectedTopology {
+		return ErrCleanupTopologyChanged
+	}
+
+	if disable {
 		if _, err := tx.ExecContext(ctx,
 			`DELETE FROM channels WHERE guild_id = $1 AND channel_id = $2`,
 			config.GuildID,
@@ -265,25 +299,6 @@ func (d *Database) ReplaceChannelConfig(ctx context.Context, config *models.Chan
 		}
 
 		return tx.Commit()
-	}
-
-	var lastActivity *time.Time
-	switch option {
-	case "inactive":
-		if config.Interval <= 0 {
-			return fmt.Errorf("inactive cleanup interval must be greater than 0: %d", config.Interval)
-		}
-		lastActivity = &normalizedNow
-	case "timer":
-		if config.Interval < models.TimerCleanupMinimumIntervalSeconds {
-			return fmt.Errorf("timer cleanup interval must be at least %d seconds: %d", models.TimerCleanupMinimumIntervalSeconds, config.Interval)
-		}
-		if config.Interval > models.TimerCleanupMaximumIntervalSeconds {
-			return fmt.Errorf("timer cleanup interval must be at most %d seconds: %d", models.TimerCleanupMaximumIntervalSeconds, config.Interval)
-		}
-		lastActivity = nil
-	default:
-		return fmt.Errorf("unsupported channel config option: %q", config.Option)
 	}
 
 	query := `
@@ -328,9 +343,10 @@ func (d *Database) ReplaceChannelConfig(ctx context.Context, config *models.Chan
 	return nil
 }
 
-// ReplaceTimerConfigAndRequeueMessageExpiries atomically persists a timer config update and requeues active expiry rows.
+// ReplaceTimerConfigAndRequeueMessageExpiries atomically persists a timer config update and requeues active expiry rows
+// only in the expected active topology lifetime.
 // An indeterminate commit returns a wrapped *CleanupPolicyCommitError.
-func (d *Database) ReplaceTimerConfigAndRequeueMessageExpiries(ctx context.Context, config *models.ChannelConfig) error {
+func (d *Database) ReplaceTimerConfigAndRequeueMessageExpiries(ctx context.Context, config *models.ChannelConfig, expectedTopology CleanupTopologyVersion) error {
 	if config == nil {
 		return fmt.Errorf("channel config is nil")
 	}
@@ -345,7 +361,7 @@ func (d *Database) ReplaceTimerConfigAndRequeueMessageExpiries(ctx context.Conte
 		return fmt.Errorf("timer cleanup interval must be at most %d seconds: %d", models.TimerCleanupMaximumIntervalSeconds, config.Interval)
 	}
 
-	tx, err := d.db.BeginTx(ctx, nil)
+	tx, err := d.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
 	if err != nil {
 		return fmt.Errorf("failed to begin atomic timer config requeue transaction: %w", err)
 	}
@@ -355,6 +371,14 @@ func (d *Database) ReplaceTimerConfigAndRequeueMessageExpiries(ctx context.Conte
 			_ = tx.Rollback()
 		}
 	}()
+
+	current, active, err := lockCleanupTopology(ctx, tx, config.GuildID, config.ChannelID)
+	if err != nil {
+		return fmt.Errorf("fence atomic timer config requeue: %w", err)
+	}
+	if !active || current != expectedTopology {
+		return ErrCleanupTopologyChanged
+	}
 
 	query := `
 		INSERT INTO channels (guild_id, channel_id, enabled, option, interval, last_activity)
@@ -1452,20 +1476,20 @@ func (d *Database) RemoveChannelConfigIfMatches(guildID, channelID, expectedMode
 	return rowsAffected > 0, nil
 }
 
-// RemoveChannelConfigIfGenerationMatches deletes an enabled config only when the current row generation still matches.
-func (d *Database) RemoveChannelConfigIfGenerationMatches(guildID, channelID string, expectedConfigGeneration int64) (bool, error) {
-	if expectedConfigGeneration < 1 {
-		expectedConfigGeneration = 1
+// RemoveChannelConfigIfVersionMatches deletes only the enabled config with the exact
+// work generation and durable policy revision. An absent revision never matches.
+func (d *Database) RemoveChannelConfigIfVersionMatches(guildID, channelID string, expectedConfigGeneration, expectedPolicyRevision int64) (bool, error) {
+	if expectedPolicyRevision <= 0 {
+		return false, nil
 	}
 
-	result, err := d.db.Exec(
-		`DELETE FROM channels WHERE guild_id = $1 AND channel_id = $2 AND enabled = true AND config_generation = $3`,
-		guildID,
-		channelID,
-		expectedConfigGeneration,
-	)
+	result, err := d.db.Exec(`
+		DELETE FROM channels
+		WHERE guild_id = $1 AND channel_id = $2 AND enabled = true
+		  AND config_generation = $3 AND policy_revision = $4
+	`, guildID, channelID, expectedConfigGeneration, expectedPolicyRevision)
 	if err != nil {
-		return false, fmt.Errorf("failed to conditionally remove channel config by generation: %w", err)
+		return false, fmt.Errorf("failed to conditionally remove channel config by version: %w", err)
 	}
 
 	rowsAffected, err := result.RowsAffected()
@@ -1521,10 +1545,24 @@ func (d *Database) GetAllEnabledChannels(ctx context.Context) ([]*models.Channel
 	return channels, nil
 }
 
-// UpsertMessageExpiry inserts or replaces the stored expiry schedule for a message.
-func (d *Database) UpsertMessageExpiry(expiry *models.MessageExpiry) error {
+// UpsertMessageExpiry inserts or replaces a message expiry only in the expected active topology.
+func (d *Database) UpsertMessageExpiry(ctx context.Context, expiry *models.MessageExpiry, expectedTopology CleanupTopologyVersion) error {
 	if expiry == nil {
 		return fmt.Errorf("message expiry is nil")
+	}
+
+	tx, err := d.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
+	if err != nil {
+		return fmt.Errorf("begin message expiry upsert: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	current, active, err := lockCleanupTopology(ctx, tx, expiry.GuildID, expiry.ChannelID)
+	if err != nil {
+		return fmt.Errorf("fence message expiry upsert: %w", err)
+	}
+	if !active || current != expectedTopology {
+		return ErrCleanupTopologyChanged
 	}
 
 	query := `
@@ -1564,7 +1602,9 @@ func (d *Database) UpsertMessageExpiry(expiry *models.MessageExpiry) error {
 		RETURNING id, guild_id, channel_id, message_id, source, created_at, expires_at, available_at, config_generation, attempts, state, lease_token, lease_until, worker_id, last_error, inserted_at, updated_at
 	`
 
-	if err := scanMessageExpiry(d.db.QueryRow(
+	var stored models.MessageExpiry
+	if err := scanMessageExpiry(tx.QueryRowContext(
+		ctx,
 		query,
 		expiry.GuildID,
 		expiry.ChannelID,
@@ -1574,10 +1614,13 @@ func (d *Database) UpsertMessageExpiry(expiry *models.MessageExpiry) error {
 		expiry.ExpiresAt,
 		expiry.AvailableAt,
 		expiry.ConfigGeneration,
-	), expiry); err != nil {
+	), &stored); err != nil {
 		return fmt.Errorf("failed to upsert message expiry: %w", err)
 	}
-
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit message expiry upsert: %w", err)
+	}
+	*expiry = stored
 	return nil
 }
 

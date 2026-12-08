@@ -8,6 +8,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"poolbot/internal/database"
 	"poolbot/internal/logger"
 	"poolbot/internal/models"
 	"poolbot/internal/music"
@@ -243,6 +244,20 @@ func (b *Bot) sendMusicFailureChannelNotice(guildID, channelID, userID string, s
 	if runtime == nil {
 		return errMusicFailureNoticeRuntimeUnavailable
 	}
+	ctx := b.musicCommandContext()
+	guildID = strings.TrimSpace(guildID)
+	channelID = strings.TrimSpace(channelID)
+	var expectedTopology database.CleanupTopologyVersion
+	if b.db != nil {
+		version, active, err := b.db.ReadCleanupTopology(ctx, guildID, channelID)
+		if err != nil {
+			return err
+		}
+		if !active {
+			return database.ErrCleanupTopologyChanged
+		}
+		expectedTopology = version
+	}
 	noticeSpec := spec.toDiscordMessageSpec()
 	noticeSpec.Content = requesterMention(userID, "")
 	noticeSpec.Ephemeral = false
@@ -251,7 +266,7 @@ func (b *Bot) sendMusicFailureChannelNotice(guildID, channelID, userID string, s
 		return err
 	}
 	if hasMessage(notice) {
-		b.scheduleMusicNoticeDelete(guildID, channelID, notice.ID, musicURLIngressNoticeTTL)
+		b.scheduleMusicNoticeDelete(ctx, guildID, channelID, notice.ID, musicURLIngressNoticeTTL, expectedTopology)
 	}
 	return nil
 }

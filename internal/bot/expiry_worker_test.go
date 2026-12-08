@@ -1811,6 +1811,225 @@ func TestExpiryWorkerSkipsNoticeAfterSecondLeasePreflight(t *testing.T) {
 	}
 }
 
+func TestExpiryWorkerRetriesNoticeDispatchAuthorizationErrors(t *testing.T) {
+	// A local authorization error is retryable even if it wraps an error that
+	// would otherwise prove the message gone or suggest a Discord retry delay.
+	restErr := disgoRESTError(http.StatusNotFound, discordErrCodeUnknownMessage, "Unknown Message")
+	restErr.Response.Header.Set("Retry-After", "120")
+	authorizeErr := fmt.Errorf("notice authorization query failed: %w", restErr)
+	releaseErr := errors.New("notice retry release failed")
+	for _, tt := range []struct {
+		name         string
+		releaseErr   error
+		cancelWorker bool
+	}{
+		{name: "releases the original lease with backoff"},
+		{name: "reports authorization and release errors", releaseErr: releaseErr},
+		{name: "does not release after worker cancellation", cancelWorker: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			b := &Bot{}
+			const lease = "notice-lease"
+			leaseToken := lease
+			notice := &models.MessageExpiry{ID: 1, GuildID: "321", ChannelID: "400", MessageID: "550", Source: models.MessageExpirySourceMusicURLNotice, Attempts: 2, LeaseToken: &leaseToken}
+			limiter := &cleanupPolicyReadRateLimiter{RateLimiter: disgorest.NewRateLimiter()}
+			authorizations, releases := 0, 0
+			requireOriginalClaim := func(rows []*models.MessageExpiry) {
+				t.Helper()
+				if len(rows) != 1 || rows[0] != notice || rows[0].LeaseToken == nil || *rows[0].LeaseToken != lease {
+					t.Fatalf("expected exact original notice row and token, got %v", rows)
+				}
+			}
+			b.authorizeClaimedMessageExpiriesForDeleteFn = func(authCtx context.Context, rows []*models.MessageExpiry) ([]*models.MessageExpiry, error) {
+				requireOriginalClaim(rows)
+				authorizations++
+				if authorizations == 1 {
+					if limiter.locked || authCtx != ctx {
+						t.Fatal("preliminary authorization must run before the rate wait with the worker context")
+					}
+					authorized := *notice
+					authorized.State = models.MessageExpiryStateDeleting
+					return []*models.MessageExpiry{&authorized}, nil
+				}
+				if deadline, ok := authCtx.Deadline(); authorizations != 2 || !limiter.locked || authCtx == ctx || !ok || time.Until(deadline) > musicNoticeRESTTimeout {
+					t.Fatal("dispatch recheck must run after the rate wait with the bounded request context")
+				}
+				if tt.cancelWorker {
+					cancel()
+				}
+				return nil, authorizeErr
+			}
+			transport := cleanupProofTransport(func(req *http.Request) (*http.Response, error) {
+				t.Fatalf("failed local recheck must prevent dispatch: %s %s", req.Method, req.URL.Path)
+				return nil, nil
+			})
+			b.runtime = newDisgoRuntime(&disgobot.Client{Rest: disgorest.New(disgorest.NewClient("test-token",
+				disgorest.WithURL("https://expiry-worker.invalid"), disgorest.WithRateLimiter(limiter),
+				disgorest.WithHTTPClient(&http.Client{Transport: transport})))})
+			b.releaseClaimedMessageExpiriesFn = func(releaseCtx context.Context, rows []*models.MessageExpiry, delay time.Duration, reason string) (int64, error) {
+				requireOriginalClaim(rows)
+				releases++
+				if limiter.locked || releaseCtx != ctx || releaseCtx.Err() != nil || delay != 2*ExpiryRetryInitialDelay || reason != "delete_authorization_failed" {
+					t.Fatalf("retry settlement uses worker context=%t, ctx err=%v, limiter locked=%t, delay=%v, reason=%q",
+						releaseCtx == ctx, releaseCtx.Err(), limiter.locked, delay, reason)
+				}
+				if tt.releaseErr != nil {
+					return 0, tt.releaseErr
+				}
+				return 1, nil
+			}
+			b.deleteClaimedMessageExpiriesFn = func(context.Context, []*models.MessageExpiry) (int64, error) {
+				t.Fatal("local recheck error must not finalize the notice")
+				return 0, nil
+			}
+			b.markClaimedMessageExpiriesFailedFn = func(context.Context, []*models.MessageExpiry, string) (int64, error) {
+				t.Fatal("local recheck error must not permanently fail the notice")
+				return 0, nil
+			}
+
+			wantReleases, wantErr := 1, authorizeErr
+			if tt.cancelWorker {
+				wantReleases, wantErr = 0, context.Canceled
+			}
+			err := b.processClaimedMessageExpiries(ctx, []*models.MessageExpiry{notice})
+			if !errors.Is(err, wantErr) || (tt.releaseErr != nil && !errors.Is(err, tt.releaseErr)) {
+				t.Fatalf("worker error = %v, want %v and any release error %v", err, wantErr, tt.releaseErr)
+			}
+			if authorizations != 2 || releases != wantReleases {
+				t.Fatalf("authorization calls = %d, releases = %d; want 2 and %d", authorizations, releases, wantReleases)
+			}
+		})
+	}
+}
+
+func TestExpiryWorkerFencesNoticeDispatchThroughRetirementRetry(t *testing.T) {
+	for _, retry := range []bool{false, true} {
+		name := "first dispatch"
+		retireAt := 2
+		if retry {
+			name = "429 retry"
+			retireAt = 3
+		}
+		t.Run(name, func(t *testing.T) {
+			b := newTestBot()
+			now := time.Date(2026, time.November, 25, 12, 0, 0, 0, time.UTC)
+			scope := cleanupTopologyScope{guildID: "321"}
+			inbox := &b.cleanupTopology.inbox
+			retryAt := now.Add(time.Minute)
+			oldLease, independentLease, freshLease := "old", "independent", "fresh"
+			old := &models.MessageExpiry{ID: 1, GuildID: scope.guildID, ChannelID: "400", MessageID: "550", Source: models.MessageExpirySourceMusicURLNotice, LeaseToken: &oldLease}
+			independent := &models.MessageExpiry{ID: 2, GuildID: "322", ChannelID: "401", MessageID: "551", Source: models.MessageExpirySourceMusicURLNotice, LeaseToken: &independentLease}
+			fresh := &models.MessageExpiry{ID: 3, GuildID: old.GuildID, ChannelID: old.ChannelID, MessageID: "552", Source: models.MessageExpirySourceMusicURLNotice, LeaseToken: &freshLease}
+			limiter := &cleanupPolicyReadRateLimiter{RateLimiter: disgorest.NewRateLimiter()}
+			checks := map[int64]int{}
+			var leave *cleanupTopologyReceipt
+			b.authorizeClaimedMessageExpiriesForDeleteFn = func(_ context.Context, rows []*models.MessageExpiry) ([]*models.MessageExpiry, error) {
+				if len(rows) != 1 || (rows[0] != old && rows[0] != independent && rows[0] != fresh) {
+					t.Fatalf("authorization = %v, want one exact notice lease", rows)
+				}
+				row := rows[0]
+				checks[row.ID]++
+				if limiter.locked != (checks[row.ID] > 1) {
+					t.Fatalf("notice %d authorization %d: limiter locked = %t", row.ID, checks[row.ID], limiter.locked)
+				}
+				if row == old && checks[old.ID] == retireAt {
+					if !b.publishCleanupTopology(scope, true) || !b.publishCleanupTopology(scope, false) {
+						t.Fatal("leave or rejoin was not published during notice authorization")
+					}
+					leave = requireCleanupTopologyHead(t, inbox, now, scope, true)
+					// Model a rolled-back SQL sweep; authorization still sees the old row.
+					b.settleCleanupTopologyReceipt(leave, retryAt)
+				}
+				return rows, nil
+			}
+
+			var requests []string
+			transport := cleanupProofTransport(func(req *http.Request) (*http.Response, error) {
+				if req.Method != http.MethodDelete || !limiter.locked {
+					t.Fatalf("request = %s %s, expected a guarded singleton DELETE", req.Method, req.URL.Path)
+				}
+				requests = append(requests, req.URL.Path)
+				status, body := http.StatusNoContent, ""
+				header := make(http.Header)
+				if retry && len(requests) == 1 {
+					status, body = http.StatusTooManyRequests, `{}`
+					header.Set("X-RateLimit-Bucket", "test-bucket")
+					header.Set("Retry-After", "0")
+					header.Set("Via", "1.1 discord")
+				}
+				return &http.Response{StatusCode: status, Header: header, Body: io.NopCloser(strings.NewReader(body))}, nil
+			})
+			b.runtime = newDisgoRuntime(&disgobot.Client{Rest: disgorest.New(disgorest.NewClient("test-token",
+				disgorest.WithURL("https://expiry-worker.invalid"), disgorest.WithRateLimiter(limiter),
+				disgorest.WithHTTPClient(&http.Client{Transport: transport})))})
+			var finalized []int64
+			b.deleteClaimedMessageExpiriesFn = func(_ context.Context, rows []*models.MessageExpiry) (int64, error) {
+				if len(rows) != 1 || (rows[0] != independent && rows[0] != fresh) {
+					t.Fatalf("unexpected expiry finalization: %v", rows)
+				}
+				finalized = append(finalized, rows[0].ID)
+				return 1, nil
+			}
+			b.releaseClaimedMessageExpiriesFn = func(context.Context, []*models.MessageExpiry, time.Duration, string) (int64, error) {
+				t.Fatal("a topology refusal is not a Discord retry result")
+				return 0, nil
+			}
+			b.markClaimedMessageExpiriesFailedFn = func(context.Context, []*models.MessageExpiry, string) (int64, error) {
+				t.Fatal("a topology refusal must not fail an expiry")
+				return 0, nil
+			}
+			b.recordCleanupPermissionDenialFn = func(context.Context, string, string, int64, int, time.Time) (*models.Channel, error) {
+				t.Fatal("a topology refusal must not consume a permission denial")
+				return nil, nil
+			}
+			b.getChannelConfigFn = func(string, string) (*models.Channel, error) {
+				t.Fatal("a fenced timer must not read the config left by the rolled-back sweep")
+				return nil, nil
+			}
+			process := func(rows ...*models.MessageExpiry) {
+				t.Helper()
+				if err := b.processClaimedMessageExpiries(t.Context(), rows); err != nil {
+					t.Fatal(err)
+				}
+			}
+			process(old, independent)
+			want := []string{"/channels/401/messages/551"}
+			if retry {
+				want = append([]string{"/channels/400/messages/550"}, want...)
+			}
+			if leave == nil || checks[old.ID] != retireAt || checks[independent.ID] != 2 || !slices.Equal(requests, want) || !slices.Equal(finalized, []int64{independent.ID}) {
+				t.Fatalf("after publication: checks=%v requests=%v finalized=%v, want requests=%v and only independent finalization", checks, requests, finalized, want)
+			}
+
+			// A physical rejoin does not unblock old timer or notice work while the
+			// SQL retirement still needs to retry or its activation remains queued.
+			timer := *old
+			timer.ID = 4
+			timer.Source = models.MessageExpirySourceUserMessage
+			process(old, &timer)
+			if receipt, next := inbox.claim(now); receipt != nil || !next.Equal(retryAt) {
+				t.Fatalf("before retry: receipt=%v, next=%v; want pending leave until %v", receipt, next, retryAt)
+			}
+			if got := requireCleanupTopologyHead(t, inbox, retryAt, scope, true); got != leave {
+				t.Fatal("rejoin bypassed the pending leave")
+			}
+			b.settleCleanupTopologyReceipt(leave, time.Time{})
+			process(old, &timer)
+			if checks[old.ID] != retireAt || !slices.Equal(requests, want) {
+				t.Fatalf("old expiry dispatched before activation: checks=%v requests=%v", checks, requests)
+			}
+			b.settleCleanupTopologyReceipt(requireCleanupTopologyHead(t, inbox, retryAt, scope, false), time.Time{})
+			process(fresh)
+			want = append(want, "/channels/400/messages/552")
+			if checks[fresh.ID] != 2 || !slices.Equal(requests, want) || !slices.Equal(finalized, []int64{independent.ID, fresh.ID}) {
+				t.Fatalf("after activation: checks=%v requests=%v finalized=%v, want requests=%v and both current expiries finalized", checks, requests, finalized, want)
+			}
+		})
+	}
+}
+
 func TestExpiryWorkerSettlesLateNoticeResponsesWithOriginalLease(t *testing.T) {
 	for _, tc := range []struct {
 		name string
@@ -1909,6 +2128,9 @@ func TestExpiryWorkerReauthorizesExactTimerDeletesAfterDisgoWait(t *testing.T) {
 		{name: "same generation policy replacement", changeOnWait: 1, change: "replace", wantWaits: 1, wantReleased: []int64{1, 2}},
 		{name: "part of bulk lost ownership", changeOnWait: 1, change: "retoken", wantWaits: 1, wantReleased: []int64{1, 2}},
 		{name: "same sized authorization for wrong IDs", changeOnWait: 1, change: "wrong set", wantWaits: 1, wantReleased: []int64{1, 2}},
+		{name: "channel retirement during bulk authorization", changeOnWait: 1, change: "delete channel", wantWaits: 1, wantReleased: []int64{1, 2}},
+		{name: "leave and settled rejoin during bulk retry authorization", changeOnWait: 2, change: "reopen", rateLimitSend: 1, wantWaits: 2,
+			wantRequests: []string{bulk}, wantReleased: []int64{1, 2}},
 		{name: "missing authorizer cannot send", change: "no authorizer", wantWaits: 1, wantReleased: []int64{1, 2}, wantRetryDelay: computeExpiryRetryDelay(2)},
 		{name: "bulk success then singleton retry refused", changeOnWait: 3, change: "suspend", mixed: true, rateLimitSend: 2, wantWaits: 3,
 			wantRequests: []string{bulk, firstSingle}, wantFinalized: []int64{1, 2}, wantReleased: []int64{3, 4}},
@@ -1989,6 +2211,19 @@ func TestExpiryWorkerReauthorizesExactTimerDeletesAfterDisgoWait(t *testing.T) {
 						return nil, storeErr
 					case "wrong set":
 						return []*models.MessageExpiry{rows[0], rows[0]}, nil
+					case "delete channel":
+						if !b.publishCleanupTopology(cleanupTopologyScope{guildID: policy.GuildID, channelID: policy.ChannelID}, true) {
+							t.Fatal("channel retirement was not published during authorization")
+						}
+					case "reopen":
+						scope := cleanupTopologyScope{guildID: policy.GuildID}
+						if !b.publishCleanupTopology(scope, true) || !b.publishCleanupTopology(scope, false) {
+							t.Fatal("leave or rejoin was not published during authorization")
+						}
+						inbox := &b.cleanupTopology.inbox
+						b.settleCleanupTopologyReceipt(requireCleanupTopologyHead(t, inbox, now, scope, true), time.Time{})
+						b.settleCleanupTopologyReceipt(requireCleanupTopologyHead(t, inbox, now, scope, false), time.Time{})
+						requireOpenCleanupTopology(t, b, policy.GuildID+":"+policy.ChannelID)
 					}
 				}
 				if revision != live.PolicyRevision || live.PermissionSuspendedAt != nil || (live.DeniedRetryAt != nil && live.DeniedRetryAt.After(now)) {

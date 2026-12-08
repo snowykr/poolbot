@@ -19,6 +19,7 @@ import (
 	disgodiscord "github.com/disgoorg/disgo/discord"
 	disgorest "github.com/disgoorg/disgo/rest"
 
+	"poolbot/internal/database"
 	"poolbot/internal/models"
 )
 
@@ -64,7 +65,10 @@ type lostNoticeResponseStore struct {
 	intent *models.MusicNoticeIntent
 }
 
-func (s lostNoticeResponseStore) ArmMusicNoticeIntent(_ context.Context, guild, channel, bot, marker string, generation int64) (bool, error) {
+func (s lostNoticeResponseStore) ArmMusicNoticeIntent(_ context.Context, guild, channel, bot, marker string, generation int64, topologyVersion database.CleanupTopologyVersion) (bool, error) {
+	if topologyVersion != s.topologyVersion {
+		return false, nil
+	}
 	*s.intent = models.MusicNoticeIntent{GuildID: guild, ChannelID: channel, BotUserID: bot, Marker: marker, ConfigGeneration: generation, Attempts: 1}
 	return true, nil
 }
@@ -74,7 +78,10 @@ func TestDisgoMarkedMusicNoticeAcceptedBeforeLossIsRecoveredAfterRestart(t *test
 	created := time.Date(2026, time.November, 22, 12, 0, 0, 0, time.UTC)
 	id := snowflakeID(created)
 	var intent models.MusicNoticeIntent
-	store := lostNoticeResponseStore{intent: &intent, recoveryTestStore: recoveryTestStore{t: t}}
+	store := lostNoticeResponseStore{
+		recoveryTestStore: recoveryTestStore{t: t, guildID: guild, topologyVersion: database.CleanupTopologyVersion{Guild: 2}},
+		intent:            &intent,
+	}
 	var acceptedContent string
 	posts := 0
 	initial := newTestBot()
@@ -98,6 +105,7 @@ func TestDisgoMarkedMusicNoticeAcceptedBeforeLossIsRecoveredAfterRestart(t *test
 				t.Fatal("outgoing notice did not carry its durably scoped marker in content")
 			}
 			acceptedContent = body.Content
+			settleMusicNoticeTestTopology(t, initial, guild, true)
 			return nil, syscall.ECONNRESET
 		default:
 			t.Fatalf("unexpected initial method %s", request.Method)
@@ -105,16 +113,21 @@ func TestDisgoMarkedMusicNoticeAcceptedBeforeLossIsRecoveredAfterRestart(t *test
 		}
 	})
 	spec := newCommandEmbedMessageSpec("오류", "음악 재생에 실패했습니다.", musicCommandErrorColor, false)
-	if err := initial.sendDurableMusicPanelFailureNotice(t.Context(), guild, channel, requester, 2, spec); err == nil || posts != 1 || acceptedContent == "" || intent.Marker == "" {
+	if err := initial.sendDurableMusicPanelFailureNotice(t.Context(), guild, channel, requester, 2, spec); err != errMusicNoticeDiscordRequest || posts != 1 || acceptedContent == "" || intent.Marker == "" {
 		t.Fatalf("lost-response result: err=%v posts=%d accepted=%v armed=%v", err, posts, acceptedContent != "", intent.Marker != "")
 	}
 	initial.Stop()
 
-	intent.LeaseToken = "recovery-token"
-	store.claim = func(context.Context) (*models.MusicNoticeIntent, error) { return &intent, nil }
+	intent.LeaseToken = "first-recovery-token"
+	store.topologyVersion = database.CleanupTopologyVersion{Guild: 3}
+	var claims, reads int
+	store.claim = func(context.Context) (*models.MusicNoticeIntent, error) {
+		claims++
+		return &intent, nil
+	}
 	var promotedID string
 	store.promote = func(_ context.Context, marker, token, messageID string, noticedAt, expiresAt time.Time) (bool, error) {
-		if marker != intent.Marker || token != intent.LeaseToken || messageID != id || !noticedAt.Equal(created) || !expiresAt.Equal(created.Add(time.Minute)) {
+		if claims != 2 || marker != intent.Marker || token != "fresh-recovery-token" || messageID != id || !noticedAt.Equal(created) || !expiresAt.Equal(created.Add(time.Minute)) {
 			t.Fatalf("recovered wrong notice or TTL: %s %v %v", messageID, noticedAt, expiresAt)
 		}
 		promotedID = messageID
@@ -122,10 +135,18 @@ func TestDisgoMarkedMusicNoticeAcceptedBeforeLossIsRecoveredAfterRestart(t *test
 	}
 	restarted := newTestBot()
 	defer restarted.Stop()
-	restarted.musicNoticeIntentStoreOverride = store
+	restarted.musicNoticeIntentStoreOverride = &store
 	restarted.runtime = musicNoticeTestRuntime(func(request *http.Request) (*http.Response, error) {
+		reads++
 		if request.Method != http.MethodGet || request.URL.Path != "/channels/"+channel+"/messages" {
 			t.Fatalf("restart must only look up original channel, got %s %s", request.Method, request.URL.Path)
+		}
+		if reads == 1 {
+			// The authorized GET finished after leave publication, before either
+			// the durable sweep or a new activation could settle.
+			if !restarted.publishCleanupTopology(cleanupTopologyScope{guildID: guild}, true) {
+				t.Fatal("failed to publish leave during recovery GET")
+			}
 		}
 		// History omits the accepted notice's embed after moderator suppression.
 		accepted := musicNoticeTestMessage(id, channel, "7001", acceptedContent)
@@ -133,8 +154,28 @@ func TestDisgoMarkedMusicNoticeAcceptedBeforeLossIsRecoveredAfterRestart(t *test
 		return musicNoticeTestResponse(http.StatusOK, "["+decoy+","+accepted+"]")
 	})
 	restarted.recoverMusicNoticePage(t.Context())
-	if promotedID != id || posts != 1 {
-		t.Fatalf("post-restart expiry ID=%q posts=%d, want exact accepted notice and only the original send", promotedID, posts)
+	scope := cleanupTopologyScope{guildID: guild}
+	if !restarted.publishCleanupTopology(scope, false) {
+		t.Fatal("failed to publish rejoin")
+	}
+	restarted.recoverMusicNoticePage(t.Context())
+	if claims != 0 || reads != 0 {
+		t.Fatalf("claims=%d reads=%d before settled activation, want none", claims, reads)
+	}
+	settleMusicNoticeTestReceipt(t, restarted, scope, false)
+	restarted.recoverMusicNoticePage(t.Context())
+	restarted.recoverMusicNoticePage(t.Context())
+	if claims != 1 || reads != 1 || promotedID != "" {
+		t.Fatalf("stale reconciliation: claims=%d reads=%d promotion=%q, want one claim and read with no promotion", claims, reads, promotedID)
+	}
+
+	settleMusicNoticeTestReceipt(t, restarted, scope, true)
+	settleMusicNoticeTestTopology(t, restarted, guild, false)
+	intent.LeaseToken = "fresh-recovery-token"
+	store.topologyVersion = database.CleanupTopologyVersion{Guild: 4}
+	restarted.recoverMusicNoticePage(t.Context())
+	if promotedID != id || posts != 1 || claims != 2 || reads != 2 {
+		t.Fatalf("post-rejoin expiry ID=%q posts=%d claims=%d reads=%d, want exact accepted notice, two GETs and only the original send", promotedID, posts, claims, reads)
 	}
 }
 
@@ -153,7 +194,12 @@ func TestDisgoMarkedMusicNoticeDeleteStopsWithOwnerContext(t *testing.T) {
 		cancel()
 		return nil, request.Context().Err()
 	})
-	if err := runtime.DeleteMusicNotice(ctx, "6001", "8003"); !errors.Is(err, context.Canceled) || calls != 1 {
+	b := newTestBot()
+	defer b.Stop()
+	b.runtime = runtime
+	lease := "notice-lease"
+	target := newClaimedMessageExpiryTarget(&models.MessageExpiry{ID: 1, GuildID: "5001", ChannelID: "6001", MessageID: "8003", Source: models.MessageExpirySourceMusicURLNotice, LeaseToken: &lease})
+	if err := b.deleteClaimedMusicNotice(ctx, target); !errors.Is(err, context.Canceled) || calls != 1 {
 		t.Fatalf("cancel returned %v after %d calls", err, calls)
 	}
 }
@@ -213,11 +259,11 @@ func TestDisgoMarkedMusicNoticeRoundTripsRequesterOnlyWireBody(t *testing.T) {
 			return nil, nil
 		}
 	})
-	messageID, err := r.CreateMarkedMusicNotice(context.Background(), channel, requester, spec, testMusicNoticeMarker)
+	messageID, err := r.CreateMarkedMusicNotice(context.Background(), channel, requester, spec, testMusicNoticeMarker, func() bool { return true })
 	if err != nil || messageID != id {
 		t.Fatalf("create returned %q, %v", messageID, err)
 	}
-	matched, next, err := r.ReadMarkedMusicNoticePage(context.Background(), channel, "7001", testMusicNoticeMarker, "")
+	matched, next, err := r.ReadMarkedMusicNoticePage(context.Background(), channel, "7001", testMusicNoticeMarker, "", func() bool { return true })
 	if err != nil || matched != id || next != "" || !reflect.DeepEqual(calls, []string{http.MethodPost, http.MethodGet}) {
 		t.Fatalf("history returned (%q, %q, %v) after requests %v", matched, next, err, calls)
 	}
@@ -272,7 +318,7 @@ func TestDisgoMarkedMusicNoticeHistoryRejectsFalseMatches(t *testing.T) {
 				}
 				return musicNoticeTestResponse(http.StatusOK, "["+tc.row+","+older+"]")
 			})
-			matched, next, err := r.ReadMarkedMusicNoticePage(context.Background(), channel, author, testMusicNoticeMarker, "")
+			matched, next, err := r.ReadMarkedMusicNoticePage(context.Background(), channel, author, testMusicNoticeMarker, "", func() bool { return true })
 			if err != nil || matched != "" || next != "103" {
 				t.Fatalf("history returned (%q, %q, %v)", matched, next, err)
 			}
@@ -284,7 +330,7 @@ func TestDisgoMarkedMusicNoticeHistoryRejectsFalseMatches(t *testing.T) {
 			second := musicNoticeTestMessage(secondID, channel, author, testMusicNoticeContent)
 			return musicNoticeTestResponse(http.StatusOK, "["+valid+","+second+"]")
 		})
-		matched, next, err := r.ReadMarkedMusicNoticePage(context.Background(), channel, author, testMusicNoticeMarker, "")
+		matched, next, err := r.ReadMarkedMusicNoticePage(context.Background(), channel, author, testMusicNoticeMarker, "", func() bool { return true })
 		if !errors.Is(err, errMusicNoticeDiscordResponse) || matched != "" || next != "" {
 			t.Fatalf("ambiguous matching page returned (%q, %q, %v)", matched, next, err)
 		}
@@ -321,7 +367,7 @@ func TestDisgoMarkedMusicNoticeHistoryUsesExactSnowflakeCursor(t *testing.T) {
 			}
 			return musicNoticeTestResponse(http.StatusOK, page.body)
 		})
-		matched, next, err := r.ReadMarkedMusicNoticePage(context.Background(), channel, author, testMusicNoticeMarker, page.before)
+		matched, next, err := r.ReadMarkedMusicNoticePage(context.Background(), channel, author, testMusicNoticeMarker, page.before, func() bool { return true })
 		if err != nil || matched != page.match || next != page.next {
 			t.Fatalf("before %q: history returned (%q, %q, %v), want (%q, %q, nil)", page.before, matched, next, err, page.match, page.next)
 		}
@@ -347,7 +393,7 @@ func TestDisgoMarkedMusicNoticePreflightDenialAndCancellation(t *testing.T) {
 				}
 				return musicNoticeTestResponse(tc.status, tc.body)
 			})
-			err := r.VerifyMusicNoticeHistory(context.Background(), channel)
+			err := r.VerifyMusicNoticeHistory(context.Background(), channel, func() bool { return true })
 			if !errors.Is(err, tc.want) {
 				t.Fatalf("preflight error = %v, want %v", err, tc.want)
 			}
@@ -374,18 +420,159 @@ func TestDisgoMarkedMusicNoticePreflightDenialAndCancellation(t *testing.T) {
 		}
 		return nil, fmt.Errorf("raw transport text: %w", r.Context().Err())
 	})
-	_, _, err := r.ReadMarkedMusicNoticePage(ctx, channel, "7001", testMusicNoticeMarker, "")
+	_, _, err := r.ReadMarkedMusicNoticePage(ctx, channel, "7001", testMusicNoticeMarker, "", func() bool { return true })
 	if err != context.Canceled || requests != 1 {
 		t.Fatalf("canceled history: requests = %d, err = %v", requests, err)
 	}
-	if err := r.VerifyMusicNoticeHistory(ctx, channel); err != context.Canceled || requests != 1 {
+	if err := r.VerifyMusicNoticeHistory(ctx, channel, func() bool { return true }); err != context.Canceled || requests != 1 {
 		t.Fatalf("pre-canceled preflight: requests = %d, err = %v", requests, err)
 	}
 }
 
-type musicNoticeRetryTestLimiter struct{ disgorest.RateLimiter }
+type musicNoticeRetryTestLimiter struct {
+	disgorest.RateLimiter
+	wait func(context.Context, *disgorest.CompiledEndpoint) error
+}
 
 func (musicNoticeRetryTestLimiter) MaxRetries() int { return 2 }
+
+func (l musicNoticeRetryTestLimiter) Wait(ctx context.Context, endpoint *disgorest.CompiledEndpoint) error {
+	if l.wait != nil {
+		return l.wait(ctx, endpoint)
+	}
+	return l.RateLimiter.Wait(ctx, endpoint)
+}
+
+func TestDisgoMarkedMusicNoticeChecksDispatchAfterRateWaitOnEveryAttempt(t *testing.T) {
+	spec := newCommandEmbedMessageSpec("error", "safe description", 1, false)
+	for _, tc := range []struct {
+		name       string
+		refuseWait int
+		want       []string
+	}{
+		{name: "initial attempt", refuseWait: 1, want: []string{"wait", "check"}},
+		{name: "429 retry", refuseWait: 2, want: []string{"wait", "check", "POST", "wait", "check"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var calls []string
+			waits := 0
+			r := musicNoticeTestRuntime(func(request *http.Request) (*http.Response, error) {
+				calls = append(calls, request.Method)
+				return musicNoticeTestResponse(http.StatusTooManyRequests, `{"code":0,"message":"raw secret response"}`)
+			}, disgorest.WithRateLimiter(musicNoticeRetryTestLimiter{
+				RateLimiter: disgorest.NewNoopRateLimiter(),
+				wait: func(context.Context, *disgorest.CompiledEndpoint) error {
+					calls = append(calls, "wait")
+					waits++
+					return nil
+				},
+			}))
+			id, err := r.CreateMarkedMusicNotice(t.Context(), "6001", "7002", spec, testMusicNoticeMarker, func() bool {
+				calls = append(calls, "check")
+				return waits < tc.refuseWait
+			})
+			if id != "" || err != errMusicNoticeDiscordDispatchRefused || !reflect.DeepEqual(calls, tc.want) {
+				t.Fatalf("create returned (%q, %v) after %v, want dispatch refusal after %v", id, err, calls, tc.want)
+			}
+		})
+	}
+}
+
+func TestDisgoMusicNoticeHistoryChecksTopologyAfterRateWait(t *testing.T) {
+	const guild, channel, botUser, requester = "5000", "6001", "7001", "7002"
+	for _, tc := range []struct {
+		name     string
+		recovery bool
+		closeAt  int
+	}{
+		{name: "preflight", closeAt: 1},
+		{name: "preflight retry", closeAt: 2},
+		{name: "recovery", recovery: true, closeAt: 1},
+		{name: "recovery retry", recovery: true, closeAt: 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b := newTestBot()
+			t.Cleanup(b.Stop)
+			settleMusicNoticeTestTopology(t, b, guild, false)
+			intent := models.MusicNoticeIntent{GuildID: guild, ChannelID: channel, BotUserID: botUser, Marker: testMusicNoticeMarker, LeaseToken: "lease"}
+			var claims, waits, requests int
+			b.musicNoticeIntentStoreOverride = recoveryTestStore{
+				t: t, guildID: guild, topologyVersion: database.CleanupTopologyVersion{Guild: 2},
+				claim: func(context.Context) (*models.MusicNoticeIntent, error) {
+					claims++
+					return &intent, nil
+				},
+			}
+			b.runtime = musicNoticeTestRuntime(func(request *http.Request) (*http.Response, error) {
+				requests++
+				if request.Method != http.MethodGet || waits >= tc.closeAt {
+					t.Fatalf("stale dispatch: method=%s waits=%d", request.Method, waits)
+				}
+				return musicNoticeTestResponse(http.StatusTooManyRequests, `{"code":0,"message":"raw secret response"}`)
+			}, disgorest.WithRateLimiter(musicNoticeRetryTestLimiter{
+				RateLimiter: disgorest.NewNoopRateLimiter(),
+				wait: func(context.Context, *disgorest.CompiledEndpoint) error {
+					waits++
+					if waits == tc.closeAt && !b.publishCleanupTopology(cleanupTopologyScope{guildID: guild}, true) {
+						t.Fatal("failed to publish leave during rate wait")
+					}
+					return nil
+				},
+			}))
+			wantClaims := 0
+			if tc.recovery {
+				wantClaims = 1
+				logs := captureBotLogsAtLevel(t, "warn", func() {
+					if delay := b.recoverMusicNoticePage(t.Context()); delay != musicNoticeRecoveryIdlePoll {
+						t.Errorf("poll delay = %v, want idle poll for local veto", delay)
+					}
+				})
+				if strings.Contains(logs, "music_notice_recovery") {
+					t.Errorf("local veto was logged as a recovery failure: %s", logs)
+				}
+			} else {
+				spec := newCommandEmbedMessageSpec("error", "safe description", 1, false)
+				if err := b.sendDurableMusicPanelFailureNotice(t.Context(), guild, channel, requester, 1, spec); err != errMusicNoticeDiscordDispatchRefused {
+					t.Errorf("send returned %v, want preflight dispatch refusal", err)
+				}
+			}
+			if claims != wantClaims || waits != tc.closeAt || requests != tc.closeAt-1 {
+				t.Errorf("claims=%d waits=%d requests=%d, want %d/%d/%d", claims, waits, requests, wantClaims, tc.closeAt, tc.closeAt-1)
+			}
+		})
+	}
+}
+
+func TestDisgoMusicNoticeHistoryRequiresDispatchCheckAndScrubsTransportErrors(t *testing.T) {
+	const channel, botUser = "6001", "7001"
+	requests := 0
+	r := musicNoticeTestRuntime(func(request *http.Request) (*http.Response, error) {
+		requests++
+		if request.Method != http.MethodGet {
+			t.Fatalf("unexpected history method %s", request.Method)
+		}
+		return nil, fmt.Errorf("raw secret transport: %w", disgodiscord.ErrCheckFailed)
+	})
+	if err := r.VerifyMusicNoticeHistory(t.Context(), channel, nil); err != errMusicNoticeDiscordInput {
+		t.Errorf("unguarded preflight returned %v", err)
+	}
+	if _, _, err := r.ReadMarkedMusicNoticePage(t.Context(), channel, botUser, testMusicNoticeMarker, "", nil); err != errMusicNoticeDiscordInput {
+		t.Errorf("unguarded recovery returned %v", err)
+	}
+	if requests != 0 {
+		t.Fatalf("unguarded history reached transport %d times", requests)
+	}
+	allow := func() bool { return true }
+	if err := r.VerifyMusicNoticeHistory(t.Context(), channel, allow); err != errMusicNoticeDiscordRequest {
+		t.Errorf("preflight returned unsanitized or misclassified error: %v", err)
+	}
+	if _, _, err := r.ReadMarkedMusicNoticePage(t.Context(), channel, botUser, testMusicNoticeMarker, "", allow); err != errMusicNoticeDiscordRequest {
+		t.Errorf("recovery returned unsanitized or misclassified error: %v", err)
+	}
+	if requests != 2 {
+		t.Fatalf("guarded history reached transport %d times, want two", requests)
+	}
+}
 
 func TestDisgoMarkedMusicNoticeCreateNeverRetriesUncertainSend(t *testing.T) {
 	spec := newCommandEmbedMessageSpec("error", "safe description", 1, false)
@@ -400,6 +587,7 @@ func TestDisgoMarkedMusicNoticeCreateNeverRetriesUncertainSend(t *testing.T) {
 		{name: "definitive 429 rejection", status: http.StatusTooManyRequests, body: `{"code":0}`, calls: 2, wantID: "105"},
 		{name: "uncertain 5xx", status: http.StatusBadGateway, body: `{"message":"raw secret response"}`, calls: 1},
 		{name: "connection reset", transport: syscall.ECONNRESET, calls: 1},
+		{name: "transport uses SDK check error", transport: disgodiscord.ErrCheckFailed, calls: 1},
 		{name: "timeout", transport: context.DeadlineExceeded, calls: 1},
 		{name: "missing response id", status: http.StatusOK, body: `{"channel_id":"6001"}`, calls: 1},
 		{name: "wrong author in response", status: http.StatusOK, body: musicNoticeTestMessage("105", "6001", "7009", testMusicNoticeContent), calls: 1},
@@ -419,10 +607,15 @@ func TestDisgoMarkedMusicNoticeCreateNeverRetriesUncertainSend(t *testing.T) {
 					return nil, fmt.Errorf("raw secret transport: %w", tc.transport)
 				}
 				return musicNoticeTestResponse(tc.status, tc.body)
-			}, disgorest.WithRateLimiter(musicNoticeRetryTestLimiter{disgorest.NewNoopRateLimiter()}))
-			id, err := r.CreateMarkedMusicNotice(context.Background(), "6001", "7002", spec, testMusicNoticeMarker)
-			if calls != tc.calls || id != tc.wantID || (err == nil) != (tc.wantID != "") || strings.Contains(fmt.Sprint(err), "raw secret") || strings.Contains(fmt.Sprint(err), "discord.invalid") {
-				t.Fatalf("create returned (%q, %v) after %d requests", id, err, calls)
+			}, disgorest.WithRateLimiter(musicNoticeRetryTestLimiter{RateLimiter: disgorest.NewNoopRateLimiter()}))
+			checks := 0
+			id, err := r.CreateMarkedMusicNotice(context.Background(), "6001", "7002", spec, testMusicNoticeMarker, func() bool {
+				checks++
+				return true
+			})
+			if calls != tc.calls || checks != tc.calls || id != tc.wantID || (err == nil) != (tc.wantID != "") ||
+				errors.Is(err, errMusicNoticeDiscordDispatchRefused) || strings.Contains(fmt.Sprint(err), "raw secret") || strings.Contains(fmt.Sprint(err), "discord.invalid") {
+				t.Fatalf("create returned (%q, %v) after %d requests and %d checks", id, err, calls, checks)
 			}
 		})
 	}
@@ -439,12 +632,15 @@ func TestDisgoMarkedMusicNoticeRejectsMarkerOrMentionInjectionWithoutREST(t *tes
 		{"7002", "0123456789abcdef0123456789abcde<"},
 		{"7002", testMusicNoticeMarkerLine},
 	} {
-		if id, err := r.CreateMarkedMusicNotice(context.Background(), "6001", tc.user, spec, tc.marker); id != "" || !errors.Is(err, errMusicNoticeDiscordInput) {
+		if id, err := r.CreateMarkedMusicNotice(context.Background(), "6001", tc.user, spec, tc.marker, func() bool { return true }); id != "" || !errors.Is(err, errMusicNoticeDiscordInput) {
 			t.Fatalf("unsafe input returned (%q, %v)", id, err)
 		}
 	}
+	if id, err := r.CreateMarkedMusicNotice(context.Background(), "6001", "7002", spec, testMusicNoticeMarker, nil); id != "" || !errors.Is(err, errMusicNoticeDiscordInput) {
+		t.Fatalf("unguarded request returned (%q, %v)", id, err)
+	}
 	r.client.Caches = disgocache.New()
-	if id, err := r.CreateMarkedMusicNotice(context.Background(), "6001", "7002", spec, testMusicNoticeMarker); id != "" || !errors.Is(err, errMusicNoticeDiscordUnavailable) {
+	if id, err := r.CreateMarkedMusicNotice(context.Background(), "6001", "7002", spec, testMusicNoticeMarker, func() bool { return true }); id != "" || !errors.Is(err, errMusicNoticeDiscordUnavailable) {
 		t.Fatalf("unestablished posting identity returned (%q, %v)", id, err)
 	}
 }
