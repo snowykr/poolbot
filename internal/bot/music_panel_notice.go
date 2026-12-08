@@ -101,10 +101,10 @@ func (b *Bot) sendDurableMusicPanelFailureNotice(ctx context.Context, guildID, c
 	if err != nil {
 		return err
 	}
-	return b.sendDurableMusicFailureNotice(ctx, target, userID, generation, spec)
+	return b.sendDurableMusicFailureNotice(ctx, target, userID, generation, spec, false)
 }
 
-func (b *Bot) sendDurableMusicFailureNotice(ctx context.Context, target musicNoticeSendTarget, userID string, generation int64, spec commandMessageSpec) error {
+func (b *Bot) sendDurableMusicFailureNotice(ctx context.Context, target musicNoticeSendTarget, userID string, generation int64, spec commandMessageSpec, urlIngress bool) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -117,11 +117,19 @@ func (b *Bot) sendDurableMusicFailureNotice(ctx context.Context, target musicNot
 	allowDispatch := func() bool {
 		return ctx.Err() == nil && b.cleanupTopologyMatches(topology)
 	}
-	if err := runtime.VerifyMusicNoticeHistory(ctx, channelID, allowDispatch); err != nil {
-		return err
-	}
-	if !b.cleanupTopologyMatches(topology) {
-		return errMusicNoticeTopologyChanged
+	if urlIngress {
+		// Reserve a preflight even if history is unavailable or the arm is
+		// refused. The intent cap alone frees capacity on abandon/promotion.
+		if !b.musicURLNoticeHistory.take(guildID) {
+			return errMusicURLNoticeHistoryBudget
+		}
+	} else {
+		if err := runtime.VerifyMusicNoticeHistory(ctx, channelID, allowDispatch); err != nil {
+			return err
+		}
+		if !b.cleanupTopologyMatches(topology) {
+			return errMusicNoticeTopologyChanged
+		}
 	}
 	var correlation [16]byte
 	if _, err := rand.Read(correlation[:]); err != nil {
@@ -141,11 +149,26 @@ func (b *Bot) sendDurableMusicFailureNotice(ctx context.Context, target musicNot
 		defer cancel()
 		_, _ = store.AbandonMusicNoticeIntent(cleanupCtx, marker)
 	}
+	unsent := true
+	defer func() {
+		if unsent {
+			abandonUnsent()
+		}
+	}()
 	if err := ctx.Err(); err != nil {
-		abandonUnsent()
 		return err
 	}
+	if urlIngress {
+		if !b.cleanupTopologyMatches(topology) {
+			return errMusicNoticeTopologyChanged
+		}
+		if err := b.verifyArmedMusicURLNotice(ctx, target, generation, allowDispatch); err != nil {
+			return err
+		}
+	}
 
+	// Only a definite refusal may release the marker once create is attempted.
+	unsent = false
 	messageID, err := runtime.CreateMarkedMusicNotice(ctx, channelID, userID, spec, marker, allowDispatch)
 	if err != nil {
 		if errors.Is(err, errMusicNoticeDiscordDispatchRefused) {
@@ -183,6 +206,48 @@ func (b *Bot) sendDurableMusicFailureNotice(ctx context.Context, target musicNot
 		return errors.New("music notice expiry promotion did not commit")
 	}
 	return nil
+}
+
+func (b *Bot) verifyArmedMusicURLNotice(ctx context.Context, target musicNoticeSendTarget, generation int64, allowDispatch func() bool) error {
+	guildID, channelID := target.topology.scope.guildID, target.topology.scope.channelID
+	first := true
+	if err := target.runtime.VerifyMusicNoticeHistory(ctx, channelID, func() bool {
+		if !allowDispatch() {
+			return false
+		}
+		if first {
+			first = false
+			return true // already charged before the arm
+		}
+		// The SDK checks after each rate-limit wait, including on a 429 retry.
+		return b.musicURLNoticeHistory.take(guildID)
+	}); err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if !b.cleanupTopologyMatches(target.topology) {
+		return errMusicNoticeTopologyChanged
+	}
+	// Moving the arm ahead of the GET must not let a change during history
+	// preflight authorize a send. Compare with the original destination and
+	// topology; never adopt a successor generation or lifetime here.
+	config, err := b.getMusicPanelConfigContext(ctx, guildID)
+	if err != nil {
+		return err
+	}
+	if config == nil || !config.Enabled || config.ChannelID == nil || *config.ChannelID != channelID || config.ConfigGeneration != generation {
+		return errMusicNoticeIntentNotArmed
+	}
+	current, active, err := target.store.ReadCleanupTopology(ctx, guildID, channelID)
+	if err != nil {
+		return err
+	}
+	if !active || current != target.topologyVersion || !b.cleanupTopologyMatches(target.topology) {
+		return errMusicNoticeTopologyChanged
+	}
+	return ctx.Err()
 }
 
 func musicNoticeCreateDefinitelyRejected(err error) bool {

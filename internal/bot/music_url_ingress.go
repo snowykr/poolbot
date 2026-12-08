@@ -18,9 +18,61 @@ import (
 const (
 	musicURLIngressNoticeTTL     = time.Minute
 	musicURLIngressNoticeTimeout = 10 * time.Second
+
+	// Match the durable per-guild arm cap, but count preflights regardless of
+	// whether the corresponding intent was abandoned, promoted or retained.
+	musicURLNoticeHistoryGuildLimit = 32
+	musicURLNoticeHistoryGuilds     = 1024
 )
 
-var errMusicFailureNoticeRuntimeUnavailable = errors.New("discord runtime is unavailable")
+var (
+	errMusicFailureNoticeRuntimeUnavailable = errors.New("discord runtime is unavailable")
+	errMusicURLNoticeHistoryBudget          = errors.New("music URL notice history budget exhausted")
+)
+
+type musicURLNoticeHistoryBudget struct {
+	mu     sync.Mutex
+	guilds map[string]*musicURLNoticeHistoryWindow
+}
+
+type musicURLNoticeHistoryWindow struct {
+	admitted [musicURLNoticeHistoryGuildLimit]time.Time
+	next     int
+}
+
+func (b *musicURLNoticeHistoryBudget) take(guildID string) bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	now := time.Now()
+	cutoff := now.Add(-musicURLIngressNoticeTTL)
+	window := b.guilds[guildID]
+	if window == nil {
+		if len(b.guilds) == musicURLNoticeHistoryGuilds {
+			// Churn must not evict an active guild's budget and give it a
+			// fresh burst. Reclaim only empty windows, or fail closed.
+			for guild, entry := range b.guilds {
+				last := (entry.next + musicURLNoticeHistoryGuildLimit - 1) % musicURLNoticeHistoryGuildLimit
+				if !entry.admitted[last].After(cutoff) {
+					delete(b.guilds, guild)
+				}
+			}
+			if len(b.guilds) == musicURLNoticeHistoryGuilds {
+				return false
+			}
+		}
+		if b.guilds == nil {
+			b.guilds = make(map[string]*musicURLNoticeHistoryWindow)
+		}
+		window = &musicURLNoticeHistoryWindow{}
+		b.guilds[guildID] = window
+	}
+	if window.admitted[window.next].After(cutoff) {
+		return false
+	}
+	window.admitted[window.next] = now
+	window.next = (window.next + 1) % musicURLNoticeHistoryGuildLimit
+	return true
+}
 
 type musicURLIngressAdmission uint8
 
@@ -259,7 +311,7 @@ func (b *Bot) newMusicURLFailureNoticeSender(topology cleanupTopologyWitness, op
 			}
 			ctx, cancel := context.WithTimeout(commandCtx, musicURLIngressNoticeTimeout)
 			defer cancel()
-			sendErr = b.sendDurableMusicFailureNotice(ctx, target, userID, generation, spec)
+			sendErr = b.sendDurableMusicFailureNotice(ctx, target, userID, generation, spec, true)
 		})
 		return sendErr
 	}

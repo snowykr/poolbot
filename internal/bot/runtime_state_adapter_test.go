@@ -328,6 +328,9 @@ func TestDisgoURLMessageRoutingWaitsForMusicAuthorization(t *testing.T) {
 			}
 			bot.currentMusicUserVoiceChannelIDFn = func(string, string) string {
 				voiceLookups.Add(1)
+				if got := configLookups.Load(); got != 1 {
+					t.Errorf("config lookups before voice check = %d, want one routing decision", got)
+				}
 				return "voice-1"
 			}
 			bot.resolveMusicTrackFn = func(context.Context, musicResolveRequest) (music.Track, error) {
@@ -382,8 +385,9 @@ func TestDisgoURLMessageRoutingWaitsForMusicAuthorization(t *testing.T) {
 			if routingOwners != 0 {
 				t.Fatalf("message routing owners after background drain = %d, want none", routingOwners)
 			}
-			if inactiveUpdated.Load() != 1 || configLookups.Load() != 1 || ttsLookups.Load() != test.wantTTS {
-				t.Fatalf("routing after authorization: activity=%d config=%d TTS=%d, want 1/1/%d", inactiveUpdated.Load(), configLookups.Load(), ttsLookups.Load(), test.wantTTS)
+			wantConfigLookups := 1 + test.wantMusic // matched failure notice revalidates its destination
+			if inactiveUpdated.Load() != 1 || configLookups.Load() != wantConfigLookups || ttsLookups.Load() != test.wantTTS {
+				t.Fatalf("routing after authorization: activity=%d config=%d TTS=%d, want 1/%d/%d", inactiveUpdated.Load(), configLookups.Load(), ttsLookups.Load(), wantConfigLookups, test.wantTTS)
 			}
 			if voiceLookups.Load() != test.wantMusic || metadataLookups.Load() != test.wantMusic || enqueued.Load() != 0 || deleted.Load() != test.wantMusic || notices.Load() != test.wantMusic {
 				t.Fatalf("music effects: voice=%d metadata=%d enqueued=%d deleted=%d notices=%d, want %d/%d/0/%d/%d", voiceLookups.Load(), metadataLookups.Load(), enqueued.Load(), deleted.Load(), notices.Load(), test.wantMusic, test.wantMusic, test.wantMusic, test.wantMusic)

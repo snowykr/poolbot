@@ -42,6 +42,9 @@ func TestMusicURLPreflightAuthorizationSettlesDecisionAndOwnsEffects(t *testing.
 				}
 				b.currentMusicUserVoiceChannelIDFn = func(string, string) string {
 					voiceChecks++
+					if lookups != 1 {
+						t.Errorf("config lookups before voice check = %d, want one routing decision", lookups)
+					}
 					return "voice-1"
 				}
 				b.resolveMusicTrackFn = func(context.Context, musicResolveRequest) (music.Track, error) {
@@ -72,8 +75,12 @@ func TestMusicURLPreflightAuthorizationSettlesDecisionAndOwnsEffects(t *testing.
 					t.Fatalf("admission = %v, want scheduled", admission)
 				}
 				synctest.Wait()
-				if lookups != 1 {
-					t.Fatalf("config lookups = %d, want 1", lookups)
+				wantLookups := 1
+				if test.authorized {
+					wantLookups++ // failure notice revalidates the destination after history
+				}
+				if lookups != wantLookups {
+					t.Fatalf("config lookups = %d, want %d", lookups, wantLookups)
 				}
 				if got := len(completions); got != 1 {
 					t.Fatalf("preflight completions = %d, want exactly one", got)

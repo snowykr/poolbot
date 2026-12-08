@@ -483,7 +483,8 @@ func New(cfg *config.Config, db *database.Database) (*Bot, error) {
 }
 
 // Start seeds the cleanup policy inventory, then opens the Discord runtimes.
-// The caller must Stop the bot even if startup fails.
+// The caller must Stop the bot after Start returns, even on error, to drain
+// admitted callbacks and release resources such as the pinned journal.
 func (b *Bot) Start(ctx context.Context) (err error) {
 	b.startupMu.Lock()
 	b.startupCtx = ctx
@@ -512,6 +513,9 @@ func (b *Bot) Start(ctx context.Context) (err error) {
 	}
 	if err := b.seedCleanupTopologyGuilds(ctx); err != nil {
 		return fmt.Errorf("failed to seed cleanup topology inventory: %w", err)
+	}
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 	if b.sessionOpenFn != nil {
 		if err := b.sessionOpenFn(ctx); err != nil {

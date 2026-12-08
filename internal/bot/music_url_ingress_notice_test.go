@@ -2,14 +2,222 @@ package bot
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
+	"net/http"
 	"strings"
 	"testing"
+	"testing/synctest"
+	"time"
 
+	disgorest "github.com/disgoorg/disgo/rest"
+
+	"poolbot/internal/database"
 	"poolbot/internal/models"
 	"poolbot/internal/music"
 	"poolbot/internal/youtube"
 )
+
+type musicURLNoticeFullStore struct {
+	musicNoticeIntentRepository
+	refusals int
+}
+
+func (s *musicURLNoticeFullStore) ArmMusicNoticeIntent(context.Context, string, string, string, string, int64, database.CleanupTopologyVersion) (bool, error) {
+	s.refusals++
+	return false, nil
+}
+
+func TestMusicURLIngressRefusedDurableAdmissionSkipsHistory(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f, deleted := newMusicURLNoticeIngressFixture(t)
+		b := f.bot
+		b.currentMusicUserVoiceChannelIDFn = func(string, string) string { return "" }
+		store := &musicURLNoticeFullStore{musicNoticeIntentRepository: b.musicNoticeIntentStoreOverride}
+		b.musicNoticeIntentStoreOverride = store
+		b.runtime = musicURLNoticeSDKFixture{b.runtime, musicNoticeTestRuntime(func(req *http.Request) (*http.Response, error) {
+			t.Errorf("durable cap refusal dispatched unexpected authenticated %s", req.Method)
+			return nil, errors.New("unexpected request")
+		}, disgorest.WithRateLimiter(musicNoticeRetryTestLimiter{
+			RateLimiter: disgorest.NewNoopRateLimiter(),
+			wait: func(context.Context, *disgorest.CompiledEndpoint) error {
+				t.Error("durable cap refusal reached the REST limiter")
+				return errors.New("unexpected rate wait")
+			},
+		}))}
+
+		for range 3 {
+			submitMusicURLNoticeIngress(b)
+			synctest.Wait()
+			requireMusicURLNoticeSourceDeleted(t, deleted)
+		}
+		if store.refusals != 3 || f.armedMarker != "" || len(f.expiries) != 0 {
+			t.Fatalf("refusals=%d, retained marker=%t, expiries=%d; want three refusals and no notice state", store.refusals, f.armedMarker != "", len(f.expiries))
+		}
+	})
+}
+
+func TestMusicURLIngressBoundsHistoryAcrossCompletedJobs(t *testing.T) {
+	for _, historyDenied := range []bool{true, false} {
+		name := "promoted notice"
+		if historyDenied {
+			name = "failed history preflight"
+		}
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				f, _ := newMusicURLNoticeIngressFixture(t)
+				b := f.bot
+				b.currentMusicUserVoiceChannelIDFn = func(string, string) string { return "" }
+				b.getMusicPanelConfigFn = func(guildID string) (*models.MusicChannel, error) {
+					return &models.MusicChannel{GuildID: guildID, ChannelID: &f.channelID, Enabled: true, ConfigGeneration: urlNoticeIngressTestGeneration}, nil
+				}
+				var deleted string
+				sourceRuntime := newDiscordRuntime(&discordSession{
+					ChannelMessageDeleteFn: func(_, messageID string) error { deleted = messageID; return nil },
+				})
+				var arms, abandons, reads, writes int
+				f.afterArm = func() { arms++ }
+				f.abandon = func(ctx context.Context) error {
+					abandons++
+					return ctx.Err()
+				}
+				b.runtime = musicURLNoticeSDKFixture{sourceRuntime, musicNoticeTestRuntime(func(req *http.Request) (*http.Response, error) {
+					if req.URL.Path != "/channels/"+f.channelID+"/messages" || f.armedMarker == "" {
+						t.Errorf("request must use the original channel and a durably armed intent: %s %s", req.Method, req.URL.Path)
+					}
+					switch req.Method {
+					case http.MethodGet:
+						reads++
+						if req.URL.Query().Get("limit") != "1" {
+							t.Error("preflight must fetch only one history item")
+						}
+						if historyDenied {
+							return musicNoticeTestResponse(http.StatusForbidden, `{"code":50013,"message":"Missing Permissions"}`)
+						}
+						return musicNoticeTestResponse(http.StatusOK, fmt.Sprintf(`[{"id":"8003","channel_id":%q}]`, f.channelID))
+					case http.MethodPost:
+						writes++
+						var sent struct{ Content string }
+						if err := json.NewDecoder(req.Body).Decode(&sent); err != nil || !strings.Contains(sent.Content, f.armedMarker) {
+							t.Errorf("unmarked notice POST: %v", err)
+						}
+						id := snowflakeID(panelNoticeTestCreatedAt.Add(time.Duration(writes) * time.Millisecond))
+						return musicNoticeTestResponse(http.StatusOK, musicNoticeTestMessage(id, f.channelID, f.botUserID, sent.Content))
+					default:
+						t.Errorf("unexpected request %s", req.Method)
+						return nil, errors.New("unexpected request")
+					}
+				})}
+
+				submit := func(index int) {
+					t.Helper()
+					id := fmt.Sprint(8000 + index)
+					handle := musicURLMessageHandle{
+						guildID: f.guildID, channelID: f.channelID, messageID: id,
+						authorID: urlNoticeIngressTestRequester, content: "https://youtu.be/track", messageType: discordMessageTypeDefaultRaw,
+					}
+					if got := b.handleMusicURLMessageIngressHandle(handle, nil); got != musicURLIngressScheduled {
+						t.Fatalf("job %d was dropped by guild work admission: %v", index, got)
+					}
+					synctest.Wait()
+					requireMusicCapacity(t, b, 0, 0, 0)
+					if deleted != id || f.armedMarker != "" {
+						t.Fatalf("job %d did not settle: deleted=%q, retained marker=%t", index, deleted, f.armedMarker != "")
+					}
+				}
+
+				for index := range musicURLNoticeHistoryGuildLimit + 3 {
+					submit(index)
+				}
+				if arms != musicURLNoticeHistoryGuildLimit || reads != arms {
+					t.Fatalf("one hot guild used %d durable arms and %d authenticated reads, want %d each", arms, reads, musicURLNoticeHistoryGuildLimit)
+				}
+				if historyDenied {
+					if abandons != reads || writes != 0 || len(f.expiries) != 0 {
+						t.Fatalf("preflight failures: abandons=%d posts=%d expiries=%d", abandons, writes, len(f.expiries))
+					}
+				} else if abandons != 0 || writes != reads || len(f.expiries) != reads {
+					t.Fatalf("admitted notices: reads=%d abandons=%d posts=%d expiries=%d", reads, abandons, writes, len(f.expiries))
+				}
+
+				originalGuild, originalChannel := f.guildID, f.channelID
+				f.guildID, f.channelID = "guild-2", "6002"
+				submit(musicURLNoticeHistoryGuildLimit + 3)
+				if reads != musicURLNoticeHistoryGuildLimit+1 {
+					t.Fatalf("distinct guild did not progress after another guild exhausted its budget: reads=%d", reads)
+				}
+				f.guildID, f.channelID = originalGuild, originalChannel
+				time.Sleep(musicURLIngressNoticeTTL)
+				submit(musicURLNoticeHistoryGuildLimit + 4)
+				if reads != musicURLNoticeHistoryGuildLimit+2 {
+					t.Fatalf("previously exhausted guild did not resume after the window: reads=%d", reads)
+				}
+			})
+		})
+	}
+}
+
+func TestMusicURLIngressHistoryRetryCannotExceedBudget(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f, deleted := newMusicURLNoticeIngressFixture(t)
+		b := f.bot
+		b.currentMusicUserVoiceChannelIDFn = func(string, string) string { return "" }
+		for range musicURLNoticeHistoryGuildLimit - 1 {
+			if !b.musicURLNoticeHistory.take(f.guildID) {
+				t.Fatal("could not fill all but one history slot")
+			}
+		}
+		var requests, waits int
+		b.runtime = musicURLNoticeSDKFixture{b.runtime, musicNoticeTestRuntime(func(req *http.Request) (*http.Response, error) {
+			requests++
+			if req.Method != http.MethodGet || f.armedMarker == "" {
+				t.Errorf("expected only an armed history read, got %s", req.Method)
+			}
+			return musicNoticeTestResponse(http.StatusTooManyRequests, `{"code":0,"message":"Too Many Requests"}`)
+		}, disgorest.WithRateLimiter(musicNoticeRetryTestLimiter{
+			RateLimiter: disgorest.NewNoopRateLimiter(),
+			wait:        func(context.Context, *disgorest.CompiledEndpoint) error { waits++; return nil },
+		}))}
+		for range 2 {
+			submitMusicURLNoticeIngress(b)
+			synctest.Wait()
+			requireMusicURLNoticeSourceDeleted(t, deleted)
+		}
+		if waits != 2 || requests != 1 || f.armedMarker != "" || len(f.expiries) != 0 {
+			t.Fatalf("history retry: waits=%d requests=%d marker retained=%t expiries=%d; want retry veto and no further REST or notice state", waits, requests, f.armedMarker != "", len(f.expiries))
+		}
+	})
+}
+
+func TestMusicURLNoticeHistoryBudgetDoesNotResetUnderGuildChurn(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var budget musicURLNoticeHistoryBudget
+		fill := func(guild string) {
+			t.Helper()
+			for range musicURLNoticeHistoryGuildLimit {
+				if !budget.take(guild) {
+					t.Fatalf("guild %s was refused before reaching its limit", guild)
+				}
+			}
+		}
+		fill("older")
+		time.Sleep(time.Nanosecond)
+		fill("recent")
+		for index := range musicURLNoticeHistoryGuilds - 2 {
+			if !budget.take(fmt.Sprintf("other-%d", index)) {
+				t.Fatalf("active key %d was refused before memory filled", index)
+			}
+		}
+		if budget.take("new") || budget.take("older") || budget.take("recent") || len(budget.guilds) != musicURLNoticeHistoryGuilds {
+			t.Fatal("guild churn grew the table or evicted an unexpired window")
+		}
+		time.Sleep(musicURLIngressNoticeTTL - time.Nanosecond)
+		if !budget.take("new") || budget.take("recent") || len(budget.guilds) != musicURLNoticeHistoryGuilds {
+			t.Fatal("capacity did not reclaim only the expired window")
+		}
+	})
+}
 
 func TestMusicURLIngressNotifiesRequester_whenAuthorMissingVoice(t *testing.T) {
 	channelID := "music-text"

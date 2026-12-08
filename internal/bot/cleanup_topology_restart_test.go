@@ -94,6 +94,9 @@ func TestDisgoCleanupTopologyReplaysUncommittedGuildLeaveBeforeReady(t *testing.
 		}
 		first.Stop()
 		requireReached(firstRollback, "first process cancellation before commit")
+		if _, err := firstJournal.pending(); !errors.Is(err, os.ErrClosed) {
+			t.Fatalf("journal held open after shutdown: %v", err)
+		}
 
 		restarted := newTestBot() // Do not carry over the first process's inbox or listeners.
 		journal := openTestCleanupTopologyJournal(t, dir)
@@ -238,6 +241,26 @@ func TestDisgoCleanupTopologyReplaysUncommittedGuildLeaveBeforeReady(t *testing.
 	})
 }
 
+func TestCleanupTopologyStopReleasesJournalAfterGatewayStartupFailure(t *testing.T) {
+	b := newTestBot()
+	journal := openTestCleanupTopologyJournal(t, filepath.Join(t.TempDir(), "topology"))
+	b.cleanupTopology.journal = journal
+	startupErr := errors.New("gateway unavailable")
+	b.sessionOpenFn = func(context.Context) error { return startupErr }
+	defer b.Stop()
+	if err := b.Start(t.Context()); !errors.Is(err, startupErr) {
+		t.Fatalf("Start = %v, want gateway error %v", err, startupErr)
+	}
+	requireCleanupTopologyJournalPending(t, journal)
+	b.Stop()
+	if b.ShutdownError() != nil {
+		t.Fatalf("Stop after startup failure: %v", b.ShutdownError())
+	}
+	if _, err := journal.pending(); !errors.Is(err, os.ErrClosed) {
+		t.Fatalf("journal held open after failed startup and Stop: %v", err)
+	}
+}
+
 func TestCleanupTopologyRecordsRemovalWhileGatewayShutdownIsBlocked(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "topology")
 	synctest.Test(t, func(t *testing.T) {
@@ -283,17 +306,15 @@ func TestCleanupTopologyRecordsRemovalWhileGatewayShutdownIsBlocked(t *testing.T
 			t.Fatal("gateway is closing before application workers are canceled")
 		}
 		leave(321)
-		parked := dir + ".unavailable"
+		parked := dir + ".moved"
 		if err := os.Rename(dir, parked); err != nil {
 			t.Fatal(err)
 		}
 		leave(322)
-		if err := os.Rename(parked, dir); err != nil {
-			t.Fatal(err)
-		}
 		entries, err := b.cleanupTopology.journal.pending()
-		if err != nil || len(entries) != 1 || entries[0].scope.guildID != "321" {
-			t.Fatalf("journal before shutdown drain = %v, %v; want only 321 persisted", entries, err)
+		restoreErr := os.Rename(parked, dir)
+		if err != nil || restoreErr != nil || len(entries) != 2 || entries[0].scope.guildID != "321" || entries[1].scope.guildID != "322" {
+			t.Fatalf("journal before shutdown drain = %v, %v; restore=%v; want both 321 and 322 persisted", entries, err, restoreErr)
 		}
 	})
 }
@@ -308,8 +329,10 @@ func TestCleanupTopologyShutdownWaitsForAdmittedWriteAndRetriesIt(t *testing.T) 
 		if err != nil {
 			t.Fatal(err)
 		}
-		parked := dir + ".unavailable"
-		if err := os.Rename(dir, parked); err != nil {
+		// An inert collision fails the exact write without moving the pinned
+		// directory. Clear the fixture before letting the callback finish.
+		marker := filepath.Join(dir, entry.name)
+		if err := os.WriteFile(marker, []byte("fixture"), 0600); err != nil {
 			t.Fatal(err)
 		}
 		// Pause the callback after handoff by the actual listener boundary.
@@ -340,12 +363,15 @@ func TestCleanupTopologyShutdownWaitsForAdmittedWriteAndRetriesIt(t *testing.T) 
 		}
 		close(resume)
 		writeErr := <-wrote
-		restoreErr := os.Rename(parked, dir)
+		removeErr := os.Remove(marker)
 		close(returnFromCallback)
 		<-done
 		<-stopped
-		if returnedEarly || writeErr == nil || restoreErr != nil || b.ShutdownError() != nil {
-			t.Fatalf("admitted write was not drained: early=%t write=%v restore=%v shutdown=%v", returnedEarly, writeErr, restoreErr, b.ShutdownError())
+		if returnedEarly || writeErr == nil || removeErr != nil || b.ShutdownError() != nil {
+			t.Fatalf("admitted write was not drained: early=%t write=%v remove=%v shutdown=%v", returnedEarly, writeErr, removeErr, b.ShutdownError())
+		}
+		if _, err := state.journal.pending(); !errors.Is(err, os.ErrClosed) {
+			t.Fatalf("journal held open after admitted write drained: %v", err)
 		}
 		requireCleanupTopologyJournalPending(t, openTestCleanupTopologyJournal(t, dir), entry)
 	})
@@ -360,10 +386,55 @@ func TestCleanupTopologyShutdownReportsUndrainedWrite(t *testing.T) {
 		if !state.beginTopologyDispatch() {
 			t.Fatal("unexpectedly sealed before shutdown")
 		}
-		defer state.endTopologyDispatch()
 		b.Stop()
 		if !errors.Is(b.ShutdownError(), context.DeadlineExceeded) {
+			state.endTopologyDispatch()
 			t.Fatalf("Stop reported %v for a write still in progress at the deadline", b.ShutdownError())
+		}
+		entry, err := newCleanupTopologyJournalEntry(cleanupTopologyScope{guildID: "321"})
+		if err == nil {
+			err = state.journal.record(entry)
+		}
+		state.endTopologyDispatch()
+		if err != nil {
+			t.Fatalf("shutdown interrupted already admitted write: %v", err)
+		}
+		synctest.Wait()
+		if _, err := state.journal.pending(); !errors.Is(err, os.ErrClosed) {
+			t.Fatalf("journal held open after timed-out dispatch completed: %v", err)
+		}
+		requireCleanupTopologyJournalPending(t, openTestCleanupTopologyJournal(t, dir), entry)
+	})
+}
+
+func TestCleanupTopologyShutdownLetsLateWorkerReleaseJournal(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "topology")
+	synctest.Test(t, func(t *testing.T) {
+		b := newTestBot()
+		journal := openTestCleanupTopologyJournal(t, dir)
+		b.cleanupTopology.journal = journal
+		started, finish := make(chan struct{}), make(chan struct{})
+		journalErr := make(chan error, 1)
+		if !b.goBackground("topology_owner", func() {
+			close(started)
+			<-finish
+			_, err := journal.pending()
+			journalErr <- err
+		}) {
+			t.Fatal("background work refused before shutdown")
+		}
+		<-started
+		b.Stop()
+		close(finish)
+		if err := <-journalErr; err != nil {
+			t.Fatalf("shutdown closed the journal while the background owner could still use it: %v", err)
+		}
+		synctest.Wait()
+		if b.ShutdownError() != nil {
+			t.Fatalf("late worker turned a successful journal drain into a failure: %v", b.ShutdownError())
+		}
+		if _, err := journal.pending(); !errors.Is(err, os.ErrClosed) {
+			t.Fatalf("journal held open after the background owner finished: %v", err)
 		}
 	})
 }
@@ -388,13 +459,27 @@ func TestCleanupTopologyRetriesFailedJournalWriteBeforeRetirement(t *testing.T) 
 			},
 			activate: func(string) { activated.Add(1) },
 		}
-		// A temporary path failure stands in for a journal create I/O error.
-		// Rename the directory back before letting the worker retry.
-		parked := dir + ".unavailable"
-		if err := os.Rename(dir, parked); err != nil {
+		// Hand off a fenced receipt whose exact marker is temporarily blocked
+		// by an inert filesystem entry. Neither retirement nor the successor
+		// activation may overtake the failed record.
+		scope := cleanupTopologyScope{guildID: guild}
+		entry, err := newCleanupTopologyJournalEntry(scope)
+		if err != nil {
 			t.Fatal(err)
 		}
-		b.observeCleanupTopology(guild, "", true)
+		marker := filepath.Join(dir, entry.name)
+		if err := os.WriteFile(marker, []byte("fixture"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		receipt := b.publishCleanupTopologyReceipt(scope, true, true, entry)
+		if receipt == nil {
+			t.Fatal("failed to fence removal receipt")
+		}
+		if err := journal.record(entry); err == nil {
+			t.Fatal("record accepted the marker collision")
+		}
+		b.cleanupTopology.inbox.finishJournalAttempt(receipt, true)
+		b.wakeCleanupTopology(b.cleanupTopology.storeOverride)
 		b.observeCleanupTopology(guild, "", false)
 		synctest.Wait()
 		if _, open := b.captureCleanupTopology(guild + ":111"); open || retired.Load() != 0 || activated.Load() != 0 {
@@ -405,7 +490,7 @@ func TestCleanupTopologyRetriesFailedJournalWriteBeforeRetirement(t *testing.T) 
 			t.Fatalf("failed journal triggered restart with a volatile receipt: %v", err)
 		default:
 		}
-		if err := os.Rename(parked, dir); err != nil {
+		if err := os.Remove(marker); err != nil {
 			t.Fatal(err)
 		}
 		time.Sleep(maxTimerRetryDelay)

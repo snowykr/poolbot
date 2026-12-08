@@ -102,6 +102,7 @@ type Bot struct {
 	expiryWorkerID                   string
 	musicNoticeRecoveryOnce          sync.Once
 	musicNoticeIntentStoreOverride   musicNoticeIntentRepository
+	musicURLNoticeHistory            musicURLNoticeHistoryBudget
 	timezone                         *time.Location
 	startupMu                        sync.Mutex
 	startupCtx                       context.Context

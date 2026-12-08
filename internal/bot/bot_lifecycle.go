@@ -2,6 +2,7 @@ package bot
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sync"
 	"time"
@@ -40,7 +41,7 @@ func (b *Bot) Stop() {
 	b.stopOnce.Do(b.stop)
 }
 
-// ShutdownError reports a failed durable journal drain after Stop returns.
+// ShutdownError reports a failed journal drain or synchronous close after Stop returns.
 func (b *Bot) ShutdownError() error {
 	return b.cleanupTopology.shutdownErr
 }
@@ -88,17 +89,47 @@ func (b *Bot) stop() {
 	if b.cleanupTopology.journal != nil {
 		var err error
 		if !b.runStopStep(deadline, "cleanup_topology_journal", func() {
-			err = b.cleanupTopology.drainJournal(deadline)
+			err = b.drainAndCloseCleanupTopologyJournal(deadline)
 		}) {
-			b.cleanupTopology.shutdownErr = fmt.Errorf("cleanup topology journal drain: %w", context.DeadlineExceeded)
+			b.cleanupTopology.shutdownErr = fmt.Errorf("cleanup topology journal shutdown: %w", context.DeadlineExceeded)
 		} else if err != nil {
-			b.cleanupTopology.shutdownErr = fmt.Errorf("cleanup topology journal drain: %w", err)
+			b.cleanupTopology.shutdownErr = fmt.Errorf("cleanup topology journal shutdown: %w", err)
 		}
 		if err := b.cleanupTopology.shutdownErr; err != nil {
-			logger.Error("Cleanup topology removals still not durable at shutdown: %v", err)
+			logger.Error("Failed to complete cleanup topology journal shutdown: %v", err)
 		}
 	}
 	logger.Info("Bot disconnected from Discord")
+}
+
+func (b *Bot) drainAndCloseCleanupTopologyJournal(deadline time.Time) error {
+	state := &b.cleanupTopology
+	err := state.drainJournal(deadline)
+
+	// Both admission boundaries are sealed. The stop budget bounds the
+	// caller's wait, not the descriptor lifetime. Owners that timed out
+	// still get to finish before we release the pinned directory.
+	state.dispatchMu.Lock()
+	dispatchIdle := state.dispatchIdle
+	state.dispatchMu.Unlock()
+	b.backgroundWork.mu.Lock()
+	workIdle := b.backgroundWork.idle
+	b.backgroundWork.mu.Unlock()
+	if dispatchIdle == nil && workIdle == nil {
+		return errors.Join(err, state.journal.close())
+	}
+	go func() {
+		if dispatchIdle != nil {
+			<-dispatchIdle
+		}
+		if workIdle != nil {
+			<-workIdle
+		}
+		if err := state.journal.close(); err != nil {
+			logger.Error("Failed to close cleanup topology journal after owners finished: %v", err)
+		}
+	}()
+	return err
 }
 
 func (b *Bot) runStopStep(deadline time.Time, name string, step func()) bool {

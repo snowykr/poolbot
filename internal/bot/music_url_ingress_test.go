@@ -182,12 +182,69 @@ func TestMusicURLIngressFailureNoticeAtDispatchAcrossRejoin(t *testing.T) {
 				submitMusicURLNoticeIngress(b)
 				synctest.Wait()
 				requireMusicURLNoticeSourceDeleted(t, deleted)
-				wantCalls := []string{"topology", "history", "arm", "post wait", "post"}
+				wantCalls := []string{"topology", "arm", "history", "topology", "post wait", "post"}
 				if test.veto {
-					wantCalls[4] = "abandon"
+					wantCalls[5] = "abandon"
 				}
 				if !slices.Equal(f.calls, wantCalls) || len(f.expiries) != 0 || f.armedMarker != postedMarker || (postedMarker != "") == test.veto {
 					t.Fatalf("calls=%v, marker retained=%t, POST dispatched=%t, expiries=%d; want %v and only dispatched marker retained", f.calls, f.armedMarker != "", postedMarker != "", len(f.expiries), wantCalls)
+				}
+			})
+		})
+	}
+}
+
+func TestMusicURLIngressFailureNoticeRechecksAfterHistory(t *testing.T) {
+	for _, test := range []struct {
+		name      string
+		change    func(*testing.T, *panelFailureNoticeFixture)
+		wantCalls []string
+	}{
+		{name: "destination changes", change: func(_ *testing.T, f *panelFailureNoticeFixture) {
+			moved := "6002"
+			f.bot.getMusicPanelConfigFn = func(string) (*models.MusicChannel, error) {
+				return &models.MusicChannel{ChannelID: &moved, Enabled: true, ConfigGeneration: urlNoticeIngressTestGeneration}, nil
+			}
+		}, wantCalls: []string{"topology", "arm", "history", "abandon"}},
+		{name: "generation changes", change: func(_ *testing.T, f *panelFailureNoticeFixture) {
+			f.bot.getMusicPanelConfigFn = func(string) (*models.MusicChannel, error) {
+				return &models.MusicChannel{ChannelID: &f.channelID, Enabled: true, ConfigGeneration: urlNoticeIngressTestGeneration + 1}, nil
+			}
+		}, wantCalls: []string{"topology", "arm", "history", "abandon"}},
+		{name: "durable topology changes", change: func(_ *testing.T, f *panelFailureNoticeFixture) {
+			f.topologyVersion.Guild++
+		}, wantCalls: []string{"topology", "arm", "history", "topology", "abandon"}},
+		{name: "local topology changes", change: rejoinMusicURLNoticeTestGuild, wantCalls: []string{"topology", "arm", "history", "abandon"}},
+		{name: "context canceled", change: func(_ *testing.T, f *panelFailureNoticeFixture) {
+			f.bot.lifecycleCancel()
+		}, wantCalls: []string{"topology", "arm", "history", "abandon"}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				f, deleted := newMusicURLNoticeIngressFixture(t)
+				b := f.bot
+				b.currentMusicUserVoiceChannelIDFn = func(string, string) string { return "" }
+				f.abandon = func(ctx context.Context) error {
+					if ctx.Err() != nil {
+						t.Error("the exact unsent arm must be released even after cancellation")
+					}
+					return ctx.Err()
+				}
+				b.runtime = musicURLNoticeSDKFixture{b.runtime, musicNoticeTestRuntime(func(req *http.Request) (*http.Response, error) {
+					if req.Method != http.MethodGet || f.armedMarker == "" {
+						t.Errorf("expected an armed, read-only preflight, got %s", req.Method)
+						return nil, errors.New("unexpected request")
+					}
+					f.calls = append(f.calls, "history")
+					test.change(t, f)
+					return musicNoticeTestResponse(http.StatusOK, `[{"id":"8003","channel_id":"6001"}]`)
+				})}
+
+				submitMusicURLNoticeIngress(b)
+				synctest.Wait()
+				requireMusicURLNoticeSourceDeleted(t, deleted)
+				if !slices.Equal(f.calls, test.wantCalls) || f.armedMarker != "" || len(f.expiries) != 0 {
+					t.Fatalf("calls=%v marker retained=%t expiries=%d; want %v with no retained notice state", f.calls, f.armedMarker != "", len(f.expiries), test.wantCalls)
 				}
 			})
 		})
@@ -205,7 +262,7 @@ func TestMusicURLIngressFailureNoticeDoesNotAdoptSuccessor(t *testing.T) {
 		{name: "queued before leave", queued: true},
 		{name: "metadata failure after rejoin", wantCalls: []string{"topology"}},
 		{name: "playback failure after rejoin", playback: true, wantCalls: []string{"topology"}},
-		{name: "playback failure after durable change", playback: true, durable: true, wantCalls: []string{"topology", "history", "arm"}},
+		{name: "playback failure after durable change", playback: true, durable: true, wantCalls: []string{"topology", "arm"}},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
@@ -263,20 +320,33 @@ func urlNoticePlaybackFailure(track music.Track) music.SessionLogEvent {
 }
 
 func TestMusicURLIngressPlaybackAndAdmissionShareOneNoticeAttempt(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		f, deleted := newMusicURLNoticeIngressFixture(t)
-		f.channelSendErr = context.DeadlineExceeded
-		f.bot.enqueueMusicTrackFn = func(_ context.Context, _ string, track music.Track) error {
-			event := urlNoticePlaybackFailure(track)
-			f.bot.notifyMusicPlaybackFailure(event)
-			f.bot.notifyMusicPlaybackFailure(event)
-			return music.ErrQueueFull
-		}
-		submitMusicURLNoticeIngress(f.bot)
-		synctest.Wait()
-		requireMusicURLNoticeSourceDeleted(t, deleted)
-		if !slices.Equal(f.calls, []string{"topology", "history", "arm", "channel"}) || len(f.notices) != 1 || f.armedMarker == "" || len(f.expiries) != 0 {
-			t.Fatalf("ambiguous playback send must not retry via admission: calls=%v notices=%d armed=%t expiries=%d", f.calls, len(f.notices), f.armedMarker != "", len(f.expiries))
-		}
-	})
+	for _, test := range []struct {
+		name       string
+		historyErr error
+		wantCalls  []string
+		wantNotice int
+	}{
+		{name: "failed history", historyErr: errMusicNoticeDiscordHistory, wantCalls: []string{"topology", "arm", "history", "abandon"}},
+		{name: "ambiguous create", wantCalls: []string{"topology", "arm", "history", "topology", "channel"}, wantNotice: 1},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				f, deleted := newMusicURLNoticeIngressFixture(t)
+				f.historyErr = test.historyErr
+				f.channelSendErr = context.DeadlineExceeded
+				f.bot.enqueueMusicTrackFn = func(_ context.Context, _ string, track music.Track) error {
+					event := urlNoticePlaybackFailure(track)
+					f.bot.notifyMusicPlaybackFailure(event)
+					f.bot.notifyMusicPlaybackFailure(event)
+					return music.ErrQueueFull
+				}
+				submitMusicURLNoticeIngress(f.bot)
+				synctest.Wait()
+				requireMusicURLNoticeSourceDeleted(t, deleted)
+				if !slices.Equal(f.calls, test.wantCalls) || len(f.notices) != test.wantNotice || (f.armedMarker != "") != (test.wantNotice != 0) || len(f.expiries) != 0 {
+					t.Fatalf("playback notice attempt must not retry via admission: calls=%v notices=%d armed=%t expiries=%d", f.calls, len(f.notices), f.armedMarker != "", len(f.expiries))
+				}
+			})
+		})
+	}
 }
