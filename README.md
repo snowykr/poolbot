@@ -301,8 +301,8 @@ docker compose exec -T poolbot_tts python -m unittest discover -s /app -p 'test_
 # Optional manual live synth smoke check (requires outbound network to the configured provider)
 docker compose exec -T poolbot_tts python /app/test_app.py
 
-# Opus encoder check
-docker compose run --rm poolbot ffmpeg -hide_banner -encoders | grep libopus
+# Opus encoder check (without attaching the persistent journal)
+docker compose run --no-deps --rm --volume /app/logs poolbot ffmpeg -hide_banner -encoders | grep libopus
 ```
 
 GitHub Actions CI(`.github/workflows/ci.yml`)는 pull request(열기·새 커밋·다시 열기), `develop`/`main` 브랜치로의 push, 수동 실행(`workflow_dispatch`)에서만 실행됩니다. 그 밖의 브랜치는 push 만으로는 CI가 실행되지 않으므로 PR을 열어야 검증됩니다. 같은 PR에 새 커밋이 올라오면 진행 중이던 이전 실행은 취소됩니다. CI는 Go 빌드/테스트/lint 와 Docker runtime QA 외에 `actionlint` 로 워크플로 파일을, `shellcheck` 로 `scripts/*.sh` 를 검사합니다.
