@@ -41,7 +41,7 @@ func TestActivityAndRepostInstantsRoundTripUnderNonUTCSession(t *testing.T) {
 		}
 		assertStoredInstant(t, "last_activity", channel.LastActivity)
 
-		enabled, err := db.GetAllEnabledChannels()
+		enabled, err := db.GetAllEnabledChannels(t.Context())
 		if err != nil || len(enabled) != 1 {
 			t.Fatalf("GetAllEnabledChannels returned channels=%+v err=%v", enabled, err)
 		}

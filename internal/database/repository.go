@@ -10,6 +10,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"poolbot/internal/models"
 	"poolbot/internal/tts"
 )
@@ -25,6 +27,44 @@ var ErrProbeTTSStateChanged = errors.New("probe TTS state changed concurrently")
 
 // ErrCleanupPermissionSuspended reports that a suspended policy must be resumed before replacement.
 var ErrCleanupPermissionSuspended = errors.New("cleanup permission is suspended")
+
+// CleanupPolicyCommitError reports an indeterminate commit of a cleanup policy mutation.
+// PolicyRevision identifies the attempted write, not proof that it committed.
+// An old or absent durable row does not prove rollback.
+type CleanupPolicyCommitError struct {
+	PolicyRevision int64
+	err            error
+}
+
+func (e *CleanupPolicyCommitError) Error() string {
+	return fmt.Sprintf("cleanup policy commit outcome unknown for revision %d: %v", e.PolicyRevision, e.err)
+}
+
+func (e *CleanupPolicyCommitError) Unwrap() error { return e.err }
+
+func commitCleanupPolicy(ctx context.Context, tx *sql.Tx, policyRevision int64) error {
+	if err := ctx.Err(); err != nil {
+		return err // No COMMIT has been attempted.
+	}
+	err := tx.Commit()
+	// Each caller commits at most once, so ErrTxDone here can only be a rollback
+	// by database/sql. pgx also identifies a ROLLBACK response or a failure to send.
+	if err == nil || err == sql.ErrTxDone || errors.Is(err, pgx.ErrTxCommitRollback) || pgconn.SafeToRetry(err) {
+		return err
+	}
+
+	var serverErr *pgconn.PgError
+	if errors.As(err, &serverErr) && serverErr.SeverityUnlocalized == "ERROR" {
+		switch serverErr.Code {
+		case "23502", "23503", "23505", "23514", "23P01", "40001", "40P01":
+			// Integrity checks and explicit serialization/deadlock aborts reject COMMIT.
+			return err
+		}
+	}
+	// pgx can return a bare context.Canceled after sending COMMIT. Neither it
+	// nor an arbitrary server error (e.g. 40003 or connection termination) proves rollback.
+	return &CleanupPolicyCommitError{PolicyRevision: policyRevision, err: err}
+}
 
 func normalizeTrimmedOptionalString(value *string) *string {
 	if value == nil {
@@ -99,6 +139,7 @@ func (d *Database) RecordCleanupPermissionDenial(ctx context.Context, guildID, c
 
 // ReactivateCleanupPermissionSuspension clears a suspended policy after the caller verifies permissions.
 // A stale or already resumed policy returns nil. Timer rows still belonging to the policy keep their schedule.
+// An indeterminate commit returns a wrapped *CleanupPolicyCommitError.
 func (d *Database) ReactivateCleanupPermissionSuspension(ctx context.Context, guildID, channelID string, policyRevision int64, now time.Time) (*models.Channel, error) {
 	tx, err := d.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
 	if err != nil {
@@ -156,7 +197,7 @@ func (d *Database) ReactivateCleanupPermissionSuspension(ctx context.Context, gu
 	if err := scanChannel(tx.QueryRowContext(ctx, query, channelRowID, normalizeLastActivityTimestamp(now)), &ch); err != nil {
 		return nil, fmt.Errorf("failed to reactivate cleanup permission suspension: %w", err)
 	}
-	if err := tx.Commit(); err != nil {
+	if err := commitCleanupPolicy(ctx, tx, ch.PolicyRevision); err != nil {
 		return nil, fmt.Errorf("failed to commit cleanup permission reactivation: %w", err)
 	}
 	return &ch, nil
@@ -201,6 +242,7 @@ func (d *Database) UpsertChannelConfig(config *models.ChannelConfig) error {
 }
 
 // ReplaceChannelConfig replaces a channel cleanup configuration with normalized values.
+// An indeterminate commit of an enabled replacement returns a wrapped *CleanupPolicyCommitError.
 func (d *Database) ReplaceChannelConfig(ctx context.Context, config *models.ChannelConfig, now time.Time) error {
 	if config == nil {
 		return fmt.Errorf("channel config is nil")
@@ -260,10 +302,10 @@ func (d *Database) ReplaceChannelConfig(ctx context.Context, config *models.Chan
 			last_activity = excluded.last_activity,
 			updated_at = CURRENT_TIMESTAMP
 		WHERE channels.permission_suspended_at IS NULL
-		RETURNING config_generation
+		RETURNING config_generation, policy_revision
 	`
 
-	var generation int64
+	var generation, policyRevision int64
 	if err := tx.QueryRowContext(ctx, query,
 		config.GuildID,
 		config.ChannelID,
@@ -271,14 +313,14 @@ func (d *Database) ReplaceChannelConfig(ctx context.Context, config *models.Chan
 		option,
 		config.Interval,
 		lastActivity,
-	).Scan(&generation); err != nil {
+	).Scan(&generation, &policyRevision); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return ErrCleanupPermissionSuspended
 		}
 		return fmt.Errorf("failed to replace channel config: %w", err)
 	}
 
-	if err := tx.Commit(); err != nil {
+	if err := commitCleanupPolicy(ctx, tx, policyRevision); err != nil {
 		return fmt.Errorf("commit channel config replacement: %w", err)
 	}
 	config.ConfigGeneration = int64Ptr(generation)
@@ -287,6 +329,7 @@ func (d *Database) ReplaceChannelConfig(ctx context.Context, config *models.Chan
 }
 
 // ReplaceTimerConfigAndRequeueMessageExpiries atomically persists a timer config update and requeues active expiry rows.
+// An indeterminate commit returns a wrapped *CleanupPolicyCommitError.
 func (d *Database) ReplaceTimerConfigAndRequeueMessageExpiries(ctx context.Context, config *models.ChannelConfig) error {
 	if config == nil {
 		return fmt.Errorf("channel config is nil")
@@ -329,10 +372,10 @@ func (d *Database) ReplaceTimerConfigAndRequeueMessageExpiries(ctx context.Conte
 			last_activity = excluded.last_activity,
 			updated_at = CURRENT_TIMESTAMP
 		WHERE channels.permission_suspended_at IS NULL
-		RETURNING config_generation
+		RETURNING config_generation, policy_revision
 	`
 
-	var generation int64
+	var generation, policyRevision int64
 	if err := tx.QueryRowContext(ctx, query,
 		config.GuildID,
 		config.ChannelID,
@@ -340,7 +383,7 @@ func (d *Database) ReplaceTimerConfigAndRequeueMessageExpiries(ctx context.Conte
 		option,
 		config.Interval,
 		nil,
-	).Scan(&generation); err != nil {
+	).Scan(&generation, &policyRevision); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return ErrCleanupPermissionSuspended
 		}
@@ -371,7 +414,7 @@ func (d *Database) ReplaceTimerConfigAndRequeueMessageExpiries(ctx context.Conte
 		return fmt.Errorf("failed to get atomically requeued rows affected: %w", err)
 	}
 
-	if err := tx.Commit(); err != nil {
+	if err := commitCleanupPolicy(ctx, tx, policyRevision); err != nil {
 		return fmt.Errorf("failed to commit atomic timer config requeue transaction: %w", err)
 	}
 	committed = true
@@ -565,6 +608,114 @@ func (d *Database) ClearLastActivityIfMatches(guildID, channelID string, expecte
 	}
 
 	return rowsAffected > 0, nil
+}
+
+// AdvanceInactiveActivity advances activity for an observed inactive policy, or returns nil on a CAS miss.
+// protectArmed also lets the exact observed arm advance its generation without moving its timestamp backward.
+func (d *Database) AdvanceInactiveActivity(ctx context.Context, expected models.Channel, at time.Time, protectArmed bool) (*models.Channel, error) {
+	if !isEnabledInactivePolicy(expected) {
+		return nil, nil
+	}
+
+	var protectedArm *time.Time
+	if protectArmed && expected.LastActivity != nil {
+		normalized := normalizeLastActivityTimestamp(*expected.LastActivity)
+		protectedArm = &normalized
+	}
+
+	query := `
+		UPDATE channels
+		SET last_activity = GREATEST(last_activity, $6::timestamptz),
+		    config_generation = config_generation + 1,
+		    updated_at = CURRENT_TIMESTAMP
+		WHERE guild_id = $1 AND channel_id = $2
+		  AND enabled = true AND LOWER(TRIM(option)) IN ('inactive', 'periodic')
+		  AND interval = $3 AND config_generation = $4 AND policy_revision = $5
+		  AND (last_activity IS NULL OR last_activity < $6 OR last_activity = $7::timestamptz)
+		RETURNING ` + channelConfigColumns
+
+	var ch models.Channel
+	err := scanChannel(d.db.QueryRowContext(ctx, query, expected.GuildID, expected.ChannelID, expected.Interval,
+		expected.ConfigGeneration, expected.PolicyRevision, normalizeLastActivityTimestamp(at), protectedArm), &ch)
+	if err == sql.ErrNoRows {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("failed to advance inactive activity: %w", err)
+	}
+	return &ch, nil
+}
+
+// ClearInactiveActivityIfCurrent clears the exact eligible arm without changing its policy identity.
+func (d *Database) ClearInactiveActivityIfCurrent(ctx context.Context, expected models.Channel) (bool, error) {
+	if !isEnabledInactivePolicy(expected) || expected.LastActivity == nil || expected.PermissionSuspendedAt != nil {
+		return false, nil
+	}
+
+	query := `
+		UPDATE channels
+		SET last_activity = NULL, updated_at = CURRENT_TIMESTAMP
+		WHERE guild_id = $1 AND channel_id = $2
+		  AND enabled = true AND LOWER(TRIM(option)) IN ('inactive', 'periodic')
+		  AND interval = $3 AND config_generation = $4 AND policy_revision = $5
+		  AND last_activity = $6::timestamptz
+		  AND denied_attempts = $7 AND denied_retry_at IS NOT DISTINCT FROM $8::timestamptz
+		  AND permission_suspended_at IS NULL
+		  AND (denied_retry_at IS NULL OR denied_retry_at <= clock_timestamp())
+	`
+
+	result, err := d.db.ExecContext(ctx, query, expected.GuildID, expected.ChannelID, expected.Interval,
+		expected.ConfigGeneration, expected.PolicyRevision, normalizeLastActivityTimestamp(*expected.LastActivity),
+		expected.DeniedAttempts, expected.DeniedRetryAt)
+	if err != nil {
+		return false, fmt.Errorf("failed to clear inactive activity: %w", err)
+	}
+	rowsAffected, err := result.RowsAffected()
+	if err != nil {
+		return false, fmt.Errorf("failed to get cleared inactive activity rows affected: %w", err)
+	}
+	return rowsAffected > 0, nil
+}
+
+// RemoveInactivePolicyIfCurrent deletes the exact observed inactive policy, including its arm and permission state.
+// It returns false with no error when the snapshot is stale or the policy is absent.
+func (d *Database) RemoveInactivePolicyIfCurrent(ctx context.Context, expected models.Channel) (bool, error) {
+	if !isEnabledInactivePolicy(expected) {
+		return false, nil
+	}
+
+	var lastActivity *time.Time
+	if expected.LastActivity != nil {
+		normalized := normalizeLastActivityTimestamp(*expected.LastActivity)
+		lastActivity = &normalized
+	}
+
+	query := `
+		DELETE FROM channels
+		WHERE guild_id = $1 AND channel_id = $2
+		  AND enabled = true AND LOWER(TRIM(option)) IN ('inactive', 'periodic')
+		  AND interval = $3 AND config_generation = $4 AND policy_revision = $5
+		  AND last_activity IS NOT DISTINCT FROM $6::timestamptz
+		  AND denied_attempts = $7 AND denied_retry_at IS NOT DISTINCT FROM $8::timestamptz
+		  AND permission_suspended_at IS NOT DISTINCT FROM $9::timestamptz
+	`
+
+	result, err := d.db.ExecContext(ctx, query, expected.GuildID, expected.ChannelID, expected.Interval,
+		expected.ConfigGeneration, expected.PolicyRevision, lastActivity,
+		expected.DeniedAttempts, expected.DeniedRetryAt, expected.PermissionSuspendedAt)
+	if err != nil {
+		return false, fmt.Errorf("failed to remove inactive policy: %w", err)
+	}
+	rowsAffected, err := result.RowsAffected()
+	if err != nil {
+		return false, fmt.Errorf("failed to get removed inactive policy rows affected: %w", err)
+	}
+	return rowsAffected > 0, nil
+}
+
+func isEnabledInactivePolicy(ch models.Channel) bool {
+	mode := strings.ToLower(strings.TrimSpace(ch.Option))
+	return ch.Enabled && (mode == "inactive" || mode == "periodic")
 }
 
 // GetTTSChannelConfig returns the guild-scoped TTS access configuration for one guild.
@@ -1530,10 +1681,10 @@ func (d *Database) RemoveChannelConfig(guildID, channelID string) error {
 }
 
 // GetAllEnabledChannels returns every enabled channel cleanup configuration.
-func (d *Database) GetAllEnabledChannels() ([]*models.Channel, error) {
+func (d *Database) GetAllEnabledChannels(ctx context.Context) ([]*models.Channel, error) {
 	query := `SELECT ` + channelConfigColumns + ` FROM channels WHERE enabled = true`
 
-	rows, err := d.db.Query(query)
+	rows, err := d.db.QueryContext(ctx, query)
 	if err != nil {
 		return nil, fmt.Errorf("failed to get enabled channels: %w", err)
 	}

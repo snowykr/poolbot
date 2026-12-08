@@ -1390,19 +1390,27 @@ func TestStartInactiveCleanupRuntimeMatchReplacesStaleGenerationOwner(t *testing
 
 func TestStartInactiveCleanupRuntimeTreatsEquivalentCurrentOwnerAsSuccess(t *testing.T) {
 	b := newTestBot()
+	t.Cleanup(b.Stop)
 	channel := &discordChannel{ID: "channel-1", GuildID: "guild-1", Name: "inactive-room"}
 	taskKey := fmt.Sprintf("%s:%s", channel.GuildID, channel.ID)
 	armedAt := normalizeTimestamp(time.Now().UTC())
-	validated := make(chan struct{}, 4)
+	entered := make(chan struct{}, 2)
+	allow := make(chan struct{})
+	release := sync.OnceFunc(func() { close(allow) })
+	defer release()
+	var reads, installs atomic.Int32
 	b.getChannelConfigFn = func(guildID, channelID string) (*models.Channel, error) {
-		select {
-		case validated <- struct{}{}:
-		default:
+		if reads.Add(1) <= 2 {
+			entered <- struct{}{}
+			<-allow
 		}
-		return &models.Channel{GuildID: guildID, ChannelID: channelID, Enabled: true, Option: CleanupModeInactive, Interval: 300, LastActivity: &armedAt}, nil
+		return &models.Channel{GuildID: guildID, ChannelID: channelID, Enabled: true, Option: CleanupModeInactive, Interval: 300, LastActivity: &armedAt, PolicyRevision: 3}, nil
 	}
-
-	b.cleanupTasksMux.Lock()
+	b.afterConditionalCleanupTaskSetFn = func(string, *CleanupTask) { installs.Add(1) }
+	started := make(chan struct{}, 2)
+	b.afterInactiveStartupDelayComputedFn = func(string, *CleanupTask, time.Duration) {
+		started <- struct{}{}
+	}
 	errCh := make(chan error, 2)
 	for i := 0; i < 2; i++ {
 		go func() {
@@ -1412,16 +1420,15 @@ func TestStartInactiveCleanupRuntimeTreatsEquivalentCurrentOwnerAsSuccess(t *tes
 
 	for i := 0; i < 2; i++ {
 		select {
-		case <-validated:
+		case <-entered:
 		case <-time.After(time.Second):
-			b.cleanupTasksMux.Unlock()
-			t.Fatal("expected both inactive starters to validate the same live snapshot")
+			t.Fatal("expected both inactive starters to enter the same live policy read")
 		}
 	}
-	b.cleanupTasksMux.Unlock()
+	release()
 
 	select {
-	case <-validated:
+	case <-started:
 	case <-time.After(time.Second):
 		t.Fatal("expected one equivalent inactive runtime to launch startup validation")
 	}
@@ -1440,8 +1447,8 @@ func TestStartInactiveCleanupRuntimeTreatsEquivalentCurrentOwnerAsSuccess(t *tes
 	b.cleanupTasksMux.RLock()
 	task := b.cleanupTasks[taskKey]
 	b.cleanupTasksMux.RUnlock()
-	if task == nil {
-		t.Fatal("expected equivalent inactive owner to remain registered")
+	if task == nil || installs.Load() != 1 {
+		t.Fatalf("expected one equivalent owner to remain registered, got task=%+v installs=%d", task, installs.Load())
 	}
 	if task.Mode != CleanupModeInactive {
 		t.Fatalf("expected inactive task mode %q, got %q", CleanupModeInactive, task.Mode)
@@ -3043,7 +3050,7 @@ func TestInactiveGenerationFinalizeSkipsLastActivityClearWhenGenerationAdvancesA
 		generation = advancedGeneration // Replace the arm at the same timestamp as the admitted delete completes.
 		return nil
 	}
-	b.clearLastActivityIfMatchesFn = func(string, string, *time.Time) (bool, error) {
+	b.clearInactiveActivityIfCurrentFn = func(context.Context, models.Channel) (bool, error) {
 		t.Fatal("the completed delete does not allow clearing a replacement arm")
 		return false, nil
 	}
@@ -3132,6 +3139,7 @@ func TestInactiveCleanupFencesDisgoDispatchAfterRateLimitWait(t *testing.T) {
 			var waits, guardedWait, clears, denials, retries int
 			var readsAfterStop, denialRechecks int
 			var stopStarted, stopResolved, localRefused bool
+			var finalizationSnapshot *models.Channel
 			var replacement *CleanupTask
 			pendingStop := tt.change == "post-read stop" || tt.change == "finalization stop"
 			completedStop := tt.change == "completed post-read stop"
@@ -3181,8 +3189,14 @@ func TestInactiveCleanupFencesDisgoDispatchAfterRateLimitWait(t *testing.T) {
 				}
 			}}
 			b.getInactiveCleanupChannelConfigFn = func(readCtx context.Context, guildID, channelID string) (*models.Channel, error) {
-				if readCtx != ctx || guildID != channel.GuildID || channelID != channel.ID {
-					t.Fatalf("policy read did not use the worker context and channel: %v %s/%s", readCtx, guildID, channelID)
+				if guildID != channel.GuildID || channelID != channel.ID {
+					t.Fatalf("policy read escaped its channel: %s/%s", guildID, channelID)
+				}
+				if readCtx != ctx {
+					if readCtx != b.backgroundContext() || !b.cleanupStopInProgress(run.taskKey) {
+						t.Fatalf("unexpected policy read context: %v", readCtx)
+					}
+					return b.getChannelConfigFn(guildID, channelID)
 				}
 				if tt.change == "initial cancel" {
 					cancel()
@@ -3240,12 +3254,19 @@ func TestInactiveCleanupFencesDisgoDispatchAfterRateLimitWait(t *testing.T) {
 						}
 					}
 				}
+				if tt.wantClear && waits > 0 && !limiter.locked {
+					if finalizationSnapshot != nil {
+						t.Fatal("unexpected extra config read after final reauthorization")
+					}
+					finalizationSnapshot = &snapshot
+				}
 				return &snapshot, nil
 			}
-			b.clearLastActivityIfMatchesFn = func(guildID, channelID string, expected *time.Time) (bool, error) {
+			b.clearInactiveActivityIfCurrentFn = func(writeCtx context.Context, expected models.Channel) (bool, error) {
 				clears++
-				if guildID != channel.GuildID || channelID != channel.ID || !timestampsEqual(expected, &armedAt) || limiter.locked {
-					t.Errorf("unexpected clear: %s/%s at %v, limiter locked=%t", guildID, channelID, expected, limiter.locked)
+				if writeCtx != ctx || ctx.Err() != nil || limiter.locked || finalizationSnapshot == nil ||
+					expected != *finalizationSnapshot || expected.UpdatedAt.IsZero() {
+					t.Fatalf("clear must use the worker context and fresh finalization row: got %+v, want %+v, locked=%t, ctxErr=%v", expected, finalizationSnapshot, limiter.locked, ctx.Err())
 				}
 				live.LastActivity = nil
 				return true, nil
@@ -3315,6 +3336,10 @@ func TestInactiveCleanupFencesDisgoDispatchAfterRateLimitWait(t *testing.T) {
 						body = `{"code":50001,"message":"Missing Access"}`
 					}
 				}
+				if status == http.StatusNoContent {
+					// The final read must see newer row metadata than the deletion's policy check.
+					live.UpdatedAt = now.Add(time.Duration(len(requests)) * time.Microsecond)
+				}
 				return &http.Response{StatusCode: status, Header: headers, Body: io.NopCloser(strings.NewReader(body))}, nil
 			})
 			b.runtime = newDisgoRuntime(&disgobot.Client{Rest: disgorest.New(disgorest.NewClient("test-token",
@@ -3370,7 +3395,7 @@ func TestInactiveCleanupRefusesStalePageDeleteHook(t *testing.T) {
 		t.Fatal("stale policy reached the injected page delete")
 		return 0
 	}
-	b.clearLastActivityIfMatchesFn = func(string, string, *time.Time) (bool, error) {
+	b.clearInactiveActivityIfCurrentFn = func(context.Context, models.Channel) (bool, error) {
 		t.Fatal("stale policy reached activity clear")
 		return false, nil
 	}

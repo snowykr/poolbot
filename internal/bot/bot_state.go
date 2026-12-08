@@ -24,6 +24,12 @@ type Bot struct {
 	cleanupTasks                     map[string]*CleanupTask
 	cleanupTaskStops                 map[string]int
 	cleanupTasksMux                  sync.RWMutex
+	inactiveActivity                 *inactiveActivityFence
+	inactiveActivityQueue            inactiveActivityQueue
+	inactiveActivityRecovery         inactiveActivityRecovery
+	removeInactivePolicyIfCurrentFn  func(context.Context, models.Channel) (bool, error)
+	ensureTimerRecoveryExpiryFn      func(context.Context, *models.MessageExpiry, int, timerQueueRecoveryScope) (bool, error)
+	inactiveActivityIngressMux       sync.Mutex // Gateway source ordering only; never under cleanupTasksMux or across I/O.
 	guildTTSAccessReconciles         map[string]*guildTTSAccessReconcileState
 	guildTTSAccessReconcilesMux      sync.Mutex
 	liveTTSAccessMemberRefreshes     map[liveTTSAccessMemberRefreshKey]*liveVoiceStateHandle
@@ -177,7 +183,7 @@ type Bot struct {
 	timerNowFn                                               func() time.Time
 	cleanupNowFn                                             func() time.Time
 	cleanupWaitFn                                            func(ctx context.Context, delay time.Duration) bool
-	clearLastActivityIfMatchesFn                             func(guildID, channelID string, expected *time.Time) (bool, error)
+	clearInactiveActivityIfCurrentFn                         func(ctx context.Context, expected models.Channel) (bool, error)
 	recordCleanupPermissionDenialFn                          func(ctx context.Context, guildID, channelID string, policyRevision int64, observedAttempts int, retryAt time.Time) (*models.Channel, error)
 	afterInactiveStartupDelayComputedFn                      func(taskKey string, task *CleanupTask, delay time.Duration)
 	afterInactiveStartupLookupFn                             func(guildID, channelID string, channel *discordChannel)

@@ -61,9 +61,19 @@ func musicURLCandidateQuery(handle musicURLMessageHandle) (string, bool) {
 }
 
 func (b *Bot) handleMusicURLMessageIngressHandle(handle musicURLMessageHandle, complete func(config *models.MusicChannel, nonMusic bool)) musicURLIngressAdmission {
+	start, _, admission := b.reserveMusicURLMessageIngress(handle, complete)
+	if start != nil {
+		start()
+	}
+	return admission
+}
+
+// reserveMusicURLMessageIngress reserves source order before earlier gateway work settles.
+// The caller must start or cancel a successful reservation exactly once.
+func (b *Bot) reserveMusicURLMessageIngress(handle musicURLMessageHandle, complete func(config *models.MusicChannel, nonMusic bool)) (start, cancel func(), admission musicURLIngressAdmission) {
 	query, ok := musicURLCandidateQuery(handle)
 	if b == nil || !ok {
-		return musicURLIngressNotCandidate
+		return nil, nil, musicURLIngressNotCandidate
 	}
 	guildID := strings.TrimSpace(handle.guildID)
 	channelID := strings.TrimSpace(handle.channelID)
@@ -88,19 +98,18 @@ func (b *Bot) handleMusicURLMessageIngressHandle(handle musicURLMessageHandle, c
 	if b.musicCommandContext().Err() != nil {
 		discard("shutdown")
 		settle(nil, false)
-		return musicURLIngressDropped
+		return nil, nil, musicURLIngressDropped
 	}
 	slot, reserved := b.reserveMusicGuildWork(guildID)
 	if !reserved {
 		discard("guild_busy")
 		settle(nil, false)
-		return musicURLIngressDropped
+		return nil, nil, musicURLIngressDropped
 	}
-	defer slot.cancelUnlessStarted()
 	decisionCtx = slot.ctx
 	context.AfterFunc(slot.ctx, func() { settle(nil, false) })
 	authorized := false
-	slot.start(musicGuildWork{
+	work := musicGuildWork{
 		run: func(ctx context.Context) {
 			defer settle(nil, false)
 			if reason := slot.abandonReason(); reason != nil {
@@ -137,8 +146,11 @@ func (b *Bot) handleMusicURLMessageIngressHandle(handle musicURLMessageHandle, c
 			}
 			b.notifyMusicURLIngressFailure(guildID, channelID, messageID, userID, reason)
 		},
-	})
-	return musicURLIngressScheduled
+	}
+	return func() {
+		defer slot.cancelUnlessStarted()
+		slot.start(work)
+	}, slot.cancelUnlessStarted, musicURLIngressScheduled
 }
 
 func (b *Bot) addMusicTrackFromURLMessage(requestCtx context.Context, guildID, channelID, messageID, userID, query string) {

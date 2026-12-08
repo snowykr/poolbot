@@ -65,12 +65,13 @@ var syncTTSRoleGrantJournalDirectory = func(path string) error {
 
 // CleanupTask represents a scheduled cleanup task for a Discord channel.
 type CleanupTask struct {
-	ChannelID  string
-	Interval   int
-	Mode       string
-	armedAt    *time.Time
-	generation int64
-	cancel     context.CancelFunc
+	ChannelID      string
+	Interval       int
+	Mode           string
+	armedAt        *time.Time
+	generation     int64
+	policyRevision int64 // Inactive only; zero for legacy generation-only callers (stored revisions start at one).
+	cancel         context.CancelFunc
 
 	armedFromPersistedActivity bool
 	stopSequence               uint64 // guarded by Bot.cleanupTasksMux
@@ -80,6 +81,7 @@ type inactiveStartupRestoreSnapshot struct {
 	interval       int
 	lastActivity   *time.Time
 	generation     int64
+	policyRevision int64
 	observedDenial *models.Channel
 }
 
@@ -320,13 +322,24 @@ func newInactiveStartupRestoreSnapshotWithGeneration(interval int, lastActivity 
 	}
 }
 
+func newInactiveStartupRestoreSnapshot(config *models.Channel) inactiveStartupRestoreSnapshot {
+	snapshot := newInactiveStartupRestoreSnapshotWithGeneration(config.Interval, config.LastActivity, config.ConfigGeneration)
+	snapshot.policyRevision = config.PolicyRevision
+	return snapshot
+}
+
 func (s inactiveStartupRestoreSnapshot) equal(other inactiveStartupRestoreSnapshot) bool {
-	return s.interval == other.interval && timestampsEqual(s.lastActivity, other.lastActivity) && s.generation == other.generation
+	return s.policyRevision == other.policyRevision && s.generation == other.generation &&
+		s.interval == other.interval && timestampsEqual(s.lastActivity, other.lastActivity)
 }
 
 func (s inactiveStartupRestoreSnapshot) supersedes(other inactiveStartupRestoreSnapshot) bool {
 	if s.equal(other) {
 		return false
+	}
+	if s.policyRevision != other.policyRevision {
+		// A legacy hint has no ordering across revisions and must be revalidated.
+		return s.policyRevision == 0 || other.policyRevision == 0 || s.policyRevision > other.policyRevision
 	}
 	if s.generation != other.generation {
 		return s.generation > other.generation
@@ -374,6 +387,7 @@ func newBotWithBackend(ctx context.Context, cancel context.CancelFunc, cfg *conf
 		db:                            db,
 		cleanupTasks:                  make(map[string]*CleanupTask),
 		cleanupTaskStops:              make(map[string]int),
+		inactiveActivity:              newInactiveActivityFence(inactiveActivityTotalLimit, inactiveActivityGuildLimit),
 		guildTTSAccessReconciles:      make(map[string]*guildTTSAccessReconcileState),
 		liveTTSAccessMemberRefreshes:  make(map[liveTTSAccessMemberRefreshKey]*liveVoiceStateHandle),
 		ttsAccessInterestedGuilds:     make(map[string]ttsAccessInterestedGuildState),
@@ -454,7 +468,8 @@ func New(cfg *config.Config, db *database.Database) (*Bot, error) {
 	return bot, nil
 }
 
-// Start opens the Discord runtimes. The caller must Stop the bot even if startup fails.
+// Start seeds the cleanup policy inventory, then opens the Discord runtimes.
+// The caller must Stop the bot even if startup fails.
 func (b *Bot) Start(ctx context.Context) (err error) {
 	b.startupMu.Lock()
 	b.startupCtx = ctx
@@ -476,6 +491,9 @@ func (b *Bot) Start(ctx context.Context) (err error) {
 	}
 	if err := ctx.Err(); err != nil {
 		return err
+	}
+	if err := b.seedInactiveActivityInventory(ctx); err != nil {
+		return fmt.Errorf("failed to seed cleanup policy inventory: %w", err)
 	}
 	if b.sessionOpenFn != nil {
 		if err := b.sessionOpenFn(ctx); err != nil {
@@ -637,17 +655,107 @@ func persistentDataLoadInterrupted(ctx context.Context) error {
 	return nil
 }
 
+func (b *Bot) getAllEnabledChannels(ctx context.Context) ([]*models.Channel, error) {
+	if b.getAllEnabledChannelsFn != nil {
+		return b.getAllEnabledChannelsFn()
+	}
+	if b.db == nil {
+		return nil, fmt.Errorf("database is unavailable")
+	}
+	return b.db.GetAllEnabledChannels(ctx)
+}
+
+func (b *Bot) seedInactiveActivityInventory(ctx context.Context) error {
+	// Only the synthetic session hook can run without an inventory source.
+	if b.sessionOpenFn != nil && b.db == nil && b.getAllEnabledChannelsFn == nil {
+		return ctx.Err()
+	}
+	channels, err := b.getAllEnabledChannels(ctx)
+	if err != nil {
+		return err
+	}
+	fence := b.inactiveActivity
+	if fence == nil {
+		return fmt.Errorf("cleanup policy fence is unavailable")
+	}
+
+	b.persistentDataRecoveriesMux.Lock()
+	defer b.persistentDataRecoveriesMux.Unlock()
+	if err := registerInactiveActivityInventory(ctx, fence, channels); err != nil {
+		return err
+	}
+	fence.mu.Lock()
+	fence.startupInventorySeeded = true
+	fence.mu.Unlock()
+	return ctx.Err()
+}
+
+func registerInactiveActivityInventory(ctx context.Context, fence *inactiveActivityFence, channels []*models.Channel) error {
+	for _, ch := range channels {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if ch == nil || !ch.Enabled {
+			continue
+		}
+		if _, err := normalizePersistedCleanupConfig(ch.Option, ch.Interval); err != nil {
+			continue
+		}
+		if !fence.register(ch.GuildID, ch.ChannelID) {
+			return fmt.Errorf("could not register cleanup policy for guild %q channel %q", ch.GuildID, ch.ChannelID)
+		}
+	}
+	return ctx.Err()
+}
+
+func (b *Bot) registerInactiveActivityStartup(ctx context.Context, channels []*models.Channel) (bool, error) {
+	fence := b.inactiveActivity
+	if fence == nil {
+		return false, nil
+	}
+
+	// READY and recovery can overlap. Only the first complete load opens the
+	// fence. Never replay a seeded inventory: the fresh list can already be
+	// stale relative to live policy setup or retirement.
+	b.persistentDataRecoveriesMux.Lock()
+	defer b.persistentDataRecoveriesMux.Unlock()
+	fence.mu.Lock()
+	ready, seeded := fence.ready, fence.startupInventorySeeded
+	fence.mu.Unlock()
+	if err := ctx.Err(); ready || err != nil {
+		return seeded, err
+	}
+	if !seeded {
+		// Direct bootstrap fixtures can load persistent data without Start.
+		if err := registerInactiveActivityInventory(ctx, fence, channels); err != nil {
+			return false, err
+		}
+	}
+	fence.finishRegistration()
+	// A pre-ready wake may have drained before any of this evidence could be
+	// claimed. Wake recovery again before starting any restore or retirement.
+	b.signalInactiveActivityRecovery()
+	return seeded, nil
+}
+
 func (b *Bot) loadPersistentData() error {
 	ctx := b.backgroundContext()
-	var channels []*models.Channel
-	var err error
-	if b.getAllEnabledChannelsFn != nil {
-		channels, err = b.getAllEnabledChannelsFn()
-	} else {
-		channels, err = b.db.GetAllEnabledChannels()
+	if err := persistentDataLoadInterrupted(ctx); err != nil {
+		return err
 	}
+	channels, err := b.getAllEnabledChannels(ctx)
 	if err != nil {
 		return fmt.Errorf("failed to get enabled channels: %w", err)
+	}
+
+	// A worker can become due as soon as it is restored. Finish registration
+	// only after a complete READY-time read and before launching any restores.
+	if err := persistentDataLoadInterrupted(ctx); err != nil {
+		return err
+	}
+	seeded, err := b.registerInactiveActivityStartup(ctx, channels)
+	if err != nil {
+		return err
 	}
 
 	logger.Info("Found %d enabled channels in configuration", len(channels))
@@ -656,10 +764,19 @@ func (b *Bot) loadPersistentData() error {
 		if err := persistentDataLoadInterrupted(ctx); err != nil {
 			return err
 		}
+		if ch == nil || !ch.Enabled {
+			continue
+		}
 		normalizedMode, err := normalizePersistedCleanupConfig(ch.Option, ch.Interval)
 		if err != nil {
 			if strings.EqualFold(strings.TrimSpace(ch.Option), CleanupModeTimer) && ch.Interval > models.TimerCleanupMaximumIntervalSeconds {
-				retired, retireErr := b.retirePersistedTimerCleanupConfigWithGeneration(ch.GuildID, ch.ChannelID, ch.Interval, ch.ConfigGeneration)
+				var retired bool
+				var retireErr error
+				if b.db != nil {
+					retired, retireErr = b.retireTimerPolicyWithLifetime(ctx, *ch)
+				} else {
+					retired, retireErr = b.retirePersistedTimerCleanupConfigWithGeneration(ch.GuildID, ch.ChannelID, ch.Interval, ch.ConfigGeneration)
+				}
 				if retireErr != nil {
 					logger.Warn("Failed to retire timer cleanup config for channel ID %s during startup: %v", ch.ChannelID, retireErr)
 					continue
@@ -674,13 +791,21 @@ func (b *Bot) loadPersistentData() error {
 			logger.Warn("Skipping invalid cleanup config for channel ID %s: %v", ch.ChannelID, err)
 			continue
 		}
+		// READY can see unmanaged writes or a first setup's provisional
+		// registration. Only committed managed membership authorizes restore.
+		if seeded && !b.inactiveActivity.hasManagedPolicy(ch.GuildID, ch.ChannelID) {
+			logger.Warn("Skipping startup restore for unmanaged cleanup policy in guild %s channel %s", ch.GuildID, ch.ChannelID)
+			continue
+		}
 
 		if normalizedMode == CleanupModeInactive {
 			if ch.PermissionSuspendedAt != nil {
 				continue
 			}
-			if ch.LastActivity == nil || ch.DeniedRetryAt != nil {
-				b.launchInactiveStartupRestoreWithGeneration(ch.GuildID, ch.ChannelID, ch.Interval, ch.LastActivity, ch.ConfigGeneration)
+			// Exact retirement can outlive the lookup that authorized it. Keep
+			// both under the tracked restore, off the startup load path.
+			if ch.LastActivity == nil || ch.DeniedRetryAt != nil || b.usesExactInactivePolicyRetirement() {
+				b.launchInactiveStartupRestoreSnapshot(ch.GuildID, ch.ChannelID, newInactiveStartupRestoreSnapshot(ch))
 				continue
 			}
 		}
@@ -691,6 +816,7 @@ func (b *Bot) loadPersistentData() error {
 			continue
 		}
 
+		// Only the legacy nil-fence fixtures reach this inline inactive lookup.
 		channel, err := b.lookupCleanupChannelTarget(ch.ChannelID)
 		if interrupted := persistentDataLoadInterrupted(ctx); interrupted != nil {
 			return interrupted
@@ -710,16 +836,11 @@ func (b *Bot) loadPersistentData() error {
 				continue
 			}
 			logger.Warn("Channel ID %s unavailable during startup, scheduling inactive runtime restore: %v", ch.ChannelID, err)
-			snapshot := newInactiveStartupRestoreSnapshotWithGeneration(ch.Interval, ch.LastActivity, ch.ConfigGeneration)
+			snapshot := newInactiveStartupRestoreSnapshot(ch)
 			if classifyDiscordRequestFailure(err) == discordRequestFailureAccessDenied {
 				snapshot.observedDenial = ch
 			}
 			b.launchInactiveStartupRestoreSnapshot(ch.GuildID, ch.ChannelID, snapshot)
-			continue
-		}
-
-		if !ch.Enabled {
-			logger.Debug("Channel %s (ID: %s) is disabled, skipping", channel.Name, ch.ChannelID)
 			continue
 		}
 
@@ -729,17 +850,17 @@ func (b *Bot) loadPersistentData() error {
 			if ch.LastActivity != nil {
 				var matches bool
 				var config *models.Channel
-				config, matches, restoreErr = b.currentInactiveSnapshotConfig(channel.GuildID, channel.ID, ch.Interval, ch.LastActivity, ch.ConfigGeneration)
+				config, matches, restoreErr = b.currentInactiveSnapshotConfigForPolicy(ctx, channel.GuildID, channel.ID, ch.Interval, ch.LastActivity, ch.ConfigGeneration, ch.PolicyRevision)
 				if interrupted := persistentDataLoadInterrupted(ctx); interrupted != nil {
 					return interrupted
 				}
 				if restoreErr == nil && matches {
-					started = b.restoreInactiveCleanupRuntimeIfMissingTarget(ctx, channel, config.Interval, config.LastActivity, config.ConfigGeneration)
+					started = b.restoreInactiveCleanupRuntimeIfMissingForPolicy(ctx, channel, config.Interval, config.LastActivity, config.ConfigGeneration, config.PolicyRevision)
 				}
 			}
 			if restoreErr != nil {
 				logger.Warn("Failed to validate inactive cleanup startup restore for channel %s, scheduling retry: %v", ch.ChannelID, restoreErr)
-				b.launchInactiveStartupRestoreWithGeneration(ch.GuildID, ch.ChannelID, ch.Interval, ch.LastActivity, ch.ConfigGeneration)
+				b.launchInactiveStartupRestoreSnapshot(ch.GuildID, ch.ChannelID, newInactiveStartupRestoreSnapshot(ch))
 				continue
 			}
 			if started {
@@ -985,6 +1106,10 @@ func (b *Bot) onMessageCreate(m *discordMessageCreate) {
 }
 
 func (b *Bot) handleMessageCreateRoutingHandles(activity messageCreateHandle, musicURL musicURLMessageHandle, tts ttsIngressMessageHandle) {
+	if fence := b.inactiveActivity; fence != nil {
+		b.admitInactiveGatewayActivity(fence, activity, musicURL, tts)
+		return
+	}
 	if !b.handleMessageCreateActivityHandle(&activity) {
 		return
 	}
@@ -4989,6 +5114,15 @@ func (b *Bot) scanTimerRecoveryMessages(ctx context.Context, channel cleanupChan
 		return nil
 	}
 
+	if b.db != nil && !scope.isScoped() {
+		scope = timerQueueRecoveryScope{
+			policyRevision:   config.PolicyRevision,
+			configGeneration: config.ConfigGeneration,
+		}
+		if scope.policyRevision <= 0 || scope.configGeneration <= 0 {
+			return fmt.Errorf("timer recovery requires an exact persisted policy version")
+		}
+	}
 	interval := time.Duration(config.Interval) * time.Second
 	beforeID := ""
 	deleteOnly := false
@@ -5102,6 +5236,9 @@ func (b *Bot) scanTimerRecoveryMessages(ctx context.Context, channel cleanupChan
 func (b *Bot) ensureTimerRecoveryExpiry(ctx context.Context, expiry *models.MessageExpiry, interval int, scope timerQueueRecoveryScope) (bool, error) {
 	if !scope.isScoped() {
 		return b.ensureMessageExpiryIfTimerConfigMatches(expiry, interval, expiry.ConfigGeneration)
+	}
+	if b.ensureTimerRecoveryExpiryFn != nil {
+		return b.ensureTimerRecoveryExpiryFn(ctx, expiry, interval, scope)
 	}
 	if b.db == nil {
 		return false, fmt.Errorf("database is unavailable")
@@ -5297,6 +5434,30 @@ func (b *Bot) lookupCleanupChannelTarget(channelID string) (cleanupChannelTarget
 	return newCleanupChannelTarget(channel), nil
 }
 
+func (b *Bot) lookupInactiveStartupCleanupChannelTarget(ctx context.Context, channelID string) (cleanupChannelTarget, error) {
+	if err := ctx.Err(); err != nil {
+		return cleanupChannelTarget{}, err
+	}
+	if b.getChannelFn != nil || !b.usesExactInactivePolicyRetirement() {
+		return b.lookupCleanupChannelTarget(channelID)
+	}
+	if channel, err := b.getCachedChannel(channelID); err == nil && channel != nil {
+		return newCleanupChannelTarget(channel), nil
+	}
+	if err := ctx.Err(); err != nil {
+		return cleanupChannelTarget{}, err
+	}
+	runtime, ok := b.resolveDiscordRuntime().(discordContextChannelRuntime)
+	if !ok {
+		return cleanupChannelTarget{}, fmt.Errorf("contextual discord channel lookup is unavailable")
+	}
+	channel, err := runtime.channelWithContext(ctx, channelID)
+	if err != nil {
+		return cleanupChannelTarget{}, err
+	}
+	return newCleanupChannelTarget(channel), nil
+}
+
 func isTerminalChannelLookupError(err error) bool {
 	return classifyDiscordRequestFailure(err) == discordRequestFailureChannelGone
 }
@@ -5372,6 +5533,9 @@ func (b *Bot) dispatchInactiveCleanupWorkerTarget(channel cleanupChannelTarget, 
 	return b.startInactiveCleanupRuntimeWithGenerationHintTarget(channel, interval, lastActivity, nil, defaultTimerGeneration)
 }
 
+// refreshInactiveLastActivity is reachable only from the nil-fence staging
+// paths for gateway receipts and downtime history. The fenced paths use a
+// contextual advance against an exact policy row instead.
 func (b *Bot) refreshInactiveLastActivity(guildID, channelID string, lastActivity *time.Time) error {
 	if b.refreshInactiveLastActivityFn != nil {
 		return b.refreshInactiveLastActivityFn(guildID, channelID, lastActivity)
@@ -5703,6 +5867,10 @@ func (b *Bot) currentInactiveSnapshotConfig(guildID, channelID string, snapshotI
 }
 
 func (b *Bot) currentInactiveSnapshotConfigContext(ctx context.Context, guildID, channelID string, snapshotInterval int, snapshotLastActivity *time.Time, snapshotGeneration int64) (*models.Channel, bool, error) {
+	return b.currentInactiveSnapshotConfigForPolicy(ctx, guildID, channelID, snapshotInterval, snapshotLastActivity, snapshotGeneration, 0)
+}
+
+func (b *Bot) currentInactiveSnapshotConfigForPolicy(ctx context.Context, guildID, channelID string, snapshotInterval int, snapshotLastActivity *time.Time, snapshotGeneration, policyRevision int64) (*models.Channel, bool, error) {
 	snapshotGeneration = normalizeInactiveCleanupGeneration(snapshotGeneration)
 
 	config, err := b.getInactiveCleanupChannelConfig(ctx, guildID, channelID)
@@ -5723,7 +5891,8 @@ func (b *Bot) currentInactiveSnapshotConfigContext(ctx context.Context, guildID,
 	if !timestampsEqual(config.LastActivity, snapshotLastActivity) {
 		return nil, false, nil
 	}
-	if normalizeInactiveCleanupGeneration(config.ConfigGeneration) != snapshotGeneration {
+	if (policyRevision != 0 && config.PolicyRevision != policyRevision) ||
+		normalizeInactiveCleanupGeneration(config.ConfigGeneration) != snapshotGeneration {
 		return nil, false, nil
 	}
 
@@ -5753,13 +5922,18 @@ func (b *Bot) startInactiveStartupRestore(taskKey, guildID, channelID string, sn
 	}
 
 	restoreCtx := b.activeInactiveStartupRestoreContext(taskKey)
-	go func(snapshot inactiveStartupRestoreSnapshot) {
+	if !b.goBackground("inactive_startup_restore", func() {
 		defer b.completeInactiveStartupRestore(taskKey, guildID, channelID)
+		if restoreCtx.Err() != nil {
+			return
+		}
 		if snapshot.observedDenial != nil && !b.recordInactiveStartupDenial(restoreCtx, snapshot.observedDenial) {
 			return
 		}
-		b.runInactiveStartupRestore(restoreCtx, guildID, channelID, snapshot.interval, snapshot.lastActivity, snapshot.generation)
-	}(snapshot)
+		b.runInactiveStartupRestoreSnapshot(restoreCtx, guildID, channelID, snapshot)
+	}) {
+		b.completeInactiveStartupRestore(taskKey, guildID, channelID)
+	}
 }
 
 func (b *Bot) activeInactiveStartupRestoreContext(taskKey string) context.Context {
@@ -5786,7 +5960,7 @@ func (s *inactiveStartupRestoreState) endActive() {
 }
 
 func (b *Bot) endInactiveStartupRestoreIfConfigMovedOn(taskKey, guildID, channelID string) {
-	if b.getChannelConfigFn == nil && b.db == nil {
+	if b.getInactiveCleanupChannelConfigFn == nil && b.getChannelConfigFn == nil && b.db == nil {
 		return
 	}
 
@@ -5799,7 +5973,7 @@ func (b *Bot) endInactiveStartupRestoreIfConfigMovedOn(taskKey, guildID, channel
 	snapshot, observedCtx := state.active, state.activeCtx
 	b.inactiveStartupRestoresMux.Unlock()
 
-	stillCurrent, err := b.persistedInactiveCleanupConfigMatches(guildID, channelID, snapshot.interval, snapshot.lastActivity, snapshot.generation)
+	_, stillCurrent, err := b.currentInactiveSnapshotConfigForPolicy(observedCtx, guildID, channelID, snapshot.interval, snapshot.lastActivity, snapshot.generation, snapshot.policyRevision)
 	if err != nil || stillCurrent {
 		return
 	}
@@ -5881,16 +6055,23 @@ func (b *Bot) shouldStartInactiveStartupRestoreSnapshot(taskKey, guildID, channe
 	currentTask, exists := b.cleanupTasks[taskKey]
 	b.cleanupTasksMux.RUnlock()
 	if exists && currentTask.Mode == CleanupModeInactive {
-		if !shouldReplaceInactiveTask(currentTask, snapshot.interval, snapshot.lastActivity, snapshot.generation) {
+		if !shouldReplaceInactiveTask(currentTask, snapshot.interval, snapshot.lastActivity, snapshot.generation, snapshot.policyRevision) {
 			logger.Debug("Skipping inactive cleanup startup restore launch for channel %s because equal or fresher inactive runtime already exists", channelID)
 			return false
 		}
 	}
-	if b.getChannelConfigFn == nil && b.db == nil {
+	ctx := b.activeInactiveStartupRestoreContext(taskKey)
+	if ctx.Err() != nil {
+		return false
+	}
+	if b.getInactiveCleanupChannelConfigFn == nil && b.getChannelConfigFn == nil && b.db == nil {
 		return true
 	}
 
-	_, matches, err := b.currentInactiveSnapshotConfig(guildID, channelID, snapshot.interval, snapshot.lastActivity, snapshot.generation)
+	_, matches, err := b.currentInactiveSnapshotConfigForPolicy(ctx, guildID, channelID, snapshot.interval, snapshot.lastActivity, snapshot.generation, snapshot.policyRevision)
+	if ctx.Err() != nil {
+		return false
+	}
 	if err != nil {
 		return true
 	}
@@ -5902,26 +6083,30 @@ func (b *Bot) shouldStartInactiveStartupRestoreSnapshot(taskKey, guildID, channe
 	return true
 }
 
-func (b *Bot) inactiveRuntimeSatisfiesSnapshot(taskKey string, interval int, lastActivity *time.Time, generation int64) bool {
+func (b *Bot) inactiveRuntimeSatisfiesSnapshot(taskKey string, config *models.Channel) bool {
 	currentTask := b.currentCleanupTask(taskKey)
 	if currentTask == nil || currentTask.Mode != CleanupModeInactive {
 		return false
 	}
 
-	return !shouldReplaceInactiveTask(currentTask, interval, lastActivity, generation)
+	return !shouldReplaceInactiveTask(currentTask, config.Interval, config.LastActivity, config.ConfigGeneration, config.PolicyRevision)
 }
 
 func (b *Bot) runInactiveStartupRestore(ctx context.Context, guildID, channelID string, snapshotInterval int, snapshotLastActivity *time.Time, snapshotGeneration int64) {
-	if snapshotLastActivity == nil {
-		b.armSuspendedInactiveCleanupFromMissedActivity(ctx, guildID, channelID, snapshotInterval, snapshotGeneration)
+	b.runInactiveStartupRestoreSnapshot(ctx, guildID, channelID, newInactiveStartupRestoreSnapshotWithGeneration(snapshotInterval, snapshotLastActivity, snapshotGeneration))
+}
+
+func (b *Bot) runInactiveStartupRestoreSnapshot(ctx context.Context, guildID, channelID string, snapshot inactiveStartupRestoreSnapshot) {
+	if snapshot.lastActivity == nil {
+		b.armSuspendedInactiveCleanupFromMissedActivitySnapshot(ctx, guildID, channelID, snapshot)
 		return
 	}
 
 	failures := 0
 	taskKey := fmt.Sprintf("%s:%s", guildID, channelID)
 
-	for {
-		config, matches, err := b.currentInactiveSnapshotConfig(guildID, channelID, snapshotInterval, snapshotLastActivity, snapshotGeneration)
+	for ctx.Err() == nil {
+		config, matches, err := b.currentInactiveSnapshotConfigForPolicy(ctx, guildID, channelID, snapshot.interval, snapshot.lastActivity, snapshot.generation, snapshot.policyRevision)
 		if err != nil {
 			delay := computeTimerRetryDelay(failures)
 			failures++
@@ -5936,13 +6121,16 @@ func (b *Bot) runInactiveStartupRestore(ctx context.Context, guildID, channelID 
 			return
 		}
 
+		// Legacy restore requests carry only the arm/generation. Once a live
+		// policy is read, do not switch revisions during this restore attempt.
+		snapshot.policyRevision = config.PolicyRevision
 		var observedInactiveTask *CleanupTask
 		b.cleanupTasksMux.RLock()
 		currentTask, exists := b.cleanupTasks[taskKey]
 		b.cleanupTasksMux.RUnlock()
 		if exists {
 			if currentTask.Mode == CleanupModeInactive {
-				if !shouldReplaceInactiveTask(currentTask, config.Interval, config.LastActivity, config.ConfigGeneration) {
+				if !shouldReplaceInactiveTask(currentTask, config.Interval, config.LastActivity, config.ConfigGeneration, config.PolicyRevision) {
 					logger.Debug("Skipping inactive cleanup startup restore for channel %s because equal or fresher inactive runtime already exists", channelID)
 					return
 				}
@@ -5970,16 +6158,28 @@ func (b *Bot) runInactiveStartupRestore(ctx context.Context, guildID, channelID 
 			}
 		}
 
-		channel, err := b.lookupCleanupChannelTarget(channelID)
+		observed := copyInactiveRetirementPolicy(*config)
+		if b.inactiveStartupRetirementPending(observed) {
+			return
+		}
+		channel, err := b.lookupInactiveStartupCleanupChannelTarget(ctx, channelID)
+		if err == nil && (channel.GuildID != guildID || channel.ID != channelID) {
+			err = fmt.Errorf("inactive cleanup startup lookup for %s returned a different channel", taskKey)
+		}
 		if err != nil {
-			if classifyDiscordRequestFailure(err) == discordRequestFailureAccessDenied {
-				if !b.recordInactiveStartupDenial(ctx, config) {
+			target := cleanupChannelTarget{GuildID: guildID, ID: channelID, Name: channelID}
+			if ctx.Err() != nil || b.handoffTerminalInactiveCleanupRound(target, &observed, err) {
+				return
+			}
+			failure := classifyInactiveCleanupRequestFailure(err)
+			if failure == discordRequestFailureAccessDenied {
+				if !b.recordInactiveStartupDenial(ctx, &observed) {
 					return
 				}
 				continue
 			}
-			if isTerminalChannelLookupError(err) {
-				config, matches, refreshErr := b.currentInactiveSnapshotConfig(guildID, channelID, snapshotInterval, snapshotLastActivity, snapshotGeneration)
+			if failure == discordRequestFailureChannelGone {
+				config, matches, refreshErr := b.currentInactiveSnapshotConfigForPolicy(ctx, guildID, channelID, snapshot.interval, snapshot.lastActivity, snapshot.generation, snapshot.policyRevision)
 				if refreshErr != nil {
 					delay := computeTimerRetryDelay(failures)
 					failures++
@@ -6030,7 +6230,7 @@ func (b *Bot) runInactiveStartupRestore(ctx context.Context, guildID, channelID 
 			b.afterInactiveStartupLookupFn(guildID, channelID, channel.discordChannel())
 		}
 
-		config, matches, err = b.currentInactiveSnapshotConfig(guildID, channelID, snapshotInterval, snapshotLastActivity, snapshotGeneration)
+		config, matches, err = b.currentInactiveSnapshotConfigForPolicy(ctx, guildID, channelID, snapshot.interval, snapshot.lastActivity, snapshot.generation, snapshot.policyRevision)
 		if err != nil {
 			delay := computeTimerRetryDelay(failures)
 			failures++
@@ -6045,14 +6245,14 @@ func (b *Bot) runInactiveStartupRestore(ctx context.Context, guildID, channelID 
 			return
 		}
 
-		if config.PermissionSuspendedAt != nil {
+		if ctx.Err() != nil || config.PermissionSuspendedAt != nil {
 			return
 		}
 		if config.DeniedRetryAt != nil && config.DeniedRetryAt.After(b.cleanupNow()) {
 			continue
 		}
 		if observedInactiveTask != nil {
-			started, restartErr := b.restartInactiveCleanupRuntimeIfCurrentTarget(channel, config.Interval, config.LastActivity, config.ConfigGeneration, observedInactiveTask)
+			started, restartErr := b.restartInactiveCleanupRuntimeForPolicy(ctx, channel, config.Interval, config.LastActivity, config.ConfigGeneration, config.PolicyRevision, observedInactiveTask)
 			if restartErr != nil {
 				delay := computeTimerRetryDelay(failures)
 				failures++
@@ -6068,12 +6268,15 @@ func (b *Bot) runInactiveStartupRestore(ctx context.Context, guildID, channelID 
 			}
 		}
 
-		if b.restoreInactiveCleanupRuntimeIfMissingTarget(b.backgroundContext(), channel, config.Interval, config.LastActivity, config.ConfigGeneration) {
+		if ctx.Err() != nil {
+			return
+		}
+		if b.restoreInactiveCleanupRuntimeIfMissingForPolicy(b.backgroundContext(), channel, config.Interval, config.LastActivity, config.ConfigGeneration, config.PolicyRevision) {
 			logger.Info("Restored inactive cleanup task for channel %s", channel.Name)
 			return
 		}
 
-		config, matches, err = b.currentInactiveSnapshotConfig(guildID, channelID, snapshotInterval, snapshotLastActivity, snapshotGeneration)
+		config, matches, err = b.currentInactiveSnapshotConfigForPolicy(ctx, guildID, channelID, snapshot.interval, snapshot.lastActivity, snapshot.generation, snapshot.policyRevision)
 		if err != nil {
 			delay := computeTimerRetryDelay(failures)
 			failures++
@@ -6087,7 +6290,7 @@ func (b *Bot) runInactiveStartupRestore(ctx context.Context, guildID, channelID 
 			logger.Debug("Stopping inactive cleanup startup restore for channel %s because live config no longer matches startup snapshot", channelID)
 			return
 		}
-		if b.inactiveRuntimeSatisfiesSnapshot(taskKey, config.Interval, config.LastActivity, config.ConfigGeneration) {
+		if b.inactiveRuntimeSatisfiesSnapshot(taskKey, config) {
 			logger.Debug("Stopping inactive cleanup startup restore for channel %s because equal or fresher inactive runtime won the final install race", channelID)
 			return
 		}
@@ -6095,6 +6298,25 @@ func (b *Bot) runInactiveStartupRestore(ctx context.Context, guildID, channelID 
 		logger.Debug("Retrying inactive cleanup startup restore for channel %s because runtime ownership changed during final install", channelID)
 		continue
 	}
+}
+
+// A later startup restore can be admitted as soon as the previous restore
+// hands off its terminal result. Let recovery settle that exact policy first.
+func (b *Bot) inactiveStartupRetirementPending(observed models.Channel) bool {
+	if b.inactiveActivity == nil {
+		return false
+	}
+	snapshot := b.inactiveActivity.snapshot(observed.ChannelID)
+	if snapshot.guildID != observed.GuildID {
+		return false
+	}
+	if snapshot.retired != nil && snapshot.retired.revision == observed.PolicyRevision {
+		return true
+	}
+	block, ok := snapshot.recoveryBlock.(*inactiveActivityReconcileBlocked)
+	return ok && block.isInactiveRetirement() && sameInactiveActivityArm(block.observed, observed) &&
+		block.observed.DeniedAttempts == observed.DeniedAttempts && timestampsEqual(block.observed.DeniedRetryAt, observed.DeniedRetryAt) &&
+		timestampsEqual(block.observed.PermissionSuspendedAt, observed.PermissionSuspendedAt)
 }
 
 func (b *Bot) recordInactiveStartupDenial(ctx context.Context, observed *models.Channel) bool {
@@ -6112,7 +6334,11 @@ func (b *Bot) recordInactiveStartupDenial(ctx context.Context, observed *models.
 }
 
 func (b *Bot) armSuspendedInactiveCleanupFromMissedActivity(ctx context.Context, guildID, channelID string, interval int, generation int64) {
-	channel := cleanupChannelTarget{GuildID: guildID, ID: channelID}
+	b.armSuspendedInactiveCleanupFromMissedActivitySnapshot(ctx, guildID, channelID, newInactiveStartupRestoreSnapshotWithGeneration(interval, nil, generation))
+}
+
+func (b *Bot) armSuspendedInactiveCleanupFromMissedActivitySnapshot(ctx context.Context, guildID, channelID string, snapshot inactiveStartupRestoreSnapshot) {
+	channel := cleanupChannelTarget{GuildID: guildID, ID: channelID, Name: channelID}
 	failures := 0
 	waitBeforeRetry := func() bool {
 		delay := computeTimerRetryDelay(failures)
@@ -6125,7 +6351,10 @@ func (b *Bot) armSuspendedInactiveCleanupFromMissedActivity(ctx context.Context,
 			return
 		}
 
-		config, matches, err := b.currentInactiveSnapshotConfig(guildID, channelID, interval, nil, generation)
+		if b.inactiveActivity != nil && !b.waitForCleanupTaskStopResolution(ctx, channel.taskKey(), nil) {
+			return
+		}
+		config, matches, err := b.currentInactiveSnapshotConfigForPolicy(ctx, guildID, channelID, snapshot.interval, nil, snapshot.generation, snapshot.policyRevision)
 		if err != nil {
 			logger.Warn("Retrying suspended inactive cleanup restore for channel %s after config lookup failed: %v", channelID, err)
 			if !waitBeforeRetry() {
@@ -6133,7 +6362,7 @@ func (b *Bot) armSuspendedInactiveCleanupFromMissedActivity(ctx context.Context,
 			}
 			continue
 		}
-		if !matches || config.PermissionSuspendedAt != nil {
+		if ctx.Err() != nil || !matches || config.PermissionSuspendedAt != nil {
 			return
 		}
 		if config.DeniedRetryAt != nil {
@@ -6144,8 +6373,9 @@ func (b *Bot) armSuspendedInactiveCleanupFromMissedActivity(ctx context.Context,
 				continue
 			}
 		}
+		snapshot.policyRevision = config.PolicyRevision
 		stillCurrent := func() (bool, error) {
-			current, matches, err := b.currentInactiveSnapshotConfig(guildID, channelID, interval, nil, generation)
+			current, matches, err := b.currentInactiveSnapshotConfigForPolicy(ctx, guildID, channelID, snapshot.interval, nil, snapshot.generation, snapshot.policyRevision)
 			if err != nil || !matches || ctx.Err() != nil || current.PolicyRevision != config.PolicyRevision {
 				return false, err
 			}
@@ -6155,7 +6385,36 @@ func (b *Bot) armSuspendedInactiveCleanupFromMissedActivity(ctx context.Context,
 			return true, nil
 		}
 
-		missedActivity, err := b.newestHumanActivityInChannel(ctx, channel, nil, stillCurrent)
+		observed := copyInactiveRetirementPolicy(*config)
+		if b.inactiveStartupRetirementPending(observed) {
+			return
+		}
+		var missedActivity *time.Time
+		if b.inactiveActivity != nil {
+			_, err = b.verifyInactiveActivityHistory(ctx, channel, observed, func(scope *models.Channel) (bool, error) {
+				if b.cleanupStopInProgress(channel.taskKey()) {
+					return false, errInactiveCleanupStopOverlap
+				}
+				current, matches, err := b.currentInactiveSnapshotConfigForPolicy(ctx, guildID, channelID, scope.Interval, nil, scope.ConfigGeneration, scope.PolicyRevision)
+				if err != nil || !matches || ctx.Err() != nil || !sameInactiveActivityPolicy(current, scope) {
+					return false, err
+				}
+				if b.cleanupStopInProgress(channel.taskKey()) {
+					return false, errInactiveCleanupStopOverlap
+				}
+				err = b.checkInactiveCleanupRoundPolicy(current, scope)
+				return err == nil, err
+			})
+			if err == nil {
+				return
+			}
+		} else {
+			// Nil-fence staging fixtures use the unscoped history seam.
+			missedActivity, err = b.newestHumanActivityInChannel(ctx, channel, nil, nil, stillCurrent)
+		}
+		if ctx.Err() != nil || b.handoffTerminalInactiveCleanupRound(channel, &observed, err) {
+			return
+		}
 		if stdErrors.Is(err, errInactiveCleanupDenialStateChanged) {
 			continue
 		}
@@ -6164,15 +6423,15 @@ func (b *Bot) armSuspendedInactiveCleanupFromMissedActivity(ctx context.Context,
 			return
 		}
 		if err != nil {
-			failure := classifyDiscordRequestFailure(err)
+			failure := classifyInactiveCleanupRequestFailure(err)
 			if failure == discordRequestFailureAccessDenied {
-				if !b.recordInactiveStartupDenial(ctx, config) {
+				if !b.recordInactiveStartupDenial(ctx, &observed) {
 					return
 				}
 				continue
 			}
 			if failure == discordRequestFailureChannelGone {
-				_, retireErr := b.retirePersistedInactiveCleanupConfigWithGeneration(guildID, channelID, interval, nil, generation)
+				_, retireErr := b.retirePersistedInactiveCleanupConfigWithGeneration(guildID, channelID, snapshot.interval, nil, snapshot.generation)
 				if retireErr == nil {
 					logger.Warn("Stopping suspended inactive cleanup restore for channel %s and retiring its config because the channel no longer exists: %v", channelID, err)
 					return
@@ -6694,13 +6953,19 @@ func (b *Bot) runTimerQueueRecoveryRequest(ctx context.Context, request timerQue
 }
 
 func (b *Bot) retireTimerQueueRecoveryConfig(ctx context.Context, request timerQueueRecoveryLaunchRequest, config *models.Channel) (bool, error) {
-	if !request.scope.isScoped() {
-		return b.retirePersistedTimerCleanupConfigWithGeneration(request.guildID, request.channelID, config.Interval, config.ConfigGeneration)
+	if config == nil || !request.scope.matches(config) {
+		return false, nil
 	}
-	if b.db == nil {
+	if b.db != nil {
+		if config.GuildID != request.guildID || config.ChannelID != request.channelID {
+			return false, nil
+		}
+		return b.retireTimerPolicyWithLifetime(ctx, *config)
+	}
+	if request.scope.isScoped() {
 		return false, fmt.Errorf("database is unavailable")
 	}
-	return b.db.RemoveTimerPolicyIfMatchesAndInvalidateMessageExpiries(ctx, request.guildID, request.channelID, config.Interval, request.scope.configGeneration, request.scope.policyRevision)
+	return b.retirePersistedTimerCleanupConfigWithGeneration(request.guildID, request.channelID, config.Interval, config.ConfigGeneration)
 }
 
 func (b *Bot) persistTimerQueueRecoveryDenial(ctx context.Context, attempt *timerQueueRecoveryAttempt) timerQueueRecoveryOutcome {
@@ -6889,7 +7154,8 @@ func (b *Bot) updateLastActivity(guildID, channelID string, lastActivity *time.T
 		channel = cleanupChannelTarget{GuildID: guildID, ID: channelID}
 	}
 
-	_, matchesLiveConfig, err := b.currentInactiveSnapshotConfig(guildID, channelID, decision.Interval, lastActivity, decision.ConfigGeneration)
+	ctx := b.backgroundContext()
+	config, matchesLiveConfig, err := b.currentInactiveSnapshotConfigContext(ctx, guildID, channelID, decision.Interval, lastActivity, decision.ConfigGeneration)
 	if err != nil {
 		logger.Warn("Deferring inactive cleanup restart for channel %s because live config revalidation failed: %v", channelID, err)
 		b.launchInactiveStartupRestoreWithGeneration(guildID, channelID, decision.Interval, lastActivity, decision.ConfigGeneration)
@@ -6899,6 +7165,7 @@ func (b *Bot) updateLastActivity(guildID, channelID string, lastActivity *time.T
 		logger.Debug("Skipping inactive cleanup restart for channel %s because live config changed after last activity update", channelID)
 		return nil
 	}
+	snapshot := newInactiveStartupRestoreSnapshot(config)
 
 	b.cleanupTasksMux.Lock()
 	currentTask, exists := b.cleanupTasks[taskKey]
@@ -6906,11 +7173,11 @@ func (b *Bot) updateLastActivity(guildID, channelID string, lastActivity *time.T
 		if currentTask.Mode != CleanupModeInactive {
 			b.cleanupTasksMux.Unlock()
 			logger.Debug("Deferring inactive cleanup restart for channel %s because runtime mode changed to %s", channelID, currentTask.Mode)
-			b.launchInactiveStartupRestoreWithGeneration(guildID, channelID, decision.Interval, lastActivity, decision.ConfigGeneration)
+			b.launchInactiveStartupRestoreSnapshot(guildID, channelID, snapshot)
 			return nil
 		}
 		if currentTask != observedTask {
-			if !shouldReplaceInactiveTask(currentTask, decision.Interval, lastActivity, decision.ConfigGeneration) {
+			if !shouldReplaceInactiveTask(currentTask, config.Interval, config.LastActivity, config.ConfigGeneration, config.PolicyRevision) {
 				b.cleanupTasksMux.Unlock()
 				logger.Debug("Skipping inactive cleanup restart for channel %s because runtime task changed during lookup", channelID)
 				return nil
@@ -6922,28 +7189,28 @@ func (b *Bot) updateLastActivity(guildID, channelID string, lastActivity *time.T
 	}
 	b.cleanupTasksMux.Unlock()
 
-	started, err := b.restartInactiveCleanupRuntimeIfCurrentTarget(channel, decision.Interval, lastActivity, decision.ConfigGeneration, observedTask)
+	started, err := b.restartInactiveCleanupRuntimeForPolicy(ctx, channel, config.Interval, config.LastActivity, config.ConfigGeneration, config.PolicyRevision, observedTask)
 	if err != nil {
 		return err
 	}
 	if !started {
-		_, matchesLiveConfig, revalidateErr := b.currentInactiveSnapshotConfig(guildID, channelID, decision.Interval, lastActivity, decision.ConfigGeneration)
+		_, matchesLiveConfig, revalidateErr := b.currentInactiveSnapshotConfigForPolicy(ctx, guildID, channelID, snapshot.interval, snapshot.lastActivity, snapshot.generation, snapshot.policyRevision)
 		if revalidateErr != nil {
 			logger.Warn("Deferring inactive cleanup restart for channel %s because final revalidation after restart miss failed: %v", channelID, revalidateErr)
-			b.launchInactiveStartupRestoreWithGeneration(guildID, channelID, decision.Interval, lastActivity, decision.ConfigGeneration)
+			b.launchInactiveStartupRestoreSnapshot(guildID, channelID, snapshot)
 			return nil
 		}
 		if !matchesLiveConfig {
 			logger.Debug("Skipping inactive cleanup restart for channel %s because live config changed before recovery scheduling", channelID)
 			return nil
 		}
-		if b.inactiveRuntimeSatisfiesSnapshot(taskKey, decision.Interval, lastActivity, decision.ConfigGeneration) {
+		if b.inactiveRuntimeSatisfiesSnapshot(taskKey, config) {
 			logger.Debug("Skipping inactive cleanup restart for channel %s because equal or fresher inactive runtime already satisfies the snapshot", channelID)
 			return nil
 		}
 
 		logger.Debug("Deferring inactive cleanup restart for channel %s because runtime ownership changed before restart", channelID)
-		b.launchInactiveStartupRestoreWithGeneration(guildID, channelID, decision.Interval, lastActivity, decision.ConfigGeneration)
+		b.launchInactiveStartupRestoreSnapshot(guildID, channelID, snapshot)
 		return nil
 	}
 
@@ -6956,7 +7223,10 @@ func (b *Bot) updateLastActivity(guildID, channelID string, lastActivity *time.T
 	return nil
 }
 
-func shouldReplaceInactiveTask(currentTask *CleanupTask, expectedInterval int, lastActivity *time.Time, expectedGeneration int64) bool {
+func shouldReplaceInactiveTask(currentTask *CleanupTask, expectedInterval int, lastActivity *time.Time, expectedGeneration, policyRevision int64) bool {
+	if currentTask.policyRevision != policyRevision {
+		return true
+	}
 	currentGeneration := inactiveCleanupTaskGeneration(currentTask)
 	expectedGeneration = normalizeInactiveCleanupGeneration(expectedGeneration)
 	if currentGeneration != 0 {
