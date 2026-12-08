@@ -16,6 +16,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"poolbot/internal/config"
@@ -2302,39 +2303,54 @@ func TestStreamTTSPlaybackStopsDelayedSpeakingAfterFirstSendFailure(t *testing.T
 }
 
 func TestRunTTSPlaybackJobAddsSpeakingLeadBeforeFirstBufferedSend(t *testing.T) {
-	b, synth, _, conn, currentConfig := newPlaybackTestBot(t)
-	b.currentTTSTargetVoiceChannelIDFn = func(guildID string) string { return "voice-1" }
-	conn.forcePreSignalFn = func() bool { return true }
-	synth.streamResponseFn = func(ctx context.Context, req tts.SynthesizeRequest) (*tts.SynthesizeStreamResponse, error) {
-		stream := append(buildTestOggPage(1, 0, 0, []byte{8}, []byte("OpusHead")), buildTestOggPage(1, 1, 0, []byte{3}, []byte{0x01, 0x02, 0x03})...)
-		return &tts.SynthesizeStreamResponse{Body: io.NopCloser(bytes.NewReader(stream)), ContentType: "audio/ogg"}, nil
-	}
-	firstSendAt := time.Time{}
-	conn.sendFrameFn = func(ctx context.Context, frame []byte) error {
-		conn.mu.Lock()
-		conn.frames = append(conn.frames, append([]byte(nil), frame...))
-		conn.mu.Unlock()
-		if firstSendAt.IsZero() {
-			firstSendAt = time.Now()
+	synctest.Test(t, func(t *testing.T) {
+		b, synth, _, conn, currentConfig := newPlaybackTestBot(t)
+		b.currentTTSTargetVoiceChannelIDFn = func(string) string { return "voice-1" }
+		conn.forcePreSignalFn = func() bool { return true }
+		synth.streamResponseFn = func(context.Context, tts.SynthesizeRequest) (*tts.SynthesizeStreamResponse, error) {
+			return &tts.SynthesizeStreamResponse{Body: io.NopCloser(strings.NewReader("broken-stream")), ContentType: "audio/ogg"}, nil
 		}
-		return nil
-	}
+		firstAudio := []byte{0x01, 0x02, 0x03}
+		b.encodeTTSAudioFn = func(_ context.Context, wav []byte) ([]byte, error) {
+			if string(wav) != "RIFF....WAVE" {
+				t.Fatalf("buffered encoder received %q, want WAV fallback", wav)
+			}
+			return append(buildTestOggPage(1, 0, 0, []byte{8}, []byte("OpusHead")), buildTestOggPage(1, 1, 0, []byte{3}, firstAudio)...), nil
+		}
+		var speakingAt, firstSendAt time.Time
+		conn.speakingFn = func(state bool) error {
+			if state {
+				speakingAt = time.Now()
+			}
+			return nil
+		}
+		conn.sendFrameFn = func(_ context.Context, frame []byte) error {
+			if firstSendAt.IsZero() {
+				if !bytes.Equal(frame, firstAudio) {
+					t.Fatalf("first send = %x, want buffered encoder packet %x", frame, firstAudio)
+				}
+				firstSendAt = time.Now()
+			}
+			return nil
+		}
 
-	job := &ttsIngressJob{GuildID: "guild-1", MessageID: "job-speaking-lead", AuthorID: "author-1", TargetVoiceChannelID: "voice-1", VoiceKey: tts.VoiceKeyGTTSKo, ConfigGeneration: currentConfig.ConfigGeneration, NormalizedText: "안녕하세요"}
-	startedAt := time.Now()
-	if err := b.runTTSPlaybackJob(context.Background(), &ttsSessionPlaybackControl{}, job); err != nil {
-		t.Fatalf("runTTSPlaybackJob returned error: %v", err)
-	}
-	if firstSendAt.IsZero() {
-		t.Fatal("expected first buffered send timestamp to be recorded")
-	}
-	if lead := firstSendAt.Sub(startedAt); lead < 50*time.Millisecond {
-		t.Fatalf("expected speaking lead before first buffered send, got %s", lead)
-	}
-	_, speakingStates, _ := conn.snapshot()
-	if len(speakingStates) < 1 || !speakingStates[0] {
-		t.Fatalf("expected speaking to be enabled before first buffered send, got %v", speakingStates)
-	}
+		job := &ttsIngressJob{GuildID: "guild-1", MessageID: "job-speaking-lead", AuthorID: "author-1", TargetVoiceChannelID: "voice-1", VoiceKey: tts.VoiceKeyGTTSKo, ConfigGeneration: currentConfig.ConfigGeneration, NormalizedText: "안녕하세요"}
+		if err := b.runTTSPlaybackJob(t.Context(), &ttsSessionPlaybackControl{}, job); err != nil {
+			t.Fatalf("runTTSPlaybackJob returned error: %v", err)
+		}
+		streams, streamRequests := synth.streamSnapshot()
+		_, _, buffered, bufferedRequests := synth.snapshot()
+		if streams != 1 || !streamRequests[0].AcceptOgg || buffered != 1 || bufferedRequests[0].AcceptOgg {
+			t.Fatalf("want one Ogg request then one buffered fallback, got stream=%+v buffered=%+v", streamRequests, bufferedRequests)
+		}
+		if speakingAt.IsZero() || firstSendAt.IsZero() || firstSendAt.Sub(speakingAt) != 60*time.Millisecond {
+			t.Fatalf("buffered speaking lead = %s (speaking=%v send=%v), want 60ms", firstSendAt.Sub(speakingAt), speakingAt, firstSendAt)
+		}
+		_, speakingStates, _ := conn.snapshot()
+		if !slices.Equal(speakingStates, []bool{true, false}) {
+			t.Fatalf("buffered speaking states = %v, want [true false]", speakingStates)
+		}
+	})
 }
 
 func TestStreamTTSPlaybackAddsSpeakingLeadBeforeFirstSend(t *testing.T) {

@@ -19,8 +19,9 @@ import (
 
 func TestManagedMusicPlaybackPlaysQueuedTracksFIFOOnOneConnection(t *testing.T) {
 	first, second := setupManagedMusicTestAudio(t)
-	t.Chdir(t.TempDir())
-	logger.Init("info")
+	logDir := t.TempDir()
+	logPath := filepath.Join(logDir, "poolbot.log")
+	logger.Init("info", logDir)
 	t.Cleanup(func() {
 		if err := logger.Close(); err != nil {
 			t.Errorf("close playback test log: %v", err)
@@ -80,8 +81,8 @@ func TestManagedMusicPlaybackPlaysQueuedTracksFIFOOnOneConnection(t *testing.T) 
 	if bytes.Equal(conn.frames[0], conn.frames[firstEnd]) {
 		t.Fatal("the two tracks sent identical first audio packets")
 	}
-	waitForManagedMusicTrackSuccess(ctx, t, first)
-	waitForManagedMusicTrackSuccess(ctx, t, second)
+	waitForManagedMusicTrackSuccess(ctx, t, logPath, first)
+	waitForManagedMusicTrackSuccess(ctx, t, logPath, second)
 }
 
 func TestManagedMusicPlaybackStopsSendingOnSessionContextCancel(t *testing.T) {
@@ -603,14 +604,14 @@ func waitForManagedMusicPlaybackIdle(ctx context.Context, t *testing.T, manager 
 
 // The Bot logs session transitions asynchronously, so idle alone is not proof
 // that a track completed successfully or that its outcome has been logged yet.
-func waitForManagedMusicTrackSuccess(ctx context.Context, t *testing.T, track music.Track) {
+func waitForManagedMusicTrackSuccess(ctx context.Context, t *testing.T, logPath string, track music.Track) {
 	t.Helper()
 	identity := fmt.Sprintf(` guild_id=%q voice_channel_id=%q queue_item_id=%q `, track.GuildID, track.VoiceChannelID, track.QueueItemID)
 	const event = `event="music_session" action="play_track" outcome=`
 	ticker := time.NewTicker(time.Millisecond)
 	defer ticker.Stop()
 	for {
-		logs, err := os.ReadFile(filepath.Join("logs", "poolbot.log"))
+		logs, err := os.ReadFile(logPath)
 		if err != nil {
 			t.Fatalf("read playback test log: %v", err)
 		}

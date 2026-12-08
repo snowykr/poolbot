@@ -733,6 +733,59 @@ func TestClaimDueMessageExpiriesSkipsLockedRow(t *testing.T) {
 	}
 }
 
+func TestPostgresClaimDueMessageExpiriesUsesClockAfterLockWait(t *testing.T) {
+	t.Parallel()
+	target := newMigratedTestDatabase(t)
+	// Use one query message: a separate prepare would wait for the table lock
+	// before the transaction whose clock we want to distinguish even starts.
+	db := target.connect(t, "default_query_exec_mode=simple_protocol")
+	raw := target.open(t)
+	id := seedDueMessageExpiry(t, raw, "lock-relative-lease")
+	ctx, cancel := context.WithTimeout(t.Context(), postgresProofTimeout)
+	defer cancel()
+	claimantPID := singleSessionPID(ctx, t, db)
+	holder := mustConn(ctx, t, raw)
+	holderPID := backendPID(ctx, t, holder)
+	tx, err := holder.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	if _, err := tx.ExecContext(ctx, `LOCK TABLE message_expiries IN ACCESS EXCLUSIVE MODE`); err != nil {
+		t.Fatal(err)
+	}
+	var claimed []*models.MessageExpiry
+	finished := make(chan error, 1)
+	go func() {
+		rows, err := db.ClaimDueMessageExpiries("worker")
+		claimed = rows
+		finished <- err
+	}()
+	awaitDatabaseCondition(ctx, t, raw, finished, "claim to wait past its transaction start", `
+		SELECT EXISTS (
+			SELECT 1 FROM pg_stat_activity
+			WHERE pid = $1 AND $2 = ANY(pg_blocking_pids(pid))
+			  AND xact_start < clock_timestamp() - interval '10 milliseconds'
+		)
+	`, claimantPID, holderPID)
+	var beforeUnlock time.Time
+	if err := raw.QueryRowContext(ctx, `SELECT clock_timestamp()`).Scan(&beforeUnlock); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.Rollback(); err != nil {
+		t.Fatal(err)
+	}
+	if err := awaitPostgresResult(ctx, t, finished); err != nil {
+		t.Fatal(err)
+	}
+	if len(claimed) != 1 || claimed[0].ID != id || claimed[0].LeaseUntil == nil {
+		t.Fatalf("expected one leased expiry %d, got %+v", id, claimed)
+	}
+	if deadline, minimum := *claimed[0].LeaseUntil, beforeUnlock.Add(messageExpiryLeaseDuration); deadline.Before(minimum) {
+		t.Fatalf("claim lease used pre-lock clock: lease_until=%v, want >= %v", deadline, minimum)
+	}
+}
+
 func TestTimerExpiryEnsureAndReactivationLockOrdering(t *testing.T) {
 	t.Parallel()
 	for _, ensureFirst := range []bool{true, false} {

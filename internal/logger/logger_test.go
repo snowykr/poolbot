@@ -25,8 +25,7 @@ func resetLoggerAfter(t *testing.T) {
 
 func captureConsoleAndFileOutput(t *testing.T, stdoutIsATerminal bool, level string, emit func()) (console, file string) {
 	t.Helper()
-	tmpDir := t.TempDir()
-	t.Chdir(tmpDir)
+	logDir := filepath.Join(t.TempDir(), "logs")
 	resetLoggerAfter(t)
 
 	reader, writer, err := os.Pipe()
@@ -48,7 +47,7 @@ func captureConsoleAndFileOutput(t *testing.T, stdoutIsATerminal bool, level str
 		consoleBytes <- data
 	}()
 
-	Init(level)
+	Init(level, logDir)
 	emit()
 	if err := Close(); err != nil {
 		t.Fatalf("Close returned error: %v", err)
@@ -57,7 +56,7 @@ func captureConsoleAndFileOutput(t *testing.T, stdoutIsATerminal bool, level str
 		t.Fatalf("closing stdout pipe returned error: %v", err)
 	}
 
-	fileBytes, err := os.ReadFile(filepath.Join(tmpDir, "logs", "poolbot.log"))
+	fileBytes, err := os.ReadFile(filepath.Join(logDir, "poolbot.log"))
 	if err != nil && !os.IsNotExist(err) {
 		t.Fatalf("ReadFile returned error: %v", err)
 	}
@@ -152,14 +151,13 @@ func TestStdoutTerminalCheckRejectsNonTTYCharacterDevice(t *testing.T) {
 }
 
 func TestInitFallsBackToStdoutWhenLogDirCannotBeCreated(t *testing.T) {
-	dir := t.TempDir()
-	t.Chdir(dir)
+	logDir := filepath.Join(t.TempDir(), "logs")
 	resetLoggerAfter(t)
-	if err := os.WriteFile(filepath.Join(dir, "logs"), []byte("blocker"), 0o644); err != nil {
+	if err := os.WriteFile(logDir, []byte("blocker"), 0o644); err != nil {
 		t.Fatalf("failed to create blocking file: %v", err)
 	}
 
-	Init("debug")
+	Init("debug", logDir)
 
 	if logRotator != nil || log.Out != os.Stdout {
 		t.Fatalf("rotator = %v, output = %T; want no rotator and stdout output", logRotator, log.Out)
@@ -197,30 +195,28 @@ func TestInitClosesPreviousRotatorOnReinit(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
+			firstLogDir := filepath.Join(t.TempDir(), "logs")
+			secondLogDir := filepath.Join(t.TempDir(), "logs")
 			resetLoggerAfter(t)
-			firstDir := t.TempDir()
-			t.Chdir(firstDir)
-			Init("debug")
+			Init("debug", firstLogDir)
 			Info("open first rotator")
-			firstLogPath := filepath.Join(firstDir, "logs", "poolbot.log")
+			firstLogPath := filepath.Join(firstLogDir, "poolbot.log")
 			if countOpenFileDescriptorsForPath(t, firstLogPath) == 0 {
 				t.Fatalf("expected the first rotator to hold %s open", firstLogPath)
 			}
 
-			secondDir := t.TempDir()
 			if tt.blockSecondLogDir {
-				if err := os.WriteFile(filepath.Join(secondDir, "logs"), []byte("blocker"), 0o644); err != nil {
+				if err := os.WriteFile(secondLogDir, []byte("blocker"), 0o644); err != nil {
 					t.Fatalf("failed to create blocking file: %v", err)
 				}
 			}
-			t.Chdir(secondDir)
-			Init("debug")
+			Init("debug", secondLogDir)
 			Info("open second rotator")
 
 			if refs := countOpenFileDescriptorsForPath(t, firstLogPath); refs != 0 {
 				t.Fatalf("previous rotator still holds %d descriptors for %s", refs, firstLogPath)
 			}
-			secondLogPath := filepath.Join(secondDir, "logs", "poolbot.log")
+			secondLogPath := filepath.Join(secondLogDir, "poolbot.log")
 			if got := countOpenFileDescriptorsForPath(t, secondLogPath) > 0; got != tt.wantSecondRotator {
 				t.Fatalf("second rotator holds %s open = %t, want %t", secondLogPath, got, tt.wantSecondRotator)
 			}
@@ -229,9 +225,9 @@ func TestInitClosesPreviousRotatorOnReinit(t *testing.T) {
 }
 
 func TestInitAndCloseAreSafeDuringConcurrentLogging(t *testing.T) {
-	t.Chdir(t.TempDir())
+	logDir := filepath.Join(t.TempDir(), "logs")
 	resetLoggerAfter(t)
-	Init("debug")
+	Init("debug", logDir)
 
 	stop := make(chan struct{})
 	var wg sync.WaitGroup
@@ -256,7 +252,7 @@ func TestInitAndCloseAreSafeDuringConcurrentLogging(t *testing.T) {
 		if err := Close(); err != nil {
 			t.Fatalf("Close returned error during iteration %d: %v", i, err)
 		}
-		Init("debug")
+		Init("debug", logDir)
 	}
 	close(stop)
 	wg.Wait()

@@ -11,15 +11,7 @@ import (
 )
 
 func TestJournalReceiptConcurrentUpsertsAndDeletesPreserveRemainingEntries(t *testing.T) {
-	tmpDir := t.TempDir()
-	originalWD, err := os.Getwd()
-	if err != nil {
-		t.Fatalf("Getwd returned error: %v", err)
-	}
-	defer func() { _ = os.Chdir(originalWD) }()
-	if err := os.Chdir(tmpDir); err != nil {
-		t.Fatalf("Chdir returned error: %v", err)
-	}
+	t.Chdir(t.TempDir())
 
 	b := newTestBot()
 	b.listTTSRoleGrantJournalReceiptsFn = nil
@@ -64,15 +56,7 @@ func TestJournalReceiptConcurrentUpsertsAndDeletesPreserveRemainingEntries(t *te
 }
 
 func TestJournalReceiptUpsertNormalizesKeysBeforeReplacingExistingEntry(t *testing.T) {
-	tmpDir := t.TempDir()
-	originalWD, err := os.Getwd()
-	if err != nil {
-		t.Fatalf("Getwd returned error: %v", err)
-	}
-	defer func() { _ = os.Chdir(originalWD) }()
-	if err := os.Chdir(tmpDir); err != nil {
-		t.Fatalf("Chdir returned error: %v", err)
-	}
+	t.Chdir(t.TempDir())
 
 	b := newTestBot()
 	b.listTTSRoleGrantJournalReceiptsFn = nil
@@ -102,15 +86,7 @@ func TestJournalReceiptUpsertNormalizesKeysBeforeReplacingExistingEntry(t *testi
 }
 
 func TestJournalReceiptDeleteMatchesDiscordWhitespacePaddedStoredEntry(t *testing.T) {
-	tmpDir := t.TempDir()
-	originalWD, err := os.Getwd()
-	if err != nil {
-		t.Fatalf("Getwd returned error: %v", err)
-	}
-	defer func() { _ = os.Chdir(originalWD) }()
-	if err := os.Chdir(tmpDir); err != nil {
-		t.Fatalf("Chdir returned error: %v", err)
-	}
+	t.Chdir(t.TempDir())
 
 	b := newTestBot()
 	b.listTTSRoleGrantJournalReceiptsFn = nil

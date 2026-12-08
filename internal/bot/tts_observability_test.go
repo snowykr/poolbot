@@ -18,19 +18,9 @@ import (
 
 func captureBotLogsAtLevel(t *testing.T, level string, run func()) string {
 	t.Helper()
-	tempDir := t.TempDir()
-	previousWD, err := os.Getwd()
-	if err != nil {
-		t.Fatalf("failed to get working directory: %v", err)
-	}
-	if err := os.Chdir(tempDir); err != nil {
-		t.Fatalf("failed to change working directory: %v", err)
-	}
+	logDir := t.TempDir()
 	closed := false
 	t.Cleanup(func() {
-		if err := os.Chdir(previousWD); err != nil {
-			t.Fatalf("failed to restore working directory: %v", err)
-		}
 		if !closed {
 			if err := logger.Close(); err != nil {
 				t.Fatalf("failed to close logger: %v", err)
@@ -38,14 +28,14 @@ func captureBotLogsAtLevel(t *testing.T, level string, run func()) string {
 		}
 	})
 
-	logger.Init(level)
+	logger.Init(level, logDir)
 	run()
 	if err := logger.Close(); err != nil {
 		t.Fatalf("failed to close logger: %v", err)
 	}
 	closed = true
 
-	logBytes, err := os.ReadFile(filepath.Join(tempDir, "logs", "poolbot.log"))
+	logBytes, err := os.ReadFile(filepath.Join(logDir, "poolbot.log"))
 	if err != nil {
 		if os.IsNotExist(err) {
 			return ""

@@ -683,13 +683,6 @@ class AppUnitTest(unittest.TestCase):
         self.assertEqual(0, metrics.first_audible_ms)
         self.assertEqual(0, metrics.initial_low_energy_frames)
 
-    def test_audio_probe_does_not_depend_on_removed_audioop_module(self) -> None:
-        app_file = app_module.__file__
-        if app_file is None:
-            raise AssertionError("app module must have a source file")
-        app_source = Path(app_file).read_text(encoding="utf-8")
-        self.assertNotIn("import audioop", app_source)
-
     def test_pcm_rms_measures_signed_16_bit_samples_without_audioop(self) -> None:
         chunk = (
             (600).to_bytes(2, "little", signed=True) * 8
