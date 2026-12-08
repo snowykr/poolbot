@@ -225,7 +225,12 @@ func (r *recordingDiscordRuntime) ChannelMessagesBulkDelete(string, []string) er
 func TestStopClosesBothRuntimesAfterMusicRuntimeOpenFails(t *testing.T) {
 	primaryRuntime := &recordingDiscordRuntime{}
 	musicRuntime := &recordingDiscordRuntime{openErr: fmt.Errorf("music gateway failed")}
-	b := &Bot{runtime: primaryRuntime, musicRuntime: musicRuntime}
+	b := &Bot{
+		runtime:                 primaryRuntime,
+		musicRuntime:            musicRuntime,
+		inactiveActivity:        newInactiveActivityFence(1, 1),
+		getAllEnabledChannelsFn: func() ([]*models.Channel, error) { return nil, nil },
+	}
 
 	err := b.Start(t.Context())
 	b.Stop()
@@ -278,6 +283,8 @@ func TestStartContextAcrossDiscordRuntimes(t *testing.T) {
 			primary := &recordingDiscordRuntime{openFn: open("primary")}
 			music := &recordingDiscordRuntime{openFn: open("music")}
 			b.runtime, b.musicRuntime = primary, music
+			b.inactiveActivity = newInactiveActivityFence(1, 1)
+			b.getAllEnabledChannelsFn = func() ([]*models.Channel, error) { return nil, nil }
 			t.Cleanup(b.Stop)
 			err := b.Start(ctx)
 			cancel()
@@ -296,6 +303,108 @@ func TestStartContextAcrossDiscordRuntimes(t *testing.T) {
 				t.Fatalf("music open count = %d, want %d in phase %s", got, wantMusicOpens, phase)
 			}
 		})
+	}
+}
+
+func TestStartCleanupInventoryFailureDoesNotOpenDiscord(t *testing.T) {
+	readErr := stdErrors.New("inventory unavailable")
+	for _, tc := range []struct {
+		name string
+		want error
+	}{
+		{"read error", readErr},
+		{"canceled read", context.Canceled},
+		{"deadline during read", context.DeadlineExceeded},
+	} {
+		for _, useHook := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/session hook=%t", tc.name, useHook), func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					b := newTestBot()
+					defer b.Stop()
+					b.inactiveActivity = newInactiveActivityFence(1, 1)
+					primary, music := &recordingDiscordRuntime{}, &recordingDiscordRuntime{}
+					b.runtime, b.musicRuntime = primary, music
+					hookCalls := 0
+					if useHook {
+						b.sessionOpenFn = func(context.Context) error { hookCalls++; return nil }
+					}
+
+					var ctx context.Context
+					var cancel context.CancelFunc
+					if tc.want == context.DeadlineExceeded {
+						ctx, cancel = context.WithTimeout(t.Context(), time.Second)
+					} else {
+						ctx, cancel = context.WithCancel(t.Context())
+					}
+					defer cancel()
+					readStarted := make(chan struct{})
+					reads := 0
+					b.getAllEnabledChannelsFn = func() ([]*models.Channel, error) {
+						reads++
+						if reads == 1 {
+							close(readStarted)
+						}
+						rows := []*models.Channel{{GuildID: "g", ChannelID: "timer", Enabled: true, Option: CleanupModeTimer, Interval: 600}}
+						if tc.want == readErr {
+							return rows, readErr
+						}
+						<-ctx.Done()
+						// Even a successful late result cannot open either gateway.
+						return rows, nil
+					}
+
+					started := make(chan error, 1)
+					go func() { started <- b.Start(ctx) }()
+					synctest.Wait()
+					select {
+					case <-readStarted:
+					default:
+						t.Fatal("startup never read the inventory")
+					}
+					if tc.want == context.Canceled {
+						cancel()
+					}
+					err := <-started
+					if !stdErrors.Is(err, tc.want) || !strings.Contains(err.Error(), "failed to seed cleanup policy inventory") {
+						t.Fatalf("Start error = %v, want wrapped inventory failure %v", err, tc.want)
+					}
+					if reads != 1 || hookCalls != 0 || primary.openCalls.Load() != 0 || music.openCalls.Load() != 0 {
+						t.Fatalf("inventory attempts=%d; gateway opens hook/primary/music=%d/%d/%d", reads, hookCalls, primary.openCalls.Load(), music.openCalls.Load())
+					}
+					if s := b.inactiveActivity.snapshot("timer"); s.cell != nil || s.ready || b.lifecycleCtx.Err() == nil {
+						t.Fatalf("failed startup installed a policy or kept lifecycle alive: %+v", s)
+					}
+				})
+			})
+		}
+	}
+}
+
+func TestStartRejectsConflictingCleanupInventoryBeforeOpeningDiscord(t *testing.T) {
+	b := newTestBot()
+	t.Cleanup(b.Stop)
+	b.inactiveActivity = newInactiveActivityFence(1, 1)
+	primary, music := &recordingDiscordRuntime{}, &recordingDiscordRuntime{}
+	b.runtime, b.musicRuntime = primary, music
+	b.getAllEnabledChannelsFn = func() ([]*models.Channel, error) {
+		return []*models.Channel{
+			{GuildID: "first", ChannelID: "shared", Enabled: true, Option: CleanupModeInactive, Interval: 600},
+			{GuildID: "second", ChannelID: "shared", Enabled: true, Option: CleanupModeTimer, Interval: 600},
+		}, nil
+	}
+	err := b.Start(t.Context())
+	if err == nil || !strings.Contains(err.Error(), `could not register cleanup policy for guild "second" channel "shared"`) {
+		t.Fatalf("Start error = %v, want conflicting cleanup identity", err)
+	}
+	if primary.openCalls.Load() != 0 || music.openCalls.Load() != 0 {
+		t.Fatal("a Discord gateway opened with conflicting cleanup identities")
+	}
+	fence := b.inactiveActivity
+	fence.mu.Lock()
+	seeded, ready := fence.startupInventorySeeded, fence.ready
+	fence.mu.Unlock()
+	if seeded || ready || b.lifecycleCtx.Err() == nil {
+		t.Fatalf("failed inventory left startup active: seeded=%t ready=%t lifecycle=%v", seeded, ready, b.lifecycleCtx.Err())
 	}
 }
 

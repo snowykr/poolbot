@@ -20,17 +20,22 @@ import (
 
 	"poolbot/internal/config"
 	"poolbot/internal/models"
+	"poolbot/internal/music"
 )
 
-func TestInactiveGatewayActivityAbandonsRoutingWithoutDroppingReceipt(t *testing.T) {
+func TestInactiveGatewayActivitySettlesRoutingBeforeRetryingReceipt(t *testing.T) {
+	const firstID, secondID snowflake.ID = 1359539814493429760, 1359539814493429761
+	const ordinary, firstURL = "ordinary text", "https://youtu.be/first"
 	for _, tc := range []struct {
 		name, firstContent string
-		failureRead        int32 // Zero means the timer ensure fails.
+		failureRead        int32 // 1 is preflight, 2 is the inactive persistence read, 0 is timer ensure.
 	}{
-		{"ordinary-preflight", "ordinary text", 1},
-		{"url-preflight", "https://youtu.be/first", 1},
-		{"inactive-persistence", "https://youtu.be/first", 2},
-		{"timer-ensure", "https://youtu.be/first", 0},
+		{"ordinary-preflight", ordinary, 1},
+		{"url-preflight", firstURL, 1},
+		{"ordinary-inactive-persistence", ordinary, 2},
+		{"url-inactive-persistence", firstURL, 2},
+		{"ordinary-timer-ensure", ordinary, 0},
+		{"url-timer-ensure", firstURL, 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
@@ -77,19 +82,24 @@ func TestInactiveGatewayActivityAbandonsRoutingWithoutDroppingReceipt(t *testing
 					}
 					return true, nil
 				}
-				routed := recordInactiveGatewayRouting(b)
-				urlFirst := tc.firstContent != "ordinary text"
+				urlFirst := tc.firstContent == firstURL
+				ttsChannel := "654"
+				if urlFirst {
+					ttsChannel = "655" // The later URL falls back to TTS outside the music channel.
+				}
+				routed := recordInactiveGatewayForwardedMessages(t, b, ttsChannel)
 
-				first := post(321, 654, 987, 111, false, tc.firstContent)
+				first := post(321, 654, firstID, 111, false, tc.firstContent)
 				synctest.Wait()
 				requireOrdinaryPanelGatewayReturned(t, first)
-				if firstReads.Load() != readsBeforeRetry || fence.snapshot("654").pending != 1 {
-					t.Fatal("the first gateway receipt did not remain pending during its policy read")
+				before := fence.snapshot("654")
+				if firstReads.Load() != readsBeforeRetry || before.pending != 1 {
+					t.Fatal("the first gateway receipt did not remain pending at the failing operation")
 				}
 				if urlFirst {
 					requireMusicCapacity(t, b, 1, 0, 1)
 				}
-				second := post(321, 655, 988, 111, false, "https://youtu.be/second")
+				second := post(321, 655, secondID, 111, false, "https://youtu.be/second")
 				synctest.Wait()
 				requireOrdinaryPanelGatewayReturned(t, second)
 				if urlFirst {
@@ -107,21 +117,32 @@ func TestInactiveGatewayActivityAbandonsRoutingWithoutDroppingReceipt(t *testing
 
 				release()
 				synctest.Wait()
-				if firstReads.Load() != readsBeforeRetry || fence.snapshot("654").pending != 1 {
-					t.Fatal("a transient SQL failure released the receipt before retry")
+				if pending := fence.snapshot("654"); firstReads.Load() != readsBeforeRetry || pending.cell != before.cell || pending.epoch != before.epoch || pending.pending != 1 {
+					t.Fatal("the failure did not keep the original cleanup receipt parked before retry")
 				}
-				wantSame := []string{"tts:321", "panel:321", "tts:321"}
+				var want []string
+				if tc.failureRead != 1 {
+					if urlFirst {
+						want = append(want, "url:321", "track:"+firstURL, "consumed:"+firstID.String())
+					} else {
+						want = append(want, "panel:321", "tts:321", "job:"+firstID.String())
+					}
+				}
 				if urlFirst {
-					wantSame = append([]string{"url:321"}, wantSame...)
+					want = append(want, "url:321", "tts:321", "job:"+secondID.String())
+				} else {
+					want = append(want, "tts:321") // The later URL was already classified.
 				}
-				requireInactiveGatewayRoutes(t, routed, wantSame)
+				want = append(want, "panel:321", "tts:321")
+				requireInactiveGatewayRoutes(t, routed, want)
 				requireMusicCapacity(t, b, 0, 0, 0)
 
 				time.Sleep(computeTimerRetryDelay(0))
 				synctest.Wait()
-				if firstReads.Load() != readsBeforeRetry+1 || fence.snapshot("654").pending != 1 {
-					t.Fatal("the original receipt did not remain actionable after skipping routing")
+				if pending := fence.snapshot("654"); firstReads.Load() != readsBeforeRetry+1 || pending.cell != before.cell || pending.epoch != before.epoch || pending.pending != 1 {
+					t.Fatal("the original receipt did not remain actionable after settling routing")
 				}
+				requireInactiveGatewayRoutes(t, routed, nil)
 				releaseRetry()
 				synctest.Wait()
 				requireInactiveGatewayRoutes(t, routed, nil)
@@ -133,8 +154,8 @@ func TestInactiveGatewayActivityAbandonsRoutingWithoutDroppingReceipt(t *testing
 					t.Fatal("the retry did not settle the original receipt")
 				}
 				for range wantAttempts {
-					if id := <-exactIDs; id != "987" {
-						t.Fatalf("timer ensure used message %s, want original 987", id)
+					if id := <-exactIDs; id != firstID.String() {
+						t.Fatalf("timer ensure used message %s, want original %s", id, firstID)
 					}
 				}
 				requireInactiveGatewayQueueIdle(t, b)
@@ -274,6 +295,139 @@ func TestInactiveGatewayActivityConvergesThenSettlesDistinctTimerReceipts(t *tes
 	})
 }
 
+func TestInactiveGatewayActivityDownstreamReadCrossesTimerCommit(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		initialMode string
+		staleRead   int
+	}{
+		{name: "inactive convergence", initialMode: CleanupModeInactive, staleRead: 3},
+		{name: "timer ensure revalidation", initialMode: CleanupModeTimer, staleRead: 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				b := newTestBot()
+				defer b.Stop()
+				fence := newInactiveActivityFence(1, 1)
+				b.inactiveActivity = fence
+				// Keep background repair behind READY so only the original
+				// live credit can put the exact expiry in the committed scope.
+				target := cleanupChannelTarget{GuildID: "321", ID: "654"}
+				fence.register(target.GuildID, target.ID)
+				post := inactiveGatewayTestDispatch(t, b)
+				routed := recordInactiveGatewayRouting(b)
+				blocked, release := musicCapacityBarrier(t)
+				defer release()
+				retryBlocked, releaseRetry := musicCapacityBarrier(t)
+				defer releaseRetry()
+
+				const messageID snowflake.ID = 1359539814493429760
+				at := normalizeTimestamp(time.Now())
+				b.cleanupNowFn = func() time.Time { return at }
+				initial := models.Channel{GuildID: target.GuildID, ChannelID: target.ID, Enabled: true,
+					Option: tc.initialMode, Interval: 60, PolicyRevision: 7, ConfigGeneration: 3}
+				if tc.initialMode == CleanupModeInactive {
+					initial.LastActivity = &at // The human receipt's persistence is covered.
+				}
+				inactive := initial
+				inactive.Option, inactive.LastActivity = CleanupModeInactive, &at
+				inactive.PolicyRevision, inactive.ConfigGeneration = 8, 4
+				committed := initial
+				committed.Option, committed.LastActivity = CleanupModeTimer, nil
+				committed.Interval, committed.PolicyRevision, committed.ConfigGeneration = 600, 9, 5
+				current := &initial
+				var reads atomic.Int32
+				b.getInactiveCleanupChannelConfigFn = func(_ context.Context, guild, channel string) (*models.Channel, error) {
+					if guild != target.GuildID || channel != target.ID {
+						t.Errorf("unexpected policy read: %s:%s", guild, channel)
+					}
+					captured := current
+					switch reads.Add(1) {
+					case int32(tc.staleRead):
+						<-blocked // Return the captured row successfully after commit.
+					case int32(tc.staleRead + 1):
+						<-retryBlocked // Keep the next attempt from writing during stale-result assertions.
+					}
+					return captured, nil
+				}
+				installs := 0
+				b.afterConditionalCleanupTaskSetFn = func(string, *CleanupTask) { installs++ }
+				b.launchTimerStartupRestoreFn = func(string, string, time.Duration) {
+					t.Error("stale downstream read launched timer repair")
+				}
+				var scopes []timerQueueRecoveryScope
+				var stored *models.MessageExpiry
+				b.ensureTimerRecoveryExpiryFn = func(_ context.Context, expiry *models.MessageExpiry, interval int, scope timerQueueRecoveryScope) (bool, error) {
+					scopes = append(scopes, scope)
+					if current.Option != CleanupModeTimer || !scope.matches(current) || interval != current.Interval {
+						t.Errorf("stale timer ensure: interval=%d scope=%+v policy=%+v", interval, scope, current)
+						return false, nil
+					}
+					stored = expiry
+					return true, nil
+				}
+				commit := func(row *models.Channel) {
+					t.Helper()
+					intent, err := b.beginCleanupPolicyIntent(b.backgroundContext(), target, 0)
+					if err != nil || intent == nil {
+						t.Fatalf("could not begin policy replacement: %v", err)
+					}
+					current = row
+					if row.Option == CleanupModeInactive {
+						stored = nil // Timer-to-inactive invalidates the prior user's expiry.
+					}
+					b.finishCleanupPolicyIntent(intent, inactiveActivityPolicyCommitted, true)
+				}
+
+				returned := post(321, 654, messageID, 111, false, "ordinary text")
+				synctest.Wait()
+				requireOrdinaryPanelGatewayReturned(t, returned)
+				original := fence.snapshot(target.ID)
+				if reads := int(reads.Load()); reads != tc.staleRead || original.pending != 1 || installs != 0 {
+					t.Fatalf("receipt did not reach its downstream barrier: reads=%d installs=%d snapshot=%+v", reads, installs, original)
+				}
+				var wantScopes []timerQueueRecoveryScope
+				if tc.initialMode == CleanupModeInactive {
+					requireInactiveGatewayRoutes(t, routed, []string{"panel:321", "tts:321"})
+				} else {
+					requireInactiveGatewayRoutes(t, routed, nil)
+					wantScopes = append(wantScopes, timerQueueRecoveryScope{policyRevision: initial.PolicyRevision, configGeneration: initial.ConfigGeneration})
+					if stored == nil || stored.MessageID != messageID.String() {
+						t.Fatalf("expected a durable timer A expiry before invalidation, got %+v", stored)
+					}
+					commit(&inactive)
+				}
+				commit(&committed)
+				release()
+				time.Sleep(computeTimerRetryDelay(0))
+				synctest.Wait()
+				if s := fence.snapshot(target.ID); s.cell != original.cell || s.pending != 1 || s.policyTransition ||
+					installs != 0 || stored != nil || !slices.Equal(scopes, wantScopes) {
+					t.Fatalf("stale downstream read installed a runtime, wrote, or resolved the receipt: installs=%d stored=%+v scopes=%+v snapshot=%+v", installs, stored, scopes, s)
+				}
+				if tc.initialMode == CleanupModeTimer {
+					requireInactiveGatewayRoutes(t, routed, []string{"panel:321", "tts:321"})
+				}
+
+				releaseRetry()
+				synctest.Wait()
+				wantScopes = append(wantScopes, timerQueueRecoveryScope{policyRevision: committed.PolicyRevision, configGeneration: committed.ConfigGeneration})
+				createdAt := normalizeTimestamp(messageID.Time())
+				expiresAt := createdAt.Add(time.Duration(committed.Interval) * time.Second)
+				wantExpiry := models.MessageExpiry{GuildID: target.GuildID, ChannelID: target.ID, MessageID: messageID.String(),
+					Source: models.MessageExpirySourceUserMessage, CreatedAt: createdAt, ExpiresAt: expiresAt, AvailableAt: expiresAt,
+					ConfigGeneration: committed.ConfigGeneration}
+				if s := fence.snapshot(target.ID); s.cell != original.cell || s.pending != 0 || installs != 0 ||
+					stored == nil || *stored != wantExpiry || !slices.Equal(scopes, wantScopes) {
+					t.Fatalf("live receipt did not write its exact expiry in the committed timer scope: installs=%d stored=%+v want=%+v scopes=%+v snapshot=%+v", installs, stored, wantExpiry, scopes, s)
+				}
+				requireInactiveGatewayRoutes(t, routed, nil)
+				requireInactiveGatewayQueueIdle(t, b)
+			})
+		})
+	}
+}
+
 func TestInactiveGatewayActivityStopCancelsReadAndAbandonsQueuedRouting(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		b := newTestBot()
@@ -409,11 +563,16 @@ func TestInactiveGatewayActivityKeepsScopedOverflowWithoutRouting(t *testing.T) 
 		}
 
 		self := post(321, 654, 987, 111, true, "own bot")
+		missingMessage := post(321, 654, 0, 112, false, "https://youtu.be/malformed")
+		missingChannel := post(321, 0, 987, 112, false, "malformed message")
 		synctest.Wait()
-		requireOrdinaryPanelGatewayReturned(t, self)
-		if len(reads) != 0 || !fence.snapshot("654").clean() {
-			t.Fatal("the bot's own message was not a no-op")
+		for _, returned := range []<-chan struct{}{self, missingMessage, missingChannel} {
+			requireOrdinaryPanelGatewayReturned(t, returned)
 		}
+		if len(reads) != 0 || !fence.snapshot("654").clean() {
+			t.Fatal("the bot's own message or malformed messages acquired cleanup work")
+		}
+		requireMusicCapacity(t, b, 0, 0, 0)
 		guildless := post(0, 654, 988, 112, false, "registered channel")
 		synctest.Wait()
 		requireOrdinaryPanelGatewayReturned(t, guildless)
@@ -439,6 +598,363 @@ func TestInactiveGatewayActivityKeepsScopedOverflowWithoutRouting(t *testing.T) 
 			t.Fatalf("irrelevant overflow did not reconcile only the affected guild after capacity return: reads=%v", reads)
 		}
 	})
+}
+
+func TestInactiveGatewayActivitySeededPolicyControlsCleanupNotRouting(t *testing.T) {
+	for _, tc := range []struct {
+		name, mode     string
+		managed, setup bool
+	}{
+		{name: "unmanaged inactive", mode: CleanupModeInactive},
+		{name: "unmanaged timer", mode: CleanupModeTimer},
+		{name: "managed timer", mode: CleanupModeTimer, managed: true},
+		{name: "first timer setup", mode: CleanupModeTimer, setup: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				b := newTestBot()
+				defer b.Stop()
+				fence := newInactiveActivityFence(2, 2)
+				b.inactiveActivity = fence
+				b.sessionOpenFn = func(context.Context) error { return nil }
+				at := normalizeTimestamp(time.Now())
+				b.cleanupNowFn = func() time.Time { return at }
+				row := &models.Channel{GuildID: "321", ChannelID: "654", Enabled: true, Option: tc.mode,
+					Interval: 600, LastActivity: &at, PolicyRevision: 7, ConfigGeneration: 3}
+				b.getAllEnabledChannelsFn = func() ([]*models.Channel, error) {
+					if tc.managed {
+						return []*models.Channel{row}, nil
+					}
+					return nil, nil
+				}
+				if err := b.Start(t.Context()); err != nil {
+					t.Fatal(err)
+				}
+				var intent *inactiveActivityPolicyIntent
+				if tc.setup {
+					var err error
+					intent, err = b.beginCleanupPolicyIntent(b.backgroundContext(), cleanupChannelTarget{GuildID: row.GuildID, ID: row.ChannelID}, 0)
+					if err != nil || intent == nil {
+						t.Fatalf("could not start the first policy intent: %v", err)
+					}
+				}
+				const messageID snowflake.ID = 1359539814493429760
+				var reads, writes atomic.Int32
+				b.getInactiveCleanupChannelConfigFn = func(_ context.Context, guild, channel string) (*models.Channel, error) {
+					reads.Add(1)
+					if guild != row.GuildID || channel != row.ChannelID {
+						t.Errorf("unexpected policy read: %s:%s", guild, channel)
+					}
+					return row, nil
+				}
+				b.ensureTimerRecoveryExpiryFn = func(_ context.Context, expiry *models.MessageExpiry, interval int, scope timerQueueRecoveryScope) (bool, error) {
+					writes.Add(1)
+					if expiry.MessageID != messageID.String() || expiry.GuildID != row.GuildID || expiry.ChannelID != row.ChannelID ||
+						interval != row.Interval || !scope.matches(row) {
+						t.Errorf("unexpected timer expiry for the admitted receipt: expiry=%+v interval=%d scope=%+v", expiry, interval, scope)
+					}
+					return true, nil
+				}
+				routed := recordInactiveGatewayRouting(b)
+				post := inactiveGatewayTestDispatch(t, b)
+				returned := post(321, 654, messageID, 111, false, "ordinary text")
+				synctest.Wait()
+				requireOrdinaryPanelGatewayReturned(t, returned)
+				requireInactiveGatewayRoutes(t, routed, []string{"panel:321", "tts:321"})
+				wantReads := int32(2)
+				if tc.setup {
+					s := fence.snapshot(row.ChannelID)
+					if reads.Load() != 1 || writes.Load() != 0 || !s.policyTransition || s.pending != 1 {
+						t.Fatalf("provisional setup did not hold the receipt without expiry writes: reads=%d writes=%d snapshot=%+v", reads.Load(), writes.Load(), s)
+					}
+					b.finishCleanupPolicyIntent(intent, inactiveActivityPolicyCommitted, true)
+					time.Sleep(computeTimerRetryDelay(0))
+					synctest.Wait()
+					requireInactiveGatewayRoutes(t, routed, nil)
+					wantReads++
+				}
+				requireInactiveGatewayQueueIdle(t, b)
+				s := fence.snapshot(row.ChannelID)
+				if tc.managed || tc.setup {
+					if reads.Load() != wantReads || writes.Load() != 1 || !s.registered || s.ready || s.pending != 0 {
+						t.Fatalf("seeded timer receipt did not settle exactly before READY: reads=%d writes=%d snapshot=%+v", reads.Load(), writes.Load(), s)
+					}
+				} else if reads.Load() != 1 || writes.Load() != 0 || s.cell != nil || b.currentCleanupTask("321:654") != nil {
+					t.Fatalf("unmanaged gateway receipt became cleanup work: reads=%d writes=%d snapshot=%+v", reads.Load(), writes.Load(), s)
+				}
+			})
+		})
+	}
+}
+
+func TestInactiveGatewayActivityGuildlessLookupCrossesFirstTimerSetup(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		finishInRead bool
+		uncertain    bool
+	}{
+		{name: "active setup retains receipt"},
+		{name: "commit during read requires fresh policy", finishInRead: true},
+		{name: "unacknowledged setup releases receipt to recovery", finishInRead: true, uncertain: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				b := newTestBot()
+				defer b.Stop()
+				fence := newInactiveActivityFence(1, 1)
+				b.inactiveActivity = fence
+				b.sessionOpenFn = func(context.Context) error { return nil }
+				b.getAllEnabledChannelsFn = func() ([]*models.Channel, error) { return nil, nil }
+				if err := b.Start(t.Context()); err != nil {
+					t.Fatal(err)
+				}
+				forbidInactiveGatewayRouting(t, b)
+				lookup, releaseLookup := musicCapacityBarrier(t)
+				defer releaseLookup()
+				read, releaseRead := musicCapacityBarrier(t)
+				defer releaseRead()
+				var requests, reads, writes atomic.Int32
+				useInactiveGatewayChannelTransport(b, func(req *http.Request) (*http.Response, error) {
+					if req.Method != http.MethodGet || req.URL.Path != "/channels/654" {
+						t.Errorf("unexpected guild resolution request: %s %s", req.Method, req.URL.Path)
+					}
+					requests.Add(1)
+					<-lookup
+					return inactiveGatewayChannelResponse(http.StatusOK, `{"id":"654","guild_id":"321","type":0}`), nil
+				})
+				baseline := models.Channel{GuildID: "321", ChannelID: "654", Enabled: true, Option: CleanupModeTimer,
+					Interval: 60, PolicyRevision: 7, ConfigGeneration: 3}
+				committed := baseline
+				committed.Interval, committed.PolicyRevision, committed.ConfigGeneration = 600, 8, 4
+				policy := &baseline
+				b.getInactiveCleanupChannelConfigFn = func(_ context.Context, guild, channel string) (*models.Channel, error) {
+					if guild != committed.GuildID || channel != committed.ChannelID {
+						t.Errorf("unexpected policy read: %s:%s", guild, channel)
+					}
+					observed := policy
+					if reads.Add(1) == 1 && tc.finishInRead {
+						<-read
+						if tc.uncertain {
+							return nil, errors.New("policy read unavailable during setup recovery")
+						}
+					}
+					return observed, nil
+				}
+				const messageID snowflake.ID = 1359539814493429760
+				b.ensureTimerRecoveryExpiryFn = func(_ context.Context, expiry *models.MessageExpiry, interval int, scope timerQueueRecoveryScope) (bool, error) {
+					writes.Add(1)
+					if expiry.MessageID != messageID.String() || expiry.GuildID != committed.GuildID || expiry.ChannelID != committed.ChannelID ||
+						interval != committed.Interval || !scope.matches(&committed) {
+						t.Errorf("timer expiry did not use the original receipt and committed policy: expiry=%+v interval=%d scope=%+v", expiry, interval, scope)
+					}
+					return true, nil
+				}
+
+				post := inactiveGatewayTestDispatch(t, b)
+				returned := post(0, 654, messageID, 111, false, "https://youtu.be/cleanup-only")
+				synctest.Wait()
+				requireOrdinaryPanelGatewayReturned(t, returned)
+				original := fence.snapshot(committed.ChannelID)
+				if requests.Load() != 1 || reads.Load() != 0 || original.registered || original.pending != 1 {
+					t.Fatalf("expected one guildless receipt in REST: requests=%d reads=%d snapshot=%+v", requests.Load(), reads.Load(), original)
+				}
+				intent, err := b.beginCleanupPolicyIntent(b.backgroundContext(), cleanupChannelTarget{GuildID: committed.GuildID, ID: committed.ChannelID}, 0)
+				if err != nil || intent == nil {
+					t.Fatalf("could not start exact policy setup: %v", err)
+				}
+				releaseLookup()
+				synctest.Wait()
+				s := fence.snapshot(committed.ChannelID)
+				if reads.Load() != 1 || writes.Load() != 0 || s.cell != original.cell || s.pending != 1 || !s.policyTransition {
+					t.Fatalf("setup did not preserve the original receipt: reads=%d writes=%d snapshot=%+v", reads.Load(), writes.Load(), s)
+				}
+				fence.mu.Lock()
+				used, known := fence.used, fence.guilds[committed.GuildID].used
+				unknown := 0
+				if bucket := fence.guilds[""]; bucket != nil {
+					unknown = bucket.used
+				}
+				fence.mu.Unlock()
+				if used != 1 || unknown != 1 || known != 0 {
+					t.Fatalf("setup changed the receipt's admission debit: total=%d guildless=%d known=%d", used, unknown, known)
+				}
+				if tc.uncertain {
+					b.finishCleanupPolicyIntent(intent, inactiveActivityPolicyAmbiguous, false)
+					releaseRead()
+					synctest.Wait()
+					s = fence.snapshot(committed.ChannelID)
+					if reads.Load() != 1 || writes.Load() != 0 || s.pending != 0 || !s.policyTransition || !s.exact.repair {
+						t.Fatalf("recovery did not immediately receive the retained witness: reads=%d writes=%d snapshot=%+v", reads.Load(), writes.Load(), s)
+					}
+				} else {
+					policy = &committed
+					b.finishCleanupPolicyIntent(intent, inactiveActivityPolicyCommitted, true)
+					releaseRead()
+					synctest.Wait()
+					if s = fence.snapshot(committed.ChannelID); writes.Load() != 0 || s.pending != 1 {
+						t.Fatalf("gateway used the pre-commit classification: writes=%d snapshot=%+v", writes.Load(), s)
+					}
+					time.Sleep(computeTimerRetryDelay(0))
+					synctest.Wait()
+					s = fence.snapshot(committed.ChannelID)
+					if requests.Load() != 1 || reads.Load() != 3 || writes.Load() != 1 || s.cell != original.cell || s.pending != 0 || s.policyTransition {
+						t.Fatalf("original timer receipt did not settle exactly once: requests=%d reads=%d writes=%d snapshot=%+v", requests.Load(), reads.Load(), writes.Load(), s)
+					}
+				}
+				requireMusicCapacity(t, b, 0, 0, 0)
+				requireInactiveGatewayQueueIdle(t, b)
+			})
+		})
+	}
+}
+
+func TestInactiveGatewayActivityCellReadCrossesFirstTimerCommit(t *testing.T) {
+	for _, tc := range []struct {
+		name                               string
+		guildless, failedLookup, readError bool
+	}{
+		{name: "known guild with absent policy"},
+		{name: "known guild with read error", readError: true},
+		{name: "guildless from cell at admission", guildless: true},
+		{name: "guildless from cell after failed REST", guildless: true, failedLookup: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				b := newTestBot()
+				defer b.Stop()
+				fence := newInactiveActivityFence(1, 1)
+				b.inactiveActivity = fence
+				b.sessionOpenFn = func(context.Context) error { return nil }
+				b.getAllEnabledChannelsFn = func() ([]*models.Channel, error) { return nil, nil }
+				if err := b.Start(t.Context()); err != nil {
+					t.Fatal(err)
+				}
+
+				const messageID snowflake.ID = 1359539814493429760
+				const content = "https://youtu.be/original"
+				guild := snowflake.ID(321)
+				var routed <-chan string
+				var requests, reads, writes atomic.Int32
+				if tc.guildless {
+					guild = 0
+					forbidInactiveGatewayRouting(t, b)
+					useInactiveGatewayChannelTransport(b, func(req *http.Request) (*http.Response, error) {
+						requests.Add(1)
+						if req.Method != http.MethodGet || req.URL.Path != "/channels/654" {
+							t.Errorf("unexpected guild resolution: %s %s", req.Method, req.URL.Path)
+						}
+						return inactiveGatewayChannelResponse(http.StatusNotFound, `{}`), nil
+					})
+				} else {
+					routed = recordInactiveGatewayForwardedMessages(t, b, "654")
+				}
+
+				committed := models.Channel{GuildID: "321", ChannelID: "654", Enabled: true, Option: CleanupModeTimer,
+					Interval: 600, PolicyRevision: 8, ConfigGeneration: 4}
+				target := cleanupChannelTarget{GuildID: committed.GuildID, ID: committed.ChannelID}
+				var policy *models.Channel
+				if tc.guildless {
+					disabled := committed
+					disabled.Enabled, disabled.PolicyRevision = false, 7
+					policy = &disabled
+				}
+				blocked, release := musicCapacityBarrier(t)
+				defer release()
+				b.getInactiveCleanupChannelConfigFn = func(_ context.Context, guild, channel string) (*models.Channel, error) {
+					if guild != target.GuildID || channel != target.ID {
+						t.Errorf("unexpected policy read: %s:%s", guild, channel)
+					}
+					observed := policy
+					if reads.Add(1) == 1 {
+						<-blocked
+						if tc.readError {
+							return nil, errors.New("initial policy read failed")
+						}
+					}
+					return observed, nil
+				}
+				b.ensureTimerRecoveryExpiryFn = func(_ context.Context, expiry *models.MessageExpiry, interval int, scope timerQueueRecoveryScope) (bool, error) {
+					writes.Add(1)
+					if expiry.MessageID != messageID.String() || expiry.GuildID != target.GuildID || expiry.ChannelID != target.ID ||
+						interval != committed.Interval || !scope.matches(&committed) {
+						t.Errorf("timer write did not use the original ID and committed policy: expiry=%+v interval=%d scope=%+v", expiry, interval, scope)
+					}
+					return true, nil
+				}
+
+				var intent *inactiveActivityPolicyIntent
+				beginSetup := func() {
+					t.Helper()
+					var err error
+					intent, err = b.beginCleanupPolicyIntent(b.backgroundContext(), target, 0)
+					if err != nil || intent == nil {
+						t.Fatalf("could not start first setup: %v", err)
+					}
+				}
+				if tc.guildless && !tc.failedLookup {
+					beginSetup()
+				}
+				post := inactiveGatewayTestDispatch(t, b)
+				returned := post(guild, 654, messageID, 111, false, content)
+				synctest.Wait()
+				requireOrdinaryPanelGatewayReturned(t, returned)
+				original := fence.snapshot(target.ID)
+				var wantRequests int32
+				bucket := target.GuildID
+				if tc.failedLookup {
+					wantRequests, bucket = 1, ""
+					if requests.Load() != wantRequests || reads.Load() != 0 || original.registered || original.pending != 1 {
+						t.Fatalf("expected one guildless receipt in REST backoff: requests=%d reads=%d snapshot=%+v", requests.Load(), reads.Load(), original)
+					}
+					beginSetup()
+					time.Sleep(computeTimerRetryDelay(0))
+					synctest.Wait()
+				} else if !tc.guildless {
+					requireMusicCapacity(t, b, 1, 0, 1)
+					beginSetup()
+				}
+				if s := fence.snapshot(target.ID); s.cell != original.cell || s.pending != 1 || !s.policyTransition || reads.Load() != 1 || writes.Load() != 0 {
+					t.Fatalf("first read did not park the original receipt through setup: reads=%d writes=%d snapshot=%+v", reads.Load(), writes.Load(), s)
+				}
+				requireInactiveGatewayRoutes(t, routed, nil)
+
+				policy = &committed
+				b.finishCleanupPolicyIntent(intent, inactiveActivityPolicyCommitted, true)
+				release()
+				synctest.Wait()
+				if s := fence.snapshot(target.ID); s.cell != original.cell || s.pending != 1 || s.policyTransition || reads.Load() != 1 || writes.Load() != 0 {
+					t.Fatalf("stale first read settled or wrote the original receipt: reads=%d writes=%d snapshot=%+v", reads.Load(), writes.Load(), s)
+				}
+				fence.mu.Lock()
+				used, bucketUsed := fence.used, 0
+				if admitted := fence.guilds[bucket]; admitted != nil {
+					bucketUsed = admitted.used
+				}
+				fence.mu.Unlock()
+				if used != 1 || bucketUsed != 1 {
+					t.Fatalf("setup changed the original receipt debit for %q: total=%d bucket=%d", bucket, used, bucketUsed)
+				}
+				var wantRoutes []string
+				if !tc.guildless && !tc.readError {
+					wantRoutes = []string{"url:321", "track:" + content, "consumed:" + messageID.String()}
+				}
+				requireInactiveGatewayRoutes(t, routed, wantRoutes)
+				requireMusicCapacity(t, b, 0, 0, 0)
+
+				time.Sleep(computeTimerRetryDelay(0))
+				synctest.Wait()
+				requireInactiveGatewayQueueIdle(t, b)
+				time.Sleep(maxTimerRetryDelay)
+				synctest.Wait()
+				if s := fence.snapshot(target.ID); s.cell != original.cell || s.pending != 0 || !s.registered || s.policyTransition ||
+					requests.Load() != wantRequests || reads.Load() != 3 || writes.Load() != 1 {
+					t.Fatalf("original timer receipt did not settle exactly once: requests=%d reads=%d writes=%d snapshot=%+v", requests.Load(), reads.Load(), writes.Load(), s)
+				}
+				requireInactiveGatewayRoutes(t, routed, nil)
+				requireMusicCapacity(t, b, 0, 0, 0)
+			})
+		})
+	}
 }
 
 func TestInactiveGatewayActivityResolvesGuildlessChannelForCleanupOnly(t *testing.T) {
@@ -755,6 +1271,56 @@ func inactiveGatewayListenerDispatch(t *testing.T, events *stubDisgoEventManager
 		}()
 		return returned
 	}
+}
+
+func recordInactiveGatewayForwardedMessages(t *testing.T, b *Bot, ttsChannel string) <-chan string {
+	t.Helper()
+	routed := make(chan string, 32)
+	musicChannel, voiceChannel, botUserID := "654", "777", "112"
+	session := newTTSReconcileSession(t, "321", nil, []*discordVoiceState{{GuildID: "321", UserID: "111", ChannelID: voiceChannel}})
+	session.State.User = &discordUser{ID: botUserID, Bot: true}
+	session.CreateChannelMessageFn = func(string, discordMessageSpec) (*discordMessage, error) { return nil, nil }
+	session.ChannelMessageDeleteFn = func(_ string, messageID string) error {
+		routed <- "consumed:" + messageID
+		return nil
+	}
+	bindTestDiscordSession(b, session)
+	b.getMusicPanelConfigFn = func(guild string) (*models.MusicChannel, error) {
+		routed <- "url:" + guild
+		return &models.MusicChannel{GuildID: guild, ChannelID: &musicChannel, Enabled: true}, nil
+	}
+	b.getMusicPanelConfigContextFn = func(_ context.Context, guild string) (*models.MusicChannel, error) {
+		routed <- "panel:" + guild
+		return nil, nil
+	}
+	b.resolveMusicTrackFn = func(_ context.Context, req musicResolveRequest) (music.Track, error) {
+		routed <- "track:" + req.Query
+		return music.Track{}, errors.New("test stops after music URL authorization")
+	}
+	b.enqueueMusicTrackFn = func(context.Context, string, music.Track) error {
+		t.Error("music metadata failure must not enqueue a track")
+		return nil
+	}
+	b.getTTSChannelConfigFn = func(guild string) (*models.TTSChannel, error) {
+		routed <- "tts:" + guild
+		if guild != "321" {
+			return nil, nil
+		}
+		return &models.TTSChannel{GuildID: guild, ChannelID: &ttsChannel, ExternalBotUserID: &botUserID, Enabled: true}, nil
+	}
+	b.getCachedChannelFn = func(id string) (*discordChannel, error) {
+		kind := discordChannelTypeGuildText
+		if id == voiceChannel {
+			kind = discordChannelTypeGuildVoice
+		}
+		return &discordChannel{ID: id, GuildID: "321", Type: kind}, nil
+	}
+	b.getTTSUserVoiceFn = func(string, string) (*models.TTSUserVoice, error) { return nil, nil }
+	b.enqueueTTSIngressJobFn = func(job *ttsIngressJob) error {
+		routed <- "job:" + job.MessageID
+		return nil
+	}
+	return routed
 }
 
 func recordInactiveGatewayRouting(b *Bot) <-chan string {

@@ -10,16 +10,20 @@ import (
 	"poolbot/internal/models"
 )
 
-func TestInactiveActivityFenceStartupRegistersAllPoliciesBeforeRestore(t *testing.T) {
+func TestInactiveActivityFenceStartupKeepsSeededPoliciesBeforeRestore(t *testing.T) {
 	b := newTestBot()
 	t.Cleanup(b.Stop)
 	b.config = &config.Config{DisableTTSAccessStartupReconcile: true}
 	fence := newInactiveActivityFence(1, 1)
 	b.inactiveActivity = fence
 	now := time.Unix(100, 0).UTC()
-	credit := fence.admit("", "provisional", now, true)
-	if credit == nil || fence.admit("", "uncovered", now, true) != nil {
-		t.Fatal("failed to create bootstrap overflow")
+	if !fence.register("g1", "timer") || !fence.register("g2", "held") {
+		t.Fatal("failed to seed startup policies")
+	}
+	fence.startupInventorySeeded = true
+	credit := fence.admit("g2", "holder", now, false)
+	if credit == nil || fence.admit("", "held", now, true) != nil {
+		t.Fatal("failed to refuse the guild-less receipt on the seeded policy")
 	}
 	t.Cleanup(func() { fence.settle(credit) })
 	b.getAllEnabledChannelsFn = func() ([]*models.Channel, error) {
@@ -35,11 +39,11 @@ func TestInactiveActivityFenceStartupRegistersAllPoliciesBeforeRestore(t *testin
 		if guildID != "g1" || channelID != "timer" {
 			t.Fatalf("unexpected restore target %s/%s", guildID, channelID)
 		}
-		for _, id := range []string{"timer", "held"} {
-			s := fence.snapshot(id)
-			if !s.registered || !s.ready || !s.overflow.humanAt.Equal(now) || !s.overflow.repair {
-				t.Fatalf("%s missing startup overflow at first restore: %+v", id, s)
-			}
+		if s := fence.snapshot("timer"); !s.clean() {
+			t.Fatalf("unrelated timer was not registered and clean at first restore: %+v", s)
+		}
+		if s := fence.snapshot("held"); !s.registered || !s.ready || !s.exact.humanAt.Equal(now) || !s.exact.repair || !s.overflow.clean() {
+			t.Fatalf("held policy lost exact guild-less evidence at first restore: %+v", s)
 		}
 		if fence.snapshot("invalid").registered {
 			t.Fatal("invalid row was registered")
@@ -386,7 +390,127 @@ func TestInactiveActivityFenceProvisionalConfirmationPreservesQuotaAndRejectsCro
 	}
 }
 
-func TestInactiveActivityFenceAdoptsProvisionalAndBootstrap(t *testing.T) {
+func TestInactiveActivityFenceStartupKnownGuildOverflowStaysScoped(t *testing.T) {
+	f := newInactiveActivityFence(2, 1)
+	at := time.Unix(100, 0).UTC()
+	f.register("a", "target")
+	f.register("b", "unrelated")
+	held := f.admit("a", "held", at, false)
+	if held == nil || f.admit("a", "uncovered", at, true) != nil {
+		t.Fatal("failed to saturate guild a with global credit still available")
+	}
+	if _, credit, _ := f.claimDirty(at); credit != nil {
+		t.Fatal("startup recovered evidence before READY")
+	}
+	f.finishRegistration()
+	if s := f.snapshot("target"); s.clean() || !s.exact.clean() || !s.overflow.humanAt.Equal(at) || !s.overflow.repair {
+		t.Fatalf("known-guild startup receipt did not dirty its own guild: %+v", s)
+	}
+	if s := f.snapshot("unrelated"); !s.clean() {
+		t.Fatalf("known-guild startup receipt fenced another guild: %+v", s)
+	}
+	if f.admit("a", "another", at, false) != nil || !f.settle(held) {
+		t.Fatal("startup changed the held receipt's original quota bucket")
+	}
+	s, credit, _ := f.claimDirty(at)
+	if credit == nil || s.cell.channelID != "target" || !s.overflow.humanAt.Equal(at) || !s.overflow.repair || !f.settle(credit) {
+		t.Fatalf("same-guild evidence was not recoverable after READY: %+v", s)
+	}
+}
+
+func TestInactiveActivityFenceStartupRetainedReceiptUsesKnownCreditGuild(t *testing.T) {
+	f := newInactiveActivityFence(2, 1)
+	at := time.Unix(100, 0).UTC()
+	f.register("a", "target")
+	f.register("b", "unrelated")
+	provisional := f.admit("", "provisional", at, false)
+	known := f.admit("a", "provisional", at, true)
+	if provisional == nil || known == nil || !f.retain(known, at, true) || !f.settle(known) || !f.settle(provisional) {
+		t.Fatal("could not retain known-guild receipt on an unresolved provisional cell")
+	}
+	if _, credit, _ := f.claimDirty(at); credit != nil {
+		t.Fatal("retained evidence was recoverable before READY despite released credits")
+	}
+	f.finishRegistration()
+	if s := f.snapshot("target"); !s.overflow.humanAt.Equal(at) || !s.overflow.repair {
+		t.Fatalf("retained known-guild receipt lost its scope: %+v", s)
+	}
+	if s := f.snapshot("unrelated"); !s.clean() {
+		t.Fatalf("retained known-guild receipt fenced another guild: %+v", s)
+	}
+}
+
+func TestInactiveActivityFenceStartupUnknownGuildRefusalsDoNotCreateScope(t *testing.T) {
+	f := newInactiveActivityFence(1, 1)
+	at := time.Unix(100, 0).UTC()
+	f.register("a", "target-a")
+	f.register("b", "target-b")
+	held := f.admit("holder", "held", at, false)
+	if held == nil || f.admit("a", "uncovered", at, false) != nil || f.admit("a", "uncovered", time.Time{}, true) != nil {
+		t.Fatal("failed to refuse guild a's human and timer receipts at total capacity")
+	}
+	// Exceed both the old exact staging capacity and the old hash spill width.
+	newer := at.Add(time.Minute)
+	for i := range 1024 {
+		id := strconv.Itoa(i)
+		if f.admit(id, id, newer, true) != nil {
+			t.Fatalf("unknown guild %s bypassed the total cap", id)
+		}
+	}
+	if f.admit("", "ambiguous", newer, true) != nil || f.admit("holder", "quota-only", newer, true) != nil {
+		t.Fatal("ambiguous or quota-only scope bypassed the total cap")
+	}
+	if len(f.guilds) != 3 || len(f.channels) != 3 || f.used != 1 {
+		t.Fatalf("refused IDs grew the admission registry: %d guilds, %d cells, %d credits", len(f.guilds), len(f.channels), f.used)
+	}
+	if !f.settle(held) || f.guilds["holder"] != nil {
+		t.Fatal("quota-only bucket survived settlement")
+	}
+	// A policy first configured after these refusals must not inherit them.
+	lateGuilds := []string{"999", "holder"}
+	for _, id := range lateGuilds {
+		if !f.finishInactivePolicyIntent(f.beginInactivePolicyIntent(id, id, 0), inactiveActivityPolicyCommitted, true) {
+			t.Fatalf("could not establish a new policy in guild %s", id)
+		}
+	}
+	f.finishRegistration()
+	if s := f.snapshot("target-a"); !s.exact.clean() || !s.overflow.humanAt.Equal(at) || !s.overflow.repair {
+		t.Fatalf("guild a lost its evidence or inherited an unrelated watermark: %+v", s)
+	}
+	if s := f.snapshot("target-b"); !s.clean() {
+		t.Fatalf("arbitrary guild refusals fenced guild b: %+v", s)
+	}
+	for _, id := range lateGuilds {
+		if s := f.snapshot(id); !s.clean() {
+			t.Fatalf("new policy in guild %s inherited detached overflow: %+v", id, s)
+		}
+	}
+}
+
+func TestInactiveActivityFenceStartupPreservesRefusalDuringPolicyIntent(t *testing.T) {
+	f := newInactiveActivityFence(1, 1)
+	at := time.Unix(100, 0).UTC()
+	f.register("b", "unrelated")
+	held := f.admit("b", "held", at, false)
+	intent := f.beginInactivePolicyIntent("a", "new-policy", 0)
+	if held == nil || intent == nil || f.admit("", "new-policy", at, true) != nil || f.admit("a", "uncovered", at, true) != nil {
+		t.Fatal("failed to refuse receipts after policy registration and before its baseline")
+	}
+	f.finishRegistration()
+	if !f.finishInactivePolicyIntent(intent, inactiveActivityPolicyCommitted, true) || !f.settle(held) {
+		t.Fatal("could not commit the in-flight policy and release held credit")
+	}
+	s, credit, _ := f.claimDirty(at)
+	if credit == nil || s.cell.channelID != "new-policy" || !s.exact.humanAt.Equal(at) || !s.exact.repair ||
+		!s.overflow.humanAt.Equal(at) || !s.overflow.repair || !f.settle(credit) {
+		t.Fatalf("committing the new policy lost exact or same-guild receipts: %+v", s)
+	}
+	if s := f.snapshot("unrelated"); !s.clean() {
+		t.Fatalf("in-flight policy refusal fenced another guild: %+v", s)
+	}
+}
+
+func TestInactiveActivityFenceAdoptsProvisionalWithoutDetachedOverflow(t *testing.T) {
 	f := newInactiveActivityFence(2, 1)
 	now := time.Unix(100, 0).UTC()
 	credit := f.admit("", "adopted", now, false)
@@ -404,16 +528,12 @@ func TestInactiveActivityFenceAdoptsProvisionalAndBootstrap(t *testing.T) {
 	}
 	f.finishRegistration()
 	sibling := f.snapshot("sibling")
-	if !sibling.overflow.humanAt.Equal(now.Add(time.Second)) || !sibling.overflow.repair || sibling.clean() {
-		t.Fatalf("initial registration lost bootstrap watermark: %+v", sibling)
+	if !sibling.clean() {
+		t.Fatalf("provisional refusal without known scope fenced a sibling: %+v", sibling)
 	}
 	f.finishRegistration()
 	if !f.recheck(sibling) || !f.settle(credit) || f.guilds[""] != nil || f.snapshot("adopted").pending != 0 {
 		t.Fatal("initial registration repeated or provisional credit was not reclaimed")
-	}
-	if !f.register("guild", "late-sibling") || f.snapshot("late-sibling").overflow.clean() ||
-		!f.register("different", "late-guild") || !f.snapshot("late-guild").clean() {
-		t.Fatal("bootstrap handoff did not become guild-scoped")
 	}
 }
 

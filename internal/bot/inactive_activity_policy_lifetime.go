@@ -44,9 +44,12 @@ func (scopes inactiveActivityPolicyScopes) obsoleteAt(revision int64) bool {
 	return !scopes.unconditional && (scopes.reactivationRevision == 0 || revision > scopes.reactivationRevision)
 }
 
+func (uncertainty inactiveActivityPolicyUncertainty) matchesReceipt(revision int64) bool {
+	return uncertainty.commitRevision > 0 && revision == uncertainty.commitRevision
+}
+
 func (uncertainty inactiveActivityPolicyUncertainty) provenBy(revision int64) bool {
-	exactReceipt := uncertainty.commitRevision > 0 && revision == uncertainty.commitRevision
-	return exactReceipt && uncertainty.afterReceipt.obsoleteAt(revision) || uncertainty.all.obsoleteAt(revision)
+	return uncertainty.matchesReceipt(revision) && uncertainty.afterReceipt.obsoleteAt(revision) || uncertainty.all.obsoleteAt(revision)
 }
 
 type inactiveActivityPolicyIntent struct {
@@ -115,7 +118,9 @@ func (f *inactiveActivityFence) finishInactivePolicyIntent(intent *inactiveActiv
 	intent.cell = nil
 	slots := cell.policyIntentSlots()
 	cell.policyIntents = 0
-	if observedPolicy || result == inactiveActivityPolicyCommitted {
+	// An observed baseline is registration authority only in the synthetic,
+	// unseeded path. It is not proof that this runtime created the policy.
+	if result == inactiveActivityPolicyCommitted || !f.startupInventorySeeded && observedPolicy {
 		cell.policyProvisional = false
 	}
 	switch result {
@@ -219,6 +224,7 @@ func (b *Bot) classifyInactiveActivityPolicyLifetime(ctx context.Context, s inac
 		return true, time.Time{}, nil
 	}
 	uncertainty := s.cell.policyUncertain
+	seeded, provisional := f.startupInventorySeeded, s.cell.policyProvisional
 	f.mu.Unlock()
 
 	target := cleanupChannelTarget{GuildID: s.guildID, ID: s.cell.channelID}
@@ -227,20 +233,24 @@ func (b *Bot) classifyInactiveActivityPolicyLifetime(ctx context.Context, s inac
 		return true, time.Time{}, err
 	}
 	quietRetry := b.cleanupNow().Add(maxTimerRetryDelay)
+	var exactReceipt, retiredProof bool
 	if uncertainty != nil {
 		liveProof := current != nil && uncertainty.provenBy(current.PolicyRevision)
+		exactReceipt = liveProof && uncertainty.matchesReceipt(current.PolicyRevision)
 		// The acknowledged DELETE could only remove the exact revision
 		// assigned by a committed write. Absence alone proves nothing, and
 		// this receipt does not cover any later unproven attempt.
-		retiredProof := current == nil && s.retired != nil && uncertainty.commitRevision > 0 &&
-			s.retired.revision == uncertainty.commitRevision && uncertainty.afterReceipt == (inactiveActivityPolicyScopes{})
+		retiredProof = current == nil && s.retired != nil && uncertainty.matchesReceipt(s.retired.revision) &&
+			uncertainty.afterReceipt == (inactiveActivityPolicyScopes{})
 		if !liveProof && !retiredProof {
 			return true, quietRetry, nil
 		}
 	}
 	mode := inactiveActivityReconcileMode(current)
-	configured := mode != ""
-	if uncertainty != nil && mode == CleanupModeInactive && current.LastActivity != nil && current.PermissionSuspendedAt == nil &&
+	// CAS obsolescence can settle uncertainty, but it cannot identify a
+	// managed write or authorize recovery against a seeded runtime's first row.
+	managedConfig := mode != "" && (!seeded || !provisional || exactReceipt)
+	if uncertainty != nil && managedConfig && mode == CleanupModeInactive && current.LastActivity != nil && current.PermissionSuspendedAt == nil &&
 		!b.convergeInactiveGatewayRuntime(ctx, target, current) {
 		return true, quietRetry, ctx.Err()
 	}
@@ -251,12 +261,12 @@ func (b *Bot) classifyInactiveActivityPolicyLifetime(ctx context.Context, s inac
 		return true, time.Time{}, ctx.Err()
 	}
 	cell := s.cell
-	if !configured && cell.policyProvisional && (cell.recoveryBlock != nil || cell.crossing() != nil) {
+	if !managedConfig && cell.policyProvisional && (cell.recoveryBlock != nil || cell.crossing() != nil) {
 		return true, quietRetry, nil
 	}
 	slots := cell.policyIntentSlots()
 	cell.policyUncertain = nil
-	if configured {
+	if managedConfig {
 		cell.policyProvisional = false
 		if uncertainty != nil && mode == CleanupModeTimer {
 			// The command did not get a commit acknowledgement, so it
@@ -264,15 +274,20 @@ func (b *Bot) classifyInactiveActivityPolicyLifetime(ctx context.Context, s inac
 			cell.exact.repair = true
 		}
 	} else if cell.policyProvisional {
-		// No configured row and no potentially late write. Only this
+		// No managed configured row and no potentially late write. Only this
 		// temporary registration's captured evidence is irrelevant.
 		cell.exact = inactiveActivityEvidence{}
 		guild := f.guilds[cell.guildID]
 		cell.humanAck, cell.repairAck = guild.overflow.humanEpoch, guild.overflow.repairEpoch
 		cell.guildCrossings = inactiveActivityCrossings{}
-		if cell.retired != nil {
-			// Same-cell acknowledged retirement owns final pruning.
+		if !seeded && cell.retired != nil {
+			// Preserve retirement handoff in the synthetic unseeded path.
 			cell.policyProvisional = false
+		} else {
+			// Even an exact retired receipt proves only that the old write
+			// is gone, not that a future row is managed. Dispose of the
+			// marker with its witness and leave pruning to credit settlement.
+			cell.retired = nil
 		}
 	}
 	cell.epoch++

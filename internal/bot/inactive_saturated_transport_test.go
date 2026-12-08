@@ -18,17 +18,21 @@ import (
 )
 
 func TestInactiveSaturatedGatewayActivityFencesDisgoTransport(t *testing.T) {
-	const guild, channel, heldChannel snowflake.ID = 101, 201, 202
+	const guild, channel, heldChannel, refusedChannel, holderSibling snowflake.ID = 101, 201, 202, 203, 204
 	for _, tt := range []struct {
 		name                   string
 		totalLimit, guildLimit int
 		holderGuild            snowflake.ID
 		pauseAt                int
 		postActivity           bool
+		omitActivityGuild      bool
+		preReadySaturation     bool
 	}{
 		{name: "guild quota before bulk send", totalLimit: 2, guildLimit: 1, holderGuild: guild, pauseAt: 1, postActivity: true},
 		{name: "total quota during Disgo 429 retry", totalLimit: 1, guildLimit: 2, holderGuild: 102, pauseAt: 2, postActivity: true},
+		{name: "omitted guild during Disgo 429 retry", totalLimit: 1, guildLimit: 2, holderGuild: 102, pauseAt: 2, postActivity: true, omitActivityGuild: true},
 		{name: "unchanged channel permits Disgo 429 retry", totalLimit: 1, guildLimit: 2, holderGuild: 102, pauseAt: 2},
+		{name: "other guild's startup saturation permits Disgo 429 retry", totalLimit: 2, guildLimit: 1, holderGuild: 102, pauseAt: 2, preReadySaturation: true},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
@@ -90,9 +94,15 @@ func TestInactiveSaturatedGatewayActivityFencesDisgoTransport(t *testing.T) {
 				fence.totalLimit, fence.guildLimit = tt.totalLimit, tt.guildLimit
 				target := cleanupChannelTarget{GuildID: guild.String(), ID: channel.String(), Name: "due"}
 				if !fence.register(target.GuildID, target.ID) {
-					t.Fatal("failed to register the due channel")
+					t.Fatal("failed to seed the due policy")
 				}
-				fence.finishRegistration()
+				if tt.preReadySaturation {
+					if !fence.register(tt.holderGuild.String(), holderSibling.String()) {
+						t.Fatal("failed to seed the other guild's policy")
+					}
+				} else {
+					fence.finishRegistration()
+				}
 				live := models.Channel{GuildID: target.GuildID, ChannelID: target.ID, Enabled: true, Option: CleanupModeInactive,
 					Interval: 300, LastActivity: &armedAt, ConfigGeneration: 5, PolicyRevision: 7}
 				var heldReads, denials, clears int
@@ -148,6 +158,18 @@ func TestInactiveSaturatedGatewayActivityFencesDisgoTransport(t *testing.T) {
 				if pending := fence.snapshot(heldChannel.String()).pending; heldReads != 1 || pending != 1 {
 					t.Fatalf("holder reads = %d, pending credits = %d; want one of each", heldReads, pending)
 				}
+				if tt.preReadySaturation {
+					returned := post(tt.holderGuild, refusedChannel, 988, 112, false, "refused after startup seed and before READY")
+					synctest.Wait()
+					requireOrdinaryPanelGatewayReturned(t, returned)
+					if s := fence.snapshot(refusedChannel.String()); s.cell != nil {
+						t.Fatalf("refused startup message was admitted: %+v", s)
+					}
+					if s := fence.snapshot(holderSibling.String()); s.ready || !s.overflow.humanAt.Equal(now) || !s.overflow.repair {
+						t.Fatalf("seeded guild lost its human and timer evidence before READY: %+v", s)
+					}
+					fence.finishRegistration()
+				}
 				task := newInactiveCleanupTaskFromConfig(target.ID, &live, cancelRun)
 				b.cleanupTasksMux.Lock()
 				b.cleanupTasks[target.taskKey()] = task
@@ -174,7 +196,11 @@ func TestInactiveSaturatedGatewayActivityFencesDisgoTransport(t *testing.T) {
 					}
 				}
 				if tt.postActivity {
-					returned := post(guild, channel, 988, 112, false, "https://youtu.be/activity")
+					activityGuild := guild
+					if tt.omitActivityGuild {
+						activityGuild = 0
+					}
+					returned := post(activityGuild, channel, 988, 112, false, "https://youtu.be/activity")
 					synctest.Wait()
 					requireOrdinaryPanelGatewayReturned(t, returned)
 					requireDirty()

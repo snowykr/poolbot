@@ -168,7 +168,10 @@ docker compose down -v
 2. `poolbot_tts` 컨테이너가 `/healthz`(liveness), `/readyz`(capability-aware readiness) 를 노출하며, Cartesia 목소리는 API key와 비밀이 아닌 구성값이 모두 정확히 준비된 경우에만 함께 노출
 3. PostgreSQL 헬스체크 통과 후 `poolbot` 컨테이너 시작
 4. PoolBot이 데이터베이스 연결 및 마이그레이션을 수행
-5. TTS 재생 시점에 PoolBot이 TTS sidecar 준비 상태를 확인한 뒤 준비가 확인되면 합성/송신을 시작
+5. Discord 접속 전에 활성화된 자동 청소 정책을 읽어 등록. 조회에 실패하거나 같은 채널 ID가 서로 다른 길드에 등록되어 있으면 Discord에 접속하지 않고 시작을 중단. Discord `READY` 이후 복구용 조회가 실패하면 재시도
+6. TTS 재생 시점에 PoolBot이 TTS sidecar 준비 상태를 확인한 뒤 준비가 확인되면 합성/송신을 시작
+
+봇 실행 중에는 자동 청소 정책을 Discord 명령으로 변경하세요. 실행 중 `channels` 테이블을 직접 수정하거나 여러 봇 인스턴스로 같은 청소 정책을 변경하는 방식은 지원하지 않습니다.
 
 ### 3-B. 로컬에서 직접 실행
 

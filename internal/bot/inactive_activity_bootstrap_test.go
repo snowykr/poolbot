@@ -59,23 +59,34 @@ func TestInactiveActivityBootstrapWakesRecoveryBeforeFirstRestoreReturns(t *test
 		ctx := b.backgroundContext()
 		at := normalizeTimestamp(time.Now())
 
+		rows := []*models.Channel{
+			{GuildID: "g", ChannelID: "timer", Enabled: true, Option: CleanupModeTimer, Interval: 600},
+			{GuildID: "g", ChannelID: "held", Enabled: true, Option: CleanupModeInactive, Interval: 600, PermissionSuspendedAt: &at},
+			{GuildID: "g", ChannelID: "disarmed", Enabled: true, Option: CleanupModeInactive, Interval: 600},
+			{GuildID: "g", ChannelID: "armed", Enabled: true, Option: CleanupModeInactive, Interval: 600, LastActivity: &at},
+			{GuildID: "unrelated", ChannelID: "other-armed", Enabled: true, Option: CleanupModeInactive, Interval: 600, LastActivity: &at},
+			{GuildID: "g", ChannelID: "invalid", Enabled: true, Option: "invalid", Interval: 600},
+			{GuildID: "g", ChannelID: "disabled", Option: CleanupModeTimer, Interval: 600},
+			nil,
+		}
 		listStarted, releaseList := make(chan struct{}), make(chan struct{})
+		firstRead := true
 		b.getAllEnabledChannelsFn = func() ([]*models.Channel, error) {
+			if firstRead {
+				firstRead = false
+				return rows, nil
+			}
 			close(listStarted)
 			select {
 			case <-ctx.Done():
 				return nil, ctx.Err()
 			case <-releaseList:
+				return rows, nil
 			}
-			return []*models.Channel{
-				{GuildID: "g", ChannelID: "timer", Enabled: true, Option: CleanupModeTimer, Interval: 600},
-				{GuildID: "g", ChannelID: "held", Enabled: true, Option: CleanupModeInactive, Interval: 600, PermissionSuspendedAt: &at},
-				{GuildID: "g", ChannelID: "disarmed", Enabled: true, Option: CleanupModeInactive, Interval: 600},
-				{GuildID: "g", ChannelID: "armed", Enabled: true, Option: CleanupModeInactive, Interval: 600, LastActivity: &at},
-				{GuildID: "g", ChannelID: "invalid", Enabled: true, Option: "invalid", Interval: 600},
-				{GuildID: "g", ChannelID: "disabled", Option: CleanupModeTimer, Interval: 600},
-				nil,
-			}, nil
+		}
+		b.sessionOpenFn = func(context.Context) error { return nil }
+		if err := b.Start(t.Context()); err != nil {
+			t.Fatal(err)
 		}
 		restoreStarted, releaseRestore := make(chan struct{}), make(chan struct{})
 		b.launchTimerStartupRestoreFn = func(_, channelID string, _ time.Duration) {
@@ -100,9 +111,13 @@ func TestInactiveActivityBootstrapWakesRecoveryBeforeFirstRestoreReturns(t *test
 		loaded := make(chan error, 1)
 		go func() { loaded <- b.loadPersistentData() }()
 		<-listStarted
+		holder := fence.admit("g", "held-credit", at, true)
+		if holder == nil || fence.admit("g", "overflow", at, true) != nil || !fence.settle(holder) {
+			t.Fatal("could not saturate and retire the pre-ready guild's admission bucket")
+		}
 		credit := fence.admit("", "provisional", at, true)
-		if credit == nil || fence.admit("", "overflow", at, true) != nil {
-			t.Fatal("could not saturate the pre-ready admission bucket")
+		if credit == nil {
+			t.Fatal("could not reserve a provisional credit before the list returned")
 		}
 		defer fence.settle(credit)
 		b.signalInactiveActivityRecovery()
@@ -122,7 +137,7 @@ func TestInactiveActivityBootstrapWakesRecoveryBeforeFirstRestoreReturns(t *test
 		}
 		select {
 		case id := <-recoveryRead:
-			if s := fence.snapshot(id); s.pending != 1 || !s.overflow.humanAt.Equal(at) || !s.overflow.repair {
+			if s := fence.snapshot(id); s.guildID != "g" || s.pending != 1 || !s.overflow.humanAt.Equal(at) || !s.overflow.repair {
 				t.Fatalf("recovery did not claim inherited saturation for %q: %+v", id, s)
 			}
 		default:
@@ -132,6 +147,9 @@ func TestInactiveActivityBootstrapWakesRecoveryBeforeFirstRestoreReturns(t *test
 			if s := fence.snapshot(id); !s.ready || !s.registered || !s.overflow.humanAt.Equal(at) || !s.overflow.repair {
 				t.Errorf("%s did not inherit startup saturation: %+v", id, s)
 			}
+		}
+		if s := fence.snapshot("other-armed"); !s.clean() {
+			t.Fatalf("another guild inherited startup saturation: %+v", s)
 		}
 		for _, id := range []string{"invalid", "disabled"} {
 			if fence.snapshot(id).registered {
@@ -144,6 +162,254 @@ func TestInactiveActivityBootstrapWakesRecoveryBeforeFirstRestoreReturns(t *test
 		close(releaseRestore)
 		if err := <-loaded; err != nil {
 			t.Fatal(err)
+		}
+	})
+}
+
+func TestInactiveActivityBootstrapReadyRetriesWithoutReplayingSeed(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		b := newTestBot()
+		defer b.Stop()
+		b.config = &config.Config{DisableTTSAccessStartupReconcile: true}
+		fence := newInactiveActivityFence(1, 1)
+		b.inactiveActivity = fence
+		b.sessionOpenFn = func(context.Context) error { return nil }
+		heldAt := normalizeTimestamp(time.Now())
+		retiring := &models.Channel{
+			GuildID: "g", ChannelID: "retiring", Enabled: true, Option: CleanupModeInactive,
+			Interval: 600, PolicyRevision: 7, PermissionSuspendedAt: &heldAt,
+		}
+		old := &models.Channel{
+			GuildID: "g", ChannelID: "surviving", Enabled: true, Option: CleanupModeInactive,
+			Interval: 600, PolicyRevision: 8, PermissionSuspendedAt: &heldAt,
+		}
+		fresh := *old
+		fresh.Interval, fresh.PolicyRevision, fresh.PermissionSuspendedAt = 1200, 9, nil
+		unmanaged := &models.Channel{GuildID: "g", ChannelID: "unmanaged", Enabled: true, Option: CleanupModeTimer, Interval: 600}
+		b.launchTimerStartupRestoreFn = func(_, channel string, _ time.Duration) {
+			t.Errorf("READY scheduled timer recovery for unregistered channel %q", channel)
+		}
+		retryRead, releaseRetryRead := make(chan struct{}), make(chan struct{})
+		var reads atomic.Int32
+		b.getAllEnabledChannelsFn = func() ([]*models.Channel, error) {
+			switch reads.Add(1) {
+			case 1:
+				return []*models.Channel{retiring, old}, nil
+			case 2:
+				return []*models.Channel{&fresh}, errors.New("READY inventory temporarily unavailable")
+			case 3:
+				// Recovery retries immediately, then backs off on its own failure.
+				return nil, errors.New("recovery inventory temporarily unavailable")
+			case 4:
+				close(retryRead)
+				select {
+				case <-b.backgroundContext().Done():
+					return nil, b.backgroundContext().Err()
+				case <-releaseRetryRead:
+					return []*models.Channel{retiring, &fresh, unmanaged}, nil
+				}
+			default:
+				t.Error("unexpected cleanup inventory read")
+				return nil, nil
+			}
+		}
+		retryWaiting, releaseRetry := make(chan struct{}), make(chan struct{})
+		b.cleanupWaitFn = func(ctx context.Context, _ time.Duration) bool {
+			close(retryWaiting)
+			select {
+			case <-ctx.Done():
+				return false
+			case <-releaseRetry:
+				return true
+			}
+		}
+		restored := make(chan int, 1)
+		b.launchInactiveStartupRestoreFn = func(_, channel string, interval int, _ *time.Time) {
+			if !fence.snapshot(channel).ready || channel != fresh.ChannelID {
+				t.Errorf("unexpected restore before ready or for the wrong channel: %s", channel)
+			}
+			restored <- interval
+		}
+		if err := b.Start(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		seeded := fence.snapshot(old.ChannelID)
+		if !seeded.registered || seeded.ready {
+			t.Fatalf("startup did not seed the held policy without opening the fence: %+v", seeded)
+		}
+		b.runReadyBootstrap()
+		synctest.Wait()
+		select {
+		case <-retryWaiting:
+		default:
+			t.Fatal("the recovery read failure did not enter backoff after the READY failure")
+		}
+		if fence.snapshot(old.ChannelID).ready || len(restored) != 0 {
+			t.Fatal("the failed READY load opened the fence or restored a partial list")
+		}
+
+		close(releaseRetry)
+		synctest.Wait()
+		select {
+		case <-retryRead:
+		default:
+			t.Fatal("the recovery did not re-read the inventory")
+		}
+		// Model a confirmed retirement draining its old cell after the read
+		// captured a snapshot but before it can publish the READY transition.
+		if !fence.unregister(retiring.GuildID, retiring.ChannelID) {
+			t.Fatal("could not retire the seeded policy during the blocked read")
+		}
+		if s := fence.snapshot(old.ChannelID); s.ready {
+			t.Fatalf("the fence opened before the retry inventory completed: %+v", s)
+		}
+		close(releaseRetryRead)
+		synctest.Wait()
+		if s := fence.snapshot(retiring.ChannelID); s.cell != nil {
+			t.Fatalf("a stale READY snapshot re-registered the retired policy: %+v", s)
+		}
+		if s := fence.snapshot(unmanaged.ChannelID); s.cell != nil {
+			t.Fatalf("READY adopted a policy with no seeded or managed registration: %+v", s)
+		}
+		if s := fence.snapshot(old.ChannelID); !s.ready || s.cell != seeded.cell || s.epoch != seeded.epoch {
+			t.Fatalf("READY replayed an existing seeded registration: before=%+v after=%+v", seeded, s)
+		}
+		select {
+		case interval := <-restored:
+			if interval != fresh.Interval {
+				t.Fatalf("restore interval = %d, want fresh interval %d", interval, fresh.Interval)
+			}
+		default:
+			t.Fatal("recovery did not restore the fresh policy after marking the fence ready")
+		}
+	})
+}
+
+func TestInactiveActivityBootstrapGatewayReceiptCannotAdoptUnmanagedPolicy(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		b := newTestBot()
+		defer b.Stop()
+		b.config = &config.Config{DisableTTSAccessStartupReconcile: true}
+		fence := newInactiveActivityFence(1, 1)
+		b.inactiveActivity = fence
+		b.sessionOpenFn = func(context.Context) error { return nil }
+		b.listAllMusicChannelConfigsFn = func() ([]*models.MusicChannel, error) { return nil, nil }
+		forbidInactiveGatewayRouting(t, b)
+		at := normalizeTimestamp(time.Now())
+		oldArm := at.Add(-time.Hour)
+		seeded := &models.Channel{GuildID: "321", ChannelID: "654", Enabled: true, Option: CleanupModeInactive,
+			Interval: 600, PolicyRevision: 7, ConfigGeneration: 3, PermissionSuspendedAt: &at}
+		unmanaged := &models.Channel{GuildID: "322", ChannelID: "655", Enabled: true, Option: CleanupModeInactive,
+			Interval: 600, PolicyRevision: 8, ConfigGeneration: 4, LastActivity: &oldArm}
+
+		blockedRetry, releaseRetry := musicCapacityBarrier(t)
+		defer releaseRetry()
+		blockedHolder, releaseHolder := musicCapacityBarrier(t)
+		defer releaseHolder()
+		blockedLookup, releaseLookup := musicCapacityBarrier(t)
+		defer releaseLookup()
+		blockedPolicy, releasePolicy := musicCapacityBarrier(t)
+		defer releasePolicy()
+		var inventoryReads, holderReads, policyReads, lookups, cleanupRequests atomic.Int32
+		b.getAllEnabledChannelsFn = func() ([]*models.Channel, error) {
+			switch inventoryReads.Add(1) {
+			case 1:
+				return []*models.Channel{seeded}, nil
+			case 2:
+				return nil, errors.New("READY inventory temporarily unavailable")
+			case 3:
+				stale := *unmanaged // Outside writer added this after the startup seed.
+				<-blockedRetry
+				return []*models.Channel{seeded, &stale}, nil
+			default:
+				t.Error("unexpected additional inventory read")
+				return nil, nil
+			}
+		}
+		b.getInactiveCleanupChannelConfigFn = func(_ context.Context, guild, channel string) (*models.Channel, error) {
+			switch {
+			case guild == seeded.GuildID && channel == seeded.ChannelID:
+				holderReads.Add(1)
+				<-blockedHolder
+				return seeded, nil
+			case guild == unmanaged.GuildID && channel == unmanaged.ChannelID:
+				policyReads.Add(1)
+				<-blockedPolicy
+				return unmanaged, nil
+			default:
+				t.Errorf("unexpected cleanup policy read: %s:%s", guild, channel)
+				return nil, nil
+			}
+		}
+		b.fetchChannelMessagesPageFn = func(string, string) ([]*discordMessage, error) {
+			cleanupRequests.Add(1)
+			return nil, nil
+		}
+		useInactiveGatewayChannelTransport(b, func(req *http.Request) (*http.Response, error) {
+			if req.Method == http.MethodGet && req.URL.Path == "/channels/655" {
+				lookups.Add(1)
+				<-blockedLookup
+				return inactiveGatewayChannelResponse(http.StatusOK, `{"id":"655","guild_id":"322","type":0}`), nil
+			}
+			cleanupRequests.Add(1)
+			return inactiveGatewayChannelResponse(http.StatusNotFound, `{}`), nil
+		})
+		post := inactiveGatewayTestDispatch(t, b)
+		if err := b.Start(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		b.runReadyBootstrap()
+		synctest.Wait()
+		if inventoryReads.Load() != 3 || fence.snapshot(seeded.ChannelID).ready || !fence.hasManagedPolicy(seeded.GuildID, seeded.ChannelID) {
+			t.Fatal("READY retry did not block after seeding only the original policy")
+		}
+
+		holder := post(321, 654, 987, 111, true, "hold the only credit")
+		synctest.Wait()
+		requireOrdinaryPanelGatewayReturned(t, holder)
+		if holderReads.Load() != 1 || fence.snapshot(seeded.ChannelID).pending != 1 {
+			t.Fatal("the managed gateway receipt did not saturate the fence")
+		}
+		human := post(322, 655, 988, 112, false, "https://youtu.be/refused")
+		synctest.Wait()
+		requireOrdinaryPanelGatewayReturned(t, human)
+		fence.mu.Lock()
+		_, hasUnmanagedGuild := fence.guilds[unmanaged.GuildID]
+		fence.mu.Unlock()
+		if policyReads.Load() != 0 || fence.snapshot(unmanaged.ChannelID).cell != nil || hasUnmanagedGuild {
+			t.Fatal("the refused human receipt left a credit or witness for the untouched guild")
+		}
+		releaseHolder()
+		synctest.Wait()
+		if s := fence.snapshot(seeded.ChannelID); s.pending != 0 || !s.exact.clean() || !s.overflow.clean() {
+			t.Fatalf("the refused receipt affected the managed guild: %+v", s)
+		}
+
+		bot := post(0, 655, 989, 113, true, "third-party bot message")
+		synctest.Wait()
+		requireOrdinaryPanelGatewayReturned(t, bot)
+		provisional := fence.snapshot(unmanaged.ChannelID)
+		if lookups.Load() != 1 || provisional.cell == nil || provisional.guildID != "" || provisional.registered || provisional.pending != 1 {
+			t.Fatalf("guild-absent receipt did not hold a provisional credit: %+v", provisional)
+		}
+		releaseLookup()
+		synctest.Wait()
+		if s := fence.snapshot(unmanaged.ChannelID); policyReads.Load() != 1 || s.cell != provisional.cell || s.guildID != unmanaged.GuildID || s.registered || s.pending != 1 {
+			t.Fatalf("exact guild resolution did not classify the original credit: %+v", s)
+		}
+		releasePolicy()
+		synctest.Wait()
+		requireInactiveGatewayQueueIdle(t, b)
+		if s := fence.snapshot(unmanaged.ChannelID); policyReads.Load() != 1 || s.cell != nil {
+			t.Errorf("the classified and settled receipt adopted an unmanaged policy: %+v", s)
+		}
+
+		releaseRetry()
+		synctest.Wait()
+		if !fence.snapshot(seeded.ChannelID).clean() || fence.snapshot(unmanaged.ChannelID).cell != nil ||
+			b.currentCleanupTask(unmanaged.GuildID+":"+unmanaged.ChannelID) != nil || policyReads.Load() != 1 || lookups.Load() != 1 || cleanupRequests.Load() != 0 {
+			t.Fatalf("stale READY retry authorized cleanup of the unmanaged arm: policy reads=%d, lookups=%d, cleanup requests=%d",
+				policyReads.Load(), lookups.Load(), cleanupRequests.Load())
 		}
 	})
 }

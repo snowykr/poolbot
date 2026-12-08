@@ -468,7 +468,8 @@ func New(cfg *config.Config, db *database.Database) (*Bot, error) {
 	return bot, nil
 }
 
-// Start opens the Discord runtimes. The caller must Stop the bot even if startup fails.
+// Start seeds the cleanup policy inventory, then opens the Discord runtimes.
+// The caller must Stop the bot even if startup fails.
 func (b *Bot) Start(ctx context.Context) (err error) {
 	b.startupMu.Lock()
 	b.startupCtx = ctx
@@ -490,6 +491,9 @@ func (b *Bot) Start(ctx context.Context) (err error) {
 	}
 	if err := ctx.Err(); err != nil {
 		return err
+	}
+	if err := b.seedInactiveActivityInventory(ctx); err != nil {
+		return fmt.Errorf("failed to seed cleanup policy inventory: %w", err)
 	}
 	if b.sessionOpenFn != nil {
 		if err := b.sessionOpenFn(ctx); err != nil {
@@ -651,35 +655,87 @@ func persistentDataLoadInterrupted(ctx context.Context) error {
 	return nil
 }
 
-func (b *Bot) registerInactiveActivityStartup(ctx context.Context, channels []*models.Channel) {
+func (b *Bot) getAllEnabledChannels(ctx context.Context) ([]*models.Channel, error) {
+	if b.getAllEnabledChannelsFn != nil {
+		return b.getAllEnabledChannelsFn()
+	}
+	if b.db == nil {
+		return nil, fmt.Errorf("database is unavailable")
+	}
+	return b.db.GetAllEnabledChannels(ctx)
+}
+
+func (b *Bot) seedInactiveActivityInventory(ctx context.Context) error {
+	// Only the synthetic session hook can run without an inventory source.
+	if b.sessionOpenFn != nil && b.db == nil && b.getAllEnabledChannelsFn == nil {
+		return ctx.Err()
+	}
+	channels, err := b.getAllEnabledChannels(ctx)
+	if err != nil {
+		return err
+	}
 	fence := b.inactiveActivity
 	if fence == nil {
-		return
+		return fmt.Errorf("cleanup policy fence is unavailable")
 	}
 
-	// READY and persistent-data recovery can overlap. Only the first complete
-	// list owns bootstrap registration; later snapshots may predate a retirement.
 	b.persistentDataRecoveriesMux.Lock()
 	defer b.persistentDataRecoveriesMux.Unlock()
-	fence.mu.Lock()
-	ready := fence.ready
-	fence.mu.Unlock()
-	if ready || ctx.Err() != nil {
-		return
+	if err := registerInactiveActivityInventory(ctx, fence, channels); err != nil {
+		return err
 	}
+	fence.mu.Lock()
+	fence.startupInventorySeeded = true
+	fence.mu.Unlock()
+	return ctx.Err()
+}
 
+func registerInactiveActivityInventory(ctx context.Context, fence *inactiveActivityFence, channels []*models.Channel) error {
 	for _, ch := range channels {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		if ch == nil || !ch.Enabled {
 			continue
 		}
-		if _, err := normalizePersistedCleanupConfig(ch.Option, ch.Interval); err == nil {
-			fence.register(ch.GuildID, ch.ChannelID)
+		if _, err := normalizePersistedCleanupConfig(ch.Option, ch.Interval); err != nil {
+			continue
+		}
+		if !fence.register(ch.GuildID, ch.ChannelID) {
+			return fmt.Errorf("could not register cleanup policy for guild %q channel %q", ch.GuildID, ch.ChannelID)
+		}
+	}
+	return ctx.Err()
+}
+
+func (b *Bot) registerInactiveActivityStartup(ctx context.Context, channels []*models.Channel) (bool, error) {
+	fence := b.inactiveActivity
+	if fence == nil {
+		return false, nil
+	}
+
+	// READY and recovery can overlap. Only the first complete load opens the
+	// fence. Never replay a seeded inventory: the fresh list can already be
+	// stale relative to live policy setup or retirement.
+	b.persistentDataRecoveriesMux.Lock()
+	defer b.persistentDataRecoveriesMux.Unlock()
+	fence.mu.Lock()
+	ready, seeded := fence.ready, fence.startupInventorySeeded
+	fence.mu.Unlock()
+	if err := ctx.Err(); ready || err != nil {
+		return seeded, err
+	}
+	if !seeded {
+		// Direct bootstrap fixtures can load persistent data without Start.
+		if err := registerInactiveActivityInventory(ctx, fence, channels); err != nil {
+			return false, err
 		}
 	}
 	fence.finishRegistration()
 	// A pre-ready wake may have drained before any of this evidence could be
 	// claimed. Wake recovery again before starting any restore or retirement.
 	b.signalInactiveActivityRecovery()
+	return seeded, nil
 }
 
 func (b *Bot) loadPersistentData() error {
@@ -687,24 +743,20 @@ func (b *Bot) loadPersistentData() error {
 	if err := persistentDataLoadInterrupted(ctx); err != nil {
 		return err
 	}
-	var channels []*models.Channel
-	var err error
-	if b.getAllEnabledChannelsFn != nil {
-		channels, err = b.getAllEnabledChannelsFn()
-	} else {
-		channels, err = b.db.GetAllEnabledChannels(ctx)
-	}
+	channels, err := b.getAllEnabledChannels(ctx)
 	if err != nil {
 		return fmt.Errorf("failed to get enabled channels: %w", err)
 	}
 
-	// A worker can become due as soon as it is restored. Publish the entire
-	// registered population first so bootstrap overflow is inherited by every
-	// applicable channel, including held and disarmed policies.
+	// A worker can become due as soon as it is restored. Finish registration
+	// only after a complete READY-time read and before launching any restores.
 	if err := persistentDataLoadInterrupted(ctx); err != nil {
 		return err
 	}
-	b.registerInactiveActivityStartup(ctx, channels)
+	seeded, err := b.registerInactiveActivityStartup(ctx, channels)
+	if err != nil {
+		return err
+	}
 
 	logger.Info("Found %d enabled channels in configuration", len(channels))
 
@@ -737,6 +789,12 @@ func (b *Bot) loadPersistentData() error {
 				continue
 			}
 			logger.Warn("Skipping invalid cleanup config for channel ID %s: %v", ch.ChannelID, err)
+			continue
+		}
+		// READY can see unmanaged writes or a first setup's provisional
+		// registration. Only committed managed membership authorizes restore.
+		if seeded && !b.inactiveActivity.hasManagedPolicy(ch.GuildID, ch.ChannelID) {
+			logger.Warn("Skipping startup restore for unmanaged cleanup policy in guild %s channel %s", ch.GuildID, ch.ChannelID)
 			continue
 		}
 

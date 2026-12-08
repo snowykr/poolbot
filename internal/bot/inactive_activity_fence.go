@@ -27,12 +27,12 @@ type inactiveActivityFence struct {
 	channels map[string]*inactiveActivityCell
 	guilds   map[string]*inactiveActivityGuild
 
-	totalLimit    int
-	guildLimit    int
-	used          int
-	policyIntents int
-	ready         bool
-	bootstrap     inactiveActivityOverflow
+	totalLimit             int
+	guildLimit             int
+	used                   int
+	policyIntents          int
+	startupInventorySeeded bool
+	ready                  bool
 }
 
 type inactiveActivityCell struct {
@@ -110,6 +110,7 @@ type inactiveActivitySnapshot struct {
 	guildID          string
 	epoch            uint64
 	guildEpoch       uint64
+	policyEpoch      uint64
 	ready            bool
 	registered       bool
 	pending          int
@@ -138,6 +139,33 @@ type inactiveActivityCredit struct {
 	settled     bool
 }
 
+// A live policy attempt spans classification, cleanup effects and completion.
+// Unrelated receipts do not invalidate it; local policy lifetime changes do.
+type inactiveGatewayPolicyWitness struct {
+	fence      *inactiveActivityFence
+	credit     *inactiveActivityCredit
+	target     cleanupChannelTarget
+	beforeRead inactiveActivitySnapshot
+}
+
+func (w *inactiveGatewayPolicyWitness) eligibility() (eligible, retry bool) {
+	return w.fence.gatewayPolicyEligibility(w.credit, w.target.GuildID, w.beforeRead)
+}
+
+func (w *inactiveGatewayPolicyWitness) confirmProvisionalPolicy() bool {
+	f := w.fence
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if eligible, _ := f.gatewayPolicyEligibilityLocked(w.credit, w.target.GuildID, w.beforeRead); !eligible ||
+		!f.confirmProvisionalPolicyLocked(w.credit, w.target.GuildID) {
+		return false
+	}
+	// Only this attempt's own adoption may advance its witness. Do not
+	// take a new snapshot after unlocking, where setup could cross it.
+	w.beforeRead = f.snapshotLocked(w.credit.cell)
+	return true
+}
+
 type inactiveActivityFinalization struct {
 	cell     *inactiveActivityCell
 	expected models.Channel
@@ -153,9 +181,8 @@ func newInactiveActivityFence(totalLimit, guildLimit int) *inactiveActivityFence
 	return &inactiveActivityFence{totalLimit: totalLimit, guildLimit: guildLimit}
 }
 
-// register installs the persistent cell before a setup/resume baseline is read.
-// An existing cell keeps its pending work and evidence, but its prior witnesses
-// are invalidated even when this is a new intent for an already registered key.
+// register installs the cell for an authoritative durable policy. An existing
+// cell keeps its pending work and evidence, but its prior witnesses are invalidated.
 func (f *inactiveActivityFence) register(guildID, channelID string) bool {
 	if guildID == "" || channelID == "" {
 		return false
@@ -188,20 +215,11 @@ func (f *inactiveActivityFence) registerCellLocked(cell *inactiveActivityCell, g
 	cell.policyEpoch++
 }
 
-// finishRegistration hands startup overflow to the initial registered population
-// once, before its cleanup work may authorize destructive requests.
+// Durable cells are seeded before gateway ingress. READY still gates recovery
+// and destructive work until the initial restore has its policy list.
 func (f *inactiveActivityFence) finishRegistration() {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	if f.ready {
-		return
-	}
-	for _, guild := range f.guilds {
-		if guild.registered > 0 {
-			guild.overflow.publish(f.bootstrap.humanAt, f.bootstrap.repairEpoch != 0)
-		}
-	}
-	f.bootstrap = inactiveActivityOverflow{}
 	f.ready = true
 }
 
@@ -256,12 +274,11 @@ func (f *inactiveActivityFence) admit(guildID, channelID string, humanAt time.Ti
 				return nil
 			}
 		}
-		switch {
-		case !f.ready:
-			f.bootstrap.publish(humanAt, repair)
-		case guild != nil && guild.registered != 0:
-			guild.overflow.publish(humanAt, repair)
+		scope := guildID
+		if scope == "" && cell != nil {
+			scope = cell.guildID
 		}
+		f.publishOverflowLocked(scope, humanAt, repair)
 		return nil
 	}
 	if cell == nil {
@@ -377,11 +394,15 @@ func (f *inactiveActivityFence) resolveProvisionalGuild(credit *inactiveActivity
 	return true
 }
 
-// confirmProvisionalPolicy adopts a worker-verified policy without moving its
-// credit. Setup, removal or another adoption invalidates earlier policy reads.
+// confirmProvisionalPolicy verifies the original credit after guild resolution.
+// Only direct, unseeded fixtures may adopt a worker-discovered policy.
 func (f *inactiveActivityFence) confirmProvisionalPolicy(credit *inactiveActivityCredit, guildID string) bool {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	return f.confirmProvisionalPolicyLocked(credit, guildID)
+}
+
+func (f *inactiveActivityFence) confirmProvisionalPolicyLocked(credit *inactiveActivityCredit, guildID string) bool {
 	if credit == nil || credit.settled || guildID == "" {
 		return false
 	}
@@ -389,11 +410,47 @@ func (f *inactiveActivityFence) confirmProvisionalPolicy(credit *inactiveActivit
 	if f.channels[cell.channelID] != cell || cell.guildID != guildID || cell.policyEpoch != credit.policyEpoch || cell.policyIntentSlots() != 0 {
 		return false
 	}
-	if !cell.registered {
+	if !cell.registered && !f.startupInventorySeeded {
 		f.registerCellLocked(cell, guildID)
 		credit.policyEpoch = cell.policyEpoch
 	}
 	return true
+}
+
+func (cell *inactiveActivityCell) managedPolicy(guildID string) bool {
+	return cell != nil && cell.registered && cell.guildID == guildID && !cell.policyProvisional
+}
+
+func (f *inactiveActivityFence) hasManagedPolicy(guildID, channelID string) bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.channels[channelID].managedPolicy(guildID)
+}
+
+// A scoped read is not registration authority. Validate the cell and policy
+// epoch from before the read, not from admission: setup can commit while any
+// receipt is reading its policy, regardless of how the guild was resolved.
+func (f *inactiveActivityFence) gatewayPolicyEligibility(credit *inactiveActivityCredit, guildID string, beforeRead inactiveActivitySnapshot) (eligible, retry bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.gatewayPolicyEligibilityLocked(credit, guildID, beforeRead)
+}
+
+func (f *inactiveActivityFence) gatewayPolicyEligibilityLocked(credit *inactiveActivityCredit, guildID string, beforeRead inactiveActivitySnapshot) (eligible, retry bool) {
+	cell := credit.cell
+	if credit.settled || beforeRead.cell != cell || f.channels[cell.channelID] != cell || cell.guildID != "" && cell.guildID != guildID {
+		return false, false
+	}
+	if cell.policyIntentSlots() != 0 {
+		// Only wait on a command that still owns setup. Recovery needs
+		// this credit returned before it can classify retained evidence.
+		return false, cell.policyIntents != 0
+	}
+	managed := cell.managedPolicy(guildID)
+	if cell.policyEpoch != beforeRead.policyEpoch || cell.retired != beforeRead.retired {
+		return false, managed
+	}
+	return !f.startupInventorySeeded || managed, false
 }
 
 // crossedPolicyTransition ignores unrelated activity arriving while this
@@ -408,7 +465,7 @@ func (f *inactiveActivityFence) crossedPolicyTransition(credit *inactiveActivity
 
 // retain publishes an unresolved queued record before its credit is returned.
 // Exact evidence survives adoption. An unregistered cell may retire on final
-// settlement, so also preserve its bounded bootstrap or registered-guild scope.
+// settlement, so also preserve evidence in its existing registered guild.
 func (f *inactiveActivityFence) retain(credit *inactiveActivityCredit, humanAt time.Time, repair bool) bool {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -423,12 +480,11 @@ func (f *inactiveActivityFence) retain(credit *inactiveActivityCredit, humanAt t
 	cell.retryDirtyAt = time.Time{}
 	cell.exact.publish(humanAt, repair, credit.crossed)
 	if !cell.registered {
-		switch {
-		case !f.ready:
-			f.bootstrap.publish(humanAt, repair)
-		case f.guilds[cell.guildID] != nil && f.guilds[cell.guildID].registered > 0:
-			f.guilds[cell.guildID].overflow.publish(humanAt, repair)
+		scope := credit.guildID
+		if scope == "" {
+			scope = cell.guildID
 		}
+		f.publishOverflowLocked(scope, humanAt, repair)
 	}
 	return true
 }
@@ -584,7 +640,7 @@ func (f *inactiveActivityFence) snapshotLocked(cell *inactiveActivityCell) inact
 		return inactiveActivitySnapshot{}
 	}
 	s := inactiveActivitySnapshot{
-		cell: cell, guildID: cell.guildID, epoch: cell.epoch, ready: f.ready, registered: cell.registered,
+		cell: cell, guildID: cell.guildID, epoch: cell.epoch, policyEpoch: cell.policyEpoch, ready: f.ready, registered: cell.registered,
 		pending: cell.pending, exact: cell.exact, finalizing: cell.finalizing, recoveryBlock: cell.recoveryBlock,
 		policyTransition: cell.policyIntentSlots() != 0, retired: cell.retired,
 	}
@@ -660,12 +716,22 @@ func (f *inactiveActivityFence) guildLocked(guildID string) *inactiveActivityGui
 	return guild
 }
 
+func (f *inactiveActivityFence) publishOverflowLocked(guildID string, humanAt time.Time, repair bool) {
+	// Refusals do not allocate new scope. Setup registers before reading its
+	// baseline, so its in-flight policy also belongs to this population.
+	if guild := f.guilds[guildID]; guild != nil && guild.registered != 0 {
+		guild.overflow.publish(humanAt, repair)
+	}
+}
+
 func (f *inactiveActivityFence) pruneGuildLocked(guildID string) {
 	guild := f.guilds[guildID]
 	if guild.registered == 0 {
-		guild.overflow = inactiveActivityOverflow{}
 		if guild.used == 0 {
 			delete(f.guilds, guildID)
+		} else {
+			// Credits keep their admission bucket, not the retired policy's evidence.
+			guild.overflow = inactiveActivityOverflow{}
 		}
 	}
 }

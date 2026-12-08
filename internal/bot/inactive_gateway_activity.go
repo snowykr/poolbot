@@ -2,6 +2,7 @@ package bot
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -82,6 +83,8 @@ func (b *Bot) admitInactiveGatewayActivity(fence *inactiveActivityFence, activit
 			abandon()
 			return
 		}
+		// Keep aggregate recovery evidence from crossed admissions. This
+		// is not the live receipt's completion check: it has no snowflake.
 		if fence.crossedPolicyTransition(credit) {
 			fence.retain(credit, humanAt, true)
 		}
@@ -118,7 +121,7 @@ func (b *Bot) reserveInactiveGatewayRouting(guildID string, activity messageCrea
 }
 
 func (b *Bot) runInactiveGatewayActivity(ctx context.Context, fence *inactiveActivityFence, credit *inactiveActivityCredit, target cleanupChannelTarget, messageID string, humanAt time.Time, finishRouting func(bool)) bool {
-	needsPolicyConfirmation := false
+	resolvedByLookup := false
 	failures := 0
 	for target.GuildID == "" && ctx.Err() == nil {
 		// Startup or setup may have registered this cell since admission or
@@ -155,7 +158,7 @@ func (b *Bot) runInactiveGatewayActivity(ctx context.Context, fence *inactiveAct
 					return false
 				}
 				target = cleanupChannelTarget{GuildID: channel.GuildID, ID: channel.ID}
-				needsPolicyConfirmation = true
+				resolvedByLookup = true
 			}
 		}
 		if err != nil {
@@ -168,68 +171,100 @@ func (b *Bot) runInactiveGatewayActivity(ctx context.Context, fence *inactiveAct
 
 	failures = 0
 	for ctx.Err() == nil {
+		witness := inactiveGatewayPolicyWitness{fence: fence, credit: credit, target: target, beforeRead: fence.snapshot(target.ID)}
 		config, err := b.readInactiveActivityReconcilePolicy(ctx, target)
 		if ctx.Err() != nil {
 			return false
 		}
-		mode := inactiveGatewayCleanupMode(target, config)
-		if err == nil && needsPolicyConfirmation {
-			// An exact absent or ineligible policy never adopts this cell.
-			switch {
-			case mode != "" && config.PolicyRevision <= 0:
-				err = fmt.Errorf("cleanup policy read returned no durable revision")
-			case mode != "":
-				if !fence.confirmProvisionalPolicy(credit, target.GuildID) {
-					return false
+		forward, settled := err == nil, false
+		if eligible, _ := witness.eligibility(); eligible && err == nil {
+			mode := inactiveGatewayCleanupMode(target, config)
+			if resolvedByLookup && mode != "" {
+				if config.PolicyRevision <= 0 {
+					err = fmt.Errorf("cleanup policy read returned no durable revision")
+					forward = false
+				} else if !witness.beforeRead.registered && !witness.confirmProvisionalPolicy() {
+					// A racing setup may have superseded the provisional read.
+					continue
 				}
-				needsPolicyConfirmation = false
+			}
+			if err == nil {
+				settled, err = b.applyInactiveGatewayActivity(ctx, &witness, mode, config, messageID, humanAt, finishRouting)
 			}
 		}
-		if err == nil {
-			switch mode {
-			case CleanupModeInactive:
-				if humanAt.IsZero() {
-					return true // Other bots are eligible only for timer expiry.
-				}
-				disposition, armed, persistErr := b.persistInactiveActivity(ctx, target, humanAt, credit.crossed, nil)
-				if disposition != inactiveActivityPersistenceCovered && disposition != inactiveActivityPersistenceAdvanced {
-					// A CAS miss or changed mode needs a fresh classification
-					// of this same receipt, not a new credit or timestamp.
-					err = persistErr
-					break
-				}
-				// Durable activity no longer needs to hold either source lane,
-				// even if task replacement needs more reads or retries.
-				finishRouting(ctx.Err() == nil)
-				timer, converged := b.convergeInactiveActivityRuntime(ctx, target, armed)
-				if timer == nil {
-					return converged
-				}
-				// A live receipt keeps its original ID when the policy changes
-				// to timer during runtime convergence.
-				config = timer
-				fallthrough
-			case CleanupModeTimer:
-				var settled bool
-				settled, err = b.persistInactiveGatewayTimer(ctx, target, messageID, config)
-				if settled {
-					return true
-				}
-			default:
+		if ctx.Err() != nil {
+			return false
+		}
+		// For completed work this fence check is the linearization point:
+		// a later transition is ordered after completion. If it crossed
+		// this attempt instead, retry the same snowflake and credit.
+		if eligible, retry := witness.eligibility(); !eligible {
+			finishRouting(forward)
+			if !retry {
+				// An unmanaged policy is irrelevant. An uncertain write is
+				// handed to recovery; it needs this credit returned first.
 				return true
 			}
-		}
-		// A retry keeps its cleanup credit and original ID, not a place in
-		// either user-facing source lane. Never admit that route again.
-		finishRouting(false)
-		if err != nil && ctx.Err() == nil {
-			logger.Warn("Retrying gateway cleanup activity for channel %s: %v", target.ID, err)
+		} else if settled {
+			return true
+		} else {
+			// Retries must not block or replay the original message route.
+			finishRouting(forward)
+			if err != nil {
+				logger.Warn("Retrying gateway cleanup activity for channel %s: %v", target.ID, err)
+			}
 		}
 		if !b.waitForInactiveCleanupRetry(ctx, &failures) {
 			return false
 		}
 	}
 	return false
+}
+
+var errInactiveGatewayPolicyWitnessChanged = errors.New("live cleanup policy witness changed")
+
+func (b *Bot) readInactiveGatewayPolicy(ctx context.Context, witness *inactiveGatewayPolicyWitness) (*models.Channel, error) {
+	if eligible, _ := witness.eligibility(); !eligible {
+		return nil, errInactiveGatewayPolicyWitnessChanged
+	}
+	current, err := b.readInactiveActivityReconcilePolicy(ctx, witness.target)
+	if eligible, _ := witness.eligibility(); !eligible {
+		return nil, errInactiveGatewayPolicyWitnessChanged
+	}
+	return current, err
+}
+
+func (b *Bot) applyInactiveGatewayActivity(ctx context.Context, witness *inactiveGatewayPolicyWitness, mode string, config *models.Channel, messageID string, humanAt time.Time, finishRouting func(bool)) (bool, error) {
+	switch mode {
+	case CleanupModeInactive:
+		if humanAt.IsZero() {
+			return true, nil // Other bots are eligible only for timer expiry.
+		}
+		var advance func(context.Context, models.Channel, time.Time, bool) (*models.Channel, error)
+		if b.db != nil {
+			advance = b.db.AdvanceInactiveActivity
+		}
+		disposition, armed, err := persistInactiveActivity(ctx, witness.target, humanAt, witness.credit.crossed, nil,
+			func(ctx context.Context, _, _ string) (*models.Channel, error) {
+				return b.readInactiveGatewayPolicy(ctx, witness)
+			}, advance)
+		if disposition != inactiveActivityPersistenceCovered && disposition != inactiveActivityPersistenceAdvanced {
+			return false, err
+		}
+		// The durable receipt no longer holds the source lanes, even if
+		// runtime convergence needs more reads or a fresh classification.
+		finishRouting(ctx.Err() == nil)
+		timer, converged := b.convergeInactiveActivityRuntime(ctx, witness.target, armed, witness)
+		if timer == nil {
+			return converged, nil
+		}
+		config = timer
+		fallthrough
+	case CleanupModeTimer:
+		return b.persistInactiveGatewayTimer(ctx, witness, messageID, config)
+	default:
+		return true, nil
+	}
 }
 
 func inactiveGatewayCleanupMode(target cleanupChannelTarget, config *models.Channel) string {
@@ -243,7 +278,8 @@ func inactiveGatewayCleanupMode(target cleanupChannelTarget, config *models.Chan
 	return mode
 }
 
-func (b *Bot) persistInactiveGatewayTimer(ctx context.Context, target cleanupChannelTarget, messageID string, config *models.Channel) (bool, error) {
+func (b *Bot) persistInactiveGatewayTimer(ctx context.Context, witness *inactiveGatewayPolicyWitness, messageID string, config *models.Channel) (bool, error) {
+	target := witness.target
 	if err := ctx.Err(); err != nil {
 		return false, err
 	}
@@ -257,6 +293,9 @@ func (b *Bot) persistInactiveGatewayTimer(ctx context.Context, target cleanupCha
 	scope := timerQueueRecoveryScope{policyRevision: config.PolicyRevision, configGeneration: config.ConfigGeneration}
 	if !scope.isScoped() {
 		return false, fmt.Errorf("missing exact timer policy version")
+	}
+	if eligible, _ := witness.eligibility(); !eligible {
+		return false, errInactiveGatewayPolicyWitnessChanged
 	}
 	_, err = b.ensureTimerRecoveryExpiry(ctx, &models.MessageExpiry{
 		GuildID:          target.GuildID,
@@ -273,7 +312,7 @@ func (b *Bot) persistInactiveGatewayTimer(ctx context.Context, target cleanupCha
 	}
 	// A no-op insert can mean an already-current expiry or a stale policy.
 	// Revalidate even after an insert: the policy may have moved since commit.
-	current, err := b.readInactiveActivityReconcilePolicy(ctx, target)
+	current, err := b.readInactiveGatewayPolicy(ctx, witness)
 	if err != nil {
 		return false, err
 	}
@@ -284,7 +323,9 @@ func (b *Bot) persistInactiveGatewayTimer(ctx context.Context, target cleanupCha
 		if ctx.Err() == nil && current.PermissionSuspendedAt == nil && (current.PolicyRevision != 0 || current.ConfigGeneration != 0) {
 			// Use the bounded, exact-policy backfill lane. The live record
 			// still retries independently and keeps its original message ID.
-			b.launchReactivatedTimerRestore(target, current)
+			if eligible, _ := witness.eligibility(); eligible {
+				b.launchReactivatedTimerRestore(target, current)
+			}
 		}
 	}
 	return false, nil
@@ -292,19 +333,25 @@ func (b *Bot) persistInactiveGatewayTimer(ctx context.Context, target cleanupCha
 
 // History and policy recovery have no exact message ID to carry into timer mode.
 func (b *Bot) convergeInactiveGatewayRuntime(ctx context.Context, target cleanupChannelTarget, armed *models.Channel) bool {
-	_, converged := b.convergeInactiveActivityRuntime(ctx, target, armed)
+	_, converged := b.convergeInactiveActivityRuntime(ctx, target, armed, nil)
 	return converged
 }
 
 // A non-nil timer row ends inactive convergence, but a live receipt still has
 // to settle its own message ID under that policy before returning its credit.
-func (b *Bot) convergeInactiveActivityRuntime(ctx context.Context, target cleanupChannelTarget, armed *models.Channel) (timer *models.Channel, converged bool) {
+func (b *Bot) convergeInactiveActivityRuntime(ctx context.Context, target cleanupChannelTarget, armed *models.Channel, witness *inactiveGatewayPolicyWitness) (timer *models.Channel, converged bool) {
+	readPolicy := b.readInactiveActivityReconcilePolicy
+	if witness != nil {
+		readPolicy = func(ctx context.Context, _ cleanupChannelTarget) (*models.Channel, error) {
+			return b.readInactiveGatewayPolicy(ctx, witness)
+		}
+	}
 	taskKey := target.taskKey()
 	failures := 0
 	for ctx.Err() == nil && b.waitForCleanupTaskStopResolution(ctx, taskKey, nil) {
 		owner := b.currentCleanupTask(taskKey)
-		current, err := b.readInactiveActivityReconcilePolicy(ctx, target)
-		if ctx.Err() != nil {
+		current, err := readPolicy(ctx, target)
+		if ctx.Err() != nil || err == errInactiveGatewayPolicyWitnessChanged {
 			return nil, false
 		}
 		mode := inactiveGatewayCleanupMode(target, current)
@@ -323,6 +370,11 @@ func (b *Bot) convergeInactiveActivityRuntime(ctx context.Context, target cleanu
 				return nil, true
 			}
 		case owner == nil || owner.Mode == CleanupModeInactive:
+			if witness != nil {
+				if eligible, _ := witness.eligibility(); !eligible {
+					return nil, false
+				}
+			}
 			if b.installInactiveCleanupRuntime(ctx, target, current, owner) {
 				return nil, true
 			}

@@ -77,6 +77,7 @@ func TestInactiveActivityPolicyLifetimeSetupFencesBeforeBaseline(t *testing.T) {
 
 func TestInactiveActivityPolicyLifetimeUnchangedReclaimsOnlyTemporaryKeys(t *testing.T) {
 	fence := newInactiveActivityFence(1, 1)
+	fence.startupInventorySeeded = true
 	fence.register("g", "configured")
 	fence.finishRegistration()
 	configured := fence.snapshot("configured")
@@ -112,6 +113,278 @@ func TestInactiveActivityPolicyLifetimeUnchangedReclaimsOnlyTemporaryKeys(t *tes
 	}
 	if fence.snapshot("temporary").cell == nil || !fence.settle(recovery) || fence.snapshot("temporary").cell != nil || fence.policyIntents != 0 {
 		t.Fatal("temporary key must retire only after evidence classification and final credit settlement")
+	}
+}
+
+func TestInactiveActivityPolicyLifetimeSeededSetupDoesNotAdoptObservedPolicy(t *testing.T) {
+	for _, name := range []string{"clean", "captured evidence", "unrelated retirement"} {
+		t.Run(name, func(t *testing.T) {
+			fence := newInactiveActivityFence(1, 1)
+			fence.startupInventorySeeded = true
+			fence.finishRegistration()
+			row := suspendedCleanupCommandConfig(CleanupModeInactive)
+			target := cleanupChannelTarget{GuildID: row.GuildID, ID: row.ChannelID}
+			at := time.Unix(700, 0).UTC()
+			b := &Bot{inactiveActivity: fence}
+			b.inactiveActivityRecovery.once.Do(func() { b.inactiveActivityRecovery.wake = make(chan struct{}, 1) })
+			var gateway *inactiveActivityCredit
+			b.getInactiveCleanupChannelConfigFn = func(context.Context, string, string) (*models.Channel, error) {
+				s := fence.snapshot(target.ID)
+				if !s.registered || !s.policyTransition || fence.hasManagedPolicy(target.GuildID, target.ID) {
+					t.Fatal("first setup did not fence its baseline read provisionally")
+				}
+				if name != "clean" {
+					gateway = fence.admit(target.GuildID, target.ID, at, true)
+					if gateway == nil {
+						t.Fatal("first setup rejected its gateway witness")
+					}
+				}
+				if name == "unrelated retirement" {
+					if ok, err := b.retireCleanupPolicyWithLifetime(*row, func() (bool, error) { return true, nil }); !ok || err != nil {
+						t.Fatalf("could not record the unrelated delete: %t, %v", ok, err)
+					}
+				}
+				return row, nil
+			}
+			b.replaceChannelConfigFn = func(*models.ChannelConfig, time.Time) error {
+				t.Fatal("a held baseline should prevent a setup write")
+				return nil
+			}
+			if err := b.applyAutoCleanupConfigTarget(t.Context(), target, row.Option, row.Interval); !errors.Is(err, database.ErrCleanupPermissionSuspended) {
+				t.Fatalf("setup result = %v, want permission suspension", err)
+			}
+			if fence.hasManagedPolicy(target.GuildID, target.ID) {
+				t.Fatal("an unchanged first setup adopted its observed external baseline")
+			}
+			if gateway == nil {
+				if fence.snapshot(target.ID).cell != nil || fence.policyIntents != 0 || fence.guilds[target.GuildID] != nil {
+					t.Fatal("the unused first setup registration or its slot survived")
+				}
+				return
+			}
+			if !fence.settle(gateway) {
+				t.Fatal("could not release the gateway credit")
+			}
+			s, recovery, _ := fence.claimDirty(at)
+			if recovery == nil || s.cell != gateway.cell || !s.exact.humanAt.Equal(at) || !s.exact.repair {
+				t.Fatal("setup released evidence before classification")
+			}
+			external := *row
+			if name == "unrelated retirement" {
+				external.PolicyRevision++ // The delete was of the previous external revision.
+			}
+			if name == "captured evidence" {
+				var overlapping *inactiveActivityPolicyIntent
+				b.getInactiveCleanupChannelConfigFn = func(context.Context, string, string) (*models.Channel, error) {
+					overlapping = fence.beginInactivePolicyIntent(target.GuildID, target.ID, 0)
+					return &external, nil
+				}
+				if handled, _, err := b.classifyInactiveActivityPolicyLifetime(t.Context(), s); !handled || err != nil ||
+					fence.snapshot(target.ID).exact.clean() || !fence.finishInactivePolicyIntent(overlapping, inactiveActivityPolicyUnchanged, true) {
+					t.Fatal("the superseded recovery witness disturbed an overlapping setup's evidence")
+				}
+				s = fence.snapshot(target.ID)
+			}
+			b.getInactiveCleanupChannelConfigFn = func(context.Context, string, string) (*models.Channel, error) { return &external, nil }
+			if handled, retryAt, err := b.classifyInactiveActivityPolicyLifetime(t.Context(), s); !handled || !retryAt.IsZero() || err != nil {
+				t.Fatalf("classifying unchanged setup: handled=%t retryAt=%v err=%v", handled, retryAt, err)
+			}
+			classified := fence.snapshot(target.ID)
+			if classified.cell != s.cell || !classified.exact.clean() || classified.retired != nil || fence.hasManagedPolicy(target.GuildID, target.ID) {
+				t.Fatal("classification failed to discard only the first setup's irrelevant evidence and marker")
+			}
+			if name == "unrelated retirement" {
+				external.PermissionSuspendedAt = nil
+				b.replaceChannelConfigFn = func(*models.ChannelConfig, time.Time) error {
+					external.PolicyRevision++
+					return nil
+				}
+				b.startInactiveCleanupRuntimeFn = func(*discordChannel, int, *time.Time) error { return nil }
+				if err := b.applyAutoCleanupConfigTarget(t.Context(), target, row.Option, row.Interval); err != nil {
+					t.Fatalf("committing the successor: %v", err)
+				}
+				if !fence.settle(recovery) || !fence.hasManagedPolicy(target.GuildID, target.ID) || fence.snapshot(target.ID).retired != nil {
+					t.Fatal("the unrelated retirement leaked into the committed successor")
+				}
+				return
+			}
+			if !fence.settle(recovery) || fence.snapshot(target.ID).cell != nil || fence.policyIntents != 0 || fence.guilds[target.GuildID] != nil {
+				t.Fatal("the recovery credit did not release the uncommitted registration and slot")
+			}
+		})
+	}
+}
+
+func TestInactiveActivityPolicyLifetimeSeededExactRetirementProvesAmbiguousCommit(t *testing.T) {
+	for _, name := range []string{"absent", "external successor", "acknowledged successor"} {
+		t.Run(name, func(t *testing.T) {
+			fence := newInactiveActivityFence(2, 2)
+			fence.startupInventorySeeded = true
+			fence.finishRegistration()
+			row := models.Channel{GuildID: "g", ChannelID: "target", Enabled: true, Option: CleanupModeInactive, Interval: 60, PolicyRevision: 7}
+			var current *models.Channel
+			b := &Bot{inactiveActivity: fence, getInactiveCleanupChannelConfigFn: func(ctx context.Context, guildID, channelID string) (*models.Channel, error) {
+				if ctx != t.Context() || guildID != row.GuildID || channelID != row.ChannelID {
+					t.Fatal("policy proof did not use the recovery context and exact target")
+				}
+				return current, nil
+			}}
+			b.inactiveActivityRecovery.once.Do(func() { b.inactiveActivityRecovery.wake = make(chan struct{}, 1) })
+			intent := fence.beginInactivePolicyIntent(row.GuildID, row.ChannelID, 0)
+			result := cleanupPolicyWriteFailure(intent, &database.CleanupPolicyCommitError{PolicyRevision: row.PolicyRevision}, true)
+			if !fence.finishInactivePolicyIntent(intent, result, true) || fence.hasManagedPolicy(row.GuildID, row.ChannelID) {
+				t.Fatal("the lost acknowledgement did not leave provisional membership")
+			}
+			if ok, err := b.retireCleanupPolicyWithLifetime(row, func() (bool, error) { return true, nil }); !ok || err != nil {
+				t.Fatalf("could not acknowledge the exact retirement: %t, %v", ok, err)
+			}
+			at := time.Unix(700, 0).UTC()
+			if evidence := fence.admit(row.GuildID, row.ChannelID, at.Add(-time.Second), true); evidence == nil || !fence.settle(evidence) {
+				t.Fatal("could not capture evidence for the old provisional witness")
+			}
+			s, credit, _ := fence.claimDirty(at)
+			if credit == nil || s.exact.clean() {
+				t.Fatal("exact retirement did not retain a recovery witness")
+			}
+			if handled, retryAt, err := b.classifyInactiveActivityPolicyLifetime(t.Context(), s); !handled || !retryAt.IsZero() || err != nil {
+				t.Fatalf("classifying exact retirement proof: handled=%t retryAt=%v err=%v", handled, retryAt, err)
+			}
+			// R was absent at the exact-retirement proof. Publish R2 before
+			// the old recovery credit returns and before any follow-up read.
+			if name != "absent" {
+				successor := row
+				successor.PolicyRevision++
+				current = &successor
+			}
+			if fence.hasManagedPolicy(row.GuildID, row.ChannelID) {
+				t.Fatal("the retired receipt authorized READY to restore a future row")
+			}
+			if resolved := fence.snapshot(row.ChannelID); resolved.cell != s.cell || resolved.retired != nil || !resolved.exact.clean() ||
+				!resolved.policyTransition || fence.policyIntents != 1 {
+				t.Fatal("the old proof did not dispose of its marker while retaining the provisional credit and slot")
+			}
+			var receipt *inactiveActivityCredit
+			if name == "external successor" {
+				receipt = fence.admit(row.GuildID, row.ChannelID, at, true)
+				if receipt == nil {
+					t.Fatal("could not observe the external successor before settling the proof")
+				}
+				if eligible, waiting := fence.gatewayPolicyEligibility(receipt, row.GuildID, fence.snapshot(row.ChannelID)); eligible || waiting {
+					t.Fatal("the retired receipt made the external successor eligible for gateway writes")
+				}
+			}
+			if name == "acknowledged successor" {
+				later := fence.beginInactivePolicyIntent(row.GuildID, row.ChannelID, 0)
+				if !fence.finishInactivePolicyIntent(later, inactiveActivityPolicyCommitted, true) {
+					t.Fatal("could not acknowledge the successor setup before settling the old proof")
+				}
+			}
+			if !fence.settle(credit) {
+				t.Fatal("could not return the old recovery credit")
+			}
+			if name == "acknowledged successor" {
+				if successor := fence.snapshot(row.ChannelID); successor.cell != s.cell || !successor.clean() ||
+					!fence.hasManagedPolicy(row.GuildID, row.ChannelID) || fence.policyIntents != 0 {
+					t.Fatal("settling the old proof disturbed the acknowledged successor")
+				}
+				return
+			}
+			if receipt != nil {
+				if !fence.settle(receipt) {
+					t.Fatal("could not settle the external successor's gateway credit")
+				}
+				followUp, recovery, _ := fence.claimDirty(at)
+				if recovery == nil || followUp.exact.clean() || followUp.retired != nil {
+					t.Fatal("follow-up must classify the new provisional evidence, not the old retirement")
+				}
+				if handled, retryAt, err := b.classifyInactiveActivityPolicyLifetime(t.Context(), followUp); !handled || !retryAt.IsZero() || err != nil {
+					t.Fatalf("classifying external successor: handled=%t retryAt=%v err=%v", handled, retryAt, err)
+				}
+				if fence.hasManagedPolicy(row.GuildID, row.ChannelID) || !fence.settle(recovery) {
+					t.Fatal("the follow-up adopted the external successor")
+				}
+			}
+			if fence.snapshot(row.ChannelID).cell != nil || fence.policyIntents != 0 || fence.guilds[row.GuildID] != nil {
+				t.Fatal("the retired provisional lifetime leaked a cell, slot, or guild")
+			}
+		})
+	}
+}
+
+func TestInactiveActivityPolicyLifetimeSeededReactivationDoesNotAdoptExternalSuccessor(t *testing.T) {
+	for _, tt := range []struct {
+		name     string
+		writeErr error
+	}{
+		{name: "CAS miss"},
+		{name: "obsolete ambiguous CAS", writeErr: errors.New("lost commit response")},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			fence := newInactiveActivityFence(1, 1)
+			fence.startupInventorySeeded = true
+			fence.finishRegistration()
+			row := suspendedCleanupCommandConfig(CleanupModeTimer)
+			target := cleanupChannelTarget{GuildID: row.GuildID, ID: row.ChannelID}
+			at := time.Unix(700, 0).UTC()
+			b := &Bot{inactiveActivity: fence}
+			b.inactiveActivityRecovery.once.Do(func() { b.inactiveActivityRecovery.wake = make(chan struct{}, 1) })
+			b.freshCleanupReactivationPermissionsFn = func(context.Context, string, string, string, []string) (int64, bool, error) {
+				return int64(targetChannelTestCleanupCapable), true, nil
+			}
+			b.followUpWithEmbedHandleFn = func(commandInteractionHandle, string, string, int) {}
+			var credit *inactiveActivityCredit
+			b.reactivateCleanupPermissionSuspensionFn = func(context.Context, string, string, int64, time.Time) (*models.Channel, error) {
+				credit = fence.admit(target.GuildID, target.ID, at, true)
+				return nil, tt.writeErr
+			}
+			caller := poolBotInteractionContext{MemberUserID: "300", MemberRoleIDs: []string{"400"}}
+			b.handleCleanupPermissionReactivationHandle(t.Context(), commandInteractionHandle{}, caller, target, row.Option, row.Interval, row)
+			if credit == nil || !fence.settle(credit) || fence.hasManagedPolicy(target.GuildID, target.ID) {
+				t.Fatal("uncommitted reactivation treated the observed hold as proof of ownership")
+			}
+			s, recovery, _ := fence.claimDirty(at)
+			if recovery == nil {
+				t.Fatal("reactivation lost its recovery witness")
+			}
+			successor := resumedCleanupCommandConfig(row, at)
+			b.getInactiveCleanupChannelConfigFn = func(context.Context, string, string) (*models.Channel, error) { return successor, nil }
+			if handled, retryAt, err := b.classifyInactiveActivityPolicyLifetime(t.Context(), s); !handled || !retryAt.IsZero() || err != nil {
+				t.Fatalf("classifying reactivation: handled=%t retryAt=%v err=%v", handled, retryAt, err)
+			}
+			if fence.hasManagedPolicy(target.GuildID, target.ID) || !fence.settle(recovery) || fence.snapshot(target.ID).cell != nil {
+				t.Fatal("reactivation adopted an external successor")
+			}
+		})
+	}
+}
+
+func TestInactiveActivityPolicyLifetimeReadyRestoresManagedRegistrationOnly(t *testing.T) {
+	b := newTestBot()
+	t.Cleanup(b.Stop)
+	fence := newInactiveActivityFence(1, 1)
+	b.inactiveActivity = fence
+	b.inactiveActivityRecovery.once.Do(func() { b.inactiveActivityRecovery.wake = make(chan struct{}, 1) })
+	managed := models.Channel{GuildID: "g", ChannelID: "managed", Enabled: true, Option: CleanupModeInactive, Interval: 60, PolicyRevision: 7}
+	external := managed
+	external.ChannelID, external.PolicyRevision = "external", 8
+	b.getAllEnabledChannelsFn = func() ([]*models.Channel, error) { return []*models.Channel{&managed}, nil }
+	if err := b.seedInactiveActivityInventory(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	knownIntent := fence.beginInactivePolicyIntent(managed.GuildID, managed.ChannelID, 0)
+	firstIntent := fence.beginInactivePolicyIntent(external.GuildID, external.ChannelID, 0)
+	if knownIntent == nil || firstIntent == nil {
+		t.Fatal("could not open both setup transitions")
+	}
+	b.getAllEnabledChannelsFn = func() ([]*models.Channel, error) { return []*models.Channel{&external, &managed}, nil }
+	b.loadPersistentTTSAccessDataFn = func() error { return nil }
+	var restored []string
+	b.launchInactiveStartupRestoreFn = func(_, channelID string, _ int, _ *time.Time) { restored = append(restored, channelID) }
+	if err := b.loadPersistentData(); err != nil {
+		t.Fatal(err)
+	}
+	if len(restored) != 1 || restored[0] != managed.ChannelID {
+		t.Fatalf("READY restored %v, want only the seeded policy despite its active replacement", restored)
 	}
 }
 
@@ -219,6 +492,7 @@ func TestInactiveActivityPolicyLifetimeLatestReceiptUsesAdmissionOrder(t *testin
 	for _, mode := range []string{CleanupModeInactive, CleanupModeTimer} {
 		t.Run(mode, func(t *testing.T) {
 			fence := newInactiveActivityFence(1, 1)
+			fence.startupInventorySeeded = true
 			fence.finishRegistration()
 			target := cleanupChannelTarget{GuildID: "g", ID: "target"}
 			now := time.Unix(700, 0).UTC()
@@ -261,7 +535,7 @@ func TestInactiveActivityPolicyLifetimeLatestReceiptUsesAdmissionOrder(t *testin
 				current.Store(candidate)
 				snapshot := fence.snapshot(target.ID)
 				if handled, retryAt, err := b.classifyInactiveActivityPolicyLifetime(t.Context(), snapshot); !handled || retryAt.IsZero() || err != nil ||
-					!fence.snapshot(target.ID).policyTransition || b.currentCleanupTask(target.taskKey()) != nil {
+					!fence.snapshot(target.ID).policyTransition || fence.hasManagedPolicy(target.GuildID, target.ID) || b.currentCleanupTask(target.taskKey()) != nil {
 					t.Fatalf("missing, stale, or unrelated row settled the latest commit: %+v", candidate)
 				}
 			}
@@ -274,8 +548,8 @@ func TestInactiveActivityPolicyLifetimeLatestReceiptUsesAdmissionOrder(t *testin
 			if handled, retryAt, err := b.classifyInactiveActivityPolicyLifetime(t.Context(), snapshot); !handled || !retryAt.IsZero() || err != nil {
 				t.Fatalf("latest exact durable receipt did not settle: handled=%t retryAt=%v err=%v", handled, retryAt, err)
 			}
-			if !fence.settle(credit) || fence.policyIntents != 0 || fence.snapshot(target.ID).policyTransition {
-				t.Fatal("exact commit proof did not release the transition and retained slot")
+			if !fence.settle(credit) || fence.policyIntents != 0 || fence.snapshot(target.ID).policyTransition || !fence.hasManagedPolicy(target.GuildID, target.ID) {
+				t.Fatal("exact commit proof did not establish managed membership and release the transition slot")
 			}
 			if mode == CleanupModeTimer {
 				repair, repairCredit, _ := fence.claimDirty(now)
@@ -331,6 +605,7 @@ func TestInactiveActivityPolicyLifetimeReceiptDoesNotCoverLaterUnacknowledgedAtt
 
 func TestInactiveActivityPolicyLifetimeReactivationUsesExactDurableProof(t *testing.T) {
 	fence := newInactiveActivityFence(1, 1)
+	fence.startupInventorySeeded = true
 	fence.register("g", "target")
 	fence.finishRegistration()
 	b := &Bot{inactiveActivity: fence}
@@ -354,8 +629,9 @@ func TestInactiveActivityPolicyLifetimeReactivationUsesExactDurableProof(t *test
 	}
 	current.PolicyRevision++
 	b.getInactiveCleanupChannelConfigFn = func(context.Context, string, string) (*models.Channel, error) { return current, nil }
-	if handled, retryAt, err := b.classifyInactiveActivityPolicyLifetime(t.Context(), fence.snapshot("target")); !handled || !retryAt.IsZero() || err != nil || !fence.snapshot("target").clean() {
-		t.Fatal("fresh newer policy did not obsolete the ambiguous reactivation CAS scopes")
+	if handled, retryAt, err := b.classifyInactiveActivityPolicyLifetime(t.Context(), fence.snapshot("target")); !handled || !retryAt.IsZero() || err != nil ||
+		!fence.snapshot("target").clean() || !fence.hasManagedPolicy("g", "target") {
+		t.Fatal("fresh newer policy did not obsolete the CAS while preserving seeded membership")
 	}
 }
 
