@@ -2,143 +2,106 @@ package ytdlp
 
 import (
 	"errors"
-	"net/http"
 	"os"
+	"slices"
 	"testing"
-	"time"
 )
 
-func TestProxyURLFromEnv_returnsEmpty_whenUnsetOrWhitespace(t *testing.T) {
+func setProxyEnv(t *testing.T, value *string) {
+	t.Helper()
+	t.Setenv(proxyEnvKey, "")
+	if value == nil {
+		if err := os.Unsetenv(proxyEnvKey); err != nil {
+			t.Fatalf("failed to unset %s: %v", proxyEnvKey, err)
+		}
+		return
+	}
+	t.Setenv(proxyEnvKey, *value)
+}
+
+func ptr(value string) *string { return &value }
+
+func TestProxyURLFromEnv(t *testing.T) {
 	tests := []struct {
-		name  string
-		value string
-		set   bool
+		name    string
+		value   *string
+		want    string
+		wantErr bool
 	}{
 		{name: "unset"},
-		{name: "empty", set: true},
-		{name: "whitespace", value: " \t\n ", set: true},
+		{name: "empty", value: ptr("")},
+		{name: "whitespace", value: ptr(" \t\n ")},
+		{name: "http", value: ptr("http://127.0.0.1:8080"), want: "http://127.0.0.1:8080"},
+		{name: "https", value: ptr("https://proxy.example:8443"), want: "https://proxy.example:8443"},
+		{name: "socks4", value: ptr("socks4://127.0.0.1:1080"), want: "socks4://127.0.0.1:1080"},
+		{name: "socks4a", value: ptr("socks4a://127.0.0.1:1080"), want: "socks4a://127.0.0.1:1080"},
+		{name: "socks5", value: ptr("socks5://127.0.0.1:1080"), want: "socks5://127.0.0.1:1080"},
+		{name: "socks5h with surrounding whitespace", value: ptr(" socks5h://127.0.0.1:18081\n"), want: "socks5h://127.0.0.1:18081"},
+		{name: "unparseable", value: ptr("://missing-scheme"), wantErr: true},
+		{name: "unsupported scheme", value: ptr("ftp://127.0.0.1:21"), wantErr: true},
+		{name: "missing host", value: ptr("http://"), wantErr: true},
+		{name: "missing socks host", value: ptr("socks5h://"), wantErr: true},
+		{name: "credentials", value: ptr("socks5h://user:pass@127.0.0.1:18081"), wantErr: true},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			if tt.set {
-				t.Setenv("YTDLP_PROXY", tt.value)
-			} else {
-				if err := os.Unsetenv("YTDLP_PROXY"); err != nil {
-					t.Fatalf("failed to unset YTDLP_PROXY: %v", err)
+			setProxyEnv(t, tt.value)
+
+			got, err := ProxyURLFromEnv()
+
+			if tt.wantErr {
+				if !errors.Is(err, ErrInvalidProxyURL) {
+					t.Fatalf("ProxyURLFromEnv error = %v, want ErrInvalidProxyURL", err)
 				}
-				t.Cleanup(func() {
-					_ = os.Unsetenv("YTDLP_PROXY")
-				})
+				return
 			}
-
-			proxy, err := ProxyURLFromEnv()
-			if err != nil {
-				t.Fatalf("ProxyURLFromEnv returned error: %v", err)
-			}
-			if proxy != "" {
-				t.Fatalf("ProxyURLFromEnv = %q, want empty", proxy)
+			if err != nil || got != tt.want {
+				t.Fatalf("ProxyURLFromEnv = %q, %v; want %q", got, err, tt.want)
 			}
 		})
 	}
 }
 
-func TestProxyURLFromEnv_acceptsYtDlpProxySchemes(t *testing.T) {
-	tests := []string{
-		"http://127.0.0.1:8080",
-		"https://proxy.example:8443",
-		"socks4://127.0.0.1:1080",
-		"socks4a://127.0.0.1:1080",
-		"socks5://127.0.0.1:1080",
-		"socks5h://127.0.0.1:18081",
+func TestAppendProxyArgs(t *testing.T) {
+	baseArgs := []string{"--dump-json", "https://example.test/watch?v=1"}
+	tests := []struct {
+		name    string
+		value   *string
+		want    []string
+		wantErr bool
+	}{
+		{name: "unset keeps args", want: baseArgs},
+		{name: "blank keeps args", value: ptr(" \t\n "), want: baseArgs},
+		{
+			name:  "proxy is trimmed and prepended",
+			value: ptr(" socks5h://127.0.0.1:18081\n"),
+			want:  []string{"--proxy", "socks5h://127.0.0.1:18081", "--dump-json", "https://example.test/watch?v=1"},
+		},
+		{
+			name:  "socks4 is passed to yt-dlp",
+			value: ptr("socks4://127.0.0.1:18081"),
+			want:  []string{"--proxy", "socks4://127.0.0.1:18081", "--dump-json", "https://example.test/watch?v=1"},
+		},
+		{name: "invalid proxy fails", value: ptr("ftp://127.0.0.1:21"), wantErr: true},
+		{name: "proxy credentials fail", value: ptr("socks5h://user:pass@127.0.0.1:18081"), wantErr: true},
 	}
 
-	for _, value := range tests {
-		t.Run(value, func(t *testing.T) {
-			t.Setenv("YTDLP_PROXY", value)
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			setProxyEnv(t, tt.value)
 
-			proxy, err := ProxyURLFromEnv()
-			if err != nil {
-				t.Fatalf("ProxyURLFromEnv returned error: %v", err)
+			got, err := AppendProxyArgs(slices.Clone(baseArgs))
+
+			if tt.wantErr {
+				if !errors.Is(err, ErrInvalidProxyURL) || got != nil {
+					t.Fatalf("AppendProxyArgs = %q, %v; want nil args and ErrInvalidProxyURL", got, err)
+				}
+				return
 			}
-			if proxy != value {
-				t.Fatalf("ProxyURLFromEnv = %q, want %q", proxy, value)
-			}
-		})
-	}
-}
-
-func TestProxyURLFromEnv_rejectsMalformedOrUnsupportedProxy(t *testing.T) {
-	tests := []string{
-		"://missing-scheme",
-		"ftp://127.0.0.1:21",
-		"http://",
-		"socks5h://",
-		"socks5h://user:pass@127.0.0.1:18081",
-	}
-
-	for _, value := range tests {
-		t.Run(value, func(t *testing.T) {
-			t.Setenv("YTDLP_PROXY", value)
-
-			_, err := ProxyURLFromEnv()
-			if !errors.Is(err, ErrInvalidProxyURL) {
-				t.Fatalf("ProxyURLFromEnv error = %v, want ErrInvalidProxyURL", err)
+			if err != nil || !slices.Equal(got, tt.want) {
+				t.Fatalf("AppendProxyArgs = %q, %v; want %q", got, err, tt.want)
 			}
 		})
-	}
-}
-
-func TestAppendProxyArgs_prependsProxyArgs_whenProxySet(t *testing.T) {
-	t.Setenv("YTDLP_PROXY", "socks5h://127.0.0.1:18081")
-
-	args, err := AppendProxyArgs([]string{"--dump-json", "https://example.test/watch?v=1"})
-	if err != nil {
-		t.Fatalf("AppendProxyArgs returned error: %v", err)
-	}
-
-	want := []string{"--proxy", "socks5h://127.0.0.1:18081", "--dump-json", "https://example.test/watch?v=1"}
-	if len(args) != len(want) {
-		t.Fatalf("AppendProxyArgs len = %d, want %d (%v)", len(args), len(want), args)
-	}
-	for i := range want {
-		if args[i] != want[i] {
-			t.Fatalf("AppendProxyArgs[%d] = %q, want %q; all args=%v", i, args[i], want[i], args)
-		}
-	}
-}
-
-func TestHTTPClientFromEnv_configuresProxyTransport_whenProxySet(t *testing.T) {
-	t.Setenv("YTDLP_PROXY", "socks5h://127.0.0.1:18081")
-
-	client, err := HTTPClientFromEnv(5 * time.Second)
-	if err != nil {
-		t.Fatalf("HTTPClientFromEnv returned error: %v", err)
-	}
-
-	transport, ok := client.Transport.(*http.Transport)
-	if !ok {
-		t.Fatalf("transport type = %T, want *http.Transport", client.Transport)
-	}
-
-	req, err := http.NewRequest(http.MethodGet, "https://www.youtube.com", nil)
-	if err != nil {
-		t.Fatalf("failed to build request: %v", err)
-	}
-	proxyURL, err := transport.Proxy(req)
-	if err != nil {
-		t.Fatalf("transport proxy returned error: %v", err)
-	}
-	if proxyURL.String() != "socks5h://127.0.0.1:18081" {
-		t.Fatalf("proxy URL = %q, want socks5h://127.0.0.1:18081", proxyURL.String())
-	}
-}
-
-func TestHTTPClientFromEnv_rejectsSOCKS4ForHTTPClients(t *testing.T) {
-	t.Setenv("YTDLP_PROXY", "socks4://127.0.0.1:18081")
-
-	_, err := HTTPClientFromEnv(5 * time.Second)
-	if !errors.Is(err, ErrInvalidProxyURL) {
-		t.Fatalf("HTTPClientFromEnv error = %v, want ErrInvalidProxyURL", err)
 	}
 }

@@ -139,9 +139,6 @@ func TestTransportConnectionPreSignalsSpeakingAndWritesDirectly(t *testing.T) {
 	if err := conn.SendOpusFrame(context.Background(), []byte{0x01, 0x02, 0x03}); err != nil {
 		t.Fatalf("SendOpusFrame returned error: %v", err)
 	}
-	if pending := conn.PendingOpusFrames(); pending != 0 {
-		t.Fatalf("expected no pending frames for direct-write transport, got %d", pending)
-	}
 	flags := conn.conn.(*stubDisgoConn).speakingFlags()
 	if len(flags) < 1 || flags[0] != disgovoice.SpeakingFlagMicrophone {
 		t.Fatalf("expected speaking start flag, got %v", flags)
@@ -239,7 +236,7 @@ func TestTransportEnsureSpeakingClosedTransportIsRecoverable(t *testing.T) {
 	conn := newTransportConnection(&stubDisgoConn{udp: &stubUDPConn{}}, "guild-1", "voice-1")
 	close(conn.closedCh)
 
-	err := conn.ensureSpeaking(context.Background())
+	err := conn.ensureSpeaking(context.Background(), mediaKeyGeneration{})
 	if !errors.Is(err, ErrVoiceTransportNotReady) {
 		t.Fatalf("expected not-ready error identity, got %v", err)
 	}
@@ -603,17 +600,28 @@ func (c *stubDisgoConn) closeCount() int {
 }
 
 type stubUDPConn struct {
-	mu         sync.Mutex
-	writes     [][]byte
-	writeErr   error
-	shortWrite bool
+	mu           sync.Mutex
+	writes       [][]byte
+	writeErr     error
+	shortWrite   bool
+	secretKeyErr error
+}
+
+func (c *stubUDPConn) rejectSecretKeys(err error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.secretKeyErr = err
 }
 
 func (c *stubUDPConn) LocalAddr() net.Addr { return nil }
 
 func (c *stubUDPConn) RemoteAddr() net.Addr { return nil }
 
-func (c *stubUDPConn) SetSecretKey(disgovoice.EncryptionMode, []byte) error { return nil }
+func (c *stubUDPConn) SetSecretKey(disgovoice.EncryptionMode, []byte) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.secretKeyErr
+}
 
 func (c *stubUDPConn) SetDeadline(time.Time) error { return nil }
 

@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 	"strings"
-	"time"
 
 	disgobot "github.com/disgoorg/disgo/bot"
 	disgogateway "github.com/disgoorg/disgo/gateway"
@@ -28,7 +27,7 @@ func newMusicDisgoClientIfConfigured(discordToken, musicDiscordToken, discordLog
 }
 
 func (b *Bot) handleMusicReadyEvent(username, userID string, guildCount int) {
-	if b.closeGatewayOnReadyStorm("music") {
+	if b.gatewayReadyCanceled() || b.closeGatewayOnReadyStorm("music") {
 		return
 	}
 
@@ -101,6 +100,7 @@ func (b *Bot) initMusicDisgoVoiceManager() error {
 	manager, err := disgovoice.NewManager(
 		voiceSession,
 		selfUserID,
+		disgovoice.WithConnectionOwner(disgovoice.ConnectionOwnerMusic),
 		disgovoice.WithGatewayCloseDiagnosticsObserver(b.logMusicVoiceGatewayCloseDiagnostics),
 		disgovoice.WithLogger(newDisgoLoggerWithVoiceGatewayCloseObserver(b.configuredDiscordLogLevel(), b.logVoiceGatewayCloseDiagnosticsFromDependencyLog)),
 	)
@@ -111,7 +111,7 @@ func (b *Bot) initMusicDisgoVoiceManager() error {
 	return nil
 }
 
-func (b *Bot) shutdownMusicDisgoVoiceManager() {
+func (b *Bot) shutdownMusicDisgoVoiceManager(ctx context.Context) {
 	if b == nil {
 		return
 	}
@@ -122,8 +122,6 @@ func (b *Bot) shutdownMusicDisgoVoiceManager() {
 	b.musicDisgoVoiceManagerMux.Unlock()
 
 	if manager != nil {
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
 		manager.Close(ctx)
 	}
 }

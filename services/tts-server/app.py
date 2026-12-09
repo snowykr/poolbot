@@ -9,18 +9,27 @@ from importlib import import_module
 import math
 import os
 import shutil
+import socket
 import subprocess
 import struct
 import sys
 import tempfile
+import threading
 import time
 import wave
-from collections.abc import Mapping
-from dataclasses import dataclass
+from collections import deque
+from collections.abc import Callable, Coroutine, Mapping
+from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import TimeoutError as LookupTimeoutError
+from contextlib import contextmanager
+from contextvars import ContextVar
+from dataclasses import dataclass, replace
+from functools import partial
 from pathlib import Path
-from typing import TYPE_CHECKING, Final
+from typing import TYPE_CHECKING, Final, TypeVar
 
 from log_diagnostics import (
+    error_class_for,
     operator_rejection_diagnostic,
     public_rejection_diagnostic,
     safe_error_diagnostic,
@@ -38,6 +47,11 @@ JSONResponse = import_module("fastapi.responses").JSONResponse
 Response = import_module("fastapi.responses").Response
 StreamingResponse = import_module("fastapi.responses").StreamingResponse
 volume_module = import_module("volume")
+GttsRequestTimeout = import_module("urllib3").Timeout
+urllib3_exceptions = import_module("urllib3.exceptions")
+urllib3_sockets = import_module("urllib3.util.connection")
+requests_module = import_module("requests")
+gtts_transport = import_module("gtts.tts")
 
 if TYPE_CHECKING:
     from fastapi import Request as FastAPIRequest
@@ -80,10 +94,12 @@ def resolve_bool_env(name: str, default: bool) -> bool:
     return default
 
 
-logging.basicConfig(
-    level=resolve_log_level(os.getenv("LOG_LEVEL", "INFO")), stream=sys.stdout
-)
+THIRD_PARTY_LOG_LEVEL = logging.WARNING
+
+logging.basicConfig(stream=sys.stdout)
+logging.getLogger().setLevel(THIRD_PARTY_LOG_LEVEL)
 logger = logging.getLogger("tts-server")
+logger.setLevel(resolve_log_level(os.getenv("LOG_LEVEL", "INFO")))
 
 FFMPEG_REQUIRED_ERROR = readiness_module.FFMPEG_REQUIRED_ERROR
 
@@ -151,16 +167,48 @@ GTTS_TIMEOUT = (
 FFMPEG_TIMEOUT_SECONDS = resolve_float_env(
     "TTS_SERVER_FFMPEG_TIMEOUT_SECONDS", 15.0, min_exclusive=0.0
 )
+SYNTH_BUDGET_SECONDS = resolve_float_env(
+    "TTS_SERVER_SYNTH_BUDGET_SECONDS", 20.0, min_exclusive=0.0
+)
+SPENT_BUDGET_REQUEST_TIMEOUT_SECONDS = 0.001
+EDGE_PROVIDER_TIMEOUT_SECONDS = min(
+    resolve_float_env(
+        "TTS_SERVER_EDGE_PROVIDER_TIMEOUT_SECONDS", 10.0, min_exclusive=0.0
+    ),
+    SYNTH_BUDGET_SECONDS,
+)
 GTTS_VOLUME_GAIN = volume_module.resolve_gtts_volume_gain(
     os.getenv("TTS_SERVER_GTTS_VOLUME_GAIN")
 )
+STEREO_ROUND_TRIP_GAIN = math.sqrt(0.5)
+GTTS_OGG_REPLACED_ROUND_TRIPS = 3
+GTTS_OGG_LEVEL_CALIBRATION = STEREO_ROUND_TRIP_GAIN**GTTS_OGG_REPLACED_ROUND_TRIPS
+EDGE_FAILURE_MEMORY_SECONDS = 60.0
+SYNTH_MAX_CONCURRENCY = max(
+    1,
+    int(resolve_float_env("TTS_SERVER_SYNTH_MAX_CONCURRENCY", 8.0, min_exclusive=0.0)),
+)
+SYNTH_SLOT_WAIT_MAX_BUDGET_SHARE = 0.25
+SYNTH_SLOT_WAIT_SECONDS = min(
+    max(0.0, resolve_float_env("TTS_SERVER_SYNTH_SLOT_WAIT_SECONDS", 3.0)),
+    SYNTH_BUDGET_SECONDS * SYNTH_SLOT_WAIT_MAX_BUDGET_SHARE,
+)
+SYNTH_CAPACITY_RETRY_AFTER_SECONDS = 1
 CARTESIA_API_URL = "https://api.cartesia.ai/tts/bytes"
 CARTESIA_API_VERSION = "2026-03-01"
 CARTESIA_VOICES_API_URL = "https://api.cartesia.ai/voices"
 CARTESIA_READINESS_CACHE_TTL_SECONDS = 60.0
 CARTESIA_RETRYABLE_FAILURE_CACHE_TTL_SECONDS = 2.0
+CARTESIA_RATE_LIMIT_BACKOFF_INITIAL_SECONDS = 4.0
+CARTESIA_RATE_LIMIT_BACKOFF_MAX_SECONDS = 60.0
+CARTESIA_RATE_LIMIT_BACKOFF_STREAK_AT_MAX = 1 + math.ceil(
+    math.log2(
+        CARTESIA_RATE_LIMIT_BACKOFF_MAX_SECONDS
+        / CARTESIA_RATE_LIMIT_BACKOFF_INITIAL_SECONDS
+    )
+)
 CARTESIA_TIMEOUT = (10.0, 30.0, 30.0, 5.0)
-_cartesia_readiness_cache: tuple[str, float, bool, str | None, str | None] | None = None
+CARTESIA_CONNECTED_TRACE_EVENT: Final = "connection.connect_tcp.complete"
 DEFAULT_HOST = "0.0.0.0"
 DEFAULT_PORT = 8080
 MIN_SPEED = 0.8
@@ -172,6 +220,9 @@ TIMING_HEADER_SYNTH_MS = "X-PoolBot-Synth-Ms"
 TIMING_HEADER_SIDECAR_TRANSCODE_MS = "X-PoolBot-Sidecar-Transcode-Ms"
 TIMING_HEADER_FIRST_AUDIBLE_MS = "X-PoolBot-First-Audible-Ms"
 TIMING_HEADER_INITIAL_LOW_ENERGY_FRAMES = "X-PoolBot-Initial-Low-Energy-Frames"
+PROVIDER_HEADER = "X-PoolBot-Provider"
+FALLBACK_FROM_HEADER = "X-PoolBot-Fallback-From"
+EDGE_PROVIDER_NAME = "edge"
 MEDIA_TYPE_WAV = "audio/wav"
 MEDIA_TYPE_OGG = "audio/ogg"
 PCM_ANALYSIS_FRAME_MS = 20
@@ -199,10 +250,18 @@ class RequestValidationError(SynthesizerError):
     pass
 
 
+class SynthCapacityError(SynthesizerError):
+    pass
+
+
 class ProviderFailureError(SynthesizerError):
     def __init__(self, message: str, *, transcode_ms: int = 0):
         super().__init__(message)
         self.transcode_ms = max(0, transcode_ms)
+
+
+class AudioTranscodeError(ProviderFailureError):
+    pass
 
 
 class TextModelRejectionError(SynthesizerError):
@@ -252,6 +311,241 @@ PROVIDER_MODEL_REJECTION_PHRASES: Final[tuple[str, ...]] = (
 )
 
 
+class SynthBudget:
+    def __init__(
+        self, seconds: float, clock: Callable[[], float] = time.monotonic
+    ) -> None:
+        self._clock = clock
+        self._deadline = clock() + seconds
+
+    def remaining(self) -> float:
+        return max(0.0, self._deadline - self._clock())
+
+
+active_synth_budget: ContextVar[SynthBudget | None] = ContextVar(
+    "active_synth_budget", default=None
+)
+
+
+@contextmanager
+def synth_budget_scope(budget: SynthBudget | None):
+    token = active_synth_budget.set(budget)
+    try:
+        yield
+    finally:
+        active_synth_budget.reset(token)
+
+
+def remaining_budget_seconds() -> float:
+    budget = active_synth_budget.get()
+    return math.inf if budget is None else budget.remaining()
+
+
+def ffmpeg_timeout_seconds() -> float:
+    return min(FFMPEG_TIMEOUT_SECONDS, remaining_budget_seconds())
+
+
+def gtts_request_timeout() -> object:
+    remaining_seconds = remaining_budget_seconds()
+    return GttsRequestTimeout(
+        total=None
+        if math.isinf(remaining_seconds)
+        else max(remaining_seconds, SPENT_BUDGET_REQUEST_TIMEOUT_SECONDS),
+        connect=GTTS_TIMEOUT[0],
+        read=GTTS_TIMEOUT[1],
+    )
+
+
+class SeverableSockets:
+    def __init__(self) -> None:
+        self._guard = threading.Lock()
+        self._handles: list[socket.socket] = []
+        self.severed = False
+
+    def adopt(self, connected: socket.socket) -> None:
+        handle = connected.dup()
+        with self._guard:
+            self._handles.append(handle)
+            if self.severed:
+                self._shut_down(handle)
+
+    def sever(self) -> None:
+        with self._guard:
+            self.severed = True
+            for handle in self._handles:
+                self._shut_down(handle)
+
+    def close(self) -> None:
+        with self._guard:
+            for handle in self._handles:
+                handle.close()
+            self._handles.clear()
+
+    @staticmethod
+    def _shut_down(handle: socket.socket) -> None:
+        try:
+            handle.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+
+
+def resolve_within_budget(
+    host: str, port: int, budget: SynthBudget
+) -> list[tuple[object, ...]]:
+    lookup = gtts_resolver_executor.submit(
+        socket.getaddrinfo,
+        host.strip("[]") if host.startswith("[") else host,
+        port,
+        urllib3_sockets.allowed_gai_family(),
+        socket.SOCK_STREAM,
+    )
+    try:
+        return lookup.result(max(budget.remaining(), 0.0))
+    except LookupTimeoutError:
+        lookup.cancel()
+        raise
+
+
+def connect_within_budget(connection: object, budget: SynthBudget) -> socket.socket:
+    failure = OSError("getaddrinfo returns an empty list")
+    for *_, address in resolve_within_budget(
+        connection._dns_host, connection.port, budget
+    ):
+        remaining_seconds = budget.remaining()
+        if remaining_seconds <= 0.0:
+            raise socket.timeout("synthesis budget is spent")
+        connect_timeout = GttsRequestTimeout.resolve_default_timeout(connection.timeout)
+        try:
+            return urllib3_sockets.create_connection(
+                address[:2],
+                remaining_seconds
+                if connect_timeout is None
+                else min(connect_timeout, remaining_seconds),
+                source_address=connection.source_address,
+                socket_options=connection.socket_options,
+            )
+        except OSError as exc:
+            failure = exc
+    raise failure
+
+
+def deadline_connection_class(
+    connection_class: type, sockets: SeverableSockets, budget: SynthBudget
+) -> type:
+    class DeadlineConnection(connection_class):
+        def _new_conn(self) -> socket.socket:
+            try:
+                connected = connect_within_budget(self, budget)
+            except socket.gaierror as exc:
+                raise urllib3_exceptions.NameResolutionError(
+                    self.host, self, exc
+                ) from exc
+            except (socket.timeout, LookupTimeoutError, asyncio.TimeoutError) as exc:
+                raise urllib3_exceptions.ConnectTimeoutError(
+                    self, "gtts connection setup outlived the synthesis budget"
+                ) from exc
+            except OSError as exc:
+                raise urllib3_exceptions.NewConnectionError(
+                    self, f"Failed to establish a new connection: {exc}"
+                ) from exc
+            sys.audit("http.client.connect", self, self.host, self.port)
+            sockets.adopt(connected)
+            return connected
+
+    return DeadlineConnection
+
+
+class SeverableAdapter(requests_module.adapters.HTTPAdapter):
+    def __init__(self, sockets: SeverableSockets, budget: SynthBudget) -> None:
+        self._sockets = sockets
+        self._budget = budget
+        super().__init__()
+
+    def get_connection_with_tls_context(
+        self,
+        request: object,
+        verify: object,
+        proxies: object = None,
+        cert: object = None,
+    ) -> object:
+        pool = super().get_connection_with_tls_context(
+            request, verify, proxies=proxies, cert=cert
+        )
+        if "ConnectionCls" not in vars(pool):
+            pool.ConnectionCls = deadline_connection_class(
+                pool.ConnectionCls, self._sockets, self._budget
+            )
+        return pool
+
+
+class GttsDeadlineSession(requests_module.Session):
+    def __init__(self, budget: SynthBudget) -> None:
+        super().__init__()
+        self._budget = budget
+        self._sockets = SeverableSockets()
+        adapter = SeverableAdapter(self._sockets, budget)
+        self.mount("https://", adapter)
+        self.mount("http://", adapter)
+
+    def send(self, request: object, **kwargs: object) -> object:
+        remaining_seconds = self._budget.remaining()
+        if remaining_seconds <= 0.0:
+            raise requests_module.exceptions.Timeout("synthesis budget is spent")
+        deadline = threading.Timer(remaining_seconds, self._sockets.sever)
+        deadline.daemon = True
+        deadline.start()
+        try:
+            response = super().send(request, **kwargs)
+        finally:
+            deadline.cancel()
+        if self._sockets.severed:
+            raise requests_module.exceptions.Timeout(
+                "gtts response outlived the synthesis budget"
+            )
+        return response
+
+    def close(self) -> None:
+        super().close()
+        self._sockets.close()
+
+
+class GttsRequests:
+    def __getattr__(self, name: str) -> object:
+        return getattr(requests_module, name)
+
+    @staticmethod
+    def Session() -> object:
+        budget = active_synth_budget.get()
+        if budget is None:
+            return requests_module.Session()
+        return GttsDeadlineSession(budget)
+
+
+gtts_transport.requests = GttsRequests()
+
+
+class RecentFailureMemory:
+    def __init__(
+        self, ttl_seconds: float, clock: Callable[[], float] = time.monotonic
+    ) -> None:
+        self._ttl_seconds = ttl_seconds
+        self._clock = clock
+        self._failed_at: float | None = None
+
+    def record_failure(self) -> None:
+        self._failed_at = self._clock()
+
+    def record_success(self) -> None:
+        self._failed_at = None
+
+    def active(self) -> bool:
+        failed_at = self._failed_at
+        return failed_at is not None and self._clock() - failed_at < self._ttl_seconds
+
+
+edge_recent_failure = RecentFailureMemory(EDGE_FAILURE_MEMORY_SECONDS)
+
+
 @dataclass(frozen=True)
 class SynthesizeResult:
     audio: bytes
@@ -260,6 +554,7 @@ class SynthesizeResult:
     content_type: str
     first_audible_ms: int = 0
     initial_low_energy_frames: int = 0
+    fallback_from: str = ""
 
 
 @dataclass(frozen=True)
@@ -371,6 +666,19 @@ def provider_exception_status(exc: BaseException) -> int | None:
     return None
 
 
+def provider_failure_cause_fields(exc: BaseException) -> dict[str, str]:
+    cause = exc.__cause__ or exc
+    upstream_status = next(
+        (
+            str(status)
+            for status in map(provider_exception_status, exception_chain(exc))
+            if status is not None
+        ),
+        "",
+    )
+    return {"cause_class": type(cause).__name__, "upstream_status": upstream_status}
+
+
 def provider_exception_text(exc: BaseException) -> str:
     parts: list[str] = [str(exc)]
     for source in (getattr(exc, "response", None), getattr(exc, "rsp", None)):
@@ -402,7 +710,6 @@ def provider_rejection_error(
 
         status = provider_exception_status(current)
         text = provider_exception_text(current).lower()
-        class_name = type(current).__name__
 
         if any(phrase in text for phrase in PROVIDER_MODEL_REJECTION_PHRASES):
             return ModelRejectedError(
@@ -421,15 +728,6 @@ def provider_rejection_error(
 
         if status in PROVIDER_MODEL_STATUS_CODES and any(
             phrase in text for phrase in ("language", "model", "voice")
-        ):
-            return ModelRejectedError(
-                provider_rejection_message(provider_name, "model", current)
-            )
-
-        if (
-            provider_name == "edge"
-            and class_name == "NoAudioReceived"
-            and "parameter" in text
         ):
             return ModelRejectedError(
                 provider_rejection_message(provider_name, "model", current)
@@ -540,13 +838,13 @@ def decode_audio_probe_wav(audio: bytes, content_type: str) -> bytes:
             check=True,
             input=audio,
             capture_output=True,
-            timeout=FFMPEG_TIMEOUT_SECONDS,
+            timeout=ffmpeg_timeout_seconds(),
         )
     except subprocess.CalledProcessError as exc:
         stderr = exc.stderr.decode("utf-8", errors="ignore").strip()
-        raise ProviderFailureError(f"ffmpeg failed to decode audio probe wav: {stderr}") from exc
+        raise AudioTranscodeError(f"ffmpeg failed to decode audio probe wav: {stderr}") from exc
     except subprocess.TimeoutExpired as exc:
-        raise ProviderFailureError("ffmpeg timed out decoding audio probe wav") from exc
+        raise AudioTranscodeError("ffmpeg timed out decoding audio probe wav") from exc
     return completed.stdout
 
 
@@ -662,7 +960,15 @@ def detect_trailing_silence_trim_frames(wav_audio: bytes) -> int:
         )
 
 
-def transcode_wav_bytes(wav_audio: bytes, content_type: str) -> bytes:
+def volume_filter_arguments(volume: float | None) -> list[str]:
+    if volume is None:
+        return []
+    return ["-af", f"volume={volume!r},aformat=sample_fmts=s16"]
+
+
+def transcode_wav_bytes(
+    wav_audio: bytes, content_type: str, volume: float | None = None
+) -> bytes:
     if content_type == MEDIA_TYPE_WAV:
         return wav_audio
     if content_type != MEDIA_TYPE_OGG:
@@ -680,6 +986,7 @@ def transcode_wav_bytes(wav_audio: bytes, content_type: str) -> bytes:
                 "-y",
                 "-i",
                 "pipe:0",
+                *volume_filter_arguments(volume),
                 "-ac",
                 "2",
                 "-ar",
@@ -697,13 +1004,13 @@ def transcode_wav_bytes(wav_audio: bytes, content_type: str) -> bytes:
             check=True,
             input=wav_audio,
             capture_output=True,
-            timeout=FFMPEG_TIMEOUT_SECONDS,
+            timeout=ffmpeg_timeout_seconds(),
         )
     except subprocess.CalledProcessError as exc:
         stderr = exc.stderr.decode("utf-8", errors="ignore").strip()
-        raise ProviderFailureError(f"ffmpeg failed to trim audio to {content_type}: {stderr}") from exc
+        raise AudioTranscodeError(f"ffmpeg failed to trim audio to {content_type}: {stderr}") from exc
     except subprocess.TimeoutExpired as exc:
-        raise ProviderFailureError(f"ffmpeg timed out trimming audio to {content_type}") from exc
+        raise AudioTranscodeError(f"ffmpeg timed out trimming audio to {content_type}") from exc
     return completed.stdout
 
 
@@ -843,6 +1150,13 @@ def timing_headers_with_audio_probe(
     }
 
 
+def provider_headers(result: SynthesizeResult) -> dict[str, str]:
+    headers = {PROVIDER_HEADER: result.provider_name}
+    if result.fallback_from:
+        headers[FALLBACK_FROM_HEADER] = result.fallback_from
+    return headers
+
+
 def ffmpeg_path() -> str | None:
     return shutil.which("ffmpeg")
 
@@ -913,36 +1227,152 @@ def transcode_mp3_bytes(
             check=True,
             input=mp3_audio,
             capture_output=True,
-            timeout=FFMPEG_TIMEOUT_SECONDS,
+            timeout=ffmpeg_timeout_seconds(),
         )
         audio = completed.stdout
         if content_type == MEDIA_TYPE_WAV:
             if len(audio) < 12 or audio[:4] != b"RIFF" or audio[8:12] != b"WAVE":
-                raise ProviderFailureError(
+                raise AudioTranscodeError(
                     f"{provider_name} synthesis produced corrupt wav output"
                 )
         else:
             if len(audio) < 4 or audio[:4] != b"OggS":
-                raise ProviderFailureError(
+                raise AudioTranscodeError(
                     f"{provider_name} synthesis produced corrupt ogg output"
                 )
         return audio, elapsed_ms(started_at)
     except subprocess.CalledProcessError as exc:
         stderr = exc.stderr.decode("utf-8", errors="ignore").strip()
-        raise ProviderFailureError(
+        raise AudioTranscodeError(
             f"ffmpeg failed to transcode {provider_name} audio to {content_type}: {stderr}",
             transcode_ms=elapsed_ms(started_at),
         ) from exc
     except subprocess.TimeoutExpired as exc:
-        raise ProviderFailureError(
+        raise AudioTranscodeError(
             f"ffmpeg timed out transcoding {provider_name} audio to {content_type}",
             transcode_ms=elapsed_ms(started_at),
         ) from exc
 
 
+ProviderAnswer = TypeVar("ProviderAnswer")
+
+
+class ResolverSaturatedError(asyncio.TimeoutError):
+    pass
+
+
+class ResolverExecutor(ThreadPoolExecutor):
+    def __init__(self, max_workers: int, queue_capacity: int) -> None:
+        super().__init__(max_workers=max_workers)
+        self._bound = max_workers
+        self._queue_capacity = queue_capacity
+        self._work = threading.Condition()
+        self._started = 0
+        self._busy = 0
+        self._waiting: deque[tuple[Future[object], Callable[[], object]]] = deque()
+
+    @property
+    def queued(self) -> int:
+        with self._work:
+            return len(self._waiting)
+
+    def submit(
+        self, fn: Callable[..., object], /, *args: object, **kwargs: object
+    ) -> Future[object]:
+        lookup: Future[object] = Future()
+        entry = (lookup, partial(fn, *args, **kwargs))
+        with self._work:
+            free_workers = self._bound - self._busy
+            if len(self._waiting) >= free_workers + self._queue_capacity:
+                raise ResolverSaturatedError("resolver queue is full")
+            self._waiting.append(entry)
+            if self._started < self._bound and self._started - self._busy < len(
+                self._waiting
+            ):
+                self._started += 1
+                threading.Thread(
+                    target=self._run_lookups,
+                    name=f"tts-resolver-{self._started}",
+                    daemon=True,
+                ).start()
+            self._work.notify()
+        lookup.add_done_callback(partial(self._forget_cancelled, entry))
+        return lookup
+
+    def shutdown(self, wait: bool = True, *, cancel_futures: bool = False) -> None:
+        return None
+
+    def _forget_cancelled(
+        self,
+        entry: tuple[Future[object], Callable[[], object]],
+        lookup: Future[object],
+    ) -> None:
+        if not lookup.cancelled():
+            return
+        with self._work:
+            try:
+                self._waiting.remove(entry)
+            except ValueError:
+                pass
+
+    def _run_lookups(self) -> None:
+        while True:
+            with self._work:
+                while not self._waiting:
+                    self._work.wait()
+                lookup, resolve = self._waiting.popleft()
+                self._busy += 1
+            try:
+                if lookup.set_running_or_notify_cancel():
+                    try:
+                        lookup.set_result(resolve())
+                    except BaseException as exc:
+                        lookup.set_exception(exc)
+            finally:
+                with self._work:
+                    self._busy -= 1
+
+
+RESOLVER_QUEUE_CAPACITY = max(1, SYNTH_MAX_CONCURRENCY // 4)
+resolver_executor = ResolverExecutor(
+    SYNTH_MAX_CONCURRENCY, RESOLVER_QUEUE_CAPACITY
+)
+gtts_resolver_executor = ResolverExecutor(
+    SYNTH_MAX_CONCURRENCY, RESOLVER_QUEUE_CAPACITY
+)
+
+
+def run_without_joining_executor_threads(
+    request: Coroutine[object, object, ProviderAnswer],
+    timeout_seconds: float | None,
+) -> ProviderAnswer:
+    loop = asyncio.new_event_loop()
+    loop.set_default_executor(resolver_executor)
+    try:
+        return loop.run_until_complete(asyncio.wait_for(request, timeout_seconds))
+    finally:
+        try:
+            abandoned = asyncio.all_tasks(loop)
+            for task in abandoned:
+                task.cancel()
+            if abandoned:
+                loop.run_until_complete(
+                    asyncio.gather(*abandoned, return_exceptions=True)
+                )
+            loop.run_until_complete(loop.shutdown_asyncgens())
+        finally:
+            loop.close()
+
+
 def synthesize_edge(
     text: str, edge_voice: str, speed: float, content_type: str
 ) -> SynthesizeResult:
+    from edge_tts.exceptions import (
+        ConnectionClosedBeforeAudio,
+        EdgeTTSException,
+        NoAudioReceived,
+    )
+
     Communicate = import_module("edge_tts").Communicate
 
     with tempfile.NamedTemporaryFile(suffix=".mp3", delete=False) as handle:
@@ -950,15 +1380,31 @@ def synthesize_edge(
 
     try:
         try:
-            Communicate(
+            communicate = Communicate(
                 text=text,
                 voice=edge_voice,
                 rate=edge_rate_for_speed(speed),
-            ).save_sync(str(mp3_path))
+                # Leave recovery from early closes to the app's gTTS fallback.
+                max_retries=0,
+            )
+            # Bound the entire save, including the SDK's separate one-time 403 recovery.
+            run_without_joining_executor_threads(
+                communicate.save(str(mp3_path)),
+                min(EDGE_PROVIDER_TIMEOUT_SECONDS, remaining_budget_seconds()),
+            )
         except Exception as exc:
-            rejection = provider_rejection_error("edge", exc)
-            if rejection is not None:
-                raise rejection from exc
+            # An early disconnect is transient, even though the SDK makes it a
+            # subclass of the completed-but-empty turn error.
+            if isinstance(exc, NoAudioReceived) and not isinstance(
+                exc, ConnectionClosedBeforeAudio
+            ):
+                raise ModelRejectedError(
+                    provider_rejection_message("edge", "model", exc)
+                ) from exc
+            if not isinstance(exc, EdgeTTSException):
+                rejection = provider_rejection_error("edge", exc)
+                if rejection is not None:
+                    raise rejection from exc
             raise ProviderFailureError("edge provider request failed") from exc
 
         audio, sidecar_transcode_ms = transcode_mp3_bytes(
@@ -978,23 +1424,53 @@ def synthesize_edge(
         mp3_path.unlink(missing_ok=True)
 
 
+def render_gtts_ogg(mp3_audio: bytes) -> SynthesizeResult:
+    wav_audio, decode_ms = transcode_mp3_bytes(
+        mp3_audio, provider_name="gtts", content_type=MEDIA_TYPE_WAV
+    )
+    wav_audio, metrics = trim_leading_audio_safely(wav_audio, MEDIA_TYPE_WAV)
+    wav_audio = trim_trailing_audio_safely(wav_audio, MEDIA_TYPE_WAV)
+    encode_started_at = time.perf_counter()
+    audio = transcode_wav_bytes(
+        wav_audio,
+        MEDIA_TYPE_OGG,
+        volume=GTTS_VOLUME_GAIN * GTTS_OGG_LEVEL_CALIBRATION,
+    )
+    if audio[:4] != b"OggS":
+        raise AudioTranscodeError("gtts synthesis produced corrupt ogg output")
+    return SynthesizeResult(
+        audio=audio,
+        provider_name="gtts",
+        sidecar_transcode_ms=decode_ms + elapsed_ms(encode_started_at),
+        content_type=MEDIA_TYPE_OGG,
+        first_audible_ms=metrics.first_audible_ms,
+        initial_low_energy_frames=metrics.initial_low_energy_frames,
+    )
+
+
 def synthesize_gtts(text: str, content_type: str) -> SynthesizeResult:
     gTTS = import_module("gtts").gTTS
 
     buffer = io.BytesIO()
     try:
-        gTTS(
+        speech = gTTS(
             text=text,
             lang=GTTS_LANGUAGE,
             tld=GTTS_TLD,
-            timeout=GTTS_TIMEOUT,
+            timeout=gtts_request_timeout(),
             lang_check=False,
-        ).write_to_fp(buffer)
+        )
+        for audio_part in speech.stream():
+            buffer.write(audio_part)
+            speech.timeout = gtts_request_timeout()
     except Exception as exc:
         rejection = provider_rejection_error("gtts", exc)
         if rejection is not None:
             raise rejection from exc
         raise ProviderFailureError("gtts provider request failed") from exc
+
+    if content_type == MEDIA_TYPE_OGG:
+        return render_gtts_ogg(buffer.getvalue())
 
     audio, sidecar_transcode_ms = transcode_mp3_bytes(
         buffer.getvalue(), provider_name="gtts", content_type=content_type
@@ -1039,11 +1515,13 @@ CARTESIA_ERROR_CONTRACTS: Final[dict[str, tuple[int, str, str, bool, str, str]]]
     "provider_unavailable": (503, "cartesia provider is unavailable", "cartesia", True, "http_5xx", "provider_unavailable"),
     "provider_invalid_response": (503, "cartesia provider returned invalid audio", "cartesia", False, "invalid_audio", "provider_invalid_response"),
     "provider_request_rejected": (503, "cartesia provider rejected the request", "cartesia", False, "", "provider_request_rejected"),
+    "synth_capacity_exhausted": (503, "synthesis capacity exhausted", "cartesia", True, "none", "capacity_exhausted"),
 }
 
 
 def cartesia_error_response(
     exc: CartesiaProviderError | LocalConfigurationError,
+    headers: Mapping[str, str] | None = None,
 ) -> FastAPIJSONResponse:
     if isinstance(exc, LocalConfigurationError):
         code = "not_configured"
@@ -1069,6 +1547,7 @@ def cartesia_error_response(
             "error_class": error_class,
             "error_detail": error,
         },
+        headers=headers,
     )
 def cartesia_readiness_error_response(
     code: str,
@@ -1097,85 +1576,176 @@ def cartesia_readiness_error_response(
 def cartesia_api_key() -> str:
     return os.getenv("CARTESIA_API_KEY", "").strip()
 
+CartesiaReadiness = tuple[bool, str | None, str | None]
+
+
+def classify_cartesia_readiness(statuses: list[int]) -> CartesiaReadiness:
+    if all(200 <= status < 300 for status in statuses):
+        return True, None, None
+    if any(status in {401, 403} for status in statuses):
+        return (
+            False,
+            "provider_auth_failed",
+            "http_403" if 403 in statuses else "http_401",
+        )
+    if any(status == 404 for status in statuses):
+        return False, "voice_access_failed", "http_404"
+    if any(status == 429 for status in statuses):
+        return False, "rate_limited", "http_429"
+    if any(400 <= status < 500 for status in statuses):
+        rejected_status = next(status for status in statuses if 400 <= status < 500)
+        return (
+            False,
+            "provider_request_rejected",
+            {
+                400: "http_400",
+                413: "http_413",
+                414: "http_414",
+                422: "http_422",
+            }.get(rejected_status, "http_4xx_other"),
+        )
+    return False, "provider_unavailable", "http_5xx"
+
+
+@dataclass(frozen=True)
+class CachedCartesiaReadiness:
+    key_fingerprint: str
+    expires_at: float
+    readiness: CartesiaReadiness
+    backing_off: bool
+
+
+class CartesiaReadinessProbe:
+    def __init__(
+        self,
+        *,
+        clock: Callable[[], float] = time.monotonic,
+        transport: object | None = None,
+    ) -> None:
+        self._clock = clock
+        self._transport = transport
+        self._single_flight = asyncio.Lock()
+        self._cached: CachedCartesiaReadiness | None = None
+        self._completed_probes = 0
+        self._rate_limit_streak = 0
+
+    async def check(
+        self, api_key: str, *, force_refresh: bool = False
+    ) -> CartesiaReadiness:
+        key_fingerprint = hashlib.sha256(api_key.encode("utf-8")).hexdigest()
+        cached = self._unexpired(key_fingerprint)
+        if cached is not None and (cached.backing_off or not force_refresh):
+            return cached.readiness
+
+        probes_seen = self._completed_probes
+        async with self._single_flight:
+            cached = self._unexpired(key_fingerprint)
+            if cached is not None and (
+                cached.backing_off
+                or not force_refresh
+                or self._completed_probes != probes_seen
+            ):
+                return cached.readiness
+            readiness = await self._probe(api_key)
+            self._remember(key_fingerprint, readiness)
+            return readiness
+
+    def _unexpired(self, key_fingerprint: str) -> CachedCartesiaReadiness | None:
+        cached = self._cached
+        if (
+            cached is None
+            or cached.key_fingerprint != key_fingerprint
+            or self._clock() >= cached.expires_at
+        ):
+            return None
+        return cached
+
+    async def _probe(self, api_key: str) -> CartesiaReadiness:
+        httpx = import_module("httpx")
+        headers = {
+            "Authorization": f"Bearer {api_key}",
+            "Cartesia-Version": CARTESIA_API_VERSION,
+        }
+        try:
+            async with httpx.AsyncClient(
+                timeout=httpx.Timeout(connect=0.5, read=1.0, write=1.0, pool=0.5),
+                transport=self._transport,
+            ) as client:
+                responses = await asyncio.gather(
+                    *(
+                        client.get(
+                            f"{CARTESIA_VOICES_API_URL}/{voice_id}", headers=headers
+                        )
+                        for voice_id in CARTESIA_VOICE_KEYS.values()
+                    )
+                )
+        except Exception as exc:
+            log_tts_event(
+                logging.WARNING,
+                "tts_sidecar",
+                "failure",
+                "cartesia_readiness_probe_failure",
+                {
+                    "error_class": error_class_for(exc),
+                    "error_code": "provider_unavailable",
+                    "error_operation": "cartesia_readiness_probe",
+                    "upstream_status_class": "transport",
+                },
+            )
+            return False, "provider_unavailable", "transport"
+        return classify_cartesia_readiness(
+            [response.status_code for response in responses]
+        )
+
+    def _remember(self, key_fingerprint: str, readiness: CartesiaReadiness) -> None:
+        ready, error_code, upstream_status_class = readiness
+        rate_limited = error_code == "rate_limited"
+        self._rate_limit_streak = (
+            min(self._rate_limit_streak + 1, CARTESIA_RATE_LIMIT_BACKOFF_STREAK_AT_MAX)
+            if rate_limited
+            else 0
+        )
+        if rate_limited:
+            ttl_seconds = min(
+                CARTESIA_RATE_LIMIT_BACKOFF_MAX_SECONDS,
+                CARTESIA_RATE_LIMIT_BACKOFF_INITIAL_SECONDS
+                * 2 ** (self._rate_limit_streak - 1),
+            )
+        elif error_code == "provider_unavailable":
+            ttl_seconds = CARTESIA_RETRYABLE_FAILURE_CACHE_TTL_SECONDS
+        else:
+            ttl_seconds = CARTESIA_READINESS_CACHE_TTL_SECONDS
+        if not ready and upstream_status_class != "transport":
+            log_tts_event(
+                logging.WARNING,
+                "tts_sidecar",
+                "failure",
+                "cartesia_readiness_probe_failure",
+                {
+                    "error_code": error_code,
+                    "error_operation": "cartesia_readiness_probe",
+                    "upstream_status_class": upstream_status_class,
+                    "retry_after_seconds": ttl_seconds,
+                },
+            )
+        self._completed_probes += 1
+        self._cached = CachedCartesiaReadiness(
+            key_fingerprint=key_fingerprint,
+            expires_at=self._clock() + ttl_seconds,
+            readiness=readiness,
+            backing_off=rate_limited,
+        )
+
+
+cartesia_readiness_probe = CartesiaReadinessProbe()
+
+
 async def cartesia_voice_catalog_readiness(
     api_key: str,
     *,
     force_refresh: bool = False,
-) -> tuple[bool, str | None, str | None]:
-    global _cartesia_readiness_cache
-    key_fingerprint = hashlib.sha256(api_key.encode("utf-8")).hexdigest()
-    now = time.monotonic()
-    cached = _cartesia_readiness_cache
-    if (
-        not force_refresh
-        and cached is not None
-        and cached[0] == key_fingerprint
-        and now < cached[1]
-    ):
-        return cached[2], cached[3], cached[4]
-
-    httpx = import_module("httpx")
-    timeout = httpx.Timeout(connect=0.5, read=1.0, write=1.0, pool=0.5)
-    headers = {
-        "Authorization": f"Bearer {api_key}",
-        "Cartesia-Version": CARTESIA_API_VERSION,
-    }
-    error_code: str | None = None
-    upstream_status_class: str | None = None
-    try:
-        async with httpx.AsyncClient(timeout=timeout) as client:
-            responses = await asyncio.gather(
-                *(
-                    client.get(f"{CARTESIA_VOICES_API_URL}/{voice_id}", headers=headers)
-                    for voice_id in CARTESIA_VOICE_KEYS.values()
-                )
-            )
-        statuses = [response.status_code for response in responses]
-        ready = all(200 <= status < 300 for status in statuses)
-        if not ready:
-            if any(status in {401, 403} for status in statuses):
-                error_code = "provider_auth_failed"
-                upstream_status_class = (
-                    "http_403" if 403 in statuses else "http_401"
-                )
-            elif any(status == 404 for status in statuses):
-                error_code = "voice_access_failed"
-                upstream_status_class = "http_404"
-            elif any(status == 429 for status in statuses):
-                error_code = "rate_limited"
-                upstream_status_class = "http_429"
-            elif any(400 <= status < 500 for status in statuses):
-                error_code = "provider_request_rejected"
-                rejected_status = next(
-                    status for status in statuses if 400 <= status < 500
-                )
-                upstream_status_class = {
-                    400: "http_400",
-                    413: "http_413",
-                    414: "http_414",
-                    422: "http_422",
-                }.get(rejected_status, "http_4xx_other")
-            else:
-                error_code = "provider_unavailable"
-                upstream_status_class = "http_5xx"
-    except Exception:
-        ready = False
-        error_code = "provider_unavailable"
-        upstream_status_class = "transport"
-
-    cache_ttl = (
-        CARTESIA_RETRYABLE_FAILURE_CACHE_TTL_SECONDS
-        if error_code in {"rate_limited", "provider_unavailable"}
-        else CARTESIA_READINESS_CACHE_TTL_SECONDS
-    )
-    _cartesia_readiness_cache = (
-        key_fingerprint,
-        time.monotonic() + cache_ttl,
-        ready,
-        error_code,
-        upstream_status_class,
-    )
-    return ready, error_code, upstream_status_class
+) -> CartesiaReadiness:
+    return await cartesia_readiness_probe.check(api_key, force_refresh=force_refresh)
 
 
 def cartesia_error_for_status(status_code: int) -> CartesiaProviderError:
@@ -1274,7 +1844,10 @@ def validate_cartesia_wav(audio: bytes) -> None:
 
 
 def synthesize_audio(
-    text: str, voice_key: str, speed: float, content_type: str = MEDIA_TYPE_WAV
+    text: str,
+    voice_key: str,
+    speed: float,
+    content_type: str = MEDIA_TYPE_WAV,
 ) -> SynthesizeResult:
     if voice_key == GTTS_VOICE_KEY:
         return synthesize_gtts(text=text, content_type=content_type)
@@ -1282,19 +1855,34 @@ def synthesize_audio(
     edge_voice = EDGE_VOICE_KEYS.get(voice_key)
     if edge_voice is not None:
         try:
-            return synthesize_edge(
+            result = synthesize_edge(
                 text=text, edge_voice=edge_voice, speed=speed, content_type=content_type
             )
+            edge_recent_failure.record_success()
+            return result
+        except AudioTranscodeError:
+            raise
         except ProviderFailureError as exc:
+            edge_recent_failure.record_failure()
+            fallback_skipped = remaining_budget_seconds() <= 0.0
             log_sidecar_diagnostic(
                 logging.WARNING,
-                "edge_fallback",
+                "edge_fallback_skipped" if fallback_skipped else "edge_fallback",
                 exc,
                 operation="edge_fallback",
-                fallback="edge synthesis failed; falling back to gtts",
-                fields={"voice_key": voice_key, "fallback_voice_key": GTTS_VOICE_KEY},
+                fallback="edge synthesis failed",
+                fields={
+                    "voice_key": voice_key,
+                    "fallback_voice_key": GTTS_VOICE_KEY,
+                    **provider_failure_cause_fields(exc),
+                },
             )
-            return synthesize_gtts(text=text, content_type=content_type)
+            if fallback_skipped:
+                raise
+            return replace(
+                synthesize_gtts(text=text, content_type=content_type),
+                fallback_from=EDGE_PROVIDER_NAME,
+            )
 
     voice_id = CARTESIA_VOICE_KEYS.get(voice_key)
     if voice_id is None:
@@ -1321,18 +1909,36 @@ def synthesize_audio(
             "container": "wav", "encoding": "pcm_s16le", "sample_rate": 44100,
         },
     }
+    async def request_audio() -> object:
+        connections: list[object] = []
+
+        async def remember_connection(event: str, info: Mapping[str, object]) -> None:
+            if event == CARTESIA_CONNECTED_TRACE_EVENT:
+                connections.append(info["return_value"])
+
+        try:
+            async with httpx.AsyncClient(timeout=timeout) as client:
+                return await client.post(
+                    CARTESIA_API_URL,
+                    headers={
+                        "Authorization": f"Bearer {api_key}",
+                        "Cartesia-Version": CARTESIA_API_VERSION,
+                        "Accept": MEDIA_TYPE_WAV,
+                    },
+                    json=payload,
+                    extensions={"trace": remember_connection},
+                )
+        finally:
+            for connection in connections:
+                await connection.aclose()
+
+    remaining_seconds = remaining_budget_seconds()
     try:
-        with httpx.Client(timeout=timeout) as client:
-            response = client.post(
-                CARTESIA_API_URL,
-                headers={
-                    "Authorization": f"Bearer {api_key}",
-                    "Cartesia-Version": CARTESIA_API_VERSION,
-                    "Accept": MEDIA_TYPE_WAV,
-                },
-                json=payload,
-            )
-    except httpx.TimeoutException as exc:
+        response = run_without_joining_executor_threads(
+            request_audio(),
+            None if math.isinf(remaining_seconds) else remaining_seconds,
+        )
+    except (asyncio.TimeoutError, httpx.TimeoutException) as exc:
         raise CartesiaProviderError(
             "provider_unavailable", "cartesia provider is unavailable",
             retryable=True, upstream_status_class="timeout", error_class="provider_unavailable",
@@ -1360,6 +1966,135 @@ def synthesize_audio(
         MEDIA_TYPE_WAV,
         first_audible_ms=metrics.first_audible_ms,
         initial_low_energy_frames=metrics.initial_low_energy_frames,
+    )
+
+
+class SynthSlots:
+    def __init__(self, capacity: int) -> None:
+        self._guard = threading.Lock()
+        self._free = capacity
+        self._waiters: deque[
+            tuple[asyncio.AbstractEventLoop, asyncio.Future[None]]
+        ] = deque()
+
+    @property
+    def waiting(self) -> int:
+        with self._guard:
+            return len(self._waiters)
+
+    async def acquire(self, wait_seconds: float) -> bool:
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + wait_seconds
+        while True:
+            remaining_seconds = deadline - loop.time()
+            waiter = (loop, loop.create_future())
+            with self._guard:
+                if self._free > 0:
+                    self._free -= 1
+                    return True
+                if remaining_seconds <= 0.0:
+                    return False
+                self._waiters.append(waiter)
+            try:
+                await asyncio.wait_for(waiter[1], remaining_seconds)
+            except asyncio.TimeoutError:
+                continue
+            finally:
+                with self._guard:
+                    self._waiters.remove(waiter)
+
+    def release(self) -> None:
+        with self._guard:
+            self._free += 1
+            waiters = tuple(self._waiters)
+        for loop, freed in waiters:
+            loop.call_soon_threadsafe(self._wake, freed)
+
+    @staticmethod
+    def _wake(freed: asyncio.Future[None]) -> None:
+        if not freed.done():
+            freed.set_result(None)
+
+
+synth_slots = SynthSlots(SYNTH_MAX_CONCURRENCY)
+synth_executor = ThreadPoolExecutor(
+    max_workers=SYNTH_MAX_CONCURRENCY, thread_name_prefix="tts-synth"
+)
+
+
+async def run_synthesis(
+    text: str,
+    voice_key: str,
+    speed: float,
+    content_type: str,
+    budget: SynthBudget | None = None,
+) -> SynthesizeResult:
+    request_budget = (
+        budget if budget is not None else SynthBudget(SYNTH_BUDGET_SECONDS)
+    )
+    slots = synth_slots
+    if not await slots.acquire(
+        min(SYNTH_SLOT_WAIT_SECONDS, request_budget.remaining())
+    ):
+        raise SynthCapacityError("synthesis capacity exhausted")
+
+    def synthesize_within_budget() -> SynthesizeResult:
+        with synth_budget_scope(request_budget):
+            return synthesize_audio(text, voice_key, speed, content_type)
+
+    try:
+        admitted = synth_executor.submit(synthesize_within_budget)
+    except BaseException:
+        slots.release()
+        raise
+    admitted.add_done_callback(lambda _finished: slots.release())
+    return await asyncio.wrap_future(admitted)
+
+
+def synth_capacity_response(
+    *,
+    request_started_at: float,
+    voice_key: str,
+    guild_id: str,
+    message_id: str,
+    job_id: str,
+) -> FastAPIJSONResponse:
+    synth_ms = elapsed_ms(request_started_at)
+    log_tts_event(
+        logging.WARNING,
+        SIDECAREVENT,
+        "failure",
+        "synth_capacity_exhausted",
+        build_tts_log_fields(
+            voice_key=voice_key,
+            guild_id=guild_id,
+            message_id=message_id,
+            job_id=job_id,
+            synth_ms=synth_ms,
+        ),
+    )
+    headers = {
+        **timing_headers(synth_ms=synth_ms, sidecar_transcode_ms=0),
+        "Retry-After": str(SYNTH_CAPACITY_RETRY_AFTER_SECONDS),
+    }
+    if voice_key in CARTESIA_VOICE_KEYS:
+        return cartesia_error_response(
+            CartesiaProviderError(
+                "synth_capacity_exhausted",
+                "synthesis capacity exhausted",
+                retryable=True,
+                upstream_status_class="none",
+                error_class="capacity_exhausted",
+            ),
+            headers,
+        )
+    return JSONResponse(
+        status_code=503,
+        content={
+            "code": "synth_capacity_exhausted",
+            "error": "synthesis capacity exhausted",
+        },
+        headers=headers,
     )
 
 
@@ -1545,6 +2280,7 @@ async def readyz(request: FastAPIRequest):
             tuple(CARTESIA_VOICE_KEYS),
             cartesia_configured,
             cartesia_ready,
+            edge_recently_failed=edge_recent_failure.active(),
         ),
     )
 
@@ -1573,12 +2309,19 @@ async def synthesize(request: FastAPIRequest):
     job_id = str(fields["job_id"])
     response_content_type = synth_content_type_for_voice(request, voice_key)
     try:
-        result = await asyncio.to_thread(
-            synthesize_audio,
+        result = await run_synthesis(
             text_value,
             voice_key,
             speed_value,
             response_content_type,
+        )
+    except SynthCapacityError:
+        return synth_capacity_response(
+            request_started_at=request_started_at,
+            voice_key=voice_key,
+            guild_id=guild_id,
+            message_id=message_id,
+            job_id=job_id,
         )
     except TextModelRejectionError as exc:
         return text_model_rejection_response(
@@ -1653,7 +2396,10 @@ async def synthesize(request: FastAPIRequest):
             return cartesia_error_response(exc)
         return JSONResponse(
             status_code=503,
-            content={"error": "speech provider temporarily unavailable"},
+            content={
+                "code": "synth_provider_unavailable",
+                "error": "speech provider temporarily unavailable",
+            },
             headers=timing_headers(
                 synth_ms=synth_ms,
                 sidecar_transcode_ms=sidecar_transcode_ms,
@@ -1683,7 +2429,10 @@ async def synthesize(request: FastAPIRequest):
         )
         return JSONResponse(
             status_code=500,
-            content={"error": "failed to synthesize audio"},
+            content={
+                "code": "synth_failed",
+                "error": "failed to synthesize audio",
+            },
             headers=timing_headers(synth_ms=synth_ms, sidecar_transcode_ms=0),
         )
 
@@ -1719,12 +2468,15 @@ async def synthesize(request: FastAPIRequest):
     return Response(
         content=result.audio,
         media_type=result.content_type,
-        headers=timing_headers_with_audio_probe(
-            synth_ms=synth_ms,
-            sidecar_transcode_ms=result.sidecar_transcode_ms,
-            first_audible_ms=result.first_audible_ms,
-            initial_low_energy_frames=result.initial_low_energy_frames,
-        ),
+        headers={
+            **timing_headers_with_audio_probe(
+                synth_ms=synth_ms,
+                sidecar_transcode_ms=result.sidecar_transcode_ms,
+                first_audible_ms=result.first_audible_ms,
+                initial_low_energy_frames=result.initial_low_energy_frames,
+            ),
+            **provider_headers(result),
+        },
     )
 
 
@@ -1771,12 +2523,19 @@ async def synthesize_stream(request: FastAPIRequest):
 
     if voice_key == GTTS_VOICE_KEY:
         try:
-            result = await asyncio.to_thread(
-                synthesize_audio,
+            result = await run_synthesis(
                 text_value,
                 voice_key,
                 speed_value,
                 MEDIA_TYPE_OGG,
+            )
+        except SynthCapacityError:
+            return synth_capacity_response(
+                request_started_at=request_started_at,
+                voice_key=voice_key,
+                guild_id=guild_id,
+                message_id=message_id,
+                job_id=job_id,
             )
         except TextModelRejectionError as exc:
             return text_model_rejection_response(
@@ -1847,7 +2606,10 @@ async def synthesize_stream(request: FastAPIRequest):
             )
             return JSONResponse(
                 status_code=503,
-                content={"error": "speech provider temporarily unavailable"},
+                content={
+                    "code": "synth_provider_unavailable",
+                    "error": "speech provider temporarily unavailable",
+                },
                 headers=timing_headers(
                     synth_ms=synth_ms,
                     sidecar_transcode_ms=sidecar_transcode_ms,
@@ -1877,7 +2639,10 @@ async def synthesize_stream(request: FastAPIRequest):
             )
             return JSONResponse(
                 status_code=500,
-                content={"error": "failed to synthesize audio"},
+                content={
+                    "code": "synth_failed",
+                    "error": "failed to synthesize audio",
+                },
                 headers=timing_headers(synth_ms=synth_ms, sidecar_transcode_ms=0),
             )
 
@@ -1920,6 +2685,7 @@ async def synthesize_stream(request: FastAPIRequest):
                     first_audible_ms=result.first_audible_ms,
                     initial_low_energy_frames=result.initial_low_energy_frames,
                 ),
+                **provider_headers(result),
                 "X-Accel-Buffering": "no",
             },
         )

@@ -10,10 +10,6 @@ import (
 	"poolbot/internal/logger"
 )
 
-func (c *transportConnection) PendingOpusFrames() int {
-	return 0
-}
-
 func (c *transportConnection) ForcePreSignalTTSPlaybackSpeaking() bool {
 	return true
 }
@@ -48,7 +44,7 @@ func (c *transportConnection) PlaybackObservabilitySnapshot() PlaybackObservabil
 	}
 }
 
-func (c *transportConnection) ensureSpeaking(ctx context.Context) error {
+func (c *transportConnection) ensureSpeaking(ctx context.Context, mediaKey mediaKeyGeneration) error {
 	if c == nil || c.conn == nil {
 		return ErrNilConnection
 	}
@@ -57,21 +53,19 @@ func (c *transportConnection) ensureSpeaking(ctx context.Context) error {
 		return wrapRecoverableVoiceTransportError("speaking_transport_not_ready", ErrVoiceTransportNotReady)
 	default:
 	}
-	c.stateMu.Lock()
-	alreadySpeaking := c.speaking
-	c.stateMu.Unlock()
-	if alreadySpeaking {
+	if c.speakingAnnouncedFor(mediaKey) {
 		return nil
 	}
 	speakCtx, cancel := speakingContext(ctx)
 	defer cancel()
 	if err := c.conn.SetSpeaking(speakCtx, disgovoice.SpeakingFlagMicrophone); err != nil {
-		logger.Warn("event=%q action=%q outcome=%q guild_id=%q voice_channel_id=%q speaking=%q error_class=%q error_detail=%q error_fingerprint=%q", "music_voice_transport", "ensure_speaking", "failure", c.guildID, c.channelID, fmt.Sprintf("%t", true), voiceTransportSpeakingErrorClass(err), voiceTransportSafeErrorDetail(err), voiceTransportErrorFingerprint(err))
+		logger.Warn("event=%q action=%q outcome=%q guild_id=%q voice_channel_id=%q speaking=%q error_class=%q error_detail=%q error_fingerprint=%q", c.owner.transportLogEvent(), "ensure_speaking", "failure", c.guildID, c.channelID, fmt.Sprintf("%t", true), voiceTransportSpeakingErrorClass(err), voiceTransportSafeErrorDetail(err), voiceTransportErrorFingerprint(err))
 		return err
 	}
 	c.stateMu.Lock()
 	c.recordSpeakingSignalLocked(time.Now())
 	c.speaking = true
+	c.speakingMediaKeyGeneration = mediaKey.sequence
 	c.stateMu.Unlock()
 	return nil
 }
@@ -95,13 +89,17 @@ func (c *transportConnection) recordSpeakingSignalLocked(at time.Time) {
 	c.speakingSignaledAt = at
 }
 
-func (c *transportConnection) isSpeaking() bool {
-	if c == nil {
-		return false
-	}
+func (c *transportConnection) speakingAnnouncedFor(mediaKey mediaKeyGeneration) bool {
 	c.stateMu.Lock()
 	defer c.stateMu.Unlock()
-	return c.speaking
+	return c.speaking && c.speakingMediaKeyGeneration == mediaKey.sequence
+}
+
+func (c *transportConnection) isSpeaking() bool {
+	if c == nil || c.conn == nil {
+		return false
+	}
+	return c.speakingAnnouncedFor(currentMediaKeyGeneration(c.conn.UDP()))
 }
 
 func speakingContext(ctx context.Context) (context.Context, context.CancelFunc) {

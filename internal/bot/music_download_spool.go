@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"sync"
+	"time"
 )
 
 const musicDownloadSpoolBufferSize = 128 * 1024
@@ -21,18 +22,21 @@ type musicDownloadSpool struct {
 	cancel context.CancelFunc
 	source io.ReadCloser
 	file   *os.File
-	path   string
 	done   chan struct{}
 
-	mu       sync.Mutex
-	cond     *sync.Cond
-	size     int64
-	offset   int64
-	complete bool
-	err      error
-	closed   bool
+	pathStillOnDisk string
+
+	mu              sync.Mutex
+	cond            *sync.Cond
+	size            int64
+	offset          int64
+	complete        bool
+	err             error
+	downloadFailure error
+	closed          bool
 
 	closeOnce       sync.Once
+	closeErr        error
 	sourceCloseOnce sync.Once
 	quota           musicDownloadSpoolQuota
 }
@@ -52,15 +56,20 @@ func startMusicDownloadSpool(ctx context.Context, source io.ReadCloser, quotas .
 	if err != nil {
 		return nil, fmt.Errorf("create music download spool: %w", err)
 	}
+	pathStillOnDisk := file.Name()
+	if err := os.Remove(pathStillOnDisk); err == nil {
+		pathStillOnDisk = ""
+	}
 	spoolCtx, cancel := context.WithCancel(ctx)
 	spool := &musicDownloadSpool{
 		ctx:    spoolCtx,
 		cancel: cancel,
 		source: source,
 		file:   file,
-		path:   file.Name(),
 		done:   make(chan struct{}),
 		quota:  quota,
+
+		pathStillOnDisk: pathStillOnDisk,
 	}
 	spool.cond = sync.NewCond(&spool.mu)
 	go spool.closeSourceOnCancel()
@@ -93,11 +102,11 @@ func (s *musicDownloadSpool) copySource() {
 		n, readErr := s.source.Read(buffer)
 		if n > 0 {
 			if err := s.quota.Reserve(int64(n)); err != nil {
-				s.finishCopy(fmt.Errorf("reserve music download spool: %w", err))
+				s.failCopy(fmt.Errorf("reserve music download spool: %w", err))
 				return
 			}
 			if _, err := s.file.Write(buffer[:n]); err != nil {
-				s.finishCopy(fmt.Errorf("write music download spool: %w", err))
+				s.failCopy(fmt.Errorf("write music download spool: %w", err))
 				return
 			}
 			s.mu.Lock()
@@ -116,16 +125,25 @@ func (s *musicDownloadSpool) copySource() {
 			s.finishCopy(err)
 			return
 		}
-		s.finishCopy(fmt.Errorf("read music download source: %w", readErr))
+		s.failCopy(fmt.Errorf("read music download source: %w", readErr))
 		return
 	}
 }
 
+func (s *musicDownloadSpool) failCopy(failure error) {
+	s.completeCopy(failure, failure)
+}
+
 func (s *musicDownloadSpool) finishCopy(err error) {
+	s.completeCopy(err, nil)
+}
+
+func (s *musicDownloadSpool) completeCopy(err, downloadFailure error) {
 	s.mu.Lock()
 	if !s.complete {
 		s.complete = true
 		s.err = err
+		s.downloadFailure = downloadFailure
 		s.closeSource()
 	}
 	s.cond.Broadcast()
@@ -172,6 +190,15 @@ func (s *musicDownloadSpool) WaitForBuffered(ctx context.Context, bytes int64) e
 		return s.err
 	}
 	return nil
+}
+
+func (s *musicDownloadSpool) WaitForBufferedWithin(ctx context.Context, bytes int64, timeout time.Duration) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	waitCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	return s.WaitForBuffered(waitCtx, bytes)
 }
 
 func (s *musicDownloadSpool) BufferedBytes() int64 {
@@ -231,7 +258,6 @@ func (s *musicDownloadSpool) Close() error {
 	if s == nil {
 		return nil
 	}
-	var closeErr error
 	s.closeOnce.Do(func() {
 		s.mu.Lock()
 		s.closed = true
@@ -243,6 +269,9 @@ func (s *musicDownloadSpool) Close() error {
 		if s.done != nil {
 			<-s.done
 		}
+		s.mu.Lock()
+		closeErr := s.downloadFailure
+		s.mu.Unlock()
 		if s.quota != nil {
 			s.quota.Release()
 		}
@@ -251,11 +280,12 @@ func (s *musicDownloadSpool) Close() error {
 				closeErr = err
 			}
 		}
-		if s.path != "" {
-			if err := os.Remove(s.path); err != nil && !errors.Is(err, os.ErrNotExist) && closeErr == nil {
+		if s.pathStillOnDisk != "" {
+			if err := os.Remove(s.pathStillOnDisk); err != nil && !errors.Is(err, os.ErrNotExist) && closeErr == nil {
 				closeErr = err
 			}
 		}
+		s.closeErr = closeErr
 	})
-	return closeErr
+	return s.closeErr
 }

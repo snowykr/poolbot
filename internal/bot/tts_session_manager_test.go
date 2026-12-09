@@ -1,12 +1,17 @@
 package bot
 
 import (
+	"bytes"
 	"context"
 	stdErrors "errors"
+	"fmt"
+	"io"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	disgobot "github.com/disgoorg/disgo/bot"
@@ -20,6 +25,162 @@ func TestTTSSessionManagerSerializesJobsPerGuild(t *testing.T) {
 		testTTSSessionManagerSerializesJobsPerGuild(t)
 	})
 	requireTTSTimingFields(t, logs, `event="tts_playback"`, `inter_job_gap_ms="`, `message_id="job-2"`, `job_id="guild-1:job-2"`)
+}
+
+func TestTTSSessionManagerStreamsQueuedSuccessorAfterEOFAndSpeakingStop(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		b, synth, adapter, conn, currentConfig := newPlaybackTestBot(t)
+		first := []byte{0x11, 0x22, 0x33}
+		second := []byte{0x44, 0x55, 0x66}
+		eofWaiting, releaseEOF := make(chan struct{}), make(chan struct{})
+		stopWaiting, releaseStop := make(chan struct{}), make(chan struct{})
+		notifyEOF := sync.OnceFunc(func() { close(eofWaiting) })
+		notifyStop := sync.OnceFunc(func() { close(stopWaiting) })
+		unblockStop := sync.OnceFunc(func() { close(releaseStop) })
+
+		var mu sync.Mutex
+		var trace []string
+		record := func(event string) {
+			mu.Lock()
+			defer mu.Unlock()
+			trace = append(trace, event)
+		}
+		assertTrace := func(phase string, want []string) {
+			t.Helper()
+			synctest.Wait()
+			mu.Lock()
+			defer mu.Unlock()
+			if !slices.Equal(trace, want) {
+				t.Fatalf("%s: trace = %q, want %q", phase, trace, want)
+			}
+		}
+		await := func(phase string, ready <-chan struct{}) {
+			t.Helper()
+			select {
+			case <-ready:
+			case <-time.After(time.Second):
+				mu.Lock()
+				defer mu.Unlock()
+				t.Fatalf("%s: barrier was not reached; trace = %q", phase, trace)
+			}
+		}
+
+		// gTTS is both streamable and eligible for eager buffered lookahead.
+		// Reject that speculative request so the manager must discard the failed
+		// future and open a real successor stream when the first job finishes.
+		synth.synthErr = stdErrors.New("speculative buffered synthesis unavailable")
+		synth.streamResponseFn = func(ctx context.Context, req tts.SynthesizeRequest) (*tts.SynthesizeStreamResponse, error) {
+			record("stream:" + req.MessageID)
+			switch req.MessageID {
+			case "job-1":
+				body := newScriptedStreamBody(streamChunk{data: sessionTestOpusStream(first)})
+				body.onEOF = func() {
+					record("eof:waiting")
+					notifyEOF()
+					select {
+					case <-releaseEOF:
+						record("eof:return")
+					case <-ctx.Done():
+					}
+				}
+				return &tts.SynthesizeStreamResponse{Body: body, ContentType: "audio/ogg"}, nil
+			case "job-2":
+				body := io.NopCloser(bytes.NewReader(sessionTestOpusStream(second)))
+				return &tts.SynthesizeStreamResponse{Body: body, ContentType: "audio/ogg"}, nil
+			default:
+				return nil, fmt.Errorf("unexpected streaming job %q", req.MessageID)
+			}
+		}
+		conn.forcePreSignalFn = func() bool { return true }
+		conn.speakingFn = func(active bool) error {
+			if active {
+				record("speaking:start")
+				return nil
+			}
+			record("stop:attempt")
+			notifyStop()
+			<-releaseStop
+			record("stop:return")
+			return nil
+		}
+		conn.sendFrameFn = func(_ context.Context, frame []byte) error {
+			record(fmt.Sprintf("send:%x", frame))
+			return nil
+		}
+		conn.disconnectFn = func() error {
+			record("disconnect")
+			return nil
+		}
+
+		completed := make(chan error, 2)
+		b.runTTSPlaybackJobFn = func(ctx context.Context, control *ttsSessionPlaybackControl, job *ttsIngressJob) error {
+			record("run:" + job.MessageID)
+			err := b.runTTSPlaybackJob(ctx, control, job)
+			record("complete:" + job.MessageID)
+			completed <- err
+			return err
+		}
+		manager := b.getTTSSessionManager()
+		defer manager.Shutdown()
+		defer unblockStop()
+		enqueue := func(id string) {
+			t.Helper()
+			if err := manager.Enqueue(&ttsIngressJob{GuildID: "guild-1", MessageID: id, AuthorID: "author-1", TargetVoiceChannelID: "voice-1", VoiceKey: tts.VoiceKeyGTTSKo, ConfigGeneration: currentConfig.ConfigGeneration, NormalizedText: "안녕하세요"}); err != nil {
+				t.Fatalf("enqueue %s: %v", id, err)
+			}
+		}
+
+		enqueue("job-1")
+		await("first stream awaiting EOF", eofWaiting)
+		enqueue("job-2")
+		want := []string{"run:job-1", "stream:job-1", "speaking:start", "send:112233", "eof:waiting"}
+		assertTrace("first packet sent but EOF held", want)
+		_, _, bufferedCalls, buffered := synth.snapshot()
+		if bufferedCalls != 1 || buffered[0].MessageID != "job-2" || buffered[0].AcceptOgg {
+			t.Fatalf("while EOF is held: buffered requests = %+v, want one WAV lookahead for job-2", buffered)
+		}
+
+		close(releaseEOF)
+		await("first speaking stop", stopWaiting)
+		terminal := slices.Repeat([]string{"send:f8fffe"}, 5)
+		want = append(want, "eof:return")
+		want = append(want, terminal...)
+		want = append(want, "stop:attempt")
+		assertTrace("first speaking stop has not returned", want)
+		unblockStop()
+
+		for _, id := range []string{"job-1", "job-2"} {
+			select {
+			case err := <-completed:
+				if err != nil {
+					t.Fatalf("playback of %s: %v", id, err)
+				}
+			case <-time.After(time.Second):
+				t.Fatalf("playback of %s did not complete", id)
+			}
+		}
+		want = append(want, "stop:return", "complete:job-1", "run:job-2", "stream:job-2", "speaking:start", "send:445566")
+		want = append(want, terminal...)
+		want = append(want, "stop:attempt", "stop:return", "complete:job-2")
+		assertTrace("both jobs completed", want)
+		manager.Shutdown()
+		assertTrace("session shut down", append(want, "disconnect"))
+
+		streamCalls, streams := synth.streamSnapshot()
+		if streamCalls != 2 || streams[0].MessageID != "job-1" || streams[1].MessageID != "job-2" || !streams[0].AcceptOgg || !streams[1].AcceptOgg {
+			t.Fatalf("stream requests = %+v, want one Ogg stream per job in order", streams)
+		}
+		if _, _, calls, requests := synth.snapshot(); calls != 1 {
+			t.Fatalf("buffered requests = %+v, want only the rejected lookahead", requests)
+		}
+		if joins := adapter.joinCallCount(); joins != 1 {
+			t.Fatalf("voice joins = %d, want the same connection for both streams", joins)
+		}
+	})
+}
+
+func sessionTestOpusStream(packet []byte) []byte {
+	return append(buildTestOggPage(1, 0, 0, []byte{8}, []byte("OpusHead")), buildTestOggPage(1, 1, 0, []byte{byte(len(packet))}, packet)...)
 }
 
 func TestTTSSessionManagerStopsSpeakingImmediatelyWithoutBlockingNextJob(t *testing.T) {
@@ -36,11 +197,8 @@ func TestTTSSessionManagerStopsSpeakingImmediatelyWithoutBlockingNextJob(t *test
 	b.runTTSPlaybackJobFn = func(ctx context.Context, control *ttsSessionPlaybackControl, job *ttsIngressJob) error {
 		control.SetConnected(conn)
 		control.SetPlaying()
-		if control.DeferTTSPlaybackSpeakingStop(false) {
-			t.Fatal("completed audio must stop speaking instead of scheduling a bridge")
-		}
 		speakingEnabled := true
-		if _, err := finalizeTTSPlaybackSpeakingCycle(ctx, conn, &speakingEnabled, false); err != nil {
+		if _, err := finalizeTTSPlaybackSpeakingCycle(ctx, conn, &speakingEnabled); err != nil {
 			return err
 		}
 		completed <- job.MessageID
@@ -110,11 +268,8 @@ func TestTTSSessionManagerStopsSpeakingWhenSuccessorDoesNotPlayAudio(t *testing.
 		if job.MessageID == "job-1" {
 			control.SetConnected(conn)
 			control.SetPlaying()
-			if control.DeferTTSPlaybackSpeakingStop(false) {
-				t.Fatal("completed audio must stop speaking instead of scheduling a bridge")
-			}
 			speakingEnabled := true
-			if _, err := finalizeTTSPlaybackSpeakingCycle(context.Background(), conn, &speakingEnabled, false); err != nil {
+			if _, err := finalizeTTSPlaybackSpeakingCycle(context.Background(), conn, &speakingEnabled); err != nil {
 				return err
 			}
 			close(firstFinished)
@@ -167,11 +322,8 @@ func TestTTSSessionManagerDoesNotBridgeA900MillisecondInterJobGap(t *testing.T) 
 	b.runTTSPlaybackJobFn = func(ctx context.Context, control *ttsSessionPlaybackControl, job *ttsIngressJob) error {
 		control.SetConnected(conn)
 		control.SetPlaying()
-		if control.DeferTTSPlaybackSpeakingStop(false) {
-			t.Fatal("completed audio must stop speaking instead of scheduling a bridge")
-		}
 		speakingEnabled := true
-		if _, err := finalizeTTSPlaybackSpeakingCycle(ctx, conn, &speakingEnabled, false); err != nil {
+		if _, err := finalizeTTSPlaybackSpeakingCycle(ctx, conn, &speakingEnabled); err != nil {
 			return err
 		}
 		completed <- job.MessageID
@@ -213,132 +365,6 @@ func TestTTSSessionManagerDoesNotBridgeA900MillisecondInterJobGap(t *testing.T) 
 
 	if got, want := conn.sentFrames.Load(), int32(2*ttsPlaybackTerminalSilenceFrameCount); got != want {
 		t.Fatalf("expected only terminal frames from the completed jobs, got %d want %d", got, want)
-	}
-}
-
-func TestTTSSessionPlaybackControlBridgesWhileSuccessorPrepares(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	job := &ttsIngressJob{GuildID: "guild-1", MessageID: "job-2", AuthorID: "user-1", TargetVoiceChannelID: "voice-1"}
-	conn := &fakeTTSVoiceConnection{guildID: "guild-1", channelID: "voice-1"}
-	session := &guildTTSSession{
-		guildID:                "guild-1",
-		ctx:                    ctx,
-		currentJob:             cloneTTSIngressJob(job),
-		voiceConn:              conn,
-		deferredSpeakingStopAt: time.Now().Add(100 * time.Millisecond),
-	}
-	manager := &ttsSessionManager{sessions: map[string]*guildTTSSession{"guild-1": session}}
-	control := &ttsSessionPlaybackControl{manager: manager, guildID: "guild-1", job: cloneTTSIngressJob(job)}
-
-	control.StartDeferredSpeakingBridge()
-	time.Sleep(300 * time.Millisecond)
-	if err := control.StopDeferredSpeakingBridge(); err != nil {
-		t.Fatalf("stop deferred speaking bridge: %v", err)
-	}
-
-	frameTimes := conn.frameTimesSnapshot()
-	if len(frameTimes) < 8 {
-		t.Fatalf("expected bridge frames while successor prepares, got %d", len(frameTimes))
-	}
-	for index := 1; index < len(frameTimes); index++ {
-		if gap := frameTimes[index].Sub(frameTimes[index-1]); gap >= time.Second {
-			t.Fatalf("successor preparation left a >=1s bridge gap at frame %d: %s", index, gap)
-		}
-	}
-}
-
-func TestTTSSessionPlaybackControlDoesNotKeepSpeakingWarmAfterAudioCompletes(t *testing.T) {
-	job := &ttsIngressJob{GuildID: "guild-1", MessageID: "job-1", AuthorID: "user-1", TargetVoiceChannelID: "voice-1"}
-	conn := &fakeTTSVoiceConnection{guildID: "guild-1", channelID: "voice-1"}
-	manager := &ttsSessionManager{sessions: map[string]*guildTTSSession{
-		"guild-1": {
-			guildID:           "guild-1",
-			currentJob:        cloneTTSIngressJob(job),
-			voiceConn:         conn,
-			playedAudioForJob: true,
-		},
-	}}
-	control := &ttsSessionPlaybackControl{manager: manager, guildID: "guild-1", job: cloneTTSIngressJob(job)}
-
-	if control.DeferTTSPlaybackSpeakingStop(false) {
-		t.Fatal("completed audio must stop speaking instead of scheduling synthetic silence frames")
-	}
-	if got := manager.sessions["guild-1"].deferredSpeakingStopAt; !got.IsZero() {
-		t.Fatalf("unexpected deferred speaking deadline: %s", got)
-	}
-}
-
-func TestTTSSessionPlaybackControlTimesOutBlockedBridgeHandoff(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	job := &ttsIngressJob{GuildID: "guild-1", MessageID: "job-2", AuthorID: "user-1", TargetVoiceChannelID: "voice-1"}
-	bridgeStarted := make(chan struct{}, 1)
-	releaseBridge := make(chan struct{})
-	conn := &fakeTTSVoiceConnection{guildID: "guild-1", channelID: "voice-1", sendStarted: bridgeStarted, blockSend: releaseBridge}
-	session := &guildTTSSession{
-		guildID:                "guild-1",
-		ctx:                    ctx,
-		currentJob:             cloneTTSIngressJob(job),
-		voiceConn:              conn,
-		deferredSpeakingStopAt: time.Now().Add(time.Second),
-	}
-	manager := &ttsSessionManager{sessions: map[string]*guildTTSSession{"guild-1": session}}
-	control := &ttsSessionPlaybackControl{manager: manager, guildID: "guild-1", job: cloneTTSIngressJob(job)}
-
-	control.StartDeferredSpeakingBridge()
-	select {
-	case <-bridgeStarted:
-	case <-time.After(time.Second):
-		t.Fatal("timed out waiting for blocked bridge send")
-	}
-	err := control.StopDeferredSpeakingBridge()
-	close(releaseBridge)
-	if !stdErrors.Is(err, errTTSPlaybackSpeakingBridgeStop) {
-		t.Fatalf("expected bounded bridge handoff error, got %v", err)
-	}
-	if got := control.VoiceConnection(); got != nil {
-		t.Fatalf("expected blocked bridge handoff to clear voice connection, got %T", got)
-	}
-	awaitTTSVoiceDisconnectCount(t, conn, 1)
-}
-
-func TestTTSSessionManagerDeferredSpeakingWakeUsesFrameCadenceBeforeIdleTimeout(t *testing.T) {
-	manager := &ttsSessionManager{idleTimeout: time.Millisecond}
-	session := &guildTTSSession{deferredSpeakingStopAt: time.Now().Add(time.Second)}
-
-	if got := manager.nextSessionWakeWaitLocked(session); got != ttsPlaybackFrameDuration {
-		t.Fatalf("expected deferred speaking wake to use the %s frame cadence, got %s", ttsPlaybackFrameDuration, got)
-	}
-}
-
-func TestTTSSessionManagerClearsDeferredSpeakingAfterBridgeSendFailure(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	conn := &fakeTTSVoiceConnection{guildID: "guild-1", channelID: "voice-1", sendErr: stdErrors.New("udp write failed")}
-	session := &guildTTSSession{
-		guildID:                "guild-1",
-		ctx:                    ctx,
-		voiceConn:              conn,
-		deferredSpeakingStopAt: time.Now().Add(time.Second),
-		state:                  ttsSessionStateConnected,
-	}
-	manager := &ttsSessionManager{sessions: map[string]*guildTTSSession{"guild-1": session}}
-
-	if !manager.handleDeferredSpeakingTimer("guild-1", session) {
-		t.Fatal("expected deferred speaking timer to handle bridge send failure")
-	}
-
-	manager.mux.Lock()
-	deferredStopAt := session.deferredSpeakingStopAt
-	deferredOwnsState := session.deferredSpeakingOwnsState
-	voiceConn := session.voiceConn
-	manager.mux.Unlock()
-	if !deferredStopAt.IsZero() || deferredOwnsState || voiceConn != nil {
-		t.Fatalf("expected failed bridge to clear deferred state and connection, stop_at=%s owns_state=%t conn=%T", deferredStopAt, deferredOwnsState, voiceConn)
-	}
-	if manager.handleDeferredSpeakingTimer("guild-1", session) {
-		t.Fatal("expected cleared deferred state to skip a second bridge send")
 	}
 }
 
@@ -424,12 +450,12 @@ func testTTSSessionManagerSerializesJobsPerGuild(t *testing.T) {
 	deadline := time.Now().Add(time.Second)
 	for time.Now().Before(deadline) {
 		state, targetVoiceChannelID, queueLen, _, ok = manager.sessionSnapshot("guild-1")
-		if ok && state == ttsSessionStateIdle && targetVoiceChannelID == "voice-1" && queueLen == 0 {
+		if ok && state == ttsSessionStateIdle && targetVoiceChannelID == "" && queueLen == 0 {
 			return
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
-	t.Fatalf("expected session to settle idle with retained guild lock, got state=%s target=%s queue=%d exists=%t", state, targetVoiceChannelID, queueLen, ok)
+	t.Fatalf("expected session without a voice connection to settle idle with released guild lock, got state=%s target=%s queue=%d exists=%t", state, targetVoiceChannelID, queueLen, ok)
 }
 
 func TestTTSSessionManagerDropsNewJobsWhenQueueIsFull(t *testing.T) {
@@ -1064,60 +1090,82 @@ func TestTTSSessionManagerResetsIdleTimeoutAfterLaterPlayback(t *testing.T) {
 }
 
 func TestTTSSessionManagerDoesNotResetIdleTimeoutAfterLaterNoop(t *testing.T) {
-	b := newTestBot()
-	b.config = &config.Config{TTSPlaybackIdleTimeout: 80 * time.Millisecond, TTSQueueCapacityPerGuild: 2}
-	bindTestDiscordSession(b, newSessionWithUser("poolbot"))
-	selectedBotUserID := "poolbot"
-	b.getTTSChannelConfigFn = func(guildID string) (*models.TTSChannel, error) {
-		return &models.TTSChannel{GuildID: guildID, ExternalBotUserID: &selectedBotUserID, ConfigGeneration: 1, Enabled: true}, nil
-	}
-
-	conn := &fakeTTSVoiceConnection{guildID: "guild-1", channelID: "voice-1"}
-	completed := make(chan string, 2)
-	b.runTTSPlaybackJobFn = func(ctx context.Context, control *ttsSessionPlaybackControl, job *ttsIngressJob) error {
-		control.SetConnected(conn)
-		if job.MessageID == "job-1" {
-			control.SetPlaying()
+	synctest.Test(t, func(t *testing.T) {
+		const idleTimeout = 2 * time.Second
+		b, synth, adapter, conn, currentConfig := newPlaybackTestBot(t)
+		b.config.TTSPlaybackIdleTimeout = idleTimeout
+		packet := []byte{0x11, 0x22, 0x33}
+		synth.synthErr = stdErrors.New("unexpected buffered synthesis")
+		synth.streamResponseFn = func(context.Context, tts.SynthesizeRequest) (*tts.SynthesizeStreamResponse, error) {
+			body := io.NopCloser(bytes.NewReader(sessionTestOpusStream(packet)))
+			return &tts.SynthesizeStreamResponse{Body: body, ContentType: "audio/ogg"}, nil
 		}
-		completed <- job.MessageID
-		return nil
-	}
-
-	manager := b.getTTSSessionManager()
-
-	if err := manager.Enqueue(&ttsIngressJob{GuildID: "guild-1", MessageID: "job-1", AuthorID: "user-1", TargetVoiceChannelID: "voice-1", VoiceKey: "kr-default", ConfigGeneration: 1, NormalizedText: "첫번째"}); err != nil {
-		t.Fatalf("enqueue job-1 returned error: %v", err)
-	}
-	select {
-	case got := <-completed:
-		if got != "job-1" {
-			t.Fatalf("expected first completion job-1, got %s", got)
+		type playbackResult struct {
+			id  string
+			err error
 		}
-	case <-time.After(time.Second):
-		t.Fatal("timed out waiting for first playback completion")
-	}
-
-	time.Sleep(40 * time.Millisecond)
-
-	if err := manager.Enqueue(&ttsIngressJob{GuildID: "guild-1", MessageID: "job-2", AuthorID: "user-1", TargetVoiceChannelID: "voice-1", VoiceKey: "kr-default", ConfigGeneration: 1, NormalizedText: "."}); err != nil {
-		t.Fatalf("enqueue job-2 returned error: %v", err)
-	}
-	select {
-	case got := <-completed:
-		if got != "job-2" {
-			t.Fatalf("expected second completion job-2, got %s", got)
+		completed := make(chan playbackResult, 2)
+		b.runTTSPlaybackJobFn = func(ctx context.Context, control *ttsSessionPlaybackControl, job *ttsIngressJob) error {
+			err := b.runTTSPlaybackJob(ctx, control, job)
+			completed <- playbackResult{id: job.MessageID, err: err}
+			return err
 		}
-	case <-time.After(time.Second):
-		t.Fatal("timed out waiting for second playback completion")
-	}
+		manager := b.getTTSSessionManager()
+		defer manager.Shutdown()
+		play := func(id, text string) {
+			t.Helper()
+			if err := manager.Enqueue(&ttsIngressJob{GuildID: "guild-1", MessageID: id, AuthorID: "author-1", TargetVoiceChannelID: "voice-1", VoiceKey: tts.VoiceKeyGTTSKo, ConfigGeneration: currentConfig.ConfigGeneration, NormalizedText: text}); err != nil {
+				t.Fatalf("enqueue %s: %v", id, err)
+			}
+			select {
+			case got := <-completed:
+				if got.id != id || got.err != nil {
+					t.Fatalf("playback completion = %+v, want successful %s", got, id)
+				}
+			case <-time.After(time.Second):
+				t.Fatalf("playback of %s did not complete", id)
+			}
+			synctest.Wait() // The worker has finished the job and re-armed its idle timer.
+		}
 
-	awaitTTSSessionClear(t, manager, "guild-1")
-	if conn.disconnectCalls.Load() != 1 {
-		t.Fatalf("expected one disconnect after noop later job fails to extend idle timeout, got %d", conn.disconnectCalls.Load())
-	}
-	if _, _, _, _, ok := manager.sessionSnapshot("guild-1"); ok {
-		t.Fatal("expected guild session to be cleared after idle timeout")
-	}
+		play("job-1", "첫번째")
+		firstFrames, firstSpeaking, _ := conn.snapshot()
+		if len(firstFrames) == 0 || !bytes.Equal(firstFrames[0], packet) {
+			t.Fatalf("job-1 frames = %x, want first audio packet %x", firstFrames, packet)
+		}
+
+		time.Sleep(idleTimeout / 2)
+		// Directly enqueue an empty normalized job to exercise playback's no-op,
+		// not the ingress normalization that ordinarily rejects it earlier.
+		play("job-2", "")
+		frames, speaking, disconnects := conn.snapshot()
+		if !slices.EqualFunc(frames, firstFrames, bytes.Equal) || !slices.Equal(speaking, firstSpeaking) || disconnects != 0 {
+			t.Fatalf("no-audio successor changed the connection: frames=%x speaking=%v disconnects=%d", frames, speaking, disconnects)
+		}
+		streamCalls, streams := synth.streamSnapshot()
+		if streamCalls != 1 || streams[0].MessageID != "job-1" {
+			t.Fatalf("stream requests = %+v, want only job-1", streams)
+		}
+		if _, _, calls, requests := synth.snapshot(); calls != 0 {
+			t.Fatalf("unexpected buffered requests: %+v", requests)
+		}
+		if joins := adapter.joinCallCount(); joins != 1 {
+			t.Fatalf("voice joins = %d, want only job-1's join", joins)
+		}
+
+		// The original deadline is still half an idle period earlier than a
+		// deadline refreshed by job-2. Check both sides of the original one.
+		time.Sleep(idleTimeout/2 - time.Nanosecond)
+		synctest.Wait()
+		if _, _, _, _, ok := manager.sessionSnapshot("guild-1"); !ok || conn.disconnectCount() != 0 {
+			t.Fatal("session disconnected before the original idle deadline")
+		}
+		time.Sleep(time.Nanosecond)
+		synctest.Wait()
+		if _, _, _, _, ok := manager.sessionSnapshot("guild-1"); ok || conn.disconnectCount() != 1 {
+			t.Fatalf("at original idle deadline: session exists = %t, disconnects = %d; want cleared with one disconnect", ok, conn.disconnectCount())
+		}
+	})
 }
 
 func TestTTSSessionManagerDoesNotClearIdleSessionWithQueuedWork(t *testing.T) {
@@ -1558,13 +1606,8 @@ type fakeTTSVoiceConnection struct {
 	channelID          string
 	disconnectCalls    atomic.Int32
 	disconnectErr      error
-	sendErr            error
-	sendStarted        chan<- struct{}
-	blockSend          <-chan struct{}
 	speakingFalseCalls atomic.Int32
 	sentFrames         atomic.Int32
-	frameTimesMu       sync.Mutex
-	frameTimes         []time.Time
 }
 
 func (c *fakeTTSVoiceConnection) GuildID() string {
@@ -1584,25 +1627,7 @@ func (c *fakeTTSVoiceConnection) Speaking(speaking bool) error {
 
 func (c *fakeTTSVoiceConnection) SendOpusFrame(context.Context, []byte) error {
 	c.sentFrames.Add(1)
-	c.frameTimesMu.Lock()
-	c.frameTimes = append(c.frameTimes, time.Now())
-	c.frameTimesMu.Unlock()
-	if c.sendStarted != nil {
-		select {
-		case c.sendStarted <- struct{}{}:
-		default:
-		}
-	}
-	if c.blockSend != nil {
-		<-c.blockSend
-	}
-	return c.sendErr
-}
-
-func (c *fakeTTSVoiceConnection) frameTimesSnapshot() []time.Time {
-	c.frameTimesMu.Lock()
-	defer c.frameTimesMu.Unlock()
-	return append([]time.Time(nil), c.frameTimes...)
+	return nil
 }
 
 func (c *fakeTTSVoiceConnection) Disconnect() error {

@@ -4,16 +4,176 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
+	disgobot "github.com/disgoorg/disgo/bot"
+	disgodiscord "github.com/disgoorg/disgo/discord"
+	disgoevents "github.com/disgoorg/disgo/events"
+	"github.com/disgoorg/snowflake/v2"
 	"poolbot/internal/models"
 	"poolbot/internal/music"
 	"poolbot/internal/youtube"
 )
+
+func newOrdinaryPanelGatewayDispatch(t *testing.T, b *Bot) func(snowflake.ID, snowflake.ID) <-chan struct{} {
+	t.Helper()
+	events := &stubDisgoEventManager{}
+	bindDisgoBotHandlers(&disgobot.Client{EventManager: events}, b)
+	if len(events.listeners) != 1 {
+		t.Fatalf("listener registrations = %d, want 1", len(events.listeners))
+	}
+	listener, ok := events.listeners[0].(*disgoevents.ListenerAdapter)
+	if !ok || listener.OnGuildMessageCreate == nil {
+		t.Fatalf("missing guild message create listener: %T", events.listeners[0])
+	}
+	return func(guildID, messageID snowflake.ID) <-chan struct{} {
+		returned := make(chan struct{})
+		go func() {
+			defer close(returned)
+			listener.OnGuildMessageCreate(&disgoevents.GuildMessageCreate{GenericGuildMessage: &disgoevents.GenericGuildMessage{
+				GuildID: guildID, ChannelID: 654, MessageID: messageID,
+				Message: disgodiscord.Message{Content: "ordinary text", Type: disgodiscord.MessageTypeDefault, Author: disgodiscord.User{ID: 111}},
+			}})
+		}()
+		return returned
+	}
+}
+
+func requireOrdinaryPanelGatewayReturned(t *testing.T, returned <-chan struct{}) {
+	t.Helper()
+	select {
+	case <-returned:
+	default:
+		t.Fatal("ordinary message gateway callback did not return during panel preflight")
+	}
+}
+
+func TestOrdinaryPanelGatewayPreflightPreservesOrderAndOtherGuildProgress(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		b := newTestBot()
+		defer b.lifecycleCancel()
+		blocked, release := musicCapacityBarrier(t)
+		defer release()
+		var route []string
+		var panelLookups int
+		channelID, panelID := "654", "900"
+		b.getChannelConfigFn = func(string, string) (*models.Channel, error) { return nil, nil }
+		b.getMusicPanelConfigFn = func(guildID string) (*models.MusicChannel, error) {
+			route = append(route, "panel-"+guildID)
+			if guildID != "321" {
+				return nil, nil
+			}
+			panelLookups++
+			if panelLookups == 1 {
+				<-blocked
+			}
+			return &models.MusicChannel{GuildID: guildID, ChannelID: &channelID, PanelMessageID: &panelID, Enabled: true}, nil
+		}
+		b.getTTSChannelConfigFn = func(guildID string) (*models.TTSChannel, error) {
+			route = append(route, "tts-"+guildID)
+			if guildID == "321" {
+				b.musicPanelRefreshesMux.Lock()
+				refresh := b.musicPanelRefreshes[guildID]
+				scheduled := refresh != nil && refresh.recreateToken == 1 && refresh.ordinaryToken == 0
+				b.musicPanelRefreshesMux.Unlock()
+				if !scheduled {
+					t.Error("ordinary message did not schedule exactly one recreate before TTS evaluation")
+				}
+			}
+			return nil, nil
+		}
+		dispatch := newOrdinaryPanelGatewayDispatch(t, b)
+		first := dispatch(321, 987)
+		synctest.Wait()
+		requireOrdinaryPanelGatewayReturned(t, first)
+		if !slices.Equal(route, []string{"panel-321"}) {
+			t.Fatalf("route while the first preflight blocks = %v, want only the first panel lookup", route)
+		}
+
+		later := dispatch(321, 899) // This older snowflake must not schedule a second recreate.
+		other := dispatch(322, 988)
+		synctest.Wait()
+		requireOrdinaryPanelGatewayReturned(t, later)
+		requireOrdinaryPanelGatewayReturned(t, other)
+		if want := []string{"panel-321", "panel-322", "tts-322"}; !slices.Equal(route, want) {
+			t.Fatalf("route before release = %v, want %v", route, want)
+		}
+		requireRoutingCounts(t, b, 1, 2)
+
+		release()
+		synctest.Wait()
+		if want := []string{"panel-321", "panel-322", "tts-322", "tts-321", "panel-321", "tts-321"}; !slices.Equal(route, want) {
+			t.Fatalf("route after release = %v, want %v", route, want)
+		}
+		b.musicPanelRefreshesMux.Lock()
+		refresh := b.musicPanelRefreshes["321"]
+		scheduledOnce := refresh != nil && refresh.recreateToken == 1 && refresh.ordinaryToken == 0
+		b.musicPanelRefreshesMux.Unlock()
+		if !scheduledOnce {
+			t.Fatal("settled ordinary routes must schedule exactly one recreate and no ordinary refresh")
+		}
+		requireRoutingCounts(t, b, 0, 0)
+	})
+}
+
+func TestOrdinaryPanelGatewayPreflightShutdownCancelsLookupAndDropsQueuedRouting(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		b := newTestBot()
+		defer b.lifecycleCancel()
+		escape, release := musicCapacityBarrier(t)
+		defer release()
+		var lookups, ttsLookups int
+		canceled := make(chan struct{})
+		channelID, panelID := "654", "900"
+		b.getChannelConfigFn = func(string, string) (*models.Channel, error) { return nil, nil }
+		b.getMusicPanelConfigContextFn = func(ctx context.Context, guildID string) (*models.MusicChannel, error) {
+			lookups++
+			if lookups != 1 {
+				return nil, nil
+			}
+			select {
+			case <-ctx.Done():
+				close(canceled)
+			case <-escape:
+			}
+			// Simulate a successful query result racing with cancellation.
+			return &models.MusicChannel{GuildID: guildID, ChannelID: &channelID, PanelMessageID: &panelID, Enabled: true}, nil
+		}
+		b.getTTSChannelConfigFn = func(string) (*models.TTSChannel, error) { ttsLookups++; return nil, nil }
+		dispatch := newOrdinaryPanelGatewayDispatch(t, b)
+		first := dispatch(321, 987)
+		synctest.Wait()
+		requireOrdinaryPanelGatewayReturned(t, first)
+		later := dispatch(321, 988)
+		synctest.Wait()
+		requireOrdinaryPanelGatewayReturned(t, later)
+		requireRoutingCounts(t, b, 1, 2)
+		if lookups != 1 {
+			t.Fatalf("lookups before shutdown = %d, want one running lookup", lookups)
+		}
+
+		b.lifecycleCancel()
+		synctest.Wait()
+		select {
+		case <-canceled:
+		default:
+			t.Fatal("ordinary panel lookup did not observe shutdown through its context")
+		}
+		requireRoutingCounts(t, b, 0, 0)
+		if !b.backgroundWork.wait(0) {
+			t.Fatal("shutdown retained the ordinary panel routing worker")
+		}
+		if lookups != 1 || ttsLookups != 0 || b.musicPanelRefreshes["321"] != nil {
+			t.Fatalf("effects after shutdown: panel lookups=%d TTS lookups=%d refresh=%+v", lookups, ttsLookups, b.musicPanelRefreshes["321"])
+		}
+	})
+}
 
 func TestRenderMusicPanelMessagePlaying(t *testing.T) {
 	snapshot := music.SessionSnapshot{
@@ -392,44 +552,55 @@ func TestScheduleMusicPanelRefreshPreservesDelayedRecreateAcrossOrdinaryRefresh(
 }
 
 func TestScheduleMusicPanelRefreshCoalescesOrdinaryRefreshes(t *testing.T) {
-	b := newTestBot()
-	t.Cleanup(func() {
-		b.lifecycleCancel()
-	})
-	channelID := "channel-1"
-	panelID := "100"
-	b.getMusicPanelConfigFn = func(string) (*models.MusicChannel, error) {
-		return &models.MusicChannel{GuildID: "guild-1", ChannelID: &channelID, PanelMessageID: &panelID, ConfigGeneration: 1, Enabled: true}, nil
-	}
-	session := &discordSession{}
-	session.ChannelMessageFn = func(_ string, messageID string) (*discordMessage, error) {
-		return &discordMessage{ID: messageID, ChannelID: channelID}, nil
-	}
-	var edits atomic.Int32
-	edited := make(chan struct{}, 1)
-	session.EditChannelMessageFn = func(_ string, messageID string, _ discordMessageSpec) (*discordMessage, error) {
-		edits.Add(1)
-		select {
-		case edited <- struct{}{}:
-		default:
+	synctest.Test(t, func(t *testing.T) {
+		b := newTestBot()
+		defer b.lifecycleCancel()
+		channelID := "channel-1"
+		panelID := "100"
+		b.getMusicPanelConfigFn = func(string) (*models.MusicChannel, error) {
+			return &models.MusicChannel{GuildID: "guild-1", ChannelID: &channelID, PanelMessageID: &panelID, ConfigGeneration: 1, Enabled: true}, nil
 		}
-		return &discordMessage{ID: messageID, ChannelID: channelID}, nil
-	}
-	b.runtime = newDiscordRuntime(session)
+		session := &discordSession{}
+		session.ChannelMessageFn = func(_ string, messageID string) (*discordMessage, error) {
+			return &discordMessage{ID: messageID, ChannelID: channelID}, nil
+		}
+		var edits atomic.Int32
+		session.EditChannelMessageFn = func(_ string, messageID string, _ discordMessageSpec) (*discordMessage, error) {
+			edits.Add(1)
+			return &discordMessage{ID: messageID, ChannelID: channelID}, nil
+		}
+		b.runtime = newDiscordRuntime(session)
 
-	b.scheduleMusicPanelRefresh(musicPanelRefreshRequest{guildID: "guild-1", delay: 20 * time.Millisecond})
-	b.scheduleMusicPanelRefresh(musicPanelRefreshRequest{guildID: "guild-1", delay: 20 * time.Millisecond})
-	b.scheduleMusicPanelRefresh(musicPanelRefreshRequest{guildID: "guild-1", delay: 20 * time.Millisecond})
+		const delay = 20 * time.Millisecond
+		req := musicPanelRefreshRequest{guildID: "guild-1", delay: delay}
+		// Stagger admissions so both superseded deadlines pass before the latest one.
+		b.scheduleMusicPanelRefresh(req)
+		synctest.Wait()
+		time.Sleep(5 * time.Millisecond)
+		b.scheduleMusicPanelRefresh(req)
+		synctest.Wait()
+		time.Sleep(5 * time.Millisecond)
+		b.scheduleMusicPanelRefresh(req)
+		synctest.Wait()
 
-	select {
-	case <-edited:
-	case <-time.After(time.Second):
-		t.Fatal("timed out waiting for coalesced ordinary panel edit")
-	}
-	<-time.After(50 * time.Millisecond)
-	if got := edits.Load(); got != 1 {
-		t.Fatalf("ordinary refresh edits = %d, want one coalesced edit", got)
-	}
+		time.Sleep(delay - time.Nanosecond)
+		synctest.Wait()
+		if got := edits.Load(); got != 0 {
+			t.Fatalf("ordinary refresh edits before latest deadline = %d, want 0", got)
+		}
+
+		time.Sleep(time.Nanosecond)
+		synctest.Wait()
+		if got := edits.Load(); got != 1 {
+			t.Fatalf("ordinary refresh edits at latest deadline = %d, want 1", got)
+		}
+
+		time.Sleep(50 * time.Millisecond)
+		synctest.Wait()
+		if got := edits.Load(); got != 1 {
+			t.Fatalf("ordinary refresh edits after latest deadline = %d, want 1", got)
+		}
+	})
 }
 
 func TestScheduleMusicPanelRefreshDropsSupersededOrdinaryRefreshQueuedBehindEdit(t *testing.T) {
@@ -993,6 +1164,7 @@ func TestHandleMusicPanelModalSubmitAddsTrack(t *testing.T) {
 		return nil
 	}
 	b.handleMusicPanelModalSubmit(handle, musicPanelModalData{CustomID: musicPanelModalCustomID, Values: map[string]string{"query": "https://www.youtube.com/watch?v=lofi"}, MessageID: panelID})
+	waitForBackgroundWork(t, b)
 	if description != "resolved http://<redacted_url>" {
 		t.Fatalf("modal add description = %q, want redacted resolved URL title", description)
 	}
@@ -1045,6 +1217,7 @@ func TestHandleMusicPanelURLModalShowsCountryRestrictionError(t *testing.T) {
 	}
 
 	b.handleMusicPanelModalSubmit(handle, musicPanelModalData{CustomID: musicPanelModalCustomID, Values: map[string]string{"query": "https://www.youtube.com/watch?v=country-blocked"}, MessageID: panelID})
+	waitForBackgroundWork(t, b)
 
 	if !deferred {
 		t.Fatal("expected URL modal submit to defer before country-restriction followup")
@@ -1114,7 +1287,9 @@ func TestHandleMusicPanelModalSubmitReplacesPreviousPanelUserEphemeral(t *testin
 	}
 
 	b.handleMusicPanelModalSubmit(handle, musicPanelModalData{CustomID: musicPanelModalCustomID, Values: map[string]string{"query": "https://www.youtube.com/watch?v=first"}, MessageID: panelID})
+	waitForBackgroundWork(t, b)
 	b.handleMusicPanelModalSubmit(handle, musicPanelModalData{CustomID: musicPanelModalCustomID, Values: map[string]string{"query": "https://www.youtube.com/watch?v=second"}, MessageID: panelID})
+	waitForBackgroundWork(t, b)
 
 	if createCalls != 2 {
 		t.Fatalf("create calls = %d, want one create per modal submit", createCalls)
@@ -1166,7 +1341,9 @@ func TestHandleMusicPanelModalSubmitCreatesNewEphemeralWhenPreviousDeleteFails(t
 	}
 
 	b.handleMusicPanelModalSubmit(handle, musicPanelModalData{CustomID: musicPanelModalCustomID, Values: map[string]string{"query": "https://www.youtube.com/watch?v=first"}, MessageID: panelID})
+	waitForBackgroundWork(t, b)
 	b.handleMusicPanelModalSubmit(handle, musicPanelModalData{CustomID: musicPanelModalCustomID, Values: map[string]string{"query": "https://www.youtube.com/watch?v=second"}, MessageID: panelID})
+	waitForBackgroundWork(t, b)
 
 	if deleteCalls != 1 {
 		t.Fatalf("delete calls = %d, want attempted previous delete", deleteCalls)
@@ -1273,6 +1450,7 @@ func TestHandleMusicPanelKeywordSearchConfirmReusesSelectedTrack(t *testing.T) {
 	}
 
 	b.handleMusicPanelModalSubmit(handle, musicPanelModalData{CustomID: musicPanelModalCustomID, Values: map[string]string{"query": "lofi"}, MessageID: panelID})
+	waitForBackgroundWork(t, b)
 	if !deferred {
 		t.Fatal("expected keyword modal submit to defer before search followup")
 	}
@@ -1321,6 +1499,7 @@ func TestHandleMusicPanelKeywordSearchConfirmReusesSelectedTrack(t *testing.T) {
 	}
 
 	b.handleMusicPanelComponent(componentHandle, musicPanelComponentData{CustomID: musicPanelSearchConfirmPrefix + sessionID, MessageID: "search-message-1"})
+	waitForBackgroundWork(t, b)
 	if strings.Join(events, ",") != "loading_update,enqueue,final_update" {
 		t.Fatalf("events = %v, want loading_update, enqueue, final_update", events)
 	}
@@ -1382,6 +1561,7 @@ func TestHandleMusicPanelSearchConfirmRequiresOriginalResponseUpdate(t *testing.
 		},
 	}
 	b.handleMusicPanelComponent(handle, musicPanelComponentData{CustomID: musicPanelSearchConfirmPrefix + session.id, MessageID: "search-message-1"})
+	waitForBackgroundWork(t, b)
 	if enqueueCalled {
 		t.Fatal("confirm must not enqueue when original response updater is unavailable after loading")
 	}
@@ -1474,6 +1654,7 @@ func TestHandleMusicPanelSearchConfirmFailureUpdatesOriginalResponse(t *testing.
 		},
 	}
 	b.handleMusicPanelComponent(handle, musicPanelComponentData{CustomID: musicPanelSearchConfirmPrefix + session.id, MessageID: "search-message-1"})
+	waitForBackgroundWork(t, b)
 	if strings.Join(events, ",") != "loading_update,final_update" {
 		t.Fatalf("events = %v, want loading_update, final_update", events)
 	}
@@ -1541,6 +1722,7 @@ func TestHandleMusicPanelKeywordSearchNoResultsAndCancel(t *testing.T) {
 		return &discordMessage{ID: "search-message-2"}, nil
 	}
 	b.handleMusicPanelModalSubmit(handle, musicPanelModalData{CustomID: musicPanelModalCustomID, Values: map[string]string{"query": "missing"}, MessageID: panelID})
+	waitForBackgroundWork(t, b)
 	if len(searchSpec.Components) != 1 || len(searchSpec.Components[0].Buttons) != 2 || searchSpec.Components[0].Buttons[0].Label != "키워드 변경" {
 		t.Fatalf("unexpected no-result spec: %+v", searchSpec)
 	}
@@ -1631,6 +1813,7 @@ func TestHandleMusicPanelKeywordSearchErrorShowsChangeAndCancelOnly(t *testing.T
 		return &discordMessage{ID: "search-message-error"}, nil
 	}
 	b.handleMusicPanelModalSubmit(handle, musicPanelModalData{CustomID: musicPanelModalCustomID, Values: map[string]string{"query": "broken"}, MessageID: panelID})
+	waitForBackgroundWork(t, b)
 	if len(searchSpec.Components) != 1 || len(searchSpec.Components[0].Buttons) != 2 || strings.Contains(searchSpec.Embeds[0].Description, "search failed") {
 		t.Fatalf("unexpected search-error spec: %+v", searchSpec)
 	}
@@ -1707,6 +1890,7 @@ func TestHandleMusicPanelKeywordChangeDeletesOldEphemeralBeforeSearchAndUsesFres
 		return &discordMessage{ID: fmt.Sprintf("search-message-%d", followups)}, nil
 	}
 	b.handleMusicPanelModalSubmit(handle, musicPanelModalData{CustomID: musicPanelModalCustomID, Values: map[string]string{"query": "first"}, MessageID: panelID})
+	waitForBackgroundWork(t, b)
 	firstSessionID := strings.TrimPrefix(searchSpec.Components[0].StringSelect.CustomID, musicPanelSearchSelectPrefix)
 
 	componentHandle := handle
@@ -1744,6 +1928,7 @@ func TestHandleMusicPanelKeywordChangeDeletesOldEphemeralBeforeSearchAndUsesFres
 		return nil
 	}
 	b.handleMusicPanelModalSubmit(componentHandle, musicPanelModalData{CustomID: musicPanelSearchModalPrefix + firstSessionID, Values: map[string]string{"query": "second"}, MessageID: "search-message-1"})
+	waitForBackgroundWork(t, b)
 	secondSessionID := strings.TrimPrefix(searchSpec.Components[0].StringSelect.CustomID, musicPanelSearchSelectPrefix)
 	if firstSessionID == secondSessionID {
 		t.Fatal("keyword replacement should issue fresh session custom IDs")
@@ -1800,6 +1985,7 @@ func TestHandleMusicPanelKeywordChangeKeepsOldSessionWhenLoadingFollowupFails(t 
 	}
 
 	b.handleMusicPanelModalSubmit(handle, musicPanelModalData{CustomID: musicPanelModalCustomID, Values: map[string]string{"query": "first"}, MessageID: panelID})
+	waitForBackgroundWork(t, b)
 	firstSessionID := strings.TrimPrefix(searchSpec.Components[0].StringSelect.CustomID, musicPanelSearchSelectPrefix)
 
 	componentHandle := handle
@@ -1811,6 +1997,7 @@ func TestHandleMusicPanelKeywordChangeKeepsOldSessionWhenLoadingFollowupFails(t 
 	}
 	componentHandle.deleteOriginalResponseFn = func() error { return nil }
 	b.handleMusicPanelModalSubmit(componentHandle, musicPanelModalData{CustomID: musicPanelSearchModalPrefix + firstSessionID, Values: map[string]string{"query": "second"}, MessageID: "search-message-1"})
+	waitForBackgroundWork(t, b)
 
 	if strings.Join(searches, ",") != "first" {
 		t.Fatalf("searches = %v, want only initial search", searches)
@@ -1865,6 +2052,7 @@ func TestHandleMusicPanelKeywordChangeKeepsLoadingWhenFinalFollowupFails(t *test
 	}
 
 	b.handleMusicPanelModalSubmit(handle, musicPanelModalData{CustomID: musicPanelModalCustomID, Values: map[string]string{"query": "first"}, MessageID: panelID})
+	waitForBackgroundWork(t, b)
 	firstSessionID := strings.TrimPrefix(searchSpec.Components[0].StringSelect.CustomID, musicPanelSearchSelectPrefix)
 
 	componentHandle := handle
@@ -1880,6 +2068,7 @@ func TestHandleMusicPanelKeywordChangeKeepsLoadingWhenFinalFollowupFails(t *test
 		return nil
 	}
 	b.handleMusicPanelModalSubmit(componentHandle, musicPanelModalData{CustomID: musicPanelSearchModalPrefix + firstSessionID, Values: map[string]string{"query": "second"}, MessageID: "search-message-1"})
+	waitForBackgroundWork(t, b)
 
 	if b.musicPanelSearchSession(firstSessionID) != nil {
 		t.Fatal("old session should be discarded after loading succeeds and replacement search starts")
@@ -1927,6 +2116,7 @@ func TestHandleMusicPanelKeywordChangeKeepsFinalWhenLoadingDeleteFails(t *testin
 	}
 
 	b.handleMusicPanelModalSubmit(handle, musicPanelModalData{CustomID: musicPanelModalCustomID, Values: map[string]string{"query": "first"}, MessageID: panelID})
+	waitForBackgroundWork(t, b)
 	firstSessionID := strings.TrimPrefix(searchSpec.Components[0].StringSelect.CustomID, musicPanelSearchSelectPrefix)
 
 	componentHandle := handle
@@ -1946,6 +2136,7 @@ func TestHandleMusicPanelKeywordChangeKeepsFinalWhenLoadingDeleteFails(t *testin
 		return errors.New("loading delete failed")
 	}
 	b.handleMusicPanelModalSubmit(componentHandle, musicPanelModalData{CustomID: musicPanelSearchModalPrefix + firstSessionID, Values: map[string]string{"query": "second"}, MessageID: "search-message-1"})
+	waitForBackgroundWork(t, b)
 
 	if !deleteAttempted {
 		t.Fatal("expected best-effort loading delete after final followup")
@@ -1992,6 +2183,7 @@ func TestHandleMusicPanelKeywordChangeFallsBackToLoadingBeforeSearch(t *testing.
 	}
 
 	b.handleMusicPanelModalSubmit(handle, musicPanelModalData{CustomID: musicPanelModalCustomID, Values: map[string]string{"query": "first"}, MessageID: panelID})
+	waitForBackgroundWork(t, b)
 	firstSessionID := strings.TrimPrefix(searchSpec.Components[0].StringSelect.CustomID, musicPanelSearchSelectPrefix)
 
 	componentHandle := handle
@@ -2018,6 +2210,7 @@ func TestHandleMusicPanelKeywordChangeFallsBackToLoadingBeforeSearch(t *testing.
 	}
 
 	b.handleMusicPanelModalSubmit(componentHandle, musicPanelModalData{CustomID: musicPanelSearchModalPrefix + firstSessionID, Values: map[string]string{"query": "second"}, MessageID: "search-message-1"})
+	waitForBackgroundWork(t, b)
 	if !loadingShown {
 		t.Fatal("expected loading state before replacement search")
 	}

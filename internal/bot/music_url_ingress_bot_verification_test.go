@@ -16,7 +16,7 @@ func TestMusicURLIngressBotVerificationNotifiesRequesterAndDeletes(t *testing.T)
 	channelID := "music-text"
 	b := &Bot{runtime: newDiscordRuntime(&discordSession{})}
 	b.getMusicPanelConfigFn = func(string) (*models.MusicChannel, error) {
-		return &models.MusicChannel{GuildID: "guild-1", ChannelID: &channelID, Enabled: true}, nil
+		return &models.MusicChannel{GuildID: "guild-1", ChannelID: &channelID, ConfigGeneration: 1, Enabled: true}, nil
 	}
 	b.currentMusicUserVoiceChannelIDFn = func(string, string) string { return "voice-1" }
 	b.resolveMusicTrackFn = func(context.Context, musicResolveRequest) (music.Track, error) {
@@ -34,22 +34,22 @@ func TestMusicURLIngressBotVerificationNotifiesRequesterAndDeletes(t *testing.T)
 		return nil
 	}
 	var notice discordMessageSpec
-	noticeSent := false
-	session.CreateChannelMessageFn = func(gotChannelID string, spec discordMessageSpec) (*discordMessage, error) {
+	noticesSent := 0
+	noticeFixture := installMusicURLNoticeTestRuntime(t, b, channelID, func(gotChannelID string, spec discordMessageSpec) (*discordMessage, error) {
 		if gotChannelID != channelID {
 			t.Fatalf("bot-verification notice channel = %q, want %q", gotChannelID, channelID)
 		}
 		notice = spec
-		noticeSent = true
-		return &discordMessage{ID: "notice-1"}, nil
-	}
+		noticesSent++
+		return &discordMessage{ID: snowflakeID(panelNoticeTestCreatedAt)}, nil
+	})
 	session.EditChannelMessageFn = func(string, string, discordMessageSpec) (*discordMessage, error) {
 		t.Fatal("raw URL metadata failure notice must be a short new channel message")
 		return nil, nil
 	}
 
 	// When
-	var result musicURLIngressResult
+	var result musicURLIngressAdmission
 	logs := captureBotLogsAtLevel(t, "info", func() {
 		result = b.handleMusicURLMessageIngressHandle(musicURLMessageHandle{
 			guildID:     "guild-1",
@@ -58,12 +58,13 @@ func TestMusicURLIngressBotVerificationNotifiesRequesterAndDeletes(t *testing.T)
 			authorID:    "user-1",
 			content:     "https://www.youtube.com/watch?v=bot-check",
 			messageType: discordMessageTypeDefaultRaw,
-		})
+		}, nil)
+		waitForBackgroundWork(t, b)
 	})
 
 	// Then
-	if !result.consumed {
-		t.Fatalf("expected bot-verification raw URL ingress to be consumed, got %+v", result)
+	if result != musicURLIngressScheduled {
+		t.Fatalf("expected bot-verification raw URL ingress to be scheduled, got %v", result)
 	}
 	if deleted != "message-1" {
 		t.Fatalf("expected bot-verification raw URL message delete, got %q", deleted)
@@ -74,9 +75,10 @@ func TestMusicURLIngressBotVerificationNotifiesRequesterAndDeletes(t *testing.T)
 	if len(b.musicPanelRefreshes) != 0 {
 		t.Fatalf("bot-verification raw URL ingress refreshes = %+v, want none", b.musicPanelRefreshes)
 	}
-	if !noticeSent {
-		t.Fatal("expected bot-verification failure notice to be sent")
+	if noticesSent != 1 {
+		t.Fatalf("bot-verification failure notices sent = %d, want one", noticesSent)
 	}
+	requireMusicURLNoticeExpiry(t, noticeFixture, channelID)
 	if notice.Content != "<@user-1>" {
 		t.Fatalf("bot-verification notice content = %q, want requester mention", notice.Content)
 	}

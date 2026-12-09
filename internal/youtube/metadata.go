@@ -17,16 +17,13 @@ import (
 // ErrUnsupportedURL reports a URL outside the supported YouTube host set.
 var ErrUnsupportedURL = errors.New("unsupported youtube URL")
 
-// ErrPlaylistURLUnsupported reports playlist URLs, which music playback does not
-// support while it resolves only one track per command.
+// ErrPlaylistURLUnsupported reports a playlist URL where a single video is required.
 var ErrPlaylistURLUnsupported = errors.New("youtube playlist URL unsupported")
 
-// ErrBotVerificationRequired reports YouTube rejecting yt-dlp as automated
-// traffic and asking for sign-in or cookies.
+// ErrBotVerificationRequired reports YouTube asking yt-dlp to prove it is not a bot.
 var ErrBotVerificationRequired = errors.New("youtube bot verification required")
 
-// ErrCountryRestricted reports YouTube rejecting playback metadata because the
-// video is unavailable from the current country or region.
+// ErrCountryRestricted reports a video that is unavailable in the current country or region.
 var ErrCountryRestricted = errors.New("youtube country restricted")
 
 // Metadata contains the resolved YouTube track details used by music playback.
@@ -125,17 +122,7 @@ func ResolveMetadata(ctx context.Context, query string, command MetadataCommand)
 	return metadata, nil
 }
 
-// SearchMetadata resolves a keyword into up to limit validated YouTube metadata candidates.
-func SearchMetadata(ctx context.Context, query string, limit int, command MetadataCommand) ([]Metadata, error) {
-	result, err := SearchMetadataWithStats(ctx, query, limit, command)
-	if err != nil {
-		return nil, err
-	}
-	return result.Results, nil
-}
-
-// SearchMetadataWithStats resolves a keyword into validated YouTube metadata
-// candidates and reports raw yt-dlp entry, valid metadata, and invalid payload counts.
+// SearchMetadataWithStats resolves a keyword into validated YouTube metadata candidates with extraction counts.
 func SearchMetadataWithStats(ctx context.Context, query string, limit int, command MetadataCommand) (MetadataSearchResult, error) {
 	if ctx == nil {
 		return MetadataSearchResult{}, fmt.Errorf("metadata context is nil")
@@ -344,9 +331,24 @@ func metadataTarget(query string) (string, error) {
 		if isPlaylistURL(trimmed) {
 			return "", ErrPlaylistURLUnsupported
 		}
+		if !isSingleVideoURL(trimmed) {
+			return "", fmt.Errorf("%w: not a single video URL", ErrUnsupportedURL)
+		}
 		return trimmed, nil
 	}
 	return "ytsearch1:" + trimmed, nil
+}
+
+func isSingleVideoURL(raw string) bool {
+	parsed, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil {
+		return false
+	}
+	path := strings.TrimRight(strings.ToLower(parsed.EscapedPath()), "/")
+	if path == "/watch" {
+		return strings.TrimSpace(parsed.Query().Get("v")) != ""
+	}
+	return isYouTubeSingleVideoPath(parsed)
 }
 
 func isPlaylistURL(raw string) bool {
@@ -380,6 +382,8 @@ func isYouTubeSingleVideoPath(parsed *url.URL) bool {
 		id := singleVideoPathID(path, "embed")
 		return id != "videoseries"
 	case hasSingleVideoPathID(path, "v"):
+		return true
+	case hasSingleVideoPathID(path, "clip"):
 		return true
 	default:
 		return false

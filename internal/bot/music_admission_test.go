@@ -71,11 +71,48 @@ func TestMusicURLPredicateAcceptsOnlyPlainYouTubeURL(t *testing.T) {
 	}
 }
 
-func TestHandleMusicURLMessageIngressConsumesAddsAndDeletes(t *testing.T) {
+func TestHandleMusicURLMessageIngressNonCandidatesRemainOrdinary(t *testing.T) {
+	for _, test := range []struct {
+		name   string
+		change func(*musicURLMessageHandle)
+	}{
+		{name: "ordinary text", change: func(handle *musicURLMessageHandle) { handle.content = "일반 채팅" }},
+		{name: "other URL", change: func(handle *musicURLMessageHandle) { handle.content = "https://example.com/track" }},
+		{name: "URL with text", change: func(handle *musicURLMessageHandle) { handle.content += " extra" }},
+		{name: "missing guild", change: func(handle *musicURLMessageHandle) { handle.guildID = "" }},
+		{name: "missing channel", change: func(handle *musicURLMessageHandle) { handle.channelID = "" }},
+		{name: "missing message", change: func(handle *musicURLMessageHandle) { handle.messageID = "" }},
+		{name: "missing author", change: func(handle *musicURLMessageHandle) { handle.authorID = "" }},
+		{name: "bot author", change: func(handle *musicURLMessageHandle) { handle.authorIsBot = true }},
+		{name: "webhook", change: func(handle *musicURLMessageHandle) { handle.webhookID = "webhook-1" }},
+		{name: "system message", change: func(handle *musicURLMessageHandle) { handle.messageType = discordMessageTypeDefaultRaw + 1 }},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			b := &Bot{}
+			configLookups, continuations := 0, 0
+			b.getMusicPanelConfigFn = func(string) (*models.MusicChannel, error) {
+				configLookups++
+				return nil, nil
+			}
+			handle := musicURLMessageHandle{
+				guildID: "guild-1", channelID: "channel-1", messageID: "message-1", authorID: "user-1",
+				content: "https://youtu.be/track", messageType: discordMessageTypeDefaultRaw,
+			}
+			test.change(&handle)
+			admission := b.handleMusicURLMessageIngressHandle(handle, func(*models.MusicChannel, bool) { continuations++ })
+			waitForBackgroundWork(t, b)
+			if admission != musicURLIngressNotCandidate || configLookups != 0 || continuations != 0 {
+				t.Fatalf("noncandidate admission=%v config lookups=%d continuations=%d, want NotCandidate/0/0 for caller-owned ordinary routing", admission, configLookups, continuations)
+			}
+		})
+	}
+}
+
+func TestHandleMusicURLMessageIngressSchedulesAddsAndDeletes(t *testing.T) {
 	channelID := "music-text"
 	b := &Bot{runtime: newDiscordRuntime(&discordSession{})}
 	b.getMusicPanelConfigFn = func(string) (*models.MusicChannel, error) {
-		return &models.MusicChannel{GuildID: "guild-1", ChannelID: &channelID, Enabled: true}, nil
+		return &models.MusicChannel{GuildID: "guild-1", ChannelID: &channelID, Enabled: true, ConfigGeneration: 1}, nil
 	}
 	b.currentMusicUserVoiceChannelIDFn = func(string, string) string { return "voice-1" }
 	var resolved musicResolveRequest
@@ -94,6 +131,7 @@ func TestHandleMusicURLMessageIngressConsumesAddsAndDeletes(t *testing.T) {
 		return nil
 	}
 
+	completions := make(chan bool, 2)
 	result := b.handleMusicURLMessageIngressHandle(musicURLMessageHandle{
 		guildID:     "guild-1",
 		channelID:   channelID,
@@ -101,10 +139,17 @@ func TestHandleMusicURLMessageIngressConsumesAddsAndDeletes(t *testing.T) {
 		authorID:    "user-1",
 		content:     "https://www.youtube.com/watch?v=track",
 		messageType: discordMessageTypeDefaultRaw,
-	})
+	}, func(_ *models.MusicChannel, nonMusic bool) { completions <- nonMusic })
+	waitForBackgroundWork(t, b)
 
-	if !result.consumed {
-		t.Fatalf("expected URL message to be consumed, got %+v", result)
+	if result != musicURLIngressScheduled {
+		t.Fatalf("expected URL message to be scheduled, got %+v", result)
+	}
+	if got := len(completions); got != 1 {
+		t.Fatalf("matching music URL completions = %d, want exactly one", got)
+	}
+	if nonMusic := <-completions; nonMusic {
+		t.Fatal("matching music URL completed as nonmusic, want consumed routing")
 	}
 	if resolved.Query != "https://www.youtube.com/watch?v=track" || resolved.RequestedByID != "user-1" {
 		t.Fatalf("unexpected resolve request: %+v", resolved)
@@ -120,11 +165,11 @@ func TestHandleMusicURLMessageIngressConsumesAddsAndDeletes(t *testing.T) {
 	}
 }
 
-func TestHandleMusicURLMessageIngressConsumesMissingVoiceAndDeletes(t *testing.T) {
+func TestHandleMusicURLMessageIngressSchedulesMissingVoiceAndDeletes(t *testing.T) {
 	channelID := "music-text"
 	b := &Bot{runtime: newDiscordRuntime(&discordSession{})}
 	b.getMusicPanelConfigFn = func(string) (*models.MusicChannel, error) {
-		return &models.MusicChannel{GuildID: "guild-1", ChannelID: &channelID, Enabled: true}, nil
+		return &models.MusicChannel{GuildID: "guild-1", ChannelID: &channelID, Enabled: true, ConfigGeneration: 1}, nil
 	}
 	b.currentMusicUserVoiceChannelIDFn = func(string, string) string { return "" }
 	b.resolveMusicTrackFn = func(context.Context, musicResolveRequest) (music.Track, error) {
@@ -138,10 +183,10 @@ func TestHandleMusicURLMessageIngressConsumesMissingVoiceAndDeletes(t *testing.T
 		return nil
 	}
 	var notice discordMessageSpec
-	session.CreateChannelMessageFn = func(_ string, spec discordMessageSpec) (*discordMessage, error) {
+	installMusicURLNoticeTestRuntime(t, b, channelID, func(_ string, spec discordMessageSpec) (*discordMessage, error) {
 		notice = spec
-		return &discordMessage{ID: "notice-1"}, nil
-	}
+		return &discordMessage{ID: snowflakeID(panelNoticeTestCreatedAt)}, nil
+	})
 
 	result := b.handleMusicURLMessageIngressHandle(musicURLMessageHandle{
 		guildID:     "guild-1",
@@ -150,10 +195,11 @@ func TestHandleMusicURLMessageIngressConsumesMissingVoiceAndDeletes(t *testing.T
 		authorID:    "user-1",
 		content:     "https://youtu.be/track",
 		messageType: discordMessageTypeDefaultRaw,
-	})
+	}, nil)
+	waitForBackgroundWork(t, b)
 
-	if !result.consumed {
-		t.Fatalf("expected missing-voice URL to be consumed, got %+v", result)
+	if result != musicURLIngressScheduled {
+		t.Fatalf("expected missing-voice URL to be scheduled, got %+v", result)
 	}
 	if deleted != "message-1" {
 		t.Fatalf("expected URL message delete after missing voice, got %q", deleted)
@@ -167,7 +213,7 @@ func TestHandleMusicURLMessageIngressAdmissionFailureDeletes(t *testing.T) {
 	channelID := "music-text"
 	b := &Bot{runtime: newDiscordRuntime(&discordSession{})}
 	b.getMusicPanelConfigFn = func(string) (*models.MusicChannel, error) {
-		return &models.MusicChannel{GuildID: "guild-1", ChannelID: &channelID, Enabled: true}, nil
+		return &models.MusicChannel{GuildID: "guild-1", ChannelID: &channelID, Enabled: true, ConfigGeneration: 1}, nil
 	}
 	b.currentMusicUserVoiceChannelIDFn = func(string, string) string { return "voice-1" }
 	b.resolveMusicTrackFn = func(_ context.Context, req musicResolveRequest) (music.Track, error) {
@@ -182,9 +228,9 @@ func TestHandleMusicURLMessageIngressAdmissionFailureDeletes(t *testing.T) {
 		deleted = messageID
 		return nil
 	}
-	session.CreateChannelMessageFn = func(string, discordMessageSpec) (*discordMessage, error) {
-		return &discordMessage{ID: "notice-1"}, nil
-	}
+	installMusicURLNoticeTestRuntime(t, b, channelID, func(string, discordMessageSpec) (*discordMessage, error) {
+		return &discordMessage{ID: snowflakeID(panelNoticeTestCreatedAt)}, nil
+	})
 
 	result := b.handleMusicURLMessageIngressHandle(musicURLMessageHandle{
 		guildID:     "guild-1",
@@ -193,10 +239,11 @@ func TestHandleMusicURLMessageIngressAdmissionFailureDeletes(t *testing.T) {
 		authorID:    "user-1",
 		content:     "https://youtu.be/track",
 		messageType: discordMessageTypeDefaultRaw,
-	})
+	}, nil)
+	waitForBackgroundWork(t, b)
 
-	if !result.consumed {
-		t.Fatalf("expected failed admission URL to be consumed, got %+v", result)
+	if result != musicURLIngressScheduled {
+		t.Fatalf("expected failed admission URL to be scheduled, got %+v", result)
 	}
 	if deleted != "message-1" {
 		t.Fatalf("expected URL message delete after admission failure, got %q", deleted)
@@ -207,7 +254,7 @@ func TestMusicURLIngressCountryRestrictionNotifiesRequesterAndDeletes(t *testing
 	channelID := "music-text"
 	b := &Bot{runtime: newDiscordRuntime(&discordSession{})}
 	b.getMusicPanelConfigFn = func(string) (*models.MusicChannel, error) {
-		return &models.MusicChannel{GuildID: "guild-1", ChannelID: &channelID, Enabled: true}, nil
+		return &models.MusicChannel{GuildID: "guild-1", ChannelID: &channelID, Enabled: true, ConfigGeneration: 1}, nil
 	}
 	b.currentMusicUserVoiceChannelIDFn = func(string, string) string { return "voice-1" }
 	b.resolveMusicTrackFn = func(_ context.Context, req musicResolveRequest) (music.Track, error) {
@@ -224,19 +271,19 @@ func TestMusicURLIngressCountryRestrictionNotifiesRequesterAndDeletes(t *testing
 		return nil
 	}
 	var notice discordMessageSpec
-	session.CreateChannelMessageFn = func(gotChannelID string, spec discordMessageSpec) (*discordMessage, error) {
+	installMusicURLNoticeTestRuntime(t, b, channelID, func(gotChannelID string, spec discordMessageSpec) (*discordMessage, error) {
 		if gotChannelID != channelID {
 			t.Fatalf("country-restriction notice channel = %q, want %q", gotChannelID, channelID)
 		}
 		notice = spec
-		return &discordMessage{ID: "notice-1"}, nil
-	}
+		return &discordMessage{ID: snowflakeID(panelNoticeTestCreatedAt)}, nil
+	})
 	session.EditChannelMessageFn = func(string, string, discordMessageSpec) (*discordMessage, error) {
 		t.Fatal("raw URL metadata failure notice must be a short new channel message")
 		return nil, nil
 	}
 
-	var result musicURLIngressResult
+	var result musicURLIngressAdmission
 	logs := captureBotLogsAtLevel(t, "info", func() {
 		result = b.handleMusicURLMessageIngressHandle(musicURLMessageHandle{
 			guildID:     "guild-1",
@@ -245,11 +292,12 @@ func TestMusicURLIngressCountryRestrictionNotifiesRequesterAndDeletes(t *testing
 			authorID:    "user-1",
 			content:     "https://www.youtube.com/watch?v=country-blocked",
 			messageType: discordMessageTypeDefaultRaw,
-		})
+		}, nil)
+		waitForBackgroundWork(t, b)
 	})
 
-	if !result.consumed {
-		t.Fatalf("expected failed raw URL ingress to be consumed, got %+v", result)
+	if result != musicURLIngressScheduled {
+		t.Fatalf("expected failed raw URL ingress to be scheduled, got %+v", result)
 	}
 	if deleted != "message-1" {
 		t.Fatalf("expected failed raw URL message delete, got %q", deleted)
@@ -318,7 +366,7 @@ func TestMusicURLIngressUnplayableURLNotifiesRequesterAndDeletes(t *testing.T) {
 			channelID := "music-text"
 			b := &Bot{runtime: newDiscordRuntime(&discordSession{})}
 			b.getMusicPanelConfigFn = func(string) (*models.MusicChannel, error) {
-				return &models.MusicChannel{GuildID: "guild-1", ChannelID: &channelID, Enabled: true}, nil
+				return &models.MusicChannel{GuildID: "guild-1", ChannelID: &channelID, Enabled: true, ConfigGeneration: 1}, nil
 			}
 			b.currentMusicUserVoiceChannelIDFn = func(string, string) string { return "voice-1" }
 			b.resolveMusicTrackFn = func(context.Context, musicResolveRequest) (music.Track, error) {
@@ -335,13 +383,13 @@ func TestMusicURLIngressUnplayableURLNotifiesRequesterAndDeletes(t *testing.T) {
 				return nil
 			}
 			var notice discordMessageSpec
-			session.CreateChannelMessageFn = func(gotChannelID string, spec discordMessageSpec) (*discordMessage, error) {
+			installMusicURLNoticeTestRuntime(t, b, channelID, func(gotChannelID string, spec discordMessageSpec) (*discordMessage, error) {
 				if gotChannelID != channelID {
 					t.Fatalf("%s notice channel = %q, want %q", tt.name, gotChannelID, channelID)
 				}
 				notice = spec
-				return &discordMessage{ID: "notice-" + tt.name}, nil
-			}
+				return &discordMessage{ID: snowflakeID(panelNoticeTestCreatedAt)}, nil
+			})
 
 			result := b.handleMusicURLMessageIngressHandle(musicURLMessageHandle{
 				guildID:     "guild-1",
@@ -350,10 +398,11 @@ func TestMusicURLIngressUnplayableURLNotifiesRequesterAndDeletes(t *testing.T) {
 				authorID:    "user-1",
 				content:     tt.content,
 				messageType: discordMessageTypeDefaultRaw,
-			})
+			}, nil)
+			waitForBackgroundWork(t, b)
 
-			if !result.consumed {
-				t.Fatalf("expected %s raw URL ingress to be consumed, got %+v", tt.name, result)
+			if result != musicURLIngressScheduled {
+				t.Fatalf("expected %s raw URL ingress to be scheduled, got %+v", tt.name, result)
 			}
 			if deleted != "message-1" {
 				t.Fatalf("expected %s raw URL message delete, got %q", tt.name, deleted)
@@ -386,7 +435,7 @@ func TestHandleMusicURLMessageIngressIgnoresUnknownMessageDelete(t *testing.T) {
 	}
 	b := &Bot{runtime: newDiscordRuntime(session)}
 	b.getMusicPanelConfigFn = func(string) (*models.MusicChannel, error) {
-		return &models.MusicChannel{GuildID: "guild-1", ChannelID: &channelID, Enabled: true}, nil
+		return &models.MusicChannel{GuildID: "guild-1", ChannelID: &channelID, Enabled: true, ConfigGeneration: 1}, nil
 	}
 	b.currentMusicUserVoiceChannelIDFn = func(string, string) string { return "" }
 
@@ -397,10 +446,11 @@ func TestHandleMusicURLMessageIngressIgnoresUnknownMessageDelete(t *testing.T) {
 		authorID:    "user-1",
 		content:     "https://youtu.be/track",
 		messageType: discordMessageTypeDefaultRaw,
-	})
+	}, nil)
+	waitForBackgroundWork(t, b)
 
-	if !result.consumed {
-		t.Fatalf("expected URL to remain consumed despite unknown-message delete, got %+v", result)
+	if result != musicURLIngressScheduled {
+		t.Fatalf("expected URL admission to remain scheduled despite unknown-message delete, got %+v", result)
 	}
 }
 
@@ -446,6 +496,9 @@ func TestMusicPanelNonURLTextMessageOutsideMusicChannelNoop(t *testing.T) {
 		Type:      discordMessageTypeDefaultRaw,
 	}})
 
+	waitForBackgroundWork(t, b)
+	b.musicPanelRefreshesMux.Lock()
+	defer b.musicPanelRefreshesMux.Unlock()
 	if len(b.musicPanelRefreshes) != 0 {
 		t.Fatalf("non-URL text outside the music channel scheduled music panel refresh: %+v", b.musicPanelRefreshes)
 	}
@@ -476,9 +529,10 @@ func TestMusicPanelNonURLTextMessageSchedulesRecreateInMusicChannel(t *testing.T
 		Type:      discordMessageTypeDefaultRaw,
 	}})
 
+	waitForBackgroundWork(t, b)
 	b.musicPanelRefreshesMux.Lock()
+	defer b.musicPanelRefreshesMux.Unlock()
 	refresh := b.musicPanelRefreshes["guild-1"]
-	b.musicPanelRefreshesMux.Unlock()
 	if refresh == nil || refresh.recreateToken != 1 || refresh.ordinaryToken != 0 {
 		t.Fatalf("music-channel non-URL text refresh = %+v, want one recreate", refresh)
 	}

@@ -15,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 )
@@ -27,6 +28,24 @@ const (
 	synthHeaderInitialLowEnergy   = "X-PoolBot-Initial-Low-Energy-Frames"
 	httpStatusErrorDetailMaxBytes = 240
 	httpStatusErrorCodeMaxBytes   = 64
+	synthAudioResponseMaxBytes    = 32 << 20
+	synthErrorResponseMaxBytes    = 64 << 10
+	synthStreamErrorBodyTimeout   = 5 * time.Second
+	synthCodeCapacityExhausted    = "synth_capacity_exhausted"
+	synthHeaderRetryAfter         = "Retry-After"
+	synthHeaderProvider           = "X-PoolBot-Provider"
+	synthHeaderFallbackFrom       = "X-PoolBot-Fallback-From"
+
+	synthCapacityRetryAfterDefault = time.Second
+)
+
+// SynthCapacityRetryAfterMax is the longest retry delay the client reports for a capacity-exhausted synth response.
+const SynthCapacityRetryAfterMax = 2 * time.Second
+
+// Body codes the synth service gives a synthesis that failed for one message while the service itself stays usable.
+const (
+	SynthCodeProviderUnavailable = "synth_provider_unavailable"
+	SynthCodeFailed              = "synth_failed"
 )
 
 // ErrSynthServiceNotReady reports that the synth service failed to become ready before the caller's deadline.
@@ -34,6 +53,12 @@ var ErrSynthServiceNotReady = errors.New("tts synth service not ready")
 
 // ErrSynthTransport reports a transport-level failure while exchanging a synth request.
 var ErrSynthTransport = errors.New("tts synth transport failed")
+
+// ErrSynthResponseTooLarge reports a synth audio response larger than the client accepts.
+var ErrSynthResponseTooLarge = errors.New("tts synth response exceeds size limit")
+
+// ErrSynthCapacityExhausted reports that the synth service had no free synthesis slot and asked the caller to retry shortly.
+var ErrSynthCapacityExhausted = errors.New("tts synth capacity exhausted")
 
 // HTTPClient is the minimal HTTP transport interface used by the synth client.
 type HTTPClient interface {
@@ -58,6 +83,8 @@ type SynthesizeResponse struct {
 	SidecarTranscodeMS     int64
 	FirstAudibleMS         int64
 	InitialLowEnergyFrames int64
+	Provider               string
+	FallbackFrom           string
 }
 
 // SynthesizeStreamResponse captures streaming synth metadata and the caller-owned body.
@@ -67,6 +94,8 @@ type SynthesizeStreamResponse struct {
 	SidecarTranscodeMS     int64
 	FirstAudibleMS         int64
 	InitialLowEnergyFrames int64
+	Provider               string
+	FallbackFrom           string
 }
 
 // HTTPStatusError captures non-200 responses returned by the synth HTTP API.
@@ -79,6 +108,7 @@ type HTTPStatusError struct {
 	Code                string
 	Provider            string
 	Retryable           bool
+	RetryAfter          time.Duration
 	UpstreamStatusClass string
 	ErrorClass          string
 	SafeErrorDetail     string
@@ -94,6 +124,12 @@ func (e *HTTPStatusError) Error() string {
 		return message + ": code " + code
 	}
 	return message
+}
+
+// Is reports whether the status error is the synth service's capacity-exhausted response.
+func (e *HTTPStatusError) Is(target error) bool {
+	return target == ErrSynthCapacityExhausted && e != nil &&
+		e.StatusCode == http.StatusServiceUnavailable && e.Code == synthCodeCapacityExhausted
 }
 
 // BodyCode returns the safe top-level JSON code from the response body, when present.
@@ -143,7 +179,8 @@ func safeHTTPStatusBodyCode(raw string) string {
 	case "model_rejected", "rate_limited", "sidecar_unavailable", "text_rejected", "warming",
 		"unsupported_voice", "streaming_not_supported", "ffmpeg_missing", "not_configured",
 		"provider_auth_failed", "voice_access_failed", "provider_request_rejected",
-		"provider_unavailable", "provider_invalid_response", "sidecar_contract_invalid":
+		"provider_unavailable", "provider_invalid_response", "sidecar_contract_invalid",
+		synthCodeCapacityExhausted, SynthCodeProviderUnavailable, SynthCodeFailed:
 		return code
 	default:
 		return ""
@@ -274,12 +311,61 @@ func safeStatusBody(code string) string {
 	return string(body)
 }
 
+var cartesiaSynthCapacityContract = cartesiaErrorContract{http.StatusServiceUnavailable, "synthesis capacity exhausted", "cartesia", true, "none", "capacity_exhausted"}
+
+func newCartesiaSynthCapacityError(operation string, resp *http.Response, body []byte, sidecarTranscodeMS int64) (*HTTPStatusError, bool) {
+	envelope, ok := parseCartesiaErrorEnvelope(body)
+	contract := cartesiaSynthCapacityContract
+	if !ok || envelope.Code != synthCodeCapacityExhausted || resp.StatusCode != contract.statusCode ||
+		envelope.Error != contract.error || envelope.Provider != contract.provider || envelope.Retryable != contract.retryable ||
+		envelope.UpstreamStatusClass != contract.upstreamStatusClass || envelope.ErrorClass != contract.errorClass {
+		return nil, false
+	}
+	return &HTTPStatusError{
+		Operation: operation, StatusCode: resp.StatusCode, Body: safeStatusBody(envelope.Code), SidecarTranscodeMS: sidecarTranscodeMS,
+		Code: envelope.Code, Provider: envelope.Provider, Retryable: envelope.Retryable,
+		RetryAfter:          parseSynthCapacityRetryAfter(resp.Header),
+		UpstreamStatusClass: envelope.UpstreamStatusClass, ErrorClass: envelope.ErrorClass,
+		SafeErrorDetail: envelope.ErrorDetail, cartesiaEnvelope: true,
+	}, true
+}
+
+func newSynthHTTPStatusError(operation, voiceKey string, resp *http.Response, body []byte, sidecarTranscodeMS int64) *HTTPStatusError {
+	if IsCartesiaVoice(voiceKey) {
+		if capacityErr, ok := newCartesiaSynthCapacityError(operation, resp, body, sidecarTranscodeMS); ok {
+			return capacityErr
+		}
+		return newCartesiaHTTPStatusError(operation, resp.StatusCode, body, sidecarTranscodeMS)
+	}
+	statusErr := &HTTPStatusError{Operation: operation, StatusCode: resp.StatusCode, Body: string(body), SidecarTranscodeMS: sidecarTranscodeMS}
+	if resp.StatusCode == http.StatusServiceUnavailable && statusErr.BodyCode() == synthCodeCapacityExhausted {
+		statusErr.Code = synthCodeCapacityExhausted
+		statusErr.Retryable = true
+		statusErr.RetryAfter = parseSynthCapacityRetryAfter(resp.Header)
+	}
+	return statusErr
+}
+
+func parseSynthCapacityRetryAfter(headers http.Header) time.Duration {
+	value := strings.TrimSpace(headers.Get(synthHeaderRetryAfter))
+	if value == "" || strings.Trim(value, "0123456789") != "" {
+		return synthCapacityRetryAfterDefault
+	}
+	seconds, err := strconv.ParseInt(value, 10, 64)
+	if err != nil || seconds > int64(SynthCapacityRetryAfterMax/time.Second) {
+		return SynthCapacityRetryAfterMax
+	}
+	return max(time.Duration(seconds)*time.Second, synthCapacityRetryAfterDefault)
+}
+
 // SynthClient is the bounded HTTP client used by the playback runtime.
 type SynthClient struct {
 	baseURL      string
 	synthTimeout time.Duration
 	httpClient   HTTPClient
 	pollInterval time.Duration
+
+	maxAudioResponseBytes int64
 }
 
 // NewSynthClient constructs a SynthClient for the configured synth-service base URL.
@@ -293,6 +379,8 @@ func NewSynthClient(baseURL string, synthTimeout time.Duration, httpClient HTTPC
 		synthTimeout: synthTimeout,
 		httpClient:   httpClient,
 		pollInterval: defaultReadyPollInterval,
+
+		maxAudioResponseBytes: synthAudioResponseMaxBytes,
 	}
 }
 
@@ -392,25 +480,32 @@ func (c *SynthClient) Synthesize(ctx context.Context, req SynthesizeRequest) (*S
 	}
 	defer closeResponseBody(resp.Body)
 
-	body, readErr := io.ReadAll(resp.Body)
-	if readErr != nil {
-		return nil, fmt.Errorf("read tts synth synthesis response: %w", readErr)
-	}
 	sidecarTranscodeMS := parseTimingHeaderMillis(resp.Header, synthHeaderSidecarTranscodeMS)
 	firstAudibleMS := parseTimingHeaderMillis(resp.Header, synthHeaderFirstAudibleMS)
 	initialLowEnergyFrames := parseInitialLowEnergyFramesHeader(resp.Header)
 	if resp.StatusCode != http.StatusOK {
-		if IsCartesiaVoice(req.VoiceKey) {
-			return nil, newCartesiaHTTPStatusError("synthesize", resp.StatusCode, body, sidecarTranscodeMS)
+		body, readErr := readErrorResponseBody(resp.Body)
+		if readErr != nil {
+			return nil, fmt.Errorf("%w: read tts synth synthesis response: %w", ErrSynthTransport, readErr)
 		}
-		return nil, &HTTPStatusError{Operation: "synthesize", StatusCode: resp.StatusCode, Body: string(body), SidecarTranscodeMS: sidecarTranscodeMS}
+		return nil, newSynthHTTPStatusError("synthesize", req.VoiceKey, resp, body, sidecarTranscodeMS)
+	}
+	body, readErr := readAudioResponseBody(resp.Body, c.maxAudioResponseBytes)
+	if errors.Is(readErr, ErrSynthResponseTooLarge) {
+		return nil, fmt.Errorf("read tts synth synthesis response: %w", readErr)
+	}
+	if readErr != nil {
+		return nil, fmt.Errorf("%w: read tts synth synthesis response: %w", ErrSynthTransport, readErr)
 	}
 	contentType := strings.TrimSpace(resp.Header.Get("Content-Type"))
 	if contentType == "" {
 		contentType = "audio/wav"
 	}
 
-	return &SynthesizeResponse{Audio: body, ContentType: contentType, SidecarTranscodeMS: sidecarTranscodeMS, FirstAudibleMS: firstAudibleMS, InitialLowEnergyFrames: initialLowEnergyFrames}, nil
+	return &SynthesizeResponse{
+		Audio: body, ContentType: contentType, SidecarTranscodeMS: sidecarTranscodeMS, FirstAudibleMS: firstAudibleMS, InitialLowEnergyFrames: initialLowEnergyFrames,
+		Provider: parseSynthProviderHeader(resp.Header, synthHeaderProvider), FallbackFrom: parseSynthProviderHeader(resp.Header, synthHeaderFallbackFrom),
+	}, nil
 }
 
 // SynthesizeStream sends a bounded `/synthesize-stream` request and returns the streaming response body.
@@ -487,14 +582,11 @@ func (c *SynthClient) SynthesizeStream(ctx context.Context, req SynthesizeReques
 			defer cancel()
 		}
 		defer closeResponseBody(resp.Body)
-		body, readErr := io.ReadAll(resp.Body)
+		body, readErr := readErrorResponseBodyWithDeadline(resp.Body, c.streamErrorBodyTimeout())
 		if readErr != nil {
 			return nil, fmt.Errorf("read tts synth stream response: %w", readErr)
 		}
-		if IsCartesiaVoice(req.VoiceKey) {
-			return nil, newCartesiaHTTPStatusError("synthesize-stream", resp.StatusCode, body, sidecarTranscodeMS)
-		}
-		return nil, &HTTPStatusError{Operation: "synthesize-stream", StatusCode: resp.StatusCode, Body: string(body), SidecarTranscodeMS: sidecarTranscodeMS}
+		return nil, newSynthHTTPStatusError("synthesize-stream", req.VoiceKey, resp, body, sidecarTranscodeMS)
 	}
 
 	contentType := strings.TrimSpace(resp.Header.Get("Content-Type"))
@@ -506,7 +598,10 @@ func (c *SynthClient) SynthesizeStream(ctx context.Context, req SynthesizeReques
 		body = &cancelOnCloseReadCloser{body: resp.Body, cancel: cancel}
 	}
 
-	return &SynthesizeStreamResponse{Body: body, ContentType: contentType, SidecarTranscodeMS: sidecarTranscodeMS, FirstAudibleMS: firstAudibleMS, InitialLowEnergyFrames: initialLowEnergyFrames}, nil
+	return &SynthesizeStreamResponse{
+		Body: body, ContentType: contentType, SidecarTranscodeMS: sidecarTranscodeMS, FirstAudibleMS: firstAudibleMS, InitialLowEnergyFrames: initialLowEnergyFrames,
+		Provider: parseSynthProviderHeader(resp.Header, synthHeaderProvider), FallbackFrom: parseSynthProviderHeader(resp.Header, synthHeaderFallbackFrom),
+	}, nil
 }
 
 type synthStreamResult struct {
@@ -584,10 +679,11 @@ func (c *SynthClient) checkReadyOnce(ctx context.Context, voiceKey string) (bool
 	defer closeResponseBody(resp.Body)
 
 	if resp.StatusCode == http.StatusOK {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, synthErrorResponseMaxBytes))
 		return true, nil
 	}
 
-	body, readErr := io.ReadAll(resp.Body)
+	body, readErr := readErrorResponseBody(resp.Body)
 	if readErr != nil {
 		return false, fmt.Errorf("read tts synth ready response: %w", readErr)
 	}
@@ -628,6 +724,43 @@ func (c *SynthClient) validate() error {
 		return fmt.Errorf("tts synth http client is required")
 	}
 	return nil
+}
+
+func (c *SynthClient) streamErrorBodyTimeout() time.Duration {
+	if c.synthTimeout > 0 && c.synthTimeout < synthStreamErrorBodyTimeout {
+		return c.synthTimeout
+	}
+	return synthStreamErrorBodyTimeout
+}
+
+func readAudioResponseBody(body io.Reader, maxBytes int64) ([]byte, error) {
+	audio, err := io.ReadAll(io.LimitReader(body, maxBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(audio)) > maxBytes {
+		return nil, fmt.Errorf("%w: more than %d bytes", ErrSynthResponseTooLarge, maxBytes)
+	}
+	return audio, nil
+}
+
+func readErrorResponseBody(body io.Reader) ([]byte, error) {
+	return io.ReadAll(io.LimitReader(body, synthErrorResponseMaxBytes))
+}
+
+func readErrorResponseBodyWithDeadline(body io.ReadCloser, timeout time.Duration) ([]byte, error) {
+	var deadlineExceeded atomic.Bool
+	deadline := time.AfterFunc(timeout, func() {
+		deadlineExceeded.Store(true)
+		closeResponseBody(body)
+	})
+	defer deadline.Stop()
+
+	data, err := readErrorResponseBody(body)
+	if err != nil && deadlineExceeded.Load() {
+		return nil, fmt.Errorf("%w: %w", context.DeadlineExceeded, err)
+	}
+	return data, err
 }
 
 func closeResponseBody(body io.Closer) {
@@ -681,6 +814,15 @@ func parseTimingHeaderMillis(headers http.Header, name string) int64 {
 		return 0
 	}
 	return int64(parsed / time.Millisecond)
+}
+
+func parseSynthProviderHeader(headers http.Header, name string) string {
+	switch provider := strings.ToLower(strings.TrimSpace(headers.Get(name))); provider {
+	case "edge", "gtts", "cartesia":
+		return provider
+	default:
+		return ""
+	}
 }
 
 func parseInitialLowEnergyFramesHeader(headers http.Header) int64 {

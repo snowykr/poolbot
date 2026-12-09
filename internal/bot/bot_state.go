@@ -24,6 +24,13 @@ type Bot struct {
 	cleanupTasks                     map[string]*CleanupTask
 	cleanupTaskStops                 map[string]int
 	cleanupTasksMux                  sync.RWMutex
+	cleanupTopology                  cleanupTopologyWorker
+	inactiveActivity                 *inactiveActivityFence
+	inactiveActivityQueue            inactiveActivityQueue
+	inactiveActivityRecovery         inactiveActivityRecovery
+	removeInactivePolicyIfCurrentFn  func(context.Context, models.Channel) (bool, error)
+	ensureTimerRecoveryExpiryFn      func(context.Context, *models.MessageExpiry, int, timerQueueRecoveryScope) (bool, error)
+	inactiveActivityIngressMux       sync.Mutex // Gateway source ordering only; never under cleanupTasksMux or across I/O.
 	guildTTSAccessReconciles         map[string]*guildTTSAccessReconcileState
 	guildTTSAccessReconcilesMux      sync.Mutex
 	liveTTSAccessMemberRefreshes     map[liveTTSAccessMemberRefreshKey]*liveVoiceStateHandle
@@ -80,18 +87,33 @@ type Bot struct {
 	fatalCh                          chan error
 	fatalOnce                        sync.Once
 	stopOnce                         sync.Once
+	backgroundWork                   backgroundWork
+	cleanupSetupPermissionMu         sync.Mutex
+	cleanupSetupPermissionInFlight   int
+	cleanupSetupPermissionCallers    map[string]struct{}
+	gatewayBootstrap                 gatewayBootstrapState
+	immediateCleanups                immediateCleanupFlights
+	musicGuildWork                   musicGuildWorkLanes
+	messageRouting                   messageRoutingState
 	cartesiaVoiceCommandsEnabled     bool
 	cartesiaVoiceCommandsMux         sync.RWMutex
 	expiryWorkerMux                  sync.Mutex
 	expiryWorkerStarted              bool
 	expiryWorkerID                   string
+	musicNoticeRecoveryOnce          sync.Once
+	musicNoticeIntentStoreOverride   musicNoticeIntentRepository
+	musicURLNoticeHistory            musicURLNoticeHistoryBudget
 	timezone                         *time.Location
+	startupMu                        sync.Mutex
+	startupCtx                       context.Context
 	lifecycleCtx                     context.Context
 	lifecycleCancel                  context.CancelFunc
 	commandRegistrar                 commandRegistrar
 
 	getAllEnabledChannelsFn                                  func() ([]*models.Channel, error)
 	getChannelConfigFn                                       func(guildID, channelID string) (*models.Channel, error)
+	getInactiveCleanupChannelConfigFn                        func(ctx context.Context, guildID, channelID string) (*models.Channel, error)
+	getScopedTimerChannelConfigFn                            func(ctx context.Context, guildID, channelID string) (*models.Channel, error)
 	getTTSChannelConfigFn                                    func(guildID string) (*models.TTSChannel, error)
 	getTTSUserVoiceFn                                        func(guildID, userID string) (*models.TTSUserVoice, error)
 	loadTTSChannelConfigUncachedFn                           func(guildID string) (*models.TTSChannel, error)
@@ -119,11 +141,8 @@ type Bot struct {
 	deleteTTSRoleGrantRecoveryFn                             func(guildID, userID, roleID string) error
 	deleteTTSRoleGrantReceiptFn                              func(guildID, userID, roleID string) error
 	deleteTTSRoleGrantJournalReceiptFn                       func(guildID, userID, roleID string) error
-	upsertMessageExpiryFn                                    func(expiry *models.MessageExpiry) error
-	insertMissingMessageExpiryFn                             func(expiry *models.MessageExpiry) (bool, error)
 	ensureMessageExpiryIfTimerConfigMatchesFn                func(expiry *models.MessageExpiry, expectedInterval int, expectedConfigGeneration int64) (bool, error)
 	invalidateMessageExpiriesForChannelFn                    func(guildID, channelID string) (int64, error)
-	recomputePendingMessageExpiriesForChannelFn              func(guildID, channelID string, interval time.Duration, configGeneration int64) (int64, error)
 	requeueMessageExpiriesForChannelFn                       func(guildID, channelID string, interval time.Duration, configGeneration int64) (int64, error)
 	claimDueMessageExpiriesFn                                func(ctx context.Context, workerID string) ([]*models.MessageExpiry, error)
 	authorizeClaimedMessageExpiriesForDeleteFn               func(ctx context.Context, claimed []*models.MessageExpiry) ([]*models.MessageExpiry, error)
@@ -136,19 +155,19 @@ type Bot struct {
 	getChannelFn                                             func(channelID string) (*discordChannel, error)
 	getGuildRolesFn                                          func(guildID string) ([]*discordRole, error)
 	getGuildMemberFn                                         func(guildID, userID string) (*discordMember, error)
-	startInactiveCleanupWorkerFn                             func(channel *discordChannel, interval int, lastActivity *time.Time) error
 	startInactiveCleanupRuntimeFn                            func(channel *discordChannel, interval int, lastActivity *time.Time) error
-	startTimerCleanupWorkerFn                                func(channel *discordChannel, interval int, firstSweepDelay time.Duration) error
 	launchInactiveStartupRestoreFn                           func(guildID, channelID string, interval int, lastActivity *time.Time)
 	launchTimerStartupRestoreFn                              func(guildID, channelID string, firstSweepDelay time.Duration)
 	refreshInactiveLastActivityFn                            func(guildID, channelID string, lastActivity *time.Time) error
 	updateInactiveLastActivityIfCurrentFn                    func(guildID, channelID string, lastActivity *time.Time) (*models.InactiveRearmDecision, error)
 	replaceChannelConfigFn                                   func(config *models.ChannelConfig, now time.Time) error
 	replaceTimerConfigAndRequeueMessageExpiriesFn            func(config *models.ChannelConfig) error
+	freshCleanupReactivationPermissionsFn                    func(ctx context.Context, guildID, channelID, memberID string, memberRoleIDs []string) (int64, bool, error)
+	reactivateCleanupPermissionSuspensionFn                  func(ctx context.Context, guildID, channelID string, policyRevision int64, now time.Time) (*models.Channel, error)
 	removeChannelConfigFn                                    func(guildID, channelID string) error
 	removeChannelConfigAndInvalidateMessageExpiriesFn        func(guildID, channelID string) error
 	removeChannelConfigIfMatchesFn                           func(guildID, channelID, expectedMode string, expectedInterval int, expectedLastActivity *time.Time) (bool, error)
-	removeChannelConfigIfGenerationMatchesFn                 func(guildID, channelID string, expectedConfigGeneration int64) (bool, error)
+	removeChannelConfigIfVersionMatchesFn                    func(guildID, channelID string, expectedConfigGeneration, expectedPolicyRevision int64) (bool, error)
 	removeTimerConfigIfMatchesAndInvalidateMessageExpiriesFn func(guildID, channelID string, expectedInterval int, expectedConfigGeneration int64) (bool, error)
 	fetchChannelMessagesPageTargetFn                         func(channel cleanupChannelTarget, beforeID string) ([]*discordMessage, error)
 	fetchChannelMessagesPageFn                               func(channelID, beforeID string) ([]*discordMessage, error)
@@ -163,6 +182,8 @@ type Bot struct {
 	timerNowFn                                               func() time.Time
 	cleanupNowFn                                             func() time.Time
 	cleanupWaitFn                                            func(ctx context.Context, delay time.Duration) bool
+	clearInactiveActivityIfCurrentFn                         func(ctx context.Context, expected models.Channel) (bool, error)
+	recordCleanupPermissionDenialFn                          func(ctx context.Context, guildID, channelID string, policyRevision int64, observedAttempts int, retryAt time.Time) (*models.Channel, error)
 	afterInactiveStartupDelayComputedFn                      func(taskKey string, task *CleanupTask, delay time.Duration)
 	afterInactiveStartupLookupFn                             func(guildID, channelID string, channel *discordChannel)
 	followUpWithEmbedHandleFn                                func(handle commandInteractionHandle, title, description string, color int)
@@ -173,8 +194,8 @@ type Bot struct {
 	removeMemberRoleFn                                       func(guildID, userID, roleID string) error
 	registerGlobalCommandsFn                                 func(applicationID string, commands []commandSpec) ([]registeredCommand, error)
 	probeCartesiaVoiceCommandsFn                             func(ctx context.Context) cartesiaCommandCapabilityOutcome
-	executeImmediateCleanupFn                                func(channel *discordChannel, duration *time.Duration) (int, error)
-	sessionOpenFn                                            func() error
+	executeImmediateCleanupFn                                func(ctx context.Context, channel *discordChannel, duration *time.Duration) (int, error)
+	sessionOpenFn                                            func(context.Context) error
 	sessionCloseFn                                           func() error
 	loadPersistentTTSAccessDataFn                            func() error
 	reconcileGuildTTSAccessFn                                func(guildID string, allowTrackedGrantCleanup bool) error
@@ -185,6 +206,7 @@ type Bot struct {
 	runTTSPlaybackJobFn                                      func(ctx context.Context, control *ttsSessionPlaybackControl, job *ttsIngressJob) error
 	newTTSVoiceAdapterFn                                     func() voiceAdapter
 	newMusicVoiceAdapterFn                                   func() voiceAdapter
+	musicBotVoiceChannelFn                                   func(guildID string) (channelID string, known bool)
 	newTTSSynthClientFn                                      func() ttsSynthClient
 	resolveMusicTrackFn                                      func(ctx context.Context, req musicResolveRequest) (music.Track, error)
 	searchMusicTracksFn                                      func(ctx context.Context, query string) ([]music.Track, error)
@@ -193,6 +215,7 @@ type Bot struct {
 	playMusicTrackFn                                         func(ctx context.Context, track music.Track) error
 	upsertMusicChannelIDFn                                   func(guildID, channelID string) error
 	getMusicPanelConfigFn                                    func(guildID string) (*models.MusicChannel, error)
+	getMusicPanelConfigContextFn                             func(ctx context.Context, guildID string) (*models.MusicChannel, error)
 	listAllMusicChannelConfigsFn                             func() ([]*models.MusicChannel, error)
 	storeMusicPanelMessageIDFn                               func(config *models.MusicChannel, messageID string, repostAfter *time.Time) (bool, error)
 	clearMusicPanelMessageIDFn                               func(config *models.MusicChannel, expected *string) (bool, error)

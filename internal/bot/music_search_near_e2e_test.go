@@ -5,6 +5,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -71,6 +72,7 @@ func TestMusicPanelKeywordSearchActualEnvNearE2E(t *testing.T) {
 		b.currentMusicUserVoiceChannelIDFn = func(string, string) string { return "voice-1" }
 
 		b.handleMusicPanelModalSubmit(newDisgoModalSubmitInteractionHandle(event), musicPanelModalDataFromDisgo(event))
+		waitForBackgroundWork(t, b)
 	})
 	t.Logf("captured logs:\n%s", logs)
 
@@ -88,40 +90,20 @@ func TestMusicPanelKeywordSearchActualEnvNearE2E(t *testing.T) {
 }
 
 func TestMusicSearchActualEnvProbeLoadsProxyFromDotEnv(t *testing.T) {
-	previousProxy, hadPreviousProxy := os.LookupEnv("YTDLP_PROXY")
+	t.Setenv("YTDLP_PROXY", "")
+	// godotenv will not replace a variable that is set, even if it is empty.
 	if err := os.Unsetenv("YTDLP_PROXY"); err != nil {
 		t.Fatalf("unset YTDLP_PROXY: %v", err)
 	}
-	t.Cleanup(func() {
-		if hadPreviousProxy {
-			if err := os.Setenv("YTDLP_PROXY", previousProxy); err != nil {
-				t.Fatalf("restore YTDLP_PROXY: %v", err)
-			}
-			return
-		}
-		if err := os.Unsetenv("YTDLP_PROXY"); err != nil {
-			t.Fatalf("clear YTDLP_PROXY: %v", err)
-		}
-	})
 	tempDir := t.TempDir()
-	if err := os.MkdirAll(filepath.Join(tempDir, "internal", "bot"), 0o755); err != nil {
+	packageDir := filepath.Join(tempDir, "internal", "bot")
+	if err := os.MkdirAll(packageDir, 0o755); err != nil {
 		t.Fatalf("create package dir: %v", err)
 	}
 	if err := os.WriteFile(filepath.Join(tempDir, ".env"), []byte("YTDLP_PROXY=socks5h://host.docker.internal:18081\n"), 0o600); err != nil {
 		t.Fatalf("write .env: %v", err)
 	}
-	previousDir, err := os.Getwd()
-	if err != nil {
-		t.Fatalf("get cwd: %v", err)
-	}
-	if err := os.Chdir(filepath.Join(tempDir, "internal", "bot")); err != nil {
-		t.Fatalf("chdir package dir: %v", err)
-	}
-	t.Cleanup(func() {
-		if err := os.Chdir(previousDir); err != nil {
-			t.Fatalf("restore cwd: %v", err)
-		}
-	})
+	t.Chdir(packageDir)
 
 	loadActualEnvProbeDotEnv(t)
 
@@ -131,17 +113,38 @@ func TestMusicSearchActualEnvProbeLoadsProxyFromDotEnv(t *testing.T) {
 }
 
 func TestMusicSearchActualEnvProbeDockerWrapperCarriesProxyEnvAndHostGateway(t *testing.T) {
-	wrapper := actualEnvYtDlpDockerWrapperScript()
-	for _, want := range []string{
-		"--network host",
-		"--add-host host.docker.internal:host-gateway",
-		"-e YTDLP_PROXY",
-		"--entrypoint yt-dlp",
-		"poolbot:music-runtime-qa",
-	} {
-		if !strings.Contains(wrapper, want) {
-			t.Fatalf("wrapper script %q does not contain %q", wrapper, want)
-		}
+	tempDir := t.TempDir()
+	capturePath := filepath.Join(tempDir, "docker-calls")
+	fakeDocker := `#!/bin/sh
+printf '%s\000' "$YTDLP_PROXY" "$@" >> "$POOLBOT_TEST_DOCKER_CAPTURE"
+`
+	if err := os.WriteFile(filepath.Join(tempDir, "docker"), []byte(fakeDocker), 0o755); err != nil {
+		t.Fatalf("write fake docker: %v", err)
+	}
+	const proxy = "socks5h://proxy.example.invalid:18081"
+	t.Setenv("PATH", tempDir)
+	t.Setenv("POOLBOT_TEST_DOCKER_CAPTURE", capturePath)
+	t.Setenv("YTDLP_PROXY", proxy)
+
+	installActualEnvYtDlp(t)
+	args := []string{"--dump-json", "ytsearch1:lofi hip hop & jazz", ""}
+	if output, err := exec.Command("yt-dlp", args...).CombinedOutput(); err != nil {
+		t.Fatalf("run yt-dlp wrapper: %v output=%s", err, output)
+	}
+
+	recorded, err := os.ReadFile(capturePath)
+	if err != nil {
+		t.Fatalf("read fake docker calls: %v", err)
+	}
+	got := strings.Split(strings.TrimSuffix(string(recorded), "\x00"), "\x00")
+	want := []string{
+		proxy, "image", "inspect", "poolbot:music-runtime-qa",
+		proxy, "run", "--rm", "--network", "host", "--add-host", "host.docker.internal:host-gateway",
+		"-e", "YTDLP_PROXY", "--entrypoint", "yt-dlp", "poolbot:music-runtime-qa",
+	}
+	want = append(want, args...)
+	if !slices.Equal(got, want) {
+		t.Fatalf("fake docker captured %q, want %q (ambient proxy followed by argv for each call)", got, want)
 	}
 }
 

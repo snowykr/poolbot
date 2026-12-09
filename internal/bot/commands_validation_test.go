@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	disgobot "github.com/disgoorg/disgo/bot"
 	disgocache "github.com/disgoorg/disgo/cache"
@@ -47,7 +48,7 @@ func TestParseAutoCleanupTimeTimerRange(t *testing.T) {
 		{name: "accepts minimum timer", input: "60s", wantInterval: 60},
 		{name: "accepts maximum timer", input: "10m", wantInterval: 600},
 		{name: "rejects below minimum", input: "59s", wantMessage: timerCleanupMinimumTTLMessage},
-		{name: "rejects above maximum", input: "11m", wantMessage: timerCleanupMaximumTTLMessage},
+		{name: "rejects one second above maximum", input: "601s", wantMessage: timerCleanupMaximumTTLMessage},
 	}
 
 	for _, test := range tests {
@@ -61,6 +62,59 @@ func TestParseAutoCleanupTimeTimerRange(t *testing.T) {
 			}
 			if message != test.wantMessage {
 				t.Fatalf("expected message %q, got %q", test.wantMessage, message)
+			}
+		})
+	}
+}
+
+func TestParseAutoCleanupTimeInactiveDuration(t *testing.T) {
+	tests := []struct {
+		name         string
+		input        string
+		wantInterval int
+		wantMessage  string
+	}{
+		{name: "accepts one second", input: "1초", wantInterval: 1},
+		{name: "normalizes English hours", input: " 2H ", wantInterval: 7200},
+		{name: "accepts Korean hours", input: "2시간", wantInterval: 7200},
+		{name: "accepts English days", input: "1d", wantInterval: 86400},
+		{name: "accepts Korean days", input: "1일", wantInterval: 86400},
+		{name: "rejects multiple units", input: "1h30m", wantMessage: autoCleanupInvalidTimeMessage},
+		{name: "rejects fractional hours", input: "1.5h", wantMessage: autoCleanupInvalidTimeMessage},
+		{name: "rejects zero", input: "0초", wantMessage: autoCleanupInvalidTimeMessage},
+		{name: "rejects negative minutes", input: "-1m", wantMessage: autoCleanupInvalidTimeMessage},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			interval, disable, message := parseAutoCleanupTime(CleanupModeInactive, test.input)
+			if interval != test.wantInterval || disable || message != test.wantMessage {
+				t.Fatalf("parseAutoCleanupTime(%q, %q) = (%d, %t, %q), want (%d, false, %q)", CleanupModeInactive, test.input, interval, disable, message, test.wantInterval, test.wantMessage)
+			}
+		})
+	}
+}
+
+func TestCleanupStatusDurationFormatting(t *testing.T) {
+	tests := []struct {
+		name     string
+		duration time.Duration
+		want     string
+	}{
+		{name: "seconds only", duration: 30 * time.Second, want: "30초"},
+		{name: "minutes and seconds", duration: time.Minute + 2*time.Second, want: "1분 2초"},
+		{name: "omits zero minutes", duration: 2*time.Hour + 4*time.Second, want: "2시간 4초"},
+		{name: "days with all remainders", duration: 26*time.Hour + 3*time.Minute + 4*time.Second, want: "1일 2시간 3분 4초"},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			seconds := int(test.duration / time.Second)
+			if got := formatInterval(seconds); got != test.want {
+				t.Errorf("formatInterval(%d) = %q, want %q", seconds, got, test.want)
+			}
+			if got := formatDuration(test.duration); got != test.want {
+				t.Errorf("formatDuration(%v) = %q, want %q", test.duration, got, test.want)
 			}
 		})
 	}
@@ -183,7 +237,7 @@ func TestHandleInactiveCleanupRejectsDisableTokenWithoutStoppingCleanup(t *testi
 		description = gotDescription
 	}
 
-	b.handleInactiveCleanupTargetHandle(commandInteractionHandle{}, newCleanupChannelTarget(channel), "끄기")
+	b.handleInactiveCleanupTargetHandle(t.Context(), commandInteractionHandle{}, newCleanupChannelTarget(channel), "끄기")
 
 	if removed {
 		t.Fatal("expected inactive cleanup setup not to remove config for disable token")
@@ -208,7 +262,7 @@ func TestHandleTimerCleanupRejectsDisableTokenWithoutStoppingCleanup(t *testing.
 		description = gotDescription
 	}
 
-	b.handleTimerCleanupTargetHandle(commandInteractionHandle{}, newCleanupChannelTarget(channel), "끄기")
+	b.handleTimerCleanupTargetHandle(t.Context(), commandInteractionHandle{}, newCleanupChannelTarget(channel), "끄기")
 
 	if removed {
 		t.Fatal("expected timer cleanup setup not to remove config for disable token")

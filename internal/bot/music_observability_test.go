@@ -425,13 +425,17 @@ func TestMusicURLIngressLogsSafeDiagnosticForAddFailure(t *testing.T) {
 		}
 		testRuntimeSession(b.runtime).ChannelMessageDeleteFn = func(string, string) error { return nil }
 
-		_ = b.handleMusicURLMessageIngressHandle(musicURLMessageHandle{
+		admission := b.handleMusicURLMessageIngressHandle(musicURLMessageHandle{
 			guildID:   "guild-1",
 			channelID: channelID,
 			messageID: "message-1",
 			authorID:  "user-1",
 			content:   rawQuery,
-		})
+		}, nil)
+		waitForBackgroundWork(t, b)
+		if admission != musicURLIngressScheduled {
+			t.Fatalf("URL ingress admission = %v, want scheduled", admission)
+		}
 	})
 
 	for _, want := range []string{

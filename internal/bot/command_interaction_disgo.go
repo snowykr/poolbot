@@ -58,8 +58,9 @@ func newDisgoCommandInteractionHandle(event *disgoevents.ApplicationCommandInter
 
 func buildDisgoInteractionContext(event *disgoevents.ApplicationCommandInteractionCreate) poolBotInteractionContext {
 	ctx := poolBotInteractionContext{
-		ResolvedUsers:   map[string]*commandResolvedUser{},
-		ResolvedMembers: map[string]*commandResolvedMember{},
+		ResolvedUsers:    map[string]*commandResolvedUser{},
+		ResolvedMembers:  map[string]*commandResolvedMember{},
+		ResolvedChannels: map[string]*commandResolvedChannel{},
 	}
 	if event == nil {
 		return ctx
@@ -105,6 +106,19 @@ func buildDisgoInteractionContext(event *disgoevents.ApplicationCommandInteracti
 					converted.Roles = append(converted.Roles, roleID.String())
 				}
 				ctx.ResolvedMembers[id.String()] = converted
+			}
+		}
+		for id, channel := range data.Resolved.Channels {
+			resolvedGuildID := ""
+			if channel.GuildID != 0 {
+				resolvedGuildID = channel.GuildID.String()
+			}
+			ctx.ResolvedChannels[id.String()] = &commandResolvedChannel{
+				ID:                channel.ID.String(),
+				GuildID:           resolvedGuildID,
+				Type:              discordChannelType(channel.Type),
+				MemberPermissions: int64(channel.Permissions),
+				AppPermissions:    int64(channel.AppPermissions),
 			}
 		}
 	}

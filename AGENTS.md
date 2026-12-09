@@ -19,8 +19,7 @@ poolbot/
 |-- internal/discorde2e/          # live probe runner and env-gated tests
 |-- internal/tts/                 # Go HTTP client for the TTS sidecar
 |-- services/tts-server/          # Python FastAPI synth sidecar
-|-- scripts/                      # native deps, legacy DB migration, latency gates
-|-- .sisyphus/                    # checked-in plans/evidence used by verification
+|-- scripts/                      # native deps, legacy DB migration
 |-- docker-compose.yml            # PostgreSQL + sidecar + bot runtime topology
 `-- Makefile                      # canonical local and CI command surface
 ```
@@ -36,8 +35,8 @@ poolbot/
 | TTS sidecar client | `internal/tts/synth_client.go`, `internal/tts/voice_catalog.go` | `/readyz` and `/synthesize` contract; voice keys are canonical here. |
 | Database/schema | `internal/database/`, `internal/models/` | Repository methods and model structs must evolve together. |
 | Live Discord probe | `cmd/tts-discord-e2e/`, `internal/discorde2e/` | Env-gated; `TTS_E2E_RUN_LIVE_TEST=true` is required for the Go live test. |
-| Native dependency setup | `scripts/install_libdave.sh`, `Makefile`, `Dockerfile`, `.github/workflows/ci.yml` | Tests assert this wiring. |
-| Sidecar runtime QA | `services/tts-server/`, `docker-compose.yml`, `make docker-qa` | Docker QA checks readiness tests and `ffmpeg` `libopus`. |
+| Native dependency setup | `scripts/install_libdave.sh`, `Makefile`, `Dockerfile`, `.github/workflows/ci.yml` | `cmd/poolbot/deploy_invariants_test.go` checks the cross-file pins: libdave versions, Go version, action SHAs, image digests. |
+| Sidecar runtime QA | `services/tts-server/`, `docker-compose.yml`, `make docker-qa` | Docker QA runs every sidecar `test_*.py` and checks `ffmpeg` `libopus`. |
 
 ## CODE MAP
 
@@ -55,13 +54,13 @@ poolbot/
 
 ## CONVENTIONS
 
-- Use Go 1.26.10 from `go.mod`; Go targets require CGO because `godave/libdave` is linked through `pkg-config`.
+- Use Go 1.26.11 from `go.mod`; Go targets require CGO because `godave/libdave` is linked through `pkg-config`.
 - Prefer `make` targets over ad hoc commands; CI is intentionally close to `Makefile`.
 - Keep Discord production paths on `disgo` and the SDK-neutral adapter/boundary models. `discordgo` is not part of the current runtime path.
 - User-facing Discord command names/descriptions are Korean; preserve wording unless the task is product-copy work.
 - Environment defaults live in `.env.example`; Docker overrides `TTS_SYNTH_BASE_URL` to `http://poolbot_tts:8080`.
-- Structured errors belong in `internal/errors`; use typed helpers and preserve wrapping for `errors.Is` / `errors.As`.
-- `test-flow-matrix.md` is a test-backed artifact. Update it with behavior changes covered by `internal/bot/test_flow_matrix_test.go`.
+- Runtime images run unprivileged (bot uid 1000, sidecar uid 10001) and pin the runtime base image and the uv image as `tag@sha256:<index digest>`; when bumping a tag, re-resolve the digest with `docker buildx imagetools inspect <image>:<tag>`.
+- Use typed errors where callers distinguish failure kinds, and preserve wrapping for `errors.Is` / `errors.As`.
 
 ## ANTI-PATTERNS
 
@@ -69,7 +68,6 @@ poolbot/
 - Do not treat `/healthz` and `/readyz` as interchangeable. `/healthz` is process liveness; `/readyz?voice_key=...` is capability readiness.
 - Do not run live Discord E2E by default. It needs real Discord tokens, channel IDs, database config, and sidecar URL.
 - Do not rewrite old numbered migrations for ordinary schema changes; append a migration and wire it into `Database.Migrate`.
-- Do not hand-edit generated `.sisyphus/evidence/*.json` latency artifacts unless the task is explicitly evidence maintenance.
 
 ## COMMANDS
 
@@ -82,7 +80,6 @@ make race
 make lint
 make native-deps-verify
 make migrate-legacy-db-verify
-make tts-latency-verify
 make docker-qa
 ```
 
@@ -97,7 +94,7 @@ TTS_E2E_RUN_LIVE_TEST=true go test ./internal/discorde2e -run TestRunLiveDiscord
 
 ## NOTES
 
-- `make lint` requires `golangci-lint` v2.11.3 on `PATH`; CI installs it explicitly.
-- `make tts-latency-verify` runs Python `unittest`, then a deterministic Go harness, and writes `.sisyphus/evidence` gate artifacts.
+- `make lint` requires `golangci-lint` v2.15.0 on `PATH`; CI installs the release binary after verifying its pinned SHA-256.
+- CI runs on pull requests, on pushes to `develop` and `main`, and on manual dispatch; a push to any other branch is verified only through an open PR.
 - Database migration/concurrency tests use Docker-backed PostgreSQL helpers and skip when Docker is unavailable.
 - `make docker-qa` assumes containers are already running from `make docker-up` or equivalent Compose setup.

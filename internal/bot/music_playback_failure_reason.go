@@ -58,6 +58,8 @@ func musicPlaybackFailureReasonClass(err error, _ string) string {
 	}
 
 	switch {
+	case errors.Is(err, errMusicVoiceJoin):
+		return "music_voice_connect_failure"
 	case errors.Is(err, context.DeadlineExceeded):
 		return "context_deadline_exceeded"
 	case errors.Is(err, youtube.ErrCountryRestricted):

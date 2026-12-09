@@ -7,6 +7,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	disgorest "github.com/disgoorg/disgo/rest"
 )
 
 type discordAPIErrorInfo struct {
@@ -156,4 +158,60 @@ func (i discordAPIErrorInfo) statusCodeIs(statusCode int) bool {
 
 func (i discordAPIErrorInfo) statusCodeAtLeast(statusCode int) bool {
 	return i.hasStatusCode && i.statusCode >= statusCode
+}
+
+// Only explicit interaction/webhook rejections or a missing edit target prove non-delivery.
+func discordInteractionResponseUndeliverable(err error, editsOriginalResponse bool) bool {
+	var restErr *disgorest.Error
+	if !stdErrors.As(err, &restErr) || restErr == nil || restErr.Response == nil {
+		return false
+	}
+	switch restErr.Code {
+	case disgorest.JSONErrorCodeUnknownInteraction, disgorest.JSONErrorCodeUnknownWebhook:
+		return restErr.Response.StatusCode == http.StatusNotFound
+	case disgorest.JSONErrorCodeUnknownMessage:
+		return editsOriginalResponse && restErr.Response.StatusCode == http.StatusNotFound
+	case disgorest.JSONErrorCodeInvalidWebhookToken:
+		return restErr.Response.StatusCode == http.StatusUnauthorized
+	default:
+		return false
+	}
+}
+
+type discordRequestFailure int
+
+const (
+	discordRequestFailureRetryable discordRequestFailure = iota
+	discordRequestFailureMessageGone
+	discordRequestFailureChannelGone
+	discordRequestFailureAccessDenied
+	discordRequestFailureRejected
+)
+
+func classifyDiscordRequestFailure(err error) discordRequestFailure {
+	info := classifyDiscordAPIError(err)
+	switch {
+	case info.hasCode(discordErrCodeUnknownMessage):
+		return discordRequestFailureMessageGone
+	case info.hasCode(discordErrCodeUnknownChannel):
+		return discordRequestFailureChannelGone
+	case info.hasCode(discordErrCodeMissingAccess, discordErrCodeMissingPermissions):
+		return discordRequestFailureAccessDenied
+	case !info.hasStatusCode:
+		return discordRequestFailureRetryable
+	case info.statusCodeIs(http.StatusTooManyRequests), info.statusCodeIs(http.StatusRequestTimeout), info.statusCodeAtLeast(http.StatusInternalServerError):
+		return discordRequestFailureRetryable
+	case !info.hasAPICode && info.statusCodeIs(http.StatusNotFound):
+		return discordRequestFailureChannelGone
+	case !info.hasAPICode && info.statusCodeIs(http.StatusForbidden):
+		return discordRequestFailureAccessDenied
+	case info.statusCodeAtLeast(http.StatusBadRequest):
+		return discordRequestFailureRejected
+	default:
+		return discordRequestFailureRetryable
+	}
+}
+
+func (f discordRequestFailure) channelUnusable() bool {
+	return f == discordRequestFailureChannelGone || f == discordRequestFailureAccessDenied
 }

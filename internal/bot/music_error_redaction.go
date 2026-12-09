@@ -33,6 +33,8 @@ func classifyMusicCommandErrorForLog(err error) string {
 	switch {
 	case err == nil:
 		return ""
+	case stdErrors.Is(err, music.ErrStopInProgress):
+		return "music_stop_in_progress"
 	case stdErrors.Is(err, context.Canceled):
 		return "context_canceled"
 	case stdErrors.Is(err, context.DeadlineExceeded):

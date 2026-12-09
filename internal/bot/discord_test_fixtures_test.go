@@ -2,6 +2,7 @@ package bot
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -255,13 +256,13 @@ func (r *discordSessionRuntime) Session() *discordSession {
 	}
 	return r.session
 }
-func (r *discordSessionRuntime) Open() error {
+func (r *discordSessionRuntime) Open(context.Context) error {
 	if r == nil || r.session == nil {
 		return fmt.Errorf("discord test runtime is unavailable")
 	}
 	return r.session.Open()
 }
-func (r *discordSessionRuntime) Close() error {
+func (r *discordSessionRuntime) Close(context.Context) error {
 	if r == nil || r.session == nil {
 		return nil
 	}
@@ -305,6 +306,161 @@ func (r *discordSessionRuntime) ChannelMessageDelete(channelID, messageID string
 }
 func (r *discordSessionRuntime) ChannelMessagesBulkDelete(channelID string, messageIDs []string) error {
 	return r.session.ChannelMessagesBulkDelete(channelID, messageIDs)
+}
+
+func newDiscordState() *discordState { return &discordState{} }
+
+type discordState struct {
+	User     *discordUser
+	Guilds   []*discordGuild
+	Channels []*discordChannel
+	Ready    discordReady
+}
+
+func (s *discordState) Guild(guildID string) (*discordGuild, error) {
+	if s == nil {
+		return nil, errDiscordStateNotFound
+	}
+	for _, guild := range s.Guilds {
+		if guild != nil && guild.ID == guildID {
+			return guild, nil
+		}
+	}
+	return nil, errDiscordStateNotFound
+}
+
+func (s *discordState) Member(guildID, userID string) (*discordMember, error) {
+	guild, err := s.Guild(guildID)
+	if err != nil {
+		return nil, err
+	}
+	for _, member := range guild.Members {
+		if member != nil && member.User != nil && member.User.ID == userID {
+			return member, nil
+		}
+	}
+	return nil, errDiscordStateNotFound
+}
+
+func (s *discordState) MemberAdd(member *discordMember) error {
+	if s == nil || member == nil || member.User == nil {
+		return errDiscordStateNotFound
+	}
+	guild, err := s.Guild(member.GuildID)
+	if err != nil {
+		guild = &discordGuild{ID: member.GuildID}
+		if addErr := s.GuildAdd(guild); addErr != nil {
+			return addErr
+		}
+	}
+	for index, existing := range guild.Members {
+		if existing != nil && existing.User != nil && existing.User.ID == member.User.ID {
+			guild.Members[index] = member
+			return nil
+		}
+	}
+	guild.Members = append(guild.Members, member)
+	return nil
+}
+
+func (s *discordState) GuildAdd(guild *discordGuild) error {
+	if s == nil || guild == nil {
+		return errDiscordStateNotFound
+	}
+	for index, existing := range s.Guilds {
+		if existing != nil && existing.ID == guild.ID {
+			if len(guild.Members) == 0 {
+				guild.Members = existing.Members
+			}
+			if len(guild.Roles) == 0 {
+				guild.Roles = existing.Roles
+			}
+			if len(guild.Channels) == 0 {
+				guild.Channels = existing.Channels
+			}
+			if guild.OwnerID == "" {
+				guild.OwnerID = existing.OwnerID
+			}
+			if guild.Name == "" {
+				guild.Name = existing.Name
+			}
+			s.Guilds[index] = guild
+			return nil
+		}
+	}
+	s.Guilds = append(s.Guilds, guild)
+	return nil
+}
+
+func (s *discordState) Role(guildID, roleID string) (*discordRole, error) {
+	guild, err := s.Guild(guildID)
+	if err != nil {
+		return nil, err
+	}
+	for _, role := range guild.Roles {
+		if role != nil && role.ID == roleID {
+			return role, nil
+		}
+	}
+	return nil, errDiscordStateNotFound
+}
+
+func (s *discordState) Channel(channelID string) (*discordChannel, error) {
+	if s == nil {
+		return nil, errDiscordStateNotFound
+	}
+	for _, channel := range s.Channels {
+		if channel != nil && channel.ID == channelID {
+			return channel, nil
+		}
+	}
+	for _, guild := range s.Guilds {
+		if guild == nil {
+			continue
+		}
+		for _, channel := range guild.Channels {
+			if channel != nil && channel.ID == channelID {
+				return channel, nil
+			}
+		}
+	}
+	return nil, errDiscordStateNotFound
+}
+
+func (s *discordState) UserChannelPermissions(userID, channelID string) (int64, error) {
+	channel, err := s.Channel(channelID)
+	if err != nil {
+		return 0, err
+	}
+	guild, err := s.Guild(channel.GuildID)
+	if err != nil {
+		return 0, err
+	}
+	if guild.OwnerID == userID {
+		return discordPermissionAdministrator, nil
+	}
+	rolesByID := make(map[string]*discordRole, len(guild.Roles))
+	for _, role := range guild.Roles {
+		if role != nil {
+			rolesByID[role.ID] = role
+		}
+	}
+	var permissions int64
+	if everyone := rolesByID[guild.ID]; everyone != nil {
+		permissions |= everyone.Permissions
+	}
+	for _, member := range guild.Members {
+		if member == nil || member.User == nil || member.User.ID != userID {
+			continue
+		}
+		for _, roleID := range member.Roles {
+			if role := rolesByID[roleID]; role != nil {
+				permissions |= role.Permissions
+			}
+		}
+		return permissions, nil
+	}
+	return permissions, nil
 }
 
 type discordSessionStateCache struct{ session *discordSession }
@@ -404,4 +560,114 @@ func (e *discordRESTError) Error() string {
 		return e.Response.Status
 	}
 	return "discord REST error"
+}
+
+const (
+	discordApplicationCommandOptionString  discordApplicationCommandOptionType = 3
+	discordApplicationCommandOptionUser    discordApplicationCommandOptionType = 6
+	discordApplicationCommandOptionChannel discordApplicationCommandOptionType = 7
+	discordApplicationCommandOptionRole    discordApplicationCommandOptionType = 8
+)
+
+type discordApplicationCommand struct {
+	ID          string                             `json:"id"`
+	Name        string                             `json:"name"`
+	Description string                             `json:"description"`
+	Options     []*discordApplicationCommandOption `json:"options"`
+}
+
+type discordApplicationCommandOption struct {
+	Type         discordApplicationCommandOptionType      `json:"type"`
+	Name         string                                   `json:"name"`
+	Description  string                                   `json:"description"`
+	Required     bool                                     `json:"required"`
+	Choices      []*discordApplicationCommandOptionChoice `json:"choices"`
+	ChannelTypes []discordChannelType                     `json:"channel_types"`
+	Options      []*discordApplicationCommandOption       `json:"options"`
+}
+
+type discordApplicationCommandOptionChoice struct {
+	Name  string `json:"name"`
+	Value string `json:"value"`
+}
+
+var commands = buildDiscordApplicationCommands(commandDefinitions)
+
+func buildDiscordApplicationCommands(specs []commandSpec) []*discordApplicationCommand {
+	commands := make([]*discordApplicationCommand, 0, len(specs))
+	for _, spec := range specs {
+		commands = append(commands, &discordApplicationCommand{Name: spec.Name, Description: spec.Description, Options: buildDiscordCommandOptions(spec.Options)})
+	}
+	return commands
+}
+
+func buildDiscordCommandOptions(specs []commandOptionSpec) []*discordApplicationCommandOption {
+	options := make([]*discordApplicationCommandOption, 0, len(specs))
+	for _, spec := range specs {
+		options = append(options, &discordApplicationCommandOption{Type: discordCommandOptionType(spec.Type), Name: spec.Name, Description: spec.Description, Required: spec.Required, Choices: buildDiscordOptionChoices(spec.Choices), ChannelTypes: buildDiscordChannelTypes(spec.ChannelTypes), Options: buildDiscordCommandOptions(spec.Options)})
+	}
+	return options
+}
+
+func buildDiscordOptionChoices(specs []commandOptionChoiceSpec) []*discordApplicationCommandOptionChoice {
+	choices := make([]*discordApplicationCommandOptionChoice, 0, len(specs))
+	for _, spec := range specs {
+		choices = append(choices, &discordApplicationCommandOptionChoice{Name: spec.Name, Value: spec.Value})
+	}
+	return choices
+}
+
+func buildDiscordChannelTypes(specs []commandChannelType) []discordChannelType {
+	channelTypes := make([]discordChannelType, 0, len(specs))
+	for _, spec := range specs {
+		switch spec {
+		case commandChannelTypeGuildText:
+			channelTypes = append(channelTypes, discordChannelTypeGuildText)
+		default:
+			panic("unsupported discord channel type: " + string(spec))
+		}
+	}
+	return channelTypes
+}
+
+func discordCommandOptionType(optionType commandOptionType) discordApplicationCommandOptionType {
+	switch optionType {
+	case commandOptionTypeSubCommand:
+		return discordApplicationCommandOptionSubCommand
+	case commandOptionTypeSubCommandGroup:
+		return discordApplicationCommandOptionSubCommandGroup
+	case commandOptionTypeString:
+		return discordApplicationCommandOptionString
+	case commandOptionTypeUser:
+		return discordApplicationCommandOptionUser
+	case commandOptionTypeChannel:
+		return discordApplicationCommandOptionChannel
+	case commandOptionTypeRole:
+		return discordApplicationCommandOptionRole
+	default:
+		panic("unsupported discord command option type: " + string(optionType))
+	}
+}
+
+type discordVoiceConnection struct {
+	GuildID      string
+	ChannelID    string
+	OpusSend     chan []byte
+	Ready        bool
+	SpeakingFn   func(bool) error
+	DisconnectFn func() error
+}
+
+func (v *discordVoiceConnection) Speaking(state bool) error {
+	if v != nil && v.SpeakingFn != nil {
+		return v.SpeakingFn(state)
+	}
+	return nil
+}
+
+func (v *discordVoiceConnection) Disconnect() error {
+	if v != nil && v.DisconnectFn != nil {
+		return v.DisconnectFn()
+	}
+	return nil
 }

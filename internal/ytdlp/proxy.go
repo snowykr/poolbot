@@ -3,11 +3,9 @@ package ytdlp
 import (
 	"errors"
 	"fmt"
-	"net/http"
 	"net/url"
 	"os"
 	"strings"
-	"time"
 )
 
 const proxyEnvKey = "YTDLP_PROXY"
@@ -53,40 +51,6 @@ func AppendProxyArgs(args []string) ([]string, error) {
 	proxyArgs = append(proxyArgs, "--proxy", proxy)
 	proxyArgs = append(proxyArgs, args...)
 	return proxyArgs, nil
-}
-
-// HTTPClientFromEnv creates an HTTP client that follows the supported proxy setting.
-func HTTPClientFromEnv(timeout time.Duration) (*http.Client, error) {
-	proxy, err := ProxyURLFromEnv()
-	if err != nil {
-		return nil, err
-	}
-
-	transport := http.DefaultTransport.(*http.Transport).Clone()
-	if proxy != "" {
-		proxyURL, parseErr := url.Parse(proxy)
-		if parseErr != nil {
-			return nil, fmt.Errorf("%w: %v", ErrInvalidProxyURL, parseErr)
-		}
-		if !isSupportedHTTPProxyScheme(proxyURL.Scheme) {
-			return nil, fmt.Errorf("%w: unsupported HTTP proxy scheme %q", ErrInvalidProxyURL, proxyURL.Scheme)
-		}
-		transport.Proxy = http.ProxyURL(proxyURL)
-	}
-
-	return &http.Client{
-		Timeout:   timeout,
-		Transport: transport,
-	}, nil
-}
-
-func isSupportedHTTPProxyScheme(scheme string) bool {
-	switch strings.ToLower(scheme) {
-	case "http", "https", "socks5", "socks5h":
-		return true
-	default:
-		return false
-	}
 }
 
 func isSupportedProxyScheme(scheme string) bool {

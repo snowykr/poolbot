@@ -17,7 +17,7 @@ services:
       interval: 10s
       timeout: 5s
       retries: 5
-      start_period: 10s
+      start_period: 60s
 
   poolbot_tts:
     build:
@@ -29,6 +29,10 @@ services:
       - TZ=Asia/Seoul
       - LOG_LEVEL=${TTS_SERVER_LOG_LEVEL:-info}
       - TTS_SERVER_ACCESS_LOG=${TTS_SERVER_ACCESS_LOG:-false}
+      - TTS_SERVER_SYNTH_MAX_CONCURRENCY=${TTS_SERVER_SYNTH_MAX_CONCURRENCY:-8}
+      - TTS_SERVER_SYNTH_SLOT_WAIT_SECONDS=${TTS_SERVER_SYNTH_SLOT_WAIT_SECONDS:-3}
+      - TTS_SERVER_SYNTH_BUDGET_SECONDS=${TTS_SERVER_SYNTH_BUDGET_SECONDS:-20}
+      - TTS_SERVER_EDGE_PROVIDER_TIMEOUT_SECONDS=${TTS_SERVER_EDGE_PROVIDER_TIMEOUT_SECONDS:-10}
       - CARTESIA_API_KEY=${CARTESIA_API_KEY:-}
     networks:
       - poolbot_network
@@ -37,7 +41,7 @@ services:
       interval: 10s
       timeout: 5s
       retries: 5
-      start_period: 10s
+      start_period: 60s
 
   poolbot:
     build:
@@ -51,10 +55,18 @@ services:
       poolbot_tts:
         condition: service_healthy
     volumes:
-      - ./logs:/app/logs
+      # Pre-provision this real directory: UID 1000 owns it; no group/other writes.
+      # Preserve its .cleanup-topology pending-removal journal on recreation.
+      - type: bind
+        source: ./logs
+        target: /app/logs
+        bind:
+          create_host_path: false
     env_file:
       - .env
     environment:
+      # Keep the root .env for bot tokens, but never forward the Cartesia credential.
+      - CARTESIA_API_KEY=
       - TZ=${TZ:-Asia/Seoul}
       - DATABASE_HOST=poolbot_postgresql
       - DATABASE_PORT=${DATABASE_PORT:-5432}
@@ -83,14 +95,8 @@ services:
     networks:
       - poolbot_network
     working_dir: /app
-    stdin_open: true
-    tty: true
-    # healthcheck:
-      # test: ["CMD", "pgrep", "-f", "poolbot"]
-      # interval: 30s
-      # timeout: 10s
-      # retries: 3
-      # start_period: 10s
+    init: true
+    stop_grace_period: 20s
 
 networks:
   poolbot_network:

@@ -6,561 +6,486 @@ import (
 	"errors"
 	"fmt"
 	"os/exec"
-	"regexp"
+	"reflect"
+	"slices"
+	"strconv"
 	"strings"
 	"testing"
+
+	"poolbot/internal/ytdlp"
 )
 
-func TestResolveMetadataRejectsNonYouTubeURLs(t *testing.T) {
-	_, err := ResolveMetadata(context.Background(), "https://example.com/watch?v=1", MetadataCommand{
-		CommandContext: metadataCommandOutput(`{"webpage_url":"https://www.youtube.com/watch?v=ok","title":"ok"}`),
-	})
-	if !errors.Is(err, ErrUnsupportedURL) {
-		t.Fatalf("ResolveMetadata error = %v, want ErrUnsupportedURL", err)
-	}
+type fakeYtDlp struct {
+	stdout   string
+	stderr   string
+	exitCode int
+	calls    [][]string
 }
 
-func TestResolveMetadataRejectsPrivateOrLocalURLHosts(t *testing.T) {
-	tests := []string{
-		"http://127.0.0.1/watch?v=1",
-		"http://localhost/watch?v=1",
-		"http://169.254.169.254/latest/meta-data",
+func (f *fakeYtDlp) command() MetadataCommand {
+	return MetadataCommand{CommandContext: func(ctx context.Context, name string, args ...string) *exec.Cmd {
+		f.calls = append(f.calls, append([]string{name}, args...))
+		script := `printf '%s' "$1"; printf '%s' "$2" >&2; exit "$3"`
+		return exec.CommandContext(ctx, "/bin/sh", "-c", script, "sh", f.stdout, f.stderr, strconv.Itoa(f.exitCode))
+	}}
+}
+
+func videoPayload(url, title string) string {
+	return fmt.Sprintf(`{"webpage_url":%q,"title":%q}`, url, title)
+}
+
+func TestResolveMetadataRejectsURLsBeforeYtDlp(t *testing.T) {
+	tests := []struct {
+		url  string
+		want error
+	}{
+		{url: "https://example.com/watch?v=1", want: ErrUnsupportedURL},
+		{url: "https://youtube.com.evil.example/watch?v=1", want: ErrUnsupportedURL},
+		{url: "http://127.0.0.1/watch?v=1", want: ErrUnsupportedURL},
+		{url: "http://localhost/watch?v=1", want: ErrUnsupportedURL},
+		{url: "http://169.254.169.254/latest/meta-data", want: ErrUnsupportedURL},
+		{url: "https://www.youtube.com/@channel/videos", want: ErrUnsupportedURL},
+		{url: "https://www.youtube.com/@channel", want: ErrUnsupportedURL},
+		{url: "https://www.youtube.com/channel/UCuAXFkgsw1L7xaCfnd5JJOw", want: ErrUnsupportedURL},
+		{url: "https://www.youtube.com/c/channel/streams", want: ErrUnsupportedURL},
+		{url: "https://www.youtube.com/user/channel", want: ErrUnsupportedURL},
+		{url: "https://www.youtube.com/results?search_query=lofi", want: ErrUnsupportedURL},
+		{url: "https://www.youtube.com/feed/trending", want: ErrUnsupportedURL},
+		{url: "https://www.youtube.com/hashtag/lofi", want: ErrUnsupportedURL},
+		{url: "https://www.youtube.com/watch", want: ErrUnsupportedURL},
+		{url: "https://www.youtube.com/watch?v=%20", want: ErrUnsupportedURL},
+		{url: "https://www.youtube.com/shorts", want: ErrUnsupportedURL},
+		{url: "https://www.youtube.com/shorts/a/b", want: ErrUnsupportedURL},
+		{url: "https://www.youtube.com/", want: ErrUnsupportedURL},
+		{url: "https://youtu.be/", want: ErrUnsupportedURL},
+		{url: "https://youtu.be/a/b", want: ErrUnsupportedURL},
+		{url: "https://music.youtube.com/playlist?list=PLFgquLnL59alCl_2TQvOiD5Vgm1hCaGSI", want: ErrPlaylistURLUnsupported},
+		{url: "https://www.youtube.com/watch?list=PLFgquLnL59alCl_2TQvOiD5Vgm1hCaGSI", want: ErrPlaylistURLUnsupported},
+		{url: "https://www.youtube.com/@channel?list=PLFgquLnL59alCl_2TQvOiD5Vgm1hCaGSI", want: ErrPlaylistURLUnsupported},
+		{url: "https://www.youtube.com/embed/videoseries?list=PLFgquLnL59alCl_2TQvOiD5Vgm1hCaGSI", want: ErrPlaylistURLUnsupported},
 	}
-	for _, query := range tests {
-		t.Run(query, func(t *testing.T) {
-			_, err := ResolveMetadata(context.Background(), query, MetadataCommand{
-				CommandContext: metadataCommandOutput(`{"webpage_url":"https://www.youtube.com/watch?v=ok","title":"ok"}`),
-			})
-			if !errors.Is(err, ErrUnsupportedURL) {
-				t.Fatalf("ResolveMetadata error = %v, want ErrUnsupportedURL", err)
+
+	for _, tt := range tests {
+		t.Run(tt.url, func(t *testing.T) {
+			fake := &fakeYtDlp{stdout: videoPayload(testVideoURL, "unexpected")}
+
+			_, err := ResolveMetadata(context.Background(), tt.url, fake.command())
+
+			if !errors.Is(err, tt.want) {
+				t.Fatalf("ResolveMetadata error = %v, want %v", err, tt.want)
+			}
+			if len(fake.calls) != 0 {
+				t.Fatalf("yt-dlp ran for a rejected URL: %q", fake.calls)
 			}
 		})
 	}
 }
 
-func TestResolveMetadataRejectsResolvedNonYouTubeURL(t *testing.T) {
-	_, err := ResolveMetadata(context.Background(), "lofi", MetadataCommand{
-		CommandContext: metadataCommandOutput(`{"webpage_url":"https://example.com/watch?v=bad","title":"bad"}`),
-	})
-	if !errors.Is(err, ErrUnsupportedURL) {
-		t.Fatalf("ResolveMetadata error = %v, want ErrUnsupportedURL", err)
-	}
-}
-
-func TestResolveMetadataRejectsPlaylistURLBeforeYtDlp(t *testing.T) {
-	called := false
-	_, err := ResolveMetadata(context.Background(), "https://music.youtube.com/playlist?list=PLFgquLnL59alCl_2TQvOiD5Vgm1hCaGSI", MetadataCommand{
-		CommandContext: func(ctx context.Context, name string, args ...string) *exec.Cmd {
-			called = true
-			return metadataCommandOutput(`{"webpage_url":"https://www.youtube.com/watch?v=unexpected","title":"unexpected"}`)(ctx, name, args...)
-		},
-	})
-	if !errors.Is(err, ErrPlaylistURLUnsupported) {
-		t.Fatalf("ResolveMetadata error = %v, want ErrPlaylistURLUnsupported", err)
-	}
-	if called {
-		t.Fatal("playlist URL should be rejected before running yt-dlp")
-	}
-}
-
-func TestResolveMetadataAcceptsYoutuBeVideoWithPlaylistContext(t *testing.T) {
-	called := false
-	metadata, err := ResolveMetadata(context.Background(), "https://youtu.be/dQw4w9WgXcQ?list=PLFgquLnL59alCl_2TQvOiD5Vgm1hCaGSI", MetadataCommand{
-		CommandContext: func(ctx context.Context, name string, args ...string) *exec.Cmd {
-			called = true
-			return metadataCommandOutput(`{"webpage_url":"https://youtu.be/dQw4w9WgXcQ","title":"ok"}`)(ctx, name, args...)
-		},
-	})
-	if err != nil {
-		t.Fatalf("ResolveMetadata returned error: %v", err)
-	}
-	if !called {
-		t.Fatal("youtu.be video URL with playlist context should still resolve through yt-dlp")
-	}
-	if metadata.URL != "https://youtu.be/dQw4w9WgXcQ" {
-		t.Fatalf("metadata URL = %q", metadata.URL)
-	}
-}
-
-func TestResolveMetadataAcceptsSingleVideoPathsWithPlaylistContext(t *testing.T) {
-	tests := []string{
-		"https://www.youtube.com/shorts/dQw4w9WgXcQ?list=PLFgquLnL59alCl_2TQvOiD5Vgm1hCaGSI",
-		"https://www.youtube.com/live/dQw4w9WgXcQ?list=PLFgquLnL59alCl_2TQvOiD5Vgm1hCaGSI",
-		"https://www.youtube.com/embed/dQw4w9WgXcQ?list=PLFgquLnL59alCl_2TQvOiD5Vgm1hCaGSI",
-		"https://www.youtube.com/v/dQw4w9WgXcQ?list=PLFgquLnL59alCl_2TQvOiD5Vgm1hCaGSI",
+func TestResolveMetadataPassesSingleVideoURLsAndSearchesToYtDlp(t *testing.T) {
+	tests := []struct {
+		query  string
+		target string
+	}{
+		{query: testVideoURL},
+		{query: "https://www.youtube.com/watch?v=dQw4w9WgXcQ&list=PLFgquLnL59alCl_2TQvOiD5Vgm1hCaGSI"},
+		{query: "https://m.youtube.com/watch?v=dQw4w9WgXcQ"},
+		{query: "https://music.youtube.com/watch?v=dQw4w9WgXcQ"},
+		{query: "https://WWW.YOUTUBE.COM./watch?v=dQw4w9WgXcQ"},
+		{query: "https://youtu.be/dQw4w9WgXcQ"},
+		{query: "https://youtu.be/dQw4w9WgXcQ?list=PLFgquLnL59alCl_2TQvOiD5Vgm1hCaGSI"},
+		{query: "https://www.youtube.com/shorts/dQw4w9WgXcQ?list=PLFgquLnL59alCl_2TQvOiD5Vgm1hCaGSI"},
+		{query: "https://www.youtube.com/live/dQw4w9WgXcQ?list=PLFgquLnL59alCl_2TQvOiD5Vgm1hCaGSI"},
+		{query: "https://www.youtube.com/embed/dQw4w9WgXcQ?list=PLFgquLnL59alCl_2TQvOiD5Vgm1hCaGSI"},
+		{query: "https://www.youtube-nocookie.com/embed/dQw4w9WgXcQ"},
+		{query: "https://www.youtube.com/v/dQw4w9WgXcQ?list=PLFgquLnL59alCl_2TQvOiD5Vgm1hCaGSI"},
+		{query: "https://www.youtube.com/clip/UgkxU2HSeGL_NvmDJ-nQJrlLwllwMDBdGZFs"},
+		{query: "https://youtube.com/clip/UgkxU2HSeGL_NvmDJ-nQJrlLwllwMDBdGZFs?si=share"},
+		{query: "  lofi beats  ", target: "ytsearch1:lofi beats"},
+		{query: "file:///etc/passwd", target: "ytsearch1:file:///etc/passwd"},
 	}
 
-	for _, query := range tests {
-		t.Run(query, func(t *testing.T) {
-			called := false
-			_, err := ResolveMetadata(context.Background(), query, MetadataCommand{
-				CommandContext: func(ctx context.Context, name string, args ...string) *exec.Cmd {
-					called = true
-					return metadataCommandOutput(`{"webpage_url":"https://www.youtube.com/watch?v=dQw4w9WgXcQ","title":"ok"}`)(ctx, name, args...)
-				},
-			})
+	for _, tt := range tests {
+		t.Run(tt.query, func(t *testing.T) {
+			t.Setenv("YTDLP_PROXY", "")
+			target := tt.target
+			if target == "" {
+				target = tt.query
+			}
+			wantArgs, err := BuildMetadataArgs(target)
 			if err != nil {
+				t.Fatalf("BuildMetadataArgs returned error: %v", err)
+			}
+			fake := &fakeYtDlp{stdout: videoPayload(testVideoURL, "ok")}
+
+			if _, err := ResolveMetadata(context.Background(), tt.query, fake.command()); err != nil {
 				t.Fatalf("ResolveMetadata returned error: %v", err)
 			}
-			if !called {
-				t.Fatal("single-video URL with playlist context should still resolve through yt-dlp")
+
+			want := [][]string{append([]string{"yt-dlp"}, wantArgs...)}
+			if !reflect.DeepEqual(fake.calls, want) {
+				t.Fatalf("yt-dlp calls = %q, want %q", fake.calls, want)
 			}
 		})
 	}
 }
 
-func TestResolveMetadataRejectsNonVideoPathWithPlaylistContext(t *testing.T) {
-	tests := []string{
-		"https://www.youtube.com/@channel?list=PLFgquLnL59alCl_2TQvOiD5Vgm1hCaGSI",
-		"https://www.youtube.com/embed/videoseries?list=PLFgquLnL59alCl_2TQvOiD5Vgm1hCaGSI",
+func TestResolveMetadataMapsPayload(t *testing.T) {
+	tests := []struct {
+		name    string
+		payload string
+		want    Metadata
+	}{
+		{
+			name:    "preferred fields are trimmed",
+			payload: `{"webpage_url":" https://www.youtube.com/watch?v=a ","original_url":"https://youtu.be/b","url":"https://youtu.be/c","title":" Song ","duration_string":"3:05","duration":185,"thumbnail":"https://i.ytimg.com/a.jpg","thumbnails":[{"url":"https://i.ytimg.com/other.jpg"}],"uploader":" Artist "}`,
+			want:    Metadata{URL: "https://www.youtube.com/watch?v=a", Title: "Song", Duration: "3:05", Thumbnail: "https://i.ytimg.com/a.jpg", Uploader: "Artist"},
+		},
+		{
+			name:    "original URL, fractional seconds and first non-empty thumbnail",
+			payload: `{"original_url":"https://youtu.be/b","url":"https://youtu.be/c","title":"b","duration":245.9,"thumbnails":[{"url":" "},{"url":"https://i.ytimg.com/b.jpg"}]}`,
+			want:    Metadata{URL: "https://youtu.be/b", Title: "b", Duration: "245", Thumbnail: "https://i.ytimg.com/b.jpg"},
+		},
+		{
+			name:    "flat URL, string seconds and URL as missing title",
+			payload: `{"url":"https://youtu.be/c","duration":" 300 "}`,
+			want:    Metadata{URL: "https://youtu.be/c", Title: "https://youtu.be/c", Duration: "300"},
+		},
+		{
+			name:    "zero duration is unknown",
+			payload: `{"url":"https://youtu.be/c","title":"c","duration":0}`,
+			want:    Metadata{URL: "https://youtu.be/c", Title: "c"},
+		},
+		{
+			name:    "is_live flag",
+			payload: `{"url":"https://youtu.be/c","title":"c","is_live":true}`,
+			want:    Metadata{URL: "https://youtu.be/c", Title: "c", IsLive: true},
+		},
+		{
+			name:    "live now",
+			payload: `{"url":"https://youtu.be/c","title":"c","live_status":" IS_LIVE "}`,
+			want:    Metadata{URL: "https://youtu.be/c", Title: "c", IsLive: true},
+		},
+		{
+			name:    "upcoming",
+			payload: `{"url":"https://youtu.be/c","title":"c","live_status":"is_upcoming"}`,
+			want:    Metadata{URL: "https://youtu.be/c", Title: "c", IsLive: true},
+		},
+		{
+			name:    "still processing after a live stream",
+			payload: `{"url":"https://youtu.be/c","title":"c","live_status":"post_live"}`,
+			want:    Metadata{URL: "https://youtu.be/c", Title: "c", IsLive: true},
+		},
+		{
+			name:    "finished live stream is a normal video",
+			payload: `{"url":"https://youtu.be/c","title":"c","live_status":"was_live"}`,
+			want:    Metadata{URL: "https://youtu.be/c", Title: "c"},
+		},
 	}
 
-	for _, query := range tests {
-		t.Run(query, func(t *testing.T) {
-			called := false
-			_, err := ResolveMetadata(context.Background(), query, MetadataCommand{
-				CommandContext: func(ctx context.Context, name string, args ...string) *exec.Cmd {
-					called = true
-					return metadataCommandOutput(`{"webpage_url":"https://www.youtube.com/watch?v=unexpected","title":"unexpected"}`)(ctx, name, args...)
-				},
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			fake := &fakeYtDlp{stdout: tt.payload}
+
+			got, err := ResolveMetadata(context.Background(), "lofi", fake.command())
+
+			if err != nil || got != tt.want {
+				t.Fatalf("ResolveMetadata = %+v, %v\nwant %+v", got, err, tt.want)
+			}
+		})
+	}
+}
+
+func TestResolveMetadataRejectsUnusablePayloads(t *testing.T) {
+	tests := []struct {
+		name    string
+		payload string
+		wantErr error
+	}{
+		{name: "not JSON", payload: "not json"},
+		{name: "missing URL", payload: `{"title":"no url"}`},
+		{name: "non-YouTube URL", payload: videoPayload("https://example.com/watch?v=bad", "bad"), wantErr: ErrUnsupportedURL},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			fake := &fakeYtDlp{stdout: tt.payload}
+
+			_, err := ResolveMetadata(context.Background(), "lofi", fake.command())
+
+			if err == nil || tt.wantErr != nil && !errors.Is(err, tt.wantErr) {
+				t.Fatalf("ResolveMetadata error = %v, want an error matching %v", err, tt.wantErr)
+			}
+		})
+	}
+}
+
+func TestSearchMetadataWithStats(t *testing.T) {
+	one := `{"webpage_url":"https://www.youtube.com/watch?v=one","title":"one","duration":185,"thumbnail":"https://i.ytimg.com/one.jpg","uploader":"Artist"}`
+	two := `{"url":"https://youtu.be/two","title":"two","live_status":"is_live"}`
+	bad := videoPayload("https://example.com/watch?v=bad", "bad")
+	wantOne := Metadata{URL: "https://www.youtube.com/watch?v=one", Title: "one", Duration: "185", Thumbnail: "https://i.ytimg.com/one.jpg", Uploader: "Artist"}
+	wantTwo := Metadata{URL: "https://youtu.be/two", Title: "two", IsLive: true}
+	tests := []struct {
+		name      string
+		limit     int
+		proxy     string
+		fake      fakeYtDlp
+		want      []Metadata
+		wantStats MetadataSearchStats
+		wantErr   bool
+	}{
+		{
+			name:      "entries wrapper drops invalid payloads",
+			limit:     5,
+			fake:      fakeYtDlp{stdout: `{"entries":[` + one + `,` + bad + `,{"title":"missing url"},` + two + `]}`},
+			want:      []Metadata{wantOne, wantTwo},
+			wantStats: MetadataSearchStats{RawEntryCount: 4, ValidMetadataCount: 2, InvalidPayloadDropCount: 2},
+		},
+		{
+			name:      "JSON lines skip empty objects",
+			limit:     5,
+			proxy:     "socks5h://127.0.0.1:18081",
+			fake:      fakeYtDlp{stdout: one + "\n{}\n" + two + "\n"},
+			want:      []Metadata{wantOne, wantTwo},
+			wantStats: MetadataSearchStats{RawEntryCount: 2, ValidMetadataCount: 2},
+		},
+		{
+			name:      "limit caps results but every entry is counted",
+			limit:     1,
+			fake:      fakeYtDlp{stdout: `{"entries":[` + one + `,` + two + `,` + bad + `]}`},
+			want:      []Metadata{wantOne},
+			wantStats: MetadataSearchStats{RawEntryCount: 3, ValidMetadataCount: 2, InvalidPayloadDropCount: 1},
+		},
+		{
+			name:  "no entries",
+			limit: 5,
+			fake:  fakeYtDlp{stdout: `{"entries":[]}`},
+		},
+		{
+			name:      "valid stdout survives a failing command",
+			limit:     5,
+			fake:      fakeYtDlp{stdout: one + "\n" + two, stderr: "ERROR: [youtube] unavailable trailing candidate", exitCode: 1},
+			want:      []Metadata{wantOne, wantTwo},
+			wantStats: MetadataSearchStats{RawEntryCount: 2, ValidMetadataCount: 2},
+		},
+		{
+			name:    "failing command without valid stdout",
+			limit:   5,
+			fake:    fakeYtDlp{stdout: bad, stderr: "ERROR: boom", exitCode: 1},
+			wantErr: true,
+		},
+		{
+			name:    "undecodable output",
+			limit:   5,
+			fake:    fakeYtDlp{stdout: `{"entries":[`},
+			wantErr: true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Setenv("YTDLP_PROXY", tt.proxy)
+			fake := tt.fake
+
+			result, err := SearchMetadataWithStats(context.Background(), " lofi hip hop ", tt.limit, fake.command())
+
+			want := []string{"yt-dlp"}
+			if tt.proxy != "" {
+				want = append(want, "--proxy", tt.proxy)
+			}
+			want = append(want,
+				"--ignore-config", "--no-cache-dir", "--remote-components", "ejs:github",
+				"--flat-playlist", "--dump-json", "--no-playlist", "--skip-download",
+				fmt.Sprintf("ytsearch%d:lofi hip hop", tt.limit),
+			)
+			if len(fake.calls) != 1 || !slices.Equal(fake.calls[0], want) {
+				t.Fatalf("yt-dlp calls = %q, want one call with %q", fake.calls, want)
+			}
+			if tt.wantErr {
+				if err == nil {
+					t.Fatalf("SearchMetadataWithStats = %+v, want an error", result)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("SearchMetadataWithStats returned error: %v", err)
+			}
+			if !slices.Equal(result.Results, tt.want) || result.Stats != tt.wantStats {
+				t.Fatalf("SearchMetadataWithStats = %+v, want results %+v and stats %+v", result, tt.want, tt.wantStats)
+			}
+		})
+	}
+}
+
+func TestSearchMetadataRejectsQueriesBeforeYtDlp(t *testing.T) {
+	t.Setenv("YTDLP_PROXY", "")
+	tests := []struct {
+		query string
+		limit int
+	}{
+		{query: "", limit: 5},
+		{query: "   ", limit: 5},
+		{query: "https://www.youtube.com/watch?v=dQw4w9WgXcQ", limit: 5},
+		{query: " http://example.com", limit: 5},
+		{query: "lofi", limit: 0},
+		{query: "lofi", limit: -1},
+	}
+
+	for _, tt := range tests {
+		t.Run(fmt.Sprintf("%q/%d", tt.query, tt.limit), func(t *testing.T) {
+			fake := &fakeYtDlp{stdout: `{"entries":[]}`}
+
+			_, err := SearchMetadataWithStats(context.Background(), tt.query, tt.limit, fake.command())
+
+			if err == nil || len(fake.calls) != 0 {
+				t.Fatalf("SearchMetadataWithStats error = %v, calls = %q; want an error before yt-dlp runs", err, fake.calls)
+			}
+		})
+	}
+}
+
+var metadataOperations = []struct {
+	name        string
+	wantContext string
+	run         func(context.Context, MetadataCommand) error
+}{
+	{
+		name:        "resolve",
+		wantContext: "yt-dlp metadata command failed",
+		run: func(ctx context.Context, command MetadataCommand) error {
+			_, err := ResolveMetadata(ctx, "https://www.youtube.com/watch?v=SECRET_VIDEO_ID", command)
+			return err
+		},
+	},
+	{
+		name:        "search",
+		wantContext: "yt-dlp metadata search command failed",
+		run: func(ctx context.Context, command MetadataCommand) error {
+			_, err := SearchMetadataWithStats(ctx, "private song title", 5, command)
+			return err
+		},
+	},
+}
+
+func TestMetadataCommandRejectsInvalidProxyBeforeYtDlp(t *testing.T) {
+	t.Setenv("YTDLP_PROXY", "socks5h://user:pass@127.0.0.1:18081")
+	for _, operation := range metadataOperations {
+		t.Run(operation.name, func(t *testing.T) {
+			fake := &fakeYtDlp{stdout: videoPayload(testVideoURL, "unexpected")}
+
+			err := operation.run(context.Background(), fake.command())
+
+			if !errors.Is(err, ytdlp.ErrInvalidProxyURL) || len(fake.calls) != 0 {
+				t.Fatalf("error = %v, calls = %q; want ErrInvalidProxyURL before yt-dlp runs", err, fake.calls)
+			}
+		})
+	}
+}
+
+func TestMetadataCommandFailuresAreClassifiedWithoutLeakingOutput(t *testing.T) {
+	t.Setenv("YTDLP_PROXY", "")
+	tests := []struct {
+		name       string
+		fake       fakeYtDlp
+		raw        string
+		wantErr    error
+		wantDetail string
+		wantStatus string
+	}{
+		{
+			name:       "bot verification",
+			fake:       fakeYtDlp{stderr: "ERROR: [youtube] SECRET_VIDEO_ID: Sign in to confirm you’re not a bot. Use --cookies-from-browser or --cookies for the authentication.", exitCode: 1},
+			wantErr:    ErrBotVerificationRequired,
+			wantDetail: "bot verification required",
+		},
+		{
+			name:       "country restriction",
+			fake:       fakeYtDlp{stderr: "ERROR: [youtube] SECRET_VIDEO_ID: The uploader has not made this video available in your country", exitCode: 1},
+			wantErr:    ErrCountryRestricted,
+			wantDetail: "country restricted",
+		},
+		{
+			name:       "private video sign-in is not bot verification",
+			fake:       fakeYtDlp{stderr: "ERROR: [youtube] SECRET_VIDEO_ID: Private video. Sign in if you've been granted access to this video", exitCode: 1},
+			wantDetail: "yt-dlp command failed",
+		},
+		{
+			name:       "generic unavailability is not a country restriction",
+			fake:       fakeYtDlp{stderr: "ERROR: [youtube] SECRET_VIDEO_ID: Video unavailable", exitCode: 1},
+			wantDetail: "yt-dlp command failed",
+		},
+		{
+			name:       "proxy failure with status",
+			fake:       fakeYtDlp{stderr: "ERROR: [youtube] SECRET_VIDEO_ID: proxy route failed for https://music.youtube.com/watch?v=SECRET_VIDEO_ID&token=SECRET_TOKEN status 400 while resolving private song title at /tmp/poolbot/cookies.txt", exitCode: 1},
+			wantDetail: "proxy route failed; status 400",
+			wantStatus: "400",
+		},
+		{
+			name:       "stdout carries the failure when stderr is empty",
+			fake:       fakeYtDlp{stdout: "ERROR: [youtube] SECRET_VIDEO_ID: HTTP Error 429: Too Many Requests", exitCode: 1},
+			wantDetail: "http error 429",
+			wantStatus: "429",
+		},
+		{
+			name:       "no output",
+			fake:       fakeYtDlp{exitCode: 1},
+			raw:        "exit status 1",
+			wantDetail: "yt-dlp command failed",
+		},
+	}
+
+	for _, tt := range tests {
+		for _, operation := range metadataOperations {
+			t.Run(tt.name+"/"+operation.name, func(t *testing.T) {
+				fake := tt.fake
+
+				err := operation.run(context.Background(), fake.command())
+
+				var providerErr *ProviderCommandError
+				if !errors.As(err, &providerErr) {
+					t.Fatalf("error = %T %[1]v, want a ProviderCommandError", err)
+				}
+				for _, sentinel := range []error{ErrBotVerificationRequired, ErrCountryRestricted} {
+					if got, want := errors.Is(err, sentinel), sentinel == tt.wantErr; got != want {
+						t.Fatalf("errors.Is(%v, %v) = %t, want %t", err, sentinel, got, want)
+					}
+				}
+				if !strings.Contains(err.Error(), operation.wantContext) {
+					t.Fatalf("error = %q, want it to contain %q", err, operation.wantContext)
+				}
+				if providerErr.SafeDetail() != tt.wantDetail || providerErr.StatusCode() != tt.wantStatus {
+					t.Fatalf("SafeDetail = %q, StatusCode = %q; want %q, %q", providerErr.SafeDetail(), providerErr.StatusCode(), tt.wantDetail, tt.wantStatus)
+				}
+				raw := tt.raw
+				if raw == "" {
+					raw = tt.fake.stderr + tt.fake.stdout
+				}
+				if sum := sha256.Sum256([]byte(raw)); providerErr.Fingerprint() != fmt.Sprintf("sha256:%x", sum[:8]) {
+					t.Fatalf("Fingerprint = %q, want the hash of %q", providerErr.Fingerprint(), raw)
+				}
+				for _, secret := range []string{"SECRET", "private song title", "cookies", "music.youtube.com"} {
+					if strings.Contains(err.Error(), secret) {
+						t.Fatalf("error leaked %q: %q", secret, err)
+					}
+				}
 			})
-			if !errors.Is(err, ErrPlaylistURLUnsupported) {
-				t.Fatalf("ResolveMetadata error = %v, want ErrPlaylistURLUnsupported", err)
-			}
-			if called {
-				t.Fatal("non-video URL with playlist context should be rejected before running yt-dlp")
+		}
+	}
+}
+
+func TestMetadataCommandReportsContextCancellation(t *testing.T) {
+	t.Setenv("YTDLP_PROXY", "")
+	for _, operation := range metadataOperations {
+		t.Run(operation.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			cancel()
+			fake := &fakeYtDlp{stderr: "ERROR: boom", exitCode: 1}
+
+			err := operation.run(ctx, fake.command())
+
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("error = %v, want context.Canceled", err)
 			}
 		})
-	}
-}
-
-func TestResolveMetadataClassifiesBotVerificationFailure(t *testing.T) {
-	_, err := ResolveMetadata(context.Background(), "https://www.youtube.com/watch?v=lHPqA88uJaw", MetadataCommand{
-		CommandContext: metadataCommandFailure("ERROR: [youtube] lHPqA88uJaw: Sign in to confirm you’re not a bot. Use --cookies-from-browser or --cookies for the authentication."),
-	})
-	if !errors.Is(err, ErrBotVerificationRequired) {
-		t.Fatalf("ResolveMetadata error = %v, want ErrBotVerificationRequired", err)
-	}
-	if !strings.Contains(err.Error(), "yt-dlp metadata") {
-		t.Fatalf("ResolveMetadata error = %v, want yt-dlp context", err)
-	}
-	if strings.Contains(err.Error(), "cookies") || strings.Contains(err.Error(), "lHPqA88uJaw") {
-		t.Fatalf("ResolveMetadata error leaked raw yt-dlp stderr: %v", err)
-	}
-}
-
-func TestResolveMetadataCommandFailureHidesRawStderr(t *testing.T) {
-	_, err := ResolveMetadata(context.Background(), "https://www.youtube.com/watch?v=private", MetadataCommand{
-		CommandContext: metadataCommandFailure("ERROR: [youtube] private: private song title unavailable"),
-	})
-	if err == nil {
-		t.Fatal("ResolveMetadata returned nil error for command failure")
-	}
-	if !strings.Contains(err.Error(), "yt-dlp metadata") {
-		t.Fatalf("ResolveMetadata error = %v, want yt-dlp context", err)
-	}
-	if strings.Contains(err.Error(), "private song title") || strings.Contains(err.Error(), "private") {
-		t.Fatalf("ResolveMetadata error leaked raw yt-dlp stderr: %v", err)
-	}
-}
-
-func TestResolveMetadataCommandFailureCarriesSafeDiagnostic(t *testing.T) {
-	rawStderr := "ERROR: [youtube] SECRET_VIDEO_ID: proxy route failed for https://music.youtube.com/watch?v=SECRET_VIDEO_ID&token=SECRET_TOKEN while resolving private song title at /tmp/poolbot/cookies.txt"
-
-	_, err := ResolveMetadata(context.Background(), "https://www.youtube.com/watch?v=SECRET_VIDEO_ID", MetadataCommand{
-		CommandContext: metadataCommandFailure(rawStderr),
-	})
-
-	if err == nil {
-		t.Fatal("ResolveMetadata returned nil error for command failure")
-	}
-	var providerErr *ProviderCommandError
-	if !errors.As(err, &providerErr) {
-		t.Fatalf("ResolveMetadata error = %T %[1]v, want ProviderCommandError", err)
-	}
-	if providerErr.SafeDetail() == "" || !strings.Contains(providerErr.SafeDetail(), "proxy route failed") {
-		t.Fatalf("SafeDetail = %q, want proxy route failed cause", providerErr.SafeDetail())
-	}
-	assertSafeProviderDiagnostic(t, err, providerErr, rawStderr)
-}
-
-func TestResolveMetadataClassifiesCountryRestrictionFailure(t *testing.T) {
-	command := MetadataCommand{
-		CommandContext: metadataCommandFailure("ERROR: [youtube] restricted: The uploader has not made this video available in your country"),
-	}
-
-	_, err := ResolveMetadata(context.Background(), "https://www.youtube.com/watch?v=restricted", command)
-
-	if !errors.Is(err, ErrCountryRestricted) {
-		t.Fatalf("ResolveMetadata error = %v, want ErrCountryRestricted", err)
-	}
-	if errors.Is(err, ErrBotVerificationRequired) {
-		t.Fatalf("ResolveMetadata error = %v, did not want ErrBotVerificationRequired", err)
-	}
-}
-
-func TestResolveMetadataDoesNotClassifyGenericUnavailableAsCountryRestriction(t *testing.T) {
-	command := MetadataCommand{
-		CommandContext: metadataCommandFailure("ERROR: [youtube] unavailable: Video unavailable"),
-	}
-
-	_, err := ResolveMetadata(context.Background(), "https://www.youtube.com/watch?v=unavailable", command)
-
-	if errors.Is(err, ErrCountryRestricted) {
-		t.Fatalf("ResolveMetadata error = %v, did not want ErrCountryRestricted", err)
-	}
-}
-
-func TestResolveMetadataAcceptsYouTubeHostsAndSearchTargets(t *testing.T) {
-	var gotArgs []string
-	metadata, err := ResolveMetadata(context.Background(), "lofi", MetadataCommand{
-		CommandContext: func(_ context.Context, name string, args ...string) *exec.Cmd {
-			gotArgs = append([]string{name}, args...)
-			return metadataCommandOutput(`{"webpage_url":"https://youtu.be/dQw4w9WgXcQ","title":"ok"}`)(context.Background(), name, args...)
-		},
-	})
-	if err != nil {
-		t.Fatalf("ResolveMetadata returned error: %v", err)
-	}
-	if metadata.URL != "https://youtu.be/dQw4w9WgXcQ" {
-		t.Fatalf("metadata URL = %q", metadata.URL)
-	}
-	if !strings.Contains(strings.Join(gotArgs, " "), "ytsearch1:lofi") {
-		t.Fatalf("expected search target in args, got %v", gotArgs)
-	}
-}
-
-func TestResolveMetadataPassesProxyArgsToYtDlpCommand(t *testing.T) {
-	t.Setenv("YTDLP_PROXY", "socks5h://127.0.0.1:18081")
-
-	var gotArgs []string
-	_, err := ResolveMetadata(context.Background(), "https://www.youtube.com/watch?v=dQw4w9WgXcQ", MetadataCommand{
-		CommandContext: func(_ context.Context, name string, args ...string) *exec.Cmd {
-			gotArgs = append([]string{name}, args...)
-			return metadataCommandOutput(`{"webpage_url":"https://www.youtube.com/watch?v=dQw4w9WgXcQ","title":"ok"}`)(context.Background(), name, args...)
-		},
-	})
-	if err != nil {
-		t.Fatalf("ResolveMetadata returned error: %v", err)
-	}
-	wantPrefix := []string{"yt-dlp", "--proxy", "socks5h://127.0.0.1:18081"}
-	if len(gotArgs) < len(wantPrefix) {
-		t.Fatalf("metadata command args = %v, want proxy prefix", gotArgs)
-	}
-	for i, want := range wantPrefix {
-		if gotArgs[i] != want {
-			t.Fatalf("metadata command args[%d] = %q, want %q; all args=%v", i, gotArgs[i], want, gotArgs)
-		}
-	}
-}
-
-func TestSearchMetadataReturnsValidatedCandidatesAndUsesSearchLimit(t *testing.T) {
-	var gotArgs []string
-	results, err := SearchMetadata(context.Background(), "lofi", 5, MetadataCommand{
-		CommandContext: func(_ context.Context, name string, args ...string) *exec.Cmd {
-			gotArgs = append([]string{name}, args...)
-			return metadataCommandOutput(`{"entries":[
-{"webpage_url":"https://www.youtube.com/watch?v=one","title":"one","duration_string":"3:00","uploader":"uploader 1"},
-{"webpage_url":"https://example.com/watch?v=bad","title":"bad"},
-{"webpage_url":"https://youtu.be/two","title":"two","duration":245}
-]}`)(context.Background(), name, args...)
-		},
-	})
-	if err != nil {
-		t.Fatalf("SearchMetadata returned error: %v", err)
-	}
-	if len(results) != 2 {
-		t.Fatalf("SearchMetadata result count = %d, want 2", len(results))
-	}
-	if results[0].Title != "one" || results[1].Title != "two" || results[1].Duration != "245" {
-		t.Fatalf("unexpected search results: %+v", results)
-	}
-	if !strings.Contains(strings.Join(gotArgs, " "), "ytsearch5:lofi") {
-		t.Fatalf("expected search target in args, got %v", gotArgs)
-	}
-}
-
-func TestSearchMetadataWithStatsPassesProxyArgsToYtDlpSearchCommand(t *testing.T) {
-	t.Setenv("YTDLP_PROXY", "socks5h://host.docker.internal:18081")
-
-	var gotArgs []string
-	_, err := SearchMetadataWithStats(context.Background(), "lofi hip hop", 5, MetadataCommand{
-		CommandContext: func(_ context.Context, name string, args ...string) *exec.Cmd {
-			gotArgs = append([]string{name}, args...)
-			return metadataCommandOutput(`{"entries":[]}`)(context.Background(), name, args...)
-		},
-	})
-	if err != nil {
-		t.Fatalf("SearchMetadataWithStats returned error: %v", err)
-	}
-	wantPrefix := []string{"yt-dlp", "--proxy", "socks5h://host.docker.internal:18081"}
-	if len(gotArgs) < len(wantPrefix) {
-		t.Fatalf("metadata search command args = %v, want proxy prefix", gotArgs)
-	}
-	for i, want := range wantPrefix {
-		if gotArgs[i] != want {
-			t.Fatalf("metadata search command args[%d] = %q, want %q; all args=%v", i, gotArgs[i], want, gotArgs)
-		}
-	}
-	if !strings.Contains(strings.Join(gotArgs, " "), "ytsearch5:lofi hip hop") {
-		t.Fatalf("expected ytsearch target in args, got %v", gotArgs)
-	}
-	if !strings.Contains(strings.Join(gotArgs, " "), "--flat-playlist") {
-		t.Fatalf("expected flat playlist search args, got %v", gotArgs)
-	}
-}
-
-func TestSearchMetadataParsesYTDLPJSONLines(t *testing.T) {
-	results, err := SearchMetadata(context.Background(), "lofi", 5, MetadataCommand{
-		CommandContext: metadataCommandOutput(`{"webpage_url":"https://www.youtube.com/watch?v=one","title":"one","thumbnails":[{"url":"https://i.ytimg.com/vi/one/hqdefault.jpg"}]}
-{"webpage_url":"https://www.youtube.com/watch?v=two","title":"two"}`),
-	})
-	if err != nil {
-		t.Fatalf("SearchMetadata returned error: %v", err)
-	}
-	if len(results) != 2 || results[0].Title != "one" || results[1].Title != "two" {
-		t.Fatalf("SearchMetadata JSON-lines results = %+v, want two entries", results)
-	}
-	if results[0].Thumbnail != "https://i.ytimg.com/vi/one/hqdefault.jpg" {
-		t.Fatalf("SearchMetadata thumbnail = %q", results[0].Thumbnail)
-	}
-}
-func TestSearchMetadataParsesFlatPlaylistLiveStatus(t *testing.T) {
-	results, err := SearchMetadata(context.Background(), "lofi", 5, MetadataCommand{
-		CommandContext: metadataCommandOutput(`{"webpage_url":"https://www.youtube.com/watch?v=live","title":"live","live_status":"is_live"}
-{"webpage_url":"https://www.youtube.com/watch?v=upcoming","title":"upcoming","live_status":"is_upcoming"}
-{"webpage_url":"https://www.youtube.com/watch?v=processing","title":"processing","live_status":"post_live"}
-{"webpage_url":"https://www.youtube.com/watch?v=vod","title":"vod","live_status":"was_live"}`),
-	})
-	if err != nil {
-		t.Fatalf("SearchMetadata returned error: %v", err)
-	}
-	if len(results) != 4 {
-		t.Fatalf("SearchMetadata result count = %d, want 4", len(results))
-	}
-	if !results[0].IsLive {
-		t.Fatalf("live_status is_live result was not marked live: %+v", results[0])
-	}
-	if !results[1].IsLive {
-		t.Fatalf("live_status is_upcoming result was not marked live: %+v", results[1])
-	}
-	if !results[2].IsLive {
-		t.Fatalf("live_status post_live result was not marked live: %+v", results[2])
-	}
-	if results[3].IsLive {
-		t.Fatalf("live_status was_live result was incorrectly marked live: %+v", results[3])
-	}
-}
-
-func TestSearchMetadataRejectsURLQueriesBeforeYtDlp(t *testing.T) {
-	called := false
-	_, err := SearchMetadata(context.Background(), "https://www.youtube.com/watch?v=dQw4w9WgXcQ", 5, MetadataCommand{
-		CommandContext: func(ctx context.Context, name string, args ...string) *exec.Cmd {
-			called = true
-			return metadataCommandOutput(`{"entries":[]}`)(ctx, name, args...)
-		},
-	})
-	if err == nil {
-		t.Fatal("expected SearchMetadata URL query error")
-	}
-	if called {
-		t.Fatal("URL search query should be rejected before running yt-dlp")
-	}
-}
-
-func TestSearchMetadataRejectsEmptyQueryAndClassifiesFailures(t *testing.T) {
-	_, err := SearchMetadata(context.Background(), "   ", 5, MetadataCommand{})
-	if err == nil {
-		t.Fatal("expected empty query error")
-	}
-
-	_, err = SearchMetadata(context.Background(), "lofi", 5, MetadataCommand{
-		CommandContext: metadataCommandFailure("ERROR: [youtube] abc: Sign in to confirm you’re not a bot. Use --cookies."),
-	})
-	if !errors.Is(err, ErrBotVerificationRequired) {
-		t.Fatalf("SearchMetadata error = %v, want ErrBotVerificationRequired", err)
-	}
-}
-
-func TestSearchMetadataClassifiesCountryRestrictionFailure(t *testing.T) {
-	command := MetadataCommand{
-		CommandContext: metadataCommandFailure("ERROR: [youtube] restricted: The uploader has not made this video available in your country"),
-	}
-
-	_, err := SearchMetadata(context.Background(), "restricted song", 5, command)
-
-	if !errors.Is(err, ErrCountryRestricted) {
-		t.Fatalf("SearchMetadata error = %v, want ErrCountryRestricted", err)
-	}
-	if errors.Is(err, ErrBotVerificationRequired) {
-		t.Fatalf("SearchMetadata error = %v, did not want ErrBotVerificationRequired", err)
-	}
-}
-
-func TestSearchMetadataCommandFailureCarriesSafeDiagnostic(t *testing.T) {
-	rawStderr := "ERROR: [youtube] SECRET_SEARCH_ID: status 400 from https://www.youtube.com/results?search_query=private+song+title&cookie=SECRET_COOKIE for private song title"
-
-	_, err := SearchMetadataWithStats(context.Background(), "private song title", 5, MetadataCommand{
-		CommandContext: metadataCommandFailure(rawStderr),
-	})
-
-	if err == nil {
-		t.Fatal("SearchMetadataWithStats returned nil error for command failure")
-	}
-	var providerErr *ProviderCommandError
-	if !errors.As(err, &providerErr) {
-		t.Fatalf("SearchMetadataWithStats error = %T %[1]v, want ProviderCommandError", err)
-	}
-	if providerErr.SafeDetail() == "" || !strings.Contains(providerErr.SafeDetail(), "status 400") {
-		t.Fatalf("SafeDetail = %q, want status 400 cause", providerErr.SafeDetail())
-	}
-	assertSafeProviderDiagnostic(t, err, providerErr, rawStderr)
-}
-
-func TestSearchMetadataWithStatsCountsInvalidAndEmptyEntries(t *testing.T) {
-	result, err := SearchMetadataWithStats(context.Background(), "lofi", 5, MetadataCommand{
-		CommandContext: metadataCommandOutput(`{"entries":[
-{"webpage_url":"https://www.youtube.com/watch?v=one","title":"one"},
-{"webpage_url":"https://example.com/watch?v=bad","title":"bad"},
-{"title":"missing url"}
-]}`),
-	})
-	if err != nil {
-		t.Fatalf("SearchMetadataWithStats returned error: %v", err)
-	}
-	if len(result.Results) != 1 || result.Results[0].Title != "one" {
-		t.Fatalf("SearchMetadataWithStats results = %+v, want one valid result", result.Results)
-	}
-	if result.Stats.RawEntryCount != 3 || result.Stats.ValidMetadataCount != 1 || result.Stats.InvalidPayloadDropCount != 2 {
-		t.Fatalf("SearchMetadataWithStats stats = %+v, want raw=3 valid=1 invalid=2", result.Stats)
-	}
-}
-
-func TestSearchMetadataWithStatsCountsEntriesBeyondResultLimit(t *testing.T) {
-	result, err := SearchMetadataWithStats(context.Background(), "lofi", 1, MetadataCommand{
-		CommandContext: metadataCommandOutput(`{"entries":[
-{"webpage_url":"https://www.youtube.com/watch?v=one","title":"one"},
-{"webpage_url":"https://www.youtube.com/watch?v=two","title":"two"},
-{"webpage_url":"https://example.com/watch?v=bad","title":"bad"}
-]}`),
-	})
-	if err != nil {
-		t.Fatalf("SearchMetadataWithStats returned error: %v", err)
-	}
-	if len(result.Results) != 1 || result.Results[0].Title != "one" {
-		t.Fatalf("SearchMetadataWithStats capped results = %+v, want only first valid result", result.Results)
-	}
-	if result.Stats.RawEntryCount != 3 || result.Stats.ValidMetadataCount != 2 || result.Stats.InvalidPayloadDropCount != 1 {
-		t.Fatalf("SearchMetadataWithStats stats = %+v, want raw=3 valid=2 invalid=1", result.Stats)
-	}
-}
-
-func TestSearchMetadataWithStatsDistinguishesEmptyDecodeAndCommandFailures(t *testing.T) {
-	empty, err := SearchMetadataWithStats(context.Background(), "missing", 5, MetadataCommand{
-		CommandContext: metadataCommandOutput(`{"entries":[]}`),
-	})
-	if err != nil {
-		t.Fatalf("empty SearchMetadataWithStats returned error: %v", err)
-	}
-	if len(empty.Results) != 0 || empty.Stats.RawEntryCount != 0 || empty.Stats.InvalidPayloadDropCount != 0 {
-		t.Fatalf("empty SearchMetadataWithStats = %+v", empty)
-	}
-
-	_, err = SearchMetadataWithStats(context.Background(), "broken", 5, MetadataCommand{
-		CommandContext: metadataCommandOutput(`{"entries":[`),
-	})
-	if err == nil || !strings.Contains(err.Error(), "decode yt-dlp metadata search") {
-		t.Fatalf("decode error = %v, want decode yt-dlp metadata search", err)
-	}
-
-	_, err = SearchMetadataWithStats(context.Background(), "broken", 5, MetadataCommand{
-		CommandContext: metadataCommandFailure("ERROR: yt-dlp exploded"),
-	})
-	if err == nil || !strings.Contains(err.Error(), "yt-dlp metadata") {
-		t.Fatalf("command error = %v, want yt-dlp metadata context", err)
-	}
-}
-
-func TestSearchMetadataWithStatsReturnsValidStdoutOnCommandFailure(t *testing.T) {
-	result, err := SearchMetadataWithStats(context.Background(), "f1 playlist", 5, MetadataCommand{
-		CommandContext: metadataCommandFailureWithOutput(
-			`{"webpage_url":"https://www.youtube.com/watch?v=one","title":"one"}
-{"webpage_url":"https://www.youtube.com/watch?v=two","title":"two"}`,
-			"ERROR: [youtube] unavailable trailing candidate",
-		),
-	})
-	if err != nil {
-		t.Fatalf("SearchMetadataWithStats returned error despite valid stdout candidates: %v", err)
-	}
-	if len(result.Results) != 2 || result.Results[0].Title != "one" || result.Results[1].Title != "two" {
-		t.Fatalf("salvaged results = %+v, want two valid stdout candidates", result.Results)
-	}
-	if result.Stats.RawEntryCount != 2 || result.Stats.ValidMetadataCount != 2 || result.Stats.InvalidPayloadDropCount != 0 {
-		t.Fatalf("salvaged stats = %+v, want raw=2 valid=2 invalid=0", result.Stats)
-	}
-}
-
-func TestSearchMetadataWithStatsReturnsDeadlineExceededWhenCommandTimesOut(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 10)
-	defer cancel()
-
-	_, err := SearchMetadataWithStats(ctx, "lofi", 5, MetadataCommand{
-		CommandContext: func(ctx context.Context, _ string, _ ...string) *exec.Cmd {
-			return exec.CommandContext(ctx, "/bin/sh", "-c", "sleep 1")
-		},
-	})
-	if !errors.Is(err, context.DeadlineExceeded) {
-		t.Fatalf("SearchMetadataWithStats error = %v, want context deadline exceeded", err)
-	}
-}
-
-func metadataCommandOutput(stdout string) func(context.Context, string, ...string) *exec.Cmd {
-	return func(ctx context.Context, _ string, _ ...string) *exec.Cmd {
-		return exec.CommandContext(ctx, "/bin/sh", "-c", "cat <<'JSON'\n"+stdout+"\nJSON")
-	}
-}
-
-func metadataCommandFailure(stderr string) func(context.Context, string, ...string) *exec.Cmd {
-	return func(ctx context.Context, _ string, _ ...string) *exec.Cmd {
-		return exec.CommandContext(ctx, "/bin/sh", "-c", "cat >&2 <<'ERR'\n"+stderr+"\nERR\nexit 1")
-	}
-}
-
-func metadataCommandFailureWithOutput(stdout, stderr string) func(context.Context, string, ...string) *exec.Cmd {
-	return func(ctx context.Context, _ string, _ ...string) *exec.Cmd {
-		script := "cat <<'JSON'\n" + stdout + "\nJSON\ncat >&2 <<'ERR'\n" + stderr + "\nERR\nexit 1"
-		return exec.CommandContext(ctx, "/bin/sh", "-c", script)
-	}
-}
-
-func assertSafeProviderDiagnostic(t *testing.T, err error, providerErr *ProviderCommandError, raw string) {
-	t.Helper()
-
-	expectedFingerprint := sha256.Sum256([]byte(raw))
-	expected := fmt.Sprintf("sha256:%x", expectedFingerprint[:8])
-	if providerErr.Fingerprint() != expected {
-		t.Fatalf("Fingerprint = %q, want %q", providerErr.Fingerprint(), expected)
-	}
-	if !regexp.MustCompile(`^sha256:[0-9a-f]{16}$`).MatchString(providerErr.Fingerprint()) {
-		t.Fatalf("Fingerprint = %q, want sha256:<16 lowercase hex>", providerErr.Fingerprint())
-	}
-	unsafeValues := []string{
-		"SECRET_VIDEO_ID",
-		"SECRET_SEARCH_ID",
-		"SECRET_TOKEN",
-		"SECRET_COOKIE",
-		"private song title",
-		"music.youtube.com",
-		"youtube.com/results",
-		"/tmp/poolbot",
-		"cookies.txt",
-	}
-	for _, unsafeValue := range unsafeValues {
-		if strings.Contains(err.Error(), unsafeValue) {
-			t.Fatalf("Error() leaked %q in %q", unsafeValue, err.Error())
-		}
-		if strings.Contains(providerErr.SafeDetail(), unsafeValue) {
-			t.Fatalf("SafeDetail leaked %q in %q", unsafeValue, providerErr.SafeDetail())
-		}
 	}
 }

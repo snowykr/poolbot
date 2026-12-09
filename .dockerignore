@@ -1,38 +1,47 @@
-# Git
 .git/
 .gitignore
+.github/
 
-# Go
 *.test
 *.out
 vendor/
-poolbot
+/poolbot
 go.work
 
-# IDE
 .vscode/
 .idea/
 *.swp
 *.swo
 
-# Project specific
+.claude/
+.codex/
+.codegraph/
+.gjc/
+.gw/
+.mcp.json
+.omo/
+.omx/
+.sisyphus/
+.wt/
+
 logs/
 data/
 *.db
 *.db-shm
 *.db-wal
+*.log
+*.dump
+backup.sql
 
-# Environment variables
 .env
 
-# OS files
 .DS_Store
 Thumbs.db
 
-# Documentation
 README.md
 *.md
+docs/
 
-# Temporary files
 *.tmp
 *.bak
+**/__pycache__/

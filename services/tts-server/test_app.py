@@ -10,9 +10,21 @@ import unittest
 import urllib.error
 import urllib.request
 import wave
+from contextlib import asynccontextmanager
 from importlib import import_module
 from pathlib import Path
-from unittest.mock import MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
+
+from aiohttp import ClientSession, WSMessage, WSMsgType
+from edge_tts import Communicate
+from edge_tts.exceptions import (
+    ConnectionClosedBeforeAudio,
+    IncompleteAudio,
+    SkewAdjustmentError,
+    UnexpectedResponse,
+    UnknownResponse,
+    WebSocketError,
+)
 
 
 app_module = import_module("app")
@@ -85,14 +97,6 @@ class FakeGTTSError(Exception):
         super().__init__(getattr(response, "reason", "gtts error"))
         self.tts = tts
         self.response = response
-
-
-class NoAudioReceived(Exception):
-    pass
-
-
-class WebSocketError(Exception):
-    pass
 
 
 def build_gtts_error(
@@ -371,9 +375,9 @@ class AppUnitTest(unittest.TestCase):
             def __init__(self, **kwargs: object) -> None:
                 self.kwargs = kwargs
 
-            def write_to_fp(self, buffer: io.BytesIO) -> None:
-                calls.append("write_to_fp")
-                buffer.write(b"raw-mp3")
+            def stream(self):
+                calls.append("stream")
+                yield b"raw-mp3"
 
         def fake_import_module(name: str):
             self.assertEqual("gtts", name)
@@ -418,7 +422,7 @@ class AppUnitTest(unittest.TestCase):
         self.assertEqual(13, result.sidecar_transcode_ms)
         self.assertEqual(24, result.first_audible_ms)
         self.assertEqual(2, result.initial_low_energy_frames)
-        self.assertEqual(["write_to_fp", "transcode", "leading", "trailing"], calls)
+        self.assertEqual(["stream", "transcode", "leading", "trailing"], calls)
 
     def test_synthesize_edge_trims_leading_then_trailing_audio(self) -> None:
         calls: list[str] = []
@@ -427,8 +431,8 @@ class AppUnitTest(unittest.TestCase):
             def __init__(self, **kwargs: object) -> None:
                 self.kwargs = kwargs
 
-            def save_sync(self, path: str) -> None:
-                calls.append("save_sync")
+            async def save(self, path: str) -> None:
+                calls.append("save")
                 Path(path).write_bytes(b"raw-edge-mp3")
 
         def fake_import_module(name: str):
@@ -477,7 +481,7 @@ class AppUnitTest(unittest.TestCase):
         self.assertEqual(19, result.sidecar_transcode_ms)
         self.assertEqual(30, result.first_audible_ms)
         self.assertEqual(3, result.initial_low_energy_frames)
-        self.assertEqual(["save_sync", "transcode", "leading", "trailing"], calls)
+        self.assertEqual(["save", "transcode", "leading", "trailing"], calls)
 
     def test_synthesize_gtts_maps_http_400_gtts_error_to_text_rejection(
         self,
@@ -486,7 +490,7 @@ class AppUnitTest(unittest.TestCase):
             def __init__(self, **_kwargs: object) -> None:
                 pass
 
-            def write_to_fp(self, _buffer: io.BytesIO) -> None:
+            def stream(self):
                 raise build_gtts_error(
                     status_code=400,
                     reason="Bad Request",
@@ -510,7 +514,7 @@ class AppUnitTest(unittest.TestCase):
             def __init__(self, **_kwargs: object) -> None:
                 pass
 
-            def write_to_fp(self, _buffer: io.BytesIO) -> None:
+            def stream(self):
                 raise build_gtts_error(
                     status_code=403,
                     reason="Forbidden",
@@ -525,54 +529,79 @@ class AppUnitTest(unittest.TestCase):
             with self.assertRaises(app_module.ProviderFailureError):
                 app_module.synthesize_gtts(TEST_TEXT, app_module.MEDIA_TYPE_WAV)
 
-    def test_synthesize_edge_maps_no_audio_parameters_to_model_rejection(
-        self,
-    ) -> None:
-        class FakeCommunicate:
-            def __init__(self, **_kwargs: object) -> None:
-                pass
+    def test_synthesize_edge_maps_completed_no_audio_to_model_rejection(self) -> None:
+        @asynccontextmanager
+        async def complete_without_audio(*_args, **_kwargs):
+            # Let the pinned SDK produce NoAudioReceived with its current wording.
+            websocket = MagicMock(send_str=AsyncMock(), close_code=1000)
+            websocket.__aiter__.return_value = [
+                WSMessage(WSMsgType.TEXT, "Path:turn.end\r\n\r\n", "")
+            ]
+            yield websocket
 
-            def save_sync(self, _path: str) -> None:
-                raise NoAudioReceived(
-                    "No audio was received. Please verify that your parameters are correct."
+        with (
+            patch.object(
+                ClientSession, "ws_connect", side_effect=complete_without_audio
+            ),
+            patch.object(app_module, "synthesize_gtts") as gtts,
+        ):
+            response = self.client.post(
+                "/synthesize",
+                json={"text": TEST_TEXT, "voice_key": "edge-female", "speed": 1.0},
+            )
+
+        self.assertEqual(400, response.status_code)
+        assert_safe_rejection_response(
+            self, response.json(), code="model_rejected", error="model rejected"
+        )
+        gtts.assert_not_called()
+
+    def test_synthesize_edge_sdk_failures_use_gtts_then_503_if_gtts_fails(self) -> None:
+        for failure_type in (
+            ConnectionClosedBeforeAudio,
+            IncompleteAudio,
+            UnknownResponse,
+            UnexpectedResponse,
+            WebSocketError,
+            SkewAdjustmentError,
+        ):
+            with self.subTest(failure_type=failure_type.__name__):
+                # SDK transport/protocol errors can quote arbitrary upstream text.
+                failure = failure_type("unsupported voice or invalid text")
+                with (
+                    patch.object(Communicate, "save", side_effect=failure),
+                    patch.object(
+                        app_module,
+                        "edge_recent_failure",
+                        app_module.RecentFailureMemory(60.0),
+                    ),
+                    patch.object(
+                        app_module,
+                        "synthesize_gtts",
+                        side_effect=app_module.ProviderFailureError(
+                            "gtts provider request failed"
+                        ),
+                    ) as gtts,
+                ):
+                    response = self.client.post(
+                        "/synthesize",
+                        json={
+                            "text": TEST_TEXT,
+                            "voice_key": "edge-female",
+                            "speed": 1.0,
+                        },
+                    )
+
+                self.assertEqual(503, response.status_code)
+                self.assertEqual(
+                    {
+                        "code": "synth_provider_unavailable",
+                        "error": "speech provider temporarily unavailable",
+                    },
+                    response.json(),
                 )
-
-        def fake_import_module(name: str):
-            self.assertEqual("edge_tts", name)
-            return type("FakeEdgeModule", (), {"Communicate": FakeCommunicate})()
-
-        with patch.object(app_module, "import_module", side_effect=fake_import_module):
-            with self.assertRaises(app_module.ModelRejectedError) as exc_info:
-                app_module.synthesize_edge(
-                    TEST_TEXT,
-                    app_module.EDGE_VOICE_KEYS["edge-female"],
-                    1.0,
-                    app_module.MEDIA_TYPE_WAV,
-                )
-
-        self.assertIn("edge rejected model", str(exc_info.exception))
-
-    def test_synthesize_edge_preserves_transient_failures_as_provider_failures(
-        self,
-    ) -> None:
-        class FakeCommunicate:
-            def __init__(self, **_kwargs: object) -> None:
-                pass
-
-            def save_sync(self, _path: str) -> None:
-                raise WebSocketError("temporary websocket disconnect")
-
-        def fake_import_module(name: str):
-            self.assertEqual("edge_tts", name)
-            return type("FakeEdgeModule", (), {"Communicate": FakeCommunicate})()
-
-        with patch.object(app_module, "import_module", side_effect=fake_import_module):
-            with self.assertRaises(app_module.ProviderFailureError):
-                app_module.synthesize_edge(
-                    TEST_TEXT,
-                    app_module.EDGE_VOICE_KEYS["edge-female"],
-                    1.0,
-                    app_module.MEDIA_TYPE_WAV,
+                gtts.assert_called_once_with(
+                    text=TEST_TEXT, content_type=app_module.MEDIA_TYPE_WAV
                 )
 
     def test_synthesize_endpoint_maps_provider_style_rejection_to_400(
@@ -582,7 +611,7 @@ class AppUnitTest(unittest.TestCase):
             def __init__(self, **_kwargs: object) -> None:
                 pass
 
-            def write_to_fp(self, _buffer: io.BytesIO) -> None:
+            def stream(self):
                 raise build_gtts_error(
                     status_code=400,
                     reason="Bad Request",
@@ -653,13 +682,6 @@ class AppUnitTest(unittest.TestCase):
         metrics = app_module.measure_audio_probe_metrics(wav_audio, app_module.MEDIA_TYPE_WAV)
         self.assertEqual(0, metrics.first_audible_ms)
         self.assertEqual(0, metrics.initial_low_energy_frames)
-
-    def test_audio_probe_does_not_depend_on_removed_audioop_module(self) -> None:
-        app_file = app_module.__file__
-        if app_file is None:
-            raise AssertionError("app module must have a source file")
-        app_source = Path(app_file).read_text(encoding="utf-8")
-        self.assertNotIn("import audioop", app_source)
 
     def test_pcm_rms_measures_signed_16_bit_samples_without_audioop(self) -> None:
         chunk = (
@@ -849,7 +871,11 @@ class AppUnitTest(unittest.TestCase):
 
         self.assertEqual(503, response.status_code)
         self.assertEqual(
-            {"error": "speech provider temporarily unavailable"}, response.json()
+            {
+                "code": "synth_provider_unavailable",
+                "error": "speech provider temporarily unavailable",
+            },
+            response.json(),
         )
         self.assertIn("x-poolbot-synth-ms", response.headers)
         self.assertEqual("9", response.headers["x-poolbot-sidecar-transcode-ms"])

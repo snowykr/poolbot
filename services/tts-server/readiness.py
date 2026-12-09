@@ -15,8 +15,12 @@ def build_readiness_payload(
     cartesia_voice_keys: tuple[str, ...],
     cartesia_configured: bool,
     cartesia_ready: bool | None = None,
+    edge_recently_failed: bool = False,
 ) -> dict[str, object]:
     local_status = "ready" if ffmpeg_available else "error"
+    edge_status = (
+        "degraded" if ffmpeg_available and edge_recently_failed else local_status
+    )
     streaming_voice_modes = {
         voice: STREAMING_VOICE_MODES[voice]
         for voice in supported_voice_keys
@@ -32,7 +36,7 @@ def build_readiness_payload(
         "status": "ready" if ffmpeg_available else "degraded",
         "supported_voice_keys": list(supported_voice_keys),
         "edge": {
-            "status": local_status,
+            "status": edge_status,
             "requires_network": True,
             "voices": [voice for voice in supported_voice_keys if voice.startswith("edge-")],
         },

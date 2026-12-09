@@ -25,6 +25,7 @@ const (
 	musicMetadataTimeout          = 15 * time.Second
 	musicStreamBitrateKbps        = 128
 	musicDownloadStartupRunway    = 30 * time.Second
+	musicDownloadPrebufferTimeout = 60 * time.Second
 )
 
 const (
@@ -171,6 +172,10 @@ func (b *Bot) addMusicTrack(ctx context.Context, req musicAddTrackRequest) (musi
 		logMusicAddTrackFailure(req, guildID, userID, voiceChannelID, queryKind, queryFingerprint, query, "policy_rejected", time.Since(metadataStartedAt), err)
 		return music.Track{}, err
 	}
+	if err := context.Cause(ctx); err != nil {
+		logMusicAddTrackFailure(req, guildID, userID, voiceChannelID, queryKind, queryFingerprint, query, "request_cancelled", time.Since(metadataStartedAt), err)
+		return music.Track{}, err
+	}
 	track.RequestedByID = userID
 	track.GuildID = guildID
 	track.VoiceChannelID = voiceChannelID
@@ -259,6 +264,8 @@ func musicAdmissionLogSource(source string) string {
 	return source
 }
 
+const musicStopInProgressMessage = "이전 재생을 정지하는 중입니다. 잠시 후 다시 시도해 주세요."
+
 func musicAddTrackErrorMessage(err error) string {
 	switch {
 	case errors.Is(err, errMusicMetadataResolutionPending):
@@ -267,7 +274,7 @@ func musicAddTrackErrorMessage(err error) string {
 		return musicPanelMissingVoiceMessage
 	case errors.Is(err, errMusicLiveTrackUnsupported):
 		return musicTrackPolicyErrorMessage(err)
-	case errors.Is(err, music.ErrQueueFull), errors.Is(err, music.ErrVoiceChannelConflict), errors.Is(err, errMusicDiscordTokenUnconfigured), errors.Is(err, errMusicDisgoVoiceManagerUnavailable):
+	case errors.Is(err, music.ErrStopInProgress), errors.Is(err, music.ErrQueueFull), errors.Is(err, music.ErrVoiceChannelConflict), errors.Is(err, errMusicDiscordTokenUnconfigured), errors.Is(err, errMusicDisgoVoiceManagerUnavailable):
 		return musicAdmissionErrorMessage(err)
 	default:
 		return musicMetadataErrorMessage(err)
@@ -475,6 +482,8 @@ func musicAdmissionErrorMessage(err error) string {
 		return "음악 재생을 사용하려면 MUSIC_DISCORD_TOKEN을 설정해 주세요."
 	case errors.Is(err, errMusicDisgoVoiceManagerUnavailable):
 		return "음악 재생 봇이 아직 준비 중입니다. 잠시 후 다시 시도해 주세요."
+	case errors.Is(err, music.ErrStopInProgress):
+		return musicStopInProgressMessage
 	case errors.Is(err, music.ErrVoiceChannelConflict):
 		return "이미 다른 음성 채널에서 재생 중입니다."
 	case errors.Is(err, music.ErrQueueFull):
@@ -578,13 +587,6 @@ func (b *Bot) currentMusicUserVoiceChannelID(guildID, userID string) string {
 	}
 	return ""
 }
-func (b *Bot) playMusicTrack(ctx context.Context, track music.Track) (err error) {
-	if b != nil && b.playMusicTrackFn != nil {
-		return b.playMusicTrackFn(ctx, track)
-	}
-	return b.playMusicTrackWithConnection(ctx, nil, track)
-}
-
 func (b *Bot) playMusicTrackWithConnection(ctx context.Context, conn music.VoiceConnection, track music.Track) (err error) {
 	streamReq := musicStreamRequestForTrack(ctx, track)
 	logger.Info("event=%q action=%q outcome=%q guild_id=%q voice_channel_id=%q queue_item_id=%q track_url_fingerprint=%q", "music_playback", "prepare_track", "start", track.GuildID, track.VoiceChannelID, track.QueueItemID, musicQueryFingerprint(track.URL))
@@ -621,7 +623,7 @@ func (b *Bot) playMusicTrackWithConnection(ctx context.Context, conn music.Voice
 
 	prebufferBytes := musicDownloadStartupPrebufferBytes(musicStreamBitrateKbps)
 	logger.Info("event=%q action=%q outcome=%q guild_id=%q voice_channel_id=%q queue_item_id=%q track_url_fingerprint=%q prebuffer_bytes=%q", "music_playback", "download_prebuffer", "start", track.GuildID, track.VoiceChannelID, track.QueueItemID, musicQueryFingerprint(track.URL), fmt.Sprintf("%d", prebufferBytes))
-	if err := spool.WaitForBuffered(ctx, prebufferBytes); err != nil {
+	if err := spool.WaitForBufferedWithin(ctx, prebufferBytes, musicDownloadPrebufferTimeout); err != nil {
 		message := "event=%q action=%q outcome=%q guild_id=%q voice_channel_id=%q queue_item_id=%q track_url_fingerprint=%q buffered_bytes=%q"
 		args := []interface{}{"music_playback", "download_prebuffer", "failure", track.GuildID, track.VoiceChannelID, track.QueueItemID, musicQueryFingerprint(track.URL), fmt.Sprintf("%d", spool.BufferedBytes())}
 		message, args = appendMusicOperatorErrorFields(message, args, err, "music_playback", "download_prebuffer", track.URL, track.Title)
@@ -644,13 +646,6 @@ func (b *Bot) playMusicTrackWithConnection(ctx context.Context, conn music.Voice
 		}
 	}()
 
-	if conn == nil {
-		return b.runMusicPlayback(ctx, musicPlaybackRequest{
-			GuildID:        track.GuildID,
-			VoiceChannelID: track.VoiceChannelID,
-			OggOpus:        opus,
-		})
-	}
 	botConn, ok := conn.(interface{ botVoiceConnection() voiceConnection })
 	if !ok {
 		return fmt.Errorf("music voice connection adapter is unavailable")

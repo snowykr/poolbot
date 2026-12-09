@@ -21,65 +21,46 @@ audible playback lagged behind queued transport drain.
 
 ## Implemented fixes
 
-- Buffered playback and streaming playback now wait for transport backlog drain before they report
-  playback completion or allow the next queued job to begin.
+- Buffered and streaming playback share a sender-local completion boundary. The Disgo transport
+  writes Opus frames synchronously to UDP; there is no playback transport queue to poll. The
+  structured timing fields `transport_drain_ms` and `transport_initial_pending_frames` remain
+  present and are zero for direct sends.
 - Buffered sidecar synthesis trims a conservative trailing low-energy tail after the existing
   leading trim, and gTTS chunked stream playback inherits that buffered synthesis behavior.
-- Transport-backed connections advertise `DelaySpeakingUntilFirstOpusSend() == true`, and the
-  playback layer skips explicit pre-speak on those connections.
-- Speaking state cleanup only sends `Speaking(false)` after speaking was actually asserted.
-- Each played message now follows the local boundary contract: final audio drain, `Speaking(false)`,
-  a short local inter-cycle dwell, then the next queued message may start.
-- Transport drain waiting is bounded so a wedged sender clears the guild session instead of
-  hanging the queue indefinitely, but the bound now scales with the observed pending Opus backlog
-  so legitimate slow drain does not get misclassified as failure.
-- Buffered non-streaming voices still keep one-item lookahead preparation so the latency fix does
-  not regress earlier queue handoff improvements.
+- For packet-triggered playback, the transport asserts speaking on the first Opus send. On transports
+  that request explicit gTTS pre-signaling (including direct Disgo), PoolBot calls `Speaking(true)` and
+  waits 60 ms before sending the first audio packet.
+- After the final audio frame is sent and paced, playback sends five terminal Opus silence frames
+  at 20 ms cadence. If speaking was asserted and playback is responsible for stopping it, playback
+  then calls `Speaking(false)`. The next queued playback can start after that call returns, with no
+  extra post-stop dwell and no guarantee about when the remote Discord UI updates.
+- Eligible voices retain one-item buffered lookahead. This can prepare audio before the previous
+  speaking cycle ends, but it does not start the next playback.
 
 ## Regression coverage added
 
-- Buffered playback waits for pending Opus frames before completion.
-- Buffered repeated playback waits for the previous transport drain before the next job starts.
-- Streaming gTTS repeated playback waits for the previous transport drain before the next job
-  starts.
-- Buffered transport-backed playback does not pre-signal speaking before the first real send.
-- Streaming transport-backed playback does not pre-signal speaking before the first real send.
+- Buffered and streaming tests cover packet-triggered speaking. Streaming gTTS tests also check
+  the explicit lead when the transport requests it.
+- Buffered and streaming queue handoff waits for `Speaking(false)` to return. The streamed
+  successor test also holds the previous stream at EOF and verifies connection reuse.
+  Streamed-to-buffered handoff and packet-triggered speaking preserve terminal silence and
+  stop order across jobs.
 - Edge voices now default to the buffered synth path, so the same conservative trailing-trim
   behavior applies there as well.
 - E2E transition tracking records ordered speaking start/stop transitions as evidence for the local
   contract, without treating remote Discord UI acknowledgement as deterministic.
-- Drain-timeout recovery clears the session instead of wedging the guild worker.
-- Transport wrapper coverage includes pending-frame counting and transport-ready/dead-channel
-  behavior.
+- Direct Disgo transport tests cover synchronous UDP writes, speaking and egress timing, and
+  transport-ready/dead-channel behavior.
 
-## Verification performed
+## Verification of the original follow-up
 
-After the final follow-up code changes and the reviewer-discoverability doc updates (`README.md`
-pointer plus `test-flow-matrix.md` rows), the final tree was rerun against the full repository
-validation stack:
+The original latency follow-up was verified against the full repository validation stack:
 
 - `go test ./internal/bot`
 - `go test ./internal/disgovoice`
 - `make build`
 - `make test`
 - `make race`
-- `make tts-latency-verify`
 - `make lint`
 - `make docker-build`
 - `make docker-up && make docker-qa && make docker-down`
-
-## Evidence location
-
-This repository treats TTS latency harness evidence as generated verification output rather than a
-committed golden blob. `make tts-latency-verify` regenerates the TTS latency harness artifacts under
-`.sisyphus/evidence/`. On a clean checkout, if the current-track candidate artifacts are absent,
-the command materializes them from the same deterministic harness outputs before deriving the Task
-7~10 gate artifacts with fixed thresholds and checking those gate decisions against the expected
-outcomes. The key generated files are:
-
-- `.sisyphus/evidence/tts-latency-harness-warm.json`
-- `.sisyphus/evidence/tts-latency-harness-cold.json`
-- `.sisyphus/evidence/tts-latency-harness-backlog.json`
-- `.sisyphus/evidence/tts-latency-harness-verification.json`
-
-GitHub CI uploads those files as the `tts-latency-harness-evidence-and-task-7-10-gates` artifact.

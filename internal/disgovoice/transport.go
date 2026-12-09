@@ -64,11 +64,14 @@ func IsRecoverableVoiceTransportSendError(err error) bool {
 	return errors.As(err, &recoverable)
 }
 
-const defaultSpeakingTimeout = 5 * time.Second
+const (
+	defaultSpeakingTimeout = 5 * time.Second
+	joinTeardownReserve    = 2 * time.Second
+)
 
 // Session is the minimal Discord gateway contract required for voice state updates.
 type Session interface {
-	VoiceStateUpdate(guildID, channelID string, mute, deaf bool) error
+	VoiceStateUpdate(ctx context.Context, guildID, channelID string, mute, deaf bool) error
 }
 
 // JoinConfig configures how the bot joins a Discord voice channel.
@@ -86,7 +89,6 @@ type Connection interface {
 	// ForcePreSignalTTSPlaybackSpeaking reports whether playback must call
 	// Speaking(true) before handing packets to the transport.
 	ForcePreSignalTTSPlaybackSpeaking() bool
-	PendingOpusFrames() int
 	// DelaySpeakingUntilFirstOpusSend reports whether the transport owns the
 	// first Speaking(true) transition immediately before initial Opus egress.
 	DelaySpeakingUntilFirstOpusSend() bool
@@ -116,6 +118,7 @@ type managerImpl struct {
 	inner         disgovoice.Manager
 	log           *slog.Logger
 	closeObserver GatewayCloseDiagnosticsObserver
+	owner         ConnectionOwner
 	opMu          sync.Mutex
 	targetMu      sync.Mutex
 	targets       map[disgovoice.Gateway]voiceGatewayDiagnosticsTarget
@@ -145,6 +148,14 @@ func WithLogger(log *slog.Logger) ManagerOption {
 	}
 }
 
+// WithConnectionOwner labels the manager's transport logs with the feature
+// that owns its connections.
+func WithConnectionOwner(owner ConnectionOwner) ManagerOption {
+	return func(m *managerImpl) {
+		m.owner = owner
+	}
+}
+
 // NewManager constructs a disgo-backed voice manager for PoolBot's TTS path.
 func NewManager(session Session, selfUserID string, options ...ManagerOption) (Manager, error) {
 	if session == nil {
@@ -162,7 +173,7 @@ func NewManager(session Session, selfUserID string, options ...ManagerOption) (M
 		if channelID != nil {
 			channel = channelID.String()
 		}
-		return session.VoiceStateUpdate(guildID.String(), channel, selfMute, selfDeaf)
+		return session.VoiceStateUpdate(ctx, guildID.String(), channel, selfMute, selfDeaf)
 	}
 	manager := &managerImpl{
 		session: session,
@@ -175,12 +186,15 @@ func NewManager(session Session, selfUserID string, options ...ManagerOption) (M
 	}
 	disgoOptions := []disgovoice.ManagerConfigOpt{
 		disgovoice.WithDaveSessionCreateFunc(golibdave.NewSession),
-		disgovoice.WithConnConfigOpts(disgovoice.WithConnGatewayCreateFunc(manager.newObservedGateway)),
+		disgovoice.WithConnConfigOpts(
+			disgovoice.WithConnGatewayCreateFunc(manager.newObservedGateway),
+			disgovoice.WithUDPConnCreateFunc(newMediaKeyTrackingUDPConn),
+		),
 	}
 	if manager.log != nil {
 		disgoOptions = append(disgoOptions, disgovoice.WithLogger(manager.log))
 	}
-	manager.inner = disgovoice.NewManager(stateUpdate, userID, disgoOptions...)
+	manager.inner = disgovoice.NewManager(recordJoinCleanupLeaveSend(stateUpdate), userID, disgoOptions...)
 	return manager, nil
 }
 
@@ -234,16 +248,43 @@ func (m *managerImpl) Join(ctx context.Context, guildID, channelID string, cfg J
 	}
 	gateway := rawConn.Gateway()
 	m.rememberGatewayTarget(gateway, parsedGuildID.String(), parsedChannelID.String())
-	if err := rawConn.Open(ctx, parsedChannelID, cfg.Mute, cfg.Deaf); err != nil {
+	m.attachGatewayTargetMediaKey(gateway, rawConn.UDP())
+	openCtx, cancelOpen := withJoinTeardownReserve(ctx)
+	defer cancelOpen()
+	if err := rawConn.Open(openCtx, parsedChannelID, cfg.Mute, cfg.Deaf); err != nil {
 		m.forgetGatewayTarget(gateway)
-		closeCtx, cancel := context.WithTimeout(context.Background(), defaultSpeakingTimeout)
+		enteredChannelID := rawConn.ChannelID()
+		closeCtx, cancel := joinTeardownContext(ctx)
 		defer cancel()
-		rawConn.Close(closeCtx)
+		cleanupLeaveDelivered := closeFailedJoin(closeCtx, rawConn)
+		if enteredChannelID != nil && cleanupLeaveDelivered {
+			return nil, &JoinCleanupLeaveError{ChannelID: enteredChannelID.String(), Err: err}
+		}
 		return nil, err
 	}
-	return newTransportConnection(rawConn, parsedGuildID.String(), parsedChannelID.String(), func() {
+	connection := newTransportConnection(rawConn, parsedGuildID.String(), parsedChannelID.String(), func() {
 		m.forgetGatewayTarget(gateway)
-	}), nil
+	})
+	connection.owner = m.owner
+	m.attachGatewayTargetConnection(gateway, connection)
+	return connection, nil
+}
+
+func withJoinTeardownReserve(joinCtx context.Context) (context.Context, context.CancelFunc) {
+	joinDeadline, ok := joinCtx.Deadline()
+	if !ok {
+		return context.WithCancel(joinCtx)
+	}
+	reserve := min(joinTeardownReserve, time.Until(joinDeadline)/4)
+	return context.WithDeadline(joinCtx, joinDeadline.Add(-reserve))
+}
+
+func joinTeardownContext(joinCtx context.Context) (context.Context, context.CancelFunc) {
+	teardownDeadline := time.Now().Add(defaultSpeakingTimeout)
+	if joinDeadline, ok := joinCtx.Deadline(); ok && joinDeadline.Before(teardownDeadline) {
+		teardownDeadline = joinDeadline
+	}
+	return context.WithDeadline(context.Background(), teardownDeadline)
 }
 
 func (m *managerImpl) Close(ctx context.Context) {

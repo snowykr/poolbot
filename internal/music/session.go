@@ -18,6 +18,9 @@ var ErrQueueFull = errors.New("music queue is full")
 // ErrVoiceChannelConflict reports that a guild session is owned by another voice channel.
 var ErrVoiceChannelConflict = errors.New("music session is locked to another voice channel")
 
+// ErrStopInProgress reports that a stop was still tearing down when Enqueue gave up waiting.
+var ErrStopInProgress = errors.New("music session stop is in progress")
+
 // Track describes a resolved music item queued for playback.
 type Track struct {
 	GuildID        string
@@ -33,8 +36,7 @@ type Track struct {
 	QueueItemID    string
 }
 
-// PlaybackControl is passed through playback contexts so frame delivery can
-// backpressure while a session is paused without restarting the track.
+// PlaybackControl lets frame delivery wait while the session is paused.
 type PlaybackControl interface {
 	WaitIfPaused(context.Context) error
 }
@@ -59,7 +61,7 @@ type SessionEvent struct {
 	Snapshot SessionSnapshot
 }
 
-// SessionEventCallback observes state changes. It is invoked after mutation and outside manager locks.
+// SessionEventCallback observes session state changes and runs asynchronously.
 type SessionEventCallback func(SessionEvent)
 
 // SessionLogEvent reports operationally relevant music session transitions.
@@ -87,11 +89,10 @@ type SessionLogEvent struct {
 	RetryPending         bool
 }
 
-// SessionLogCallback observes session diagnostic events. It is invoked outside manager locks.
+// SessionLogCallback observes session diagnostic events and runs asynchronously.
 type SessionLogCallback func(SessionLogEvent)
 
-// RecoverableRetryPolicy decides whether a recoverable transport failure should
-// reconnect and retry playback for the same voice channel.
+// RecoverableRetryPolicy decides whether a recoverable transport failure is retried in a voice channel.
 type RecoverableRetryPolicy func(guildID, voiceChannelID string) bool
 
 // SessionSnapshot captures a guild session's current playback and queued tracks.
@@ -121,6 +122,8 @@ type SessionManager struct {
 	eventCallback                SessionEventCallback
 	logCallback                  SessionLogCallback
 	recoverableRetryPolicy       RecoverableRetryPolicy
+	ownVoiceChannelFn            OwnVoiceChannelFunc
+	stopTeardownEnqueueWait      time.Duration
 }
 
 type guildSession struct {
@@ -140,6 +143,9 @@ type guildSession struct {
 	generation              uint64
 	skipRequested           bool
 	stopRequested           bool
+	queueClearingTeardown   bool
+	voiceTransportFailed    bool
+	voiceLeaveObserved      bool
 	previousRequested       bool
 	paused                  bool
 	restartArmed            bool
@@ -150,6 +156,7 @@ type guildSession struct {
 	terminalDiagnostics     sessionPendingDiagnostics
 	queueGeneration         uint64
 	nextQueueItemNumber     uint64
+	selfVoiceLeaves         []*selfVoiceLeave
 }
 
 type sessionPlaybackControl struct {
@@ -171,6 +178,8 @@ func NewSessionManager(playback PlaybackFunc, options ...SessionOption) *Session
 		maxQueueSize:    defaultMaxQueueSize,
 		playbackTimeout: defaultPlaybackTimeout,
 		now:             time.Now,
+
+		stopTeardownEnqueueWait: defaultStopTeardownEnqueueWait,
 	}
 	for _, option := range options {
 		if option != nil {
@@ -194,11 +203,9 @@ func (m *SessionManager) Enqueue(ctx context.Context, guildID string, track Trac
 	}
 
 	var event *SessionEvent
-	m.mu.Lock()
-	session := m.sessions[normalizedGuildID]
-	if session == nil {
-		session = &guildSession{queue: NewQueueWithCapacity(m.maxQueueSize)}
-		m.sessions[normalizedGuildID] = session
+	session, err := m.lockSessionAcceptingTracks(ctx, normalizedGuildID)
+	if err != nil {
+		return err
 	}
 	previousTargetVoiceChannelID := session.targetVoiceChannelID
 	trackVoiceChannelID := strings.TrimSpace(track.VoiceChannelID)
@@ -227,6 +234,9 @@ func (m *SessionManager) Enqueue(ctx context.Context, guildID string, track Trac
 	session.generation++
 	session.skipRequested = false
 	session.stopRequested = false
+	session.queueClearingTeardown = false
+	session.voiceTransportFailed = false
+	session.voiceLeaveObserved = false
 	session.previousRequested = false
 	generation := session.generation
 	session.playing = true
@@ -426,7 +436,12 @@ func (m *SessionManager) playLoop(ctx context.Context, guildID string, session *
 			retryAllowed = m.recoverableRetryPolicy(guildID, track.VoiceChannelID)
 		}
 		recoverableTransportFailure := err != nil && errors.As(err, &recoverable)
-		if recoverableTransportFailure && !skipped && !previousRequested && retryAllowed && m.voiceLifecycle != nil && attempt.ResumeAttempt == 0 && finishedTrack != nil {
+		removedFromVoiceChannel := false
+		if recoverableTransportFailure {
+			session.voiceTransportFailed = true
+			removedFromVoiceChannel = m.removedFromVoiceChannelLocked(guildID, session)
+		}
+		if recoverableTransportFailure && !removedFromVoiceChannel && !skipped && !previousRequested && retryAllowed && m.voiceLifecycle != nil && attempt.ResumeAttempt == 0 && finishedTrack != nil {
 			conn := session.takeVoiceConnectionLocked()
 			session.installRetryLocked(*finishedTrack, attempt, recoverable)
 			queueLen := session.queue.len()
@@ -456,9 +471,44 @@ func (m *SessionManager) playLoop(ctx context.Context, guildID string, session *
 				RetryPending:         diagnostics.retryPending,
 			}
 			m.mu.Unlock()
-			m.disconnectVoiceConnection(conn)
+			m.disconnectSessionVoiceConnection(guildID, session, conn)
 			m.emitLog(retryLog)
 			continue
+		}
+		if recoverableTransportFailure && removedFromVoiceChannel {
+			conn := session.takeVoiceConnectionLocked()
+			queueLen := session.queue.len()
+			historyLen := len(session.history)
+			diagnostics := session.pendingDiagnosticsLocked()
+			session.prepareTerminalLocked(true)
+			m.mu.Unlock()
+			m.emitLog(SessionLogEvent{
+				Event:                "music_session",
+				Action:               "play_track",
+				Outcome:              "stopped",
+				Reason:               SessionLogReasonRemovedFromVoiceChannel,
+				GuildID:              guildID,
+				VoiceChannelID:       track.VoiceChannelID,
+				RequestedByID:        track.RequestedByID,
+				QueueItemID:          track.QueueItemID,
+				TrackTitle:           track.Title,
+				TrackURL:             track.URL,
+				QueueLen:             queueLen,
+				HistoryLen:           historyLen,
+				ClearQueue:           true,
+				ResumeFromMS:         recoverable.ResumeMS,
+				SentPackets:          recoverable.SentPackets,
+				ResumeAttempt:        attempt.ResumeAttempt,
+				Classification:       recoverable.Classification,
+				RetryMetadataPresent: true,
+				HiddenPending:        diagnostics.hiddenPending,
+				RetryPending:         diagnostics.retryPending,
+			})
+			event, _ := m.disconnectThenFinishTerminal(guildID, session, generation, conn, true, false, diagnostics)
+			if event != nil {
+				m.emitEvent(event)
+			}
+			return
 		}
 		if recoverableTransportFailure && !skipped && !previousRequested && !retryAllowed {
 			conn := session.takeVoiceConnectionLocked()

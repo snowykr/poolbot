@@ -3,6 +3,7 @@ package discorde2e
 import (
 	"bytes"
 	"context"
+	"errors"
 	"strings"
 	"sync"
 	"testing"
@@ -14,7 +15,7 @@ func TestRunListenerOnlyRecordsTimingMetadataWhenContextEnds(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
 	connection := newListenerTestVoiceConnection()
-	session := &listenerTestSession{connection: connection}
+	session := &listenerTestSession{connection: connection, guildID: "guild-1"}
 	packetAt := time.Date(2026, time.July, 12, 1, 2, 3, 0, time.UTC)
 	resultCh := make(chan listenerTestRunResult, 1)
 	go func() {
@@ -65,6 +66,41 @@ func TestRunListenerOnlyRecordsTimingMetadataWhenContextEnds(t *testing.T) {
 	}
 }
 
+func TestRunListenerOnlyFailures(t *testing.T) {
+	errReceive := errors.New("receive failed")
+	errJoin := errors.New("join failed")
+	tests := []struct {
+		name           string
+		session        *listenerTestSession
+		wantErr        error
+		wantText       string
+		wantDisconnect bool
+	}{
+		{name: "receiver stops before the capture ends", session: &listenerTestSession{guildID: "guild-1", connection: &listenerTestVoiceConnection{stopEarly: true}}, wantText: "stopped before capture ended", wantDisconnect: true},
+		{name: "receiver fails", session: &listenerTestSession{guildID: "guild-1", connection: &listenerTestVoiceConnection{stopEarly: true, consumeErr: errReceive}}, wantErr: errReceive, wantDisconnect: true},
+		{name: "join fails", session: &listenerTestSession{guildID: "guild-1", joinErr: errJoin, connection: &listenerTestVoiceConnection{}}, wantErr: errJoin},
+		{name: "voice channel outside a guild", session: &listenerTestSession{connection: &listenerTestVoiceConnection{}}, wantText: "missing guild id"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			tt.session.connection.metadataStarted = make(chan struct{})
+
+			artifact, err := runListenerOnly(context.Background(), &Config{VoiceChannelID: "voice-channel"}, tt.session)
+
+			if err == nil || tt.wantErr != nil && !errors.Is(err, tt.wantErr) || !strings.Contains(err.Error(), tt.wantText) {
+				t.Fatalf("runListenerOnly error = %v, want %v %q", err, tt.wantErr, tt.wantText)
+			}
+			if artifact == nil || artifact.Mode != listenerOnlyMode || artifact.StoppedAt.IsZero() {
+				t.Fatalf("artifact = %+v, want a stopped listener artifact", artifact)
+			}
+			if !tt.session.closed || (tt.session.connection.disconnectCalls == 1) != tt.wantDisconnect {
+				t.Fatalf("session closed %t, disconnects %d; want closed and disconnected %t", tt.session.closed, tt.session.connection.disconnectCalls, tt.wantDisconnect)
+			}
+		})
+	}
+}
+
 func TestListenerObservationSummarizesConsecutiveArrivalGapsAtThreshold(t *testing.T) {
 	observation := &listenerObservation{}
 	start := time.Date(2026, time.July, 12, 1, 2, 3, 0, time.UTC)
@@ -110,6 +146,8 @@ type listenerTestRunResult struct {
 
 type listenerTestSession struct {
 	connection         *listenerTestVoiceConnection
+	guildID            string
+	joinErr            error
 	opened             bool
 	closed             bool
 	voiceGuildCalls    int
@@ -135,7 +173,7 @@ func (s *listenerTestSession) WaitForUserID(context.Context) (string, error) {
 
 func (s *listenerTestSession) VoiceChannelGuildID(string) (string, error) {
 	s.voiceGuildCalls++
-	return "guild-1", nil
+	return s.guildID, nil
 }
 
 func (s *listenerTestSession) TextChannelGuildID(string) (string, error) {
@@ -149,6 +187,9 @@ func (s *listenerTestSession) SendMessage(string, string) (string, error) {
 }
 
 func (s *listenerTestSession) JoinVoice(_ context.Context, _ string, _ string, cfg probeVoiceJoinConfig) (probeVoiceConnection, error) {
+	if s.joinErr != nil {
+		return nil, s.joinErr
+	}
 	s.connection.mu.Lock()
 	s.connection.joinConfig = cfg
 	s.connection.mu.Unlock()
@@ -161,6 +202,8 @@ type listenerTestVoiceConnection struct {
 	disconnectCalls  int
 	waitForRecvCalls int
 	speakingHandler  func(bool, time.Time)
+	stopEarly        bool
+	consumeErr       error
 	packets          chan listenerTestPacket
 	metadataStarted  chan struct{}
 	packetProcessed  chan struct{}
@@ -207,6 +250,9 @@ func (c *listenerTestVoiceConnection) AddListenerSpeakingHandler(handler func(bo
 
 func (c *listenerTestVoiceConnection) ConsumeListenerMetadata(ctx context.Context, observation *listenerObservation) error {
 	close(c.metadataStarted)
+	if c.stopEarly {
+		return c.consumeErr
+	}
 	for {
 		select {
 		case <-ctx.Done():

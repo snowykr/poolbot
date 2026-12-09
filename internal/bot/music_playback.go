@@ -28,12 +28,6 @@ var (
 	musicPlaybackFrameWaitMu  sync.RWMutex
 )
 
-type musicPlaybackRequest struct {
-	GuildID        string
-	VoiceChannelID string
-	OggOpus        io.Reader
-}
-
 type musicOpusPacketReadResult struct {
 	err error
 }
@@ -115,40 +109,6 @@ func musicRecoverablePlaybackError(ctx context.Context, sentPackets int, err err
 	}
 }
 
-func (b *Bot) runMusicPlayback(ctx context.Context, req musicPlaybackRequest) error {
-	if ctx == nil {
-		return fmt.Errorf("music playback context is nil")
-	}
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	guildID := strings.TrimSpace(req.GuildID)
-	if guildID == "" {
-		return fmt.Errorf("music playback guild id is empty")
-	}
-	voiceChannelID := strings.TrimSpace(req.VoiceChannelID)
-	if voiceChannelID == "" {
-		return fmt.Errorf("music playback voice channel id is empty")
-	}
-	if req.OggOpus == nil {
-		return fmt.Errorf("music playback opus stream is nil")
-	}
-
-	adapter := b.musicVoiceAdapter()
-	if adapter == nil {
-		return fmt.Errorf("music voice adapter is unavailable")
-	}
-	conn, err := adapter.Join(ctx, guildID, voiceChannelID, false, false)
-	if err != nil {
-		return fmt.Errorf("music voice join: %w", err)
-	}
-	defer func() {
-		_ = conn.Disconnect()
-	}()
-
-	return sendMusicOggOpus(ctx, conn, req.OggOpus)
-}
-
 func sendMusicOggOpus(ctx context.Context, conn voiceConnection, opusStream io.Reader) error {
 	if ctx == nil {
 		return fmt.Errorf("music playback context is nil")
@@ -171,18 +131,14 @@ func sendMusicOggOpus(ctx context.Context, conn voiceConnection, opusStream io.R
 	scheduler := musicOpusFrameScheduler{wait: currentMusicPlaybackFrameWait()}
 	sentPackets := 0
 	speaking := false
-	handlesOwnSpeaking := false
-	if managedConn, ok := conn.(internalSpeakingVoiceConnection); ok && managedConn.HandlesOwnSpeaking() {
-		handlesOwnSpeaking = true
-	}
 	defer func() {
-		if speaking && !handlesOwnSpeaking {
+		if speaking {
 			_ = conn.Speaking(false)
 		}
 	}()
 
 	for _, packet := range initialPackets {
-		sent, err := sendMusicOpusPacket(ctx, conn, packet, sentPackets, handlesOwnSpeaking, &speaking, &scheduler)
+		sent, err := sendMusicOpusPacket(ctx, conn, packet, sentPackets, &speaking, &scheduler)
 		if err != nil {
 			return musicRecoverablePlaybackError(ctx, sentPackets, err)
 		}
@@ -191,7 +147,7 @@ func sendMusicOggOpus(ctx context.Context, conn voiceConnection, opusStream io.R
 		}
 	}
 	for packet := range packetStream {
-		sent, err := sendMusicOpusPacket(ctx, conn, packet, sentPackets, handlesOwnSpeaking, &speaking, &scheduler)
+		sent, err := sendMusicOpusPacket(ctx, conn, packet, sentPackets, &speaking, &scheduler)
 		if err != nil {
 			return musicRecoverablePlaybackError(ctx, sentPackets, err)
 		}
@@ -279,7 +235,7 @@ func collectInitialMusicOpusPackets(ctx context.Context, packetStream <-chan []b
 	return packets, nil
 }
 
-func sendMusicOpusPacket(ctx context.Context, conn voiceConnection, packet []byte, sentPackets int, handlesOwnSpeaking bool, speaking *bool, scheduler *musicOpusFrameScheduler) (bool, error) {
+func sendMusicOpusPacket(ctx context.Context, conn voiceConnection, packet []byte, sentPackets int, speaking *bool, scheduler *musicOpusFrameScheduler) (bool, error) {
 	if isOggOpusHeaderPacket(packet) {
 		return false, nil
 	}
@@ -294,7 +250,7 @@ func sendMusicOpusPacket(ctx context.Context, conn voiceConnection, packet []byt
 			return false, err
 		}
 	}
-	if sentPackets == 0 && !handlesOwnSpeaking {
+	if sentPackets == 0 {
 		if err := conn.Speaking(true); err != nil {
 			message := "event=%q action=%q outcome=%q packet_index=%q"
 			args := []interface{}{"music_playback", "speaking", "failure", fmt.Sprintf("%d", sentPackets)}
@@ -310,9 +266,6 @@ func sendMusicOpusPacket(ctx context.Context, conn voiceConnection, packet []byt
 		message, args = appendMusicPlaybackOperatorErrorFields(message, args, err, "send_opus")
 		logger.Warn(message, args...)
 		return false, fmt.Errorf("send music opus packet %d: %w", sentPackets, err)
-	}
-	if sentPackets == 0 {
-		*speaking = true
 	}
 	if scheduler != nil {
 		scheduler.MarkSent()
