@@ -131,6 +131,71 @@ func TestMigrateBackfillsChecksumsForHistoryRecordedWithoutThem(t *testing.T) {
 	assertRecordedMigrationChecksumsMatchEmbeddedFiles(t, legacyDB)
 }
 
+func TestPendingTTSChannelBackfillsStoreUTCUnderNonUTCSession(t *testing.T) {
+	for _, env := range []string{"PGOPTIONS", "PGSERVICE", "PGTZ"} {
+		t.Setenv(env, "")
+	}
+	target := newEmptyTestDatabase(t)
+	legacy := target.connect(t, utcSessionTimeZone).DB()
+	seedMigrationHistoryThrough(t, legacy, 9)
+	// A legacy local database can still contain the column that 010 moves.
+	if _, err := legacy.Exec(`
+		ALTER TABLE tts_channels ADD COLUMN bot_role_id TEXT;
+		INSERT INTO tts_channels (guild_id, channel_id, bot_role_id, chat_role_id, updated_at)
+		VALUES ('guild-tts', 'channel-tts', 'shared-id', 'shared-id', TIMESTAMP '2001-01-01 00:00:00');
+	`); err != nil {
+		t.Fatalf("failed to seed legacy TTS channel: %v", err)
+	}
+
+	ctx := t.Context()
+	db := target.connect(t, seoulSessionTimeZone)
+	conn := mustConn(ctx, t, db.DB())
+	session := &migrationSession{ctx: ctx, conn: conn}
+	migrations, err := loadEmbeddedMigrations()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, migration := range migrations {
+		if migration.version < 10 || migration.version > 14 {
+			continue
+		}
+		var before time.Time
+		if err := conn.QueryRowContext(ctx, `SELECT clock_timestamp()`).Scan(&before); err != nil {
+			t.Fatal(err)
+		}
+		if err := session.apply(migration); err != nil {
+			t.Fatal(err)
+		}
+		if migration.version == 12 || migration.version == 13 {
+			continue
+		}
+		// Check each update before the next backfill can overwrite it. Compare the
+		// interpreted value with independent samples of the PostgreSQL clock.
+		var stored, after time.Time
+		var zone string
+		var externalID sql.NullString
+		if err := conn.QueryRowContext(ctx, `
+			SELECT updated_at AT TIME ZONE 'UTC', clock_timestamp(), current_setting('TimeZone'), external_tts_bot_user_id
+			FROM tts_channels WHERE guild_id = 'guild-tts'
+		`).Scan(&stored, &after, &zone, &externalID); err != nil {
+			t.Fatal(err)
+		}
+		if stored.Before(before) || stored.After(after) {
+			t.Errorf("migration %d channel updated_at %s outside server clock window [%s, %s]", migration.version, stored, before, after)
+		}
+		if zone != "Asia/Seoul" {
+			t.Errorf("migration %d left session timezone %q, want Asia/Seoul", migration.version, zone)
+		}
+		wantID := sql.NullString{}
+		if migration.version == 10 {
+			wantID = sql.NullString{String: "shared-id", Valid: true}
+		}
+		if externalID != wantID {
+			t.Errorf("migration %d external TTS bot ID = %+v, want %+v", migration.version, externalID, wantID)
+		}
+	}
+}
+
 func assertRecordedMigrationChecksumsMatchEmbeddedFiles(t *testing.T, db *sql.DB) {
 	t.Helper()
 

@@ -360,6 +360,16 @@ func (s *migrationSession) apply(migration loadedMigration) error {
 		return fmt.Errorf("failed to lift statement timeout for migration %d: %w", migration.version, err)
 	}
 
+	// These TTS config backfills assign CURRENT_TIMESTAMP to naive updated_at
+	// columns, directly or through a legacy trigger. Store UTC wall time for
+	// migration 029 without changing their SQL/checksums or the session timezone.
+	switch migration.version {
+	case 10, 11, 14, 15:
+		if _, err := tx.ExecContext(s.ctx, `SET LOCAL TIME ZONE 'UTC'`); err != nil {
+			return fmt.Errorf("failed to set UTC for migration %d: %w", migration.version, err)
+		}
+	}
+
 	if _, err := tx.ExecContext(s.ctx, migration.sql); err != nil {
 		return fmt.Errorf("failed to execute migration %d: %w", migration.version, err)
 	}
