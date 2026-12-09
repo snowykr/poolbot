@@ -910,9 +910,9 @@ func TestPostgresMusicNoticeMigrationCoexistsWithCleanupPermissionHistory(t *tes
 		noticeOnly bool
 		pending    []int
 	}{
-		{name: "both_pending", through: 25, pending: []int{26, 27, 28}},
-		{name: "permission_already_applied", through: 26, pending: []int{27, 28}},
-		{name: "notice_already_applied", through: 25, noticeOnly: true, pending: []int{26, 28}},
+		{name: "both_pending", through: 25, pending: []int{26, 27, 28, 29}},
+		{name: "permission_already_applied", through: 26, pending: []int{27, 28, 29}},
+		{name: "notice_already_applied", through: 25, noticeOnly: true, pending: []int{26, 28, 29}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			db := newEmptyTestDatabase(t).connect(t)

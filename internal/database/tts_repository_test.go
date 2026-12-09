@@ -71,14 +71,30 @@ func TestUpsertTTSConfigFieldsPreserveOtherValues(t *testing.T) {
 }
 
 func TestUpsertTTSConfigFieldsCreateGuildScopedRow(t *testing.T) {
-	db := newTestDatabase(t)
+	db := newNonUTCTTSTestDatabase(t)
 
+	beforeInsert := queryDatabaseClock(t, db.db)
 	if _, err := db.UpsertTTSExternalBotUserID("guild-1", "external-bot-user-1"); err != nil {
 		t.Fatalf("UpsertTTSExternalBotUserID returned error for empty guild row: %v", err)
 	}
+	afterInsert := queryDatabaseClock(t, db.db)
+	inserted, err := db.GetTTSChannelConfig("guild-1")
+	if err != nil || inserted == nil {
+		t.Fatalf("expected inserted TTS channel, got channel=%+v err=%v", inserted, err)
+	}
+	assertTTSTimestampsUTC(t, inserted.CreatedAt, inserted.UpdatedAt)
+	assertTimeBetween(t, inserted.CreatedAt, beforeInsert, afterInsert)
+	assertTimeBetween(t, inserted.UpdatedAt, beforeInsert, afterInsert)
+
+	// Make a stale updated_at distinguishable from a new write without waiting for the clock.
+	if _, err := db.db.Exec(`UPDATE tts_channels SET updated_at = updated_at - interval '1 second' WHERE id = $1`, inserted.ID); err != nil {
+		t.Fatalf("failed to age TTS channel updated_at: %v", err)
+	}
+	beforeUpdate := queryDatabaseClock(t, db.db)
 	if _, err := db.UpsertTTSChatRoleID("guild-1", "chat-role-1"); err != nil {
 		t.Fatalf("UpsertTTSChatRoleID returned error for existing guild row: %v", err)
 	}
+	afterUpdate := queryDatabaseClock(t, db.db)
 
 	stored, err := db.GetTTSChannelConfig("guild-1")
 	if err != nil {
@@ -91,6 +107,11 @@ func TestUpsertTTSConfigFieldsCreateGuildScopedRow(t *testing.T) {
 		chatRoleID:        stringPtr("chat-role-1"),
 		enabled:           true,
 	})
+	assertTTSTimestampsUTC(t, stored.CreatedAt, stored.UpdatedAt)
+	if stored.ID != inserted.ID || !stored.CreatedAt.Equal(inserted.CreatedAt) {
+		t.Fatalf("upsert changed TTS channel identity or created_at: inserted=%+v stored=%+v", inserted, stored)
+	}
+	assertTimeBetween(t, stored.UpdatedAt, beforeUpdate, afterUpdate)
 }
 
 func TestUpsertTTSChannelIDNormalizesBlankChannelIDToNull(t *testing.T) {
@@ -274,6 +295,55 @@ func TestUpsertTTSUserVoiceKeepsSeparateVoicesPerUser(t *testing.T) {
 	}
 	if storedB.VoiceKey != tts.VoiceKeyEdgeMale {
 		t.Fatalf("expected user-b voice %q, got %q", tts.VoiceKeyEdgeMale, storedB.VoiceKey)
+	}
+}
+
+func TestUpsertTTSUserVoiceTimestampsUnderNonUTCSession(t *testing.T) {
+	db := newNonUTCTTSTestDatabase(t)
+
+	beforeInsert := queryDatabaseClock(t, db.db)
+	if err := db.UpsertTTSUserVoice("guild-1", "user-1", tts.VoiceKeyEdgeMale); err != nil {
+		t.Fatalf("UpsertTTSUserVoice returned error for insert: %v", err)
+	}
+	afterInsert := queryDatabaseClock(t, db.db)
+	inserted, err := db.GetTTSUserVoice("guild-1", "user-1")
+	if err != nil || inserted == nil {
+		t.Fatalf("expected inserted TTS user voice, got voice=%+v err=%v", inserted, err)
+	}
+	assertTTSTimestampsUTC(t, inserted.CreatedAt, inserted.UpdatedAt)
+	assertTimeBetween(t, inserted.CreatedAt, beforeInsert, afterInsert)
+	assertTimeBetween(t, inserted.UpdatedAt, beforeInsert, afterInsert)
+
+	beforeUpdate := queryDatabaseClock(t, db.db)
+	if err := db.UpsertTTSUserVoice("guild-1", "user-1", tts.VoiceKeyEdgeFemale); err != nil {
+		t.Fatalf("UpsertTTSUserVoice returned error for existing voice: %v", err)
+	}
+	afterUpdate := queryDatabaseClock(t, db.db)
+	stored, err := db.GetTTSUserVoice("guild-1", "user-1")
+	if err != nil || stored == nil || stored.VoiceKey != tts.VoiceKeyEdgeFemale {
+		t.Fatalf("expected updated TTS user voice, got voice=%+v err=%v", stored, err)
+	}
+	assertTTSTimestampsUTC(t, stored.CreatedAt, stored.UpdatedAt)
+	if stored.ID != inserted.ID || !stored.CreatedAt.Equal(inserted.CreatedAt) {
+		t.Fatalf("upsert changed TTS user voice identity or created_at: inserted=%+v stored=%+v", inserted, stored)
+	}
+	assertTimeBetween(t, stored.UpdatedAt, beforeUpdate, afterUpdate)
+}
+
+func newNonUTCTTSTestDatabase(t *testing.T) *Database {
+	t.Helper()
+	db := newMigratedTestDatabase(t).connect(t, seoulSessionTimeZone)
+	var timezone string
+	if err := db.db.QueryRow(`SHOW TimeZone`).Scan(&timezone); err != nil || timezone != "Asia/Seoul" {
+		t.Fatalf("expected Asia/Seoul PostgreSQL session, got %q err=%v", timezone, err)
+	}
+	return db
+}
+
+func assertTTSTimestampsUTC(t *testing.T, createdAt, updatedAt time.Time) {
+	t.Helper()
+	if createdAt.Location() != time.UTC || updatedAt.Location() != time.UTC {
+		t.Fatalf("expected created_at and updated_at in UTC, got %s and %s", createdAt, updatedAt)
 	}
 }
 

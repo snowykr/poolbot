@@ -18,6 +18,7 @@ const (
 )
 
 // TTSChannel stores the persisted guild-scoped TTS access configuration.
+// Repository reads return its timestamps in UTC.
 type TTSChannel struct {
 	ID                int64     `db:"id"`
 	GuildID           string    `db:"guild_id"`
@@ -94,6 +95,7 @@ type TTSRoleGrantReceipt struct {
 }
 
 // TTSUserVoice stores the database model for a user's TTS voice selection.
+// Repository reads return its timestamps in UTC.
 type TTSUserVoice struct {
 	ID        int64     `db:"id"`
 	UserID    string    `db:"user_id"`

@@ -936,19 +936,17 @@ func (d *Database) UpsertTTSChatRoleID(guildID, roleID string) (*models.TTSChann
 // GetTTSUserVoice returns the stored TTS voice selection for one guild/user pair.
 func (d *Database) GetTTSUserVoice(guildID, userID string) (*models.TTSUserVoice, error) {
 	voice := &models.TTSUserVoice{}
-	if err := d.db.QueryRow(`
+	if err := scanTTSUserVoice(d.db.QueryRow(`
 		SELECT id, user_id, guild_id, voice_key, created_at, updated_at
 		FROM tts_user_voices
 		WHERE guild_id = $1 AND user_id = $2
-	`, guildID, userID).Scan(&voice.ID, &voice.UserID, &voice.GuildID, &voice.VoiceKey, &voice.CreatedAt, &voice.UpdatedAt); err != nil {
+	`, guildID, userID), voice); err != nil {
 		if err == sql.ErrNoRows {
 			return nil, nil
 		}
 
 		return nil, fmt.Errorf("failed to get TTS user voice: %w", err)
 	}
-
-	voice.VoiceKey = tts.NormalizeVoiceKey(voice.VoiceKey)
 
 	return voice, nil
 }
@@ -1877,6 +1875,8 @@ func scanTTSChannel(scanner rowScanner, channel *models.TTSChannel) error {
 	channel.ChannelID = nullableStringPtr(channelID)
 	channel.ExternalBotUserID = nullableStringPtr(externalBotUserID)
 	channel.ChatRoleID = nullableStringPtr(chatRoleID)
+	channel.CreatedAt = channel.CreatedAt.UTC()
+	channel.UpdatedAt = channel.UpdatedAt.UTC()
 
 	return nil
 }
@@ -1964,6 +1964,8 @@ func scanTTSUserVoice(scanner rowScanner, voice *models.TTSUserVoice) error {
 	}
 
 	voice.VoiceKey = tts.NormalizeVoiceKey(voice.VoiceKey)
+	voice.CreatedAt = voice.CreatedAt.UTC()
+	voice.UpdatedAt = voice.UpdatedAt.UTC()
 
 	return nil
 }
